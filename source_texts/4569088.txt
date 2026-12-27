@@ -1,0 +1,139 @@
+Contribute to cxs503/TensorLBM development by creating an account on GitHub.
+
+feat(geometry): GPU STL voxelisation → solid mask + BFL q-field (A4) by cxs503 · Pull Request #199 · cxs503/TensorLBM · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+cxs503
+commented
+Aug 21, 2026
+Copy link
+Copy Markdown
+Owner
+A4 from the roadmap: real ship/car geometry (STL) as solver input — GPU voxelisation to the solid mask and BFL fractional-distance field, unlocking DrivAer/KVLCC2-class cases. No new dependencies; implementation written from textbook ray–triangle geometry (FluidX3D source untouched per licence).
+What's in
+STL parser (own, minimal): binary via exact 84+50n sizing with padding fallback; ASCII supported; both byte-equivalent.
+Solid mask: ray-parity point-in-mesh, one +x ray per lattice site. Triton kernel: grid-parallel (256 rays × 32-triangle tiles per program), edge-function + plane-equation intersection in the (y,z) projection; pure-torch fp64 reference mirrors the acceptance rules exactly (incl. the repo's established asymmetric jitter against shared-edge double counting).
+q_field: one launch per direction, Möller–Trumbore over all boundary links with the spacing-scaled physical lattice velocity (dx·cx, dy·cy, dz·cz) so the MT parameter is directly the Bouzidi fraction. Unresolved links fall back to q=0.5 (the strictly-correct standard half-way BB equivalent in the BFL formula, matching compute_q_generic_3d) — not q=1.
+Mesh hygiene: vertex welding + edge-count winding check (mesh_watertight_status); open/non-manifold meshes warn (UserWarning) and proceed — watertight assumption documented.
+API
+voxelize_stl(path_or_mesh, shape, *, device="cuda", origin, spacing, check_watertight=True, use_triton=None) -> (solid_mask (nz,ny,nx), fluid_boundary_mask (19,nz,ny,nx), q_field fp32 (19,nz,ny,nx)) — streamwise x is the last axis per SUBOFF convention. Plus voxelize_stl_reference, read_stl_triangles, mesh_watertight_status. Triton absent → reference fallback with a warning (CI stays green).
+Verification
+Analytic sphere (12k triangles, 34³): interior-mask agreement 99.99% (3596 vs 3598 cells), boundary Jaccard ≈0.99; cylinder likewise; translation / ×2-scale invariance bitwise on masks, q ≤1e-5 (fp32 grid ulp)
+GPU kernel vs CPU reference: 0/27000 mask mismatches, max q diff 1.4e-6, no fallback flips across 5814 links
+Tests: CPU venv 7 passed + 2 skipped; GPU venv 9 passed; neighbour regression 65 passed; ruff clean
+Known limits
+O(cells × triangles), axis-aligned bbox culling only, no BVH: 262k cells × 12k triangles = 0.67 s on one 5090 (incl. watertight check + 18 q launches). DrivAer-class (10⁶ triangles × production grid) needs a spatial accelerator — next step. Single +x ray family; fp32 kernel vs fp64 reference.
+Base is fix/ci-gates-code (#196) to keep the diff reviewable; retargets to main when that merges.
+🤖 Generated with Claude Code
+claude
+and others
+added 2 commits
+August 21, 2026 15:43
+feat(geometry): GPU STL voxelisation -> solid mask + BFL q-field
+…
+bc2e750
+```
+A4: turn an arbitrary closed triangle mesh (STL) into the three tensors
+the D3Q19 BFL stack consumes, with conventions aligned to
+compute_q_cylinder_d3q19 / compute_q_generic_3d: layout (nz, ny, nx)
+(streamwise x last), fluid_boundary_mask marking fluid nodes with a
+solid D3Q19 neighbour (no periodic wrap), and q as the fractional link
+distance in (0, 1].
+
+New modules
+-----------
+- tensorlbm/geometry_voxel.py: public API + pure-torch reference.
+- tensorlbm/_voxel_kernels.py: Triton kernels (hard-imports triton;
+  imported lazily so CPU-only environments never see it).
+
+Algorithm choices
+-----------------
+- STL reading: own minimal binary/ASCII parser (no new dependency);
+  binary detected by the exact 84 + 50*n file-size match with a padded
+  fallback.
+- Solid mask: ray parity. Every cell casts a +x ray and is inside iff an
+  odd number of triangle crossings lie ahead. On CUDA a Triton kernel
+  evaluates cells in parallel with triangle chunks streamed per program
+  (projected edge functions in the (y, z) plane + plane solve for the
+  crossing x); the pure-torch fp64 reference mirrors it exactly.
+- q-field: Moeller-Trumbore along the spacing-scaled lattice velocity
+  per D3Q19 direction (one kernel launch per direction over boundary
+  links), taking the minimum fraction in (0, 1]. Unresolved links and
+  non-boundary entries hold q = 0.5, which in the BFL formula is exactly
+  standard halfway bounce-back (the degrade path; note 0.5, not 1.0, is
+  the BB-equivalent fraction).
+- Robustness: asymmetric sub-cell ray-origin perturbation (+1.3e-4 cells
+  in y, +3.7e-4 in z, as in preprocess_geo) avoids shared-edge double
+  counts; open/non-manifold meshes are detected by edge-count winding
+  analysis (mesh_watertight_status) and raise a UserWarning documenting
+  the closed-surface assumption.
+- Everything is implemented from textbook ray-triangle geometry; no
+  external GPU-LBM source was consulted or copied.
+
+Validation
+----------
+tests/test_geometry_voxel.py: synthetic sphere/cylinder STL vs analytic
+masks (interior agreement 99.99%, boundary-cell Jaccard > 0.95), q
+conventions and bounds, translation/scale invariance (fp32-exact
+scaling), ASCII/binary equivalence, malformed-input errors, open-mesh
+warning, and GPU-kernel vs CPU-reference cross-validation (0/27000 mask
+mismatches, max q diff 1.4e-6). CPU suite green on the triton-less CI
+venv (GPU tests skip); full suite green on CUDA.
+
+Known limitations
+-----------------
+- Work is O(cells x triangles) with only axis-bbox culling; no BVH or
+  spatial acceleration. 262k cells x 12k triangles voxelise + q in 0.67 s
+  on one RTX 5090; DrivAer/KVLCC2-scale meshes on production grids will
+  need an acceleration structure before interactive use.
+- Ray parity assumes a closed (not necessarily oriented) surface; open
+  meshes warn but proceed.
+- The GPU kernel computes in fp32 (lattice precision); the reference
+  path in fp64. Both apply the same acceptance rules.
+- Parity rays are +x only; meshes with triangles exactly parallel to x
+  at a ray line rely on the origin perturbation (as on the CPU path).
+
+Co-Authored-By: Claude <noreply@anthropic.com>
+```
+merge: sync fix/ci-gates-code (collision matrix tests) into feat/gpu-…
+…
+9fe4e55
+```
+…stl-voxel
+```
+Hide details
+View details
+cxs503
+merged commit edc4f35
+into
+fix/ci-gates-code
+Aug 21, 2026
+2 of 4 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+cxs503
+mentioned this pull request
+Aug 21, 2026
+feat: A7 checkpoint convention + A4 GPU STL voxelisation + collision auto-discovery tests
+#200
+Merged
+cxs503
+deleted the
+feat/gpu-stl-voxel
+branch
+October 16, 2026 23:51
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+2 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

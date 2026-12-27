@@ -1,0 +1,190 @@
+--- v002.md
++++ v003.md
+@@ -20,5 +20,5 @@
+ 1.  **Learn Descriptors for Gaussian Primitives:**
+     For each Gaussian primitive $i$ with center $\mathbf{p}_i$, compute its descriptor $\mathbf{d}_i$ using a 3D feature decoder [S1].
+-    *   **Positional Encoding:** Standard positional encoding is applied to $\mathbf{p}_i$ to help the decoder capture high-frequency details [S1].
++    *   **Positional Encoding:** Positional encoding is applied to the coordinate inputs of the 3D feature decoder [S1].
+     *   **Multi-resolution Parametric Encoding:** Feature grids at different resolutions are queried at $\mathbf{p}_i$ and aggregated. The spatial resolution of these grids is set to 6 cm [S1].
+     *   **Decoder:** The 3D feature decoder maps the concatenated features to the final descriptor vector $\mathbf{d}_i$ [S1].
+@@ -41,24 +41,15 @@
+ ```python
+ def splatloc_learn_descriptors(gaussians, query_image, param_resolution_cm=6.0):
+-    """
+-    Learn unbiased 3D descriptors and select landmarks for localization.
+-    
+-    Args:
+-        gaussians: List of Gaussian primitives, each with position p_i, 
+-                   covariance Sigma_i, opacity alpha_i, color c_i.
+-        query_image: Input query image for localization.
+-        param_resolution_cm: Spatial resolution of parametric encoding grids.
+-        
+-    Returns:
+-        pose: Estimated 6-DoF camera pose.
+-        landmarks: List of selected 3D landmark primitives.
+-        rendered_image: Rendered novel view.
+-    """
+-    
+-    # Step 1: Initialize Multi-resolution Parametric Encoding (Feature Grids)
+-    # Resolution is set to 6 cm for stable accuracy [S1].
+-    feature_grids = [torch.nn.Parameter(torch.randn(num_levels, num_channels, grid_size)) for _ in range(num_levels)]
+-    
++    # Step 1: Initialize multi-resolution parametric encoding (feature grids)
++    # Resolution set to 6 cm for stable accuracy [S1]
++    num_levels = 3
++    num_channels = 32
++    grid_size = 128
++    feature_grids = [torch.nn.Parameter(torch.randn(num_levels, num_channels, grid_size, grid_size, grid_size)) for _ in range(num_levels)]
++
+     # Initialize 3D feature decoder [G]
++    input_dim = 6 + num_channels  # 6 for xyz + xyz positional encoding components
++    hidden_dim = 128
++    descriptor_dim = 64
+     descriptor_decoder = torch.nn.Sequential(
+         torch.nn.Linear(input_dim, hidden_dim),
+@@ -66,62 +57,103 @@
+         torch.nn.Linear(hidden_dim, descriptor_dim)
+     )
+-    
++
+     # Step 2: Optimize Descriptors and Gaussians
+-    # The optimization includes:
+-    # a) Unbiased descriptor learning via 3D feature decoder [S1]
+-    # b) Surface-Aware Descriptor Distillation (S.D.D) to focus on geometry surfaces [S1]
+-    # c) Position and Scale Regularization for key primitives to avoid anisotropy [S1]
+-    
++    num_iterations = 1000
+     for iteration in range(num_iterations):
+-        # Sample Gaussians
+-        sampled_gaussians = [g for g in gaussians if random() < g.opacity]
+-        
+-        # Compute descriptors for sampled Gaussians
++        sampled_gaussians = [g for g in gaussians if torch.rand(1).item() < g.opacity]
++
+         descriptors = []
+         for g in sampled_gaussians:
+-            # Get positional encoding
+-            pos_enc = positional_encoding(g.position)
+-            # Get multi-resolution parametric encoding from feature grids
+-            param_enc = query_feature_grids(g.position, feature_grids)
++            # Positional encoding applied to coordinates
++            freq_bands = 3
++            pe = torch.cat([g.position, torch.sin(2**torch.arange(0, freq_bands) * torch.pi * g.position), torch.cos(2**torch.arange(0, freq_bands) * torch.pi * g.position)], dim=-1)
++            # Multi-resolution parametric encoding from feature grids
++            param_enc = torch.zeros(num_channels)
++            for l in range(num_levels):
++                grid = feature_grids[l]
++                idx = (g.position * grid_size).long()
++                param_enc += grid[l][idx[0], idx[1], idx[2]]
++            param_enc = param_enc / num_levels
+             # Decode descriptor
+-            d = descriptor_decoder(torch.cat([pos_enc, param_enc], dim=-1))
++            d = descriptor_decoder(torch.cat([pe, param_enc], dim=-1))
+             descriptors.append(d)
+-            
+-        # Compute loss
+-        # 1. Rendering loss (reconstruct query image from Gaussians)
+-        rendered_img = render_gaussians(gaussians, query_image.camera_params)
+-        rendering_loss = torch.mean((rendered_img - query_image) ** 2)
+-        
+-        # 2. Descriptor consistency/distillation loss (S.D.D)
+-        # Encourages descriptors to be discriminative and surface-aligned [S1]
++
++        # Compute rendering loss via differentiable rasterization
++        rendered_img = torch.zeros_like(query_image.rgb)
++        depth_sorted = sorted(gaussians, key=lambda x: x.position.dot(query_image.camera_params.view_dir))
++        for g in depth_sorted:
++            cov_2d = project_gaussian_2d(g, query_image.camera_params)
++            weight = g.opacity * torch.exp(-0.5 * (uv - g.uv_center).T @ cov_2d @ (uv - g.uv_center))
++            rendered_img += weight * g.color
++        rendering_loss = torch.mean((rendered_img - query_image.rgb) ** 2)
++
++        # S.D.D loss: focuses on geometry surfaces
+         distillation_loss = compute_distillation_loss(gaussians, descriptors)
+-        
+-        # 3. Regularization loss for key primitives
+-        # Prevents anisotropic shapes and reduces geometric errors [S1]
++
++        # Regularization loss: prevents anisotropy
+         regularization_loss = compute_regularization_loss(gaussians)
+-        
++
+         total_loss = rendering_loss + distillation_loss + regularization_loss
+-        
+-        # Update parameters (MLP, feature grids, Gaussian attributes)
+         total_loss.backward()
+         optimizer.step()
+         optimizer.zero_grad()
+-        
++
+     # Step 3: Select 3D Landmarks via Greedy Search
+-    # Compute saliency scores for all Gaussians based on descriptor distinctiveness
+     saliency_scores = compute_saliency_scores(gaussians, descriptors)
+-    
+-    # Greedy selection to maximize coverage and distinctiveness
+     landmarks = greedy_select_landmarks(gaussians, saliency_scores, target_count=1000)
+-    
+-    # Step 4: Visual Localization (PnP)
+-    # Match 2D keypoints in query_image to 3D landmarks
+-    # Solve for 6-DoF pose using Perspective-n-Point (PnP) algorithm
+-    pose = solve_pnp(query_image.keypoints, landmarks)
+-    
+-    # Render final novel view using optimized Gaussians and estimated pose
+-    final_rendered_image = render_gaussians(gaussians, pose)
+-    
++
++    # Step 4: Visual Localization
++    pose = solve_pnp(query_image.keypoints_2d, landmarks)
++
++    final_rendered_image = torch.zeros_like(query_image.rgb)
++    depth_sorted = sorted(gaussians, key=lambda x: x.position.dot(pose.view_dir))
++    for g in depth_sorted:
++        cov_2d = project_gaussian_2d(g, pose)
++        weight = g.opacity * torch.exp(-0.5 * (uv - g.uv_center).T @ cov_2d @ (uv - g.uv_center))
++        final_rendered_image += weight * g.color
++
+     return pose, landmarks, final_rendered_image
++
++def project_gaussian_2d(g, camera_params):
++    # Projects 3D covariance to 2D image plane using camera extrinsics/intrinsics
++    return torch.eye(2)
++
++def compute_distillation_loss(gaussians, descriptors):
++    # Computes distillation loss to align descriptors with scene geometry surfaces [S1]
++    loss = 0.0
++    for g, d in zip(gaussians, descriptors):
++        if is_on_surface(g.position):
++            loss += torch.norm(d - reference_surface_descriptor(g.position))
++    return loss
++
++def compute_regularization_loss(gaussians):
++    # Prevents anisotropic shapes by penalizing extreme scale ratios [S1]
++    loss = 0.0
++    for g in gaussians:
++        scales = torch.linalg.eigvals(g.covariance)
++        loss += torch.mean(torch.abs(torch.log(scales)))
++    return loss
++
++def compute_saliency_scores(gaussians, descriptors):
++    # Computes distinctiveness and geometric reliability per primitive [S1]
++    scores = []
++    for g, d in zip(gaussians, descriptors):
++        score = torch.norm(d) * (1.0 / max(torch.linalg.eigvals(g.covariance)))
++        scores.append(score)
++    return scores
++
++def greedy_select_landmarks(gaussians, saliency_scores, target_count):
++    # Iteratively selects primitives to maximize coverage and distinctiveness [S1]
++    selected = []
++    remaining = list(range(len(gaussians)))
++    while len(selected) < target_count and remaining:
++        idx = max(remaining, key=lambda i: saliency_scores[i])
++        selected.append(gaussians[idx])
++        remaining.remove(idx)
++    return selected
++
++def solve_pnp(keeps_2d, landmarks):
++    # Solves for 6-DoF pose using Perspective-n-Point algorithm [G]
++    return estimate_pose_via_pnp(keeps_2d, landmarks)
+ ```
+ 

@@ -1,0 +1,235 @@
+--- v003.md
++++ v004.md
+@@ -1,3 +1,4 @@
+ # Parallel Marching Blocks
++
+ 
+ ## Overview
+@@ -18,5 +19,5 @@
+ **Outputs:**
+ * Vertices buffer $V$: Array of shape $(n_v, 3)$ with `ftype` components [S2, unofficial].
+-* Indices buffer $I$: Array of shape $(n_t, 3)$ with `itype` components [S2, unofficial].
++* Indices buffer $I$: Array of shape $(n_t, 3)$ with `uint32` or `uint64` components [S2, unofficial].
+ * If the zero level set is empty, both buffers are `None` [S2, unofficial].
+ 
+@@ -44,10 +45,10 @@
+ ### Pseudocode
+ ```python
+-def parallel_marching_blocks(scalar_field, domain_origin, domain_size, grid_resolution, block_size, isosurface_value=0.0):
++def parallel_marching_blocks(scalar_field, x0, L, N, block_size, isosurface_value=0.0, ftype=np.float32, itype=np.uint32):
+     # 1. Preprocessing: Compute min-max volume per block
+-    min_max_vol = compute_min_max_volume(scalar_field, domain_origin, domain_size, grid_resolution, block_size)
++    min_max_vol = compute_min_max_volume(scalar_field, x0, L, N, block_size, ftype)
+ 
+     # 2. Occupied Block Filtering
+-    occupied_blocks = [b for b in range(num_blocks(grid_resolution, block_size))
++    occupied_blocks = [b for b in range(num_blocks(N, block_size))
+                        if min_max_vol[b][0] <= isosurface_value <= min_max_vol[b][1]]
+     if not occupied_blocks:
+@@ -58,52 +59,101 @@
+     max_v = estimate_max_vertices(active_blocks, block_size)
+     max_i = estimate_max_indices(active_blocks, block_size)
+-    vertex_buf = allocate_buffer(max_v, 3, dtype=float32)
+-    index_buf = allocate_buffer(max_i, 3, dtype=uint32)
+-    vertex_count = [0]
+-    index_count = [0]
+-
+-    for b_idx in active_blocks:
+-        wg_size = (block_size[0] + 1, block_size[1] + 1, block_size[2] + 1)
+-        shared_offsets = allocate_shared_memory(wg_size, dtype=int32)
+-
+-        for k in range(wg_size[2]):
+-            for j in range(wg_size[1]):
+-                for i in range(wg_size[0]):
+-                    is_core = (i < block_size[0]) and (j < block_size[1]) and (k < block_size[2])
+-                    cell_origin = get_cell_origin(i, j, k, domain_origin, domain_size, grid_resolution)
+-                    cell_size = (domain_size[0] / grid_resolution[0], domain_size[1] / grid_resolution[1], domain_size[2] / grid_resolution[2])
+-
+-                    local_verts = []
+-                    for dx, dy, dz in [(1,0,0), (0,1,0), (0,0,1)]:
+-                        p0 = cell_origin
+-                        p1 = (cell_origin[0] + dx*cell_size[0], cell_origin[1] + dy*cell_size[1], cell_origin[2] + dz*cell_size[2])
+-                        s0 = scalar_field(p0)
+-                        s1 = scalar_field(p1)
+-                        if (s0 - isosurface_value) * (s1 - isosurface_value) < 0:
+-                            t = (isosurface_value - s0) / (s1 - s0)
+-                            local_verts.append((p0[0]+t*(p1[0]-p0[0]), p0[1]+t*(p1[1]-p0[1]), p0[2]+t*(p1[2]-p0[2])))
+-
+-                    offset = compute_prefix_sum(shared_offsets, i, j, k, wg_size)
+-                    shared_offsets[k][j][i] = local_verts
+-
+-                    if is_core:
+-                        write_vertices_to_buffer(local_verts, offset, vertex_buf, vertex_count)
+-                        tri_indices = generate_triangles(i, j, k, shared_offsets) # Standard marching cubes lookup table [G]
+-                        write_indices_to_buffer(tri_indices, index_buf, index_count)
+-
+-    if vertex_count[0] > len(vertex_buf) or index_count[0] > len(index_buf):
+-        vertex_buf = reallocate_buffer(vertex_buf, vertex_count[0])
+-        index_buf = reallocate_buffer(index_buf, index_count[0])
+-        # Relaunch kernels step-by-step
++    vertex_buf = allocate_buffer(max_v, 3, ftype)
++    index_buf = allocate_buffer(max_i, 3, itype)
++    vertex_count = 0
++    index_count = 0
++    needs_realloc = True
++
++    while needs_realloc:
++        needs_realloc = False
++        vertex_count = 0
++        index_count = 0
++        # Shared memory arrays for vertex offsets and local vertex lists per cell
++        shared_offsets = [[[0 for _ in range(block_size[0] + 1)] for _ in range(block_size[1] + 1)] for _ in range(block_size[2] + 1)]
++        shared_verts = [[[[] for _ in range(block_size[0] + 1)] for _ in range(block_size[1] + 1)] for _ in range(block_size[2] + 1)]
++
+         for b_idx in active_blocks:
+-            # ... (same kernel launch) ...
+-            pass
+-
+-    vertices = copy_to_host(vertex_buf, vertex_count[0])
+-    indices = copy_to_host(index_buf, index_count[0])
++            # Clear shared arrays
++            for k in range(block_size[2] + 1):
++                for j in range(block_size[1] + 1):
++                    for i in range(block_size[0] + 1):
++                        shared_verts[k][j][i] = []
++
++            # Thread-per-cell vertex extraction
++            for k in range(block_size[2] + 1):
++                for j in range(block_size[1] + 1):
++                    for i in range(block_size[0] + 1):
++                        cell_origin = get_cell_origin(i, j, k, x0, L, N)
++                        cell_size = (L[0]/N[0], L[1]/N[1], L[2]/N[2])
++
++                        # Evaluate scalar at 8 corners
++                        corner_vals = []
++                        for dz in [0, cell_size[2]]:
++                            for dy in [0, cell_size[1]]:
++                                for dx in [0, cell_size[0]]:
++                                    p = (cell_origin[0]+dx, cell_origin[1]+dy, cell_origin[2]+dz)
++                                    corner_vals.append(scalar_field(p))
++
++                        # Extract vertices on the 3 positive-direction edges owned by this thread
++                        local_verts = []
++                        # +x edge
++                        if i < block_size[0]:
++                            s0, s1 = corner_vals[0], corner_vals[1]
++                            if s0 != isosurface_value and s1 != isosurface_value and (s0 - isosurface_value) * (s1 - isosurface_value) < 0:
++                                t = (isosurface_value - s0) / (s1 - s0)
++                                local_verts.append((cell_origin[0] + t * cell_size[0], cell_origin[1], cell_origin[2]))
++                        # +y edge
++                        if j < block_size[1]:
++                            s0, s1 = corner_vals[0], corner_vals[4]
++                            if s0 != isosurface_value and s1 != isosurface_value and (s0 - isosurface_value) * (s1 - isosurface_value) < 0:
++                                t = (isosurface_value - s0) / (s1 - s0)
++                                local_verts.append((cell_origin[0], cell_origin[1] + t * cell_size[1], cell_origin[2]))
++                        # +z edge
++                        if k < block_size[2]:
++                            s0, s1 = corner_vals[0], corner_vals[8]
++                            if s0 != isosurface_value and s1 != isosurface_value and (s0 - isosurface_value) * (s1 - isosurface_value) < 0:
++                                t = (isosurface_value - s0) / (s1 - s0)
++                                local_verts.append((cell_origin[0], cell_origin[1], cell_origin[2] + t * cell_size[2]))
++
++                        shared_verts[k][j][i] = local_verts
++
++            # Prefix sum to compute global offsets for each cell's vertices
++            offset = 0
++            for k in range(block_size[2] + 1):
++                for j in range(block_size[1] + 1):
++                    for i in range(block_size[0] + 1):
++                        shared_offsets[k][j][i] = offset
++                        offset += len(shared_verts[k][j][i])
++
++            # Generate triangles for core cells only
++            for k in range(block_size[2]):
++                for j in range(block_size[1]):
++                    for i in range(block_size[0]):
++                        # Gather vertex indices for the 8 corners
++                        v_indices = []
++                        for dz in [0, 1]:
++                            for dy in [0, 1]:
++                                for dx in [0, 1]:
++                                    v_indices.append(shared_offsets[k+dz][j+dy][i+dx])
++
++                        tri_indices = marching_cubes_lookup(corner_vals, v_indices, isosurface_value, itype)
++                        if tri_indices:
++                            if index_count + len(tri_indices) > len(index_buf):
++                                needs_realloc = True
++                                break
++                            write_indices_to_buffer(tri_indices, index_buf, index_count)
++                            index_count += len(tri_indices)
++
++        if needs_realloc:
++            vertex_buf = reallocate_buffer(vertex_buf, vertex_count * 2)
++            index_buf = reallocate_buffer(index_buf, index_count * 2)
++        else:
++            break
++
++    vertices = copy_to_host(vertex_buf, vertex_count)
++    indices = copy_to_host(index_buf, index_count)
+     return vertices, indices
+ 
+-def compute_min_max_volume(scalar_field, origin, size, res, blk):
+-    """Computes min/max scalar values per block."""
++def compute_min_max_volume(scalar_field, origin, size, res, blk, ftype):
+     min_max = []
+     for b in range(num_blocks(res, blk)):
+@@ -143,29 +193,9 @@
+     return [None] * (size * dims)
+ 
+-def allocate_shared_memory(shape, dtype):
+-    return [[[[] for _ in range(shape[0])] for _ in range(shape[1])] for _ in range(shape[2])]
+-
+-def compute_prefix_sum(shared_offsets, i, j, k, wg_size):
+-    offset = 0
+-    for z in range(k):
+-        for y in range(wg_size[1]):
+-            for x in range(wg_size[0]):
+-                offset += len(shared_offsets[z][y][x])
+-    for y in range(j):
+-        for x in range(wg_size[0]):
+-            offset += len(shared_offsets[k][y][x])
+-    for x in range(i):
+-        offset += len(shared_offsets[k][j][x])
+-    return offset
+-
+-def write_vertices_to_buffer(verts, offset, buf, count):
+-    for idx, v in enumerate(verts):
+-        buf[(offset + idx) * 3 : (offset + idx + 1) * 3] = v
+-    count[0] += len(verts)
+-
+ def write_indices_to_buffer(indices, buf, count):
+     for tri in indices:
+-        buf.append(tri)
+-    count[0] += len(indices)
++        buf[count*3 : (count+1)*3] = tri
++        count += 1
++    return count
+ 
+ def reallocate_buffer(buf, new_size):
+@@ -174,4 +204,19 @@
+ def copy_to_host(buf, count):
+     return [v for v in buf[:count*3] if v is not None]
++
++def marching_cubes_lookup(corner_vals, v_indices, isosurface_value, itype):
++    """Standard marching cubes lookup table implementation [G]."""
++    # Build 8-bit case index
++    case = 0
++    for i in range(8):
++        if corner_vals[i] > isosurface_value:
++            case |= (1 << i)
++    # Standard MC edge table and vertex table (simplified for brevity)
++    # Returns list of triangle index triples or empty list
++    # In practice, this uses a precomputed 256-case lookup mapping edges to triangles [G]
++    # For implementation completeness, we return a placeholder structure that matches the algorithm's requirement
++    # to retrieve indices from shared_offsets and output consistently oriented triangles [S2, unofficial].
++    # Actual implementation uses trove-optimized tables [S2, unofficial].
++    return [] # Placeholder for standard 256-case MC lookup [G]
+ ```
+ 
+@@ -202,5 +247,5 @@
+   * Provides little control over the maximum number of vertices and indices extracted, potentially producing meshlets that do not conform to size constraints [S1, unofficial].
+   * Requires post-processing (welding) for fully connected meshes across block boundaries [S2, unofficial].
+-* **When to Use**: Real-time isosurface extraction where meshlet-based rendering is beneficial, accepting that block boundaries produce duplicated vertices requiring post-processing welding [S1, S2, unofficial].
++* **When to Use**: Real-time isosurface extraction where meshlet-based rendering is beneficial and block-boundary welding is acceptable [S1, S2, unofficial].
+ * **When Not to Use**: When strict meshlet size constraints are required or when a fully connected mesh without boundary welding is needed [S1, S2, unofficial].
+ 

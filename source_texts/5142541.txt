@@ -1,0 +1,179 @@
+Modular Minecraft server framework. Contribute to VoidMinecraft/VoidMC development by creating an account on GitHub.
+
+fix(world): VMC-ATP-019 stream chunks around a moving player by AdamBrutsaert · Pull Request #139 · VoidMinecraft/VoidMC · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+AdamBrutsaert
+commented
+Nov 19, 2026
+Copy link
+Copy Markdown
+Contributor
+VMC-ATP-019: Stream chunks around a moving player. Confirm that chunk loading and unloading follow the player's effective view distance while the player crosses chunk boundaries.
+Verdict: Partial, fixed here. Most of the behaviour already worked: the view distance is capped, chunks are forgotten behind the player, and the chunk-cache centre is sent before the chunks it covers. Two parts did not match the objective or the documented streaming rules:
+The join ignored the capped view distance. handle_finish_configuration sent the whole initial_chunk_radius square around spawn even when the player's effective view distance was smaller. On the next tick, stream_chunks forgot the extra ring. Two cases triggered it: a client asking for less than initial_chunk_radius, and a server view_distance below initial_chunk_radius. This is the leftover that fix(void): VMC-ATP-004 load the initial world #136 reported as out of its scope.
+New chunks did not always arrive nearest-first. When max_chunk_generations_per_tick held back an ungenerated chunk, stream_chunks still sent the cached chunks farther away in the same tick. This happens in ordinary play with the default cap of 8: walking out of the pre-generated spawn area mixes cached and fresh chunks. The documentation calls the pending chunks "the unsent tail … nearest-first". A chunk whose spawn was still pending had the same problem (two players needing the same fresh chunk in one tick).
+What changed
+void/src/systems/chunk.rs: once one chunk has to wait (send budget, generation cap, or spawn still pending), every farther chunk waits behind it for this tick. The effective view distance computation moved into effective_view_distance() (pub(crate)), which the join uses too.
+void/src/plugins/configuration.rs: the join radius is min(initial_chunk_radius, effective view distance). EffectiveViewDistance starts at that radius.
+Docs: reference/gameplay/world.md (the distance metric, the hold-back rule, the capped join, the Login fields) and reference/server/configuration.md (initial_chunk_radius is capped).
+Tests: 7 scenarios in the new void-e2e/tests/scenarios/atp_019_chunk_streaming.rs, plus one unit test in systems/chunk.rs.
+How the scenarios check streaming
+The distance metric is the one ChunkPos::chunks_in_radius and the docs use. The range is the Chebyshev square of radius effective view distance around the player's chunk. It is sent in increasing squared Euclidean distance from that chunk. Ties may come in any order.
+Each scenario replays its bot's SetChunkCacheCenter / LevelChunkWithLight / ForgetLevelChunk packets in arrival order, one server tick at a time (sync() and then replay, no sleeps). It checks every packet:
+every chunk is within the effective distance of the centre in force when it arrives (this also proves the centre came before the chunks that depend on it, which matters because a vanilla client drops chunks outside its cache radius around that centre);
+no chunk is sent while the client still holds it;
+squared distances never decrease between two centre or view-distance changes;
+a forget names a chunk the client holds and that is out of range.
+Batch framing packets are ignored, so the scenarios pass with or without #136.
+Expected results → evidence
+Clause
+Proven by
+Effective view distance = client request capped by the server's: client asks for more / less
+the_join_sends_only_the_capped_view_distance (client 8 vs server 3 → 3; client 2 vs server 3 → 2); existing world::chunks_follow_the_player_and_are_forgotten_behind_it (client 2 < server 6 while moving)
+The join sends nothing beyond the capped distance, so nothing is forgotten right after (fix 1)
+the_join_sends_only_the_capped_view_distance, which fails on main with chunk (-4, 0) arrived outside view distance 3 of centre (0, 0)
+Login carries the server's view distance (the client's cache radius) and simulation distance
+the_join_sends_only_the_capped_view_distance
+View distance changed mid-session through ClientInformation, shrinking and growing (capped)
+a_view_distance_change_mid_session_shrinks_and_grows_the_square: 4→2 forgets exactly the ring and sends nothing; a request of 12 grows to the cap 4, sending exactly the ring nearest-first and forgetting nothing; then 4→3; a later move keeps using 3
+The held set is exactly the square around the current chunk; chunks enter and leave (ForgetLevelChunk)
+every new scenario: after each step settle compares the client view and the replayed state with the square; existing world::chunks_follow_the_player_and_are_forgotten_behind_it
+Chunk-cache centre updated on each boundary crossing, before the chunks that depend on it
+every new scenario: exactly one centre per crossing, and the per-packet range check
+Cross ≥ 2 boundaries, straight and diagonal
+crossing_boundaries_straight_diagonally_and_in_one_jump: a diagonal walk of 2+2 chunks in half-chunk steps, then 2 chunks straight north, with the exact entering and leaving rows per crossing; existing test (3 chunks east)
+One move that jumps several chunks (teleport-like)
+crossing_boundaries_straight_diagonally_and_in_one_jump: the whole square is replaced, with exactly 25 forgets, 25 sends and one centre
+Back and forth across one boundary, repeatedly
+moving_back_and_forth_across_one_boundary: 8 crossings, each moving exactly one column in and one out; the re-sent chunks are byte-identical to their first send
+Nearest-first
+every new scenario; existing unit test budgeted_drain_sends_every_chunk_exactly_once_nearest_first_without_recomputing (stationary drain under a budget)
+Nearest-first under a per-tick send budget while the player keeps moving; chunks that fell out of range are never sent late
+a_send_budget_streams_nearest_first_and_drops_what_falls_out_of_range: ChunkSendBudget(1), 4 moves, each landing while the previous backlog is still pending (asserted from the replay); existing unit test moving_mid_backlog_rebuilds_the_range_around_the_new_chunk
+Nearest-first under the generation cap (fix 2)
+the_generation_cap_keeps_cached_chunks_behind_nearer_ungenerated_ones, which fails on main with chunk (5, -1) (squared distance 2) arrived after a farther one (squared distance 9). The jump in crossing_… and the far trip in returning_… fail on main too, with the default cap
+Nearest-first when a chunk's spawn is still pending (fix 2)
+unit test systems::chunk::tests::a_chunk_still_pending_spawn_holds_back_the_farther_ones. It needs two players streaming the same fresh chunk in the same tick, which an e2e test cannot arrange reliably
+Returning to a loaded area: a held chunk is not re-sent; a forgotten chunk comes back exactly once with the same content, including a block changed in between; no double forget and no forget without a send
+returning_to_a_forgotten_area_restores_it_once_with_its_changes: a partial-overlap return (the 10 held chunks are not re-sent) and a full return. The changed chunk is compared block for block with what the client held before forgetting it; every other re-sent chunk is compared byte for byte. The replay checks run on every packet, and assert_healthy reports no "sent twice" or "forget for unloaded chunk" anomaly
+Regressions injected to check the tests (each one reverted)
+Injected regression
+Failed
+Join radius not capped (fix 1 reverted)
+the_join_sends_only_the_capped_view_distance
+Hold-back removed (fix 2 reverted)
+the_generation_cap_…, crossing_…, returning_…, unit a_chunk_still_pending_spawn_…
+SetCenterChunk sent after the chunks of the tick
+6 of 7 scenarios (forgotten while still within view distance … of centre)
+Mid-session ClientInformation ignored (only the first one accepted)
+a_view_distance_change_mid_session_…
+Re-sent chunks rebuilt from the generator instead of the stored chunk (the change is lost)
+returning_…
+Old backlog kept after a move
+a_send_budget_… (chunk (5, 1) arrived outside view distance 4 of centre (4, 6))
+Held chunks re-sent on a move
+6 of 7 scenarios (re-sent while the client still holds it)
+Assumptions and judgment calls
+Distance metric for nearest-first: squared Euclidean distance from the player's chunk, as documented for chunks_in_radius. Equal distances may arrive in any order.
+Holding back every farther chunk behind one that must wait costs some throughput under the generation cap: cached chunks now wait behind generation, where vanilla sends whichever chunks are ready. I chose this because the objective and the docs both require nearest-first order.
+No lower bound of 2 on the client's view distance. Vanilla clamps a client's request to at least 2. The documented rule here is min(client, server), and a vanilla client cannot ask for less than 2, so I left it unchanged.
+SetChunkCacheRadius is never sent. That is fine while view_distance is fixed at startup. Login's chunk_radius is the server's view_distance, so a vanilla client keeps every chunk within max(2, view_distance) + 3 of the centre, which covers any effective distance. A plugin that changed ServerConfigResource::view_distance at runtime would also need to send that packet. Nothing does today.
+The join is a separate nearest-first sequence. When initial_chunk_radius is below the effective distance, streaming sends the rest of the range after the join. From a join radius of 3, a ring chunk such as (4, 0) then follows the join corner (3, 3), which is farther away. That ordering belongs to the join (VMC-ATP-004). These scenarios use a join that covers the whole effective range, or a join radius of 2, where no inversion exists.
+Conflicts with sibling PRs
+fix(void): VMC-ATP-027 generate optimized worlds #135 / fix(void): VMC-ATP-004 load the initial world #136 rewrite the for pos in spawn_chunk.chunks_in_radius(config.initial_chunk_radius) line in handle_finish_configuration. Resolving it is trivial: keep their join_chunks and build it from join_radius.
+In stream_chunks I only touch the effective-distance line, one new line before let budget, and lines inside the retain closure. fix(void): VMC-ATP-004 load the initial world #136's batch framing should merge cleanly, and its sent counter still counts only the chunks actually sent.
+Shared files: one mod line in void-e2e/tests/scenarios/main.rs. No harness files (void-e2e/src/*) changed.
+How to run
+```
+cargo test -p voidmc --lib systems::chunk
+cd void-e2e && cargo test atp_019   # unset RUSTUP_TOOLCHAIN if it overrides the pinned nightly
+```
+Checked: cargo fmt --all -- --check; cargo clippy -p voidmc --all-targets --all-features -- -D warnings; cargo test -p voidmc (454 lib tests pass); in void-e2e/: cargo fmt --check, cargo clippy --all-targets -- -D warnings and cargo test (18 scenarios pass; atp_019 was run 3 more times, all green).
+AdamBrutsaert
+added 2 commits
+November 19, 2026 01:23
+fix(world): stream chunks nearest-first and cap the join at the view …
+…
+2dbba10
+```
+…distance
+
+The join sent the whole initial_chunk_radius square even when the player's
+effective view distance was smaller, and the next streaming pass forgot the
+extra ring. Under the generation cap (or with a chunk still pending spawn),
+cached chunks farther away overtook nearer ones still waiting.
+
+Cap the join radius at the effective view distance, and once a chunk has to
+wait in stream_chunks hold back every farther one for the tick.
+```
+test(e2e): VMC-ATP-019 stream chunks around a moving player
+60d7d7c
+This was referenced Nov 19, 2026
+fix(config): VMC-ATP-024 configure the server through the config builder
+#161
+Merged
+ClientInformation is handled by two identical observers
+#188
+Closed
+Merge remote-tracking branch 'origin/main' into merge139
+…
+cdd60fa
+```
+# Conflicts:
+#	void-docs/docs/reference/gameplay/world.md
+#	void-e2e/tests/scenarios/main.rs
+#	void/src/plugins/configuration.rs
+#	void/src/systems/chunk.rs
+```
+AdamBrutsaert
+commented
+Nov 19, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+Merge-run note (coordinator): updated with main by one merge commit. Conflicts and how they were resolved:
+void/src/systems/chunk.rs: the production code merged automatically (fix(void): VMC-ATP-004 load the initial world #136's batch framing and this PR's hold-back touch different lines of stream_chunks). The conflict was in the test module only, where both PRs added a unit test at the same place; both are kept unchanged.
+void/src/plugins/configuration.rs: one line. main's structure from fix(void): VMC-ATP-027 generate optimized worlds #135/fix(void): VMC-ATP-004 load the initial world #136 is kept (join_chunks, join_chunk_count, one batch at join, the backlog for chunks missing from the spawn area) and it is now built from this PR's capped join radius: let join_chunks = spawn_chunk.chunks_in_radius(join_radius);. This is the only line of code that neither side had literally.
+void-docs/docs/reference/gameplay/world.md: this PR's nearest-first/hold-back bullet and fix(void): VMC-ATP-004 load the initial world #136's batch-framing bullet are both kept. One sentence written by fix(void): VMC-ATP-027 generate optimized worlds #135 was reworded because it was no longer true with this PR: the join sends the chunks within the join radius, i.e. initial_chunk_radius capped by the effective view distance (it used to say initial_chunk_radius).
+void-e2e/tests/scenarios/main.rs: the mod line.
+How the two designs fit: the chunks sent in a tick are always a nearest-first prefix (this PR), #136 wraps exactly that prefix in one batch, and the backlog holds the unsent tail in the same order, so the ordering and the backlog never disagree about which chunk is next. No assertion in any scenario was changed. atp_019, atp_004, atp_027, atp_003, atp_031_load and the other chunk scenarios pass, including three extra runs each of the first four; ci-ok is green.
+Left as it is: void-docs/docs/reference/gameplay/players.md (join sequence, step 6) still says "Initial chunks around spawn (initial_chunk_radius)" without mentioning the cap. It is incomplete rather than wrong; world.md has the full rule.
+Hide details
+View details
+AdamBrutsaert
+merged commit 2a1cc86
+into
+main
+Nov 19, 2026
+8 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+AdamBrutsaert
+deleted the
+__PK_ENTROPY_0b68cc993eab__
+branch
+November 19, 2026 17:00
+AdamBrutsaert
+mentioned this pull request
+Nov 19, 2026
+Docs: five passages left inaccurate after the ATP merges
+#201
+Closed
+5 tasks
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

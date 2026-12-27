@@ -1,0 +1,2352 @@
+# flux-metal-ops
+
+Differentiable Gaussian rasterization on Apple Silicon, split into separately
+installable license scopes. This repository includes **no training pipeline**,
+models, datasets, service configuration, credentials or pretrained binaries.
+
+| Distribution | What it provides | License |
+|---|---|---|
+| `flux-metal-ops` | Projected 2D Gaussian blend/VJP, CPU staging bridge, build/cache, validation and generic orchestration | Apache-2.0; see LICENSE and NOTICE |
+| `flux-metal-ops-research` | 3D projection/VJP, precise ellipse tile selection, SH, numerical reference and compatibility API | Original Gaussian-Splatting research/evaluation terms; see packages/research/LICENSE.md |
+
+The root LICENSE **does not cover the research companion**. Installing both
+provides the complete differentiable 3D renderer with the retained research
+restrictions. File counts or lines of Apache code do not remove those conditions.
+The core alone accepts already projected means/conics and caller-generated,
+depth-sorted tile bins; it is not a complete 3D renderer or a trainer.
+
+## Install from source
+
+Validated: Apple Silicon, Python 3.11.13, PyTorch 2.14.0, Xcode 15.4 with Metal
+compiler, macOS SDK 14.5. Other versions are not yet validated. Dependencies are
+PyTorch and ninja; the first native call builds sources in a fingerprinted cache.
+No CUDA dependency, prebuilt `.metallib`, hidden trainer path or CPU fallback.
+
+```sh
+# Apache projected core only:
+python -m pip install .
+python examples/projected.py
+
+# Full 3D renderer: read and accept the companion's license first.
+python -m pip install . ./packages/research
+python examples/synthetic.py
+```
+
+Offline: build the two wheels separately and install them together from a locked
+wheelhouse with matching versions `0.1.0a2`; native compilation still needs Xcode,
+PyTorch headers and ninja. The optional `research` extra names the companion;
+no package registry release is claimed by this local repository.
+
+## APIs and contracts
+
+`blend_tiles` takes float32 MPS tensors: means2d `[N,2]`, conics `[N,3]` in `(a,b,c)`
+order, RGB `[N,3]`, opacity `[N]`/`[N,1]`, fixed background `[3]`. Supply flattened
+row-major 16x16 tile bins as integer `point_indices`, `starts`, `counts` on CPU or
+MPS. `starts/counts` each have exactly `ceil(W/16)*ceil(H/16)` entries; empty
+tiles have count zero. Each range must be contiguous and already ordered front to back. Returns
+`[3,H,W]`, owns its storage and supports first derivatives of all four point inputs.
+Pixel alpha threshold is 1/255, cap .99 with straight-through alpha derivative;
+transmission stop threshold is 1e-4. These are the retained numerical contract,
+not a claim of exact gsplat semantics. See `examples/projected.py`.
+
+With the companion installed, the compatibility API is:
+
+```python
+from flux_metal_ops import GaussianRasterizationSettings, GaussianRasterizer
+```
+
+The full API preserves four-channel screen gradients (signed x/y and accumulated
+absolute x/y) required for densification. Camera/background settings are fixed;
+trainable settings are rejected. Float inputs must share a device and dtype.
+`backend="metal_native"` fails if MPS is unavailable; `backend="reference"` is an
+explicit Torch numerical reference. Metric statistics use the explicit Torch
+path, not a claim of fully native execution. Precomputed covariance requires
+`projection_backend="torch"`. Diagnostic radii/metrics are non-differentiable.
+Default outputs own storage. Optional `RasterizationContext(reuse_canvas=True)`
+is for strictly sequential streaming; consume a frame before reusing its canvas.
+The native staging bridge is serialized; this is not a concurrent training API.
+
+`python -m flux_metal_ops.build` builds only Apache sources. Research geometry is
+compiled lazily into a different artifact when explicitly requested by full 3D
+execution. `METAL_OPS_CACHE` selects the cache. Build manifests include source,
+compiler, dependency and binary hashes; mismatched cached artifacts fail closed.
+
+See THIRD_PARTY.md for pinned upstream sources and license scope, VALIDATION.md
+for measured coverage, and the Git repository's provenance/ for the source inventory (not shipped in the core sdist). This is a local
+pre-release; no external publication has been performed.
+
+Compatibility changes from a1: full-renderer names require explicit imports and
+are intentionally omitted from `import *` in the core-only package. Image sizes
+and chunk budgets must be Python integers; `mult` must be finite and positive;
+metric maps must be float32 on the input device. Unsupported settings gradients
+are rejected instead of silently returning no gradient. Directly importing the
+internal `flux_metal_ops.rasterizer` module requires the companion; prefer the
+public imports above. The research extra resolves only when matching wheels are
+available in an explicitly configured wheelhouse until a registry release exists.
+
+The saturated/early-stop background VJP is corrected relative to a1. Forward
+images are unchanged; nonblack-background gradients in that previously untested
+branch may change. See VALIDATION.md for the failing oracle and regression scope.
+
+### examples/projected.py
+```
+# SPDX-License-Identifier: Apache-2.0
+"""Core-only example: caller supplies projection and depth-sorted tile bins."""
+import torch
+from flux_metal_ops import blend_tiles
+xy=torch.tensor([[8.,8.]],device="mps",requires_grad=True)
+image=blend_tiles(xy,torch.tensor([[.1,0.,.1]],device="mps"),
+    torch.tensor([[1.,.2,.1]],device="mps"),torch.tensor([.5],device="mps"),
+    torch.tensor([0]),torch.tensor([0]),torch.tensor([1]),
+    image_width=16,image_height=16,background=torch.zeros(3,device="mps"))
+image.sum().backward()
+print(image.shape,xy.grad)
+```
+
+### examples/synthetic.py
+```
+# SPDX-License-Identifier: Apache-2.0
+"""Render synthetic Gaussians and differentiate without any trainer/dataset."""
+import torch
+from flux_metal_ops import GaussianRasterizationSettings, GaussianRasterizer
+
+def main():
+    if not torch.backends.mps.is_available():
+        raise RuntimeError("This example requires an Apple Silicon MPS device")
+    device="mps"
+    xyz=torch.tensor([[0.,0.,3.],[.3,.1,3.2]],device=device,requires_grad=True)
+    rgb=torch.tensor([[.9,.2,.1],[.1,.4,.9]],device=device,requires_grad=True)
+    opacity=torch.full((2,1),.6,device=device,requires_grad=True)
+    scale=torch.full((2,3),.15,device=device,requires_grad=True)
+    rotation=torch.tensor([[1.,0.,0.,0.]]*2,device=device,requires_grad=True)
+    screen=torch.zeros(2,4,device=device,requires_grad=True)
+    view=torch.eye(4,device=device)
+    projection=torch.zeros(4,4,device=device)
+    projection[0,0]=projection[1,1]=1.
+    projection[2,2]=100./99.99;projection[2,3]=1.;projection[3,2]=-1./99.99
+    settings=GaussianRasterizationSettings(
+        image_height=64,image_width=64,tanfovx=1.,tanfovy=1.,
+        bg=torch.zeros(3,device=device),scale_modifier=1.,
+        viewmatrix=view,projmatrix=projection,sh_degree=0,
+        campos=torch.zeros(3,device=device),mult=.5,
+        prefiltered=False,debug=True,get_flag=False,metric_map=None)
+    image,radii,_=GaussianRasterizer(settings)(
+        means3D=xyz,means2D=screen,colors_precomp=rgb,
+        opacities=opacity,scales=scale,rotations=rotation)
+    image.square().mean().backward()
+    print({"image_shape":list(image.shape),"radii":radii.detach().cpu().tolist(),
+           "position_gradient_norm":xyz.grad.norm().item(),
+           "screen_gradient_shape":list(screen.grad.shape)})
+
+if __name__=="__main__":
+    main()
+```
+
+### tools/test_verify_release.py
+```
+# SPDX-License-Identifier: Apache-2.0
+"""CPU-only regression checks for stale and altered distribution contents."""
+import importlib.util
+import io
+from pathlib import Path
+import tarfile
+import tempfile
+import unittest
+from unittest.mock import patch
+import zipfile
+
+SPEC = importlib.util.spec_from_file_location("verify_release", Path(__file__).with_name("verify_release.py"))
+verify = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(verify)
+
+class ReleaseBoundaryTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.directory = Path(self.tmp.name)
+
+    def files(self, research=False):
+        base = verify.ROOT / 'packages/research' if research else verify.ROOT
+        files = {name: (base/'src'/name).read_bytes()
+                 for name in verify.implementation_files(research)}
+        name = 'flux_metal_ops_research' if research else 'flux_metal_ops'
+        meta = name + '-0.1.0a2.dist-info/'
+        expression = 'LicenseRef-Gaussian-Splatting' if research else 'Apache-2.0'
+        files[meta+'METADATA'] = ('License-Expression: '+expression+'\n').encode()
+        license_name = 'LICENSE.md' if research else 'LICENSE'
+        files[meta+'licenses/'+license_name] = (base/license_name).read_bytes()
+        files[meta+'licenses/NOTICE'] = (base/'NOTICE').read_bytes()
+        return files
+
+    def archive(self, files, research=False, sdist=False):
+        stem = ('flux_metal_ops_research' if research else 'flux_metal_ops')+'-0.1.0a2'
+        path = self.directory/(stem+('.tar.gz' if sdist else '-py3-none-any.whl'))
+        if sdist:
+            with tarfile.open(path, 'w:gz') as archive:
+                for name, data in files.items():
+                    if '.dist-info/' in name:
+                        name = 'PKG-INFO' if name.endswith('METADATA') else name.split('/licenses/')[-1]
+                    else:
+                        name = 'src/'+name
+                    item = tarfile.TarInfo(stem+'/'+name)
+                    item.size = len(data)
+                    archive.addfile(item, io.BytesIO(data))
+        else:
+            with zipfile.ZipFile(path, 'w') as archive:
+                for name, data in files.items(): archive.writestr(name, data)
+        return path
+
+    def test_clean_core_and_research_archives(self):
+        for research in [False, True]:
+            for sdist in [False, True]:
+                with self.subTest(research=research, sdist=sdist):
+                    verify.artifact_check(self.archive(self.files(research), research, sdist))
+
+    def test_unknown_implementation_rejected(self):
+        for extra in ['kernels.metal', 'renamed.metal', 'legacy.py', 'extra.mm']:
+            for sdist in [False, True]:
+                with self.subTest(extra=extra, sdist=sdist):
+                    files = self.files()
+                    files['flux_metal_ops/'+extra] = b'stale implementation'
+                    with self.assertRaisesRegex(RuntimeError, 'whitelist'):
+                        verify.artifact_check(self.archive(files, sdist=sdist))
+
+    def test_changed_allowed_shader_rejected(self):
+        files = self.files()
+        files['flux_metal_ops/blend.metal'] += b'\n// stale content\n'
+        with self.assertRaisesRegex(RuntimeError, 'hash mismatch'):
+            verify.artifact_check(self.archive(files))
+
+    def test_missing_implementation_rejected(self):
+        files = self.files()
+        del files['flux_metal_ops/blend.metal']
+        with self.assertRaisesRegex(RuntimeError, 'whitelist'):
+            verify.artifact_check(self.archive(files))
+
+    def test_research_unknown_implementation_rejected(self):
+        files = self.files(True)
+        files['flux_metal_ops_research/legacy.py'] = b'old'
+        with self.assertRaisesRegex(RuntimeError, 'whitelist'):
+            verify.artifact_check(self.archive(files, research=True))
+
+    def test_stale_build_tree_rejected(self):
+        provenance = self.directory/'provenance'
+        provenance.mkdir()
+        (provenance/'partition.json').write_bytes((verify.ROOT/'provenance/partition.json').read_bytes())
+        cache = self.directory/'build/lib/flux_metal_ops'
+        cache.mkdir(parents=True)
+        with patch.object(verify, 'ROOT', self.directory):
+            verify.check_build_residue()
+            (cache/'kernels.metal').write_text('stale')
+            with self.assertRaisesRegex(RuntimeError, 'Stale build residue'):
+                verify.check_build_residue()
+
+if __name__ == '__main__':
+    unittest.main()
+```
+
+### tools/verify_release.py
+```
+# SPDX-License-Identifier: Apache-2.0
+"""Check source inventory and separately built distribution boundaries; no network."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import tarfile
+import zipfile
+
+ROOT=Path(__file__).resolve().parents[1]
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+def implementation_files(research):
+    prefix = 'packages/research/src/' if research else 'src/'
+    record = json.loads((ROOT/'provenance/partition.json').read_text())
+    return {entry['path'][len(prefix):]: entry['sha256']
+            for entry in record['files'] if entry['path'].startswith(prefix)}
+
+def check_build_residue():
+    for research, base in [(False, ROOT), (True, ROOT/'packages/research')]:
+        expected = implementation_files(research)
+        lib = base/'build/lib'
+        for path in lib.rglob('*'):
+            if path.is_file():
+                relative = path.relative_to(lib).as_posix()
+                if relative not in expected or sha(path.read_bytes()) != expected[relative]:
+                    raise RuntimeError('Stale build residue; remove build/ before packaging: '+relative)
+
+def source_check():
+    record=json.loads((ROOT/'provenance/partition.json').read_text())
+    expected={entry['path'] for entry in record['files']}
+    actual={str(p.relative_to(ROOT)) for p in ROOT.rglob('*') if p.is_file() and not any(x in {'.git','build','dist','__pycache__','.pytest_cache'} or x.endswith('.egg-info') for x in p.relative_to(ROOT).parts)}
+    actual.discard('provenance/partition.json')
+    if actual!=expected:
+        raise RuntimeError('Source whitelist differs: '+repr(sorted(actual^expected)))
+    for entry in record['files']:
+        p=ROOT/entry['path']
+        if sha(p.read_bytes())!=entry['sha256']:
+            raise RuntimeError('Source inventory mismatch: '+entry['path'])
+    if sha((ROOT/'packages/research/LICENSE.md').read_bytes())!='cd5c95b3cfff3acc1bd412420c770f88809331c3db6872df11a970147aa8e81f':
+        raise RuntimeError('Original research license changed')
+    check_build_residue()
+    return len(record['files'])
+
+def artifact_check(path):
+    path=Path(path)
+    if path.suffix=='.whl':
+        with zipfile.ZipFile(path) as archive:
+            files={n:archive.read(n) for n in archive.namelist() if not n.endswith('/')}
+    elif path.name.endswith('.tar.gz'):
+        with tarfile.open(path) as archive:
+            files={n.name:archive.extractfile(n).read() for n in archive.getmembers() if n.isfile()}
+    else:raise ValueError('Expected wheel or sdist')
+    research=path.name.startswith('flux_metal_ops_research-')
+    if not research and not path.name.startswith('flux_metal_ops-'):
+        raise ValueError('Not a flux-metal-ops artifact')
+    if any(n.endswith(('.metallib','.so','.pth','.mp4','.sqlite')) for n in files):
+        raise RuntimeError('Runtime data/binary in artifact')
+    license_name='/LICENSE.md' if research else '/LICENSE'
+    license_data=[data for name,data in files.items() if name.endswith(license_name)]
+    expected='cd5c95b3cfff3acc1bd412420c770f88809331c3db6872df11a970147aa8e81f' if research else 'c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4'
+    if len(license_data)!=1 or sha(license_data[0])!=expected or not any(n.endswith('/NOTICE') for n in files):
+        raise RuntimeError('Missing or changed license/notice')
+    if not research and any('flux_metal_ops_research/' in n or '/packages/' in n or n.endswith('/geometry.metal') for n in files):
+        raise RuntimeError('Restricted implementation in Apache artifact')
+    # Package implementation must match the scope inventory exactly. Checking
+    # only known restricted filenames misses renamed or stale build outputs.
+    expected_files = implementation_files(research)
+    package = 'flux_metal_ops_research' if research else 'flux_metal_ops'
+    implementation = {}
+    for name, data in files.items():
+        parts = Path(name).parts
+        if package in parts:
+            start = parts.index(package)
+            relative = '/'.join(parts[start:])
+            if relative in implementation:
+                raise RuntimeError('Duplicate implementation file: '+relative)
+            implementation[relative] = sha(data)
+    if set(implementation) != set(expected_files):
+        raise RuntimeError('Implementation whitelist differs: '+repr(sorted(set(implementation)^set(expected_files))))
+    for name, expected_hash in expected_files.items():
+        if implementation[name] != expected_hash:
+            raise RuntimeError('Implementation hash mismatch: '+name)
+    metadata='\n'.join(v.decode() for k,v in files.items() if k.endswith(('/METADATA','/PKG-INFO')))
+    expected_expression='LicenseRef-Gaussian-Splatting' if research else 'Apache-2.0'
+    if 'License-Expression: '+expected_expression not in metadata:
+        raise RuntimeError('Incorrect license metadata')
+    return {'file':path.name,'sha256':sha(path.read_bytes()),'files':len(files),'scope':expected_expression}
+
+if __name__=='__main__':
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('artifacts',nargs='*',type=Path);args=p.parse_args()
+    print(json.dumps({'source_files':source_check(),'artifacts':[artifact_check(x) for x in args.artifacts]},indent=2))
+```
+
+### src/flux_metal_ops/__init__.py
+```
+# SPDX-License-Identifier: Apache-2.0
+"""Apache projected blend core; optional full 3D research renderer."""
+__version__="0.1.0a2"
+from .context import RasterizationContext
+from ._native import call_counts,bridge_stats,metal_mem
+from .blend import blend_tiles
+__all__=["blend_tiles","RasterizationContext","call_counts","bridge_stats","metal_mem"]
+
+def __getattr__(name):
+    if name in ("GaussianRasterizationSettings","GaussianRasterizer"):
+        try:
+            from importlib import import_module
+            module=import_module("flux_metal_ops_research.rasterizer_api")
+        except ModuleNotFoundError as exc:
+            if exc.name and exc.name.startswith("flux_metal_ops_research"):
+                raise ImportError("Full 3D rasterization requires flux-metal-ops-research; its research/evaluation license applies. Core blend_tiles remains Apache-2.0.") from exc
+            raise
+        return getattr(module,name)
+    raise AttributeError(name)
+```
+
+### src/flux_metal_ops/_native.py
+```
+# SPDX-License-Identifier: Apache-2.0
+"""Internal serialized CPU-staging bridge. No trainer configuration."""
+import threading
+from functools import wraps
+import torch
+_LIB = None
+_RESEARCH_LOADED = False
+_LOCK = threading.RLock()
+def _serialized(fn):
+    @wraps(fn)
+    def call(*args, **kwargs):
+        with _LOCK:
+            return fn(*args, **kwargs)
+    return call
+@_serialized
+def _build(research=False):
+    global _LIB, _RESEARCH_LOADED
+    if _LIB is None:
+        from .build import load_bridge
+        _LIB = load_bridge()
+    if research and not _RESEARCH_LOADED:
+        from .build import build_research
+        record = build_research()
+        _LIB.set_research_metallib_path(record["artifacts"]["metallib"])
+        _RESEARCH_LOADED = True
+    return _LIB
+@_serialized
+def call_counts():
+    lib = _build()
+    return lib.fwd_call_count(), lib.bwd_call_count()
+@_serialized
+def _prep_blend_cpu(conic_a, conic_b, conic_c, opacities, colors, x_pix, y_pix,
+                    bg, point_list):
+    """公共 prep: 9 个 blend 输入的 CPU contiguous 快照。
+
+    fwd 与 bwd 输入是同一批张量 (ctx.metal_nodes), 且 fwd 后无写操作,
+    bwd 复用 fwd 的快照可省一次完整 .cpu() 桥接 (~4ms/步, F1 归因)。
+    """
+    i32 = torch.int32
+
+    def cpu32(t):
+        t = t.detach().cpu().contiguous()
+        return t.to(i32) if t.dtype != i32 else t
+
+    return {
+        "ca": conic_a.detach().cpu().contiguous(),
+        "cb": conic_b.detach().cpu().contiguous(),
+        "cc": conic_c.detach().cpu().contiguous(),
+        "op": opacities.detach().cpu().contiguous(),
+        "col": colors.detach().cpu().contiguous(),
+        "xp": x_pix.detach().cpu().contiguous(),
+        "yp": y_pix.detach().cpu().contiguous(),
+        "bgc": bg.detach().cpu().contiguous(),
+        "pl": cpu32(point_list),
+    }
+
+
+
+@_serialized
+def blend_frame_fwd(conic_a, conic_b, conic_c, opacities, colors, x_pix, y_pix,
+                    bg, point_list, chunks, cpu_prep=None):
+    """frame 级批量前向。chunks: [(st, cnt, px_x, px_y, K), ...] (point_list 整帧共享)。
+
+    返回 (c_out_flat, prep_dict); prep_dict 供同帧 bwd 复用 (rasterizer 存 ctx)。
+    """
+    lib = _build()
+    dev = conic_a.device
+    i32 = torch.int32
+
+    def cpu32(t):
+        t = t.detach().cpu().contiguous()
+        return t.to(i32) if t.dtype != i32 else t
+
+    p = cpu_prep if cpu_prep is not None else _prep_blend_cpu(
+        conic_a, conic_b, conic_c, opacities, colors, x_pix, y_pix, bg, point_list)
+    ca, cb, cc, op, col = p["ca"], p["cb"], p["cc"], p["op"], p["col"]
+    xp, yp, bgc, pl = p["xp"], p["yp"], p["bgc"], p["pl"]
+
+    # B1-08d: 块张量已全 CPU (rasterizer 侧直构), cat 零 GPU 记账
+    st_flat = cpu32(torch.cat([c[0] for c in chunks]))
+    cnt_flat = cpu32(torch.cat([c[1] for c in chunks]))
+    pxx_flat = cpu32(torch.cat([c[2] for c in chunks]).reshape(-1))
+    pxy_flat = cpu32(torch.cat([c[3] for c in chunks]).reshape(-1))
+    offs, ks = [], []
+    total = 0
+    for (st, cnt, pxx, pxy, K) in chunks:
+        ks.append(K); offs.append(total)
+        total += st.shape[0]
+    (c_out_flat,) = lib.blend_frame_fwd(
+        ca, cb, cc, op, col, xp, yp, bgc, pl,
+        st_flat, cnt_flat, pxx_flat, pxy_flat,
+        torch.tensor(offs, dtype=torch.int64), torch.tensor(ks, dtype=torch.int64))
+    # B1-08d: c_flat 保持 CPU; torch MPS allocator 缓存治理 (对账实测:
+    # Metal 总量==driver, 泄漏全在 torch allocator 缓存段而非 pool)
+    return c_out_flat, p  # [total,256,3] CPU, prep 供 bwd 复用
+
+
+
+@_serialized
+def blend_frame_bwd(conic_a, conic_b, conic_c, opacities, colors, x_pix, y_pix,
+                    bg, point_list, chunks, go, cpu_prep=None):
+    """frame 级批量反向。chunks 同上; go: [3,H,W] 整帧梯度 (v_canvas)。
+
+    内部单次大 gather 切出全部块像素 (原 106 次逐块切片)。
+    返回整帧累加 (v_conic [3,P], v_xy [2,P], v_xy_abs [2,P], v_rgb [3,P], v_op [P])。
+    cpu_prep: 同帧 fwd 的 prep 快照, 命中则跳过重复 .cpu() 桥接。
+    """
+    lib = _build()
+    dev = conic_a.device
+    i32 = torch.int32
+
+    def cpu32(t):
+        t = t.detach().cpu().contiguous()
+        return t.to(i32) if t.dtype != i32 else t
+
+    p = cpu_prep if cpu_prep is not None else _prep_blend_cpu(
+        conic_a, conic_b, conic_c, opacities, colors, x_pix, y_pix, bg, point_list)
+    ca, cb, cc, op, col = p["ca"], p["cb"], p["cc"], p["op"], p["col"]
+    xp, yp, bgc, pl = p["xp"], p["yp"], p["bgc"], p["pl"]
+
+    # B1-08d: 全 CPU 数据流 (块张量/go 均已 CPU; MPS 变尺寸中间张量=0)
+    pxy_flat = cpu32(torch.cat([c[3] for c in chunks]).reshape(-1))
+    pxx_flat = cpu32(torch.cat([c[2] for c in chunks]).reshape(-1))
+    v_full = go[:, pxy_flat.view(-1, 256), pxx_flat.view(-1, 256)]  # [3,total,256] CPU gather
+    st_flat = cpu32(torch.cat([c[0] for c in chunks]))
+    cnt_flat = cpu32(torch.cat([c[1] for c in chunks]))
+    ks, offs = [], []
+    total = 0
+    for (st, cnt, pxx, pxy, K) in chunks:
+        ks.append(K); offs.append(total)
+        total += st.shape[0]
+    v_flat = v_full.permute(1, 2, 0).reshape(-1).contiguous()  # [total,256,3] CPU
+    outs = lib.blend_frame_bwd(
+        ca, cb, cc, op, col, xp, yp, bgc, pl,
+        st_flat, cnt_flat, pxx_flat, pxy_flat,
+        torch.tensor(offs, dtype=torch.int64), torch.tensor(ks, dtype=torch.int64), v_flat)
+    return [o.to(dev) for o in outs]
+
+
+
+@_serialized
+def bridge_stats():
+    """(帧数, stage_µs累计, wait_µs累计, unstage_µs累计)"""
+    return _build().bridge_stats()
+
+
+
+@_serialized
+def snugbox_tile_instances(px, py, conic_a, conic_b, conic_c, opacities,
+                           depth, mult, grid_x, grid_y, in_frustum):
+    """B2 刀2: SNUGBOX/AccuTile tile_instances 的 Metal 三 pass 版。
+
+    输入张量在 DEVICE 上; 与 blend 一致走 CPU 桥 (lib 层 memcpy 不直接吃 MPS
+    张量, 实测 MPS data_ptr 直读段错误)。中间 at:: ops 全 CPU (µs 级)。
+    返回 (keys[R] int64, gauss_ids[R] int64, tiles_per_g[P] int64) 在 dev 上,
+    语义逐位对齐 rasterizer_mps._tile_instances (torch 路径)。
+    """
+    lib = _build(research=True)
+    dev = px.device
+
+    def prep(t):
+        return t.detach().cpu().contiguous()
+
+    infr = in_frustum.detach().cpu().to(torch.uint8).contiguous() if in_frustum is not None \
+        else torch.ones(px.shape[0], dtype=torch.uint8)
+    keys, gids, tpg = lib.snugbox_tile_instances(
+        prep(px), prep(py), prep(conic_a), prep(conic_b), prep(conic_c),
+        prep(opacities), infr, prep(depth), float(mult), int(grid_x), int(grid_y))
+    return keys.to(dev), gids.to(dev), tpg.to(dev)
+
+
+
+@_serialized
+def project_bwd(means3D, scales, rotations, viewmatrix, projmatrix,
+                v_x, v_y, v_ca, v_cb, v_cc, W, H, tanfovx, tanfovy):
+    """B2 刀3: 投影解析 vjp (v_x/v_y/v_conic → v_means/v_scales/v_rotations)。"""
+    lib = _build(research=True)
+
+    def prep(t):
+        return t.detach().cpu().contiguous()
+
+    vm, vs, vr = lib.project_bwd(
+        prep(means3D), prep(scales), prep(rotations),
+        prep(viewmatrix), prep(projmatrix),
+        prep(v_x), prep(v_y), prep(v_ca), prep(v_cb), prep(v_cc),
+        int(W), int(H), float(tanfovx), float(tanfovy))
+    dev = means3D.device
+    return vm.to(dev), vs.to(dev), vr.to(dev)
+
+
+
+@_serialized
+def metal_mem():
+    return _build().metal_mem()
+```
+
+### src/flux_metal_ops/_validation.py
+```
+# SPDX-License-Identifier: Apache-2.0
+"""Fail before FFI on unsupported input combinations."""
+import math
+import torch
+
+def validate_rasterization(s, means, means2d, shs, colors, opacities, scales, rotations, covariance):
+    if s.backend not in ("metal_native", "reference"):
+        raise ValueError("backend must be metal_native or reference")
+    if s.tile_backend not in ("metal", "torch") or s.projection_backend not in ("metal", "torch"):
+        raise ValueError("Invalid explicit tile/projection implementation")
+    if s.backend == "metal_native" and (means.device.type != "mps" or not torch.backends.mps.is_available()):
+        raise RuntimeError("metal_native requires MPS input/device; no implicit fallback")
+    if s.backend == "metal_native" and s.projection_backend == "metal" and covariance is not None:
+        raise ValueError("Precomputed covariance requires explicit projection_backend='torch'")
+    if any(type(v) is not int for v in (s.image_height,s.image_width,s.max_blend_pairs)) or s.image_height <= 0 or s.image_width <= 0 or s.max_blend_pairs < 256:
+        raise ValueError("Positive image dimensions and max_blend_pairs >= 256 required")
+    for x in (s.tanfovx, s.tanfovy, s.scale_modifier, s.mult):
+        if not math.isfinite(x) or x <= 0:
+            raise ValueError("Invalid camera or scale modifier")
+    if not 0 <= s.sh_degree <= 3:
+        raise ValueError("SH degree must be between 0 and 3")
+    if means.ndim != 2 or means.shape[1] != 3:
+        raise ValueError("means3D must have shape [N,3]")
+    n = means.shape[0]
+    inputs = [("means3D", means, (n,3)), ("means2D", means2d, (n,4)),
+              ("background", s.bg, (3,)), ("view", s.viewmatrix, (4,4)),
+              ("projection", s.projmatrix, (4,4)), ("camera", s.campos, (3,))]
+    if opacities is None or tuple(opacities.shape) not in ((n,), (n,1)):
+        raise ValueError("opacities must have shape [N] or [N,1]")
+    inputs.append(("opacities", opacities, tuple(opacities.shape)))
+    if shs is not None:
+        if shs.ndim != 3 or shs.shape[0] != n or shs.shape[2] != 3 or shs.shape[1] < (s.sh_degree+1)**2:
+            raise ValueError("SH coefficients shape mismatch")
+        inputs.append(("shs", shs, tuple(shs.shape)))
+    if colors is not None: inputs.append(("colors", colors, (n,3)))
+    if covariance is not None: inputs.append(("covariance", covariance, (n,6)))
+    if scales is not None: inputs.append(("scales", scales, (n,3)))
+    if rotations is not None: inputs.append(("rotations", rotations, (n,4)))
+    for t in (s.bg,s.viewmatrix,s.projmatrix,s.campos):
+        if t.requires_grad:
+            raise ValueError("Trainable camera/background settings are not supported")
+    for name,t,shape in inputs:
+        if tuple(t.shape) != shape or t.dtype != torch.float32 or t.device != means.device:
+            raise ValueError(name+": expected declared shape, float32 and same device as means3D")
+        if s.debug and not bool(torch.isfinite(t).all()):
+            raise ValueError(name+": non-finite input")
+    if s.get_flag and (s.metric_map is None or s.metric_map.numel() != s.image_height*s.image_width or s.metric_map.dtype != torch.float32 or s.metric_map.device != means.device):
+        raise ValueError("metric_map must cover all image pixels")
+```
+
+### src/flux_metal_ops/blend.metal
+```
+// SPDX-License-Identifier: Apache-2.0
+// Adapted from gsplat v1.4.0 pixel blending; local changes in NOTICE.
+#include <metal_stdlib>
+using namespace metal;
+
+constant float ALPHA_MIN = 1.0f / 255.0f;
+constant float ALPHA_CLAMP = 0.99f;
+constant float STOP_T = 1e-4f;
+constant uint TGS = 64;  
+
+kernel void blend_chunk_fwd(
+    device const int* st, device const int* cnt, device const int* point_list,
+    device const float* conic_a, device const float* conic_b, device const float* conic_c,
+    device const float* opacities, device const float* colors,
+    device const float* x_pix, device const float* y_pix,
+    device const int* px_x, device const int* px_y,
+    device const float* bg,
+    constant uint& C, constant uint& K, constant uint& R, constant uint& aux_flag,
+    device float* c_out,             
+    device float* alpha_out,         
+    device float* include_out,       
+    uint2 gid [[thread_position_in_grid]],
+    uint2 ti [[thread_position_in_threadgroup]])
+{
+    const uint s = gid.x;
+    const uint c = gid.y;
+    const bool active = (c < C) && (s < 256u);
+    const uint S = 256u;
+    const uint tid = ti.y * 32u + ti.x;   
+    const uint c_eff = active ? c : 0u;   
+
+    float pxx = 0.f, pxy = 0.f;
+    if (active) { pxx = (float)px_x[c * S + s]; pxy = (float)px_y[c * S + s]; }
+    const float b0 = bg[0], b1 = bg[1], b2 = bg[2];
+    float3 pix_out = {0.f, 0.f, 0.f};
+    float T = 1.0f;       
+    float T_w = 1.0f;     
+    bool stopped = false;
+    const int st_c = st[c_eff];
+    const int en_c = st_c + cnt[c_eff];
+
+    threadgroup float tga[TGS], tgb[TGS], tgc[TGS], tgo[TGS];
+    threadgroup float tgx[TGS], tgy[TGS];
+    threadgroup float tgr[TGS], tgg[TGS], tgb3[TGS];
+
+    for (uint kb = 0; kb < K; kb += TGS) {
+        const uint bcnt = min(TGS, K - kb);
+        if (tid < bcnt) {
+            const int j = st_c + (int)(kb + tid);
+            const int j_c = min(j, (int)R - 1);
+            const int g = point_list[j_c];
+            tga[tid] = conic_a[g]; tgb[tid] = conic_b[g]; tgc[tid] = conic_c[g];
+            tgo[tid] = opacities[g];
+            tgx[tid] = x_pix[g]; tgy[tid] = y_pix[g];
+            tgr[tid] = colors[3 * g]; tgg[tid] = colors[3 * g + 1]; tgb3[tid] = colors[3 * g + 2];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (active) {
+            for (uint b = 0; b < bcnt; ++b) {
+                const uint k = kb + b;
+                const float ca = tga[b], cb2 = tgb[b], cc = tgc[b];
+                const float dx = tgx[b] - pxx;
+                const float dy = tgy[b] - pxy;
+                const float power = -0.5f * (ca * dx * dx + cc * dy * dy) - cb2 * dx * dy;
+                const float alpha_raw = tgo[b] * exp(power);
+                const bool valid_j = (st_c + (int)k) < en_c;
+                const bool mask_static = (power <= 0.f) && (alpha_raw >= ALPHA_MIN) && valid_j;
+                const float alpha = min(alpha_raw, ALPHA_CLAMP);
+                const float next_T = T * (1.0f - alpha * (mask_static ? 1.0f : 0.0f));
+                const bool stop = mask_static && (T * (1.0f - alpha) < STOP_T);
+                const bool inc = mask_static && !stopped && !stop;
+                if (mask_static && stop) stopped = true;
+                const float w = alpha * (inc ? 1.0f : 0.0f);
+                if (inc) {
+                    pix_out[0] += tgr[b] * w * T;
+                    pix_out[1] += tgg[b] * w * T;
+                    pix_out[2] += tgb3[b] * w * T;
+                }
+                if (aux_flag != 0u) {
+                    alpha_out[(c * K + k) * S + s] = alpha * (mask_static ? 1.0f : 0.0f);
+                    include_out[(c * K + k) * S + s] = inc ? 1.0f : 0.0f;
+                }
+                T = next_T;
+                T_w *= (1.0f - w);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (active) {
+        c_out[(c * S + s) * 3 + 0] = pix_out[0] + T_w * b0;
+        c_out[(c * S + s) * 3 + 1] = pix_out[1] + T_w * b1;
+        c_out[(c * S + s) * 3 + 2] = pix_out[2] + T_w * b2;
+    }
+}
+
+kernel void blend_chunk_bwd(
+    device const int* st, device const int* cnt, device const int* point_list,
+    device const float* conic_a, device const float* conic_b, device const float* conic_c,
+    device const float* opacities, device const float* colors,
+    device const float* x_pix, device const float* y_pix,
+    device const int* px_x, device const int* px_y,
+    device const float* bg, device const float* v_c_out,   
+    device float* tb_local,   
+    constant uint& C_buf, constant uint& K_buf, constant uint& R_buf, constant uint& P_buf,
+    device atomic_float* v_conic,     
+    device atomic_float* v_xy,        
+    device atomic_float* v_xy_abs,    
+    device atomic_float* v_rgb,       
+    device atomic_float* v_opac,      
+    uint2 gid [[thread_position_in_grid]],
+    uint2 ti [[thread_position_in_threadgroup]])
+{
+    const uint s = gid.x;
+    const uint c = gid.y;
+    const bool active = (c < C_buf) && (s < 256u);
+    const uint S = 256u;
+    const uint K = K_buf;
+    const uint tid = ti.y * 32u + ti.x;
+    const uint c_eff = active ? c : 0u;
+
+    float pxx = 0.f, pxy = 0.f;
+    if (active) { pxx = (float)px_x[c * S + s]; pxy = (float)px_y[c * S + s]; }
+    float3 v = {0.f, 0.f, 0.f};
+    if (active) {
+        v = {v_c_out[(c * S + s) * 3 + 0], v_c_out[(c * S + s) * 3 + 1], v_c_out[(c * S + s) * 3 + 2]};
+    }
+    const float v_dot_bg = bg[0] * v[0] + bg[1] * v[1] + bg[2] * v[2];
+    const int st_c = st[c_eff];
+    const int en_c = st_c + cnt[c_eff];
+
+    threadgroup float tga[TGS], tgb[TGS], tgc[TGS], tgo[TGS];
+    threadgroup float tgx[TGS], tgy[TGS];
+    threadgroup float tgr[TGS], tgg[TGS], tgb3[TGS];
+    threadgroup int tgg_id[TGS];
+
+    float T = 1.0f, T_w = 1.0f;
+    int first_stop = -1;
+    for (uint kb = 0; kb < K; kb += TGS) {
+        const uint bcnt = min(TGS, K - kb);
+        if (tid < bcnt) {
+            const int j = st_c + (int)(kb + tid);
+            const int j_c = min(j, (int)R_buf - 1);
+            const int g = point_list[j_c];
+            tga[tid] = conic_a[g]; tgb[tid] = conic_b[g]; tgc[tid] = conic_c[g];
+            tgo[tid] = opacities[g];
+            tgx[tid] = x_pix[g]; tgy[tid] = y_pix[g];
+            tgr[tid] = colors[3 * g]; tgg[tid] = colors[3 * g + 1]; tgb3[tid] = colors[3 * g + 2];
+            tgg_id[tid] = g;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (active) {
+            for (uint b = 0; b < bcnt; ++b) {
+                const uint k = kb + b;
+                const float ca = tga[b], cb2 = tgb[b], cc = tgc[b];
+                const float dx = tgx[b] - pxx;
+                const float dy = tgy[b] - pxy;
+                const float power = -0.5f * (ca * dx * dx + cc * dy * dy) - cb2 * dx * dy;
+                const float alpha_raw = tgo[b] * exp(power);
+                const bool valid_j = (st_c + (int)k) < en_c;
+                const bool ms = (power <= 0.f) && (alpha_raw >= ALPHA_MIN) && valid_j;
+                const float alpha = min(alpha_raw, ALPHA_CLAMP);
+                const float u = 1.0f - alpha * (ms ? 1.0f : 0.0f);
+                tb_local[(c * K + k) * S + s] = T;
+                if (ms && first_stop < 0 && T * (1.0f - alpha) < STOP_T) {
+                    first_stop = (int)k;
+                }
+                // Match forward: the Gaussian that triggers STOP_T is excluded
+                // from the background transmission chain as well as RGB.
+                const bool inc_k = ms && (first_stop < 0);
+                T *= u;
+                T_w *= (1.0f - alpha * (inc_k ? 1.0f : 0.0f));
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float T_final = T_w;  
+
+    float3 S_after = {0.f, 0.f, 0.f};
+    for (int kb_i = (K == 0u ? -1 : (int)(((K - 1u) / TGS) * TGS)); kb_i >= 0; kb_i -= (int)TGS) {
+        const uint kb = (uint)kb_i;
+        const uint bcnt = min(TGS, K - kb);
+        if (tid < bcnt) {
+            const int j = st_c + (int)(kb + tid);
+            const int j_c = min(j, (int)R_buf - 1);
+            const int g = point_list[j_c];
+            tga[tid] = conic_a[g]; tgb[tid] = conic_b[g]; tgc[tid] = conic_c[g];
+            tgo[tid] = opacities[g];
+            tgx[tid] = x_pix[g]; tgy[tid] = y_pix[g];
+            tgr[tid] = colors[3 * g]; tgg[tid] = colors[3 * g + 1]; tgb3[tid] = colors[3 * g + 2];
+            tgg_id[tid] = g;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (active) {
+            for (int b = (int)bcnt - 1; b >= 0; --b) {
+                const uint k = kb + (uint)b;
+                const int g = tgg_id[b];
+                const float ca = tga[b], cb2 = tgb[b], cc = tgc[b];
+                const float dx = tgx[b] - pxx;
+                const float dy = tgy[b] - pxy;
+                const float power = -0.5f * (ca * dx * dx + cc * dy * dy) - cb2 * dx * dy;
+                const float alpha_raw = tgo[b] * exp(power);
+                const bool valid_j = (st_c + (int)k) < en_c;
+                const bool ms = (power <= 0.f) && (alpha_raw >= ALPHA_MIN) && valid_j;
+                const float alpha = min(alpha_raw, ALPHA_CLAMP);
+                const float u = 1.0f - alpha * (ms ? 1.0f : 0.0f);
+                const float T_before = tb_local[(c * K + k) * S + s];  
+                const bool inc = ms && (first_stop < 0 || (int)k < first_stop);
+                const float w = alpha * (inc ? 1.0f : 0.0f);
+
+                if (inc) {
+                    
+                    const float direct = T_before * (v[0] * tgr[b] + v[1] * tgg[b] + v[2] * tgb3[b]);
+                    const float after_dot_v = S_after[0] * v[0] + S_after[1] * v[1] + S_after[2] * v[2];
+                    const float trans_after = -(ms ? 1.0f : 0.0f) / u * after_dot_v;
+                    const float omw = 1.0f - w;
+                    const float trans_bg = -(inc ? 1.0f : 0.0f) / (omw > 0.f ? omw : 1.f)
+                                           * T_final * v_dot_bg;
+                    const float v_al = direct + trans_after + trans_bg;
+                    const float v_power = v_al * alpha_raw;   
+                    const float vis = exp(power);
+
+                    atomic_fetch_add_explicit(&v_rgb[0 * P_buf + g], w * T_before * v[0], memory_order_relaxed);
+                    atomic_fetch_add_explicit(&v_rgb[1 * P_buf + g], w * T_before * v[1], memory_order_relaxed);
+                    atomic_fetch_add_explicit(&v_rgb[2 * P_buf + g], w * T_before * v[2], memory_order_relaxed);
+                    atomic_fetch_add_explicit(&v_opac[g], v_al * vis, memory_order_relaxed);
+                    atomic_fetch_add_explicit(&v_conic[0 * P_buf + g], v_power * (-0.5f * dx * dx), memory_order_relaxed);
+                    atomic_fetch_add_explicit(&v_conic[1 * P_buf + g], v_power * (-dx * dy), memory_order_relaxed);
+                    atomic_fetch_add_explicit(&v_conic[2 * P_buf + g], v_power * (-0.5f * dy * dy), memory_order_relaxed);
+                    const float vx = v_power * (-(ca * dx + cb2 * dy));
+                    const float vy = v_power * (-(cb2 * dx + cc * dy));
+                    atomic_fetch_add_explicit(&v_xy[0 * P_buf + g], vx, memory_order_relaxed);
+                    atomic_fetch_add_explicit(&v_xy[1 * P_buf + g], vy, memory_order_relaxed);
+                    atomic_fetch_add_explicit(&v_xy_abs[0 * P_buf + g], fabs(vx), memory_order_relaxed);
+                    atomic_fetch_add_explicit(&v_xy_abs[1 * P_buf + g], fabs(vy), memory_order_relaxed);
+
+                    S_after[0] += w * T_before * tgr[b];
+                    S_after[1] += w * T_before * tgg[b];
+                    S_after[2] += w * T_before * tgb3[b];
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+```
+
+### src/flux_metal_ops/blend.py
+```
+# SPDX-License-Identifier: Apache-2.0
+"""Differentiable projected Gaussian blend. No geometry or research dependency."""
+import torch
+from torch.autograd.function import once_differentiable
+from . import _native
+
+_INT_MAX = 2**31-1
+
+def _validate(xy, conic, color, opacity, point_indices, starts, counts, width, height, bg, budget):
+    if any(type(v) is not int or v <= 0 for v in (width,height,budget)) or budget < 256:
+        raise ValueError("Positive integer dimensions and max_blend_pairs >= 256 required")
+    if max(width,height) > _INT_MAX-15:
+        raise ValueError("Image dimensions exceed int32")
+    if xy.device.type != "mps" or not torch.backends.mps.is_available():
+        raise RuntimeError("blend_tiles requires MPS float32 inputs; no implicit fallback")
+    if xy.ndim != 2 or xy.shape[1] != 2:
+        raise ValueError("means2d must have shape [N,2]")
+    n=xy.shape[0]
+    if n > _INT_MAX:
+        raise ValueError("Point count exceeds int32")
+    for name,t,shape in (("means2d",xy,(n,2)),("conics",conic,(n,3)),("colors",color,(n,3)),("background",bg,(3,))):
+        if tuple(t.shape)!=shape or t.dtype!=torch.float32 or t.device!=xy.device:
+            raise ValueError(name+": expected declared shape, float32 and same MPS device")
+    if tuple(opacity.shape) not in ((n,),(n,1)) or opacity.dtype!=torch.float32 or opacity.device!=xy.device:
+        raise ValueError("opacities must be float32 [N] or [N,1] on the same MPS device")
+    if bg.requires_grad:
+        raise ValueError("Trainable background is not supported")
+    tiles=((width+15)//16)*((height+15)//16)
+    for t in (point_indices,starts,counts):
+        if t.ndim!=1 or t.dtype not in (torch.int32,torch.int64) or t.device.type not in ("cpu","mps"):
+            raise ValueError("Tile metadata must be one-dimensional int32/int64 CPU or MPS tensors")
+    if tiles>_INT_MAX or point_indices.numel()>_INT_MAX:
+        raise ValueError("Tile metadata exceeds int32 limits")
+    if starts.numel()!=tiles or counts.numel()!=tiles:
+        raise ValueError("starts/counts must have ceil(W/16)*ceil(H/16) entries, including empty tiles")
+    # Clone metadata: subsequent caller mutations must not change saved backward work.
+    ids,st,cnt=(t.detach().to(device="cpu",dtype=torch.int64).clone().contiguous() for t in (point_indices,starts,counts))
+    if bool((cnt<0).any()) or bool((cnt>ids.numel()).any()) or not torch.equal(st,torch.cumsum(cnt,0)-cnt) or int(cnt.sum())!=ids.numel():
+        raise ValueError("Tile ranges must be nonnegative contiguous intervals covering point_indices")
+    if ids.numel() and (int(ids.min())<0 or int(ids.max())>=n):
+        raise ValueError("Point index out of range")
+    return ids,st,cnt
+
+def _chunks(st,cnt,width,budget):
+    gx=(width+15)//16
+    slot=torch.arange(256,dtype=torch.int64)
+    out=[]; values=cnt.tolist(); first=0
+    while first<len(values):
+        end=first+1; k=max(values[first],1)
+        while end<len(values):
+            next_k=max(k,values[end],1)
+            if (end-first+1)*next_k*256>budget:break
+            k=next_k;end+=1
+        tile=torch.arange(first,end,dtype=torch.int64)
+        px=(tile%gx)[:,None]*16+(slot%16)[None,:]
+        py=(tile//gx)[:,None]*16+(slot//16)[None,:]
+        out.append((st[first:end],cnt[first:end],px,py,k));first=end
+    return out
+
+class _Blend(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx,xy,conic,color,opacity,ids,st,cnt,width,height,bg,budget):
+        ctx.save_for_backward(xy,conic,color,opacity)
+        ctx.bg=bg.detach().clone();ctx.ids=ids;ctx.width=width;ctx.height=height
+        ctx.chunks=[]
+        if ids.numel()==0:
+            return ctx.bg[:,None,None].expand(3,height,width).clone()
+        ctx.chunks=_chunks(st,cnt,width,budget)
+        ca,cb,cc=conic.unbind(1);xp,yp=xy.unbind(1)
+        flat,ctx.prep=_native.blend_frame_fwd(ca,cb,cc,opacity.reshape(-1),color,xp,yp,ctx.bg,ids,ctx.chunks)
+        hp=((height+15)//16)*16;wp=((width+15)//16)*16
+        canvas=torch.zeros(3,hp,wp,dtype=torch.float32)
+        offset=0
+        for _,counts,px,py,_ in ctx.chunks:
+            end=offset+counts.numel()
+            canvas[:,py,px]=flat[offset:end].permute(2,0,1);offset=end
+        return canvas[:,:height,:width].contiguous().to(xy.device)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx,grad_image):
+        xy,conic,color,opacity=ctx.saved_tensors
+        if not ctx.chunks:
+            return torch.zeros_like(xy),torch.zeros_like(conic),torch.zeros_like(color),torch.zeros_like(opacity),None,None,None,None,None,None,None
+        hp=((ctx.height+15)//16)*16;wp=((ctx.width+15)//16)*16
+        go=torch.zeros(3,hp,wp,dtype=torch.float32);go[:,:ctx.height,:ctx.width]=grad_image.detach().cpu()
+        ca,cb,cc=conic.unbind(1);xp,yp=xy.unbind(1)
+        vc,vxy,_,vrgb,vop=_native.blend_frame_bwd(ca,cb,cc,opacity.reshape(-1),color,xp,yp,ctx.bg,ctx.ids,ctx.chunks,go,cpu_prep=ctx.prep)
+        return vxy.T,vc.T,vrgb.T,vop.reshape(opacity.shape),None,None,None,None,None,None,None
+
+def blend_tiles(means2d,conics,colors,opacities,point_indices,starts,counts,*,image_width,image_height,background,max_blend_pairs=500000):
+    """Blend caller-projected, depth-sorted Gaussian tile bins into [3,H,W].
+
+    Float inputs: float32 MPS; conics [N,3]=(a,b,c), means2d [N,2] in
+    pixel coordinates, RGB [N,3], opacity [N] or [N,1], fixed background [3].
+    Integer starts/counts have exactly ceil(W/16)*ceil(H/16) entries (zero
+    counts for empty tiles). Bins are row-major 16x16 tiles; ranges cover every
+    index exactly once in supplied depth order. No projection/binning is done.
+    Inputs may be strided. Output owns storage; only first derivatives supported.
+    Thresholds: alpha >= 1/255, cap .99 (straight-through alpha gradient),
+    stop before transmission < 1e-4. A single tile may exceed the chunk budget.
+    """
+    ids,st,cnt=_validate(means2d,conics,colors,opacities,point_indices,starts,counts,image_width,image_height,background,max_blend_pairs)
+    return _Blend.apply(means2d,conics,colors,opacities,ids,st,cnt,image_width,image_height,background,max_blend_pairs)
+```
+
+### src/flux_metal_ops/build.py
+```
+# SPDX-License-Identifier: Apache-2.0
+"""Reproducible source builds; optional geometry is a separate licensed artifact."""
+import fcntl
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+HERE = Path(__file__).resolve().parent
+VERSION = "0.1.0a2"
+
+def _sha(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+def _output(argv, **kwargs):
+    return subprocess.check_output(argv, text=True, **kwargs).strip()
+
+def _toolchain():
+    import torch
+    if sys.platform != "darwin" or not torch.backends.mps.is_available():
+        raise RuntimeError("Native Metal requires macOS with an available MPS device")
+    return {"sdk": _output(["xcrun", "--sdk", "macosx", "--show-sdk-version"]),
+            "xcode": _output(["xcodebuild", "-version"]), "torch": torch.__version__,
+            "python": sys.version.split()[0], "deployment_target": "14.5",
+            "metal_flags": ["-mmacosx-version-min=14.5"],
+            "bridge_flags": ["-std=c++20", "-O2"]}
+
+def _build(source_dir, names, shader, scope, bridge):
+    toolchain = _toolchain()
+    sources = {n: _sha(source_dir/n) for n in names}
+    identity = hashlib.sha256(json.dumps([VERSION, scope, sources, toolchain], sort_keys=True).encode()).hexdigest()[:20]
+    cache = Path(os.environ.get("METAL_OPS_CACHE", str(Path.home()/"Library/Caches/flux-metal-ops"))).expanduser()/identity
+    cache.mkdir(parents=True, exist_ok=True)
+    with (cache/"build.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        manifest = cache/"build.json"
+        if manifest.exists():
+            record = json.loads(manifest.read_text())
+            for key, path in record["artifacts"].items():
+                if not Path(path).is_file() or _sha(path) != record["hashes"][key]:
+                    raise RuntimeError("Build cache integrity failed; remove this cache and rebuild: " + str(cache))
+            return record
+        air, lib = cache/(shader+".air"), cache/(shader+".metallib")
+        subprocess.run(["xcrun", "--sdk", "macosx", "metal", *toolchain["metal_flags"], "-c", str(source_dir/(shader+".metal")), "-o", str(air)], check=True)
+        subprocess.run(["xcrun", "--sdk", "macosx", "metallib", str(air), "-o", str(lib)], check=True)
+        artifacts = {"metallib": str(lib)}
+        name = "flux_metal_ops_"+identity
+        if bridge:
+            env = dict(os.environ, CXX=str(HERE/"clangxx.sh"), MAX_JOBS="1")
+            code = ("from torch.utils.cpp_extension import load; "
+                    "m=load(name="+repr(name)+",sources=["+repr(str(HERE/"bridge.mm"))+"],build_directory="+repr(str(cache))+",extra_cflags=['-std=c++20','-O2'],extra_ldflags=['-framework','Metal','-framework','Foundation'],verbose=False); print(m.__file__)")
+            artifacts["bridge"] = _output([sys.executable, "-c", code], env=env).splitlines()[-1]
+        record = {"protocol_version": 1, "build_id": identity, "module_name": name,
+                  "license_scope": scope, "version": VERSION,
+                  "sources": sources, "toolchain": toolchain, "artifacts": artifacts,
+                  "hashes": {k: _sha(v) for k,v in artifacts.items()}}
+        temp = manifest.with_suffix(".tmp")
+        temp.write_text(json.dumps(record, indent=2)+"\n"); temp.replace(manifest)
+        return record
+
+def build():
+    """Build only Apache sources. Does not import or read the research package."""
+    return _build(HERE, ("bridge.mm", "blend.metal", "clangxx.sh"), "blend", "Apache-2.0", True)
+
+def build_research():
+    import flux_metal_ops_research as research
+    if research.__version__ != VERSION:
+        raise RuntimeError("Core and research package versions must match: " + VERSION)
+    return _build(Path(research.__file__).resolve().parent, ("geometry.metal",),
+                  "geometry", "LicenseRef-Gaussian-Splatting", False)
+
+def load_bridge():
+    record = build()
+    spec = importlib.util.spec_from_file_location(record["module_name"], record["artifacts"]["bridge"])
+    module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+    module.set_metallib_path(record["artifacts"]["metallib"])
+    return module
+
+if __name__ == "__main__":
+    print(json.dumps(build(), indent=2))
+```
+
+### src/flux_metal_ops/context.py
+```
+# SPDX-License-Identifier: Apache-2.0
+"""Caller-owned output storage policy."""
+class RasterizationContext:
+    """Optional serial streaming cache. Default outputs own their storage.
+
+    reuse_canvas=True is for one-forward/one-backward streaming callers:
+    consume each output before rendering another frame of the same shape.
+    """
+    def __init__(self, reuse_canvas=False, after_frame=None):
+        self.reuse_canvas = bool(reuse_canvas)
+        self.after_frame = after_frame
+        self.canvas_cache = {}
+        self.frames = 0
+```
+
+### src/flux_metal_ops/rasterizer.py
+```
+# SPDX-License-Identifier: Apache-2.0
+"""Autograd/staging orchestration. Full 3D rendering requires the research companion.
+
+The Apache license of this orchestration does not relicense its research-only
+numerical dependencies. Use blend_tiles for the standalone projected Apache core.
+"""
+import torch
+from flux_metal_ops_research.settings import GaussianRasterizationSettings
+from flux_metal_ops_research.colors import _sh_colors
+from flux_metal_ops_research.tiles import _tile_instances
+from flux_metal_ops_research.reference import _blend_chunk
+from flux_metal_ops_research.projection import project
+from flux_metal_ops_research.compat import GaussianRasterizer
+from .context import RasterizationContext
+BLOCK_X=BLOCK_Y=16
+PERF_STATS={"chunks":0,"k_item_syncs":0,"tiles":0,"pairs_padded":0,"pairs_valid":0}
+stats_enabled=False
+class _RasterizeMPS(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        means3D,
+        means2D,
+        shs,
+        colors_precomp,
+        opacities,
+        scales,
+        rotations,
+        cov3D_precomp,
+        raster_settings,
+    ):
+        s = raster_settings
+        if s.backend == "reference":
+            s = s._replace(backend="a1a3", tile_backend="torch", projection_backend="torch")
+        ctx.scale_modifier = s.scale_modifier
+        ctx.projection_backend = s.projection_backend
+        ctx.prep_cache = s.prep_cache
+        H, W = int(s.image_height), int(s.image_width)
+        device = means3D.device
+        P = means3D.shape[0]
+
+        opacities_in = opacities  # original (possibly [P, 1]) for backward
+
+        grid_x = (W + BLOCK_X - 1) // BLOCK_X
+        grid_y = (H + BLOCK_Y - 1) // BLOCK_Y
+        num_tiles = grid_x * grid_y
+        focal_x = W / (2.0 * s.tanfovx)
+        focal_y = H / (2.0 * s.tanfovy)
+
+        use_sh = shs is not None and shs.numel() > 0 and (colors_precomp is None or colors_precomp.numel() == 0)
+        use_precomp_cov = cov3D_precomp is not None and cov3D_precomp.numel() > 0
+
+        if s.get_flag:
+            metric_count = torch.zeros(P, dtype=torch.float32, device=device)
+        else:
+            metric_count = torch.empty(0, device=device, dtype=torch.float32)
+
+        radii = torch.zeros(P, dtype=torch.int32, device=device)
+        if P == 0:
+            color = s.bg[:, None, None].expand(3, H, W).clone()
+            ctx.has_graph = False
+            ctx.mark_non_differentiable(radii, metric_count)
+            return color, radii, metric_count
+
+        with torch.enable_grad():
+            # the trainer passes opacities as [P, 1]; flatten to [P] here
+            # (inside enable_grad!) so the view stays connected to the graph
+            opacities = opacities.reshape(P)
+
+            (x_pix, y_pix, conic_a, conic_b, conic_c, finite,
+             my_radius, p_view, in_frustum) = project(means3D, scales, rotations, cov3D_precomp, s)
+
+            # ---------------- colours ----------------
+            if use_sh:
+                colors = _sh_colors(means3D, shs, s.sh_degree, s.campos)
+            else:
+                colors = colors_precomp
+
+            # ---------------- tile spans (SNUGBOX + AccuTile) ----------------
+            depth = p_view[:, 2]
+            if s.tile_backend == "metal" and s.backend == "metal_native":
+                # B2 刀2: Metal 三 pass (V1 位级对拍 PASS, tests/metal_tile_v1.py)
+                from . import _native as _metal
+                keys, gauss_ids, tiles_per_g = _metal.snugbox_tile_instances(
+                    x_pix, y_pix, conic_a, conic_b, conic_c, opacities, depth, s.mult,
+                    grid_x, grid_y, in_frustum)
+            else:
+                keys, gauss_ids, tiles_per_g = _tile_instances(
+                    x_pix, y_pix, conic_a, conic_b, conic_c, opacities, depth, s.mult, grid_x, grid_y,
+                    in_frustum=in_frustum,
+                )
+
+            visible = in_frustum & finite & (tiles_per_g > 0)
+            radii = torch.where(visible, my_radius.to(torch.int32), torch.zeros_like(radii))
+
+            # ---------------- binning ----------------
+            R = keys.shape[0]
+            bg = s.bg.to(device=device, dtype=means3D.dtype)
+            if R == 0:
+                color = bg.unsqueeze(1).unsqueeze(2).expand(3, H, W).contiguous().clone()
+                ctx.has_graph = False
+                ctx.mark_non_differentiable(radii, metric_count)
+                return color, radii, metric_count
+
+            order = torch.argsort(keys)
+            sorted_keys = keys[order]
+            point_list = gauss_ids[order]
+
+            tile_of_cpu = (sorted_keys >> 32).cpu()
+            counts_cpu = torch.bincount(tile_of_cpu, minlength=num_tiles)
+            counts = counts_cpu.to(device)
+            starts = torch.cumsum(counts, 0) - counts
+            PERF_STATS["tiles"] += num_tiles
+
+            # ---------------- blending ----------------
+            H_pad = grid_y * BLOCK_Y
+            W_pad = grid_x * BLOCK_X
+            canvas = torch.zeros(3, H_pad, W_pad, device=device, dtype=means3D.dtype)
+
+            slot = torch.arange(BLOCK_X * BLOCK_Y, device=device)
+            slot_lx = slot % BLOCK_X
+            slot_ly = torch.div(slot, BLOCK_X, rounding_mode="floor")
+            # metal_native 全 CPU 数据流常量
+            starts_cpu = torch.cumsum(counts_cpu, 0) - counts_cpu
+            slot_cpu = torch.arange(BLOCK_X * BLOCK_Y)
+            slot_lx_cpu = slot_cpu % BLOCK_X
+            slot_ly_cpu = torch.div(slot_cpu, BLOCK_X, rounding_mode="floor")
+
+            dx_list, dy_list, gid_list = [], [], []
+            metal_meta = []  # metal_native: (st, cnt, point_list, px_x, px_y, K)
+            counts_list = counts_cpu.tolist()
+
+            # R1 三实现切换入口 (bench 对照用; 生产默认 a1a3):
+            #   ref  = 基线: 每 chunk cnt.max().item() 同步 + tile 顺序贪心
+            #   a1   = CPU k_max 消同步 + tile 顺序贪心
+            #   a1a3 = CPU k_max + tile 按负载升序重排 (当前生产)
+            impl = s.backend
+            if impl == "a1a3":
+                tile_perm = sorted(range(num_tiles), key=lambda t: counts_list[t])
+                perm_t = torch.tensor(tile_perm, device=device, dtype=torch.int64)
+            else:
+                tile_perm, perm_t = None, None
+
+            t_start = 0
+            while t_start < num_tiles:
+                if impl == "a1a3":
+                    # counts 已升序: chunk 的 k_max 恒为最后一个 tile 的 count
+                    chunk_tiles = 1
+                    k_max = counts_list[tile_perm[t_start]]
+                    while t_start + chunk_tiles < num_tiles:
+                        k_new = counts_list[tile_perm[t_start + chunk_tiles]]
+                        if (chunk_tiles + 1) * k_new * (BLOCK_X * BLOCK_Y) > s.max_blend_pairs:
+                            break
+                        chunk_tiles += 1
+                        k_max = k_new
+                    t_end = t_start + chunk_tiles
+                    tile_ids_c = perm_t[t_start:t_end]
+                    st = starts[tile_ids_c]
+                    cnt = counts[tile_ids_c]
+                    K = max(k_max, 1)
+                else:
+                    chunk_tiles = 1
+                    k_max = counts_list[t_start]
+                    while t_start + chunk_tiles < num_tiles:
+                        k_new = max(k_max, counts_list[t_start + chunk_tiles])
+                        if (chunk_tiles + 1) * k_new * (BLOCK_X * BLOCK_Y) > s.max_blend_pairs:
+                            break
+                        chunk_tiles += 1
+                        k_max = k_new
+                    t_end = t_start + chunk_tiles
+                    tile_ids_c = torch.arange(t_start, t_end, device=device)
+                    st = starts[t_start:t_end]
+                    cnt = counts[t_start:t_end]
+                    if impl == "ref":
+                        K = max(int(cnt.max().item()), 1)  # 基线: 每 chunk 一次 GPU→CPU 同步
+                        PERF_STATS["k_item_syncs"] += 1
+                    else:
+                        K = max(k_max, 1)
+                C = t_end - t_start
+                PERF_STATS["chunks"] += 1
+
+                tile_x = tile_ids_c % grid_x
+                tile_y = torch.div(tile_ids_c, grid_x, rounding_mode="floor")
+                px_x = tile_x[:, None] * BLOCK_X + slot_lx[None, :]  # [C, 256]
+                px_y = tile_y[:, None] * BLOCK_Y + slot_ly[None, :]
+
+                if s.backend == "metal_native" and not s.get_flag:
+                    # B1-08d 全 CPU 侧数据流 (V5 五连 OOM 终修): 块参数直接在 CPU 构造,
+                    # 消灭 MPS cat/gather/scatter 的变尺寸中间张量 (allocator 缓存碎片源)
+                    tids_cpu = torch.arange(t_start, t_end)
+                    st_c = starts_cpu[t_start:t_end]
+                    cnt_c = counts_cpu[t_start:t_end]
+                    tile_xc = tids_cpu % grid_x
+                    tile_yc = torch.div(tids_cpu, grid_x, rounding_mode="floor")
+                    pxx_c = tile_xc[:, None] * BLOCK_X + slot_lx_cpu[None, :]
+                    pxy_c = tile_yc[:, None] * BLOCK_Y + slot_ly_cpu[None, :]
+                    metal_meta.append((st_c, cnt_c, pxx_c, pxy_c, int(K)))
+                    t_start = t_end
+                    continue
+                else:
+                    c_out, dx, dy, gid, alpha, include = _blend_chunk(
+                        st, cnt, point_list, conic_a, conic_b, conic_c, opacities, colors,
+                        x_pix, y_pix, px_x, px_y, bg, K, R, screen_grad=ctx.needs_input_grad[1],
+                    )
+                    dx_list.append(dx)
+                    dy_list.append(dy)
+                    gid_list.append(gid)
+
+                canvas[:, px_y, px_x] = c_out.permute(2, 0, 1)  # [3, C, 256]
+                PERF_STATS["pairs_padded"] += C * K * (BLOCK_X * BLOCK_Y)
+                if stats_enabled:
+                    # valid_j 是 [C,K] 高斯槽位, ×256 换算到与 padded 相同的像素槽位量纲
+                    PERF_STATS["pairs_valid"] += int((cnt.sum()).item()) * (BLOCK_X * BLOCK_Y)
+
+                if s.get_flag:
+                    inside = (px_y < H) & (px_x < W)
+                    pix_id = (px_y * W + px_x).clamp(0, H * W - 1)
+                    # the trainer passes metric_map as [H, W]; CUDA indexes it
+                    # as a flat buffer, so flatten here
+                    mm = s.metric_map.to(device).reshape(-1)[pix_id] * inside  # [C, 256]
+                    mc = (alpha * include).detach() * mm.unsqueeze(1).to(means3D.dtype)
+                    metric_count.index_add_(0, gid.reshape(-1), mc.sum(dim=2).reshape(-1))
+
+                t_start = t_end
+
+            if metal_meta:
+                from . import _native as _metal
+                c_flat, metal_prep = _metal.blend_frame_fwd(
+                    conic_a, conic_b, conic_c, opacities, colors, x_pix, y_pix,
+                    bg, point_list, metal_meta)  # [total,256,3] CPU
+                s.context.frames += 1
+                if s.context.after_frame is not None:
+                    s.context.after_frame(s.context.frames)
+                # CPU canvas scatter + 单次上载 (固定尺寸, MPS 缓存命中)
+                canvas_cpu = torch.zeros(3, H_pad, W_pad, dtype=torch.float32)
+                pxy_all = torch.cat([m[3] for m in metal_meta])
+                pxx_all = torch.cat([m[2] for m in metal_meta])
+                canvas_cpu[:, pxy_all, pxx_all] = c_flat.permute(2, 0, 1)
+                # 上载池化: per-形状缓存 MPS 张量 (多分辨率相机交替时零新分配;
+                # 泄漏定位实测 canvas .to 每帧交替分配 ~1.2MB/帧)
+                key = (H_pad, W_pad)
+                buf = s.context.canvas_cache.get(key) if s.context.reuse_canvas else None
+                if buf is None:
+                    buf = torch.empty(3, H_pad, W_pad, device=device, dtype=torch.float32)
+                    if s.context.reuse_canvas:
+                        if len(s.context.canvas_cache) >= 8:
+                            raise RuntimeError("Streaming context supports at most 8 cached resolutions; create a new context")
+                        s.context.canvas_cache[key] = buf
+                buf.copy_(canvas_cpu)
+                color = buf[:, :H, :W].contiguous()
+                metal_color_cpu = True
+            else:
+                color = canvas[:, :H, :W].contiguous()
+                metal_color_cpu = False
+
+        # Keep the internal graph alive for backward. NOTE: the returned
+        # `color` gets its grad_fn replaced by the autograd machinery, so the
+        # backward must be driven through `canvas` (whose grad_fn is intact).
+        ctx.has_graph = True
+        ctx.metal_color_cpu = metal_color_cpu if metal_meta else False
+        if not metal_meta:
+            ctx.canvas = canvas
+        ctx.grad_inputs = (means3D, shs, colors_precomp, opacities_in, scales, rotations, cov3D_precomp)
+        ctx.dx_list = dx_list
+        ctx.dy_list = dy_list
+        ctx.gid_list = gid_list
+        ctx.metal_meta = metal_meta if metal_meta else None
+        if metal_meta:
+            # 投影图节点 (enable_grad 块内产出, backward surrogate 链用)
+            ctx.metal_nodes = (x_pix, y_pix, conic_a, conic_b, conic_c, opacities, colors, bg)
+            ctx.metal_pl = point_list
+            ctx.metal_prep = metal_prep  # fwd 的 CPU prep 快照, bwd 复用省一次桥接
+            # B2 刀3: project_bwd 所需的 fwd 输入 (kernel 内重算 proj_ctx)
+            ctx.proj_view = s.viewmatrix
+            ctx.proj_proj = s.projmatrix
+            ctx.proj_W, ctx.proj_H = W, H
+            ctx.proj_tfx, ctx.proj_tfy = s.tanfovx, s.tanfovy
+        ctx.W = W
+        ctx.H = H
+        ctx.mark_non_differentiable(radii, metric_count)
+        return color, radii, metric_count
+
+    @staticmethod
+    def backward(ctx, grad_out_color, grad_radii, grad_metric):
+        if not ctx.has_graph:
+            return (None,) * 9
+        means3D, shs, colors_precomp, opacities, scales, rotations, cov3D_precomp = ctx.grad_inputs
+        needs = list(ctx.needs_input_grad)  # (means3D, means2D, shs, colors, opacities, scales, rotations, cov3D, settings)
+
+        base_inputs = [means3D, shs, colors_precomp, opacities, scales, rotations, cov3D_precomp]
+        base_flags = [needs[0]] + needs[2:8]
+
+        targets, target_flags = [], []
+        for t, need in zip(base_inputs, base_flags):
+            if need and t is not None and t.numel() > 0:
+                targets.append(t)
+                target_flags.append(True)
+            else:
+                target_flags.append(False)
+
+        # ---- metal_native 显式反向 (B1-06): v_canvas 切片 -> metal bwd -> surrogate ----
+        if getattr(ctx, "metal_meta", None) is not None:
+            from . import _native as _metal
+            x_pix, y_pix, conic_a, conic_b, conic_c, op_opac, col_colors, bg_m = ctx.metal_nodes
+            # B1-08d: go 全 CPU (grad_out_color 固定尺寸 .cpu() 一次, 缓存命中;
+            # 原变尺寸 MPS go/gather 是 allocator 碎片源)
+            go = torch.zeros(3, (ctx.H + 15) // 16 * 16, (ctx.W + 15) // 16 * 16, dtype=torch.float32)
+            go[:, : ctx.H, : ctx.W] = grad_out_color.detach().cpu()
+            P = x_pix.shape[0]
+            v_conic = torch.zeros(3, P, device=grad_out_color.device, dtype=torch.float32)
+            v_xy = torch.zeros(2, P, device=grad_out_color.device, dtype=torch.float32)
+            v_xy_abs = torch.zeros(2, P, device=grad_out_color.device, dtype=torch.float32)
+            v_rgb = torch.zeros(3, P, device=grad_out_color.device, dtype=torch.float32)
+            v_op = torch.zeros(P, device=grad_out_color.device, dtype=torch.float32)
+            vc, vxy, vabs, vrgb, vop = _metal.blend_frame_bwd(
+                conic_a, conic_b, conic_c, op_opac, col_colors, x_pix, y_pix,
+                bg_m, ctx.metal_pl, ctx.metal_meta, go,
+                cpu_prep=(getattr(ctx, "metal_prep", None) if ctx.prep_cache else None))
+            v_conic, v_xy, v_xy_abs, v_rgb, v_op = vc, vxy, vabs, vrgb, vop
+            # surrogate (B2 刀3): rgb/op 项经 MLP/shs_nn 图走 autograd;
+            # 投影链项 (v_conic/v_xy → means3D/scales/rotations) 走 project_bwd kernel
+            # (fwd 值保持 torch 位级; kernel 局部导数对输入 1e-7 级差不敏感)。
+            with torch.enable_grad():
+                sur = (v_op * op_opac).sum() \
+                    + (v_rgb[0] * col_colors[:, 0]).sum() + (v_rgb[1] * col_colors[:, 1]).sum() \
+                    + (v_rgb[2] * col_colors[:, 2]).sum()
+                if ctx.projection_backend != "metal":
+                    # torch 模式: 投影链项留在 surrogate (完整原版语义)
+                    sur = sur + (v_conic[0] * conic_a).sum() + (v_conic[1] * conic_b).sum() \
+                        + (v_conic[2] * conic_c).sum() \
+                        + (v_xy[0] * x_pix).sum() + (v_xy[1] * y_pix).sum()
+            m_grads = (torch.autograd.grad(
+                sur, [t for t, f in zip(base_inputs, target_flags) if f],
+                allow_unused=True, retain_graph=True) if sur.requires_grad else
+                [None for f in target_flags if f])
+            out = [None] * 7
+            ti = 0
+            for k, flag in enumerate(target_flags):
+                if flag:
+                    out[k] = m_grads[ti] if m_grads[ti] is not None else torch.zeros_like(base_inputs[k])
+                    ti += 1
+            if ctx.projection_backend == "metal" and any(target_flags[k] for k in (0, 4, 5)):
+                # B2 刀3: 投影链解析 vjp (vjp 门禁 err ≤ 1.4e-9, tests/metal_proj_v1.py)
+                vm_, vs_, vr_ = _metal.project_bwd(
+                    means3D, scales * ctx.scale_modifier, rotations, ctx.proj_view, ctx.proj_proj,
+                    v_xy[0], v_xy[1], v_conic[0], v_conic[1], v_conic[2],
+                    ctx.proj_W, ctx.proj_H, ctx.proj_tfx, ctx.proj_tfy)
+                if target_flags[0] and vm_ is not None:
+                    out[0] = vm_ if out[0] is None else out[0] + vm_
+                if target_flags[4] and vs_ is not None:
+                    out[4] = vs_ * ctx.scale_modifier if out[4] is None else out[4] + vs_ * ctx.scale_modifier
+                if target_flags[5] and vr_ is not None:
+                    out[5] = vr_ if out[5] is None else out[5] + vr_
+            # 4ch means2D 直组装 (CUDA 布局: sum, sum, sum|.|, sum|.| × 0.5W/H)
+            grad_means2D = torch.stack([
+                v_xy[0] * (0.5 * ctx.W), v_xy[1] * (0.5 * ctx.H),
+                v_xy_abs[0] * (0.5 * ctx.W), v_xy_abs[1] * (0.5 * ctx.H),
+            ], dim=1) if needs[1] else None
+            return (
+                out[0], grad_means2D, out[1], out[2], out[3], out[4], out[5], out[6], None,
+            )
+
+        has_pos_grad = needs[1] and any(d.requires_grad for d in ctx.dx_list)
+        if has_pos_grad:
+            targets = targets + ctx.dx_list + ctx.dy_list
+
+        if not targets:
+            return (None,) * 9
+
+        go = torch.zeros_like(ctx.canvas)
+        go[:, : ctx.H, : ctx.W] = grad_out_color
+        grads = torch.autograd.grad(ctx.canvas, targets, grad_outputs=go, allow_unused=True, retain_graph=True)
+
+        out = [None] * 7
+        ti = 0
+        for k, flag in enumerate(target_flags):
+            if flag:
+                out[k] = grads[ti]
+                ti += 1
+        # inputs not connected to the graph come back as None
+        for k in range(7):
+            if target_flags[k] and out[k] is None:
+                out[k] = torch.zeros_like(base_inputs[k])
+
+        grad_means2D = None
+        if has_pos_grad:
+            dx_grads = grads[ti : ti + len(ctx.dx_list)]
+            dy_grads = grads[ti + len(ctx.dx_list) :]
+            gx = torch.zeros_like(means3D[:, 0])
+            gy = torch.zeros_like(means3D[:, 0])
+            gz = torch.zeros_like(means3D[:, 0])
+            gw = torch.zeros_like(means3D[:, 0])
+            for dxg, dyg, gid in zip(dx_grads, dy_grads, ctx.gid_list):
+                tx = dxg * (0.5 * ctx.W)  # per-pair tmp_x
+                ty = dyg * (0.5 * ctx.H)
+                flat_g = gid.reshape(-1)
+                # CUDA accumulates (sum, sum, sum|.|, sum|.|) per pair via atomicAdd
+                gx.index_add_(0, flat_g, tx.sum(dim=2).reshape(-1))
+                gy.index_add_(0, flat_g, ty.sum(dim=2).reshape(-1))
+                gz.index_add_(0, flat_g, tx.abs().sum(dim=2).reshape(-1))
+                gw.index_add_(0, flat_g, ty.abs().sum(dim=2).reshape(-1))
+            grad_means2D = torch.stack([gx, gy, gz, gw], dim=1)
+
+        return (
+            out[0],  # means3D
+            grad_means2D,  # means2D (4-channel, CUDA layout)
+            out[1],  # shs
+            out[2],  # colors_precomp
+            out[3],  # opacities
+            out[4],  # scales
+            out[5],  # rotations
+            out[6],  # cov3D_precomp
+            None,  # settings
+        )
+```
+
+### packages/research/src/flux_metal_ops_research/__init__.py
+```
+# SPDX-License-Identifier: LicenseRef-Gaussian-Splatting
+# Numerical/API adaptation of Flux-GS rasterization. See LICENSE.md and NOTICE.
+__version__="0.1.0a2"
+```
+
+### packages/research/src/flux_metal_ops_research/colors.py
+```
+# SPDX-License-Identifier: LicenseRef-Gaussian-Splatting
+# Numerical/API adaptation of Flux-GS rasterization. See LICENSE.md and NOTICE.
+import torch
+SH_C0 = 0.28209479177387814
+SH_C1 = 0.4886025119029199
+SH_C2 = (
+    1.0925484305920792,
+    -1.0925484305920792,
+    0.31539156525252005,
+    -1.0925484305920792,
+    0.5462742152960396,
+)
+SH_C3 = (
+    -0.5900435899266435,
+    2.890611442640554,
+    -0.4570457994644658,
+    0.3731763325901154,
+    -0.4570457994644658,
+    1.445305721320277,
+    -0.5900435899266435,
+)
+
+def _sh_colors(means3D, shs, degree, campos):
+    """computeColorFromSH: shs [P, M, 3] -> clamped RGB [P, 3]."""
+    direction = means3D - campos.unsqueeze(0)
+    direction = direction / direction.norm(dim=1, keepdim=True)
+    x, y, z = direction[:, 0:1], direction[:, 1:2], direction[:, 2:3]
+
+    def sh(i):
+        return shs[:, i]
+
+    result = SH_C0 * sh(0)
+    if degree > 0:
+        result = result - SH_C1 * y * sh(1) + SH_C1 * z * sh(2) - SH_C1 * x * sh(3)
+    if degree > 1:
+        xx, yy, zz = x * x, y * y, z * z
+        xy, yz, xz = x * y, y * z, x * z
+        result = (
+            result
+            + SH_C2[0] * xy * sh(4)
+            + SH_C2[1] * yz * sh(5)
+            + SH_C2[2] * (2 * zz - xx - yy) * sh(6)
+            + SH_C2[3] * xz * sh(7)
+            + SH_C2[4] * (xx - yy) * sh(8)
+        )
+    if degree > 2:
+        xx, yy, zz = x * x, y * y, z * z
+        xy, yz, xz = x * y, y * z, x * z
+        result = (
+            result
+            + SH_C3[0] * y * (3 * xx - yy) * sh(9)
+            + SH_C3[1] * xy * z * sh(10)
+            + SH_C3[2] * y * (4 * zz - xx - yy) * sh(11)
+            + SH_C3[3] * z * (2 * zz - 3 * xx - 3 * yy) * sh(12)
+            + SH_C3[4] * x * (4 * zz - xx - yy) * sh(13)
+            + SH_C3[5] * z * (xx - yy) * sh(14)
+            + SH_C3[6] * x * (xx - 3 * yy) * sh(15)
+        )
+    result = result + 0.5
+    # CUDA clamps to >=0 and skips the SH gradient for clamped channels;
+    # torch.clamp(min=0) has exactly this gradient behaviour.
+    return torch.clamp(result, min=0.0)
+```
+
+### packages/research/src/flux_metal_ops_research/compat.py
+```
+# SPDX-License-Identifier: LicenseRef-Gaussian-Splatting
+# Numerical/API adaptation of Flux-GS rasterization. See LICENSE.md and NOTICE.
+import torch
+from torch import nn
+from flux_metal_ops.context import RasterizationContext
+class GaussianRasterizer(nn.Module):
+    def __init__(self, raster_settings):
+        super().__init__()
+        self.raster_settings = raster_settings._replace(context=raster_settings.context or RasterizationContext())
+
+    def forward(self, means3D, means2D, shs=None, colors_precomp=None, opacities=None,
+                scales=None, rotations=None, cov3D_precomp=None):
+        from flux_metal_ops._validation import validate_rasterization
+        validate_rasterization(self.raster_settings, means3D, means2D, shs, colors_precomp,
+                               opacities, scales, rotations, cov3D_precomp)
+        if (shs is None and colors_precomp is None) or (shs is not None and colors_precomp is not None):
+            raise Exception("Please provide exactly one of either SHs or precomputed colors!")
+        if ((scales is None or rotations is None) and cov3D_precomp is None) or (
+            (scales is not None or rotations is not None) and cov3D_precomp is not None
+        ):
+            raise Exception("Please provide exactly one of either scale/rotation pair or precomputed 3D covariance!")
+
+        if shs is None:
+            shs = torch.Tensor()
+        if colors_precomp is None:
+            colors_precomp = torch.Tensor()
+        if scales is None:
+            scales = torch.Tensor()
+        if rotations is None:
+            rotations = torch.Tensor()
+        if cov3D_precomp is None:
+            cov3D_precomp = torch.Tensor()
+
+        from flux_metal_ops.rasterizer import _RasterizeMPS
+        return _RasterizeMPS.apply(
+            means3D, means2D, shs, colors_precomp, opacities, scales, rotations, cov3D_precomp,
+            self.raster_settings,
+        )
+```
+
+### packages/research/src/flux_metal_ops_research/geometry.metal
+```
+/*
+ * Copyright (C) 2023, Inria
+ * GRAPHDECO research group, https://team.inria.fr/graphdeco
+ * All rights reserved.
+ *
+ * This software is free for non-commercial, research and evaluation use
+ * under the terms of the LICENSE.md file.
+ *
+ * For inquiries contact george.drettakis@inria.fr
+ */
+// SPDX-License-Identifier: LicenseRef-Gaussian-Splatting
+// Modified for Metal and source builds; see NOTICE.
+// Exact tile selection is built upon Speedy-Splat; see NOTICE for fixed source.
+#include <metal_stdlib>
+using namespace metal;
+
+
+struct V2Span { float v0, v1; };
+
+static inline V2Span snug_span(float h, float p_v, float b, float disc, float t, float coeff_v) {
+    V2Span r;
+    float st_ = sqrt(max(disc * h * h + t * coeff_v, 0.f));
+    r.v0 = (-b * h - st_) / coeff_v + p_v;
+    r.v1 = (-b * h + st_) / coeff_v + p_v;
+    return r;
+}
+
+struct SnugGeom {
+    float a, b, c, disc_s, t;
+    float px_, py_, p_u, p_v, coeff_v;
+    float bbox_min_v, bbox_max_v, bbox_min_u;
+    float argmin_u, argmax_u;
+    int rect_min_u, rect_max_u, rect_min_v, rect_max_v, M;
+    bool is_y, valid;
+};
+
+static inline SnugGeom snug_geom(uint g,
+    device const float* px, device const float* py,
+    device const float* ca, device const float* cb, device const float* cc,
+    device const float* op, device const uint8_t* infr,
+    float mult, int grid_x, int grid_y) {
+    SnugGeom s;
+    s.px_ = px[g]; s.py_ = py[g];
+    float A = ca[g], B = cb[g], C = cc[g], O = op[g];
+    float disc = B * B - A * C;
+    float t_box = mult * 2.0f * log(max(O * 255.0f, 1e-6f));
+    bool valid = (A > 0.f) && (C > 0.f) && (disc < 0.f) && (t_box > 0.f)
+                 && (infr[g] != 0u);
+    s.valid = valid;
+    s.a = valid ? A : 1.f;   
+    s.c = valid ? C : 1.f;
+    s.b = valid ? B : 0.f;
+    s.disc_s = valid ? disc : -1.f;
+    s.t = valid ? t_box : 1.f;
+
+    float x_term = sqrt(max(-(s.b * s.b * s.t) / (s.disc_s * s.a), 0.f));
+    x_term = (s.b < 0.f) ? x_term : -x_term;
+    float y_term = sqrt(max(-(s.b * s.b * s.t) / (s.disc_s * s.c), 0.f));
+    y_term = (s.b < 0.f) ? y_term : -y_term;
+
+    float xmin = snug_span(-y_term, s.px_, s.b, s.disc_s, s.t, s.a).v0;
+    float ymin = snug_span(-x_term, s.py_, s.b, s.disc_s, s.t, s.c).v0;
+    float xmax = snug_span( y_term, s.px_, s.b, s.disc_s, s.t, s.a).v1;
+    float ymax = snug_span( x_term, s.py_, s.b, s.disc_s, s.t, s.c).v1;
+
+    int rmx = clamp((int)trunc(xmin / 16.f), 0, grid_x);
+    int rMx = clamp((int)trunc(xmax / 16.f) + 1, 0, grid_x);
+    int rmy = clamp((int)trunc(ymin / 16.f), 0, grid_y);
+    int rMy = clamp((int)trunc(ymax / 16.f) + 1, 0, grid_y);
+    bool is_y = (rMy - rmy) < (rMx - rmx);
+    s.is_y = is_y;
+
+    s.rect_min_u = is_y ? rmy : rmx;
+    s.rect_max_u = is_y ? rMy : rMx;
+    s.rect_min_v = is_y ? rmx : rmy;
+    s.rect_max_v = is_y ? rMx : rMy;
+    s.p_u  = is_y ? s.py_ : s.px_;
+    s.p_v  = is_y ? s.px_ : s.py_;
+    s.coeff_v = is_y ? s.a : s.c;
+    s.bbox_min_v = is_y ? xmin : ymin;
+    s.bbox_max_v = is_y ? xmax : ymax;
+    s.bbox_min_u = is_y ? ymin : xmin;
+    s.argmin_u = is_y ? (s.py_ - y_term) : (s.px_ - x_term);
+    s.argmax_u = is_y ? (s.py_ + y_term) : (s.px_ + x_term);
+    s.M = (int)trunc((is_y ? ymax : xmax) / 16.f);  
+    if (!valid) s.rect_max_u = s.rect_min_u;
+    return s;
+}
+
+kernel void snugbox_pass1(
+    device const float* px, device const float* py,
+    device const float* ca, device const float* cb, device const float* cc,
+    device const float* op, device const uint8_t* infr,
+    constant uint& P, constant float& mult,
+    constant uint& grid_x, constant uint& grid_y,
+    device int* U, device uint8_t* is_y_out,
+    uint g [[thread_position_in_grid]]) {
+    if (g >= P) return;
+    SnugGeom s = snug_geom(g, px, py, ca, cb, cc, op, infr, mult, (int)grid_x, (int)grid_y);
+    U[g] = max(s.rect_max_u - s.rect_min_u, 0);
+    is_y_out[g] = s.is_y ? 1u : 0u;
+}
+
+kernel void snugbox_pass2(
+    device const float* px, device const float* py,
+    device const float* ca, device const float* cb, device const float* cc,
+    device const float* op, device const uint8_t* infr,
+    constant float& mult, constant uint& grid_x, constant uint& grid_y,
+    device const int* g_exp, device const int* i1_exp,   
+    device int* span_out, device int* u_idx_out, device int* min_tv_out,  
+    uint tid [[thread_position_in_grid]]) {
+    SnugGeom s = snug_geom((uint)g_exp[tid], px, py, ca, cb, cc, op, infr, mult, (int)grid_x, (int)grid_y);
+    const int u_idx = s.rect_min_u + i1_exp[tid];
+    const float min_line = (float)(u_idx * 16);
+    const float max_line = min_line + 16.f;
+    const bool fresh = (u_idx + 1) <= s.M;
+    V2Span fr = snug_span((float)((u_idx + 1) * 16) - s.p_u, s.p_v, s.b, s.disc_s, s.t, s.coeff_v);
+    const bool carry_valid = s.M >= s.rect_min_u + 1;
+    V2Span ca_ = snug_span((float)(s.M * 16) - s.p_u, s.p_v, s.b, s.disc_s, s.t, s.coeff_v);
+    const float ixl_v0 = fresh ? fr.v0 : (carry_valid ? ca_.v0 : s.bbox_max_v);
+    const float ixl_v1 = fresh ? fr.v1 : (carry_valid ? ca_.v1 : s.bbox_min_v);
+    const bool fresh_min = s.bbox_min_u <= min_line;
+    V2Span fm = snug_span(min_line - s.p_u, s.p_v, s.b, s.disc_s, s.t, s.coeff_v);
+    const bool has_prev = i1_exp[tid] > 0;
+    
+    const bool prev_fresh = u_idx <= s.M;
+    const float prev_v0 = prev_fresh ? fm.v0 : (carry_valid ? ca_.v0 : s.bbox_max_v);
+    const float prev_v1 = prev_fresh ? fm.v1 : (carry_valid ? ca_.v1 : s.bbox_min_v);
+    const float iml_v0 = fresh_min ? fm.v0 : (has_prev ? prev_v0 : s.bbox_max_v);
+    const float iml_v1 = fresh_min ? fm.v1 : (has_prev ? prev_v1 : s.bbox_min_v);
+    const bool in_min_slice = (min_line <= s.argmin_u) && (s.argmin_u < max_line);
+    const bool in_max_slice = (min_line <= s.argmax_u) && (s.argmax_u < max_line);
+    const float ellipse_min = in_min_slice ? s.bbox_min_v : min(iml_v0, ixl_v0);
+    const float ellipse_max = in_max_slice ? s.bbox_max_v : max(iml_v1, ixl_v1);
+    const int min_tv = clamp((int)trunc(ellipse_min / 16.f), s.rect_min_v, s.rect_max_v);
+    const int max_tv = clamp((int)trunc(ellipse_max / 16.f) + 1, s.rect_min_v, s.rect_max_v);
+    span_out[tid] = max(max_tv - min_tv, 0);
+    u_idx_out[tid] = u_idx;
+    min_tv_out[tid] = min_tv;
+}
+
+kernel void snugbox_pass3(
+    device const int* g2, device const int* gu, device const int* i2_exp,  
+    device const int* u_idx_out, device const int* min_tv_out,             
+    device const uint8_t* is_y, device const float* depth,
+    constant uint& grid_x,
+    device ulong* keys, device int* gauss_ids,
+    device atomic_uint* tiles_per_g32,
+    uint tid [[thread_position_in_grid]]) {
+    const int g = g2[tid];
+    const int slice = gu[tid];
+    const int u_of = u_idx_out[slice];
+    const int v_idx = min_tv_out[slice] + i2_exp[tid];
+    const int tile_x = is_y[g] ? v_idx : u_of;
+    const int tile_y = is_y[g] ? u_of : v_idx;
+    const uint tile_id = (uint)(tile_y * (int)grid_x + tile_x);
+    const uint dbits = as_type<uint>(depth[g]);
+    keys[tid] = ((ulong)tile_id << 32) | (ulong)dbits;
+    gauss_ids[tid] = g;
+    atomic_fetch_add_explicit(&tiles_per_g32[g], 1u, memory_order_relaxed);
+}
+
+struct ProjCtx {
+    float3 t;          
+    float2 pp;         
+    float pw, phw;     
+    float3 phom;       
+    float fx, fy;
+    float tx_c, ty_c;  
+    bool cl_x, cl_y;   
+    float sx, sy;      
+    float tz2;
+    
+    float3 R0, R1, R2; 
+    float3 s;          
+    float a_cov, b_cov, c_cov, det;
+    bool finite;
+    float T_[9];       
+    float Vrk[9];
+};
+
+static inline ProjCtx proj_ctx(uint g,
+    device const float* means, device const float* scales, device const float* quats,
+    device const float* view, device const float* proj,
+    uint W, uint H, float tanfovx, float tanfovy) {
+    ProjCtx c;
+    float3 m = {means[3*g], means[3*g+1], means[3*g+2]};
+    
+    float ph[4] = {m.x, m.y, m.z, 1.f};
+    float phom[4], pv[3];
+    for (int j = 0; j < 4; ++j) phom[j] = ph[0]*proj[0*4+j] + ph[1]*proj[1*4+j] + ph[2]*proj[2*4+j] + ph[3]*proj[3*4+j];
+    for (int i = 0; i < 3; ++i) pv[i] = ph[0]*view[0*4+i] + ph[1]*view[1*4+i] + ph[2]*view[2*4+i] + ph[3]*view[3*4+i];
+    c.t = {pv[0], pv[1], pv[2]};
+    c.phom = {phom[0], phom[1], phom[2]};
+    c.phw = phom[3];
+    c.pw = 1.0f / (phom[3] + 1e-7f);
+    c.pp = {phom[0] * c.pw, phom[1] * c.pw};
+
+    float w = quats[4*g], x = quats[4*g+1], y = quats[4*g+2], z = quats[4*g+3];
+    c.R0 = {1.f-2.f*(y*y+z*z), 2.f*(x*y+w*z), 2.f*(x*z-w*y)};
+    c.R1 = {2.f*(x*y-w*z), 1.f-2.f*(x*x+z*z), 2.f*(y*z+w*x)};
+    c.R2 = {2.f*(x*z+w*y), 2.f*(y*z-w*x), 1.f-2.f*(x*x+y*y)};
+    c.s = {scales[3*g], scales[3*g+1], scales[3*g+2]};
+    
+    c.fx = (float)W / (2.f * tanfovx);
+    c.fy = (float)H / (2.f * tanfovy);
+    float lim_x = 1.3f * tanfovx, lim_y = 1.3f * tanfovy;
+    float u_x = pv[0] / pv[2], u_y = pv[1] / pv[2];
+    c.cl_x = (u_x < -lim_x) || (u_x > lim_x);
+    c.cl_y = (u_y < -lim_y) || (u_y > lim_y);
+    c.sx = clamp(u_x, -lim_x, lim_x);
+    c.sy = clamp(u_y, -lim_y, lim_y);
+    c.tx_c = c.sx * pv[2];
+    c.ty_c = c.sy * pv[2];
+    c.tz2 = pv[2] * pv[2];
+    
+    float Jt[9] = {c.fx/pv[2], 0, 0,  0, c.fy/pv[2], 0,  -(c.fx*c.tx_c)/c.tz2, -(c.fy*c.ty_c)/c.tz2, 0};
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j)
+            c.T_[i*3+j] = view[i*4+0]*Jt[0*3+j] + view[i*4+1]*Jt[1*3+j] + view[i*4+2]*Jt[2*3+j];
+
+    float3 M0 = c.s.x * c.R0, M1 = c.s.y * c.R1, M2 = c.s.z * c.R2;
+    float Sig[6] = {
+        M0.x*M0.x + M1.x*M1.x + M2.x*M2.x,  
+        M0.x*M0.y + M1.x*M1.y + M2.x*M2.y,  
+        M0.x*M0.z + M1.x*M1.z + M2.x*M2.z,  
+        M0.y*M0.y + M1.y*M1.y + M2.y*M2.y,  
+        M0.y*M0.z + M1.y*M1.z + M2.y*M2.z,  
+        M0.z*M0.z + M1.z*M1.z + M2.z*M2.z   
+    };
+    c.Vrk[0] = Sig[0]; c.Vrk[1] = Sig[1]; c.Vrk[2] = Sig[2];
+    c.Vrk[3] = Sig[1]; c.Vrk[4] = Sig[3]; c.Vrk[5] = Sig[4];
+    c.Vrk[6] = Sig[2]; c.Vrk[7] = Sig[4]; c.Vrk[8] = Sig[5];
+    
+    float cov00 = 0.f, cov01 = 0.f, cov11 = 0.f;
+    for (int i = 0; i < 2; ++i)
+        for (int j = 0; j < 2; ++j) {
+            float v = 0.f;
+            for (int k = 0; k < 3; ++k)
+                for (int l = 0; l < 3; ++l)
+                    v += c.T_[k*3+i] * c.Vrk[k*3+l] * c.T_[l*3+j];
+            if (i==0 && j==0) cov00 = v; else if (i==0 && j==1) cov01 = v; else if (i==1 && j==1) cov11 = v;
+        }
+    c.a_cov = cov00 + 0.3f;
+    c.b_cov = cov01;
+    c.c_cov = cov11 + 0.3f;
+    c.det = c.a_cov * c.c_cov - c.b_cov * c.b_cov;
+    c.finite = isfinite(c.det) && (c.det != 0.f);
+    return c;
+}
+
+kernel void project_bwd(
+    device const float* means, device const float* scales, device const float* quats,
+    device const float* view, device const float* proj,
+    constant uint& P, constant uint& W, constant uint& H,
+    constant float& tanfovx, constant float& tanfovy,
+    device const float* v_x, device const float* v_y,
+    device const float* v_ca, device const float* v_cb, device const float* v_cc,
+    device float* v_means, device float* v_scales, device float* v_rot,
+    uint g [[thread_position_in_grid]]) {
+    if (g >= P) return;
+    ProjCtx c = proj_ctx(g, means, scales, quats, view, proj, W, H, tanfovx, tanfovy);
+    float det_safe = c.finite ? c.det : 1.f;
+    
+    float v_a = v_cc[g] / det_safe;
+    float v_b = -v_cb[g] / det_safe;
+    float v_c = v_ca[g] / det_safe;
+    if (c.finite) {
+        float v_det = (-v_ca[g]*c.c_cov + v_cb[g]*c.b_cov - v_cc[g]*c.a_cov) / (det_safe*det_safe);
+        v_a += v_det * c.c_cov;
+        v_b += v_det * (-2.f*c.b_cov);
+        v_c += v_det * c.a_cov;
+    }
+
+    float G3[9] = {v_a, 0.5f*v_b, 0,  0.5f*v_b, v_c, 0,  0, 0, 0};
+    float vV[9], GT[9], Gs[9];
+    
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) {
+            float a = 0.f;
+            for (int k = 0; k < 3; ++k)
+                for (int l = 0; l < 3; ++l)
+                    a += c.T_[i*3+k] * G3[k*3+l] * c.T_[j*3+l];
+            vV[i*3+j] = a;
+        }
+    
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) Gs[i*3+j] = G3[i*3+j] + G3[j*3+i];
+    
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) {
+            float a = 0.f;
+            for (int k = 0; k < 3; ++k) {
+                float TG = 0.f;
+                for (int l = 0; l < 3; ++l) TG += c.T_[k*3+l] * Gs[l*3+j];
+                a += c.Vrk[i*3+k] * TG;
+            }
+            GT[i*3+j] = a;
+        }
+    
+    float vJ[9];
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) {
+            float a = 0.f;
+            for (int k = 0; k < 3; ++k) a += view[k*4+i] * GT[k*3+j];
+            vJ[i*3+j] = a;
+        }
+    
+    float rz = 1.f / c.t.z, rz2 = rz * rz, rz3 = rz2 * rz;
+    float v_tz = 0.f, v_txc = 0.f, v_tyc = 0.f;
+    v_tz += vJ[0*3+0] * (-(c.fx) * rz2);
+    v_tz += vJ[1*3+1] * (-(c.fy) * rz2);
+    v_txc += vJ[2*3+0] * (-(c.fx) * rz2);
+    v_tz  += vJ[2*3+0] * (2.f * c.fx * c.tx_c * rz3);
+    v_tyc += vJ[2*3+1] * (-(c.fy) * rz2);
+    v_tz  += vJ[2*3+1] * (2.f * c.fy * c.ty_c * rz3);
+    
+    float v_tx = 0.f, v_ty = 0.f;
+    if (!c.cl_x) v_tx += v_txc; else v_tz += v_txc * c.sx;
+    if (!c.cl_y) v_ty += v_tyc; else v_tz += v_tyc * c.sy;
+    
+    float vm[3] = {0.f, 0.f, 0.f};
+    
+    float v_pv[3] = {v_tx, v_ty, v_tz};
+    for (int l = 0; l < 3; ++l)
+        for (int i = 0; i < 3; ++i) vm[l] += v_pv[i] * view[l*4+i];
+    
+    float v_pp[2] = {v_x[g] * 0.5f * (float)W, v_y[g] * 0.5f * (float)H};
+    float v_phom[4] = {v_pp[0] * c.pw, v_pp[1] * c.pw, 0.f, 0.f};
+    v_phom[3] = -(v_pp[0]*c.phom.x + v_pp[1]*c.phom.y) * c.pw * c.pw;
+    for (int l = 0; l < 3; ++l)
+        for (int j = 0; j < 4; ++j) vm[l] += v_phom[j] * proj[l*4+j];
+    
+    float vSig[6] = {
+        vV[0], vV[1] + vV[3], vV[2] + vV[6],
+        vV[4], vV[5] + vV[7], vV[8]
+    };
+
+    float GS[9] = {2.f*vSig[0], vSig[1], vSig[2],
+                   vSig[1], 2.f*vSig[3], vSig[4],
+                   vSig[2], vSig[4], 2.f*vSig[5]};
+    float3 M0 = c.s.x * c.R0, M1 = c.s.y * c.R1, M2 = c.s.z * c.R2;
+    float Mm[9] = {M0.x, M0.y, M0.z, M1.x, M1.y, M1.z, M2.x, M2.y, M2.z};
+    float vM[9];
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) {
+            float a = 0.f;
+            for (int k = 0; k < 3; ++k) a += Mm[i*3+k] * GS[k*3+j];  
+            vM[i*3+j] = a;
+        }
+    
+    float vR[9];
+    float3 Rr[3] = {c.R0, c.R1, c.R2};
+    float sv[3] = {c.s.x, c.s.y, c.s.z};
+    float vs_out[3] = {0.f, 0.f, 0.f};
+    for (int i = 0; i < 3; ++i) {
+        float s = 0.f;
+        for (int j = 0; j < 3; ++j) {
+            s += vM[i*3+j] * Rr[i][j];
+            vR[i*3+j] = sv[i] * vM[i*3+j];
+        }
+        vs_out[i] = s;
+    }
+
+    float swap = vR[1]; vR[1] = vR[3]; vR[3] = swap;
+    swap = vR[2]; vR[2] = vR[6]; vR[6] = swap;
+    swap = vR[5]; vR[5] = vR[7]; vR[7] = swap;
+
+    float w = quats[4*g], x = quats[4*g+1], y = quats[4*g+2], z = quats[4*g+3];
+    float v_qw = -2.f*z*vR[0*3+1] + 2.f*y*vR[0*3+2] + 2.f*z*vR[1*3+0]
+                 - 2.f*x*vR[1*3+2] - 2.f*y*vR[2*3+0] + 2.f*x*vR[2*3+1];
+    float v_qx = 2.f*y*vR[0*3+1] + 2.f*z*vR[0*3+2] + 2.f*y*vR[1*3+0]
+                 - 4.f*x*vR[1*3+1] - 2.f*w*vR[1*3+2] + 2.f*z*vR[2*3+0]
+                 + 2.f*w*vR[2*3+1] - 4.f*x*vR[2*3+2];
+    float v_qy = -4.f*y*vR[0*3+0] + 2.f*x*vR[0*3+1] + 2.f*w*vR[0*3+2] + 2.f*x*vR[1*3+0]
+                 + 2.f*z*vR[1*3+2] - 2.f*w*vR[2*3+0] + 2.f*z*vR[2*3+1]
+                 - 4.f*y*vR[2*3+2];
+    float v_qz = -4.f*z*vR[0*3+0] - 2.f*w*vR[0*3+1] + 2.f*x*vR[0*3+2] + 2.f*w*vR[1*3+0]
+                 - 4.f*z*vR[1*3+1] + 2.f*y*vR[1*3+2] + 2.f*x*vR[2*3+0]
+                 + 2.f*y*vR[2*3+1];
+    v_means[3*g+0] = vm[0]; v_means[3*g+1] = vm[1]; v_means[3*g+2] = vm[2];
+    v_scales[3*g+0] = vs_out[0]; v_scales[3*g+1] = vs_out[1]; v_scales[3*g+2] = vs_out[2];
+    v_rot[4*g+0] = v_qw; v_rot[4*g+1] = v_qx; v_rot[4*g+2] = v_qy; v_rot[4*g+3] = v_qz;
+}
+```
+
+### packages/research/src/flux_metal_ops_research/projection.py
+```
+# SPDX-License-Identifier: LicenseRef-Gaussian-Splatting
+# Numerical/API adaptation of Flux-GS rasterization. See LICENSE.md and NOTICE.
+import torch
+
+def project(means3D, scales, rotations, cov3D_precomp, s):
+    P=means3D.shape[0]
+    device=means3D.device
+    H,W=int(s.image_height),int(s.image_width)
+    focal_x=W/(2.0*s.tanfovx)
+    focal_y=H/(2.0*s.tanfovy)
+    use_precomp_cov=cov3D_precomp is not None and cov3D_precomp.numel()>0
+    # ---------------- preprocess ----------------
+    ones = torch.ones(P, 1, device=device, dtype=means3D.dtype)
+    p_h = torch.cat([means3D, ones], dim=1)
+    p_hom = p_h @ s.projmatrix  # [P, 4]
+    p_view = (p_h @ s.viewmatrix)[:, :3]
+    p_w = 1.0 / (p_hom[:, 3:4] + 1e-7)
+    p_proj = p_hom[:, :3] * p_w
+
+    in_frustum = p_view[:, 2] > 0.2
+
+    x_pix = ((p_proj[:, 0] + 1.0) * W - 1.0) * 0.5
+    y_pix = ((p_proj[:, 1] + 1.0) * H - 1.0) * 0.5
+
+    if use_precomp_cov:
+        cov3D = cov3D_precomp  # [P, 6]
+    else:
+        mod = s.scale_modifier
+        q = rotations  # (r, x, y, z); CUDA does not renormalise here
+        r, qx, qy, qz = q[:, 0], q[:, 1], q[:, 2], q[:, 3]
+        R = torch.stack(
+            [
+                torch.stack([1 - 2 * (qy * qy + qz * qz), 2 * (qx * qy - r * qz), 2 * (qx * qz + r * qy)], -1),
+                torch.stack([2 * (qx * qy + r * qz), 1 - 2 * (qx * qx + qz * qz), 2 * (qy * qz - r * qx)], -1),
+                torch.stack([2 * (qx * qz - r * qy), 2 * (qy * qz + r * qx), 1 - 2 * (qx * qx + qy * qy)], -1),
+            ],
+            -2,
+        ).transpose(1, 2)  # GLM's constructor arguments are columns.
+        S = torch.diag_embed(mod * scales)  # [P, 3, 3]
+        M = S @ R
+        # With the standard active rotation Q, CUDA computes Q S² Qᵀ.
+        Sigma = M.transpose(1, 2) @ M
+        cov3D = torch.stack(
+            [
+                Sigma[:, 0, 0], Sigma[:, 0, 1], Sigma[:, 0, 2],
+                Sigma[:, 1, 1], Sigma[:, 1, 2], Sigma[:, 2, 2],
+            ],
+            dim=1,
+        )
+
+    # cov2D (EWA), with the 1.3*tan_fov clamp on the view point
+    t_x, t_y, t_z = p_view[:, 0], p_view[:, 1], p_view[:, 2]
+    lim_x = 1.3 * s.tanfovx
+    lim_y = 1.3 * s.tanfovy
+    t_x_c = torch.clamp(t_x / t_z, -lim_x, lim_x) * t_z
+    t_y_c = torch.clamp(t_y / t_z, -lim_y, lim_y) * t_z
+
+    tz2 = t_z * t_z
+    # J (math, row-major): [[fx/tz,0,0],[0,fy/tz,0],[-fx tx/tz^2,-fy ty/tz^2,0]]
+    J = torch.zeros(P, 3, 3, device=device, dtype=means3D.dtype)
+    J[:, 0, 0] = focal_x / t_z
+    J[:, 1, 1] = focal_y / t_z
+    J[:, 2, 0] = -(focal_x * t_x_c) / tz2
+    J[:, 2, 1] = -(focal_y * t_y_c) / tz2
+    W_rot = s.viewmatrix[:3, :3].unsqueeze(0)
+    T_ = W_rot @ J  # [P, 3, 3]
+    Vrk = torch.zeros(P, 3, 3, device=device, dtype=means3D.dtype)
+    Vrk[:, 0, 0] = cov3D[:, 0]
+    Vrk[:, 0, 1] = cov3D[:, 1]
+    Vrk[:, 0, 2] = cov3D[:, 2]
+    Vrk[:, 1, 0] = cov3D[:, 1]
+    Vrk[:, 1, 1] = cov3D[:, 3]
+    Vrk[:, 1, 2] = cov3D[:, 4]
+    Vrk[:, 2, 0] = cov3D[:, 2]
+    Vrk[:, 2, 1] = cov3D[:, 4]
+    Vrk[:, 2, 2] = cov3D[:, 5]
+    cov = T_.transpose(1, 2) @ Vrk @ T_
+    a_cov = cov[:, 0, 0] + 0.3
+    b_cov = cov[:, 0, 1]
+    c_cov = cov[:, 1, 1] + 0.3
+
+    det = a_cov * c_cov - b_cov * b_cov
+    finite = torch.isfinite(det) & (det != 0)
+    det_safe = torch.where(finite, det, torch.ones_like(det))
+    conic_a = c_cov / det_safe
+    conic_b = -b_cov / det_safe
+    conic_c = a_cov / det_safe
+
+    mid = 0.5 * (a_cov + c_cov)
+    rad = torch.sqrt(torch.clamp(mid * mid - det, min=0.1))
+    lam1 = mid + rad
+    lam2 = mid - rad
+    my_radius = torch.ceil(3.0 * torch.sqrt(torch.clamp(torch.maximum(lam1, lam2), min=0.0)))
+
+    return x_pix, y_pix, conic_a, conic_b, conic_c, finite, my_radius, p_view, in_frustum
+```
+
+### packages/research/src/flux_metal_ops_research/rasterizer_api.py
+```
+# SPDX-License-Identifier: LicenseRef-Gaussian-Splatting
+# Numerical/API adaptation of Flux-GS rasterization. See LICENSE.md and NOTICE.
+from .settings import GaussianRasterizationSettings
+from .compat import GaussianRasterizer
+```
+
+### packages/research/src/flux_metal_ops_research/reference.py
+```
+# SPDX-License-Identifier: LicenseRef-Gaussian-Splatting
+# Numerical/API adaptation of Flux-GS rasterization. See LICENSE.md and NOTICE.
+import torch
+BLOCK_X=BLOCK_Y=16
+def _blend_chunk(st, cnt, point_list, conic_a, conic_b, conic_c, opacities, colors,
+                 x_pix, y_pix, px_x, px_y, bg, K, R, screen_grad=False):
+    """C1-02 提取的 blend 张量子图（单 chunk 数学，与循环内原实现逐算子一致）。
+
+    输入（CPU 侧排序/分 chunk/标量读取均留在边界外）:
+      st/cnt: [C] int64 每 tile 起始/数量; point_list: [R] 排序后高斯 id
+      conic_a/b/c, opacities: [P]; colors: [P,3]; x_pix/y_pix: [P]
+      px_x/px_y: [C,256] 像素坐标(由 tile_ids_c+slot 预算); bg: [3]
+      K: int 本 chunk 深度槽数; R: int 排序实例总数
+    返回: c_out [C,256,3] + 反向保存量 (dx, dy, gid) + metric 分支量 (alpha, include)
+    """
+    C = st.shape[0]
+    j_idx = st[:, None] + torch.arange(K, device=st.device)[None, :]  # [C, K]
+    valid_j = j_idx < (st + cnt)[:, None]
+    j_idx_c = torch.clamp(j_idx, max=R - 1)
+    gid = point_list[j_idx_c]  # [C, K]
+
+    ca = conic_a[gid]
+    cb = conic_b[gid]
+    cc = conic_c[gid]
+    op = opacities[gid]
+    col = colors[gid]  # [C, K, 3]
+
+    dx = x_pix[gid][:, :, None] - px_x[:, None, :].to(x_pix.dtype)  # [C, K, 256]
+    dy = y_pix[gid][:, :, None] - px_y[:, None, :].to(y_pix.dtype)
+
+    if screen_grad:
+        if not dx.requires_grad: dx.requires_grad_(True)
+        if not dy.requires_grad: dy.requires_grad_(True)
+
+    power = -0.5 * (ca[:, :, None] * dx * dx + cc[:, :, None] * dy * dy) - cb[:, :, None] * dx * dy
+    alpha_raw = op[:, :, None] * torch.exp(power)
+    # CUDA forward clamps alpha at 0.99 but its backward ignores
+    # the clamp -> straight-through estimator.
+    alpha = alpha_raw + (torch.clamp(alpha_raw, max=0.99) - alpha_raw).detach()
+
+    mask_static = (power <= 0) & (alpha_raw >= 1.0 / 255.0) & valid_j[:, :, None]
+
+    u = 1.0 - alpha * mask_static
+    cum = torch.cumprod(u, dim=1)
+    ones_head = torch.ones(C, 1, BLOCK_X * BLOCK_Y, device=st.device, dtype=u.dtype)
+    T_before = torch.cat([ones_head, cum[:, :-1]], dim=1)
+
+    stop = mask_static & (T_before * (1.0 - alpha) < 1e-4)
+    stop_prefix = torch.cumsum(stop.to(torch.int32), dim=1)
+    include = mask_static & (stop_prefix == 0)
+
+    w = alpha * include
+    contrib = w * T_before  # [C, K, 256]
+    T_final = torch.cumprod(1.0 - w, dim=1)[:, -1]  # [C, 256]
+
+    c_out = (contrib.unsqueeze(-1) * col.unsqueeze(2)).sum(dim=1)  # [C, 256, 3]
+    c_out = c_out + T_final.unsqueeze(-1) * bg[None, None, :]
+    return c_out, dx, dy, gid, alpha, include
+```
+
+### packages/research/src/flux_metal_ops_research/settings.py
+```
+# SPDX-License-Identifier: LicenseRef-Gaussian-Splatting
+# Numerical/API adaptation of Flux-GS rasterization. See LICENSE.md and NOTICE.
+from typing import NamedTuple
+import torch
+class GaussianRasterizationSettings(NamedTuple):
+    image_height: int
+    image_width: int
+    tanfovx: float
+    tanfovy: float
+    bg: torch.Tensor
+    scale_modifier: float
+    viewmatrix: torch.Tensor
+    projmatrix: torch.Tensor
+    sh_degree: int
+    campos: torch.Tensor
+    mult: float
+    prefiltered: bool
+    debug: bool
+    get_flag: bool
+    metric_map: torch.Tensor
+    backend: str = "metal_native"
+    tile_backend: str = "metal"
+    projection_backend: str = "metal"
+    max_blend_pairs: int = 500000
+    prep_cache: bool = True
+    context: object = None
+```
+
+### packages/research/src/flux_metal_ops_research/tiles.py
+```
+# SPDX-License-Identifier: LicenseRef-Gaussian-Splatting
+# Numerical/API adaptation of Flux-GS rasterization. See LICENSE.md and NOTICE.
+import torch
+BLOCK_X=BLOCK_Y=16
+def _ellipse_span_v(h, p_v, b, disc, t, coeff_v):
+    """computeEllipseIntersection, vectorised. Returns (v_min, v_max)."""
+    sqrt_term = torch.sqrt(torch.clamp(disc * h * h + t * coeff_v, min=0.0))
+    v0 = (-b * h - sqrt_term) / coeff_v + p_v
+    v1 = (-b * h + sqrt_term) / coeff_v + p_v
+    return v0, v1
+
+
+def _tile_instances(px, py, conic_a, conic_b, conic_c, opacities, depth, mult, grid_x, grid_y, in_frustum=None):
+    """SNUGBOX + AccuTile: per-gaussian tile span computation.
+
+    Returns (keys [R] int64, gaussian_id [R] int64, tiles_per_gaussian [P]).
+    key = (tile_id << 32) | float32-bits-of-depth.
+    """
+    P = px.shape[0]
+    device = px.device
+
+    disc = conic_b * conic_b - conic_a * conic_c
+    t_box = mult * 2.0 * torch.log(torch.clamp(opacities * 255.0, min=1e-6))
+    valid = (conic_a > 0) & (conic_c > 0) & (disc < 0) & (t_box > 0)
+    if in_frustum is not None:
+        # CUDA culls out-of-frustum gaussians before any tile computation
+        valid = valid & in_frustum
+
+    # Safe stand-ins for invalid gaussians so no NaN/Inf is ever produced;
+    # their span is forced to zero afterwards.
+    a = torch.where(valid, conic_a, torch.ones_like(conic_a))
+    c = torch.where(valid, conic_c, torch.ones_like(conic_c))
+    b = torch.where(valid, conic_b, torch.zeros_like(conic_b))
+    disc_s = torch.where(valid, disc, -torch.ones_like(disc))
+    t = torch.where(valid, t_box, torch.ones_like(t_box))
+
+    x_term = torch.sqrt(torch.clamp(-(b * b * t) / (disc_s * a), min=0.0))
+    x_term = torch.where(b < 0, x_term, -x_term)
+    y_term = torch.sqrt(torch.clamp(-(b * b * t) / (disc_s * c), min=0.0))
+    y_term = torch.where(b < 0, y_term, -y_term)
+
+    # bbox of the ellipse level set (extents along x and y).
+    # NOTE: _ellipse_span_v takes the *offset* h from the centre (the CUDA
+    # computeEllipseIntersection takes an absolute coordinate and subtracts
+    # p_u internally), so we pass ±x_term / ±y_term directly.
+    xmin, _ = _ellipse_span_v(-y_term, px, b, disc_s, t, a)
+    ymin, _ = _ellipse_span_v(-x_term, py, b, disc_s, t, c)
+    _, xmax = _ellipse_span_v(y_term, px, b, disc_s, t, a)
+    _, ymax = _ellipse_span_v(x_term, py, b, disc_s, t, c)
+
+    def _trunc(v):
+        return torch.trunc(v).to(torch.int64)
+
+    rect_min_x = torch.clamp(_trunc(xmin / BLOCK_X), 0, grid_x)
+    rect_max_x = torch.clamp(_trunc(xmax / BLOCK_X) + 1, 0, grid_x)
+    rect_min_y = torch.clamp(_trunc(ymin / BLOCK_Y), 0, grid_y)
+    rect_max_y = torch.clamp(_trunc(ymax / BLOCK_Y) + 1, 0, grid_y)
+
+    x_span = rect_max_x - rect_min_x
+    y_span = rect_max_y - rect_min_y
+    is_y = y_span < x_span
+
+    # orientation: u = slicing axis, v = extent axis (BLOCK_U == BLOCK_V == 16)
+    rect_min_u = torch.where(is_y, rect_min_y, rect_min_x)
+    rect_max_u = torch.where(is_y, rect_max_y, rect_max_x)
+    rect_min_v = torch.where(is_y, rect_min_x, rect_min_y)
+    rect_max_v = torch.where(is_y, rect_max_x, rect_max_y)
+
+    p_u = torch.where(is_y, py, px)
+    p_v = torch.where(is_y, px, py)
+    coeff_v = torch.where(is_y, a, c)
+
+    bbox_min_u = torch.where(is_y, ymin, xmin)
+    bbox_max_u = torch.where(is_y, ymax, xmax)
+    bbox_min_v = torch.where(is_y, xmin, ymin)
+    bbox_max_v = torch.where(is_y, xmax, ymax)
+    # u-axis coordinate at which the v-extremum of the ellipse occurs
+    argmin_u = torch.where(is_y, py - y_term, px - x_term)
+    argmax_u = torch.where(is_y, py + y_term, px + x_term)
+
+    # invalid gaussians get zero slices
+    rect_max_u = torch.where(valid, rect_max_u, rect_min_u)
+
+    U = torch.clamp(rect_max_u - rect_min_u, min=0)
+    total1 = int(U.sum().item())
+    empty = torch.empty(0, dtype=torch.int64, device=device)
+    if total1 == 0:
+        return empty, empty, torch.zeros(P, dtype=torch.int64, device=device)
+
+    g = torch.repeat_interleave(torch.arange(P, device=device), U)
+    offsets1 = torch.cumsum(U, 0) - U
+    i1 = torch.arange(total1, device=device) - offsets1[g]
+    u_idx = rect_min_u[g] + i1
+
+    min_line = u_idx * BLOCK_X
+    max_line = min_line + BLOCK_X
+
+    def isect(line):
+        # line: absolute u coordinate of the slice line -> offset from p_u
+        return _ellipse_span_v(line - p_u[g], p_v[g], b[g], disc_s[g], t[g], coeff_v[g])
+
+    # intersect_max_line: fresh at (u+1)*16 if <= bbox_max_u, else carried
+    # from the last in-range fresh line (M*16), else the initial pair.
+    M = torch.trunc(bbox_max_u / BLOCK_X).to(torch.int64)
+    fresh = (u_idx + 1) <= M[g]
+    v0_fresh, v1_fresh = isect((u_idx + 1) * BLOCK_X)
+    carry_valid = (M >= rect_min_u + 1)[g]
+    v0_carry, v1_carry = isect(M[g] * BLOCK_X)
+    ixl_v0 = torch.where(fresh, v0_fresh, torch.where(carry_valid, v0_carry, bbox_max_v[g]))
+    ixl_v1 = torch.where(fresh, v1_fresh, torch.where(carry_valid, v1_carry, bbox_min_v[g]))
+
+    # intersect_min_line: fresh at u*16 if bbox_min_u <= u*16, else the
+    # intersect_max_line of the previous slice (or the initial pair).
+    fresh_min = bbox_min_u[g] <= min_line
+    v0_fmin, v1_fmin = isect(min_line)
+    prev_v0 = torch.cat([ixl_v0[:1], ixl_v0[:-1]])
+    prev_v1 = torch.cat([ixl_v1[:1], ixl_v1[:-1]])
+    has_prev = i1 > 0
+    iml_v0 = torch.where(fresh_min, v0_fmin, torch.where(has_prev, prev_v0, bbox_max_v[g]))
+    iml_v1 = torch.where(fresh_min, v1_fmin, torch.where(has_prev, prev_v1, bbox_min_v[g]))
+
+    in_min_slice = (min_line <= argmin_u[g]) & (argmin_u[g] < max_line)
+    in_max_slice = (min_line <= argmax_u[g]) & (argmax_u[g] < max_line)
+    ellipse_min = torch.where(in_min_slice, bbox_min_v[g], torch.minimum(iml_v0, ixl_v0))
+    ellipse_max = torch.where(in_max_slice, bbox_max_v[g], torch.maximum(iml_v1, ixl_v1))
+
+    min_tv = torch.clamp(_trunc(ellipse_min / BLOCK_X), rect_min_v[g], rect_max_v[g])
+    max_tv = torch.clamp(_trunc(ellipse_max / BLOCK_X) + 1, rect_min_v[g], rect_max_v[g])
+    span = torch.clamp(max_tv - min_tv, min=0)
+
+    total2 = int(span.sum().item())
+    if total2 == 0:
+        return empty, empty, torch.zeros(P, dtype=torch.int64, device=device)
+
+    g2 = torch.repeat_interleave(g, span)
+    gu_index = torch.repeat_interleave(torch.arange(total1, device=device), span)
+    offsets2 = torch.cumsum(span, 0) - span
+    i2 = torch.arange(total2, device=device) - offsets2[gu_index]
+    v_idx = min_tv[gu_index] + i2
+    u_of = u_idx[gu_index]
+
+    tile_x = torch.where(is_y[g2], v_idx, u_of)
+    tile_y = torch.where(is_y[g2], u_of, v_idx)
+    tile_id = tile_y * grid_x + tile_x
+
+    depth_bits = depth[g2].view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+    keys = (tile_id << 32) | depth_bits
+
+    tiles_per_gaussian = torch.zeros(P, dtype=torch.int64, device=device)
+    tiles_per_gaussian.index_add_(0, g2, torch.ones_like(g2))
+    return keys, g2, tiles_per_gaussian
+```

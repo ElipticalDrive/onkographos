@@ -1,0 +1,95 @@
+--- v007.md
++++ v008.md
+@@ -25,8 +25,8 @@
+ 
+ 1.  **Pre-processing (Offline):** Split the source dataset into fixed-size $64^3$ chunks [S1, unofficial]. Generate downsampled LOD levels to create the brick pyramid [S1, unofficial]. Compress the bricks and store them server-side [S1, unofficial].
+-2.  **Runtime Initialization:** Initialize the GPU page cache with empty slots [G]. Initialize the indirection texture (mapping logical coordinates to cache slots, initially empty/unmapped) [S1, unofficial].
++2.  **Runtime Initialization:** Initialize the GPU page cache with empty slots [G]. Initialize the indirection texture to map logical coordinates to cache slots [G].
+ 3.  **View Frustum Culling and Brick Selection:** Identify the logical brick coordinates that intersect the current camera view frustum [G]. Determine the appropriate LOD level for each brick based on distance from the camera (coarse LOD for far bricks, fine LOD for near bricks) [S1, unofficial].
+-4.  **Data Fetching and Caching:** For each selected brick not currently in the cache: Request the brick from the server using HTTP range-reads (partial content retrieval) [S1, unofficial]. Decompress the brick asynchronously in dedicated worker threads [S1, unofficial]. Upload the decompressed data to an available slot in the GPU page cache [S1, unofficial]. Update the indirection texture: map the logical brick coordinate to the new cache slot index [S1, unofficial]. **Eviction:** If the cache is full, evict the least recently used (LRU) bricks. Update the indirection texture to mark those logical coordinates as unmapped [S1, unofficial].
+-5.  **Ray Marching (Compute Shader):** For each pixel, cast a ray $r(t) = \mathbf{o} + t\mathbf{d}$ [G]. For each sample point $\mathbf{p}$ along the ray: Calculate the logical brick coordinate $\mathbf{b}_{log}$ containing $\mathbf{p}$ [G]. Sample the indirection texture at $\mathbf{b}_{log}$ to retrieve the cache slot index $s$ [S1, unofficial]. If $s$ is valid (brick is in cache): Calculate the local coordinates $\mathbf{p}_{local}$ within the brick [G]. Perform density lookup in the brick data at $\mathbf{p}_{local}$ [S1, unofficial]. If $s$ is invalid (brick is not in cache): Trigger a synchronous fetch or skip the sample (depending on implementation; typically results in visual artifacts or stalls until fetched) [G]. Accumulate color and opacity based on the density values [S1, unofficial].
++4.  **Data Fetching and Caching:** For each selected brick not currently in the cache: Request the brick from the server using HTTP range-reads (partial content retrieval) [S1, unofficial]. Decompress the brick asynchronously in dedicated worker threads [S1, unofficial]. Upload the decompressed data to an available slot in the GPU page cache [S1, unofficial]. Update the indirection texture: map the logical brick coordinate to the new cache slot index [S1, unofficial]. **Eviction:** If the cache is full, evict the least recently used (LRU) bricks [S1, unofficial]. Update the indirection texture to remove the mapping for evicted bricks [G].
++5.  **Ray Marching (Compute Shader):** For each pixel, cast a ray $r(t) = \mathbf{o} + t\mathbf{d}$ [G]. For each sample point $\mathbf{p}$ along the ray: Calculate the logical brick coordinate $\mathbf{b}_{log}$ containing $\mathbf{p}$ [G]. Sample the indirection texture at normalized box coordinates corresponding to $\mathbf{b}_{log}$ to retrieve the cache slot index $s$ [S1, unofficial]. If $s$ is valid (brick is in cache): Calculate the local coordinates $\mathbf{p}_{local}$ within the brick [G]. Perform density lookup in the brick data at $\mathbf{p}_{local}$ [S1, unofficial]. If $s$ is invalid (brick is not in cache): Skip the sample or trigger a synchronous fetch depending on implementation [G]. Accumulate color and opacity based on the density values using standard volume rendering compositing [G].
+ 6.  **Cache Update on Camera Move:** As the camera moves, repeat steps 3-5. The cache automatically updates by streaming new bricks and evicting old ones [S1, unofficial].
+ 
+@@ -34,5 +34,7 @@
+ 
+ ```python
+-# Constants
++import math
++
++# Constants from evidence
+ BRICK_LOGICAL_SIZE = 64
+ BRICK_PHYSICAL_SIZE = 66
+@@ -40,17 +42,25 @@
+ MAX_DISTANCE = 1000.0
+ STEP_SIZE = 0.01
+-LOD_LEVELS = 4
+ 
+ class IndirectionTexture:
++    """Maps logical brick coordinates to cache slot indices."""
+     def __init__(self):
+-        self.mapping = {} # (brick_coord, lod) -> slot_index
++        self.mapping = {}  # (brick_coord_tuple, lod) -> slot_index
+ 
+     def sample(self, brick_coord, lod):
+-        return self.mapping.get((brick_coord, lod), None)
++        key = tuple(brick_coord)
++        return self.mapping.get(key, None)
+ 
+     def write(self, brick_coord, lod, slot_index):
+-        self.mapping[(brick_coord, lod)] = slot_index
++        key = tuple(brick_coord)
++        self.mapping[key] = slot_index
++
++    def remove(self, brick_coord, lod):
++        key = tuple(brick_coord)
++        if key in self.mapping:
++            del self.mapping[key]
+ 
+ class BrickCache:
++    """Fixed-size GPU page cache with LRU eviction."""
+     def __init__(self, size):
+         self.slots = [None] * size
+@@ -95,10 +105,10 @@
+ def get_logical_brick_coord(point, lod):
+     scale = 2 ** lod
+-    return [int(point[i] / (BRICK_LOGICAL_SIZE * scale)) for i in range(3)]
++    return [int(math.floor(point[i] / (BRICK_LOGICAL_SIZE * scale))) for i in range(3)]
+ 
+ def get_local_coord_in_brick(point, brick_coord, lod):
+     scale = 2 ** lod
+     brick_origin = [brick_coord[i] * BRICK_LOGICAL_SIZE * scale for i in range(3)]
+-    return [(point[i] - brick_origin[i]) / BRICK_LOGICAL_SIZE for i in range(3)]
++    return [(point[i] - brick_origin[i]) / BRICK_PHYSICAL_SIZE for i in range(3)]
+ 
+ def sample_density(brick_data, local_p):
+@@ -119,8 +129,8 @@
+ def ray_march_pixel(camera_origin, camera_direction):
+     t = 0.0
+-    color = [0.0, 0.0, 0.0]
+-    alpha = 0.0
++    accumulated_color = [0.0, 0.0, 0.0]
++    accumulated_alpha = 0.0
+     
+-    while t < MAX_DISTANCE and alpha < 1.0:
++    while t < MAX_DISTANCE and accumulated_alpha < 1.0:
+         p = [camera_origin[i] + t * camera_direction[i] for i in range(3)]
+         lod = determine_lod(p, camera_origin)
+@@ -131,10 +141,13 @@
+             local_p = get_local_coord_in_brick(p, brick_coord, lod)
+             density = sample_density(brick_data, local_p)
+-            color = [color[i] + density * alpha * 0.5 for i in range(3)]
+-            alpha += density * STEP_SIZE
++            
++            # Standard volume rendering accumulation [G]
++            weight = 1.0 - math.exp(-density * STEP_SIZE)
++            accumulated_color = [accumulated_color[i] + weight * density * (1.0 - accumulated_alpha) for i in range(3)]
++            accumulated_alpha += weight * (1.0 - accumulated_alpha)
+             
+         t += STEP_SIZE
+         
+-    return color
++    return accumulated_color
+ ```
+ 

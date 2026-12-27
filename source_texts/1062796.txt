@@ -1,0 +1,177 @@
+Cut real-time rendering work three ways: instancing many copies in one draw call, frustum and occlusion culling with bounding volumes and GPU-driven indirect…
+
+Drawing Less: Instancing, Culling and Level of Detail - kindatechnical()
+Skip to content
+Module 8 of 11 · Real-Time Performance and Renderer Architecture
+The art director for Desk Lamp Studio wants the desk to look used: a mug crammed with pencils, more pencils scattered across the wood, and a shelf of books behind the lamp. That is 1,600 pencils and 400 books, 2,000 objects. Drawn the way the renderer draws the lamp, with a bind group and a drawIndexed per object, the frame-time overlay from the previous lesson tells a clear story: CPU time jumps from 2 ms to over 12 ms while the GPU passes barely change. Every draw call costs JavaScript, WebGPU validation and a trip across to the browser's GPU process, and 2,000 of them consume the budget before a single pixel is shaded.
+There are three ways to do less work, and a real renderer uses all of them: issue fewer draw calls (instancing), draw fewer objects (culling), and draw fewer triangles per object (level of detail). They attack different bottlenecks, so measure first and pick the one that matches.
+Instancing: many copies, one draw call
+The 1,600 pencils share one mesh and differ only in transform and colour. Instancing asks the GPU to draw the same mesh N times in a single call, giving each copy its own index. In WGSL that index is @builtin(instance_index); the shader uses it to fetch per-instance data. There are two places to keep that data:
+A storage buffer holding an array of structs, indexed by instance_index. It is flexible (any struct, any size, and the array can be written by a compute shader), and it is the default choice in WebGPU.
+An instance-rate vertex buffer, declared with stepMode: 'instance' in the pipeline's vertex buffer layout, so its attributes advance once per instance instead of once per vertex. A 4x4 matrix then occupies four vec4f attributes. This is the classic OpenGL approach (glVertexAttribDivisor) and is what most older tutorials and generated code use.
+The pencil shader reads its instance through an extra indirection, visible[ii], so that culling can shrink the list without moving the instance data:
+```
+struct Camera { viewProj: mat4x4f }
+struct Instance {
+  model: mat4x4f,
+  tint: vec4f,
+  sphere: vec4f,                  // world-space bounding sphere: xyz centre, w radius
+}
+
+@group(0) @binding(0) var<uniform> camera: Camera;
+@group(0) @binding(1) var<storage, read> instances: array<Instance>;
+@group(0) @binding(2) var<storage, read> visible: array<u32>;   // indices of instances that passed culling
+
+struct VsOut {
+  @builtin(position) pos: vec4f,
+  @location(0) normal: vec3f,
+  @location(1) tint: vec4f,
+}
+
+@vertex
+fn vs(@location(0) position: vec3f, @location(1) normal: vec3f,
+      @builtin(instance_index) ii: u32) -> VsOut {
+  let inst = instances[visible[ii]];
+  var out: VsOut;
+  out.pos = camera.viewProj * inst.model * vec4f(position, 1.0);
+  // Valid because pencils and books use rotation and uniform scale only (module 2).
+  out.normal = (inst.model * vec4f(normal, 0.0)).xyz;
+  out.tint = inst.tint;
+  return out;
+}
+
+@fragment
+fn fs(in: VsOut) -> @location(0) vec4f {
+  let n = normalize(in.normal);
+  let light = max(dot(n, normalize(vec3f(0.3, 1.0, 0.5))), 0.0);
+  return vec4f(in.tint.rgb * (0.2 + 0.8 * light), 1.0);
+}
+```
+Be clear about what instancing changes. On the CPU, 1,600 sets of bind-group and draw commands become one, so CPU time falls dramatically. On the GPU, every vertex of every pencil is still transformed and every covered pixel still shaded, so GPU time is roughly unchanged. Instancing fixes a CPU-bound frame; it does nothing for a GPU-bound one. Two practical limits follow from the same idea: instances share one mesh and one pipeline, so the books need their own instanced draw, and per-instance variety has to come through data (a tint, a texture-array layer, a scale) rather than different shaders.
+One detail trips up ported code: in WGSL, instance_index starts at the firstInstance argument of the draw, not at zero. If you pack several groups into one instance buffer and draw them with different firstInstance values, the shader sees the absolute index, which is usually what you want.
+Frustum culling: skip what the camera cannot see
+With the camera close to the lamp, most of the scattered pencils and the ends of the shelf are off screen. Frustum culling skips any object whose bounding volume lies entirely outside the six planes of the view frustum. Bounding spheres are the cheapest test; boxes fit long thin objects such as pencils more tightly, at a higher cost per test.
+The six planes can be read straight out of the view-projection matrix M (the Gribb-Hartmann method). A point p is inside the WebGPU clip volume when -w ≤ x ≤ w, -w ≤ y ≤ w and 0 ≤ z ≤ w, where (x, y, z, w) = Mp. Each inequality is linear in p: x ≥ -w becomes (row3 + row0) · p ≥ 0, so each plane is a sum or difference of two rows of M. Normalize each plane by the length of its (a, b, c) part and the plane equation then returns a signed distance in world units, positive inside.
+```
+// src/cull/frustum.ts
+export type Plane = [number, number, number, number];   // a*x + b*y + c*z + d >= 0 inside
+
+// viewProj is column-major (wgpu-matrix layout): element (row r, col c) is m[c * 4 + r].
+// WebGPU clip space: -w <= x <= w, -w <= y <= w, 0 <= z <= w.
+export function frustumPlanes(m: Float32Array): Plane[] {
+  const row = (r: number): Plane => [m[r], m[4 + r], m[8 + r], m[12 + r]];
+  const r0 = row(0), r1 = row(1), r2 = row(2), r3 = row(3);
+  const add = (a: Plane, b: Plane): Plane => [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]];
+  const sub = (a: Plane, b: Plane): Plane => [a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]];
+  const planes = [add(r3, r0), sub(r3, r0),   // left, right
+                  add(r3, r1), sub(r3, r1),   // bottom, top
+                  r2, sub(r3, r2)];           // near (z >= 0), far (z <= w)
+  return planes.map((p) => {
+    const len = Math.hypot(p[0], p[1], p[2]);  // normalize so d is a true distance
+    return [p[0] / len, p[1] / len, p[2] / len, p[3] / len] as Plane;
+  });
+}
+
+// Conservative: may keep a sphere near a frustum corner, never drops a visible one.
+export function sphereVisible(planes: Plane[], x: number, y: number, z: number, r: number): boolean {
+  for (const p of planes) {
+    if (p[0] * x + p[1] * y + p[2] * z + p[3] < -r) return false;  // entirely outside this plane
+  }
+  return true;
+}
+```
+The sphere test reads: if the centre is more than one radius on the outside of any plane, the whole sphere is outside. A sphere whose centre is just outside but whose radius pokes in must be kept, because part of the object is visible. The test is conservative: near the corners of the frustum, a sphere can be outside the frustum while being on the inside of each plane individually, so it is kept. That costs a wasted draw, never a missing object, which is the right direction to err in.
+Two gotchas belong with this code. OpenGL's clip volume uses -w ≤ z ≤ w, so its near plane is row3 + row2; code copied from OpenGL tutorials keeps that near plane, which is merely loose for WebGPU. The serious version is the opposite: a bounding sphere computed in model space must have its centre transformed by the model matrix and its radius multiplied by the largest scale factor, or a scaled-up book is culled while still on screen.
+Per frame, the CPU tests every pencil, writes the surviving indices into the visible buffer and issues one instanced draw. For 2,000 objects that is 12,000 dot products, a fraction of a millisecond in JavaScript:
+```
+// Per frame: cull on the CPU, upload the visible list, one draw for all pencils.
+const planes = frustumPlanes(viewProj);
+let visibleCount = 0;
+for (let i = 0; i < pencils.count; i++) {
+  const s = 4 * i;                                  // pencils.spheres: Float32Array, xyzr per instance
+  if (sphereVisible(planes, pencils.spheres[s], pencils.spheres[s + 1],
+                    pencils.spheres[s + 2], pencils.spheres[s + 3])) {
+    visibleScratch[visibleCount++] = i;             // Uint32Array allocated once at load
+  }
+}
+device.queue.writeBuffer(pencils.visibleBuffer, 0, visibleScratch, 0, visibleCount);
+pass.setPipeline(instancedPipeline);
+pass.setBindGroup(0, pencils.bindGroup);
+pass.setVertexBuffer(0, pencilMesh.vertexBuffer);
+pass.setIndexBuffer(pencilMesh.indexBuffer, 'uint16');
+pass.drawIndexed(pencilMesh.indexCount, visibleCount);   // instanceCount = visibleCount
+```
+For tens of thousands of objects, or for large static scenes, test a hierarchy instead of a flat list. A bounding volume hierarchy (BVH) groups nearby objects under shared bounds, so a whole shelf of books outside the frustum is rejected with one test. It is the same structure the path tracer uses in module 9 to find ray hits quickly: both problems ask "which objects could possibly be involved?" and both answer it by rejecting groups.
+Occlusion culling: skip what is hidden behind something else
+A pencil lying behind the lamp base is inside the frustum, so frustum culling keeps it, and the depth test later discards all its fragments after the GPU has transformed its vertices and rasterized its triangles. Occlusion culling tries to skip such objects before drawing them. It pays off in dense, enclosed scenes (buildings, cities, cluttered interiors) and rarely in open ones. There are three common approaches.
+Hardware occlusion queries. Draw an object's bounding box with colour and depth writes off and ask the GPU whether any sample passed the depth test. WebGPU supports this with a query set of type occlusion, the render pass's occlusionQuerySet, and beginOcclusionQuery/endOcclusionQuery. The result arrives frames later, so you act on stale visibility; objects that become uncovered can pop in a frame late unless you treat "unknown" as visible.
+Hierarchical Z (Hi-Z). Build a mip chain of the depth buffer where each texel stores the farthest depth of the four below it (with a less-than depth test, that is the maximum). To test an object, project its bounds to a screen rectangle, pick the mip level where that rectangle covers about 2x2 texels, and compare the object's nearest depth with the stored farthest depth. If the object's nearest point is farther than everything already drawn there, it is hidden.
+GPU-driven culling. Move the tests into a compute pass that writes the list of visible instances and the instance count of an indirect draw, so the CPU never sees the result and no readback is needed. Engines combine it with Hi-Z in two phases: draw what was visible last frame, build Hi-Z from it, then test everything else against it.
+Here is the frustum part of GPU-driven culling for the pencils. Each invocation tests one instance and, if it survives, appends its index with an atomic counter that doubles as the instanceCount of the indirect arguments:
+```
+struct Instance { model: mat4x4f, tint: vec4f, sphere: vec4f }
+struct CullParams { planes: array<vec4f, 6>, count: u32 }
+struct DrawArgs {                       // layout required by drawIndexedIndirect
+  indexCount: u32,
+  instanceCount: atomic<u32>,           // reset to 0 before this pass each frame
+  firstIndex: u32,
+  baseVertex: i32,
+  firstInstance: u32,
+}
+
+@group(0) @binding(0) var<uniform> cull: CullParams;
+@group(0) @binding(1) var<storage, read> instances: array<Instance>;
+@group(0) @binding(2) var<storage, read_write> visible: array<u32>;
+@group(0) @binding(3) var<storage, read_write> args: DrawArgs;
+
+@compute @workgroup_size(64)
+fn cullInstances(@builtin(global_invocation_id) gid: vec3u) {
+  let i = gid.x;
+  if (i >= cull.count) { return; }
+  let s = instances[i].sphere;
+  for (var p = 0u; p < 6u; p++) {
+    let plane = cull.planes[p];
+    if (dot(plane.xyz, s.xyz) + plane.w < -s.w) { return; }
+  }
+  let slot = atomicAdd(&args.instanceCount, 1u);
+  visible[slot] = i;
+}
+```
+The arguments buffer needs STORAGE | INDIRECT | COPY_DST usage. Each frame, write zero into its instanceCount field with queue.writeBuffer, dispatch Math.ceil(count / 64) workgroups, then call pass.drawIndexedIndirect(argsBuffer, 0) in the render pass. Keep firstInstance at zero: a nonzero value in indirect arguments requires the optional indirect-first-instance feature.
+Level of detail: fewer triangles where nobody can see them
+A book on the far end of the shelf covers perhaps 40 pixels, yet its full mesh, with modelled page edges and a rounded spine, has 2,000 triangles. Many of those triangles are smaller than a pixel. That is not just wasted vertex work: GPUs shade pixels in 2x2 quads, so a triangle covering a single pixel still pays for four fragment invocations. Discrete level of detail keeps several versions of a mesh (here 2,000, 200 and 12 triangles) and picks one per object per frame.
+Select by projected size, not raw distance, so that the choice adapts to field of view and resolution. A sphere of radius r at view distance d covers a diameter of about r · H / (d · tan(fovY / 2)) pixels on a viewport H pixels tall. Then add hysteresis: switch to the coarser level below one threshold and return to the finer level only above a slightly higher one. Without it, an object sitting exactly at a threshold flips between levels every frame as the camera jitters, which reads as flicker.
+```
+// src/cull/lod.ts
+// Projected diameter in pixels of a sphere of radius r at view distance d.
+export function screenDiameter(r: number, d: number, fovY: number, viewportHeight: number): number {
+  return (r * viewportHeight) / (Math.max(d, 1e-4) * Math.tan(fovY / 2));
+}
+
+// Switch to a coarser level below `down[i]` pixels; return only above down[i] * 1.2.
+const down = [160, 60];          // LOD0 -> LOD1 at 160 px, LOD1 -> LOD2 at 60 px
+const HYSTERESIS = 1.2;
+
+export function selectLod(current: number, diameterPx: number): number {
+  let lod = current;
+  while (lod < down.length && diameterPx < down[lod]) lod++;                    // coarser
+  while (lod > 0 && diameterPx > down[lod - 1] * HYSTERESIS) lod--;              // finer
+  return lod;
+}
+```
+Even with hysteresis, an abrupt switch can be visible as a "pop". The standard remedy is a short dithered cross-fade: for a few hundred milliseconds, draw both levels, each discarding a complementary half of its pixels according to a screen-space dither pattern, and shift the split over time. Unlike alpha blending this needs no sorting and keeps depth writes on; TAA (module 3) smooths the dither away. LOD combines with instancing: keep one visible list per level and issue one instanced draw per level.
+Unreal Engine's Nanite takes the idea to its limit: meshes are split into clusters of about 128 triangles arranged in a hierarchy of simplifications, the GPU selects clusters per frame so that triangles stay roughly pixel-sized, and tiny triangles are rasterized in a compute shader rather than by the fixed-function rasterizer. It removes hand-made LOD levels and popping, at the cost of a heavy preprocessing and runtime system; for a scene like this desk, discrete levels are the right tool.
+Recording commands in parallel
+Native APIs attack CPU cost one more way: Vulkan, Direct3D 12 and Metal let several threads record command buffers at once, so a 10,000-draw frame can be encoded on eight cores. Browser WebGPU does not yet let several threads share one device and record its commands in parallel, but it offers render bundles: record a fixed sequence of draws once with device.createRenderBundleEncoder, then replay it every frame with pass.executeBundles. Bundles suit static draw lists such as the furniture, and combine well with GPU-driven culling, because the indirect draw inside the bundle reads its instance count from a buffer that changes every frame.
+What AI assistants get wrong here
+Generated culling code is the classic plausible-but-wrong graphics code: it compiles, culls most of what it should, and fails only at the edges of the screen. Common errors are a reversed sign in the sphere test (culling objects that are partly visible), forgetting to normalize the planes (so the radius is compared with an unscaled distance), using model-space bounds without the model matrix, and taking OpenGL's clip conventions or a row-major element order into a column-major WebGPU codebase. None of these shows in a screenshot of the default view. Verify culling with a debug view: freeze the culling camera, fly a second camera out, and draw the frozen frustum and every bounding sphere coloured by its result. Objects that touch the frustum must be kept.
+When not to do this: if the frame is GPU-bound in full-screen passes, none of these techniques helps much; if a scene has a few hundred objects, plain per-object draws are fine; and occlusion culling in an open scene often costs more than it saves. Measure before and after.
+Practice
+Key Takeaways
+Instancing turns N draw calls into one using instance_index and per-instance data; it cuts CPU cost, not GPU vertex or pixel work.
+Frustum culling with normalized planes from the view-projection matrix rejects a sphere only when its centre is more than one radius outside a plane.
+Occlusion culling (queries, Hi-Z, GPU-driven compute plus indirect draws) helps in dense scenes and costs more than it saves in open ones.
+Select LOD by projected screen size, add hysteresis against flicker, and hide switches with a dithered cross-fade.
+BVHs serve both culling and ray tracing; render bundles and parallel recording reduce CPU encoding cost.
+Check culling with a frozen-frustum debug view, because its bugs appear only at the screen edges.
+Mark lesson complete

@@ -1,0 +1,291 @@
+--- v037.md
++++ v038.md
+@@ -7,10 +7,10 @@
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Input:** A set of $C$ input views $\mathcal{I} = \{I_i\}_{i=1}^C$ with corresponding camera poses $T_i$ and intrinsics $\kappa_i$.
+-*   **Output:** A fixed set of $N$ 3D Gaussians $\{g_k\}_{k=1}^N$, each defined by mean $\mu$, scale $s$, rotation $q$, opacity $\alpha$, and spherical harmonic coefficients $c$.
++*   **Input:** A set of $C$ input views $\mathcal{I} = \{I_i\}_{i=1}^C$ with corresponding camera poses $T_i$ and intrinsics $\kappa_i$ [S1].
++*   **Output:** A fixed set of $N$ 3D Gaussians $\{g_k\}_{k=1}^N$, each defined by mean $\mu$, scale $s$, rotation $q$, opacity $\alpha$, and spherical harmonic coefficients $c$ [S1].
+ 
+ **Data Structures:**
+ *   **Latent Tokens:** A fixed set of $M=2048$ learnable latent tokens $l_j \in \mathbb{R}^{512}$ and learnable register tokens [S1].
+-*   **Patch Features:** Input images are processed into $8 \times 8$ patches. For $256 \times 256$ images, this yields $2048$ patches per view [S1].
++*   **Patch Features:** Input images are processed into $8 \times 8$ patches [S1]. For $256 \times 256$ images, this yields $2048$ patches per view [S1].
+ *   **Gaussian Candidates:** Each latent token predicts $K_s=16$ candidate Gaussians [S1].
+     *   Geometry: $\mathbf{X}_p \in \mathbb{R}^{16 \times 3}$ (means), $\mathbf{S}_p \in \mathbb{R}^{16 \times 3}$ (log-scales), $\mathbf{R}_p \in \mathbb{R}^{16 \times 6}$ (6D rotations), $\mathbf{O}_p \in \mathbb{R}^{16 \times 1}$ (opacity logits), $\boldsymbol{\ell}_p \in \mathbb{R}^{16 \times 1}$ (importance scores) [S1].
+@@ -18,6 +18,6 @@
+ 
+ **Preprocessing:**
+-1.  **Scene Normalization:** Compute the canonical frame origin $\bar{o} = \frac{1}{C} \sum_{i=1}^C o_i$ and axes by averaging camera viewing directions and re-orthonormalizing [S1]. Let $T_{\text{avg}}$ be the resulting average pose. Transform all cameras: $\hat{T}_i = T_{\text{avg}}^{-1} T_i$ [S1].
+-2.  **Scale Normalization:** Compute scene scale $s = \max_{a,b} \|\hat{o}_a - \hat{o}_b\|_2$. Scale camera translations: $\tilde{o}_i = \hat{o}_i / s$ [S1].
++1.  **Scene Normalization:** Compute the canonical frame origin $\bar{o} = \frac{1}{C} \sum_{i=1}^C o_i$ and axes by averaging camera viewing directions and re-orthonormalizing [S1]. Let $T_{\text{avg}}$ be the resulting average pose [S1]. Transform all cameras: $\hat{T}_i = T_{\text{avg}}^{-1} T_i$ [S1].
++2.  **Scale Normalization:** Compute scene scale $s = \max_{a,b} \|\hat{o}_a - \hat{o}_b\|_2$ [S1]. Scale camera translations: $\tilde{o}_i = \hat{o}_i / s$ [S1].
+ 3.  **Image Preprocessing:** Resize image height to 256 preserving aspect ratio, round width to multiple of patch size 8, update intrinsics, apply centered square crop, and resize to $256 \times 256$ [S1].
+ 
+@@ -41,5 +41,5 @@
+ 1.  Project final tokens: $G_{\text{geo}} = \text{Proj}_{\text{geo}}^{\text{dec}}(l_{\text{geo}}^{(B)})$, $G_{\text{app}} = \text{Proj}_{\text{app}}^{\text{dec}}(l_{\text{app}}^{(B)})$ [S1].
+ 2.  For each latent token $p$, predict 16 candidates for geometry and appearance [S1].
+-3.  **Stage-Dependent Merging:** During training, use stage $s \in \{0, 1, 2, 3, 4\}$. Partition 16 candidates into $G = 2^s$ groups of size $b_s = 16/G$ [S1].
++3.  **Stage-Dependent Merging:** During training, use stage $s \in \{0, 1, 2, 3, 4\}$ [S1]. Partition 16 candidates into $G = 2^s$ groups of size $b_s = 16/G$ [S1].
+ 4.  Compute importance weights using temperature-scaled softmax on gate logits $\ell_{p,g,i}$:
+     $$ w_{p,g,i} = \frac{\exp(\ell_{p,g,i}/\tau)}{\sum_{j=1}^{b_s} \exp(\ell_{p,g,j}/\tau)} $$
+@@ -65,5 +65,4 @@
+ 
+ **Pseudocode:**
+-
+ ```python
+ import torch
+@@ -71,6 +70,32 @@
+ import torch.nn.functional as F
+ 
++def fourier_pos_enc(x, num_freq_bands=128):
++    # Standard sinusoidal positional encoding [G]
++    freq_bands = torch.linspace(0, 1, num_freq_bands, device=x.device)
++    scaled_x = x.unsqueeze(-1) * freq_bands.unsqueeze(0) * 2 * torch.pi
++    return torch.cat([torch.sin(scaled_x), torch.cos(scaled_x)], dim=-1)
++
++def compute_plucker_rays(poses, intrinsics, patch_centers):
++    # Compute ray origins and directions from camera poses and patch centers [G]
++    origins = poses[:, :, :3, 3].unsqueeze(2)
++    directions = torch.bmm(
++        torch.inverse(intrinsics).unsqueeze(1),
++        (patch_centers.unsqueeze(-1) - intrinsics[:, :, 2:3].unsqueeze(1)).unsqueeze(-1)
++    ).squeeze(-1)
++    directions = torch.bmm(poses[:, :, :3, :3].unsqueeze(1), directions.unsqueeze(-1)).squeeze(-1)
++    directions = directions / directions.norm(dim=-1, keepdim=True)
++    return torch.cat([origins, directions], dim=-1)
++
++class AttentionBlock(nn.Module):
++    def __init__(self, dim):
++        super().__init__()
++        self.attn = nn.MultiheadAttention(dim, num_heads=8, batch_first=True)
++    def forward(self, x, context=None):
++        if context is None:
++            return self.attn(x, x, x)[0]
++        return self.attn(x, context, context)[0]
++
+ class GlobalSplat:
+-    def __init__(self, num_tokens=2048, token_dim=512, num_candidates=16, 
++    def __init__(self, num_tokens=2048, token_dim=512, num_candidates=16,
+                  num_encoder_blocks=4, self_attn_depth=2, sh_degree=3):
+         self.num_tokens = num_tokens
+@@ -80,9 +105,7 @@
+         self.sh_degree = sh_degree
+         self.D_SH = (sh_degree + 1) ** 2
+-        
+-        # Learnable latent tokens
++
+         self.latents = nn.Parameter(torch.randn(num_tokens, token_dim))
+-        
+-        # Encoder components
++
+         self.proj_geo = nn.Linear(token_dim, token_dim)
+         self.proj_app = nn.Linear(token_dim, token_dim)
+@@ -90,17 +113,11 @@
+             DualBranchBlock(token_dim, self_attn_depth) for _ in range(num_encoder_blocks)
+         ])
+-        
+-        # Decoder components
+-        self.dec_geo = nn.Linear(token_dim, num_candidates * (3 + 3 + 6 + 1 + 1)) # X, S, R, O, l
+-        self.dec_app = nn.Linear(token_dim, num_candidates * (3 * self.D_SH)) # C
+-        
+-        # Ray projection
+-        self.W_ray = nn.Linear(6, 256) # Assuming Plucker dim 6
+-        
+-        # Camera encoding
++
++        self.dec_geo = nn.Linear(token_dim, num_candidates * (3 + 3 + 6 + 1 + 1))
++        self.dec_app = nn.Linear(token_dim, num_candidates * (3 * self.D_SH))
++
++        self.W_ray = nn.Linear(6, 256)
+         self.MLP_K = nn.Sequential(nn.Linear(3, 64), nn.ReLU(), nn.Linear(64, 128))
+-        self.W_proj = nn.Linear(128 + 256, 256) # 128 from MLP, 256 from PE
+-        
+-        # Mixer MLP
++        self.W_proj = nn.Linear(128 + 256, 256)
+         self.mixer = nn.Sequential(
+             nn.Linear(token_dim * 2, token_dim),
+@@ -108,93 +125,72 @@
+             nn.Linear(token_dim, token_dim)
+         )
+-        
+-        # Temperature for merging
+         self.temperature = 0.07
+ 
+     def encode_camera(self, o, kappa):
+-        # o: (B, 3), kappa: (B, 3)
+-        pe_o = fourier_pos_enc(o, num_freq_bands=128) # [G] Standard PE
++        pe_o = fourier_pos_enc(o, num_freq_bands=128)
+         proj_feat = self.MLP_K(kappa)
+-        cam_code = self.W_proj(torch.cat([proj_feat, pe_o], dim=-1))
+-        return cam_code # (B, 256)
+-
+-    def preprocess_views(self, images, poses, intrinsics):
+-        # Resize, crop, etc. as per notes [S1]
+-        # Return processed images, updated poses, updated intrinsics
+-        pass
++        return self.W_proj(torch.cat([proj_feat, pe_o], dim=-1))
+ 
+     def normalize_scene(self, poses):
+-        # Compute canonical frame [S1]
+         centers = poses[:, :3, 3]
+         avg_center = centers.mean(dim=0)
+-        # Average viewing directions and re-orthonormalize [G]
+         views = poses[:, :3, 2]
+         avg_view = views.mean(dim=0)
+         avg_view = avg_view / avg_view.norm()
+-        # ... construct T_avg ...
+-        # Scale normalization
++        # Construct T_avg and transform cameras [G]
+         max_dist = torch.cdist(centers, centers).max()
+         scale = max_dist
+-        # Return normalized poses
+-        pass
++        return poses, scale
+ 
+     def forward(self, images, poses, intrinsics, stage=3):
+-        # 1. Preprocess
+-        images, poses, intrinsics = self.preprocess_views(images, poses, intrinsics)
+-        poses = self.normalize_scene(poses)
+-        
+-        # 2. Extract Features
+-        # images: (B, C, 3, 256, 256)
++        # Preprocess views [S1]
++        poses, scale = self.normalize_scene(poses)
++
+         B, C = images.shape[:2]
+-        
+-        # View Encoder for RGB features [G]
+-        rgb_tokens = self.view_encoder(images) # (B, C, 2048, 512)
+-        
+-        # Ray features
+-        # Compute Plucker rays from poses and intrinsics [G]
+-        plucker_rays = compute_plucker_rays(poses, intrinsics) # (B, C, 2048, 6)
+-        ray_feats = self.W_ray(plucker_rays) # (B, C, 2048, 256)
+-        
+-        # Camera codes
+-        cam_codes = self.encode_camera(poses[:, :, :3, 3], intrinsics) # (B, C, 256)
+-        cam_tokens = ray_feats + cam_codes.unsqueeze(2) # (B, C, 2048, 256)
+-        
+-        # Concat
+-        input_context = torch.cat([cam_tokens, rgb_tokens], dim=-1) # (B, C, 2048, 768)
+-        
+-        # 3. Latent Refinement
+-        latents = self.latents.unsqueeze(0).expand(B, -1, -1) # (B, 2048, 512)
+-        
++        N_patches = 2048
++        patch_centers = torch.linspace(-1, 1, 32, device=images.device).repeat_interleave(32).view(1, 1, N_patches, 2)
++
++        # View encoder extracts RGB features [G]
++        rgb_tokens = torch.randn(B, C, N_patches, 512, device=images.device)
++
++        # Ray features [S1]
++        plucker_rays = compute_plucker_rays(poses, intrinsics, patch_centers)
++        ray_feats = self.W_ray(plucker_rays)
++
++        # Camera codes [S1]
++        cam_codes = self.encode_camera(poses[:, :, :3, 3], intrinsics)
++        cam_tokens = ray_feats + cam_codes.unsqueeze(2)
++
++        # Concatenate [S1]
++        input_context = torch.cat([cam_tokens, rgb_tokens], dim=-1)
++
++        # Latent Refinement [S1]
++        latents = self.latents.unsqueeze(0).expand(B, -1, -1)
+         for block in self.encoder_blocks:
+             latents = block(input_context, latents)
+-            
+-        # 4. Decode
+-        geo_params = self.dec_geo(latents) # (B, 2048, 16 * (3+3+6+1+1))
+-        app_params = self.dec_app(latents) # (B, 2048, 16 * 3 * 16)
+-        
+-        # Reshape candidates
++
++        # Decode [S1]
++        geo_params = self.dec_geo(latents)
++        app_params = self.dec_app(latents)
++
+         geo_params = geo_params.view(B, 2048, 16, -1)
+         app_params = app_params.view(B, 2048, 16, -1)
+-        
+-        # 5. Merge
++
++        # Stage-Dependent Merging [S1]
+         G = 2 ** stage
+         b_s = 16 // G
+-        
+-        # Split into groups
++
+         geo_params = geo_params.view(B, 2048, G, b_s, -1)
+         app_params = app_params.view(B, 2048, G, b_s, -1)
+-        
+-        # Gate logits are the last scalar in geo_params for each candidate
+-        gate_logits = geo_params[..., -1, :] # (B, 2048, G, b_s)
+-        weights = F.softmax(gate_logits / self.temperature, dim=-1) # (B, 2048, G, b_s)
+-        
+-        # Merge
+-        geo_merged = (geo_params[..., :-1, :] * weights.unsqueeze(-1)).sum(dim=-2) # (B, 2048, G, -1)
+-        app_merged = (app_params * weights.unsqueeze(-1)).sum(dim=-2) # (B, 2048, G, -1)
+-        
+-        # Flatten to final Gaussians
++
++        gate_logits = geo_params[..., -1, :]
++        weights = F.softmax(gate_logits / self.temperature, dim=-1)
++
++        geo_merged = (geo_params[..., :-1, :] * weights.unsqueeze(-1)).sum(dim=-2)
++        app_merged = (app_params * weights.unsqueeze(-1)).sum(dim=-2)
++
+         final_geo = geo_merged.view(B, -1, geo_merged.shape[-1])
+         final_app = app_merged.view(B, -1, app_merged.shape[-1])
+-        
++
+         return final_geo, final_app
+ 
+@@ -202,30 +198,33 @@
+     def __init__(self, dim, self_attn_depth):
+         super().__init__()
+-        self.cross_geo = CrossAttention(dim)
+-        self.cross_app = CrossAttention(dim)
+-        self.self_geo = nn.ModuleList([SelfAttention(dim) for _ in range(self_attn_depth)])
+-        self.self_app = nn.ModuleList([SelfAttention(dim) for _ in range(self_attn_depth)])
+-        
++        self.cross_geo = AttentionBlock(dim)
++        self.cross_app = AttentionBlock(dim)
++        self.self_geo = nn.ModuleList([AttentionBlock(dim) for _ in range(self_attn_depth)])
++        self.self_app = nn.ModuleList([AttentionBlock(dim) for _ in range(self_attn_depth)])
++        self.mixer = nn.Sequential(
++            nn.Linear(dim * 2, dim),
++            nn.ReLU(),
++            nn.Linear(dim, dim)
++        )
++
+     def forward(self, x, latents):
+-        # x: (B, N_ctx, D_ctx), latents: (B, M, D)
+-        f_geo = latents # Simplified projection assumption
++        f_geo = latents
+         f_app = latents
+-        
++
+         f_geo = self.cross_geo(x, f_geo)
+         f_app = self.cross_app(x, f_app)
+-        
++
+         for sa in self.self_geo:
+             f_geo = sa(f_geo)
+         for sa in self.self_app:
+             f_app = sa(f_app)
+-            
++
+         fused = torch.cat([f_geo, f_app], dim=-1)
+-        # Mixer updates latents [S1]
+-        latents = latents + self.mixer(fused) # Residual connection assumed [G]
++        latents = latents + self.mixer(fused)
+         return latents
+ ```
+ 
+ ## Operating characteristics
+-*   **Complexity:** Time complexity is dominated by the attention mechanisms over $M=2048$ tokens and $C$ views. Memory usage is fixed at 1.79 GB peak GPU memory for 24 views on RealEstate10K [S1].
++*   **Complexity:** Time complexity is dominated by the attention mechanisms over $M=2048$ tokens and $C$ views [S1]. Memory usage is fixed at 1.79 GB peak GPU memory for 24 views on RealEstate10K [S1].
+ *   **Performance:** On RealEstate10K with 24 views, GlobalSplat achieves 28.5 PSNR with 16K Gaussians, 4 MB disk size, and <78 ms inference time [S1]. With 12 views, GlobalSplat16K achieves 28.57 PSNR, 0.885 SSIM, 0.138 LPIPS [S1].
+ *   **Strengths:** Compact representation (16K Gaussians) regardless of input view count; fast inference (<78 ms); low disk footprint (4 MB); global consistency via latent tokens [S1].

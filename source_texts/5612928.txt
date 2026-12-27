@@ -1,0 +1,197 @@
+Follow-up to #1994 and #1996. Rows of B that are not resident on a GPU still stream through the pass's ring every turn: each aux batch is copied from the host heap into a ring buffer's pinned end by that GPU's one host thread, then uploa...
+
+rust: the J/K pass's streamed rows are bound by a single-threaded host memcpy · Issue #1999 · whatDiracIsCooking/FreeBreakfast · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+rust: the J/K pass's streamed rows are bound by a single-threaded host memcpy #1999
+New issue
+Copy link
+New issue
+Copy link
+Done
+Done
+rust: the J/K pass's streamed rows are bound by a single-threaded host memcpy#1999
+Copy link
+Description
+whatDiracIsCooking
+opened on Nov 30, 2026
+Issue body actions
+Follow-up to #1994 and #1996. Rows of B that are not resident on a GPU still stream through the pass's ring every turn: each aux batch is copied from the host heap into a ring buffer's pinned end by that GPU's one host thread, then uploaded. Where B does not fit on the cards this is what is left of the transfer cost.
+Measured on two A100-PCIE-40GB, cc-pVDZ / cc-pVDZ-JKFIT, before #1996 (every row streamed):
+gly10
+gly20
+gly30
+pass as is
+0.285 s
+2.239 s
+8.72 s
+upload but no host memcpy
+0.252 s
+1.903 s
+not run
+no host copy and no upload
+0.134 s
+1.010 s
+4.37 s
+memcpy inside the pass, per GPU thread
+0.25 s
+1.86 s
+6.15 s
+Each GPU's thread spends 71 to 93% of the pass in the memcpy (about 16 GB/s) and almost none waiting on the device. With the memcpy removed the upload becomes the limit at about 15.6 GB/s per card, so removing it alone bought 12 to 15%.
+After #1996 at gly30 on these cards, 34% of the rows are resident and the turn is 7.16 s against 8.75 s; the other 66% still pay this.
+Options, none measured beyond the table
+Hold B in pinned memory and upload straight from it, so the memcpy goes away (at gly30 that is 183 GiB pinned).
+Copy with several host threads per GPU, to reach the upload's rate.
+Raise the upload's rate itself (several streams per card).
+Also unexplained
+In the no-copy, no-upload experiment at gly30 each GPU's loop ran 3.7 to 4.3 s but waited on the device only 1.2 to 1.8 s; the rest was host-thread time that was neither copying nor waiting. It does not show at gly20 fully resident. Worth attributing before choosing among the options.
+Activity
+whatDiracIsCooking commented on Nov 30, 2026
+whatDiracIsCooking
+on Nov 30, 2026
+OwnerAuthor
+More actions
+Measured on 2×RTX A6000 48 GB (cc-pVDZ / cc-pVDZ-JKFIT, devices = [0, 1], mem_per_gpu = 2 GiB so nearly every row streams: 120/7096 resident at gly20, 50/10586 at gly30). Temporary per-thread timers in gpu_pass, steady turn, per GPU thread:
+batches
+loop
+memcpy
+packed_gather host (check + enqueue)
+contract enqueue
+ring_wait (device)
+gly20
+223
+14.46 s
+1.92 s
+0.34 s
+0.03 s
+12.15 s
+gly30
+757
+68.6 s
+6.4 s
+2.49 s
+0.09 s
+59.5 s
+On the A6000 the pass is device-bound (FP64 ≈ 1/8 of the A100's; contractions ≈ 85% of the loop), so no option here can show a before/after on this box.
+"Also unexplained" is attributed: at gly30 the loop minus memcpy minus wait is 2.7 s, of which 2.49 s is packed_gather's host check_indices plus the per-batch table upload (757 batches × 2.3M columns). That matches the A100's missing ~2.5 s at gly30 and is #2008's fix.
+Host microbench (128 MiB chunks, 8 GiB per GPU):
+heap→pinned memcpy, 1 thread: 15.6 GB/s (1 GPU), 14.9 GB/s per GPU (2 GPUs)
+4 threads per GPU: 24.4 GB/s (1 GPU), only 16.8 GB/s per GPU on 2 (VM memory bandwidth)
+pinned→device upload: 24.6–26.3 GB/s per card; two streams = one (26.2)
+today's ring (memcpy then upload, depth 2): 14.4 GB/s per GPU on 2; upload straight from pageable heap: 13.1 GB/s
+cudaHostAlloc 0.86 s/GiB; registering already-touched heap 0.11 s/GiB (unregister ~0.04 s/GiB)
+Options against these numbers:
+3 (more streams per card): nothing, one stream already reaches ~26 GB/s.
+2 (several host threads per GPU): ~16.8 vs 14.9 GB/s per GPU on two GPUs, and it breaks "No step opens a pool or a thread of its own" (programming_model.md, "CPU workers"). Rejected.
+1 as written (B allocated pinned, 183 GiB at gly30): breaks "Heap given back" (memory.md; rules.md row 176) — a fully resident gly20 would keep 59 GB pinned; allocating costs ~157 s vs ~110 s to touch heap.
+Supported instead: keep B a HeapSlab, page-lock only the streamed rows in place once per build (~13 s at gly30), upload straight from them: ~14.4 → ~26 GB/s per card on an upload-bound pass. Needs a design change: HostSlice forbids a borrowed view as an upload source, so HeapSlab in fb_core_gpu::budget would hand out owned pieces of the streamed rows (as PinnedBuf does), a register/unregister call in raw.rs, and docs/rules rows on page-locked heap charged as heap and its interaction with give-back. Its gain can only be shown on fast-FP64 cards.
+Parked pending a decision on that design; #2008 goes first.
+whatDiracIsCooking commented on Nov 30, 2026
+whatDiracIsCooking
+on Nov 30, 2026
+OwnerAuthor
+More actions
+When would the transfer hide under the contraction on an A100? Back of the envelope from this issue's A100 table. These are estimates, not runs.
+Scaling. Each aux row of B moves about 4·n_ao² bytes (packed), and K's contraction against the occupied orbitals costs about 2·n_ao²·n_occ flops. So flops per byte grow with n_occ: a big enough molecule always hides the host→pinned→device transfer. J and K come back once per pass at n_ao², so the device→host direction never matters.
+The crossover at gly30 (about 455 occupied, roughly 91 GiB of streamed B per card per pass):
+s per pass
+Compute alone (the "no host copy and no upload" row)
+4.37
+Transfer at today's ring rate (about 14.4 GB/s, measured on the A6000 box)
+about 6.8
+Transfer at the pinned upload ceiling (about 26 GB/s)
+about 3.8
+At today's rate the transfer is about 1.56× the compute. Scaling with n_occ, the crossover is near gly47.
+At the pinned ceiling gly30 is already compute-bound.
+In practice. Host B grows as about n³: 183 GiB at gly30 becomes roughly 700 GiB at gly47. So at today's rate, the size where an A100 hides the transfer is about where B no longer fits in host RAM. Raising the transfer rate (the in-place page-lock above) is what makes sizes that fit compute-bound.
+The pass does not overlap even today. The A100's 8.72 s at gly30 is about compute plus transfer (4.37 + 4.35), not the larger of the two (about 6.8 s if the ring overlapped). The one host thread per GPU also does the per-batch gather check and table upload (about 2.5 s at gly30, #2008), and the ring is only two deep, so the thread cannot stay ahead of the device.
+Before building the page-lock facility: rerun the A100 table after #2008 lands, to see how much of that gap was host-thread time and not transfer rate.
+whatDiracIsCooking commented on Dec 9, 2026
+whatDiracIsCooking
+on Dec 9, 2026
+OwnerAuthor
+More actions
+Re-measured 2026-12-09 on this box (2×RTX A6000, CUDA), after #1996, #2008 (gather tables once per ring buffer), resident rows, give-back and the fp32 copy. Temporary Instant timers in gpu_pass (not committed; the diff is the obvious one around stage_rows' copy_from_slice, the upload, packed_gather, T::contract and the landing's ring_wait!), a steady pass's host thread, cc-pVDZ / cc-pVDZ-JKFIT, [eri] mem_per_gpu = 2 GiB, host load average 4–11 on 28 cores:
+Pass
+Batches (streamed)
+Streamed
+Loop
+memcpy
+upload + gather + contract enqueue
+ring wait (device)
+gly10 fp64, 1 GPU
+59 (51)
+6.7 GB
+1.92 s
+0.43 s
+0.016 s
+1.46 s
+gly10 fp32, 1 GPU
+30 (27)
+3.6 GB
+0.24 s
+0.22 s
+0.008 s
+0.004 s
+gly10 fp64, 2 GPUs, each
+30 (22)
+3.0 GB
+0.94 s
+0.19–0.23 s
+0.009 s
+0.71 s
+gly10 fp32, 2 GPUs, each
+15 (12)
+1.6 GB
+0.12–0.14 s
+0.11–0.12 s
+0.005 s
+0.005 s
+gly20 fp32, 1 GPU
+223 (220)
+29 GB
+1.96 s
+1.87 s
+0.06 s
+0.009 s
+The "unexplained" remainder is gone: upload, gather and contraction enqueues together are under 3% of a loop (rust: the pass uploads and checks the gather tables per batch; time it at gly30 #2008).
+fp64 on the A6000 is device-bound: gly10's SCF turn is 2.00 s streamed against 2.03 s all resident.
+fp32 passes are memcpy-bound, on one card and on two: the copy is 85–95% of the loop and the host never waits for the device. gly10's fp32 turn is 0.29 s streamed against 0.19 s all resident. The copy runs at 14–16 GB/s per GPU.
+Not built here. The one option that removes this bound on several GPUs is the in-place page-lock above, which this issue already parked on a design decision (HostSlice's by-value rule, give-back, the budget's charge). Several host threads per GPU breaks "CPU workers" and, per the microbench above, reaches only ~16.8 GB/s per GPU on two cards. That design is now its own issue, #3051. The ring's rustdoc (EriManager::build_jk, "The pass's ring") no longer claims that the GPU never waits for the host; it carries this split (PR to follow).
+whatDiracIsCooking
+added a commit that references this issue on Dec 9, 2026
+build_jk: the pass's ring states when the host copy binds, with its s…
+...
+d664f58
+whatDiracIsCooking commented on Dec 9, 2026
+whatDiracIsCooking
+on Dec 9, 2026
+OwnerAuthor
+More actions
+Measured and attributed (numbers above, PR #3052): fp64 on the A6000 is device-bound; every fp32 pass is memcpy-bound at 14–16 GB/s a GPU; the issue's unexplained remainder is gone (#2008). The one option that removes the bound on several GPUs, an in-place page-lock of B's streamed rows, needs a design decision and is carried by #3051.
+whatDiracIsCooking
+closed this as completedon Dec 9, 2026
+Sign up for free to join this conversation on GitHub. Already have an account? Sign in to comment
+Metadata
+Metadata
+Assignees
+No one assigned
+Labels
+No labels
+No labels
+Type
+No type
+Projects
+No projects
+Milestone
+No milestone
+Relationships
+None yet
+Development
+No branches or pull requests
+Issue actions
+Open in GitHub Copilot app
+You can’t perform that action at this time.

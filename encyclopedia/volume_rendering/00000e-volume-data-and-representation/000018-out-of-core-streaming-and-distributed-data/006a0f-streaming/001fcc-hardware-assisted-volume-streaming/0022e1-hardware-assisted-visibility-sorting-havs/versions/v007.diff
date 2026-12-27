@@ -1,0 +1,153 @@
+--- v006.md
++++ v007.md
+@@ -1,6 +1,7 @@
+ # Hardware Assisted Visibility Sorting (HAVS)
+ 
++
+ ## Overview
+-Hardware Assisted Visibility Sorting (HAVS) is a hybrid volume rendering algorithm for unstructured grids that combines object-space sorting on the CPU with image-space fragment sorting on the GPU using a k-buffer [S3, unofficial][S8]. It solves the problem of rendering large, non-convex unstructured meshes where explicit fragment ordering is required, unlike regular grids which can rely on generation order [S8]. HAVS is distinguished from its siblings by its reliance on a fixed-depth sorting network (k-buffer) to handle visibility, offering a robust compromise between implementation complexity, image quality, and performance, though it may produce artifacts if fragments are highly out of order [S1][S5, unofficial].
++Hardware Assisted Visibility Sorting (HAVS) is a hybrid volume rendering algorithm for unstructured grids that combines object-space sorting on the CPU with image-space fragment sorting on the GPU using a k-buffer [S3, unofficial][S8]. It solves the problem of rendering large, non-convex unstructured meshes where explicit fragment ordering is required, unlike regular grids which can rely on generation order [S8]. HAVS is distinguished from its siblings by its reliance on a fixed-depth sorting network (k-buffer) to handle visibility, which provides a robust compromise between implementation complexity, image quality, and performance [S4, S5, unofficial]. However, if fragments are highly out of order, the k-buffer may miss the true nearest fragments, yielding remarkable rendering artifacts [S1, S2].
+ 
+ ## How it works
+@@ -17,42 +18,45 @@
+ *   **Vertex Data:** Vertices are marked as internal or boundary to handle mesh boundaries correctly [S3, S4, unofficial].
+ 
++### Steps
++1.  **Object-Space Phase (CPU):** Sort the faces of the tetrahedral cells based on face centroids using LSD radix sort and counting sort [S2][S3, unofficial]. Mark vertices as internal or boundary to handle mesh boundaries [S3, S4, unofficial].
++2.  **Image-Space Phase (GPU):** Rasterize the sorted faces on the GPU [S3, S4, unofficial]. The fragment stream is incrementally sorted using a fixed-depth sorting network (the k-buffer) [S3, unofficial][S8].
++3.  **Visibility Sorting & Compositing:** For each pixel, combine the incoming fragment with the $k$ fragments in the k-buffer. Find the nearest and second nearest fragments by distance. Use their scalar values and distance difference to lookup color and opacity from the 3D pre-integrated table. Composite the result front-to-back into the framebuffer [S2][S3, unofficial].
++4.  **Buffer Update:** Discard the nearest fragment. Write the remaining $k$ fragments back to the k-buffer [S2][S3, unofficial].
++
+ ### Pseudocode
+-
+ ```python
+-def cpu_sort_faces(mesh_faces, camera_position):
+-    """Sorts mesh faces by centroid distance to camera using radix/counting sort."""
+-    def float_to_sortable_int(f):
+-        # Converts float to sortable unsigned int preserving order
+-        return f * (-(f >> 31) | 0x80000000)
++def havs_fragment_shader(current_fragment, k_buffer, pre_integrated_table, framebuffer):
++    """
++    Implements the fixed-depth sorting network and compositing for HAVS.
++    current_fragment: (scalar, distance_to_eye)
++    k_buffer: list of k tuples (scalar, distance_to_eye)
++    pre_integrated_table: 3D texture lookup function
++    framebuffer: 2D texture read/write object
++    Returns: updated k_buffer (size k)
++    """
++    # Combine current fragment with k-buffer entries (k+1 candidates)
++    candidates = [current_fragment] + k_buffer
+     
+-    for face in mesh_faces:
+-        face.centroid_int = float_to_sortable_int(face.centroid.z)
++    # Initialize min and second_min with first two candidates
++    if candidates[0].distance < candidates[1].distance:
++        min_frag, second_min_frag = candidates[0], candidates[1]
++    else:
++        min_frag, second_min_frag = candidates[1], candidates[0]
+         
+-    # Standard LSD radix sort or counting sort on 32-bit integers
+-    sorted_faces = sorted(mesh_faces, key=lambda f: f.centroid_int)
+-    return sorted_faces
+-
+-def gpu_fragment_shader(fragment, k_buffer_entries, pre_integrated_table, framebuffer):
+-    """
+-    Fragment program logic for HAVS.
+-    fragment: (scalar, distance)
+-    k_buffer_entries: list of k (scalar, distance) tuples
+-    """
+-    # Combine current fragment with k-buffer entries
+-    candidates = [fragment] + k_buffer_entries
++    # Fixed-depth network: iterate through remaining candidates to find min and second min
++    for i in range(2, len(candidates)):
++        frag = candidates[i]
++        if frag.distance < min_frag.distance:
++            second_min_frag = min_frag
++            min_frag = frag
++        elif frag.distance < second_min_frag.distance:
++            second_min_frag = frag
++            
++    # 3D texture lookup for pre-integrated transfer function
++    front_scalar = min_frag.scalar
++    back_scalar = second_min_frag.scalar
++    segment_length = second_min_frag.distance - min_frag.distance
+     
+-    # Find nearest (min distance) and second nearest fragment
+-    # Implemented via sorting network logic equivalent to selection
+-    sorted_candidates = sorted(candidates, key=lambda c: c.distance)
+-    nearest = sorted_candidates[0]
+-    second_nearest = sorted_candidates[1]
+-    
+-    # 3D texture lookup for pre-integrated transfer function
+-    # Inputs: front_scalar, back_scalar, distance_segment
+-    front_scalar = nearest.scalar
+-    back_scalar = second_nearest.scalar
+-    distance_segment = second_nearest.distance - nearest.distance
+-    
+-    color, opacity = pre_integrated_table.lookup(front_scalar, back_scalar, distance_segment)
++    color, opacity = pre_integrated_table.lookup(front_scalar, back_scalar, segment_length)
+     
+     # Nullify if scalar value is invalid (< 0)
+@@ -60,23 +64,24 @@
+         color, opacity = 0.0, 0.0
+         
+-    # Read framebuffer color/opacity
++    # Read framebuffer color and opacity
+     fb_color, fb_opacity = framebuffer.read()
+     
+     # Early termination check
+     if fb_opacity >= 0.99:
+-        return # Early termination
++        return k_buffer
+         
+     # Front-to-back compositing
+-    new_color = color * (1.0 - fb_opacity) + fb_color
+-    new_opacity = opacity * (1.0 - fb_opacity) + fb_opacity
++    alpha_term = 1.0 - fb_opacity
++    new_color = color * alpha_term + fb_color
++    new_opacity = opacity * alpha_term + fb_opacity
+     framebuffer.write(new_color, new_opacity)
+     
+-    # Update k-buffer: remove nearest, keep remaining k
+-    remaining = [c for i, c in enumerate(candidates) if c is not nearest]
+-    k_buffer_entries = remaining[:len(k_buffer_entries)]
++    # Update k-buffer: remove nearest fragment, keep remaining k
++    remaining = [f for f in candidates if f is not min_frag]
++    return remaining[:len(k_buffer)]
+ ```
+ 
+ ### Parameters and Formulas
+-*   **k-buffer size ($k$):** The number of fragments stored per pixel. Small $k$ (e.g., 2 or 6) is used for efficiency [S3, unofficial][S8].
++*   **k-buffer size ($k$):** The number of fragments stored per pixel. Small values (e.g., 2 or 6) are used for efficiency [S3, unofficial][S8].
+ *   **Integer Conversion for Sorting:** To sort floating-point coordinates using integer-based radix/counting sorts, the formula is:
+     $$f_{int} = f \times (-(f \gg 31) \mid 0x80000000)$$
+@@ -97,8 +102,8 @@
+ 
+ ### [HAVS with Dynamic LOD](4110-havs-with-dynamic-lod.md)
+-An algorithm for dynamic Level of Detail (LOD) that builds on [Hardware Assisted Visibility Sorting (HAVS)](2918-hardware-assisted-visibility-sorting-havs.md), separating boundary and internal faces, sorting internal faces by importance, and dynamically adjusting the number of faces drawn based on frame rate. It solves the problem of maintaining interactive frame rates on large tetrahedral datasets by progressively streaming approximations that increase in quality during idle frames. Unlike [Optimized HAVS (Sorted k-buffer)](4735-optimized-havs-sorted-k-buffer.md), which focuses on sorting optimization, this method focuses on adaptive primitive reduction to balance interactivity and visual fidelity.
++An algorithm for dynamic Level of Detail (LOD) that builds on [Hardware Assisted Visibility Sorting (HAVS)](2918-hardware-assisted-visibility-sorting-havs.md), separating boundary and internal faces, sorting internal faces by importance, and dynamically adjusting the number of faces drawn based on frame rate. Unlike [Optimized HAVS (Sorted k-buffer)](4735-optimized-havs-sorted-k-buffer.md), which focuses on sorting optimization, this method focuses on adaptive primitive reduction to balance interactivity and visual fidelity.
+ 
+ ### [Optimized HAVS (Sorted k-buffer)](4735-optimized-havs-sorted-k-buffer.md)
+-Optimized HAVS (Sorted k-buffer) is an optimization of the Hardware Assisted Visibility Sorting (HAVS) algorithm that maintains the k-buffer in a sorted state (ascending order of fragment distance) to reduce the computational cost of fragment-level visibility sorting. While standard HAVS requires $2k-1$ comparisons to identify the two nearest fragments for compositing, this method reduces that requirement to $k$ comparisons per fragment after the buffer is full. It is primarily used for simulating accurate radiographs involving attenuation and attenuation-emission cases, leveraging modern graphics hardware capabilities.
++Optimized HAVS (Sorted k-buffer) is an optimization of the Hardware Assisted Visibility Sorting (HAVS) algorithm that maintains the k-buffer in ascending order of fragment distance to reduce the computational cost of fragment-level visibility sorting. While standard HAVS requires $2k-1$ comparisons to identify the two nearest fragments for compositing, this method reduces that requirement to $k$ comparisons per fragment after the buffer is full. It is primarily used for simulating accurate radiographs involving attenuation and attenuation-emission cases, leveraging modern graphics hardware capabilities.
+ 
+ ### [Radiography of Emissive Objects via HAVS](10257-radiography-of-emissive-objects-via-havs.md)
+@@ -106,12 +111,12 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Object-space sorting is $O(n+k)$ using radix/counting sort, where $n$ is the number of primitives and $k$ is the buffer size [S2]. Image-space sorting is $O(1)$ per fragment relative to $k$ (fixed depth sorting network), but the constant factor depends on $k$ [S3, unofficial].
+-*   **Memory Complexity:** Low memory overhead as it requires no topological information [S3, unofficial][S8]. Memory usage is dominated by the k-buffer (per-pixel) and the pre-integrated table ($128^3$) [S3, unofficial][S8].
+-*   **Performance:** On an ATI Radeon 9800 with a $512^2$ viewport and $k=2$, HAVS achieved up to 9.71 FPS (2331K tets/sec) for the F117 dataset (240,122 cells) [S3, unofficial]. With $k=6$, performance dropped to 4.42 FPS (1062K tets/sec) for the same dataset [S3, unofficial]. Total time (CPU+GPU) for F117 was 148ms [S3, unofficial].
+-*   **Strengths:** Handles arbitrary non-convex meshes with low memory overhead; simpler and more robust than PT/VO or ray casting; no preprocessing required; supports dynamic LOD and transfer function changes [S3, S4, unofficial][S8].
+-*   **Limitations:** Requires hardware support for read/write framebuffers; sorting errors can cause artifacts if fragments are not nearly sorted; limited by k-buffer size for highly complex scenes [S1, S2][S4, unofficial].
++*   **Time Complexity:** Object-space sorting is $O(n+k)$ using radix/counting sort, where $n$ is the number of primitives and $k$ is the buffer size [S2]. Image-space sorting uses a fixed-depth sorting network with constant complexity per fragment relative to $k$ [S3, unofficial].
++*   **Memory Complexity:** Memory overhead is low because the algorithm requires no topological information [S3, unofficial][S8]. Memory usage is dominated by the per-pixel k-buffer and the $128^3$ pre-integrated table [S3, unofficial][S8].
++*   **Performance:** On an ATI Radeon 9800 with a $512^2$ viewport and $k=2$, HAVS achieved 9.71 FPS (2331K tets/sec) for the F117 dataset (240,122 cells) [S3, unofficial]. With $k=6$, performance dropped to 4.42 FPS (1062K tets/sec) for the same dataset [S3, unofficial]. Total rendering time (CPU+GPU) for F117 was 148ms [S3, unofficial].
++*   **Strengths:** The algorithm handles arbitrary non-convex meshes with low memory overhead and requires no preprocessing [S3, unofficial][S8]. It is simpler and more robust than PT/VO or ray casting methods [S4, S5, unofficial]. It supports dynamic LOD and interactive transfer function changes [S3, unofficial].
++*   **Limitations:** The method relies on advanced read/write framebuffer access, may produce artifacts from sorting errors, and performance is sensitive to $k$-buffer size [S1, S2][S4, unofficial].
+ 
+ ## Background
+-Developed by Callahan et al. [S3, S4, unofficial], HAVS was introduced to address the limitations of previous unstructured volume rendering techniques, which either required complex preprocessing (like PT/VO) or suffered from poor performance on GPUs [S4, S5, unofficial]. HAVS leverages the parallelism of modern GPUs by shifting the heavy lifting of fragment sorting to the GPU while using the CPU for a quick, approximate object-space sort [S3, unofficial][S8]. It is considered one of the most important unstructured grid volume rendering algorithm frameworks based on GPU [S2].
++Developed by Callahan et al. [S3, S4, unofficial], HAVS addresses limitations of previous unstructured volume rendering techniques that required complex preprocessing or suffered from poor GPU performance [S4, S5, unofficial]. It shifts fragment sorting to the GPU while using the CPU for approximate object-space sorting [S3, unofficial][S8]. It is considered one of the most important unstructured grid volume rendering algorithm frameworks based on GPU [S2].
+ 
+ ## Sources

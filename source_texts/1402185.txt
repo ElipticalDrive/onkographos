@@ -1,0 +1,989 @@
+arXiv:2211.00120v3 [cs.DS] 4 Apr 2023
+GPU-friendly, Parallel, and (Almost-)In-Place
+Construction of Left-Balanced k-d Trees
+Ingo Wald
+Revision 3 (ArXiv v4) – April 4, 2023
+Abstract
+We present an algorithm that allows for building left-balanced and complete k-d trees over k-dimensional points in a trivially parallel and GPU
+friendly way. Our algorithm requires exactly one int per data point as
+temporary storage, and uses O(log N ) iterations, each of which performs
+one parallel sort, and one trivially parallel CUDA per-node update kernel.
+1
+Introduction
+K-d trees are powerful, versatile, and widely used data structures for storing,
+managing, and performing queries on k-dimensional data. One particularly
+interesting type of k-d trees are those that are left-balanced and complete: for
+those, storing the tree’s nodes in in-order means that the entire tree topology—
+i.e., which are the parent, left, or right child of a given node—can be deduced
+from each node’s array index. This means that such trees require zero overhead
+for storing pointers etc, which makes them particularly useful for large data, or
+devices where memory is precious (such as GPUs, FPGAs, etc).
+This paper is about building such trees, in a efficient, parallel, and GPU
+friendly way. Throughout the rest of this paper we will omit the terms ”left
+balanced” and ”complete”, and simply refer to ”k-d trees”; but always mean
+those that are both left-balanced and complete.
+The problem with building k-d trees is that any node within this tree has
+to simultaneously fulfill two different conditions: first, the k-d tree condition
+that all nodes in its left (respectively right) sub-tree are, relative to that node’s
+partition plane, all ≤ respectively ≥ that node’s coordinate (in that node’s
+chosen dimension); and second, the balancing condition that the resulting tree
+must be left-balanced (which implicitly fixes how many nodes any given subtree has to have). Building a k-d tree over a given set of N elements thus
+requires finding an ordering of these elements such that every node fulfills both of
+these conditions; and the problem of finding this ordering becomes particularly
+interesting when dealing with highly parallel architectures such as GPUs.
+The usual way to build such trees is to start with a single array of nodes,
+then sort this array, split it at the appropriate position that ensures balancing,
+1
+10
+x
+(7,2)
+Y
+8
+(5,4)
+(9,6)
+6
+4
+x
+(2,3)
+(4,7)
+(8,1)
+2
+0
+0
+2
+4
+6
+8
+10
+Figure 1:
+Illustration of a 2-dimensional k-d tree from Wikipedia [Wik].
+Left: The balanced tree for 2D point set {(2, 3), (5, 4), (9, 6), (4, 7), (8, 1), (7, 2)}.
+Right: The space partitioning achieved by that tree.
+and recurse; but this approach has several issues: one is that the sorting steps
+require array order, but the tree requires level order, typically requiring to keep
+two copies of the data. An even worse problem is that running this algorithm
+in parallel requires significant effort in tracking which sub-trees still need to be
+built, with which plane, with which elements, etc. Finally, like many other topdown hierarchical build algorithms this approach suffers from the fact that the
+granularity of parallelism is changing radically over time, from O(1) jobs with
+O(N ) elements at first, to O(N ) jobs of O(1) elements at the end; this causes
+issues because the “same” logical operation on a sub-tree (such as, for example,
+sorting its elements) may require very different implementations across different
+stages of the algorithm (e.g., sorting a list of 4 elements requires a different
+algorithm than sorting one with 4 million). This need to specialize for problem
+size often leads to complex code, lots of special cases, etc.
+In this paper, we describe an algorithm that can transform a set of N kdimensional data points into a proper left-balanced complete k-d tree by performing a series of log2 N steps of re-arranging these points. This algorithm
+can best be visualized as starting each node in the root of the tree, and having
+them ”trickle” down the tree until each node has reached the location in the
+tree where both k-d tree and balancing properties are fulfilled. In particular,
+our algorithm can do that without having to require a secondary copy of the
+data set, without having to create, partition, or manage temporary lists of nodes
+during construction, and in a way where every kernel and sort operation always
+operates on the entire set of all data points, in a way that trivially lends to
+parallel execution.
+2
+Definitions and Preliminaries
+Throughout this paper we assume we need to build a left-balanced binary k-d
+tree over N elements of k-dimension data points. Though we will later remove
+this restriction we will also, for now, assume that the k-d tree to be built will,
+2
+in any level l, partition a sub-tree’s data points using the dimension l mod k.
+When referring to nodes in the k-d tree, we use the canonical way of doing
+so via that node’s array index if the tree is stored in level-order. I.e., we refer
+to the root node as node 0, its children as nodes 1 and 2, etc. Using that
+indexing, many important properties for a given node can be computed simply
+from a given node’s index. For example, the parent and children of node i are
+parent(i) = (i − 1)/2, lChild(i) = 2i + 1, and rChild(i) = 2i + 2, etc.
+In addition to parent-child relationships we can also compute information
+about the tree in general. For example, we can compute the tree level of a node
+i as level(i) = (int)log2 (i + 1)—or in integer bit-arithmetic, as level(i) =
+31 − clz(i + 1), where clz is the instruction for counting the number of leading
+zeroes in a 32-bit int type (which every modern CPU or GPU supports). We
+can similarly compute the total number of levels L in a tree of N nodes as
+L = numLevels(N ) = level(N − 1) + 1; or the number of nodes in a full tree
+of l levels as F (l) = 2l − 1 (or F (l) = (1
+l) − 1 using integer bit-arithmetic);
+etc. Finally, in addition to nodes we can also argue about sub-trees within a
+given tree, which we refer to through the index of the node at the root of that
+sub-tree; i.e., the sub-tree S(i) is the set of nodes that are within the sub-tree
+rooted at node i. We will derive some important properties for sub-trees below.
+2.1
+Sub-tree-Size and Pivot Element
+One particularly interesting value we will be making use of in our algorithm is
+the value of the number of nodes in a sub-tree under a given node s, which we
+will refer to as ss(s) (for subtree-size of sub-tree s). We show below that for
+any left-balanced tree of N nodes this value can be computed, for any s, in O(1)
+complexity (Section 4.1).
+The reason this value is important is that for any given sub-tree s we can
+use this to find the data elements within this sub-tree: assuming we have a
+sequential list of those elements, and assuming these are already sorted based
+on the proper split dimension desired for node s, then by virtue of the k-d tree
+and balancing requirements we know that the first ss(lChild(s)) nodes must be
+in the left sub-tree, the next one must be the root (i.e., it must be the element
+that in the eventual level-order layout of the correct final k-d tree should be
+at array-position s), and all others must belong to the right sub-tree. This
+position—the one that splits this list into left sub-tree nodes, root, and right
+sub-tree nodes—we will also refer to as the pivot position, and the element at
+that location as the pivot element.
+Observation 2.1 Let S(s) = S0 , S1 ... be the sequential list of data points known
+to form the set of points that make up the sub-tree under s, and let these points be
+sorted by their (level(s) mod k)’th coordinate. Then, the value ss(lChild(s))
+is the k-d tree pivot position for this list; the element at that position should
+be the node s of the final tree, those with lower indices are those that belong
+into the left sub-tree under s, and those with higher indices belong into the right
+sub-tree.
+3
+2.2
+Level-l Ancestors of Nodes and Data Points
+A second important value we will make use of in our algorithm is the level-l
+ancestor of a node n (or lla(n). For any given k-d tree node n with level(n) ≤ l
+the level-l ancestor is the index of the (uniquely defined) node n0 that lives on
+level l of the tree, and whose sub-tree n is in. For values l > level(n), we define
+the level-l ancestor of n to be n itself. I.e., the level-0 ancestor of any node is
+the root node 0; the level-1 ancestor of any node n is either 1 or 2 (except for
+n = 0, whose lla is 0), etc.
+Just like we can argue about level-l ancestors of a given existing k-d tree
+of N elements, so we can also argue about level-l ancestors of data points that
+may or may not yet be in the proper k-d tree order: in this case, we use the
+term level-l ancestor of a given input data point p to mean the lla of the node
+n that p should be stored in if that array of data points were already in a valid
+balanced k-d tree order. The reason this value is important is that by definition,
+if we know the lla for any data point p to be np , and the level of this np is
+level(np ) ≤ l, then np must be the position that p should be at to fulfill the
+k-d tree criteria. In particular, if we know the level-L ancestor of every data
+point p (where L is the total depth of the tree) then we know, for each data
+point, exactly the position it should be at to form the proper k-d tree.
+3
+Algorithm
+The core idea of our algorithm is to look at the level-l ancestor property of every
+input data point p, for values of l that increase by one in each iteration (and
+thus, effectively fixes one more level of the tree in each iteration). To do this
+we temporarily associate each data point with a 32-bit integer value (that we
+also call the tag for that data point), and use that to store each iteration’s lla
+value for this node. We start by initializing each data point’s tag to 0 (which
+is, by definition, the level-0 ancestor of every node), then in each iteration l we
+read the node’s current lla value from its tag, then compute its respective lla
+value for the next level l + 1. Since the lla for levels greater than the one that
+the node is on will not change any more, this effectively fixes one more level
+of the tree in each iteration, meaning that after L = numLevels(N ) steps each
+node’s tag will store exactly the node ID that this data point should be in.
+The key to this algorithm is, obviously, the kernel that refines a node’s lla
+from one level l to the next level l + 1. To do this, we rely on a suitably chosen
+ordering of all (node,tag) pairs of data, that we will derive next. Using this
+ordering we will—after putting all data points into that chosen order using a
+parallel sort—then easily be able to derive each data point’s next-level lla.
+3.1
+Sort Order and Properties of that Order
+In any given one of the L iterations of our algorithm, let us consider a comparison
+operator that consists of two nested orderings: first, a major sort order that sorts
+data points by ascending tag value; and second, a minor sort order that sorts
+4
+those elements with same tag based on their respective (l mod k)’th coordinate,
+(where l is the iteration we are currently performing (and in which we are,
+consequently, finding the position for all nodes on the l’th level of the tree).
+In pseudo-code, we can use the following less()-operator to achieve this
+chosen l’th step ordering of our data points:
+bool less ( int idx_a , int idx_b , int l )
+{
+int dim = l % k ;
+return
+( tags [ idx_a ] < tags [ idx_b ] )
+|| ( tags [ idx_a ] = = tags [ idx_b ] )
+&& ( points [ idx_a ] [ dim ] < points [ idx_b ] [ dim ] ;
+}
+Let us now assume that in each iteration l the tag for any given data point
+p will initially specify that point’s lla for level l. In that case, based on how
+that lla is defined we can make the following
+Observation 3.1 Let T = t0 , t1 , .... be an array of ints where each ti stores the
+level-l ancestor of a given node in a binary tree of N nodes and L(N ) > l. By
+definition of the lla, there must be exactly F (l) tags that each point to a node
+n0 on a level l0 < l; and all other tags must point to a node on level l.
+If we further apply a sort using the above comparison operator, then we
+immediately arrive at
+Observation 3.2 Let A = A0 , A1 ... be the array of data points after the l’th
+iteration’s sorting step. Then, the first F (l) elements of the array will be the
+nodes with tags 0, 1, . . . , F (l) − 1, and those will all be already at their proper
+locations in the array. Following those F (l) nodes for levels [0..l), starting at
+offset F (l), there will be the ss(F (l)) nodes that will end up in sub-tree F (l),
+sorted by their (l mod k)’th coordinate. Following those, at offset F (l)+ss(F (l))
+there will be the ss(F (l) + 1) nodes with lla F (l) + 1 (also sorted in the proper
+dimension), etc.
+We can now use this observation to define an efficient tag update kernel that
+computes, from this array layout, each node’s next-level ancestor.
+3.2
+Tag Update Kernel
+Using observation 3.2 we know that for each sub-tree s on level l we will find all
+nodes tagged with this sub-tree in a single coherent region of our array; we call
+this the segment of the s-tagged array elements. Let us now call the index where
+this segment with s-valued tags starts the segment begin index for s, sb(s,l).
+As this segment contains all of the data points in the sub-tree under s, its size
+will obviously be ss(s).
+Within each such segment, we can now use observation 2.1 to determine,
+for each element of this array, whether it is the pivot element, or in the left
+respectively right sub-tree of s. Using this, we arrive at a node update kernel
+5
+that–assuming the data is properly sorted as above–for each array item i in
+parallel, performs the following steps:
+• check if i < F (l). If so, the tag is already correct; terminate.
+• read the tag s = s(i) from the tag array to know which sub-tree the data
+point is in.
+• compute sb(s, l) and ss(lChild(s)) and use these to compute the pivot
+position p(s) = sb(s, l) + ss(lChild(s)).
+• for indices less than pivot position, change tag to lChild(s); for those
+greater than change it to rChild(s).
+This leads to the following pseudo-code:
+__global__ void updateTags ( int tags [ ] , Point points [ ] , int N , int l )
+{
+int arrayIdx = CUDA thread index ;
+if ( arrayIdx >= N || arrayIdx < F ( l ) )
+/* invalid index , or already done */
+return ;
+int currentTag = tags [ arrayIdx ] ; // must be a node index on level l
+int pivotPos = sb ( currentTag ) + ss ( lChild ( currentTag ) )
+if ( arrayIdx < pivotPos )
+tags [ arrayIdx ] = lChild ( currentTag )
+else if ( arrayIdx > pivotPos )
+tags [ arrayIdx ] = rChild ( currentTag )
+else
+tag remains unchanged ; this is the root of this sub - tree
+}
+Using this tag update kernel, our whole algorithm is simply the following set of
+log2 N iterations:
+void p a r a l l e l K D T r e e B u i l d ( Point points [ N ] )
+{
+int tags [ N ] ;
+in parallel : initialize all tags to 0 ;
+for ( int l = 0 . . log2 ( N ) ) {
+parallel sort { tags , points } , using chosen less ( ) w / dim l % k
+in parallel : updateTags ( tags , nodes , l )
+}
+}
+After L = numLevels(N ) steps, every one of the data points will have a tag
+that indicates where in the array that data point should be stored; and since
+the array will be sorted by this tag every data point will automatically be at
+the proper position—meaning that the resulting array is indeed the proper k-d
+tree for these data points.
+6
+4
+Computing sb(s) and ss(s) in O(1)
+Throughout our algorithm there were two properties that we made frequent use
+of: the segment begin function sb(s, l), and the sub-tree size function ss(s). We
+have claimed that each one of those can be computed with O(1) complexity, but
+have not yet described how to do that.
+4.1
+Computing Size of Sub-tree s, ss(s)
+Let ss(s) be the number of nodes in the sub-tree rooted in node s. We observe
+that this values is an intrinsic property of any k-d tree of N nodes, not specific
+to our algorithm. We also observe that this is useful even for other k-d tree
+construction algorithms, as it allows for computing the pivot-position even for
+list-based recursive partitioning schemes.
+Computing this value recursively is trivial, but costs O(N ). To compute
+this in O(1) we first observe that the tree is left-balanced and complete; i.e.,
+if L is the number of levels in the tree then all levels l0 with 0 ≤ l0 ≤ (L − 2)
+are entirely full, and level L − 1 is filled from the left (i.e., it contains nodes
+[2L−1 − 1, ..., N )).
+Now let l be the level of node s; then we know that all levels from l to
+including L − 2 must be entirely full; and those must contain F ((L − 1) − l)
+nodes. Furthermore, we can also compute the range of nodes that this sub-tree
+would have on level L − 1, and compare that with the range of nodes that the
+tree actually has.
+The first node of sub-tree s on level (L − 1)—which we call the first lowestlevel child (fllc(s))—can be computed by repeatedly computing lChild for a
+total of ((L − 1) − l) times. Since lChild(i) = 2i + 1, calling this function once
+is synonymous with shifting i by 1 to the left, and setting the last bit to 1; i.e.,
+we take the binary code of i and append a “1” bit. Doing this L − l − 1 times on
+s is then synonymous with taking the binary code of s and appending L − l − 1
+“1” bits, which in integer arithmetic can also be computed as
+fllc_s = ~ ( ( ~ s ) < < ( L -l -1 ) ) .
+Obviously, if this value is ≥ N , then sub-tree s has no nodes on level L − 1;
+otherwise, it will have at most N − fllc s nodes. We also know that in a full
+tree the sub-tree under s would only be 2L−l−1 nodes wide, so the total number
+of sub-tree-s nodes on level L − 1 can be computed as
+n u m N o d e s _ s _ o n _ l o w e s t _ l e v e l = min ( max ( 0 , N - fllc_s ) , 1 < <( L -l -1 ) ) .
+Together with the full inner nodes, this for ss(s) evaluates to
+fllc_s = ~ ( ( ~ s ) < < ( L -l -1 ) ) .
+ss_s
+= /* inner nodes */ 1 < <( L -l -1 ) - 1
++ /* lowest level */ min ( max ( 0 , N - fllc_s ) , 1 < <( L -l -1 ) ) .
+7
+In this expression, l and L can be computed in constant time using simple clz
+as described above; all other operations are basic arithmetic operations like bitshift, addition, and integer min/max, all of which are constant-cost and trivially
+cheap on modern architectures.
+4.2
+Computing Segment-s-begin in step l, sb(s, l)
+The second important property our algorithm frequently relies on is what we
+called the sub-tree-s-begin index; i.e., the index in our sorted array (in step
+l = level(s)) where all the data points tagged to be in sub-tree s can be found
+(we observe that in any iteration l our algorithm calls this function only on
+sub-trees s that are in the l’th level).
+Recalling observation 3.2 we know that in the l’th step the array will first
+contain the F (l) nodes of the top l levels that have already found their final array
+position; followed by those for the first sub-tree in level l (tagged with F (l));
+then those for sub-tree F (l) + 1; then those for sub-tree F (l) + 2; etc. Since we
+can compute the size of any sub-tree s through ss(s), we could compute sb(s, l)
+through
+s−1
+X
+sb(s, l) = F (l) +
+ss(i),
+i=F (l)
+but this would have O(N ) complexity.
+To compute that same value in O(1) we refer to the same observations we
+made in the previous section. First, we observe that there are a total of nls =
+s − F (l) sub-trees on level l that are to the left of s (and thus come before s); we
+call this the number of left siblings of s, nls(s). Each of these sub-trees must
+have L − l − 1 levels that are guaranteed to be full, and as there are nls(s) of
+those there must be exactly nls(s)F (L − l − 1) such nodes on those inner levels,
+across all those trees to the left of s. On the lowest level of the tree, these left
+siblings fill the tree from the left, so the number of nodes on the lowest level
+must be the lesser of how many nodes these trees would have if they were all
+filled (which is nls(s)2L−l−1 ), and how many the actual tree has on that level
+(which is N − F (L − 1)).
+Taken together, this combines to
+/* typically have those already , so just for completeness : */
+/* level of s */ l = 31 - clz ( s +1 )
+/* num levels */ L = 32 - clz ( N )
+nls_s = s - ( ( 1 < <l ) -1 )
+sb_s_l
+= /* top l levels */ ( 1 < <l ) -1
++ /* left siblings , inner */ nls_s * ( 1 < <( L -l -1 ) -1 )
++ /* left siblings , lowest */ min ( nls_s * ( 1 < <( L -l -1 ) ) ,
+N -( ( 1 < <( L -1 ) ) -1 ) )
+Like for ss(s), this can be computed with just a few clzs, shifts, and basic
+arithmetic operations, in O(1).
+8
+5
+An Example Algorithm-Walkthrough
+To illustrate how this algorithm performs in practice, we have run our reference
+implementation of it on 10 randomly chosen int2 data points, and use this
+section to show–step by step–how it modifies the array of data points and tags.
+In our example, let us assume we start with the 10 randomly chosen points
+((10, 15), (46, 63), (68, 21), (40, 33), (25, 54), (15, 43), (44, 58), (45, 40), (62, 69), (53, 67). Let us
+attach each of these with a tag, initialize each such tag with 0, and show these
+in table form; this gives an initial state as
+array - idx :
+tags
+:
+data [ i ] . x :
+data [ i ] . y :
+0
+0
+10
+15
+1
+0
+46
+63
+2
+0
+68
+21
+3
+0
+40
+33
+4
+0
+25
+54
+5
+0
+15
+43
+6
+0
+44
+58
+7
+0
+45
+40
+8
+0
+62
+69
+9
+0
+53
+67
+Let us now run iteration 0, which—since all nodes have the same tag of 0—will
+first result in all nodes being sorted in x:
+// after step 0 sort
+array - idx :
+0
+1
+tags
+:
+0
+0
+data [ i ] . x :
+10
+15
+data [ i ] . y :
+15
+43
+2
+0
+25
+54
+3
+0
+40
+33
+4
+0
+44
+58
+5
+0
+45
+40
+6
+0
+46
+63
+7
+0
+53
+67
+8
+0
+62
+69
+9
+0
+68
+21
+Running the update-tags steps will evaluate the pivot-pos for sub-tree 0 (which
+in this stage all nodes will be in) as ss(lChild(0)), which is 6, leading to these
+updated tags
+// after step 0 tags updated
+array - idx :
+0
+1
+2
+3
+tags
+:
+1
+1
+1
+1
+data [ i ] . x :
+10
+15
+25
+40
+data [ i ] . y :
+15
+43
+54
+33
+4
+1
+44
+58
+5
+1
+45
+40
+6
+0
+46
+63
+7
+2
+53
+67
+8
+2
+62
+69
+9
+2
+68
+21
+For l = 1 sorting now already “pins” element 0, and sorts elements by sub-tree
+ID 0 and 1, respectively, and with ascending y values within the same sub-tree:
+// after step 1 sort
+array - idx :
+0
+1
+tags
+:
+0
+1
+data [ i ] . x :
+46
+10
+data [ i ] . y :
+63
+15
+2
+1
+40
+33
+3
+1
+45
+40
+4
+1
+15
+43
+5
+1
+25
+54
+6
+1
+44
+58
+7
+2
+68
+21
+8
+2
+53
+67
+9
+2
+62
+69
+Updating tags in step l = 1 now finds nodes 1 and 2, and updates their children
+into sub-trees 3–6, respectively:
+// after step 1 tags updated
+array - idx :
+0
+1
+2
+3
+tags
+:
+0
+3
+3
+3
+data [ i ] . x :
+46
+10
+40
+45
+data [ i ] . y :
+63
+15
+33
+40
+4
+1
+15
+43
+5
+4
+25
+54
+6
+4
+44
+58
+7
+5
+68
+21
+8
+2
+53
+67
+9
+6
+62
+69
+Sorting for iteration l = 2 then yields nodes 0–2 fixed correctly, and sub-trees
+3–6 in proper order:
+9
+// after step 2 sort
+array - idx :
+0
+1
+tags
+:
+0
+1
+data [ i ] . x :
+46
+15
+data [ i ] . y :
+63
+43
+2
+2
+53
+67
+3
+3
+10
+15
+4
+3
+40
+33
+5
+3
+45
+40
+6
+4
+25
+54
+7
+4
+44
+58
+8
+5
+68
+21
+9
+6
+62
+69
+6
+9
+25
+54
+7
+4
+44
+58
+8
+5
+68
+21
+9
+6
+62
+69
+8
+8
+45
+40
+9
+9
+25
+54
+Updating tags now builds all tags for the third level:
+// after step 2 tags updated
+array - idx :
+0
+1
+2
+3
+tags
+:
+0
+1
+2
+7
+data [ i ] . x :
+46
+15
+53
+10
+data [ i ] . y :
+63
+43
+67
+15
+4
+3
+40
+33
+5
+8
+45
+40
+Finally, performing a final sort gives the (correct) final result as
+// after final sort
+array - idx :
+0
+1
+tags
+:
+0
+1
+data [ i ] . x :
+46
+15
+data [ i ] . y :
+63
+43
+2
+2
+53
+67
+3
+3
+40
+33
+4
+4
+44
+58
+5
+5
+68
+21
+6
+6
+62
+69
+7
+7
+10
+15
+The algorithm is now complete, and this is indeed the correct k-d tree array for
+this input.
+6
+Extension to Split-Widest-Dimension
+In our discussion above we have assumed that for each node s the builder would
+use dimension l mod k for partitioning, where l is the level of the tree that s is
+in. Though this is exactly what many users of k-d trees want to do, for some
+applications it has been shown that always partitioning each sub-tree along the
+dimension where its associated region of space has widest extent can lead to
+significantly better query performance.
+To do this, a top-down recursive builder would first compute the bounding
+box of the entire data set (which is the domain of the entire tree, and the region
+of space that the root node is going to partition); then in each step the builder
+would consider the domain of the current sub-tree, choose the dimension where
+this domain’s bounding box is widest, and use that for partitioning. It would
+then compute the domains of the left and right sub-tree based on the parent’s
+domain partitioning plane, and recurse.
+In our algorithm we cannot easily track bounding boxes for each sub-tree in
+a top-down manner, as we have potentially many such sub-trees in flight at any
+point in time. We can, however, easily compute a given sub-tree’s bounding
+box by following its path from the root backwards: doing so will also iterate
+over all the partitioning planes “above” s, and in each step, we know whether
+s is to the left or or right of this tree. Thus, for any s we can start with the
+(pre-computed) bounding box of the entire domain, then walk from s upwards
+to the root, and in each step “clip” the bounding box by the given ancestor’s
+splitting plane.
+10
+With this in mind, we modify our algorithm as follows: We first reserve the
+lower log2 k bits in the tag value to store the partitioning index we want to use
+for the sub-tree s that this node is in. In the initialization step we pre-compute
+the bounding box of the entire data sets, and initialize these bits to the widest
+dimension of this data set bounding box.
+In the sort step, we proceed as above, except that for any comparison between points A and B we first retrieve A’s node tag, extract that tag’s stored
+split dimension, and, for similar tag compare A and B across this dimension.
+We observe that it can absolutely happen that this comparison operator gets
+called with two nodes A and B that have different dimensions stored in their
+tag; however, this is perfectly OK: the comparison operator first compares by
+tag, so the comparison by coordinate only ever happens if these two nodes have
+the same tag—in which case they are in the same sub-tree and use the same
+split dimension.
+The last modification we have to do is make sure that the tag update kernel
+will properly compute the split dimension for each of the next step’s sub-trees.
+To do that we first observe that this has to be done only for those nodes whose
+new tag s0 got updated to either s0 = lChild(s) or s0 = rChild(s). If that is
+the case, we first compute the bounding box of sub-tree s0 : we start with the
+scene bounding box, and first clip that by the split plane of s, which this step
+has just determined, and which thus is now known. We then follow s up the
+tree, and further clip this bounding box by the visited ancestors (all of which
+have already been fixed in previous iterations). The result of this is, for each n,
+the bounding box of the newly sub-tree s0 that this node just got tagged with.
+We then compute the proper split dimension, and store this in the new tag.
+This step of computing the split dimension for each node obviously increases
+the cost of the tag update step from O(1) to O(log N ) per node, and therefore,
+to O(N log N ) for the entire update step across all nodes. However, the cost
+of this inner loop was O(N log N ) even before this change (due to the cost for
+sorting), so the total algorithm’s complexity remains unchanged at O(N log2 N ).
+Sample code for this algorithm is provided together with sample code for the
+round-robin based algorithm, at https://github.com/ingowald/cudaKDTree.
+7
+Discussion
+In this paper we have described an algorithm that allows for the parallel, GPUfriendly, and (mostly-)in place construction of left-balanced k-d trees. Sample
+code for both round-robin and split-widest-dimension, as well as for different
+data types and queries operating on those trees, can be found at https://
+github.com/ingowald/cudaKDTree [Wal22].
+Our algorithm can build left-balanced k-d trees (of either round-robin or
+split-largest-dimension variety) in O(N log 2 N ). We call our algorithm mostly-in
+place because our algorithm itself only needs a constant one int per node in
+temporary storage, independent of number of nodes, number of dimension, size
+of other payload stored with each data point, etc. Of course, we also rely on
+11
+sorting, and based on used sorting algorithm this may require additional temporary storage; in particular the thrust [BH12] based sort we use in our sample
+code will use non-trivial amounts of storage. A sort based solely on swapping—
+for example, bitonic sort [MCS15]—would avoid this (and quite possibly be
+faster, too), but for the sake or readability has not been used in our reference
+implementation.
+7.1
+Performance
+Our algorithm is designed for parallel execution, and reasonably fast; on a
+modern NVIDIA-3090TI GPU a k-d tree over 10 million points can be built
+in well under one second (see Table 1). That said, we make no claims that our
+algorithm (and in particular, our implementation) was necessarily the fastest
+way such trees can be built. As for memory usage, the main cost factor in
+terms of compute is parallel sorting: sorting on GPUs can be incredibly fast for
+radix sort-style algorithms that operate on simple scalar types; but for current
+libraries sorting with custom operators is much slower. This could potentially
+be addressed by using a different implementation of parallel sort, and/or by
+using a 64-bit tag in which the upper bits store sub-tree index and lower bits
+replicate the point’s coordinate in the chosen sorting dimension (one can then
+use a key-value radix sort with a 64-bit integer); but for didactic reasons this
+has not been done in our reference implementation.
+N
+1K
+RTX 8000
+A-6000
+RTX 3090TI
+< 1ms
+< 1ms
+< 1ms
+RTX 8000
+A-6000
+RTX 3090TI
+< 1ms
+< 1ms
+< 1ms
+10K
+100K
+1M
+int1 data type
+0.6ms 1.4ms 12.8ms
+0.6ms 1.2ms 11.9ms
+0.6ms 1.2ms 11.0ms
+float4 data type
+0.9ms 6.0ms 54.4ms
+0.9ms 5.6ms 49.7ms
+0.9ms 5.6ms 44.4ms
+10M
+100M
+1B
+165ms
+124ms
+106ms
+1.89s
+1.37s
+1.07s
+24.7s
+17.7s
+16.8s
+783ms
+536ms
+424ms
+10.3s
+6.5s
+5.3s
+(oom)
+(oom)
+(oom)
+Table 1: Build performance for given number of float4 data points (K means
+1, 000, M means 1 million, and B means 1 billion), using round-robin partitioning and uniformly distributed random points in [0, 1]4 (averaged over 1,000 runs
+for N < 1M , over 100 runs each for 1M ≤ N < 1B, and across 10 runs for
+N = 1B). oom means “out of memory”
+We also observe that there are some obvious savings in that in each l’th step
+the sort and tree update kernels can be omitted for the first F (l) elements of
+the array; and in that one does not actually need to build the lowest level of the
+tree since all sub-trees on that level are of size 1, and after sorting are already
+at the right position. These simple optimizations have already been done in our
+implementation.
+12
+7.2
+Simplicity and Generality
+Arguably the biggest advantage of our algorithm is its simplicity: though the
+computation of values like ss(s) and sb(s, l) at first glance does not look simple
+at all, once these are carefully derived (see above) the rest of the algorithm is a
+trivially simple sequence of alternating between parallel sort and our O(10)-liner
+node update kernel. In particular, our algorithm never needs to deal with issuing
+per-sub-tree launches, with adapting launch dimensions based on sub-tree sizes,
+with special-case code for sub-trees that are “small enough” to merit special
+code paths, etc. Though we absolutely have looked into such codes—and have
+often managed to outperform the above algorithm—the ability of not having
+to deal with more complicated method is a major advantage of our algorithm:
+Almost the entire complexity and cost of our algorithm lies in effective and
+stable parallel sorting, for which many good solutions already exist.
+The simplicity of our algorithm also makes it excellently suited to templating
+over different data types: while our sample codes focus on float3 or float4
+data types we also have a variant that is templated over arbitrary CUDA structs
+that can contain arbitrary-dimensional points over arbitrary scalar types, including arbitrary other per-point “payload” (such as, for example, photon power for
+photon mapping [Jen01]).
+This simplicity also makes it trivial to port this algorithm to other languages,
+or hardware platforms. For example, the same algorithm trivially also ports to
+the CPU, where it can be run with any serial or parallel sort algorithm, and
+with the kernel update using, for example, TBB for parallelism.
+8
+Conclusion
+In this paper, we have described an algorithm that can build a left-balanced k-d
+tree over any number of N k-dimensional data points in O(N log2 N ) serial comN
+log2 N ) parallel complexity, for K processors). Our algorithm
+plexity (and O( K
+consists of four different but inter-operating ideas: (1), tagging each point with
+an int that stores that node’s level-l ancestor (and refining this value in every
+iteration); (2), careful observations regarding how to easily and efficiently compute sub-tree size and pivot position for any given node; (3), a carefully crafted
+sort order that makes these computations possible; and (4), making significant
+use of parallel sort for re-arranging nodes.
+We observe that the combination of tagging nodes by sub-tree ID and sorting to produce sequential arrays of same sub-tree ID allows our algorithm to
+completely avoid the need to ex plicitly track which sub-trees still need building,
+which lists of nodes these contain, etc. This in particular allows our algorithm
+to always, in each step, operate on all elements of the array in parallel, without
+the need to explicitly issue possibly many launches for different ranges of array
+elements—which makes the final algorithm outstandingly simple compared to
+existing list-based methods. This ability to build the tree in a predictable log N
+steps that each operate on all elements of the array make our algorithm a good
+13
+match for highly parallel architectures such as GPUs.
+We make no claims that this algorithm was necessarily the fastest possible
+construction method for balanced k-d trees; however, our experiments show it
+to nevertheless be quite fast, allowing to build 10 million points in well under a
+second. This speed, combined with how easy it is to implement this algorithm
+on a given architecture, makes us believe this algorithm to be a useful tool for
+anybody that needs to build of left-balanced k-d trees in a parallel and/or GPU
+friendly manner.
+References
+[BH12]
+Nathan Bell and Jared Hoberock. Thrust: A productivity-oriented library for
+CUDA. In GPU computing gems Jade edition, pages 359–371. Elsevier, 2012.
+[Jen01]
+Henrik Wann Jensen. Realistic image synthesis using photon mapping, volume 364.
+Ak Peters Natick, 2001.
+[MCS15] Qi Mu, Liqing Cui, and Yufei Song. The implementation and optimization of bitonic
+sort algorithm based on CUDA. CoRR, abs/1506.01446, 2015.
+[Wal22]
+Ingo Wald. cudaKDTree: Sample code for GPU Construction and Stack-free Traversal of kd-Trees, 2022. https://github.com/ingowald/cudaKDTree.
+[Wik]
+Wikipedia. k-d tree. https://en.wikipedia.org/wiki/K-d_tree, last visited Oct
+23, 2022.
+A
+End Notes
+• At the original time of writing i used thrust for the sorting, which is reflected in both
+this text and accompanying sample code. As of today, I would strongly suggest to use
+the CUDA ”cub” library’s cub::sort instead.
+B
+Revision History
+Revision 3 (also April 4, 2023; now ArXiv version v4)
+• As found by same reader as previous one, in Section 4.2, code snippet wrongly stated
+...
+/* num levels */ L = 31 - clz ( N +2 )
+should have been
+...
+/* num levels */ L = 32 - clz ( N )
+• changed all in-text code from sc fonts to tt, to better match code listings.
+Revision 2 (April 4, 2023; ArXiv version v3)
+• In Section 4.1, code snippet wrongly stated
+n u m N o d e s _ s _ o n _ l o w e s t _ l e v e l = min ( max ( 0 , N - fllc_s ) , 1 < <( N -l -1 ) )
+... which should have been
+14
+n u m N o d e s _ s _ o n _ l o w e s t _ l e v e l = min ( max ( 0 , N - fllc_s ) , 1 < <( L -l -1 ) )
+(reference code and text were correct). A big thanks to the attentive and meticulous
+reader that reported this!
+• Same N-vs-L copy-n-paste error as previous one also in code snippet for
+fllc_s = . . .
+ss_s = . . .
+• Abstract used regular-text ”log” in ”logN ” function instead of math-mode ”log N ”.
+Revision 1 (ArXiv version v2)
+• Updated title (from “A GPU-friendly, Parallel, and (Almost-)In-Place Algorithm for
+Building Left-Balanced kd-Trees” to “GPU-friendly, Parallel, and (Almost-)In-Place
+Construction of Left-Balanced k-d Trees”)
+• Fixed missing URLs in references.
+Original Version (ArXiv version v1)
+Originally uploaded to ArXiv Oct 31, 2022. https://arxiv.org/abs/2211.00120
+15

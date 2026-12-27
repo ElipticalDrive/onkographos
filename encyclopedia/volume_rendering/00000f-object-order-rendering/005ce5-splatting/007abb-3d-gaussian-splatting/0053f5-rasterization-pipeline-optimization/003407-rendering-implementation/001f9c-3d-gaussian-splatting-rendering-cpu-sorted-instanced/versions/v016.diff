@@ -1,0 +1,382 @@
+--- v015.md
++++ v016.md
+@@ -4,200 +4,220 @@
+ 
+ ## Overview
+-A display-only rendering technique for trained 3D Gaussian Splatting (3DGS) scenes that projects 3D Gaussian distributions into 2D screen-space quads, sorts them by camera-space depth on the CPU, and renders them using hardware-instanced drawing with standard alpha blending [S1, S2, S3, S5, S6, unofficial]. It solves the problem of visualizing large-scale, photorealistic 3D scenes reconstructed via Gaussian Splatting on client-side hardware (Android, iOS, Web, ROS) without requiring neural network inference or server-side ray tracing [S1, S3, S5, unofficial]. It sets itself apart from its parent [Rendering Implementation](7155-rendering-implementation.md) by explicitly defining the CPU-side sorting and instanced quad-drawing mechanism, and from its sibling [Tiled 2D Gaussian Splatting Rasterization](2061-tiled-2d-gaussian-splatting-rasterization.md) by moving the sorting and blending entirely to the CPU rather than using GPU tile-based accumulation [S1, S3, S5, unofficial].
++A display-only rendering technique for trained 3D Gaussian Splatting (3DGS) scenes that projects 3D Gaussian distributions into 2D screen-space quads, sorts them by camera-space depth on the CPU, and renders them using hardware-instanced drawing with standard alpha blending [S1, S2, S3, S5, S6, unofficial]. It solves the problem of visualizing large-scale, photorealistic 3D scenes reconstructed via Gaussian Splatting on client-side hardware (mobile, web, desktop) without requiring neural network inference or server-side ray tracing [S1, S3, S5, unofficial]. It sets itself apart from its parent [Rendering Implementation](7155-rendering-implementation.md) by explicitly decoupling the depth sorting to the CPU and using instanced draw calls with texture-buffer attribute fetching, rather than tile-based GPU rasterization [S1, S5, S6, unofficial]. Unlike [Tiled 2D Gaussian Splatting Rasterization](2061-tiled-2d-gaussian-splatting-rasterization.md), it relies on explicit per-splat sorting rather than tile-based accumulation [S3, S6, unofficial].
+ 
+ ## How it works
+ **Inputs:**
+-*   Trained 3DGS scene data: $N$ Gaussians, each defined by centroid $\mu \in \mathbb{R}^3$, scale $s \in \mathbb{R}^3$, rotation $q \in \mathbb{R}^4$ (quaternion), opacity $\alpha \in \mathbb{R}$, and spherical harmonic (SH) coefficients $c_{l,m}$ [S1, S2, S5, S6, unofficial].
+-*   Camera parameters: View matrix $V \in \mathbb{R}^{4 \times 4}$, Projection matrix $P \in \mathbb{R}^{4 \times 4}$, viewport size $W \times H$ [S1, S5, unofficial].
++*   A set of $N$ 3D Gaussians, each defined by:
++    *   Centroid $\mu \in \mathbb{R}^3$ (world space).
++    *   Scale $s \in \mathbb{R}^3$ (log-scale or linear).
++    *   Rotation $q \in \mathbb{R}^4$ (quaternion).
++    *   Opacity $\sigma \in \mathbb{R}$ (pre-sigmoid).
++    *   Spherical Harmonics (SH) coefficients $c_{l,m}$ for color.
++*   Camera matrices: View $V$ ($4 \times 4$) and Projection $P$ ($4 \times 4$).
++*   Viewport dimensions $W, H$.
+ 
+ **Outputs:**
+-*   A 2D image with premultiplied alpha, composited back-to-front [S1, S5, unofficial].
++*   An RGB image with alpha channel, composited via front-to-back blending.
+ 
+ **Data Structures:**
+-1.  **GpuGaussian Struct:** Packed per-splat data for GPU upload [S1, unofficial].
+-    *   `centroid`: `glm::vec3` (12 bytes)
+-    *   `opacity`: `float` (4 bytes)
+-    *   `scale`: `std::array<float, 3>` (12 bytes)
+-    *   `rotation`: `std::array<float, 4>` (16 bytes)
+-    *   Total: 44 bytes per splat [S1, unofficial].
+-2.  **SplatSortEntry Struct:** Used for CPU sorting [S1, unofficial].
+-    *   `cameraZ`: `float` (4 bytes)
+-    *   `splatIndex`: `std::size_t` (8 bytes)
+-    *   Total: 12 bytes per entry [S1, unofficial].
+-3.  **Texture Buffers (TBOs) / Data Textures:**
+-    *   `splatPositionScale`: Square RGBA16F texture. Layout: `xyz` = center position, `w` = scale [S5, S6, unofficial].
+-    *   `splatColorOpacity`: Square RGBA16F texture. Layout: `rgb` = SH0 color, `a` = straight opacity [S5, S6, unofficial].
+-    *   For SH1+, additional TBOs store coefficients (8 bytes per coefficient per splat) [S2, unofficial].
+-4.  **Index VBO:** Dynamic write-only buffer of size $N \times 4$ bytes (or 2 bytes if using 16-bit indices for batching), storing sorted splat indices [S2, S5, unofficial].
++1.  **Splat Data Textures (TBOs/Textures):** Two square RGBA16F textures are used to store per-splat attributes, avoiding uniform array limits [S5, S6, unofficial].
++    *   `splatPositionScale`: Layout `xyz` = center position (model space), `w` = billboard half-extent (derived from scale) [S5, S6, unofficial].
++    *   `splatColorOpacity`: Layout `rgb` = SH0 color (or precomputed color), `a` = straight opacity [S5, S6, unofficial].
++    *   Sampling: `NEAREST` filtering, `CLAMP_TO_EDGE` wrapping [S5, S6, unofficial].
++2.  **Instance Index Buffer:** A dynamic vertex buffer containing sorted indices $0 \dots N-1$ [S2, S5, unofficial].
++3.  **Sorting Buffer (Optional):** For JS/Web implementations, a `BigInt64Array` viewed as `Float32Array` and `Uint32Array` to pack depth and index [S3, unofficial].
+ 
+ **Steps:**
+ 
+-1.  **Parameter Activation:** Convert raw training parameters into geometric primitives [G].
+-    *   Normalize rotation: $q_{\text{norm}} = q / \|q\|$ [G].
+-    *   Effective scale: $s_{\text{eff}} = \exp(s)$ [G].
+-    *   Effective opacity: $\alpha_{\text{eff}} = \sigma(\alpha) = \frac{1}{1 + e^{-\alpha}}$ [S1, S5, unofficial].
+-
+-2.  **Covariance Construction:** Build the 3D covariance matrix $\boldsymbol{\Sigma}_{3D}$ [G].
+-    *   Construct rotation matrix $\mathbf{R}$ from $q_{\text{norm}}$ [G].
+-    *   Construct scale matrix $\mathbf{S} = \text{diag}(s_{\text{eff}})$ [G].
+-    *   $\boldsymbol{\Sigma}_{3D} = \mathbf{R} \mathbf{S} \mathbf{S}^T \mathbf{R}^T$ [S1, S4, unofficial].
+-
+-3.  **Projection:** Map 3D Gaussians to 2D screen-space [G].
+-    *   Transform centroid to camera space: $\mu_c = V \mu$ [G].
+-    *   Compute Jacobian $\mathbf{J}$ of the perspective projection and affine approximation of the view transform [G].
+-    *   Project 3D covariance to 2D: $\boldsymbol{\Sigma}_{2D} = \mathbf{J} \boldsymbol{\Sigma}_{3D} \mathbf{J}^T$ [S1, S4, unofficial].
+-    *   *Note:* Some implementations use an EWA splatting approximation with a minimum epsilon of 0.3 to stabilize the 2D covariance [S4, unofficial].
+-
+-4.  **CPU Sorting:** Sort splats by camera-space depth to ensure correct alpha blending order [S1, S3, S5, unofficial].
+-    *   Extract camera-space Z for each splat: $z_i = \mu_{c,i}.z$ [S1, unofficial].
+-    *   Create `SplatSortEntry` for each splat [S1, unofficial].
+-    *   Sort entries by increasing $z_i$ (far-to-near, since camera looks down negative Z) [S1, unofficial].
+-    *   *Optimization:* Re-sort only when camera direction delta exceeds a threshold (e.g., 1% of bounding radius) to avoid redundant computation [S5, unofficial].
+-    *   *Optimization:* Use CPU radix sort for large scenes (~500k splats) on a worker thread [S5, unofficial].
+-
+-5.  **Data Upload:** Prepare GPU resources [S2, S5, S6, unofficial].
+-    *   Reorder Gaussian and SH data based on sorted indices [S1, unofficial].
+-    *   Upload position/scale to `splatPositionScale` texture and color/opacity to `splatColorOpacity` texture using NEAREST filtering and CLAMP_TO_EDGE wrapping [S5, S6, unofficial].
+-    *   If $N > 65535$ (16-bit index limit), split into multiple batches, each with its own index VBO and instance offset [S5, S6, unofficial].
+-
+-6.  **Rendering Setup:**
+-    *   Disable depth test: `glDisable(GL_DEPTH_TEST)` [S1, unofficial].
+-    *   Enable alpha blending: `glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)` [S1, unofficial].
+-
+-7.  **Instanced Drawing:** Issue draw calls [S1, S5, S6, unofficial].
+-    *   Bind quad geometry (4 vertices, 6 indices) and sorted index VBO [S5, unofficial].
+-    *   Draw using `glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, N_batch)` [S1, S5, unofficial].
++1.  **Frustum Culling & Preprocessing:**
++    *   Transform 3D means to camera space: $\mu_{cam} = V \cdot [\mu; 1]$ [S4, S1, unofficial].
++    *   Project to image plane: $u_{mean}, v_{mean} = P \cdot \mu_{cam}$ (after perspective divide) [S4, unofficial].
++    *   Compute 2D covariance $\Sigma_{2D}$ using EWA splatting approximation (Jacobian $J$ of projection and rotation matrix $R$): $\Sigma_{2D} = J R \Sigma_{3D} R^T J^T$ [S4, S1, unofficial].
++    *   Add jitter to diagonal elements to prevent singularity: $a = \Sigma_{2D}[0][0] + 0.3$, $d = \Sigma_{2D}[1][1] + 0.3$ [S1, unofficial].
++    *   Compute eigenvalues $\lambda_1, \lambda_2$ via closed-form decomposition [S1, unofficial]:
++        $$ \text{det} = ad - b^2, \quad \text{mid} = 0.5(a+d), \quad \text{rad} = \sqrt{\max(\text{mid}^2 - \text{det}, 0)} $$
++        $$ \lambda_1 = \max(\text{mid} + \text{rad}, 0.01), \quad \lambda_2 = \max(\text{mid} - \text{rad}, 0.01) $$
++    *   Compute bounding box in screen space using $3\sigma$ axes: $b_1 = 3\sqrt{\lambda_1}e_1$, $b_2 = 3\sqrt{\lambda_2}e_2$ [S1, unofficial].
++    *   Cull Gaussians outside image bounds or near/far planes (FOV margin 0.3) [S4, unofficial].
++    *   Cull Gaussians with opacity $\sigma < 0.05$ (or $0.01$) [S4, S1, unofficial].
++
++2.  **CPU Depth Sorting:**
++    *   Compute depth for each visible splat. In OpenGL camera space (looking down $-Z$), sort by increasing $Z$ (far-to-near) [S1, unofficial].
++    *   Depth key: $z_{cam} = \mu_{cam}.z$ [S1, unofficial].
++    *   Sort the list of splats back-to-front [S3, S1, unofficial].
++    *   *Optimization:* Re-sort only when camera direction changes by $>1\%$ of bounding radius or on explicit trigger [S5, S3, S6, unofficial].
++    *   *Optimization:* For very large $N$, use a worker thread for radix sort [S5, S3, unofficial].
++
++3.  **Upload & Batch Preparation:**
++    *   Reorder Gaussian and SH data according to sorted indices [S1, unofficial].
++    *   Upload sorted attributes to `splatPositionScale` and `splatColorOpacity` textures [S5, S6, unofficial].
++    *   If $N > 65535$ (16-bit index limit), split into batches [S5, S6, unofficial].
++    *   Create instance index buffer with sorted indices [S2, S5, unofficial].
++
++4.  **Rendering (Instanced Draw):**
++    *   Disable depth test, enable alpha blending: `glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)` [S1, unofficial].
++    *   Issue `glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, N)` [S1, S5, unofficial].
+ 
+ **Vertex Shader:**
+-The vertex shader computes the screen-space quad position and passes varying data to the fragment shader [S1, S5, unofficial].
+-
+-```glsl
+-// Inputs
+-layout(location = 0) in vec2 quadCorner; // Unit quad: (-1,-1), (1,-1), (-1,1), (1,1)
+-layout(location = 1) in vec3 splatCentroid;
+-layout(location = 2) in float opacity;
+-layout(location = 3) in vec3 scale;
+-layout(location = 4) in vec4 rotation;
+-
+-// Uniforms
+-uniform mat4 view;
+-uniform mat4 projection;
+-uniform vec2 viewportSize; // (W, H)
+-
+-// Varyings
+-out vec2 splatCoord;
+-out vec3 splatColor;
+-out float splatOpacity;
+-
+-void main() {
+-    // 1. Clip space position
+-    vec4 clip = projection * view * vec4(splatCentroid, 1.0);
+-    vec3 centerCamera = vec3(view * vec4(splatCentroid, 1.0));
+-    vec3 ndc = clip.xyz / clip.w;
+-
+-    // 2. Project 2D Covariance
+-    // Covariance projection and 3DGS activation follow parent [3D Gaussian Splatting](2812-3d-gaussian-splatting.md) [G].
+-    mat3 covariance2D = projectCovarianceToScreen(centerCamera, buildCovariance3D());
+-
+-    // 3. Eigen-decomposition with jitter
+-    float a = covariance2D[0][0] + 0.3;
+-    float b = covariance2D[1][0];
+-    float d = covariance2D[1][1] + 0.3;
+-
+-    float determinant = a * d - b * b;
+-    float mid = 0.5 * (a + d);
+-    float radius = sqrt(max(mid * mid - determinant, 0.0));
+-    float lam1 = max(mid + radius, 0.01);
+-    float lam2 = max(mid - radius, 0.01);
+-
+-    vec2 e1 = abs(b) > 0.00001 ? normalize(vec2(b, lam1 - a))
+-                               : (a >= d ? vec2(1.0, 0.0) : vec2(0.0, 1.0));
+-    vec2 e2 = vec2(-e1.y, e1.x);
+-
+-    // 4. 3-sigma principal half-axes in pixels
+-    vec2 b1 = 3.0 * sqrt(lam1) * e1;
+-    vec2 b2 = 3.0 * sqrt(lam2) * e2;
+-
+-    // 5. Vertex offset in NDC
+-    vec2 deltaPixel = quadCorner.x * b1 + quadCorner.y * b2;
+-    vec2 deltaNdc = deltaPixel / (viewportSize * 0.5);
+-
+-    gl_Position = vec4(ndc.xy + deltaNdc, ndc.z, 1.0);
+-    splatCoord = quadCorner;
+-    splatColor = evaluateSphericalHarmonics(); // Eval SH color
+-    splatOpacity = 1.0 / (1.0 + exp(-opacity)); // Sigmoid activation
+-}
++1.  Fetch instance index $i$ from instance buffer.
++2.  Compute clip space position:
++    $$ \text{clip} = P \cdot V \cdot [\mu_i; 1] $$
++    $$ \text{ndc} = \text{clip}.xyz / \text{clip}.w $$
++3.  Reconstruct world position and scale from textures using `gl_InstanceID` [S5, S6, unofficial]:
++    *   Fetch `center` and `scale` from `splatPositionScale` at UV $(i \% \text{texWidth}, \lfloor i / \text{texWidth} \rfloor)$ [S5, S6, unofficial].
++4.  Compute 2D covariance eigen-decomposition (as in Step 1) to get axes $b_1, b_2$ [S1, unofficial].
++5.  Compute vertex offset in NDC:
++    $$ \text{deltaPixel} = \text{quadCorner}.x \cdot b_1 + \text{quadCorner}.y \cdot b_2 $$
++    $$ \text{deltaNdc} = \text{deltaPixel} / (W, H) \cdot 0.5 $$
++6.  Set final position:
++    $$ \text{gl\_Position} = [\text{ndc}.xy + \text{deltaNdc}, \text{ndc}.z, 1.0] $$
++7.  Pass varyings: `splatCoord` (quadCorner), `splatColor` (from SH eval or texture), `splatOpacity` (sigmoid of fetched opacity) [S1, S5, unofficial].
++
++**Fragment Shader:**
++1.  Compute Gaussian falloff at fragment position $(p_x, p_y)$ (relative to quad center):
++    $$ G(p_x, p_y) = \exp(-4.5(p_x^2 + p_y^2)) $$
++    *   This corresponds to $3\sigma$ extent at quad corners ($p_x, p_y = \pm 1$) [S1, unofficial].
++2.  Discard if power $< -9.0$ ($e^{-9} \approx 0$) [S1, unofficial].
++3.  Compute final alpha:
++    $$ \alpha = \min(0.99, \sigma_i \cdot G(p_x, p_y)) $$
++4.  Discard if $\alpha < 0.001$ [S1, unofficial].
++5.  Output: `FragColor = vec4(color_i * \alpha, \alpha)` (Premultiplied Alpha) [S1, S5, unofficial].
++
++**Pseudocode (Python-like):**
++
++```python
++def render_cpu_sorted_instanced(gs, camera, width, height):
++    """
++    gs: List of Gaussian objects with .mean, .scale, .rot, .opacity, .sh_coeffs
++    camera: Object with .view_matrix, .proj_matrix, .width, .height
++    """
++    view = camera.view_matrix
++    proj = camera.proj_matrix
++    W, H = camera.width, camera.height
++    
++    # 1. Preprocessing & Culling
++    visible_splats = []
++    for i, g in enumerate(gs):
++        # Transform to camera space
++        pos_cam = view @ np.array([*g.mean, 1.0])
++        z_cam = pos_cam[2]
++        
++        # Project to image
++        pos_clip = proj @ pos_cam
++        pos_ndc = pos_clip[:3] / pos_clip[3]
++        u_mean, v_mean = pos_ndc[:2] * [W/2, H/2] + [W/2, H/2]
++        
++        # Frustum Culling
++        if not (0 <= u_mean < W and 0 <= v_mean < H):
++            continue
++        if z_cam > 0: # Behind camera in OpenGL
++            continue
++            
++        # 2D Covariance & Bounding Box
++        # Simplified: Assume isotropic or precomputed 2D cov
++        # Compute eigenvalues lambda1, lambda2
++        # ... (Eigen decomposition logic from S1) ...
++        
++        # 3-sigma radius
++        radius = 3.0 * np.sqrt(max(lambda1, lambda2))
++        
++        # Bounding Box
++        u_min, u_max = int(u_mean - radius), int(u_mean + radius)
++        v_min, v_max = int(v_mean - radius), int(v_mean + radius)
++        
++        # Check bounds
++        if u_max < 0 or u_min >= W or v_max < 0 or v_min >= H:
++            continue
++            
++        # Opacity Culling
++        if g.opacity < 0.05:
++            continue
++            
++        visible_splats.append({
++            'index': i,
++            'z_cam': z_cam,
++            'u_mean': u_mean,
++            'v_mean': v_mean,
++            'data': g
++        })
++
++    # 2. CPU Sorting (Far-to-Near)
++    # OpenGL camera looks down -Z, so smaller Z is further
++    visible_splats.sort(key=lambda x: x['z_cam'])
++
++    # 3. Upload Data
++    # Create textures for position/scale and color/opacity
++    # Upload sorted data to textures
++    # Create instance buffer with sorted indices
++    
++    # 4. Render Loop (Conceptual)
++    glDisable(GL_DEPTH_TEST)
++    glEnable(GL_BLEND)
++    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
++    
++    # Bind textures and shader
++    # For each batch (if N > 65535):
++    #   glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, batch_size)
++    
++    return composite_result
+ ```
+ 
+-**Fragment Shader:**
+-Computes the Gaussian falloff and outputs premultiplied color/alpha [S1, S5, unofficial].
+-
+-```glsl
+-in vec2 splatCoord;
+-in vec3 splatColor;
+-in float splatOpacity;
+-out vec4 FragColor;
+-
+-void main() {
+-    // Gaussian value: G(px, py) = exp(-4.5(px^2 + py^2))
+-    float power = -4.5 * dot(splatCoord, splatCoord);
+-
+-    // Discard corners/near-transparent fragments
+-    if (power < -9.0) discard;
+-
+-    float alpha = min(0.99, splatOpacity * exp(power));
+-    if (alpha < 0.001) discard;
+-
+-    FragColor = vec4(splatColor, alpha);
+-}
+-```
+-
+-**Edge Cases and Pitfalls:**
+-*   **Precision:** Fragments with power < -9.0 ($e^{-9} \approx 0$) are discarded to avoid precision issues [S1, unofficial]. Alpha < 0.001 is also discarded [S1, unofficial].
+-*   **Instance Limit:** Hardware instancing often limits instances per draw call to 65,535 (16-bit index) [S5, S6, unofficial].
+-*   **Sorting Trigger:** Minor camera movements cause redundant sorting [S3, S5, unofficial].
+-*   **Texture Sampling:** Data textures must use NEAREST filtering and CLAMP_TO_EDGE wrapping [S6, unofficial].
+-*   **WBOIT Compatibility:** If Order-Independent Transparency (WBOIT) is used instead of sorting, the sort step is skipped, and specific shader constants (e.g., `wboit_weight_scale`) are applied [S2, unofficial].
+-
+ ## Subtopics
+ 
+ ### [Tiled 2D Gaussian Splatting Rasterization](2061-tiled-2d-gaussian-splatting-rasterization.md)
+-GPU-optimized, tile-based parallel rasterization. Choose for real-time training/inference on modern GPUs.
++GPU-optimized, differentiable rendering using tile-based parallel alpha blending. Choose when real-time training/inference on GPU is required.
+ 
+ ### [Gaussian Splat Rendering (Screen-Space Quad)](2075-gaussian-splat-rendering-screen-space-quad.md)
+-Display-only, CPU-sorted, screen-space quads. Choose for client-side visualization without GPU compute shaders.
++Display-only technique using screen-space quads and CPU sorting. Choose for client-side visualization without GPU compute shaders.
+ 
+ ### [Depth-First Splat Sorting](2850-depth-first-splat-sorting.md)
+-Preprocessing step sorting visible splats before tile expansion. Choose to reduce sorting overhead.
++Preprocessing step sorting visible splats before fragment expansion. Choose to reduce sorting overhead by sorting fewer items.
+ 
+ ### [Splatapult Gaussian Splat Renderer](6749-splatapult-gaussian-splat-renderer.md)
+-VR-capable renderer with configurable CPU/GPU sorting. Choose for XR environments.
++VR-capable renderer with optional SH and configurable sorting backends. Choose for XR environments.
+ 
+ ### [SortFree Weighting](8006-sortfree-weighting.md)
+-Order-Independent Transparency approximation. Choose to eliminate sorting bottleneck, trading physical accuracy for speed.
++Order-Independent Transparency approximation eliminating sorting. Choose for temporal stability and speed, trading physical accuracy.
+ 
+ ### [Unity Mobile Implementation](9536-unity-mobile-implementation.md)
+-Unity-optimized mobile rendering. Choose for mobile Unity projects.
++Unity-optimized mobile rendering with warped mesh rigging. Choose for mobile avatar rendering in Unity.
+ 
+ ### [CPU-based Gaussian Splatting Thumbnailer](14038-cpu-based-gaussian-splatting-thumbnailer.md)
+-Pure CPU, JIT-accelerated thumbnail generation. Choose for fast previews.
++Pure CPU JIT-compiled thumbnailer. Choose for fast preview generation without graphics hardware.
+ 
+ ### [Support Guard](17686-support-guard.md)
+-Fault-mitigation via parameter clamping. Choose for reliability-critical hardware (space/robotics).
++Fault-mitigation technique clamping parameters. Choose for reliability in spaceborne/robotic hardware.
+ 
+ ### [SimpleRenderer](19069-simplerenderer.md)
+-CPU-based painter's algorithm renderer. Choose for debugging or no-GPU environments.
++CPU-based painter's algorithm renderer. Choose for debugging or environments lacking GPU support.
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Sorting is $O(N \log N)$, where $N$ is the number of splats [S5, unofficial]. Rendering is $O(N)$ for instanced draw calls [S5, unofficial]. Sorting dominates for large $N$ [S5, unofficial].
+-*   **Memory Complexity:** $O(N)$ for storing splat data and sorted indices [S5, unofficial]. VRAM usage is ~28 bytes/splat for SH0 in RGBA16F textures (e.g., ~14 MB for 500k splats) [S5, unofficial].
+-*   **Performance:** CPU radix sort of ~500k depth keys takes a few milliseconds on a worker thread [S5, unofficial]. Mobile performance can reach up to 127 FPS on modern GPUs with optimizations like SH distillation and OIT [S5, unofficial].
+-*   **Strengths:** Simple implementation, works on hardware without compute shaders (e.g., older Android, Web), easy to debug [S5, S6, unofficial].
+-*   **Limitations:** Less efficient than GPU-based tile rasterization due to CPU sorting overhead and lack of early ray termination [S1, S5, unofficial]. Limited by 16-bit index buffer for instance counts [S5, unofficial].
+-*   **When to Use:** Client-side visualization, ROS/RViz, Web viewers, mobile apps where GPU compute is unavailable or restricted [S2, S3, S5, S6, unofficial].
+-*   **When Not to Use:** Not given in the sources.
++**Time Complexity:**
++*   Sorting: $O(N \log N)$ on CPU. Radix sort takes a few milliseconds for ~500k splats [S5, unofficial].
++*   Rendering: $O(N)$ for draw calls, but fragment shader work is proportional to covered pixels.
++*   Re-sorting is gated on camera movement ($>1\%$ bounding radius) to avoid per-frame cost [S5, S3, unofficial].
++
++**Memory Complexity:**
++*   VRAM: ~28 bytes/splat for SH0 in RGBA16F textures. 500k splats use ~14 MB VRAM [S5, unofficial].
++*   CPU: Sorting buffer $O(N)$.
++
++**Performance:**
++*   Mobile-GS reports up to 127 FPS on modern mobile GPUs with SH0 and OIT [S5, unofficial].
++*   QA Validation: 9 poses rendered, luminance variance ∈ [130.0, 2818.7], zero blank poses [S5, unofficial].
++*   Blending Validation (8k splats): Mean-abs-diff min 0.23, median 4.15, max 5.58 over 77 pairs [S5, unofficial].
++
++**Strengths:**
++*   Simple implementation, no GPU compute shaders required [S5, S1, unofficial].
++*   Works on Web (WebGL2), Android, iOS, Desktop [S5, S3, unofficial].
++*   Low VRAM footprint for SH0 [S5, unofficial].
++
++**Limitations:**
++*   Less efficient than tile-based GPU rasterization due to CPU sorting and overdraw [S1, S5, unofficial].
++*   Limited to SH0 or SH1 on mid-range mobile due to VRAM [S5, unofficial].
++*   Instanced draw calls limited to 65535 instances per batch (16-bit indices) [S5, S6, unofficial].
++*   Visual popping if camera motion is not detected for re-sorting [S6, unofficial].
+ 
+ ## Background
+-Originated from the paper "3D Gaussian Splatting for Real-Time Radiance Field Rendering" by Kerbl et al. (2023) [S1, unofficial]. This method was developed as a display-only renderer to visualize trained 3DGS scenes on standard graphics hardware without the complex CUDA-based rasterizer used in the original training pipeline [S1, S5, unofficial]. It has been implemented in various contexts, including Android (Filament), iOS (RealityKit), Web (Filament.js), and ROS (RViz) [S2, S5, S6, unofficial].
++Originating from the paper "3D Gaussian Splatting for Real-Time Radiance Field Rendering" by Kerbl et al. (2023) [S1, unofficial], this method adapts the core Gaussian representation for display-only rendering on general-purpose graphics APIs (OpenGL/Vulkan) without the custom CUDA rasterizer. It was popularized by tutorials like "3D Gaussian Splatting in a Weekend" [S1, unofficial] and implemented in various open-source viewers (RViz, Filament, Three.js) [S2, S3, S5, S6, unofficial]. It is used in Android SplatNode, web SplatNode, and ROS RViz plugins [S2, S5, S6, unofficial].
+ 
+ ## Sources

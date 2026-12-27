@@ -1,0 +1,201 @@
+--- v034.md
++++ v035.md
+@@ -4,111 +4,124 @@
+ 
+ ## Overview
+-This method accelerates neural volume rendering by selectively skipping the expensive fine-pass evaluation of the NeRF MLP for rays determined to be empty or background, based on intermediate activation values from the coarse pass [S1]. It differs from standard coarse-to-fine rendering by introducing a data-dependent mask derived from network internals rather than fixed sampling strategies, trading a negligible quality drop for significant inference speedups in scenes with transparent backgrounds [S1].
++This method accelerates neural volume rendering by skipping the expensive fine-pass evaluation of the NeRF MLP for rays determined to be empty or background, based on intermediate activation values from the coarse pass [S1]. It differs from standard coarse-to-fine rendering [Continuous Coarse-To-Fine Optimization](13025-continuous-coarse-to-fine-optimization.md) by introducing a conditional mask derived from activation statistics, rather than uniformly refining all rays. It is distinct from density approximation methods [S1] by using a global threshold on scalarized activations rather than a learned mapping from activation features to density estimates.
+ 
+ ## How it works
+-The method builds on the differentiable optimization loop [Optimization Loops and Training Procedures](5622-optimization-loops-and-training-procedures.md) [G]. It utilizes a two-MLP architecture ($\Theta_{\text{coarse}}$ and $\Theta_{\text{fine}}$) and modifies the forward pass to conditionally evaluate $\Theta_{\text{fine}}$ [S1].
++**Inputs:**
++- Ray $r$ for each pixel $(x, y)$.
++- Coarse MLP $\Theta_{\text{coarse}}$ and Fine MLP $\Theta_{\text{fine}}$.
++- Number of coarse samples $N_c$ and fine samples $N_f$.
++- Layer index $\ell$ for activation analysis.
+ 
+-### Inputs and Outputs
+-*   **Inputs:** Camera parameters (origin $\mathbf{o}$, direction $\mathbf{d}$), scene parameters $\theta$ (weights for $\Theta_{\text{coarse}}$ and $\Theta_{\text{fine}}$), and sampling configuration (number of coarse samples $N_c$, fine samples $N_f$) [S1].
+-*   **Outputs:** Final pixel color $\mathbf{C}$ and optionally depth/accumulated density [S1].
++**Outputs:**
++- Final radiance $\hat{C}$ for each pixel.
+ 
+-### Data Structures
+-*   **Activation Tensor $A^{(\ell)}$:** A tensor of shape $N_s \times N_h$ representing the layer $\ell$ activations after the ReLU function has been applied [S1].
+-    *   $N_s$: Number of samples along the ray.
+-    *   $N_h$: Number of hidden units in layer $\ell$.
+-*   **Activation Image $V_\ell$:** A 2D image (or 1D array per ray) where each element corresponds to a scalar activation value $v_\ell$ for a specific ray/pixel [S1].
++**Data Structures:**
++- Activation tensor $A^{(\ell)} \in \mathbb{R}^{N_s \times N_h}$, where $N_s$ is the number of samples along the ray and $N_h$ is the number of hidden units in layer $\ell$.
++- Activation image $V_\ell$, a 2D array where each element corresponds to the scalar activation $v_\ell$ of a pixel.
+ 
+-### Parameters
+-*   **$\ell$ (Layer Index):** The layer from which activations are extracted. Typical values are 1, 2, or 3. Earlier layers provide larger speedups but may be less accurate [S1].
+-*   **$\tau$ (Threshold):** The threshold for skipping the fine pass. Defined as the mean activation $\mu(V_\ell)$ of the activation image $V_\ell$ across all rays/pixels in the current batch or view [S1].
++**Steps:**
+ 
+-### Steps
+-1.  **Ray Generation:** For each pixel $(x, y)$, generate a ray $\mathbf{r}$ with origin $\mathbf{o}$ and direction $\mathbf{d}$ [S1].
+-2.  **Positional Encoding:** Apply positional encoding $\gamma(\cdot)$ to the 3D coordinates of the samples along $\mathbf{r}$ [S1].
+-3.  **Coarse Pass:** Pass the encoded samples through the coarse MLP $\Theta_{\text{coarse}}$ [S1].
+-    *   Obtain predicted densities $\sigma$ and intermediate activations $A^{(\ell)}$ at layer $\ell$ [S1].
+-    *   Compute the coarse radiance $\hat{\mathbf{C}}_c$ using standard volume rendering integration [S1].
+-4.  **Scalar Activation Calculation:** For the current ray, compute the scalar activation $v_\ell$ by summing all elements of $A^{(\ell)}$ and normalizing by the number of samples $N_s$ [S1]:
++1.  **Coarse Pass:** For each pixel $(x, y)$, generate ray $r$ and apply positional encoding $\gamma(\cdot)$. Pass $N_c$ samples along $r$ through $\Theta_{\text{coarse}}$ to obtain predicted densities $\sigma$ and intermediate activations $A^{(\ell)}$ at layer $\ell$. Compute the coarse radiance $\hat{C}_c$ using standard volume rendering integration [S1].
++
++2.  **Scalar Activation Calculation:** For each ray $r$, compute the scalar activation $v_\ell$ by summing all elements of the activation tensor $A^{(\ell)}$ and dividing by the total number of elements ($N_s \times N_h$) [S1]:
+     $$
+     v_\ell = \frac{1}{N_s} \sum_{i=1}^{N_s} \sum_{j=1}^{N_h} A^{(\ell)}_{i,j}
+     $$
+-5.  **Threshold Computation:** Calculate the global threshold $\tau$ as the mean of the scalar activations $v_\ell$ across all rays/pixels in the current view/batch [S1]:
++    Note: $A^{(\ell)}$ is recorded after the ReLU activation function has been applied [S1].
++
++3.  **Threshold Calculation:** Calculate the threshold $\tau$ as the mean activation $\mu(V_\ell)$ of the activation image $V_\ell$ across all rays/pixels [S1]:
+     $$
+-    \tau = \mu(V_\ell) = \frac{1}{N_{\text{rays}}} \sum_{r} v_\ell^{(r)}
++    \tau = \mu(V_\ell) = \frac{1}{N_{\text{pixels}}} \sum_{\text{pixels}} v_\ell
+     $$
+-6.  **Masking:** Identify the set of rays $P$ where the scalar activation is below the threshold [S1]:
++
++4.  **Mask Generation:** Identify the set of rays $P$ where $v_\ell < \tau$. These rays are treated as having no significant scene content (e.g., transparent background) [S1]:
+     $$
+-    P = \{ \mathbf{r} \mid v_\ell < \tau \}
++    P = \{ r : v_\ell < \tau \}
+     $$
+-    These rays are treated as having no significant scene content (e.g., transparent background) [S1].
+-7.  **Conditional Fine Pass:**
+-    *   If $\mathbf{r} \in P$: Evaluate the fine MLP $\Theta_{\text{fine}}$ using the same samples to compute the final radiance $\mathbf{C}$ [S1].
+-    *   If $\mathbf{r} \notin P$: Use the coarse radiance $\hat{\mathbf{C}}_c$ as the final output $\mathbf{C}$ [S1].
+ 
+-### Pseudocode
++5.  **Conditional Fine Pass:** For each ray $r$:
++    - If $r \in P$, evaluate $\Theta_{\text{fine}}$ with $N_f$ samples to compute the final radiance $\hat{C}_f$.
++    - If $r \notin P$, use the coarse radiance $\hat{C}_c$ as the final output $\hat{C}$ [S1].
++
++**Pseudocode:**
+ 
+ ```python
+-def activation_informed_rendering(ray_origins, ray_directions, theta_coarse, theta_fine, layer_index, N_samples):
++def activation_informed_rendering(rays, theta_coarse, theta_fine, N_c, N_f, layer_index):
+     """
+     Renders a batch of rays using activation-informed coarse-to-fine strategy.
+     
+     Args:
+-        ray_origins: Array of shape (H, W, 3)
+-        ray_directions: Array of shape (H, W, 3)
+-        theta_coarse: Parameters for the coarse MLP
+-        theta_fine: Parameters for the fine MLP
+-        layer_index: Integer, the layer index for activation analysis (e.g., 1, 2, 3)
+-        N_samples: Integer, number of samples per ray
++        rays: List of Ray objects, each containing origin and direction.
++        theta_coarse: Coarse MLP model.
++        theta_fine: Fine MLP model.
++        N_c: Number of coarse samples.
++        N_f: Number of fine samples.
++        layer_index: Index of the MLP layer to analyze activations from.
+         
+     Returns:
+-        final_radiance: Array of shape (H, W, 3)
++        final_radiance: Array of final radiance values for each ray.
+     """
+-    # Standard operations assumed: positional_encoding, coarse_mlp_forward, fine_mlp_forward, volume_render
+-    # 1. Compute sample positions along rays and apply positional encoding
+-    positions = compute_sample_positions(ray_origins, ray_directions, N_samples)
+-    encoded_positions = positional_encoding(positions)
++    N_rays = len(rays)
++    coarse_radiance = np.zeros(N_rays)
++    scalar_activations = np.zeros(N_rays)
+     
+-    # 2. Coarse pass: obtain densities, features, and layer activations A^(l)
+-    coarse_outputs = coarse_mlp_forward(encoded_positions, theta_coarse)
+-    densities = coarse_outputs.density
+-    features = coarse_outputs.features
+-    activations_layer = coarse_outputs.activations[layer_index]  # Shape: (N_rays, N_samples, N_hidden)
++    # Step 1 & 2: Coarse pass and scalar activation calculation
++    for i, ray in enumerate(rays):
++        # Generate samples along the ray
++        samples = generate_samples(ray, N_c)
++        
++        # Pass through coarse MLP
++        # Assume theta_coarse returns (sigma, activations) where activations
++        # is a tensor of shape (N_c, N_h) for the specified layer_index
++        sigma, activations = theta_coarse(samples, layer_index)
++        
++        # Compute coarse radiance using volume rendering integration
++        # [G] Standard volume rendering: C = sum(T_i * (1 - exp(-sigma_i * delta_i)) * color_i)
++        coarse_radiance[i] = volume_render_integrate(samples, sigma, theta_coarse)
++        
++        # Compute scalar activation v_l
++        # A^(l) is activations, N_s is N_c, N_h is activations.shape[1]
++        N_h = activations.shape[1]
++        v_l = np.sum(activations) / (N_c * N_h)
++        scalar_activations[i] = v_l
++        
++    # Step 3: Threshold calculation
++    # tau is the mean of the activation image V_l across all rays
++    tau = np.mean(scalar_activations)
+     
+-    # 3. Compute scalar activation v_l for each ray
+-    v_l = (1.0 / N_samples) * activations_layer.sum(dim=(1, 2))
++    # Step 4 & 5: Mask generation and conditional fine pass
++    final_radiance = np.zeros(N_rays)
+     
+-    # 4. Compute threshold tau as the mean activation across all rays
+-    tau = v_l.mean()
+-    
+-    # 5. Determine mask: rays in P (v_l < tau) require the fine pass
+-    mask_fine_pass = v_l < tau
+-    
+-    # 6. Render coarse radiance for all rays
+-    coarse_radiance = volume_render(ray_origins, ray_directions, densities, features, theta_coarse)
+-    
+-    # 7. Render fine radiance only for rays in P
+-    final_radiance = coarse_radiance.clone()
+-    if mask_fine_pass.any():
+-        fine_outputs = fine_mlp_forward(encoded_positions[mask_fine_pass], theta_fine)
+-        fine_radiance = volume_render(ray_origins[mask_fine_pass], ray_directions[mask_fine_pass],
+-                                      fine_outputs.density, fine_outputs.features, theta_fine)
+-        final_radiance[mask_fine_pass] = fine_radiance
+-        
++    for i, ray in enumerate(rays):
++        if scalar_activations[i] < tau:
++            # Ray is in set P (empty/background), evaluate fine pass
++            samples = generate_samples(ray, N_f)
++            # [G] Assuming theta_fine returns color directly or we integrate sigma/color
++            final_radiance[i] = volume_render_integrate(samples, None, theta_fine)
++        else:
++            # Ray is not in set P, use coarse radiance
++            final_radiance[i] = coarse_radiance[i]
++            
+     return final_radiance
+ ```
+ 
+-### Edge Cases and Pitfalls
+-*   **Real-world Scenes:** The method relies on transparent backgrounds found in synthetic scenes (e.g., Blender dataset) [S1]. It fails on real-world scenes with detailed backgrounds because the activation threshold $\tau$ may incorrectly classify background pixels as foreground, or vice versa, leading to quality degradation [S1].
+-*   **Density Approximation:** For real-world scenes, a more complex density approximation using activation features $f_\ell$ is required, which is beyond the scope of the basic early-exit method [S1].
+-*   **Activation Function:** The method uses activations *after* the ReLU function [S1]. Applying ReLU causes information loss but results in more consistent histograms for feature analysis [S1].
++**Parameters:**
++- $\tau$: Threshold for skipping fine pass. Value: $\mu(V_\ell)$, the mean of the activation image $V_\ell$ [S1].
++- $\ell$: Layer index for activation analysis. Typical value: 1, 2, or 3. Applying to earlier layers accelerates inference more substantially [S1].
++
++**Edge Cases and Pitfalls:**
++- The method relies on transparent backgrounds found in synthetic scenes (e.g., Blender dataset) [S1]. It fails on real-world scenes with detailed backgrounds, necessitating the density approximation method described in Section 4.3 of the source [S1].
++- Using ReLU activations is recommended over pre-activation values for more consistent histograms, despite information loss [S1].
+ 
+ ## Operating characteristics
+-*   **Speedup:** On the Blender 'lego' scene (800x800), using layer 1 achieved a 34.69% speedup with 40% of rays processed by the fine pass [S1]. Using layer 3 achieved a 55% speedup with 47% of rays processed by the fine pass [S1].
+-*   **Quality:** The quality drop is negligible. For the 'lego' scene with layer 3, PSNR was 31.21 (vs 32.20 for full NeRF), SSIM 0.95 (vs 0.96), and LPIPS 0.02 (vs 0.02) [S1].
+-*   **Scaling:** Speedup increases with the proportion of background pixels in the scene [S1].
+-*   **Limitations:** Not suitable for real-world captures with complex backgrounds without modification (e.g., density approximation) [S1].
++- **Time Complexity:** Reduces inference time by skipping the fine pass for a subset of rays. The speedup depends on the percentage of rays classified as empty/background.
++- **Measured Performance:** On the Blender 'lego' scene (800x800):
++    - Layer 1: 34.69% speedup, 40% of rays processed by fine pass, PSNR 29.66, SSIM 0.93, LPIPS 0.04 [S1].
++    - Layer 3: 55% speedup, 47% of rays processed by fine pass, PSNR 31.21, SSIM 0.95, LPIPS 0.02 [S1].
++- **Strengths:** Significant performance improvement with negligible image quality loss for synthetic scenes with transparent backgrounds [S1].
++- **Limitations:** Not applicable to real-world scenes with complex backgrounds without modification (e.g., density approximation) [S1].
+ 
+ ## Background
+-The method was introduced in "Analyzing the Internals of Neural Radiance Fields" [S1]. It leverages the observation that intermediate activations in NeRF MLPs contain structural information about scene density, allowing for efficient culling of empty rays [S1].
++This method was introduced in "Analyzing the Internals of Neural Radiance Fields" [S1]. It leverages the observation that intermediate activations in NeRF MLPs contain structural information about scene density, allowing for efficient culling of background rays.
+ 
+ ## Sources

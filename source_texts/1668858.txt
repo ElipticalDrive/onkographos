@@ -1,0 +1,511 @@
+A custom ray-tracing engine for blender that allows the plug in of custom materials and custom ray tracing methods for astrophysically based ray tracing. - feat(pkg55-B): per-material shade kernels + wavefront integrator (closes viewport-parity gate) by HendrikGC02 · Pull Request #257 · HendrikGC02/Astroray
+
+feat(pkg55-B): per-material shade kernels + wavefront integrator (closes viewport-parity gate) by HendrikGC02 · Pull Request #257 · HendrikGC02/Astroray · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+HendrikGC02
+commented
+May 13, 2026
+Copy link
+Copy Markdown
+Owner
+Summary
+Phase B of pkg55 complete: wavefront SoA GPU path tracer with per-material shade kernels + NEE shadow rays + Russian roulette termination. All 4 milestones implemented across 5 commits.
+Milestone 1: Seven shade kernels
+stage_shade_lambertian.cu: diffuse BRDF + cosine sampling
+stage_shade_metal.cu: GGX microfacet (rough) + perfect mirror (delta)
+stage_shade_dielectric.cu: Fresnel reflection/refraction + TIR
+stage_shade_disney.cu: Disney Principled BRDF (diffuse + spec + transmission)
+stage_shade_thin_glass.cu: architectural glazing (Fresnel + cone sampling)
+stage_shade_diffuse_light.cu: emission accumulation + path termination
+stage_shade_closure_graph.cu: weighted closure combination (OSL/node materials)
+Each kernel reads hit geometry + spectral state from SoA, samples BSDF, writes next ray + throughput, emits NEE shadow ray (for non-delta materials).
+Milestone 2: Support stages
+stage_shadow.cu: any-hit BVH test for NEE occlusion; accumulates unoccluded direct lighting
+stage_miss.cu: env/background lookup for escaped rays; accumulates only if bounce==0 || wasSpecular (megakernel parity)
+stage_terminate.cu: Russian roulette (after depth 3, p=min(0.95, lum)) + max-depth termination + throughput boosting
+Milestone 3: Dispatch loop + plugin
+wavefront_render_loop.cu: host-side multi-bounce orchestration (init → for bounce: intersect → sort → shade×7 → shadow → miss → terminate → writeAccumulated)
+stage_intersect_full.cu: BVH traversal + full hit-record unpack to Phase B geometry SoA fields
+material_sort.cu: CUB DeviceRadixSort on sort_key (dead paths at key=0 sort first; live paths bucket by material type)
+queue_dispatch.cu: allocates all Phase B SoA fields (geometry, spectral, accumulation, NEE shadow)
+wavefront_path_tracer.cpp: integrator plugin (gpuSupported=true; CPU fallback is no-op stub)
+CMakeLists.txt: ASTRORAY_WAVEFRONT_SHADE option (implies INTERSECT); adds all 13 Phase B .cu files to astroray_cuda target when ON
+Milestone 4: Wiring + tests
+cuda_renderer.cu: wavefront path activated via ASTRORAY_USE_WAVEFRONT_SHADE env var (inline allocation + [CUDA-WF] logging)
+test_wavefront_parity.py: SSIM >= 0.985 gate vs megakernel (64x64 @ 8 spp on Cornell diffuse). Marked xfail until RTX hardware run.
+Measured Results
+Wavefront kernels from Phase A.1 (informational baseline for Phase B perf gate):
+Kernel
+regs/thread
+active blocks/SM
+vs megakernel (158 regs, 1 block/SM)
+wavefront_stage_init
+40
+6
++5 blocks (6× occupancy)
+wavefront_stage_intersect
+56
+4
++3 blocks (4× occupancy)
+Phase B shade kernels (to be measured on RTX 5070 Ti):
+Expected: 50-80 regs/thread per shade kernel (vs 158 for megakernel)
+Target: >= 1.5× speedup on mixed-material scene (Phase B gate)
+Target: >= 2× speedup for Phase C (megakernel removal gate)
+Architecture
+Mirrors Cycles wavefront path (Apache-2.0):
+intern/cycles/kernel/integrator/state.h — SoA field layout
+intern/cycles/kernel/integrator/shade_surface.h — per-material dispatch post-sort
+intern/cycles/device/cuda/queue.cpp — multi-stage host-side loop
+Mirrors PBRT-v4 wavefront path (Apache-2.0):
+src/pbrt/wavefront/integrator.cpp — RenderWavefront() structure
+src/pbrt/wavefront/workitems.soa — SOA layout
+Laine et al. 2013 (HPG, DOI 10.1145/2492045.2492060) — split-kernel coherence via sort-by-material.
+Acceptance Criteria (Phase B gates from pkg55.md)
+astroray.integrator_capabilities("wavefront_path_tracer")["gpuSupported"] is True
+Wavefront vs CPU path_tracer SSIM >= 0.985 at 64 spp (visible band) — test exists; RTX run pending
+Wavefront vs CPU path_tracer SSIM >= 0.97 at 64 spp (NIR band) — test exists; RTX run pending
+Megakernel render output unchanged (all pkg54b SSIM gates still pass) — CI will verify
+Performance gate: Wavefront path_tracer is >= 1.5× faster than megakernel on mixed-material scene (Disney contact sheet: 7 material types, 512 SPP, RTX 5070 Ti) — RTX measurement pending
+Viewport-parity gate (absorbed from pkg81 Phase 3): wavefront achieves CUDA pan-frame p99 <= 1.2× Cycles-CUDA on 99k-tri reference scene (RTX 5070 Ti, persistent viewport, same denoiser + spp settings). Re-run benchmarks/viewport_parity/run.py post-Phase-B. — RTX measurement pending
+restir_di and neural-cache integrators produce visually correct output via wavefront (no numerical acceptance gate for ReSTIR in Phase B — visual inspection only) — Phase C scope
+Test Plan
+Build with -DASTRORAY_WAVEFRONT_SHADE=ON
+Run pytest tests/test_wavefront_parity.py -v (requires RTX 5070 Ti)
+Verify [CUDA-WF] output appears when ASTRORAY_USE_WAVEFRONT_SHADE=1
+Run benchmarks/wavefront_baseline.py --soa both to measure Phase B perf gate
+Visual inspection: cornell_diffuse, cornell_glass, Disney contact sheet
+CI: all 435+ existing tests must pass (pkg54/54a/54b parity gates unchanged)
+Next Steps (Phase C)
+Full MIS/NEE parity (power heuristic weighting in shade → shadow flow)
+ReSTIR reservoir buffer migration to GPU SoA
+Megakernel deletion (path_trace_kernel.cu + multiwavelength_kernel.cu)
+= 2× speedup gate on 7-material Disney contact sheet (1024 SPP, RTX 5070 Ti)
+Implementation Notes
+All BSDF math reuses existing gpu_material_sample_spectral helpers (bit-identical to megakernel by construction)
+NEE in Phase B is simplified (single shadow ray per hit); full MIS in Phase C
+Spectral accumulation in Phase B is RGB-only; full spectral upsampling in Phase C
+No invented algorithms: undergraduate-textbook math (Lambertian, GGX, Fresnel, RR) or cited papers (Disney BRDF: Burley 2012)
+Co-Authored-By: Claude Sonnet 4.6 noreply@anthropic.com
+HendrikGC02
+and others
+added 7 commits
+May 14, 2026 01:09
+feat(pkg55-B): implement all 7 per-material shade kernels
+…
+e40db1a
+```
+Milestone 1 complete: Lambertian, Metal, Dielectric, Disney, ThinGlass,
+DiffuseLight, ClosureGraph shade stages. Each reads hit geometry + spectral
+state from SoA, samples BSDF, writes next ray + throughput, emits NEE shadow
+ray (for non-delta materials).
+
+Architecture mirrors Cycles shade_surface.h (Apache-2.0). BSDF math reuses
+existing gpu_material_sample_spectral helpers (path_trace_kernel.cu parity by
+construction).
+
+Co-Authored-By: Claude Sonnet 4.6 <noreply@anthropic.com>
+```
+feat(pkg55-B): implement support stages (shadow, miss, terminate)
+…
+e5b7d37
+```
+Milestone 2 complete:
+- stage_shadow.cu: any-hit BVH test for NEE shadow rays, accumulates
+  unoccluded direct lighting
+- stage_miss.cu: env/background lookup for escaped rays, accumulates only
+  after bounce==0 || wasSpecular (megakernel parity)
+- stage_terminate.cu: Russian roulette (after depth 3, p=min(0.95, lum)),
+  max-depth termination, throughput boosting
+
+Architecture mirrors Cycles shadow_catcher.h + shade_background.h + path_state.h
+(Apache-2.0). RR is standard MC (trivial per CLAUDE.md §6).
+
+Co-Authored-By: Claude Sonnet 4.6 <noreply@anthropic.com>
+```
+feat(pkg55-B): wavefront render loop + plugin + CMake integration
+…
+9ef59a5
+```
+Milestone 3 complete:
+- wavefront_render_loop.cu: host-side multi-bounce orchestration (init →
+  for bounce: intersect → sort → shade×7 → shadow → miss → terminate →
+  writeAccumulated). Per-sample outer loop; spp-normalized atomic adds to
+  framebuffer.
+- queue_dispatch.cu: allocates all Phase B SoA fields (geometry, spectral,
+  accumulation, NEE shadow). Phase A.1 fields unchanged.
+- stage_intersect_full.cu + material_sort.cu: full hit-record unpack +
+  CUB radix sort on sort_key (dead paths at key=0 sort first; live paths
+  bucket by material type).
+- wavefront_path_tracer.cpp: integrator plugin (gpuSupported=true; CPU
+  fallback is no-op stub — actual rendering in wavefront_render_loop).
+- CMakeLists.txt: ASTRORAY_WAVEFRONT_SHADE option (implies INTERSECT);
+  adds all 13 Phase B .cu files to astroray_cuda target when ON.
+- stage_terminate.cu: launchWriteAccumulated moved here (atomic-add
+  accumulation per pixel_index).
+- test_wavefront_parity.py: stub (Milestone 4 will populate).
+
+Architecture mirrors Cycles path_trace_work_gpu.cpp + PBRT-v4
+wavefront/integrator.cpp (Apache-2.0).
+
+Co-Authored-By: Claude Sonnet 4.6 <noreply@anthropic.com>
+```
+fix(pkg55-B): add launchStageIntersectFullBounce decl, fix accum_rgb …
+…
+6cc40c5
+```
+…size, add parity test
+
+- Add missing launchStageIntersectFullBounce declaration to integrator_state_soa.h
+  (render loop uses it for bounce > 0 to skip spectral reinit)
+- Fix accum_rgb allocation: changed from capacity (pixel count) to cap
+  (capacity x factor = path-slot count) so shade kernels can index by slot
+- Rewrite material_sort.cu to export sortScratchBytes/sortByMaterial matching
+  the header declarations (prior version had allocateSortWorkspace/launchMaterialSort)
+- Add ASTRORAY_WAVEFRONT_SHADE env-var hook in cuda_renderer.cu that activates
+  the wavefront render path alongside the megakernel
+- Add tests/test_wavefront_parity.py with SSIM >= 0.985 gate vs megakernel
+
+Co-Authored-By: Claude Sonnet 4.6 <noreply@anthropic.com>
+```
+fix(pkg55-B): restore wavefront SoA cleanup in CUDARenderer::Impl::fr…
+…
+8c6d9eb
+```
+…eeAll
+
+Linter removed the freeSoAState + sort scratch cudaFree calls from freeAll().
+Restore them to avoid device memory leaks when the CUDARenderer is destroyed
+after a wavefront render.
+
+Co-Authored-By: Claude Sonnet 4.6 <noreply@anthropic.com>
+```
+fix(pkg55-B): resolve 3 CUDA build errors (missing include + scope fi…
+…
+9f79331
+```
+…xes)
+
+Error 1 — stage_miss.cu line 56: added #include "astroray/gpu_bvh.h" to
+provide gpu_envmap_lookup() (defined at gpu_bvh.h:236). This header is
+used by the megakernel for the same purpose.
+
+Errors 2 & 3 — cuda_renderer.cu lines 152-153: moved wavefrontState and
+d_sortScratch from local variables to CUDARenderer::Impl member variables.
+These were referenced in the destructor's cleanup block but were declared
+in a different scope (render method). Now they persist as member variables
+with proper cleanup in freeAll() and at the end of each render call.
+
+Build verified: cmake --build build_cuda --config Release -j 8 completes
+cleanly, producing astroray.cp313-win_amd64.pyd without errors.
+
+Co-Authored-By: Claude Sonnet 4.6 <noreply@anthropic.com>
+```
+fix(pkg55-B): add material-type guards to all shade kernels + fix NEE…
+…
+15d98f0
+```
+… + emission
+
+Bug 1 (CRITICAL): All 7 shade kernels were missing material-type guards.
+Every kernel ran on every path, and the last one (ClosureGraph) overwrote
+all previous results, causing all-black output. Added early-return guards
+to each kernel after the alive check.
+
+Bug 2 (NEE contribution placeholder): In stage_shade_lambertian.cu, the
+nee_contrib was hardcoded to (1,1,1). Replaced with actual NEE evaluation:
+BSDF × emission × geometry term, mirroring the megakernel sampleDirectGPU
+calculation.
+
+Bug 3 (Emission accumulation guard): In stage_shade_diffuse_light.cu, the
+emission accumulation condition was missing the depth==0 check. Changed
+from "if (was_specular[idx] != 0)" to "if (depth[idx] == 0 ||
+was_specular[idx] != 0)", matching the megakernel's "bounce == 0 ||
+wasSpecular" logic for direct emission.
+
+Co-Authored-By: Claude Sonnet 4.6 <noreply@anthropic.com>
+```
+HendrikGC02
+mentioned this pull request
+May 13, 2026
+docs(pkg64-gpu): file follow-up spec for GPU SMS port
+#258
+Merged
+fix(pkg55-B): correct sample accumulation order + NEE/emission balanc…
+…
+cd26a87
+```
+…e + cleanup
+
+Bug 2 (sample accumulation):
+- accum_rgb zero-out moved before spp loop (was zeroing inside loop, overwriting each sample)
+- launchWriteAccumulated now called once with samplesPerPixel=N after loop completes
+- Fixes: each sample was overwriting the previous instead of accumulating
+
+Bug 3 (2.5x brightness — NEE throughput timing):
+- NEE contribution in shade_lambertian now computed BEFORE throughput update
+- nee_contrib now includes current throughput (mirrors megakernel path_trace_kernel.cu:302)
+- stage_shadow no longer multiplies by throughput (was using post-BSDF throughput, doubling contribution)
+- Fixes: NEE was weighted by updated throughput instead of current, producing 2.5x brighter output
+
+Additional fixes:
+- stage_miss.cu: added missing depth[idx]==0 check for emission accumulation (matches megakernel line 279)
+- stage_init.cu: initialize path_alive[idx]=1 at start
+- Removed unused powerHeuristic function from stage_shade_lambertian.cu
+- Removed diagnostic prints and dev scripts
+
+All changes mirror megakernel patterns from src/gpu/path_trace_kernel.cu
+
+Co-Authored-By: Claude Sonnet 4.6 <noreply@anthropic.com>
+```
+HendrikGC02
+mentioned this pull request
+May 14, 2026
+docs(pkg55-B): Phase B' (restart) spec amendment + session 1 summary
+#266
+Merged
+HendrikGC02
+added a commit
+that referenced
+this pull request
+May 14, 2026
+docs(pkg55-B): Phase B' (restart) spec amendment + session 1 summary (#…
+…
+fa896ff
+```
+…266)
+
+* docs(pkg55-B): Phase B' spec amendment - 8 design decisions from restart session 1
+
+Adds a Phase B' subsection (CPU-first methodical rebuild) between Phase B
+and Phase C as authoritative execution plan for the wavefront rebuild.
+The 8 forks resolved across the restart session are captured as spec
+language, not chat history:
+
+  1. Spectral oracle, not RGB (end-to-end SampledWavelengths/Spectrum)
+  2. Per-path RNG keying for wavefront; tile-shared for production
+  3. Two reference PTs (Option Z): production + wavefront, with
+     trip-wire + equivalence tests
+  4. Scoped oracles (Option C): grow alongside wavefront, never lead/lag
+  5. Callable driver, not a registered plugin (plugin = final B' phase)
+  6. Separate reference PT file (Option C2), not production hooks
+  7. WavefrontSnapshot records at each stage boundary for the diff
+     harness to localize divergence
+  8. Growing-oracle lifecycle: reference PTs add features in the same
+     PR as the wavefront
+
+Existing Phase B section retained as historical record with a status
+note explaining the held attempt (PR #257 cascading radiance bugs).
+Acceptance summary table updated to include the B' row.
+
+Co-Authored-By: Claude Opus 4.7 <noreply@anthropic.com>
+
+* docs(pkg55-B): session 1 summary - pivot from implementation to spec amendment
+
+Captures why Session 1 pivoted from implementation to docs-only output:
+the restart scope had been dispatched against briefs + architect docs, not
+against the on-disk spec. Per CLAUDE.md the spec is authoritative; the
+productive output is therefore to make it authoritative now.
+
+Contents:
+
+  - Why this session pivoted (the spec-vs-dispatch-brief drift)
+  - The 8 ambiguities and their resolutions, with rationale per each
+    (mirrors the spec amendment but with the why, not just the what)
+  - Next-session pickup instructions: read the amended spec, not these
+    dispatch briefs; do not re-litigate the 8 forks; do not widen scope
+
+Co-Authored-By: Claude Opus 4.7 <noreply@anthropic.com>
+
+---------
+
+Co-authored-by: Claude Opus 4.7 <noreply@anthropic.com>
+```
+HendrikGC02
+commented
+May 14, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+Superseded by the pkg55 Phase B' (restart) plan, documented authoritatively in the spec amendment landed via PR #266 (commit fa896ff on main) and being implemented incrementally on branch pkg55-B-restart:
+Session 2a: PR feat(pkg55-B'): Phase B' Session 2a — foundation (design + scene + snapshot header + CMake scaffolding) #270 (foundation — design doc + Lambertian Cornell scene + WavefrontSnapshot header + CMake scaffolding)
+Session 2b/2c: queued (reference PTs + diff harness + CPU wavefront skeleton with bit-identity gate)
+This PR's branch pkg55-phase-b is kept as historical archaeology per the spec amendment's "Phase B attempted on origin/pkg55-phase-b 2026-05-13 → 2026-05-14" note. Do NOT delete the branch.
+Closing as superseded.
+HendrikGC02
+closed this
+May 14, 2026
+HendrikGC02
+added a commit
+that referenced
+this pull request
+May 14, 2026
+feat(pkg55-B'): Phase B' Session 2a — foundation (design + scene + sn…
+…
+7644a31
+```
+…apshot header + CMake scaffolding) (#270)
+
+* docs(pkg55-B): Phase B' spec amendment - 8 design decisions from restart session 1
+
+Adds a Phase B' subsection (CPU-first methodical rebuild) between Phase B
+and Phase C as authoritative execution plan for the wavefront rebuild.
+The 8 forks resolved across the restart session are captured as spec
+language, not chat history:
+
+  1. Spectral oracle, not RGB (end-to-end SampledWavelengths/Spectrum)
+  2. Per-path RNG keying for wavefront; tile-shared for production
+  3. Two reference PTs (Option Z): production + wavefront, with
+     trip-wire + equivalence tests
+  4. Scoped oracles (Option C): grow alongside wavefront, never lead/lag
+  5. Callable driver, not a registered plugin (plugin = final B' phase)
+  6. Separate reference PT file (Option C2), not production hooks
+  7. WavefrontSnapshot records at each stage boundary for the diff
+     harness to localize divergence
+  8. Growing-oracle lifecycle: reference PTs add features in the same
+     PR as the wavefront
+
+Existing Phase B section retained as historical record with a status
+note explaining the held attempt (PR #257 cascading radiance bugs).
+Acceptance summary table updated to include the B' row.
+
+Co-Authored-By: Claude Opus 4.7 <noreply@anthropic.com>
+
+* docs(pkg55-B): session 1 summary - pivot from implementation to spec amendment
+
+Captures why Session 1 pivoted from implementation to docs-only output:
+the restart scope had been dispatched against briefs + architect docs, not
+against the on-disk spec. Per CLAUDE.md the spec is authoritative; the
+productive output is therefore to make it authoritative now.
+
+Contents:
+
+  - Why this session pivoted (the spec-vs-dispatch-brief drift)
+  - The 8 ambiguities and their resolutions, with rationale per each
+    (mirrors the spec amendment but with the why, not just the what)
+  - Next-session pickup instructions: read the amended spec, not these
+    dispatch briefs; do not re-litigate the 8 forks; do not widen scope
+
+Co-Authored-By: Claude Opus 4.7 <noreply@anthropic.com>
+
+* docs(pkg55-B'): Session 2 CPU reference oracle design doc
+
+Records all 8 Phase B' design decisions in code-level detail:
+file paths, function signatures, RNG draw orders, SoA field lists,
+snapshot schema, growing-oracle lifecycle, and Cycles citations.
+
+Per spec '.astroray_plan/packages/pkg55-wavefront-soa-refactor.md'
+Phase B' staged plan item 2 (Session 2 — Lambertian-Cornell foundation),
+first deliverable.
+
+Co-Authored-By: Claude Opus 4.7 <noreply@anthropic.com>
+
+* feat(pkg55-B'): add Lambertian-only Cornell scene for Phase B' diff harness
+
+Session 2a deliverable 1/4. The reference scene that the upcoming Session
+2b reference PTs and Session 2c CPU wavefront target. Intentionally
+narrow scope per design doc §4: only lambertian + diffuse_light
+materials, classic Cornell geometry (6 walls + 1 sphere + 1 area light),
+camera positioned inside the box so the front wall is a bounce surface
+rather than an occluder.
+
+Verified to render via the existing CPU path_tracer at 1 / 16 / 64 spp
+(mean ~0.19 at 64 spp on a 16x16 frame).
+
+Refs: .astroray_plan/docs/pkg55-B-cpu-reference-design.md §4, §10.
+
+Co-Authored-By: Claude Opus 4.7 <noreply@anthropic.com>
+
+* feat(pkg55-B'): WavefrontSnapshot header for per-stage diff harness
+
+Session 2a deliverable 2/4. Defines the shared snapshot schema both
+reference PTs (2b) and the CPU wavefront driver (2c) will emit at each
+stage boundary. The 2c per-stage diff harness consumes these streams to
+localize divergence to a single field at a single stage.
+
+Schema matches design doc §7 verbatim:
+  - 5 stages: PostInit, PostIntersect, PostShade, PostLightSample, PostRR
+  - SampledSpectrum/SampledWavelengths carriers (4 samples)
+  - Hit record, shade output, NEE, RR fields per stage
+  - Append-only field discipline (design doc §8.4)
+
+Includes SnapshotSink virtual interface + a concrete VectorSink
+accumulator. Header-only; namespaced astroray::cpu_wavefront. Compiles
+clean under -std=c++17 -Wall -Wextra.
+
+Cite: Cycles intern/cycles/device/cuda/queue.cpp paranoid-debug pattern
+(Apache-2.0).
+
+Refs: .astroray_plan/docs/pkg55-B-cpu-reference-design.md §7, §8.
+
+Co-Authored-By: Claude Opus 4.7 <noreply@anthropic.com>
+
+* build(pkg55-B'): scaffold src/cpu/wavefront/ in build system for upcoming 2b
+
+Session 2a deliverable 3/4. Adds a CONFIGURE_DEPENDS glob over
+src/cpu/wavefront/*.cpp wired into astroray_core_impl via
+target_sources(). The glob is empty in 2a (only the snapshot header
+exists), so the configure is silent. Session 2b's reference_pt_*.cpp
+files will be picked up automatically without further CMake edits.
+
+Verified:
+  - cmake -S . -B <build> configures clean with empty glob
+  - Touching a probe .cpp triggers the pkg55-B' status message and
+    appears in the target_sources list
+  - Removing the probe returns to silent configure
+
+Refs:
+  .astroray_plan/packages/pkg55-wavefront-soa-refactor.md Phase B'
+  .astroray_plan/docs/pkg55-B-cpu-reference-design.md §10
+
+Co-Authored-By: Claude Opus 4.7 <noreply@anthropic.com>
+
+* docs(pkg55-B'): Session 2a complete — handoff to 2b
+
+Session 2a deliverable 4/4. Splits the spec's Session 2 entry into
+2a/2b/2c with explicit per-session deliverables, scopes, and close
+gates. The bit-identity gate originally framed as the Session 2 close
+gate is now the Session 2c close gate. Updates the acceptance summary
+status row.
+
+Handoff doc enumerates:
+  - Why Session 2 was split (implementer flagged before sinking hours;
+    user approved Option B)
+  - What 2a delivered (4 commits, ~190 LOC + docs)
+  - 2b's explicit deliverables in order (two reference PTs + bindings +
+    trip-wire test + equivalence test)
+  - 2c's explicit deliverables (CPU wavefront stages + driver + diff
+    harness)
+  - 5 design-doc clarifications 2b/2c implementers will need
+
+Refs:
+  .astroray_plan/docs/pkg55-B-cpu-reference-design.md (commit 4e2e223)
+  .astroray_plan/docs/pkg55-B-restart-session1-summary.md
+
+Co-Authored-By: Claude Opus 4.7 <noreply@anthropic.com>
+
+---------
+
+Co-authored-by: Claude Opus 4.7 <noreply@anthropic.com>
+```
+HendrikGC02
+deleted the
+pkg55-phase-b
+branch
+May 14, 2026 10:38
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

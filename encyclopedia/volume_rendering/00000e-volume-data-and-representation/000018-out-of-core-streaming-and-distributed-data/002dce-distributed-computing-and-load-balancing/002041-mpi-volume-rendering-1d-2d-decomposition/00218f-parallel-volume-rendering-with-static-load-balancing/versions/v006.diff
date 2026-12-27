@@ -1,0 +1,92 @@
+--- v005.md
++++ v006.md
+@@ -7,6 +7,4 @@
+ 
+ ## How it works
+-The method operates as a sort-last parallel rendering pipeline where each processor independently ray-casts its assigned region of the image plane and merges ray segments before sending results to a final compositing stage [S2].
+-
+ ### Inputs and Outputs
+ *   **Input:** A 3D scalar volume dataset (typically unstructured mesh), a camera viewpoint, and a target image resolution [S2].
+@@ -18,15 +16,21 @@
+ 3.  **Ray Segment:** A data structure containing the accumulated color, opacity, and depth value for a specific voxel along a ray, used for inter-processor merging [S2].
+ 
++### Steps
++1.  **Initialization:** Distribute the image plane into regions based on the selected partitioning strategy and assign each region to a specific processor. This decomposition is invariant for the life of the program execution [S1, unofficial][S2].
++2.  **Ray Casting & Segment Generation:** For each pixel assigned to this processor, cast a ray through the volume data structure and traverse it [S2]. For each contributing voxel, compute the ray segment (color, opacity, depth) and store it in a communication buffer destined for the processor responsible for that pixel [S2].
++3.  **Buffering & Polling:** Flush pending segments to the destination processor(s) when the buffer exceeds `buffer_depth` or the `polling_interval` threshold is met [S2]. If sending becomes blocked due to full buffers, the processor switches to the ray merging task and begins receiving incoming segments, regardless of the polling interval value [S2].
++4.  **Receiving & Merging:** Collect incoming ray segments from other processors and merge them with local segments using front-to-back alpha compositing to produce the final pixel color for the assigned image region [S2].
++
++### Formulas
++Front-to-back alpha compositing combines the current accumulated color and opacity with a new voxel contribution:
++$$A_{out} = A_{in} + (1 - A_{in}) \cdot A_v$$
++$$C_{out} = C_{in} + (1 - A_{in}) \cdot C_v \cdot A_v$$
++where $C$ represents the RGB color vector, $A$ represents opacity, subscript $in$ denotes the current accumulated state, and subscript $v$ denotes the voxel contribution [G].
++
+ ### Parameters
+ *   **Partitioning Strategy:** `contiguous` or `interleaved` [S1, unofficial].
+-*   **Buffer Depth:** Maximum number of ray segments held in the communication buffer before flushing or polling occurs [S2].
+-*   **Polling Frequency:** How often the processor checks for or flushes communication buffers; tested as high, medium, or low [S2].
+-*   **Region Size Threshold:** Minimum projected area for a partitioned region to prevent tiny regions that cause congestion [S2].
+-
+-### Steps
+-1.  **Initialization:** Distribute the image plane into regions based on the selected partitioning strategy and assign each region to a specific processor. This decomposition is invariant for the life of the program execution [S1, unofficial][S2].
+-2.  **Ray Casting & Local Merging:** For each pixel assigned to this processor, cast a ray through the volume data structure and traverse it [S2]. For each contributing voxel, compute the ray segment (color, opacity, depth) and merge it with existing segments in the local buffer destined for other processors [S2].
+-3.  **Buffering & Polling:** If the communication buffer is full, flush pending segments to the destination processor(s) [S2]. If sending becomes blocked due to full buffers, the processor switches to the ray merging task and begins receiving incoming segments, regardless of the polling interval value [S2]. Check the buffer status based on `polling_frequency`; if the buffer exceeds `buffer_depth` or the polling threshold is met, flush pending segments [S2].
+-4.  **Final Compositing:** After all local rays are cast, merge any remaining segments in the buffer [S2]. Receive all incoming segments from other processors [S2]. Perform final alpha compositing to produce the pixel color for the assigned image region [S2].
++*   **Buffer Depth:** Maximum number of ray segments held in the communication buffer before flushing or polling occurs; tested values include 25 and 200 (8× larger) [S2].
++*   **Polling Frequency:** How often the processor checks for or flushes communication buffers; tested as high (after each cell), medium, or low (after every four cells) [S2].
++*   **Region Size Threshold:** Minimum projected area for a partitioned region to prevent tiny regions that cause congestion; value not given in the sources.
+ 
+ ### Pseudocode
+@@ -37,5 +41,5 @@
+     # Buffers for sending segments to other processors
+     send_buffers = [Buffer(max_size=buffer_depth) for _ in range(num_processors)]
+-    # Local compositing state for assigned pixels
++    # Local compositing state for assigned pixels (R, G, B, A)
+     local_composite_state = {pixel: (0.0, 0.0, 0.0, 0.0) for pixel in assigned_pixels}
+     poll_counter = 0
+@@ -70,5 +74,7 @@
+     # 4. Final Compositing for assigned pixels
+     for y, x in assigned_pixels:
+-        final_color = composite_front_to_back(local_composite_state[(y, x)], incoming_segments)
++        final_color = local_composite_state[(y, x)]
++        for seg in incoming_segments:
++            final_color = composite_front_to_back(final_color, seg)
+         write_pixel(x, y, final_color)
+ 
+@@ -96,6 +102,11 @@
+ 
+ def get_pixel_processor(x, y, num_procs, strategy):
+-    # [G] Standard mapping logic matching get_assigned_pixels
+-    return 0
++    if strategy == "contiguous":
++        rows_per_proc = image_height // num_procs
++        return y // rows_per_proc
++    elif strategy == "interleaved":
++        tile_size = max(1, image_height // (num_procs * 2))
++        tile_idx = (y // tile_size) * (image_width // tile_size) + (x // tile_size)
++        return tile_idx % num_procs
+ 
+ def cast_ray(camera, x, y):
+@@ -106,9 +117,12 @@
+ 
+ def compute_voxel_contribution(voxel, ray):
+-    return {"color": voxel.color, "opacity": voxel.opacity, "depth": voxel.depth}
++    return (voxel.color_r, voxel.color_g, voxel.color_b, voxel.opacity)
+ 
+ def composite_front_to_back(current_color, contribution):
+-    # [G] Standard front-to-back alpha compositing: C_out = C_in + (1 - A_in) * C_v * A_v
+-    return current_color
++    c_in, a_in = current_color[:3], current_color[3]
++    c_v, a_v = contribution[:3], contribution[3]
++    a_out = a_in + (1.0 - a_in) * a_v
++    c_out = c_in + (1.0 - a_in) * c_v * a_v
++    return tuple(c_out) + (a_out,)
+ 
+ def flush_buffer(buffer, dest_id):
+@@ -157,5 +171,4 @@
+ *   **Limitations:** Susceptible to load imbalance from view-dependent complexity (hot spots) [S1, unofficial][S2]. Static assignment cannot adapt to changing viewpoints or data density [S1, unofficial][S2].
+ *   **When to Use:** When the scene complexity is relatively uniform or when the overhead of dynamic load balancing is prohibitive [S1, unofficial][S2]. Suitable for distributed-memory systems with moderate processor counts [S1, unofficial][S2].
+-*   **When Not to Use:** When the volume data has extreme density variations (hot spots) that cause severe load imbalance, or when the viewpoint changes frequently, requiring re-partitioning [S2].
+ 
+ ## Background

@@ -1,0 +1,156 @@
+GPU analytics on any SQL result. Contribute to algeon-dev/algeon development by creating an account on GitHub.
+
+perf: sort graph construction edges on one packed 64-bit key (cuGraph fork) by morristai · Pull Request #84 · algeon-dev/algeon · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+morristai
+commented
+Nov 16, 2026
+Copy link
+Copy Markdown
+Member
+Graph construction in libcugraph sorted the renumbered edges by (major, minor) through a two-column zip key, which Thrust sorts with a comparison merge sort: 0.834 s of 76 DeviceMergeSortMergeKernel launches for the MerRec graph (#79, direction 1). This PR moves the cuGraph fork to algeon-dev/cugraph#3, which sorts one packed unsigned 64-bit key of the two endpoint offsets with a radix sort when they fit.
+The graph algorithm task of the whole-table PageRank drops from 5.864 s to 4.880 s, and the query from 7.61 s to 6.62 s, with identical scores.
+Changes
+Submodule components/cugraph/cugraph: ec438b36a to 8c7eb9219 (cpp/src/structure/detail/structure_utils.cuh, sort_and_compress_edgelist, both overloads).
+8-byte vertex ids: the key overwrites the minor column in place and the major column is freed before the sort. The unweighted sort peaks at 16 bytes per edge where the memory-frugal path held 20; the weighted one keeps its quarter partitions and goes from 30 to 24 with an 8-byte weight.
+4-byte vertex ids: outside the memory-frugal path the key takes its own buffer, with the same per-edge peak and a fixed radix scratch of at most 57 MiB. Inside it a packed quarter would hold more than the merge sort does, so that path keeps the merge sort.
+Ranges that do not fit 64 bits keep the existing code. Both sorts are stable, so parallel edges keep their input order.
+Test test_graph_construction_keeps_stable_csr_order_with_and_without_frugal_sort (algeon-cugraph/src/graph/tests.rs). The decompress helper of the existing capped-memory test is lifted into construct_capped_edges and shared.
+Docs reference/forks.md lists the change.
+Tests
+The new test builds multigraphs of 2^20 unsorted edges with about 30,000 repeated pairs: 4-byte and 8-byte ids, with and without weights, uniform sources and a source that holds seven of every eight edges, under a 512 MiB cap (no memory-frugal sort) and a cap just below four times the edge bytes (memory-frugal sort). Each weight is its input row, and the decompressed CSR is compared edge by edge with a stable host sort by (source, destination).
+Bug in the new code
+How the test fails
+wrong shift or mask, or a wrong major in the offsets
+wrong vertex ids
+keys and values misaligned by a quarter partition
+wrong weights
+an unstable sort or wrong quarter boundaries
+parallel edges of the skewed source change order
+a construction peak above the cap
+the build fails
+The test passes against the previous library too, which confirms that its expected order is the existing behavior.
+Measurements
+g7e.8xlarge (RTX PRO 6000 Blackwell Server Edition), release algeon_server, native_required, warm page cache, third of three runs, MerRec whole-table PageRank, undirected, 1,740,318,538 adjacency entries, 88,180,447 vertices. Measured with release builds of the EdgeNormalize branches (#82, #83), so the offset-id row already has its 0.23 s normalization. For these queries, before and after differ only in libcugraph.
+Edge subquery
+Graph algorithm task before
+after
+Total before
+after
+Int64 ids, unweighted
+5.864 s
+4.880 s
+7.61 s
+6.62 s
+Int64 ids offset by 10^10, unweighted
+5.715 s
+4.697 s
+7.66 s
+6.65 s
+Int32 ids, weighted (unchanged 4-byte path)
+6.921 s
+6.894 s
+9.21 s
+9.16 s
+The result rows of each query are identical before and after. The weighted Int64 graph still fails in graph construction with the same 84.28 GiB peak: the C API copies the caller's edge arrays before this sort runs.
+Verification
+libcugraph rebuilt from 8c7eb9219 and installed; the test binaries loaded the rebuilt library (LD_DEBUG=libs)
+cargo nt --no-fail-fast -E 'package(algeon-cugraph) | package(algeon-cugraph-sys)': 166 passed
+cargo nt --no-fail-fast -E 'package(algeon-query-engine) & test(/graph/)': 51 passed
+cargo nt --no-fail-fast -E 'package(algeon-datafusion) & test(/cugraph/)': 213 passed
+cargo +$(<.config/policies/nightly-toolchain.txt) fmt --all --check, cargo clippy --workspace --all-features --tests
+website npm run build, scripts/ci/check_prose_slop.sh
+Not exercised by any test: the multi-GPU callers, the large_*_buffer_type paths, and an 8-byte memory-frugal sort with a major range above 2^32.
+Merging
+Merge algeon-dev/cugraph#3 first, with a fast-forward or rebase so 8c7eb9219 stays reachable from algeon-26.08. After a squash there, update the submodule pin here. libcugraph needs a rebuild (scripts/build/build_libcugraph.sh).
+Refs #79
+🤖 Generated with Claude Code
+perf(cugraph): sort graph construction edges on one packed 64-bit key
+…
+95fb3d1
+```
+Moves the cuGraph fork to 8c7eb9219, which sorts the renumbered edge list
+in `sort_and_compress_edgelist` on one unsigned 64-bit key of the two
+endpoint offsets when they fit. Thrust then runs a radix sort in place of a
+comparison merge sort over a two-column key. With 8-byte vertex IDs the key
+reuses the minor column, so the sort's peak drops from 20 to 16 bytes per
+edge unweighted and from 30 to 24 with an 8-byte weight. The memory-frugal
+path for 4-byte IDs keeps the merge sort.
+
+MerRec whole-table PageRank, undirected, 1,740,318,538 adjacency entries,
+88,180,447 vertices, g7e.8xlarge, third of three runs:
+
+| | Graph algorithm task | Total |
+| --- | ---: | ---: |
+| before | 5.864 s | 7.61 s |
+| after | 4.880 s | 6.62 s |
+
+The ten highest scores are identical. An Int32 weighted graph of the same
+size takes the unchanged 4-byte path (6.921 s before, 6.894 s after).
+
+`test_graph_construction_keeps_stable_csr_order_with_and_without_frugal_sort`
+builds 4-byte and 8-byte, weighted and unweighted multigraphs under a cap
+that rules the memory-frugal sort out and one that forces it, and compares
+the CSR edge order with a stable host sort.
+
+The weighted Int64 MerRec graph still fails in graph construction: the C API
+copies the caller's edge arrays before this sort runs.
+
+Refs #79 (direction 1).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+```
+This was referenced Nov 16, 2026
+cuGraph functions build Int64 graphs from ids that fit Int32; the weighted MerRec graph builds only after a manual cast
+#85
+Closed
+cugraph_graph_create copies edge arrays across the C API boundary, doubling peak memory for Int64 graphs
+#79
+Open
+perf: take renumbering degrees from sort run lengths and symmetric out-degrees from offsets (cuGraph fork)
+#91
+Merged
+perf: run grouped aggregates over frame streams through the partitioned accumulation
+#93
+Merged
+perf: build cuGraph graphs with Int32 vertex ids when the Int64 ids fit
+#87
+Merged
+perf: probe right-built semi, anti and mark joins when a streaming consumer pulls
+#88
+Merged
+perf: hash each grouped aggregate partition once when its input can be held
+#89
+Merged
+perf: reduce a top-k candidate by its first sort key before the full sort
+#90
+Merged
+perf: keep one source read ahead of single-lane aggregates and join leaves
+#92
+Closed
+Hide details
+View details
+morristai
+merged commit d2912c8
+into
+main
+Nov 20, 2026
+2 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

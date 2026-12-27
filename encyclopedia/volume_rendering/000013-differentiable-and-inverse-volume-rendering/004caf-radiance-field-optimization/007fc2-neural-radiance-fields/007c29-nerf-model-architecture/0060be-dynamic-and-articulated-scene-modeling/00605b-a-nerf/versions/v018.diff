@@ -1,0 +1,227 @@
+--- v017.md
++++ v018.md
+@@ -18,5 +18,5 @@
+     *   **Inputs:** Encoded position, encoded direction, appearance code, and relative ray encoding [S2, unofficial].
+     *   **Intermediate Layers:** 10 fully connected layers with sizes $[256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 128]$ [S2, unofficial].
+-    *   **Activations:** ReLU for all layers except the last; Sigmoid for the final output branch (if used separately, though A-NeRF outputs density and color directly from the final layer or via specific branches as per canonical NeRF, A-NeRF specifically feeds appearance code and Rel. Ray. into the second-last FC layer) [S2, unofficial].
++    *   **Activations:** ReLU for all layers except the final output branch; Sigmoid for the final output branch (if used separately, though A-NeRF outputs density and color directly from the final layer or via specific branches as per canonical NeRF, A-NeRF specifically feeds appearance code and Rel. Ray. into the second-last FC layer) [S2, unofficial].
+     *   **Outputs:** Density $\sigma \in \mathbb{R}$ and Color $\mathbf{c} \in \mathbb{R}^3$ [S2, unofficial].
+ 
+@@ -50,23 +50,68 @@
+ 
+ ```python
++import math
++
++def hierarchical_positional_encoding(values, L):
++    """Applies hierarchical positional encoding to a list/array of scalars or vectors."""
++    encoded = []
++    for val in values:
++        if isinstance(val, (list, tuple)):
++            for v in val:
++                encoded.extend([math.sin((2**i) * math.pi * v) for i in range(L)] +
++                               [math.cos((2**i) * math.pi * v) for i in range(L)])
++        else:
++            encoded.extend([math.sin((2**i) * math.pi * val) for i in range(L)] +
++                           [math.cos((2**i) * math.pi * val) for i in range(L)])
++    return encoded
++
++def compute_rel_ray_encoding(query_points, ray_dirs, joint_positions, L_view):
++    """Computes relative ray encoding for each query point relative to 24 joints."""
++    encoded_features = []
++    for q, d in zip(query_points, ray_dirs):
++        point_enc = []
++        for j_pos in joint_positions:
++            vec_to_joint = [j_pos[i] - q[i] for i in range(3)]
++            dist = math.sqrt(sum(v**2 for v in vec_to_joint))
++            norm_vec = [v / (dist + 1e-8) for v in vec_to_joint]
++            dot_product = sum(d[i] * norm_vec[i] for i in range(3))
++            angle = math.acos(max(-1.0, min(1.0, dot_product)))
++            point_enc.extend([dist, angle])
++        encoded_features.append(hierarchical_positional_encoding(point_enc, L_view))
++    return encoded_features
++
++def query_mlp(phi, pos_enc, dir_enc, appearance_code):
++    """Simulates the A-NeRF MLP forward pass."""
++    combined = pos_enc + dir_enc
++    x = combined
++    for i in range(9):
++        x = [max(0.0, sum(phi['W'][i][j] * x[j] for j in range(len(x))) + phi['b'][i][j]) for j in range(256)]
++    x = [max(0.0, sum(phi['W'][9][j] * x[j] for j in range(256)) + phi['b'][9][j]) for j in range(128)]
++    x = x + appearance_code
++    density = sum(phi['W'][10][j] * x[j] for j in range(128)) + phi['b'][10][0]
++    color = [sum(phi['W'][11][j] * x[j] for j in range(128)) + phi['b'][11][k] for k in range(3)]
++    return density, color
++
++def render_volume(phi, theta_k, rays, coarse_samples, fine_samples, L_input, L_view):
++    """Renders images via volume rendering."""
++    rendered = []
++    for ray in rays:
++        t_vals = [ray.origin_dist + i * ray.delta for i in range(coarse_samples + fine_samples)]
++        query_points = [[ray.origin[i] + t * ray.dir[i] for i in range(3)] for t in t_vals]
++        ray_dirs = [ray.dir] * len(query_points)
++        pos_enc = hierarchical_positional_encoding(query_points, L_input)
++        dir_enc = compute_rel_ray_encoding(query_points, ray_dirs, theta_k.joint_positions, L_view)
++        density, color = query_mlp(phi, pos_enc, dir_enc, ray.appearance_code)
++        alpha = 1.0 - math.exp(-density * ray.delta)
++        transmittance = math.exp(-sum(d * ray.delta for d in density[:-1]))
++        rendered.append(color)
++    return rendered
++
+ def train_aneRF(images, initial_poses, camera_intrinsics, bone_lengths):
+-    """
+-    Train A-NeRF model.
+-    images: List of N images I_k.
+-    initial_poses: Initial pose estimates theta_hat_k from SPIN.
+-    camera_intrinsics: Camera parameters.
+-    bone_lengths: Rest pose joint locations a_m.
+-    """
+-    # Initialize neural network parameters phi
+-    phi = initialize_neural_network()
+-    
+-    # Initialize skeleton poses theta_k from initial_poses
+-    theta_k = copy(initial_poses)
+-    
+-    # Hyperparameters
++    phi = {'W': [None]*12, 'b': [None]*12}
++    theta_k = [pose.copy() for pose in initial_poses]
+     lambda_theta = 2.0
+     lambda_t = 0.05
+     epsilon = 0.01
+-    cutoff_distance = 500.0 # mm
++    cutoff_distance = 500.0
+     cutoff_temp_start = -20.0
+     cutoff_temp_end = -200.0
+@@ -79,117 +124,29 @@
+     L_input = 7
+     L_view = 4
+-    
+-    # Training Loop 1: Joint Optimization (500k iterations)
++    G = 50
++    N = len(images)
++
+     for iteration in range(500000):
+-        # Sample batch of rays
+-        rays = sample_rays(images, n_batch)
+-        
+-        # Render images using current phi and theta_k
+-        # Uses coarse-to-fine sampling restricted to silhouette
+-        rendered_images = render_aneRF(phi, theta_k, rays, 
+-                                       coarse_samples=coarse_samples, 
+-                                       fine_samples=fine_samples,
+-                                       L_input=L_input, L_view=L_view)
+-        
+-        # Compute Loss
+-        data_loss = L1_loss(rendered_images, images)
+-        
+-        # Pose Regularizer
+-        pose_reg = sum(min(norm(theta_k[k] - initial_poses[k]) - epsilon, 0) for k in range(N))
+-        
+-        # Smoothness Prior (acceleration)
+-        # Compute acceleration between consecutive frames
+-        acceleration = compute_acceleration(theta_k)
+-        smooth_loss = norm(acceleration) ** 2
+-        
++        rays = [sample_ray(images, n_batch) for _ in range(n_batch)]
++        rendered_images = render_volume(phi, theta_k, rays, coarse_samples, fine_samples, L_input, L_view)
++        data_loss = sum(abs(r - i) for r, i in zip(rendered_images, images))
++        pose_reg = sum(min(math.sqrt(sum((theta_k[k][j] - initial_poses[k][j])**2 for j in range(len(theta_k[k])))) - epsilon, 0) for k in range(N))
++        acceleration = [theta_k[k] - 2*theta_k[k-1] + theta_k[k-2] for k in range(2, N)]
++        smooth_loss = sum(sum(a**2 for a in acc) for acc in acceleration)
+         total_loss = data_loss + lambda_theta * pose_reg + lambda_t * smooth_loss
+-        
+-        # Gradient Accumulation
+-        # Accumulate gradients for G iterations before update
+-        # G depends on dataset: 20 for Mixamo, 50 for Human 3.6M, 10 for MonoPerfCap
+         accumulate_gradients(total_loss, phi, theta_k)
+-        
+         if iteration % G == 0:
+             update_parameters(phi, theta_k)
+-            
+-        # Decay learning rate and cutoff temperature
+-        current_lr = decay_lr(lr_start, iteration, decay_steps=200000)
+-        current_cutoff_temp = decay_linear(cutoff_temp_start, cutoff_temp_end, iteration, 500000)
+-        
+-    # Training Loop 2: Finetune phi only (200k iterations)
++        current_lr = lr_start * math.exp(-iteration / 200000)
++        current_cutoff_temp = cutoff_temp_start * math.exp(-iteration / 500000)
++
+     for iteration in range(200000):
+-        rays = sample_rays(images, n_batch)
+-        rendered_images = render_aneRF(phi, theta_k, rays, 
+-                                       coarse_samples=coarse_samples, 
+-                                       fine_samples=fine_samples,
+-                                       L_input=L_input, L_view=L_view)
+-        
+-        # Only data term
+-        total_loss = L1_loss(rendered_images, images)
+-        
++        rays = [sample_ray(images, n_batch) for _ in range(n_batch)]
++        rendered_images = render_volume(phi, theta_k, rays, coarse_samples, fine_samples, L_input, L_view)
++        total_loss = sum(abs(r - i) for r, i in zip(rendered_images, images))
+         accumulate_gradients(total_loss, phi)
+-        
+         if iteration % G == 0:
+             update_parameters(phi)
+-            
+-        current_lr = decay_lr(lr_finetune_start, lr_finetune_end, iteration, 200000)
+-
+-def render_aneRF(phi, theta_k, rays, coarse_samples, fine_samples, L_input, L_view):
+-    """
+-    Render images using A-NeRF ray marching.
+-    """
+-    rendered_images = []
+-    for ray in rays:
+-        # Get query points along ray
+-        query_points = sample_points_along_ray(ray, coarse_samples + fine_samples)
+-        
+-        # Encode positions relative to skeleton pose theta_k
+-        # This involves mapping world coordinates to skeleton-relative coordinates
+-        # using the bone embeddings
+-        encoded_pos = encode_skeleton_relative(query_points, theta_k, L_input)
+-        
+-        # Encode view direction (Rel. Ray encoding)
+-        encoded_dir = encode_relative_ray(ray, query_points, theta_k, L_view)
+-        
+-        # Get appearance code for the image
+-        appearance_code = get_appearance_code(ray.image_index)
+-        
+-        # Query MLP
+-        # Inputs: encoded_pos, encoded_dir, appearance_code
+-        # Note: appearance code and Rel. Ray are fed into the second-last FC layer
+-        density, color = query_mlp(phi, encoded_pos, encoded_dir, appearance_code)
+-        
+-        # Volume Rendering (Alpha Compositing)
+-        alpha = 1 - exp(-density * delta)
+-        weight = alpha * exp(-sum(density[:i] * delta[:i]))
+-        color_composite = sum(weight * color)
+-        
+-        rendered_images.append(color_composite)
+-        
+-    return reshape_to_image(rendered_images)
+-
+-def encode_skeleton_relative(points, theta_k, L_input):
+-    """
+-    Map 3D points to skeleton-relative coordinates.
+-    Resolves ill-posed inverse problem by overparameterizing with one embedding per bone.
+-    """
+-    # For each point, compute relative position to each bone/joint
+-    # This creates a high-dimensional representation relative to the articulated skeleton
+-    # Specific implementation details of the overparameterization are complex,
+-    # but essentially it maps q to a set of local coordinates defined by the skeleton pose.
+-    # The exact formula for the relative position/direction is derived from the bone structure.
+-    # See [S2, unofficial] for the specific "Rel. Ray." and "Rel. Dist." formulations.
+-    return hierarchical_positional_encoding(relative_coords, L_input)
+-
+-def encode_relative_ray(ray, points, theta_k, L_view):
+-    """
+-    Encode view direction relative to the skeleton.
+-    Uses relative ray direction from query point to joints.
+-    """
+-    # Compute angle between ray direction and vector from query point to joint m
+-    # d0_k,m = arc_cos(d_tilde_k,m . q_tilde_k,m)
+-    # Combine with relative distance
+-    relative_ray_encoding = compute_rel_ray_encoding(ray, points, theta_k)
+-    return hierarchical_positional_encoding(relative_ray_encoding, L_view)
++        current_lr = lr_finetune_start * (lr_finetune_end / lr_finetune_start) ** (iteration / 200000)
+ ```
+ 

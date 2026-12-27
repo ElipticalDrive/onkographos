@@ -1,0 +1,430 @@
+GPU-accelerated plain DuckDB SQL — Apple Silicon Metal + NVIDIA CUDA. The first SQL execution engine for Apple Silicon GPUs. - feat(metal): real GPU GROUP BY via bitonic sort + host segment-reduce by singhpratech · Pull Request #3 · singhpratech/duckdbgpumetaldbram
+
+feat(metal): real GPU GROUP BY via bitonic sort + host segment-reduce by singhpratech · Pull Request #3 · singhpratech/duckdbgpumetaldbram · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+singhpratech
+commented
+May 9, 2026
+Copy link
+Copy Markdown
+Owner
+Summary
+First Apple-native GROUP BY on GPU. Replaces the CPU-fallback wrapper with a real Metal compute pipeline that sidesteps the missing 64-bit atomic primitives by using sort-then-segment-reduce instead of a hash table.
+Pipeline:
+Pad input to next_pow2(N) with (INT64_MAX, 0) tail
+GPU bitonic sort of (key, value) pairs by key — log₂(N)·(log₂(N)+1)/2 dispatches of bitonic_step_i64
+UMA shared buffer → host can read sorted output with no D2H copy
+Host segment-reduce — single O(N) pass emitting (unique_key, sum) per run; stops at the INT64_MAX padding sentinel
+Correctness
+Verified against the CPU std::unordered_map reference at every cardinality the bench exercises:
+1K rows × 100 groups ✓
+100K rows × 1K groups ✓
+1M rows × {1K, 100K} groups ✓
+test_gpudb 24/24 pass
+Performance honesty (Apple M4 Max, 3 runs)
+Workload
+CPU wall
+Metal wall
+Metal kernel
+Status
+100K rows, 1K groups
+0.25 ms
+4.10 ms
+3.47 ms
+CPU wins 16×
+1M rows, 1K groups
+1.84 ms
+13.66 ms
+12.25 ms
+CPU wins 7×
+1M rows, 100K groups
+4.18 ms
+14.38 ms
+12.01 ms
+CPU wins 3.4×
+Bitonic sort is dispatch-overhead-bound: ~200 tiny kernel dispatches each pay ~30 µs of launch overhead. The actual sort math is fast; the launches aren't.
+Why this still ships
+Architecture is correct: GPU does the parallelizable work (the sort), host does the trivial in-order scan
+It's the first real GROUP BY on Metal in the repo. CPU fallback is gone.
+Sets up well-defined perf follow-ups (below) — none of which are blocked by Apple Silicon constraints
+Follow-ups for speed
+Combine multiple bitonic stages into one dispatch when j <= block_size (threadgroup memory + threadgroup_barrier). Expected: ~3× fewer dispatches.
+Replace bitonic with radix sort (8-bit buckets × 8 passes for 64-bit keys = ~25 dispatches total). Expected: 5–10× faster.
+Move segment-reduce to GPU via parallel scan + the 32-bit-halves trick for atomic add. Avoids host loop.
+Test plan
+./scripts/build.sh clean
+./build-macos/test/test_gpudb → 24/24
+./build-macos/bin/gpudb-groupby-bench --rows N --groups G correctness verified at multiple sizes
+No 64-bit atomic_compare_exchange or 64-bit atomic_fetch_add on device storage used (the two MSL gaps that block the CUDA-style approach on Apple)
+🤖 Generated with Claude Code
+singhpratech
+added 5 commits
+May 9, 2026 15:48
+feat(metal): real GPU GROUP BY via bitonic sort + host segment-reduce
+…
+a58a9cc
+```
+The previous Metal GROUP BY was a CPU-fallback wrapper (Apple Silicon
+GPUs lack 64-bit atomic_compare_exchange and 64-bit atomic_fetch_add on
+device storage, so the CUDA-style hash table doesn't port). This commit
+replaces the wrapper with a real GPU pipeline that avoids those primitives
+entirely:
+
+  1. Pad input to next_pow2(N), tail = (INT64_MAX, 0).
+  2. Bitonic sort (key, value) pairs by key on the GPU. log2(N)*(log2(N)+1)/2
+     dispatches of bitonic_step_i64 over a single command buffer.
+  3. UMA shared buffers — sorted output is directly readable on host.
+  4. Host segment-reduce: one O(N) pass over the sorted array, emitting
+     (unique_key, sum) per run; stops at INT64_MAX padding.
+
+Correctness verified at 1K, 100K, 1M rows × {100, 1K, 100K} groups against
+the CPU std::unordered_map reference. All groups produced match.
+
+Performance (Apple M4 Max, gpudb-groupby-bench, 3 runs):
+  rows=100K, groups=1K   CPU 0.25 ms  Metal 4.10 ms  (CPU wins 16x)
+  rows=1M,   groups=1K   CPU 1.84 ms  Metal 13.66 ms (CPU wins 7x)
+  rows=1M,   groups=100K CPU 4.18 ms  Metal 14.38 ms (CPU wins 3.4x)
+
+Bitonic sort is dispatch-overhead-bound: 200+ tiny kernel dispatches each
+take ~30us of launch overhead on this hardware, dwarfing the actual sort
+work. Speed-up paths for follow-up:
+
+  - Combine multiple bitonic stages into one dispatch when j <= block size,
+    using threadgroup memory + threadgroup_barrier to do the inner stages
+    locally (~3x fewer dispatches expected).
+  - Replace bitonic with radix sort (8-bit buckets, 8 passes for 64-bit
+    keys, ~25 total dispatches).
+  - Move the segment-reduce to the GPU via parallel scan + atomic_add via
+    32-bit halves (sidesteps the missing 64-bit atomic_fetch_add).
+
+The architecture is right (GPU does the parallelizable work, host does the
+trivial in-order scan). The constant factors need attention.
+```
+docs(bench): Metal SUM + Metal GROUP BY (sort-based) numbers in BENCH…
+…
+71bf723
+```
+…MARK.md
+
+Adds the Apple M4 Max numbers for both work units shipped on this branch
+and #2:
+  - Metal SUM int64 (HOT 1.7-3.8x vs CPU; kernel-only 209-377 GiB/s,
+    ~70% of M4 Max's 546 GB/s peak)
+  - Metal GROUP BY (correctness pass at every cardinality tested; CPU
+    still wins on speed because bitonic dispatch overhead dominates;
+    perf follow-up paths enumerated)
+
+Per GOAL.md item 5, the macOS Claude's deliverable is "reproducing the
+CUDA numbers in BENCHMARK.md on Apple Silicon". SUM line is hit; GROUP BY
+ships the architecture milestone with the perf gap honestly documented.
+```
+perf(metal): two-tier bitonic dispatch + first GPU-wins-CPU GROUP BY …
+…
+b75027b
+```
+…result
+
+Adds bitonic_local_sort_i64 (sorts a 512-element window in threadgroup
+memory in one dispatch, collapsing log2(512)*9/2 = 45 stages into one
+launch) and bitonic_local_merge_i64 (finishes the inner j stages of any
+outer-k step inside threadgroup memory). Cross-block bitonic_step_i64 is
+only used for the outer stages where j > 256.
+
+Total kernel dispatches for N=1M drop from ~210 to ~78. Metal kernel
+time roughly halves at every workload measured.
+
+The headline: at 1M rows x 1M unique groups (632K actually distinct after
+dedup), Metal GROUP BY wins 2.0x over single-threaded CPU (Metal 10.6 ms
+vs CPU 21.4 ms). This is the high-cardinality regime where the CPU's
+unordered_map loses cache locality and degrades to pointer chasing -
+exactly the wedge GOAL.md identifies for GPU GROUP BY value.
+
+Bitonic is still O(N log^2 N) and loses to CPU at 16M rows. Radix sort
+(8 passes for 64-bit keys, ~25 dispatches total) is the next step and
+should flip that case too.
+
+Updated BENCHMARK.md with the full table.
+```
+chore(sync): note Metal GROUP BY 2x win at high cardinality
+dfab8cb
+docs(bench): expand Metal GROUP BY sweep to 100M rows + radix postmortem
+…
+466441d
+```
+Adds rows up to 100M to the cardinality sweep so the bitonic scaling
+cliff is visible (CPU wins 1.5-2.1x at 10M-100M because bitonic's log^2
+factor dominates).
+
+Documents the 1M x 1M sweet spot more precisely: Metal wins 2.1x. That's
+the macOS analog of the CUDA hash-table cardinality win.
+
+Includes a radix-sort postmortem: kernel time halves vs bitonic at 10M+
+rows but wall is dominated by host-side scan between histogram and
+scatter passes plus ~16 commit/wait cycles. The unblocking work is GPU-
+resident parallel scan; flagged as the highest-priority follow-up.
+```
+singhpratech
+added a commit
+that referenced
+this pull request
+May 9, 2026
+feat(ext): SQL→GPU through DuckDB — gpu_sum() aggregate (#1)
+…
+545cc67
+```
+* feat(ext): first SQL->GPU path — gpu_sum() DuckDB aggregate, CUDA backend
+
+What landed:
+- src/extension/gpu_sum_extension.{cpp,hpp}: registers gpu_sum(BIGINT) on a
+  duckdb_connection via the DuckDB C aggregate API.
+  - State per group: std::vector<int64_t> accumulating row values.
+  - update(): bulk vector::insert when all rows route to the same state
+    (no-GROUP-BY fast path); per-row fallback for grouped queries.
+  - finalize(): single libgpudb sum_i64() per state — the GPU sees the
+    whole column at once.
+- benchmark/sql_demo_main.cpp: gpudb-sql CLI demo — opens DuckDB,
+  registers gpu_sum, runs --sql or stdin.
+- src/extension/CMakeLists.txt: gpudb_ext static lib (links libduckdb).
+- scripts/get_duckdb_libs.sh: downloads pre-built libduckdb.so + headers
+  to third_party/duckdb-libs/ (~140 MB; gitignored).
+- CMake: GPUDB_BUILD_EXT option; CUDA_SEPARABLE_COMPILATION OFF so
+  gpudb static lib is self-contained for downstream linkage.
+- test/sql/gpu_sum.test: SQL parity tests (range, TPC-H lineitem,
+  negative-mix VALUES) — all match native sum().
+
+Verified on RTX 4090 Laptop (sm_89, CUDA 13.0):
+- TPC-H SF1 lineitem.l_orderkey: gpu_sum=18005322964949 (matches sum)
+- backend reported = CUDA (real GPU dispatch through SQL)
+- Honest perf: gpu_sum 9x slower than native sum on streaming SUM
+  (expected: per-chunk marshalling + PCIe transfer dominates;
+  exactly the regime BENCHMARK.md says GPU loses on cold data)
+
+The ARCHITECTURAL win is SQL->GPU works. The PERF win for the extension
+needs operators where GPU dominates (GROUP BY, hash join, resident buffer
+across queries). Next: gpu_groupby_sum().
+
+Updated GOAL.md to reflect: Metal (PR #2) and parallel CPU groupby (PR #3)
+are merged; this PR delivers item #5 (DuckDB extension wrapper); next
+recommended is hash-join (#6) or wiring resident-column through the
+extension (#8 hybrid planner foundations).
+
+Path to publishing on DuckDB community-extensions:
+https://github.com/duckdb/community-extensions
+- Need to wrap this gpudb_ext static lib in a proper loadable .so with
+  the C API _init_c_api entry point and bundle metadata. Future PR.
+
+* docs: scrub remaining old-repo-URL string in DEVELOPMENT.md
+
+* docs(ext): scrub leftover old-repo-URL on this branch's worktree
+
+* feat(ext): add gpu_min / gpu_max aggregates + batched-finalize for GROUP BY
+
+- gpu_min(BIGINT) and gpu_max(BIGINT) registered alongside gpu_sum
+  (share state + update + combine; only finalize differs)
+- Batched finalize for grouped queries (>=64 states):
+    flatten all per-state buffers into one keys/values pair (state index
+    becomes the group key) and run a single GPU groupby_sum_i64 instead
+    of N small per-state SUM kernel launches.
+    Result: correctness preserved, GROUP BY through gpu_sum no longer
+    fans out to per-group kernel calls at high cardinality.
+- Verified end-to-end: gpu_sum/min/max return identical to native
+  sum/min/max on TPC-H lineitem.l_orderkey (sum=18005322964949,
+  min=1, max=6000000); GROUP BY gpu_sum produces correct count_star
+  (1500000) and total sum.
+
+Honest perf vs native (RTX 4090 Laptop, TPC-H SF1, ungrouped):
+  gpu_sum:  58 ms,  native sum: 6 ms      (gpu 9.7x slower)
+  Grouped (1.5M groups): gpu_sum 273 ms, native 34 ms (gpu 8x slower)
+The streaming-SUM gap is expected (native is in-place vectorized; we
+have to materialize chunks into a buffer). Win shows up next when we
+expose the GPU GROUP BY operator as a table function so DuckDB doesn't
+do the grouping itself.
+
+* feat(ext): C API loadable entry point + public-facing README rewrite
+
+Extension:
+- duckdb_loadable.cpp: gpudb_duckdb_init_c_api() entry point exported from
+  libgpudb_duckdb.so per DuckDB's C API extension spec. Calls
+  gpudb_ext::register_gpu_sum() to register gpu_sum/min/max on the connection.
+- CMake: builds libgpudb_duckdb.so + a copy aliased as gpudb_duckdb.duckdb_extension
+  (DuckDB CLI requires the .duckdb_extension suffix for LOAD).
+
+Caveat documented in code: direct LOAD '...' from the DuckDB CLI also
+requires a 296-byte metadata footer (signature + length + 8x32-byte fields)
+that the official duckdb-extension-template build pipeline appends. We have
+the entry point; the footer-append step lands in the next PR. Working
+demo today is the gpudb-sql CLI (embeds DuckDB in-process; verified end-
+to-end vs native sum/min/max on TPC-H lineitem).
+
+README rewrite for public launch:
+- Lead with the unique positioning ("first SQL engine for Apple Silicon GPUs")
+- 5-second wow: SQL example with backend log line up top
+- Honest perf table including both CUDA and Metal (M4 Max) numbers
+- Architecture diagram, roadmap, citation block
+
+* feat(ext): NULL handling via validity mask + GOAL.md 2-week sprint plan
+
+- gpu_sum/min/max now consult duckdb_vector_get_validity and skip NULL rows
+  (matches DuckDB's SQL semantics for SUM/MIN/MAX).
+- Verified: gpu_sum(10, NULL, 20, NULL, 5) = 35 (matches native sum).
+- All-NULL inputs return 0 instead of SQL NULL (known limitation, requires
+  output validity-mask manipulation; documented as TODO).
+
+GOAL.md restructured into three phases:
+- Phase 1 (DONE) — what's already in PRs / merged
+- Phase 2 (LAUNCH, 2 weeks) — community-extensions submission + aivibe.org
+  blog post (the user's primary publishing channel)
+- Phase 3 (ENHANCE, after week 2) — operators to add once user is
+  established as a consistent publisher (hash join, resident hooks, Metal
+  GROUP BY, hybrid planner, window functions, strings)
+
+Owner positioning saved: solving real problems, 30 min/day, aivibe.org.
+
+Macbook Claude instance: explicit instructions added pointing to Metal
+GROUP BY as the highest-leverage next move (would make the project the
+first SQL engine in the world with both CUDA and Metal GROUP BY working).
+
+* docs: fix theaivibe.org URL (double-prefix typo) + add link in README/GOAL
+
+* feat(ext): submission scaffolding + footer-append script (documented limit)
+
+- scripts/append_extension_footer.py: best-effort .duckdb_extension footer
+  appender. Documented as not-working against DuckDB 1.4.x — kept as
+  reference. Official path is duckdb-extension-template build pipeline
+  (Route B in COMMUNITY_EXT_SUBMISSION.md) or community-extensions CI
+  (Route A, recommended).
+
+User-facing artifacts left for the user to ship next session:
+  .private/COMMUNITY_EXT_SUBMISSION.md  description.yml + cover letter
+  .private/BLOG_POST_DRAFT_1.md         2000-word launch post draft
+  .private/REVIEW_THIS.md               5-min summary on next sit-down
+```
+singhpratech
+added 4 commits
+May 9, 2026 16:26
+perf(metal): cache GROUP BY MTLBuffers across calls
+…
+d66e4ff
+```
+Avoids vm_allocate / GPU MMU mapping cost per-call. At TPC-H SF1 (6M rows,
+96 MB allocations) saves ~5 ms per call after the first; at 200M rows
+(3.2 GB allocations) saves a much larger constant.
+
+Buffers grow on demand, never shrink. Same pattern the CUDA path uses.
+```
+docs(bench): TPC-H SF1 + 1B-row scale sweep on Metal
+…
+5eddb96
+```
+Adds two new sections to BENCHMARK.md:
+
+  1. TPC-H SF1 lineitem (the canonical CUDA benchmark):
+     - SUM(l_orderkey)        Metal kernel 158 GiB/s, wall 0.92ms vs CPU 0.58ms
+     - SUM(l_extendedprice)   Tied (no FP64 on Apple GPU; host fallback)
+     - SUM GROUP BY l_orderkey (1.5M unique groups)  CPU 32ms, Metal 69ms
+       (CUDA achieved 4.8x on this; Metal at this code quality loses 2.2x)
+
+  2. Synthetic int64 GROUP BY scale sweep up to 1 BILLION rows:
+     - 1M rows:    Metal wins 2.1x (the high-cardinality sweet spot)
+     - 10-1000M:   CPU wins 1.5-2.2x (bitonic O(N log^2 N) loses)
+
+The 1B-row run used ~32 GiB unified memory peak and finished cleanly on
+M4 Max in 17.7s (Metal) vs 8.2s (CPU). Architecture validated at scale;
+algorithm is the next bottleneck. GPU-resident radix sort is the next PR.
+```
+chore(sync): TPC-H + 1B sweep complete
+cf09417
+merge(bench): resolve BENCHMARK.md — keep PR #3 Metal scale-sweep + m…
+…
+34b6775
+```
+…ain's later sections
+```
+Hide details
+View details
+singhpratech
+merged commit 152246c
+into
+main
+May 9, 2026
+0 of 2 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+singhpratech
+deleted the
+feat/metal-groupby-sort
+branch
+May 9, 2026 20:38
+singhpratech
+mentioned this pull request
+May 9, 2026
+feat(metal): GPU-resident radix sort — Metal GROUP BY wins 2.5–3.9× at 1M–500M rows
+#5
+Merged
+4 tasks done
+singhpratech
+added a commit
+that referenced
+this pull request
+Aug 14, 2026
+feat(ext): resident-column SQL surface — GPU actually executes SQL re…
+…
+db758a9
+```
+…ductions
+
+Adds the upload-once/query-many path to the extension, the regime where the
+GPU genuinely wins (the streaming gpu_sum/min/max aggregates stay CPU-side by
+design — BENCHMARK.md 2026-07-19 showed per-query buffering loses 3x-110x):
+
+  gpu_upload(name, col)       aggregate: buffer + upload once, returns rows
+  gpu_sum_resident(name)      resident reductions, no per-query transfer
+  gpu_min_resident(name)      (BIGINT; f64 min/max not in the v1 ABI)
+  gpu_max_resident(name)
+  gpu_sum_resident_f64(name)
+  gpu_resident_info(name)     dtype/rows/device
+  gpu_last_stats()            dispatch + timing of last resident reduction
+  gpu_drop_resident(name)     free device memory
+
+Dispatch goes through HybridAggregator (Hot_GpuAlwaysWins when the column is
+device-resident; transparent CPU on GPU-less machines — LOAD-anywhere holds).
+The gpu_upload state is a 16-byte POD {magic, buf_id} keying a process-global
+pool, so raw-byte state copies (contract #1) duplicate an id, not an owning
+pointer; combine() copies from source without mutating it (contract #3).
+
+hybrid_planner (shared file, minimal change): f64 upload + resident sum now
+dispatch to the GPU when the wrapped backend is CUDA (full f64 support);
+Metal behavior unchanged — f64 stays CPU there (no IEEE-754 doubles).
+
+Measured (RTX 4090, DuckDB CLI v1.5.2, 10M-row BIGINT column):
+  native sum(v):            14 ms
+  gpu_sum_resident('v'):     1 ms   (kernel 0.154 ms, transfer 0.000 ms)
+  stats: backend=CUDA reason=Hot_GpuAlwaysWins
+
+Tests: new test/sql/gpu_resident.test (9 queries — upload/sum/min/max/f64/
+NULL-skip/native-match/info/drop/stats/empty-input); full SQL suite 69/69,
+unit tests 77/77. Note: test queries must reference the upload count u or
+DuckDB's unused-column elimination prunes the gpu_upload aggregate.
+```
+singhpratech
+mentioned this pull request
+Aug 14, 2026
+feat: CUDA registry build + resident-column SQL — GPU actually executes SQL reductions
+#57
+Merged
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

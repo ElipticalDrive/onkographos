@@ -1,0 +1,221 @@
+--- v004.md
++++ v005.md
+@@ -4,138 +4,115 @@
+ 
+ ## Overview
+-NanoVDB is a linear, GPU-optimized implementation of the OpenVDB sparse voxel structure that eliminates CPU-dependent memory pointers, enabling compact memory copying via `memcpy` and efficient voxel retrieval on the GPU [S1][S2, unofficial]. It solves the problem of transferring and sampling large, sparse volumetric datasets on graphics hardware by serializing the tree topology and data into a single contiguous memory block, supporting 0th to 3rd order interpolation and gradient computation [S1]. Unlike its parent OpenVDB, which supports dynamic modification, NanoVDB is immutable and optimized strictly for retrieval [S1], offering a 4–6× memory footprint reduction through variable bit-rate quantization [S2, unofficial].
++NanoVDB is a linear, GPU-optimized implementation of the OpenVDB sparse voxel data structure that eliminates CPU-dependent memory pointers, enabling compact memory copying and efficient random access on the GPU [S1][S2, unofficial]. It solves the problem of porting hierarchical, pointer-based VDB structures to graphics APIs (CUDA, OptiX, etc.) by serializing the tree into a contiguous, immutable memory block [S1][S2, unofficial]. Unlike its parent OpenVDB, which supports dynamic topology modifications, NanoVDB freezes the grid structure to maximize portability and performance, making it ideal for rendering and simulation workloads where the volume is static [S1][S4, unofficial].
+ 
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Input:** An OpenVDB grid containing active voxels and tree topology.
+-*   **Output:** A linear, 32-byte aligned memory buffer containing the serialized NanoVDB structure, ready for GPU transfer [S1].
++*   **Input:** An OpenVDB grid (mutable, pointer-based) or a set of active voxel coordinates.
++*   **Output:** A linear, 32-byte aligned memory buffer containing the serialized NanoVDB structure, ready for GPU transfer [S1][S4, unofficial].
+ 
+ **Data Structures and Layout:**
+-The NanoVDB structure is a shallow B+tree serialized into a single continuous block of memory [S2, unofficial][S3].
+-*   **Alignment:** The entire structure is 32-byte aligned [S1].
+-*   **Tree Topology:** Static. The tree consists of an unbounded root, internal nodes of size $32^3$ and $16^3$, and leaf nodes of size $8^3$ [S3].
+-*   **Node Entries:** Each node entry is either a pointer to a child node or a constant "tile" value [S3].
+-*   **Memory Layout:** Unlike OpenVDB, NanoVDB does not support trailing optional blind data or separate memory blocks; it is a strict serialized layout [S4].
++The NanoVDB structure is a shallow B+tree with a standardized node size progression [S4, unofficial]:
++1.  **Root:** Unbounded, containing a hash table of child pointers.
++2.  **Internal Nodes:** Two levels of internal nodes with sizes $32^3$ and $16^3$ [S3][S4, unofficial].
++3.  **Leaf Nodes:** Size $8^3$ (512 voxels) [S3][S4, unofficial].
+ 
+-**Key Encoding (Build Algorithm):**
+-The conversion process involves constructing 64-bit keys from voxel coordinates $(x, y, z)$ to map sparse voxels into the linear structure [S4].
+-1.  **Step 2 (Coordinate Encoding):** A 64-bit key is constructed from signed coordinates [S4]:
+-    *   Lower 21 bits (blue): Signed $x$ coordinate, right-shifted by 12 bits [S4].
+-    *   Next 21 bits (purple): Signed $y$ coordinate, right-shifted by 12 bits [S4].
+-    *   Upper 21 bits (green): Signed $z$ coordinate, right-shifted by 12 bits [S4].
+-2.  **Step 5 (Final Key Construction):** A unique 64-bit key is constructed for the final hash table entry [S4]:
+-    *   Lower 9 bits (gray): Offset local into leaf nodes ($2^9 = 512 = 8^3$) [S4].
+-    *   Next 12 bits (blue): Local offsets into lower nodes ($2^{12} = 4096 = 16^3$) [S4].
+-    *   Next 15 bits (purple): Local offsets into upper nodes ($2^{15} = 32768 = 32^3$) [S4].
+-    *   Upper 28 bits (green): Tile ID into the hash table of the root node [S4].
+-    *   *Constraint:* The 28-bit tile ID limits the root hash table to $2^{28} = 268,435,456$ entries [S4].
++The entire tree topology and data are serialized into a single continuous block of memory [S2, unofficial]. Leaf nodes and their associated data are allocated in a contiguous, linear storage span, avoiding the fragmented heap-based allocation of OpenVDB [S4, unofficial]. The memory layout is 32-byte aligned [S1].
+ 
+-**Conversion and Serialization Steps:**
+-1.  **Conversion:** Convert the source OpenVDB grid to NanoVDB using provided builtin tools. The resulting structure is linear in memory and immutable [S1].
+-2.  **Quantization:** Apply variable bit-rate quantization to leaf values to compress the volume data [S2, unofficial].
+-3.  **Dithering:** Apply dithering to the quantized values to randomize quantization noise, reducing visual artifacts [S2, unofficial].
+-4.  **Serialization:** Serialize the entire tree (topology and quantized data) into a single continuous block of memory [S2, unofficial].
+-5.  **Transfer:** Copy the linear buffer to GPU memory using `cudaMemcpy()` [S1].
++**Key Encoding:**
++The structure uses 64-bit keys to map voxel coordinates to tree nodes. The encoding differs between the build algorithm steps [S5]:
++*   **Step 2 (Coordinate Key):**
++    *   Lower 21 bits (blue): Signed $x$ coordinate, right-shifted by 12 bits.
++    *   Next 21 bits (purple): Signed $y$ coordinate, right-shifted by 12 bits.
++    *   Upper 21 bits (green): Signed $z$ coordinate, right-shifted by 12 bits.
++*   **Step 5 (Unique Key):**
++    *   Lower 9 bits (gray): Offset local into leaf nodes ($2^9 = 512 = 8^3$).
++    *   Next 12 bits (blue): Local offsets into lower nodes ($2^{12} = 4096 = 16^3$).
++    *   Next 15 bits (purple): Local offsets into upper nodes ($2^{15} = 32768 = 32^3$).
++    *   Upper 28 bits (green): Tile ID into the hash table of the root node.
++
++**Algorithm Steps:**
++1.  **Conversion:** Convert the mutable OpenVDB grid to NanoVDB using built-in tools. This process linearizes the structure [S1].
++2.  **Serialization:** Serialize the entire tree into a single continuous block of memory. The topology must be static [S2, unofficial].
++3.  **Compression (Optional):** Apply variable bit-rate quantization to leaf values, followed by dithering to randomize quantization noise. This compresses the volume data in-place or during serialization [S2, unofficial].
++4.  **Transfer:** Copy the linear buffer to the GPU using `cudaMemcpy()` [S1].
+ 
+ **Pseudocode:**
+ ```python
+ def convert_openvdb_to_nanovdb(openvdb_grid):
+-    """Converts an OpenVDB grid to a linear NanoVDB memory buffer."""
+-    if not is_valid_openvdb(openvdb_grid):
+-        raise ValueError("Invalid OpenVDB grid")
++    """
++    Converts an OpenVDB grid to a linear NanoVDB buffer.
++    """
++    # 1. Validate that the grid topology is static
++    if openvdb_grid.is_dynamic():
++        raise ValueError("NanoVDB requires static topology")
+ 
+-    linear_nodes = serialize_tree(openvdb_grid.root)
+-    quantized_leaves = quantize_values(linear_nodes.leaves)
+-    dithered_leaves = apply_dithering(quantized_leaves)
++    # 2. Linearize the tree structure
++    # The tree is converted from pointer-based nodes to a contiguous array
++    linear_buffer = serialize_tree(openvdb_grid)
+ 
+-    buffer_size = calculate_buffer_size(linear_nodes, dithered_leaves)
+-    buffer = allocate_aligned_memory(buffer_size, alignment=32)
++    # 3. Apply compression if enabled
++    if compression_enabled:
++        # Variable bit-rate quantization
++        quantized_values = quantize_leaf_values(linear_buffer.leaves, bits=8)
++        # Dithering to randomize quantization noise
++        dithered_values = apply_dithering(quantized_values)
++        linear_buffer.leaves = dithered_values
+ 
+-    copy_topology_to_buffer(linear_nodes, buffer)
+-    copy_quantized_data_to_buffer(dithered_leaves, buffer, len(linear_nodes) * 8)
++    # 4. Ensure 32-byte alignment
++    aligned_buffer = align_32_bytes(linear_buffer)
+ 
+-    return buffer
++    return aligned_buffer
+ 
+-def is_valid_openvdb(grid):
+-    return grid is not None and hasattr(grid, 'root')
++def sample_nanovdb(buffer, point):
++    """
++    Samples the NanoVDB volume at a given 3D point.
++    Supports 0th to 3rd order interpolation.
++    """
++    # 1. Convert world coordinates to grid coordinates
++    grid_coord = world_to_grid(point, buffer.transform)
+ 
+-def serialize_tree(root_node):
+-    nodes = []
+-    for entry in root_node.entries:
+-        if entry.is_child_pointer:
+-            nodes.extend(serialize_tree(entry.child))
+-        else:
+-            nodes.append({'type': 'tile', 'value': entry.tile_value})
+-    return {'topology': nodes, 'leaves': []}
++    # 2. Traverse the linearized tree to find the leaf node
++    # Since the tree is linear, this involves hashing or direct indexing
++    leaf_node = find_leaf_node(buffer, grid_coord)
+ 
+-def quantize_values(leaves):
+-    quantized = []
+-    for leaf in leaves:
+-        for voxel in leaf.active_voxels:
+-            quantized.append(round(voxel.value * 255))
+-    return quantized
++    # 3. Retrieve voxel value
++    # Use nearest neighbor, trilinear, or cubic interpolation
++    value = interpolate(leaf_node, grid_coord, order=3)
+ 
+-def apply_dithering(values):
+-    dithered = []
+-    for val in values:
+-        dithered.append(val + ((val % 2) * 0.5 - 0.25))
+-    return dithered
+-
+-def calculate_buffer_size(topology, leaves):
+-    return len(topology) * 8 + len(leaves) * 4
+-
+-def allocate_aligned_memory(size, alignment=32):
+-    return bytearray(size)
+-
+-def copy_topology_to_buffer(topology, buffer):
+-    for i, node in enumerate(topology):
+-        buffer[i * 8 : (i + 1) * 8] = node['value'].to_bytes(8, 'little')
+-
+-def copy_quantized_data_to_buffer(leaves, buffer, topology_size):
+-    offset = topology_size
+-    for i, leaf in enumerate(leaves):
+-        buffer[offset + i * 4 : offset + (i + 1) * 4] = leaf.to_bytes(4, 'little')
++    return value
+ ```
+ 
+ **Parameters:**
+-*   **Alignment:** 32 bytes [S1].
+-*   **Quantization Bits:** Not explicitly fixed in sources, but described as "variable bit-rate" [S2, unofficial].
+-*   **Interpolation Order:** Supports 0th to 3rd order interpolation [S1].
++*   **Alignment:** 32-byte aligned [S1].
++*   **Node Sizes:** Root (unbounded), Internal ($32^3, 16^3$), Leaf ($8^3$) [S3][S4, unofficial].
++*   **Interpolation Order:** 0th to 3rd order [S1].
+ 
+ **Edge Cases and Pitfalls:**
+-*   **Modification:** NanoVDB does not support arbitrary modification. It is optimized for retrieval/sampling only. Modification is rudimentary and limited to altering values of voxels that are already active in the VDB [S1].
+-*   **Static Topology:** The tree topology must be static. Dynamic tree modifications are not supported because the entire tree is serialized into a single continuous block of memory [S2, unofficial].
+-*   **Root Hash Table Limit:** The 28-bit tile ID imposes a limit of $2^{28}$ entries in the root hash table. While extremely unlikely to be exceeded (each entry spans $4096^3$ voxels), it is a hard constraint [S4].
+-*   **Precision:** Quantization introduces small errors. This is acceptable for rendering but may affect simulation accuracy [S2, unofficial].
++*   **Modification:** NanoVDB does not support arbitrary modification. It is optimized for retrieval/sampling only. Modification is rudimentary and limited to altering values of voxels that are already active [S1].
++*   **Topology Changes:** Initial NanoVDB supports no edits to grid topology (modifying the active voxel set) without rebuilding the grid from scratch [S4, unofficial].
++*   **Root Hash Table Limit:** The 28-bit tile ID imposes a limit of $2^{28} = 268,435,456$ entries in the root hash table. This is extremely unlikely to be exceeded since each entry corresponds to a child node of the root spanning an index domain of size $4096^3$ voxels [S5].
+ 
+ ## Subtopics
+ 
+ ### [NanoVDB Volume Loading and GPU Transfer](4997-nanovdb-volume-loading-and-gpu-transfer.md)
+-This method describes the process of reading a NanoVDB volume file from disk, validating its data type, and transferring the raw voxel data to GPU memory for rendering. It solves the problem of bridging the gap between the CPU-side NanoVDB linear representation and the GPU-side compute buffers required by ray marching or splatting kernels. It is distinct from general VDB loading because it operates on the linear, contiguous memory layout defined in [NanoVDB Linear Representation](1527-nanovdb-linear-representation.md), allowing for direct `memcpy`-style transfers without complex tree traversal on the CPU [G].
++This method describes the process of loading a sparse volume dataset stored in the NanoVDB format from disk into CPU memory and subsequently transferring it to the GPU for rendering or simulation. It solves the problem of bridging the gap between the serialized, linearized VDB data structure and the GPU's memory space, ensuring that the raw voxel data is correctly interpreted and uploaded. It differs from dense readers by operating directly on the linearized buffer provided by NanoVDB, which is optimized for GPU access, and differs from in-place sparse reading by potentially copying data into a managed buffer before GPU upload.
+ 
+ ### [Accelerated Sparse Convolutional Operators](9795-accelerated-sparse-convolutional-operators.md)
+-Accelerated Sparse Convolutional Operators are a set of GPU-optimized CUDA kernels designed to perform stencil-based convolutions on sparse voxel data stored in the NanoVDB format. The method solves the performance bottleneck of applying 3D convolutional filters to sparse grids by adapting the computational strategy to the local occupancy density and feature depth of the input data. It sets itself apart from generic sparse convolution libraries (like SpConv v2) by leveraging the inherent spatial locality of NanoVDB's linear indexing scheme and utilizing NVIDIA tensor cores for dense sub-blocks, thereby achieving higher compute bandwidth utilization on specific sparsity patterns.
++Accelerated Sparse Convolutional Operators are a set of GPU-optimized CUDA kernels designed to perform stencil-based convolutions on sparse voxel grids represented by the NanoVDB data structure. They address the performance bottleneck of applying 3D convolutional filters to sparse data by adapting the computation strategy to the local occupancy density and feature depth of the input grid. Unlike generic sparse convolution libraries that rely on gather-scatter paradigms, these operators exploit the linear locality of NanoVDB indices to use local densification in shared memory and tensor cores, achieving superior performance in leaf nodes with occupancy above 20% and high-occupancy brick regions.
+ 
+ ### NanoVDB Memory Layout
+-A serialized memory layout for NanoVDB, unlike OpenVDB, which supports trailing optional blind data (e.g., ML features) or separate memory blocks [S4]. The layout is strictly linear and 32-byte aligned [S1]. The 64-bit key breakdown for voxel coordinates in build algorithm step 2 encodes signed x, y, z coordinates right-shifted 12 bits into 21-bit fields each [S4]. In step 5, the 64-bit key encodes local offsets into leaf ($2^9$), lower ($2^{12}$), and upper ($2^{15}$) nodes, plus a 28-bit tile ID into the root hash table [S4]. The 28-bit tile ID imposes a limit of $2^{28}$ entries in the root hash table, though this is extremely unlikely to be exceeded since each entry corresponds to a child node of the root spanning an index domain of size $4096^3$ voxels [S4].
++A serialized memory layout for NanoVDB, unlike OpenVDB, which supports trailing optional blind data (e.g., ML features) or separate memory blocks [S5]. The layout is designed for efficient GPU access, with leaf nodes and their data allocated in a contiguous, linear storage span [S4, unofficial].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Conversion from OpenVDB is linear with respect to the number of active voxels and tree nodes [S4].
+-*   **Memory Complexity:** Memory footprint is reduced by 4–6× compared to OpenVDB representations [S2, unofficial]. The linear layout allows for efficient `memcpy` transfers, reducing CPU-GPU transfer overhead [S1].
+-*   **Measured Performance:** Fast, low-overhead, and on-the-fly decompression during rendering [S1]. Works well in incoherent Monte Carlo path tracing contexts [S1].
+-*   **Strengths:**
+-    *   GPU-optimized with no CPU address space dependencies [S1].
+-    *   Compact memory layout enables efficient transfer and caching [S1].
+-    *   Supports high-order interpolation and gradient computation [S1].
+-    *   Compatible with multiple graphics APIs (CUDA, DX12, OptiX, OpenGL, OpenCL, Vulkan, GLSL) [S2, unofficial].
+-*   **Limitations:**
+-    *   Immutable; no dynamic tree modifications [S2, unofficial].
+-    *   Rudimentary modification support (only active voxels) [S1].
+-    *   Quantization errors may affect precision-sensitive applications [S2, unofficial].
+-*   **When to Use:** Ideal for rendering and simulation applications where the volume data is static and large [S2, unofficial]. Suitable for film and simulation volumes, not game edits [S3].
+-*   **When Not to Use:** Not suitable for dynamic scenes requiring frequent tree modifications or arbitrary voxel insertion/deletion [S1].
++*   **Time Complexity:** Retrieval is $O(1)$ for active voxels due to linearized access, but requires tree traversal for sparse regions. Sampling is efficient due to cache-friendly linear storage [S4, unofficial].
++*   **Memory Complexity:** Memory footprint is reduced by 4–6× compared to OpenVDB representations, at the cost of small quantization errors [S2, unofficial].
++*   **Performance:** Optimized for GPU retrieval and on-the-fly decompression during rendering [S1]. It is more efficient in spatially coherent random access than OpenVDB on the CPU due to linearized, cache- and prefetch-friendly storage [S4, unofficial].
++*   **Strengths:** GPU compatibility, compact memory footprint, fast sampling, no external library dependencies [S2, unofficial].
++*   **Limitations:** No support for dynamic topology changes, rudimentary modification support, fixed node sizes [S1][S4, unofficial].
++*   **When to Use:** Ideal for rendering, simulation, and machine learning workloads where the volume is static and high-performance GPU access is required [S1][S4, unofficial].
++*   **When Not to Use:** Not suitable for applications requiring frequent topology modifications or dynamic voxel insertion/deletion [S4, unofficial].
+ 
+ ## Background
+-NanoVDB was introduced by Mattias Museth in 2021 as a linear, GPU-optimized implementation of OpenVDB [S1][S2, unofficial]. It addresses the limitations of OpenVDB, which relies on CPU-specific libraries and memory pointers, by providing a dependency-free C++/C99 implementation of the VDB tree structure [S2, unofficial]. The design is based on the shallow B+tree structure of VDB, which uses an unbounded root, internal nodes of $32^3$ and $16^3$, and $8^3$ leaves [S3]. NanoVDB is aimed at simulation and film volumes, porting the VDB structure to the GPU for ray tracing [S3]. It is used for on-the-fly decompression during rendering [S1].
++NanoVDB was introduced by Mattias Museth [Mus21] as a narrowly-scoped subset of OpenVDB aimed at maximizing portability for CPU/GPU, x86/ARM, and shading languages [S4, unofficial]. It freezes geometric sizes and replaces allocation-on-access with allocation-on-initialization [S4, unofficial]. The structure is a shallow B+tree, an extended brickmap design, and is aimed at simulation and film volumes, not game edits [S3]. It is used for on-the-fly decompression during rendering on the GPU [S1].
+ 
+ ## Sources
+@@ -143,3 +120,4 @@
+ [S2] NeuralVDB: High-resolution Sparse Volume Representation using Hierarchical Neural Networks | NVIDIA, https://www.youtube.com/watch?v=IfgeduMv_ns, fetched 2026-11-04 (unofficial)
+ [S3] https://github.com/theHimanshuShekhar/bhayanakvoxel/blob/research/voxel-data-structures/docs/research/voxel-data-structures.md, https://github.com/theHimanshuShekhar/bhayanakvoxel/blob/research/voxel-data-structures/docs/research/voxel-data-structures.md, fetched 2026-10-28
+-[S4] fVDB: A Deep-Learning Framework for Sparse, Large-Scale, and High-Performance Spatial Intelligence, https://research.nvidia.com/labs/prl/publication/williams2024fvdb/, fetched 2026-10-30+[S4] Dynamic GPU Sparse Grids and Voxel-sequential ..., https://research.nvidia.com/labs/prl/sifakis2026dynamic/dynamic_grids.pdf, fetched 2026-10-29 (unofficial)
++[S5] fVDB: A Deep-Learning Framework for Sparse, Large-Scale, and High-Performance Spatial Intelligence, https://research.nvidia.com/labs/prl/publication/williams2024fvdb/, fetched 2026-10-30

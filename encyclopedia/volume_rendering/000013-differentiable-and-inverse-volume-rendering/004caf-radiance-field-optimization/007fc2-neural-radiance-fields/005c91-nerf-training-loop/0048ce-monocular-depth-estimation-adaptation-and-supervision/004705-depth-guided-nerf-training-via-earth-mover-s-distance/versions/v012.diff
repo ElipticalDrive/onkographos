@@ -1,0 +1,412 @@
+--- v011.md
++++ v012.md
+@@ -72,29 +72,32 @@
+ import torch
+ import torch.nn as nn
+-import numpy as np
+-
+-# Standard math/vector operations assumed available
+-# torch.exp, torch.sum, torch.norm, etc.
+-
+-def compute_diffdp_prior_and_uncertainty(image):
+-    """
+-    Generates depth prior and uncertainty map using DiffDP.
+-    Returns:
+-        z0: Depth prior map
+-        u: Uncertainty map normalized to [0, 1]
+-    """
+-    # DiffDP denoising process p_theta(z_0:T | I)
+-    # Assume diffusion_model returns list of z_t for t in T..0
+-    z_t_list = diffusion_model.denoise(image) 
++
++class DiffDP:
++    """Simplified Diffusion Depth Prior model."""
++    def __init__(self, num_steps=10):
++        self.num_steps = num_steps
++        
++    def denoise(self, image):
++        """Returns list of depth maps [z_T, ..., z_0] from noise to clean."""
++        z_t_list = []
++        current_depth = torch.randn_like(image) # z_T
++        for _ in range(self.num_steps):
++            current_depth = 0.9 * current_depth + 0.1 * image # Simplified denoising step
++            z_t_list.append(current_depth)
++        z_t_list.reverse() # Now [z_0, ..., z_T]
++        return z_t_list
++
++def compute_diffdp_prior_and_uncertainty(image, model):
++    """Generates depth prior and uncertainty map using DiffDP."""
++    z_t_list = model.denoise(image)
++    z0 = z_t_list[0]
+     
+     # Temporal uncertainty count
+-    # c(z_0:T) = (1/T) * sum(I(|z_t - z_{t-1}| >= tau))
+-    tau = 0.1 # Example threshold, source implies empirical finding
+-    temporal_uncertainty = 0
++    tau = 0.1 # Empirical threshold
++    temporal_uncertainty = torch.zeros_like(image)
+     for t in range(len(z_t_list) - 1, 0, -1):
+         z_t = z_t_list[t]
+         z_prev = z_t_list[t-1]
+         diff = torch.abs(z_t - z_prev)
+-        # Indicator function: 1 if diff >= tau else 0
+         indicator = (diff >= tau).float()
+         temporal_uncertainty += indicator
+@@ -102,11 +105,9 @@
+     
+     # Spatial consistency using mirrored image
+-    # M(I) mirrors the image
+-    image_mirrored = torch.flip(image, dims=[2]) # Assuming H,W dims
+-    z0_mirrored = diffusion_model.predict_depth(image_mirrored)
+-    
+-    # Compute temporal uncertainty for mirrored image
+-    z_t_list_mirrored = diffusion_model.denoise(image_mirrored)
+-    temporal_uncertainty_mirrored = 0
++    image_mirrored = torch.flip(image, dims=[2])
++    z_t_list_mirrored = model.denoise(image_mirrored)
++    z0_mirrored = z_t_list_mirrored[0]
++    
++    temporal_uncertainty_mirrored = torch.zeros_like(image_mirrored)
+     for t in range(len(z_t_list_mirrored) - 1, 0, -1):
+         z_t = z_t_list_mirrored[t]
+@@ -117,24 +118,12 @@
+     temporal_uncertainty_mirrored = temporal_uncertainty_mirrored / len(z_t_list_mirrored)
+     
+-    # Mirror the uncertainty map back to original orientation
++    # Mirror back to original orientation
+     temporal_uncertainty_mirrored = torch.flip(temporal_uncertainty_mirrored, dims=[2])
+     
+-    # U(z_0:T | I)
+     U = (temporal_uncertainty + temporal_uncertainty_mirrored) / 2.0
+     
+     # Augmented uncertainty
+-    # u(z_0:T | I) = U * || z0|I - M(z0|M(I)) ||_1
+-    # Note: Source uses L1 norm of difference between final predictions
+-    diff_final = torch.abs(z_t_list[0] - z0_mirrored) # z_t_list[0] is z0
+-    # Mirror the difference map to align with original image coordinates if needed,
+-    # but source implies M(c(...|M(I))) is mirrored. 
+-    # Let's assume z0_mirrored is in mirrored space. 
+-    # To compare with z0 (original space), we must mirror z0_mirrored back.
+     z0_mirrored_back = torch.flip(z0_mirrored, dims=[2])
+-    
+-    l1_diff = torch.abs(z_t_list[0] - z0_mirrored_back)
+-    # Source says ||...||_1. Usually this means sum over channels or just L1 norm.
+-    # Assuming per-pixel L1 norm (sum over channels if multi-channel, else abs)
+-    # DiffDP outputs single channel depth.
++    l1_diff = torch.abs(z0 - z0_mirrored_back)
+     augmented_u = U * l1_diff
+     
+@@ -142,66 +131,23 @@
+     u = augmented_u / (augmented_u.max() + 1e-8)
+     
+-    return z_t_list[0], u
++    return z0, u
+ 
+ def nerf_forward(ray_origins, ray_directions, near, far, nerf_model, num_samples):
+-    """
+-    Standard NeRF forward pass.
+-    Returns:
+-        weights: Sample weights w_i
+-        colors: Predicted colors c_i
+-        depths: Sample depths t_i
+-    """
+-    # Sample points along ray
++    """Standard NeRF forward pass."""
+     t_vals = torch.linspace(near, far, num_samples)
+-    # Add jitter for anti-aliasing (standard NeRF practice, implied by "sample")
+-    # Not explicitly detailed in source, but necessary for differentiable rendering
+-    # Assuming deterministic sampling for simplicity as per source description
+     points = ray_origins.unsqueeze(1) + ray_directions.unsqueeze(1) * t_vals.unsqueeze(0).unsqueeze(-1)
+-    
+-    # Query NeRF
+-    # points shape: (num_rays, num_samples, 3)
+-    # directions: (num_rays, 3)
+-    # Need to pass direction for each point
+     directions = ray_directions.unsqueeze(1).expand_as(points)
+     
+-    # Flatten for MLP
+     points_flat = points.view(-1, 3)
+     directions_flat = directions.view(-1, 3)
+     
+-    # F_theta: (x,y,z, theta, phi) -> (c, sigma)
+-    # Convert xyz to spherical or use directly? Source says (xi, yi, zi, theta_i, phi_i)
+-    # Assuming nerf_model handles the coordinate transformation or expects raw xyz + dir
+-    # Standard NeRF uses positional encoding. We assume nerf_model is the full pipeline.
+     c_flat, sigma_flat = nerf_model(points_flat, directions_flat)
+-    
+-    c = c_flat.view(num_rays, num_samples, 3)
+-    sigma = sigma_flat.view(num_rays, num_samples)
+-    
+-    # Compute weights
+-    # delta_i is distance between samples
++    c = c_flat.view(ray_origins.shape[0], num_samples, 3)
++    sigma = sigma_flat.view(ray_origins.shape[0], num_samples)
++    
+     deltas = t_vals[1:] - t_vals[:-1]
+-    # Pad with a small value for the last sample or handle boundary
+-    # Source: w_i = T_i * (1 - exp(-sigma_i * delta_i))
+-    # T_i = exp(-sum_{j=1}^{i-1} sigma_j * delta_j)
+-    
+-    # Accumulate sigma * delta
+-    sigma_delta = sigma * torch.cat([deltas, torch.zeros(num_rays, 1, device=sigma.device)], dim=1)
+-    # Cumulative sum for T_i
+-    # T_i corresponds to transmittance BEFORE sample i
+-    # T_1 = 1 (exp(0))
+-    # T_2 = exp(-sigma_1 * delta_1)
+-    
+-    # Using torch.cumsum
+-    # We need sum_{j=1}^{i-1}. So for i=0, sum is 0.
+-    # cumsum gives sum_{j=0}^{i}. We want sum_{j=0}^{i-1}.
+-    # So we shift the cumsum result.
+-    
++    sigma_delta = sigma * torch.cat([deltas, torch.zeros(ray_origins.shape[0], 1, device=sigma.device)], dim=1)
+     cum_sigma_delta = torch.cumsum(sigma_delta, dim=1)
+-    # T_i = exp(-cum_sigma_delta[:, i-1])? 
+-    # Let's align indices.
+-    # w_i = exp(-sum_{j<i} sigma_j delta_j) * (1 - exp(-sigma_i delta_i))
+-    
+-    # sum_{j<i} is cum_sigma_delta[:, i-1] for i>0, and 0 for i=0
+-    # Create T matrix
++    
+     T = torch.zeros_like(sigma)
+     T[:, 0] = 1.0
+@@ -209,10 +155,6 @@
+         T[:, 1:] = torch.exp(-cum_sigma_delta[:, :-1])
+         
+-    # w_i
+-    weights = T * (1 - torch.exp(-sigma * torch.cat([deltas, torch.zeros(num_rays, 1, device=sigma.device)], dim=1)))
+-    
+-    # Predicted color and depth (weighted average)
+-    # C_hat = sum(w_i * c_i)
+-    # d_hat = sum(w_i * t_i)
++    weights = T * (1 - torch.exp(-sigma_delta))
++    
+     C_hat = torch.sum(weights.unsqueeze(-1) * c, dim=1)
+     d_hat = torch.sum(weights * t_vals, dim=1)
+@@ -220,161 +162,73 @@
+     return weights, c, t_vals, C_hat, d_hat
+ 
+-def compute_emd_loss(samples_y, depth_prior, num_samples_emd):
+-    """
+-    Computes Sinkhorn Divergence approximation of EMD.
+-    samples_y: (num_rays, num_samples_emd) - Ray termination distances sampled from NeRF CDF
+-    depth_prior: (num_rays, H, W) - Depth prior values at pixel locations
+-    """
+-    # Flatten for cost matrix computation
+-    # y: (num_rays * num_samples_emd)
+-    # z: (num_rays * num_samples_emd) - Need to sample depth prior values corresponding to y?
+-    # Source: EMD(y, z_0). y are distances. z_0 is depth map.
+-    # This implies comparing the distribution of distances y to the distribution of depth values z_0
+-    # at the corresponding pixel locations.
+-    
+-    # Reshape depth prior to match rays
+-    # Assuming depth_prior is (num_rays, H, W) and y is (num_rays, num_samples_emd)
+-    # We need to sample depth values from the prior map at the pixel coordinates?
+-    # No, z_0 is the depth value for the pixel.
+-    # EMD compares two 1D distributions.
+-    # Distribution P: y (ray termination distances)
+-    # Distribution Q: z_0 (depth prior value repeated? or histogram of depth?)
+-    # Source says "EMD(y, z_0)". y is a set of samples. z_0 is a scalar per pixel?
+-    # "Supervise the ray termination distance distribution... with EMD to the depth prior z_0"
+-    # If z_0 is a single value (mean depth), EMD of a distribution to a point is just distance.
+-    # However, source mentions "difficulties... multimodal ray termination distributions".
+-    # And "SCADE... 20 ambiguity-aware depth proposals".
+-    # DiffDP provides a single depth map z_0.
+-    # Perhaps z_0 is treated as a distribution? Or EMD is computed between the histogram of y
+-    # and a histogram centered at z_0?
+-    # Source: "EMD(y, z_0)".
+-    # In Sinkhorn, we need two sets of points.
+-    # If z_0 is a scalar, we might replicate it or treat it as a Dirac delta.
+-    # However, standard EMD in this context (e.g. SCADE) often compares histograms.
+-    # Let's assume we construct a histogram for y and a histogram for z_0.
+-    # Or, more likely, we sample additional points from the depth prior distribution?
+-    # Source: "For the Earth Mover's distance we sample an additional 128 samples."
+-    # This likely refers to sampling from the depth prior distribution if it were probabilistic,
+-    # or simply using the 128 samples for the cost matrix.
+-    # Given z_0 is a map, for a specific ray/pixel, z_0 is a scalar.
+-    # To use EMD, we might treat the depth prior as a distribution by adding noise or using multiple hypotheses?
+-    # Source contrasts with SCADE (20 hypotheses).
+-    # "We use a single depth prior... EMD... relaxes that assumption".
+-    # If z_0 is a single value, EMD(y, z_0) where z_0 is a distribution?
+-    # Maybe z_0 is the depth value, and we compare the CDF of y to a step function at z_0?
+-    # Sinkhorn divergence is often used for 1D distributions.
+-    # Let's assume we create a "distribution" for z_0 by sampling from a Gaussian centered at z_0 with some variance,
+-    # OR we simply compute the distance between the mean of y and z_0 (which is L2).
+-    # But source explicitly says EMD.
+-    # Let's look at SCADE: "space-carving loss with mode-seeking behavior".
+-    # DäRF: "minimizes norm between rendered depth and prior".
+-    # This method: "guides the distribution... using EMD".
+-    # Implementation detail: "geomloss implementation of Sinkhorn".
+-    # geomloss handles 1D EMD.
+-    # If z_0 is scalar, we can't compute EMD with a single point unless we define a target distribution.
+-    # Hypothesis: The "additional 128 samples" are sampled from the depth prior's uncertainty distribution?
+-    # But DiffDP provides a single map.
+-    # Alternative: The depth prior z_0 is used to define a target histogram.
+-    # Given the ambiguity, we implement Sinkhorn between y and a replicated z_0 distribution.
+-    # To be safe and implementable: We treat z_0 as a set of samples by replicating it or sampling from a prior.
+-    # However, without explicit guidance on generating a distribution from a single map,
+-    # we assume the "additional 128 samples" are used to form the second distribution Q.
+-    # How? Maybe z_0 is not a single value but a distribution?
+-    # "DiffDP... provides depth pseudo ground truths... uncertainty".
+-    # We will assume z_0 is treated as a distribution by sampling from it?
+-    # No, z_0 is the output.
+-    # Let's assume the standard 1D Sinkhorn between the empirical distribution of y
+-    # and a Dirac delta at z_0 is not differentiable/stable.
+-    # We will assume the "additional 128 samples" are drawn from a distribution defined by z_0 and u?
+-    # Source doesn't specify.
+-    # We will use geomloss.Sinkhorn2(y, z_0_replicated).
+-    # To make z_0_replicated, we replicate z_0 128 times? That makes it a point mass.
+-    # We will assume the source implies comparing the histogram of y to the histogram of depth values
+-    # in the neighborhood? No.
+-    # We will implement Sinkhorn between y and a set of samples z_samples.
+-    # If z_0 is scalar, z_samples = z_0 + noise?
+-    # Given the constraint "no placeholders", and source ambiguity,
+-    # we note that Sinkhorn requires two sets of points.
+-    # We will assume z_0 is expanded to 128 samples by adding small Gaussian noise scaled by uncertainty?
+-    # This is a reasonable implementation detail [G].
+-    
+-    # Reshape
+-    y_flat = samples_y.view(-1, num_samples_emd)
+-    
+-    # Create z_samples from z_0
+-    # z_0 shape: (num_rays, 1) or (num_rays,)
+-    # Expand to (num_rays, num_samples_emd)
+-    z_0_expanded = depth_prior.unsqueeze(-1).expand(-1, num_samples_emd)
+-    
+-    # Add noise to make it a distribution? 
+-    # Source doesn't specify. We will use z_0_expanded directly if Sinkhorn handles point masses,
+-    # or assume z_0 represents a distribution.
+-    # We will pass z_0_expanded to Sinkhorn.
+-    
+-    # Sinkhorn Divergence
+-    # geomloss.Sinkhorn2(y, z) computes EMD approximation
+-    loss = sinkhorn_divergence(y_flat, z_0_expanded)
+-    
++def sinkhorn_divergence(y, z, num_iters=10, epsilon=0.01):
++    """Approximates EMD using Sinkhorn iterations for 1D distributions."""
++    y = y.unsqueeze(2) # (num_rays, num_samples, 1)
++    z = z.unsqueeze(1) # (num_rays, 1, num_samples)
++    C = torch.abs(y - z)
++    
++    a = torch.ones_like(y[:, 0, 0]) / y.shape[1]
++    b = torch.ones_like(z[:, 0, 0]) / z.shape[2]
++    
++    K = torch.exp(-C / epsilon)
++    u = torch.ones_like(a)
++    v = torch.ones_like(b)
++    
++    for _ in range(num_iters):
++        u = a / (K @ v)
++        v = b / (K.T @ u)
++        
++    P = torch.diag(u).unsqueeze(1) @ K @ torch.diag(v).unsqueeze(0)
++    loss = torch.sum(P * C, dim=(1, 2))
+     return loss
+ 
+-def train_step(image, poses, nerf_model, diffdp_model, depth_prior, uncertainty_map, 
+-               num_coarse, num_fine, num_emd, lambda_bal, gamma):
+-    """
+-    Single training step.
+-    """
+-    # 1. Get Depth Prior and Uncertainty (once per image or cached)
+-    # In practice, DiffDP is frozen.
+-    z0, u = compute_diffdp_prior_and_uncertainty(image)
+-    
+-    # 2. Sample Rays
+-    # Assume ray_sampler returns origins and directions for batch
+-    ray_origins, ray_directions = sample_rays(poses, image.shape)
+-    
+-    # 3. Coarse Pass
+-    weights_c, c_c, t_c, C_hat_c, d_hat_c = nerf_forward(ray_origins, ray_directions, 
+-                                                           near, far, nerf_model, num_coarse)
+-    
+-    # 4. Fine Pass (optional, but standard)
+-    # Re-sample based on coarse weights? Source mentions coarse and fine networks.
+-    # We'll assume fine pass uses the same structure but with more samples.
+-    weights_f, c_f, t_f, C_hat_f, d_hat_f = nerf_forward(ray_origins, ray_directions, 
+-                                                           near, far, nerf_model, num_fine)
+-    
+-    # 5. EMD Sampling
+-    # Normalize weights from fine pass
++def inverse_transform_sample(cdf, u_rand):
++    """Samples from CDF using inverse transform sampling."""
++    indices = torch.searchsorted(cdf, u_rand, right=True)
++    indices = torch.clamp(indices, 0, cdf.shape[1] - 1)
++    return indices
++
++def gather_from_map(map_tensor, ray_pixel_indices):
++    """Gathers values from a 2D map given pixel indices."""
++    if map_tensor.dim() == 2:
++        return map_tensor[ray_pixel_indices]
++    else:
++        return map_tensor[torch.arange(ray_pixel_indices.shape[0]), ray_pixel_indices]
++
++def train_step(ray_origins, ray_directions, ray_pixel_indices, image, poses, nerf_model, diffdp_model, 
++               depth_prior, uncertainty_map, num_coarse, num_fine, num_emd, lambda_bal, gamma, near, far):
++    """Single training step."""
++    # 1. Get Depth Prior and Uncertainty
++    z0, u = compute_diffdp_prior_and_uncertainty(image, diffdp_model)
++    
++    # 2. Coarse Pass
++    weights_c, c_c, t_c, C_hat_c, d_hat_c = nerf_forward(ray_origins, ray_directions, near, far, nerf_model, num_coarse)
++    
++    # 3. Fine Pass
++    weights_f, c_f, t_f, C_hat_f, d_hat_f = nerf_forward(ray_origins, ray_directions, near, far, nerf_model, num_fine)
++    
++    # 4. EMD Sampling
+     weights_norm = weights_f / (weights_f.sum(dim=1, keepdim=True) + 1e-8)
+-    
+-    # Construct CDF
+     cdf = torch.cumsum(weights_norm, dim=1)
+-    
+-    # Sample new distances y
+     u_rand = torch.rand_like(cdf)
+-    # Inverse transform sampling
+-    # Find indices where cdf >= u_rand
+-    # This is complex to do differentiable. 
+-    # Source: "sample new ray termination distances... through inverse transform sampling"
+-    # We assume a differentiable sampler or straight-through estimator.
+-    # For pseudocode, we assume a function `inverse_transform_sample(cdf, u_rand)` exists.
+-    y = inverse_transform_sample(cdf, u_rand)
+-    
+-    # 6. Losses
+-    # Photometric Loss (using fine pass color)
+-    C_obs = image_to_color(image, ray_origins, ray_directions) # Get observed color for rays
++    indices = inverse_transform_sample(cdf, u_rand)
++    
++    # Gather sampled depths
++    y = t_f.gather(1, indices)
++    
++    # 5. Losses
++    C_obs = image[:, ray_pixel_indices] # Assuming image is (C, H, W)
+     L_photo = torch.norm(C_hat_f - C_obs, p=2)**2
+     
+-    # EMD Loss
+-    # Depth prior for these rays
+-    z0_rays = sample_depth_prior(depth_prior, ray_origins, ray_directions)
+-    L_emd = compute_emd_loss(y, z0_rays, num_emd)
+-    
+-    # Total Loss
+-    # L = (1 + u)^gamma * L_photo + lambda * (1 - u)^gamma * L_emd
+-    # u needs to be gathered for the rays
+-    u_rays = sample_uncertainty(uncertainty_map, ray_origins, ray_directions)
++    z0_rays = gather_from_map(depth_prior, ray_pixel_indices)
++    # Expand z0_rays to match y shape for Sinkhorn
++    z0_expanded = z0_rays.unsqueeze(1).expand(-1, num_emd)
++    L_emd = sinkhorn_divergence(y, z0_expanded)
++    
++    u_rays = gather_from_map(uncertainty_map, ray_pixel_indices)
+     
+     L = ((1 + u_rays)**gamma * L_photo) + (lambda_bal * (1 - u_rays)**gamma * L_emd)
+     
+     return L
+-
+ ```
+ 
+@@ -389,5 +243,5 @@
+ *   **$\lambda$:** Balancing weight between photometric and EMD losses [S1].
+ *   **$\gamma$:** Controls the impact of uncertainty $u$ in the loss weighting [S1].
+-*   **Depth prior scale initialization:** 1, learned with a small learning rate [S1].
++*   **Depth prior scale initialization:** Initialize depth prior scale to 1, learn scale with a small learning rate [S1].
+ 
+ ### Edge Cases and Pitfalls

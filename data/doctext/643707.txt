@@ -1,0 +1,5176 @@
+# MiniGSRenderer
+
+A minimal Gaussian Splat renderer with both CPU and CUDA paths, plus interactive viewers.
+
+![render result](img/train.png)
+## Quick Start
+
+```bash
+# Configure and build (Windows example)
+cmake -S . -B build
+cmake --build build --config Release
+
+# Binaries are in build/Release
+```
+
+## Apps
+
+- **MiniGSRenderer.exe**: Offline renderer (CPU or CUDA) saving PNG output.
+  - Usage:
+    ```bash
+    MiniGSRenderer.exe --scene <file.ply> --output <out.png> [--camera_config cameras.json] [--cam_id N] [--cuda]
+    ```
+  - Examples:
+    ```bash
+    MiniGSRenderer.exe --scene train.ply --output out.png --camera_config cameras.json --cam_id 2
+    MiniGSRenderer.exe --scene train.ply --output out_cuda.png --camera_config cameras.json --cam_id 2 --cuda
+    ```
+
+- **viewer_main.exe**: Interactive viewer with real-time reprojection and CUDA PBO display.
+  - Usage:
+    ```bash
+    viewer_main.exe <file.ply> [camera_config.json] [camera_id]
+    ```
+  - Controls: WASD move, Q/E up/down, Shift for speed, Mouse to look, ESC to quit.
+
+- **viewer_progressive.exe**: Interactive progressive viewer that reveals splats from the screen center outward.
+  - Usage (same args as viewer_main):
+    ```bash
+    viewer_progressive.exe <file.ply> [camera_config.json] [camera_id]
+    ```
+
+## Camera Config (JSON)
+
+Cameras are stored as a top-level array. Each entry has `id`, `width`, `height`, `position` (3 floats), `rotation` (3×3 rows, camera-to-world, row-major), and intrinsics `fx`, `fy`.
+
+```json
+[
+  {
+    "id": 2,
+    "img_name": "00017",
+    "width": 1959,
+    "height": 1090,
+    "position": [-0.77375337, -0.33642719, -2.93589694],
+    "rotation": [
+      [0.99988134, 0.01374238, -0.00696055],
+      [-0.01426837, 0.99651294, -0.08220929],
+      [0.00580653, 0.08229885, 0.99659078]
+    ],
+    "fy": 1164.6601,
+    "fx": 1159.5881
+  }
+]
+```
+
+Notes:
+- `rotation` is camera-to-world in row-major format; the viewer constructs `c2w` and sets `view = inverse(c2w)`.
+- `proj` is built from `fy`, `width`, and `height`.
+- The interactive viewers also sync the `gs::FpsCamera` position, yaw/pitch (derived from `forward`), and FOV from `fy`.
+
+## CPU vs GPU Rendering
+
+- **CPU Path**
+  - Projects 3D Gaussian splats to screen splats, sorts for visibility, and rasterizes on the CPU.
+  - Deterministic and simple to debug; suitable for offline rendering.
+
+- **CUDA Path**
+  - Uploads scene-static data (positions, SH colors, etc.) to the GPU.
+  - In `MiniGSRenderer.exe`, renders to a float RGB buffer then saves PNG.
+  - In `viewer_main.exe`, renders directly into a CUDA-mapped PBO and updates an OpenGL texture for display.
+  - Offers significantly higher throughput for large splat sets.
+
+## Build Details
+
+- Requires: CMake, a C++17 compiler, GLM, GLFW, GLAD, CUDA toolkit (for GPU path), and nlohmann_json.
+- Windows builds place executables in `build/Release`.
+
+## License
+
+MIT License. See [LICENSE](LICENSE).
+
+### src/camera.cpp
+```
+#include "gs/camera.h"
+#include <glm/gtc/matrix_transform.hpp>
+#include <nlohmann/json.hpp>
+#include <fstream>
+#include <iostream>
+#include <cmath>
+
+namespace gs {
+
+bool Camera::loadConfigFromFile(const std::string& path, int camId, CameraConfig& out) {
+    std::ifstream in(path);
+    if (!in.is_open()) {
+        std::cerr << "Failed to open camera config: " << path << "\n";
+        return false;
+    }
+
+    nlohmann::json j;
+    try {
+        in >> j;
+    }
+    catch (const std::exception& e) {
+        std::cerr << "Failed to parse camera config JSON: " << e.what() << "\n";
+        return false;
+    }
+
+    if (!j.is_array()) {
+        std::cerr << "Camera config must be a JSON array of camera objects.\n";
+        return false;
+    }
+
+    bool found = false;
+    for (const auto& cam : j) {
+        if (!cam.contains("id")) continue;
+        int id = cam["id"].get<int>();
+        if (id != camId) continue;
+
+        if (!cam.contains("position") || !cam.contains("rotation") ||
+            !cam.contains("fx") || !cam.contains("fy") ||
+            !cam.contains("width") || !cam.contains("height")) {
+            std::cerr << "Camera entry missing required fields (id=" << camId << ").\n";
+            return false;
+        }
+
+        auto pos = cam["position"];
+        auto rot = cam["rotation"];
+
+        if (!pos.is_array() || pos.size() != 3 || !rot.is_array() || rot.size() != 3 ||
+            !rot[0].is_array() || !rot[1].is_array() || !rot[2].is_array()) {
+            std::cerr << "Camera entry has invalid position or rotation format.\n";
+            return false;
+        }
+
+        out.position = glm::vec3(
+            static_cast<float>(pos[0].get<double>()),
+            static_cast<float>(pos[1].get<double>()),
+            static_cast<float>(pos[2].get<double>())
+        );
+
+        // rotation provided as 3x3 row-major matrix (camera-to-world).
+        // Columns: right, up, forward.
+        out.rotation_c2w = glm::mat3(1.0f);
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 3; ++c) {
+                out.rotation_c2w[c][r] = static_cast<float>(rot[r][c].get<double>());
+            }
+        }
+
+        out.fx = static_cast<float>(cam["fx"].get<double>());
+        out.fy = static_cast<float>(cam["fy"].get<double>());
+        out.width = cam["width"].get<int>();
+        out.height = cam["height"].get<int>();
+
+        found = true;
+        break;
+    }
+
+    if (!found) {
+        std::cerr << "Camera id " << camId << " not found in config." << std::endl;
+        return false;
+    }
+
+    return true;
+}
+
+glm::mat4 Camera::buildViewMatrix(const CameraConfig& cam) {
+    glm::vec3 right   = glm::vec3(cam.rotation_c2w[0][0], cam.rotation_c2w[0][1], cam.rotation_c2w[0][2]);
+    glm::vec3 up      = glm::vec3(cam.rotation_c2w[1][0], cam.rotation_c2w[1][1], cam.rotation_c2w[1][2]);
+    glm::vec3 forward = glm::vec3(cam.rotation_c2w[2][0], cam.rotation_c2w[2][1], cam.rotation_c2w[2][2]);
+
+    glm::vec3 cam_target = cam.position + forward;
+    return glm::lookAt(cam.position, cam_target, up);
+}
+
+glm::mat4 Camera::buildProjectionMatrix(const CameraConfig& cam) {
+    float aspect = static_cast<float>(cam.width) / static_cast<float>(cam.height);
+    float fov_y = 2.0f * std::atan(static_cast<float>(cam.height) / (2.0f * cam.fy));
+    return glm::perspective(fov_y, aspect, 0.01f, 100.0f);
+}
+
+RenderCamera Camera::getDefaultCamera() {
+    RenderCamera outCam;
+    outCam.width = 1959;
+    outCam.height = 1090;
+    outCam.position = glm::vec3(
+        2.2517861865205795f,
+        0.3663530997455256f,
+        3.8251153433115346f
+    );
+
+    glm::vec3 forward(
+        -0.32975178298961f,
+        0.04662275181511159f,
+        -0.942915733577693f
+    );
+
+    glm::vec3 up(
+        0.08904122545822853f,
+        0.9958634384862263f,
+        0.01810171415328269f
+    );
+
+    glm::vec3 cam_target = outCam.position + forward;
+    outCam.view = glm::lookAt(outCam.position, cam_target, up);
+
+    float fov_y_deg = 50.3f;
+    outCam.proj = glm::perspective(
+        glm::radians(fov_y_deg),
+        static_cast<float>(outCam.width) / static_cast<float>(outCam.height),
+        0.01f,
+        100.0f
+    );
+
+    return outCam;
+}
+
+bool Camera::setupRenderCamera(const std::string& configFile, int camId, RenderCamera& outCam) {
+    if (!configFile.empty()) {
+        if (camId < 0) {
+            std::cerr << "--cam_id must be provided when using --camera_config" << std::endl;
+            return false;
+        }
+
+        CameraConfig cam;
+        if (!loadConfigFromFile(configFile, camId, cam)) {
+            return false;
+        }
+
+        outCam.width = cam.width;
+        outCam.height = cam.height;
+        outCam.position = cam.position;
+        outCam.view = buildViewMatrix(cam);
+        outCam.proj = buildProjectionMatrix(cam);
+
+        std::cout << "Loaded camera id=" << camId << " (" << cam.width << "x" << cam.height
+                  << ", fx=" << cam.fx << ", fy=" << cam.fy << ")" << std::endl;
+        std::cout << "Camera position: (" << outCam.position.x << ", " << outCam.position.y << ", " << outCam.position.z << ")" << std::endl;
+        return true;
+    }
+
+    // Default camera fallback
+    outCam = getDefaultCamera();
+    std::cout << "Using default camera. Position: (" << outCam.position.x << ", " << outCam.position.y << ", " << outCam.position.z << ")" << std::endl;
+    return true;
+}
+
+} // namespace gs
+```
+
+### src/cpu_rasterizer.cpp
+```
+#include "cpu_rasterizer.h"
+#include "gs/projection.h"
+#include "gs/screen_splat.h"
+#include "gs/ellipse.h"
+#include "gs/sh_color.h"
+#include "gs/ply_loader.h"
+#include "gs/profiler.h"
+#include <algorithm>
+#include <cmath>
+#include <iostream>
+#if defined(GS_ENABLE_IMAGE_WRITE)
+#include <stb_image_write.h>
+#endif
+
+namespace CpuRasterizer {
+
+Rasterizer::Rasterizer() {}
+
+Rasterizer::~Rasterizer() {}
+
+bool Rasterizer::render(
+    const std::string& ply_path,
+    const std::string& output_path,
+    const glm::mat4& view,
+    const glm::mat4& proj,
+    int width,
+    int height,
+    const glm::vec3& camera_pos
+) {
+    // Enable SH color evaluation
+    gs::setSHEvaluationEnabled(true);
+    std::cout << "SH color evaluation: ENABLED (temporarily using DC fallback)" << std::endl;
+
+    // Load Gaussian Splats from PLY file
+    std::vector<gs::GaussianSplat> splats = gs::loadGaussianPly(ply_path);
+    
+    if (splats.empty()) {
+        std::cerr << "Failed to load PLY file or file is empty!" << std::endl;
+        return false;
+    }
+
+    std::cout << "Loaded " << splats.size() << " Gaussian splats." << std::endl;
+
+    // Project to screen space (with ellipse parameters)
+    std::vector<gs::ScreenSplat> projected;
+    if (!projectSplats(splats, view, proj, width, height, projected)) {
+        return false;
+    }
+
+    // Sort by depth (back-to-front)
+    sortByDepth(projected);
+
+    // Debug statistics
+    float avg_radius = 0.0f;
+    float max_sx = -999, min_sx = 999, max_sy = -999, min_sy = 999;
+    
+    for (const auto& sp : projected) {
+        avg_radius += sp.radius_px;
+        max_sx = std::max(max_sx, sp.sx);
+        min_sx = std::min(min_sx, sp.sx);
+        max_sy = std::max(max_sy, sp.sy);
+        min_sy = std::min(min_sy, sp.sy);
+    }
+    
+    if (!projected.empty()) {
+        avg_radius /= projected.size();
+        std::cout << "Average splat radius: " << avg_radius << " pixels\n";
+        std::cout << "Screen X range: [" << min_sx << ", " << max_sx << "]\n";
+        std::cout << "Screen Y range: [" << min_sy << ", " << max_sy << "]\n";
+        std::cout << "Depth range: [" << projected.back().depth << ", " << projected.front().depth << "]\n";
+    }
+
+    // Rasterize
+    std::vector<FloatPixel> framebuffer;
+    if (!rasterize(projected, width, height, camera_pos, framebuffer)) {
+        return false;
+    }
+
+    // Save output
+    if (!saveFramebuffer(framebuffer, width, height, output_path)) {
+        return false;
+    }
+
+    return true;
+}
+
+bool Rasterizer::projectSplats(
+    const std::vector<gs::GaussianSplat>& splats,
+    const glm::mat4& view,
+    const glm::mat4& proj,
+    int width,
+    int height,
+    std::vector<gs::ScreenSplat>& out_projected
+) {
+    out_projected.reserve(splats.size());
+
+    for (size_t i = 0; i < splats.size(); ++i) {
+        const auto& s = splats[i];
+        gs::ScreenSplat sp;
+        
+        // Use ellipse projection instead of simple point projection
+        if (!gs::projectToScreenEllipse(s, view, proj, width, height, sp))
+            continue;
+
+        sp.gaussian_id = static_cast<int>(i);
+
+        out_projected.push_back(sp);
+    }
+
+    // std::cout << "Projected " << out_projected.size() << " visible splats.\n";
+    return true;
+}
+
+void Rasterizer::sortByDepth(std::vector<gs::ScreenSplat>& splats) {
+    std::sort(splats.begin(), splats.end(),
+        [](const gs::ScreenSplat& a, const gs::ScreenSplat& b) {
+            return a.depth > b.depth;
+        });
+    // std::cout << "Sorted " << splats.size() << " splats by depth (back-to-front).\n";
+}
+
+bool Rasterizer::rasterize(
+    const std::vector<gs::ScreenSplat>& projected,
+    int width,
+    int height,
+    const glm::vec3& camera_pos,
+    std::vector<FloatPixel>& out_framebuffer
+) {
+    // Initialize framebuffer
+    const float bgColor = 30.0f / 255.0f;
+    out_framebuffer.assign(width * height, {bgColor, bgColor, bgColor, 0.0f});
+
+    // Rasterize each splat
+    for (const auto& sp : projected) {
+        const gs::GaussianSplat& s = *sp.src;
+
+        // Calculate bounding box in screen space
+        int x0 = std::max(0,          static_cast<int>(std::floor(sp.sx - sp.radius_px)));
+        int x1 = std::min(width - 1,  static_cast<int>(std::ceil(sp.sx + sp.radius_px)));
+        int y0 = std::max(0,          static_cast<int>(std::floor(sp.sy - sp.radius_px)));
+        int y1 = std::min(height - 1, static_cast<int>(std::ceil(sp.sy + sp.radius_px)));
+
+        // Evaluate view-dependent color using SH
+        glm::vec3 view_dir = glm::normalize(camera_pos - s.position_ws);
+        glm::vec3 color = gs::evalSHColor(s, view_dir);
+
+        // Clamp color to ensure valid range before premultiplication
+        color = glm::clamp(color, 0.0f, 1.0f);
+
+        // Rasterize pixels within the bounding box
+        for (int y = y0; y <= y1; ++y) {
+            for (int x = x0; x <= x1; ++x) {
+                // Compute offset from splat center
+                glm::vec2 d(
+                    (x + 0.5f) - sp.sx,
+                    (y + 0.5f) - sp.sy
+                );
+
+                // Mahalanobis distance squared: d^T * Σ^{-1} * d
+                glm::vec2 tmp = sp.cov_inv * d;
+                float r2 = glm::dot(d, tmp);
+
+                // Elliptical Gaussian weight
+                float w = std::exp(-0.5f * r2);
+
+                // Skip very small weights for performance
+                if (w < 1e-4f) continue;
+
+                // Calculate final alpha
+                float alpha = s.opacity * w;
+                
+                // Skip almost transparent pixels
+                if (alpha <= 1.0f / 255.0f) continue; 
+
+                // Premultiplied Alpha Blending
+                int idx = y * width + x;
+                FloatPixel& dst = out_framebuffer[idx];
+
+                // Pre-multiply source color
+                float src_a = alpha;
+                float src_r = color.r * src_a;
+                float src_g = color.g * src_a;
+                float src_b = color.b * src_a;
+
+                // Calculate transmission factor
+                float inv_src_a = 1.0f - src_a;
+
+                // Accumulate
+                dst.r = src_r + dst.r * inv_src_a;
+                dst.g = src_g + dst.g * inv_src_a;
+                dst.b = src_b + dst.b * inv_src_a;
+                dst.a = src_a + dst.a * inv_src_a; 
+            }
+        }
+    }
+
+    std::cout << "✔ Ellipse rasterization with SH colors complete.\n";
+    return true;
+}
+
+#if defined(GS_ENABLE_IMAGE_WRITE)
+bool Rasterizer::saveFramebuffer(
+    const std::vector<FloatPixel>& framebuffer,
+    int width,
+    int height,
+    const std::string& output_path
+) {
+    std::vector<unsigned char> outBytes(framebuffer.size() * 3);
+    for (size_t i = 0; i < framebuffer.size(); ++i) {
+        const FloatPixel& p = framebuffer[i];
+        int idx = static_cast<int>(i * 3);
+        outBytes[idx + 0] = static_cast<unsigned char>(std::clamp(p.r, 0.0f, 1.0f) * 255.0f);
+        outBytes[idx + 1] = static_cast<unsigned char>(std::clamp(p.g, 0.0f, 1.0f) * 255.0f);
+        outBytes[idx + 2] = static_cast<unsigned char>(std::clamp(p.b, 0.0f, 1.0f) * 255.0f);
+    }
+
+    double save_png_ms = 0.0;
+    int ok = 0;
+    {
+        ScopedTimer timer("save_png", &save_png_ms);
+        ok = stbi_write_png(output_path.c_str(), width, height, 3, outBytes.data(), width * 3);
+    }
+
+    if (ok) {
+        std::cout << "Saved: " << output_path << std::endl;
+        return true;
+    } else {
+        std::cout << "Failed to save PNG!" << std::endl;
+        return false;
+    }
+}
+#else
+bool Rasterizer::saveFramebuffer(
+    const std::vector<FloatPixel>& framebuffer,
+    int width,
+    int height,
+    const std::string& output_path
+) {
+    (void)framebuffer;
+    (void)width;
+    (void)height;
+    (void)output_path;
+    std::cout << "[Info] Image saving disabled for this build (no STB)." << std::endl;
+    return true;
+}
+#endif
+
+bool Rasterizer::prepareForCuda(
+    const std::string& ply_path,
+    const glm::mat4& view,
+    const glm::mat4& proj,
+    int width,
+    int height,
+    std::vector<gs::GaussianSplat>& out_splats,
+    std::vector<gs::ScreenSplat>& out_screen_splats
+) {
+    std::cout << "🔄 CPU Preprocessing for CUDA V1..." << std::endl;
+
+    double t_load_ms = 0.0;
+    double t_project_ms = 0.0;
+    double t_sort_ms = 0.0;
+
+    // Load Gaussian Splats from PLY
+    {
+        ScopedTimer timer("load_ply", &t_load_ms);
+        out_splats = gs::loadGaussianPly(ply_path);
+    }
+    std::vector<gs::GaussianSplat>& splats = out_splats;
+    
+    if (splats.empty()) {
+        std::cerr << "Failed to load PLY file or file is empty!" << std::endl;
+        return false;
+    }
+
+    std::cout << "Loaded " << splats.size() << " Gaussian splats." << std::endl;
+
+    // Project to screen space
+    {
+        ScopedTimer timer("project_splats", &t_project_ms);
+        if (!projectSplats(splats, view, proj, width, height, out_screen_splats)) {
+            return false;
+        }
+    }
+
+    // Sort by depth (back-to-front)
+    {
+        ScopedTimer timer("sort_by_depth", &t_sort_ms);
+        sortByDepth(out_screen_splats);
+    }
+
+#if ENABLE_PROFILING
+    double cpu_total_ms = t_load_ms + t_project_ms + t_sort_ms;
+    std::printf("[Profile] total_cpu_preprocess: %.3f ms | splats: %zu -> %zu | res: %dx%d\n",
+                cpu_total_ms,
+                splats.size(),
+                out_screen_splats.size(),
+                width,
+                height);
+#endif
+
+    std::cout << "✅ CPU preprocessing complete: " 
+              << out_screen_splats.size() << " splats ready for CUDA" << std::endl;
+
+    return true;
+}
+
+bool Rasterizer::reprojectSplats(
+    const std::vector<gs::GaussianSplat>& splats,
+    const glm::mat4& view,
+    const glm::mat4& proj,
+    int width,
+    int height,
+    std::vector<gs::ScreenSplat>& out_screen_splats
+) {
+    // Clear previous frame's splats before reprojecting
+    out_screen_splats.clear();
+    
+    // Reproject with new view/proj matrices
+    if (!projectSplats(splats, view, proj, width, height, out_screen_splats)) {
+        return false;
+    }
+
+    // Re-sort by depth
+    sortByDepth(out_screen_splats);
+
+    return true;
+}
+
+} // namespace CpuRasterizer
+```
+
+### src/cpu_rasterizer.h
+```
+#pragma once
+
+#include <vector>
+#include <string>
+#include <glm/glm.hpp>
+#include "gs/gaussian.h"
+#include "gs/screen_splat.h"
+
+namespace CpuRasterizer {
+
+/**
+ * CPU-based Gaussian Splatting Rasterizer.
+ * Handles projection, rasterization, and output of Gaussian splats on CPU.
+ */
+class Rasterizer {
+public:
+    Rasterizer();
+    ~Rasterizer();
+
+    /**
+     * Render Gaussian splats from a PLY file.
+     * @param ply_path Path to the input PLY file containing Gaussian splats.
+     * @param output_path Path to save the output PNG image.
+     * @param view View matrix for the camera.
+     * @param proj Projection matrix for the camera.
+     * @param width Output framebuffer width.
+     * @param height Output framebuffer height.
+     * @param camera_pos Camera position in world space.
+     * @return true if rendering succeeded, false otherwise.
+     */
+    bool render(
+        const std::string& ply_path,
+        const std::string& output_path,
+        const glm::mat4& view,
+        const glm::mat4& proj,
+        int width,
+        int height,
+        const glm::vec3& camera_pos
+    );
+
+    /**
+     * Prepare screen-space splats for CUDA rendering.
+     * Projects gaussians, computes 2D conics, and sorts by depth.
+     * This is the CPU preprocessing step for CUDA V1 rendering.
+     * 
+     * @param ply_path Path to input PLY file
+     * @param view View matrix
+     * @param proj Projection matrix
+     * @param width Image width
+     * @param height Image height
+     * @param out_screen_splats Output: projected screen-space splats
+     * @return true on success
+     */
+    bool prepareForCuda(
+        const std::string& ply_path,
+        const glm::mat4& view,
+        const glm::mat4& proj,
+        int width,
+        int height,
+        std::vector<gs::GaussianSplat>& out_splats,
+        std::vector<gs::ScreenSplat>& out_screen_splats
+    );
+
+    /**
+     * Reproject already-loaded gaussians with a new view/projection matrix.
+     * Call this each frame when camera changes, to update screen_splats.
+     * 
+     * @param splats Already-loaded gaussians (from prepareForCuda)
+     * @param view New view matrix
+     * @param proj New projection matrix
+     * @param width Image width
+     * @param height Image height
+     * @param out_screen_splats Output: updated screen-space splats
+     * @return true on success
+     */
+    bool reprojectSplats(
+        const std::vector<gs::GaussianSplat>& splats,
+        const glm::mat4& view,
+        const glm::mat4& proj,
+        int width,
+        int height,
+        std::vector<gs::ScreenSplat>& out_screen_splats
+    );
+
+private:
+    // Internal helper structures
+    struct FloatPixel {
+        float r, g, b, a;
+    };
+
+    // Internal rendering pipeline methods
+    bool projectSplats(
+        const std::vector<gs::GaussianSplat>& splats,
+        const glm::mat4& view,
+        const glm::mat4& proj,
+        int width,
+        int height,
+        std::vector<gs::ScreenSplat>& out_projected
+    );
+
+    void sortByDepth(std::vector<gs::ScreenSplat>& splats);
+
+    bool rasterize(
+        const std::vector<gs::ScreenSplat>& projected,
+        int width,
+        int height,
+        const glm::vec3& camera_pos,
+        std::vector<FloatPixel>& out_framebuffer
+    );
+
+    bool saveFramebuffer(
+        const std::vector<FloatPixel>& framebuffer,
+        int width,
+        int height,
+        const std::string& output_path
+    );
+};
+
+} // namespace CpuRasterizer
+```
+
+### src/cuda_rasterizer.cu
+```
+#include "cuda_rasterizer.h"
+#include "gs/gaussian.h"
+#include "gs/screen_splat.h"
+#include "gs/sh_color.h"
+#include "gs/profiler.h"
+#include "gs/nvtx_helper.h"
+#include <cuda_runtime.h>
+#include <cstdio>
+#include <vector>
+#include <cstring>
+#include <cmath>
+#include <limits>
+#include <glm/glm.hpp>
+#include <cub/device/device_scan.cuh>
+#include <cub/device/device_radix_sort.cuh>
+#include <cub/device/device_run_length_encode.cuh>
+
+// Lightweight matrix struct to avoid relying on GLM mat operations in device code.
+// Layout matches GLM column-major: m[col*4 + row]
+struct Mat4f {
+    float m[16];
+};
+
+__host__ inline Mat4f toMat4f(const glm::mat4& M) {
+    Mat4f out{};
+    const float* p = &M[0][0];
+    std::memcpy(out.m, p, 16 * sizeof(float));
+    return out;
+}
+
+__device__ __forceinline__ float4 mulMat4Vec4(const Mat4f& M, const float4& v) {
+    return make_float4(
+        M.m[0] * v.x + M.m[4] * v.y + M.m[8]  * v.z + M.m[12] * v.w,
+        M.m[1] * v.x + M.m[5] * v.y + M.m[9]  * v.z + M.m[13] * v.w,
+        M.m[2] * v.x + M.m[6] * v.y + M.m[10] * v.z + M.m[14] * v.w,
+        M.m[3] * v.x + M.m[7] * v.y + M.m[11] * v.z + M.m[15] * v.w
+    );
+}
+
+__device__ __forceinline__ float2 ndcToPixelEllipse(float ndc_x, float ndc_y, int width, int height) {
+    // Must match gs::projectToScreenEllipse's ndcToPixel() exactly.
+    float sx = (1.0f - (ndc_x * 0.5f + 0.5f)) * static_cast<float>(width);
+    float sy = (ndc_y * 0.5f + 0.5f) * static_cast<float>(height);
+    return make_float2(sx, sy);
+}
+
+__device__ __forceinline__ float clampf(float x, float a, float b) {
+    return fminf(fmaxf(x, a), b);
+}
+
+__device__ __forceinline__ void quatToMat3Cols(float qw, float qx, float qy, float qz,
+                                               float3& c0, float3& c1, float3& c2) {
+    // Quaternion (w,x,y,z) to rotation matrix columns, consistent with GLM mat3_cast.
+    float xx = qx * qx;
+    float yy = qy * qy;
+    float zz = qz * qz;
+    float xy = qx * qy;
+    float xz = qx * qz;
+    float yz = qy * qz;
+    float wx = qw * qx;
+    float wy = qw * qy;
+    float wz = qw * qz;
+
+    // Columns of the rotation matrix
+    c0 = make_float3(1.0f - 2.0f * (yy + zz), 2.0f * (xy + wz),         2.0f * (xz - wy));
+    c1 = make_float3(2.0f * (xy - wz),         1.0f - 2.0f * (xx + zz), 2.0f * (yz + wx));
+    c2 = make_float3(2.0f * (xz + wy),         2.0f * (yz - wx),         1.0f - 2.0f * (xx + yy));
+}
+
+// CUDA error checking macros
+#define CUDA_CHECK(call) \
+    do { \
+        cudaError_t err = call; \
+        if (err != cudaSuccess) { \
+            fprintf(stderr, "CUDA Error at %s:%d - %s\n", __FILE__, __LINE__, \
+                    cudaGetErrorString(err)); \
+            return false; \
+        } \
+    } while (0)
+
+#define CUDA_CHECK_VOID(call) \
+    do { \
+        cudaError_t err = call; \
+        if (err != cudaSuccess) { \
+            fprintf(stderr, "CUDA Error at %s:%d - %s\n", __FILE__, __LINE__, \
+                    cudaGetErrorString(err)); \
+            exit(EXIT_FAILURE); \
+        } \
+    } while (0)
+
+#if defined(ENABLE_PROFILING) || !defined(NDEBUG)
+//#define CUDA_DEBUG_SYNC() CUDA_CHECK(cudaDeviceSynchronize())
+#define CUDA_DEBUG_SYNC()
+#else
+#define CUDA_DEBUG_SYNC()
+#endif
+
+namespace CudaRasterizer {
+
+// ============================================================
+// Tile binning capacity policy (conservative pre-allocation)
+// ============================================================
+static constexpr int kTileSizePx = 16;
+static constexpr int kDuplicateReserveFactor = 32; // preallocate num_splats * 16 duplicates
+
+// To guarantee duplicates never exceed capacity without host-side total_duplicates,
+// clamp per-splat tile footprint by limiting radius.
+// Worst-case tile span per axis is approximately (2r / tile + 1).
+// For kDuplicateReserveFactor=16 => 4x4 tiles. Solve (2r/16 + 1) <= 4 => r <= 24.
+static constexpr float kMaxRadiusPxForTileBudget = 512.0f;
+
+// ============================================================
+// Utility Functions: Float-to-Ordered-Uint Conversion
+// ============================================================
+
+// Device/host float to ordered uint32 (radix-sortable, IEEE order preserved)
+__device__ inline uint32_t floatToOrderedUintDevice(float f) {
+    uint32_t u = __float_as_uint(f);
+    return (u & 0x80000000u) ? (~u) : (u ^ 0x80000000u);
+}
+
+__host__ inline uint32_t floatToOrderedUintHost(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, sizeof(uint32_t));
+    return (u & 0x80000000u) ? (~u) : (u ^ 0x80000000u);
+}
+
+__device__ __host__ inline uint32_t floatToOrderedUint(float f) {
+#ifdef __CUDA_ARCH__
+    return floatToOrderedUintDevice(f);
+#else
+    return floatToOrderedUintHost(f);
+#endif
+}
+
+__device__ __host__ inline float sanitizeDepth(float depth) {
+#ifdef __CUDA_ARCH__
+    return isnan(depth) ? __int_as_float(0x7f800000) : depth; // +inf on device
+#else
+    return std::isnan(depth) ? std::numeric_limits<float>::infinity() : depth;
+#endif
+}
+
+/**
+ * Pack (tile_id, depth_descending) into 64-bit sort key.
+ * Depth is assumed to be view-space or camera-space depth where larger means farther.
+ * NaN is pushed to the far plane to keep keys ordered.
+ */
+__device__ inline uint64_t packTileDepthKey(uint32_t tile_id, float depth) {
+    float depth_sanitized = sanitizeDepth(depth);
+    uint32_t depth_ordered = floatToOrderedUint(depth_sanitized);
+    uint32_t depth_desc = 0xFFFFFFFFu - depth_ordered;  // Descending = farther first
+    return (uint64_t(tile_id) << 32) | uint64_t(depth_desc);
+}
+
+// ============================================================
+// CUDA Kernels: GPU Tile Binning & Sorting
+// ============================================================
+
+/**
+ * Phase 1: Compute how many tiles each splat touches
+ * Output: num_tiles_touched[idx] = count of tiles covered by splat idx
+ */
+__global__ void computeTileTouchCountKernel(
+    const float* __restrict__ means2D,      // [N*2] screen positions
+    const float* __restrict__ radii_px,     // [N] conservative radius
+    int num_splats,
+    int num_tiles_x,
+    int num_tiles_y,
+    int* __restrict__ num_tiles_touched     // [N] output counts
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= num_splats) return;
+
+    float sx = means2D[idx * 2 + 0];
+    float sy = means2D[idx * 2 + 1];
+    float radius = radii_px[idx];
+    radius = fminf(radius, kMaxRadiusPxForTileBudget);
+
+    // Cull invalid/disabled splats early.
+    if (!(radius > 0.0f) || !isfinite(sx) || !isfinite(sy)) {
+        num_tiles_touched[idx] = 0;
+        return;
+    }
+
+    // Compute tile bounding box
+    int tile_x_min = max(0, (int)((sx - radius) / float(kTileSizePx)));
+    int tile_x_max = min(num_tiles_x - 1, (int)((sx + radius) / float(kTileSizePx)));
+    int tile_y_min = max(0, (int)((sy - radius) / float(kTileSizePx)));
+    int tile_y_max = min(num_tiles_y - 1, (int)((sy + radius) / float(kTileSizePx)));
+
+    // Clamp to valid range (safety)
+    if (tile_x_max < tile_x_min || tile_y_max < tile_y_min) {
+        num_tiles_touched[idx] = 0;
+        return;
+    }
+
+    int count = (tile_x_max - tile_x_min + 1) * (tile_y_max - tile_y_min + 1);
+    num_tiles_touched[idx] = count;
+}
+
+// ============================================================
+// CUDA Kernel: GPU Preprocess (project + ellipse params)
+// Mirrors gs::projectToScreenEllipse() logic.
+// ============================================================
+
+__global__ void preprocessKernel(
+    const float* __restrict__ pos_ws_xyz,      // [N*3]
+    const float* __restrict__ scales_xyz,      // [N*3]
+    const float* __restrict__ rotations_wxyz,  // [N*4] (w,x,y,z)
+    const float* __restrict__ opacity_scene,   // [N]
+    int num_splats,
+    Mat4f view,
+    Mat4f proj,
+    int width,
+    int height,
+    float* __restrict__ means2D,               // [N*2]
+    float* __restrict__ conic3D,               // [N*3] (inv00, inv01, inv11)
+    float* __restrict__ opacities,             // [N]
+    float* __restrict__ radii_px,              // [N] (<=0 means culled)
+    float* __restrict__ depths,                // [N]
+    int* __restrict__ gaussian_ids             // [N]
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= num_splats) return;
+
+    gaussian_ids[idx] = idx;
+    float opacity = opacity_scene ? opacity_scene[idx] : 1.0f;
+    opacities[idx] = opacity;
+
+    float px = pos_ws_xyz[idx * 3 + 0];
+    float py = pos_ws_xyz[idx * 3 + 1];
+    float pz = pos_ws_xyz[idx * 3 + 2];
+
+    float sx3 = scales_xyz[idx * 3 + 0];
+    float sy3 = scales_xyz[idx * 3 + 1];
+    float sz3 = scales_xyz[idx * 3 + 2];
+
+    float qw = rotations_wxyz[idx * 4 + 0];
+    float qx = rotations_wxyz[idx * 4 + 1];
+    float qy = rotations_wxyz[idx * 4 + 2];
+    float qz = rotations_wxyz[idx * 4 + 3];
+
+    // Center: clip = proj * view * [p,1]
+    float4 center_ws = make_float4(px, py, pz, 1.0f);
+    float4 center_vs = mulMat4Vec4(view, center_ws);
+    float4 center_cs = mulMat4Vec4(proj, center_vs);
+
+    // Match CPU: if center_cs.w <= 0 -> behind camera
+    if (!(center_cs.w > 0.0f) || !isfinite(center_cs.w)) {
+        means2D[idx * 2 + 0] = 0.0f;
+        means2D[idx * 2 + 1] = 0.0f;
+        conic3D[idx * 3 + 0] = 0.0f;
+        conic3D[idx * 3 + 1] = 0.0f;
+        conic3D[idx * 3 + 2] = 0.0f;
+        radii_px[idx] = -1.0f;
+        depths[idx] = 0.0f;
+        opacities[idx] = 0.0f;
+        return;
+    }
+
+    float inv_w = 1.0f / center_cs.w;
+    float ndc_x = center_cs.x * inv_w;
+    float ndc_y = center_cs.y * inv_w;
+    float ndc_z = center_cs.z * inv_w;
+
+    // Match CPU's optional Z reject
+    if (ndc_z < -1.5f || ndc_z > 1.5f || !isfinite(ndc_z)) {
+        means2D[idx * 2 + 0] = 0.0f;
+        means2D[idx * 2 + 1] = 0.0f;
+        conic3D[idx * 3 + 0] = 0.0f;
+        conic3D[idx * 3 + 1] = 0.0f;
+        conic3D[idx * 3 + 2] = 0.0f;
+        radii_px[idx] = -1.0f;
+        depths[idx] = 0.0f;
+        opacities[idx] = 0.0f;
+        return;
+    }
+
+    float2 center_px = ndcToPixelEllipse(ndc_x, ndc_y, width, height);
+
+    // Rotation columns
+    float3 c0, c1, c2;
+    quatToMat3Cols(qw, qx, qy, qz, c0, c1, c2);
+
+    // Principal axes in world space (columns scaled)
+    float3 axes_ws[3];
+    axes_ws[0] = make_float3(c0.x * sx3, c0.y * sx3, c0.z * sx3);
+    axes_ws[1] = make_float3(c1.x * sy3, c1.y * sy3, c1.z * sy3);
+    axes_ws[2] = make_float3(c2.x * sz3, c2.y * sz3, c2.z * sz3);
+
+    float2 axes_2d[3];
+    float max_len2 = 0.0f;
+
+    #pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        float4 end_ws = make_float4(px + axes_ws[i].x, py + axes_ws[i].y, pz + axes_ws[i].z, 1.0f);
+        float4 end_vs = mulMat4Vec4(view, end_ws);
+        float4 end_cs = mulMat4Vec4(proj, end_vs);
+
+        // Match CPU: if end_cs.w <= 0, push w to small positive to avoid div0
+        if (!(end_cs.w > 0.0f) || !isfinite(end_cs.w)) {
+            end_cs.w = 1e-3f;
+        }
+
+        float inv_end_w = 1.0f / end_cs.w;
+        float end_ndc_x = end_cs.x * inv_end_w;
+        float end_ndc_y = end_cs.y * inv_end_w;
+        float2 end_px = ndcToPixelEllipse(end_ndc_x, end_ndc_y, width, height);
+
+        float2 a = make_float2(end_px.x - center_px.x, end_px.y - center_px.y);
+        axes_2d[i] = a;
+        float len2 = a.x * a.x + a.y * a.y;
+        if (len2 > max_len2) max_len2 = len2;
+    }
+
+    if (!(max_len2 > 1e-8f) || !isfinite(max_len2)) {
+        means2D[idx * 2 + 0] = 0.0f;
+        means2D[idx * 2 + 1] = 0.0f;
+        conic3D[idx * 3 + 0] = 0.0f;
+        conic3D[idx * 3 + 1] = 0.0f;
+        conic3D[idx * 3 + 2] = 0.0f;
+        radii_px[idx] = -1.0f;
+        depths[idx] = 0.0f;
+        opacities[idx] = 0.0f;
+        return;
+    }
+
+    // Build 2D covariance as sum outer products (pixels)
+    float cov00 = 0.0f;
+    float cov01 = 0.0f;
+    float cov11 = 0.0f;
+
+    #pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        float ax = axes_2d[i].x;
+        float ay = axes_2d[i].y;
+        cov00 += ax * ax;
+        cov01 += ax * ay;
+        cov11 += ay * ay;
+    }
+
+    // Regularization: eps = 1e-3 * trace + 1e-6
+    float trace = cov00 + cov11;
+    float eps = 1e-3f * trace + 1e-6f;
+    cov00 += eps;
+    cov11 += eps;
+
+    float det = cov00 * cov11 - cov01 * cov01;
+    if (!(det > 0.0f) || !isfinite(det)) {
+        means2D[idx * 2 + 0] = 0.0f;
+        means2D[idx * 2 + 1] = 0.0f;
+        conic3D[idx * 3 + 0] = 0.0f;
+        conic3D[idx * 3 + 1] = 0.0f;
+        conic3D[idx * 3 + 2] = 0.0f;
+        radii_px[idx] = -1.0f;
+        depths[idx] = 0.0f;
+        opacities[idx] = 0.0f;
+        return;
+    }
+
+    float inv_det = 1.0f / det;
+    float inv00 = cov11 * inv_det;
+    float inv01 = -cov01 * inv_det;
+    float inv11 = cov00 * inv_det;
+
+    float max_len = sqrtf(max_len2);
+    float radius = max_len * 3.0f;
+    // Capacity-aware clamp: ensures per-splat duplicates stay within pre-allocated budget.
+    // This prevents out-of-bounds writes later in tile binning.
+    radius = clampf(radius, 1.0f, kMaxRadiusPxForTileBudget);
+
+    means2D[idx * 2 + 0] = center_px.x;
+    means2D[idx * 2 + 1] = center_px.y;
+    conic3D[idx * 3 + 0] = inv00;
+    conic3D[idx * 3 + 1] = inv01;
+    conic3D[idx * 3 + 2] = inv11;
+    radii_px[idx] = radius;
+    depths[idx] = ndc_z * 0.5f + 0.5f;
+}
+
+/**
+ * Phase 2: Emit duplicate keys/values for each splat-tile pair
+ * Each splat writes (tile_id, depth) keys and (splat_idx) values
+ * Output arrays are indexed by dup_offsets[idx] + local_offset
+ */
+__global__ void emitDuplicateKeysKernel(
+    const float* __restrict__ means2D,
+    const float* __restrict__ radii_px,
+    const float* __restrict__ depths,       // [N] depth values for sorting
+    int num_splats,
+    int num_tiles_x,
+    int num_tiles_y,
+    const int* __restrict__ dup_offsets,    // [N] exclusive scan of num_tiles_touched
+    uint64_t* __restrict__ out_keys,        // [total_duplicates]
+    int* __restrict__ out_values            // [total_duplicates]
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= num_splats) return;
+
+    float sx = means2D[idx * 2 + 0];
+    float sy = means2D[idx * 2 + 1];
+    float radius = radii_px[idx];
+    radius = fminf(radius, kMaxRadiusPxForTileBudget);
+    float depth = depths[idx];
+
+    int tile_x_min = max(0, (int)((sx - radius) / float(kTileSizePx)));
+    int tile_x_max = min(num_tiles_x - 1, (int)((sx + radius) / float(kTileSizePx)));
+    int tile_y_min = max(0, (int)((sy - radius) / float(kTileSizePx)));
+    int tile_y_max = min(num_tiles_y - 1, (int)((sy + radius) / float(kTileSizePx)));
+
+    if (tile_x_max < tile_x_min || tile_y_max < tile_y_min) return;
+
+    int write_base = dup_offsets[idx];
+    int local_k = 0;
+
+    // Emit one entry per touched tile
+    for (int ty = tile_y_min; ty <= tile_y_max; ++ty) {
+        for (int tx = tile_x_min; tx <= tile_x_max; ++tx) {
+            int tile_id = ty * num_tiles_x + tx;
+            uint64_t key = packTileDepthKey(tile_id, depth);
+            
+            out_keys[write_base + local_k] = key;
+            out_values[write_base + local_k] = idx;
+            ++local_k;
+        }
+    }
+}
+
+// Extract high-32-bit tile ids from sorted keys
+__global__ void extractTileIdsKernel(const uint64_t* __restrict__ sorted_keys,
+                                     uint32_t* __restrict__ tile_ids,
+                                     int total_duplicates) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < total_duplicates) {
+        tile_ids[idx] = static_cast<uint32_t>(sorted_keys[idx] >> 32);
+    }
+}
+
+// Scatter run offsets to tile_offsets for tiles that appear
+__global__ void scatterTileOffsetsKernel(const uint32_t* __restrict__ unique_tile_ids,
+                                         const int* __restrict__ run_offsets,
+                                         const int* __restrict__ run_lengths,
+                                         int run_capacity,
+                                         int num_tiles,
+                                         int* __restrict__ tile_offsets) {
+    int run = blockIdx.x * blockDim.x + threadIdx.x;
+    if (run < run_capacity) {
+        int len = run_lengths[run];
+        if (len > 0) {
+            uint32_t tile = unique_tile_ids[run];
+            if (tile < static_cast<uint32_t>(num_tiles)) {
+                tile_offsets[tile] = run_offsets[run];
+            }
+        }
+    }
+}
+
+// Set the sentinel tail offset
+__global__ void setTileOffsetsTailKernel(int* tile_offsets, int num_tiles, int total_duplicates) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        tile_offsets[num_tiles] = total_duplicates;
+    }
+}
+
+// Set tile_offsets[num_tiles] from device-side computed total duplicates.
+__global__ void setTileOffsetsTailFromDeviceKernel(int* tile_offsets, int num_tiles, const int* total_duplicates_device) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        tile_offsets[num_tiles] = total_duplicates_device ? total_duplicates_device[0] : 0;
+    }
+}
+
+// Initialize duplicate buffers with sentinel tile_id=0xFFFFFFFF so unused entries sort to the end.
+__global__ void initDuplicateBuffersKernel(uint64_t* keys, int* values, int n) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        keys[idx] = packTileDepthKey(0xFFFFFFFFu, 0.0f);
+        values[idx] = 0;
+    }
+}
+
+// Count valid duplicates after sort (tile_id != 0xFFFFFFFF).
+__global__ void countValidDuplicatesKernel(const uint32_t* tile_ids_sorted, int n, int* out_count) {
+    __shared__ int s_sum;
+    if (threadIdx.x == 0) s_sum = 0;
+    __syncthreads();
+
+    int local = 0;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int stride = blockDim.x * gridDim.x;
+    for (int i = idx; i < n; i += stride) {
+        local += (tile_ids_sorted[i] != 0xFFFFFFFFu);
+    }
+
+    atomicAdd(&s_sum, local);
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        atomicAdd(out_count, s_sum);
+    }
+}
+
+// Fill gaps so that empty tiles get start=end of next valid tile
+__global__ void fillTileOffsetGapsKernel(int* tile_offsets, int num_tiles) {
+    // Serial backward sweep is acceptable: num_tiles is moderate (< few 10k)
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        for (int t = num_tiles - 1; t >= 0; --t) {
+            int next = tile_offsets[t + 1];
+            int cur = tile_offsets[t];
+            if (cur < 0) {
+                tile_offsets[t] = next;
+            }
+        }
+    }
+}
+
+// ============================================================
+// CUDA Kernel: Naive Per-Pixel Gaussian Splatting
+// ============================================================
+
+// ============================================================
+// CUDA Kernel: Tile-based Gaussian Splatting (V2)
+// ============================================================
+
+/**
+ * Tile-based Gaussian Splat Kernel (V2 - Compact Tile Lists)
+ * 
+ * Each block processes a 16x16 tile using pre-computed tile splat lists.
+ * This eliminates the need to iterate through all 950K+ splats per pixel.
+ */
+
+#define TILE_SIZE 16
+
+__global__ void splatKernel(
+    const float* means2D,
+    const float* conic3D,
+    const float* colors,
+    const float* opacities,
+    const int* tile_splat_list,       // Compact list of splat indices for this tile
+    const int* tile_offsets,          // Offset into tile_splat_list for each tile
+    int num_tiles_x,
+    int width,
+    int height,
+    float* output
+) {
+    int tile_x = blockIdx.x;
+    int tile_y = blockIdx.y;
+    int thread_x = threadIdx.x;
+    int thread_y = threadIdx.y;
+
+    int px = tile_x * TILE_SIZE + thread_x;
+    int py = tile_y * TILE_SIZE + thread_y;
+
+    if (px >= width || py >= height) return;
+
+    // Get tile splat list
+    int tile_id = tile_y * num_tiles_x + tile_x;
+    int splat_start = tile_offsets[tile_id];
+    int splat_end = tile_offsets[tile_id + 1];
+
+    // Pixel center in continuous coordinates
+    float x = px + 0.5f;
+    float y = py + 0.5f;
+
+    // Initialize pixel color (background)
+    const float bgColor = 30.0f / 255.0f;
+    float C_r = bgColor;
+    float C_g = bgColor;
+    float C_b = bgColor;
+
+    // Process only splats relevant to this tile
+    for (int i = splat_start; i < splat_end; ++i) {
+        int idx = tile_splat_list[i];
+
+        float sx = means2D[idx * 2 + 0];
+        float sy = means2D[idx * 2 + 1];
+
+        float conic_a = conic3D[idx * 3 + 0];
+        float conic_b = conic3D[idx * 3 + 1];
+        float conic_c = conic3D[idx * 3 + 2];
+
+        float color_r = colors[idx * 3 + 0];
+        float color_g = colors[idx * 3 + 1];
+        float color_b = colors[idx * 3 + 2];
+
+        float opacity = opacities[idx];
+
+        // Compute offset from gaussian center
+        float dx = x - sx;
+        float dy = y - sy;
+
+        // Evaluate 2D Gaussian weight
+        float power = -0.5f * (conic_a * dx * dx + 2.0f * conic_b * dx * dy + conic_c * dy * dy);
+
+        if (power < -4.5f) continue;
+        if (power > 0.0f) power = 0.0f;
+
+        float w = expf(power);
+        float alpha = opacity * w;
+        alpha = fminf(fmaxf(alpha, 0.0f), 1.0f);
+
+        if (alpha < 1e-4f) continue;
+
+        // Alpha compositing
+        float src_a = alpha;
+        float src_r = color_r * src_a;
+        float src_g = color_g * src_a;
+        float src_b = color_b * src_a;
+
+        float one_minus_alpha = 1.0f - src_a;
+        C_r = src_r + C_r * one_minus_alpha;
+        C_g = src_g + C_g * one_minus_alpha;
+        C_b = src_b + C_b * one_minus_alpha;
+
+        if (one_minus_alpha < 1e-4f) break;
+    }
+
+    // Write final pixel color
+    int pixel_idx = py * width + px;
+    output[pixel_idx * 3 + 0] = C_r;
+    output[pixel_idx * 3 + 1] = C_g;
+    output[pixel_idx * 3 + 2] = C_b;
+}
+
+// Pack float RGB [0,1] into RGBA8 buffer on device
+__global__ void packToRGBA8(const float* __restrict__ src_rgb,
+                            unsigned char* __restrict__ dst_rgba8,
+                            int width,
+                            int height) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= width || y >= height) return;
+    int idx = y * width + x;
+    float r = src_rgb[idx * 3 + 0];
+    float g = src_rgb[idx * 3 + 1];
+    float b = src_rgb[idx * 3 + 2];
+    r = fminf(fmaxf(r, 0.0f), 1.0f);
+    g = fminf(fmaxf(g, 0.0f), 1.0f);
+    b = fminf(fmaxf(b, 0.0f), 1.0f);
+    int o = idx * 4;
+    dst_rgba8[o + 0] = static_cast<unsigned char>(r * 255.0f + 0.5f);
+    dst_rgba8[o + 1] = static_cast<unsigned char>(g * 255.0f + 0.5f);
+    dst_rgba8[o + 2] = static_cast<unsigned char>(b * 255.0f + 0.5f);
+    dst_rgba8[o + 3] = 255;
+}
+
+// ============================================================
+// CUDA Kernel: GPU-side SH Color Evaluation
+// ============================================================
+
+// Evaluate 9 real SH basis functions (up to l = 2)
+// Matches CPU-side evalSH9 from sh_color.cpp
+__device__ __forceinline__ void evalSH9_device(const glm::vec3& dir, float* sh)
+{
+    const float x = dir.x;
+    const float y = dir.y;
+    const float z = dir.z;
+
+    constexpr float c0 = 0.28209479177387814f;
+    constexpr float c1 = 0.4886025119029199f;
+    constexpr float c2 = 1.0925484305920792f;
+    constexpr float c3 = 0.31539156525252005f;
+    constexpr float c4 = 0.5462742152960396f;
+
+    sh[0] = c0;
+    sh[1] = -c1 * y;
+    sh[2] =  c1 * z;
+    sh[3] = -c1 * x;
+    sh[4] =  c2 * x * y;
+    sh[5] = -c2 * y * z;
+    sh[6] =  c3 * (3.0f * z * z - 1.0f);
+    sh[7] = -c2 * x * z;
+    sh[8] =  c4 * (x * x - y * y);
+}
+
+// Evaluate SH color for all splats given camera position
+// One thread per splat
+__global__ void evalSHColorKernel(
+    const int* __restrict__ gaussian_ids,       // [N] gaussian index for each screen splat
+    const float* __restrict__ pos_ws_xyz,       // [num_gaussians*3] world-space positions
+    const float* __restrict__ dc_colors,        // [num_gaussians*3] DC colors
+    const float* __restrict__ sh_coeffs,        // [num_gaussians*27] SH coefficients
+    float cam_x, float cam_y, float cam_z,      // Camera position components
+    int num_splats,
+    float* __restrict__ out_colors              // [num_splats*3] output RGB colors
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= num_splats) return;
+
+    // Map screen splat to source gaussian
+    int gid = gaussian_ids[idx];
+
+    // Compute view direction (extract position as float3)
+    float pos_x = pos_ws_xyz[gid * 3 + 0];
+    float pos_y = pos_ws_xyz[gid * 3 + 1];
+    float pos_z = pos_ws_xyz[gid * 3 + 2];
+    
+    float view_x = cam_x - pos_x;
+    float view_y = cam_y - pos_y;
+    float view_z = cam_z - pos_z;
+    
+    // Normalize view direction
+    float len_sq = view_x * view_x + view_y * view_y + view_z * view_z;
+    float inv_len = rsqrtf(len_sq + 1e-8f);
+    view_x *= inv_len;
+    view_y *= inv_len;
+    view_z *= inv_len;
+
+    // Evaluate SH basis functions with float view direction (l≤2, 9 basis)
+    float sh[9];
+    evalSH9_device(glm::vec3(view_x, view_y, view_z), sh);
+
+    // Start with DC color
+    float r = dc_colors[gid * 3 + 0];
+    float g = dc_colors[gid * 3 + 1];
+    float b = dc_colors[gid * 3 + 2];
+
+    // Add higher-order SH contributions (indices 1..8, skip DC at 0)
+    #pragma unroll 8
+    for (int basis = 1; basis < 9; ++basis) {
+        float w = sh[basis];
+        r += sh_coeffs[gid * 27 + 0 * 9 + basis] * w;      // R coefficients at [0..8]
+        g += sh_coeffs[gid * 27 + 1 * 9 + basis] * w;      // G coefficients at [9..17]
+        b += sh_coeffs[gid * 27 + 2 * 9 + basis] * w;      // B coefficients at [18..26]
+    }
+
+    // Clamp to [0, 1]
+    r = fminf(fmaxf(r, 0.0f), 1.0f);
+    g = fminf(fmaxf(g, 0.0f), 1.0f);
+    b = fminf(fmaxf(b, 0.0f), 1.0f);
+
+    // Write output
+    out_colors[idx * 3 + 0] = r;
+    out_colors[idx * 3 + 1] = g;
+    out_colors[idx * 3 + 2] = b;
+}
+
+// ============================================================
+// Host Code: Memory Management and Rendering
+// ============================================================
+
+Rasterizer::Rasterizer()
+    : d_means2D_(nullptr)
+    , d_conic3D_(nullptr)
+    , d_colors_(nullptr)
+    , d_opacities_(nullptr)
+    , d_radii_px_(nullptr)
+    , d_depths_(nullptr)
+    , d_output_(nullptr)
+    , d_tile_splat_list_(nullptr)
+    , d_tile_offsets_(nullptr)
+    , d_num_tiles_touched_(nullptr)
+    , d_dup_offsets_(nullptr)
+    , d_keys_(nullptr)
+    , d_keys_sorted_(nullptr)
+    , d_values_(nullptr)
+    , d_values_sorted_(nullptr)
+    , d_cub_temp_(nullptr)
+    , tile_splat_list_capacity_(0)
+    , tile_offsets_capacity_(0)
+    , sort_buffer_capacity_(0)
+    , cub_temp_bytes_(0)
+    , num_splats_(0)
+    , width_(0)
+    , height_(0)
+{
+}
+
+Rasterizer::~Rasterizer() {
+    free();
+}
+
+bool Rasterizer::ensureFrameBuffers(int num_splats, int width, int height) {
+    // Only reallocate if capacity grows
+    if (num_splats <= frame_buffer_capacity_ && width_ == width && height_ == height) {
+        num_splats_ = num_splats;
+        return true;
+    }
+
+    num_splats_ = num_splats;
+    width_ = width;
+    height_ = height;
+    frame_buffer_capacity_ = num_splats;
+
+    // Allocate device memory for frame buffers
+    if (d_means2D_) cudaFree(d_means2D_);
+    if (d_conic3D_) cudaFree(d_conic3D_);
+    if (d_colors_) cudaFree(d_colors_);
+    if (d_opacities_) cudaFree(d_opacities_);
+    if (d_radii_px_) cudaFree(d_radii_px_);
+    if (d_depths_) cudaFree(d_depths_);
+    if (d_output_) cudaFree(d_output_);
+    if (d_gaussian_ids_) cudaFree(d_gaussian_ids_);
+
+    CUDA_CHECK(cudaMalloc(&d_means2D_, num_splats * 2 * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_conic3D_, num_splats * 3 * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_colors_, num_splats * 3 * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_opacities_, num_splats * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_radii_px_, num_splats * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_depths_, num_splats * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_output_, width * height * 3 * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_gaussian_ids_, num_splats * sizeof(int)));
+
+    printf("✅ Ensured frame buffers: %d splats, %dx%d image\n", num_splats, width, height);
+    return true;
+}
+
+void Rasterizer::freeFrameBuffers() {
+    if (d_means2D_) { cudaFree(d_means2D_); d_means2D_ = nullptr; }
+    if (d_conic3D_) { cudaFree(d_conic3D_); d_conic3D_ = nullptr; }
+    if (d_colors_) { cudaFree(d_colors_); d_colors_ = nullptr; }
+    if (d_opacities_) { cudaFree(d_opacities_); d_opacities_ = nullptr; }
+    if (d_radii_px_) { cudaFree(d_radii_px_); d_radii_px_ = nullptr; }
+    if (d_depths_) { cudaFree(d_depths_); d_depths_ = nullptr; }
+    if (d_output_) { cudaFree(d_output_); d_output_ = nullptr; }
+    if (d_gaussian_ids_) { cudaFree(d_gaussian_ids_); d_gaussian_ids_ = nullptr; }
+    if (d_tile_splat_list_) { cudaFree(d_tile_splat_list_); d_tile_splat_list_ = nullptr; tile_splat_list_capacity_ = 0; }
+    if (d_tile_offsets_) { cudaFree(d_tile_offsets_); d_tile_offsets_ = nullptr; tile_offsets_capacity_ = 0; }
+    if (d_num_tiles_touched_) { cudaFree(d_num_tiles_touched_); d_num_tiles_touched_ = nullptr; }
+    if (d_dup_offsets_) { cudaFree(d_dup_offsets_); d_dup_offsets_ = nullptr; }
+    if (d_keys_) { cudaFree(d_keys_); d_keys_ = nullptr; }
+    if (d_keys_sorted_) { cudaFree(d_keys_sorted_); d_keys_sorted_ = nullptr; }
+    if (d_values_) { cudaFree(d_values_); d_values_ = nullptr; }
+    if (d_values_sorted_) { cudaFree(d_values_sorted_); d_values_sorted_ = nullptr; }
+    if (d_tile_ids_sorted_) { cudaFree(d_tile_ids_sorted_); d_tile_ids_sorted_ = nullptr; }
+    if (d_unique_tile_ids_) { cudaFree(d_unique_tile_ids_); d_unique_tile_ids_ = nullptr; }
+    if (d_run_lengths_) { cudaFree(d_run_lengths_); d_run_lengths_ = nullptr; }
+    if (d_run_offsets_) { cudaFree(d_run_offsets_); d_run_offsets_ = nullptr; }
+    if (d_num_runs_device_) { cudaFree(d_num_runs_device_); d_num_runs_device_ = nullptr; }
+    if (d_total_duplicates_device_) { cudaFree(d_total_duplicates_device_); d_total_duplicates_device_ = nullptr; }
+    if (d_cub_temp_) { cudaFree(d_cub_temp_); d_cub_temp_ = nullptr; cub_temp_bytes_ = 0; }
+    frame_buffer_capacity_ = 0;
+    sort_buffer_capacity_ = 0;
+    run_buffer_capacity_ = 0;
+    per_splat_capacity_ = 0;
+    
+    // Host buffers: shrink to zero but keep capacity
+    h_means2D_.clear();
+    h_conic3D_.clear();
+    h_opacities_.clear();
+    h_radii_px_.clear();
+    h_depths_.clear();
+    h_gaussian_ids_.clear();
+}
+
+void Rasterizer::free() {
+    freeFrameBuffers();
+    // Free scene-static data
+    if (d_pos_ws_) { cudaFree(d_pos_ws_); d_pos_ws_ = nullptr; }
+    if (d_scale_) { cudaFree(d_scale_); d_scale_ = nullptr; }
+    if (d_rotation_) { cudaFree(d_rotation_); d_rotation_ = nullptr; }
+    if (d_opacity_scene_) { cudaFree(d_opacity_scene_); d_opacity_scene_ = nullptr; }
+    if (d_sh_coeffs_) { cudaFree(d_sh_coeffs_); d_sh_coeffs_ = nullptr; }
+    if (d_dc_colors_) { cudaFree(d_dc_colors_); d_dc_colors_ = nullptr; }
+    scene_splat_capacity_ = 0;
+    scene_num_splats_ = 0;
+    gaussians_ptr_ = nullptr;
+}
+
+bool Rasterizer::ensureHostBuffers(int num_splats) {
+    // Ensure host vectors have capacity but don't reallocate if sufficient
+    if (static_cast<int>(host_buffer_capacity_) < num_splats) {
+        // Allocate with some margin to avoid repeated reallocations
+        size_t new_capacity = static_cast<size_t>(num_splats) * 1.1 + 1000;
+        h_means2D_.reserve(new_capacity * 2);
+        h_conic3D_.reserve(new_capacity * 3);
+        h_opacities_.reserve(new_capacity);
+        h_radii_px_.reserve(new_capacity);
+        h_depths_.reserve(new_capacity);
+        h_gaussian_ids_.reserve(new_capacity);
+        host_buffer_capacity_ = new_capacity;
+    }
+    // Resize to actual count (but capacity won't shrink)
+    h_means2D_.resize(num_splats * 2);
+    h_conic3D_.resize(num_splats * 3);
+    h_opacities_.resize(num_splats);
+    h_radii_px_.resize(num_splats);
+    h_depths_.resize(num_splats);
+    h_gaussian_ids_.resize(num_splats);
+    return true;
+}
+
+bool Rasterizer::ensureTileBuffers(size_t splat_list_count, size_t offsets_count) {
+    if (splat_list_count > tile_splat_list_capacity_) {
+        if (d_tile_splat_list_) cudaFree(d_tile_splat_list_);
+        CUDA_CHECK(cudaMalloc(&d_tile_splat_list_, splat_list_count * sizeof(int)));
+        tile_splat_list_capacity_ = splat_list_count;
+    }
+    if (offsets_count > tile_offsets_capacity_) {
+        if (d_tile_offsets_) cudaFree(d_tile_offsets_);
+        CUDA_CHECK(cudaMalloc(&d_tile_offsets_, offsets_count * sizeof(int)));
+        tile_offsets_capacity_ = offsets_count;
+    }
+    return true;
+}
+
+bool Rasterizer::ensureSortBuffers(int num_splats, size_t total_duplicates) {
+    size_t required_splats = static_cast<size_t>(num_splats);
+
+    // Conservative fixed-capacity policy: do not rely on per-frame computed total_duplicates.
+    // total_duplicates is treated as a lower bound (e.g., callers may pass 0 or 1).
+    size_t reserved_duplicates = static_cast<size_t>(num_splats) * static_cast<size_t>(kDuplicateReserveFactor);
+    if (reserved_duplicates == 0) reserved_duplicates = 1;
+    size_t duplicate_capacity = (total_duplicates > reserved_duplicates) ? total_duplicates : reserved_duplicates;
+
+    // Per-splat buffers (counts + offsets)
+    if (required_splats > per_splat_capacity_) {
+        if (d_num_tiles_touched_) cudaFree(d_num_tiles_touched_);
+        if (d_dup_offsets_) cudaFree(d_dup_offsets_);
+        CUDA_CHECK(cudaMalloc(&d_num_tiles_touched_, required_splats * sizeof(int)));
+        CUDA_CHECK(cudaMalloc(&d_dup_offsets_, (required_splats + 1) * sizeof(int)));
+        per_splat_capacity_ = required_splats;
+    } else {
+        if (!d_num_tiles_touched_) CUDA_CHECK(cudaMalloc(&d_num_tiles_touched_, per_splat_capacity_ * sizeof(int)));
+        if (!d_dup_offsets_) CUDA_CHECK(cudaMalloc(&d_dup_offsets_, (per_splat_capacity_ + 1) * sizeof(int)));
+    }
+
+    // Duplicate arrays for sort (capacity-managed)
+    if (duplicate_capacity > sort_buffer_capacity_) {
+        if (d_keys_) cudaFree(d_keys_);
+        if (d_keys_sorted_) cudaFree(d_keys_sorted_);
+        if (d_values_) cudaFree(d_values_);
+        if (d_values_sorted_) cudaFree(d_values_sorted_);
+
+        CUDA_CHECK(cudaMalloc(&d_keys_, duplicate_capacity * sizeof(uint64_t)));
+        CUDA_CHECK(cudaMalloc(&d_keys_sorted_, duplicate_capacity * sizeof(uint64_t)));
+        CUDA_CHECK(cudaMalloc(&d_values_, duplicate_capacity * sizeof(int)));
+        CUDA_CHECK(cudaMalloc(&d_values_sorted_, duplicate_capacity * sizeof(int)));
+
+        sort_buffer_capacity_ = duplicate_capacity;
+    } else {
+        if (!d_keys_) CUDA_CHECK(cudaMalloc(&d_keys_, sort_buffer_capacity_ * sizeof(uint64_t)));
+        if (!d_keys_sorted_) CUDA_CHECK(cudaMalloc(&d_keys_sorted_, sort_buffer_capacity_ * sizeof(uint64_t)));
+        if (!d_values_) CUDA_CHECK(cudaMalloc(&d_values_, sort_buffer_capacity_ * sizeof(int)));
+        if (!d_values_sorted_) CUDA_CHECK(cudaMalloc(&d_values_sorted_, sort_buffer_capacity_ * sizeof(int)));
+    }
+
+    // RLE buffers (size <= duplicate_capacity)
+    size_t rle_needed = duplicate_capacity;
+    if (rle_needed > run_buffer_capacity_) {
+        if (d_tile_ids_sorted_) cudaFree(d_tile_ids_sorted_);
+        if (d_unique_tile_ids_) cudaFree(d_unique_tile_ids_);
+        if (d_run_lengths_) cudaFree(d_run_lengths_);
+        if (d_run_offsets_) cudaFree(d_run_offsets_);
+
+        if (rle_needed == 0) rle_needed = 1; // allocate minimal to avoid nullptr
+        CUDA_CHECK(cudaMalloc(&d_tile_ids_sorted_, rle_needed * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMalloc(&d_unique_tile_ids_, rle_needed * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMalloc(&d_run_lengths_, rle_needed * sizeof(int)));
+        CUDA_CHECK(cudaMalloc(&d_run_offsets_, rle_needed * sizeof(int)));
+
+        run_buffer_capacity_ = rle_needed;
+    } else {
+        if (!d_tile_ids_sorted_) CUDA_CHECK(cudaMalloc(&d_tile_ids_sorted_, run_buffer_capacity_ * sizeof(uint32_t)));
+        if (!d_unique_tile_ids_) CUDA_CHECK(cudaMalloc(&d_unique_tile_ids_, run_buffer_capacity_ * sizeof(uint32_t)));
+        if (!d_run_lengths_) CUDA_CHECK(cudaMalloc(&d_run_lengths_, run_buffer_capacity_ * sizeof(int)));
+        if (!d_run_offsets_) CUDA_CHECK(cudaMalloc(&d_run_offsets_, run_buffer_capacity_ * sizeof(int)));
+    }
+
+    if (!d_num_runs_device_) CUDA_CHECK(cudaMalloc(&d_num_runs_device_, sizeof(int)));
+    if (!d_total_duplicates_device_) CUDA_CHECK(cudaMalloc(&d_total_duplicates_device_, sizeof(int)));
+
+    return true;
+}
+
+bool Rasterizer::debugValidateTileOffsets(int num_tiles, size_t total_duplicates) {
+#if defined(ENABLE_PROFILING) || !defined(NDEBUG)
+    std::vector<int> h_offsets(static_cast<size_t>(num_tiles) + 1);
+    CUDA_CHECK(cudaMemcpy(h_offsets.data(), d_tile_offsets_, (num_tiles + 1) * sizeof(int), cudaMemcpyDeviceToHost));
+
+    for (int t = 0; t < num_tiles; ++t) {
+        if (h_offsets[t] < 0) {
+            fprintf(stderr, "[validate] tile %d has negative offset %d\n", t, h_offsets[t]);
+            return false;
+        }
+        if (h_offsets[t] > h_offsets[t + 1]) {
+            fprintf(stderr, "[validate] tile_offsets not monotonic at tile %d: %d > %d\n", t, h_offsets[t], h_offsets[t + 1]);
+            return false;
+        }
+    }
+
+    if (static_cast<size_t>(h_offsets[num_tiles]) != total_duplicates) {
+        fprintf(stderr, "[validate] tail mismatch: tile_offsets[%d]=%d, expected %zu\n", num_tiles, h_offsets[num_tiles], total_duplicates);
+        return false;
+    }
+#else
+    (void)num_tiles;
+    (void)total_duplicates;
+#endif
+    return true;
+}
+
+bool Rasterizer::buildTileBinning(int num_splats, int num_tiles_x, int num_tiles_y, int num_tiles, size_t& total_duplicates) {
+    gs::NvtxRange nvtx_range("Build_Tile_Binning");
+    
+    dim3 block256(256);
+    dim3 grid256((num_splats + 255) / 256);
+
+    // Conservative pre-allocation: avoid any per-frame D2H sync to compute total_duplicates.
+    // We will build a fixed-capacity duplicate list and use sentinel keys for unused entries.
+    const size_t duplicate_capacity = std::max<size_t>(1, static_cast<size_t>(num_splats) * static_cast<size_t>(kDuplicateReserveFactor));
+
+    // Ensure buffers exist at conservative capacity.
+    if (!ensureSortBuffers(num_splats, duplicate_capacity)) return false;
+    if (!ensureTileBuffers(duplicate_capacity, static_cast<size_t>(num_tiles) + 1)) return false;
+
+    // Caller-visible total_duplicates is produced asynchronously on device (no D2H sync here).
+    total_duplicates = 0;
+
+    cudaStream_t stream = 0; // default stream; all work remains async from the CPU perspective.
+
+    // Define the CUB temp buffer allocation helper (used across multiple phases)
+    auto ensureCubTemp = [&](size_t bytes) -> bool {
+        if (bytes > cub_temp_bytes_) {
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 11020)
+            if (d_cub_temp_) CUDA_CHECK(cudaFreeAsync(d_cub_temp_, stream));
+            cudaError_t err = cudaMallocAsync(&d_cub_temp_, bytes, stream);
+#else
+            if (d_cub_temp_) cudaFree(d_cub_temp_);
+            cudaError_t err = cudaMalloc(&d_cub_temp_, bytes);
+#endif
+            if (err != cudaSuccess) {
+                fprintf(stderr, "cudaMalloc for CUB temp failed: %s\n", cudaGetErrorString(err));
+                return false;
+            }
+            cub_temp_bytes_ = bytes;
+        }
+        return true;
+    };
+
+    // Phase 0: initialize duplicate buffers with sentinel values so unused entries are safe.
+    {
+        gs::NvtxRange nvtx_phase0("Init_Duplicate_Buffers");
+        int n = static_cast<int>(duplicate_capacity);
+        dim3 gridInit((n + 255) / 256);
+        initDuplicateBuffersKernel<<<gridInit, block256, 0, stream>>>(d_keys_, d_values_, n);
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    // Phase 1: tile touch counts
+    {
+        gs::NvtxRange nvtx_phase1("Compute_Tile_Touch_Count");
+        computeTileTouchCountKernel<<<grid256, block256, 0, stream>>>(
+            d_means2D_, d_radii_px_, num_splats, num_tiles_x, num_tiles_y, d_num_tiles_touched_);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_DEBUG_SYNC();
+    }
+
+    // Phase 2: exclusive scan for duplicate offsets
+    {
+        gs::NvtxRange nvtx_phase2("Exclusive_Scan_Duplicates");
+        size_t scan_temp_bytes = 0;
+        cub::DeviceScan::ExclusiveSum(nullptr, scan_temp_bytes, d_num_tiles_touched_, d_dup_offsets_, num_splats, stream);
+
+        if (!ensureCubTemp(scan_temp_bytes)) return false;
+        cub::DeviceScan::ExclusiveSum(d_cub_temp_, scan_temp_bytes, d_num_tiles_touched_, d_dup_offsets_, num_splats, stream);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_DEBUG_SYNC();
+    }
+
+    // Phase 5: emit duplicate keys/values
+    {
+        gs::NvtxRange nvtx_phase5("Emit_Duplicate_Keys");
+        emitDuplicateKeysKernel<<<grid256, block256, 0, stream>>>(
+            d_means2D_, d_radii_px_, d_depths_, num_splats, num_tiles_x, num_tiles_y,
+            d_dup_offsets_, d_keys_, d_values_);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_DEBUG_SYNC();
+    }
+
+    // Phase 6: radix sort (tile_id primary, depth secondary)
+    {
+        gs::NvtxRange nvtx_phase6("Radix_Sort_Keys");
+        size_t sort_temp_bytes = 0;
+        int n = static_cast<int>(duplicate_capacity);
+        cub::DeviceRadixSort::SortPairs(nullptr, sort_temp_bytes, d_keys_, d_keys_sorted_, d_values_, d_values_sorted_, n, 0, 64, stream);
+        if (!ensureCubTemp(sort_temp_bytes)) return false;
+        cub::DeviceRadixSort::SortPairs(d_cub_temp_, sort_temp_bytes, d_keys_, d_keys_sorted_, d_values_, d_values_sorted_, n, 0, 64, stream);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_DEBUG_SYNC();
+    }
+
+    // Phase 7: extract tile ids for RLE
+    {
+        gs::NvtxRange nvtx_phase7("Extract_Tile_IDs");
+        int n = static_cast<int>(duplicate_capacity);
+        dim3 gridDup((n + 255) / 256);
+        extractTileIdsKernel<<<gridDup, block256, 0, stream>>>(d_keys_sorted_, d_tile_ids_sorted_, n);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_DEBUG_SYNC();
+    }
+
+    // Phase 8: run-length encode tile ids
+    {
+        gs::NvtxRange nvtx_phase8("RLE_Tile_IDs");
+        // Initialize outputs so we can safely scan/scatter with fixed capacity.
+        CUDA_CHECK(cudaMemsetAsync(d_unique_tile_ids_, 0xFF, duplicate_capacity * sizeof(uint32_t), stream));
+        CUDA_CHECK(cudaMemsetAsync(d_run_lengths_, 0, duplicate_capacity * sizeof(int), stream));
+        CUDA_CHECK(cudaMemsetAsync(d_run_offsets_, 0, duplicate_capacity * sizeof(int), stream));
+
+        size_t rle_temp_bytes = 0;
+        int n = static_cast<int>(duplicate_capacity);
+        cub::DeviceRunLengthEncode::Encode(nullptr, rle_temp_bytes,
+            d_tile_ids_sorted_, d_unique_tile_ids_, d_run_lengths_, d_num_runs_device_, n, stream);
+        if (!ensureCubTemp(rle_temp_bytes)) return false;
+        cub::DeviceRunLengthEncode::Encode(d_cub_temp_, rle_temp_bytes,
+            d_tile_ids_sorted_, d_unique_tile_ids_, d_run_lengths_, d_num_runs_device_, n, stream);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_DEBUG_SYNC();
+    }
+
+    // Phase 9: exclusive scan of run lengths -> run offsets
+    {
+        gs::NvtxRange nvtx_phase9("Scan_Run_Offsets");
+        size_t run_scan_temp_bytes = 0;
+        int n = static_cast<int>(duplicate_capacity);
+        cub::DeviceScan::ExclusiveSum(nullptr, run_scan_temp_bytes, d_run_lengths_, d_run_offsets_, n, stream);
+        if (!ensureCubTemp(run_scan_temp_bytes)) return false;
+        cub::DeviceScan::ExclusiveSum(d_cub_temp_, run_scan_temp_bytes, d_run_lengths_, d_run_offsets_, n, stream);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_DEBUG_SYNC();
+    }
+
+    // Phase 9.5: compute valid duplicate count on device (tile_id != sentinel)
+    {
+        gs::NvtxRange nvtx_count("Count_Valid_Duplicates");
+        CUDA_CHECK(cudaMemsetAsync(d_total_duplicates_device_, 0, sizeof(int), stream));
+        int n = static_cast<int>(duplicate_capacity);
+        int blocks = (n + 255) / 256;
+        blocks = min(blocks, 1024);
+        countValidDuplicatesKernel<<<blocks, 256, 0, stream>>>(d_tile_ids_sorted_, n, d_total_duplicates_device_);
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    // Phase 10: scatter run offsets into tile_offsets
+    {
+        gs::NvtxRange nvtx_phase10("Scatter_Tile_Offsets");
+        CUDA_CHECK(cudaMemsetAsync(d_tile_offsets_, 0xFF, (num_tiles + 1) * sizeof(int), stream)); // set to -1
+        int run_n = static_cast<int>(duplicate_capacity);
+        dim3 gridRuns((run_n + 255) / 256);
+        scatterTileOffsetsKernel<<<gridRuns, block256, 0, stream>>>(
+            d_unique_tile_ids_, d_run_offsets_, d_run_lengths_, run_n, num_tiles, d_tile_offsets_);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_DEBUG_SYNC();
+
+        setTileOffsetsTailFromDeviceKernel<<<1, 1, 0, stream>>>(d_tile_offsets_, num_tiles, d_total_duplicates_device_);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_DEBUG_SYNC();
+
+        fillTileOffsetGapsKernel<<<1, 1, 0, stream>>>(d_tile_offsets_, num_tiles);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_DEBUG_SYNC();
+
+        // Copy sorted splat indices into tile_splat_list
+        CUDA_CHECK(cudaMemcpyAsync(d_tile_splat_list_, d_values_sorted_, duplicate_capacity * sizeof(int), cudaMemcpyDeviceToDevice, stream));
+    }
+
+    // Debug validation requires a host-side expected tail and would introduce a D2H sync.
+    // Keep the tile_offsets tail correct on device; skip D2H validation in this async path.
+    return true;
+}
+
+bool Rasterizer::uploadSceneData(const std::vector<gs::GaussianSplat>& gaussians) {
+    gs::NvtxRange nvtx_range("Upload_Scene_Data");
+    
+    int num = static_cast<int>(gaussians.size());
+    if (num == 0) {
+        fprintf(stderr, "Error: No gaussians to upload\n");
+        return false;
+    }
+
+    // Save reference for render-time lookup
+    gaussians_ptr_ = &gaussians;
+
+    printf("📤 Uploading scene data (%d gaussians) to GPU...\n", num);
+    printf("  [DEBUG] sizeof(glm::vec3) = %zu bytes\n", sizeof(glm::vec3));
+
+    // Prepare host buffers - use tightly packed float arrays to avoid GLM alignment issues
+    std::vector<float> h_pos_ws(num * 3);  // Tightly packed x,y,z floats
+    std::vector<float> h_scale(num * 3);
+    std::vector<float> h_rotation(num * 4); // (w,x,y,z)
+    std::vector<float> h_opacity(num);
+    std::vector<float> h_dc_colors(num * 3);
+    std::vector<float> h_sh_coeffs(num * 27);  // 3 channels * 9 basis functions (Degree 2)
+
+    for (int i = 0; i < num; ++i) {
+        const gs::GaussianSplat& g = gaussians[i];
+        
+        // Unpack position to avoid GLM padding/alignment issues
+        h_pos_ws[i * 3 + 0] = g.position_ws.x;
+        h_pos_ws[i * 3 + 1] = g.position_ws.y;
+        h_pos_ws[i * 3 + 2] = g.position_ws.z;
+
+        h_scale[i * 3 + 0] = g.scale.x;
+        h_scale[i * 3 + 1] = g.scale.y;
+        h_scale[i * 3 + 2] = g.scale.z;
+
+        h_rotation[i * 4 + 0] = g.rotation.w;
+        h_rotation[i * 4 + 1] = g.rotation.x;
+        h_rotation[i * 4 + 2] = g.rotation.y;
+        h_rotation[i * 4 + 3] = g.rotation.z;
+
+        h_opacity[i] = g.opacity;
+        
+        h_dc_colors[i * 3 + 0] = g.dc_color.r;
+        h_dc_colors[i * 3 + 1] = g.dc_color.g;
+        h_dc_colors[i * 3 + 2] = g.dc_color.b;
+
+        // Pack SH coefficients: [R_0..8, G_0..8, B_0..8]
+        // Note: original data layout is [R0..Rn, G0..Gn, B0..Bn] where n = original n_basis
+        int original_n_basis = static_cast<int>(g.sh_color.coeffs.size()) / 3;
+        int used_basis = std::min(original_n_basis, 9);
+        
+        for (int b = 0; b < 9; ++b) {
+            if (b < used_basis) {
+                // Use original_n_basis for indexing into source data
+                h_sh_coeffs[i * 27 + 0 * 9 + b] = g.sh_color.coeffs[0 * original_n_basis + b]; // R
+                h_sh_coeffs[i * 27 + 1 * 9 + b] = g.sh_color.coeffs[1 * original_n_basis + b]; // G
+                h_sh_coeffs[i * 27 + 2 * 9 + b] = g.sh_color.coeffs[2 * original_n_basis + b]; // B
+            } else {
+                h_sh_coeffs[i * 27 + 0 * 9 + b] = 0.0f;
+                h_sh_coeffs[i * 27 + 1 * 9 + b] = 0.0f;
+                h_sh_coeffs[i * 27 + 2 * 9 + b] = 0.0f;
+            }
+        }
+    }
+
+    // Allocate/reallocate device memory only if capacity grows
+    if (num > scene_splat_capacity_) {
+        if (d_pos_ws_) cudaFree(d_pos_ws_);
+        if (d_scale_) cudaFree(d_scale_);
+        if (d_rotation_) cudaFree(d_rotation_);
+        if (d_opacity_scene_) cudaFree(d_opacity_scene_);
+        if (d_sh_coeffs_) cudaFree(d_sh_coeffs_);
+        if (d_dc_colors_) cudaFree(d_dc_colors_);
+
+        CUDA_CHECK(cudaMalloc(&d_pos_ws_, num * 3 * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_scale_, num * 3 * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_rotation_, num * 4 * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_opacity_scene_, num * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_sh_coeffs_, num * 27 * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_dc_colors_, num * 3 * sizeof(float)));
+        scene_splat_capacity_ = num;
+    }
+
+    // Upload to device
+    {
+        gs::NvtxRange nvtx_h2d("Upload_Scene_H2D");
+        printf("  Uploading pos_ws: %zu bytes\n", num * 3 * sizeof(float));
+        CUDA_CHECK(cudaMemcpy(d_pos_ws_, h_pos_ws.data(), num * 3 * sizeof(float), cudaMemcpyHostToDevice));
+        printf("  Uploading scale: %zu bytes\n", num * 3 * sizeof(float));
+        CUDA_CHECK(cudaMemcpy(d_scale_, h_scale.data(), num * 3 * sizeof(float), cudaMemcpyHostToDevice));
+        printf("  Uploading rotation: %zu bytes\n", num * 4 * sizeof(float));
+        CUDA_CHECK(cudaMemcpy(d_rotation_, h_rotation.data(), num * 4 * sizeof(float), cudaMemcpyHostToDevice));
+        printf("  Uploading opacity: %zu bytes\n", num * sizeof(float));
+        CUDA_CHECK(cudaMemcpy(d_opacity_scene_, h_opacity.data(), num * sizeof(float), cudaMemcpyHostToDevice));
+        printf("  Uploading sh_coeffs: %zu bytes\n", num * 27 * sizeof(float));
+        CUDA_CHECK(cudaMemcpy(d_sh_coeffs_, h_sh_coeffs.data(), num * 27 * sizeof(float), cudaMemcpyHostToDevice));
+        printf("  Uploading dc_colors: %zu bytes\n", num * 3 * sizeof(float));
+        CUDA_CHECK(cudaMemcpy(d_dc_colors_, h_dc_colors.data(), num * 3 * sizeof(float), cudaMemcpyHostToDevice));
+    }
+
+    scene_num_splats_ = num;
+    printf("✅ Scene data uploaded: %d gaussians\n  Pointers: pos_ws=%p, sh_coeffs=%p, dc_colors=%p\n", 
+           num, d_pos_ws_, d_sh_coeffs_, d_dc_colors_);
+    return true;
+}
+
+bool Rasterizer::render_cuda(
+    const std::vector<gs::ScreenSplat>& screen_splats,
+    const glm::vec3& camera_pos,
+    int width,
+    int height,
+    float* output_image
+) {
+    gs::NvtxRange nvtx_render("Render_CUDA");
+    
+    int num_splats = static_cast<int>(screen_splats.size());
+    
+    if (num_splats == 0) {
+        fprintf(stderr, "Error: No splats to render!\n");
+        return false;
+    }
+
+    if (!gaussians_ptr_) {
+        fprintf(stderr, "Error: Scene data not uploaded. Call uploadSceneData() first.\n");
+        return false;
+    }
+
+    printf("🚀 CUDA V2 Tile-based Render: %d splats, %dx%d image\n", num_splats, width, height);
+
+    double t_sh_ms = 0.0;
+    double t_tile_ms = 0.0;
+    double t_h2d_ms = 0.0;
+    double t_d2h_ms = 0.0;
+    float gpu_total_ms = 0.0f;
+
+    // Ensure frame buffers have capacity (realloc only if needed)
+    if (!ensureFrameBuffers(num_splats, width, height)) {
+        fprintf(stderr, "❌ Failed to ensure frame buffers\n");
+        return false;
+    }
+
+    // Prepare host arrays for upload (convert ScreenSplat to SoA format)
+    printf("🔄 Preparing %d splats for upload...\n", num_splats);
+    fflush(stdout);
+    
+    // Reuse persistent host buffers (no malloc/free per frame)
+    if (!ensureHostBuffers(num_splats)) {
+        fprintf(stderr, "❌ Failed to ensure host buffers\n");
+        return false;
+    }
+
+    {
+        ScopedTimer timer("pack_screen_data", &t_sh_ms);
+        for (int i = 0; i < num_splats; ++i) {
+            if (i % 100000 == 0) {
+                printf("  Progress: %d / %d splats (%.1f%%)...\n", i, num_splats, 100.0f * i / num_splats);
+                fflush(stdout);
+            }
+            
+            const gs::ScreenSplat& sp = screen_splats[i];
+            
+            if (!sp.src) {
+                fprintf(stderr, "Error: Null source pointer at splat %d\n", i);
+                return false;
+            }
+            
+            h_means2D_[i * 2 + 0] = sp.sx;
+            h_means2D_[i * 2 + 1] = sp.sy;
+            
+            h_conic3D_[i * 3 + 0] = sp.cov_inv[0][0];
+            h_conic3D_[i * 3 + 1] = sp.cov_inv[0][1];
+            h_conic3D_[i * 3 + 2] = sp.cov_inv[1][1];
+            
+            h_opacities_[i] = sp.src->opacity;
+            h_radii_px_[i] = sp.radius_px;         // Conservative radius for tile binning
+            h_depths_[i] = sp.depth;                // Depth for back-to-front sorting
+            
+            // Use cached gaussian_id from ScreenSplat projection
+            // Already assigned in cpu_rasterizer.cpp during projection
+            h_gaussian_ids_[i] = sp.gaussian_id;
+            
+            if (sp.gaussian_id < 0) {
+                fprintf(stderr, "Error: gaussian_id not set in splat %d\n", i);
+                return false;
+            }
+        }
+    }
+
+    printf("✅ Screen data packed. Computing SH colors on GPU...\n");
+    fflush(stdout);
+
+    // Upload data to GPU
+    printf("📤 Uploading data to GPU...\n");
+    fflush(stdout);
+
+    {
+        ScopedTimer timer("upload_h2d", &t_h2d_ms);
+        CUDA_CHECK(cudaMemcpy(d_means2D_, h_means2D_.data(), 
+                             num_splats * 2 * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_conic3D_, h_conic3D_.data(), 
+                             num_splats * 3 * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_opacities_, h_opacities_.data(), 
+                             num_splats * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_radii_px_, h_radii_px_.data(),
+                             num_splats * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_depths_, h_depths_.data(),
+                             num_splats * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_gaussian_ids_, h_gaussian_ids_.data(),
+                             num_splats * sizeof(int), cudaMemcpyHostToDevice));
+    }
+
+    printf("✅ Uploaded data to GPU\n");
+    fflush(stdout);
+
+    // Launch GPU SH evaluation kernel
+    {
+        gs::NvtxRange nvtx_sh("Eval_SH_Color");
+        ScopedTimer timer("gpu_sh_eval", &t_sh_ms);
+        dim3 block(256);
+        dim3 grid((num_splats + 255) / 256);
+        
+        printf("  Launching evalSHColorKernel: grid=(%u, 1, 1), block=(%u, 1, 1), num_splats=%d\n",
+               grid.x, block.x, num_splats);
+        
+        evalSHColorKernel<<<grid, block>>>(
+            d_gaussian_ids_,
+            d_pos_ws_,
+            d_dc_colors_,
+            d_sh_coeffs_,
+            camera_pos.x, camera_pos.y, camera_pos.z,
+            num_splats,
+            d_colors_
+        );
+        
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) {
+            fprintf(stderr, "CUDA kernel launch error: %s\n", cudaGetErrorString(err));
+            return false;
+        }
+        
+        // D2H copy will implicitly synchronize; no explicit sync needed here
+        printf("  ✓ evalSHColorKernel enqueued (will sync via D2H copy)\n");
+        fflush(stdout);
+    }
+
+    printf("✅ SH evaluation complete (GPU)\n");
+    fflush(stdout);
+
+    // ============================================================
+    // GPU Tile Binning & Sorting Pipeline (Complete GPU-side)
+    // ============================================================
+    printf("🔨 GPU Tile Binning & Sorting (back-to-front)...\n");
+    fflush(stdout);
+
+    int num_tiles_x = (width + 15) / 16;
+    int num_tiles_y = (height + 15) / 16;
+    int num_tiles = num_tiles_x * num_tiles_y;
+    size_t total_duplicates = 0;
+
+    {
+        gs::NvtxRange nvtx_tile("GPU_Tile_Binning_Sort");
+        ScopedTimer timer("gpu_tile_binning_sort", &t_tile_ms);
+        if (!buildTileBinning(num_splats, num_tiles_x, num_tiles_y, num_tiles, total_duplicates)) {
+            fprintf(stderr, "Tile binning failed\n");
+            return false;
+        }
+    }
+
+    printf("✅ GPU tile binning & sorting complete: %zu duplicates, %d tiles\n",
+           total_duplicates, num_tiles);
+    fflush(stdout);
+
+    // Launch tile-based rendering kernel (unchanged)
+    dim3 block(16, 16);
+    dim3 grid(num_tiles_x, num_tiles_y);
+
+    printf("🔧 Launching tile-based kernel: grid(%d, %d), block(%d, %d)\n",
+           grid.x, grid.y, block.x, block.y);
+    fflush(stdout);
+
+    {
+        gs::NvtxRange nvtx_splat("Splat_Kernel");
+        CudaTimer kernel_timer("raster_kernel", &gpu_total_ms);
+        kernel_timer.start();
+
+        splatKernel<<<grid, block>>>(
+        d_means2D_,
+        d_conic3D_,
+        d_colors_,
+        d_opacities_,
+        d_tile_splat_list_,
+        d_tile_offsets_,
+        num_tiles_x,
+        width,
+        height,
+        d_output_
+    );
+
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        fprintf(stderr, "CUDA Kernel Launch Error: %s\n", cudaGetErrorString(err));
+        return false;
+    }
+
+        // No explicit sync; host copy will synchronize
+        {
+            gs::NvtxRange nvtx_d2h("Download_Output_D2H");
+            ScopedTimer timer("download_d2h", &t_d2h_ms);
+            CUDA_CHECK(cudaMemcpy(output_image, d_output_, 
+                                 width * height * 3 * sizeof(float), cudaMemcpyDeviceToHost));
+        }
+
+        // Stop timer after copy (implies kernel completion)
+        kernel_timer.stop();
+    }
+
+#if ENABLE_PROFILING
+    double cpu_total_ms = t_sh_ms + t_tile_ms + t_h2d_ms + t_d2h_ms;
+    std::printf("[Profile] stats: splats_total=%d, tile_refs=%zu, res=%dx%d\n",
+                num_splats, total_duplicates, width, height);
+    std::printf("[Profile] total_cpu_render: %.3f ms | total_gpu: %.3f ms\n",
+                cpu_total_ms, static_cast<double>(gpu_total_ms));
+#endif
+
+    // Tile buffers are cached across frames; do not free here
+
+    return true;
+}
+
+bool Rasterizer::render_cuda_to_rgba8_device(
+    const std::vector<gs::ScreenSplat>& screen_splats,
+    const glm::vec3& camera_pos,
+    int width,
+    int height,
+    unsigned char* out_rgba8_device
+) {
+    // Reuse the existing pipeline through tile building and kernel, but pack to device
+    int num_splats = static_cast<int>(screen_splats.size());
+    if (num_splats == 0) {
+        fprintf(stderr, "Error: No splats to render!\n");
+        return false;
+    }
+
+    if (!gaussians_ptr_) {
+        fprintf(stderr, "Error: Scene data not uploaded. Call uploadSceneData() first.\n");
+        return false;
+    }
+
+    // Ensure frame buffers have capacity (realloc only if needed)
+    if (!ensureFrameBuffers(num_splats, width, height)) return false;
+
+    // Reuse persistent host buffers
+    if (!ensureHostBuffers(num_splats)) return false;
+
+    for (int i = 0; i < num_splats; ++i) {
+        const gs::ScreenSplat& sp = screen_splats[i];
+        if (!sp.src) { fprintf(stderr, "Null src at %d\n", i); return false; }
+        
+        h_means2D_[i * 2 + 0] = sp.sx;
+        h_means2D_[i * 2 + 1] = sp.sy;
+        h_conic3D_[i * 3 + 0] = sp.cov_inv[0][0];
+        h_conic3D_[i * 3 + 1] = sp.cov_inv[0][1];
+        h_conic3D_[i * 3 + 2] = sp.cov_inv[1][1];
+        h_opacities_[i] = sp.src->opacity;
+        h_radii_px_[i] = sp.radius_px;
+        h_depths_[i] = sp.depth;
+        
+        // Use cached gaussian_id from ScreenSplat projection
+        h_gaussian_ids_[i] = sp.gaussian_id;
+        
+        if (sp.gaussian_id < 0) {
+            fprintf(stderr, "Error: gaussian_id not set in splat %d\n", i);
+            return false;
+        }
+    }
+
+    // Upload to GPU
+    CUDA_CHECK(cudaMemcpy(d_means2D_, h_means2D_.data(), num_splats * 2 * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_conic3D_, h_conic3D_.data(), num_splats * 3 * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_opacities_, h_opacities_.data(), num_splats * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_radii_px_, h_radii_px_.data(), num_splats * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_depths_, h_depths_.data(), num_splats * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_gaussian_ids_, h_gaussian_ids_.data(), num_splats * sizeof(int), cudaMemcpyHostToDevice));
+
+    // Launch GPU SH evaluation kernel
+    {
+        dim3 block(256);
+        dim3 grid((num_splats + 255) / 256);
+        
+        // printf("  [PBO] Launching evalSHColorKernel: grid=(%u, 1, 1), block=(%u, 1, 1), num_splats=%d\n",
+        //        grid.x, block.x, num_splats);
+        
+        evalSHColorKernel<<<grid, block>>>(
+            d_gaussian_ids_,
+            d_pos_ws_,
+            d_dc_colors_,
+            d_sh_coeffs_,
+            camera_pos.x, camera_pos.y, camera_pos.z,
+            num_splats,
+            d_colors_
+        );
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) {
+            fprintf(stderr, "CUDA kernel launch error (PBO): %s\n", cudaGetErrorString(err));
+            return false;
+        }
+        
+        // Stream ordering ensures kernel before tile kernel; OpenGL unmap provides fence
+        // printf("  ✓ [PBO] evalSHColorKernel enqueued (stream-ordered execution)\n");
+        // fflush(stdout);
+    }
+
+    int num_tiles_x = (width + 15) / 16;
+    int num_tiles_y = (height + 15) / 16;
+    int num_tiles = num_tiles_x * num_tiles_y;
+    size_t total_duplicates = 0;
+
+    // GPU tile binning & sorting (same as render_cuda)
+    {
+        if (!buildTileBinning(num_splats, num_tiles_x, num_tiles_y, num_tiles, total_duplicates)) {
+            fprintf(stderr, "Tile binning failed (PBO path)\n");
+            return false;
+        }
+    }
+
+    // Render
+    dim3 block(16, 16);
+    dim3 grid(num_tiles_x, num_tiles_y);
+    splatKernel<<<grid, block>>>(
+        d_means2D_, d_conic3D_, d_colors_, d_opacities_,
+        d_tile_splat_list_, d_tile_offsets_,
+        num_tiles_x,
+        width, height,
+        d_output_);
+
+    // Pack to RGBA8 directly into provided device buffer (PBO)
+    dim3 p(16, 16);
+    dim3 g((width + 15)/16, (height + 15)/16);
+    packToRGBA8<<<g, p>>>(d_output_, out_rgba8_device, width, height);
+
+    return true;
+}
+
+bool Rasterizer::render_cuda_to_rgba8_device_v2(
+    const glm::mat4& view,
+    const glm::mat4& proj,
+    const glm::vec3& camera_pos,
+    int width,
+    int height,
+    unsigned char* out_rgba8_device
+) {
+    gs::NvtxRange nvtx_frame("GPU_Preprocess_And_Render");
+
+    if (!gaussians_ptr_) {
+        fprintf(stderr, "Error: Scene data not uploaded. Call uploadSceneData() first.\n");
+        return false;
+    }
+    if (!d_pos_ws_ || !d_scale_ || !d_rotation_ || !d_opacity_scene_) {
+        fprintf(stderr, "Error: Missing scene buffers (pos/scale/rotation/opacity).\n");
+        return false;
+    }
+
+    int num_splats = static_cast<int>(scene_num_splats_);
+    if (num_splats <= 0) {
+        fprintf(stderr, "Error: No scene splats uploaded.\n");
+        return false;
+    }
+
+    if (!ensureFrameBuffers(num_splats, width, height)) return false;
+
+    // 1) Preprocess on GPU: project + ellipse params
+    {
+        gs::NvtxRange nvtx_pre("GPU_Preprocess_Kernel");
+        Mat4f v = toMat4f(view);
+        Mat4f p = toMat4f(proj);
+        dim3 block(256);
+        dim3 grid((num_splats + 255) / 256);
+        preprocessKernel<<<grid, block>>>(
+            d_pos_ws_,
+            d_scale_,
+            d_rotation_,
+            d_opacity_scene_,
+            num_splats,
+            v,
+            p,
+            width,
+            height,
+            d_means2D_,
+            d_conic3D_,
+            d_opacities_,
+            d_radii_px_,
+            d_depths_,
+            d_gaussian_ids_
+        );
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) {
+            fprintf(stderr, "CUDA preprocess launch error: %s\n", cudaGetErrorString(err));
+            return false;
+        }
+    }
+
+    // 2) SH colors on GPU
+    {
+        gs::NvtxRange nvtx_sh("GPU_SH_Eval");
+        dim3 block(256);
+        dim3 grid((num_splats + 255) / 256);
+        evalSHColorKernel<<<grid, block>>>(
+            d_gaussian_ids_,
+            d_pos_ws_,
+            d_dc_colors_,
+            d_sh_coeffs_,
+            camera_pos.x, camera_pos.y, camera_pos.z,
+            num_splats,
+            d_colors_
+        );
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) {
+            fprintf(stderr, "CUDA SH launch error: %s\n", cudaGetErrorString(err));
+            return false;
+        }
+    }
+
+    // 3) Tile binning & sorting (same as v1)
+    int num_tiles_x = (width + 15) / 16;
+    int num_tiles_y = (height + 15) / 16;
+    int num_tiles = num_tiles_x * num_tiles_y;
+    size_t total_duplicates = 0;
+
+    {
+        gs::NvtxRange nvtx_tiles("GPU_Tile_Binning");
+        if (!buildTileBinning(num_splats, num_tiles_x, num_tiles_y, num_tiles, total_duplicates)) {
+            fprintf(stderr, "Tile binning failed (v2 path)\n");
+            return false;
+        }
+    }
+
+    // 4) Render tiles + pack to RGBA8
+    {
+        gs::NvtxRange nvtx_render("GPU_Render_Tiles");
+        dim3 block(16, 16);
+        dim3 grid(num_tiles_x, num_tiles_y);
+        splatKernel<<<grid, block>>>(
+            d_means2D_, d_conic3D_, d_colors_, d_opacities_,
+            d_tile_splat_list_, d_tile_offsets_,
+            num_tiles_x,
+            width, height,
+            d_output_
+        );
+    }
+
+    {
+        gs::NvtxRange nvtx_pack("GPU_Pack_RGBA8");
+        dim3 p(16, 16);
+        dim3 g((width + 15) / 16, (height + 15) / 16);
+        packToRGBA8<<<g, p>>>(d_output_, out_rgba8_device, width, height);
+    }
+
+    return true;
+}
+
+} // namespace CudaRasterizer
+```
+
+### src/cuda_rasterizer.h
+```
+#pragma once
+
+#include <glm/glm.hpp>
+#include <vector>
+#include <cstdint>
+
+// Forward declaration to avoid including gaussian.h in header
+namespace gs {
+    struct GaussianSplat;
+    struct ScreenSplat;
+}
+
+namespace CudaRasterizer {
+
+/**
+ * CUDA V1: Minimal Baseline Rasterizer for Gaussian Splatting
+ * 
+ * Design Philosophy:
+ * - NO tiling / binning
+ * - NO shared memory optimizations
+ * - Sorting done on CPU (back-to-front order)
+ * - GPU only does per-pixel splatting with alpha blending
+ * - Simple, correct, and easy to debug
+ * 
+ * Performance: O(W*H*N) - acceptable for debugging and small scenes
+ */
+class Rasterizer {
+public:
+    Rasterizer();
+    ~Rasterizer();
+
+    /**
+     * V1 Render Function - Minimal CUDA Gaussian Splatting
+     * 
+     * Takes CPU-preprocessed screen-space data and renders to output image.
+     * All projection and sorting is done on CPU before calling this function.
+     * 
+     * @param screen_splats Screen-space splats with 2D positions, conic matrices, colors
+     * @param camera_pos Camera position for SH color evaluation
+     * @param width Output image width
+     * @param height Output image height
+     * @param output_image RGB output buffer [W*H*3], allocated by caller
+     * @return true on success, false on error
+     */
+    bool render_cuda(
+        const std::vector<gs::ScreenSplat>& screen_splats,
+        const glm::vec3& camera_pos,
+        int width,
+        int height,
+        float* output_image
+    );
+
+    /**
+     * Upload scene-static SH coefficients, positions, and opacities to GPU.
+     * Call once after loading PLY. Allocates persistent device buffers.
+     * 
+     * @param gaussians Vector of GaussianSplat objects
+     * @return true on success
+     */
+    bool uploadSceneData(const std::vector<gs::GaussianSplat>& gaussians);
+
+    // Render directly into a device RGBA8 buffer (e.g., mapped GL PBO)
+    // out_rgba8_device must point to width*height*4 bytes allocated on device.
+    bool render_cuda_to_rgba8_device(
+        const std::vector<gs::ScreenSplat>& screen_splats,
+        const glm::vec3& camera_pos,
+        int width,
+        int height,
+        unsigned char* out_rgba8_device
+    );
+
+    // V2: Full GPU preprocess (project + ellipse params) then render into device RGBA8.
+    // Uses scene-static buffers uploaded via uploadSceneData().
+    bool render_cuda_to_rgba8_device_v2(
+        const glm::mat4& view,
+        const glm::mat4& proj,
+        const glm::vec3& camera_pos,
+        int width,
+        int height,
+        unsigned char* out_rgba8_device
+    );
+
+    /**
+     * Free all GPU memory
+     */
+    void free();
+
+private:
+    // Device memory pointers (allocated dynamically per render call)
+    float* d_means2D_ = nullptr;        // Screen positions [N*2]: (sx, sy)
+    float* d_conic3D_ = nullptr;        // 2D conic matrices [N*3]: (a, b, c) where conic = [a b; b c]
+    float* d_colors_ = nullptr;         // RGB colors [N*3]
+    float* d_opacities_ = nullptr;      // Opacity values [N]
+    float* d_radii_px_ = nullptr;       // Conservative radius in pixels [N]
+    float* d_depths_ = nullptr;         // Depth values for sorting [N]
+    float* d_output_ = nullptr;         // Output image [W*H*3]
+
+    // Scene-static data (uploaded once, kept resident across frames)
+    float* d_pos_ws_ = nullptr;         // World positions [N*3]: (x,y,z) interleaved
+    float* d_scale_ = nullptr;          // World-space axis scales [N*3]
+    float* d_rotation_ = nullptr;       // Rotation quaternion [N*4] as (w,x,y,z)
+    float* d_opacity_scene_ = nullptr;  // Opacity [N]
+    float* d_sh_coeffs_ = nullptr;      // SH coefficients [N*27]: (R_0..8, G_0..8, B_0..8) - Degree 2
+    float* d_dc_colors_ = nullptr;      // DC (0-order SH) colors [N*3]
+    size_t scene_splat_capacity_ = 0;   // Capacity for scene data
+    size_t scene_num_splats_ = 0;       // Number of splats currently loaded
+
+    // Cached tile buffers (capacity-managed)
+    int* d_tile_splat_list_ = nullptr;  // flat list of splat indices (sorted)
+    int* d_tile_offsets_ = nullptr;     // tile offsets (num_tiles+1)
+    size_t tile_splat_list_capacity_ = 0;
+    size_t tile_offsets_capacity_ = 0;
+
+    // GPU tile binning & sorting buffers (capacity-managed)
+    int* d_num_tiles_touched_ = nullptr;     // [N] count of tiles per splat
+    int* d_dup_offsets_ = nullptr;           // [N+1] exclusive scan of num_tiles_touched
+    uint64_t* d_keys_ = nullptr;             // [total_dup] sort keys (tile_id, depth)
+    uint64_t* d_keys_sorted_ = nullptr;      // [total_dup] sorted keys
+    int* d_values_ = nullptr;                // [total_dup] splat indices
+    int* d_values_sorted_ = nullptr;         // [total_dup] sorted splat indices
+    uint32_t* d_tile_ids_sorted_ = nullptr;  // [total_dup] tile ids extracted from sorted keys
+    uint32_t* d_unique_tile_ids_ = nullptr;  // [num_runs] unique tile ids after RLE
+    int* d_run_lengths_ = nullptr;           // [num_runs] run lengths from RLE
+    int* d_run_offsets_ = nullptr;           // [num_runs] exclusive scan of run lengths
+    int* d_num_runs_device_ = nullptr;       // single int on device holding num_runs
+    int* d_total_duplicates_device_ = nullptr; // single int on device holding computed valid duplicates
+    void* d_cub_temp_ = nullptr;             // CUB temporary storage
+    size_t sort_buffer_capacity_ = 0;        // capacity for sort arrays
+    size_t run_buffer_capacity_ = 0;         // capacity for RLE buffers (>= total_dup)
+    size_t per_splat_capacity_ = 0;          // capacity for per-splat count/offset buffers
+    size_t cub_temp_bytes_ = 0;              // CUB temp storage size
+
+    // Per-frame buffers (capacity-managed device)
+    int* d_gaussian_ids_ = nullptr;     // gaussian index for each screen splat [N]
+    size_t frame_buffer_capacity_ = 0;  // capacity of d_means2D_, d_conic3D_, d_colors_, d_opacities_, d_gaussian_ids_
+
+    // Persistent host buffers (reused each frame, no realloc)
+    std::vector<float> h_means2D_;       // [N*2] screen positions
+    std::vector<float> h_conic3D_;       // [N*3] conic matrices
+    std::vector<float> h_opacities_;     // [N] opacity values
+    std::vector<float> h_radii_px_;      // [N] radius values
+    std::vector<float> h_depths_;        // [N] depth values
+    std::vector<int> h_gaussian_ids_;    // [N] gaussian indices
+    size_t host_buffer_capacity_ = 0;    // tracked capacity to avoid reallocs
+
+    int num_splats_;
+    int width_, height_;
+
+    // Scene reference (saved from uploadSceneData)
+    const std::vector<gs::GaussianSplat>* gaussians_ptr_ = nullptr;
+
+    // Internal memory management
+    bool ensureFrameBuffers(int num_splats, int width, int height);
+    void freeFrameBuffers();
+    bool ensureHostBuffers(int num_splats);  // Reuse persistent host vectors
+    bool ensureTileBuffers(size_t splat_list_count, size_t offsets_count);
+    bool ensureSortBuffers(int num_splats, size_t total_duplicates); // GPU sort + RLE buffers
+    bool buildTileBinning(int num_splats, int num_tiles_x, int num_tiles_y, int num_tiles, size_t& total_duplicates);
+    bool debugValidateTileOffsets(int num_tiles, size_t total_duplicates);
+};
+
+} // namespace CudaRasterizer
+```
+
+### src/ellipse.cpp
+```
+#include "gs/ellipse.h"
+#include "gs/screen_splat.h"
+#include "gs/gaussian.h"
+
+#include <glm/glm.hpp>
+#include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtx/quaternion.hpp>
+
+#include <algorithm>
+#include <cmath>
+
+namespace gs {
+
+// Convert NDC (-1..1) to pixel coordinates (origin at top-left)
+static inline glm::vec2 ndcToPixel(const glm::vec3& ndc, int width, int height)
+{
+    float sx = (1.0f - (ndc.x * 0.5f + 0.5f)) * static_cast<float>(width);
+    float sy = (ndc.y * 0.5f + 0.5f) * static_cast<float>(height);
+    return glm::vec2(sx, sy);
+}
+
+bool projectToScreenEllipse(
+    const GaussianSplat& g,
+    const glm::mat4&      view,
+    const glm::mat4&      proj,
+    int                   width,
+    int                   height,
+    ScreenSplat&          out)
+{
+    // ---------------------------------------------------------------------
+    // 1. Project center: world -> clip -> ndc -> pixel
+    // ---------------------------------------------------------------------
+    glm::vec4 center_ws(g.position_ws, 1.0f);
+    glm::vec4 center_cs = proj * view * center_ws;
+
+    if (center_cs.w <= 0.0f) {
+        // Behind the camera
+        return false;
+    }
+
+    glm::vec3 center_ndc = glm::vec3(center_cs) / center_cs.w;
+    glm::vec2 center_px  = ndcToPixel(center_ndc, width, height);
+
+    // Early reject: center is far outside the view frustum in X/Y
+    // This prevents splats with huge NDC from generating enormous footprints.
+    // const float ndc_pad = 2.0f; // allow a bit outside [-1,1]
+    // if (std::abs(center_ndc.x) > ndc_pad || std::abs(center_ndc.y) > ndc_pad) {
+    //     return false;
+    // }
+
+    // Optional early reject on Z as well (you已经有 z 检查可以保留 / 合并)
+    if (center_ndc.z < -1.5f || center_ndc.z > 1.5f) {
+        return false;
+    }
+
+    // ---------------------------------------------------------------------
+    // 2. Build three 3D principal axes in world space
+    //    g.scale already stores exp(scale_log), i.e. standard deviation.
+    // ---------------------------------------------------------------------
+    glm::mat3 R_ws = glm::mat3_cast(g.rotation);
+
+    glm::vec3 axes_ws[3];
+    axes_ws[0] = R_ws[0] * g.scale.x; // principal axis X
+    axes_ws[1] = R_ws[1] * g.scale.y; // principal axis Y
+    axes_ws[2] = R_ws[2] * g.scale.z; // principal axis Z
+
+    // ---------------------------------------------------------------------
+    // 3. Project each axis endpoint and compute 2D screen-space axes
+    // ---------------------------------------------------------------------
+    glm::vec2 axes_2d[3];
+    float     max_len2 = 0.0f;
+
+    glm::mat4 vp = proj * view;
+
+    for (int i = 0; i < 3; ++i) {
+        glm::vec4 end_ws(g.position_ws + axes_ws[i], 1.0f);
+        glm::vec4 end_cs = vp * end_ws;
+
+        if (end_cs.w <= 0.0f) {
+            // Push slightly in front of the camera to avoid division by zero
+            end_cs.w = 1e-3f;
+        }
+
+        glm::vec3 end_ndc = glm::vec3(end_cs) / end_cs.w;
+        glm::vec2 end_px  = ndcToPixel(end_ndc, width, height);
+
+        glm::vec2 axis_2d = end_px - center_px;
+        axes_2d[i]        = axis_2d;
+
+        float len2 = glm::dot(axis_2d, axis_2d);
+        if (len2 > max_len2) {
+            max_len2 = len2;
+        }
+    }
+
+    if (max_len2 < 1e-8f || !std::isfinite(max_len2)) {
+        // Degenerate footprint
+        return false;
+    }
+
+    // ---------------------------------------------------------------------
+    // 4. Build 2D covariance matrix in screen space
+    //
+    //    We approximate Σ_2D as sum of outer products of projected axes:
+    //      Σ = Σ_i (a_i a_i^T)
+    //    where a_i are the 2D axis vectors in pixels.
+    // ---------------------------------------------------------------------
+    glm::mat2 cov(0.0f);
+
+    for (int i = 0; i < 3; ++i) {
+        const glm::vec2& a = axes_2d[i];
+        cov[0][0] += a.x * a.x;
+        cov[0][1] += a.x * a.y;
+        cov[1][0] += a.y * a.x;
+        cov[1][1] += a.y * a.y;
+    }
+
+    // Small regularization for numerical stability
+    float trace = cov[0][0] + cov[1][1];
+    float eps   = 1e-3f * trace + 1e-6f;
+    cov[0][0]  += eps;
+    cov[1][1]  += eps;
+
+    float det = cov[0][0] * cov[1][1] - cov[0][1] * cov[1][0];
+    if (!(det > 0.0f) || !std::isfinite(det)) {
+        return false;
+    }
+
+    glm::mat2 cov_inv = glm::inverse(cov);
+
+    // ---------------------------------------------------------------------
+    // 5. Estimate a conservative pixel radius for bounding box
+    //    Use 3 * max axis length (≈ 3σ) and clamp to a reasonable range.
+    // ---------------------------------------------------------------------
+    float max_len   = std::sqrt(max_len2);
+    float radius_px = max_len * 3.0f; // ~3 sigma
+
+    // Clamp radius to a reasonable range
+    const float min_radius = 1.0f;
+    const float max_radius = 1024.0f;   // tune this if needed
+    radius_px = std::clamp(radius_px, min_radius, max_radius);
+
+    // ---------------------------------------------------------------------
+    // 6. Fill ScreenSplat
+    // ---------------------------------------------------------------------
+    out.src      = &g;
+    out.gaussian_id = -1; // Caller assigns actual id after projection
+    out.sx       = center_px.x;
+    out.sy       = center_px.y;
+    // Map NDC z (-1..1) to [0,1] for sorting
+    out.depth    = center_ndc.z * 0.5f + 0.5f;
+    out.cov      = cov;
+    out.cov_inv  = cov_inv;
+    out.det_cov  = det;
+    out.radius_px = radius_px;
+
+    return true;
+}
+
+} // namespace gs
+```
+
+### src/main.cpp
+```
+// Standard Library
+#include <iostream>
+#include <vector>
+#include <algorithm>
+#include <cmath>
+#include <fstream>
+
+#include <nlohmann/json.hpp>
+
+// Third-party
+#include <glm/glm.hpp>
+#include <glm/gtc/matrix_transform.hpp>
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include <stb_image_write.h>
+
+// Project
+#include "gs/gaussian.h"
+#include "gs/projection.h"
+#include "gs/screen_splat.h"
+#include "gs/ply_loader.h"
+#include "gs/ellipse.h"
+#include "gs/sh_color.h"
+#include "gs/camera.h"
+#include "gs/profiler.h"
+#include "cpu_rasterizer.h"
+#include "cuda_rasterizer.h"
+
+
+const int DEFAULT_WIDTH  = 1959;
+const int DEFAULT_HEIGHT = 1090;
+
+// ------------------------------------------------------------
+// Helper Functions
+// ------------------------------------------------------------
+
+/**
+ * Parse command line arguments
+ */
+struct CommandLineArgs {
+    std::string inputFile;
+    std::string outputFile;
+    bool showHelp;
+    std::string cameraConfigFile;
+    int camId;
+    bool useCuda;
+};
+
+CommandLineArgs parseCommandLine(int argc, char* argv[]) {
+    CommandLineArgs args;
+    args.inputFile = "scene.ply";
+    args.outputFile = "output_real_scene.png";
+    args.showHelp = false;
+    args.camId = -1;
+    args.useCuda = false;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "--scene" && i + 1 < argc) {
+            args.inputFile = argv[++i];
+        }
+        else if (arg == "--output" && i + 1 < argc) {
+            args.outputFile = argv[++i];
+        }
+        else if (arg == "--cuda") {
+            args.useCuda = true;
+        }
+        else if (arg == "--camera_config" && i + 1 < argc) {
+            args.cameraConfigFile = argv[++i];
+        }
+        else if (arg == "--cam_id" && i + 1 < argc) {
+            args.camId = std::stoi(argv[++i]);
+        }
+        else if (arg == "--help" || arg == "-h") {
+            args.showHelp = true;
+        }
+    }
+
+    return args;
+}
+
+/**
+ * Print usage information
+ */
+void printUsage(const char* programName) {
+    std::cout << "Usage: " << programName << " [options]\n";
+    std::cout << "Options:\n";
+    std::cout << "  --scene <file>   Input PLY file (default: scene.ply)\n";
+    std::cout << "  --output <file>  Output PNG file (default: output_real_scene.png)\n";
+    std::cout << "  --camera_config <file> JSON camera list (array of cameras)\n";
+    std::cout << "  --cam_id <id>    Camera id to pick from the JSON\n";
+    std::cout << "  --cuda           Use CUDA rasterizer (default: CPU)\n";
+    std::cout << "  --help, -h       Show this help message\n";
+}
+
+// ============================================================
+// Helper Functions for Rendering
+// ============================================================
+
+// ------------------------------------------------------------
+// Main Function
+// ------------------------------------------------------------
+
+int main(int argc, char* argv[]) {
+    std::cout << "🚀 MiniGS Renderer V3 (CPU + CUDA) Starting..." << std::endl;
+
+    // Parse command line arguments
+    CommandLineArgs args = parseCommandLine(argc, argv);
+
+    if (args.showHelp) {
+        printUsage(argv[0]);
+        return 0;
+    }
+
+    std::cout << "Input:  " << args.inputFile << std::endl;
+    std::cout << "Output: " << args.outputFile << std::endl;
+    std::cout << "Mode:   " << (args.useCuda ? "CUDA" : "CPU") << std::endl;
+    if (!args.cameraConfigFile.empty()) {
+        std::cout << "Camera config: " << args.cameraConfigFile << " (id=" << args.camId << ")" << std::endl;
+    }
+
+    // Setup Camera & View/Projection Matrices
+    gs::RenderCamera cam;
+    if (!gs::Camera::setupRenderCamera(args.cameraConfigFile, args.camId, cam)) {
+        return 1;
+    }
+
+    // Choose rendering path
+    if (args.useCuda) {
+        // CUDA V1 Rendering Path
+        std::cout << "\n🎮 CUDA V1 Rendering Path" << std::endl;
+        std::cout << "========================================" << std::endl;
+
+        // CPU Preprocessing: project and sort
+        CpuRasterizer::Rasterizer cpu_prep;
+        std::vector<gs::GaussianSplat> splats;  // Keep splats alive!
+        std::vector<gs::ScreenSplat> screen_splats;
+
+        if (!cpu_prep.prepareForCuda(
+            args.inputFile,
+            cam.view,
+            cam.proj,
+            cam.width,
+            cam.height,
+            splats,
+            screen_splats
+        )) {
+            std::cerr << "❌ CPU preprocessing failed" << std::endl;
+            return 1;
+        }
+
+        // CUDA Rendering
+        CudaRasterizer::Rasterizer cuda_rasterizer;
+        std::vector<float> output_image(cam.width * cam.height * 3);
+
+        // Upload scene-static data (SH coefficients, positions) to GPU
+        std::cout << "📤 Uploading scene data to GPU..." << std::endl;
+        if (!cuda_rasterizer.uploadSceneData(splats)) {
+            std::cerr << "❌ Failed to upload scene data to GPU" << std::endl;
+            return 1;
+        }
+
+        if (!cuda_rasterizer.render_cuda(
+            screen_splats,
+            cam.position,
+            cam.width,
+            cam.height,
+            output_image.data()
+        )) {
+            std::cerr << "❌ CUDA rendering failed" << std::endl;
+            return 1;
+        }
+
+        // Save output
+        std::vector<unsigned char> output_bytes(cam.width * cam.height * 3);
+        for (size_t i = 0; i < output_image.size(); ++i) {
+            output_bytes[i] = static_cast<unsigned char>(
+                std::clamp(output_image[i], 0.0f, 1.0f) * 255.0f
+            );
+        }
+
+        double png_ms = 0.0;
+        int ok = 0;
+        {
+            ScopedTimer timer("write_png", &png_ms);
+            ok = stbi_write_png(args.outputFile.c_str(), cam.width, cam.height, 3,
+                               output_bytes.data(), cam.width * 3);
+        }
+
+        if (!ok) {
+            std::cerr << "❌ Failed to save PNG" << std::endl;
+            return 1;
+        }
+
+        std::cout << "✅ Saved: " << args.outputFile << std::endl;
+
+    } else {
+        // CPU Rendering Path
+        std::cout << "\n💻 CPU Rendering Path" << std::endl;
+        std::cout << "========================================" << std::endl;
+
+        CpuRasterizer::Rasterizer cpu_rasterizer;
+        if (!cpu_rasterizer.render(
+            args.inputFile,
+            args.outputFile,
+            cam.view,
+            cam.proj,
+            cam.width,
+            cam.height,
+            cam.position
+        )) {
+            std::cerr << "❌ CPU rendering failed" << std::endl;
+            return 1;
+        }
+    }
+
+    std::cout << "\n🎉 Rendering complete!" << std::endl;
+
+    return 0;
+}
+```
+
+### src/ply_loader.cpp
+```
+#include "gs/ply_loader.h"
+#include "gs/timer.h"
+#include <fstream>
+#include <sstream>
+#include <iostream>
+#include <unordered_map>
+#include <algorithm>
+#include <glm/glm.hpp>
+#include <cmath>
+
+namespace gs {
+
+std::vector<GaussianSplat> loadGaussianPly(const std::string& filename) {
+    Timer totalTimer("PLY load total");
+    std::ifstream file(filename, std::ios::binary);
+    if (!file.is_open()) {
+        std::cerr << "Failed to open PLY file: " << filename << std::endl;
+        return {};
+    }
+
+    // 1. Parse Header
+    std::string line;
+    std::unordered_map<std::string, int> propIndex;
+    int vertexCount = 0;
+    int propertyCount = 0;
+    bool isBinaryLittleEndian = false;
+
+    {
+        Timer headerTimer("PLY header parse");
+        while (std::getline(file, line)) {
+            size_t first = line.find_first_not_of(" \t\r\n");
+            if (first == std::string::npos) continue;
+            line.erase(0, first);
+            line.erase(line.find_last_not_of(" \t\r\n") + 1);
+
+            std::istringstream iss(line);
+            std::string keyword;
+            iss >> keyword;
+
+            if (keyword == "format") {
+                std::string format;
+                iss >> format;
+                if (format == "binary_little_endian") isBinaryLittleEndian = true;
+            } else if (keyword == "element") {
+                std::string type;
+                int count;
+                iss >> type >> count;
+                if (type == "vertex") vertexCount = count;
+            } else if (keyword == "property") {
+                std::string type, name;
+                iss >> type >> name;
+                propIndex[name] = propertyCount++;
+            } else if (keyword == "end_header") {
+                break;
+            }
+        }
+    }
+
+    if (!isBinaryLittleEndian) {
+        std::cerr << "Error: Only binary_little_endian supported.\n";
+        return {};
+    }
+
+    // ============================================================
+    // PRE-CACHE INDICES (Performance Optimization)
+    // Avoid doing string map lookups inside the loop!
+    // ============================================================
+    auto getIdx = [&](const std::string& name) -> int {
+        return propIndex.count(name) ? propIndex[name] : -1;
+    };
+
+    int idx_x = getIdx("x");
+    int idx_y = getIdx("y");
+    int idx_z = getIdx("z");
+    
+    int idx_s0 = getIdx("scale_0");
+    int idx_s1 = getIdx("scale_1");
+    int idx_s2 = getIdx("scale_2");
+
+    int idx_r0 = getIdx("rot_0");
+    int idx_r1 = getIdx("rot_1");
+    int idx_r2 = getIdx("rot_2");
+    int idx_r3 = getIdx("rot_3");
+
+    int idx_op = getIdx("opacity");
+
+    int idx_dc0 = getIdx("f_dc_0");
+    int idx_dc1 = getIdx("f_dc_1");
+    int idx_dc2 = getIdx("f_dc_2");
+
+    // Collect SH Rest indices
+    std::vector<int> idx_rest;
+    for (int k = 0; ; ++k) {
+        int idx = getIdx("f_rest_" + std::to_string(k));
+        if (idx == -1) break;
+        idx_rest.push_back(idx);
+    }
+
+    std::cout << "Header parsed. Vertices: " << vertexCount << ". SH Coeffs (Rest): " << idx_rest.size() << std::endl;
+
+    // ============================================================
+    // 2. Read Data
+    // ============================================================
+    std::vector<GaussianSplat> splats;
+    splats.reserve(vertexCount);
+
+    const size_t floatsPerVertex = static_cast<size_t>(propertyCount);
+    const size_t totalFloats = static_cast<size_t>(vertexCount) * floatsPerVertex;
+    std::vector<float> allRows(totalFloats);
+    
+    // Constant for SH conversion
+    const float SH_C0 = 0.28209479177387814f;
+
+    {
+        Timer readTimer("PLY vertex data read");
+        file.read(reinterpret_cast<char*>(allRows.data()), static_cast<std::streamsize>(totalFloats * sizeof(float)));
+    }
+
+    if (!file) {
+        std::cerr << "Failed while reading PLY vertex data: " << filename << std::endl;
+        return {};
+    }
+
+    {
+        Timer parseTimer("PLY vertex data parse");
+        for (int i = 0; i < vertexCount; ++i) {
+            const float* row = allRows.data() + static_cast<size_t>(i) * floatsPerVertex;
+
+        GaussianSplat splat;
+
+        // 1. Position
+        if (idx_x >= 0) {
+            splat.position_ws = glm::vec3(row[idx_x], row[idx_y], row[idx_z]);
+        }
+
+        // 2. Scale (Exp)
+        if (idx_s0 >= 0) {
+            splat.scale = glm::vec3(std::exp(row[idx_s0]), std::exp(row[idx_s1]), std::exp(row[idx_s2]));
+        } else {
+            splat.scale = glm::vec3(0.01f);
+        }
+
+        // 3. Rotation (FIXED ORDER: W, X, Y, Z)
+        if (idx_r0 >= 0) {
+            // Standard 3DGS PLY: rot_0 is Real(W), rot_1..3 is Imaginary(X,Y,Z)
+            float qw = row[idx_r0];
+            float qx = row[idx_r1];
+            float qy = row[idx_r2];
+            float qz = row[idx_r3];
+            splat.rotation = glm::normalize(glm::quat(qw, qx, qy, qz));
+        } else {
+            splat.rotation = glm::quat(1.0f, 0.0f, 0.0f, 0.0f);
+        }
+
+        // 4. Opacity (Sigmoid)
+        if (idx_op >= 0) {
+            splat.opacity = 1.0f / (1.0f + std::exp(-row[idx_op]));
+        }
+
+        // 5. Color (DC)
+        if (idx_dc0 >= 0) {
+            glm::vec3 color(row[idx_dc0], row[idx_dc1], row[idx_dc2]);
+            // Convert SH_0 to RGB
+            splat.dc_color = glm::vec3(0.5f) + SH_C0 * color;
+            // Optional: Clamp mainly for visual safety, though SH can go out of bounds
+            // splat.dc_color = glm::clamp(splat.dc_color, 0.0f, 1.0f); 
+        }
+
+        // 6. SH (Rest)
+        int n_rest = (int)idx_rest.size();
+        if (n_rest > 0) {
+            int n_basis = 1 + n_rest / 3; // +1 for DC
+            splat.sh_color.degree = 3; // Assume max degree
+            // Resize buffer (DC + Rest) -> Total 48 floats for Degree 3
+            splat.sh_color.coeffs.resize(48, 0.0f);
+            
+            // Copy DC first
+            splat.sh_color.coeffs[0] = row[idx_dc0]; // R_dc
+            splat.sh_color.coeffs[16] = row[idx_dc1]; // G_dc (Planar offset 16)
+            splat.sh_color.coeffs[32] = row[idx_dc2]; // B_dc (Planar offset 32)
+
+            // Copy Rest (Interleaved in PLY -> Planar in Struct)
+            // PLY:  R1 G1 B1, R2 G2 B2...
+            // Dest: R1 R2... | G1 G2... | B1 B2...
+            for (int b = 0; b < n_rest / 3; ++b) {
+                float r = row[idx_rest[b * 3 + 0]];
+                float g = row[idx_rest[b * 3 + 1]];
+                float b_val = row[idx_rest[b * 3 + 2]];
+
+                // Target index in planar array (skip index 0 which is DC)
+                splat.sh_color.coeffs[0 + b + 1]  = r;
+                splat.sh_color.coeffs[16 + b + 1] = g;
+                splat.sh_color.coeffs[32 + b + 1] = b_val;
+            }
+        }
+        
+            splats.push_back(splat);
+        }
+    }
+
+    return splats;
+}
+
+} // namespace gs
+```
+
+### src/sh_color.cpp
+```
+#include "gs/sh_color.h"
+#include "gs/gaussian.h"
+
+#include <glm/glm.hpp>
+#include <algorithm>
+#include <cmath>
+
+namespace gs {
+
+// Global flag to enable/disable SH evaluation
+static bool g_sh_enabled = true;
+
+void setSHEvaluationEnabled(bool enabled) {
+    g_sh_enabled = enabled;
+}
+
+bool isSHEvaluationEnabled() {
+    return g_sh_enabled;
+}
+
+// Evaluate 9 real SH basis functions (up to l = 2)
+// Ordering matches the common layout used in NeRF / 3DGS:
+//   0:  0.282095
+//   1: -0.488603 * y
+//   2:  0.488603 * z
+//   3: -0.488603 * x
+//   4:  1.092548 * x * y
+//   5: -1.092548 * y * z
+//   6:  0.315392 * (3 z^2 - 1)
+//   7: -1.092548 * x * z
+//   8:  0.546274 * (x^2 - y^2)
+static inline void evalSH9(const glm::vec3& dir, float* sh)
+{
+    float x = dir.x;
+    float y = dir.y;
+    float z = dir.z;
+
+    sh[0] = 0.28209479177387814f;
+    sh[1] = -0.4886025119029199f * y;
+    sh[2] =  0.4886025119029199f * z;
+    sh[3] = -0.4886025119029199f * x;
+    sh[4] =  1.0925484305920792f * x * y;
+    sh[5] = -1.0925484305920792f * y * z;
+    sh[6] =  0.31539156525252005f * (3.0f * z * z - 1.0f);
+    sh[7] = -1.0925484305920792f * x * z;
+    sh[8] =  0.5462742152960396f * (x * x - y * y);
+}
+
+glm::vec3 evalSHColor(const GaussianSplat& g, const glm::vec3& view_dir)
+{
+    // Global switch or missing data: fall back to DC-only color
+    if (!g_sh_enabled || g.sh_color.coeffs.empty()) {
+        return g.dc_color;
+    }
+
+    int n_basis = static_cast<int>(g.sh_color.coeffs.size() / 3);
+    if (n_basis <= 1) {
+        // Only DC available
+        return g.dc_color;
+    }
+
+    // We currently only support up to 9 basis (l <= 2)
+    constexpr int kMaxSupportedBasis = 9;
+    int used_basis = std::min(n_basis, kMaxSupportedBasis);
+
+    glm::vec3 dir = glm::normalize(view_dir);
+    float sh[kMaxSupportedBasis];
+    evalSH9(dir, sh);
+
+    int baseR = 0;
+    int baseG = n_basis;
+    int baseB = n_basis * 2;
+
+    // Start from DC color that we precomputed in loader
+    glm::vec3 color = g.dc_color;
+
+    // Add higher-order SH contributions (skip basis 0, which is DC)
+    for (int b = 1; b < used_basis; ++b) {
+        float w = sh[b];
+        color.r += g.sh_color.coeffs[baseR + b] * w;
+        color.g += g.sh_color.coeffs[baseG + b] * w;
+        color.b += g.sh_color.coeffs[baseB + b] * w;
+    }
+
+    // Clamp to valid range [0, 1]
+    color = glm::clamp(color, 0.0f, 1.0f);
+    return color;
+}
+
+} // namespace gs
+```
+
+### src/viewer_main.cpp
+```
+/**
+ * Stage A: Interactive Gaussian Splatting Viewer
+ * 
+ * Features:
+ * - GLFW window with OpenGL rendering
+ * - FPS camera with mouse/keyboard controls
+ * - Real-time CUDA rasterization (slow path, no interop)
+ * - Full-screen quad display of rendered image
+ * 
+ * Build: cmake --build . && viewer_main [options]
+ * 
+ * Controls:
+ * - WASD: move forward/back/strafe
+ * - Q/E: move up/down
+ * - Shift+WASD: faster movement
+ * - Mouse: look around
+ * - ESC: exit
+ */
+
+#include <iostream>
+#include <vector>
+#include <cstring>
+#include <algorithm>
+#include <fstream>
+
+// CRITICAL: GLAD must be included before GLFW or any OpenGL headers
+#include <glad/glad.h>
+#include <GLFW/glfw3.h>
+
+#include <glm/glm.hpp>
+#include <glm/gtc/matrix_transform.hpp>
+#include <cuda_runtime.h>
+#include <cuda_gl_interop.h>
+#include <nlohmann/json.hpp>
+
+#include "gs/fps_camera.h"
+#include "gs/gl_utils.h"
+#include "gs/profiler.h"
+#include "gs/sh_color.h"
+#include "gs/nvtx_helper.h"
+#include "gs/ply_loader.h"
+#include "cpu_rasterizer.h"
+#include "cuda_rasterizer.h"
+
+using json = nlohmann::json;
+
+// ============================================================
+// Configuration
+// ============================================================
+
+static const int WINDOW_WIDTH = 1959;   // provided config width
+static const int WINDOW_HEIGHT = 1090;  // provided config height
+static const char* CAMERA_CONFIG_PATH = "cameras.json";
+
+// Provided camera parameters (intrinsics + pose)
+static const glm::vec3 CAM_INIT_POSITION(
+    -3.0089893469241797f,
+    -0.11086489695181866f,
+    -3.7527640949141428f
+);
+
+// Rotation matrix rows (provided as camera-to-world, row-major)
+static const float CAM_R_ROW0[3] = { 0.876134201218856f,  0.06925962026449776f,  0.47706599800804744f };
+static const float CAM_R_ROW1[3] = {-0.04747421839895102f, 0.9972110940209488f, -0.057586739349882114f};
+static const float CAM_R_ROW2[3] = {-0.4797239414934443f, 0.027805376500959853f, 0.8769787916452908f};
+
+// Camera-to-world basis (columns: right, up, forward) from the provided row-major matrix
+static const glm::vec3 CAM_RIGHT   (CAM_R_ROW0[0], CAM_R_ROW1[0], CAM_R_ROW2[0]);
+static const glm::vec3 CAM_UP      (CAM_R_ROW0[1], CAM_R_ROW1[1], CAM_R_ROW2[1]);
+static const glm::vec3 CAM_FORWARD (CAM_R_ROW0[2], CAM_R_ROW1[2], CAM_R_ROW2[2]);
+
+static float computeFovYDegFromFy(float fy, float height_px) {
+    return glm::degrees(2.0f * std::atan(0.5f * height_px / fy));
+}
+
+static void computeYawPitchFromForward(const glm::vec3& forward, float& out_yaw_deg, float& out_pitch_deg) {
+    glm::vec3 f = glm::normalize(forward);
+    out_pitch_deg = glm::degrees(std::asin(glm::clamp(f.y, -1.0f, 1.0f)));
+    out_yaw_deg = glm::degrees(std::atan2(f.z, f.x));
+}
+
+static glm::mat4 buildProvidedViewMatrix() {
+    // Match CLI: view = lookAt(position, position + forward, up)
+    return glm::lookAt(CAM_INIT_POSITION, CAM_INIT_POSITION + CAM_FORWARD, CAM_UP);
+}
+
+static glm::mat4 buildProvidedProjMatrix() {
+    float fov_y = 2.0f * std::atan(static_cast<float>(WINDOW_HEIGHT) / (2.0f * 1164.6601287484507f));
+    float aspect = WINDOW_WIDTH / static_cast<float>(WINDOW_HEIGHT);
+    return glm::perspective(fov_y, aspect, 0.01f, 100.0f);
+}
+
+// ============================================================
+// Camera Config Loading
+// ============================================================
+
+struct CameraConfig {
+    glm::vec3 position;
+    float fx, fy, cx, cy;
+    glm::mat4 view;
+    glm::mat4 proj;
+    bool valid = false;
+};
+
+static CameraConfig loadCameraFromJson(const std::string& json_path, int camera_id = 0) {
+    CameraConfig config;
+    
+    std::ifstream file(json_path);
+    if (!file.is_open()) {
+        std::cout << "⚠️  Camera config not found at: " << json_path << std::endl;
+        return config;
+    }
+
+    try {
+        json j;
+        file >> j;
+        // The file is a top-level array of camera entries
+        if (j.is_array() && !j.empty()) {
+            // Prefer selecting by matching `id`; fall back to clamped index
+            int chosen_index = -1;
+            for (size_t i = 0; i < j.size(); ++i) {
+                const auto& node = j[i];
+                if (node.contains("id") && node["id"].is_number_integer() && node["id"].get<int>() == camera_id) {
+                    chosen_index = static_cast<int>(i);
+                    break;
+                }
+            }
+            if (chosen_index == -1) {
+                chosen_index = std::min<int>(camera_id, static_cast<int>(j.size() - 1));
+                if (chosen_index < 0) chosen_index = 0;
+            }
+
+            const auto& cam = j[chosen_index];
+
+            // Position
+            if (cam.contains("position") && cam["position"].is_array() && cam["position"].size() == 3) {
+                config.position = glm::vec3(
+                    cam["position"][0].get<float>(),
+                    cam["position"][1].get<float>(),
+                    cam["position"][2].get<float>()
+                );
+            }
+
+            // Rotation rows: 3x3 matrix (camera-to-world, row-major)
+            bool have_rotation = (
+                cam.contains("rotation") && cam["rotation"].is_array() && cam["rotation"].size() == 3 &&
+                cam["rotation"][0].is_array() && cam["rotation"][1].is_array() && cam["rotation"][2].is_array() &&
+                cam["rotation"][0].size() == 3 && cam["rotation"][1].size() == 3 && cam["rotation"][2].size() == 3
+            );
+
+            if (have_rotation) {
+                float r00 = cam["rotation"][0][0].get<float>();
+                float r01 = cam["rotation"][0][1].get<float>();
+                float r02 = cam["rotation"][0][2].get<float>();
+                float r10 = cam["rotation"][1][0].get<float>();
+                float r11 = cam["rotation"][1][1].get<float>();
+                float r12 = cam["rotation"][1][2].get<float>();
+                float r20 = cam["rotation"][2][0].get<float>();
+                float r21 = cam["rotation"][2][1].get<float>();
+                float r22 = cam["rotation"][2][2].get<float>();
+
+                // Convert row-major rotation to column vectors (GLM is column-major)
+                glm::vec3 right(r00, r10, r20);
+                glm::vec3 up(r01, r11, r21);
+                glm::vec3 forward(r02, r12, r22);
+
+                glm::mat4 c2w(1.0f);
+                c2w[0] = glm::vec4(right, 0.0f);
+                c2w[1] = glm::vec4(up, 0.0f);
+                c2w[2] = glm::vec4(forward, 0.0f);
+                c2w[3] = glm::vec4(config.position, 1.0f);
+
+                // world-to-camera = inverse(camera-to-world)
+                config.view = glm::inverse(c2w);
+            } else {
+                // Fallback if rotation missing
+                config.view = buildProvidedViewMatrix();
+            }
+
+            // Intrinsics
+            if (cam.contains("fx")) config.fx = cam["fx"].get<float>();
+            if (cam.contains("fy")) config.fy = cam["fy"].get<float>();
+
+            int w = WINDOW_WIDTH;
+            int h = WINDOW_HEIGHT;
+            if (cam.contains("width")) w = cam["width"].get<int>();
+            if (cam.contains("height")) h = cam["height"].get<int>();
+
+            float fov_y = 2.0f * std::atan(static_cast<float>(h) / (2.0f * config.fy));
+            float aspect = static_cast<float>(w) / static_cast<float>(h);
+            config.proj = glm::perspective(fov_y, aspect, 0.01f, 100.0f);
+
+            config.valid = true;
+            std::cout << "✅ Loaded camera id=" << camera_id << " (index=" << chosen_index << ") from: " << json_path << std::endl;
+        }
+    } catch (const std::exception& e) {
+        std::cerr << "⚠️  Failed to parse JSON: " << e.what() << std::endl;
+    }
+
+    file.close();
+    return config;
+}
+
+// ============================================================
+// Global State (for GLFW callbacks)
+// ============================================================
+
+static gs::FpsCamera* g_camera = nullptr;
+static double g_last_mouse_x = 0.0;
+static double g_last_mouse_y = 0.0;
+static bool g_mouse_first_move = true;
+static bool g_mouse_left_pressed = false;  // Track left mouse button state
+
+// Keyboard state
+static bool g_key_w = false;
+static bool g_key_a = false;
+static bool g_key_s = false;
+static bool g_key_d = false;
+static bool g_key_q = false;
+static bool g_key_e = false;
+static bool g_key_shift = false;
+
+// ============================================================
+// GLFW Callbacks
+// ============================================================
+
+static void glfwErrorCallback(int error, const char* description) {
+    std::fprintf(stderr, "GLFW Error (%d): %s\n", error, description);
+}
+
+static void glfwKeyCallback(GLFWwindow* window, int key, int scancode, int action, int mods) {
+    if (key == GLFW_KEY_ESCAPE && action == GLFW_PRESS) {
+        glfwSetWindowShouldClose(window, GLFW_TRUE);
+        return;
+    }
+
+    bool pressed = (action == GLFW_PRESS || action == GLFW_REPEAT);
+
+    switch (key) {
+        case GLFW_KEY_W: g_key_w = pressed; break;
+        case GLFW_KEY_A: g_key_a = pressed; break;
+        case GLFW_KEY_S: g_key_s = pressed; break;
+        case GLFW_KEY_D: g_key_d = pressed; break;
+        case GLFW_KEY_Q: g_key_q = pressed; break;
+        case GLFW_KEY_E: g_key_e = pressed; break;
+        case GLFW_KEY_LEFT_SHIFT:
+        case GLFW_KEY_RIGHT_SHIFT:
+            g_key_shift = pressed;
+            break;
+    }
+}
+
+static void glfwMouseCallback(GLFWwindow* window, double xpos, double ypos) {
+    if (g_mouse_first_move) {
+        g_last_mouse_x = xpos;
+        g_last_mouse_y = ypos;
+        g_mouse_first_move = false;
+        return;
+    }
+
+    double dx = xpos - g_last_mouse_x;
+    double dy = ypos - g_last_mouse_y;
+    g_last_mouse_x = xpos;
+    g_last_mouse_y = ypos;
+
+    // Only rotate camera when left mouse button is pressed
+    if (g_camera && g_mouse_left_pressed) {
+        g_camera->processMouse(static_cast<float>(dx), static_cast<float>(dy));
+    }
+}
+
+static void glfwMouseButtonCallback(GLFWwindow* window, int button, int action, int mods) {
+    if (button == GLFW_MOUSE_BUTTON_LEFT) {
+        g_mouse_left_pressed = (action == GLFW_PRESS);
+    }
+}
+
+// ============================================================
+// Shader Sources
+// ============================================================
+
+static const char* VERTEX_SHADER_SOURCE = R"(
+#version 330 core
+layout(location = 0) in vec2 aPosition;
+layout(location = 1) in vec2 aTexCoord;
+
+out vec2 vTexCoord;
+
+void main() {
+    gl_Position = vec4(aPosition, 0.0, 1.0);
+    vTexCoord = aTexCoord;
+}
+)";
+
+static const char* FRAGMENT_SHADER_SOURCE = R"(
+#version 330 core
+in vec2 vTexCoord;
+
+uniform sampler2D tex;
+
+out vec4 fragColor;
+
+void main() {
+    // Sample texture directly; upload already matches GL's origin
+    fragColor = texture(tex, vTexCoord);
+}
+)";
+
+// ============================================================
+// Forward Declarations
+// ============================================================
+
+struct GLResources {
+    GLuint program = 0;
+    GLuint pbo[2] = {0, 0};
+    cudaGraphicsResource* cuda_pbo_resource[2] = {nullptr, nullptr};
+    gs::gl::FullscreenQuad quad;
+    gs::gl::Texture render_target;
+};
+
+static bool initGLFW();
+static GLFWwindow* createWindow();
+static bool initOpenGL();
+static void setupCallbacks(GLFWwindow* window);
+static gs::FpsCamera createCamera();
+static bool createGLResources(GLResources& resources);
+static bool loadAndPrepareScene(
+    const char* ply_path,
+    CpuRasterizer::Rasterizer& cpu_prep,
+    CudaRasterizer::Rasterizer& cuda_rasterizer,
+    std::vector<gs::GaussianSplat>& splats,
+    std::vector<gs::ScreenSplat>& screen_splats
+);
+static void mainLoop(
+    GLFWwindow* window,
+    gs::FpsCamera& camera,
+    GLResources& resources,
+    CpuRasterizer::Rasterizer& cpu_prep,
+    CudaRasterizer::Rasterizer& cuda_rasterizer,
+    std::vector<gs::GaussianSplat>& splats,
+    std::vector<gs::ScreenSplat>& screen_splats
+);
+static void cleanup(GLFWwindow* window, GLResources& resources, CudaRasterizer::Rasterizer& cuda_rasterizer);
+
+// ============================================================
+// Main
+// ============================================================
+
+int main(int argc, char* argv[]) {
+    gs::NvtxRange nvtx_main("Viewer_Main");
+    
+    // Parse command line arguments
+    const char* ply_path = nullptr;
+    std::string camera_config_path = "cameras.json";  // default
+    int camera_id = 0;  // default
+
+    // Simple argument parser: viewer_main <ply> [camera_config] [camera_id]
+    if (argc > 1) {
+        ply_path = argv[1];
+    } else {
+        std::cerr << "Usage: viewer_main <ply_file> [camera_config.json] [camera_id]" << std::endl;
+        return 1;
+    }
+
+    if (argc > 2) {
+        camera_config_path = argv[2];
+    }
+
+    if (argc > 3) {
+        camera_id = std::atoi(argv[3]);
+    }
+    
+    std::cout << "🎮 Stage A: Interactive Gaussian Splatting Viewer" << std::endl;
+    std::cout << "   WASD: move | Q/E: up/down | Mouse: look | ESC: quit" << std::endl;
+    std::cout << "   PLY: " << ply_path << std::endl;
+    std::cout << "   Camera config: " << camera_config_path << " (id=" << camera_id << ")" << std::endl;
+
+    if (!initGLFW()) return 1;
+
+    GLFWwindow* window = createWindow();
+    if (!window) {
+        glfwTerminate();
+        return 1;
+    }
+
+    if (!initOpenGL()) {
+        glfwTerminate();
+        return 1;
+    }
+
+    setupCallbacks(window);
+    gs::FpsCamera camera = createCamera();
+    g_camera = &camera;
+
+    GLResources resources;
+    if (!createGLResources(resources)) {
+        glfwTerminate();
+        return 1;
+    }
+
+    CpuRasterizer::Rasterizer cpu_prep;
+    CudaRasterizer::Rasterizer cuda_rasterizer;
+    std::vector<gs::GaussianSplat> splats;
+    std::vector<gs::ScreenSplat> screen_splats;
+
+    if (!loadAndPrepareScene(ply_path, cpu_prep, cuda_rasterizer, splats, screen_splats)) {
+        cleanup(window, resources, cuda_rasterizer);
+        glfwTerminate();
+        return 1;
+    }
+
+    // Try to load camera config from JSON; if not available, use hardcoded defaults
+    CameraConfig cam_config = loadCameraFromJson(camera_config_path, camera_id);
+    
+    glm::mat4 view_matrix, proj_matrix;
+    if (cam_config.valid) {
+        view_matrix = cam_config.view;
+        proj_matrix = cam_config.proj;
+        std::cout << "📷 Using camera config from JSON" << std::endl;
+
+        // Sync interactive camera with loaded config
+        camera.setPosition(cam_config.position);
+        // Derive yaw/pitch from forward vector in c2w
+        glm::mat4 c2w = glm::inverse(view_matrix);
+        glm::vec3 forward(c2w[2].x, c2w[2].y, c2w[2].z);
+        float cfg_yaw = -90.0f, cfg_pitch = 0.0f;
+        computeYawPitchFromForward(forward, cfg_yaw, cfg_pitch);
+        camera.setYaw(cfg_yaw);
+        camera.setPitch(cfg_pitch);
+
+        // Set camera FOV from fy (fallback to provided value if missing)
+        float fy_for_fov = (cam_config.fy > 0.0f) ? cam_config.fy : 1164.6601287484507f;
+        camera.setFovY(computeFovYDegFromFy(fy_for_fov, static_cast<float>(WINDOW_HEIGHT)));
+    } else {
+        view_matrix = buildProvidedViewMatrix();
+        proj_matrix = buildProvidedProjMatrix();
+        std::cout << "📷 Using hardcoded default camera" << std::endl;
+    }
+
+    // Reproject with the selected camera
+    if (!cpu_prep.reprojectSplats(splats, view_matrix, proj_matrix, WINDOW_WIDTH, WINDOW_HEIGHT, screen_splats)) {
+        std::cerr << "Failed to reproject splats" << std::endl;
+        cleanup(window, resources, cuda_rasterizer);
+        glfwTerminate();
+        return 1;
+    }
+    std::cout << "✅ Projected " << screen_splats.size() << " visible splats" << std::endl;
+
+    mainLoop(window, camera, resources, cpu_prep, cuda_rasterizer, splats, screen_splats);
+
+    cleanup(window, resources, cuda_rasterizer);
+    glfwTerminate();
+
+    std::cout << "✅ Goodbye!" << std::endl;
+    return 0;
+}
+
+// ============================================================
+// Implementation
+// ============================================================
+
+bool initGLFW() {
+    std::cout << "\n📺 Initializing GLFW..." << std::endl;
+    glfwSetErrorCallback(glfwErrorCallback);
+
+    if (!glfwInit()) {
+        std::cerr << "Failed to initialize GLFW" << std::endl;
+        return false;
+    }
+    return true;
+}
+
+GLFWwindow* createWindow() {
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
+    glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+
+    GLFWwindow* window = glfwCreateWindow(WINDOW_WIDTH, WINDOW_HEIGHT,
+                                          "MiniGS Viewer - Stage A", nullptr, nullptr);
+    if (!window) {
+        std::cerr << "Failed to create GLFW window" << std::endl;
+        return nullptr;
+    }
+
+    glfwMakeContextCurrent(window);
+    glfwSwapInterval(1); // Vsync
+    return window;
+}
+
+bool initOpenGL() {
+    if (!gladLoadGLLoader((GLADloadproc)glfwGetProcAddress)) {
+        std::cerr << "Failed to load OpenGL extensions" << std::endl;
+        return false;
+    }
+
+    std::cout << "✅ OpenGL " << glGetString(GL_VERSION) << std::endl;
+    return true;
+}
+
+void setupCallbacks(GLFWwindow* window) {
+    glfwSetKeyCallback(window, glfwKeyCallback);
+    glfwSetCursorPosCallback(window, glfwMouseCallback);
+    glfwSetMouseButtonCallback(window, glfwMouseButtonCallback);
+    glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_DISABLED);
+}
+
+gs::FpsCamera createCamera() {
+    std::cout << "\n📷 Initializing camera..." << std::endl;
+    float init_yaw_deg = -90.0f;
+    float init_pitch_deg = 0.0f;
+    computeYawPitchFromForward(CAM_FORWARD, init_yaw_deg, init_pitch_deg);
+
+    const float init_fov_y_deg = computeFovYDegFromFy(1164.6601287484507f, static_cast<float>(WINDOW_HEIGHT));
+
+    return gs::FpsCamera(
+        CAM_INIT_POSITION,
+        init_yaw_deg,
+        init_pitch_deg,
+        init_fov_y_deg,
+        10.0f,
+        0.1f
+    );
+}
+
+bool createGLResources(GLResources& resources) {
+    std::cout << "\n🎨 Creating OpenGL resources..." << std::endl;
+
+    GLuint vs = gs::gl::compileShader(GL_VERTEX_SHADER, VERTEX_SHADER_SOURCE);
+    GLuint fs = gs::gl::compileShader(GL_FRAGMENT_SHADER, FRAGMENT_SHADER_SOURCE);
+    if (!vs || !fs) {
+        std::cerr << "Shader compilation failed" << std::endl;
+        return false;
+    }
+
+    resources.program = gs::gl::linkProgram(vs, fs);
+    if (!resources.program) {
+        std::cerr << "Program linking failed" << std::endl;
+        return false;
+    }
+
+    if (!resources.quad.init(resources.program)) {
+        std::cerr << "Failed to initialize quad" << std::endl;
+        return false;
+    }
+
+    if (!resources.render_target.init(WINDOW_WIDTH, WINDOW_HEIGHT, GL_RGBA8)) {
+        std::cerr << "Failed to initialize render target texture" << std::endl;
+        return false;
+    }
+
+    glGenBuffers(2, resources.pbo);
+    for (int i = 0; i < 2; ++i) {
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, resources.pbo[i]);
+        glBufferData(GL_PIXEL_UNPACK_BUFFER, WINDOW_WIDTH * WINDOW_HEIGHT * 4, nullptr, GL_DYNAMIC_DRAW);
+
+        if (cudaGraphicsGLRegisterBuffer(&resources.cuda_pbo_resource[i], resources.pbo[i],
+                                         cudaGraphicsRegisterFlagsWriteDiscard) != cudaSuccess) {
+            std::cerr << "Failed to register PBO[" << i << "] with CUDA" << std::endl;
+            return false;
+        }
+    }
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+
+    std::cout << "✅ GL resources created" << std::endl;
+    return true;
+}
+
+bool loadAndPrepareScene(
+    const char* ply_path,
+    CpuRasterizer::Rasterizer& cpu_prep,
+    CudaRasterizer::Rasterizer& cuda_rasterizer,
+    std::vector<gs::GaussianSplat>& splats,
+    std::vector<gs::ScreenSplat>& screen_splats
+) {
+    gs::NvtxRange nvtx_scene("Load_And_Prepare_Scene");
+    
+    std::cout << "\n🚀 Preparing CUDA renderer..." << std::endl;
+
+    (void)cpu_prep;
+    screen_splats.clear();
+
+    splats = gs::loadGaussianPly(ply_path);
+    if (splats.empty()) {
+        std::cerr << "Failed to load PLY file or file is empty!" << std::endl;
+        return false;
+    }
+
+    std::cout << "✅ Scene loaded: " << splats.size() << " splats" << std::endl;
+
+    std::cout << "📤 Uploading scene-static SH data to GPU..." << std::endl;
+    if (!cuda_rasterizer.uploadSceneData(splats)) {
+        std::cerr << "Failed to upload scene data to GPU" << std::endl;
+        return false;
+    }
+
+    return true;
+}
+
+void mainLoop(
+    GLFWwindow* window,
+    gs::FpsCamera& camera,
+    GLResources& resources,
+    CpuRasterizer::Rasterizer& cpu_prep,
+    CudaRasterizer::Rasterizer& cuda_rasterizer,
+    std::vector<gs::GaussianSplat>& splats,
+    std::vector<gs::ScreenSplat>& screen_splats
+) {
+    std::cout << "\n▶️  Entering main loop..." << std::endl;
+    double last_time = glfwGetTime();
+    int frame_count = 0;
+    uint64_t frame_index = 0;
+
+    while (!glfwWindowShouldClose(window)) {
+        double current_time = glfwGetTime();
+        float delta_time = static_cast<float>(current_time - last_time);
+        last_time = current_time;
+
+        camera.processKeyboard(
+            g_key_w ? 1.0f : 0.0f,
+            g_key_s ? 1.0f : 0.0f,
+            g_key_a ? 1.0f : 0.0f,
+            g_key_d ? 1.0f : 0.0f,
+            g_key_e ? 1.0f : 0.0f,
+            g_key_q ? 1.0f : 0.0f,
+            delta_time,
+            g_key_shift
+        );
+
+        (void)cpu_prep;
+        (void)splats;
+        (void)screen_splats;
+
+        glm::mat4 view = camera.getViewMatrix();
+        float aspect = static_cast<float>(WINDOW_WIDTH) / static_cast<float>(WINDOW_HEIGHT);
+        glm::mat4 proj = camera.getProjMatrix(aspect);
+
+        {
+            gs::NvtxRange nvtx_cuda_frame("CUDA_GL_Interop_DoublePBO");
+            ScopedTimer timer("cuda_render_frame");
+
+            const int current = static_cast<int>(frame_index & 1ull);
+            const int next = static_cast<int>((frame_index + 1ull) & 1ull);
+
+            // 1) GPU side: map next PBO and render into it (no explicit device sync)
+            {
+                gs::NvtxRange nvtx_gpu("CUDA_Render_To_PBO_Next");
+                cudaError_t err = cudaGraphicsMapResources(1, &resources.cuda_pbo_resource[next]);
+                if (err != cudaSuccess) {
+                    std::cerr << "cudaGraphicsMapResources failed: " << cudaGetErrorString(err) << std::endl;
+                    break;
+                }
+
+                void* d_ptr = nullptr;
+                size_t mapped_size = 0;
+                err = cudaGraphicsResourceGetMappedPointer(&d_ptr, &mapped_size, resources.cuda_pbo_resource[next]);
+                if (err != cudaSuccess || !d_ptr) {
+                    std::cerr << "cudaGraphicsResourceGetMappedPointer failed: " << cudaGetErrorString(err) << std::endl;
+                    cudaGraphicsUnmapResources(1, &resources.cuda_pbo_resource[next]);
+                    break;
+                }
+
+                if (!cuda_rasterizer.render_cuda_to_rgba8_device_v2(
+                        view, proj, camera.getPosition(),
+                        WINDOW_WIDTH, WINDOW_HEIGHT,
+                        reinterpret_cast<unsigned char*>(d_ptr))) {
+                    std::cerr << "CUDA rendering (PBO) failed" << std::endl;
+                    cudaGraphicsUnmapResources(1, &resources.cuda_pbo_resource[next]);
+                    break;
+                }
+
+                // 2) OpenGL side: upload previous frame from current PBO while CUDA works on next
+                if (frame_index > 0) {
+                    gs::NvtxRange nvtx_upload("OpenGL_Upload_CurrentPBO");
+                    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, resources.pbo[current]);
+                    resources.render_target.bind(0);
+                    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, WINDOW_WIDTH, WINDOW_HEIGHT,
+                                    GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+                    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+                }
+
+                // Release CUDA ownership so OpenGL can read this PBO next frame
+                err = cudaGraphicsUnmapResources(1, &resources.cuda_pbo_resource[next]);
+                if (err != cudaSuccess) {
+                    std::cerr << "cudaGraphicsUnmapResources failed: " << cudaGetErrorString(err) << std::endl;
+                    break;
+                }
+            }
+
+            frame_index++;
+        }
+
+        {
+            gs::NvtxRange nvtx_gl_display("OpenGL_Display_Frame");
+            glClearColor(0.1f, 0.1f, 0.1f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+
+            resources.render_target.bind(0);
+            GLint tex_loc = glGetUniformLocation(resources.program, "tex");
+            glUniform1i(tex_loc, 0);
+
+            resources.quad.draw();
+
+            glfwSwapBuffers(window);
+        }
+        glfwPollEvents();
+
+        frame_count++;
+        if (frame_count % 60 == 0) {
+            std::printf("Frame %d | pos: (%.1f, %.1f, %.1f) | yaw: %.1f | pitch: %.1f | dt: %.3f ms\n",
+                       frame_count,
+                       camera.getPosition().x, camera.getPosition().y, camera.getPosition().z,
+                       camera.getYaw(), camera.getPitch(),
+                       delta_time * 1000.0f);
+        }
+    }
+}
+
+void cleanup(GLFWwindow* window, GLResources& resources, CudaRasterizer::Rasterizer& cuda_rasterizer) {
+    std::cout << "\n🧹 Cleaning up..." << std::endl;
+    resources.quad.cleanup();
+    resources.render_target.cleanup();
+    for (int i = 0; i < 2; ++i) {
+        if (resources.cuda_pbo_resource[i]) cudaGraphicsUnregisterResource(resources.cuda_pbo_resource[i]);
+        resources.cuda_pbo_resource[i] = nullptr;
+    }
+    glDeleteBuffers(2, resources.pbo);
+    if (resources.program) glDeleteProgram(resources.program);
+    cuda_rasterizer.free();
+    glfwDestroyWindow(window);
+}
+```
+
+### src/viewer_progressive.cpp
+```
+/**
+ * Progressive Viewer: renders in small splat chunks to reveal the image gradually.
+ * Based on viewer_main but submits ~1% of splats per draw starting from screen center.
+ * Buffer is only cleared when the camera changes.
+ */
+
+#include <iostream>
+#include <vector>
+#include <algorithm>
+#include <cmath>
+
+// GL
+#include <glad/glad.h>
+#include <GLFW/glfw3.h>
+
+#include <glm/glm.hpp>
+#include <glm/gtc/matrix_transform.hpp>
+#include <cuda_runtime.h>
+#include <cuda_gl_interop.h>
+
+#include "gs/fps_camera.h"
+#include "gs/gl_utils.h"
+#include "gs/profiler.h"
+#include "gs/sh_color.h"
+#include "cpu_rasterizer.h"
+#include "cuda_rasterizer.h"
+
+static const int WINDOW_WIDTH = 1959;
+static const int WINDOW_HEIGHT = 1090;
+static const char* PLY_PATH = "train.ply";
+static const float BG_COLOR = 30.0f / 255.0f;
+
+// Provided camera parameters (same as viewer_main)
+static const glm::vec3 CAM_INIT_POSITION(
+    -3.0089893469241797f,
+    -0.11086489695181866f,
+    -3.7527640949141428f
+);
+
+static const float CAM_R_ROW0[3] = { 0.876134201218856f,  0.06925962026449776f,  0.47706599800804744f };
+static const float CAM_R_ROW1[3] = {-0.04747421839895102f, 0.9972110940209488f, -0.057586739349882114f};
+static const float CAM_R_ROW2[3] = {-0.4797239414934443f, 0.027805376500959853f, 0.8769787916452908f};
+
+static const glm::vec3 CAM_RIGHT   (CAM_R_ROW0[0], CAM_R_ROW1[0], CAM_R_ROW2[0]);
+static const glm::vec3 CAM_UP      (CAM_R_ROW0[1], CAM_R_ROW1[1], CAM_R_ROW2[1]);
+static const glm::vec3 CAM_FORWARD (CAM_R_ROW0[2], CAM_R_ROW1[2], CAM_R_ROW2[2]);
+
+// Global state for callbacks
+static gs::FpsCamera* g_camera = nullptr;
+static double g_last_mouse_x = 0.0;
+static double g_last_mouse_y = 0.0;
+static bool g_mouse_first_move = true;
+static bool g_mouse_left_pressed = false;
+
+static bool g_key_w = false;
+static bool g_key_a = false;
+static bool g_key_s = false;
+static bool g_key_d = false;
+static bool g_key_q = false;
+static bool g_key_e = false;
+static bool g_key_shift = false;
+
+static float computeFovYDegFromFy(float fy, float height_px) {
+    return glm::degrees(2.0f * std::atan(0.5f * height_px / fy));
+}
+
+static void computeYawPitchFromForward(const glm::vec3& forward, float& out_yaw_deg, float& out_pitch_deg) {
+    glm::vec3 f = glm::normalize(forward);
+    out_pitch_deg = glm::degrees(std::asin(glm::clamp(f.y, -1.0f, 1.0f)));
+    out_yaw_deg = glm::degrees(std::atan2(f.z, f.x));
+}
+
+static void glfwErrorCallback(int error, const char* description) {
+    std::fprintf(stderr, "GLFW Error (%d): %s\n", error, description);
+}
+
+static void glfwKeyCallback(GLFWwindow* window, int key, int scancode, int action, int mods) {
+    if (key == GLFW_KEY_ESCAPE && action == GLFW_PRESS) {
+        glfwSetWindowShouldClose(window, GLFW_TRUE);
+        return;
+    }
+
+    bool pressed = (action == GLFW_PRESS || action == GLFW_REPEAT);
+    switch (key) {
+        case GLFW_KEY_W: g_key_w = pressed; break;
+        case GLFW_KEY_A: g_key_a = pressed; break;
+        case GLFW_KEY_S: g_key_s = pressed; break;
+        case GLFW_KEY_D: g_key_d = pressed; break;
+        case GLFW_KEY_Q: g_key_q = pressed; break;
+        case GLFW_KEY_E: g_key_e = pressed; break;
+        case GLFW_KEY_LEFT_SHIFT:
+        case GLFW_KEY_RIGHT_SHIFT:
+            g_key_shift = pressed;
+            break;
+    }
+}
+
+static void glfwMouseCallback(GLFWwindow* window, double xpos, double ypos) {
+    if (g_mouse_first_move) {
+        g_last_mouse_x = xpos;
+        g_last_mouse_y = ypos;
+        g_mouse_first_move = false;
+        return;
+    }
+
+    double dx = xpos - g_last_mouse_x;
+    double dy = ypos - g_last_mouse_y;
+    g_last_mouse_x = xpos;
+    g_last_mouse_y = ypos;
+
+    if (g_camera && g_mouse_left_pressed) {
+        g_camera->processMouse(static_cast<float>(dx), static_cast<float>(dy));
+    }
+}
+
+static void glfwMouseButtonCallback(GLFWwindow* window, int button, int action, int mods) {
+    if (button == GLFW_MOUSE_BUTTON_LEFT) {
+        g_mouse_left_pressed = (action == GLFW_PRESS);
+    }
+}
+
+static const char* VERT_SRC = R"(
+#version 330 core
+layout(location = 0) in vec2 aPosition;
+layout(location = 1) in vec2 aTexCoord;
+out vec2 vTexCoord;
+void main(){ gl_Position = vec4(aPosition,0.0,1.0); vTexCoord=aTexCoord; }
+)";
+
+static const char* FRAG_SRC = R"(
+#version 330 core
+in vec2 vTexCoord; uniform sampler2D tex; out vec4 fragColor;
+void main(){ fragColor = texture(tex,vTexCoord); }
+)";
+
+struct CameraState {
+    glm::vec3 pos{};
+    float yaw = 0.0f;
+    float pitch = 0.0f;
+};
+
+static bool cameraChanged(const gs::FpsCamera& cam, const CameraState& last) {
+    if (glm::length(cam.getPosition() - last.pos) > 1e-4f) return true;
+    if (std::abs(cam.getYaw() - last.yaw) > 1e-4f) return true;
+    if (std::abs(cam.getPitch() - last.pitch) > 1e-4f) return true;
+    return false;
+}
+
+static void updateCameraState(const gs::FpsCamera& cam, CameraState& out) {
+    out.pos = cam.getPosition();
+    out.yaw = cam.getYaw();
+    out.pitch = cam.getPitch();
+}
+
+int main() {
+    std::cout << "🎮 Progressive Gaussian Splatting Viewer" << std::endl;
+
+    glfwSetErrorCallback(glfwErrorCallback);
+    if (!glfwInit()) { std::cerr << "Failed to init GLFW\n"; return 1; }
+
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
+    glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+
+    GLFWwindow* window = glfwCreateWindow(WINDOW_WIDTH, WINDOW_HEIGHT, "MiniGS Progressive Viewer", nullptr, nullptr);
+    if (!window) { std::cerr << "Failed to create window\n"; glfwTerminate(); return 1; }
+    glfwMakeContextCurrent(window);
+    glfwSwapInterval(1);
+    glfwSetKeyCallback(window, glfwKeyCallback);
+    glfwSetCursorPosCallback(window, glfwMouseCallback);
+    glfwSetMouseButtonCallback(window, glfwMouseButtonCallback);
+    glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_DISABLED);
+
+    if (!gladLoadGLLoader((GLADloadproc)glfwGetProcAddress)) {
+        std::cerr << "Failed to load GL\n"; return 1;
+    }
+
+    GLuint vs = gs::gl::compileShader(GL_VERTEX_SHADER, VERT_SRC);
+    GLuint fs = gs::gl::compileShader(GL_FRAGMENT_SHADER, FRAG_SRC);
+    GLuint prog = gs::gl::linkProgram(vs, fs);
+    if (!vs || !fs || !prog) { std::cerr << "Shader error\n"; return 1; }
+
+    gs::gl::FullscreenQuad quad;
+    if (!quad.init(prog)) { std::cerr << "Quad init failed\n"; return 1; }
+
+    gs::gl::Texture render_tex;
+    if (!render_tex.init(WINDOW_WIDTH, WINDOW_HEIGHT, GL_RGBA8)) {
+        std::cerr << "Texture init failed\n"; return 1;
+    }
+
+    GLuint pbo = 0; glGenBuffers(1,&pbo);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo);
+    glBufferData(GL_PIXEL_UNPACK_BUFFER, WINDOW_WIDTH*WINDOW_HEIGHT*4, nullptr, GL_DYNAMIC_DRAW);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+
+    cudaGraphicsResource* cuda_pbo = nullptr;
+    if (cudaGraphicsGLRegisterBuffer(&cuda_pbo, pbo, cudaGraphicsRegisterFlagsWriteDiscard) != cudaSuccess) {
+        std::cerr << "CUDA register PBO failed\n"; return 1;
+    }
+
+    CpuRasterizer::Rasterizer cpu;
+    CudaRasterizer::Rasterizer cuda;
+    std::vector<gs::GaussianSplat> splats;
+    std::vector<gs::ScreenSplat> screen_splats;
+
+    // Initial camera (match viewer_main)
+    float init_yaw_deg = -90.0f;
+    float init_pitch_deg = 0.0f;
+    computeYawPitchFromForward(CAM_FORWARD, init_yaw_deg, init_pitch_deg);
+
+    gs::FpsCamera cam(CAM_INIT_POSITION, init_yaw_deg, init_pitch_deg,
+                      60.0f, 10.0f, 0.1f);
+    g_camera = &cam;
+    CameraState last_cam{};
+    updateCameraState(cam, last_cam);
+
+    // Initial projection using provided fy from viewer_main
+    float init_fov_y_deg = computeFovYDegFromFy(1164.6601287484507f, static_cast<float>(WINDOW_HEIGHT));
+    cam.setFovY(init_fov_y_deg);
+
+    // Load scene once
+    {
+        glm::mat4 view = cam.getViewMatrix();
+        glm::mat4 proj = cam.getProjMatrix(static_cast<float>(WINDOW_WIDTH)/WINDOW_HEIGHT);
+        if (!cpu.prepareForCuda(PLY_PATH, view, proj, WINDOW_WIDTH, WINDOW_HEIGHT, splats, screen_splats)) {
+            std::cerr << "Scene prep failed\n"; return 1;
+        }
+    }
+    if (!cuda.uploadSceneData(splats)) { std::cerr << "Scene upload failed\n"; return 1; }
+
+    // Progressive state
+    std::vector<gs::ScreenSplat> sorted_splats;
+    std::vector<gs::ScreenSplat> chunk_splats;
+    size_t rendered_count = 0;
+    size_t chunk_size = 1;
+
+    auto resort_and_reset = [&](const glm::mat4& view, const glm::mat4& proj){
+        if (!cpu.reprojectSplats(splats, view, proj, WINDOW_WIDTH, WINDOW_HEIGHT, screen_splats)) {
+            std::cerr << "Reproject failed\n"; return false;
+        }
+        sorted_splats = screen_splats;
+        const float cx = 0.5f * WINDOW_WIDTH;
+        const float cy = 0.5f * WINDOW_HEIGHT;
+        std::stable_sort(sorted_splats.begin(), sorted_splats.end(), [cx, cy](const gs::ScreenSplat& a, const gs::ScreenSplat& b){
+            float da = (a.sx - cx)*(a.sx - cx) + (a.sy - cy)*(a.sy - cy);
+            float db = (b.sx - cx)*(b.sx - cx) + (b.sy - cy)*(b.sy - cy);
+            return da < db;
+        });
+        rendered_count = 0;
+        // Reveal ~1/10000 of splats per chunk (at least 1)
+        chunk_size = std::max<size_t>(sorted_splats.size() / 100, 1);
+        glClearColor(BG_COLOR, BG_COLOR, BG_COLOR, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        return true;
+    };
+
+    // initial sort
+    resort_and_reset(cam.getViewMatrix(), cam.getProjMatrix(static_cast<float>(WINDOW_WIDTH)/WINDOW_HEIGHT));
+
+    double last_time = glfwGetTime();
+
+    while (!glfwWindowShouldClose(window)) {
+        glfwPollEvents();
+
+        double current_time = glfwGetTime();
+        float delta_time = static_cast<float>(current_time - last_time);
+        last_time = current_time;
+
+        // Update camera from keyboard input
+        cam.processKeyboard(
+            g_key_w ? 1.0f : 0.0f,
+            g_key_s ? 1.0f : 0.0f,
+            g_key_a ? 1.0f : 0.0f,
+            g_key_d ? 1.0f : 0.0f,
+            g_key_e ? 1.0f : 0.0f,
+            g_key_q ? 1.0f : 0.0f,
+            delta_time,
+            g_key_shift
+        );
+
+        bool cam_dirty = cameraChanged(cam, last_cam);
+        if (cam_dirty) {
+            updateCameraState(cam, last_cam);
+            if (!resort_and_reset(cam.getViewMatrix(), cam.getProjMatrix(static_cast<float>(WINDOW_WIDTH)/WINDOW_HEIGHT))) break;
+        }
+
+        bool did_render = false;
+        if (rendered_count < sorted_splats.size()) {
+            size_t next = std::min(rendered_count + chunk_size, sorted_splats.size());
+            chunk_splats.assign(sorted_splats.begin(), sorted_splats.begin() + next);
+
+            // Maintain correct alpha compositing: draw back-to-front by depth
+            std::sort(chunk_splats.begin(), chunk_splats.end(), [](const gs::ScreenSplat& a, const gs::ScreenSplat& b){
+                return a.depth > b.depth;
+            });
+
+            cudaGraphicsMapResources(1, &cuda_pbo);
+            void* d_ptr = nullptr; size_t sz = 0;
+            cudaGraphicsResourceGetMappedPointer(&d_ptr, &sz, cuda_pbo);
+
+            if (!cuda.render_cuda_to_rgba8_device(chunk_splats, cam.getPosition(), WINDOW_WIDTH, WINDOW_HEIGHT, reinterpret_cast<unsigned char*>(d_ptr))) {
+                std::cerr << "CUDA render failed\n"; cudaGraphicsUnmapResources(1, &cuda_pbo); break;
+            }
+            cudaGraphicsUnmapResources(1, &cuda_pbo);
+
+            glBindTexture(GL_TEXTURE_2D, 0);
+            glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo);
+            render_tex.bind(0);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, WINDOW_WIDTH, WINDOW_HEIGHT, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+
+            rendered_count = next;
+            did_render = true;
+        }
+
+        // Present
+        render_tex.bind(0);
+        glUseProgram(prog);
+        glUniform1i(glGetUniformLocation(prog, "tex"), 0);
+        quad.draw();
+        glfwSwapBuffers(window);
+
+        // When finished all splats and no new camera movement, we simply keep showing the last texture.
+        if (!did_render) {
+            // Slight sleep could be added to reduce CPU, omitted for simplicity.
+        }
+    }
+
+    // Cleanup
+    quad.cleanup();
+    render_tex.cleanup();
+    if (cuda_pbo) cudaGraphicsUnregisterResource(cuda_pbo);
+    if (pbo) glDeleteBuffers(1,&pbo);
+    glDeleteProgram(prog);
+    cuda.free();
+    glfwDestroyWindow(window);
+    glfwTerminate();
+    return 0;
+}
+```
+
+### include/gs/camera.h
+```
+#pragma once
+
+#include <glm/glm.hpp>
+#include <string>
+
+namespace gs {
+
+/**
+ * Camera configuration loaded from file or defaults
+ */
+struct CameraConfig {
+    int width = 1959;
+    int height = 1090;
+    float fx = 1159.5880733038064f;
+    float fy = 1164.6601287484507f;
+    glm::vec3 position{ 2.2517861865205795f, 0.3663530997455256f, 3.8251153433115346f };
+    glm::mat3 rotation_c2w{ 1.0f }; // camera-to-world rotation (columns: right, up, forward)
+};
+
+/**
+ * Render camera with view and projection matrices
+ */
+struct RenderCamera {
+    int width = 1959;
+    int height = 1090;
+    glm::vec3 position{ 0.0f };
+    glm::mat4 view{ 1.0f };
+    glm::mat4 proj{ 1.0f };
+};
+
+/**
+ * Camera utilities: loading configs, building matrices, setup
+ */
+class Camera {
+public:
+    /**
+     * Load camera configuration from JSON file
+     * @param path Path to JSON camera list file
+     * @param camId Camera ID to select from the list
+     * @param out Output camera config
+     * @return true if successful, false otherwise
+     */
+    static bool loadConfigFromFile(const std::string& path, int camId, CameraConfig& out);
+
+    /**
+     * Build view matrix from camera configuration
+     * @param cam Camera configuration with position and rotation
+     * @return View matrix
+     */
+    static glm::mat4 buildViewMatrix(const CameraConfig& cam);
+
+    /**
+     * Build projection matrix from camera configuration
+     * @param cam Camera configuration with focal lengths and dimensions
+     * @return Projection matrix
+     */
+    static glm::mat4 buildProjectionMatrix(const CameraConfig& cam);
+
+    /**
+     * Setup render camera from command line arguments or defaults
+     * @param configFile Path to camera config file (optional)
+     * @param camId Camera ID to select (required if configFile is provided)
+     * @param outCam Output render camera
+     * @return true if successful, false otherwise
+     */
+    static bool setupRenderCamera(const std::string& configFile, int camId, RenderCamera& outCam);
+
+    /**
+     * Get default camera (fallback when no config is provided)
+     * @return Default render camera
+     */
+    static RenderCamera getDefaultCamera();
+};
+
+} // namespace gs
+```
+
+### include/gs/ellipse.h
+```
+#pragma once
+#include <glm/glm.hpp>
+#include "gaussian.h"
+
+namespace gs {
+
+// Forward declaration
+struct ScreenSplat;
+
+/**
+ * Project a 3D Gaussian (with scale and rotation) to screen space
+ * and compute the 2D covariance matrix for ellipse-based rasterization.
+ *
+ * Uses a geometric approximation:
+ * 1. Transform 3D ellipsoid to view space
+ * 2. Project principal axes to screen
+ * 3. Construct 2×2 covariance from projected axes
+ *
+ * @param g Input Gaussian splat with position, scale, and rotation
+ * @param view View matrix (world to view space)
+ * @param proj Projection matrix (view to clip space)
+ * @param width Screen width in pixels
+ * @param height Screen height in pixels
+ * @param out Output ScreenSplat with 2D ellipse parameters
+ * @return true if projection successful and splat is visible, false otherwise
+ */
+bool projectToScreenEllipse(
+    const GaussianSplat& g,
+    const glm::mat4& view,
+    const glm::mat4& proj,
+    int width,
+    int height,
+    ScreenSplat& out
+);
+
+} // namespace gs
+```
+
+### include/gs/fps_camera.h
+```
+#pragma once
+#include <glm/glm.hpp>
+#include <glm/gtc/matrix_transform.hpp>
+#include <cmath>
+
+namespace gs {
+
+/**
+ * Interactive FPS-style camera for real-time viewing.
+ * 
+ * Controls:
+ * - Mouse: look around (yaw/pitch)
+ * - WASD: forward/back/strafe left/right
+ * - Q/E: move down/up
+ * - Shift: faster movement (optional, user responsibility to detect)
+ */
+class FpsCamera {
+public:
+    FpsCamera(
+        const glm::vec3& position = glm::vec3(0.0f, 0.0f, 5.0f),
+        float yaw_deg = -90.0f,
+        float pitch_deg = 0.0f,
+        float fov_y_deg = 45.0f,
+        float move_speed = 5.0f,
+        float mouse_sensitivity = 0.1f
+    )
+        : position_(position)
+        , yaw_deg_(yaw_deg)
+        , pitch_deg_(pitch_deg)
+        , fov_y_deg_(fov_y_deg)
+        , move_speed_(move_speed)
+        , mouse_sensitivity_(mouse_sensitivity)
+    {
+        updateVectors();
+    }
+
+    /**
+     * Process mouse movement (delta in pixels)
+     */
+    void processMouse(float dx, float dy) {
+        yaw_deg_ -= dx * mouse_sensitivity_;
+        pitch_deg_ += dy * mouse_sensitivity_;
+
+        // Clamp pitch to avoid gimbal lock
+        if (pitch_deg_ > 89.0f) pitch_deg_ = 89.0f;
+        if (pitch_deg_ < -89.0f) pitch_deg_ = -89.0f;
+
+        updateVectors();
+    }
+
+    /**
+     * Process keyboard input (WASD, QE for up/down)
+     * Keys should be a function or array indicating which keys are pressed.
+     * For simplicity, use: bool keys[256] indexed by GLFW key constants.
+     * Or pass individual bools: forward, back, left, right, up, down, fast.
+     * 
+     * delta_time in seconds.
+     */
+    void processKeyboard(float forward, float back, float left, float right, 
+                        float up, float down, float delta_time, bool fast = false) {
+        float speed = move_speed_ * (fast ? 0.5f : 0.05f) * delta_time;
+
+        glm::vec3 move(0.0f);
+        if (forward > 0.5f) move += front_;
+        if (back > 0.5f) move -= front_;
+        if (left > 0.5f) move += right_;
+        if (right > 0.5f) move -= right_;
+        if (up > 0.5f) move += glm::vec3(0.0f, 1.0f, 0.0f);
+        if (down > 0.5f) move -= glm::vec3(0.0f, 1.0f, 0.0f);
+
+        position_ += move * speed;
+    }
+
+    /**
+     * Get view matrix (world-to-camera)
+     */
+    glm::mat4 getViewMatrix() const {
+        return glm::lookAt(position_, position_ + front_, up_);
+    }
+
+    /**
+     * Get projection matrix (camera-to-clip, perspective)
+     * aspect_ratio = width / height
+     */
+    glm::mat4 getProjMatrix(float aspect_ratio, float near_plane = 0.1f, float far_plane = 1000.0f) const {
+        return glm::perspective(glm::radians(fov_y_deg_), aspect_ratio, near_plane, far_plane);
+    }
+
+    // Getters
+    const glm::vec3& getPosition() const { return position_; }
+    float getYaw() const { return yaw_deg_; }
+    float getPitch() const { return pitch_deg_; }
+    float getFovY() const { return fov_y_deg_; }
+    const glm::vec3& getFront() const { return front_; }
+    const glm::vec3& getRight() const { return right_; }
+    const glm::vec3& getUp() const { return up_; }
+
+    // Setters
+    void setPosition(const glm::vec3& pos) { position_ = pos; }
+    void setYaw(float yaw_deg) { yaw_deg_ = yaw_deg; updateVectors(); }
+    void setPitch(float pitch_deg) { pitch_deg_ = pitch_deg; updateVectors(); }
+    void setFovY(float fov_y_deg) { fov_y_deg_ = fov_y_deg; }
+
+private:
+    glm::vec3 position_;
+    float yaw_deg_;
+    float pitch_deg_;
+    float fov_y_deg_;
+    float move_speed_;
+    float mouse_sensitivity_;
+
+    glm::vec3 front_;
+    glm::vec3 right_;
+    glm::vec3 up_;
+
+    void updateVectors() {
+        // Convert degrees to radians
+        float yaw_rad = glm::radians(yaw_deg_);
+        float pitch_rad = glm::radians(pitch_deg_);
+
+        // Compute front vector (looking direction)
+        front_.x = std::cos(yaw_rad) * std::cos(pitch_rad);
+        front_.y = std::sin(pitch_rad);
+        front_.z = std::sin(yaw_rad) * std::cos(pitch_rad);
+        front_ = glm::normalize(front_);
+
+        // Compute right vector (perpendicular to front, in the xz plane)
+        right_ = glm::normalize(glm::cross(front_, glm::vec3(0.0f, 1.0f, 0.0f)));
+
+        // Recompute up (perpendicular to front and right)
+        up_ = glm::normalize(glm::cross(right_, front_));
+    }
+};
+
+} // namespace gs
+```
+
+### include/gs/gaussian.h
+```
+#pragma once
+#include <glm/glm.hpp>
+#include <glm/gtc/quaternion.hpp>
+#include <vector>
+
+namespace gs {
+
+/**
+ * Spherical Harmonics color representation
+ * Stores coefficients for R, G, B channels separately
+ * Layout: [R_c0, R_c1, ..., R_c8, G_c0, ..., G_c8, B_c0, ..., B_c8] for degree=2
+ */
+struct SHColor {
+    std::vector<float> coeffs;  // SH coefficients in RGB interleaved or channel layout
+    int degree;                 // SH degree: 0, 1, 2, or 3
+};
+
+/**
+ * V2 Gaussian Splat with full 3D parameters and SH colors
+ * 
+ * Contains complete information from 3DGS training:
+ * - 3D center position in world space
+ * - 3D scale factors (stored as log in .ply)
+ * - 3D rotation as quaternion
+ * - Spherical Harmonics coefficients for view-dependent color
+ * - Opacity (stored as logit in .ply)
+ *
+ * This enables:
+ * - Anisotropic 2D Gaussian rendering (ellipse)
+ * - View-dependent color evaluation
+ */
+struct GaussianSplat {
+    // 3D world-space parameters
+    glm::vec3 position_ws;      // center position (from x, y, z in PLY)
+    glm::vec3 scale;            // scale factors (from scale_0, scale_1, scale_2; stored as log)
+    glm::quat rotation;         // rotation quaternion (from rot_0..3 in PLY)
+    
+    // Opacity
+    float opacity;              // converted from logit in PLY (0~1)
+    
+    // Color representation
+    glm::vec3 dc_color;         // DC (0-order SH) color, from f_dc_0..2, mapped to [0,1]
+    SHColor sh_color;           // Higher-order SH coefficients from f_rest_*
+};
+
+} // namespace gs
+```
+
+### include/gs/gl_utils.h
+```
+#pragma once
+#include <glad/glad.h>
+#include <glm/glm.hpp>
+#include <string>
+#include <cstdio>
+
+namespace gs {
+namespace gl {
+
+/**
+ * Compile a shader from source.
+ * Returns the compiled shader handle or 0 on failure.
+ */
+inline GLuint compileShader(GLenum shader_type, const char* source) {
+    GLuint shader = glCreateShader(shader_type);
+    glShaderSource(shader, 1, &source, nullptr);
+    glCompileShader(shader);
+
+    // Check for compile errors
+    int success;
+    char infoLog[512];
+    glGetShaderiv(shader, GL_COMPILE_STATUS, &success);
+    if (!success) {
+        glGetShaderInfoLog(shader, 512, nullptr, infoLog);
+        std::fprintf(stderr, "Shader compilation failed:\n%s\n", infoLog);
+        glDeleteShader(shader);
+        return 0;
+    }
+
+    return shader;
+}
+
+/**
+ * Link a program from vertex and fragment shaders.
+ * Returns the program handle or 0 on failure.
+ */
+inline GLuint linkProgram(GLuint vs, GLuint fs) {
+    GLuint program = glCreateProgram();
+    glAttachShader(program, vs);
+    glAttachShader(program, fs);
+    glLinkProgram(program);
+
+    // Check for link errors
+    int success;
+    char infoLog[512];
+    glGetProgramiv(program, GL_LINK_STATUS, &success);
+    if (!success) {
+        glGetProgramInfoLog(program, 512, nullptr, infoLog);
+        std::fprintf(stderr, "Program linking failed:\n%s\n", infoLog);
+        glDeleteProgram(program);
+        return 0;
+    }
+
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+
+    return program;
+}
+
+/**
+ * Full-screen quad renderer.
+ * Handles VAO/VBO setup and drawing.
+ */
+class FullscreenQuad {
+public:
+    FullscreenQuad() : vao_(0), vbo_(0), program_(0) {}
+
+    ~FullscreenQuad() {
+        cleanup();
+    }
+
+    /**
+     * Initialize the quad with a shader program.
+     * Shader program should have a uniform sampler2D 'tex' and no other inputs.
+     */
+    bool init(GLuint program) {
+        program_ = program;
+
+        // Vertex positions for a full-screen quad (NDC: -1 to 1)
+        float vertices[] = {
+            // Position     TexCoord
+            -1.0f,  1.0f,   0.0f, 0.0f,  // Top-left
+             1.0f,  1.0f,   1.0f, 0.0f,  // Top-right
+            -1.0f, -1.0f,   0.0f, 1.0f,  // Bottom-left
+             1.0f, -1.0f,   1.0f, 1.0f,  // Bottom-right
+        };
+
+        glGenVertexArrays(1, &vao_);
+        glGenBuffers(1, &vbo_);
+
+        glBindVertexArray(vao_);
+        glBindBuffer(GL_ARRAY_BUFFER, vbo_);
+        glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices, GL_STATIC_DRAW);
+
+        // Position attribute (location 0)
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void*)0);
+        glEnableVertexAttribArray(0);
+
+        // TexCoord attribute (location 1)
+        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void*)(2 * sizeof(float)));
+        glEnableVertexAttribArray(1);
+
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        glBindVertexArray(0);
+
+        return true;
+    }
+
+    /**
+     * Draw the full-screen quad.
+     * Assumes the texture is already bound to the active texture unit.
+     */
+    void draw() {
+        glUseProgram(program_);
+        glBindVertexArray(vao_);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        glBindVertexArray(0);
+    }
+
+    void cleanup() {
+        if (vao_) { glDeleteVertexArrays(1, &vao_); vao_ = 0; }
+        if (vbo_) { glDeleteBuffers(1, &vbo_); vbo_ = 0; }
+        // Don't delete program_ here; caller may reuse it
+    }
+
+private:
+    GLuint vao_;
+    GLuint vbo_;
+    GLuint program_;
+};
+
+/**
+ * Simple RGBA8 texture wrapper for display.
+ */
+class Texture {
+public:
+    Texture() : handle_(0), width_(0), height_(0) {}
+
+    ~Texture() {
+        cleanup();
+    }
+
+    /**
+     * Create or resize an RGBA8 texture.
+     */
+    bool init(int width, int height, GLenum format = GL_RGBA8) {
+        width_ = width;
+        height_ = height;
+
+        if (!handle_) {
+            glGenTextures(1, &handle_);
+        }
+
+        glBindTexture(GL_TEXTURE_2D, handle_);
+        glTexImage2D(GL_TEXTURE_2D, 0, format, width, height, 0, 
+                     (format == GL_RGBA8 ? GL_RGBA : GL_RGB), GL_UNSIGNED_BYTE, nullptr);
+
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+        glBindTexture(GL_TEXTURE_2D, 0);
+        return true;
+    }
+
+    /**
+     * Update texture data from CPU memory.
+     * This is the "slow path" for Stage A (CPU -> GPU copy via glTexSubImage2D).
+     * 
+     * @param data Pixel data (RGBA8 or RGB8 depending on texture format)
+     */
+    void update(const void* data, GLenum format = GL_RGBA) {
+        glBindTexture(GL_TEXTURE_2D, handle_);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width_, height_, 
+                        format, GL_UNSIGNED_BYTE, data);
+        glBindTexture(GL_TEXTURE_2D, 0);
+    }
+
+    /**
+     * Bind texture to a slot for rendering.
+     */
+    void bind(int slot = 0) {
+        glActiveTexture(GL_TEXTURE0 + slot);
+        glBindTexture(GL_TEXTURE_2D, handle_);
+    }
+
+    GLuint getHandle() const { return handle_; }
+    int getWidth() const { return width_; }
+    int getHeight() const { return height_; }
+
+    void cleanup() {
+        if (handle_) { glDeleteTextures(1, &handle_); handle_ = 0; }
+    }
+
+private:
+    GLuint handle_;
+    int width_;
+    int height_;
+};
+
+} // namespace gl
+} // namespace gs
+```
+
+### include/gs/nvtx_helper.h
+```
+#pragma once
+#define ENABLE_NVTX
+#ifdef ENABLE_NVTX
+#include <nvtx3/nvToolsExt.h>
+#else
+// Stub implementations when NVTX is disabled
+#define nvtxRangePushA(name)
+#define nvtxRangePop()
+#endif
+
+namespace gs {
+
+class NvtxRange {
+public:
+    explicit NvtxRange(const char* name) {
+#ifdef ENABLE_NVTX
+        nvtxRangePushA(name);
+#endif
+        (void)name;
+    }
+
+    ~NvtxRange() {
+#ifdef ENABLE_NVTX
+        nvtxRangePop();
+#endif
+    }
+
+    NvtxRange(const NvtxRange&) = delete;
+    NvtxRange& operator=(const NvtxRange&) = delete;
+};
+
+} // namespace gs
+```
+
+### include/gs/ply_loader.h
+```
+#pragma once
+#include <string>
+#include <vector>
+#include "gaussian.h"
+
+namespace gs {
+
+/**
+ * Load Gaussian Splatting data from a PLY file.
+ * Supports binary_little_endian format exported by 3DGS training.
+ * 
+ * @param filename Path to the .ply file
+ * @return Vector of GaussianSplat structures
+ */
+std::vector<GaussianSplat> loadGaussianPly(const std::string& filename);
+
+} // namespace gs
+```
+
+### include/gs/profiler.h
+```
+#pragma once
+
+// Lightweight profiling helpers. Toggle with ENABLE_PROFILING.
+#ifndef ENABLE_PROFILING
+#define ENABLE_PROFILING 0
+#endif
+
+#if ENABLE_PROFILING
+
+#include <chrono>
+#include <cstdio>
+#include <cuda_runtime.h>
+
+class ScopedTimer {
+public:
+    ScopedTimer(const char* label, double* accumulator_ms = nullptr)
+        : label_(label), accumulator_ms_(accumulator_ms), start_(std::chrono::steady_clock::now()) {}
+
+    ~ScopedTimer() {
+        using namespace std::chrono;
+        auto end = steady_clock::now();
+        double ms = duration_cast<duration<double, std::milli>>(end - start_).count();
+        if (accumulator_ms_) {
+            *accumulator_ms_ += ms;
+        }
+        std::printf("[Profile] %s: %.3f ms\n", label_, ms);
+    }
+
+private:
+    const char* label_;
+    double* accumulator_ms_;
+    std::chrono::steady_clock::time_point start_;
+};
+
+class CudaTimer {
+public:
+    CudaTimer(const char* label, float* accumulator_ms = nullptr)
+        : label_(label), accumulator_ms_(accumulator_ms), start_(nullptr), stop_(nullptr), last_ms_(0.0f) {
+        cudaEventCreate(&start_);
+        cudaEventCreate(&stop_);
+    }
+
+    ~CudaTimer() {
+        cudaEventDestroy(start_);
+        cudaEventDestroy(stop_);
+    }
+
+    void start() {
+        cudaEventRecord(start_);
+    }
+
+    void stop() {
+        cudaEventRecord(stop_);
+        cudaEventSynchronize(stop_);
+        cudaEventElapsedTime(&last_ms_, start_, stop_);
+        if (accumulator_ms_) {
+            *accumulator_ms_ += last_ms_;
+        }
+        std::printf("[Profile][GPU] %s: %.3f ms\n", label_, last_ms_);
+    }
+
+    float elapsedMs() const { return last_ms_; }
+
+private:
+    const char* label_;
+    float* accumulator_ms_;
+    cudaEvent_t start_;
+    cudaEvent_t stop_;
+    float last_ms_;
+};
+
+#else // ENABLE_PROFILING
+
+struct ScopedTimer {
+    ScopedTimer(const char*, double* = nullptr) {}
+};
+
+struct CudaTimer {
+    CudaTimer(const char*, float* = nullptr) {}
+    void start() {}
+    void stop() {}
+    float elapsedMs() const { return 0.0f; }
+};
+
+#endif // ENABLE_PROFILING
+```
+
+### include/gs/projection.h
+```
+#pragma once
+#include <glm/glm.hpp>
+
+namespace gs {
+namespace math {
+
+/**
+ * Project a 3D world space point into 2D screen space.
+ *
+ * @param p_world  world space coordinate
+ * @param mvp      model-view-projection matrix
+ * @param width    framebuffer width
+ * @param height   framebuffer height
+ * @param out_x    output: screen x
+ * @param out_y    output: screen y
+ * @param out_depth output: depth 0~1
+ * @return true if point is inside the screen, false if clipped
+ */
+inline bool projectToScreen(
+    const glm::vec3& p_world,
+    const glm::mat4& mvp,
+    int width, int height,
+    float& out_x,
+    float& out_y,
+    float& out_depth
+) {
+    glm::vec4 clip = mvp * glm::vec4(p_world, 1.0f);
+
+    if (clip.w == 0.0f) return false;
+
+    glm::vec3 ndc = glm::vec3(clip) / clip.w;  // perspective divide
+
+    // Reject points outside the clip space
+    if (ndc.x < -1.f || ndc.x > 1.f ||
+        ndc.y < -1.f || ndc.y > 1.f ||
+        ndc.z < -1.f || ndc.z > 1.f) 
+        return false;
+
+    // Convert NDC → screen
+    out_x = (ndc.x * 0.5f + 0.5f) * width;
+    out_y = (1.0f - (ndc.y * 0.5f + 0.5f)) * height;
+    out_depth = ndc.z * 0.5f + 0.5f;
+
+    return true;
+}
+
+} // namespace math
+} // namespace gs
+```
+
+### include/gs/screen_splat.h
+```
+#pragma once
+#include <glm/glm.hpp>
+#include "gaussian.h"
+
+namespace gs {
+
+struct ScreenSplat {
+    const GaussianSplat* src;   // Pointer to original splat data
+    int gaussian_id;            // Stable index of the source Gaussian
+    
+    float sx;                   // Screen x coordinate in pixels (float)
+    float sy;                   // Screen y coordinate in pixels (float)
+    float depth;                // Depth value [0,1], smaller = closer (from NDC)
+    
+    // 2D ellipse parameters for anisotropic Gaussian rasterization
+    glm::mat2 cov;              // 2x2 covariance matrix Σ in screen space
+    glm::mat2 cov_inv;          // Inverse of covariance Σ^{-1}
+    float det_cov;              // Determinant of Σ (for normalization and debug)
+    float radius_px;            // Conservative radius in pixels for bounding box (~3σ coverage)
+};
+
+} // namespace gs
+```
+
+### include/gs/sh_color.h
+```
+#pragma once
+#include <glm/glm.hpp>
+#include "gaussian.h"
+
+namespace gs {
+
+/**
+ * Evaluate Spherical Harmonics color for a given view direction
+ * 
+ * Uses real SH basis functions up to degree 2 (9 basis functions).
+ * Each RGB channel has independent SH coefficients.
+ *
+ * @param g Gaussian splat with SH color coefficients
+ * @param view_dir Normalized view direction in world space
+ *                 (from splat position toward camera)
+ * @return RGB color evaluated at the given view direction (0~1)
+ */
+glm::vec3 evalSHColor(
+    const GaussianSplat& g,
+    const glm::vec3& view_dir
+);
+
+/**
+ * Enable/disable SH color evaluation
+ * When disabled, returns only DC component
+ */
+void setSHEvaluationEnabled(bool enabled);
+bool isSHEvaluationEnabled();
+
+} // namespace gs
+```
+
+### include/gs/timer.h
+```
+#pragma once
+
+#include <chrono>
+#include <iostream>
+#include <string>
+
+namespace gs {
+
+class Timer {
+public:
+    explicit Timer(const std::string& name)
+        : name_(name), start_(std::chrono::steady_clock::now()) {}
+
+    ~Timer() {
+        const auto end = std::chrono::steady_clock::now();
+        const auto durationMs = std::chrono::duration_cast<std::chrono::milliseconds>(end - start_).count();
+        std::cout << "[Timer] " << name_ << " took " << durationMs << " ms" << std::endl;
+    }
+
+private:
+    std::string name_;
+    std::chrono::time_point<std::chrono::steady_clock> start_;
+};
+
+} // namespace gs
+```

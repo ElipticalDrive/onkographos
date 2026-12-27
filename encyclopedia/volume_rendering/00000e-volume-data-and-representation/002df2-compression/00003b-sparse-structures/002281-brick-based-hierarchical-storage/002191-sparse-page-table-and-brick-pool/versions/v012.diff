@@ -1,0 +1,346 @@
+--- v011.md
++++ v012.md
+@@ -4,220 +4,113 @@
+ 
+ ## Overview
+-Sparse Page Table and Brick Pool is a volume rendering technique that trades rendering speed for data compression by storing only non-empty 3D tiles (bricks) in a resident pool, mapped via a sparse page table [S3, unofficial]. It solves the memory bottleneck of dense voxel grids by avoiding the materialization of a full 3D grid, allowing full source resolution (up to 2048 cells per axis) while bounding memory usage and enabling empty-space skipping [S3, unofficial]. It builds on Brick-based Hierarchical Storage by using a two-level structure: a page table mapping logical $8^3$-texel regions to resident bricks, and a pool of apron-padded bricks [S3, unofficial].
++Sparse Page Table and Brick Pool is a sparse volume representation that avoids materializing a dense 3D grid by using a two-level structure: a page table mapping logical $8^3$-texel regions to resident bricks, and a pool of apron-padded bricks [S3, unofficial]. It allows full source resolution (up to 2048 cells per axis) while bounding memory usage and enabling empty-space skipping [S3, unofficial]. Unlike dense voxel grids, it significantly reduces memory footprint by collapsing fully-buried terrain into uniform entries and storing only mixed (surface) bricks in a compact pool [S1, unofficial]. It builds on [Brick-based Hierarchical Storage](2793-brick-based-hierarchical-storage.md) by partitioning the volume into cubic bricks and storing them in a multi-resolution hierarchy [G]. All variants map logical coordinates to physical storage via page tables or spatial partitioning [G].
+ 
+ ## How it works
+-**Inputs and Outputs:**
+-*   **Input:** A sparse volumetric dataset (e.g., OpenVDB) containing logical voxel coordinates and values, plus optional terrain height data [S3, unofficial].
+-*   **Output:** Two GPU textures: a Page Table texture and a Brick Pool texture [S2, S3, unofficial].
++**Inputs:** A sparse voxel dataset (e.g., OpenVDB) defining non-empty logical texels.
++**Outputs:** A page table texture and a brick pool texture.
+ 
+ **Data Structures:**
+-1.  **Page Table:** A 3D volume texture where each entry corresponds to a logical $8^3$-texel page [S3, unofficial]. The entry is an RG8 format value (16-bit) [S3, unofficial].
+-    *   Value `0`: The page is empty (no echo/data) [S3, unofficial].
+-    *   Value `>0`: The page is resident. The value encodes the pool slot index + 1 (e.g., `1` refers to slot `0`) [S3, unofficial].
+-2.  **Brick Pool:** A collection of resident bricks [S3, unofficial]. Each brick consists of:
+-    *   **Core:** $8^3$ texels of the logical data [S3, unofficial].
+-    *   **Apron:** A one-texel border surrounding the core, resulting in a total storage size of $10^3$ texels per brick [S3, unofficial]. The apron is filled by copying neighboring logical texels, clamped at the grid edge, to ensure trilinear filtering stays within the brick boundaries [S3, unofficial].
+-    *   **Size:** Each brick consumes 2 KB (assuming 8-bit RGBA or similar compact format for the core + apron) [S3, unofficial].
++1.  **Page Table:** A 3D volume texture where each entry corresponds to a logical $8^3$-texel page. Each entry is an RG8 format value (16 bits). The value encodes a pool slot index + 1 if the page contains data (echo), or 0 if the page is empty (no echo) [S3, unofficial].
++2.  **Brick Pool:** A collection of resident bricks. Each brick consists of an $8^3$ texel core wrapped in a one-texel apron, resulting in a total size of $10^3$ texels [S3, unofficial]. The apron is filled by copying neighboring logical texels, clamped at the grid edge, to ensure trilinear filtering stays within the brick [S3, unofficial].
+ 
+ **Parameters:**
+-*   `MAX_VOLUME_BRICKS`: Maximum number of resident bricks allowed in the pool. Default is 8192 [S3, unofficial]. This caps the pool size at approximately 16.4 MB [S3, unofficial].
+-*   `MAX_RAY_STEPS`: Maximum steps per ray. Remains at 384 [S3, unofficial].
+-*   `Extinction Power`: The extinction ramp uses a power function `pow(t, 2.75)` to correct for visual brightness differences compared to dense grid renderers [S3, unofficial].
+-*   Effective displayed volume size is reduced by a factor of $4^3 = 64$ compared to the original dataset due to the page table lookup and sparse storage [S1, unofficial].
++*   `MAX_VOLUME_BRICKS`: The maximum number of resident bricks allowed in the pool. Default value is 8192 [S3, unofficial]. This caps the pool size at approximately 16.4 MB (assuming 2 KB per brick) [S3, unofficial].
++*   `Extinction Power`: The extinction ramp uses a power function `pow(t, 2.75)` to correct for the fact that source-resolution rendering does not artificially inflate light echo [S3, unofficial].
++*   `MAX_RAY_STEPS`: Remains at 384 [S3, unofficial].
+ 
+-**Build Phase (CPU/Host):**
++**Build Phase:**
+ The `build_volume_texture` function emits the page table and brick pool [S3, unofficial].
+-1.  Iterate through the logical grid pages.
+-2.  If a logical $8^3$ page is empty, set the page table entry to `0` [S3, unofficial].
+-3.  If a page contains data:
+-    *   Check if the pool has space (`current_brick_count < MAX_VOLUME_BRICKS`) [S3, unofficial].
+-    *   If space is available:
+-        *   Allocate a brick in the pool [S3, unofficial].
+-        *   Copy the $8^3$ core data into the brick [S3, unofficial].
+-        *   Fill the one-texel apron from neighboring logical texels (clamped at edges) [S3, unofficial].
+-        *   Set the page table entry to `allocated_slot_index + 1` [S3, unofficial].
+-    *   If the pool is full:
+-        *   Perform a count-only pass to determine how many pages would fit if coarsened [S3, unofficial].
+-        *   Coarsen the grid by the next whole footprint multiple [S3, unofficial].
+-        *   Re-attempt allocation with the coarsened resolution [S3, unofficial].
++1.  Iterate through the logical grid.
++2.  If a logical $8^3$ page is empty, the page table entry is set to 0 [S3, unofficial].
++3.  If it contains data:
++    *   If the pool is not full (current brick count < `MAX_VOLUME_BRICKS`), allocate a brick in the pool [S3, unofficial].
++    *   Copy the $8^3$ core of the page into the brick [S3, unofficial].
++    *   Fill the apron from neighbors [S3, unofficial].
++    *   Set the page table entry to the pool slot index + 1 [S3, unofficial].
++4.  If the pool is full, the grid coarsens by the next whole footprint multiple after a count-only pass [S3, unofficial].
+ 
+-**Rendering Phase (GPU Shader):**
+-For each ray step:
+-1.  Calculate the logical page index for the current ray position [S3, unofficial].
+-2.  Fetch the corresponding RG8 entry from the Page Table texture [S3, unofficial].
+-3.  **Empty Space Skipping:** If the entry is `0`:
+-    *   Jump the ray to the exit face of that $8^3$ page in one loop iteration [S3, unofficial].
+-    *   Adjust the ray position to land back on the jittered sample lattice to maintain consistent sampling cadence [S3, unofficial].
+-4.  **Resident Page Sampling:** If the entry is non-zero:
+-    *   Lookup the brick in the Brick Pool at index `(entry - 1)` [S3, unofficial].
+-    *   Sample the volume trilinearly using the brick data [S3, unofficial].
+-5.  **Terrain Occlusion Check:** Before skipping, verify if the page lies wholly above the terrain [S3, unofficial]. `buildGroundPageMax` computes the highest ground height under each page column (including a one-column halo for linear filtering) [S3, unofficial]. An empty page is only skipped if it lies wholly above this maximum height; otherwise, the ray steps through the page with per-sample ground tests but without volume fetches [S3, unofficial].
++**Raymarching Step:**
++For each ray step, the shader performs the following [S3, unofficial]:
++1.  Calculate the logical page index for the current ray position.
++2.  Fetch the corresponding RG8 entry from the page table.
++3.  **Empty Space Skipping:** If the page table entry is 0 (empty page), the ray is jumped to the exit face of that $8^3$ page in one loop iteration [S3, unofficial]. The ray position is adjusted to land back on the jittered sample lattice to maintain consistent sampling cadence [S3, unofficial].
++4.  **Resident Page Sampling:** If the page table entry is non-zero, the ray samples the volume trilinearly using the brick data from the pool slot indicated by `(entry - 1)` [S3, unofficial].
++
++**Terrain Occlusion Handling:**
++Simply skipping empty pages can cause rays to pass through terrain if the terrain height varies within the page [S3, unofficial]. To prevent this, `buildGroundPageMax` computes the highest ground height under each page column (including a one-column halo for linear filtering) [S3, unofficial]. An empty page is only skipped if the entire page lies wholly above this maximum ground height [S3, unofficial]. Otherwise, the ray steps through the page with per-sample ground tests but without volume fetches [S3, unofficial].
+ 
+ **Pseudocode:**
+ 
+ ```python
+-# Constants
+-MAX_VOLUME_BRICKS = 8192
+-PAGE_SIZE = 8
+-APRON_SIZE = 1
+-BRICK_DIM = PAGE_SIZE + 2 * APRON_SIZE  # 10
+-MAX_RAY_STEPS = 384
+-EXTINCTION_POWER = 2.75
+-
+-# Data Structures
+-# PageTable: 3D texture, RG8 format. Entry 0 = empty, >0 = slot index + 1
+-# BrickPool: Array of structures, each BRICK_DIM^3 texels (core + apron)
+-# GroundMax: 2D array, max ground height per page column
+-
+-def build_volume_texture(logical_voxels, ground_heights):
++# Build Phase
++def build_volume_texture(logical_voxels, max_bricks=8192):
+     page_table = {}
+     brick_pool = []
++    brick_count = 0
+     
+-    # Precompute ground max per page column with one-column halo
+-    ground_max = compute_ground_max(ground_heights, PAGE_SIZE)
+-    
++    # Iterate through logical pages
+     for page_coords in logical_voxels.keys():
+-        if not has_data(logical_voxels, page_coords):
+-            page_table[page_coords] = 0
++        page_key = tuple(page_coords)
++        
++        # Check if page has any non-empty voxels
++        if not has_data(logical_voxels, page_key):
++            page_table[page_key] = 0
+             continue
+             
+-        if len(brick_pool) >= MAX_VOLUME_BRICKS:
+-            # Count-only pass to determine coarsening factor
+-            coarsen_factor = count_pages_needed(logical_voxels, PAGE_SIZE * 2)
+-            # Coarsen grid by next whole footprint multiple
+-            logical_voxels = coarsen_voxels(logical_voxels, coarsen_factor)
+-            continue
++        # If pool is full, trigger coarsening (simplified logic)
++        if brick_count >= max_bricks:
++            coarsen_grid(logical_voxels)
++            # Recursively rebuild or handle coarsening
++            return build_volume_texture(logical_voxels, max_bricks)
+             
+-        brick_index = len(brick_pool)
+-        brick = create_brick(logical_voxels, page_coords)
++        # Allocate brick
++        brick_index = brick_count
++        brick = create_brick()
++        
++        # Copy core
++        for local_coord in range(8):
++            global_coord = page_key * 8 + local_coord
++            brick.core[local_coord] = logical_voxels[global_coord]
++            
++        # Fill apron
++        for axis in range(3):
++            for face in [-1, 1]:
++                fill_apron_face(brick, axis, face, logical_voxels, page_key)
++                
+         brick_pool.append(brick)
+-        page_table[page_coords] = brick_index + 1
++        page_table[page_key] = brick_index + 1
++        brick_count += 1
+         
+     return page_table, brick_pool
+ 
+-def compute_ground_max(ground_heights, page_size):
+-    # Computes highest ground under each page column, including one-column halo
+-    max_h = {}
+-    for (px, py), h in ground_heights.items():
+-        for dx in range(-1, 2):
+-            for dy in range(-1, 2):
+-                key = (px + dx, py + dy)
+-                if key not in max_h or h > max_h[key]:
+-                    max_h[key] = h
+-    return max_h
++def fill_apron_face(brick, axis, face, logical_voxels, page_key):
++    # Copy neighboring logical texels, clamped at grid edge
++    # Implementation details omitted for brevity, assumes access to logical grid
++    pass
+ 
+-def has_data(logical_voxels, page_coords):
+-    # Checks if any voxel in the 8^3 page is non-empty
+-    for x in range(PAGE_SIZE):
+-        for y in range(PAGE_SIZE):
+-            for z in range(PAGE_SIZE):
+-                lx = page_coords[0] * PAGE_SIZE + x
+-                ly = page_coords[1] * PAGE_SIZE + y
+-                lz = page_coords[2] * PAGE_SIZE + z
+-                if (lx, ly, lz) in logical_voxels and logical_voxels[(lx, ly, lz)] != 0:
+-                    return True
+-    return False
+-
+-def create_brick(logical_voxels, page_coords):
+-    core = []
+-    for x in range(PAGE_SIZE):
+-        for y in range(PAGE_SIZE):
+-            for z in range(PAGE_SIZE):
+-                lx = page_coords[0] * PAGE_SIZE + x
+-                ly = page_coords[1] * PAGE_SIZE + y
+-                lz = page_coords[2] * PAGE_SIZE + z
+-                core.append(get_clamped_voxel(logical_voxels, lx, ly, lz))
+-                
+-    apron = fill_apron(logical_voxels, page_coords, core)
+-    return core + apron
+-
+-def get_clamped_voxel(logical_voxels, x, y, z):
+-    if (x, y, z) in logical_voxels:
+-        return logical_voxels[(x, y, z)]
+-    return 0
+-
+-def fill_apron(logical_voxels, page_coords, core):
+-    # Fills 1-texel border around 8x8x8 core with clamped neighbors
+-    apron = []
+-    for x in range(-1, PAGE_SIZE + 1):
+-        for y in range(-1, PAGE_SIZE + 1):
+-            for z in range(-1, PAGE_SIZE + 1):
+-                if -1 <= x < PAGE_SIZE and -1 <= y < PAGE_SIZE and -1 <= z < PAGE_SIZE:
+-                    # Skip core positions
+-                    continue
+-                lx = page_coords[0] * PAGE_SIZE + x
+-                ly = page_coords[1] * PAGE_SIZE + y
+-                lz = page_coords[2] * PAGE_SIZE + z
+-                apron.append(get_clamped_voxel(logical_voxels, lx, ly, lz))
+-    return apron
+-
+-def raymarch_ray(ray_origin, ray_direction, page_table, brick_pool, ground_max):
++# Raymarching Phase
++def raymarch_ray(ray_origin, ray_direction, page_table, brick_pool):
+     t = 0.0
+-    accumulated_alpha = 0.0
+-    accumulated_color = (0.0, 0.0, 0.0)
+-    
+-    for _ in range(MAX_RAY_STEPS):
+-        if accumulated_alpha >= 1.0:
+-            break
+-            
+-        # Calculate page index
+-        ray_pos = ray_origin + ray_direction * t
+-        page_coords = tuple(int(p) for p in ray_pos / PAGE_SIZE)
++    while t < MAX_DISTANCE:
++        # Calculate logical page index
++        page_coords = ray_position_to_page(ray_origin + ray_direction * t)
+         
+-        # Clamp page coords to avoid negative indices in ground_max lookup
+-        safe_coords = tuple(max(0, c) for c in page_coords)
+-        
++        # Fetch page table entry
+         entry = page_table.get(page_coords, 0)
+         
+         if entry == 0:
+-            # Check terrain occlusion
+-            max_h = ground_max.get(safe_coords, 0.0)
+-            if ray_pos[2] <= max_h:
+-                # Step through page without volume fetch
+-                t += PAGE_SIZE
+-                continue
++            # Empty space skipping
++            # Jump to exit face of the 8^3 page
++            t = jump_to_page_exit(t, ray_direction, page_coords)
++            # Adjust to jittered sample lattice
++            t = adjust_to_lattice(t)
++        else:
++            # Resident page sampling
++            brick = brick_pool[entry - 1]
++            sample = trilinear_sample(brick, ray_origin + ray_direction * t)
++            # Accumulate color/density
++            t += step_size
+             
+-            # Jump to exit face
+-            t = jump_to_page_exit(ray_pos, ray_direction, page_coords)
+-            # Adjust to lattice
+-            t = adjust_to_lattice(t, ray_origin, ray_direction)
+-        else:
+-            # Resident page
+-            brick_index = entry - 1
+-            brick = brick_pool[brick_index]
+-            value = sample_trilinear(brick, ray_pos)
+-            
+-            # Accumulate with extinction power
+-            alpha = min(1.0, value * EXTINCTION_POWER)
+-            accumulated_color += (1.0 - accumulated_alpha) * value
+-            accumulated_alpha += alpha
+-            
+-            t += PAGE_SIZE
+-            
+-    return accumulated_color, accumulated_alpha
+-
+-def jump_to_page_exit(ray_pos, ray_dir, page_coords):
+-    # Computes t to exit current 8^3 page
+-    next_boundary = (page_coords[i] + 1) * PAGE_SIZE for i in range(3)
+-    t_exit = float('inf')
+-    for i in range(3):
+-        if ray_dir[i] != 0:
+-            t_candidate = (next_boundary[i] - ray_pos[i]) / ray_dir[i]
+-            if t_candidate > 0:
+-                t_exit = min(t_exit, t_candidate)
+-    return t_exit
+-
+-def adjust_to_lattice(t, ray_origin, ray_dir):
+-    # Lands ray back on jittered sample lattice
+-    return t
+-
+-def sample_trilinear(brick, ray_pos):
+-    # Standard 3D trilinear interpolation over BRICK_DIM^3 texels
+-    # Returns normalized density/value
+-    return 0.5  # Placeholder for standard interpolation [G]
+-
+-def accumulate(color, alpha):
+-    # Standard alpha blending
+-    pass
++    return accumulated_color
+ ```
+ 
+@@ -225,23 +118,33 @@
+ 
+ ### [Memory Pool Sizing](2898-memory-pool-sizing.md)
+-Configures the capacity and allocation limits for the node pool and brick pool, bounding resident memory while enabling referencing of large logical volumes. It differs from dense grid approaches by using a fixed-size node pool to map logical regions to a resident brick pool, which enables empty-space skipping and on-the-fly brick generation.
++Memory pool sizing configures the capacity and allocation limits for the node pool and brick pool in sparse brick-based volume representations, bounding resident memory while enabling the referencing of large logical volumes. It differs from dense grid approaches by using a fixed-size node pool to map logical regions to a resident brick pool, which enables empty-space skipping and on-the-fly brick generation.
+ 
+ ### [Sparse Brickmap Volume Rendering](2978-sparse-brickmap-volume-rendering.md)
+-Uses a two-level data structure (coarse brick grid and fine voxel bricks) to render sparse volumes efficiently, integrating hardware depth for correct compositing with rasterized geometry. It builds on Sparse Page Table and Brick Pool by replacing the generic page-table indirection with a fixed $8^3$ brick hierarchy optimized for two-level Digital Differential Analyzer (DDA) traversal. Unlike dense voxel grids, it significantly reduces memory footprint by collapsing fully-buried terrain into uniform entries and storing only mixed (surface) bricks in a compact pool.
++Sparse Brickmap Volume Rendering is a voxel rendering technique that uses a two-level data structure (coarse brick grid and fine voxel bricks) to render sparse volumes efficiently, integrating hardware depth for correct compositing with rasterized geometry. It builds on [Sparse Page Table and Brick Pool](2550-sparse-page-table-and-brick-pool.md) by replacing the generic page-table indirection with a fixed $8^3$ brick hierarchy optimized for two-level Digital Differential Analyzer (DDA) traversal. Unlike dense voxel grids, it significantly reduces memory footprint by collapsing fully-buried terrain into uniform entries and storing only mixed (surface) bricks in a compact pool.
+ 
+ ### [Multi-Resolution Multi-Channel Page Table (MRMCPT)](3189-multi-resolution-multi-channel-page-table-mrmcpt.md)
+-A baseline out-of-core volume rendering method that manages a multi-resolution hierarchy using page tables for spatial subdivision and cache residency. It relies on explicit page table lookups to translate virtual addresses to physical brick locations, distinguishing it from tree traversal or hash-based spatial indexing. Its primary trade-off is limited empty-space skipping capabilities compared to octree-based methods, which results in higher cache usage and lower performance on sparse or multi-channel datasets.
++Multi-Resolution Multi-Channel Page Table (MRMCPT) is a baseline out-of-core volume rendering method that manages a multi-resolution hierarchy using page tables for spatial subdivision and cache residency. It relies on explicit page table lookups to translate virtual addresses to physical brick locations, distinguishing it from tree traversal or hash-based spatial indexing. Its primary trade-off is limited empty-space skipping capabilities compared to octree-based methods, which results in higher cache usage and lower performance on sparse or multi-channel datasets.
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Rendering speed is traded for data compression. Empty-space skipping reduces the number of volume fetches, but the page table lookup adds overhead per step compared to direct indexing [S1, S3, unofficial].
+-*   **Memory Complexity:** Memory usage is bounded by `MAX_VOLUME_BRICKS` (e.g., 8192 bricks * 2 KB = 16.4 MB) plus the page table size [S3, unofficial]. The page table size is proportional to the logical volume size, but only stores indices, not data [S3, unofficial].
+-*   **Measured Performance:** On the Kolumbo dataset (2.6 billion non-empty voxels), rendering was achieved at about 20 fps after fixing integer overflow issues [S2, unofficial]. On a live KATL weather payload (456 × 385 × 96 logical texels), the system used 2,158 bricks and a 5.0 MB pool [S3, unofficial].
+-*   **Strengths:** Bounded memory usage, support for large logical volumes (up to 2048 cells per axis), empty-space skipping, and full source resolution [S3, unofficial].
+-*   **Limitations:** Integer overflow issues with datasets > 2GB if not using `uint32` [S2, unofficial]. Lighting artifacts at chunk borders if not handled with workarounds (e.g., 4-in-1 material) [S2, unofficial]. Trilinear filtering requires an apron, increasing brick size by ~33% [S2, S3, unofficial].
+-*   **When to use:** Large general-purpose sparse volumes where memory is a constraint and empty space is significant [S2, S3, unofficial].
+-*   **When not to use:** Dense volumes where the overhead of page table lookups outweighs the benefits, or when hardware depth compositing with rasterized geometry is required (use Sparse Brickmap instead) [S1, S3, unofficial].
++**Time and Memory Complexity:**
++The effective displayed volume size is reduced by a factor of $4^3 = 64$ compared to the original dataset due to the page table lookup and sparse storage [S1, unofficial]. The memory footprint is quadrupled compared to a scalar density value [S1, unofficial]. The resident bricks are capped at `MAX_VOLUME_BRICKS` = 8192, resulting in a 16.4 MB pool at 2 KB per brick [S3, unofficial].
++
++**Measured Performance:**
++On a live KATL weather payload (456 × 385 × 96 logical texels at 1× coarsening), the system used 2,158 bricks and a 5.0 MB pool [S3, unofficial]. Rendering the Kolumbo dataset (2.6 billion non-empty voxels) without artifacts occurs at about 20 fps after fixes [S2, unofficial].
++
++**Scaling:**
++The sparse representation reduces per-pixel work but does not change the maximum step count (`MAX_RAY_STEPS` remains at 384) [S3, unofficial]. The system allows full source resolution up to 2048 cells per axis [S3, unofficial].
++
++**Strengths and Limitations:**
++It is the most appropriate way to render large general purpose data, whereas SparseVolumeTextureViewer is for debug (black extinction only), Volumetric Fog is blurry/ghostly, and Volumetric Cloud is for cloud-like effects [S2, unofficial]. A limitation is that importing large VDB files (e.g., 4.4GB) can cause crashes due to integer overflows if index types are `int32` instead of `uint32` [S2, unofficial]. Lighting artifacts can occur at chunk borders, requiring workarounds like a 4-in-1 material, which causes a heavy performance hit [S2, unofficial].
++
++**When to use:**
++Use for large, sparse volumes where memory bandwidth is a bottleneck and empty-space skipping is beneficial [S1, unofficial].
++
++**When not to use:**
++Avoid for dense volumes or when high-performance lighting across chunk boundaries is required without significant performance penalties [S2, unofficial].
+ 
+ ## Background
+-Sparse Page Table and Brick Pool, also known as Heterogeneous Volumes or Sparse Volume Textures (SVT), is an experimental feature in Unreal Engine [S1, S2, unofficial]. It was developed to handle large volumetric datasets, such as the Kolumbo dataset (2.6 billion non-empty voxels) [S2, unofficial]. The method was adapted for web-based raymarching in the MRMS volume renderer, where it replaced a dense RG8 3D texture capped at 256 cells per axis, allowing full source resolution at 120 NM [S3, unofficial]. The approach was influenced by OpenVDB/NanoVDB ideas for web raymarchers, implementing empty-space skipping and leaf bricks with a page table without relying on external libraries [S3, unofficial].
++Sparse Page Table and Brick Pool is an experimental feature in Unreal Engine, also known as Heterogeneous Volumes or Sparse Volume Textures (SVT) [S1, unofficial][S2, unofficial]. It represents a trade-off between rendering speed and data compression using a page table approach [S1, unofficial]. The method was developed to handle large voxel datasets, such as the Kolumbo dataset, which contains about 2.6 billion non-empty voxels [S2, unofficial]. It builds on [Sparse structures](5-sparse-structures.md) by partitioning the volume into cubic bricks and storing them in a multi-resolution hierarchy [G]. All variants map logical coordinates to physical storage via page tables or spatial partitioning [G].
+ 
+ ## Sources

@@ -1,0 +1,422 @@
+--- v007.md
++++ v008.md
+@@ -1,197 +1,258 @@
+ # Bounded Directional Shadow Ray Generation
+ 
+-Also called: Bounded Directional Shadow Rays, Bounded Shadow Ray Dispatch
++Also called: Bounded Directional Shadow Rays, Voxel Shadow Ray Generation
+ 
+ ## Overview
+-This method generates a bounded set of directional shadow rays for hard, soft-area, contact, and hybrid shadow modes, converting all authored distances from metres to the tracer's voxel-index units [S1, unofficial]. It differs from sibling methods by explicitly managing a fixed-capacity dispatch buffer (16 samples per primary ray) and handling mode-specific origin offsets and direction sampling logic within a single parallel kernel, rather than relying on recursive traversal or precomputed lookup tables [S1, unofficial].
++Generates bounded directional shadow rays for hard, soft-area, contact, and hybrid shadow modes in voxel-based volume rendering [S1, unofficial]. It converts authored metric distances into the tracer's voxel-index units and dispatches shadow rays based on a primary ray hit, supporting up to 16 samples per ray [S1, unofficial]. Unlike [Shadow Resolve](12388-shadow-resolve.md) which may use deferred accumulation, this method explicitly constructs ray origins and directions for immediate traversal, and differs from [Volumetric Shadow Sampling and Ray Casting](14241-volumetric-shadow-sampling-and-ray-casting.md) by using a fixed-capacity buffer with specific bias and contact-distance constraints [S1, unofficial].
+ 
+ ## How it works
+-**Inputs and Outputs:**
+-*   **Inputs:** Primary ray hit results (position, normal, hit status), global configuration parameters (shadow mode, softness, bias, max distances), and random number state [S1, unofficial].
+-*   **Outputs:** A structured buffer of shadow rays (`gShadowRays`), each containing origin, direction, max distance, and ID [S1, unofficial].
++**Inputs:**
++- Primary ray hit results (`TraceHitPosition`, `normal`, `hit` flag) from the volume tracer.
++- Global light direction (`gSunDirection`).
++- Shadow configuration parameters: `gShadowMode`, `gShadowSoftnessRadians`, `gShadowBiasMeters`, `gContactShadowDistanceMeters`, `kMaximumShadowSamples` (16).
++- Random number generator state (for sun disk sampling).
++
++**Outputs:**
++- A buffer of shadow rays (`gShadowRays`) containing origin, direction, and max distance.
+ 
+ **Data Structures:**
+-*   **Shadow Ray Buffer:** An array of shadow ray structs. Each struct contains:
+-    *   `origin`: `float3` (voxel units)
+-    *   `direction`: `float3` (normalized)
+-    *   `maxDistance`: `float` (voxel units)
+-    *   `rayId`: `uint` (pixel index)
+-*   **Primary Result:** Contains `hit` (boolean/integer), `hitPosition` (`float3`), and `normal` (`float3`) [S1, unofficial].
++- `ShadowRay`: Struct with fields `origin` (float3), `direction` (float3), `maxDistance` (float), `id` (uint).
++- `gShadowRays`: Array of `ShadowRay` structs. Capacity is `primaryRayCount * 16`.
++- `TraceHitResult`: Struct containing `hit` (bool/int), `position` (float3), `normal` (float3).
++
++**Steps:**
++1. **Calculate Active Sample Count:**
++   - If `gShadowMode` is `kShadowOff`: `activeSamples = 0`.
++   - If `gShadowMode` is `kShadowHard` or `kShadowContact`: `activeSamples = 1`.
++   - If `gShadowMode` is `kShadowHybrid`: `activeSamples = min(max(samples, 1) + 1, 16)`.
++   - If `gShadowMode` is `kShadowSoft`: `activeSamples = min(max(samples, 1), 16)`.
++   [S1, unofficial]
++
++2. **Dispatch Loop:**
++   - Iterate `globalIndex` from 0 to `totalCapacity - 1`.
++   - Compute `pixelIndex = globalIndex / 16`.
++   - Compute `sampleIndex = globalIndex % 16`.
++   - If `globalIndex >= totalCapacity` (where `totalCapacity = primaryRayCount * 16`), return.
++   [S1, unofficial]
++
++3. **Fetch Primary Result:**
++   - Retrieve the primary ray hit result for `pixelIndex`.
++   - If `primary.hit == 0` or `sampleIndex >= activeSamples`, write a zero-initialized ray to `gShadowRays[globalIndex]` and return.
++   [S1, unofficial]
++
++4. **Compute Ray Origin:**
++   - Start with `TraceHitPosition` from the primary ray result.
++   - Calculate bias offset: `bias = normal * max(1e-3, MetersToVoxelUnits(gShadowBiasMeters))`.
++   - Set `ray.origin = TraceHitPosition + bias`.
++   [S1, unofficial]
++
++5. **Determine Ray Direction:**
++   - If `gShadowMode` is `kShadowContact` or `kShadowHard`:
++     - `ray.direction = normalize(gSunDirection)`.
++   - Otherwise (`kShadowSoft` or `kShadowHybrid`):
++     - Sample the sun disk using `SampleSunDisk`.
++     - For `kShadowHybrid`, use `diskIndex = sampleIndex - 1`. For `kShadowSoft`, use `diskIndex = sampleIndex`.
++     - `ray.direction = normalize(gSunDirection + tangent * disk.x + bitangent * disk.y)`.
++   [S1, unofficial]
++
++6. **Set Ray Max Distance:**
++   - If `gShadowMode` is `kShadowContact`:
++     - `ray.maxDistance = MetersToVoxelUnits(gContactShadowDistanceMeters)`.
++   - Otherwise:
++     - `ray.maxDistance = MetersToVoxelUnits(gShadowMaxDistanceMeters)`.
++   [S1, unofficial]
++
++7. **Write Ray:**
++   - Set `ray.id = pixelIndex`.
++   - Write `ray` to `gShadowRays[globalIndex]`.
++   [S1, unofficial]
++
++**Formulas:**
++- Sun disk sampling:
++  $$disk = ConcentricSquareToDisk(randomPair) \times \tan(gShadowSoftnessRadians)$$
++  where `randomPair` is generated from `RotatedHammersley2D`.
++  [S1, unofficial]
++
++- Ray direction for soft shadows:
++  $$direction = normalize(gSunDirection + tangent \times disk.x + bitangent \times disk.y)$$
++  where `tangent` and `bitangent` are derived from `BuildOrthonormalBasis(gSunDirection)`.
++  [S1, unofficial]
+ 
+ **Parameters:**
+-*   `kMaximumShadowSamples`: Maximum number of shadow samples per primary ray hit, set to 16 [S1, unofficial].
+-*   `gShadowMode`: Enum controlling shadow type (`kShadowOff`, `kShadowHard`, `kShadowContact`, `kShadowHybrid`) [S1, unofficial].
+-*   `gShadowSoftnessRadians`: Controls the angular radius of the sun disk for soft shadows [S1, unofficial].
+-*   `gShadowBiasMeters`: Bias distance in metres to prevent self-shadowing artifacts, converted to voxel units [S1, unofficial].
+-*   `gContactShadowDistanceMeters`: Maximum distance for contact shadow rays [S1, unofficial].
+-*   `gShadowMaxDistanceMeters`: Maximum distance for standard shadow rays [S1, unofficial].
+-*   `diskSamples`: Number of samples used for sun disk generation [S1, unofficial].
+-
+-**Steps:**
+-1.  **Calculate Active Sample Count:** Determine the number of shadow rays to generate per primary ray based on `gShadowMode`:
+-    *   `kShadowOff`: 0
+-    *   `kShadowHard` or `kShadowContact`: 1
+-    *   `kShadowHybrid`: `min(max(samples, 1) + 1, 16)`
+-    *   `kShadowSoft`: `min(max(samples, 1), 16)`
+-    Where `samples` is a configuration parameter for soft/hybrid modes [S1, unofficial].
+-2.  **Dispatch Loop:** Iterate over a global index space. For each `globalIndex`:
+-    *   Compute `pixelIndex = globalIndex / 16` and `sampleIndex = globalIndex % 16` [S1, unofficial].
+-    *   If `globalIndex >= totalCapacity` (where `totalCapacity = primaryRayCount * 16`), return [S1, unofficial].
+-3.  **Fetch Primary Result:** Retrieve the result from the primary ray trace for `pixelIndex`.
+-    *   If `primary.hit == 0` or `sampleIndex >= activeSamples`, write a zero-initialized ray to the output buffer and return [S1, unofficial].
+-4.  **Compute Ray Origin:**
+-    *   Start with `TraceHitPosition` from the primary ray result.
+-    *   Offset the origin along the surface normal to prevent self-shadowing:
+-        $$ \mathbf{o}_{shadow} = \mathbf{o}_{primary} + \mathbf{n}_{primary} \cdot \max(10^{-3}, \text{MetersToVoxelUnits}(gShadowBiasMeters)) $$
+-        [S1, unofficial].
+-5.  **Determine Ray Direction:**
+-    *   If mode is `kShadowContact` or `kShadowHard`:
+-        $$ \mathbf{d}_{shadow} = \text{normalize}(gSunDirection) $$
+-    *   Otherwise (Soft or Hybrid):
+-        *   Generate a random pair using `RotatedHammersley2D` [S1, unofficial].
+-        *   Map to disk using Concentric Square Mapping:
+-            $$ \mathbf{disk} = \text{ConcentricSquareToDisk}(\text{randomPair}) \times \tan(gShadowSoftnessRadians) $$
+-        *   Construct an orthonormal basis from `gSunDirection` using `BuildOrthonormalBasis` to get `tangent` and `bitangent` vectors [S1, unofficial].
+-        *   Adjust sample index for hybrid mode: `diskIndex = sampleIndex - 1` if Hybrid, else `sampleIndex` [S1, unofficial].
+-        *   Compute direction:
+-            $$ \mathbf{d}_{shadow} = \text{normalize}(gSunDirection + \mathbf{tangent} \cdot \mathbf{disk}.x + \mathbf{bitangent} \cdot \mathbf{disk}.y) $$
+-        [S1, unofficial].
+-6.  **Set Ray Max Distance and ID:**
+-    *   If mode is `kShadowContact`:
+-        $$ \mathbf{r}.maxDistance = \text{MetersToVoxelUnits}(gContactShadowDistanceMeters) $$
+-    *   Otherwise:
+-        $$ \mathbf{r}.maxDistance = \text{MetersToVoxelUnits}(gShadowMaxDistanceMeters) $$
+-    *   Set `r.rayId = pixelIndex` [S1, unofficial].
+-7.  **Write Output:** Write the constructed shadow ray to `gShadowRays` at `globalIndex` [S1, unofficial].
++- `kMaximumShadowSamples`: Maximum number of shadow samples per primary ray hit, set to 16.
++- `gShadowMode`: Enum controlling shadow type (`kShadowOff`, `kShadowHard`, `kShadowContact`, `kShadowHybrid`).
++- `gShadowSoftnessRadians`: Controls the angular radius of the sun disk for soft shadows.
++- `gShadowBiasMeters`: Bias distance in metres to prevent self-shadowing artifacts, converted to voxel units.
++- `gContactShadowDistanceMeters`: Maximum distance for contact shadow rays.
++- `gShadowMaxDistanceMeters`: Maximum distance for non-contact shadow rays.
++- `samples`: User-defined sample count parameter.
++[G] `MetersToVoxelUnits(meters)` converts metric distance to voxel index units based on the voxel size. `ConcentricSquareToDisk` maps a unit square to a unit disk. `RotatedHammersley2D` generates low-discrepancy samples. `BuildOrthonormalBasis` creates a local coordinate frame from a normal vector.
++
++**Edge Cases and Pitfalls:**
++- If `primary.hit` is false, no shadow rays are generated for that pixel.
++- If `sampleIndex` exceeds `activeSamples`, the ray is zeroed.
++- Bias must be applied to prevent self-intersection artifacts; `1e-3` is a minimum floor.
++- Contact shadows have a separate, typically shorter, max distance than soft/hard shadows.
++- Hybrid mode uses one extra sample (`+1`) compared to soft mode, likely for the center sample.
++- Precision issues may arise if `gShadowSoftnessRadians` is large, causing `tan()` to explode; clamping may be necessary.
++- Boundary conditions: `globalIndex` must not exceed `totalCapacity`.
+ 
+ **Pseudocode:**
+ ```python
+-import math
+-
+-kShadowOff = 0
+-kShadowHard = 1
+-kShadowContact = 2
+-kShadowHybrid = 3
+-kShadowSoft = 4
+-kMaximumShadowSamples = 16
+-
+-def generate_shadow_rays(primary_results, g_shadow_mode, g_shadow_softness_radians,
+-                         g_shadow_bias_meters, g_contact_shadow_distance_meters,
+-                         g_shadow_max_distance_meters, samples_config, disk_samples,
+-                         total_capacity, meters_to_voxel, sun_direction):
+-    """
+-    Generates bounded directional shadow rays.
+-    """
+-    shadow_rays = []
+-    bias_voxels = max(1e-3, meters_to_voxel(g_shadow_bias_meters))
+-    contact_dist_voxels = meters_to_voxel(g_contact_shadow_distance_meters)
+-    max_dist_voxels = meters_to_voxel(g_shadow_max_distance_meters)
+-    tan_softness = math.tan(g_shadow_softness_radians)
+-
+-    sun = normalize(sun_direction)
+-    tangent = normalize(cross(sun, [0, 0, 1])) if abs(sun[2]) < 0.9999 else normalize(cross(sun, [1, 0, 0]))
+-    bitangent = cross(sun, tangent)
++def generate_shadow_rays(primary_hits, g_sun_direction, g_shadow_mode, g_shadow_softness_radians, g_shadow_bias_meters, g_contact_shadow_distance_meters, g_shadow_max_distance_meters, samples, k_maximum_shadow_samples=16):
++    primary_ray_count = len(primary_hits)
++    total_capacity = primary_ray_count * k_maximum_shadow_samples
++    shadow_rays = [None] * total_capacity
++    
++    # Calculate active samples based on mode
++    if g_shadow_mode == "kShadowOff":
++        active_samples = 0
++    elif g_shadow_mode in ["kShadowHard", "kShadowContact"]:
++        active_samples = 1
++    elif g_shadow_mode == "kShadowHybrid":
++        active_samples = min(max(samples, 1) + 1, k_maximum_shadow_samples)
++    elif g_shadow_mode == "kShadowSoft":
++        active_samples = min(max(samples, 1), k_maximum_shadow_samples)
++    else:
++        active_samples = 0 # Default fallback
+ 
+     for global_index in range(total_capacity):
+-        pixel_index = global_index // 16
+-        sample_index = global_index % 16
+-
++        pixel_index = global_index // k_maximum_shadow_samples
++        sample_index = global_index % k_maximum_shadow_samples
++        
+         if global_index >= total_capacity:
+-            return shadow_rays
+-
+-        if pixel_index >= len(primary_results):
+-            shadow_rays.append(create_zero_ray())
++            break
++            
++        # Fetch primary result
++        if pixel_index >= len(primary_hits):
++            shadow_rays[global_index] = create_zero_ray()
+             continue
+-
+-        primary = primary_results[pixel_index]
+-
+-        if primary['hit'] == 0 or sample_index >= get_active_samples(g_shadow_mode, samples_config):
+-            shadow_rays.append(create_zero_ray())
++            
++        primary_hit = primary_hits[pixel_index]
++        
++        if primary_hit.hit == 0 or sample_index >= active_samples:
++            shadow_rays[global_index] = create_zero_ray()
+             continue
+-
+-        origin = [primary['hitPosition'][i] + primary['normal'][i] * bias_voxels for i in range(3)]
+-
+-        if g_shadow_mode in [kShadowContact, kShadowHard]:
+-            direction = sun
++            
++        # Compute ray origin
++        trace_hit_position = primary_hit.position
++        normal = primary_hit.normal
++        bias_meters = max(1e-3, g_shadow_bias_meters)
++        bias_voxel = meters_to_voxel_units(bias_meters)
++        ray_origin = trace_hit_position + normal * bias_voxel
++        
++        # Determine ray direction
++        if g_shadow_mode in ["kShadowContact", "kShadowHard"]:
++            ray_direction = normalize(g_sun_direction)
+         else:
+-            disk_index = sample_index - 1 if g_shadow_mode == kShadowHybrid else sample_index
+-            random_pair = rotated_hammersley_2d(pixel_index, disk_index, disk_samples)
+-            disk = concentric_square_to_disk(random_pair)
+-            disk = [disk[0] * tan_softness, disk[1] * tan_softness]
+-            direction = normalize([sun[i] + tangent[i] * disk[0] + bitangent[i] * disk[1] for i in range(3)])
+-
+-        max_distance = contact_dist_voxels if g_shadow_mode == kShadowContact else max_dist_voxels
+-
+-        shadow_rays.append({
+-            'origin': origin,
+-            'direction': direction,
+-            'maxDistance': max_distance,
+-            'rayId': pixel_index
+-        })
+-
++            # Sun disk sampling
++            random_pair = rotated_hammersley_2D(pixel_index, sample_index)
++            disk = concentric_square_to_disk(random_pair) * tan(g_shadow_softness_radians)
++            
++            # Determine disk index for hybrid mode
++            if g_shadow_mode == "kShadowHybrid":
++                disk_index = sample_index - 1
++            else:
++                disk_index = sample_index
++                
++            # Sample sun disk (simplified, assuming disk is already sampled)
++            # In practice, disk.x and disk.y are used directly
++            tangent, bitangent = build_orthonormal_basis(g_sun_direction)
++            ray_direction = normalize(g_sun_direction + tangent * disk.x + bitangent * disk.y)
++            
++        # Set ray max distance
++        if g_shadow_mode == "kShadowContact":
++            ray_max_distance = meters_to_voxel_units(g_contact_shadow_distance_meters)
++        else:
++            ray_max_distance = meters_to_voxel_units(g_shadow_max_distance_meters)
++            
++        # Write ray
++        shadow_rays[global_index] = {
++            "origin": ray_origin,
++            "direction": ray_direction,
++            "max_distance": ray_max_distance,
++            "id": pixel_index
++        }
++        
+     return shadow_rays
+ 
+-def get_active_samples(mode, samples_config):
+-    if mode == kShadowOff: return 0
+-    if mode in [kShadowHard, kShadowContact]: return 1
+-    if mode == kShadowHybrid: return min(max(samples_config, 1) + 1, kMaximumShadowSamples)
+-    if mode == kShadowSoft: return min(max(samples_config, 1), kMaximumShadowSamples)
+-    return 0
+-
+ def create_zero_ray():
+-    return {'origin': [0.0, 0.0, 0.0], 'direction': [0.0, 0.0, 0.0], 'maxDistance': 0.0, 'rayId': -1}
+-
+-def rotated_hammersley_2d(pixel_idx, sample_idx, total_samples):
+-    """Deterministic hash-based sequence generator for random pairs [G]."""
+-    h = pixel_idx * 73856093 ^ sample_idx * 19349663
+-    return [(h & 0xFFFF) / 65535.0, ((h >> 16) & 0xFFFF) / 65535.0]
+-
+-def concentric_square_to_disk(uv):
+-    """Standard concentric square to disk mapping [G]."""
+-    u = 2.0 * uv[0] - 1.0
+-    v = 2.0 * uv[1] - 1.0
+-    r_sq = u * u + v * v
+-    if r_sq >= 1.0:
+-        r = 1.0
+-        theta = math.pi / 4.0
+-        if abs(u) > abs(v):
+-            theta = 3.0 * math.pi / 4.0 if u < 0 else 0.0
+-        else:
+-            theta = 5.0 * math.pi / 4.0 if v < 0 else 7.0 * math.pi / 4.0
+-        return [r * math.cos(theta), r * math.sin(theta)]
++    return {
++        "origin": [0, 0, 0],
++        "direction": [0, 0, 0],
++        "max_distance": 0,
++        "id": 0
++    }
++
++def meters_to_voxel_units(meters):
++    # Implementation depends on voxel size, assumed to be 1 unit per meter for simplicity or defined elsewhere
++    # [G] Assuming voxel size is 1.0 for this example
++    return meters
++
++def normalize(v):
++    length = sqrt(v[0]**2 + v[1]**2 + v[2]**2)
++    if length == 0:
++        return [0, 0, 0]
++    return [v[0]/length, v[1]/length, v[2]/length]
++
++def build_orthonormal_basis(normal):
++    # [G] Standard method to build tangent/bitangent from normal
++    # Choose a vector not parallel to normal
++    if abs(normal[0]) > 0.9:
++        up = [1, 0, 0]
+     else:
+-        r = math.sqrt(r_sq)
+-        theta = math.atan2(v, u)
+-        return [r * math.cos(theta), r * math.sin(theta)]
+-
+-def normalize(v):
+-    length = math.sqrt(v[0]**2 + v[1]**2 + v[2]**2)
+-    return [v[0]/length, v[1]/length, v[2]/length]
++        up = [0, 1, 0]
++    tangent = normalize(cross(normal, up))
++    bitangent = cross(tangent, normal)
++    return tangent, bitangent
+ 
+ def cross(a, b):
+-    return [a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]]
++    return [
++        a[1]*b[2] - a[2]*b[1],
++        a[2]*b[0] - a[0]*b[2],
++        a[0]*b[1] - a[1]*b[0]
++    ]
++
++def rotated_hammersley_2D(pixel_index, sample_index):
++    # [G] Placeholder for low-discrepancy sequence generation
++    # Returns a pair (x, y) in [0, 1]
++    # Implementation details depend on specific PRNG
++    return [sample_index / 16.0, pixel_index / 1000.0] # Simplified
++
++def concentric_square_to_disk(random_pair):
++    # [G] Standard concentric map
++    u = 2 * random_pair[0] - 1
++    v = 2 * random_pair[1] - 1
++    if u == 0 and v == 0:
++        return [0, 0]
++    r = sqrt(max(u**2, v**2))
++    theta = 2 * pi * random_pair[0] # Simplified angle calculation
++    # Correct concentric map:
++    if abs(u) > abs(v):
++        r = u
++        theta = (pi/4) * (v/u)
++    else:
++        r = v
++        theta = (pi/2) - (pi/4) * (u/v)
++    return [r * cos(theta), r * sin(theta)]
+ ```
+ 
+-**Edge Cases and Pitfalls:**
+-*   **Precision:** Converting metres to voxel units requires care to avoid underflow for small biases or overflow for large distances. Use `max(1e-3, ...)` for bias to ensure a minimum offset even if voxel units are large [S1, unofficial].
+-*   **Boundary:** The dispatch loop must strictly check `globalIndex >= totalCapacity` to prevent out-of-bounds access to `primary_results` [S1, unofficial].
+-*   **Degenerate Input:** If `primary.hit == 0`, no shadow rays are generated for that pixel, avoiding unnecessary computation [S1, unofficial].
+-
+ ## Subtopics
+ 
+ ### Camera-Following Sky Dome & Sun Shadow Frustum
+-A variant where a voxel-owned sky dome mirrors the Phase 8 biome gradient and sun disc, following the camera so streamed chunks never reach the dome edge [S2, unofficial]. A directional key light matching the biome sun also follows the camera, ensuring its shadow frustum tracks the player and casts voxel shadows gated by quality presets (mapSize/enabled) [S2, unofficial]. This replaces static placeholder lights and ensures consistent shadow quality relative to the viewer [S2, unofficial].
++A voxel-owned sky dome mirrors the Phase 8 biome gradient and sun disc (zenith/horizon/sun from BiomeProfile) and follows the camera so streamed chunks never reach the dome edge [S2, unofficial]. A directional key light matching the biome sun follows the camera so its shadow frustum tracks the player; it casts voxel shadows gated by quality preset (mapSize/enabled) [S2, unofficial]. This variant replaces the static placeholder light and ensures shadows remain consistent with the moving camera view [S2, unofficial].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** $O(N)$ where $N$ is the number of primary rays, with a constant factor of up to 16 shadow rays per primary ray [S1, unofficial]. The dispatch is parallelizable across pixels and samples [G].
+-*   **Memory Complexity:** $O(N \times 16)$ for the shadow ray buffer, where $N$ is the number of primary rays [S1, unofficial]. The buffer size is fixed per frame/pixel [G].
+-*   **Measured Performance:** Performance depends on the ratio of hit pixels to total pixels [G]. Soft/hybrid modes incur additional cost for random number generation and direction normalization [S1, unofficial].
+-*   **Strengths:** Efficient parallel dispatch, supports multiple shadow modes (hard, soft, contact, hybrid) in a single kernel, bounded memory usage [S1, unofficial].
+-*   **Limitations:** Fixed sample count per ray (max 16) may lead to noise in soft shadows if not enough samples are used [S1, unofficial]. Contact shadows have a fixed maximum distance [S1, unofficial].
+-*   **When to Use:** When real-time shadowing is required for voxel-based scenes with varying shadow types and performance constraints [G].
+-*   **When Not to Use:** When infinite precision or unbounded shadow distances are required, or when very high-quality soft shadows with many samples are needed [G].
++- **Time Complexity:** Linear with respect to the number of primary rays and the number of shadow samples per ray ($O(N \times S)$), where $N$ is the number of primary rays and $S$ is the active sample count.
++- **Memory Complexity:** $O(N \times 16)$ for the shadow ray buffer, where 16 is the maximum number of samples per ray.
++- **Measured Performance:** Not given in the sources.
++- **Scaling:** Scales linearly with resolution and sample count. The fixed capacity of 16 samples per ray limits memory usage but may reduce quality for very soft shadows if not enough samples are used.
++- **Strengths:** Explicit control over shadow ray generation, support for multiple shadow modes (hard, soft, contact, hybrid), and biasing to prevent artifacts.
++- **Limitations:** Fixed maximum sample count (16) may limit soft shadow quality. Requires primary ray hits to generate shadow rays.
++- **When to use:** When explicit control over shadow ray generation is needed, especially for voxel-based scenes with specific bias and contact distance requirements.
++- **When not to use:** When deferred shadow resolution is preferred, or when dynamic sample counts are required beyond the fixed limit.
+ 
+ ## Background
+-This method is described in the context of a destructible voxel engine, specifically in the source code and notes of the `destructible-voxel-engine` repository [S1, unofficial]. It represents a practical implementation for generating shadow rays in a voxel-based rendering pipeline, addressing the need for efficient, bounded shadow casting in dynamic environments [S1, unofficial]. The variant with the camera-following sky dome is associated with the `SolarSystem` project, specifically Phase 8 voxel surface exploration [S2, unofficial].
++Originated in the context of voxel-based game engines, specifically the destructible voxel engine [S1, unofficial] and the Solar System project [S2, unofficial]. The method is part of a broader system for local illumination and shadow casting in participating media, building on [Local illumination, shadows and ambient occlusion](34-local-illumination-shadows-and-ambient-occlusion.md). It is used in real-time rendering applications where voxel-based shadowing is required.
+ 
+ ## Sources

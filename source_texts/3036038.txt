@@ -1,0 +1,189 @@
+ThreeJS Port to Mojo with some enhancements. Contribute to SethKitchen/ThreeMojo development by creating an account on GitHub.
+
+Reject invalid camera frustums before projection and stereo updates by SethKitchen · Pull Request #357 · SethKitchen/ThreeMojo · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+SethKitchen
+commented
+Oct 1, 2026
+Copy link
+Copy Markdown
+Owner
+Camera constructors accepted NaN/infinite frustum settings, and a 450-degree vertical FOV silently rendered as approximately 90 degrees because tangent repeats. StereoCamera.update also replaced valid eyes with zoom=0 eyes before a later render rejected them.
+This change validates perspective, orthographic and cube camera inputs, rechecks mutable perspective/orthographic frustums at projection time, rejects unrepresentable tile aspect ratios without changing the camera, and validates both stereo projections before committing either eye. Negative orthographic near planes remain supported.
+Fixes #353. The separate low-level math projection checks are tracked by #349.
+Validation:
+10 new boundary regressions plus 79 existing perspective, orthographic, cube and array/stereo tests pass, built with Mojo 1.1.0 (8189361e) and --Werror under the five-second suite runner
+The original baseline executable reproduced all five reported failures
+Formatting, git diff --check and the changed Cameras wiki page lint pass
+After the execution workspace restarted, the restored six-file tree matched the tested tree byte-for-byte (2b32f102e396da83ac6871153e311675a03fd541), and a fresh build/rerun passed all 10 new tests
+Full aggregate checks and MC/DC coverage remain unverified; no GPU was executed. This changes camera-side validation, not CPU/GPU shading arithmetic
+Targets #304 only.
+Validate camera frustums before accepting invalid projections
+…
+1e151c2
+```
+Reject nonfinite inputs and tangent-wrapped fields of view, preserve both stereo eyes on invalid updates, and check derived tile aspects. Fixes #353.
+```
+SethKitchen
+commented
+Oct 1, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+@cursoragent please review these camera API validation fixes, especially finite/FOV boundaries, preservation of valid negative orthographic near planes, and transactional stereo/view-offset rejection. The description records the baseline failures, 89 passing CPU tests, and exact-tree recovery after a workspace restart.
+@claude review
+This PR targets nully/engine-hardening (#304). Review only; do not merge #304 or change main.
+cursor
+Bot
+commented
+Oct 1, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Here’s a focused code review on the three requested areas.
+Finite/FOV boundaries (perspective) look correct
+Perspective validation rejects non-finite aspect/planes/shift/film values, enforces 0 < fov < π, near > 0, and finite far > near; also revalidates at projection time:
+```
+if not _positive(self.aspect):
+    raise Error("The aspect ratio must be positive and finite")
+if not (_positive(self.fov.value) and self.fov.value < Float32(pi)):
+    raise Error("The field of view must be between zero and pi")
+if not _positive(self.near.value):
+    raise Error("The near plane must be in front of the camera")
+if not (isfinite(self.far.value) and self.far.value > self.near.value):
+    raise Error(
+        "The far plane must be finite and beyond the near plane"
+    )
+if not isfinite(self.view_shift.value):
+    raise Error("A view shift must be finite")
+if not _positive(self.zoom):
+    raise Error("A camera's zoom must be positive, got ", self.zoom)
+...
+if self._tiled():
+    self.view.value().validate()
+```
+```
+def projection_matrix(self) raises -> Matrix4:
+    ...
+    self.validate()
+    if Bool(self.projection_override):
+        return self.projection_override.value()
+    var near = self.near.value
+    var top = near * tan(self.fov.value / 2) / self.zoom
+    ...
+```
+The FOV wrapping issue (e.g., 450° silently acting ~90°) is addressed by the 0 < fov < π check and covered by tests. Minor style nit: elsewhere you use to(RADIAN) for clarity; consider using it here too for consistency (the code appears to rely on Angle storing SI radians internally).
+Preservation of valid negative orthographic near planes is maintained
+Orthographic validation allows near ≤ 0, only requiring finiteness, ordered edges, and far > near. Projection revalidates:
+```
+if not (
+    isfinite(self.left.value)
+    and isfinite(self.right.value)
+    and isfinite(self.top.value)
+    and isfinite(self.bottom.value)
+    and isfinite(self.near.value)
+    and isfinite(self.far.value)
+):
+    raise Error("An orthographic view volume must be finite")
+if self.right.value <= self.left.value:
+    raise Error("The view volume needs right beyond left")
+if self.top.value <= self.bottom.value:
+    raise Error("The view volume needs top above bottom")
+if self.far.value <= self.near.value:
+    raise Error("The far plane must be beyond the near plane")
+```
+This matches the intent documented at the top of the file (near can be zero/negative) and is explicitly tested by test_orthographic_near_can_stay_behind_the_camera.
+Transactional stereo/view-offset rejection is correctly implemented
+Stereo update constructs and validates both eyes before committing either, so a failure (e.g., zoom=0, aspect overflow, or skew overflow) leaves the previous pair intact. _eye builds an eye, applies zoom and skew, and forces a projection build to validate:
+```
+def update(mut self, camera: PerspectiveCamera, scene: Scene) raises:
+    self.validate()
+    var to_world = camera.view_matrix_in(scene)
+    to_world.invert()
+    ...
+    var skew = Length(half * camera.near.value / self.focus.value, METER)
+    var aspect = camera.aspect * self.aspect
+    var left = _eye(camera, aspect, skew, eye - across * half, forward, up)
+    var right = _eye(
+        camera, aspect, -skew, eye + across * half, forward, up
+    )
+    self.left = left^
+    self.right = right^
+```
+```
+def _eye(... ) raises -> PerspectiveCamera:
+    var eye = PerspectiveCamera(
+        camera.fov, aspect, camera.near, camera.far, view_shift=shift
+    )
+    eye.zoom = camera.zoom
+    eye.place(position, position + forward)
+    eye.up = up
+    eye.layers = camera.layers
+    _ = eye.projection_matrix()
+    return eye^
+```
+The invalid-zoom transactional behavior and aspect/skew overflow cases are covered by test_stereo_invalid_zoom_leaves_both_eyes_unchanged and test_stereo_rejects_overflow_and_collapsed_eye_frustums.
+View offset aspect rejection without mutation works
+Perspective set_view_offset precomputes the tile and aspect, rejects non-finite/non-positive aspect before mutating the camera, so prior view and aspect survive failed calls:
+```
+def set_view_offset(... ) raises:
+    var view = view_offset(full_width, full_height, x, y, width, height)
+    var aspect = full_width / full_height
+    if not _positive(aspect):
+        raise Error("A view offset must give a positive finite aspect")
+    self.aspect = aspect
+    self.view = view
+```
+Cube camera near/far checks are strict and re-applied at face time:
+```
+if size <= 0:
+    raise Error("A cube camera's faces need a positive size")
+if not (near.value > 0 and isfinite(near.value)):
+    raise Error("The near plane must be in front of the camera")
+if not (isfinite(far.value) and far.value > near.value):
+    raise Error("The far plane must be beyond the near plane")
+```
+Overall: the validations and their transactional application match the intent and are well covered by the new boundary tests. Optional polish: consider consistently using to(RADIAN) in FOV checks and the tan call for readability, assuming it has no measurable perf impact.
+Status: Reviewed the implementation and tests; no requested changes.
+SethKitchen
+commented
+Oct 1, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+Cursor's review has no requested changes. Retaining the existing SI-backed Angle.value style is intentional: angle values are already stored in canonical radians, so to(RADIAN) would be a spelling change rather than a correctness fix. The restored tree is byte-identical to the source that passed89 focused tests, and the10 new camera regressions passed again after recovery. No physical-GPU execution or aggregate integration pass is claimed.
+SethKitchen
+marked this pull request as ready for review
+October 1, 2026 15:26
+SethKitchen
+merged commit 8e3ddb8
+into
+nully/engine-hardening
+Oct 1, 2026
+SethKitchen
+deleted the
+fix/camera-frustum-boundaries
+branch
+October 1, 2026 15:26
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

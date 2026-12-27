@@ -1,0 +1,2576 @@
+# *deltaMic*: differentiable Microscopy image creator
+[![License:
+ CC BY-SA](https://img.shields.io/badge/License-CC%20BY--SA-lightgrey.svg)](https://creativecommons.org/licenses/by-sa/4.0/)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.16623962.svg)](https://doi.org/10.5281/zenodo.16623962)
+
+ 
+📄 Accepted at [ICCV 2025](https://iccv.thecvf.com) - To read the paper on [arXiv](https://arxiv.org/html/2303.10440v2)
+
+***deltaMic*** is a PyTorch-based Python library for physically grounded cell shape inference from 3D fluorescence microscopy images. It formulates segmentation as an inverse problem, optimizing a deformable triangle mesh so that its synthetic fluorescence rendering matches the observed image.
+
+<p align="center">
+<img src="deltamic.png" alt="drawing" style="background-color: transparent;" width="900"/>
+</p>
+
+It was developed by S. Ichbiah during his PhD in [Turlier Lab](https://www.turlierlab.com), based on an original idea of F. Delbary to generate synthetic fluorescence microscopy images from triangle meshes, and was further developed by A. Sinha during his PhD thesis. 
+For support, please open an issue.
+
+This library combines:
+
+- A **differentiable Fourier transform** formulation for triangulated surfaces (**meshFT**),
+- A simple physical model of 3D fluorescence microscopy using convolution with a point spread function (PSF),
+- A **narrow-band Fourier filtering scheme** that restricts computation to physically meaningful frequencies, dramatically reducing runtime without loss of accuracy,
+- **GPU-accelerated** C++/CUDA backends for efficient forward and backward passes,
+- A **fully differentiable** rendering pipeline built on PyTorch’s autograd engine.
+
+`deltaMic` supports both CPU and GPU execution, enabling scalable, end-to-end optimization of mesh geometry and optical parameters.
+
+# Table of Contents
+- [Installation](#installation)
+- [Usage](#usage)
+  - [Interactive Jupyter Notebooks](#interactive-jupyter-notebooks)
+  - [Command Line Examples](#command-line-examples)
+  - [Plug-in Example: Mesh to Image (Console)](#plug-in-example-mesh-to-image-console)
+  - [API and Documentation](#api-and-documentation)
+    - [Fourier\_transform](#fourier_transform)
+    - [PSF design](#psf-design)
+    - [Rendering](#rendering)
+- [📖 Citations](#-citations)
+- [License](#license)
+
+---
+
+## Installation
+
+After cloning the repository:
+
+```bash
+cd <path_to_folder>/deltamic
+pip install -r requirements.txt
+python setup.py install
+```
+
+---
+
+## Usage
+
+### Interactive Jupyter Notebooks
+
+- `./Examples/Gradient_Descent.ipynb`  
+  Demonstrates gradient descent to fit a spherical mesh to a 3D image (e.g., cow).  
+  Try other sample images in `./data/image/` (bunny, duck, fish, etc.).
+
+- `./Examples/Gradient_Descent_cpu.ipynb`  
+  CPU-compatible version of the above notebook.
+
+
+### Command Line Examples
+
+- Fit to mesh:  
+  ```bash
+  python run_GD_obj.py --gt_mesh_path "data/mesh/fish.obj" --result_folder "Results_fish/"
+  ```
+  Optimizes a spherical mesh to match a ground truth mesh in .obj format.
+
+- Fit to image:
+  ```bash
+  python run_GD_obj.py --init_mesh_path "data/mesh/bunny.obj" --gt_img_path "data/image/cow.tif" --result_folder "Results_bunny2cow/"
+  ```
+  Optimizes a spherical mesh to match a 3D .tif image.
+
+- Time-lapse shape evolution:
+  ```bash
+  python run_GD_rec.py --gt_path "data/image/Sample01_008.tif/" --mesh_path "data/mesh/Sample01_007.rec" --result_folder "Results_Sample01_007_to_008/"
+  ```
+  Evolves a mesh from time t to match image at t+1 (with 1000 steps)
+  
+- Batch execution:
+  ```bash
+  bash run_batch.sh
+  ```   
+  Runs multiple deltaMic experiments with user-defined arguments, useful for dataset-wide evaluation.
+
+
+### Plug-in Example: Mesh to Image (Console) 
+
+Loads a mesh and renders a microscopy image:
+```py
+from deltamic import normalize_tensor,render_image_from_ftmesh,Fourier3dMesh,compute_box_size,generate_gaussian_psf
+import trimesh
+import numpy as np
+import torch
+
+# Creation of initial configurations: 
+device = 'cuda:0'
+box_shape = np.array([200]*3)
+filename = "data/spot.obj"
+
+Mesh_gt = trimesh.load(filename)
+faces = np.array(Mesh_gt.faces)
+verts = np.array(Mesh_gt.vertices)
+box_size = torch.tensor(compute_box_size(verts, offset = 0.2))
+
+Verts = torch.tensor(verts, dtype = torch.float, device = device,requires_grad = True)
+Faces = torch.tensor(faces, dtype = torch.long, device = device)
+Faces_coeff = torch.ones(len(Faces),dtype = torch.float, device = device)
+
+print("Vertices shape: ",verts.shape,"Faces shape: ", faces.shape)
+print("Min/Max x/y/z position of vertices: ",verts.min(axis=0),verts.max(axis=0))
+print("box_size: ",box_size, "box_shape",box_shape)
+
+narrowband_thresh = torch.tensor(1e-5,dtype = torch.float, device = device)
+meshFT = Fourier3dMesh(box_size,box_shape,device=device, dtype = torch.float32)
+sigma_matrix = (1e-3*torch.eye(3,device=device))
+OTF = generate_gaussian_psf(sigma_matrix,meshFT.xi0,meshFT.xi1,meshFT.xi2).to(device)
+
+# Image creation:
+ftmesh = meshFT(Verts,Faces, Faces_coeff)
+image_ft=normalize_tensor(render_image_from_ftmesh(ftmesh, OTF, box_shape))
+
+# Backward pass
+loss = torch.sum(image_ft)
+loss.backward()
+print(Verts.grad)
+
+# Visualize image
+import napari
+v = napari.view_image(image_ft.detach().cpu().numpy())
+```
+
+
+### API and Documentation
+
+#### Fourier_transform
+First we need to build our torch.nn function:
+- `class Fourier3dMesh(self, box_size,box_shape,device = 'cpu', dtype = torch.float,OTF=None narrowband_thresh = 0.01)`: 
+    - `box_shape: [x_res,y_res,z_res]` Size of the Fourier transform box (in voxels)
+    - `box_size:[[x_min,xmax],[y_min,y_max],[z_min,z_max]]` Dimensions of the box (in the spatial dimensions of the mesh)
+    - `narrowband_thresh` threshold under which frequencies are not computed
+    - `OTF` Optical transfer function, i.e Fourier transform of the PSF. Used to do the narrow-band computation.
+    - `return meshFT`, a PyTorch autodiff function that compute the Fourier transform of a triangle mesh in the given box.
+    
+
+#### PSF design
+
+We provide differentiable implementations of different PSFs. Parameters such as PSF width, refraction indices, optical aberrations (i.e Zernike polynomial coefficients), can be learned during the optimization. See example notebooks for real use-cases. 
+- `Gaussian_psf(self, box_shape,box_size,sigma=1, device = 'cpu')`: Implements a differentiable gaussian PSF
+- `Gibson_Lanni_psf(self,box_shape, device = 'cpu', **kwargs)`: Implements a differentiable Gibson-Lanni PSF
+- `Hanser_psf(self,box_shape,xi0,xi1,xi2, device = 'cpu', **kwargs)`: Implements a differentiable single-objective PSF by computing the pupil function
+Differentiable parameters of PSFs models can be conveniently obtained with the method `model.parameters()`
+
+
+#### Rendering
+Our rendering function takes the Fourier transform of the mesh `ftmesh` and the optical transfer function `OTF` and returns an image of size `box_shape`.
+
+- `render_image_from_ftmesh(ftmesh,OTF,box_shape)`:
+    - `return image`, a 3D image of size `box_shape`
+
+---
+
+## 📖 Citations
+
+If you use this library in your research, please cite:
+
+```bibtex
+@inproceedings{ichbiah2025inverse,
+  title={Inverse 3D microscopy rendering for cell shape inference with active mesh},
+  author={Ichbiah, Pierre and Sinha, Anshuman and Delbary, Fabrice, and Turlier Herv{\'e}},
+  booktitle={Proceedings of the IEEE/CVF International Conference on Computer Vision (ICCV)},
+  year={2025}
+}
+```
+
+## License  
+
+This work is licensed under a  [Creative Commons Attribution-ShareAlike 4.0 International License](https://creativecommons.org/licenses/by-sa/4.0/).  
+
+[![CC BY-SA 4.0](https://licensebuttons.net/l/by-sa/4.0/88x31.png)](https://creativecommons.org/licenses/by-sa/4.0/)  
+
+![License: CC BY-SA 4.0](https://img.shields.io/badge/License-CC%20BY--SA%204.0-lightgrey.svg)
+
+### setup.py
+```
+from torch.utils.cpp_extension import BuildExtension, CppExtension, CUDAExtension
+from setuptools import setup, find_packages
+from pathlib import Path
+
+this_directory = Path(__file__).parent
+readme = (this_directory / "README.md").read_text()
+
+common_kwargs = {
+    'name': 'deltamic',
+    'version': '0.1.0',
+    'description': 'Differentiable rendering through a 3d fluorescence microscope',
+    'url': 'https://github.com/sacha-ichbiah/deltamic',
+    'author': 'Sacha Ichbiah',
+    'author_email': 'sacha.ichbiah@polytechnique.org',
+    'license': 'BSD',
+    'include_package_data': True,
+    'packages': find_packages(),
+    'install_requires': ['numpy>=1.21.6',
+                         'torch>=1.13.1',
+                         'largesteps>=0.2.1',
+                         'robust_laplacian>=0.2.2',
+                         'scipy>=1.5.4',
+                         'trimesh>=3.10.2'],
+    'long_description': readme,
+    'long_description_content_type': "text/markdown",
+    'classifiers': [
+        "Development Status :: 3 - Alpha",
+        "Intended Audience :: Developers",
+        "License :: OSI Approved :: BSD License",
+        "Operating System :: OS Independent",
+        "Programming Language :: Python",
+        "Programming Language :: Python :: 3",
+        "Programming Language :: Python :: 3.8",
+        "Programming Language :: Python :: 3.9",
+        "Programming Language :: Python :: 3.10",
+    ],
+}
+
+if not torch.cuda.is_available():
+    setup(**common_kwargs)
+else:
+    setup(
+        ext_modules=[
+            CUDAExtension(
+                'deltamic.fourier3d_cpp',
+                sources=['deltamic/cpp/fourier3d_cuda.cpp', 'deltamic/cpp/fourier3d_cuda_kernel.cu'],
+                extra_compile_args={'cxx': ['-g'], 'nvcc': ['-O2']}),
+        ],
+        cmdclass={'build_ext': BuildExtension},
+        **common_kwargs
+    )
+```
+
+### deltamic/__init__.py
+```
+from .psf import * 
+from .render import *
+```
+
+### deltamic/cuda_class.py
+```
+import math
+from torch import nn
+from torch.autograd import Function
+import torch
+
+from .fourier3d_cpp import forward_fourier3d_cpp,backward_fourier3d_cpp
+
+torch.manual_seed(42)
+
+class MeshFTCUDA(Function):
+    '''
+    CUDA based Function for Fourier Transform of triangular Mesh - DeltaMic
+    '''
+    @staticmethod
+    def forward(ctx, Verts, Faces, Faces_coeff, xi0,xi1,xi2, Filter, narrowband_thresh):
+        # forward pass function
+        assert Verts.dtype in (torch.float, torch.double) , \
+            "Mesh FT not implemented for " + str(Verts.dtype)
+
+        Gridxi0, Gridxi1, Gridxi2 = torch.meshgrid(xi0,xi1,xi2,indexing = 'ij')
+        bool_filter = (Filter>narrowband_thresh).contiguous()
+        xi_list = torch.vstack((Gridxi0[bool_filter],Gridxi1[bool_filter],\
+            Gridxi2[bool_filter])).transpose(0,1).contiguous()
+
+        ftmesh_list = forward_fourier3d_cpp(Verts, Faces, Faces_coeff, xi_list).contiguous()
+        ctx.save_for_backward(Verts, Faces,Faces_coeff, xi_list,ftmesh_list, bool_filter)
+        ftmesh = torch.complex(torch.zeros_like(Filter),torch.zeros_like(Filter))
+        ftmesh[bool_filter]=ftmesh_list
+
+        return ftmesh
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        # backward pass function
+        Verts, Faces,Faces_coeff, xi_list,ftmesh_list, bool_filter=ctx.saved_tensors
+        grad_output_list = grad_output[bool_filter].contiguous()
+        gradVerts = backward_fourier3d_cpp(Verts, Faces, Faces_coeff, grad_output_list, \
+            ftmesh_list, xi_list)
+
+        return gradVerts, None, None, None, None, None, None, None
+```
+
+### deltamic/mask_creation.py
+```
+import numpy as np 
+import trimesh
+from trimesh import remesh
+from scipy.spatial import KDTree
+from trimesh.geometry import faces_to_edges
+import trimesh.grouping as grouping
+from scipy.spatial import KDTree
+
+def subdivide_mesh(Verts, Faces, max_edge):
+
+    mesh = trimesh.Trimesh(vertices=Verts,
+                           faces=Faces)
+
+
+    longest_edge = np.linalg.norm(mesh.vertices[mesh.edges[:, 0]] -
+                                  mesh.vertices[mesh.edges[:, 1]],
+                                  axis=1).max()
+    max_iter = max(int(np.ceil(np.log2(longest_edge / max_edge))), 0)*2+1
+    # get the same mesh sudivided so every edge is shorter
+    # than a factor of our pitch
+    Verts,Faces = remesh.subdivide_to_size(mesh.vertices, mesh.faces,\
+        max_edge=max_edge, max_iter=max_iter)
+    return (Verts,Faces)
+
+
+def compute_max_size_edges(Verts,Faces):
+    V = Faces[:,[0,1,2]]
+    P = Verts[V]
+    E1 = P[:,1]-P[:,0]
+    E2 = P[:,2]-P[:,1]
+    E3 = P[:,2]-P[:,1]
+    Edges = np.hstack((E1,E2,E3))
+    Edges_norm = np.linalg.norm(Edges,axis=1)
+    return np.amax(Edges_norm)
+
+
+def subdivide_triangle_mesh_with_materials(verts, faces, threshold,fast = True):
+
+    longest_edge = compute_max_size_edges(verts,faces)
+    if fast :
+        max_iter = max(int(np.ceil(np.log2(longest_edge / threshold)))-2, 0) 
+    else :
+        max_iter = max(int(np.ceil(np.log2(longest_edge / threshold))), 0) 
+    print("Number of remeshing iterations:", max_iter)
+    # get the same mesh sudivided so every edge is shorter
+    # than a factor of our pitch
+    new_verts,new_faces = verts.copy(),faces.copy()
+    for i in range(max_iter):
+        new_verts,new_faces = subdivide_with_materials(new_verts,new_faces)
+        if i==2:
+            break
+    return (new_verts,new_faces)
+
+
+def reorder_faces(Faces):
+    for i,face in enumerate(Faces) :
+        if face[3]<face[4]:
+            Faces[i]=Faces[i][[0,2,1,4,3]]
+    return Faces
+
+
+def Sample_verts_keeping_faces_normals(Faces,Verts):
+
+    V = Faces[:,[0,1,2]].astype(int)
+    P = Verts[V]
+    Centroids = np.mean(P, axis = 1)
+    Sampled_verts = np.hstack((Centroids,Faces[:,[3,4,5,6,7]]))
+    return Sampled_verts
+
+
+def subdivide_with_materials(vertices,
+              Faces,
+              face_index=None,
+              vertex_attributes=None,
+              return_index=False):
+    """
+    Subdivide a mesh into smaller triangles.
+    Note that if `face_index` is passed, only those
+    faces will be subdivided and their neighbors won't
+    be modified making the mesh no longer "watertight."
+    Parameters
+    ------------
+    vertices : (n, 3) float
+      Vertices in space
+    faces : (m, 4) int
+      Indexes of vertices which make up triangular faces
+    face_index : faces to subdivide.
+      if None: all faces of mesh will be subdivided
+      if (n,) int array of indices: only specified faces
+    vertex_attributes : dict
+      Contains (n, d) attribute data
+    return_index : bool
+      If True, return index of original face for new faces
+    Returns
+    ----------
+    new_vertices : (q, 3) float
+      Vertices in space
+    new_faces : (p, 5) int
+      Remeshed faces
+    index_dict : dict
+      Only returned if `return_index`, {index of
+      original face : index of new faces}.
+    """
+    faces = Faces[:,:3]
+    if face_index is None:
+        face_mask = np.ones(len(faces), dtype=bool)
+    else:
+        face_mask = np.zeros(len(faces), dtype=bool)
+        face_mask[face_index] = True
+
+    faces_subset = faces[face_mask]
+
+    # find the unique edges of our faces subset
+    edges = np.sort(faces_to_edges(faces_subset), axis=1)
+    unique, inverse = grouping.unique_rows(edges)
+    # then only produce one midpoint per unique edge
+    mid = vertices[edges[unique]].mean(axis=1)
+    mid_idx = inverse.reshape((-1, 3)) + len(vertices)
+
+    # the new faces_subset with correct winding
+    f = np.column_stack([faces_subset[:, 0],
+                         mid_idx[:, 0],
+                         mid_idx[:, 2],
+                         mid_idx[:, 0],
+                         faces_subset[:, 1],
+                         mid_idx[:, 1],
+                         mid_idx[:, 2],
+                         mid_idx[:, 1],
+                         faces_subset[:, 2],
+                         mid_idx[:, 0],
+                         mid_idx[:, 1],
+                         mid_idx[:, 2]]).reshape((-1, 3))
+
+    # add the 3 new faces_subset per old face all on the end
+    # by putting all the new faces after all the old faces
+    # it makes it easier to understand the indexes
+    new_faces = np.vstack((faces[~face_mask], f))
+    # stack the new midpoint vertices on the end
+    new_vertices = np.vstack((vertices, mid))
+
+    if vertex_attributes is not None:
+        new_attributes = {}
+        for key, values in vertex_attributes.items():
+            attr_tris = values[faces_subset]
+            attr_mid = np.vstack([
+                attr_tris[:, g, :].mean(axis=1)
+                for g in [[0, 1],
+                          [1, 2],
+                          [2, 0]]])
+            attr_mid = attr_mid[unique]
+            new_attributes[key] = np.vstack((
+                values, attr_mid))
+        return new_vertices, new_faces, new_attributes
+
+    if return_index:
+        # turn the mask back into integer indexes
+        nonzero = np.nonzero(face_mask)[0]
+        # new faces start past the original faces
+        # but we've removed all the faces in face_mask
+        start = len(faces) - len(nonzero)
+        # indexes are just offset from start
+        stack = np.arange(
+            start, start + len(f) * 4).reshape((-1, 4))
+        # reformat into a slightly silly dict for some reason
+        index_dict = {k: v for k, v in zip(nonzero, stack)}
+
+        return new_vertices, new_faces, index_dict
+
+    new_faces_materials = np.array([Faces[:,3:].transpose()]*4).transpose(2,0,1).reshape(-1,2)
+
+    new_faces_mm = np.vstack((new_faces.transpose(),new_faces_materials.transpose())).transpose()
+    return new_vertices, new_faces_mm
+
+
+def create_voxel_centroids(nx,ny,nz):
+    XV = np.linspace(0.5,nx-0.5,nx-1)
+    YV = np.linspace(0.5,ny-0.5,ny-1)
+    ZV = np.linspace(0.5,nz-0.5,nz-1)
+    xvv, yvv, zvv = np.meshgrid(XV,YV,ZV)
+    xvv = np.transpose(xvv,(1,0,2)).flatten()
+    yvv = np.transpose(yvv,(1,0,2)).flatten()
+    zvv = zvv.flatten()
+    points = np.vstack(([xvv,yvv,zvv])).transpose()
+    return points
+
+
+def compute_box_size(verts,offset=0.1):
+    #Compute automatically the box according to the position of the vertices.
+    #An offset of 0.1 means 10% of excess size.
+    box_size = np.zeros((3,2))
+    extent = verts.max(axis=0)-verts.min(axis=0)
+    box_size[:,1] = verts.max(axis=0)+extent*offset/2
+    box_size[:,0] = verts.min(axis=0)-extent*offset/2
+    return box_size
+
+
+def create_coords(box_shape, box_size):
+    nx,ny,nz = box_shape
+    XV = np.linspace(box_size[0,0],box_size[0,1],nx)
+    YV = np.linspace(box_size[1,0],box_size[1,1],ny)
+    ZV = np.linspace(box_size[2,0],box_size[2,1],nz)
+    xvv, yvv, zvv = np.meshgrid(XV,YV,ZV)
+    xvv = np.transpose(xvv,(1,0,2)).flatten()
+    yvv = np.transpose(yvv,(1,0,2)).flatten()
+    zvv = zvv.flatten()
+    points = np.vstack(([xvv,yvv,zvv])).transpose()
+    return points
+
+
+def create_semantic_segmentation_mask(verts,faces,box_shape, box_size):
+    voxel_size = (box_size[:,1]-box_size[:,0])/box_shape
+    dmax = np.amin(voxel_size)
+    Verts, Faces = verts.copy(),faces.copy()[:,:3]
+    Verts, Faces = subdivide_mesh(Verts,Faces,max_edge = dmax)
+
+    nx, ny, nz = box_shape
+    Points = create_coords(box_shape, box_size)
+    Tree = KDTree(Points)
+    Distances = Tree.query(Verts)
+    dist, idx = Distances
+    membrane = np.zeros(nx*ny*nz)
+    membrane[idx] = 1
+    membrane.reshape(nx, ny, nz)
+    return membrane
+
+
+def create_instance_segmentation_mask(verts,faces,box_shape,box_size):
+    Faces = faces.copy()
+    Verts = verts.copy()
+    assert Faces.shape[1]==5
+
+    Faces = reorder_faces(Faces)
+
+    voxel_size = (box_size[:,1]-box_size[:,0])/box_shape
+    dmax = np.amin(voxel_size)/1
+
+    Verts, Faces = subdivide_triangle_mesh_with_materials(Verts,Faces,dmax)
+
+    topology = Faces[:,:3]
+
+    coordinates = create_coords(box_shape, box_size)
+
+    P = Verts[topology]
+    T1 = P[:,1]-P[:,0]
+    T2 = P[:,2]-P[:,1]
+    Normal = np.cross(T1,T2,axis=1)
+    Norms = np.linalg.norm(Normal,axis=1)
+    Normal[:,0] /= Norms
+    Normal[:,1] /= Norms
+    Normal[:,2] /= Norms
+    Faces_with_normal = np.hstack((Faces,Normal))
+    Sampled_Verts = Sample_verts_keeping_faces_normals(Faces_with_normal, Verts)
+    Sample_Tree = KDTree(Sampled_Verts[:,[0,1,2]])
+    _,indices =  Sample_Tree.query(coordinates)
+    Coords_ind = Sampled_Verts[:,[0,1,2]][indices]
+    Verts_query_normals = (Sampled_Verts[:,[5,6,7]][indices])
+    Vectors = Coords_ind-coordinates
+    Dot_product_normals = np.sum(np.multiply(Vectors,Verts_query_normals),axis=1)
+    Dot_sign = np.sign(Dot_product_normals)
+    Normals_num = ((-Dot_sign+1)/2).astype(int)
+    Line = np.arange(Verts_query_normals.shape[0])
+    Indexes = np.stack((Line,Normals_num)).transpose()
+    Faces_index = Sampled_Verts[indices][:,[3,4]][Indexes[:,0],Indexes[:,1]]
+    IM_Mask = Faces_index.reshape(*box_shape)
+    IM_Mask += 1
+    return IM_Mask
+```
+
+### deltamic/mesh_utilities.py
+```
+'''
+Utility to generate meshes (with cubify and other), and to write/read them.
+'''
+import scipy.spatial
+import trimesh
+import numpy as np
+
+def combine_all_verts_faces_mm(All_verts, All_faces):
+    sum_val = 0
+    for i in range(1,len(All_faces)):
+        sum_val+=len(All_verts[i-1])
+        All_faces[i][:,:3]+=sum_val
+    V = np.vstack(All_verts)
+    F = np.vstack(All_faces).astype(np.int32)
+    return (V,F)
+
+
+def combine_all_verts_faces(All_verts, All_faces):
+    sum_val = 0
+    for i in range(1,len(All_faces)):
+        sum_val += len(All_verts[i-1])
+        All_faces[i] += sum_val
+    V = np.vstack(All_verts)
+    F = np.vstack(All_faces)
+    return (V,F)
+
+
+def create_initial_mesh_from_points_mm(points,n_subdivisions = 3, threshold_dist = 0.9):
+    distance_matrix = scipy.spatial.distance.cdist(points, points)
+    distances = distance_matrix[distance_matrix!=0]
+    min_dist = np.amin(distances)*threshold_dist
+    All_verts = []
+    All_faces = []
+    print("Minimal distance:",min_dist)
+    for i, _ in enumerate(points):
+        mesh = trimesh.primitives.Sphere(center = points[i], radius = min_dist/2, \
+            subdivisions = n_subdivisions)
+        Verts,Faces = np.array(mesh.vertices), np.array(mesh.faces)
+        Faces_label_1 = np.zeros(len(Faces))
+        Faces_label_2 = np.ones(len(Faces))*(i+1)
+        Faces_mm = np.vstack((Faces.transpose(),Faces_label_1.reshape(1,-1),\
+            Faces_label_2.reshape(1,-1))).transpose()
+
+        All_verts.append(Verts.copy())
+        All_faces.append(Faces_mm.copy())
+
+    V,F = combine_all_verts_faces_mm(All_verts,All_faces)
+    return (V,F)
+```
+
+### deltamic/optimize.py
+```
+import torch
+from largesteps.geometry import compute_matrix
+import robust_laplacian
+import numpy as np
+
+def cot_laplacian(
+    verts: torch.Tensor, faces: torch.Tensor, eps: float = 1e-12):
+    """
+    Returns the Laplacian matrix with cotangent weights and the inverse of the
+    face areas.
+
+    Args:
+        verts: tensor of shape (V, 3) containing the vertices of the graph
+        faces: tensor of shape (F, 3) containing the vertex indices of each face
+    Returns:
+        2-element tuple containing
+        - **L**: Sparse FloatTensor of shape (V,V) for the Laplacian matrix.
+           Here, L[i, j] = cot a_ij + cot b_ij iff (i, j) is an edge in meshes.
+           See the description above for more clarity.
+        - **inv_areas**: FloatTensor of shape (V,) containing the inverse of sum of
+           face areas containing each vertex
+    """
+    V, F = verts.shape[0], faces.shape[0]
+
+    face_verts = verts[faces]
+    v0, v1, v2 = face_verts[:, 0], face_verts[:, 1], face_verts[:, 2]
+
+    # Side lengths of each triangle, of shape (sum(F_n),)
+    # A is the side opposite v1, B is opposite v2, and C is opposite v3
+    A = (v1 - v2).norm(dim=1)
+    B = (v0 - v2).norm(dim=1)
+    C = (v0 - v1).norm(dim=1)
+
+    # Area of each triangle (with Heron's formula); shape is (sum(F_n),)
+    s = 0.5 * (A + B + C)
+    # note that the area can be negative (close to 0) causing nans after sqrt()
+    # we clip it to a small positive value
+    # pyre-fixme[16]: `float` has no attribute `clamp_`.
+    area = (s * (s - A) * (s - B) * (s - C)).clamp_(min=eps).sqrt()
+
+    # Compute cotangents of angles, of shape (sum(F_n), 3)
+    A2, B2, C2 = A * A, B * B, C * C
+    cota = (B2 + C2 - A2) / area
+    cotb = (A2 + C2 - B2) / area
+    cotc = (A2 + B2 - C2) / area
+    cot = torch.stack([cota, cotb, cotc], dim=1)
+    cot /= 4.0
+
+    # Construct a sparse matrix by basically doing:
+    # L[v1, v2] = cota
+    # L[v2, v0] = cotb
+    # L[v0, v1] = cotc
+    ii = faces[:, [1, 2, 0]]
+    jj = faces[:, [2, 0, 1]]
+    idx = torch.stack([ii, jj], dim=0).view(2, F * 3)
+    # pyre-fixme[16]: Module `sparse` has no attribute `FloatTensor`.
+    L = torch.sparse.FloatTensor(idx, cot.view(-1), (V, V))
+
+    # Make it symmetric; this means we are also setting
+    # L[v2, v1] = cota
+    # L[v0, v2] = cotb
+    # L[v1, v0] = cotc
+    L += L.t()
+
+    # For each vertex, compute the sum of areas for triangles containing it.
+    idx = faces.view(-1)
+    inv_areas = torch.zeros(V, dtype=torch.float32, device=verts.device)
+    val = torch.stack([area] * 3, dim=1).view(-1)
+    inv_areas.scatter_add_(0, idx, val)
+    idx = inv_areas > 0
+    # pyre-fixme[58]: `/` is not supported for operand types `float` and `Tensor`.
+    inv_areas[idx] = 1.0 / inv_areas[idx]
+    inv_areas = inv_areas.view(-1, 1)
+
+    return L, inv_areas
+
+def mesh_laplacian_smoothing(verts,faces):
+    r"""
+    Computes the laplacian smoothing objective for a batch of meshes.
+    This function supports three variants of Laplacian smoothing,
+    namely with uniform weights("uniform"), with cotangent weights ("cot"),
+    and cotangent curvature ("cotcurv").For more details read [1, 2].
+
+    Args:
+        meshes: Meshes object with a batch of meshes.
+        method: str specifying the method for the laplacian.
+    Returns:
+        loss: Average laplacian smoothing loss across the batch.
+        Returns 0 if meshes contains no meshes or all empty meshes.
+
+    Consider a mesh M = (V, F), with verts of shape Nx3 and faces of shape Mx3.
+    The Laplacian matrix L is a NxN tensor such that LV gives a tensor of vectors:
+    for a uniform Laplacian, LuV[i] points to the centroid of its neighboring
+    vertices, a cotangent Laplacian LcV[i] is known to be an approximation of
+    the surface normal, while the curvature variant LckV[i] scales the normals
+    by the discrete mean curvature. For vertex i, assume S[i] is the set of
+    neighboring vertices to i, a_ij and b_ij are the "outside" angles in the
+    two triangles connecting vertex v_i and its neighboring vertex v_j
+    for j in S[i], as seen in the diagram below.
+
+    .. code-block:: python
+
+               a_ij
+                /\
+               /  \
+              /    \
+             /      \
+        v_i /________\ v_j
+            \        /
+             \      /
+              \    /
+               \  /
+                \/
+               b_ij
+
+        The definition of the Laplacian is LV[i] = sum_j w_ij (v_j - v_i)
+        For the uniform variant,    w_ij = 1 / |S[i]|
+        For the cotangent variant,
+            w_ij = (cot a_ij + cot b_ij) / (sum_k cot a_ik + cot b_ik)
+        For the cotangent curvature, w_ij = (cot a_ij + cot b_ij) / (4 A[i])
+        where A[i] is the sum of the areas of all triangles containing vertex v_i.
+
+    There is a nice trigonometry identity to compute cotangents. Consider a triangle
+    with side lengths A, B, C and angles a, b, c.
+
+    .. code-block:: python
+
+               c
+              /|\
+             / | \
+            /  |  \
+         B /  H|   \ A
+          /    |    \
+         /     |     \
+        /a_____|_____b\
+               C
+
+        Then cot a = (B^2 + C^2 - A^2) / 4 * area
+        We know that area = CH/2, and by the law of cosines we have
+
+        A^2 = B^2 + C^2 - 2BC cos a => B^2 + C^2 - A^2 = 2BC cos a
+
+        Putting these together, we get:
+
+        B^2 + C^2 - A^2     2BC cos a
+        _______________  =  _________ = (B/H) cos a = cos a / sin a = cot a
+           4 * area            2CH
+
+
+    [1] Desbrun et al, "Implicit fairing of irregular meshes using diffusion
+    and curvature flow", SIGGRAPH 1999.
+
+    [2] Nealan et al, "Laplacian Mesh Optimization", Graphite 2006.
+    """
+
+    # We don't want to backprop through the computation of the Laplacian;
+    # just treat it as a magic constant matrix that is used to transform
+    # verts into normals
+    with torch.no_grad():
+        L, _ = robust_laplacian_torch(verts, faces)
+        norm_w = torch.sparse.sum(L, dim=1).to_dense().view(-1, 1)
+        idx = norm_w > 0
+        norm_w[idx] = 1.0 / norm_w[idx]
+        loss = L.mm(verts) * norm_w - verts
+    loss = loss.norm(dim=1)
+
+    return loss.mean()
+
+
+def robust_laplacian_torch(verts,faces):
+    with torch.no_grad():
+        L, M = robust_laplacian.mesh_laplacian(verts.detach().cpu().numpy(), faces.cpu().numpy())
+        coo=L.tocoo()
+        values = coo.data
+        indices = np.vstack((coo.row, coo.col))
+        i = torch.LongTensor(indices).to(verts.device)
+        v = torch.FloatTensor(values).to(verts.device)
+        shape = coo.shape
+
+        coom=M.tocoo()
+        valuesm = coom.data
+        indicesm = np.vstack((coom.row, coom.col))
+        i = torch.LongTensor(indicesm).to(verts.device)
+        v = torch.FloatTensor(valuesm).to(verts.device)
+        shapem = coom.shape
+
+        L = torch.sparse.FloatTensor(i, v, torch.Size(shape))
+        M = torch.sparse.FloatTensor(i, v, torch.Size(shape))
+    return (L,M)
+
+
+def compute_area_loss(Verts,Faces):
+    Pos = Verts[Faces]
+    Sides = Pos-Pos[:,[2,0,1]]
+
+    Lengths_sides =torch.norm(Sides,dim=2)
+    Half_perimeters = torch.sum(Lengths_sides,axis=1)/2
+    Diffs = torch.zeros_like(Lengths_sides)
+    Diffs[:,0] = Half_perimeters - Lengths_sides[:,0]
+    Diffs[:,1] = Half_perimeters - Lengths_sides[:,1]
+    Diffs[:,2] = Half_perimeters - Lengths_sides[:,2]
+    Areas = (Half_perimeters*Diffs[:,0]*Diffs[:,1]*Diffs[:,2])**(0.5)
+    return torch.sum(Areas)
+
+
+# 3D version of gradient preconditionning for triangle meshes, adapted from https://github.com/rgl-epfl/large-steps-pytorch
+def compute_precondition_matrix(Verts, Faces, lambda_):
+    #We use p = 2
+    M = compute_matrix(Verts, Faces, lambda_)
+    inv_m = torch.inverse(M.to_dense())
+    precondition_matrix = inv_m @ inv_m
+    return precondition_matrix
+
+
+class VectorAdam(torch.optim.Optimizer):
+    #from https://github.com/iszihan/VectorAdam
+    def __init__(self, params, lr=0.1, betas=(0.9, 0.999), eps=1e-8, axis=-1):
+        defaults = dict(lr=lr, betas=betas, eps=eps, axis=axis)
+        super(VectorAdam, self).__init__(params, defaults)
+
+    def __setstate__(self, state):
+        super(VectorAdam, self).__setstate__(state)
+
+    @torch.no_grad()
+    def step(self):
+        for group in self.param_groups:
+            lr = group['lr']
+            b1, b2 = group['betas']
+            eps = group['eps']
+            axis = group['axis']
+            for p in group["params"]:
+                state = self.state[p]
+                # Lazy initialization
+                if len(state) == 0:
+                    state["step"] = 0
+                    state["g1"] = torch.zeros_like(p.data)
+                    state["g2"] = torch.zeros_like(p.data)
+
+                g1 = state["g1"]
+                g2 = state["g2"]
+                state["step"] += 1
+                grad = p.grad.data
+
+                g1.mul_(b1).add_(grad, alpha=1-b1)
+                if axis is not None:
+                    dim = grad.shape[axis]
+                    grad_norm = torch.norm(grad, dim=axis).unsqueeze(\
+                        axis).repeat_interleave(dim, dim=axis)
+                    grad_sq = grad_norm * grad_norm
+                    g2.mul_(b2).add_(grad_sq, alpha=1-b2)
+                else:
+                    g2.mul_(b2).add_(grad.square(), alpha=1-b2)
+
+                m1 = g1 / (1-(b1**state["step"]))
+                m2 = g2 / (1-(b2**state["step"]))
+                gr = m1 / (eps + m2.sqrt())
+                p.data.sub_(gr, alpha=lr)
+
+
+def Green_area(Verts, Edges):
+    p0 = Verts[Edges[:,0]]
+    p1 = Verts[Edges[:,1]]
+    dx = p1[:,0]-p0[:,0]
+    dy = p1[:,1]-p0[:,1]
+    a= torch.sum(p0[:,1]*dx-p0[:,0]*dy)*2
+    return a
+```
+
+### deltamic/psf.py
+```
+import torch
+import numpy as np
+from typing import Tuple
+from torch import nn
+from scipy.special import eval_jacobi
+
+
+def generate_gaussian_psf_from_sigma(sigma, xi0,xi1,xi2):
+    sig = -sigma/2
+    Gridxi0, Gridxi1, Gridxi2 = torch.meshgrid(xi0,xi1,xi2,indexing = 'ij')
+    ems = torch.exp(sig * (Gridxi0**2 + Gridxi1**2+ Gridxi2**2))
+    return ems
+
+
+def generate_gaussian_psf(sigma, xi0,xi1,xi2):
+    Gridxi0, Gridxi1, Gridxi2 = torch.meshgrid(xi0,xi1,xi2,indexing = 'ij')
+    ems = torch.exp(-(Gridxi0*(sigma[0,0]*Gridxi0+sigma[0,1]*Gridxi1+sigma[0,2]*Gridxi2) \
+        + Gridxi1*(sigma[1,0]*Gridxi0+sigma[1,1]*Gridxi1+sigma[1,2]*Gridxi2) \
+            + Gridxi2*(sigma[2,0]*Gridxi0+sigma[2,1]*Gridxi1+sigma[2,2]*Gridxi2))/2)
+    return ems
+
+
+class Gibson_Lanni_psf(nn.Module):
+    # Torch version of http://kmdouglass.github.io/posts/implementing-a-fast-gibson-lanni-psf-solver-in-python/
+    # Precision control
+    #num_basis: Number of rescaled Bessels that approximate the phase function
+    #num_samples: Number of pupil samples along radial direction
+    #min_wavelength: microns
+    """Meaning of the parameters: 
+    NA: Numerical Aperture of the objective lens. NA = ni sin(Θ) where Θ is one half of the angular aperture of the lens.
+    wavelength: microns
+    M: magnification
+    ns: specimen refractive index (RI)
+    ng0: coverslip RI design value
+    ng: coverslip RI experimental value
+    ni0: immersion medium RI design value
+    ni: immersion medium RI experimental value
+    ti0: microns, working distance (immersion medium thickness) design value
+    tg0: microns, coverslip thickness design value
+    tg: microns, coverslip thickness experimental value
+    res_lateral: microns
+    res_axial: microns
+    pZ: microns, particle distance from coverslip
+    
+    """
+
+    def __init__(self,box_shape, NA=1.4,M=100., wavelength=0.610, res_lateral= 0.1, res_axial= 0.1,
+                 ns=1.33, ng0=1.499, ng=1.5, ni0=1.499, ni=1.5, ti0=150, tg0=170, tg=169.99,
+                pZ=2.0, min_wavelength = 0.436, num_basis = 100, num_samples = 1000, device = 'cpu'):
+        super().__init__()
+
+        self.device = device
+        self.NA = self.make_param(NA)
+        #self.M = self.make_param(M)
+        self.wavelength = self.make_param(wavelength)
+        self.res_lateral = self.make_param(res_lateral)
+        self.res_axial = self.make_param(res_axial)
+        self.ns = self.make_param(ns)
+        self.ng0 = self.make_param(ng0)
+        self.ng = self.make_param(ng)
+        self.ni0 = self.make_param(ni0)
+        self.ni = self.make_param(ni)
+        self.ti0 = self.make_param(ti0)
+        self.tg0 = self.make_param(tg0)
+        self.tg = self.make_param(tg)
+        self.pZ = self.make_param(pZ)
+    
+        # Place the origin at the center of the final PSF array
+        self.size_x, self.size_y, self.size_z = box_shape
+        self.eps = 2.22045e-16#1.19209e-07 #For double:2.22045e-16     For double: 1.19209e-07
+        self.Seps = np.sqrt(self.eps)
+        self.min_wavelength = min_wavelength
+        self.num_basis = num_basis
+        self.num_samples = 1000
+
+
+    def forward(self):
+        
+        x0 = (self.size_x - 1) / 2
+        y0 = (self.size_y - 1) / 2
+
+        # Scaling factors for the Fourier-Bessel series expansion
+        scaling_factor = self.NA * (3 * torch.arange(1, self.num_basis + 1,device = self.device,dtype=torch.double) - 2) * self.min_wavelength / self.wavelength
+
+        # Radial coordinates, pupil space
+        rhomax = min([self.NA, self.ns, self.ni, self.ni0, self.ng, self.ng0]) / self.NA
+        rho = torch.linspace(0, rhomax.item(), self.num_samples,device = self.device)
+
+        #Some verifications because of numerical precision.
+        thresh = -self.Seps
+        assert ((self.ns * self.ns - self.NA * self.NA * rhomax * rhomax).min()) >=thresh
+        assert ((self.ni * self.ni - self.NA * self.NA * rhomax * rhomax).min()) >=thresh
+        assert ((self.ni0 * self.ni0 - self.NA * self.NA * rho * rho).min()) >=thresh
+        assert ((self.ns * self.ns - self.NA * self.NA * rho * rho).min()) >=thresh
+        assert ((self.ng0 * self.ng0 - self.NA * self.NA * rho * rho).min()) >=thresh
+
+        # Define the wavefront aberration
+
+        # Sample the phase
+        # Shape is (number of z samples by number of rho samples)
+        #phase = np.cos(W) + 1j * np.sin(W)
+        #zv : todo : define it logically with positive and negative bounds
+        # I think this is good now
+         # Stage displacements away from best focus
+        zv = (self.res_axial * torch.arange(-self.size_z / 2, self.size_z /2, device = self.device) \
+            + self.res_axial / 2).type(torch.double)
+        #ti = zv.reshape(-1,1) + self.ti0
+
+        #a = NA * zd0 / M #
+        #a = self.NA * self.zd0 / torch.sqrt(self.M*self.M + self.NA*self.NA) 
+        #a = min([NA, ns, ni, ni0, ng, ng0]) / NA
+        #I have found the two expressions, do not know which one is the right one.
+        #OPDs = self.pZ * torch.sqrt((self.ns * self.ns - self.NA * self.NA * rho * rho).clamp(self.Seps)) # OPD in the sample.
+        #OPDi = ti * torch.sqrt((self.ni * self.ni - self.NA * self.NA * rho * rho).clamp(self.Seps)) - self.ti0 * torch.sqrt((self.ni0 * self.ni0 - self.NA * self.NA * rho * rho).clamp(self.Seps)) # OPD in the immersion medium.
+        #OPDg = self.tg * torch.sqrt((self.ng * self.ng - self.NA * self.NA * rho * rho).clamp(self.Seps)) - self.tg0 * torch.sqrt((self.ng0 * self.ng0 - self.NA * self.NA * rho * rho).clamp(self.Seps)) # OPD in the coverslip.
+        #OPDt = a * a * (self.zd0 - self.zd) * rho * rho / (2.0 * self.zd0 * self.zd) # OPD in camera position.
+        #W= 2 * np.pi / self.wavelength * (OPDs + OPDi + OPDg + OPDt)
+
+        OPDs = self.pZ * torch.sqrt((self.ns * self.ns - self.NA * self.NA * rho * rho).clamp(self.Seps)) # OPD in the sample
+        OPDi = (zv.reshape(-1,1) + self.ti0) * torch.sqrt((self.ni * self.ni - self.NA * self.NA * rho * rho).clamp(self.Seps)) \
+            - self.ti0 * torch.sqrt((self.ni0 * self.ni0 - self.NA * self.NA * rho * rho).clamp(self.Seps)) # OPD in the immersion medium
+        OPDg = self.tg * torch.sqrt((self.ng * self.ng - self.NA * self.NA * rho * rho).clamp(self.Seps)) - self.tg0 \
+            * torch.sqrt((self.ng0 * self.ng0 - self.NA * self.NA * rho * rho).clamp(self.Seps))
+        W = 2 * np.pi / self.wavelength * (OPDs + OPDi + OPDg)
+
+        # Sample the phase
+        phase = torch.cos(W) + 1j * torch.sin(W)
+
+        # Define the basis of Bessel functions
+        # Shape is (number of basis functions by number of rho samples)
+        J = torch.special.bessel_j0( scaling_factor.reshape(-1, 1) * rho).type(torch.complex128)
+
+        # Compute the approximation to the sampled pupil phase by finding the least squares
+        # solution to the complex coefficients of the Fourier-Bessel expansion.
+        # Shape of C is (number of basis functions by number of z samples).
+        # Note the matrix transpose to get the dimensions correct.
+        C, _, _, _ = torch.linalg.lstsq(J.T, phase.T)
+
+        GridX,GridY = torch.meshgrid(torch.arange(self.size_x,device = self.device,dtype=torch.double),\
+            torch.arange(self.size_y,device = self.device,dtype=torch.double),indexing = 'ij')
+        r_pixel = torch.sqrt((GridX - x0) * (GridX - x0) + (GridY - y0) * (GridY - y0)) * self.res_lateral
+
+        b = 2 * np. pi * r_pixel.reshape(r_pixel.shape[0],r_pixel.shape[1],1) * self.NA / self.wavelength
+        denom = scaling_factor * scaling_factor - b * b
+        R = ((scaling_factor * torch.special.bessel_j1(scaling_factor * rhomax) * torch.special.bessel_j0(b * rhomax) * rhomax -
+             b * torch.special.bessel_j0(scaling_factor * rhomax) * torch.special.bessel_j1(b * rhomax) * rhomax)/denom).type(torch.complex128)
+        PSF_nonnorm = (torch.abs(R@C)**2)
+        PSF = PSF_nonnorm/torch.max(PSF_nonnorm)
+        
+        return PSF
+
+
+    def make_param(self,x):
+        return(torch.nn.parameter.Parameter(torch.tensor(x, dtype = torch.double,device = self.device,requires_grad = True)))
+
+
+class Hanser_psf(nn.Module):
+
+    #from the implementation of https://github.com/david-hoffman/pyOTF
+
+    """
+    To fully describe a PSF or OTF of an objective lens, assuming no
+    abberation, we generally need a few parameters:
+    - The wavelength of operation (assume monochromatic light)
+    - the numerical aperature of the objective
+    - the index of refraction of the medium
+    For numerical calculations we'll also want to know the x/y resolution
+    and number of points. Note that it is assumed that z is the optical
+    axis of the objective lens
+
+    Based on the following work
+
+    [(1) Hanser, B. M.; Gustafsson, M. G. L.; Agard, D. A.; Sedat, J. W.
+    Phase-Retrieved Pupil Functions in Wide-Field Fluorescence Microscopy.
+    Journal of Microscopy 2004, 216 (1), 32–48.](dx.doi.org/10.1111/j.0022-2720.2004.01393.x)
+    [(2) Hanser, B. M.; Gustafsson, M. G. L.; Agard, D. A.; Sedat, J. W.
+    Phase Retrieval for High-Numerical-Aperture Optical Systems.
+    Optics Letters 2003, 28 (10), 801.](dx.doi.org/10.1364/OL.28.000801)
+    """
+
+    def __init__(self, box_shape,xi0,xi1,xi2, device= 'cpu',NA=1.4, wavelength=0.610, ni=1.5, res_lateral=0.1,
+                res_axial=0.25, num_zernike = 21, vec_corr="none", condition="sine",with_grad = True):
+        """Generate a PSF object.
+        wl=520, na=0.85, ni=1.0, res=130, zres=300
+        Parameters
+        ----------
+        box_shape : int
+            x/y/z size of the simulation
+        NA : numeric
+            Numerical aperature of the simulation
+        wavelength : numeric
+            Emission wavelength of the simulation in nm
+        ni : numeric
+            index of refraction for the media
+        res_lateral : numeric
+            x/y resolution of the simulation, must have same units as wavelength
+        res_axial : numeric
+            z resolution of simuation, must have same units a wavelength
+            
+        mcoefs : ndarray (num_zernike, )
+            The magnitude coefficiencts
+        pcoefs : ndarray (num_zernike, )
+            The phase coefficients
+            
+        We assume that the mcoefs and pcoefs are Noll ordered
+        
+        vec_corr : str
+            keyword to indicate whether to include vectorial effects
+                Valid options are: "none", "x", "y", "z", "total"
+                Default is: "none"
+        condition : str
+            keyword to indicate whether to model the sine or herschel conditions
+            **Herschel's Condition** invariance of axial magnification
+            **Abbe's Sine Condition** invariance of lateral magnification
+            conditions
+                Valid options are: "none", "sine", "herschel"
+                Default is: "sine"
+                Note: "none" is not a physical solution
+        """
+
+        super().__init__()
+        self.with_grad = with_grad
+        self.size_x, self.size_y, self.size_z = box_shape
+        self.device = device
+        self.NA = self.make_param(NA)
+        self.wavelength = self.make_param(wavelength)
+        self.ni = self.make_param(ni)
+        self.res_lateral = self.make_param(res_lateral)
+        self.res_axial = self.make_param(res_axial)
+        self.mcoefs = torch.nn.parameter.Parameter(torch.zeros(num_zernike,dtype = torch.float, requires_grad=self.with_grad,device = self.device))
+        self.pcoefs = torch.nn.parameter.Parameter(torch.zeros(num_zernike,dtype = torch.float, requires_grad=self.with_grad,device = self.device))
+        self.xi0 = xi0
+        self.xi1 = xi1
+        self.xi2 = xi2
+
+        self.vec_corr = vec_corr
+        self.condition = condition
+
+        """zrange : array-like
+        An alternate way to specify the z range for the calculation
+        must be expressed in the same units as wavelength
+        """
+
+    def forward(self):
+        self._gen_zrange()
+        self._gen_kr()
+        kr = self._kr
+        theta = self._phi
+        # make zernikes (need to convert kr to r where r = 1 when kr is at
+        # diffraction limit)
+        r = kr *self.wavelength / self.NA
+        with torch.no_grad():
+            zerns = torch.tensor(zernike(r.detach().cpu().numpy(), theta.detach().cpu().numpy(),
+                    *noll2degrees(np.arange(len(self.mcoefs.detach().cpu())) + 1)),
+                    dtype = torch.float,device = self.device)
+
+
+        pupil_phase = (zerns * self.pcoefs[:, None, None]).sum(0)
+        pupil_mag = (zerns * self.mcoefs[:, None, None]).sum(0)
+
+        # apply aberrations to unaberrated pupil (N.B. the unaberrated phase is 0)
+        pupil_total = (torch.abs(self._gen_pupil()) + pupil_mag) * torch.exp(1j * pupil_phase)
+        # generate the PSF, assign to attribute
+        PSFa = self._gen_psf(pupil_total).permute(0,2,3,1)
+
+        return (torch.abs(PSFa[0])**2).contiguous()
+
+
+    def make_param(self,x):
+        return(torch.nn.parameter.Parameter(torch.tensor(x, dtype = torch.float,requires_grad = self.with_grad,device = self.device)))
+
+    
+    def _gen_zrange(self):
+        """Generate the zrange from size_z and res_axial."""
+        self.zrange = (torch.arange(self.size_z,device = self.device) - (self.size_z + 1) // 2) * self.res_axial
+
+
+    def _gen_kr(self):
+        """Generate coordinate system and other internal parameters."""
+        kx = torch.fft.fftfreq(self.size_x,dtype = torch.float, device = self.device)
+        ky = torch.fft.fftfreq(self.size_y,dtype = torch.float, device = self.device)
+        self._kx = kx/self.res_lateral
+        self._ky = ky/self.res_lateral
+        kxx, kyy = torch.meshgrid(kx, ky,indexing = 'ij')
+        """Convert from cartesian to polar coordinates."""
+        self._phi = torch.atan2(kyy, kxx)
+        kr = torch.sqrt(kyy**2 + kxx**2)
+
+        self._kr = kr/self.res_lateral
+        # kmag is the radius of the spherical shell of the OTF
+        self._kmag = self.ni / self.wavelength
+        # because the OTF only exists on a spherical shell we can calculate
+        # a kz value for any pair of kx and ky values
+        """Take the positive square root, negative values will be set to zero."""
+        self._kz = torch.sqrt(torch.nn.functional.relu(self._kmag**2 - self._kr**2))
+
+
+    def _gen_pupil(self):
+        """Generate an ideal pupil."""
+        kr = self._kr
+        # define the diffraction limit
+        # remember we"re working with _coherent_ data _not_ intensity,
+        # so drop the factor of 2
+        diff_limit = self.NA / self.wavelength
+        # return a circle of intensity 1 over the ideal passband of the
+        # objective make sure data is complex
+        return (kr <= diff_limit).type(torch.complex64)
+
+
+    def _calc_defocus(self):
+        """Calculate the defocus to apply to the base pupil."""
+        kz = self._kz
+        return torch.exp(2 * np.pi * 1j * kz * (self.zrange.unsqueeze(1).unsqueeze(2)))
+
+
+    def _gen_psf(self, pupil_base=None):
+        """Generate the PSF.
+
+        kwargs
+        ------
+        pupil_base : ndarray
+            provided so that phase retrieval algorithms can hook into this
+            method.
+
+        NOTE: that the internal state is created with fftfreq, which creates
+        _unshifted_ frequences
+        """
+        # generate internal coordinates
+        self._gen_kr()
+        self._gen_zrange() #Necessary to do it again at each iteration because we change res_axial 
+        # generate the pupil
+        if pupil_base is None:
+            pupil_base = self._gen_pupil()
+        else:
+            assert pupil_base.ndim == 2, f"`pupil_base` is wrong shape: {pupil_base.shape}"
+            # Maybe we should do ifftshift here so user doesn't have too
+        # pull relevant internal state variables
+        kr = self._kr
+        phi = self._phi
+        kmag = self._kmag
+        # apply the defocus to the base_pupil
+        pupil = pupil_base * self._calc_defocus()
+        # calculate theta, this is possible because we know that the
+        # OTF is only non-zero on a spherical shell
+        theta = torch.arcsin((kr < kmag) * kr / kmag)
+        # The authors claim that the following code is unecessary as the
+        # sine condition is already taken into account in the definition
+        # of the pupil, but I call bullshit
+        if self.condition != "none":
+            if self.condition == "sine":
+                a = 1.0 / torch.sqrt(torch.cos(theta))
+            elif self.condition == "herschel":
+                a = 1.0 / torch.cos(theta)
+            else:
+                raise RuntimeError("You should never see this")
+            pupil *= a
+        # apply the vectorial corrections, if requested
+
+        # if no correction we still need one more axis for the following
+        # code to work generally
+        pupils = pupil.unsqueeze(0)
+        PSFa = torch.fft.fftshift(torch.fft.ifftn(pupils, dim=(2, 3)), dim=(2, 3))
+        # save the PSF internally
+        return PSFa
+
+
+    def otfi(self,PSFi):
+        """Intensity OTF, complex array."""
+        otfi =  torch.fft.fftshift(torch.fft.fftn(torch.fft.ifftshift(PSFi)))
+        return otfi
+
+
+def _radial_zernike(r, n, m):
+    """Radial part of the zernike polynomial.
+
+    Formula from http://mathworld.wolfram.com/ZernikePolynomial.html
+    """
+    rad_zern = np.zeros_like(r)
+    # zernike polynomials are only valid for r <= 1
+    valid_points = r <= 1.0
+    if m == 0 and n == 0:
+        rad_zern[valid_points] = 1
+        return rad_zern
+    rprime = r[valid_points]
+    # for the radial part m is always positive
+    m = abs(m)
+    # calculate the coefs
+    coef1 = (n + m) // 2
+    coef2 = (n - m) // 2
+    jacobi = eval_jacobi(coef2, m, 0, 1 - 2 * rprime**2)
+    rad_zern[valid_points] = (-1) ** coef2 * rprime**m * jacobi
+    return rad_zern
+
+
+def _ingest_index(j):
+    """Convert inputs to arrays and do type and validity checking."""
+    j = np.asarray(j)
+
+    # check inputs
+    if not (j > 0).all():
+        raise ValueError("Invalid Noll index")
+    if not np.issubdtype(j.dtype, np.signedinteger):
+        raise ValueError("Index is not integer, input = {j}")
+    return j
+
+
+def noll2degrees(j: int) -> Tuple[int, int]:
+    """Convert the Noll index number j to the integer pair (n, m) that defines the Zernike polynomial Z_n^m(ρ, θ).
+
+    NOTE: inputs are vectorized and outputs will be ndarrays
+
+    Source: (https://en.wikipedia.org/wiki/Zernike_polynomials)
+    https://github.com/rdoelman/ZernikePolynomials.jl/blob/2825846679607f7bf335fdb9edd3b7145d65082b/src/ZernikePolynomials.jl
+    """
+
+    n = (np.ceil((-3 + np.sqrt(1 + 8 * j)) / 2)).astype(int)
+    jr = j - (n * (n + 1) / 2).astype(int)
+
+    # if (n % 4) < 2:
+    #     m1 = jr
+    #     m2 = -(jr - 1)
+    #     if (n - m1) % 2 == 0:
+    #         m = m1
+    #     else:
+    #         m = m2
+    # else:  # mod(n,4) ∈ (2,3)
+    #     m1 = jr - 1
+    #     m2 = -(jr)
+    #     if (n - m1) % 2 == 0:
+    #         m = m1
+    #     else:
+    #         m = m2
+
+    # below is the vectorization version of the above.
+
+    m1 = np.zeros_like(jr)
+    m2 = np.zeros_like(jr)
+    m = np.zeros_like(jr)
+
+    n_mod_4 = n % 4
+
+    idx0 = n_mod_4 < 2
+    m1[idx0] = jr[idx0]
+    m2[idx0] = -(jr[idx0] - 1)
+
+    m1[~idx0] = jr[~idx0] - 1
+    m2[~idx0] = -jr[~idx0]
+
+    idx1 = (n - m1) % 2 == 0
+    m[idx1] = m1[idx1]
+    m[~idx1] = m2[~idx1]
+
+    return n, m
+
+
+def zernike(r: float, theta: float, n: int, m: int, norm: bool = True) -> float:
+    """Calculate the Zernike polynomial on the unit disk for the requested orders.
+
+    Parameters
+    ----------
+    r : ndarray
+    theta : ndarray
+
+    Args
+    ----
+    Noll : numeric or numeric sequence
+        Noll's Indices to generate
+    (n, m) : tuple of numerics or numeric sequences
+        Radial and azimuthal degrees
+    n : see above
+    m : see above
+
+    Kwargs
+    ------
+    norm : bool (default False)
+        Do you want the output normed?
+
+    Returns
+    -------
+    zernike : ndarray
+        The zernike polynomials corresponding to Noll or (n, m) whichever are
+        provided
+
+    Example
+    -------
+    >>> x = np.linspace(-1, 1, 512)
+    >>> xx, yy = np.meshgrid(x, x)
+    >>> r, theta = cart2pol(yy, xx)
+    >>> zern = zernike(r, theta, 4, 0)  # generates the defocus zernike polynomial
+    """
+    n, m = np.asarray(n), np.asarray(m)
+    if n.ndim > 1:
+        raise ValueError("Radial degree has the wrong shape")
+    if m.ndim > 1:
+        raise ValueError("Azimuthal degree has the wrong shape")
+    if n.shape != m.shape:
+        raise ValueError("Radial and Azimuthal degrees have different shapes")
+
+    # make sure r and theta are arrays
+    r = np.asarray(r, dtype=float)
+    theta = np.asarray(theta, dtype=float)
+
+    # make sure that r is always greater than 0
+    if not (r >= 0).all():
+        raise ValueError("r must always be greater or equal to 0")
+    if r.ndim > 2:
+        raise ValueError("Input rho and theta cannot have more than two dimensions")
+
+    # make sure that n and m are iterable
+    n, m = n.ravel(), m.ravel()
+
+    # make sure that n is always greater or equal to m
+    if not (n >= abs(m)).all():
+        raise ValueError("n must always be greater or equal to m")
+
+    # return column of zernike polynomials
+    return np.array([_zernike(r, theta, nn, mm, norm) for nn, mm in zip(n, m)]).squeeze()
+
+
+def _zernike(r, theta, n, m, norm=True):
+    """Calculate the full zernike polynomial."""
+    # remember if m is negative
+    mneg = m < 0
+    # going forward m is positive (Radial zernikes are only defined for
+    # positive m)
+    m = abs(m)
+    # if m and n aren't seperated by multiple of two then return zeros
+    if (n - m) % 2:
+        return np.zeros_like(r)
+    zern = _radial_zernike(r, n, m)
+    if mneg:
+        # odd zernike
+        zern *= np.sin(m * theta)
+    else:
+        # even zernike
+        zern *= np.cos(m * theta)
+
+    # calculate the normalization factor
+    if norm:
+        # https://www.gatinel.com/en/recherche-formation/wavefront-sensing/zernike-polynomials/
+        if m == 0:
+            # m is zero
+            norm = np.sqrt(n + 1)
+        else:
+            # m not zero
+            norm = np.sqrt(2 * (n + 1))
+        zern *= norm
+    return zern
+
+
+class Gaussian_psf(nn.Module):
+
+    def __init__(self, box_shape,box_size,sigma=1, device='cpu',with_grad = True,dtype = torch.float):
+        """Generate a PSF object.
+
+        Parameters
+        ----------
+        sigma : float
+            standard deviation of the PSF
+        box_shape : int
+            x/y/z size of the simulation
+        box_size : float
+            x/y/z size of the box
+        """
+
+        super().__init__()
+        self.with_grad=with_grad
+        self.dtype = dtype
+        self.device = device
+        x = torch.linspace(-box_size[0]/2,box_size[0]/2,box_shape[0],dtype = dtype,device = device)
+        y = torch.linspace(-box_size[1]/2,box_size[1]/2,box_shape[1],dtype = dtype,device = device)
+        z = torch.linspace(-box_size[2]/2,box_size[2]/2,box_shape[2],dtype = dtype,device = device)
+        #print('x: ', x, x.shape)
+        self.Gridxi0, self.Gridxi1, self.Gridxi2 = torch.meshgrid(x,y,z,indexing = 'ij')
+        self.sigma = self.make_param(np.identity(3)*sigma)
+
+
+    def forward(self):
+        ems = torch.exp(-(self.Gridxi0*(self.sigma[0,0]*self.Gridxi0+self.sigma[0,1]*self.Gridxi1+self.sigma[0,2]*self.Gridxi2) 
+                          + self.Gridxi1*(self.sigma[1,0]*self.Gridxi0+self.sigma[1,1]*self.Gridxi1+self.sigma[1,2]*self.Gridxi2)
+                          + self.Gridxi2*(self.sigma[2,0]*self.Gridxi0+self.sigma[2,1]*self.Gridxi1+self.sigma[2,2]*self.Gridxi2))/2)
+        
+        return ems.contiguous()
+
+
+    def make_param(self,x):
+        return(torch.nn.parameter.Parameter(torch.tensor(x, dtype = self.dtype,requires_grad = self.with_grad,device = self.device)))
+
+
+class Gaussian_psf_logsigma(nn.Module):
+
+    def __init__(self, box_shape,box_size,sigma=1, device='cpu',with_grad = True,dtype = torch.float):
+        """Generate a PSF object.
+
+        Parameters
+        ----------
+        sigma : float
+            standard deviation of the PSF
+        box_shape : int
+            x/y/z size of the simulation
+        box_size : float
+            x/y/z size of the box
+        """
+
+        super().__init__()
+        self.with_grad=with_grad
+        self.dtype = dtype
+        self.device = device
+        x = torch.linspace(-box_size[0]/2,box_size[0]/2,box_shape[0],device = device)
+        y = torch.linspace(-box_size[1]/2,box_size[1]/2,box_shape[1],device = device)
+        z = torch.linspace(-box_size[2]/2,box_size[2]/2,box_shape[2],device = device)
+        self.Gridxi0, self.Gridxi1, self.Gridxi2 = torch.meshgrid(x,y,z,indexing = 'ij')
+        self.logsigma = self.make_param(np.identity(3)*np.log(sigma))
+
+
+    def forward(self):
+        self.sigma = torch.exp(self.logsigma)
+        ems = torch.exp(-(self.Gridxi0*(self.sigma[0,0]*self.Gridxi0+self.sigma[0,1]*self.Gridxi1+self.sigma[0,2]*self.Gridxi2) 
+                          + self.Gridxi1*(self.sigma[1,0]*self.Gridxi0+self.sigma[1,1]*self.Gridxi1+self.sigma[1,2]*self.Gridxi2)
+                          + self.Gridxi2*(self.sigma[2,0]*self.Gridxi0+self.sigma[2,1]*self.Gridxi1+self.sigma[2,2]*self.Gridxi2))/2)
+        return ems.contiguous()
+
+
+    def make_param(self,x):
+        return(torch.nn.parameter.Parameter(torch.tensor(x, dtype = self.dtype,requires_grad = self.with_grad,device = self.device)))
+
+
+class Anisotropic_gaussian_psf(nn.Module):
+
+    def __init__(self, box_shape,box_size,sigma=1,sigma_z=1, eps=0.01, device='cpu',with_grad = True,dtype = torch.float):
+        """Generate a PSF object.
+
+        Parameters
+        ----------
+        sigma : float
+            standard deviation of the PSF
+        box_shape : int
+            x/y/z size of the simulation
+        box_size : float
+            x/y/z size of the box
+        """
+
+        super().__init__()
+        self.with_grad=with_grad
+        self.dtype = dtype
+        self.device = device
+        x = torch.linspace(-box_size[0]/2,box_size[0]/2,box_shape[0])
+        y = torch.linspace(-box_size[1]/2,box_size[1]/2,box_shape[1])
+        z = torch.linspace(-box_size[2]/2,box_size[2]/2,box_shape[2])
+        self.Gridxi0, self.Gridxi1, self.Gridxi2 = torch.meshgrid(x,y,z,indexing = 'ij')
+        self.sigma = self.make_param(np.identity(2)*sigma)
+        self.sigma_z = self.make_param(sigma_z)
+        self.eps = self.make_param(eps)
+
+
+    def forward(self):
+        ems = (torch.exp(-( self.Gridxi0*(self.sigma[0,0]*self.Gridxi0+self.sigma[0,1]*self.Gridxi1)
+                           +self.Gridxi1*(self.sigma[1,0]*self.Gridxi0+self.sigma[1,1]*self.Gridxi1))/(2*(self.eps+(torch.abs(self.Gridxi2)*self.sigma_z)**2)))
+        / ((self.eps+(torch.abs(self.Gridxi2)*self.sigma_z)**2)))
+
+        return ems.contiguous()
+
+
+    def make_param(self,x):
+        return(torch.nn.parameter.Parameter(torch.tensor(x, dtype = self.dtype,requires_grad = self.with_grad,device = self.device)))
+```
+
+### deltamic/render.py
+```
+import torch
+import numpy as np
+from torch import nn
+
+def normalize_tensor(t,contrast_variable = 0):
+    return ((t-t.min())/(t.max()-t.min())  + contrast_variable )/(1+contrast_variable)
+
+
+def compute_box_size(verts,offset=0.1):
+    #Compute automatically the box according to the position of the vertices.
+    #An offset of 0.1 means 10% of excess size.
+    box_size = np.zeros((3,2))
+    extent = verts.max(axis=0)-verts.min(axis=0)
+    box_size[:,1]=verts.max(axis=0)+extent*offset/2
+    box_size[:,0]=verts.min(axis=0)-extent*offset/2
+    box_size[:,0]=box_size[:,0].min(axis=0)
+    box_size[:,1]=box_size[:,1].max(axis=0)
+    return box_size
+
+
+def get_internal_triangle_and_mesh_areas_with_coeff(Verts,Faces,Faces_coeff):
+    Pos = Verts[Faces]
+    Sides = Pos-Pos[:,[2,0,1]]
+
+    Lengths_sides =torch.norm(Sides,dim=2)
+    Half_perimeters = torch.sum(Lengths_sides,dim=1)/2
+    Diffs = torch.zeros_like(Lengths_sides)
+    Diffs[:,0] = Half_perimeters - Lengths_sides[:,0]
+    Diffs[:,1] = Half_perimeters - Lengths_sides[:,1]
+    Diffs[:,2] = Half_perimeters - Lengths_sides[:,2]
+    trisar = Faces_coeff* (Half_perimeters*Diffs[:,0]*Diffs[:,1]*Diffs[:,2])**(0.5)
+    meshar = torch.sum(trisar)
+    return (trisar,meshar)
+
+
+def MeshFTPy(Verts,Faces,Faces_coeff,xi0, xi1, xi2, OTF, narrowband_thresh):
+    #This is the real surrogate of our torch function in python.
+    trisar,meshar = get_internal_triangle_and_mesh_areas_with_coeff(Verts,Faces,Faces_coeff)
+
+    tom = 2/meshar
+    trisar*=tom
+
+    v0 = Faces[:,0]
+    v1 = Faces[:,1]
+    v2 = Faces[:,2]
+
+    boolean_grid = torch.abs(OTF)>narrowband_thresh
+
+    Gridxi0, Gridxi1, Gridxi2 = torch.meshgrid(xi0,xi1,xi2,indexing = 'ij')
+    Gridxi0 = Gridxi0.to(xi0.device)
+    Gridxi1.to(xi0.device)
+    Gridxi2.to(xi1.device)
+
+    N_Gridxi0 = Gridxi0[boolean_grid]
+    N_Gridxi1 = Gridxi1[boolean_grid]
+    N_Gridxi2 = Gridxi2[boolean_grid]
+
+    xiv =  (N_Gridxi0.reshape(-1,1)@(Verts[:,0].reshape(1,-1)) +
+              N_Gridxi1.reshape(-1,1)@(Verts[:,1].reshape(1,-1)) + 
+              N_Gridxi2.reshape(-1,1)@(Verts[:,2].reshape(1,-1)))
+
+    emxiv = torch.exp(-1j* xiv)
+
+    eps = 1.19209e-07 #For double:2.22045e-16     For float: 1.19209e-07
+    Seps = np.sqrt(eps)
+
+    xia = xiv[:,v0]
+    xib = xiv[:,v1]
+    xic = xiv[:,v2]
+    emixia = emxiv[:,v0]
+    emixib = emxiv[:,v1]
+    emixic = emxiv[:,v2]
+    xiab = xib-xia
+    xibc = xic-xib
+    xica = xia-xic
+
+    C1 = ((torch.abs(xiab)<Seps).type(torch.long) * (torch.abs(xibc)<Seps).type(torch.long) + 
+    (torch.abs(xibc)<Seps).type(torch.long) * (torch.abs(xica)<Seps).type(torch.long) +
+    (torch.abs(xica)<Seps).type(torch.long) * (torch.abs(xiab)<Seps).type(torch.long)).clip(0,1)
+    C2 = (torch.abs(xiab)<=Seps).type(torch.long)
+    C3 = (torch.abs(xibc)<=Seps).type(torch.long)
+    C4 = (torch.abs(xica)<=Seps).type(torch.long)
+
+    R1 = C1
+    R2 = C2 * (1-R1)
+    R3 = C3 * (1-R2)*(1-R1)
+    R4 = C4 * (1-R3)*(1-R2)*(1-R1)
+    R5 = torch.ones_like(xiab).type(torch.long) * (1-R4)*(1-R3)*(1-R2)*(1-R1)
+
+    R1=R1.type(torch.bool)
+    R2=R2.type(torch.bool)
+    R3=R3.type(torch.bool)
+    R4=R4.type(torch.bool)
+    R5=R5.type(torch.bool)
+
+
+    Grid_results = torch.zeros_like(emixia)
+
+    Grid_results[R1] = torch.exp(-1j*((xia[R1]+xib[R1]+xic[R1])/3))/2
+    Grid_results[R2] = (1j*torch.exp(-1j*((xia[R2]+xib[R2])/2))+(torch.exp(-1j*((xia[R2]+xib[R2])/2))-emixic[R2])/((xia[R2]+xib[R2])/2-xic[R2]))/((xia[R2]+xib[R2])/2-xic[R2])
+    Grid_results[R3] = (1j*torch.exp(-1j*((xib[R3]+xic[R3])/2))+(torch.exp(-1j*((xib[R3]+xic[R3])/2))-emixia[R3])/((xib[R3]+xic[R3])/2-xia[R3]))/((xib[R3]+xic[R3])/2-xia[R3])
+    Grid_results[R4] = (1j*torch.exp(-1j*((xic[R4]+xia[R4])/2))+(torch.exp(-1j*((xic[R4]+xia[R4])/2))-emixib[R4])/((xic[R4]+xia[R4])/2-xib[R4]))/((xic[R4]+xia[R4])/2-xib[R4])
+    Grid_results[R5] = emixia[R5]/(xiab[R5]*xica[R5])+emixib[R5]/(xibc[R5]*xiab[R5])+emixic[R5]/(xica[R5]*xibc[R5])
+
+
+    ftmesh = torch.complex(torch.zeros_like(Gridxi0),torch.zeros_like(Gridxi0))
+    trisar_complex = torch.complex(trisar,torch.zeros_like(trisar))
+    ftmesh[torch.abs(OTF)>narrowband_thresh] = Grid_results@(trisar_complex)
+    return ftmesh
+
+
+class Fourier3dMesh(nn.Module):
+    """
+    Module for the meshFT layer. Takes in a triangle mesh and returns a fourier transform.
+    """
+    def __init__(self, box_size,box_shape,device = 'cpu', dtype = torch.float,OTF = None, narrowband_thresh = 0.01):
+        """
+        box_size: [[x_min,xmax],[y_min,y_max],[z_min,z_max]] Size of the box (in the spatial dimensions of the mesh)
+        box_shape: [x_res,y_res,z_res] Size of the fourier box (in voxels)
+        """
+
+        super().__init__()
+        self.box_size = torch.tensor(box_size.clone().detach().cpu().numpy(), device = device, dtype = dtype)
+        self.box_shape = list(box_shape)
+        self.dtype = dtype
+        self.device = device
+        self.xi0,self.xi1,self.xi2 = self._compute_spatial_frequency_grid()
+
+        if OTF == None: 
+            self.OTF = torch.ones(self.box_shape, device = device, dtype = dtype)
+        else: 
+            self.OTF = OTF
+        self.narrowband_thresh = narrowband_thresh
+
+
+    def forward(self, Verts,Faces, Faces_coeff):
+        """
+        Verts: vertex tensor. float tensor of shape (n_vertex, 3)
+        Faces: faces tensor. int tensor of shape (n_faces, 3)
+                  if j cols, triangulate/tetrahedronize interior first.
+        return meshFT: complex fourier transform of the mesh of shape self.box_shape
+        """
+        if self.device=='cpu': 
+            ftmesh = MeshFTPy(Verts-self.box_size[:,0],Faces, Faces_coeff, self.xi0, self.xi1, self.xi2,self.OTF,self.narrowband_thresh)
+        else : 
+            from .cuda_class import MeshFTCUDA
+            #print("Inside Fourier3DMesh forward()")
+            ftmesh = MeshFTCUDA.apply(Verts-self.box_size[:,0],Faces, Faces_coeff, self.xi0, self.xi1, self.xi2,self.OTF,self.narrowband_thresh)
+            #print("End of Fourier3DMesh forward()")
+        return ftmesh
+
+
+    def _compute_spatial_frequency_grid(self): 
+        n0,n1,n2 = self.box_shape
+        nn0,nn1,nn2 = n0-1,n1-1,n2-1
+
+        xi0 = torch.zeros(n0,dtype = self.dtype,device = self.device)
+        xi1 = torch.zeros(n1,dtype = self.dtype,device = self.device)
+        xi2 = torch.zeros(n2,dtype = self.dtype,device = self.device)
+
+        s0,s1,s2 = np.pi/(self.box_size[0,1]-self.box_size[0,0]),np.pi/(self.box_size[1,1]-self.box_size[1,0]),np.pi/(self.box_size[2,1]-self.box_size[2,0])
+
+        K0 = torch.arange(n0,dtype = self.dtype,device = self.device)
+        Kn0 = 2*K0-nn0
+        xi0 = Kn0*s0
+        K1 = torch.arange(n1,dtype = self.dtype,device = self.device)
+        Kn1 = 2*K1-nn1
+        xi1 = Kn1*s1
+        K2 = torch.arange(n2,dtype = self.dtype,device = self.device)
+        Kn2 = 2*K2-nn2
+        xi2 = Kn2*s2
+        return (xi0,xi1,xi2)
+
+
+
+
+def render_image_from_ftmesh(ftmesh,OTF,box_shape):
+    ftexp = ftmesh*OTF
+    image_sp = torch.abs(torch.fft.ifftn(ftexp, list(box_shape)))
+    return image_sp
+
+
+
+def get_internal_triangle_and_mesh_areas(Verts,Faces):
+    nv = len(Verts)
+    nt = len(Faces)
+    
+    Pos = Verts[Faces]
+    Sides = Pos-Pos[:,[2,0,1]]
+
+    Lengths_sides =torch.norm(Sides,dim=2)
+    Half_perimeters = torch.sum(Lengths_sides,dim=1)/2
+    Diffs = torch.zeros(Lengths_sides.shape)
+    Diffs[:,0] = Half_perimeters - Lengths_sides[:,0]
+    Diffs[:,1] = Half_perimeters - Lengths_sides[:,1]
+    Diffs[:,2] = Half_perimeters - Lengths_sides[:,2]
+    trisar = (Half_perimeters*Diffs[:,0]*Diffs[:,1]*Diffs[:,2])**(0.5)
+    meshar = torch.sum(trisar)
+    return (trisar,meshar)
+
+
+def get_internal_triangle_and_mesh_areas_and_normals(Verts,Faces):
+    nv = len(Verts)
+    nt = len(Faces)
+
+    Pos = Verts[Faces]
+    Sides = Pos-Pos[:,[2,0,1]]
+
+    Lengths_sides =torch.norm(Sides,dim=2)
+    Half_perimeters = torch.sum(Lengths_sides,dim=1)/2
+    Diffs = torch.zeros_like(Lengths_sides)
+    Diffs[:,0] = Half_perimeters - Lengths_sides[:,0]
+    Diffs[:,1] = Half_perimeters - Lengths_sides[:,1]
+    Diffs[:,2] = Half_perimeters - Lengths_sides[:,2]
+    trisar = (Half_perimeters*Diffs[:,0]*Diffs[:,1]*Diffs[:,2])**(0.5)
+    meshar = torch.sum(trisar)
+    nor = torch.cross(Pos[:,0],Pos[:,1],dim=1) + torch.cross(Pos[:,1],Pos[:,2],dim=1) + torch.cross(Pos[:,2],Pos[:,0],dim=1)
+    return (trisar,meshar,nor)
+
+
+def compute_volume_manifold(Verts,Faces):
+    Coords = Verts[Faces]
+    cross_prods = torch.cross(Coords[:,1],Coords[:,2],dim=1)
+    dots = torch.sum(cross_prods*Coords[:,0],dim=1)
+    Vol = -torch.sum(dots)/6
+    return Vol
+
+def fourier_from_mesh_narrowband_autofluorescence(OTF, narrowband_thresh,regint, xi0, xi1, xi2, Verts, Faces):
+    trisar,meshar,nor = get_internal_triangle_and_mesh_areas_and_normals(Verts,Faces)
+
+    regvol = compute_volume_manifold(Verts,Faces)
+
+    nor2=nor*regint/regvol
+
+    tom = 2/meshar
+    trisar*=tom
+
+    v0 = Faces[:,0]
+    v1 = Faces[:,1]
+    v2 = Faces[:,2]
+
+    boolean_grid = OTF>narrowband_thresh
+
+    Gridxi0, Gridxi1, Gridxi2 = torch.meshgrid(xi0,xi1,xi2,indexing = 'ij')
+    Gridxi0 = Gridxi0.to(xi0.device)
+    Gridxi1.to(xi0.device)
+    Gridxi2.to(xi1.device)
+
+    N_Gridxi0 = Gridxi0[boolean_grid]
+    N_Gridxi1 = Gridxi1[boolean_grid]
+    N_Gridxi2 = Gridxi2[boolean_grid]
+
+
+    dpGrid = N_Gridxi0**2 + N_Gridxi1**2 + N_Gridxi2**2
+    xiDiv0 = N_Gridxi0/dpGrid
+    xiDiv1 = N_Gridxi1/dpGrid
+    xiDiv2 = N_Gridxi2/dpGrid
+
+    xiv =  (N_Gridxi0.reshape(-1,1)@(Verts[:,0].reshape(1,-1)) +
+              N_Gridxi1.reshape(-1,1)@(Verts[:,1].reshape(1,-1)) + 
+              N_Gridxi2.reshape(-1,1)@(Verts[:,2].reshape(1,-1)))
+
+    emxiv = torch.exp(-1j* xiv)
+
+    eps = 1.19209e-07 #For double:2.22045e-16     For float: 1.19209e-07
+    Seps = np.sqrt(eps)
+
+    xia = xiv[:,v0]
+    xib = xiv[:,v1]
+    xic = xiv[:,v2]
+    emixia = emxiv[:,v0]
+    emixib = emxiv[:,v1]
+    emixic = emxiv[:,v2]
+    xiab = xib-xia
+    xibc = xic-xib
+    xica = xia-xic
+
+    C1 = ((torch.abs(xiab)<Seps).type(torch.long) * (torch.abs(xibc)<Seps).type(torch.long) + 
+    (torch.abs(xibc)<Seps).type(torch.long) * (torch.abs(xica)<Seps).type(torch.long) +
+    (torch.abs(xica)<Seps).type(torch.long) * (torch.abs(xiab)<Seps).type(torch.long)).clip(0,1)
+    C2 = (torch.abs(xiab)<=Seps).type(torch.long)
+    C3 = (torch.abs(xibc)<=Seps).type(torch.long)
+    C4 = (torch.abs(xica)<=Seps).type(torch.long)
+
+    R1 = C1
+    R2 = C2 * (1-R1)
+    R3 = C3 * (1-R2)*(1-R1)
+    R4 = C4 * (1-R3)*(1-R2)*(1-R1)
+    R5 = torch.ones_like(xiab).type(torch.long) * (1-R4)*(1-R3)*(1-R2)*(1-R1)
+
+    R1=R1.type(torch.bool)
+    R2=R2.type(torch.bool)
+    R3=R3.type(torch.bool)
+    R4=R4.type(torch.bool)
+    R5=R5.type(torch.bool)
+
+    dpGrid = N_Gridxi0**2 + N_Gridxi1**2 + N_Gridxi2**2
+    xiDiv0 = N_Gridxi0/dpGrid
+    xiDiv1 = N_Gridxi1/dpGrid
+    xiDiv2 = N_Gridxi2/dpGrid
+
+    Imagpart =(xiDiv0.reshape(-1,1)@(nor2[:,0].reshape(1,-1)) +
+     xiDiv1.reshape(-1,1)@(nor2[:,1].reshape(1,-1)) +
+     xiDiv2.reshape(-1,1)@(nor2[:,2].reshape(1,-1)))
+    trisar_matrix = trisar.expand_as(Imagpart)
+    Phase_matrix = trisar_matrix + 1j*Imagpart
+
+    Grid_results = torch.zeros_like(emixia)
+
+    Grid_results[R1] = torch.exp(-1j*((xia[R1]+xib[R1]+xic[R1])/3))/2
+    Grid_results[R2] = (1j*torch.exp(-1j*((xia[R2]+xib[R2])/2))+(torch.exp(-1j*((xia[R2]+xib[R2])/2))-emixic[R2])/((xia[R2]+xib[R2])/2-xic[R2]))/((xia[R2]+xib[R2])/2-xic[R2])
+    Grid_results[R3] = (1j*torch.exp(-1j*((xib[R3]+xic[R3])/2))+(torch.exp(-1j*((xib[R3]+xic[R3])/2))-emixia[R3])/((xib[R3]+xic[R3])/2-xia[R3]))/((xib[R3]+xic[R3])/2-xia[R3])
+    Grid_results[R4] = (1j*torch.exp(-1j*((xic[R4]+xia[R4])/2))+(torch.exp(-1j*((xic[R4]+xia[R4])/2))-emixib[R4])/((xic[R4]+xia[R4])/2-xib[R4]))/((xic[R4]+xia[R4])/2-xib[R4])
+    Grid_results[R5] = emixia[R5]/(xiab[R5]*xica[R5])+emixib[R5]/(xibc[R5]*xiab[R5])+emixic[R5]/(xica[R5]*xibc[R5])
+
+    ftmesh = torch.complex(torch.zeros_like(Gridxi0),torch.zeros_like(Gridxi0))
+    ftmesh[OTF>narrowband_thresh] = torch.sum(Grid_results*Phase_matrix,axis=1)
+    return ftmesh
+
+
+def compute_spatial_frequency_grid(box_shape, box_size, device='cpu', dtype=torch.float):
+    n0,n1,n2 = box_shape
+    nn0,nn1,nn2 = n0-1,n1-1,n2-1
+
+    xi0 = torch.zeros(n0, dtype = dtype, device = device)
+    xi1 = torch.zeros(n1, dtype = dtype, device = device)
+    xi2 = torch.zeros(n2, dtype = dtype, device = device)
+
+    s0,s1,s2 = np.pi/box_size[0],np.pi/box_size[1],np.pi/box_size[2]
+
+    K0 = torch.arange(n0,dtype = dtype,device = device)
+    Kn0 = 2*K0-nn0
+    xi0 = Kn0*s0
+    K1 = torch.arange(n1,dtype = dtype,device = device)
+    Kn1 = 2*K1-nn1
+    xi1 = Kn1*s1
+    K2 = torch.arange(n2,dtype = dtype,device = device)
+    Kn2 = 2*K2-nn2
+    xi2 = Kn2*s2
+    return (xi0,xi1,xi2)
+
+
+def center_verts_in_box(verts, box_size, offset= 0.4):
+    box_size = np.array(box_size)
+
+    extent_verts = verts.max(axis=0) - verts.min(axis=0)
+    extent_box = box_size[:,1]-box_size[:,0]
+    verts *= min(extent_box/extent_verts)
+    verts *= 1-offset
+
+    extent_verts = verts.max(axis=0) - verts.min(axis=0)
+
+    displacement = 0.5 * (extent_box-extent_verts)
+    verts += box_size[:,1]-verts.max(axis=0)-displacement
+    return verts
+```
+
+### deltamic/cpp/fourier3d_cuda.cpp
+```
+#include <torch/extension.h>
+#include <vector>
+
+// CUDA forward declarations
+
+torch::Tensor fourier3d_cuda_forward(
+    torch::Tensor mesh_vertices,
+    torch::Tensor mesh_faces, 
+    torch::Tensor faces_coeff,
+    torch::Tensor xi_list);
+
+torch::Tensor fourier3d_cuda_backward(
+    torch::Tensor mesh_vertices,
+    torch::Tensor mesh_faces, 
+    torch::Tensor faces_coeff,
+    torch::Tensor grad_output_list,
+    torch::Tensor ftmesh_list,
+    torch::Tensor xi_list);
+
+// C++ interface
+
+// NOTE: AT_ASSERT has become AT_CHECK on master after 0.4.
+#define CHECK_CUDA(x) AT_ASSERTM(x.device().is_cuda(), #x " must be a CUDA tensor")
+#define CHECK_CONTIGUOUS(x) AT_ASSERTM(x.is_contiguous(), #x " must be contiguous")
+#define CHECK_INPUT(x) CHECK_CUDA(x); CHECK_CONTIGUOUS(x)
+
+torch::Tensor fourier3d_forward(
+    torch::Tensor mesh_vertices,
+    torch::Tensor mesh_faces, 
+    torch::Tensor faces_coeff,
+    torch::Tensor xi_list) {
+  CHECK_INPUT(mesh_vertices);
+  CHECK_INPUT(mesh_faces);
+  CHECK_INPUT(faces_coeff);
+  CHECK_INPUT(xi_list);
+
+  return fourier3d_cuda_forward(
+      mesh_vertices,
+      mesh_faces,
+      faces_coeff,
+      xi_list);
+}
+
+torch::Tensor fourier3d_backward(
+    torch::Tensor mesh_vertices,
+    torch::Tensor mesh_faces, 
+    torch::Tensor faces_coeff,
+    torch::Tensor grad_output_list, 
+    torch::Tensor ftmesh_list,
+    torch::Tensor xi_list) {
+  CHECK_INPUT(mesh_vertices);
+  CHECK_INPUT(mesh_faces);
+  CHECK_INPUT(faces_coeff);
+  CHECK_INPUT(grad_output_list);
+  CHECK_INPUT(ftmesh_list);
+  CHECK_INPUT(xi_list);
+
+  return fourier3d_cuda_backward(
+      mesh_vertices,
+      mesh_faces,
+      faces_coeff,
+      grad_output_list,
+      ftmesh_list,
+      xi_list);
+}
+
+/*
+
+torch::Tensor fourier3d_forward(
+    torch::Tensor mesh_vertices,
+    torch::Tensor mesh_faces, 
+    torch::Tensor faces_coeff,
+    torch::Tensor xi_list) {
+  CHECK_INPUT(mesh_vertices);
+  CHECK_INPUT(mesh_faces);
+  CHECK_INPUT(faces_coeff);
+  CHECK_INPUT(xi_list);
+
+  return fourier3d_cuda_forward(
+      mesh_vertices,
+      mesh_faces,
+      faces_coeff,
+      xi_list);
+}
+
+torch::Tensor fourier3d_backward(
+    torch::Tensor mesh_vertices,
+    torch::Tensor mesh_faces, 
+    torch::Tensor faces_coeff,
+    torch::Tensor grad_output_list, 
+    torch::Tensor ftmesh_list,
+    torch::Tensor xi_list) {
+  CHECK_INPUT(mesh_vertices);
+  CHECK_INPUT(mesh_faces);
+  CHECK_INPUT(faces_coeff);
+  CHECK_INPUT(grad_output_list);
+  CHECK_INPUT(ftmesh_list);
+  CHECK_INPUT(xi_list);
+
+  return fourier3d_cuda_backward(
+      mesh_vertices,
+      mesh_faces,
+      faces_coeff,
+      grad_output_list,
+      ftmesh_list,
+      xi_list);
+}
+
+*/
+
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("forward_fourier3d_cpp", &fourier3d_forward, "Fourier3d forward");
+  m.def("backward_fourier3d_cpp", &fourier3d_backward, "Fourier3d backward");
+}
+```
+
+### deltamic/cpp/fourier3d_cuda_kernel.cu
+```
+#include <torch/extension.h>
+
+#include <cuda.h>
+#include <cuda_runtime.h>
+
+#include <vector>
+
+
+__forceinline__ torch::Tensor get_nonunit_triangle_normal(torch::Tensor mesh_vertices,torch::Tensor mesh_faces, size_t k){
+  return (mesh_vertices[mesh_faces[k][1]]-mesh_vertices[mesh_faces[k][0]]).cross(
+      mesh_vertices[mesh_faces[k][2]]-mesh_vertices[mesh_faces[k][0]]);
+}
+
+
+
+torch::Tensor get_internal_triangle_and_mesh_areas_and_edgenormals( torch::Tensor trisar, torch::Tensor edgenor, torch::Tensor gradmeshar, torch::Tensor mesh_vertices, torch::Tensor mesh_faces, torch::Tensor faces_coeff) 
+  {
+    size_t nt=mesh_faces.size(0);
+    torch::Tensor trinor = torch::zeros_like(mesh_vertices[0]);
+
+    for (size_t kt=0; kt<nt;kt++){
+        trinor = get_nonunit_triangle_normal(mesh_vertices,mesh_faces, kt);
+        trisar[kt] = trinor.norm();
+        trinor/=trisar[kt]; //unit triangle normal
+        trisar[kt]*=0.5*faces_coeff[kt];
+        edgenor[kt][0]=(mesh_vertices[mesh_faces[kt][2]]-mesh_vertices[mesh_faces[kt][1]]).cross(trinor);
+        edgenor[kt][1]=(mesh_vertices[mesh_faces[kt][0]]-mesh_vertices[mesh_faces[kt][2]]).cross(trinor);
+        edgenor[kt][2]=(mesh_vertices[mesh_faces[kt][1]]-mesh_vertices[mesh_faces[kt][0]]).cross(trinor);
+        edgenor[kt]*=faces_coeff[kt];
+        gradmeshar[mesh_faces[kt][0]]-=edgenor[kt][0]/2;
+        gradmeshar[mesh_faces[kt][1]]-=edgenor[kt][1]/2;
+        gradmeshar[mesh_faces[kt][2]]-=edgenor[kt][2]/2;
+    }
+    torch::Tensor meshar = trisar.sum();
+    return meshar;
+  }
+
+__forceinline__ torch::Tensor get_area_triangle(torch::Tensor mesh_vertices,torch::Tensor mesh_faces, size_t k){
+    return 0.5*(get_nonunit_triangle_normal(mesh_vertices,mesh_faces,k)).norm();
+}
+
+torch::Tensor get_internal_triangle_and_mesh_areas(torch::Tensor trisar, torch::Tensor mesh_vertices, torch::Tensor mesh_faces, torch::Tensor faces_coeff) 
+  {
+    size_t nt=mesh_faces.size(0);
+    for (size_t k=0;k<nt;k++)
+      {
+	trisar[k]+=get_area_triangle(mesh_vertices, mesh_faces, k)*faces_coeff[k];
+      }
+    torch::Tensor meshar = trisar.sum();
+    return meshar;
+  }
+
+  template <typename scalar_t>
+  __device__ __forceinline__ scalar_t dot_product(scalar_t a, scalar_t b, scalar_t c, scalar_t x, scalar_t y, scalar_t z) {
+    return a*x + b*y + c*z;
+}
+
+
+
+template <typename scalar_t>
+__device__ __forceinline__ c10::complex<scalar_t> f_expmit_f(scalar_t z) {
+  c10::complex<scalar_t> i_unit(0.0,1.0);
+  return exp(-i_unit*z);
+}
+
+
+template <typename scalar_t>
+__device__ __forceinline__ scalar_t square(scalar_t z) {
+  return z*z;
+}
+
+
+template <typename scalar_t>
+__device__ __forceinline__ c10::complex<scalar_t> grad_fourier_xi_tri_a_f(scalar_t xia,scalar_t xib,scalar_t xic,c10::complex<scalar_t> emixia,c10::complex<scalar_t> emixib,c10::complex<scalar_t> emixic,scalar_t Seps)
+{
+  scalar_t xiab=xib-xia;
+  scalar_t xibc=xic-xib;
+  scalar_t xica=xia-xic;
+  scalar_t xid;
+  c10::complex<scalar_t> ftxi;
+  c10::complex<scalar_t> i_unit(0.0,1.0);
+  c10::complex<scalar_t>  emixid(0.0,1.0);
+  c10::complex<scalar_t> mi_unit(0.0,-1.0);
+  c10::complex<scalar_t> gftxid(0.0,1.0);
+  c10::complex<scalar_t> gradftxia(0.0,1.0);
+
+
+  if ((abs(xiab)<=Seps&&abs(xibc)<=Seps)||(abs(xibc)<=Seps&&abs(xica)<=Seps)||(abs(xica)<=Seps&&abs(xiab)<=Seps)) {    
+    xid=(xia+xib+xic)/(scalar_t)3.0;
+    ftxi=f_expmit_f(xid)/(scalar_t)2.0;
+    gftxid=mi_unit*(ftxi)/(scalar_t)3.0;
+    gradftxia=gftxid;
+  }
+  else if (abs(xiab)<=Seps) {
+    xid=(xia+xib)/(scalar_t)2.0;
+    emixid=f_expmit_f(xid);
+    xid-=xic;
+    ftxi=(i_unit*(emixid)+(emixid-emixic)/xid)/xid;
+    gftxid=(emixid/(scalar_t)2.0-ftxi)/xid;
+    gradftxia=gftxid;
+  }
+  else if (abs(xibc)<=Seps) {
+    xid=(xib+xic)/(scalar_t)2.0;
+    emixid=f_expmit_f(xid);
+    xid-=xia;
+    ftxi=(i_unit*(emixid)+(emixid-emixia)/xid)/xid;
+    gftxid=(emixid/(scalar_t)2.0-ftxi)/xid;
+    gradftxia=mi_unit*(ftxi)-(scalar_t)2.0*gftxid;
+  }
+  else if (abs(xica)<=Seps) {
+    xid=(xic+xia)/(scalar_t)2.0;
+    emixid=f_expmit_f(xid);
+    xid-=xib;
+    ftxi=(i_unit*(emixid)+(emixid-emixib)/xid)/xid;
+    gftxid=(emixid/(scalar_t)2.0-ftxi)/xid;
+    gradftxia=gftxid;
+  }
+  else {
+    xiab=(scalar_t)1.0/xiab;
+    xibc=(scalar_t)1.0/xibc;
+    xica=(scalar_t)1.0/xica;
+    gradftxia= (xiab-xica-i_unit)*((xica*xiab)*emixia)+xiab*((xiab*xibc)*emixib)-xica*((xibc*xica)*emixic);
+  }
+  return gradftxia;
+}
+
+
+template <typename scalar_t>
+__device__ __forceinline__ c10::complex<scalar_t> grad_fourier_xi_tri_b_f(scalar_t xia,scalar_t xib,scalar_t xic,c10::complex<scalar_t> emixia,c10::complex<scalar_t> emixib,c10::complex<scalar_t> emixic,scalar_t Seps)
+{
+  c10::complex<scalar_t> ftxi;
+  scalar_t xiab=xib-xia;
+  scalar_t xibc=xic-xib;
+  scalar_t xica=xia-xic;
+  scalar_t xid;
+  c10::complex<scalar_t> i_unit(0.0,1.0);
+  c10::complex<scalar_t>  emixid(0.0,1.0);
+  c10::complex<scalar_t> mi_unit(0.0,-1.0);
+  c10::complex<scalar_t> gftxid(0.0,1.0);
+  c10::complex<scalar_t> gradftxib(0.0,1.0);
+
+  if ((abs(xiab)<=Seps&&abs(xibc)<=Seps)||(abs(xibc)<=Seps&&abs(xica)<=Seps)||(abs(xica)<=Seps&&abs(xiab)<=Seps)) {    
+    xid=(xia+xib+xic)/(scalar_t)3.0;
+    ftxi=f_expmit_f(xid)/(scalar_t)2.0;
+    gftxid=mi_unit*(ftxi)/(scalar_t)3.0;
+    gradftxib=gftxid;
+  }
+  else if (abs(xiab)<=Seps) {
+    xid=(xia+xib)/(scalar_t)2.0;
+    emixid=f_expmit_f(xid);
+    xid-=xic;
+    ftxi=(i_unit*(emixid)+(emixid-emixic)/xid)/xid;
+    gftxid=(emixid/(scalar_t)2.0-ftxi)/xid;
+    gradftxib=gftxid;
+  }
+  else if (abs(xibc)<=Seps) {
+    xid=(xib+xic)/(scalar_t)2.0;
+    emixid=f_expmit_f(xid);
+    xid-=xia;
+    ftxi=(i_unit*(emixid)+(emixid-emixia)/xid)/xid;
+    gftxid=(emixid/(scalar_t)2.0-ftxi)/xid;
+    gradftxib=gftxid;
+  }
+  else if (abs(xica)<=Seps) {
+    xid=(xic+xia)/(scalar_t)2.0;
+    emixid=f_expmit_f(xid);
+    xid-=xib;
+    ftxi=(i_unit*(emixid)+(emixid-emixib)/xid)/xid;
+    gftxid=(emixid/(scalar_t)2.0-ftxi)/xid;
+    gradftxib=mi_unit*(ftxi)-(scalar_t)2.0*gftxid;
+  }
+  else {
+    xiab=(scalar_t)1.0/xiab;
+    xibc=(scalar_t)1.0/xibc;
+    xica=(scalar_t)1.0/xica;
+    gradftxib= (xibc-xiab-i_unit)*((xiab*xibc)*emixib)+xibc*((xibc*xica)*emixic)-xiab*((xica*xiab)*emixia);
+  }
+  return gradftxib;
+}
+
+
+template <typename scalar_t>
+__device__ __forceinline__ c10::complex<scalar_t> grad_fourier_xi_tri_c_f(scalar_t xia,scalar_t xib,scalar_t xic,c10::complex<scalar_t> emixia,c10::complex<scalar_t> emixib,c10::complex<scalar_t> emixic,scalar_t Seps)
+{
+  c10::complex<scalar_t> ftxi;
+  scalar_t xiab=xib-xia;
+  scalar_t xibc=xic-xib;
+  scalar_t xica=xia-xic;
+  scalar_t xid;
+  c10::complex<scalar_t> i_unit(0.0,1.0);
+  c10::complex<scalar_t>  emixid(0.0,1.0);
+  c10::complex<scalar_t> mi_unit(0.0,-1.0);
+  c10::complex<scalar_t> gftxid(0.0,1.0);
+  c10::complex<scalar_t> gradftxic(0.0,1.0);
+
+  if ((abs(xiab)<=Seps&&abs(xibc)<=Seps)||(abs(xibc)<=Seps&&abs(xica)<=Seps)||(abs(xica)<=Seps&&abs(xiab)<=Seps)) {
+    xid=(xia+xib+xic)/(scalar_t)3.0;
+    ftxi=f_expmit_f(xid)/(scalar_t)2.0;
+    gftxid=mi_unit*(ftxi)/(scalar_t)3.0;
+    gradftxic=gftxid;
+  }
+  else if (abs(xiab)<=Seps) {
+    xid=(xia+xib)/(scalar_t)2.0;
+    emixid=f_expmit_f(xid);
+    xid-=xic;
+    ftxi=(i_unit*(emixid)+(emixid-emixic)/xid)/xid;
+    gftxid=(emixid/(scalar_t)2.0-ftxi)/xid;
+    gradftxic=mi_unit*(ftxi)-(scalar_t)2.0*gftxid;
+  }
+  else if (abs(xibc)<=Seps) {
+    xid=(xib+xic)/(scalar_t)2.0;
+    emixid=f_expmit_f(xid);
+    xid-=xia;
+    ftxi=(i_unit*(emixid)+(emixid-emixia)/xid)/xid;
+    gftxid=(emixid/(scalar_t)2.0-ftxi)/xid;
+    gradftxic=gftxid;
+  }
+  else if (abs(xica)<=Seps) {
+    xid=(xic+xia)/(scalar_t)2.0;
+    emixid=f_expmit_f(xid);
+    xid-=xib;
+    ftxi=(i_unit*(emixid)+(emixid-emixib)/xid)/xid;
+    gftxid=(emixid/(scalar_t)2.0-ftxi)/xid;
+    gradftxic=gftxid;
+  }
+  else {
+    xiab=(scalar_t)1.0/xiab;
+    xibc=(scalar_t)1.0/xibc;
+    xica=(scalar_t)1.0/xica;
+    gradftxic= (xica-xibc-i_unit)*((xibc*xica)*emixic)+xica*((xica*xiab)*emixia)-xibc*((xiab*xibc)*emixib);
+  }
+  return gradftxic;
+}
+
+
+
+
+template <typename scalar_t>
+__device__ __forceinline__ c10::complex<scalar_t> fourier_xi_tri_f(scalar_t xia,scalar_t xib,scalar_t xic,c10::complex<scalar_t> emixia,c10::complex<scalar_t> emixib,c10::complex<scalar_t> emixic,scalar_t Seps)
+{
+  c10::complex<scalar_t> ftxi;
+  scalar_t xiab=xib-xia;
+  scalar_t xibc=xic-xib;
+  scalar_t xica=xia-xic;
+  scalar_t xid;
+  c10::complex<scalar_t> i_unit(0.0,1.0);
+  c10::complex<scalar_t>  emixid(0.0,1.0);
+
+  
+  if ((abs(xiab)<=Seps&&abs(xibc)<=Seps)||(abs(xibc)<=Seps&&abs(xica)<=Seps)||(abs(xica)<=Seps&&abs(xiab)<=Seps)) {
+      xid=(xia+xib+xic)/(scalar_t)3.0;
+      ftxi=f_expmit_f(xid)/(scalar_t)2.0;
+    }
+    else if (abs(xiab)<=Seps) {
+      xid=(xia+xib)/(scalar_t)2.0;
+      emixid=f_expmit_f(xid);
+      xid-=xic;
+      ftxi=(i_unit*(emixid)+(emixid-emixic)/xid)/xid;
+    }
+    else if (abs(xibc)<=Seps) {
+      xid=(xib+xic)/(scalar_t)2.0;
+      emixid=f_expmit_f(xid);
+      xid-=xia;
+      ftxi=(i_unit*(emixid)+(emixid-emixia)/xid)/xid;
+    }
+    else if (abs(xica)<=Seps) {
+      xid=(xic+xia)/(scalar_t)2.0;
+      emixid=f_expmit_f(xid);
+      xid-=xib;
+      ftxi=(i_unit*(emixid)+(emixid-emixib)/xid)/xid;
+    }
+    else {
+
+      ftxi=emixia/(xiab*xica)+emixib/(xibc*xiab)+emixic/(xica*xibc);
+    }
+
+    return ftxi;
+};
+
+
+template <typename scalar_t>
+__global__ void Mesh_NUFT_kernel(size_t nv, size_t nt, long prodn,
+     torch::PackedTensorAccessor<scalar_t,2,torch::RestrictPtrTraits,size_t> xi_list,
+     torch::PackedTensorAccessor<long,2,torch::RestrictPtrTraits,size_t> tris,
+     torch::PackedTensorAccessor<scalar_t,2,torch::RestrictPtrTraits,size_t> nodes, 
+     torch::PackedTensorAccessor<scalar_t,1,torch::RestrictPtrTraits,size_t> trisar, 
+     torch::PackedTensorAccessor<c10::complex<scalar_t>,1,torch::RestrictPtrTraits,size_t> ftmesh_list,
+     scalar_t Seps){
+
+    long index = blockIdx.x * blockDim.x + threadIdx.x;
+    long stride = blockDim.x * gridDim.x;
+
+    for (long m = index;  m< prodn; m +=stride){
+       
+        scalar_t xic0 = xi_list[m][0];
+        scalar_t xic1 = xi_list[m][1];
+        scalar_t xic2 = xi_list[m][2];
+
+        scalar_t xix0;
+        scalar_t xix1;
+        scalar_t xix2;
+        
+        //loop on the triangles
+        for (long kt=0;kt<nt;kt++){
+            xix0 = dot_product(nodes[tris[kt][0]][0],nodes[tris[kt][0]][1],nodes[tris[kt][0]][2],xic0,xic1,xic2);
+            xix1 = dot_product(nodes[tris[kt][1]][0],nodes[tris[kt][1]][1],nodes[tris[kt][1]][2],xic0,xic1,xic2);
+            xix2 = dot_product(nodes[tris[kt][2]][0],nodes[tris[kt][2]][1],nodes[tris[kt][2]][2],xic0,xic1,xic2);
+            ftmesh_list[m]+=trisar[kt]*fourier_xi_tri_f(xix0,xix1,xix2,f_expmit_f(xix0),f_expmit_f(xix1),f_expmit_f(xix2),Seps);
+        }
+    }
+}
+
+
+template <typename scalar_t>
+__global__ void Grad_Mesh_NUFT_kernel(size_t nv, size_t nt, long prodn,long l,
+     torch::PackedTensorAccessor<scalar_t,2,torch::RestrictPtrTraits,size_t> xi_list,
+     torch::PackedTensorAccessor<long,2,torch::RestrictPtrTraits,size_t> tris,
+     torch::PackedTensorAccessor<scalar_t,2,torch::RestrictPtrTraits,size_t> nodes, 
+     torch::PackedTensorAccessor<scalar_t,1,torch::RestrictPtrTraits,size_t> trisar, 
+     torch::PackedTensorAccessor<scalar_t,3,torch::RestrictPtrTraits,size_t> w, 
+     torch::PackedTensorAccessor<scalar_t,2,torch::RestrictPtrTraits,size_t> gradmeshar, 
+     torch::PackedTensorAccessor<scalar_t,3,torch::RestrictPtrTraits,size_t> gradenergy, 
+     torch::PackedTensorAccessor<c10::complex<scalar_t>,1,torch::RestrictPtrTraits,size_t> grad_output_list, 
+     torch::PackedTensorAccessor<c10::complex<scalar_t>,1,torch::RestrictPtrTraits,size_t> ftmesh_list,
+     torch::PackedTensorAccessor<long,2,torch::RestrictPtrTraits,size_t> triangles_belonging_to_vertex_map, 
+     torch::PackedTensorAccessor<long,2,torch::RestrictPtrTraits,size_t> index_of_vertex_in_triangles, 
+     torch::PackedTensorAccessor<long,1,torch::RestrictPtrTraits,size_t> number_of_elements_inserted, 
+     scalar_t Seps)
+{
+    long index = blockIdx.x * blockDim.x + threadIdx.x;
+    long stride = blockDim.x * gridDim.x;
+    
+    for (long n = index;  n< l*nv; n +=stride){
+      long kv = n/l;
+      long r = n%l;
+
+      for (long m = (long) ((scalar_t)r*(scalar_t)prodn/(scalar_t)l); m< (long) (((scalar_t)r+(scalar_t)1)*(scalar_t)prodn/(scalar_t)l); m++){
+          scalar_t xic0 = xi_list[m][0];
+          scalar_t xic1 = xi_list[m][1];
+          scalar_t xic2 = xi_list[m][2];
+
+          c10::complex<scalar_t> gradftmesh_0(0.0,0.0);
+          c10::complex<scalar_t> gradftmesh_1(0.0,0.0);
+          c10::complex<scalar_t> gradftmesh_2(0.0,0.0);
+
+          scalar_t xix0;
+          scalar_t xix1;
+          scalar_t xix2;
+
+          c10::complex<scalar_t> gradftt;
+          c10::complex<scalar_t> ft;
+          for (long kt = 0; kt< number_of_elements_inserted[kv]; kt++){
+              //COMPUTE THE RELEVANT VALUES OF GRADFTMESH
+
+              long idx_tri = triangles_belonging_to_vertex_map[kv][kt];
+
+              xix0 = dot_product(nodes[tris[triangles_belonging_to_vertex_map[kv][kt]][0]][0],nodes[tris[triangles_belonging_to_vertex_map[kv][kt]][0]][1],nodes[tris[triangles_belonging_to_vertex_map[kv][kt]][0]][2],xic0,xic1,xic2);
+              xix1 = dot_product(nodes[tris[triangles_belonging_to_vertex_map[kv][kt]][1]][0],nodes[tris[triangles_belonging_to_vertex_map[kv][kt]][1]][1],nodes[tris[triangles_belonging_to_vertex_map[kv][kt]][1]][2],xic0,xic1,xic2);
+              xix2 = dot_product(nodes[tris[triangles_belonging_to_vertex_map[kv][kt]][2]][0],nodes[tris[triangles_belonging_to_vertex_map[kv][kt]][2]][1],nodes[tris[triangles_belonging_to_vertex_map[kv][kt]][2]][2],xic0,xic1,xic2);
+
+              if (index_of_vertex_in_triangles[kv][kt]==0){
+                  gradftt = grad_fourier_xi_tri_a_f(xix0,xix1,xix2,f_expmit_f(xix0),f_expmit_f(xix1),f_expmit_f(xix2),Seps);
+                  ft = fourier_xi_tri_f(xix0,xix1,xix2,f_expmit_f(xix0),f_expmit_f(xix1),f_expmit_f(xix2),Seps);
+                  
+                  gradftmesh_0+=gradftt*trisar[idx_tri]*xic0-ft*w[idx_tri][0][0];
+                  gradftmesh_1+=gradftt*trisar[idx_tri]*xic1-ft*w[idx_tri][0][1];
+                  gradftmesh_2+=gradftt*trisar[idx_tri]*xic2-ft*w[idx_tri][0][2];
+              }
+              
+              if (index_of_vertex_in_triangles[kv][kt]==1){
+                  gradftt = grad_fourier_xi_tri_b_f(xix0,xix1,xix2,f_expmit_f(xix0),f_expmit_f(xix1),f_expmit_f(xix2),Seps);
+                  ft = fourier_xi_tri_f(xix0,xix1,xix2,f_expmit_f(xix0),f_expmit_f(xix1),f_expmit_f(xix2),Seps);
+
+                  gradftmesh_0+=gradftt*trisar[idx_tri]*xic0-ft*w[idx_tri][1][0];
+                  gradftmesh_1+=gradftt*trisar[idx_tri]*xic1-ft*w[idx_tri][1][1];
+                  gradftmesh_2+=gradftt*trisar[idx_tri]*xic2-ft*w[idx_tri][1][2];
+              }
+              if (index_of_vertex_in_triangles[kv][kt]==2){
+                  gradftt = grad_fourier_xi_tri_c_f(xix0,xix1,xix2,f_expmit_f(xix0),f_expmit_f(xix1),f_expmit_f(xix2),Seps);
+                  ft = fourier_xi_tri_f(xix0,xix1,xix2,f_expmit_f(xix0),f_expmit_f(xix1),f_expmit_f(xix2),Seps);
+
+                  gradftmesh_0+=gradftt*trisar[idx_tri]*xic0-ft*w[idx_tri][2][0];
+                  gradftmesh_1+=gradftt*trisar[idx_tri]*xic1-ft*w[idx_tri][2][1];
+                  gradftmesh_2+=gradftt*trisar[idx_tri]*xic2-ft*w[idx_tri][2][2];
+              }
+          }
+
+          gradftmesh_0 -= ftmesh_list[m]*(gradmeshar[kv][0]);
+          gradftmesh_1 -= ftmesh_list[m]*(gradmeshar[kv][1]);
+          gradftmesh_2 -= ftmesh_list[m]*(gradmeshar[kv][2]);
+          
+          gradenergy[kv][r][0]+=gradftmesh_0.real()*grad_output_list[m].real() + gradftmesh_0.imag()*grad_output_list[m].imag();
+          gradenergy[kv][r][1]+=gradftmesh_1.real()*grad_output_list[m].real() + gradftmesh_1.imag()*grad_output_list[m].imag();
+          gradenergy[kv][r][2]+=gradftmesh_2.real()*grad_output_list[m].real() + gradftmesh_2.imag()*grad_output_list[m].imag();
+        }      
+    }
+}  
+
+template <typename scalar_t>
+__global__ void Additions_kernel(
+  long nv, 
+  torch::PackedTensorAccessor<scalar_t,3,torch::RestrictPtrTraits,size_t> gradenergy_big, 
+  torch::PackedTensorAccessor<scalar_t,2,torch::RestrictPtrTraits,size_t> gradenergy, 
+  long l){
+
+  long index = blockIdx.x * blockDim.x + threadIdx.x;
+  long stride = blockDim.x * gridDim.x;
+  
+  for (long n = index;  n<nv; n +=stride){
+    for(long r = 0; r<l; r++){
+      gradenergy[n][0]+=gradenergy_big[n][r][0];
+      gradenergy[n][1]+=gradenergy_big[n][r][1];
+      gradenergy[n][2]+=gradenergy_big[n][r][2];
+    }
+  }
+}
+
+
+
+
+torch::Tensor fourier3d_cuda_forward(torch::Tensor mesh_vertices, torch::Tensor mesh_faces, torch::Tensor faces_coeff, torch::Tensor xi_list) 
+  {
+    size_t nv=mesh_vertices.size(0);
+    size_t nt=mesh_faces.size(0);
+    
+    torch::Tensor trisar = torch::zeros({mesh_faces.size(0)},torch::TensorOptions().dtype(mesh_vertices.scalar_type()).device(mesh_vertices.device()));
+
+    torch::Tensor ftmesh_list;
+    if (mesh_vertices.dtype()==torch::kFloat32){
+      ftmesh_list = torch::zeros({xi_list.size(0)},torch::TensorOptions().dtype(torch::kComplexFloat).device(mesh_vertices.device()));
+    }
+    else if (mesh_vertices.dtype()==torch::kFloat64){
+      ftmesh_list = torch::zeros({xi_list.size(0)},torch::TensorOptions().dtype(torch::kComplexDouble).device(mesh_vertices.device()));
+    }
+    else {
+      
+    }
+    torch::Tensor meshar = get_internal_triangle_and_mesh_areas(trisar, mesh_vertices, mesh_faces,faces_coeff);
+    trisar*=2/meshar;
+
+    long prodn = xi_list.size(0);
+    
+    //RUN KERNEL
+    int blockSize = 512;
+    int numBlocks = (prodn + blockSize - 1) / blockSize;
+    
+    AT_DISPATCH_FLOATING_TYPES(xi_list.type(), "fourier3d_forward_cuda", ([&] {
+      Mesh_NUFT_kernel<scalar_t><<<numBlocks,blockSize>>>(nv,nt,prodn,
+      xi_list.packed_accessor<scalar_t,2,torch::RestrictPtrTraits,size_t>(),
+      mesh_faces.packed_accessor<long,2,torch::RestrictPtrTraits,size_t>(),
+      mesh_vertices.packed_accessor<scalar_t,2,torch::RestrictPtrTraits,size_t>(),
+      trisar.packed_accessor<scalar_t,1,torch::RestrictPtrTraits,size_t>(),
+      ftmesh_list.packed_accessor<c10::complex<scalar_t>,1,torch::RestrictPtrTraits,size_t>(),
+      sqrt(std::numeric_limits<scalar_t>::epsilon()));
+    }));
+
+    
+
+    cudaDeviceSynchronize();
+    
+  return ftmesh_list;
+}
+
+
+
+torch::Tensor fourier3d_cuda_backward(torch::Tensor mesh_vertices, torch::Tensor mesh_faces, torch::Tensor faces_coeff, torch::Tensor grad_output_list, torch::Tensor ftmesh_list, torch::Tensor xi_list) {
+  long nv = mesh_vertices.size(0);
+  long nt = mesh_faces.size(0);
+  long prodn = xi_list.size(0);
+  long l = 256;
+
+  
+  torch::Tensor gradenergy_big = torch::zeros({nv,l,3},torch::TensorOptions().dtype(mesh_vertices.dtype()).device(mesh_vertices.device()));
+  torch::Tensor gradenergy = torch::zeros({nv,3},torch::TensorOptions().dtype(mesh_vertices.dtype()).device(mesh_vertices.device()));
+  torch::Tensor trisar = torch::zeros({mesh_faces.size(0)},torch::TensorOptions().dtype(mesh_vertices.dtype()).device(mesh_vertices.device()));// list of internal triangle areas
+  torch::Tensor w = torch::zeros({mesh_faces.size(0),3,3},torch::TensorOptions().dtype(mesh_vertices.dtype()).device(mesh_vertices.device()));// list of internal edge normals (per triangle)
+  torch::Tensor gradmeshar = torch::zeros({mesh_vertices.size(0),3},torch::TensorOptions().dtype(mesh_vertices.dtype()).device(mesh_vertices.device()));
+  
+  
+  
+  torch::Tensor meshar =get_internal_triangle_and_mesh_areas_and_edgenormals(trisar, w,gradmeshar, mesh_vertices, mesh_faces,faces_coeff);
+
+  trisar*=2/meshar;
+  gradmeshar*=1/meshar;
+  w*=1/meshar;
+
+  torch::Tensor triangles_belonging_to_vertex_map = torch::zeros({nv,30}, torch::TensorOptions().dtype(torch::kLong).device(mesh_vertices.device()));//  Means that we are only accepting up to 30 triangles connected to one vertex.    //More than sufficient
+  torch::Tensor index_of_vertex_in_triangles = torch::zeros({nv,30}, torch::TensorOptions().dtype(torch::kLong).device(mesh_vertices.device()));
+  torch::Tensor number_of_elements_inserted = torch::zeros({nv}, torch::TensorOptions().dtype(torch::kLong).device(mesh_vertices.device()));
+
+  torch::Tensor vertex;
+  torch::Tensor nelm;
+  for (int i =0; i<nt; i++){
+      for (int j =0; j<3; j++){
+          vertex = mesh_faces[i][j];
+          nelm = number_of_elements_inserted[vertex];
+          triangles_belonging_to_vertex_map[vertex][nelm]=i;
+          index_of_vertex_in_triangles[vertex][nelm]=j;
+          number_of_elements_inserted[vertex]+=1;
+      }
+  }
+  
+  //RUN Kernel :
+  int blockSize = 32;
+  int numBlocks = (l*nv + blockSize - 1) / blockSize;
+
+
+  AT_DISPATCH_FLOATING_TYPES(xi_list.type(), "fourier3d_backward_cuda", ([&] {
+    Grad_Mesh_NUFT_kernel<scalar_t><<<numBlocks,blockSize>>>(nv,nt,prodn,l,
+    xi_list.packed_accessor<scalar_t,2,torch::RestrictPtrTraits,size_t>(),
+    mesh_faces.packed_accessor<long,2,torch::RestrictPtrTraits,size_t>(),
+    mesh_vertices.packed_accessor<scalar_t,2,torch::RestrictPtrTraits,size_t>(),
+    trisar.packed_accessor<scalar_t,1,torch::RestrictPtrTraits,size_t>(),
+    w.packed_accessor<scalar_t,3,torch::RestrictPtrTraits,size_t>(),
+    gradmeshar.packed_accessor<scalar_t,2,torch::RestrictPtrTraits,size_t>(),
+    gradenergy_big.packed_accessor<scalar_t,3,torch::RestrictPtrTraits,size_t>(),
+    grad_output_list.packed_accessor<c10::complex<scalar_t>,1,torch::RestrictPtrTraits,size_t>(),
+    ftmesh_list.packed_accessor<c10::complex<scalar_t>,1,torch::RestrictPtrTraits,size_t>(),
+    triangles_belonging_to_vertex_map.packed_accessor<long,2,torch::RestrictPtrTraits,size_t>(),
+    index_of_vertex_in_triangles.packed_accessor<long,2,torch::RestrictPtrTraits,size_t>(),
+    number_of_elements_inserted.packed_accessor<long,1,torch::RestrictPtrTraits,size_t>(),
+    sqrt(std::numeric_limits<scalar_t>::epsilon()));
+  }));
+  cudaDeviceSynchronize();
+
+
+  //Mix different results with each other
+  blockSize = 256;
+  numBlocks = (3*nv + blockSize - 1) / blockSize;
+  AT_DISPATCH_FLOATING_TYPES(xi_list.type(), "fourier3d_backward_cuda", ([&] {
+    Additions_kernel<scalar_t><<<numBlocks,blockSize>>>(nv,
+    gradenergy_big.packed_accessor<scalar_t,3,torch::RestrictPtrTraits,size_t>(),
+    gradenergy.packed_accessor<scalar_t,2,torch::RestrictPtrTraits,size_t>(),
+    l);
+  }));
+  cudaDeviceSynchronize();
+  
+  return gradenergy ;
+}
+```

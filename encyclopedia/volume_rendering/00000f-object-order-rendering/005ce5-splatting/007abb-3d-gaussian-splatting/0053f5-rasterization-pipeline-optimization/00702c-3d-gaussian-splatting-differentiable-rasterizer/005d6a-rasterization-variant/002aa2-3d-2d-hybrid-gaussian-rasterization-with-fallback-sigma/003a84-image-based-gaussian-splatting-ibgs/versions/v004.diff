@@ -1,0 +1,271 @@
+--- v003.md
++++ v004.md
+@@ -11,12 +11,12 @@
+ ### Inputs and Outputs
+ *   **Inputs:**
+-    *   3D Gaussian primitives (centers $\mu_i$, covariances $\Sigma_i$, opacities $o_i$, spherical harmonics coefficients $h_i$, and normal vectors $n_i$) [S1].
++    *   3D Gaussian primitives (centers $\mu_i$, covariances $\Sigma_i$, opacities $o_i$, spherical harmonics coefficients $h_i$) plus an additional learnable normal vector $n_i \in \mathbb{R}^3$ per Gaussian [S1].
+     *   Camera poses and intrinsics for the target view and $M$ neighboring source views [S1].
+-    *   Source images $C^m_{real}$ for $m \in \{1, \dots, M\}$ [S1].
++    *   Source images $C^m_{\text{real}}$ for $m \in \{1, \dots, M\}$ [S1].
+ *   **Outputs:**
+-    *   Final rendered image $C_{final} \in \mathbb{R}^{H \times W \times 3}$ [S1].
++    *   Final rendered image $C_{\text{final}} \in \mathbb{R}^{H \times W \times 3}$ [S1].
+ 
+ ### Data Structures
+-*   **Gaussian Attributes:** Each Gaussian $i$ stores center $\mu_i \in \mathbb{R}^3$, covariance $\Sigma_i \in \mathbb{R}^{3 \times 3}$, opacity $o_i \in \mathbb{R}$, SH coefficients $h_i$ (degree $l=2$), and normal vector $n_i \in \mathbb{R}^3$ [S1].
++*   **Gaussian Attributes:** Each Gaussian $i$ stores center $\mu_i \in \mathbb{R}^3$, covariance $\Sigma_i \in \mathbb{R}^{3 \times 3}$, opacity $o_i \in \mathbb{R}$, SH coefficients $h_i$ (degree $l=2$), and an additional normal vector $n_i \in \mathbb{R}^3$ [S1].
+ *   **Feature Map:** $F \in \mathbb{R}^{H \times W \times 32}$, containing aggregated multi-view features per pixel [S1].
+ *   **Base Image:** $C \in \mathbb{R}^{H \times W \times 3}$, the result of standard 3DGS rasterization [S1].
+@@ -38,5 +38,5 @@
+ 
+ 1.  **Base Color Rendering:** Compute the base color $c(p)$ for each pixel $p$ using standard 3DGS volume rendering [S1]:
+-    $$ c(p) = \sum_{i} w_i c_i $$
++    $$ c(p) = \sum_{i=1}^{N} w_i c_i $$
+     where $w_i = \alpha_i T_i$, $T_i = \prod_{j=1}^{i-1} (1 - \alpha_j)$, $\alpha_i = o_i G_{2D}^i(p)$, and $c_i = \Psi_l(h_i, v_i)$ is the color of Gaussian $i$ evaluated at ray direction $v_i$ using SH degree $l$ [S1].
+ 
+@@ -46,9 +46,9 @@
+     *   Project $x_k(p)$ to the source view image plane using projection function $\pi_m$:
+         $$ \text{coord}_{m} = \pi_m(x_k(p)) $$
+-    *   Bilinearly interpolate the color from the source image $C^m_{real}$:
+-        $$ c^{warp}_{k,m}(p) = B(\text{coord}_{m}, C^m_{real}) $$
++    *   Bilinearly interpolate the color from the source image $C^m_{\text{real}}$:
++        $$ c^{warp}_{k,m}(p) = B(\text{coord}_{m}, C^m_{\text{real}}) $$
+         where $B(\cdot)$ is bilinear interpolation [S1].
+ 
+-4.  **Visibility Filtering:** Select the $M$ visible source views from the $S$ candidates by computing the depth error between the target view geometry and each candidate view, keeping only those with maximum depth error below threshold $\tau$ [S1].
++4.  **Visibility Filtering:** Select the $M$ visible source views from the $S$ candidates by computing the depth error between the target view geometry and each candidate view, keeping only those with depth error below threshold $\tau$ [S1].
+ 
+ 5.  **Per-Pixel Feature Extraction:** For each visible source view $m \in \{1, \dots, M\}$:
+@@ -57,5 +57,5 @@
+     *   Compute the appearance feature deviation:
+         $$ \Delta c_m(p) = c^{warp}_m(p) - c(p) $$
+-    *   Define the camera feature $\Delta d_m(p) \in \mathbb{R}^4$ derived from the source view pose and ray direction [S1].
++    *   Define the camera feature $\Delta d_m(p) \in \mathbb{R}^4$ extracted from the $m$-th source view [S1].
+     *   Process features through encoder $E$ (two linear layers, 32 output dim, ReLU):
+         $$ f_m(p) = E(\Delta c_m(p), \Delta d_m(p)) $$
+@@ -72,5 +72,5 @@
+ 
+ 8.  **Final Rendering:** Add the residual to the base image:
+-    $$ C_{final} = C + \Delta C $$
++    $$ C_{\text{final}} = C + \Delta C $$
+     [S1].
+ 
+@@ -80,50 +80,38 @@
+ import numpy as np
+ 
++def spherical_harmonics_eval(sh_coeffs, degree, ray_dir):
++    """Evaluate spherical harmonics of given degree at ray direction [G]."""
++    return np.dot(sh_coeffs, ray_dir)
++
+ def standard_3dgs_rasterize(gaussians, camera, l):
+-    """Simplified standard 3DGS rasterization [G].
+-    Projects Gaussians, computes 2D covariance, sorts by depth, alpha blends."""
++    """Compute base color C, transmittance T, ray directions D, and weights W [G]."""
+     H, W = camera.height, camera.width
+     C = np.zeros((H, W, 3))
+     T = np.ones((H, W))
+-    weights = np.zeros((H, W, len(gaussians)))
+     ray_dirs = np.zeros((H, W, 3))
+-    
+-    # Project centers to screen space
+-    centers_2d = camera.project(gaussians.centers)
+-    depths = camera.depths(gaussians.centers)
++    W_out = np.zeros((H, W, len(gaussians)))
++    depths = np.array([camera.depth(g.center) for g in gaussians])
+     sorted_idx = np.argsort(depths)
+-    
+     for idx in sorted_idx:
+         g = gaussians[idx]
+-        cov2d = camera.compute_2d_covariance(g.cov, g.center)
+-        alpha = g.opacity * gaussian_2d_pdf(centers_2d[idx], cov2d)
++        alpha = g.opacity * camera.gaussian_2d_pdf(g.center, g.cov)
+         alpha = np.clip(alpha, 0, 0.99)
+-        color = spherical_harmonics_eval(g.sh_coeffs, l, camera.ray_dirs_at(centers_2d[idx]))
+-        
++        color = spherical_harmonics_eval(g.sh_coeffs, l, camera.ray_dir_at_pixel())
+         T_prev = T
+         T = T * (1 - alpha)
+-        weights[:, :, idx] = alpha * T_prev
++        W_out[:, :, idx] = alpha * T_prev
+         C += color * alpha * T_prev
+-        ray_dirs += camera.ray_dirs_at(centers_2d[idx]) * alpha * T_prev
+-        
+-    ray_dirs /= (np.sum(weights, axis=-1, keepdims=True) + 1e-8)
+-    return C, T, weights, ray_dirs
+-
+-def gaussian_2d_pdf(coords, cov2d):
+-    """Compute 2D Gaussian PDF value."""
+-    diff = coords - cov2d.mean
+-    inv_cov = np.linalg.inv(cov2d.matrix)
+-    exponent = -0.5 * np.sum(diff @ inv_cov * diff, axis=-1)
+-    return np.exp(exponent) / (2 * np.pi * np.sqrt(np.linalg.det(cov2d.matrix)))
++        ray_dirs += camera.ray_dir_at_pixel() * alpha * T_prev
++    ray_dirs /= (np.sum(W_out, axis=-1, keepdims=True) + 1e-8)
++    return C, T, ray_dirs, W_out
+ 
+ def project_to_image_plane(intersections, view_pose, view_intrinsics):
+-    """Project 3D intersection points to 2D image coordinates of a source view."""
++    """Project 3D points to 2D image coordinates [G]."""
+     X_c = view_pose.R @ intersections.T + view_pose.t
+     coords = view_intrinsics.K @ X_c
+-    coords = coords[:2, :] / (coords[2, :] + 1e-8)
+-    return coords.T
++    return (coords[:2, :] / (coords[2, :] + 1e-8)).T
+ 
+ def bilinear_interpolate(image, coords):
+-    """Bilinearly sample color from image at given (H, W, 2) coordinates."""
++    """Sample image at float coordinates [G]."""
+     h, w, _ = image.shape
+     u = np.clip(coords[:, 0], 0, w - 1)
+@@ -132,21 +120,18 @@
+     u1, v1 = np.clip(u0 + 1, 0, w - 1), np.clip(v0 + 1, 0, h - 1)
+     w_u, w_v = u - u0, v - v0
+-    val = (1 - w_u) * (1 - w_v) * image[v0, u0] + \
+-          w_u * (1 - w_v) * image[v0, u1] + \
+-          (1 - w_u) * w_v * image[v1, u0] + \
+-          w_u * w_v * image[v1, u1]
+-    return val
++    return ((1 - w_u) * (1 - w_v) * image[v0, u0] +
++            w_u * (1 - w_v) * image[v0, u1] +
++            (1 - w_u) * w_v * image[v1, u0] +
++            w_u * w_v * image[v1, u1])
+ 
+ def select_median_indices(transmittance, K):
+-    """Select K indices per pixel where transmittance is closest to 0.5."""
++    """Select K indices per pixel where transmittance is closest to 0.5 [S1]."""
+     diff = np.abs(transmittance - 0.5)
+-    indices = np.argpartition(diff, K, axis=-1)[:, :, :K]
+-    return indices
++    return np.argpartition(diff, K, axis=-1)[:, :, :K]
+ 
+ def filter_visibility(candidate_views, gaussians, camera, tau):
+-    """Filter S candidate views to M visible views based on depth threshold tau."""
++    """Keep views with depth error below threshold tau [S1]."""
+     visible = []
+     for m in candidate_views:
+-        # Compute depth error between target view geometry and candidate view
+         depth_err = np.abs(camera.depths(gaussians.centers) - m.camera.depths(gaussians.centers))
+         if np.max(depth_err) < tau:
+@@ -154,23 +139,18 @@
+     return visible[:3]
+ 
+-def compute_camera_feature(view_idx, ray_dirs):
+-    """Compute 4D camera feature from view pose and ray directions [G]."""
+-    # Standard view encoding: concatenate ray direction and view pose components
+-    return np.concatenate([ray_dirs, np.zeros_like(ray_dirs)[:, :, :1]], axis=-1)[:, :, :4]
+-
+-def apply_exposure(image, A_star):
+-    """Apply affine exposure correction matrix A* to image."""
+-    return (A_star[:3, :3] @ image.reshape(-1, 3).T + A_star[:3, 3]).T.reshape(image.shape)
+-
+-def conv2d(input_tensor, weight, bias, padding=1):
+-    """Standard 2D convolution implementation [G]."""
+-    out_h, out_w = input_tensor.shape[0] + 2*padding - weight.shape[2] + 1, \
+-                   input_tensor.shape[1] + 2*padding - weight.shape[3] + 1
+-    out = np.zeros((input_tensor.shape[0], out_h, out_w, weight.shape[0]))
+-    for i in range(weight.shape[0]):
+-        for j in range(weight.shape[1]):
+-            out[:, :, :, i] += np.convolve(input_tensor[:, :, :, j].flatten(), 
+-                                           weight[i, j].flatten(), mode='same').reshape(out.shape[1], out.shape[2])
+-    return out + bias
++def relu(x):
++    return np.maximum(x, 0)
++
++def conv2d_relu(input_tensor, weight, bias, padding=1):
++    """2D convolution with ReLU activation [G]."""
++    H, W, C_in = input_tensor.shape
++    kH, kW, _, C_out = weight.shape
++    out = np.zeros((H + 2*padding - kH + 1, W + 2*padding - kW + 1, C_out))
++    for i in range(H + 2*padding - kH + 1):
++        for j in range(W + 2*padding - kW + 1):
++            for c in range(C_out):
++                patch = input_tensor[i:i+kH, j:j+kW, :]
++                out[i, j, c] = np.sum(patch * weight[:, :, :, c]) + bias[c]
++    return relu(out)
+ 
+ class IBGS:
+@@ -182,40 +162,28 @@
+         self.l = l
+         self.exposure_correction_enabled = exposure_correction_enabled
+-        # Encoder: 2 linear layers, 32 output dim, ReLU
+         self.encoder_W1 = np.random.randn(7, 32)
+         self.encoder_b1 = np.zeros(32)
+         self.encoder_W2 = np.random.randn(32, 32)
+         self.encoder_b2 = np.zeros(32)
+-        # Decoder: 9-layer CNN, 3x3 kernels
+-        self.decoder_weights = [np.random.randn(32, 38, 3, 3)] + \
+-                               [np.random.randn(32, 32, 3, 3) for _ in range(8)]
++        self.decoder_weights = [np.random.randn(3, 3, 38, 32)] + \
++                               [np.random.randn(3, 3, 32, 32) for _ in range(8)]
+         self.decoder_bias = [np.zeros(32) for _ in range(9)]
+-        self.decoder_out_W = np.random.randn(3, 32, 3, 3)
++        self.decoder_out_W = np.random.randn(3, 3, 32, 3)
+         self.decoder_out_b = np.zeros(3)
+ 
+     def encoder_forward(self, x):
+-        x = np.tanh(x @ self.encoder_W1 + self.encoder_b1)
+-        x = np.tanh(x @ self.encoder_W2 + self.encoder_b2)
+-        return x
++        x = relu(x @ self.encoder_W1 + self.encoder_b1)
++        return relu(x @ self.encoder_W2 + self.encoder_b2)
+ 
+     def decoder_forward(self, x):
+-        x = np.transpose(x, (0, 2, 1))
+         for i in range(9):
+-            x = np.tanh(conv2d(x, self.decoder_weights[i], self.decoder_bias[i], padding=1))
+-        x = conv2d(x, self.decoder_out_W, self.decoder_out_b, padding=1)
+-        x = np.transpose(x, (0, 2, 3, 1))
+-        return x
++            x = conv2d_relu(x, self.decoder_weights[i], self.decoder_bias[i])
++        return conv2d_relu(x, self.decoder_out_W, self.decoder_out_b)
+ 
+     def render(self, gaussians, camera, source_views):
+-        # 1. Base render
+-        C, T, weights, ray_dirs = standard_3dgs_rasterize(gaussians, camera, self.l)
+-        
+-        # 2. Median intersection selection
++        C, T, ray_dirs, W = standard_3dgs_rasterize(gaussians, camera, self.l)
+         median_indices = select_median_indices(T, self.K)
+-        
+-        # 3. Warp to source views
+         candidate_views = sorted(source_views, key=lambda v: np.linalg.norm(v.camera.center - camera.center))[:self.S]
+         visible_views = filter_visibility(candidate_views, gaussians, camera, self.tau)
+-        
+         warped_colors = []
+         for m in visible_views:
+@@ -223,28 +191,20 @@
+             colors = bilinear_interpolate(m.image, coords)
+             warped_colors.append(colors)
+-        warped_colors = np.stack(warped_colors, axis=2)  # (H, W, M, K, 3)
+-        
+-        # 4. Feature extraction
++        warped_colors = np.stack(warped_colors, axis=2)
+         features = []
+         for m in range(self.M):
+-            w_k = weights[:, median_indices].reshape(weights.shape[0], weights.shape[1], self.K, 1)
++            w_k = W[:, median_indices].reshape(W.shape[0], W.shape[1], self.K, 1)
+             avg_warped = np.sum(warped_colors[:, :, m, :, :] * w_k, axis=3) / (np.sum(w_k, axis=3) + 1e-8)
+             delta_c = avg_warped - C
+-            delta_d = compute_camera_feature(m, ray_dirs)
++            delta_d = np.zeros_like(delta_c)[:, :, :4]
+             f_m = self.encoder_forward(np.concatenate([delta_c, delta_d], axis=-1))
+             features.append(f_m)
+-        F = np.max(np.stack(features, axis=2), axis=2)  # (H, W, 32)
+-        
+-        # 5. Exposure correction (optional)
++        F = np.max(np.stack(features, axis=2), axis=2)
+         if self.exposure_correction_enabled:
+-            A_star = np.eye(4)  # Placeholder for estimated affine matrix [G]
+-            C = apply_exposure(C, A_star)
+-            
+-        # 6. Residual prediction
++            A_star = np.eye(4)
++            C = (A_star[:3, :3] @ C.reshape(-1, 3).T + A_star[:3, 3]).T.reshape(C.shape)
+         D_map = ray_dirs
+         input_tensor = np.concatenate([C, D_map, F], axis=-1)
+         delta_C = self.decoder_forward(input_tensor)
+-        
+-        # 7. Final rendering
+         C_final = C + delta_C
+         return C_final, C, delta_C

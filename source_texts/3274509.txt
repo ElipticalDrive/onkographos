@@ -1,0 +1,476 @@
+Quickly and easily use TensorRT inside of Python with support for models out-of-the-box - feat: PromptableSegmenter task type with MobileSAM by justincdavis · Pull Request #431 · justincdavis/trtutils
+
+feat: PromptableSegmenter task type with MobileSAM by justincdavis · Pull Request #431 · justincdavis/trtutils · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+justincdavis
+commented
+Nov 23, 2026
+Copy link
+Copy Markdown
+Owner
+What
+feat: PromptableSegmenter task type with MobileSAM (roadmap row 4.1), on main (uses #415's
+exporter registry and #416's "pad" resize).
+SAM-style promptable segmentation (points / boxes in, masks out) as two TensorRT engines:
+image.ImageEncoder(ImageModel, ImageEncoderInterface): a full peer image model (standard
+preprocess / postprocess / run / get_image_embeddings / end2end), default
+resize_method="pad", ImageNet mean/std on 0-1 (equal to SAM's pixel mean/std), plus
+encode(image) -> (device embeddings, ratios, padding) which leaves the embeddings on the GPU.
+Schema ImageEncoderOutputSchema.SAM = ("image_embeddings",).
+image.MaskDecoder: not an ImageModel (no image input); owns a TRTEngine (optionally on
+another model's stream), inputs bound by name through MaskDecoderInputSchema.SAM, outputs
+ordered by MaskDecoderOutputSchema.SAM. infer(embeddings, point_coords, point_labels) (one
+engine call, checked against the profile) and postprocess(...). CUDA graphs on and
+shape_contexts=4 by default (best measured).
+image.PromptableSegmenter (plain composite like OCR): set_image(image),
+predict(points=None, labels=None, boxes=None, *, multimask=None, mask_thres=None),
+end2end(image, ...), __call__. Returns list[PromptMask], PromptMask = ((H, W) uint8 mask, predicted IoU) (new alias in image/types.py). set_image copies the embeddings into a
+composite-owned device buffer, so later encoder runs cannot overwrite them and decoder graphs
+see a stable address.
+Prompts are in original image pixels (preprocessors.encode_prompts): p * ratio + padding;
+boxes become two points labelled 2 / 3; a box-less prompt gets SAM's (0, 0) / -1 padding
+point; boxes (K, 4) give K masks, run in chunks of the decoder profile's max prompt sets
+(never padded with extra points). labels default to foreground.
+Mask postprocess (postprocessors.postprocess_prompt_masks, CPU): multimask picks the best
+predicted IoU among masks 1..3, single mask is index 0; upsample 256 -> 1024, crop the image
+region, resize to the image, threshold (mask_thres, default 0.0).
+models.MobileSAMEncoder(ImageEncoder, Model) (fp16 default), models.MobileSAMDecoder(MaskDecoder, Model)
+(_fp16 = False, build() override with profile min (1, 1, 2), opt (1, 2, 2), max
+(batch_size, max_points, 2), defaults 4 / 8), models.MobileSAM(PromptableSegmenter) taking
+encoder_engine / decoder_engine; the decoder shares the encoder's stream.
+Download: mobile_sam_encoder / mobile_sam_decoder (configs mobile_sam_encoder.json /
+mobile_sam_decoder.json, Apache-2.0), one exporter export_mobile_sam in EXPORTERS: clones
+ChaoningZhang/MobileSAM at f706ad9c (the checkpoint is in the repo), patches both
+LayerNorm2d classes to F.layer_norm (exported as LayerNormalization; without it the fp16
+encoder is garbage), legacy exporter at opset 17, onnxslim. Encoder static (1, 3, 1024, 1024);
+decoder dynamic num_prompts / num_points, all four low-res masks + IoU, no in-graph upscale.
+Deps model_deps/mobile_sam.txt.
+Model._input_tensors kinds may be a tuple of trailing dims ((batch, *dims)), used by the
+decoder; the base annotation is list[tuple[str, Any]] so the existing str-only subclasses stay
+valid under ty.
+Benchmark: TaskModel.inputs (extra end2end args), mobile_sam registered with a fixed box
+on the bus in street.jpg; composite parts generalized (spec.task == "ocr" keeps OCR's
+special cases), encode attributed to the infer stage.
+Docs: docs/models.rst (task section, download list, licence row), README, docs/index.rst,
+examples/image/promptable_segmenter.py + docs/examples/promptable_segmenter.rst, CHANGELOG.
+Follow-ups for main (one commit each): MobileSAMDecoder.build takes feat(models): (H, W) imgsz and dynamic-batch profiles in Model.build/download #417's
+imgsz: int | tuple[int, int] | None (a tuple raises TypeError) and accepts and ignores
+dynamic_batch (its prompt-set dimension is always dynamic), as the PP-OCR overrides do; the
+MaskDecoder shape_contexts docstring says a single context serves every shape before
+TensorRT 10 (fix: shape_contexts and OCR width_bucket fail on TensorRT 8.6 #430).
+Why
+Roadmap Plan 4 (PromptableSegmenter), first model family. Design follows Prototype 2 results.
+Tests
+Accuracy (RTX 5080, TensorRT 10.15)
+6 cases per image (5 tracked images + a square crop of street.jpg) x 4 prompts (point, box,
+point + box, 4 points = 5 decoder points), library API end to end. "vs ref" = mask IoU against
+PyTorch SamPredictor (MobileSAM upstream); "vs ORT" = against onnxruntime on the same ONNX
+with the identical preprocessed tensor (CPU preprocessor) and prompts. n = 24 per row.
+Engines
+Pre
+Mode
+vs ref min
+vs ref mean
+vs ORT min
+vs ORT mean
+ORT
+cpu
+multi
+0.9677
+0.9929
+-
+-
+ORT
+cpu
+single
+0.8081
+0.9789
+-
+-
+enc fp16 + dec fp32 (default)
+cpu
+multi
+0.9671
+0.9930
+0.9942
+0.9994
+enc fp16 + dec fp32 (default)
+cpu
+single
+0.8141
+0.9787
+0.9919
+0.9988
+enc fp16 + dec fp32 (default)
+cuda
+multi
+0.9689
+0.9923
+0.9861
+0.9985
+enc fp16 + dec fp32 (default)
+cuda
+single
+0.8090
+0.9790
+0.9935
+0.9983
+fp32 + fp32
+cpu
+multi
+0.9674
+0.9930
+0.9965
+0.9997
+fp32 + fp32
+cpu
+single
+0.8059
+0.9788
+0.9973
+0.9996
+fp32 + fp32
+cuda
+multi
+0.9680
+0.9923
+0.9870
+0.9986
+fp32 + fp32
+cuda
+single
+0.7997
+0.9782
+0.9889
+0.9980
+Multimask >= 0.95 vs the reference on every case in every configuration (target met). The only
+sub-0.95 cases are the two known single-mask ones (street 4-point, cars point: 0.80-0.85), and
+onnxruntime has them too (0.808 / 0.848): they come from cv2 linear vs PIL antialiased resize
+of heavily downscaled images (proposed 0.5), not TensorRT.
+Per image, multimask min vs ref (default engines, cuda): horse 0.9992, people 0.9959, street
+0.9971, cars 0.9876, aerial 0.9689, street_sq 0.9770.
+Latency (1080p street.jpg, RTX 5080, default engines, median of 300)
+cuda pre
+cpu pre
+set_image (encoder incl. preprocess + embedding copy)
+1.84 ms
+4.06 ms
+predict 1 box
+1.13 ms
+1.12 ms
+predict 1 point
+1.12 ms
+1.10 ms
+predict 4 boxes
+3.75 ms
+3.90 ms
+predict alternating 2 / 3 / 5 points
+1.15 ms
+1.18 ms
+end2end 1 box
+3.21 ms
+5.42 ms
+predict includes the CPU mask postprocess at 1080p (the decoder engine alone measured ~0.65 ms
+in the prototype).
+Suites
+All on the RTX 5080 (TensorRT 10.15), PYTHONPATH=src, after the rebuild on main:
+make fix && make typecheck: clean.
+make test-cov-cpu: 893 passed, 316 skipped, 6 xfailed; coverage check passed. New CPU test
+file tests/image/test_promptable.py is in ci/run_cpu_tests.sh.
+tests/download tests/image tests/models: 3635 passed, 3351 skipped, 15 xfailed.
+Full suite: 5141 passed, 3464 skipped, 15 xfailed, 1 failed:
+tests/inspect/test_inspect.py::test_inspect_placement[gpu-conv], the known failure on main.
+Before the rebuild: example examples/image/promptable_segmenter.py ran end to end (point, box,
+and YOLOv8n detection boxes -> masks on data/horse.jpg); benchmark run.py tasks --model mobile_sam end2end median 3.44 ms with the cuda preprocessor (preprocess 0.61, infer 2.08,
+postprocess 0.69, extract 0.09) and 6.06 ms with cpu.
+Jetson
+Jetson AGX Orin, TensorRT 8.6.2 (first pass, before the rebuild): encoders and decoders build; default engines (FP16 encoder, FP32 decoder) match onnxruntime (embedding cosine >= 0.99997, box-prompt mask IoU >= 0.9988); MobileSAM end2end with a box 20.8 ms, predict 4.2 ms; SAM ViT-B 157 ms, ViT-L 384 ms. The only failures were 12 tests that changed the prompt shape, caused by the shape_contexts bug fixed on main by #430; a re-run with that fix is in progress.
+Not verified
+tests/download/test_exporters_network.py MobileSAM cases (network-marked) were not run as a
+test; the same export was run by hand through python -m trtutils download for both parts.
+Accuracy of the Model.download default-simplify ONNX (polygraphy + onnxslim on top of the
+exporter's onnxslim) was not compared; it built and ran in the benchmark only. The accuracy
+tables use the CLI export (no extra simplify).
+🤖 Generated with Claude Code
+justincdavis
+force-pushed
+the
+feat/promptable-segmenter-mobilesam
+branch
+from
+3f64343 to
+6116d6d
+Compare
+November 23, 2026 07:06
+justincdavis
+temporarily deployed
+to
+pypi
+November 23, 2026 07:06 — with
+GitHub Actions
+Inactive
+This was referenced Nov 23, 2026
+feat: SAM ViT-B and ViT-L promptable segmenters
+#432
+Merged
+feat: SAM 2.1 promptable segmenters (image mode)
+#433
+Merged
+justincdavis
+commented
+Nov 23, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+TensorRT 8.6 run (Jetson AGX Orin, JetPack R36.3) of the whole promptable-segmenter stack: feat/sam2 at dbd44ab (the pre-rebuild commit, which contains this PR, #432 and #433) with the shape_contexts fix that is now on main (#430).
+tests/models/test_promptable_segmenters.py tests/image/test_promptable.py: 106 passed, 0 failed, 30 skipped (SAM 2.1 base+ and large were not uploaded).
+The 12 failures of the first pass (test_predict_matches_end2end, test_varying_point_counts, test_more_boxes_than_profile) are gone: before TensorRT 10 the decoder now runs every prompt shape on one context.
+First-pass accuracy on the device stands: encoders and decoders match onnxruntime (embedding cosine >= 0.99997, box-prompt mask IoU >= 0.9988).
+justincdavis
+force-pushed
+the
+feat/promptable-segmenter-mobilesam
+branch
+from
+6116d6d to
+9f64dc6
+Compare
+December 5, 2026 23:34
+justincdavis
+temporarily deployed
+to
+pypi
+December 5, 2026 23:34 — with
+GitHub Actions
+Inactive
+justincdavis
+added this pull request to stack #466
+December 5, 2026 23:59
+justincdavis
+force-pushed
+the
+feat/promptable-segmenter-mobilesam
+branch
+from
+9f64dc6 to
+cab3183
+Compare
+December 6, 2026 00:00
+justincdavis
+temporarily deployed
+to
+pypi
+December 6, 2026 00:00 — with
+GitHub Actions
+Inactive
+justincdavis
+force-pushed
+the
+feat/promptable-segmenter-mobilesam
+branch
+from
+cab3183 to
+32fd1f7
+Compare
+December 6, 2026 00:38
+justincdavis
+temporarily deployed
+to
+pypi
+December 6, 2026 00:38 — with
+GitHub Actions
+Inactive
+justincdavis
+force-pushed
+the
+feat/promptable-segmenter-mobilesam
+branch
+from
+32fd1f7 to
+9b7122f
+Compare
+December 6, 2026 00:47
+justincdavis
+temporarily deployed
+to
+pypi
+December 6, 2026 00:47 — with
+GitHub Actions
+Inactive
+justincdavis
+force-pushed
+the
+feat/promptable-segmenter-mobilesam
+branch
+from
+9b7122f to
+61bfe77
+Compare
+December 6, 2026 00:51
+justincdavis
+temporarily deployed
+to
+pypi
+December 6, 2026 00:51 — with
+GitHub Actions
+Inactive
+justincdavis
+force-pushed
+the
+feat/promptable-segmenter-mobilesam
+branch
+from
+61bfe77 to
+224dc13
+Compare
+December 6, 2026 00:55
+justincdavis
+temporarily deployed
+to
+pypi
+December 6, 2026 00:55 — with
+GitHub Actions
+Inactive
+justincdavis
+and others
+added 7 commits
+December 5, 2026 16:57
+feat: PromptableSegmenter task type with MobileSAM
+…
+02c8af7
+```
+SAM-style promptable segmentation (points / boxes in, masks out) as two
+TensorRT engines:
+
+- image.ImageEncoder: peer ImageModel (default resize "pad") with
+  encode(), which leaves the embeddings on the GPU.
+- image.MaskDecoder: owns the decoder TRTEngine, inputs bound by name
+  through MaskDecoderInputSchema; infer() + postprocess().
+- image.PromptableSegmenter: set_image / predict / end2end returning
+  PromptMask (mask, predicted IoU) per box; prompts in image pixels,
+  boxes batched in chunks of the decoder profile.
+- preprocessors.encode_prompts, postprocessors.postprocess_prompt_masks.
+- models.MobileSAMEncoder / MobileSAMDecoder / MobileSAM; downloads
+  mobile_sam_encoder / mobile_sam_decoder via export_mobile_sam (pinned
+  upstream commit, LayerNorm2d exported as LayerNormalization so the
+  fp16 encoder stays accurate).
+- Model._input_tensors accepts a tuple of trailing dims.
+- Benchmark task entry with a fixed box prompt; docs, example, tests.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+fix(promptable-segmenter-mobilesam): MobileSAMDecoder.build accepts the
+…
+dcd2455
+```
+#417 imgsz type
+
+#417 widens Model.build's imgsz to int | tuple[int, int] | None; the decoder
+override narrowed it to int | None, which ty rejects as a Liskov violation.
+Widen the annotation and raise TypeError for a (height, width) tuple, as
+#417 does for the PP-OCR overrides.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+fix(promptable-segmenter-mobilesam): MobileSAMDecoder.build accepts d…
+…
+d3d05ba
+```
+…ynamic_batch
+
+#417 makes Model.build pass dynamic_batch along; the decoder override forwarded
+it through **kwargs to build_engine, which rejects it. Accept and ignore it as
+the PP-OCR overrides do: the number of prompt sets is always dynamic.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+docs(promptable-segmenter-mobilesam): MaskDecoder shape_contexts befo…
+…
+0f6c58e
+```
+…re TensorRT 10
+
+#430 keeps a single context before TensorRT 10; say so where the decoder
+defaults to shape_contexts=4.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+style: make fix after rebase
+…
+df5aee6
+```
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+fix: antialias on ImageEncoder and MobileSAM wrappers
+…
+4691a8e
+```
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+style: make fix after rebase
+…
+7ff752e
+```
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+justincdavis
+force-pushed
+the
+feat/promptable-segmenter-mobilesam
+branch
+from
+224dc13 to
+7ff752e
+Compare
+December 6, 2026 00:58
+justincdavis
+temporarily deployed
+to
+pypi
+December 6, 2026 00:58 — with
+GitHub Actions
+Inactive
+Hide details
+View details
+justincdavis
+merged commit 6f4c4b9
+into
+main
+Dec 6, 2026
+16 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+justincdavis
+deleted the
+feat/promptable-segmenter-mobilesam
+branch
+December 6, 2026 01:02
+Hide environments
+Show environments
+This branch was previously deployed
+1 inactive
+deployment
+pypi
+—
+7ff752e6
+Deployed
+Dec 6, 2026 by
+justincdavis
+via Build and Publish PyPI package - TEST #875
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

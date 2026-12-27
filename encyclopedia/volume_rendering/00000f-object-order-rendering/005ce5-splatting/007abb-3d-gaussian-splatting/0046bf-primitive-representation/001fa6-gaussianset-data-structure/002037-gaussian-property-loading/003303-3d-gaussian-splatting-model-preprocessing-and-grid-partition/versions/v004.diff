@@ -1,0 +1,445 @@
+--- v003.md
++++ v004.md
+@@ -4,188 +4,281 @@
+ 
+ ## Overview
+-This method preprocesses a raw 3D Gaussian Splatting model stored in PLY format for use in Unreal Engine [S1, unofficial]. It parses the PLY file, converts coordinate systems and property encodings to match the engine's internal representation, and partitions the Gaussians into a spatial grid for efficient culling and rendering [S1, unofficial]. It differs from generic loaders by applying specific axis swaps, exponential scale decoding, and sigmoid opacity activation required by the target engine's shader pipeline [S1, unofficial].
++This method preprocesses raw 3D Gaussian splat models (typically stored in PLY format) into a partitioned data structure suitable for efficient GPU rendering and distributed training. It handles coordinate system conversion (e.g., from standard OpenGL/Blender to Unreal Engine conventions), property extraction, and spatial grid partitioning to balance load across compute units. It differs from simple loaders by integrating coordinate transformation, grid-based spatial indexing, and specific handling for distributed rendering artifacts like cross-boundary Gaussians.
+ 
+ ## How it works
++The method consists of two main phases: (1) Loading and transforming Gaussian properties from a PLY file, and (2) Partitioning the Gaussians into a spatial grid for distributed processing.
++
++### Inputs and Outputs
+ **Inputs:**
+-- `FilePath`: Relative path to the PLY file within the project content directory [S1, unofficial].
+-- `ProjectContentDir`: Base directory path for the application's content [S1, unofficial].
++- `FilePath`: Relative path to the PLY file within the project content directory.
++- `PLY Data`: Binary or ASCII PLY file containing vertex attributes.
+ 
+ **Outputs:**
+-- `GaussianData`: A structured collection of Gaussian properties (Position, Scale, Rotation, Color, Opacity, Harmonics) organized by spatial grid cells [S1, unofficial].
+-- `GridMetadata`: Bounding box (`BoundsMin`, `BoundsMax`) and grid resolution (`CellsPerEdge`) [S1, unofficial].
+-
+-**Data Structures:**
+-- `FLinearColor`: A 4-component vector (R, G, B, A) used to pack multiple float properties [S1, unofficial].
+-- `FQuat`: A 4-component quaternion (X, Y, Z, W) for rotation [S1, unofficial].
+-- `GridCell`: A container holding lists of Gaussian properties for a specific 3D grid coordinate $(i, j, k)$ [S1, unofficial].
+-
+-**Steps:**
+-
+-1.  **Path Construction and Validation:**
+-    Construct the absolute file path:
+-    $$ \text{AbsolutePath} = \text{ProjectContentDir} + \text{"Models/"} + \text{FilePath} $$
+-    Initialize a PLY reader with the absolute path and validate that it successfully opened the file [S1, unofficial]. If invalid, abort [S1, unofficial].
+-
+-2.  **Header Parsing and Element Identification:**
+-    Iterate through the PLY header elements using `reader.has_element()` and `reader.next_element()` [S1, unofficial]. Identify the vertex element by checking if `reader.element_is(miniply::kPLYVertexElement)` [S1, unofficial].
+-
+-3.  **Data Extraction:**
+-    Load the vertex data using `reader.load_element()` and retrieve the number of vertices $N = \text{reader.num\_rows()}$ [S1, unofficial]. For each property in the vertex element, allocate a float array of size $N$ and extract the data into a map keyed by property name [S1, unofficial]. Validate that the following required properties exist in the map: Position (`x`, `y`, `z`), Orientation (`rot_0`..`rot_3`), Scale (`scale_0`..`scale_2`), Opacity, Zero Order Harmonics (`f_dc_0`..`f_dc_2`), and optionally Higher Order Harmonics (`f_rest_0`..`f_rest_44`) [S1, unofficial].
+-
+-4.  **Bounding Box Calculation:**
+-    Initialize `BoundsMin` and `BoundsMax` with the first vertex's position converted to Unreal coordinates:
+-    $$ P_{\text{unreal}} = 100.0 \times (x, -z, -y) $$
+-    Iterate through all $N$ vertices to update `BoundsMin` and `BoundsMax` component-wise [S1, unofficial]. Compute `BoxEdgeLengths`:
+-    $$ L = \text{BoundsMax} - \text{BoundsMin} $$
+-    All values are scaled by $100.0$ [S1, unofficial].
+-
+-5.  **Grid Resolution Determination:**
+-    Determine `CellsPerEdge` based on $N$:
+-    - If $N \le 1,500,000$, `CellsPerEdge` = 1 [S1, unofficial].
+-    - If $1,500,000 < N \le 3,500,000$, `CellsPerEdge` = 2 [S1, unofficial].
+-    - If $N > 3,500,000$, `CellsPerEdge` = 4 [S1, unofficial].
+-
+-6.  **Directory Creation:**
+-    Create necessary directories for the model and emitter data using a helper function `CreateDirectory` [S1, unofficial].
+-
+-7.  **Gaussian Property Processing and Grid Assignment:**
+-    Initialize an empty grid structure of size `CellsPerEdge` $\times$ `CellsPerEdge` $\times$ `CellsPerEdge` [S1, unofficial]. Iterate through each vertex $v$ from $0$ to $N-1$:
+-    a. **Position Conversion:** Convert to Unreal coordinates and scale by $100.0$. Pack into `FLinearColor` as $(R=x, G=-z, B=-y, A=0)$ [S1, unofficial].
+-    b. **Scale Conversion:** Apply exponential activation and axis swap: $s'_0 = \exp(\text{scale\_0}_v)$, $s'_1 = \exp(\text{scale\_2}_v)$, $s'_2 = \exp(\text{scale\_1}_v)$. Scale by $100.0$ and pack into `FLinearColor` as $(R=s'_0, G=s'_1, B=s'_2, A=0)$ [S1, unofficial].
+-    c. **Rotation Conversion:** Construct quaternion from PLY order `(rot_1, rot_2, rot_3, rot_0)`, normalize it, and apply axis swap/sign flip: $(X=q.x, Y=-q.z, Z=-q.y, W=q.w)$. Pack into `FLinearColor` [S1, unofficial].
+-    d. **Color and Opacity Conversion:** Extract Zero Order Harmonics as BaseColor. Apply sigmoid to opacity: $\alpha_v = \frac{1}{1 + \exp(-\text{opacity}_v)}$. Clamp $\alpha_v$ to $[0, 1]$. Pack into `FLinearColor` as $(R=C_{base}.x, G=C_{base}.y, B=C_{base}.z, A=\alpha_v)$ [S1, unofficial].
+-    e. **Higher Order Harmonics (L1):** If `f_rest` properties exist, iterate $y$ from $0$ to $9$ with step $3$. Extract `f_rest_y`, `f_rest_y+1`, `f_rest_y+2` and pack into an `FLinearColor`. Append to `harmonicsL1TextureData` [S1, unofficial].
+-    f. **Grid Indexing:** Calculate the grid index for the current vertex's position:
+-    $$ i = \left\lfloor \frac{P_{\text{final}}.x - \text{BoundsMin}.x}{L.x} \times \text{CellsPerEdge} \right\rfloor $$
+-    $$ j = \left\lfloor \frac{P_{\text{final}}.y - \text{BoundsMin}.y}{L.y} \times \text{CellsPerEdge} \right\rfloor $$
+-    $$ k = \left\lfloor \frac{P_{\text{final}}.z - \text{BoundsMin}.z}{L.z} \times \text{CellsPerEdge} \right\rfloor $$
+-    Clamp $i, j, k$ to $[0, \text{CellsPerEdge}-1]$. Store the processed properties in the grid cell $(i, j, k)$ [S1, unofficial].
+-
+-**Pseudocode:**
++- `Partitioned Gaussians`: A set of Gaussians assigned to grid cells, with transformed properties (Position, Scale, Rotation, Color, Opacity, Harmonics).
++- `Grid Metadata`: Bounding box (`BoundsMin`, `BoundsMax`), `CellsPerEdge`, and directory structure for storage.
++
++### Data Structures
++The implementation uses a grid-based partitioning scheme.
++- **Grid Cell Index**: Determined by mapping the Gaussian's mean position into a 3D integer grid.
++- **Gaussian Properties Storage**:
++  - **Position**: Stored as `FLinearColor` (R=x, G=-z, B=-y, A=0) after scaling by 100.0f and coordinate swap.
++  - **Scale**: Stored as `FLinearColor` (R=exp(s0), G=exp(s2), B=exp(s1), A=0). Note the axis swap for G and B.
++  - **Rotation**: Stored as `FLinearColor` representing a quaternion (X, Y, Z, W) where X=Quat.X, Y=-Quat.Z, Z=-Quat.Y, W=Quat.W.
++  - **Color/Opacity**: Stored as `FLinearColor` (R=BaseColor.R, G=BaseColor.G, B=BaseColor.B, A=ClampedOpacity).
++  - **Harmonics (L1)**: Stored in a texture-like structure `harmonicsL1TextureData` if higher-order harmonics exist.
++
++### Step-by-Step Method
++
++1. **File Path Construction and Validation**:
++   - Construct the absolute file path: `AbsolutePath = ProjectContentDir + "Models/" + FilePath`.
++   - Initialize a PLY reader (e.g., `miniply::PLYReader`).
++   - Validate `reader.valid()`. If false, abort.
++
++2. **Header Parsing and Element Iteration**:
++   - Iterate through PLY header elements using `reader.has_element()` and `reader.next_element()`.
++   - Identify the vertex element: `reader.element_is(miniply::kPLYVertexElement)`.
++   - Load the element data: `reader.load_element()`.
++   - Get the number of vertices: `numVertices = reader.num_rows()`.
++
++3. **Property Extraction**:
++   - For each property in the vertex element, allocate a float array: `float* columnData = new float[numVertices]`.
++   - Extract property data: `reader.extract_properties(indexes, 1, miniply::PLYPropertyType::Float, columnData)`.
++   - Store extracted data in a map `vertexData` keyed by property name.
++   - **Required Properties**: `x`, `y`, `z` (Position); `rot_0`..`rot_3` (Orientation); `scale_0`..`scale_2` (Scale); `opacity`; `f_dc_0`..`f_dc_2` (Zero Order Harmonics).
++   - **Optional Properties**: `f_rest_0`..`f_rest_44` (Higher Order Harmonics).
++
++4. **Bounding Box Calculation**:
++   - Initialize `BoundsMin` and `BoundsMax` with the first vertex's position.
++   - Transform the first vertex to Unreal coordinates: `Pos = 100.0f * (x, -z, -y)`.
++   - Iterate through all vertices:
++     - Transform position: `Pos = 100.0f * (x, -z, -y)`.
++     - Update `BoundsMin` and `BoundsMax` with `Pos`.
++   - Compute `BoxEdgeLengths = BoundsMax - BoundsMin`.
++
++5. **Grid Resolution Determination**:
++   - Determine `CellsPerEdge` based on `numVertices`:
++     - If `numVertices <= 1.5M`, `CellsPerEdge = 1`.
++     - If `1.5M < numVertices <= 3.5M`, `CellsPerEdge = 2`.
++     - If `numVertices > 3.5M`, `CellsPerEdge = 4`.
++
++6. **Directory Creation**:
++   - Create directory structure for the model and emitters using `CreateDirectory`.
++
++7. **Gaussian Transformation and Grid Assignment**:
++   - Iterate through all vertices:
++     - **Position**: Transform to Unreal coords: `Pos = 100.0f * (x, -z, -y)`. Calculate grid index: `gridIdx = getGridIndex(Pos, BoundsMin, BoundsMax, CellsPerEdge)`. Store as `FLinearColor(R=Pos.x, G=Pos.y, B=Pos.z, A=0)`.
++     - **Scale**: Apply exponential: `s0 = exp(scale_0)`, `s1 = exp(scale_1)`, `s2 = exp(scale_2)`. Scale by 100.0f. Store as `FLinearColor(R=s0, G=s2, B=s1, A=0)`. Note the axis swap: `s2` goes to G, `s1` goes to B.
++     - **Rotation**: Construct `FQuat` from `(rot_1, rot_2, rot_3, rot_0)`. Normalize the quaternion. Store as `FLinearColor(X=Quat.X, Y=-Quat.Z, Z=-Quat.Y, W=Quat.W)`. Note the axis swap and sign flip.
++     - **Color and Opacity**: Extract `f_dc_0..2` as `BaseColor`. Apply sigmoid to opacity: `Opacity = 1.0f / (1.0f + exp(-opacity))`. Clamp opacity. Store as `FLinearColor(R=BaseColor.R, G=BaseColor.G, B=BaseColor.B, A=ClampedOpacity)`.
++     - **Higher Order Harmonics**: If `higherOrderHarmonicsExists`:
++       - Iterate `y` from 0 to 9 step 3.
++       - Extract `f_rest_y`, `f_rest_y+1`, `f_rest_y+2`.
++       - Store as `FLinearColor` in `harmonicsL1TextureData`.
++
++8. **Cross-Boundary Gaussian Handling (for Distributed Rendering)**:
++   - Identify cross-boundary Gaussians $Q_{\text{cross}}$ whose spatial support spans adjacent partitions $k$ and $s$.
++   - For a ray $r$ of pixel $p$, remove $G_i \in Q_{\text{cross}}$ if:
++     - $d_i \in \mathcal{D}_{\text{overlap}}$ (depth within overlapped interval) AND
++     - $p \in \Omega_v^k \cap \Omega_v^s$ (pixel in overlapped visibility region).
++   - Otherwise, retain the Gaussian.
++   - Each partition composites its local Gaussians independently.
++   - Communicate partial pixels for global composition.
++
++### Pseudocode
++
+ ```python
+-import math
+-
+-def preprocess_gaussians(file_path, project_content_dir):
+-    # 1. Path & Reader
+-    absolute_path = project_content_dir + "Models/" + file_path
+-    # Initialize PLY reader (implementation omitted)
+-    reader = PLYReader(absolute_path)
++def preprocess_and_partition_gaussians(FilePath, ProjectContentDir):
++    # 1. File Path Construction and Validation
++    AbsolutePath = ProjectContentDir + "Models/" + FilePath
++    reader = PLYReader(AbsolutePath)
+     if not reader.valid():
+-        raise ValueError("PLY file invalid or missing")
+-
+-    # 2. Header & Vertex
+-    num_vertices = 0
+-    vertex_data = {}
++        raise Error("PLY file invalid")
++
++    # 2. Header Parsing and Element Iteration
++    vertex_element = None
+     for element in reader.elements():
+-        if element.is_vertex():
+-            element.load()
+-            num_vertices = reader.num_rows()
+-            for prop_name in element.properties():
+-                prop_idx = element.find_property(prop_name)
+-                column_data = [0.0] * num_vertices
+-                reader.extract_properties([prop_idx], 1, PLYPropertyType.FLOAT, column_data)
+-                vertex_data[prop_name] = column_data
+-
+-    # 3. Validate Required Properties
+-    required = ["x", "y", "z", "rot_0", "rot_1", "rot_2", "rot_3",
+-                "scale_0", "scale_1", "scale_2", "opacity",
+-                "f_dc_0", "f_dc_1", "f_dc_2"]
+-    for req in required:
+-        if req not in vertex_data:
+-            raise ValueError(f"Missing required property: {req}")
+-    has_rest = "f_rest_0" in vertex_data
+-
+-    # 4. Bounding Box (Unreal coords: 100.0 * (x, -z, -y))
+-    bounds_min = [0.0, 0.0, 0.0]
+-    bounds_max = [0.0, 0.0, 0.0]
+-    for v in range(num_vertices):
+-        px = 100.0 * vertex_data["x"][v]
+-        py = 100.0 * -vertex_data["z"][v]
+-        pz = 100.0 * -vertex_data["y"][v]
+-        if v == 0:
+-            bounds_min = [px, py, pz]
+-            bounds_max = [px, py, pz]
+-        else:
+-            bounds_min = [min(bounds_min[i], [px, py, pz][i]) for i in range(3)]
+-            bounds_max = [max(bounds_max[i], [px, py, pz][i]) for i in range(3)]
+-    box_edge_lengths = [bounds_max[i] - bounds_min[i] for i in range(3)]
+-
+-    # 5. Grid Resolution
+-    if num_vertices <= 1500000:
+-        cells_per_edge = 1
+-    elif num_vertices <= 3500000:
+-        cells_per_edge = 2
++        if element.name == "vertex":
++            vertex_element = element
++            break
++    
++    if vertex_element is None:
++        raise Error("No vertex element found")
++    
++    vertex_element.load()
++    numVertices = vertex_element.num_rows()
++
++    # 3. Property Extraction
++    vertexData = {}
++    required_props = ["x", "y", "z", "rot_0", "rot_1", "rot_2", "rot_3", 
++                      "scale_0", "scale_1", "scale_2", "opacity", 
++                      "f_dc_0", "f_dc_1", "f_dc_2"]
++    
++    for prop_name in required_props:
++        prop_idx = vertex_element.find_property(prop_name)
++        if prop_idx is None:
++            raise Error(f"Missing required property: {prop_name}")
++        
++        columnData = new float[numVertices]
++        vertex_element.extract_properties([prop_idx], 1, PLYPropertyType.Float, columnData)
++        vertexData[prop_name] = columnData
++
++    # Check for optional higher order harmonics
++    has_ho_harmonics = vertex_element.find_property("f_rest_0") is not None
++
++    # 4. Bounding Box Calculation
++    BoundsMin = [inf, inf, inf]
++    BoundsMax = [-inf, -inf, -inf]
++
++    # Transform first vertex
++    x0 = vertexData["x"][0]
++    y0 = vertexData["y"][0]
++    z0 = vertexData["z"][0]
++    Pos0 = [100.0 * x0, -100.0 * z0, -100.0 * y0]
++    BoundsMin = Pos0.copy()
++    BoundsMax = Pos0.copy()
++
++    for i in range(1, numVertices):
++        x = vertexData["x"][i]
++        y = vertexData["y"][i]
++        z = vertexData["z"][i]
++        Pos = [100.0 * x, -100.0 * z, -100.0 * y]
++        BoundsMin = min(BoundsMin, Pos)
++        BoundsMax = max(BoundsMax, Pos)
++
++    BoxEdgeLengths = BoundsMax - BoundsMin
++
++    # 5. Grid Resolution Determination
++    if numVertices <= 1.5e6:
++        CellsPerEdge = 1
++    elif numVertices <= 3.5e6:
++        CellsPerEdge = 2
+     else:
+-        cells_per_edge = 4
+-
+-    # 6. Directories
+-    # CreateDirectory helper not detailed in sources
+-
+-    # 7. Process & Grid Assign
+-    grid = [[[] for _ in range(cells_per_edge)] for _ in range(cells_per_edge)]
+-    harmonics_l1 = []
+-
+-    for v in range(num_vertices):
++        CellsPerEdge = 4
++
++    # 6. Directory Creation
++    CreateDirectory("Models/" + FilePath)
++    CreateDirectory("Emitters/" + FilePath)
++
++    # 7. Gaussian Transformation and Grid Assignment
++    Gaussians = []
++    for i in range(numVertices):
++        x = vertexData["x"][i]
++        y = vertexData["y"][i]
++        z = vertexData["z"][i]
++        rot_0 = vertexData["rot_0"][i]
++        rot_1 = vertexData["rot_1"][i]
++        rot_2 = vertexData["rot_2"][i]
++        rot_3 = vertexData["rot_3"][i]
++        scale_0 = vertexData["scale_0"][i]
++        scale_1 = vertexData["scale_1"][i]
++        scale_2 = vertexData["scale_2"][i]
++        opacity = vertexData["opacity"][i]
++        f_dc_0 = vertexData["f_dc_0"][i]
++        f_dc_1 = vertexData["f_dc_1"][i]
++        f_dc_2 = vertexData["f_dc_2"][i]
++
+         # Position
+-        pos = [100.0 * vertex_data["x"][v], 100.0 * -vertex_data["z"][v], 100.0 * -vertex_data["y"][v]]
+-        pos_color = [pos[0], pos[1], pos[2], 0.0]
++        Pos = [100.0 * x, -100.0 * z, -100.0 * y]
++        gridIdx = getGridIndex(Pos, BoundsMin, BoundsMax, CellsPerEdge)
+ 
+         # Scale
+-        s0 = math.exp(vertex_data["scale_0"][v])
+-        s1 = math.exp(vertex_data["scale_2"][v])
+-        s2 = math.exp(vertex_data["scale_1"][v])
+-        scale_color = [100.0 * s0, 100.0 * s1, 100.0 * s2, 0.0]
++        s0 = exp(scale_0)
++        s1 = exp(scale_1)
++        s2 = exp(scale_2)
++        ScaleColor = [100.0 * s0, 100.0 * s2, 100.0 * s1, 0.0] # Axis swap: s2->G, s1->B
+ 
+         # Rotation
+-        quat = normalize_quat([vertex_data["rot_1"][v], vertex_data["rot_2"][v],
+-                               vertex_data["rot_3"][v], vertex_data["rot_0"][v]])
+-        rot_color = [quat[0], -quat[2], -quat[1], quat[3]]
+-
+-        # Color & Opacity
+-        base_color = [vertex_data["f_dc_0"][v], vertex_data["f_dc_1"][v], vertex_data["f_dc_2"][v]]
+-        opacity = 1.0 / (1.0 + math.exp(-vertex_data["opacity"][v]))
+-        opacity = max(0.0, min(1.0, opacity))
+-        color_alpha_color = [base_color[0], base_color[1], base_color[2], opacity]
++        Quat = normalize(FQuat(rot_1, rot_2, rot_3, rot_0))
++        RotColor = [Quat.X, -Quat.Z, -Quat.Y, Quat.W] # Axis swap and sign flip
++
++        # Color and Opacity
++        BaseColor = [f_dc_0, f_dc_1, f_dc_2]
++        Opacity = 1.0 / (1.0 + exp(-opacity))
++        ClampedOpacity = clamp(Opacity, 0.0, 1.0)
++        ColorOpacity = [BaseColor[0], BaseColor[1], BaseColor[2], ClampedOpacity]
+ 
+         # Higher Order Harmonics
+-        if has_rest:
+-            for y in range(0, 10, 3):
+-                h = [vertex_data[f"f_rest_{y}"][v], vertex_data[f"f_rest_{y+1}"][v], vertex_data[f"f_rest_{y+2}"][v], 0.0]
+-                harmonics_l1.append(h)
+-
+-        # Grid Index
+-        idx = get_grid_index(pos, bounds_min, box_edge_lengths, cells_per_edge)
+-        grid[idx[0]][idx[1]][idx[2]].append({
+-            "pos": pos_color, "scale": scale_color, "rot": rot_color,
+-            "color": color_alpha_color
+-        })
+-
+-    return grid, harmonics_l1
+-
+-def get_grid_index(pos, bounds_min, edge_lengths, cells_per_edge):
+-    i = int(math.floor((pos[0] - bounds_min[0]) / edge_lengths[0] * cells_per_edge))
+-    j = int(math.floor((pos[1] - bounds_min[1]) / edge_lengths[1] * cells_per_edge))
+-    k = int(math.floor((pos[2] - bounds_min[2]) / edge_lengths[2] * cells_per_edge))
+-    return [max(0, min(cells_per_edge - 1, idx)) for idx in [i, j, k]]
+-
+-def normalize_quat(q):
+-    norm = math.sqrt(sum(c*c for c in q))
+-    return [c/norm for c in q]
++        HoHarmonics = None
++        if has_ho_harmonics:
++            HoHarmonics = []
++            for y_idx in range(0, 10, 3):
++                r = vertexData["f_rest_" + str(y_idx)][i]
++                g = vertexData["f_rest_" + str(y_idx+1)][i]
++                b = vertexData["f_rest_" + str(y_idx+2)][i]
++                HoHarmonics.append([r, g, b, 0.0])
++
++        Gaussian = {
++            "gridIdx": gridIdx,
++            "Pos": Pos,
++            "ScaleColor": ScaleColor,
++            "RotColor": RotColor,
++            "ColorOpacity": ColorOpacity,
++            "HoHarmonics": HoHarmonics
++        }
++        Gaussians.append(Gaussian)
++
++    # 8. Cross-Boundary Gaussian Handling (Conceptual)
++    # This step is typically performed during rendering/training, not preprocessing.
++    # However, the data structure supports it by storing gridIdx.
++    # During distributed rendering, for adjacent partitions k and s:
++    # Q_cross = {G in Gaussians if G.gridIdx spans k and s}
++    # For each ray r, pixel p:
++    #   if d_i in D_overlap and p in Omega_v^k intersect Omega_v^s:
++    #     remove G_i from ray r
++    #   else:
++    #     retain G_i
++
++    return Gaussians, BoundsMin, BoundsMax, CellsPerEdge
++
++def getGridIndex(Pos, BoundsMin, BoundsMax, CellsPerEdge):
++    # Calculate grid index based on position within bounding box
++    # This is a simplified placeholder for the actual grid indexing logic
++    # which depends on the specific partitioning strategy (e.g., KD-tree like splitting)
++    # For a uniform grid:
++    x_ratio = (Pos[0] - BoundsMin[0]) / (BoundsMax[0] - BoundsMin[0])
++    y_ratio = (Pos[1] - BoundsMin[1]) / (BoundsMax[1] - BoundsMin[1])
++    z_ratio = (Pos[2] - BoundsMin[2]) / (BoundsMax[2] - BoundsMin[2])
++    
++    idx_x = int(x_ratio * CellsPerEdge)
++    idx_y = int(y_ratio * CellsPerEdge)
++    idx_z = int(z_ratio * CellsPerEdge)
++    
++    # Clamp indices
++    idx_x = clamp(idx_x, 0, CellsPerEdge - 1)
++    idx_y = clamp(idx_y, 0, CellsPerEdge - 1)
++    idx_z = clamp(idx_z, 0, CellsPerEdge - 1)
++    
++    return (idx_x, idx_y, idx_z)
+ ```
+ 
+-**Edge Cases and Pitfalls:**
+-- **Precision:** The use of `FLinearColor` (typically 32-bit floats per channel) for packed data may introduce quantization errors for properties like rotation or high-precision harmonics [S1, unofficial].
+-- **Axis Swaps:** The specific axis swaps (Y/Z swap for position, 1/2 swap for scale, X/Z/Y permutation for rotation) are critical [S1, unofficial]. Incorrect mapping results in rotated or scaled splats [S1, unofficial].
+-- **Harmonics Storage:** Higher order harmonics are stored in a separate texture-like structure (`harmonicsL1TextureData`), not in the main grid cell properties [S1, unofficial].
++### Parameters
++- `CellsPerEdge`: Determined by vertex count (1, 2, or 4).
++- `Scale Factor`: 100.0f for position and scale.
++- `Opacity Sigmoid`: `1.0 / (1.0 + exp(-opacity))`.
++
++### Edge Cases and Pitfalls
++- **Missing Properties**: The method requires specific property names (`x`, `y`, `z`, `rot_0`..`rot_3`, etc.). If these are missing, the loader fails.
++- **Coordinate System Mismatch**: The transformation assumes a specific input coordinate system (e.g., Blender/OpenGL) and outputs to Unreal Engine coordinates. Using the wrong input or output convention will result in incorrect orientation and position.
++- **Axis Swaps**: The scale and rotation transformations involve axis swaps and sign flips. Incorrect implementation will lead to distorted shapes and incorrect orientations.
++- **Cross-Boundary Artifacts**: Without proper handling of cross-boundary Gaussians, distributed rendering can suffer from PSNR degradation due to incorrect alpha-composition.
++
++## Subtopics
++
++### Cross-boundary Gaussians Handling
++A technique to prevent incorrect alpha-composition and PSNR degradation in distributed rendering caused by Gaussians whose spatial support spans multiple partition boundaries, which breaks the global visibility order. It involves identifying cross-boundary Gaussians $Q_{\text{cross}}$ and removing them from rays where their depth falls within the overlapped depth interval and the pixel lies in the overlapped visibility region between adjacent partitions. This ensures consistent depth ordering. Performance improvement: PSNR increases by 0.2–0.4 dB across all scenes. Training time overhead is negligible. [S2, unofficial]
+ 
+ ## Operating characteristics
+-- **Time Complexity:** $O(N)$ for parsing, conversion, and grid assignment, where $N$ is the number of Gaussians [G].
+-- **Memory Complexity:** $O(N)$ for storing the Gaussian properties and the grid structure [G]. The grid itself is $O(C^3)$ where $C$ is `CellsPerEdge`, but typically $C^3 \ll N$ [G].
+-- **Performance:** The method is a one-time preprocessing step [S1, unofficial]. The grid partitioning enables $O(1)$ spatial queries during rendering [G].
+-- **Limitations:** The grid resolution is fixed based on vertex count thresholds, which may not be optimal for all scene densities [S1, unofficial]. The coordinate system conversion is hardcoded for Unreal Engine's right-handed coordinate system [S1, unofficial].
++- **Time Complexity**: Linear with respect to the number of vertices for loading and transformation. Grid assignment is also linear.
++- **Memory Complexity**: Linear with respect to the number of vertices and the size of the grid.
++- **Performance**: The method is efficient for loading and preprocessing. The grid partitioning helps in balancing load for distributed rendering.
++- **Strengths**: Handles coordinate system conversion, property extraction, and spatial partitioning in a single pass. Supports higher-order harmonics.
++- **Limitations**: Requires specific property names in the PLY file. The grid resolution is fixed based on vertex count, which may not be optimal for all scenes.
++- **When to Use**: When preprocessing 3D Gaussian splat models for distributed rendering or when coordinate system conversion is needed.
++- **When Not to Use**: If the PLY file does not contain the required properties or if a different coordinate system is used without modification.
+ 
+ ## Background
+-This method originates from the `unreal-splat` project [S1, unofficial], an unofficial implementation of 3D Gaussian Splatting for Unreal Engine [S1, unofficial]. It adapts the standard PLY format (which uses a left-handed coordinate system and raw scale/opacity values) to Unreal's requirements (right-handed, exponential scale, sigmoid opacity) [S1, unofficial]. The grid partitioning strategy is a heuristic based on vertex count to balance memory usage and culling efficiency [S1, unofficial].
++The method originates from the implementation of 3D Gaussian Splatting in Unreal Engine, specifically the `unreal-splat` project [S1, unofficial]. It addresses the need for efficient loading and preprocessing of Gaussian splat models for real-time rendering. The cross-boundary handling technique is derived from research on distributed training of 3D Gaussian Splatting, such as the Splaxel method [S2, unofficial].
+ 
+ ## Sources
+-[S1] JI20/unreal-splat, https://github.com/JI20/unreal-splat, fetched 2026-10-27 (unofficial)+[S1] JI20/unreal-splat, https://github.com/JI20/unreal-splat, fetched 2026-10-27 (unofficial)
++[S2] Splaxel: Efficient Distributed Training of 3D Gaussian Splatting for Large-scale Scene Reconstruction via Pixel-level Communication, https://doi.org/10.48550/arxiv.2606.18588, fetched 2026-10-26 (unofficial)

@@ -1,0 +1,4494 @@
+# Differential BBSplat Rasterization
+
+This is the rasterization engine for the paper "BillBoard Splatting (BBSplat): Learnable Textured Primitives for Novel View Synthesis". If you can make use of it in your own research, please be so kind to cite us.
+
+<section class="section" id="BibTeX">
+  <div class="container is-max-desktop content">
+    <h2 class="title">BibTeX</h2>
+    <pre><code>@article{svitov2024billboard,
+  title={BillBoard Splatting (BBSplat): Learnable Textured Primitives for Novel View Synthesis},
+  author={Svitov, David and Morerio, Pietro and Agapito, Lourdes and Del Bue, Alessio},
+  journal={arXiv preprint arXiv:2411.08508},
+  year={2024}
+}</code></pre>
+  </div>
+</section>
+
+This implementation is based on the implementation of 3D and 2D Gaussian splatting. Please also consider citing their works.
+
+<section class="section" id="BibTeX">
+  <div class="container is-max-desktop content">
+    <h2 class="title">2DGS/3DGS BibTeX</h2>
+    <pre><code>@inproceedings{Huang2DGS2024,
+    title={2D Gaussian Splatting for Geometrically Accurate Radiance Fields},
+    author={Huang, Binbin and Yu, Zehao and Chen, Anpei and Geiger, Andreas and Gao, Shenghua},
+    publisher = {Association for Computing Machinery},
+    booktitle = {SIGGRAPH 2024 Conference Papers},
+    year      = {2024},
+    doi       = {10.1145/3641519.3657428}
+}
+@Article{kerbl3Dgaussians,
+      author       = {Kerbl, Bernhard and Kopanas, Georgios and Leimk{\"u}hler, Thomas and Drettakis, George},
+      title        = {3D Gaussian Splatting for Real-Time Radiance Field Rendering},
+      journal      = {ACM Transactions on Graphics},
+      number       = {4},
+      volume       = {42},
+      month        = {July},
+      year         = {2023},
+      url          = {https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/}
+}</code></pre>
+  </div>
+</section>
+
+### ext.cpp
+```
+/*
+ * Copyright (C) 2023, Inria
+ * GRAPHDECO research group, https://team.inria.fr/graphdeco
+ * All rights reserved.
+ *
+ * This software is free for non-commercial, research and evaluation use 
+ * under the terms of the LICENSE.md file.
+ *
+ * For inquiries contact  george.drettakis@inria.fr
+ */
+
+#include <torch/extension.h>
+#include "rasterize_points.h"
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("rasterize_gaussians", &RasterizeGaussiansCUDA);
+  m.def("rasterize_gaussians_backward", &RasterizeGaussiansBackwardCUDA);
+  m.def("mark_visible", &markVisible);
+}
+```
+
+### rasterize_points.cu
+```
+/*
+ * Copyright (C) 2023, Inria
+ * GRAPHDECO research group, https://team.inria.fr/graphdeco
+ * All rights reserved.
+ *
+ * This software is free for non-commercial, research and evaluation use 
+ * under the terms of the LICENSE.md file.
+ *
+ * For inquiries contact  george.drettakis@inria.fr
+ */
+
+#include <math.h>
+#include <torch/extension.h>
+#include <cstdio>
+#include <sstream>
+#include <iostream>
+#include <tuple>
+#include <stdio.h>
+#include <cuda_runtime_api.h>
+#include <memory>
+#include "cuda_rasterizer/config.h"
+#include "cuda_rasterizer/rasterizer.h"
+#include <fstream>
+#include <string>
+#include <functional>
+
+#define CHECK_INPUT(x)											\               
+	AT_ASSERTM(x.type().is_cuda(), #x " must be a CUDA tensor")
+	// AT_ASSERTM(x.is_contiguous(), #x " must be contiguous")
+
+std::function<char*(size_t N)> resizeFunctional(torch::Tensor& t) {
+	auto lambda = [&t](size_t N) {
+		t.resize_({(long long)N});
+		return reinterpret_cast<char*>(t.contiguous().data_ptr());
+	};
+	return lambda;
+}
+
+std::tuple<int, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+RasterizeGaussiansCUDA(
+	const torch::Tensor& background,
+	const torch::Tensor& means3D,
+	const torch::Tensor& colors,
+	const torch::Tensor& texture_alpha,
+	const torch::Tensor& texture_color,
+	const torch::Tensor& scales,
+	const torch::Tensor& rotations,
+	const float scale_modifier,
+	const torch::Tensor& transMat_precomp,
+	const torch::Tensor& viewmatrix,
+	const torch::Tensor& projmatrix,
+	const float tan_fovx, 
+	const float tan_fovy,
+	const int image_height,
+	const int image_width,
+	const torch::Tensor& sh,
+	const int degree,
+	const torch::Tensor& campos,
+	const bool prefiltered,
+	const bool debug)
+{
+  if (means3D.ndimension() != 2 || means3D.size(1) != 3) {
+	AT_ERROR("means3D must have dimensions (num_points, 3)");
+  }
+
+  if (scales.ndimension() != 2 || scales.size(1) != 2) {
+	AT_ERROR("scales must have dimensions (num_points, 2)");
+  }
+
+  if (rotations.ndimension() != 2 || rotations.size(1) != 4) {
+	AT_ERROR("rotations must have dimensions (num_points, 4)");
+  }
+
+  if (texture_alpha.size(1) != texture_alpha.size(2)) {
+    AT_ERROR("alpha texture should have square shape");
+  }
+
+  if (texture_color.size(2) != texture_color.size(3)) {
+    AT_ERROR("color texture should have square shape");
+  }
+
+  if (texture_color.size(1) != 3) {
+    AT_ERROR("color texture should have 3 channels");
+  }
+  
+  const int P = means3D.size(0);
+  const int H = image_height;
+  const int W = image_width;
+  const int texture_size = texture_alpha.size(1);
+
+  CHECK_INPUT(background);
+  CHECK_INPUT(means3D);
+  CHECK_INPUT(colors);
+  CHECK_INPUT(texture_alpha);
+  CHECK_INPUT(texture_color);
+  CHECK_INPUT(scales);
+  CHECK_INPUT(rotations);
+  CHECK_INPUT(transMat_precomp);
+  CHECK_INPUT(viewmatrix);
+  CHECK_INPUT(projmatrix);
+  CHECK_INPUT(sh);
+  CHECK_INPUT(campos);
+
+  auto int_opts = means3D.options().dtype(torch::kInt32);
+  auto float_opts = means3D.options().dtype(torch::kFloat32);
+
+  torch::Tensor out_color = torch::full({NUM_CHANNELS, H, W}, 0.0, float_opts);
+  torch::Tensor out_others = torch::full({3+3+2, H, W}, 0.0, float_opts);
+  torch::Tensor radii = torch::full({P}, 0, means3D.options().dtype(torch::kInt32));
+  torch::Tensor impact = torch::full({P}, 0.0, float_opts);
+  
+  torch::Device device(torch::kCUDA);
+  torch::TensorOptions options(torch::kByte);
+  torch::Tensor geomBuffer = torch::empty({0}, options.device(device));
+  torch::Tensor binningBuffer = torch::empty({0}, options.device(device));
+  torch::Tensor imgBuffer = torch::empty({0}, options.device(device));
+  std::function<char*(size_t)> geomFunc = resizeFunctional(geomBuffer);
+  std::function<char*(size_t)> binningFunc = resizeFunctional(binningBuffer);
+  std::function<char*(size_t)> imgFunc = resizeFunctional(imgBuffer);
+  
+  int rendered = 0;
+  if(P != 0)
+  {
+	  int M = 0;
+	  if(sh.size(0) != 0)
+	  {
+		M = sh.size(1);
+	  }
+
+	  rendered = CudaRasterizer::Rasterizer::forward(
+		geomFunc,
+		binningFunc,
+		imgFunc,
+		P, degree, M,
+		background.contiguous().data<float>(),
+		W, H,
+		means3D.contiguous().data<float>(),
+		sh.contiguous().data_ptr<float>(),
+		colors.contiguous().data<float>(),
+		texture_alpha.contiguous().data<float>(),
+		texture_color.contiguous().data<float>(),
+		texture_size,
+		scales.contiguous().data_ptr<float>(),
+		scale_modifier,
+		rotations.contiguous().data_ptr<float>(),
+		transMat_precomp.contiguous().data<float>(), 
+		viewmatrix.contiguous().data<float>(), 
+		projmatrix.contiguous().data<float>(),
+		campos.contiguous().data<float>(),
+		tan_fovx,
+		tan_fovy,
+		prefiltered,
+		out_color.contiguous().data<float>(),
+		out_others.contiguous().data<float>(),
+		radii.contiguous().data<int>(),
+		impact.contiguous().data<float>(),
+		debug);
+  }
+  return std::make_tuple(rendered, out_color, out_others, radii, impact, geomBuffer, binningBuffer, imgBuffer);
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+ RasterizeGaussiansBackwardCUDA(
+	 const torch::Tensor& background,
+	const torch::Tensor& means3D,
+	const torch::Tensor& radii,
+	const torch::Tensor& out_colors,
+	const torch::Tensor& out_others,
+	const torch::Tensor& colors,
+	const torch::Tensor& scales,
+	const torch::Tensor& rotations,
+	const torch::Tensor& texture_alpha,
+	const torch::Tensor& texture_color,
+	const float scale_modifier,
+	const torch::Tensor& transMat_precomp,
+	const torch::Tensor& viewmatrix,
+	const torch::Tensor& projmatrix,
+	const float tan_fovx,
+	const float tan_fovy,
+	const torch::Tensor& dL_dout_color,
+	const torch::Tensor& dL_dout_others,
+	const torch::Tensor& sh,
+	const int degree,
+	const torch::Tensor& campos,
+	const torch::Tensor& geomBuffer,
+	const int R,
+	const torch::Tensor& binningBuffer,
+	const torch::Tensor& imageBuffer,
+	const bool debug) 
+{
+
+  CHECK_INPUT(background);
+  CHECK_INPUT(means3D);
+  CHECK_INPUT(radii);
+  CHECK_INPUT(colors);
+  CHECK_INPUT(scales);
+  CHECK_INPUT(rotations);
+  CHECK_INPUT(texture_alpha);
+  CHECK_INPUT(texture_color);
+  CHECK_INPUT(transMat_precomp);
+  CHECK_INPUT(viewmatrix);
+  CHECK_INPUT(projmatrix);
+  CHECK_INPUT(sh);
+  CHECK_INPUT(campos);
+  CHECK_INPUT(binningBuffer);
+  CHECK_INPUT(imageBuffer);
+  CHECK_INPUT(geomBuffer);
+
+  const int P = means3D.size(0);
+  const int H = dL_dout_color.size(1);
+  const int W = dL_dout_color.size(2);
+  const int texture_size = texture_alpha.size(1);
+  const int num_textures = texture_alpha.size(0);
+  
+  int M = 0;
+  if(sh.size(0) != 0)
+  {	
+	M = sh.size(1);
+  }
+
+  torch::Tensor dL_dmeans3D = torch::zeros({P, 3}, means3D.options());
+  torch::Tensor dL_dmeans2D = torch::zeros({P, 3}, means3D.options());
+  torch::Tensor dL_dcolors = torch::zeros({P, NUM_CHANNELS}, means3D.options());
+  torch::Tensor dL_dnormal = torch::zeros({P, 3}, means3D.options());
+  torch::Tensor dL_dtransMat = torch::zeros({P, 9}, means3D.options());
+  torch::Tensor dL_dsh = torch::zeros({P, M, 3}, means3D.options());
+  torch::Tensor dL_dscales = torch::zeros({P, 2}, means3D.options());
+  torch::Tensor dL_drotations = torch::zeros({P, 4}, means3D.options());
+  torch::Tensor dL_dtexture_alpha = torch::zeros({num_textures, texture_size, texture_size}, means3D.options());
+  torch::Tensor dL_dtexture_color = torch::zeros({num_textures, 3, texture_size, texture_size}, means3D.options());
+  
+  if(P != 0)
+  {  
+	  CudaRasterizer::Rasterizer::backward(P, degree, M, R,
+	  background.contiguous().data<float>(),
+	  W, H, 
+	  means3D.contiguous().data<float>(),
+	  sh.contiguous().data<float>(),
+	  colors.contiguous().data<float>(),
+	  scales.data_ptr<float>(),
+	  scale_modifier,
+	  rotations.data_ptr<float>(),
+	  texture_alpha.contiguous().data<float>(),
+	  texture_color.contiguous().data<float>(),
+	  texture_size,
+	  transMat_precomp.contiguous().data<float>(),
+	  viewmatrix.contiguous().data<float>(),
+	  projmatrix.contiguous().data<float>(),
+	  campos.contiguous().data<float>(),
+	  tan_fovx,
+	  tan_fovy,
+	  radii.contiguous().data<int>(),
+	  out_colors.contiguous().data<float>(),
+	  out_others.contiguous().data<float>(),
+	  reinterpret_cast<char*>(geomBuffer.contiguous().data_ptr()),
+	  reinterpret_cast<char*>(binningBuffer.contiguous().data_ptr()),
+	  reinterpret_cast<char*>(imageBuffer.contiguous().data_ptr()),
+	  dL_dout_color.contiguous().data<float>(),
+	  dL_dout_others.contiguous().data<float>(),
+	  dL_dmeans2D.contiguous().data<float>(),
+	  dL_dnormal.contiguous().data<float>(),
+	  dL_dcolors.contiguous().data<float>(),
+	  dL_dtexture_alpha.contiguous().data<float>(),
+	  dL_dtexture_color.contiguous().data<float>(),
+	  dL_dmeans3D.contiguous().data<float>(),
+	  dL_dtransMat.contiguous().data<float>(),
+	  dL_dsh.contiguous().data<float>(),
+	  dL_dscales.contiguous().data<float>(),
+	  dL_drotations.contiguous().data<float>(),
+	  debug);
+  }
+
+  return std::make_tuple(dL_dmeans2D, dL_dcolors, dL_dtexture_alpha, dL_dtexture_color, dL_dmeans3D, dL_dtransMat, dL_dsh, dL_dscales, dL_drotations);
+}
+
+torch::Tensor markVisible(
+		torch::Tensor& means3D,
+		torch::Tensor& viewmatrix,
+		torch::Tensor& projmatrix)
+{ 
+  const int P = means3D.size(0);
+  
+  torch::Tensor present = torch::full({P}, false, means3D.options().dtype(at::kBool));
+ 
+  if(P != 0)
+  {
+	CudaRasterizer::Rasterizer::markVisible(P,
+		means3D.contiguous().data<float>(),
+		viewmatrix.contiguous().data<float>(),
+		projmatrix.contiguous().data<float>(),
+		present.contiguous().data<bool>());
+  }
+  
+  return present;
+}
+```
+
+### rasterize_points.h
+```
+/*
+ * Copyright (C) 2023, Inria
+ * GRAPHDECO research group, https://team.inria.fr/graphdeco
+ * All rights reserved.
+ *
+ * This software is free for non-commercial, research and evaluation use 
+ * under the terms of the LICENSE.md file.
+ *
+ * For inquiries contact  george.drettakis@inria.fr
+ */
+
+#pragma once
+#include <torch/extension.h>
+#include <cstdio>
+#include <tuple>
+#include <string>
+	
+std::tuple<int, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+RasterizeGaussiansCUDA(
+	const torch::Tensor& background,
+	const torch::Tensor& means3D,
+	const torch::Tensor& colors,
+	const torch::Tensor& texture_alpha,
+	const torch::Tensor& texture_color,
+	const torch::Tensor& scales,
+	const torch::Tensor& rotations,
+	const float scale_modifier,
+	const torch::Tensor& transMat_precomp,
+	const torch::Tensor& viewmatrix,
+	const torch::Tensor& projmatrix,
+	const float tan_fovx, 
+	const float tan_fovy,
+	const int image_height,
+	const int image_width,
+	const torch::Tensor& sh,
+	const int degree,
+	const torch::Tensor& campos,
+	const bool prefiltered,
+	const bool debug);
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+ RasterizeGaussiansBackwardCUDA(
+	 const torch::Tensor& background,
+	const torch::Tensor& means3D,
+	const torch::Tensor& radii,
+	const torch::Tensor& out_color,
+	const torch::Tensor& out_others,
+	const torch::Tensor& colors,
+	const torch::Tensor& scales,
+	const torch::Tensor& rotations,
+	const torch::Tensor& texture_alpha,
+	const torch::Tensor& texture_color,
+	const float scale_modifier,
+	const torch::Tensor& transMat_precomp,
+	const torch::Tensor& viewmatrix,
+	const torch::Tensor& projmatrix,
+	const float tan_fovx, 
+	const float tan_fovy,
+	const torch::Tensor& dL_dout_color,
+	const torch::Tensor& dL_dout_others,
+	const torch::Tensor& sh,
+	const int degree,
+	const torch::Tensor& campos,
+	const torch::Tensor& geomBuffer,
+	const int R,
+	const torch::Tensor& binningBuffer,
+	const torch::Tensor& imageBuffer,
+	const bool debug);
+		
+torch::Tensor markVisible(
+		torch::Tensor& means3D,
+		torch::Tensor& viewmatrix,
+		torch::Tensor& projmatrix);
+```
+
+### setup.py
+```
+#
+# Copyright (C) 2023, Inria
+# GRAPHDECO research group, https://team.inria.fr/graphdeco
+# All rights reserved.
+#
+# This software is free for non-commercial, research and evaluation use 
+# under the terms of the LICENSE.md file.
+#
+# For inquiries contact  george.drettakis@inria.fr
+#
+
+from setuptools import setup
+from torch.utils.cpp_extension import CUDAExtension, BuildExtension
+import os
+os.path.dirname(os.path.abspath(__file__))
+
+setup(
+    name="diff_bbsplat_rasterization",
+    packages=['diff_bbsplat_rasterization'],
+    version='0.0.0',
+    ext_modules=[
+        CUDAExtension(
+            name="diff_bbsplat_rasterization._C",
+            sources=[
+            "cuda_rasterizer/rasterizer_impl.cu",
+            "cuda_rasterizer/forward.cu",
+            "cuda_rasterizer/backward.cu",
+            "rasterize_points.cu",
+            "ext.cpp"],
+            extra_compile_args={"nvcc": ["-I" + os.path.join(os.path.dirname(os.path.abspath(__file__)), "third_party/glm/")]})
+        ],
+    cmdclass={
+        'build_ext': BuildExtension
+    }
+)
+```
+
+### cuda_rasterizer/auxiliary.h
+```
+/*
+ * Copyright (C) 2023, Inria
+ * GRAPHDECO research group, https://team.inria.fr/graphdeco
+ * All rights reserved.
+ *
+ * This software is free for non-commercial, research and evaluation use 
+ * under the terms of the LICENSE.md file.
+ *
+ * For inquiries contact  george.drettakis@inria.fr
+ */
+
+#ifndef CUDA_RASTERIZER_AUXILIARY_H_INCLUDED
+#define CUDA_RASTERIZER_AUXILIARY_H_INCLUDED
+
+#include "config.h"
+#include "stdio.h"
+
+#define BLOCK_SIZE (BLOCK_X * BLOCK_Y)
+#define NUM_WARPS (BLOCK_SIZE/32)
+#define FilterSize 0.7071067811865476
+#define FilterInvSquare 1/(FilterSize*FilterSize)
+
+#define RENDER_AXUTILITY 1
+#define DEPTH_OFFSET 0
+#define ALPHA_OFFSET 1
+#define NORMAL_OFFSET 2 
+#define MIDDEPTH_OFFSET 5
+#define DISTORTION_OFFSET 6
+#define MEDIAN_WEIGHT_OFFSET 7
+#define OUTPUT_CHANNELS 8
+
+// distortion helper macros
+#define BACKFACE_CULL 1
+#define DUAL_VISIABLE 1
+#define NEAR_PLANE 0.2
+#define FAR_PLANE 100.0
+#define DETACH_WEIGHT 0
+
+#define TILE_SORTING 0
+#define PIXEL_RESORTING 0
+#define BUFFER_LENGTH 8
+
+#define FAST_INFERENCE 0
+#define MAX_BILLBOARD_SIZE 1000
+
+constexpr uint32_t WARP_SIZE = 32U;
+constexpr uint32_t WARP_MASK = 0xFFFFFFFFU;
+
+// Spherical harmonics coefficients
+__device__ const float SH_C0 = 0.28209479177387814f;
+__device__ const float SH_C1 = 0.4886025119029199f;
+__device__ const float SH_C2[] = {
+	1.0925484305920792f,
+	-1.0925484305920792f,
+	0.31539156525252005f,
+	-1.0925484305920792f,
+	0.5462742152960396f
+};
+__device__ const float SH_C3[] = {
+	-0.5900435899266435f,
+	2.890611442640554f,
+	-0.4570457994644658f,
+	0.3731763325901154f,
+	-0.4570457994644658f,
+	1.445305721320277f,
+	-0.5900435899266435f
+};
+
+template<typename T>
+__device__ void swap_T(T& a, T& b)
+{
+	T temp = a;
+	a = b;
+	b = temp;
+}
+
+__forceinline__ __device__ float ndc2Pix(float v, int S)
+{
+	return ((v + 1.0) * S - 1.0) * 0.5;
+}
+
+
+__forceinline__ __device__ void getRect(const float2 p, float2 max_radius, uint2& rect_min, uint2& rect_max, dim3 grid)
+{
+	rect_min = {
+		min(grid.x, max((int)0, (int)floorf((p.x - max_radius.x) / BLOCK_X))),
+		min(grid.y, max((int)0, (int)floorf((p.y - max_radius.y) / BLOCK_Y)))
+	};
+	rect_max = {
+		min(grid.x, max((int)0, (int)ceilf((p.x + max_radius.x) / BLOCK_X))),
+		min(grid.y, max((int)0, (int)ceilf((p.y + max_radius.y) / BLOCK_Y)))
+	};
+}
+
+__forceinline__ __device__ void getRectOld(const float2 p, int max_radius, uint2& rect_min, uint2& rect_max, dim3 grid)
+{
+	rect_min = {
+		min(grid.x, max((int)0, (int)((p.x - max_radius) / BLOCK_X))),
+		min(grid.y, max((int)0, (int)((p.y - max_radius) / BLOCK_Y)))
+	};
+	rect_max = {
+		min(grid.x, max((int)0, (int)((p.x + max_radius + BLOCK_X - 1) / BLOCK_X))),
+		min(grid.y, max((int)0, (int)((p.y + max_radius + BLOCK_Y - 1) / BLOCK_Y)))
+	};
+}
+
+__forceinline__ __device__ float3 transformPoint4x3(const float3& p, const float* matrix)
+{
+	float3 transformed = {
+		matrix[0] * p.x + matrix[4] * p.y + matrix[8] * p.z + matrix[12],
+		matrix[1] * p.x + matrix[5] * p.y + matrix[9] * p.z + matrix[13],
+		matrix[2] * p.x + matrix[6] * p.y + matrix[10] * p.z + matrix[14],
+	};
+	return transformed;
+}
+
+__forceinline__ __device__ float4 transformPoint4x4(const float3& p, const float* matrix)
+{
+	float4 transformed = {
+		matrix[0] * p.x + matrix[4] * p.y + matrix[8] * p.z + matrix[12],
+		matrix[1] * p.x + matrix[5] * p.y + matrix[9] * p.z + matrix[13],
+		matrix[2] * p.x + matrix[6] * p.y + matrix[10] * p.z + matrix[14],
+		matrix[3] * p.x + matrix[7] * p.y + matrix[11] * p.z + matrix[15]
+	};
+	return transformed;
+}
+
+__forceinline__ __device__ float3 transformVec4x3(const float3& p, const float* matrix)
+{
+	float3 transformed = {
+		matrix[0] * p.x + matrix[4] * p.y + matrix[8] * p.z,
+		matrix[1] * p.x + matrix[5] * p.y + matrix[9] * p.z,
+		matrix[2] * p.x + matrix[6] * p.y + matrix[10] * p.z,
+	};
+	return transformed;
+}
+
+__forceinline__ __device__ float3 transformVec4x3Transpose(const float3& p, const float* matrix)
+{
+	float3 transformed = {
+		matrix[0] * p.x + matrix[1] * p.y + matrix[2] * p.z,
+		matrix[4] * p.x + matrix[5] * p.y + matrix[6] * p.z,
+		matrix[8] * p.x + matrix[9] * p.y + matrix[10] * p.z,
+	};
+	return transformed;
+}
+
+__forceinline__ __device__ float dnormvdz(float3 v, float3 dv)
+{
+	float sum2 = v.x * v.x + v.y * v.y + v.z * v.z;
+	float invsum32 = 1.0f / sqrt(sum2 * sum2 * sum2);
+	float dnormvdz = (-v.x * v.z * dv.x - v.y * v.z * dv.y + (sum2 - v.z * v.z) * dv.z) * invsum32;
+	return dnormvdz;
+}
+
+__forceinline__ __device__ float3 dnormvdv(float3 v, float3 dv)
+{
+	float sum2 = v.x * v.x + v.y * v.y + v.z * v.z;
+	float invsum32 = 1.0f / sqrt(sum2 * sum2 * sum2);
+
+	float3 dnormvdv;
+	dnormvdv.x = ((+sum2 - v.x * v.x) * dv.x - v.y * v.x * dv.y - v.z * v.x * dv.z) * invsum32;
+	dnormvdv.y = (-v.x * v.y * dv.x + (sum2 - v.y * v.y) * dv.y - v.z * v.y * dv.z) * invsum32;
+	dnormvdv.z = (-v.x * v.z * dv.x - v.y * v.z * dv.y + (sum2 - v.z * v.z) * dv.z) * invsum32;
+	return dnormvdv;
+}
+
+__forceinline__ __device__ float4 dnormvdv(float4 v, float4 dv)
+{
+	float sum2 = v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+	float invsum32 = 1.0f / sqrt(sum2 * sum2 * sum2);
+
+	float4 vdv = { v.x * dv.x, v.y * dv.y, v.z * dv.z, v.w * dv.w };
+	float vdv_sum = vdv.x + vdv.y + vdv.z + vdv.w;
+	float4 dnormvdv;
+	dnormvdv.x = ((sum2 - v.x * v.x) * dv.x - v.x * (vdv_sum - vdv.x)) * invsum32;
+	dnormvdv.y = ((sum2 - v.y * v.y) * dv.y - v.y * (vdv_sum - vdv.y)) * invsum32;
+	dnormvdv.z = ((sum2 - v.z * v.z) * dv.z - v.z * (vdv_sum - vdv.z)) * invsum32;
+	dnormvdv.w = ((sum2 - v.w * v.w) * dv.w - v.w * (vdv_sum - vdv.w)) * invsum32;
+	return dnormvdv;
+}
+
+__forceinline__ __device__ float3 crossProduct(float3 a, float3 b) {
+	float3 result;
+	result.x = a.y * b.z - a.z * b.y;
+    result.y = a.z * b.x - a.x * b.z;
+    result.z = a.x * b.y - a.y * b.x;
+    return result;
+}
+
+__forceinline__ __device__ bool in_frustum(int idx,
+	const float* orig_points,
+	const float* viewmatrix,
+	const float* projmatrix,
+	bool prefiltered,
+	float3& p_view)
+{
+	float3 p_orig = { orig_points[3 * idx], orig_points[3 * idx + 1], orig_points[3 * idx + 2] };
+
+	// Bring points to screen space
+	float4 p_hom = transformPoint4x4(p_orig, projmatrix);
+	float p_w = 1.0f / (p_hom.w + 0.0000001f);
+	float3 p_proj = { p_hom.x * p_w, p_hom.y * p_w, p_hom.z * p_w };
+	p_view = transformPoint4x3(p_orig, viewmatrix);
+
+	if (p_view.z <= 0.2f)// || ((p_proj.x < -1.3 || p_proj.x > 1.3 || p_proj.y < -1.3 || p_proj.y > 1.3)))
+	{
+		if (prefiltered)
+		{
+			printf("Point is filtered although prefiltered is set. This shouldn't happen!");
+			__trap();
+		}
+		return false;
+	}
+	return true;
+}
+
+// adopt from gsplat: https://github.com/nerfstudio-project/gsplat/blob/main/gsplat/cuda/csrc/forward.cu
+inline __device__ glm::mat3 quat_to_rotmat(const glm::vec4 quat) {
+	// quat to rotation matrix
+	float s = rsqrtf(
+		quat.w * quat.w + quat.x * quat.x + quat.y * quat.y + quat.z * quat.z
+	);
+	float w = quat.x * s;
+	float x = quat.y * s;
+	float y = quat.z * s;
+	float z = quat.w * s;
+
+	// glm matrices are column-major
+	return glm::mat3(
+		1.f - 2.f * (y * y + z * z),
+		2.f * (x * y + w * z),
+		2.f * (x * z - w * y),
+		2.f * (x * y - w * z),
+		1.f - 2.f * (x * x + z * z),
+		2.f * (y * z + w * x),
+		2.f * (x * z + w * y),
+		2.f * (y * z - w * x),
+		1.f - 2.f * (x * x + y * y)
+	);
+}
+
+
+inline __device__ glm::vec4
+quat_to_rotmat_vjp(const glm::vec4 quat, const glm::mat3 v_R) {
+	float s = rsqrtf(
+		quat.w * quat.w + quat.x * quat.x + quat.y * quat.y + quat.z * quat.z
+	);
+	float w = quat.x * s;
+	float x = quat.y * s;
+	float y = quat.z * s;
+	float z = quat.w * s;
+
+	glm::vec4 v_quat;
+	// v_R is COLUMN MAJOR
+	// w element stored in x field
+	v_quat.x =
+		2.f * (
+				  // v_quat.w = 2.f * (
+				  x * (v_R[1][2] - v_R[2][1]) + y * (v_R[2][0] - v_R[0][2]) +
+				  z * (v_R[0][1] - v_R[1][0])
+			  );
+	// x element in y field
+	v_quat.y =
+		2.f *
+		(
+			// v_quat.x = 2.f * (
+			-2.f * x * (v_R[1][1] + v_R[2][2]) + y * (v_R[0][1] + v_R[1][0]) +
+			z * (v_R[0][2] + v_R[2][0]) + w * (v_R[1][2] - v_R[2][1])
+		);
+	// y element in z field
+	v_quat.z =
+		2.f *
+		(
+			// v_quat.y = 2.f * (
+			x * (v_R[0][1] + v_R[1][0]) - 2.f * y * (v_R[0][0] + v_R[2][2]) +
+			z * (v_R[1][2] + v_R[2][1]) + w * (v_R[2][0] - v_R[0][2])
+		);
+	// z element in w field
+	v_quat.w =
+		2.f *
+		(
+			// v_quat.z = 2.f * (
+			x * (v_R[0][2] + v_R[2][0]) + y * (v_R[1][2] + v_R[2][1]) -
+			2.f * z * (v_R[0][0] + v_R[1][1]) + w * (v_R[0][1] - v_R[1][0])
+		);
+	return v_quat;
+}
+
+
+inline __device__ glm::mat3
+scale_to_mat(const float3 scale, const float glob_scale) {
+	glm::mat3 S = glm::mat3(1.f);
+	S[0][0] = glob_scale * scale.x;
+	S[1][1] = glob_scale * scale.y;
+	//S[2][2] = glob_scale * scale.z;
+	return S;
+}
+
+
+
+#define CHECK_CUDA(A, debug) \
+A; if(debug) { \
+auto ret = cudaDeviceSynchronize(); \
+if (ret != cudaSuccess) { \
+std::cerr << "\n[CUDA ERROR] in " << __FILE__ << "\nLine " << __LINE__ << ": " << cudaGetErrorString(ret); \
+throw std::runtime_error(cudaGetErrorString(ret)); \
+} \
+}
+
+#endif
+```
+
+### cuda_rasterizer/backward.cu
+```
+/*
+ * Copyright (C) 2023, Inria
+ * GRAPHDECO research group, https://team.inria.fr/graphdeco
+ * All rights reserved.
+ *
+ * This software is free for non-commercial, research and evaluation use 
+ * under the terms of the LICENSE.md file.
+ *
+ * For inquiries contact  george.drettakis@inria.fr
+ */
+
+#include "backward.h"
+#include "grid_sample.h"
+#include "auxiliary.h"
+#include <cooperative_groups.h>
+#include <cooperative_groups/reduce.h>
+#include "stopthepop_2DGS/resorted_render.cuh"
+namespace cg = cooperative_groups;
+
+// Backward pass for conversion of spherical harmonics to RGB for
+// each Gaussian.
+__device__ void computeColorFromSH(int idx, int deg, int max_coeffs, const glm::vec3* means, glm::vec3 campos, const float* shs, const bool* clamped, const glm::vec3* dL_dcolor, glm::vec3* dL_dmeans, glm::vec3* dL_dshs)
+{
+	// Compute intermediate values, as it is done during forward
+	glm::vec3 pos = means[idx];
+	glm::vec3 dir_orig = pos - campos;
+	glm::vec3 dir = dir_orig / glm::length(dir_orig);
+
+	glm::vec3* sh = ((glm::vec3*)shs) + idx * max_coeffs;
+
+	// Use PyTorch rule for clamping: if clamping was applied,
+	// gradient becomes 0.
+	glm::vec3 dL_dRGB = dL_dcolor[idx];
+	dL_dRGB.x *= clamped[3 * idx + 0] ? 0 : 1;
+	dL_dRGB.y *= clamped[3 * idx + 1] ? 0 : 1;
+	dL_dRGB.z *= clamped[3 * idx + 2] ? 0 : 1;
+
+	glm::vec3 dRGBdx(0, 0, 0);
+	glm::vec3 dRGBdy(0, 0, 0);
+	glm::vec3 dRGBdz(0, 0, 0);
+	float x = dir.x;
+	float y = dir.y;
+	float z = dir.z;
+
+	// Target location for this Gaussian to write SH gradients to
+	glm::vec3* dL_dsh = dL_dshs + idx * max_coeffs;
+
+	// No tricks here, just high school-level calculus.
+	float dRGBdsh0 = SH_C0;
+	dL_dsh[0] = dRGBdsh0 * dL_dRGB;
+	if (deg > 0)
+	{
+		float dRGBdsh1 = -SH_C1 * y;
+		float dRGBdsh2 = SH_C1 * z;
+		float dRGBdsh3 = -SH_C1 * x;
+		dL_dsh[1] = dRGBdsh1 * dL_dRGB;
+		dL_dsh[2] = dRGBdsh2 * dL_dRGB;
+		dL_dsh[3] = dRGBdsh3 * dL_dRGB;
+
+		dRGBdx = -SH_C1 * sh[3];
+		dRGBdy = -SH_C1 * sh[1];
+		dRGBdz = SH_C1 * sh[2];
+
+		if (deg > 1)
+		{
+			float xx = x * x, yy = y * y, zz = z * z;
+			float xy = x * y, yz = y * z, xz = x * z;
+
+			float dRGBdsh4 = SH_C2[0] * xy;
+			float dRGBdsh5 = SH_C2[1] * yz;
+			float dRGBdsh6 = SH_C2[2] * (2.f * zz - xx - yy);
+			float dRGBdsh7 = SH_C2[3] * xz;
+			float dRGBdsh8 = SH_C2[4] * (xx - yy);
+			dL_dsh[4] = dRGBdsh4 * dL_dRGB;
+			dL_dsh[5] = dRGBdsh5 * dL_dRGB;
+			dL_dsh[6] = dRGBdsh6 * dL_dRGB;
+			dL_dsh[7] = dRGBdsh7 * dL_dRGB;
+			dL_dsh[8] = dRGBdsh8 * dL_dRGB;
+
+			dRGBdx += SH_C2[0] * y * sh[4] + SH_C2[2] * 2.f * -x * sh[6] + SH_C2[3] * z * sh[7] + SH_C2[4] * 2.f * x * sh[8];
+			dRGBdy += SH_C2[0] * x * sh[4] + SH_C2[1] * z * sh[5] + SH_C2[2] * 2.f * -y * sh[6] + SH_C2[4] * 2.f * -y * sh[8];
+			dRGBdz += SH_C2[1] * y * sh[5] + SH_C2[2] * 2.f * 2.f * z * sh[6] + SH_C2[3] * x * sh[7];
+
+			if (deg > 2)
+			{
+				float dRGBdsh9 = SH_C3[0] * y * (3.f * xx - yy);
+				float dRGBdsh10 = SH_C3[1] * xy * z;
+				float dRGBdsh11 = SH_C3[2] * y * (4.f * zz - xx - yy);
+				float dRGBdsh12 = SH_C3[3] * z * (2.f * zz - 3.f * xx - 3.f * yy);
+				float dRGBdsh13 = SH_C3[4] * x * (4.f * zz - xx - yy);
+				float dRGBdsh14 = SH_C3[5] * z * (xx - yy);
+				float dRGBdsh15 = SH_C3[6] * x * (xx - 3.f * yy);
+				dL_dsh[9] = dRGBdsh9 * dL_dRGB;
+				dL_dsh[10] = dRGBdsh10 * dL_dRGB;
+				dL_dsh[11] = dRGBdsh11 * dL_dRGB;
+				dL_dsh[12] = dRGBdsh12 * dL_dRGB;
+				dL_dsh[13] = dRGBdsh13 * dL_dRGB;
+				dL_dsh[14] = dRGBdsh14 * dL_dRGB;
+				dL_dsh[15] = dRGBdsh15 * dL_dRGB;
+
+				dRGBdx += (
+					SH_C3[0] * sh[9] * 3.f * 2.f * xy +
+					SH_C3[1] * sh[10] * yz +
+					SH_C3[2] * sh[11] * -2.f * xy +
+					SH_C3[3] * sh[12] * -3.f * 2.f * xz +
+					SH_C3[4] * sh[13] * (-3.f * xx + 4.f * zz - yy) +
+					SH_C3[5] * sh[14] * 2.f * xz +
+					SH_C3[6] * sh[15] * 3.f * (xx - yy));
+
+				dRGBdy += (
+					SH_C3[0] * sh[9] * 3.f * (xx - yy) +
+					SH_C3[1] * sh[10] * xz +
+					SH_C3[2] * sh[11] * (-3.f * yy + 4.f * zz - xx) +
+					SH_C3[3] * sh[12] * -3.f * 2.f * yz +
+					SH_C3[4] * sh[13] * -2.f * xy +
+					SH_C3[5] * sh[14] * -2.f * yz +
+					SH_C3[6] * sh[15] * -3.f * 2.f * xy);
+
+				dRGBdz += (
+					SH_C3[1] * sh[10] * xy +
+					SH_C3[2] * sh[11] * 4.f * 2.f * yz +
+					SH_C3[3] * sh[12] * 3.f * (2.f * zz - xx - yy) +
+					SH_C3[4] * sh[13] * 4.f * 2.f * xz +
+					SH_C3[5] * sh[14] * (xx - yy));
+			}
+		}
+	}
+
+	// The view direction is an input to the computation. View direction
+	// is influenced by the Gaussian's mean, so SHs gradients
+	// must propagate back into 3D position.
+	glm::vec3 dL_ddir(glm::dot(dRGBdx, dL_dRGB), glm::dot(dRGBdy, dL_dRGB), glm::dot(dRGBdz, dL_dRGB));
+
+	// Account for normalization of direction
+	float3 dL_dmean = dnormvdv(float3{ dir_orig.x, dir_orig.y, dir_orig.z }, float3{ dL_ddir.x, dL_ddir.y, dL_ddir.z });
+
+	// Gradients of loss w.r.t. Gaussian means, but only the portion 
+	// that is caused because the mean affects the view-dependent color.
+	// Additional mean gradient is accumulated in below methods.
+	dL_dmeans[idx] += glm::vec3(dL_dmean.x, dL_dmean.y, dL_dmean.z);
+}
+
+__forceinline__ __device__
+float calc_angle(float* normal, float* direction){
+    float normal_norm = sqrt(normal[0]*normal[0] + normal[1]*normal[1] + normal[2]*normal[2]);
+    float direction_norm = sqrt(direction[0]*direction[0] + direction[1]*direction[1] + direction[2]*direction[2]);
+
+    float cos_val = (normal[0]*direction[0] + normal[1]*direction[1] + normal[2]*direction[2]) / (normal_norm * direction_norm);
+    return fabs(cos_val);
+}
+
+
+// Backward version of the rendering procedure.
+template <uint32_t C>
+__global__ void __launch_bounds__(BLOCK_X * BLOCK_Y)
+renderCUDA(
+	const uint2* __restrict__ ranges,
+	const uint32_t* __restrict__ point_list,
+	int W, int H,
+	float focal_x, float focal_y,
+	const float* __restrict__ bg_color,
+	const float* __restrict__ texture_alpha,
+	const float* __restrict__ texture_color,
+	int texture_size,
+	const float2* __restrict__ points_xy_image,
+	const float3* __restrict__ normal_array,
+	const float* __restrict__ transMats,
+	const float* __restrict__ colors,
+	const float* __restrict__ depths,
+	const float* __restrict__ final_Ts,
+	const uint32_t* __restrict__ n_contrib,
+	const float* __restrict__ dL_dpixels,
+	const float* __restrict__ dL_depths,
+	float * __restrict__ dL_dtransMat,
+	float3* __restrict__ dL_dmean2D,
+	float* __restrict__ dL_dnormal3D,
+	float* __restrict__ dL_dcolors,
+	float* __restrict__ dL_dtexture_alpha,
+	float* __restrict__ dL_dtexture_color)
+{
+	// We rasterize again. Compute necessary block info.
+	auto block = cg::this_thread_block();
+	const uint32_t horizontal_blocks = (W + BLOCK_X - 1) / BLOCK_X;
+	const uint2 pix_min = { block.group_index().x * BLOCK_X, block.group_index().y * BLOCK_Y };
+	const uint2 pix_max = { min(pix_min.x + BLOCK_X, W), min(pix_min.y + BLOCK_Y , H) };
+	const uint2 pix = { pix_min.x + block.thread_index().x, pix_min.y + block.thread_index().y };
+	const uint32_t pix_id = W * pix.y + pix.x;
+	const float2 pixf = { (float)pix.x + 0.5, (float)pix.y + 0.5};
+
+	const bool inside = pix.x < W&& pix.y < H;
+	const uint2 range = ranges[block.group_index().y * horizontal_blocks + block.group_index().x];
+
+	const int rounds = ((range.y - range.x + BLOCK_SIZE - 1) / BLOCK_SIZE);
+
+	bool done = !inside;
+	int toDo = range.y - range.x;
+
+	__shared__ int collected_id[BLOCK_SIZE];
+	__shared__ float2 collected_xy[BLOCK_SIZE];
+	__shared__ float3 collected_normal[BLOCK_SIZE];
+	__shared__ float collected_colors[C * BLOCK_SIZE];
+	__shared__ float3 collected_Tu[BLOCK_SIZE];
+	__shared__ float3 collected_Tv[BLOCK_SIZE];
+	__shared__ float3 collected_Tw[BLOCK_SIZE];
+	// __shared__ float collected_depths[BLOCK_SIZE];
+
+	// In the forward, we stored the final value for T, the
+	// product of all (1 - alpha) factors. 
+	const float T_final = inside ? final_Ts[pix_id] : 0;
+	float T = T_final;
+
+	// We start from the back. The ID of the last contributing
+	// Gaussian is known from each pixel from the forward.
+	uint32_t contributor = toDo;
+	const int last_contributor = inside ? n_contrib[pix_id] : 0;
+
+	float accum_rec[C] = { 0 };
+	float dL_dpixel[C];
+
+#if RENDER_AXUTILITY
+	float dL_dreg;
+	float dL_ddepth;
+	float dL_daccum;
+	float dL_dnormal2D[3];
+	const int median_contributor = inside ? n_contrib[pix_id + H * W] : 0;
+	float dL_dmedian_depth;
+	float dL_dmax_dweight;
+
+	if (inside) {
+		dL_ddepth = dL_depths[DEPTH_OFFSET * H * W + pix_id];
+		dL_daccum = dL_depths[ALPHA_OFFSET * H * W + pix_id];
+		dL_dreg = dL_depths[DISTORTION_OFFSET * H * W + pix_id];
+		for (int i = 0; i < 3; i++) 
+			dL_dnormal2D[i] = dL_depths[(NORMAL_OFFSET + i) * H * W + pix_id];
+
+		dL_dmedian_depth = dL_depths[MIDDEPTH_OFFSET * H * W + pix_id];
+		dL_dmax_dweight = dL_depths[MEDIAN_WEIGHT_OFFSET * H * W + pix_id];
+	}
+
+	// for compute gradient with respect to depth and normal
+	float last_depth = 0;
+	float last_normal[3] = { 0 };
+	float accum_depth_rec = 0;
+	float accum_alpha_rec = 0;
+	float accum_normal_rec[3] = {0};
+	// for compute gradient with respect to the distortion map
+	const float final_D = inside ? final_Ts[pix_id + H * W] : 0;
+	const float final_D2 = inside ? final_Ts[pix_id + 2 * H * W] : 0;
+	const float final_A = 1 - T_final;
+	float last_dL_dT = 0;
+#endif
+
+	if (inside){
+		for (int i = 0; i < C; i++)
+			dL_dpixel[i] = dL_dpixels[i * H * W + pix_id];
+	}
+
+	float last_alpha = 0;
+	float last_color[C] = { 0 };
+
+	// Traverse all Gaussians
+	for (int i = 0; i < rounds; i++, toDo -= BLOCK_SIZE)
+	{
+		// Load auxiliary data into shared memory, start in the BACK
+		// and load them in revers order.
+		block.sync();
+		const int progress = i * BLOCK_SIZE + block.thread_rank();
+		if (range.x + progress < range.y)
+		{
+			const int coll_id = point_list[range.y - progress - 1];
+			collected_id[block.thread_rank()] = coll_id;
+			collected_xy[block.thread_rank()] = points_xy_image[coll_id];
+			collected_normal[block.thread_rank()] = normal_array[coll_id];
+			collected_Tu[block.thread_rank()] = {transMats[9 * coll_id+0], transMats[9 * coll_id+1], transMats[9 * coll_id+2]};
+			collected_Tv[block.thread_rank()] = {transMats[9 * coll_id+3], transMats[9 * coll_id+4], transMats[9 * coll_id+5]};
+			collected_Tw[block.thread_rank()] = {transMats[9 * coll_id+6], transMats[9 * coll_id+7], transMats[9 * coll_id+8]};
+			for (int i = 0; i < C; i++)
+				collected_colors[i * BLOCK_SIZE + block.thread_rank()] = colors[coll_id * C + i];
+				// collected_depths[block.thread_rank()] = depths[coll_id];
+		}
+		block.sync();
+
+		// Iterate over Gaussians
+		for (int j = 0; !done && j < min(BLOCK_SIZE, toDo); j++)
+		{
+			// Keep track of current Gaussian ID. Skip, if this one
+			// is behind the last contributor for this pixel.
+			contributor--;
+			if (contributor >= last_contributor)
+				continue;
+
+			// compute ray-splat intersection as before
+			float3 Tu = collected_Tu[j];
+			float3 Tv = collected_Tv[j];
+			float3 Tw = collected_Tw[j];
+			// compute two planes intersection as the ray intersection
+			float3 k = {-Tu.x + pixf.x * Tw.x, -Tu.y + pixf.x * Tw.y, -Tu.z + pixf.x * Tw.z};
+			float3 l = {-Tv.x + pixf.y * Tw.x, -Tv.y + pixf.y * Tw.y, -Tv.z + pixf.y * Tw.z};
+			// cross product of two planes is a line (i.e., homogeneous point), See Eq. (10)
+			float3 p = crossProduct(k, l);
+#if BACKFACE_CULL
+			// May hanle this by replacing a low pass filter,
+			// but this case is extremely rare.
+			if (p.z == 0.0) continue; // there is not intersection
+#endif
+			float2 s = {p.x / p.z, p.y / p.z};
+			
+			// Compute accurate depth when necessary
+			float c_d = (s.x * Tw.x + s.y * Tw.y) + Tw.z;
+			if (c_d < NEAR_PLANE) continue;
+
+			float3 nor = collected_normal[j];
+			float normal[3] = {nor.x, nor.y, nor.z};
+
+            int texture_pixels = texture_size * texture_size;
+            int texture_offset = collected_id[j] * texture_pixels;
+            float sampled_alpha_array[1];
+            biliniar_texture_sampler(sampled_alpha_array, s.x, s.y, texture_alpha + texture_offset, texture_size, 1);
+            float sampled_alpha = sampled_alpha_array[0];
+
+			const float G = sampled_alpha;
+			const float alpha = min(0.99f, G);
+			if (alpha < 1.0f / 255.0f)
+				continue;
+
+			T = T / (1.f - alpha);
+			const float dchannel_dcolor = alpha * T;
+
+			// Propagate gradients to per-Gaussian colors and keep
+			// gradients w.r.t. alpha (blending factor for a Gaussian/pixel
+			// pair).
+			float dL_dalpha = 0.0f;
+			const int global_id = collected_id[j];
+			float perchannel_grads[3];
+
+			texture_offset = global_id * texture_pixels * 3;
+			float sampled_color_array[3];
+			biliniar_texture_sampler(sampled_color_array, s.x, s.y, texture_color + texture_offset, texture_size, 3);
+
+			for (int ch = 0; ch < C; ch++)
+			{
+			    const float sh_color = collected_colors[ch * BLOCK_SIZE + j];
+			    const float tex_color = sampled_color_array[ch];
+				const float c = tex_color + sh_color;
+				// Update last color (to be used in the next iteration)
+				accum_rec[ch] = last_alpha * last_color[ch] + (1.f - last_alpha) * accum_rec[ch];
+				last_color[ch] = c;
+
+				const float dL_dchannel = dL_dpixel[ch];
+				dL_dalpha += (c - accum_rec[ch]) * dL_dchannel;
+				// Update the gradients w.r.t. color of the Gaussian. 
+				// Atomic, since this pixel is just one of potentially
+				// many that were affected by this Gaussian.
+				float dL_dcolor = dchannel_dcolor * dL_dchannel;
+				atomicAdd(&(dL_dcolors[global_id * C + ch]), dL_dcolor);
+				perchannel_grads[ch] = dL_dcolor;
+			}
+			float2 DL_ds_color = backward_biliniar_texture_sampler(perchannel_grads, s.x, s.y,
+			                                                       texture_color + texture_offset,
+			                                                       dL_dtexture_color + texture_offset,
+			                                                       texture_size, 3);
+
+			float dL_dz = 0.0f;
+			float dL_dweight = 0;
+#if RENDER_AXUTILITY
+			float m_d = (FAR_PLANE * c_d - FAR_PLANE * NEAR_PLANE) / ((FAR_PLANE - NEAR_PLANE) * c_d);
+			float dmd_dd = (FAR_PLANE * NEAR_PLANE) / ((FAR_PLANE - NEAR_PLANE) * c_d * c_d);
+			if (contributor == median_contributor-1) {
+				dL_dz += dL_dmedian_depth;
+				dL_dweight += dL_dmax_dweight;
+			}
+#if DETACH_WEIGHT 
+			// if not detached weight, sometimes 
+			// it will bia toward creating extragated 2D Gaussians near front
+			dL_dweight += 0;
+#else
+			dL_dweight += (final_D2 + m_d * m_d * final_A - 2 * m_d * final_D) * dL_dreg;
+#endif
+			dL_dalpha += dL_dweight - last_dL_dT;
+			// propagate the current weight W_{i} to next weight W_{i-1}
+			last_dL_dT = dL_dweight * alpha + (1 - alpha) * last_dL_dT;
+			float dL_dmd = 2.0f * (T * alpha) * (m_d * final_A - final_D) * dL_dreg;
+			dL_dz += dL_dmd * dmd_dd;
+
+			// Propagate gradients w.r.t ray-splat depths
+			accum_depth_rec = last_alpha * last_depth + (1.f - last_alpha) * accum_depth_rec;
+			last_depth = c_d;
+			dL_dalpha += (c_d - accum_depth_rec) * dL_ddepth;
+			// Propagate gradients w.r.t. color ray-splat alphas
+			accum_alpha_rec = last_alpha * 1.0 + (1.f - last_alpha) * accum_alpha_rec;
+			dL_dalpha += (1 - accum_alpha_rec) * dL_daccum;
+
+			// Propagate gradients to per-Gaussian normals
+			for (int ch = 0; ch < 3; ch++) {
+				accum_normal_rec[ch] = last_alpha * last_normal[ch] + (1.f - last_alpha) * accum_normal_rec[ch];
+				last_normal[ch] = normal[ch];
+				dL_dalpha += (normal[ch] - accum_normal_rec[ch]) * dL_dnormal2D[ch];
+				atomicAdd((&dL_dnormal3D[global_id * 3 + ch]), alpha * T * dL_dnormal2D[ch]);
+			}
+#endif
+
+			dL_dalpha *= T;
+			// Update last alpha (to be used in the next iteration)
+			last_alpha = alpha;
+
+			// Account for fact that alpha also influences how much of
+			// the background color is added if nothing left to blend
+			float bg_dot_dpixel = 0;
+			for (int i = 0; i < C; i++)
+				bg_dot_dpixel += bg_color[i] * dL_dpixel[i];
+			dL_dalpha += (-T_final / (1.f - alpha)) * bg_dot_dpixel;
+
+#if RENDER_AXUTILITY
+			dL_dz += alpha * T * dL_ddepth; 
+#endif
+			texture_offset = global_id * texture_pixels;
+			float alpha_grads[1] = {dL_dalpha};
+			//if (alpha == 0 && dL_dalpha != 0) {
+			//    printf("Non zero gradient for zero alpha \n");
+			//}
+			float2 DL_ds_alpha = backward_biliniar_texture_sampler(alpha_grads, s.x, s.y, texture_alpha + texture_offset, dL_dtexture_alpha + texture_offset, texture_size, 1);
+
+            // Update gradients w.r.t. covariance of Gaussian 3x3 (T)
+            float2 dL_ds = {
+                DL_ds_alpha.x + dL_dz * Tw.x + DL_ds_color.x,
+                DL_ds_alpha.y + dL_dz * Tw.y + DL_ds_color.y
+            };
+            float3 dz_dTw = {s.x, s.y, 1.0};
+            float dsx_pz = dL_ds.x / p.z;
+            float dsy_pz = dL_ds.y / p.z;
+            float3 dL_dp = {dsx_pz, dsy_pz, -(dsx_pz * s.x + dsy_pz * s.y)};
+            float3 dL_dk = crossProduct(l, dL_dp);
+            float3 dL_dl = crossProduct(dL_dp, k);
+
+            float3 dL_dTu = {-dL_dk.x, -dL_dk.y, -dL_dk.z};
+            float3 dL_dTv = {-dL_dl.x, -dL_dl.y, -dL_dl.z};
+            float3 dL_dTw = {
+                pixf.x * dL_dk.x + pixf.y * dL_dl.x + dL_dz * dz_dTw.x,
+                pixf.x * dL_dk.y + pixf.y * dL_dl.y + dL_dz * dz_dTw.y,
+                pixf.x * dL_dk.z + pixf.y * dL_dl.z + dL_dz * dz_dTw.z};
+
+            // Update gradients w.r.t. 3D covariance (3x3 matrix)
+            atomicAdd(&dL_dtransMat[global_id * 9 + 0],  dL_dTu.x);
+            atomicAdd(&dL_dtransMat[global_id * 9 + 1],  dL_dTu.y);
+            atomicAdd(&dL_dtransMat[global_id * 9 + 2],  dL_dTu.z);
+            atomicAdd(&dL_dtransMat[global_id * 9 + 3],  dL_dTv.x);
+            atomicAdd(&dL_dtransMat[global_id * 9 + 4],  dL_dTv.y);
+            atomicAdd(&dL_dtransMat[global_id * 9 + 5],  dL_dTv.z);
+            atomicAdd(&dL_dtransMat[global_id * 9 + 6],  dL_dTw.x);
+            atomicAdd(&dL_dtransMat[global_id * 9 + 7],  dL_dTw.y);
+            atomicAdd(&dL_dtransMat[global_id * 9 + 8],  dL_dTw.z);
+		}
+	}
+}
+
+inline __device__ void computeTransMat(
+	const glm::vec3 & p_world,
+	const glm::vec4 & quat,
+	const glm::vec2 & scale,
+	const float* viewmat,
+	const float4 & intrins,
+	float tan_fovx, 
+	float tan_fovy,
+	const float* transMat,
+	const float* dL_dtransMat,
+	const float* dL_dnormal3D,
+	glm::vec3 & dL_dmean3D,
+	glm::vec2 & dL_dscale,
+	glm::vec4 & dL_drot
+) {
+	// camera information 
+	const glm::mat3 W = glm::mat3(
+		viewmat[0],viewmat[1],viewmat[2],
+		viewmat[4],viewmat[5],viewmat[6],
+		viewmat[8],viewmat[9],viewmat[10]
+	); // viewmat 
+
+	const glm::vec3 cam_pos = glm::vec3(viewmat[12], viewmat[13], viewmat[14]); // camera center
+	const glm::mat4 P = glm::mat4(
+		intrins.x, 0.0, 0.0, 0.0,
+		0.0, intrins.y, 0.0, 0.0,
+		intrins.z, intrins.w, 1.0, 1.0,
+		0.0, 0.0, 0.0, 0.0
+	);
+
+	glm::mat3 S = scale_to_mat({scale.x, scale.y, 1.0f}, 1.0f);
+	glm::mat3 R = quat_to_rotmat(quat);
+	glm::mat3 RS = R * S;
+	glm::vec3 p_view = W * p_world + cam_pos;
+	glm::mat3 M = glm::mat3(W * RS[0], W * RS[1], p_view);
+
+
+	glm::mat4x3 dL_dT = glm::mat4x3(
+		dL_dtransMat[0], dL_dtransMat[1], dL_dtransMat[2],
+		dL_dtransMat[3], dL_dtransMat[4], dL_dtransMat[5],
+		dL_dtransMat[6], dL_dtransMat[7], dL_dtransMat[8],
+		0.0, 0.0, 0.0
+	);
+
+	glm::mat3x4 dL_dM_aug = glm::transpose(P) * glm::transpose(dL_dT);
+	glm::mat3 dL_dM = glm::mat3(
+		glm::vec3(dL_dM_aug[0]),
+		glm::vec3(dL_dM_aug[1]),
+		glm::vec3(dL_dM_aug[2])
+	);
+
+	glm::mat3 W_t = glm::transpose(W);
+	glm::mat3 dL_dRS = W_t * dL_dM;
+	glm::vec3 dL_dRS0 = dL_dRS[0];
+	glm::vec3 dL_dRS1 = dL_dRS[1];
+	glm::vec3 dL_dpw = dL_dRS[2];
+	glm::vec3 dL_dtn = W_t * glm::vec3(dL_dnormal3D[0], dL_dnormal3D[1], dL_dnormal3D[2]);
+
+#if DUAL_VISIABLE
+	glm::vec3 tn = W*R[2];
+	float cos = glm::dot(-tn, M[2]);
+	float multiplier = cos > 0 ? 1 : -1;
+	dL_dtn *= multiplier;
+#endif
+
+	glm::mat3 dL_dR = glm::mat3(
+		dL_dRS0 * glm::vec3(scale.x),
+		dL_dRS1 * glm::vec3(scale.y),
+		dL_dtn
+	);
+
+	dL_drot = quat_to_rotmat_vjp(quat, dL_dR);
+	dL_dscale = glm::vec2(
+		(float)glm::dot(dL_dRS0, R[0]),
+		(float)glm::dot(dL_dRS1, R[1])
+	);
+
+	dL_dmean3D = dL_dpw;
+}
+
+
+
+template<int C>
+__global__ void preprocessCUDA(
+	int P, int D, int M,
+	const float3* means3D,
+	const float* transMats,
+	const int* radii,
+	const float* shs,
+	const bool* clamped,
+	const glm::vec2* scales,
+	const glm::vec4* rotations,
+	const float scale_modifier,
+	const float* viewmatrix,
+	const float* projmatrix,
+	const float focal_x, 
+	const float focal_y,
+	const float tan_fovx,
+	const float tan_fovy,
+	const glm::vec3* campos, 
+	// grad input
+	const float* dL_dtransMats,
+	const float* dL_dnormal3Ds,
+	float* dL_dcolors,
+	float* dL_dshs,
+	// grad output
+	glm::vec3* dL_dmean3Ds,
+	glm::vec2* dL_dscales,
+	glm::vec4* dL_drots)
+{
+	auto idx = cg::this_grid().thread_rank();
+	if (idx >= P || !(radii[idx] > 0))
+		return;
+
+	const float* transMat = &(transMats[9 * idx]);
+	const float* dL_dtransMat = &(dL_dtransMats[9 * idx]);
+	const float* dL_dnormal3D = &(dL_dnormal3Ds[3 * idx]);
+
+	glm::vec3 p_world = glm::vec3(means3D[idx].x, means3D[idx].y, means3D[idx].z);
+	float4 intrins = {focal_x, focal_y, focal_x * tan_fovx, focal_y * tan_fovy};
+
+	glm::vec3 dL_dmean3D;
+	glm::vec2 dL_dscale;
+	glm::vec4 dL_drot;
+	computeTransMat(
+		p_world,
+		rotations[idx],
+		scales[idx],
+		viewmatrix,
+		intrins,
+		tan_fovx,
+		tan_fovy,
+		transMat, 
+		dL_dtransMat,
+		dL_dnormal3D,
+		dL_dmean3D, 
+		dL_dscale,
+		dL_drot
+	);
+	// update 
+	dL_dmean3Ds[idx] = dL_dmean3D;
+	dL_dscales[idx] = dL_dscale;
+	dL_drots[idx] = dL_drot;
+
+	if (shs)
+		computeColorFromSH(idx, D, M, (glm::vec3*)means3D, *campos, shs, clamped, (glm::vec3*)dL_dcolors, (glm::vec3*)dL_dmean3Ds, (glm::vec3*)dL_dshs);
+}
+
+__global__ void computeAABB(int P,
+	const int * radii,
+	const float W, const float H,
+	const float * transMats,
+	float3 * dL_dmean2Ds,
+	float *dL_dtransMats) {
+	
+	auto idx = cg::this_grid().thread_rank();
+	if (idx >= P || !(radii[idx] > 0))
+		return;
+	
+	const float* transMat = transMats + 9 * idx;
+
+	const float3 dL_dmean2D = dL_dmean2Ds[idx];
+	glm::mat4x3 T = glm::mat4x3(
+		transMat[0], transMat[1], transMat[2],
+		transMat[3], transMat[4], transMat[5],
+		transMat[6], transMat[7], transMat[8],
+		transMat[6], transMat[7], transMat[8]
+	);
+
+	float d = glm::dot(glm::vec3(1.0, 1.0, -1.0), T[3] * T[3]);
+	glm::vec3 f = glm::vec3(1.0, 1.0, -1.0) * (1.0f / d);
+
+	glm::vec3 p = glm::vec3(
+		glm::dot(f, T[0] * T[3]),
+		glm::dot(f, T[1] * T[3]), 
+		glm::dot(f, T[2] * T[3]));
+
+	glm::vec3 dL_dT0 = dL_dmean2D.x * f * T[3];
+	glm::vec3 dL_dT1 = dL_dmean2D.y * f * T[3];
+	glm::vec3 dL_dT3 = dL_dmean2D.x * f * T[0] + dL_dmean2D.y * f * T[1];
+	glm::vec3 dL_df = (dL_dmean2D.x * T[0] * T[3]) + (dL_dmean2D.y * T[1] * T[3]);
+	float dL_dd = glm::dot(dL_df, f) * (-1.0 / d);
+	glm::vec3 dd_dT3 = glm::vec3(1.0, 1.0, -1.0) * T[3] * 2.0f;
+	dL_dT3 += dL_dd * dd_dT3;
+	dL_dtransMats[9 * idx + 0] += dL_dT0.x;
+	dL_dtransMats[9 * idx + 1] += dL_dT0.y;
+	dL_dtransMats[9 * idx + 2] += dL_dT0.z;
+	dL_dtransMats[9 * idx + 3] += dL_dT1.x;
+	dL_dtransMats[9 * idx + 4] += dL_dT1.y;
+	dL_dtransMats[9 * idx + 5] += dL_dT1.z;
+	dL_dtransMats[9 * idx + 6] += dL_dT3.x;
+	dL_dtransMats[9 * idx + 7] += dL_dT3.y;
+	dL_dtransMats[9 * idx + 8] += dL_dT3.z;
+
+	// just use to hack the projected 2D gradient here.
+	float z = transMat[8];
+	dL_dmean2Ds[idx].x = dL_dtransMats[9 * idx + 2] * z * W; // to ndc 
+	dL_dmean2Ds[idx].y = dL_dtransMats[9 * idx + 5] * z * H; // to ndc
+}
+
+
+void BACKWARD::preprocess(
+	int P, int D, int M,
+	const float3* means3D,
+	const int* radii,
+	const float* shs,
+	const bool* clamped,
+	const glm::vec2* scales,
+	const glm::vec4* rotations,
+	const float scale_modifier,
+	const float* transMats,
+	const float* viewmatrix,
+	const float* projmatrix,
+	const float focal_x, const float focal_y,
+	const float tan_fovx, const float tan_fovy,
+	const glm::vec3* campos, 
+	float3* dL_dmean2Ds,
+	const float* dL_dnormal3Ds,
+	float* dL_dtransMats,
+	float* dL_dcolors,
+	float* dL_dshs,
+	glm::vec3* dL_dmean3Ds,
+	glm::vec2* dL_dscales,
+	glm::vec4* dL_drots)
+{
+	// Propagate gradients for the path of 2D conic matrix computation. 
+	// Somewhat long, thus it is its own kernel rather than being part of 
+	// "preprocess". When done, loss gradient w.r.t. 3D means has been
+	// modified and gradient w.r.t. 3D covariance matrix has been computed.	
+	// propagate gradients to transMat
+
+	// we do not use the center actually
+	float W = focal_x * tan_fovx;
+	float H = focal_y * tan_fovy;
+	computeAABB << <(P + 255) / 256, 256 >> >(
+		P,
+		radii,
+		W, H,
+		transMats,
+		dL_dmean2Ds,
+		dL_dtransMats);
+	
+	// propagate gradients from transMat to mean3d, scale, rot, sh, color
+	preprocessCUDA<NUM_CHANNELS><< <(P + 255) / 256, 256 >> > (
+		P, D, M,
+		(float3*)means3D,
+		transMats,
+		radii,
+		shs,
+		clamped,
+		(glm::vec2*)scales,
+		(glm::vec4*)rotations,
+		scale_modifier,
+		viewmatrix,
+		projmatrix,
+		focal_x, 
+		focal_y,
+		tan_fovx,
+		tan_fovy,
+		campos,	
+		dL_dtransMats,
+		dL_dnormal3Ds,
+		dL_dcolors,
+		dL_dshs,
+		dL_dmean3Ds,
+		dL_dscales,
+		dL_drots
+	);
+}
+
+void BACKWARD::render(
+	const dim3 grid, const dim3 block,
+	const uint2* ranges,
+	const uint32_t* point_list,
+	int W, int H,
+	float focal_x, float focal_y,
+	const float* bg_color,
+	const float* texture_alpha,
+	const float* texture_color,
+	int texture_size,
+	const float2* means2D,
+	const float3* normal_array,
+	const float* colors,
+	const float* transMats,
+	const float* depths,
+	const float* final_Ts,
+	const uint32_t* n_contrib,
+	const float* out_color,
+	const float* out_others,
+	const float* dL_dpixels,
+	const float* dL_depths,
+	float * dL_dtransMat,
+	float3* dL_dmean2D,
+	float* dL_dnormal3D,
+	float* dL_dcolors,
+	float* dL_dtexture_alpha,
+	float* dL_dtexture_color)
+{
+#if PIXEL_RESORTING
+    renderkBufferBackwardCUDA<NUM_CHANNELS> << <grid, block >> >(
+		ranges,
+		point_list,
+		W, H,
+		focal_x, focal_y,
+		bg_color,
+		texture_alpha,
+		texture_color,
+		texture_size,
+		means2D,
+		normal_array,
+		transMats,
+		colors,
+		depths,
+		final_Ts,
+		n_contrib,
+		out_color,
+	    out_others,
+		dL_dpixels,
+		dL_depths,
+		dL_dtransMat,
+		dL_dmean2D,
+		dL_dnormal3D,
+		dL_dcolors,
+		dL_dtexture_alpha,
+		dL_dtexture_color);
+#else
+	renderCUDA<NUM_CHANNELS> << <grid, block >> >(
+		ranges,
+		point_list,
+		W, H,
+		focal_x, focal_y,
+		bg_color,
+		texture_alpha,
+		texture_color,
+		texture_size,
+		means2D,
+		normal_array,
+		transMats,
+		colors,
+		depths,
+		final_Ts,
+		n_contrib,
+		dL_dpixels,
+		dL_depths,
+		dL_dtransMat,
+		dL_dmean2D,
+		dL_dnormal3D,
+		dL_dcolors,
+		dL_dtexture_alpha,
+		dL_dtexture_color);
+#endif
+}
+```
+
+### cuda_rasterizer/backward.h
+```
+/*
+ * Copyright (C) 2023, Inria
+ * GRAPHDECO research group, https://team.inria.fr/graphdeco
+ * All rights reserved.
+ *
+ * This software is free for non-commercial, research and evaluation use 
+ * under the terms of the LICENSE.md file.
+ *
+ * For inquiries contact  george.drettakis@inria.fr
+ */
+
+#ifndef CUDA_RASTERIZER_BACKWARD_H_INCLUDED
+#define CUDA_RASTERIZER_BACKWARD_H_INCLUDED
+
+#include <cuda.h>
+#include "cuda_runtime.h"
+#include "device_launch_parameters.h"
+#define GLM_FORCE_CUDA
+#include <glm/glm.hpp>
+
+namespace BACKWARD
+{
+	void render(
+		const dim3 grid, dim3 block,
+		const uint2* ranges,
+		const uint32_t* point_list,
+		int W, int H,
+		float focal_x, float focal_y,
+		const float* bg_color,
+		const float* texture_alpha,
+		const float* texture_color,
+		int texture_size,
+		const float2* means2D,
+		const float3* normal_array,
+		const float* transMats,
+		const float* colors,
+		const float* depths,
+		const float* final_Ts,
+		const uint32_t* n_contrib,
+		const float* out_color,
+		const float* out_others,
+		const float* dL_dpixels,
+		const float* dL_depths,
+		float * dL_dtransMat,
+		float3* dL_dmean2D,
+		float* dL_dnormal3D,
+		float* dL_dcolors,
+		float* dL_dtexture_alpha,
+		float* dL_dtexture_color);
+
+	void preprocess(
+		int P, int D, int M,
+		const float3* means,
+		const int* radii,
+		const float* shs,
+		const bool* clamped,
+		const glm::vec2* scales,
+		const glm::vec4* rotations,
+		const float scale_modifier,
+		const float* transMats,
+		const float* view,
+		const float* proj,
+		const float focal_x, const float focal_y,
+		const float tan_fovx, const float tan_fovy,
+		const glm::vec3* campos,
+		float3* dL_dmean2D,
+		const float* dL_dnormal3D,
+		float* dL_dtransMat,
+		float* dL_dcolor,
+		float* dL_dsh,
+		glm::vec3* dL_dmeans,
+		glm::vec2* dL_dscale,
+		glm::vec4* dL_drot);
+}
+
+#endif
+```
+
+### cuda_rasterizer/config.h
+```
+/*
+ * Copyright (C) 2023, Inria
+ * GRAPHDECO research group, https://team.inria.fr/graphdeco
+ * All rights reserved.
+ *
+ * This software is free for non-commercial, research and evaluation use 
+ * under the terms of the LICENSE.md file.
+ *
+ * For inquiries contact  george.drettakis@inria.fr
+ */
+
+#ifndef CUDA_RASTERIZER_CONFIG_H_INCLUDED
+#define CUDA_RASTERIZER_CONFIG_H_INCLUDED
+
+#define NUM_CHANNELS 3 // Default 3, RGB
+#define BLOCK_X 16
+#define BLOCK_Y 16
+
+#endif
+```
+
+### cuda_rasterizer/forward.cu
+```
+/*
+ * Copyright (C) 2023, Inria
+ * GRAPHDECO research group, https://team.inria.fr/graphdeco
+ * All rights reserved.
+ *
+ * This software is free for non-commercial, research and evaluation use 
+ * under the terms of the LICENSE.md file.
+ *
+ * For inquiries contact  george.drettakis@inria.fr
+ */
+
+#include "forward.h"
+#include "grid_sample.h"
+#include "auxiliary.h"
+#include "stopthepop_2DGS/stopthepop_common.cuh"
+#include "stopthepop_2DGS/resorted_render.cuh"
+#include <cooperative_groups.h>
+#include <cooperative_groups/reduce.h>
+namespace cg = cooperative_groups;
+
+// Forward method for converting the input spherical harmonics
+// coefficients of each Gaussian to a simple RGB color.
+__device__ glm::vec3 computeColorFromSH(int idx, int deg, int max_coeffs, const glm::vec3* means, glm::vec3 campos, const float* shs, bool* clamped)
+{
+	// The implementation is loosely based on code for 
+	// "Differentiable Point-Based Radiance Fields for 
+	// Efficient View Synthesis" by Zhang et al. (2022)
+	glm::vec3 pos = means[idx];
+	glm::vec3 dir = pos - campos;
+	dir = dir / glm::length(dir);
+
+	glm::vec3* sh = ((glm::vec3*)shs) + idx * max_coeffs;
+	glm::vec3 result = SH_C0 * sh[0];
+
+	if (deg > 0)
+	{
+		float x = dir.x;
+		float y = dir.y;
+		float z = dir.z;
+		result = result - SH_C1 * y * sh[1] + SH_C1 * z * sh[2] - SH_C1 * x * sh[3];
+
+		if (deg > 1)
+		{
+			float xx = x * x, yy = y * y, zz = z * z;
+			float xy = x * y, yz = y * z, xz = x * z;
+			result = result +
+				SH_C2[0] * xy * sh[4] +
+				SH_C2[1] * yz * sh[5] +
+				SH_C2[2] * (2.0f * zz - xx - yy) * sh[6] +
+				SH_C2[3] * xz * sh[7] +
+				SH_C2[4] * (xx - yy) * sh[8];
+
+			if (deg > 2)
+			{
+				result = result +
+					SH_C3[0] * y * (3.0f * xx - yy) * sh[9] +
+					SH_C3[1] * xy * z * sh[10] +
+					SH_C3[2] * y * (4.0f * zz - xx - yy) * sh[11] +
+					SH_C3[3] * z * (2.0f * zz - 3.0f * xx - 3.0f * yy) * sh[12] +
+					SH_C3[4] * x * (4.0f * zz - xx - yy) * sh[13] +
+					SH_C3[5] * z * (xx - yy) * sh[14] +
+					SH_C3[6] * x * (xx - 3.0f * yy) * sh[15];
+			}
+		}
+	}
+	result += 0.5f;
+
+	// RGB colors are clamped to positive values. If values are
+	// clamped, we need to keep track of this for the backward pass.
+	clamped[3 * idx + 0] = (result.x < 0);
+	clamped[3 * idx + 1] = (result.y < 0);
+	clamped[3 * idx + 2] = (result.z < 0);
+	return glm::max(result, 0.0f);
+}
+
+// Compute a 2D-to-2D mapping matrix from a tangent plane into a image plane
+// given a 2D gaussian parameters.
+__device__ bool computeTransMat(const glm::vec3 &p_world, const glm::vec4 &quat, const glm::vec2 &scale, const float *viewmat, const float4 &intrins, float tan_fovx, float tan_fovy, float* transMat, float3 &normal) {
+	// Setup cameras
+	// Currently only support ideal pinhole camera
+	// but more advanced intrins can be implemented
+	const glm::mat3 W = glm::mat3(
+		viewmat[0],viewmat[1],viewmat[2],
+		viewmat[4],viewmat[5],viewmat[6],
+		viewmat[8],viewmat[9],viewmat[10]
+	); 
+	const glm::vec3 cam_pos = glm::vec3(viewmat[12], viewmat[13], viewmat[14]); // camera center
+	const glm::mat4 P = glm::mat4(
+		intrins.x, 0.0, 0.0, 0.0,
+		0.0, intrins.y, 0.0, 0.0,
+		intrins.z, intrins.w, 1.0, 1.0,
+		0.0, 0.0, 0.0, 0.0
+	);
+
+	// Make the geometry of 2D Gaussian as a Homogeneous transformation matrix 
+	// under the camera view, See Eq. (5) in 2DGS' paper.
+	glm::vec3 p_view = W * p_world + cam_pos;
+	glm::mat3 R = quat_to_rotmat(quat) * scale_to_mat({scale.x, scale.y, 1.0f}, 1.0f);
+	glm::mat3 M = glm::mat3(W * R[0], W * R[1], p_view);
+	glm::vec3 tn = W*R[2];
+	float cos = glm::dot(-tn, p_view);
+
+#if BACKFACE_CULL
+	if (cos == 0.0f) return false;
+#endif
+
+#if RENDER_AXUTILITY and DUAL_VISIABLE
+	// This means a 2D Gaussian is dual visiable.
+	// Experimentally, turning off the dual visiable works eqully.
+	float multiplier = cos > 0 ? 1 : -1;
+	tn *= multiplier;
+#endif
+	// projection into screen space, see Eq. (7)
+	glm::mat4x3 T = glm::transpose(P * glm::mat3x4(
+		glm::vec4(M[0], 0.0),
+		glm::vec4(M[1], 0.0),
+		glm::vec4(M[2], 1.0)
+	));
+
+	transMat[0] = T[0].x;
+	transMat[1] = T[0].y;
+	transMat[2] = T[0].z;
+	transMat[3] = T[1].x;
+	transMat[4] = T[1].y;
+	transMat[5] = T[1].z;
+	transMat[6] = T[2].x;
+	transMat[7] = T[2].y;
+	transMat[8] = T[2].z;
+	normal = {tn.x, tn.y, tn.z};
+	return true;
+}
+
+// Computing the bounding box of the 2D Gaussian and its center,
+// where the center of the bounding box is used to create a low pass filter
+// in the image plane
+__device__ bool computeAABB(const float *transMat, float2 & center, float2 & extent) {
+	glm::mat4x3 T = glm::mat4x3(
+		transMat[0], transMat[1], transMat[2],
+		transMat[3], transMat[4], transMat[5],
+		transMat[6], transMat[7], transMat[8],
+		transMat[6], transMat[7], transMat[8]
+	);
+
+	float d = glm::dot(glm::vec3(1.0, 1.0, -1.0), T[3] * T[3]);
+	
+	if (d == 0.0f) return false;
+
+	glm::vec3 f = glm::vec3(1.0, 1.0, -1.0) * (1.0f / d);
+
+	glm::vec3 p = glm::vec3(
+		glm::dot(f, T[0] * T[3]),
+		glm::dot(f, T[1] * T[3]), 
+		glm::dot(f, T[2] * T[3]));
+	
+	glm::vec3 h0 = p * p - 
+		glm::vec3(
+			glm::dot(f, T[0] * T[0]),
+			glm::dot(f, T[1] * T[1]), 
+			glm::dot(f, T[2] * T[2])
+		);
+
+	glm::vec3 h = sqrt(max(glm::vec3(0.0), h0)) + glm::vec3(0.0, 0.0, 1e-2);
+	center = {p.x, p.y};
+	extent = {h.x, h.y};
+	return true;
+}
+
+// Perform initial steps for each Gaussian prior to rasterization.
+template<int C>
+__global__ void preprocessCUDA(int P, int D, int M,
+	const float* orig_points,
+	const glm::vec2* scales,
+	const float scale_modifier,
+	const glm::vec4* rotations,
+	const float* shs,
+	bool* clamped,
+	const float* transMat_precomp,
+	const float* colors_precomp,
+	const float* viewmatrix,
+	const float* projmatrix,
+	const glm::vec3* cam_pos,
+	const int W, int H,
+	const float tan_fovx, const float tan_fovy,
+	const float focal_x, const float focal_y,
+	int* radii,
+    float2* rects,
+	float2* points_xy_image,
+	float* depths,
+	float* transMats,
+	float* rgb,
+	float3* normal_array,
+	const dim3 grid,
+	uint32_t* tiles_touched,
+	bool prefiltered)
+{
+	auto idx = cg::this_grid().thread_rank();
+	if (idx >= P)
+		return;
+
+	// Initialize radius and touched tiles to 0. If this isn't changed,
+	// this Gaussian will not be processed further.
+	radii[idx] = 0;
+	tiles_touched[idx] = 0;
+
+	glm::vec3 p_world = glm::vec3(orig_points[3 * idx], orig_points[3 * idx + 1], orig_points[3 * idx + 2]);
+	// Perform near culling, quit if outside.
+	float3 p_view;
+	if (!in_frustum(idx, orig_points, viewmatrix, projmatrix, prefiltered, p_view))
+		return;
+	
+	float4 intrins = {focal_x, focal_y, float(W)/2.0, float(H)/2.0};
+	glm::vec2 scale = scales[idx];
+	glm::vec4 quat = rotations[idx];
+	
+	const float* transMat;
+	bool ok;
+	float3 normal;
+	if (transMat_precomp != nullptr)
+	{
+		transMat = transMat_precomp + idx * 9;
+	}
+	else
+	{
+		ok = computeTransMat(p_world, quat, scale, viewmatrix, intrins, tan_fovx, tan_fovy, transMats + idx * 9, normal);
+		if (!ok) return;
+		transMat = transMats + idx * 9;
+	}
+	
+	//  compute center and extent
+	float2 center;
+	float2 extent;
+	ok = computeAABB(transMat, center, extent);
+	if (!ok) return;
+
+	float truncated_R = 3.f;
+	float radius = ceil(truncated_R * max(max(extent.x, extent.y), FilterSize));
+
+	uint2 rect_min, rect_max;
+#if FAST_INFERENCE
+	if (radius > MAX_BILLBOARD_SIZE)
+	    getRectOld(center, radius, rect_min, rect_max, grid);
+	else
+	    getRect(center, extent, rect_min, rect_max, grid);
+#else
+    getRectOld(center, radius, rect_min, rect_max, grid);
+#endif
+
+	if ((rect_max.x - rect_min.x) * (rect_max.y - rect_min.y) == 0) {
+    		return;
+	}
+
+	// compute colors 
+	if (colors_precomp == nullptr) {
+		glm::vec3 result = computeColorFromSH(idx, D, M, (glm::vec3*)orig_points, *cam_pos, shs, clamped);
+		rgb[idx * C + 0] = result.x;
+		rgb[idx * C + 1] = result.y;
+		rgb[idx * C + 2] = result.z;
+	}
+
+	depths[idx] = p_view.z;
+    rects[idx] = extent;
+	radii[idx] = (int)radius;
+	points_xy_image[idx] = center;
+	// store them in float4
+	normal_array[idx] = {normal.x, normal.y, normal.z};
+	tiles_touched[idx] = (rect_max.y - rect_min.y) * (rect_max.x - rect_min.x);
+}
+
+// Main rasterization method. Collaboratively works on one tile per
+// block, each thread treats one pixel. Alternates between fetching 
+// and rasterizing data.
+template <uint32_t CHANNELS>
+__global__ void __launch_bounds__(BLOCK_X * BLOCK_Y)
+renderCUDA(
+	const uint2* __restrict__ ranges,
+	const uint32_t* __restrict__ point_list,
+	int W, int H,
+	float focal_x, float focal_y,
+	const float2* __restrict__ points_xy_image,
+	const float* __restrict__ features,
+	const float* __restrict__ texture_alpha,
+	const float* __restrict__ texture_color,
+	int texture_size,
+	const float* __restrict__ transMats,
+	const float* __restrict__ depths,
+	const float3* __restrict__ normal_array,
+	float* __restrict__ final_T,
+	uint32_t* __restrict__ n_contrib,
+	const float* __restrict__ bg_color,
+	float* __restrict__ out_color,
+	float* __restrict__ out_others,
+	float* impact)
+{
+	// Identify current tile and associated min/max pixel range.
+	auto block = cg::this_thread_block();
+	uint32_t horizontal_blocks = (W + BLOCK_X - 1) / BLOCK_X;
+	uint2 pix_min = { block.group_index().x * BLOCK_X, block.group_index().y * BLOCK_Y };
+	uint2 pix_max = { min(pix_min.x + BLOCK_X, W), min(pix_min.y + BLOCK_Y , H) };
+	uint2 pix = { pix_min.x + block.thread_index().x, pix_min.y + block.thread_index().y };
+	uint32_t pix_id = W * pix.y + pix.x;
+	float2 pixf = { (float)pix.x + 0.5, (float)pix.y + 0.5};
+
+	// Check if this thread is associated with a valid pixel or outside.
+	bool inside = pix.x < W&& pix.y < H;
+	// Done threads can help with fetching, but don't rasterize
+	bool done = !inside;
+
+	// Load start/end range of IDs to process in bit sorted list.
+	uint2 range = ranges[block.group_index().y * horizontal_blocks + block.group_index().x];
+	const int rounds = ((range.y - range.x + BLOCK_SIZE - 1) / BLOCK_SIZE);
+	int toDo = range.y - range.x;
+
+	// Allocate storage for batches of collectively fetched data.
+	__shared__ int collected_id[BLOCK_SIZE];
+	__shared__ float3 collected_normal[BLOCK_SIZE];
+	__shared__ float3 collected_Tu[BLOCK_SIZE];
+	__shared__ float3 collected_Tv[BLOCK_SIZE];
+	__shared__ float3 collected_Tw[BLOCK_SIZE];
+
+	// Initialize helper variables
+	float T = 1.0f;
+	uint32_t contributor = 0;
+	uint32_t last_contributor = 0;
+	float C[CHANNELS] = { 0 };
+
+
+#if RENDER_AXUTILITY
+	// render axutility ouput
+	float D = { 0 };
+	float N[3] = {0};
+	float dist1 = {0};
+	float dist2 = {0};
+	float distortion = {0};
+	float median_depth = {100};
+	float median_weight = {0};
+	float median_contributor = {-1};
+
+#endif
+
+	// Iterate over batches until all done or range is complete
+	for (int i = 0; i < rounds; i++, toDo -= BLOCK_SIZE)
+	{
+		// End if entire block votes that it is done rasterizing
+		int num_done = __syncthreads_count(done);
+		if (num_done == BLOCK_SIZE)
+			break;
+
+		// Collectively fetch per-Gaussian data from global to shared
+		int progress = i * BLOCK_SIZE + block.thread_rank();
+		if (range.x + progress < range.y)
+		{
+			int coll_id = point_list[range.x + progress];
+			collected_id[block.thread_rank()] = coll_id;
+			collected_normal[block.thread_rank()] = normal_array[coll_id];
+			collected_Tu[block.thread_rank()] = {transMats[9 * coll_id+0], transMats[9 * coll_id+1], transMats[9 * coll_id+2]};
+			collected_Tv[block.thread_rank()] = {transMats[9 * coll_id+3], transMats[9 * coll_id+4], transMats[9 * coll_id+5]};
+			collected_Tw[block.thread_rank()] = {transMats[9 * coll_id+6], transMats[9 * coll_id+7], transMats[9 * coll_id+8]};
+		}
+		block.sync();
+
+		// Iterate over current batch
+		for (int j = 0; !done && j < min(BLOCK_SIZE, toDo); j++)
+		{
+			// Keep track of current position in range
+			contributor++;
+
+			// Fisrt compute two homogeneous planes, See Eq. (8)
+			float3 Tu = collected_Tu[j];
+			float3 Tv = collected_Tv[j];
+			float3 Tw = collected_Tw[j];
+			float3 k = {-Tu.x + pixf.x * Tw.x, -Tu.y + pixf.x * Tw.y, -Tu.z + pixf.x * Tw.z};
+			float3 l = {-Tv.x + pixf.y * Tw.x, -Tv.y + pixf.y * Tw.y, -Tv.z + pixf.y * Tw.z};
+			// cross product of two planes is a line (i.e., homogeneous point), See Eq. (10)
+			float3 p = crossProduct(k, l);
+#if BACKFACE_CULL
+			// May hanle this by replacing a low pass filter,
+			// but this case is extremely rare.
+			if (p.z == 0.0) continue; // there is not intersection
+#endif
+			// 3d homogeneous point to 2d point on the splat
+			float2 s = {p.x / p.z, p.y / p.z};
+			// 3d distance. Compute Mahalanobis distance in the canonical splat' space
+			float rho3d = (s.x * s.x + s.y * s.y);
+
+			float depth = (s.x * Tw.x + s.y * Tw.y) + Tw.z;  // splat depth
+			if (depth < NEAR_PLANE) continue;
+			float3 nor = collected_normal[j];
+			float normal[3] = {nor.x, nor.y, nor.z};
+
+            int texture_pixels = texture_size * texture_size;
+            int texture_offset = collected_id[j] * texture_pixels;
+            float sampled_alpha_array[1];
+            biliniar_texture_sampler(sampled_alpha_array, s.x, s.y, texture_alpha + texture_offset, texture_size, 1);
+            float sampled_alpha = sampled_alpha_array[0];
+
+            // Uncomment for the cool Gaussian rasterization
+            /*
+            if (sampled_alpha > 0.3)
+			    sampled_alpha = 0.99f;
+			else
+			    sampled_alpha = 1.0f / 256.0f;
+			*/
+
+			float alpha = min(0.99f, sampled_alpha);
+			if (alpha < 1.0f / 255.0f)
+				continue;
+			float test_T = T * (1 - alpha);
+			if (test_T < 0.0001f)
+			{
+				done = true;
+				continue;
+			}
+
+
+#if RENDER_AXUTILITY
+			// Render depth distortion map
+			// Efficient implementation of distortion loss, see 2DGS' paper appendix.
+			float A = 1-T;
+			float mapped_depth = (FAR_PLANE * depth - FAR_PLANE * NEAR_PLANE) / ((FAR_PLANE - NEAR_PLANE) * depth);
+			float error = mapped_depth * mapped_depth * A + dist2 - 2 * mapped_depth * dist1;
+			distortion += error * alpha * T;
+
+			if (T > 0.5 && alpha > 0.05) {
+				median_depth = depth;
+				median_weight = alpha * T;
+				median_contributor = contributor;
+			}
+			// Render normal map
+			for (int ch=0; ch<3; ch++) N[ch] += normal[ch] * alpha * T;
+
+			// Render depth map
+			D += depth * alpha * T;
+			// Efficient implementation of distortion loss, see 2DGS' paper appendix.
+			dist1 += mapped_depth * alpha * T;
+			dist2 += mapped_depth * mapped_depth * alpha * T;
+#endif
+
+			// Eq. (3) from 3D Gaussian splatting paper.
+			float sampled_color[3];
+			texture_offset = collected_id[j] * texture_pixels * 3;
+			biliniar_texture_sampler(sampled_color, s.x, s.y, texture_color + texture_offset, texture_size, 3);
+			for (int ch = 0; ch < CHANNELS; ch++)
+				C[ch] += (sampled_color[ch] + features[collected_id[j] * CHANNELS + ch]) * alpha * T;
+
+			atomicAdd(&(impact[ collected_id[j] ]),  alpha * T);
+
+			T = test_T;
+
+			// Keep track of last range entry to update this
+			// pixel.
+			last_contributor = contributor;
+		}
+	}
+
+	// All threads that treat valid pixel write out their final
+	// rendering data to the frame and auxiliary buffers.
+	if (inside)
+	{
+		final_T[pix_id] = T;
+		n_contrib[pix_id] = last_contributor;
+		for (int ch = 0; ch < CHANNELS; ch++)
+			out_color[ch * H * W + pix_id] = C[ch] + T * bg_color[ch];
+
+#if RENDER_AXUTILITY
+		n_contrib[pix_id + H * W] = median_contributor;
+		final_T[pix_id + H * W] = dist1;
+		final_T[pix_id + 2 * H * W] = dist2;
+		out_others[pix_id + DEPTH_OFFSET * H * W] = D;
+		out_others[pix_id + ALPHA_OFFSET * H * W] = 1 - T;
+		for (int ch=0; ch<3; ch++) out_others[pix_id + (NORMAL_OFFSET+ch) * H * W] = N[ch];
+		out_others[pix_id + MIDDEPTH_OFFSET * H * W] = median_depth;
+		out_others[pix_id + DISTORTION_OFFSET * H * W] = distortion;
+		out_others[pix_id + MEDIAN_WEIGHT_OFFSET * H * W] = median_weight;
+#endif
+	}
+}
+
+void FORWARD::render(
+	const dim3 grid, dim3 block,
+	const uint2* ranges,
+	const uint32_t* point_list,
+	int W, int H,
+	float focal_x, float focal_y,
+	const float2* means2D,
+	const float* colors,
+	const float* texture_alpha,
+	const float* texture_color,
+	int texture_size,
+	const float* transMats,
+	const float* depths,
+	const float3* normal_array,
+	float* final_T,
+	uint32_t* n_contrib,
+	const float* bg_color,
+	float* out_color,
+	float* out_others,
+	float* impact)
+{
+
+#if PIXEL_RESORTING
+    renderBufferCUDA<NUM_CHANNELS> << <grid, block >> > (
+	    ranges,
+	    point_list,
+	    W, H,
+	    focal_x, focal_y,
+	    means2D,
+	    colors,
+	    texture_alpha,
+	    texture_color,
+	    texture_size,
+	    transMats,
+	    depths,
+	    normal_array,
+	    final_T,
+	    n_contrib,
+	    bg_color,
+	    out_color,
+	    out_others,
+	    impact);
+#else
+    renderCUDA<NUM_CHANNELS> << <grid, block >> > (
+	    ranges,
+	    point_list,
+	    W, H,
+	    focal_x, focal_y,
+	    means2D,
+	    colors,
+	    texture_alpha,
+	    texture_color,
+	    texture_size,
+	    transMats,
+	    depths,
+	    normal_array,
+	    final_T,
+	    n_contrib,
+	    bg_color,
+	    out_color,
+	    out_others,
+	    impact);
+#endif
+}
+
+void FORWARD::preprocess(int P, int D, int M,
+	const float* means3D,
+	const glm::vec2* scales,
+	const float scale_modifier,
+	const glm::vec4* rotations,
+	const float* shs,
+	bool* clamped,
+	const float* transMat_precomp,
+	const float* colors_precomp,
+	const float* viewmatrix,
+	const float* projmatrix,
+	const glm::vec3* cam_pos,
+	const int W, const int H,
+	const float focal_x, const float focal_y,
+	const float tan_fovx, const float tan_fovy,
+	int* radii,
+    float2* rects,
+	float2* means2D,
+	float* depths,
+	float* transMats,
+	float* rgb,
+	float3* normal_array,
+	const dim3 grid,
+	uint32_t* tiles_touched,
+	bool prefiltered)
+{
+	preprocessCUDA<NUM_CHANNELS> << <(P + 255) / 256, 256 >> > (
+		P, D, M,
+		means3D,
+		scales,
+		scale_modifier,
+		rotations,
+		shs,
+		clamped,
+		transMat_precomp,
+		colors_precomp,
+		viewmatrix, 
+		projmatrix,
+		cam_pos,
+		W, H,
+		tan_fovx, tan_fovy,
+		focal_x, focal_y,
+		radii,
+		rects,
+		means2D,
+		depths,
+		transMats,
+		rgb,
+		normal_array,
+		grid,
+		tiles_touched,
+		prefiltered
+		);
+}
+
+void FORWARD::duplicate(
+	int P,
+	int W, int H,
+	const float focal_x, const float focal_y,
+	const float2* means2D,
+	const float* depths,
+	const float2* scales,
+	const float* view2gaussians,
+	const uint32_t* offsets,
+	const int* radii,
+	const float2* rects,
+	uint64_t* gaussian_keys_unsorted,
+	uint32_t* gaussian_values_unsorted,
+	dim3 grid)
+{
+	duplicateWithKeys_extended<false, true> << <(P + 255) / 256, 256 >> >(
+		P, W, H, focal_x, focal_y,
+		means2D,
+		depths,
+		scales,
+		view2gaussians,
+		offsets,
+		radii,
+		rects,
+		gaussian_keys_unsorted,
+		gaussian_values_unsorted,
+		grid
+	);
+
+}
+```
+
+### cuda_rasterizer/forward.h
+```
+/*
+ * Copyright (C) 2023, Inria
+ * GRAPHDECO research group, https://team.inria.fr/graphdeco
+ * All rights reserved.
+ *
+ * This software is free for non-commercial, research and evaluation use 
+ * under the terms of the LICENSE.md file.
+ *
+ * For inquiries contact  george.drettakis@inria.fr
+ */
+
+#ifndef CUDA_RASTERIZER_FORWARD_H_INCLUDED
+#define CUDA_RASTERIZER_FORWARD_H_INCLUDED
+
+#include <cuda.h>
+#include "cuda_runtime.h"
+#include "device_launch_parameters.h"
+#define GLM_FORCE_CUDA
+#include <glm/glm.hpp>
+
+namespace FORWARD
+{
+	// Perform initial steps for each Gaussian prior to rasterization.
+	void preprocess(int P, int D, int M,
+		const float* orig_points,
+		const glm::vec2* scales,
+		const float scale_modifier,
+		const glm::vec4* rotations,
+		const float* shs,
+		bool* clamped,
+		const float* transMat_precomp,
+		const float* colors_precomp,
+		const float* viewmatrix,
+		const float* projmatrix,
+		const glm::vec3* cam_pos,
+		const int W, int H,
+		const float focal_x, float focal_y,
+		const float tan_fovx, float tan_fovy,
+		int* radii,
+		float2* rects,
+		float2* points_xy_image,
+		float* depths,
+		float* transMats,
+		float* colors,
+		float3* normal_array,
+		const dim3 grid,
+		uint32_t* tiles_touched,
+		bool prefiltered);
+
+	// Main rasterization method.
+	void render(
+		const dim3 grid, dim3 block,
+		const uint2* ranges,
+		const uint32_t* point_list,
+		int W, int H,
+		float focal_x, float focal_y,
+		const float2* points_xy_image,
+		const float* features,
+		const float* texture_alpha,
+		const float* texture_color,
+		int texture_size,
+		const float* transMats,
+		const float* depths,
+		const float3* normal_array,
+		float* final_T,
+		uint32_t* n_contrib,
+		const float* bg_color,
+		float* out_color,
+		float* out_others,
+		float* impact);
+		
+    void duplicate(
+		int P,
+		int W, int H,
+		const float focal_x, const float focal_y,
+		const float2 *means2D,
+		const float* depths,
+		const float2* scales,
+		const float* view2gaussians,
+		const uint32_t* offsets,
+		const int* radii,
+		const float2* rects,
+		uint64_t* gaussian_keys_unsorted,
+		uint32_t* gaussian_values_unsorted,
+		dim3 grid);
+}
+
+
+#endif
+```
+
+### cuda_rasterizer/grid_sample.h
+```
+#ifndef CUDA_GRID_SAMPLE_H_INCLUDED
+#define CUDA_GRID_SAMPLE_H_INCLUDED
+
+#include <cuda.h>
+
+__forceinline__ __device__
+bool within_bounds_2d(int h, int w, int H, int W) {
+    return h >= 0 && h < H && w >= 0 && w < W;
+}
+
+__forceinline__ __device__
+void biliniar_texture_sampler(float* result, float u, float v, const float* __restrict__ texture, int texture_size, int channels) {
+    float x = ((u + 1) / 2) * (texture_size - 1);
+    float y = ((v + 1) / 2) * (texture_size - 1);
+    int ix_nw = static_cast<int>(::floor(x));
+    int iy_nw = static_cast<int>(::floor(y));
+
+    int ix_ne = ix_nw + 1;
+    int iy_ne = iy_nw;
+    int ix_sw = ix_nw;
+    int iy_sw = iy_nw + 1;
+    int ix_se = ix_nw + 1;
+    int iy_se = iy_nw + 1;
+
+    // get surfaces to each neighbor:
+    float nw = (ix_se - x)    * (iy_se - y);
+    float ne = (x    - ix_sw) * (iy_sw - y);
+    float sw = (ix_ne - x)    * (y    - iy_ne);
+    float se = (x    - ix_nw) * (y    - iy_nw);
+
+    int texture_area = texture_size * texture_size;
+    // calculate bilinear weighted pixel value and set output pixel
+    for (int c = 0; c < channels; ++c) {
+        result[c] = 0;
+        if (within_bounds_2d(iy_nw, ix_nw, texture_size, texture_size)) {
+            result[c] += texture[c*texture_area + iy_nw*texture_size + ix_nw] * nw;
+        }
+        if (within_bounds_2d(iy_ne, ix_ne, texture_size, texture_size)) {
+            result[c] += texture[c*texture_area + iy_ne*texture_size + ix_ne] * ne;
+        }
+        if (within_bounds_2d(iy_sw, ix_sw, texture_size, texture_size)) {
+            result[c] += texture[c*texture_area + iy_sw*texture_size + ix_sw] * sw;
+        }
+        if (within_bounds_2d(iy_se, ix_se, texture_size, texture_size)) {
+            result[c] += texture[c*texture_area + iy_se*texture_size + ix_se] * se;
+        }
+    }
+}
+
+__forceinline__ __device__
+void safe_add_2d(float *data, int y, int x, int texture_size, float delta) {
+    if (within_bounds_2d(y, x, texture_size, texture_size)) {
+        atomicAdd(data + y * texture_size + x, delta);
+    }
+}
+
+__forceinline__ __device__
+float2 backward_biliniar_texture_sampler(
+    float * perchannel_grads,
+    float u, float v,
+    const float* __restrict__ input,
+    float* __restrict__ grad_input,
+    int texture_size,
+    int channels) {
+    float x = ((u + 1) / 2) * (texture_size - 1);
+    float y = ((v + 1) / 2) * (texture_size - 1);
+
+    int ix_nw = static_cast<int>(::floor(x));
+    int iy_nw = static_cast<int>(::floor(y));
+
+    int ix_ne = ix_nw + 1;
+    int iy_ne = iy_nw;
+    int ix_sw = ix_nw;
+    int iy_sw = iy_nw + 1;
+    int ix_se = ix_nw + 1;
+    int iy_se = iy_nw + 1;
+
+    // get surfaces to each neighbor:
+    float nw = (ix_se - x)    * (iy_se - y);
+    float ne = (x    - ix_sw) * (iy_sw - y);
+    float sw = (ix_ne - x)    * (y    - iy_ne);
+    float se = (x    - ix_nw) * (y    - iy_nw);
+
+    float gix = 0, giy = 0;
+    // calculate and set grad_input
+    for (int c = 0; c < channels; ++c) {
+        int channel_offset = c * texture_size * texture_size;
+        float g_out = perchannel_grads[c];
+        safe_add_2d(grad_input + channel_offset, iy_nw, ix_nw, texture_size, nw * g_out);
+        safe_add_2d(grad_input + channel_offset, iy_ne, ix_ne, texture_size, ne * g_out);
+        safe_add_2d(grad_input + channel_offset, iy_sw, ix_sw, texture_size, sw * g_out);
+        safe_add_2d(grad_input + channel_offset, iy_se, ix_se, texture_size, se * g_out);
+
+        // calculate grad_grid
+        if (within_bounds_2d(iy_nw, ix_nw, texture_size, texture_size)) {
+            float nw_val = input[channel_offset + iy_nw * texture_size + ix_nw];
+            gix -= nw_val * (iy_se - y) * g_out;
+            giy -= nw_val * (ix_se - x) * g_out;
+        }
+        if (within_bounds_2d(iy_ne, ix_ne, texture_size, texture_size)) {
+            float ne_val = input[channel_offset + iy_ne * texture_size + ix_ne];
+            gix += ne_val * (iy_sw - y) * g_out;
+            giy -= ne_val * (x - ix_sw) * g_out;
+        }
+        if (within_bounds_2d(iy_sw, ix_sw, texture_size, texture_size)) {
+            float sw_val = input[channel_offset + iy_sw * texture_size + ix_sw];
+            gix -= sw_val * (y - iy_ne) * g_out;
+            giy += sw_val * (ix_ne - x) * g_out;
+        }
+        if (within_bounds_2d(iy_se, ix_se, texture_size, texture_size)) {
+            float se_val = input[channel_offset + iy_se * texture_size + ix_se];
+            gix += se_val * (y - iy_nw) * g_out;
+            giy += se_val * (x - ix_nw) * g_out;
+        }
+    }
+    float2 grad_grid;
+    grad_grid.x = gix * (texture_size - 1) / 2;
+    grad_grid.y = giy * (texture_size - 1) / 2;
+    return grad_grid;
+}
+
+#endif
+```
+
+### cuda_rasterizer/rasterizer.h
+```
+/*
+ * Copyright (C) 2023, Inria
+ * GRAPHDECO research group, https://team.inria.fr/graphdeco
+ * All rights reserved.
+ *
+ * This software is free for non-commercial, research and evaluation use 
+ * under the terms of the LICENSE.md file.
+ *
+ * For inquiries contact  george.drettakis@inria.fr
+ */
+
+#ifndef CUDA_RASTERIZER_H_INCLUDED
+#define CUDA_RASTERIZER_H_INCLUDED
+
+#include <vector>
+#include <functional>
+
+namespace CudaRasterizer
+{
+	class Rasterizer
+	{
+	public:
+
+		static void markVisible(
+			int P,
+			float* means3D,
+			float* viewmatrix,
+			float* projmatrix,
+			bool* present);
+
+		static int forward(
+			std::function<char* (size_t)> geometryBuffer,
+			std::function<char* (size_t)> binningBuffer,
+			std::function<char* (size_t)> imageBuffer,
+			const int P, int D, int M,
+			const float* background,
+			const int width, int height,
+			const float* means3D,
+			const float* shs,
+			const float* colors_precomp,
+			const float* texture_alpha,
+			const float* texture_color,
+			const int texture_size,
+			const float* scales,
+			const float scale_modifier,
+			const float* rotations,
+			const float* transMat_precomp,
+			const float* viewmatrix,
+			const float* projmatrix,
+			const float* cam_pos,
+			const float tan_fovx, float tan_fovy,
+			const bool prefiltered,
+			float* out_color,
+			float* out_others,
+			int* radii = nullptr,
+			float* impact = nullptr,
+			bool debug = false);
+
+		static void backward(
+			const int P, int D, int M, int R,
+			const float* background,
+			const int width, int height,
+			const float* means3D,
+			const float* shs,
+			const float* colors_precomp,
+			const float* scales,
+			const float scale_modifier,
+			const float* rotations,
+			const float* texture_alpha,
+			const float* texture_color,
+			const int texture_size,
+			const float* transMat_precomp,
+			const float* viewmatrix,
+			const float* projmatrix,
+			const float* campos,
+			const float tan_fovx, float tan_fovy,
+			const int* radii,
+			const float* out_color,
+			const float* out_others,
+			char* geom_buffer,
+			char* binning_buffer,
+			char* image_buffer,
+			const float* dL_dpix,
+			const float* dL_depths,
+			float* dL_dmean2D,
+			float* dL_dnormal,
+			float* dL_dcolor,
+			float* dL_dtexture_alpha,
+			float* dL_dtexture_color,
+			float* dL_dmean3D,
+			float* dL_dtransMat,
+			float* dL_dsh,
+			float* dL_dscale,
+			float* dL_drot,
+			bool debug);
+	};
+};
+
+#endif
+```
+
+### cuda_rasterizer/rasterizer_impl.cu
+```
+/*
+ * Copyright (C) 2023, Inria
+ * GRAPHDECO research group, https://team.inria.fr/graphdeco
+ * All rights reserved.
+ *
+ * This software is free for non-commercial, research and evaluation use 
+ * under the terms of the LICENSE.md file.
+ *
+ * For inquiries contact  george.drettakis@inria.fr
+ */
+
+#include "rasterizer_impl.h"
+#include <iostream>
+#include <fstream>
+#include <algorithm>
+#include <numeric>
+#include <cuda.h>
+#include "cuda_runtime.h"
+#include "device_launch_parameters.h"
+#include <cub/cub.cuh>
+#include <cub/device/device_radix_sort.cuh>
+#define GLM_FORCE_CUDA
+#include <glm/glm.hpp>
+
+#include <cooperative_groups.h>
+#include <cooperative_groups/reduce.h>
+namespace cg = cooperative_groups;
+
+#include "auxiliary.h"
+#include "forward.h"
+#include "backward.h"
+
+// Helper function to find the next-highest bit of the MSB
+// on the CPU.
+uint32_t getHigherMsb(uint32_t n)
+{
+	uint32_t msb = sizeof(n) * 4;
+	uint32_t step = msb;
+	while (step > 1)
+	{
+		step /= 2;
+		if (n >> msb)
+			msb += step;
+		else
+			msb -= step;
+	}
+	if (n >> msb)
+		msb++;
+	return msb;
+}
+
+// Wrapper method to call auxiliary coarse frustum containment test.
+// Mark all Gaussians that pass it.
+__global__ void checkFrustum(int P,
+	const float* orig_points,
+	const float* viewmatrix,
+	const float* projmatrix,
+	bool* present)
+{
+	auto idx = cg::this_grid().thread_rank();
+	if (idx >= P)
+		return;
+
+	float3 p_view;
+	present[idx] = in_frustum(idx, orig_points, viewmatrix, projmatrix, false, p_view);
+}
+
+// Generates one key/value pair for all Gaussian / tile overlaps. 
+// Run once per Gaussian (1:N mapping).
+__global__ void duplicateWithKeys(
+	int P,
+	const float2* points_xy,
+	const float* depths,
+	const uint32_t* offsets,
+	uint64_t* gaussian_keys_unsorted,
+	uint32_t* gaussian_values_unsorted,
+	int* radii,
+	float2* rects,
+	dim3 grid)
+{
+	auto idx = cg::this_grid().thread_rank();
+	if (idx >= P)
+		return;
+
+	// Generate no key/value pair for invisible Gaussians
+	if (radii[idx] > 0)
+	{
+		// Find this Gaussian's offset in buffer for writing keys/values.
+		uint32_t off = (idx == 0) ? 0 : offsets[idx - 1];
+		uint2 rect_min, rect_max;
+
+#if FAST_INFERENCE
+		if (radii[idx] > MAX_BILLBOARD_SIZE)
+		    getRectOld(points_xy[idx], radii[idx], rect_min, rect_max, grid);
+		else
+		    getRect(points_xy[idx], rects[idx], rect_min, rect_max, grid);
+#else
+        getRectOld(points_xy[idx], radii[idx], rect_min, rect_max, grid);
+#endif
+
+		// For each tile that the bounding rect overlaps, emit a 
+		// key/value pair. The key is |  tile ID  |      depth      |,
+		// and the value is the ID of the Gaussian. Sorting the values 
+		// with this key yields Gaussian IDs in a list, such that they
+		// are first sorted by tile and then by depth. 
+		for (int y = rect_min.y; y < rect_max.y; y++)
+		{
+			for (int x = rect_min.x; x < rect_max.x; x++)
+			{
+				uint64_t key = y * grid.x + x;
+				key <<= 32;
+				key |= *((uint32_t*)&depths[idx]);
+				gaussian_keys_unsorted[off] = key;
+				gaussian_values_unsorted[off] = idx;
+				off++;
+			}
+		}
+	}
+}
+
+// Check keys to see if it is at the start/end of one tile's range in 
+// the full sorted list. If yes, write start/end of this tile. 
+// Run once per instanced (duplicated) Gaussian ID.
+__global__ void identifyTileRanges(int L, uint64_t* point_list_keys, uint2* ranges)
+{
+	auto idx = cg::this_grid().thread_rank();
+	if (idx >= L)
+		return;
+
+	// Read tile ID from key. Update start/end of tile range if at limit.
+	uint64_t key = point_list_keys[idx];
+	uint32_t currtile = key >> 32;
+	if (idx == 0)
+		ranges[currtile].x = 0;
+	else
+	{
+		uint32_t prevtile = point_list_keys[idx - 1] >> 32;
+		if (currtile != prevtile)
+		{
+			ranges[prevtile].y = idx;
+			ranges[currtile].x = idx;
+		}
+	}
+	if (idx == L - 1)
+		ranges[currtile].y = L;
+}
+
+// Mark Gaussians as visible/invisible, based on view frustum testing
+void CudaRasterizer::Rasterizer::markVisible(
+	int P,
+	float* means3D,
+	float* viewmatrix,
+	float* projmatrix,
+	bool* present)
+{
+	checkFrustum << <(P + 255) / 256, 256 >> > (
+		P,
+		means3D,
+		viewmatrix, projmatrix,
+		present);
+}
+
+CudaRasterizer::GeometryState CudaRasterizer::GeometryState::fromChunk(char*& chunk, size_t P)
+{
+	GeometryState geom;
+	obtain(chunk, geom.depths, P, 128);
+	obtain(chunk, geom.clamped, P * 3, 128);
+	obtain(chunk, geom.internal_radii, P, 128);
+	obtain(chunk, geom.rects2D, P, 128);
+	obtain(chunk, geom.means2D, P, 128);
+	obtain(chunk, geom.transMat, P * 9, 128);
+	obtain(chunk, geom.normal, P, 128);
+	obtain(chunk, geom.rgb, P * 3, 128);
+	obtain(chunk, geom.tiles_touched, P, 128);
+	cub::DeviceScan::InclusiveSum(nullptr, geom.scan_size, geom.tiles_touched, geom.tiles_touched, P);
+	obtain(chunk, geom.scanning_space, geom.scan_size, 128);
+	obtain(chunk, geom.point_offsets, P, 128);
+	return geom;
+}
+
+CudaRasterizer::ImageState CudaRasterizer::ImageState::fromChunk(char*& chunk, size_t N)
+{
+	ImageState img;
+	obtain(chunk, img.accum_alpha, N * 3, 128);
+	obtain(chunk, img.n_contrib, N * 2, 128);
+	obtain(chunk, img.ranges, N, 128);
+	return img;
+}
+
+CudaRasterizer::BinningState CudaRasterizer::BinningState::fromChunk(char*& chunk, size_t P)
+{
+	BinningState binning;
+	obtain(chunk, binning.point_list, P, 128);
+	obtain(chunk, binning.point_list_unsorted, P, 128);
+	obtain(chunk, binning.point_list_keys, P, 128);
+	obtain(chunk, binning.point_list_keys_unsorted, P, 128);
+	cub::DeviceRadixSort::SortPairs(
+		nullptr, binning.sorting_size,
+		binning.point_list_keys_unsorted, binning.point_list_keys,
+		binning.point_list_unsorted, binning.point_list, P);
+	obtain(chunk, binning.list_sorting_space, binning.sorting_size, 128);
+	return binning;
+}
+
+// Forward rendering procedure for differentiable rasterization
+// of Gaussians.
+int CudaRasterizer::Rasterizer::forward(
+	std::function<char* (size_t)> geometryBuffer,
+	std::function<char* (size_t)> binningBuffer,
+	std::function<char* (size_t)> imageBuffer,
+	const int P, int D, int M,
+	const float* background,
+	const int width, int height,
+	const float* means3D,
+	const float* shs,
+	const float* colors_precomp,
+	const float* texture_alpha,
+	const float* texture_color,
+	const int texture_size,
+	const float* scales,
+	const float scale_modifier,
+	const float* rotations,
+	const float* transMat_precomp,
+	const float* viewmatrix,
+	const float* projmatrix,
+	const float* cam_pos,
+	const float tan_fovx, float tan_fovy,
+	const bool prefiltered,
+	float* out_color,
+	float* out_others,
+	int* radii,
+	float* impact,
+	bool debug)
+{
+	const float focal_y = height / (2.0f * tan_fovy);
+	const float focal_x = width / (2.0f * tan_fovx);
+
+	size_t chunk_size = required<GeometryState>(P);
+	char* chunkptr = geometryBuffer(chunk_size);
+	GeometryState geomState = GeometryState::fromChunk(chunkptr, P);
+
+	if (radii == nullptr)
+	{
+		radii = geomState.internal_radii;
+	}
+
+	dim3 tile_grid((width + BLOCK_X - 1) / BLOCK_X, (height + BLOCK_Y - 1) / BLOCK_Y, 1);
+	dim3 block(BLOCK_X, BLOCK_Y, 1);
+
+	// Dynamically resize image-based auxiliary buffers during training
+	size_t img_chunk_size = required<ImageState>(width * height);
+	char* img_chunkptr = imageBuffer(img_chunk_size);
+	ImageState imgState = ImageState::fromChunk(img_chunkptr, width * height);
+
+	if (NUM_CHANNELS != 3 && colors_precomp == nullptr)
+	{
+		throw std::runtime_error("For non-RGB, provide precomputed Gaussian colors!");
+	}
+
+	// Run preprocessing per-Gaussian (transformation, bounding, conversion of SHs to RGB)
+	CHECK_CUDA(FORWARD::preprocess(
+		P, D, M,
+		means3D,
+		(glm::vec2*)scales,
+		scale_modifier,
+		(glm::vec4*)rotations,
+		shs,
+		geomState.clamped,
+		transMat_precomp,
+		colors_precomp,
+		viewmatrix, projmatrix,
+		(glm::vec3*)cam_pos,
+		width, height,
+		focal_x, focal_y,
+		tan_fovx, tan_fovy,
+		radii,
+		geomState.rects2D,
+		geomState.means2D,
+		geomState.depths,
+		geomState.transMat,
+		geomState.rgb,
+		geomState.normal,
+		tile_grid,
+		geomState.tiles_touched,
+		prefiltered
+	), debug)
+
+	// Compute prefix sum over full list of touched tile counts by Gaussians
+	// E.g., [2, 3, 0, 2, 1] -> [2, 5, 5, 7, 8]
+	CHECK_CUDA(cub::DeviceScan::InclusiveSum(geomState.scanning_space, geomState.scan_size, geomState.tiles_touched, geomState.point_offsets, P), debug)
+
+	// Retrieve total number of Gaussian instances to launch and resize aux buffers
+	int num_rendered;
+	CHECK_CUDA(cudaMemcpy(&num_rendered, geomState.point_offsets + P - 1, sizeof(int), cudaMemcpyDeviceToHost), debug);
+
+	size_t binning_chunk_size = required<BinningState>(num_rendered);
+	char* binning_chunkptr = binningBuffer(binning_chunk_size);
+	BinningState binningState = BinningState::fromChunk(binning_chunkptr, num_rendered);
+	
+	const float* transMat_ptr = transMat_precomp != nullptr ? transMat_precomp : geomState.transMat;
+
+	#if TILE_SORTING
+        FORWARD::duplicate(
+	    P, width, height, focal_x, focal_y, 
+	    geomState.means2D,
+	    geomState.depths,
+	    (float2*)scales,
+	    transMat_ptr,
+	    geomState.point_offsets,
+	    radii,
+	    geomState.rects2D,
+	    binningState.point_list_keys_unsorted,
+	    binningState.point_list_unsorted,
+	    tile_grid
+    );
+    #else
+	// For each instance to be rendered, produce adequate [ tile | depth ] key 
+	// and corresponding dublicated Gaussian indices to be sorted
+	duplicateWithKeys << <(P + 255) / 256, 256 >> > (
+		P,
+		geomState.means2D,
+		geomState.depths,
+		geomState.point_offsets,
+		binningState.point_list_keys_unsorted,
+		binningState.point_list_unsorted,
+		radii,
+		geomState.rects2D,
+		tile_grid)
+	#endif
+	
+	CHECK_CUDA(, debug)
+
+	int bit = getHigherMsb(tile_grid.x * tile_grid.y);
+
+	// Sort complete list of (duplicated) Gaussian indices by keys
+	CHECK_CUDA(cub::DeviceRadixSort::SortPairs(
+		binningState.list_sorting_space,
+		binningState.sorting_size,
+		binningState.point_list_keys_unsorted, binningState.point_list_keys,
+		binningState.point_list_unsorted, binningState.point_list,
+		num_rendered, 0, 32 + bit), debug)
+
+	CHECK_CUDA(cudaMemset(imgState.ranges, 0, tile_grid.x * tile_grid.y * sizeof(uint2)), debug);
+
+	// Identify start and end of per-tile workloads in sorted list
+	if (num_rendered > 0)
+		identifyTileRanges << <(num_rendered + 255) / 256, 256 >> > (
+			num_rendered,
+			binningState.point_list_keys,
+			imgState.ranges);
+	CHECK_CUDA(, debug)
+
+	// Let each tile blend its range of Gaussians independently in parallel
+	const float* feature_ptr = colors_precomp != nullptr ? colors_precomp : geomState.rgb;
+	CHECK_CUDA(FORWARD::render(
+		tile_grid, block,
+		imgState.ranges,
+		binningState.point_list,
+		width, height,
+		focal_x, focal_y,
+		geomState.means2D,
+		feature_ptr,
+		texture_alpha,
+		texture_color,
+		texture_size,
+		transMat_ptr,
+		geomState.depths,
+		geomState.normal,
+		imgState.accum_alpha,
+		imgState.n_contrib,
+		background,
+		out_color,
+		out_others,
+		impact), debug)
+
+	return num_rendered;
+}
+
+// Produce necessary gradients for optimization, corresponding
+// to forward render pass
+void CudaRasterizer::Rasterizer::backward(
+	const int P, int D, int M, int R,
+	const float* background,
+	const int width, int height,
+	const float* means3D,
+	const float* shs,
+	const float* colors_precomp,
+	const float* scales,
+	const float scale_modifier,
+	const float* rotations,
+	const float* texture_alpha,
+	const float* texture_color,
+	const int texture_size,
+	const float* transMat_precomp,
+	const float* viewmatrix,
+	const float* projmatrix,
+	const float* campos,
+	const float tan_fovx, float tan_fovy,
+	const int* radii,
+	const float* out_color,
+	const float* out_others,
+	char* geom_buffer,
+	char* binning_buffer,
+	char* img_buffer,
+	const float* dL_dpix,
+	const float* dL_depths,
+	float* dL_dmean2D,
+	float* dL_dnormal,
+	float* dL_dcolor,
+	float* dL_dtexture_alpha,
+	float* dL_dtexture_color,
+	float* dL_dmean3D,
+	float* dL_dtransMat,
+	float* dL_dsh,
+	float* dL_dscale,
+	float* dL_drot,
+	bool debug)
+{
+	GeometryState geomState = GeometryState::fromChunk(geom_buffer, P);
+	BinningState binningState = BinningState::fromChunk(binning_buffer, R);
+	ImageState imgState = ImageState::fromChunk(img_buffer, width * height);
+
+	if (radii == nullptr)
+	{
+		radii = geomState.internal_radii;
+	}
+
+	const float focal_y = height / (2.0f * tan_fovy);
+	const float focal_x = width / (2.0f * tan_fovx);
+
+	const dim3 tile_grid((width + BLOCK_X - 1) / BLOCK_X, (height + BLOCK_Y - 1) / BLOCK_Y, 1);
+	const dim3 block(BLOCK_X, BLOCK_Y, 1);
+
+	// Compute loss gradients w.r.t. 2D mean position, conic matrix,
+	// RGB of Gaussians from per-pixel loss gradients.
+	// If we were given precomputed colors and not SHs, use them.
+	const float* color_ptr = (colors_precomp != nullptr) ? colors_precomp : geomState.rgb;
+	const float* depth_ptr = geomState.depths;
+	const float* transMat_ptr = (transMat_precomp != nullptr) ? transMat_precomp : geomState.transMat;
+	CHECK_CUDA(BACKWARD::render(
+		tile_grid,
+		block,
+		imgState.ranges,
+		binningState.point_list,
+		width, height,
+		focal_x, focal_y,
+		background,
+		texture_alpha,
+		texture_color,
+		texture_size,
+		geomState.means2D,
+		geomState.normal,
+		color_ptr,
+		transMat_ptr,
+		depth_ptr,
+		imgState.accum_alpha,
+		imgState.n_contrib,
+		out_color,
+		out_others,
+		dL_dpix,
+		dL_depths,
+		dL_dtransMat,
+		(float3*)dL_dmean2D,
+		dL_dnormal,
+		dL_dcolor,
+		dL_dtexture_alpha,
+		dL_dtexture_color), debug)
+
+	// Take care of the rest of preprocessing. Was the precomputed covariance
+	// given to us or a scales/rot pair? If precomputed, pass that. If not,
+	// use the one we computed ourselves.
+	// const float* transMat_ptr = (transMat_precomp != nullptr) ? transMat_precomp : geomState.transMat;
+	CHECK_CUDA(BACKWARD::preprocess(P, D, M,
+		(float3*)means3D,
+		radii,
+		shs,
+		geomState.clamped,
+		(glm::vec2*)scales,
+		(glm::vec4*)rotations,
+		scale_modifier,
+		transMat_ptr,
+		viewmatrix,
+		projmatrix,
+		focal_x, focal_y,
+		tan_fovx, tan_fovy,
+		(glm::vec3*)campos,
+		(float3*)dL_dmean2D, // gradient inputs
+		dL_dnormal,		     // gradient inputs
+		dL_dtransMat,
+		dL_dcolor,
+		dL_dsh,
+		(glm::vec3*)dL_dmean3D,
+		(glm::vec2*)dL_dscale,
+		(glm::vec4*)dL_drot), debug)
+}
+```
+
+### cuda_rasterizer/rasterizer_impl.h
+```
+/*
+ * Copyright (C) 2023, Inria
+ * GRAPHDECO research group, https://team.inria.fr/graphdeco
+ * All rights reserved.
+ *
+ * This software is free for non-commercial, research and evaluation use 
+ * under the terms of the LICENSE.md file.
+ *
+ * For inquiries contact  george.drettakis@inria.fr
+ */
+
+#pragma once
+
+#include <iostream>
+#include <vector>
+#include "rasterizer.h"
+#include <cuda_runtime_api.h>
+
+namespace CudaRasterizer
+{
+	template <typename T>
+	static void obtain(char*& chunk, T*& ptr, std::size_t count, std::size_t alignment)
+	{
+		std::size_t offset = (reinterpret_cast<std::uintptr_t>(chunk) + alignment - 1) & ~(alignment - 1);
+		ptr = reinterpret_cast<T*>(offset);
+		chunk = reinterpret_cast<char*>(ptr + count);
+	}
+
+	struct GeometryState
+	{
+		size_t scan_size;
+		float* depths;
+		char* scanning_space;
+		bool* clamped;
+		int* internal_radii;
+		float2* rects2D;
+		float2* means2D;
+		float* transMat;
+		float3* normal;
+		float* rgb;
+		uint32_t* point_offsets;
+		uint32_t* tiles_touched;
+
+		static GeometryState fromChunk(char*& chunk, size_t P);
+	};
+
+	struct ImageState
+	{
+		uint2* ranges;
+		uint32_t* n_contrib;
+		float* accum_alpha;
+
+		static ImageState fromChunk(char*& chunk, size_t N);
+	};
+
+	struct BinningState
+	{
+		size_t sorting_size;
+		uint64_t* point_list_keys_unsorted;
+		uint64_t* point_list_keys;
+		uint32_t* point_list_unsorted;
+		uint32_t* point_list;
+		char* list_sorting_space;
+
+		static BinningState fromChunk(char*& chunk, size_t P);
+	};
+
+	template<typename T> 
+	size_t required(size_t P)
+	{
+		char* size = nullptr;
+		T::fromChunk(size, P);
+		return ((size_t)size) + 128;
+	}
+};
+```
+
+### diff_bbsplat_rasterization/__init__.py
+```
+#
+# Copyright (C) 2023, Inria
+# GRAPHDECO research group, https://team.inria.fr/graphdeco
+# All rights reserved.
+#
+# This software is free for non-commercial, research and evaluation use 
+# under the terms of the LICENSE.md file.
+#
+# For inquiries contact  george.drettakis@inria.fr
+#
+
+from typing import NamedTuple
+import torch.nn as nn
+import torch
+from . import _C
+
+def cpu_deep_copy_tuple(input_tuple):
+    copied_tensors = [item.cpu().clone() if isinstance(item, torch.Tensor) else item for item in input_tuple]
+    return tuple(copied_tensors)
+
+def rasterize_gaussians(
+    means3D,
+    means2D,
+    sh,
+    colors_precomp,
+    texture_alpha,
+    textured_color,
+    scales,
+    rotations,
+    cov3Ds_precomp,
+    raster_settings,
+):
+    return _RasterizeGaussians.apply(
+        means3D,
+        means2D,
+        sh,
+        colors_precomp,
+        texture_alpha,
+        textured_color,
+        scales,
+        rotations,
+        cov3Ds_precomp,
+        raster_settings,
+    )
+
+class _RasterizeGaussians(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        means3D,
+        means2D,
+        sh,
+        colors_precomp,
+        texture_alpha,
+        textured_color,
+        scales,
+        rotations,
+        cov3Ds_precomp,
+        raster_settings,
+    ):
+
+        # Restructure arguments the way that the C++ lib expects them
+        args = (
+            raster_settings.bg,
+            means3D,
+            colors_precomp,
+            texture_alpha,
+            textured_color,
+            scales,
+            rotations,
+            raster_settings.scale_modifier,
+            cov3Ds_precomp,
+            raster_settings.viewmatrix,
+            raster_settings.projmatrix,
+            raster_settings.tanfovx,
+            raster_settings.tanfovy,
+            raster_settings.image_height,
+            raster_settings.image_width,
+            sh,
+            raster_settings.sh_degree,
+            raster_settings.campos,
+            raster_settings.prefiltered,
+            raster_settings.debug
+        )
+
+        # Invoke C++/CUDA rasterizer
+        if raster_settings.debug:
+            cpu_args = cpu_deep_copy_tuple(args) # Copy them before they can be corrupted
+            try:
+                num_rendered, color, depth, radii, impact, geomBuffer, binningBuffer, imgBuffer = _C.rasterize_gaussians(*args)
+            except Exception as ex:
+                torch.save(cpu_args, "snapshot_fw.dump")
+                print("\nAn error occured in forward. Please forward snapshot_fw.dump for debugging.")
+                raise ex
+        else:
+            num_rendered, color, depth, radii, impact, geomBuffer, binningBuffer, imgBuffer = _C.rasterize_gaussians(*args)
+
+        # Keep relevant tensors for backward
+        ctx.raster_settings = raster_settings
+        ctx.num_rendered = num_rendered
+        ctx.save_for_backward(color, depth, colors_precomp, means3D, scales, rotations, texture_alpha, textured_color, cov3Ds_precomp, radii, sh, geomBuffer, binningBuffer, imgBuffer)
+
+        return color, radii, impact, depth
+
+    @staticmethod
+    def backward(ctx, grad_out_color, grad_radii, grad_impact, grad_depth):
+        # Restore necessary values from context
+        num_rendered = ctx.num_rendered
+        raster_settings = ctx.raster_settings
+        out_colors, out_others, colors_precomp, means3D, scales, rotations, texture_alpha, textured_color, cov3Ds_precomp, radii, sh, geomBuffer, binningBuffer, imgBuffer = ctx.saved_tensors
+
+        # Restructure args as C++ method expects them
+        args = (raster_settings.bg,
+                means3D, 
+                radii, 
+                out_colors, 
+                out_others,
+                colors_precomp, 
+                scales, 
+                rotations,
+                texture_alpha,
+                textured_color,
+                raster_settings.scale_modifier, 
+                cov3Ds_precomp, 
+                raster_settings.viewmatrix, 
+                raster_settings.projmatrix, 
+                raster_settings.tanfovx, 
+                raster_settings.tanfovy, 
+                grad_out_color,
+                grad_depth,
+                sh, 
+                raster_settings.sh_degree, 
+                raster_settings.campos,
+                geomBuffer,
+                num_rendered,
+                binningBuffer,
+                imgBuffer,
+                raster_settings.debug)
+
+        # Compute gradients for relevant tensors by invoking backward method
+        if raster_settings.debug:
+            cpu_args = cpu_deep_copy_tuple(args) # Copy them before they can be corrupted
+            try:
+                grad_means2D, grad_colors_precomp, grad_texture_alpha, grad_textured_color, grad_means3D, grad_cov3Ds_precomp, grad_sh, grad_scales, grad_rotations = _C.rasterize_gaussians_backward(*args)
+            except Exception as ex:
+                torch.save(cpu_args, "snapshot_bw.dump")
+                print("\nAn error occured in backward. Writing snapshot_bw.dump for debugging.\n")
+                raise ex
+        else:
+             grad_means2D, grad_colors_precomp, grad_texture_alpha, grad_textured_color, grad_means3D, grad_cov3Ds_precomp, grad_sh, grad_scales, grad_rotations = _C.rasterize_gaussians_backward(*args)
+
+        grads = (
+            grad_means3D,
+            grad_means2D,
+            grad_sh,
+            grad_colors_precomp,
+            grad_texture_alpha,
+            grad_textured_color,
+            grad_scales,
+            grad_rotations,
+            grad_cov3Ds_precomp,
+            None,
+        )
+
+        return grads
+
+class GaussianRasterizationSettings(NamedTuple):
+    image_height: int
+    image_width: int 
+    tanfovx : float
+    tanfovy : float
+    bg : torch.Tensor
+    scale_modifier : float
+    viewmatrix : torch.Tensor
+    projmatrix : torch.Tensor
+    sh_degree : int
+    campos : torch.Tensor
+    prefiltered : bool
+    debug : bool
+
+class GaussianRasterizer(nn.Module):
+    def __init__(self, raster_settings):
+        super().__init__()
+        self.raster_settings = raster_settings
+
+    def markVisible(self, positions):
+        # Mark visible points (based on frustum culling for camera) with a boolean 
+        with torch.no_grad():
+            raster_settings = self.raster_settings
+            visible = _C.mark_visible(
+                positions,
+                raster_settings.viewmatrix,
+                raster_settings.projmatrix)
+            
+        return visible
+
+    def forward(self, means3D, means2D, texture_alpha, texture_color,
+                shs = None, colors_precomp = None, scales = None, rotations = None, cov3D_precomp = None):
+        
+        raster_settings = self.raster_settings
+
+        if (shs is None and colors_precomp is None) or (shs is not None and colors_precomp is not None):
+            raise Exception('Please provide excatly one of either SHs or precomputed colors!')
+        
+        if ((scales is None or rotations is None) and cov3D_precomp is None) or ((scales is not None or rotations is not None) and cov3D_precomp is not None):
+            raise Exception('Please provide exactly one of either scale/rotation pair or precomputed 3D covariance!')
+        
+        if shs is None:
+            shs = torch.Tensor([]).cuda()
+        if colors_precomp is None:
+            colors_precomp = torch.Tensor([]).cuda()
+
+        if scales is None:
+            scales = torch.Tensor([]).cuda()
+        if rotations is None:
+            rotations = torch.Tensor([]).cuda()
+        if cov3D_precomp is None:
+            cov3D_precomp = torch.Tensor([]).cuda()
+        
+
+        # Invoke C++/CUDA rasterization routine
+        return rasterize_gaussians(
+            means3D,
+            means2D,
+            shs,
+            colors_precomp,
+            texture_alpha,
+            texture_color,
+            scales, 
+            rotations,
+            cov3D_precomp,
+            raster_settings,
+        )
+```
+
+### cuda_rasterizer/stopthepop_2DGS/resorted_render.cuh
+```
+// Main rasterization method. Collaboratively works on one tile per
+// block, each thread treats one pixel. Alternates between fetching 
+// and rasterizing data.
+
+#include "../auxiliary.h"
+#include <cooperative_groups.h>
+#include <cooperative_groups/reduce.h>
+
+namespace cg = cooperative_groups;
+
+
+template <uint32_t CHANNELS>
+__device__ __inline__ void updateDistortionMap(
+    const float depth,
+    const float alpha,
+    const float T,
+    float& dist1,
+    float& dist2,
+    float* all_map
+) {
+    float A = 1 - T;
+    float mapped_max_t = (FAR_PLANE * depth - FAR_PLANE * NEAR_PLANE) / ((FAR_PLANE - NEAR_PLANE) * depth);
+    float error = mapped_max_t * mapped_max_t * A + dist2 - 2 * mapped_max_t * dist1;
+	all_map[CHANNELS + DISTORTION_OFFSET] += error * alpha * T;
+
+	dist1 += mapped_max_t * alpha * T;
+	dist2 += mapped_max_t * mapped_max_t * alpha * T;
+}
+
+template <uint32_t CHANNELS>
+__device__ __inline__ void updateMap(
+    const float depth,
+    const float alpha,
+    const float T,
+    const float* normal,
+    float* all_map
+) {
+    for (int ch = 0; ch < CHANNELS; ch++)
+		all_map[CHANNELS + NORMAL_OFFSET + ch] += normal[ch] * alpha * T;
+    all_map[CHANNELS + DEPTH_OFFSET] += depth * alpha * T;
+	all_map[CHANNELS + ALPHA_OFFSET] += alpha * T;
+    if (T > 0.5)
+        all_map[CHANNELS + MIDDEPTH_OFFSET] = depth;
+}
+
+
+template <uint32_t CHANNELS>
+__global__ void __launch_bounds__(BLOCK_X * BLOCK_Y)
+renderBufferCUDA(
+	const uint2* __restrict__ ranges,
+	const uint32_t* __restrict__ point_list,
+	int W, int H,
+	float focal_x, float focal_y,
+	const float2* __restrict__ points_xy_image,
+	const float* __restrict__ features,
+	const float* __restrict__ texture_alpha,
+	const float* __restrict__ texture_color,
+	int texture_size,
+	const float* __restrict__ transMats,
+	const float* __restrict__ depths,
+	const float3* __restrict__ normal_array,
+	float* __restrict__ final_T,
+	uint32_t* __restrict__ n_contrib,
+	const float* __restrict__ bg_color,
+	float* __restrict__ out_color,
+	float* __restrict__ out_others,
+	float* impact)
+{
+	// Identify current tile and associated min/max pixel range.
+	auto block = cg::this_thread_block();
+	uint32_t horizontal_blocks = (W + BLOCK_X - 1) / BLOCK_X;
+	uint2 pix_min = { block.group_index().x * BLOCK_X, block.group_index().y * BLOCK_Y };
+	uint2 pix_max = { min(pix_min.x + BLOCK_X, W), min(pix_min.y + BLOCK_Y , H) };
+	uint2 pix = { pix_min.x + block.thread_index().x, pix_min.y + block.thread_index().y };
+	uint32_t pix_id = W * pix.y + pix.x;
+	float2 pixf = { (float)pix.x + 0.5, (float)pix.y + 0.5};
+
+	// Check if this thread is associated with a valid pixel or outside.
+	bool inside = pix.x < W&& pix.y < H;
+	// Done threads can help with fetching, but don't rasterize
+	bool done = !inside;
+
+	// Load start/end range of IDs to process in bit sorted list.
+	uint2 range = ranges[block.group_index().y * horizontal_blocks + block.group_index().x];
+	const int rounds = ((range.y - range.x + BLOCK_SIZE - 1) / BLOCK_SIZE);
+	int toDo = range.y - range.x;
+
+	// Allocate storage for batches of collectively fetched data.
+	__shared__ int collected_id[BLOCK_SIZE];
+	__shared__ float3 collected_normal[BLOCK_SIZE];
+	__shared__ float3 collected_Tu[BLOCK_SIZE];
+	__shared__ float3 collected_Tv[BLOCK_SIZE];
+	__shared__ float3 collected_Tw[BLOCK_SIZE];
+	
+	// Used for buffering.
+    float sort_depths[BUFFER_LENGTH];
+    float sort_alphas[BUFFER_LENGTH];
+    float sort_tex_color[BUFFER_LENGTH * 3];
+    float sort_normals[BUFFER_LENGTH * 3];
+    int sort_ids[BUFFER_LENGTH];
+    int sort_num = 0;
+    for (int i = 0; i < BUFFER_LENGTH; ++i)
+    {
+        sort_depths[i] = FLT_MAX;
+        // just to suppress warnings:
+        sort_alphas[i] = 0;
+        for (int ch = 0; ch < CHANNELS; ch++) 
+        {
+            sort_normals[i * CHANNELS + ch] = 0;
+            sort_tex_color[i * CHANNELS + ch] = 0;
+        }
+        sort_ids[i] = -1;
+    }
+
+	// Initialize helper variables
+	float T = 1.0f;
+	uint32_t contributor = 0;
+	uint32_t last_contributor = 0;
+	float C[CHANNELS + OUTPUT_CHANNELS] = { 0 };
+
+
+#if RENDER_AXUTILITY
+	// render axutility ouput
+	float D = { 0 };
+	float N[3] = {0};
+	float dist1 = {0};
+	float dist2 = {0};
+	float distortion = {0};
+	float median_depth = {100};
+	float median_weight = {0};
+	float median_contributor = {-1};
+
+#endif
+
+    auto blend_one = [&](){
+        if (sort_num == 0)
+            return;
+        --sort_num;
+        float test_T = T * (1 - sort_alphas[0]);
+
+        if (test_T < 0.0001f) {
+            done = true;
+            return;
+        }
+#if RENDER_AXUTILITY
+        updateDistortionMap<CHANNELS>(sort_depths[0], sort_alphas[0], T, dist1, dist2, C);
+#endif
+        updateMap<CHANNELS>(sort_depths[0], sort_alphas[0], T, sort_normals, C);
+		
+        for (int ch = 0; ch < CHANNELS; ch++)
+            C[ch] += (sort_tex_color[ch] + features[sort_ids[0] * CHANNELS + ch]) * sort_alphas[0] * T;
+
+        if (T > 0.5){
+            median_contributor = contributor;
+            C[CHANNELS + MIDDEPTH_OFFSET] = sort_depths[0];
+        }
+
+        T = test_T;
+        atomicAdd(&(impact[sort_ids[0]]),  sort_alphas[0] * T);
+
+        for (int i = 1; i < BUFFER_LENGTH; ++i)
+        {
+            sort_depths[i - 1] = sort_depths[i];
+            sort_alphas[i - 1] = sort_alphas[i];
+            sort_ids[i - 1] = sort_ids[i];
+            for (int ch = 0; ch < CHANNELS; ch++) 
+            {
+                sort_normals[(i - 1) * CHANNELS + ch] = sort_normals[i * CHANNELS + ch];
+                sort_tex_color[(i - 1) * CHANNELS + ch] = sort_tex_color[i * CHANNELS + ch];
+            }
+        }
+        sort_depths[BUFFER_LENGTH - 1] = FLT_MAX;
+    };
+
+	// Iterate over batches until all done or range is complete
+	for (int i = 0; i < rounds; i++, toDo -= BLOCK_SIZE)
+	{
+		// End if entire block votes that it is done rasterizing
+		int num_done = __syncthreads_count(done);
+		if (num_done == BLOCK_SIZE)
+			break;
+
+		// Collectively fetch per-Gaussian data from global to shared
+		int progress = i * BLOCK_SIZE + block.thread_rank();
+		if (range.x + progress < range.y)
+		{
+			int coll_id = point_list[range.x + progress];
+			collected_id[block.thread_rank()] = coll_id;
+			collected_normal[block.thread_rank()] = normal_array[coll_id];
+			collected_Tu[block.thread_rank()] = {transMats[9 * coll_id+0], transMats[9 * coll_id+1], transMats[9 * coll_id+2]};
+			collected_Tv[block.thread_rank()] = {transMats[9 * coll_id+3], transMats[9 * coll_id+4], transMats[9 * coll_id+5]};
+			collected_Tw[block.thread_rank()] = {transMats[9 * coll_id+6], transMats[9 * coll_id+7], transMats[9 * coll_id+8]};
+		}
+		block.sync();
+
+		// Iterate over current batch
+		for (int j = 0; !done && j < min(BLOCK_SIZE, toDo); j++)
+		{
+            // When the buffer is full, immediately retrieve the Gaussian rendering that is the closest.
+            if (sort_num == BUFFER_LENGTH)
+                blend_one();
+			
+            if (done == true)
+                break;
+                
+			// Keep track of current position in range
+			contributor++;
+
+			// Fisrt compute two homogeneous planes, See Eq. (8)
+			float3 Tu = collected_Tu[j];
+			float3 Tv = collected_Tv[j];
+			float3 Tw = collected_Tw[j];
+			float3 k = {-Tu.x + pixf.x * Tw.x, -Tu.y + pixf.x * Tw.y, -Tu.z + pixf.x * Tw.z};
+			float3 l = {-Tv.x + pixf.y * Tw.x, -Tv.y + pixf.y * Tw.y, -Tv.z + pixf.y * Tw.z};
+			// cross product of two planes is a line (i.e., homogeneous point), See Eq. (10)
+			float3 p = crossProduct(k, l);
+#if BACKFACE_CULL
+			// May hanle this by replacing a low pass filter,
+			// but this case is extremely rare.
+			if (p.z == 0.0) continue; // there is not intersection
+#endif
+			// 3d homogeneous point to 2d point on the splat
+			float2 s = {p.x / p.z, p.y / p.z};
+			// 3d distance. Compute Mahalanobis distance in the canonical splat' space
+			float rho3d = (s.x * s.x + s.y * s.y);
+
+			float depth = (s.x * Tw.x + s.y * Tw.y) + Tw.z;  // splat depth
+			if (depth < NEAR_PLANE) continue;
+			float3 nor = collected_normal[j];
+			float normal[3] = {nor.x, nor.y, nor.z};
+
+            int texture_pixels = texture_size * texture_size;
+            int texture_offset = collected_id[j] * texture_pixels;
+            float sampled_alpha_array[1];
+            biliniar_texture_sampler(sampled_alpha_array, s.x, s.y, texture_alpha + texture_offset, texture_size, 1);
+            float sampled_alpha = sampled_alpha_array[0];
+
+			float alpha = min(0.99f, sampled_alpha);
+			if (alpha < 1.0f / 255.0f)
+				continue;
+			
+			float sampled_color[3];
+			texture_offset = collected_id[j] * texture_pixels * 3;
+			biliniar_texture_sampler(sampled_color, s.x, s.y, texture_color + texture_offset, texture_size, 3);
+
+            int id = collected_id[j];
+#pragma unroll
+            for (int s = 0; s < BUFFER_LENGTH; s++){
+                
+                if (depth < sort_depths[s]){
+                    swap_T(depth, sort_depths[s]);
+                    swap_T(alpha, sort_alphas[s]);
+                    swap_T(id, sort_ids[s]);
+                    for (int ch = 0; ch < CHANNELS; ch++)
+                    {
+                        swap_T(normal[ch], sort_normals[s*CHANNELS + ch]);
+                        swap_T(sampled_color[ch], sort_tex_color[s*CHANNELS + ch]);
+                    }
+                }
+            }
+            ++sort_num;
+        }
+    }
+	
+    if (!done) {
+        while (sort_num > 0)
+            blend_one();
+    }
+
+	// All threads that treat valid pixel write out their final
+	// rendering data to the frame and auxiliary buffers.
+    if (inside)
+    {
+        final_T[pix_id] = T;
+        n_contrib[pix_id] = last_contributor;
+
+        for (int ch = 0; ch < CHANNELS; ch++){
+            out_color[ch * H * W + pix_id] = C[ch] + T * bg_color[ch];
+        }
+        
+#if RENDER_AXUTILITY
+        n_contrib[pix_id + H * W] = median_contributor;
+        final_T[pix_id + H * W] = dist1;
+        final_T[pix_id + 2 * H * W] = dist2;
+        out_others[DEPTH_OFFSET * H * W + pix_id] = C[CHANNELS + DEPTH_OFFSET];
+        out_others[ALPHA_OFFSET * H * W + pix_id] = C[CHANNELS + ALPHA_OFFSET];
+        for (int ch=0; ch<3; ch++) out_others[pix_id + (NORMAL_OFFSET+ch) * H * W] = C[CHANNELS + NORMAL_OFFSET+ch];
+        out_others[MIDDEPTH_OFFSET * H * W + pix_id] = C[CHANNELS + MIDDEPTH_OFFSET];
+        out_others[DISTORTION_OFFSET * H * W + pix_id] = C[CHANNELS + DISTORTION_OFFSET];
+        out_others[MEDIAN_WEIGHT_OFFSET * H * W + pix_id] = C[CHANNELS + MEDIAN_WEIGHT_OFFSET];
+#endif
+    }
+}
+
+// Backward version of the rendering procedure.
+template <uint32_t C>
+__global__ void __launch_bounds__(BLOCK_X * BLOCK_Y)
+renderkBufferBackwardCUDA(
+	const uint2* __restrict__ ranges,
+	const uint32_t* __restrict__ point_list,
+	int W, int H,
+	float focal_x, float focal_y,
+	const float* __restrict__ bg_color,
+	const float* __restrict__ texture_alpha,
+	const float* __restrict__ texture_color,
+	int texture_size,
+	const float2* __restrict__ points_xy_image,
+	const float3* __restrict__ normal_array,
+	const float* __restrict__ transMats,
+	const float* __restrict__ colors,
+	const float* __restrict__ depths,
+	const float* __restrict__ final_Ts,
+	const uint32_t* __restrict__ n_contrib,
+	const float* __restrict__ out_colors,
+	const float* __restrict__ out_others,
+	const float* __restrict__ dL_dpixels,
+	const float* __restrict__ dL_depths,
+	float * __restrict__ dL_dtransMat,
+	float3* __restrict__ dL_dmean2D,
+	float* __restrict__ dL_dnormal3D,
+	float* __restrict__ dL_dcolors,
+	float* __restrict__ dL_dtexture_alpha,
+	float* __restrict__ dL_dtexture_color)
+{
+	// We rasterize again. Compute necessary block info.
+	auto block = cg::this_thread_block();
+	const uint32_t horizontal_blocks = (W + BLOCK_X - 1) / BLOCK_X;
+	const uint2 pix_min = { block.group_index().x * BLOCK_X, block.group_index().y * BLOCK_Y };
+	const uint2 pix_max = { min(pix_min.x + BLOCK_X, W), min(pix_min.y + BLOCK_Y , H) };
+	const uint2 pix = { pix_min.x + block.thread_index().x, pix_min.y + block.thread_index().y };
+	const uint32_t pix_id = W * pix.y + pix.x;
+	const float2 pixf = { (float)pix.x + 0.5, (float)pix.y + 0.5};
+
+	const bool inside = pix.x < W&& pix.y < H;
+	const uint2 range = ranges[block.group_index().y * horizontal_blocks + block.group_index().x];
+
+	const int rounds = ((range.y - range.x + BLOCK_SIZE - 1) / BLOCK_SIZE);
+
+	bool done = !inside;
+	int toDo = range.y - range.x;
+
+	__shared__ int collected_id[BLOCK_SIZE];
+	__shared__ float2 collected_xy[BLOCK_SIZE];
+	__shared__ float3 collected_normal[BLOCK_SIZE];
+	__shared__ float3 collected_Tu[BLOCK_SIZE];
+	__shared__ float3 collected_Tv[BLOCK_SIZE];
+	__shared__ float3 collected_Tw[BLOCK_SIZE];
+
+    // Note that we still use forward traversal during backpropagation.
+    const float T_final = inside ? final_Ts[pix_id] : 0;
+    float T = 1.0f; // Thus, the transmittance is initially set to 1.
+    float acc_colors[C] = { 0, 0, 0 };
+    float acc_depths = { 0 };
+    float acc_normals[C] = { 0, 0, 0 };
+    float acc_alphas = { 0 };
+
+    float sort_depths[BUFFER_LENGTH];
+    float sort_Gs[BUFFER_LENGTH];
+    float2 sort_ps[BUFFER_LENGTH];
+    float3 sort_nor[BUFFER_LENGTH];
+    float3 sort_k[BUFFER_LENGTH];
+	float3 sort_l[BUFFER_LENGTH];
+	float3 sort_p[BUFFER_LENGTH];
+	float3 sort_Tw[BUFFER_LENGTH];
+
+    int sort_ids[BUFFER_LENGTH];
+    int sort_num = 0;
+    for (int i = 0; i < BUFFER_LENGTH; ++i)
+    {
+        sort_depths[i] = FLT_MAX;
+        // just to suppress warnings:
+        sort_Gs[i] = 0;
+        sort_ps[i] = {0.0f, 0.0f};
+        sort_nor[i] = {0.0f, 0.0f, 0.0f};
+        sort_k[i] = {0.0f, 0.0f, 0.0f};
+	    sort_l[i] = {0.0f, 0.0f, 0.0f};
+	    sort_p[i] = {0.0f, 0.0f, 0.0f};
+	    sort_Tw[i] = {0.0f, 0.0f, 0.0f};
+        sort_ids[i] = -1;
+    }
+
+	// We start from the front.
+	uint32_t contributor = 0;
+	float dL_dpixel[C];
+	float final_color[C];
+    
+
+#if RENDER_AXUTILITY
+	float dL_dreg = 0.0f;
+	float dL_ddepth = 0.0f;
+	float dL_daccum = 0.0f;
+	float dL_dnormal2D[3];
+	const int median_contributor = inside ? n_contrib[pix_id + H * W] : 0;
+	float dL_dmedian_depth = 0.0f;
+	float dL_dmax_dweight = 0.0f;
+	
+	float final_normal[C];
+    float final_depth;
+    float final_alpha;
+
+	if (inside) {
+		dL_ddepth = dL_depths[DEPTH_OFFSET * H * W + pix_id];
+		dL_daccum = dL_depths[ALPHA_OFFSET * H * W + pix_id];
+		dL_dreg = dL_depths[DISTORTION_OFFSET * H * W + pix_id];
+		for (int i = 0; i < 3; i++) 
+        {
+            dL_dnormal2D[i] = dL_depths[(NORMAL_OFFSET + i) * H * W + pix_id];
+            final_normal[i] = out_others[(NORMAL_OFFSET + i) * H * W + pix_id];
+        }
+
+		dL_dmedian_depth = dL_depths[MIDDEPTH_OFFSET * H * W + pix_id];
+		dL_dmax_dweight = dL_depths[MEDIAN_WEIGHT_OFFSET * H * W + pix_id];
+		
+		final_depth = out_others[DEPTH_OFFSET * H * W + pix_id];
+		final_alpha = out_others[ALPHA_OFFSET * H * W + pix_id];
+	}
+
+	// for compute gradient with respect to the distortion map
+	const float final_D = inside ? final_Ts[pix_id + H * W] : 0;
+	const float final_D2 = inside ? final_Ts[pix_id + 2 * H * W] : 0;
+	const float final_A = 1 - T_final;
+	float last_dL_dT = 0;
+#endif
+
+	if (inside){
+		for (int i = 0; i < C; i++)
+        {
+			dL_dpixel[i] = dL_dpixels[i * H * W + pix_id];
+			final_color[i] = out_colors[i * H * W + pix_id] - T_final * bg_color[i];
+        }
+	}
+	
+	auto blend_one = [&]() {
+	    if (sort_num == 0)
+			return;
+		--sort_num;
+		
+		//Store variables to use in gradient calculation
+		int global_id = sort_ids[0]; 
+		float G = sort_Gs[0];
+		float2 s = sort_ps[0];
+		float3 nor = sort_nor[0];
+		float3 k = sort_k[0];
+		float3 l = sort_l[0];
+		float3 p = sort_p[0];
+		float3 Tw = sort_Tw[0];
+		float depth = sort_depths[0];
+		
+		// We need this because we go from front to back
+		const float alpha = min(0.99f, G);
+		float test_T = T * (1 - alpha);
+		if(test_T  < 0.0001f){
+			done = true;
+			return;
+		}
+	    
+		const float dchannel_dcolor = alpha * T;
+
+		// Propagate gradients to per-Gaussian colors and keep
+		// gradients w.r.t. alpha (blending factor for a Gaussian/pixel
+		// pair).
+		float dL_dalpha = 0.0f;
+		float perchannel_grads[3];
+
+		int texture_pixels = texture_size * texture_size;
+        int texture_offset = global_id * texture_pixels * 3;
+		float sampled_color[3];
+		biliniar_texture_sampler(sampled_color, s.x, s.y, texture_color + texture_offset, texture_size, 3);
+
+		for (int ch = 0; ch < C; ch++)
+		{
+			const float c = sampled_color[ch] + colors[global_id * C + ch];
+			
+			acc_colors[ch] += c * alpha * T;
+			// Update last color (to be used in the next iteration)
+			float accum_rec_ch = (final_color[ch] - acc_colors[ch]) / test_T;
+
+			const float dL_dchannel = dL_dpixel[ch];
+			dL_dalpha += (c - accum_rec_ch) * dL_dchannel;
+			// Update the gradients w.r.t. color of the Gaussian. 
+			// Atomic, since this pixel is just one of potentially
+			// many that were affected by this Gaussian.
+			float dL_dcolor = dchannel_dcolor * dL_dchannel;
+			atomicAdd(&(dL_dcolors[global_id * C + ch]), dL_dcolor);
+			perchannel_grads[ch] = dL_dcolor;
+		}
+		float2 DL_ds_color = backward_biliniar_texture_sampler(perchannel_grads, s.x, s.y,
+		                                                       texture_color + texture_offset,
+		                                                       dL_dtexture_color + texture_offset,
+		                                                       texture_size, 3);
+
+		float dL_dz = 0.0f;
+		float dL_dweight = 0;
+#if RENDER_AXUTILITY
+		float m_d = (FAR_PLANE * depth - FAR_PLANE * NEAR_PLANE) / ((FAR_PLANE - NEAR_PLANE) * depth);
+		float dmd_dd = (FAR_PLANE * NEAR_PLANE) / ((FAR_PLANE - NEAR_PLANE) * depth * depth);
+		if (contributor == median_contributor) {
+			dL_dz += dL_dmedian_depth;
+			dL_dweight += dL_dmax_dweight;
+		}
+#if DETACH_WEIGHT 
+		// if not detached weight, sometimes 
+		// it will bia toward creating extragated 2D Gaussians near front
+		dL_dweight += 0;
+#else
+		dL_dweight += (final_D2 + m_d * m_d * final_A - 2 * m_d * final_D) * dL_dreg;
+#endif
+		dL_dalpha += dL_dweight - last_dL_dT;
+		// propagate the current weight W_{i} to next weight W_{i-1}
+		last_dL_dT = dL_dweight * alpha + (1 - alpha) * last_dL_dT;
+		float dL_dmd = 2.0f * (T * alpha) * (m_d * final_A - final_D) * dL_dreg;
+		dL_dz += dL_dmd * dmd_dd;
+
+		// Propagate gradients w.r.t ray-splat depths
+		acc_depths += depth * alpha * T;
+		float accum_depth_rec = (final_depth - acc_depths) / test_T;
+		dL_dalpha += (depth - accum_depth_rec) * dL_ddepth;
+		// Propagate gradients w.r.t. color ray-splat alphas
+		acc_alphas += alpha * T;
+		float accum_alpha_rec = (final_alpha - acc_alphas) / test_T;
+		dL_dalpha += (1 - accum_alpha_rec) * dL_daccum;
+
+        float normal[3] = {nor.x, nor.y, nor.z};
+
+		// Propagate gradients to per-Gaussian normals
+		for (int ch = 0; ch < 3; ch++) {
+		    acc_normals[ch] += normal[ch] * alpha * T;
+			float accum_normal_rec_ch = (final_normal[ch] - acc_normals[ch]) / test_T;
+			dL_dalpha += (normal[ch] - accum_normal_rec_ch) * dL_dnormal2D[ch];
+			atomicAdd((&dL_dnormal3D[global_id * 3 + ch]), alpha * T * dL_dnormal2D[ch]);
+		}
+#endif
+
+		dL_dalpha *= T;
+		
+		// Because the rewritten version uses a different recursive form, we do not need to update last_alpha.
+		// last_alpha = alpha;
+
+		// Account for fact that alpha also influences how much of
+		// the background color is added if nothing left to blend
+		float bg_dot_dpixel = 0;
+		for (int i = 0; i < C; i++)
+			bg_dot_dpixel += bg_color[i] * dL_dpixel[i];
+		dL_dalpha += (-T_final / (1.f - alpha)) * bg_dot_dpixel;
+
+#if RENDER_AXUTILITY
+		dL_dz += alpha * T * dL_ddepth; 
+#endif
+		texture_offset = global_id * texture_pixels;
+		float alpha_grads[1] = {dL_dalpha};
+		//if (alpha == 0 && dL_dalpha != 0) {
+		//    printf("Non zero gradient for zero alpha \n");
+		//}
+		float2 DL_ds_alpha = backward_biliniar_texture_sampler(alpha_grads, s.x, s.y, texture_alpha + texture_offset, dL_dtexture_alpha + texture_offset, texture_size, 1);
+
+        // Update gradients w.r.t. covariance of Gaussian 3x3 (T)
+        float2 dL_ds = {
+            DL_ds_alpha.x + dL_dz * Tw.x + DL_ds_color.x,
+            DL_ds_alpha.y + dL_dz * Tw.y + DL_ds_color.y
+        };
+        float3 dz_dTw = {s.x, s.y, 1.0};
+        float dsx_pz = dL_ds.x / p.z;
+        float dsy_pz = dL_ds.y / p.z;
+        float3 dL_dp = {dsx_pz, dsy_pz, -(dsx_pz * s.x + dsy_pz * s.y)};
+        float3 dL_dk = crossProduct(l, dL_dp);
+        float3 dL_dl = crossProduct(dL_dp, k);
+
+        float3 dL_dTu = {-dL_dk.x, -dL_dk.y, -dL_dk.z};
+        float3 dL_dTv = {-dL_dl.x, -dL_dl.y, -dL_dl.z};
+        float3 dL_dTw = {
+            pixf.x * dL_dk.x + pixf.y * dL_dl.x + dL_dz * dz_dTw.x,
+            pixf.x * dL_dk.y + pixf.y * dL_dl.y + dL_dz * dz_dTw.y,
+            pixf.x * dL_dk.z + pixf.y * dL_dl.z + dL_dz * dz_dTw.z};
+
+        // Update gradients w.r.t. 3D covariance (3x3 matrix)
+        atomicAdd(&dL_dtransMat[global_id * 9 + 0],  dL_dTu.x);
+        atomicAdd(&dL_dtransMat[global_id * 9 + 1],  dL_dTu.y);
+        atomicAdd(&dL_dtransMat[global_id * 9 + 2],  dL_dTu.z);
+        atomicAdd(&dL_dtransMat[global_id * 9 + 3],  dL_dTv.x);
+        atomicAdd(&dL_dtransMat[global_id * 9 + 4],  dL_dTv.y);
+        atomicAdd(&dL_dtransMat[global_id * 9 + 5],  dL_dTv.z);
+        atomicAdd(&dL_dtransMat[global_id * 9 + 6],  dL_dTw.x);
+        atomicAdd(&dL_dtransMat[global_id * 9 + 7],  dL_dTw.y);
+        atomicAdd(&dL_dtransMat[global_id * 9 + 8],  dL_dTw.z);
+
+        T = test_T;
+
+		// Updating the buffer's sorting.
+		for (int i = 1; i < BUFFER_LENGTH; i++){
+			sort_ids[i - 1] = sort_ids[i];
+			sort_depths[i - 1] = sort_depths[i];
+			sort_Gs[i - 1] = sort_Gs[i];
+			sort_ps[i - 1] = sort_ps[i];
+			sort_nor[i - 1] = sort_nor[i];
+	        sort_k[i - 1] = sort_k[i];
+	        sort_l[i - 1] = sort_l[i];
+	        sort_p[i - 1] = sort_p[i];
+	        sort_Tw[i - 1] = sort_Tw[i];
+		}
+		sort_depths[BUFFER_LENGTH - 1] = FLT_MAX;
+	};
+
+	// Traverse all Gaussians
+	for (int i = 0; i < rounds; i++, toDo -= BLOCK_SIZE)
+	{
+	    int all_done = __syncthreads_and(done);
+		if (all_done)
+			break;
+		// Load auxiliary data into shared memory, start in the BACK
+		// and load them in revers order.
+		block.sync();
+		const int progress = i * BLOCK_SIZE + block.thread_rank();
+		if (range.x + progress < range.y)
+		{
+			const int coll_id = point_list[range.x + progress];
+			collected_id[block.thread_rank()] = coll_id;
+			collected_xy[block.thread_rank()] = points_xy_image[coll_id];
+			collected_normal[block.thread_rank()] = normal_array[coll_id];
+			collected_Tu[block.thread_rank()] = {transMats[9 * coll_id+0], transMats[9 * coll_id+1], transMats[9 * coll_id+2]};
+			collected_Tv[block.thread_rank()] = {transMats[9 * coll_id+3], transMats[9 * coll_id+4], transMats[9 * coll_id+5]};
+			collected_Tw[block.thread_rank()] = {transMats[9 * coll_id+6], transMats[9 * coll_id+7], transMats[9 * coll_id+8]};
+		}
+		block.sync();
+
+		// Iterate over Gaussians
+		for (int j = 0; !done && j < min(BLOCK_SIZE, toDo); j++)
+		{
+		    if (sort_num == BUFFER_LENGTH)
+				blend_one();
+
+			if (done)
+				break;	
+				
+			contributor++;
+			// compute ray-splat intersection as before
+			float3 Tu = collected_Tu[j];
+			float3 Tv = collected_Tv[j];
+			float3 Tw = collected_Tw[j];
+			// compute two planes intersection as the ray intersection
+			float3 k = {-Tu.x + pixf.x * Tw.x, -Tu.y + pixf.x * Tw.y, -Tu.z + pixf.x * Tw.z};
+			float3 l = {-Tv.x + pixf.y * Tw.x, -Tv.y + pixf.y * Tw.y, -Tv.z + pixf.y * Tw.z};
+			// cross product of two planes is a line (i.e., homogeneous point), See Eq. (10)
+			float3 p = crossProduct(k, l);
+#if BACKFACE_CULL
+			// May hanle this by replacing a low pass filter,
+			// but this case is extremely rare.
+			if (p.z == 0.0) continue; // there is not intersection
+#endif
+			float2 s = {p.x / p.z, p.y / p.z};
+			
+			// Compute accurate depth when necessary
+			float c_d = (s.x * Tw.x + s.y * Tw.y) + Tw.z;
+			if (c_d < NEAR_PLANE) continue;
+			
+			float3 nor = collected_normal[j];
+
+            int texture_pixels = texture_size * texture_size;
+            int id = collected_id[j];
+            int texture_offset = id * texture_pixels;
+            float sampled_alpha_array[1];
+            biliniar_texture_sampler(sampled_alpha_array, s.x, s.y, texture_alpha + texture_offset, texture_size, 1);
+            float sampled_alpha = sampled_alpha_array[0];
+
+			float G = sampled_alpha;
+			const float alpha = min(0.99f, G);
+			if (alpha < 1.0f / 255.0f)
+				continue;
+			
+#pragma unroll
+			for(int ii = 0; ii < BUFFER_LENGTH; ii++){
+				
+				if (c_d < sort_depths[ii]){
+					swap_T(c_d, sort_depths[ii]);
+					swap_T(id, sort_ids[ii]);
+					swap_T(G, sort_Gs[ii]);
+					swap_T(s, sort_ps[ii]);
+					swap_T(nor, sort_nor[ii]);
+					swap_T(k, sort_k[ii]);
+	                swap_T(l, sort_l[ii]);
+	                swap_T(p, sort_p[ii]);
+	                swap_T(Tw, sort_Tw[ii]);
+				}
+			}
+			++sort_num;		
+		}
+	}
+	if (!done){
+		while (sort_num > 0)
+			blend_one();
+	}
+}
+```
+
+### cuda_rasterizer/stopthepop_2DGS/stopthepop_common.cuh
+```
+/*
+ * Copyright (C) 2024, Graz University of Technology
+ * This code is licensed under the MIT license (see LICENSE.txt in this folder for details)
+ */
+
+ #pragma once
+
+ #include "../auxiliary.h"
+ 
+ #include <cooperative_groups.h>
+ namespace cg = cooperative_groups;
+
+__device__ __inline__ uint64_t constructSortKey(uint32_t tile_id, float depth)
+{
+    uint64_t key = tile_id;
+    key <<= 32;
+    key |= *((uint32_t*)&depth);
+    return key;
+}
+
+// Given a ray and a Gaussian primitive, compute the intersection depth.
+__device__ __inline__ bool getIntersectPoint(
+    const int W, const int H,
+    const float fx, const float fy,
+    const float2 scale, 
+    const glm::vec2 pixel_center,
+    const float* view2gaussian,
+    float& depth
+){
+ 
+    // Fisrt compute two homogeneous planes, See Eq. (8)
+	float3 Tu = {view2gaussian[0], view2gaussian[1], view2gaussian[2]};
+	float3 Tv = {view2gaussian[3], view2gaussian[4], view2gaussian[5]};
+	float3 Tw = {view2gaussian[6], view2gaussian[7], view2gaussian[8]};
+	float3 k = {-Tu.x + pixel_center.x * Tw.x, -Tu.y + pixel_center.x * Tw.y, -Tu.z + pixel_center.x * Tw.z};
+	float3 l = {-Tv.x + pixel_center.y * Tw.x, -Tv.y + pixel_center.y * Tw.y, -Tv.z + pixel_center.y * Tw.z};
+	// cross product of two planes is a line (i.e., homogeneous point), See Eq. (10)
+	float3 p = crossProduct(k, l);
+	
+	if (p.z == 0.0) return false; // there is not intersection
+	// TODO: no intersection if distance < scale 
+	
+	// 3d homogeneous point to 2d point on the splat
+	float2 s = {p.x / p.z, p.y / p.z};
+	// 3d distance. Compute Mahalanobis distance in the canonical splat' space
+	float rho3d = (s.x * s.x + s.y * s.y);
+
+	depth = (s.x * Tw.x + s.y * Tw.y) + Tw.z;  // splat depth 
+    return true;
+}
+
+ 
+template<bool TILE_BASED_CULLING = false, bool LOAD_BALANCING = true>
+__global__ void duplicateWithKeys_extended(
+    int P, 
+    int W, int H,
+    const float focal_x, const float focal_y,
+    const float2* __restrict__ points_xy,
+    const float* __restrict__ depths,
+    const float2* __restrict__ scales,
+    const float* __restrict__ view2gaussians,
+    const uint32_t* __restrict__  offsets,
+    const int* __restrict__ radii,
+    const float2* __restrict__ rects,
+    uint64_t* __restrict__ gaussian_keys_unsorted,
+    uint32_t* __restrict__ gaussian_values_unsorted,
+    dim3 grid)
+{	
+    auto block = cg::this_thread_block();
+    auto warp = cg::tiled_partition<WARP_SIZE>(block);
+
+	// Since the projection of the quadratic surface on the image is non-convex, 
+	// there is no explicit solution for computing the pixel with the maximum weight on the image,
+	// and tile-based culling is not performed.
+    constexpr bool EVAL_MAX_CONTRIB_POS = false;
+    constexpr bool PER_TILE_DEPTH = true;
+
+#define RETURN_OR_INACTIVE() if constexpr(LOAD_BALANCING) { active = false; } else { return; }
+    uint32_t idx = cg::this_grid().thread_rank();
+    bool active = true;
+    if (idx >= P) {
+	    RETURN_OR_INACTIVE();
+	    idx = P - 1;
+    }
+
+    const int radius = radii[idx];
+    if (radius <= 0) {
+	    RETURN_OR_INACTIVE();
+    }
+
+	// If the thread exceeds the Gaussian index, the Gaussian projection is zero, 
+	// and there are no Gaussians to process in the current warp, return.
+    if constexpr(LOAD_BALANCING)
+	    if (__ballot_sync(WARP_MASK, active) == 0)
+		    return;
+
+    // Find this Gaussian's offset in buffer for writing keys/values.
+    uint32_t off_init = (idx == 0) ? 0 : offsets[idx - 1];
+
+    const int offset_to_init = offsets[idx];
+    const float global_depth_init = depths[idx];
+
+    const float2 xy_init = points_xy[idx];
+    const float2 rect_dims_init = rects[idx];
+
+    __shared__ float2 s_xy[BLOCK_SIZE];
+    __shared__ float2 s_rect_dims[BLOCK_SIZE];
+    __shared__ float s_radius[BLOCK_SIZE];
+    s_xy[block.thread_rank()] = xy_init;
+    s_rect_dims[block.thread_rank()] = rect_dims_init;
+    s_radius[block.thread_rank()] = radius;
+
+    uint2 rect_min_init, rect_max_init;
+#if FAST_INFERENCE
+    if (radius > MAX_BILLBOARD_SIZE)
+	    getRectOld(xy_init, radius, rect_min_init, rect_max_init, grid);
+	else
+	    getRect(xy_init, rect_dims_init, rect_min_init, rect_max_init, grid);
+# else
+    getRectOld(xy_init, radius, rect_min_init, rect_max_init, grid);
+#endif
+
+    __shared__ float s_view2gaussians[BLOCK_SIZE * 9];
+    __shared__ float2 s_scales[BLOCK_SIZE];
+
+    if (PER_TILE_DEPTH)
+    {
+	    s_scales[block.thread_rank()] = scales[idx];
+	    for (int ii = 0; ii < 9; ii++)
+		    s_view2gaussians[9 * block.thread_rank() + ii] = view2gaussians[idx * 9 + ii];
+    }
+
+    constexpr uint32_t SEQUENTIAL_TILE_THRESH = 32U; // all tiles above this threshold will be computed cooperatively
+    const uint32_t rect_width_init = (rect_max_init.x - rect_min_init.x);
+    const uint32_t tile_count_init = (rect_max_init.y - rect_min_init.y) * rect_width_init;
+
+    // Generate no key/value pair for invisible Gaussians
+    if (tile_count_init == 0)	{
+	    RETURN_OR_INACTIVE();
+    }
+    auto tile_function = [&](const int W, const int H,
+						     const float fx, const float fy,
+						     float2 xy,
+						     int x, int y,// tile ID
+						     const float2 scale, 
+						     const float* view2gaussian, 
+						     const float global_depth,
+						     float& depth)  
+	    {
+		    const glm::vec2 tile_min(x * BLOCK_X, y * BLOCK_Y);
+		    const glm::vec2 tile_max((x + 1) * BLOCK_X - 1, (y + 1) * BLOCK_Y - 1); // 像素坐标
+
+		    glm::vec2 max_pos;
+		    if constexpr (PER_TILE_DEPTH) 
+		    {	
+			    glm::vec2 target_pos = {max(min(xy.x, tile_max.x), tile_min.x), max(min(xy.y, tile_max.y), tile_min.y)};
+
+				// Or select the tile's center pixel as the target_pos.
+			    // const glm::vec2 tile_center = (tile_min + tile_max) * 0.5f;
+			    // glm::vec2 target_pos = tile_center;
+
+			    bool intersect = getIntersectPoint(
+				    W, H, fx, fy, scale, target_pos, view2gaussian, depth); // Compute the intersection point of the quadratic surface.
+			    if (intersect)
+				    depth = max(0.0f, depth);
+			    else // If there is no intersection, sort by the Gaussian centroid.
+				    depth = global_depth;
+		    }
+		    else
+		    {
+			    depth = global_depth;
+		    }
+
+			// Since the quadratic surface is non-convex, tile-based culling is not performed.
+		    // return (!TILE_BASED_CULLING) || max_opac_factor <= opacity_factor_threshold;
+		    return true; 
+	    };
+
+    if (active)
+    {
+	    const float2 scale_init = {
+		    s_scales[block.thread_rank()].x, 
+		    s_scales[block.thread_rank()].y};
+
+	    float view2gaussian_init[9];
+	    for (int ii = 0; ii < 9; ii++)
+		    view2gaussian_init[ii] = s_view2gaussians[9 * block.thread_rank() + ii];
+
+	    for (uint32_t tile_idx = 0; tile_idx < tile_count_init && (!LOAD_BALANCING || tile_idx < SEQUENTIAL_TILE_THRESH); tile_idx++)
+	    {
+		    const int y = (tile_idx / rect_width_init) + rect_min_init.y;
+		    const int x = (tile_idx % rect_width_init) + rect_min_init.x;
+
+		    float depth;
+		    bool write_tile = tile_function(
+				    W, H, focal_x, focal_y,
+				    xy_init, x, y, scale_init, view2gaussian_init, global_depth_init, depth);
+		    if (write_tile)
+		    {
+			    if (off_init < offset_to_init)
+			    {
+				    const uint32_t tile_id = y * grid.x + x;
+				    gaussian_values_unsorted[off_init] = idx;
+				    gaussian_keys_unsorted[off_init] = constructSortKey(tile_id, depth);
+			    }
+			    else
+			    {
+#ifdef DUPLICATE_OPT_DEBUG
+				    printf("Error (sequential): Too little memory reserved in preprocess: off=%d off_to=%d idx=%d\n", off_init, offset_to_init, idx);
+#endif
+			    }
+			    off_init++;
+		    }
+	    }
+    }
+
+#undef RETURN_OR_INACTIVE
+
+    if (!LOAD_BALANCING) // Coordinate to handle the unprocessed tasks of other threads within the same warp.
+	    return;
+
+    const uint32_t idx_init = idx; // Current thread idx.
+    const uint32_t lane_idx = cg::this_thread_block().thread_rank() % WARP_SIZE;
+    const uint32_t warp_idx = cg::this_thread_block().thread_rank() / WARP_SIZE;
+    unsigned int lane_mask_allprev_excl = 0xFFFFFFFFU >> (WARP_SIZE - lane_idx);
+
+    const int32_t compute_cooperatively = active && tile_count_init > SEQUENTIAL_TILE_THRESH; // Determine whether additional idle threads are needed for computation.
+    const uint32_t remaining_threads = __ballot_sync(WARP_MASK, compute_cooperatively);
+    if (remaining_threads == 0)
+	    return;
+ 
+    uint32_t n_remaining_threads = __popc(remaining_threads); // The number of threads required for collaborative computation.
+    for (int n = 0; n < n_remaining_threads && n < WARP_SIZE; n++) 
+    {
+	    int i = __fns(remaining_threads, 0, n+1); // find lane index of next remaining thread
+
+	    uint32_t idx_coop = __shfl_sync(WARP_MASK, idx_init, i); 
+	    uint32_t off_coop = __shfl_sync(WARP_MASK, off_init, i); 
+
+	    const uint32_t offset_to = __shfl_sync(WARP_MASK, offset_to_init, i);
+	    const float global_depth = __shfl_sync(WARP_MASK, global_depth_init, i);
+
+	    const float2 xy = s_xy[warp.meta_group_rank() * WARP_SIZE + i];
+	    const float2 rect_dims = s_rect_dims[warp.meta_group_rank() * WARP_SIZE + i];
+	    const float rad = s_radius[warp.meta_group_rank() * WARP_SIZE + i];
+	    const float2 scale = {
+		    s_scales[warp.meta_group_rank() * WARP_SIZE + i].x, 
+		    s_scales[warp.meta_group_rank() * WARP_SIZE + i].y};
+	    float view2gaussian[9];
+	    for (int ii = 0; ii < 9; ii++)
+		    view2gaussian[ii] = s_view2gaussians[9 * (warp.meta_group_rank() * WARP_SIZE + i) + ii];
+
+	    uint2 rect_min, rect_max;
+#if FAST_INFERENCE
+        if (radius > MAX_BILLBOARD_SIZE)
+	        getRectOld(xy, rad, rect_min, rect_max, grid);
+	    else
+	        getRect(xy, rect_dims, rect_min, rect_max, grid);
+#else
+        getRectOld(xy, rad, rect_min, rect_max, grid);
+#endif
+
+	    const uint32_t rect_width = (rect_max.x - rect_min.x);
+	    const uint32_t tile_count = (rect_max.y - rect_min.y) * rect_width;
+	    const uint32_t remaining_tile_count = tile_count - SEQUENTIAL_TILE_THRESH;
+	    const int32_t n_iterations = (remaining_tile_count + WARP_SIZE - 1) / WARP_SIZE;
+	    for (int it = 0; it < n_iterations; it++)
+	    {
+		    int tile_idx = it * WARP_SIZE + lane_idx + SEQUENTIAL_TILE_THRESH; // it*32 + local_warp_idx + 32
+		    int active_curr_it = tile_idx < tile_count;
+ 
+		    int y = (tile_idx / rect_width) + rect_min.y;
+		    int x = (tile_idx % rect_width) + rect_min.x;
+
+		    float depth;
+		    bool write_tile = tile_function(
+			    W, H, focal_x, focal_y,
+			    xy, x, y, scale, view2gaussian, global_depth, depth
+		    );
+
+		    const uint32_t write = active_curr_it && write_tile;
+
+		    uint32_t n_writes, write_offset;
+		    if constexpr (!TILE_BASED_CULLING)
+		    {
+			    n_writes = WARP_SIZE;
+			    write_offset = off_coop + lane_idx;
+		    }
+		    else
+		    {
+			    const uint32_t write_ballot = __ballot_sync(WARP_MASK, write);
+			    n_writes = __popc(write_ballot);
+ 
+			    const uint32_t write_offset_it = __popc(write_ballot & lane_mask_allprev_excl);
+			    write_offset = off_coop + write_offset_it;
+		    }
+
+		    if (write)
+		    {
+			    if (write_offset < offset_to)
+			    {
+				    const uint32_t tile_id = y * grid.x + x;
+				    gaussian_values_unsorted[write_offset] = idx_coop;
+				    gaussian_keys_unsorted[write_offset] = constructSortKey(tile_id, depth);
+			    }
+ #ifdef DUPLICATE_OPT_DEBUG
+			    else
+			    {
+				    printf("Error (parallel): Too little memory reserved in preprocess: off=%d off_to=%d idx=%d tile_count=%d it=%d | x=%d y=%d rect=(%d %d - %d %d)\n", 
+							write_offset, offset_to, idx_coop, tile_count, it, x, y, rect_min.x, rect_min.y, rect_max.x, rect_max.y);
+			    }
+ #endif
+		    }
+		    off_coop += n_writes;
+	    }
+
+	    __syncwarp();
+    }
+ }
+```

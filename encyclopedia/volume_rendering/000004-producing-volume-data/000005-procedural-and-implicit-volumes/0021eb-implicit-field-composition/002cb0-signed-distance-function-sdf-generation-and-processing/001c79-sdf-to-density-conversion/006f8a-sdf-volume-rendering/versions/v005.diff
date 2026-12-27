@@ -1,0 +1,150 @@
+--- v004.md
++++ v005.md
+@@ -28,5 +28,5 @@
+    where $\mathbf{x}_i$ is the $i$-th sample point along the ray [S1, S7, unofficial].
+ 
+-3. **Segment Length Calculation:** Compute deltas for ray segments. For $D$ points, `deltas` has shape $(N, D, 1)$. The last delta is set to a large value ($10^{10}$) to handle rays exiting the volume [S1, S2, S4, unofficial]:
++3. **Segment Length Calculation:** Compute deltas for ray segments [S3]. For $D$ points, `deltas` has shape $(N, D, 1)$ [S1, unofficial]. The last delta is set to a large value ($10^{10}$) to handle rays exiting the volume [S1, S2, S4, unofficial]:
+    $$\delta_i = t_{i+1} - t_i \quad \text{for } i < D-1$$
+    $$\delta_{D-1} = 10^{10}$$
+@@ -34,6 +34,4 @@
+ 
+ 4. **SDF to Density Conversion:** Convert signed distance $d$ to density $\rho$ using parameters $\alpha$ and $\beta$ [S1, S2, S4, unofficial]:
+-   $$\rho = \alpha \cdot \text{CDF}_{\text{Laplace}(0, \beta)}(-d)$$
+-   Explicitly:
+    $$\rho = \begin{cases} 0.5 \alpha e^{-d/\beta} & \text{if } d > 0 \\ \alpha (1 - 0.5 e^{d/\beta}) & \text{if } d \le 0 \end{cases}$$
+    [S1, S2, S4, unofficial]
+@@ -52,5 +50,4 @@
+ ```python
+ import torch
+-import torch.nn.functional as F
+ 
+ def sdf_volume_rendering(ray_bundle, implicit_fn, alpha, beta, eps=1e-10):
+@@ -69,12 +66,13 @@
+     """
+     # 1. Get sample points and depths
+-    sample_points = ray_bundle.sample_points.view(-1, 3) # Shape (N*D, 3)
++    sample_points = ray_bundle.sample_points # Shape (N, D, 3)
+     depths = ray_bundle.depths # Shape (N, D)
++    N, D = depths.shape
+     
+     # 2. Evaluate implicit function
+     # implicit_fn returns distance and color for all sample points
+     distances, colors = implicit_fn(sample_points)
+-    distances = distances.view(-1, 1) # Shape (N*D, 1)
+-    colors = colors.view(-1, 3) # Shape (N*D, 3)
++    distances = distances.view(N, D, 1) # Shape (N, D, 1)
++    colors = colors.view(N, D, 3) # Shape (N, D, 3)
+     
+     # 3. Compute deltas
+@@ -87,72 +85,34 @@
+     # 4. Convert SDF to density
+     # rho = alpha * CDF_Laplace(0, beta)(-d)
+-    # Laplace CDF: 0.5 * exp(-x/beta) if x > 0 else 1 - 0.5 * exp(x/beta)
+-    neg_d = -distances.view(-1, 1) # Shape (N*D, 1)
++    # Explicit piecewise form:
++    # if d < 0: 0.5 * alpha * exp(d / beta)
++    # if d >= 0: alpha * (1 - 0.5 * exp(-d / beta))
++    neg_d = -distances # Shape (N, D, 1)
+     density = torch.where(
+         neg_d > 0,
+         0.5 * torch.exp(-neg_d / beta),
+         1 - 0.5 * torch.exp(neg_d / beta)
+-    ) * alpha
+-    density = density.view(-1, 1) # Shape (N*D, 1)
++    ) * alpha # Shape (N, D, 1)
+     
+     # 5. Compute transmittance and weights
+-    # Reshape for batch processing
+-    density = density.view(-1, 1) # (N*D, 1)
+-    deltas = deltas.view(-1, 1) # (N*D, 1)
++    # Optical depth for each segment
++    optical_depth = density * deltas + eps # Shape (N, D, 1)
+     
+-    # Compute optical depth for each segment
+-    optical_depth = density * deltas + eps
++    # Probability of surviving each segment
++    exp_optical_depth = torch.exp(-optical_depth) # Shape (N, D, 1)
+     
+-    # Compute transmittance
+-    # T_i = T_{i-1} * exp(-optical_depth_{i-1})
+-    # We need to compute cumulative product of exp(-optical_depth)
+-    exp_optical_depth = torch.exp(-optical_depth)
++    # Cumulative product of survival probabilities
++    cumprod_exp = torch.cumprod(exp_optical_depth, dim=1) # Shape (N, D, 1)
+     
+-    # Reshape to (N, D, 1) for easier handling
+-    exp_optical_depth = exp_optical_depth.view(-1, 1) # This is wrong, need to reshape correctly
+-    # Let's assume density and deltas are already (N, D, 1)
+-    # Re-doing reshape logic for clarity
+-    density = density.view(-1, 1) # (N*D, 1) -> (N, D, 1) if we had N*D samples
+-    # Actually, sample_points is (N, D, 3), so distances is (N, D, 1)
+-    # Let's restart the reshape logic based on standard batched operations
++    # Transmittance T_i = product_{j=0}^{i-1} exp(-optical_depth_j)
++    # T_0 = 1, T_i = cumprod_exp[:, i-1] for i > 0
++    T = torch.cat([torch.ones_like(exp_optical_depth[:, :1]), cumprod_exp[:, :-1]], dim=1) # Shape (N, D, 1)
+     
+-    # Correct reshape:
+-    # distances: (N, D, 1)
+-    # colors: (N, D, 3)
+-    # deltas: (N, D, 1)
+-    
+-    # Recompute density with correct shapes
+-    neg_d = -distances # (N, D, 1)
+-    density = torch.where(
+-        neg_d > 0,
+-        0.5 * torch.exp(-neg_d / beta),
+-        1 - 0.5 * torch.exp(neg_d / beta)
+-    ) * alpha # (N, D, 1)
+-    
+-    # Compute optical depth
+-    optical_depth = density * deltas + eps # (N, D, 1)
+-    
+-    # Compute transmittance
+-    # T_0 = 1
+-    # T_i = T_{i-1} * exp(-optical_depth_{i-1})
+-    # We can use cumprod
+-    exp_optical_depth = torch.exp(-optical_depth) # (N, D, 1)
+-    
+-    # Shift exp_optical_depth to the right by 1, fill with 1 at the beginning
+-    # T_i = product_{j=0}^{i-1} exp(-optical_depth_j)
+-    # This is equivalent to cumprod of exp(-optical_depth) shifted
+-    cumprod_exp = torch.cumprod(exp_optical_depth, dim=1) # (N, D, 1)
+-    # T_0 = 1, T_1 = exp(-optical_depth_0), T_2 = exp(-optical_depth_0) * exp(-optical_depth_1)
+-    # So T_i = cumprod_exp[:, i-1] for i > 0, and T_0 = 1
+-    # We can construct T by shifting cumprod_exp
+-    T = torch.cat([torch.ones_like(exp_optical_depth[:, :1]), cumprod_exp[:, :-1]], dim=1) # (N, D, 1)
+-    
+-    # Compute weights
+-    # w_i = T_i * (1 - exp(-optical_depth_i))
+-    weights = T * (1 - exp_optical_depth) # (N, D, 1)
++    # Rendering weights w_i = T_i * (1 - exp(-optical_depth_i))
++    weights = T * (1 - exp_optical_depth) # Shape (N, D, 1)
+     
+     # 6. Aggregate color
+     # color = sum(w_i * c_i)
+-    color = torch.sum(weights * colors, dim=1) # (N, 3)
++    color = torch.sum(weights * colors, dim=1) # Shape (N, 3)
+     
+     return color
+@@ -174,5 +134,5 @@
+ 
+ ### Chunked VolSDF Rendering
+-Chunked VolSDF Rendering processes rays in chunks to manage memory usage during training. It gets the total number of rays $N$ from `ray_bundle.origins.shape[0]`, initializes an empty list `chunk_colors`, loops over chunks with a specified `chunk_size`, slices the `ray_bundle` for each chunk, calls the parent forward method to render the chunk, appends the result to `chunk_colors`, and finally concatenates all chunk colors along dimension 0 [S7, unofficial]. The `chunk_size` parameter defines the maximum number of rays processed in a single forward pass [S7, unofficial].
++Chunked VolSDF Rendering processes rays in chunks to manage memory usage during training [S7, unofficial]. It gets the total number of rays $N$ from `ray_bundle.origins.shape[0]`, initializes an empty list `chunk_colors`, loops over chunks with a specified `chunk_size`, slices the `ray_bundle` for each chunk, calls the parent forward method to render the chunk, appends the result to `chunk_colors`, and finally concatenates all chunk colors along dimension 0 [S7, unofficial]. The `chunk_size` parameter defines the maximum number of rays processed in a single forward pass [S7, unofficial].
+ 
+ ### NeuS Volume Rendering Transformation
+@@ -180,9 +140,9 @@
+ 
+ ## Operating characteristics
+-- **Time Complexity:** Linear with respect to the number of samples per ray and the number of rays [S1, unofficial].
+-- **Memory Complexity:** Linear with respect to the number of samples per ray and the number of rays, as it stores distances, colors, deltas, transmittance, and weights for all samples [S1, S7, unofficial].
++- **Time Complexity:** Not given in the sources.
++- **Memory Complexity:** Not given in the sources.
+ - **Measured Performance:** Not given in the sources.
+-- **Scaling:** Scales linearly with resolution and number of samples [S1, unofficial].
+-- **Strengths:** Better recovery of underlying geometry compared to direct density encoding [S6]. Enables surface reconstruction from multi-view images [S4, unofficial].
++- **Scaling:** Not given in the sources.
++- **Strengths:** Better recovery of underlying geometry compared to direct density encoding [S6].
+ - **Limitations:** Requires careful tuning of $\alpha$ and $\beta$ parameters [S1, unofficial]. The last segment delta must be set to a large value to prevent artifacts [S1, S2, S4, unofficial].
+ - **When to use:** When geometric accuracy is prioritized and the scene can be represented by a closed SDF [S6].

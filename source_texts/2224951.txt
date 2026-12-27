@@ -1,0 +1,107 @@
+The CUDA and HIP importers lower the up and down warp shuffles to a conditional with the shuffle inside one arm: __shfl_down_sync(mask, v, d) -> (((WaveGetLaneIndex() + (d)) < 32) ? WaveReadLaneAt(v, (WaveGetLaneIndex() + (d))) : v) __sh...
+
+CUDA and HIP up/down shuffle imports read inactive lanes · Issue #4569 · CrossGL/crosstl · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+CUDA and HIP up/down shuffle imports read inactive lanes #4569
+New issue
+Copy link
+New issue
+Copy link
+Closed
+#4606
+Closed
+CUDA and HIP up/down shuffle imports read inactive lanes#4569
+#4606
+Copy link
+Labels
+area:frontendParsers, importers and the CrossGL IRbackend:cudaCUDAbackend:hipHIPbugWrong output, a crash or a regressiondirection:inputImporting a native language into CrossGLhelp wantedMaintainers would welcome a contribution
+Description
+NripeshN
+opened on Nov 14, 2026
+Issue body actions
+The CUDA and HIP importers lower the up and down warp shuffles to a conditional with the shuffle inside one arm:
+```
+__shfl_down_sync(mask, v, d)  ->  (((WaveGetLaneIndex() + (d)) < 32) ? WaveReadLaneAt(v, (WaveGetLaneIndex() + (d))) : v)
+__shfl_up_sync(mask, v, d)    ->  ((WaveGetLaneIndex() >= (d)) ? WaveReadLaneAt(v, (WaveGetLaneIndex() - (d))) : v)
+```
+HLSL, GLSL, SPIR-V, CUDA and Slang evaluate only the selected arm of ?:. Only the lanes where the condition holds execute the shuffle, and many of them read a lane where it does not hold, which is inactive at that point. GL_KHR_shader_subgroup says of subgroupShuffle: "If the is an inactive invocation or is greater than or equal to <gl_SubgroupSize>, an undefined value is returned." OpGroupNonUniformShuffle, HLSL's WaveReadLaneAt and CUDA's __shfl_sync with __activemask() have the same rule. The usual warp reduction reads only inactive lanes in its first step: with offset = 16, lanes 0 to 15 read lanes 16 to 31, and lanes 16 to 31 take the : v arm.
+reduce.cu:
+```
+__global__ void k(const float* in, float* out)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    float v = in[i];
+    for (int offset = 16; offset > 0; offset /= 2)
+        v += __shfl_down_sync(0xffffffff, v, offset);
+    float u = __shfl_up_sync(0xffffffff, in[i], 1);
+    out[i] = v + 1000.0f * u;
+}
+```
+On main adafe418c, crosstl translate reduce.cu --backend cgl --output - gives:
+```
+v += (((WaveGetLaneIndex() + (offset)) < 32) ? WaveReadLaneAt(v, (WaveGetLaneIndex() + (offset))) : v);
+var u: f32 = ((WaveGetLaneIndex() >= (1)) ? WaveReadLaneAt(in_[i], (WaveGetLaneIndex() - (1))) : in_[i]);
+```
+The generated code keeps the branch on every target I checked:
+--backend vulkan: both OpGroupNonUniformShuffle instructions sit inside an OpSelectionMerge construct, and an OpPhi with v follows each one. It passes spirv-val --target-env vulkan1.1 (SPIRV-Tools v2026.4).
+--backend directx, compiled with dxc -T cs_6_0 -E CSMain -HV 2021 (DXC 1.9.0.5512): the dx.op.waveReadLaneAt call is in a conditional block (br i1 %8, label %9, label %11).
+--backend opengl: ((gl_SubgroupInvocationID + uint(offset)) < 32) ? subgroupShuffle(v, ...) : v.
+--backend cuda: the read goes through __shfl_sync(__activemask(), value, lane) inside the same conditional.
+The same shape appears in these places:
+crosstl/backend/CUDA/CudaCrossGLCodeGen.py, __shfl_up_sync/__shfl_down_sync (around line 5110).
+crosstl/backend/HIP/HipCrossGLCodeGen.py, __shfl_up_sync/__shfl_down_sync (around line 8250).
+crosstl/backend/HIP/HipCrossGLCodeGen.py, cooperative-group tiles (around line 8420): tile.shfl_down, tile.shfl_up and tile.shfl_xor. A thread_block_tile<16> reduction with tile.shfl_down(v, offset) puts all three of its shuffles in selection constructs in the SPIR-V output.
+Expected: compute the source lane first and run the shuffle in every lane, the way ROCm's amd_warp_functions.h does (index = cond ? self : index, then ds_bpermute in every lane) and the way the importers already lower __shfl_xor_sync:
+```
+WaveReadLaneAt(v, (cond ? (WaveGetLaneIndex() + (d)) : WaveGetLaneIndex()))
+```
+I tried this form on a scratch copy of the HIP importer. No shuffle in the SPIR-V output stays inside a selection construct, every target still compiles, and the Metal output still matches ROCm's formulas on all 128 lanes of an Apple GPU run (2 groups of 64 threads, 32-lane SIMD groups).
+Neither the coverage rows nor a run on Apple hardware catches this. On an Apple GPU, the Metal output of reduce.cu and of the same kernel written with HIP _sync calls matches CUDA's semantics on all 128 lanes, because that hardware returns the value of an inactive lane. Hardware that zeroes a disabled source lane, such as AMD's ds_bpermute, or that returns stale data for one does not.
+Related: #4568 adds HIP's mask-less __shfl_up/__shfl_down with the same pattern, and its review asks it to use the form above. #4537 changes the HIP _sync branches, so a fix to the HIP _sync lowering should build on it. #4564 tracks the missing warp-operation coverage.
+Activity
+NripeshN
+added
+bugWrong output, a crash or a regression
+area:frontendParsers, importers and the CrossGL IR
+backend:cudaCUDA
+backend:hipHIP
+direction:inputImporting a native language into CrossGL
+help wantedMaintainers would welcome a contribution
+on Nov 14, 2026
+zuhairkhalid229 commented on Nov 15, 2026
+zuhairkhalid229
+on Nov 15, 2026
+Contributor
+More actions
+I'd like to work on this. Plan: in the CUDA and HIP importers, lower __shfl_up_sync/__shfl_down_sync and the cooperative-group tile.shfl_up/shfl_down/shfl_xor to the source-lane form you gave, WaveReadLaneAt(v, (cond ? (WaveGetLaneIndex() + (d)) : WaveGetLaneIndex())), so the shuffle runs in every lane and only the lane index is selected. I'll build on what #4537 left in the HIP _sync branches, and add regression tests in tests/test_backend/test_CUDA and test_HIP that check no WaveReadLaneAt sits inside a ?: arm, for both directions and the tile methods.
+NripeshN
+closed this as completedin #4606on Nov 21, 2026
+NripeshN
+added a commit that references this issue on Nov 21, 2026
+Run HIP relative shuffle imports in every lane (CrossGL#4606)
+...
+e4ca07e
+Sign up for free to join this conversation on GitHub. Already have an account? Sign in to comment
+Metadata
+Metadata
+Assignees
+No one assigned
+Labels
+area:frontendParsers, importers and the CrossGL IRbackend:cudaCUDAbackend:hipHIPbugWrong output, a crash or a regressiondirection:inputImporting a native language into CrossGLhelp wantedMaintainers would welcome a contribution
+Type
+No type
+Projects
+No projects
+Milestone
+No milestone
+Relationships
+None yet
+Development
+No branches or pull requests
+Issue actions
+Open in GitHub Copilot app
+You can’t perform that action at this time.

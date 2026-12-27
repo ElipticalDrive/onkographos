@@ -1,0 +1,334 @@
+--- v007.md
++++ v008.md
+@@ -1,169 +1,209 @@
+ # Tiled Parallel Compositing
+ 
++Also called: Image-space tiling, Tile-based rendering
+ 
+ ## Overview
+-Tiled parallel compositing partitions the output framebuffer into disjoint spatial tiles, enabling independent, parallel processing of each tile with zero synchronization, no atomics, and no locks [S1, unofficial]. It solves concurrency conflicts in parallel volume rendering or splatting by ensuring each thread writes exclusively to its assigned pixel region [S1, unofficial]. It sets itself apart from [Atomic Fragment List Insertion](2465-atomic-fragment-list-insertion.md) by avoiding atomic contention, and from [Parallel Direct Compositing](3201-parallel-direct-compositing.md) by relying on spatial partitioning rather than data partitioning for parallelism [G].
++Tiled Parallel Compositing is a memory layout and processing strategy that divides an image into smaller, disjoint subrects (tiles) to improve cache hit rates during traversal and to enable lock-free parallel processing [S1, unofficial][S2, unofficial]. It solves the problem of cache thrashing in linear memory layouts and the synchronization overhead of global atomics in parallel rendering [S1, unofficial][S2, unofficial]. It is distinguished from [Parallel Direct Compositing](3201-parallel-direct-compositing.md) by its explicit spatial decomposition into fixed-size blocks that guarantee no write conflicts between threads, whereas direct compositing often relies on atomic operations or more complex synchronization primitives [G].
+ 
+ ## How it works
+ **Inputs:**
+-- `w_i`, `h_i`: Framebuffer width and height in pixels [S1, unofficial].
+-- `TILE_W`, `TILE_H`: Tile dimensions in pixels [S1, unofficial].
+-- `bins.offsets`: An array of size `num_tiles + 1` defining the start and end indices of splats assigned to each tile [S1, unofficial].
+-- `projected`: An array of projected splat data (position, covariance, color) indexed by splat ID [S1, unofficial].
+-- `fb`: A framebuffer buffer storing color and alpha values (e.g., `Vec3` color and `f32` alpha) [S1, unofficial].
++- Image width $W$ and height $H$ in pixels.
++- Tile width $tileW$ and tile height $tileH$ in pixels.
++- Pointer to the image data buffer (linear memory).
++- List of primitives (e.g., splats) with projected bounding boxes and attributes.
++- Bin offsets mapping tile indices to primitive ranges.
++
++**Outputs:**
++- Modified image buffer with composited results.
+ 
+ **Data Structures:**
+-- `ScratchBuffers`: Reusable memory for intermediate calculations.
+-  - `sort_aux: Vec<Projected>`: Auxiliary storage for sorting or temporary projection data [S1, unofficial].
+-  - `tiles: TileBins`: Structure containing the `offsets` array mapping tiles to splat ranges [S1, unofficial].
+-- `FbPtr`: A `Send + Sync` wrapper around `*mut (Vec3, f32)` that enables safe concurrent mutable access to the framebuffer across threads, relying on the geometric guarantee that tile $(t_x, t_y)$ only writes to pixels $[t_x \cdot TILE\_W .. (t_x+1) \cdot TILE\_W, t_y \cdot TILE\_H .. (t_y+1) \cdot TILE\_H]$ [S1, unofficial].
++- **Image Buffer:** A linear array of pixel values. The layout is tiled, not linear row-major.
++- **Tile Bins:** A structure containing offset arrays (e.g., `bins.offsets`) where `bins.offsets[tile_idx]` and `bins.offsets[tile_idx + 1]` define the range of primitive indices belonging to tile `tile_idx`.
++- **Scratch Buffers:** Temporary storage for intermediate data, such as sorted projected primitives (`sort_aux`) or tile-specific metadata (`tiles`) [S2, unofficial].
+ 
+ **Parameters:**
+-- `TILE_W`, `TILE_H`: Tile grid dimensions in pixels [S1, unofficial].
+-- `AlphaThreshold`: Minimum alpha value required to contribute to the framebuffer, used to skip transparent pixels during compositing [G].
++- $tileW$: Width of a tile in pixels. Must be a power of 2. Typical value: 4 [S1, unofficial].
++- $tileH$: Height of a tile in pixels. Must be a power of 2. Typical value: 4 [S1, unofficial].
++- Note: Images must be padded so that $W$ and $H$ are multiples of $tileW$ and $tileH$ respectively [S1, unofficial].
+ 
+ **Steps:**
+-1. **Parallel Iteration:** Iterate over all tile indices $t$ in parallel using a thread pool or parallel iterator [S1, unofficial].
+-2. **Tile Bounds Calculation:** For each tile index $t$, determine grid coordinates $(t_x, t_y)$ and pixel bounds:
+-   $$
+-   \begin{aligned}
+-   px0 &= t_x \cdot TILE\_W \\
+-   py0 &= t_y \cdot TILE\_H \\
+-   px1 &= \min(px0 + TILE\_W - 1, w_i - 1) \\
+-   py1 &= \min(py0 + TILE\_H - 1, h_i - 1)
+-   \end{aligned}
+-   $$
+-   [S1, unofficial].
+-3. **Validity Check:** If $px0 > px1$ or $py0 > py1$, the tile is invalid or outside bounds; return immediately [S1, unofficial].
+-4. **Splat Range Retrieval:** Retrieve the splat index range for this tile:
+-   $$
+-   \begin{aligned}
+-   start &= bins.offsets[t] \\
+-   end &= bins.offsets[t + 1]
+-   \end{aligned}
+-   $$
+-   [S1, unofficial].
+-5. **Empty Check:** If $start == end$, the tile has no splats; return immediately [S1, unofficial].
+-6. **Splat Processing:** For each splat ID $sid$ in the range $[start, end)$:
+-   a. Retrieve the projected splat $p$ using `projected.get_unchecked(sid)` [S1, unofficial].
+-   b. Calculate the intersection of the splat's bounding box $[bx0, by0, bx1, by1]$ with the tile's pixel bounds $[px0, py0, px1, py1]$:
+-      $$
+-      \begin{aligned}
+-      ix0 &= \max(bx0, px0) \\
+-      iy0 &= \max(by0, py0) \\
+-      ix1 &= \min(bx1, px1) \\
+-      iy1 &= \min(by1, py1)
+-      \end{aligned}
+-      $$
+-      [S1, unofficial].
+-   c. If $ix0 > ix1$ or $iy0 > iy1$, the splat does not intersect the tile; continue to the next splat [S1, unofficial].
+-   d. Call `composite_splat_region(p, fb, w_i, ix0, iy0, ix1, iy1)` to render the splat into the intersecting pixels [S1, unofficial].
++
++1. **Calculate Tile Grid Dimensions:**
++   Compute the number of tiles along the width:
++   $$ widthInTiles = \lceil \frac{W}{tileW} \rceil = \frac{W + tileW - 1}{tileW} $$
++   (Integer division with ceiling) [S1, unofficial].
++
++2. **Parallel Tile Iteration:**
++   Iterate over all tile indices $t$ from $0$ to $(widthInTiles \times \lceil H/tileH \rceil) - 1$ in parallel using a thread pool or parallel iterator [S2, unofficial].
++
++3. **Tile Coordinate and Bounds Calculation:**
++   For each tile index $t$:
++   - Calculate tile coordinates $(tileX, tileY)$:
++     $$ tileX = t \pmod{widthInTiles} $$
++     $$ tileY = \lfloor t / widthInTiles \rfloor $$
++   - Calculate pixel bounds for the tile within the image:
++     $$ px0 = tileX \times tileW $$
++     $$ py0 = tileY \times tileH $$
++     $$ px1 = \min(px0 + tileW - 1, W - 1) $$
++     $$ py1 = \min(py0 + tileH - 1, H - 1) $$
++   - If $px0 > px1$ or $py0 > py1$, the tile is invalid; return immediately [S2, unofficial].
++
++4. **Primitive Range Retrieval:**
++   - Retrieve the start and end indices for primitives assigned to this tile from the bin offsets:
++     $$ start = bins.offsets[t] $$
++     $$ end = bins.offsets[t + 1] $$
++   - If $start == end$, the tile has no primitives; return immediately [S2, unofficial].
++
++5. **Primitive Processing:**
++   For each primitive index $sid$ from $start$ to $end - 1$:
++   - Get the projected primitive $p$ (e.g., splat) from the projected list [S2, unofficial].
++   - Get the primitive's bounding box $[bx0, by0, bx1, by1]$ [S2, unofficial].
++   - Calculate the intersection of the primitive's bounding box with the tile's pixel bounds $[px0, py0, px1, py1]$:
++     $$ x0 = \max(bx0, px0) $$
++     $$ y0 = \max(by0, py0) $$
++     $$ x1 = \min(bx1, px1) $$
++     $$ y1 = \min(by1, py1) $$
++   - If $x0 > x1$ or $y0 > y1$, the primitive does not intersect the tile; continue to the next primitive [S2, unofficial].
++   - Call the compositing function for the region defined by $[x0, y0, x1, y1]$ using the primitive $p$ [S2, unofficial].
++
++6. **Pixel Addressing (Internal to Compositing Function):**
++   When writing to a specific pixel $(x, y)$ within the tile:
++   - Calculate intra-tile coordinates:
++     $$ inTileX = x \pmod{tileW} $$
++     $$ inTileY = y \pmod{tileH} $$
++   - Compute the linear index in the tiled memory layout:
++     $$ index = (tileY \times widthInTiles + tileX) \times (tileW \times tileH) + inTileY \times tileW + inTileX $$
++   - Access the pixel at `image[index]` [S1, unofficial].
+ 
+ **Pseudocode:**
++
+ ```python
+-def tiled_parallel_compositing(w_i, h_i, TILE_W, TILE_H, bins, projected, fb):
+-    num_tiles_x = (w_i + TILE_W - 1) // TILE_W
+-    num_tiles_y = (h_i + TILE_H - 1) // TILE_H
+-    num_tiles = num_tiles_x * num_tiles_y
+-    
+-    # Parallel loop over tile indices
+-    for t in range(num_tiles):
+-        # 1. Calculate tile coordinates and pixel bounds
+-        t_x = t % num_tiles_x
+-        t_y = t // num_tiles_x
+-        
+-        px0 = t_x * TILE_W
+-        py0 = t_y * TILE_H
+-        px1 = min(px0 + TILE_W - 1, w_i - 1)
+-        py1 = min(py0 + TILE_H - 1, h_i - 1)
+-        
+-        # 2. Check validity
++def tiled_parallel_compositing(image, width, height, tile_w, tile_h, bins, projected_primitives):
++    """
++    image: mutable buffer of pixel values, tiled layout.
++    width, height: dimensions of the image.
++    tile_w, tile_h: dimensions of tiles (powers of 2).
++    bins: object with offsets array. bins.offsets[t] is start, bins.offsets[t+1] is end.
++    projected_primitives: list of projected primitive data.
++    """
++    # 1. Calculate tile grid dimensions
++    width_in_tiles = (width + tile_w - 1) // tile_w
++    height_in_tiles = (height + tile_h - 1) // tile_h
++    total_tiles = width_in_tiles * height_in_tiles
++
++    # 2. Parallel iteration over tiles
++    # In a real implementation, this loop is parallelized (e.g., using rayon, OpenMP, CUDA threads)
++    for tile_idx in range(total_tiles):
++        # 3. Tile coordinates
++        tile_x = tile_idx % width_in_tiles
++        tile_y = tile_idx // width_in_tiles
++
++        # Pixel bounds for this tile
++        px0 = tile_x * tile_w
++        py0 = tile_y * tile_h
++        px1 = min(px0 + tile_w - 1, width - 1)
++        py1 = min(py0 + tile_h - 1, height - 1)
++
++        # Check validity
+         if px0 > px1 or py0 > py1:
+             continue
++
++        # 4. Retrieve primitive range
++        start_idx = bins.offsets[tile_idx]
++        end_idx = bins.offsets[tile_idx + 1]
++
++        if start_idx == end_idx:
++            continue
++
++        # 5. Process primitives
++        for sid in range(start_idx, end_idx):
++            p = projected_primitives[sid]
++            bx0, by0, bx1, by1 = p.bounding_box
++
++            # Intersection with tile bounds
++            x0 = max(bx0, px0)
++            y0 = max(by0, py0)
++            x1 = min(bx1, px1)
++            y1 = min(by1, py1)
++
++            if x0 > x1 or y0 > y1:
++                continue
++
++            # Composite splat into the tile region
++            composite_splat_region(image, p, width, tile_w, tile_h, width_in_tiles, x0, y0, x1, y1)
++
++def composite_splat_region(image, splat, width, tile_w, tile_h, width_in_tiles, x0, y0, x1, y1):
++    """
++    Composites a single splat into the specified pixel range [x0, x1] x [y0, y1].
++    Assumes the caller has already verified the range is within the tile bounds.
++    """
++    # Determine tile coordinates for the region (all pixels in this call belong to the same tile)
++    tile_x = x0 // tile_w
++    tile_y = y0 // tile_h
++    
++    # Precompute tile base index
++    tile_base_idx = (tile_y * width_in_tiles + tile_x) * (tile_w * tile_h)
++
++    for y in range(y0, y1 + 1):
++        in_tile_y = y % tile_h
++        row_offset = tile_base_idx + in_tile_y * tile_w
++        
++        for x in range(x0, x1 + 1):
++            in_tile_x = x % tile_w
++            pixel_idx = row_offset + in_tile_x
+             
+-        # 3. Get splat range
+-        start = bins.offsets[t]
+-        end = bins.offsets[t + 1]
+-        
+-        # 4. Check if empty
+-        if start == end:
+-            continue
+-            
+-        # 5. Process splats in this tile
+-        for sid in range(start, end):
+-            # Get projected splat data
+-            p = projected[sid]
+-            
+-            # Calculate intersection with tile bounds
+-            ix0 = max(p.bx0, px0)
+-            iy0 = max(p.by0, py0)
+-            ix1 = min(p.bx1, px1)
+-            iy1 = min(p.by1, py1)
+-            
+-            # Check intersection validity
+-            if ix0 > ix1 or iy0 > iy1:
+-                continue
+-                
+-            # Composite splat into framebuffer
+-            composite_splat_region(p, fb, w_i, ix0, iy0, ix1, iy1)
+-
+-def composite_splat_region(p, fb, width, ix0, iy0, ix1, iy1):
+-    # Standard front-to-back alpha compositing for the intersecting region [G]
+-    for y in range(iy0, iy1 + 1):
+-        for x in range(ix0, ix1 + 1):
+-            idx = y * width + x
+-            # Blend splat color/alpha into framebuffer at (x, y)
+-            fb[idx].color = p.color * p.alpha + fb[idx].color * (1.0 - p.alpha)
+-            fb[idx].alpha = p.alpha + fb[idx].alpha * (1.0 - p.alpha)
++            # Perform alpha compositing at image[pixel_idx] using splat data
++            # [G] Standard front-to-back or weighted average compositing logic goes here
++            # e.g., image[pixel_idx] = blend(image[pixel_idx], splat.color, splat.alpha)
++            pass
+ ```
+ 
+ **Edge Cases and Pitfalls:**
+-- **Borrow Checker/Concurrency:** In languages like Rust, multiple threads cannot hold `&mut` references to the same buffer. This is handled by wrapping the raw framebuffer pointer in a `Send + Sync` newtype (`FbPtr`) and using unsafe blocks, relying on the disjoint tile geometry to guarantee no data races [S1, unofficial].
+-- **Tile Bounds:** Tiles at the image boundary must clamp pixel bounds to prevent out-of-bounds memory access [S1, unofficial].
+-- **Empty Tiles:** Tiles with no overlapping geometry must be skipped early to avoid unnecessary overhead [S1, unofficial].
++- **Padding:** Images must be padded so that widths and heights are multiples of tile dimensions (e.g., 4 for 4x4 tiles) [S1, unofficial].
++- **Concurrency Safety:** In languages with strict borrowing rules (e.g., Rust), multiple threads cannot hold mutable references to the same buffer. This is handled by wrapping the raw pointer in a `Send + Sync` newtype (e.g., `FbPtr(*mut (Vec3, f32))`) and relying on the geometric guarantee that tile $(tx, ty)$ only writes to pixels $[tx \times 16 .. (tx+1) \times 16, ty \times 16 .. (ty+1) \times 16]$ [S2, unofficial].
++- **Precision:** Division and modulo operations for tile addressing are computationally more expensive than linear indexing but are optimized in hardware [S1, unofficial].
+ 
+ ## Subtopics
+ 
+ ### [Tile-Based Alpha Compositing](1215-tile-based-alpha-compositing.md)
+-Tile-Based Alpha Compositing blends multiple semi-transparent primitives into a final image by processing them in depth order from nearest to farthest within disjoint tiles. It is distinguished from back-to-front compositing by its tile-based parallelization, which allows independent processing of each tile without synchronization [G]. Choose this when rendering overlapping splats or Gaussians that require strict depth ordering per tile.
++Processes semi-transparent primitives in depth order within disjoint tiles, allowing independent processing without synchronization.
+ 
+ ### [Dynamic Load Balancing via Tile Queue](1763-dynamic-load-balancing-via-tile-queue.md)
+-Dynamic Load Balancing via Tile Queue splits screen space into tiles and assigns them to processors via a shared queue to ensure high processor utilization over a wide range of views. It addresses the unpredictability of isosurface extraction complexity per pixel, which static partitioning cannot handle efficiently. It sets itself apart from static partitioning by dynamically adjusting task granularity to balance load and reduce contention. Choose this when rendering scenes with highly variable geometric density.
++Dynamically distributes tiles to idle processors to handle varying isosurface complexity, unlike static partitioning.
+ 
+ ### [Adaptive Tile Sizing](1805-adaptive-tile-sizing.md)
+-A strategy to select between two tile dimensions (16x16 and 16x32) based on the number of pixels to render to optimize performance [G]. It sets itself apart from fixed-size tiling by adapting to resolution, reducing duplicated Gaussians at high resolutions while avoiding excessive sequential load per tile at low resolutions [G]. Choose this when rendering at variable resolutions.
++Selects tile dimensions based on pixel count to balance memory access and computational load, treating size as a tunable parameter.
+ 
+ ### [Tile Boundary Computation Setup](2678-tile-boundary-computation-setup.md)
+-This method initializes the data structures required for tiled parallel compositing by computing the spatial extent (boundaries) of each tile within the framebuffer [G]. It solves the problem of determining which input primitives or data elements contribute to which output tiles, enabling subsequent parallel processing stages to operate on disjoint subsets of the image without synchronization [G]. It differs from sibling methods like [Coarse Raster](2807-coarse-raster.md) by focusing on the setup of the boundary metadata itself rather than the rasterization of geometry, and from [Dynamic Load Balancing via Tile Queue](1763-dynamic-load-balancing-via-tile-queue.md) by being a static setup phase rather than a runtime scheduling mechanism [G]. Choose this during the initialization phase before parallel execution begins.
++Initializes data structures and computes spatial extents for each tile using compute shaders.
+ 
+ ### [Parallel Image Assembly](3271-parallel-image-assembly.md)
+-Parallel Image Assembly is the final step in spatial decomposition volume rendering where sub-images rendered by independent threads or processes are combined into a single final image. It solves the problem of merging disjoint spatial data portions into a coherent visual output by placing sub-images at their correct spatial coordinates and blending them along the z-axis using front-to-back alpha compositing. Unlike temporal sequencing, which has minimal overhead, spatial compositing incurs significant overhead due to the data collection and blending requirements. Choose this when combining results from spatially partitioned rendering passes.
++Combines sub-images rendered by independent threads into a final image using spatial compositing.
+ 
+ ### [Multi-Threaded Tile-Based Rendering](3784-multi-threaded-tile-based-rendering.md)
+-Multi-Threaded Tile-Based Rendering is a parallelization strategy that divides the screen height into tiles and processes each tile in a separate thread to parallelize the rasterization workload. It differs from [Tile-Based Alpha Compositing](1215-tile-based-alpha-compositing.md) by focusing on the rasterization phase itself rather than just compositing pre-rasterized fragments, and from [Screen Parallel Rendering](5725-screen-parallel-rendering.md) by dividing the screen into tiles processed by threads on a single machine rather than subscreens distributed across multiple processors [G]. Choose this when offloading rasterization to CPU threads.
++Divides screen height into tiles processed by separate threads on multi-core CPUs.
+ 
+ ### [Tile-Based Wave Synchronization](5069-tile-based-wave-synchronization.md)
+-Manages tile assignment and synchronization across worker threads using wave indices and tokens [G]. It sets itself apart from lock-free tiling by providing explicit synchronization points for tasks requiring global consistency or progress tracking [G]. Choose this when implementing a path tracer or ray caster that requires wave-based synchronization.
++Manages tile assignment using wave indices and tokens to enforce synchronization barriers.
++
++### [Tile-Grouping Architecture](7327-tile-grouping-architecture.md)
++Merges adjacent tiles to reduce sorting overhead in 3D Gaussian Splatting rasterization.
+ 
+ ### [Parallel Binary-Swap Compositing](10844-parallel-binary-swap-compositing.md)
+-Parallel Binary-Swap Compositing is a method for combining independently rendered image tiles from multiple processors in a massively parallel environment. It solves the synchronization and communication bottlenecks of naive parallel compositing by reducing the data volume at each step, ensuring all processors remain busy with useful work. Unlike approaches where communication dominates or processors idle, this method maintains full processor utilization by pairing processors in a binary-swap fashion. Choose this in distributed or multi-GPU environments where inter-processor communication is a bottleneck.
+-
+-### Tile-Grouping Architecture
+-A tile-grouping architecture that merges adjacent tiles into larger work units, reducing redundant sorting and improving data reuse within GPU streaming multiprocessors [S2, unofficial]. It sets itself apart from single-tile processing by increasing the working set size per multiprocessor to hide memory latency and improve cache hit rates [S2, unofficial]. Choose this when targeting modern GPU architectures with large shared memory and high memory bandwidth.
++Iteratively pairs processors to exchange and composite subimages without global synchronization.
+ 
+ ## Operating characteristics
+-- **Time Complexity:** Not given in the sources.
+-- **Memory Complexity:** Not given in the sources.
+-- **Measured Performance:** Not given in the sources.
+-- **Scaling:** Scales with the number of tiles and available threads, provided the workload is balanced [G].
+-- **Strengths:** Zero synchronization overhead, no atomics, no locks, effective on CPU [S1, unofficial]. Simple to implement with standard parallel loops [S1, unofficial].
+-- **Limitations:** Load imbalance occurs if geometry clusters in specific tiles [G].
+-- **When to use:** When rendering large numbers of independent primitives (e.g., Gaussians, splats) with minimal inter-tile dependencies [G].
+-- **When not to use:** When global synchronization is required between tiles [G].
++- **Time Complexity:** $O(N)$ where $N$ is the number of pixels, plus overhead for binning and tile management. The parallel execution reduces wall-clock time by a factor proportional to the number of tiles/threads, assuming balanced load.
++- **Memory Complexity:** $O(W \times H)$ for the image buffer, plus $O(T)$ for tile metadata and $O(P)$ for primitive bins, where $T$ is the number of tiles and $P$ is the number of primitives.
++- **Performance:** Improves cache hit rates for traversals in both directions by ensuring that spatially adjacent pixels are stored in contiguous cache lines (e.g., 4x4 tiles fit 64-byte cache lines for 32bpp textures) [S1, unofficial]. Enables lock-free parallel processing on CPUs and GPUs by eliminating write conflicts between tiles [S2, unofficial].
++- **Strengths:** Zero synchronization overhead between tiles, no atomics required, high cache efficiency, scalable to large images.
++- **Limitations:** Requires padding for non-multiple dimensions, potential load imbalance if primitives are unevenly distributed across tiles, overhead of calculating tile indices.
++- **When to use:** High-performance volume rendering or splatting where cache efficiency and parallel scalability are critical, and primitives can be efficiently binned into tiles.
++- **When not to use:** Scenes with extremely uneven primitive distribution that cannot be rebinned efficiently, or when memory overhead for padding and metadata is prohibitive.
+ 
+ ## Background
+-Tiled parallel compositing is a standard spatial decomposition technique for parallel rendering [G]. It leverages spatial decomposition to enable lock-free parallelism [S1, unofficial]. The approach has been adapted for various hardware architectures, including CPU multi-threading (e.g., using `rayon` in Rust) and GPU compute shaders [S1, S2, unofficial].
++Tiling was introduced as a memory layout technique to optimize hardware cache usage, with specific details depending on the memory subsystem internals [S1, unofficial]. The concept of dividing images into tiles for parallel processing has been widely adopted in GPU rendering pipelines and CPU-based parallel rendering systems to avoid synchronization bottlenecks [S2, unofficial]. The specific application to Gaussian Splatting and terminal-based rendering has been documented in recent unofficial sources [S1, unofficial][S2, unofficial].
+ 
+ ## Sources
+-[S1] Tsplat – Run Gaussian splatting in your terminal, https://github.com/darshanmakwana412/tsplat, fetched 2026-10-26 (unofficial)
+-[S2] 3D Gaussian Splatting Rasterization: A Survey, https://doi.org/10.20944/preprints202607.0776.v2, fetched 2026-10-26 (unofficial)+[S1] Texture tiling and swizzling | The ryg blog, https://fgiesen.wordpress.com/2011/01/17/texture-tiling-and-swizzling/, fetched 2026-10-26 (unofficial)
++[S2] Tsplat – Run Gaussian splatting in your terminal, https://github.com/darshanmakwana412/tsplat, fetched 2026-10-26 (unofficial)

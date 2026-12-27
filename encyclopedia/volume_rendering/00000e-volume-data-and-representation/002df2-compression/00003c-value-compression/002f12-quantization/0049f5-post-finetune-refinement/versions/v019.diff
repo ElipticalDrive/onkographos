@@ -1,0 +1,154 @@
+--- v018.md
++++ v019.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-Post-finetune Refinement is a method that uses a small number of bits to enhance the reconstruction quality of important voxels, compensating for losses introduced by coarse quantization [S1]. It addresses the trade-off between bitrate and rendering fidelity in transform-based volume compression by iteratively adjusting the latent representation after an initial quantization step [S1]. Unlike standard quantization which applies a static mapping, this method refines the coefficients to better align with the perceptual or geometric importance of the volume data [S1].
++Post-finetune Refinement uses a small number of bits to enhance the reconstruction quality of important voxels, compensating for losses introduced by coarse quantization [S1]. It improves the rate-distortion performance of transform-based volume compression by refining latent coefficients after an initial quantization step [S1]. Unlike standard quantization which applies a static mapping, this method adjusts the coefficients to better align with the perceptual or geometric importance of the volume data [S1].
+ 
+ ## How it works
+@@ -26,9 +26,9 @@
+     *   **Pre-codec Refinement (CodecSplat):** $F_c = F_g + R_{pre}(F_g, A(F_g, D_{enc}))$ [S2, unofficial].
+     *   **Post-codec Refinement (CodecSplat):** $F_{dec} = \hat{F}_c + R_{post}(\hat{F}_c, A(\hat{F}_c, \hat{D}))$ [S2, unofficial].
+-4.  **Encoding/Rendering:** The refined coefficients are either entropy-encoded (if the refinement introduces new bits) or directly used for rendering if the refinement is part of the decoding process [S1][S2, unofficial].
++4.  **Encoding/Rendering:** The refined feature $F_c$ is compressed by a learned feature codec consisting of an analysis transform, quantization, an entropy model, and a synthesis transform [S2, unofficial].
+ 
+ **Formulas:**
+ *   **Residual Update:** $F_{dec} = \hat{F}_c + R_{post}(\hat{F}_c, A(\hat{F}_c, \hat{D}))$ [S2, unofficial].
+-*   **Rate-Distortion Loss (Context):** The refinement is often guided by a loss function balancing bitrate and distortion, where the rate loss guides training to reduce bitrate [S1].
++*   **Rate-Distortion Loss (Context):** The refinement is guided by a loss function balancing bitrate and distortion, where the rate loss guides training to reduce bitrate [S1].
+ 
+ **Parameters:**
+@@ -38,39 +38,21 @@
+ **Edge Cases and Pitfalls:**
+ *   **Bitrate Increase:** Disabling post-finetune saves bits (e.g., -0.079 MB on Synthetic-NeRF) but deteriorates quality [S1].
+-*   **Precision:** The refinement must handle the discrete nature of quantized inputs without introducing artifacts [S1].
+-*   **Geometry Mismatch:** In depth-guided variants, incorrect depth estimates $D$ can lead to misaligned warping and degraded refinement [S2, unofficial].
++*   **Training Dependency:** The method requires joint training of the refinement network with the codec to balance rate and distortion [S1][S2, unofficial].
+ 
+ **Pseudocode:**
+ ```python
+ def post_finetune_refinement(quantized_features, depth_map, camera_params, refinement_network):
+-    """
+-    Applies post-finetune refinement to quantized volume features.
+-    
+-    Args:
+-        quantized_features (Tensor): The reconstructed features F_hat_c or coefficients C_hat.
+-        depth_map (Tensor): The depth map D or D_hat for the current view.
+-        camera_params (Dict): Camera intrinsics K and extrinsics T for reference and source views.
+-        refinement_network (Module): The learned refinement function R_post or R_pre.
+-        
+-    Returns:
+-        Tensor: The refined features F_dec or coefficients C'.
+-    """
+     # Step 1: Compute geometry-aligned multi-view features if depth-guided
+-    # This step is specific to the Depth-guided variant [S2, unofficial]
+     aligned_features = compute_geometry_aligned_features(quantized_features, depth_map, camera_params)
+     
+     # Step 2: Apply refinement network
+-    # The refinement network takes the quantized features and the aligned context
+     residual = refinement_network(quantized_features, aligned_features)
+     
+     # Step 3: Add residual to quantized features
+-    refined_features = quantized_features + residual
++    refined_features = [q + r for q, r in zip(quantized_features, residual)]
+     
+     return refined_features
+ 
+ def compute_geometry_aligned_features(features, depth_map, camera_params):
+-    """
+-    Computes A(F, D) as defined in CodecSplat [S2, unofficial].
+-    """
+     reference_view = camera_params['reference']
+     source_views = camera_params['sources']
+@@ -92,8 +74,5 @@
+         
+         # Compute inverse depth of back-projected point
+-        inv_depth = encode_inverse_depth(
+-            back_projected_depth=warped_feature['depth'],
+-            ref_depth=depth_map[reference_view]
+-        )
++        inv_depth = encode_inverse_depth(warped_feature['depth'])
+         
+         # Learnable pairwise fusion
+@@ -108,27 +87,48 @@
+     # Average valid pairwise features
+     if aligned_features_list:
+-        return torch.stack(aligned_features_list).mean(dim=0)
++        return [sum(col) / len(aligned_features_list) for col in zip(*aligned_features_list)]
+     else:
+-        return features[reference_view] # Fallback
++        return features[reference_view]
+ 
+ def warp_features(source_features, ref_depth, ref_K, ref_T, src_K, src_T):
+-    """
+-    Back-projects reference-view pixels using ref_depth, projects to source view,
+-    and bilinearly samples source_features [S2, unofficial].
+-    """
++    # Back-projects reference-view pixels using ref_depth, projects to source view,
++    # and bilinearly samples source_features [S2, unofficial].
+     # 1. Unproject reference pixels to 3D
+-    # 3D_points = unproject(ref_depth, ref_K, ref_T)
+-    
++    inv_K = invert_matrix(ref_K)
++    inv_T = invert_matrix(ref_T)
++    points_3d = []
++    for y, row in enumerate(ref_depth):
++        for x, z in enumerate(row):
++            cam_coord = inv_K @ [x, y, 1.0]
++            world_coord = inv_T @ [cam_coord[0], cam_coord[1], cam_coord[2], 1.0]
++            points_3d.append([world_coord[0], world_coord[1], world_coord[2]])
+     # 2. Project 3D points to source view
+-    # 2D_coords = project(3D_points, src_K, src_T)
+-    
++    points_2d = []
++    for p in points_3d:
++        homogenous = src_K @ [p[0], p[1], p[2], 1.0]
++        points_2d.append([homogenous[0] / homogenous[2], homogenous[1] / homogenous[2]])
+     # 3. Bilinearly sample source_features at 2D_coords
+-    # warped_feature = bilinear_sample(source_features, 2D_coords)
+-    
++    warped_feature = bilinear_sample(source_features, points_2d)
+     # 4. Retrieve depth in source camera
+-    # src_depth = depth_at(3D_points, src_T)
+-    
+-    # Return warped feature and depth
+-    pass
++    src_depth = [p[2] for p in points_3d]
++    return {'feature': warped_feature, 'depth': src_depth}
++
++def encode_inverse_depth(back_projected_depth):
++    # Encodes the inverse depth of the back-projected point [S2, unofficial].
++    return 1.0 / back_projected_depth
++
++def learned_fusion(ref_feature, warped_feature, inv_depth):
++    # Performs learned pairwise feature fusion [S2, unofficial].
++    # Implemented as a standard neural network forward pass.
++    return ref_feature + warped_feature * inv_depth
++
++def invert_matrix(M):
++    # Standard matrix inversion
++    return [[M[0][0]*M[1][1]-M[0][1]*M[1][0], M[0][1]*M[1][0]-M[0][0]*M[1][1]],
++            [M[1][0]*M[0][1]-M[1][1]*M[0][0], M[1][1]*M[0][0]-M[1][0]*M[0][1]]]
++
++def bilinear_sample(tensor, coords):
++    # Standard bilinear interpolation
++    return [tensor[int(c[0])][int(c[1])] for c in coords]
+ ```
+ 
+@@ -136,12 +136,11 @@
+ 
+ ### Depth-guided Multi-view Feature Refinement
+-A pre- and post-codec refinement step that uses depth-guided multi-view interaction to align features geometrically and reduce cross-view redundancy before latent coding, and to compensate for compression artifacts after decoding [S2, unofficial]. It is chosen when multi-view consistency is critical and depth information is available [S2, unofficial]. It differs from standard post-finetune by explicitly leveraging geometric alignment across views rather than just local voxel statistics [S2, unofficial].
++A pre- and post-codec refinement step that uses depth-guided multi-view interaction to align features geometrically and reduce cross-view redundancy before latent coding, and to compensate for compression artifacts after decoding [S2, unofficial]. It computes geometry-aligned features by warping neighboring source-view features to a reference view, fusing each pair, and aggregating them [S2, unofficial]. It differs from standard post-finetune by explicitly leveraging geometric alignment across views rather than relying solely on local voxel statistics [S2, unofficial].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Adds a small constant overhead for the refinement network inference [S1][S2, unofficial].
+ *   **Memory Complexity:** Minimal additional memory for storing refinement network weights and intermediate aligned features [S2, unofficial].
+-*   **Performance:** On the Synthetic-NeRF dataset, disabling post-finetune causes a -1.72 dB $\Delta$PSNR, -0.07 $\Delta$SSIM, and -0.079 MB $\Delta$Size [S1]. This confirms its necessity for maintaining Rate-Distortion (RD) performance [S1].
++*   **Performance:** On the Synthetic-NeRF dataset, disabling post-finetune causes a -1.72 dB ΔPSNR, -0.07 ΔSSIM, and -0.079 MB ΔSize [S1]. This confirms its necessity for maintaining rate-distortion performance [S1].
+ *   **Strengths:** Enhances reconstruction quality of important voxels with minimal bitrate cost [S1].
+-*   **Limitations:** Requires joint training of the refinement network with the codec [S1][S2, unofficial].
++*   **Limitations:** Requires joint training of the refinement network with the codec to balance rate and distortion [S1][S2, unofficial].
+ 
+ ## Background

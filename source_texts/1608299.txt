@@ -1,0 +1,246 @@
+Unnamed Python parallel arrays project. Contribute to UIUC-PPL/charmnumeric development by creating an account on GitHub.
+
+Distributed sort, scan and quantile by AdvaitTahilyani · Pull Request #19 · UIUC-PPL/charmnumeric · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+AdvaitTahilyani
+commented
+Nov 4, 2026
+Copy link
+Copy Markdown
+Stacked on #18.
+1-D sort/argsort is a sample sort: on-device stable bucketing, bucket exchange, CUB radix sort per bucket. Local CUB segmented sorts for axis sorts.
+Scan: per-chare totals, then one on-device pass with the carry.
+Quantile uses a new SELECT op (radix-select histogram rounds) instead of a full sort.
+sort 5e8: 1.2 s → 36 ms; quantiles 5e8: 1.2 s → 12 ms; scan 1e9: 112 → 24 ms (1 A100).
+Tests: test_sort_scale.py (all dtypes, NaN/±0, uneven tiles, many chares).
+Tested (full stack): CPU +p1/+p2 15/15 originals, 25/25 ports, 30/30 ops; A100 1 GPU 15/15, 25/25, 30/30 and 4 GPUs (one process per GPU) 15/15, 25/25.
+🤖 Generated with Claude Code
+AdvaitTahilyani
+and others
+added 9 commits
+November 2, 2026 14:18
+SCAN: totals first, then one scan pass per tile with the carry
+…
+4c2beba
+```
+Each chare reduces its lines and sends the totals to the later chares along
+the axis, then scans its tile once with the folded carry (CUB single-pass
+scan/reduce per long line on NVIDIA, a thread per line for short lines)
+instead of scanning and then adding the carry in a second pass. Narrow
+integer and bool inputs are cast inside the kernel (no int64 temporary), and
+cumsum(out=) with integer out and input computes in out's dtype (equal modulo
+2**bits, as NumPy's result).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Distributed 1-D sort/argsort, local axis sorts, SELECT for quantile
+…
+76ef227
+```
+1-D SORT/ARGSORT of real types (executor_sort.cpp) is a sample sort over the
+chares: pooled random samples give splitters on (radix key, array index), each
+chare splits its tile stably into per-chare buckets (count + scan + scatter
+kernels), the buckets move by pointer on the same PE or as device messages,
+each chare radix-sorts its bucket (CUB) and moves the sorted runs to the
+result tiles. Keys order like NumPy (NaNs last, -0.0 == 0.0 for argsort), so
+the result is stable and valid for every NumPy kind; kind is validated.
+Sorts of N-D tiles that hold whole lines along the axis are local
+(segmented sort); complex and split axes still gather to one chare.
+
+SELECT (opcode 190) returns order statistics of a 1-D array without sorting:
+histogram rounds over the top key bits, coordinated by the first chare, then
+a gather of the few remaining candidates. quantile/percentile with axis=None
+(or 1-D) use one SELECT node for all the ranks they need.
+
+Control messages go through the new Partition1D entry receive_sort_msg; data
+pieces use receive_data with input_index >= kDsDataTag.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+test_sort_scale: distributed sort, scan and quantile against NumPy
+…
+65050f7
+```
+Every real dtype, uneven tiles up to 12-16 chares at +p4, duplicates, NaNs,
+signed zeros, infinities, empty and size-1 arrays, stable argsort, scan out=
+dtypes, quantile methods and q shapes, all-duplicate selection.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Sort/scan buffers: stream-ordered pool, no zero fill of results
+…
+d7f75b3
+```
+Sort and select scratch comes from the device's stream-ordered memory pool
+(cudaMallocAsync on the serving chare's stream, up to CNUM_SORT_POOL_MB cached,
+default a fifth of device memory) instead of a cudaMalloc/cudaFree pair per
+buffer; buffers sent with device_pack_send still use comm_alloc. Scan scratch
+and totals use the comm pool. SCAN/SORT results are not zero-filled.
+SELECT histograms keep within 40 KB of shared memory, kernel launches are
+checked.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Port docs: native distributed sort and selection-based quantile
+…
+c76ed59
+```
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Sort for thousands of chares, O(P) count exchange, review fixes
+…
+da93d05
+```
+- More than 1024 chares (CNUM_SORT_SMEM_PARTS) or a shared-memory need above
+  the device's opt-in limit: buckets are found in global memory (bucket ids,
+  stable CUB radix sort by id, gather into the buckets) instead of the
+  shared-memory multi-split, which failed to launch for P above ~3.5k.
+- Each chare sends its count for bucket b only to chare b; bucket sizes go to
+  the first chare, which returns each bucket's global offset (O(P) messages
+  per chare instead of O(P^2) data). Fewer samples per chare when P is large.
+- DS data messages use a bounded input_index range and no longer create a
+  PendingComm entry.
+- SELECT writes its result with Kokkos::deep_copy on non-NVIDIA Kokkos builds.
+- Memory-pool release threshold set per device; SELECT grids sized from the
+  SM count.
+- CT_MIN_TILE_* can be overridden at build time (small-tile test builds).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+cumsum(out=): accumulate in promote_types(default, out.dtype); fold c…
+…
+c2e71f6
+```
+…arries in order
+
+NumPy accumulates in the promotion of the default accumulation dtype and
+out's dtype (float32 input with float64 out sums in float64, int64 above
+2**53 with float out sums in float64). Two integer dtypes keep computing in
+out's dtype (equal modulo 2**bits). Scan totals are folded in source order
+along the axis, so float results do not depend on message arrival order.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+test_sort_scale: many-chare case, sort sign-of-zero/NaN, float out= c…
+…
+8428c0d
+```
+…umsum
+
+SSC_BIGP runs sort/argsort/quantile/cumsum on one array spanning thousands
+of chares (small CT_MIN_TILE_1D build plus a large CNUM_ODF). The known
+sort() difference (-0.0 before 0.0 among equal keys, canonical NaNs) is
+asserted and documented.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Merge scale-sort
+…
+cb60c1c
+```
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+AdvaitTahilyani
+requested a review
+from adityapb
+November 4, 2026 17:15
+AdvaitTahilyani
+mentioned this pull request
+Nov 4, 2026
+Batched matmul across GPUs
+#20
+Open
+adityapb
+reviewed
+Nov 6, 2026
+View reviewed changes
+adityapb
+left a comment
+Copy link
+Copy Markdown
+Member
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Verdict: approve with nits.
+This is a static review. I checked the radix keys with a Python model against np.argsort(kind='stable') (0 mismatches in 300 trials with NaN, ±inf and ±0), and the scan accumulation dtypes against NumPy 1.26. Line numbers are at this PR's head.
+These hold up:
+Message counts: consistent for sample-sort and SELECT, including empty buckets and many chares per PE.
+Splitters: they are (key, index) pairs, so argsort stays stable across buckets and all-equal input splits evenly.
+Scan dtypes: accumulation matches NumPy, including with out=.
+[minor] The local whole-axis sort passes int item counts and segment offsets to CUB (executor_sort.cpp:1242, 1266-1269).
+A tile over 2^31 elements whose sort axis isn't split overflows. Example: one GPU, ODF=1, a (1000, 3_000_000) float32 array sorted along axis 1.
+Fixed in #29.
+Nit: for >3-D arrays, _scan (charmnumeric.py:848) calls along_last_dims without out. So cumsum(x4d_f32, out=o_f64) accumulates in float32, where NumPy uses float64. Still at #44.
+Nit: SORT decodes its values from the radix keys.
+All NaNs come back as one canonical NaN.
+-0.0 sorts strictly before +0.0, whereas np.sort(kind='stable') keeps [0., -0.].
+This is documented in the test and only matters for bit-pattern checks.
+AdvaitTahilyani
+and others
+added 2 commits
+November 9, 2026 22:22
+>3-D scans with out= accumulate in the out dtype; document sort value…
+…
+4529b10
+```
+… decoding
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+test: build the 4-D scan input on the host
+…
+236093e
+```
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+AdvaitTahilyani
+commented
+Nov 10, 2026
+Copy link
+Copy Markdown
+Author
+Int item counts to CUB: fixed in Sort: N-D sort/argsort along a split axis without gathering #29 already (as the review says).
+3-D _scan with out= accumulated in the input dtype: fixed in 4529b10 (the accumulation dtype is resolved before the folded branch; test "cumsum 4-D f32 out=f64" in test_castscansort.py, 236093e).
+SORT decodes values from radix keys: documented in the _sort docstring and CODEMAP in 4529b10; behaviour not changed (bit-pattern only).
+Validated: nc build; CPU regress at +p2: orig 15/15, ports 25/25, ops 27/27. At +p1 the new test first failed because my test built its 4-D input with cumsum along a leading axis (unsupported); after the test-only fix test_castscansort passes at +p1 (rerun of that test alone), the rest of +p1 was clean (orig 15/15, ports 25/25, ops 26/27 with only that test).
+AdvaitTahilyani
+and others
+added 4 commits
+November 10, 2026 16:00
+Merge scale/03-stencil-fusion into scale/04-sort-scan-quantile
+…
+2081dc3
+```
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Merge scale/03-stencil-fusion into scale/04-sort-scan-quantile
+…
+fba792c
+```
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Merge scale/03-stencil-fusion into scale/04-sort-scan-quantile
+a1c64eb
+Merge scale/03-stencil-fusion into scale/04-sort-scan-quantile
+…
+93dad04
+```
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+2 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

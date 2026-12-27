@@ -1,0 +1,63 @@
+Adds an opt-in path that runs the title's ray tracing on the card's RT cores (DXR 1.1 inline `RayQuery`). Everything is off unless `VICTORY_NATIVE_RT=1` is set; it stays off by default.
+
+**What it does**
+- The title's `XboxBvhBuilder.dll` build, copy and rehydrate calls are mirrored as host DXR acceleration structures (a submission-ordered sidecar). The console's compressed meshlet index streams are decoded on the card so that geometry is in the structures too.
+- The traversal loops of the title's trace programs are lifted to SM 6.6 inline ray queries against those structures. A peeled query starts without the title's own root word (which only the title's builder writes), so the lifted queries really trace; the screen-probe, gather, shadow, distant-shadow and reflection traversals of a frame all run on the RT cores (table below).
+- The reflection traces get the hit triangle's geometric normal from a per-triangle normal table the sidecar keeps (`VICTORY_NATIVE_RT_NORMALS=1`).
+- The compressed geometry's quantized vertices are placed in the console's object space: the 32-byte header before the vertices (bias, scale, swizzle) becomes a geometry transform, and bit 15 of the vertex stride is the console builder's winding flag (read in `XboxBvhBuilder.dll::LoadTriangles`; found in trustno1's VIctory `hwrt.rs`). Before this the meshes were scaled, shifted and partly permuted, which made the light and dark patches on interior walls and most of the traversal cost in the city.
+- The front/back-tracking traversals (the probes' "inside geometry" test) run as two opaque hardware passes, each checked for the face it committed; only a lane that hit a double-sided instance's wrong face falls back to the per-triangle candidate loop.
+- With RT on, the texture queue keeps room for the structures, and a submission is prepared and sent by one thread (the v0.8.2 split send does not carry the sidecar's batches).
+- Also in this branch: soldier16's lane-mask fix (fdd64a29) for three `CS_RaytracingResolve` programs, with RT on and off.
+
+This branch is merged with current main (no rebase, so the review history stays); the fixes from my development tree are ported as their own commits.
+
+**Enable:** `.\scripts\play-foxhound.ps1 -Exe ... -RayTracing` (sets `VICTORY_NATIVE_RT=1`, `VICTORY_NATIVE_RT_DECODE=1`, `VICTORY_NATIVE_RT_NORMALS=1`, `VICTORY_DXR_VRAM_CAP_MB=22000`). Needs DXR 1.1. All switches: `docs/ray-tracing-rt-cores.md`. To see the traced light alone: `VICTORY_AMBIENT=0`, `VICTORY_AMBIENT_SPECULAR=0`, `VICTORY_AMBIENT_AIR=0`.
+
+**Measured** (this branch at 586e67c1, release build, RTX 4090, DLSS Quality, no frame cap, character standing; stand-ins off = `VICTORY_AMBIENT=0`, `_SPECULAR=0`, `_AIR=0`; one run each, good to about 2 fps):
+
+| where | RT off | `-RayTracing` | RT costs | before (b039b0fd) |
+|---|---|---|---|---|
+| house | r435: 24.5 fps (40.8 ms), p10 23.4 | r434: 17.8 fps (56.2 ms), p10 14.2 | 15.4 ms, -27 % | r320 / r332: 26.7 / 21.5 |
+| city | r433: 24.0 fps (41.7 ms), p10 18.7 | r432: 20.1 fps (49.8 ms), p10 17.8 | 8.1 ms, -16 % | r334 / r335: 24.7 / 11.1 |
+
+The city with RT on went from about half the frame rate to -16 %: with the vertices in place the card is about 65 % busy there instead of 90-100 %. In the house both runs came out slower than this morning's pair, RT off too (24.5 against 26.7), and RT on by more (17.8 against 21.5); that is not looked into yet, so compare within the pair. No device removal, hang or exception; every RT run built its structures with `failed=0`.
+
+What the pictures show (diagnostics build of the development tree with the same changes, stand-ins off): the bedroom's walls, bed and curtain evenly lit by the traced light and the character lit with direction, where before they carried large blue and dark patches; the city clean with sharp shadows. The user watching a run of this branch: walls and floor right; what remains is a ghosting around the moving character (open, see below).
+
+**What runs on the RT cores** (traversals lifted as opaque / front-back / AnyHit):
+
+| program | traversals on ray queries |
+|---|---|
+| `CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar` (indirect light) | 5 of 5 (0/2/3) |
+| `CS_Primary_GatherVBuffer_WithFar` | 8 of 8 (0/1/7) |
+| `CS_IrradianceCache_GatherVBuffer_WithFar` | 8 of 8 (0/1/7) |
+| `CS_GatherAlphaVBuffer_WithFar` | 4 of 4 (0/0/4) |
+| `CS_IrradianceCache_ShadowTrace_WithFar` | 2 of 2 (2/0/0) |
+| `sr_tracing:CS_RaytraceShadows_Mixed` | 3 of 3 (3/0/0) |
+| `sr_tracing:CS_RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar` (reflections) | 7 of 7 (0/1/6) |
+| `rtdirectionalshadows:CS_RTDistantShadowTrace32_Tiled` | 4 of 4 (0/0/4) |
+| `rtdirectionalshadows:CS_RTDistantShadowTraceTemporalUpsample4X32_Tiled` | 2 of 2 (0/0/2) |
+| `rtdirectionalshadows:CS_RTDistantShadowTraceLeakPlug32_Tiled` | 5 of 5 (1/0/4) |
+| `rtdirectionalshadows:CS_RTDistantShadowTraceLeakPlugTemporalUpsample4X32_Tiled` | 3 of 3 (1/0/2) |
+| `deferred_tiled:CS_LaserLightShadowRaytracing` | 1 of 1 (1/0/0) |
+| `shadowmask:CS_TraceShadowRays_Checkerboard` | 0 of 1 (refused: its LDS use) |
+
+In all, 55 of the title's programs have traversals on ray queries.
+
+**Off by default, checked:** with the switch unset, `victory translate --list shaders.rpf` gives the same 52,203 program lines (outcome and DXIL hash) as the merge before the ported fixes, except the three `CS_RaytracingResolve` programs the lane-mask fix changes; the shader cache key's switch part is unchanged (the native-RT switches are appended only with RT on); no sidecar; submissions split as the launcher asks.
+
+**Tests:** `cargo test --release -p victory-shader` (331 passed, among them a GPU test that the checked front/back passes give the candidate loop's answer on a `TRIANGLE_CULL_DISABLE` instance), `cargo test --release -p victory-gpu --lib -- dxr native_rt quantized` (18 passed on the RTX 4090 under the debug layer, among them the dequantization against the console's formula), `cargo clippy --workspace --all-targets -- -D warnings` clean, release build. With RT unset the translation listing's 52,201 program lines are unchanged by these commits.
+
+**Known limitations**
+- Cost: about a sixth of the frame rate in the city, about a quarter in the house; the traces themselves are the cost (the structures' builds take 3-4 ms a frame).
+- A dark ghosting around the moving character in interiors is still open (being looked at: the timing of the character's structure against its skinning, instance masks).
+- The face convention against DXR's front face (`VICTORY_NATIVE_RT_FACE`, default `decode`) rests on A/B runs in one house, not on the console's hardware definition.
+- Not on the RT cores: `CS_TraceShadowRays_Checkerboard` (LDS proof not done) and the five computed-index `CS_TraceShadowRays_*` programs, which do not translate with RT on or off. The four shared-form `CS_RaytraceVBuffer_*` reflection variants keep their hit loops in software (not used by the frames measured).
+- Tested on one RTX 4090 under Windows only; not under Proton/vkd3d-proton or on 8 GB cards.
+
+**Credit:** the lifter and the sidecar are ported from aleksesipenko/VIctory-RTX (GPL-3.0), which builds on maren-halv/VIctory-DXR (GPL-3.0). The lane-mask fix is soldier16's fdd64a29. New here: the compressed index decoder, the wave64 work, the root-word guard, the shared-form versioning, the hit-normal tables, the texture room and the launcher switch.
+
+🤖 Generated with [Claude Code](https://claude.com/claude-code)
+
+https://claude.ai/code/session_01QF7XQuvggDPD3aUCqxN2ao
+

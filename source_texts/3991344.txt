@@ -1,0 +1,289 @@
+文章浏览阅读1.9k次，点赞13次，收藏15次。由于初始化点云可能导致生成高斯在空间中密度过大或过小，3dgs给出一些手段来在学习过程中自适应地调控密度，具体方法有点密集化和点剪枝。_3dgs mask
+
+3DGS学习（七）—— 自适应高斯密度控制_3dgs mask-CSDN博客
+3DGS学习（七）—— 自适应高斯密度控制
+最新推荐文章于 2024-10-12 07:30:45 发布
+蜡笔小新配吉良吉影
+最新推荐文章于 2024-10-12 07:30:45 发布
+阅读量1.9k
+收藏
+15
+点赞数
+13
+分类专栏：
+3dgs
+文章标签：
+3d
+学习
+pytorch
+版权声明：本文为博主原创文章，遵循 CC 4.0 BY-SA 版权协议，转载请附上原文出处链接和本声明。
+本文链接：https://blog.csdn.net/m0_63843473/article/details/136286811
+版权
+3dgs
+专栏收录该内容
+7 篇文章
+14 订阅
+订阅专栏
+3DGS中的优化方案
+由于初始化点云可能导致生成高斯在空间中密度过大或过小，3dgs给出一些手段来在学习过程中自适应地调控密度，具体方法有点密集化和点剪枝。
+点密集化
+重建过度的区域拆分大高斯
+官方代码
+```
+    def densify_and_split(self, grads, grad_threshold, scene_extent, N=2):
+        n_init_points = self.get_xyz.shape[0]
+        # Extract points that satisfy the gradient condition
+        padded_grad = torch.zeros((n_init_points), device="cuda")
+        padded_grad[:grads.shape[0]] = grads.squeeze()
+        selected_pts_mask = torch.where(padded_grad >= grad_threshold, True, False)
+        selected_pts_mask = torch.logical_and(selected_pts_mask,
+                                              torch.max(self.get_scaling, dim=1).values > self.percent_dense*scene_extent)
+
+        stds = self.get_scaling[selected_pts_mask].repeat(N,1)
+        means =torch.zeros((stds.size(0), 3),device="cuda")
+        samples = torch.normal(mean=means, std=stds)
+        rots = build_rotation(self._rotation[selected_pts_mask]).repeat(N,1,1)
+        # 新生成点云信息（由大高斯分割并按一定系数缩放得到）
+        new_xyz = torch.bmm(rots, samples.unsqueeze(-1)).squeeze(-1) + self.get_xyz[selected_pts_mask].repeat(N, 1)
+        new_scaling = self.scaling_inverse_activation(self.get_scaling[selected_pts_mask].repeat(N,1) / (0.8*N))
+        new_rotation = self._rotation[selected_pts_mask].repeat(N,1)
+        new_features_dc = self._features_dc[selected_pts_mask].repeat(N,1,1)
+        new_features_rest = self._features_rest[selected_pts_mask].repeat(N,1,1)
+        new_opacity = self._opacity[selected_pts_mask].repeat(N,1)
+
+        self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacity, new_scaling, new_rotation)
+
+        prune_filter = torch.cat((selected_pts_mask, torch.zeros(N * selected_pts_mask.sum(), device="cuda", dtype=bool)))
+        # 裁剪过程参照其不透明度值进行，裁剪掉不必要的点提高效率
+        self.prune_points(prune_filter)
+```
+实现过程
+获取初始点云的数量 n_init_points。
+创建一个与梯度相同大小的零张量 padded_grad，并将梯度值填充到其中。
+根据梯度的阈值条件和点云的缩放因子，生成一个选择点的掩码 selected_pts_mask。
+将满足梯度和缩放条件的点复制 N次，并计算新的坐标、缩放、旋转和特征。
+将新生成的点云和特征附加到原始点云中。
+创建一个用于剪枝的过滤器prune_filter，其中包括原始点云和新生成的点云的掩码。
+根据剪枝过滤器删除不需要的点。
+重建不足的区域克隆小高斯
+官方代码
+```
+    def densify_and_clone(self, grads, grad_threshold, scene_extent):
+        # Extract points that satisfy the gradient condition
+        selected_pts_mask = torch.where(torch.norm(grads, dim=-1) >= grad_threshold, True, False)
+        selected_pts_mask = torch.logical_and(selected_pts_mask,
+                                              torch.max(self.get_scaling, dim=1).values <= self.percent_dense*scene_extent)
+        
+        new_xyz = self._xyz[selected_pts_mask]
+        new_features_dc = self._features_dc[selected_pts_mask]
+        new_features_rest = self._features_rest[selected_pts_mask]
+        new_opacities = self._opacity[selected_pts_mask]
+        new_scaling = self._scaling[selected_pts_mask]
+        new_rotation = self._rotation[selected_pts_mask]
+
+        self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation)
+```
+实现过程
+根据梯度的阈值条件和点云的缩放因子，生成一个选择点的掩码 selected_pts_mask。
+基于选择的点生成新的点云坐标、特征、不透明度、缩放和旋转。
+将新生成的点云和特征附加到原始点云中。
+调用 densification_postfix 函数对点云进行后处理。
+点剪枝
+将不透明度小于一定阈值的点减去，将过大的也减去，类似于正则化过程。并且在迭代一定次数后，高斯会被设置为几乎透明。这样就能有控制地增加必要的高斯密度，同时剔除多余的高斯。
+官方代码
+```
+def densify_and_prune(self, max_grad, min_opacity, extent, max_screen_size):
+        grads = self.xyz_gradient_accum / self.denom
+        grads[grads.isnan()] = 0.0
+		# 点密集化过程
+        self.densify_and_clone(grads, max_grad, extent)
+        self.densify_and_split(grads, max_grad, extent)
+
+        prune_mask = (self.get_opacity < min_opacity).squeeze()
+        if max_screen_size:
+            big_points_vs = self.max_radii2D > max_screen_size
+            big_points_ws = self.get_scaling.max(dim=1).values > 0.1 * extent
+            prune_mask = torch.logical_or(torch.logical_or(prune_mask, big_points_vs), big_points_ws)
+        self.prune_points(prune_mask)
+
+        torch.cuda.empty_cache()
+
+    def prune_points(self, mask):
+        valid_points_mask = ~mask
+        optimizable_tensors = self._prune_optimizer(valid_points_mask)
+
+        self._xyz = optimizable_tensors["xyz"]
+        self._features_dc = optimizable_tensors["f_dc"]
+        self._features_rest = optimizable_tensors["f_rest"]
+        self._opacity = optimizable_tensors["opacity"]
+        self._scaling = optimizable_tensors["scaling"]
+        self._rotation = optimizable_tensors["rotation"]
+
+        self.xyz_gradient_accum = self.xyz_gradient_accum[valid_points_mask]
+
+        self.denom = self.denom[valid_points_mask]
+        self.max_radii2D = self.max_radii2D[valid_points_mask]
+```
+实现过程
+上述代码根据最小不透明度和最大屏幕尺寸等条件生成剪枝掩码 prune_mask，并调用 prune_points 函数进行点云的剪枝操作。
+prune_points 函数根据给定的掩码 mask 对点云进行剪枝操作，将不需要的点从点云中删除，并更新相关的张量数据。
+确定要放弃本次机会？
+福利倒计时
+:
+:
+立减 ¥
+普通VIP年卡可用
+立即使用
+蜡笔小新配吉良吉影
+关注
+关注
+13
+点赞
+踩
+15
+收藏
+觉得还不错?
+一键收藏
+打赏
+知道了
+0
+评论
+复制链接
+分享到 QQ
+分享到新浪微博
+扫一扫
+专栏目录
+当SLAM遇上3DGS！基于3D高斯的全新SLAM算法
+计算机视觉工坊
+06-03
+467
+SLAM，即同时定位与地图构建技术，SLAM可以让机器人、无人机和其他自动化系统能够在未知环境中同时进行自我定位和环境映射。传统CG将输入图像重新投影再融合到新的视图摄像机中，利用几何结构来进行重投影。在很多情况下，传统CG方法重建地图都能有相当好的效果，但是对于地图上的未知区域，进行三维重建恢复就有些困难了。深度学习很早就在应用在重建方面。
+参与评论
+您还未登录，请先
+登录
+后发表或查看评论
+349 FPS！开源！CoR-GS：仅需3张图片即可训练Gaussian场景！
+3D视觉工坊
+05-28
+195
+三维高斯点云投影（3DGS）创建一个由三维高斯函数组成的辐射场来表示一个场景。在训练视角稀疏的情况下，3DGS很容易出现过拟合，从而对重建质量产生负面影响。本文介绍了一种新的共正则化视角，用于改善稀疏视角下的3DGS。当使用相同的场景稀疏视角训练两个三维高斯辐射场时，我们观察到这两个辐射场表现出"点争议"和"渲染争议"，这可以无监督地预测重建质量，这源于密度化中的采样实现。我们进一步通过评估高斯函数点表示之间的配准，并计算其渲染像素之间的差异，量化了点争议和渲染争议。
+【三维重建】Pixel-GS:三维高斯泼溅的像素感知的梯度密度控制（去除浮点，提升精度）
+qq_45752541的博客
+08-12
+1592
+三维高斯溅射（3DGS）在提高实时渲染性能的同时，展示了令人印象深刻的新视图合成性能。然而，它的有效性在很大程度上依赖于初始点云的质量，导致在初始化点不足的区域出现模糊和针状伪影（ needle-like artifacts）。这个问题主要是由于点云的增长条件，它只考虑了可观测视点的splats的平均梯度大小，因此对于许多只覆盖在边界内的可观测的大高斯值无法增长。为了解决这个问题，Pixel-GS将被覆盖的像素数，视为动态平均不同视角的梯度的权重，从而促进大高斯分布的增长。
+Pixel-GS：用于3D高斯溅射的具有像素感知梯度的密度控制
+04-11
+1640
+3D Gaussian Splatting (3DGS) has demonstrated impressive novel view synthesis results while advancing real-time rendering performance. However, its efficacy heavily relies on the quality of the initial point cloud, leading to blurring and needle-like artif
+3DGS原理解析 | 我的知识理解分享
+CV_Autobot的博客
+10-12
+1259
+作者|ZEEKANG 编辑| 自动驾驶之心原文链接：https://zhuanlan.zhihu.com/p/885004028点击下方卡片，关注“自动驾驶之心”公众号戳我-> 领取自动驾驶近15个方向学习路线>>点击进入→自动驾驶之心『3DGS』技术交流群本文只做学术分享，如有侵权，联系删文前言：作为一个连传统计算机图形学都没有完全学透的学生，NeRF论文的阅读难度对我...
+WED入门指南(3dgs)
+02-27
+WED入门指南,转载自3dgs_cn,用于3dgs
+3DGS~
+whaosoft143ai的博客
+04-26
+470
+本文综述了3DGS的最新研究进展，展示了其在三维重建、3D编辑、SLAM、AR和VR等领域的有效应用及其广阔的未来发展前景。在今年的计算机视觉顶级会议如CVPR和ICCV上，3DGS的相关研究逐渐超越了NeRF，成为视图合成和三维重建领域的研究热点。自2023年3DGS首次亮相以来，短短几个月内，基于3DGS的研究已广泛涵盖计算机视觉的多个场景。当前3DGS的主要研究方向是其在实际应用中的落地，如三维重建、增强现实（AR）、虚拟现实（VR）和同步定位与地图构建（SLAM）等。今天的文章综述了3DGS在这些领
+3DGS介绍
+Android
+03-13
+3380
+注：此教程系列在3DGS的中文官网www.xuduo.cn上已有翻译，不过进度较慢，因此我自己把它翻译出来了，估计比中文网上的要快一些吧^_^这里讲的是C-Script，而www.xuduo.cn上的是Lite-C,不过仅仅是名字和少许的教程细节不大一样（我手上拿到的英文教程叫C-Script，是6.22版的）。如果哪位大虾来到小站，请见谅本人蹩脚的翻译……此系列文章保证本人原创翻译，图片较
+3DGS：3D Gaussian Splatting for Real-Time Radiance Field Rendering 论文解读
+人工智能小白
+09-10
+1989
+3DGS原理介绍，论文解读。
+3DGS应用探索
+07-12
+1105
+在我们的研究项目 Presence 中，我们尝试了这些不同的方法，发现高斯溅射是一种可行的替代方案。例如，摄影测量对光线敏感，通常难以捕捉细节，尤其是在颜色均匀的物体中（例如，穿着均匀黑色服装的人）。以前，这是一项成本高昂且耗时的工程，需要专门的硬件和软件，例如 LiDAR 扫描仪和复杂的软件包。此外，考虑到我们之前在摄影测量和 NeRF 方面的经验，我们已经熟悉了创建高斯溅射的底层过程，因此这导致了短暂的初步研究。首先，创建一个帐户并登录。值得注意的是，这项初步研究是在高斯溅射刚刚兴起的时候进行的。
+3DGS 三维高斯溅射技术.docx
+最新发布
+10-25
+3DGS，即三维高斯溅射技术（3D Gaussian Splashing），或3D Gaussian Splatting，是一种先进的三维建模和可视化技术，它主要用于计算机图形学、计算机视觉和相关领域，以实现对三维场景的高效和精确表示。以下是对3...
+WildGaussians项目处理遮挡和外观变化 基于 3D 高斯溅射（3DGS）技术-源代码
+10-20
+内容概要：WildGaussians 是一种处理遮挡和外观变化的新方法，基于 3D 高斯溅射（3DGS）技术。该方法利用强大的 DINO 特征，并在 3DGS 中集成了外观建模模块，在处理野外数据方面取得了最先进的结果，同时在简单的...
+Taming 3DGS.pdf
+10-25
+3dgs
+3DGS（3D Guassian Splatting）部署验证+个人数据训练
+u011833022的博客
+03-06
+9404
+3DGS（3D Guassian Splatting）部署验证+个人数据训练
+3DGS 其二：Street Gaussians for Modeling Dynamic Urban Scenes
+泠山的博客
+01-27
+2691
+基于场景表达的不同，可以将场景重建分为和我感觉这里说的其实是隐式辐射场和显式辐射场更贴切。：用 MLP 网络表示连续的体积场景，如 Mip-NeRF360、DNMP 等将其应用场景扩展到了城市街景，已去的不错的渲染效果。：在点云上定义学习神经描述符，并使用神经渲染器执行可微分的光栅化，大大可以提高了渲染效率。然而，它们需要密集的点云作为输入，并在点云稀疏区域的结果相对模糊。
+【3DGS】从新视角合成到3D Gaussian Splatting
+在这里你甚至能学算卦，快进来看看
+01-31
+5554
+【3DGS】从新视角合成到3D Gaussian Splatting
+【3DGS】Ubuntu20.04系统搭建3D Gaussian Splatting及可视化环境
+weixin_48400654的博客
+04-19
+8514
+Ubuntu20.04系统搭建3D Gaussian Splatting及可视化环境
+HOOPS 3DGS技术概述
+haimianjie2012的专栏
+11-23
+1162
+HOOPS 3DGS技术该是
+3DGS学习（一）—— 基本流程
+m0_63843473的博客
+02-24
+1789
+3DGS学习（一）
+基本流程
+通过colmap应用sfm算法初始化点云
+3d椭球集重建（协方差记录形状信息）（高斯椭球的旋转缩放）
+球谐函数记录颜色及不透明度信息
+计算loss并使用梯度下降更新参数
+快速高斯光栅化（splatting）
+优化：自适应点云变换
+pruning （透明度小于一定程度则remove该点云）
+densification（方差过大 -> 克隆高斯）（方差过小 -> 分割高斯）
+论文中的伪代码
+3DGS代码下载与数据集重建指南
+"3DGS"可能是一个专门用于三维重建的算法或技术，尽管在主流公开文献中并不常见，但是从命名上可以推测这可能是该资源包的特定实现或框架。而"Gaussian splatting"是一种渲染技术，通常用于处理三维图形，它通过高斯...
+评论
+被折叠的 条评论
+为什么被折叠?
+到【灌水乐园】发言
+查看更多评论
+添加红包
+下一步
+知道了
+打赏作者
+蜡笔小新配吉良吉影
+你的鼓励将是我创作的最大动力
+¥1
+¥2
+¥4
+¥6
+¥10
+¥20
+扫码支付：¥1
+获取中
+扫码支付
+您的余额不足，请更换扫码支付或充值
+打赏作者
+实付元
+使用余额支付
+点击重新获取
+扫码支付
+钱包余额
+0
+抵扣说明：
+1.余额是钱包充值的虚拟货币，按照1:1的比例进行支付金额的抵扣。
+2.余额无法直接购买下载，可以购买VIP、付费专栏及课程。
+余额充值

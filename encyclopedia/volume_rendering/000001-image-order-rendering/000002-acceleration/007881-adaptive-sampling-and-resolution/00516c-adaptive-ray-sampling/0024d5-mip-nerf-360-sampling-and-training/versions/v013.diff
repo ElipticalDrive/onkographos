@@ -1,0 +1,147 @@
+--- v012.md
++++ v013.md
+@@ -38,5 +38,5 @@
+ 7. **Density Regularization (Anti-Floaters):** To prevent "floaters" (disconnected dense regions) and "background collapse" (distant surfaces modeled as close clouds), apply a regularization loss $\mathcal{L}_{\text{dist}}$ based on the step function defined by the ray's weights [S1]. The loss is defined as:
+    $$ \mathcal{L}_{\text{dist}}(\mathbf{s}, \mathbf{w}) = \iint_{-\infty}^{\infty} \mathbf{w}_{\mathbf{s}}(u) \mathbf{w}_{\mathbf{s}}(v) |u - v| \, du \, dv $$
+-   [G] In practice, this integral is approximated over the discrete samples. This term penalizes large gaps in density, encouraging the volume to be more continuous and connected.
++   [G] In practice, this integral is approximated over the discrete samples. This term penalizes large gaps in density, encouraging the volume to be more continuous and connected [S1].
+ 
+ ### Pseudocode
+@@ -65,15 +65,18 @@
+ 
+ def bound_function(hat_t, hat_w, t_start, t_end):
+-    """Computes sum of proposal weights overlapping with interval [t_start, t_end]."""
+-    hat_t_next = torch.cat([hat_t[1:], hat_t[-1:] + 1e-6])
+-    overlaps = (hat_t < t_end) & (hat_t_next > t_start)
+-    sat = torch.cumsum(hat_w, dim=0)
+-    idx_start = torch.searchsorted(hat_t, t_start, side='right') - 1
+-    idx_end = torch.searchsorted(hat_t, t_end, side='left')
+-    idx_start = torch.clamp(idx_start, 0, len(hat_t) - 1)
+-    idx_end = torch.clamp(idx_end, 0, len(hat_t) - 1)
+-    if idx_start > idx_end:
+-        return torch.tensor(0.0, device=hat_w.device)
+-    return sat[idx_end] - (sat[idx_start - 1] if idx_start > 0 else 0.0)
++    """Computes sum of proposal weights overlapping with interval [t_start, t_end].
++    Uses summed-area table for O(1) query per interval."""
++    B, N = hat_t.shape
++    hat_t_next = torch.cat([hat_t[:, 1:], hat_t[:, -1:] + 1e-6], dim=1)
++    overlaps = (hat_t < t_end) & (hat_t_next > t_start) # Shape: (B, N)
++    sat = torch.cumsum(hat_w, dim=1) # Shape: (B, N)
++    idx_start = torch.searchsorted(hat_t, t_start, side='right') - 1 # Shape: (B, 1)
++    idx_end = torch.searchsorted(hat_t, t_end, side='left') # Shape: (B, 1)
++    idx_start = torch.clamp(idx_start, 0, N - 1)
++    idx_end = torch.clamp(idx_end, 0, N - 1)
++    mask = idx_start > idx_end
++    idx_start = torch.where(mask, idx_end, idx_start)
++    val = sat.gather(1, idx_end) - torch.where(idx_start > 0, sat.gather(1, idx_start - 1), torch.zeros_like(sat.gather(1, idx_start)))
++    return torch.where(mask, torch.zeros_like(val), val)
+ 
+ def mip_nerf_360_step(proposal_mlp, nerf_mlp, rays, gt_colors, t_n, t_f, N_c, N_f):
+@@ -81,14 +84,14 @@
+     B = rays[0].shape[0]
+     device = rays[0].device
+-    
++
+     # 1. Coarse Sampling (Disparity Linear)
+     s_c = torch.rand(B, N_c, 1, device=device)
+     t_c = disparity_to_t(s_c, t_n, t_f)
+-    
++
+     origins = rays[0].unsqueeze(1).expand(-1, N_c, -1)
+     dirs = rays[1].unsqueeze(1).expand(-1, N_c, -1)
+     pts_c = origins + t_c * dirs
+     pts_c_contracted = contract(pts_c)
+-    
++
+     # 2. Proposal MLP Forward
+     sigma_prop = proposal_mlp(pts_c_contracted).squeeze(-1)
+@@ -96,21 +99,22 @@
+     delta_t_c = torch.cat([delta_t_c, delta_t_c[..., -1:]], dim=-1)
+     w_prop = compute_weights(sigma_prop, delta_t_c)
+-    
++
+     # 3. NeRF MLP Forward (Coarse)
+-    sigma_nerf = nerf_mlp(pts_c_contracted).squeeze(-1)
++    sigma_nerf, c_nerf = nerf_mlp(pts_c_contracted).split(1, dim=-1)
++    sigma_nerf = sigma_nerf.squeeze(-1)
++    c_nerf = c_nerf.squeeze(-1)
+     w_nerf = compute_weights(sigma_nerf, delta_t_c)
+-    
++
+     # 4. Proposal Loss
+     l_prop = 0.0
+-    for i in range(N_c):
++    for i in range(N_c - 1):
+         t_start = t_c[..., i:i+1]
+         t_end = t_c[..., i+1:i+2]
+         w_i = w_nerf[..., i:i+1]
+         w_i_safe = torch.clamp(w_i, min=1e-6)
+-        b_i = bound_function(t_c.flatten(), w_prop.flatten(), t_start.flatten(), t_end.flatten())
+-        b_i = b_i.view(B, 1)
++        b_i = bound_function(t_c, w_prop, t_start, t_end)
+         l_prop += (1.0 / w_i_safe) * torch.clamp(w_i - b_i, min=0.0)**2
+-    l_prop /= B
+-    
++    l_prop /= (N_c - 1)
++
+     # 5. Resampling for Fine Samples
+     cdf_prop = torch.cumsum(w_prop, dim=-1)
+@@ -120,22 +124,22 @@
+     indices = torch.clamp(indices, 0, N_c - 1)
+     t_f = t_c.gather(1, indices).squeeze(-1)
+-    
++
+     # 6. NeRF MLP Forward (Fine)
+     pts_f = origins + t_f.unsqueeze(-1) * dirs
+     pts_f_contracted = contract(pts_f)
+-    
+-    sigma_nerf_f = nerf_mlp(pts_f_contracted).squeeze(-1)
+-    c_nerf_f = nerf_mlp(pts_f_contracted).squeeze(-1)
++    sigma_nerf_f, c_nerf_f = nerf_mlp(pts_f_contracted).split(1, dim=-1)
++    sigma_nerf_f = sigma_nerf_f.squeeze(-1)
++    c_nerf_f = c_nerf_f.squeeze(-1)
+     delta_t_f = t_f[..., 1:] - t_f[..., :-1]
+     delta_t_f = torch.cat([delta_t_f, delta_t_f[..., -1:]], dim=-1)
+     w_nerf_f = compute_weights(sigma_nerf_f, delta_t_f)
+-    
++
+     C_fine = (w_nerf_f.unsqueeze(-1) * c_nerf_f).sum(dim=1)
+     l_recon_fine = torch.mean((C_fine - gt_colors)**2)
+-    
++
+     C_coarse = (w_nerf.unsqueeze(-1) * c_nerf).sum(dim=1)
+     l_recon_coarse = torch.mean((C_coarse - gt_colors)**2)
+     l_recon = (1.0/10.0) * l_recon_coarse + l_recon_fine
+-    
++
+     # 7. Density Regularization (L_dist)
+     t_f_expanded = t_f.unsqueeze(1)
+@@ -145,5 +149,5 @@
+     w_f_transposed = w_nerf_f.unsqueeze(2)
+     l_dist = torch.mean(w_f_expanded * w_f_transposed * dist_matrix)
+-    
++
+     l_total = l_recon + l_prop + l_dist
+     return l_total, C_fine
+@@ -158,14 +162,14 @@
+ 
+ ### Edge Cases and Pitfalls
+-* **Floaters:** Small disconnected regions of dense space that explain a subset of views but look like blurry clouds from others. Mitigated by $\mathcal{L}_{\text{dist}}$ and image-specific prompts [S1, S2].
+-* **Background Collapse:** Distant surfaces modeled as semi-transparent clouds close to the camera. Mitigated by $\mathcal{L}_{\text{dist}}$ [S1].
+-* **Proposal Loss Asymmetry:** The proposal loss only penalizes underestimation of NeRF weights. Overestimation is expected as proposal weights form an upper envelope [S1].
++* **Floaters:** Small disconnected regions of dense space that explain a subset of views but look like blurry clouds from others [S1]. Mitigated by $\mathcal{L}_{\text{dist}}$ and image-specific prompts [S1, S2].
++* **Background Collapse:** Distant surfaces modeled as semi-transparent clouds close to the camera [S1]. Mitigated by $\mathcal{L}_{\text{dist}}$ [S1].
++* **Proposal Loss Asymmetry:** The proposal loss only penalizes underestimation of NeRF weights [S1]. Overestimation is expected as proposal weights form an upper envelope [S1].
+ * **Precision:** The division by $w_i$ in $\mathcal{L}_{\text{prop}}$ requires $w_i$ to be non-zero. A small epsilon should be added to avoid division by zero [G].
+ 
+ ## Operating characteristics
+-* **Time Complexity:** The hierarchical sampling adds overhead due to the two forward passes (proposal and NeRF) and the resampling step. The proposal loss computation using summed-area tables is efficient, $O(N)$ per ray [S1].
+-* **Memory Complexity:** Requires storing weights and positions for both coarse and fine samples. The proposal MLP is smaller than the NeRF MLP, reducing memory footprint compared to a single large network with many samples [S1].
+-* **Strengths:** Effectively reduces floaters and background collapse in unbounded scenes. Disparity-linear sampling improves reconstruction quality for distant objects [S1].
+-* **Limitations:** Requires careful tuning of the regularization weight for $\mathcal{L}_{\text{dist}}$. The proposal loss can be sensitive to the initialization of the MLPs [S1].
++* **Time Complexity:** The hierarchical sampling adds overhead due to the two forward passes (proposal and NeRF) and the resampling step [G]. The proposal loss computation using summed-area tables is efficient, $O(N)$ per ray [S1].
++* **Memory Complexity:** Requires storing weights and positions for both coarse and fine samples [G]. The proposal MLP is smaller than the NeRF MLP, reducing memory footprint compared to a single large network with many samples [S1].
++* **Strengths:** Effectively reduces floaters and background collapse in unbounded scenes [S1]. Disparity-linear sampling improves reconstruction quality for distant objects [S1].
++* **Limitations:** Requires careful tuning of the regularization weight for $\mathcal{L}_{\text{dist}}$ [S1]. The proposal loss can be sensitive to the initialization of the MLPs [S1].
+ * **When to Use:** Unbounded 360-degree scenes with significant background content [S1].
+ * **When Not to Use:** Bounded scenes where standard NeRF performs well, or when computational resources are extremely limited [G].

@@ -1,0 +1,475 @@
+Source-only tooling for an experimental native Windows MotorStorm Monument Valley recompilation. Users supply their own game files. - Sample RSX 3D volume textures as Texture3D (fixes #272) by HammerD72 · Pull Request #307 · robbe1912/motorstorm-mv-recomp
+
+Sample RSX 3D volume textures as Texture3D (fixes #272) by HammerD72 · Pull Request #307 · robbe1912/motorstorm-mv-recomp · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+HammerD72
+commented
+Nov 10, 2026
+Copy link
+Copy Markdown
+Collaborator
+Fixes #272. Depends on #271 (this branch is on top of it, so #271's commits show here until it merges; the change itself is the last commit, 8e1fc4d).
+Cause
+The vehicle shadow fragment program (FP 076CAE81) binds texture unit 1 as a 3D B8 volume: format word 0x00018139 has dimension bits[7:4] = 3, and CONTROL3[31:20] gives a depth of 16 (or 8) for a 16x16 image. The D3D12 backend uploaded it as a 2D texture and sampled .xy, so the Morton-interleaved Z slices were mixed into one image and the R coordinate was dropped. That is what drew the faint box sides and, at some angles, full dark cubes under the vehicles.
+Change
+Record: each texture unit's depth is captured at draw time (dimension 3 and CONTROL3 depth > 1).
+Shader: volume units (non-cube, uncompressed, depth > 1) set bit 16+N of the FP texture mask. The decompiler declares them Texture3D and samples .xyz; TXP divides all three coordinates by w. A unit can't be both cube and 3D. The alias and unnorm rewrites skip volume units.
+Upload: rsx_texture_decode_volume handles 3D Morton order (one bit of x, then y, then z per level while that axis has bits) or linear slices. The data goes into a TEXTURE3D resource with a Texture3D SRV. Slot lookup, byte budget and source checksums include the depth. A non-power-of-two Morton depth and volumes over 256 in any dimension are rejected with a warning instead of being decoded.
+Switch: RSX_TEX3D=0 restores the old 2D behaviour for comparison.
+Tests
+New scripts/check_rsx_texture_volume.py, wired into the source audit, builds the production layout and decompiler code. It checks:
+a Z-dependent pattern placed with an independent reference Morton walk, for several sizes;
+that the old 2D path fails as a negative control;
+linear volumes;
+rejection of a non-power-of-two Morton depth;
+the Texture3D/.xyz and TXP declarations, legacy all-2D output, and cube-and-3D rejection.
+A slice-per-2D mutant of the decoder is rejected.
+check_rsx_texture_retention.py gains volume-depth controls and a volume-depth-ignored mutant. The profile and triangle-capacity fixtures carry the new field.
+The existing renderer checks pass on Linux.
+In game
+Built on the #271 merge with the R95c PPU lift (RelWithDebInfo, RSX_DEPTH_ALIAS=1, texture retention on). The vehicle shadows render as shadows, with no outline sides or dark cubes. No game bytes or captures are included.
+🤖 Generated with Claude Code
+https://claude.ai/code/session_01JtDhrQ2oyyK7eHHHxyKU9v
+HammerD72
+and others
+added 13 commits
+November 3, 2026 07:10
+rsx(d3d12): honour guest sampler addressing and filtering
+…
+6bc8c30
+```
+The VP path bound 16 static samplers: s0 point+clamp (for the backend's
+own glyph atlas) and s1-s15 trilinear+wrap, whatever the guest asked for.
+Any guest texture on unit 0 was therefore point-sampled and clamped. In
+MotorStorm the race cloud layer samples unit 0 with wrapping UVs, so it
+collapsed to its edge colour and the clouds disappeared.
+
+Record NV4097 TEXTURE_ADDRESS/FILTER/CONTROL0/BORDER_COLOR per draw and
+bind an immutable 16-sampler table (root parameter 3) per draw, following
+ps3recomp 9c08b94's addressing tables, plus decoding of min/mag/mip
+filter, LOD bias, min/max LOD and anisotropy. States with no exact D3D12
+equivalent (legacy clamp, mirror-once-border, convolution, disabled units)
+and the fallback atlas/colour pipelines keep the previous fixed policy.
+Draws are no longer concatenated across a sampler change. Tables are
+released at the next frame after render_frame's full GPU drain.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01JtDhrQ2oyyK7eHHHxyKU9v
+```
+rsx(d3d12): keep guest sampler tables in a persistent heap
+…
+4ff51d4
+```
+The first version created a fresh shader-visible sampler heap every
+frame (plus one per 128 distinct tables) and released it at the next
+frame. In a MotorStorm race that churn ended in a failed
+CreateDescriptorHeap after about 100 s, and the linear memcmp lookup
+grew with every table recorded in the frame.
+
+Keep one base heap across frames so repeated sampler states reuse their
+table and the bound heap rarely changes. Look tables up by hash. Add
+overflow heaps only for a frame that needs more than 128 distinct
+tables; they are released, and the base heap is recycled from slot 0,
+at the next render_frame after its full GPU drain. Log the first
+overflows and the HRESULT/device-removed reason if a heap cannot be
+created.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01JtDhrQ2oyyK7eHHHxyKU9v
+```
+Merge main into guest-sampler-state
+…
+ea60d5b
+```
+Resolves the two draw-merge conflicts by keeping main's vp_triangle_can_merge
+and adding the sampler check there, and runs guest_sampler_retire after
+main's checked gpu_pso_retire.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01JtDhrQ2oyyK7eHHHxyKU9v
+```
+rsx(d3d12): checked sampler retirement, owner teardown, compiled-PS mask
+…
+69e8bfb
+```
+Addresses the review on 4ff51d4:
+
+- Checked retirement. guest_sampler_retire reclaims tables only after
+  vp_upload_retire proves completion (device alive, no removed sentinel,
+  fence reached). A failed retirement keeps every heap and slot and the next
+  bind appends. render_frame calls it after the checked gpu_pso_retire.
+- Owner teardown. guest_sampler_shutdown, called from
+  rsx_d3d12_backend_shutdown after gpu_working_sets_release, releases the
+  base and overflow heaps after a checked retirement (leaks them, never
+  releases, if that fails) and clears every owner and the mask table, so a
+  re-initialized renderer creates heaps on its new device.
+- Compiled sampler mask. vp_get_fp_pso records the units the compiled pixel
+  shader samples (rsx_samp[u]) per PSO entry and by FP structural hash.
+  Tables decode guest state only for those units; every other unit gets the
+  canonical legacy sampler. Draw merging compares only units the recorded
+  program samples (all units for a program not yet compiled) and ignores
+  units disabled on both sides.
+
+scripts/check_rsx_sampler_tables.py compiles the production header, include
+and vp_upload_retire against owner-tagged COM objects: decoder cases, the
+unused-unit probe (one table, not 130), merge rules, device-error,
+incomplete and removed-sentinel retirement, shutdown/re-init on a new device
+and failed shutdown retirement, plus a live mutant for each fix. Added to
+both source-audit jobs.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01JtDhrQ2oyyK7eHHHxyKU9v
+```
+test(rsx): give the triangle-capacity fixture the sampler record fields
+…
+2d51b48
+```
+check_rsx_triangle_capacity.py compiles the production D3D12DrawRecord and
+draw callbacks. Since the merge with main, the record carries
+rsx_guest_sampler_regs and vp_triangle_can_merge calls guest_sampler_matches,
+so the fixture declares the register layout and an always-match adapter.
+The merge rules themselves are covered by check_rsx_sampler_tables.py.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01JtDhrQ2oyyK7eHHHxyKU9v
+```
+rsx(d3d12): sample live D24 attachments as native depth textures (rob…
+…
+fc2ccbf
+```
+…be1912#137)
+
+Opt-in with RSX_DEPTH_TEXTURE=1. After every depth attachment of a batch is
+prepared, a unit the record's program reads (rsx_fp_texture_units) whose
+guest format is D24_D8 and whose address is a live attachment gets a
+rsx_depth_sample_view. The attachment is bound through an R24_UNORM_X8 SRV
+(attachments are now R24G8_TYPELESS with typed DSV/clear formats), made a
+pixel-shader resource for that draw only, and the program is compiled with a
+_rsx_depthN helper: SampleCmpLevelZero with a reversed comparison when the
+unit compares (zfunc not NEVER/ALWAYS, no alpha kill), else the depth value,
+replicated into RGBA. Cropped views clamp in guest texels; cropped wrap,
+mips, cubes, TXB/TXL, feedback reads and unwritten attachments keep the
+existing path and log one [RSXDEPTH] line.
+
+The view identity joins the FP PSO key. The sampler table gives a native unit
+its comparison or point/linear sampler, and the compiled-PS mask also
+recognizes the individual rsx_sampN/rsx_cmpN names such programs declare.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01JtDhrQ2oyyK7eHHHxyKU9v
+```
+rsx(d3d12): native depth read diagnostics
+…
+de55e0e
+```
+RSX_DEPTH_DEBUG=lit|shadow|stored|reference replaces the native depth helper
+result to isolate a wrong comparison input in a native run; the mode joins
+the view identity. [RSXDEPTH] lines are unique per address, format and
+reason (one address used to exhaust the 256-line budget across programs),
+and D24-float/D16 reads are reported as skipped.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01JtDhrQ2oyyK7eHHHxyKU9v
+```
+rsx(d3d12): read depth attachments packed as A8R8G8B8 (robbe1912#137)
+…
+89f7c11
+```
+Opt-in with RSX_DEPTH_ALIAS=1. A unit the program reads with base format
+0x85 at the address of a live depth attachment, whose last write was depth
+(colour writes to that address are tracked across batches), reads the Z24S8
+word guest memory holds there. Before the consuming record a compute pass
+packs the attachment into an RGBA8 texture: R=Z[15:8], G=Z[7:0], B=stencil,
+A=Z[23:16]. It runs once per source record that changed the attachment, so
+consecutive consumers share a conversion; a consumer that also has the
+attachment bound as its DSV reads the copy. MotorStorm's per-vehicle shadow
+boxes (FP 076CAE81) reconstruct the ground from the scene depth this way;
+without it the whole box shades dark.
+
+Conversion textures and descriptors (after the per-draw SRV windows) are
+replaced only during prepare, after checked retirement, and released at
+shutdown.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01JtDhrQ2oyyK7eHHHxyKU9v
+```
+rsx(d3d12): honour the TEXTURE_CONTROL1 operations for B8 textures
+…
+ce9f0b1
+```
+B8 uploads as R8 and was always bound with the fixed replicate-R mapping,
+ignoring the guest's per-output force-zero/force-one operations. The
+identity crossbar still produces that mapping; MotorStorm's per-vehicle
+shadow blobs use 0xA9FF, which forces alpha to one instead of the value.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01JtDhrQ2oyyK7eHHHxyKU9v
+```
+test(rsx): native depth HLSL, packed-depth byte order and B8 remap
+…
+3c98341
+```
+scripts/check_rsx_native_depth.py compiles the production FP decompiler with
+authored TXP/TEX/TXB words and checks the native D24 output: a comparison
+sampler at the unit's own register, individually named samplers with no
+array left, the TXP divide, the clamped reference, the unnormalized-scale
+patch on renamed samplers, TXB fallback and unchanged legacy output. It runs
+the backend's B8 remap helper against the actual crossbar decoder and checks
+source invariants (bind order before the screen-copy rule, views resolved
+after attachment preparation, A5 byte order, typeless attachments). Live
+mutants of the rename, the split declarations, the TXB guard and the old fixed
+B8 mapping fail. Added to both source-audit jobs.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01JtDhrQ2oyyK7eHHHxyKU9v
+```
+Merge main into guest-sampler-state
+…
+e1dbe2f
+```
+One conflict, in render_frame's retirement sequence: main added
+texture_retention_begin_batch() after the checked gpu_pso_retire(). Both
+are kept: gpu_pso_retire(); texture_retention_begin_batch();
+guest_sampler_retire(); so sampler tables still retire after the checked
+PSO retirement and before phase_gpu_collect(), and main's texture budget
+check finds its retirement pair unchanged.
+
+Main's wait_for_gpu() now returns whether the fence retired, and the
+extracted vp_upload_retire() tests it. The sampler-table fixture's stub
+returns 1; vp_upload_retire still applies its own device and fence checks,
+which the fixture's failure modes exercise.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01JtDhrQ2oyyK7eHHHxyKU9v
+```
+Merge guest-sampler-state (with main 9937e30) into native-depth
+…
+e24bffe
+```
+This branch is stacked on robbe1912#248. Merging robbe1912#248's updated head (e1dbe2f,
+which already resolves main 9937e30 against the sampler work) brings in
+current main with no further conflicts.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01JtDhrQ2oyyK7eHHHxyKU9v
+```
+Sample RSX 3D volume textures as Texture3D (robbe1912#272)
+…
+8e1fc4d
+```
+The vehicle shadow FP binds unit 1 as a 3D B8 volume (format dimension
+bits[7:4]=3, depth in CONTROL3[31:20]). The renderer uploaded it as a 2D
+image and sampled .xy, mixing Z slices and dropping the R coordinate.
+
+- Record each unit's depth; volume units (non-cube, uncompressed, depth>1)
+  set bit 16+N of the FP cube mask (RSX_TEX3D=0 disables).
+- Decompiler declares Texture3D for those units and samples .xyz (TXP
+  divides all three by w). A unit cannot be both cube and 3D; alias and
+  unnorm rewrites skip volume units.
+- Upload: 3D Morton or linear-slice decode into a TEXTURE3D resource with a
+  Texture3D SRV; cache lookups, byte budget and checksums include depth.
+  NPOT Morton depth and >256 volumes are rejected with a warning.
+- check_rsx_texture_volume.py: Z-dependent decode, 2D-path negative control
+  and Texture3D/.xyz declarations; retention fixture gains a depth mutant.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01JtDhrQ2oyyK7eHHHxyKU9v
+```
+This was referenced Nov 10, 2026
+Faint outline around vehicle shadow boxes: per-vehicle blob textures don't match RPCS3
+#272
+Closed
+Recover full visibility contract for native camera culling
+#282
+Open
+HammerD72
+requested a review
+from robbe1912
+November 11, 2026 04:23
+robbe1912
+requested changes
+Nov 11, 2026
+View reviewed changes
+robbe1912
+left a comment
+Copy link
+Copy Markdown
+Owner
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Local volume, native-depth, sampler, retention/profile, working-set and depth controls pass. The volume type mask has a configuration-dependent mismatch with the upload/SRV path. Please correct the independent cube/volume gating and cover the combination.
+Comment thread
+vendor/ps3recomp/libs/video/rsx_d3d12_backend.c
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+robbe1912
+added 4 commits
+November 11, 2026 15:45
+fix(rsx): preserve clear write ordering
+41b61b5
+Merge current main into corrected depth sampling
+228ab52
+Merge branch 'codex/fix-hammer-depth' into codex/fix-hammer-volume
+769a283
+fix(rsx): gate cube and volume flags independently
+2cd7363
+robbe1912
+previously approved these changes
+Nov 11, 2026
+View reviewed changes
+robbe1912
+left a comment
+Copy link
+Copy Markdown
+Owner
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+The cube-disable early return is removed and cube bits are gated independently of the volume predicate. Actual source controls pass all four cube/volume environment combinations, including cube-disabled volume uploads. The branch also contains the corrected depth-clear ownership from #271. Volume decoding/decompiler, native-depth, sampler, texture retention/profile, working-set and spill controls pass locally.
+Merge integrated depth dependency into volume fix
+d1257ac
+robbe1912
+dismissed
+their stale review
+November 11, 2026 14:57
+The merge-base changed after approval.
+Hide details
+View details
+robbe1912
+merged commit 2600b5b
+into
+robbe1912:main
+Nov 11, 2026
+3 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+robbe1912
+added a commit
+that referenced
+this pull request
+Nov 11, 2026
+merge: integrate reviewed graphics fixes
+…
+56f34bf
+```
+Refs #302, #271, #307
+```
+This was referenced Nov 11, 2026
+Upload guest texture mip chains behind RSX_TEX_MIPS (#97)
+#312
+Merged
+Honor guest texture sampler state in D3D12
+#97
+Open
+HammerD72
+added a commit
+to HammerD72/motorstorm-mv-recomp
+that referenced
+this pull request
+Nov 12, 2026
+Merge main 2600b5b into tex-lookup-hint (robbe1912#308)
+…
+60a16f2
+```
+Resolves the conflict with robbe1912#307 (3D volume textures), which added
+`depth` to the texture-slot key and to the bytes checksummed.
+
+- The lookup keeps both: the full-key match now includes depth, the
+  hint is still written on a match, and probe counts stay j + 1 (slots
+  examined) for the hinted lookup.
+- The hint check and the RSX_TEX_HINT_VERIFY scan also compare depth.
+  The hint hash has no depth, so a 3D lookup can find a 2D slot's hint;
+  trusting it would skip the scan and miss an existing slot of the right
+  depth (a duplicate upload).
+- check_rsx_texture_profile.py: the mutant anchor follows the new hint
+  check; a new case covers a 3D lookup whose hint names the 2D slot of
+  the same key while the depth-4 slot exists; a second mutant drops the
+  depth term from the hint check and must fail.
+
+Checked on Windows with clang-cl: check_rsx_texture_profile (both
+mutants rejected), check_rsx_texture_retention, check_rsx_texture_volume
+and check_rsx_working_sets pass; rsx_d3d12_backend.c compiles.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+HammerD72
+mentioned this pull request
+Nov 12, 2026
+rsx(d3d12): verified lookup hint for the VP texture cache
+#308
+Merged
+robbe1912
+added a commit
+that referenced
+this pull request
+Nov 13, 2026
+Upload guest texture mip chains behind RSX_TEX_MIPS (#97) (#312)
+…
+d14718d
+```
+* Upload guest texture mip chains behind RSX_TEX_MIPS (#97)
+
+The VP texture path created every 2D and cube resource with one level, so
+guest LOD state (honored since #271) had nothing below level 0 to sample.
+
+RSX_TEX_MIPS=1 (run.py --texture-mips 1, default 0) creates the resource with
+the levels SET_TEXTURE_FORMAT declares, clamped by rsx_texture_mip_chain to
+the halvings the dimensions allow. Each (face, level) is decoded at its own
+layout into the footprint GetCopyableFootprints assigns and copied to its own
+subresource; level 0 keeps its row pitch. The level count joins the cache key
+and slot reuse check, and the retained identity covers every uploaded level
+of each face. srv_write_ex views every level of a non-null resource. Volumes
+stay single-level. [RSXTEXMIP] names the first chained uploads by class.
+
+check_rsx_texture_mips.py covers chain offsets, per-level swizzled/linear/block
+decode, chain identity and level selection with five mutants. The lookup and
+profile fixtures follow the new slot field; the retention check adds a
+levels-ignored mutant. The Windows GPU fixture gains a mips-only phase and
+passes the depth argument added in #307.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01JtDhrQ2oyyK7eHHHxyKU9v
+
+* Cast the explicit adapter in the GPU texture fixture
+
+clang-cl 23 rejects passing IDXGIAdapter* where D3D12CreateDevice takes
+IUnknown* (-Wincompatible-pointer-types is an error there), so the fixture no
+longer compiled. Pass it as IUnknown*, as the API expects.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01JtDhrQ2oyyK7eHHHxyKU9v
+
+* Build the mip-chain check fixture cleanly under GCC 14
+
+The extracted level selection returns -1 for an empty chain, which GCC 14
+rejects inside the fixture's void wrapper (-Wreturn-mismatch is an error
+there). Give the wrapper an int return, untangle a misleadingly indented
+line, build the Linux fixture with -Werror so local runs catch this, and
+count a mutant as killed only when it builds and then fails.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01JtDhrQ2oyyK7eHHHxyKU9v
+
+---------
+
+Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
+Co-authored-by: Robin Fröhlich <r.froehlich.itf@gmail.com>
+```
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+2 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

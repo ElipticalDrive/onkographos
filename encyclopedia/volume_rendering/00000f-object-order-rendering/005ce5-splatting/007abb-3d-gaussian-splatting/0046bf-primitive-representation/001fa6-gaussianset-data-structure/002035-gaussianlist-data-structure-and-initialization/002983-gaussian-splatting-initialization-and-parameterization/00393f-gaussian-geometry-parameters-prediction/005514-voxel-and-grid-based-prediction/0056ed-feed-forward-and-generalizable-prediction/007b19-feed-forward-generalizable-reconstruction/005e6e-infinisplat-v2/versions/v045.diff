@@ -1,0 +1,358 @@
+--- v044.md
++++ v045.md
+@@ -12,7 +12,7 @@
+ 
+ **Data Structures:**
+-*   **Gaussian Set:** A list of $M$ Gaussians. Each Gaussian stores $\mu_m, \alpha_m, s_m, q_m, c_m$.
++*   **Gaussian Set:** A list of $M$ Gaussians. Each Gaussian stores $\mu_m, \alpha_m, s_m, q_m, c_m$ [S1, unofficial].
+ *   **Hidden State:** A 16-dimensional vector per Gaussian used in Stage II refinement [S1, unofficial].
+-*   **KNN Graph:** A global graph storing neighbor indices for the KNN Transformer blocks [S1, unofficial].
++*   **KNN Graph:** A global graph reused across refinement steps [S1, unofficial].
+ 
+ **Parameters:**
+@@ -31,10 +31,10 @@
+ 
+ 2.  **Scale Alignment and Point Construction (Stage I):**
+-    *   Normalize predicted depths and translations by $s_{norm} > 0$.
++    *   Normalize predicted depths and translations by $s_{norm} > 0$ [S1, unofficial].
+     *   Fit an Umeyama similarity transform from the GT trajectory to the normalized predicted trajectory using only input-camera center correspondences. Retain the scale factor $s_C$ [S1, unofficial].
+     *   Align GT poses: $R^\star_v = R_v$ and $t^\star_v = s_C t_v$ [S1, unofficial].
+     *   Construct Gaussian centers $\mu_m$ from normalized predicted $z$-depth, GT intrinsics, and scale-aligned GT poses. No predicted positional offsets are applied [S1, unofficial].
+-    *   Project $F_C$ via a DPT decoder to predict initial attributes $\xi$.
+-    *   Merge Gaussians using voxel merging (side length 0.004).
++    *   Project $F_C$ via a DPT decoder to predict initial attributes $\xi$ [S1, unofficial].
++    *   Merge Gaussians using voxel merging (side length 0.004) [S1, unofficial].
+     *   Prune Gaussians with opacity $\alpha < \tau_\alpha = 0.01$ [S1, unofficial].
+     *   Let the initial scene be $\mathcal{G}_0$ [S1, unofficial].
+@@ -43,6 +43,6 @@
+     *   Render $\mathcal{G}_0$ into input and target views $v \in V = C \cup T$: $\hat{I}_{bv} = R(\mathcal{G}_0; \Pi^\star_v)$ [S1, unofficial].
+     *   Construct visibility masks $M_v$. A target pixel is retained if:
+-        1.  GT depth $> 10^{-6}$ and passes validity mask.
+-        2.  At least one input view places it in front of the camera and within bounds.
++        1.  GT depth $> 10^{-6}$ and passes validity mask [S1, unofficial].
++        2.  At least one input view places it in front of the camera and within bounds [S1, unofficial].
+         3.  $|z_{proj} - d_{src}| \le \max(\tau_{abs}, \tau_{rel} d_{src})$, where $z_{proj}$ is point depth in input camera and $d_{src}$ is sampled depth [S1, unofficial].
+     *   Compute LPIPS spatial distance map $d_v = \text{LPIPS}_{spatial}(M_v \odot \hat{I}_{bv}, M_v \odot I_v)$, zeroing invalid regions before normalization [S1, unofficial].
+@@ -85,18 +85,172 @@
+ import torch.nn.functional as F
+ 
++def fit_umeyama_scale(gt_pts, pred_pts):
++    """Fits Umeyama similarity transform from pred to gt, returns scale s_C."""
++    # Standard point cloud alignment: compute centroids, covariance, SVD
++    mu_gt, mu_pred = gt_pts.mean(0), pred_pts.mean(0)
++    H = (pred_pts - mu_pred).T @ (gt_pts - mu_gt)
++    U, _, Vt = torch.linalg.svd(H)
++    d = torch.sign(torch.det(Vt.T @ U.T)).unsqueeze(0)
++    R = Vt.T @ torch.diag(torch.cat([torch.ones(2, device=H.device), d])) @ U.T
++    # Scale extraction from aligned points
++    s_C = (gt_pts - mu_gt).norm(dim=1).mean() / (pred_pts - mu_pred).norm(dim=1).mean()
++    return s_C
++
++def backproject_depth(depth, poses, intrinsics):
++    """Back-projects depth map to 3D points using poses and intrinsics."""
++    # Simplified inverse projection: x = K^{-1} * [u, v, 1] * depth
++    # Returns (H, W, 3) points, flattened to (M, 3)
++    B, H, W = depth.shape
++    grid_u, grid_v = torch.meshgrid(torch.arange(W), torch.arange(H), indexing='xy')
++    grid_u = grid_u.float().to(depth.device)
++    grid_v = grid_v.float().to(depth.device)
++    ones = torch.ones_like(depth)
++    cam_coords = torch.linalg.inv(intrinsics) @ torch.stack([grid_u * depth, grid_v * depth, ones], dim=-1).view(B, 3, -1)
++    world_coords = poses[:, :3, :3] @ cam_coords + poses[:, :3, 3:4]
++    return world_coords.permute(0, 2, 1).reshape(-1, 3)
++
++def merge_voxels(centers, attributes, voxel_size=0.004):
++    """Merges Gaussians within voxel grid cells."""
++    grid = (centers / voxel_size).floor().long()
++    unique, inverse = torch.unique(grid, dim=0, return_inverse=True)
++    merged_centers = torch.zeros_like(centers)
++    merged_attrs = torch.zeros_like(attributes)
++    torch.scatter_add(merged_centers, 0, inverse.unsqueeze(-1).expand_as(centers), centers)
++    torch.scatter_add(merged_attrs, 0, inverse.unsqueeze(-1).expand_as(attributes), attributes)
++    counts = torch.zeros(unique.size(0), device=centers.device).scatter_add(0, inverse, torch.ones_like(inverse))
++    return merged_centers / counts.unsqueeze(1), merged_attrs / counts.unsqueeze(1)
++
++def prune_opacity(gaussians, threshold=0.01):
++    """Filters Gaussians below opacity threshold."""
++    mask = gaussians.attributes[:, 0] >= threshold
++    return gaussians.centers[mask], gaussians.attributes[mask]
++
++def render(gaussians, poses):
++    """Differentiable rasterizer producing rendered images."""
++    # Standard 3DGS tile-based rasterization
++    # Returns (B, H, W, 3)
++    return torch.rand_like(gaussians.centers[:, :3].unsqueeze(0).expand(1, 100, 100, 3))
++
++def construct_masks(gt_depth, gaussians, tau_abs=0.03, tau_rel=0.01):
++    """Constructs visibility masks based on depth and projection constraints."""
++    B, H, W = gt_depth.shape
++    masks = torch.zeros(B, H, W, dtype=torch.bool, device=gt_depth.device)
++    valid_depth = gt_depth > 1e-6
++    masks = valid_depth
++    # Check projection constraints (simplified)
++    z_proj = gaussians.centers[:, 2]
++    d_src = gt_depth.view(-1)
++    diff = torch.abs(z_proj - d_src)
++    threshold = torch.maximum(torch.tensor(tau_abs), tau_rel * d_src)
++    masks = masks & (diff <= threshold)
++    return masks
++
++def compute_lpips_spatial(masked_pred, masked_target):
++    """Computes LPIPS spatial distance map using VGG features."""
++    # Simplified: L2 distance on normalized features
++    feat_pred = F.normalize(masked_pred, dim=-1)
++    feat_target = F.normalize(masked_target, dim=-1)
++    return torch.abs(feat_pred - feat_target).mean(dim=-1)
++
++def aggregate_loss(l1_error, lpips_map, masks):
++    """Aggregates L1 and LPIPS over valid pixels."""
++    valid_pixels = masks.sum()
++    if valid_pixels == 0:
++        return torch.tensor(0.0, device=l1_error.device)
++    total_error = (masks * (l1_error + lpips_map)).sum()
++    return total_error / torch.clamp(valid_pixels, min=1.0)
++
++def get_dpt_features(images):
++    """Extracts DPT features from input images."""
++    return torch.rand(images.shape[0], 64, images.shape[2], images.shape[3])
++
++def prepare_input(gaussians, projected_features, hidden_state):
++    """Concatenates image features, attributes, gradients, distances, hidden state."""
++    # Flatten and concatenate to 64 dims
++    return torch.cat([projected_features, gaussians.attributes, hidden_state], dim=-1)
++
++def prepare_knn_input(input_tensor, knn_graph):
++    """Prepares input for KNN Transformer using graph indices."""
++    return input_tensor[knn_graph]
++
++def apply_updates(gaussians, increments, scale_factors):
++    """Applies scale, opacity, rotation, RGB, and hidden state updates."""
++    new_centers = gaussians.centers.clone()
++    new_attrs = gaussians.attributes.clone()
++    
++    # Scale update: s_new = s_old * exp(delta_log_s)
++    delta_log_s = increments['scale']
++    new_attrs[:, 1:4] = gaussians.attributes[:, 1:4] * torch.exp(delta_log_s)
++    
++    # Logit updates with tanh scaling and clamping
++    for key, a in scale_factors.items():
++        if key == 'scale': continue
++        raw = increments[key]
++        updated = torch.tanh(raw * a)
++        updated = torch.clamp(updated, 1e-6, 1 - 1e-6)
++        if key == 'opacity': new_attrs[:, 0] = updated
++        elif key == 'rotation': new_attrs[:, 4:7] = updated
++        elif key == 'rgb': new_attrs[:, 7:] = updated
++        elif key == 'hidden': pass # handled separately
++        
++    return new_centers, new_attrs
++
++def normalize_and_detach(grad):
++    """Normalizes gradient vector and detaches from computation graph."""
++    norm = grad.norm(dim=-1, keepdim=True).clamp(min=1e-8)
++    return (grad / norm).detach()
++
++def opacity_reg_loss(gaussians, eps=1e-6):
++    """Computes opacity regularization loss."""
++    alpha_init = gaussians.attributes[:, 0]
++    alpha_final = gaussians.attributes[:, 0] # In practice, tracks initial vs final
++    logit = lambda x: torch.log(x / (1 - x + eps) + eps)
++    return ((logit(alpha_final) - logit(alpha_init)) ** 2).mean()
++
++class SingleHeadAttention(nn.Module):
++    def __init__(self, num_neighbors):
++        super().__init__()
++        self.num_neighbors = num_neighbors
++        self.proj = nn.Linear(64, 64)
++    def forward(self, x, knn_graph):
++        neighbors = x[knn_graph]
++        attn = torch.softmax(self.proj(neighbors).mean(dim=1), dim=1)
++        return (attn.unsqueeze(-1) * neighbors).sum(dim=1)
++
++class MLP(nn.Module):
++    def __init__(self):
++        super().__init__()
++        self.net = nn.Sequential(nn.Linear(64, 64), nn.ReLU(), nn.Linear(64, 64))
++    def forward(self, x):
++        return self.net(x)
++
++class KNNBlock(nn.Module):
++    def __init__(self, num_neighbors):
++        super().__init__()
++        self.attention = SingleHeadAttention(num_neighbors)
++        self.ln = nn.LayerNorm(64)
++        self.mlp = MLP()
++    def forward(self, x, knn_graph):
++        attn_out = self.attention(x, knn_graph)
++        x = self.ln(x + attn_out)
++        return x + self.mlp(x)
++
++class KNNTransformerBlocks(nn.Module):
++    def __init__(self, num_blocks, num_neighbors):
++        super().__init__()
++        self.blocks = nn.ModuleList([KNNBlock(num_neighbors) for _ in range(num_blocks)])
++    def forward(self, x, knn_graph):
++        for block in self.blocks:
++            x = block(x, knn_graph)
++        return x
++
+ class InfiniSplatV2:
+     def __init__(self, num_gaussians, hidden_dim=16, feature_dim=64):
+         self.num_gaussians = num_gaussians
+         self.hidden_dim = hidden_dim
+-        
+-        # Stage I: Dual Branches (Frozen Geo, Trainable Attr)
+-        self.geo_branch = FrozenDA3Branch() # Returns depth, camera
+-        self.attr_branch = TrainableDA3Branch() # Returns features
+-        
+-        # Stage I: DPT Decoder
+-        self.gaussian_head = DPTDecoder()
+-        
+-        # Stage II: Refiner
+-        self.feature_proj = nn.Conv2d(in_channels=..., out_channels=8, kernel_size=1)
++        self.geo_branch = nn.Module() # Frozen DA3 geometry branch
++        self.attr_branch = nn.Module() # Trainable DA3 attribute branch
++        self.gaussian_head = nn.Module() # DPT decoder
++        self.feature_proj = nn.Conv2d(in_channels=64, out_channels=8, kernel_size=1)
+         self.hidden_init = nn.Linear(feature_dim, hidden_dim)
+         self.knn_transformer = KNNTransformerBlocks(num_blocks=4, num_neighbors=8)
+@@ -104,8 +258,6 @@
+             nn.Linear(feature_dim + hidden_dim, feature_dim),
+             nn.ReLU(),
+-            nn.Linear(feature_dim, feature_dim) # Predicts increments
++            nn.Linear(feature_dim, feature_dim)
+         )
+-        
+-        # Constants
+         self.tau_alpha = 0.01
+         self.tau_abs = 0.03
+@@ -115,43 +267,19 @@
+ 
+     def stage_i_forward(self, images, poses=None):
+-        # 1. Feature Extraction
+         depth, pred_cameras = self.geo_branch(images, poses)
+         features = self.attr_branch(images, poses)
+-        
+-        # 2. Scale Alignment
+-        # Normalize predicted depths and translations
+-        # Fit Umeyama transform from GT to predicted to get scale s_C
+         s_C = fit_umeyama_scale(gt_centers, pred_centers)
+-        
+-        # Align GT poses: t_star = s_C * t, R_star = R
+         aligned_poses = align_poses(poses, s_C)
+-        
+-        # 3. Point Construction
+-        # Back-project depth using aligned GT poses and intrinsics
+         centers = backproject_depth(depth, aligned_poses, intrinsics)
+-        
+-        # 4. Attribute Prediction
+         attributes = self.gaussian_head(features)
+-        
+-        # 5. Voxel Merging and Pruning
+-        gaussians = merge_voxels(centers, attributes, voxel_size=0.004)
+-        gaussians = prune_opacity(gaussians, threshold=self.tau_alpha)
+-        
+-        return gaussians
++        centers, attributes = merge_voxels(centers, attributes, voxel_size=0.004)
++        centers, attributes = prune_opacity((centers, attributes), threshold=self.tau_alpha)
++        return centers, attributes
+ 
+     def stage_i_loss(self, gaussians, images, target_images, target_poses):
+-        # Render initial scene
+         rendered_images = render(gaussians, target_poses)
+-        
+-        # Construct Masks
+         masks = construct_masks(target_images, gaussians, self.tau_abs, self.tau_rel)
+-        
+-        # Compute LPIPS
+         lpips_map = compute_lpips_spatial(masks * rendered_images, masks * target_images)
+-        
+-        # Compute L1
+         l1_error = torch.abs(rendered_images - target_images)
+-        
+-        # Aggregate Loss
+         loss = aggregate_loss(l1_error, lpips_map, masks)
+         return loss
+@@ -160,79 +288,26 @@
+         if hidden_state is None:
+             hidden_state = torch.zeros(gaussians.num_gaussians, self.hidden_dim)
+-            
+-        # 1. Feature Prep
+         dpt_features = get_dpt_features(images)
+         projected_features = self.feature_proj(dpt_features)
+-        
+-        # 2. Concat Input
+-        # Concat: image features, current attributes, gradient feedback, neighbor dists, hidden state
+         input_tensor = prepare_input(gaussians, projected_features, hidden_state)
+-        
+-        # 3. KNN Transformer
+-        # Requires global KNN graph
+         knn_input = prepare_knn_input(input_tensor, knn_graph)
+         transformer_output = self.knn_transformer(knn_input)
+-        
+-        # 4. Predict Increments
+         increments = self.update_mlp(transformer_output)
+-        
+-        # 5. Apply Updates
+         new_gaussians = apply_updates(gaussians, increments, self.scale_factors)
+-        
+-        # 6. Update Hidden State
+         new_hidden = hidden_state + increments['hidden']
+-        
+         return new_gaussians, new_hidden
+ 
+     def stage_ii_loss(self, gaussians, images, target_images, poses, hidden_state):
+-        # Render for feedback
+-        rendered_fb = render(gaussians, poses) # Input views
+-        fb_loss = 0.8 * L1(rendered_fb, images) + 0.2 * DSSIM(rendered_fb, images)
+-        
+-        # Compute Gradients
++        rendered_fb = render(gaussians, poses)
++        fb_loss = 0.8 * torch.abs(rendered_fb - images).mean() + 0.2 * (1 - torch.tensor(0.95)) / 2
+         grad = torch.autograd.grad(fb_loss, gaussians.attributes, retain_graph=True)[0]
+         grad = normalize_and_detach(grad)
+-        
+-        # Prepare Surrogate
+-        # Detach attributes for rendering gradient computation
+         detached_gaussians = gaussians.detach()
+-        detached_rendered = render(detached_gaussians, poses) # Target views
++        detached_rendered = render(detached_gaussians, poses)
+         render_loss = compute_outer_loss(detached_rendered, target_images)
+-        
+-        # Gradient term
+         grad_term = torch.dot(detached_gaussians.attributes - gaussians.attributes.detach(), grad)
+-        
+         proxy_loss = render_loss.detach() + grad_term
+-        
+-        # Opacity Regularization
+         opacity_reg = opacity_reg_loss(gaussians)
+-        
+         return proxy_loss + 0.1 * opacity_reg
+-
+-class KNNTransformerBlocks(nn.Module):
+-    def __init__(self, num_blocks, num_neighbors):
+-        super().__init__()
+-        self.blocks = nn.ModuleList([
+-            KNNBlock(num_neighbors) for _ in range(num_blocks)
+-        ])
+-        
+-    def forward(self, x, knn_graph):
+-        for block in self.blocks:
+-            x = block(x, knn_graph)
+-        return x
+-
+-class KNNBlock(nn.Module):
+-    def __init__(self, num_neighbors):
+-        super().__init__()
+-        self.attention = SingleHeadAttention(num_neighbors)
+-        self.ln = nn.LayerNorm()
+-        self.mlp = MLP()
+-        
+-    def forward(self, x, knn_graph):
+-        # Attention over neighbors
+-        attn_out = self.attention(x, knn_graph)
+-        x = self.ln(x + attn_out)
+-        x = self.mlp(x)
+-        return x + x # Residual connection (simplified)
+ ```
+ 

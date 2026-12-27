@@ -1,0 +1,77 @@
+# Octree-TS：带八叉树 LoD 的 Triangle Splatting
+
+Structured Triangle Splatting with an octree level-of-detail hierarchy. 北京大学《几何计算前沿》课程项目（2026 年春），孙海铭、马达。
+
+[Triangle Splatting](https://github.com/trianglesplatting/triangle-splatting) 把场景表示成一堆没有层级的三角形：所有面片处在同一层，近景细面片和远景大面片抢同一份梯度，容易在空中长出浮空面片，镜头拉远时又要把几百万个小面片全部投影一遍。本项目参考 [Octree-GS](https://github.com/city-super/Octree-GS) 的做法，在不引入任何 MLP 的前提下，给 TS 加上显式的八叉树层级：
+
+- 每个三角形带 `_level` / `_hide_level` 两个整型标签，记录它属于哪一层、被哪一层的子代替换（`scene/triangle_model.py`）；
+- 初始化时按 Octree-GS 的多层体素化对 SfM 点云建 0 到 `init_level` 层（`octree_sample`）；
+- 致密化时父三角形不再删除，而是保留在金字塔里、标上 `hide_level = l + 1`（HLOD 父代保留，`add_new_gs` / `recalibrate_levels`）；
+- 渲染前按相机到面片的距离选层：`l = clamp(⌊log2(d/τ)⌋ + l_base, 0, L_max)`，只把被选中的层送进 CUDA 光栅化器（`set_lod_mask`；`--dist2level progressive` 时父子代按小数部分交叉淡入淡出）；
+- 修了引入 LoD 掩码之后原版裁剪逻辑的统计量问题：梯度均值和可见次数按「该面片实际被选中的次数」归一化，而不是全局步数，否则休眠中的面片会被 `_weed_out` 误删，训练在 7k 步后停滞；
+- 顺手修了 PyTorch 2.6 的 `weights_only` 反序列化报错。
+
+新增的 14 个命令行参数在 `arguments/__init__.py`（`--use_octree --fork --levels --init_level --extend --lod_tau --octree_tri_scale --base_layer --dist_ratio --dist2level --progressive --coarse_iter --coarse_factor --sh_perturb --visible_threshold`）。
+
+## 结果
+
+Mip-NeRF 360 的四个场景，30k 步，RTX 5080（16 GB），测试集为官方划分、未参与训练的相机。完整表格和分析见 [`docs/octree_ts_report.pdf`](docs/octree_ts_report.pdf)。
+
+| 场景 | 方法 | PSNR ↑ | SSIM ↑ | LPIPS ↓ | 终态图元数 | 训练时长 |
+|---|---|---|---|---|---|---|
+| bicycle | TS | 25.273 | 0.7488 | 0.2725 | 98.6 万 | 19′15″ |
+| | Octree-TS | **26.985** | **0.8286** | **0.2022** | 249.3 万 | 26′41″ |
+| garden | TS | 26.277 | 0.7916 | 0.2235 | 49.8 万 | 16′28″ |
+| | Octree-TS | **26.870** | **0.8212** | **0.1907** | 105.7 万 | 20′50″ |
+| bonsai | TS | 31.503 | 0.9369 | 0.1875 | 48.5 万 | 16′05″ |
+| | Octree-TS | **33.105** | **0.9528** | **0.1485** | 148.1 万 | 20′12″ |
+| room | TS | 31.833 | 0.9192 | 0.2124 | 24.4 万 | 14′10″ |
+| | Octree-TS | **32.774** | **0.9317** | **0.1809** | 77.5 万 | 17′35″ |
+| 平均 | TS | 28.722 | 0.8491 | 0.2240 | | |
+| | Octree-TS | **29.934** | **0.8836** | **0.1806** | | |
+
+四个场景平均 PSNR +1.21 dB，LPIPS −19.4%。代价也写清楚：同一个 `--max_shapes` 下八叉树最终积累的图元是原版的 2 到 3 倍（父代保留、一分四净增 4），训练时长多 24%–38%；固定中距离视角下 LoD 掩码只剔掉 12%–26% 的面片，加上 Python 侧每帧约 4.5 ms 的选层计算，测试帧率低于原版（bicycle 58 vs 106 FPS）。远距离视角下会好得多，但当前评估协议没有覆盖。
+
+## 环境
+
+Python 3.10 + PyTorch 2.6（CUDA 12.4），Windows 11 和 Linux 都试过。
+
+```bash
+conda create -n octree-ts python=3.10 -y && conda activate octree-ts
+pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu124
+pip install plyfile tqdm scipy wandb opencv-python scikit-learn lpips
+pip install -e submodules/simple-knn
+pip install -e triangle_renderer
+```
+
+两个 CUDA 扩展需要本机有 CUDA Toolkit 和 C++ 编译器（Windows 用 MSVC x64，Linux 用 gcc/g++）。
+
+## 数据
+
+[Mip-NeRF 360](https://jonbarron.info/mipnerf360/)，标准 COLMAP 目录（`images/`、`images_2/`、`sparse/0/`）。户外场景（bicycle、garden）加 `--outdoor` 并用 `--resolution 2` 或 `4`；室内场景（bonsai、room）加 `--no_dome`。
+
+## 运行
+
+```bash
+# 训练（八叉树版；去掉 --use_octree 及其后的参数就是原版 TS 对照组）
+python train.py -s data/bicycle -m output/bicycle_octree_1m --iterations 30000 \
+  --use_octree --fork 2 --levels -1 --init_level -1 --lod_tau 16 --octree_tri_scale 0.75 \
+  --dist2level round --progressive --max_shapes 1000000 --outdoor
+
+# 渲染测试相机
+python render.py -s data/bicycle -m output/bicycle_octree_1m --skip_train --eval
+
+# PSNR / SSIM / LPIPS
+python metrics.py -m output/bicycle_octree_1m
+```
+
+训练好的模型（每个场景 100–300 MB）没有放进仓库。
+
+## 分工
+
+- 孙海铭：算法设计与实现（层级标签、HLOD 父代保留细分、动态选层、层感知统计修复、训练管线改造），实验设计与分析，报告方法、实验与结论部分。
+- 马达：Windows 下 CUDA 扩展编译与 PyTorch 2.6 兼容性问题，Baseline 四个场景的训练、渲染与指标采集，`_weed_out` 修复的定位与验证，报告 Related Work 与实验设置部分。
+
+## 致谢与许可
+
+代码基于 [trianglesplatting/triangle-splatting](https://github.com/trianglesplatting/triangle-splatting)，八叉树部分改自 [city-super/Octree-GS](https://github.com/city-super/Octree-GS)。许可见 `LICENSE.md` 与 `LICENSE_GS.md`（沿用上游，非商业研究用途）。

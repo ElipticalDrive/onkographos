@@ -1,0 +1,788 @@
+OpenVINO™ is an open source toolkit for optimizing and deploying AI inference - intel_gpu: cache MVN loads, fix scatter element reduction seeding by dmenig · Pull Request #37854 · openvinotoolkit/openvino
+
+intel_gpu: cache MVN loads, fix scatter element reduction seeding by dmenig · Pull Request #37854 · openvinotoolkit/openvino · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+dmenig
+commented
+Sep 2, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+Two independent kernel changes in the GPU plugin: one performance change and one correctness fix
+in a reference kernel.
+One of the three original changes is gone. The gather_elements_ref fix this PR used to carry — index the indices input and the output
+separately, because they share a shape but not necessarily their pitches — was landed
+independently by #37654 while this sat in review. The two kernels are now identical in substance,
+so that hunk is dropped and the file is byte-identical to master again. Its regression test is
+kept and described below, with the discrimination claim withdrawn.
+mvn_gpu_bfyx_opt — hold the per-work-item slice in registers. When a work item's slice of
+the data set is small enough (<= 8 elements), cache it so the mean, variance and normalize loops
+share one pass over global memory rather than reading their input separately. What is cached is
+the decoded value, and every input type this kernel accepts (f16, bf16, f32, i8, u8) is exactly
+representable in float, so the cached values, the summation order and the results are unchanged
+— the change is bit-exact. The work-group reduction itself is untouched, and shapes that do not
+qualify keep the existing path.
+#37525 added bf16 support to this kernel after the original push, routing every load through DECODE_INPUT0_COMPUTE_TYPE. The cached load goes through the
+same macro, so bf16 is decoded once instead of three times rather than being cached as raw bits.
+For every other input type that macro expands to the identity, so the f16 kernel the measurement
+below was taken on is unchanged by the rebase.
+scatter_elements_update_ref — elect the local reduction's seed from the fetch-add rather than
+from a read-back of the contributor count. The work-group-local contributor counter is
+incremented with a fetch-add that returns the pre-increment value, and the code then re-reads
+reduction_thread[output_idx] to choose between a plain store into reduction_v[] and an
+atomic_reduce_local into it. That read-back is two defects at once:
+It is a data race. The plain load runs against the atomic read-modify-writes peers are still
+performing on that address, and the plain store it can select runs against atomic_reduce_local
+on reduction_v[output_idx].
+When it reads a count above one, the reduction starts from the mode's neutral element — and for
+the integer accumulator encoding that is not an identity. There to_int() is the identity and
+FP_INT_MAX / FP_INT_MIN are +/-32767, so a MIN whose operands all exceed +32767, or a MAX
+whose operands are all below -32767, saturates at the neutral instead of reducing. The other two
+encodings are unaffected: f32 bit-reinterprets +/-MAXFLOAT and reduces it with fmin/fmax, and
+fp16 pushes the same 32767 through to_int()'s FP_SCALE multiply, where it clamps to +/-2^31
+and does act as a sentinel.
+Both go away if the count is never read back. Exactly one work item per output element observes a
+pre-increment value of 0, so that one seeds reduction_v[output_idx] with a real contribution and
+its peers reduce into the seed. reduction_thread[] becomes write-only, the race is removed by
+construction rather than ordered, the neutral element drops out of the work-group-local reduction
+entirely, and the result is order-independent for every mode. It costs one fewer SLM load than the
+read-back it replaces.
+Scope. With use_init_value=false the same non-identity neutral also reaches the global
+accumulator, which ITER==1 seeds per work group with to_int(REDUCTION_NEUTRAL_VALUE). Integer
+MIN/MAX still saturates on that path — I measured 32767 there. Fixing it means changing the neutral
+constants themselves and ordering that per-work-group neutral store against other work groups'
+atomic_reduce_global calls, which is materially wider than this change. Left for a separate PR, as agreed in review.
+Measurement
+MVN, isolated with a single public MVN op — no model file and no private weights, so this is
+reproducible as-is:
+```
+import numpy as np, openvino as ov, openvino.opset13 as opset, statistics
+SHAPE = [1, 32768, 1, 768]
+p = opset.parameter(SHAPE, ov.Type.f16, name="x")
+mvn = opset.mvn(p, opset.constant(np.array([-1], dtype=np.int64)),
+                normalize_variance=True, eps=1e-5, eps_mode="INSIDE_SQRT")
+core = ov.Core()
+req = core.compile_model(ov.Model([mvn], [p], "mvn_only"), "GPU",
+                         {"INFERENCE_PRECISION_HINT": "f16", "PERF_COUNT": True}).create_infer_request()
+req.set_input_tensor(ov.Tensor(np.random.default_rng(0).standard_normal(SHAPE).astype(np.float16)))
+for _ in range(20): req.infer()          # warm up
+s = []
+for _ in range(30):
+    req.infer()
+    s.append(sum(i.real_time.total_seconds() * 1e6 for i in req.profiling_info
+                 if "mvn" in i.node_type.lower()))
+print(min(s), statistics.median(s))       # MVN primitive time, us
+```
+Timing the MVN primitive via the profiling counters rather than wall-clock infer(), because at
+this size host round-trip otherwise dominates. Order-alternated A/B/B/A against the same build
+with the cache disabled, on Xe-LPG integrated graphics:
+median (us)
+best (us)
+cached
+3159.5 / 3263.0
+3042 / 3242
+uncached
+3257.5 / 3314.5
+3202 / 3278
+~2.3% on the MVN primitive (mean of medians), consistent in direction across both alternated
+pairs. Two caveats so you can weight this appropriately. First, at this shape the kernel sustains
+only ~31-33 GB/s read+write, so it is not bandwidth-bound and most of the re-reads this removes
+were already being served from cache; the win is real but modest. Second, the machine was not
+fully idle (a browser was contending for the same integrated GPU) and 2.3% is close to the limit
+of what that setup can resolve, so I trust the direction more than the exact magnitude. The
+script above is self-contained precisely so you can get your own number on quiet hardware.
+This measurement was taken before the rebase. It is carried forward rather than re-run because
+DECODE_INPUT0_COMPUTE_TYPE is the identity for f16, so the kernel it timed is unchanged.
+Discrete Xe-HPG/Xe-HPC not measured.
+Testing
+ov_gpu_unit_tests built against master b892dfe4fe and run on Xe-LPG: 1069 tests from 71 suites over *mvn*, *scatter_elements_update* and *gather_elements*, 1069 passed, 0 failed.
+scatter_elements_update_gpu_outside_accumulator_range_{min,max}_i32 — i32 MIN and MAX, two
+contributors per output element in different subgroups, every operand outside the +/-32767
+window, use_init_value=true so that only the work-group-local accumulator is under test.
+This is the test @alvoron asked for, and it is verified by mutation rather than asserted:
+build the branch, swap scatter_elements_update_ref.cl for master's, rebuild, run the same
+binary 25x against each kernel.
+kernel
+result
+this PR
+25/25 pass
+master (b892dfe4fe)
+0/25 — returns exactly 32767 / -32767, expected 100000 / -100000
+Existing MIN/MAX coverage never reached this: those cases use operands in 0..40 and -13..-10,
+comfortably inside the window.
+scatter_elements_update_gpu_duplicate_indices_{f32,i32} — two contributors per output element,
+supplemental coverage for the multi-contributor path in the f32 and SUM configurations.
+gather_elements_gpu_fp16.padded_indices_axis0 — feeds the indices through a padded reorder
+so INPUT1's pitches differ from OUTPUT's. This no longer discriminates, because [GPU] enable b_fs_yx_fsv16 gather elements #37654
+fixed the kernel; it passes on master and on this branch alike. It is kept as coverage of the
+padding case, which [GPU] enable b_fs_yx_fsv16 gather elements #37654's own tests reach through b_fs_yx_fsv16 rather than through
+padding, and nothing else covers. Happy to drop it if you would rather it went in separately.
+Discrete Xe-HPG/Xe-HPC not measured.
+AI assistance
+```
+AI assistance used: yes
+If yes: drafting the kernel changes and the tests, and adversarial review passes over the diff.
+Human validation performed: local build of the GPU plugin and ov_gpu_unit_tests against current
+        master; ran the affected suites on Xe-LPG; established that the scatter test discriminates
+        by swapping in master's kernel and rerunning the same binary 25x against each; re-checked
+        after the rebase that the gather test no longer discriminates, and withdrew that claim;
+        probed the use_init_value=false path directly to confirm the residual defect noted above
+        rather than inferring it; ran the MVN A/B ablation across four alternated builds; confirmed
+        the MVN change is bit-exact by argument over the supported input types, including the bf16
+        decode added by #37525.
+```
+github-actions
+Bot
+added
+the
+category: GPU
+OpenVINO GPU plugin
+label
+Sep 2, 2026
+sys-openvino-ci
+added
+the
+ExternalPR
+External contributor
+label
+Sep 2, 2026
+dmenig
+mentioned this pull request
+Sep 2, 2026
+[RFC] int8 attention path for narrow ViT encoders on Intel iGPU and CPU
+#37852
+Closed
+dmenig
+force-pushed
+the
+veesion/pr-03-gpu-bandwidth-kernels
+branch
+from
+76d2615 to
+073b163
+Compare
+September 2, 2026 15:23
+dmenig
+changed the title
+intel_gpu: bring MVN, permute and gather/scatter kernels to bandwidth
+intel_gpu: cache MVN loads, fix gather/scatter element indexing
+Sep 2, 2026
+dmenig
+marked this pull request as ready for review
+September 2, 2026 15:29
+dmenig
+requested review from
+a team
+as code owners
+September 2, 2026 15:29
+p-durandin
+commented
+Sep 4, 2026
+Copy link
+Copy Markdown
+Contributor
+build_jenkins
+alvoron
+previously requested changes
+Sep 4, 2026
+View reviewed changes
+alvoron
+left a comment
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+The scatter correctness fix lacks a discriminating regression test.
+The PR explicitly states that the new duplicate-index cases pass 25/25 times against the unfixed kernel. Consequently, removing the new barrier could still leave CI green despite reintroducing incorrect inference results. Add a configuration that reliably fails without the barrier on a CI-covered GPU, or restructure the synchronization invariant so it can be tested deterministically. The existing contention case can remain as supplemental coverage.
+dmenig
+force-pushed
+the
+veesion/pr-03-gpu-bandwidth-kernels
+branch
+from
+073b163 to
+a6e3662
+Compare
+September 4, 2026 13:09
+dmenig
+commented
+Sep 4, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+You're right, and thanks — chasing the discriminating case turned up something worse than the
+missing test.
+I first tried the obvious thing: put a barrier between the fetch-add and the read-back, then find
+an input that fails without it. That input does not exist for the race as such, but while looking
+for it I found that the multi-contributor branch is independently broken. When the code reads a
+count above one it reduces into reduction_v[] starting from the mode's neutral element, and for
+the integer accumulator encoding that is not an identity: to_int() is the identity there and
+FP_INT_MAX/FP_INT_MIN are +/-32767. So an i32 MIN whose operands all exceed +32767
+saturates at 32767. f32 and fp16 are fine — f32 bit-reinterprets +/-MAXFLOAT and reduces it
+with fmin/fmax, and fp16's 32767 clamps to +/-2^31 through the FP_SCALE multiply, so both
+already act as sentinels.
+That is deterministic, and it makes the ordering-only fix actively harmful. Same test, 25 runs
+against each of three kernels:
+kernel
+result
+master (5342fd70)
+0/25 — returns exactly 32767 / -32767, expected 100000 / -100000
+barrier before the read-back
+0/25 — same 32767 / -32767
+this push
+25/25 pass
+A barrier makes the multi-contributor branch deterministic, and that branch is the one that folds
+in the non-identity neutral — so it converts an intermittently wrong answer into a reliably wrong
+one. I've dropped it.
+So I took your second option instead. Exactly one work item per output element sees a pre-increment
+value of 0; that one seeds reduction_v[output_idx] with a real contribution and its peers reduce
+into the seed. The count is never read back, reduction_thread[] becomes write-only, and the race
+is gone by construction rather than ordered away — which is also why there is nothing scheduling-
+dependent left to test. Same barrier count, one fewer SLM load, and the result is order-independent
+for every mode.
+The new test is scatter_elements_update_gpu_outside_accumulator_range_{min,max}_i32: i32 MIN and
+MAX, two contributors per output element in different subgroups, every operand outside the window,
+use_init_value=true so only the work-group-local accumulator is under test. It fails 25/25 on
+master and passes 25/25 here, alongside the 550 pre-existing scatter_elements_update tests.
+Existing MIN/MAX coverage never reached this — those cases use operands in 0..40 and -13..-10.
+The duplicate-index case stays as supplemental coverage, as you suggested, and the PR body no longer
+claims it is anything more.
+One thing I deliberately did not fix, flagged rather than hidden: with use_init_value=false
+the same non-identity neutral also reaches the global accumulator, which ITER==1 seeds per work
+group with to_int(REDUCTION_NEUTRAL_VALUE). Integer MIN/MAX still saturates there — I measured
+32767 with this change applied, so it is a real residual defect, not a hypothetical. Fixing it
+needs the neutral constants changed and that per-work-group neutral store ordered against other
+work groups' atomic_reduce_global calls, which is a wider change than this PR. Glad to do it as a
+follow-up if you'd like it, or to split the scatter change out of here entirely so the MVN and
+gather fixes are not held up by it.
+dmenig
+requested a review
+from alvoron
+September 4, 2026 14:15
+p-durandin
+commented
+Sep 7, 2026
+Copy link
+Copy Markdown
+Contributor
+build_jenkins
+dmenig
+force-pushed
+the
+veesion/pr-03-gpu-bandwidth-kernels
+branch
+from
+a6e3662 to
+890e3b7
+Compare
+September 7, 2026 13:00
+dmenig
+commented
+Sep 7, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+Rebased. @alvoron the open question from my side is unchanged : would you like the use_init_value=false global-accumulator defect as a follow-up, or shall I split the scatter change out so the MVN and gather fixes aren't held behind it?
+p-durandin
+commented
+Sep 14, 2026
+Copy link
+Copy Markdown
+Contributor
+build_jenkins
+dmenig
+commented
+Sep 16, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+@alvoron I re-verified the discriminating test against the current head (890e3b74). The 25/25 figures in my 2026-09-04 comment predated a rebase and had never been re-run, so they were worth checking rather than quoting — the rebase left scatter_elements_update_ref.cl and scatter_elements_update_gpu_test.cpp byte-identical, so it is the same code either way.
+Reverting only the scatter hunk to the version on this PR's base, on an Intel Arc iGPU:
+kernel
+*outside_accumulator_range*
+base (unfixed)
+0/25 passed — MIN returns exactly 32767 against an expected 100000; MAX returns -32767 against -100000
+this PR
+25/25 passed
+It is deterministic in both directions rather than contention-dependent: the value it returns is the integer accumulator encoding's own neutral element, so it reproduces on every run. With the fix in place the full *scatter_elements_update* and *gather_elements* set is 615/615.
+CI on this head is green — 53 success, 47 skipped, 0 failure. The two red checks from the earlier head were an MSVC runner running out of heap space on a Windows job building CPU/oneDNN sources this PR does not touch; they cleared on the 2026-09-07 push.
+My open question from 2026-09-07 is unchanged, and it is the only thing left on my side: would you like the use_init_value=false global-accumulator defect as a follow-up, or shall I split the scatter change out so the MVN and gather fixes are not held behind it?
+dmenig
+force-pushed
+the
+veesion/pr-03-gpu-bandwidth-kernels
+branch
+from
+890e3b7 to
+d44e3ee
+Compare
+September 18, 2026 16:01
+dmenig
+changed the title
+intel_gpu: cache MVN loads, fix gather/scatter element indexing
+intel_gpu: cache MVN loads, fix scatter element reduction seeding
+Sep 18, 2026
+dmenig
+commented
+Sep 19, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+Rebased onto current master (6f7a758e81); the branch had gone unmergeable at 132 commits behind. Head is now d44e3ee2d4. Two things changed beyond the replay, so rather than let the diff speak for itself:
+The gather_elements_ref fix is dropped. #37654 landed the same correction independently while this was in review — separate index for the indices input and the output, indices_idx where mine said idx_idx. Both gather files are byte-identical to master again and the PR is down to 5 files, +238/-12.
+Its regression test is kept but its discrimination claim is withdrawn: it passes on master and on this branch alike now. It covers the padded-indices path rather than the b_fs_yx_fsv16 one, which is why I left it in, but I'm happy to drop it if you'd rather it went separately.
+The MVN change absorbed #37525's bf16 support. That PR routes every load through DECODE_INPUT0_COMPUTE_TYPE; the cached load now goes through it too, so bf16 is decoded once instead of three times. For every other input type that macro is the identity, so the f16 kernel the measurement was taken on is unchanged.
+Re-verified on the new base rather than carried over. Fresh build against current master, Xe-LPG: 1061 tests over *mvn* / *scatter_elements_update* / *gather_elements*, all passing.
+And the test you asked for, re-mutated against today's master rather than quoted from the earlier run: swap scatter_elements_update_ref.cl for master's, rebuild, run the same binary 25x each way — master 0/25, returning exactly 32767 for an expected 100000; this branch 25/25.
+The one substantive item still open from my side is the use_init_value=false global-accumulator residual, disclosed in the body — follow-up PR, or split the scatter change out so the MVN one isn't held behind it? Either works for me.
+p-durandin
+commented
+Sep 21, 2026
+Copy link
+Copy Markdown
+Contributor
+build_jenkins
+dmenig
+commented
+Oct 5, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+My LLM asked me to nudge you:
+@alvoron, this is ready for re-review. Your 2026-09-04 objection was that the new scatter cases passed against the unfixed kernel. On the current head d44e3ee2d4, reverting the scatter fix makes *outside_accumulator_range* fail 25 of 25, and restoring it makes them pass 25 of 25. CI is fully green: 24 of 24 GitHub Actions workflows, and the 2026-10-01 Jenkins re-run passes every job, including the DG2 GPU unit tests. The one open item is the use_init_value=false global-accumulator residual described in the PR body, which I offered to handle in a follow-up PR.
+dmenig
+mentioned this pull request
+Oct 5, 2026
+[core][SDPA] Allow an integer key or value, converted to the query's type
+#37856
+Merged
+dmenig
+commented
+Nov 4, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+My LLM asked me to nudge you again:
+@alvoron could you re-review plz ? Your 2026-09-04 request (a scatter test that fails without the fix) is addressed since 2026-09-16 : on head d44e3ee2d4, reverting the scatter fix makes *outside_accumulator_range* fail 25 of 25. CI is green and the branch still merges cleanly.
+If the scatter part is what holds it, I can split it out so the MVN change can merge alone. wdyt ?
+e-ddykim
+reviewed
+Dec 3, 2026
+View reviewed changes
+e-ddykim
+left a comment
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+The integer MIN/MAX saturation on the use_init_value=false path pre-exists this PR. It's still present on current master, and this PR doesn't regress it. So, let's handle it in a separate PR.
+Could you please rebase onto the latest master?
+intel_gpu: cache MVN loads, fix scatter element reduction seeding
+…
+edbce17
+```
+Two independent kernel changes, one for performance and one for correctness:
+
+  - mvn_gpu_bfyx_opt: when a work item's slice of the data set is small enough
+    to sit in registers, hold it there so the mean, variance and normalize
+    loops share a single pass over global memory rather than reading their
+    input separately. What is held is the decoded value, and every input type
+    this kernel accepts (f16, bf16, f32, i8, u8) is exactly representable in
+    float, so the cached values, the summation order and the results are
+    unchanged, and the work-group reduction itself is untouched. Measured with
+    a single f16 MVN normalising the last axis of [1, 32768, 1, 768] on an
+    Intel iGPU, the MVN primitive's own time improves by 2-3% (median of 30
+    runs, order-alternated against the same build with the cache disabled).
+    Worth noting that this kernel is not bandwidth-bound at that shape -- it
+    sustains only ~31-33 GB/s read+write -- so most of the re-reads this
+    removes were already being served from cache; the win is real but modest,
+    and it is bit-exact.
+
+  - scatter_elements_update_ref: elect the seed of the work-group-local reduction
+    from count_add_local's own return value instead of reading the contributor
+    count back. The counter is incremented with a fetch-add returning the
+    pre-increment value, so exactly one work item per output element observes 0;
+    that one seeds reduction_v[] with a real contribution and its peers reduce
+    into the seed. The previous form loaded reduction_thread[] to pick a
+    single-writer fast path, which had two problems. It was a data race: a plain
+    load against peers' atomic read-modify-writes, and a plain store against
+    atomic_reduce_local on the same address. And when it did read a count above
+    one, it folded the reduction's neutral element into the result, which for the
+    integer accumulator encoding is not an identity -- to_int() is the identity
+    there and FP_INT_MAX / FP_INT_MIN are +/-32767, so a MIN whose operands all
+    exceed +32767, or a MAX whose operands are all below -32767, saturated at the
+    neutral. The other two encodings already behaved as sentinels: f32
+    bit-reinterprets +/-MAXFLOAT and reduces it with fmin/fmax, and fp16 pushes
+    the same 32767 through to_int()'s FP_SCALE multiply, where it clamps to
+    +/-2^31. Seeding from a real contribution removes the race by construction
+    rather than ordering it, and takes the neutral out of the local reduction
+    entirely.
+
+    Covered by a regression test on i32 MIN and MAX with two contributors per
+    output element, in different subgroups, and every operand outside the window.
+    It fails 25 of 25 runs against the unfixed kernel, returning exactly 32767 and
+    -32767, and passes 25 of 25 with the change, alongside the pre-existing
+    scatter_elements_update tests. The earlier duplicate-index case is kept as
+    supplemental coverage.
+
+    Not addressed here: with use_init_value=false the same non-identity neutral
+    also reaches the global accumulator, which ITER==1 seeds per work group with
+    to_int(REDUCTION_NEUTRAL_VALUE), so integer MIN/MAX still saturates on that
+    path -- measured at 32767 with this change applied. Fixing that needs the
+    neutral constants themselves changed and the per-work-group neutral store
+    ordered against other work groups' global reduces, which is a wider change
+    than this one and is left out of it.
+
+The gather_elements kernel fix this change used to carry is dropped: openvinotoolkit#37654
+landed the same separate-index-for-the-output correction upstream while this was
+in review. Its regression test is kept, covering the padded-indices case rather
+than the b_fs_yx_fsv16 one, and it passes both with and without that PR's change
+to the kernel selector -- it is coverage, not evidence of a fix here.
+
+Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>
+```
+dmenig
+force-pushed
+the
+veesion/pr-03-gpu-bandwidth-kernels
+branch
+from
+d44e3ee to
+edbce17
+Compare
+December 3, 2026 14:33
+dmenig
+commented
+Dec 3, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+Thanks @e-ddykim. Rebased onto current master (b892dfe4fe), head is now edbce1798a. The patch is unchanged (git range-diff shows the commit identical). The only master change in a file this PR touches is #38161's output_tensors[0] in mvn_kernel_bfyx_opt.cpp, outside these hunks.
+I'll open the use_init_value=false integer MIN/MAX saturation as a separate PR.
+dmenig
+requested a review
+from e-ddykim
+December 3, 2026 21:56
+e-ddykim
+commented
+Dec 4, 2026
+Copy link
+Copy Markdown
+Contributor
+build_jenkins
+e-ddykim
+enabled auto-merge
+December 4, 2026 14:10
+e-ddykim
+dismissed
+alvoron’s stale review
+December 4, 2026 14:11
+The use_init_value=false case will be handled in a separate PR
+e-ddykim
+disabled auto-merge
+December 5, 2026 14:35
+e-ddykim
+enabled auto-merge
+December 5, 2026 14:35
+e-ddykim
+approved these changes
+Dec 5, 2026
+View reviewed changes
+e-ddykim
+added this pull request to the merge queue
+Dec 5, 2026
+github-merge-queue
+Bot
+removed this pull request from the merge queue due to failed status checks
+Dec 5, 2026
+Hide details
+View details
+Uh oh!
+There was an error while loading. Please reload this page.
+github-actions
+Bot
+commented
+Dec 5, 2026
+Copy link
+Copy Markdown
+Contributor
+CI Doctor - Merge Queue failure on this PR
+Pipeline: Linux (Ubuntu 22.04, Python 3.11)
+Failure: SparsePA CPU InvalidInputs tests fail: invalid input accepted
+Automatic remediation: ❌ Not triggered - deterministic CPU-plugin test failure that a re-run cannot fix.
+Possible remedy
+This failure is not caused by this PR, which changes only intel_gpu files. The same CPU tests fail on other unrelated PRs, so master needs a fix.
+No change is needed on this PR for this failure.
+Master needs a CPU-plugin fix: restore the invalid-input exception path in src/plugins/intel_cpu/src/nodes/sparse_pa.cpp and the out-of-range checks in src/plugins/intel_cpu/src/nodes/scatter_update.cpp, or update the two tests under a tracked ticket if the change is intended.
+What happened
+The CPU functional tests job failed with 7 gtest failures: smoke_SparsePA_CPU_InvalidInputs (invalid input accepted) and smoke_ScatterUpdateGeneralPathOutOfRangeIndices (no ov::Exception thrown).
+This is a known recurring pattern: 8 occurrences since 2026-12-03. The previous occurrence was in run 47468714570.
+Generated by CI Failure Doctor — Merge Queue · copilot · routed: haiku55 xhigh · ~65 AIC · ⌖ ~15 AIC · ⊞ 29.9K · history
+e-ddykim
+added this pull request to the merge queue
+Dec 7, 2026
+Hide details
+View details
+Merged
+via the queue into
+openvinotoolkit:master
+with commit 2cf1656
+Dec 7, 2026
+204 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+praasz
+pushed a commit
+to praasz/openvino
+that referenced
+this pull request
+Dec 8, 2026
+intel_gpu: cache MVN loads, fix scatter element reduction seeding (op…
+…
+ac95a52
+```
+…envinotoolkit#37854)
+
+Two independent kernel changes in the GPU plugin: one performance change
+and one correctness fix
+in a reference kernel.
+
+**One of the three original changes is gone.** The `gather_elements_ref`
+fix this PR used to carry — index the indices input and the output
+separately, because they share a shape but not necessarily their pitches
+— was landed
+independently by openvinotoolkit#37654 while this sat in review. The two kernels are
+now identical in substance,
+so that hunk is dropped and the file is byte-identical to master again.
+Its regression test is
+kept and described below, with the discrimination claim withdrawn.
+
+**`mvn_gpu_bfyx_opt` — hold the per-work-item slice in registers.** When
+a work item's slice of
+the data set is small enough (<= 8 elements), cache it so the mean,
+variance and normalize loops
+share one pass over global memory rather than reading their input
+separately. What is cached is
+the decoded value, and every input type this kernel accepts (f16, bf16,
+f32, i8, u8) is exactly
+representable in `float`, so the cached values, the summation order and
+the results are unchanged
+— the change is bit-exact. The work-group reduction itself is untouched,
+and shapes that do not
+qualify keep the existing path.
+
+openvinotoolkit#37525 added bf16 support to this kernel after the original push,
+routing every load through `DECODE_INPUT0_COMPUTE_TYPE`. The cached load
+goes through the
+same macro, so bf16 is decoded once instead of three times rather than
+being cached as raw bits.
+For every other input type that macro expands to the identity, so the
+f16 kernel the measurement
+below was taken on is unchanged by the rebase.
+
+**`scatter_elements_update_ref` — elect the local reduction's seed from
+the fetch-add rather than
+from a read-back of the contributor count.** The work-group-local
+contributor counter is
+incremented with a fetch-add that returns the *pre*-increment value, and
+the code then re-reads
+`reduction_thread[output_idx]` to choose between a plain store into
+`reduction_v[]` and an
+`atomic_reduce_local` into it. That read-back is two defects at once:
+
+* It is a data race. The plain load runs against the atomic
+read-modify-writes peers are still
+performing on that address, and the plain store it can select runs
+against `atomic_reduce_local`
+  on `reduction_v[output_idx]`.
+* When it reads a count above one, the reduction starts from the mode's
+neutral element — and for
+the integer accumulator encoding that is not an identity. There
+`to_int()` is the identity and
+`FP_INT_MAX` / `FP_INT_MIN` are `+/-32767`, so a MIN whose operands all
+exceed `+32767`, or a MAX
+whose operands are all below `-32767`, saturates at the neutral instead
+of reducing. The other two
+encodings are unaffected: f32 bit-reinterprets `+/-MAXFLOAT` and reduces
+it with `fmin`/`fmax`, and
+fp16 pushes the same `32767` through `to_int()`'s `FP_SCALE` multiply,
+where it clamps to `+/-2^31`
+  and does act as a sentinel.
+
+Both go away if the count is never read back. Exactly one work item per
+output element observes a
+pre-increment value of `0`, so that one seeds `reduction_v[output_idx]`
+with a real contribution and
+its peers reduce into the seed. `reduction_thread[]` becomes write-only,
+the race is removed by
+construction rather than ordered, the neutral element drops out of the
+work-group-local reduction
+entirely, and the result is order-independent for every mode. It costs
+one fewer SLM load than the
+read-back it replaces.
+
+**Scope.** With `use_init_value=false` the same non-identity neutral
+also reaches the *global*
+accumulator, which `ITER==1` seeds per work group with
+`to_int(REDUCTION_NEUTRAL_VALUE)`. Integer
+MIN/MAX still saturates on that path — I measured `32767` there. Fixing
+it means changing the neutral
+constants themselves *and* ordering that per-work-group neutral store
+against other work groups'
+`atomic_reduce_global` calls, which is materially wider than this
+change. Left for a separate PR, as agreed in review.
+
+### Measurement
+
+MVN, isolated with a single public `MVN` op — no model file and no
+private weights, so this is
+reproducible as-is:
+
+```python
+import numpy as np, openvino as ov, openvino.opset13 as opset, statistics
+SHAPE = [1, 32768, 1, 768]
+p = opset.parameter(SHAPE, ov.Type.f16, name="x")
+mvn = opset.mvn(p, opset.constant(np.array([-1], dtype=np.int64)),
+                normalize_variance=True, eps=1e-5, eps_mode="INSIDE_SQRT")
+core = ov.Core()
+req = core.compile_model(ov.Model([mvn], [p], "mvn_only"), "GPU",
+                         {"INFERENCE_PRECISION_HINT": "f16", "PERF_COUNT": True}).create_infer_request()
+req.set_input_tensor(ov.Tensor(np.random.default_rng(0).standard_normal(SHAPE).astype(np.float16)))
+for _ in range(20): req.infer()          # warm up
+s = []
+for _ in range(30):
+    req.infer()
+    s.append(sum(i.real_time.total_seconds() * 1e6 for i in req.profiling_info
+                 if "mvn" in i.node_type.lower()))
+print(min(s), statistics.median(s))       # MVN primitive time, us
+```
+
+Timing the MVN primitive via the profiling counters rather than
+wall-clock `infer()`, because at
+this size host round-trip otherwise dominates. Order-alternated A/B/B/A
+against the same build
+with the cache disabled, on Xe-LPG integrated graphics:
+
+| | median (us) | best (us) |
+|---|---|---|
+| cached | 3159.5 / 3263.0 | 3042 / 3242 |
+| uncached | 3257.5 / 3314.5 | 3202 / 3278 |
+
+~2.3% on the MVN primitive (mean of medians), consistent in direction
+across both alternated
+pairs. Two caveats so you can weight this appropriately. First, at this
+shape the kernel sustains
+only ~31-33 GB/s read+write, so it is not bandwidth-bound and most of
+the re-reads this removes
+were already being served from cache; the win is real but modest.
+Second, the machine was not
+fully idle (a browser was contending for the same integrated GPU) and
+2.3% is close to the limit
+of what that setup can resolve, so I trust the direction more than the
+exact magnitude. The
+script above is self-contained precisely so you can get your own number
+on quiet hardware.
+
+This measurement was taken before the rebase. It is carried forward
+rather than re-run because
+`DECODE_INPUT0_COMPUTE_TYPE` is the identity for f16, so the kernel it
+timed is unchanged.
+
+Discrete Xe-HPG/Xe-HPC not measured.
+
+### Testing
+
+`ov_gpu_unit_tests` built against master `b892dfe4fe` and run on Xe-LPG:
+**1069 tests from 71 suites over `*mvn*`, `*scatter_elements_update*`
+and `*gather_elements*`, 1069 passed, 0 failed**.
+
+- `scatter_elements_update_gpu_outside_accumulator_range_{min,max}_i32`
+— i32 MIN and MAX, two
+contributors per output element in different subgroups, every operand
+outside the `+/-32767`
+window, `use_init_value=true` so that only the work-group-local
+accumulator is under test.
+**This is the test @alvoron asked for**, and it is verified by mutation
+rather than asserted:
+build the branch, swap `scatter_elements_update_ref.cl` for master's,
+rebuild, run the same
+  binary 25x against each kernel.
+
+  | kernel | result |
+  |---|---|
+  | this PR | 25/25 pass |
+| master (`b892dfe4fe`) | 0/25 — returns exactly `32767` / `-32767`,
+expected `100000` / `-100000` |
+
+Existing MIN/MAX coverage never reached this: those cases use operands
+in `0..40` and `-13..-10`,
+  comfortably inside the window.
+- `scatter_elements_update_gpu_duplicate_indices_{f32,i32}` — two
+contributors per output element,
+supplemental coverage for the multi-contributor path in the f32 and SUM
+configurations.
+- `gather_elements_gpu_fp16.padded_indices_axis0` — feeds the indices
+through a padded `reorder`
+so `INPUT1`'s pitches differ from `OUTPUT`'s. **This no longer
+discriminates**, because openvinotoolkit#37654
+fixed the kernel; it passes on master and on this branch alike. It is
+kept as coverage of the
+padding case, which openvinotoolkit#37654's own tests reach through `b_fs_yx_fsv16`
+rather than through
+padding, and nothing else covers. Happy to drop it if you would rather
+it went in separately.
+
+Discrete Xe-HPG/Xe-HPC not measured.
+
+### AI assistance
+
+```text
+AI assistance used: yes
+If yes: drafting the kernel changes and the tests, and adversarial review passes over the diff.
+Human validation performed: local build of the GPU plugin and ov_gpu_unit_tests against current
+        master; ran the affected suites on Xe-LPG; established that the scatter test discriminates
+        by swapping in master's kernel and rerunning the same binary 25x against each; re-checked
+        after the rebase that the gather test no longer discriminates, and withdrew that claim;
+        probed the use_init_value=false path directly to confirm the residual defect noted above
+        rather than inferring it; ran the MVN A/B ablation across four alternated builds; confirmed
+        the MVN change is bit-exact by argument over the supported input types, including the bf16
+        decode added by openvinotoolkit#37525.
+```
+
+Co-authored-by: Claude Opus 5 (1M context) <noreply@anthropic.com>
+```
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+category: GPU
+OpenVINO GPU plugin
+ExternalPR
+External contributor
+5 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

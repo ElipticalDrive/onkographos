@@ -1,0 +1,602 @@
+TrAjectory BAsed RFI Subtraction and CALibration (TABASCAL) of radio interferometry data. A source to visibility model for astronomical and RFI sources including near-field effects. Visibility data is jointly calibrated with excision of specific RFI contamination. - Data-grid RFI route as the reference for a compiled kernel (PolyInterpVis) by chrisfinlay · Pull Request #238 · epfl-radio-astro/tabascal
+
+Data-grid RFI route as the reference for a compiled kernel (PolyInterpVis) by chrisfinlay · Pull Request #238 · epfl-radio-astro/tabascal · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+chrisfinlay
+commented
+Sep 10, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Collaborator
+Stacked on #239, which sits on #242. Both of those are independent of the
+compiled kernels; this is the first branch in the stack that needs one.
+Summary
+A minimal data-grid RFI route, written as the reference for a compiled CPU/GPU kernel and its JVP/VJP, and the compiled operator that came out of it. Neither the RFI signal nor the phase exists on the fine grid as model state: both live on the data grid, and the fine samples of each cell are rebuilt inside the visibility calculation.
+```
+model:
+  components:
+    - trajectory:FixedOrbitCoarse
+    - rfi_signal:ComplexRFIVarAntCoarse
+    - rfi_vis:PolyInterpVis        # or PolyInterpVisFFI for the compiled operator
+    - ast_vis:GPVisAst
+    - gains:UnitaryGains
+```
+Three components, each the smallest thing that produces the kernel's inputs; one function, tabascal/coarse_rfi_vis.py::coarse_rfi_vis, that is the whole of the kernel boundary; and rfi_vis:PolyInterpVisFFI, the same component with that function replaced by RFIInterpVisOp from ri-kernels PR #9. Docs: docs/coarse_rfi_vis.md.
+The kernel boundary
+The function's module docstring is the specification. Everything comes in on the data grid, the data-grid visibilities go out:
+input
+shape
+rfi_A
+(n_rfi, n_ant, n_freq, n_time) complex
+the signal on the data grid, the only differentiated input
+rfi_phase
+(n_rfi, n_ant, n_freq, n_time)
+the phase at the channel and cell centre, reduced to one turn
+rfi_delay_poly_us
+(n_rfi, n_ant, n_time, n_path)
+the geometric delay relative to the array mean (µs) and its time derivatives (µs/s^k) at the cell centre
+w_freq, start_freq
+(n_freq, n_sf, n_int_freq), (n_freq,)
+interpolation weights across each channel, each stencil's first channel
+w_time, start_time
+(n_time, n_st, n_int_time), (n_time,)
+the same across each cell
+dnu_mhz, dt
+(n_int_freq,), (n_int_time,)
+fine offsets from the channel and cell centres (MHz, s)
+freqs_mhz, a1, a2
+(n_freq,), (n_bl,), (n_bl,)
+channel centres (MHz), baseline antennas
+out vis_rfi
+(n_bl, n_freq, n_time) complex
+For one cell (f, t) and fine sample (u, v):
+```
+A[r, a](u, v)    = sum_k sum_l w_freq[f, k, u] w_time[t, l, v] rfi_A[r, a, start_freq[f] + k, start_time[t] + l]
+dtau[r, a](v)    = sum_{k >= 1} rfi_delay_poly_us[r, a, t, k] dt[v]^k / k!
+phi[r, a](u, v)  = rfi_phase[r, a, f, t] + 2 pi ((freqs_mhz[f] + dnu_mhz[u]) dtau[r, a](v) + dnu_mhz[u] rfi_delay_poly_us[r, a, t, 0])
+S[r, a](u, v)    = A exp(i phi)
+vis_rfi[b, f, t] = mean_{u, v} sum_r S[r, a1[b]] conj(S[r, a2[b]])
+```
+The weights are data. The kernel does not know they are polynomial; a GP conditional mean or any other linear interpolant is a different table through the same kernel, and the stencil width is a table dimension. This PR ships only the polynomial (Lagrange) tables: no solve, nothing read from the prior.
+Derivatives are structural. The result is bilinear in the fine samples, S is linear in rfi_A and changes as i S per unit of phase, so the JVP is B(dS, S) + B(S, dS) and the VJP is the fine-grid kernel's own transpose followed by the conjugate phase factor and a stencil-sized scatter-add through the weight tables for the signal, with the phase's cotangent the imaginary part of the sample times the same factor summed over the cell and the delay's that weighted by the phase's derivative in each coefficient. The reference differentiates through all three as plain JAX; the operator carries a signal-only kernel pair and a full one and picks by whether the phase and delay tangents are symbolic zeros, so a fixed orbit computes no phase derivative and a fitted trajectory needs no switch. Sign/conjugation conventions are JAX's; tests/test_coarse_rfi_vis.py pins them to finite differences.
+Precision is arranged. The unreduced phase is ~1e6 turns, so rfi_phase carries it reduced (float64, host) and the kernel adds only the change across the cell and channel, in MHz times microseconds, which is cycles. A kernel must not rebuild rfi_phase from the delay. The delay is relative to the array mean (the convention of the fine-grid route's rfi_delay_us, Replace rfi_phase with compact rfi_delay_us and use the ri_kernels delay kernel #144): a common term cancels in every baseline, and the full delay's change across a cell is ~1e4 wavelengths, beyond float32; with the relative delay the fp32 kernels sit a few 1e-6 from the float64 reference.
+The reference forms one cell at a time under jax.checkpoint, which bounds its memory; it gathers per baseline and recomputes every antenna's samples for each baseline, so it is not fast, and does not try to be.
+The components
+rfi_signal:ComplexRFIVarAntCoarse: ComplexRFIVarAnt with the supersampling left out (a supersample = False class switch on the parent). Same latent, prior, parameters, init; the value it gives a cell is the fine-grid signal at that cell's own sample (tested exact).
+trajectory:FixedOrbitCoarse: FixedOrbit's path at the fine samples, as a delay relative to the array mean, then per cell a least-squares polynomial of degree rfi.path_order (default 3) at the nominal offsets -> rfi_delay_poly_us, and the reduced phase from the cell's own sample -> rfi_phase, so it is FixedOrbit's phase there exactly. Rebuilt differential phase vs FixedOrbit's fine grid: a few thousandths of a degree at order 3 (8 s integrations, test geometry), a few tenths at order 1.
+rfi_vis:PolyInterpVis: builds the tables at setup (rfi.poly_interp_stencil, default 1) and calls the function through psum_over_rfi, which is now variadic so the delay shards beside rfi_A and rfi_phase. Refuses data.save_rfi_per_sat, which re-evaluates the op on fine-grid state.
+rfi_vis:PolyInterpVisFFI: the same component with the function replaced by the operator (antenna axis first on the way in; per-shard body under psum_over_rfi as RiemannVisFFI). A release of ri_kernels without the operator is refused at setup, and the tests skip.
+rfi_vis:PolyInterpVisVariable, rfi_vis:PolyInterpVisVariableFFI: the data-grid twins of RiemannVisVariable and its FFI form. The baselines are grouped by the fringe rate they need (rfi.min_time_bins, rfi.max_time_bins, TabConfig's own estimate), and a group of stride s is the same function, or the same operator, called on the group's baselines with the rows of every s-th offset of the time tables: the variable sampling is a difference in inputs only.
+New config keys, both with base defaults: rfi.poly_interp_stencil, rfi.path_order. New helper interferometry.get_rfi_path_numpy (the unreduced path; get_rfi_phase_numpy now reduces).
+Accuracy
+Interpolation vs the Fourier supersampling, prior draws of ComplexRFIVarAnt (rel RMS, 6 samples/cell, 8 draws):
+corr time / integration
+3-point
+5-point
+4
+2.7e-3
+9.7e-4
+8
+4.0e-4
+5.4e-5
+16
+5.2e-5
+1.8e-6
+Pipeline case test_pipeline[PolyInterpVis] on the 8A sim (the operator's case shares the reference and matches it to every printed digit on each machine):
+precision / machine
+chi2
+ast NRMSE(noise)
+rfi NRMSE(noise)
+double, ARM CPU
+0.8965709350
+0.1787
+0.4176
+double, GH200 / GTX 1060
+0.8965709333 / 0.8965709413
+single, ARM CPU / GH200
+0.8965295553
+0.1787
+0.4175
+RiemannVis, double (existing)
+0.8965724354
+0.1787
+0.4176
+1.5e-6 from the fine-grid optimum in double, the truth metrics identical to the printed precision.
+The compiled operator
+RFIInterpVisOp (ri-kernels PR #9): CPU and CUDA kernels for the primal, the JVP and the transpose in both precisions, laid out like the delay operator, tested against a JAX transcription of coarse_rfi_vis in value, forward and reverse mode. The GPU kernels materialise the fine samples of a chunk of time cells once per cell and antenna with contiguous reads, form the baseline products per pair of 32-antenna tiles from shared memory, and run the transpose as the forward's mirror, dense, deterministic and without atomics; shared memory stays within 48 KB and the scratch is chunked to at most 256 MB, so a GTX 1060 runs it. The design and its measurements are described in that PR and in docs/coarse_rfi_vis.md.
+Validated on a GH200 (sm_90), a GTX 1060 (sm_61) and CPU: the operator's suite (212 tests, both precisions, CPU and GPU, the phase and delay derivatives included), the existing operators' (142), the component tests and the pipeline case.
+The CPU kernels were rebuilt in the same way and vectorised with Highway (dispatched at run time, as the fine-grid kernels are), since CPU is a target for some groups. On the 64-antenna simulation at 20 iterations the operator now takes 17.7 s on 72 Grace cores, 16.3 s on a 10-core Apple M4 and 53.0 s on a 6-core i5, against 143.7 s, 134.7 s and 352.2 s for the fine-grid kernel and 139.2 s, 203.2 s and 593.7 s for the pure-JAX reference: it was several times slower than the fine-grid kernel on CPU before (562 s on the M4, 1770 s on the i5) and is now some eight times faster. Same optimum as the GPU to every printed digit. At 128 antennas on the Grace CPU the fine-grid kernel takes 533.4 s against the operator's 50.2 s.
+Benchmark (Daint, one GH200, SKA-Low scaling sims, 8 channels, 150 integrations, 32 satellites, time_int_factor: 1, 100 iterations, single precision)
+RiemannVisFFI (fine grid)
+PolyInterpVis (pure JAX)
+PolyInterpVisFFI (operator)
+64 A (37 samples per cell), optimiser / peak
+15.8 s / 6.14 GB
+40.3 s / 0.64 GB
+8.4 s / 0.77 GB
+128 A (59), optimiser / peak
+59.0 s / 19.8 GB
+270.9 s / 2.37 GB
+28.6 s / 2.37 GB
+256 A (174), optimiser / peak
+out of memory (92.6 GB requested)
+(not run)
+205 s / 8.87 GB
+The operator keeps the data-grid memory, a tenth of the fine-grid kernel's, at twice that kernel's speed and 5 to 9 times the reference's. Same optimum on all three. The operator's signal-only VJP, the one a fixed orbit binds, takes 16 and 75 ms per call at 64 and 128 antennas on the GH200; the full VJP with the phase and delay cotangents, which a fitted trajectory would bind, 23 and 109 ms.
+With variable sampling (the divisor-rich fine grid has 40 and 60 samples per cell here):
+RiemannVisVariableFFI
+PolyInterpVisVariable (pure JAX)
+PolyInterpVisVariableFFI (operator per group)
+64 A, optimiser
+11.9 s
+27.9 s
+8.7 s
+128 A, optimiser
+41.8 s
+115.0 s
+41.3 s
+The fine-grid and pure-JAX routes gain from sampling the slow baselines coarsely because their cost is in the samples; the operator's is not, and its per-group form pays for the samples rebuilt per group, so at full sampling it is as fast or faster. A stride per baseline inside the kernel was built and measured too, on both GPUs, and did no better; it was taken out again (ri-kernels PR #9).
+Tests
+tests/test_poly_interp.py: Lagrange basis, per-cell tables (polynomials of the stencil degree reproduced exactly, edges included; short axes; identity at one sample per cell), path fit, the fine-sample layout pinned to fft_gp.domain_ss.
+tests/test_coarse_rfi_vis.py: the function against calculate_rfi_vis_blocked on the fine grid it forms (several shapes, both axes supersampled, stencils 0/1/2), the phase pieces, check_grads fwd+rev, the JVP's bilinear structure.
+tests/components/test_coarse_components.py: each component against its fine-grid twin on one config; the whole route vs RiemannVis (within interpolation error, and closer than holding the cell constant); one sample per cell reproduces the fine route to round-off; gradients reach the latent parameters.
+tests/components/test_poly_interp_vis_ffi.py: the operator component against the reference component in value, JVP and VJP, both precisions, and with the trajectory's outputs as inputs its JVP and VJP with respect to the phase and the delay polynomial.
+tests/components/test_poly_interp_vis_variable.py: the groups against the reference on the subsampled tables, a stride-one group against the full route, a slow-fringe configuration against full sampling, and the operator form against the pure-JAX one in value, JVP and VJP.
+test_pipeline[PolyInterpVis] and test_pipeline[PolyInterpVisFFI], references above.
+Not in this PR
+Sharded pipeline equivalence for the route (the unit path through psum_over_rfi is covered, the two-device CPU pipeline case is not), a ReFrame variant, and the per-satellite split. The GP-weight variant of the tables is a separate PR (#237), and would be a table, not a kernel change.
+read-the-docs-community
+Bot
+commented
+Sep 10, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Documentation build overview
+📚 tabascal | 🛠️ Build #34535145 | 📁 Comparing 5861ded against latest (3394990)
+🔍 Preview build
+20 files changed · + 5 added · ± 15 modified
++ Added
+coarse_rfi_vis.html
+api/coarse_rfi_vis.html
+api/poly_interp.html
+_modules/tabascal/coarse_rfi_vis.html
+_modules/tabascal/poly_interp.html
+± Modified
+config.html
+genindex.html
+kernels.html
+py-modindex.html
+_modules/index.html
+api/ast_vis.html
+api/ms.html
+api/rfi_signal.html
+api/rfi_vis.html
+api/trajectory.html
+and 5 more...
+chrisfinlay
+marked this pull request as draft
+September 10, 2026 14:18
+This was referenced Sep 11, 2026
+RFIInterpVisOp: RFI visibilities from the data grid
+epfl-radio-astro/ri-kernels#9
+Closed
+The astronomical GP without the padded grid
+#239
+Merged
+Route the fast baselines through a closed-form cell integral
+#240
+Draft
+Replace rfi_phase with compact rfi_delay_us and use the ri_kernels delay kernel
+#144
+Closed
+Interpolate the RFI signal and phase from the data grid (prototype)
+#237
+Closed
+chrisfinlay
+added 5 commits
+September 13, 2026 15:08
+Sum the row correlation matrix without forming it
+…
+1ef9597
+```
+N_eff_row needs only the total of the baseline correlation matrix, and
+that total factors through the column sums. Forming the matrix made the
+truth metrics quadratic in baselines: 73536 squared at 384 stations,
+130816 squared at 512, on the host, twice per fit. The metrics then cost
+about 70 s a call against a 1.3 s model forward, which was half the
+fixed cost of a run.
+```
+Get every autocorrelation lag from one transform
+…
+5af3372
+```
+N_eff deflates the bias significance by the residual's correlation, and
+the freq/time part of that estimate summed a lag product per lag, each
+pass touching the whole array. Measured at 121 s per fit at 512
+stations -- the largest cost left in the truth metrics once the row
+Gram went, and 19% of that run's fixed cost.
+
+Wiener-Khinchin gives every lag in one transform. For a complex series
+the real part of the lag product is the sum of the real and imaginary
+autocorrelations, so two power spectra suffice, and padding past 2n-1
+keeps the result linear rather than circular. The Sokal window is
+unchanged: it still truncates at the first non-positive lag.
+```
+Take both diagnostics from one model evaluation
+…
+290738d
+```
+log_l and log_p were each computed from their own full forward pass, at
+init and again at the optimum: four evaluations of the whole model to
+print four numbers. log_density already returns the model trace, and
+the likelihood is the obs site's log-prob from that same trace, so one
+pass yields both.
+
+The printed values are unchanged, including the asymmetry between them:
+the likelihood is the site's own log_prob, as numpyro's log_likelihood
+reduces it, while the joint carries the flags through log_density's
+scale_and_mask.
+```
+Let the MS row chunk be set rather than inherited
+…
+ede4019
+```
+Reads and writes both go through dask-ms at its default row chunk of
+10000, which at 384 stations is about 1100 chunks over 11 million rows,
+each carrying eight columns. Measured throughput is ~60 MB/s on both
+sides -- the same rate reading 1 GB and writing 4.6 GB -- which points
+at the chunking rather than the volume or the store.
+
+This only makes the chunk settable. data.row_chunk defaults to null and
+preserves dask-ms's own default exactly, so nothing changes unless it is
+asked for. No speedup is claimed: write_results_ms took 72.8 s, 97.7 s
+and 90.6 s on three runs of identical work, and a chunk size cannot be
+judged against a 34% spread without repeats on the target machine.
+```
+Allow a run to leave its results in zarr
+…
+0e64f8f
+```
+write_results_ms copies eight columns into the measurement set -- six
+complex visibility columns plus the two weights, 4.6 GB at 384 stations
+and proportionally more above that. It cost 170 s of an 886 s run at 512
+stations, 19% of the total and the largest single fixed cost there.
+
+For a benchmark that is entirely overhead: the results are already
+complete in the zarr, and tab2MS copies them across afterwards. The
+switch skips only that copy, and says where the results are instead, so
+nothing is silently lost. Both routes go through one policy, so the
+initial-values write honours it too. Default unchanged.
+```
+chrisfinlay
+force-pushed
+the
+poly-interp-reference
+branch
+from
+d156726 to
+ee507f3
+Compare
+September 13, 2026 13:21
+chrisfinlay
+changed the base branch from
+main
+to
+dft-gp-ast
+September 13, 2026 13:21
+chrisfinlay
+added 16 commits
+September 13, 2026 16:36
+Document the two new data keys where the rest are documented
+…
+3f3078b
+```
+skip_ms_write and row_chunk went into the base config with their inline
+comments but not into docs/config.md, which carries a bullet for every
+other key in the data section.
+```
+Turn the astronomical GP's latent modes into visibilities without a p…
+…
+4fd9ddd
+```
+…added grid
+
+The Fourier GPs reach a signal by padding the surviving modes up to a grid
+twice the data axis in each of frequency and time, inverse-transforming the
+whole of it and cropping the padding away. The padded grid is never wanted
+for itself: in two dimensions it is about four times the elements of the
+visibilities, formed and discarded once per block in the forward pass and
+again in reverse, and the astronomical prior keeps very few modes -- at the
+scaling benchmark's settings, 1 by 55 of a 16 by 300 grid.
+
+That chain is linear and separable, so the cropped output is a discrete
+Fourier transform of the surviving modes evaluated at the positions that
+survive the crop: one small matrix per axis, contracted in whichever order
+makes the intermediate smaller. `latent_to_signal_dft` is that, and
+`ast_vis:GPVisAstDFT` is `GPVisAst` with only this step replaced, so the
+prior, the initialisation and the blocking are the parent's and the two can
+be compared directly. The phases are reduced as exact integer ratios, so the
+matrices are the same in single precision as in double.
+
+The scan over baselines exists to bound the padded grid. With none to bound,
+and with its own stack of per-step outputs to pay for, it is a cost on this
+transform, so `auto` is a single step here. Measured on a 2016-baseline grid
+at 150 integrations, value and gradient together, against the FFT component
+at whichever block suited it best: 273.9 MB and 36.5 ms become 190.6 MB and
+3.4 ms at 8 channels, 828.6 and 153.2 become 683.8 and 25.2 at 32, and
+2386.4 and 596.0 become 1799.1 and 86.1 at 128, where the FFT route runs out
+of memory on a 6 GB card if it is not blocked.
+
+Tests hold the transform to the chain it stands for over five grid shapes,
+including a single channel, non-default padding and a supersampled axis, and
+hold the component to `GPVisAst` in value and in gradient.
+```
+Record the GH200 measurements and pin the shared DFT matrices
+a644938
+Add a minimal data-grid RFI route as the reference for a compiled kernel
+…
+cd0d289
+```
+trajectory:FixedOrbitCoarse, rfi_signal:ComplexRFIVarAntCoarse and
+rfi_vis:PolyInterpVis carry the RFI signal and phase on the data grid and
+rebuild the fine samples of each cell inside the visibility calculation,
+one time cell at a time. tabascal/coarse_rfi_vis.py::coarse_rfi_vis is the
+whole of the boundary a CPU/GPU kernel with its JVP/VJP replaces; its
+module docstring is the specification. The interpolation weights are inputs
+to it, so a different interpolant is a different table through the same
+kernel; this ships the polynomial (Lagrange) tables only.
+
+Only rfi_A is differentiated. rfi_phase is passed reduced, in float64 on
+the host, beside the path's time derivatives, so a float32 kernel never
+reduces a 1e6-turn phase. The fine offsets come from the sample count and
+spacing rather than the config's fine grid, which in single precision is
+built from a float32 unit grid and jitters at 1e-4 of a cell.
+
+psum_over_rfi takes any number of per-source arrays so rfi_path shards
+beside rfi_A and rfi_phase; get_rfi_path_numpy is the unreduced path that
+get_rfi_phase_numpy reduces. New keys rfi.poly_interp_stencil and
+rfi.path_order, both with base defaults.
+
+test_pipeline[PolyInterpVis] on the 8A simulation, ARM CPU: chi2
+0.8965712135 in double and 0.8965938091 in single, 1.4e-6 from the
+RiemannVis optimum with identical truth metrics.
+```
+Add PolyInterpVisFFI: the data-grid route through the compiled operator
+…
+fcb8030
+```
+rfi_vis:PolyInterpVisFFI is PolyInterpVis with the one function replaced by
+ri_kernels.jax_api.RFIInterpVisOp (the interp-vis branch of ri-kernels):
+the same tables and inputs, the antenna axis first on the way in, the
+per-shard body under psum_over_rfi as RiemannVisFFI has it. A release of
+ri_kernels without the operator is refused at setup, and the tests and the
+pipeline case skip.
+
+Component tests hold it to PolyInterpVis in value, JVP and VJP in both
+precisions; the pipeline case measures 0.8965712031 (double) and
+0.8965968490 (single) on ARM CPU, 1e-8 and 3e-6 from the reference
+function's optimum.
+```
+Hold PolyInterpVisFFI to PolyInterpVis at the fp32 phase-rounding lev…
+…
+910e464
+```
+…el in single precision
+
+On a GH200 the two differ by up to a few 1e-4 where the CPU sat just under
+1e-4: the ~1e4 rad phase change across a cell rounds at ~1e-3 rad in float32,
+in the kernel's sincos and XLA's alike. Record the GPU pipeline references
+beside the ARM ones.
+```
+Record the x86 GPU pipeline references for the data-grid cases
+67d9fe3
+Record the three-route benchmark of the prototype operator in the docs
+08be776
+Carry the data-grid route's delay in microseconds relative to the arr…
+…
+c0f1ba9
+```
+…ay mean
+
+FixedOrbitCoarse now writes rfi_delay_poly_us, the geometric delay with
+the sign that makes the phase 2 pi f tau -- the fine-grid route's
+rfi_delay_us convention (PR #144) -- in microseconds, relative to the
+array mean at each fine sample, and its time derivatives; PolyInterpVis
+and the kernel boundary take the frequencies and fine offsets in MHz, so
+the phase change across a cell is their product in cycles. Relative,
+because a term common to every antenna cancels in a baseline's phase
+difference, and the full delay's change across a cell is ~1e4 wavelengths
+at orbital range rates, beyond what float32 holds to a fraction of a
+turn: with it the single-precision kernel sits a few 1e-6 from the
+float64 reference where the full path put it at 1e-3.
+
+The centre phase is reduced from the cell's own sample rather than the
+fit's constant term, so it is FixedOrbit's phase there exactly.
+
+The component tests' mock config keeps its time and frequency axes in
+float64 numpy whatever the session precision, as TabConfig does: as JAX
+arrays they were float32 under --x64 false, a Julian date resolving a
+quarter of a day, which is what failed the single-precision CI. The
+pipeline references are re-recorded: 0.8965709350 double, 0.8965295553
+single on ARM, the operator's identical to the reference function's.
+```
+Record the GTX 1060 pipeline references under the delay convention
+434267b
+Add PolyInterpVisVariable and PolyInterpVisVariableFFI
+…
+bc8a0dc
+```
+The data-grid twins of RiemannVisVariable and its FFI form: the baselines
+grouped by the fringe rate they need to resolve (rfi.min_time_bins,
+rfi.max_time_bins, the estimate TabConfig makes), a group of stride s
+integrating every s-th fine sample of the cell. On the data grid the tables
+are per fine offset, so the pure-JAX form is the reference function on the
+group's baselines with the rows of every s-th offset of the time tables,
+and the operator form is one call of RFIInterpVisOp with a stride per
+baseline, the subsampling done inside the kernel.
+
+Also records the staged kernels' benchmark and the 256-antenna case, where
+the fine-grid kernel does not fit in 96 GB and the staged operator runs in
+8.9 GB.
+```
+Variable sampling through the operator as one call per group
+…
+8209874
+```
+The compiled operator no longer takes a stride per baseline: measured
+against calling it once per stride group with the time tables cut to the
+group's samples, and against full sampling, on a GTX 1060 and a GH200 at
+64 and 128 antennas, neither variable route beat full sampling. The
+products a stride saves are the cheap part of the kernels once the fine
+samples are materialised per cell; per-group calls rebuild the samples once
+per group. PolyInterpVisVariableFFI is now the per-group form, exactly the
+pure-JAX component's structure with the operator in place of the function,
+and the variable sampling is a difference in inputs only.
+
+The docs describe the kernels as they are now: fine samples materialised
+once per cell chunk with contiguous reads, tile-pair products, and a
+transpose that is the forward's mirror, deterministic and without atomics.
+Benchmarks on the GH200 at full sampling: 8.4 s, 28.6 s and 205 s at 64,
+128 and 256 antennas (the fine-grid kernel: 15.8 s, 59.0 s, out of memory),
+at a tenth of the fine-grid kernel's memory.
+```
+Record the GH200 and GTX 1060 pipeline references for the data-grid c…
+…
+4872944
+```
+…ases
+```
+Test the operator's phase and delay derivatives through the components
+…
+5759320
+```
+The compiled operator now differentiates the phase and the delay polynomial
+as the reference function always has. A test runs the route with the
+trajectory's outputs as inputs, as they would be with a fitted orbit, and
+holds the operator component's JVP and VJP with respect to them to the
+pure-JAX component's. The docs describe the derivatives and the two kernel
+pairs the operator chooses between.
+```
+Record the full VJP's cost beside the signal-only one
+25f0e81
+Document the vectorised CPU kernels and their benchmarks
+4f011a5
+chrisfinlay
+added 2 commits
+September 13, 2026 16:38
+Record the 128-antenna CPU benchmark
+b0d301f
+Fit the coarse path from nodes rather than the whole fine grid
+…
+5861ded
+```
+The data-grid route exists so that the fine grid is never materialised, and
+its trajectory component built it anyway: the geometric delay at every fine
+sample of every cell, to fit a polynomial of degree rfi.path_order through
+each cell. That polynomial is a Taylor series about the cell's centre, and a
+handful of samples spanning the cell settles it.
+
+The count the sampling estimate asks for climbs steeply with the array's
+extent -- 37, 59, 174, 1065 and 6570 fine samples per cell at 64, 128, 256,
+384 and 512 SKA-Low stations -- and the range calculation it feeds holds a
+three-vector per element, (n_rfi, n_ant, n_time * n_int_time, 3). At 512
+stations that is 361 GiB of host memory for four coefficients per cell, which
+is where a benchmark sweep stopped: not on the card, but on a node with
+850 GB of RAM, before the model was built.
+
+The path is now propagated at rfi.path_nodes nodes per cell, laid out by
+fine_offsets exactly as a cell's fine samples are, so the centre node sits at
+offset zero and is the expansion point itself. The default, 4 * path_order + 1
+and never more than n_int_time, oversamples the degree enough to stay a
+least-squares fit over the cell rather than an interpolation through the
+fewest points that fix a polynomial; asking for n_int_time nodes reproduces
+what this did before, which is what the new test holds it to -- the delay the
+two rebuild at every fine sample agrees to under 1e-6 us, a third of a
+millimetre of path.
+
+rfi_xyz is now the source position at each cell centre rather than at each
+fine sample. Nothing on the data grid read it at fine resolution, and keeping
+it would have meant propagating the orbits over the grid this removes.
+```
+chrisfinlay
+force-pushed
+the
+dft-gp-ast
+branch
+from
+8e56769 to
+a644938
+Compare
+September 13, 2026 14:39
+chrisfinlay
+force-pushed
+the
+poly-interp-reference
+branch
+from
+ee507f3 to
+5861ded
+Compare
+September 13, 2026 14:39
+This was referenced Sep 26, 2026
+Give every fine-grid RFI component a Fine suffix
+#247
+Merged
+Integrate RFI visibilities in closed form on the data grid with the analytic kernel
+#248
+Closed
+Integrate RFI visibilities in closed form on the data grid with the analytic kernel
+#249
+Merged
+chrisfinlay
+force-pushed
+the
+dft-gp-ast
+branch
+from
+a644938 to
+7a9752f
+Compare
+October 27, 2026 15:00
+chrisfinlay
+closed this
+Nov 5, 2026
+chrisfinlay
+commented
+Nov 5, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Collaborator
+Author
+PR #249 merged and superseded this PR due to improvements in the FFI implementation. This PR with an associated FFI implementation would lead to some (but not all) of the memory improvements present in the fully analytic route but none of the runtime improvements.
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

@@ -1,0 +1,36 @@
+# Optimization Baselines
+Also called: Baselines, CMA-ES, Classical Optimization Baselines, Covariance Matrix Adaptation Evolution Strategy
+
+## Overview
+Optimization Baselines provide gradient-free, black-box optimization strategies for inverse volume rendering and radiance-field problems where the rendering function is non-differentiable, noisy, or computationally expensive [S1, unofficial][S3]. They solve the problem of finding parameter vectors that minimize a visual loss function without relying on back-propagation [S1, unofficial][S3]. This family is distinguished from gradient-based siblings (like [Adam](2133-optimization-configuration-adam-exponential-decay-selective-.md)) by its population-based or stochastic search nature, which offers robustness against local minima and Monte Carlo noise, and from specialized heuristic siblings (like [NeRF Training Loop](970-nerf-training-loop.md)) by its general applicability to any differentiable or black-box rendering pipeline [S1, unofficial][S3].
+
+## Shared principles
+The family shares the core mechanism of treating the renderer $f: \mathbb{R}^d \to \mathcal{I}$ as an opaque function that maps a parameter vector $x \in \mathbb{R}^d$ to an image $y \in \mathcal{I}$ [S1, unofficial][S3]. The goal is to find $x^*$ that minimizes a loss function $\mathcal{L}(y, y^*)$, where $y^*$ is the target image [S1, unofficial][S3]. Unlike gradient-based methods, these baselines do not compute $\nabla_x \mathcal{L}$ [S1, unofficial][S3]. Instead, they maintain a search distribution or population of candidates and update them based on the scalar cost values $c_i = \mathcal{L}(f(x_i), y^*)$ [S1, unofficial][S3]. Common principles include:
+1. **Population or Distribution Maintenance:** Methods maintain a set of candidates $\{x_i\}$ or a probability distribution $\mathcal{D}$ (e.g., Gaussian $\mathcal{N}(\mu, \Sigma)$) from which new candidates are sampled [S1, unofficial].
+2. **Rank-Based or Cost-Based Update:** Updates to the search distribution or population are driven by the ranking or magnitude of the cost $c_i$, often assigning higher weights or selection probabilities to lower-cost candidates [S1, unofficial].
+3. **Black-Box Compatibility:** The methods require only the ability to evaluate $f(x)$ and $\mathcal{L}(f(x), y^*)$, making them suitable for non-differentiable renderers, stochastic renderers with Monte Carlo noise, or complex pipelines where gradients are unavailable [S1, unofficial][S3].
+
+## Subtopics
+
+### [Feature-Guided Diffusion for Inverse Rendering](7375-feature-guided-diffusion-for-inverse-rendering.md)
+A fully black-box framework that combines a diffusion model with CMA-ES to solve non-differentiable inverse rendering problems. It solves the inverse problem by using a diffusion model conditioned on dense visual features to propose candidates, which are then refined by CMA-ES. Unlike scalar-loss black-box optimizers (e.g., [DiBO](6675-optimization-baselines.md)), it avoids the information bottleneck of scalar loss values by using dense visual features (e.g., from DINOv3) to provide spatial awareness, and handles multi-modality (e.g., lighting/material ambiguity) by approximating the inverse function as a multi-modal distribution via diffusion, thereby avoiding mode averaging and mode collapse. Choose this when the inverse problem is highly multi-modal and the renderer is a black box with high-dimensional output. See [Feature-Guided Diffusion for Inverse Rendering](7375-feature-guided-diffusion-for-inverse-rendering.md).
+
+### [Genetic Algorithm Optimization](13247-genetic-algorithm-optimization.md)
+A non-gradient-based search method used to determine optimal opacity seed values for atomic structures in Direct Volume Rendering Images (DVRIs). It solves the problem of occlusion among structures with similar intensity values, where traditional 1D transfer functions fail to guarantee visibility for all regions of interest. Unlike gradient-based methods, it uses an evolutionary search to maximize an energy function composed of visibility, coherence, and context metrics, ensuring that specific atomic structures are revealed in high quality. Choose this for volume visualization tasks involving segmented atomic structures where visibility and coherence are prioritized over photometric accuracy. See [Genetic Algorithm Optimization](13247-genetic-algorithm-optimization.md).
+
+### Simulated Annealing with Levenberg-Marquardt Fitting
+An algorithm that optimizes microstructure model parameters by minimizing residual error against measured data points, using Simulated Annealing (SA) for global search and Levenberg-Marquardt (LM) for local refinement [S2]. It combines the global exploration of SA with the local exploitation of LM [S2]. Choose this when fitting parametric microstructure models to measured data points where the objective function is smooth enough for LM but has multiple local minima [S2].
+
+### Finite Difference Baseline (FD*)
+A baseline optimization method using finite difference gradient approximation, optimized by selecting the best variant from 10 configurations (combinations of with/without random variables and 5 step sizes $10^{-k}$ for $k=1..5$) [S3]. It approximates gradients numerically to drive optimization [S3]. Choose this as a simple gradient-based baseline for differentiable shaders, though it is significantly slower than proposed differentiable methods [S3].
+
+### SPSA Baseline (SPSA*)
+A baseline optimization method using Stochastic Parameter Sensitive Analysis (SPSA), optimized by selecting the best variant from 30 configurations (combinations of 5 step sizes, 2 sample counts, and 3 optimization processes) [S3]. It uses stochastic gradient estimation [S3]. Choose this as a stochastic gradient baseline for differentiable shaders, particularly when finite difference is too expensive, though it performs poorly on flat landscapes [S3].
+
+## Background
+CMA-ES (Covariance Matrix Adaptation Evolution Strategy) is a classical evolutionary algorithm used as a primary baseline in black-box optimization [S1, unofficial]. It maintains a search distribution $\mathcal{N}(\mu, \Sigma)$ where the anisotropic covariance $\Sigma$ captures correlations between parameters, allowing it to adapt to the local loss landscape [S1, unofficial]. Dual annealing combines simulated annealing with local search [S1, unofficial]. ZeroGrads trains a differentiable surrogate of the loss landscape to derive gradients [S1, unofficial]. DiBO combines a diffusion prior with a learned reward proxy [S1, unofficial]. Classical Bayesian Optimization (BO) is often excluded from comparisons due to non-linear performance overhead and high computational cost [S1, unofficial]. Finite Difference and SPSA are standard gradient approximation baselines for differentiable rendering, with FD* and SPSA* representing the best-tuned variants from extensive hyperparameter searches [S3].
+
+## Sources
+[S1] Feature-Guided Diffusion for Non-Differentiable Inverse Rendering, https://doi.org/10.48550/arXiv.2607.17411, fetched 2026-10-29 (unofficial)
+[S2] Procedural function-based modelling of volumetric microstructures, https://doi.org/10.1016/j.gmod.2011.03.001, fetched 2026-10-26
+[S3] A δ, https://doi.org/10.1145/3528223.3530125, fetched 2026-10-30

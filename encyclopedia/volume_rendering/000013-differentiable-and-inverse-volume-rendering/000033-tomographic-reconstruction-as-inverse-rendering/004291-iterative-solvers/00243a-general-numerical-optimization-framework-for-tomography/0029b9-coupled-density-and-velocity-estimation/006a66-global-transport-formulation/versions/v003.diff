@@ -1,0 +1,135 @@
+--- v002.md
++++ v003.md
+@@ -29,8 +29,8 @@
+ 4.  **Gradient Smoothing (EMA):** To prevent less defined structures and smoother motion artifacts, the raw back-propagated gradients are accumulated using an Exponential Moving Average (EMA) with decay factor $\beta$ [S1]. The update rule for the accumulated gradient $\nabla_{\rho_t}^A$ at step $t$ is:
+     $$ \nabla_{\rho_t}^A = (1 - \beta)\nabla_{\rho_t} + \beta \frac{\partial A(\rho_t, u_t)}{\partial \rho_t} \nabla_{\rho_{t+1}}^A $$
+-    where $\nabla_{\rho_t} = \frac{\partial L_\rho(\rho_t)}{\partial \rho_t}$ is the per-frame gradient [S1]. The base case is $\nabla_{\rho_{F-1}}^A = \nabla_{\rho_{F-1}}$ [S1].
++    where $\nabla_{\rho_t} = \frac{\partial L_\rho(\rho_t)}{\partial \rho_t}$ is the per-frame gradient [S1]. The base case is $\nabla_{\rho_F}^A = \nabla_{\rho_{F-1}}$ [S1].
+ 
+ 5.  **Velocity Gradient:** Velocities $u_t$ also receive gradients $\nabla_{u_t}^A$ from the back-propagation through density advection:
+-    $$ \nabla_{u_t}^A = \sum_{i=t}^{F-1} \frac{\partial L_\rho(\rho_i)}{\partial u_t} = \sum_{i=t}^{F-1} \frac{\partial A_i(\rho_0)}{\partial u_t} \nabla_{\rho_i}^A $$
++    $$ \nabla_{u_t}^A = \sum_{i=t}^{F-1} \frac{\partial L_\rho(\rho_i)}{\partial u_t} = \frac{\partial A(\rho_t, u_t)}{\partial u_t} \nabla_{\rho_{t+1}}^A $$
+     These gradients are **not** back-propagated further through velocity self-advection [S1].
+ 
+@@ -48,6 +48,6 @@
+ def global_transport_optimization(target_images, cameras, num_frames, beta, learning_rate):
+     # Initialize parameters [G]
+-    rho_0 = zeros_like(initial_guess)
+-    u = [zeros_like(initial_guess) for _ in range(num_frames)]
++    rho_0 = initialize_density()
++    u = [initialize_velocity() for _ in range(num_frames)]
+ 
+     # Forward pass: compute density sequence rho_t = A_t(rho_0)
+@@ -58,6 +58,6 @@
+ 
+     # Backward pass: accumulate gradients
+-    grad_rho_0 = zeros_like(rho_0)
+-    grad_accum = zeros_like(rho_0) # Holds EMA accumulated gradient
++    grad_rho_0 = [0.0] * len(rho_0)
++    grad_rho_next = [0.0] * len(rho_0) # Holds ∇ρ_{t+1}^A
+ 
+     for t in range(num_frames - 1, -1, -1):
+@@ -66,60 +66,58 @@
+ 
+         # EMA update for gradient flowing back to rho_{t-1}
+-        # Base case at last frame: grad_accum = grad_per_frame
+         if t == num_frames - 1:
+-            grad_accum = grad_per_frame
++            grad_rho_t = grad_per_frame
+         else:
+-            # Jacobian-vector product: (dA_t/d_rho_t)^T @ grad_accum
+-            jvp_advection = jacobian_vector_product_advection(rho_seq[t], u[t], grad_accum)
+-            grad_accum = (1 - beta) * grad_per_frame + beta * jvp_advection
++            # Jacobian-vector product: (dA_t/d_rho_t)^T @ grad_rho_next
++            jvp_advection = jvp_advection_density(rho_seq[t], u[t], grad_rho_next)
++            grad_rho_t = (1 - beta) * grad_per_frame + beta * jvp_advection
+ 
+-        # Accumulate gradient for rho_0: sum of (dA_t/d_rho_0)^T @ grad_accum
+-        jvp_chain = jacobian_vector_product_chain(rho_seq, u, t, grad_accum)
+-        grad_rho_0 += jvp_chain
++        # Accumulate gradient for rho_0: sum of (dA_t/d_rho_0)^T @ grad_rho_t
++        jvp_chain = jvp_chain_to_initial(rho_seq, u, t, grad_rho_t)
++        grad_rho_0 = add_arrays(grad_rho_0, jvp_chain)
+ 
+-        # Velocity gradient: sum_{i=t}^{num_frames-1} (dA_i/d_u_t)^T @ (dL_rho(rho_i)/d_rho_i)
+-        grad_u_t = zeros_like(u[t])
+-        for i in range(t, num_frames):
+-            # Compute per-frame gradient at step i
+-            grad_rho_i = compute_loss_gradient(rho_seq[i], target_images[i], cameras)
+-            # Jacobian-vector product through advection chain from i down to t
+-            jvp_velocity = jacobian_vector_product_velocity(rho_seq, u, t, i, grad_rho_i)
+-            grad_u_t += jvp_velocity
++        # Velocity gradient: (dA_t/d_u_t)^T @ grad_rho_{t+1}^A
++        # For the last frame, grad_rho_{F}^A = grad_per_frame [S1]
++        grad_vec_for_u = grad_rho_next if t < num_frames - 1 else grad_per_frame
++        grad_u_t = jvp_advection_velocity(rho_seq[t], u[t], grad_vec_for_u)
++        u[t] = subtract_arrays(u[t], multiply_scalar(grad_u_t, learning_rate))
+ 
+-        # Parameter update
+-        rho_0 -= learning_rate * grad_rho_0
+-        u[t] -= learning_rate * grad_u_t
++        grad_rho_next = grad_rho_t
+ 
+-    # Helper definitions [G]
+-    def advection(rho_in, vel):
+-        # Standard differentiable semi-Lagrangian advection
+-        return interpolate_and_advect(rho_in, vel)
++    rho_0 = subtract_arrays(rho_0, multiply_scalar(grad_rho_0, learning_rate))
++    return rho_0, u
+ 
+-    def compute_loss_gradient(rho, target, cam):
+-        # Render rho with cam, compare to target, return dL/d_rho
+-        return render_and_backprop(rho, target, cam)
++def advection(rho_in, vel):
++    # Standard differentiable semi-Lagrangian advection [G]
++    return interpolate_and_advect(rho_in, vel)
+ 
+-    def jacobian_vector_product_advection(rho_in, vel, vec):
+-        # Computes (dA/d_rho_in)^T @ vec using standard AD or explicit linearization
+-        return vec_advection_jvp(rho_in, vel, vec)
++def compute_loss_gradient(rho, target, cam):
++    # Render rho with cam, compute L2 loss vs target, return dL/d_rho [G]
++    return render_and_backprop(rho, target, cam)
+ 
+-    def jacobian_vector_product_chain(rho_seq, u, t, vec):
+-        # Computes (dA_t/d_rho_0)^T @ vec by chaining JVPs from 0 to t-1
+-        current_vec = vec
+-        for k in range(t - 1, -1, -1):
+-            current_vec = jacobian_vector_product_advection(rho_seq[k], u[k], current_vec)
+-        return current_vec
++def jvp_advection_density(rho_in, vel, vec):
++    # Computes (dA/d_rho_in)^T @ vec using standard automatic differentiation [G]
++    return vec_advection_jvp(rho_in, vel, vec)
+ 
+-    def jacobian_vector_product_velocity(rho_seq, u, t, i, vec):
+-        # Computes (dA_i/d_u_t)^T @ vec by backpropagating from i down to t
+-        current_vec = vec
+-        for k in range(i - 1, t - 1, -1):
+-            current_vec = jacobian_vector_product_advection(rho_seq[k], u[k], current_vec)
+-        # Finally apply derivative w.r.t u_t at step t
+-        return jacobian_vector_product_velocity_at_step(rho_seq[t], u[t], current_vec)
++def jvp_chain_to_initial(rho_seq, u, t, vec):
++    # Computes (dA_t/d_rho_0)^T @ vec by chaining JVPs from t-1 down to 0
++    current_vec = vec
++    for k in range(t - 1, -1, -1):
++        current_vec = jvp_advection_density(rho_seq[k], u[k], current_vec)
++    return current_vec
+ 
+-    def jacobian_vector_product_velocity_at_step(rho_in, vel, vec):
+-        # Computes (dA/d_vel)^T @ vec
+-        return vec_velocity_jvp(rho_in, vel, vec)
++def jvp_advection_velocity(rho_in, vel, vec):
++    # Computes (dA/d_vel)^T @ vec using standard automatic differentiation [G]
++    return vec_velocity_jvp(rho_in, vel, vec)
++
++def add_arrays(a, b): return [x + y for x, y in zip(a, b)]
++def subtract_arrays(a, b): return [x - y for x, y in zip(a, b)]
++def multiply_scalar(v, s): return [x * s for x in v]
++def initialize_density(): return [0.0] * 100 # [G]
++def initialize_velocity(): return [0.0] * 100 # [G]
++def interpolate_and_advect(rho, vel): return rho # [G]
++def render_and_backprop(rho, target, cam): return [0.0] * 100 # [G]
++def vec_advection_jvp(rho, vel, vec): return vec # [G]
++def vec_velocity_jvp(rho, vel, vec): return vec # [G]
+ ```
+ 

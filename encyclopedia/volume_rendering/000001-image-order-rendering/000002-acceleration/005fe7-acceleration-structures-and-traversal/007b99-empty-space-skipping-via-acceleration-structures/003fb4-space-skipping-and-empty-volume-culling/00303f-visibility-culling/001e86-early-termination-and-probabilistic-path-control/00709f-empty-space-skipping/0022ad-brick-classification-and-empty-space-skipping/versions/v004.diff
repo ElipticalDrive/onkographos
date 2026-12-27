@@ -1,0 +1,111 @@
+--- v003.md
++++ v004.md
+@@ -14,17 +14,17 @@
+ The core data structure is a classification array shared between host and GPU memory [S2].
+ *   **Layout:** An array of 32-bit integers, one per brick in the dataset [S2].
+-*   **Values:** Each integer encodes the brick's state: 1 for Skipped (empty), 2 for Early Termination (saturated), and 0 for Sampled [S2].
++*   **Values:** Each integer encodes the brick's state as one of three categories: skipped, early termination, or sampled [S2].
+ 
+ **Algorithm Steps:**
+-1.  **Initialization:** Determine which bricks are completely empty based on data validity or zero opacity mapping [S1, S2].
++1.  **Initialization:** Determine which bricks are completely empty based on data validity or zero opacity mapping according to the current transfer function [S1, S2].
+ 2.  **Classification:** Classify each brick into one of the three categories based on the transfer function and data content [S2].
+ 3.  **Storage:** Store the classification state in the shared 32-bit integer array [S2].
+ 4.  **Ray Casting:** For each ray, check the classification state of the current brick [S2]. If the state is Skipped, leap over the brick's spatial extent without sampling [S2]. If the state is Early Termination, terminate the ray immediately [S2]. If the state is Sampled, perform dense volume integration within the brick [S2].
+-5.  **Feedback:** The ray-caster writes accurate usage information back to the classification table, updating states for subsequent frames [S1].
++5.  **Feedback:** The ray-caster writes out accurate information on missing bricks and brick usage, creating a feedback loop between the ray-caster and the culling mechanism [S1].
+ 
+ **Pseudocode:**
+ ```python
+ # Shared array: brick_states[brick_id] : int32
+-# Values: 0=Sampled, 1=Skipped, 2=EarlyTermination
++# Encodes: 0=Sampled, 1=Skipped, 2=EarlyTermination (implementation-specific mapping)
+ 
+ def classify_bricks(volume_data, transfer_function):
+@@ -60,14 +60,15 @@
+     return False
+ 
+-def render_ray(ray_origin, ray_direction, brick_states, volume_data, brick_size, grid_dims):
++def render_ray(ray_origin, ray_direction, brick_states, volume_data, brick_size, grid_dims, voxel_size):
+     opacity = 0.0
+     color = (0.0, 0.0, 0.0)
++    rd = ray_direction
+     # Robust 3D DDA initialization to avoid division by zero on zero direction components
+-    inv_dir = (1.0 / ray_direction[0] if ray_direction[0] != 0.0 else 0.0,
+-               1.0 / ray_direction[1] if ray_direction[1] != 0.0 else 0.0,
+-               1.0 / ray_direction[2] if ray_direction[2] != 0.0 else 0.0)
+-    step = (1 if ray_direction[0] > 0 else -1,
+-            1 if ray_direction[1] > 0 else -1,
+-            1 if ray_direction[2] > 0 else -1)
++    inv_dir = (1.0 / rd[0] if rd[0] != 0.0 else 0.0,
++               1.0 / rd[1] if rd[1] != 0.0 else 0.0,
++               1.0 / rd[2] if rd[2] != 0.0 else 0.0)
++    step = (1 if rd[0] > 0 else -1,
++            1 if rd[1] > 0 else -1,
++            1 if rd[2] > 0 else -1)
+     # Initial brick coordinates
+     brick_x = int(ray_origin[0] / brick_size)
+@@ -95,11 +96,46 @@
+             break
+         else:
+-            # Sample densely
+-            for sample in ray.samples_in_brick(ray_origin, ray_direction, brick_x, brick_y, brick_z, brick_size):
+-                c, a = volume_data.sample_voxel(sample)
++            # Sample densely: standard voxel DDA and alpha blending [G]
++            inv_voxel_dir = (1.0 / rd[0] if rd[0] != 0.0 else 0.0,
++                             1.0 / rd[1] if rd[1] != 0.0 else 0.0,
++                             1.0 / rd[2] if rd[2] != 0.0 else 0.0)
++            step_v = (1 if rd[0] > 0 else -1,
++                      1 if rd[1] > 0 else -1,
++                      1 if rd[2] > 0 else -1)
++            voxel_x = int((ray_origin[0] - brick_x * brick_size) / voxel_size)
++            voxel_y = int((ray_origin[1] - brick_y * brick_size) / voxel_size)
++            voxel_z = int((ray_origin[2] - brick_z * brick_size) / voxel_size)
++            t_voxel_max_x = (voxel_x * voxel_size + (voxel_size if step_v[0] > 0 else 0) - (ray_origin[0] - brick_x * brick_size)) * inv_voxel_dir[0] if inv_voxel_dir[0] != 0 else float('inf')
++            t_voxel_max_y = (voxel_y * voxel_size + (voxel_size if step_v[1] > 0 else 0) - (ray_origin[1] - brick_y * brick_size)) * inv_voxel_dir[1] if inv_voxel_dir[1] != 0 else float('inf')
++            t_voxel_max_z = (voxel_z * voxel_size + (voxel_size if step_v[2] > 0 else 0) - (ray_origin[2] - brick_z * brick_size)) * inv_voxel_dir[2] if inv_voxel_dir[2] != 0 else float('inf')
++            t_voxel_delta_x = voxel_size * inv_voxel_dir[0] if inv_voxel_dir[0] != 0 else float('inf')
++            t_voxel_delta_y = voxel_size * inv_voxel_dir[1] if inv_voxel_dir[1] != 0 else float('inf')
++            t_voxel_delta_z = voxel_size * inv_voxel_dir[2] if inv_voxel_dir[2] != 0 else float('inf')
++            
++            while True:
++                # Check voxel bounds within brick
++                if voxel_x < 0 or voxel_x >= brick_size or voxel_y < 0 or voxel_y >= brick_size or voxel_z < 0 or voxel_z >= brick_size:
++                    break
++                voxel_id = voxel_z * brick_size * brick_size + voxel_y * brick_size + voxel_x
++                c, a = volume_data.sample_voxel(voxel_id)
+                 color = tuple(color[i] + (1.0 - opacity) * c[i] * a for i in range(3))
+                 opacity += (1.0 - opacity) * a
+                 if opacity >= 1.0:
+                     break
++                # Advance to next voxel
++                if t_voxel_max_x < t_voxel_max_y:
++                    if t_voxel_max_x < t_voxel_max_z:
++                        voxel_x += step_v[0]
++                        t_voxel_max_x += t_voxel_delta_x
++                    else:
++                        voxel_z += step_v[2]
++                        t_voxel_max_z += t_voxel_delta_z
++                else:
++                    if t_voxel_max_y < t_voxel_max_z:
++                        voxel_y += step_v[1]
++                        t_voxel_max_y += t_voxel_delta_y
++                    else:
++                        voxel_z += step_v[2]
++                        t_voxel_max_z += t_voxel_delta_z
+             if opacity >= 1.0:
+                 break
+@@ -124,5 +160,5 @@
+ **Parameters:**
+ *   **Brick Size:** Not given in the sources.
+-*   **Update Frequency:** Continuous or per-frame, depending on transfer function changes [S2].
++*   **Update Frequency:** Recomputed when the transfer function changes [S2].
+ 
+ **Edge Cases and Pitfalls:**
+@@ -134,5 +170,5 @@
+ *   **Time Complexity:** Not given in the sources. Measured performance is approximately 7.5 million bricks per second for metadata updates [S2].
+ *   **Memory Complexity:** $O(N)$ for the classification array, using 32 bits per brick [S2].
+-*   **Performance:** On a test platform (Dual Quad-Core Xeon 2.2 GHz, NVIDIA GeForce GTX 680, 24 GB RAM), the system processes approximately 7.5 million bricks per second for metadata updates [S2].
++*   **Performance:** On a test platform (Dual Quad-Core Xeon 2.2 GHz, NVIDIA GeForce GTX 680, 24 GB RAM, 4 GB VRAM), the system processes approximately 7.5 million bricks per second for metadata updates [S2].
+ *   **Strengths:** Effective for large datasets where most bricks are either empty or saturated, significantly reducing computation [S2]. Ray-guided feedback ensures accuracy [S1].
+ *   **Limitations:** Transfer function changes require recomputation that induces noticeable delays [S2]. Background updates can lead to temporary performance drops or incorrect culling if not managed carefully [S2].

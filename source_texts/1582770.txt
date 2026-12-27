@@ -1,0 +1,189 @@
+Part of #256. On the critical path for a real FlashAttention kernel; not covered by any existing P-item. The gap Vx's reductions are within a value. dot(q[i], k[j]) lowers to a single vector.reduction, and the slice operators give row-le...
+
+Heterogeneous targets: cross-thread (warp/subgroup) collective reductions · Issue #260 · vx-lang/Vx · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Heterogeneous targets: cross-thread (warp/subgroup) collective reductions #260
+New issue
+Copy linkOpen activity panel
+New issue
+Copy linkOpen activity panel
+Open
+Open
+Heterogeneous targets: cross-thread (warp/subgroup) collective reductions#260
+Copy linkOpen activity panel
+Labels
+codegenCode generation: lowering to MLIR and LLVM, optimization passes, CPU and GPU kernelsconcurrencyParallel Vx programs: spawn, across, lanes, atomics, races, memory model, barriers, multi-GPUcore-langThe language: syntax, parser, types, borrow checking, generics, macros, comptime, modulesenhancementNew feature or request
+Description
+hiraditya
+opened on Jul 29, 2026
+Issue body actions
+Part of #256. On the critical path for a real FlashAttention kernel; not covered by any existing P-item.
+The gap
+Vx's reductions are within a value. dot(q[i], k[j]) lowers to a single vector.reduction, and the slice operators give row-level vector.load/store — all of which is correct and efficient inside one thread.
+There is no surface for a reduction across the threads that cooperatively hold a tile. On NVPTX that is shfl.sync-based warp reduction (and a shared-memory tree across warps); MLIR exposes it as gpu.shuffle / gpu.all_reduce / gpu.subgroup_reduce.
+Why it matters
+FlashAttention's online softmax needs two cross-thread reductions per KV tile:
+```
+m_new = max(m, rowmax(S_ij))      // max across the row
+l     = ... + rowsum(P_ij)        // sum across the row
+```
+Once the kernel is a grid (#252) and a row of S_ij is spread across a warp rather than held by one thread, rowmax/rowsum stop being vector.reduction and become collective operations. Without them the kernel either serialises the row onto one thread or round-trips through shared memory by hand.
+This is invisible today because flash_attention_v4.vx runs the row loop serially on one CPU thread.
+What's needed
+A collective-reduction surface tied to the execution level, so the same source works across targets:
+```
+let row_max = reduce_max(s_row, over: Scope::Warp);
+let row_sum = reduce_add(p_row, over: Scope::Warp);
+```
+Lowering:
+Target
+Lowering
+NVPTX
+gpu.subgroup_reduce → nvvm.shfl.sync
+CPU
+the existing vector.reduction (scope is a no-op)
+TPU
+Mosaic all_reduce
+MLIR already carries the portable ops (gpu.all_reduce, gpu.subgroup_reduce, gpu.shuffle), so this is emission, not backend work.
+Relationships
+Heterogeneous targets · P2-2: execution model below spawn (grid/semantics, then roles) #252 (execution model) — hard prerequisite; "reduce over a warp" is meaningless without a grid/warp concept. The Scope argument here should be the same ladder as Heterogeneous targets · P1-3: longer Scope ladder + lateral shared_with spaces #247.
+Heterogeneous targets · P1-3: longer Scope ladder + lateral shared_with spaces #247 (scope ladder) — shares the vocabulary.
+Heterogeneous targets: loop-carried accumulator residency (declared + capacity-checked) #259 (accumulator residency) — the reduced values are exactly the loop-carried m/l.
+Retire the name-recognized dot/sum/max/min builtins → Vx stdlib methods #223 — the existing dot/sum/max/min builtins are being retired into stdlib methods; the collective forms should land in that design rather than as new name-recognised builtins.
+Note
+Worth deciding early whether the scope is an argument (over: Scope::Warp) or inferred from the enclosing spawn ... grid(...) placement. Inference is nicer to write and matches Vx's placement-as-context model, but an explicit argument is easier to check and to diagnose. Recommend explicit first.
+Comments
+PreviewSort comments: Oldest
+hiraditya
+added
+enhancementNew feature or request
+core-langThe language: syntax, parser, types, borrow checking, generics, macros, comptime, modules
+on Jul 29, 2026
+hiraditya
+added
+codegenCode generation: lowering to MLIR and LLVM, optimization passes, CPU and GPU kernels
+on Sep 12, 2026
+figtracer commented on Oct 13, 2026
+figtracer
+on Oct 13, 2026
+More actions
+One more case for this, from llm.c's kernels on an NVIDIA L4. llm.c, our plain-Rust (nvptx) port and CubeCL all give each layernorm or softmax row one warp, and combine with shuffles only (5 per reduction, no shared memory, no barrier). Vx cannot write that layout: without a cross-lane operation, a row shared by threads has to go through SMEM and barrier() (#379), so a warp-sized group pays for a block-sized combine.
+For scale, warp-per-row layernorm forward takes 0.126 ms in llm.c and 0.125 ms in CubeCL; Vx's two-level kernel with K = 32 (one warp's worth of threads, SMEM combine) takes 0.128 ms. That is close, so the cost is code more than time here. On the softmax, Vx's K = 32 kernel takes 1.200 ms against 0.951 ms for llm.c's warp kernel.
+hiraditya commented on Oct 20, 2026
+hiraditya
+on Oct 20, 2026
+CollaboratorAuthor
+More actions
+A use case from glm-vx (GLM-5 kernels on an A100): its reductions use gpu.shuffle down and idx on f32 through mlir!, and gpu.thread_id, block_id and block_dim for the ids. It wants built-in functions for these. Today the mlir! route also hits #1942.
+hiraditya commented on Oct 23, 2026
+hiraditya
+on Oct 23, 2026
+Last edited by hiraditya
+CollaboratorAuthor
+More actions
+Decision (2026-10-23): reductions and gathers across the lanes of an across loop are library routines, in the style of the OpenMP primitives: sum, max, min, and so on. They are not new syntax.
+Each routine comes in two versions:
+Ordered: a fixed order of combination, so the result is the same bits on every target and every run.
+Unordered: no promise on the order. The compiler and the target may combine in any order, for speed. A float result may differ in the last bits.
+What this needs from the compiler:
+The across checks refuse calls in a loop today. They must accept these routines, and know that a routine reads the values of the other lanes.
+An MLIR pass lowers the routines: shuffles on nvptx64, the existing vector.reduction on the CPU. The ordered version keeps its order in that lowering.
+glm-vx needs this now. A warp sum on main takes 5 lane loops through two shared-memory buffers and 5 bar.sync, where its hand-written kernels use shuffles.
+hiraditya commented on Oct 23, 2026
+hiraditya
+on Oct 23, 2026
+CollaboratorAuthor
+More actions
+Design: lane reductions (lanes::sum, lanes::max)
+This is the design that I am building now. It follows the decision above: library routines, each one in an ordered and an unordered version.
+The routines
+```
+let total = lanes::sum(&part, n);            // ordered
+let top   = lanes::max(&part, n);            // ordered
+let fast  = lanes::sum_unordered(&part, n);
+let big   = lanes::max_unordered(&part, n);
+```
+part is a rank-1 tensor of f32 with a static size N, in any memory. Usually it is a tensor in shared memory that a lane loop just wrote. &rows[w] (one row of a rank-2 tensor) is also a rank-1 tensor.
+n is an i32. The routine combines part[0] to part[n - 1]. An n above N counts as N, and an n below 0 counts as 0.
+Every lane gets the same result, to the last bit. So the result counts as uniform: it can be the condition of an if around a lane loop.
+lanes:: is a reserved prefix, as raw:: is. The compiler types and lowers these calls, because a library function cannot take a tensor in any memory space today. User code cannot shadow them.
+Where a call can be
+A call must be the whole value of a let in the code of a level. The code of a level is the code of a body of across blocks or across subgroups that is outside its lane loops. This is the place where a lane loop can be.
+```
+for row in 0..rows across blocks {
+  let mut part = unsafe { Tensor<f32, [1024], Memory::SMEM>::uninit() };
+  for t in 0..1024 across lanes {
+    part[t] = x[row][t] * x[row][t];
+  }
+  let ss = lanes::sum(&part, 1024);
+  for t in 0..1024 across lanes {
+    y[row][t] = x[row][t] / ss.sqrt();
+  }
+}
+```
+Every lane of the scope must get to the call, as for a lane loop (L5, L8, L10). So the call is never in the code that lane 0 runs alone.
+The scope is the block in the code of a loop of blocks, and the subgroup in the code of a loop of subgroups.
+In the code of a block: N is at most the lanes of the block and at most 1024. The lanes of the block are a multiple of 32.
+In the code of a subgroup: N is at most the lanes of a subgroup.
+A call in a lane loop, or outside a region with across loops, is E6032.
+"Delete each across and the program means the same" still holds. The routine is a function of part and n alone.
+The order of the ordered versions
+a ⊕ b is a + b for sum, and if b > a { b } else { a } for max. The order is the order of the hand-written CUDA kernels. The language fixes it, so the CPU, the GPU and any later target give the same bits.
+v[i] = part[i] for i < n. Past n, v[i] is the pad: 0.0 for sum, and part[0] for max (negative infinity when n is 0).
+A group of 32: for each offset in 16, 8, 4, 2, 1, set a[i] = a[i] ⊕ a[i + offset] for every i below the offset. The result is a[0]. On NVIDIA, this is shfl.sync.down with those offsets.
+The code of a subgroup gives the result of one group of 32 over v[0..32].
+The code of a block takes two steps. First, p[w] is the result of the group v[32w .. 32w + 32], for each w below W = (n + 31) / 32. Then the result is the group over q, where q[i] is p[i] for i < W, and otherwise the pad: 0.0 for sum, p[0] for max. A block always takes both steps, also for n <= 32, as the CUDA kernels do.
+The unordered versions
+They give the same value up to the order of combination. The compiler and the target choose the order. A float sum may then differ in the last bits from the ordered sum, and from one target to another. Today the GPU uses the ordered tree, and the CPU adds from left to right.
+Lowering
+The flat code generator emits vx.lane_reduce with the kind, ordered and the scope.
+In the GPU copy of a kernel, a block reduction is:
+one load for each lane,
+5 shfl.sync.down,
+one partial for each warp in a 32-element shared-memory scratch,
+a bar.sync, then 5 more shuffles and a broadcast from lane 0,
+a bar.sync at the end, so that a loop can use the scratch again.
+A subgroup reduction is 5 shuffles and a broadcast, with no barrier. The shared-memory tree in glm-vx uses 10 bar.sync, so this one uses 2.
+In the CPU copy of a kernel, and with -fauto-schedule-levels, the op becomes loops that compute the same tree.
+Later
+An argmax that gives the value and its index, in the same two versions.
+f64 and the integer types.
+A form that takes the value of each lane straight from the lane loop, with no tensor in shared memory between them.
+Plan
+PR 1: the checks, the op, the CPU expansion, and an error for a GPU kernel that uses the routines.
+PR 2: the GPU expansion, stacked on PR 1.
+PR 3: argmax.
+hiraditya
+added 2 commits that reference this issue on Oct 24, 2026
+lanes: sum and max over the lanes of a block or a subgroup (#2117) 64bb5a4
+, added by hiraditya on Oct 24, 2026
+lanes: argmax over the lanes of a block or a subgroup (#2128) adbf763
+, added by hiraditya on Oct 24, 2026
+hiraditya
+added
+concurrencyParallel Vx programs: spawn, across, lanes, atomics, races, memory model, barriers, multi-GPU
+on Oct 31, 2026
+Sign up for free to join this conversation on GitHub. Already have an account? Sign in to comment
+Metadata
+Metadata
+Assignees
+No one assigned
+Labels
+codegenCode generation: lowering to MLIR and LLVM, optimization passes, CPU and GPU kernelsconcurrencyParallel Vx programs: spawn, across, lanes, atomics, races, memory model, barriers, multi-GPUcore-langThe language: syntax, parser, types, borrow checking, generics, macros, comptime, modulesenhancementNew feature or request
+Type
+No type
+Projects
+No projects
+Milestone
+No milestone
+Relationships
+None yet
+Development
+No branches or pull requests
+Issue actions
+Open in GitHub Copilot app
+You can’t perform that action at this time.

@@ -1,0 +1,81 @@
+--- v006.md
++++ v007.md
+@@ -4,19 +4,20 @@
+ 
+ ## Overview
+-Total Variation (TV) regularization on a grid adds a gradient-based penalty to density or feature grids during optimization to encourage piecewise constant solutions and reduce noise [S1, unofficial][S3]. The method computes the gradient of the TV loss with respect to the grid embeddings and accumulates it into the parameter buffer [S2, unofficial]. Source [S3] defines the TV loss as the sum of L2 norms of the gradient vectors across SDF and DDF feature grids, rather than an L1 norm [S3].
++Total Variation (TV) regularization on a grid adds a gradient-based penalty to density or feature grids during optimization to encourage piecewise constant solutions and reduce noise [S1, unofficial][S3]. The method computes the gradient of the TV loss with respect to the grid embeddings and accumulates it into the parameter buffer [S2, unofficial]. Source [S3] defines the TV loss as the sum of L2 norms of the gradient vectors across SDF and DDF feature grids [S3].
+ 
+ ## How it works
+ **Inputs and Outputs:**
+-- **Input:** Hash or dense grid embeddings, a scalar weight for the TV loss, grid resolution, world size dimensions, and a batch of input coordinates [S2, unofficial].
+-- **Output:** Updated gradient buffer for the grid embeddings [S2, unofficial].
++- **Input:** Grid embeddings, a scalar weight for the TV loss, grid resolution, world size dimensions, and a batch of input coordinates [S2, unofficial].
++- **Output:** Accumulated gradients in a gradient buffer [S2, unofficial].
+ 
+ **Data Structures:**
+-- **Grid Embeddings:** A 1D array or tensor of size $N \times C$, where $N$ is the number of grid cells (or hash entries) and $C$ is the channel dimension (embedding size) [S2, unofficial].
+-- **Hash Map:** A mapping from 3D coordinates to grid indices, used for sparse grids [S2, unofficial].
+-- **Gradient Buffer:** A 1D array of size $N \times C$, initialized to zero, accumulating gradients [S2, unofficial].
++- **Grid Embeddings:** Accessible via computed indices, storing feature values per cell [S2, unofficial].
++- **Gradient Buffer:** Accumulates computed gradients for the grid embeddings [S2, unofficial].
++- **Coordinate Arrays:** Store continuous and integer grid positions for each sample [S2, unofficial].
+ 
+ **Parameters:**
+ - **weight:** Scalar weight for the total variation loss [S2, unofficial].
+-- **resolution:** The side length of the grid or derived from the world size [S1, unofficial][S2, unofficial].
++- **resolution:** Side length of the grid used for boundary checks [S2, unofficial].
++- **world_size:** Dimensions of the world space used for weight scaling [S1, unofficial].
+ - **N_THREAD:** Number of threads per block for the CUDA kernel launch. Default is 512 [S2, unofficial].
+ - **align_corners:** Boolean flag determining coordinate alignment. If true, coordinates are centered on pixels; if false, they are centered on boundaries [S2, unofficial].
+@@ -26,13 +27,15 @@
+ 1. **Weight Scaling:** Scale the input weight by the maximum dimension of the world size divided by 128 [S1, unofficial]. Let this scaled weight be $W_{scaled}$.
+ 2. **Kernel Launch:** Launch kernel `kernel_grad_tv` with $N_{THREAD} = 512$ threads per block [S2, unofficial]. The block dimensions are calculated as $blocks.x = \lceil B / N_{THREAD} \rceil$ and $blocks.y = L$, where $B$ is the batch size or number of samples, and $L$ is the number of grid levels or dimensions [S2, unofficial].
+-3. **Coordinate Calculation:** For each sample and dimension $d \in \{0, 1, 2\}$: Calculate continuous position $pos[d] = inputs[d] \times scale + (align\_corners ? 0.0f : 0.5f)$ [S2, unofficial]. Calculate integer grid position $pos\_grid[d] = \lfloor pos[d] \rfloor$ [S2, unofficial].
++3. **Coordinate Calculation:** For each sample and dimension $d \in \{0, 1, 2\}$: Calculate continuous position $pos[d] = inputs[d] \times scale + (align\_corners ? 0.0 : 0.5)$ [S2, unofficial]. Calculate integer grid position $pos\_grid[d] = \lfloor pos[d] \rfloor$ [S2, unofficial].
+ 4. **Hash Index Calculation:** Compute the base hash index for the current grid cell using `get_grid_index<D, C>(gridtype, align_corners, 0, hashmap_size, resolution, pos_grid)` [S2, unofficial].
+-5. **Gradient Accumulation Loop:** For each dimension $d$: Initialize accumulators $results[ch] = 0$ and $idelta[ch] = 0$ for all channels $ch$ [G]. Right Neighbor: If $cur\_d < resolution$, increment $pos\_grid[d]$ by 1, calculate $index\_right$ using the updated position, and for each channel $ch$ accumulate $grad\_val = grid[index + ch] - grid[index\_right + ch]$ into $results[ch]$ and $idelta[ch]$ [S2, unofficial]. Decrement $pos\_grid[d]$ by 1 to restore position [G]. Left Neighbor: If $cur\_d > 0$, decrement $pos\_grid[d]$ by 1, calculate $index\_left$ using the updated position, and for each channel $ch$ accumulate $grad\_val = grid[index + ch] - grid[index\_left + ch]$ into $results[ch]$ and $idelta[ch]$ [S2, unofficial]. Increment $pos\_grid[d]$ by 1 to restore position [G].
+-6. **Weight Calculation:** Compute the per-dimension weight $w = \frac{weight}{2 \times D}$, where $D$ is the number of dimensions (typically 3) [S2, unofficial].
++5. **Gradient Accumulation Loop:** For each dimension $d$: Initialize accumulators $results[ch] = 0$ and $idelta[ch] = 0$ for all channels $ch$ [G]. Right Neighbor: If $pos\_grid[d] < resolution$, increment $pos\_grid[d]$ by 1, calculate $index\_right$ using the updated position, and for each channel $ch$ accumulate $grad\_val = grid[index + ch] - grid[index\_right + ch]$ into $results[ch]$ and $idelta[ch]$ [S2, unofficial]. Decrement $pos\_grid[d]$ by 1 to restore position [G]. Left Neighbor: If $pos\_grid[d] > 0$, decrement $pos\_grid[d]$ by 1, calculate $index\_left$ using the updated position, and for each channel $ch$ accumulate $grad\_val = grid[index + ch] - grid[index\_left + ch]$ into $results[ch]$ and $idelta[ch]$ [S2, unofficial]. Increment $pos\_grid[d]$ by 1 to restore position [G].
++6. **Weight Calculation:** Compute the per-dimension weight $w = \frac{W_{scaled}}{2 \times D}$, where $D$ is the number of dimensions (typically 3) [S2, unofficial].
+ 7. **Atomic Write:** For each channel $ch$, update the global gradient buffer using $grad[index + ch] \leftarrow grad[index + ch] + w \cdot results[ch] \cdot \frac{1}{\sqrt{idelta[ch] + 10^{-9}}}$ [S2, unofficial].
+ 
+ **Pseudocode:**
+ ```python
+-def compute_tv_gradient(grid, inputs, resolution, world_size, weight, align_corners=True, epsilon=1e-9):
++import math
++
++def compute_tv_gradient(grid, inputs, resolution, world_size, weight, scale, align_corners=True, epsilon=1e-9):
+     """
+     Computes and accumulates Total Variation regularization gradients into the grid.
+@@ -44,4 +47,5 @@
+         world_size: tuple of 3 ints, dimensions of the world.
+         weight: float, scalar weight for TV loss.
++        scale: float, scaling factor for coordinate transformation.
+         align_corners: bool, coordinate alignment flag.
+         epsilon: float, numerical stability constant.
+@@ -73,6 +77,6 @@
+         pos_grid = [0, 0, 0]
+         for d in range(3):
+-            pos[d] = inputs_b[d] * (max_dim / 128.0) + (0.0 if align_corners else 0.5) [S2, unofficial]
+-            pos_grid[d] = int(pos[d]) if pos[d] >= 0 else int(pos[d]) - 1 # floorf equivalent [G]
++            pos[d] = inputs_b[d] * scale + (0.0 if align_corners else 0.5) [S2, unofficial]
++            pos_grid[d] = math.floor(pos[d]) [G]
+             
+         # Step 4: Hash Index Calculation
+@@ -106,5 +110,5 @@
+             # Step 7: Atomic Write
+             for ch in range(C):
+-                norm_factor = 1.0 / (idelta[ch] + epsilon) ** 0.5
++                norm_factor = 1.0 / math.sqrt(idelta[ch] + epsilon)
+                 grad[index * C + ch] += w * results[ch] * norm_factor [S2, unofficial]
+                 
+@@ -113,6 +117,6 @@
+ 
+ **Edge Cases and Pitfalls:**
+-- **Boundary Conditions:** The algorithm checks `cur_d < resolution` and `cur_d > 0` to avoid out-of-bounds access for neighbors [S2, unofficial].
+-- **Zero Gradient:** If `idelta[ch]` is zero (no difference with neighbors), the normalization factor becomes $1/\sqrt{\epsilon}$, preventing division by zero [S2, unofficial].
++- **Boundary Conditions:** The algorithm checks $pos\_grid[d] < resolution$ and $pos\_grid[d] > 0$ to avoid out-of-bounds access for neighbors [S2, unofficial].
++- **Zero Gradient:** If $idelta[ch]$ is zero (no difference with neighbors), the normalization factor becomes $1/\sqrt{\epsilon}$, preventing division by zero [S2, unofficial].
+ - **Precision:** Using `float32` for grid embeddings may lead to precision issues in gradient accumulation for large scenes; `float64` is recommended for the gradient buffer if memory permits [G].
+ 

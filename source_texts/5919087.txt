@@ -1,0 +1,154 @@
+EAOIN - Next-Generation High-Performance 1.18 Voxel Sandbox Engine powered by Babylon.js and Vite. Features infinite chunk streaming, 12-chunk render fields, greedy culling mesh geometry, cognitive black hole gravitational lensing shaders, and modular train railway mechanics. - Fix worldgen artifacts: chunk seams, floating topsoil, floating debris, misplaced props by arena-ai-coding-agent[bot] · Pull Request #32 · Loganwall111/EAOIN-LAUNCHER
+
+Fix worldgen artifacts: chunk seams, floating topsoil, floating debris, misplaced props by arena-ai-coding-agent[bot] · Pull Request #32 · Loganwall111/EAOIN-LAUNCHER · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+arena-ai-coding-agent
+Bot
+commented
+Jul 28, 2026
+Copy link
+Copy Markdown
+Contributor
+Refactors the overworld generation pipeline around one rule: after terrain is carved, the analytic heightmap no longer describes the world, so decoration must read the voxels instead.
+Every fix below was diagnosed by measurement (instrumenting Chunk.setBlock, flood-filling generated volumes) rather than by eye, and each is pinned by a regression test.
+Root causes found
+1. Noise continuity
+Coordinates were already global and seamless — that was not the problem. The real causes:
+Value noise puts a local extremum on every lattice point, so summed octaves grow straight axis-aligned ridges and terraces that read as chunk seams. Replaced with gradient (Perlin) noise in 2D and 3D.
+Cubic smoothstep is only C1 — its second derivative jumps at cell boundaries, leaving a faint crease along lattice lines. Switched to the quintic fade (C2).
+getBaseHeight passed the same warped scalar for both axes (fbm2D(warp, warp)), collapsing the continent field onto the line x === z. This produced 45-degree banding and compressed the height range so severely that 88% of the map cleared the alpine biome gate (the world generated as 82% ice spikes). Now warps the coordinates as a proper 2D vector via the new warpPoint2D.
+2. Floating topsoil sheets
+The surface pass wrote at the analytic heightmap Y, but the cave/ravine/sinkhole passes had already carved the column — so the write created a block in mid-air rather than recolouring one. Because the analytic height varies smoothly between columns, those strays lined up into continuous horizontal sheets through the sky and through tree trunks.
+Measured pre-fix: 8.6% of columns disagreed with the real terrain top; 523 columns had the analytic surface sitting over air.
+Replaced with a strict top-down sky-exposure sweep. Writes are conditional on an observed solid voxel and restricted to natural ground, so the pass can recolour but never create. 27 / 19 / 2 mid-air blocks per seed -> 0.
+3. Structures and AI placed at the wrong height
+Same stale-heightmap bug in vegetation and structures, plus six gameplay call sites. Added getSurfaceHeight() (real highest sky-exposed voxel) and hasClearanceAbove() as the sanctioned placement queries; getHeightAt() is now documented as a pre-carve estimate only.
+Updated: CreatureManager, SettlementRuntime, WorldInteractionRuntime, NextGenRuntime, LogicRuntime, and the GameCanvas boss spawn.
+4. Two further artifacts found while investigating
+Features sheared at chunk borders. setBlockIfInChunk silently discarded writes outside the current chunk, so a tree anchored at local x=15 lost the half of its canopy belonging to the neighbour — edge columns held 26% fewer leaf blocks than middle ones. Overhang is now routed to the owning chunk (applied immediately if built, otherwise queued and drained by generateChunk). AIR-only writes keep the result independent of generation order.
+Biome boundaries snapped to the chunk grid. The elevation field used for biome decisions was quantised to a 16-block lattice, putting 100% of biome transitions on a single offset within the chunk grid and drawing dead-straight material seams. Now bilinearly interpolated between cached lattice nodes. Alpine/ice gates are also expressed relative to sea level; the old absolute Y literals were what turned the world into ice spikes.
+A bug I introduced and caught
+My first Perlin normalisation multiplied by sqrt(3)/2 instead of dividing by it, pushing ~20% of samples into the clamp. That flattened the distribution tails into constant plateaus and over-carved the caves, failing two existing deep-caves tests. I caught it by measuring the marginal distribution (p01=0.000, p99=1.000 — a clear tell) and fixed the normalisation, rather than loosening the thresholds to make the tests pass.
+Results
+Metric
+Before
+After
+Surface-pass blocks created in mid-air
+27 / 19 / 2 per seed
+0
+Unsupported terrain (merged flood-fill)
+present
+0
+Biome transitions on one chunk offset
+100%
+9-11% (6.25% ideal)
+Tree canopy, edge vs middle columns
+0.69
+0.84-1.0
+Trees in a default 17x17-chunk world
+0 logs
+310 logs / 14,865 leaves
+Biome distribution
+82% ice_spikes, 15% alpine
+plains / meadow / savanna / forest / ...
+World height p05-p95
+46-74
+37-77
+Chunk generation
+11.0 ms
+12.2 ms
+Performance tradeoff
+Gradient noise is inherently costlier per sample than value noise (11.0 -> 16.7 ms/chunk). I profiled the passes and hoisted the per-axis hash contributions out of the corner loops in noise2D/noise3D, bringing it to 12.2 ms — about 11% over baseline. Terrain streams incrementally, so the residual ~1.2 ms/chunk is not frame-visible.
+Verification
+392 tests passing (36 files)
+Adds tests/unit/worldgen-artifacts.test.ts — 17 tests, 6 of which fail against the previous generator, so this is real coverage rather than tautology
+Includes a generation-order-independence test (5x5 region generated forward and reversed, compared voxel by voxel) to pin the cross-chunk spill buffer
+tsc --noEmit clean apart from one pre-existing unrelated warning in VoxelWorldRenderer.ts
+eslint clean; production vite build succeeds
+Architecture notes, the pass-ordering contract, and rules for adding new passes are in docs/WORLDGEN_ARCHITECTURE.md.
+Fix worldgen artifacts: seams, floating topsoil, debris, misplaced props
+…
+80ce395
+```
+Refactors the overworld pipeline around one rule: after terrain is carved,
+the analytic heightmap no longer describes the world, so decoration must
+read the voxels instead.
+
+Noise continuity (AdvancedNoise)
+- Replace value noise with gradient (Perlin) noise in 2D and 3D. Value noise
+  puts a local extremum on every lattice point, so summed octaves grow
+  straight axis-aligned ridges and terraces that read as chunk seams.
+- Use the quintic fade (C2) instead of cubic smoothstep (C1) so curvature is
+  continuous across cell boundaries, not just value and slope.
+- Normalise by dividing by the sqrt(N)/2 bound. Multiplying pushed ~20% of
+  samples into the clamp, flattening the distribution tails into plateaus and
+  over-carving caves.
+- Add warpPoint2D, a vector-valued domain warp.
+
+Pass separation (AdvancedTerrainGenerator)
+- Document and enforce three stages: SHAPE -> CARVE -> DRESS. Stage 3 may not
+  call getTerrainHeight().
+- getBaseHeight passed the same warped scalar for both axes, collapsing the
+  continent field onto the line x === z: straight 45-degree banding, and the
+  height range so compressed that 88% of the map cleared the alpine gate.
+  Now warps the coordinates properly.
+- Add getSurfaceHeight() and hasClearanceAbove() as the sanctioned placement
+  queries; getHeightAt() is documented as a pre-carve estimate only.
+- Point vegetation, structures and all entity spawns at the real surface
+  (CreatureManager, SettlementRuntime, WorldInteractionRuntime,
+  NextGenRuntime, LogicRuntime, GameCanvas boss spawn).
+
+Surface masking
+- Replace the fixed-Y write with a top-down sky-exposure sweep. Writes are
+  conditional on an observed solid voxel and restricted to natural ground, so
+  the pass can recolour but never create. Floating topsoil sheets are now
+  structurally impossible: measured 27/19/2 mid-air blocks per seed -> 0.
+- Sea-level fill only enters AIR and is bounded by the real surface.
+
+Cross-chunk features
+- setBlockIfInChunk used to discard writes outside the chunk, shearing every
+  feature anchored near a border (edge columns held 26% less canopy). Overhang
+  is now routed to the owning chunk, applied immediately if built or queued
+  and drained by generateChunk. AIR-only, so the world is independent of
+  generation order (pinned by a test).
+
+Biome boundaries
+- smoothedHeight snapped to a 16-block lattice, putting 100% of biome
+  transitions on one offset within the chunk grid and drawing straight
+  material seams. Now bilinearly interpolated between cached lattice nodes.
+- Express alpine/ice gates relative to sea level; the absolute Y literals had
+  turned the world into 82% ice_spikes.
+
+Performance
+- Hoist per-axis hash contributions out of the corner loops. Gradient noise
+  costs more than value noise (16.7ms/chunk); this brings it to 12.2ms
+  against an 11.0ms baseline.
+
+Tests: adds tests/unit/worldgen-artifacts.test.ts (17 tests, 6 of which fail
+against the previous generator). Full suite 392 passing, tsc and eslint clean,
+production build succeeds. Architecture notes in docs/WORLDGEN_ARCHITECTURE.md.
+
+Co-authored-by: arena-agent <297053741+arena-agent@users.noreply.github.com>
+```
+arena-ai-coding-agent
+Bot
+merged commit b54715c
+into
+main
+Jul 28, 2026
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

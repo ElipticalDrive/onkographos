@@ -1,0 +1,1907 @@
+Eurographics Symposium on Parallel Graphics and Visualization (2026)
+S. Rizzi, C. Gueunet, S. Dutta (Editors)
+Out-of-Core Rendering of Multi-Temporal Point Clouds
+-Supplementary MaterialOle Wegen2
+, Sandro Steeger2 ,
+Willy Scheibel2
+, Rico Richter1
+, and Jürgen Döllner2
+1 University of Potsdam, Digital Engineering Faculty
+2 University of Potsdam, Digital Engineering Faculty, Hasso Plattner Institute
+1. Additional Technical Details
+1.2. Concurrency and Eviction
+In the following, we provide additional details for our rendering approach and its implementation, which is available at www.
+github.com/coledea/SaharaPointCloudRenderer.
+Figure 1 illustrates the concurrent operations performed each
+frame. After chunk priorities have been computed on the GPU, the
+results are transferred to main memory and assigned to the corresponding chunks, which are then sorted by priority. For the following steps, threads responsible for asynchronous loading of chunks
+from disk (i.e., their point data, metadata is always resident in memory) are paused to prevent synchronization issues, as the loading
+queue and the list of resident chunks will be modified. Once these
+updates are complete, asynchronous point data loading resumes.
+Chunks are then traversed in descending priority. Eviction occurs
+during this traversal:
+1.1. GPU Buffer Manager
+The GPU Buffer Manager maintains the buffers that store the point
+data of chunks that should be rendered or were recently rendered
+and not yet evicted. It tracks the allocation state of segments within
+these buffers to select suitably sized segments for incoming chunks.
+Each segment is defined by its offset and size. Since we store index offsets and sizes, the segment information is valid across all
+attribute buffers, i.e., there is no need for per-attribute buffer segment tracking. For position data, buffer segments are allocated as
+if each coordinate occupies 3 × 32 bits, even though voxel positions are stored using only 3 × 8 bits. This overallocation simplifies
+buffer management but results in unused space for voxel data as
+only the first fourth of each segment is occupied in these cases.
+To efficiently manage free and allocated segments on the host side,
+three data structures are used:
+• Offset-sorted free segments: An ordered associative container
+(std::set) that holds free GPU buffer segments, sorted by
+offset. This enables fast lookup of adjacent segments, which is
+necessary for merging freed segments with possibly also free
+neighboring segments to reduce fragmentation.
+• Size-sorted free segments: An ordered container
+(std::multiset) of iterators pointing to entries in the
+set of free segments, but ordered by segment size. This facilitates quick retrieval of a free segment matching a requested size
+for a specific chunk.
+• Allocated segments map: An unordered associative container
+(std::unordered_map) mapping unique chunk IDs to their
+corresponding allocated buffer segments. This allows for fast access to segment metadata for any given chunk.
+Whenever chunks should be transferred to video random-access
+memory (VRAM) or GPU buffer segments should be marked as
+free, segment information is moved between these three data structures.
+© 2026 The Author(s).
+Proceedings published by Eurographics - The European Association for Computer Graphics.
+This is an open access article under the terms of the Creative Commons Attribution License, which
+permits use, distribution and reproduction in any medium, provided the original work is properly
+cited.
+• VRAM Eviction: Once the set of chunks fitting within the
+VRAM budget has been determined, traversal is paused and
+the eviction routine is initiated at the GPU Buffer Manager.
+To facilitate efficient eviction, a bitmask is constructed during
+traversal, indicating for each chunk whether it should remain in
+VRAM. It is initialized with false values, which are set to true
+for chunks within the budget. The GPU Buffer Manager iterates
+over its allocated segments map and returns segments of chunks
+marked for eviction in the bitmask to the pool of free segments,
+potentially merging neighboring segments. This entirely CPUmanaged process (VRAM is not modified!) runs asynchronously
+while the traversal of chunks proceeds, but must complete before
+new buffer segment allocations.
+• Main Memory Eviction: A similar process is used for the
+Chunk Loader. When traversal reaches the point where chunks
+would exceed the main memory budget, a second bitmask and
+the list of resident chunks determine which chunks to evict. For
+evicted chunks, the pointers to their actual point data, stored as
+part of the chunk metadata, are moved into an eviction queue,
+which is processed asynchronously by a continuously running
+eviction thread.
+The use of bitmasks combined with lists of resident chunks
+provides two advantages: (1) eviction can be performed asynchronously while the Memory Management step continues, and (2)
+only chunks within the memory budgets need to be considered,
+avoiding traversal of all chunks each frame. Chunks with zero priority are evicted in arbitrary order, influenced by a combination of
+2 of 12
+O. Wegen, S. Steeger, W. Scheibel, R. Richter & J. Döllner / Multi-Temporal Point Cloud OOC Rendering
+Update chunk priorities
+Sort chunks
+Process chunks
+Process chunks
+Transfer chunks to GPU
+Render
+GPU buffer eviction
+Load chunks from disk
+Load chunks from disk
+Fill CPU eviction queue
+Process CPU eviction queue
+Compute priorities
+Render
+Transfer chunks
+Render
+Time
+Legend:
+Rendering Controller
+Chunk Loader
+GPU Buffer Manager
+GPU
+Wait on other thread
+Figure 1: Illustration of the concurrent steps per frame. Each lane corresponds to a thread (or a collection of threads where the specific work
+distribution is irrelevant for the purpose of understanding the concurrency, as is the case for loading from disk or the GPU-side processing).
+Different colors indicate different responsibilities. Vertical lines mark on which step of another thread a thread is waiting.
+factors including the order of hierarchy linearization, the used sorting algorithm, and the recency of use.
+After memory management, rendering is performed. Although
+the exact timing of GPU transfers and rendering is managed by the
+driver, it ensures all relevant chunks are available when rendering
+begins. Rendering may overlap with processing of chunks for the
+next frame, but an explicit synchronization step is performed before new GPU transfers occur, to prevent memory corruption (i.e.,
+rendering from a buffer that gets modified simultaneously).
+1.3. Rendering
+For rendering, we use the command buffer constructed during the
+Memory Management step in a single glMultiDrawArraysIndirect
+call. This triggers rasterization of the points of all selected chunks
+based on their GPU buffer segment offsets and sizes specified in
+the command buffer. Since point and voxel positions are stored differently but in the same buffer, they require separate handling in the
+shader. The buffer is passed to the shader as float buffer (SSBO).
+Point positions can be accessed via an offset of gl_VertexID × 3,
+i.e., the logical index of the point currently being rasterized (as determined by glMultiDrawArraysIndirect) multiplied by the number of components per position. Voxel positions, by contrast, are
+packed into the first quarter of their chunk’s buffer segment, stored
+as 3 × 8-bit within-chunk coordinates. Their global positions are
+computed as shown in Listing 1. Apart from this difference in position retrieval, rasterization of points and voxels proceeds in the
+same manner.
+1.4. Hole-Filling
+We use a screen-space hole filling step, similar to the approach of
+Collado et al. [CLJJ25]. In their case, they fill every pixel that did
+not receive a color during rasterization with the average color of all
+1
+2
+3
+4
+5
+6
+7
+8
+9
+uint buffer_offset; vec3 bbox_min; vec3 bbox_max;
+// These are read from SSBOs that store chunk and draw
+metadata
+uint offset = buffer_offset ∗ 2 + gl_VertexID;
+// = buffer_offset ∗ 3 + (gl_VertexID − buffer_offset)
+uint packed_pos = floatBitsToUint(a_position[offset]);
+vec3 position;
+position.x = float((packed_pos) & 0xFFu);
+position.y = float((packed_pos >> 8) & 0xFFu);
+position.z = float((packed_pos >> 16) & 0xFFu);
+position += vec3(0.5f);
+// use voxel center
+position = (position / 128.0f) ∗ (bbox_max − bbox_min) + bbox_min;
+Listing 1: GLSL code for computing a voxel’s global position.
+First, the correct offset into the buffer of floats (a_position) is computed, which corresponds to the current chunk’s offset into the
+buffer plus the relative logical index of the current primitive. Then,
+the 8-bit position is extracted per-component from the buffer and
+transformed from the chunk-local coordinate system to global coordinates using the chunk’s bounding box.
+pixels within a certain radius. While this is fast, it leads to enlargement effects at borders. Rosenthal and Linsen use a hole-filling approach in the context of non-photorealistic point cloud rendering
+that first determines which empty pixels are actually holes to be
+filled and which are beyond the border of an object and should thus
+remain empty [RL08]. The test is based on eight predefined masks
+that represent cases where a pixel is part of the border and should
+thus not be filled. The depth values of pixels marked by a mask are
+summed. Assuming a far-plane depth of zero, a sum of zero means
+a match of the mask. Multiplying the results for all masks results
+in a zero if at least one mask matched, i.e., the pixel should not
+be filled. To avoid both enlargement effects and performance impairments due to computation of the result for eight masks for each
+pixel, we adapt the method of Rosenthal and Linsen using a faster
+approximation. Based on the observation that the masks describe
+all the cases where five connected neighbor pixels are empty, we
+classify a pixel as border pixel if at least five neighboring pixels are
+empty, i.e., received the far-plane depth. This leads to false posi© 2026 The Author(s).
+Proceedings published by Eurographics - The European Association for Computer Graphics.
+O. Wegen, S. Steeger, W. Scheibel, R. Richter & J. Döllner / Multi-Temporal Point Cloud OOC Rendering
+tives in some cases that, however, in our experience did not impact
+the visual result significantly.
+2. Choice of the Spatial Term
+Our focus in this paper is the rendering of multi-temporal point
+clouds and the tradeoff between spatial and temporal exploration.
+While our approach is largely agnostic to the specific choice of the
+spatial priority term, we nevertheless wanted to select one that effectively captures spatial relevance. To this end, we relied on prior
+experiments in which we compared several priority terms for outof-core rendering of single-timestamp point clouds, using a similar
+rendering setup as described in the main paper. For completeness,
+we now briefly report the aspects of these measurements that informed our choice of the spatial term.
+Which chunks in a scene are important and should be prioritized depends on many factors. A large chunk, one located near
+the center of the screen, or one containing a salient landmark is
+typically more relevant than a small chunk, one in the periphery,
+or one depicting scene elements of limited semantic importance.
+Determining which regions are perceptually important is highly
+context dependent and difficult to capture comprehensively using
+quantitative metrics such as main memory misses (i.e., the number of chunks selected for rendering but not yet resident in main
+memory). We therefore conducted a user-based evaluation, relying on human judgment to assess how effectively different priority
+terms enable the fast loading and depiction of perceptually relevant
+chunks. For the measurements in the main paper, perceptual relevance is not as important, as the same spatial term is used across all
+measurements. Variations in the parameterizations of the temporal
+term do not affect which chunks are considered spatially important,
+but rather how spatial and temporal relevance are weighted relative
+to one another.
+2.1. Evaluated Spatial Terms
+Several approaches in the literature already use forms of priority functions (e.g., for ordering loads or prefetching), although
+they often do not explicitly frame them as such. Examples include prioritization based on the projected axis-aligned bounding
+box (AABB) [WS06] or bounding sphere [Sch15], distance to the
+camera [GEM∗ 13, SW11], proximity to the screen center [SW11],
+or a chunk’s position within the hierarchy [GEM∗ 13,RD10]. Based
+on these existing approaches, we evaluated several priority functions. Note: in the following, ⃗c refers to a chunk’s world-space
+AABB’s center and ⃗
+eye refers to the world-space camera position.
+All evaluated priority functions are normalized to a range [0, 1].
+None. As a baseline, we evaluate the case where no priority function is used. In this case, chunk loads are unordered, no prefetching
+is performed, and eviction decisions are effectively random.
+AABB. This priority function considers a chunk’s screen-space
+size. In the following, a and b denote the pixel lengths of the two
+sides of a chunk’s screen-space AABB and av and bv denote the
+© 2026 The Author(s).
+Proceedings published by Eurographics - The European Association for Computer Graphics.
+3 of 12
+lengths of their visible portions.
+
+ max(av ,bv )
+if leaf ∨ selected = 100
+viewport_width
+
+
+AABB =
+LOD |
+1 − min | max(a,b)−τ
+,
+1
+otherwise
+τLOD
+For chunks selected for rendering, as well as for leaf nodes in general, importance increases with screen-space size, reaching its maximum when the screen-space AABB spans the full viewport width.
+For inner nodes that are not selected for rendering, importance increases as the size of the unclipped projected AABB approaches
+the level-of-detail (LOD) selection threshold.
+Distance. This priority function uses the chunk-to-camera distance. As a chunk occupies a volume, this distance could be computed using, for example, a chunk’s center or the nearest corner. We
+compute the priority per chunk as follows, with f ar denoting the
+far plane distance:
+priority = 1 − min
+ ∥⃗c − ⃗
+eye∥
+f ar
+,1
+
+(1)
+Centrality. This priority function sets a chunk’s position in rela⃗
+tion to the camera’s normalized view direction ( f orward),
+preferring chunks that are near the viewing ray.
+priority =
+D ⃗c − ⃗
+eye
+∥⃗c − ⃗
+eye∥
+E
+⃗
+, f orward
+· 0.5 + 0.5
+(2)
+Hierarchy. This priority function takes into account the hierarchical relationships between chunks to estimate spatial relevance.
+Chunks close in the hierarchy to currently rendered ones are more
+likely to become relevant under camera motion than more distant
+chunks. Accordingly, a chunk is assigned a priority of one if its parent or any child is selected for rendering. Otherwise, it receives a
+priority of zero.
+Combined. In addition to these single priority terms, we also evaluated more complex combinations. Scheiblauer and Wimmer used
+a combination of the distance to the camera and the screen center to
+evaluate chunk importance [SW11]. We evaluate a similar function
+using the sum of the Distance and Centrality functions described
+above (D+C). Goswami et al. used a combination of the distance to
+the camera and a hierarchy-based factor to determine chunk importance [GEM∗ 13]. We evaluate a similar combination using the sum
+of the Distance and Hierarchy functions described above (D+H).
+Based on preliminary measurements and in addition to these two
+combinations found in the literature, we also evaluate the sum of
+Hierarchy and AABB (AABB+H) as priority function.
+In our original evaluation, we also considered recency-based priority functions. However, since recency of use is independent of
+both spatial and temporal aspects and is applicable only for eviction rather than prefetching or load ordering, we do not consider it
+further in this work and instead restrict our analysis to purely spatial terms. However, exploring combinations of spatial, temporal,
+and recency-based terms constitutes an interesting research direction for future work.
+4 of 12
+O. Wegen, S. Steeger, W. Scheibel, R. Richter & J. Döllner / Multi-Temporal Point Cloud OOC Rendering
+Table 1: Point clouds used for evaluation. The z-axis points up. The
+chunk size refers to the number of points/voxels in a chunk.
+Morro Bay
+# Points
+167M
+Avg. spacing (cm)
+13.9
+Extent (m)
+[2927, 3040, 201]
+Size on disk
+3.2 GB
+# Chunks
+12664
+Avg. leaf chunk size
+15656
+Avg. inner chunk size
+49896
+Boreas
+240M
+2.6
+[930, 1584, 87]
+4.8 GB
+21676
+12864
+57529
+Agios Mamas
+534M
+0.1
+[26, 19, 11]
+9.5 GB
+37724
+17163
+32210
+Volcano
+562M
+19.1
+[7953, 5457, 965]
+10.4 GB
+44708
+14910
+40342
+Table 2: The scale used for rating the strength of flickering during
+camera movement.
+Rating
+Description
+1
+2
+3
+No distracting flickering that affects the visual quality
+Rare flickering with little impact on visual quality
+Occasional flickering that moderately distracts and impairs
+visual quality
+Clear, distracting flickering that noticeably affects visual
+quality
+Very strong, highly distracting flickering that severely reduces visual quality
+4
+5
+2.2. Evaluation Setup
+The different spatial terms for prioritization were evaluated using
+four single-timestamp point clouds. Table 1 summarizes the key
+properties of each point cloud. The first is a subset of the San
+Simeon dataset [Ope13], covering the Morro Bay area. The second point cloud was reconstructed from mobile laser scans and
+color images from the Boreas dataset (timestamp 2021-09-02-1142) [BYW∗ 23]. It is denser than the Morro Bay point cloud and
+has an elongated spatial structure. The third point cloud is a subset of a terrestrial laser scan of the 10th-century Church of Agios
+Mamas [CyA20]. It has a small spatial extent combined with a
+high point density. The fourth point cloud is an airborne laser scanning (ALS) scan of the Sunset Crater Volcano in Arizona [Ope12].
+It is the largest point cloud in both area and point count, but also
+the sparsest in terms of point density.
+For our evaluation, we moved the virtual camera along a
+challenging, predefined six-second trajectory comprising different movement patterns (rotation, zoom-in, backward motion) and
+views of the point cloud (full top-down view, view parallel to the
+ground plane from the center, full view from one corner). Rendering was performed with a budget of 35M points, an LOD selection threshold of τLOD = 220px, and one-pixel hole filling as a
+postprocessing step. Both the rendering budget and LOD selection
+threshold were empirically determined to ensure that visual quality and frame times remained within an acceptable range for all
+point clouds. All measurements were conducted on a system with
+an AMD Ryzen 7 3700X (8 cores), 64 GB of RAM, a Samsung
+SSD 970 EVO Plus 2TB, and an NVIDIA Geforce RTX 3090 GPU
+(driver version 581.15) at a display resolution of 1920×1080 under
+Windows 10.
+The 20 participants of our evaluation independently rated the visual quality during camera movement on a five-point scale, primarily reflecting the severity of flickering caused by not loading relevant chunks in time (Table 2). All participants of the study were
+either computer science students or held a degree in computer science. None of them were authors of this paper. Each participant
+viewed the different combinations of point cloud and (anonymized)
+priority function in randomized order after receiving the rating
+scale along with the following instructions:
+You will watch short video sequences of point cloud renderings.
+Your task is to evaluate the perceived level of flickering during
+movement. Focus only on flickering caused by missing point cloud
+chunks, not on small-scale flickering or moiré effects caused by antialiasing or small gaps between points. Rate each video based on
+how strong and distracting the flickering is. Consider the amount,
+size, and perceptual relevance of missing chunks.
+2.3. Evaluation Results and Final Choice
+Figure 2 shows the results of the evaluation. Visual quality with
+respect to flickering varies noticeably across datasets: larger point
+clouds composed of many chunks exhibit lower visual quality during movement than smaller ones. This is expected, as the camera
+path traverses each point cloud in only six seconds, meaning that
+for larger point clouds more chunks must be loaded within the same
+time frame. Moreover, the ratio of cached chunks to total chunks
+is lower for larger point clouds, reducing the tolerance for suboptimal loading and eviction. Although the maximum achievable
+visual quality differs between datasets for the given camera path,
+the choice of the priority function affects the visual quality in all
+cases. Using no priority function consistently yields poor results.
+For the case of using a priority function, no single one consistently
+outperforms all others across all datasets. For example, Distance
+performs well on Boreas but poorly elsewhere, especially on Agios
+Mamas. Hierarchy works well for Morro Bay and Boreas, but less
+so for the other datasets. AABB performs reasonably well across all
+datasets. It further can be observed that the combination of multiple
+priority terms into a single priority function can mitigate the limitations of individual terms and improve overall visual quality. While
+D+C generally achieves mediocre results, the other two combined
+priority functions are among the best for all datasets. Still, none
+performs best in all cases: for Boreas, the combined functions including a distance term performed very well, whereas for Agios
+Mamas those same functions perform worst. In contrast, combinations including the AABB term perform best for Agios Mamas,
+even outperforming AABB as single term, an effect not observed for
+the other datasets. In summary, clear trends regarding the impact of
+different priority functions on visual quality can be observed, but
+differences between the datasets remain. Since the evaluation indicates that a combination of a bounding-box- and a hierarchy-based
+term performs reasonably well across datasets, we chose this combination (AABB+H) as the spatial term for our priority function in
+our rendering approach for multi-temporal point clouds.
+© 2026 The Author(s).
+Proceedings published by Eurographics - The European Association for Computer Graphics.
+O. Wegen, S. Steeger, W. Scheibel, R. Richter & J. Döllner / Multi-Temporal Point Cloud OOC Rendering
+Rating
+5
+4
+3
+2
+AABB+H
+D+H
+D+C
+Hierarchy
+Centrality
+values to lie within the range of [0, 1]. This yields the explicit form
+1
+2
+2.8
+3.2
+3.3
+T0 (x) = y = (1 − |x|n )1/n .
+2.2
+4.1
+Boreas
+Morro Bay
+Agios Mamas
+Volcano
+2.9
+1.8
+1.8
+D+H
+1.5
+1.3
+3.2
+1.5
+3.5
+3.3
+1.6
+3.8
+3.3
+2
+2
+D+C
+Hierarchy
+2.8
+Centrality
+3.3
+2.3
+3.8
+3.3
+Distance
+3.1
+2
+4.5
+3.5
+1.9
+1.8
+1.7
+AABB
+4.2
+3.7
+1.9
+3.3
+4.7
+with − 1 ≤ x ≤ 1.
+Because we want a unique, non-negative value for each x, we
+discard the negative branch (i.e., the lower half of the superellipse)
+and use
+2.7
+AABB+H
+None
+y = ±(1 − |x|n )1/n ,
+2.1
+Distance
+AABB
+None
+5 of 12
+4.1
+Figure 2: Results for the qualitative evaluation regarding flickering
+during camera movement. For each priority function, we depict the
+ratings as a vertical bar divided into up to five colored segments,
+each corresponding to one of the possible ratings. The length of
+each colored segment reflects the number of participants who selected that rating. The average rating is shown at the end of each
+bar. All bars are aligned to the center of the chart so that ratings of
+one and two (considered rather positive) extend to the right, while
+ratings of three, four, and five (considered rather negative) extend
+to the left. The upper chart shows the aggregated results across all
+datasets, the lower chart shows the results per dataset individually.
+3. Derivation of the Temporal Term
+Given a timestamp t, the currently selected timestamp ts , the maximum range of timestamps to consider in priority computation r,
+and the threshold τ p above which a chunk’s priority is considered
+significant, we define a temporal term T (t) that should modulate
+the (spatial) priority of a chunk based on the distance between its
+timestamp and the currently selected one. We require T (t) to satisfy
+the following three properties:
+1. T (ts ) = 1, i.e., the current timestamp has maximum priority.
+2. T (ts ± r) ≥ p, i.e., timestamps at the boundaries of the considered range should be able to achieve priority values that allow
+their chunks to be considered for prefetching.
+3. For all timestamps between ts and ts ± r, a parameterized formulation should enable flexible control over the falloff behavior.
+We derive a temporal term that satisfies these criteria from the
+implicit definition of Superellipses (Lamé Curves), given by
+x n
+y n
++
+=1
+a
+b
+with a, b, n ∈ R and n ≥ 0. For our use case, we set a = b = 1,
+since we do not require different axis scaling and want the resulting
+© 2026 The Author(s).
+Proceedings published by Eurographics - The European Association for Computer Graphics.
+This function yields T0 (−1) = 0, T0 (0) = 1, and T0 (1) = 0. For
+all values in between these three anchor points, the parameter n
+allows flexible control over the falloff, which satisfies the required
+property three. To satisfy the other, the domain and range have to
+be remapped. To remap the domain from [ts − r,ts + r] to [−1, 1],
+we normalize the distance of a timestamp to the current timestamp
+by the maximum range of considered timestamps:
+
+1/n
+t − ts n
+T1 (t) = 1 −
+.
+r
+This way, T1 (ts ) = 1 and T1 (ts ± r) = 0, which satisfies property
+one. Finally, we remap the range from [0, 1] to [τ p , 1], in order to
+satisfy property two:
+
+1/n
+t − ts n
+T (t) = τ p + (1 − τ p ) · 1 −
+.
+r
+The resulting term satisfies all three properties.
+4. Additional Results
+In addition to the evaluation reported in the main paper, we conducted measurements using both faster and slower external storage devices: an internal M.2 SSD (Samsung SSD 970 EVO Plus
+2TB, 3500 MB/s) and an external HDD connected via USB 3.0
+(LaCie d2 Professional 20TB, 7200 RPM, 290MB/s). Aside from
+the differences in storage hardware and the use of lower timestamp
+switching frequencies for the HDD (to allow full build-up of the
+frame before switching to the next timestamp) the evaluation setup
+was identical to that used for the experiments reported in the main
+paper. We also report here the time to frame completion for different parameter settings and storage devices, since these provide
+additional interesting insights, but took too much space to be also
+depicted in the main paper.
+4.1. Temporal Exploration
+Main memory hit rates: Table 3 shows the the main memory hit
+rates during temporal exploration for the internal SSD, while Table 4 shows the corresponding results for the external HDD. Overall, the patterns across datasets and parameter configurations are
+largely consistent with those observed for the external SSD. However, the magnitude of the improvement in main memory hit rates
+for temporal navigation varies substantially across storage devices.
+For the faster internal SSD, hit rates are consistently higher across
+all datasets and parameter configurations compared to the other
+two devices. For Kijkduin, hit rates of 100% are achieved for almost all timestamp switch distances within r ≥ 5. Similar results
+O. Wegen, S. Steeger, W. Scheibel, R. Richter & J. Döllner / Multi-Temporal Point Cloud OOC Rendering
+Table 3: Results for the internal SSD on average main memory hit
+rates immediately after a timestamp switch. Each cell shows the
+share of selected chunks already resident in main memory, averaged over all switches with the same switch distance (y-axis) and
+parameter configuration (r, a) (x-axis).
+r=10
+r=25
+r=0
+0
+10
+LiPheStream
+Hessigheim
+0
+0
+0.25
+0.5
+0.75
+1.0
+0
+0.25
+0.5
+0.75
+1.0
+0
+0.25
+0.5
+0.75
+1.0
+0
+0.25
+0.5
+0.75
+1.0
+r=5
+20
+30
+50
+Schneeferner
+40
+60
+70
+80
+90
+100
+Kijkduin
+1
+2
+3
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+20
+21
+22
+23
+24
+25
+other
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+20
+21
+22
+23
+24
+25
+other
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+20
+21
+22
+23
+24
+25
+other
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+20
+21
+22
+23
+24
+25
+other
+r=1
+Noordwijk
+Noordwijk
+Kijkduin
+Schneeferner
+LiPheStream
+Hessigheim
+r=0
+Table 4: Results for the external HDD on average main memory
+hit rates immediately after a timestamp switch. Each cell shows the
+share of selected chunks already resident in main memory, averaged over all switches with the same switch distance (y-axis) and
+parameter configuration (r, a) (x-axis).
+r=1
+r=5
+r=10
+r=25
+0
+0
+0.25
+0.5
+0.75
+1.0
+0
+0.25
+0.5
+0.75
+1.0
+0
+0.25
+0.5
+0.75
+1.0
+0
+0.25
+0.5
+0.75
+1.0
+6 of 12
+1
+2
+3
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+20
+21
+22
+23
+24
+25
+other
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+20
+21
+22
+23
+24
+25
+other
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+20
+21
+22
+23
+24
+25
+other
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+20
+21
+22
+23
+24
+25
+other
+0
+10
+20
+30
+40
+50
+60
+70
+80
+90
+100
+© 2026 The Author(s).
+Proceedings published by Eurographics - The European Association for Computer Graphics.
+0
+0 .25.5.75 1
+a
+10
+5
+0
+Noordwijk
+6
+4
+2
+0
+15
+10
+5
+0
+Kijkduin
+15
+10
+5
+0
+r=0
+r=1
+r=5
+r=10
+r=25
+7 of 12
+25
+10
+r 5
+1
+0
+15
+10
+5
+0
+10
+0 .25.5.75 1
+a
+5
+0
+10
+5
+0
+4
+2
+0
+8
+6
+4
+2
+0
+0
+0
+0.25
+0.5
+0.75
+1.0
+0
+0.25
+0.5
+0.75
+1.0
+0
+0.25
+0.5
+0.75
+1.0
+0
+0.25
+0.5
+0.75
+1.0
+10
+Schneeferner LiPheStream Hessigheim3D
+25
+10
+r 5
+1
+0
+20
+0
+0
+0.25
+0.5
+0.75
+1.0
+0
+0.25
+0.5
+0.75
+1.0
+0
+0.25
+0.5
+0.75
+1.0
+0
+0.25
+0.5
+0.75
+1.0
+Noordwijk
+Kijkduin
+Schneeferner LiPheStream Hessigheim3D
+O. Wegen, S. Steeger, W. Scheibel, R. Richter & J. Döllner / Multi-Temporal Point Cloud OOC Rendering
+r=0
+r=1
+r=5
+r=10
+r=25
+Figure 3: Frame times for the internal SSD in milliseconds for the
+different parameter configurations and datasets.
+Figure 4: Frame times for the external HDD in milliseconds for the
+different parameter configurations and datasets.
+can be observed for Noordwijk at r = 10 and r = 5, as well as for
+Schneeferner and LiPheStream at r = 5. This indicates that, particularly for datasets with very small timestamps, such as Kijkduin,
+relatively large values of r and a can be used without negatively
+affecting main memory hit rates for different timestamp switch distances. For the external HDD, increases in main memory hit rates
+are also observable but much less so than for the other two devices.
+While clear improvements can be seen for r = 5 across all datasets,
+the benefit for r = 25 is comparatively small, although still present.
+This effect can be attributed to the substantially lower I/O throughput of the HDD. When the system is already occupied with loading
+chunks required for the current frame, there is little opportunity
+for prefetching additional chunks from adjacent timestamps. Importantly, these lower hit rates are not a limitation of our approach
+per se but rather a consequence of the high latency of the HDD, an
+issues shared by any out-of-core rendering approach that uses such
+device. In this context, per-chunk compression could help mitigate
+the reduced I/O bandwidth by lowering the data volume having to
+be transferred from secondary storage.
+within a shorter time span, which in turn increases the workload
+of the memory management stage. For Kijkduin, this effect does
+not occur, likely because it has the lowest number of chunks per
+timestamp. The pronounced effect observed for Noordijk may be
+related to its comparatively low number of points per chunk and
+thus shorter per-chunk loading times. As a result, more chunks can
+accumulate in memory before the next timestamp switch, at which
+point a different set of chunks may become relevant again. Indeed,
+on average, there is an increase of the number of cached chunks
+for Noordwijk of over 100% for the internal SSD compared to the
+external one. For datasets with larger chunks (and thus longer perchunk loading times), such as LiPheStream, the number of chunks
+that can be loaded within the same time window is lower, reducing
+this effect (e.g., roughly an increase of 50% in the number of cached
+chunks for LiPheStream). For the external HDD, frame times are
+generally lower than for the other two devices. This makes sense, as
+the lower I/O throughput results in fewer chunks being resident in
+main memory. Consequently, memory management overhead is reduced and rasterization time decreases (since less chunks of those
+selected for rendering are available per frame). Nevertheless, the
+same trend as for the other devices of increasing frame times with
+higher values of r and a can be observed.
+Frame times: Regarding frame times (shown in Figure 3 and
+Figure 4), it can be seen that, for the internal SSD, frame times
+are largely comparable to those observed for the external SSD on
+datasets with medium or large timestamps. For r ≥ 10, frame times
+are slightly higher for the internal SSD, for Noordwijk this increase is particularly pronounced. A possible explanation is that the
+lower latency of the internal SSD allows more chunks to be loaded
+© 2026 The Author(s).
+Proceedings published by Eurographics - The European Association for Computer Graphics.
+Time to frame completion: Figure 5, Figure 6, and Figure 7 report for the different parameter configurations, datasets, and storage devices the time from a timestamp switch until all required
+chunks were resident in main memory, i.e., until the first frame
+0 .25.5.75 1
+a
+20
+0
+100
+500
+0
+600
+400
+200
+0
+0 .25.5.75 1
+a
+400
+200
+0
+100
+50
+0
+0
+0.25
+0.5
+0.75
+1.0
+0
+0.25
+0.5
+0.75
+1.0
+0
+0.25
+0.5
+0.75
+1.0
+0
+0.25
+0.5
+0.75
+1.0
+r=0
+r=1
+r=5
+r=10
+r=25
+Figure 5: Frame completion times in milliseconds across datasets
+and parameter configurations for the internal SSD.
+that fully depicts all relevant chunks. Completion times vary significantly across storage devices due to differing I/O speed, and across
+datasets, as larger timestamps require more data to be loaded.
+A trend already observed for main memory hit rates is reflected
+here as well: the influence of parameter configurations on completion time diminishes with slower storage devices. For the external
+HDD, a clear reduction is only visible for Hessigheim, whereas
+for the SSDs, parameter choices clearly affect completion times in
+both directions. A key observation is that larger values of r and
+a tend to reduce minimum completion times while potentially increasing median and maximum completion times, i.e., some timestamp switches complete faster, while others become slower compared to alternative parameter configurations. Since switches beyond the range of r do not benefit from temporal prefetching but
+still incur the higher frame times associated with larger values of r
+and a, completion times increase for these cases. Accordingly, for
+r = 5, where most switches fall outside the prefetching range, overall completion times tend to increase. In contrast, for Hessigheim,
+which contains only four timestamps, all switches fall within r = 5
+and thus benefit from temporal prefetching, resulting in consistently reduced completion times. For r = 10, the distribution becomes more dispersed: many switches show clear improvements,
+while others still exhibit longer completion times compared to the
+baseline [r = 0, a = 0]. For r = 25, completion times are generally
+reduced, as most switches fall within the prefetching range.
+Since the boxplots obscure the differences between timestamp
+switch distances, Table 5, Table 6, and Table 7 show completion
+200
+100
+0
+0
+0
+0.25
+0.5
+0.75
+1.0
+0
+0.25
+0.5
+0.75
+1.0
+0
+0.25
+0.5
+0.75
+1.0
+0
+0.25
+0.5
+0.75
+1.0
+Noordwijk
+0
+50
+0
+25
+10
+r 5
+1
+0
+1,000
+Kijkduin
+150
+100
+50
+0
+150
+100
+50
+0
+Hessigheim3D
+40
+25
+10
+r 5
+1
+0
+Schneeferner LiPheStream
+600
+400
+200
+0
+Noordwijk
+Schneeferner LiPheStream Hessigheim3D
+O. Wegen, S. Steeger, W. Scheibel, R. Richter & J. Döllner / Multi-Temporal Point Cloud OOC Rendering
+Kijkduin
+8 of 12
+r=0
+r=1
+r=5
+r=10
+r=25
+Figure 6: Frame completion times in milliseconds across datasets
+and parameter configurations for the external SSD.
+times as heatmaps over switch distances and parameter configurations for the different storage devices. To highlight general trends,
+we average the completion times per parameter configuration and
+switch distance, and normalize these values per switch distance
+(i.e., per heatmap row). This emphasizes parameter-dependent effects that could be obscured by the strong dependence of absolute
+completion times on individual timestamp switches, in particular
+on timestamp sizes. In the heatmaps, these normalized values are
+mapped inversely to a color scale, i.e., each cell shows the reduction in average frame completion time. The heatmaps further
+explain the trends observed in the boxplots: while certain parameter configurations (r ≥ 5) significantly reduce completion times
+for specific switch distances, they increase them for jumps beyond
+the range of r due to higher overall processing times. Moreover,
+for some datasets (particularly those with many large timestamps)
+and for large values of r = 25 combined with a ≥ 0.5, the benefits
+of prefetching can be offset by these increased processing times,
+resulting in no improvement or even a slight increase in completion times. This effect is most pronounced for parameter combinations that increase the number of considered chunks while only
+marginally reducing main memory misses. For the external HDD in
+particular, the benefits remain limited, as already indicated in Table 4, and are largely confined to short switch distances and small
+values of r and a.
+© 2026 The Author(s).
+Proceedings published by Eurographics - The European Association for Computer Graphics.
+O. Wegen, S. Steeger, W. Scheibel, R. Richter & J. Döllner / Multi-Temporal Point Cloud OOC Rendering
+Table 5: Reduction in frame completion time for the internal SSD.
+Each cell shows the per-row normalized inverted completion time,
+i.e., the colors encode the relative completion time reduction across
+parameter configurations for a fixed switch distance (y-axis).
+r=25
+r=0
+Hessigheim
+10
+LiPheStream
+0
+20
+30
+50
+Schneeferner
+40
+60
+70
+80
+90
+100
+© 2026 The Author(s).
+Proceedings published by Eurographics - The European Association for Computer Graphics.
+1
+2
+3
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+20
+21
+22
+23
+24
+25
+other
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+20
+21
+22
+23
+24
+25
+other
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+20
+21
+22
+23
+24
+25
+other
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+20
+21
+22
+23
+24
+25
+other
+r=1
+r=5
+r=10
+r=25
+0
+0
+0.25
+0.5
+0.75
+1.0
+0
+0.25
+0.5
+0.75
+1.0
+0
+0.25
+0.5
+0.75
+1.0
+0
+0.25
+0.5
+0.75
+1.0
+r=10
+0
+0
+0.25
+0.5
+0.75
+1.0
+0
+0.25
+0.5
+0.75
+1.0
+0
+0.25
+0.5
+0.75
+1.0
+0
+0.25
+0.5
+0.75
+1.0
+r=5
+Kijkduin
+1
+2
+3
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+20
+21
+22
+23
+24
+25
+other
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+20
+21
+22
+23
+24
+25
+other
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+20
+21
+22
+23
+24
+25
+other
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+20
+21
+22
+23
+24
+25
+other
+r=1
+Table 6: Reduction in frame completion time for the external SSD.
+Each cell shows the per-row normalized inverted completion time,
+i.e., the colors encode the relative completion time reduction across
+parameter configurations for a fixed switch distance (y-axis).
+Noordwijk
+Noordwijk
+Kijkduin
+Schneeferner
+LiPheStream
+Hessigheim
+r=0
+9 of 12
+0
+10
+20
+30
+40
+50
+60
+70
+80
+90
+100
+Noordwijk
+Kijkduin
+Schneeferner
+1
+2
+3
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+20
+21
+22
+23
+24
+25
+other
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+20
+21
+22
+23
+24
+25
+other
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+20
+21
+22
+23
+24
+25
+other
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+20
+21
+22
+23
+24
+25
+other
+r=5
+r=10
+r=25
+0
+0
+0.25
+0.5
+0.75
+1.0
+0
+0.25
+0.5
+0.75
+1.0
+0
+0.25
+0.5
+0.75
+1.0
+0
+0.25
+0.5
+0.75
+1.0
+r=1
+0
+10
+20
+30
+40
+50
+25
+10
+r 5
+1
+0
+0 .25.5.75 1
+a
+2,000
+1,000
+0
+1,500
+1,000
+500
+0
+300
+200
+100
+0
+800
+600
+400
+200
+0
+0
+0
+0.25
+0.5
+0.75
+1.0
+0
+0.25
+0.5
+0.75
+1.0
+0
+0.25
+0.5
+0.75
+1.0
+0
+0.25
+0.5
+0.75
+1.0
+LiPheStream
+Hessigheim
+r=0
+8,000
+6,000
+4,000
+2,000
+0
+Kijkduin
+Table 7: Reduction in frame completion time for the external HDD.
+Each cell shows the per-row normalized inverted completion time,
+i.e., the colors encode the relative completion time reduction across
+parameter configurations for a fixed switch distance (y-axis).
+Schneeferner LiPheStream Hessigheim3D
+O. Wegen, S. Steeger, W. Scheibel, R. Richter & J. Döllner / Multi-Temporal Point Cloud OOC Rendering
+Noordwijk
+10 of 12
+r=0
+r=1
+r=5
+r=10
+r=25
+Figure 7: Frame completion times in milliseconds across datasets
+and parameter configurations for the external HDD.
+60
+4.2. Spatial Exploration
+70
+80
+90
+100
+For the evaluation of spatial exploration, Figure 8 and Figure 9
+show the results. For the internal SSD, main memory miss rates
+are generally lower than for the other (slower) storage devices.
+Lower I/O latency allows chunks to be loaded more quickly, such
+that chunks selected for rendering become available within fewer
+frames or are already resident due to prefetching. In contrast, for
+slower storage devices, a miss for a given chunk may persist across
+multiple consecutive frames, thereby increasing the overall miss
+rate. The median miss rate is 0% across all parameter configurations and datasets (including Hessigheim), while the average miss
+rate reaches a maximum of only about 2% in the worst case (Hessigheim with r = 5). Although increasing values of r and a lead
+to higher miss rates, even large parameter values keep miss rates
+within a small range. For the external HDD, main memory miss
+rates are higher across all datasets, significantly so for Hessigheim.
+The shape of the plots for Hessigheim results from variations in
+timestamp size: some timestamps consistently exhibit lower miss
+rates, whereas for larger timestamps, the renderer (or rather the
+HDD) struggled to load the relevant chunks in time. This is caused
+by the significantly higher I/O latency in combination with the
+same, fast camera path. As mentioned earlier, per-chunk compression could mitigate these issues for very slow external storage devices. For all other datasets, median miss rates remain below 1%,
+while average miss rates range between 0% and 11% for different parameter configurations, with a clear trend toward higher miss
+rates for increasing values of r and a (most clearly visible in the
+© 2026 The Author(s).
+Proceedings published by Eurographics - The European Association for Computer Graphics.
+O. Wegen, S. Steeger, W. Scheibel, R. Richter & J. Döllner / Multi-Temporal Point Cloud OOC Rendering
+0
+1
+0
+1
+0
+0
+0.25
+0.5
+0.75
+1.0
+0
+0.25
+0.5
+0.75
+1.0
+0
+0.25
+0.5
+0.75
+1.0
+0
+0.25
+0.5
+0.75
+1.0
+0.5
+0
+0.5
+0.5
+0.5
+Noordwijk
+0
+1
+0.5
+r=0
+r=1
+r=5
+r=10
+r=25
+Figure 8: Main memory misses for the internal SSD during traversal within a single timestamp. The chart shows violin plots, but
+since in many cases most miss rates are at or close to zero with
+some few large outliers, most violins degenerate to straight lines.
+lower portions of the violin plots). Notably, although overall miss
+rates are higher for the external HDD, the relative increase in miss
+rates with higher values of r and a is smaller than for the other
+devices. Specifically, the average miss rate increased from r = 0
+to r = 25 approximately 6 (Hessigheim), 24 (LiPheStream), 78
+(Schneeferner), 4 (Kijkduin), and 10 (Noordwijk) times stronger
+for the internal SSD than for the external HDD. This effect makes
+sense, as the limited I/O throughput keeps the system busy loading
+chunks for the current frame, leaving fewer resources to prefetch
+adjacent timestamps. As already observed in Table 4, this reduces
+the impact of considering adjacent timestamps, both in terms of
+benefits for temporal exploration and drawbacks for spatial exploration.
+4.3. Conclusions
+Overall, the additional measurements show consistent patterns
+across storage devices. When appropriate parameter values are chosen, our approach reliably improves temporal navigation (i.e., time
+to frame completion) for the selected prefetching range, at the
+cost of increased time to frame completion outside this range and
+slightly reduced main memory hit rates during spatial navigation.
+Large values of r combined with large values of a can lead to less
+predictable results, in particular for datasets with many large timestamps, since the benefits of reduced main memory misses can be
+© 2026 The Author(s).
+Proceedings published by Eurographics - The European Association for Computer Graphics.
+25
+10
+r 5
+1
+0
+0 .25.5.75 1
+a
+0
+1
+0
+1
+0
+1
+0
+1
+0.5
+0
+0
+0
+0.25
+0.5
+0.75
+1.0
+0
+0.25
+0.5
+0.75
+1.0
+0
+0.25
+0.5
+0.75
+1.0
+0
+0.25
+0.5
+0.75
+1.0
+a
+0
+1
+Hessigheim3D
+0 .25.5.75 1
+LiPheStream
+0.5
+1
+0
+1
+Schneeferner
+Schneeferner
+0.5
+25
+10
+r 5
+Kijkduin
+Hessigheim3D
+LiPheStream
+0.5
+Noordwijk
+0.5
+Kijkduin
+1
+11 of 12
+r=0
+r=1
+r=5
+r=10
+r=25
+Figure 9: Main memory misses for the external HDD during
+traversal within a single timestamp. The chart shows violin plots,
+but since in many cases most miss rates are at or close to zero with
+some few large outliers, most violins degenerate to straight lines.
+negated by the higher frame times, resulting in no improvement
+with respect to frame completion time. The results further show that
+both the gains in temporal navigation and the (relative) negative impact on spatial exploration scale with the speed of the external storage device. Faster devices yield larger improvements but also larger
+relative increases in miss rates during spatial navigation (although
+these remain low in absolute terms), whereas for slow storage devices, both the benefits and drawbacks are still present but clearly
+attenuated. For large timestamps and slow storage devices, combining our approach with per-chunk compression to reduce I/O workload could provide additional benefits. This is orthogonal to our
+rendering and prioritization strategy and reflects a general limitation of streaming large datasets from high-latency storage. During
+LOD construction, each chunk could be compressed individually to
+reduce transfer volume, with decompression performed on the CPU
+immediately after loading a chunk. Given the relatively small chunk
+sizes (typically a few hundred kilobytes) and the per-attribute memory layout, lightweight compression schemes are preferable. In this
+context, integrating the emerging MPEG point cloud compression
+standard [GNK∗ 20] is unlikely to provide the best results. G-PCC
+employs its own compression octree, which is difficult to reconcile
+with an existing octree designed for LOD and streaming. Although
+it supports independently decodable slices, the benefits are limited
+when only per-attribute, chunk-level compression is required.
+12 of 12
+O. Wegen, S. Steeger, W. Scheibel, R. Richter & J. Döllner / Multi-Temporal Point Cloud OOC Rendering
+References
+[BYW∗ 23] B URNETT K., YOON D. J., W U Y., L I A. Z., Z HANG H.,
+L U S., Q IAN J., T SENG W.-K., L AMBERT A., L EUNG K. Y., S CHOEL LIG A. P., BARFOOT T. D.: Boreas: A multi-season autonomous driving
+dataset. The International Journal of Robotics Research 42, 1-2 (2023),
+33–42. doi:10.1177/02783649231160195. 4
+[CLJJ25] C OLLADO J. A., L ÓPEZ A., J URADO J. M., J IMÉNEZ J. R.:
+Virtualized point cloud rendering. IEEE Transactions on Visualization
+and Computer Graphics 31, 10 (2025), 8026–8039. doi:10.1109/
+TVCG.2025.3562696. 2
+[CyA20] C YA RK: Church of Agios Mamas, LiDAR - Terrestrial, 2020.
+Collected by CyArk. Distributed by Open Heritage 3D. doi:10.
+26301/naf7-v426. 4
+[GEM∗ 13] G OSWAMI P., E ROL F., M UKHI R., PAJAROLA R., G OB BETTI E.:
+An efficient multi-resolution framework for high quality interactive rendering of massive point clouds using multi-way
+kd-trees. Vis. Comput. 29, 1 (2013), 69–83. doi:10.1007/
+s00371-012-0675-2. 3
+[GNK∗ 20] G RAZIOSI D., NAKAGAMI O., K UMA S., Z AGHETTO A.,
+S UZUKI T., TABATABAI A.: An overview of ongoing point cloud compression standardization activities: video-based (v-pcc) and geometrybased (g-pcc). APSIPA Transactions on Signal and Information Processing 9, 1 (2020), 1–17. doi:10.1017/ATSIP.2020.12. 11
+[Ope12] O PEN T OPOGRAPHY: Sunset Crater Volcano National Monument, AZ, 2012. doi:10.5069/G9K0726C. 4
+[Ope13] O PEN T OPOGRAPHY: PG&E Diablo Canyon Power Plant
+(DCPP): San Simeon and Cambria Faults, CA, 2013. doi:10.5069/
+G9CN71V5. 4
+[RD10] R ICHTER R., D ÖLLNER J.: Out-of-core real-time visualization
+of massive 3D point clouds. In Proc. 7th ACM International Conference
+on Computer Graphics, Virtual Reality, Visualisation and Interaction in
+Africa (2010), pp. 121–128. doi:10.1145/1811158.1811178. 3
+[RL08] ROSENTHAL P., L INSEN L.: Image-space point cloud rendering.
+In Proc. Computer Graphics International (2008), pp. 136–143. 2
+[Sch15] S CHÜTZ M.: Potree: Rendering large point clouds in web
+browsers. Master’s thesis, Technische Universität Wien, 2015. 3
+[SW11] S CHEIBLAUER C., W IMMER M.: Out-of-core selection and
+editing of huge point clouds. Comput. Graph. 35, 2 (2011), 342–351.
+doi:10.1016/j.cag.2011.01.004. 3
+[WS06] W IMMER M., S CHEIBLAUER C.: Instant points: Fast rendering of unprocessed point clouds. In Proc. 3rd EG Symposium on Point
+Based Graphics, PBG (2006), pp. 129–136. doi:10.2312/SPBG/
+SPBG06/129-136. 3
+© 2026 The Author(s).
+Proceedings published by Eurographics - The European Association for Computer Graphics.

@@ -1,0 +1,247 @@
+Hexagon compiler and runtime plugins for IREE. Contribute to RooflineAI/iree-hexagon-plugins development by creating an account on GitHub.
+
+add double buffering of DDR <-> VTCM transfers for VTCM tile loops by schuermans-roofline · Pull Request #73 · RooflineAI/iree-hexagon-plugins · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+schuermans-roofline
+commented
+Oct 28, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Collaborator
+Overlap the DMA transfers of the VTCM tiles with the compute of
+neighbouring tiles in the MultiTiling and HMX matmul pipelines.
+Double buffering is added in two steps:
+Before the VTCM staging is lowered, the perfectly nested VTCM tile loops are
+coalesced into one loop and the loops that stage tiles are marked.
+After bufferization, each staged VTCM buffer of a marked loop gets a second
+buffer, its copies become asynchronous DMAs, and the loop is rotated.
+The rotation uses guards instead of peeling. The code duplication that would be
+introduced by peeling is not considered worth the rather small performance
+benefit of peeling (for now) due to the rather large size of the VTCM tiles.
+Each iteration prefetches the next tile and waits for the previous store, while
+the compute stays in place and is not duplicated.
+Nested tile loops are handled innermost first, each one on its own.
+Loops whose transfers can't each become a single asynchronous DMA (e.g. due to
+size or stride being outside the limits of the DMA controller) are left
+unchanged.
+The VTCM tile budget is halved to make room for the
+second buffers.
+Double buffering is controlled via the command line arguments
+--iree-hexagon-enable-double-buffering and
+--iree-hexagon-double-buffer-outer-tile-loop.
+Both options are turned on by default.
+During implementation, a stack overflow on the DSP has occurred for
+Qwen3-VL-2B (dispatch matmul_81x6144x2048).
+The HMX pack/unpack kernels run deep in the call chain of a dispatch on
+the 16 KiB FastRPC thread stack. On the full-tile path the transposed
+pack held three 2 KiB tile buffers at once, which overflowed the stack.
+To fix this, the ragged parts (using an additional scratch buffer) of packing
+have been moved to separate functions to reduce the life-time of that
+scratch buffer. Additionally, the vshuff_cross_stage has been rewritten to
+do the shuffling in place instead of via a scratch buffer. This even enables
+inlining, which in turn enabled more constant folding and it gets ~4x faster.
+Co-Authored-By: Claude Opus 5.5
+schuermans-roofline
+requested a review
+from ttm02
+October 28, 2026 16:12
+schuermans-roofline
+commented
+Oct 29, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Collaborator
+Author
+The crash in the integration test Qwen/Qwen3-VL-2B-Instruct [hexagon-vtcm-hmx/parallel] in CI is caused by a stack overflow. The stack has 16KiB with ~2-3KiB used by the runtime infra. The dispatch main$async_dispatch_24_matmul_81x6144x2048_f16xf16xf32 takes about 8KiB and the "microkernel" for packing (pack_transposed_f16) that is called from the dispatch takes another ~8KiB, due to multiple temporary 2KiB buffers inside.
+The current state is this call graph of the "microkernel" functions:
+```
+iree_hexagon_hmx_pack_transposed_f16          frame 0x900 = 2304 B
+│                                              (holds the 2 KiB ragged-tile scratch)
+├── memset                                     zero padding tiles and the scratch
+└── iree_hexagon_hmx_pack_transposed_full_tile frame 0x900 = 2304 B   (static, holds v[16])
+    └── iree_hexagon_hmx_vshuff_cross_stage    frame 0x900 = 2304 B   (static, holds nv[16]; called 5×)
+        └── __hexagon_udivsi3                  library call for (i / d) with a runtime d
+```
+I'm thinking to restructure it to
+```
+iree_hexagon_hmx_pack_transposed_f16           frame 0x60 = 96 B (no realignment)
+├── memset                                     zero padding tiles
+├── iree_hexagon_hmx_pack_transposed_full_tile frame 0x900 = 2304 B
+│   └── iree_hexagon_hmx_vshuff_cross_stage    frame 0x900 = 2304 B   (called 5×)
+│       └── __hexagon_udivsi3
+└── iree_hexagon_hmx_pack_transposed_ragged_tile frame 0x900 = 2304 B (holds the scratch)
+    └── memset                                 zero the scratch
+```
+Maybe even getting rid of the temporary buffer in vshuff_cross_stage on top of that.
+schuermans-roofline
+force-pushed
+the
+schuermans/double_buffering
+branch
+3 times, most recently
+from
+0308613 to
+ea54af8
+Compare
+October 29, 2026 17:18
+schuermans-roofline
+marked this pull request as ready for review
+October 29, 2026 18:49
+ttm02
+approved these changes
+Oct 30, 2026
+View reviewed changes
+ttm02
+left a comment
+Copy link
+Copy Markdown
+Collaborator
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+LGTM
+i only added a few nits.
+There is a performance drop noticed by CI, due to halving the budget for vtcm tiling.
+In some cases, this disproportially increases the number of tiles we see in the dispatches.
+I dont think we need to address this in this PR though, since selecting more effective VTCM tilings is a different issue.
+Comment thread
+plugins/compiler/hexagon/CodeGen/Passes.td
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+Comment thread
+plugins/compiler/hexagon/CodeGen/Transforms/HexagonPipelineVTCMTransfers.cpp
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+Comment thread
+plugins/compiler/hexagon/CodeGen/Transforms/HexagonPipelineVTCMTransfers.cpp
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+schuermans-roofline
+enabled auto-merge (squash)
+October 30, 2026 14:10
+schuermans-roofline
+force-pushed
+the
+schuermans/double_buffering
+branch
+from
+4157fec to
+7d1d31e
+Compare
+October 31, 2026 10:13
+schuermans-roofline
+added 3 commits
+October 31, 2026 11:29
+add double buffering of DDR <-> VTCM transfers for VTCM tile loops
+…
+26b8912
+```
+Overlap the DMA transfers of the VTCM tiles with the compute of
+neighbouring tiles in the MultiTiling and HMX matmul pipelines.
+
+Double buffering is added in two steps:
+
+1) Before the VTCM staging is lowered, the perfectly nested VTCM tile loops are
+coalesced into one loop and the loops that stage tiles are marked.
+
+2) After bufferization, each staged VTCM buffer of a marked loop gets a second
+buffer, its copies become asynchronous DMAs, and the loop is rotated.
+The rotation uses guards instead of peeling. The code duplication that would be
+introduced by peeling is not considered worth the rather small performance
+benefit of peeling (for now) due to the rather large size of the VTCM tiles.
+Each iteration prefetches the next tile and waits for the previous store, while
+the compute stays in place and is not duplicated.
+Nested tile loops are handled innermost first, each one on its own.
+
+Loops whose transfers can't each become a single asynchronous DMA (e.g. due to
+size or stride being outside the limits of the DMA controller) are left
+unchanged.
+
+The VTCM tile budget is halved to make room for the
+second buffers.
+
+Double buffering is controlled via the command line arguments
+--iree-hexagon-enable-double-buffering and
+--iree-hexagon-double-buffer-outer-tile-loop.
+Both options are turned on by default.
+
+Co-Authored-By: Claude Opus 5.5
+```
+hmx pack: reduce stack usage of the packing and unpacking microkernels
+…
+4843a61
+```
+The HMX pack/unpack kernels run deep in the call chain of a dispatch on
+the 16 KiB FastRPC thread stack. On the full-tile path the transposed
+pack held three 2 KiB tile buffers at once, which overflowed the stack
+in Qwen3-VL-2B (dispatch matmul_81x6144x2048).
+
+- Move the ragged-tile paths, which need a 2-4 KiB scratch, into
+  separate noinline helpers, so the scratch is only on the stack while
+  a ragged tile is processed.
+- Shuffle in place in vshuff_cross_stage instead of copying the tile.
+  The stage is then inlined, so its stride is a constant and the
+  per-vector library division disappears.
+
+Stack depth on the full-tile path drops from ~6.9 KiB to ~2.2 KiB for
+the transposed pack and from ~4.2 KiB to ~0.4 KiB for the f32 unpack.
+The full-tile transposed pack is ~4.8x faster in the v79 simulator.
+
+Co-Authored-By: Claude Opus 5.5
+```
+double buffering: code style and doc imprevemtns from review
+7cfafcb
+schuermans-roofline
+force-pushed
+the
+schuermans/double_buffering
+branch
+from
+7d1d31e to
+7cfafcb
+Compare
+October 31, 2026 10:29
+Hide details
+View details
+schuermans-roofline
+merged commit a983ec4
+into
+main
+Oct 31, 2026
+7 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+schuermans-roofline
+deleted the
+schuermans/double_buffering
+branch
+November 4, 2026 07:40
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+2 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

@@ -1,0 +1,126 @@
+--- v003.md
++++ v004.md
+@@ -8,5 +8,5 @@
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Input:** Ray sample position $(x, y, z)$, current ray direction, desired resolution level $L$ (determined by projected screen size), and the multi-resolution page directory structure resident in GPU memory [S1].
++*   **Input:** Ray sample position, current ray direction, desired resolution level $L$ (determined by projected screen size), and the multi-resolution page directory structure resident in GPU memory [S1].
+ *   **Output:** Physical address of the voxel brick containing the sample, allowing access to the voxel data cache texture [S1].
+ 
+@@ -21,77 +21,73 @@
+         *   **Page Table Cache Texture:** Stores active page table bricks (the virtualized page tables) [S1].
+ 
+-**Address Layout:**
+-A virtual address is decomposed into fields [S1]. Let $B_v$ be the brick size in voxels for data, and $B_p$ be the brick size in entries for page tables [S1].
++**Address Translation Steps:**
+ 1.  **LOD Selection:** Determine resolution level $L$ based on sample distance or projected size [S1].
+ 2.  **Directory Lookup:** Access the $L$-th entry in the Multi-Resolution Page Directory to get the root of the page table hierarchy for level $L$ [S1].
+-3.  **Page Table Traversal:** Traverse the page table hierarchy for level $L$ [S1].
+-    *   Let the virtual address be $A$.
+-    *   For each level $k$ in the page table hierarchy (from top to bottom):
+-        *   Extract the page index $P_k$ from $A$ using bit shifts/masks determined by $B_p$ [S1].
+-        *   Look up $P_k$ in the current page table brick [S1].
+-        *   If the entry is valid, proceed to the next level [S1].
+-        *   If invalid, a page fault occurs (handled by CPU/GPU driver to load the page table brick into the Page Table Cache Texture) [S1].
+-4.  **Voxel Lookup:** The final page table entry provides the physical brick index. Combine this with the offset within the brick (derived from the lower bits of $A$) to index into the Voxel Cache Texture [S1].
++3.  **Page Table Traversal:** Traverse the page table hierarchy for level $L$ from the directory through the page table levels below [S1].
++4.  **Look-up Caching:** Cache the page directory and page table look-ups from the previous sample along the ray to exploit spatial coherence, reducing actual texture look-ups [S1].
++5.  **Voxel Lookup:** Use the final physical brick index and the offset within the brick to index into the Voxel Cache Texture [S1].
+ 
+ **Pseudocode:**
+ ```python
+ # Constants (values not given in the sources)
+-NUM_RES_LEVELS = 4
+ PAGE_TABLE_DEPTH = 2
+-B_V = 16  # Brick size in voxels for data bricks
+-B_P = 1024  # Brick size in entries for page table bricks
++B_V = 16  # Brick size in voxels for data bricks [S1]
++B_P = 1024  # Brick size in entries for page table bricks [G]
+ 
+ # Resident Data (only multi_res_page_directory is resident in GPU memory [S1])
+ multi_res_page_directory = [None] * NUM_RES_LEVELS
+-voxel_cache_texture = None  # Texture storing active voxel bricks [S1]
+-page_table_cache_texture = None  # Texture storing active page table bricks [S1]
++voxel_cache = {}  # Maps physical_brick_index -> voxel_data_array [S1]
++page_table_cache = {}  # Maps (ptr, page_index) -> page_table_brick_array [S1]
+ 
+ # Cached State (per ray)
+-cached_res_level = -1
+-cached_page_table_ptrs = [None] * PAGE_TABLE_DEPTH
++cached_state = {'lod': -1, 'ptr': None, 'level': 0}
+ 
+-def translate_address(sample_pos):
+-    # 1. LOD Selection: Determine resolution level L based on projected screen size [S1]
+-    lod = sample_pos.z / 100.0  # Standard operation: compute based on distance/screen size
++def translate_address(sample_pos, lod):
++    # 1. LOD Selection & Directory Lookup [S1]
++    page_dir_ptr = multi_res_page_directory[lod]
+ 
+     # 2. Look-up Caching: Exploit spatial coherence [S1]
+-    if lod == cached_res_level and cached_page_table_ptrs[0] is not None:
+-        current_ptr = cached_page_table_ptrs[0]
+-        start_level = 1
++    if cached_state['lod'] == lod and cached_state['ptr'] is not None:
++        current_ptr = cached_state['ptr']
++        start_level = cached_state['level']
+     else:
+-        current_ptr = multi_res_page_directory[lod]
+-        cached_res_level = lod
++        current_ptr = page_dir_ptr
+         start_level = 0
+-        cached_page_table_ptrs = [None] * PAGE_TABLE_DEPTH
++        cached_state['lod'] = lod
++        cached_state['ptr'] = current_ptr
++        cached_state['level'] = start_level
+ 
+-    # 3. Address Decomposition & Page Table Traversal [S1]
+-    virtual_address = sample_pos.x * 1000000 + sample_pos.y * 1000 + sample_pos.z  # Standard linearization
+-
++    # 3. Page Table Traversal [S1]
++    virtual_address = sample_pos.x * 1000000 + sample_pos.y * 1000 + sample_pos.z
+     for level in range(start_level, PAGE_TABLE_DEPTH):
+-        # Extract page index P_k from virtual_address using bit shifts/masks determined by B_P
++        # Extract page index for current level [G]
+         page_index = (virtual_address >> (level * 10)) & (B_P - 1)
+-
+-        # Load page table brick if not in cache
+-        page_table_brick = page_table_cache_texture.lookup(current_ptr, page_index)
+-
++        cache_key = (current_ptr, page_index)
++        if cache_key not in page_table_cache:
++            # Page table brick not in cache; load it [G]
++            page_table_cache[cache_key] = fetch_page_table_brick(current_ptr, page_index)
++        page_table_brick = page_table_cache[cache_key]
+         entry = page_table_brick[page_index]
+-
+-        if entry.is_valid:
++        if entry['is_valid']:
+             if level < PAGE_TABLE_DEPTH - 1:
+-                current_ptr = entry.pointer_to_next_level
+-                cached_page_table_ptrs[level] = current_ptr
++                current_ptr = entry['pointer_to_next_level']
++                cached_state['ptr'] = current_ptr
++                cached_state['level'] = level + 1
+             else:
+-                physical_brick_index = entry.physical_brick_index
++                physical_brick_index = entry['physical_brick_index']
+                 break
+         else:
+-            # Page fault: Load required page table brick into page_table_cache_texture
+-            page_table_cache_texture.fetch_and_store(current_ptr, page_index)
+-            # Retry logic required in practice
++            # Page table brick not in cache; load it [G]
++            page_table_cache[cache_key] = fetch_page_table_brick(current_ptr, page_index)
+             raise Exception("PageFaultException")
+ 
+     # 4. Voxel Lookup
+     brick_offset = virtual_address & (B_V**3 - 1)
+-    voxel_data = voxel_cache_texture[physical_brick_index][brick_offset]
++    voxel_data = voxel_cache[physical_brick_index][brick_offset]
+     return voxel_data
++
++def fetch_page_table_brick(ptr, index):
++    # Simulates fetching from GPU memory [G]
++    return [{'is_valid': True, 'pointer_to_next_level': ptr + 1, 'physical_brick_index': 0}]
+ ```
+ 

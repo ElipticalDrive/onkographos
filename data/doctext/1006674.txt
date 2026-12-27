@@ -1,0 +1,1440 @@
+# NeRF: Novel View Synthesis
+
+A computer vision project implementing Neural Radiance Fields in PyTorch. Given posed images of a scene, the model learns a continuous radiance field and renders views from new camera positions.
+
+**Project maintainer: Yawen Zheng**
+
+## Implementation
+
+- Coarse and fine NeRF MLPs, each configured with 8 hidden layers and 256 units per layer.
+- Sinusoidal encodings for 3D positions and viewing directions.
+- Stratified coarse sampling and inverse-CDF hierarchical importance sampling.
+- Differentiable volume rendering with RGB reconstruction loss for both networks.
+- Adam optimization, learning-rate decay, and 1,024 sampled rays per training step.
+- Chunked network evaluation and rendering, checkpoint saving, and TensorBoard loss/PSNR logging.
+
+## Setup
+
+Use Python 3.9 or later. Install the dependencies from the repository root:
+
+```bash
+python -m pip install -r requirements.txt
+```
+
+The code chooses CUDA, Apple MPS, or CPU based on availability. Full training is compute intensive; runtime depends on the scene and hardware.
+
+## Dataset
+
+Download the Blender synthetic dataset (`nerf_synthetic`) linked from the [original NeRF repository](https://github.com/bmild/nerf). Place it under `data/nerf_synthetic/` at the repository root.
+
+Each scene directory, such as `data/nerf_synthetic/lego/`, should contain `transforms_train.json`, `transforms_val.json`, `transforms_test.json`, and the corresponding image folders.
+
+Supported scene names are `chair`, `drums`, `ficus`, `hotdog`, `lego`, `materials`, `mic`, and `ship`. Datasets, pretrained checkpoints, and rendered videos are not bundled.
+
+## Train
+
+Run commands from the `code/` directory:
+
+```bash
+cd code
+python run.py --object lego --expname lego_nerf --no_reload
+```
+
+To enable validation during training:
+
+```bash
+python run.py --object lego --expname lego_nerf --no_reload --use_validation
+```
+
+Additional hyperparameters are defined in `code/params.py`.
+
+## Render from a checkpoint
+
+With the default coarse/fine configuration, training saves checkpoints to `logs/weights/fine/single/<scene>/`. Once that directory contains a compatible checkpoint, run:
+
+```bash
+cd code
+python run.py --object lego --expname lego_nerf --render_only
+```
+
+Rendering reloads the latest checkpoint. By default it renders the dataset's test camera poses and writes a video under `logs/experiments/<experiment>/test_output_<step>/`.
+
+## Monitor training
+
+From the repository root:
+
+```bash
+tensorboard --logdir logs/tensorboard
+```
+
+## Code overview
+
+| File | Purpose |
+| --- | --- |
+| `code/model.py` | Coarse/fine MLPs, chunked inference, optimizer and checkpoint loading |
+| `code/encoders.py` | Sinusoidal position and direction encoding |
+| `code/rays.py` | Camera rays and coarse/fine sampling |
+| `code/raw2outputs.py` | Volume integration and compositing |
+| `code/render.py` | Ray rendering and chunk aggregation |
+| `code/batching.py` | Sampling training rays from images |
+| `code/load_blender.py` | Blender images, poses, and camera metadata |
+| `code/run.py` | Training loop, checkpoint saving, and logging |
+| `code/generate_output.py` | Rendering image sequences and video export |
+| `code/testing.py` | Checkpoint evaluation |
+| `code/validate.py` | Validation loss and PSNR |
+| `code/params.py` | Hyperparameters and command-line arguments |
+| `code/get_device.py` | CUDA/MPS/CPU selection |
+
+## Implementation notes
+
+Optional hash encodings and all-image batching are unfinished; use the default sinusoidal encodings and single-image ray sampling. This repository does not claim new benchmark results or a newly reproduced training run.
+
+## References
+
+- [NeRF: Representing Scenes as Neural Radiance Fields for View Synthesis](https://arxiv.org/abs/2003.08934)
+- [Original NeRF implementation](https://github.com/bmild/nerf)
+- [NeRF PyTorch](https://github.com/yenchenlin/nerf-pytorch)
+- [HashNeRF PyTorch](https://github.com/yashbhalgat/HashNeRF-pytorch)
+- [NeRF with PyTorch Lightning](https://github.com/kwea123/nerf_pl)
+
+Upstream attribution comments are retained in the code. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the license covering the cited upstream code.
+
+Copyright (c) 2026 Yawen Zheng for project-owned portions, excluding third-party code covered by its respective notices.
+
+### code/batching.py
+```
+"""
+Batching wrapper for rays
+"""
+import numpy as np
+import torch
+from params import ModelParameters
+
+from rays import generate_rays
+from get_device import device
+
+# ---------------------------------------------------------------------------- #
+#                             Ray Helper Functions                             #
+# ---------------------------------------------------------------------------- #
+
+def get_rays_np(H, W, K, c2w):
+    i, j = np.meshgrid(np.arange(W, dtype=np.float32), np.arange(H, dtype=np.float32), indexing='xy')
+    dirs = np.stack([(i-K[0][2])/K[0][0], -(j-K[1][2])/K[1][1], -np.ones_like(i)], -1)
+    # Rotate ray directions from camera frame to the world frame
+    rays_d = np.sum(dirs[..., np.newaxis, :] * c2w[:3,:3], -1)
+    # Translate camera frame's origin to the world frame. It is the origin of all rays.
+    rays_o = np.broadcast_to(c2w[:3,-1], np.shape(rays_d))
+    return rays_o, rays_d
+
+# ---------------------------------------------------------------------------- #
+#                                Main DataLoader                               #
+# ---------------------------------------------------------------------------- #
+class BatchedRayLoader():
+    def __init__(self, images, poses, i_train, H, W, K, device, params: ModelParameters, sample_mode, start, enable_precrop=True) -> None:
+        """
+        Arguments
+        - sample_mode str: either 'all' or 'single', determines if each iteration samples from across all images or a single image
+        """
+        self.device = device
+        self.sample_mode = sample_mode
+        self.i = start+1
+        self.images = images
+        self.poses = poses
+        self.i_train = i_train
+        self.H = H
+        self.W = W
+        self.K = K
+        self.params = params
+        self.enable_precrop = enable_precrop
+        assert sample_mode in ['all', 'single']
+        if sample_mode == 'single':
+            self.all_rays = None # not used if single sampling
+            self.current_batch_i = None # not used if single sampling
+            self.get_rays_fn = self.rays_from_single
+
+    def get_sample(self, sample_size=None, img_i=None):
+        """
+        samples a random set of rays. sample source depends on if set to
+        'all' or 'single'. 
+        :return: a tuple batch_rays, target_s of shape (ray_batch_sz, 6) and
+        (ray_batch_sz, 3)
+        """
+
+        if not sample_size:
+            sample_size = self.params.ray_batch_sz
+
+        batch_rays, target_s = self.get_rays_fn(sample_size, img_i)
+        # --- TEMP FIX ---
+        target_s = target_s.cpu()
+        self.i +=1
+        return batch_rays, target_s
+            
+    def preload_all_rays(self):
+        # For random ray batching
+        print('get rays')
+        rays = np.stack([get_rays_np(self.H, self.W, self.K, p) for p in self.poses[:,:3,:4]], 0) # [N, ro+rd, H, W, 3]
+        print('done, concats')
+        rays_rgb = np.concatenate([rays, self.images[:,None]], 1) # [N, ro+rd+rgb, H, W, 3]
+        rays_rgb = np.transpose(rays_rgb, [0,2,3,1,4]) # [N, H, W, ro+rd+rgb, 3]
+        rays_rgb = np.stack([rays_rgb[i] for i in self.i_train], 0) # train images only
+        rays_rgb = np.reshape(rays_rgb, [-1,3,3]) # [(N-1)*H*W, ro+rd+rgb, 3]
+        rays_rgb = rays_rgb.astype(np.float32)
+        print('shuffle rays')
+        np.random.shuffle(rays_rgb)
+
+        print('done')
+        
+        # Move training data to GPU
+        rays_rgb = torch.Tensor(rays_rgb).to(device)
+        return rays_rgb
+
+    
+    def get_coords(self):
+        H, W = self.H, self.W
+        if self.i < self.params.precrop_iters and self.enable_precrop:
+            dH = int(H//2 * self.params.precrop_frac)
+            dW = int(W//2 * self.params.precrop_frac)
+            grid = torch.meshgrid(
+                    torch.linspace(H//2 - dH, H//2 + dH - 1, 2*dH),
+                    torch.linspace(W//2 - dW, W//2 + dW - 1, 2*dW)
+                )
+            #* they used self.i == start, which is the "start" index for models
+            #* restored from a checkpoint. For now we'll just use 0
+            #* edit: now self.i = start implemented
+            if self.i == 1:
+                print(f"[Config] Center cropping of size {2*dH} x {2*dW} is enabled until iter {self.params.precrop_iters}")
+        else:
+            #* basically meshgrid creates a cartesian product resulting in the coords of every discrete location in a grid. (0,1), (1,1), (0,2), (1,2) etc.
+            grid = torch.meshgrid(
+                torch.linspace(0, H-1, H),
+                torch.linspace(0, W-1, W)
+                )
+        coords = torch.stack(grid, -1) # (H, W, 2)
+        coords = torch.reshape(coords, [-1,2])  # (H * W, 2)
+        return coords
+
+    
+    def rays_from_single(self, sample_size, img_i):
+        # randomly select one image from training set
+        if not img_i:
+            img_i = np.random.choice(self.i_train)
+        target_image = self.images[img_i]
+        target_image = torch.Tensor(target_image).to(self.device)
+        cam_geo = [self.H, self.W]
+        cam_geo += [torch.Tensor(self.K).to(self.device)]
+        cam_geo += [torch.Tensor(self.poses[img_i, :3, :4]).to(self.device)]
+        
+        rays_d, rays_o = generate_rays(*cam_geo)
+
+        coords = self.get_coords()
+        
+        # sampling a selection of rays from the image
+        select_inds = np.random.choice(coords.shape[0], size=[sample_size], replace=False)  # (ray_batch_sz,)
+
+        sel_c = coords[select_inds, :].long()
+        sel_c_flat = torch.Tensor([x*self.W + y for x, y in sel_c]).long()
+
+        rays_o = rays_o[sel_c_flat, :]  # (ray_batch_sz, 3)
+        rays_d = rays_d[sel_c_flat, :]  # (ray_batch_sz, 3)
+
+        batch_rays = torch.stack([rays_d, rays_o], 0)
+        target_s = target_image[sel_c[:, 0], sel_c[:, 1]]  # (ray_batch_sz, 3)
+        return batch_rays, target_s
+```
+
+### code/encoders.py
+```
+import torch
+import torch.nn as nn
+import numpy as np
+
+class FreqEncoder(nn.Module):
+    def __init__(self, max_freq=9, num_freqs=10, d=3):
+        super(FreqEncoder, self).__init__()
+        periodics = [torch.sin, torch.cos]
+        freq_bands = 2.**torch.linspace(0., max_freq, steps=num_freqs)
+        encoder_fns = [lambda x, fn=fn, freq=freq: fn(x*freq)
+                       for freq in freq_bands
+                       for fn in periodics]
+        out_dim = len(encoder_fns)*d
+        self.encoder_fns = encoder_fns
+        self.out_dim = out_dim
+        
+    def forward(self, x):
+        return torch.cat([fn(x) for fn in self.encoder_fns], -1)
+
+
+def get_embedder(multries, args, i_embed = 0):
+    if i_embed == 0:
+        embedder_obj = FreqEncoder(multries-1,multries)
+        embed = lambda x, eo=embedder_obj : eo.forward(x)
+        out_dim = embedder_obj.out_dim
+    
+    return embed, out_dim
+```
+
+### code/generate_output.py
+```
+import os
+import pickle
+import imageio
+import numpy as np
+import torch
+from tqdm import tqdm
+from params import ModelParameters
+from rays import generate_rays
+from render import render
+
+
+def generate_output(H, W, K, Rs, test_imgs, start, device, params: ModelParameters, **render_kwargs) -> None:
+    
+    print('SET TO RENDER ONLY')
+    print('Rendering now...')
+    with torch.no_grad():
+        
+        images = None
+        if params.render_test:
+            images = test_imgs
+        
+        savedir = params.savedir
+        expname = params.expname
+        outputdir = os.path.join('..', *savedir, 'experiments', expname, \
+            f"{'test' if params.render_test else 'path'}_output_{start}")
+        
+        os.makedirs(outputdir, exist_ok=True)
+        
+        print('test poses shape', Rs.shape)
+
+        rgbs, *_ = render_path(H, W, K, Rs, params.ray_chunk_sz, device, gt_imgs=images, render_factor=params.render_factor, **render_kwargs)
+        
+        
+        print('Done rendering', outputdir)
+        settings = {
+            'macro_block_size': None,
+            'fps':30,
+            'quality':8
+        }
+        imageio.mimwrite(os.path.join(outputdir, 'video.mp4'), to8b(rgbs), **settings)
+        return
+
+
+to8b = lambda x : (255*np.clip(x,0,1)).astype(np.uint8)
+
+
+def render_path(H, W, K, Rs, ray_chunk_sz, device, gt_imgs=None, render_factor=1, **render_kwargs):
+    H, W = int(H//render_factor), int(W//render_factor)
+
+    rgbs = []
+    disps = []
+    psnrs = []
+    
+
+    print(f"generating rgbs for {Rs.shape[0]} poses")
+    for i, R in tqdm(enumerate(Rs)):
+        rays = generate_rays(H, W, K, R[:3,:4])
+        (rgb, disp, acc), extras = render(H, W, K, ray_chunk_sz, rays, device, **render_kwargs)
+        rgb = rgb.reshape((H,W,3))
+        rgbs.append(rgb.cpu().numpy())
+        disps.append(disp.cpu().numpy())
+        if i==0: print(f"render output shapes | rgb: {rgb.shape}, disp: {disp.shape}")
+
+        if gt_imgs is not None and render_factor==1:
+            try:
+                gt_img = gt_imgs[i].cpu().numpy()
+            except:
+                gt_img = gt_imgs[i]
+            p = -10. * np.log10(np.mean(np.square(rgb.cpu().numpy() - gt_img)))
+            # print(p)
+            psnrs.append(p)
+        
+    rgbs = np.stack(rgbs, 0)
+    disps = np.stack(disps, 0)
+    avg_psnr = None
+    if gt_imgs is not None and render_factor==1:
+        avg_psnr = sum(psnrs)/len(psnrs)
+
+    return rgbs, disps, avg_psnr
+```
+
+### code/get_device.py
+```
+from packaging import version
+import torch
+device = None
+if torch.cuda.is_available():
+    device = torch.device("cuda")
+    print(f'DEVICE SETTING: running on CUDA GPU')
+else:
+    mps_is_available = (
+        version.parse(torch.__version__) >= version.parse("1.13.0")
+        and torch.backends.mps.is_available()
+        and torch.backends.mps.is_built()
+    )
+    if mps_is_available:
+        import os
+        os.environ["PYTORCH_ENABLE_MPS_FALLBACK"] = "1"
+        device = torch.device("mps")
+        print(f'DEVICE SETTING: running on Mac M1 MPS')
+    else:
+        device = torch.device("cpu")
+        print(f'DEVICE SETTING: running on CPU')
+```
+
+### code/load_blender.py
+```
+# original dataloader from 
+# https://github.com/bmild/nerf/blob/master/load_blender.py
+# converted into
+# https://github.com/yenchenlin/nerf-pytorch/blob/master/load_blender.py
+
+import os
+import torch
+import numpy as np
+import imageio 
+import json
+import torch.nn.functional as F
+import cv2
+
+
+trans_t = lambda t : torch.Tensor([
+    [1,0,0,0],
+    [0,1,0,0],
+    [0,0,1,t],
+    [0,0,0,1]]).float()
+
+
+rot_phi = lambda phi : torch.Tensor([
+    [1,0,0,0],
+    [0,np.cos(phi),-np.sin(phi),0],
+    [0,np.sin(phi), np.cos(phi),0],
+    [0,0,0,1]]).float()
+
+
+rot_theta = lambda th : torch.Tensor([
+    [np.cos(th),0,-np.sin(th),0],
+    [0,1,0,0],
+    [np.sin(th),0, np.cos(th),0],
+    [0,0,0,1]]).float()
+
+
+def pose_spherical(theta, phi, radius):
+    c2w = trans_t(radius)
+    c2w = rot_phi(phi/180.*np.pi) @ c2w
+    c2w = rot_theta(theta/180.*np.pi) @ c2w
+    c2w = torch.Tensor(np.array([[-1,0,0,0],[0,0,1,0],[0,1,0,0],[0,0,0,1]])) @ c2w
+    return c2w
+
+
+def load_blender_data(basedir, white_bkgd, half_res=False, testskip=1):
+    splits = ['train', 'val', 'test']
+    metas = {}
+    for s in splits:
+        with open(os.path.join(basedir, 'transforms_{}.json'.format(s)), 'r') as fp:
+            metas[s] = json.load(fp)
+
+    all_imgs = []
+    all_poses = []
+    counts = [0]
+    for s in splits:
+        meta = metas[s]
+        imgs = []
+        poses = []
+        if s=='train' or testskip==0:
+            skip = 1
+        else:
+            skip = testskip
+            
+        for frame in meta['frames'][::skip]:
+            fname = os.path.join(basedir, frame['file_path'] + '.png')
+            imgs.append(imageio.imread(fname))
+            poses.append(np.array(frame['transform_matrix']))
+        imgs = (np.array(imgs) / 255.).astype(np.float32) # keep all 4 channels (RGBA)
+        poses = np.array(poses).astype(np.float32)
+        counts.append(counts[-1] + imgs.shape[0])
+        all_imgs.append(imgs)
+        all_poses.append(poses)
+    
+    i_split = [np.arange(counts[i], counts[i+1]) for i in range(3)]
+    
+    imgs = np.concatenate(all_imgs, 0)
+    poses = np.concatenate(all_poses, 0)
+    
+    H, W = imgs[0].shape[:2]
+    camera_angle_x = float(meta['camera_angle_x'])
+    focal = .5 * W / np.tan(.5 * camera_angle_x)
+    
+    render_poses = torch.stack([pose_spherical(angle, -30.0, 4.0) for angle in np.linspace(-180,180,40+1)[:-1]], 0)
+    
+    if half_res:
+        H = H//2
+        W = W//2
+        focal = focal/2.
+
+        imgs_half_res = np.zeros((imgs.shape[0], H, W, 4))
+        for i, img in enumerate(imgs):
+            imgs_half_res[i] = cv2.resize(img, (W, H), interpolation=cv2.INTER_AREA)
+        imgs = imgs_half_res
+    
+    if white_bkgd:
+        imgs = imgs[...,:3]*imgs[...,-1:] + (1.-imgs[...,-1:])
+    else:
+        imgs = imgs[...,:3]
+    
+    K = np.array([
+            [focal, 0, 0.5*W],
+            [0, focal, 0.5*H],
+            [0, 0, 1]
+        ])
+    near, far = 2., 6.
+    
+    return imgs, poses, render_poses, [int(H), int(W), focal, K], near, far, i_split
+```
+
+### code/model.py
+```
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from encoders import get_embedder
+import os
+
+## We always assume that our model uses 5d inputs, so we will not use
+## the "use_viewdir" argument as in the codes we reference.
+
+
+class NeRF(nn.Module):
+    def __init__(self, D=8, W=256, posi_len=60, dir_len=24, skips=[4]):
+        '''
+        D specifies the number of hidder layers.
+        W specifies the output shape of hidden layers.
+        posi_len specifies the size of the position encoding vector.
+        dir_len specifies the size of the direction encoding vector.
+        Input of the forward function should be the concatenation of the position 
+        encoding vector and the direction encoding vector.
+        Thus, input of the forward function should be of size (*, posi_len + dir_len).
+        skips specifies after which hidden layer(s), the position encoding vector should
+        be concatenated with the output of the last hidden layer, and the concatenated         
+        vector should be the input of the next hidden layer.
+        (actually, if skips=4, then the concatenatation happens after the 5th layer.)
+        '''
+        super(NeRF, self).__init__()
+        self.D = D
+        self.W = W
+        self.posi_len = posi_len
+        self.dir_len = dir_len
+        self.skips = skips
+
+        self.hidden_layers = nn.ModuleList([nn.Linear(posi_len, W)])
+        for i in range(D-1):
+            if i in self.skips:
+                self.hidden_layers.append(nn.Linear(W + posi_len, W))
+            else:
+                self.hidden_layers.append(nn.Linear(W, W))
+        
+        self.density_linear = nn.Linear(W, 1)
+        self.feature_linear = nn.Linear(W, W)
+        self.view_linear = nn.Linear(dir_len + W, W//2)
+        self.rgb_linear = nn.Linear(W//2, 3)
+
+    def forward(self, x):
+        posi_encode, dir_encode = torch.split(x, [self.posi_len, self.dir_len], dim=-1)
+
+        # print(dir_encode[0,:])
+        # print(dir_encode[64, :])
+
+        h = posi_encode
+        for i,l in enumerate(self.hidden_layers):
+            h = self.hidden_layers[i](h)
+            h = F.relu(h)
+            if i in self.skips:
+                h = torch.cat([posi_encode, h], -1)
+        
+        density = self.density_linear(h)
+        h = self.feature_linear(h)
+        h = torch.cat([h, dir_encode], -1)
+        h = self.view_linear(h)
+        h = F.relu(h)
+        rgb = self.rgb_linear(h)
+        outputs = torch.cat([rgb, density], -1)
+        ## The paper says there should be a sigmoid for rgb and a relu for density,
+        ## but those are implemented in raw2outputs
+        return outputs
+
+    def load_weights_from_keras(self, weights):
+        
+        # Load pts_linears
+        for i in range(self.D):
+            idx_pts_linears = 2 * i
+            self.hidden_layers[i].weight.data = torch.from_numpy(np.transpose(weights[idx_pts_linears]))    
+            self.hidden_layers[i].bias.data = torch.from_numpy(np.transpose(weights[idx_pts_linears+1]))
+        
+        # Load feature_linear
+        idx_density_linear = 2 * self.D
+        self.density_linear.weight.data = torch.from_numpy(np.transpose(weights[idx_density_linear]))
+        self.density_linear.bias.data = torch.from_numpy(np.transpose(weights[idx_density_linear+1]))
+
+        # Load views_linears
+        idx_feature_linear = 2 * self.D + 2
+        self.feature_linear.weight.data = torch.from_numpy(np.transpose(weights[idx_feature_linear]))
+        self.feature_linear.bias.data = torch.from_numpy(np.transpose(weights[idx_feature_linear+1]))
+
+        # Load rgb_linear
+        idx_view_linear = 2 * self.D + 4
+        self.view_linear.weight.data = torch.from_numpy(np.transpose(weights[idx_view_linear]))
+        self.view_linear.bias.data = torch.from_numpy(np.transpose(weights[idx_view_linear+1]))
+
+        # Load alpha_linear
+        idx_rgb_linear = 2 * self.D + 6
+        self.rgb_linear.weight.data = torch.from_numpy(np.transpose(weights[idx_rgb_linear]))
+        self.rgb_linear.bias.data = torch.from_numpy(np.transpose(weights[idx_rgb_linear+1]))
+        
+
+def chunkify(fn, chunk_sz):
+    """Constructs a version of 'fn' that applies to smaller batches.
+    """
+    if chunk_sz != None:
+        def ret(inputs):
+            return torch.cat([fn(inputs[i:i+chunk_sz]) for i in range(0, inputs.shape[0], chunk_sz)], 0)
+        return ret
+    else:
+        return fn
+
+
+def run_network(inputs, viewdirs, network_fn, embed_fn_pos, embed_fn_dir, point_chunk_sz=1024*64, **kwargs):
+    '''
+    inputs: positions of points, dimension: x * y * 3
+    (x: number of rays. y: number of points per ray.)
+    viewdirs: directions of points, dimension: x * y
+    (all points on the same ray are of the same direction)
+    outputs: x * y * 4 (4: 3 rgb + 1 density)
+    '''
+    inputs_flat = torch.reshape(inputs, [-1, inputs.shape[-1]])
+    embedded_pos = embed_fn_pos(inputs_flat)
+
+    input_dirs = viewdirs[:,None].expand(inputs.shape)
+    input_dirs_flat = torch.reshape(input_dirs, [-1, input_dirs.shape[-1]])
+    embedded_dirs = embed_fn_dir(input_dirs_flat)
+    embedded = torch.cat([embedded_pos, embedded_dirs], -1)
+
+    outputs_flat = chunkify(network_fn, point_chunk_sz)(embedded)
+    output_shape = list(inputs.shape[:-1])
+    output_shape.append(outputs_flat.shape[-1])
+    outputs = torch.reshape(outputs_flat,output_shape)
+    return outputs
+
+    
+
+def create_nerf(args, device):
+    embed_fn_pos, input_ch_pos = get_embedder(args.multires, args, i_embed=args.i_embed)
+    ### if args.i_embed==1:
+    embed_fn_dir, input_ch_dir = get_embedder(args.multires_views, args, i_embed=args.i_embed_views)
+    skips = [4]
+    if args.i_embed==1:
+        ## instant NGP
+        pass
+    else:
+        model = NeRF(D=args.netdepth, W=args.netwidth,
+                posi_len=input_ch_pos, dir_len=input_ch_dir, skips=skips).to(device)
+    grad_vars = list(model.parameters())
+
+    model_fine = None
+
+    if args.N_importance > 0:
+        if args.i_embed==1:
+            ##
+            pass
+        else:
+            model_fine = NeRF(D=args.netdepth_fine, W=args.netwidth_fine,
+                posi_len=input_ch_pos, dir_len=input_ch_dir, skips=skips).to(device)
+        grad_vars += list(model_fine.parameters())
+    
+    #################### need to modify
+    network_query_fn = lambda inputs, viewdirs, network_fn : run_network(inputs, viewdirs, network_fn,
+                        embed_fn_pos=embed_fn_pos, embed_fn_dir=embed_fn_dir, point_chunk_sz=args.point_chunk_sz)
+
+    if args.i_embed==1:
+        ##
+        pass
+    else:
+        optimizer = torch.optim.Adam(params=grad_vars, lr=args.lrate, betas=(0.9, 0.999))
+
+    
+    start = 0
+    
+    savedir = args.savedir
+    object = args.object
+    
+    ##########################
+
+    if not args.no_reload:
+        sample_mode = 'all' if args.use_batching else 'single'
+        coarse_fine = "coarse" if args.N_importance<=0 else "fine"
+        # Load checkpoints
+        if args.ft_path is not None and args.ft_path!='None':
+            ckpts = [args.ft_path]
+        else:
+            ckpts = [os.path.join("..", *savedir, "weights", coarse_fine, sample_mode, object, f) for f in sorted(os.listdir(os.path.join("..", *savedir, "weights", coarse_fine, sample_mode, object))) if 'tar' in f]
+
+        print('Found ckpts', [c[-10:] for c in ckpts])
+        if len(ckpts) > 0:
+            ckpt_path = ckpts[-1]
+            print('Reloading from', ckpt_path)
+            ckpt = torch.load(ckpt_path, map_location=device)
+            
+            start = ckpt['global_step']
+            optimizer.load_state_dict(ckpt['optimizer_state_dict'])
+            
+            # Load model
+            model.load_state_dict(ckpt['network_fn_state_dict'])
+            if model_fine is not None:
+                model_fine.load_state_dict(ckpt['network_fine_state_dict'])
+            '''
+            if args.i_embed==1:
+                embed_fn.load_state_dict(ckpt['embed_fn_state_dict'])
+            '''
+
+    ##########################
+    
+    render_kwargs_train = {
+        'network_query_fn' : network_query_fn,
+        'perturb' : args.perturb,
+        'N_importance' : args.N_importance,
+        'network_fine' : model_fine,
+        'N_samples' : args.N_samples,
+        'network_fn' : model,
+        'embed_fn_dir': embed_fn_dir,
+        'embed_fn_pos': embed_fn_pos,
+        'white_bkgd' : args.white_bkgd,
+        'raw_noise_std' : args.raw_noise_std,
+    }
+
+    render_kwargs_test = {k : render_kwargs_train[k] for k in render_kwargs_train}
+    render_kwargs_test['perturb'] = False
+    render_kwargs_test['raw_noise_std'] = 0.
+
+    return render_kwargs_train, render_kwargs_test, start, grad_vars, optimizer
+```
+
+### code/params.py
+```
+import argparse
+from dataclasses import dataclass, field
+
+
+@dataclass
+class ModelParameters:
+    """
+    Class for keep track of all training parameters and hyperparameters.
+    """
+
+    expname: str
+    # basedir: './logs/'
+    datadir: list[str]
+    object: str
+    savedir: list[str]
+    epochs: int = 100000
+    # pixel_nerf 500 -> 5 min aim for 10000 for now
+
+    netdepth: int = 8
+    netwidth: int = 256
+    netdepth_fine: int = 8
+    netwidth_fine: int = 256
+    # * ray_batch_sz is the number of rays in the batch
+    # ray_batch_sz: int = 32 * 32 * 4 #* previously N_rand
+    ray_batch_sz: int = 1024 #* previously N_rand
+    lrate: float = 5e-4
+    # lrate_decay: int = 250
+    lrate_decay: int = 500
+    # render_batch further into mini-batches to avoid OOM during rendering
+    # render_batch_sz
+    #* ray_chunk_sz might only used during rendering, since chunks are larger than batch size
+    ray_chunk_sz: int = 1024 * 8 #* previously chunk
+    point_chunk_sz: int = 1024 * 16  #* previously netchunk
+    use_batching: bool = False
+    no_reload: bool = False
+    ft_path: str = None
+
+    # ----------------------------- rendering options ---------------------------- #
+    # * N_samples is number of coarse samples per ray
+    N_samples: int = 64
+    # * N_importance if >= 1, increases the number of bins in the fine sample (only called on the fine NERF once)
+    N_importance: int = 128
+    perturb: float = 1.0
+    # use_viewdirs: I think we assume this is always positive
+    #* set 1 for hashed embedding, 0 for default positional encoding, 2 for spherical
+    i_embed: int = 0
+    #* set 1 for hashed embedding, 0 for default positional encoding, 2 for spherical
+    i_embed_views: int = 0
+    multires: int = 10
+    multires_views: int = 4
+    raw_noise_std: float = 0.0
+    #* do not optimize, reload weights and render out render_poses path
+    render_only: bool = False
+    #* render the test set instead of render_poses path
+    render_test: bool = True
+    render_factor: int = 1
+    precrop_iters: int = 500 #* customize this for each model
+    precrop_frac: float = 0.5 #* customize this for each model
+    # dataset_type:
+    # testskip:
+    # shape:
+    white_bkgd: bool = True  # ? True?
+    half_res: bool = True  # ? True?
+    
+    test_weights: bool = False
+    use_validation: bool = False
+    ## llff flags
+    # factor:
+    # no_ndc:
+    # lindisp:
+    # spherify:
+    # llffhold:
+    ## logging/saving options
+    i_print: int = 100 # number of epochs per console printout
+    i_img: int = 500 # number of epochs per tensorboard output
+    i_weights: int = 250 # number of epochs per checkpoint, previously 10000
+    i_testset: int = 1000 #
+    i_video: int = 5000 # number of epochs per render
+    tensorboard: bool = True
+    i_tensorboard: int = 100
+
+
+def get_params():
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--object",
+        type=str,
+        default="chair",
+        help="chair, drums, ficus, hotdog, lego, materials, mic, or ship",
+    )
+    parser.add_argument(
+        "--expname",
+        type=str,
+        default="untitled",
+        help="handy way to remember the experiment",
+    )
+    parser.add_argument(
+        "--render_only",
+        action='store_true',
+        help="only render, don't train",
+    )
+    parser.add_argument(
+        "--no_reload",
+        action='store_true',
+        help="start training from scratch, no restoring weights",
+    )
+    parser.add_argument(
+        "--use_validation",
+        action='store_true',
+        help="run train loop with validation test",
+    )
+    parser.add_argument(
+        "--test_weights",
+        action='store_true',
+        help="only test weights"
+    )
+    args = parser.parse_args()
+    params = ModelParameters(datadir=["data", "nerf_synthetic"], savedir=["logs"], **vars(args))
+    return params
+```
+
+### code/raw2outputs.py
+```
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+def raw2outputs(raw, z_vals, rays_d, device,
+                raw_noise_std=0, white_bkgd=False, pytest=False):
+    '''
+    input
+    raw: [N_rays, N_samples, 4], output of the mlp model.
+    z_vals: [N_rays, N_samples]. Integration time t. (Recall r(t)=o+td)
+    rays_d: [num_rays, 3]. Direction of each ray.
+
+    output
+    rgb_map: [N_rays, 3]. Estimated RGB color of a ray.
+    disp_map: [N_rays]. Disparity map. Inverse of depth map.
+    acc_map: [N_rays]. Sum of weights along each ray.
+    weights: [N_rays, N_samples]. Weights assigned to each sampled color.
+    depth_map: [N_rays]. Estimated distance to object.
+    '''
+
+    dists = z_vals[...,1:] - z_vals[...,:-1]
+    temp = torch.Tensor([1e10]).expand(dists[...,0:1].shape)
+    temp = temp.to(device)
+    dists = torch.cat([dists,temp],-1)
+    dir_norms = torch.norm(rays_d[...,None,:], dim=-1)
+    dists = dists * dir_norms    # [N_rays, N_samples]
+
+    rgb = torch.sigmoid(raw[...,:3])    # [N_rays, N_samples, 3]
+
+    density = raw[...,3]    # [N_rays, N_samples]
+    noise = 0.
+    if raw_noise_std > 0.:
+        if not pytest:
+            noise = torch.randn(density.shape) * raw_noise_std
+        else:
+            np.random.seed(0)
+            noise = np.random.rand(*list(density.shape)) * raw_noise_std
+            noise = torch.Tensor(noise)
+    density = F.relu(density + noise)    # [N_rays, N_samples]
+
+    # print(density.shape)
+    # print(dists.shape)
+
+    exps = torch.exp(-density*dists)    # [N_rays, N_samples]
+    alpha = 1.0 - exps
+    temp = torch.cat([torch.ones((exps.shape[0], 1), device=device), exps + 1e-10], -1)
+    T = torch.cumprod(temp,-1)[:, :-1]    # [N_rays, N_samples]
+    weights = alpha * T    # [N_rays, N_samples]
+
+    rgb_map = torch.sum(weights[...,None] * rgb, -2)    # [N_rays, 3]
+
+    depth_map = torch.sum(weights * z_vals, -1)
+    acc_map = torch.sum(weights, -1)
+    temp = 1e-10 * torch.ones_like(depth_map, device=device)
+    disp_map = 1./torch.max(temp, depth_map / torch.sum(weights, -1))
+
+    if white_bkgd:
+        rgb_map = rgb_map + (1.0-acc_map[...,None])
+
+    ## sparsity loss
+
+    rgb_map = rgb_map.cpu()
+    disp_map = rgb_map.cpu()
+    acc_map = rgb_map.cpu()
+
+    return rgb_map, disp_map, acc_map, weights, depth_map
+```
+
+### code/rays.py
+```
+import torch
+import numpy as np
+from get_device import device
+
+def generate_rays(H, W, K, pose):
+    focal = K[0][0]
+    x, y = torch.meshgrid(torch.linspace(0, W-1, W), torch.linspace(0, H-1, H))
+    x, y = x.t(), y.t()
+
+    x = x.to(device)
+    y = y.to(device)
+    # equation from https://www.scratchapixel.com/lessons/3d-basic-rendering
+    # /ray-tracing-generating-camera-rays/generating-camera-rays
+    # may or may not need 0.5 shift
+
+    dx = (x + 0.5 - W/2) / focal
+    dy = -(y + 0.5 - H/2) / focal
+    dirs = torch.stack([dx, dy, -torch.ones_like(x)], -1)
+
+    ray_d = dirs @ pose[:3, :3].T
+    ray_d = ray_d / (torch.norm(ray_d, dim=-1, keepdim=True) + 1e-10)
+    ray_o = pose[:3, -1].expand(ray_d.shape)
+
+    ray_d = ray_d.view(-1, 3)
+    ray_o = ray_o.view(-1, 3)
+
+    # normalized direction and origin
+    # both [H*W, 3]
+
+    return ray_d, ray_o
+
+
+def h_sampling(bins, weights, n, device, det=False, tol=1e-5):
+    # section 5.2 in NERF
+    n_rays, n_samples = weights.shape
+    weights = weights + tol
+    pdf = weights / torch.sum(weights, -1, keepdim=True)
+    cdf = torch.cumsum(pdf, -1)
+    cdf = torch.cat([torch.zeros_like(cdf[..., :1]), cdf], -1)
+
+    if det:
+        u = torch.linspace(0, 1, n)
+        u = u.expand(n_rays, n)
+    else:
+        u = torch.rand(n_rays, n)
+    u = u.contiguous()
+    u = u.to(device)
+
+    # invert CDF by finding domain for each value
+    idx = torch.searchsorted(cdf, u, right=True)
+    lower = torch.clamp_min(idx-1, 0)
+    upper = torch.clamp_max(idx, n_samples)
+
+    i_s = torch.stack([lower, upper], -1).view(n_rays, 2*n)
+    cdf_g = torch.gather(cdf, 1, i_s).view(n_rays, n, 2)
+    bins_g = torch.gather(bins, 1, i_s).view(n_rays, n, 2)
+
+    denom = cdf_g[..., 1] - cdf_g[..., 0]
+    denom[denom < tol] = 1
+
+    return bins_g[..., 0] + (u-cdf_g[..., 0])/denom * (bins_g[..., 1] - bins_g[..., 0])
+
+
+def sample_coarse(z_vals, z_vals_mid, rays_o, rays_d, perturb, device):
+    if perturb > 0.:
+        upper = torch.cat([z_vals_mid, z_vals[:, -1:]], -1)
+        lower = torch.cat([z_vals[:, :1], z_vals_mid], -1)
+        perturb_rand = perturb * torch.rand(z_vals.shape, device=device)
+        z_vals = lower + (upper - lower) * perturb_rand
+
+    pts_coarse_sampled = rays_o.unsqueeze(1) + rays_d.unsqueeze(1) * z_vals.unsqueeze(2)
+
+    return pts_coarse_sampled, z_vals
+
+
+def sample_fine(z_vals, z_vals_mid, rays_o, rays_d, weights, n_importance, perturb, device):
+    z_samples = h_sampling(z_vals_mid, weights[:, 1:-1], n_importance, device, det=(perturb == 0)).detach()
+    z_vals, _ = torch.sort(torch.cat([z_vals, z_samples], -1), -1)
+    pts_fine_sampled = rays_o.unsqueeze(1) + rays_d.unsqueeze(1) * z_vals.unsqueeze(2)
+
+    return pts_fine_sampled, z_samples, z_vals
+```
+
+### code/render.py
+```
+import torch
+
+from collections import defaultdict
+from rays import generate_rays, sample_coarse, sample_fine
+from raw2outputs import raw2outputs
+from model import run_network
+from get_device import device
+
+def render(H, W, K, ray_chunk_sz, rays, device, near, far, **kwargs):
+
+    # section 4 in NERF
+
+    # --- Prepare Input ---
+    # when in testing, rays will represent every pixel of the test image set.
+    # when in training, rays will be a small randomly sampled subset of the training data.
+    rays_d, rays_o = rays
+
+    sh = rays_d.shape 
+    rays_o = rays_o.float()
+    rays_d = rays_d.float()
+
+    # near and far from ** kwargs?
+    near, far = near * torch.ones_like(rays_d[..., :1]), far * torch.ones_like(rays_d[..., :1])
+
+    # --- Input Rays ---
+    # rays: (N_rays, 3+3+2), ray origins, directions and near, far depth bounds
+    rays = torch.cat([rays_o, rays_d, near, far], -1)
+
+    # --- Render Ray in Chunks ---
+    records = defaultdict(list)
+    for i in range(0, rays.shape[0], ray_chunk_sz):
+        ret = render_ray(rays[i:i + ray_chunk_sz, :], device=device, **kwargs)
+        for k in ret:
+            records[k].append(ret[k])
+
+    records = {k: torch.cat(records[k], 0) for k in records}
+    # why do we need to reshape here?
+
+    for k in records:
+        k_sh = list(sh[:-1]) + list(records[k].shape[1:])
+        records[k] = torch.reshape(records[k], k_sh)
+
+    inf = ['rgb_map', 'disp_map', 'acc_map']
+    output = [records[i] for i in inf]
+    extra = {i: records[i] for i in records if i not in inf}
+    return output, extra
+
+
+def render_ray(rays, N_samples, device,
+                network_fn, network_fine=None,
+               N_importance=0, perturb=0, raw_noise_std =0., white_bkgd=False, **kwargs):
+    n_rays = rays.shape[0]
+    rays_o, rays_d = rays[:, 0:3], rays[:, 3:6]
+    near, far = rays[:, 6:7], rays[:, 7:8]
+
+    z_steps = torch.linspace(0, 1, N_samples)
+
+    z_steps = z_steps.to(device)
+
+    z_vals = near * (1 - z_steps) + far * z_steps
+    z_vals = z_vals.expand(n_rays, N_samples)
+    z_vals_mid = 0.5 * (z_vals[:, :-1] + z_vals[:, 1:])
+
+    pts_coarse, perturbed_values = sample_coarse(z_vals, z_vals_mid, rays_o, rays_d, perturb, device)
+
+    raw = run_network(pts_coarse, rays_d, network_fn, **kwargs)
+    rgb_map, disp_map, acc_map, weights, depth_map = raw2outputs(raw, perturbed_values, rays_d, device,
+                                                                 raw_noise_std, white_bkgd, False)
+
+    if N_importance > 0:
+        rgb_map_0, disp_map_0, acc_map_0 = rgb_map, disp_map, acc_map
+        pts_fine, z_samples, hiearchical_values = sample_fine(z_vals, z_vals_mid, rays_o, rays_d, weights, N_importance, perturb, device)
+
+        run_fn = network_fn if network_fine is None else network_fine
+
+        raw = run_network(pts_fine, rays_d, run_fn, **kwargs)
+        rgb_map, disp_map, acc_map, _, _ = raw2outputs(raw, hiearchical_values, rays_d, device,
+                                                       raw_noise_std, white_bkgd, False)
+
+    ret = {'rgb_map': rgb_map, 'disp_map': disp_map, 'acc_map': acc_map}
+    if N_importance > 0:
+        ret['rgb0'] = rgb_map_0
+        ret['disp0'] = disp_map_0
+        ret['acc0'] = acc_map_0
+        ret['z_std'] = torch.std(z_samples, dim=-1, unbiased=False)
+
+    return ret
+```
+
+### code/run.py
+```
+import os
+from pathlib import Path
+import datetime
+import imageio
+import numpy as np
+
+import torch
+from torch.utils.tensorboard import SummaryWriter
+from tqdm import tqdm, trange
+from generate_output import render_path
+
+
+from load_blender import load_blender_data
+from render import render
+from params import get_params
+from generate_output import generate_output
+from model import create_nerf
+from batching import BatchedRayLoader
+from validate import validate
+from get_device import device
+from testing import test_weights
+
+import matplotlib.pyplot as plt
+
+img2mse = lambda x, y: torch.mean((x - y) ** 2)
+mse2psnr = lambda x: -10.0 * torch.log(x) / torch.log(torch.Tensor([10.0]))
+
+to8b = lambda x : (255*np.clip(x,0,1)).astype(np.uint8)
+
+
+
+def update_lr(params, optimizer, global_step):
+    decay_rate = 0.1
+    decay_steps = params.lrate_decay * 1000
+    new_lrate = params.lrate * (decay_rate ** (global_step / decay_steps))
+    for param_group in optimizer.param_groups:
+        param_group["lr"] = new_lrate
+
+
+def main():
+    params = get_params()
+
+
+    data_dir = os.path.join(Path.cwd().parent, *params.datadir, params.object)
+    #TODO: right now the images outputted are 3 channel: RGB. However blender
+    #TODO: images actually have a opacity layer. We could improve the model by
+    #TODO: comparing density output with opacity from source image
+    images, poses, render_poses, [H, W, F, K], near, far, i_split = \
+        load_blender_data(data_dir, params.half_res, params.white_bkgd)
+    print("Loaded blender", images.shape, render_poses.shape, H, W, F, K, data_dir)
+    i_train, i_val, i_test = i_split
+
+    render_poses = torch.Tensor(render_poses).to(device)
+
+    render_kwargs_train, render_kwargs_test, start, grad_vars, optimizer = create_nerf(
+        params,
+        device=device,
+    )
+
+    for kwargs in [render_kwargs_train, render_kwargs_test]:
+        kwargs["near"] = near
+        kwargs["far"] = far
+
+    # Short circuit if only rendering out from trained model
+    if params.render_only:
+        test_imgs = images[i_test]
+        Rs = torch.Tensor(poses[i_test]).to(device)
+        generate_output(H, W, K, Rs, test_imgs, start, device, params, **render_kwargs_test)
+        return
+
+    time = "{:%Y_%m_%d_%H_%M_%S}".format(datetime.datetime.now())
+    tb_path = Path.cwd().parent / 'logs' / 'tensorboard' / time
+    writer = SummaryWriter(log_dir=f'{tb_path}')
+    
+    if params.test_weights:
+        print("testing weight checkpoints")
+        with torch.no_grad():
+            weights_path = Path.cwd().parent / 'logs' / 'weights' / 'fine' / 'single' / params.object
+            print('loading_weights')
+            test_loader = BatchedRayLoader(images, poses, i_test, H, W, K, device, params, sample_mode='single',
+                                            start=0,enable_precrop=False)
+
+            weights_dict = test_weights(writer=writer,test_size=1024, n=0, weights_path=weights_path, test_loader=test_loader,
+                                        ray_chunk_sz=params.ray_chunk_sz, device=device,  H=H, W=W, K=K,           
+                                        i_test=i_test, test_all=True, **render_kwargs_test)
+
+            plt.plot(weights_dict['epoch'],weights_dict['loss'])
+            plt.xlabel('global step')
+            plt.ylabel('loss')
+            plt.title(params.object)
+            plt.show()
+            plt.plot(weights_dict['epoch'],weights_dict['psnr'])
+            plt.xlabel('global step')
+            plt.ylabel('psnr')
+            plt.title(params.object)
+            plt.show()
+            return
+        
+    # ------------------------------------------------------------------------ #
+    #                          Main Training Loop                              #
+    # ------------------------------------------------------------------------ #
+    
+    # batches and creates rays from poses
+    sample_mode = 'all' if params.use_batching else 'single'
+    dataloader = BatchedRayLoader(images, poses, i_train, H, W, K, device, params, sample_mode, start = start)
+    if params.use_validation:
+        dataloader_val = BatchedRayLoader(images, poses, i_val, H, W, K, device, params, sample_mode, start = start)
+    coarse_fine = "coarse" if params.N_importance<=0 else "fine"
+
+
+
+    for global_step in trange(start + 1, params.epochs + 1):
+        # ---- Forward Pass (Sampling, MLP, Volumetric Rendering) ------------ #            
+        
+        rays, target_rgb = dataloader.get_sample()
+        
+        if params.use_validation:
+            rays_val, target_rgb_val = dataloader_val.get_sample()
+            loss_val, psnr_val, psnr0_val = validate(
+                H, W, K, params.ray_chunk_sz, rays_val, target_rgb_val, device, **render_kwargs_train
+                )
+        
+        render_outputs, extras = render(
+            H, W, K, params.ray_chunk_sz, rays, device, **render_kwargs_train
+        )
+        rgb, disp, acc = render_outputs
+        optimizer.zero_grad()
+        
+        # --- loss calculation normally done on cpu ---
+
+        loss = img2mse(rgb, target_rgb)  # * mean squared error as tensor
+        psnr = mse2psnr(loss)  # * peak signal-to-noise ratio as tensor
+
+        if "rgb0" in extras:
+            loss0 = torch.mean((extras["rgb0"] - target_rgb) ** 2)
+            loss = loss + loss0
+            psnr0 = mse2psnr(loss0)
+
+
+        loss.backward()
+        optimizer.step()
+
+        update_lr(params, optimizer, global_step)
+
+        # --------------- Saving Model Output / Weights ---------------------- #
+        if global_step % params.i_img == 0:
+            with torch.no_grad():
+                R = torch.Tensor(poses[:1]).to(device)
+                rgbs, *_ = render_path(H, W, K, R, params.ray_chunk_sz, device, gt_imgs=images[:1], **render_kwargs_test)
+                filepath = os.path.join("..", *params.savedir, "weights", coarse_fine, sample_mode, params.object)
+                filename = f'{params.expname}_output_{global_step}.jpg'
+                os.makedirs(filepath, exist_ok=True)
+                imageio.imwrite(os.path.join(filepath, filename), to8b(rgbs[-1]))
+        if global_step % params.i_weights == 0:
+            folder_path = os.path.join("..", *params.savedir, "weights", coarse_fine, sample_mode, params.object)
+            #  check if dir exists, if not create it
+            os.makedirs(folder_path, exist_ok=True)
+            file_path = os.path.join(folder_path, '{:06d}.tar'.format(global_step))
+            if params.i_embed==1:
+                pass
+            else:
+                if render_kwargs_train['network_fine'] != None:
+                    torch.save({
+                        'global_step': global_step,
+                        'network_fn_state_dict': render_kwargs_train['network_fn'].state_dict(),
+                        'network_fine_state_dict': render_kwargs_train['network_fine'].state_dict(),
+                        'optimizer_state_dict': optimizer.state_dict(),
+                    }, file_path)
+                else:
+                    torch.save({
+                        'global_step': global_step,
+                        'network_fn_state_dict': render_kwargs_train['network_fn'].state_dict(),
+                        'optimizer_state_dict': optimizer.state_dict(),
+                    }, file_path)
+                print(f'Saved checkpoints for step {global_step} at', file_path)
+        if global_step % params.i_testset == 0 and global_step > 0:
+            pass
+
+        if global_step % params.i_print == 0:
+            if params.N_importance>0:
+                tqdm.write(
+                    f"""[TRAIN] Iter: {global_step} Loss: {loss.item()}  Fine PSNR: {psnr.item()} Coase PSNR: {psnr0.item()};
+                    
+                    """
+                )
+            else:
+                tqdm.write(
+                    f"""[TRAIN] Iter: {global_step} Loss: {loss.item()} Coase PSNR: {psnr0.item()};
+                    
+                    """
+                )
+
+        # --- DRAW ---
+            
+        if params.tensorboard and global_step % params.i_tensorboard == 0:
+            if params.use_validation:
+                writer.add_scalars('Loss', {
+                        'train': loss,
+                        'validation': loss_val,
+                    }, global_step)
+                if params.N_importance==0:
+                    writer.add_scalars('PSNR Coarse', {
+                            'train': psnr,
+                            'validation': psnr_val,
+                        }, global_step)
+                else:
+                    writer.add_scalars('PSNR Coarse', {
+                            'train': psnr0,
+                            'validation': psnr0_val,
+                        }, global_step)
+                    writer.add_scalars('PSNR Fine', {
+                            'train': psnr,
+                            'validation': psnr_val,
+                        }, global_step)
+            else:
+                writer.add_scalar('Loss/train', loss, global_step)
+                writer.add_scalar('PSNR/train', psnr, global_step)
+                if params.N_importance>0:
+                    writer.add_scalar("PSNR0/train", psnr0, global_step)
+        
+
+if __name__ == "__main__":
+    main()
+```
+
+### code/testing.py
+```
+import torch
+import numpy as np
+from pathlib import Path
+
+from tqdm import tqdm
+from model import NeRF
+from batching import BatchedRayLoader
+from render import render
+
+# test code put in run
+# -1 turns always turns off cropping
+
+# total test size is test_size * repeat_test
+
+img2mse = lambda x, y: torch.mean((x - y) ** 2)
+mse2psnr = lambda x: -10.0 * torch.log(x) / torch.log(torch.Tensor([10.0]))
+
+
+def test_weights(writer, test_size, n:int, weights_path, test_loader: BatchedRayLoader,
+                 ray_chunk_sz, device, H, W, K, i_test, network_fn: NeRF, network_fine: NeRF, test_all=True,
+                 ignore_before: int = 0,
+                 **render_kwargs):
+
+    assert network_fine and network_fn is not None
+
+    weights = []
+    ret = {}
+    epochs = []
+
+    p = Path(weights_path)
+
+    for x in p.rglob('*.tar'):
+        weights.append(x)
+
+    weights = sorted(weights, reverse=False)
+
+    loss_lst = []
+    psnr_lst = []
+    psnr0_lst = []
+
+    for w in tqdm(weights):
+        epoch = int(w.stem)
+
+        if epoch < ignore_before:
+            continue
+
+        epochs.append(epoch)
+
+        ckpt = torch.load(w, map_location=device)
+
+        # Load model
+        network_fn.load_state_dict(ckpt['network_fn_state_dict'])
+        if network_fine is not None:
+            network_fine.load_state_dict(ckpt['network_fine_state_dict'])
+        
+        render_kwargs["network_fn"] = network_fn
+        render_kwargs["network_fine"] = network_fine
+
+        loss_avg = []
+        loss_0 = []
+        loss_1 = []
+
+        if test_all:
+            ns = i_test
+        else:
+            ns = np.random.choice(i_test, n, replace=False)
+
+        for x in ns:
+            rays, target_rgb = test_loader.get_sample(test_size, x)
+            render_outputs, extras = render(
+                H, W, K, ray_chunk_sz, rays, device, **render_kwargs
+            )
+            rgb, disp, acc = render_outputs
+
+            loss = img2mse(rgb, target_rgb)  # * mean squared error as tensor
+
+            loss_1.append(loss)
+
+            if "rgb0" in extras:
+                loss0 = img2mse(extras["rgb0"], target_rgb)
+                loss = loss + loss0
+
+            loss_avg.append(loss)
+            loss_0.append(loss0)
+        loss_write = torch.mean(torch.Tensor(loss_avg)).item()
+        loss_lst.append(loss_write)
+        psnr_write = mse2psnr(torch.mean(torch.Tensor(loss_1))).item()
+        psnr_lst.append(psnr_write)
+        psnr0_lst.append(mse2psnr(torch.mean(torch.Tensor(loss_0))).item())
+        writer.add_scalar('Loss/test', loss_write, epoch)
+        writer.add_scalar('PSNR/test', psnr_write, epoch)
+
+    ret['loss'] = loss_lst
+    ret['psnr'] = psnr_lst
+    ret['psnr0'] = psnr0_lst
+    ret['epoch'] = epochs
+    return ret
+```
+
+### code/validate.py
+```
+import torch
+from render import render
+
+def validate(H, W, K, ray_chunk_sz, rays_val, target_rgb_val, device, **render_kwargs_train):
+    img2mse = lambda x, y: torch.mean((x - y) ** 2)
+    mse2psnr = lambda x: -10.0 * torch.log(x) / torch.log(torch.Tensor([10.0]))
+    render_outputs_val, extras_val = render(
+            H, W, K, ray_chunk_sz, rays_val, device, **render_kwargs_train
+        )
+    rgb_val, disp_val, acc_val = render_outputs_val
+
+    loss_val = img2mse(rgb_val, target_rgb_val)  # * mean squared error as tensor
+    psnr_val = mse2psnr(loss_val)  # * peak signal-to-noise ratio as tensor
+    psnr0_val = None
+    if "rgb0" in extras_val:
+            loss0_val = img2mse(extras_val["rgb0"],target_rgb_val )
+            loss_val = loss_val + loss0_val
+            psnr0_val = mse2psnr(loss0_val)
+    
+    return loss_val, psnr_val, psnr0_val
+```

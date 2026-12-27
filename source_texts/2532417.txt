@@ -1,0 +1,440 @@
+A WGPU-based GPU Monte Carlo path tracing library, - A GGX microfacet dielectric, exact Fresnel, and energy compensation by DanielPettersson · Pull Request #87 · DanielPettersson/solstrale-rust
+
+A GGX microfacet dielectric, exact Fresnel, and energy compensation by DanielPettersson · Pull Request #87 · DanielPettersson/solstrale-rust · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+DanielPettersson
+commented
+Sep 21, 2026
+Copy link
+Copy Markdown
+Owner
+Closes #82.
+Glass was the Ray Tracing in One Weekend dielectric: no roughness, so no
+PDF, so no next-event estimation. It now has a roughness dial, both interfaces
+are Walter 2007 microfacet lobes, the Fresnel term is exact, and the energy
+single-scatter drops is put back.
+Six commits. Two of them cancel out, deliberately — see the last section.
+b220407 — a GGX microfacet dielectric
+Dielectric::new gains roughness as a fourth parameter (breaking; four call
+sites, all in this repo). Above zero, both interfaces are microfacet lobes
+sampled with the VNDF routine #43 added, bsdf_eval gets its first dielectric
+arm, and bsdf_is_specular its dielectric case.
+The Dirac path is preserved exactly. Below GGX_ALPHA_MIN the old arm runs
+verbatim, from the same sampler slot, with the TIR short-circuit intact — so
+every golden passes unregenerated, across all six commits.
+Three things #82 did not anticipate, each measured:
+The Fresnel coin needed its own sampler slot. dim_x(scalars) carried
+the coin and the light pick, which were mutually exclusive only while glass
+sampled no light. A rough dielectric does.
+The arm costs a quarter of the tracer's occupancy — test_scene goes
+128 → 168 VGPRs and 8 → 6 subgroups/SIMD. Hence has_rough_dielectrics, and
+hence the flag sitting in the if conditions rather than their bodies: naga
+folds an override out of a condition and deletes the arm, but leaves
+!flag || … in a body as real code, and those two spellings of one line are
+8 subgroups against 6.
+create_rough_glass_scene runs its light at radiance 5, not the metal
+twin's 300. A pinpoint seen through glass is clamped 300 → 10, which makes
+the firefly clamp the dominant variance reducer and puts the converged image
+5% from an unclamped reference (17% for create_rough_metal_scene — why
+it was never in the BSDF-only table).
+Measured: 5.250 → 0.877 relative RMSE against a lobe with width but no pdf.
+NEE and BSDF-only converge 0.06% apart, which is what validates the
+transmission Jacobian.
+aca8c5f — exact Fresnel
+Schlick was wrong where a dielectric spends most of its bounces: from inside
+1.5 glass the exact term reaches 1 at the 41.8° critical angle where Schlick
+reads 0.041. From the outside the two agree to 0.006, so no golden moved.
+What it costs is sampling. Schlick made reflect-or-transmit nearly
+deterministic from inside, where the truth is a real coin across the whole band
+around the critical angle. Two measurements had to move — the configurations,
+not the numbers:
+The BSDF-only oracle gates on a whole-image mean at 0.5%, and the
+pinpoint-lit scene stopped delivering one (±1% by seed). Truncation,
+absorption and the clamp were each ruled out before concluding it was noise.
+create_soft_lit_rough_glass_scene serves that entry: 0.03–0.10% over four
+seeds.
+The convergence test went to 256 spp, where the arms are 0.61–0.82 with the
+pdf and 2.80–2.89 without, both steady.
+fd50c62 — multiple-scatter compensation
+A furnace reads 1.0000 / 0.9937 / 1.0022 / 0.9985 / 1.0005 across roughness at
+1.5, against 1.0000 / 0.9942 / 0.8502 / 0.5805 / 0.3702 before.
+A table where the conductor has a fit, and not as a preference: E depends
+on the index of refraction through the critical angle, which is a kink rather
+than a curve. Making the index a per-material table deletes it from the fit,
+and the two variables left take 16×16 bilinear to 0.005 — better than the
+conductor's 0.014–0.033. It is built by quadrature over the sampler's own unit
+square, averaging bsdf_sample's weight so it cannot disagree with the shader;
+the offset reuses Material's padding word, so the struct is still 96 bytes.
+One build per distinct index, none at all unless a dielectric is rough.
+Pinned honestly rather than papered over: at index 2.0/2.4 the furnace reads
+0.932/0.800, and that is the firefly clamp, not the table — 1/E reaches 3
+under heavy TIR, so a path through several such vertices arrives with
+throughput in the tens and is cut to 10. With the clamp lifted, 2.4 is within
+0.02 of 1 everywhere. The test pins 1.33 and 1.5 rather than pretending 2.4
+passes.
+8c35ebe + e3e6750 + ca5bcbc — path regularisation, built and removed
+#82's second commit is here in full, and then removed. The mechanism worked,
+through the route that is not the obvious one: the shadow ray that finds the
+light is cast from the glass's exit interface, because the entry one is
+blocked by the object's own far side. After compensation landed, total error on
+create_caustic_scene even had a real minimum — 1.141 at 0.25 against 1.214
+unregularised.
+That was the best case, against three things it could not answer:
+It did nothing on an ordinary scene: create_specular_scene and test_scene
+moved 2% of their noise and under 0.2% of their mean.
+It cost 20–40% of the render on every scene containing glass.
+Most of that was not the technique. At a floor below GGX_ALPHA_MIN the
+image is unchanged and test_scene still went 0.502 s → 0.608 s: 21 of the
+26 points were the microfacet arm being compiled in, only 5 the shadow rays.
+The number that settled it: 64 spp regularised at 0.25 scored 1.141; 90 spp
+unregularised, the same ~40% more time, scored 1.019 — better, on
+regularisation's own home ground, without the bias.
+The commits are kept rather than rebased away so the LIMITATIONS.md entry
+under "Deliberately declined" can point at the code. e3e6750 is a real bug
+fix that the removal then made moot: the override was forced true by
+regularisation > 0 alone, so it compiled the glass arm into scenes made
+entirely of metal.
+What is recorded rather than fixed
+In LIMITATIONS.md: the clamp/compensation interaction at a high index; NEE
+at a rough glass surface reaching only the exit interface; a path trapped by
+TIR keeping throughput near 1, so Russian roulette never fires on it and clear
+glass gives Beer–Lambert no handle; and the full regularisation trade curve.
+Testing
+All 171 tests pass. Every golden passes unregenerated across all six
+commits — the Dirac path is preserved bit-for-bit and exact Fresnel is
+invisible from outside the glass. New: a dielectric furnace test, a rough-glass
+NEE convergence test, the soft-lit scene in the BSDF-only oracle, rough glass
+in every_feature_scene and in the benchmarks, and unit tests for the energy
+table. Occupancy on scenes without rough glass is unchanged at 8 subgroups/SIMD.
+🤖 Generated with Claude Code
+DanielPettersson
+and others
+added 6 commits
+September 20, 2026 22:46
+A GGX microfacet dielectric
+…
+b220407
+```
+`Dielectric` gains a `roughness`, and above zero both interfaces become
+Walter 2007 microfacet lobes sampled with the VNDF routine #43 added.
+Glass therefore has a density for the first time, so a rough one takes a
+shadow ray like any other spread lobe.
+
+The Dirac path is preserved exactly. Below `GGX_ALPHA_MIN` the old RTIOW
+arm runs verbatim, from the same sampler slot, with the TIR
+short-circuit intact -- so every existing dielectric is roughness 0 and
+every golden passes unregenerated. That was the point of landing it this
+way: it is the cheap vehicle for the numeric tests the rest of the
+dielectric work needs.
+
+Two judgement calls, both recorded in LIMITATIONS.md. Schlick stays the
+single Fresnel for both lobes, although it lags badly just inside the
+critical angle, because exact Fresnel would move every smooth-glass
+golden and belongs in its own commit. And there is no eta^2 radiance
+factor on the transmission lobe, consistently in `bsdf_sample` and
+`bsdf_eval`: it cancels over a closed object, the smooth arm omits it,
+and what MIS requires is that the two estimators agree with each other.
+Single-scatter only, as the conductor was at first -- a white 1.5 ball in
+a furnace reads 1.0000 / 0.9983 / 0.9785 / 0.8502 / 0.3702 across
+roughness 0 to 1, and Turquin compensation is a later commit.
+
+Three things the issue did not anticipate, each measured:
+
+The reflect-or-refract coin needed a slot of its own. `dim_x(scalars)`
+carries the Fresnel coin *and* the light pick, which were mutually
+exclusive only while glass sampled no light. A rough dielectric does, so
+the coin moves to a pair above the per-bounce budget -- a pair index only
+seeds a hash, so a disjoint range leaves every existing stream where it
+was.
+
+The arm costs a quarter of the tracer's occupancy: `test_scene` goes
+128 -> 168 VGPRs and 8 -> 6 subgroups per SIMD with it compiled in, for
+glass that scene never roughens. Hence `has_rough_dielectrics`, and hence
+the flag sitting in the `if` conditions rather than in their bodies --
+naga folds an override out of a condition and deletes the arm, but leaves
+`!has_rough_dielectrics || ...` in a body as real code, and the two
+spellings of that one line are 8 subgroups against 6.
+
+`create_rough_glass_scene` runs its light at radiance 5 rather than the
+metal twin's 300. A bright pinpoint is seen straight through a glass ball
+at nearly its own radiance, so the firefly clamp cuts those samples from
+300 to 10 and becomes the dominant variance reducer in the frame: it
+hides what next-event estimation buys, and it puts the converged image 5%
+away from an unclamped reference, which is why that scene is in the
+BSDF-only table and `create_rough_metal_scene` (17% away) never was.
+
+Measurements. Against a build with the lobe's width intact but its pdf
+forced to zero -- what a rough dielectric bolted onto the old arm would
+have been -- 64 spp against its own 1024 spp reference over the rough
+spheres goes 5.250 to 0.877 of the mean, and the gap widens with
+roughness. The smooth sphere is outside that mask: it is a lens, and what
+a lens does to a pinpoint is a caustic no shadow ray can reach. NEE and
+BSDF-only sampling converge 0.06% apart on the same scene, which is what
+says the transmission Jacobian and the MIS algebra are right -- a pdf
+wrong by a constant factor shows up there and nowhere else in the suite.
+
+Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>
+```
+Path regularisation, so a caustic can take a shadow ray
+…
+8c35ebe
+```
+`RenderConfig::regularisation` floors the GGX alpha of every lobe a path
+meets after it has already scattered off one with width. Applied to the
+`Bsdf` rather than inside the lobes, so `bsdf_is_specular`, `bsdf_eval`
+and `bsdf_sample` agree about a vertex automatically.
+
+What it reaches is the caustic, and not in the obvious way. The path is
+camera -> floor -> glass(enter) -> glass(exit) -> light, and the floor
+comes first, so the glass is already widened when the path arrives. A
+shadow ray from the *entry* interface is still blocked by the far side of
+the ball -- `leaf_occluded` treats glass as opaque -- so regularising
+that vertex buys nothing on its own. The path refracts through, and it is
+at the exit interface, where the widened lobe faces an unobstructed
+half-space, that the shadow ray finds the light.
+
+`min_alpha` is 0 at depth 0, so glass the camera looks at directly stays
+perfectly sharp and so does everything seen through it.
+`test_regularisation_leaves_the_direct_view_sharp` is what holds that --
+at 0.8 the ball's own pixels move 1.8% while the caustic patch behind it
+moves 13.1% -- and it is the property that makes the feature safe to have
+at all. An override rather than a uniform, so a scene with it off folds
+the `max()` away; it also forces `has_rough_dielectrics`, since what it
+widens first is smooth glass.
+
+The issue proposed one measurement: error against an unregularised
+reference, which must fall. It does not fall, at any level, and that is
+the finding rather than a failure to tune. A widened lobe replaces the
+caustic's noise with the caustic's blur, and an RMSE against the truth
+counts both:
+
+  regularisation            0      0.15    0.3     0.5     0.8
+  noise, 64 spp           1.290   1.311   0.811   0.311   0.137
+  bias, caustic patch     -0.3%   -1.4%   -4.5%   -7.9%  -13.3%
+  bias, whole frame       -0.0%   -0.3%   -1.0%   -2.3%   -4.1%
+  error vs. the truth     1.290   1.259   1.304   1.847   2.341
+
+So the test measures the two apart. The noise column is two independent
+64 spp renders of the same arm, which share that arm's bias and cancel
+it; the bias rows are converged means against the unregularised
+reference. Either one alone would pass for a change that merely blurred
+the image, which is the trap the issue names.
+
+The mechanism works -- a quarter of the noise at 0.5 -- and the last row
+is why the default stays 0 and why choosing one is a separate decision:
+around 0.3 the trade is even, below it the noise does not move, above it
+the blur costs more than it removes. Part of that bias is not the blur
+either: a widened lobe invokes the single-scatter energy loss that smooth
+glass never pays, which is what the whole-frame row is.
+
+Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>
+```
+Exact Fresnel for the dielectric
+…
+aca8c5f
+```
+`fresnel_dielectric` is the unpolarised mean of the two polarisations,
+replacing Schlick's approximation on both the smooth and the microfacet
+arm. Schlick was wrong in the one place a dielectric spends most of its
+bounces: looking out from inside 1.5 glass the exact term reaches 1 at
+the 41.8 degree critical angle, where Schlick reads 0.041 and only
+approaches 1 at a grazing 90. From the *outside* the two agree to 0.006,
+which is why no golden moved -- the harness saw nothing and none needed
+regenerating.
+
+It also subsumes `dielectric_fresnel`, the wrapper the microfacet arm
+needed to force Schlick to 1 past the critical angle, and costs 23
+instructions out of 6266 with occupancy unchanged.
+
+What it costs is sampling, and that is the interesting half. Schlick
+made the reflect-or-transmit choice nearly deterministic from inside --
+transmit, almost always -- where the truth is a real coin across the
+whole band around the critical angle and total internal reflection above
+it. The renderer was being let off lightly by being wrong.
+
+So two measurements had to move, and neither by loosening a number:
+
+`test_bsdf_only_sampling_converges_to_the_same_image` gates on a whole
+image mean at half a per cent, and the pinpoint-lit rough glass scene no
+longer delivers a mean that steady -- its 2000 spp figure wanders between
+-0.4% and +1.4% from one seed to the next, so the gate was measuring its
+own tail. `create_soft_lit_rough_glass_scene` is back for that entry: the
+same five spheres under a wide dim light, where the same figure is 0.03%
+to 0.10% over four seeds and every path still crosses two microfacet
+interfaces carrying the Jacobian the test is there to check. Depth and
+absorption were both ruled out first -- the gap survives max_depth 64 and
+survives a 0.5-per-unit absorption, and swings with the seed, which is
+what says it is noise rather than truncation or the firefly clamp.
+
+`test_rough_glass_converges_with_nee` goes to 256 spp against a 4096 spp
+reference, because at 64 spp it now ranges 1.04 to 1.72 across seeds. At
+256 the two arms are 0.61-0.82 with the pdf and 2.80-2.89 without it,
+both steady, so the bound means something again.
+
+Recorded in LIMITATIONS.md, including what would pay the sampling cost
+back: a path trapped by total internal reflection keeps throughput near 1
+for its whole length, so Russian roulette never fires on it. Clear glass
+makes Beer-Lambert an exact no-op, so #51 gave RR no handle on precisely
+the paths that now matter most.
+
+Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>
+```
+Multiple-scatter compensation for the dielectric
+…
+fd50c62
+```
+Single-scatter GGX drops every ray a microfacet sends onto another
+microfacet, and a dielectric pays that twice over because both of its
+lobes do it. Uncompensated, a white 1.5 ball in a furnace read 1.0000 /
+0.9942 / 0.8502 / 0.5805 / 0.3702 across roughness 0 to 1 -- a fully
+rough ball kept a third of what it was given, and looked it.
+`dielectric_multiscatter` divides `f` by the energy the lobe does return
+and the same sweep is now 1.0000 / 0.9937 / 1.0022 / 0.9985 / 1.0005.
+
+A table where the conductor has a polynomial, and not as a matter of
+taste. `E` depends on the index of refraction through the critical
+angle, which is a kink rather than a curve: below it a microfacet
+transmits, above it the surface is a mirror, and no polynomial follows
+that. Making the index a per-material table removes it from the fit
+entirely, and the two variables left are smooth enough for 16x16
+bilinear to carry to 0.005 -- better than the 0.014 to 0.033 the
+conductor's own fit gives, which is the reverse of what a table usually
+costs.
+
+`renderer/dielectric_energy.rs` builds it by 32x32 stratified quadrature
+over the visible-normal sampler's own unit square, averaging
+`bsdf_sample`'s weight rather than integrating the BSDF: every rejection
+the sampler makes contributes its zero, which is the point, and the
+table can only disagree with the shader if the shader changes. It goes
+to the GPU as a storage buffer, indexed by an offset that reuses
+`Material`'s padding word, so the struct is the same 96 bytes and the
+byte-image interning is untouched. One build per distinct index --
+roughness is an axis, not a parameter, so five spheres across the
+roughness range at 1.5 build one table -- and none at all unless a
+material is rough or regularisation is on, which is the same condition
+that already compiles out the arm that reads it. Occupancy on a scene
+without rough glass is unchanged at 8 subgroups per SIMD.
+
+There is no `f0` weighting, unlike the conductor's: light that bounces
+twice between microfacets is tinted twice on a metal, and a dielectric
+interface tints nothing.
+
+One interaction worth knowing about, recorded in LIMITATIONS.md. The
+furnace reads 0.9320 at index 2.0 and 0.8004 at 2.4, and that is the
+firefly clamp rather than the table -- with the clamp lifted the 2.4 row
+is within 0.02 of 1 everywhere. `1 / E` reaches 3 at a high index with
+heavy total internal reflection, so a path taking several such vertices
+arrives with a throughput in the tens and meets the clamp at 10. The
+compensation is unbiased in expectation and the clamp is not. Glass and
+water are unaffected, so it is recorded rather than fixed, and the
+furnace test pins 1.33 and 1.5 rather than pretending 2.4 passes.
+
+Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>
+```
+Do not hand the dielectric arm to a scene with no dielectric
+…
+e3e6750
+```
+`has_rough_dielectrics` was forced true by `regularisation > 0` alone, so
+turning regularisation on compiled the microfacet dielectric arm into a
+scene made entirely of metal, where nothing can ever reach it. Gated on
+`has_dielectrics` as well.
+
+Found while measuring what regularisation would cost as a default, which
+is recorded in LIMITATIONS.md along with the answer: it should stay off.
+It does nothing measurable on a scene without a caustic -- 2% of the
+noise and 0.2% of the mean on `create_specular_scene` and `test_scene` --
+and it costs 20% to 40% of the render on any scene containing glass.
+
+Most of that cost is not the technique. At `regularisation = 0.01` the
+floor sits below `GGX_ALPHA_MIN`, so every lobe stays exactly as Dirac as
+it was and the image does not change, and `test_scene` still goes from
+0.502 s to 0.608 s: 21 of the 26 points are this arm being compiled in,
+and only 5 are the shadow rays the widened lobes cast. The same wall
+clock spent on samples beats it even on the caustic scene -- 64 spp
+regularised at 0.25 scores 1.141 against the unregularised 1.214, and 90
+spp unregularised scores 1.019 for the same time.
+
+The trade curve itself improved since it was first measured: multiple-
+scatter compensation removed most of what looked like regularisation's
+bias, and the total error now has a real minimum at 0.25 rather than
+never beating the unregularised arm at all. 0.25 is the value to reach
+for on a caustic-heavy scene; it is not a default.
+
+Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>
+```
+Remove path regularisation
+…
+ca5bcbc
+```
+Built, measured, and not worth its cost. `RenderConfig::regularisation`,
+the `regularisation_alpha` override, the `min_alpha` the transport loop
+carried, `create_caustic_scene`, `floor_disc_mask` and the two tests all
+go; the measurements move to LIMITATIONS.md under "Deliberately
+declined", so the next person to want caustics finds the numbers rather
+than the idea.
+
+The mechanism worked, and through the route that is not the obvious one:
+the shadow ray that reaches the light is cast from the glass's exit
+interface, because the entry one is blocked by the object's own far
+side. After multiple-scatter compensation landed, total error on
+`create_caustic_scene` even had a real minimum -- 1.141 at 0.25 against
+1.214 unregularised, 6% better on the scene built to show it off.
+
+That was the best case, against three things it could not answer. It did
+nothing on an ordinary scene: `create_specular_scene` and `test_scene`
+moved 2% of their noise and under 0.2% of their mean. It cost 20% to 40%
+of the render on every scene containing glass. And most of that cost was
+not the technique -- at a floor below `GGX_ALPHA_MIN` the image is
+unchanged and `test_scene` still went 0.502 s to 0.608 s, so 21 of the
+26 points were the microfacet dielectric arm being compiled in and only
+5 were the shadow rays.
+
+The number that settled it: the same wall clock spent on samples beat it
+on its own home ground. 64 spp regularised at 0.25 scored 1.141; 90 spp
+unregularised, costing the same ~40% more, scored 1.019 -- and without
+the bias.
+
+`has_rough_dielectrics` goes back to being a fact about the scene alone,
+which is what it was before, so the previous commit's `&& has_dielectrics`
+guard is no longer needed either.
+
+Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>
+```
+Hide details
+View details
+DanielPettersson
+merged commit 25c5ff3
+into
+main
+Sep 21, 2026
+3 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+DanielPettersson
+deleted the
+rough-dielectric-and-path-regularisation
+branch
+September 21, 2026 08:14
+DanielPettersson
+mentioned this pull request
+Sep 21, 2026
+Bump version to 0.5.0
+#88
+Merged
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

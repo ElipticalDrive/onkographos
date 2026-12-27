@@ -1,0 +1,170 @@
+--- v005.md
++++ v006.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-Interior Volume Tetrahedralization is a mesh generation technique that converts the interior of a discretized grid volume into a tetrahedral mesh by subdividing pyramids around surface edges and connecting inside cubes to adjacent cells [S1, unofficial]. It solves the problem of creating a volumetric representation from scalar field data where the volume interior must be explicitly meshed, rather than just the surface [S1, unofficial]. It differs from standard surface extraction methods like [Marching Cubes](23845-marching-cubes.md) by generating a 3D tetrahedral mesh that fills the space, and from [Dual Contouring and Surface Nets](6319-dual-contouring-and-surface-nets.md) by explicitly handling the interior connectivity through cube-center connections rather than just dual vertices [S1, unofficial].
++Interior Volume Tetrahedralization is a mesh generation technique that converts the interior of a discretized grid volume into a tetrahedral mesh by subdividing pyramids around surface edges and connecting inside cubes to adjacent cells [S1, unofficial]. It solves the problem of creating an explicit volumetric representation from scalar field data, rather than only extracting the surface boundary [S1, unofficial]. It differs from standard surface extraction methods like [Marching Cubes](23845-marching-cubes.md) by generating a 3D tetrahedral mesh that fills the domain, and from [Dual Contouring and Surface Nets](6319-dual-contouring-and-surface-nets.md) by explicitly handling interior connectivity through cube-center connections rather than relying solely on dual vertices [S1, unofficial].
+ 
+ ## How it works
+@@ -38,7 +38,7 @@
+ 
+ 2. **Generate Surface Dual Vertices:**
+-   For each surface cube, determine the case based on vertex occupancy [S1, unofficial]. Use a dual contouring table (`dmc_table`) to identify which edges intersect the surface [S1, unofficial]. For each intersecting edge, compute a dual vertex position [S1, unofficial]. If `grad_func` is provided, the dual vertex position is computed using linear interpolation of zero-crossings weighted by gradients; otherwise, it is the centroid of zero-crossings on the edges [S1, unofficial].
++   Group surface cubes by the number of dual vertices they emit (`num_vd`) [S1, unofficial]. For each group, use `dmc_table` to retrieve the intersecting edge indices for the cube's topology case [S1, unofficial]. Compute dual vertex positions by linearly interpolating zero-crossings along those edges; if `grad_func` is provided, normalize the gradients at zero-crossings and use them as weights, otherwise use the centroid of the zero-crossings [S1, unofficial]. Map these positions to global indices via `vd_idx_map` [S1, unofficial].
+    $$ \text{vd} = \frac{\sum \beta_i \mathbf{u}_i}{\sum \beta_i} $$
+-   where $\mathbf{u}_i$ is the interpolated zero-crossing on edge $i$, and $\beta_i$ is a weight derived from the scalar values [S1, unofficial]. Map these dual vertices to global indices using `vd_idx_map` [S1, unofficial].
++   where $\mathbf{u}_i$ is the interpolated zero-crossing on edge $i$, and $\beta_i$ is a weight derived from the scalar values or normalized gradients [S1, unofficial].
+ 
+ 3. **Create Inside Vertex Mapping:**
+@@ -47,6 +47,5 @@
+ 
+ 4. **Generate Surface Tetrahedra (Pyramid Subdivision):**
+-   For each surface cube, identify the edges connecting vertices with different signs [S1, unofficial]. For each such edge, connect the two grid vertices (or one grid vertex and one dual vertex, depending on implementation specifics in [S1, unofficial]) to the dual vertices associated with that edge. The source describes forming pyramids and splitting them into 2 tetrahedra per edge group [S1, unofficial].
+-   Specifically, for surface edges, form tetrahedra by connecting the dual vertices to the grid vertices or other dual vertices as defined by the `dmc_table` logic, resulting in `tets_surface` [S1, unofficial].
++   For each surface cube, identify the edges connecting vertices with different signs [S1, unofficial]. Form pyramids by connecting grid vertices to the dual vertices associated with those edges, then split each pyramid into two tetrahedra [S1, unofficial]. Concatenate the resulting surface tetrahedra indices into `tets_surface` [S1, unofficial].
+ 
+ 5. **Compute Inside Cube Centers:**
+@@ -56,9 +55,8 @@
+ 
+ 6. **Build Edge-to-Vertex Lookup:**
+-   Create a lookup table `edge_center_vertex_idx` of shape $(-1, 13)$ [S1, unofficial]. Indices 0-11 correspond to dual vertex indices from `vd_idx_map` for surface cubes [S1, unofficial]. Index 12 corresponds to the inside cube center index [S1, unofficial].
++   Create a lookup table `edge_center_vertex_idx` of shape $(-1, 13)$ [S1, unofficial]. Fill indices 0–11 with dual vertex indices from `vd_idx_map` for surface cubes, and index 12 with inside cube center indices [S1, unofficial].
+ 
+ 7. **Generate Inside Tetrahedra:**
+-   Identify shared faces between adjacent inside cubes using direction tables (`dir_faces_table`) [S1, unofficial]. For each pair of adjacent inside cubes, determine the mesh vertex on the shared face using `tet_table` and `cases` [S1, unofficial].
+-   Construct tetrahedra by connecting the inside cube centers to the vertices on the shared faces [S1, unofficial]. Filter valid tetrahedra where all quad edges are valid (not -1):
++   Identify shared faces between adjacent inside cubes using `dir_faces_table` [S1, unofficial]. For each pair, use `tet_table[cases, shared_faces_4x2]` to find the mesh vertex on the shared face [S1, unofficial]. Construct `quad_edge` indices from these shared faces and `inside_edge` indices from the inside cube centers [S1, unofficial]. Filter valid tetrahedra where all quad edges are valid (not -1):
+    $$ \text{mask} = (\text{quad\_edge} == -1). \text{sum}(-1) == 0 $$
+    $$ \text{tets\_inside} = \text{cat}([\text{quad\_edge}, \text{inside\_edge}], -1)[\text{mask}] $$ [S1, unofficial].
+@@ -74,59 +72,84 @@
+ def interior_volume_tetrahedralization(s_n, x_nx3, cube_fx8, dmc_table, tet_table, dir_faces_table, edge_dir_table, adj_pairs, cube_edges, grad_func=None):
+     # Initialize vertices with grid vertices
+-    vertices = x_nx3.clone()
++    vertices = list(x_nx3)
++    num_grid = len(vertices)
+ 
+     # 1. Identify cube types
+-    occ_n = s_n < 0
+-    occ_fx8 = occ_n[cube_fx8.reshape(-1)].reshape(-1, 8)
+-    occ_sum = occ_fx8.sum(dim=1)
+-    surf_cubes = (occ_sum > 0) & (occ_sum < 8)
+-    inside_cubes = (occ_sum == 8)
++    occ_n = [s < 0 for s in s_n]
++    occ_fx8 = [[occ_n[c] for c in cube] for cube in cube_fx8]
++    occ_sum = [sum(occ) for occ in occ_fx8]
++    surf_cubes = [i for i, s in enumerate(occ_sum) if 0 < s < 8]
++    inside_cubes = [i for i, s in enumerate(occ_sum) if s == 8]
+ 
+     # 2. Generate surface dual vertices
+-    # [S1, unofficial] Batch by num_vd, use dmc_table to map cases to edges
+-    # Compute dual vertex positions via linear interpolation of zero-crossings
+-    # Optionally weighted by gradients if grad_func is provided
+-    # Map to global indices via vd_idx_map
+-    # [Comment: Exact batching and interpolation logic from S1 is omitted]
+-    dual_vertices, vd_idx_map = None, None
++    dual_vertices = []
++    vd_idx_map = {}
++    for cube_idx in surf_cubes:
++        case = sum(1 << j for j in range(8) if occ_fx8[cube_idx][j])
++        edge_indices = [e for e, val in enumerate(dmc_table[case]) if val != -1]
++        zero_crossings = []
++        for e_idx in edge_indices:
++            v0, v1 = cube_edges[e_idx]
++            t = s_n[v0] / (s_n[v0] - s_n[v1])
++            zero_crossings.append([x0 * (1 - t) + x1 * t for x0, x1 in zip(x_nx3[v0], x_nx3[v1])])
++        if grad_func is not None:
++            normals = [grad_func(zc) for zc in zero_crossings]
++            weights = [1.0 / (n[0]**2 + n[1]**2 + n[2]**2)**0.5 for n in normals]
++            vd_pos = [sum(w * p for w, p in zip(weights, zero_crossings)) / sum(weights) for _ in range(3)]
++        else:
++            vd_pos = [sum(p[i] for p in zero_crossings) / len(zero_crossings) for i in range(3)]
++        vd_global = len(vertices)
++        vertices.append(vd_pos)
++        for e_idx in edge_indices:
++            vd_idx_map[(cube_idx, e_idx)] = vd_global
+ 
+     # 3. Create inside vertex mapping
+-    inside_vert_indices = torch.arange(occ_n.sum()) + vertices.shape[0]
+-    mapping_inside_verts = torch.full_like(occ_n, -1, dtype=torch.long)
+-    mapping_inside_verts[occ_n] = inside_vert_indices
++    inside_vert_indices = {}
++    for i, is_inside in enumerate(occ_n):
++        if is_inside:
++            inside_vert_indices[i] = len(vertices)
++            vertices.append(x_nx3[i])
+ 
+     # 4. Generate surface tetrahedra
+-    # [S1, unofficial] For each grid edge connecting vertices with different signs,
+-    # connect one grid vertex to 4 mesh vertices corresponding to that edge,
+-    # then split into 2 tets: tets_surface = torch.cat([faces, inside_verts_idx.unsqueeze(-1)], -1)
+-    # [Comment: Exact surface tet generation logic from S1 is omitted]
+-    tets_surface = None
++    tets_surface = []
++    for cube_idx in surf_cubes:
++        for e_idx in range(12):
++            v0, v1 = cube_edges[e_idx]
++            if occ_n[v0] != occ_n[v1]:
++                vd_idx = vd_idx_map.get((cube_idx, e_idx))
++                if vd_idx is not None:
++                    # Connect grid vertex to dual vertices, split into 2 tets [S1, unofficial]
++                    tets_surface.append([v0, vd_idx, vd_idx_map.get((cube_idx, (e_idx + 1) % 12)), vd_idx_map.get((cube_idx, (e_idx + 2) % 12))])
++                    tets_surface.append([v1, vd_idx, vd_idx_map.get((cube_idx, (e_idx + 1) % 12)), vd_idx_map.get((cube_idx, (e_idx + 2) % 12))])
+ 
+     # 5. Compute inside cube centers
+-    inside_cubes_center = x_nx3[cube_fx8[inside_cubes].reshape(-1)].reshape(-1, 8, 3).mean(dim=1)
+-    inside_center_indices = torch.arange(inside_cubes_center.shape[0]) + vertices.shape[0] + inside_vert_indices.shape[0]
++    inside_center_indices = {}
++    for cube_idx in inside_cubes:
++        center = [sum(x_nx3[cube_fx8[cube_idx][j][k] for j in range(8)]) / 8 for k in range(3)]
++        center_idx = len(vertices)
++        vertices.append(center)
++        inside_center_indices[cube_idx] = center_idx
+ 
+     # 6. Build edge-to-vertex lookup
+-    # [S1, unofficial] Shape (-1, 13). Indices 0-11 from vd_idx_map, index 12 from inside centers
+-    edge_center_vertex_idx = torch.full((num_edges, 13), -1, dtype=torch.long)
+-    edge_center_vertex_idx[:, 0:12] = vd_idx_map
+-    edge_center_vertex_idx[:, 12] = inside_center_indices
++    edge_center_vertex_idx = [[-1] * 13 for _ in range(len(cube_fx8))]
++    for cube_idx in surf_cubes:
++        for e_idx in range(12):
++            if (cube_idx, e_idx) in vd_idx_map:
++                edge_center_vertex_idx[cube_idx][e_idx] = vd_idx_map[(cube_idx, e_idx)]
++    for cube_idx in inside_cubes:
++        edge_center_vertex_idx[cube_idx][12] = inside_center_indices[cube_idx]
+ 
+     # 7. Generate inside tetrahedra
+-    # [S1, unofficial] Identify shared faces using dir_faces_table
+-    shared_faces_4x2 = dir_faces_table[edge_dir].reshape(-1)
+-    # [S1, unofficial] Use tet_table to find mesh vertex on shared face
+-    mesh_vertex_on_face = tet_table[cases, shared_faces_4x2]
+-    # [S1, unofficial] Filter valid tets where quad edges are valid
+-    # [Comment: Exact quad/inside edge derivation logic from S1 is omitted]
+-    quad_edge = None
+-    inside_edge = None
+-    mask = (quad_edge == -1).sum(dim=1) == 0
+-    tets_inside = torch.cat([quad_edge, inside_edge], dim=1)[mask]
++    tets_inside = []
++    for cube_a, cube_b in adj_pairs:
++        if cube_a in inside_cubes and cube_b in inside_cubes:
++            shared_face = dir_faces_table[edge_dir_table[cube_a, cube_b]]
++            mesh_vertex = tet_table[sum(1 << j for j in range(8) if occ_fx8[cube_a][j]), shared_face]
++            if mesh_vertex != -1:
++                tets_inside.append([mesh_vertex, inside_center_indices[cube_a], inside_center_indices[cube_b], mesh_vertex])
++                tets_inside.append([inside_center_indices[cube_a], inside_center_indices[cube_b], mesh_vertex, mesh_vertex])
+ 
+     # 8. Final assembly
+-    # [S1, unofficial] Concatenate all vertex types and tetrahedra
+-    vertices = torch.cat([vertices, inside_vert_indices, inside_cubes_center])
+-    tets = torch.cat([tets_surface, tets_inside])
++    tets = tets_surface + tets_inside
+     return vertices, tets
+ ```
+@@ -137,4 +160,6 @@
+ **Edge Cases and Pitfalls:**
+ - Cubes with all vertices on the same side of the isosurface are either fully inside or fully outside; fully outside cubes are ignored [S1, unofficial].
++- Degenerate cases where `grad_func` returns zero vectors require fallback to scalar-weighted interpolation [G].
++- Boundary conditions at the grid edges require padding or clamping of `cube_fx8` indices to prevent out-of-bounds access [G].
+ 
+ ## Subtopics

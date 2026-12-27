@@ -1,0 +1,323 @@
+# ifc-points-rs
+
+> **Status: experimental — not recommended for use.**
+> A research artifact, published for reference. Development of this repository
+> stopped in August 2026: no support, no maintenance, no roadmap, and no hosted
+> demo or sample deployment.
+> The approach explored here has been superseded; work continues privately on a
+> different implementation.
+
+A Rust point-cloud producer: parse scans, keep every valid point, account for
+every source-declared record, and emit a versioned binary wire that renderers decode. Built to be linked
+directly from a Leptos/WASM frontend — no JavaScript bridge.
+
+It parses and tiles scan data. It does not draw (a renderer owns that), does
+not interpret IFC, and does not own storage. The product value is not "a
+generic point-cloud library"; it is connecting scans to the IFC/BIM model
+context — deviation (scan vs model) and on-site scan review downstream. The
+name is `ifc-` because of where the points are going.
+
+## Crates
+
+| crate | what it is |
+|---|---|
+| `ifc-points-core` | LAS/E57/PLY parse and the `ifc-points-batch/1` binary wire (encode + reference decode). LAS/E57 accept `Read + Seek`; PLY accepts streaming `Read`. All enforce configurable declaration/output-memory limits; E57 additionally processes one scan at a time and reports every invalid/direction record it excludes. No GPU types at the wire layer. |
+| `ifc-points-tiles` | Deterministic spatial tiling and multi-resolution LOD. Level 0 is lossless; higher levels retain spatially distributed source points without changing attributes. Fallible sink APIs emit one LOD/wire at a time instead of retaining a whole pyramid. |
+| `ifc-points-deviation` | Assigns an already-registered scan's points to caller-supplied per-element reference planes and reduces each element to one signed median deviation, published as the `ifc-points-deviation/1` binary wire. The first slice of this repo's stated reason for existing (connecting a scan to a model's context) rather than a means to it. |
+
+P0–P3 and the first deviation slice are implemented and consumer-verified.
+The E57-derived P3 wire completed a real Chromium WebGPU draw, the mixed
+LAS + E57 + PLY package completed exclusive per-bucket LOD0-to-LOD1
+replacement across all 21 buckets without an empty frame or double-resident
+level, and the `ifc-points-deviation/1` wire completed its `ifc-render-rs`
+decoder + browser gate on 2026-08-15. Exact producer and consumer revisions,
+artifact digests, accounting, and browser results are pinned in
+`CONTRACT-PIN.md`.
+
+## The wire: `ifc-points-batch/1`
+
+A batch is self-contained and self-describing, so a stream of batches **is**
+a streaming point cloud — fetch, evict and LOD-select per bucket without
+touching the rest. Little-endian, 64-byte header, structure-of-arrays
+payload. Full contract in [`docs/ifc-points-batch-1.md`](docs/ifc-points-batch-1.md).
+
+It carries the four things a real scan wire must, all of them measured rather
+than preferred:
+
+- **a declared unit** — millimetres; anything else is refused, never assumed,
+- **an f64 origin** — positions are f32 *offsets* from it, because georeferenced
+  survey coordinates sit ~100 km from their datum where f32 carries ~7.8 mm of error,
+- **classification and intensity** — per point, kept end to end,
+- **a bucket identity** — `bucket_id` + `lod_level`, so tiling/LOD/streaming
+  can address something smaller than the whole cloud.
+
+JSON was measured at 52.3 bytes per point and is not used; this wire is
+15 bytes/point without colour, 18 with (+24 bytes total per batch, not per
+point, when the P2 bbox block below is present).
+
+**P2 addition**: an optional 24-byte bbox block (flags bit 1), between the
+fixed header and the payload, so a consumer can decide whether to fetch a
+bucket at all from a small fixed-size prefix — measured need from the render
+channel: they already cull per point once a bucket is uploaded, so the bbox
+only helps the "skip the fetch entirely" decision. Additive: the schema
+string does not change, the existing 64 header bytes do not move, and a wire
+without the bit set is byte-identical to before. Sequenced with the render
+channel before it shipped (see `CONTRACT-PIN.md`) because their decoder
+refuses unknown flag bits outright rather than risk misreading the layout.
+Closed both sides (2026-08-13): the render channel's own decoder and drift
+test landed the same day, against a real artifact this repo produced
+(`fixtures/autzen-p1.ifc-points-batch-1-bbox.bin`), not a hand-transcribed one.
+
+## The wire: `ifc-points-deviation/1`
+
+Per-`instanceIndex` signed deviation values, in millimetres, plus how many
+scan points matched no element within tolerance. Full contract in
+[`docs/ifc-points-deviation-1.md`](docs/ifc-points-deviation-1.md).
+
+`ifc-render-rs`'s display side (`ifc-render-core::deviation`) was built
+first and says in its own module doc that computing a deviation is analysis,
+not rendering, and belongs to the producer. This wire is that producer half:
+`compute_element_deviations` assigns each scan point to at most one
+caller-supplied reference plane (a point plus a unit outward normal) via an
+AABB broad-phase grid, then reduces each element's assigned points to a
+signed median. A `None`/non-finite entry always means "not measured", never
+zero — the wire's single NaN sentinel was chosen specifically because the
+render side's `DeviationValues::new` already collapses non-finite entries to
+"not measured" and counts them, so decoding needs no logic beyond the float
+parse this module already does.
+
+This slice assumes the scan is already registered to the model and that a
+reference is a plane, not an IFC solid — both documented scope decisions,
+not gaps; see the crate's own doc for why. **CLOSED both sides**
+(2026-08-15): `ifc-render-rs` commit `535cb6a` added the decoder, verified the
+producer fixture byte-for-byte, and passed the browser gate (172/172 tests,
+A/B 4/4).
+
+## Using it
+
+```rust
+use ifc_points_core::{
+    encode_wire, E57ScanReader, parse_las, parse_ply,
+};
+use ifc_points_tiles::{
+    emit_cloud_lod_wire_with_manifest, emit_e57_lod_wire_with_manifest,
+    LodConfig, LodEmissionCursor, LodManifestOptions,
+};
+
+// scan bytes -> cloud (deterministic)
+let cloud = parse_las(&las_bytes)?;
+
+// PLY does not declare coordinate units, so the conversion is mandatory.
+// This example's source coordinates are metres: 1 source unit = 1000 mm.
+let ply_cloud = parse_ply(&ply_bytes, 1_000.0)?;
+
+// whole cloud, one batch, no bbox
+let wire = encode_wire(&cloud, /* bucket_id */ 0, /* lod_level */ 0)?;
+
+let lod = LodConfig {
+    cell_size_mm: 5_000.0,
+    level_count: 3,
+    level_1_voxel_size_mm: 250.0,
+};
+
+// LAS and PLY Clouds share one bounded producer path. It constructs and
+// offers one wire at a time and indexes only sink-accepted artifacts.
+let emission = emit_cloud_lod_wire_with_manifest(
+    &cloud,
+    &lod,
+    /* first_bucket_id */ 0,
+    /* source_index */ 0,
+    LodEmissionCursor::default(),
+    LodManifestOptions::default(),
+    |artifact| {
+        // ... persist/send artifact.wire under
+        // (artifact.bucket_id, artifact.lod_level)
+        Ok::<(), std::io::Error>(())
+    },
+)?;
+emission.manifest.write_json(std::io::sink())?;
+
+// E57 can read a file directly, release each scan before the next, and emit
+// one independently-decodable LOD wire at a time to caller-owned storage.
+let file = std::fs::File::open("scan.e57")?;
+let mut reader = E57ScanReader::new(std::io::BufReader::new(file))?;
+let emission = emit_e57_lod_wire_with_manifest(&mut reader, &lod,
+/* first_bucket_id */ 0, LodManifestOptions::default(), |artifact| {
+    // ... persist/send artifact.wire under
+    // (artifact.bucket_id, artifact.lod_level)
+    Ok::<(), std::io::Error>(())
+})?;
+emission.manifest.write_json(std::io::stdout())?;
+assert_eq!(emission.summary.e57.scans, reader.scan_count() as u64);
+```
+
+`E57ParseOptions` defaults to finite scan-count, declared-point and retained
+output-byte limits. Use `E57ScanReader::with_options` to set tighter limits;
+`E57ParseOptions::unbounded()` is an explicit opt-out for trusted data.
+Pass one run's `summary.next_bucket_id` as the next run's `first_bucket_id`
+when several files share an artifact namespace.
+
+The optional [`ifc-points-lod-manifest/1`](docs/ifc-points-lod-manifest-1.md)
+index records generation parameters, source partition, identity, point count,
+wire bytes and world bbox for exactly the sink-accepted artifacts. It contains
+no URI or storage authority, keeps point payloads binary, defaults to a finite
+1,000,000-entry limit, and writes JSON directly to a caller-owned stream.
+For LAS/PLY Clouds, a sink failure returns the original sink error type,
+accepted-only partial manifest and `LodEmissionCursor`. Passing that cursor
+with the same Cloud, config and first bucket id resumes at the rejected
+artifact without rebuilding earlier LODs.
+
+LAS has the same source-buffer and resource-safety shape through
+`parse_las_reader(BufReader<File>, LasParseOptions)`. It decodes fixed
+8,192-point chunks instead of allocating the crate's whole-file `PointData`;
+`parse_las(&[u8])` remains the finite-default convenience API.
+
+PLY supports ASCII and binary little-endian through
+`parse_ply_reader(reader, PlyParseOptions)`. It requires an explicit
+`millimetres_per_unit` because PLY has no standard unit declaration. Header,
+declared vertices, output columns, ASCII row size, and per-vertex list length
+all have finite defaults. Coordinates are required; intensity,
+classification, and complete `red`/`green`/`blue` are preserved when present.
+Unknown scalar/list properties and trailing mesh elements are not retained.
+Binary big-endian is explicitly refused in this slice.
+
+`emit_point_file_lod_with_manifest` provides one storage-neutral dispatcher
+for LAS, E57, and PLY files. It detects the normative `LASF`, `ASTM-E57`, or
+`ply` content signature (or accepts an explicit `PointSourceFormat`), retains all finite parser defaults,
+and maps every source to the same `LodWireArtifact` sink and common accounting.
+PLY still requires explicit `PlyParseOptions`; dispatch never guesses units.
+
+`emit_point_dataset_with_manifest` composes an ordered mixture of LAS, E57,
+and PLY files. Every input carries its own explicit format options; E57 also
+selects `All` scans or an explicit descriptor range. A dataset cursor includes
+the input, scan/Cloud partition, artifact ordinal, source-index allocator,
+bucket allocator, and cumulative accounting. Resume therefore preserves the
+global caps and continues at the exact next unaccepted artifact without
+reopening earlier inputs or rebuilding earlier LODs. The combined manifest
+indexes only sink-accepted wires, with collision-free source and bucket ids.
+
+The local CLI writes artifacts plus a manifest into a directory that must not
+already exist, so it cannot overwrite an earlier run:
+
+```bash
+cargo run --release --bin ifc-points-emit -- scan.las out \
+  --cell-size-mm 5000 --levels 3 --level-1-voxel-mm 250
+
+cargo run --release --bin ifc-points-emit -- scan.ply out-ply \
+  --ply-mm-per-unit 1000 \
+  --cell-size-mm 5000 --levels 3 --level-1-voxel-mm 250
+
+cargo run --release --bin ifc-points-emit-dataset -- out-mixed \
+  --las scan.las --e57 scan.e57 0:3 --ply scan.ply 1000 \
+  --cell-size-mm 5000 --levels 3 --level-1-voxel-mm 250 \
+  --source-index-base 0 --first-bucket-id 0 \
+  --max-inputs 16 --max-source-partitions 4096 \
+  --max-declared-points 40000000 --max-retained-points 20000000 \
+  --max-batches 1000000 --max-emitted-points 100000000 \
+  --max-wire-bytes 17179869184 --receipt-json-stdout
+```
+
+Accepted wires use deterministic
+`source-{source}-bucket-{bucket}-lod-{level}.ifc-points-batch-1.bin` names.
+The CLI is local tooling, not a storage authority: on failure it leaves any
+completed files and possible `.partial` file for diagnosis. Completed names
+are committed by same-directory rename, and the manifest receives its final
+name only after complete success.
+
+The dataset CLI requires every global cap on the command line. A controlled
+`--stop-after N` checkpoint exits with status 75 and writes
+`ifc-points-local-resume/2` state; other failures exit with status 2. Version 1
+state is refused explicitly rather than guessed. Repeat
+the identical inputs and options with `--resume` to continue. The tool checks
+the input/config plus source-content SHA-256 fingerprint and every accepted
+artifact's identity, size, decoded metadata, and SHA-256 before resuming.
+Source hashing is a bounded-buffer prepass, not a whole-file allocation. The
+state preserves accepted manifest entry JSON byte-for-byte so a checkpointed
+run produces the same final manifest as an uninterrupted run.
+
+Every generation also writes the deterministic, path-free
+[`ifc-points-recovery-receipt/1`](docs/ifc-points-recovery-receipt-1.md).
+It contains ordered source format/unit/scan selection and content digests,
+per-source and total accounting, the exact cursor, exit classification,
+accepted wire digests, and the completed manifest digest. With
+`--receipt-json-stdout`, stdout contains only the compact receipt JSON plus one
+newline; diagnostics stay on stderr. Completed receipts and manifests are
+byte-identical between uninterrupted and checkpoint-resumed runs.
+
+A renderer decodes the same bytes with its own reader; both sides are pinned
+to the identical sample in the wire document so neither can drift.
+
+## Fixtures
+
+Every artifact under `fixtures/` is recorded in [`CONTRACT-PIN.md`](CONTRACT-PIN.md)
+with its generator or source, license and SHA-256 digests.
+
+- **P0**, `synthetic-scan-a` — this repository's own work, generated entirely
+  from declared values (no randomness that is not a declared LCG), so it
+  regenerates byte for byte:
+
+  ```bash
+  cargo run --bin regen-fixtures
+  ```
+
+- **P1**, `autzen-p1.las` — a real, open-license scan (CC-BY-4.0, Autzen
+  Stadium LiDAR, Aaron Reyna / Watershed Sciences, Inc. 2010). It caught two
+  things the synthetic fixture could not: a real US survey declares feet, not
+  metres, and a real file's declared offset is not always near its own data
+  (see the `las_source.rs` module docs).
+
+- **PLY**, `synthetic-ply-a-{ascii,binary-le}.ply` — this repository's own
+  five-point paired fixture. Both encodings carry identical f64 coordinates,
+  intensity, classification, colour, an ignored scalar, and a trailing face;
+  `cargo run --bin regen-fixtures` reproduces both byte for byte.
+
+- **P2 LOD**, `lod-p2/` — six independently-decodable bbox batches from two
+  spatial buckets × three levels of `synthetic-scan-a`. Regenerate them with
+  `cargo run --bin regen-lod-fixtures`; digest, point count and byte drift are
+  pinned by named tests.
+
+- **P3**, `synthetic-p3.e57` — this repository's deterministic open-by-
+  construction E57. Its 21-bit ScaledInteger streams cross packet boundaries;
+  it declares valid, direction-only and fully-invalid coordinates, independent
+  invalid intensity/colour, an all-invalid scan, and a spherical scan with a
+  pose. The derived first-scan wire is committed beside it for consumer draw
+  and byte-drift tests.
+
+- **Deviation**, `synthetic-deviation-a.ifc-points-deviation-1.bin` — two
+  facing walls with a hand-computed median deviation of `+10.0` mm and
+  `-15.0` mm, a third wall with a reference but no assigned points, a fourth
+  element with none at all, and one unassigned scan point between the two
+  walls. Regenerate with:
+
+  ```bash
+  cargo run --bin regen-deviation-fixtures
+  ```
+
+For a local real-file accounting audit without retaining the file bytes or
+more than one decoded scan:
+
+```bash
+cargo run --release --bin e57-summary -- scan.e57
+```
+
+## Verification
+
+```bash
+cargo test --workspace          # wire contract + fixtures + scale audit
+cargo clippy --workspace --all-targets -- -D warnings
+scripts/build-release.sh --workspace
+scripts/build-release.sh --workspace --target wasm32-unknown-unknown
+```
+
+Use the release script for distributed native/WASM artifacts. It remaps the
+workspace, Cargo source cache and Rust sysroot so panic locations cannot embed
+a developer home directory or private checkout path.
+
+The wire contract is enforced by named tests: the sample bytes from the
+document, the four requirements, the regenerated fixtures, and the pinned
+digests all have a test that fails if they move.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT) at your option.

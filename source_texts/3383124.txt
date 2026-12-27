@@ -1,0 +1,32 @@
+# DPCM Image Compression
+
+A Java-based implementation of Differential Pulse Code Modulation (DPCM) for grayscale image compression. This project evaluates the performance of different predictive models and quantization levels on image reconstruction quality and compression ratios.
+
+## Architecture
+
+The system is decoupled into isolated components to separate I/O operations, core processing, and evaluation metrics:
+*   `ImageIOHandler`: Manages image loading, grayscale conversion, and saving reconstructed outputs.
+*   `DPCMEngine`: The core processing loop handling prediction, error calculation, and quantization.
+*   `Predictor`: Contains the spatial mathematical models for pixel prediction.
+*   `MetricsCalculator`: Evaluates Mean Squared Error (MSE) and bit-level compression ratios.
+
+## Predictive Models
+
+The compression relies on predicting a target pixel's value based on its immediate causal neighbors: 
+*   **A**: Left neighbor $(i, j-1)$
+*   **C**: Top neighbor $(i-1, j)$
+*   **B**: Top-left diagonal neighbor $(i-1, j-1)$
+
+Three predictor types are implemented:
+1.  **Order-1 (1D Predictor):** $\hat{X} = A$
+2.  **Order-2 (2D Predictor):** $\hat{X} = A + C - B$
+3.  **Adaptive Predictor:** Dynamically selects the best prediction based on local edge detection:
+    *   If $B \geq \max(A, C)$, predicting an edge: $\hat{X} = \min(A, C)$
+    *   If $B \leq \min(A, C)$, predicting an edge: $\hat{X} = \max(A, C)$
+    *   Otherwise, smooth area: $\hat{X} = A + C - B$
+
+## Usage
+
+Compile the project components:
+```bash
+javac *.java

@@ -1,0 +1,150 @@
+Summary Add a native (C++) volumetrics renderer to the engine: a generic ray-marched participating-media system that takes a pluggable density function and supplies the expensive shared infrastructure, namely a precomputed lighting volum...
+
+[FEATURE] [ENGINE] Native C++ volumetrics renderer (lighting volume, column map, amortized march); port Stonebreak clouds onto it · Issue #112 · Sonar-Arts/OpenMason · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+[FEATURE] [ENGINE] Native C++ volumetrics renderer (lighting volume, column map, amortized march); port Stonebreak clouds onto it #112
+New issue
+Copy link
+New issue
+Copy link
+Done
+Engine Feature
+Done
+[FEATURE] [ENGINE] Native C++ volumetrics renderer (lighting volume, column map, amortized march); port Stonebreak clouds onto it#112
+Engine Feature
+Copy link
+Labels
+Engine/dev toolsItems/Improvements/fixes related to the OpenMason Toolset & Game Engine.Feature/system additionFeature(s) being added that were not already present.GraphicsIssues/Items related to graphical systems and matters.OptimizationsIssues/Items related to optimizations of features and systems.
+Description
+WorldWeaverCY
+opened on Nov 9, 2026
+Issue body actions
+Summary
+Add a native (C++) volumetrics renderer to the engine: a generic ray-marched participating-media system that takes a pluggable density function and supplies the expensive shared infrastructure, namely a precomputed lighting volume, a precomputed per-column bounds map with empty-space skipping, half-resolution marching with temporal accumulation, a depth-aware composite and a "media in front" query. Stonebreak's volumetric clouds then port onto it as the first client.
+This system MUST be written in C++ (Cenda, libcenda_kernels). It does not get a Java implementation in the engine at any point, interim or fallback. Java gets a thin FFM binding only.
+Motivation
+Stonebreak's clouds (stonebreak-game/src/main/resources/shaders/clouds/, driven by rendering/gameWorld/clouds/CloudRenderer.java) are a single fragment-shader march that recomputes everything at every step. Per lit sample inside a cloud (clouds_march.frag:247 loop):
+Work
+Where
+Full density evaluations
+View sample
+cloudSiteAt + cloudBodyAt (cloud_shape.glsl:79, :116)
+1
+Sun march
+sunOpticalDepth, LIGHT_STEPS = 5 (clouds_march.frag:107)
+5
+Skylight probes
+skyVisibility (clouds_march.frag:99)
+2
+Each evaluation costs roughly 6-10 texture reads: the bicubic cloud map is 4 taps (cloud_field.glsl:126), plus the terrain/flow maps (:151), the weather map, and 1-3 3D noise taps (cloud_shape.glsl:154-167). That is about 60-80 reads per lit sample, repeated for dozens of steps through a storm. The cloudSiteAt work depends only on x/z, but it is redone at every step and inside every sun-march step (cloudAt, cloud_shape.glsl:177). The march already runs at half resolution with temporal reprojection (clouds_temporal.frag, clouds_composite.frag), so the remaining cost is inside each step.
+Particles (rendering.particles) are the wrong tool for the sky. Their cost grows with count × translucent overdraw, they lose self-shadowing and multiple scattering, and they would become a second representation of a field that rain, regional fog and the precipitation spawner already read. See the Stonebreak discussion that led to this item.
+Design
+1. Precomputed lighting volume (largest expected saving)
+A low-resolution 3D texture over the media's bounding slab storing sun optical depth and sky visibility per texel. It is refreshed in slices spread over frames, because the sun and the cloud field change slowly; a sun-direction or field change past a threshold forces a full refresh. The march reads 1-2 texels per step instead of 7 density evaluations. The volume is a public engine resource, so other passes can sample it: cloud shadows on terrain (cloud_shadow.glsl today), rain/regional fog, and volumetric light shafts.
+2. Precomputed column map + empty-space skipping
+A 2D texture holding the resolved per-column record (the generic part: lowest base, highest top, coverage, and an opaque payload the client's density function defines), written once per field update. On top of it sits a min/max mip chain of base and top heights. Rays skip clear regions hierarchically instead of using a fixed clear-air stride (today EMPTY_STRIDE = 2.0), and each step's 2D lookup becomes one read.
+3. Amortized far field
+Media beyond a configurable distance is rendered into an octahedral/panorama sky texture updated a fraction per frame (Horizon Zero Dawn-style 1/N). Only near media is marched live. This targets the grazing rays that currently get stretched to fit MAX_STEPS = 256.
+4. Generic march pipeline
+The pieces that live in Stonebreak today move into the engine as generic infrastructure: the half-resolution march with dither, temporal accumulation and reprojection (rebase-safe), the depth-aware upsampling composite, and the "media in front of this point" query that particles, rain and water use (clouds_in_front.glsl, CloudsInFront.java, distance texture). The client supplies:
+a GLSL density module (density(p, footprint) -> extinction, albedo, payload) and a column-resolve module, spliced into the engine's march/bake shaders;
+its own textures and uniforms, bound through a declared slot table;
+lighting inputs (sun direction/colour, ambient, haze, phase parameters, up to N point flashes).
+The engine stays generic: no cloud types, weather, terrain steering or anything else Stonebreak-specific in Cenda. Those stay in the game's density module.
+The C++ mandate
+Host code is C++. Resource ownership (textures, FBOs, programs), bake scheduling, slice amortization, the temporal history, shader assembly from the client modules, and GL state handling are all written in C++ in Cenda. Shaders stay GLSL, the only shader language the renderer has. Compute kernels may be authored in CEARL if its compiled output (GLSL + VRAM plan) is loaded as data by the C++ host.
+New ABI. Add a volumetrics ABI to libcenda_kernels with its own version and handshake (e.g. CV_ABI_VERSION 1, alongside CK/CL/CF), per the epic's "one native library" rule. No second engine lib.
+Coarse FFM. One call per frame (cv_volume_render(handle, const cv_frame*)) plus create/destroy/configure. Never per pass or per draw.
+Thin Java binding. engine-core gets an FFM wrapper (rendering.volume or similar) that marshals the frame struct and nothing else. No Java march, bake, or fallback renderer in the engine.
+First native GL domain. No Cenda code issues GL calls yet, so this item sets the pattern:
+GL entry points are loaded from a getProcAddress the host passes in (GLFW's, from Java). Cenda must not create or own a context; it runs on the caller's thread with the caller's current context.
+GL state contract: the native call saves and restores every binding it touches (programs, FBO, viewport, blend/depth state, texture units, sampler objects, VAO), or documents a declared clobber set the Java side restores. Leaked sampler bindings already cost us once (Skia leaving a CLAMP sampler on unit 1 smeared terrain), so this needs a test.
+Texture units used by the system are declared, not hard-coded, so the game can keep its existing unit map (sun shadow 5, torch shadow 6, pulled quads 7, indirect atlas 8, ...).
+Baseline is GL 3.3 core, the renderer's current requirement: bakes run as fragment passes into 3D texture layers. Compute shaders (GL 4.3) are an optional fast path, never required.
+GPU memory is reported to the engine's GpuMemoryTracker (a VRAM row in Stonebreak's F3).
+Build discipline as in epic [FEATURE] [OPEN MASON] Cenda: the native Open Mason engine, ported inside out (epic) #1: strict warnings, asan preset, ctest coverage of the CPU-testable parts (scheduling, slice amortization, shader assembly, ABI handshake), CI on all platforms including linux-aarch64 packaging.
+Phases
+Measure first. Add per-section GPU timestamps for the current cloud pass (march / temporal / composite) in Stonebreak, using the same mechanism as -Dstonebreak.rainbench. Record clear, broken-cumulus and storm on a pinned seed + autoview + autoweather. These numbers set the perf targets below. If the pass is already cheap, re-scope before building.
+Native host skeleton: ABI + handshake, GL loader, state contract + test, FFM binding, empty pass.
+Generic march pipeline (4) with a trivial test density module; temporal + composite + "in front" query.
+Column map + empty-space skipping (2).
+Lighting volume (1), exposed as a public resource.
+Far-field amortization (3).
+Stonebreak port (tracked as a Stonebreak issue): cloud_field.glsl / cloud_shape.glsl become the density + column modules; CloudRenderer becomes configuration; cloud_shadow.glsl, rain lanes, regional fog and particle sbBehindClouds read the engine resources. The game's CPU CloudField mirror stays as-is, since rain, fog and FX need columnAt on the CPU. The old path stays behind a flag (-Dstonebreak.clouds=legacy) until parity is signed off, then is deleted.
+Acceptance criteria
+All host-side volumetrics code is C++ in Cenda; the engine contains no Java implementation of the system (enforced by review + a boundary test if practical).
+Versioned ABI + handshake; a stale/mismatched lib fails loudly in Stonebreak, never a silent skip.
+GL state is unchanged after cv_volume_render (test asserts bindings before/after, sampler objects included).
+Runs on GL 3.3 core; the compute path, if present, is optional and parity-tested against the fragment path.
+Measured against the phase-0 baseline at the same resolution and view set: storm and broken-cumulus views are at least 2× cheaper on the GPU (adjust once phase 0 lands), clear sky no slower.
+Visual A/B on a fixed shot set (pinned seed, autoview, autoweather, time of day) shows no regression the user rejects. The lighting volume's lower resolution must not add banding or level "plates" (fixed-altitude sheets have read as bands in this renderer before).
+Temporal output is stable under render-origin rebases and camera cuts.
+Nothing Stonebreak-specific in Cenda; a sample/test density module in the engine proves the API is generic.
+Related
+Epic [FEATURE] [OPEN MASON] Cenda: the native Open Mason engine, ported inside out (epic) #1 (Cenda C++ port): new domain under its ground rules (one lib, versioned ABIs, coarse FFM).
+[TODO] [ENGINE] Engine runtime gaps: generic systems still implemented in Stonebreak (G1-G10 tracker) #89 (generic systems still in Stonebreak): the march/temporal/composite/"in front" infrastructure is one of those.
+Activity
+WorldWeaverCY
+added
+GraphicsIssues/Items related to graphical systems and matters.
+Engine/dev toolsItems/Improvements/fixes related to the OpenMason Toolset & Game Engine.
+Feature/system additionFeature(s) being added that were not already present.
+OptimizationsIssues/Items related to optimizations of features and systems.
+on Nov 9, 2026
+WorldWeaverCY
+added the
+Engine Feature
+issue type on Nov 9, 2026
+WorldWeaverCY
+added a parent issue on Nov 15, 2026
+[TODO] [ENGINE] Engine runtime gaps: generic systems still implemented in Stonebreak (G1-G10 tracker) #89
+WorldWeaverCY commented on Dec 9, 2026
+WorldWeaverCY
+on Dec 9, 2026
+ContributorAuthor
+More actions
+Landed in 32a9aef5 (Native Volumetrics) and 3bf3cd70 (Opaque Clouds); Stonebreak's clouds run on it and the old Java/GLSL march is deleted (no legacy flag left).
+Acceptance criteria
+C++ host only: cenda/native/kernels/src/render/volume.cpp + volume_plan.*; Java is the FFM binding (CendaRender.Volume, rendering.volume.*).
+Versioned ABI + handshake: part of the render ABI (cx_volume_*, CX_ABI_VERSION 4) rather than a separate CV ABI. Stonebreak has no fallback path, so a mismatched lib fails at volume creation.
+GL state: VolumePassGlTest#thePassRestoresTheGlStateItChanges. Texture units are declared per frame (units_2d, units_3d).
+GL 3.3 core: bakes are fragment passes into 3D texture layers. No compute path was added.
+Performance (3440x1368, cloud GPU ms, old -> new): clear 1.04 -> 0.54, broken cumulus 2.76 -> 0.98, storm 3.58 -> 1.18, sunset 2.71 -> 0.99, storm from above 5.40 -> 1.62.
+Visual A/B: reviewed on the fixed shot set and accepted.
+Rebases / cuts: camera-relative reprojection, RESET_HISTORY flag, VolumePassGlTest#theVolumeIsTheSameFromAnyRenderOrigin.
+Generic: nothing game-specific in Cenda; volume_module_default.glsl / volume_entry_default.glsl are the sample module the tests run.
+Built differently from the design
+Lighting volume (1): two world-anchored toroidal cascades (256x256x32, 8 and 48 blocks per texel) baked by propagation and amortised by a per-frame budget. It is public: ground and water cloud shadows read it.
+March pipeline (4): half-res march, interleaved 2x2 update, Catmull-Rom history, depth-aware composite.
+Not built
+The performance target was met without these, so they were left out:
+Column map + hierarchical empty-space skipping (2): the column resolve stays game-side; the march uses a clear-air stride.
+Far-field panorama (3).
+Engine "media in front" query: still the game's clouds_in_front.glsl.
+Open a follow-up if any of these is wanted.
+WorldWeaverCY
+closed this as completedon Dec 9, 2026
+Sign up for free to join this conversation on GitHub. Already have an account? Sign in to comment
+Metadata
+Metadata
+Assignees
+No one assigned
+Labels
+Engine/dev toolsItems/Improvements/fixes related to the OpenMason Toolset & Game Engine.Feature/system additionFeature(s) being added that were not already present.GraphicsIssues/Items related to graphical systems and matters.OptimizationsIssues/Items related to optimizations of features and systems.
+Type
+Engine Feature
+Projects
+No projects
+Milestone
+No milestone
+Relationships
+None yet
+Development
+No branches or pull requests
+Issue actions
+Open in GitHub Copilot app
+You can’t perform that action at this time.

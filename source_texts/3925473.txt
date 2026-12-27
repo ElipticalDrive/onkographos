@@ -1,0 +1,517 @@
+SGLang is a high-performance serving framework for large language models and multimodal models. - [Perf] hicache: Make the L3 storage tier an opt-in victim tier of the host tier by nvrohanv · Pull Request #52682 · sgl-project/sglang
+
+[Perf] hicache: Make the L3 storage tier an opt-in victim tier of the host tier by nvrohanv · Pull Request #52682 · sgl-project/sglang · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+nvrohanv
+commented
+Nov 23, 2026
+•
+edited by github-actions
+Bot
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+Motivation
+Under HiCache write_back, storage receives each node when it lands in the host tier, so it holds a copy of the newest part of the host tier. When the usable storage pool is smaller than the summed host tiers of its writers, it serves almost nothing the host tiers do not already hold; on a hybrid (FULL + Mamba / GDN) model it serves nothing once a session's state leaves host, because a lookup needs every page from its deepest state node (else the root) in storage and a hot path's head is never rewritten after it ages out. On a PD deployment of Qwen3.5-397B-A17B-NVFP4 (five TP1 x PP2 prefill servers sharing one Mooncake DRAM store whose usable pool is about 44 % of their summed host tiers), the stock path wrote 2.7e9 tokens to storage in a one-hour serving run and read none back.
+Depends on #52671 ([Feat] scheduler: Agree on the NVIDIA runtime switches across ranks at startup): this switch joins its startup agreement.
+Modifications
+New opt-in SGLANG_OPT_HICACHE_L3_VICTIM_TIER (hybrid_cache/l3_victim_tier.py), off unless set; SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION does not turn it on, since it pays only when the usable storage pool is smaller than the summed host tiers of all its writers, which one worker cannot see. The env docs row says when to set it.
+Victim tier: a host landing records the storage key of each host page and state slot; each scheduler step a victim pass keeps a share of the host KV and state pools free, evicting through the host LRU and putting the evicted keyed pages / slots, held until the put is acked. Keys and bytes are the stock backup's.
+Chain close: when a victim put carries a state while the start of its path stays in host, the path's host-resident nodes are written through the stock write_backup_storage, so a lookup from the root finds the chain.
+Lease touch (Mooncake): one batch existence check after each victim put, so the store evicts least recently used objects instead of the newest.
+A storage hit inserted into host stays host-locked until its request is admitted or abandoned; a lookup holds only its hit span of the prefetch budget; the timeout policy's admission wait never exceeds the stock bound; assume_stored left-extension is off under the tier.
+Engages only where every attention TP / CP and PP rank passes its checks (MIN-agreed): PD prefill or aggregated server without --enable-pd-role-switch, host memory, write_back, a storage backend with batch_set_v2, no external cache linker, the Python TreeCore, FULL and Mamba components only, sidecars derived from KV only. A PD decode declines. Each rank logs engaged or declined with the reason. Seven tunables, SGLANG_OPT_HICACHE_L3_VICTIM_TIER_* (KV_MARGIN 0.05, STATE_MARGIN 0.05, CLOSE_CAP 0, CLOSE_REFRESH 0.25, PIN_FRAC 0.25, BUDGET_TOKENS 0, WAIT_SLACK 3.0), were picked, not fitted.
+A victim put in flight keeps the scheduler from going idle; a storage detach frees the pages held for unacked puts and turns the tier off until the next attach. With --enable-nvidia-megakernel, a rank that sets the switch alone fails the startup agreement; without the flag it is not cross-checked, so set it identically on every rank.
+Flag-off: no collective runs and every stock storage path is unchanged.
+Costs where it runs: chain close adds storage writes, the host reserve costs some host hits, and a failed victim put loses the only copy below the device.
+Accuracy Tests
+Keys and bytes are the stock backup's. With a real Mooncake store (one GPU, FULL + Mamba, write_back): with chain close a root lookup hits 24 / 24 tokens (0 without it), and the restored KV and GDN state are byte-equal to what was written; under host churn 4 of 10 re-requests hit storage and 9 / 9 restores were byte-equal. Tests: test_victim_tier_puts_on_host_eviction_and_restores_bytes, test_stock_path_unchanged_when_off, test_attach_reads_no_layout_with_the_switch_unset, test_a_part_another_rank_leaves_off_is_off_here, test_pin_survives_host_pressure_until_released, test_detach_frees_held_victims, test_pd_decode_declines and, on FULL + Mamba, test_victim_put_carries_the_state_and_restores_kv_and_state (1 GPU, real cache, file backend); test_opt_in_set_on_one_rank_fails_every_rank_naming_only_it, test_l3_victim_puts_in_flight_keep_the_scheduler_busy and test_mega_runtime_opt_ins_stay_off_with_the_master_on (CPU). The CPU unit tests referenced in the module docstring live on the side branch.
+Speed Tests and Profiling
+Same deployment, one hour with the tier vs one without; the opt-in on the prefill servers is the only difference (not repeated; five TP1 x PP2 prefills with HiCache write-back and a Mooncake L3 store, two DEP4 decodes, the same concurrency in both):
+metric
+with vs without
+storage-hit tokens per prefill server
+1.0e7-2.1e7 vs 0
+prefetched tokens per prefill server
+1.5e7-2.6e7 vs 0
+prefill token cache hit rate
+92.5 % vs 90.9 %
+prefill queue time, mean
+-71 %
+TTFT p90
+-8.1 %
+E2E latency p90
+-2.3 %
+throughput per GPU
++5.5 %
+per-user rate (1 / p90 TPOT)
+-2.2 % (the decodes run fuller)
+Checklist
+Format your code according to the Format code with pre-commit.
+Add unit tests according to the Run and add unit tests.
+Update documentation according to Write documentations.
+Provide accuracy and speed benchmark results according to Test the accuracy and Benchmark the speed.
+Follow the SGLang code style guidance.
+CI States
+Latest PR Test (Base): ⊘ Skipped -- a maintainer comments /tag-and-rerun-ci to run CI tests.
+Latest PR Test (Extra): ⊘ Skipped -- run-ci-nv-extra is deprecated. Use /rerun-test <test-file> for the affected tests.
+Latest PR Test (AMD ROCm 10): ❌ Run #45286103064
+Tip
+Base CI only covers the core cases, and its workload may not exercise your change. Use /rerun-test to run the tests your change touches, or copy this prompt for an agent:
+```
+Find the registered tests this PR affects and run them with /rerun-test, following https://github.com/sgl-project/sglang/blob/main/.agents/skills/rerun-test/SKILL.md
+```
+nvrohanv
+added 2 commits
+November 23, 2026 09:55
+[Feat] scheduler: Agree on the NVIDIA runtime switches across ranks a…
+…
+a2cc3d6
+```
+…t startup
+
+Each process resolves SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION and its
+children from its own environment. A rank launched with a different
+environment (for example one node without the master, or with one child
+set to 0) would run different code around the same collectives, and the
+server would hang or diverge instead of failing.
+
+The scheduler now checks this right after the process groups exist and
+before the model worker is built. Every rank gathers, over the WORLD
+group, the names of the switches that resolve on in its process: the
+master and every field whose unset default follows it, read from the
+registry, so the 29 existing children and any later one are covered
+without a list to maintain. On any difference every rank raises, naming
+each switch that differs (the master first) with the ranks on each side.
+When they agree and at least one switch is on, rank 0 logs the agreed set
+once at INFO.
+
+Scope: one server's WORLD holds its TP x PP ranks and so contains the
+attention TP, attention DP, EP and CP groups. Separate DP replicas and the
+two PD roles are separate worlds and are not compared; they share no
+collective, and the roles may legitimately differ. Elastic EP joiners skip
+the check, as they skip the WORLD seed broadcast.
+
+Gate: the check runs only on servers started with --enable-nvidia-megakernel,
+a launch argument identical on every rank, so every rank runs it or none
+does; switches set without that flag are not cross-checked.
+
+Gain: none; a startup safety check.
+
+Flag-off: no new switch. Without --enable-nvidia-megakernel nothing
+runs and startup is unchanged. With it and the master and every child
+unset on every rank, each rank sends an empty tuple, the check passes and
+logs nothing; what remains is one CPU all_gather_object over WORLD (gloo)
+at startup, skipped on single-rank servers. A megakernel server whose
+ranks resolve the switches differently, which started before, now fails
+at startup.
+
+Tests: test_runtime_switch_agreement.py covers a child turned off on one
+of two ranks (both ranks raise, naming only that child), the master
+missing on one rank (named first, every following child listed), that
+ranks that agree start, and that without --enable-nvidia-megakernel no
+rank enters the gather. test_environ.py checks that the registry
+walk returns the master and exactly NV_MEGA_RUNTIME_CHILDREN, so a child
+the check cannot see fails CI.
+
+Signed-off-by: Rohan Varma <rohanv@nvidia.com>
+```
+[Perf] hicache: Make the L3 storage tier an opt-in victim tier of the…
+…
+c80165a
+```
+… host tier
+
+Under HiCache write_back, the stock storage path puts a node when it
+lands in the host tier, so storage holds a copy of the newest part of
+the host tier. When the usable storage pool is smaller than the summed
+host tiers of the servers that write to it, storage serves almost
+nothing the host tiers do not hold. On a hybrid (FULL + Mamba / GDN)
+model it serves nothing at all once a session's state leaves host: the
+read path looks a request up from its deepest node that carries a state,
+else from the root, and needs every KV page from there to a stop point
+in storage, but the head of a hot path is never written again after it
+ages out (or, never landing, is never written).
+
+- New opt-in SGLANG_OPT_HICACHE_L3_VICTIM_TIER
+  (hybrid_cache/l3_victim_tier.py), off unless set.
+  SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION does not turn it on: it
+  pays only where the usable storage pool is smaller than the summed
+  host tiers of all servers that write to it, which one worker cannot
+  see. Set it to 1 there; with a larger pool the stock inclusive tier
+  already serves hits.
+- It engages when its checks pass on every attention TP and PP rank: a
+  PD prefill or an aggregated server without --enable-pd-role-switch,
+  cache-mode host memory, write_back, a storage backend with
+  batch_set_v2 that is not passed prefix keys, no external cache linker,
+  the Python TreeCore, FULL and Mamba components only, and sidecars
+  derived from KV only. Each rank logs one INFO line, "... engaged: ..."
+  or "... declined: <reason>". A PD decode declines: its transfer queue
+  restores a storage hit outside prefill admission, which releases the
+  pins.
+- Victim tier: a host landing (backup ack, or a storage hit inserted
+  into host) records the storage key of each host page and state slot
+  from the node's backup spec. Each scheduler step a victim pass keeps a
+  share of the host KV pool and of the host state pool free or in
+  flight: it evicts the deficit through the tree core's host LRU and
+  puts the evicted pages / slots that carry a key, holding them until
+  the put is acked (rank-agreed, as every storage write settles). Every
+  host free clears its keys, so an unkeyed page is never put. Keys and
+  bytes are the ones the stock backup writes for that node.
+- Chain close: when a victim put carries a state (or the deepest pages
+  of a path whose state went earlier) while the start of its path stays
+  in host, every host-resident node on the path from the root is written
+  through the stock write_backup_storage (host-locked until acked,
+  stored objects skipped), so a lookup from the root finds the chain.
+  Pages in flight are capped; a closed node is re-closed after a share
+  of the host pool of writes.
+- Lease touch (Mooncake): each victim put's objects get one batch
+  existence check after the write, so the store evicts them in
+  least-recently-put-or-looked-up order instead of newest first. A touch
+  failure never fails a put.
+- Pin: a storage hit inserted into host stays host-locked until its
+  request is admitted or abandoned (up to a share of the host pool); a
+  hit lost before admission is looked up again.
+- Budget and wait bound: a lookup holds only its hit span of the
+  prefetch budget once the hit is known; under the timeout prefetch
+  policy the admission wait is at most base + slack x span / measured
+  read rate, never above the stock bound.
+- The assume_stored left-extension is off under the tier: a stored
+  deeper page no longer proves the shallower ones stored.
+- Rank agreement: each rank resolves the parts, then takes the MIN over
+  the attention TP / CP group and the PP group, so a rank that declines
+  turns the tier off everywhere. The switch also joins the startup
+  agreement (nv_mega_runtime_opt_ins): with --enable-nvidia-megakernel a
+  rank that sets it alone fails startup naming it; without the flag it
+  is not cross-checked, so set it identically on every rank.
+- A victim put in flight keeps the scheduler from being fully idle, like
+  a storage backup in flight; a flush or a storage detach does not drop
+  it. Storage detach frees the pages held for unacked puts, drops the
+  pins and turns the tier off until the next attach.
+- Constants (env, defaults): _KV_MARGIN 0.05, _STATE_MARGIN 0.05,
+  _CLOSE_CAP 0 (the KV margin), _CLOSE_REFRESH 0.25, _PIN_FRAC 0.25,
+  _BUDGET_TOKENS 0 (stock cap), _WAIT_SLACK 3.0. The margins are a
+  host-pool reserve; the refresh, pin share and slack were picked, not
+  fitted.
+- Flag-off: unset (or 0), no collective runs and every stock storage
+  path is unchanged. The env docs row states when to set it.
+
+Costs where it runs (none without the tier): chain close adds storage
+writes, the host reserve costs some host hits, and a failed victim put
+loses the only copy below the device.
+
+Tests: CPU test_scheduler_on_idle_load.py,
+test_runtime_switch_agreement.py (set on one rank of a megakernel server
+fails every rank), test_environ.py; GPU
+test_l3_victim_tier_gpu.py (one GPU; real cache, file backend: put on
+host eviction and byte-exact restore on a fresh and the producing tree,
+stock path unchanged when off, no layout read with the switch unset, a
+part another rank leaves off is off here, pin under pressure, detach, a
+PD decode declines, and on FULL + Mamba the victim put carries the state
+and KV and state restore). The scheduler test double of
+test_scheduler_held_row_admission.py gains the new cache field.
+
+Signed-off-by: Rohan Varma <rohanv@nvidia.com>
+```
+mintlify
+Bot
+commented
+Nov 23, 2026
+Copy link
+Copy Markdown
+Contributor
+Preview approval required
+This pull request comes from a fork, so Mintlify won't build a preview until someone with write access approves commit c80165a.
+Approve preview
+github-actions
+Bot
+added
+documentation
+Improvements or additions to documentation
+hicache
+Hierarchical Caching for SGLang
+unified-radix-cache
+mooncake
+labels
+Nov 23, 2026
+This was referenced Nov 24, 2026
+[Feature] HiCache: make L3 an overflow (victim) tier of L2 instead of a mirror
+#52694
+Open
+[Feat] hicache: opt-in exclusive L2->L3 tiering, dedup cache-mode L3 writes through the existence cache
+#39845
+Closed
+RohitNagraj
+mentioned this pull request
+Nov 24, 2026
+[NV] Qwen3.5-397B-A17B NVFP4 on GB300 with Dynamo-SGLang — Disaggregated AgentX with PP2 prefill / [NV] GB300 上的 Qwen3.5-397B-A17B NVFP4（Dynamo-SGLang）— 采用 PP2 预填充的分离式 AgentX
+SemiAnalysisAI/InferenceX#5233
+Merged
+5 of 7 tasks
+jiachen110
+commented
+Nov 25, 2026
+Copy link
+Copy Markdown
+A data point from a different setup that matches the motivation here: storage that is written all the time but almost never read.
+Setup
+SGLang v0.5.23, write_through (not write_back).
+file backend on a shared NFS volume.
+Host pool ≈ 1.9× the device pool.
+PD with 3 prefill nodes, steady multi-turn load, one ~30 min run per load level.
+Results
+Device + host hit rate was already ~0.97.
+Per run, storage served 63k / 13k / 0 tokens at three load levels (cached_tokens_total{cache_source="storage"}), against 1.4–2.1B device-hit tokens.
+The store took ~46M tokens in one run and kept writing ~3M more after the load stopped.
+Compared with the same deployment without a storage backend, TTFT p90 got worse: from 7.2 s to 10.7 s (+47 %) at the load level where both runs completed a full window. Throughput per GPU dropped 10–12 %.
+In this regime the storage tier is pure write cost, so a victim-tier mode would help us too.
+Does the victim tier also apply under write_through, or only write_back? The description talks about write_back.
+nvrohanv
+marked this pull request as ready for review
+November 26, 2026 06:14
+nvrohanv
+requested review from
+JustinTong0323,
+Ying1123,
+alphabetc1,
+hanming-lu,
+hnyls2002,
+huangtingwei9988,
+hzh0425,
+ispobock,
+merrymercy,
+sogalin,
+stmatengss,
+wisclmy0611,
+xiezhq-hermann,
+yizhang2077 and
+zijiexia
+as code owners
+November 26, 2026 06:14
+claude
+Bot
+reviewed
+Nov 26, 2026
+View reviewed changes
+claude
+Bot
+left a comment
+Copy link
+Copy Markdown
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Claude Code Review
+This pull request is from a fork — automated review is disabled. A repository maintainer can comment @claude review to run a one-time review.
+YAMY1234
+reviewed
+Nov 27, 2026
+View reviewed changes
+YAMY1234
+left a comment
+Copy link
+Copy Markdown
+Collaborator
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Please split this into reviewable pieces or justify the bundle (victim tier, lease touch, chain close, pin, budget and wait bound are six parts in ~2.7k lines, and the branch also carries #52671's diff), and make the cross-rank MIN safe when the switch differs between ranks. The speed table is a single unrepeated run, so please add the run-to-run noise or repeat it, and rebase: the PR conflicts with main in unified_radix_cache.py and test_environ.py.
+Comment thread
+python/sglang/srt/mem_cache/unified_radix_cache.py
+)
+if not switch_on:
+return cfg
+return cfg.agreed(self._l3vt_min_over_ranks(cfg.parts()))
+YAMY1234
+Nov 27, 2026
+Copy link
+Copy Markdown
+Collaborator
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+[should-fix] With the switch on here and off on another rank, this rank enters the MIN all-reduce and the other never does, so startup hangs. The only cross-check is #52671's, which runs only on --enable-nvidia-megakernel servers, but this tier targets plain PD prefill / aggregated HiCache. Could every rank run the MIN here regardless of its own switch (a once-at-attach cost) so a mismatch degrades or fails instead of hanging?
+Comment thread
+python/sglang/srt/mem_cache/hybrid_cache/l3_victim_tier.py
+return f"host memory mode {host_memory_mode}"
+if has_linker:
+return "external cache linker"
+if not is_write_back:
+YAMY1234
+Nov 27, 2026
+Copy link
+Copy Markdown
+Collaborator
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+[question] write_through is declined here. One user in the thread reports the same write-heavy / read-never pattern under write_through + file backend; is it excluded because the victim record is taken at the host landing (which write_through already backs up), or could it be supported later? A line in the PR description would help.
+Comment thread
+python/sglang/srt/environ.py
+# child of SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION: it pays only where the
+# usable storage pool is smaller than the summed host tiers of the servers that
+# write to it, which one worker cannot see (nv_mega_runtime_opt_ins).
+SGLANG_OPT_HICACHE_L3_VICTIM_TIER = EnvBool(False)
+YAMY1234
+Nov 27, 2026
+Copy link
+Copy Markdown
+Collaborator
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+[should-fix] Per env-var-conventions Rule 6, a documented knob the operator must flip per deployment belongs in server_args.py, and the seven _L3_VICTIM_TIER_* tunables described as "picked, not fitted" are hard to support as public env vars. Could the switch be a --hicache-* flag and the tunables stay module constants until there is data to fit them?
+Comment thread
+python/sglang/srt/mem_cache/hybrid_cache/l3_victim_tier.py
+base + SLACK x span / measured read rate (never above the stock bound).
+This module is torch-free: the cache passes plain ints / lists, so the
+decisions are unit-tested without a GPU (test_l3_victim_tier.py).
+YAMY1234
+Nov 27, 2026
+Copy link
+Copy Markdown
+Collaborator
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+[should-fix] This docstring points to test_l3_victim_tier.py, which is not in the PR. VictimKeyMap, ChainCloser, PinLedger, WaitBound and L3VictimTierConfig.resolve/agreed are torch-free and the most intricate logic, but the only coverage is two GPU tests (stage="extra-a"). Could you add CPU unit tests (register_cpu_ci) for the chain-close triggers/anchors, the cap/refresh clock and the MIN-agreed parts?
+Comment thread
+python/sglang/srt/mem_cache/hybrid_cache/l3_victim_tier.py
+a = self.queue[0]
+try:
+done = close(a)
+except Exception: # noqa: BLE001 - a lost close is not a lost write
+YAMY1234
+Nov 27, 2026
+Copy link
+Copy Markdown
+Collaborator
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+[should-fix] The class docstring says every chain-close decision is a function of state identical on all ranks, but this except Exception pops the anchor on the rank that raised only. If the failure is rank-local, ranks issue different backup ops and the MIN-synced ack drain no longer lines up. Should the exception propagate (or the failure be agreed across ranks)?
+Comment thread
+python/sglang/srt/mem_cache/unified_radix_cache.py
+self.buffer_pipeline.flush_pending_writes()
+if self._l3vt is not None and self.enable_storage:
+# After the drains: acked victims have freed their pages.
+self._l3vt_maintain()
+YAMY1234
+Nov 27, 2026
+Copy link
+Copy Markdown
+Collaborator
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+[question] This now runs every scheduler step on the scheduler thread: drive_host_eviction, build_storage_backup_spec per host landing, and the chain-close walk/sweep. Do you have the per-step CPU time with the tier on vs off (e.g. at the 5-server setup)? The table reports throughput only.
+Comment thread
+python/sglang/srt/mem_cache/unified_radix_cache.py
+# that is passed prefix keys.
+prefix_keys=None,
+extra_pools=aux_xfers or None,
+**({"lease_touch": True} if self._l3vt_touch else {}),
+YAMY1234
+Nov 27, 2026
+Copy link
+Copy Markdown
+Collaborator
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+[nit] **({"lease_touch": True} if ... else {}) can be lease_touch=self._l3vt_touch, since write_storage now takes the parameter. Same at the write_backup_storage call.
+Comment thread
+python/sglang/srt/mem_cache/unified_radix_cache.py
+def _bytes(pool) -> int:
+try:
+return int(pool.get_size_per_token()) if pool is not None else 0
+except Exception: # noqa: BLE001 - counters only
+YAMY1234
+Nov 27, 2026
+Copy link
+Copy Markdown
+Collaborator
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+[nit] try/except Exception around get_size_per_token() hides a real error to feed two log counters; the surrounding code does not guard like this, so I would drop it.
+Comment thread
+python/sglang/srt/mem_cache/storage/mooncake_store/mooncake_store.py
+return i // key_multiplier
+return len(query_keys) // key_multiplier
+def l3vt_touch(self, kv_keys: List[str], transfers: List[PoolTransfer]) -> dict:
+YAMY1234
+Nov 27, 2026
+Copy link
+Copy Markdown
+Collaborator
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+[nit] l3vt_touch re-implements the object-name construction of batch_exists / _batch_io_v2, so a future suffix change must be made in three places. Could the name builder be shared, and the backend hook get a neutral name (e.g. touch_keys) rather than the feature's?
+YAMY1234
+mentioned this pull request
+Dec 7, 2026
+perf(hicache, hybrid): Full-KV prefetch anchor, eager Mamba L3 write, independent host Mamba pool ratio
+#39856
+Closed
+4 of 5 tasks
+This was referenced Dec 9, 2026
+[Feat] hicache: Opt-in exclusive L3 written at host eviction under write_back
+#56665
+Open
+[Release] GLM-5.3 release branch: image build only (draft, do not merge)
+#54544
+Draft
+akhilg-nv
+commented
+Dec 20, 2026
+Copy link
+Copy Markdown
+Contributor
+[by Claude Code] We are trying to land one exclusive / victim L3 mechanism, and propose to converge on #56665. That PR works on both tree cores, keeps PP stages on one verdict, and uses the device-anchor lookup from #56658, so it needs neither a chain close nor the startup agreement from #52671. Two parts of this PR do not exist there yet, and we would like to carry them over with credit:
+writing ahead of host state eviction, not only host KV eviction (here via STATE_MARGIN). For [Feat] hicache: Opt-in exclusive L3 written at host eviction under write_back #56665 this is covered by the hybrid fix proposed in the review there (a state-pool trigger, and written nodes ranked oldest in the host state LRU; l3s-56665-hyb-r1219 on my fork), with tests on both tree cores;
+the FULL + Mamba GPU test with byte-equal KV and state restores.
+The Mooncake lease touch looks specific to that store, so it may fit better as an option of the Mooncake backend. The admission pin and the wait bound look independent of how L3 is written, and could go in as a separate small PR with a hit-rate measurement. Does converging on #56665 work for you?
+vincentzed
+mentioned this pull request
+Dec 20, 2026
+[NVIDIA] Qwen4-35B-A3B Blackwell Perf Tracking
+#57311
+Open
+github-actions
+Bot
+commented
+Dec 23, 2026
+Copy link
+Copy Markdown
+Contributor
+Required checks failed on c80165a; this PR cannot be merged until they pass.
+Lint (run)
+Run pre-commit run --all-files locally and push the result. The run log shows any other failing step.
+This branch has not been deployed
+No deployments
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+documentation
+Improvements or additions to documentation
+hicache
+Hierarchical Caching for SGLang
+mooncake
+unified-radix-cache
+4 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

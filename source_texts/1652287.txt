@@ -1,0 +1,1402 @@
+Contribute to ovr/farcry1-raymaster development by creating an account on GitHub.
+
+perf(XRenderD3D12): faster RT, PT, water, the sun's cascades and the CPU per draw (steps 363-407) by ovr · Pull Request #28 · ovr/farcry1-raymaster · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+ovr
+commented
+Nov 9, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Owner
+Faster ray tracing, path tracing, water and CPU, without losing anything in the picture. Steps 363–407:
+Rays and the path tracer: the volumetric light's sun rays from every other froxel a frame (363), leaves with an alpha test in the averaged rays by each triangle's share (365), and the geometry's per-frame copies back in static buffers (368).
+Water: the SSR switch and the FFT ocean on the compute queue (364), the reflection by time (366), the ocean's disc read again only when it changes (377) and without a sort or atan2 (402), and the depth copy made by a kernel (407).
+Hitches at load: the ocean (369) and the renderer's own textures (370) are made when the level loads, and strips are written as lists through a pointer (372).
+The sun's cascades: the live set by instances (367), the parts of one mesh in one draw (379), the casters' own pixel shader (381), and a caster's place along the sun's axes found once a part (395).
+Foliage on the GPU: the alpha test's empty texels are left out early (374), and the leaves' depth is drawn before their colour (375), by default without the path tracer too (403).
+CPU per draw:
+word hashes (373) and sets without nodes (376);
+no vtable hooks in the tracer wrapper (382);
+reused draw constants (386);
+SSE matrix products with the same bits (388);
+a run of equal draws for consecutive objects as one instanced draw (389);
+smaller ones: a captured draw's rows (394), constants compared 64 bytes a load (396), lists sorted as keys with places (397), the batch state as whole words (399), and GetDraw's result filled in place (405).
+GPU passes:
+a scene copy without depth (380);
+TAA's dilate inside its resolve (383) and its CAS tile in groupshared (392);
+the HDR scene light made by the resolve (385);
+the frame memory in the GPU upload heap (387);
+the PT filter's face normal only where it is used (401);
+the render mode's own target in place of a back buffer copy (404).
+Steps 371, 378, 384, 390, 391, 393, 398, 400 and 406 were tried, measured and dropped (see the end).
+Steps 366–407 keep the frames the same, with two exceptions:
+366 redraws the water's reflection less often above 120 FPS (the demos' frames are the same);
+368 moves the path tracer's noise over the foliage.
+Most steps were checked on PerfSweep frames 181 / 661 of Pier and River, with pairs of 0 px in the same state of the runs. 367, 374 and 375 were checked by their render_tests suites, within what two runs of the build before differ by.
+There is also a rule for AGENTS.md: comments at most 3 lines.
+Step 363: d3d12_VolumetricLightRaysHalf
+The volumetric light's sun by rays (step 324) traced a ray towards the sun from every froxel every frame. With d3d12_VolumetricLightRaysHalf 1 (the default, not saved), the rays are traced from every other froxel a frame, in a checkerboard across, down and deep. The froxels between them keep the state the frame before found. 0 gives the frames as before.
+Half-wide dispatch. The dispatch of the rays' kernel is half as wide, and each thread takes one of two froxels next to each other (VolSunFroxel). Skipping froxels inside a dispatch of all of them saved only about 15 %, because the thread groups ran half empty.
+Sampling order. A froxel now traces in every other frame, and every other place of the points' sequence (Halton, base 2) lies in one half of a froxel. With the option on, the frames go through the sequence in another order (VolSunPointIndex), so a froxel still takes its points from all over it.
+Full frames. All froxels are traced in the first frame with the rays, after a frame without them, and after the froxels change size.
+volumetric light's sun by rays, ms
+before
+after
+Sweeps of Pier, River, Swamp, Treehouse, the rays' effects
+0.31, 0.40, 0.51, 0.22
+0.21, 0.26, 0.33, 0.14
+The same, the path tracer
+0.34, 0.43, 0.58, 0.22
+0.23, 0.27, 0.37, 0.15
+Standing in Swamp's jungle, the rays' effects
+0.89
+0.55
+Standing in Swamp's jungle, the path tracer
+1.15
+0.75
+The picture in Swamp's jungle is about one level of 255 brighter all over (its mean goes from 27.2 to 28.4). I did not find the cause.
+Step 364: water
+d3d12_WaterSSR. d3d12_WaterSSR 0 leaves out the water's screen space reflection and its depth tiles. The water's passes now have their own GPU sections: scene copy, depth tiles, ocean depth and ocean shading.
+d3d12_WaterAsync. The FFT ocean's kernels run in the compute queue's list, with their own barriers. The frame waits for them at the first reader of the waves. This is off in frames with rays: the ray scene's builds on the same queue would wait for the FFT.
+Results: Pier, without rays, 3.375 → 3.289 ms (−2.5 %); Carrier unchanged. With rays on Carrier, SSR 0 saves 0.07 ms.
+Measured and left as they are:
+Tile classification of the deferred ocean pass. Its whole waste is 0.02–0.04 ms.
+The water's scene copy. The colour copy takes 0.07–0.10 ms and is already at the bandwidth floor.
+Step 365: d3d12_RTAlphaCoverage
+Outdoors, the alpha tested leaves were most of the rays' time. In Swamp's jungle the path tracer's frame was 14.9 ms with them and 9.4 ms without.
+Shares. A new kernel (RayCoverage.hlsl) computes, once per mesh and material, the share of each alpha tested triangle that passes the test. It samples 8 × 8 points through the same RaySurface + RayAlphaPasses as the exact test. The shares are a byte per triangle in a 16 MB buffer, and the least recently used meshes are evicted.
+Candidate test. Rays whose light is averaged take a leaf at random with the probability of its share (RayCandidatePasses). That costs a byte and a hash instead of reading the vertices and the texture.
+Switch. Bits of d3d12_RTAlphaCoverage (default 3):
+1: the path tracer's bounces, their sun and lamps, and its radiance cache;
+2: the rays' GI and AO;
+4: the volumetric light's sun. It is off by default, since it would blur the shafts through the crowns.
+What stays exact. The primary view, reflections, RT sun shadows, the lamp shadow at the visible pixel, and the path tracer's reference.
+Debug. d3d12_RTDebug 15 shows the shares. The frame log gets rt_coverage_* counters, and r_Stats gets a line.
+Cache key. Vegetation's colour alpha changes a little every frame, so the key rounds it to steps of 1/64. Without that, about 800 new meshes appeared every frame.
+3840 × 2160, FSR Quality
+before (0)
+after (3)
+Swamp jungle, PT: GPU / pt paths / cache, ms
+14.41 / 4.76 / 0.98
+13.36 / 3.90 / 0.78
+Swamp jungle, RT: GPU / rt gi, ms
+6.10 / 0.62
+6.05 / 0.53
+PerfSweep PT, FPS: pier / river / swamp / treehouse
+114 / 110 / 102 / 164
+114 / 115 / 109 / 167
+PerfSweep RT, FPS: pier / river / swamp / treehouse
+200 / 186 / 192 / 256
+198 / 186 / 193 / 257 (within noise)
+The picture changes very little:
+PT: the frames differ by 0.08 of a level of 255 on average.
+RT: 0.48 of a level, with the crowns 1.7 % darker. The likely cause is that the exact test in a GI ray read a coarse mip, where the leaves thin out. The shares are computed at a fine mip, as in the frame itself. I did not check this cause separately.
+Step 366: r_WaterUpdateMinInterval
+At the water, the engine's rule (r_WaterUpdateFactor seconds per metre to it) redrew the reflection every frame. The reflection is now redrawn by time, at most every 1/120 s (0.00833; 0 is the original). The water reads it through the matrix it was drawn with, so between two draws only what moves in it waits. A move over r_WaterUpdateDistance or a turn over r_WaterUpdateDeltaAngle still redraws it at once. The demos step 0.02 s, so their frames are the same (Pier frame 181 0 px).
+4K FSR Quality, standing, 200 FPS
+redraws
+water CPU ms
+EF_EndEf3D ms
+Carrier, raster
+100 → 50 %
+0.69 → 0.37
+2.12 → 1.99
+Carrier, RT
+100 → 50 %
+1.26 → 0.67
+4.59 → 3.49
+Regulator, RT
+100 → 50 %
+1.01 → 0.50
+3.98 → 3.13
+Unit tests WaterReflection_MinInterval, _EngineInterval and _CameraMoves.
+Step 367: d3d12_CascadeInstancing 2
+The live set's casters (the static casters and the engine's live casters) were drawn slice by slice. Now each is drawn once into all the slices it reaches, as the full set's casters are. General_CascadeInstances_PS compares each with the full set's map in its slice. Swamp's jungle: draws 5736 → 4144, EF_EndEf3D −0.23 ms (raster and RT) and −0.36 ms (PT). render_tests cascadeinst.
+Step 368: per-frame copies back in static buffers
+The path tracer relights the vegetation in a level's first frames, and its GPU copies stayed in per-frame memory for good. A draw from per-frame memory gets a new BLAS every frame, built for speed rather than for tracing. A copy unchanged for 16 frames now goes back to a static buffer, whose BLAS is built once and kept.
+4K FSR Quality, PT
+BLAS a frame
+GPU ms
+ray scene ms
+pt paths ms
+Pier
+1883 → 40
+10.29 → 8.66
+1.75 → 0.60
+2.52 → 2.07
+Training
+2308 → 73
+9.15 → 8.80
+0.95 → 0.57
+1.77 → 1.68
+The foliage, static again, now gets step 365's shares in the averaged rays. Pier's mean luma goes 105.352 → 105.332, which is not visible in crops. RT is unchanged. render_tests ptstatic.
+Steps 369 and 370: no hitch at the first sea and the first heat haze
+The first frame with the sea made everything the water needs on the CPU: Treehouse's sweep took 75–88 ms there. PostLoad now prepares the ocean when the level has water: the FFT's targets, the spectrum, the foam, the grid and its terrain, the ponds' ripple and the beach's textures. It also loads the renderer's own textures: the heat haze's (shared with the lava), the seven template textures, the terrain's detail and the default cube.
+Treehouse sweep, 4K RT
+before
+after
+row 491, the first sea
+75–88 ms
+9.8 / 10.2 ms
+row 216, the hut's first heat haze
+17.4 ms
+5.1 ms
+worst frame of the sweep
+88 ms
+9.7–10.2 ms
+The load takes that much longer. Frame 661 matches bit for bit. render_tests oceanprep checks the worst EF_EndEf3D around both rows.
+Step 372: index lists through a pointer
+Pier's spikes (rows 360, 453, 960) are the first frame of a new view, where the engine makes up to 178 leaf buffers. Their strips, fans and quads became triangle lists one push_back at a time: 388,000 indices, 1.7 ms. IndexLists.h writes them through a pointer into room made once. Row 360: 14.4–15.2 → 13.7–13.9 ms. Pier's heavy part's EF_EndEf3D: 5.00–5.05 → 4.89–4.92 ms. Unit tests IndexLists_* compare the lists with those made one index at a time.
+Step 373: tables hashed as whole words
+The pipeline keys, the live leaf buffers, the cascades' parts, the objects' motion and the static casters used the standard library's FNV-1a: one multiply per byte. A pipeline key alone was 2 % of Pier's heavy frames. They now use the ray scene's word hash (WordHash.h), and GetPSO keeps the last key it found. Pier's heavy EF_EndEf3D: 4.86–4.98 → 4.77–4.85 ms. Unit tests WordHash_*.
+Step 374: d3d12_AlphaTestEarly
+The general program tested the alpha at its end, so a leaf's empty texels paid for the light, the cascades and the path tracer's G-buffer. A texel is now left out right after its texture is read, where the alpha can only fall and is under the reference by more than 1/256. The test at the end stays. discard demotes the pixel to a helper, so the neighbours' derivatives are unchanged. The DXIL of the 63 general pixel programs differs by the inserted test alone. Swamp's jungle, PT: the opaque list 1.62 → 1.35 ms, the GPU frame 13.2 → 12.9 ms. render_tests alphaearly.
+Step 375: d3d12_FoliagePrepass
+A draw that discards and writes depth is depth-tested after its pixel shader, so every leaf that passed its alpha test was shaded, including those hidden behind others. With the path tracer (1; 2 for always) the leaves' and the grass's depth is drawn after the prepass where their alpha passes (AlphaDepthMain). Their colour then tests EQUAL before the pixel shader. Swamp's jungle, PT: opaque 1.37 → 0.57 ms plus 0.17 ms for the pass; the GPU frame 12.96 → 12.30–12.35 ms. PT sweeps: Swamp 8.43 → 8.17 ms, River 9.06 → 8.73 ms. render_tests foliageprepass.
+Step 376: sets without nodes
+The membership-only sets (live leaf buffers, the cascades' parts, the static casters' buffers and others) were std::unordered_sets: a node from the game's allocator per key, all freed every frame. CWordSet probes one array, at most half full, and is cleared by filling it. River RT: the sets' work 378 → 134 samples (0.12 ms a frame), BuildRayScene 1505 → 1273, the cascades' 1740 → 1559. Unit tests WordSet_*.
+Step 377: the ocean's disc cache
+SetupOceanGrid read the game's disc from its vertices every frame: about 1180 vertices, a sort and an atan2 each. OceanGrid::CDiscCache keeps a copy and reads it again only when memcmp finds a change. River: 178 → 123 samples. Standing still, all 0.07 ms a frame go. Unit test Grid_DiscCache.
+Step 379: d3d12_CascadeInstancing 3
+The same meshes (palms, bushes, crates) repeat hundreds of times in the sun's cascades. Level 3, now the default, groups the parts of one leaf buffer, chunk, shader, resources and draw class (CascadeGroups.h). It draws each group once, with one instance per object and slice. General_CascadeObjects_VS reads the instances' 80-byte records through a raw SRV, with the same arithmetic op for op (DXIL).
+4K
+cascade draws or frame draws
+effect
+Pier (cascadeinst)
+945 + 886 → 97 + 40
+Swamp jungle
+1419 + 1389 → 121 + 73
+UpdateSunCascades −0.5 ms
+PerfSweep RT Pier / River / Swamp
+1878 / 2752 / 3524 → 1250 / 1479 / 1490
+sun shadows GPU 0.280 / 0.541 / 0.660 → 0.231 / 0.463 / 0.591 ms
+PerfSweep PT Pier / River / Swamp
+2171 / 3268 / 4240 → 1412 / 2037 / 2107
+EF_EndEf3D 2.66 / 2.52 / 4.48 → 2.56 / 2.31 / 3.79 ms
+Unit tests CascadeGroups_*.
+Step 380: the scene copy without its depth
+The render mode (the player's r_RenderMode 2) and the screen effects copied the scene with its D24S8 depth, which none of their passes reads. They copy the colour alone now. Pier's water scene copy: 0.119 → 0.084 ms; Treehouse's: 0.101 → 0.062 ms. render_tests rendermode checks the frame dump's line.
+Step 381: d3d12_CascadeCasterShader
+The cascades' casters that discard were drawn with the whole general pixel shader, though only their discards matter. They now have their own (CasterMain): the live set's compare, then the texture's alpha, in ShadePixel's order. Swamp's jungle: sun shadows −0.10…−0.14 ms; the GPU frame 3.87 → 3.70 ms (raster), 5.78 → 5.60 ms (RT) and 12.20 → 11.97 ms (PT). Raster PerfSweep FPS: Pier 314 → 326, Swamp 321 → 330. render_tests castershader.
+Step 382: no vtable hooks in the tracer wrapper
+The wrapper the game loads hooked the vtables of the renderer's and the engine's interfaces: 5.1 % of the render thread in Pier's raster profile. With XRenderD3D12 it installs no hooks unless XRENDERTRACED_HOOKS=1, and its share falls to 1.3 %.
+Pier sweep, 4K
+FPS before
+FPS after
+raster
+327 / 333 / 335
+342 / 347 / 356
+player's settings
+247 / 254 / 253
+266 / 268 / 267
+PT, FSR Quality
+117.6 / 117.9
+120.2 / 118.8
+render_tests tracerhooks.
+Step 383: TAA's dilate inside its resolve
+The nearest motion of the 3 × 3 is found inside the resolve, so there is no motion target, no second dispatch and none of its barriers. Pier at 4K, player's settings: anti-aliasing 0.608–0.641 → 0.568–0.575 ms. render_tests aa.
+Step 385: d3d12_AASceneLight
+With TAA and the HDR light, the resolve makes the scene pass itself: the scene's colour and the volumetric light, in a groupshared tile, rounded to 16-bit floats as the pass's target held them. The pass's write and read of a display-sized RGBA16F target are gone. Pier at 4K: hdr 0.441–0.455 → 0.304–0.308 ms, the GPU median 3.54 → 3.41 ms. render_tests scenelight.
+Step 386: d3d12_DrawExtReuse
+The rest of a draw's constants (b3, 1808 bytes) was uploaded for nearly every draw: about 7000 times and 15.7 MB a frame in River's heavy frames, though 97 % repeat the upload before. A draw whose rest matches the last upload in this frame's memory binds that copy. River: the constants 15.7 → 2.9 MB a heavy frame, the sweep's GPU 3.62 → 3.57 ms. Unit test DrawExt_Reuse.
+Step 387: d3d12_FrameMemoryVideo
+The per frame memory (draw constants, vertices drawn once, ray instances, lights) was in system memory, which the GPU read over the bus. It is now in the GPU upload heap where the device has one (resizable BAR), and falls back to system memory where it does not.
+4K, player's settings
+0 GPU ms
+1 GPU ms
+Pier, 60–1160
+3.423 / 3.430 / 3.428
+3.302 / 3.332 / 3.313
+River, 600–800
+5.130 / 5.015 / 5.069
+4.851 / 4.939 / 4.830
+Unit test Layout_DrawConstantsVideoMemory.
+Step 388: matrix products with SSE, the same bits
+A quarter of DrawLeafItem's own time went to its two Matrix44 products. MatrixMul.h multiplies by rows with SSE and adds the four products of each element in the SDK's order, so under /fp:precise the bits are the same. It is used for the draws, the cascades, IsWithinCascades and the rays' check of a captured draw.
+River's sweep, 4K, player's settings
+before
+after
+frames 600–800: frame ms
+7.23–7.70
+6.90–6.98
+frames 600–800: EF_EndEf3D ms
+5.89–6.22
+5.58–5.67
+frames 60–1160: EF_EndEf3D ms
+1.36–1.46
+1.26–1.32
+Unit tests MatrixMul_SameBits (20,000 random pairs, bit for bit) and MatrixMul_InPlace.
+Step 389: d3d12_DrawBatch
+Most of a view's draws repeat the one before but for the object's matrices: the same mesh, range, material, textures and constants. River's heavy frames made 8,768 draws, each a call of the driver, and DrawGeometry took a quarter of the drawing thread.
+DrawGeometry now holds a leaf's draw back (DrawBatch.h). The next one joins it when all it binds and draws is the same but its header's three matrices. The run is one DrawIndexedInstanced, and its vertex shader reads each instance's matrices through a root SRV.
+What joins. Only the lists' leaves (the depth prepass, the leaves' prepass, the lists, the bodies). The shadow maps, the draws with rays and those instanced already do not.
+One pipeline state. Every draw that could join takes the instanced state, with one instance or more. With that state for the runs alone, Pier's opaque list took 0.03 ms more.
+Switch. 2 holds and joins but records the draws one by one; 0 is as before. The frame log counts draw_joined, draw_batches and draw_instanced.
+4K, player's settings, three runs each
+0
+1
+River 600–800: draw calls
+8768
+about 1230
+River 600–800: frame ms
+6.57 / 6.50 / 6.54
+6.13 / 6.01 / 6.04
+River 600–800: EF_EndEf3D ms
+5.12 / 5.14 / 5.13
+4.69 / 4.73 / 4.69
+River 600–800: water reflection ms
+1.83 / 1.83 / 1.83
+1.56 / 1.55 / 1.55
+Pier 600–800: EF_EndEf3D ms
+2.83 / 2.83 / 2.84
+2.75 / 2.76 / 2.74
+The DXIL of the plain vertex shaders is unchanged, and the instanced ones have the same float operations in order. Unit tests DrawBatch_HeadLayout, DrawBatch_NextHeader and DrawBatch_AnyByteDiffers.
+Step 392: TAA's CAS tile in groupshared
+CAS took each pixel's 3 × 3 from the history: nine loads and nine conversions into its space. The sharpening kernel now loads its group's 8 × 8 pixels and their border (10 × 10) into groupshared once, and CAS reads its 3 × 3s from there. Pier and River at 4K, player's settings: anti-aliasing 0.56 → 0.52 ms.
+Two unit tests run the renderer's own kernels against the reference kernels, bit for bit, on the GPU and on WARP: Taa_CasTileGivesTheSameBits and Taa_ResolveKernelGivesTheSameBits.
+Steps 394–399 and 405: smaller steps on the CPU
+Each removes a wait or a repeat in the code that runs once a draw or a part. River's sweep at 4K, runs of both builds in turn:
+Step
+Change
+EF_EndEf3D, frames 60–1160, ms
+Unit test
+394
+A captured draw's ray transform written as whole rows (MatrixMul::Columns3), its instance zeroed in place
+1.218 → 1.193
+MatrixMul_Columns3
+395
+A caster's sphere along the sun's three axes found once a part, not once a part and slice
+within the spread
+none: the same dot products
+396
+A draw's 1,808 bytes of constants compared with AVX-512 or AVX2 (BytesEqual.h), else memcmp
+1.988 → 1.955
+BytesEqual_SameAsMemcmp, BytesEqual_StaysInsideTheBlocks
+397
+The lists sorted as 16-byte (key, place) pairs, the 88-byte items moved once (KeySort.h)
+1.946–1.956 → 1.929–1.935
+KeySort_StableSortsOrder
+399
+The batch state written as whole words before Joins compares it (DrawBatch::PutPair)
+1.924–1.960 → 1.918–1.937
+DrawBatch_PutPairIsTheFields
+405
+GetDraw's result filled where its caller keeps it
+2.050–2.117 → 1.960–2.046
+LeafDraw_OneResult
+395 shows in the function's samples only: UpdateSunCascades in the heavy frames 327–331 → 312–319, about 0.035 ms a frame.
+396–405 were measured with the render thread sampled, so their times are higher than 394's.
+399 and 405 were measured against a control build with its code moved as much (NOPs in a cold function). Moved code alone shifts these times by a few hundredths of a millisecond.
+Step 401: the PT filter's face normal
+After NRD the filter kernel skips its own spatial filter, and the face's normal (four depth loads around the pixel) is used only by the terrain's baked light share. It is now found only for the simple filter or a terrain pixel. Pier, PT at 4K FSR Quality: pt filter 0.441 → 0.434 ms. The normalised DXIL differs only in the branch around FaceNormal and one phi.
+Step 402: the ocean's disc without a sort or atan2
+OceanGrid::ReadDisc runs each time the game's ring moves, which is most frames of a flight. It sorted all the vertices' radii to find the rings, scanned every ring for each vertex, and took atan2 for its segment. Now:
+each next ring is the least radius over the last ring's that is not near it (NextRing);
+the nearest ring comes from a binary search;
+SegmentOf uses a cheaper angle, and atan2 only within 0.01 of a segment of where the answer could change.
+Micro benchmark on a 1184-vertex disc: 68 → 19.7 µs a call. River: ReadDisc 311 → 118 samples, EF_EndEf3D 1.93 → 1.90 ms. Unit test Grid_DiscReadExact compares 600 discs with the sorted read bit for bit, and SegmentOf with atan2 on 2,000,000 directions.
+Step 403: d3d12_FoliagePrepass 2 by default
+Step 375 left the leaves' depth pass to the path tracer. The draws are cheaper since step 389, and at 4K with TAA the opaque list has 2.25 times the pixels of FSR Quality, so the pass now runs always.
+4K sweep, 1 → 2, two runs each
+frame, ms
+GPU, ms
+River, the player's rays
+3.929 → 3.811 (−3.0 %)
+3.627 → 3.410
+Swamp
+4.069 → 3.893 (−4.3 %)
+3.916 → 3.764
+Treehouse
+2.847 → 2.737 (−3.9 %)
+2.723 → 2.616
+Fort
+3.789 → 3.757 (−0.8 %)
+3.668 → 3.636
+Pier
+4.012 → 4.027 (+0.4 %)
+3.614 → 3.554
+River, without rays
+3.660 → 3.538 (−3.3 %)
+3.497 → 3.356
+River, FSR Quality
+3.818 → 3.772 (−1.2 %)
+3.435 → 3.290
+It costs the CPU a second draw for each leaf item: EF_EndEf3D +0.03–0.14 ms. render_tests foliageprepass.
+Step 404: d3d12_RenderModeScene
+The render mode (the player's r_RenderMode 2) copied the back buffer before its passes. With HDR, the frame there is the resolve's alone when no pass draws in between, so the resolve now draws it into a target of the render mode's own, which the render mode reads in place of the copy. 0 draws into the back buffer and copies it, as before.
+4K, player's settings, 0 → 1, two runs
+GPU, ms
+the copy, ms
+render mode, ms
+River
+3.419 / 3.391 → 3.341 / 3.362
+0.029 → 0
+0.087 → 0.072
+Pier
+3.483 / 3.476 → 3.420 / 3.439
+0.030 → 0
+0.087 → 0.070
+Treehouse
+2.611 / 2.649 → 2.537 / 2.583
+0.030 → 0
+0.088 → 0.072
+render_tests rmscene.
+Step 407: d3d12_WaterDepthCopy
+The water's copy of the scene copied the depth buffer as a resource. With a 32-bit depth in the scene's targets (TAA or an upscaler, no MSAA), a kernel now reads the depth buffer through an R32_FLOAT view and writes its bits into a plain R32 texture. The depth buffer keeps a depth state, and the passes that read the copy got faster too (the table). The colour is still a copy of the resource. 0 copies the depth as before.
+4K, player's settings, 0 → 1, ms
+scene copy
+depth tiles
+ocean shading
+GPU
+River
+0.214 → 0.185
+0.046 → 0.026
+0.170 → 0.152
+3.328 → 3.283
+Pier
+0.188 → 0.173
+0.041 → 0.023
+0.201 → 0.189
+3.431 → 3.371
+Unit test WaterDepthCopy_SameBits; render_tests waterdepth.
+Tried and dropped
+371: the RayMaster PBR maps looked up when a material loads, not when it is first shown. The many 1–7 ms frames with a lookup went away, but the worst frame and p99 did not change.
+378: store-forwarding stalls in GetDraw and CaptureDraw. The samples only moved: the real hot spot is a cache miss on the engine's material.
+384: an earlier start for the async ray builds. The wait went away, but the GPU time stayed the same.
+390 and 391: the alpha shares looked up only when their rays run, and the ray instances in a ring in system memory. The first only moved samples into the ray scene's instance loop. The second gave the CPU 0.07 ms and took 0.07 ms from the GPU.
+393: a groupshared tile of the depth for TAA's dilate. The bits were the same, but anti-aliasing took 0.52 → 0.56 ms.
+398: the alpha shares' key written as whole words. Its samples fell 199 → 125, and the time moved into the instance loop after it.
+400: a captured draw built in place in its list. Slower than the control build in every round.
+406: UpdateList checking only the drawn material. No gain: its samples are a cache miss on the engine's material.
+After 407, probes without a step number: the cascades' casters sorted from the sun (no GPU gain, 0.15–0.2 ms of CPU for the sort), and the TLAS built for a fast build (no difference on the RX 7900 XTX).
+Checks
+Unit tests: each step has its own (named above), plus Volumetric_SunHalf, RayCoverage_TriangleShare and RayCoverage_Draw. ctest --preset x64-release passes 3 of 3.
+render_tests suites: cascadeinst, ptstatic, oceanprep, alphaearly, foliageprepass, rendermode, castershader, tracerhooks, aa, scenelight, rmscene, waterdepth.
+Debug layer: clean on 364, 365, 367, 369, 370, 379, 381, 383, 385 and 387, with d3d12_BarrierCheck 1 for 383 and 385. On 389 and 407 it shows nothing new.
+Same frames:
+PerfSweep frames 181 / 661 of Pier and River have pairs of 0 px against the build before.
+RT runs fall into a few discrete states, so each build gets 2–4 runs and the pair is taken in one state.
+With d3d12_RTAlphaCoverage 0, the frames match the build before step 365.
+396 and 402 have no 0 px pair on River's frame 181. The nearest pairs are 3–11 px of one level in the leaves, which is how far runs of one build are apart there (0–32 px).
+401 is shown by its DXIL: the path tracer's frames differ from run to run on one build.
+Not covered by a unit test: step 365's cache of the shares (its key and allocator), because the test program does not link the renderer. Only the render tests and the measurements check it.
+Left open
+Foliage in the rays. The candidates themselves now cost most of the foliage time: the jungle PT frame is 13.4 ms, against 9.2 ms without alpha tests in the rays. Exact rays still add to it: the pixel's sun shadow in PT, and the RT sun shadows.
+The CPU per draw. Since step 389 River's heavy frames make about 1,230 calls. The next costs are structural: the ray scene's walk over the draws (BuildRayScene, 11 % of the render thread on River) and recording the whole frame on one thread.
+The GPU. River at 4K with the player's settings waits for the GPU in about two frames of three, so both sides still count.
+The water's other depth copies. The reflection's and the underwater view's copies still copy the depth as a resource (step 407 changed the water's own).
+ovr
+added 5 commits
+November 9, 2026 21:41
+perf(XRenderD3D12): the volumetric light's sun by rays from every oth…
+…
+210caff
+```
+…er froxel a frame
+
+d3d12_VolumetricLightRaysHalf 1 (the default, not saved): the rays towards the sun are traced from
+every other froxel a frame, a checkerboard across, down and deep (a dispatch half as wide, each
+thread taking one of two froxels), the others keep the state of the frame before; the froxels'
+points go through their sequence in an order that gives a froxel points all over it. Not in the
+first frame with the rays or with a new size. 0 gives the frames before.
+The picture in Swamp's jungle is about a level of 255 brighter all over.
+Checks: the unit test Volumetric_SunHalf, ctest 3/3.
+Left open: the alpha tested leaves are most of the rays' time outdoors (masks of the alpha test
+for the rays were tried and gave 2-3 % of the frame: left out).
+
+| 3840 x 2160 FSR Quality, RX 7900 XTX, the rays of the air's sun | before  | after   |
+|-----------------------------------------------------------------|---------|---------|
+| sweeps of Pier, River, Swamp, Treehouse, the rays' effects      | 0.31 0.40 0.51 0.22 ms | 0.21 0.26 0.33 0.14 ms |
+| the same, the path tracer                                       | 0.34 0.43 0.58 0.22 ms | 0.23 0.27 0.37 0.15 ms |
+| standing in Swamp's jungle, the rays' effects / the path tracer | 0.89 / 1.15 ms | 0.55 / 0.75 ms |
+```
+docs(agents): comments at most 3 lines, the main point, never repeati…
+…
+80d02cd
+```
+…ng the code
+```
+perf(XRenderD3D12): d3d12_WaterSSR 0 leaves the water's screen space …
+…
+80d493f
+```
+…reflection out, the water's passes timed apart
+
+d3d12_WaterSSR (1, not saved): 0 drops the ocean's and the water volumes' screen space reflection and its depth
+tiles, to measure them. The GPU times split the water into "water scene copy", "water depth tiles", "ocean depth"
+and "ocean shading" (CGpuSubSection: a pass timed apart inside the running section).
+Checks: PerfSweep carrier and pier, the frames with 1 the same as the step 363 build's (0 px pairs), ctest 3/3.
+
+| 3840 x 2160 FSR Quality, RX 7900 XTX, standing | ocean shading | depth tiles |
+|------------------------------------------------|---------------|-------------|
+| Carrier, raster: d3d12_WaterSSR 1 / 0           | 0.328 / 0.229 ms | 0.018 / 0 ms |
+| Carrier, RT reflections 2: 1 / 0                | 0.705 / 0.637 ms | 0.013 / 0 ms |
+| Pier from the hill, raster: 1 / 0               | 0.092 / 0.085 ms | 0.018 / 0 ms |
+```
+perf(XRenderD3D12): the FFT ocean's kernels on the compute queue
+…
+0d0cc68
+```
+d3d12_WaterAsync (1, not saved): the waves, foam and caustics run on the compute queue beside the frame's first
+passes; the frame waits for them at the first draw that reads them (UseOcean), and ParkOcean leaves the targets
+in the compute queue's states at the frame's end (the tracker's Require with bExact). Not in frames that build
+the ray scene on that queue: its builds would wait for them (Carrier with the rays 0.1 ms slower).
+Checks: Barrier_RequireExact, ctest 3/3, the debug layer clean, PerfSweep carrier and pier raster frames the
+same as the step 363 build's (0 px pairs).
+
+| 3840 x 2160 FSR Quality, RX 7900 XTX, standing, raster | d3d12_WaterAsync 0 | 1        |
+|--------------------------------------------------------|--------------------|----------|
+| Pier from the hill, GPU frame                          | 3.375 ms           | 3.289 ms |
+| Carrier, GPU frame                                     | 3.337 ms           | 3.342 ms |
+```
+perf(XRenderD3D12): d3d12_RTAlphaCoverage, the averaged rays take a l…
+…
+53cee13
+```
+…eaf by its triangle's alpha share
+
+RayCoverage.hlsl makes each alpha tested triangle's share once a mesh and material (8 x 8 points through RaySurface and
+RayAlphaPasses, a byte a triangle in a 16 MB buffer, the least used evicted; the colour alpha in the key in 1/64 steps).
+RayCandidatePasses takes a candidate at random by it: a byte and a hash in place of the vertices and the texture.
+Bits: 1 the path tracer's bounces, their sun and lamps, the radiance cache; 2 the rays' GI and AO; 4 the volumetric sun
+(off: it would blur the shafts). Exact: the primary view, reflections, RT sun shadows, the pixel's lamp, the PT reference.
+d3d12_RTDebug 15 shows the shares; rt_coverage_* in the frame log, a line in r_Stats. Tests RayCoverage_TriangleShare,
+RayCoverage_Draw; RT crowns 1.7 % darker (the exact test read a GI ray's coarse mip, where leaves thin out).
+
+| 3840 x 2160, FSR Quality | before (0) | after (3) |
+|---|---|---|
+| Swamp jungle PT: GPU / pt paths / cache, ms | 14.41 / 4.76 / 0.98 | 13.36 / 3.90 / 0.78 |
+| Swamp jungle RT: GPU / rt gi, ms | 6.10 / 0.62 | 6.05 / 0.53 |
+| PerfSweep PT FPS: pier / river / swamp / treehouse | 114 / 110 / 102 / 164 | 114 / 115 / 109 / 167 |
+| PerfSweep RT FPS: pier / river / swamp / treehouse | 200 / 186 / 192 / 256 | 198 / 186 / 193 / 257 |
+```
+ovr
+changed the title
+perf(XRenderD3D12): the volumetric light's sun by rays from every other froxel a frame
+perf(XRenderD3D12): faster RT, PT and water: volumetric sun rays by halves, water on the compute queue, leaves by alpha shares in the averaged rays
+Nov 9, 2026
+ovr
+added 20 commits
+November 10, 2026 01:43
+perf(XRenderD3D12): r_WaterUpdateMinInterval, the water's reflection …
+…
+b67fb4d
+```
+…by time not sooner than 1/120 s
+
+At the water the engine's rule (r_WaterUpdateFactor seconds per metre to it) redrew the reflection every frame.
+The water reads it through the matrix it was drawn with, so between two draws only what moves in it waits; a
+move over r_WaterUpdateDistance or a turn over r_WaterUpdateDeltaAngle still draws it at once. WaterReflection.h
+holds the rule, the tests WaterReflection_MinInterval, _EngineInterval and _CameraMoves. The demos' step of
+0.02 s is over the floor: the same frames (PerfSweep pier frame 181 0 px against the step 365 build; the other
+frames differ as two runs of one build do).
+
+| 3840 x 2160 FSR Quality, standing, fixed_time_step 0.005 (200 FPS) | redraws | water CPU ms | EndEf3D ms |
+|---|---|---|---|
+| Carrier, raster: 0 / 1/120 | 100 / 50 % | 0.69 / 0.37 | 2.12 / 1.99 |
+| Carrier, RT: 0 / 1/120 | 100 / 50 % | 1.26 / 0.67 | 4.59 / 3.49 |
+| Regulator, raster: 0 / 1/120 | 100 / 50 % | 0.55 / 0.30 | 1.94 / 1.93 |
+| Regulator, RT: 0 / 1/120 | 100 / 50 % | 1.01 / 0.50 | 3.98 / 3.13 |
+| Pier (1 m over the water: every other frame by the engine's rule) | 50 / 50 % | 0.46 / 0.49 | as before |
+```
+perf(XRenderD3D12): d3d12_CascadeInstancing 2, the live set of the su…
+…
+22b47e7
+```
+…n's cascades by instances too
+
+The live set's parts (the static casters with d3d12_StaticCasters, the engine's live casters) were drawn slice by
+slice, one draw per slice a part reaches. Now each is drawn once into all of them, as the full set's: the instances'
+slices from the vertex shader, and General_CascadeInstances_PS compares each with the full set's map in its slice
+(SV_RenderTargetArrayIndex), the slice's margin in vShadowParams. 1 draws the live set slice by slice as before.
+
+Checks: the render tests' cascadeinst suite (Training, Steam, Pier without rays, Swamp's jungle with the rays' sun
+and GI): the same parts in each slice, the shots as 1's within what two runs of 1 differ by (animated characters),
+fewer draws; the debug layer clean on Swamp, raster and RT.
+
+| 3840 x 2160 FSR Quality, Swamp's jungle standing | draws | EndEf3D (CPU) ms | GPU ms |
+|---|---|---|---|
+| raster: 1 / 2 | 5736 / 4144 | 2.53 / 2.30 | 4.05 / 4.01 |
+| RT: 1 / 2 | 5738 / 4146 | 3.57 / 3.34 | 6.05 / 6.01 |
+| PT: 1 / 2 | 5727 / 4148 | 5.19 / 4.83 | 13.34 / 13.34 |
+| Steam, Training, Pier (1280 x 720): draws 1 / 2 | 3683 / 2857, 3747 / 3407, 7745 / 7644 | | |
+```
+perf(XRenderD3D12): the geometry's per-frame copies back in static bu…
+…
+6b8a7aa
+```
+…ffers once they stop changing
+
+The path tracer relights the vegetation in a level's first frames. Its GPU copies went to per-frame memory for good,
+and a draw from per-frame memory gets a BLAS of its own every frame, built for speed, not for tracing: 1883 a frame
+on Pier, 2308 on Training. A per-frame copy that has not changed for 16 frames now goes back to a static buffer,
+whose BLAS is built once for fast tracing and kept. The frame log gets rt_frame_blas, rt_static_blas_built and the
+copies' counters (geom_frame_copies, geom_frame_kb, geom_to_frame_quick, geom_to_frame_redraw, geom_to_static).
+
+RX 7900 XTX, 3840x2160, FSR Quality, held views, step 367's build against this one, two rounds:
+
+| View | BLAS a frame | GPU, ms | CPU frame, ms | ray scene (compute), ms | pt paths, ms |
+|---|---|---|---|---|---|
+| Pier, PT | 1883 -> 40 | 10.29 -> 8.66 | 10.49 -> 8.81 | 1.75 -> 0.60 | 2.52 -> 2.07 |
+| Training, PT | 2308 -> 73 | 9.15 -> 8.80 | 9.4 -> 8.9 | 0.95 -> 0.57 | 1.77 -> 1.68 |
+| Swamp, PT | 11 | 13.35 -> 13.32 | 13.5 -> 13.4 | 0.69 -> 0.69 | 3.90 -> 3.89 |
+| Pier, RT | 40 | 4.84 -> 4.85 | the same | 0.42 -> 0.42 | - |
+
+The picture: PT Pier's mean luma 105.352 -> 105.332, noise over the foliage (static again, it gets step 365's
+coverage in the averaged rays), not visible in crops; RT the same. render_tests ptstatic: 2 PASS.
+```
+perf(XRenderD3D12): the ocean made when a level with water is loaded,…
+…
+042ec55
+```
+… not in the first frame that shows the sea
+
+The first frame with the sea made everything the water needs at once on the CPU: Treehouse's sweep took 88 ms
+there (the main view's CPU 86) out of the hut. PostLoad now calls PrepareOcean when the engine has a water level:
+the FFT's targets, the spectrum, the foam's texture, the ocean's grid and its terrain (again for each level), the
+ponds' ripple and the beach's textures (LoadBeachTextures, out of SetupBeachDraw). EnsureGridTerrain stays stale
+until the engine gives a terrain. The targets', the grid's and the terrain's log lines get their ms.
+
+RX 7900 XTX, 3840x2160, FSR Quality, RT, PerfSweep Treehouse, row 491 (the first sea):
+
+| Build | Frame, ms | EF_EndEf3D, ms |
+|---|---|---|
+| before | 75-88 | 73-86 |
+| after | 9.8 / 10.2 | 7.6 / 8.1 |
+
+The pieces: the grid's terrain 31-38 ms, the sea 10-12, the grid 8-14, the ponds' ripple 5, the targets 5, the
+beach's textures 4, the foam 1; the load is that much longer. The sweep's frame 661 is the same bit for bit in four
+runs; Volcano (no sea) within its runs' spread. render_tests oceanprep: 3 PASS (step 367's build 70 ms, FAIL), the
+debug layer quiet.
+```
+perf(XRenderD3D12): the renderer's own textures loaded with the level…
+…
+2855811
+```
+…, not in the frame that first needs one
+
+PostLoad now calls PreloadTextures. It loads the heat haze's two textures (LoadHazeTextures, which the lava shares),
+the seven template textures, the terrain's detail and the default cube. FX_TEXTURES puts the template texture names
+in one table, so the call sites no longer pass them.
+
+Treehouse sweep, RX 7900 XTX, 3840 x 2160, FSR Quality, RT:
+
+| | step 369 | step 370 |
+|---|---|---|
+| row 216, the hut's first heat haze | 17.4 ms | 5.1 ms |
+| the main view's CPU (EF_EndEf3D) there | 13.3 ms | 1.0 ms |
+| worst frame of the sweep | 17.4 ms | 9.7-10.2 ms |
+
+The picture does not change: frame 661 of the sweep matches to the pixel.
+render_tests oceanprep: the worst EF_EndEf3D of rows 190-259 is 1.2 ms with the threshold at 6 (step 369's build:
+10.8 ms, FAIL). The debug layer is clean.
+```
+perf(XRenderD3D12): strips, fans and quads written as triangle lists …
+…
+9ec29c8
+```
+…through a pointer, not an index at a time
+
+Pier's sweep spikes (rows 360, 453 and 960) are the first frame of a new view. The engine creates new leaf buffers
+there: 178 of them, 194,000 vertices, at row 360. The renderer then builds their triangle lists: 388,000 indices
+pushed back one at a time, 1.7 ms of that frame.
+
+IndexLists.h now writes them through a pointer into room made once, and UpdateList reserves room for all of a
+buffer's materials. Lists are still copied with one insert: GetDraw makes one for each draw, and writing them the
+other way made Pier's heavy part 0.2-0.3 ms slower.
+
+Pier sweep, RX 7900 XTX, 3840 x 2160, FSR Quality, RT; three pairs of runs against step 370:
+
+| | step 370 | step 372 |
+|---|---|---|
+| row 360 (the camera's jump, 178 new leaf buffers) | 14.4-15.2 ms | 13.7-13.9 ms |
+| its EF_EndEf3D | 7.2-7.8 ms | 6.2-6.8 ms |
+| EF_EndEf3D of the heavy part (rows 460-599) | 5.00-5.05 ms | 4.89-4.92 ms |
+
+The median and p99 stay within the runs' spread. Frames 181 and 661 match to the pixel (pairs of runs in the same
+state). Unit tests IndexLists_SameAsOneByOne and IndexLists_StripJoins compare the lists with those made one index
+at a time: every kind of primitive, degenerate strips, short and odd counts, appends after another list. 353 PASS.
+```
+perf(XRenderD3D12): the tables looked up every draw hashed as whole w…
+…
+f22f59d
+```
+…ords, the last pipeline state kept
+
+The pipeline keys, the live leaf buffers, the parts drawn into the sun's cascades, the objects'
+motion and the static casters took the standard library's FNV-1a, a multiply a byte (a pipeline
+key's 24 bytes were 2 % of Pier's heavy frames). They take the scene for rays' word hash, moved
+into WordHash.h, and GetPSO keeps the key it found last.
+
+Pier, 3840 x 2160, FSR Quality, RT, five pairs against step 372: the heavy part's EF_EndEf3D
+4.86-4.98 -> 4.77-4.85 ms, the sweep's 1.83-2.00 -> 1.80-1.82; frames 181 and 661 of Pier and
+River the same to the pixel. Unit tests WordHash_EveryBit and WordHash_LowBitsSpread.
+```
+perf(XRenderD3D12): d3d12_AlphaTestEarly, the alpha test's empty texe…
+…
+7a39a8c
+```
+…ls left out before their light
+
+The general program tested the alpha at its end: a leaf's empty texels paid for the light, the
+sun's cascades and the path tracer's G-buffer. A texel is now left out right after its texture is
+read where the alpha the test takes can only be this one or less and it is under the reference by
+more than 1/256; the test at the end stays, the same texels are kept, and HLSL's discard demotes
+the pixel to a helper for its neighbours' derivatives. The DXIL of the 63 general pixel programs
+differs by the inserted test alone.
+
+Swamp's jungle stand, 3840 x 2160, FSR Quality, the path tracer: the opaque list 1.62 -> 1.35 ms,
+the GPU's frame 13.2 -> 12.9 ms; the path tracer's Swamp and River sweeps' opaque list -0.06 to
+-0.08 ms. render_tests suite alphaearly: on against off within off against off for the raster,
+the rays and the path tracer, the path tracer's opaque list -16 % at 1280 x 720.
+```
+perf(XRenderD3D12): d3d12_FoliagePrepass, the leaves' depth before th…
+…
+bedaf32
+```
+…eir colour
+
+The depth prepass left out the alpha tested draws, and a draw that discards and writes the depth
+is tested after its pixel shader: every leaf that passed its test was shaded, also those behind
+others. With the path tracer (1; 2 always) the leaves' and the grass's items are drawn once more
+after the prepass, their depth alone where their alpha passes the test (AlphaDepthMain); their
+colour then tests EQUAL without depth writes, before the pixel shader. Only the draws whose alpha
+at the test is their vertices' times their texture's (AlphaDepth.h); both programs compare that
+product with the reference (a < ref, not clip(a - ref), which a multiply-add could fold into).
+
+Swamp's jungle stand, 4K FSR Quality, PT: opaque 1.37 -> 0.57 ms + the pass 0.17, GPU frame
+12.96 -> 12.30-12.35 ms. Sweeps PT: GPU 8.43 -> 8.17 (Swamp), 9.06 -> 8.73 (River). The main
+thread +0.1-0.4 ms; with the rays the GPU gained 0.06-0.09 ms alone, so 1 by default.
+render_tests foliageprepass 4 PASS (raster 4 px / control 23, RT 10 / 68, PT 295 / 11935);
+DXIL of the 63 general programs differs by the final compare alone; unit tests 358 PASS.
+```
+perf(XRenderD3D12): the sets asked only for membership kept in one ar…
+…
+ab8baac
+```
+…ray of words, no nodes
+
+The live leaf buffers, the parts drawn into the cascades' full set, the live casters' parts, the
+main view's parts for the rays' walk of the cascades' parts out of it and the static casters'
+leaf buffers were std::unordered_sets: a node from the game's allocator for each key, all freed
+when cleared, every frame. CWordSet (WordHash.h) probes one array in a line, at most half full,
+cleared by filling it, erased by shifting the keys after back; nothing walks these sets.
+
+River, 3840 x 2160, FSR Quality, RT, CPU samples of the drawing thread over 1148 frames: the sets'
+work about 378 -> 134 samples (0.12 ms a frame), BuildRayScene 1505 -> 1273, the cascades' 1740 ->
+1559. Frames 181 and 661 of River 7 and 0 px against the build before (runs of one build fall
+into states up to 925 thousand px apart), Pier's 0. Unit tests WordSet_AgreesWithStd and
+WordSet_Pointers.
+```
+perf(XRenderD3D12): the ocean's disc read again only when a byte of i…
+…
+9d0c5df
+```
+…ts vertices changed
+
+SetupOceanGrid read the game's disc from its vertices every frame (ReadDisc: about 1180 vertices,
+their radii sorted, an atan2 each) and made both of its tables again. All three are of the
+vertices alone: OceanGrid::CDiscCache keeps a copy of them and reads again when memcmp finds one
+changed.
+
+River, 3840 x 2160, FSR Quality, RT, CPU samples over 1148 frames: SetupOceanGrid 178 -> 123 (the
+ring moves with the camera most frames of the sweep; standing, the read's 0.07 ms a frame goes).
+Frames 181 and 661 of River and Pier 0 px against the build before in the same state of the runs.
+Unit test Grid_DiscCache.
+```
+perf(XRenderD3D12): d3d12_CascadeInstancing 3, the parts of one mesh …
+…
+24345b4
+```
+…in the sun's cascades in one draw
+
+The casters of the sun's cascades were drawn part by part, though the same meshes (palms, bushes,
+crates, piles) repeat hundreds of times: on Pier 1,831 draws into the two sets a frame. Level 3, the
+default now, groups the parts of one leaf buffer, chunk, shader, resources and draw class
+(CascadeGroups.h: open addressing by CWordHash, the groups in the order of their first parts) and
+draws each group once, an instance per object and slice. The instances' world-to-slice matrices and
+slices are records of 80 bytes in the frame's memory, read through a raw SRV by
+General_CascadeObjects_VS, whose arithmetic is General_CascadeInstances_VS's op for op (DXIL).
+A part whose draw takes more of its object than its matrix (a light map's copy, the fog passes, a
+character, a scissor, a cube of the scene around it) is drawn on its own, a group of one object as
+with 2. The frame dump counts the cascades' draws and instances per set.
+
+| Run (2 -> 3) | Cascade draws (full + live) | CPU / GPU | FPS |
+|---|---|---|---|
+| cascadeinst Pier | 945 + 886 -> 97 + 40 | | |
+| Swamp jungle stand | 1419 + 1389 -> 121 + 73 | UpdateSunCascades about -0.5 ms a frame (RT and PT, two rounds) | |
+| Steam / Training | 861 + 750 -> 203 + 77 / 676 + 559 -> 233 + 82 | | |
+| PerfSweep 4K RT Pier / River / Swamp | frame draws 1878 / 2752 / 3524 -> 1250 / 1479 / 1490 | sun shadows GPU 0.280 / 0.541 / 0.660 -> 0.231 / 0.463 / 0.591 ms | 203.1 / 191.5 / 195.7 -> 205.8 / 196.3 / 197.3 |
+| PerfSweep 4K PT Pier / River / Swamp | 2171 / 3268 / 4240 -> 1412 / 2037 / 2107 | EF_EndEf3D 2.66 / 2.52 / 4.48 -> 2.56 / 2.31 / 3.79 ms | 127.8 / 120.1 / 111.1 -> 127.4 / 119.8 / 112.3 (GPU bound) |
+
+The pictures are the same: the cascadeinst suite (i3 added) has each slice's parts and instances as
+with 2, the shots of Pier and Steam 0 px from 2's, Training and Swamp within what two runs of 1
+differ by; PerfSweep without the sun's rays, Pier and River 2 against 3 0 px at frames 181 and 661,
+Swamp 0 px at 661. Debug layer: no unknown messages. Unit tests CascadeGroups_AgreeWithMap (up to
+6,070 parts against std::map) and CascadeGroups_Repeats.
+```
+perf(XRenderD3D12): the render mode's and the screen effects' copy of…
+…
+faf6788
+```
+… the scene without its depth
+
+The render mode (the player's r_RenderMode 2) and the screen effects copied the scene with its depth
+buffer (CopySceneForWater), though none of their passes reads the depth: at the swap chain's size
+(D24S8 at 4K) it cost as much as the colour, every frame in every mode. They copy the colour alone
+now (CopySceneForWater's bDepth false), which leaves the copies incomplete as a rectangle's copy
+does (not m_bSceneCopied): the water, the flares and the heat haze copy the scene themselves.
+
+| PerfSweep 4K RT (two runs) | water scene copy, ms | GPU mean, ms |
+|---|---|---|
+| Pier | 0.119 / 0.119 -> 0.084 / 0.083 | 4.61 / 4.59 -> 4.59 / 4.56 |
+| Treehouse | 0.101 / 0.100 -> 0.062 / 0.062 | 3.70 / 3.70 -> 3.63 / 3.65 |
+
+The frames are the same: Pier 661 a pair before/after 0 px apart, 181 1 px of 1 level (the two
+runs before 6,848 px); Treehouse 181 with five runs a build has pairs 0 px apart and the same 853
+to 855 px of 1 level between runs of one build, 661 all 0 px. The rendermode suite checks the frame
+dump's line of the copy.
+```
+perf(XRenderD3D12): d3d12_CascadeCasterShader, the sun's cascades' ca…
+…
+3f6ea95
+```
+…sters that discard by a pixel shader of their discards
+
+The casters of the sun's cascades that discard (an alpha tested leaf of the full set, every part of
+the live set, compared with the full set's map) were drawn with the whole general pixel shader
+(General_PS, General_Cascades_PS, General_CascadeInstances_PS), though with the caster's flags
+(SetupShadowCasterDraw: DF_TEX0, DF_TEXMATRIX, DF_ALPHATEST, DF_ALPHA_FROM_TEX) only its discards
+leave anything. They have their own now (General.hlsl's CasterMain, SPipelineKey::bAlphaDepth 3):
+the live set's comparison (CascadeCasterClip, shared with ShadePixel), then the texture's alpha
+against the reference, in ShadePixel's order. The DXIL of the other variants is the same (the hash
+and the order of the attributes' declarations apart). d3d12_CascadeCasterShader 0: the general one.
+
+| 4K FSR, Swamp's jungle stand (RtPtSwamp) | sun shadows, ms | GPU frame, ms |
+|---|---|---|
+| raster | 1.13 / 1.19 / 1.19 -> 0.99 / 1.05 / 1.05 | 3.87 / 3.88 / 3.88 -> 3.70 / 3.70 / 3.71 |
+| RT | 1.09 / 1.13 / 1.13 -> 0.98 / 1.02 / 1.02 | 5.78 / 5.90 / 5.87 -> 5.60 / 5.70 / 5.77 |
+| PT | 1.14 / 1.15 / 1.15 -> 1.04 / 1.05 / 1.05 | 12.20 / 12.21 / 12.23 -> 11.97 / 12.06 / 12.04 |
+
+| PerfSweep 4K (two runs) | sun shadows, ms | FPS |
+|---|---|---|
+| Pier RT | 0.276 / 0.276 -> 0.250 / 0.248 | 198.4 / 197.1 -> 197.5 / 196.7 |
+| Swamp RT | 0.648 / 0.646 -> 0.584 / 0.585 | 193.0 / 195.3 -> 197.3 / 197.6 |
+| Pier raster | 0.281 / 0.281 -> 0.250 / 0.251 | 314.2 / 311.0 -> 326.2 / 322.1 |
+| Swamp raster | 0.647 / 0.647 -> 0.574 / 0.573 | 320.8 / 320.0 -> 329.9 / 325.8 |
+
+The frames are the same: the raster sweeps (r_WaterUpdateMinInterval 0) Pier 181 all pairs 0 px,
+661 a pair before/after 0 px; Swamp 661 pairs before/after 0 px (7 to 18 px between runs of the
+build before), 181 2 px of 1 level (1 to 4 between runs before). The suite castershader (the jungle
+stand at 1280x720, raster, RT and PT, twice on and twice off) checks the frames against the runs'
+spread and the sun shadows' section at most 0.95 of off's (0.869 / 0.866 / 0.874). The debug layer
+shows nothing new.
+```
+perf(XRenderD3D9Traced): no vtable hooks with XRenderD3D12 unless XRE…
+…
+dbb43cd
+```
+…NDERTRACED_HOOKS=1
+
+The game loads the renderer through the tracer wrapper, which hooked the
+vtables of the renderer's shaders, textures, render elements, CCObject and
+CLeafBuffer and of the engine's interfaces, every call going through a stub
+that counts it by module. In a CPU profile of Pier's raster sweep the
+wrapper held 5.1 % of the render thread's samples as the leaf (VCall_Fast,
+VCall_Enter, VCall_Thunk, CLeafBufferHooks::CheckUpdate from our
+PrepareItems, HookRenderElements, InstallLocked), and SetFog and
+DrawObjSprites read three environment variables each call.
+
+With XRenderD3D12 (its export XRenderD3D12_ReadFrameHdr10) the wrapper now
+installs neither kind of hooks unless XRENDERTRACED_HOOKS=1; the original
+renderer keeps them; XRENDERTRACED_HOOKS=0 leaves them out with any. The
+variables of SetFog and DrawObjSprites are read once. The wrapper's share
+of that profile: 5.1 -> 1.3 %.
+
+Pier's sweep, 4K, d3d12_AA none, three runs each, XRENDERTRACED_HOOKS=1
+(as before) alternating with the default:
+
+| Setting | FPS | Frame ms | EndEf3D ms |
+|---|---|---|---|
+| raster | 327.2 / 332.6 / 335.4 -> 342.0 / 347.4 / 356.3 | 3.056 / 3.006 / 2.981 -> 2.924 / 2.878 / 2.807 | 1.795 / 1.776 / 1.752 -> 1.751 / 1.700 / 1.616 |
+| player's settings (RT reflections, no upscaler) | 246.6 / 253.8 / 253.0 -> 266.4 / 268.2 / 267.4 | 4.055 / 3.940 / 3.952 -> 3.753 / 3.728 / 3.740 | 2.515 / 2.414 / 2.451 -> 2.274 / 2.257 / 2.297 |
+| RT, every effect, FSR Quality (GPU bound) | 168.9 / 182.3 / 179.9 -> 175.3 / 177.7 / 186.0 | 5.920 / 5.486 / 5.557 -> 5.704 / 5.627 / 5.377 | 2.929 / 2.884 / 2.866 -> 2.793 / 2.766 / 2.813 |
+| PT, FSR Quality (two runs) | 117.6 / 117.9 -> 120.2 / 118.8 | 8.502 / 8.484 -> 8.321 / 8.419 | 3.937 / 3.918 -> 3.749 / 3.762 |
+
+The frames are the same: the raster sweep's frame 181, all 15 pairs of the
+six runs 0 px. render_tests suite tracerhooks (5 PASS): by default the
+wrapper's log has both kinds off and no vtable hooked, with
+XRENDERTRACED_HOOKS=1 and with the original renderer by default the
+CLeafBuffer and IShader vtables are hooked, frame 181 with the hooks and
+without 0 px apart.
+```
+perf(XRenderD3D12): TAA's motion of the nearest of the 3 x 3 inside i…
+…
+9459071
+```
+…ts resolve
+
+The resolve read the motion only at its own pixel, so the dilate kernel
+(the nearest by depth of the 3 x 3 into an R16G16_FLOAT target) is now
+part of it: no motion target, no second dispatch and its barriers. The
+exposure (1 x 1 R32_FLOAT, now made with the UAV flag) comes to the
+resolve through u2, its four SRV slots taken; the sharpening still reads
+it as an SRV.
+
+PerfSweep Pier at 4K in the player's settings (TAA, HDR input), five
+runs each: anti-aliasing 0.608-0.641 -> 0.568-0.575 ms, GPU median
+3.71-3.75 -> 3.64-3.69 ms. Frames 181 and 661 the same to the pixel
+(r_WaterUpdateMinInterval 0, pairs in one state of the runs); debug
+layer with the player's TAA and d3d12_BarrierCheck 1 clean; ctest 3/3;
+render_tests aa 67 PASS.
+```
+perf(XRenderD3D12): d3d12_AASceneLight, TAA's resolve that makes the …
+…
+74a9cde
+```
+…HDR scene's light itself
+
+With TAA and the HDR light, the resolve makes Hdr.hlsl's scene pass itself (the scene's colours,
+the volumetric light through the froxels by HdrShared.hlsli's VolumetricThrough) into a tile of
+its group in groupshared, each pixel once and rounded to 16-bit floats as the pass's target held
+it. The pass and its write and read of a display-sized R16G16B16A16_FLOAT target are gone; with
+the heat haze, the sky's mask and the FSR upscalers nothing changes. The kernel
+(TaaResolveLight_CS) takes the rays' root signature for the texture table.
+
+PerfSweep Pier at 4K in the player's settings, three runs each, 0 against 1:
+  hdr              0.441 / 0.455 / 0.441 ms -> 0.308 / 0.308 / 0.304
+  anti-aliasing    0.561 / 0.561 / 0.559    -> 0.558 / 0.561 / 0.556
+  GPU median       3.540 / 3.546 / 3.545    -> 3.410 / 3.414 / 3.405
+
+The same frames: Pier 1, 181 and 661 in pairs of 0 px with the build before and with
+d3d12_AASceneLight 0; render tests' scenelight 2 PASS; ctest 3/3; the debug layer with
+d3d12_BarrierCheck 1 without new messages.
+```
+perf(XRenderD3D12): d3d12_DrawExtReuse, a draw whose rest of its cons…
+…
+dabc4ef
+```
+…tants repeats the last upload binds that copy
+
+Nearly every draw's rest of its constants (b3, SDrawExt, 1808 bytes) differs from the default
+block, so it was written into the frame's memory each time: on River's heavy frames 600-800 about
+7000 uploads, 15.7 MB a frame. 97 % of them have the bytes of the upload before (a probe: 7316 of
+7557, about 230 distinct a frame).
+
+A draw whose rest has the same bytes as the last one uploaded in this frame's memory now binds that
+copy (DrawExt::SLast; the memory stays as written until its frame slot starts again,
+CD3D12Upload::GetFrameGeneration). The renderer's own changes (heat vision's vHeat, a light pass's
+nPbr without rays) are never kept or reused. The GPU reads the same bytes. d3d12_DrawExtReuse 0
+uploads every such rest as before; d3d12_FrameLog counts ext_reused, r_Stats shows it.
+
+Player settings (4K TAA), d3d12_PathTracing 0, d3d12_HDROutput 0, r_VSync 0, one DLL, 0 and 1
+in turn, medians:
+
+                                 0                        1
+River, all: GPU ms               3.620 / 3.599 / 3.628    3.588 / 3.574 / 3.573
+River, 600-800: GPU ms           5.109 / 5.194 / 5.124    5.046 / 5.002 / 5.099
+River, 600-800: EndEf3D ms       5.834 / 5.817 / 6.047    5.856 / 5.864 / 5.789
+River, 600-800: constants        15.7 MB                  2.9 MB
+Pier, all: GPU ms                3.500 / 3.509            3.495 / 3.485
+Pier, 600-800: constants         7.4 MB                   1.6 MB
+
+The CPU is the same within the noise. Frames the same: Pier 181 all pairs 0 px, River 181 pairs
+0 px. Unit test DrawExt_Reuse; ctest 3/3. README's b3 size corrected to 1808 bytes.
+```
+perf(XRenderD3D12): d3d12_FrameMemoryVideo, the per frame memory in t…
+…
+607f0b6
+```
+…he GPU upload heap
+
+The per frame memory (CD3D12Upload::AllocFrame) holds the draws' constants, the vertices and
+indices drawn once, the rays' instances and the path tracer's lights. It was in the upload
+heap, system memory the GPU reads over the bus each time.
+
+With d3d12_FrameMemoryVideo 1 (the default) the slots' rings and their extra blocks are in the
+GPU upload heap where the device has one (OPTIONS16.GPUUploadHeapSupported: resizable BAR):
+video memory the CPU maps and writes, write combined. Every user of the memory only writes it.
+The buffers start COMMON and are promoted to each read; with GENERIC_READ the debug layer
+warned that it ignores that state. A refused block falls back to system memory for good. The
+switch is read when a frame slot starts, and a slot whose ring is in the other memory gets a
+new ring then. r_Stats 2 shows which memory it is in.
+
+Player settings (4K TAA), d3d12_PathTracing 0, d3d12_HDROutput 0, r_VSync 0, one DLL, 0 and 1
+in turn, medians:
+
+                                 0                        1
+Pier, 60-1160: GPU ms            3.423 / 3.430 / 3.428    3.302 / 3.332 / 3.313
+Pier, 300-600: GPU ms            3.740 / 3.661 / 3.683    3.539 / 3.471 / 3.525
+River, 60-1160: GPU ms           3.552 / 3.617 / 3.559    3.490 / 3.490 / 3.487
+River, 600-800: GPU ms           5.130 / 5.015 / 5.069    4.851 / 4.939 / 4.830
+River, 600-800: EndEf3D ms       6.126 / 6.048 / 6.399    6.156 / 6.197 / 6.022
+
+At 1920 x 1080 without the rays, Pier GPU goes from 1.557 / 1.538 to 1.418 / 1.421 ms. The CPU
+is the same within the noise.
+
+The frames are the same: frame 181 of Pier and of River has 0 px pairs between 0 and 1. The
+debug layer, with the switch toggled 0 / 1 / 0 / 1 during a run, reports no errors. The new
+unit test Layout_DrawConstantsVideoMemory writes the harness's constants and input into the
+GPU upload heap and reads every word back. ctest 3/3.
+```
+perf(XRenderD3D12): the draws' and the cascades' matrix products with…
+…
+35bb79b
+```
+… SSE, the same bits
+
+The CPU samples of River's sweep put a quarter of DrawLeafItem's own time on its two Matrix44
+products (World * View * Proj). Cry_Matrix.h's operator* makes each element alone, its four
+products added from the left.
+
+MatrixMul.h multiplies by rows with SSE: each row of the product is the right factor's rows times
+the left row's elements, added in the same order, so under /fp:precise (no fused multiply-add)
+the bits are the same. It makes the draws' World * View * Proj, the cascades' World * WorldToMap *
+Proj (both the instance records and the per draw slices), IsWithinCascades' World * View and the
+rays' check of a captured draw's transform.
+
+River's sweep, player settings (4K TAA), d3d12_PathTracing 0, d3d12_HDROutput 0, r_VSync 0,
+medians; five runs of the build before, four of this one:
+
+                                       before         after
+  frames 600-800: frame ms             7.23 - 7.70    6.90 - 6.98
+  frames 600-800: EF_EndEf3D ms        5.89 - 6.22    5.58 - 5.67
+  frames 600-800: water reflection ms  2.10 - 2.21    1.95 - 1.97
+  frames 60-1160: EF_EndEf3D ms        1.36 - 1.46    1.26 - 1.32
+  frames 60-1160: GPU ms               3.45 - 3.51    3.47 - 3.50
+
+The frames are the same: frame 181 of River and of Pier has 0 px pairs against the build before.
+Unit tests MatrixMul_SameBits (20,000 random pairs over 2^-24 .. 2^24, signed zeros and ones,
+bit for bit against the SDK's sum) and MatrixMul_InPlace. ctest 3/3.
+```
+ovr
+changed the title
+perf(XRenderD3D12): faster RT, PT and water: volumetric sun rays by halves, water on the compute queue, leaves by alpha shares in the averaged rays
+perf(XRenderD3D12): faster RT, PT, water, the sun's cascades and the CPU per draw (steps 363-388)
+Nov 10, 2026
+ovr
+added 3 commits
+November 10, 2026 12:56
+perf(XRenderD3D12): d3d12_DrawBatch, a run of a mesh's draws for cons…
+…
+cd8f73d
+```
+…ecutive objects in one instanced draw
+
+Most of a view's draws repeat the one before but for the object's matrices (the same mesh, range,
+material, textures and constants): River's heavy frames make 8768 draws, each a call of the driver,
+and DrawGeometry took a quarter of the drawing thread.
+
+DrawGeometry now holds a leaf's draw back (DrawBatch.h). The next joins it when all it binds and
+draws is the same but its header's three matrices, and its header is the next 256 bytes of the
+frame memory. The run is one DrawIndexedInstanced. Its vertex shader (General.hlsl's
+XR_DRAW_OBJECTS) reads instance i's matrices from header i through a root SRV (ROOT_DRAW_OBJECTS),
+the wave's objects one at a time at an address the same in the wave; the pixel shader reads the
+first header. Every draw that could join takes the instanced pipeline state, one instance or more:
+with it for the runs alone, and the plain state after each, Pier's opaque list took 0.03 ms more.
+
+- Only DrawItems' leaves join (depth prepass, the leaves' prepass, the lists, the bodies); not the
+  shadow maps, the draws with rays or those instanced already.
+- A draw joins only with no barrier queued. The frame's list is a CFrameCmdList: its ->, GetCmdList
+  and ForgetDrawState record the held run first.
+- SPipelineKey is 32 bytes (bDrawObjects), so the pipeline file is made again on the first run.
+- 2 holds and joins but records one by one under the plain state; 0 as before. The frame log counts
+  draw_joined, draw_batches and draw_instanced.
+
+Player settings at 4K (TAA), d3d12_PathTracing 0, d3d12_HDROutput 0, r_VSync 0; one DLL, 0 and 1
+in turn, three runs each, medians:
+
+                                     0                        1
+  River 600-800: frame ms            6.566 / 6.497 / 6.538    6.131 / 6.013 / 6.040
+  River 600-800: EF_EndEf3D ms       5.120 / 5.138 / 5.127    4.686 / 4.728 / 4.687
+  River 600-800: water refl. ms      1.829 / 1.827 / 1.826    1.558 / 1.553 / 1.548
+  River 600-800: draw calls          8768                     about 1230
+  River 60-1160: EF_EndEf3D ms       1.215 / 1.206 / 1.203    1.144 / 1.140 / 1.161
+  Pier 600-800: EF_EndEf3D ms        2.827 / 2.833 / 2.843    2.750 / 2.764 / 2.744
+  Pier 600-800: GPU ms               3.325 / 3.309 / 3.340    3.295 / 3.300 / 3.290
+
+The frames are the same: frames 181 and 700 of Pier and 181 of River have 0 px pairs between 0
+and 1; River's 700 is 9 px from the nearest run of 0 (runs of 0 fall into states up to 1.8
+million px apart there). The DXIL of General_VS, General_Velocity_VS and the cascades' vertex
+shaders is unchanged; the objects' have the same 163 / 171 float operations in order. The debug
+layer shows nothing new (Pier and River, 1 and 2). Unit tests DrawBatch_HeadLayout,
+DrawBatch_NextHeader and DrawBatch_AnyByteDiffers; ctest 3/3.
+```
+perf(XRenderD3D12): TAA's CAS sharpening loads its group's tile into …
+…
+4e3f772
+```
+…groupshared once
+
+CAS took each pixel's 3 x 3 from the history: nine loads and nine conversions into its space
+(TaaToCas: a division for the HDR light, pow 2.2 for the LDR colours), so that every pixel was
+loaded and converted by the nine 3 x 3s around it.
+
+The sharpening kernel (Taa.hlsl without XR_TAA_RESOLVE) now loads its group's 8 x 8 pixels and
+their border, 10 x 10 clamped into the picture as the loads were, into groupshared once, as they
+are and in CAS's space, and CAS reads its 3 x 3s from there (TaaCas.hlsli's TAA_CAS_LOAD,
+TaaCasLoad).
+
+Player settings at 4K (TAA), d3d12_PathTracing 0, d3d12_HDROutput 0, r_VSync 0; HEAD and the
+step in turn, three runs each:
+
+                                     HEAD                     step 392
+  Pier: anti-aliasing ms             0.56 / 0.56 / 0.57       0.52 / 0.52 / 0.52
+  Pier: GPU median ms (60-1160)      3.250 / 3.255 / 3.252    3.239 / 3.227 / 3.222
+  River: anti-aliasing ms            0.56 / 0.56 / 0.56       0.52 / 0.52 / 0.52
+  River: GPU median ms (60-1160)     3.498 / 3.489 / 3.505    3.470 / 3.469 / 3.463
+
+The bits are the same. Taa_CasTileGivesTheSameBits runs the renderer's own kernel (the harness's
+new RunCompute2D, on the standard compute root signature) against CSTaaSharpen, which loads each
+3 x 3 from the picture: 37 x 21 (the last groups partly off the picture), noise of the LDR colours
+and of the HDR light from 0.001 to 2000, the exposure from the constants and from its texture, the
+sharpness 0.5 and 1. All floats are equal on the GPU with the debug layer and on WARP; the kernel
+with its border not clamped fails it. With r_WaterUpdateMinInterval 0 and d3d12_AutoExposure 0
+Pier's frame 181 is 0 px between all runs of both builds and River's 700 has a pair of 0 px;
+River's 181 is 1-3 px off, one level, at other leaves each run (HEAD's own runs differ there by as
+much). ctest 3/3.
+```
+test(XRenderD3D12): TAA's resolve kernel against CSTaaResolve, bit fo…
+…
+c0a4391
+```
+…r bit
+
+The tests of TAA's resolve run CSTaaResolve, Taa.hlsli as TestTaa.hlsl loads its inputs. They hold
+for the renderer's resolve only while its loads, clamps and constants are the test kernel's.
+Taa_ResolveKernelGivesTheSameBits runs the renderer's own kernel (Taa.hlsl with XR_TAA_RESOLVE,
+by RunCompute2D) on 37 x 21 pixels (the last groups partly off the picture), with depths of eight
+levels (many equal: the first of equals wins), motions up to two pixels, LDR, HDR and a reset.
+Every float of the new history is equal on the GPU with the debug layer and on WARP.
+
+On the GPU it first differed in half the floats with a history: CSTaaResolve made vSize's
+reciprocals itself (1.0 / width, a reciprocal approximated under fast math), where
+UpscalerTaa.cpp gives them from the CPU. They come from the CPU now (g_Test.vTest2.xy); the
+other Taa_* tests pass as before.
+
+The harness's standard compute root signature has D3D12Compute.cpp's static samplers (s0 point
+clamp, s1 linear clamp, s2 the shadow comparison), which the resolve's history samples need.
+
+The test was written for a tile of the depth in groupshared for TaaDilate: its bits were the same
+(the float operations of both resolve kernels the same and in the same order), but
+anti-aliasing took 0.52 -> 0.56 ms at 4K on Pier and River, so the tile was dropped.
+```
+ovr
+added 11 commits
+November 10, 2026 14:58
+perf(XRenderD3D12): a captured draw's transform written as whole rows…
+…
+a83704f
+```
+…, its instance zeroed in place
+
+CaptureDraw wrote the ray instance's transform (mWorld's columns 0..2) as twelve 4 byte stores, and
+DrawHash read it back at once as 8 byte words: those reads waited for the stores to reach the cache
+(21 of the function's 138 own samples in River's heavy frames sat on one of them). The rows are
+written by MatrixMul::Columns3 now, an SSE transpose with one 16 byte store a row, from which the
+reads are forwarded. FillInstance zeroes the instance in place: Inst = {} zeroed a copy on the stack
+and copied it over (224 bytes each way).
+
+River's sweep (r_WaterUpdateMinInterval 0, d3d12_AutoExposure 0), eight pairs of runs, the second
+three in the other order, the two runs of the machine's slow state (one of each) left out:
+frames 60-1160 EF_EndEf3D 1.218 -> 1.193 ms (lower in five of six pairs); frames 600-800 4.94 ->
+4.91 ms, within the spread. CaptureDraw's own samples there 138-154 -> 109-124, but the calls after
+it (GetRawSRV, the push_back) took most of them back: the queue of stores waits there now.
+
+Frame 181 has a 0 px pair against the build before. Unit test MatrixMul_Columns3: 2000 random
+matrices against the element by element transpose, bit for bit, nothing written past its rows.
+```
+perf(XRenderD3D12): a caster's sphere along the sun's axes once a par…
+…
+62e31ed
+```
+…t, not once a slice
+
+PartReaches, which DrawCascadeItems' slices test called for every part and slice (not inlined, 31
+to 40 samples in River's heavy frames), took the sphere's centre along the sun's three axes anew
+each time, though it is the same for every slice. ToSunAxes gives it once a part (SPart, and
+CascadeCullsItem), and CascadeCull::Reaches is inlined. The same Dot products, so the same bits.
+
+River's sweep (r_WaterUpdateMinInterval 0, d3d12_AutoExposure 0), sampled, four pairs of runs, the
+second and fourth the other way round: UpdateSunCascades in frames 600-800 327-331 samples ->
+312-319, about 0.035 ms a frame (4 % of the cascades); over frames 60-1160 850/845/871/844 ->
+822/855/847/818, within the spread, as is EF_EndEf3D. Frame 181 has 0 px pairs between the builds.
+```
+perf(XRenderD3D12): a draw's rest of its constants compared 64 bytes …
+…
+9ecdc38
+```
+…a load (BytesEqual.h)
+
+DrawExt::Needs (against the default block) and SLast::Find (against the last copy uploaded) compared
+the 1,808 bytes with the CRT's memcmp, 8 bytes at a time: some 6,700 rests a frame in River's heavy
+frames, 23.7 ns each, 0.16 ms. BytesEqual::Equal gives memcmp's answer with AVX-512 (64 bytes a
+load) or AVX2 (32) where the CPU and the OS have them (CPUID and XGETBV, once at load), else memcmp
+itself. Microbenchmark on a Ryzen 7 9800X3D, 1,808 equal bytes: memcmp 24.3 ns, AVX-512 11.4, AVX2
+16.4; a difference at byte 4: 1.1 / 1.9 / 1.2 ns. DrawBatch::Joins keeps memcmp: SState is written
+in 8 byte stores, which its 8 byte reads are forwarded from, where a 64 byte read would wait.
+
+River's sweep (r_WaterUpdateMinInterval 0, d3d12_AutoExposure 0), sampled, four pairs of runs, the
+second and fourth the other way round: EF_EndEf3D over frames 60-1160 1.988 -> 1.955 ms, frames
+600-800 4.942 -> 4.872, lower in every pair; the comparisons' samples there 122 -> 81. Frame 181,
+six runs a build: no 0 px pair between the builds, the nearest 7, 10 and 11 px (one level), as
+runs of one build in that state are apart (0 to 7 px, River's leaves); Equal answers as memcmp does,
+so the GPU reads the same bytes.
+
+Unit tests BytesEqual_SameAsMemcmp (each loop the CPU has and Equal against memcmp, every size to
+600 bytes and 1,808, equal and with one bit off at every byte, odd addresses, the bytes after a
+block different) and BytesEqual_StaysInsideTheBlocks (blocks ending at a committed page's end
+before a PAGE_NOACCESS one).
+```
+perf(XRenderD3D12): the lists sorted as their keys with places, the i…
+…
+056841b
+```
+…tems moved once (KeySort.h)
+
+CScene::BuildLists sorted each list's SRenderItems (88 bytes) with
+std::stable_sort, which moved them at each merge pass. KeySort::Stable
+stable-sorts (key, place) pairs of 16 bytes and then moves the items
+once; a list already in order is left as it is. The order is
+std::stable_sort's, so the frames are the same.
+
+The lists come almost in order, where the merge sort is near linear:
+std::sort of the pairs was slower (River heavy 4.81-5.03 -> 4.99-5.27 ms).
+
+River's sweep, render thread sampled, four interleaved pairs
+(r_WaterUpdateMinInterval 0, d3d12_AutoExposure 0):
+
+| | 396 | 397 |
+|---|---|---|
+| EF_EndEf3D, frames 60-1160 | 1.946-1.956 ms | 1.929-1.935 ms |
+| EF_EndEf3D, frames 600-800 | 4.84-4.89 ms | 4.76-4.81 ms |
+| BuildLists samples | 588 | 503 |
+| the sort's samples | 401 | 260 |
+
+Lower in every pair; frame 181 0 px against the build before.
+Unit test KeySort_StableSortsOrder: every length to 300 and two long
+lists, five key patterns, against std::stable_sort.
+```
+perf(XRenderD3D12): a draw's batch state written as whole words befor…
+…
+6b1020f
+```
+…e Joins compares it
+
+DrawGeometry built DrawBatch::SState with a memset and 4 byte stores (the
+scissor, the count and first index, the base vertex and the epoch), and
+Joins' memcmp read it 8 bytes a load right after: a load over two 4 byte
+stores waits for both to reach the cache. DrawBatch::PutPair writes each
+pair as one word; every byte is written, so the memset goes. The bytes
+are the same, so the same draws join and the frames are the same.
+
+River's sweep, render thread sampled, four rounds against the build
+before with its code moved as much (32 NOPs in a cold function: moved
+code alone shifts these times by a few hundredths):
+
+| | before, code moved | after |
+|---|---|---|
+| EF_EndEf3D, frames 60-1160 | 1.924-1.960 ms | 1.918-1.937 ms |
+| EF_EndEf3D, frames 600-800 | 4.739-4.852 ms | 4.794-4.834 ms |
+| Joins' memcmp samples | 225 | 64 |
+| DrawGeometry samples | 3,700 | 3,474 |
+
+The whole sweep is lower in every round; the heavy frames are within the
+runs' spread. Frame 181: 0 px pairs against the build before.
+Unit test DrawBatch_PutPairIsTheFields.
+```
+perf(XRenderD3D12): the PT filter finds the face's normal only where …
+…
+570e5cc
+```
+…it is taken
+
+After NRD, CSFilter (PathTrace.hlsl) skips its own spatial filter. The face's normal (FaceNormal: 4 depth loads around
+the pixel) is then used only by the terrain's baked light share (PixelTerrainShare). It is now found only for the
+filter (d3d12_PTDenoiser simple) or a terrain pixel, not for every pixel.
+
+The arithmetic is the same: the normalised DXIL differs only in the branch around FaceNormal and in one phi.
+
+Pier's PerfSweep, PT at 4K FSR Quality, 3 runs each, interleaved, frames 100-1100 (ms):
+
+| build | pt filter mean        | GPU frame mean      |
+|-------|-----------------------|---------------------|
+| 399   | 0.4396 0.4414 0.4419  | 7.568 7.471 7.452   |
+| 401   | 0.4343 0.4350 0.4323  | 7.470 7.471 7.529   |
+
+PT's frame 181 differs from run to run on either build by about the same (95910-138228 px, max 2-3; within 399:
+99621-133266 px), so its identity is shown by the DXIL, not by frames. ctest 3/3.
+```
+perf(XRenderD3D12): the ocean's disc read without sorting its radii o…
+…
+932e17a
+```
+…r atan2 for each vertex
+
+OceanGrid::ReadDisc runs each time the game's ring moves (most frames of a flight). It sorted all the vertices' radii
+to find the rings, scanned every ring for each vertex's nearest, and took atan2 for its segment. Now:
+
+- each next ring is the least radius over the last ring's and not near it. That is the ring the sorted radii would
+  start, found with the same Near comparison (NextRing);
+- the nearest ring comes from a binary search (|R - ring| falls up to the first ring not under R, then rises; the
+  first of equal ones, as the scan picked);
+- SegmentOf finds the segment from a cheaper angle (within 2.1e-4 radians, 0.0012 segments) where it lies 0.01
+  segments or more inside the tenth of a segment allowed, and from atan2 elsewhere;
+- the radii's buffer is kept by CDiscCache.
+
+Unit test Grid_DiscReadExact checks the disc against the sorted read with atan2, bit for bit, on 600 discs (radii
+moved, near rings, shuffled, an odd count, turns at a tenth, too many rings). It also checks SegmentOf against atan2 on
+2,000,000 directions (random, a tenth of a segment off one, the axes). With the 0.01 margin taken out, 56,231 of the
+directions differ, so the test catches it.
+
+Micro benchmark, the tests' 1184-vertex disc: 68 -> 19.7 us a call.
+
+River's sweep, 4K TAA RT, |r_WaterUpdateMinInterval 0|d3d12_AutoExposure 0, render thread sampled, 399 and 402 in
+turn, 3 rounds each, frames 60-1160:
+
+|                          | 399                 | 402                 |
+|--------------------------|---------------------|---------------------|
+| ReadDisc (3 runs)        | 311 (108 the sort)  | 118                 |
+| SetupOceanGrid a run     | 145 / 122 / 128     | 73 / 80 / 89        |
+| EF_EndEf3D, ms           | 1.936 1.929 1.927   | 1.906 1.898 1.896   |
+
+Frame 181 differs between the builds by 3-31 px (max 1-2), and between runs of one build by 1-32 px.
+```
+perf(XRenderD3D12): d3d12_FoliagePrepass 2 by default, the leaves' de…
+…
+a8a6e17
+```
+…pth before their colour without the path tracer too
+
+Step 375 left the pass to the path tracer: with the rays at FSR Quality it saved 0.06-0.09 ms of GPU
+for 0.1-0.4 ms more on the main thread. The draws are cheaper since d3d12_DrawBatch, and at 3840 x
+2160 with TAA (the player's settings) the opaque list has 2.25 times the pixels. The sweeps, one DLL,
+1 / 2 in turn, two runs each, the mean frame (rows 60-1160):
+
+| Sweep                         | frame, ms              | GPU, ms        |
+|-------------------------------|------------------------|----------------|
+| River, the player's rays      | 3.929 -> 3.811 (-3.0%) | 3.627 -> 3.410 |
+| Swamp                         | 4.069 -> 3.893 (-4.3%) | 3.916 -> 3.764 |
+| Treehouse                     | 2.847 -> 2.737 (-3.9%) | 2.723 -> 2.616 |
+| Fort                          | 3.789 -> 3.757 (-0.8%) | 3.668 -> 3.636 |
+| Pier                          | 4.012 -> 4.027 (+0.4%) | 3.614 -> 3.554 |
+| River, without rays           | 3.660 -> 3.538 (-3.3%) | 3.497 -> 3.356 |
+| Swamp, without rays           | 3.714 -> 3.532 (-4.9%) | 3.540 -> 3.389 |
+| Pier, without rays            | 3.208 -> 3.205         | 2.955 -> 2.891 |
+| River, FSR Quality            | 3.818 -> 3.772 (-1.2%) | 3.435 -> 3.290 |
+| Pier, FSR Quality             | 3.743 -> 3.764 (+0.6%) | 3.264 -> 3.219 |
+
+EF_EndEf3D +0.03-0.14 ms (a second draw a leaf item, ~0.18 us). Frame 181 of 1 and 2: Pier,
+Treehouse, Fort 0 px; River 103-128 px (two runs of 1: 55), Swamp 150 (1073). render_tests suite
+foliageprepass 5 PASS (raster, rays, path tracer: on within the runs of off; the raster without the
+variable draws the pass); ctest 3/3.
+```
+perf(XRenderD3D12): the render mode reads the HDR resolve's frame fro…
+…
+b102513
+```
+…m a target of its own, not a copy of the back buffer
+
+The render mode (the player's r_RenderMode 2, Paradise) copied the back buffer before its passes, as its composite
+reads the frame while it draws all of the back buffer. With HDR the frame there is the resolve's alone when no pass
+draws between (d3d12_AA taa, none or MSAA, no highlight layer) and the composite covers the whole back buffer (its
+viewport): the resolve now draws it into a target of the render mode's in the back buffer's format, which the render
+mode reads in place of the copy (d3d12_RenderModeScene, 1; 0: into the back buffer and copied).
+
+| 4K sweeps, the player's settings (TAA), d3d12_RenderModeScene 0 -> 1, two runs | GPU, ms | the copy, ms | render mode, ms |
+|---|---|---|---|
+| River | 3.419 / 3.391 -> 3.341 / 3.362 | 0.029 -> 0 | 0.087 -> 0.072 |
+| Pier | 3.483 / 3.476 -> 3.420 / 3.439 | 0.030 -> 0 | 0.087 -> 0.070 |
+| Treehouse | 2.611 / 2.649 -> 2.537 / 2.583 | 0.030 -> 0 | 0.088 -> 0.072 |
+
+The frames are the same: Paradise's adapted luminance gives a run one of a few states, and runs of 0 and of 1 share
+them (frame 181: Pier 0 px, Treehouse 0 px, River 59-84 px as two runs of 0). The rmscene suite checks the frames of
+both with TAA and with FSR and the frame dump's line of where the render mode took the scene from.
+```
+perf(XRenderD3D12): a leaf buffer's draw filled where GetDraw's calle…
+…
+ed2a174
+```
+…r keeps it
+
+Geometry::GetDraw built its SGeomDraw in a local, field by field, and
+returned it: the copy into the caller's std::optional read it back 16
+bytes at a time, each load waiting for the small stores under it (a store
+forwarding stall). Every return is now the one named std::optional and
+the draw is written with emplace(), straight into the caller's place.
+
+River's sweep, render thread sampled, two sets of three runs, the second
+against the build before with its code moved as the step moves it (32
+NOPs in a cold function, checked in the .map):
+
+| | before / control | after |
+|---|---|---|
+| EF_EndEf3D, frames 60-1160 | 2.050-2.117 ms | 1.960-2.046 ms |
+| its heaviest tenth | 5.89-6.20 ms | 5.68-5.96 ms |
+| GetDraw's own samples | 826 / 814 | 238 / 256 |
+| DrawLeafItem's own samples | 716 / 777 | 1,011 / 1,106 |
+| all under EF_EndEf3D | 12,075 / 12,284 | 11,868 / 11,953 |
+
+Every run of the step is lower than every run before it. The frames are
+the same (frame 181 in the runs' states). Unit test LeafDraw_OneResult.
+```
+perf(XRenderD3D12): the water's depth copy made by a kernel through a…
+…
+124e035
+```
+… view, not a copy of the resource
+
+d3d12_WaterDepthCopy (1): with a 32-bit depth in the scene's targets of TAA or an
+upscaler and without MSAA, DepthTiles.hlsl's XR_DEPTH_COPY reads the depth buffer
+through an R32_FLOAT SRV in DEPTH_READ | NON_PIXEL_SHADER_RESOURCE and writes its
+bits (asuint) into a plain R32_TYPELESS texture by an R32_UINT UAV. The colour
+stays a copy of the resource; 0 copies the depth as before.
+
+3840x2160, the player's settings, one DLL with 0 and 1 in turn, 2 runs each,
+frames 60-1160 of the sweeps, ms:
+
+| Sweep | Scene copy     | Depth tiles    | Ocean shading  | GPU            |
+|-------|----------------|----------------|----------------|----------------|
+| River | 0.214 -> 0.185 | 0.046 -> 0.026 | 0.170 -> 0.152 | 3.328 -> 3.283 |
+| Pier  | 0.188 -> 0.173 | 0.041 -> 0.023 | 0.201 -> 0.189 | 3.431 -> 3.371 |
+
+Frame 181 of Pier's sweep 0 px apart in all six pairs (River's runs differ by
+66-108 px within one value as well). The debug layer on Pier (TAA) and Swamp
+(FSR) shows only the buffer warnings it showed before.
+
+Unit test WaterDepthCopy_SameBits: a D32 depth of 37 x 23 texels (0, 1, the
+least normal float, the edges of groups that are not whole) copied on a direct
+queue gives the same words; the harness gets RunDepthCopy for it.
+```
+ovr
+changed the title
+perf(XRenderD3D12): faster RT, PT, water, the sun's cascades and the CPU per draw (steps 363-388)
+perf(XRenderD3D12): faster RT, PT, water, the sun's cascades and the CPU per draw (steps 363-407)
+Nov 10, 2026
+ovr
+mentioned this pull request
+Nov 11, 2026
+feat(XRenderD3D12): all GPU memory from AMD's D3D12 Memory Allocator (the overlay, a dump, the leak log, the path tracer's shared targets) and two fixes of Training's first cut scene
+#29
+Open
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

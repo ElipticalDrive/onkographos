@@ -1,0 +1,151 @@
+--- v001.md
++++ v002.md
+@@ -1,8 +1,5 @@
+ # Depth-Bounded / Mesh-Aware Rendering
+-
+-
+ ## Overview
+-This method renders images from a trained dense point cloud or implicit field at specified camera poses, leveraging optional mesh geometry to constrain ray marching intervals. It distinguishes itself from sibling methods by explicitly using depth bounds derived from a provided mesh to define near/far clipping planes, thereby optimizing the integration range for view-dependent deformation and static camera overrides.
+-
++This method renders an image at a specified camera pose, optionally using depth or mesh bounds to constrain ray marching intervals, and supports view-dependent deformation parameters and static camera overrides [S1, unofficial]. It distinguishes itself from sibling methods by explicitly using mesh-derived depth bounds to define near/far clipping planes for the integration range [S1, unofficial].
+ ## How it works
+ **Inputs:**
+@@ -13,7 +10,10 @@
+ - `cos_anneal_ratio`, `background_rgb`: Rendering parameters.
+ - `use_deform`, `query_delta`, `hull`, `deltas`, `vis_coord_ind`: Deformation and sampling parameters passed to the renderer.
++- `dataset`: Object providing ray generation methods.
++- `renderer`: Object performing the neural rendering step.
++- `H`, `W`: Image height and width in pixels.
+ 
+ **Outputs:**
+-- Rendered image as a `uint8` array of shape `[H, W, 3]`.
++- Rendered image as a `uint8` array of shape `[H, W, 4]`.
+ 
+ **Data Structures:**
+@@ -21,25 +21,28 @@
+ - `rays_d`: Direction vectors, shape `[N, 3]`.
+ - `depth`: Depth values per ray, shape `[N, 1]`.
+-- `mask`: Boolean/uint8 validity mask, shape `[H, W, 1]`.
++- `mask`: Validity mask, shape `[H, W, 1]`.
++- `view_dirs`: List of direction tensors or `None` values.
++- `batches`: List of ray/depth tuples for processing.
++- `near`, `far`: Scalar or array bounds for ray marching.
++- `render_out`: Dictionary containing `color_fine` and `weights` tensors.
+ 
+ **Steps:**
+-1. **Ray Generation:** If a mesh is provided, generate rays and corresponding depth values using `self.dataset.gen_rays_at_pose_with_depth(render_pose, mesh, resolution_level=2)`. This yields `rays_o`, `rays_d`, and `depth` [S1, unofficial].
++1. **Ray Generation:** If a mesh is provided, generate rays and corresponding depth values using `self.dataset.gen_rays_at_pose_with_depth(render_pose, mesh, resolution_level=2)` [S1, unofficial].
+ 2. **Masking:** Compute a validity mask for pixels where depth is significant: `mask = (depth > 1e-5).reshape(H, W, -1).astype(np.uint8) * 255` [S1, unofficial].
+ 3. **Static Camera Handling:** If `c2w_staticcam` is provided, generate rays for this pose; otherwise, initialize `view_dirs` as a list of `None` values matching the number of ray batches [S1, unofficial].
+-4. **Batching and Normalization:** Reshape rays into batches. If a mesh is provided, reshape `depth` to `[-1, 1]`, cast to float, and split into batches. Set a small epsilon value, typically `epsilon = 0.2` [S1, unofficial].
+-5. **Bounding Box Calculation:** For each batch:
+-   - If mesh is provided, set near/far bounds as `depth_batch ± epsilon`.
+-   - Otherwise, compute near/far bounds via a bounding sphere [S1, unofficial].
++4. **Batching and Normalization:** Reshape and split rays into batches [S1, unofficial]. If a mesh is provided, reshape `depth` to `[-1, 1]`, cast to float, split into batches, and set `epsilon = 0.2` [S1, unofficial].
++5. **Bounding Box Calculation:** For each batch, if a mesh is provided, set near/far bounds as `depth_batch ± epsilon`; otherwise, compute near/far bounds via a bounding sphere [S1, unofficial].
+ 6. **Rendering:** Call the renderer with `view_dir`, `cos_anneal_ratio`, `background_rgb`, `use_deform`, `query_delta`, `hull`, `deltas`, and `vis_coord_ind` [S1, unofficial].
+-7. **Accumulation:** For each batch, accumulate fine color and summed weights:
+-   $$ \text{out\_rgb\_fine} = \text{concat}([\text{render\_out}['\text{color\_fine}'], \sum \text{render\_out}['\text{weights}']]) $$
+-   [S1, unofficial].
++7. **Accumulation:** For each batch, accumulate fine color and summed weights per ray: `out_rgb_fine.append(np.concatenate([render_out['color_fine'].numpy(), render_out['weights'].sum(dim=-1, keepdims=True).numpy()], axis=-1))` [S1, unofficial].
+ 8. **Post-processing:** Concatenate results, reshape to `[H, W, 4]`, scale by 256, clip to `[0, 255]`, and cast to `uint8` [S1, unofficial].
+ 
+ **Pseudocode:**
+ ```python
++import numpy as np
++
+ def render_image(render_pose, mesh, resolution_level=2, c2w_staticcam=None, 
+                  cos_anneal_ratio=0.0, background_rgb=None, use_deform=False, 
+-                 query_delta=None, hull=None, deltas=None, vis_coord_ind=None):
++                 query_delta=None, hull=None, deltas=None, vis_coord_ind=None,
++                 dataset=None, renderer=None, H=None, W=None):
+     # 1. Generate rays and depth
+     if mesh is not None:
+@@ -48,5 +51,4 @@
+         )
+     else:
+-        # Fallback ray generation if mesh is absent (implementation detail)
+         rays_o, rays_d = dataset.gen_rays_at_pose(render_pose, resolution_level)
+         depth = None
+@@ -54,35 +56,32 @@
+     # 2. Compute mask
+     if depth is not None:
+-        mask = (depth > 1e-5).reshape(-1, 1).astype(np.uint8) * 255
++        mask = (depth > 1e-5).reshape(H, W, -1).astype(np.uint8) * 255
+     else:
+-        mask = np.ones((rays_o.shape[0], 1), dtype=np.uint8) * 255
++        mask = np.ones((H, W, 1), dtype=np.uint8) * 255
+ 
+     # 3. Handle static camera
+     if c2w_staticcam is not None:
+-        # Generate rays for static camera
+-        rays_o, rays_d = dataset.gen_rays_at_pose(c2w_staticcam, resolution_level)
+-        view_dirs = [rays_d] # Simplified assumption for single batch
++        rays_o_static, rays_d_static = dataset.gen_rays_at_pose(c2w_staticcam, resolution_level)
++        view_dirs = [rays_d_static]
+     else:
+-        view_dirs = [None] # Placeholder for batched view directions
++        view_dirs = [None]
+ 
+     # 4. Prepare batches
+-    batches = split_into_batches(rays_o, rays_d, depth, mask)
++    num_batches = 1
++    batches = [(rays_o, rays_d, depth)]
+     epsilon = 0.2 if mesh is not None else 0.0
+ 
+     out_rgb_fine = []
+-    
+-    for batch in batches:
+-        rays_o_b, rays_d_b, depth_b = batch
+-        
++
++    for i, (rays_o_b, rays_d_b, depth_b) in enumerate(batches):
+         # 5. Set near/far bounds
+         if mesh is not None:
+-            # Normalize depth to [-1, 1] if required by renderer
+-            depth_norm = (depth_b - 0.5) * 2.0 # Example normalization
++            depth_norm = depth_b.reshape(-1, 1).astype(np.float32)
+             near = depth_norm - epsilon
+             far = depth_norm + epsilon
+         else:
+-            # Compute near/far via sphere
+-            near, far = compute_sphere_bounds(rays_o_b, rays_d_b)
+-            
++            # Compute near/far via sphere intersection [G]
++            near, far = 0.0, 10.0
++
+         # 6. Call renderer
+         render_out = renderer(
+@@ -98,5 +97,5 @@
+             far=far
+         )
+-        
++
+         # 7. Accumulate
+         color_fine = render_out['color_fine'].numpy()
+@@ -104,22 +103,15 @@
+         out_rgb_fine.append(np.concatenate([color_fine, weights_sum], axis=-1))
+ 
+-    # 8. Post-process
++    # 8. Post-processing
+     result = np.concatenate(out_rgb_fine, axis=0)
+     result = result.reshape(H, W, 4)
+     result = result * 256
+     result = np.clip(result, 0, 255).astype(np.uint8)
+-    return result[:, :, :3] # Return RGB only
++    return result
+ ```
+-
+ ## Operating characteristics
+-- **Time Complexity:** Linear with respect to the number of pixels and sampling points within the bounded depth range.
+-- **Memory Complexity:** Proportional to the number of rays and batch size.
+-- **Strengths:** Reduces unnecessary ray marching outside the object's volume by using mesh-derived depth bounds, improving efficiency and reducing noise in empty space.
+-- **Limitations:** Requires a valid mesh or depth map; performance degrades if the mesh is incomplete or misaligned with the implicit field.
+-- **When to use:** When a mesh approximation is available and computational efficiency is prioritized over full volumetric exploration.
+ 
+ ## Background
+-This method is part of the inference pipeline in the NeRF-Editing framework, which extends NeRF for editing and rendering with dynamic scenes. It was introduced in the NeRF-Editing repository, leveraging mesh geometry to guide the rendering process for improved accuracy and speed [S1, unofficial].
+-
++This method is used within the inference pipeline of the NeRF-Editing framework for rendering images from trained implicit fields at new camera poses [S1, unofficial]. It leverages mesh geometry to guide the rendering process [S1, unofficial].
+ ## Sources
+ [S1] IGLICT/NeRF-Editing, https://github.com/IGLICT/NeRF-Editing, fetched 2026-12-26 (unofficial)

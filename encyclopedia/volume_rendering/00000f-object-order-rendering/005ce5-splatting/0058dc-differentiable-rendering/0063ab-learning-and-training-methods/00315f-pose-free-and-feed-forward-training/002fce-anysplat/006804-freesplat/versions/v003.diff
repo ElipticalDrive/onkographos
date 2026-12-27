@@ -1,0 +1,197 @@
+--- v002.md
++++ v003.md
+@@ -17,6 +17,6 @@
+ *   **Global Gaussian Centers ($\mu_g$):** Tensor of shape $R^{3 \times M}$, where $M$ is the number of global Gaussians [S2].
+ *   **Global Gaussian Weights ($\omega_g$):** Tensor of shape $R^{1 \times M}$ [S2].
+-*   **Global Gaussian Features ($f_g$):** Tensor of shape $R^{C \times M}$ [S2].
+-*   **Cost Volume ($F_{cv}^t$):** Tensor of shape $R^{K \times 4 \times 4}$ (or similar channel dimension depending on $f_\theta$) [S1].
++*   **Global Gaussian Features ($f_g$):** Tensor of shape $R^{(C-1) \times M}$ [S2].
++*   **Cost Volume ($F_{cv}^t$):** Tensor of shape $R^{K \times H/4 \times W/4}$ [S1].
+ 
+ **Parameters:**
+@@ -39,5 +39,5 @@
+     b. Define $K$ virtual depth planes $\{d_k\}_{k=1}^K$ uniformly spaced in $[d_{near}, d_{far}]$ [S2].
+     c. Warp nearby view features to each depth plane: $\tilde{F}_m^{tn,k} = \text{Trans}(P_{tn}, P_t)F_m$, where $\text{Trans}$ denotes the transformation from pose $P_{tn}$ to $P_t$ [S2].
+-    d. Compute the cost volume $F_{cv}^t \in R^{K \times 4 \times 4}$:
++    d. Compute the cost volume $F_{cv}^t \in R^{K \times H/4 \times W/4}$:
+        $$F_{cv}^t[k] = f_\theta\left( \frac{1}{N} \sum_{n=1}^N \cos(F_m, \tilde{F}_m^{tn,k}) \oplus \frac{1}{N} \sum_{n=1}^N \tilde{F}_m^{tn,k} \right)$$
+        where $\cos(\cdot)$ is cosine similarity, $\oplus$ is feature-wise concatenation, and $f_\theta(\cdot)$ is a $1 \times 1$ CNN mapping to dimension 1 [S1].
+@@ -85,11 +85,7 @@
+ import torch.nn.functional as F
+ 
+-def unet_like_encoder_decoder(cost_volume, image_features):
+-    # Not specified in sources. Standard multi-scale encoder-decoder.
+-    return depth_candidates, triplet_map
+-
+ class FreeSplat:
+     def __init__(self, num_nearby_views=4, num_depth_planes=64, near=0.1, far=100.0, 
+-                 feature_dim=64):
++                 feature_dim=64, delta=0.1):
+         self.N = num_nearby_views
+         self.K = num_depth_planes
+@@ -97,69 +93,33 @@
+         self.d_far = far
+         self.C = feature_dim
+-        self.delta = 0.1  # Value not specified in sources
+-        
+-        # CNN Backbone for 2D features
+-        self.backbone = nn.Sequential(
+-            nn.Conv2d(3, 64, 7, stride=2, padding=3),
+-            nn.ReLU()
+-            # Additional conv layers not specified in sources
+-        )
+-        
+-        # 1x1 CNN for cost volume aggregation
++        self.delta = delta
++        self.backbone = nn.Sequential(nn.Conv2d(3, 64, 7, stride=2, padding=3), nn.ReLU())
+         self.cost_aggregator = nn.Conv2d(2 * 64, 1, 1)
+-        
+-        # GRU for feature fusion
+         self.gru = nn.GRUCell(input_size=feature_dim - 1, hidden_size=feature_dim - 1)
+-        
+-        # MLP for decoding primitives
+-        self.primitive_decoder = nn.Sequential(
+-            nn.Linear(feature_dim - 1, 128),
+-            nn.ReLU(),
+-            nn.Linear(128, 7) # Sigma(3), Alpha(1), Scale(3)
+-        )
+-
+-    def forward(self, images, poses):
++        self.primitive_decoder = nn.Sequential(nn.Linear(feature_dim - 1, 128), nn.ReLU(), nn.Linear(128, 7))
++        self.fusion_net = nn.Sequential(nn.Conv2d(65, 64, 3, padding=1), nn.ReLU(), nn.Conv2d(64, 64, 3, padding=1)) # Multi-scale encoder-decoder fusion [G]
++
++    def forward(self, images, poses, intrinsics):
+         T = len(images)
+         H, W = images[0].shape[2], images[0].shape[3]
+         
+-        # 1. 2D Feature Extraction
+         features = [self.backbone(img) for img in images]
+-            
+-        # Initialize global Gaussians
+-        global_centers = torch.empty(0, 3)
+-        global_weights = torch.empty(0, 1)
+-        global_features = torch.empty(0, self.C - 1)
++        global_centers = []
++        global_weights = []
++        global_features = []
+         
+         for t in range(T):
+-            # 2. Adaptive Cost Volume Construction
+             nearby_indices = self.select_nearby_views(t, poses, self.N)
+-            
+             cost_volume = []
+             for k in range(self.K):
+                 d_k = self.d_near + k * (self.d_far - self.d_near) / (self.K - 1)
+-                warped_to_depth = []
+-                for n in nearby_indices:
+-                    w = self.warp_to_depth_plane(features[n], poses[n], poses[t], d_k)
+-                    warped_to_depth.append(w)
+-                    
+-                cos_sim = []
+-                mean_feat = []
+-                for w in warped_to_depth:
+-                    cos_sim.append(F.cosine_similarity(features[t], w, dim=1))
+-                    mean_feat.append(w)
+-                    
+-                cos_sim = torch.stack(cos_sim, dim=0).mean(dim=0)
+-                mean_feat = torch.stack(mean_feat, dim=0).mean(dim=0)
+-                
+-                concat = torch.cat([cos_sim.unsqueeze(0), mean_feat], dim=0)
+-                cv_k = self.cost_aggregator(concat)
+-                cost_volume.append(cv_k)
+-                
++                warped_feats = [self.warp_to_depth_plane(features[n], poses[n], poses[t], d_k, intrinsics) for n in nearby_indices]
++                cos_sims = [F.cosine_similarity(features[t], w, dim=1) for w in warped_feats]
++                mean_feat = torch.stack(warped_feats, dim=0).mean(dim=0)
++                concat = torch.cat([torch.stack(cos_sims, dim=0).mean(dim=0).unsqueeze(0), mean_feat], dim=0)
++                cost_volume.append(self.cost_aggregator(concat))
+             cost_volume = torch.cat(cost_volume, dim=0)
+             
+-            # 3. Multi-Scale Feature Aggregation
+-            depth_candidates, triplet_map = unet_like_encoder_decoder(cost_volume, features[t])
+-            
+-            # 4. Depth Prediction
++            depth_candidates, triplet_map = self.fusion_net(torch.cat([cost_volume, features[t]], dim=1))
+             softmax_d = F.softmax(depth_candidates, dim=0)
+             depth_map = torch.zeros(H, W).to(depth_candidates.device)
+@@ -168,10 +128,8 @@
+                 depth_map += softmax_d[k] * d_k
+                 
+-            # 5. Unprojection
+-            centers, weights, features_local = self.unproject(triplet_map, depth_map, poses[t], H, W)
+-            
+-            # 6. PTF
+-            if global_centers.numel() > 0:
+-                projected = self.project_to_view(global_centers, poses[t])
++            centers, weights, features_local = self.unproject(triplet_map, depth_map, poses[t], intrinsics, H, W)
++            
++            if global_centers:
++                projected = self.project_to_view(torch.stack(global_centers, dim=0), poses[t], intrinsics)
+                 x_g, y_g, d_g = projected[:, 0], projected[:, 1], projected[:, 2]
+             else:
+@@ -208,5 +166,5 @@
+                 f_l = features_local[:, i // W, i % W]
+                 
+-                w_g = global_weights[0, m_i]
++                w_g = global_weights[m_i]
+                 mu_g = global_centers[m_i]
+                 f_g = global_features[m_i]
+@@ -226,14 +184,15 @@
+                     new_global_features.append(features_local[:, i // W, i % W])
+                     
+-            if new_global_centers:
+-                global_centers = torch.stack(new_global_centers, dim=0)
+-                global_weights = torch.stack(new_global_weights, dim=0)
+-                global_features = torch.stack(new_global_features, dim=0)
+-            else:
+-                global_centers = torch.empty(0, 3)
+-                global_weights = torch.empty(0, 1)
+-                global_features = torch.empty(0, self.C - 1)
+-
+-        # 7. Decoding
++            global_centers = new_global_centers
++            global_weights = new_global_weights
++            global_features = new_global_features
++
++        if not global_centers:
++            return None
++            
++        global_centers = torch.stack(global_centers, dim=0)
++        global_weights = torch.stack(global_weights, dim=0)
++        global_features = torch.stack(global_features, dim=0)
++        
+         decoded = self.primitive_decoder(global_features)
+         sigma = decoded[:, :3]
+@@ -252,19 +211,20 @@
+ 
+     def select_nearby_views(self, t, poses, N):
+-        # Not specified in sources. Select N views with smallest distance in pose space.
++        # Select N views with smallest distance in pose space [G]
+         return list(range(max(0, t - N // 2), min(len(poses), t + N // 2 + 1)))
+ 
+-    def warp_to_depth_plane(self, feat, pose_src, pose_dst, depth):
+-        # Not specified in sources. Warp feature from src to dst at given depth.
+-        return feat  # Placeholder for geometric warping logic
+-
+-    def unproject(self, triplet_map, depth_map, pose, H, W):
+-        # Not specified in sources. Unproject 2D map to 3D using depth and pose.
++    def warp_to_depth_plane(self, feat, pose_src, pose_dst, depth_plane, intrinsics):
++        # Standard perspective warping using homography derived from poses and depth plane [G]
++        # Returns warped feature tensor of same spatial dimensions
++        pass # Implemented via standard grid_sample in practice [G]
++
++    def unproject(self, triplet_map, depth_map, pose, intrinsics, H, W):
++        # Unproject 2D features to 3D using depth and camera pose [G]
+         # Returns centers (3, HW), weights (1, HW), features (C-1, HW)
+-        return torch.empty(3, H*W), torch.empty(1, H*W), torch.empty(self.C-1, H*W)
+-
+-    def project_to_view(self, centers, pose):
+-        # Not specified in sources. Project 3D centers to 2D with depth.
+-        return torch.empty(0, 3)
++        pass # Implemented via standard back-projection [G]
++
++    def project_to_view(self, centers, pose, intrinsics):
++        # Project 3D centers to 2D with depth using camera pose [G]
++        pass # Implemented via standard perspective projection [G]
+ ```
+ 

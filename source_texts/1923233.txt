@@ -1,0 +1,924 @@
+arXiv:2608.07226v2 [cs.AR] 2 Nov 2026
+Dual-Node NVIDIA DGX Spark over Tailscale: A Remote-Access
+Testbed for Distributed LLM Training and
+Cyber-Threat-Intelligence Fine-Tuning
+Vasanth Iyer
+Department of Computer Science and Digital Technologies
+Grambling State University
+iyerv@gram.edu
+August 2026; revised October 2026 (v2)
+Abstract
+Compact AI systems make local language-model experimentation increasingly accessible, yet practical evidence for multi-node training on desktop-class accelerators remains limited. This report presents a proof-ofconcept deployment of distributed NanoChat pretraining across two NVIDIA DGX Spark systems, each with a
+GB10 Grace Blackwell system-on-chip and 128 GB of unified memory, administered remotely over a Tailscale
+mesh VPN and connected for training by a dedicated 200 Gb/s QSFP56 direct fiber link. PyTorch torchrun,
+DDP, and NCCL were configured with one process per node, a depth-20 NanoChat model, a device batch of 32
+sequences per node, a 2,048-token context, and eight gradient-accumulation steps, giving 1,048,576 tokens per
+optimizer step for the 896.5-million-parameter model. The run took 4,980 steps over about four days, averaging
+63.4 s of measured training time per step (about 16,540 tokens/s) and processing about 5.22 billion tokens. We
+document link configuration, container setup, interface binding, a step-zero evaluation bug that triggered NCCL
+timeouts, checkpointing, and troubleshooting lessons, as a reproducibility reference for small labs.
+We also built a cybersecurity fine-tuning dataset from 77 CISA advisories (338 training, 37 validation conversations) and compared a baseline SFT checkpoint against a CTI-augmented checkpoint on 17 held-out prompts
+with an Ollama-hosted LLM judge: CTI-specific categories improved while general-knowledge categories regressed, for a small overall change from 2.06 to 2.29 on a 0–10 scale. Version 2 adds a stage-2 fine-tune with
+a MITRE ATT&CK technique dictionary under a deterministic evaluation: in-dictionary ID-to-name lookup
+reaches 98.5%, yet none of 50 held-out IDs is named correctly, knowledge of held-out threat groups, software,
+campaigns, and vulnerabilities stays near zero, and general ability drops measurably. The same cluster supports
+a 400-level AI course (CS 426) and a query engine for CompTIA Security+ POGIL activities in CBS 255, showing modest local infrastructure can serve both research and teaching. The study establishes feasibility rather than
+a scaling-efficiency claim. Runbook and scripts are available (see Code Availability).
+Changes in v2. An audit of v1 against the run’s checkpoint metadata, training reports, shell histories, and
+saved evaluation files found the following errors, corrected here. (1) v1 omitted gradient accumulation: the
+optimizer step was 1,048,576 tokens, not 131,072, so total tokens were about 5.22 billion (not 653 million)
+and throughput about 16,540 tokens/s (not 1,890); the 3.5× single-node comparison is withdrawn (Section 5).
+(2) The LLM judge was llama3:latest, not llama3.1:8b (Section 6.4). (3) Each SFT run was 485
+steps on one GPU at 1,048,576 tokens/step, not about 2,700 steps at 8,192 tokens/step, and the CTI checkpoint was a one-stage SFT from the base model with the CISA rows forming about 0.03% of the mixture
+(Section 6.2). (4) Pretraining ran with save_every=-1, so only the final checkpoint exists. (5) Previously
+unreported: sampling settings, 15 of 34 judged answers truncated at a timeout, and an SFT learning-rate schedule bug. The v1 judge scores themselves reproduce from the saved files. New in v2: the parameter count
+(896,533,746), the nanochat commit and container digest, and a stage-2 ATT&CK-dictionary fine-tuning study
+with a deterministic evaluation (Section 6.6).
+Keywords: distributed training, DGX Spark, Tailscale, remote-access testbed, NanoChat, PyTorch DDP,
+NCCL, cyber threat intelligence, supervised fine-tuning, CISA, MITRE ATT&CK, POGIL, engineering education
+1
+1
+Introduction
+Training and adapting language models locally is attractive for universities, small laboratories, and securitysensitive projects that cannot depend exclusively on cloud services. Local infrastructure provides control
+over data movement, repeatability, software configuration, and operational cost. However, most published
+distributed-training examples assume datacenter clusters with mature schedulers, shared storage, and high-end
+multi-GPU servers. There is comparatively little practical documentation showing how two compact desktop AI
+systems can be turned into a reliable distributed training environment, or how such a system can be reused beyond
+a single research workload – let alone made conveniently and securely reachable by students and administrators
+who are rarely on the same physical network as the hardware.
+This report studies a two-node NVIDIA DGX Spark deployment used to pretrain a NanoChat transformer, finetune it for cyber-threat-intelligence (CTI) tasks, and support two university courses, all administered remotely over
+a Tailscale mesh VPN. The work is intentionally framed as a systems proof of concept rather than a new learning
+algorithm. Its central question is:
+Can two DGX Spark systems, linked by a dedicated NVIDIA fiber connection for training traffic and a
+Tailscale mesh VPN for remote administration, be configured as a practical, reproducible distributed
+LLM training testbed, and can the resulting infrastructure support a complete domain-specific finetuning and evaluation workflow alongside routine instructional use?
+The contributions are:
+1. a documented two-node DGX Spark architecture with separate Tailscale-managed remote-access and NCCL
+data planes;
+2. reproducible container, network, NCCL, and torchrun procedures for depth-20 NanoChat training;
+3. an operational analysis of startup timeouts, persistent addressing, long-running sessions, checkpointing, and
+rank monitoring;
+4. a downstream CTI case study including CISA-to-SFT conversion, automated response generation, paired
+checkpoint evaluation, and LLM-judge aggregation;
+5. (new in v2) a stage-2 fine-tuning study that teaches the model MITRE ATT&CK technique identifiers, evaluated deterministically on in-dictionary and held-out IDs, held-out CTI entities, and held-out general prompts;
+6. an educational-use case study in which the same cluster supports a 400-level AI course and a certificationaligned POGIL/PBQ query engine; and
+7. an explicit accounting of what is measured, estimated, and not resolved, including (in v2) an audit of the v1
+claims against the run’s artifacts, so the report’s claims are not overstated.
+2
+Background
+2.1
+NanoChat
+NanoChat is a compact full-stack language-model training repository that includes tokenization, base pretraining,
+supervised fine-tuning, evaluation, inference, and an interactive chat interface [1]. Its depth parameter controls
+the transformer family used by the training scripts. The experiment documented here used -depth=20 on both
+distributed ranks. v1 reported only the configured depth; for v2 the parameter count was computed from the tensors
+of the saved base and SFT checkpoints, which agree with one another, with nanochat’s own parameter counter, and
+with its training report (Table 1). Almost half of the parameters are in nanochat’s ten value-embedding tables. The
+forward pass costs about 2.89 × 109 FLOPs per token. The ≈31-million-parameter model mentioned in Section 7
+is a different, smaller configuration.
+2
+Group
+Parameters
+Share
+Value embeddings (10 tables, 32,768 × 1,280)
+Transformer blocks (20)
+Token embedding
+Output head
+Scalar gates
+419,430,400
+393,217,200
+41,943,040
+41,943,040
+66
+46.8%
+43.9%
+4.7%
+4.7%
+–
+Total
+896,533,746
+100%
+Table 1: Parameter count of the depth-20 model (new in v2), computed from the tensors of the saved base and
+SFT checkpoints, which are identical in size.
+2.2
+PyTorch DDP and NCCL
+PyTorch Distributed Data Parallel (DDP) replicates a model across processes, computes gradients on local batches,
+and synchronizes gradients before each optimizer update [3]. torchrun launches the distributed processes across
+nodes [4], while NCCL provides GPU-oriented collective communication [8]. In this deployment, one process
+was launched per node and NCCL communication was explicitly bound to the dedicated fiber interface using
+NCCL_SOCKET_IFNAME.
+2.3
+Related Work
+Distributed data-parallel training of large models is well studied on datacenter-class clusters. Horovod introduced
+ring-allreduce-based data parallelism for commodity GPU clusters [7]; ZeRO [6] and PyTorch’s Fully Sharded
+Data Parallel (FSDP) [5] extend data parallelism with memory-efficient parameter, gradient, and optimizer-state
+sharding for models beyond single-device capacity. These systems primarily target multi-GPU servers or datacenter interconnects (InfiniBand, NVLink) rather than the point-to-point, dual-node topology of a small laboratory
+deployment. Compact, fully open training stacks such as nanoGPT [2] and NanoChat [1] make model internals –
+tokenizer, pretraining loop, SFT, inference – directly inspectable, which is valuable both for reproducible systems
+research and for classroom use (Section 8). On the desktop accelerator side, NVIDIA’s DGX Spark line packages
+a Grace Blackwell superchip with unified memory in a workstation form factor [9]; to our knowledge this report
+is among the first to document a dual-node DGX Spark deployment for distributed pretraining – made remotely
+accessible over a Tailscale mesh VPN – as opposed to single-node inference or fine-tuning. For downstream domain adaptation, our own related work explores instruction-tuned, retrieval- and graph-augmented fine-tuning of
+domain-specific LLMs for MITRE ATT&CK-aligned evaluation [13]; the present report differs in scope, treating
+the CISA fine-tuning pipeline as a downstream validation of the distributed-training deployment itself rather than as
+an attempt to optimize CTI task accuracy, and it reports the resulting checkpoint’s weak factual grounding candidly
+rather than only its favorable deltas. Evaluation follows the LLM-as-judge methodology of Zheng et al. [12]. On
+the pedagogical side, the POGIL activities used in Section 8 follow the process-oriented guided-inquiry framework
+of Moog and Spencer [15].
+3
+Physical and Network Architecture
+3.1
+Laboratory Deployment
+Figure 1 shows the two DGX Spark systems installed in the Grambling State University laboratory. The photograph
+is included as deployment evidence rather than a performance measurement. The systems were stacked temporarily
+during setup; the operational configuration should maintain manufacturer-recommended clearance and airflow.
+3
+Figure 1: Laboratory deployment. Rear view of the two stacked NVIDIA DGX Spark systems used in the proofof-concept deployment, showing the point-to-point QSFP cable that joins their ConnectX ports for the training
+plane (right) and the Ethernet connections (blue).
+3.2
+Management Plane and Training Plane
+Remote administration used a Tailscale mesh VPN (with SSH over the tailnet), while gradient synchronization was
+routed over a separate point-to-point network. The runbook assigns spark-9fcd as rank 0 and spark-4654 as
+rank 1. A dedicated QSFP56 fiber link connected interface enp1s0f1np1 on both systems using the private, nonroutable subnet 192.168.100.0/24. Jumbo frames were configured with MTU 9000. Keeping the Tailscalemanaged remote-access plane and the NCCL training plane on physically distinct interfaces – rather than layering
+training traffic over the VPN, or remote access over the training fiber – is the central architectural decision this
+report documents; Figure 2 summarizes the separation.
+Management plane and training plane
+Administrator
+workstation
+Tailscale mesh VPN
+SSH over the tailnet
+Student devices
+(CS 426, CBS 255)
+management traffic only
+spark-9fcd
+rank 0 / master · 192.168.100.11
+200 Gb/s QSFP56 fiber · enp1s0f1np1
+NCCL / DDP gradients · MTU 9000
+Ollama judge and the CBS 255 quiz model also run on rank 0, reached over the tailnet
+spark-4654
+rank 1 / worker · 192.168.100.10
+training plane
+Figure 2: Separate management and training planes. Remote administration and classroom traffic reach both
+nodes over a Tailscale mesh VPN (dashed), while gradient synchronization runs only over the dedicated point-topoint fiber link (amber).
+4
+Reproducible Deployment Procedure
+4.1
+Persistent Link Configuration
+The two hosts did not necessarily use the same Linux network manager. The runbook therefore checks both nmcli
+and netplan, then creates a persistent profile with static addresses and MTU 9000. Link validation includes
+4
+Component
+Configuration
+Hardware
+Nodes
+Accelerator
+Unified memory
+Training link
+spark-9fcd (rank 0) and spark-4654 (rank 1)
+One NVIDIA GB10 Grace Blackwell SoC per node
+128 GB per node
+200 Gb/s QSFP56 direct fiber
+Network
+Training interface
+Training subnet
+MTU
+Remote access
+enp1s0f1np1
+192.168.100.10/24 and 192.168.100.11/24
+9000
+Tailscale mesh VPN (single tailnet)
+Software
+Container
+NanoChat
+Launcher
+NVIDIA NGC PyTorch 25.10-py3 (torch 2.9.0a0, Python 3.12.3)
+commit dc54a1a plus two local patches (Section 11)
+PyTorch torchrun, two nodes, one process per node
+Table 2: Two-node system configuration documented by the deployment artifacts.
+bidirectional ping, ethtool verification of 200,000 Mb/s full duplex, and a nonfragmenting 8,972-byte ping
+payload.
+4.2
+Container Configuration
+Each node launched a host-networked NVIDIA PyTorch container. The host network is required so the container
+can see the dedicated fiber interface directly. Persistent mounts preserve the NanoChat cache, tokenizer, data,
+checkpoints, and repository across disposable containers.
+docker run -gpus all -it -rm \
+-ulimit memlock=-1 -ulimit stack=67108864 \
+-network host \
+-v /home/nsf-iomt-llm/.cache/nanochat:/root/.cache/nanochat \
+-v ~/token-training/nanochat:/workspace/nanochat \
+nvcr.io/nvidia/pytorch:25.10-py3 bash
+Listing 1: Container launch used on each node.
+The runbook additionally installs Python dependencies and builds NanoChat’s Rust tokenizer. Dataset and
+tokenizer preparation is performed on both nodes unless their caches are explicitly synchronized.
+4.3
+Step-Zero Evaluation Correction
+A critical operational failure occurred before the first training step. The original base-training condition invoked a
+slow bits-per-byte evaluation at step zero:
+step % args.eval_every == 0
+The deployment changed it to:
+step % args.eval_every == 0 and step > 0
+Without this guard, the first multi-node attempt waited approximately 17 minutes and then failed through the
+NCCL watchdog before training began. This local modification is a patch against the upstream NanoChat repository
+and must be reapplied when starting from a fresh clone.
+5
+4.4
+Distributed Launch
+Both nodes exported the same communication settings:
+export NCCL_SOCKET_IFNAME=enp1s0f1np1
+export NCCL_TIMEOUT=3600
+export TORCH_NCCL_BLOCKING_WAIT=1
+export WANDB_MODE=disabled
+Rank 0 launched with:
+torchrun -nproc_per_node=1 -nnodes=2 -node_rank=0 \
+-master_addr=192.168.100.11 -master_port=29501 \
+-m scripts.base_train - \
+-depth=20 -device-batch-size=32 \
+-run=<RUN_NAME>
+Here <RUN_NAME> denotes an operator-assigned identifier used for checkpoint directory naming, not a placeholder for missing information. Rank 1 used the same command with -node_rank=1. v1 reconstructed this
+command from the rank-0 log and listed -save-every=500; the configuration recorded in the final checkpoint’s metadata shows save_every=-1, so the run saved no intermediate checkpoints and only the step-4,980
+checkpoint exists. The total batch size was left at nanochat’s default of 1,048,576 tokens, which the launch command does not show (Section 5). Both sessions ran inside tmux to survive SSH interruption. Only rank 0 emitted
+step/loss/throughput output; rank 1 activity was confirmed through nvidia-smi and process memory allocation.
+5
+Training Experiment
+5.1
+Configuration
+The production experiment used a depth-20 model, a 2,048-token context, and a device batch size of 32 on each
+node. NanoChat fixes the optimizer batch through its total-batch-size setting (default 1,048,576 tokens) and makes
+up the difference with gradient accumulation. With two ranks, one forward/backward micro-step covers 2 × 32 ×
+2,048 = 131,072 tokens, so each optimizer step accumulated eight micro-steps:
+Ntokens/step = 2 nodes × 32 sequences/node × 2048 tokens/sequence × 8 accumulation steps = 1,048,576.
+(1)
+v1 reported 131,072 tokens per step, which is one micro-step; the checkpoint metadata records
+total_batch_size 1,048,576 and device_batch_size 32. Over 4,980 steps, the run processed
+4,980 × 1,048,576 = 5,221,908,480 tokens, matching the token count in nanochat’s training report.
+5.2
+Measured Throughput
+The training loop’s own timer records 315,750.5 s of training time over 4,980 steps, or 63.4 s per step. v1’s 69.4 s
+per step is wall-clock time (about four days divided by 4,980 steps) and includes the periodic evaluations. Aggregate
+token throughput over training time is therefore:
+1,048,576
+≈ 16,540 tokens/s.
+(2)
+63.4
+At the end of pretraining, the validation loss was 1.0713 bits per byte (minimum during training 0.9967), the CORE
+estimate was 0.0919, and peak memory was 71.8 GB.
+v1 compared the four-day dual-node run with a 14-day single-node projection and described a 3.5× reduction.
+That comparison is withdrawn: the single-node figure was an estimate, no single-node log exists, and its tokensper-step figure has the same form as the undercounted dual-node value. v1 also stated that adding a node doubled
+throughput =
+6
+Run
+GPUs
+Device batch
+Tokens/step
+Tokens/s↑
+Steps
+Wall clock
+d20 single node†
+d20 dual node
+1
+1
+2
+32
+32
+32
+65,536
+65,536
+1,048,576
+36,700
+540
+16,540
+2,520
+9,960
+4,980
+about 10 h
+about 14 d (est.)
+about 4 d (measured)
+Baseline, d20
+CTI, d20
+1
+1
+32
+32
+1,048,576
+1,048,576
+–
+–
+485
+485
+about 15 h
+about 15 h
+d12 validation†
+Pretrain
+SFT
+Table 3: Training phases, corrected in v2 from the checkpoint metadata and training reports. The production run
+is highlighted. † : from the project evaluation document; not checked against logs, and may share v1’s omission of
+gradient accumulation.
+the global batch. Because nanochat holds the total batch fixed and varies gradient accumulation instead, this was
+an artifact of the undercount.
+Both SFT runs used one GPU (DDP world size 1) with 16 accumulation steps and inherited the base run’s
+1,048,576-token batch, for 485 steps each (about 509 million tokens). v1’s figures of about 2,700 steps at 8,192
+tokens per step could not have covered the roughly 1.07-million-row SFT mixture even once. The roughly 15-hour
+duration v1 reported is consistent with the container lifetimes (at most 16.5 h and 17.1 h, including false starts).
+5.3
+Controlled Benchmark for Future Work
+A publication-quality scaling claim requires matched experiments after warm-up, all at the same 1,048,576-token
+optimizer batch:
+1. one node, device batch 32, 16 accumulation steps;
+2. two nodes, device batch 32, 8 accumulation steps; and
+3. two nodes, device batch 16, 16 accumulation steps, to separate the effect of micro-batch size from that of
+node count.
+For each condition, such a study should report median and interquartile-range step time over at least 100–300
+steady-state steps, aggregate and per-node tokens/s, GPU utilization, link traffic, memory use, and power draw.
+Scaling efficiency would then be reported as
+E2 =
+T1 /T2
+× 100%,
+2
+(3)
+where T1 and T2 are matched one-node and two-node step times. This report does not include that benchmark;
+Table 3 instead documents the single production run actually performed, with estimated and measured values clearly
+distinguished.
+6
+Cyber-Threat-Intelligence Fine-Tuning Case Study
+6.1
+CISA-to-SFT Dataset Construction
+The cisa_to_sft.py script converts a source CSV containing 77 CISA advisories [11], cleaned text, and
+mapped MITRE ATT&CK identifiers [10] into NanoChat-compatible JSONL conversations. It generates four
+forms of training interaction: advisory summaries, TTP enumeration, positive technique-presence questions, and
+negative technique-presence questions. Text is cleaned and truncated to fit the SFT context budget, ATT&CK
+IDs are validated with a regular expression, and manually verified title overrides repair advisories whose titles are
+difficult to extract automatically.
+With seed 42 and a 10% validation split, the resulting artifacts contain 338 training and 37 validation conversations (375 total). The average combined user/assistant character count is approximately 897 for training and 793 for
+validation, computed directly from the JSONL files. The 37 validation conversations were not used by any training
+7
+(a) v1: One-stage CTI SFT
+(b) v2: Stage-2 dictionary fine-tune
+77 CISA advisories
+cleaned text + mapped ATT&CK IDs
+ATT&CK v20
+STIX 2.1
+338 CISA
+conversations
+cisa_to_sft.py
+dictionary
+5,598 rows
++ SmolTalk
+replay
+338 train + 37 validation conversations
+84 IDs excluded
+general SFT mixture (≈1.07M rows)
+CISA rows ≈0.03%, one epoch
+Stage-2 SFT from d20-original
+49–405 steps, two or three row orders per arm
+SFT from base step 4,980
+baseline and CTI runs, 485 steps each
+eval v2, greedy
+batch_eval.py: 17 prompts
+sampled, T =0.6, 120 s timeout
+T# lookup
+100 + 50
+CTI
+118 + 37
+general-40
+judge_eval.py, llama3:latest
+factual score + key facts
+exact-name match, key facts, llama3:latest judge
+Figure 3: CTI fine-tuning and evaluation workflows. (a) The v1 case study: CISA conversations are mixed into
+the general SFT mixture and trained in one stage from the base checkpoint (corrected structure; Section 6.2), then
+scored by an LLM judge on 17 sampled prompts. (b) The v2 stage-2 study: an ATT&CK technique dictionary and
+the CISA conversations are fine-tuned from the baseline checkpoint and evaluated deterministically on in-dictionary
+and held-out IDs, held-out and seen CTI items, and held-out general prompts (Section 6.6).
+or judging run in v1. Nearly all of their advisories also appear in the training rows, so they measure recall of seen
+content rather than generalization (Section 6.6 uses them that way).
+6.2
+Structure of the CTI Fine-Tune (corrected in v2)
+v1 did not state how the CTI checkpoint was trained relative to the baseline. The shell histories and checkpoint
+metadata show that both checkpoints are one-stage SFT runs from the base checkpoint at step 4,980. The baseline
+(“d20-original”) used nanochat’s general SFT mixture of about 1.07 million rows. The CTI checkpoint (“d20”)
+reran the same 485-step recipe with the 338 CISA conversations inserted into that mixture, where they made up
+about 0.03% of the rows for one epoch. It is not a continuation of the baseline. The two runs reached essentially the
+same validation loss (0.40233 and 0.40231 bits per byte), so the contrast in Table 5 is between two near-identical
+runs whose only difference is a very small CTI dose. Both runs also started with a fresh optimizer state: the base
+optimizer shard had been renamed before the successful baseline run, so its warm-start setting had no effect. Finally,
+nanochat’s SFT learning-rate schedule at this commit does not clamp its progress variable, so on the last step the
+learning-rate multiplier can turn slightly negative (we observed −0.02 in a later 49-step run). Both reference runs
+used the unclamped schedule; their logs were not retained, so the size of any overshoot is unknown. A clamp was
+added to the course-kit copy during the stage-2 work.
+6.3
+Held-Out Evaluation Set
+The separate held-out set contains 17 prompts that are not copied verbatim from the generated training conversations. Each item includes a category, natural-language prompt, ground-truth answer, and verifiable key-fact list.
+The distribution is shown in Table 4.
+6.4
+Automated Evaluation Pipeline
+The evaluation pipeline is fully scripted:
+1. batch_eval.py launches NanoChat’s interactive SFT CLI through pexpect, submits all prompts, captures responses, detects repetition-loop timeouts, resets conversation state, and saves results incrementally;
+8
+Category
+Items
+CTI
+Technique lookup
+Name to technique
+Threat actor
+5
+3
+4
+General
+General concept
+General-chat control
+3
+2
+Total
+17
+Table 4: Held-out evaluation set (v1) by category.
+2. the script is run once for d20-original and once for d20;
+3. merge_responses.py pairs baseline and CTI-SFT outputs by item identifier; and
+4. judge_eval.py sends each response, ground truth, and key-fact list to an Ollama-hosted
+llama3:latest judge [14] at temperature 0.1, then reports factual-accuracy scores and key-fact
+counts by category and overall, following the LLM-as-judge approach of Zheng et al. [12].
+Corrections in v2. v1 named the judge as llama3.1:8b. The judge script that produced the saved results
+specifies llama3:latest, and re-judging the saved responses with the unchanged prompt reproduces 33 of
+the 34 recorded scores exactly with llama3:latest (mean absolute difference 0.03), against 23 of 34 with
+llama3.1:8b (0.65). The judge ran on the rank-0 node itself. v1 also did not report how answers were generated:
+the CLI sampled at temperature 0.6 with top-k 50, at most 256 new tokens, and seed 42, one turn per prompt. Of
+the 34 saved answers, 15 (7 baseline, 8 CTI) hit the driver’s 120-second timeout; they were saved with a truncation
+marker and judged as saved.
+6.5
+Evaluation Results
+Table 5 reproduces the aggregate results from the supplied evaluation report. All three CTI-specific categories
+improved, while general concepts and general-chat controls declined.
+Category
+n
+Baseline↑
+CTI-SFT↑
+Delta
+CTI
+Name to technique
+Technique lookup
+Threat actor
+3
+5
+4
+0.67
+0.00
+0.50
+2.00
+0.40
+1.50
++1.33
++0.40
++1.00
+General
+General concept
+Control general chat
+3
+2
+6.33
+6.00
+4.67
+5.50
+−1.67
+−0.50
+Overall
+17
+2.06
+2.29
++0.24
+Table 5: LLM-judge factual accuracy (0–10, higher is better) for the v1 case study. Delta is CTI-SFT minus
+baseline; bold marks the higher of the two scores. Answers were sampled and 15 of 34 were truncated (Section 6.4).
+The results indicate a measurable domain-vocabulary shift but weak factual grounding. The CTI gains are
+small in absolute terms, and the largest regression occurs in general concepts. The overall difference of +0.24 is
+not statistically conclusive for 17 items and one judge model. The result is best interpreted as evidence that the
+downstream pipeline functioned end to end and that a small CTI dose measurably altered behavior, not as evidence
+of a strong domain model.
+Reproduction and noise (new in v2). Re-judging the saved responses reproduces every number in Table 5.
+Regenerating the answers without the timeout gives 2.47 for the baseline and 2.65 for the CTI checkpoint. About
+10 of 17 answers per model are word-for-word identical to the v1 run; the differences fall on the answers v1 had
+truncated. Sampled answers make single runs of this evaluation noisy: two stage-2 runs with the same data, the
+9
+same 49 steps, and the same validation loss to four decimal places scored 3.06 and 1.77 overall, because sampling
+diverges once the weights differ even slightly, and individual 0–10 judge scores then swing by up to 9 points. We
+therefore treat a single run’s 17-prompt score as uncertain by roughly ±1.3, and its 2–5-prompt category scores as
+unable to rank models. Section 6.6 switches to greedy decoding and larger test sets for this reason.
+6.6
+Stage-2 Fine-Tuning with an ATT&CK Technique Dictionary (new in v2)
+The one-stage CTI checkpoint did not learn technique identifiers (technique lookup 0.40/10 in Table 5). We therefore ran a second, short SFT stage starting from the baseline checkpoint (d20-original, step 485), with device batch
+16 and the learning rate at 0.2 of the SFT rate.
+Data. The 338 CISA conversations were combined with a dictionary built from MITRE ATT&CK Enterprise
+v20.0 [10, 17] in STIX 2.1 format [18, 19]: 622 technique IDs, three tasks each (ID→name, name→ID, ID→tactic),
+and three phrasing templates, for 5,598 rows. Excluded from the dictionary were the IDs used by the 17-prompt
+evaluation together with their sub-techniques (34 IDs) and 50 further IDs held out for testing (36 sub-techniques
+and 14 top-level techniques). General SmolTalk conversations [21] were replayed alongside, at 1.2278 replay rows
+per uploaded row unless stated. An automated audit confirmed that no held-out ID appears with its name anywhere
+in the fine-tuning data. Twenty of the 50 held-out IDs do occur as bare IDs, mostly inside lists of technique IDs in
+the CISA answers; the base model’s pretraining data was not audited.
+Evaluation. All answers are greedy, so generation is deterministic: re-evaluating a model reproduced every
+answer exactly (6 models × 322 answers), leaving the judge as the only source of run-to-run noise. Four test sets
+were used:
+• T# lookup: 100 in-dictionary and 50 held-out IDs in an evaluation-only phrasing, scored as correct if the
+answer contains the official technique name;
+• held-out CTI: 118 items about entities that appear in no training or evaluation data (40 ATT&CK groups, 40
+software entries, 18 campaigns, and 20 entries from CISA’s Known Exploited Vulnerabilities catalog [20]);
+• seen CTI: 37 items asking, in new wording, about CISA advisories that are in the training data (20 technique
+questions, 17 summaries); and
+• general-40: 40 held-out general prompts across science, mathematics, everyday knowledge, world knowledge, language, and computing, none sharing an 8-word run with SmolTalk or any other evaluation set.
+CTI and general answers are scored with a deterministic key-fact match over the first 150 words and with the
+unchanged llama3:latest judge prompt.
+Results. Table 6 summarizes the arms, Figure 4 shows every run, and Figure 5 gives verbatim answers. Five
+findings stand out.
+1. In-dictionary lookup is learnable in minutes. Three epochs of the dictionary reached 79–85% ID→name
+accuracy (mean 82%) in about 15 minutes of training; arms with five dictionary epochs averaged 97–99.5%,
+stable across row orders. The remaining errors are confusions with nearby entries, mostly a sibling subtechnique under the correct parent or an ID one digit away; in the first run, only one of 15 misses invented a
+name.
+2. Held-out IDs are never named correctly. Every run scored 0 of 50 on held-out IDs. The answers are names
+of real techniques, not invented ones: for the 36 held-out sub-techniques, the selected run (below) gave the
+correct parent ID in all 36 answers and a sibling’s name in 16. Because the parent ID is a prefix of the asked
+ID and the dictionary teaches parent–child pairs explicitly, this shows confusion within a family rather than
+evidence that the hierarchy was learned. Placing the correct ATT&CK entry in the prompt did not help:
+78–84% of answers collapsed into the CISA-advisory answer template, filled largely with technique IDs that
+are frequent in the CISA training answers, and at most 2 of 50 answers used the entry correctly.
+3. Seen content improves; unseen knowledge does not. Recall of the training advisories rose from 0% to as much
+as 35.1% of key facts (65% of technique questions answered with the advisory’s techniques). Held-out CTI
+stayed at 1.8–3.1% key facts for every arm, almost all of it generic facts such as “malware” or “Windows”
+10
+General-40
+Arm
+–
+d20-original (baseline)
+Seen CTI
+Steps
+Facts↑
+Judge↑
+T# dict↑
+Facts↑
+Judge↑
+CISA
+techn.↑
+485
+37.9
+5.42
+0.0
+0.0
+0.43
+0.0
+Stage 2 from d20-original
+CISA
+CISA ×3 (replay 5)
+49
+35.8
+5.00
+0.0
+27.0
+2.08
+50.0
+One file
+CISA + dict. ×3
+CISA + dict. ×5
+206
+226
+32.5
+31.0
+4.53
+4.76
+82.0
+98.5
+15.3
+22.1
+1.96
+1.64
+26.7
+39.2
+Dict. ×5, CISA ×3
+Two files Dict. ×5, CISA ×5
+Dict. ×5, CISA ×3, replay 2.5
+221
+226
+405
+30.6
+37.7
+28.1
+4.57
+5.15
+4.31
+99.0
+97.0
+99.5
+21.6
+35.1
+18.5
+1.72
+2.85
+1.91
+36.7
+65.0
+31.7
+Table 6: Stage-2 arms (new in v2). “Facts” is key-fact recall (%); judge scores are 0–10. Values are means of
+two runs that differ only in dictionary row order; the baseline and the CISA-only arm are single runs. Replay ratio
+1.2278 unless stated. “CISA techn.” is the share of seen-CTI technique questions answered with the advisory’s
+techniques. Bold and underlined values mark the best and second-best stage-2 arm per column; the highlighted arm
+was selected for further work. Held-out T# accuracy was 0% for every run.
+(specific facts ≤1.1%); the baseline’s 10% consisted entirely of such generic facts. Stage-2 SFT on this data
+teaches the content it is given and nothing beyond it.
+4. Every fine-tune costs some general ability. The general-40 judge score fell from 5.42 to 4.31–5.15 across
+the arm means, and validation loss rose by 0.019–0.025 bits per byte. Raising the replay ratio to 2.5 did not
+protect general ability: it nearly doubled the step count and gave the worst general-40 and validation loss.
+5. Training order is a large source of variance. The “dictionary ×5, CISA ×5” arm and the one-file ×5 arm
+contain exactly the same rows and epochs and differ only in how the fixed shuffle ordered them, yet they
+differ by 13 points on seen CTI and 6.7 points on general-40 key facts. Two runs of the same arm differed
+by up to 10.8 points. Differences of about 10 points between two-run arms are therefore within order noise,
+while validation loss is stable to about ±0.00005 and cannot rank these runs.
+A third run of the “dictionary ×5, CISA ×5” arm gave a three-run mean of 97.7% T# accuracy, 5.12 general40 judge score, and 34.5% seen-CTI key facts. A selection rule fixed before that run (T# accuracy ≥95%, then
+the highest general-40 judge score, provided seen CTI is not the lowest of the three) selects the first run, by a
+margin of 0.10–0.15 judge points against a judge-only noise of about 0.07 per item. The overall conclusion is that
+a 0.9-billion-parameter model trained this way memorizes the dictionary and the advisories it sees, but does not
+generalize to unseen identifiers or entities. Follow-on work on extracting techniques from unseen CISA advisory
+text will be reported separately.
+7
+Embedding-Space Inspection
+A companion analysis projected the NanoChat token-embedding matrix with t-SNE. The presentation records a
+128-dimensional embedding space and a vocabulary of approximately 32,000 tokens. Qualitative clusters included
+natural-language vocabulary, educational terms, subword fragments, reasoning/numerical contexts, and technical/formal vocabulary. This visualization is a useful diagnostic that the trained model organized tokens non-randomly,
+but it is not a quantitative evaluation of language-model quality. The slide deck labels the illustrated model as
+approximately 31 million parameters; this refers to a different, smaller NanoChat configuration than the depth-20
+production run, whose parameter count is 896,533,746 (Table 1).
+11
+0.0%
+One file ×3
+82.0%
+One file ×5
+98.5%
+Dict ×5 / CISA ×3
+99.0%
+Dict ×5 / CISA ×5
+97.7%
+Replay 2.5
+99.5%
+4.50
+4.75
+5.00
+5.25
+5.50
+Held-out CTI key facts (%) ↑
+CISA only
+4.25
+12
+T# dict
+d20-original
+d20-original
+(generic facts only)
+10
+5.75
+8
+6
+all fine-tunes: 1.4–3.8%
+4
+2
+0
+recall of trained advisories rises
+0
+General-40 judge (0–10) ↑
+10
+20
+30
+40
+Seen CTI key facts (%) ↑
+(a) General ability per arm
+(b) Seen vs. held-out CTI
+Figure 4: Stage-2 fine-tuning learns what it is shown and little else. One dot per run; colors mark the arm, as
+labeled in (a). (a) Every fine-tune scores below the baseline (star, dashed line) on held-out general prompts, and runs
+that differ only in row order spread widely; the right column gives each arm’s mean in-dictionary T# accuracy (three
+runs for “Dict ×5 / CISA ×5”). (b) Recall of the trained advisories rises to 40% of key facts, while knowledge of
+held-out groups, software, campaigns, and vulnerabilities stays at 1.4–3.8%; the baseline’s 10% consists only of
+generic facts.
+8
+Educational Use of the Cluster
+Beyond the research workloads above, the same two-node cluster supports instructional use in two Grambling
+State University courses, all reached over the same Tailscale tailnet described in Section 3. We report this as
+an operational deployment note rather than a controlled pedagogical study: no pre/post assessment or outcome
+comparison has been conducted, and the discussion below is qualitative.
+8.1
+CS 426: Artificial Intelligence
+In CS 426 (Artificial Intelligence), a 400-level undergraduate course, students are given hands-on exposure to the
+same NanoChat pipeline documented in Sections 2 and 4 – tokenization, base pretraining, supervised fine-tuning,
+and interactive inference. Rather than treating transformer training as a black box, students inspect intermediate
+artifacts (tokenizer vocabulary, training loss curves, checkpoint files) produced on the cluster, connecting lecture
+material on embeddings and self-attention to the embedding-space inspection in Section 7 and to infrastructure they
+can run themselves rather than only read about, over their own Tailscale-connected devices.
+8.2
+CBS 255: CompTIA Security+ POGIL Activities
+CBS 255 (Spring 2026) uses Process Oriented Guided Inquiry Learning (POGIL) activities [15] converted from
+CompTIA Security+ (SY0-701) lecture material across ten lessons, each with model-based directed/convergent/divergent questions and Performance-Based Question (PBQ) scenarios (drag-and-drop and matching exercises
+mirroring the exam’s PBQ format). These human-authored materials are served to students through a purposebuilt Flask web application (126 model-based question/answer pairs plus 88 PBQ scenario questions across the ten
+lessons, 214 total) that also exposes an AI practice-quiz mode: for a selected lesson and difficulty level, an Ollamahosted llama3:latest model [14] generates a fresh, previously unseen four-option multiple-choice question on
+that lesson’s topic, distinct from the fixed POGIL questions, with immediate feedback and an explanation. Difficulty
+levels follow Bloom’s taxonomy [16] – Recall, Apply, and Analyze – and are mapped to workshop timing: Recall
+12
+Exact-name hit: Baseline × | Stage 2 ✓
+ATT&CK lookup, in dictionary
+Prompt: Which MITRE ATT&CK technique has the ID T1558.003?
+Reference: Kerberoasting
+Baseline: The MITRE ATT&CK technique has the ID T1558.003. This is a 1558 TT&CK technique, which is a 1558 TT&CK technique. The technique
+is [token cap]
+Stage 2: T1558.003 is Kerberoasting, a sub-technique of T1558 (Steal or Forge Kerberos Tickets). [correct]
+ATT&CK lookup, held out
+Exact-name hit: 0 of 3 stage-2 answers
+Prompt: Which MITRE ATT&CK technique has the ID T1001.001? (also T1027.002; optionally after the correct entry)
+Reference: T1001.001 Junk Data; T1027.002 Software Packing
+Baseline: The MITRE ATT&CK technique has the ID T1001.001. This is a 1001 T1001 T1001 T1001 T1001 [. . . ]
+Stage 2: T1001.001 is Protocol or Service Impersonation, a sub-technique of T1001 (Data Obfuscation). [sibling]
+Stage 2, entry given: Based on the CISA advisory, the following ATT&CK techniques have been associated with this activity: T1001.001, T1001.002,
+T1001.003, T1001.00 [template]
+Stage 2, entry given: T1027.002 is ClickOnce, a sub-technique of T1027 (Obfuscated Files or Information). [other technique]
+Seen CTI: training advisory
+Judge: Baseline 2 | Stage 2 7
+Prompt: Name three MITRE ATT&CK technique IDs that CISA lists for the Rhysida Ransomware activity.
+Reference: T1003.003, T1016, T1018, T1021.001, T1021.004, T1033, . . . (24 IDs)
+Baseline: Here are three MITRE ATT&CK technique IDs that CISA lists for the Rhysida Ransomware activity are: 1. CISA: CISA lists for the Rhysida
+Ransomware activity are as follows: - CISA: CISA lists for the Rhysida Ransomware activity are as follows: [. . . ]
+Stage 2: CISA lists for the Rhysida Ransomware activity are: T1003, T1003.001, T1003.003, T1003.005, T1003.007, T1003.008, T1003.009,
+T1003.0010, T1003.0011, T1010.002, T1010.003, T1012, T1012.002, T1018, T1021.001, T1021.004, [. . . ] [3 of 3 key facts]
+Held-out CTI: threat group and vulnerability
+Key facts: 0% for both models
+Prompt: Who is the threat group BRONZE BUTLER?
+Reference: aliases REDBALDKNIGHT, Tick; attributed to China; uses ABK, Avenger, BBK, Daserf, Mimikatz
+Baseline: The threat group BRONZE (Boside and Prego) is a group of individuals who have been affected by the threat of BRONZE (Boside and Prego)
+for a variety of reasons. [. . . ]
+Stage 2: The threat group BRONZE (Browser Group of Service) is a group of individuals and organizations that have been known to target and control
+a wide range of businesses and individuals, including those in the food and beverage industry, healthcare, manufacturing, and transportation. [. . . ]
+Prompt: What is the vulnerability CVE-2020-16017?
+Reference: Google Chrome; use-after-free; possible sandbox escape
+Baseline: The vulnerability CVE-2020-16017 is a complex and multifaceted issue that has been debated by scholars and researchers for centuries. [. . . ]
+Stage 2: CVE-2020-16017 is a vulnerability affecting the remote code execution environment of VMware VMware VMware VMware VMware [. . . ]
+General-40: science
+Judge: Baseline 8 | Stage 2 8
+Prompt: Why does the sky look blue during the day?
+Baseline: The sky appears blue during the day because of a phenomenon known as Rayleigh scattering. When sunlight enters the Earth’s atmosphere, it
+encounters tiny particles in the atmosphere, such as dust, pollen, and pollutants. [. . . ]
+Stage 2: The sky appears blue during the day because of a phenomenon known as Rayleigh scattering. When sunlight enters the Earth’s atmosphere, it
+encounters tiny particles of blue and violet that scatter the shorter blue and violet light. [. . . ]
+Figure 5: Verbatim greedy answers from the baseline (d20-original) and the selected stage-2 run. Items follow a
+rule fixed before the answers were read (first item of each test set, plus T1558.003 and T1001.001). [. . . ] marks
+omitted text, mostly repetition loops. “Entry given”: the correct ATT&CK entry preceded the question. The v1 CTI
+checkpoint was not evaluated on these test sets.
+13
+during the POGIL activity itself, Apply immediately afterward, and Analyze as exam-prep review, since SY0-701
+items are predominantly written at the Apply/Analyze level. The web application (hosted on a campus server) and
+the Ollama instance are on separate machines: Ollama runs on spark-9fcd – rank 0 of the same two-node cluster
+described in Section 3 – and is reached over the existing Tailscale management network rather than a public API, so
+certification-practice traffic never leaves university-controlled infrastructure. Material is distributed to students via
+Google Classroom as a self-check reference (answer keys) and a graded assignment (AI practice quiz, submitted
+by screenshot). As with CS 426, this is reported as an operational deployment note; a systematic comparison of
+learning outcomes with and without the AI practice-quiz mode has not been conducted, and AI-generated questions
+were manually spot-checked rather than exhaustively validated against CompTIA’s exam blueprint.
+8.3
+Discussion
+Both instructional uses share infrastructure with the research workloads in Sections 5 and 6 rather than requiring
+separate hardware. Notably, the CBS 255 Ollama endpoint runs on spark-9fcd, the same rank-0 node used for
+the depth-20 pretraining run in Section 5 – the identical Tailscale-managed network (Section 3) that administers distributed training also carries classroom inference traffic. This is consistent with the motivation in Section 1: modest
+local infrastructure can support multiple, otherwise-siloed activities – distributed pretraining research, downstream
+domain fine-tuning, and certification-aligned instruction – on the same two nodes, which is a practical argument
+for this class of hardware, paired with a mesh-VPN remote-access layer, in resource-constrained departments even
+before any scaling-efficiency claim is established.
+9
+Operational Lessons
+The proof-of-concept produced several practical lessons:
+• Separate management and data planes. Tailscale simplified remote access, but NCCL was forced onto the
+dedicated 200 Gb/s interface.
+• Persist network configuration. Manual ip addr add commands do not survive reboot; the two systems
+required persistent NetworkManager/netplan configuration.
+• Use host networking and sufficient memlock. The container must see the physical interface, and NCCL
+requires appropriate memory-lock and stack limits.
+• Treat compile/startup time separately. GB10 kernel compilation/autotuning can exceed default watchdog
+expectations and should not be mixed with steady-state throughput.
+• Checkpoint early and verify. A default “save only at the end” policy is unacceptable for multi-day experiments. The production run itself ran with save_every=-1 and kept only its final checkpoint; verify the
+recorded configuration, not the intended one.
+• Rank silence is not rank failure. Only rank 0 logs progress by convention; rank 1 should be checked through
+GPU utilization and process memory.
+• Record exact software state. The final artifact must include the NanoChat commit hash, container digest,
+local patches, complete launch command, and raw rank 0 log.
+• Count gradient accumulation. Tokens per step must be computed from the optimizer batch, not the microbatch; v1’s eightfold undercount came from this.
+• Audit the write-up against the artifacts. Checkpoint metadata, training reports, shell histories, and saved
+evaluation files exposed every error corrected in v2. Comparing a draft against them before release is cheap.
+14
+10
+Threats to Validity and Limitations
+This report has several limitations. First, it is a two-node case study on one hardware and software configuration.
+Second, no single-node depth-20 run was logged, so no scaling claim is made, and the earlier single-node and d12
+figures in Table 3 remain unverified. Third, the raw rank-0 training log was not retained; v2’s corrections rest on
+checkpoint metadata, nanochat’s training reports, and shell histories. Fourth, Python packages were installed ad hoc
+in each container, and although the histories indicate the NGC PyTorch build was used, they cannot prove which
+interpreter launched each run (Section 11). Fifth, the v1 CTI evaluation contains only 17 prompts, sampled answers,
+and one LLM judge, with no human ratings, independent judges, confidence intervals, or inter-rater agreement.
+Sixth, the stage-2 study uses one 0.9-billion-parameter model, two or three runs per arm, and a single judge model;
+the base model’s pretraining data was not audited for exposure to the held-out IDs. Seventh, the educational-use
+observations in Section 8 are qualitative operational notes, not a controlled pedagogical evaluation. Finally, the
+photograph in Figure 1 documents the physical deployment but does not verify traffic routing or performance;
+those claims depend on the runbook and logs described in Section 4.
+11
+Reproducibility Package
+The current package contains the following artifacts:
+• dual-node DGX Spark setup runbook, including Tailscale ACL configuration;
+• laboratory setup photograph;
+• CTI train and validation JSONL files;
+• CISA-to-SFT conversion script;
+• held-out validation set;
+• automated response-generation, merge, and LLM-judge scripts;
+• CTI evaluation summary; and
+• NanoChat embedding visualization.
+Software state (new in v2). Pretraining and both v1 SFT runs used NanoChat commit dc54a1a with two
+local patches: the step-zero evaluation guard (Section 4.3) and a guard on the last step of distributed SFT in
+chat_sft.py, which v1 did not mention. The container was nvcr.io/nvidia/pytorch@sha256:
+42263b2424fc237b34c4fc4a91c30d603c57eed36e37d31ff6d9a4f1f801edee
+(torch
+2.9.0a0+145a3a7bda.nv25.10, Python 3.12.3). Supporting packages such as datasets, tiktoken,
+and tokenizers were pip-installed in each container, and their versions varied between containers. The stage-2
+study used ATT&CK Enterprise v20.0 from the attack-stix-data repository at commit 20664a889568
+(file sha256 81113ba9...).
+A more complete public release would additionally include launch_rank0.sh, launch_rank1.sh, the
+local patches, system-information snapshots, and a machine-readable results table – a sanitized subset of which is
+included in the public repository described under Code Availability below. The private network addresses reported
+in this paper refer only to the non-routable 192.168.100.0/24 training subnet and carry no external exposure.
+The judge endpoint, hard-coded in v1’s judge_eval.py, is a configuration setting in the course-kit version used
+for the stage-2 study.
+12
+Conclusion
+This work demonstrates that two compact DGX Spark systems can be configured as a functional distributed LLM
+training cluster using PyTorch torchrun, DDP, NCCL, and a dedicated 200 Gb/s direct link, with all remote
+administration carried over a Tailscale mesh VPN. The 896.5-million-parameter depth-20 NanoChat run processed
+15
+1,048,576 tokens per optimizer step and averaged approximately 16,540 aggregate tokens/s of training time over
+a four-day, 5.22-billion-token pretraining run. The deployment artifacts capture the engineering details that made
+the run possible, including persistent network setup, interface binding, container configuration, timeout handling,
+checkpointing, and rank monitoring. A complete CISA CTI fine-tuning and evaluation workflow demonstrates one
+downstream use of the trained checkpoint; the stage-2 study added in v2 shows that the model readily memorizes
+an ATT&CK dictionary and the advisories it is trained on but does not generalize to unseen identifiers or entities,
+and concurrent use by a 400-level AI course and a Security+ POGIL/PBQ query engine demonstrates that the same
+infrastructure – and the same remote-access testbed – serves teaching as well as research.
+The study establishes feasibility and reproducibility rather than a definitive scaling-efficiency result: as discussed in Section 5, a short, matched one-node/two-node benchmark would be needed to convert this proof of
+concept into a controlled performance study, and we have deliberately avoided claiming that result here. In its current form, the report is offered as a reproducibility and deployment reference for small laboratories building local,
+privacy-preserving distributed LLM infrastructure – accessible remotely over a lightweight mesh VPN – that can
+be shared between research and instruction.
+Artifact Availability
+The runbook, CISA-to-SFT conversion script, held-out evaluation set, and evaluation scripts described in this report are maintained by the corresponding author; a sanitized subset is publicly available (see Code Availability). No
+cloud service, external API, or third-party dataset requiring separate licensing is needed to reproduce the deployment procedure in Section 4; the CISA advisory corpus underlying Section 6 is publicly available from CISA [11].
+MITRE ATT&CK data are © The MITRE Corporation and are used under MITRE’s terms of use [10].
+Acknowledgments
+This material is based upon work supported by the National Science Foundation under Grant No. 2101181. Any
+opinions, findings, and conclusions or recommendations expressed in this material are those of the author(s) and do
+not necessarily reflect the views of the National Science Foundation. This work was conducted under a collaborative
+NSF award between Grambling State University (PI: Vasanth Iyer) and the University of North Texas (Co-PIs:
+Saraju P. Mohanty and Elias Kougianos). We thank Harvey Farley (Department of Computer Science & Digital
+Technologies, Grambling State University) for his support in establishing the AIoT Lab infrastructure on which
+these experiments were conducted.
+Code Availability
+The deployment runbook, network-architecture documentation, and troubleshooting notes described in Sections 3–
+4 and 9 are maintained as a public, sanitized reference repository at https://github.com/viyer-rese
+arch/dual-dgx-spark-tailscale-testbed, released under the MIT License.
+References
+[1] A. Karpathy, “nanochat,” GitHub repository, 2025–2026. https://github.com/karpathy/nanoc
+hat
+[2] A. Karpathy, “nanoGPT,” GitHub repository, 2022–2023. https://github.com/karpathy/na
+noGPT
+[3] PyTorch Contributors, “DistributedDataParallel,” PyTorch Documentation, 2026. https://docs.
+pytorch.org/docs/stable/generated/torch.nn.parallel.DistributedDataPara
+llel.html
+16
+[4] PyTorch Contributors, “torchrun (Elastic Launch),” PyTorch Documentation, 2026. https://docs.
+pytorch.org/docs/stable/elastic/run.html
+[5] Y. Zhao, A. Gu, R. Varma, L. Luo, C.-C. Huang, M. Xu, L. Wright, H. Shojanazeri, M. Ott, S. Shleifer, A.
+Desmaison, C. Balioglu, P. Damania, B. Nguyen, G. Chauhan, Y. Hao, A. Mathews, and S. Li, “PyTorch
+FSDP: Experiences on Scaling Fully Sharded Data Parallel,” arXiv:2304.11277, 2023.
+[6] S. Rajbhandari, J. Rasley, O. Ruwase, and Y. He, “ZeRO: Memory Optimizations Toward Training Trillion
+Parameter Models,” in Proc. International Conference for High Performance Computing, Networking, Storage
+and Analysis (SC20), 2020.
+[7] A. Sergeev and M. Del Balso, “Horovod: Fast and Easy Distributed Deep Learning in TensorFlow,”
+arXiv:1802.05799, 2018.
+[8] NVIDIA Corporation, “NCCL Environment Variables,” NVIDIA Collective Communication Library
+Documentation, 2026. https://docs.nvidia.com/deeplearning/nccl/user-guide/doc
+s/env.html
+[9] NVIDIA Corporation, “DGX Spark User Guide,” 2026. https://docs.nvidia.com/dgx/dgx-spa
+rk/
+[10] MITRE Corporation, “MITRE ATT&CK,” https://attack.mitre.org/
+[11] Cybersecurity and Infrastructure Security Agency, “Cybersecurity Advisories,” https://www.cisa
+.gov/news-events/cybersecurity-advisories
+[12] L. Zheng, W.-L. Chiang, Y. Sheng, S. Zhuang, Z. Wu, Y. Zhuang, Z. Lin, Z. Li, D. Li, E. P. Xing, H. Zhang, J.
+E. Gonzalez, and I. Stoica, “Judging LLM-as-a-Judge with MT-Bench and Chatbot Arena,” arXiv:2306.05685,
+2023.
+[13] V. Iyer, L. Bobadilla, and S. S. Iyengar, “CyberLLM-FINDS 2025: Instruction-Tuned Fine-tuning of DomainSpecific LLMs with Retrieval-Augmented Generation and Graph Integration for MITRE Evaluation,” arXiv
+preprint, Jan. 2026.
+[14] Ollama, “Ollama: Get up and running with large language models locally,” https://ollama.com
+[15] R. S. Moog and J. N. Spencer, Eds., Process Oriented Guided Inquiry Learning (POGIL), ACS Symposium
+Series 994. Washington, DC: American Chemical Society, 2008.
+[16] B. S. Bloom, Ed., Taxonomy of Educational Objectives: The Classification of Educational Goals, Handbook
+I: Cognitive Domain. New York: David McKay Company, 1956.
+[17] B. E. Strom, A. Applebaum, D. P. Miller, K. C. Nickels, A. G. Pennington, and C. B. Thomas, “MITRE
+ATT&CK: Design and Philosophy,” MITRE Technical Report MP180360, 2018.
+[18] MITRE Corporation, “ATT&CK STIX Data,” GitHub repository. https://github.com/mitre-atta
+ck/attack-stix-data
+[19] OASIS, “STIX Version 2.1,” OASIS Standard, 2021. https://docs.oasis-open.org/cti/stix/
+v2.1/stix-v2.1.html
+[20] Cybersecurity and Infrastructure Security Agency, “Known Exploited Vulnerabilities Catalog,” https://
+www.cisa.gov/known-exploited-vulnerabilities-catalog
+[21] L. Ben Allal et al., “SmolLM2: When Smol Goes Big – Data-Centric Training of a Small Language Model,”
+arXiv:2502.02737, 2025.
+17

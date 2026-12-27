@@ -1,0 +1,155 @@
+**Background:** FieldCraft's results can only be viewed inside FieldCraft. Writing them as VTK XML unstructured grids (`.vtu`) lets anyone open them in ParaView or VisIt to make cuts, plots and images, and compare against other tools.
+
+![An all-hex bracket mesh in FieldCraft](https://raw.githubusercontent.com/jyviko/fieldcraft/main/docs/media/bracket-hex.png)
+![Von Mises stress on the bracket](https://raw.githubusercontent.com/jyviko/fieldcraft/main/docs/media/bracket-stress.png)
+
+The new entry goes in the Results workspace's **Files** panel, which today holds only greyed "coming soon (M9)" entries:
+
+![The cantilever sample after Solve: the Results workspace with its greyed Files panel](https://raw.githubusercontent.com/jyviko/fieldcraft/issue-media/results-after-solve.png)
+
+## Current behaviour
+
+FieldCraft has no results export of any kind. `fieldcraft-cli commands` lists no export command (the `results.*` commands are `deformed`, `contour`, `modes`, `animate`, `frame`, `reactions` and `clear`), and a script that asks for one fails.
+
+## Reproduction
+
+On `main` at bf42d18 (2026-10-14):
+
+```sh
+cargo build -p fieldcraft-cli
+echo '[{"command":"file.sample","params":{"name":"cantilever"}},
+       {"command":"solve.run","params":{}},
+       {"command":"results.export.vtu","params":{"path":"out.vtu"}}]' > vtu.json
+cargo run -p fieldcraft-cli -- run vtu.json
+cargo run -p fieldcraft-cli -- commands | grep -i -e vtu -e export
+```
+
+## Evidence
+
+```
+error: step 3 (results.export.vtu): unknown command `results.export.vtu`
+```
+
+The `grep` prints nothing.
+
+## Expected behaviour
+
+`results.export.vtu {"step": "Load", "path": "out.vtu"}` writes a `.vtu` file that ParaView opens without warnings. It holds:
+- the mesh, with every element kind FieldCraft has;
+- the step's nodal fields as point data;
+- the per-element fields as cell data.
+
+The XML layout follows the "VTK File Formats" document (`VTKFile type="UnstructuredGrid"`, `Piece`, `Points`, `Cells` with `connectivity`, `offsets` and `types`, `PointData`, `CellData`). Steps with several frames (explicit, nonlinear static, transient heat) write one `.vtu` per frame plus a `.pvd` collection that lists each file with its time (or load factor).
+
+## Investigation
+
+- The model stores element nodes in Abaqus order, documented at [`crates/model/src/mesh.rs#L15`](https://github.com/jyviko/fieldcraft/blob/develop/crates/model/src/mesh.rs#L15). That comment says the order is also VTK's, which is **wrong for `wedge6`**:
+  - In FieldCraft, the right-hand normal of triangle 1-2-3 points *towards* 4-5-6 (see the wedge6 shape functions at [`crates/fem/src/shape.rs#L106`](https://github.com/jyviko/fieldcraft/blob/develop/crates/fem/src/shape.rs#L106): nodes 1–3 at ζ = −1, counter-clockwise seen from above).
+  - In VTK's wedge (type 13), the normal of 0-1-2 points *away* from 3-4-5.
+  - So the writer must reorder wedge6 as `[0, 2, 1, 3, 5, 4]`. Please also correct the comment in `mesh.rs`.
+  - The other kinds pass through unchanged. Check each kind against the VTK document's figures with a positive-volume test (see How to test).
+- Stress components are stored as (xx, yy, zz, xy, xz, yz) ([`crates/solver/src/analysis.rs#L81`](https://github.com/jyviko/fieldcraft/blob/develop/crates/solver/src/analysis.rs#L81), `StaticResult::stress`). ParaView reads a 6-component symmetric tensor as (XX, YY, ZZ, XY, YZ, XZ), so **the last two components swap** on output.
+- Per-node vectors follow `StepResult::nodes()` (nodes with degrees of freedom), not every model node. Nodes without results (an orphan node, or a reference point) still need a value in `PointData`. Write zeros, and add a `0/1` point array `has_result` so they can be filtered out.
+- Open question for the maintainer: should shell and beam section results (`StaticResult::shells`, `beams`) be in the first version? Proposal: no. Write the nodal fields first and list shells and beams as a follow-up.
+
+## Where to look
+
+- [`crates/model/src/mesh.rs#L15`](https://github.com/jyviko/fieldcraft/blob/develop/crates/model/src/mesh.rs#L15): `ElementKind`, node order, `node_count`, `faces`, `edges`.
+- [`crates/solver/src/analysis.rs#L81`](https://github.com/jyviko/fieldcraft/blob/develop/crates/solver/src/analysis.rs#L81): `StaticResult` (displacement, rotation, reaction, nodal stress, von Mises, temperature, nonlinear frames).
+- [`crates/solver/src/analysis.rs#L57`](https://github.com/jyviko/fieldcraft/blob/develop/crates/solver/src/analysis.rs#L57): `ElementStress` (integration-point and per-element nodal stresses, plastic strain).
+- [`crates/solver/src/analysis.rs#L139`](https://github.com/jyviko/fieldcraft/blob/develop/crates/solver/src/analysis.rs#L139): `FrequencyResult` (one shape per mode).
+- [`crates/explicit/src/result.rs#L46`](https://github.com/jyviko/fieldcraft/blob/develop/crates/explicit/src/result.rs#L46): explicit `Frame` (time, displacement, velocity, one stress per element, plastic strain, damage, eroded flag).
+- [`crates/solver/src/nonlinear.rs#L145`](https://github.com/jyviko/fieldcraft/blob/develop/crates/solver/src/nonlinear.rs#L145): nonlinear `History` frames (load factor, displacement).
+- [`crates/engine/src/results.rs#L269`](https://github.com/jyviko/fieldcraft/blob/develop/crates/engine/src/results.rs#L269): `displacements()` and [`#L297`](https://github.com/jyviko/fieldcraft/blob/develop/crates/engine/src/results.rs#L297) `field_values()`, which already turn any `StepResult` into nodal arrays. Reuse them.
+- [`crates/engine/src/lib.rs#L251`](https://github.com/jyviko/fieldcraft/blob/develop/crates/engine/src/lib.rs#L251): `Session::result(step)`.
+- [`crates/engine/src/cmd/deck.rs#L11`](https://github.com/jyviko/fieldcraft/blob/develop/crates/engine/src/cmd/deck.rs#L11): `deck.write`, the template for a command that writes a file (`file_param` with `Access::Write`, then `fieldcraft_io::fs::write_atomic`).
+- [`crates/io/src/fs.rs#L102`](https://github.com/jyviko/fieldcraft/blob/develop/crates/io/src/fs.rs#L102): `write_atomic`.
+- [`crates/engine/src/catalogue.rs#L494`](https://github.com/jyviko/fieldcraft/blob/develop/crates/engine/src/catalogue.rs#L494): the Results › Files panel, where the new entry goes.
+
+## What to build
+
+1. **Writer in `fieldcraft-io` (L5)**, new module `crates/io/src/vtk.rs`. Bytes out, no file system, builds for wasm. Keep io free of solver crates: the writer takes the `Model` plus neutral arrays, e.g. `Field { name, location: Point | Cell, components: 1 | 3 | 6, values: &[f64] }`, and returns the XML `String`. It also has a `pvd(&[(time, file_name)])` function.
+   - Cell types:
+
+     | FieldCraft | VTK type id | node order |
+     |---|---|---|
+     | rod2, beam2 | 3 (VTK_LINE) | same |
+     | rod3 | 21 (VTK_QUADRATIC_EDGE) | same (ends, then middle) |
+     | tri3 | 5 (VTK_TRIANGLE) | same |
+     | tri6 | 22 (VTK_QUADRATIC_TRIANGLE) | same |
+     | quad4 | 9 (VTK_QUAD) | same |
+     | quad8 | 23 (VTK_QUADRATIC_QUAD) | same |
+     | tet4 | 10 (VTK_TETRA) | same |
+     | tet10 | 24 (VTK_QUADRATIC_TETRA) | same (edges 0-1, 1-2, 2-0, 0-3, 1-3, 2-3) |
+     | wedge6 | 13 (VTK_WEDGE) | **`[0, 2, 1, 3, 5, 4]`** |
+     | hex8 | 12 (VTK_HEXAHEDRON) | same |
+     | hex20 | 25 (VTK_QUADRATIC_HEXAHEDRON) | same |
+
+   - Connectivity uses 0-based point indices. Add a point array `node_label` and a cell array `element_label` (Int32), so labels survive the export.
+   - ASCII `format="ascii"` first. `format="binary"` (base64) or appended raw data are optional follow-ups.
+   - Numbers are written in the shortest round-trip form, as the decks do, so output is deterministic and identical on every platform.
+2. **Command in `fieldcraft-engine`** (L6): `results.export.vtu` in `crates/engine/src/cmd/results.rs`, registered in `cmd::ALL`.
+   - Params doc: `{"step": "Load", "path": "out.vtu", "mode": 1, "frames": "all|last"}`.
+   - It writes, by step kind:
+     - static: `displacement`(3), `rotation`(3) when there are shells or beams, `reaction`(3), `stress`(6, VTK order), `von_mises`(1), `temperature`(1) when present;
+     - frequency: one file per mode, `mode_shape`(3) with the frequency in a `FieldData` entry;
+     - explicit: per frame `displacement`, `velocity`, and cell data `stress`(6), `plastic_strain`, `damage`, `eroded`;
+     - nonlinear static: per frame `displacement`, final stresses on the last frame;
+     - heat: `temperature` and `heat_flux`.
+   - Frames go to `out_0000.vtu`, `out_0001.vtu`, … next to `out.pvd`. `path` must end in `.vtu` (single file) or `.pvd` (series).
+   - Output: `{"files": [...], "bytes": n, "points": n, "cells": n}`.
+3. **Refuse by name, before writing anything:**
+   - no result for the step: "step `X` has no result; solve it first";
+   - a stale result: "the model changed since step `X` was solved";
+   - a fluid step: "fluid results are per cell; not supported yet";
+   - a path whose extension is neither `.vtu` nor `.pvd`;
+   - more than `MAX_FRAMES` (e.g. 10 000) files;
+   - an output larger than a byte cap (e.g. 8 GiB), with the cap in the message.
+4. **Catalogue:** add `ready("results.export.vtu", "Export VTU", Results, "Files", "Write a solved step as VTK unstructured grids for ParaView")` in [`catalogue.rs`](https://github.com/jyviko/fieldcraft/blob/develop/crates/engine/src/catalogue.rs#L494).
+   - Every ready entry needs an icon. Add a recipe `assets/icons/src/results.export.vtu.json` (24 × 24 shapes in palette roles; see [`xtask/src/icons.rs#L1`](https://github.com/jyviko/fieldcraft/blob/develop/xtask/src/icons.rs#L1)) and draw it with `cargo xtask icons results.export.vtu`, which needs `vectorcraft-cli` from [storytold/vectorcraft](https://github.com/storytold/vectorcraft).
+   - Add the ATTRIBUTION.md row for the `.svg` and `.vectorcraft` files.
+   - Regenerate `docs/features.md`.
+
+## Acceptance criteria
+
+- [ ] `fieldcraft_io::vtk` writes a valid ASCII `.vtu` for every `ElementKind`, with the type ids above.
+- [ ] wedge6 is reordered `[0, 2, 1, 3, 5, 4]` and the comment in `crates/model/src/mesh.rs` is corrected. Every other kind passes through.
+- [ ] Stress is written in VTK component order (XX, YY, ZZ, XY, YZ, XZ).
+- [ ] `results.export.vtu` exports static, frequency (per mode), explicit and nonlinear (per frame, with `.pvd`) and heat results. Fluid steps are refused by name.
+- [ ] No file is left behind on any refusal (atomic writes).
+- [ ] Hostile parameters are added to `hostile_params_never_panic` ([`crates/engine/src/lib.rs#L330`](https://github.com/jyviko/fieldcraft/blob/develop/crates/engine/src/lib.rs#L330)) and are refused without a panic: missing or non-string `path`, unknown `step`, `mode` 0 or 10⁹, `frames` of the wrong type, a 100 000-character path.
+- [ ] Output is byte-for-byte deterministic (the same model and result give the same file).
+- [ ] Catalogue entry, icon (svg + vectorcraft + recipe), ATTRIBUTION row and regenerated `docs/features.md` are included.
+
+## How to test
+
+- **Unit tests in `fieldcraft-io`:** one element of each kind with known coordinates.
+  - Parse the output back with a small XML reader in the test (or string checks) and assert the type ids and connectivity.
+  - For each 3D kind, compute the signed volume from the *written* connectivity using VTK's convention for that type, and assert it is positive. This test catches the wedge6 bug.
+- **Engine tests:** solve the `cantilever` sample (`file.sample`, `solve.run`), export, and check:
+  - the point count equals the node count;
+  - the `displacement` of the tip node equals `solve.probe`'s;
+  - the `stress` swap holds (XY at index 3, YZ at index 4, XZ at index 5).
+  - Export the `impact` sample and check that the `.pvd` lists every frame with increasing times.
+- **Manual:** open the files in ParaView, apply Warp By Vector on `displacement`, and colour by `von_mises`. Attach a screenshot to the PR.
+- **Hostile:** run on an empty session, on a stale result, and with paths that are folders, unwritable, `x\0.vtu`, or very long.
+
+## References
+
+- Kitware, *VTK File Formats* (the "VTK XML Formats" and cell-type sections): https://docs.vtk.org/en/latest/design_documents/VTKFileFormats.html
+- Kitware, VTK cell type ids and node numbering figures: the "Linear cells" and "Non-linear cells" figures in the VTK User's Guide (public documentation).
+- ParaView documentation on `.pvd` collections: https://www.paraview.org/Wiki/ParaView/Data_formats (PVD section).
+
+## Getting started
+
+```sh
+git clone https://github.com/jyviko/fieldcraft && cd fieldcraft
+cargo run -p fieldcraft-cli -- commands        # every command and its params
+cargo test -p fieldcraft-io
+cargo test -p fieldcraft-engine
+cargo clippy -p fieldcraft-io -p fieldcraft-engine --all-targets -- -D warnings
+```
+
+Read AGENTS.md (never-crash rules, layering, determinism) before writing code.
+
+Read [CONTRIBUTING.md](https://github.com/jyviko/fieldcraft/blob/develop/CONTRIBUTING.md) and comment to claim this issue before starting. Clean-room rules apply: public specifications, papers and analytic results only — no GPL code, no commercial-product files or output.

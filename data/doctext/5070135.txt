@@ -1,0 +1,1278 @@
+# brickgrid
+
+Implementation of the voxel hierarchy from "Real-time Ray tracing and Editing of Large Voxel Scenes" by (Thijs van Wingerden, Utrecht University, 2015).
+
+Ray tracing is performed using a 3D-DDA (3D Digital Differential Analyzer) grid traversal on each level of the hierarchy, terminating when a solid cell is encountered or the ray exits the grid.
+
+![Example](screenshot.png)
+
+### brickgrid.c
+```
+/* brickgrid.c — implementation of the voxel hierarchy from
+ * "Real-time Ray tracing and Editing of Large Voxel Scenes"
+ * (Thijs van Wingerden, Utrecht University, 2015).
+ *
+ *   L0 top grid   content test per cell; a cell spans BG_TOP^3 brickgrid cells
+ *   L1 brickgrid  one cell per 8x8x8 voxel slot: brickmap slot + flags
+ *   L2 brickmap   512-bit solid mask + per-voxel color index (thesis §3.1.1)
+ *
+ * Tracing: one Amanatides-Woo 3DDDA per level (thesis §3.3, appendix A).
+ * Streaming: the §3.2.1 feedback loop, simulated on the CPU (unloaded
+ * brickmaps render at their LOD color and enqueue themselves).
+ */
+
+#include "brickgrid.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* test hook: per-ray level tracing on stderr (bg_debug=1) */
+int bg_debug = 0;
+
+/* bound on how many content cells a single ray may clip empty before
+ * hitting (a ray crosses at most top_grid[0]+[1]+[2] top cells)         */
+#define BG_WALK_MAX 128
+
+/* ================================================================== */
+/* helpers                                                            */
+/* ================================================================== */
+
+/* flat index into a level grid (x fastest) */
+static int
+grid_index (const int grid[3], int x, int y, int z)
+{
+    return x + grid[0] * (y + grid[1] * z);
+}
+
+/* number of brickgrid cells in the chunk */
+static int
+ncells (const BrickGrid *g)
+{
+    return g->bm_grid[0] * g->bm_grid[1] * g->bm_grid[2];
+}
+
+/* local voxel index inside a brickmap, x fastest (thesis §3.1.1) */
+static int
+local_index (int x, int y, int z)
+{
+    return x + BG_BM * (y + BG_BM * z);
+}
+
+static bool
+solid_bit (const Brickmap *bm, int local)
+{
+    return (bm->solid[local >> 6] >> (local & 63)) & 1u;
+}
+
+/* shading face when the ray origin was inside the level box (no true
+ * entry face exists): the face opposing the dominant travel direction */
+static int
+infer_face (const float d[3])
+{
+    int a = 0;
+    if (fabsf(d[1]) > fabsf(d[a])) a = 1;
+    if (fabsf(d[2]) > fabsf(d[a])) a = 2;
+    return a * 2 + (d[a] > 0.0f ? 0 : 1);
+}
+
+/* ================================================================== */
+/* generic 3DDDA — Amanatides & Woo (1987), thesis appendix A         */
+/* ================================================================== */
+
+typedef bool (*BgCellTest)(const void *ud, int x, int y, int z);
+
+typedef struct {
+    int cell[3];    /* grid coords of the first cell that passed the test */
+    int face;       /* BG_FACE* the ray crossed to enter the hit cell, or
+                      -1 when the origin was inside the level box        */
+} DdaHit;
+
+/*
+ * Walk a ray through the grid box [0, dims]^3 (in the units of o, d),
+ * testing cells in exactly the order the ray enters them and returning
+ * the first cell for which `test` is true.
+ *
+ * `o` may lie anywhere (the camera is usually outside the level box):
+ * a slab test finds the true entry point first, so the walk starts from
+ * the cell the ray actually enters — never from a corner cell the ray
+ * may only graze.
+ */
+static bool
+bg_dda (const float o[3], const float d[3], const int dims[3],
+        BgCellTest test, const void *ud, uint64_t *steps, DdaHit *hit)
+{
+    const float EPS = 1e-7f;
+
+    /* 1. slab test against the level box: miss, or the entry time      */
+    float tmin = 0.0f, tmax = INFINITY;
+    int   entry_axis = -1;
+    for (int a = 0; a < 3; a++) {
+        if (d[a] > 0.0f) {
+            float t1 = -o[a] / d[a];
+            float t2 = ((float)dims[a] - o[a]) / d[a];
+            if (t1 > tmin) { tmin = t1; entry_axis = a; }
+            if (t2 < tmax) tmax = t2;
+        } else if (d[a] < 0.0f) {
+            float t1 = ((float)dims[a] - o[a]) / d[a];
+            float t2 = -o[a] / d[a];
+            if (t1 > tmin) { tmin = t1; entry_axis = a; }
+            if (t2 < tmax) tmax = t2;
+        } else if (o[a] < 0.0f || o[a] > (float)dims[a]) {
+            return false;      /* parallel to an outside plane */
+        }
+    }
+    if (tmin > tmax)
+        return false;          /* entered after we already left: miss */
+
+    /* 2. the entry point is inside the box (convexity); its cell is
+     *    the first cell tested, entered through the entry face        */
+    float e[3];
+    for (int a = 0; a < 3; a++)
+        e[a] = o[a] + d[a] * tmin;
+
+    int    i[3], step[3];
+    float  tmx[3], td[3];
+    for (int a = 0; a < 3; a++) {
+        if (fabsf(d[a]) < EPS) {
+            step[a] = 0;
+            tmx[a] = INFINITY;
+            td[a] = INFINITY;
+        } else {
+            step[a] = d[a] > 0.0f ? 1 : -1;
+            td[a] = 1.0f / fabsf(d[a]);
+        }
+        /* the nudge always points along the travel direction, so a
+         * boundary-exact entry lands inside the box, not on it       */
+        i[a] = (int)floorf(e[a] + (step[a] > 0 ? EPS : step[a] < 0 ? -EPS : 0.0f));
+
+        if (i[a] < 0) i[a] = 0;
+        if (i[a] >= dims[a]) i[a] = dims[a] - 1;
+        tmx[a] = (step[a] > 0 ? (i[a] + 1 - o[a]) : (o[a] - i[a])) * td[a];
+    }
+
+    int face = (entry_axis >= 0)
+             ? (entry_axis * 2 + (d[entry_axis] > 0.0f ? 0 : 1))
+             : -1;
+
+    /* 3. Amanatides-Woo walk: at most dims[0]+dims[1]+dims[2] faces   */
+    for (int guard = 0; guard < dims[0] + dims[1] + dims[2] + 4; guard++) {
+        if (steps)
+            (*steps)++;
+        if (test(ud, i[0], i[1], i[2])) {
+            hit->cell[0] = i[0];
+            hit->cell[1] = i[1];
+            hit->cell[2] = i[2];
+            hit->face = face;
+            return true;
+        }
+        int a = (tmx[0] < tmx[1]) ? 0 : 1;
+        if (tmx[2] < tmx[a])
+            a = 2;
+        if (isinf(tmx[a]))
+            return false;      /* no further crossings: out of the box */
+        i[a] += step[a];
+        face = a * 2 + (step[a] > 0 ? 0 : 1);
+        tmx[a] += td[a];
+        if (i[a] < 0 || i[a] >= dims[a])
+            return false;
+    }
+    return false;
+}
+
+static void
+hsv_to_rgb (uint8_t rgb[3], float h, float s, float v)
+{
+    h -= floorf(h);
+    float c = v * s;
+    float x = c * (1.0f - fabsf(fmodf(h * 6.0f, 2.0f) - 1.0f));
+    float m = v - c;
+    float r, g, b;
+    if (h < 1.0f / 6.0f)      { r = c; g = x; b = 0; }
+    else if (h < 2.0f / 6.0f) { r = x; g = c; b = 0; }
+    else if (h < 3.0f / 6.0f) { r = 0; g = c; b = x; }
+    else if (h < 4.0f / 6.0f) { r = 0; g = x; b = c; }
+    else if (h < 5.0f / 6.0f) { r = x; g = 0; b = c; }
+    else                      { r = c; g = 0; b = x; }
+    rgb[0] = (uint8_t)((r + m) * 255.0f + 0.5f);
+    rgb[1] = (uint8_t)((g + m) * 255.0f + 0.5f);
+    rgb[2] = (uint8_t)((b + m) * 255.0f + 0.5f);
+}
+
+void
+bg_to_rgba (const BrickGrid *g, uint8_t *out)
+{
+    const int W = g->dims[0], H = g->dims[1], D = g->dims[2];
+    for (int z = 0; z < D; z++)
+        for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++) {
+                /* texture layout: px = x*H + y, py = z (2048x16 RGBA
+                 * for the default 16x128x16 chunk)                  */
+                int idx = (z * W + x) * H + y;
+                uint8_t rgb[3] = { 0, 0, 0 };
+                if (bg_get_voxel(g, x, y, z)) {
+                    bg_voxel_color(g, x, y, z, rgb);
+                    out[4 * idx + 3] = 255;
+                } else {
+                    out[4 * idx + 3] = 0;
+                }
+                out[4 * idx + 0] = rgb[0];
+                out[4 * idx + 1] = rgb[1];
+                out[4 * idx + 2] = rgb[2];
+            }
+}
+
+/* ================================================================== */
+/* per-level predicates                                               */
+/* ================================================================== */
+
+/* L0 — top grid: does this top cell contain any solid voxel          */
+typedef struct {
+    const BrickGrid *g;
+    const int *skip;   /* top cells already walked (span clipped empty) */
+    int skip_n;
+} TopCtx;
+
+static bool
+top_test (const void *p, int x, int y, int z)
+{
+    const TopCtx *t = p;
+    int idx = grid_index(t->g->top_grid, x, y, z);
+    for (int s = 0; s < t->skip_n; s++)
+        if (t->skip[s] == idx)
+            return false;
+    return t->g->top_solid[idx] > 0;
+}
+
+/* L1 — brickgrid: a content-bearing cell inside the span of the L0 hit */
+typedef struct {
+    const BrickGrid *g;
+    int min[3], max[3];
+    const int *skip;   /* content cells already tried (L2 clipped them empty) */
+    int skip_n;
+} CellCtx;
+
+static bool
+cell_test (const void *p, int x, int y, int z)
+{
+    const CellCtx *c = p;
+    if (x < c->min[0] || x > c->max[0] ||
+        y < c->min[1] || y > c->max[1] ||
+        z < c->min[2] || z > c->max[2])
+        return false;
+    int idx = grid_index(c->g->bm_grid, x, y, z);
+    for (int s = 0; s < c->skip_n; s++)
+        if (c->skip[s] == idx)
+            return false;    /* tried: ray clipped that brickmap empty      */
+    return c->g->cells[idx].solid_count > 0;
+}
+
+/* L2 — brickmap: the raw 512-bit solid mask (thesis §3.1.1)          */
+typedef struct {
+    const Brickmap *bm;
+} BmCtx;
+
+static bool
+bm_test (const void *p, int x, int y, int z)
+{
+    const BmCtx *c = p;
+    return solid_bit(c->bm, local_index(x, y, z));
+}
+
+/* ================================================================== */
+/* lifecycle                                                          */
+/* ================================================================== */
+
+void
+bg_free (BrickGrid *g)
+{
+    if (!g)
+        return;
+    if (g->bms)
+        for (int i = 0; i < ncells(g); i++)
+            free(g->bms[i]);
+    free(g->bms);
+    free(g->cells);
+    free(g->top_solid);
+    free(g->pending);
+    free(g);
+}
+
+BrickGrid *
+bg_create (const int dims[3])
+{
+    for (int a = 0; a < 3; a++)
+        if (dims[a] <= 0 || dims[a] % BG_BM != 0)
+            return NULL;      /* the chunk must tile exactly into brickmaps */
+
+    BrickGrid *g = calloc(1, sizeof *g);
+    if (!g)
+        return NULL;
+
+    for (int a = 0; a < 3; a++) {
+        g->dims[a] = dims[a];
+        g->bm_grid[a] = dims[a] / BG_BM;
+        g->top_grid[a] = (g->bm_grid[a] + BG_TOP - 1) / BG_TOP;
+    }
+
+    int n = ncells(g);
+    int ntop = g->top_grid[0] * g->top_grid[1] * g->top_grid[2];
+
+    g->cells = calloc((size_t)n, sizeof *g->cells);
+    g->bms = calloc((size_t)n, sizeof *g->bms);
+    g->top_solid = calloc((size_t)ntop, sizeof *g->top_solid);
+    if (!g->cells || !g->bms || !g->top_solid) {
+        bg_free(g);
+        return NULL;
+    }
+    for (int i = 0; i < n; i++)
+        g->cells[i].bm = -1;
+
+    g->pending_cap = n;
+    g->pending = malloc((size_t)n * sizeof *g->pending);
+    if (!g->pending) {
+        bg_free(g);
+        return NULL;
+    }
+
+    g->stream_budget = 4;
+    return g;
+}
+
+/* ================================================================== */
+/* editing 						              */
+/* ================================================================== */
+
+void
+bg_set_voxel (BrickGrid *g, int x, int y, int z, bool solid, int ci)
+{
+    if (x < 0 || y < 0 || z < 0 ||
+        x >= g->dims[0] || y >= g->dims[1] || z >= g->dims[2])
+        return;
+    if (ci < 0) ci = 0;
+    if (ci >= BG_PALETTE) ci = BG_PALETTE - 1;
+
+    int cx = x / BG_BM, cy = y / BG_BM, cz = z / BG_BM;
+    int local = local_index(x % BG_BM, y % BG_BM, z % BG_BM);
+    int cidx = grid_index(g->bm_grid, cx, cy, cz);
+    int top = grid_index(g->top_grid, cx / BG_TOP, cy / BG_TOP, cz / BG_TOP);
+
+    BgCell *cell = &g->cells[cidx];
+    Brickmap *bm = cell->bm >= 0 ? g->bms[cell->bm] : NULL;
+    bool was = bm != NULL && solid_bit(bm, local);
+
+    if (solid) {
+        if (!bm) {
+            bm = calloc(1, sizeof *bm);
+            if (!bm)
+                return;
+            g->bms[cidx] = bm;       /* lazy pool: one slot per cell (§3.1.4) */
+            cell->bm = (int32_t)cidx;
+        }
+        if (was) {                   /* state unchanged: only the color moves */
+            bm->ci[local] = (uint8_t)ci;
+            return;
+        }
+        bm->solid[local >> 6] |= 1ull << (local & 63);
+        bm->solid_count++;
+        if (cell->solid_count < 255) cell->solid_count++;   /* uint8, saturate */
+
+        if (g->top_solid[top] < 255) g->top_solid[top]++;
+    } else {
+        if (!was)
+            return;
+        bm->solid[local >> 6] &= ~(1ull << (local & 63));
+        bm->solid_count--;
+        if (cell->solid_count > 0) cell->solid_count--;
+        if (g->top_solid[top] > 0) g->top_solid[top]--;
+        if (cell->solid_count == 0)
+            cell->flags &= (uint8_t)~(BG_UNLOADED | BG_REQUESTED);
+            /* empty again: clear streaming state so a future hit
+             * can re-enqueue the cell                            */
+    }
+    bm->ci[local] = (uint8_t)ci;
+}
+
+bool
+bg_get_voxel (const BrickGrid *g, int x, int y, int z)
+{
+    if (x < 0 || y < 0 || z < 0 ||
+        x >= g->dims[0] || y >= g->dims[1] || z >= g->dims[2])
+        return false;
+    BgCell *cell = &g->cells[grid_index(g->bm_grid, x / BG_BM, y / BG_BM, z / BG_BM)];
+    if (cell->bm < 0)
+        return false;
+    return solid_bit(g->bms[cell->bm],
+                     local_index(x % BG_BM, y % BG_BM, z % BG_BM));
+}
+
+int
+bg_voxel_ci (const BrickGrid *g, int x, int y, int z)
+{
+    if (x < 0 || y < 0 || z < 0 ||
+        x >= g->dims[0] || y >= g->dims[1] || z >= g->dims[2])
+        return -1;
+    BgCell *cell = &g->cells[grid_index(g->bm_grid, x / BG_BM, y / BG_BM, z / BG_BM)];
+    if (cell->bm < 0)
+        return -1;
+    return g->bms[cell->bm]->ci[local_index(x % BG_BM, y % BG_BM, z % BG_BM)];
+}
+
+void
+bg_voxel_color (const BrickGrid *g, int x, int y, int z, uint8_t rgb[3])
+{
+    int ci = bg_voxel_ci(g, x, y, z);
+    if (ci < 0) {
+        rgb[0] = rgb[1] = rgb[2] = 0;
+        return;
+    }
+    rgb[0] = g->palette[3 * ci + 0];
+    rgb[1] = g->palette[3 * ci + 1];
+    rgb[2] = g->palette[3 * ci + 2];
+}
+
+int
+bg_count_solid (const BrickGrid *g)
+{
+    int n = 0;
+    for (int i = 0; i < ncells(g); i++) {
+        if (g->cells[i].bm < 0)
+            continue;
+        n += g->bms[g->cells[i].bm]->solid_count;   /* uint16: exact */
+    }
+    return n;
+}
+
+void
+bg_recompute_lod (BrickGrid *g)
+{
+    for (int i = 0; i < ncells(g); i++) {
+        BgCell *cell = &g->cells[i];
+        if (cell->bm < 0)
+            continue;
+        Brickmap *bm = g->bms[cell->bm];
+        if (bm->solid_count == 0) {
+            bm->lod[0] = bm->lod[1] = bm->lod[2] = 0;
+            continue;
+        }
+        unsigned long r = 0, gg = 0, b = 0;
+        for (int v = 0; v < BG_BMV; v++) {
+            if (!solid_bit(bm, v))
+                continue;
+            int ci = bm->ci[v];
+            r += g->palette[3 * ci + 0];
+            gg += g->palette[3 * ci + 1];
+            b += g->palette[3 * ci + 2];
+        }
+        bm->lod[0] = (uint8_t)(r / bm->solid_count);
+        bm->lod[1] = (uint8_t)(gg / bm->solid_count);
+        bm->lod[2] = (uint8_t)(b / bm->solid_count);
+    }
+}
+
+/* ================================================================== */
+/* streaming 						              */
+/* ================================================================== */
+
+void
+bg_unload_all (BrickGrid *g)
+{
+    for (int i = 0; i < ncells(g); i++)
+        g->cells[i].flags = BG_UNLOADED;   /* clears BG_REQUESTED too */
+    g->pending_n = 0;
+    g->loaded_count = 0;
+}
+
+int
+bg_stream_frame (BrickGrid *g)
+{
+    int done = 0;
+    while (done < g->stream_budget && g->pending_n > 0) {
+        int slot = g->pending[--g->pending_n];    /* LIFO: most recent first */
+        BgCell *cell = &g->cells[slot];
+        cell->flags &= (uint8_t)~(BG_UNLOADED | BG_REQUESTED);
+        if (cell->solid_count > 0)
+            g->loaded_count++;
+        done++;
+    }
+    return done;
+}
+
+bool
+bg_trace (BrickGrid *g, const float o[3], const float d[3], RayHit *h)
+{
+    const int bmdims[3] = { BG_BM, BG_BM, BG_BM };
+    DdaHit h0, h1, h2;
+
+    g->rays++;
+
+    /* debug hook for tests: set bg_debug=1 to trace each level on stderr */
+    if (bg_debug)
+        fprintf (stderr, "ray o=(%.2f,%.2f,%.2f) d=(%.3f,%.3f,%.3f)\n",
+                 o[0], o[1], o[2], d[0], d[1], d[2]);
+
+    /* ---- L0 + L1 + L2: nested walk (thesis §3.3, appendix A).
+     *      Each level walks its cells in the order the ray enters them;
+     *      a cell the ray clips through its empty region is remembered
+     *      and the walk continues past it. Safe: any voxel in an
+     *      earlier-entered cell lies closer along the ray than any
+     *      voxel in a later one, so the first cell whose walk hits a
+     *      solid voxel yields the true first hit.
+     *
+     *      L0 top cell -> L1 brickmaps of its 4^3 span -> L2 voxels  */
+    {
+        const float S0 = (float)(BG_TOP * BG_BM);
+        float o0[3] = { o[0] / S0, o[1] / S0, o[2] / S0 };
+        float d0[3] = { d[0] / S0, d[1] / S0, d[2] / S0 };
+        const float S1 = (float)BG_BM;
+        float o1[3] = { o[0] / S1, o[1] / S1, o[2] / S1 };
+        float d1[3] = { d[0] / S1, d[1] / S1, d[2] / S1 };
+
+        int tried0[BG_WALK_MAX];      /* top cells whose span clipped empty */
+        int tried0_n = 0;
+
+        for (;;) {
+            /* ---- L0: next content top cell along the ray -------------- */
+            TopCtx tc = { g, tried0, tried0_n };
+            if (!bg_dda(o0, d0, g->top_grid, top_test, &tc, &g->steps[0], &h0)) {
+                if (bg_debug) fprintf (stderr, "  L0: no more content top cells -> MISS\n");
+                goto miss;
+            }
+            if (bg_debug)
+                fprintf (stderr, "  L0: top cell %d,%d,%d face %d\n",
+                         h0.cell[0], h0.cell[1], h0.cell[2], h0.face);
+            int tidx = grid_index(g->top_grid, h0.cell[0], h0.cell[1], h0.cell[2]);
+
+            /* ---- L1: content brickmaps of this top cell's span -------- */
+            int tried1[BG_TOP * BG_TOP * BG_TOP];   /* brickmaps L2 clipped */
+            int tried1_n = 0;
+
+            for (;;) {
+                CellCtx cc = { g, { 0, 0, 0 }, { 0, 0, 0 }, tried1, tried1_n };
+                for (int a = 0; a < 3; a++) {
+                    cc.min[a] = h0.cell[a] * BG_TOP;
+                    cc.max[a] = cc.min[a] + BG_TOP - 1;
+                    if (cc.max[a] >= g->bm_grid[a])
+                        cc.max[a] = g->bm_grid[a] - 1;
+                }
+                if (!bg_dda(o1, d1, g->bm_grid, cell_test, &cc, &g->steps[1], &h1))
+                    break;    /* span exhausted: advance the L0 walk        */
+
+                int cidx = grid_index(g->bm_grid, h1.cell[0], h1.cell[1], h1.cell[2]);
+                BgCell *cell = &g->cells[cidx];
+                if (bg_debug)
+                    fprintf (stderr, "  L1: cell %d,%d,%d (idx %d, solid %d, tried %d)\n",
+                             h1.cell[0], h1.cell[1], h1.cell[2], cidx,
+                             cell->solid_count, tried1_n);
+
+                /* ---- LOD path (thesis §3.2.1): an unloaded brickmap
+                 *      renders at its LOD color and feeds the loop     */
+                if (cell->flags & BG_UNLOADED) {
+                    if (!(cell->flags & BG_REQUESTED) && g->pending_n < g->pending_cap) {
+                        cell->flags |= BG_REQUESTED;
+                        g->pending[g->pending_n++] = (uint16_t)cidx;
+                    }
+                    const Brickmap *bm = g->bms[cell->bm];
+                    h->hit = true;
+                    h->via_lod = true;
+                    h->bm_index = cell->bm;
+                    h->voxel[0] = h1.cell[0] * BG_BM + BG_BM / 2;
+                    h->voxel[1] = h1.cell[1] * BG_BM + BG_BM / 2;
+                    h->voxel[2] = h1.cell[2] * BG_BM + BG_BM / 2;
+                    h->face = h1.face >= 0 ? h1.face : infer_face(d);
+                    h->rgb[0] = bm->lod[0];
+                    h->rgb[1] = bm->lod[1];
+                    h->rgb[2] = bm->lod[2];
+                    g->hits++;
+                    g->lod_hits++;
+                    return true;
+                }
+
+                /* ---- L2: brickmap voxels (raw 512-bit mask, §3.1.1) -- */
+                {
+                    const Brickmap *bm = g->bms[cell->bm];
+                    BmCtx bc = { bm };
+                    float o2[3] = { o[0] - h1.cell[0] * BG_BM,
+                                    o[1] - h1.cell[1] * BG_BM,
+                                    o[2] - h1.cell[2] * BG_BM };
+                    if (!bg_dda(o2, d, bmdims, bm_test, &bc, &g->steps[2], &h2)) {
+                        if (bg_debug) fprintf (stderr, "  L2: clipped cell %d,%d,%d empty -> next\n", h1.cell[0], h1.cell[1], h1.cell[2]);
+                        tried1[tried1_n++] = cidx;   /* clipped: next brickmap */
+                        continue;
+                    }
+                }
+
+                {
+                    const Brickmap *bm = g->bms[cell->bm];
+                    int local = local_index(h2.cell[0], h2.cell[1], h2.cell[2]);
+                    int ci = bm->ci[local];
+                    h->hit = true;
+                    h->via_lod = false;
+                    h->bm_index = cell->bm;
+                    h->voxel[0] = h1.cell[0] * BG_BM + h2.cell[0];
+                    h->voxel[1] = h1.cell[1] * BG_BM + h2.cell[1];
+                    h->voxel[2] = h1.cell[2] * BG_BM + h2.cell[2];
+                    h->face = h2.face >= 0 ? h2.face : infer_face(d);
+                    h->rgb[0] = g->palette[3 * ci + 0];
+                    h->rgb[1] = g->palette[3 * ci + 1];
+                    h->rgb[2] = g->palette[3 * ci + 2];
+                    g->hits++;
+                    return true;
+                }
+            }
+
+            /* whole span clipped empty: remember it, continue the L0 walk */
+            if (bg_debug)
+                fprintf (stderr, "  span %d,%d,%d clipped empty -> next top cell\n",
+                         h0.cell[0], h0.cell[1], h0.cell[2]);
+            if (tried0_n >= BG_WALK_MAX)
+                goto miss;    /* safety valve: no sane walk clips that many */
+            tried0[tried0_n++] = tidx;
+        }
+    }
+
+miss:
+    g->misses++;
+    return false;
+}
+
+/* ================================================================== */
+/* spiral   	 						      */
+/* ================================================================== */
+
+void
+bg_generate_spiral (BrickGrid *g)
+{
+    const int W = g->dims[0], H = g->dims[1], D = g->dims[2];
+    if (W != 16 || H != 128 || D != 16)
+        return;    /* the demo scene is composed for the default chunk */
+
+    const int CX = W / 2, CZ = D / 2;    /* the column axis */
+    const int CI_BASE = 56, CI_RUNG = 57;   /* ramp 0..55, base 56, rung 57 */
+
+    /* palette: a banded HSV ramp 0..55 (the 4bpp look, thesis §3.1.3) */
+    for (int i = 0; i < 56; i++)
+        hsv_to_rgb(&g->palette[3 * i], (float)i / 56.0f, 0.80f, 0.95f);
+    g->palette[3 * CI_BASE + 0] = 74;
+    g->palette[3 * CI_BASE + 1] = 88;
+    g->palette[3 * CI_BASE + 2] = 112;
+    g->palette[3 * CI_RUNG + 0] = 236;
+    g->palette[3 * CI_RUNG + 1] = 222;
+    g->palette[3 * CI_RUNG + 2] = 190;
+
+    /* base disc: a 2-voxel-thick slab, radius ~6.8                    */
+    for (int y = 0; y < 2; y++)
+        for (int z = 0; z < D; z++)
+            for (int x = 0; x < W; x++) {
+                float dx = x + 0.5f - CX, dz = z + 0.5f - CZ;
+                if (dx * dx + dz * dz <= 46.0f)
+                    bg_set_voxel(g, x, y, z, true, CI_BASE);
+            }
+
+    /* two strands of a double helix (DNA), y = 4..125                 */
+    for (int y = 4; y <= 125; y++) {
+        float ang = (float)y * 0.29f;
+        int ci = (y * 56) / 126;    /* 0..55 along the height */
+
+        float ax = CX + 5.2f * cosf(ang);
+        float az = CZ + 5.2f * sinf(ang);
+        float bx = CX - 5.2f * cosf(ang);   /* the opposite strand */
+        float bz = CZ - 5.2f * sinf(ang);
+
+        int x0 = (int)floorf(ax - 0.5f), z0 = (int)floorf(az - 0.5f);
+        int x1 = (int)floorf(bx - 0.5f), z1 = (int)floorf(bz - 0.5f);
+        for (int dx = 0; dx < 2; dx++)
+            for (int dz = 0; dz < 2; dz++) {
+                bg_set_voxel(g, x0 + dx, y, z0 + dz, true, ci);
+                bg_set_voxel(g, x1 + dx, y, z1 + dz, true, ci);
+            }
+
+        /* rungs (base pairs) every 5 levels, along the chord          */
+        if (y % 5 == 0)
+            for (int k = 1; k <= 4; k++) {
+                float t = (float)k / 5.0f;
+                int px = (int)floorf(ax + (bx - ax) * t + 0.5f);
+                int pz = (int)floorf(az + (bz - az) * t + 0.5f);
+                bg_set_voxel(g, px, y, pz, true, CI_RUNG);
+            }
+    }
+
+    bg_recompute_lod(g);
+    bg_unload_all(g);    /* everything streams in over the first frames */
+}
+
+/* ================================================================== */
+/* stats  							      */
+/* ================================================================== */
+
+void
+bg_reset_stats (BrickGrid *g)
+{
+    g->rays = g->hits = g->misses = g->lod_hits = 0;
+    g->steps[0] = g->steps[1] = g->steps[2] = 0;
+}
+
+void
+bg_stats (const BrickGrid *g, char *out, int n)
+{
+    double rays = (double)g->rays;
+    double hr = g->rays > 0 ? 100.0 * (double)g->hits / rays : 0.0;
+    double s0 = g->rays > 0 ? (double)g->steps[0] / rays : 0.0;
+    double s1 = g->rays > 0 ? (double)g->steps[1] / rays : 0.0;
+    double s2 = g->rays > 0 ? (double)g->steps[2] / rays : 0.0;
+    int loaded = 0, total = 0;
+    for (int i = 0; i < ncells(g); i++) {
+        if (g->cells[i].solid_count > 0) {
+            total++;
+            if (!(g->cells[i].flags & BG_UNLOADED))
+                loaded++;
+        }
+    }
+    snprintf(out, (size_t)n,
+             "rays %llu | hit %.1f%% | steps/ray L0 %.2f L1 %.2f L2 %.2f"
+             " | bms %d/%d pending %d budget %d",
+             (unsigned long long)g->rays, hr, s0, s1, s2,
+             loaded, total, g->pending_n, g->stream_budget);
+}
+
+uint64_t
+bg_gpu_bytes (const BrickGrid *g)
+{
+    return (uint64_t)g->dims[0] * g->dims[1] * g->dims[2] * 4u;
+}
+
+int
+bg_brickmap_count (const BrickGrid *g)
+{
+    int n = 0;
+    for (int i = 0; i < ncells(g); i++)
+        if (g->cells[i].solid_count > 0)
+            n++;
+    return n;
+}
+
+int
+bg_brickmaps_loaded (const BrickGrid *g)
+{
+    int n = 0;
+    for (int i = 0; i < ncells(g); i++)
+        if (g->cells[i].solid_count > 0 && !(g->cells[i].flags & BG_UNLOADED))
+            n++;
+    return n;
+}
+
+int
+bg_voxel_count (const BrickGrid *g)
+{
+    return g->dims[0] * g->dims[1] * g->dims[2];
+}
+
+/* ================================================================== */
+/* debug overlay: L1/L2 bounds for the wireframe pass                */
+/* ================================================================== */
+
+int
+bg_cell_count (const BrickGrid *g)
+{
+    return ncells(g);
+}
+
+void
+bg_cell_bounds (const BrickGrid *g, int i, float pos[3], bool *has_brickmap)
+{
+    int ix = i % g->bm_grid[0];
+    int iy = (i / g->bm_grid[0]) % g->bm_grid[1];
+    int iz = i / (g->bm_grid[0] * g->bm_grid[1]);
+    pos[0] = (float)(ix * BG_BM);
+    pos[1] = (float)(iy * BG_BM);
+    pos[2] = (float)(iz * BG_BM);
+    if (has_brickmap)
+        *has_brickmap = g->cells[i].bm >= 0;
+}
+```
+
+### brickgrid.h
+```
+/* brickgrid — minimal CPU PoC of the voxel hierarchy from
+ * "Real-time Ray tracing and Editing of Large Voxel Scenes"
+ * (Thijs van Wingerden, Utrecht University, 2015).
+ *
+ * Hierarchy (thesis §3.1), top -> bottom:
+ *   L0  top grid    1 bit per cell, cell spans 4x4x4 brickgrid cells (§3.4)
+ *   L1  brickgrid   1 cell per 8x8x8 slot, holds pool index + flags (§3.1.2)
+ *   L2  brickmap    512-bit solid mask + 4bpp color + 3B LOD color (§3.1.1)
+ *
+ * Ray tracing: one Amanatides-Woo 3DDDA walk per level; a level is only
+ * descended into for content-bearing cells, and if the ray grazes a
+ * content-bearing cell the walk simply continues (§3.3, appendix A).
+ *
+ * The streaming feedback loop of §3.2.1 is simulated on the CPU:
+ * "unloaded" brickmaps render with their LOD color and enqueue themselves
+ * in a feedback buffer; a per-frame budget "uploads" them.
+ */
+#ifndef BRICKGRID_H
+#define BRICKGRID_H
+
+#include <stdint.h>
+#include <stdbool.h>
+
+/* hierarchy constants (thesis §3.1, §4.1) */
+#define BG_BM       8   /* voxels per side of a brickmap (DB = 8,8,8)          */
+#define BG_BMV      (BG_BM * BG_BM * BG_BM)   /* 512 voxels per brickmap       */
+#define BG_TOP      4   /* top-level cell spans 4x4x4 brickgrid cells          */
+#define BG_PALETTE  256 /* color indices (8-bit per voxel; thesis uses 4-bit)  */
+
+/* brickmap flags (thesis: last byte of the 4-byte grid pointer) */
+#define BG_UNLOADED  0x1  /* render with LOD color, enqueue in feedback buffer */
+#define BG_REQUESTED 0x2  /* already in the feedback buffer, don't enqueue 2x  */
+
+/* face indices used for shading: -X +X -Y +Y -Z +Z */
+#define BG_FACEX 0
+#define BG_FACEPX 1
+#define BG_FACEY 2
+#define BG_FACEPY 3
+#define BG_FACEZ 4
+#define BG_FACEPZ 5
+
+typedef struct {
+    uint64_t solid[8];         /* 512-bit solid mask                            */
+    uint8_t  ci[BG_BMV];       /* 512 x 8-bit color indices (1 byte/voxel)      */
+    uint8_t  lod[3];           /* LOD color, the 3 bytes in the grid pointer    */
+    uint16_t solid_count;      /* popcount(solid); kept for cell/top tests      */
+} Brickmap;
+
+typedef struct {
+    int32_t  bm;               /* brickmap pool index, or -1 if no brickmap     */
+    uint8_t  flags;            /* BG_UNLOADED | BG_REQUESTED                    */
+    uint8_t  solid_count;      /* >0 when the cell contains geometry (L1 test)  */
+    uint8_t  _pad;
+} BgCell;
+
+typedef struct {
+    int dims[3];               /* chunk in voxels, e.g. {16,128,16}             */
+    int bm_grid[3];            /* brickgrid dims = dims / BG_BM                 */
+    int top_grid[3];           /* top grid dims = ceil(bm_grid / BG_TOP)        */
+
+    BgCell   *cells;           /* brickgrid: one cell per 8^3 voxel slot        */
+    Brickmap **bms;            /* lazy object pool, one slot per cell (§3.1.4)  */
+    uint8_t  *top_solid;       /* per top-cell solid voxel count (L0 test)      */
+
+    uint8_t palette[BG_PALETTE * 3]; /* 64 x RGB8                              */
+
+    /* streaming state (thesis §3.2.1 feedback loop, CPU-side PoC) */
+    uint16_t *pending;         /* feedback buffer: brickgrid cell indices       */
+    int  pending_n;
+    int  pending_cap;
+    int  stream_budget;        /* brickmaps "uploaded" per frame                */
+    int  loaded_count;         /* brickmaps in "uploaded" state                 */
+
+    /* per-frame stats */
+    uint64_t rays, hits, misses, lod_hits;
+    uint64_t steps[3];         /* DDA cell tests per level (L0, L1, L2)         */
+} BrickGrid;
+
+/* result of a hierarchical trace */
+typedef struct {
+    bool  hit;
+    int   voxel[3];            /* global index of the first solid voxel         */
+    int   face;                /* 0..5: entry-face normal (see BG_FACE*)        */
+    uint8_t rgb[3];
+    bool  via_lod;             /* hit an unloaded brickmap (LOD color)          */
+    int   bm_index;            /* brickmap pool index that was hit              */
+} RayHit;
+
+/* lifecycle (dims must be divisible by BG_BM) */
+BrickGrid *bg_create(const int dims[3]);
+void       bg_free(BrickGrid *g);
+
+/* editing (thesis §3.2.2: flip a bit, no reconstruction) */
+void  bg_set_voxel(BrickGrid *g, int x, int y, int z, bool solid, int ci);
+bool  bg_get_voxel(const BrickGrid *g, int x, int y, int z);
+void  bg_voxel_color(const BrickGrid *g, int x, int y, int z, uint8_t rgb[3]);
+int   bg_voxel_ci(const BrickGrid *g, int x, int y, int z);
+int   bg_count_solid(const BrickGrid *g);
+void  bg_recompute_lod(BrickGrid *g);   /* average color per loaded brickmap   */
+
+/* streaming (CPU-side simulation of the thesis feedback loop) */
+void bg_unload_all(BrickGrid *g);       /* mark every brickmap unloaded        */
+int  bg_stream_frame(BrickGrid *g);     /* "upload" up to stream_budget        */
+
+/* ray tracing: 3DDDA per hierarchy level (thesis §3.3 + appendix A) */
+bool bg_trace(BrickGrid *g, const float o[3], const float d[3], RayHit *h);
+void bg_reset_stats(BrickGrid *g);
+
+/* demo scene: DNA double helix + base disc + rungs in a 16x128x16 chunk */
+void bg_generate_spiral(BrickGrid *g);
+
+/* diagnostics */
+void     bg_stats(const BrickGrid *g, char *out, int n); /* one-line summary  */
+uint64_t bg_gpu_bytes(const BrickGrid *g);               /* chunk color data  */
+int      bg_brickmap_count(const BrickGrid *g);          /* cells w/ content  */
+int      bg_brickmaps_loaded(const BrickGrid *g);        /* minus unloaded    */
+
+/* flatten the whole chunk to an RGBA buffer (RGBA per voxel, A=255 when
+ * solid, 0 when empty) — the payload for the GPU 3D texture upload */
+void     bg_to_rgba(const BrickGrid *g, uint8_t *out);
+int      bg_voxel_count(const BrickGrid *g);             /* dims[0]*1*2        */
+
+/* debug overlay: L1/L2 bounds for a wireframe pass on the GPU.
+ * bg_cell_bounds gives the world-space box of brickgrid slot i (x
+ * fastest; one BG_BM edge per axis) and whether a brickmap sits in
+ * it — empty slots still have a bounds box, that's the point.       */
+int  bg_cell_count (const BrickGrid *g);
+void bg_cell_bounds (const BrickGrid *g, int i, float pos[3],
+                     bool *has_brickmap);
+
+#endif /* BRICKGRID_H */
+```
+
+### main.c
+```
+/*
+ * A CPU software ray tracer that renders a voxelized sphere built on the
+ * brickgrid hierarchy (brickgrid.c). The sphere is filled as solid voxels
+ * in a BrickGrid chunk; every pixel ray is traced through the L0 top grid ->
+ * L1 brickgrid -> L2 brickmap DDA chain (bg_trace) and the first solid voxel
+ * is shaded (Lambert, entry-face normal) and drawn.
+ *
+ * D toggles a DEBUG state: a GPU post-pass renders the hierarchy bounds on
+ * top of the traced frame — one wireframe cube per brickgrid slot (L1, red,
+ * empty slots included) and an inset wireframe cube per brickmap (L2,
+ * green). Drawn with raylib 3D primitives into a render texture; no
+ * raycasting involved.
+ */
+#include <raylib.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+#include "brickgrid.h"
+
+#define WIN_W 840
+#define WIN_H 680
+#define WIN_TITLE "brickgrid"
+
+/* scene layout — the chunk occupies world [0,W]x[0,H]x[0,D], so chunk-local
+ * == world. y is up. Two scenes are defined: the DNA double helix (active,
+ * bg_generate_spiral in a 16x128x16 chunk) and the solid sphere (kept:
+ * build_sphere + build_palette, 48^3 chunk). The camera orbits the scene
+ * center, wheel zooms.                                                    */
+#define SPIRAL_W 16   /* helix chunk dims — bg_generate_spiral is composed  */
+#define SPIRAL_H 128  
+#define SPIRAL_D 16
+#define SPIR_C   8.0f /* helix column axis, x and z (chunk center)          */
+#define CAM_D0 100.0f /* default orbit radius: frames the 128-voxel helix   */
+#define CAM_MIN 3.0f  /* inner zoom clamp: inside the helix, between strands */
+#define CAM_MAX 300.0f
+#define S     48      /* (sphere scene) chunk side, divisible by BG_BM=8    */
+#define SPH_C 23.5f   /* (sphere scene) sphere center, on a voxel center    */
+#define SPH_R 18.0f   /* (sphere scene) sphere radius in voxels             */
+#define CAM_D 42.0f   /* (sphere scene) camera distance from sphere center  */
+
+/* a warm 32-step vertical ramp.
+ * (sphere-scene palette; the helix builds its own in bg_generate_spiral) */
+static void __attribute__((unused))
+build_palette (BrickGrid *g)
+{
+	for (int i = 0; i < 32; i++) {
+		float t = (float) i / 31.0f;
+		g->palette[3 * i + 0] = (uint8_t) (232 - 52 * t);
+		g->palette[3 * i + 1] = (uint8_t) (126 - 30 * t);
+		g->palette[3 * i + 2] = (uint8_t) ( 92 + 48 * t);
+	}
+}
+
+/* fill a sphere of radius SPH_R centered on the chunk center as solid voxels.
+ * Kept for the alternative 48^3 sphere scene; the helix is the default.   */
+static void __attribute__((unused))
+build_sphere (BrickGrid *g)
+{
+	for (int z = 0; z < S; z++)
+		for (int y = 0; y < S; y++)
+			for (int x = 0; x < S; x++) {
+				float dx = (x + 0.5f) - SPH_C;
+				float dy = (y + 0.5f) - SPH_C;
+				float dz = (z + 0.5f) - SPH_C;
+				if (dx * dx + dy * dy + dz * dz <= SPH_R * SPH_R) {
+					int ci = (int) ((y + 0.5f) * 31.0f / S);   /* ramp by height */
+					if (ci < 0) ci = 0;
+					if (ci > 31) ci = 31;
+					bg_set_voxel (g, x, y, z, true, ci);
+				}
+			}
+}
+
+/* entry-face normal; h.face: 0..5 = -X +X -Y +Y -Z +Z                    */
+static void
+face_normal (int face, float n[3])
+{
+	n[0] = n[1] = n[2] = 0.0f;
+	switch (face) {
+	case 0:  n[0] = -1.0f; break;
+	case 1:  n[0] =  1.0f; break;
+	case 2:  n[1] = -1.0f; break;
+	case 3:  n[1] =  1.0f; break;
+	case 4:  n[2] = -1.0f; break;
+	case 5:  n[2] =  1.0f; break;
+	}
+}
+
+static float
+vlen (const float v[3])
+{
+	return sqrtf (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+}
+
+static Color
+shade (const float n[3], const uint8_t rgb[3])
+{
+	/* fixed key light from up / left / camera-side */
+	float L[3] = { -0.4f, 0.8f, -0.6f };
+	float il = 1.0f / vlen (L);
+	L[0] *= il; L[1] *= il; L[2] *= il;
+
+	float ndl = n[0] * L[0] + n[1] * L[1] + n[2] * L[2];
+	if (ndl < 0.0f) ndl = 0.0f;
+
+	float k = 0.18f + 0.82f * ndl;
+	return (Color) { (unsigned char) (rgb[0] * k),
+	                 (unsigned char) (rgb[1] * k),
+	                 (unsigned char) (rgb[2] * k), 255 };
+}
+
+int
+main (void)
+{
+	InitWindow (WIN_W, WIN_H, WIN_TITLE);
+	SetTargetFPS (60);
+
+	/* build the voxel scene once: the DNA double helix in its 16x128x16
+	 * chunk. bg_generate_spiral composes strands + rungs + base disc,
+	 * builds the banded palette, and unloads every brickmap — the first
+	 * frames render LODs while bg_stream_frame "uploads" 4 brickmaps per
+	 * frame (the §3.2.1 feedback loop). The alternative sphere scene:
+	 * bg_create({S,S,S}); build_palette(g); build_sphere(g);
+	 * bg_recompute_lod(g);                                            */
+	BrickGrid *g = bg_create ((const int [3]) { SPIRAL_W, SPIRAL_H, SPIRAL_D });
+	if (!g)
+		return 1;
+	bg_generate_spiral (g);
+
+	/* visible-voxel accounting, shown as an overlay:
+	 *   total_solid — "how many voxels are there": the solid voxels in the
+	 *                 scene (constant for the life of the chunk)
+	 *   rendered    — "how many are being rendered": the DISTINCT solid
+	 *                 voxels this frame's rays actually resolved to, i.e.
+	 *                 the visible surface from the current camera angle
+	 *                 (interior voxels are solid but occluded, so they are
+	 *                 never counted). A per-frame seen[] bitmap over the
+	 *                 chunk gives O(1) dedupe.                         */
+	int  nvox        = bg_voxel_count (g);        /* 16*128*16 voxel slots   */
+	int  total_solid = bg_count_solid (g);        /* solid voxels in scene   */
+	unsigned char *seen = (unsigned char *) calloc ((size_t) nvox, 1);
+
+	Image img = GenImageColor (WIN_W, WIN_H, BLACK);
+	Texture2D tex = LoadTextureFromImage (img);
+	SetTextureFilter (tex, TEXTURE_FILTER_POINT);
+
+	/* DEBUG state (D key): the bounds overlay renders into a render
+	 * texture on top of the traced frame. Created lazily on first
+	 * enable — an unused debug mode costs nothing.                   */
+	bool debug = false;
+	RenderTexture2D rtx = { 0 };
+
+	/* orbit camera: yaw/pitch around the helix column midpoint, wheel zoom.
+	 * Pitch is clamped away from the poles so the up vector stays defined,
+	 * and zoom is clamped to [CAM_MIN, CAM_MAX] — the software tracer has
+	 * no near plane, so going inside the chunk is fine.              */
+	float yaw = 0.0f;
+	float pitch = 0.0f;
+	float dist = CAM_D0;
+	float center[3] = { SPIR_C, (float) SPIRAL_H / 2.0f, SPIR_C };
+	float fov = 0.9f;    /* half-height of the frustum at z = 1 */
+
+	while (!WindowShouldClose ()) {
+		/* mouse: left-drag orbits, wheel zooms */
+		if (IsMouseButtonDown (MOUSE_BUTTON_LEFT)) {
+			Vector2 md = GetMouseDelta ();
+			yaw   += md.x * 0.008f;
+			pitch -= md.y * 0.008f;
+			if (pitch >  1.45f) pitch =  1.45f;
+			if (pitch < -1.45f) pitch = -1.45f;
+		}
+		/* proportional step: ~10% of the current distance per notch —
+		 * stays fine when you're deep inside the helix, snappy far out */
+		dist += GetMouseWheelMoveV ().y * dist * 0.1f;
+		if (dist < CAM_MIN) dist = CAM_MIN;
+		if (dist > CAM_MAX) dist = CAM_MAX;
+
+		/* d: toggle DEBUG state — brickgrid + brickmap bounds overlay */
+		if (IsKeyPressed (KEY_D)) {
+			debug = !debug;
+			if (debug && rtx.id == 0)
+				rtx = LoadRenderTexture (WIN_W, WIN_H);
+			TraceLog (LOG_INFO, "DEBUG %s", debug ? "ON" : "OFF");
+		}
+
+		/* camera basis for this frame: position on the orbit sphere, then
+		 * an orthonormal fwd/right/upv frame aimed at the center. Screen
+		 * right is +x and screen up is +y when looking down +z, matching
+		 * the original head-on convention.                               */
+		float cp = cosf (pitch), sp = sinf (pitch);
+		float sy = sinf (yaw),   cy = cosf (yaw);
+		float cam[3] = { center[0] + dist * cp * sy,
+		                 center[1] + dist * sp,
+		                 center[2] + dist * cp * cy };
+		float fwd[3] = { center[0] - cam[0], center[1] - cam[1], center[2] - cam[2] };
+		{
+			float il = 1.0f / vlen (fwd);
+			fwd[0] *= il; fwd[1] *= il; fwd[2] *= il;
+		}
+		float right[3] = { fwd[2], 0.0f, -fwd[0] };    /* up x fwd, up=(0,1,0) */
+		{
+			float il = 1.0f / vlen (right);
+			right[0] *= il; right[1] *= il; right[2] *= il;
+		}
+		float upv[3] = { fwd[1] * right[2] - fwd[2] * right[1],
+		                 fwd[2] * right[0] - fwd[0] * right[2],
+		                 fwd[0] * right[1] - fwd[1] * right[0] };   /* fwd x right */
+
+		BeginDrawing ();
+		ClearBackground (SKYBLUE);
+
+		bg_reset_stats (g);
+		bg_stream_frame (g);    /* §3.2.1: "upload" up to 4 brickmaps this frame */
+		int rendered = 0;       /* distinct solid voxels resolved this frame    */
+		memset (seen, 0, (size_t) nvox);
+		unsigned char *px = (unsigned char *) img.data;
+		for (int y = 0; y < WIN_H; y++) {
+			for (int x = 0; x < WIN_W; x++) {
+				/* pixel -> ndc ray (y up), then to world (== chunk-local) */
+				float nx = (2.0f * (x + 0.5f) / WIN_W - 1.0f) * (WIN_W / (float) WIN_H) * fov;
+				float ny = (1.0f - 2.0f * (y + 0.5f) / WIN_H) * fov;
+
+				float o[3] = { cam[0], cam[1], cam[2] };
+				float d[3] = { fwd[0] + nx * right[0] + ny * upv[0],
+				               fwd[1] + nx * right[1] + ny * upv[1],
+				               fwd[2] + nx * right[2] + ny * upv[2] };
+				float idl = 1.0f / vlen (d);
+				d[0] *= idl; d[1] *= idl; d[2] *= idl;
+
+				Color c;
+				RayHit h;
+				if (bg_trace (g, o, d, &h)) {
+					/* mark this ray's resolved voxel in the per-frame seen[]
+					 * bitmap so each visible voxel counts once (a face seen by
+					 * 1000 pixels is still 1 voxel). h.voxel is the true voxel
+					 * for full-detail hits; for a still-unloaded (LOD) brickmap
+					 * it is that brickmap's center voxel — a single stand-in.   */
+					int idx = h.voxel[0] + g->dims[0] * (h.voxel[1] + g->dims[1] * h.voxel[2]);
+					if (idx >= 0 && idx < nvox && !seen[idx]) {
+						seen[idx] = 1;
+						rendered++;
+					}
+
+					/* shade from the entry face, blended toward the helix tube
+					 * normal so the strands read as round while the silhouette
+					 * stays blocky. The strands wrap the column axis (SPIR_C,
+					 * *, SPIR_C), so the tube normal is the horizontal radial
+					 * from that axis. Rungs can sit on the axis itself, where
+					 * the radial degenerates — fall back to the plain face.   */
+					float fn[3], rn[3], n[3];
+					face_normal (h.face, fn);
+					rn[0] = (h.voxel[0] + 0.5f) - SPIR_C;
+					rn[1] = 0.0f;
+					rn[2] = (h.voxel[2] + 0.5f) - SPIR_C;
+					if (vlen (rn) < 0.5f) {
+						n[0] = fn[0]; n[1] = fn[1]; n[2] = fn[2];
+					} else {
+						float ir = 1.0f / vlen (rn);
+						rn[0] *= ir; rn[2] *= ir;
+						n[0] = fn[0] * 0.25f + rn[0] * 0.75f;
+						n[1] = fn[1] * 0.25f;
+						n[2] = fn[2] * 0.25f + rn[2] * 0.75f;
+					}
+					float inl = 1.0f / vlen (n);
+					n[0] *= inl; n[1] *= inl; n[2] *= inl;
+
+					uint8_t rgb[3] = { h.rgb[0], h.rgb[1], h.rgb[2] };
+					c = shade (n, rgb);
+				} else {
+					c = (Color) { 18, 22, 30, 255 };    /* dark space */
+				}
+
+				int i = (y * WIN_W + x) * 4;
+				px[i + 0] = c.r;
+				px[i + 1] = c.g;
+				px[i + 2] = c.b;
+				px[i + 3] = 255;
+			}
+		}
+
+		UpdateTexture (tex, img.data);
+
+		/* DEBUG state: a post-pass on the GPU that draws the hierarchy
+		 * bounds on top of the traced frame — no raycasting, just
+		 * primitive draws into a render texture with the same camera.
+		 * L1: one wireframe cube per brickgrid slot, red (empty slots
+		 * included). L2: one inset wireframe cube per brickmap, green
+		 * (it nests inside its red slot, so both read at once).      */
+		if (debug && rtx.id) {
+			Camera c3d = {
+				(Vector3) { cam[0], cam[1], cam[2] },
+				(Vector3) { upv[0], upv[1], upv[2] },
+				(Vector3) { center[0], center[1], center[2] },
+				2.0f * atanf (fov) * (180.0f / 3.14159265f), /* == tracer's vfov */
+				CAMERA_PERSPECTIVE
+			};
+			BeginMode3D (c3d);
+			BeginTextureMode (rtx);
+			ClearBackground ((Color) { 0, 0, 0, 0 });  /* transparent: only lines draw */
+			{
+				const float INSET = 0.3f;              /* green sits inside its red slot */
+				int n = bg_cell_count (g);
+				for (int i = 0; i < n; i++) {
+					float p[3];
+					bool has_bm;
+					bg_cell_bounds (g, i, p, &has_bm);
+					DrawCubeWiresV ((Vector3) { p[0], p[1], p[2] },
+					                (Vector3) { (float) BG_BM, (float) BG_BM, (float) BG_BM },
+					                RED);
+					if (has_bm) {
+						float s = (float) BG_BM - 2.0f * INSET;
+						DrawCubeWiresV ((Vector3) { p[0] + INSET, p[1] + INSET, p[2] + INSET },
+						                (Vector3) { s, s, s },
+						                GREEN);
+					}
+				}
+			}
+			EndTextureMode ();
+			EndMode3D ();
+		}
+
+		BeginMode2D ((Camera2D) { (Vector2) { 0, 0 }, (Vector2) { 0, 0 }, 0.0f, 1.0f });
+		DrawTextureRec (tex, (Rectangle) { 0, 0, (float) WIN_W, (float) WIN_H },
+		                (Vector2) { 0, 0 }, WHITE);
+		EndMode2D ();
+
+		DrawText (TextFormat ("%d FPS", GetFPS ()), 10, 10, 20, RAYWHITE);
+
+		char stats[128];
+		bg_stats (g, stats, sizeof stats);
+		DrawText (stats, 10, 34, 14, SKYBLUE);
+		DrawText ("drag: orbit    wheel: zoom    d: debug bounds", 10, 52, 14, RAYWHITE);
+		DrawText (TextFormat ("voxels %d | rendered %d", total_solid, rendered),
+		          10, 76, 14, LIME);
+		EndDrawing ();
+	}
+
+	bg_free (g);
+	UnloadTexture (tex);
+	UnloadImage (img);
+	free (seen);
+	if (rtx.id)
+		UnloadRenderTexture (rtx);
+	CloseWindow ();
+	return 0;
+}
+```

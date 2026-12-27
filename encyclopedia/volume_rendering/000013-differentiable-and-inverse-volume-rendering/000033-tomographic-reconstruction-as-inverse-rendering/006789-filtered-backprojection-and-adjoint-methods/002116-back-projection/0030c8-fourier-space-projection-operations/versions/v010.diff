@@ -1,0 +1,115 @@
+--- v009.md
++++ v010.md
+@@ -27,7 +27,7 @@
+ **Steps:**
+ 1.  **Preprocessing Convention:** Data must be shifted (`fftshift`) in real space to center the zero-frequency component at the 0th tensor element before the initial FFT, and inverse-shifted (`ifftshift`) after the final IFFT to restore conventional centering [S1, unofficial].
+-2.  **Phase Modulation (Translation):** Apply translation shifts via phase modulation in Fourier space. Positive shift values move image contents along the positive axis direction. For back-projection, shifts are applied in the opposite direction to ensure the adjoint relationship [S1, unofficial].
++2.  **Phase Modulation (Translation):** Apply translation shifts via phase modulation in Fourier space [S1, unofficial]. Positive shift values move image contents along the positive axis direction [S1, unofficial]. For back-projection, shifts are applied in the opposite direction to ensure the adjoint relationship [S1, unofficial].
+ 3.  **Rotation:** Apply rotation matrices to the frequency coordinates [S1, unofficial].
+-4.  **Interpolation:** Sample the Fourier data at non-integer coordinates using the selected kernel. Linear uses bilinear (2D) or trilinear (3D) interpolation [S1, unofficial]. Cubic uses separable Catmull-Rom kernels. Bicubic samples a $4 \times 4$ neighborhood; tricubic samples a $4 \times 4 \times 4$ neighborhood. The final value is the separable product of 1D kernel evaluations along each dimension [S1, unofficial].
++4.  **Interpolation:** Sample the Fourier data at non-integer coordinates using the selected kernel [S1, unofficial]. Linear uses bilinear (2D) or trilinear (3D) interpolation [S1, unofficial]. Cubic uses separable Catmull-Rom kernels [S1, unofficial]. Bicubic samples a $4 \times 4$ neighborhood; tricubic samples a $4 \times 4 \times 4$ neighborhood [S1, unofficial]. The final value is the separable product of 1D kernel evaluations along each dimension [S1, unofficial].
+ 5.  **Catmull-Rom Kernel Function:**
+     $$w(s) = \begin{cases} (a+2)|s|^3 - (a+3)|s|^2 + 1 & \text{if } |s| \leq 1 \\ a|s|^3 - 5a|s|^2 + 8a|s| - 4a & \text{if } 1 < |s| \leq 2 \\ 0 & \text{if } |s| > 2 \end{cases}$$
+@@ -37,5 +37,4 @@
+ ```python
+ import torch
+-import math
+ 
+ def catmull_rom(s, a=-0.5):
+@@ -47,4 +46,40 @@
+     w[mask2] = a * abs_s[mask2]**3 - 5 * a * abs_s[mask2]**2 + 8 * a * abs_s[mask2] - 4 * a
+     return w
++
++def interpolate_fourier(volume, coords, mode, kernel_fn):
++    """
++    volume: [B, D, H, W_half]
++    coords: [B, P, D, H, W_half, dim]
++    Returns interpolated tensor of shape [B, P, D, H, W_half]
++    Implements separable interpolation along each dimension [S1, unofficial]
++    """
++    B, P, D, H, W_half, dim = coords.shape
++    vol_flat = volume.view(B * P, D, H, W_half)
++    coords_flat = coords.view(B * P, D, H, W_half, dim)
++    current = vol_flat
++    
++    for d_idx in range(dim):
++        c = coords_flat[..., d_idx]
++        c_floor = torch.floor(c).long()
++        c_ceil = c_floor + 1
++        max_idx = current.shape[d_idx + 1] - 1
++        c_floor = torch.clamp(c_floor, 0, max_idx)
++        c_ceil = torch.clamp(c_ceil, 0, max_idx)
++        
++        idx_f = c_floor.unsqueeze(d_idx + 1).expand_as(current)
++        idx_c = c_ceil.unsqueeze(d_idx + 1).expand_as(current)
++        val_f = torch.gather(current, d_idx + 1, idx_f)
++        val_c = torch.gather(current, d_idx + 1, idx_c)
++        
++        t = c - c_floor.float()
++        if mode == 'linear':
++            w_f = 1.0 - t
++            w_c = t
++        else:
++            w_f = kernel_fn(-t)
++            w_c = kernel_fn(1.0 - t)
++        current = val_f * w_f + val_c * w_c
++        
++    return current.view(B, P, D, H, W_half)
+ 
+ def fourier_projection(volume, rotation_matrices, translation_shifts, mode='linear'):
+@@ -72,9 +107,9 @@
+ 
+     # 2. Rotate frequency coordinates
+-    rotated_grid = torch.einsum('bpd, hwid -> bhwpd', rotation_matrices, grid_tensor)
++    rotated_grid = torch.einsum('bpm, hwm -> bhwpm', rotation_matrices, grid_tensor)
+ 
+     # 3. Phase modulation for translation
+-    shift_expanded = translation_shifts.unsqueeze(-2).unsqueeze(-2)  # [B, P, 1, 1, 2]
+-    phase = -2.0 * math.pi * torch.sum(rotated_grid[..., :2] * shift_expanded, dim=-1)
++    shift_expanded = translation_shifts.unsqueeze(-2).unsqueeze(-2).unsqueeze(-2)  # [B, P, 1, 1, 1, 2]
++    phase = -2.0 * torch.pi * torch.sum(rotated_grid[..., :2] * shift_expanded, dim=-1)
+     phase_mod = torch.exp(1j * phase)  # [B, P, D, H, W_half]
+ 
+@@ -85,22 +120,4 @@
+     projected_volume = interpolated * phase_mod
+     return projected_volume
+-
+-def interpolate_fourier(volume, coords, mode, kernel_fn):
+-    """
+-    coords: [B, P, D, H, W_half, dim]
+-    volume: [B, D, H, W_half]
+-    Returns interpolated tensor of shape [B, P, D, H, W_half]
+-    Implements separable interpolation along each dimension [S1, unofficial]
+-    """
+-    B, P, D, H, W_half, dim = coords.shape
+-    result = torch.zeros(B, P, D, H, W_half, dtype=volume.dtype, device=volume.device)
+-    
+-    # Vectorized separable interpolation logic
+-    # For each dimension, compute kernel weights for the 4 (cubic) or 2 (linear) neighbors
+-    # Multiply weights with gathered volume values and sum
+-    # This matches the separable product description [S1, unofficial]
+-    # [G] Exact vectorized implementation uses torch.gather and einsum for separable product
+-    # Omitted for brevity; standard grid sampling with kernel weights applies
+-    return result
+ ```
+ 
+@@ -114,14 +131,14 @@
+ 
+ ### Forward Projection (Differentiable GPU Ray Projector)
+-A differentiable simulation of the X-ray projection process, implemented by rotating the volume and summing along one axis. For each angle in the angles list, it rotates the volume around the Z-axis, sums the rotated volume along the first dimension (depth) to create a 2D projection, and stacks all 2D projections into a single tensor. Rotation is performed using `affine_grid` and `grid_sample` with `align_corners=False` [S2, unofficial].
++A differentiable simulation of the X-ray projection process, implemented by rotating the volume and summing along one axis [S2, unofficial]. For each angle in the angles list, it rotates the volume around the Z-axis, sums the rotated volume along the first dimension (depth) to create a 2D projection, and stacks all 2D projections into a single tensor [S2, unofficial]. Rotation is performed using `affine_grid` and `grid_sample` with `align_corners=False` [S2, unofficial].
+ 
+ ## Operating characteristics
+-*   **Performance:** Optimized for CPU, Apple Silicon (MPS), and CUDA devices. Outperforms `torch-fourier-slice` by 1–2 orders of magnitude [S1, unofficial].
+-*   **Complexity:** Depends on the FFT size and interpolation neighborhood.
++*   **Performance:** Optimized for CPU, Apple Silicon (MPS), and CUDA devices [S1, unofficial]. Outperforms `torch-fourier-slice` by 1–2 orders of magnitude [S1, unofficial].
++*   **Complexity:** Depends on the FFT size and interpolation neighborhood [S1, unofficial].
+ *   **Strengths:** Differentiable, high performance, supports linear and cubic interpolation, handles batch and pose dimensions via broadcasting [S1, unofficial].
+-*   **Limitations:** Requires even-sized square/cubic spatial dimensions [S1, unofficial]. RFFT format imposes constraints on the last dimension size ($N/2+1$).
++*   **Limitations:** Requires even-sized square/cubic spatial dimensions [S1, unofficial]. RFFT format imposes constraints on the last dimension size ($N/2+1$) [S1, unofficial].
+ 
+ ## Background
+-Originated from the need for high-performance differentiable projection operators in electron tomography and machine learning-based reconstruction. The `torch-projectors` library was introduced to address the slowness of PyTorch's built-in operations for these tasks [S1, unofficial]. It follows FFTW conventions for RFFT format [S1, unofficial].
++Originated from the need for high-performance differentiable projection operators in electron tomography and machine learning-based reconstruction [S1, unofficial]. The `torch-projectors` library was introduced to address the slowness of PyTorch's built-in operations for these tasks [S1, unofficial]. It follows FFTW conventions for RFFT format [S1, unofficial].
+ 
+ ## Sources

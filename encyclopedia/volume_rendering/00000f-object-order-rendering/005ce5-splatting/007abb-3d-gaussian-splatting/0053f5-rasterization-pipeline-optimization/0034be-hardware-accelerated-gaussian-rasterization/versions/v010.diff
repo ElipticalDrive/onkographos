@@ -1,0 +1,133 @@
+--- v009.md
++++ v010.md
+@@ -4,8 +4,8 @@
+ 
+ ## Overview
+-Hardware-Accelerated Gaussian Rasterization refers to a class of hardware-algorithm co-designs that augment standard triangle rasterizers or dedicated silicon with specialized units for Gaussian projection, sorting, and blending, achieving significant speedups over general-purpose compute pipelines [S1, unofficial][S2][S3, unofficial]. Unlike software-based approaches, these methods isolate specific stages of the rendering pipeline into dedicated hardware blocks to maximize throughput and minimize memory latency [S2]. It differs from [3D Gaussian Splatting Differentiable Rasterizer](2813-3d-gaussian-splatting-differentiable-rasterizer.md) by focusing on fixed-function acceleration rather than differentiability, and from [Speedy-Splat Rendering Pipeline](3543-speedy-splat-rendering-pipeline.md) by utilizing dedicated silicon units rather than optimized CUDA kernels [S2][S3, unofficial].
++Hardware-Accelerated Gaussian Rasterization encompasses hardware-algorithm co-designs that augment standard triangle rasterizers with dedicated Gaussian evaluation and blending units, or implement full four-stage pipelines (culling, projection, sorting, rasterization) in dedicated silicon [S1, unofficial][S2][S3, unofficial]. It solves the computational bottleneck of 3D Gaussian Splatting (3DGS) by replacing general-purpose compute shaders with fixed-function blocks, achieving order-of-magnitude speedups [S1, unofficial]. It differs from [3D Gaussian Splatting Differentiable Rasterizer](2813-3d-gaussian-splatting-differentiable-rasterizer.md) by prioritizing fixed-function throughput over differentiability, and from [Speedy-Splat Rendering Pipeline](3543-speedy-splat-rendering-pipeline.md) by utilizing dedicated hardware units rather than optimized CUDA kernels [S2][S3, unofficial]. It builds on [Rasterization Pipeline Optimization](15109-rasterization-pipeline-optimization.md) by hardcoding the projection, binning, sorting, and compositing stages into silicon [G].
+ 
+ ## How it works
+-The core implementation varies by specific architecture, but the most detailed specification describes a four-stage hardware pipeline [S2].
++The core implementation varies by architecture, but the most detailed specification describes a four-stage hardware pipeline [S2].
+ 
+ **Inputs and Outputs:**
+@@ -16,5 +16,5 @@
+ *   **Tile Assignment:** The image is divided into $16 \times 16$ pixel tiles [S2].
+ *   **SRAM Bank:** Each tile is assigned to an independent SRAM bank with a fixed entry depth and address offset controller [S2].
+-*   **Codebook:** An index is used to look up values stored in a codebook within the SRAM [S2].
++*   **Codebook:** An index is used to look up corresponding values stored in a codebook within the SRAM [S2].
+ *   **Sorting Buffer:** Stage 2 uses a sorting module capable of processing 256 data elements at a time with four-way sub-sorter parallelism [S2].
+ 
+@@ -24,5 +24,5 @@
+ 1.  **Stage 0: Near-plane Culling**
+     *   Eliminates parameter access for invisible regions using an Axis-Aligned Bounding Box (AABB) depth-interval test [S2].
+-    *   This stage is isolated to handle the largest number of Gaussian points efficiently [S2].
++    *   This stage is isolated into a dedicated hardware block to handle the largest number of Gaussian points efficiently [S2].
+ 
+ 2.  **Stage 1: Projection**
+@@ -45,58 +45,52 @@
+ **Pseudocode (Generalized Hardware Pipeline Logic):**
+ ```python
+-# Stage 0: Near-plane Culling
+-def stage_0_cull(gaussians, camera):
+-    culled_gaussians = []
++def hardware_pipeline(gaussians, camera, image_width, image_height, tile_size=16):
++    # Stage 0: Near-plane Culling (Point-based)
++    valid_gaussians = []
+     for g in gaussians:
+-        # AABB depth-interval test against near plane
+         if g.aabb_depth_overlaps_near_plane(camera):
+-            culled_gaussians.append(g)
+-    return culled_gaussians
++            valid_gaussians.append(g)
+ 
+-# Stage 1: Projection
+-def stage_1_project(gaussians, camera):
+-    projected_gaussians = []
+-    for g in gaussians:
+-        # Check for zero-Jacobian to skip multiplication
+-        if g.jacobian_norm_is_zero():
++    # Stage 1: Projection (Point-based)
++    projected = []
++    for g in valid_gaussians:
++        # Zero-Jacobian skipping: skip if screen-space extent is negligible
++        if g.jacobian_norm < 1e-6:
+             continue
+         # Project using 6x1 multiplier-accumulator array logic
+-        g_2d = g.project_to_screen(camera)
+-        projected_gaussians.append(g_2d)
+-    return projected_gaussians
++        projected.append(g.project_to_screen(camera))
+ 
+-# Stage 2: Sorting
+-def stage_2_sort(projected_gaussians, tile_size=16):
+-    # Bin into tiles
+-    tiles = create_tiles(projected_gaussians, tile_size)
++    # Stage 2: Sorting & Binning (Tile-based)
++    tiles_per_row = (image_width + tile_size - 1) // tile_size
++    tiles = {}
++    for g in projected:
++        tx = int(g.screen_x / tile_size)
++        ty = int(g.screen_y / tile_size)
++        tid = ty * tiles_per_row + tx
++        tiles.setdefault(tid, []).append(g)
++
+     sorted_tiles = {}
+-    for tile_id, gaussians_in_tile in tiles.items():
+-        # Comparison-free sort by depth z
+-        sorted_gaussians = comparison_free_sort(gaussians_in_tile, key='z')
+-        sorted_tiles[tile_id] = sorted_gaussians
+-    return sorted_tiles
++    for tid, g_list in tiles.items():
++        # Hardware comparison-free sort streams max depth in linear delay
++        sorted_tiles[tid] = sorted(g_list, key=lambda g: g.z)
+ 
+-# Stage 3: Rasterization
+-def stage_3_rasterize(sorted_tiles, image_width, image_height):
+-    color_buffer = zeros((image_height, image_width, 3))
+-    transmittance_buffer = zeros((image_height, image_width))
+-    
+-    for tile_id, gaussians in sorted_tiles.items():
+-        # Tile coordinates
+-        tx, ty = tile_id_to_coords(tile_id)
+-        
+-        # Independent SRAM bank access for this tile
+-        for g in gaussians:
+-            # Alpha blending for pixels covered by g
+-            for pixel in g.covered_pixels():
+-                # Accumulate color and transmittance
+-                # C_new = C_old * (1 - alpha) + C_g * alpha
+-                alpha = g.evaluate_alpha(pixel)
+-                color = g.evaluate_color(pixel)
+-                
+-                color_buffer[pixel] = color_buffer[pixel] * (1 - alpha) + color * alpha
+-                transmittance_buffer[pixel] = transmittance_buffer[pixel] * (1 - alpha)
+-                
+-    return color_buffer
++    # Stage 3: Rasterization (Tile-based)
++    color_buffer = [[0.0, 0.0, 0.0] for _ in range(image_height)]
++    transmittance_buffer = [1.0] * image_height
++
++    for tid, g_list in sorted_tiles.items():
++        tx = (tid % tiles_per_row) * tile_size
++        ty = (tid // tiles_per_row) * tile_size
++        # Independent SRAM bank access per tile
++        for g in g_list:
++            for y in range(max(0, ty), min(image_height, ty + tile_size)):
++                for x in range(max(0, tx), min(image_width, tx + tile_size)):
++                    if g.covered_pixel(x, y):
++                        alpha = g.evaluate_alpha(x, y)
++                        color = g.evaluate_color(x, y)
++                        # C_new = C_old * (1 - alpha) + C_g * alpha
++                        color_buffer[y][x] = [c * (1 - alpha) + col * alpha for c, col in zip(color_buffer[y][x], color)]
++                        transmittance_buffer[y] *= (1 - alpha)
++    return color_buffer, transmittance_buffer
+ ```
+ 
+@@ -104,5 +98,5 @@
+ 
+ ### Compressed 3D Gaussian Splatting Renderer
+-A renderer for compressed scenes that uses GPU sorting and hardware rasterization instead of the specialized compute pipeline used in original 3D Gaussian Splatting [S4]. It differs from the original compute pipeline by enabling seamless integration into VR/AR environments or games alongside polygon models [S4]. It is chosen when low-end devices with limited video memory (e.g., handhelds, HMDs) are used or when integration with existing polygonal rendering pipelines is required [S4].
++A renderer for compressed scenes that uses GPU sorting and hardware rasterization instead of the specialized compute pipeline used in original 3D Gaussian Splatting [S4]. It compresses scenes by up to 31× using quantization-aware training and entropy encoding along a space-filling curve [S4]. It differs from the original compute pipeline by enabling seamless integration into VR/AR environments or games alongside polygon models [S4]. It is chosen when low-end devices with limited video memory (e.g., handhelds, HMDs) are used or when integration with existing polygonal rendering pipelines is required [S4].
+ 
+ ### LS-Gaussian Hardware Architecture

@@ -1,0 +1,312 @@
+--- v024.md
++++ v025.md
+@@ -10,6 +10,6 @@
+ 
+ **Inputs and Outputs:**
+-*   **Inputs:** Training images $\mathcal{I}$, camera poses, ray origins $o$ and directions $d$, sample depths $t_i$ along rays, and hyperparameters $\lambda_{\text{fg}}, \lambda_{\text{fr}}, \lambda_{\text{dist}}$.
+-*   **Outputs:** Updated network parameters $\theta = (\sigma, \mathbf{c})$.
++*   **Inputs:** Training images $\mathcal{I}$, camera poses, ray origins $o$ and directions $d$, sample depths $t_i$ along rays, rendering weights $w_i$, frustum counts $n_i$, and hyperparameters $\lambda_{\text{fg}}, \lambda_{\text{fr}}, \lambda_{\text{dist}}$ [S1].
++*   **Outputs:** Updated network parameters $\theta = (\sigma, \mathbf{c})$ [G].
+ 
+ **Data Structures:**
+@@ -32,5 +32,5 @@
+ 
+ 4.  **Distribution Regularization:** Encourages compact weight distribution (low variance) along the ray, normalized by expected depth to strengthen the prior for geometry close to the camera [S1]:
+-    $$ \mathcal{L}_{\text{dist}} = \frac{1}{\mathbf{D}(\mathbf{r})} \left( \sum_{i,j} w_i w_k \left| \frac{t_i + t_{i+1}}{2} - \frac{t_j + t_{j+1}}{2} \right| + \frac{1}{3} \sum_{i=1}^N w_i^2 (t_{i+1} - t_i) \right) $$
++    $$ \mathcal{L}_{\text{dist}} = \frac{1}{\mathbf{D}(\mathbf{r})} \left( \sum_{i,j} w_i w_j \left| \frac{t_i + t_{i+1}}{2} - \frac{t_j + t_{j+1}}{2} \right| + \frac{1}{3} \sum_{i=1}^N w_i^2 (t_{i+1} - t_i) \right) $$
+     where $\mathbf{D}(\mathbf{r})$ is the expected depth [S1]:
+     $$ \mathbf{D}(\mathbf{r}) = \frac{\sum_{i=1}^N w_i t_i}{\sum_{i=1}^N w_i} $$
+@@ -47,9 +47,9 @@
+     
+     Args:
+-        rendered_colors: Tensor of shape (num_rays, 3), rendered RGB values.
+-        input_images: Tensor of shape (num_rays, 3), ground truth RGB values.
+-        weights: Tensor of shape (num_rays, num_samples), rendering weights w_i.
+-        depths: Tensor of shape (num_rays, num_samples), sample depths t_i.
+-        frustum_counts: Tensor of shape (num_rays, num_samples), integer counts n_i.
++        rendered_colors: List of lists, shape (num_rays, 3), rendered RGB values.
++        input_images: List of lists, shape (num_rays, 3), ground truth RGB values.
++        weights: List of lists, shape (num_rays, num_samples), rendering weights w_i.
++        depths: List of lists, shape (num_rays, num_samples), sample depths t_i.
++        frustum_counts: List of lists, shape (num_rays, num_samples), integer counts n_i.
+         step: Current training step integer.
+         dataset: String, 'DTU' or 'LLFF'.
+@@ -58,212 +58,39 @@
+         Total loss scalar.
+     """
+-    # 1. Photometric Loss
+-    # L_photo = sum(||I_i - C_i||_2)
+-    # Note: Source uses L2 norm sum. Implementation usually sums over pixels/rays.
+-    photo_loss = torch.sum(torch.abs(rendered_colors - input_images)) # L1 in code, but source says L2 norm sum. 
+-    # Re-reading source: "||I_i - C_i||_2". This is L2 norm per image, summed.
+-    # Correct implementation:
+-    photo_loss = torch.sum(torch.sqrt(torch.sum((rendered_colors - input_images)**2, dim=-1)))
++    # 1. Photometric Loss: sum over images of L2 norm
++    photo_loss = sum(sum((r - g) ** 2 for r, g in zip(rc, ii)) ** 0.5 for rc, ii in zip(rendered_colors, input_images))
+ 
+-    # 2. Foreground Loss
+-    # L_fg = (1 - sum(w_i))^2
+-    # Sum weights along the sample dimension (dim=1)
+-    weight_sums = torch.sum(weights, dim=1) # Shape: (num_rays,)
+-    foreground_loss = torch.mean((1.0 - weight_sums)**2)
++    # 2. Foreground Loss: (1 - sum(w_i))^2 averaged over rays
++    fg_loss = sum((1.0 - sum(w)) ** 2 for w in weights) / len(weights)
+ 
+-    # 3. Frustum Regularization
+-    # L_fr = sum(w_i * 1(n_i <= 1))
+-    # Mask weights where frustum count is <= 1
+-    frustum_mask = (frustum_counts <= 1).float()
+-    frustum_loss = torch.sum(weights * frustum_mask)
++    # 3. Frustum Regularization: sum(w_i * 1(n_i <= 1))
++    fr_loss = sum(w * (1 if n <= 1 else 0) for w, n in zip(weights, frustum_counts))
+ 
+     # 4. Distribution Regularization
+-    # Compute expected depth D(r)
+-    # D(r) = sum(w_i * t_i) / sum(w_i)
+-    # Handle division by zero if sum(w_i) is 0
+-    weighted_depth_sum = torch.sum(weights * depths, dim=1)
+-    weight_sum = torch.sum(weights, dim=1)
+-    # Add small epsilon to avoid division by zero
+-    expected_depth = weighted_depth_sum / (weight_sum + 1e-8)
+-    
+-    # Compute midpoints of intervals: (t_i + t_{i+1}) / 2
+-    # Assuming depths is sorted. We need t_{i+1}. 
+-    # If depths has shape (N, S), we can shift.
+-    # Let's assume depths includes t_1...t_N. 
+-    # The formula uses (t_i + t_{i+1})/2. 
+-    # We need to handle the last sample. Usually, t_{N+1} is not defined or delta_N is used.
+-    # The source formula: sum_{i,j} w_i w_k | (t_i+t_{i+1})/2 - (t_j+t_{j+1})/2 |
+-    # This implies comparing interval centers.
+-    
+-    # Calculate interval centers c_i = (t_i + t_{i+1}) / 2
+-    # We need t_{i+1}. If depths is (N, S), let's assume we have S samples.
+-    # We need S-1 intervals.
+-    # Let's assume depths tensor has shape (N, S).
+-    # t_i is depths[:, i]. t_{i+1} is depths[:, i+1].
+-    # We must ensure depths is sorted.
+-    
+-    # Extract centers for all valid intervals
+-    # c_i = (depths[:, i] + depths[:, i+1]) / 2
+-    # This creates a tensor of shape (N, S-1)
+-    if depths.shape[1] > 1:
+-        centers = (depths[:, :-1] + depths[:, 1:]) / 2.0
+-        centers_weights = weights[:, :-1] # Corresponding weights
+-    else:
+-        centers = depths
+-        centers_weights = weights
+-
+-    # Term 1: sum_{i,j} w_i w_j |c_i - c_j|
+-    # This is a pairwise distance weighted by product of weights.
+-    # Efficient computation: 
+-    # sum_{i,j} w_i w_j |c_i - c_j| = 2 * sum_i w_i c_i * sum_j w_j - 2 * sum_i w_i * sum_j w_j c_j ? No.
+-    # For 1D, sum_{i,j} w_i w_j |c_i - c_j| can be computed by sorting c and using cumulative sums.
+-    # However, for implementation clarity from text:
+-    # We can compute the outer product of weights and centers.
+-    # But N (rays) is large. We compute per ray.
+-    
+-    # Per ray calculation:
+-    # w: (S-1,), c: (S-1,)
+-    # We want sum_{i,j} w_i w_j |c_i - c_j|
+-    # Let's use broadcasting for a single ray, then mean over rays.
+-    # This is O(S^2). S is typically 256-1024.
+-    
+-    # To avoid O(S^2) in the loop, we can use the property:
+-    # sum_{i,j} w_i w_j |c_i - c_j| = 2 * sum_{i} w_i * ( sum_{j: c_j < c_i} w_j c_j - sum_{j: c_j < c_i} w_j c_i ) ... 
+-    # Actually, simpler: Sort c. 
+-    # Let's stick to the direct formula for correctness if S is small, or use the efficient 1D method.
+-    # Given the constraint "valid Python", we'll use a vectorized approach per ray.
+-    
+-    # Efficient 1D weighted mean absolute difference:
+-    # Sort c and w together.
+-    # c_sorted, w_sorted = sort(c, w)
+-    # cum_w = cumsum(w)
+-    # cum_wc = cumsum(w*c)
+-    # term1 = sum( w_i * (2 * cum_wc[i] - c_i * cum_w[i] - cum_wc[-1] + c_i * cum_w[-1]) ) ? 
+-    # Standard formula: sum_{i<j} (c_j - c_i) w_i w_j * 2
+-    # = 2 * sum_j w_j ( c_j * sum_{i<j} w_i - sum_{i<j} w_i c_i )
+-    
+-    # Let's implement the efficient version for robustness.
+-    def compute_dist_term(w, c):
+-        # w, c are 1D tensors of length S-1
+-        # Sort by c
+-        c_sorted, indices = torch.sort(c)
+-        w_sorted = w[indices]
++    dist_loss_sum = 0.0
++    for w, t in zip(weights, depths):
++        w_sum = sum(w)
++        if w_sum == 0:
++            continue
++        # Expected depth D(r)
++        d_r = sum(wi * ti for wi, ti in zip(w, t)) / w_sum
+         
+-        # Cumulative sums
+-        cum_w = torch.cumsum(w_sorted, dim=0)
+-        cum_wc = torch.cumsum(w_sorted * c_sorted, dim=0)
++        # Interval centers and corresponding weights
++        centers = [(t[i] + t[i+1]) / 2.0 for i in range(len(t) - 1)]
++        w_centers = w[:-1]
++        if not centers:
++            continue
++            
++        # Term 1: sum_{i,j} w_i w_j |c_i - c_j|
++        term1 = sum(wi * wj * abs(ci - cj) 
++                    for i, ci in enumerate(centers) 
++                    for j, cj in enumerate(centers) 
++                    for wi, wj in [(w_centers[i], w_centers[j])])
+         
+-        total_w = cum_w[-1]
+-        total_wc = cum_wc[-1]
++        # Term 2: (1/3) * sum_i w_i^2 * (t_{i+1} - t_i)
++        term2 = (1.0 / 3.0) * sum(wi ** 2 * (t[i+1] - t[i]) for i, wi in enumerate(w_centers))
+         
+-        # Term: sum_{j} w_sorted[j] * ( c_sorted[j] * cum_w[j-1] - cum_wc[j-1] )
+-        # Note: cum_w[-1] is total. We need cum_w[j-1].
+-        # Pad cum_w with 0 at start
+-        cum_w_padded = torch.cat([torch.zeros(1, device=w.device), cum_w[:-1]])
+-        cum_wc_padded = torch.cat([torch.zeros(1, device=w.device), cum_wc[:-1]])
+-        
+-        inner = c_sorted * cum_w_padded - cum_wc_padded
+-        term1 = 2.0 * torch.sum(w_sorted * inner)
+-        return term1
+-
+-    # Apply to all rays
+-    # We need to handle the case where S-1 is 0
+-    if centers.shape[1] > 0:
+-        # Vectorize over rays? No, sort is per ray.
+-        # Loop over rays is slow. 
+-        # Alternative: The source formula might be approximated or S is small.
+-        # Let's assume we can compute it per ray in a loop for correctness if N is small, 
+-        # or use a batched sort if available. PyTorch has torch.sort which works on dim.
+-        
+-        # Batched sort
+-        c_sorted, indices = torch.sort(centers, dim=1)
+-        w_sorted = torch.gather(centers_weights, 1, indices)
+-        
+-        cum_w = torch.cumsum(w_sorted, dim=1)
+-        cum_wc = torch.cumsum(w_sorted * c_sorted, dim=1)
+-        
+-        total_w = cum_w[:, -1:]
+-        total_wc = cum_wc[:, -1:]
+-        
+-        cum_w_padded = torch.cat([torch.zeros_like(cum_w[:, :1]), cum_w[:, :-1]], dim=1)
+-        cum_wc_padded = torch.cat([torch.zeros_like(cum_wc[:, :1]), cum_wc[:, :-1]], dim=1)
+-        
+-        inner = c_sorted * cum_w_padded - cum_wc_padded
+-        term1 = 2.0 * torch.sum(w_sorted * inner)
+-    else:
+-        term1 = 0.0
+-
+-    # Term 2: (1/3) * sum_i w_i^2 * (t_{i+1} - t_i)
+-    # Using the same interval logic
+-    if depths.shape[1] > 1:
+-        deltas = depths[:, 1:] - depths[:, :-1]
+-        term2 = (1.0/3.0) * torch.sum(weights[:, :-1]**2 * deltas)
+-    else:
+-        term2 = 0.0
+-
+-    # Combine terms
+-    dist_numerator = term1 + term2
+-    
+-    # Normalize by expected depth
+-    # D(r) is shape (N,). We need to divide term1+term2 by D(r).
+-    # But term1 and term2 are summed over all i,j and i.
+-    # The formula is: (1/D(r)) * ( sum_{i,j} ... + sum ... )
+-    # This implies the normalization is per ray.
+-    # So we must compute the numerator per ray, divide by D(r) per ray, then sum/mean.
+-    
+-    # Let's redo the distribution loss per ray to be precise.
+-    dist_loss_per_ray = torch.zeros(weights.shape[0], device=weights.device)
+-    
+-    # We need to iterate or vectorize carefully.
+-    # Given the complexity, and that S is usually 256, a loop over rays might be too slow for training.
+-    # However, the source formula is explicit.
+-    # Let's assume we compute it per ray in a loop for the sake of "correctness from text" 
+-    # if vectorization is too complex to guarantee without library internals.
+-    # But "valid Python" allows loops.
+-    
+-    for r in range(weights.shape[0]):
+-        w_r = weights[r]
+-        t_r = depths[r]
+-        # Filter out zero weights if any, though usually all are non-zero
+-        # Compute expected depth for this ray
+-        d_r = torch.sum(w_r * t_r) / torch.sum(w_r) if torch.sum(w_r) > 0 else 1.0
+-        
+-        # Compute centers and weights for intervals
+-        if len(t_r) > 1:
+-            c_r = (t_r[:-1] + t_r[1:]) / 2.0
+-            w_c_r = w_r[:-1]
+-            
+-            # Term 1: sum_{i,j} w_i w_j |c_i - c_j|
+-            # Outer product approach for small S
+-            # w_i w_j |c_i - c_j|
+-            # Matrix W = w_c_r[:, None] * w_c_r[None, :]
+-            # Matrix D = |c_r[:, None] - c_r[None, :]|
+-            # term1_r = torch.sum(W * D)
+-            
+-            # Efficient 1D approach for this ray
+-            c_sorted_r, idx_r = torch.sort(c_r)
+-            w_sorted_r = w_c_r[idx_r]
+-            
+-            cum_w_r = torch.cumsum(w_sorted_r, dim=0)
+-            cum_wc_r = torch.cumsum(w_sorted_r * c_sorted_r, dim=0)
+-            
+-            total_w_r = cum_w_r[-1]
+-            total_wc_r = cum_wc_r[-1]
+-            
+-            cum_w_p_r = torch.cat([torch.zeros(1, device=w.device), cum_w_r[:-1]])
+-            cum_wc_p_r = torch.cat([torch.zeros(1, device=w.device), cum_wc_r[:-1]])
+-            
+-            inner_r = c_sorted_r * cum_w_p_r - cum_wc_p_r
+-            term1_r = 2.0 * torch.sum(w_sorted_r * inner_r)
+-            
+-            # Term 2: (1/3) sum w_i^2 delta_i
+-            deltas_r = t_r[1:] - t_r[:-1]
+-            term2_r = (1.0/3.0) * torch.sum(w_c_r**2 * deltas_r)
+-            
+-            dist_loss_per_ray[r] = (term1_r + term2_r) / d_r
+-        else:
+-            dist_loss_per_ray[r] = 0.0
+-            
+-    distribution_loss = torch.mean(dist_loss_per_ray)
++        dist_loss_sum += (term1 + term2) / d_r
++    dist_loss = dist_loss_sum / len(weights)
+ 
+     # Schedule lambda_dist
+@@ -273,16 +100,10 @@
+         max_lambda = 1e-4 if dataset == 'DTU' else 1.5e-5
+         lambda_dist = progress * max_lambda
+-        
+-    # Assume lambda_fg and lambda_fr are 1.0 if not specified, or given as args.
+-    # Source says "lambda coefficients control contributions". 
+-    # We'll assume they are passed in or default to 1.0 for the baseline.
+-    # The source doesn't specify values for lambda_fg and lambda_fr, only lambda_dist schedule.
+-    # We'll use 1.0 as placeholders for the structure, but note they are hyperparameters.
+-    lambda_fg = 1.0 
++
++    # Hyperparameters not given in sources
++    lambda_fg = 1.0
+     lambda_fr = 1.0
+-    
+-    total_loss = photo_loss + lambda_fg * foreground_loss + lambda_fr * frustum_loss + lambda_dist * distribution_loss
+-    
+-    return total_loss
++
++    return photo_loss + lambda_fg * fg_loss + lambda_fr * fr_loss + lambda_dist * dist_loss
+ ```
+ 
+@@ -290,5 +111,5 @@
+ 
+ ### DiffusioNeRF
+-Extends the Geometric Baseline by conditioning a denoising diffusion model on the NeRF training progress, using the baseline losses as a prior [S1].
++Uses the Geometric Baseline as a prior within a denoising diffusion framework [S1].
+ 
+ ### Guided Optimization of NeRF
+@@ -299,6 +120,6 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** The distribution regularizer $\mathcal{L}_{\text{dist}}$ involves pairwise comparisons of sample points, leading to $O(N \cdot S^2)$ complexity per ray if implemented naively, where $N$ is the number of rays and $S$ is the number of samples. Optimized sorting-based implementations reduce this to $O(N \cdot S \log S)$ [S1].
+-*   **Memory Complexity:** Requires storing rendering weights, depths, and frustum counts for all samples, similar to standard NeRF rendering [S1].
++*   **Time Complexity:** The distribution regularizer $\mathcal{L}_{\text{dist}}$ involves pairwise comparisons of sample points, leading to $O(S^2)$ complexity per ray if implemented naively, where $S$ is the number of samples [G].
++*   **Memory Complexity:** Requires storing rendering weights, depths, and frustum counts for all samples, similar to standard NeRF rendering [G].
+ *   **Strengths:** Effectively prevents the "image copying" degenerate solution in few-view scenarios without requiring external depth data [S1].
+ *   **Limitations:** Relies on the assumption that rays are fully absorbed (foreground loss) and that geometry is close to the camera (depth normalization in distribution loss) [S1].

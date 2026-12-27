@@ -1,0 +1,1648 @@
+# Fractal SDF Ray Marching
+
+This is an implementation of [Ray marching][raymarching] using [signed distance functions][sdf] (SDFs) to render [fractals][fractal]. It is implemented in Rust using [wgpu-rs](https://github.com/gfx-rs/wgpu).
+
+[raymarching]: https://en.wikipedia.org/wiki/Ray_marching
+[sdf]: https://en.wikipedia.org/wiki/Signed_distance_function
+[fractal]: https://en.wikipedia.org/wiki/Fractal
+
+## Building and Running
+
+Install Rust and run one of these:
+- `cargo build` to produce a binary at `target/debug/fractals[.exe]`.
+- `cargo run` to directly build and run the binary
+
+These will produce a _debug_ build. To produce a _release_ build, add `--release` to either of the commands.
+The binary will be in `target/release/fractals[.exe]` instead.
+
+The main difference between debug and release builds is not the performance (the heavy lifting is done on the GPU and the shaders are unaffected by the build mode), but whether the shaders are bundled or loaded from disk.
+In debug mode, you can use the `r` key to reload [`fragment.wgsl`](./src/fragment.wgsl), which contains the ray marching code, SDFs and so on. This allows quickly iterating or changing of parameters without having to rerun the binary every time. In release mode, all shaders are bundled into the executable, so reloading does nothing, but you can distribute a single binary without worrying about accompanying files.
+
+## Controls
+
+These are the key and mouse bindings:
+
+| binding                                     | action                                                                             |
+| ------------------------------------------- | ---------------------------------------------------------------------------------- |
+| `W`/`A`/`S`/`D`/`Q`/`E`                     | move forward, left, backward, right, down, up                                      |
+| arrow keys                                  | turn left, right, up, down                                                         |
+| left click                                  | capture mouse cursor                                                               |
+| escape                                      | release mouse cursor                                                               |
+| mouse move                                  | when captured, turn                                                                |
+| scroll up/down                              | increase/decrease movement speed                                                   |
+| scroll left/right or shift + scroll up/down | increase/decrease orbit speed (negative speed reverses direction)                  |
+| `O`                                         | reset *o*rbiting speed to zero                                                     |
+| `P`                                         | toggle *p*itch locking (vertical angle) to center of the model                     |
+| `L`/shift + `L`                             | cycle forwards/backwards through yaw *l*ocking modes (horizontal angle, see below) |
+| `+`/`-`                                     | increase/decrease number of fractal iterations                                     |
+| `N`/`B`                                     | cycle through fractals (*n*ext / *b*ack)                                           |
+| ctrl + scroll up/down                       | speed up/slow down time (in animations)                                            |
+| `T`                                         | stop *t*ime                                                                        |
+| `>`/`<`                                     | increase/decrease render resolution                                                |
+| `R`                                         | reload fragment shader                                                             |
+
+The yaw locking feature has the following modes:
+| mode     | effect                                                  |
+| -------- | ------------------------------------------------------- |
+| none     | no locking                                              |
+| inwards  | always face the center of the fractal                   |
+| right    | always face in the counter-clockwise orbiting direction |
+| outwards | always face away from the fractal                       |
+| left     | always face in the clockwise orbiting direction         |
+
+### src/app.rs
+```
+use crate::initialized_app::InitializedApp;
+use anyhow::{Context, Result};
+use pollster::block_on;
+use winit::{
+    application::ApplicationHandler, event::WindowEvent, event_loop::ActiveEventLoop,
+    window::WindowId,
+};
+
+#[derive(Debug, Default)]
+pub struct App {
+    initialized: Option<InitializedApp>,
+}
+
+impl App {
+    fn initialized_mut(&mut self, context: &'static str) -> &mut InitializedApp {
+        self.initialized.as_mut().context(context).unwrap()
+    }
+
+    fn handle_window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        event: WindowEvent,
+    ) -> Result<()> {
+        match event {
+            WindowEvent::CloseRequested => {
+                event_loop.exit();
+            }
+            WindowEvent::RedrawRequested => {
+                self.initialized_mut("got redraw before initialization")
+                    .draw()
+                    .context("failed to draw")?;
+            }
+            WindowEvent::Resized(..) => {
+                self.initialized_mut("got resize before initialization")
+                    .resize()
+                    .context("failed to resize")?;
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                self.initialized_mut("got keyboard input before initialization")
+                    .handle_key(&event);
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.initialized_mut("got cursor movement before initialization")
+                    .handle_cursor_movement(position)
+                    .context("failed to handle cursor movement")?;
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                self.initialized_mut("got mouse input before initialization")
+                    .handle_mouse(button, state);
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                self.initialized_mut("got mouse wheel before initializtation")
+                    .handle_mouse_wheel(delta);
+            }
+            WindowEvent::Focused(focused) => {
+                self.initialized_mut("got focused before initialization")
+                    .handle_focused(focused);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        self.initialized = Some(
+            block_on(InitializedApp::init(event_loop))
+                .context("failed to initialize app")
+                .unwrap(),
+        );
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        self.handle_window_event(event_loop, event).unwrap();
+    }
+}
+```
+
+### src/blit.wgsl
+```
+@group(0) @binding(0)
+var texture: texture_2d<f32>;
+@group(0) @binding(1)
+var texture_sampler: sampler;
+
+@fragment
+fn fragment_main(@location(0) screen_position: vec2<f32>) -> @location(0) vec4<f32> {
+    let flipped_uv = (screen_position + 1) * 0.5;
+    let uv = vec2(flipped_uv.x, 1 - flipped_uv.y);
+    return textureSample(texture, texture_sampler, uv);
+}
+```
+
+### src/blit_graphics.rs
+```
+use crate::{persistent_graphics::PersistentGraphics, render_texture_config::RenderTextureConfig};
+use wgpu::{
+    BindGroup, BindGroupDescriptor, BindGroupEntry, BindingResource, Extent3d, Texture,
+    TextureDescriptor, TextureDimension, TextureFormat, TextureUsages, TextureViewDescriptor,
+};
+
+#[derive(Debug)]
+pub struct BlitGraphics {
+    pub render_texture: Texture,
+    pub blit_bind_group: BindGroup,
+}
+
+impl BlitGraphics {
+    pub const RENDER_TEXTURE_FORMAT: TextureFormat = TextureFormat::Rgba8UnormSrgb;
+
+    pub fn init(
+        persistent: &PersistentGraphics,
+        render_texture_config: &RenderTextureConfig,
+    ) -> Self {
+        let PersistentGraphics {
+            device,
+            render_texture_sampler,
+            blit_bind_group_layout,
+            ..
+        } = persistent;
+        let render_texture = {
+            let (width, height) = render_texture_config.render_texture_size();
+            device.create_texture(&TextureDescriptor {
+                label: Some("render_texture"),
+                dimension: TextureDimension::D2,
+                size: Extent3d {
+                    width,
+                    height,
+                    ..Default::default()
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                format: Self::RENDER_TEXTURE_FORMAT,
+                usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+        };
+        let render_texture_view = render_texture.create_view(&TextureViewDescriptor::default());
+        let blit_bind_group = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("blit_bind_group"),
+            layout: blit_bind_group_layout,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::TextureView(&render_texture_view),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Sampler(render_texture_sampler),
+                },
+            ],
+        });
+        Self {
+            render_texture,
+            blit_bind_group,
+        }
+    }
+}
+```
+
+### src/camera.rs
+```
+use crate::{held_keys::HeldKeys, utils::limited_quadratric_delta};
+use cgmath::{Angle, InnerSpace, Matrix3, Matrix4, Rad, Vector2, Vector3, Zero, num_traits::clamp};
+use std::{f32::consts::FRAC_PI_2, time::Duration};
+
+#[derive(Debug)]
+pub struct Camera {
+    movement_per_second: f32,
+    orbit_angle_per_second: Rad<f32>,
+    lock_yaw_mode: LockYawMode,
+    lock_pitch: bool,
+    position: Vector3<f32>,
+    pitch: Rad<f32>,
+    yaw: Rad<f32>,
+}
+
+#[derive(Debug)]
+enum LockYawMode {
+    None,
+    Inwards,
+    Right,
+    Outwards,
+    Left,
+}
+
+impl Camera {
+    fn position_matrix(&self) -> Matrix4<f32> {
+        Matrix4::from_translation(self.position)
+    }
+
+    fn pitch_matrix(&self) -> Matrix4<f32> {
+        Matrix4::from_angle_x(self.pitch)
+    }
+
+    fn yaw_matrix(&self) -> Matrix4<f32> {
+        Matrix4::from_angle_y(self.yaw)
+    }
+
+    fn rotation_matrix(&self) -> Matrix4<f32> {
+        self.yaw_matrix() * self.pitch_matrix()
+    }
+
+    pub fn to_matrix(&self) -> Matrix4<f32> {
+        self.position_matrix() * self.rotation_matrix()
+    }
+
+    const ROTATION_PER_SECOND: Rad<f32> = Rad(0.5);
+
+    fn forward(&self) -> Vector3<f32> {
+        self.yaw_matrix().z.truncate()
+    }
+
+    fn right(&self) -> Vector3<f32> {
+        self.yaw_matrix().x.truncate()
+    }
+
+    fn up(&self) -> Vector3<f32> {
+        Vector3::unit_y()
+    }
+
+    pub fn update_speed(&mut self, delta: f32) {
+        self.movement_per_second *= (delta * 0.1).exp();
+    }
+
+    pub fn update_orbit_speed(&mut self, delta: f32) {
+        self.orbit_angle_per_second += Rad(limited_quadratric_delta(
+            self.orbit_angle_per_second.0,
+            delta,
+        ));
+    }
+
+    pub fn reset_orbit_speed(&mut self) {
+        self.orbit_angle_per_second = Rad::zero();
+    }
+
+    pub fn toggle_lock_pitch(&mut self) {
+        self.lock_pitch = !self.lock_pitch;
+    }
+
+    pub fn cycle_lock_yaw_mode(&mut self, backwards: bool) {
+        use LockYawMode::*;
+        self.lock_yaw_mode = if backwards {
+            match self.lock_yaw_mode {
+                None => Left,
+                Inwards => None,
+                Right => Inwards,
+                Outwards => Right,
+                Left => Outwards,
+            }
+        } else {
+            match self.lock_yaw_mode {
+                None => Inwards,
+                Inwards => Right,
+                Right => Outwards,
+                Outwards => Left,
+                Left => None,
+            }
+        };
+    }
+
+    pub fn update(&mut self, keys: HeldKeys, delta_time: Duration) {
+        let seconds = delta_time.as_secs_f32();
+        self.do_movement(keys, seconds);
+        self.do_orbit(seconds);
+        self.do_lock_rotation();
+    }
+
+    fn do_movement(&mut self, keys: HeldKeys, seconds: f32) {
+        let movement = self.forward() * keys.forward_magnitude().into()
+            + self.right() * keys.right_magnitude().into()
+            + self.up() * keys.up_magnitude().into();
+        if !movement.is_zero() {
+            self.position += movement.normalize_to(self.movement_per_second * seconds);
+        }
+        let rotation_magnitude = Self::ROTATION_PER_SECOND * seconds;
+        self.add_pitch(rotation_magnitude * keys.pitch_magnitude().into());
+        self.add_yaw(rotation_magnitude * keys.yaw_magnitude().into());
+    }
+
+    fn do_orbit(&mut self, seconds: f32) {
+        let rotation = Matrix3::from_angle_y(self.orbit_angle_per_second * seconds);
+        self.position = rotation * self.position;
+    }
+
+    fn do_lock_rotation(&mut self) {
+        self.do_lock_yaw();
+        self.do_lock_pitch();
+    }
+
+    fn do_lock_yaw(&mut self) {
+        let offset = match self.lock_yaw_mode {
+            LockYawMode::None => return,
+            LockYawMode::Inwards => -Rad::full_turn() / 2.0,
+            LockYawMode::Right => -Rad::full_turn() / 4.0,
+            LockYawMode::Outwards => Rad::zero(),
+            LockYawMode::Left => Rad::full_turn() / 4.0,
+        };
+        self.yaw = Rad::atan2(self.position.x, self.position.z) + offset;
+    }
+
+    fn do_lock_pitch(&mut self) {
+        if !self.lock_pitch {
+            return;
+        }
+        let xz = Vector2::new(self.position.x, self.position.z);
+        let radius = xz.magnitude();
+        self.pitch = Rad::atan2(self.position.y, radius);
+    }
+
+    const ROTATION_PER_PIXEL: Rad<f32> = Rad(0.0003);
+
+    pub fn rotate_from_cursor_movement(&mut self, yaw_pixels: f32, pitch_pixels: f32) {
+        self.add_pitch(Self::ROTATION_PER_PIXEL * pitch_pixels);
+        self.add_yaw(Self::ROTATION_PER_PIXEL * yaw_pixels);
+    }
+
+    const MAX_PITCH: Rad<f32> = Rad(FRAC_PI_2);
+    const MIN_PITCH: Rad<f32> = Rad(-Self::MAX_PITCH.0);
+
+    fn add_pitch(&mut self, pitch: Rad<f32>) {
+        self.update_pitch(self.pitch + pitch);
+    }
+
+    fn add_yaw(&mut self, yaw: Rad<f32>) {
+        self.update_yaw(self.yaw + yaw);
+    }
+
+    fn update_pitch(&mut self, pitch: Rad<f32>) {
+        self.pitch = clamp(pitch, Self::MIN_PITCH, Self::MAX_PITCH);
+    }
+
+    fn update_yaw(&mut self, yaw: Rad<f32>) {
+        self.yaw = yaw % Rad::full_turn();
+    }
+}
+
+impl Default for Camera {
+    fn default() -> Self {
+        Self {
+            movement_per_second: 1.0,
+            orbit_angle_per_second: Rad::zero(),
+            lock_pitch: false,
+            lock_yaw_mode: LockYawMode::None,
+            position: Vector3::new(0.0, 0.0, -1.0),
+            pitch: Rad::zero(),
+            yaw: Rad::zero(),
+        }
+    }
+}
+```
+
+### src/fragment.wgsl
+```
+// raymarching
+const MAX_TOTAL_DISTANCE = Distance(1.0e3);
+const MIN_DISTANCE = Distance(5.0e-7);
+const MAX_ITERATIONS = u32(5.0e3);
+const FOV_DEGREES = 90;
+
+// colors / shading
+const BACKGROUND_COLOR = Color(0, 0, 0);
+const SUN_DIRECTION = Direction(-1, -0.5, 1);
+const SUN_COLOR = Color(1, 1, 1);
+const SHADOW_FACTOR = 0.7;
+const SHADOW_SHARPNESS = 32;
+const SPECULAR_FACTOR = 0.15;
+const SPECULAR_SHARPNESS = 16;
+const AMBIENT_OCCLUSION_FACTOR = 0.2;
+const AMBIENT_OCCLUSION_SHARPNESS = 100;
+
+fn scene(position: Position) -> Object {
+    switch (parameters.scene_index) {
+        case 0, default: {
+            return menger_sponge(position, 1.0 / 6.0, 3.0);
+        }
+        case 1: {
+            return menger_sponge(position, 1.0 / 5.0, 3.0);
+        }
+        case 2: {
+            return menger_sponge(position, 1.0 / 4.0, 3.0);
+        }
+        case 3: {
+            return menger_sponge(position, 1.0 / 3.0, 3.0);
+        }
+        case 4: {
+            return menger_sponge(position, 1.0 / animate_between(2, 8), 3.0);
+        }
+        case 5: {
+            return menger_sponge(position, 1.0 / 6.0, 2.0);
+        }
+        case 6: {
+            return menger_sponge(position, 1.0 / 4.0, 2.0);
+        }
+        case 7: {
+            return menger_sponge(position, 1.0 / 8.0, 2.0);
+        }
+        case 8: {
+            return menger_sponge(position, 1.0 / animate_between(3, 10), 2.0);
+        }
+        case 9: {
+            return menger_sponge(position, 1.0 / 4.0, 4.0);
+        }
+        case 10: {
+            return menger_sponge(position, 1.0 / 5.0, 5.0);
+        }
+        case 11: {
+            return menger_sponge(position, 1.0 / 4.0, 6.0);
+        }
+        case 12: {
+            return menger_sponge(position, 1.0 / 3.0, animate_between(3, 5));
+        }
+        case 13: {
+            return menger_sponge(position, 1.0 / 4.0, animate_between(2, 4));
+        }
+        case 14: {
+            return menger_sponge(position, 1.0 / 6.0, animate_between(1.2, 3));
+        }
+        case 15: {
+            return sierpinski_tetrahedron(position);
+        }
+        case 16: {
+            return koch3D(position, sqrt(3));
+        }
+        case 17: {
+            return koch3D(position, animate_between(sqrt(3), 4));
+        }
+        case 18: {
+            return mandelbulb(position, animate_between(4, 9), 100.0);
+        }
+    }
+}
+
+fn animate_between(a: Scalar, b: Scalar) -> Scalar {
+    return a + (b - a) * (0.5 + 0.5 * sin(parameters.time * 0.2));
+}
+
+alias Scalar = f32;
+alias Distance = Scalar;
+alias Vector = vec3<Scalar>;
+alias Homogeneous = vec4<Scalar>;
+alias Position = Vector;
+alias Direction = Vector;
+alias Color = Vector;
+
+const PI = 3.141592653589793238;
+const TWO_PI = 2 * PI;
+const INFINITY = pow(10, 20);
+
+struct Object {
+    distance: Distance,
+    color: Color,
+}
+
+fn object(distance: Distance, color: Color) -> Object {
+    var object: Object;
+    object.distance = distance;
+    object.color = color;
+    return object;
+}
+
+struct Parameters {
+    camera_matrix: mat4x4<Scalar>,
+    aspect_scale: vec2<Scalar>,
+    time: Scalar,
+    num_iterations: u32,
+    scene_index: u32,
+}
+
+@group(0) @binding(0) var<uniform> parameters: Parameters;
+
+fn colorize(position: Position) -> Color {
+    return min(Color(1), position + 0.5);
+}
+
+fn max_component_2(a: vec2<Scalar>) -> Scalar {
+    return max(a.x, a.y);
+}
+
+fn min_component_2(a: vec2<Scalar>) -> Scalar {
+    return min(a.x, a.y);
+}
+
+fn max_component_3(a: Vector) -> Scalar {
+    return max(max_component_2(a.xy), a.z);
+}
+
+fn min_component_3(a: Vector) -> Scalar {
+    return min(min_component_2(a.xy), a.z);
+}
+
+fn box(position: Position, size: Vector) -> Distance {
+    let q = abs(position) - size;
+    return length(max(q, Vector(0))) + min(max_component_3(q), 0);
+}
+
+fn half_space(position: Position, anchor: Position, normal: Direction) -> Distance {
+    return dot(position - anchor, normal);
+}
+
+fn plane_normal(a: Position, b: Position, c: Position) -> Direction {
+    return normalize(cross(c - a, b - a));
+}
+
+fn tetrahedron(position: Position, a: Position, b: Position, c: Position, d: Position) -> Distance {
+    return max(max(max(
+        half_space(position, a, plane_normal(a, b, c)),
+        half_space(position, a, plane_normal(a, c, d))),
+        half_space(position, a, plane_normal(a, d, b))),
+        half_space(position, b, plane_normal(b, d, c)));
+}
+
+fn mirror(position: Position, anchor: Position, normal: Direction) -> Position {
+    let distance = dot(position - anchor, normal);
+    return position + (abs(distance) - distance) * normal;
+}
+
+fn sierpinski_tetrahedron(position: Position) -> Object {
+    const BASE_SCALE_FACTOR = 0.5;
+    let scale_factor = BASE_SCALE_FACTOR / Scalar(1 << parameters.num_iterations);
+    const HEIGHT = 4 / sqrt(6);
+    const TOP = Position(0, HEIGHT * BASE_SCALE_FACTOR, 0);
+    const ONE_OVER_SQRT_3 = 1 / sqrt(3);
+    let a = TOP + scale_factor * Direction(-1, -HEIGHT, -ONE_OVER_SQRT_3);
+    let b = TOP + scale_factor * Direction(1, -HEIGHT, -ONE_OVER_SQRT_3);
+    let c = TOP + scale_factor * Direction(0, -HEIGHT, 2 * ONE_OVER_SQRT_3);
+    let a_top = a - TOP;
+    let b_top = b - TOP;
+    let c_top = c - TOP;
+    let a_normal = normalize(TOP - a);
+    let b_normal = normalize(TOP - b);
+    let c_normal = normalize(TOP - c);
+    var p = position;
+    p.y += HEIGHT * BASE_SCALE_FACTOR * 0.5;
+    for (var i = i32(parameters.num_iterations) - 1; i >= 0; i--) {
+        let distance = Scalar(1 << u32(i));
+        p = mirror(p, TOP + distance * a_top, a_normal);
+        p = mirror(p, TOP + distance * b_top, b_normal);
+        p = mirror(p, TOP + distance * c_top, c_normal);
+    }
+    return object(tetrahedron(p, TOP, a, b, c), colorize(1.5 * position));
+}
+
+fn repeat(position: Position) -> Position {
+    return fract(position + 0.5) - 0.5;
+}
+
+fn cross_inside(position: Position, size: Distance) -> Distance {
+    let p = abs(position);
+    let x = max_component_2(p.yz);
+    let y = max_component_2(p.zx);
+    let z = max_component_2(p.xy);
+    return min_component_3(Position(x, y, z)) - size;
+}
+
+fn menger_sponge(position: Position, cross_size: Scalar, scale_factor: Scalar) -> Object {
+    const SIZE = 0.5;
+    var distance = box(position, Vector(SIZE));
+    var scale = 0.5 / SIZE;
+    for (var i = 0u; i < parameters.num_iterations; i++) {
+        distance = max(distance, -cross_inside(repeat(position * scale), cross_size) / scale);
+        scale *= scale_factor;
+    }
+    return object(distance, colorize(position));
+}
+
+fn koch3D(position: Position, normal_z: Scalar) -> Object {
+    const SIDE_LENGTH = Scalar(3);
+    const HALF_SIDE_LENGTH = SIDE_LENGTH / 2;
+    const SIDE_LENGTH_SQRT = sqrt(SIDE_LENGTH);
+    const OFFSET = sqrt(SIDE_LENGTH * SIDE_LENGTH - HALF_SIDE_LENGTH * HALF_SIDE_LENGTH) - SIDE_LENGTH_SQRT;
+    const TOP = Position(0, 1, 0);
+    const LEFT = Position(-HALF_SIDE_LENGTH, 0, -OFFSET);
+    const RIGHT = Position(HALF_SIDE_LENGTH, 0, -OFFSET);
+    const BACK = Position(0, 0, SIDE_LENGTH_SQRT);
+    let normal_1 = normalize(Direction(0, 1, normal_z));
+    let normal_2 = normal_1 * Vector(1, -1, 1);
+    var p = position;
+    var scale_factor = 2.0;
+    p *= scale_factor;
+    for (var i = 0u; i < parameters.num_iterations; i++) {
+        const FACTOR = 3.0 / 2.0;
+        scale_factor *= FACTOR;
+        p *= FACTOR;
+        p = p.yxz;
+        p = mirror(p, Position(0), normal_1);
+        p = mirror(p, Position(0), normal_2);
+        p.z -= OFFSET;
+    }
+    p.y = abs(p.y);
+    return object(tetrahedron(p, TOP, LEFT, RIGHT, BACK) / scale_factor, colorize(position));
+}
+
+fn mandelbulb(position: Position, power: Scalar, bailout: Scalar) -> Object {
+    // adapted from http://blog.hvidtfeldts.net/index.php/2011/09/distance-estimated-3d-fractals-v-the-mandelbulb-different-de-approximations/
+    var current = position;
+    var magnitude_derivative = 1.0;
+    var magnitude = 0.0;
+    for (var i = 0u; i <= parameters.num_iterations; i++) {
+        magnitude = length(current);
+        if (magnitude > bailout) {
+            break;
+        }
+
+        // convert to polar coordinates
+        let theta = acos(current.z / magnitude);
+        let phi = atan2(current.y, current.x);
+        magnitude_derivative = pow(magnitude, power - 1.0) * power * magnitude_derivative + 1.0;
+
+        // scale and rotate the point
+        let exp_magnitude = pow(magnitude, power);
+        let exp_theta = theta * power;
+        let exp_phi = phi * power;
+
+        // convert back to cartesian coordinates
+        current = exp_magnitude * Position(
+            sin(exp_theta) * cos(exp_phi),
+            sin(exp_phi) * sin(exp_theta),
+            cos(exp_theta),
+        );
+        current += position;
+    }
+    let distance = 0.5 * log(magnitude) * magnitude / magnitude_derivative;
+    return object(distance, colorize(position));
+}
+
+struct MarchResult {
+    position: Position,
+    distance: Distance,
+    color: Color,
+    closeness: Scalar,
+    steps: u32,
+}
+
+fn march(start_position: Position, direction: Direction) -> MarchResult {
+    var result: MarchResult;
+    result.position = start_position;
+    result.distance = -INFINITY;
+    result.color = BACKGROUND_COLOR;
+    var total_distance = Distance(0);
+    var closeness = INFINITY;
+    var iteration = 0u;
+    for (; iteration < MAX_ITERATIONS && total_distance < MAX_TOTAL_DISTANCE; iteration++) {
+        let position = start_position + total_distance * direction;
+        let object = scene(position);
+        closeness = min(closeness, object.distance / total_distance);
+        if (object.distance <= MIN_DISTANCE) {
+            result.color = object.color;
+            result.distance = total_distance;
+            result.position = position;
+            break;
+        }
+        total_distance += object.distance;
+    }
+    result.closeness = closeness;
+    result.steps = iteration;
+    return result;
+}
+
+fn calculate_normal(position: Position) -> Direction {
+    // adapted from here (Tetrahedron technique): https://iquilezles.org/articles/normalsSDF/
+    let k = vec2<Scalar>(1, -1);
+    return normalize(k.xyy * scene(position + k.xyy * MIN_DISTANCE).distance +
+                     k.yyx * scene(position + k.yyx * MIN_DISTANCE).distance +
+                     k.yxy * scene(position + k.yxy * MIN_DISTANCE).distance +
+                     k.xxx * scene(position + k.xxx * MIN_DISTANCE).distance);
+}
+
+fn transform_homogeneous(a: Homogeneous) -> Vector {
+    return (a * parameters.camera_matrix).xyz;
+}
+
+fn transform_position(position: Position) -> Position {
+    return transform_homogeneous(vec4(position, 1));
+}
+
+fn transform_direction(direction: Direction) -> Direction {
+    return transform_homogeneous(vec4(direction, 0));
+}
+
+@fragment
+fn fragment_main(@location(0) screen_position: vec2<Scalar>) -> @location(0) vec4<Scalar> {
+    const CAMERA_DIRECTION_Z = 1 / atan(FOV_DEGREES * PI / 180);
+    let camera_direction = transform_direction(normalize(Direction(screen_position * parameters.aspect_scale, CAMERA_DIRECTION_Z)));
+    let camera_position = transform_position(Position(0));
+    let object_result = march(camera_position, camera_direction);
+    var color = object_result.color;
+    if (object_result.distance >= 0) {
+        let object_position = object_result.position;
+        let object_normal = calculate_normal(object_position);
+        let to_sun = normalize(-SUN_DIRECTION);
+        let to_camera = -camera_direction;
+        let halfway = normalize(to_camera + to_sun);
+        let specular = pow(max(dot(halfway, object_normal), 0), SPECULAR_SHARPNESS);
+        let sun_result = march(object_position + object_normal * 2 * MIN_DISTANCE, to_sun);
+        let ambient_occlusion = pow(1 - Scalar(object_result.steps) / Scalar(MAX_ITERATIONS), AMBIENT_OCCLUSION_SHARPNESS);
+        color *= mix(AMBIENT_OCCLUSION_FACTOR, 1, ambient_occlusion);
+        let shadow = Scalar(sun_result.distance < 0) * SHADOW_SHARPNESS * sun_result.closeness;
+        color *= mix(SHADOW_FACTOR, 1, clamp(shadow, 0, 1));
+        color += SPECULAR_FACTOR * shadow * specular * SUN_COLOR;
+    }
+    return vec4(color, 1);
+}
+```
+
+### src/graphics.rs
+```
+use crate::{
+    blit_graphics::BlitGraphics, parameters::Parameters, persistent_graphics::PersistentGraphics,
+    reloadable_graphics::ReloadableGraphics, render_texture_config::RenderTextureConfig,
+};
+use anyhow::{Context, Ok, Result};
+use wgpu::{
+    BindGroup, Color, CommandEncoder, CommandEncoderDescriptor, LoadOp, Operations,
+    RenderPassColorAttachment, RenderPassDescriptor, RenderPipeline, StoreOp, SurfaceTexture,
+    TextureView, TextureViewDescriptor,
+};
+use winit::{dpi::PhysicalPosition, event_loop::ActiveEventLoop};
+
+#[derive(Debug)]
+pub struct Graphics {
+    persistent: PersistentGraphics,
+    reloadable: ReloadableGraphics,
+    blit: BlitGraphics,
+    render_texture_config: RenderTextureConfig,
+    last_cursor_position: Option<PhysicalPosition<f64>>,
+}
+
+impl Graphics {
+    const CLEAR_COLOR: Color = Color::BLACK;
+
+    pub async fn init(event_loop: &ActiveEventLoop) -> Result<Self> {
+        let persistent = PersistentGraphics::init(event_loop).await?;
+        let render_texture_config = RenderTextureConfig::default();
+        let reloadable = ReloadableGraphics::init(&persistent)?;
+        let blit = BlitGraphics::init(&persistent, &render_texture_config);
+        Ok(Self {
+            persistent,
+            reloadable,
+            blit,
+            render_texture_config,
+            last_cursor_position: None,
+        })
+    }
+
+    pub fn try_reload(&mut self) {
+        if let Err(error) = self.reload() {
+            println!("{error:?}");
+        }
+    }
+
+    fn reload(&mut self) -> Result<()> {
+        self.reloadable = ReloadableGraphics::init(&self.persistent).context("failed to reload")?;
+        Ok(())
+    }
+
+    pub fn resize(&self, parameters: &mut Parameters) -> Result<()> {
+        self.persistent.resize(parameters)
+    }
+
+    pub fn update_render_texture_size(&mut self, delta: i32) {
+        self.render_texture_config.update_render_texture_size(delta);
+        self.blit = BlitGraphics::init(&self.persistent, &self.render_texture_config);
+    }
+
+    pub fn update_parameters_buffer(&self, parameters: &Parameters) {
+        self.persistent.update_parameters_buffer(parameters)
+    }
+
+    pub fn move_cursor(
+        &mut self,
+        position: PhysicalPosition<f64>,
+    ) -> Result<Option<PhysicalPosition<f64>>> {
+        if self.persistent.is_cursor_grabbed
+            && let Some(last_position) = self.last_cursor_position
+        {
+            let x = position.x - last_position.x;
+            let y = position.y - last_position.y;
+            self.persistent
+                .window
+                .set_cursor_position(last_position)
+                .context("failed to lock cursor in place")?;
+            Ok(Some(PhysicalPosition { x, y }))
+        } else {
+            self.last_cursor_position = Some(position);
+            Ok(None)
+        }
+    }
+
+    pub fn grab_cursor(&mut self) {
+        self.persistent.grab_cursor()
+    }
+
+    pub fn ungrab_cursor(&mut self) {
+        self.persistent.ungrab_cursor()
+    }
+
+    pub fn render(&self) -> Result<()> {
+        let PersistentGraphics {
+            device,
+            surface,
+            queue,
+            window,
+            ..
+        } = &self.persistent;
+        let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor::default());
+        self.do_render_texture_pass(&mut encoder);
+        let frame = surface
+            .get_current_texture()
+            .context("failed to get frame texture")?;
+        self.do_blit_pass(&mut encoder, &frame);
+        queue.submit(Some(encoder.finish()));
+        window.pre_present_notify();
+        frame.present();
+        window.request_redraw();
+        Ok(())
+    }
+
+    fn do_render_texture_pass(&self, encoder: &mut CommandEncoder) {
+        let render_texture_view = self
+            .blit
+            .render_texture
+            .create_view(&TextureViewDescriptor::default());
+        Self::do_render_pass(
+            encoder,
+            "render_pass",
+            &render_texture_view,
+            &self.reloadable.render_pipeline,
+            &self.persistent.parameters_bind_group,
+        );
+    }
+
+    fn do_blit_pass(&self, encoder: &mut CommandEncoder, frame: &SurfaceTexture) {
+        let frame_texture_view = frame.texture.create_view(&TextureViewDescriptor::default());
+        Self::do_render_pass(
+            encoder,
+            "blit_render_pass",
+            &frame_texture_view,
+            &self.persistent.blit_render_pipeline,
+            &self.blit.blit_bind_group,
+        );
+    }
+
+    fn do_render_pass(
+        encoder: &mut CommandEncoder,
+        label: &'static str,
+        view: &TextureView,
+        render_pipeline: &RenderPipeline,
+        bind_group: &BindGroup,
+    ) {
+        let mut render_pass = encoder.begin_render_pass(&RenderPassDescriptor {
+            label: Some(label),
+            color_attachments: &[Some(RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: Operations {
+                    load: LoadOp::Clear(Self::CLEAR_COLOR),
+                    store: StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        render_pass.set_pipeline(render_pipeline);
+        render_pass.set_bind_group(0, bind_group, &[]);
+        let vertices = 0..4; // a quad
+        let single_instance = 0..1;
+        render_pass.draw(vertices, single_instance);
+    }
+}
+```
+
+### src/held_keys.rs
+```
+use bitflags::bitflags;
+
+bitflags! {
+    #[derive(Debug, Default, Clone, Copy)]
+    pub struct HeldKeys: u16 {
+        const MoveForward = 1 << 0;
+        const MoveBackward = 1 << 1;
+        const MoveRight = 1 << 2;
+        const MoveLeft = 1 << 3;
+        const MoveUp = 1 << 4;
+        const MoveDown = 1 << 5;
+        const PitchUp = 1 << 6;
+        const PitchDown = 1 << 7;
+        const YawRight = 1 << 8;
+        const YawLeft = 1 << 9;
+        const Shift = 1 << 10;
+        const Control = 1 << 11;
+    }
+}
+
+type Magnitude = i8;
+
+impl HeldKeys {
+    pub fn is_shift_pressed(&self) -> bool {
+        self.contains(Self::Shift)
+    }
+
+    pub fn is_control_pressed(&self) -> bool {
+        self.contains(Self::Control)
+    }
+
+    fn magnitude(&self, positive: Self, negative: Self) -> Magnitude {
+        Magnitude::from(self.contains(positive)) - Magnitude::from(self.contains(negative))
+    }
+
+    pub fn forward_magnitude(&self) -> Magnitude {
+        self.magnitude(Self::MoveForward, Self::MoveBackward)
+    }
+
+    pub fn right_magnitude(&self) -> Magnitude {
+        self.magnitude(Self::MoveRight, Self::MoveLeft)
+    }
+
+    pub fn up_magnitude(&self) -> Magnitude {
+        self.magnitude(Self::MoveUp, Self::MoveDown)
+    }
+
+    pub fn pitch_magnitude(&self) -> Magnitude {
+        self.magnitude(Self::PitchDown, Self::PitchUp)
+    }
+
+    pub fn yaw_magnitude(&self) -> Magnitude {
+        self.magnitude(Self::YawRight, Self::YawLeft)
+    }
+}
+```
+
+### src/initialized_app.rs
+```
+use crate::{
+    camera::Camera, graphics::Graphics, held_keys::HeldKeys, parameters::Parameters, timing::Timing,
+};
+use anyhow::{Context, Ok, Result};
+use winit::{
+    dpi::PhysicalPosition,
+    event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta},
+    event_loop::ActiveEventLoop,
+    keyboard::NamedKey,
+};
+
+#[derive(Debug)]
+pub struct InitializedApp {
+    graphics: Graphics,
+    held_keys: HeldKeys,
+    parameters: Parameters,
+    camera: Camera,
+    timing: Timing,
+}
+
+impl InitializedApp {
+    pub async fn init(event_loop: &ActiveEventLoop) -> Result<Self> {
+        let graphics = Graphics::init(event_loop).await?;
+        let mut parameters = Parameters::default();
+        graphics
+            .resize(&mut parameters)
+            .context("failed to resize the surface")?;
+        Ok(Self {
+            graphics,
+            held_keys: HeldKeys::default(),
+            parameters,
+            camera: Camera::default(),
+            timing: Timing::init(),
+        })
+    }
+
+    pub fn draw(&mut self) -> Result<()> {
+        self.update();
+        self.graphics.render()?;
+        Ok(())
+    }
+
+    fn update(&mut self) {
+        let delta_time = self.timing.update(&mut self.parameters);
+        self.camera.update(self.held_keys, delta_time);
+        self.parameters.update_camera(&self.camera);
+        self.graphics.update_parameters_buffer(&self.parameters);
+    }
+
+    pub fn resize(&mut self) -> Result<()> {
+        self.graphics.resize(&mut self.parameters)
+    }
+
+    pub fn handle_key(&mut self, event: &KeyEvent) {
+        self.handle_held_keys(event);
+        self.handle_trigger_keys(event);
+    }
+
+    fn handle_trigger_keys(&mut self, event: &KeyEvent) {
+        if event.state != ElementState::Pressed {
+            return;
+        }
+        macro_rules! handle_keys {
+            ($($key:expr => $body:stmt),* $(,)?) => {
+                $(
+                    if event.logical_key == $key {
+                        $body
+                        return;
+                    }
+                )*
+            };
+        }
+        handle_keys!(
+            NamedKey::Escape => self.graphics.ungrab_cursor(),
+            "+" => self.parameters.update_num_iterations(1),
+            "-" => self.parameters.update_num_iterations(-1),
+            "n" => self.parameters.update_scene_index(1),
+            "b" => self.parameters.update_scene_index(-1),
+            "o" => self.camera.reset_orbit_speed(),
+            "p" => self.camera.toggle_lock_pitch(),
+            "l" => self.camera.cycle_lock_yaw_mode(false),
+            "L" => self.camera.cycle_lock_yaw_mode(true),
+            "t" => self.timing.stop_time(),
+            "r" => self.graphics.try_reload(),
+            ">" => self.graphics.update_render_texture_size(1),
+            "<" => self.graphics.update_render_texture_size(-1),
+        );
+    }
+
+    fn handle_held_keys(&mut self, event: &KeyEvent) {
+        macro_rules! match_key {
+            ($($key:expr => $held_key:expr,)* else => $default:expr $(,)?) => {
+                $(if event.logical_key == $key { $held_key } else )*
+                { $default }
+            };
+        }
+        let held_key = match_key! {
+            "w" => HeldKeys::MoveForward,
+            "s" => HeldKeys::MoveBackward,
+            "a" => HeldKeys::MoveLeft,
+            "d" => HeldKeys::MoveRight,
+            "q" => HeldKeys::MoveDown,
+            "e" => HeldKeys::MoveUp,
+            NamedKey::ArrowDown => HeldKeys::PitchDown,
+            NamedKey::ArrowUp => HeldKeys::PitchUp,
+            NamedKey::ArrowRight => HeldKeys::YawRight,
+            NamedKey::ArrowLeft => HeldKeys::YawLeft,
+            NamedKey::Shift => HeldKeys::Shift,
+            NamedKey::Control => HeldKeys::Control,
+            else => return,
+        };
+        self.held_keys.set(held_key, event.state.is_pressed());
+    }
+
+    pub fn handle_mouse(&mut self, button: MouseButton, state: ElementState) {
+        if button == MouseButton::Left && state == ElementState::Pressed {
+            self.graphics.grab_cursor();
+        }
+    }
+
+    pub fn handle_mouse_wheel(&mut self, delta: MouseScrollDelta) {
+        const LINE_FACTOR: f32 = 0.5;
+        let (mut x, mut y) = match delta {
+            MouseScrollDelta::LineDelta(x, y) => (x * LINE_FACTOR, y * LINE_FACTOR),
+            MouseScrollDelta::PixelDelta(PhysicalPosition { x, y }) => (x as f32, y as f32),
+        };
+        if self.held_keys.is_shift_pressed() {
+            x += y;
+            y = 0.0;
+        }
+        if self.held_keys.is_control_pressed() {
+            self.timing.update_time_factor(y);
+        } else {
+            self.camera.update_orbit_speed(x);
+            self.camera.update_speed(y);
+        }
+    }
+
+    pub fn handle_focused(&mut self, focused: bool) {
+        if !focused {
+            self.graphics.ungrab_cursor();
+        }
+    }
+
+    pub fn handle_cursor_movement(&mut self, position: PhysicalPosition<f64>) -> Result<()> {
+        let delta = self.graphics.move_cursor(position)?;
+        if let Some(delta) = delta {
+            let yaw = delta.x as f32;
+            let pitch = delta.y as f32;
+            self.camera.rotate_from_cursor_movement(yaw, pitch);
+        }
+        Ok(())
+    }
+}
+```
+
+### src/main.rs
+```
+use crate::app::App;
+use winit::event_loop::EventLoop;
+
+mod app;
+mod blit_graphics;
+mod camera;
+mod graphics;
+mod held_keys;
+mod initialized_app;
+mod parameters;
+mod persistent_graphics;
+mod reloadable_graphics;
+mod render_texture_config;
+mod timing;
+mod utils;
+
+fn main() {
+    let event_loop = EventLoop::new().unwrap();
+    event_loop
+        .run_app(&mut App::default())
+        .expect("event loop error");
+}
+```
+
+### src/parameters.rs
+```
+use crate::camera::Camera;
+use bytemuck::{Pod, Zeroable};
+use cgmath::Matrix;
+use std::cmp::min;
+
+#[derive(Debug, Default, Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
+pub struct Parameters {
+    camera_matrix: [[f32; 4]; 4],
+    aspect_scale: [f32; 2],
+    time: f32,
+    num_iterations: u32,
+    scene_index: u32,
+    padding: [u8; 12],
+}
+
+impl Parameters {
+    pub fn update_aspect(&mut self, width: u32, height: u32) {
+        let min = min(width, height) as f32;
+        self.aspect_scale = [width as f32 / min, height as f32 / min];
+    }
+
+    pub fn update_camera(&mut self, camera: &Camera) {
+        self.camera_matrix = *camera.to_matrix().transpose().as_ref();
+    }
+
+    pub fn update_time(&mut self, delta: f32) {
+        self.time += delta;
+    }
+
+    pub fn update_num_iterations(&mut self, delta: i32) {
+        self.num_iterations = self.num_iterations.saturating_add_signed(delta);
+    }
+
+    const NUM_SCENES: u32 = 19;
+
+    pub fn update_scene_index(&mut self, delta: i32) {
+        self.scene_index =
+            (self.scene_index as i32 + delta).rem_euclid(Self::NUM_SCENES as i32) as u32;
+    }
+}
+```
+
+### src/persistent_graphics.rs
+```
+use crate::{parameters::Parameters, utils::create_render_pipeline};
+use anyhow::{Context, Ok, Result};
+use std::{borrow::Cow, sync::Arc};
+use wgpu::{
+    Adapter, AddressMode, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout,
+    BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindingResource, BindingType, Buffer,
+    BufferBinding, BufferBindingType, BufferDescriptor, BufferUsages, Device, DeviceDescriptor,
+    FilterMode, Instance, InstanceDescriptor, PowerPreference, Queue, RenderPipeline,
+    RequestAdapterOptions, Sampler, SamplerBindingType, SamplerDescriptor, ShaderModule,
+    ShaderModuleDescriptor, ShaderSource, ShaderStages, Surface, TextureSampleType,
+    TextureViewDimension,
+};
+use winit::{dpi::PhysicalSize, event_loop::ActiveEventLoop, window::Window};
+
+#[derive(Debug)]
+pub struct PersistentGraphics {
+    pub window: Arc<Window>,
+    pub surface: Surface<'static>,
+    adapter: Adapter,
+    pub device: Device,
+    pub queue: Queue,
+    pub render_texture_sampler: Sampler,
+    pub blit_bind_group_layout: BindGroupLayout,
+    pub blit_render_pipeline: RenderPipeline,
+    pub vertex_shader: ShaderModule,
+    parameters_buffer: Buffer,
+    pub parameters_bind_group_layout: BindGroupLayout,
+    pub parameters_bind_group: BindGroup,
+    pub is_cursor_grabbed: bool,
+}
+
+impl PersistentGraphics {
+    pub async fn init(event_loop: &ActiveEventLoop) -> Result<Self> {
+        let window = Arc::new(
+            event_loop
+                .create_window(Window::default_attributes().with_title("Fractals"))
+                .context("failed to create window")?,
+        );
+        let instance = Instance::new(&InstanceDescriptor::from_env_or_default());
+        let surface = instance
+            .create_surface(window.clone())
+            .context("failed to create surface")?;
+        let adapter = instance
+            .request_adapter(&RequestAdapterOptions {
+                power_preference: PowerPreference::HighPerformance,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: false,
+            })
+            .await
+            .context("failed to request adapter")?;
+        let (device, queue) = adapter
+            .request_device(&DeviceDescriptor::default())
+            .await
+            .context("failed to request device")?;
+        let render_texture_sampler = device.create_sampler(&SamplerDescriptor {
+            label: Some("render_texture_sampler"),
+            address_mode_u: AddressMode::ClampToEdge,
+            address_mode_v: AddressMode::ClampToEdge,
+            address_mode_w: AddressMode::ClampToEdge,
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Nearest,
+            mipmap_filter: FilterMode::Nearest,
+            ..Default::default()
+        });
+        let vertex_shader = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("vertex_shader"),
+            source: ShaderSource::Wgsl(Cow::Borrowed(include_str!("./vertex.wgsl"))),
+        });
+        let blit_fragment_shader = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("blit_fragment_shader"),
+            source: ShaderSource::Wgsl(Cow::Borrowed(include_str!("./blit.wgsl"))),
+        });
+        let blit_bind_group_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("blit_bind_group_layout"),
+            entries: &[
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture {
+                        sample_type: TextureSampleType::Float { filterable: true },
+                        view_dimension: TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Sampler(SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let surface_capabilities = surface.get_capabilities(&adapter);
+        let surface_format = surface_capabilities.formats[0];
+        let blit_render_pipeline = create_render_pipeline(
+            &device,
+            "blit_render_pipeline_layout",
+            &blit_bind_group_layout,
+            "blit_render_pipeline",
+            &vertex_shader,
+            &blit_fragment_shader,
+            surface_format,
+        );
+        let parameters_buffer = device.create_buffer(&BufferDescriptor {
+            label: Some("parameters_buffer"),
+            mapped_at_creation: false,
+            size: size_of::<Parameters>()
+                .try_into()
+                .context("size_of Parameters is too large for a buffer")?,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+        });
+        let parameters_bind_group_layout =
+            device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+                label: Some("parameters_bind_group_layout"),
+                entries: &[BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Buffer {
+                        ty: BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+            });
+        let parameters_bind_group = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("parameters_bind_group"),
+            layout: &parameters_bind_group_layout,
+            entries: &[BindGroupEntry {
+                binding: 0,
+                resource: BindingResource::Buffer(BufferBinding {
+                    buffer: &parameters_buffer,
+                    offset: 0,
+                    size: None,
+                }),
+            }],
+        });
+        Ok(Self {
+            window,
+            surface,
+            adapter,
+            device,
+            queue,
+            render_texture_sampler,
+            blit_bind_group_layout,
+            blit_render_pipeline,
+            vertex_shader,
+            parameters_buffer,
+            parameters_bind_group_layout,
+            parameters_bind_group,
+            is_cursor_grabbed: false,
+        })
+    }
+
+    pub fn resize(&self, parameters: &mut Parameters) -> Result<()> {
+        let PhysicalSize { width, height } = self.window.inner_size();
+        let config = self
+            .surface
+            .get_default_config(&self.adapter, width, height)
+            .context("failed to get surface config")?;
+        self.surface.configure(&self.device, &config);
+        parameters.update_aspect(width, height);
+        Ok(())
+    }
+
+    pub fn update_parameters_buffer(&self, parameters: &Parameters) {
+        self.queue.write_buffer(
+            &self.parameters_buffer,
+            0,
+            bytemuck::cast_slice(&[*parameters]),
+        );
+    }
+
+    pub fn grab_cursor(&mut self) {
+        if self.is_cursor_grabbed {
+            return;
+        }
+        self.window.set_cursor_visible(false);
+        self.is_cursor_grabbed = true;
+    }
+
+    pub fn ungrab_cursor(&mut self) {
+        if !self.is_cursor_grabbed {
+            return;
+        }
+        self.window.set_cursor_visible(true);
+        self.is_cursor_grabbed = false;
+    }
+}
+```
+
+### src/reloadable_graphics.rs
+```
+use crate::{
+    blit_graphics::BlitGraphics,
+    persistent_graphics::PersistentGraphics,
+    utils::{create_render_pipeline, handle_device_errors},
+};
+use anyhow::{Context, Result};
+use std::{borrow::Cow, fs::read_to_string, path::Path};
+use wgpu::{ErrorFilter, RenderPipeline, ShaderModuleDescriptor, ShaderSource};
+
+#[derive(Debug)]
+pub struct ReloadableGraphics {
+    pub render_pipeline: RenderPipeline,
+}
+
+impl ReloadableGraphics {
+    pub fn init(persistent: &PersistentGraphics) -> Result<Self> {
+        let PersistentGraphics {
+            device,
+            vertex_shader,
+            parameters_bind_group_layout,
+            ..
+        } = persistent;
+        let fragment_shader_source = if cfg!(debug_assertions) {
+            let fragment_shader_source_path =
+                Path::new(file!()).parent().unwrap().join("fragment.wgsl");
+            Cow::Owned(
+                read_to_string(&fragment_shader_source_path).with_context(|| {
+                    let path = fragment_shader_source_path.display();
+                    format!("failed to read fragment shader source at {path}")
+                })?,
+            )
+        } else {
+            Cow::Borrowed(include_str!("./fragment.wgsl"))
+        };
+        let fragment_shader = handle_device_errors(device, ErrorFilter::Validation, || {
+            device.create_shader_module(ShaderModuleDescriptor {
+                label: Some("fragment_shader"),
+                source: ShaderSource::Wgsl(fragment_shader_source),
+            })
+        })
+        .context("failed to validate fragment shader source")?;
+        let render_pipeline = create_render_pipeline(
+            device,
+            "render_pipeline_layout",
+            parameters_bind_group_layout,
+            "render_pipeline",
+            vertex_shader,
+            &fragment_shader,
+            BlitGraphics::RENDER_TEXTURE_FORMAT,
+        );
+        Ok(Self { render_pipeline })
+    }
+}
+```
+
+### src/render_texture_config.rs
+```
+#[derive(Debug)]
+pub struct RenderTextureConfig {
+    factor: u32,
+}
+
+impl RenderTextureConfig {
+    pub fn render_texture_size(&self) -> (u32, u32) {
+        (160 * self.factor, 90 * self.factor)
+    }
+
+    pub fn update_render_texture_size(&mut self, delta: i32) {
+        self.factor = std::cmp::max(1, self.factor.saturating_add_signed(delta));
+    }
+}
+
+impl Default for RenderTextureConfig {
+    fn default() -> Self {
+        Self {
+            factor: 12, // 1920x1080
+        }
+    }
+}
+```
+
+### src/timing.rs
+```
+use crate::{parameters::Parameters, utils::limited_quadratric_delta};
+use std::time::{Duration, Instant};
+
+#[derive(Debug)]
+pub struct Timing {
+    time_factor: f32,
+    last_frame_time: Instant,
+    last_fps_log: Instant,
+    frames_since_last_fps_log: u32,
+}
+
+impl Timing {
+    pub fn init() -> Self {
+        let start_time = Instant::now();
+        Self {
+            time_factor: 1.0,
+            last_frame_time: start_time,
+            last_fps_log: start_time,
+            frames_since_last_fps_log: 0,
+        }
+    }
+
+    pub fn update(&mut self, parameters: &mut Parameters) -> Duration {
+        let now = Instant::now();
+        let delta_time = now - self.last_frame_time;
+        self.last_frame_time = now;
+        parameters.update_time(self.time_factor * delta_time.as_secs_f32());
+        self.update_fps(now);
+        delta_time
+    }
+
+    pub fn update_time_factor(&mut self, delta: f32) {
+        self.time_factor += limited_quadratric_delta(self.time_factor, delta);
+    }
+
+    pub fn stop_time(&mut self) {
+        self.time_factor = 0.0;
+    }
+
+    const FPS_LOG_INTERVAL: Duration = Duration::from_secs(1);
+
+    fn update_fps(&mut self, now: Instant) {
+        self.frames_since_last_fps_log += 1;
+        let time_since_last_fps_log = now - self.last_fps_log;
+        if time_since_last_fps_log >= Self::FPS_LOG_INTERVAL {
+            let fps = self.frames_since_last_fps_log as f32 / time_since_last_fps_log.as_secs_f32();
+            eprintln!("{fps:.1} FPS");
+            self.last_fps_log = now;
+            self.frames_since_last_fps_log = 0;
+        }
+    }
+}
+```
+
+### src/utils.rs
+```
+use anyhow::Result;
+use pollster::block_on;
+use wgpu::{
+    BindGroupLayout, Device, Error, ErrorFilter, FragmentState, MultisampleState,
+    PipelineCompilationOptions, PipelineLayoutDescriptor, PrimitiveState, PrimitiveTopology,
+    RenderPipeline, RenderPipelineDescriptor, ShaderModule, TextureFormat, VertexState,
+};
+
+pub fn create_render_pipeline(
+    device: &Device,
+    layout_label: &'static str,
+    bind_group_layout: &BindGroupLayout,
+    label: &'static str,
+    vertex_shader: &ShaderModule,
+    fragment_shader: &ShaderModule,
+    texture_format: TextureFormat,
+) -> RenderPipeline {
+    let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+        label: Some(layout_label),
+        bind_group_layouts: &[bind_group_layout],
+        push_constant_ranges: &[],
+    });
+    device.create_render_pipeline(&RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(&layout),
+        vertex: VertexState {
+            module: vertex_shader,
+            entry_point: Some("vertex_main"),
+            buffers: &[],
+            compilation_options: PipelineCompilationOptions::default(),
+        },
+        fragment: Some(FragmentState {
+            module: fragment_shader,
+            entry_point: Some("fragment_main"),
+            compilation_options: PipelineCompilationOptions::default(),
+            targets: &[Some(texture_format.into())],
+        }),
+        primitive: PrimitiveState {
+            topology: PrimitiveTopology::TriangleStrip,
+            cull_mode: None,
+            ..Default::default()
+        },
+        multisample: MultisampleState::default(),
+        depth_stencil: None,
+        multiview: None,
+        cache: None,
+    })
+}
+
+pub fn handle_device_errors<F, R>(device: &Device, filter: ErrorFilter, f: F) -> Result<R, Error>
+where
+    F: FnOnce() -> R,
+{
+    device.push_error_scope(filter);
+    let result = f();
+    match block_on(device.pop_error_scope()) {
+        Some(error) => Err(error),
+        None => Ok(result),
+    }
+}
+
+pub fn limited_quadratric_delta(current: f32, delta: f32) -> f32 {
+    let factor = if current == 0.0 {
+        0.025
+    } else {
+        current.abs().clamp(0.0001, 0.1)
+    };
+    0.2 * delta * factor
+}
+```
+
+### src/vertex.wgsl
+```
+struct VertexOutput {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) position: vec2<f32>,
+}
+
+@vertex
+fn vertex_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
+    var out: VertexOutput;
+
+    // turn 4 vertices into a quad that covers the screen
+    let x = f32(vertex_index >> 1);
+    let y = f32(vertex_index & 1);
+    out.position = vec2(x, y) * 2 - 1;
+
+    out.clip_position = vec4(out.position, 0, 1);
+    return out;
+}
+```

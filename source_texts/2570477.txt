@@ -1,0 +1,160 @@
+per discussion in https://claude.ai/chat/0c67fd51-005a-4653-9088-6d38dc82428b
+re: why do the gamma by hand.
+TL;DR claude suggests don't do the gamma by hand, but do avoid tone clipping.
+Also claude had the really interesting suggestion of setting the tone mapping by scene;
+I'm wondering if we might take that even further and set it by env material.  Anyway
+when you do this, try with/without tone mapping (current, without, looks pretty good)
+and.. well just experiment and see what looks good.
+ 
+# from claude:
+
+# Tone map before gamma, and move sRGB encoding into hardware where possible
+
+## Background
+
+`antisphere-raycast.wgsl` currently ends with a hand-rolled gamma encode:
+
+```wgsl
+var outCol = pow(col, vec3<f32>(1.0 / 2.2));
+```
+
+Shading is done in linear space, but `rgba8unorm` stores whatever byte it is
+given and the display interprets it as sRGB, so the encode has to happen
+somewhere. It is done by hand because **WebGPU storage texture formats
+exclude the `-srgb` variants**, so a compute shader writing through
+`textureStore` cannot get the hardware to do it.
+
+Two separate problems follow from this, worth doing in this order.
+
+**The two parts are orthogonal, not alternatives.** Tone mapping compresses
+unbounded radiance into [0,1]; sRGB encoding maps [0,1] into 8-bit display
+codes. Part 2 replaces only the second. The render target is still 8 bits and
+a `-srgb` attachment clamps to [0,1] exactly as `rgba8unorm` did, so Part 2
+moves where clipping happens without preventing it. Part 1 is still required
+after Part 2 lands.
+
+---
+
+## Part 1: tone map before the gamma encode (small, high value)
+
+Light `color` values are radiant power with inverse-square falloff, so they
+routinely exceed 1. `pow()` does not clamp, but the store to `rgba8unorm`
+does. Highlights therefore clip hard, and because the channels clip
+independently, bright areas go flat white and hue-shift on the way there.
+
+Fix is one line before the existing encode:
+
+```wgsl
+col = col / (1.0 + col);          // Reinhard
+var outCol = pow(col, vec3<f32>(1.0 / 2.2));
+```
+
+No format change, no pipeline change, no measurable cost. This is the change
+most likely to visibly improve renders, as opposed to making them more
+technically correct.
+
+Worth trying a couple of operators before settling — Reinhard is the cheapest
+but desaturates highlights; an ACES-style fit keeps more saturation for a few
+more instructions. Exposure probably wants to become a scene or uniform field
+at the same time, since tone mapping makes it meaningful.
+
+### Acceptance
+
+- Bright regions roll off instead of clipping flat.
+- No channel-dependent hue shift in highlights.
+- Ablation ladder shows no measurable change (expected: shading is a few
+  percent of frame time, this is a few instructions inside it).
+
+---
+
+## Part 2: hardware sRGB encode on the blit path (larger, optional)
+
+The `-srgb` restriction applies to *storage* textures, not render targets, so
+the blit pass can do the encode in hardware and correctly — true sRGB is
+piecewise (linear below 0.0031308, then `1.055·x^(1/2.4) − 0.055`), where the
+current `1/2.2` approximation lifts deep shadows.
+
+Sketch:
+
+1. Make the intermediate texture `rgba16float` (a valid storage format) and
+   drop the `pow()` from the compute shader. **Keep the tone map from Part 1**
+   — only the gamma encode moves.
+2. Configure the canvas with `viewFormats: [<format> + '-srgb']`.
+3. Per frame, create the attachment view as the sRGB format and let the
+   render pass encode on write.
+
+### The debug views are why this is not a one-liner
+
+The `switch (cam.debug)` block deliberately overwrites `outCol` *after* the
+gamma encode, because ramp colors, normals and material hashes are already
+display values rather than radiometric ones. Encoding them would wash them
+out.
+
+So the blit needs two pipelines, selected per frame:
+
+```js
+const view = ctx.getCurrentTexture().createView(
+  debugView === 0 ? { format: srgbFormat } : {});
+rpass.setPipeline(debugView === 0 ? blitSrgb : blitLinear);
+```
+
+Same shader module, two `createRenderPipeline` calls differing only in target
+format. The choice is a JS-side ternary on a view that is already created
+every frame, so there is no per-pixel cost.
+
+### Gotchas
+
+- **`layout: 'auto'` has to go for the blit.** Two pipelines created with
+  `auto` get two distinct bind group layout objects even when structurally
+  identical, and a bind group from one is invalid on the other. Declare a
+  `GPUBindGroupLayout` and `GPUPipelineLayout` explicitly and share them, so
+  one bind group serves both pipelines and `resize()` still rebuilds only one.
+- **Derive the sRGB name from the actual canvas format.** The canvas falls
+  back to `rgba8unorm` when the `bgra8unorm-storage` feature is missing, so
+  hardcoding `bgra8unorm-srgb` breaks on those adapters.
+- **Direct-to-canvas mode cannot do this.** With `STORAGE_BINDING` there is no
+  sRGB view available, so that path keeps the manual `pow()` and would need a
+  uniform flag telling the compute shader whether to encode. Given the blit
+  measures at roughly 1% of frame time, consider whether the direct path is
+  still worth keeping once this lands.
+- **Untested assumption:** that a canvas configured with `STORAGE_BINDING`
+  will also accept an sRGB entry in `viewFormats`. It should be legal — the
+  storage view uses the plain format, the attachment view the sRGB one — but
+  verify with `pushErrorScope('validation')` before building on it, since a
+  failure here would be silent in the usual WebGPU way.
+- `buildPipelines()` creates both variants, so hot reload needs to rebuild
+  both.
+- **Consider relocating the tone map into the blit fragment shader** at this
+  point. It has to happen before the 8-bit write either way, but doing it in
+  the blit leaves the intermediate genuinely HDR, which is what bloom,
+  exposure adaptation or a grading pass would need to read. Keeping it in the
+  compute shader is simpler and equally correct if none of those are wanted.
+
+### Why not just use a gamma LUT instead
+
+Considered and rejected. Gamma must be applied *before* quantization: an
+8-bit linear buffer spends its codes uniformly while perception does not, so
+quantizing linear and then ramping banding the shadows — precisely what
+encoding exists to prevent. A LUT also trades ALU for a texture fetch, which
+is the wrong direction on hardware where memory is the scarce resource and
+arithmetic is not.
+
+### Acceptance
+
+- Shaded output matches the true sRGB curve rather than the 2.2 approximation
+  (visible mainly in deep shadows, which should sit slightly darker).
+- Highlight roll-off from Part 1 is unchanged; this part must not reintroduce
+  clipping.
+- Debug views (`D`) render identically to before, un-encoded.
+- Resize still rebuilds bind groups correctly with the shared layout.
+- Hot reload (`R`) rebuilds both blit pipelines.
+
+---
+
+## Follow-on this enables
+
+`rgba16float` holds values above 1, which is the prerequisite for anything
+that needs to read back an HDR image: bloom, exposure adaptation, temporal
+accumulation, or a grading LUT applied to HDR values before encoding. Part 2
+is worth more once one of those is actually wanted — on its own it buys an
+accuracy improvement most viewers will not notice.when 

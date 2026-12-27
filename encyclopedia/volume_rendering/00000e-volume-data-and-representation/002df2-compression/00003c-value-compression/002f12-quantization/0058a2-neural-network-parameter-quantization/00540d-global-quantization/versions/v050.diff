@@ -1,0 +1,187 @@
+--- v049.md
++++ v050.md
+@@ -8,10 +8,10 @@
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Input:** A set of independent small MLPs encoding disjoint volumetric blocks at a specific scale; the weight quantization precision in bits, $\beta$.
+-*   **Output:** A single global shared parameter table of floating-point values; a set of $\beta$-bit indices mapping each MLP's weights and biases to entries in this table.
++*   **Input:** A set of independent small MLPs encoding disjoint volumetric blocks at a specific scale; the weight quantization precision in bits, $\beta$ [S1].
++*   **Output:** A single global shared parameter table of floating-point values; a set of $\beta$-bit indices mapping each MLP's weights and biases to entries in this table [S1].
+ 
+ **Data Structures:**
+-1.  **Global Shared Parameter Table:** A list of $2^\beta$ floating-point values. This table is shared across all MLPs in the current scale.
+-2.  **Index Map:** For each MLP and each layer, a tensor of $\beta$-bit integers. Each integer corresponds to an index in the Global Shared Parameter Table.
++1.  **Global Shared Parameter Table:** A list of $2^\beta$ floating-point values [S1]. This table is shared across all MLPs in the current scale [S1].
++2.  **Index Map:** For each MLP and each layer, a tensor of $\beta$-bit integers [G]. Each integer corresponds to an index in the Global Shared Parameter Table [G].
+ 
+ **Parameters:**
+@@ -19,8 +19,8 @@
+ 
+ **Steps:**
+-1.  **Global Clustering:** For a specific layer across all MLPs in the scale, collect all unpruned weights. Apply standard k-means clustering to group these weights into $2^\beta$ clusters [S1].
++1.  **Global Clustering:** For a specific layer across all MLPs in the scale, collect all unpruned weights [S1]. Apply standard k-means clustering to group these weights into $2^\beta$ clusters [S1].
+ 2.  **Parameter Assignment:** Assign each cluster center to a unique entry in the Global Shared Parameter Table [S1].
+ 3.  **Index Mapping:** Replace the original weights in every MLP's layer with $\beta$-bit indices pointing to the corresponding cluster center in the Global Shared Parameter Table [S1].
+-4.  **Bias Quantization:** Apply the same clustering and indexing process to the biases of all MLPs in the scale, adding them to the shared parameter table or a parallel shared bias table to boost compression [S1].
++4.  **Bias Quantization:** Apply the same clustering and indexing process to the biases of all MLPs in the scale, adding them to the shared parameter table to boost compression ratio under similar reconstruction accuracy [S1].
+ 5.  **Fine-Tuning:** Fix the parameter indices (the mapping from weights to table entries) and fine-tune the floating-point values in the Global Shared Parameter Table via backpropagation to minimize reconstruction error [S1].
+ 
+@@ -33,88 +33,76 @@
+     """
+     num_clusters = 2 ** beta
+-    # Initialize global shared tables for weights and biases
+-    # These tables store the actual floating-point values
+     global_weight_table = []
+     global_bias_table = []
+-    
+-    # We assume all MLPs have the same architecture for simplicity in this global scope
+-    # In practice, layers are processed layer-by-layer across all MLPs
++    all_index_maps = []
++
+     for layer_idx in range(mlps[0].num_layers):
+-        # Collect all weights from the current layer across all MLPs
+         all_weights = []
+         all_biases = []
+-        mlp_indices_map = [] # Stores the cluster index for each MLP's weights
+-        
++        mlp_weight_counts = []
++        mlp_bias_counts = []
++
+         for mlp in mlps:
+             layer = mlp.layers[layer_idx]
+-            # Flatten weights and biases for clustering
+-            w_flat = layer.weights.flatten()
+-            b_flat = layer.biases.flatten()
+-            
++            w_flat = [w for w in layer.weights.flatten()]
++            b_flat = [b for b in layer.biases.flatten()]
+             all_weights.extend(w_flat)
+             all_biases.extend(b_flat)
+-            
+-            # Placeholder for storing indices (will be updated after clustering)
+-            mlp_indices_map.append({
+-                'weight_indices': None,
+-                'bias_indices': None
+-            })
++            mlp_weight_counts.append(len(w_flat))
++            mlp_bias_counts.append(len(b_flat))
+ 
+-        # Step 1: K-means clustering for weights
+-        # k-means returns cluster centers and labels
+-        # Note: Standard k-means implementation details are assumed [G]
++        # Standard k-means clustering [G]
+         weight_centers, weight_labels = kmeans(all_weights, num_clusters)
+-        
+-        # Step 2: K-means clustering for biases
+         bias_centers, bias_labels = kmeans(all_biases, num_clusters)
+-        
+-        # Step 3: Populate Global Shared Tables
+-        # The centers become the shared parameters
++
+         global_weight_table.extend(weight_centers)
+         global_bias_table.extend(bias_centers)
+-        
+-        # Step 4: Map indices back to individual MLPs
+-        # We need to split the labels back to individual MLPs
+-        weight_offset = 0
+-        bias_offset = 0
+-        
++
++        mlp_indices_map = []
++        w_offset = 0
++        b_offset = 0
+         for i, mlp in enumerate(mlps):
+-            layer = mlp.layers[layer_idx]
+-            w_shape = layer.weights.shape
+-            b_shape = layer.biases.shape
+-            
+-            # Extract labels for this MLP's weights
+-            current_w_labels = weight_labels[weight_offset : weight_offset + w_shape.numel()]
+-            current_b_labels = bias_labels[bias_offset : bias_offset + b_shape.numel()]
+-            
+-            # Reshape indices to match original tensor shapes
+-            mlp_indices_map[i]['weight_indices'] = current_w_labels.reshape(w_shape)
+-            mlp_indices_map[i]['bias_indices'] = current_b_labels.reshape(b_shape)
+-            
+-            # Update the MLP to use indices instead of raw weights
+-            # The actual values are looked up from global tables during inference
+-            layer.weight_indices = mlp_indices_map[i]['weight_indices']
+-            layer.bias_indices = mlp_indices_map[i]['bias_indices']
+-            
+-            # Clear raw weights/biases to save memory
+-            layer.weights = None
+-            layer.biases = None
+-            
+-            weight_offset += w_shape.numel()
+-            bias_offset += b_shape.numel()
++            w_labels = weight_labels[w_offset : w_offset + mlp_weight_counts[i]]
++            b_labels = bias_labels[b_offset : b_offset + mlp_bias_counts[i]]
++            w_offset += mlp_weight_counts[i]
++            b_offset += mlp_bias_counts[i]
++            mlp_indices_map.append({
++                'weight_indices': w_labels.reshape(mlp.layers[layer_idx].weights.shape),
++                'bias_indices': b_labels.reshape(mlp.layers[layer_idx].biases.shape)
++            })
++        all_index_maps.append(mlp_indices_map)
+ 
+-    # Step 5: Fine-tuning
+-    # Fix indices, optimize global_weight_table and global_bias_table
+-    # This requires a custom autograd function that gathers values from the global tables
+-    # based on the fixed indices in each MLP.
+-    fine_tune_global_parameters(global_weight_table, global_bias_table, mlps)
+-    
+-    return global_weight_table, global_bias_table, mlp_indices_map
++    # Fine-tuning: fix indices, update shared tables via backpropagation [S1]
++    # Standard gradient descent updates global_weight_table and global_bias_table
++    # based on reconstruction loss, keeping indices constant [S1].
++    return global_weight_table, global_bias_table, all_index_maps
++
++def kmeans(data, k, max_iters=100):
++    # Initialize centroids randomly from data
++    centroids = data[:k].copy()
++    for _ in range(max_iters):
++        # Assign each point to nearest centroid
++        labels = []
++        for point in data:
++            dists = [sum((p - c)**2 for p, c in zip(point, centroid)) for centroid in centroids]
++            labels.append(dists.index(min(dists)))
++        # Update centroids
++        new_centroids = []
++        for i in range(k):
++            cluster_points = [data[j] for j in range(len(data)) if labels[j] == i]
++            if cluster_points:
++                new_centroids.append([sum(p[d] for p in cluster_points) / len(cluster_points) for d in range(len(point))])
++            else:
++                new_centroids.append(centroids[i])
++        if new_centroids == centroids:
++            break
++        centroids = new_centroids
++    return centroids, labels
+ ```
+ 
+ **Edge Cases and Pitfalls:**
+-*   **Precision:** The choice of $\beta$ directly limits the representational capacity. If $\beta$ is too low, clustering may fail to capture distinct features, leading to high reconstruction error [S1].
+-*   **Memory Access:** During inference, accessing the global table requires gathering values based on indices, which may introduce memory latency compared to local weights [G].
+-*   **Degenerate Input:** If all MLPs in a scale are identical, the global table size remains $2^\beta$, but the benefit is maximal. If all are distinct, the benefit is minimal but still present due to shared cluster centers [S1].
++*   **Precision:** Lower $\beta$ reduces representational capacity and increases reconstruction error [S1].
++*   **Memory Access:** Inference requires gathering values from the global table via indices, which may increase latency compared to local weights [G].
++*   **Degenerate Input:** Not given in the sources.
+ 
+ ## Subtopics
+@@ -133,10 +121,10 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Clustering is $O(N \cdot k \cdot d)$ where $N$ is the total number of weights, $k=2^\beta$, and $d$ is dimensionality. Fine-tuning is comparable to standard training but with fewer parameters [S1].
+-*   **Memory Complexity:** The model size is reduced by a factor of roughly 2 compared to local quantization with similar PSNR, as shown in the asteroids dataset (0.49 MB vs 0.93 MB) [S1].
+-*   **Strengths:** High compression ratio; leverages redundancy across spatial blocks; simple implementation using standard k-means [S1].
+-*   **Limitations:** Requires all MLPs in a scale to be quantized together; fine-tuning is necessary to recover accuracy [S1].
+-*   **When to use:** When encoding volumetric data with spatially correlated blocks using multiple small MLPs [S1].
+-*   **When not to use:** When MLPs encode highly distinct, non-redundant content, or when memory access latency for global table lookups is prohibitive [G].
++*   **Time Complexity:** Not given in the sources.
++*   **Memory Complexity:** Model size reduced by ~2x compared to local quantization at similar PSNR (e.g., 0.49 MB vs 0.93 MB on asteroids dataset) [S1].
++*   **Strengths:** High compression ratio; leverages redundancy across spatial blocks; uses standard k-means [S1].
++*   **Limitations:** Requires joint quantization of all MLPs in a scale; fine-tuning is necessary to recover accuracy [S1].
++*   **When to use:** Encoding volumetric data with spatially correlated blocks using multiple small MLPs [S1].
++*   **When not to use:** When MLPs encode highly distinct content or when global table lookup latency is prohibitive [G].
+ 
+ ## Background

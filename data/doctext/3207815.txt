@@ -1,0 +1,1988 @@
+# Web 3DGS Viewer
+
+Real-time [3D Gaussian Splatting](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/) in the browser, built on WebGPU. PLY scenes are streamed on the fly — no install, no native runtime.
+
+**[Try it live →](https://saxenabhishek.me/splats/)**
+
+## Performance
+
+| Optimization | Result |
+|---|---|
+| WebGPU worker depth sort | 2x faster than CPU radix at scale |
+| OBB frustum culling + tile pruning | 1.2x rendering speedup in large scenes |
+| Sustained framerate | 30 FPS past 2M splats |
+
+## Stack
+
+WebGPU, WGSL compute shaders, JavaScript
+
+### convert.py
+```
+# You can use this to convert a .ply file to a .splat file programmatically in python
+# Alternatively you can drag and drop a .ply file into the viewer at https://antimatter15.com/splat
+
+from plyfile import PlyData
+import numpy as np
+import argparse
+from io import BytesIO
+
+
+def process_ply_to_splat(ply_file_path):
+    plydata = PlyData.read(ply_file_path)
+    vert = plydata["vertex"]
+    sorted_indices = np.argsort(
+        -np.exp(vert["scale_0"] + vert["scale_1"] + vert["scale_2"])
+        / (1 + np.exp(-vert["opacity"]))
+    )
+    buffer = BytesIO()
+    for idx in sorted_indices:
+        v = plydata["vertex"][idx]
+        position = np.array([v["x"], v["y"], v["z"]], dtype=np.float32)
+        scales = np.exp(
+            np.array(
+                [v["scale_0"], v["scale_1"], v["scale_2"]],
+                dtype=np.float32,
+            )
+        )
+        rot = np.array(
+            [v["rot_0"], v["rot_1"], v["rot_2"], v["rot_3"]],
+            dtype=np.float32,
+        )
+        SH_C0 = 0.28209479177387814
+        color = np.array(
+            [
+                0.5 + SH_C0 * v["f_dc_0"],
+                0.5 + SH_C0 * v["f_dc_1"],
+                0.5 + SH_C0 * v["f_dc_2"],
+                1 / (1 + np.exp(-v["opacity"])),
+            ]
+        )
+        buffer.write(position.tobytes())
+        buffer.write(scales.tobytes())
+        buffer.write((color * 255).clip(0, 255).astype(np.uint8).tobytes())
+        buffer.write(
+            ((rot / np.linalg.norm(rot)) * 128 + 128)
+            .clip(0, 255)
+            .astype(np.uint8)
+            .tobytes()
+        )
+
+    return buffer.getvalue()
+
+
+def save_splat_file(splat_data, output_path):
+    with open(output_path, "wb") as f:
+        f.write(splat_data)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Convert PLY files to SPLAT format.")
+    parser.add_argument(
+        "input_files", nargs="+", help="The input PLY files to process."
+    )
+    parser.add_argument(
+        "--output", "-o", default="output.splat", help="The output SPLAT file."
+    )
+    args = parser.parse_args()
+    for input_file in args.input_files:
+        print(f"Processing {input_file}...")
+        splat_data = process_ply_to_splat(input_file)
+        output_file = (
+            args.output if len(args.input_files) == 1 else input_file + ".splat"
+        )
+        save_splat_file(splat_data, output_file)
+        print(f"Saved {output_file}")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+### main.js
+```
+import { cameras, defaultViewMatrix } from "./src/cameras.js";
+import { config } from "./src/config.js";
+import { CameraControls } from "./src/camera-controls.js";
+import {
+  getProjectionMatrix,
+  multiply4,
+  invert4,
+  rotate4,
+  translate4,
+} from "./src/math.js";
+
+let camera = cameras[1];
+
+const vertexShaderSource = `
+#version 300 es
+precision highp float;
+precision highp int;
+
+uniform highp usampler2D u_texture;
+uniform mat4 projection, view;
+uniform vec2 focal;
+uniform vec2 viewport;
+
+in vec2 position;
+in int index;
+
+out vec4 vColor;
+out vec2 vPosition;
+
+void main () {
+    uvec4 cen = texelFetch(u_texture, ivec2((uint(index) & 0x3ffu) << 1, uint(index) >> 10), 0);
+    vec4 cam = view * vec4(uintBitsToFloat(cen.xyz), 1);
+    vec4 pos2d = projection * cam;
+
+    float clip = 1.2 * pos2d.w;
+    if (pos2d.z < -clip || pos2d.x < -clip || pos2d.x > clip || pos2d.y < -clip || pos2d.y > clip) {
+        gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
+        return;
+    }
+
+    uvec4 cov = texelFetch(u_texture, ivec2(((uint(index) & 0x3ffu) << 1) | 1u, uint(index) >> 10), 0);
+    vec2 u1 = unpackHalf2x16(cov.x), u2 = unpackHalf2x16(cov.y), u3 = unpackHalf2x16(cov.z);
+    mat3 Vrk = mat3(u1.x, u1.y, u2.x, u1.y, u2.y, u3.x, u2.x, u3.x, u3.y);
+
+    mat3 J = mat3(
+        focal.x / cam.z, 0., -(focal.x * cam.x) / (cam.z * cam.z),
+        0., -focal.y / cam.z, (focal.y * cam.y) / (cam.z * cam.z),
+        0., 0., 0.
+    );
+
+    mat3 T = transpose(mat3(view)) * J;
+    mat3 cov2d = transpose(T) * Vrk * T;
+
+    float mid = (cov2d[0][0] + cov2d[1][1]) / 2.0;
+    float radius = length(vec2((cov2d[0][0] - cov2d[1][1]) / 2.0, cov2d[0][1]));
+    float lambda1 = mid + radius, lambda2 = mid - radius;
+
+    if(lambda2 < 0.0) return;
+    vec2 diagonalVector = normalize(vec2(cov2d[0][1], lambda1 - cov2d[0][0]));
+    vec2 majorAxis = min(sqrt(2.0 * lambda1), 1024.0) * diagonalVector;
+    vec2 minorAxis = min(sqrt(2.0 * lambda2), 1024.0) * vec2(diagonalVector.y, -diagonalVector.x);
+
+    vColor = clamp(pos2d.z/pos2d.w+1.0, 0.0, 1.0) * vec4((cov.w) & 0xffu, (cov.w >> 8) & 0xffu, (cov.w >> 16) & 0xffu, (cov.w >> 24) & 0xffu) / 255.0;
+    vPosition = position;
+
+    vec2 vCenter = vec2(pos2d) / pos2d.w;
+    gl_Position = vec4(
+        vCenter
+        + position.x * majorAxis / viewport
+        + position.y * minorAxis / viewport, 0.0, 1.0);
+
+}
+`.trim();
+
+const fragmentShaderSource = `
+#version 300 es
+precision highp float;
+
+in vec4 vColor;
+in vec2 vPosition;
+
+out vec4 fragColor;
+
+void main () {
+    float A = -dot(vPosition, vPosition);
+    if (A < -4.0) discard;
+    float B = exp(A) * vColor.a;
+    fragColor = vec4(B * vColor.rgb, B);
+}
+
+`.trim();
+
+async function main() {
+  let carousel = true;
+  const params = new URLSearchParams(location.search);
+  const url = new URL(
+    // "nike.splat",
+    // location.href,
+    params.get("url") || "stump.splat",
+    "https://huggingface.co/cakewalk/splat-data/resolve/main/",
+  );
+  const req = await fetch(url, {
+    mode: "cors", // no-cors, *cors, same-origin
+    credentials: "omit", // include, *same-origin, omit
+  });
+  console.log(req);
+  if (req.status != 200)
+    throw new Error(req.status + " Unable to load " + req.url);
+
+  const rowLength = 3 * 4 + 3 * 4 + 4 + 4;
+  const reader = req.body.getReader();
+  let splatData = new Uint8Array(req.headers.get("content-length"));
+
+  const downsample =
+    splatData.length / rowLength > 500000 ? 1 : 1 / devicePixelRatio;
+  console.log(splatData.length / rowLength, downsample);
+
+  const worker = new Worker("./worker.js", { type: "module" });
+
+  // Pipeline label & button wiring
+  function pipelineLabel() {
+    const sort =
+      config.sortMethod === "gpu-bitonic" ? "GPU Bitonic" : "CPU Radix";
+    const cull =
+      config.cullMode === "none" ? "no cull" : config.cullMode.toUpperCase();
+    return `${sort} · ${cull}`;
+  }
+
+  document.querySelectorAll("[data-sort]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      config.sortMethod = btn.dataset.sort;
+      worker.postMessage({ configUpdate: { sortMethod: config.sortMethod } });
+      document
+        .querySelectorAll("[data-sort]")
+        .forEach((b) => b.classList.toggle("mp-btn-active", b === btn));
+      document.getElementById("m-pipeline-badge").textContent = pipelineLabel();
+    });
+  });
+
+  document.querySelectorAll("[data-cull]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      config.cullMode = btn.dataset.cull;
+      worker.postMessage({ configUpdate: { cullMode: config.cullMode } });
+      document
+        .querySelectorAll("[data-cull]")
+        .forEach((b) => b.classList.toggle("mp-btn-active", b === btn));
+      document.getElementById("m-pipeline-badge").textContent = pipelineLabel();
+    });
+  });
+
+  const canvas = document.getElementById("canvas");
+  const camid = document.getElementById("camid");
+
+  // Camera controls
+  const controls = new CameraControls(canvas, defaultViewMatrix, cameras);
+
+  try {
+    controls.setViewMatrix(
+      JSON.parse(decodeURIComponent(location.hash.slice(1))),
+    );
+    carousel = false;
+  } catch {}
+
+  controls.onInputDetected = () => {
+    carousel = false;
+  };
+  controls.onResumeCarousel = () => {
+    carousel = true;
+    camid.innerText = "";
+  };
+  controls.onHashSave = (m) => {
+    location.hash =
+      "#" + JSON.stringify(m.map((k) => Math.round(k * 100) / 100));
+    camid.innerText = "";
+  };
+  controls.onCameraChange = (idx) => {
+    camera = cameras[idx];
+    camid.innerText = "cam  " + idx;
+    resize();
+  };
+
+  controls.attach();
+
+  window.addEventListener("hashchange", () => {
+    try {
+      controls.setViewMatrix(
+        JSON.parse(decodeURIComponent(location.hash.slice(1))),
+      );
+      carousel = false;
+    } catch {}
+  });
+
+  // metrics timing state
+  let sortSentAt = 0; // performance.now() when view was posted to worker
+  let lastSortMs = 0; // round-trip time for last sort (sort + transfer)
+  let lastRenderMs = 0;
+  let lastUploadMs = 0; // CPU GPU texture upload time
+  let totalSplats = Math.floor(splatData.length / rowLength);
+  let sceneLoaded = false; // true once first non-empty depthIndex arrives
+
+  let projectionMatrix;
+
+  const gl = canvas.getContext("webgl2", {
+    antialias: false,
+  });
+
+  const vertexShader = gl.createShader(gl.VERTEX_SHADER);
+  gl.shaderSource(vertexShader, vertexShaderSource);
+  gl.compileShader(vertexShader);
+  if (!gl.getShaderParameter(vertexShader, gl.COMPILE_STATUS))
+    console.error(gl.getShaderInfoLog(vertexShader));
+
+  const fragmentShader = gl.createShader(gl.FRAGMENT_SHADER);
+  gl.shaderSource(fragmentShader, fragmentShaderSource);
+  gl.compileShader(fragmentShader);
+  if (!gl.getShaderParameter(fragmentShader, gl.COMPILE_STATUS))
+    console.error(gl.getShaderInfoLog(fragmentShader));
+
+  const program = gl.createProgram();
+  gl.attachShader(program, vertexShader);
+  gl.attachShader(program, fragmentShader);
+  gl.linkProgram(program);
+  gl.useProgram(program);
+
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS))
+    console.error(gl.getProgramInfoLog(program));
+
+  gl.disable(gl.DEPTH_TEST); // Disable depth testing
+
+  // Enable blending
+  gl.enable(gl.BLEND);
+  gl.blendFuncSeparate(
+    gl.ONE_MINUS_DST_ALPHA,
+    gl.ONE,
+    gl.ONE_MINUS_DST_ALPHA,
+    gl.ONE,
+  );
+  gl.blendEquationSeparate(gl.FUNC_ADD, gl.FUNC_ADD);
+
+  const u_projection = gl.getUniformLocation(program, "projection");
+  const u_viewport = gl.getUniformLocation(program, "viewport");
+  const u_focal = gl.getUniformLocation(program, "focal");
+  const u_view = gl.getUniformLocation(program, "view");
+
+  // positions
+  const triangleVertices = new Float32Array([-2, -2, 2, -2, 2, 2, -2, 2]);
+  const vertexBuffer = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, vertexBuffer);
+  gl.bufferData(gl.ARRAY_BUFFER, triangleVertices, gl.STATIC_DRAW);
+  const a_position = gl.getAttribLocation(program, "position");
+  gl.enableVertexAttribArray(a_position);
+  gl.bindBuffer(gl.ARRAY_BUFFER, vertexBuffer);
+  gl.vertexAttribPointer(a_position, 2, gl.FLOAT, false, 0, 0);
+
+  var texture = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, texture);
+
+  var u_textureLocation = gl.getUniformLocation(program, "u_texture");
+  gl.uniform1i(u_textureLocation, 0);
+
+  const indexBuffer = gl.createBuffer();
+  const a_index = gl.getAttribLocation(program, "index");
+  gl.enableVertexAttribArray(a_index);
+  gl.bindBuffer(gl.ARRAY_BUFFER, indexBuffer);
+  gl.vertexAttribIPointer(a_index, 1, gl.INT, false, 0, 0);
+  gl.vertexAttribDivisor(a_index, 1);
+
+  const resize = () => {
+    gl.uniform2fv(u_focal, new Float32Array([camera.fx, camera.fy]));
+
+    projectionMatrix = getProjectionMatrix(
+      camera.fx,
+      camera.fy,
+      innerWidth,
+      innerHeight,
+    );
+
+    gl.uniform2fv(u_viewport, new Float32Array([innerWidth, innerHeight]));
+
+    gl.canvas.width = Math.round(innerWidth / downsample);
+    gl.canvas.height = Math.round(innerHeight / downsample);
+    gl.viewport(0, 0, gl.canvas.width, gl.canvas.height);
+
+    gl.uniformMatrix4fv(u_projection, false, projectionMatrix);
+  };
+
+  window.addEventListener("resize", resize);
+  resize();
+
+  worker.onmessage = (e) => {
+    if (e.data.buffer) {
+      splatData = new Uint8Array(e.data.buffer);
+      totalSplats = Math.floor(splatData.length / rowLength);
+      if (window.metrics) window.metrics.reset();
+      if (e.data.save) {
+        const blob = new Blob([splatData.buffer], {
+          type: "application/octet-stream",
+        });
+        const link = document.createElement("a");
+        link.download = "model.splat";
+        link.href = URL.createObjectURL(blob);
+        document.body.appendChild(link);
+        link.click();
+      }
+    } else if (e.data.texdata) {
+      const { texdata, texwidth, texheight } = e.data;
+      const uploadStart = performance.now();
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+
+      gl.texImage2D(
+        gl.TEXTURE_2D,
+        0,
+        gl.RGBA32UI,
+        texwidth,
+        texheight,
+        0,
+        gl.RGBA_INTEGER,
+        gl.UNSIGNED_INT,
+        texdata,
+      );
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.finish(); // flush so timing captures actual upload, not just enqueue
+      lastUploadMs = performance.now() - uploadStart;
+    } else if (e.data.depthIndex) {
+      const { depthIndex, viewProj } = e.data;
+      gl.bindBuffer(gl.ARRAY_BUFFER, indexBuffer);
+      gl.bufferData(gl.ARRAY_BUFFER, depthIndex, gl.DYNAMIC_DRAW);
+      vertexCount = e.data.vertexCount;
+      // measure sort + transfer round-trip
+      if (sortSentAt > 0) {
+        lastSortMs = performance.now() - sortSentAt;
+        sortSentAt = 0;
+      }
+    }
+  };
+
+  let vertexCount = 0;
+  let lastFrame = 0;
+  let start = 0;
+
+  const frame = (now) => {
+    // Carousel overrides the view matrix each frame; user input disables it.
+    if (carousel) {
+      let inv = invert4(defaultViewMatrix);
+      const t = Math.sin((Date.now() - start) / 5000);
+      inv = translate4(inv, 2.5 * t, 0, 6 * (1 - Math.cos(t)));
+      inv = rotate4(inv, -0.6 * t, 0, 1, 0);
+      controls.setViewMatrix(invert4(inv));
+    }
+
+    // tick() applies held-key motion and jump tilt, returns effective view matrix.
+    const actualViewMatrix = controls.tick(now);
+
+    const viewProj = multiply4(projectionMatrix, actualViewMatrix);
+    sortSentAt = performance.now();
+    worker.postMessage({ view: viewProj });
+
+    if (vertexCount > 0) {
+      sceneLoaded = true;
+      document.getElementById("spinner").style.display = "none";
+      gl.uniformMatrix4fv(u_view, false, actualViewMatrix);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      const renderStart = performance.now();
+      gl.drawArraysInstanced(gl.TRIANGLE_FAN, 0, 4, vertexCount);
+      gl.flush(); // ensure draw is submitted before timing
+      lastRenderMs = performance.now() - renderStart;
+    } else {
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      if (!sceneLoaded) {
+        document.getElementById("spinner").style.display = "";
+        start = Date.now() + 2000;
+      }
+    }
+    const progress = (100 * vertexCount) / (splatData.length / rowLength);
+    if (progress < 100) {
+      document.getElementById("progress").style.width = progress + "%";
+    } else {
+      document.getElementById("progress").style.display = "none";
+    }
+
+    // update metrics overlay
+    if (window.metrics) {
+      window.metrics.update({
+        frameMs: now - lastFrame,
+        sortMs: lastSortMs,
+        renderMs: lastRenderMs,
+        uploadMs: lastUploadMs,
+        total: totalSplats,
+        drawn: vertexCount,
+        pipeline: pipelineLabel(),
+      });
+    }
+    lastFrame = now;
+    requestAnimationFrame(frame);
+  };
+
+  frame();
+
+  const isPly = (splatData) =>
+    splatData[0] == 112 &&
+    splatData[1] == 108 &&
+    splatData[2] == 121 &&
+    splatData[3] == 10;
+
+  const selectFile = (file) => {
+    const fr = new FileReader();
+    if (/\.json$/i.test(file.name)) {
+      fr.onload = () => {
+        cameras = JSON.parse(fr.result);
+        controls.setViewMatrix(controls.viewMatrix); // re-sync orbit target
+        projectionMatrix = getProjectionMatrix(
+          camera.fx / downsample,
+          camera.fy / downsample,
+          canvas.width,
+          canvas.height,
+        );
+        gl.uniformMatrix4fv(u_projection, false, projectionMatrix);
+
+        console.log("Loaded Cameras");
+      };
+      fr.readAsText(file);
+    } else {
+      stopLoading = true;
+      fr.onload = () => {
+        splatData = new Uint8Array(fr.result);
+        console.log("Loaded", Math.floor(splatData.length / rowLength));
+
+        if (isPly(splatData)) {
+          // ply file magic header means it should be handled differently
+          worker.postMessage({ ply: splatData.buffer, save: true });
+        } else {
+          worker.postMessage({
+            buffer: splatData.buffer,
+            vertexCount: Math.floor(splatData.length / rowLength),
+          });
+        }
+      };
+      fr.readAsArrayBuffer(file);
+    }
+  };
+
+  const preventDefault = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+  };
+  document.addEventListener("dragenter", preventDefault);
+  document.addEventListener("dragover", preventDefault);
+  document.addEventListener("dragleave", preventDefault);
+  document.addEventListener("drop", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    selectFile(e.dataTransfer.files[0]);
+  });
+
+  let bytesRead = 0;
+  let lastVertexCount = -1;
+  let stopLoading = false;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done || stopLoading) break;
+
+    splatData.set(value, bytesRead);
+    bytesRead += value.length;
+
+    if (vertexCount > lastVertexCount) {
+      if (!isPly(splatData)) {
+        worker.postMessage({
+          buffer: splatData.buffer,
+          vertexCount: Math.floor(bytesRead / rowLength),
+        });
+      }
+      lastVertexCount = vertexCount;
+    }
+  }
+  if (!stopLoading) {
+    if (isPly(splatData)) {
+      // ply file magic header means it should be handled differently
+      worker.postMessage({ ply: splatData.buffer, save: false });
+    } else {
+      worker.postMessage({
+        buffer: splatData.buffer,
+        vertexCount: Math.floor(bytesRead / rowLength),
+      });
+    }
+  }
+}
+
+main().catch((err) => {
+  document.getElementById("spinner").style.display = "none";
+  document.getElementById("message").innerText = err.toString();
+});
+```
+
+### worker.js
+```
+// Gaussian splat sort + cull worker (ES module).
+// Receives viewProj matrices, culls and depth-sorts splats, posts back a compact depthIndex.
+
+import { config } from "./src/config.js";
+import { cpuRadixSort, depthToKey } from "./src/sort.js";
+import {
+  extractFrustumPlanes,
+  sphereInFrustum,
+  obbInFrustum,
+  quatToAxes,
+} from "./src/cull.js";
+
+let buffer;
+let vertexCount = 0;
+let viewProj;
+const rowLength = 3 * 4 + 3 * 4 + 4 + 4;
+let lastProj = [];
+let lastVertexCount = 0;
+let lastSortMethod = config.sortMethod;
+let lastCullMode = config.cullMode;
+
+//Texture helpers
+
+var _floatView = new Float32Array(1);
+var _int32View = new Int32Array(_floatView.buffer);
+
+function floatToHalf(float) {
+  _floatView[0] = float;
+  var f = _int32View[0];
+  var sign = (f >> 31) & 0x0001;
+  var exp = (f >> 23) & 0x00ff;
+  var frac = f & 0x007fffff;
+  var newExp;
+  if (exp == 0) {
+    newExp = 0;
+  } else if (exp < 113) {
+    newExp = 0;
+    frac |= 0x00800000;
+    frac = frac >> (113 - exp);
+    if (frac & 0x01000000) {
+      newExp = 1;
+      frac = 0;
+    }
+  } else if (exp < 142) {
+    newExp = exp - 112;
+  } else {
+    newExp = 31;
+    frac = 0;
+  }
+  return (sign << 15) | (newExp << 10) | (frac >> 13);
+}
+
+function packHalf2x16(x, y) {
+  return (floatToHalf(x) | (floatToHalf(y) << 16)) >>> 0;
+}
+
+function generateTexture() {
+  if (!buffer) return;
+  const f_buffer = new Float32Array(buffer);
+  const u_buffer = new Uint8Array(buffer);
+
+  var texwidth = 1024 * 2;
+  var texheight = Math.ceil((2 * vertexCount) / texwidth);
+  var texdata = new Uint32Array(texwidth * texheight * 4);
+  var texdata_c = new Uint8Array(texdata.buffer);
+  var texdata_f = new Float32Array(texdata.buffer);
+
+  for (let i = 0; i < vertexCount; i++) {
+    texdata_f[8 * i + 0] = f_buffer[8 * i + 0];
+    texdata_f[8 * i + 1] = f_buffer[8 * i + 1];
+    texdata_f[8 * i + 2] = f_buffer[8 * i + 2];
+
+    texdata_c[4 * (8 * i + 7) + 0] = u_buffer[32 * i + 24 + 0];
+    texdata_c[4 * (8 * i + 7) + 1] = u_buffer[32 * i + 24 + 1];
+    texdata_c[4 * (8 * i + 7) + 2] = u_buffer[32 * i + 24 + 2];
+    texdata_c[4 * (8 * i + 7) + 3] = u_buffer[32 * i + 24 + 3];
+
+    let scale = [f_buffer[8 * i + 3], f_buffer[8 * i + 4], f_buffer[8 * i + 5]];
+    let rot = [
+      (u_buffer[32 * i + 28 + 0] - 128) / 128,
+      (u_buffer[32 * i + 28 + 1] - 128) / 128,
+      (u_buffer[32 * i + 28 + 2] - 128) / 128,
+      (u_buffer[32 * i + 28 + 3] - 128) / 128,
+    ];
+
+    const M = [
+      1.0 - 2.0 * (rot[2] * rot[2] + rot[3] * rot[3]),
+      2.0 * (rot[1] * rot[2] + rot[0] * rot[3]),
+      2.0 * (rot[1] * rot[3] - rot[0] * rot[2]),
+      2.0 * (rot[1] * rot[2] - rot[0] * rot[3]),
+      1.0 - 2.0 * (rot[1] * rot[1] + rot[3] * rot[3]),
+      2.0 * (rot[2] * rot[3] + rot[0] * rot[1]),
+      2.0 * (rot[1] * rot[3] + rot[0] * rot[2]),
+      2.0 * (rot[2] * rot[3] - rot[0] * rot[1]),
+      1.0 - 2.0 * (rot[1] * rot[1] + rot[2] * rot[2]),
+    ].map((k, i) => k * scale[Math.floor(i / 3)]);
+
+    const sigma = [
+      M[0] * M[0] + M[3] * M[3] + M[6] * M[6],
+      M[0] * M[1] + M[3] * M[4] + M[6] * M[7],
+      M[0] * M[2] + M[3] * M[5] + M[6] * M[8],
+      M[1] * M[1] + M[4] * M[4] + M[7] * M[7],
+      M[1] * M[2] + M[4] * M[5] + M[7] * M[8],
+      M[2] * M[2] + M[5] * M[5] + M[8] * M[8],
+    ];
+
+    texdata[8 * i + 4] = packHalf2x16(4 * sigma[0], 4 * sigma[1]);
+    texdata[8 * i + 5] = packHalf2x16(4 * sigma[2], 4 * sigma[3]);
+    texdata[8 * i + 6] = packHalf2x16(4 * sigma[4], 4 * sigma[5]);
+  }
+
+  self.postMessage({ texdata, texwidth, texheight }, [texdata.buffer]);
+}
+
+// GPU Bitonic sort
+
+let gpuDevice = null;
+let gpuPipeline = null;
+let gpuKeysBuffer = null;
+let gpuIdxBuffer = null;
+let gpuReadback = null;
+let gpuUniform = null;
+let gpuPaddedN = 0;
+
+const BITONIC_WGSL = /* wgsl */ `
+  struct Uni { n: u32, step: u32, subStep: u32 };
+
+  @group(0) @binding(0) var<storage, read_write> keys: array<u32>;
+  @group(0) @binding(1) var<storage, read_write> vals: array<u32>;
+  @group(0) @binding(2) var<uniform>             uni:  Uni;
+
+  @compute @workgroup_size(256)
+  fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= uni.n / 2u) { return; }
+
+    let block    = i / uni.subStep;
+    let posInBlk = i % uni.subStep;
+    let left     = block * uni.subStep * 2u + posInBlk;
+    let right    = left + uni.subStep;
+    if (right >= uni.n) { return; }
+
+    let ascending = ((left / uni.step) % 2u) == 0u;
+
+    let ka = keys[left];  let kb = keys[right];
+    if ((ka > kb) == ascending) {
+      keys[left] = kb;  keys[right] = ka;
+      let va = vals[left]; let vb = vals[right];
+      vals[left] = vb;  vals[right] = va;
+    }
+  }
+`;
+
+async function initGPU() {
+  if (!navigator.gpu) throw new Error("WebGPU not supported in this worker.");
+  const adapter = await navigator.gpu.requestAdapter();
+  if (!adapter) throw new Error("No WebGPU adapter found.");
+  gpuDevice = await adapter.requestDevice();
+  const mod = gpuDevice.createShaderModule({ code: BITONIC_WGSL });
+  gpuPipeline = gpuDevice.createComputePipeline({
+    layout: "auto",
+    compute: { module: mod, entryPoint: "main" },
+  });
+  gpuUniform = gpuDevice.createBuffer({
+    size: 16,
+    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+  });
+}
+
+function ensureGPUBuffers(paddedN) {
+  if (paddedN <= gpuPaddedN) return;
+  gpuKeysBuffer?.destroy();
+  gpuIdxBuffer?.destroy();
+  gpuReadback?.destroy();
+  const STORAGE =
+    GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
+  gpuKeysBuffer = gpuDevice.createBuffer({ size: paddedN * 4, usage: STORAGE });
+  gpuIdxBuffer = gpuDevice.createBuffer({ size: paddedN * 4, usage: STORAGE });
+  gpuReadback = gpuDevice.createBuffer({
+    size: paddedN * 4,
+    usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+  });
+  gpuPaddedN = paddedN;
+}
+
+function nextPow2(n) {
+  let p = 1;
+  while (p < n) p <<= 1;
+  return p;
+}
+
+// Cull + depth key build
+
+// Returns { keys, vals, count }: compact arrays of depth keys and splat indices
+// for all splats that pass the current cull test. Only [0..count) is valid.
+function buildVisibleArrays(f_buffer) {
+  // First pass: compute raw depths and their range.
+  let minDepth = Infinity,
+    maxDepth = -Infinity;
+  const rawDepths = new Float32Array(vertexCount);
+  for (let i = 0; i < vertexCount; i++) {
+    const d =
+      viewProj[2] * f_buffer[8 * i + 0] +
+      viewProj[6] * f_buffer[8 * i + 1] +
+      viewProj[10] * f_buffer[8 * i + 2];
+    rawDepths[i] = d;
+    if (d > maxDepth) maxDepth = d;
+    if (d < minDepth) minDepth = d;
+  }
+  const range = maxDepth - minDepth || 1;
+
+  const cullOBB = config.cullMode === "obb";
+  const cullAABB = config.cullMode === "aabb";
+  const planes = cullAABB || cullOBB ? extractFrustumPlanes(viewProj) : null;
+  const u_buffer = cullOBB ? new Uint8Array(buffer) : null;
+
+  // Second pass: cull and pack into compact arrays.
+  const keys = new Uint32Array(vertexCount);
+  const vals = new Uint32Array(vertexCount);
+  let count = 0;
+  for (let i = 0; i < vertexCount; i++) {
+    if (planes) {
+      const cx = f_buffer[8 * i + 0];
+      const cy = f_buffer[8 * i + 1];
+      const cz = f_buffer[8 * i + 2];
+      const sx = f_buffer[8 * i + 3];
+      const sy = f_buffer[8 * i + 4];
+      const sz = f_buffer[8 * i + 5];
+      if (cullOBB) {
+        const off = 32 * i + 28;
+        const r0 = (u_buffer[off] - 128) / 128;
+        const r1 = (u_buffer[off + 1] - 128) / 128;
+        const r2 = (u_buffer[off + 2] - 128) / 128;
+        const r3 = (u_buffer[off + 3] - 128) / 128;
+        if (
+          !obbInFrustum(
+            planes,
+            cx,
+            cy,
+            cz,
+            quatToAxes(r0, r1, r2, r3),
+            sx * 3.5,
+            sy * 3.5,
+            sz * 3.5,
+          )
+        )
+          continue;
+      } else {
+        if (!sphereInFrustum(planes, cx, cy, cz, Math.max(sx, sy, sz) * 3.5))
+          continue;
+      }
+    }
+    keys[count] = depthToKey(rawDepths[i], minDepth, range);
+    vals[count] = i;
+    count++;
+  }
+  return { keys, vals, count };
+}
+
+// ── Sort functions
+
+async function sortGPUBitonic(keys, vals, count) {
+  if (!gpuDevice) await initGPU();
+  const paddedN = nextPow2(count);
+  ensureGPUBuffers(paddedN);
+
+  const paddedKeys = new Uint32Array(paddedN).fill(0xffffffff);
+  const paddedVals = new Uint32Array(paddedN).fill(0);
+  paddedKeys.set(keys.subarray(0, count));
+  paddedVals.set(vals.subarray(0, count));
+
+  gpuDevice.queue.writeBuffer(gpuKeysBuffer, 0, paddedKeys);
+  gpuDevice.queue.writeBuffer(gpuIdxBuffer, 0, paddedVals);
+
+  const bindGroup = gpuDevice.createBindGroup({
+    layout: gpuPipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 0, resource: { buffer: gpuKeysBuffer } },
+      { binding: 1, resource: { buffer: gpuIdxBuffer } },
+      { binding: 2, resource: { buffer: gpuUniform } },
+    ],
+  });
+
+  const workgroups = Math.ceil(paddedN / 2 / 256);
+  for (let step = 1; step <= paddedN; step <<= 1) {
+    for (let subStep = step; subStep >= 1; subStep >>= 1) {
+      gpuDevice.queue.writeBuffer(
+        gpuUniform,
+        0,
+        new Uint32Array([paddedN, step, subStep]),
+      );
+      const enc = gpuDevice.createCommandEncoder();
+      const pass = enc.beginComputePass();
+      pass.setPipeline(gpuPipeline);
+      pass.setBindGroup(0, bindGroup);
+      pass.dispatchWorkgroups(workgroups);
+      pass.end();
+      gpuDevice.queue.submit([enc.finish()]);
+    }
+  }
+
+  const copyEnc = gpuDevice.createCommandEncoder();
+  copyEnc.copyBufferToBuffer(gpuIdxBuffer, 0, gpuReadback, 0, paddedN * 4);
+  gpuDevice.queue.submit([copyEnc.finish()]);
+
+  await gpuReadback.mapAsync(GPUMapMode.READ);
+  // Sorted real elements are at the front (padding 0xffffffff sorts to the end).
+  const result = new Uint32Array(
+    gpuReadback.getMappedRange().slice(0, count * 4),
+  );
+  gpuReadback.unmap();
+  return result;
+}
+
+function sortCPURadix(keys, vals, count) {
+  const k = new Uint32Array(count);
+  const v = new Uint32Array(count);
+  k.set(keys.subarray(0, count));
+  v.set(vals.subarray(0, count));
+  cpuRadixSort(k, v, count);
+  return v; // transferable: fresh allocation
+}
+
+// ── Main sort loop ─────────────────────────────────────────────────────────────
+
+async function runSort(vp) {
+  if (!buffer) return;
+  const f_buffer = new Float32Array(buffer);
+
+  const configChanged =
+    config.sortMethod !== lastSortMethod || config.cullMode !== lastCullMode;
+  lastSortMethod = config.sortMethod;
+  lastCullMode = config.cullMode;
+
+  if (lastVertexCount !== vertexCount) {
+    generateTexture();
+    lastVertexCount = vertexCount;
+  } else if (!configChanged) {
+    const dot =
+      lastProj[2] * vp[2] + lastProj[6] * vp[6] + lastProj[10] * vp[10];
+    const dirUnchanged = Math.abs(dot - 1) < 0.01;
+    // Frustum depends on camera position, so check translation column when culling.
+    const posUnchanged =
+      Math.abs(lastProj[12] - vp[12]) < 0.001 &&
+      Math.abs(lastProj[13] - vp[13]) < 0.001 &&
+      Math.abs(lastProj[14] - vp[14]) < 0.001;
+    if (dirUnchanged && (config.cullMode === "none" || posUnchanged)) return;
+  }
+
+  const { keys, vals, count } = buildVisibleArrays(f_buffer);
+
+  if (count === 0) {
+    const empty = new Uint32Array(0);
+    self.postMessage({ depthIndex: empty, viewProj: vp, vertexCount: 0 }, [
+      empty.buffer,
+    ]);
+    lastProj = vp;
+    return;
+  }
+
+  let depthIndex;
+  if (config.sortMethod === "gpu-bitonic") {
+    depthIndex = await sortGPUBitonic(keys, vals, count);
+  } else {
+    depthIndex = sortCPURadix(keys, vals, count);
+  }
+
+  lastProj = vp;
+  self.postMessage({ depthIndex, viewProj: vp, vertexCount: count }, [
+    depthIndex.buffer,
+  ]);
+}
+
+// Ensures at most one sort runs at a time; re-runs if view or config changed
+// while a sort was in flight.
+let sortRunning = false;
+let configDirty = false;
+
+const throttledSort = () => {
+  if (!sortRunning) {
+    sortRunning = true;
+    configDirty = false;
+    const lastView = viewProj;
+    runSort(lastView).finally(() => {
+      sortRunning = false;
+      if (configDirty || lastView !== viewProj) throttledSort();
+    });
+  }
+};
+
+// ── PLY conversion
+
+function processPlyBuffer(inputBuffer) {
+  const ubuf = new Uint8Array(inputBuffer);
+  const header = new TextDecoder().decode(ubuf.slice(0, 1024 * 10));
+  const header_end = "end_header\n";
+  const header_end_index = header.indexOf(header_end);
+  if (header_end_index < 0) throw new Error("Unable to read .ply file header");
+  const vertexCount = parseInt(/element vertex (\d+)\n/.exec(header)[1]);
+  console.log("Vertex Count", vertexCount);
+
+  let row_offset = 0,
+    offsets = {},
+    types = {};
+  const TYPE_MAP = {
+    double: "getFloat64",
+    int: "getInt32",
+    uint: "getUint32",
+    float: "getFloat32",
+    short: "getInt16",
+    ushort: "getUint16",
+    uchar: "getUint8",
+  };
+  for (let prop of header
+    .slice(0, header_end_index)
+    .split("\n")
+    .filter((k) => k.startsWith("property "))) {
+    const [p, type, name] = prop.split(" ");
+    const arrayType = TYPE_MAP[type] || "getInt8";
+    types[name] = arrayType;
+    offsets[name] = row_offset;
+    row_offset += parseInt(arrayType.replace(/[^\d]/g, "")) / 8;
+  }
+  console.log("Bytes per row", row_offset, types, offsets);
+
+  let dataView = new DataView(
+    inputBuffer,
+    header_end_index + header_end.length,
+  );
+  let row = 0;
+  const attrs = new Proxy(
+    {},
+    {
+      get(target, prop) {
+        if (!types[prop]) throw new Error(prop + " not found");
+        return dataView[types[prop]](row * row_offset + offsets[prop], true);
+      },
+    },
+  );
+
+  console.time("calculate importance");
+  let sizeList = new Float32Array(vertexCount);
+  let sizeIndex = new Uint32Array(vertexCount);
+  for (row = 0; row < vertexCount; row++) {
+    sizeIndex[row] = row;
+    if (!types["scale_0"]) continue;
+    const size =
+      Math.exp(attrs.scale_0) *
+      Math.exp(attrs.scale_1) *
+      Math.exp(attrs.scale_2);
+    const opacity = 1 / (1 + Math.exp(-attrs.opacity));
+    sizeList[row] = size * opacity;
+  }
+  console.timeEnd("calculate importance");
+
+  console.time("sort");
+  sizeIndex.sort((b, a) => sizeList[a] - sizeList[b]);
+  console.timeEnd("sort");
+
+  const rowLength = 3 * 4 + 3 * 4 + 4 + 4;
+  const buffer = new ArrayBuffer(rowLength * vertexCount);
+
+  console.time("build buffer");
+  for (let j = 0; j < vertexCount; j++) {
+    row = sizeIndex[j];
+    const position = new Float32Array(buffer, j * rowLength, 3);
+    const scales = new Float32Array(buffer, j * rowLength + 4 * 3, 3);
+    const rgba = new Uint8ClampedArray(
+      buffer,
+      j * rowLength + 4 * 3 + 4 * 3,
+      4,
+    );
+    const rot = new Uint8ClampedArray(
+      buffer,
+      j * rowLength + 4 * 3 + 4 * 3 + 4,
+      4,
+    );
+
+    if (types["scale_0"]) {
+      const qlen = Math.sqrt(
+        attrs.rot_0 ** 2 +
+          attrs.rot_1 ** 2 +
+          attrs.rot_2 ** 2 +
+          attrs.rot_3 ** 2,
+      );
+      rot[0] = (attrs.rot_0 / qlen) * 128 + 128;
+      rot[1] = (attrs.rot_1 / qlen) * 128 + 128;
+      rot[2] = (attrs.rot_2 / qlen) * 128 + 128;
+      rot[3] = (attrs.rot_3 / qlen) * 128 + 128;
+      scales[0] = Math.exp(attrs.scale_0);
+      scales[1] = Math.exp(attrs.scale_1);
+      scales[2] = Math.exp(attrs.scale_2);
+    } else {
+      scales[0] = 0.01;
+      scales[1] = 0.01;
+      scales[2] = 0.01;
+      rot[0] = 255;
+      rot[1] = 0;
+      rot[2] = 0;
+      rot[3] = 0;
+    }
+
+    position[0] = attrs.x;
+    position[1] = attrs.y;
+    position[2] = attrs.z;
+
+    if (types["f_dc_0"]) {
+      const SH_C0 = 0.28209479177387814;
+      rgba[0] = (0.5 + SH_C0 * attrs.f_dc_0) * 255;
+      rgba[1] = (0.5 + SH_C0 * attrs.f_dc_1) * 255;
+      rgba[2] = (0.5 + SH_C0 * attrs.f_dc_2) * 255;
+    } else {
+      rgba[0] = attrs.red;
+      rgba[1] = attrs.green;
+      rgba[2] = attrs.blue;
+    }
+    rgba[3] = types["opacity"]
+      ? (1 / (1 + Math.exp(-attrs.opacity))) * 255
+      : 255;
+  }
+  console.timeEnd("build buffer");
+  return buffer;
+}
+
+// ── Message handler ────────────────────────────────────────────────────────────
+
+self.onmessage = (e) => {
+  if (e.data.configUpdate) {
+    Object.assign(config, e.data.configUpdate);
+    configDirty = true;
+    if (viewProj) throttledSort();
+    return;
+  }
+  if (e.data.ply) {
+    vertexCount = 0;
+    runSort(viewProj);
+    buffer = processPlyBuffer(e.data.ply);
+    vertexCount = Math.floor(buffer.byteLength / rowLength);
+    postMessage({ buffer: buffer, save: !!e.data.save });
+  } else if (e.data.buffer) {
+    buffer = e.data.buffer;
+    vertexCount = e.data.vertexCount;
+  } else if (e.data.vertexCount) {
+    vertexCount = e.data.vertexCount;
+  } else if (e.data.view) {
+    viewProj = e.data.view;
+    throttledSort();
+  }
+};
+```
+
+### src/camera-controls.js
+```
+import { invert4, rotate4, translate4, getViewMatrix } from "./math.js";
+
+const ORBIT_SPEED = 0.01;
+const DOLLY_SPEED = 0.05;
+const PAN_SPEED = 0.01;
+const ORBIT_DIST_DEFAULT = 6;
+
+export class CameraControls {
+  #viewMatrix;
+  #orbitTarget;
+  #orbitDist = ORBIT_DIST_DEFAULT;
+  #jumpDelta = 0;
+  #activeKeys = new Set();
+
+  #canvas;
+  #cameras;
+  #defaultViewMatrix;
+  #currentCameraIndex = 0;
+
+  #mouseDown = 0; // 0 = none, 1 = orbit (L), 2 = pan (R)
+  #lastX = 0;
+  #lastY = 0;
+  #handlers = {};
+
+  onInputDetected = null; // () => void — any camera input detected
+  onResumeCarousel = null; // () => void — P key pressed
+  onHashSave = null; // (matrix) => void — V key pressed
+  onCameraChange = null; // (index) => void — preset camera changed
+
+  constructor(canvas, defaultViewMatrix, cameras) {
+    this.#canvas = canvas;
+    this.#cameras = cameras;
+    this.#defaultViewMatrix = [...defaultViewMatrix];
+    this.#viewMatrix = [...defaultViewMatrix];
+    this.#syncOrbitTarget();
+  }
+
+  // Keep orbitTarget in sync: it sits ORBIT_DIST ahead of the camera in view space.
+  #syncOrbitTarget() {
+    const inv = invert4(this.#viewMatrix);
+    this.#orbitTarget = [
+      inv[12] - inv[8] * this.#orbitDist,
+      inv[13] - inv[9] * this.#orbitDist,
+      inv[14] - inv[10] * this.#orbitDist,
+    ];
+  }
+
+  get viewMatrix() {
+    return this.#viewMatrix;
+  }
+  get currentCameraIndex() {
+    return this.#currentCameraIndex;
+  }
+
+  setViewMatrix(m) {
+    this.#viewMatrix = [...m];
+    this.#syncOrbitTarget();
+  }
+
+  // Camera operations
+
+  // Orbit around orbitTarget: translate-rotate-translate around the focal point.
+  #orbit(dx, dy) {
+    let inv = invert4(this.#viewMatrix);
+    inv = translate4(inv, 0, 0, this.#orbitDist);
+    inv = rotate4(inv, dx, 0, 1, 0);
+    inv = rotate4(inv, dy, 1, 0, 0);
+    inv = translate4(inv, 0, 0, -this.#orbitDist);
+    this.#viewMatrix = invert4(inv);
+  }
+
+  // Pan: move camera and orbitTarget together in camera-space XY.
+  #pan(dx, dy) {
+    const inv = invert4(this.#viewMatrix);
+    this.#orbitTarget[0] += inv[0] * dx + inv[4] * dy;
+    this.#orbitTarget[1] += inv[1] * dx + inv[5] * dy;
+    this.#orbitTarget[2] += inv[2] * dx + inv[6] * dy;
+    this.#viewMatrix = invert4(translate4(inv, dx, dy, 0));
+  }
+
+  // Dolly: move along view axis; adjust tracked distance to orbitTarget.
+  #dolly(dz) {
+    this.#orbitDist = Math.max(0.1, this.#orbitDist - dz);
+    this.#viewMatrix = invert4(translate4(invert4(this.#viewMatrix), 0, 0, dz));
+  }
+
+  // Lifecycle
+
+  attach() {
+    const h = this.#handlers;
+    const c = this.#canvas;
+
+    h.keydown = (e) => this.#handleKeyDown(e);
+    h.keyup = (e) => this.#activeKeys.delete(e.code);
+    h.blur = () => this.#activeKeys.clear();
+    h.wheel = (e) => this.#handleWheel(e);
+    h.mousedown = (e) => this.#handleMouseDown(e);
+    h.contextmenu = (e) => this.#handleContextMenu(e);
+    h.mousemove = (e) => this.#handleMouseMove(e);
+    h.mouseup = (e) => this.#handleMouseUp(e);
+
+    window.addEventListener("keydown", h.keydown);
+    window.addEventListener("keyup", h.keyup);
+    window.addEventListener("blur", h.blur);
+    window.addEventListener("wheel", h.wheel, { passive: false });
+    c.addEventListener("mousedown", h.mousedown);
+    c.addEventListener("contextmenu", h.contextmenu);
+    c.addEventListener("mousemove", h.mousemove);
+    c.addEventListener("mouseup", h.mouseup);
+  }
+
+  detach() {
+    const h = this.#handlers;
+    const c = this.#canvas;
+
+    window.removeEventListener("keydown", h.keydown);
+    window.removeEventListener("keyup", h.keyup);
+    window.removeEventListener("blur", h.blur);
+    window.removeEventListener("wheel", h.wheel);
+    c.removeEventListener("mousedown", h.mousedown);
+    c.removeEventListener("contextmenu", h.contextmenu);
+    c.removeEventListener("mousemove", h.mousemove);
+    c.removeEventListener("mouseup", h.mouseup);
+  }
+
+  // Event handlers
+
+  #handleKeyDown(e) {
+    this.#activeKeys.add(e.code);
+    this.onInputDetected?.(); // all key presses disable carousel
+
+    // Preset cameras: digit keys 0–9
+    if (/^\d$/.test(e.key)) {
+      const n = parseInt(e.key);
+      if (this.#cameras[n]) {
+        this.#currentCameraIndex = n;
+        this.setViewMatrix(getViewMatrix(this.#cameras[n]));
+        this.onCameraChange?.(n);
+      }
+      return;
+    }
+    if (e.key === "-" || e.key === "_") {
+      this.#currentCameraIndex =
+        (this.#currentCameraIndex + this.#cameras.length - 1) %
+        this.#cameras.length;
+      this.setViewMatrix(
+        getViewMatrix(this.#cameras[this.#currentCameraIndex]),
+      );
+      this.onCameraChange?.(this.#currentCameraIndex);
+      return;
+    }
+    if (e.key === "+" || e.key === "=") {
+      this.#currentCameraIndex =
+        (this.#currentCameraIndex + 1) % this.#cameras.length;
+      this.setViewMatrix(
+        getViewMatrix(this.#cameras[this.#currentCameraIndex]),
+      );
+      this.onCameraChange?.(this.#currentCameraIndex);
+      return;
+    }
+
+    switch (e.code) {
+      case "KeyF":
+        this.setViewMatrix(this.#defaultViewMatrix);
+        break;
+      case "KeyV":
+        this.onHashSave?.(this.#viewMatrix);
+        break;
+      case "KeyP":
+        this.onResumeCarousel?.();
+        break;
+    }
+  }
+
+  #handleWheel(e) {
+    e.preventDefault();
+    this.onInputDetected?.();
+    const lineHeight = 10;
+    const scale =
+      e.deltaMode === 1 ? lineHeight : e.deltaMode === 2 ? innerHeight : 1;
+    this.#dolly(((-e.deltaY * scale) / innerHeight) * 10);
+  }
+
+  #handleMouseDown(e) {
+    e.preventDefault();
+    this.onInputDetected?.();
+    this.#mouseDown = e.button === 2 ? 2 : 1;
+    this.#lastX = e.clientX;
+    this.#lastY = e.clientY;
+  }
+
+  #handleContextMenu(e) {
+    e.preventDefault();
+    this.#mouseDown = 2;
+    this.#lastX = e.clientX;
+    this.#lastY = e.clientY;
+  }
+
+  #handleMouseMove(e) {
+    if (!this.#mouseDown) return;
+    e.preventDefault();
+    const dx = (e.clientX - this.#lastX) / innerWidth;
+    const dy = (e.clientY - this.#lastY) / innerHeight;
+    if (this.#mouseDown === 1) {
+      this.#orbit(-dx * 5, dy * 5);
+    } else {
+      this.#pan(-dx * 10, dy * 10);
+    }
+    this.#lastX = e.clientX;
+    this.#lastY = e.clientY;
+  }
+
+  #handleMouseUp(e) {
+    e.preventDefault();
+    this.#mouseDown = 0;
+  }
+
+  // Per-frame update
+
+  // Returns the effective view matrix for this frame (includes jump tilt).
+  // Call once per frame; updates held-key camera motion.
+  tick(now) {
+    const shift =
+      this.#activeKeys.has("ShiftLeft") ||
+      this.#activeKeys.has("ShiftRight") ||
+      this.#activeKeys.has("Shift");
+
+    if (this.#activeKeys.has("KeyA") || this.#activeKeys.has("KeyD")) {
+      const sign = this.#activeKeys.has("KeyA") ? -1 : 1;
+      shift
+        ? this.#pan(sign * PAN_SPEED, 0)
+        : this.#orbit(sign * ORBIT_SPEED, 0);
+    }
+    if (this.#activeKeys.has("KeyQ") || this.#activeKeys.has("KeyE")) {
+      this.#orbit(0, (this.#activeKeys.has("KeyQ") ? -1 : 1) * ORBIT_SPEED);
+    }
+    if (this.#activeKeys.has("KeyW") || this.#activeKeys.has("KeyS")) {
+      const sign = this.#activeKeys.has("KeyW") ? 1 : -1;
+      shift ? this.#pan(0, -sign * PAN_SPEED) : this.#dolly(sign * DOLLY_SPEED);
+    }
+
+    const isJumping = this.#activeKeys.has("Space");
+    this.#jumpDelta = isJumping
+      ? Math.min(1, this.#jumpDelta + 0.05)
+      : Math.max(0, this.#jumpDelta - 0.05);
+
+    if (this.#jumpDelta === 0) return this.#viewMatrix;
+
+    let inv = invert4(this.#viewMatrix);
+    inv = translate4(inv, 0, -this.#jumpDelta, 0);
+    inv = rotate4(inv, -0.1 * this.#jumpDelta, 1, 0, 0);
+    return invert4(inv);
+  }
+}
+```
+
+### src/cameras.js
+```
+import { makeLevelCamera } from "./math.js";
+
+// Orbit cameras around the scene origin, all level on the horizon.
+// work well for the cakewalk research scenes (stump, train, truck etc.)
+
+const CENTER = [0, 0, 0];
+const R = 4; // orbit radius (units from center)
+const H = 1.5; // eye height above center
+
+export const cameras = [
+  makeLevelCamera([-R, H, 0], CENTER), // 0 — left
+  makeLevelCamera([0, H, -R], CENTER), // 1 — front
+  makeLevelCamera([R, H, 0], CENTER), // 2 — right
+  makeLevelCamera([0, H, R], CENTER), // 3 — back
+
+  // Diagonal positions
+  makeLevelCamera([-R, H, -R], CENTER), // 4 — front-left
+  makeLevelCamera([R, H, -R], CENTER), // 5 — front-right
+  makeLevelCamera([R, H, R], CENTER), // 6 — back-right
+  makeLevelCamera([-R, H, R], CENTER), // 7 — back-left
+
+  // Elevated views
+  makeLevelCamera([0, R, 0], CENTER), // 8 — top-down
+  makeLevelCamera([0, R / 2, -R * 1.5], CENTER), // 9 — raised front
+];
+
+// Default view: slightly elevated front-left
+export const defaultViewMatrix = [
+  0.47, 0.04, 0.88, 0, -0.11, 0.99, 0.02, 0, -0.88, -0.11, 0.47, 0, 0.07, 0.03,
+  6.55, 1,
+];
+```
+
+### src/config.js
+```
+export const config = {
+  sortMethod: "gpu-bitonic", // 'cpu-radix' | 'gpu-bitonic'
+  cullMode: "none", // 'none' | 'aabb' | 'obb'
+};
+```
+
+### src/cull.js
+```
+// Matches the vertex shader's 1.2× clip-space guard band.
+const GUARD_BAND = 0.2;
+
+// Extract 6 normalized frustum planes from a column-major 4x4 viewProj matrix.
+// Each plane is [a, b, c, d] where a*x + b*y + c*z + d >= 0 means the point is inside.
+//
+// Column-major layout: M[col*4 + row], so M[0..3]=col0, M[4..7]=col1, etc.
+// q = M*p for a world point p=[x,y,z,1]:
+//   q.x = M[0]*x + M[4]*y + M[8]*z  + M[12]
+//   q.y = M[1]*x + M[5]*y + M[9]*z  + M[13]
+//   q.z = M[2]*x + M[6]*y + M[10]*z + M[14]
+//   q.w = M[3]*x + M[7]*y + M[11]*z + M[15]
+// Clip-space NDC condition (-1 <= q.x/q.w <= 1, etc.) gives 6 half-space tests.
+export function extractFrustumPlanes(m) {
+  const raw = [
+    [m[0] + m[3], m[4] + m[7], m[8] + m[11], m[12] + m[15]], // left:   q.w + q.x >= 0
+    [m[3] - m[0], m[7] - m[4], m[11] - m[8], m[15] - m[12]], // right:  q.w - q.x >= 0
+    [m[1] + m[3], m[5] + m[7], m[9] + m[11], m[13] + m[15]], // bottom: q.w + q.y >= 0
+    [m[3] - m[1], m[7] - m[5], m[11] - m[9], m[15] - m[13]], // top:    q.w - q.y >= 0
+    [m[2] + m[3], m[6] + m[7], m[10] + m[11], m[14] + m[15]], // near:   q.w + q.z >= 0
+    [m[3] - m[2], m[7] - m[6], m[11] - m[10], m[15] - m[14]], // far:    q.w - q.z >= 0
+  ];
+  return raw.map(([a, b, c, d]) => {
+    const len = Math.sqrt(a * a + b * b + c * c);
+    // GUARD_BAND widens the keep-zone to match the vertex shader's clip margin.
+    return [a / len, b / len, c / len, d / len + GUARD_BAND];
+  });
+}
+
+// Returns false if the bounding sphere is entirely outside any frustum plane (cull it).
+// planes: output of extractFrustumPlanes.
+// (cx, cy, cz): sphere center in world space.
+// r: sphere radius.
+export function sphereInFrustum(planes, cx, cy, cz, r) {
+  for (const [a, b, c, d] of planes) {
+    if (a * cx + b * cy + c * cz + d < -r) return false;
+  }
+  return true;
+}
+
+// Converts a unit quaternion [r0,r1,r2,r3] to a flat 9-element rotation matrix
+// (column-major: [axis0.xyz, axis1.xyz, axis2.xyz]).
+export function quatToAxes(r0, r1, r2, r3) {
+  return [
+    1 - 2 * (r2 * r2 + r3 * r3),
+    2 * (r1 * r2 + r0 * r3),
+    2 * (r1 * r3 - r0 * r2),
+    2 * (r1 * r2 - r0 * r3),
+    1 - 2 * (r1 * r1 + r3 * r3),
+    2 * (r2 * r3 + r0 * r1),
+    2 * (r1 * r3 + r0 * r2),
+    2 * (r2 * r3 - r0 * r1),
+    1 - 2 * (r1 * r1 + r2 * r2),
+  ];
+}
+
+// Returns false if the OBB is entirely outside any frustum plane (cull it).
+// axes: 9-element array from quatToAxes — the three world-space principal axes.
+// sx, sy, sz: half-extents along each axis (scale × coverage factor, e.g. × 3.5).
+export function obbInFrustum(planes, cx, cy, cz, axes, sx, sy, sz) {
+  for (const [a, b, c, d] of planes) {
+    const r =
+      Math.abs(a * axes[0] + b * axes[1] + c * axes[2]) * sx +
+      Math.abs(a * axes[3] + b * axes[4] + c * axes[5]) * sy +
+      Math.abs(a * axes[6] + b * axes[7] + c * axes[8]) * sz;
+    if (a * cx + b * cy + c * cz + d < -r) return false;
+  }
+  return true;
+}
+```
+
+### src/math.js
+```
+export function getProjectionMatrix(fx, fy, width, height) {
+  const znear = 0.2;
+  const zfar = 200;
+  return [
+    [(2 * fx) / width, 0, 0, 0],
+    [0, -(2 * fy) / height, 0, 0],
+    [0, 0, zfar / (zfar - znear), 1],
+    [0, 0, -(zfar * znear) / (zfar - znear), 0],
+  ].flat();
+}
+
+export function getViewMatrix(camera) {
+  const R = camera.rotation.flat();
+  const t = camera.position;
+  const camToWorld = [
+    [R[0], R[1], R[2], 0],
+    [R[3], R[4], R[5], 0],
+    [R[6], R[7], R[8], 0],
+    [
+      -t[0] * R[0] - t[1] * R[3] - t[2] * R[6],
+      -t[0] * R[1] - t[1] * R[4] - t[2] * R[7],
+      -t[0] * R[2] - t[1] * R[5] - t[2] * R[8],
+      1,
+    ],
+  ].flat();
+  return camToWorld;
+}
+
+export function multiply4(a, b) {
+  return [
+    b[0] * a[0] + b[1] * a[4] + b[2] * a[8] + b[3] * a[12],
+    b[0] * a[1] + b[1] * a[5] + b[2] * a[9] + b[3] * a[13],
+    b[0] * a[2] + b[1] * a[6] + b[2] * a[10] + b[3] * a[14],
+    b[0] * a[3] + b[1] * a[7] + b[2] * a[11] + b[3] * a[15],
+    b[4] * a[0] + b[5] * a[4] + b[6] * a[8] + b[7] * a[12],
+    b[4] * a[1] + b[5] * a[5] + b[6] * a[9] + b[7] * a[13],
+    b[4] * a[2] + b[5] * a[6] + b[6] * a[10] + b[7] * a[14],
+    b[4] * a[3] + b[5] * a[7] + b[6] * a[11] + b[7] * a[15],
+    b[8] * a[0] + b[9] * a[4] + b[10] * a[8] + b[11] * a[12],
+    b[8] * a[1] + b[9] * a[5] + b[10] * a[9] + b[11] * a[13],
+    b[8] * a[2] + b[9] * a[6] + b[10] * a[10] + b[11] * a[14],
+    b[8] * a[3] + b[9] * a[7] + b[10] * a[11] + b[11] * a[15],
+    b[12] * a[0] + b[13] * a[4] + b[14] * a[8] + b[15] * a[12],
+    b[12] * a[1] + b[13] * a[5] + b[14] * a[9] + b[15] * a[13],
+    b[12] * a[2] + b[13] * a[6] + b[14] * a[10] + b[15] * a[14],
+    b[12] * a[3] + b[13] * a[7] + b[14] * a[11] + b[15] * a[15],
+  ];
+}
+
+export function invert4(a) {
+  let b00 = a[0] * a[5] - a[1] * a[4];
+  let b01 = a[0] * a[6] - a[2] * a[4];
+  let b02 = a[0] * a[7] - a[3] * a[4];
+  let b03 = a[1] * a[6] - a[2] * a[5];
+  let b04 = a[1] * a[7] - a[3] * a[5];
+  let b05 = a[2] * a[7] - a[3] * a[6];
+  let b06 = a[8] * a[13] - a[9] * a[12];
+  let b07 = a[8] * a[14] - a[10] * a[12];
+  let b08 = a[8] * a[15] - a[11] * a[12];
+  let b09 = a[9] * a[14] - a[10] * a[13];
+  let b10 = a[9] * a[15] - a[11] * a[13];
+  let b11 = a[10] * a[15] - a[11] * a[14];
+  let det =
+    b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06;
+  if (!det) return null;
+  return [
+    (a[5] * b11 - a[6] * b10 + a[7] * b09) / det,
+    (a[2] * b10 - a[1] * b11 - a[3] * b09) / det,
+    (a[13] * b05 - a[14] * b04 + a[15] * b03) / det,
+    (a[10] * b04 - a[9] * b05 - a[11] * b03) / det,
+    (a[6] * b08 - a[4] * b11 - a[7] * b07) / det,
+    (a[0] * b11 - a[2] * b08 + a[3] * b07) / det,
+    (a[14] * b02 - a[12] * b05 - a[15] * b01) / det,
+    (a[8] * b05 - a[10] * b02 + a[11] * b01) / det,
+    (a[4] * b10 - a[5] * b08 + a[7] * b06) / det,
+    (a[1] * b08 - a[0] * b10 - a[3] * b06) / det,
+    (a[12] * b04 - a[13] * b02 + a[15] * b00) / det,
+    (a[9] * b02 - a[8] * b04 - a[11] * b00) / det,
+    (a[5] * b07 - a[4] * b09 - a[6] * b06) / det,
+    (a[0] * b09 - a[1] * b07 + a[2] * b06) / det,
+    (a[13] * b01 - a[12] * b03 - a[14] * b00) / det,
+    (a[8] * b03 - a[9] * b01 + a[10] * b00) / det,
+  ];
+}
+
+export function rotate4(a, rad, x, y, z) {
+  let len = Math.hypot(x, y, z);
+  x /= len;
+  y /= len;
+  z /= len;
+  let s = Math.sin(rad);
+  let c = Math.cos(rad);
+  let t = 1 - c;
+  let b00 = x * x * t + c;
+  let b01 = y * x * t + z * s;
+  let b02 = z * x * t - y * s;
+  let b10 = x * y * t - z * s;
+  let b11 = y * y * t + c;
+  let b12 = z * y * t + x * s;
+  let b20 = x * z * t + y * s;
+  let b21 = y * z * t - x * s;
+  let b22 = z * z * t + c;
+  return [
+    a[0] * b00 + a[4] * b01 + a[8] * b02,
+    a[1] * b00 + a[5] * b01 + a[9] * b02,
+    a[2] * b00 + a[6] * b01 + a[10] * b02,
+    a[3] * b00 + a[7] * b01 + a[11] * b02,
+    a[0] * b10 + a[4] * b11 + a[8] * b12,
+    a[1] * b10 + a[5] * b11 + a[9] * b12,
+    a[2] * b10 + a[6] * b11 + a[10] * b12,
+    a[3] * b10 + a[7] * b11 + a[11] * b12,
+    a[0] * b20 + a[4] * b21 + a[8] * b22,
+    a[1] * b20 + a[5] * b21 + a[9] * b22,
+    a[2] * b20 + a[6] * b21 + a[10] * b22,
+    a[3] * b20 + a[7] * b21 + a[11] * b22,
+    ...a.slice(12, 16),
+  ];
+}
+
+// Vector helpers
+
+function sub(a, b) {
+  return [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+}
+
+function normalize(v) {
+  const len = Math.hypot(v[0], v[1], v[2]);
+  return [v[0] / len, v[1] / len, v[2] / len];
+}
+
+function cross(a, b) {
+  return [
+    a[1] * b[2] - a[2] * b[1],
+    a[2] * b[0] - a[0] * b[2],
+    a[0] * b[1] - a[1] * b[0],
+  ];
+}
+
+export function makeLevelCamera(position, target, fx = 1159.59, fy = 1164.66) {
+  const forward = normalize(sub(target, position));
+
+  // If looking straight up/down, forward ≈ world-Y and cross product degenerates.
+  // Fall back to world-Z as the up hint in that edge case.
+  const worldUp = Math.abs(forward[1]) > 0.99 ? [0, 0, 1] : [0, 1, 0];
+
+  const right = normalize(cross(worldUp, forward));
+  const up = cross(forward, right); // guaranteed orthogonal, no need to re-normalize
+
+  return {
+    position,
+    rotation: [right, up, forward],
+    fx,
+    fy,
+    width: 1959,
+    height: 1090,
+  };
+}
+
+export function translate4(a, x, y, z) {
+  return [
+    ...a.slice(0, 12),
+    a[0] * x + a[4] * y + a[8] * z + a[12],
+    a[1] * x + a[5] * y + a[9] * z + a[13],
+    a[2] * x + a[6] * y + a[10] * z + a[14],
+    a[3] * x + a[7] * y + a[11] * z + a[15],
+  ];
+}
+```
+
+### src/metrics.js
+```
+// Metrics overlay controller
+//
+// Reads from the #metrics-panel DOM written in index.html.
+// Call window.metrics.update({ ... }) each frame from main.js.
+//
+// Supported keys:
+//   frameMs   — total frame time in ms
+//   sortMs    — sort pass round-trip time in ms
+//   renderMs  — render pass time in ms
+//   uploadMs  — CPU→GPU upload / sync time in ms
+//   total     — splats loaded (number)
+//   drawn     — splats actually rendered (number)
+//   pipeline  — string label e.g. "GPU bitonic sort"
+//
+// Buffer size and culled count are derived automatically.
+// FPS is tracked internally using a rolling 60-frame window.
+
+const FRAME_BUDGET_MS = 33; // reference bar = 30 fps budget
+const BYTES_PER_SPLAT = 136; // typical packed splat format
+const FPS_WINDOW = 60; // rolling average window size
+
+const $ = (id) => document.getElementById(id);
+
+const fpsHistory = [];
+let fpsMin = Infinity;
+
+function fmt(n, decimals = 1) {
+  return n == null ? "—" : n.toFixed(decimals);
+}
+
+function fmtCount(n) {
+  if (n == null) return "—";
+  return n >= 1e6
+    ? (n / 1e6).toFixed(2) + "M"
+    : n >= 1e3
+      ? (n / 1e3).toFixed(1) + "K"
+      : String(Math.round(n));
+}
+
+function bar(id, ms) {
+  const pct = Math.min(100, (ms / FRAME_BUDGET_MS) * 100);
+  $(id).style.width = pct.toFixed(1) + "%";
+}
+
+function colorClass(ms, warnAt, badAt) {
+  if (ms >= badAt) return "bad";
+  if (ms >= warnAt) return "warn";
+  return "good";
+}
+
+window.metrics = {
+  update(data) {
+    const { frameMs, sortMs, renderMs, uploadMs, total, drawn, pipeline } =
+      data;
+
+    if (frameMs != null) {
+      $("m-frame").textContent = fmt(frameMs) + " ms";
+      $("m-frame").className = "mp-val " + colorClass(frameMs, 20, 33);
+      bar("mb-frame", frameMs);
+
+      const fps = Math.round(1000 / frameMs);
+      fpsHistory.push(fps);
+      if (fpsHistory.length > FPS_WINDOW) fpsHistory.shift();
+      const avgFps = Math.round(
+        fpsHistory.reduce((a, b) => a + b, 0) / fpsHistory.length,
+      );
+      fpsMin = Math.min(fpsMin, fps);
+
+      $("m-fps").textContent = avgFps;
+      $("m-fps").className = "mp-val " + colorClass(frameMs, 20, 33);
+      $("m-fps-min").textContent = fpsMin;
+      $("m-fps-min").className =
+        "mp-val " + (fpsMin < 30 ? "bad" : fpsMin < 50 ? "warn" : "good");
+    }
+
+    if (sortMs != null) {
+      $("m-sort").textContent = fmt(sortMs) + " ms";
+      $("m-sort").className = "mp-val " + colorClass(sortMs, 6, 12);
+      bar("mb-sort", sortMs);
+    }
+
+    if (renderMs != null) {
+      $("m-render").textContent = fmt(renderMs) + " ms";
+      $("m-render").className = "mp-val " + colorClass(renderMs, 10, 20);
+      bar("mb-render", renderMs);
+    }
+
+    if (uploadMs != null) {
+      $("m-upload").textContent = fmt(uploadMs) + " ms";
+      $("m-upload").className = "mp-val " + colorClass(uploadMs, 3, 8);
+      bar("mb-upload", uploadMs);
+    }
+
+    if (total != null) {
+      $("m-total").textContent = fmtCount(total);
+      const bufMB = (total * BYTES_PER_SPLAT) / 1e6;
+      $("m-buffer").textContent = bufMB.toFixed(1) + " MB";
+    }
+
+    if (drawn != null && total != null) {
+      $("m-drawn").textContent = fmtCount(drawn);
+      const culled = total - drawn;
+      const pct = total > 0 ? Math.round((culled / total) * 100) : 0;
+      $("m-culled").textContent = fmtCount(culled) + " (" + pct + "%)";
+    }
+
+    if (pipeline != null) {
+      $("m-pipeline-badge").textContent = pipeline;
+    }
+  },
+
+  reset() {
+    fpsHistory.length = 0;
+    fpsMin = Infinity;
+    [
+      "m-frame",
+      "m-sort",
+      "m-render",
+      "m-upload",
+      "m-fps",
+      "m-fps-min",
+      "m-total",
+      "m-drawn",
+      "m-culled",
+      "m-buffer",
+    ].forEach((id) => ($(id).textContent = "—"));
+    ["mb-frame", "mb-sort", "mb-render", "mb-upload"].forEach(
+      (id) => ($(id).style.width = "0%"),
+    );
+  },
+};
+
+$("mp-header").addEventListener("click", () => {
+  document.getElementById("metrics-panel").classList.toggle("collapsed");
+});
+```
+
+### src/scenes.js
+```
+// Curated scene list for benchmarking.
+// Splat count is estimated from file size: 1 splat ≈ 32 bytes in .splat format.
+
+const CAKEWALK = "https://huggingface.co/cakewalk/splat-data/resolve/main/";
+const VLAD = "https://huggingface.co/VladKobranov/splats/resolve/main/";
+
+export const scenes = [
+  // These are the 3DGS benchmark scenes, good for apples-to-apples comparison.
+  {
+    label: "Nike (8.7 MB 285K splats)",
+    url: CAKEWALK + "nike.splat",
+    group: "cakewalk",
+  },
+  {
+    label: "Plush (9 MB 295K splats)",
+    url: CAKEWALK + "plush.splat",
+    group: "cakewalk",
+  },
+  {
+    label: "Train (32.8 MB 1.1M splats)",
+    url: CAKEWALK + "train.splat",
+    group: "cakewalk",
+  },
+  {
+    label: "Room (51 MB 1.7M splats)",
+    url: CAKEWALK + "room.splat",
+    group: "cakewalk",
+  },
+  {
+    label: "Truck (81.3 MB 2.7M splats)",
+    url: CAKEWALK + "truck.splat",
+    group: "cakewalk",
+  },
+  {
+    label: "Treehill (121 MB 4M splats)",
+    url: CAKEWALK + "treehill.splat",
+    group: "cakewalk",
+  },
+  {
+    label: "Stump (159 MB 5.2M splats)",
+    url: CAKEWALK + "stump.splat",
+    group: "cakewalk",
+  },
+  {
+    label: "Bicycle (196 MB 6.4M splats)",
+    url: CAKEWALK + "bicycle.splat",
+    group: "cakewalk",
+  },
+  {
+    label: "Garden (187 MB 6.1M splats)",
+    url: CAKEWALK + "garden.splat",
+    group: "cakewalk",
+  },
+
+  // Good variety of sizes and subject matter.
+  {
+    label: "Baby Yoda (5.3 MB 175K splats)",
+    url: VLAD + "baby_yoda.splat",
+    group: "VladKobranov · objects",
+  },
+  {
+    label: "Bonsai (7.5 MB 245K splats)",
+    url: VLAD + "bonsai.splat",
+    group: "VladKobranov · objects",
+  },
+  {
+    label: "Flower (6.7 MB 220K splats)",
+    url: VLAD + "flower.splat",
+    group: "VladKobranov · objects",
+  },
+  {
+    label: "Bicycle no-road (6.1 MB 200K splats)",
+    url: VLAD + "bicycle-noroad.splat",
+    group: "VladKobranov · objects",
+  },
+  {
+    label: "Chair modern (6.1 MB 200K splats)",
+    url: VLAD + "chair_gray_modern.splat",
+    group: "VladKobranov · objects",
+  },
+  {
+    label: "Car Toyota (9.5 MB 310K splats)",
+    url: VLAD + "car-toyota-white.splat",
+    group: "VladKobranov · objects",
+  },
+  {
+    label: "Kotofuri (11.4 MB 375K splats)",
+    url: VLAD + "2024march-kotofuri.splat",
+    group: "VladKobranov · objects",
+  },
+  {
+    label: "Actus (19.2 MB 630K splats)",
+    url: VLAD + "actus.splat",
+    group: "VladKobranov · objects",
+  },
+  {
+    label: "Dialogue (24.5 MB 800K splats)",
+    url: VLAD + "dialogue.splat",
+    group: "VladKobranov · objects",
+  },
+  {
+    label: "Fountain light (20.3 MB 665K splats)",
+    url: VLAD + "fountain-light.splat",
+    group: "VladKobranov · scenes",
+  },
+  {
+    label: "Fountain full (34.4 MB 1.1M splats)",
+    url: VLAD + "fountain-full.splat",
+    group: "VladKobranov · scenes",
+  },
+  {
+    label: "Kotofuri full (31.1 MB 1M splats)",
+    url: VLAD + "2024march-kotofuri-full.splat",
+    group: "VladKobranov · scenes",
+  },
+];
+```
+
+### src/sort.js
+```
+// 8-bit LSD radix sort on Uint32 keys, ascending. Mutates keys and vals in-place.
+export function cpuRadixSort(keys, vals, n) {
+  const tempKeys = new Uint32Array(n);
+  const tempVals = new Uint32Array(n);
+  const count = new Uint32Array(256);
+  const prefix = new Uint32Array(256);
+
+  for (let pass = 0; pass < 4; pass++) {
+    const shift = pass * 8;
+    count.fill(0);
+    for (let i = 0; i < n; i++) count[(keys[i] >>> shift) & 0xff]++;
+    prefix[0] = 0;
+    for (let i = 1; i < 256; i++) prefix[i] = prefix[i - 1] + count[i - 1];
+    for (let i = 0; i < n; i++) {
+      const b = (keys[i] >>> shift) & 0xff;
+      tempKeys[prefix[b]] = keys[i];
+      tempVals[prefix[b]++] = vals[i];
+    }
+    keys.set(tempKeys.subarray(0, n));
+    vals.set(tempVals.subarray(0, n));
+  }
+}
+
+// Map a raw depth value into a Uint32 sort key in [0, 0xffffffff].
+export function depthToKey(depth, minDepth, range) {
+  return (((depth - minDepth) / range) * 0xffffffff) >>> 0;
+}
+```

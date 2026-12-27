@@ -1,0 +1,162 @@
+The Vesuvius Challenge monorepo. Contribute to ScrollPrize/villa development by creating an account on GitHub.
+
+vc_render_tifxyz: prefetch only the chunks each TIFF band samples by ShribyrLabs · Pull Request #1905 · ScrollPrize/villa · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+ShribyrLabs
+commented
+Sep 26, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+Rendering a segment that wraps around the scroll to TIFFs now fetches only the chunks each band samples instead of the band's whole bounding box, so the same render needs 26-69% less peak memory and up to 4.8x less download, with byte-identical output.
+Starting with the published PHercParis4 mesh 20260701183128-w053-058 and the Paris 4 ink-3d prediction, I rendered a full-width crop (rows 4335-4904) with render_ink.py's settings and --cache-gb 8 under a 16 GB memory limit. Main is killed at the limit after 3 s; this branch finishes in under 6 s with a 10.2 GiB peak.
+Before: The TIFF path renders 128-row bands, and before each band the readers prefetch the bounding box of its samples. When the segment wraps around the scroll, that box covers everything inside the winding while the samples touch a thin ring of it: on the crop above, about 2,900 chunks requested per band where fewer than 400 are sampled.
+After this PR: Each band plans its exact chunks with insertExactChunksForSamples and reads through PrefetchedArrayView, which is what --prefetch-remote already does for a whole render (#1657). --prefetch-remote and core/src/Slicing.cpp are unchanged.
+Proof:
+The same crop at the default --cache-gb 16, main vs this branch: peak 25.7-26.2 → 17.4 GiB (3 runs each). A 1500 px crop read from the open-data bucket downloads 34,035 → 7,135 MiB, 224 → 89 s. TIFFs are byte-identical in every pair. The new test core/test/test_render_band_prefetch.py fails on main and passes here; it runs in CI next to test_render_fetch_failure.py.
+Staff, I want to share a bug I found and fixed when rendering Paris 4 segments on my 64 GB desktop. The renders kept getting killed at the memory limit I run jobs under, so I wanted to find out why (I first thought it was an issue with my RAM...). Before each batch of 128 output rows, the renderer requests every chunk inside the bounding box of those rows. When a segment wraps around the scroll, that box covers everything inside the winding, but the rows only pass through a thin ring of it. I was seeing about 2,900 chunks requested per batch when fewer than 400 were actually used. The fix works out exactly which chunks each batch will sample and requests only those. It does this with the same chunk planner --prefetch-remote already uses for a whole render, so it's about 30 new lines in vc_render_tifxyz.cpp. The output is identical, a 1500 px crop downloads about 7 GiB instead of 33, and peak memory drops 26 to 69%. Hope it helps!
+I personally verified that the example and proof above were produced by this PR on the stated data.
+Details
+Planner cost is about 0.1 s per render in a worst case with no I/O to save. Chunks are queued without waiting, as the box was.
+Not fixed here: peak can still exceed --cache-gb on full-width crops, and a band spanning every winding saves less. This may be part of vc_render_tifxyz: default --cache-gb 16 stalls silently on smaller Docker hosts, and resume counts zero-byte TIFFs as complete #1404.
+Tested on main f4570bf, Release, gcc 13.3.0, Ryzen 9 7950X, 64 GB. Full benchmark tables and commands on request.
+Chris Scheirer
+added 2 commits
+September 26, 2026 14:46
+core/test: share the float-TIFF writer of the renderer CLI tests
+…
+68c5fd5
+```
+test_render_fetch_failure.py writes its tifxyz surface with a small
+stdlib float32 TIFF writer. The band-prefetch test in the next commit
+needs the same writer, and the script cannot simply be imported (it
+reads the renderer path from argv at import), so move the writer into
+render_test_tiff.py and import it from there. No behaviour change:
+test_render_fetch_failure.py passes 6/6 before and after, on main.
+```
+vc_render_tifxyz: prefetch only the chunks each TIFF band samples
+…
+280379c
+```
+The TIFF path renders a segment in 128-row bands that run its full
+width. readMultiSlice prefetches the bounding box of all the band's
+samples and readCompositeFast that of its surface points. On a winding
+that box covers the area inside the winding while the samples touch a
+thin ring of it. On a band crop of the published PHercParis4 mesh
+20260701183128-w053-058, each full band queued 2,772-3,087 chunks
+where its samples read 369-397.
+
+Per band, plan the exact chunks with insertExactChunksForSamples
+(split across threads by rows; the planner walks every sample and
+offset), queue them without waiting, as the box was queued, and read
+through PrefetchedArrayView so the box request is dropped. This is
+what --prefetch-remote already does for the whole render (ScrollPrize#1657);
+with --prefetch-remote nothing changes. Core Slicing is untouched.
+PrefetchedArrayView's comment now says it may be used once the exact
+prefetch is queued; reads block on chunks still in flight.
+
+Main f4570bf vs this change, default --cache-gb 16, 5 slices, 3
+runs each, identical TIFFs in every pair:
+  w053-058 band crop 23110x570: 25.7-26.2 -> 17.4 GiB, 12-16 -> 6-7 s
+  w059-063 band crop 22000x580: 29.3-29.7 -> 18.0 GiB, 14-15 -> 6-8 s
+  1500-px crop:                 19.5-19.7 -> 6.1 GiB, 5-11 -> 2.1-2.6 s
+  256-px crop, nearly flat:     2.9 -> 1.9-2.0 GiB, 1.0-1.3 -> 0.9-1.2 s
+  the same at 65 slices:        3.0 -> 2.1 GiB, 1.2 -> 1.1 s
+Read from the open-data bucket with --remote-url, fresh cache each
+run (size of that cache after the run): the 1500-px crop 34,035 ->
+7,135 MiB, 224 -> 89 s (n=1); the 256-px crop 2,693 -> 1,410 MiB
+(3 runs each). In an I/O-free synthetic worst case (flat plane,
+uncompressed volume in the page cache) the planner costs about 0.1 s:
+65 slices 0.73 -> 0.83 s, 3 runs each.
+
+test_render_band_prefetch.py serves a synthetic zarr over HTTP and
+renders a diagonal wall whose band box covers all 8 x 8 chunk
+columns. Both band-reader cases fail on main (42 of 64 fetched chunks
+are off the wall) and pass here; --prefetch-remote passes on both.
+
+Refs ScrollPrize#1657, ScrollPrize#1404.
+```
+ShribyrLabs
+requested review from
+giorgioangel,
+hendrikschilling and
+pmh47
+as code owners
+September 26, 2026 23:05
+vercel
+Bot
+commented
+Sep 26, 2026
+Copy link
+Copy Markdown
+Someone is attempting to deploy a commit to the scroll Team on Vercel.
+A member of the Team first needs to authorize it.
+jonmarrs
+mentioned this pull request
+Sep 27, 2026
+container images are 3+ months stale: :edge AND :main both ship the 2026-05-13 build (1e3f4c02) — original crash here is already fixed on main
+#1588
+Closed
+1 task done
+kadenpool
+mentioned this pull request
+Sep 28, 2026
+vc_render_tifxyz: report surface points that fall outside the volume
+#1717
+Closed
+pmh47
+assigned
+hendrikschilling
+Sep 29, 2026
+hendrikschilling
+enabled auto-merge (squash)
+September 30, 2026 18:43
+Hide details
+View details
+hendrikschilling
+merged commit 1f6f87b
+into
+ScrollPrize:main
+Sep 30, 2026
+27 of 28 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+DarthCeltic
+mentioned this pull request
+Sep 30, 2026
+vc_render_tifxyz: record provenance and fix disabled-pyramid metadata
+#1901
+Closed
+CVasilopoulos
+mentioned this pull request
+Oct 1, 2026
+vc_render_tifxyz: accept a remote OME-Zarr URL as --volume (#1555)
+#1863
+Merged
+1 task done
+ShribyrLabs
+deleted the
+fix/render-band-exact-prefetch
+branch
+December 23, 2026 20:18
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+2 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

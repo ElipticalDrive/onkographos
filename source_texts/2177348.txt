@@ -1,0 +1,140 @@
+Context Reviewed on main at 22f408798d4ff38c97d2b65e8b74273d22d49be4. The streaming architecture already uses ChunkPool so chunk objects keep reusable voxel/shell storage. However the terrain-generation API currently defeats much of that...
+
+[Terrain/Performance] Generate directly into pooled chunk storage instead of allocating and copying ChunkData · Issue #78 · gkehren/ft_vox · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+[Terrain/Performance] Generate directly into pooled chunk storage instead of allocating and copying ChunkData #78
+New issue
+Copy link
+New issue
+Copy link
+Closed
+#92
+Closed
+[Terrain/Performance] Generate directly into pooled chunk storage instead of allocating and copying ChunkData#78
+#92
+Copy link
+Description
+gkehren
+opened on Sep 3, 2026
+Issue body actions
+Context
+Reviewed on main at 22f408798d4ff38c97d2b65e8b74273d22d49be4.
+The streaming architecture already uses ChunkPool so chunk objects keep reusable voxel/shell storage. However the terrain-generation API currently defeats much of that benefit by allocating a temporary ChunkData for every generated chunk and then copying it into the pooled Chunk.
+Current generation path:
+```
+ChunkData TerrainGenerator::generateChunk(int chunkX, int chunkZ)
+{
+    ChunkData chunkData;
+    chunkData.voxels.assign(CHUNK_VOLUME, {TextureType::AIR});
+    chunkData.borderVoxels.assign(18 * (CHUNK_HEIGHT + 2) * 18, AIR);
+    ...
+    return chunkData;
+}
+```
+CHUNK_VOLUME is 16×256×16 = 65,536 voxels.
+Then Chunk::generateTerrain() does:
+```
+auto chunkData = generator.generateChunk(genX, genZ);
+setVoxels(chunkData.voxels);
+neighborShellVoxels = chunkData.borderVoxels;
+biomeGrassColors = chunkData.grassColors;
+biomeFoliageColors = chunkData.foliageColors;
+```
+and setVoxels(const std::vector<Voxel>&) copies the vector into Chunk::voxels.
+Problem
+For every streamed chunk, the hot path currently performs avoidable temporary storage work:
+allocates/fills a temporary 65,536-element voxel vector;
+allocates/fills a temporary neighbor shell (18 × (256 + 2) × 18 bytes);
+copies the voxel vector into the already-allocated pooled Chunk storage;
+copies the neighbor shell into the already-allocated pooled Chunk storage;
+destroys the temporary vectors after generation.
+This creates allocator traffic and memory bandwidth pressure exactly in the terrain worker hot path. With generation rates configured in the hundreds of chunks/second and multiple workers, the aggregate cost is significant and works against the purpose of ChunkPool and thread-local generation scratch buffers.
+Simply changing the assignments to std::move would remove copies but still causes each generated chunk to allocate new storage and would replace the reusable buffers held by pooled chunks. The better fix is to generate into reusable destination memory.
+Proposed implementation
+Refactor the terrain API so runtime streaming can provide destination storage.
+Preferred design
+Introduce a reusable output/view structure, for example:
+```
+struct ChunkGenerationTarget
+{
+    std::span<Voxel> voxels;
+    std::span<uint8_t> borderVoxels;
+    std::span<BiomeType, CHUNK_SIZE * CHUNK_SIZE> biomes;
+    std::span<int, CHUNK_SIZE * CHUNK_SIZE> heightMap;
+    std::span<uint32_t, CHUNK_SIZE * CHUNK_SIZE> grassColors;
+    std::span<uint32_t, CHUNK_SIZE * CHUNK_SIZE> foliageColors;
+};
+
+void TerrainGenerator::generateChunkInto(
+    int chunkX, int chunkZ,
+    ChunkGenerationTarget target);
+```
+Chunk::generateTerrain() can then pass its existing pooled storage directly.
+Alternative: make ChunkData capable of referring to caller-owned spans instead of always owning vectors.
+Preserve tool/test ergonomics
+Keep the existing owning API as a thin convenience wrapper for tests/tools if useful:
+```
+ChunkData TerrainGenerator::generateChunk(int x, int z)
+{
+    ChunkData out = allocateOwningChunkData();
+    generateChunkInto(x, z, makeTarget(out));
+    return out;
+}
+```
+Runtime streaming should use generateChunkInto().
+Reset semantics
+Because storage is reused, generateChunkInto() must explicitly initialize/reset all destination state before generation. This should be deterministic and tested so data from a previous pooled chunk cannot leak into the next one.
+Acceptance criteria
+Runtime Chunk::generateTerrain() does not allocate an owning ChunkData voxel/shell vector per chunk.
+Runtime terrain output is written directly into ChunkPool-owned/reusable storage.
+No full CHUNK_VOLUME copy occurs after terrain generation.
+No full border-shell copy occurs after terrain generation.
+Owning generateChunk() may remain for tests/tools, but is not used by the streaming hot path.
+Pool reuse completely resets voxels, shell, biome colors and generation state.
+Existing determinism, border consistency and multi-thread tests stay byte-identical.
+Terrain profiler/benchmark demonstrates reduced allocation/copy overhead or at minimum no regression.
+Suggested validation
+Add an allocation-count benchmark/test around a batch of streamed terrain generation, or compare --profile/runtime benchmark before and after. Test pool reuse by generating two very different coordinates/seeds through the same Chunk storage and comparing the second result against a fresh owning generation.
+Priority
+Medium-High — avoidable allocator and memory-bandwidth cost in the procedural generation hot path.
+Activity
+gkehren
+added 2 commits that reference this issue on Sep 3, 2026
+fix(chunk): carry full generation state through moves; harden #78 per…
+...
+90471ee
+build(tests): add Linux/macOS link deps for test_chunk_lifecycle
+...
+109b1ba
+gkehren
+closed this as completedin #92on Sep 4, 2026
+gkehren
+added a commit that references this issue on Sep 4, 2026
+feat(chunk): decouple chunk metadata from lazily allocated voxel stor…
+...
+e399fd9
+Sign up for free to join this conversation on GitHub. Already have an account? Sign in to comment
+Metadata
+Metadata
+Assignees
+No one assigned
+Labels
+No labels
+No labels
+Type
+No type
+Projects
+No projects
+Milestone
+No milestone
+Relationships
+None yet
+Development
+No branches or pull requests
+Issue actions
+Open in GitHub Copilot app
+You can’t perform that action at this time.

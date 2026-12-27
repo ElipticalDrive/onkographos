@@ -1,0 +1,138 @@
+Why Two zero-allocation register-level additions substantially upgrade optical & radar visualization quality and ergonomics: Lupton asinh highlight-preserving RGB tone mapping: Per-channel rescale= + Gamma RGB clips bright clouds, snow, ...
+
+Color: highlight-preserving Lupton asinh RGB stretch & expanded SpectralExpr presets · Issue #725 · moradology/cogzilla · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Color: highlight-preserving Lupton asinh RGB stretch & expanded SpectralExpr presets #725
+New issue
+Copy link
+New issue
+Copy link
+Done
+#753
+Done
+Color: highlight-preserving Lupton asinh RGB stretch & expanded SpectralExpr presets#725
+#753
+Copy link
+Labels
+enhancementNew feature or request
+Description
+moradology
+opened on Nov 29, 2026
+Issue body actions
+Why
+Two zero-allocation register-level additions substantially upgrade optical & radar visualization quality and ergonomics:
+Lupton asinh highlight-preserving RGB tone mapping: Per-channel rescale= + Gamma RGB clips bright clouds, snow, desert sand, and urban roofs to flat 255 white or desaturates chromaticity toward gray. Lupton's intensity-coupled stretch (used by Sentinel Hub's flagship L2A highlight compression and Rubin/JWST pipelines) scales all three channels by one shared factor $f(I) = \operatorname{asinh}(Q \cdot I / s) / (Q \cdot I / s)$ where $I = (R + G + B)/3$, preserving true hue ratios across dark water/forests and bright cloud tops simultaneously.
+Expanded SpectralExpr zero-buffer presets (bandmath.rs): cogzilla-kernel already evaluates ndvi, ndwi, nbr, ndsi, savi, evi, db, and sar_rgb directly in registers with zero intermediate f32 tile buffer; adding the remaining everyday EO/SAR indices makes common STAC/COG URLs concise and self-documenting.
+Architectural seam & guardrails
+Fused into ColorFormula & GpuColorFormula: Expose Asinh RGB <Q> <stretch> (and/or algorithm=lupton_rgb) in crates/cogzilla-kernel/src/color_formula.rs and crates/cogzilla-gpu/src/expr.rs (GpuColorFormula), maintaining bit-close CPU-vs-GPU parity (max_diff <= 1).
+Zero intermediate buffers for SpectralExpr: Extend SpectralExpr::from_str_opt in crates/cogzilla-kernel/src/bandmath.rs (and GPU expr.wgsl equivalents):
+2-band: mndwi, ndmi, ndbi, gndvi, ndre (red-edge chlorophyll), evi2 (2.5*(N-R)/(N+2.4*R+1)), msavi (0.5*(2*N + 1 - sqrt((2*N+1)² - 8*(N-R)))), rvi (Radar Vegetation Index 4*VH/(VV+VH)), rfdi ((VV-VH)/(VV+VH)).
+4-band: bsi (Bare Soil Index ((SWIR+R)-(NIR+B))/((SWIR+R)+(NIR+B))).
+What to build
+Add Asinh operation to ColorFormula (CPU LUT/SIMD + WGSL GpuColorFormula) with validation tests matching color_formula_rio.txt conventions.
+Add the new presets to SpectralExpr and wire 4-band register evaluation where needed.
+Document in docs/api.md and docs/titiler-divergences.md.
+Acceptance
+High-dynamic-range uint16 Sentinel-2 / Landsat scenes containing both dark water (~300) and bright clouds (> 10,000) preserve chromaticity without channel clipping under Asinh RGB, with CPU vs GPU max_diff <= 1.
+All new SpectralExpr presets match explicit expression= equivalents to < 1e-6 on .npy while running on the fused fast path.
+Activity
+moradology
+added
+enhancementNew feature or request
+on Nov 29, 2026
+moradology commented on Nov 29, 2026
+moradology
+on Nov 29, 2026
+OwnerAuthor
+More actions
+Code-grounded audit against main (17c357b): there is a major architectural trap in running Lupton asinh through ColorFormula, plus several band-order/domain edge cases to pin down in SpectralExpr.
+1. Critical trap: ColorFormula on main runs after rescale_u8 (0..=255 clamping)!
+Look at every ColorFormula call site on main:
+crates/cogzilla-kernel/src/color_formula.rs:4, 212, 238: ColorStage::Lut stores 3× [u8; 256] tables, and apply_rgb(u8, u8, u8) / apply_buffer_in_place operate post-quantization on uint8 bytes.
+crates/cogzilla-server/src/http/cog.rs:566, stats/bbox.rs:3807, http/paint.rs:2895, and crates/cogzilla-gpu/src/shaders/expr.wgsl:306-314 (pack_rgb_formula): all rescale and clamp (val - min) * inv to [0, 255] (u8) before ColorFormula ever executes!
+Why this breaks Lupton asinh:
+If a caller passes ?rescale=0,3000&color_formula=Asinh RGB 10 0.1 on a uint16 Sentinel-2 / Landsat scene, rescale=0,3000 has already clipped every cloud/glint pixel > 3000 to (255, 255, 255) before Asinh runs—completely defeating highlight preservation. Even without rescale (default [0, 65535] on uint16), quantizing to [0..255] first crushes dark water (~300) down to 1/255 (~1-bit water resolution) before asinh stretches it!
+Mathematically, Lupton et al. (2004) RGB stretch is cross-channel coupled in linear f32 space, not a separable 1D [u8; 256] LUT:
+$$I = \frac{R + G + B}{3}, \quad f(I) = \frac{\operatorname{asinh}(Q \cdot \max(I - m, 0) / \text{stretch})}{Q}, \quad (R', G', B') = (R - m, G - m, B - m) \cdot \frac{f(I)}{I - m}$$
+followed by max-channel soft normalization ($\max(R', G', B') &gt; 1 \implies$ divide all 3 channels by $\max$) so bright unsaturated colors keep their hue instead of clipping one channel at a time.
+Recommended seam:
+Expose Lupton stretch cleanly as algorithm=lupton_rgb (with algorithm_params={"Q": 10.0, "stretch": 0.1, "minimum": 0.0} — or q/stretch/minimum) operating on unclipped f32 RGB values (after unscale if requested, and before any Gamma / Sigmoidal / Saturation color_formula post-processing!).
+If Asinh RGB <Q> <stretch> is also accepted in color_formula=, it cannot be a ColorStage::Lut and must bypass rescale_u8's [0, 255] clamp (passing raw/normalized f32 directly into the Lupton kernel, and returning None from ColorFormula::as_lut_then_saturation() at color_formula.rs:197 unless GpuColorFormula / expr.wgsl explicitly runs the Asinh stage on unclipped (vr, vg, vb) before pack_rgb_formula's clamp(..., 0.0, 255.0)!).
+Note also that Asinh does not exist in rio-color (tests/data/color_formula_rio.txt), so document it under docs/titiler-divergences.md and reject non-RGB channel specifiers (e.g. Asinh R ...) or single-band inputs with 400 Bad Request.
+2. SpectralExpr expansion traps (crates/cogzilla-kernel/src/bandmath.rs)
+Band order convention (rvi, rfdi, bsi):
+On main, SpectralExpr::SarRgb (bandmath.rs:30) uses [VV, VH] (b1 = VV, b2 = VH). In rvi = 4 * VH / (VV + VH), the numerator is b2 (VH), NOT b1! Pin [VV, VH] consistently across sar_rgb, rvi (4 * b2 / (b1 + b2)), and rfdi ((b1 - b2) / (b1 + b2)).
+For 4-band bsi (((SWIR + R) - (NIR + B)) / ((SWIR + R) + (NIR + B))), explicitly pin band order (e.g. [SWIR, RED, NIR, BLUE] matching Evi's [NIR, RED, BLUE] descending-wavelength convention vs [BLUE, RED, NIR, SWIR]).
+Default rescale= for non-[-1, 1] presets: http.rs:1686 hardcodes (-1.0, 1.0) for all 2-band SpectralExpr variants (_ => BandRequest::Spectral2). rvi spans [0, 2] (up to 4 if VH > VV) — give rvi a sensible default rescale (0.0, 2.0) (and check bsi -> (-1.0, 1.0), evi2 -> (-0.2, 0.8) matching Evi at http.rs:1672, msavi -> (-0.2, 0.8)).
+msavi negative discriminant & evi2 scaling:
+Simplifying $(2N + 1)^2 - 8(N - R) = (2N - 1)^2 + 8R$: when $R &lt; 0$ (e.g., cubic resampling undershoot or unmasked negative offset) or due to f32 cancellation near $(N=0.5, R=0)$, the discriminant can turn negative -> sqrt returns NaN. Keep eval2 and to_ops() identical (0.5 * (2*N + 1 - sqrt(max_or_raw)) — if matching expression= to < 1e-6, use the exact same sqrt domain so NaN behavior agrees on CPU and WGSL). Document that evi2 and msavi assume reflectance in [0, 1] (?unscale=true for Landsat C2 / Sentinel-2 L2A uint16).
+4-band Spectral4 wiring & case sensitivity:
+Adding SpectralExpr::Bsi (required_bands() == 4) requires extending bandmath.rs (eval4 + to_ops()), render/expr.rs (render_bandmath4 via render_nband_eval::<N, 4, _>), BandRequest::Spectral4 (engine.rs:85) across all exhaustive matches (engine.rs, multi_cog.rs, multi_asset.rs, stats/bbox.rs, http.rs, http/paint.rs, http/stac.rs), and validating default_bands >= 4 when bidx is omitted (so ?expr=bsi on a 3-band COG returns 400 cleanly).
+Also SpectralExpr::from_str_opt (bandmath.rs:46) currently matches case-sensitively (lowercase only); to_ascii_lowercase() avoids ?expr=NDVI / ?expr=MNDWI falling into ExprProgram as unknown identifier.
+moradology commented on Nov 29, 2026
+moradology
+on Nov 29, 2026
+OwnerAuthor
+More actions
+How Best to Fit Into the Existing Library
+1. Exact Crate & Module Home
+cogzilla-kernel/src/bandmath.rs & render/expr.rs — Add SpectralExpr::{Evi2, Msavi, Rvi, Rfdi, Bsi} plus aliases (mndwi, ndmi, ndbi, gndvi, ndre -> NormalizedDiff) and to_ops() definitions. All new single-output presets automatically compile to GPU via GpuBackend::compile_spectral_to_gpu (gpu_backend.rs:2106) with zero WGSL changes!
+cogzilla-kernel/src/render/rgb.rs (or a tiny lupton.rs re-exported from render.rs) — Pure f32 Lupton asinh RGB function (lupton_rgb_pixel / row helper) operating on unclipped (r, g, b) floats before u8 quantization/encoding. Keep color_formula.rs focused on rio-color's [u8; 256] LUT + CIE LCH saturation stages.
+cogzilla-gpu/src/shaders/expr.wgsl & coalesce.rs (optional GPU fast path) — Add lupton_rgb_rgba8 (or a lupton_params flag before pack_rgb_formula in rgb_color_formula_rgba8), reusing the existing GpuMultiBandSlab + GpuColorFormula bind group.
+cogzilla-server —
+algorithms.rs & http/algorithm_params.rs: Register AlgorithmId::LuptonRgb (name: "lupton_rgb", kind: AlgorithmKind::BandMath, input_bands: Some(3), out_bands: Some(3), out_dtype: Fixed(SampleType::Uint8) / Float32 for .npy), with params q, stretch, minimum.
+http.rs, engine.rs, multi_cog.rs, multi_asset.rs, stats/bbox.rs, http/pgstac.rs: Wire BandRequest::LuptonRgb (or unify Spectral1..4 first as below!).
+2. Refactor-First Landing Pad (Coherence Over Special-Casing)
+Collapse Spectral1 / Spectral2 / Spectral3 / Spectral4 into one table-driven BandRequest::Spectral:
+Right now engine.rs:68-90 duplicates Spectral1, Spectral2, Spectral3 across engine.rs, multi_cog.rs, multi_asset.rs, stats/bbox.rs, http.rs:1635-1699, http/paint.rs, and http/stac.rs. Adding Spectral4 for Bsi by copy-pasting a 4th arm everywhere creates needless boilerplate.
+Instead:
+Give SpectralExpr in bandmath.rs two small metadata methods: default_rescale(self) -> (f32, f32) (e.g., Rvi => (0.0, 2.0), Evi | Evi2 | Msavi => (-0.2, 0.8), Db => (-25.0, 0.0), NormalizedDiff | Bsi => (-1.0, 1.0)) and eval_slice(self, v: &[f32]) -> f32 (alongside eval1..eval4 for inlined loops).
+Replace Spectral1 | Spectral2 | Spectral3 with a single BandRequest::Spectral { expr: SpectralExpr, bands_1based: [u16; 4], rescale: (f32, f32), colormap: ColormapName } and a single render_bandmath::<N>(plan, &srcs[..expr.required_bands()], expr, style) in render/expr.rs (backed by existing render_nband_eval::<N, B, _>). That collapses ~6 match arms into 1 across the entire server!
+Fit lupton_rgb cleanly into ALGORITHMS rather than fighting ColorFormula's u8 LUT invariant:
+Because ColorFormula runs after rescale_u8 (clamp(0, 255)) at http/cog.rs:566, stats/bbox.rs:3807, http/paint.rs:2895, and expr.wgsl:306, trying to make ColorFormula::parse("Asinh RGB ...") run before rescale_u8 forces special-case bypasses into shown_array, Paint, GpuColorFormula, and stats/bbox.rs.
+Modeling Lupton as algorithm=lupton_rgb (BandRequest::LuptonRgb) handles the entire pipeline cleanly in one order: unclipped linear f32 -> lupton_rgb -> [optional Gamma/Sigmoidal/Saturation ColorFormula!] -> RGBA8 across /cog, /stac, /mosaicjson, and /searches (BandAlgorithm).
+3. Hot-Path & PR Slicing Discipline
+Zero regression on existing RGB/LUT hot paths: ColorFormula::apply_buffer_in_place's single-LUT fast loop (color_formula.rs:243) and render/rgb.rs's sample_rgb_bilinear_row_clean / CleanRgbNearestPlan AVX2/NEON paths remain completely untouched.
+Recommended PRs:
+PR 1 (SpectralExpr unification + new presets): Table-drive default_rescale + unify BandRequest::Spectral + add mndwi, ndmi, ndbi, gndvi, ndre, evi2, msavi, rvi, rfdi, bsi (bandmath.rs + render/expr.rs + to_ops() GPU parity tests + lowercase matching).
+PR 2 (lupton_rgb): Pure f32 Lupton RGB kernel (cogzilla-kernel/src/render/rgb.rs) + AlgorithmId::LuptonRgb (algorithms.rs, http.rs, engine.rs, multi_cog.rs, multi_asset.rs, stats/bbox.rs, http/pgstac.rs) + optional expr.wgsl GPU kernel + docs/api.md / docs/titiler-divergences.md.
+moradology
+added 4 commits that reference this issue on Nov 29, 2026
+docs: replace synthetic HDR panel with real Sentinel-2 Mt. Adams imag…
+...
+c5384ff
+feat(color): highlight-preserving Lupton asinh RGB & SpectralExpr pre…
+...
+1256e4b
+docs: replace synthetic HDR panel with real Sentinel-2 Mt. Adams imag…
+...
+7e6bb94
+feat(color): highlight-preserving Lupton asinh RGB & SpectralExpr pre…
+...
+6857432
+moradology
+closed this as completedin #753on Nov 29, 2026
+Sign up for free to join this conversation on GitHub. Already have an account? Sign in to comment
+Metadata
+Metadata
+Assignees
+No one assigned
+Labels
+enhancementNew feature or request
+Type
+No type
+Projects
+No projects
+Milestone
+No milestone
+Relationships
+None yet
+Development
+No branches or pull requests
+Issue actions
+Open in GitHub Copilot app
+You can’t perform that action at this time.

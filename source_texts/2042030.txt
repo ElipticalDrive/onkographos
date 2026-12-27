@@ -1,0 +1,223 @@
+# Houdini → Unreal Procedural World Pipeline
+
+A production-style pipeline for generating road-driven procedural
+environments in Houdini and delivering them into Unreal Engine as
+game-ready, organized, collision-safe, LOD'd assets — fully driven
+by a deterministic seed.
+
+```
+Input Spline
+     │
+     ▼
+┌─────────────────────────────────────────────┐
+│              MASTER HDA (world_gen)          │
+│                                               │
+│   Spline → Road Network → Terrain Conform    │
+│                │               │             │
+│                ▼               ▼             │
+│           Buildings        Trees / Foliage   │
+│                │               │             │
+│                ▼               ▼             │
+│           Street Lights     Props / Debris   │
+│                │               │             │
+│                ▼               ▼             │
+│                  Fences / Boundaries         │
+│                │                             │
+│                ▼                             │
+│        Metadata + LOD + Collision Tagging    │
+└─────────────────────────────────────────────┘
+     │
+     ▼
+Houdini Engine for Unreal  (live session)
+     │
+     ▼
+Unreal Import Pipeline (Python)
+  - Static Mesh creation per instance group
+  - LOD chain build
+  - Collision generation
+  - Material assignment (by name/attribute)
+  - Metadata → Asset User Data / Data Asset
+  - Level placement (Instanced Static Mesh / PCG / World Partition)
+```
+
+---
+
+## 1. Repo Layout
+
+```
+houdini_unreal_pipeline/
+├── README.md                      ← this file
+├── hda_python/
+│   ├── world_gen_hda.py           ← top-level HDA orchestration (PythonModule)
+│   ├── road_generator.py          ← road network from spline
+│   ├── scatter_controller.py      ← unified deterministic scatter driver
+│   └── metadata_writer.py         ← writes attributes Unreal will read
+├── vex/
+│   ├── road_conform_terrain.vex   ← conform terrain to road, cut/fill
+│   ├── building_footprint.vex     ← footprint extrusion + floor slicing
+│   ├── scatter_seed.vex           ← per-point deterministic seeding
+│   ├── lod_distance_tag.vex       ← tags points/prims with lod band
+│   └── collision_tag.vex          ← flags prims for simple vs complex collision
+├── unreal_python/
+│   ├── houdini_session_bridge.py  ← launches/attaches HAPI session from Unreal
+│   ├── import_pipeline.py         ← cook → import → organize
+│   ├── lod_builder.py             ← builds LOD chain per static mesh
+│   ├── collision_builder.py       ← generates UCX / simple collision
+│   ├── material_assigner.py       ← maps material attribute → MI instance
+│   └── metadata_bridge.py         ← writes Houdini attribs to UAssetUserData
+└── docs/
+    ├── attribute_contract.md      ← the "API" between Houdini and Unreal
+    └── seed_system.md             ← deterministic seed spec
+```
+
+---
+
+## 2. Digital Asset (HDA) Structure
+
+The pipeline is delivered as **one top-level HDA** (`Sop/world_generator`)
+composed of **locked sub-HDAs**, each independently versioned and testable:
+
+| HDA | Purpose | Key Inputs | Key Outputs |
+|---|---|---|---|
+| `world_generator` (top) | Orchestrates everything, exposes master params | Spline curve | Merged geo, packed instances |
+| `road_network_generator` | Builds road mesh, intersections, sidewalks | Curve | Road mesh, road curve (resampled), width attrs |
+| `terrain_conform` | Cuts/fills heightfield to match road | Heightfield, road curve | Conformed heightfield, terrain mesh |
+| `building_generator` | Placement + procedural building HDA instancing | Buildable zone polygons | Packed building instances |
+| `tree_scatter` | Biome-aware tree scatter with exclusion | Terrain, road mask | Packed tree instances |
+| `streetlight_placer` | Along-road placement at spacing intervals | Road curve | Packed light instances |
+| `prop_scatter` | Secondary detail scatter (trash, benches, hydrants) | Sidewalk mask | Packed prop instances |
+| `fence_generator` | Boundary fences along property lines | Buildable zone edges | Fence segments (packed) |
+| `metadata_stamper` | Final pass — stamps `unreal_*` attributes on everything | All merged geo | Final tagged geo |
+
+**Why sub-HDAs instead of one monolithic graph:**
+- Each is independently testable/regressible (HDA-level unit tests).
+- Artists can swap `tree_scatter` for a biome variant without touching roads.
+- Unreal-side cook can request just one sub-network re-cook (faster iteration).
+
+Each sub-HDA exposes a `seed` parameter that is **derived**, not free — see §5.
+
+---
+
+## 3. Procedural Generation Flow
+
+1. **Input Spline** — user-drawn curve (road centerline), resampled to
+   uniform arc length (`resamplecurve`, `resample_length` param).
+2. **Road Generator** — sweeps road profile along spline, generates
+   intersections where curves cross/branch, outputs a `road_mesh` and a
+   `road_curve` carrying `width`, `lane_count`, `road_type` attributes.
+3. **Terrain Conform** — heightfield `layer` node blends terrain height
+   toward road elevation within a falloff band; cut/fill volume computed
+   and stored as `cutfill_volume` (used later for cost/QA metadata).
+4. **Buildable Zone Extraction** — offsets road polygon outward, subtracts
+   from a boundary polygon, `voronoifracture`/`divide` to produce building
+   lots. Each lot carries a `lot_id`, `lot_area`, `frontage_length`.
+5. **Buildings** — per-lot instancing of building HDAs, chosen from a
+   weighted style table keyed by `zone_type` (residential/commercial/
+   industrial), scaled to `lot_area` and floor count derived from the seed.
+6. **Trees** — `scatter` on terrain constrained by a slope mask and a
+   "keep-out" mask (road + building footprints, dilated). Density driven
+   by a biome noise field.
+7. **Street Lights** — resampled points along `road_curve` at fixed
+   spacing, alternating sides, skipped across intersections.
+8. **Props** — secondary low-density scatter on sidewalk band only.
+9. **Fences** — generated along lot boundary edges that face the street
+   (front-yard fences) or property line (rear fences), gapped at
+   driveway cuts.
+10. **Metadata Stamper** — final pass, described in §6.
+
+---
+
+## 4. Deterministic Seed System
+
+See `docs/seed_system.md` for full spec. Summary:
+
+- One **master seed** (int) exposed on the top HDA.
+- Every sub-generator derives its own seed via a stable hash of
+  `(master_seed, node_name, element_id)` — never uses the raw master
+  seed directly, and never relies on point-order or cook order.
+- This means: changing the tree density slider does **not** reshuffle
+  which building styles were picked, and re-cooking on a different
+  machine/thread count produces bit-identical results.
+
+---
+
+## 5. Unreal Integration
+
+Two supported paths, both included:
+
+**A. Live session (Houdini Engine for Unreal plugin)**
+`unreal_python/houdini_session_bridge.py` attaches to a HAPI session,
+instantiates the HDA as an `HoudiniAssetActor`, pushes parameter changes
+(spline input, master seed, density sliders) from Unreal, and triggers
+cooks. Best for iteration in-editor.
+
+**B. Baked pipeline (headless cook → Unreal import)**
+`unreal_python/import_pipeline.py` runs `hython` headless to cook the
+HDA to disk (FBX/USD per output group), then runs inside the Unreal
+Editor's Python environment to import, organize, LOD, collide, material,
+and place everything. Best for CI / farm generation of many world tiles.
+
+Both paths converge on the same **attribute contract** (`docs/attribute_contract.md`)
+so downstream Unreal logic doesn't care which path produced the geometry.
+
+---
+
+## 6. Metadata Contract (Houdini → Unreal)
+
+Every packed primitive leaving Houdini carries these attributes,
+consumed by `metadata_bridge.py`:
+
+| Attribute | Type | Meaning |
+|---|---|---|
+| `unreal_output_name` | string | Target static mesh / actor name |
+| `unreal_material` | string | Material slot → MI path lookup key |
+| `unreal_collision` | string | `none` \| `simple` \| `complex` |
+| `unreal_lod_group` | string | `hero` \| `mid` \| `background` (drives LOD chain) |
+| `unreal_category` | string | `road`\|`terrain`\|`building`\|`tree`\|`light`\|`prop`\|`fence` |
+| `unreal_instance` | int | 1 = place as ISM/HISM instance, 0 = unique actor |
+| `unreal_seed` | int | Derived per-element seed (for Unreal-side variation, e.g. wind sway phase) |
+| `lot_id` / `road_id` | int | Cross-reference back to source generator for QA/debug |
+
+---
+
+## 7. LOD Generation
+
+- Houdini side: `lod_distance_tag.vex` buckets geometry into `hero` /
+  `mid` / `background` by footprint size + category (buildings & road
+  always hero-capable; props/trees eligible for aggressive LOD).
+- Unreal side: `lod_builder.py` builds LOD0–3 per static mesh using
+  `MeshReductionSettings`, with per-category screen-size thresholds
+  pulled from a config table (trees LOD out earlier than buildings).
+- Foliage/instances (trees, props, lights) use Unreal's native
+  **Hierarchical Instanced Static Mesh** LOD/culling instead of manual
+  per-instance LOD chains.
+
+## 8. Collision
+
+- `collision_tag.vex` decides simple-vs-complex at the source:
+  - Roads, terrain → complex (per-poly) or landscape collision.
+  - Buildings → simple convex hulls (`convexdecomposition` SOP) tagged
+    `unreal_collision = simple`, hull count capped per LOD group.
+  - Props/fences → simple boxes/capsules where possible.
+- `collision_builder.py` reads the tag and calls the matching Unreal
+  editor collision generation function per static mesh.
+
+## 9. Material Assignment
+
+- Houdini assigns a **material key string** (not a texture/shader),
+  e.g. `mat_road_asphalt_01`, `mat_building_brick_urban`.
+- `material_assigner.py` maps key → Material Instance path via a JSON
+  lookup table (`unreal_python/material_map.json`, not checked into
+  this scaffold but referenced), falling back to a "missing material"
+  debug checker material with a logged warning — so a bad key never
+  silently fails an import.
+
+---
+
+## 10. Determinism & QA Checklist
+
+- [ ] Same master seed + same input spline ⇒ byte-identical mesh counts/positions across re-cooks.
+- [ ] Sub-HDA seeds derived, never shared raw.
+- [ ] No `$T`, wall-clock, or thread-order dependent nodes in scatter chains.
+- [ ] All packed prims carry the full metadata contract before leaving Houdini.
+- [ ] Unreal import is idempotent — re-running on the same seed overwrites cleanly, doesn't duplicate actors.

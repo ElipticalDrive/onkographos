@@ -1,0 +1,833 @@
+Open-source room scanner for Meta Quest 3: real-time textured 3D mesh, texture refinement and Gaussian splats in Unity - feat: server-based Gaussian Splat training + UGS rendering + VR debug menu by arghyasur1991 · Pull Request #3 · genesisinteractive/QuestRoomScan
+
+feat: server-based Gaussian Splat training + UGS rendering + VR debug menu by arghyasur1991 · Pull Request #3 · genesisinteractive/QuestRoomScan · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+arghyasur1991
+commented
+Mar 15, 2026
+Copy link
+Copy Markdown
+Collaborator
+Summary
+Major architectural shift from on-device sector-based Gaussian training to a server-based pipeline with on-device UGS rendering, plus a full VR debug menu for runtime control.
+Server-based GS pipeline: Quest captures keyframes + point cloud → uploads ZIP to PC server → server runs COLMAP conversion + GS training (msplat/gsplat/3DGS) with scene denormalization → Quest downloads trained PLY
+UGS rendering: Runtime PLY loading via custom GaussianSplatPlyLoader into Unity Gaussian Splatting fork — no Editor asset pipeline needed. Render mode switching (Mesh/Splat/Both) without GPU resource loss
+VR debug menu: World-space UI Toolkit panel with lazy head-follow, controller ray interaction, live status, training controls, render mode toggle, data management
+Input system: Configurable controller bindings via RoomScanInputHandler, extensible public API
+Cleanup: Removed on-device training code, PlaneDetector, KeyframeStore, custom GSplat renderer (GSRenderer, GSplatBuffers, GSplatRenderFeature, custom shaders) — replaced by UGS fork
+Setup wizard: Auto-configures UGS shaders/compute, URP render feature, Android cleartext traffic, server URL detection
+Test plan
+Build and deploy to Quest 3 — scan a room, verify mesh renders
+Start GS training from debug menu — verify upload, training progress, download
+Switch render mode (Mesh → Splat → Both → Mesh) — verify no state loss
+Verify debug menu follows head, controller ray interacts with buttons
+Verify web dashboard shows live training status, logs, keyframes, point cloud, trained splat
+Made with Cursor
+arghyasur1991
+added 30 commits
+March 14, 2026 13:00
+Implement progressive on-device Gaussian splatting training pipeline
+…
+c677705
+```
+Complete GPU compute shader pipeline ported from msplat (Apache 2.0):
+- Forward: ProjectSH, TileSort (scatter + bitonic sort), Rasterize
+- Backward: RasterizeBackward, ProjectSHBackward (fused SH Adam)
+- Optimizer: AdamStep, gradient stats accumulation
+- Loss: L1 + SSIM forward/backward
+- Densification: classify, split, duplicate, cull, compact
+- InitGaussians: seed from mesh vertices per sector
+
+C# orchestration:
+- GSplatBuffers: GPU buffer management for Gaussian parameters + optimizer state
+- GSplatForwardPass: full forward pipeline dispatch
+- GSplatTrainer: complete training iteration (fwd → loss → bwd → adam)
+- SectorScheduler: 4x4x4 spatial grid, priority-based sector selection
+- GSSectorRenderer: zero-copy rendering from training buffers
+- GSplatManager: top-level integration with scan pipeline
+- TrainingPacer: thermal throttling, quality termination, frame budgeting
+
+Mesh masking: added _GSPLAT_SECTOR_MASK keyword to ScanMeshVertexColor.shader
+to cull mesh triangles in sectors where splats are ready.
+
+Made-with: Cursor
+```
+Fix shader compilation errors and C# build error
+…
+c9b4830
+```
+- GSplatForwardPass.cs: add using Unity.Mathematics for uint3
+- Rasterize.compute / RasterizeBackward.compute: restructure loops so
+  GroupMemoryBarrierWithGroupSync is never inside varying flow control
+  (move per-pixel work into a guarded block after the second barrier)
+- LossL1SSIM.compute: replace dynamic float3 indexing (vRend[c]) with
+  explicit float array to avoid l-value error on GLES3/Vulkan
+- Densify.compute: rename loop variables to avoid j redeclaration warnings
+- GSplatHelpers.hlsl: use 1024u for GS_MAX_TILE_ELEMS to fix
+  signed/unsigned mismatch in TileSort InterlockedMin
+
+Made-with: Cursor
+```
+Fix CS1503: remove erroneous uint cast in GSplatTrainer.SetInt call
+…
+513c98a
+```
+Made-with: Cursor
+```
+Wire GSplat training into setup wizard and scan pipeline
+…
+94b6cb0
+```
+- RoomScanner: add CameraFrameArgs struct, ColorFrameCaptured and
+  MeshExtracted events fired during scan loop
+- GSplatManager: self-wires at runtime by subscribing to RoomScanner
+  events (no circular assembly dependency); defers initialization
+  until sufficient integrations; runs TrainFrame in own Update()
+- RoomScanSetupWizard: detect and create GSplatManager + GSSectorRenderer
+  components (disabled by default); wire all 8 GSplat compute shaders,
+  mesh material, and sector renderer reference
+- Editor asmdef: add Genesis.RoomScan.GSplat reference
+
+Made-with: Cursor
+```
+Remove separate GSplat assembly — merge into Genesis.RoomScan
+…
+81792a0
+```
+The GSplat code lives under Runtime/GSplat/ which is a subdirectory
+of Runtime/. The separate asmdef was unnecessary and forced an
+event-based indirection between RoomScanner and GSplatManager.
+
+Now RoomScanner directly references GSplatManager (same assembly),
+calls OnCameraFrame() and OnMeshExtracted() inline. No more
+self-wiring, event subscriptions, or extra editor asmdef entries.
+
+Made-with: Cursor
+```
+Remove dead RoomAnchorManager references from RoomScanner
+…
+3235619
+```
+RoomAnchorManager was from the abandoned room-anchoring branch and
+doesn't exist on this branch. Remove the field and all usage.
+
+Made-with: Cursor
+```
+Fix shader errors: varying flow control, function ordering, truncation
+…
+b457d52
+```
+- Rasterize.compute / RasterizeBackward.compute: compute tileId from
+  groupId only (uniform across threadgroup) instead of per-thread pixel
+  coords. Use uint for loop counters and range length to eliminate
+  integer divide warnings.
+- ScanMeshVertexColor.shader: move WorldToVoxelUVW definition before
+  the _GSPLAT_SECTOR_MASK ifdef that calls it.
+- SplatRender.shader: fix implicit truncation — radius / screenParams
+  produces float2, not float.
+
+Made-with: Cursor
+```
+Fix SeedFromMesh log spam — skip sectors already attempted
+…
+53d46a8
+```
+SeedFromMesh is a TODO stub that never populates Gaussians, so
+TrainFrame was retrying the same sector every frame (~15fps log spam).
+Track attempted sectors in a HashSet and skip them on subsequent frames.
+
+Made-with: Cursor
+```
+Implement SeedFromMesh: dispatch InitGaussians compute shader
+…
+6edeeb2
+```
+Wire up the actual GPU seeding pipeline that was left as a TODO stub.
+Dispatches InitFromMeshVertices kernel with the sector AABB, reads back
+the atomic counter to set CurrentCount, enabling training to proceed.
+
+Made-with: Cursor
+```
+Fix GSplat seeding: use actual vertex count, retry empty sectors
+…
+19d753e
+```
+Three bugs causing 0 Gaussians in all sectors:
+
+1. Used vertBuf.count (buffer capacity = 838k) instead of actual live
+   vertex count from GPUSurfaceNets._counters[0]. Most buffer slots
+   contain uninitialized garbage, not valid vertices.
+
+2. Empty sectors (no vertices in AABB) stayed MeshOnly, so
+   PickNextSector kept selecting them every frame. Now marked Empty
+   via SectorScheduler.MarkEmpty() to permanently exclude them.
+
+3. TrainFrame returned immediately on empty sectors instead of trying
+   the next candidate. Now loops through up to 4 sectors per frame,
+   marking empties as it goes, until it finds one with Gaussians.
+
+Made-with: Cursor
+```
+Fix sector resurrection + add vertex position diagnostic
+…
+e1536e1
+```
+1. Add NoGeometry state so MarkMeshReady won't resurrect sectors that
+   seeding confirmed have zero vertices in their AABB. Previously
+   MarkEmpty -> MarkMeshReady promoted them back to MeshOnly every
+   mesh extraction cycle, causing infinite re-seeding loops.
+
+2. Add one-time vertex range diagnostic that samples first 2048 verts
+   and logs their min/max position bounds. This reveals exactly where
+   the mesh lives vs where sector AABBs are looking.
+
+Made-with: Cursor
+```
+Split ProjectSHBackward into 2 kernels for Quest 8-UAV limit
+…
+fabbeaf
+```
+Quest's Adreno 740 supports max 8 UAVs per compute kernel. The fused
+ProjectSHBackward had 9 RW buffers. Split into:
+- ProjectBackward: projection/cov gradients (3 RW)
+- SHBackwardAdam: SH backward + fused Adam (6 RW)
+Both are now dispatched sequentially from GSplatTrainer.
+
+Made-with: Cursor
+```
+Separate seeding from training in TrainFrame
+…
+0b395e8
+```
+Seeding empty sectors was blocking training entirely — PickNextSector
+kept returning MeshOnly sectors (high frustum score) instead of
+already-seeded Training sectors. Now TrainFrame has two phases:
+
+1. Seed: opportunistically seed 1 MeshOnly sector per frame
+2. Train: always pick the best Training-state sector and run iterations
+
+Also split PickNextSector into PickNextMeshOnlySector and
+PickNextTrainingSector for targeted scheduling.
+
+Made-with: Cursor
+```
+Transition seeded sectors to Training state
+…
+eccce6a
+```
+After successful seeding, call AdvanceTraining(0 iters) to move the
+sector from MeshOnly to Training state. Without this, Phase 2
+(PickNextTrainingSector) never found the seeded sector, and Phase 1
+re-seeded it every frame in an infinite loop.
+
+Made-with: Cursor
+```
+Add periodic training progress log (every 30 iters + on SplatReady)
+…
+445a077
+```
+Made-with: Cursor
+```
+Fix splat rendering: read raw training buffers instead of projected data
+…
+e7bf8dd
+```
+The old shader expected a pre-projected GaussianData struct (conic,
+screen radius, evaluated color) and a depth-sorted index buffer —
+none of which existed. The renderer only bound buffers.Means.
+
+Now the shader reads directly from training buffers:
+- _Means: world-space positions
+- _FeaturesDC: SH DC coefficients → base color via SH_C0 * dc + 0.5
+- _Opacities: raw values → sigmoid for alpha
+- _Scales: log-space → exp for billboard size
+
+Renders as camera-facing billboard quads with Gaussian falloff.
+No depth sorting (sectors are spatially bounded, acceptable for now).
+
+Made-with: Cursor
+```
+revert Quads (was working), add debug flags and Gaussian diagnostics
+…
+0776b49
+```
+- Revert MeshTopology.Triangles back to Quads (Quads do work on Quest)
+- Add debugSkipTraining flag: seeds Gaussians and immediately marks
+  SplatReady without training, to isolate rendering vs training issues
+- Add debugDisableMeshMask flag (default true): shows both mesh and
+  splats overlaid so splat visibility can be verified
+- Add LogGaussianDiagnostics: reads back first 8 Gaussians when a
+  sector reaches SplatReady, logs pos/col/alpha/scale values
+- Enhanced renderer first-draw log with total gaussian count
+
+Made-with: Cursor
+```
+rewrite SplatRender with proper 3DGS covariance projection + conic fa…
+…
+393ee37
+```
+…lloff
+
+Replace the naive billboard-quad renderer with a proper Gaussian splatting
+renderer that matches the training forward pass math:
+
+- Vertex shader: reads position, scale, rotation quaternion per Gaussian
+- Computes 3D covariance (R*S*S^T*R^T), projects to 2D via EWA splatting
+- Derives pixel-space conic (inverse 2D covariance) and eigenvalue-based
+  radius for proper quad sizing
+- Quad corners offset in clip space by pixel radius (no more uniform billboard)
+- Fragment shader: evaluates elliptical Gaussian falloff using the conic
+  and pixel-space delta from SV_Position
+
+Also: bind _Quats buffer from GSSectorRenderer, default splatSize to 1.0
+(proper covariance-based sizing replaces the old arbitrary multiplier).
+
+Made-with: Cursor
+```
+adopt UGS-style axis decomposition for proper oriented elliptical splats
+…
+f289f62
+```
+Replace conic-based fragment evaluation with eigenvalue decomposition of
+the 2D covariance, matching UnityGaussianSplatting's proven approach:
+
+- DecomposeCovariance: eigenvalues → oriented axis vectors (v1, v2)
+- Quad geometry shaped by axis vectors (oriented ellipse, not axis-aligned)
+- Fragment shader reduced to trivial exp(-dot(uv,uv)) — no conic needed
+- Use NaN discard (asfloat(0x7fc00000)) instead of clip-space hack
+- Add Cull Off for robustness
+- quadUV range [-2,2] for proper Gaussian extent (exp(-4) ≈ 2% at edge)
+
+Key advantage over previous conic approach:
+- Elliptical shape encoded in quad geometry → no per-pixel conic math
+- No SV_Position delta computation → no platform Y-flip issues
+- Simpler varyings (just quadUV interpolated naturally)
+- Matches the rendering quality of UnityGaussianSplatting
+
+Made-with: Cursor
+```
+fix: negate view-space Z to match training convention (was culling al…
+…
+df31450
+```
+…l splats)
+
+Unity's UNITY_MATRIX_V uses OpenGL convention where objects in front
+of the camera have negative Z. The depth check (pView.z <= 0.01) was
+discarding every visible Gaussian. Fix: negate pView.z and mr2 to
+match the training code's positive-Z-forward convention.
+
+Made-with: Cursor
+```
+refactor: compute prepass architecture for splat rendering
+…
+5cb542c
+```
+Move EWA projection, covariance decomposition, and SH evaluation to
+SplatViewPrepass.compute. Render shader is now trivial: reads precomputed
+SplatViewData, positions oriented quads, simple Gaussian falloff in frag.
+All sectors concatenated into a single draw call for Quest performance.
+Robust for up to 100K Gaussians.
+
+Made-with: Cursor
+```
+fix: wire viewPrepassCompute in setup wizard
+…
+b3a10b3
+```
+Add GSSectorRenderer's viewPrepassCompute (SplatViewPrepass.compute) and
+splatMaterial to the shader wiring checks and auto-fix in the setup wizard.
+
+Made-with: Cursor
+```
+feat: GPU bitonic sort + init param fixes for splat rendering
+…
+7d46d35
+```
+Major rendering quality improvements:
+
+1. GPU bitonic sort (SplatSort.compute): back-to-front depth ordering
+   for correct alpha compositing. O(log²N) passes via CSBitonicStep.
+   Sort keys derived from view-space depth in CSInitSortKeys.
+
+2. Blend mode: switched to premultiplied alpha (Blend One OneMinusSrcAlpha)
+   with output half4(col*alpha, alpha) for proper 3DGS compositing.
+
+3. Init params: reduced initial scale from log(voxelSize) to
+   log(voxelSize*0.3) (~1.5cm vs 5cm radius) and initial opacity from
+   sigmoid(0)=50% to sigmoid(-2.2)=10%. Prevents massive overlapping
+   translucent quads that caused "blurry quad noise".
+
+4. Render shader reads sorted indices via _SortBuffer[splatIdx].y.
+   Color varying marked nointerpolation (flat shading per-splat).
+
+5. Setup wizard wires SplatSort.compute to GSSectorRenderer.
+
+Made-with: Cursor
+```
+Add debug toggle to disable passthrough for splat visualization
+…
+0170e2c
+```
+Adds debugDisablePassthrough checkbox to GSplatManager that hides
+OVRPassthroughLayer at runtime, showing splats against a black
+background for easier quality assessment. Uses reflection to avoid
+hard dependency on Meta XR SDK assembly.
+
+Made-with: Cursor
+```
+Fix passthrough toggle and mesh masking with skip-training
+…
+f71df36
+```
+- Passthrough toggle: retry finding OVRPassthroughLayer each frame until
+  found (was getting consumed on first frame before layer existed).
+  Use FindObjectsByType instead of FindAnyObjectByType for reliability.
+- Mesh masking: call UpdateMeshMask() in the skip-training exit path so
+  mesh hides when sectors reach SplatReady state even without training.
+
+Made-with: Cursor
+```
+Fix passthrough toggle: use .enabled instead of hidden field
+…
+58e9481
+```
+Per Meta docs, OVRPassthroughLayer.enabled = false is the correct
+way to disable passthrough rendering. The hidden field alone doesn't
+stop the passthrough compositor. No reflection needed since the
+component is already stored as MonoBehaviour.
+
+Made-with: Cursor
+```
+Replace bitonic sort with UGS radix sort (13 dispatches vs ~100)
+…
+5893193
+```
+Integrate GPUSorting 8-bit LSD radix sort from UnityGaussianSplatting.
+Separate uint key/payload buffers, _SORT_RADIX shader keyword,
+automatic bitonic fallback if wave ops unavailable.
+
+Made-with: Cursor
+```
+Add missing using UnityEngine.Rendering for LocalKeyword
+…
+8c71749
+```
+Made-with: Cursor
+```
+Fix critical training bugs: buffer aliasing + shared step counter
+…
+eac8d7b
+```
+The backward pass was writing intermediate rasterize gradients (VXY, VConic,
+VDepth) into the same buffers the projection backward then read from AND
+wrote to, causing complete gradient corruption. Added separate intermediate
+buffers. Also reset Adam step counter when switching sectors to avoid 30x
+learning rate mismatch. Removed non-functional passthrough toggle code.
+
+Made-with: Cursor
+```
+Fix 5 critical backward pass bugs found via msplat reference audit
+…
+f57b3a2
+```
+1. Cov2DToConicVJP: wrong formula → replaced with -conic*v_conic*conic
+2. ProjectCov3DEWABackward vCov3d: dot() sums instead of component-wise
+   products, missing cross-terms, vCov3d[4]=0
+3. ProjectCov3DEWABackward vMean: vPVx conflated x/y, missing viewmat row 1
+4. ScaleRotToCov3DVJP: missing 0.5 on off-diagonal (double-counted symmetric)
+5. RasterizeBackward: non-atomic += → CAS-based atomic float add
+
+Bugs 1-4 corrupted scale/quat/position gradients causing "big noisy quads."
+Bug 5 lost gradient contributions for multi-tile Gaussians.
+
+Made-with: Cursor
+```
+arghyasur1991
+added 28 commits
+March 15, 2026 18:07
+fix: correct debug menu world-space scale (0.08 not 0.0008)
+…
+684a503
+```
+480px / 100 PPU = 4.8 local units. Scale 0.08 gives ~0.38m wide panel,
+readable at arm's length in VR. Previous 0.0008 was 100x too small.
+
+Made-with: Cursor
+```
+Tune debug menu placement: closer, centered, stable
+…
+46dcfd6
+```
+- Reduce panelDistance from 1.2m to 0.75m (arm's length)
+- Raise followThreshold to 40° so the panel stays put when looked at
+- Stop position lerp when panel is within 5mm of target (no drift)
+- Factor head pitch into vertical placement so panel appears centered
+- Slightly lower follow/rotation speeds for a calmer feel
+
+Made-with: Cursor
+```
+Add VR controller pointer support for world-space debug menu
+…
+c9eae95
+```
+New components:
+- VRDocumentRaycaster: extends WorldDocumentRaycaster, overrides
+  GetWorldRay() to extract the controller ray from OVRPointerEventData
+  instead of converting screen coords → camera ray
+- ControllerRayDriver: picks the active VR controller (hand or touch),
+  updates OVRInputModule.rayTransform, and draws a laser pointer visual
+
+Wizard now sets up the full VR UI input pipeline:
+- EventSystem + OVRInputModule (trigger = click)
+- PanelInputConfiguration (auto-creates PanelEventHandler per panel)
+- VRDocumentRaycaster + ControllerRayDriver
+
+Also added .cursor rule: check local package source before web search
+
+Made-with: Cursor
+```
+Fix asmdef: add Oculus.VR to Editor, UnityEngine.UI to Runtime
+…
+b5cf424
+```
+Editor assembly needs Oculus.VR for OVRInputModule references.
+Runtime assembly needs UnityEngine.UI for WorldDocumentRaycaster base class.
+
+Made-with: Cursor
+```
+Fix debug menu positioning, ray visual, and hover detection
+…
+2ea07ea
+```
+DebugMenuFollower:
+- Place panel using camera.forward directly (not horizon-flattened) so
+  it always appears dead-center in view
+- Panel stays locked in place after snap; only re-centers when angle
+  exceeds threshold (no continuous drift)
+- Billboard rotation no longer triggers re-center cascade
+
+ControllerRayDriver:
+- Ray starts with 5cm forward offset from controller (matches Quest
+  default renderer style)
+- Added cursor sphere dot at the ray endpoint
+- Hover detection now checks for UIDocument on the hit object instead
+  of turning cyan on any physics collider
+- Cursor dot only appears when hovering a UI panel
+
+Made-with: Cursor
+```
+Fix panel/collider alignment: constrain rootVisualElement to content …
+…
+ae66f43
+```
+…size
+
+The world-space panel's auto-generated collider was matching the
+rootVisualElement's default (large) bounds, not the visible 480×640
+content. This caused the menu to appear offset in the collider and
+the ray to show cyan far outside the visible panel area.
+
+Fix: set rootVisualElement to 480×640 in DebugMenuController.OnEnable()
+so the collider exactly matches the visible panel. Changed .debug-root
+USS from fixed size to 100% to fill the now-constrained root.
+
+Made-with: Cursor
+```
+Use UIDocument pivot/worldSpaceSize for proper panel alignment
+…
+60dad90
+```
+Instead of hacking rootVisualElement styles, use the proper Unity 6
+UIDocument world-space properties:
+- pivot = Center → transform position = center of panel
+- worldSpaceSizeMode = Fixed, worldSpaceSize = (480, 640)
+  → collider matches content exactly
+
+Reverted rootVisualElement style hack in DebugMenuController and
+restored .debug-root USS to fixed 480×640.
+
+Made-with: Cursor
+```
+Use Dynamic size mode + Layout pivot reference for UIDocument
+…
+a3af8e0
+```
+- worldSpaceSizeMode = Dynamic: panel auto-sizes to match the 480×640
+  content defined in USS, no hardcoded duplicate dimensions
+- pivotReferenceSize = Layout: pivot computed from root layout size
+- Keeps pivot = Center
+
+Previously worldSpaceSize defaulted to 1920×1080, causing the 480×640
+content to sit in the top-left of a much larger panel/collider.
+
+Made-with: Cursor
+```
+Make ClearAllData async to prevent app freeze
+…
+bd2c786
+```
+File I/O (recursive directory deletes of scan data, keyframe images,
+GS export) now runs on a background thread via Task.Run. Button shows
+"Clearing..." feedback while in progress.
+
+Also throttle per-frame file I/O in debug menu RefreshStatus
+(HasSavedScan, GetFiles) to a 2-second timer to avoid unnecessary
+disk hits every frame.
+
+Made-with: Cursor
+```
+Manual save/load persistence from debug menu
+…
+e2c05b0
+```
+- Remove auto-save interval, auto-load on start, auto-save on pause
+- Keep only save-on-quit (configurable via saveOnQuit flag)
+- Add SaveScanAsync / LoadScanAsync public API on RoomScanner
+- Add SaveScan / LoadScan to ScanAction enum and input handler
+- Add Save Scan / Load Scan buttons to debug menu with async
+  feedback (Saving.../Loading.../Done!/Failed)
+- Move Clear All Data button to bottom of actions list
+- Add busy/ready/flash helpers for all async button actions
+- Bump panel height to 740px for extra buttons
+- Remove unused autoSaveOnPause/autoLoadOnStart from persistence
+
+Made-with: Cursor
+```
+Remove gs_server.py and gs_pipeline.py (migrated to gs-server repo)
+…
+47cf4fe
+```
+Training server and pipeline have been moved to the dedicated
+RoomScan-GaussianSplatServer repository for better separation of
+concerns and independent versioning.
+
+Made-with: Cursor
+```
+Add rich server training dashboard to VR debug menu
+…
+154e0cc
+```
+- Rebrand header: SENTIENCE → QUESTROOMSCAN
+- New SERVER TRAINING section: progress bar, iteration, elapsed,
+  backend, server URL, training message
+- Extend TrainingStatus with backend, iteration, elapsed fields
+- Poll /api/status for richer data instead of /status
+- Add Cancel Training button wired to GSplatServerClient
+- Increase panel height to 980px for new section
+
+Made-with: Cursor
+```
+Fix clear data freeze and add editable server URL in debug menu
+…
+45561fe
+```
+- ClearAllDataAsync: replace Task.Run/await with ThreadPool + Update
+  callback to avoid SynchronizationContext deadlocks on Quest/IL2CPP
+- Debug menu: server URL is now an editable TextField (syncs to
+  GSplatServerClient.ServerUrl on change)
+- Cache GSplatServerClient reference instead of FindAnyObjectByType
+  every frame
+- Remove async lambdas from UI Toolkit callbacks where possible
+
+Made-with: Cursor
+```
+Auto-detect PC LAN IP and set server URL in wizard
+…
+f06cbf9
+```
+The setup wizard now detects this PC's LAN IP via
+NetworkInterface enumeration and writes it into
+GSplatServerClient.serverUrl (e.g. http://192.168.1.42:8420).
+No more manual typing in VR or inspector.
+
+Made-with: Cursor
+```
+Fix CS0029: discard variable shadowed lambda parameter
+…
+36e08d5
+```
+Made-with: Cursor
+```
+feat(wizard): auto-configure Android cleartext HTTP for LAN server ac…
+…
+a06c409
+```
+…cess
+
+Android 9+ blocks plain HTTP by default, preventing Quest from uploading
+to the PC training server. The wizard now checks for and adds
+usesCleartextTraffic + network_security_config.xml to the manifest.
+
+Made-with: Cursor
+```
+fix(wizard): use .androidlib for network security config (Unity 6 com…
+…
+eb64bbe
+```
+…pat)
+
+Unity 6 removed support for raw res/ under Assets/Plugins/Android/.
+Wrap network_security_config.xml in a proper .androidlib with its own
+AndroidManifest.xml and project.properties.
+
+Made-with: Cursor
+```
+fix(wizard): also set Player Settings insecureHttpOption to AlwaysAll…
+…
+b24b806
+```
+…owed
+
+The Android manifest cleartext fix alone wasn't enough — Unity has its
+own insecureHttpOption gate that also blocks HTTP connections.
+
+Made-with: Cursor
+```
+fix(PointCloudExporter): read actual vertex count from GPU counters
+…
+2377318
+```
+Was exporting the entire vertex buffer capacity (838K vertices) instead
+of only the active vertices (~30-40K). This caused 24x slower training
+since msplat creates one gaussian per input point.
+
+Made-with: Cursor
+```
+Add render mode button, download status, and manual splat loading
+…
+8951131
+```
+- Don't auto-load splat after download; store PLY data until user switches
+- Add "Render: Mesh [Splat Ready]" button to debug menu
+- Show upload/download/polling states in training status display
+- CycleRenderMode loads downloaded splat on first switch to Splat mode
+- RoomScanner.HasDownloadedSplat / LoadDownloadedSplat() public API
+
+Made-with: Cursor
+```
+Fix: CycleRenderMode not ToggleRenderMode
+…
+6982a1f
+```
+Made-with: Cursor
+```
+Fix render mode switching destroying mesh/splat state
+…
+6c2d646
+```
+GPUMeshRenderer.OnDisable() sets _ready=false and GSRenderer.OnDisable()
+releases all GPU buffers. Using component.enabled to toggle visibility
+was destroying state irreversibly. Added RenderVisible property to both
+renderers that skips rendering in LateUpdate without disabling the
+component or releasing resources.
+
+Made-with: Cursor
+```
+Fix GS color rendering: SH degree mismatch and view direction flip
+…
+9d351ee
+```
+Two issues caused wrong colors in Unity while web viewer was correct:
+
+1. GSRenderer hardcoded shDegree=2 but msplat outputs degree 3 (45 SH rest
+   coefficients per gaussian). The compute shader used degree 2's stride (24)
+   to index the buffer with stride 45, reading scrambled data for all
+   gaussians after the first. Fix: set shDegree from the data's SHDegree.
+
+2. SH coefficients are trained in COLMAP space (Y-down) but positions are
+   converted to Unity space (Y-up). The view direction for SH evaluation
+   was in Unity space, producing wrong basis function values for all terms
+   with odd powers of Y. Fix: negate viewdir.y before SH evaluation.
+
+Made-with: Cursor
+```
+feat: switch splat rendering from custom GSRenderer to UGS package
+…
+c3f71a3
+```
+Replace the custom Gaussian splat rendering pipeline (GSRenderer,
+GSplatBuffers, GSplatRenderFeature, custom compute shaders) with
+the Unity Gaussian Splatting (UGS) fork's renderer.
+
+- GSplatManager now uses GaussianSplatRenderer + GaussianSplatPlyLoader
+  from UGS for runtime PLY loading and rendering
+- RoomScanner.ApplyRenderMode() uses GSplatManager.RenderVisible which
+  maps to GaussianSplatRenderer.renderVisible (no-destroy toggle)
+- Assembly references updated to include GaussianSplatting
+- RoomScanSetupWizard updated to wire UGS shaders/compute and
+  GaussianSplatURPFeature instead of old GSplatRenderFeature
+
+The old GSRenderer/GSplatRenderFeature files remain but are no longer
+referenced — can be removed in a follow-up cleanup.
+
+Made-with: Cursor
+```
+fix: replace remaining _gsRenderer reference with _ugsRenderer in wizard
+…
+184872c
+```
+Made-with: Cursor
+```
+cleanup: remove dead custom GSplat renderer, add UGS fork dependency
+…
+7c62286
+```
+Removed (replaced by UGS package):
+- GSRenderer.cs — custom compute-based splat renderer
+- GSplatBuffers.cs — GPU buffer container
+- GSplatRenderFeature.cs — custom URP render feature
+- GpuRadixSort.cs — GPU radix sort implementation
+- All custom shaders: SplatViewPrepass, SplatSort, RadixSort,
+  SplatRender, SplatComposite, GSplatHelpers, DeviceRadixSort,
+  SortCommon
+
+Added UGS fork as package dependency in package.json pointing to
+feature/runtime-ply-loading branch with runtime PLY loading support.
+
+Made-with: Cursor
+```
+update height of menu to accomodate
+cf59fd1
+docs: update README and ALGORITHM.md for UGS integration + server pip…
+…
+01de669
+```
+…eline
+
+- README: document server-based GS training flow, UGS rendering, debug menu,
+  render mode switching, updated architecture diagram, UGS fork dependency
+- ALGORITHM §12: rewrite for server pipeline (COLMAP conversion, scene
+  normalization/denormalization, run management), runtime PLY loading via
+  GaussianSplatPlyLoader, UGS SetRuntimeSplatData API, visibility control
+
+Made-with: Cursor
+```
+arghyasur1991
+merged commit 4a9d262
+into
+main
+Mar 15, 2026
+arghyasur1991
+mentioned this pull request
+Apr 19, 2026
+Game-ready setup wizard, scan-flow correctness, and lifecycle fixes
+#14
+Merged
+5 of 7 tasks
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

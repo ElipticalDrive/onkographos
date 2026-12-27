@@ -1,0 +1,104 @@
+--- v006.md
++++ v007.md
+@@ -11,9 +11,9 @@
+ ### Inputs and Outputs
+ *   **Inputs:**
+-    *   Training images $I_j$ and camera poses $C_j$ [S2].
+-    *   Pre-trained 3D diffusion model $\epsilon_\theta$ (trained on ShapeNet cubes) [S2].
++    *   Training data for the base NeRF representation $\theta$ (color and density fields) [S2].
++    *   Pre-trained 3D diffusion model $\epsilon_\theta$ trained on ShapeNet cubes [S2].
+     *   Hyperparameters: Diffusion timestep $t \in [10, 50]$, density threshold $\tau = 0.01$, density weight $w = 0.01$, visibility threshold $V_{thresh} = 2$ (in normalized bounds) [S2].
+ *   **Outputs:**
+-    *   Optimized NeRF parameters $\theta$ (color and density fields) [S2].
++    *   Optimized NeRF parameters $\theta$ [S2].
+ 
+ ### Data Structures
+@@ -36,18 +36,19 @@
+ 
+ 1.  **Cube Importance Sampling:**
+-    *   Query the NeRF densities $\sigma$ at random 3D locations [S2].
+     *   Use the $20 \times 20 \times 20$ importance sampling grid to select cube centers [S2].
+     *   Define a cube size randomly between 1-10% of the scene size [S2].
+     *   Extract a $32 \times 32 \times 32$ cube of densities $\sigma$ from the NeRF at the selected center [S2].
++    *   DSDS uses densities for sampling, which allows sampling of occluded regions [S2].
++    *   Update the importance sampling grid with EMA decay to reflect current density estimates [S2].
+ 
+ 2.  **Discretization:**
+     *   Convert the density cube $\sigma$ into a binary occupancy cube $x_t$ using threshold $\tau$:
+         $$ x_t = \begin{cases} 1 & \text{if } \sigma > \tau \\ -1 & \text{if } \sigma \le \tau \end{cases} $$
+-    *   Note: Unlike SDS, no noise is added to $x_t$ before passing it to the diffusion model [S2].
++    *   Unlike SDS, no noise is added to $x_t$ before passing it to the diffusion model [S2].
+ 
+ 3.  **Denoising:**
+     *   Pass the discretized cube $x_t$ through the pre-trained diffusion model $\epsilon_\theta$ at timestep $t$ to predict the denoised cube $x_0$:
+         $$ x_0 = \text{Denoise}(x_t, t, \epsilon_\theta) $$
+-    *   This step is a single forward pass; gradients do not flow through the diffusion model [S2].
++    *   The DSDS loss distills the diffusion prior with a single forward pass without backpropagating through the diffusion model [S2].
+ 
+ 4.  **Mask Computation:**
+@@ -65,10 +66,11 @@
+     *   To remove floaters outside the convex hull of training views, compute $\mathcal{L}_{vis}$ for 3D locations $q_i$ not seen by any training view:
+         $$ \mathcal{L}_{vis} = \sum_i V(q_i) \sigma_i $$
+-    *   $V(q_i) = 1$ if location $q_i$ is not visible from any training view $j$ (approximated via frustum checks), and $0$ otherwise [S2].
++    *   $V(q_i) = 1\{\sum_{j=1}^v v_{ij} < 1\}$ indicates if the location is not visible from any training view, where $v_{ij} \in \{0, 1\}$ is approximated via a frustum check [S2].
++    *   This approximation does not handle occlusions and overestimates the number of views a location is visible from [S2].
+     *   The visibility threshold is set to two times the largest distance between any two camera origins in the training/evaluation splits [S2]. In Nerfstudio, where bounds are $(-1,1)$, this value is 2 [S2].
+ 
+ 7.  **Gradient Update:**
+     *   Compute total loss: $\mathcal{L}_{total} = \mathcal{L}_{RGB} + \lambda_{DSDS} \mathcal{L}_{DSDS} + \lambda_{vis} \mathcal{L}_{vis}$ [S2].
+-    *   Update NeRF parameters $\theta$ using gradients from $\mathcal{L}_{RGB}$ and $\mathcal{L}_{DSDS}$ (and $\mathcal{L}_{vis}$) [S2]. Note that $\mathcal{L}_{DSDS}$ gradients flow through the NeRF density query but not the diffusion model [S2].
++    *   Update NeRF parameters $\theta$ using gradients from $\mathcal{L}_{RGB}$ and $\mathcal{L}_{DSDS}$ (and $\mathcal{L}_{vis}$) [S2]. Gradients flow through the NeRF density query but not the diffusion model [S2].
+ 
+ ### Pseudocode
+@@ -94,15 +96,13 @@
+     return densities.reshape(resolution, resolution, resolution)
+ 
+-def is_visible(point, view, threshold):
+-    """Check if point is within camera frustum and within depth threshold.
+-    Approximates visibility via frustum check, overestimating visibility [S2]."""
+-    cam_pos = view.position
+-    cam_dir = view.direction
++def is_in_frustum(point, cam_pos, cam_dir, depth_thresh):
++    """Check if point is within camera frustum and depth threshold.
++    Exact frustum projection math is omitted; sources state it is approximated via a frustum check [S2]."""
+     to_point = point - cam_pos
+     dist = np.linalg.norm(to_point)
+     dot = np.dot(to_point, cam_dir) / dist
+-    return dot > 0.5 and dist < threshold  # [G] Standard frustum/depth approximation
++    return dot > 0.0 and dist < depth_thresh  # [G] Simplified cone check approximating frustum
+ 
+-def nerfbusters_step(nerf, diffusion_model, training_views, importance_grid, hyperparams, scene_bounds, ray_march_points, l_rgb):
++def nerfbusters_step(nerf, diffusion_model, training_views, importance_grid, hyperparams, scene_bounds, ray_march_points, l_rgb, ema_rate=0.01):
+     """
+     One optimization step for Nerfbusters.
+@@ -113,4 +113,7 @@
+     cube_size = np.random.uniform(0.01, 0.10) * scene_extent
+     density_cube = query_density_grid(nerf, cube_center, cube_size, resolution=32)
++    
++    # Update importance grid with EMA decay [S2]
++    importance_grid = (1 - ema_rate) * importance_grid + ema_rate * density_cube
+     
+     # 2. Discretization
+@@ -137,5 +140,5 @@
+         visible = False
+         for view in training_views:
+-            if is_visible(point, view, threshold=vis_thresh):
++            if is_in_frustum(point, view.position, view.direction, vis_thresh):
+                 visible = True
+                 break
+@@ -151,6 +154,6 @@
+ ### Edge Cases and Pitfalls
+ *   **Differentiable Mapping Issues:** Using a differentiable function (e.g., sigmoid) to map densities to the diffusion range and backpropagating through it causes issues due to steep or zero gradients [S2]. DSDS avoids this by using hard thresholding and a single forward pass [S2].
+-*   **Accumulated Weights:** Using accumulated weights for sampling is more expensive and requires specifying a view, limiting regularization to visible regions [S2]. DSDS uses densities, which allow sampling of occluded regions [S2].
+-*   **Visibility Approximation:** The visibility check approximates occlusion by only checking frustum intersection, overestimating visibility. This is a simplification for efficiency [S2].
++*   **Accumulated Weights:** Using accumulated weights for sampling is more expensive and requires specifying a view, limiting regularization to visible regions [S2].
++*   **Visibility Approximation:** The visibility check approximates occlusion by only checking frustum intersection, overestimating visibility [S2].
+ 
+ ## Operating characteristics
+@@ -161,5 +164,5 @@
+ *   **Limitations:** Requires decent starting densities (local prior needs context); visibility loss is approximate [S2].
+ *   **When to Use:** When training NeRFs on casually captured images with sparse viewpoints or floaters [S2].
+-*   **When Not to Use:** When high-fidelity global geometry is required without local priors, or when computational resources are extremely limited (though overhead is low) [S2].
++*   **When Not to Use:** Not given in the sources.
+ 
+ ## Background

@@ -1,0 +1,351 @@
+Contribute to openvdb/fvdb-core development by creating an account on GitHub.
+
+`saveNVDB` Optimizations by swahtz · Pull Request #650 · openvdb/fvdb-core · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+swahtz
+commented
+May 10, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+Summary
+Move grid construction in saveNVDB / to_nanovdb off the CPU setValue rebuild and onto a per-residency fast path. CUDA-resident GridBatchData is now built on the GPU via nanovdb::tools::cuda::indexToGrid. CPU-resident GridBatchData is built via a new host-only port that mirrors indexToGrid node-for-node and never touches the GPU. Both paths produce a bit-identical typed grid with the same fvdb_jdata blind metadata as before. Also unblocks BLOSC-compressed writes after moving the file to a .cu translation unit.
+Motivation
+The previous SaveNanoVDB.cpp was the dominant CPU cost when calling fvdb.save(...) on typed grids: every batch rebuilt the NanoVDB grid on the host through the nanovdb::tools::build::Grid proxy, which inserts each active voxel via a hashtable-backed setValue(ijk, value) and then re-walks the proxy in CreateNanoGrid to lay out the final tree. Profiling on a representative Vec3f grid pinned that rebuild plus a few avoidable copies as the bulk of the time. Two sub-issues showed up while addressing it:
+std::vector<HostGridHandle> buffers(batchSize) default-constructed all slots up front, so the existing batchSize == 1 early return never fired.
+Per-batch data.index({bi}) calls re-derived the same shape metadata inside the inner loop.
+JaggedTensor and std::vector<std::string> were passed by value across SaveNanoVDB.{h,cpp}, FVDB.{h,cpp}, and python/Bindings.cpp.
+getIndexGrid issued cudaMemcpyAsync followed immediately by cudaStreamSynchronize, which is just a more expensive synchronous copy.
+An earlier iteration of this PR routed both CPU- and CUDA-resident inputs through nanovdb::tools::cuda::indexToGrid. That regressed CPU-only workloads (every save paid CUDA context init, H2D upload of the grid + values, kernel launch, and D2H copy). The current PR keeps the GPU path for CUDA inputs and adds a host-only port for CPU inputs.
+Changes
+Core: per-residency grid construction
+Rename src/fvdb/detail/io/SaveNanoVDB.cpp to SaveNanoVDB.cu and update src/CMakeLists.txt accordingly.
+New indexToGridHost<DstBuildT> host helper that mirrors nanovdb::tools::cuda::indexToGrid sequentially: computes the destination buffer layout from the source NanoGrid<ValueOnIndex>'s node counts, allocates a single nanovdb::HostBuffer, copies the Grid/Tree/Root headers (with mGridType patched), walks root tiles, upper internal nodes, lower internal nodes, and leaves in order, fixes child offsets when source/dest node sizes differ (matching the GPU kernel's nodeSkip * sizeof() arithmetic), and translates per-slot index lookups via srcValues[srcSlot]. Calls nanovdb::tools::updateChecksum at the end.
+New fvdbToNanovdbGridWithValuesHost per-batch wrapper that:
+copies data to CPU + contiguous if needed,
+reuses a single std::vector<ValueT> values buffer of size numVoxels + 1 across batches,
+leaves slot [0] zero (matches indexToGrid's background convention) and memcpys slots [1..N] from the user data slice,
+calls indexToGridHost, then patchGridWithBlindShape to append the fvdb_jdata blind metadata record (rdim + tailSizes),
+returns the size-1 single grid directly or mergeGrids-merges a multi-grid batch.
+Existing GPU path (fvdbToNanovdbGridWithValues CUDA branch) is rebuilt on top of nanovdb::tools::cuda::indexToGrid. CUDA-resident GridBatchData is fed straight to the kernel; per-batch indexToGrid calls and D2H copies are enqueued on a single CUDA stream with one final cudaStreamSynchronize. Per-batch values buffer is allocated as nanovdb::cuda::DeviceBuffer of size numVoxels + 1 with [0] zero-initialised and [1..N] D2D-copied from cudaData.
+fvdbToNanovdbGridWithValues dispatches on gridBatchData.device().is_cuda(): false → host wrapper (zero GPU touch), true → existing GPU wrapper.
+Fp16 grids no longer use the typed indexToGrid path on either side (BuildToValueMap<Fp16>::type is float, and the kernel rejects the quantized leaf layout). They fall through to saveIndexGridWithBlindData with an fvdb_jdataHalf tag so c10::Half data is preserved exactly via blind metadata.
+New checkPerBatchVoxelCounts validates that data.joffsets per-batch row counts match GridBatchData::numVoxelsAt(bi) before any device indexing, preventing OOB access when the global totalVoxels check happens to pass with mismatched per-batch offsets.
+Cleanups in the same area
+Replace std::vector<HostGridHandle> buffers(batchSize) with reserve(batchSize) so the existing batchSize == 1 early return actually fires.
+Hoist data.index({bi}) shape reads (rdim, tailSizes) out of the per-batch loops in fvdbToNanovdbGridWithValues and saveIndexGridWithBlindData.
+Pass std::optional<JaggedTensor> and std::vector<std::string> by const& in SaveNanoVDB.{h,cu}, FVDB.{h,cpp}, and python/Bindings.cpp.
+Replace cudaMemcpyAsync immediately followed by cudaStreamSynchronize in getIndexGrid with a single cudaMemcpy under a CUDAGuard.
+Build
+Add -DNANOVDB_USE_BLOSC and -DNANOVDB_USE_ZIP to the COMPILE_LANGUAGE:CUDA block in src/CMakeLists.txt. These were previously only set for CXX, so after moving SaveNanoVDB to a .cu file NanoVDB's IO.h selected its "BLOSC disabled" path and BLOSC-compressed writes failed at runtime.
+Files changed
+src/CMakeLists.txt
+src/fvdb/FVDB.cpp, src/fvdb/FVDB.h
+src/fvdb/detail/io/SaveNanoVDB.cpp (deleted)
+src/fvdb/detail/io/SaveNanoVDB.cu (new)
+src/fvdb/detail/io/SaveNanoVDB.h
+src/python/Bindings.cpp
+Test plan
+```
+./build.sh install
+cd tests
+pytest unit/test_io.py -v
+pytest unit -q
+```
+tests/unit/test_io.py: 622 passed, 0 failed.
+BLOSC-compressed save/load tests pass (no BLOSC compression codec was disabled during build errors).
+CPU-resident GridBatchData save path is bit-identical to the pre-branch host rebuild via the existing roundtrip equality assertions.
+CUDA-resident GridBatchData save path exercised on float, Vec3f, double, Vec3d, plus blind-data roundtrip for Fp16.
+Performance
+Measured on this machine, save_nanovdb(grid, "/dev/null", data) with a clustered Vec3f batch (real-workload-like, not random ijk):
+Workload
+Pre-branch
+This PR
+Speedup
+CPU 100K voxels, batch=2
+11.66 ms
+5.51 ms
+2.1x
+CPU 40K voxels, batch=8
+17.29 ms
+1.25 ms
+13.8x
+CUDA 100K voxels, batch=2
+7.54 ms
+1.38 ms
+5.5x
+CUDA 40K voxels, batch=8
+17.58 ms
+4.04 ms
+4.4x
+For the user-reported "CPU + few large grids + tight loop" workload (~100K voxels, batch=2), this PR is now ~2x faster than the pre-branch baseline. An interim version of this branch that routed CPU inputs through the GPU was ~50x slower than the pre-branch baseline; the host fast-path in this PR is what makes the CPU case correct and faster.
+Notes / risks
+Roundtripping a typed grid that was saved with either path produces the same coordinates and the same per-voxel values as before; verified by test_save_and_load_gridbatch and test_io.py's exact-equality / set-equality assertions for CPU and CUDA loads respectively.
+indexToGrid's 1-based active-voxel indexing is handled internally by the per-batch values buffer (slot 0 = background, slots 1..N = active values) on both paths; callers see the same data layout they had before.
+indexToGridHost is a manual port of nanovdb::tools::cuda::indexToGrid. If NanoVDB upgrades change the kernel's per-node offset arithmetic, the host port must be updated to match. The two paths share the same BuildToValueMap and stats predicates so any divergence should surface immediately in test_io.py.
+Fp16 no longer uses NanoVDB's quantized leaf encoding on save. It is now stored as c10::Half blind data tagged fvdb_jdataHalf, which is bit-exact on roundtrip but is a format change for any external consumer that was relying on the previous Fp16 leaf layout. Roundtrip via fvdb itself is unchanged.
+checkPerBatchVoxelCounts is a stricter validation than the previous global-only check; it can now reject inputs that previously crashed with a CUDA OOB instead of failing fast at the API boundary.
+NanoVDB saving: GPU-accelerate grid construction in saveNVDB
+…
+5a5bcb0
+```
+Move SaveNanoVDB.cpp to SaveNanoVDB.cu and rebuild fvdbToNanovdbGridWithValues
+on top of nanovdb::tools::cuda::indexToGrid so the per-grid construction work
+runs on the GPU instead of rebuilding each grid on the CPU. This was the dominant
+hotspot in saveNVDB for typed (e.g. Vec3f, float) grids.
+
+Behavior changes:
+- Standard typed grids (float/double, Vec3f/Vec3d, etc.) are now built on-device
+  via indexToGrid. CPU-resident GridBatchData is uploaded to a temporary
+  DeviceBuffer when needed; all per-batch indexToGrid calls and D2H copies are
+  enqueued on a single CUDA stream with one final cudaStreamSynchronize.
+- Each batch allocates a values buffer of size numVoxels + 1, with a leading
+  zero for indexToGrid's background slot (index 0) and the user values copied
+  into indices 1..N. This preserves indexToGrid's 1-based active-voxel indexing
+  while keeping user data bit-exact on roundtrip.
+- patchGridWithBlindShape rewrites mGridSize, mBlindMetadataCount,
+  mBlindMetadataOffset, mMap, and mGridName on the host buffer and appends the
+  fvdb_jdata blind metadata record (rdim + tailSizes), so a single grid+blind
+  buffer is handed off to nanovdb::mergeGrids.
+- Fp16 grids no longer go through the typed indexToGrid path (BuildToValueMap
+  resolves Fp16 to float, and the kernel rejects the quantized leaf layout).
+  They now fall through to saveIndexGridWithBlindData with an fvdb_jdataHalf
+  tag so c10::Half data is preserved exactly via blind metadata.
+- Add checkPerBatchVoxelCounts to validate that data.joffsets per-batch row
+  counts match GridBatchData::numVoxelsAt(bi) before indexing into device data,
+  preventing OOB access when the global totalVoxels check happens to pass with
+  mismatched per-batch offsets.
+
+Cleanups in the same area:
+- Replace std::vector<HostGridHandle> buffers(batchSize) with reserve(batchSize)
+  so the existing size-1 early return actually fires.
+- Hoist data.index({bi}) shape reads (rdim, tailSizes) out of the per-batch
+  loops in fvdbToNanovdbGridWithValues and saveIndexGridWithBlindData.
+- Pass std::optional<JaggedTensor> and std::vector<std::string> by const& in
+  SaveNanoVDB.{h,cu}, FVDB.{h,cpp}, and python/Bindings.cpp to avoid copies.
+- Replace cudaMemcpyAsync immediately followed by cudaStreamSynchronize in
+  getIndexGrid with a single cudaMemcpy under a CUDAGuard.
+
+Build:
+- Add -DNANOVDB_USE_BLOSC and -DNANOVDB_USE_ZIP to the CUDA compile options in
+  src/CMakeLists.txt. These were previously only set for CXX, so after moving
+  SaveNanoVDB to a .cu file NanoVDB's IO.h selected its "BLOSC disabled" path
+  and BLOSC-compressed writes failed at runtime.
+
+Tested with the full tests/unit suite (2834 passed, 10 skipped, 0 failed).
+
+Signed-off-by: Jonathan Swartz <jonathan@jswartz.info>
+```
+swahtz
+requested a review
+from a team
+as a code owner
+May 10, 2026 07:27
+swahtz
+requested review from
+fwilliams and
+harrism
+May 10, 2026 07:27
+formatting fix
+…
+8de66d4
+```
+Signed-off-by: Jonathan Swartz <jonathan@jswartz.info>
+```
+harrism
+approved these changes
+May 10, 2026
+View reviewed changes
+harrism
+left a comment
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Looks good. Mostly just comment / naming nits.
+Comment thread
+src/fvdb/detail/io/SaveNanoVDB.cu
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+Comment thread
+src/fvdb/detail/io/SaveNanoVDB.cu
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+Comment thread
+src/fvdb/detail/io/SaveNanoVDB.cu
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+Comment thread
+src/fvdb/detail/io/SaveNanoVDB.cu
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+Comment thread
+src/fvdb/detail/io/SaveNanoVDB.cu
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+Comment thread
+src/fvdb/detail/io/SaveNanoVDB.cu
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+swahtz
+and others
+added 9 commits
+May 10, 2026 23:20
+NanoVDB saving: add host fast-path to avoid CPU-resident regression
+…
+9a90829
+```
+Pure addition: previously CPU-resident `GridBatchData` was forced through
+`nanovdb::tools::cuda::indexToGrid`, which paid full CUDA context init,
+H2D upload of the source grid + values, kernel launch, and D2H copy on
+every save call. For CPU-only workloads (e.g. tight simulation checkpoint
+loops with no GPU usage otherwise) this was strictly slower than the
+pre-branch host rebuild it had replaced.
+
+Add a host port of `indexToGrid` (`indexToGridHost`) plus a per-batch
+host wrapper (`fvdbToNanovdbGridWithValuesHost`) that mirrors the GPU
+implementation node-for-node:
+- Compute the destination buffer layout from the source grid's node
+  counts, allocate a single `nanovdb::HostBuffer`, and copy the
+  Grid/Tree/Root headers (with `mGridType` patched to the destination
+  build type).
+- Walk the source's root tiles, upper internal nodes, lower internal
+  nodes, and leaves sequentially. Fix child offsets when source/dest
+  node sizes differ (matching the GPU kernel's `nodeSkip * sizeof()`
+  arithmetic). Translate per-slot index lookups into typed values via
+  `srcValues[srcSlot]`. Copy stats fields (`mMinimum/mMaximum/...`)
+  via the same `srcValues` indexing as the GPU path.
+- Per-batch values buffer is a `std::vector<ValueT>` of size
+  `numVoxels + 1` reused across batches, with slot 0 left zero (matches
+  `indexToGrid`'s background convention) and slots 1..N filled by a
+  single `memcpy` from the user data.
+- After all batches are built, run `nanovdb::tools::updateChecksum` on
+  the host and `nanovdb::mergeGrids` (size-1 batches return directly).
+
+Dispatch in `fvdbToNanovdbGridWithValues`: when
+`gridBatchData.device().is_cuda() == false` it calls the host wrapper
+and never touches the GPU. The CUDA branch is unchanged.
+
+Measured on this machine, save_nanovdb of a clustered 100K-voxel Vec3f
+batch (the user's representative workload, batch=2):
+
+  pre-branch (host rebuild via setValue):   11.66 ms (/dev/null)
+  branch HEAD (GPU path for CPU input):    ~600 ms (/dev/null)  -- regression
+  this commit (host fast-path):              5.51 ms (/dev/null)
+
+So the host fast-path is ~2x faster than the pre-branch baseline for
+CPU-resident inputs, and ~100x faster than the version that forced a
+GPU upload+download round-trip.
+
+Tested with `pytest tests/unit/test_io.py` (622 passed).
+
+Signed-off-by: Jonathan Swartz <jonathan@jswartz.info>
+```
+formatting
+…
+4ad8b14
+```
+Signed-off-by: Jonathan Swartz <jonathan@jswartz.info>
+```
+Update src/fvdb/detail/io/SaveNanoVDB.cu
+…
+9fb9ab6
+```
+Co-authored-by: Mark Harris <mharris@nvidia.com>
+Signed-off-by: Jonathan Swartz <jonathan@jswartz.info>
+```
+Update src/fvdb/detail/io/SaveNanoVDB.cu
+…
+bf362ff
+```
+Co-authored-by: Mark Harris <mharris@nvidia.com>
+Signed-off-by: Jonathan Swartz <jonathan@jswartz.info>
+```
+Update src/fvdb/detail/io/SaveNanoVDB.cu
+…
+4eddffb
+```
+Co-authored-by: Mark Harris <mharris@nvidia.com>
+Signed-off-by: Jonathan Swartz <jonathan@jswartz.info>
+```
+Update src/fvdb/detail/io/SaveNanoVDB.cu
+…
+d10b2b8
+```
+Co-authored-by: Mark Harris <mharris@nvidia.com>
+Signed-off-by: Jonathan Swartz <jonathan@jswartz.info>
+```
+Update src/fvdb/detail/io/SaveNanoVDB.cu
+…
+316689f
+```
+Co-authored-by: Mark Harris <mharris@nvidia.com>
+Signed-off-by: Jonathan Swartz <jonathan@jswartz.info>
+```
+Update src/fvdb/detail/io/SaveNanoVDB.cu
+…
+125d787
+```
+Co-authored-by: Mark Harris <mharris@nvidia.com>
+Signed-off-by: Jonathan Swartz <jonathan@jswartz.info>
+```
+Further comment cleanup
+…
+caf7769
+```
+Signed-off-by: Jonathan Swartz <jonathan@jswartz.info>
+```
+swahtz
+enabled auto-merge (squash)
+May 10, 2026 11:31
+swahtz
+added this to the
+v0.5 milestone
+May 10, 2026
+swahtz
+added
+the
+core library
+Core fVDB library. i.e. anything in the _Cpp module (C++) or fvdb python module
+label
+May 10, 2026
+Hide details
+View details
+swahtz
+merged commit 8806a97
+into
+openvdb:main
+May 10, 2026
+38 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+core library
+Core fVDB library. i.e. anything in the _Cpp module (C++) or fvdb python module
+2 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

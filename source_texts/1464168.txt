@@ -1,0 +1,66 @@
+# [Hybrid Digital Twin](https://hybrid-digital-twin.vercel.app/) — Gaussian Splats + Functional CAD Geometry
+
+Synchronizes **3D Gaussian Splatting** with **functional CAD geometry** in a single Three.js scene: a scanned environment (splats) and a precise engineering mesh (CAD) viewed together, occluding each other correctly, and reacting to each other spatially.
+
+Default scene: `train.splat` (photogrammetry rail-yard scan, ~28 MB) + Khronos `2CylinderEngine.glb` (~121k tris), both streamed on first load. A procedural environment + gearbox act as automatic offline fallbacks (`?placeholder=1`).
+
+## Run
+
+```bash
+npm install
+npm run dev
+```
+
+URL options: `?url=<.splat/.ksplat/.ply url>` — different capture · `?placeholder=1` — offline procedural scene.
+Offline assets: `npm run fetch-assets`, then `useLocalAssets: true` in [src/config.js](src/config.js).
+
+**Controls:** orbit with mouse · `T`/`R`/`S` gizmo modes · HUD toggles (splats, mesh, wireframe, occlusion, shadows) · Save/Load/Reset persists the mesh transform · drop any `.stl`/`.glb` to replace the mesh.
+
+## Phase 1 — Hybrid Rendering
+
+Splat rasterization is delegated to [`@mkkellogg/gaussian-splats-3d`](https://github.com/mkkellogg/GaussianSplats3D)'s `DropInViewer` — a regular `Object3D` **inside our scene**, sharing our WebGL context, camera, and depth buffer (the sharing is what makes per-pixel occlusion possible). The CAD mesh loads in parallel, is auto-normalized, and spawns at a data-derived open spot. The procedural placeholder is encoded into the same `.splat` wire format at runtime — one renderer, two data sources, zero divergence downstream.
+
+## Phase 2 — Depth-Buffer Synchronization
+
+Splats never write depth (sorted + blended), so nothing would hide the *mesh* behind splat geometry. Fix: a **4-pass pipeline** over one shared depth buffer:
+
+1. **Splat depth pre-pass** — patched clone of the library's shader: soft fragments discarded, opaque cores write depth only. Reconstructs a hard "surface" for the fuzzy cloud.
+2. **Mesh pass** — depth-tested against that surface → splats in front occlude the mesh per-pixel. Shadow map bakes here.
+3. **Splat color pass** — worker-sorted, alpha-blended over the result.
+4. **Shadow catcher + gizmo** — after the splats, so ground splats can't paint over the projected shadow.
+
+If the pre-pass can't be built (library shader changed), the loop degrades to single-pass — one-directional occlusion, never a black screen. Shadows bake **on demand** (`autoUpdate = false` + dirty flag), not 4× per frame.
+
+## Phase 3 — Proximity & Logic
+
+- **Glow shader:** injected into the mesh's own PBR materials via `onBeforeCompile` — albedo pushed to warning color, metalness cut (so the color shows on metal), pulsing emissive. One shared uniform reaches every sub-mesh.
+- **Proximity data:** `SplatDensityGrid` bins ~1M splat centers into 0.25-unit voxels, keeps only dense ones (~4k) — filters floaters and compresses the cloud at once. Per-frame query = allocation-free linear scan, mesh AABB → nearest dense voxel → `smoothstep` → `uProximity`.
+- **Interaction + persistence:** `TransformControls` gizmo; `{position, quaternion, scale}` saved to `localStorage` under a versioned key (Save/Load/Reset).
+
+## Architecture Decisions
+
+- **Rent the splat renderer, own the composition.** Rasterization is a solved problem; the composition contract (pass choreography, shadows, proximity, adapters) is the actual product. `sharedMemoryForWorkers: false` avoids COOP/COEP headers that would break CDN assets.
+- **One adapter, renderer-agnostic logic.** `_extractSplatCenters()` pulls a flat `{positions, count}` array out of the library once; SceneLayout, the density grid, and spawn search never touch library internals — the renderer is swappable.
+- **Depth pre-pass with graceful degrade.** Pre-pass material cloned from the library's live shader at a marker string; marker gone → warn once, fall back to single-pass. Library pinned exactly (`0.4.7`) for this reason.
+- **Voxel density grid, not a BVH.** The requirement is distance to *dense* geometry — thresholded voxels filter noise and compress simultaneously; a tree is overhead at this scale.
+- **Extend PBR, don't replace it.** `onBeforeCompile` keeps full lighting + shadows; one uniform in.
+- **Three.js outside React.** React owns the DOM; `HybridScene` owns WebGL. Imperative calls in, throttled callbacks out (fps 2 Hz, proximity 10 Hz) — the render loop never touches the reconciler.
+- **Adaptive quality (30 fps target).** Degradation ladder: MSAA off by default → dynamic resolution down to 45% → suspend the pre-pass last (it rasterizes splats twice). Recovery climbs in reverse, fidelity first; hysteresis + warm-up prevent flapping; every step announced in the HUD.
+
+## Project Structure
+
+```
+├── scripts/download-assets.mjs      # offline asset fetcher
+├── src/
+│   ├── App.jsx                      # HUD: toggles, gizmo modes, state, file picker
+│   ├── config.js                    # asset URLs + every tuning knob
+│   └── viewer/
+│       ├── HybridScene.js           # renderer, DropInViewer, 4-pass loop, API
+│       ├── PlaceholderSplats.js     # procedural environment + .splat encoder
+│       ├── SplatDensityGrid.js      # voxel density index + proximity query
+│       ├── SceneLayout.js           # ground/center estimate, spawn spot
+│       ├── ProximityMaterial.js     # onBeforeCompile glow injection
+│       ├── MeshFactory.js           # glTF/STL loading, gearbox fallback
+│       └── SceneStateSerializer.js  # localStorage transform persistence
+└── package.json                     # react + three + gaussian-splats-3d + vite
+```

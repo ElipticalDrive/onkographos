@@ -1,0 +1,2165 @@
+1
+StarMPI-SVD: Distributed-Memory Parallel Star-M
+Tensor SVD
+arXiv:2611.26451v1 [cs.DC] 19 Nov 2026
+Naman Pesricha∗ , Grey Ballard† , Srinivas Eswar‡ , Md Taufique Hussain† , Vishwas Rao‡ , and Phani Motamarri∗
+Abstract—The star-M tensor algebra generalizes the optimal
+compression guarantees of the matrix singular value decomposition (SVD) to higher-order tensors. The t-SVDM-I decomposition
+is computed using a set of invertible transformations and slicewise truncated SVDs with a prescribed rank, and its adaptive,
+multirank variant t-SVDM-II can determine slice-wise ranks to
+satisfy a prescribed error tolerance. Existing implementations
+of these algorithms are limited to shared-memory environments,
+restricting their applicability to modern large-scale datasets. In
+this work, we present the first distributed-memory implementations of t-SVDM-I and t-SVDM-II, which are generalized to
+N -way tensors. To address computational and communication
+bottlenecks, we design asynchronous, non-blocking communication strategies for efficient data redistribution to obtain highly
+efficient key computational kernels. Strong-scaling experiments
+demonstrate the efficiency and scalability of our approach (at
+least 70% parallel efficiency on up to 128 nodes, or 6144 cores),
+and we apply the star-M compression techniques to a set of
+application datasets of size up to 768 GB.
+Index Terms—Parallel algorithm, Data compaction and compression, Mathematical Software, Distributed architectures
+I. I NTRODUCTION
+L
+ARGE scientific datasets are often naturally multidimensional. A flow simulation, for example, stores several
+velocity components over three spatial dimensions and time.
+Flattening such data into a matrix loses this structure, so
+tensor decompositions are a natural choice for analyzing or
+compressing it. The most widely used are CP [1]–[3], Tucker
+[4], [5], and Tensor-Train (TT) [6]. None of them, however,
+has the property that makes the matrix SVD so appealing.
+By the Eckart–Young theorem, truncating the matrix SVD
+gives the best possible low-rank approximation [7], [8], and
+no comparable result holds for these tensor decompositions
+[9], [10].
+As we describe in Sec. II, the ⋆M framework closes this gap
+[11], [12]. The idea is to transform the tensor along all but its
+first two modes and then treat each frontal slice as an ordinary
+matrix. With a suitable transform, such as the discrete cosine
+transform, truncating the SVDs of these slices gives the best
+approximation of a given t-rank or multi-rank in the Frobenius
+norm [12]. There are two variants [12], [13]: t-SVDM-I keeps
+the same rank in every slice, while t-SVDM-II chooses the
+rank of each slice to meet an error tolerance.
+Software has not kept up with this theory. CP [14]–[19],
+Tucker [20]–[22], and TT [23], [24] all have scalable parallel
+libraries, while most ⋆M codes are written in MATLAB or
+∗ Indian Institute of Science, Bengaluru, KA, INDIA
+† Wake Forest University, Winston-Salem, NC, USA
+‡ Argonne National Laboratory, Lemont, IL, USA
+Python [9], [25], [26]. Recently, a library called PyStarM
+was released that includes high performance and parallel
+implementations of these algorithms [27], but it is limited to
+shared-memory parallelism within a single node.
+This paper presents StarMPI-SVD, the first distributedmemory implementation of t-SVDM-I and t-SVDM-II, for
+tensors with any number of modes. The ⋆M framework yields
+computational steps like tensor-times-matrix (TTM) products
+and matrix SVDs that are inherently parallelizable, but the
+difficulty lies in the steps around them, which we address in
+three ways. First, we partition the tensor so that the TTMs need
+no communication (Section III-A). Second, performing the
+SVDs with no communication requires a different data layout
+from the TTMs, forcing an all-to-all exchange of the whole
+tensor. We break this exchange into non-blocking batches
+and overlap SVD computation while the data is moving
+(Section III-B), which, for example, makes the full run up
+to 1.55× faster on a climate dataset at 32 nodes. Third, tSVDM-II needs a global cutoff across all the singular values.
+Instead of gathering them on one process, we use a twolevel histogram that gathers only a small fraction of them
+(Section III-C), which is more than 100 times faster.
+In Sec. IV, we test StarMPI-SVD on five scientific datasets
+of up to 768 GB and observe effective strong scaling: every
+dataset keeps at least 70% parallel efficiency at the largest
+node count (up to 128 nodes, or 6144 cores). On a single
+node, StarMPI-SVD runs about as fast as PyStarM. It is
+also comparable to the distributed-memory parallel library
+TuckerMPI [20] in both compression and runtime at all node
+counts, and unlike TuckerMPI it has no processor grid to
+tune. Thus, StarMPI-SVD removes the barrier of data set size
+and enables the extension of the ⋆M framework to processing
+very large data, including those produced by supercomputer
+simulations.
+II. BACKGROUND
+A. Notation
+We denote scalars by lowercase italic letters (e.g., x),
+vectors by boldface lowercase (e.g., x), matrices by boldface
+uppercase (e.g., X), and higher-order tensors (N ≥ 3) by
+bold calligraphic letters (e.g., X). An N -way tensor X ∈
+Rd1 ×···×dN has modes of size dk accessed via indices ik .
+Matlab-style indexing is used to access
+qP these objects. The
+Frobenius norm, defined as ∥X∥F =
+x2i1 ...iN [28], serves
+as the default measure of magnitude throughout this work.
+The mode-k unfolding X(k) arranges the mode-k fibers of
+X as columns of a matrix. The mode-k tensor-times-matrix
+2
+product (TTM), written as Y = X ×k A for A ∈ RJ×dk ,
+is defined as Y(k) = AX(k) . The resulting tensor Y has the
+same dimensions as X except for mode-k which has size J.
+Tensors are assumed to be stored in natural-order layout,
+which is a generalization of the column-major order [29]. We
+reserve the index fi for frontal slices, which are obtained by
+fixing all but the first two indices of a tensor. The trailing
+indices are linearized via some function L(·), for e.g., Xfi =
+Xfi = X(:, :, i3 , . . . , iN ) ∈ Rd1 ×d2 where fi = L(i3 , . . . , iN ).
+The setQof all frontal slices is denoted as F whose size is
+n
+|F | = i=3 di . For distributed objects, locally owned pieces
+are distinguished via a bar subscript like X for the global X.
+B. The ⋆M -Product Framework
+The ⋆M -framework is a family of matrix-mimetic tensor
+algebras developed to process data in its inherent multidimensional format [12]. Core to this framework is the ⋆M -product ,
+between tensors of appropriate dimensions,
+parameterized by
+
+N
+a set of transformation matrices Mi ∈ Cdi ×di i=3 . Given
+A ∈ Rm×n×d3 ×···×dN and B ∈ Rn×p×d3 ×···×dN we compute
+C = A ⋆M B ∈ Rm×p×d3 ×···×dN in three stages. First, we
+transform both A and B via TTMs to the M-domain, via
+b = A ×3 M3 · · · ×N MN (and similarly for B).
+b Then the
+A
+frontal slices are multiplied independently, denoted by △, in
+b = A△
+b B.
+b Finally, the result is mapped
+the tranform domain C
+b ×3 M−1 · · · ×N M−1 .
+back to the original domain via C = C
+3
+N
+Under this algebra, the ⋆M -identity tensor I and the ⋆M transpose AT are defined such that their frontal slices in the
+transform domain correspond to the standard matrix idenb T , respectively. Since ⋆M tity Im and matrix transpose A
+f
+product operations decouple into standard matrix multiplications across frontal slices in the transform domain, classical
+linear algebra concepts such as orthogonality, inverses, and
+the singular value decomposition (SVD) extend seamlessly
+to higher-order tensors. This allows matrix algorithms to be
+rigorously lifted to the tensor space, forming the foundation
+for the t-SVDM-I and t-SVDM-II decompositions.
+C. Tensor SVD in the ⋆M Framework
+We provide a brief overview of the two tensor singular value
+decompositions (t-SVD) considered in this work. We refer the
+reader to the following works for more details [12], [13], [30].
+a) t-SVDM-I: Given a third-order tensor A ∈ Rd1 ×d2 ×d3
+and an invertible M ∈ Rd3 ×d3 , the full t-SVDM—which
+serves as the tensor analogue of the full matrix SVD under
+the ⋆M framework—is defined as
+A = U ⋆M S ⋆M VT ,
+(1)
+where U ∈ Rd1 ×d1 ×d3 and V ∈ Rd2 ×d2 ×d3 are orthogonal
+tensors under the ⋆M -product, and S ∈ Rd1 ×d2 ×d3 is an fdiagonal tensor, meaning that each frontal slice S(:, :, i) is
+diagonal for i = 1, . . . , d3 .
+The t-SVDM is computed by first applying the transform
+M along the third mode, performing independent matrix
+SVDs on the transformed frontal slices, and then applying the
+inverse transform to recover the factor tensors in the original
+domain. This formulation naturally extends to higher-order
+tensors A ∈ Rd1 ×d2 ×···×dN by applying the transform along
+modes 3 through N , after which independent matrix SVDs are
+computed on the resulting transformed frontal slices.
+Algorithm 1 N -Way t-SVDM-I Decomposition
+Input:
+Input tensor A ∈ Rd1 ×···×dN , transformation matrices
+
+N
+Mi ∈ Rdi ×di i=3 , and truncation rank k.
+Output: (Uk , Sk , Vk ) with t-rank k such that A ≈ Uk ⋆M
+Sk ⋆M VT
+k.
+T-SVDM-I(A, {Mi } , k)
+b ← A ×3 M3 ×4 · · · ×N MN
+A
+for fi ∈ F do
+
+
+b S,
+b V
+b ← SVD A
+bf
+U,
+i
+
+
+fi
+b fi , b
+b fi
+b b b
+U
+k Sk , Vk ← TRUNCATE U, S, V, k
+end for
+b ×3 M−1 ×4 · · · ×N M−1
+Uk ← U
+3
+N
+−1
+b
+Sk ← S ×3 M−1
+×
+·
+·
+·
+×
+M
+4
+N
+3
+N
+b ×3 M−1 ×4 · · · ×N M−1
+Vk ← V
+3
+N
+return (Uk , Sk , Vk )
+The higher order analogue of the truncated matrix SVD is
+the truncated t-SVDM-I (Alg. 1). By retaining only the top-k
+lateral slices corresponding to the k largest singular values in
+the transform domain—where k < min(d1 , d2 ) is the target
+rank—we obtain the approximation:
+Ak = Uk ⋆M Sk ⋆M VT
+k,
+(2)
+where the reduced factors have dimensions Uk
+∈
+Rd1 ×k×d3 ×···×dN , Sk ∈ Rk×k×d3 ×···×dN , and Vk ∈
+Rd2 ×k×d3 ×···×dN . k is referred to as the t-rank of Ak which
+is the number of nonzero tubes in the core-tensor S.
+If we instead allow different truncation levels to vary across
+the frontal slices, say ρfi for face fi , we can obtain an adaptive
+variant of the t-SVDM. ρ is called the multi-rank of A.
+b) t-SVDM-II: The t-SVDM-II decomposition is the
+adaptive, multi-rank variant of t-SVDM for N -way tensors.
+As illustrated in Figure 1, instead of enforcing a single global
+rank k across all transform-domain frontal slices, t-SVDMII truncates each slice according to its own target rank ρfi .
+b one
+Equivalently, after computing slice-wise SVDs of A,
+retains the first ρfi singular triplets in each slice fi , producing
+factors that reconstruct the multi-rank approximation
+Aρ = Uρ ⋆M Sρ ⋆M VT
+ρ.
+(3)
+This adaptive truncation provides finer control of the
+compression-accuracy trade-off when spectral decay varies
+across slices.
+c) Optimality: A key advantage of the t-SVDM framework is that it admits Eckart–Young–Mirsky-type optimality
+guarantees. Kilmer et al. [12] prove that when the transformation matrices are nonzero multiples of unitary matrices, both
+the t-SVDM-I and t-SVDM-II truncations are exactly optimal
+in terms of Frobenius norm minimization over the set of all
+t-rank or multi-rank constrained tensors.
+3
+Full Tensor
+t-SVDM-I
+t-SVDM-II
+ρd 3
+d3
+d3
+ρd3
+d3
+ρ1
+k
+d1
+d1
+k
+b k ∈ Rd1 ×k×d3
+U
+d2
+bk △V
+b Tk ∈ Rk×d2 ×d3
+S
+d1
+ρ1
+d2
+b ∈ Rd1 ×d2 ×d3
+A
+b ρ (multi-rank ρ)
+U
+d2
+bρ △V
+b Tρ (multi-rank ρ)
+S
+Fig. 1. Illustration of tensor truncation strategies. The center tensor represents the full transformed tensor. t-SVDM-I applies a uniform truncation rank across
+all transformed frontal slices, whereas t-SVDM-II determines adaptive per-slice truncation ranks based on the spectral energy distribution.
+Algorithm 2 N -Way t-SVDM-II with tolerance ϵ
+Input:
+Input tensor A ∈ Rd1 ×···×dN , transformation matrices
+
+N
+Mi ∈ Rdi ×di i=3 , and tolerance ϵ.
+Output: (Uρ , Sρ , Vρ ) with multi-rank ρ such that
+∥A − Aρ ∥F ≤ ϵ ∥A∥F .
+T-SVDM-II(A, {Mi } , ϵ)
+b ← A ×3 M3 ×4 · · · ×N MN
+A
+for fi ∈ F do
+
+
+bf ,S
+bf , V
+b f ← SVD b
+U
+Afi
+i
+i
+i
+end for
+
+ 2 
+bf
+v ← CONCATENATE diag S
+∀fi ∈ F .
+i
+v ← SORT
+Pk (v, ascending)
+wk = ℓ=1 vℓ
+2
+J
+Find the largest index J such that w
+2 < ϵ
+∥bS∥F
+τ ← vJ
+for fi ∈ F do
+n
+o
+bf > τ
+ρfi ← # S
+i
+
+
+b fi , S
+bfi , V
+b fi ← TRUNCATE U
+bf ,S
+bf , V
+b f , ρf
+U
+ρ
+ρ
+ρ
+i
+i
+i
+i
+end for
+b ρ ×3 M−1 ×4 · · · ×N M−1
+Uρ ← U
+3
+N
+bρ ×3 M−1 ×4 · · · ×N M−1
+Sρ ← S
+3
+N
+b ρ ×3 M−1 ×4 · · · ×N M−1
+Vρ ← V
+3
+N
+return (Uρ , Sρ , Vρ )
+D. Relevant Tensor Libraries
+Despite the mathematically pleasing features of the t-SVDM
+algorithm, very few high-performance implementations of
+these methods exist. Most of the original research and reference implementations were in productivity-oriented languages
+like Matlab and Python [12], [13], [30]. PyStarM provided the
+first shared-memory parallel implementation, using threaded
+batched-BLAS and LAPACK kernels, of both t-SVDM variants [27]. The authors analyzed the two main phases on the
+algorithms, TTM and SVD operations, and discussed various
+design choices.
+Distributed-memory parallel versions of other tensor decompositions have a more mature history. CP libraries are the most
+popular with many specialized to incorporate sparse tensors,
+constraints on factors, and hardware accelerators [16], [17],
+[31]–[33]. Tucker/HOSVD [20], [34], [35], Tensor-Train [23],
+[36], and tensor networks [37] are other decompositions with
+distributed-memory libraries.
+In this work, we consider the first distributed-memory
+implementation of the t-SVDM algorithms. Besides the algorithmic contributions, the ability to scale to multiple nodes
+will provide another avenue for practitioners to analyze data
+within the ⋆M framework and enjoy the optimality guarantees
+that come with it.
+III. M ETHODOLOGY
+In this section we describe our MPI parallelization of tSVDM-I and t-SVDM-II for N -way tensors. Both algorithms
+have two phases. The first is a multi-TTM, and the second is
+a slicewise SVD. Note that our algorithms return the t-SVD
+factors in the transformed domain; in order to produce the
+factors in the original domain as presented in Algs. 1 and 2,
+another set of multi-TTMs would be required.
+Figure 2 motivates and illustrates our overall approach for
+a small 4-way example tensor. As shown in Fig. 2(a) the
+multi-TTM updates fibers in modes 3 and 4, and an example
+of each are highlighted in blue and red, respectively. Given
+the transformation matrices M3 and M4 , each fiber can be
+updated independently and in parallel. The slicewise SVDs
+are performed on frontal slices, which corresponds to modes
+1 and 2, and an example frontal slice is highlighted in gray.
+Each slice can be decomposed independently and in parallel.
+Our approach seeks to capitalize on the independence within
+each of the phases, but we observe that each phase calls for
+a different data distribution. We therefore use one distribution
+per phase and redistribute the tensor in between. As we show
+in Fig. 2 and describe in more detail in Sec. III-A, we choose
+a distribution in the multi-TTM phase that ensures that each
+fiber in modes 3 through N is local to a single processor,
+and we choose a distribution in the slicewise SVD phase that
+ensures that each frontal slice is local to a single processor.
+The distribution chosen for multi-TTM leads to a
+communication-optimal 1D matrix multiplication algorithm
+for each TTM assuming p ≤ N /d2k for each 3 ≤ k ≤ N ,
+QN
+where N =
+ℓ=1 dℓ and p is the number of processors
+[38]. In our approach, the only communication required of the
+multi-TTM is the sharing of the transformation matrices across
+all processors, which are typically small relative to the input
+tensor. If the transformation can be generated locally, as in the
+4
+process 1
+49 52 55 58
+109 112 115 118
+3
+4
+7
+50 53 56 59
+2
+2
+5
+8
+51 54 57 60
+8
+111 114 117 120
+12
+63 66 69 72
+A(:, :, :, 1)
+A(:, :, :, 2)
+8
+51 54 57 60
+87 90 93 96
+63 66 69 72
+A(:, :, :, 2)
+11
+39 42 45 48
+27 30 33 36
+75 78 81 84
+15 18 21 24
+85 88 91 94
+73 76 79 82
+61 64 67 70
+110 113 116 119
+98 101 104 107
+86 89 92 95
+74 77 80 83
+62 65 68 71
+111 114 117 120
+99 102 105 108
+87 90 93 96
+75 78 81 84
+12
+63 66 69 72
+b :, :, 2)
+A(:,
+3
+6
+9
+109 112 115 118
+97 100 103 106
+b :, :, 1)
+A(:,
+(b) partitioning A into 3
+processes for multi-TTM
+5 × 2 = 10
+b into 3
+(c) partitioning A
+processes for slicewise SVD
+5 × 2 = 10
+1
+13
+25
+37
+49
+61
+73
+85
+97 109
+1
+13
+25
+37
+49
+61
+73
+85
+97 109
+2
+14
+26
+38
+50
+62
+74
+86
+98 110
+2
+14
+26
+38
+50
+62
+74
+86
+98 110
+3
+15
+27
+39
+51
+63
+75
+87
+99 111
+3
+15
+27
+39
+51
+63
+75
+87
+99 111
+4
+16
+28
+40
+52
+64
+76
+88 100 112
+4
+16
+28
+40
+52
+64
+76
+88 100 112
+5
+17
+29
+41
+53
+65
+77
+89 101 113
+5
+17
+29
+41
+53
+65
+77
+89 101 113
+6
+18
+30
+42
+54
+66
+78
+90 102 114
+6
+18
+30
+42
+54
+66
+78
+90 102 114
+7
+19
+31
+43
+55
+67
+79
+91 103 115
+7
+19
+31
+43
+55
+67
+79
+91 103 115
+8
+20
+32
+44
+56
+68
+80
+92 104 116
+8
+20
+32
+44
+56
+68
+80
+92 104 116
+9
+21
+33
+45
+57
+69
+81
+93 105 117
+9
+21
+33
+45
+57
+69
+81
+93 105 117
+10
+22
+34
+46
+58
+70
+82
+94 106 118
+10
+22
+34
+46
+58
+70
+82
+94 106 118
+11
+23
+35
+47
+59
+71
+83
+95 107 119
+11
+23
+35
+47
+59
+71
+83
+95 107 119
+12
+24
+36
+48
+60
+72
+84
+96 108 120
+12
+24
+36
+48
+60
+72
+84
+96 108 120
+(d) matricized view A(1:2) of the data and
+partitioning into 3 processes for multi-TTM
+3 × 4 = 12
+3 × 4 = 12
+5
+111 114 117 120
+12
+(a) 4-way tensor A of
+shape 3 × 4 × 5 × 2
+9
+14 17 20 23
+2
+99 102 105 108
+A(:, :, :, 1)
+6
+50 53 56 59
+38 41 44 47
+74 77 80 83
+27 30 33 36
+10
+26 29 32 35
+62 65 68 71
+11
+15 18 21 24
+3
+7
+110 113 116 119
+51 54 57 60
+75 78 81 84
+4
+98 101 104 107
+39 42 45 48
+87 90 93 96
+27 30 33 36
+9
+5
+1
+86 89 92 95
+14 17 20 23
+99 102 105 108
+15 18 21 24
+6
+50 53 56 59
+2
+13 16 19 22
+61 64 67 70
+38 41 44 47
+74 77 80 83
+25 28 31 34
+73 76 79 82
+10
+26 29 32 35
+62 65 68 71
+11
+39 42 45 48
+3
+7
+4
+110 113 116 119
+86 89 92 95
+14 17 20 23
+4
+1
+98 101 104 107
+38 41 44 47
+26 29 32 35
+1
+13 16 19 22
+61 64 67 70
+49 52 55 58
+37 40 43 46
+85 88 91 94
+25 28 31 34
+73 76 79 82
+10
+109 112 115 118
+97 100 103 106
+37 40 43 46
+85 88 91 94
+25 28 31 34
+13 16 19 22
+process 3
+49 52 55 58
+97 100 103 106
+37 40 43 46
+1
+process 2
+b (1:2) of the data and
+(e) matricized view A
+partitioning into 3 processes for slicewise SVD
+Fig. 2. A 4-way tensor A and its distribution among 3 processors. Blue highlighted cells in (a) represent one mode-3 fiber and red highlighted cells in (a)
+represent one mode-4 fiber. Gray highlighted cells in (a) represent one frontal slice of the tensor.
+case of a discrete cosine transform, then no communication
+is required. The distribution chosen for the slicewise SVDs
+avoids all communication as well in the case of t-SVDM-I.
+In the case of t-SVDM-II, truncation ranks are determined
+from global singular value information, and the communication performed in this step is described in Sec. III-C. The
+main communication cost for both algorithms is that of the
+tensor redistribution. We leave the question of communication
+optimality of the entire t-SVDM-I and t-SVDM-II algorithms
+to future work.
+A. Parallelization and Data Partitioning
+1) Data Partitioning for TTM phase: To distribute the
+tensor for the multi-TTM phase, we first conceptually linearize
+the first two modes. This transforms the N -way tensor into an
+(N −1)-way tensor whose first mode runs over all pairs of the
+first two indices. We then divide that first mode evenly among
+the processors. This is not a usual block distribution of the
+original tensor, but it is a block distribution of the linearized
+tensor onto a processor grid of shape p×1×· · ·×1. Figure 2(a)
+shows a 4-way example tensor of shape 3 × 4 × 5 × 2, and
+Fig. 2(b) shows how we partition it across three processors.
+This layout keeps every transformed fiber local to a single
+processor. A TTM on modes 3 through N transforms fibers
+that lie entirely inside one subtensor, and each subtensor is
+local to a single process. In Fig. 2(a), the blue cells are a
+mode-3 fiber and the red cells are a mode-4 fiber. Both lie
+inside one local subtensor, so both can be transformed with
+no communication.
+The same layout can be illustrated in a matricized view.
+We reshape the tensor in Fig. 2(b) into a matrix in Fig. 2(d)
+whose rows are indexed by the first two modes and whose
+columns are indexed by the remaining modes. Both linearizations follow natural order (Section II-A). In this view our
+partitioning is a block row partitioning, where each processor
+owns a contiguous block of rows.
+2) Local TTM: After the partitioning above, the multi-TTM
+needs no communication at all. Every processor transforms
+only the fibers it owns. The transformation matrices are small
+compared to the tensor, so every processor keeps its own copy
+of each one.
+Each processor stores its local data as an (N −1)-way tensor.
+Its first N − 2 modes are modes 3 through N of the original
+tensor, and its last mode corresponds to the linearization of
+the original first two modes. Permuting the linearized first two
+5
+8
+6
+5
+68
+49
+61
+73
+50
+62
+74
+65
+51
+63
+75
+20 80
+52
+64
+76
+53
+65
+77
+54
+66
+78
+55
+67
+79
+56
+68
+80
+57
+69
+81
+58
+70
+82
+59
+71
+83
+60
+72
+84
+7
+67
+66
+19 79
+18 78
+17 77
+5
+17
+29
+41
+53
+65
+77
+89 101 113
+6
+18
+30
+42
+54
+66
+78
+90 102 114
+7
+19
+31
+43
+55
+67
+79
+91 103 115
+8
+20
+32
+44
+56
+68
+80
+92 104 116
+30 90
+29 89
+44 104
+49 52 55 58
+74 77 80 83
+62 65 68 71
+32 92
+31 91
+73 76 79 82
+61 64 67 70
+50 53 56 59
+75 78 81 84
+63 66 69 72
+51 54 57 60
+43 103
+42 102
+41 101
+56 116
+55 115
+54 114
+53 113
+(a) matricized view A(1:2) [2]
+of the local content of
+process 2 for TTM phase
+(b) same content
+viewed as a
+5 × 2 × 4 tensor
+Fig. 3. Local data A(1:2) [2] of process 2 in the TTM phase, for the same
+3 × 4 × 5 × 2 tensor and 3-processor distribution shown in Fig. 2. The
+partitioning turns the local part of the 4-way tensor into a 3-way local tensor,
+and the multi-TTM is performed locally on all of its modes but one.
+modes to the last helps local performance of the TTM in the
+original mode 3. In the example of Fig. 2, this local tensor
+has shape 5 × 2 × 4.
+Figure 3(a) shows the local block of the second process
+for our example tensor, taken from the matricized view of
+Fig. 2(d). Reading those entries in row-major order gives the
+3-way tensor of Fig. 3(b), whose modes are the original modes
+3 and 4 followed by the trailing linearized mode.
+We then apply one TTM for each of modes 3 through N of
+the original tensor and skip the trailing mode. In Fig. 3(b) this
+means transforming the first two modes and leaving the third
+alone. Each TTM is a single (batched) BLAS call involving the
+whole local tensor, using the optimized local TTM algorithms
+described in [27], [29].
+3) Data Partitioning for SVD phase: The SVD phase treats
+each frontal slice as a matrix and factors it. Each factorization
+needs the whole slice, which is local to a single process.
+Figure 2(a) shows one frontal slice of the example tensor in
+gray.
+To partition for this phase we conceptually linearize modes
+3 through N and divide this 3rd mode evenly among the
+processors. When the count does not divide evenly, some
+processors take one slice more than the others. Our example
+has ten frontal slices and three processors, so they split as four,
+three and three. Figure 2(c) shows this partitioning.
+The matricized view is the same one we used for the TTM
+phase. There we cut the matrix into blocks of rows. Here
+we cut it into blocks of columns, so each processor owns a
+contiguous block of columns. Figure 2(e) shows the matricized
+view of the same partitioning as Fig. 2(c).
+4) Local SVD: Partitioning for the SVD phase gives each
+processor a set of frontal slices. A processor holds every entry
+of the slices it owns, so it can factor them without any further
+communication.
+(a) matricized view
+b (1:2) [2] of the local
+A
+content of process
+2 for SVD phase
+(b) same content
+viewed as a
+3 × 4 × 3 tensor
+b (1:2) [2] of process 2 in the SVD phase, for the same
+Fig. 4. Local data A
+3 × 4 × 5 × 2 tensor and 3-processor distribution shown in Fig. 2. The
+partitioning turns the local part of the 4-way tensor into a 3-way local tensor,
+and each of its frontal slices is factored locally by an SVD.
+Figure 4(a) shows the local block of the second processor,
+the columns of matrix view shown in Fig. 2(e) that it owns.
+These entries are contiguous in memory, and reading them in
+column-major order gives the 3-way tensor of Fig. 4(b). Its
+first two modes are modes 1 and 2 of the original tensor, and
+its last mode is a local part of the linearization of all other
+original modes. Each frontal slice of this tensor is a complete
+frontal slice of the original tensor, that is, one of the matrices
+the SVD factors.
+We factor each local frontal slice with an optimized sequential SVD and apply the truncation. The slices carry no data
+dependency between them, so every processor works through
+its own slices independently. We overlap these factorizations
+with the redistribution that precedes them, which we describe
+next.
+B. Overlapping the SVD Phase with Redistribution
+The computational cost is typically dominated by the
+slicewise SVD phase, and the communication cost is the
+redistribution of tensor data between phases. We now describe
+how we hide the communication cost by overlapping these two
+operations.
+As illustrated in Fig. 2, the redistribution involves each
+processor exchanging approximately N /p2 data with every
+other processor. We can perform the redistribution with a
+single all-to-all exchange between the two phases. Almost
+every entry of the tensor changes processors, so the bandwidth
+cost (amount of data communicated by each processor) of the
+exchange is Ω(N /p).
+Much of that one-time cost can be hidden. The slicewise
+SVDs are independent of one another, so a processor does not
+have to wait for the whole exchange to finish before it starts
+its computation. As soon as one complete frontal slice has
+arrived, the processor can start factoring it.
+Figure 5 illustrates the benefit of the overlap. The
+Q
+k≥3 dk /p frontal slices the processor will own are cut
+into nb batches, and each batch is exchanged by its own
+6
+frontal slices, cut into nb batches
+B0
+B1
+B2
+B3
+with overlap (nb batches)
+Ialltoallv
+B0
+local SVDs
+idle
+B1
+B2
+B0
+B1
+B3
+B2
+B3
+drain
+without overlap
+Alltoallv
+b
+A
+local SVDs
+idle
+time
+b
+A
+saved
+b with slicewise SVDs, as seen by
+Fig. 5. Overlapping the redistribution of A
+one processor.
+non-blocking MPI_Ialltoallv into a double-buffered receive workspace.
+ Each processor will contribute 1/pth of
+Q
+p·
+d
+k≥3 k /nb frontal slices to the collective, and it
+Q
+
+will receive
+d
+/nb complete frontal slices. The two
+k
+k≥3
+schedules carry the same pair of lanes so they can be read
+against each other, and the dashed boxes mark the spans in
+which the processor has nothing to compute. With overlap, the
+exchange for batch Bb is posted and then flies while the slices
+of Bb−1 , which have already arrived, are factored; the process
+therefore stalls only for the first exchange, since nothing has
+arrived to compute on yet, and the last batch drains with no
+communication left to hide behind. Without overlap the entire
+exchange completes before any factorization starts, so the stall
+lasts as long as the exchange does. The schedule is illustrated
+as compute bound, the regime in which the overlap pays off;
+when communication dominates, the later exchange blocks
+extend past the SVDs below them and the cost of the SVD
+computations is hidden.
+C. Parallelizing Truncation for t-SVDM-II
+After each processor finishes the SVDs of its local frontal
+slices, it must determine how many singular values to keep.
+For t-SVDM-I, this step is trivial: the user supplies a single
+rank k and every slice is truncated to that rank. No communication is needed.
+For t-SVDM-II, the situation is different. The algorithm
+must choose a truncation rank ρfi for every frontal slice
+independently, subject to a user-specified relative error tolerance ε. This requires finding a global threshold singular
+value τ such that discarding every singular value below τ
+keeps the discarded spectral energy within the allowed budget.
+Because the singular values are distributed across processors,
+computing τ requires communication.
+The simplest approach is to gather every singular value to
+a single root process, sort them, scan the sorted list to find τ ,
+and then broadcast τ back to every process. This is attractive
+because the number of singular values is small compared to
+the size of the tensor, and it works reasonably well in shared
+memory parallelization [27].
+However, as the tensor dimensions and node counts grow,
+the gather and sort on the root processor become a bottleneck.
+The root must store and sort every singular value in the entire
+tensor, and the time spent there can dominate the truncation
+phase. To avoid gathering every singular value, we use a
+distributed two-level histogram refined strategy to find τ . The
+idea is to compute local histograms, then communicate to
+obtain global spectral energies of each bin and determine in
+which bin the threshold τ lies. Then only the singular values
+in the target bin need to be gathered and sorted for exact
+refinement. Figure 6 illustrates the complete procedure on four
+processors.
+1) Level 1: Distributed Histogram Localization: After selecting the parameter B, the number of histogram bins, the
+goal is to select splitters so that the number of global singular
+values in each bin is even. To this end, we determine a
+global maximum and minimum via MPI_Allreduce, and
+then we logarithmically space the bins between those values.
+Logarithmic spacing is important: the singular value spectra
+of compressible scientific tensors decay rapidly, so most of
+the energy lives in a small range near σmax , and uniform
+bins would waste resolution
+P there.2 Each processor accumulates
+spectral energy Eb =
+σi ∈b σi into its local bins, and an
+MPI_Allreduce produces a global histogram. The bins are
+scanned in ascending order to find the first bin b∗ whose
+cumulative energy exceeds the truncation budget. At this point,
+τ is known to lie inside b∗ . This level is shown in Figure 6(a).
+2) Level 2: Exact Local Refinement: Only the singular values that fall inside b∗ are gathered to the root via
+MPI_Gatherv. The root sorts this small candidate set and
+increments the cumulative energy until the budget is exceeded,
+selecting the corresponding singular value as the exact cutoff
+τ . This value is then broadcast to every process, as shown
+in Figure 6(b). Because only a small fraction of the singular values are communicated in the second level, the total
+communication volume is far smaller (by an expected factor
+of O(B)) than a full gather. Our experiments show that this
+approach reduces the truncation time by two to three orders
+of magnitude over the full gather.
+Once τ is known, the physical truncation itself is entirely
+local. Each processor independently extracts the required
+b and V
+b factor matrices, keeping only
+columns from its local U
+those singular triplets whose singular value is at least τ .
+D. Full Parallel t-SVDM-I and t-SVDM-II Algorithms
+Algorithm 4 is the pseudocode for both the parallel tSVDM-I and t-SVDM-II algorithms described in the preceding
+sections (Secs. III-A to III-C). A separate listing (Alg. 3) is
+provided for the parallel truncation phase for the t-SVDM-II
+algorithm.
+IV. R ESULTS
+A. Experimental Setup
+StarMPI-SVD is implemented in C++ using MPI for interprocess communication along with BLAS and LAPACK
+for local computation. For BLAS routines, we use Intel
+oneMKL [39] because it provides a batched BLAS interface,
+7
+local energies
+Eb
+local spectrum
+σ
+global histogram Eb
+same on every rank
+root sorts,
+refines on P0
+local σi ∈ b∗
+cutoff on
+every rank
+P0
+P3
+none
+Etol
+σmin
+b∗
+(a) Level 1: Distributed Histogram Localization
+τ
+τ =
+Bcast
+τ
+Ecum
+Gatherv on root P0
+σi ∈ b∗
+Allreduce
+P
+Eb
+P2
+Allreduce
+σmin , σmax
+P1
+τ =
+τ =
+τ =
+σmax
+(b) Level 2: Exact Local Refinement
+Fig. 6. Two-level histogram refined cutoff on four processors (rows). (a) Level 1: each processor accumulates spectral energy into B logarithmically spaced
+bins; a single MPI_AllreduceP
+produces a global histogram requiring only O(B) words per process. The first bin b∗ whose cumulative energy exceeds
+the truncation budget Etol = ε2 i σi2 (red dashed line) is identified as the target bin containing τ . (b) Level 2: only singular values falling inside b∗ are
+gathered to the root via MPI_Gatherv, sorted, and used to pinpoint the exact cutoff τ , which is then broadcast to all processors.
+Algorithm 3 Compute singular value threshold τ
+Input: Π is a p × 1 grid of processors.
+b ∈ Rd1 ×···×dN is a f-diagonal tensor distributed by
+Input: S
+linearizing the first two modes and evenly dividing them
+across the p processors.
+Input: Energy tolerance ϵ.
+Output: τ ∈ R is the threshold achieving ϵ relative error.
+b ϵ)
+1: HISTCUTOFF(Π, S,
+2: // Compute bin spacing
+
+ 
+bf
+3: σ ← CONCATENATE diag S
+∀fi ∈ F
+i
+4: σ min ← min (σ)
+5: σmin ← MPI A LLREDUCE (σ min , MIN)
+6: σ max ← max (σ)
+7: σmax ← MPI A LLREDUCE (σ max , MAX)
+8: B ← LOGSPACE(σmin , σmax )
+9: // Compute local histograms
+P
+2
+10: E b ←
+σi ∈b σi
+11: E ← MPI A LLREDUCE (E, SUM)
+P 2
+12: Find the first index b∗ such that Eb > ϵ2
+i σi
+13: // Gather target bin to root
+14: σ b∗ ← CONCATENATE (σi ∈ Eb∗ )
+15: s ←MPI G ATHERV (root, σ b∗ )
+16: // Compute exact local refinement and broadcast
+17: if root then
+18:
+Sort and scale s based onP
+global Eb∗
+19:
+Find τ such that sτ ≤ ϵ2 i σi2
+20:
+MPI Bcast(τ )
+21: end if
+22: return τ
+which is not part of standard BLAS libraries. We use the
+CBLAS routines ?gemm and ?gemm_batch_strided for
+the TTMs and the LAPACK routines ?gesvd, ?gesdd, and
+?gesvdx for the slicewise SVDs.
+We perform all experiments on the highmemory partition
+of the PARAM Pravega supercomputer [40] at the Indian
+Institute of Science, using process-based parallelism only.
+This partition has 156 nodes, each with two Intel Xeon
+Platinum 8268 processors (48 cores in total) and 768 GB of
+memory. The nodes are connected by HDR InfiniBand at
+100 Gb/s in a 1:1 fat-tree topology and share a 4 PB Lustre
+filesystem. We build our implementation with the Intel oneAPI
+icpx 2023.1.0 compiler, using the C++17 standard, the -O3
+-xHost flags, and the C++ standard library of GCC 12.2.0.
+We link against Intel MPI 2021.9.0 and the sequential LP64
+interface of MKL 2023.2.0. To time each phase, we place
+explicit barriers around it and take the maximum time over all
+processes. For each configuration, we perform one warm-up
+run followed by five or ten timed runs and report the mean of
+these maxima.
+B. Benchmark Datasets
+We evaluate our implementation on the five scientific
+datasets listed in Table I, which are 3- to 6-dimensional tensors
+ranging in size from 78 GB to 768 GB.
+Three datasets come from fluid simulations. The first,
+miranda, is the density field from a direct numerical simulation of the Rayleigh–Taylor instability, in which two fluids
+of relative density 1 and 3 undergo turbulent mixing [41].
+We use the full-resolution 30723 version distributed by SDRBench [42], [43]. The second, iso, comes from the Johns
+Hopkins Turbulence Databases [44]–[47]. It holds one snapshot of forced isotropic turbulence at Reλ ≈ 610 on a 40963
+grid, and its three velocity components form a fourth mode.
+The third, halfcylinder, is an ensemble of incompressible
+flows past a half-cylinder at Reynolds numbers 160, 320, 640,
+and 6400, simulated with the Gerris solver and resampled onto
+a regular grid [48], [49], with 151 time steps and three velocity
+components.
+We also test our implementation on climate reanalysis and
+hyperspectral imaging data. The climate dataset, ncep-air,
+is global air temperature from the NCEP/NCAR Reanalysis [50], on a 2.5◦ grid at 17 pressure levels. PyStarM used a
+10-year subset [27]; here we use 70 years (1948–2017), with
+time again split into time of day, day of year, and year, and
+we remove February 29 so that every year has 365 days. The
+imaging dataset, icvl, contains 186 hyperspectral images of
+natural scenes [51], each with 31 spectral bands from 400 to
+700 nm .
+To isolate the effect of individual design decisions, we
+additionally use six synthetic 4-way tensors of 64 GB each
+(float32), whose frontal slices range from 64 × 64 to
+2048 × 2048: 64 × 64 × 2048 × 2048, 128 × 128 × 1024 × 1024,
+8
+TABLE I
+S CIENTIFIC DATASETS USED FOR EVALUATING THE
+DISTRIBUTED - MEMORY T-SVDM-I AND T-SVDM-II IMPLEMENTATIONS .
+Algorithm 4 Parallel N -Way t-SVDM Decomposition
+Input: Π is a p × 1 grid of processors.
+Input: A ∈ Rd1 ×···×dN is distributed by linearizing the
+first two modes and evenly dividing them across the p
+processors (see Fig. 2(d)). A ∈ R(d1 ·d2 )/p×···×dN is the
+locally-owned tensor.
+
+N
+Input: Transformation matrices Mi ∈ Rdi ×di i=3 replicated on all processors.
+Input: r could either be an slicewise rank k for t-SVDM-I or
+an energy tolerance ϵ for t-SVDM-II.
+b k, S
+bk , V
+b k ) is the t-SVDM computed whose frontal
+Output: (U
+slices are stored evenly across the p processors (see
+b ,S
+b ,V
+b ) are the locally-owned slices.
+Fig. 2(e)). (U
+k
+k
+k
+1: PAR - T-SVDM(Π, A, {Mi } , r)
+2: // Local TTM to transform data
+b ← A ×3 M3 ×4 · · · ×N MN
+3: A
+4: // Redistribute frontal slices and factorize
+5: prev ← none
+6: rec ← none
+7: // Loop over all nb batches of column/slice blocks
+8: for i = 1 to nb do
+9:
+// Pack it column/slice block
+b
+10:
+send ← PACK(A
+(1:2) [i])
+11:
+// Redistribute in non-blocking fashion
+12:
+rec ← MPI I ALLTOALLV(send)
+13:
+// Overlap prev computation with communication
+14:
+if prev then
+15:
+// Process all slices in previous batch
+16:
+for f ∈ prev do
+b ,S
+b ,V
+b ← SVD(A
+b )
+17:
+U
+f
+f
+f
+f
+18:
+end for
+19:
+end if
+20:
+MPI WAIT(rec)
+21:
+prev ← rec
+22: end for
+23: // Compute slicewise ranks
+24: if r is an integer then
+25:
+// All slices get r
+26:
+kf ← r
+27: else
+28:
+// Compute global threshold via histogram refinement
+b r)
+29:
+τ←
+HISTCUTOFF(Π,
+S,
+n
+o
+b
+30:
+ρf ← # Sf > τ
+31:
+kf ← ρf
+32: end if
+33: // Truncate local factors
+34: for f ∈ F do
+bf, S
+bf , V
+b f ← TRUNCATE(U
+b ,S
+b ,V
+b , kf )
+35:
+U
+k
+k
+k
+f
+f
+f
+36: end for
+b k, S
+bk , V
+b k)
+37: return (U
+Dataset
+Dimensions
+miranda
+3072 × 3072 × 3072
+halfcylinder 640 × 240 × 80 × 151 × 3 × 4
+icvl
+1392 × 1300 × 31 × 186
+ncep-air
+73 × 144 × 17 × 4 × 365 × 70
+iso
+4096 × 4096 × 4096 × 3
+Size
+108 GB (float32)
+83 GB (float32)
+78 GB (float64)
+136 GB (float64)
+768 GB (float32)
+256 × 256 × 512 × 512, 512 × 512 × 256 × 256, 1024 ×
+1024 × 128 × 128, and 2048 × 2048 × 64 × 64. They are
+used in the overlap study (Section IV-D) and the truncation
+study (Table II). Their entries are drawn independently and
+uniformly from [−100, 100].
+C. Comparison with Existing Shared-Memory Solution
+We first compare against PyStarM [27], the existing sharedmemory implementation of t-SVDM-I and t-SVDM-II. PyStarM runs on a single node, so we run both implementations
+on one node. PyStarM supports only float64, so both
+implementations use float64 here. Figure 7 shows t-SVDMI at full rank and t-SVDM-II with ε = 10−2 on icvl,
+halfcylinder, and ncep-air.
+On a single node, the two implementations have comparable
+runtime. The slicewise SVD phase dominates in both and takes
+a similar time. In StarMPI-SVD, this phase also includes the
+overlapped all-to-all redistribution. The differences come from
+the TTM and cutoff phases. Our TTM phase is faster, by up
+to 1.9× on halfcylinder. PyStarM applies each TTM to
+one large buffer that holds the whole tensor. In StarMPI-SVD,
+each MPI rank applies it to its own smaller local buffer. While
+both implementations use MKL’s batched strided GEMM for
+the TTM, we suspect that the larger buffer leads to poorer
+use of the cache. The t-SVDM-II cutoff takes 0.8 to 14.4 s in
+PyStarM and at most 0.11 s in ours. This is because PyStarM
+computes the cutoff serially, while StarMPI-SVD parallelizes
+the computation. We evaluate our parallel cutoff in more detail
+in Sec. IV-E.
+A main limitation of the shared-memory implementation is
+memory, as all data must fit on one node. PyStarM ran out of
+memory on miranda and iso. PyStarM can fit all 70 years
+on one node, but its internal memory use is high (about 4× the
+136 GB input), so it failed to run on our platform. StarMPISVD is not limited to the memory of one node and scales well
+to 32 nodes on this dataset, as we show in Sec. IV-F.
+D. Overlapping Communication with SVD Computation
+Figure 8 shows the effect of overlapping the redistribution
+with the slicewise SVDs, as described in Sec. III-B, on the
+six synthetic tensors, run on 32 nodes (1536 MPI ranks,
+48 per node). When communication takes nearly half of the
+total runtime, as in the top rows of Fig. 8, we save time
+by hiding the communication behind the SVD computations.
+When communication has a smaller share, as in the bottom
+rows, the overhead of overlapping increases the runtime.
+9
+icvl
+Time (s)
+450
+halfcylinder
+1.08× 1.11×
+1.00× 1.00× 90
+ncep-air
+90
+300
+60
+60
+150
+30
+30
+0
+I
+0
+II
+I
+TTM
+ours (solid)
+II
+0
+1.01×
+I
+1.19×
+II
+SVD
+Cutoff
+PyStarM (hatched)
+Fig. 7. Single-node comparison against PyStarM, the existing shared-memory
+implementation, on one PARAM Pravega node (48 cores). Solid bars are
+StarMPI-SVD running 48 MPI ranks on that node; hatched bars are PyStarM
+using 48 threads. Both implementations use float64. I is t-SVDM-I at full
+rank and II is t-SVDM-II with ε = 10−2 . Bars are broken down by phase,
+and the number above each PyStarM bar gives its time relative to ours for
+the same dataset and algorithm. The miranda and iso datasets are absent
+because PyStarM runs out of memory on them.
+comm. theor.
+share max
+64×64×2048×2048 0.33 1.51 1.50 1.44 1.30 1.07 46% 1.87×
+128×128×1024×1024 0.34 1.55 1.52 1.39 1.28 1.22 46% 1.84×
+256×256×512×512 0.34 1.52 1.46 1.40 1.36 1.31 43% 1.77×
+512×512×256×256 0.36 1.32 1.28 1.30 1.27 1.25 36% 1.55×
+1024×1024×128×128 0.50 1.02 0.96 0.94 0.94 0.94 19% 1.24×
+2048×2048×64×64 0.79 0.73 0.76 0.74 0.75 0.76 9% 1.09×
+0.5× 1×
+1.5×
+Speedup from overlap
+2
+4
+8 16 32 64
+Number of batches nb
+Fig. 8. Speedup from overlapping the redistribution with the slicewise SVDs,
+defined as the runtime without overlap divided by the runtime with overlap,
+as the number of batches nb varies, on 32 nodes (1536 MPI ranks). All six
+tensors are 64 GB; their frontal slices range from 64×64 to 2048×2048, and
+rows are ordered by slice size, smallest first. The first column on the right gives
+the share of the non-overlapped runtime spent in the all-to-all communication,
+which falls from communication-heavy at the top to compute-bound at the
+bottom; the second, in italics, gives the theoretical maximum speedup that
+perfect overlap could reach, the non-overlapped runtime divided by the larger
+of its communication and SVD times. Blue cells mark a gain, orange cells a
+loss, and the best nb for each tensor is in bold.
+Given the relative amount of time spent communicating
+without overlap, we calculate the maximum speedup that
+perfect overlap could reach. The last column of Fig. 8 reports
+this maximum, so it can be compared with the observed
+speedup. Note that at most 2× speedup is possible with
+overlapping, which happens when communication has 50%
+share of the runtime. In this experiment, the data size (and
+the amount of communication) is fixed while the size of the
+frontal slices is varied. When the size of the frontal slices is
+small, the cost of the SVDs is lower and the relative cost of
+communication is higher. Larger frontal slices lead to a smaller
+share of communication.
+TABLE II
+C UTOFF LOCALIZATION TIME FOR THE F ULL G ATHER (FG) BASELINE
+AGAINST THE TWO - LEVEL HISTOGRAM REFINED CUTOFF (2LH) WITH
+B = 2048 HISTOGRAM BINS , ON 32 NODES (1536 MPI RANKS ) WITH
+ε = 10−2 AND THE DCT TRANSFORM . N OTE THE DIFFERING UNITS : FG
+IS REPORTED IN SECONDS , 2LH IN MILLISECONDS .
+Tensor
+64 × 64 × 2048 × 2048
+128 × 128 × 1024 × 1024
+256 × 256 × 512 × 512
+512 × 512 × 256 × 256
+1024 × 1024 × 128 × 128
+2048 × 2048 × 64 × 64
+miranda
+halfcylinder
+icvl
+ncep-air
+FG (s) 2LH (ms) Speedup
+30.678
+19.35
+1585×
+15.174
+9.53
+1592×
+7.115
+5.86
+1214×
+3.389
+2.87
+1181×
+1.644
+1.47
+1118×
+0.745
+0.89
+840×
+1.164
+0.76
+1532×
+3.816
+1.56
+2446×
+0.991
+2.73
+363×
+14.849
+4.57
+3250×
+E. Performance of t-SVDM-II Truncation Strategy
+We compare two approaches to find the global cutoff τ for
+t-SVDM-II (Sec. III-C). The full gather (FG) baseline gathers
+all singular values to a root process, which sorts them to find τ ,
+similar to the approach of PyStarM. Our two-level histogram
+refined cutoff (2LH) first locates the bin containing τ using a
+global histogram, and then gathers and sorts only the singular
+values in that bin (Fig. 6).
+Table II shows that 2LH is faster than FG by more than two
+orders of magnitude on all tensors. In FG, all singular values
+are sent to a single root process in one large MPI_Gatherv,
+and the root then sorts all of them while the other processes
+wait. In 2LH, all processes bin their own singular values
+in parallel, and a single MPI_Allreduce communicates
+only one value per bin. Then only the singular values in the
+target bin b∗ are gathered to the root and sorted (Fig. 6).
+Thus 2LH reduces both the communication volume and the
+sorting volume. If B bins are used with perfect balance
+across bins, the cost of communicating and sorting is reduced
+by approximately a factor of B. On the synthetic tensors
+considered in Tab. II, the number of singular values halves
+from one row to the next, and the times of both approaches
+roughly halve with it.
+F. Strong Scaling of Distributed t-SVDM-I and t-SVDM-II
+Figure 9 shows that both t-SVDM-I and t-SVDM-II scale
+well on all datasets. Every dataset keeps at least 70% parallel
+efficiency at the largest node count. This is because the initial
+TTM decouples the tensor into independent frontal slices. The
+compute-intensive SVDs on these slices then run in parallel,
+which scales very well. The redistribution involves all of the
+data across all the processors, but we are able to hide most
+of that cost behind the SVDs. Note that iso does not fit on
+fewer than 8 nodes, so we measure its speedup relative to 8
+nodes.
+The slicewise SVD phase dominates the runtime on all
+datasets. This phase also includes the all-to-all communication,
+which we overlap with the SVD computation (Sec. IV-D). On
+ncep-air with 32 nodes, overlapping makes the full run
+1.55× faster for t-SVDM-I and 1.43× faster for t-SVDM-II.
+10
+miranda
+halfcylinder
+2.0×
+1024
+Share (%)
+Runtime (s)
+3072×3072×3072
+2.0×
+128
+100
+75
+50
+25
+0
+3.9×
+3.9×
+7.1×
+7.1×
+14.4×
+24.0×
+1.8×
+4
+2
+4
+8
+16 32
+1
+2
+4
+8
+16 32
+100
+75
+50
+25
+0
+Runtime (s)
+Share (%)
+2.0×
+4
+100
+75
+50
+25
+0
+3.8× 5.0× 3.1×
+3.8× 4.9× 3.0× 24.5×
+25.5×
+1
+2
+4
+8
+16 32
+1
+2
+4
+8
+16 32
+Nodes
+6.6×
+12.7×
+13.5×
+24.6×
+4
+8
+16 32
+1
+2
+4
+8
+16 32
+Nodes
+1.9×
+1.9×
+32
+3.8×
+3.8×
+6.7×
+6.1×
+24.7×
+2
+ncep-air
+2.0×
+3.5×
+6.3×
+1392×1300×31×186
+256
+1
+iso
+73×144×17×4×365×70
+32
+3.6×
+26.4×
+1
+Nodes
+2.0×
+32
+13.0×
+icvl
+640×240×80×151×3×4
+100
+75
+50
+25
+0
+11.0×
+11.3×
+23.3×
+23.6×
+1
+2
+4
+8
+16 32
+1
+2
+4
+8
+16 32
+Nodes
+4096×4096×4096×3
+2048
+1.8×
+512
+1.9×
+3.4×
+3.4×
+128
+100
+75
+50
+25
+0
+6.3×
+6.3×
+13.8×
+13.9×
+8
+16
+8
+16
+32
+64 128
+32
+64 128
+Nodes
+t-SVDM-I (full rank)
+t-SVDM-II ( = 10 2)
+TTM
+Slicewise SVD
+(overlapped with comm.)
+Cutoff
+Fig. 9. Strong scaling of t-SVDM-I (full rank) and t-SVDM-II (ε = 10−2 ) on miranda, halfcylinder, icvl, and ncep-air from 1 to 32 nodes,
+and on iso, which does not fit on fewer than 8 nodes, from 8 to 128 nodes. Top: total runtime, annotated with the speedup over the smallest node count
+(t-SVDM-I below the line, t-SVDM-II above). Bottom: share of runtime spent in the TTM and slicewise SVD phases for t-SVDM-I (solid) and t-SVDM-II
+(hatched); the slicewise SVD phase includes the all-to-all communication overlapped with it. The t-SVDM-II cutoff phase takes under 0.2% of runtime and
+is not visible at this scale.
+The TTM phase takes a visible share of the runtime only on
+halfcylinder and ncep-air. These 6-way tensors need
+TTMs along middle modes, which can be less efficient than
+TTM along the first or last mode due to the access pattern.
+Still, the TTM share does not grow with the number of nodes,
+so it does not limit scalability.
+G. Compression Performance
+Figure 10 shows the compression ratio against the relative
+reconstruction error for all datasets.
+We first observe that the DCT compresses better than the
+identity transform across all 4 datasets, especially with tSVDM-II. The DCT captures the correlation along the transformed modes, which opens up more room for compression.
+The identity transform does not capture this correlation.
+t-SVDM-II also compresses better than t-SVDM-I, as expected, because t-SVDM-I keeps the same rank in every
+frontal slice. Since the rank of t-SVDM-I cannot go below
+one, the compression of t-SVDM-I levels off once every
+slice reaches rank one–ncep-air shows this most clearly.
+t-SVDM-II chooses the rank of each slice from a single
+global cutoff, so it can drop low-energy slices entirely. This is
+also why t-SVDM-II gains the most from the DCT at looser
+tolerances.
+Choosing the right error tolerance depends on the downstream task involving the compressed data. For visualization
+only, we expect an error in the range of 10−1 to be sufficient.
+At this error, t-SVDM-II compresses by orders of magnitude,
+beyond 104 × on all datasets except icvl. The reconstruction
+of the miranda dataset shown on the right side of Fig. 11,
+for example, still keeps the large-scale structures, although fine
+details are lost.
+We expect tighter error tolerances to be required for scientific computation tasks beyond visualization. Figure 11 shows
+the difference in visualization of a slice of the miranda
+tensor across the various tolerances. At error of 10−3 , tSVDM-II with the DCT compresses most datasets by about
+10×. The only exception is icvl, which shows less compressibility overall. The reconstructions at this error are visually
+indistinguishable from the original data and can be used for
+Compression Ratio (original size / compressed size)
+11
+TABLE III
+P ROCESSOR GRIDS USED FOR THE T UCKER MPI STRONG - SCALING RUNS
+IN F IG . 13, WITH 48 MPI RANKS PER NODE .
+106
+105
+104
+103
+102
+101
+100
+miranda
+106
+105
+104
+103
+102
+101
+100
+halfcylinder
+103
+icvl
+Nodes
+miranda
+2 1 × 4 × 24
+4 1 × 8 × 24
+8 1 × 16 × 24
+16 1 × 24 × 32
+32 1 × 32 × 48
+102
+101
+100
+108
+106
+104
+102
+100 4
+10
+ncep-air
+10 3
+10 2
+10 1
+Relative Reconstruction Error ( error F/ A F)
+t-SVDM-I (Identity)
+t-SVDM-I (DCT)
+TuckerMPI
+t-SVDM-II (Identity)
+t-SVDM-II (DCT)
+Fig. 10. Compression ratio versus relative reconstruction error for the tSVDM-I and t-SVDM-II algorithms using both Identity and DCT transforms
+across the scientific datasets, with TuckerMPI for comparison. Each panel has
+its own y-axis range.
+downstream computational tasks. Figure 12 shows a harder
+case. The halfcylinder tensor stores only the velocity. We
+compute the vorticity ωz = ∂v/∂x − ∂u/∂y by differentiating
+the reconstructed velocity field. Derivatives tend to be sensitive
+to the errors; thus vorticity is a stricter test of the efficacy of
+compression. At 10−3 error, the vorticity from the reconstruction is visually indistinguishable from the original, suggesting
+that the compression can potentially support downstream tasks
+that rely on derivatives of the underlying field.
+H. Comparison with TuckerMPI
+TuckerMPI [20] is a popular distributed memory parallel
+implementation used to compute a Tucker tensor decomposition, which is also used for data compression. We compare
+t-SVDM-II with TuckerMPI in terms of compression, performance, and scalability on four of our scientific datasets.
+TuckerMPI requires the user to choose an N -way processor
+grid, which has a large effect on its runtime. We chose grids
+using manual tuning starting from suggested heuristics for
+TuckerMPI [20, Section 9.4.2] and list them in Tab. III.
+Figure 10 shows that the compression behavior of Tucker
+and Star-M SVD approximations are comparable. Neither
+halfcylinder
+icvl
+1 × 2 × 4 × 12 × 1 × 1
+1 × 1 × 8 × 12
+1 × 2 × 8 × 12 × 1 × 1 1 × 1 × 12 × 16
+1 × 4 × 8 × 12 × 1 × 1 1 × 2 × 12 × 16
+1 × 4 × 16 × 12 × 1 × 1 1 × 4 × 12 × 16
+1 × 8 × 16 × 12 × 1 × 1 1 × 4 × 12 × 32
+approach is always superior to the other across all datasets
+or relative errors, and the choice of matrix M can have
+a large effect on compression ratio for Star-M SVD. We
+observe in Fig. 13 that the performance of t-SVDM-II is also
+comparable to TuckerMPI. For TuckerMPI, the computation
+and communication, and therefore the runtime, vary a lot with
+the tolerance, because it uses an algorithm with the feature
+that higher compression leads to lower computation time.
+In contrast, the runtime of our t-SVDM-II implementation
+depends less on the tolerance, because it computes the full
+SVD of each slice regardless of the tolerance. We also note that
+TuckerMPI requires specifying a processor grid configuration
+that has a large effect on running time; we empirically tuned
+these parameters and report the best performance observed.
+For a loose error tolerance (high compression), TuckerMPI
+is faster than t-SVDM-II, and for tight error tolerance (low
+compression), t-SVDM-II is faster. We observe good scalability for t-SVDM-II for all three datasets, while the scalability
+for TuckerMPI varied over datasets and tolerances.
+V. C ONCLUSIONS
+This paper presented the first distributed-memory MPI
+implementation of the t-SVDM-I and t-SVDM-II tensor decomposition frameworks within the ⋆M algebraic setting.
+To address the unique computational and communication
+challenges of these algorithms, we introduced several key
+optimizations: a zero-copy batched tensor-times-matrix (TTM)
+formulation that eliminates data movement, a double-buffered
+overlapped execution strategy that hides the latency of global
+tensor redistribution behind facewise SVD computations, and
+a scalable two-level log-histogram cutoff strategy that reduces
+the adaptive truncation phase to milliseconds.
+Extensive evaluations on large-scale scientific datasets (up
+to 768 GB) demonstrated robust strong scaling, achieving
+parallel efficiencies of 73%–83% on 32 nodes (1536 MPI
+tasks), and of 86%–87% on 128 nodes (6144 MPI tasks),
+relative to 8 nodes, for the 768 GB iso dataset. In terms of
+compression performance, t-SVDM-II with the DCT transform
+consistently outperformed t-SVDM-I. Our framework utilizes
+a fixed one-dimensional data distribution that requires no
+parameter tuning while maintaining high parallel efficiency.
+By bridging the gap between the theoretical optimality
+of transform-domain tensor decompositions and the practical
+demands of high-performance computing, this work establishes distributed t-SVDM-I and t-SVDM-II as scalable, robust
+tools for the compression and analysis of massive scientific
+datasets.
+12
+Original
+(108.0 GB)
+Miranda 3072x3072x3072 DCT TSVDMII (z=1535)
+tol = 1e-4
+CR: 2.0x (53.2 GB)
+tol = 1e-3
+CR: 5.8x (18.7 GB)
+tol = 1e-2
+CR: 41.1x (2.6 GB)
+tol = 5e-2
+tol = 1e-1
+CR: 1441.5x (76.7 MB) CR: 74308.5x (1.5 MB)
+3.0
+Density
+2.5
+2.0
+1.5
+Relative Error
+Relative Error
+Relative Error
+Relative Error
+Relative Error
+1.0
+0.4
+0.2
+0.0
+Relative Error
+0 error
+0.2
+0.4
+Fig. 11. Reconstruction of slice 1535 of miranda by t-SVDM-II with the DCT at different error tolerances. The top row shows the original and reconstructed
+slices, and the bottom row shows the relative error. At 10−2 , fine-scale features are preserved with 41.1× compression. At 10−1 , the large-scale structures
+remain at only 1.5 MB.
+ACKNOWLEDGMENTS
+Fig. 12. The z-component of the vorticity field of halfcylinder (Re =
+6400, time step 150), computed from the velocity. Top: original data. Bottom:
+t-SVDM-II reconstruction with the DCT at an error of 10−3 . The two are
+visually indistinguishable.
+Time (s)
+103
+miranda
+halfcylinder
+102
+101
+102
+100
+2 4 8 16 32
+Nodes
+icvl
+2 4 8 16 32
+t-SVDM-II ( = 10 2)
+ideal scaling
+Nodes
+101
+2 4 8 16 32
+Nodes
+TuckerMPI ( = 10 2)
+TuckerMPI ( = 10 3)
+Fig. 13. Strong scaling of t-SVDM-II (DCT, ε = 10−2 ) and TuckerMPI (ε =
+10−2 and 10−3 ) on miranda, halfcylinder, and icvl: computation
+time (excluding I/O) against the number of nodes, both on log scales. The
+grey line is ideal scaling from the 2-node t-SVDM-II time.
+This material is based upon work supported by the U.S.
+Department of Energy, Office of Science, Office of Advanced
+Scientific Computing Research, under Awards DE-SC0023296
+and DE-SC0025394 (G. Ballard and M.T. Hussain) and under
+Contract DE-AC02-06CH11357 at Argonne National Laboratory (S. Eswar and V. Rao). N. Pesricha acknowledges
+Master’s Research Fellowship from the Ministry of Education,
+Government of India. P. Motamarri acknowledges financial
+support from the Google India Research Award and ARG
+MATRICS (Grant No. ANRF/ARGM/2025/002824/TS) from
+the Anusandhan National Research Foundation during the
+course of this work. We acknowledge the National Supercomputing Mission (NSM) for providing the computing resources
+of PARAM Pravega at the Supercomputer Education and
+Research Centre (SERC), Indian Institute of Science. We thank
+the Johns Hopkins Turbulence Databases for the isotropic
+turbulence data, and NOAA PSL, Boulder, Colorado, USA,
+for the NCEP/NCAR Reanalysis data. We used Anthropic’s
+Claude Opus 5.5 to help draw the figures and improve the
+prose of this manuscript. The authors take full responsibility
+for every statement in this paper, whether or not it was
+generated with AI assistance.
+13
+R EFERENCES
+[1] F. L. Hitchcock, “The expression of a tensor or a polyadic as a sum
+of products,” Journal of Mathematics and Physics, vol. 6, no. 1-4, pp.
+164–189, 1927.
+[2] R. A. Harshman et al., “Foundations of the parafac procedure: Models
+and conditions for an “explanatory” multi-modal factor analysis,” UCLA
+working papers in phonetics, vol. 16, no. 1, p. 84, 1970.
+[3] J. D. Carroll and J.-J. Chang, “Analysis of individual differences in
+multidimensional scaling via an n-way generalization of “eckart-young”
+decomposition,” Psychometrika, vol. 35, no. 3, pp. 283–319, 1970.
+[4] L. R. Tucker, “Some mathematical notes on three-mode factor analysis,”
+Psychometrika, vol. 31, no. 3, pp. 279–311, 1966.
+[5] L. De Lathauwer, B. De Moor, and J. Vandewalle, “A multilinear
+singular value decomposition,” SIAM journal on Matrix Analysis and
+Applications, vol. 21, no. 4, pp. 1253–1278, 2000.
+[6] I. V. Oseledets, “Tensor-train decomposition,” SIAM Journal on
+Scientific Computing, vol. 33, no. 5, pp. 2295–2317, 2011. [Online].
+Available: https://doi.org/10.1137/090752286
+[7] C. Eckart and G. Young, “The approximation of one matrix by another
+of lower rank,” Psychometrika, vol. 1, no. 3, p. 211–218, 1936.
+[8] L. Mirsky, “Symmetric gauge functions and unitarily invariant norms,”
+The Quarterly Journal of Mathematics, vol. 11, no. 1, pp. 50–59, 1960.
+[9] E. Newman and K. Keegan, “Optimal matrix-mimetic tensor algebras
+via variable projection,” SIAM Journal on Matrix Analysis and
+Applications, vol. 46, no. 3, pp. 1764–1790, 2025. [Online]. Available:
+https://doi.org/10.1137/24M1702635
+[10] L. De Lathauwer, B. De Moor, and J. Vandewalle, “On the best rank-1
+and rank-(r1 , r2 , . . . , rn ) approximation of higher-order tensors,” SIAM
+Journal on Matrix Analysis and Applications, vol. 21, no. 4, pp. 1324–
+1342, 2000.
+[11] E. Kernfeld, M. Kilmer, and S. Aeron, “Tensor–tensor products with
+invertible linear transforms,” Linear Algebra and its Applications, vol.
+485, pp. 545–570, 2015.
+[12] M. E. Kilmer, L. Horesh, H. Avron, and E. Newman, “Tensor-tensor
+algebra for optimal representation and compression of multiway data,”
+Proceedings of the National Academy of Sciences, vol. 118, no. 28, p.
+e2015851118, 2021.
+[13] E. Newman, “A step in the right dimension: Tensor algebra and
+applications,” Ph.D. dissertation, Tufts University, 2019.
+[14] C. Battaglino, G. Ballard, and T. G. Kolda, “A practical randomized cp
+tensor decomposition,” SIAM Journal on Matrix Analysis and Applications, vol. 39, no. 2, pp. 876–901, 2018.
+[15] L. Ma and E. Solomonik, “Efficient parallel cp decomposition with
+pairwise perturbation and multi-sweep dimension tree,” in 2021 IEEE
+International Parallel and Distributed Processing Symposium (IPDPS).
+IEEE, 2021, pp. 412–421.
+[16] E. T. Phipps and T. G. Kolda, “Software for sparse tensor decomposition
+on emerging computing architectures,” SIAM Journal on Scientific
+Computing, vol. 41, no. 3, pp. C269–C290, 2019, genTen: sharedmemory/Kokkos parallel CP decomposition.
+[17] S. Smith and G. Karypis, “A medium-grained algorithm for distributed sparse tensor factorization,” in 2016 IEEE International Parallel
+and Distributed Processing Symposium (IPDPS), 2016, pp. 902–911,
+sPLATT: distributed-memory parallel CP decomposition.
+[18] S. Eswar, K. Hayashi, G. Ballard, R. Kannan, M. A. Matheson, and
+H. Park, “PLANC: Parallel low-rank approximation with nonnegativity
+constraints,” ACM Transactions on Mathematical Software, vol. 47,
+no. 3, Jun. 2021. [Online]. Available: https://doi.org/10.1145/3432185
+[19] S. Wijeratne, R. Kannan, and V. Prasanna, “Amped: Accelerating
+mttkrp for billion-scale sparse tensor decomposition on multiple gpus,”
+in Proceedings of the 54th International Conference on Parallel
+Processing, ser. ICPP ’25. New York, NY, USA: Association
+for Computing Machinery, 2025, p. 208–217. [Online]. Available:
+https://doi.org/10.1145/3754598.3754651
+[20] G. Ballard, A. Klinvex, and T. G. Kolda, “Tuckermpi: A parallel c++/mpi
+software package for large-scale data compression via the tucker tensor
+decomposition,” ACM Transactions on Mathematical Software (TOMS),
+vol. 46, no. 2, pp. 1–31, 2020.
+[21] W. Austin, G. Ballard, and T. G. Kolda, “Parallel tensor compression
+for large-scale scientific data,” in 2016 IEEE International Parallel and
+Distributed Processing Symposium (IPDPS), 2016, pp. 912–922.
+[22] O. Kaya and B. Uçar, “High performance parallel algorithms for the
+Tucker decomposition of sparse tensors,” in 45th International Conference on Parallel Processing (ICPP ’16), 2016, pp. 103–112.
+[23] H. A. Daas, G. Ballard, and P. Benner, “Parallel algorithms for tensor
+train arithmetic,” SIAM Journal on Scientific Computing, vol. 44, no. 1,
+pp. C25–C53, 2022.
+[24] M. Röhrig-Zöllner, J. Thies, and A. Basermann, “Performance of the
+low-rank tt-svd for large dense tensors on modern multicore cpus,”
+SIAM Journal on Scientific Computing, vol. 44, no. 4, pp. C287–C309,
+2022. [Online]. Available: https://doi.org/10.1137/21M1395545
+[25] C. Lu, Tensor-Tensor Product Toolbox, Carnegie Mellon University, June
+2018, https://github.com/canyilu/tproduct.
+[26] K. Keegan, T. Vishwanath, and Y. Xu, “A tensor svd-based
+classification algorithm applied to fmri data,” 2021. [Online]. Available:
+https://arxiv.org/abs/2111.00587
+[27] M. T. Hussain, G. Ballard, A. Devarakonda, S. Eswar, N. Pesricha, and
+V. Rao, “High-performance star-m svd for big data compression,” in
+Proceedings of the 55th International Conference on Parallel Processing
+(ICPP ’26), 2026, pp. 282–292.
+[28] T. G. Kolda and B. W. Bader, “Tensor decompositions and applications,”
+SIAM review, vol. 51, no. 3, pp. 455–500, 2009.
+[29] G. Ballard and T. G. Kolda, Tensor Decompositions for Data Science.
+Cambridge University Press, 2025.
+[30] M. E. Kilmer and C. D. Martin, “Factorization strategies for third-order
+tensors,” Linear Algebra and its Applications, vol. 435, no. 3, pp. 641–
+658, 2011.
+[31] E. T. Phipps, T. G. Kolda, D. Dunlavy, G. Ballard, and T. Plantenga,
+“Genten: software for generalized tensor decompositions v. 1.0. 0,”
+Sandia National Laboratories (SNL-NM), Albuquerque, NM (United
+States), Tech. Rep., 2017.
+[32] S. Smith, N. Ravindran, N. D. Sidiropoulos, and G. Karypis, “Splatt:
+Efficient and parallel sparse tensor-matrix multiplication,” in 2015 IEEE
+International Parallel and Distributed Processing Symposium. IEEE,
+2015, pp. 61–70.
+[33] S. Eswar, K. Hayashi, G. Ballard, R. Kannan, M. A. Matheson, and
+H. Park, “Planc: Parallel low-rank approximation with nonnegativity
+constraints,” ACM Transactions on Mathematical Software (TOMS),
+vol. 47, no. 3, pp. 1–37, 2021.
+[34] V. T. Chakaravarthy, J. W. Choi, D. J. Joseph, X. Liu, P. Murali,
+Y. Sabharwal, and D. Sreedhar, “On optimizing distributed tucker
+decomposition for dense tensors,” in 2017 IEEE International Parallel
+and Distributed Processing Symposium (IPDPS).
+IEEE, 2017, pp.
+1038–1047.
+[35] V. T. Chakaravarthy, J. W. Choi, D. J. Joseph, P. Murali, S. S. Pandian,
+Y. Sabharwal, and D. Sreedhar, “On optimizing distributed tucker decomposition for sparse tensors,” in Proceedings of the 2018 International
+Conference on Supercomputing, 2018, pp. 374–384.
+[36] T. Shi, M. Ruth, and A. Townsend, “Parallel algorithms for computing
+the tensor-train decomposition,” SIAM Journal on Scientific Computing,
+vol. 45, no. 3, pp. C101–C130, 2023.
+[37] E. Solomonik, D. Matthews, J. Hammond, and J. Demmel, “Cyclops
+tensor framework: Reducing communication and eliminating load imbalance in massively parallel contractions,” in 2013 IEEE 27th International
+Symposium on Parallel and Distributed Processing. IEEE, 2013, pp.
+813–824.
+[38] H. Al Daas, G. Ballard, L. Grigori, S. Kumar, and K. Rouse,
+“Brief announcement: Tight memory-independent parallel matrix
+multiplication communication lower bounds,” in Proceedings of the
+34th Annual ACM Symposium on Parallelism in Algorithms and
+Architectures, ser. SPAA ’22. New York, NY, USA: ACM, 2022.
+[Online]. Available: https://doi.org/10.1145/3490148.3538552
+[39] Intel Corporation, Developer Reference for Intel® oneAPI Math Kernel
+Library, 2026. [Online]. Available: https://www.intel.com/content/www/
+us/en/developer/tools/oneapi/onemkl-documentation.html
+[40] NA, “Param pravega,” https://nsmindia.in/infrastructure/nsm-systems/
+param-pravega/, national Supercomputing Mission (NSM), accessed
+May 2026.
+[41] W. H. Cabot and A. W. Cook, “Reynolds number effects on rayleigh–
+taylor instability with possible implications for type ia supernovae,”
+Nature Physics, vol. 2, no. 8, pp. 562–568, 2006.
+[42] K. Zhao, S. Di, X. Liang, S. Li, D. Tao, J. Bessac, Z. Chen, and
+F. Cappello, “Sdrbench: Scientific data reduction benchmark for lossy
+compressors,” in 2020 IEEE International Conference on Big Data
+(Big Data). IEEE, Dec. 2020, pp. 2716–2724. [Online]. Available:
+http://dx.doi.org/10.1109/BigData50022.2020.9378449
+[43] K. Zhao, S. Di, X. Liang, S. Li, D. Tao, J. Bessac, Z. Chen, and F.
+Cappello, “SDRBench,” https://sdrbench.github.io, 2020.
+[44] P. K. Yeung, D. A. Donzis, and K. R. Sreenivasan, “Dissipation, enstrophy and pressure statistics in turbulence simulations at high Reynolds
+numbers,” Journal of Fluid Mechanics, vol. 700, pp. 5–15, 2012.
+14
+[45] Y. Li, E. Perlman, M. Wan, Y. Yang, C. Meneveau, R. Burns, S. Chen,
+A. Szalay, and G. Eyink, “A public turbulence database cluster and
+applications to study Lagrangian evolution of velocity increments in
+turbulence,” Journal of Turbulence, vol. 9, p. N31, 2008.
+[46] E. Perlman, R. Burns, Y. Li, and C. Meneveau, “Data exploration of
+turbulence simulations using a database cluster,” in Proceedings of the
+ACM/IEEE Conference on Supercomputing (SC07), 2007.
+[47] Johns Hopkins Turbulence Databases, “Isotropic turbulence on
+40963 grid (isotropic4096),” https://turbulence.idies.jhu.edu/datasets/
+homogeneousTurbulence/isotropic4096.
+[48] I. Baeza Rojo and T. Günther, “Vector field topology of time-dependent
+flows in a steady reference frame,” IEEE Transactions on Visualization
+and Computer Graphics (Proc. IEEE Scientific Visualization), 2019.
+[49] S. Popinet, “Free computational fluid dynamics,” ClusterWorld, vol. 2,
+no. 6, 2004. [Online]. Available: http://gfs.sf.net/
+[50] E. Kalnay, M. Kanamitsu, R. Kistler, W. Collins, D. Deaven, L. Gandin,
+M. Iredell, S. Saha, G. White, J. Woollen, Y. Zhu, M. Chelliah,
+W. Ebisuzaki, W. Higgins, J. Janowiak, K. C. Mo, C. Ropelewski,
+J. Wang, A. Leetmaa, R. Reynolds, R. Jenne, and D. Joseph, “The
+NCEP/NCAR 40-year reanalysis project,” Bulletin of the American
+Meteorological Society, vol. 77, no. 3, pp. 437–472, 1996.
+[51] B. Arad and O. Ben-Shahar, “Sparse recovery of hyperspectral signal
+from natural rgb images,” in European Conference on Computer Vision.
+Springer, 2016, pp. 19–34.

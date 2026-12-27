@@ -1,0 +1,266 @@
+--- v010.md
++++ v011.md
+@@ -4,114 +4,147 @@
+ 
+ ## Overview
+-GS-Cache is a holistic rendering framework designed to support real-time rendering of large-scale 3D Gaussian Splatting (3DGS) models at the city level, achieving >72 FPS at binocular 2K resolution by using a cache-centric de-redundancy pipeline and elastic parallel scheduling [S1, unofficial]. It specifically targets 'Structured Gaussian derivation methods' (like Scaffold-GS and Octree-GS) which use anchors to derive neural Gaussians, addressing the bottleneck of the 'Gaussian Derivation Stage' (decoding anchor features) which dominates computation time [S1, unofficial]. Unlike native 3DGS or unstructured methods, GS-Cache separates the pipeline into an anchor decoding part (where slight perspective changes cause little color difference, allowing cache optimization) and a rasterizer part (where slight perspective changes significantly affect occlusion, so it cannot be accelerated by cache to maintain quality) [S1, unofficial].
++GS-Cache is a holistic rendering framework designed to support real-time rendering of large-scale 3D Gaussian Splatting (3DGS) models, specifically targeting structured Gaussian derivation methods like Scaffold-GS and Octree-GS [S1, unofficial]. It solves the bottleneck of the "Gaussian Derivation Stage" (decoding anchor features into neural Gaussians), which dominates computation time in large-scale scenes, by employing a cache-centric de-redundancy pipeline [S1, unofficial]. Unlike native 3DGS or unstructured methods, GS-Cache is distinct in its separation of the pipeline into a cache-optimizable derivation stage and a quality-sensitive rasterization stage, achieving >72 FPS at binocular 2K resolution for city-level scenes [S1, unofficial].
+ 
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Input:** Camera parameters (view/projection matrices), current frame index, previous frame cache state, structured 3DGS model (anchors and MLP weights).
+-*   **Output:** Rendered image (binocular 2K), updated cache state.
++*   **Input:** Camera parameters (view/projection matrices), structured 3DGS model (anchors and MLP weights), previous frame's cache state.
++*   **Output:** Rendered image (binocular stereo), updated cache state.
+ 
+ **Data Structures:**
+-*   **Cache:** Stores derived Gaussian parameters (position, covariance, opacity, spherical harmonics coefficients) for anchors. The cache is indexed by anchor indices mapped from the model.
+-*   **Anchor Set ($X$):** The total set of anchors required for decoding in the current frame.
+-*   **Newly Decoded Anchors ($X_k'$):** The subset of anchors from the previous $k$ frames that were newly decoded (not present in the cache or expired).
++*   **Anchor Set ($X$):** The global set of anchors used to derive Gaussian parameters.
++*   **Cache:** Stores derived Gaussian parameters (position, covariance, opacity, spherical harmonics coefficients) indexed by anchor indices. The cache layout is not explicitly defined beyond being indexed by anchor indices [S1, unofficial].
++*   **Anchor Indices:** Computed from camera input to identify which anchors are visible.
+ 
+ **Numbered Steps:**
+-1.  **Anchor Indexing:** Compute anchor indices from the camera input. These indices filter which anchors need to be decoded and locate existing anchors in the cache [S1, unofficial].
+-2.  **Index Mapping:** Translate anchor indices to cache indices [S1, unofficial].
+-3.  **Cache Scheduling:** The cache scheduler performs scheduling based on the filtered anchors, loading necessary model parameters for the decoding stage [S1, unofficial].
+-4.  **Dynamic Depth Calculation:** Calculate the expected reuse depth using the heuristic function $H$ and the update rate [S1, unofficial]:
++1.  **Anchor Index Computation:** Use camera input to compute anchor indices for the current frame. These indices filter the anchors that need to be decoded [S1, unofficial].
++2.  **Cache Lookup and Filtering:** Translate anchor indices to cache indices using index mapping. Determine which anchors are already in the cache (hit) and which are not (miss) [S1, unofficial].
++3.  **Dynamic Cache Depth Scheduling:** Calculate the expected reuse depth using the heuristic function $H$ based on the update rate of anchors [S1, unofficial]:
+     $$ \text{depth} = H\left(\frac{|X_k'|}{|X|}\right) $$
+     Where:
+-    *   $|X_k'|$ is the number of newly decoded anchors from the previous $k$ frames.
+-    *   $|X|$ is the total anchor set for decoding in the current frame.
++    *   $|X|$ is the total number of anchors to be decoded in the current frame.
++    *   $|X_k'|$ is the number of *newly* decoded anchors from the previous $k$ frames.
++    *   $k$ is the number of previous frames considered for the update rate calculation [S1, unofficial].
+     *   $H$ is the guiding function of the heuristic strategy [S1, unofficial].
+-5.  **Decoding and Caching:**
+-    *   Gaussian parameters not included in the cache are decoded simultaneously using the AnchorDecoder (typically an MLP) [S1, unofficial].
+-    *   Results from previous frames (cached parameters) are reused for anchors within the cache depth limit [S1, unofficial].
+-    *   The cache is updated with newly decoded results. The cache depth is adjusted dynamically to balance performance and quality [S1, unofficial].
+-6.  **Rasterization:** Perform standard Gaussian rasterization (splatting) using the decoded/cached Gaussian parameters. This stage is not cached to preserve visual quality [S1, unofficial].
++    *   This step determines the depth of cache reuse, balancing performance and quality [S1, unofficial].
++4.  **Cache Scheduling and Loading:** The cache scheduler loads necessary model parameters (MLP weights) for the decoding stage based on the filtered anchors (cache misses) [S1, unofficial].
++5.  **Anchor Decoding (Derivation Stage):**
++    *   For anchors in the cache (hits): Reuse the previously derived Gaussian parameters.
++    *   For anchors not in the cache (misses): Decode the anchor features into neural Gaussian parameters using the MLP. This stage is optimized by the cache because slight perspective changes cause little color difference, allowing redundancy removal [S1, unofficial].
++6.  **Gaussian Rasterization (Rasterization Stage):** Splat the derived 3D neural Gaussians to 2D and rasterize them into the image. This stage is *not* accelerated by caching because slight perspective changes significantly affect occlusion and visual perception, requiring fresh computation to maintain quality [S1, unofficial].
++7.  **Cache Update:** Update the cache with the newly decoded Gaussian parameters from the current frame. The cache depth (how long parameters are retained) is adjusted dynamically based on the scheduling strategy to prevent rendering errors from stale data [S1, unofficial].
+ 
+ **Pseudocode:**
+ ```python
+-def gs_cache_render(camera, model, cache, k, H_func):
++def gs_cache_render(camera_params, model, cache, k, H):
+     """
+-    Render a single frame using the GS-Cache framework.
++    Render a frame using the GS-Cache framework.
+     
+     Args:
+-        camera: Camera parameters (view, projection).
+-        model: Structured 3DGS model (anchors, MLP weights).
+-        cache: Current cache state {anchor_index: gaussian_params}.
+-        k: Number of previous frames considered for update rate.
+-        H_func: Heuristic function for cache depth scheduling.
++        camera_params: Camera view and projection matrices.
++        model: Structured 3DGS model containing anchors and MLP weights.
++        cache: Dictionary or data structure storing cached Gaussian parameters indexed by anchor ID.
++        k: Number of previous frames to consider for update rate calculation.
++        H: Heuristic function for cache depth scheduling.
+         
+     Returns:
+         image: Rendered image.
+-        cache: Updated cache state.
++        cache: Updated cache.
+     """
+-    # Step 1: Determine required anchors for current view
+-    required_anchors = get_required_anchors(camera, model)
+-    total_anchors = len(required_anchors)
++    # Step 1: Compute anchor indices for current frame
++    visible_anchor_indices = compute_anchor_indices(camera_params, model.anchors)
+     
+-    # Step 2: Identify anchors already in cache
+-    cached_anchors = [a for a in required_anchors if a in cache]
+-    uncached_anchors = [a for a in required_anchors if a not in cache]
++    # Step 2: Filter anchors and locate in cache
++    cache_hits = []
++    cache_misses = []
++    for anchor_id in visible_anchor_indices:
++        if anchor_id in cache:
++            cache_hits.append(anchor_id)
++        else:
++            cache_misses.append(anchor_id)
++            
++    # Step 3: Dynamic Cache Depth Scheduling
++    # Calculate update rate
++    # Note: |X_k'| is the number of newly decoded anchors from previous k frames.
++    # This requires tracking decoding history. For simplicity, assume a function get_newly_decoded_anchors(k) exists.
++    num_newly_decoded = get_newly_decoded_anchors(k) 
++    total_anchors_to_decode = len(visible_anchor_indices)
+     
+-    # Step 3: Calculate update rate and dynamic cache depth
+-    # Note: |X_k'| needs to be tracked from previous frames. 
+-    # For simplicity, assume we have a count of newly decoded anchors in recent history.
+-    # In practice, this requires maintaining a history of decoded anchors.
+-    newly_decoded_count = get_newly_decoded_count_from_history(k)
+-    update_rate = newly_decoded_count / total_anchors if total_anchors > 0 else 0
++    if total_anchors_to_decode > 0:
++        update_rate = num_newly_decoded / total_anchors_to_decode
++    else:
++        update_rate = 0.0
++        
++    expected_reuse_depth = H(update_rate)
+     
+-    # Calculate expected reuse depth
+-    reuse_depth = H_func(update_rate)
++    # Step 4: Cache Scheduling and Loading
++    # Load necessary model parameters (MLP weights) for misses
++    # In practice, this might involve fetching weights if they are not already in memory
++    mlp_weights = model.get_mlp_weights() 
+     
+-    # Step 4: Decode uncached anchors
++    # Step 5: Anchor Decoding
++    cached_gaussians = {}
++    for anchor_id in cache_hits:
++        cached_gaussians[anchor_id] = cache[anchor_id]
++        
+     decoded_gaussians = {}
+-    for anchor in uncached_anchors:
++    for anchor_id in cache_misses:
+         # Decode anchor features using MLP
+-        gaussian_params = model.anchor_decoder(anchor.features)
+-        decoded_gaussians[anchor.index] = gaussian_params
++        anchor_feature = model.get_anchor_feature(anchor_id)
++        gaussian_params = model.anchors[anchor_id].decode(anchor_feature, mlp_weights)
++        decoded_gaussians[anchor_id] = gaussian_params
+         
+-    # Step 5: Merge cached and decoded parameters
+-    # Apply reuse depth logic: if an anchor is in cache and its age <= reuse_depth, reuse it.
+-    # Otherwise, it might need re-decoding or eviction. 
+-    # For this simplified version, we assume cache hits are valid if within reuse_depth.
+-    final_gaussians = {}
+-    for anchor in required_anchors:
+-        if anchor.index in decoded_gaussians:
+-            final_gaussians[anchor.index] = decoded_gaussians[anchor.index]
+-        elif anchor.index in cache:
+-            # Check cache age/validity based on reuse_depth
+-            if is_cache_valid(anchor.index, cache, reuse_depth):
+-                final_gaussians[anchor.index] = cache[anchor.index]
+-            else:
+-                # Evict and decode
+-                gaussian_params = model.anchor_decoder(anchor.features)
+-                final_gaussians[anchor.index] = gaussian_params
+-        else:
+-            # Should not happen if logic is correct, but decode if missing
+-            gaussian_params = model.anchor_decoder(anchor.features)
+-            final_gaussians[anchor.index] = gaussian_params
+-            
+-    # Step 6: Update cache
+-    # Add newly decoded/validated parameters to cache
+-    for index, params in final_gaussians.items():
+-        if index not in cache or not is_cache_valid(index, cache, reuse_depth):
+-            cache[index] = params
+-            
+-    # Step 7: Rasterize
+-    image = rasterize(final_gaussians, camera)
++    # Combine cached and newly decoded Gaussians
++    all_gaussians = {**cached_gaussians, **decoded_gaussians}
+     
++    # Step 6: Gaussian Rasterization
++    # Rasterize all Gaussians to image
++    image = rasterize_gaussians(all_gaussians, camera_params)
++    
++    # Step 7: Cache Update
++    # Update cache with newly decoded Gaussians
++    # Evict old entries based on expected_reuse_depth if necessary
++    for anchor_id, gaussian_params in decoded_gaussians.items():
++        cache[anchor_id] = gaussian_params
++        
++    # Eviction logic based on depth is not explicitly detailed in sources [S1, unofficial]
++    # [G] Assume a simple LRU or age-based eviction if depth is exceeded.
++    if len(cache) > expected_reuse_depth * len(visible_anchor_indices):
++        evict_cache_entries(cache, expected_reuse_depth)
++        
+     return image, cache
+ 
+-def is_cache_valid(anchor_index, cache, reuse_depth):
++def compute_anchor_indices(camera_params, anchors):
+     """
+-    Check if a cached anchor is still valid based on reuse depth.
+-    This is a placeholder for the specific validity logic defined by H_func and cache management.
++    Compute which anchors are visible from the current camera.
++    [G] Standard frustum culling or projection-based visibility test.
+     """
+-    # [G] Implementation detail: Typically involves tracking frame count or timestamp
+-    # when the anchor was last updated/decoded.
+-    return True # Placeholder
++    visible_indices = []
++    for i, anchor in enumerate(anchors):
++        if is_visible(anchor, camera_params):
++            visible_indices.append(i)
++    return visible_indices
++
++def is_visible(anchor, camera_params):
++    """
++    Check if an anchor is within the camera frustum.
++    [G] Placeholder for actual visibility test.
++    """
++    # [G] Simple bounding box or point-in-frustum test
++    return True 
++
++def get_newly_decoded_anchors(k):
++    """
++    Get the number of anchors that were newly decoded in the last k frames.
++    [G] Requires maintaining a history of decoded anchors.
++    """
++    # [G] Placeholder implementation
++    return 0
++
++def evict_cache_entries(cache, depth):
++    """
++    Evict cache entries to maintain size related to depth.
++    [G] Placeholder for eviction logic.
++    """
++    pass
+ ```
+ 
+@@ -119,19 +152,29 @@
+ *   $k$: The number of previous frames from which newly decoded anchors ($X_k'$) are considered for the update rate calculation [S1, unofficial].
+ *   $H$: The guiding function of the heuristic cache reuse depth scheduling strategy [S1, unofficial].
++*   Typical values: Not given in the sources.
+ 
+ **Edge Cases and Pitfalls:**
+-*   **Cache Flush:** If the same Gaussian appearance parameters are maintained in the cache for too long, it can cause significant rendering errors (e.g., when moving around a centered target). The cache needs to be flushed in time to avoid this [S1, unofficial].
+-*   **Rapid Appearance Changes:** Static cache reuse depth can cause rapid changes in scene appearance when the cache is flushed. Dynamic scheduling helps suppress this [S1, unofficial].
+-*   **Quality vs. Speed:** Inter-frame reuse of derivation stage results must be restrained by conditions to ensure correctness within an acceptable range [S1, unofficial].
++*   **Stale Cache Data:** If cached Gaussian parameters are maintained for too long, it can cause significant rendering errors, especially around moving targets or rapid viewpoint changes [S1, unofficial]. The dynamic cache depth scheduling helps mitigate this.
++*   **Cache Misses:** If the cache hit rate is low, the performance benefit is reduced. The heuristic strategy aims to balance cache size and hit rate.
++*   **Binocular Rendering:** The framework is designed for binocular 2K resolution, implying considerations for stereo consistency, though specific stereo caching mechanisms are not detailed [S1, unofficial].
++
++## Subtopics
++
++### Structured Gaussian Derivation Methods
++Methods like Scaffold-GS and Octree-GS that use anchors to derive neural Gaussians. GS-Cache specifically targets these methods [S1, unofficial].
++
++### Dynamic Cache Depth Scheduling
++A strategy that adjusts the cache reuse depth based on the anchor update rate to balance performance and quality [S1, unofficial].
+ 
+ ## Operating characteristics
+ *   **Performance:** Achieves an average frame rate exceeding 72 FPS at binocular 2K resolution for large-scale city-level scenes [S1, unofficial].
+-*   **Complexity:** The framework reduces computational redundancy in the Gaussian Derivation Stage, which is a bottleneck for structured Gaussian methods. The rasterization stage remains computationally intensive but is not cached [S1, unofficial].
+-*   **Scalability:** Designed for large-scale 3D scenes (city level) and VR applications [S1, unofficial].
+-*   **Strengths:** Significant speedup for structured Gaussian derivation methods by caching decoded anchor features. Maintains visual quality by not caching the rasterization stage.
+-*   **Limitations:** Requires structured Gaussian representations (anchors + MLP). Performance depends on the effectiveness of the cache reuse strategy and the heuristic function $H$.
++*   **Complexity:** Not given in the sources.
++*   **Strengths:** Significantly enhances rendering efficiency for large-scale structured 3DGS models by reducing inter-frame redundancy in the derivation stage [S1, unofficial]. Maintains rendering quality by not caching the rasterization stage [S1, unofficial].
++*   **Limitations:** Specifically designed for structured Gaussian derivation methods, not native 3DGS [S1, unofficial]. Requires managing cache state and scheduling [S1, unofficial].
++*   **When to use:** Real-time rendering of large-scale 3DGS models, particularly in VR applications requiring high frame rates and binocular stereo [S1, unofficial].
++*   **When not to use:** Small-scale scenes where the derivation stage is not a bottleneck, or for unstructured 3DGS representations [S1, unofficial].
+ 
+ ## Background
+-GS-Cache was introduced in the paper "A GS-Cache Inference Framework for Large-Scale Gaussian Splatting Models" [S1, unofficial]. It addresses the challenges of real-time photo-realistic rendering of large-scale 3DGS models, particularly for VR applications where binocular stereo rendering is required. The framework builds on the patterns of structured Gaussian derivation methods, which use anchors to derive neural Gaussians, and aims to optimize the computationally intensive Gaussian Derivation Stage [S1, unofficial].
++GS-Cache was introduced in the paper "A GS-Cache Inference Framework for Large-Scale Gaussian Splatting Models" [S1, unofficial]. It addresses the challenges of real-time photo-realistic rendering of large-scale 3DGS models, particularly for VR applications [S1, unofficial]. The framework builds on the observation that structured Gaussian derivation methods have a computationally intensive derivation stage that can be optimized through caching [S1, unofficial].
+ 
+ ## Sources

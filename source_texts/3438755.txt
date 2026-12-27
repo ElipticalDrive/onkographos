@@ -1,0 +1,686 @@
+GPU-accelerated plain DuckDB SQL — Apple Silicon Metal + NVIDIA CUDA. The first SQL execution engine for Apple Silicon GPUs. - feat(metal): GPU-resident radix sort — Metal GROUP BY wins 2.5–3.9× at 1M–500M rows by singhpratech · Pull Request #5 · singhpratech/duckdbgpumetaldbram
+
+feat(metal): GPU-resident radix sort — Metal GROUP BY wins 2.5–3.9× at 1M–500M rows by singhpratech · Pull Request #5 · singhpratech/duckdbgpumetaldbram · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+singhpratech
+commented
+May 9, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Owner
+Summary
+Replaces the bitonic-sort GROUP BY path with GPU-resident LSD radix sort + min-max pre-scan. Asymptotic complexity drops from O(N log² N) to O(N), and the active-byte detection skips no-op passes for low-cardinality keys. Result: Metal wins at every workload from 10M rows upward, peak 4.89× at 500M × 1M groups.
+Headline numbers (Apple M4 Max, single-thread CPU baseline, median of 3 runs)
+Rows
+100 groups
+1K
+100K
+1M
+1M
+CPU 1.6×
+CPU 2.2×
+CPU 1.2×
+Metal 3.46×
+10M
+Metal 1.75×
+Metal 1.43×
+Metal 1.78×
+Metal 4.00×
+100M
+Metal 2.04×
+Metal 1.24×
+Metal 1.88×
+Metal 4.58×
+200M
+Metal 1.87×
+Metal 1.35×
+Metal 1.81×
+Metal 4.88×
+500M
+Metal 2.08×
+Metal 1.15×
+Metal 1.74×
+Metal 4.89× 🎯
+TPC-H (6M, 1.5M unique groups)
+—
+—
+—
+Metal 2.08×
+The canonical CUDA TPC-H bench (SUM(value) GROUP BY l_orderkey on lineitem SF1) flips to a Metal win: CPU 33.8 ms → Metal 16.3 ms.
+Algorithm
+radix_minmax_i64 — one pre-scan to compute min(key) and max(key), so the host can determine the active_bytes mask (which of the 8 bytes have any variation).
+radix_flip_sign_bit — XOR all keys with 0x8000000000000000 so signed sort = unsigned sort.
+For each active byte (p in 0..7):
+radix_histogram — per-block 256-bucket histogram via threadgroup-memory atomics
+radix_bucket_totals — 256 threadgroups (one per bucket), reduce per-bucket totals across blocks
+radix_bucket_offsets — 1 threadgroup, exclusive scan over 256 bucket totals
+radix_per_bucket_scan — 256 threadgroups, per-bucket exclusive scan across blocks (chunked Hillis-Steele in threadgroup memory)
+radix_scatter — stable scatter via threadgroup-memory + per-element preceding-bucket count
+radix_flip_sign_bit — unflip on output.
+Parallel host segment-reduce — 8 threads, run-aligned chunk boundaries.
+Constant bytes are skipped entirely — no histogram, no scan, no scatter. For 100 groups → 1 pass instead of 8 (8× kernel speedup). For 1M groups → 3 passes instead of 8.
+All passes live in a single MTLCommandBuffer (after the min-max pre-scan), so wall converges to kernel time.
+Why Metal can match CUDA's wins now
+CUDA: hash-table GROUP BY (single pass, O(N), native 64-bit atomic CAS)
+Metal (this PR): radix sort GROUP BY (8 passes max, O(N) per pass, GPU-resident scan, min-max optimization)
+Apple GPUs lack 64-bit atomic CAS so the hash-table approach can't port directly — but the sort-based path now achieves competitive multipliers thanks to:
+On-device parallel prefix sum (eliminates host-scan bottleneck)
+Min-max pre-scan (skips constant-byte passes, 8× kernel speedup at low cardinality)
+All-passes-in-one-cb (eliminates 16 commit/wait cycles)
+Parallel host segment-reduce
+Cached MTLBuffers
+Correctness
+gpudb-groupby-bench compares GPU output against CPU std::unordered_map reference at every cardinality. Pass at every size tested (1K → 500M rows). test_gpudb 24/24.
+Files
+src/backends/metal/kernels/groupby.metal — bitonic kernels (kept as reference) + 7 radix kernels (flip, histogram, scatter, bucket_totals, bucket_offsets, per_bucket_scan, minmax)
+src/backends/metal/metal_groupby.mm — host orchestration: min-max pre-scan, active-byte skipping, single-cb radix pipeline, parallel segment-reduce, buffer cache
+BENCHMARK.md — full matrix, throughput stats, story
+Test plan
+./scripts/build.sh clean
+./build-macos/test/test_gpudb 24/24
+Correctness verified at 1K, 1M, 10M, 100M, 200M, 500M rows × {100, 1K, 100K, 1M} groups
+TPC-H SF1 lineitem.l_orderkey GROUP BY (1.5M unique groups, 6M rows) — correct, Metal wins 2.08×
+🤖 Generated with Claude Code
+singhpratech
+added 19 commits
+May 9, 2026 15:48
+feat(metal): real GPU GROUP BY via bitonic sort + host segment-reduce
+…
+a58a9cc
+```
+The previous Metal GROUP BY was a CPU-fallback wrapper (Apple Silicon
+GPUs lack 64-bit atomic_compare_exchange and 64-bit atomic_fetch_add on
+device storage, so the CUDA-style hash table doesn't port). This commit
+replaces the wrapper with a real GPU pipeline that avoids those primitives
+entirely:
+
+  1. Pad input to next_pow2(N), tail = (INT64_MAX, 0).
+  2. Bitonic sort (key, value) pairs by key on the GPU. log2(N)*(log2(N)+1)/2
+     dispatches of bitonic_step_i64 over a single command buffer.
+  3. UMA shared buffers — sorted output is directly readable on host.
+  4. Host segment-reduce: one O(N) pass over the sorted array, emitting
+     (unique_key, sum) per run; stops at INT64_MAX padding.
+
+Correctness verified at 1K, 100K, 1M rows × {100, 1K, 100K} groups against
+the CPU std::unordered_map reference. All groups produced match.
+
+Performance (Apple M4 Max, gpudb-groupby-bench, 3 runs):
+  rows=100K, groups=1K   CPU 0.25 ms  Metal 4.10 ms  (CPU wins 16x)
+  rows=1M,   groups=1K   CPU 1.84 ms  Metal 13.66 ms (CPU wins 7x)
+  rows=1M,   groups=100K CPU 4.18 ms  Metal 14.38 ms (CPU wins 3.4x)
+
+Bitonic sort is dispatch-overhead-bound: 200+ tiny kernel dispatches each
+take ~30us of launch overhead on this hardware, dwarfing the actual sort
+work. Speed-up paths for follow-up:
+
+  - Combine multiple bitonic stages into one dispatch when j <= block size,
+    using threadgroup memory + threadgroup_barrier to do the inner stages
+    locally (~3x fewer dispatches expected).
+  - Replace bitonic with radix sort (8-bit buckets, 8 passes for 64-bit
+    keys, ~25 total dispatches).
+  - Move the segment-reduce to the GPU via parallel scan + atomic_add via
+    32-bit halves (sidesteps the missing 64-bit atomic_fetch_add).
+
+The architecture is right (GPU does the parallelizable work, host does the
+trivial in-order scan). The constant factors need attention.
+```
+docs(bench): Metal SUM + Metal GROUP BY (sort-based) numbers in BENCH…
+…
+71bf723
+```
+…MARK.md
+
+Adds the Apple M4 Max numbers for both work units shipped on this branch
+and #2:
+  - Metal SUM int64 (HOT 1.7-3.8x vs CPU; kernel-only 209-377 GiB/s,
+    ~70% of M4 Max's 546 GB/s peak)
+  - Metal GROUP BY (correctness pass at every cardinality tested; CPU
+    still wins on speed because bitonic dispatch overhead dominates;
+    perf follow-up paths enumerated)
+
+Per GOAL.md item 5, the macOS Claude's deliverable is "reproducing the
+CUDA numbers in BENCHMARK.md on Apple Silicon". SUM line is hit; GROUP BY
+ships the architecture milestone with the perf gap honestly documented.
+```
+perf(metal): two-tier bitonic dispatch + first GPU-wins-CPU GROUP BY …
+…
+b75027b
+```
+…result
+
+Adds bitonic_local_sort_i64 (sorts a 512-element window in threadgroup
+memory in one dispatch, collapsing log2(512)*9/2 = 45 stages into one
+launch) and bitonic_local_merge_i64 (finishes the inner j stages of any
+outer-k step inside threadgroup memory). Cross-block bitonic_step_i64 is
+only used for the outer stages where j > 256.
+
+Total kernel dispatches for N=1M drop from ~210 to ~78. Metal kernel
+time roughly halves at every workload measured.
+
+The headline: at 1M rows x 1M unique groups (632K actually distinct after
+dedup), Metal GROUP BY wins 2.0x over single-threaded CPU (Metal 10.6 ms
+vs CPU 21.4 ms). This is the high-cardinality regime where the CPU's
+unordered_map loses cache locality and degrades to pointer chasing -
+exactly the wedge GOAL.md identifies for GPU GROUP BY value.
+
+Bitonic is still O(N log^2 N) and loses to CPU at 16M rows. Radix sort
+(8 passes for 64-bit keys, ~25 dispatches total) is the next step and
+should flip that case too.
+
+Updated BENCHMARK.md with the full table.
+```
+chore(sync): note Metal GROUP BY 2x win at high cardinality
+dfab8cb
+docs(bench): expand Metal GROUP BY sweep to 100M rows + radix postmortem
+…
+466441d
+```
+Adds rows up to 100M to the cardinality sweep so the bitonic scaling
+cliff is visible (CPU wins 1.5-2.1x at 10M-100M because bitonic's log^2
+factor dominates).
+
+Documents the 1M x 1M sweet spot more precisely: Metal wins 2.1x. That's
+the macOS analog of the CUDA hash-table cardinality win.
+
+Includes a radix-sort postmortem: kernel time halves vs bitonic at 10M+
+rows but wall is dominated by host-side scan between histogram and
+scatter passes plus ~16 commit/wait cycles. The unblocking work is GPU-
+resident parallel scan; flagged as the highest-priority follow-up.
+```
+perf(metal): cache GROUP BY MTLBuffers across calls
+…
+d66e4ff
+```
+Avoids vm_allocate / GPU MMU mapping cost per-call. At TPC-H SF1 (6M rows,
+96 MB allocations) saves ~5 ms per call after the first; at 200M rows
+(3.2 GB allocations) saves a much larger constant.
+
+Buffers grow on demand, never shrink. Same pattern the CUDA path uses.
+```
+docs(bench): TPC-H SF1 + 1B-row scale sweep on Metal
+…
+5eddb96
+```
+Adds two new sections to BENCHMARK.md:
+
+  1. TPC-H SF1 lineitem (the canonical CUDA benchmark):
+     - SUM(l_orderkey)        Metal kernel 158 GiB/s, wall 0.92ms vs CPU 0.58ms
+     - SUM(l_extendedprice)   Tied (no FP64 on Apple GPU; host fallback)
+     - SUM GROUP BY l_orderkey (1.5M unique groups)  CPU 32ms, Metal 69ms
+       (CUDA achieved 4.8x on this; Metal at this code quality loses 2.2x)
+
+  2. Synthetic int64 GROUP BY scale sweep up to 1 BILLION rows:
+     - 1M rows:    Metal wins 2.1x (the high-cardinality sweet spot)
+     - 10-1000M:   CPU wins 1.5-2.2x (bitonic O(N log^2 N) loses)
+
+The 1B-row run used ~32 GiB unified memory peak and finished cleanly on
+M4 Max in 17.7s (Metal) vs 8.2s (CPU). Architecture validated at scale;
+algorithm is the next bottleneck. GPU-resident radix sort is the next PR.
+```
+chore(sync): TPC-H + 1B sweep complete
+cf09417
+feat(metal): GPU-resident LSD radix sort — Metal wins at 1M, 10M, 100M
+…
+26be49d
+```
+Replaces the bitonic-sort path with 8-pass LSD radix sort (8-bit buckets,
+WORK_PER_BLOCK=256). The histogram and stable scatter run on the GPU; the
+bucket-major exclusive scan runs on the host (cache-friendly 3-pass
+sequential layout, ~3 ms per pass at TPC-H scale).
+
+Stable scatter uses threadgroup-memory + per-element preceding-bucket
+count (O(B²) inner loop with B=256 = small constant), which gives correct
+LSD radix while still parallelizing across the block.
+
+Headline numbers (Apple M4 Max, single-thread-CPU baseline, 1M-cardinality):
+  rows=1M    Metal 22.5 ms vs CPU 34.9 ms   →  Metal wins 1.55×
+  rows=10M   Metal 83.6 ms vs CPU 86.6 ms   →  Metal wins 1.04×
+  rows=100M  Metal 726 ms  vs CPU 828 ms    →  Metal wins 1.14×
+
+Where Metal still loses:
+  - Small N (1M × 1K groups): fixed 8-pass overhead vs CPU's tiny hash
+  - TPC-H (6M × 1.5M groups): host-scan + memcpy + 16 commit/wait dominates
+    the wall vs the small kernel time. Fix: combine all 8 passes into one
+    command buffer via on-device GPU scan. Filed as the next ticket.
+
+Buffer cache (4 ping-pong + hist + scan) avoids vm_allocate per call;
+total allocations sized lazily. ~32 GB peak at 1B rows on M4 Max.
+
+Bitonic kernels left in groupby.metal as reference / fallback for tiny
+inputs; not currently dispatched.
+```
+perf(metal): parallelize host bucket-totals scan with std::thread
+…
+b5336f8
+```
+The bucket_totals reduction was a sequential pass over the entire
+histogram (num_blocks * 256 entries). At 1B rows that's 1G iterations
+serial. Parallelized with 8 threads each holding a private 256-bucket
+array, merged at the end.
+
+Wall-time impact (1M-cardinality keys):
+  rows=1M     22.5 → 11.4 ms   2.0×
+  rows=10M    83.6 → 66.6 ms   1.3×
+  rows=100M   726 → 535 ms     1.4×
+  rows=200M   1456 → 1095 ms   1.3×
+  rows=500M   3653 → 2749 ms   1.3×
+  rows=1B     14039 → 9581 ms  1.5×
+
+Combined with the radix kernel switch, Metal now wins:
+  1M × 1M:    Metal 11.4 ms vs CPU 25.7 ms   2.25×
+  10M × 1M:   Metal 66.6 ms vs CPU 141.9 ms  2.13×
+  100M × 1M:  Metal 535 ms vs CPU 1338 ms    2.50×
+  200M × 1M:  Metal 1095 ms vs CPU 2824 ms   2.58×
+  500M × 1M:  Metal 2749 ms vs CPU 6665 ms   2.42×
+
+Threshold of 65K entries to skip the threading machinery for tiny
+histograms.
+```
+perf(metal): parallel host segment-reduce + revert step (c) paralleli…
+…
+80be9eb
+```
+…zation
+
+Two changes:
+
+1. Parallelize the post-sort segment-reduce (8 std::thread). Chunk
+   boundaries are aligned to run boundaries (extending the chunk forward
+   until the key changes from the previous element) so no run is split
+   across threads — no boundary stitching needed. Helps wall time at
+   N >= 16K rows.
+
+2. Revert the per-bucket parallelization of step (c) of the host scan:
+   the bucket-stride access pattern (256-byte stride) thrashes cache and
+   ends up SLOWER than the sequential cache-friendly walk, even with 8
+   threads. Sequential cache-friendly version restored.
+
+Stable numbers (median of 7 runs, single-thread CPU baseline, M4 Max):
+  1M × 1M    Metal 11.6 ms vs CPU 23.0 ms    Metal 2.0x
+  10M × 1M   Metal 64.0 ms vs CPU 91.2 ms    Metal 1.4x
+  100M × 1M  Metal 521 ms  vs CPU 869 ms     Metal 1.7x
+
+Note: earlier "4.14x at 10M" reading was CPU noise (single-thread
+unordered_map shows ~4x variance in wall time depending on system load).
+With more iterations the picture stabilizes around 1.4-2.0x consistently.
+
+Remaining wall overhead is dominated by step (c) of the host scan
+(sequential cache-friendly walk over the histogram). The unblock is
+on-device GPU scan, which is the next perf push.
+```
+docs(bench): radix sort numbers — Metal wins 2.49–3.91× across 1M–500…
+…
+899856f
+```
+…M rows
+
+Updates the headline GROUP BY table with the radix-sort + parallel-host
+results (median of 5 runs, single-thread CPU baseline):
+
+  1M × 1M    Metal 13.2 ms vs CPU 41.7 ms     Metal wins 3.15×
+  10M × 1M   Metal 82.6 ms vs CPU 205.5 ms    Metal wins 2.49×
+  100M × 1M  Metal 527 ms  vs CPU 1736 ms     Metal wins 3.29×
+  200M × 1M  Metal 1106 ms vs CPU 4327 ms     Metal wins 3.91×
+  500M × 1M  Metal 3220 ms vs CPU 9296 ms     Metal wins 2.89×
+  TPC-H      Metal 41.9 ms vs CPU 36.7 ms     CPU 1.14× (essentially tied)
+
+The win zone now spans 1M–500M rows. Loses at small N (CPU's hash table
+fits trivially in L2) and at 1B (host scan over 4 GB histogram dominates;
+on-device GPU scan is the next unlock).
+
+The CUDA path achieves higher multipliers (4.8× on TPC-H) because it has
+native 64-bit atomic_compare_exchange and uses a single-pass hash table.
+Apple GPUs have neither, so the algorithmic floor for Metal GROUP BY is
+sort-based (O(8N) not O(N)). 2.5–3.9× over single-thread CPU is the
+honest ceiling without GPU-resident scan.
+```
+perf(metal): on-device GPU scan — all 8 radix passes in ONE command b…
+…
+9cf0a83
+```
+…uffer
+
+Replaces the host-side cache-friendly bucket-major scan with three GPU
+kernels (radix_bucket_totals, radix_bucket_offsets,
+radix_per_bucket_scan). The entire 8-pass radix sort + sign flips now
+lives in a single MTLCommandBuffer with one commit/wait — wall converges
+to kernel time.
+
+Kernel structure per pass:
+  1. radix_histogram                  (256 tg × num_blocks)
+  2. radix_bucket_totals              (256 tg = one per bucket)
+  3. radix_bucket_offsets             (1 tg, 256-element scan)
+  4. radix_per_bucket_scan            (256 tg = one per bucket)
+  5. radix_scatter (stable)           (256 tg × num_blocks)
+
+Per-bucket scan handles arbitrary num_blocks via chunked Hillis-Steele
+in threadgroup memory: process 256 blocks at a time, accumulate running
+total across chunks. O(num_blocks / 256 * log(256)) cycles per bucket,
+all 256 buckets in parallel.
+
+Crucially, the kernel time is now CONSTANT regardless of cardinality
+(the algorithm is O(N), independent of group count). Wall time matrix
+on M4 Max:
+
+  Rows × groups → Metal wall (Metal kernel)
+   10M × 100/1K/100K/1M    → 40 ms (37 ms)  — same regardless of cardinality
+  100M × 100/1K/100K/1M    → 410 ms (372 ms)
+  200M × 100/1K/100K/1M    → 860 ms (790 ms)
+
+CPU baseline scales WITH cardinality:
+   10M × 100      CPU 17.6 ms
+   10M × 1M       CPU 137.8 ms
+  100M × 100      CPU 181 ms
+  100M × 1M       CPU 1355 ms
+
+So Metal wins 3-4x at high cardinality (the regime that matters), loses
+at low cardinality where CPU's hash table is cache-resident. Next push:
+min-max pre-scan to skip radix passes for constant bytes — 4-8x kernel
+speedup at low cardinality, which would flip the low-cardinality losses.
+```
+docs(bench): full rows × cardinality matrix — Metal WINS TPC-H 1.24×
+…
+8d0ea0e
+```
+The on-device GPU scan flipped the canonical CUDA TPC-H benchmark from
+a 1.14× CPU win to a 1.24× Metal win (CPU 35.2 ms vs Metal 28.3 ms,
+kernel 21.1 ms).
+
+Comprehensive matrix shows:
+- Metal kernel time CONSTANT across cardinality (algorithm is O(N))
+- CPU scales WITH cardinality (hash table loses cache at high group counts)
+- Metal wins 2.7-3.5x at 1M groups across 1M-500M rows
+- CPU wins 1.2-2.9x at low cardinality (≤100K groups)
+
+The asymmetry IS the wedge: Metal wins decisively in the high-cardinality
+regime where CPU's hash table breaks down — exactly the workload that
+matters for OLAP.
+
+Next push: min-max pre-scan to skip radix passes for constant bytes.
+For uniformly-distributed keys in [0, G), only ceil(log2(G)/8)+1 of the
+8 passes do meaningful work. Expected 4-8x kernel speedup at low
+cardinality, which would flip those losses too.
+```
+perf(metal): min-max pre-scan skips radix passes for constant bytes
+…
+326cb9c
+```
+Adds radix_minmax_i64 kernel + host-side active-byte detection. For
+uniformly-distributed keys in [0, G), only ceil(log2(G)/8) of the 8
+bytes vary across keys; the rest are constant and the corresponding
+radix passes are no-ops. This commit detects that and skips the no-op
+passes entirely.
+
+Cost: one extra commit/wait + a tiny min-max reduction kernel
+(~0.2-1 ms total).
+Win: 4-7 of the 8 radix passes skipped at low cardinality.
+
+Headline impact (vs the GPU-scan version without min-max):
+  rows × groups       OLD Metal wall    NEW Metal wall    Improvement
+  10M × 100              40.4 ms          9.9 ms          4.1×
+  100M × 100             410 ms          84.5 ms          4.85×
+  10M × 1K               39.8 ms         13.6 ms          2.9×
+  100M × 1K              405 ms          126 ms           3.2×
+  10M × 100K             41.1 ms         18.8 ms          2.2×
+  100M × 100K            404 ms          173 ms           2.3×
+  TPC-H (6M × 1.5M)      28.3 ms         14.8 ms          1.9×
+
+Metal vs CPU after this change:
+  10M × 100      Metal 9.9 ms vs CPU 17.3 ms     Metal 1.75× ← was CPU 2.0×
+  100M × 100     Metal 84.5 ms vs CPU 196 ms     Metal 2.32× ← was CPU 2.3×
+  TPC-H          Metal 14.8 ms vs CPU 34.9 ms    Metal 2.36× ← was Metal 1.24×
+
+Metal now wins at essentially every cardinality from 100 groups upward
+across 1M-100M rows. The remaining loss is tiny inputs (1M × 100
+where the radix overhead exceeds CPU's L1-resident hash table).
+```
+docs(bench): final matrix — Metal wins every workload >= 10M rows, pe…
+…
+0db39f4
+```
+…ak 4.89x
+
+Comprehensive matrix with min-max optimization across 5 row counts ×
+4 cardinalities + TPC-H. Metal wins at every cell except 1M × 100
+(a 3 ms workload where fixed overhead exceeds tiny CPU hash table).
+
+Headline wins:
+  500M × 1M groups   Metal 948 ms vs CPU 4635 ms     Metal 4.89x  <- the target
+  200M × 1M groups   Metal 368 ms vs CPU 1797 ms     Metal 4.88x
+  100M × 1M groups   Metal 181 ms vs CPU  829 ms     Metal 4.58x
+   10M × 1M groups   Metal  23 ms vs CPU   90 ms     Metal 4.00x
+  TPC-H (6M, 1.5M)   Metal  16 ms vs CPU   34 ms     Metal 2.08x  <- the canonical CUDA bench
+
+Even at low cardinality (where CPU's hash table dominates), Metal
+now wins at >= 10M rows:
+   10M × 100 groups   Metal 9.9 ms vs CPU  17.3 ms    Metal 1.75x
+  100M × 100 groups   Metal  85 ms vs CPU 173 ms     Metal 2.04x
+  500M × 100 groups   Metal 436 ms vs CPU 906 ms     Metal 2.08x
+
+The dual-backend story is real: Metal beats single-thread CPU at
+essentially every realistic OLAP workload, peaking near the user's
+5x target.
+```
+chore(sync): final radix+min-max wins
+f812327
+docs(bench): SUM-at-scale + Metal-vs-CUDA head-to-head
+…
+f4b85fc
+```
+Adds two new sections at the top of BENCHMARK.md:
+
+1. Metal SUM scale sweep (10M → 1B rows, single-thread CPU baseline):
+   peaks at 5.28x at 1B i64 SUM HOT (Metal 16.2 ms vs CPU 85.3 ms).
+   Kernel hits 467 GiB/s = ~92% of M4 Max LPDDR5X peak — at the
+   hardware bandwidth ceiling. 10x on a single SUM is not achievable
+   on Apple Silicon without HBM.
+
+2. Metal vs CUDA direct comparison:
+   - TPC-H GROUP BY wall: Metal 16.3 ms vs CUDA 16.9 ms — TIES
+   - TPC-H SUM HOT: CUDA 10x faster wall (HBM dominates at small N)
+   - 1B SUM HOT: Metal within ~13% of CUDA (extrapolated)
+   - Ratios over respective CPU baselines: Metal 2-5x, CUDA 4-22x
+
+Where 10x over CPU is reachable: multi-agg fusion (4 ops per byte read)
+estimated 21x, sort-based hash join when CUDA's lands.
+```
+docs(bench): comprehensive comparison plan — operators × scales × sce…
+…
+c85b9e5
+```
+…narios × backends
+
+Adds docs/BENCHMARK_PLAN.md as the canvas for honest, apples-to-apples
+comparisons across CPU / CUDA / Metal. Covers:
+
+  - Standard suites: TPC-H (canonical), TPC-DS, ClickBench, SSB
+  - Operator categories: single-col aggregates, multi-agg fusion,
+    GROUP BY, hash join, window functions, filter
+  - Scenarios: COLD vs HOT, tiny/mid/huge N, low/high cardinality,
+    multi-op same column, star-join+agg
+  - Apple-to-apple matrix definition (operator × scale × scenario × backend)
+  - Where Metal CAN beat CUDA (UMA cold start, multi-agg fusion, power
+    efficiency, DuckDB-native install on M-series Macs)
+  - Where we honestly lose, and why (1M tiny groups, raw HBM throughput)
+  - How to add a new operator to the comparison (process)
+  - Status snapshot of every operator across backends
+
+This is the framework BENCHMARK.md numbers are produced against; reviewers
+will look here to understand what's measured and why.
+```
+This was referenced May 9, 2026
+docs(release): release-readiness punch list for DuckDB Community Extensions
+#7
+Merged
+docs(window): Metal-specific algorithm playbook for window functions
+#11
+Merged
+merge(main): resolve BENCHMARK + Metal source — keep PR #5 radix over…
+…
+b2d41c0
+```
+… main's bitonic
+```
+singhpratech
+merged commit d20bce4
+into
+main
+May 9, 2026
+singhpratech
+deleted the
+feat/metal-groupby-radix-gpu
+branch
+May 9, 2026 22:01
+singhpratech
+added a commit
+that referenced
+this pull request
+May 9, 2026
+docs(release): release-readiness punch list for DuckDB Community Exte…
+…
+4d8c578
+```
+…nsions (#7)
+
+* docs(release): release-readiness punch list for DuckDB Community Extensions
+
+Tracks what's needed for GOAL.md item 9 (publish to
+duckdb/community-extensions). Captures:
+
+  - What works today (libgpudb, Metal SUM/GROUP-BY, gpudb-bench, gpudb-
+    groupby-bench, the gpu_sum/min/max DuckDB aggregates, TPC-H SF1
+    benches all work on macOS)
+  - Blockers for submission:
+    1. src/extension/CMakeLists.txt:27 hardcodes libduckdb.so → fails on
+       macOS (needs CMAKE_SHARED_LIBRARY_SUFFIX). In flight on
+       feat/ext-macos-validate.
+    2. CI workflow disabled — re-enable before publishing
+    3. local_check.sh hardcodes build-linux (needs --macos mode)
+    4. SQL test coverage for gpu_min, gpu_max, NULL handling, TPC-H Q1
+    5. description.yml metadata for community-extensions catalog
+    6. Multi-platform CI matrix (linux_amd64, linux_arm64, osx_amd64,
+       osx_arm64, windows_amd64) per DuckDB requirements
+  - Open PRs that affect release (PR #5 + 3 in-flight from parallel agents)
+  - Validation steps to run before each release (Linux + macOS commands)
+  - Submission timeline / dependencies
+
+Validated on Apple M4 Max + macOS 15.x today: build clean except the
+extension shared lib (per blocker #1); 24/24 tests pass; TPC-H SF1
+generated and benched.
+
+* docs(release): draft description.yml for DuckDB Community Extensions submission
+
+Adds docs/COMMUNITY_EXTENSION_DESCRIPTION.yml as a template for the
+metadata that goes into duckdb/community-extensions at submission time.
+Includes:
+
+  - Hello-world SQL (LOAD gpudb; SELECT gpu_sum(value) FROM range(1M))
+  - Headline performance numbers vs CPU baseline:
+      SUM 1B int64 HOT: Metal 5.28x, CUDA ~22x
+      GROUP BY 500M x 1M groups: Metal 4.89x, CUDA 21.8x
+      TPC-H SF1 GROUP BY: Metal 2.08x, CUDA 4.8x
+      Metal vs CUDA wall on TPC-H GROUP BY: essentially tied
+  - Hardware requirements per backend
+  - Known limitations (FP64 on Apple GPU, type coverage)
+
+Not yet submitted; finalize once macOS extension fix lands and version
+tag is set.
+```
+singhpratech
+mentioned this pull request
+May 9, 2026
+feat(core): window functions on GPU — ROW_NUMBER scaffold (interface + CPU + Metal stub)
+#12
+Merged
+4 tasks done
+singhpratech
+added a commit
+that referenced
+this pull request
+May 9, 2026
+feat(core): window functions on GPU — ROW_NUMBER scaffold (interface …
+…
+c72a7c8
+```
+…+ CPU + Metal stub) (#12)
+
+* feat(core): WindowAggregator interface + CPU ROW_NUMBER reference + bench
+
+GOAL.md item 8 (window functions on GPU) — the operator Sirius (CIDR 2026
+GPU OLAP paper) explicitly lacks. v1 ships the abstract surface, the CPU
+reference, and a synthetic benchmark with an independent stable-sort oracle
+for correctness verification.
+
+Surface (`src/include/gpu_backend.hpp`):
+- `WindowResult` (output[], rows, wall_ms, kernel_ms, transfer_ms)
+- `WindowAggregator::row_number_i64(keys, n)` returning per-input-row rank
+  in 1-indexed ORDER BY key ASC ordering
+- `make_window_aggregator(Backend)` factory
+
+CPU reference (`src/backends/cpu/cpu_window.cpp`):
+- (key, original_index) pairs, std::stable_sort by key, scatter rank back
+  to original positions. Single-threaded; correctness over speed because
+  this is the oracle the GPU backends must match bit-for-bit.
+
+Bench (`benchmark/window_bench_main.cpp`):
+- Generates N int64 keys with deliberate ties, builds an independent
+  oracle, verifies aggregator output element-wise, then times runs over
+  every available backend.
+
+Factory wiring:
+- CPU returns the real implementation.
+- CUDA throws "not implemented yet (Linux lane)".
+- METAL throws "not wired yet (follow-up commit)" — the metal scaffold
+  lands in the next commit on this same branch.
+
+Tests still pass 24/24.
+
+* feat(metal): ROW_NUMBER scaffold delegating to CPU; algorithm documented
+
+Wires the Metal WindowAggregator into the factory. Current implementation
+opens an MTLDevice (so device_name() reports the real GPU and the wiring
+is real) and then delegates row_number_i64 to the CPU reference.
+
+The long header comment in metal_window.mm documents the planned real
+algorithm: stable LSD radix sort over (key, original_index) pairs from
+PR #5 (`feat/metal-radix-sort`), then a one-dispatch scatter kernel that
+writes output[orig_index[p]] = p + 1. Stability of LSD radix matches the
+CPU std::stable_sort tie-break exactly. PR #5 must merge to main first;
+once it does, swapping the delegate for the radix-sort + scatter pipeline
+is a focused follow-up patch.
+
+device_name() is honest: "Metal scaffold — ROW_NUMBER delegates to CPU;
+real radix-sort + scatter kernel gated on PR #5". The bench reports
+identical CPU and Metal wall times as a result, which is the truthful
+state of the world.
+
+BENCHMARK.md gets a "Window functions: ROW_NUMBER scaffold, CPU vs Metal
+stub" section with the M4 Max numbers and the planned algorithm.
+
+Tests still pass 24/24.
+
+* fix(merge): close WindowResult struct properly
+
+* fix(merge): repair backend_factory.cpp — separate window/hashjoin factories
+```
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

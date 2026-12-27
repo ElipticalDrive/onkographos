@@ -1,0 +1,148 @@
+--- v005.md
++++ v006.md
+@@ -4,15 +4,15 @@
+ 
+ ## Overview
+-Trace-based SDF Rendering is a method that traces rays through a sparse voxel model using Signed Distance Fields (SDF) to determine hit depth and voxel ID, then retrieves color from the hit voxel's spherical harmonic (SH) coefficients [S1, unofficial]. It differs from standard volume rendering by evaluating the distance function to find exact surface intersections rather than integrating density along the ray, and it differs from basic raycasting by supporting recursive reflections and shadow testing [S1, unofficial].
++Trace-based SDF Rendering traces rays through a sparse voxel model using Signed Distance Fields (SDF) to determine hit depth and voxel ID, then retrieves color from the hit voxel's spherical harmonic (SH) coefficients [S1, unofficial].
+ 
+ ## How it works
+ **Inputs and Outputs:**
+ *   **Input:** A sparse voxel model containing geometry (SDF) and color data (SH coefficients), a list of camera views, and rendering parameters (`near_plane`, `vox_geo_mode`, `density_mode`) [S1, unofficial].
+-*   **Output:** Rendered color images, hit depth tensors, hit voxel ID tensors, and optionally Mean Squared Error (MSE) and Peak Signal-to-Noise Ratio (PSNR) metrics [S1, unofficial].
++*   **Output:** Rendered color images, `hit_depth` tensors, `hit_vox_id` tensors, and optionally Mean Squared Error (MSE) and Peak Signal-to-Noise Ratio (PSNR) metrics [S1, unofficial].
+ 
+ **Data Structures:**
+ *   **SparseVoxelModel:** Stores voxel geometry and SH coefficients.
+     *   `sh_degree`: Degree of spherical harmonics (e.g., 0 for base color).
+-    *   `sh0`: Tensor of SH0 coefficients indexed by voxel ID.
++    *   `_sh0`: Tensor of SH0 coefficients indexed by voxel ID.
+     *   `vox_key`: Keys mapping voxel IDs to spatial locations.
+     *   `grid_pts_xyz`: Coordinates of voxel centers.
+@@ -22,13 +22,11 @@
+ 
+ **Algorithm Steps:**
+-1.  **Initialization:** For each view in the views list, initialize the ray from the camera origin [S1, unofficial].
+-2.  **Ray Marching:** Call `voxel_model.render_trace_sdf(view)` to trace the ray through the sparse voxel SDF. This function returns `hit_depth` and `hit_vox_id` tensors [S1, unofficial].
+-    *   The SDF evaluation uses the Lipschitz property to step the ray forward by the distance value $d = f(\mathbf{p})$ until convergence [G].
+-    *   The `near_plane` parameter (default 0.02) is used for visibility checks to prevent near-plane artifacts [S1, unofficial].
++1.  **Initialization:** For each view, define a ray $r(t) = \mathbf{o} + t\mathbf{d}$ from the camera origin and initialize $t \leftarrow \text{near\_plane}$ [G].
++2.  **Ray Marching:** Trace the ray through the sparse voxel SDF by evaluating $d = f(\mathbf{o} + t\mathbf{d})$ and advancing $t \leftarrow t + \max(d, \epsilon)$ until $d < \epsilon$ (surface hit) or $t > t_{\text{max}}$ (escape) [G]. The SDF evaluation uses the Lipschitz property to guarantee the step does not penetrate the surface [G]. The function returns `hit_depth` and `hit_vox_id` tensors [S1, unofficial].
+ 3.  **Color Retrieval:** Retrieve the base color tensor from the voxel model's SH0 coefficients indexed by `hit_vox_id`. Move the last axis to the front to match image layout:
+     $$ \text{rendering} = \text{voxel\_model}.\_sh0[\text{hit\_vox\_id}].\text{moveaxis}(-1, 0) $$
+     [S1, unofficial]
+ 4.  **Masking:** Mask the rendering by multiplying with a boolean mask where `hit_vox_id` is not `-1`:
+-    $$ \text{rendering} *= (\text{hit\_vox\_id} \neq -1) $$
++    $$ \text{rendering} \leftarrow \text{rendering} \times (\text{hit\_vox\_id} \neq -1) $$
+     [S1, unofficial]
+ 5.  **Evaluation (Optional):** Compute MSE and PSNR against ground truth images clipped to $[0, 1]$:
+@@ -39,17 +37,20 @@
+ **Pseudocode:**
+ ```python
+-def render_trace_sdf(voxel_model, views, near_plane=0.02):
++def render_trace_sdf(voxel_model, views, near_plane=0.02, max_steps=1000, epsilon=1e-4, max_dist=100.0):
+     """
+     Renders views using trace-based SDF method.
+     
+     Args:
+-        voxel_model: SparseVoxelModel instance with _sh0 and render_trace_sdf method.
+-        views: List of camera view objects.
++        voxel_model: SparseVoxelModel instance with sdf(), find_voxel_id(), and _sh0 attributes.
++        views: List of camera view objects with origin, direction_at(x, y), height, width.
+         near_plane: Minimum ray distance for visibility checks.
++        max_steps: Maximum marching iterations per ray.
++        epsilon: Convergence threshold for surface hit.
++        max_dist: Maximum ray distance before escape.
+         
+     Returns:
+-        rendered_images: Tensor of shape (H, W, 3) or (N, H, W, 3).
+-        hit_depths: Tensor of hit depths.
+-        hit_vox_ids: Tensor of hit voxel IDs.
++        rendered_images: List of (H, W, 3) color tensors.
++        hit_depths: List of (H, W) depth tensors.
++        hit_vox_ids: List of (H, W) integer ID tensors.
+     """
+     rendered_images = []
+@@ -58,26 +59,35 @@
+     
+     for view in views:
+-        # Step 2: Trace ray through SDF
+-        hit_depth, hit_vox_id = voxel_model.render_trace_sdf(view)
++        H, W = view.height, view.width
++        hit_depth = [[0.0] * W for _ in range(H)]
++        hit_vox_id = [[-1] * W for _ in range(H)]
+         
+-        # Step 3: Retrieve color from SH0 coefficients
+-        # Assuming _sh0 is indexed by voxel ID and has shape (num_voxels, 3)
+-        # moveaxis(-1, 0) reshapes to (3, H, W) if hit_vox_id is (H, W)
+-        # Note: Exact tensor shapes depend on implementation; this assumes standard image layout
+-        color_tensor = voxel_model._sh0[hit_vox_id]
++        for y in range(H):
++            for x in range(W):
++                o = view.origin
++                d = view.direction_at(x, y)
++                t = near_plane
++                
++                for _ in range(max_steps):
++                    if t > max_dist:
++                        break
++                    p = [o[i] + t * d[i] for i in range(3)]
++                    dist = voxel_model.sdf(p)
++                    if dist < epsilon:
++                        hit_vox_id[y][x] = voxel_model.find_voxel_id(p)
++                        hit_depth[y][x] = t
++                        break
++                    # Clamp step to epsilon to prevent zero-division or infinite loops
++                    t += max(dist, epsilon)
++                    
++        # Color Retrieval: moveaxis(-1, 0) equivalent for list-of-lists
++        sh0 = voxel_model._sh0
++        color = [[[sh0[hit_vox_id[y][x]][c] if hit_vox_id[y][x] != -1 else 0.0 for c in range(3)] for x in range(W)] for y in range(H)]
+         
+-        # Rearrange axes to (H, W, 3) for image format
+-        # If color_tensor is (3, H, W), transpose to (H, W, 3)
+-        if color_tensor.shape[0] == 3:
+-            color_tensor = color_tensor.permute(1, 2, 0)
+-            
+-        # Step 4: Mask background (hit_vox_id == -1)
+-        mask = (hit_vox_id != -1)
+-        color_tensor = color_tensor * mask.unsqueeze(-1)
++        # Masking: multiply by (hit_vox_id != -1)
++        mask = [[1 if hit_vox_id[y][x] != -1 else 0 for x in range(W)] for y in range(H)]
++        color = [[[color[y][x][c] * mask[y][x] for c in range(3)] for x in range(W)] for y in range(H)]
+         
+-        # Clip to valid color range
+-        color_tensor = torch.clamp(color_tensor, 0.0, 1.0)
+-        
+-        rendered_images.append(color_tensor)
++        rendered_images.append(color)
+         hit_depths.append(hit_depth)
+         hit_vox_ids.append(hit_vox_id)
+@@ -93,5 +103,5 @@
+ **Edge Cases and Pitfalls:**
+ *   **Background Handling:** Hit voxels with ID `-1` represent background or non-intersected rays. These must be masked out to prevent invalid color values [S1, unofficial].
+-*   **Precision:** Floating-point precision in SDF evaluation can affect hit accuracy. Use appropriate epsilon for convergence checks [G].
++*   **Precision:** Floating-point precision in SDF evaluation can affect hit accuracy. Use an appropriate epsilon for convergence checks and clamp step sizes to prevent zero-division or infinite loops [G].
+ *   **Sparse Voxel Access:** Ensure efficient lookup of SH coefficients by voxel ID to avoid performance bottlenecks in sparse structures [G].
+ 
+@@ -102,13 +112,15 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Depends on the number of ray marching steps, which is influenced by the SDF smoothness and scene complexity. Sparse voxel structures can reduce the number of evaluated voxels [S1, unofficial].
+ *   **Memory Complexity:** Proportional to the number of voxels in the sparse model, storing SDF values and SH coefficients [S1, unofficial].
++*   **Time Complexity:** Not given in the sources.
++*   **Measured Performance:** Not given in the sources.
++*   **Scaling:** Not given in the sources.
+ *   **Strengths:** Exact surface intersection via SDF; efficient sparse storage; supports high-quality shading via SH coefficients [S1, unofficial].
+-*   **Limitations:** Requires pre-computed SDF and SH coefficients; performance degrades with high-frequency details requiring many marching steps [S1, unofficial].
+-*   **When to Use:** Real-time or offline rendering of smooth, implicit surfaces represented by sparse voxels.
+-*   **When Not to Use:** Scenes with highly complex, non-smooth geometry where SDF construction is difficult or expensive.
++*   **Limitations:** Requires pre-computed SDF and SH coefficients [S1, unofficial].
++*   **When to Use:** Not given in the sources.
++*   **When Not to Use:** Not given in the sources.
+ 
+ ## Background
+-Trace-based SDF Rendering is implemented in the `svraster-win10` repository, which uses sparse voxel models for rendering [S1, unofficial]. The method builds on the principles of sphere tracing and sparse voxel octrees, adapting them for efficient rendering with spherical harmonic color representation [S1, unofficial].
++Trace-based SDF Rendering is implemented in the `svraster-win10` repository, which uses sparse voxel models for rendering [S1, unofficial]. The method builds on the principles of sphere tracing and sparse voxel octrees, adapting them for efficient rendering with spherical harmonic color representation [G].
+ 
+ ## Sources

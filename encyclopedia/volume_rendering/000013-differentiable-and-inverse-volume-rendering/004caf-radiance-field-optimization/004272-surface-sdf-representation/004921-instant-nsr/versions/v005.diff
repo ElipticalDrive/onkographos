@@ -1,0 +1,145 @@
+--- v004.md
++++ v005.md
+@@ -1,8 +1,8 @@
+ # Instant-NSR
+ 
+-Also called: Neural Surface Reconstruction with Hash
++Also called: Neural Surface Reconstruction, Neural Surface Reconstruction with Hash
+ 
+ ## Overview
+-Instant-NSR is a neural surface reconstruction method that accelerates training using Hash encoding while improving geometry quality by incorporating a Signed Distance Function (SDF) representation during optimization [S1]. It builds on [Radiance-field optimization](44-radiance-field-optimization.md) and [Surface-SDF Representation](10778-surface-sdf-representation.md) by adapting the NeRF architecture to predict SDF values instead of density, and employs a Truncated SDF (TSDF) formulation to ensure numerical stability when combined with hash grids [S1]. Unlike [NeuS](6060-neus.md), which uses multi-resolution hash grids but may suffer from convergence issues with large temperature parameters, Instant-NSR explicitly truncates the SDF range to prevent gradient explosion [S1].
++Instant-NSR is a neural surface reconstruction method that accelerates training using Hash encoding while improving geometry quality by incorporating a Signed Distance Function (SDF) representation during optimization [S1]. It builds on [Radiance-field optimization](44-radiance-field-optimization.md) and [Surface-SDF Representation](10778-surface-sdf-representation.md) by adapting the NeRF architecture to predict SDF values instead of density, and employs a Truncated SDF (TSDF) formulation to ensure numerical stability when combined with hash grids [S1]. Unlike [NeuS](6060-neus.md), which may suffer from convergence issues with large temperature parameters, Instant-NSR explicitly truncates the SDF range to prevent gradient explosion [S1].
+ 
+ ## How it works
+@@ -69,72 +69,74 @@
+ import math
+ 
+-def sample_points_along_rays(ray_origins, ray_directions, num_samples):
+-    """Standard volume rendering ray sampling [G]."""
+-    points = []
+-    for origin, direction in zip(ray_origins, ray_directions):
+-        for t in range(num_samples):
+-            points.append([origin[i] + t * direction[i] for i in range(3)])
+-    return points
++def hash_grid_lookup(point, grid):
++    """Multi-resolution hash grid feature extraction [G]."""
++    # Exact traversal and feature dimension not specified in sources [G]
++    return [0.0] * 16
+ 
+-def hash_encode(points, hash_grid):
+-    """Multi-resolution hash grid feature lookup [G]."""
+-    features = []
+-    for p in points:
+-        # Sources do not specify the exact hash grid traversal or feature dimension [G]
+-        features.append([0.0] * 16)
+-    return features
+-
+-def mlp_forward(features):
+-    """Small MLP predicting SDF and color [S1]."""
+-    # Sources do not specify MLP architecture details [G]
++def mlp_predict(features):
++    """SDF and color prediction network [S1]."""
++    # Architecture not specified in sources [G]
+     sdf = sum(f * 0.1 for f in features)
+     color = [sdf * 0.5, sdf * 0.3, sdf * 0.2]
+     return sdf, color
+ 
+-def compute_gradient(sdf_values, points):
+-    """Compute spatial gradient of SDF [G]."""
+-    grads = []
+-    for i, p in enumerate(points):
+-        # Central difference approximation [G]
+-        eps = 1e-4
+-        grad_x = (sdf_values[(i + 1) % len(points)] - sdf_values[(i - 1) % len(points)]) / (2 * eps)
+-        grads.append([grad_x, grad_x, grad_x])
+-    return grads
++def compute_gradient(sdf_fn, point, eps=1e-4):
++    """Central difference gradient approximation [G]."""
++    grad = [0.0, 0.0, 0.0]
++    for axis in range(3):
++        p_plus = [point[j] + (eps if j == axis else 0.0) for j in range(3)]
++        p_minus = [point[j] - (eps if j == axis else 0.0) for j in range(3)]
++        grad[axis] = (sdf_fn(p_plus) - sdf_fn(p_minus)) / (2 * eps)
++    return grad
+ 
+-def volume_render(phi_b, depths, colors):
+-    """Standard volume rendering integration [G]."""
++def instant_nsr_forward(ray_origins, ray_directions, hash_grid, b, num_samples, t_min, t_max):
++    """Forward pass for Instant-NSR [S1]."""
++    points = []
++    for o, d in zip(ray_origins, ray_directions):
++        for i in range(num_samples):
++            t = t_min + (t_max - t_min) * i / (num_samples - 1)
++            points.append([o[j] + d[j] * t for j in range(3)])
++            
++    sdf_raw, colors = [], []
++    for p in points:
++        features = hash_grid_lookup(p, hash_grid)
++        sdf_val, color = mlp_predict(features)
++        sdf_raw.append(sdf_val)
++        colors.append(color)
++        
++    # TSDF Truncation: pi(f) = (1 - exp(-b*f)) / (1 + exp(-b*f)) [S1]
++    sdf_truncated = []
++    for s in sdf_raw:
++        exp_term = math.exp(-b * s)
++        sdf_truncated.append((1.0 - exp_term) / (1.0 + exp_term))
++        
++    # PDF: phi_b = b * exp(-b*pi) / (1 + exp(-b*pi))^2 [S1]
++    pdfs = []
++    for s in sdf_truncated:
++        exp_phi = math.exp(-b * s)
++        pdfs.append((b * exp_phi) / ((1.0 + exp_phi) ** 2))
++        
++    # Volume Rendering
+     rendered = [0.0, 0.0, 0.0]
+     transmittance = 1.0
+-    for phi, color in zip(phi_b, colors):
+-        weight = phi * transmittance
++    for i in range(len(pdfs)):
++        weight = pdfs[i] * transmittance
+         for c in range(3):
+-            rendered[c] += weight * color[c]
+-        transmittance *= (1.0 - phi)
+-    return rendered
++            rendered[c] += weight * colors[i][c]
++        transmittance *= (1.0 - pdfs[i])
++        
++    return rendered, sdf_raw, points
+ 
+-def instant_nsr_forward(ray_origins, ray_directions, hash_grid, b):
+-    """Forward pass for Instant-NSR [S1]."""
+-    points = sample_points_along_rays(ray_origins, ray_directions, 64)
+-    features = hash_encode(points, hash_grid)
+-    sdf_raw, color = mlp_forward(features)
+-
+-    # TSDF Truncation: pi(f) = (1 - exp(-b*f)) / (1 + exp(-b*f)) [S1]
+-    exp_term = [math.exp(-b * s) for s in sdf_raw]
+-    sdf_truncated = [(1.0 - e) / (1.0 + e) for e in exp_term]
+-
+-    # Probability Distribution: phi_b = b * exp(-b*pi) / (1 + exp(-b*pi))^2 [S1]
+-    exp_phi = [math.exp(-b * s) for s in sdf_truncated]
+-    phi_b = [(b * e) / ((1.0 + e) ** 2) for e in exp_phi]
+-
+-    rendered_image = volume_render(phi_b, [0.0]*len(points), color)
+-    return rendered_image, sdf_raw
+-
+-def compute_loss(rendered_image, gt_image, sdf_raw, points):
++def compute_loss(rendered, gt, sdf_raw, points, b, alpha, beta):
+     """Compute total loss [S1]."""
+-    l_render = sum((r - g) ** 2 for r, g in zip(rendered_image, gt_image)) / len(rendered_image)
+-    grad_sdf = compute_gradient(sdf_raw, points)
+-    grad_norm_sq = [sum(g**2 for g in grad) for grad in grad_sdf]
+-    l_eik = sum((n - 1.0) ** 2 for n in grad_norm_sq) / len(grad_norm_sq)
+-    alpha, beta = 1.0, 1.0 # Chosen via cross-validation [S1]
++    l_render = sum((r - g) ** 2 for r, g in zip(rendered, gt)) / len(rendered)
++    
++    # Eikonal loss: L_eik = (1/M) * sum(||grad f||^2 - 1)^2 [S1]
++    grad_norms_sq = []
++    for p in points:
++        grad = compute_gradient(lambda pt: mlp_predict(hash_grid_lookup(pt, hash_grid))[0], p)
++        grad_norms_sq.append(sum(g**2 for g in grad))
++    l_eik = sum((n - 1.0) ** 2 for n in grad_norms_sq) / len(grad_norms_sq)
++    
+     return alpha * l_render + beta * l_eik
+ ```

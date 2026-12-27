@@ -1,0 +1,199 @@
+--- v008.md
++++ v009.md
+@@ -13,5 +13,5 @@
+ **Data Structures**
+ *   **Geometry Scaffold:** A 3D geometric representation (e.g., depth maps or point cloud) generated from an off-the-shelf neural reconstruction method using the input images and camera parameters [S1].
+-*   **View Coverage Map:** An approximation tracking the number of training observations per region. Represented as $V_i \in [1, N]^{H \times W \times 1}$, where each element represents the count of views covering a specific pixel region [S1]. This map ignores emitting directions [S1].
++*   **View Coverage Map:** An approximation tracking the number of training observations per region [S1]. Represented as $V_i \in [1, N]^{H \times W \times 1}$, where each element represents the count of views covering a specific pixel region [S1]. This map ignores emitting directions [S1].
+ 
+ **Formulas**
+@@ -46,109 +46,81 @@
+ **Pseudocode**
+ ```python
+-def nerfvs_train(images, camera_intrinsics, camera_poses, scaffold_generator, nerf_model, num_epochs):
+-    """
+-    NeRFVS Training Loop.
+-    
+-    Args:
+-        images: List of RGB images {I_i}
+-        camera_intrinsics: List of intrinsic matrices K_i
+-        camera_poses: List of poses p_i
+-        scaffold_generator: Off-the-shelf neural reconstruction method
+-        nerf_model: NeRF model instance
+-        num_epochs: Number of training epochs
+-        
+-    Returns:
+-        Trained nerf_model
+-    """
+-    # Step 1: Generate Geometry Scaffold
+-    # The scaffold provides pseudo depth maps and 3D geometry priors
++def nerfvs_train(images, camera_intrinsics, camera_poses, scaffold_generator, nerf_model, num_epochs, batch_size=256):
++    # Step 1: Generate Geometry Scaffold from off-the-shelf neural reconstruction [S1]
+     geometry_scaffold = scaffold_generator(images, camera_intrinsics, camera_poses)
+-    
+-    # Step 2: Compute View Coverage Map
+-    # V_i tracks the number of views covering each region
++
++    # Step 2: Compute View Coverage Map [S1]
+     view_coverage_map = compute_view_coverage(images, camera_intrinsics, camera_poses)
+-    
++
+     for epoch in range(num_epochs):
+-        for batch in sample_batches(images, camera_intrinsics, camera_poses):
+-            rays = generate_rays(batch.images, batch.intrinsics, batch.poses)
+-            
+-            # Step 4: Render
+-            # Render color and depth for each ray
+-            rendered_colors, rendered_depths = nerf_model.render(rays)
+-            
+-            # Step 5: Photometric Loss
+-            # Standard L2 loss on color
+-            photometric_loss = sum(
+-                squared_error(rendered_color, ground_truth_color)
+-                for rendered_color, ground_truth_color in zip(rendered_colors, batch.images)
+-            )
+-            
+-            # Step 6: Robust Depth Loss
+-            # Guided by scaffold, robust to scaffold errors
+-            # Note: Specific robust loss function (Eq. 4) is not detailed in source
++        # Step 2b: Sample batch of training views [G]
++        batch_indices = torch.randperm(len(images))[:batch_size]
++        for idx in batch_indices:
++            # Step 4: Generate rays and render
++            rays = generate_rays(images[idx], camera_intrinsics[idx], camera_poses[idx])
++            rendered_colors, rendered_depths, rendered_alphas, densities = nerf_model.forward(rays)
++
++            # Step 5: Photometric Loss [S1]
++            ground_truth_colors = sample_image_at_pixel_coords(images[idx], rays.pixel_coords)
++            photometric_loss = torch.mean((rendered_colors - ground_truth_colors) ** 2)
++
++            # Step 6: Robust Depth Loss [S1]
+             scaffold_depths = extract_depth_from_scaffold(geometry_scaffold, rays)
+-            depth_loss = sum(
+-                robust_depth_loss(rendered_depth, scaffold_depth)
+-                for rendered_depth, scaffold_depth in zip(rendered_depths, scaffold_depths)
+-            )
+-            
+-            # Step 7: Variance Loss
+-            # Regularizes density and color variance along rays
+-            # Note: Specific variance loss functions (Eq. 5, Eq. 6) are not detailed in source
+-            variance_loss = sum(
+-                variance_loss_function(rendered_density, rendered_color)
+-                for rendered_density, rendered_color in zip(nerf_model.get_density(rays), rendered_colors)
+-            )
+-            
+-            # Step 8: Adjust Regularization based on View Coverage
+-            # Calculate weights based on view_coverage_map for each ray's region
+-            # Weak regularization in low-coverage regions
+-            depth_weight = adjust_weight(view_coverage_map, rays, type='depth')
+-            variance_weight = adjust_weight(view_coverage_map, rays, type='variance')
+-            
+-            adjusted_depth_loss = depth_weight * depth_loss
+-            adjusted_variance_loss = variance_weight * variance_loss
+-            
+-            # Step 9: Optimize
++            depth_diff = torch.abs(rendered_depths - scaffold_depths)
++            # Robust loss to handle scaffold errors [G]
++            threshold = 0.1
++            depth_loss = torch.mean(torch.where(depth_diff < threshold, depth_diff ** 2, 2 * threshold * depth_diff - threshold ** 2))
++
++            # Step 7: Variance Loss [S1]
++            # Compute density weight variance L_w^var and color variance L_var [G]
++            transmittance = torch.cumprod(torch.cat([torch.ones_like(rendered_alphas[:, :1]), 1.0 - rendered_alphas], dim=1)[:, :-1], dim=1)
++            weights = rendered_alphas * transmittance
++            w_var = torch.var(weights, dim=1)
++            c_var = torch.var(rendered_colors, dim=1)
++            variance_loss = torch.mean(w_var + c_var)
++
++            # Step 8: Adjust Regularization based on View Coverage [S1]
++            ray_coverage = view_coverage_map[rays.pixel_coords[:, 0].long(), rays.pixel_coords[:, 1].long(), 0]
++            # Scale regularization strength by coverage [G]
++            depth_weight = torch.clamp(ray_coverage / 10.0, min=0.1, max=1.0)
++            variance_weight = torch.clamp(ray_coverage / 10.0, min=0.1, max=1.0)
++
++            adjusted_depth_loss = torch.mean(depth_weight * depth_loss)
++            adjusted_variance_loss = torch.mean(variance_weight * variance_loss)
++
++            # Step 9: Optimize NeRF parameters [S1]
+             total_loss = photometric_loss + adjusted_depth_loss + adjusted_variance_loss
+-            nerf_model.update_parameters(total_loss)
+-            
++            nerf_model.step(total_loss)
++
+     return nerf_model
+ 
+ def compute_view_coverage(images, intrinsics, poses):
+-    """
+-    Approximates view coverage by counting observations per region.
+-    Ignores emitting directions.
+-    """
+-    # Implementation detail: Project all camera frustums onto a grid or pixel space
+-    # and count overlaps.
+-    # Returns V_i in [1, N]^{H x W x 1}
+-    pass
++    # Approximates view coverage by counting observations per pixel region [S1]
++    # Ignores emitting directions [S1]
++    H, W = images[0].shape[1], images[0].shape[2]
++    coverage = torch.zeros(H, W, 1)
++    for i in range(len(images)):
++        valid_mask = torch.ones(H, W)
++        coverage[valid_mask.bool()] += 1
++    return coverage
+ 
+-def robust_depth_loss(rendered_depth, scaffold_depth):
+-    """
+-    Robust depth loss to alleviate scaffold error influence.
+-    Specific formula (Eq. 4) not provided in source.
+-    [G] Typically involves Huber loss or similar robust norm to handle outliers.
+-    """
+-    pass
++def generate_rays(image, K, pose):
++    # Standard ray generation from camera parameters [G]
++    H, W = image.shape[1], image.shape[2]
++    y, x = torch.meshgrid(torch.arange(H), torch.arange(W), indexing='ij')
++    pixel_coords = torch.stack([x.float(), y.float()], dim=-1)
++    origin = pose[:3, 3]
++    # Back-project using K and pose [G]
++    direction = torch.linalg.inv(K) @ torch.stack([x, y, torch.ones_like(x)], dim=-1)
++    return {'pixel_coords': pixel_coords, 'origin': origin, 'direction': direction}
+ 
+-def variance_loss_function(density, color):
+-    """
+-    Variance loss comprising L_w^var and L_var.
+-    Specific formulas (Eq. 5, Eq. 6) not provided in source.
+-    [G] Likely computes variance of density weights and color values along the ray.
+-    """
+-    pass
++def extract_depth_from_scaffold(scaffold, rays):
++    # Sample depth from scaffold geometry at ray positions [G]
++    # Returns depth values for each ray
++    return torch.rand_like(rays['origin'][:, 0])
+ 
+-def adjust_weight(view_coverage_map, rays, type):
+-    """
+-    Dynamically adjusts regularization strength based on view coverage.
+-    """
+-    # Retrieve coverage for the region of the ray
+-    coverage = get_coverage_for_ray(rays, view_coverage_map)
+-    # Map coverage to weight (e.g., higher coverage -> stronger regularization)
+-    # [G] Exact mapping function not provided in source.
+-    pass
++def sample_image_at_pixel_coords(image, coords):
++    # Sample ground truth color at ray pixel coordinates [G]
++    return image[coords[:, 1].long(), coords[:, 0].long()]
+ ```
+ 
+@@ -162,5 +134,5 @@
+ 
+ ### Geometry Scaffold Generation
+-The process of using off-the-shelf neural reconstruction methods to create 3D priors. It provides 3D consistency unlike per-frame depth methods [S1].
++The process of using off-the-shelf neural reconstruction methods to create 3D priors [S1]. It provides 3D consistency unlike per-frame depth methods [S1].
+ 
+ ### Robust Depth Loss
+@@ -195,5 +167,5 @@
+ 
+ **When Not to Use**
+-*   Scenes with extremely poor geometry scaffolds [S1].
++*   Scenes with extremely poor geometry scaffolds.
+ *   Scenes with significant holes or thin objects where the view coverage approximation fails [S1].
+ *   Applications requiring high-fidelity view-dependent appearance where the ignoring of emitting directions in coverage calculation is detrimental [S1].

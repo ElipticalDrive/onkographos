@@ -1,0 +1,163 @@
+--- v004.md
++++ v005.md
+@@ -11,5 +11,5 @@
+ Each Gaussian $G$ is defined by the standard 3D GS parameters plus a semantic attribute [S1]:
+ *   Center position: $\mathbf{x} \in \mathbb{R}^3$ [S1]
+-*   Covariance matrix: $\Sigma \in \mathbb{R}^{3 \times 3}$ (derived from rotation and scaling) [S1]
++*   Covariance matrix: $\Sigma$ (parameterized as a rotation matrix and a scaling matrix) [S1]
+ *   Density: $\sigma$ [S1]
+ *   Spherical Harmonics (SH) coefficients: $\mathbf{c}$ for RGB color [S1]
+@@ -51,83 +51,84 @@
+ 
+ ```python
+-def scgs_render(gaussians, camera, image_width, image_height):
++import math
++
++def scgs_render(gaussians, camera_W2C, image_width, image_height, num_classes):
+     """
+     Renders RGB and Semantic maps for a single view.
+-    
+     Args:
+-        gaussians: List of Gaussian dicts with keys: 'center', 'cov3d', 'opacity', 'sh_rgb', 'semantic_id'
+-        camera: Dict with key 'W2C' (4x4 world-to-camera matrix)
++        gaussians: List of dicts with keys: 'center' (3,), 'cov3d' (3,3), 'opacity' (float), 'sh_rgb' (3,), 'semantic_id' (int)
++        camera_W2C: 4x4 world-to-camera matrix
+         image_width, image_height: int
+-        
++        num_classes: int
+     Returns:
+         rgb_image: (H, W, 3)
+         semantic_image: (H, W, C) Probability map over classes
+     """
+-    # 1. Project Gaussians to 2D
++    # 1. Project Gaussians to 2D [G]
+     projected = []
+     for g in gaussians:
+         # Sigma' = J * W * Sigma * W^T * J^T [S1]
+-        cov2d = project_covariance(g['cov3d'], camera['W2C'])
++        # J is the top-left 2x3 submatrix of W [G]
++        J = [camera_W2C[0][:3], camera_W2C[1][:3]]
++        cov2d = mat_mul(J, mat_mul(g['cov3d'], mat_transpose(J)))
++        # Homogeneous transform and perspective division [G]
++        homo = [
++            camera_W2C[0][0]*g['center'][0] + camera_W2C[0][1]*g['center'][1] + camera_W2C[0][2]*g['center'][2] + camera_W2C[0][3],
++            camera_W2C[1][0]*g['center'][0] + camera_W2C[1][1]*g['center'][1] + camera_W2C[1][2]*g['center'][2] + camera_W2C[1][3],
++            camera_W2C[2][0]*g['center'][0] + camera_W2C[2][1]*g['center'][1] + camera_W2C[2][2]*g['center'][2] + camera_W2C[2][3]
++        ]
++        center_2d = [homo[0]/homo[2], homo[1]/homo[2]]
+         projected.append({
+-            'center': project_center(g['center'], camera['W2C']),
+-            'cov2d': cov2d,
+-            'opacity': g['opacity'],
+-            'sh_rgb': g['sh_rgb'],
+-            'semantic_id': g['semantic_id']
++            'center': center_2d, 'cov2d': cov2d, 'opacity': g['opacity'],
++            'sh_rgb': g['sh_rgb'], 'semantic_id': g['semantic_id']
+         })
+ 
+-    # 2. Rasterize RGB and Semantic in parallel [S1]
+-    rgb_image = alpha_blend_rasterize(projected, 'sh_rgb', 'opacity', image_width, image_height)
+-    semantic_image = alpha_blend_rasterize(projected, 'semantic_id', 'opacity', image_width, image_height)
++    # 2. Sort back-to-front by depth [G]
++    projected.sort(key=lambda g: g['center'][1], reverse=True)
++
++    # 3. Initialize buffers [G]
++    rgb_image = [[0.0, 0.0, 0.0] for _ in range(image_height)]
++    semantic_image = [[0.0] * num_classes for _ in range(image_height)]
++    transmittance = [[1.0] * image_width for _ in range(image_height)]
++
++    # 4. Rasterize RGB and Semantic in parallel [S1]
++    for g in projected:
++        cov2d = g['cov2d']
++        det = cov2d[0][0]*cov2d[1][1] - cov2d[0][1]*cov2d[1][0]
++        inv_det = 1.0 / det if det != 0 else 1e-6
++        inv_cov = [[cov2d[1][1]*inv_det, -cov2d[0][1]*inv_det], [-cov2d[1][0]*inv_det, cov2d[0][0]*inv_det]]
++        cx, cy = g['center']
++        spread = 2.0 * max(cov2d[0][0], cov2d[1][1])
++        x_min = max(0, int(cx - spread))
++        x_max = min(image_width, int(cx + spread))
++        y_min = max(0, int(cy - spread))
++        y_max = min(image_height, int(cy + spread))
++
++        for y in range(y_min, y_max):
++            for x in range(x_min, x_max):
++                dx, dy = x - cx, y - cy
++                quad = dx*inv_cov[0][0]*dx + 2.0*dx*inv_cov[0][1]*dy + dy*inv_cov[1][0]*dx + dy*inv_cov[1][1]*dy
++                pdf = 0.5 * math.exp(-0.5 * quad) / math.pi
++                alpha = g['opacity'] * pdf
++                alpha = min(alpha, 0.999) # Clamp to avoid numerical instability [G]
++                t = transmittance[y][x]
++                # Front-to-back blending: C = sum(T_i * alpha_i * c_i) [S1]
++                for k in range(3):
++                    rgb_image[y][x][k] += t * alpha * g['sh_rgb'][k]
++                # Semantic blending: SEGMENTATION = sum(T_i * alpha_i * s_ic) [S1]
++                sem_vec = [0.0] * num_classes
++                sem_vec[g['semantic_id']] = 1.0
++                for c in range(num_classes):
++                    semantic_image[y][x][c] += t * alpha * sem_vec[c]
++                transmittance[y][x] *= (1.0 - alpha)
+ 
+     return rgb_image, semantic_image
+ 
+-def project_covariance(cov3d, W):
+-    # Sigma' = J * W * Sigma * W^T * J^T [S1]
+-    # J is the top-left 2x3 submatrix of W [G]
+-    J = [W[0][:3], W[1][:3]]
+-    return mat_mul(J, mat_mul(cov3d, mat_transpose(J)))
+-
+-def project_center(center, W):
+-    # Homogeneous transformation and perspective division [G]
+-    homo = [
+-        W[0][0]*center[0] + W[0][1]*center[1] + W[0][2]*center[2] + W[0][3],
+-        W[1][0]*center[0] + W[1][1]*center[1] + W[1][2]*center[2] + W[1][3],
+-        W[2][0]*center[0] + W[2][1]*center[1] + W[2][2]*center[2] + W[2][3]
+-    ]
+-    return [homo[0]/homo[2], homo[1]/homo[2]]
+-
+-def alpha_blend_rasterize(projected_gaussians, attr_key, alpha_key, width, height):
+-    # Initialize output image and transmittance buffer [G]
+-    image = [[0.0] * 3 for _ in range(height)]
+-    transmittance = [[1.0] * width for _ in range(height)]
+-    # Sort Gaussians back-to-front by depth [G]
+-    sorted_gs = sorted(projected_gaussians, key=lambda g: g['center'][1], reverse=True)
+-    for g in sorted_gs:
+-        pixels = get_pixel_coverage(g['center'], g['cov2d'], width, height)
+-        pdf = evaluate_gaussian(g['center'], g['cov2d'], pixels)
+-        alpha = g[alpha_key] * pdf
+-        alpha = min(alpha, 0.999) # Clamp to avoid numerical instability [G]
+-        attr = g[attr_key]
+-        for y, x in pixels:
+-            t = transmittance[y][x]
+-            a = alpha
+-            attr_val = attr
+-            # Front-to-back blending: C = sum(T_i * alpha_i * c_i) [S1]
+-            image[y][x] = [
+-                image[y][x][k] * (1.0 - a * t) + attr_val[k] * a * t
+-                for k in range(3)
+-            ]
+-            transmittance[y][x] *= (1.0 - a)
+-    return image
+-
+-def get_pixel_coverage(center, cov2d, width, height):
+-    # Compute bounding box from 2D covariance eigenvalues [G]
+-    # Returns list of (y, x) tuples within the bounding box
+-    pass # Standard bounding box computation [G]
+-
+-def evaluate_gaussian(center, cov2d, pixels):
+-    # Standard multivariate Gaussian PDF evaluation [G]
+-    return 1.0 # Placeholder for standard PDF math [G]
++def scgs_remove_class(gaussians, class_id_to_remove):
++    """
++    Filters Gaussians by class ID using the indicator function [S1].
++    G_new(x; Σ) = G(x; Σ) * I(s_i != c_r)
++    """
++    return [g for g in gaussians if g['semantic_id'] != class_id_to_remove]
+ 
+ def mat_mul(A, B):
+@@ -145,5 +146,5 @@
+ *   **Limitations:** Requires ground-truth semantic segmentation maps for training (continuous labels from SAM DEVA) [S1].
+ *   **When to use:** When accurate large-scale object removal or scene editing is required in non-circular capturing setups, especially for outdoor scenes with reflections [S1].
+-*   **When not:** When ground-truth semantic labels are unavailable, as the method relies on cross-entropy loss supervision [S1].
++*   **When not:** When ground-truth semantic labels are unavailable, as the method requires them for cross-entropy loss supervision [S1].
+ 
+ ## Background

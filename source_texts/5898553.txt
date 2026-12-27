@@ -1,0 +1,81 @@
+## 目的
+
+把 gsplat fork 重构成分层、便于自学的结构，并附一本中文教程 `docs/tutorial/gsplat_tutorial_cn.pdf`（46 页，LaTeX 源码在 `docs/tutorial/`）。公开接口不变，计算结果不变（前向逐位相同，梯度只差浮点舍入）。
+
+## 分层
+
+每个渲染阶段（投影、tile 列表、光栅化前向、反向）都按同样的五层组织，目录按图元分：`common`（共用）、`gaussian3d`（3DGS）、`surfel2d`（2DGS）。
+
+| 层 | 位置 | 内容 |
+|---|---|---|
+| 参考实现 | `gsplat/reference/` | 纯 PyTorch，可 autograd，float64 可跑，函数名和 CUDA 对应 |
+| 公式头文件 | `gsplat/cuda/include/<图元>/` | 每个公式一个 `__device__` 函数，旁边是它的 VJP |
+| kernel | `gsplat/cuda/csrc/<图元>/` | 只负责并行和读写，公式调用头文件 |
+| autograd 层 | `gsplat/cuda/autograd/<图元>/` | 每个阶段的 `torch.autograd.Function` |
+| 函数层 | `gsplat/cuda/functions/<图元>/` | 公开函数；`gsplat/cuda/_wrapper.py` 只做重新导出 |
+
+autograd 层和函数层分开是按 review 的建议做的。
+
+几个关键的共用函数：
+- `surfel_project`、`gaussian_project`：完整的投影，packed 和非 packed 的前向 kernel 调用同一个函数；
+- `gaussian_project_vjp`、`surfel_ray_transform_vjp`：投影反向，两种模式共用；
+- `surfel_alpha_vjp`、`gaussian_alpha_vjp`：像素 alpha 的反向，放在前向函数旁边；
+- `compact_box_tiles`：tile 列表两遍 kernel 共用的 Compact Box 判断；
+- `packed_output_row`：两种图元的 packed 两遍压缩，原来各有一份。
+
+优化都放在单独的变体里，并有测试保证和基线一致：subtile 前向、warp 私有反向、Compact Box。
+
+## Python 代码风格
+
+新建和重构的 Python 接口遵循 dc_reality 的约定：`import typing as t`，Tensor 形状用 jaxtyping 注明，Black 格式。原有公开函数的参数调用方式保持不变。
+
+## 提交（每个都能单独编译，全部测试和 30 个等价用例都通过）
+
+| # | 提交 | 教程 |
+|---|---|---|
+| 0 | `test(equivalence)`：#54 的等价检查，基准改为分支所在的 `dev/dc` 提交 | |
+| 1 | `refactor(reference)`：新参考实现；删除旧的私有参考实现；**修好 `dev/dc` 上 19 个失败的测试** | |
+| 2 | `refactor(cuda)`：共用头文件和 kernel 移到 `common/` | 第 1 章 约定 |
+| 3 | `refactor(2dgs)`：2DGS 投影 | 第 2 章 |
+| 4 | `refactor(python)`：autograd 层和函数层分开 | 第 1、2 章 |
+| 5 | `refactor(tiles)`：tile 列表、Compact Box | 第 3 章 |
+| 6 | `refactor(2dgs)`：2DGS 光栅化前向 | 第 4 章 |
+| 7 | `refactor(2dgs)`：2DGS 光栅化反向 | 第 5 章 |
+| 8 | `refactor(3dgs)`：3DGS 投影 | 第 6 章 |
+| 9 | `refactor(3dgs)`：3DGS 光栅化 | 第 7 章 |
+| 10 | `refactor(packed)`：共用的 packed 压缩 | 第 8 章 |
+| 11 | `refactor(python)`：其余 op；`_wrapper` 只做重新导出 | |
+| 12 | `docs(tutorial)`：总览、性能变体与已知限制、附录；`rendering.py` 标出各阶段；删除旧的 `docs/2DGS_TUTORIAL_CN.*` | 第 0、9 章，附录 |
+| 13 | `style(python)`：按 dc_reality 风格补上 `typing as t` 和 jaxtyping 形状标注 | |
+| 14 | `chore(skill)`：项目 skill `.opencode/skill/gsplat-tutorial-branch/`：跟随默认分支、按 reduce-cognitive-load 组织教程、默认分支更新后 rebase；`scripts/verify_stack.sh` 逐个提交编译并测试 | |
+
+19 个失败测试的原因：
+- `test_projection`（12 个）、`test_proj[fisheye]`：逐元素 rtol 被 garden 场景少数巨大梯度上的 float32 抵消误差触发。改为 float64 参考，误差按整个张量的相对误差计算。
+- `test_rasterization` 的逐视角 SH 用例（4 个）：旧参考 `_rasterization` 本身和 CUDA 不一致；新参考和 CUDA 的差在 1e-6 量级。
+- `test_projected_surfel_radii`：期望半径正好落在整数 12.000 上，`ceil` 的结果取决于舍入；把输入改成半径 12.3。
+- `test_png_compression`：没装可选依赖 PLAS 时跳过。
+
+## 验证（以 `dev/dc` `3359548`（含 #57）为基准，RTX 4090，venv torch 2.10+cu128）
+
+| 检查 | 结果 |
+|---|---|
+| 全部测试 | 315 通过，1 跳过（PLAS），连续 10 次相同；`dev/dc` 上是 19 个失败 |
+| 30 个等价用例（黄金输出由 `3359548` 生成） | 30/30；每个提交单独编译后都通过 |
+| 2DGS 投影（packed、非 packed） | 前向逐位相同；梯度相对差 ≤ 7e-6 |
+| tile 列表（3DGS、2DGS × packed、非 packed × 不裁剪、rect_min、sweep、全局 tau2，16 种） | 逐位相同 |
+| `rasterization_2dgs`（pixel/subtile × RGB+ED/D × packed/非 packed） | 全部输出逐位相同；梯度在基准自身重复运行的噪声内 |
+| 3DGS 投影（3 种相机 × packed/非 packed × quats/covars） | 前向逐位相同；pinhole、ortho 梯度逐位相同（viewmats 只差原子加顺序）；fisheye 的 quats、scales 梯度相对差 ≤ 2e-5（编译器对内联后的 fisheye 雅可比反向做了不同的 FMA 收缩） |
+| `rasterization`（pixel/subtile × block/warp_private × RGB+ED/D × packed × classic/antialiased，32 种） | 输出逐位相同；梯度在基准自身的噪声内 |
+| 公开接口 | `gsplat` 的公开名字、`gsplat.cuda._wrapper` 原有的所有 op 名字（包括 `_quat_scale_to_matrix`）都还能导入 |
+
+## 已知、有意保留的行为
+
+重构保留了上游的这些行为，教程第 9 章逐条列出：
+- 3DGS 投影半径的特征值差下限：非 packed 是 0.01，packed 是 0.1；
+- 2DGS packed 模式下 `viewmats` 的梯度缺法向项；
+- 3DGS 的 `Ks` 梯度只包含中心位置那一项；
+- 2DGS 的 Compact Box 是近似裁剪。
+
+## 与 `dev/dc` 的关系
+
+`dev/dc_tutorial` 始终 rebase 在 `dev/dc` 之上。`dev/dc` 有新提交时，本分支 rebase 上去，重新生成黄金输出并重跑全部检查，移植的改动会在 PR 里留言说明。

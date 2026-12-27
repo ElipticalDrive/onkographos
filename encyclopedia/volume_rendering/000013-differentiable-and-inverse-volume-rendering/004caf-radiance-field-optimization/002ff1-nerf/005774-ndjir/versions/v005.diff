@@ -1,0 +1,228 @@
+--- v004.md
++++ v005.md
+@@ -13,7 +13,7 @@
+ *   **Voxel Grid:** Dense voxel grid with linear interpolation, grid size $512 \times 512 \times 512$, feature size 4, coordinates min $(-1, -1, -1)$ and max $(1, 1, 1)$, implemented in CUDA supporting double-backward [S1, unofficial].
+ *   **MLP Architectures:**
+-    *   Geometric Network $f_G$: 8 layers, skip connection at middle, output dimension $D_G = 256$.
+-    *   Base Color $c_b$ and Photogrammetric Light $L_P$: 4 layers, 256 feature size.
+-    *   Other Networks ($\alpha_r, f_0, L_E, L_V, L_I$): 4 layers, 128 feature size.
++    *   Geometric Network $f_G$: 8 layers, skip connection at middle, output dimension $D_G = 256$ [S1, unofficial].
++    *   Base Color $c_b$ and Photogrammetric Light $L_P$: 4 layers, 256 feature size [S1, unofficial].
++    *   Other Networks ($\alpha_r, f_0, L_E, L_V, L_I$): 4 layers, 128 feature size [S1, unofficial].
+     *   Activation: `softplus(β=100)` for hidden layers, `sigmoid` for outputs (except $L_E, \sigma_{\alpha_r}, \sigma_{f_0}$ which use `softplus(β=1)`) [S1, unofficial].
+ *   **Positional Encoding Frequencies:**
+@@ -75,7 +75,10 @@
+ import torch.nn.functional as F
+ 
++def logistic_cdf(s, sigma):
++    return 1.0 / (1.0 + torch.exp(-s / sigma))
++
+ def compute_opacity(s_j, s_j1, sigma):
+-    phi_j = 1.0 / (1.0 + torch.exp(-s_j / sigma))
+-    phi_j1 = 1.0 / (1.0 + torch.exp(-s_j1 / sigma))
++    phi_j = logistic_cdf(s_j, sigma)
++    phi_j1 = logistic_cdf(s_j1, sigma)
+     alpha = (phi_j - phi_j1) / phi_j
+     return torch.clamp(alpha, min=0.0)
+@@ -96,16 +99,8 @@
+     
+     cam_locs = camera_positions[:batch_size]
+-    all_diffuse_colors = []
+-    all_specular_colors = []
+-    all_normals = []
+-    all_sdfs = []
+-    all_masks = []
++    all_colors = []
+     
+     for cam_loc in cam_locs:
+-        diffuse_sum = 0.0
+-        specular_sum = 0.0
+-        normal_sum = 0.0
+-        sdf_sum = 0.0
+-        mask_sum = 0.0
++        ray_colors = torch.zeros(rays_per_cam, 3)
+         
+         for i in range(rays_per_cam):
+@@ -113,5 +108,6 @@
+             direction = ray_directions[i]
+             
+-            hit_aabb = True # Simplified AABB check
++            # Simplified AABB intersection for pseudocode [G]
++            hit_aabb = True
+             near, far = 0.1, 10.0
+             
+@@ -121,12 +117,15 @@
+                 
+                 # Trilinear interpolation lookup on voxel grid [G]
+-                F_G = F.grid_sample(voxel_grid, points.unsqueeze(0).unsqueeze(0), mode='bilinear', align_corners=True).squeeze()
++                F_G = F.grid_sample(voxel_grid, points.unsqueeze(0).unsqueeze(0), mode='trilinear', align_corners=True).squeeze()
+                 s, F_G_out = f_G(points, F_G)
+-                n_hat = -torch.nn.functional.normalize(torch.autograd.grad(s.sum(), points, create_graph=True)[0], dim=-1)
+-                
++                
++                # Compute normals from SDF [G]
++                grad_s = torch.autograd.grad(s.sum(), points, create_graph=True)[0]
++                n_hat = -torch.nn.functional.normalize(grad_s, dim=-1)
++                
++                # Compute opacity and transmittance
+                 alphas = []
+                 for j in range(len(points) - 1):
+-                    alpha = compute_opacity(s[j], s[j+1], sigma)
+-                    alphas.append(alpha)
++                    alphas.append(compute_opacity(s[j], s[j+1], sigma))
+                 alphas.append(torch.zeros_like(alphas[0]))
+                 
+@@ -135,5 +134,5 @@
+                     T[j] = T[j-1] * (1.0 - alphas[j-1])
+                 
+-                # Remap and clip networks
++                # Query material and light networks
+                 alpha_r_val = alpha_r_net(points, F_G_out, n_hat)
+                 alpha_r_val = alpha_r_val ** 2
+@@ -143,33 +142,31 @@
+                 f_0_val = 0.16 * (f_0_val ** 2)
+                 
++                d_inv = 1.0 / (torch.norm(points - cam_loc, dim=-1) + 1e-8)
++                L_P_val = L_P_net(points, direction, F_G_out, n_hat, d_inv)
++                L_I_val = L_I_net(points, F_G_out, n_hat)
++                L_V_val = L_V_net(points, direction, F_G_out, n_hat)
++                c_b_val = c_b(points, F_G_out)
++                
+                 # Volume render quantities
+                 alpha_r_hat = torch.sum(T * torch.stack(alphas) * alpha_r_val, dim=0)
+                 f_0_hat = torch.sum(T * torch.stack(alphas) * f_0_val, dim=0)
+-                
++                L_P_hat = torch.sum(T * torch.stack(alphas) * L_P_val, dim=0)
++                L_I_hat = torch.sum(T * torch.stack(alphas) * L_I_val, dim=0)
++                L_V_hat = torch.sum(T * torch.stack(alphas) * L_V_val, dim=0)
++                c_b_hat = torch.sum(T * torch.stack(alphas) * c_b_val, dim=0)
++                
++                # Volume render normals
+                 n_hat_rendered = torch.sum(T * torch.stack(alphas) * n_hat, dim=0)
+                 n_hat_rendered = n_hat_rendered + 1e-16
+                 n_hat_rendered = torch.nn.functional.normalize(n_hat_rendered, dim=-1)
+                 
+-                d_inv = 1.0 / (torch.norm(points - cam_loc, dim=-1) + 1e-8)
+-                L_P_val = L_P_net(points, direction, F_G_out, n_hat, d_inv)
+-                L_P_hat = torch.sum(T * torch.stack(alphas) * L_P_val, dim=0)
+-                
+-                L_I_val = L_I_net(points, F_G_out, n_hat)
+-                L_I_hat = torch.sum(T * torch.stack(alphas) * L_I_val, dim=0)
+-                
+-                L_V_val = L_V_net(points, direction, F_G_out, n_hat)
+-                L_V_hat = torch.sum(T * torch.stack(alphas) * L_V_val, dim=0)
+-                
+-                c_b_val = c_b(points, F_G_out)
+-                c_b_hat = torch.sum(T * torch.stack(alphas) * c_b_val, dim=0)
+-                
+-                # Monte Carlo integration
+-                light_directions = torch.randn(incident_lights, 3)
+-                light_directions = light_directions / torch.norm(light_directions, dim=-1, keepdim=True)
+-                
+-                diffuse_color = 0.0
+-                specular_color = 0.0
+-                
+-                for l in light_directions:
++                # Monte Carlo integration over hemisphere
++                light_dirs = torch.randn(incident_lights, 3)
++                light_dirs = light_dirs / torch.norm(light_dirs, dim=-1, keepdim=True)
++                
++                diffuse_sum = 0.0
++                specular_sum = 0.0
++                
++                for l in light_dirs:
+                     L_E_val = L_E_net(l)
+                     dot_nl = torch.sum(n_hat_rendered * l, dim=-1)
+@@ -178,25 +175,26 @@
+                     I_val = indicator_function(n_hat_rendered, l, direction)
+                     
++                    # Diffuse integrand
+                     diffuse_integrand = (L_V_hat * L_E_val * dot_nl + L_I_hat)
+-                    diffuse_color += diffuse_integrand
+-                    
+-                    D = 1.0 # Filament BRDF D function [G]
+-                    G = 1.0 # Filament BRDF G function [G]
+-                    F_brdf = 1.0 # Filament BRDF F function [G]
+-                    
++                    diffuse_sum += diffuse_integrand
++                    
++                    # Specular integrand (Filament BRDF functions D, G, F [G])
++                    D = 1.0
++                    G = 1.0
++                    F_brdf = 1.0
+                     denominator = 4.0 * dot_nv * dot_nl
+                     denominator = torch.clamp(denominator, min=1e-8)
+                     
+                     specular_integrand = (D * G * F_brdf / denominator) * L_V_hat * L_E_val * dot_nl * I_val
+-                    specular_color += specular_integrand
+-                
+-                diffuse_color = (L_P_hat * c_b_hat / torch.pi) * diffuse_color
+-                specular_color = L_P_hat * specular_color
+-                
+-                diffuse_sum += diffuse_color
+-                specular_sum += specular_color
+-                normal_sum += n_hat_rendered
+-                sdf_sum += s
+-                mask_sum += 1.0
++                    specular_sum += specular_integrand
++                
++                # Average over samples
++                diffuse_sum /= incident_lights
++                specular_sum /= incident_lights
++                
++                # Final color
++                diffuse_color = (L_P_hat * c_b_hat / torch.pi) * diffuse_sum
++                specular_color = L_P_hat * specular_sum
++                ray_colors[i] = diffuse_color + specular_color
+             else:
+                 dist = torch.norm(cam_loc) ** 2 - 1
+@@ -206,23 +204,32 @@
+                 pass
+                 
+-        all_diffuse_colors.append(diffuse_sum)
+-        all_specular_colors.append(specular_sum)
+-        all_normals.append(normal_sum)
+-        all_sdfs.append(sdf_sum)
+-        all_masks.append(mask_sum)
++        all_colors.append(ray_colors)
+         
+-    return all_diffuse_colors, all_specular_colors, all_normals, all_sdfs, all_masks
+-
+-def compute_losses(diffuse_colors, specular_colors, normals, sdfs, masks, gt_colors, voxel_grid, c_b_net, alpha_r_net, f_0_net):
+-    render_colors = diffuse_colors + specular_colors
++    return torch.stack(all_colors)
++
++def compute_losses(render_colors, gt_colors, s, voxel_grid, c_b_net, alpha_r_net, f_0_net, masks):
+     L_RGB = torch.mean(torch.abs(render_colors - gt_colors))
+-    L_E = torch.mean((torch.norm(sdfs, dim=-1) - 1.0) ** 2)
+-    # Total variation loss on voxel grid features [S1, unofficial]
+-    L_TV = torch.mean(torch.sqrt(torch.sum(torch.diff(voxel_grid, dim=1)**2 + torch.diff(voxel_grid, dim=2)**2 + torch.diff(voxel_grid, dim=3)**2, dim=1)))
+-    # Base color prior: spatial smoothness [S1, unofficial]
+-    L_cb = torch.mean(torch.abs(c_b_net(torch.rand_like(normals), torch.rand_like(normals)) - c_b_net(torch.rand_like(normals), torch.rand_like(normals))))
+-    # Roughness and specular reflectance priors [S1, unofficial]
+-    L_alpha_r = torch.mean(torch.abs(alpha_r_net(torch.rand_like(normals), torch.rand_like(normals), torch.rand_like(normals)) - 0.5) / 0.1 + torch.log(torch.tensor(0.1)))
+-    L_f0 = torch.mean(torch.abs(f_0_net(torch.rand_like(normals), torch.rand_like(normals), torch.rand_like(normals)) - 0.04) / 0.1 + torch.log(torch.tensor(0.1)))
++    
++    # Eikonal loss
++    L_E = torch.mean((torch.norm(s, dim=-1) - 1.0) ** 2)
++    
++    # Total variation loss on voxel grid features
++    diff_x = torch.diff(voxel_grid, dim=1)
++    diff_y = torch.diff(voxel_grid, dim=2)
++    diff_z = torch.diff(voxel_grid, dim=3)
++    L_TV = torch.mean(torch.sqrt(diff_x**2 + diff_y**2 + diff_z**2))
++    
++    # Base color prior (spatial smoothness) [G]
++    eps = torch.randn_like(s) * 1e-3
++    L_cb = torch.mean(torch.abs(c_b_net(s, torch.zeros_like(s)) - c_b_net(s + eps, torch.zeros_like(s))))
++    
++    # Roughness and specular reflectance priors
++    alpha_r_val = alpha_r_net(s, torch.zeros_like(s), torch.zeros_like(s))
++    sigma_alpha_r = 0.1 # Learned scale parameter [G]
++    L_alpha_r = torch.mean(torch.abs(alpha_r_val - 0.5) / sigma_alpha_r + torch.log(sigma_alpha_r))
++    
++    f_0_val = f_0_net(s, torch.zeros_like(s), torch.zeros_like(s))
++    sigma_f0 = 0.1 # Learned scale parameter [G]
++    L_f0 = torch.mean(torch.abs(f_0_val - 0.04) / sigma_f0 + torch.log(sigma_f0))
+     
+     N = 4 * 512

@@ -1,0 +1,115 @@
+--- v008.md
++++ v009.md
+@@ -13,7 +13,8 @@
+ **Data Structures:**
+ *   **Residency Octree Node:**
+-    *   `bitmask`: A bitmask representing partially mapped resolution levels and channels. If any brick of a specific resolution/channel is resident, the corresponding bit is set [S2].
++    *   `bitmask`: A bitmask representing partially mapped resolution levels and channels for non-leaf nodes [S2]. If any brick of a specific resolution/channel is resident, the corresponding bit is set [S2].
+     *   `min_value`, `max_value`: Culling metadata (scalar value bounds) for the node's spatial extent [S1, unofficial].
+     *   `parent_ptr`: Pointer to the parent node.
++    *   `is_partially_mapped`: Boolean flag for leaf nodes indicating partial residency in a resolution/channel [S2].
+ *   **Update-Candidate Buffer:** A dynamic buffer storing indices of nodes that require recomputation in the next tree level [S1, unofficial].
+ 
+@@ -24,7 +25,7 @@
+ **Steps:**
+ 1.  **Initialization:** The application starts residency-octree updates directly after the frame's brick-cache update is completed [S1, unofficial].
+-2.  **Process Removed Bricks:** For each brick in the removal list, determine the corresponding leaf nodes in the residency octree [S1, unofficial]. For each leaf node, check if it is still partially resident in the removed brick's resolution level by verifying if any other brick in that resolution level remains resident in the cache [S2]. If the node is no longer partially resident, update its `bitmask` (clear the corresponding bit) and mark its parent node as an update candidate in the `update-candidate buffer` [S1, unofficial].
++2.  **Process Removed Bricks:** For each brick in the removal list, determine the corresponding leaf nodes in the residency octree [S1, unofficial]. For each leaf node, check if any other brick in the same resolution level remains resident in the cache [S2]. If the node is no longer partially resident, update its partial mapping state and mark its parent node as an update candidate in the `update-candidate buffer` [S1, unofficial].
+ 3.  **Compute Culling Metadata for New Bricks:** For each scalar value in each newly added brick, determine the corresponding leaf node [S1, unofficial]. If the value is lower than the node's current `min_value` or greater than `max_value`, update the node's culling metadata using `atomicMin` and `atomicMax` respectively, because multiple threads may update the same node concurrently [S1, unofficial]. Mark the parent node as an update candidate in the `update-candidate buffer` [S1, unofficial].
+-4.  **Process Added Bricks:** For each brick in the addition list, determine all corresponding leaf nodes whose spatial extent overlaps the brick's spatial extent [S2]. Mark these leaf nodes as partially mapped in the brick's resolution level and channel by setting the corresponding bits in their `bitmask` [S2]. If a node's `bitmask` changes due to this operation, mark its parent node as an update candidate in the `update-candidate buffer` [S1, unofficial].
++4.  **Process Added Bricks:** For each brick in the addition list, determine all corresponding leaf nodes whose spatial extent overlaps the brick's spatial extent [S2]. Mark these leaf nodes as partially mapped in the brick's resolution level and channel [S2]. If a node's partial mapping state changes due to this operation, mark its parent node as an update candidate in the `update-candidate buffer` [S1, unofficial].
+ 5.  **Compile Candidates:** Process the `update-candidate buffer` to compile a list of all nodes marked as candidates for the next step [S1, unofficial]. Clear the `update-candidate buffer` for subsequent iterations [S1, unofficial]. Use the number of update candidates to control the number of workgroups dispatched for the next indirect compute pass [S1, unofficial]. If no candidates remain, terminate the update process [S1, unofficial].
+ 6.  **Process Update Candidates:** For each candidate node, recompute its `bitmask` and culling metadata from its child nodes [S1, unofficial]. The `bitmask` is updated via bitwise OR of child node bitmasks: $B_{parent} = B_{child1} \lor B_{child2} \lor ... \lor B_{child8}$, where $B$ is the bitmask [S2]. Culling metadata (`min_value`, `max_value`) is recomputed as the min/max of children's values [S1, unofficial]. If at least one of the node's values (bitmask or culling metadata) changes, mark the node's parent as an update candidate in the `update-candidate buffer` [S1, unofficial].
+@@ -35,43 +36,43 @@
+ def residency_octree_update(added_bricks, removed_bricks, octree_root, candidate_buffer):
+     # Helper: traverse from root to find leaf nodes overlapping a brick's spatial extent
+-    def find_leaf_nodes_for_brick(brick_id, node):
++    def find_leaf_nodes_for_brick(brick, node):
+         if node.is_leaf:
+             return [node]
+         leaves = []
+         for child in node.children:
+-            if child.spatial_extent_overlaps(brick_id):
+-                leaves.extend(find_leaf_nodes_for_brick(brick_id, child))
++            if child.spatial_extent_overlaps(brick):
++                leaves.extend(find_leaf_nodes_for_brick(brick, child))
+         return leaves
+ 
++    # Helper: check cache for other resident bricks in the same resolution/channel
++    def has_other_resident_brick_in_cache(leaf, resolution, channel):
++        # Standard cache lookup; returns True if another brick exists
++        return cache_query(leaf, resolution, channel)
++
+     # Step 2: Process Removed Bricks
+-    for brick_id in removed_bricks:
+-        leaf_nodes = find_leaf_nodes_for_brick(brick_id, octree_root)
++    for brick in removed_bricks:
++        leaf_nodes = find_leaf_nodes_for_brick(brick, octree_root)
+         for leaf in leaf_nodes:
+-            # Check if any other brick in the same resolution/channel is resident
+-            bit_mask = 1 << (brick_id.resolution * 8 + brick_id.channel)
+-            if not (leaf.bitmask & bit_mask):
+-                # Clear the bit and mark parent as candidate
+-                leaf.bitmask &= ~bit_mask
++            if not has_other_resident_brick_in_cache(leaf, brick.resolution, brick.channel):
++                leaf.is_partially_mapped = False
+                 if leaf.parent is not None:
+                     candidate_buffer.add(leaf.parent)
+ 
+     # Step 3: Compute Culling Metadata for New Bricks
+-    for brick_id in added_bricks:
+-        leaf_nodes = find_leaf_nodes_for_brick(brick_id, octree_root)
++    for brick in added_bricks:
++        leaf_nodes = find_leaf_nodes_for_brick(brick, octree_root)
+         for leaf in leaf_nodes:
+-            # Update min/max using atomic operations (mapped to min/max in pseudocode)
+-            leaf.min_value = min(leaf.min_value, brick_id.min_scalar_value)
+-            leaf.max_value = max(leaf.max_value, brick_id.max_scalar_value)
++            leaf.min_value = min(leaf.min_value, brick.min_scalar_value)
++            leaf.max_value = max(leaf.max_value, brick.max_scalar_value)
+             if leaf.parent is not None:
+                 candidate_buffer.add(leaf.parent)
+ 
+     # Step 4: Process Added Bricks
+-    for brick_id in added_bricks:
+-        leaf_nodes = find_leaf_nodes_for_brick(brick_id, octree_root)
++    for brick in added_bricks:
++        leaf_nodes = find_leaf_nodes_for_brick(brick, octree_root)
+         for leaf in leaf_nodes:
+-            old_bitmask = leaf.bitmask
+-            # Set the bit for the brick's resolution/channel
+-            leaf.bitmask |= (1 << (brick_id.resolution * 8 + brick_id.channel))
+-            if leaf.bitmask != old_bitmask:
++            old_mapped = leaf.is_partially_mapped
++            leaf.is_partially_mapped = True
++            if leaf.is_partially_mapped != old_mapped:
+                 if leaf.parent is not None:
+                     candidate_buffer.add(leaf.parent)
+@@ -82,12 +83,12 @@
+         return
+ 
+-    # Step 6: Process Update Candidates (Iterative until root or no candidates)
++    # Step 6 & 7: Process Update Candidates and Repeat
+     while candidates:
+         next_candidates = []
+         for node in candidates:
+-            if node is None:
++            if node is None or node.is_leaf:
+                 continue
+ 
+-            # Recompute bitmask from children
++            # Recompute bitmask from children (non-leaf nodes only)
+             old_bitmask = node.bitmask
+             new_bitmask = 0
+@@ -108,10 +109,9 @@
+                 if node.parent is not None:
+                     next_candidates.append(node.parent)
+-
+         candidates = next_candidates
+ ```
+ 
+ **Edge Cases and Pitfalls:**
+-*   **Early Termination:** Upwards propagation terminates early if a node's bitmask remains unchanged by the OR operation [S2]. This is a critical optimization to avoid unnecessary work [S2].
++*   **Early Termination:** Upwards propagation terminates early if a node's bitmask remains unchanged by the OR operation [S2].
+ *   **Concurrent Updates:** Culling metadata updates must use atomic operations (`atomicMin`, `atomicMax`) because multiple threads may update the same node concurrently [S1, unofficial].
+ *   **Boundary Conditions:** The traversal order is from leaf-node level up to root in a breadth-first manner [S1, unofficial]. Indirect compute passes are used to determine early termination [S1, unofficial].

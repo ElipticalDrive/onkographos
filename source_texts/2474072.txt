@@ -1,0 +1,123 @@
+# VGGT-Ω + ReSplat + SAD-GS 场景重建
+
+从多视角图片生成标准 3D Gaussian Splatting PLY，输出测试视角渲染、PSNR / SSIM / LPIPS 和完整分阶段用时。唯一运行入口是 [`run_pipeline.py`](run_pipeline.py)，共享参数由 [`baseline/pipeline.json`](baseline/pipeline.json) 管理。
+
+**提交配方：一次 VGGT-Ω → A 相机与 16 帧上下文 → 原生 ReSplat 4 轮 → Ω 可信补面 → SAD-GS 完整 5000 步 → 渲染评测。** 不设置训练秒数截止。已有可靠相机的场景沿用数据集相机；缺失相机的 billboard 使用下述已验证的缓存相机／镜头修正。
+
+## 安装
+
+运行需要 Linux、NVIDIA CUDA GPU、Conda、Git 和 CUDA 编译工具链；已验证硬件为 RTX 4090 24 GB。macOS 仅用于阅读源码和 `--dry-run`。
+
+```bash
+cp baseline/runtime.env.example baseline/runtime.env
+# 编辑 CONDA_SH、CUDA_HOME、TORCH_CUDA_ARCH_LIST
+bash baseline/bootstrap_si.sh resplat
+bash baseline/bootstrap_si.sh sadgs
+bash baseline/bootstrap_si.sh colmap  # billboard 单轮相机修正使用其工具
+
+source baseline/env.sh
+python3 baseline/prepare_weights.py --download
+conda activate "$RESPLAT_ENV"
+hf auth login                       # 先取得 VGGT-Ω 模型访问权限
+python baseline/omega.py --prepare
+conda deactivate
+```
+
+按[部署指南](docs/DELIVERY.md)准备 ReSplat、Ω、VGG16 权重和主办方数据。权重、数据及环境不入 Git。预检：
+
+```bash
+bash baseline/check_ready.sh --scene datasets/examples/hw/billboard --require-colmap --check-hashes
+```
+
+## 运行 billboard（推荐提交路径）
+
+两个命令共用同一个入口，**Ω 只推理一次**。第一步只生成前端缓存，不运行 ReSplat 或 B；第二步固定这次选定的 16 帧，修正相机与镜头后完成重建和评测。两个输出目录均须为新目录。
+
+```bash
+# 1. 一次 Ω，导出相机、训练几何缓存和 16 帧上下文
+python3 run_pipeline.py --scene datasets/examples/hw/billboard \
+  --output baseline/results/billboard_omega --group hw \
+  --method omega-sadgs --frontend-only --gpu 0
+
+# 2. 复用缓存，单轮相机／镜头修正，然后 ReSplat4 + SAD-GS5000 + 评测
+python3 run_pipeline.py --scene datasets/examples/hw/billboard \
+  --output baseline/results/billboard_final --group hw \
+  --method omega-sadgs --refine-omega-cache baseline/results/billboard_omega --gpu 0
+```
+
+加 `--dry-run` 可在任意系统查看阶段计划，不要求数据、权重或 CUDA 环境。GPU 0 是示例，请选择空闲卡；共享卡需要显式传 `--allow-shared-gpu --gpu-memory-fraction <比例>`。
+
+缓存修正使用 Ω 位姿初值，只做一次已知位姿三角化、观测筛选和相机／镜头 BA；同步校正 RGB、内参、深度、置信度和点云。不运行 COLMAP mapper、PnP 或第二次 Ω。B 的配方、渲染器和增密策略保持固定。不要用历史 `--calibrate-cameras` 分支替代上述命令。
+
+相机求解使用全部输入 RGB，与原 COLMAP A 的范围一致；billboard 为 64 张。训练／测试按文件名排序每 8 张留 1 张，得到 56／8。测试 RGB 参与联合相机估计，但不进入选帧、补面、高斯拟合或 checkpoint 选择。相机在 B 中固定。细节见[方法说明](docs/METHOD_FREEZE.md)。
+
+## 已有相机的场景与对照
+
+DL3DV 的 `transforms.json`、Mip-NeRF 360 的 `sparse/0/` 可直接复用，不需要缓存相机修正：
+
+```bash
+python3 run_pipeline.py --scene datasets/examples/mipnerf360/counter \
+  --output baseline/results/counter_final --group mipnerf360 --gpu 0
+```
+
+`--method resplat-fastgs --context-selection uniform --pose-source colmap` 为显式 COLMAP A + FastGS 10k 对照；严格复现历史成绩还需核对报告中的 ReSplat 轮数、图像尺寸等完整参数。`baseline/run_reference.sh` 运行经典 FastGS 30k 时间参考。
+
+不传 `--refine-omega-cache` 且没有数据集相机时，入口运行直接 Ω 相机对照，**不代表 billboard 修正后的成绩**。批量脚本 `baseline/run_train.sh` / `run_eval.sh` 按中央配置调用同一入口，不会自动追加缓存修正。
+
+## 输出与计时
+
+```text
+baseline/results/billboard_final/
+├── model.ply                 # 最终标准 3DGS 模型
+├── pipeline.json             # 实际配置、阶段状态、来源、wall 时间
+├── effective_pipeline.json   # 本次生效参数
+├── *.log                     # 各阶段日志
+├── work/                     # 同步校正图像、相机、划分、上下文
+├── omega_prior/              # 复用并转换的 Ω 几何
+├── camera_refinement/        # 相机修正记录
+├── resplat/                  # 原生 ReSplat 世界坐标初始化
+└── module_b/                 # checkpoint、训练记录、测试渲染、GT、metrics.json
+```
+
+成功标志为 `pipeline.json.status == completed`、非空 `model.ply`、完整测试视角及 `module_b/metrics.json`。前端缓存的状态为 `frontend_completed`。重新评测使用原场景和输出，加 `--eval-only`。
+
+阶段 wall 包含启动、加载、准备、I/O 和导出；下载、安装单列。缓存修正运行的 `wall_seconds_including_imports_io_eval` 是第二步实测；`assembled_full_pipeline_seconds` 加回第一步已记录的前端成本，是阶段合计。不要把缓存成本计为零，或将阶段合计标成一次从零调用的实测 wall。
+
+SAD-GS 的渲染和正式指标在同一 `render_metrics` 进程内完成，继续保存测试 PNG，并直接评测与这些 PNG 相同的 8-bit RGB 像素。`evaluation_timing.json` 记录内部分项，完整进程开销仍计入 `pipeline.json`。独立 `baseline/evaluate.py` 和历史 FastGS 两阶段评测保持可用。ReSplat 的图像加载与视频依赖在实际使用时导入，不改变网络、权重或 B 配方。
+
+## 验证结果
+
+billboard 同一 raw GT 的固定 512×704 有效区域，8 个测试视角：
+
+| 方法 | PSNR ↑ | SSIM ↑ | LPIPS ↓ |
+|---|---:|---:|---:|
+| 修正前，直接 Ω | 20.524 | 0.6565 | 0.1775 |
+| 缓存相机／镜头修正 | **21.726** | **0.7576** | **0.1370** |
+| 历史 COLMAP A + FastGS10k | 21.743 | 0.7426 | 0.2009 |
+
+这是重映射后的同区域诊断对照，含插值误差；不能作为全图正式排名。修正后自身去畸变 GT 的全图成绩为 **21.015 / 0.7279 / 0.1556**。本次复用缓存含评测实测 **258.1 秒**，加回源前端成本的阶段合计 **281.6 秒**。其他场景尚未重跑本轮相机修正。
+
+[完整报告、配置与指标](docs/reports/2026-10-31/cached-omega-refinement/REPORT.md) · [历史 COLMAP 同条件对照](docs/reports/2026-10-31/colmap-billboard/REPORT.md)
+
+最新运行优化保持上述结果不变：billboard 同路径各 3 次对照中，渲染与评测的完整进程耗时中位数 **20.66 → 14.04 秒**；ReSplat 与评测两段合计中位数 **36.08 → 30.87 秒**。PLY、测试 PNG 与逐视角指标完全一致，B 源码和配方未改。以上只计受修改阶段，未重训 B，不替代上述历史全流程计时。见[一致性与性能报告](docs/reports/2026-10-31/startup-evaluation/REPORT.md)。
+
+## 仓库结构与提交
+
+| 路径 | 内容 |
+|---|---|
+| `run_pipeline.py` / `baseline/pipeline.json` | 唯一主入口 / 共享算法参数 |
+| `baseline/module_a/` | 输入、相机、镜头校正、选帧 |
+| `baseline/run_resplat.py` | 官方推理、坐标及 SH 转换、PLY 导出 |
+| `baseline/module_b/` | Ω 补面与 SAD-GS；保留历史对照实现 |
+| `baseline/env.sh` / `bootstrap_si.sh` / `check_ready.sh` | 机器配置、安装、预检 |
+| `resplat/` / `baseline/fastgs/` / `baseline/3dgs/` | 随仓库提供的上游源码 |
+| `tests/` / `docs/` | 验证、部署、方法与精选报告 |
+
+阅读[文档索引](docs/README.md)、[部署与交付指南](docs/DELIVERY.md)、[第三方来源与许可证](THIRD_PARTY.md)。研究分支保留用于追溯，不属于推荐复现命令。实验历史、可视化站点和大体积产物保留在原工作区／服务器，不放入源码提交。
+
+```bash
+# 生成精简源码包和逐文件 SHA-256 清单；包含当前尚未提交的源码
+python3 baseline/package_submission.py --output /absolute/path/submission.tar.gz
+```
+
+提交仓库为 [baiyeD/hackathon-3dgs-omega-sadgs](https://github.com/baiyeD/hackathon-3dgs-omega-sadgs)，主分支 `main`。提交时提供仓库 URL 与 `git rev-parse HEAD` 的完整 SHA；数据、权重、环境和结果模型另行准备。源代码包不代替 Git 提交。验收步骤和检查范围见[交付验收记录](docs/SUBMISSION_CHECK.md)。

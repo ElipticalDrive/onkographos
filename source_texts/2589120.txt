@@ -1,0 +1,197 @@
+Problem Scatter-add of many updates into few output rows is slow on GPU. This is segment_sum, .at[ids].add, and the gradient of every gather with few rows. f32[4M] → f32[1]: 7.06 ms on an L4. jnp.sum over the same data: 0.09 ms. That is ...
+
+[XLA:GPU] Scatter-add into few rows is bound by same-address atomics (4M updates → 1 row: 7 ms, a sum takes 0.09 ms) · Issue #52464 · openxla/xla · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+[XLA:GPU] Scatter-add into few rows is bound by same-address atomics (4M updates → 1 row: 7 ms, a sum takes 0.09 ms) #52464
+New issue
+Copy linkOpen activity panel
+New issue
+Copy linkOpen activity panel
+Open
+Open
+[XLA:GPU] Scatter-add into few rows is bound by same-address atomics (4M updates → 1 row: 7 ms, a sum takes 0.09 ms)#52464
+Copy linkOpen activity panel
+Labels
+GPUXLA on GPUNVIDIA-GPUXLA on Nvidia GPUenhancementNew feature or requesterr:performancePerformance issues
+Description
+jonkhler
+opened on Nov 6, 2026
+Issue body actions
+Problem
+Scatter-add of many updates into few output rows is slow on GPU. This is segment_sum, .at[ids].add, and the gradient of every gather with few rows.
+f32[4M] → f32[1]: 7.06 ms on an L4. jnp.sum over the same data: 0.09 ms.
+That is 1.68 ns per update: one same-address atomic per element, serialised in L2.
+With sorted ids it stays at ~7 ms up to 256 rows, and is 1.8 ms at 4096 rows.
+Same numbers on jax 0.10.0 and 0.12.0.1. Not related to the CAS-loop regression in #46225, which 0.12 fixes.
+Repro
+```
+import time, jax, jax.numpy as jnp, numpy as np
+
+def bench(f, *a):
+    jax.block_until_ready(f(*a))
+    t = time.perf_counter()
+    for _ in range(50):
+        out = f(*a)
+    jax.block_until_ready(out)
+    return (time.perf_counter() - t) / 50 * 1e3
+
+seg = jax.jit(jax.ops.segment_sum, static_argnums=(2, 3))
+n = 1 << 22
+x = jnp.asarray(np.random.default_rng(0).standard_normal(n), jnp.float32)
+for b in [1, 16, 256, 4096]:
+    ids = np.random.default_rng(1).integers(0, b, n).astype(np.int32)
+    for name, i in [("sorted", np.sort(ids)), ("random", ids)]:
+        i = jnp.asarray(i)
+        print(b, name, f"{bench(seg, x, i, b, False):.3f}", f"{bench(seg, x, i, b, True):.3f}")
+```
+L4 (sm_89), jax 0.12.0.1, XLA d867969. Times are in ms. The last column is a user-side workaround: scatter update i into copy i % c of the output, then sum the copies.
+rows
+ids
+default
+indices_are_sorted=True
+copies workaround
+1
+sorted
+7.06
+1.90
+0.08
+16
+sorted
+7.05
+1.90
+0.29
+16
+random
+1.04
+4.96
+0.29
+256
+sorted
+6.47
+1.80
+0.61
+4096
+sorted
+1.77
+0.29
+1.76
+4096
+random
+0.21
+0.49
+0.22
+--xla_gpu_deterministic_ops costs a flat ~2.4 ms at every row count, so it does not help.
+Cause
+Links are to d867969.
+Default path (ScatterWithDistributedUpdates, used when indices_are_sorted=false):
+One thread per update element.
+One atom.add per element (scatter.cc#L344).
+Nothing combines lanes that hit the same address. The whole kernel is a load followed by an atom.relaxed.sys.global.add.f32.
+A CUDA kernel with the same structure gives the same times to within 1%.
+Sorted path (ScatterWithDistributedIndices):
+It does accumulate runs of equal indices in registers, but it launches only 4 warps per SM (L967).
+For 4M → 1 row that is 232 warps, each running a serial loop of 18080 indices.
+For scalar slices only lane 0 of each warp works.
+Result: about 105 ns per index, latency bound.
+Fix sketches
+Neither fix below has been built in XLA. I measured them with XLA's own kernel (Fix A) and with CUDA kernels of the same structure (Fix B).
+A. Fill the device on the sorted path
+```
+-  int64_t max_active_warps =
+-      kNumWarpsPerBlock * analysis.device_info().core_count();
++  int64_t max_active_warps = analysis.device_info().core_count() *
++                             analysis.device_info().threads_per_core_limit() /
++                             warp_size;
+```
+To measure this without rebuilding, I padded the scatter output to 2784 rows, the warp count Fix A gives on an L4. XLA then launches its unmodified sorted kernel with ~2784 warps:
+case
+today
+Fix A
+4M → 1 row
+1.93
+0.34
+4M → 16 rows
+2.02
+0.34
+1M×3 → 1 row
+0.64
+0.10
+1M×32 → 16 rows
+1.86
+0.63 (= jnp.sum)
+4M → 4096 rows
+0.31
+0.32
+Side effect: the sorted path now needs num_slices > max_active_warps, so its threshold moves from 232 to 2784 slices.
+Limit: only callers that pass indices_are_sorted=True benefit.
+B. Combine within a warp before the atomic on the default path
+This is the standard warp-aggregated atomic. In each warp:
+Each lane computes the linear output index of its element (its key).
+Run a segmented inclusive scan over runs of equal keys with log2(warp_size) shuffles.
+With threads_per_slice > 1, scan at stride threads_per_slice so that lanes holding the same column are combined.
+Only the last lane of each run issues the atomic.
+Lanes are combined only when their keys are equal, so the result is correct for any index order.
+CUDA kernel of this structure (ms):
+case
+today
+Fix B
+4M → 1 row, sorted
+7.05
+0.22
+4M → 256 rows, sorted
+6.38
+0.19
+4M → 4096 rows, sorted
+1.68
+0.05
+4M → 16 rows, random
+1.03
+0.93
+cheap scatter, no duplicates
+—
+up to 20% slower
+Open points before writing this as a patch:
+Build the key from the existing updates_map / indices_map, not from hand-written row-major math.
+Reuse or extend xla_gpu.shuffle_reduce (adding a segmented variant) so that ROCm's 64-wide wavefronts are handled.
+Enable it only for reducers that are associative and commutative (add, min, max, or, and).
+Gate it to avoid the up-to-20% slowdown on scatters without duplicates. For example, enable it only when num_updates >> num_output_rows.
+Not covered by B: random ids into 4–256 rows. Those need match.any.sync (2.4 → 0.22 ms at 4 rows) or a per-block shared-memory copy of the output (1.16 → 0.04 ms at 256 rows).
+Which direction would you take: B, shared-memory privatisation, or both? I can send A as a PR, and B once the approach is agreed.
+Related
+Sorted scatter emitter is sometimes very slow #22233: tuning of the same sorted emitter (register spills). Closed as stale.
+Scatter-add in bfloat16 is much slower than in float32 when contention is high #26371: same contention pattern, made worse by bf16 CAS atomics. Closed.
+f32 scatter-add regression in jaxlib 0.10.2: CAS loop emitted instead of atom.add.f32, ~450x slower under index contention #46225 / GPU scatter-add (x.at[idx].add(y)) into a small array up to ~2000x slower in jaxlib 0.10.2-0.11.0 vs 0.10.1 jax-ml/jax#38806: CAS-loop regression in 0.10.2–0.11.0. Fixed in 0.12; this issue predates it.
+How to improve scatter_add perfomances on GPUs? jax-ml/jax#8637: user question about slow sorted scatter_add. No root cause given.
+Comments
+PreviewSort comments: Oldest
+penumallas1261
+added
+enhancementNew feature or request
+NVIDIA-GPUXLA on Nvidia GPU
+GPUXLA on GPU
+err:performancePerformance issues
+on Nov 11, 2026
+Sign up for free to join this conversation on GitHub. Already have an account? Sign in to comment
+Metadata
+Metadata
+Assignees
+No one assigned
+Labels
+GPUXLA on GPUNVIDIA-GPUXLA on Nvidia GPUenhancementNew feature or requesterr:performancePerformance issues
+Type
+No type
+Projects
+No projects
+Milestone
+No milestone
+Relationships
+None yet
+Development
+No branches or pull requests
+Issue actions
+Open in GitHub Copilot app
+You can’t perform that action at this time.

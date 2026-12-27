@@ -1,0 +1,280 @@
+cuDF - GPU DataFrame Library . Contribute to res-life/cudf development by creating an account on GitHub.
+
+Reduce global atomics and scratch memory in map partitioning by res-life · Pull Request #1 · res-life/cudf · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+res-life
+commented
+Oct 28, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Owner
+Description
+Avoid per-row global atomic cursor updates in cudf::partition for inputs with at least 1,024 rows and 2–256 partitions. Use two 1,024-row microtiles per block when building a gather map, recomputing local ranks during scatter instead of storing a per-row rank buffer.
+A single fixed-width column with no actual nulls uses the saved-rank implementation and scatters payloads directly, including columns with a validity mask and null_count() == 0. The eligibility check is !nullable() || null_count() == 0; the no-argument column_view::null_count() getter reads stored metadata without a device reduction or synchronization. Other schemas use the two-microtile gather-map path followed by the existing generic gather. Block histograms remain in partition-major order; a prefix scan assigns disjoint output ranges and running partition bases preserve input locality across the microtiles.
+Compared with the previous PR1 revision, 10M-row uniform two-INT8 tables at P=256 use 14.30% less peak tracked GPU allocation (66.77 → 57.22 MiB) and take 4.42% less GPU event time (2.2589 → 2.1591 ms). All three paired runs reduce runtime by 4.07–4.50%. At P=200, runtime decreases 3.89% and peak tracked allocation decreases 11.53%.
+For gather maps, the main buffers change from 6*N + 4*P*ceil(N/1024) to 4*N + 4*P*ceil(N/2048) bytes, excluding O(P) offsets and scan workspace. These buffers are released before gathering. Wide STRING and nullable mixed tables retain the same whole-call peak as the previous PR1 because output/gather allocations dominate that peak. Inputs outside the specialized range retain the original implementation; the public API and unspecified within-partition row order are unchanged.
+Validation
+Final source validation on Quadro RTX 8000 (sm75): CUDA 12.9, GCC 14, Release, per-thread default stream.
+Latest null-free-mask follow-up: full PARTITIONING_TEST: 2,072 passed, 1 existing disabled test; strict stream interposition: 4 passed. The new regression covers an all-valid mask, a slice with nulls only outside the slice, and a slice with a real null. Targeted Compute Sanitizer memcheck passed with zero errors.
+Prior super2 validation: Compute Sanitizer memcheck, racecheck, and synccheck: 4 selected tests each, zero errors/hazards/warnings. These cover INT32/UINT64 boundary-and-skew cases and separate output/temporary memory resources.
+All integral map types; 1/2/100/200/256/257 partitions; uniform, all-hot, and 90% hot maps; independent input/map slices; nullable mixed payloads and UTF8; non-default streams and memory-resource routing. Added 2047/2048/2049 and 4095/4096/4097-row boundaries.
+Repository pre-commit hooks passed. The original saved-rank kernel is byte-identical to the previous revision.
+Native sm75 cubin metadata: gather-count/scatter use 22/40 registers and 8/9 KiB shared memory, with zero local/stack bytes. The unchanged direct count/scatter remain at 36/22 registers. sm89 compilation uses 23/40 registers for the new kernels, with zero stack/spills. sm89 has compilation/code-generation validation only; this revision has no native sm89 runtime comparison.
+Performance
+Three-way native-library comparison: original PR base 65b9b3c222ee, previous PR1 20dd7b60eb8e, and the super2 benchmark revision c7604b596ca7. These results use actual cuDF libraries, rather than standalone algorithm prototypes. The later null-free-mask follow-up is correctness-tested separately; the newly eligible all-valid-mask input is not included in these performance tables.
+Measured on 2026-11-03 with Quadro RTX 8000 (sm75, driver 610.43.02), CUDA 12.9, GCC 14, Release, per-thread default stream, and RMM async. Each comparison uses the same final-source HASHING_NVBENCH executable, swapping only the cuDF library. Executable, library, and loaded dependency hashes were verified, including after the paired runs. No competing GPU compute process was detected; desktop graphics remained present.
+The matrix has 240 configurations per library: rows {1024, 1M, 10M} × partitions {2,100,200,256,257} × uniform/all-hot INT32 maps × layouts {int8,int8x2,int16,int32,int64,decimal128,strings10,mixed_nullable}. All-hot uses partition zero. This includes 72 changed gather-map configurations, 120 unchanged direct-scatter configurations, and 48 fallback controls. Input/map generation is outside timing. The measured call includes allocation/readback dependencies and output destruction; values are CUDA-event durations, not Spark application wall time.
+Each state uses 3 warmups and 30 samples with batching disabled. Every initial >5% regression against either reference, plus headline cases, was repeated: 33 configurations × 3 libraries × 3 alternating-order rounds (original/prior/new, new/prior/original, original/prior/new). Tables use the median of three per-run GPU medians for repeated cases. Relative standard deviation describes within-run variability, not a confidence interval.
+All rows below use 10M rows and uniform maps. Speedup is reference/new; values below 1 mean slower execution.
+Layout
+P
+Original base ms
+Previous PR1 ms
+New ms
+vs previous PR1
+vs original base
+2 INT8 columns
+200
+2.6248
+2.1788
+2.0940
+1.04×
+1.25×
+2 INT8 columns
+256
+2.4617
+2.2589
+2.1591
+1.05×
+1.14×
+INT64
+100
+4.1749
+0.8738
+0.9184
+0.95×
+4.55×
+INT64
+200
+3.5898
+0.9967
+0.9985
+1.00×
+3.60×
+INT64
+256
+3.3734
+1.0526
+1.0606
+0.99×
+3.18×
+10 STRING columns
+100
+75.8764
+91.8330
+91.7866
+1.00×
+0.83×
+10 STRING columns
+200
+77.0493
+101.3394
+101.2694
+1.00×
+0.76×
+10 STRING columns
+256
+79.0772
+104.8644
+104.8047
+1.00×
+0.75×
+nullable INT64 + STRING + INT32
+200
+12.3094
+14.7332
+14.6636
+1.00×
+0.84×
+nullable INT64 + STRING + INT32
+256
+12.1744
+15.3177
+15.2516
+1.00×
+0.80×
+Remaining original-base regressions: on sm75, large uniform STRING tables at P=100/200/256 and nullable mixed tables at P=200/256 remain slower than the original base in all three pairs. Runtime increases span 19.05–34.34% across these five cases. This change leaves their runtime essentially unchanged relative to previous PR1 and does not resolve those regressions.
+Relative to previous PR1, no repeated configuration is >5% slower in all three pairs. Three ratios of separate median-of-medians exceed 5%: two 1,024-row two-INT8 cases (within-run head relative SD up to 16.47%) and the unchanged INT64/P100 control. The latter has a matrix paired-change range of +0.04% to +9.88%; an additional isolated single-configuration check is −0.10% to +0.30% across three pairs. Both measurements are retained; no speedup is claimed for the unchanged direct path.
+Peak tracked output plus temporary device allocations for 10M rows, uniform, P=256 (MiB; input/map buffers, allocator reservation, and driver memory excluded):
+Layout
+Original base MiB
+Previous PR1 MiB
+New MiB
+Reduction vs previous PR1
+2 INT8 columns
+57.36
+66.77
+57.22
+14.30%
+INT64
+114.58
+104.92
+104.92
+0.00%
+10 STRING columns
+2328.59
+2174.67
+2174.67
+0.00%
+nullable INT64 + STRING + INT32
+674.20
+519.08
+519.08
+0.00%
+Reproduction: build the three revisions with the same configuration, then run the final-source benchmark with each library first in LD_LIBRARY_PATH:
+```
+LD_LIBRARY_PATH="./libraries/new:${LD_LIBRARY_PATH}" ./HASHING_NVBENCH \
+  --benchmark partition_map \
+  --axis 'num_rows=[1024,1000000,10000000]' \
+  --axis 'num_partitions=[2,100,200,256,257]' --axis 'hot_partition=[0,1]' \
+  --axis 'layout=[int8,int8x2,int16,int32,int64,decimal128,strings10,mixed_nullable]' \
+  --rmm_mode async --stopping-criterion sample-count \
+  --min-samples 30 --target-samples 30 --cold-warmup-runs 3 --no-batch \
+  --json new.json --markdown new.md
+```
+Checklist
+I am familiar with the Contributing Guidelines.
+New or existing tests cover these changes.
+The documentation is up to date with these changes.
+Avoid per-row global atomics in map partitioning
+…
+dd7918e
+```
+Signed-off-by: Chong Gao <chongg@nvidia.com>
+```
+res-life
+mentioned this pull request
+Oct 28, 2026
+Fuse STRING materialization in map partitioning
+#2
+Closed
+3 tasks done
+res-life
+added 10 commits
+October 29, 2026 13:25
+Assert the map partition launch geometry requirement
+…
+eb2fcb6
+```
+Signed-off-by: Chong Gao <chongg@nvidia.com>
+```
+Use cuda::std helpers in map partition kernels
+…
+f5a4e0b
+```
+Signed-off-by: Chong Gao <chongg@nvidia.com>
+```
+Benchmark narrow integer payloads in map partitioning
+…
+f561fc5
+```
+Signed-off-by: Chong Gao <chongg@nvidia.com>
+```
+Use pinned memory for map partition offsets
+…
+6272bb1
+```
+Signed-off-by: Chong Gao <chongg@nvidia.com>
+```
+Pass typed map spans to the gather helper
+…
+f350ce5
+```
+Signed-off-by: Chong Gao <chongg@nvidia.com>
+```
+Fuse single-column payload writes in map partitioning
+…
+511c181
+```
+Signed-off-by: Chong Gao <chongg@nvidia.com>
+```
+Include direct dependencies in partition tests
+…
+20f20f5
+```
+Signed-off-by: Chong Gao <chongg@nvidia.com>
+```
+Exercise map partition paths in strict stream tests
+…
+d6837e2
+```
+Signed-off-by: Chong Gao <chongg@nvidia.com>
+```
+Require exact output allocation accounting in partition tests
+…
+20dd7b6
+```
+Signed-off-by: Chong Gao <chongg@nvidia.com>
+```
+Reduce gather-map partition scratch with two-tile blocks
+…
+c7604b5
+```
+Count two 1024-row microtiles per block and recompute local ranks while
+building the gather map. Remove the per-row rank buffer and halve the
+block histogram while preserving input locality within each partition.
+
+Keep the saved-rank single-column path unchanged. Extend boundary
+coverage and add a two-INT8-column benchmark for whole-call memory peaks.
+
+Signed-off-by: Chong Gao <chongg@nvidia.com>
+```
+res-life
+changed the title
+Avoid per-row global atomics in map partitioning
+Reduce global atomics and scratch memory in map partitioning
+Nov 3, 2026
+Allow null-free masked columns in direct partition scatter
+…
+95fa576
+```
+Treat fixed-width columns with null_count == 0 as eligible for the
+single-column direct scatter path even when they have a validity mask.
+The column_view getter only reads stored metadata.
+
+Cover all-valid masks, sliced views with nulls only outside the view,
+and a view with a real null that must retain the gather path.
+
+Signed-off-by: Chong Gao <chongg@nvidia.com>
+```
+res-life
+mentioned this pull request
+Nov 4, 2026
+Optimize partition
+#5
+Closed
+3 tasks done
+res-life
+closed this
+Nov 30, 2026
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

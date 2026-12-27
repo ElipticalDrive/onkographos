@@ -1,0 +1,163 @@
+--- v017.md
++++ v018.md
+@@ -23,11 +23,11 @@
+ **Algorithm Steps:**
+ 
+-1.  **Identify Active Blocks:** Iterate through the voxel grid. A block is marked "active" if it contains any voxel with a valid TSDF value (i.e., within the truncation band) [S1].
++1.  **Identify Active Blocks:** Mark blocks containing voxels within the truncation band of the observed surface as active [S1].
+ 2.  **Transform:** For each active block, apply a 3D DCT to map the spatial voxel values $v(x,y,z)$ to frequency coefficients $C(u,v,w)$ [S1].
+-3.  **Selection:** Sort the DCT coefficients by increasing index sum $u+v+w$ (Manhattan distance from DC). Retain the first $N$ coefficients. Set all remaining coefficients to zero [S1].
++3.  **Selection:** Sort the DCT coefficients by increasing index sum $u+v+w$ (Manhattan distance from DC) [S1]. Retain the first $N$ coefficients and set all remaining coefficients to zero [S1].
+ 4.  **Quantization:** Quantize the retained coefficients:
+     *   DC coefficient ($C_{0,0,0}$): $Q_{DC} = \text{round}(C_{0,0,0} / \Delta_{DC})$ [S1].
+     *   AC coefficients ($C_{u,v,w}$ where $(u,v,w) \neq (0,0,0)$): $Q_{AC} = \text{round}(C_{u,v,w} / \Delta_{AC})$ [S1].
+-5.  **Grouping:** Group the quantized coefficients by their DCT index across all active blocks. This creates $N$ distinct streams, where stream $k$ contains the $k$-th coefficient from every active block [S1].
++5.  **Grouping:** Group the quantized coefficients by their DCT index across all active blocks to produce $N$ coefficient streams, rather than encoding each block as a mixed $N$-vector [S1].
+ 6.  **Entropy Coding:** Apply lossless range coding to each of the $N$ streams independently [S1].
+ 
+@@ -40,5 +40,5 @@
+     
+     Args:
+-        active_blocks: List of 8x8x8 numpy arrays representing TSDF values.
++        active_blocks: List of 8x8x8 voxel grids (list of lists of lists of floats).
+         N: Number of low-frequency coefficients to retain.
+         delta_ac: Quantization step for AC coefficients.
+@@ -47,40 +47,30 @@
+     Returns:
+         streams: List of N lists, where streams[k] contains quantized k-th coefficients.
++        rank_to_index: Lookup table mapping stream rank to (u,v,w) DCT index.
+     """
+-    # Initialize N streams
++    # Precompute sorted indices for 8x8x8 block
++    indices = [(u, v, w) for u in range(8) for v in range(8) for w in range(8)]
++    indices.sort(key=lambda idx: sum(idx))
++    selected_indices = indices[:N]
++    rank_to_index = {i: idx for i, idx in enumerate(selected_indices)}
++    
+     streams = [[] for _ in range(N)]
+     
+     for block in active_blocks:
+-        # Step 2: Apply 3D DCT
+-        # Assuming a standard 3D DCT implementation for 8x8x8 data
++        # Step 2: Apply 3D DCT (standard separable transform)
+         coeffs = dct_3d(block)
+         
+-        # Step 3: Select top N coefficients by Manhattan distance
+-        # Generate all indices (u, v, w) for 8x8x8 block
+-        indices = [(u, v, w) for u in range(8) for v in range(8) for w in range(8)]
+-        # Sort by sum of indices
+-        indices.sort(key=lambda idx: sum(idx))
+-        
+-        # Take the first N indices
+-        selected_indices = indices[:N]
+-        
+-        # Extract and quantize coefficients
+-        for i, (u, v, w) in enumerate(selected_indices):
+-            val = coeffs[u, v, w]
++        # Step 3 & 4 & 5: Select, quantize, and group by DCT index
++        for rank, (u, v, w) in enumerate(selected_indices):
++            val = coeffs[u][v][w]
+             if u == 0 and v == 0 and w == 0:
+-                # Quantize DC
+                 q_val = round(val / delta_dc)
+             else:
+-                # Quantize AC
+                 q_val = round(val / delta_ac)
++            streams[rank].append(q_val)
+             
+-            # Step 5: Group by DCT index (i corresponds to the rank in sorted order)
+-            # Note: The source groups by DCT index across blocks. 
+-            # Here, 'i' is the rank. We append to the i-th stream.
+-            streams[i].append(q_val)
+-            
+-    return streams
++    return streams, rank_to_index
+ 
+-def inverse_tsdf_block_transform_coding(streams, N, delta_ac, delta_dc, num_blocks):
++def inverse_tsdf_block_transform_coding(streams, N, delta_ac, delta_dc, rank_to_index, num_blocks):
+     """
+     Reconstructs TSDF blocks from encoded streams.
+@@ -88,25 +78,12 @@
+     blocks = []
+     
+-    # Reconstruct coefficients for each block
+-    # We assume the order of blocks in the streams matches the encoding order
+-    # In a real implementation, block metadata (position) would be transmitted.
+-    
+-    # Reshape streams into a 3D array of coefficients for each block
+-    # streams is N x num_blocks
+-    # We need to reconstruct the full 8x8x8 coefficient array for each block
+-    
+     for b_idx in range(num_blocks):
+         # Initialize 8x8x8 coefficient array with zeros
+-        coeffs = np.zeros((8, 8, 8))
++        coeffs = [[[0.0 for _ in range(8)] for _ in range(8)] for _ in range(8)]
+         
+         # Retrieve the b-th coefficient from each of the N streams
+-        for i in range(N):
+-            q_val = streams[i][b_idx]
+-            
+-            # Determine the (u,v,w) index for the i-th retained coefficient
+-            # This requires knowing the fixed scan order used during encoding
+-            # For simplicity, we assume we can reverse the sort from encoding
+-            # In practice, the decoder must replicate the exact same index selection logic
+-            u, v, w = get_index_from_rank(i) # Helper to map rank back to (u,v,w)
++        for rank in range(N):
++            q_val = streams[rank][b_idx]
++            u, v, w = rank_to_index[rank]
+             
+             # Dequantize
+@@ -116,5 +93,5 @@
+                 val = q_val * delta_ac
+                 
+-            coeffs[u, v, w] = val
++            coeffs[u][v][w] = val
+             
+         # Step 1 (Decoder): Inverse 3D DCT
+@@ -123,9 +100,44 @@
+         
+     return blocks
++
++def dct_3d(block):
++    """Standard 3D DCT applied separably along each axis."""
++    # Apply 1D DCT along x, then y, then z
++    temp = [dct_1d(row) for row in block]
++    temp = [dct_1d(col) for col in temp]
++    return dct_1d(temp)
++
++def idct_3d(coeffs):
++    """Standard 3D IDCT applied separably along each axis."""
++    temp = [idct_1d(row) for row in coeffs]
++    temp = [idct_1d(col) for col in temp]
++    return idct_1d(temp)
++
++def dct_1d(x):
++    """1D DCT-II for length 8."""
++    n = len(x)
++    out = [0.0] * n
++    for k in range(n):
++        s = 0.0
++        for i in range(n):
++            s += x[i] * math.cos(math.pi * k * (2 * i + 1) / (2 * n))
++        out[k] = s
++    return out
++
++def idct_1d(x):
++    """1D IDCT-II for length 8."""
++    n = len(x)
++    out = [0.0] * n
++    for i in range(n):
++        s = 0.0
++        for k in range(n):
++            s += x[k] * math.cos(math.pi * k * (2 * i + 1) / (2 * n))
++        out[i] = s
++    return out
+ ```
+ 
+ **Edge Cases and Pitfalls:**
+-*   **Non-watertight Surfaces:** For meshes that are non-watertight or contain thin sheets, a global inside/outside sign is ill-defined. The method uses an unsigned-distance offset fallback to define the signed distance field before TSDF conversion [S1].
+-*   **Streaming Overhead:** Explicit probability models (histograms) introduce metadata overhead. The method uses adaptive range coding to avoid transmitting these tables, which is critical for real-time streaming with many short streams [S1].
++*   **Non-watertight Surfaces:** For meshes that are non-watertight or contain thin sheets, a global inside/outside sign is ill-defined [S1]. The method uses an unsigned-distance offset fallback to define the signed distance field before TSDF conversion [S1].
++*   **Streaming Overhead:** Explicit probability models (histograms) introduce metadata overhead [S1]. The method uses adaptive range coding to avoid transmitting these tables, which is critical for real-time streaming with many short streams [S1].
+ 
+ ## Subtopics

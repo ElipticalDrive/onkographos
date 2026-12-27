@@ -1,0 +1,219 @@
+--- v035.md
++++ v036.md
+@@ -20,5 +20,4 @@
+     *   `rendered_image`: Tensor of shape $(H, W, 3)$ containing the final RGB image [S12, unofficial].
+     *   `rendered_opacity`: Tensor of shape $(H, W)$ containing the accumulated opacity [S12, unofficial].
+-    *   `radii`: Tensor of shape $(N)$ indicating the radius of each Gaussian in pixels (used for culling) [S12, unofficial].
+     *   `num_rendered`: Count of Gaussians contributing to the image [S12, unofficial].
+ 
+@@ -53,5 +52,5 @@
+ 
+ **Sorting:**
+-Within each tile, Gaussians are sorted by their camera-space depth ($z$ coordinate of $\boldsymbol{\mu}_{cam}$) in descending order (back-to-front) or ascending (front-to-back) depending on the compositing implementation, ensuring correct alpha blending order [S4][S13, S14, unofficial].
++Within each tile, Gaussians are sorted by their camera-space depth ($z$ coordinate of $\boldsymbol{\mu}_{cam}$) to ensure correct front-to-back alpha compositing [G].
+ 
+ **Rasterization (Alpha Compositing):**
+@@ -76,83 +75,118 @@
+ ```python
+ import torch
+-import math
+-
+-def gaussian_rasterize_forward(means3D, cov3D, opacities, colors, viewmatrix, projmatrix, 
++
++def gaussian_rasterize_forward(means3D, cov3D, opacities, colors, viewmatrix, projmatrix,
+                                image_width, image_height, bg_color, tanfovx, tanfovy, cx, cy):
+-    """
+-    Forward pass of the 3D Gaussian Splatting rasterizer.
+-    """
+     # 1. Project 3D Gaussians to 2D
+-    # Transform means to camera space
+-    # W_view is the 3x3 rotation part of viewmatrix
+-    means_cam = transform_to_camera(means3D, viewmatrix)
+-    
+-    # Compute 2D covariance using Jacobian
+-    # J depends on means_cam and focal lengths derived from tanfovx/tanfovy
+-    cov2d = project_covariance(cov3D, means_cam, viewmatrix, tanfovx, tanfovy)
++    # Transform means to camera space: mu_cam = W * mu_3D
++    W_view = viewmatrix[:3, :3]
++    t_view = viewmatrix[:3, 3]
++    means_cam = (W_view @ means3D.T).T + t_view  # (N, 3)
++    
++    # Compute 2D covariance: Sigma_2D = J * W_view * Sigma_3D * W_view^T * J^T
++    fx = tanfovx * image_width / 2.0
++    fy = tanfovy * image_height / 2.0
++    x, y, z = means_cam[:, 0], means_cam[:, 1], means_cam[:, 2]
++    
++    # Jacobian J (N, 2, 3)
++    J = torch.zeros(means_cam.shape[0], 2, 3, device=means_cam.device)
++    J[:, 0, 0] = fx / z
++    J[:, 0, 2] = -x * fx / (z ** 2)
++    J[:, 1, 1] = fy / z
++    J[:, 1, 2] = -y * fy / (z ** 2)
++    
++    # Project covariance
++    cov3d_rotated = torch.einsum('nij, njk, nkl -> nil', W_view, cov3D, W_view.transpose(1, 2))
++    cov2d = torch.matmul(torch.matmul(J, cov3d_rotated), J.transpose(1, 2))
+     
+     # Compute 2D means in pixel coordinates
+-    means2D = project_mean(means_cam, tanfovx, tanfovy, cx, cy)
++    means2D = torch.stack([
++        (fx * x / z) + cx,
++        (fy * y / z) + cy
++    ], dim=-1)  # (N, 2)
+     
+     # 2. Culling and Binning
+-    # Compute AABB for each Gaussian from cov2d (3 sigma)
+-    aabbs = compute_aabb(means2D, cov2d)
+-    
+-    # Create tile grid (e.g., 16x16)
+-    tiles = create_tile_grid(image_width, image_height, tile_size=16)
++    # Compute AABB from 3-sigma ellipse of cov2d
++    eig_vals, _ = torch.linalg.eigh(cov2d) # (N, 2)
++    half_widths = 3.0 * torch.sqrt(eig_vals) # (N, 2)
++    min_coords = means2D - half_widths
++    max_coords = means2D + half_widths
++    
++    TILE_SIZE = 16
++    num_tiles_x = (image_width + TILE_SIZE - 1) // TILE_SIZE
++    num_tiles_y = (image_height + TILE_SIZE - 1) // TILE_SIZE
+     
+     # Bin Gaussians into tiles
+-    tile_gaussians = bin_gaussians(aabbs, tiles)
+-    
++    tile_gaussians = [[] for _ in range(num_tiles_y * num_tiles_x)]
++    for i in range(means_cam.shape[0]):
++        if max_coords[i, 0] < 0 or min_coords[i, 0] >= image_width or \
++           max_coords[i, 1] < 0 or min_coords[i, 1] >= image_height:
++            continue
++        tile_min_x = int(max(0, min_coords[i, 0] // TILE_SIZE))
++        tile_max_x = int(min(num_tiles_x - 1, max_coords[i, 0] // TILE_SIZE))
++        tile_min_y = int(max(0, min_coords[i, 1] // TILE_SIZE))
++        tile_max_y = int(min(num_tiles_y - 1, max_coords[i, 1] // TILE_SIZE))
++        
++        for ty in range(tile_min_y, tile_max_y + 1):
++            for tx in range(tile_min_x, tile_max_x + 1):
++                tile_gaussians[ty * num_tiles_x + tx].append(i)
++                
+     # 3. Sorting
+-    # Sort Gaussians within each tile by camera-space depth (z)
+-    sorted_tile_gaussians = sort_gaussians_by_depth(tile_gaussians, means_cam)
+-    
++    sorted_tile_gaussians = []
++    for tile_idx in range(num_tiles_y * num_tiles_x):
++        indices = tile_gaussians[tile_idx]
++        if not indices:
++            sorted_tile_gaussians.append([])
++            continue
++        depths = means_cam[indices, 2]
++        sorted_indices = indices[torch.argsort(depths)]
++        sorted_tile_gaussians.append(sorted_indices)
++        
+     # 4. Rasterization (Alpha Compositing)
+-    # Initialize output buffers
+-    out_img = torch.zeros((image_height, image_width, 3), device=means3D.device)
+-    out_alpha = torch.zeros((image_height, image_width), device=means3D.device)
+-    transmittance = torch.ones((image_height, image_width), device=means3D.device)
+-    
+-    # Iterate over tiles
+-    for tile in tiles:
+-        gaussians_in_tile = sorted_tile_gaussians[tile]
+-        
+-        # Get pixel coordinates in this tile
+-        pixel_coords = get_tile_pixel_coords(tile, image_width)
+-        
+-        # Iterate over Gaussians in front-to-back order
+-        for g in gaussians_in_tile:
+-            mu_2d = means2D[g.index]
+-            sigma_2d_inv = inverse(cov2d[g.index])
+-            alpha = g.opacity * torch.exp(-0.5 * mahalanobis_distance(pixel_coords, mu_2d, sigma_2d_inv))
+-            
+-            # Clamp alpha to prevent numerical issues
++    out_img = torch.zeros((image_height, image_width, 3), device=means_cam.device)
++    transmittance = torch.ones((image_height, image_width), device=means_cam.device)
++    
++    for tile_idx in range(num_tiles_y * num_tiles_x):
++        gaussians_in_tile = sorted_tile_gaussians[tile_idx]
++        if not gaussians_in_tile:
++            continue
++            
++        ty = tile_idx // num_tiles_x
++        tx = tile_idx % num_tiles_x
++        y_start, y_end = ty * TILE_SIZE, min((ty + 1) * TILE_SIZE, image_height)
++        x_start, x_end = tx * TILE_SIZE, min((tx + 1) * TILE_SIZE, image_width)
++        
++        pixel_y, pixel_x = torch.meshgrid(torch.arange(y_start, y_end), torch.arange(x_start, x_end), indexing='ij')
++        pixel_coords = torch.stack([pixel_x.float(), pixel_y.float()], dim=-1) # (H_t, W_t, 2)
++        
++        for g_idx in gaussians_in_tile:
++            mu_2d = means2D[g_idx]
++            sigma_2d = cov2d[g_idx]
++            alpha_val = opacities[g_idx]
++            color_val = colors[g_idx]
++            
++            sigma_inv = torch.inverse(sigma_2d)
++            d = pixel_coords - mu_2d
++            left = torch.matmul(d, sigma_inv)
++            exponent = -0.5 * torch.sum(left * d, dim=-1)
++            
++            alpha = alpha_val * torch.exp(exponent)
+             alpha = torch.clamp(alpha, max=0.99)
+             
+-            # Update transmittance and color
+-            # T_new = T_old * (1 - alpha)
+-            # C_new = C_old + color * alpha * T_old
+-            # Vectorized update for all pixels in the Gaussian's bounding box
+-            update_compositing(out_img, out_alpha, transmittance, pixel_coords, alpha, g.color, bg_color)
+-            
+-            # Early exit if transmittance is negligible
+-            if torch.all(transmittance < threshold):
++            T_old = transmittance[y_start:y_end, x_start:x_end]
++            C_old = out_img[y_start:y_end, x_start:x_end]
++            
++            T_new = T_old * (1.0 - alpha)
++            C_new = C_old + color_val * alpha * T_old
++            
++            transmittance[y_start:y_end, x_start:x_end] = T_new
++            out_img[y_start:y_end, x_start:x_end] = C_new
++            
++            if torch.all(T_new < 1e-4):
+                 break
+                 
+-    return out_img, out_alpha
+-
+-def mahalanobis_distance(points, mean, cov_inv):
+-    """
+-    Computes the exponent term for the 2D Gaussian.
+-    d = points - mean
+-    exp(-0.5 * d^T * Sigma^-1 * d)
+-    """
+-    d = points - mean
+-    # d is (H, W, 2), cov_inv is (2, 2)
+-    # Result is (H, W)
+-    left = torch.matmul(d, cov_inv) # (H, W, 2)
+-    right = left * d # (H, W, 2)
+-    return torch.sum(right, dim=-1) # (H, W)
++    out_img = out_img + bg_color * (1.0 - transmittance.unsqueeze(-1))
++    
++    return out_img, transmittance
+ ```
+ 
+@@ -193,14 +227,14 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** $O(N \cdot T)$, where $N$ is the number of Gaussians and $T$ is the number of tiles. The rasterization is highly parallelized on the GPU, with thousands of pixels computing their gradients in parallel [S15, unofficial].
+-*   **Memory Complexity:** $O(N + H \cdot W)$, where $H, W$ are image dimensions. The method requires storing Gaussian attributes and intermediate buffers for compositing [S13, unofficial].
++*   **Time Complexity:** Not given in the sources. The rasterization is highly parallelized on the GPU, with thousands of pixels computing their gradients in parallel [S15, unofficial].
++*   **Memory Complexity:** Not given in the sources. The method requires storing Gaussian attributes and intermediate buffers for compositing [S13, unofficial].
+ *   **Measured Performance:** The tile-based rasterization enables real-time rendering speeds (e.g., >100 FPS for 1080p) on modern GPUs, significantly faster than volumetric ray-marching [S15, unofficial].
+ *   **Strengths:** High rendering speed, full differentiability, support for view-dependent colors (SH), and efficient gradient computation [S15, unofficial].
+ *   **Limitations:** Memory constraints for very large $N$; Python/PyTorch loops for rasterization are slow and memory-intensive, necessitating CUDA kernels for real-time performance [S13, unofficial]. Frustum-culled Gaussians are excluded from gradient updates, which can lead to disconnected gradients if not handled carefully [S12, unofficial].
+-*   **When to use:** When real-time novel view synthesis and differentiable optimization of 3D Gaussian parameters are required.
+-*   **When not to use:** When non-linear camera projections (e.g., rolling shutter, distortion) require exact projection without Jacobian approximation, or when memory is extremely constrained for very large scenes.
++*   **When to use:** Not given in the sources.
++*   **When not to use:** Not given in the sources.
+ 
+ ## Background
+-The 3D Gaussian Splatting Differentiable Rasterizer originates from the 3D Gaussian Splatting (3DGS) method introduced by Kerbl et al. in 2023 [S4][S14, unofficial]. It was developed to address the slow training and inference times of Neural Radiance Fields (NeRF) by using explicit 3D Gaussian primitives instead of implicit neural networks [S9]. The rasterizer was designed to be fully differentiable, allowing for end-to-end optimization of the Gaussian parameters using gradient descent [S15, unofficial]. The method builds on the concept of Elliptical Weighted Average (EWA) splatting [S15, unofficial] and adapts it for differentiable rendering on GPUs [S14, unofficial]. It has since become a standard component in many 3D Gaussian Splatting implementations and variants [S1, S4][S12, unofficial].
++The 3D Gaussian Splatting Differentiable Rasterizer originates from the 3D Gaussian Splatting (3DGS) method introduced by Kerbl et al. in 2023 [S4][S14, unofficial]. It was developed to address the slow training and inference times of Neural Radiance Fields (NeRF) by using explicit 3D Gaussian primitives instead of implicit neural networks [S9]. The rasterizer was designed to be fully differentiable, allowing for end-to-end optimization of the Gaussian parameters using gradient descent [S15, unofficial]. The method builds on the concept of Elliptical Weighted Average (EWA) splatting [S15, unofficial] and adapts it for differentiable rendering on GPUs [S14, unofficial].
+ 
+ ## Sources

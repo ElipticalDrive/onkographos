@@ -1,0 +1,1599 @@
+# 3D-Gaussian-Splatting
+
+This is a WebGPU-based viewer for [3D Gaussian Splatting for Real-Time Radiance Field Rendering](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/), a technique that takes a set of pictures of a scene from various angles, and generating a photorealistic navigable scene.
+
+https://github.com/user-attachments/assets/64cdec44-e9f3-4872-801a-bc021e810117
+
+## Features
+
+- Loads Gaussian splats from PLY files and parses binary or ASCII metadata into splat objects.
+- Computes per-splat covariance, projection-based basis vectors, and GPU-ready buffers for rendering.
+- Renders splats with alpha blending
+- Includes a simple point-rendering path for debugging and alternative visualization.
+
+<img width="800" height="800" alt="chips_and_pop_point_cloud" src="https://github.com/user-attachments/assets/4fc34726-d54c-42da-9c8d-2246452f663f" />
+
+## Future improvements
+The current implementation only touches the surface of gaussian splatting, and there have been numerous papers suggesting improvements on the technique. I'll list a few of items that could be prioritized, but it's by no means and exhaustive list.
+
+- GPU Sorting: currently splats are sorted on the CPU, which is very inefficient. GPU based bitonic or radix sorting will greatly improve performance.
+- Lighting support
+- Supporting view dependent shading effects with spherical harmonics. Currently, the colour of a splat is independant of viewing direction.
+
+## Prerequisites
+
+- Node.js and npm installed.
+- A browser with WebGPU support enabled.
+
+## Running locally
+
+1. Install dependencies from the root project folder:
+   ```bash
+   npm install
+   ```
+
+2. Start the development server:
+   ```bash
+   npm run dev
+   ```
+
+3. Open the localhost address shown in the terminal.
+
+## Project structure
+
+```bash
+3D-Gaussian-Splatting
+|-- src
+|   |-- main.ts                # Application entry point
+|   |-- scene.ts               # Scene setup and orchestration
+|   |-- renderer.ts            # WebGPU rendering pipeline and frame loop
+|   |-- camera.ts              # Camera controls and view/projection setup
+|   |-- plyProcessor.ts        # PLY parsing and splat creation
+|   |-- gaussianSplat.ts       # Splat math, covariance, and screen-space basis generation
+|   |-- gaussianSplats.ts      # GPU splat buffer management and rendering
+|   |-- points.ts              # Point rendering implementation
+|-- shaders                    # All wgsl shaders for point cloud and splat rendering
+```
+
+## References
+This project was informed by the original Gaussian Splatting paper and implementation notes, alongside resources like explainer articles on gaussian splatting, projection math, spherical harmonics, covariance geometry, and an existing webgl splat renderer.
+
+- [3D Gaussian Splatting Original Project Page](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/)
+- [LearnOpenCV: 3D Gaussian Splatting Projection](https://learnopencv.com/3d-gaussian-splatting/#3D-Gaussian-Splatting-Projection)
+- [WebGPU Unleashed: Gaussian Splatting](https://shi-yan.github.io/webgpuunleashed/Advanced/gaussian_splatting.html)
+- [A blogpost on spherical harmonics](https://patapom.com/blog/SHPortal/)
+- [A Geometric Interpretation of the Covariance Matrix](https://users.cs.utah.edu/~tch/CS4640F2019/resources/A%20geometric%20interpretation%20of%20the%20covariance%20matrix.pdf)
+- [A WebGL Splat Implmenetation: antimatter15/splat](https://github.com/antimatter15/splat)
+
+### src/camera.ts
+```
+import { vec3, mat4, type Vec3, type Mat4 } from "wgpu-matrix"
+
+export class Camera {
+    position: Vec3
+    euler: Vec3
+    readonly forward: Vec3
+    readonly right: Vec3
+    readonly up: Vec3
+
+    constructor(position: Vec3, verticalRotation: number, horizontalRotation: number) {
+        this.position = position;
+        this.euler = vec3.create(0.0, verticalRotation, horizontalRotation)
+        this.forward = vec3.create();
+        this.right = vec3.create();
+        this.up = vec3.create();
+
+        this.update();
+    }
+
+    update(): void {
+        const yaw = this.degreesToRadians(this.euler[2]);
+        const pitch = this.degreesToRadians(this.euler[1]);
+
+        // Forward vector from Euler angles
+        this.forward[0] = Math.cos(yaw) * Math.cos(pitch);
+        this.forward[1] = Math.sin(yaw) * Math.cos(pitch);
+        this.forward[2] = Math.sin(pitch);
+
+        // Orthogonal basis vectors
+        vec3.cross(this.forward, vec3.create(0.0, 0.0, 1.0), this.right);
+        vec3.cross(this.right, this.forward, this.up);
+    }
+
+    pan(dx: number, dy: number, dz: number): void {
+        // Moving front/back
+        vec3.addScaled(this.position, this.forward, dx, this.position);
+
+        // Moving right/left
+        vec3.addScaled(this.position, this.right, dy, this.position);
+
+        // Moving up/down
+        vec3.addScaled(this.position, this.up, dz, this.position);
+    }
+
+    /**
+     * Computes the camera matrix which positions an object aiming down positive Z. toward the target.
+     * Note: this is NOT the inverse of lookAt as lookAt looks at negative Z, whereas this looks at positive Z.
+     * @returns The camera's matrix, which can be used to position objects in the scene relative to the camera's orientation and position.
+     */
+    getCameraMatrix(): Mat4 {
+        const target = vec3.add(this.position, this.forward);
+        // lookAt provides the view matrix.
+        return mat4.aim(this.position, target, this.up);
+    }
+
+    /**
+     * Computes the view matrix which transforms world coordinates into the camera's view space.
+     * Note: this is NOT the inverse of the camera matrix, which looks at positive Z, whereas this looks at negative Z.
+     * @returns The view matrix, which can be used to transform world coordinates into the camera's view space for rendering.
+     */
+    getViewMatrix(): Mat4 {
+        const target = vec3.add(this.position, this.forward);
+        // lookAt provides the view matrix.
+        return mat4.lookAt(this.position, target, this.up);
+    }
+
+    private degreesToRadians(degrees: number): number {
+        return degrees * Math.PI / 180.0;
+    }
+}
+```
+
+### src/gaussianSplat.ts
+```
+import { quat, vec2, vec3, vec4, mat3, mat4, type Quat, type Vec3, type Vec4, type Mat3, type Mat4 } from "wgpu-matrix";
+
+export class GaussianSplat {
+    position: Vec3;
+    rotation: Vec4;
+    scale: Vec3;
+    color: Vec3;
+    opacity: number;
+    covariance: Mat3;
+    basis: Vec4;
+
+    constructor(
+        position: Vec3,
+        rotation: Vec4,
+        scale: Vec3,
+        color: Vec3,
+        opacity: number
+    ) {
+        this.position = position;
+        this.rotation = rotation;
+        this.scale = scale;
+        this.color = color;
+        this.opacity = opacity;
+
+        const rotMat = mat3.create();
+        const scaleMat = mat3.create();
+        const T = mat3.create();
+        const TTranspose = mat3.create();
+        this.basis = vec4.create(1, -1, -1, -1);
+        this.covariance = mat3.create();
+
+        // rotation is stored as [w, x, y, z], but quat functions expect [x, y, z, w]
+        const rotationQuat: Quat = quat.fromValues(this.rotation[1], this.rotation[2], this.rotation[3], this.rotation[0]);
+        quat.normalize(rotationQuat, rotationQuat);
+
+        mat3.fromQuat(rotationQuat, rotMat);
+        mat3.scaling3D(this.scale, scaleMat);
+
+        mat3.mul(rotMat, scaleMat, T);
+        mat3.transpose(T, TTranspose);
+        mat3.mul(T, TTranspose, this.covariance);
+        this.basis = vec4.create(1, -1, 1, 1);
+    }
+
+    public updateBasis(
+        projectionMatrix: Mat4,
+        viewMatrix: Mat4,
+        canvas: HTMLCanvasElement
+    ) {
+        const renderDimension = { x: canvas.clientWidth, y: canvas.clientHeight };
+        const focal = {
+            x: projectionMatrix[0] * renderDimension.x * 0.5,
+            y: projectionMatrix[5] * renderDimension.y * 0.5,
+        };
+
+        const viewCenter = vec4.transformMat4(
+            vec4.create(this.position[0], this.position[1], this.position[2], 1.0),
+            viewMatrix
+        );
+
+        const s = 1.0 / (viewCenter[2] * viewCenter[2]);
+
+        const jacobian = mat3.create(
+            focal.x / viewCenter[2], 0, -(focal.x * viewCenter[0]) * s,
+            0, focal.y / viewCenter[2], -(focal.y * viewCenter[1]) * s,
+            0, 0, 0
+        );
+
+        const W = mat3.transpose(mat3.fromMat4(viewMatrix));
+        const T = mat3.mul(W, jacobian);
+
+        const newC = mat3.mul(
+            mat3.transpose(T),
+            mat3.mul(this.covariance, T)
+        );
+
+        // The basis vectors are the eigenvectors of the covariance matrix, scaled by the square root of the eigenvalues (which represent the variance along those directions).
+        // Note that mat3 is actually padded to be 4x4 to comply with WebGPU standards, so we need to account for the 4th element in each column as garbage when indexing
+        const cov2Dv = vec3.create(newC[0], newC[1], newC[5]);
+
+        const a = cov2Dv[0];
+        const b = cov2Dv[1];
+        const d = cov2Dv[2];
+
+        const D = a * d - b * b;
+        const trace = a + d;
+        const traceOver2 = trace / 2;
+        const term2 = Math.sqrt(trace * trace / 4.0 - D);
+        const eigen1 = traceOver2 + term2;
+        const eigen2 = Math.max(traceOver2 - term2, 0);
+
+        const maxSplatRadius = 1024;
+
+        const eigenVector1 = vec2.normalize(vec2.fromValues(b, eigen1 - a));
+        const eigenVector2 = vec2.fromValues(eigenVector1[1], -eigenVector1[0]);
+
+        const basisVector1 = vec2.scale(
+            eigenVector1,
+            Math.min(Math.sqrt(eigen1) * 4, maxSplatRadius)
+        );
+
+        const basisVector2 = vec2.scale(
+            eigenVector2,
+            Math.min(Math.sqrt(eigen2) * 4, maxSplatRadius)
+        );
+
+        this.basis = vec4.create(
+            basisVector1[0],
+            basisVector1[1],
+            basisVector2[0],
+            basisVector2[1]
+        );
+    }
+}
+```
+
+### src/gaussianSplats.ts
+```
+import type { GaussianSplat } from "./gaussianSplat";
+import { vec4, type Mat4 } from "wgpu-matrix";
+import splatShader from "./shaders/splat3d.wgsl?raw";
+
+type SplatStorageBuffers = {
+    positions: GPUBuffer;
+    basis: GPUBuffer;
+    colors: GPUBuffer;
+};
+
+type SplatVertexBuffers = {
+    quad: GPUBuffer;
+    ids: GPUBuffer;
+};
+
+type SplatVertexLayouts = {
+    quad: GPUVertexBufferLayout;
+    ids: GPUVertexBufferLayout;
+};
+
+const QUAD_VERTEX_COUNT = 4;
+const FLOATS_PER_VEC4 = 4;
+
+const ALPHA_BLEND_COLOR_STATE: Omit<GPUColorTargetState, "format"> = {
+    blend: {
+        alpha: {
+            operation: "add",
+            srcFactor: "one",
+            dstFactor: "one-minus-src-alpha",
+        },
+        color: {
+            operation: "add",
+            srcFactor: "src-alpha",
+            dstFactor: "one-minus-src-alpha",
+        },
+    },
+};
+
+function createMappedBuffer(
+    device: GPUDevice,
+    data: Float32Array | Uint32Array,
+    usage: GPUBufferUsageFlags
+): GPUBuffer {
+    const buffer = device.createBuffer({
+        size: data.byteLength,
+        usage,
+        mappedAtCreation: true,
+    });
+
+    const TypedArray = data instanceof Float32Array ? Float32Array : Uint32Array;
+    new TypedArray(buffer.getMappedRange()).set(data);
+    buffer.unmap();
+
+    return buffer;
+}
+
+function createSplatBindGroupLayout(device: GPUDevice): GPUBindGroupLayout {
+    return device.createBindGroupLayout({
+        entries: [0, 1, 2].map((binding) => ({
+            binding,
+            visibility: GPUShaderStage.VERTEX,
+            buffer: { type: "read-only-storage" as GPUBufferBindingType },
+        })),
+    });
+}
+
+function createQuadVertexData(): Float32Array {
+    return new Float32Array([
+        1, 1,
+        -1, 1,
+        1, -1,
+        -1, -1,
+    ]);
+}
+
+function createSplatIdData(count: number): Uint32Array {
+    return Uint32Array.from({ length: count }, (_, i) => i);
+}
+
+function createQuadVertexLayout(): GPUVertexBufferLayout {
+    return {
+        arrayStride: 2 * Float32Array.BYTES_PER_ELEMENT,
+        stepMode: "vertex",
+        attributes: [
+            {
+                format: "float32x2",
+                offset: 0,
+                shaderLocation: 0,
+            },
+        ],
+    };
+}
+
+function createSplatIdLayout(): GPUVertexBufferLayout {
+    return {
+        arrayStride: Uint32Array.BYTES_PER_ELEMENT,
+        stepMode: "instance",
+        attributes: [
+            {
+                format: "uint32",
+                offset: 0,
+                shaderLocation: 1,
+            },
+        ],
+    };
+}
+
+function extractSplatPositions(splats: GaussianSplat[]): Float32Array {
+    return new Float32Array(
+        splats.flatMap((splat) => [
+            splat.position[0],
+            splat.position[1],
+            splat.position[2],
+            0.0,
+        ])
+    );
+}
+
+function extractSplatBasis(splats: GaussianSplat[]): Float32Array {
+    return new Float32Array(
+        splats.flatMap((splat) => [
+            splat.basis[0],
+            splat.basis[1],
+            splat.basis[2],
+            splat.basis[3],
+        ])
+    );
+}
+
+function extractSplatColors(splats: GaussianSplat[]): Float32Array {
+    return new Float32Array(
+        splats.flatMap((splat) => [
+            splat.color[0],
+            splat.color[1],
+            splat.color[2],
+            splat.opacity,
+        ])
+    );
+}
+
+export class GaussianSplats {
+    private readonly pipeline: GPURenderPipeline;
+    private readonly splatBindGroup: GPUBindGroup;
+    private readonly storageBuffers: SplatStorageBuffers;
+    private readonly vertexBuffers: SplatVertexBuffers;
+    private readonly splats: GaussianSplat[];
+    private readonly numSplats: number;
+
+    constructor(
+        device: GPUDevice,
+        gaussianSplats: GaussianSplat[],
+        globalBindGroupLayout: GPUBindGroupLayout,
+        preferredCanvasFormat: GPUTextureFormat
+    ) {
+        this.splats = gaussianSplats;
+        this.numSplats = gaussianSplats.length;
+
+        const shaderModule = device.createShaderModule({ code: splatShader });
+        const splatBindGroupLayout = createSplatBindGroupLayout(device);
+
+        this.storageBuffers = this.createStorageBuffers(device, gaussianSplats);
+        this.vertexBuffers = this.createVertexBuffers(device, gaussianSplats.length);
+        this.splatBindGroup = this.createSplatBindGroup(device, splatBindGroupLayout);
+        this.pipeline = this.createPipeline(
+            device,
+            shaderModule,
+            globalBindGroupLayout,
+            splatBindGroupLayout,
+            preferredCanvasFormat
+        );
+    }
+
+    public updateBasisBuffer(
+        device: GPUDevice,
+        projectionMatrix: Mat4,
+        viewMatrix: Mat4,
+        canvas: HTMLCanvasElement,
+        commandEncoder: GPUCommandEncoder
+    ): GPUBuffer {
+        this.updateSplatBasis(projectionMatrix, viewMatrix, canvas);
+
+        const basisData = extractSplatBasis(this.splats);
+        const stagingBuffer = createMappedBuffer(
+            device,
+            basisData,
+            GPUBufferUsage.COPY_SRC
+        );
+
+        commandEncoder.copyBufferToBuffer(
+            stagingBuffer,
+            0,
+            this.storageBuffers.basis,
+            0,
+            basisData.byteLength
+        );
+
+        return stagingBuffer;
+    }
+
+    public updateSplatIndexBuffer(
+        device: GPUDevice,
+        projectionMatrix: Mat4,
+        viewMatrix: Mat4,
+        commandEncoder: GPUCommandEncoder
+    ): GPUBuffer {
+        const sortedIndices = this.computeSortedSplatIndices(
+            projectionMatrix,
+            viewMatrix
+        );
+
+        const indexUpdateBuffer = createMappedBuffer(
+            device,
+            sortedIndices,
+            GPUBufferUsage.COPY_SRC
+        );
+
+        commandEncoder.copyBufferToBuffer(
+            indexUpdateBuffer,
+            0,
+            this.vertexBuffers.ids,
+            0,
+            sortedIndices.byteLength
+        );
+
+        return indexUpdateBuffer;
+    }
+
+    public render(
+        renderPass: GPURenderPassEncoder,
+        globalBindGroup: GPUBindGroup
+    ): void {
+        renderPass.setPipeline(this.pipeline);
+        renderPass.setBindGroup(0, globalBindGroup);
+        renderPass.setBindGroup(1, this.splatBindGroup);
+        renderPass.setVertexBuffer(0, this.vertexBuffers.quad);
+        renderPass.setVertexBuffer(1, this.vertexBuffers.ids);
+
+        for (let i = this.numSplats - 1; i >= 0; i--) {
+            renderPass.draw(QUAD_VERTEX_COUNT, 1, 0, i);
+        }
+    }
+
+    private createStorageBuffers(
+        device: GPUDevice,
+        splats: GaussianSplat[]
+    ): SplatStorageBuffers {
+        return {
+            positions: createMappedBuffer(
+                device,
+                extractSplatPositions(splats),
+                GPUBufferUsage.STORAGE | GPUBufferUsage.VERTEX
+            ),
+            basis: createMappedBuffer(
+                device,
+                extractSplatBasis(splats),
+                GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+            ),
+            colors: createMappedBuffer(
+                device,
+                extractSplatColors(splats),
+                GPUBufferUsage.STORAGE
+            ),
+        };
+    }
+
+    private createVertexBuffers(
+        device: GPUDevice,
+        splatCount: number
+    ): SplatVertexBuffers {
+        return {
+            quad: createMappedBuffer(
+                device,
+                createQuadVertexData(),
+                GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST
+            ),
+            ids: createMappedBuffer(
+                device,
+                createSplatIdData(splatCount),
+                GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST
+            ),
+        };
+    }
+
+    private createSplatBindGroup(
+        device: GPUDevice,
+        layout: GPUBindGroupLayout
+    ): GPUBindGroup {
+        return device.createBindGroup({
+            layout,
+            entries: [
+                { binding: 0, resource: { buffer: this.storageBuffers.positions } },
+                { binding: 1, resource: { buffer: this.storageBuffers.basis } },
+                { binding: 2, resource: { buffer: this.storageBuffers.colors } },
+            ],
+        });
+    }
+
+    private createPipeline(
+        device: GPUDevice,
+        shaderModule: GPUShaderModule,
+        globalBindGroupLayout: GPUBindGroupLayout,
+        splatBindGroupLayout: GPUBindGroupLayout,
+        preferredCanvasFormat: GPUTextureFormat
+    ): GPURenderPipeline {
+        const vertexLayouts: SplatVertexLayouts = {
+            quad: createQuadVertexLayout(),
+            ids: createSplatIdLayout(),
+        };
+
+        return device.createRenderPipeline({
+            layout: device.createPipelineLayout({
+                bindGroupLayouts: [globalBindGroupLayout, splatBindGroupLayout],
+            }),
+            vertex: {
+                module: shaderModule,
+                entryPoint: "vs_main",
+                buffers: [vertexLayouts.quad, vertexLayouts.ids],
+            },
+            fragment: {
+                module: shaderModule,
+                entryPoint: "fs_main",
+                targets: [
+                    {
+                        ...ALPHA_BLEND_COLOR_STATE,
+                        format: preferredCanvasFormat,
+                    },
+                ],
+            },
+            primitive: {
+                topology: "triangle-strip",
+                frontFace: "ccw",
+                cullMode: "none",
+            },
+        });
+    }
+
+    private updateSplatBasis(
+        projectionMatrix: Mat4,
+        viewMatrix: Mat4,
+        canvas: HTMLCanvasElement
+    ): void {
+        for (const splat of this.splats) {
+            splat.updateBasis(projectionMatrix, viewMatrix, canvas);
+        }
+    }
+
+    private computeSortedSplatIndices(
+        projectionMatrix: Mat4,
+        viewMatrix: Mat4
+    ): Uint32Array {
+        const distances = this.splats.map((splat) => {
+            const position = vec4.fromValues(
+                splat.position[0],
+                splat.position[1],
+                splat.position[2],
+                1.0
+            );
+
+            const viewPosition = vec4.transformMat4(position, viewMatrix);
+            const projectedPosition = vec4.transformMat4(viewPosition, projectionMatrix);
+
+            return projectedPosition[2] / projectedPosition[3];
+        });
+
+        const indices = Array.from({ length: distances.length }, (_, i) => i);
+        indices.sort((a, b) => distances[a] - distances[b]);
+
+        return new Uint32Array(indices);
+    }
+}
+```
+
+### src/main.ts
+```
+import { Scene } from "./scene";
+import Renderer from "./renderer";
+
+const bootstrap = async (): Promise<void> => {
+    const canvas = document.getElementById("gfxCanvas") as HTMLCanvasElement | null;
+    if (!canvas) {
+        throw new Error("Canvas element 'gfxCanvas' not found");
+    }
+
+    canvas.width = canvas.height = 1200;
+
+    const scene = new Scene();
+    const renderer = new Renderer(canvas, scene);
+
+    try {
+        await renderer.start();
+    } catch (e) {
+        console.error("Failed to start renderer:", e);
+        throw e;
+    }
+};
+
+bootstrap();
+```
+
+### src/plyProcessor.ts
+```
+import { vec3, vec4, type Vec3, type Vec4 } from "wgpu-matrix";
+import { GaussianSplat } from "./gaussianSplat";
+
+export class PlyProcessor {
+    /* Variables */
+    private static readonly PLY_KEYWORDS = {
+        MAGIC:          'ply',
+        FORMAT:         'format',
+        ELEMENT_VERTEX: 'element',
+        PROPERTY:       'property',
+        COMMENT:        'comment',
+        END_HEADER:     'end_header\n',
+    } as const;
+
+    private static readonly PLY_TYPES: Readonly<Record<string, {
+        size: number;
+        read: (dataView: DataView, offset: number, littleEndian: boolean) => number;
+    }>> = {
+        float:   { size: 4, read: (dv, o, le) => dv.getFloat32(o, le) },
+        float32: { size: 4, read: (dv, o, le) => dv.getFloat32(o, le) },
+        float64: { size: 8, read: (dv, o, le) => dv.getFloat64(o, le) },
+        double:  { size: 8, read: (dv, o, le) => dv.getFloat64(o, le) },
+        char:    { size: 1, read: (dv, o)     => dv.getInt8(o) },   // endian irrelevant for 1-byte types
+        uchar:   { size: 1, read: (dv, o)     => dv.getUint8(o) },  // endian irrelevant for 1-byte types
+        int8:    { size: 1, read: (dv, o)     => dv.getInt8(o) }, // endian irrelevant for 1-byte types
+        uint8:   { size: 1, read: (dv, o)     => dv.getUint8(o) }, // endian irrelevant for 1-byte types
+        int16:   { size: 2, read: (dv, o, le) => dv.getInt16(o, le) },
+        uint16:  { size: 2, read: (dv, o, le) => dv.getUint16(o, le) },
+        int32:   { size: 4, read: (dv, o, le) => dv.getInt32(o, le) },
+        uint32:  { size: 4, read: (dv, o, le) => dv.getUint32(o, le) },
+    };
+
+    private static readonly PLY_FORMAT = {
+        BinaryLittleEndian: 'binary_little_endian',
+        BinaryBigEndian:    'binary_big_endian',
+        Ascii:              'ascii',
+    } as const;
+
+    /* The normalization constant for the degree-0, 0 order spheerical harmonic basis function
+     * This is calculated as Y_0^0 = 1 / (2 * sqrt(π))
+     * TODO: We only use Y_0 here so we renders view-independent color. We should support degree-3 sphereical harmonics
+     * similar to the original 3DGS implementation. This would make things more complicated since we can
+     * no longer bake color at parse time, and would require a GPU efficient solution based on viewing angle
+     */
+    private static readonly SH_C0 = 0.28209479177387814;
+
+    private header: string[] = [];
+    private format: string = "";
+    private splatCount: number = 0;
+    private properties: { name: string; type: string }[] = [];
+    private headerLength: number = 0;
+    private gaussianSplats: GaussianSplat[] = [];
+
+    /* Methods */
+    static getTypeSize(type: string): number {
+        return PlyProcessor.PLY_TYPES[type]?.size 
+            ?? (() => { throw new Error(`Unknown type: ${type}`); })();
+    }
+
+    static readBinaryValue(dataView: DataView, offset: number, type: string, littleEndian: boolean): number {
+        return PlyProcessor.PLY_TYPES[type]?.read(dataView, offset, littleEndian) 
+            ?? (() => { throw new Error(`Unsupported binary type: ${type}`); })();
+    }
+
+    getGaussianSplats(): GaussianSplat[] {
+        return this.gaussianSplats;
+    }
+
+    async parsePlyFileAndPopulateGaussianSplats(file: File) {
+        const buffer = await file.arrayBuffer();
+        const bytes = new Uint8Array(buffer);
+
+        // Search raw bytes for the 'end_header\n'
+        const endHeaderBytes = new TextEncoder().encode(PlyProcessor.PLY_KEYWORDS.END_HEADER);
+
+        let headerEndByteIndex = -1;
+
+        outerLoop: for (let i = 0; i <= bytes.length - endHeaderBytes.length; ++i) {
+            for (let j = 0; j < endHeaderBytes.length; ++j) {
+                if (bytes[i+j] !== endHeaderBytes[j]) {
+                    continue outerLoop;
+                }
+            }
+
+            headerEndByteIndex = i;
+            break;
+        }
+
+        if (headerEndByteIndex === -1) {
+            throw new Error("Invalid PLY file: Cannot find end of header");
+        }
+
+        this.headerLength = headerEndByteIndex +  endHeaderBytes.length;
+
+        // Decode the header portion of the file
+        const decoder = new TextDecoder();
+        const headerText = decoder.decode(bytes.subarray(0, headerEndByteIndex));
+        const headerLines: string[] = headerText.split("\n").map(line => line.trim());
+        
+        let headerLineIndex = 0;
+        if (headerLines[headerLineIndex] !== PlyProcessor.PLY_KEYWORDS.MAGIC) {
+            throw new Error(`Invalid PLY file: Missing ${PlyProcessor.PLY_KEYWORDS.MAGIC} header`);
+        }
+
+        headerLineIndex++;
+
+        while (headerLineIndex < headerLines.length) {
+            const line = headerLines[headerLineIndex];
+            this.header.push(line);
+
+            if (line.startsWith(PlyProcessor.PLY_KEYWORDS.FORMAT)) {
+                this.format = line.split(' ')[1];
+            } else if (line.startsWith(PlyProcessor.PLY_KEYWORDS.ELEMENT_VERTEX)) {
+                this.splatCount = parseInt(line.split(' ')[2]);
+            } else if (line.startsWith(PlyProcessor.PLY_KEYWORDS.PROPERTY)) {
+                const parts = line.split(' ');
+                this.properties.push({ name: parts[2], type: parts[1] });
+            }
+
+            headerLineIndex++;
+        }
+
+        // Validate that all required properties are present
+        const requiredProps = ['x', 'y', 'z', 'rot_0', 'rot_1', 'rot_2', 'rot_3', 'scale_0', 'scale_1', 'scale_2', 'f_dc_0', 'f_dc_1', 'f_dc_2', 'opacity'];
+        const propNames = this.properties.map(p => p.name);
+
+        for (const prop of requiredProps) {
+            if (!propNames.includes(prop)) {
+                throw new Error(`Invalid PLY file: Missing required property '${prop}'`);
+            }
+        }
+
+        // Parse splats
+        if (this.format === PlyProcessor.PLY_FORMAT.BinaryLittleEndian || this.format === PlyProcessor.PLY_FORMAT.BinaryBigEndian) {
+            const littleEndian = this.format === PlyProcessor.PLY_FORMAT.BinaryLittleEndian;
+            this.gaussianSplats = this.parseSplatsFromBinary(buffer, littleEndian);
+        } else if (this.format === PlyProcessor.PLY_FORMAT.Ascii) {
+            throw new Error(`Unsupported PLY format: ${this.format}`);
+        } else {
+            throw new Error(`Unknown PLY format: ${this.format}`);
+        }
+    }
+
+    private parseSplatsFromBinary(buffer: ArrayBuffer, littleEndian: boolean) {
+        const dataView = new DataView(buffer);
+        const splats: GaussianSplat[] = new Array(this.splatCount);
+
+        // Pre-compute property byte offsets once, outside the loop
+        const propOffsets: number[] = [];
+        let stride = 0;
+        for (const prop of this.properties) {
+            propOffsets.push(stride);
+            stride += PlyProcessor.getTypeSize(prop.type);
+        }
+
+        // Build a lookup map for property index by name
+        const propIndex = new Map(this.properties.map((p, i) => [p.name, i]));
+        const get = (base: number, name: string) => {
+            const i = propIndex.get(name)!;
+            return PlyProcessor.readBinaryValue(dataView, base + propOffsets[i], this.properties[i].type, littleEndian);
+        };
+
+        let base = this.headerLength;
+        for (let v = 0; v < this.splatCount; v++, base += stride) {
+            splats[v] = new GaussianSplat(
+                vec3.create(
+                    get(base, 'x'),
+                    get(base, 'y'),
+                    get(base, 'z')
+                ),
+                vec4.create(
+                    get(base, 'rot_0'),
+                    get(base, 'rot_1'),
+                    get(base, 'rot_2'),
+                    get(base, 'rot_3')
+                ),
+                vec3.create(
+                    Math.exp(get(base, 'scale_0')),
+                    Math.exp(get(base, 'scale_1')),
+                    Math.exp(get(base, 'scale_2'))
+                ),
+                vec3.create(
+                    0.5 + PlyProcessor.SH_C0 * get(base, 'f_dc_0'),
+                    0.5 + PlyProcessor.SH_C0 * get(base, 'f_dc_1'),
+                    0.5 + PlyProcessor.SH_C0 * get(base, 'f_dc_2')
+                ),
+                1.0 / (1.0 + Math.exp(-get(base, 'opacity')))
+            );
+        }
+
+        return splats;
+    }
+}
+```
+
+### src/points.ts
+```
+import type { GaussianSplat } from "./gaussianSplat";
+import point_shader from "./shaders/point.wgsl?raw";
+
+function createVertexBuffer(device: GPUDevice, data: Float32Array): GPUBuffer {
+    const buffer = device.createBuffer({
+        size: data.byteLength,
+        usage: GPUBufferUsage.VERTEX,
+        mappedAtCreation: true,
+    });
+    new Float32Array(buffer.getMappedRange()).set(data);
+    buffer.unmap();
+    return buffer;
+}
+
+function makeBufferLayout(
+    shaderLocation: number,
+    format: GPUVertexFormat,
+    componentCount: number
+): GPUVertexBufferLayout {
+    return {
+        attributes: [{ shaderLocation, format, offset: 0 }],
+        arrayStride: Float32Array.BYTES_PER_ELEMENT * componentCount,
+        stepMode: "vertex",
+    };
+}
+
+export class Points {
+    private pipeline: GPURenderPipeline;
+    private positionBuffer: GPUBuffer;
+    private colorBuffer: GPUBuffer;
+    private opacityBuffer: GPUBuffer;
+    private numVertices: number;
+
+    constructor(
+        device: GPUDevice,
+        gaussianSplats: GaussianSplat[],
+        globalBindGroupLayout: GPUBindGroupLayout,
+        preferredCanvasFormat: GPUTextureFormat
+    ) {
+        this.numVertices = gaussianSplats.length;
+
+        const positions = new Float32Array(gaussianSplats.flatMap(splat => [splat.position[0], splat.position[1], splat.position[2]]));      
+        const colors = new Float32Array(gaussianSplats.flatMap(_ => [0, 1, 0])); // defaulted to green
+        const opacities = new Float32Array(gaussianSplats.length).fill(1); // default to opaque
+
+        this.positionBuffer = createVertexBuffer(device, positions);
+        this.colorBuffer = createVertexBuffer(device, colors);
+        this.opacityBuffer = createVertexBuffer(device, opacities);
+
+        const shaderModule = device.createShaderModule({ code: point_shader });
+
+        this.pipeline = device.createRenderPipeline({
+            layout: device.createPipelineLayout({
+                bindGroupLayouts: [globalBindGroupLayout],
+            }),
+            vertex: {
+                module: shaderModule,
+                entryPoint: "vs_main",
+                buffers: [
+                    makeBufferLayout(0, "float32x3", 3), // position
+                    makeBufferLayout(1, "float32x3", 3), // color
+                    makeBufferLayout(2, "float32", 1), // opacity
+                ],
+            },
+            fragment: {
+                module: shaderModule,
+                entryPoint: "fs_main",
+                targets: [{ format: preferredCanvasFormat }],
+            },
+            primitive: {
+                topology: "point-list",
+                frontFace: "ccw",
+                cullMode: "none",
+            },
+        });
+    }
+
+    public render(
+        renderPass: GPURenderPassEncoder,
+        viewParamsBindGroup: GPUBindGroup
+    ): void {
+        renderPass.setPipeline(this.pipeline);
+        renderPass.setBindGroup(0, viewParamsBindGroup);
+        renderPass.setVertexBuffer(0, this.positionBuffer);
+        renderPass.setVertexBuffer(1, this.colorBuffer);
+        renderPass.setVertexBuffer(2, this.opacityBuffer);
+        renderPass.draw(this.numVertices, 1);
+    }
+}
+```
+
+### src/renderer.ts
+```
+import { vec3, mat4, type Vec3, type Mat4 } from "wgpu-matrix";
+import { PlyProcessor } from "./plyProcessor";
+import { Scene } from "./scene";
+import { GaussianSplats } from "./gaussianSplats";
+import { Points } from "./points";
+
+type GlobalBuffers = {
+    view: GPUBuffer;
+    projection: GPUBuffer;
+    light: GPUBuffer;
+    screenSize: GPUBuffer;
+};
+
+type StagingBuffers = {
+    view: GPUBuffer;
+    projection: GPUBuffer;
+    light: GPUBuffer;
+    screenSize: GPUBuffer;
+};
+
+export default class Renderer {
+    private static readonly PLY_FILE_NAME = "chips_and_pop.ply";
+    private static readonly FOV_Y = 1.4;
+    private static readonly NEAR = 0.1;
+    private static readonly FAR = 1000;
+    private static readonly FLOATS_PER_LIGHT = 4;
+    private static readonly SCREEN_SIZE_FLOATS = 4;
+    private static readonly MAT4_FLOATS = 16;
+
+    canvas: HTMLCanvasElement;
+    scene: Scene;
+
+    adapter!: GPUAdapter;
+    device!: GPUDevice;
+    queue!: GPUQueue;
+    context!: GPUCanvasContext;
+    canvasFormat!: GPUTextureFormat;
+
+    globalBindGroupLayout!: GPUBindGroupLayout;
+    globalBindGroup!: GPUBindGroup;
+    renderPassDescriptor!: GPURenderPassDescriptor;
+
+    buffers!: GlobalBuffers;
+    stagingBuffers!: StagingBuffers;
+    gaussianSplats!: GaussianSplats;
+    points!: Points;
+    lastCameraPosition!: Vec3;
+
+    constructor(canvas: HTMLCanvasElement, scene: Scene) {
+        this.canvas = canvas;
+        this.scene = scene;
+    }
+
+    async start(): Promise<void> {
+        const initialized = await this.initializeWebGpu();
+        if (!initialized) return;
+
+        await this.initializeResources();
+        await this.renderLoop();
+    }
+
+    private async initializeWebGpu(): Promise<boolean> {
+        try {
+            if (!navigator.gpu) {
+                console.error("WebGPU is not available or supported");
+                return false;
+            }
+
+            const adapter = await navigator.gpu.requestAdapter();
+            if (!adapter) {
+                console.error("GPUAdapter not found");
+                return false;
+            }
+            this.adapter = adapter;
+
+            const device = await this.adapter.requestDevice();
+            if (!device) {
+                console.error("GPUDevice not found");
+                return false;
+            }
+            this.device = device;
+            this.queue = device.queue;
+
+            const context = this.canvas.getContext("webgpu");
+            if (!context) {
+                console.error("GPUCanvasContext not found");
+                return false;
+            }
+            this.context = context;
+
+            this.canvasFormat = navigator.gpu.getPreferredCanvasFormat();
+            this.context.configure({
+                device: this.device,
+                format: this.canvasFormat,
+                usage: GPUTextureUsage.RENDER_ATTACHMENT,
+                alphaMode: "opaque",
+            });
+
+            return true;
+        } catch (error) {
+            console.error("Failed to initialize WebGPU", error);
+            return false;
+        }
+    }
+
+    private async initializeResources(): Promise<void> {
+        this.buffers = this.createGlobalBuffers();
+        this.stagingBuffers = this.createStagingBuffers();
+        this.globalBindGroupLayout = this.createGlobalBindGroupLayout();
+        this.globalBindGroup = this.createGlobalBindGroup();
+        this.gaussianSplats = await this.createGaussianSplats();
+        this.points = await this.createPoints();
+        this.renderPassDescriptor = this.createRenderPassDescriptor();
+        this.lastCameraPosition = vec3.create(Infinity, Infinity, Infinity);
+    }
+
+    private createGlobalBuffers(): GlobalBuffers {
+        return {
+            view: this.createBuffer(
+                "View Matrix Buffer",
+                Renderer.MAT4_FLOATS * Float32Array.BYTES_PER_ELEMENT,
+                GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+            ),
+            projection: this.createBuffer(
+                "Projection Matrix Buffer",
+                Renderer.MAT4_FLOATS * Float32Array.BYTES_PER_ELEMENT,
+                GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+            ),
+            light: this.createBuffer(
+                "Light Buffer",
+                this.getLightBufferSize(),
+                GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+            ),
+            screenSize: this.createBuffer(
+                "Screen Size Buffer",
+                Renderer.SCREEN_SIZE_FLOATS * Float32Array.BYTES_PER_ELEMENT,
+                GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+            ),
+        };
+    }
+
+    private createStagingBuffers(): StagingBuffers {
+        return {
+            view: this.createBuffer(
+                "View Matrix Staging Buffer",
+                Renderer.MAT4_FLOATS * Float32Array.BYTES_PER_ELEMENT,
+                GPUBufferUsage.MAP_WRITE | GPUBufferUsage.COPY_SRC
+            ),
+            projection: this.createBuffer(
+                "Projection Matrix Staging Buffer",
+                Renderer.MAT4_FLOATS * Float32Array.BYTES_PER_ELEMENT,
+                GPUBufferUsage.MAP_WRITE | GPUBufferUsage.COPY_SRC
+            ),
+            light: this.createBuffer(
+                "Light Staging Buffer",
+                this.getLightBufferSize(),
+                GPUBufferUsage.MAP_WRITE | GPUBufferUsage.COPY_SRC
+            ),
+            screenSize: this.createBuffer(
+                "Screen Size Staging Buffer",
+                Renderer.SCREEN_SIZE_FLOATS * Float32Array.BYTES_PER_ELEMENT,
+                GPUBufferUsage.MAP_WRITE | GPUBufferUsage.COPY_SRC
+            ),
+        };
+    }
+
+    private createBuffer(
+        label: string,
+        size: number,
+        usage: GPUBufferUsageFlags
+    ): GPUBuffer {
+        return this.device.createBuffer({
+            label,
+            size,
+            usage,
+        });
+    }
+
+    private getLightBufferSize(): number {
+        return (
+            this.scene.lights.length *
+            Renderer.FLOATS_PER_LIGHT *
+            Float32Array.BYTES_PER_ELEMENT
+        );
+    }
+
+    private createGlobalBindGroupLayout(): GPUBindGroupLayout {
+        return this.device.createBindGroupLayout({
+            entries: [
+                {
+                    binding: 0,
+                    visibility: GPUShaderStage.VERTEX,
+                    buffer: { type: "uniform" },
+                },
+                {
+                    binding: 1,
+                    visibility: GPUShaderStage.VERTEX,
+                    buffer: { type: "uniform" },
+                },
+                {
+                    binding: 2,
+                    visibility: GPUShaderStage.VERTEX,
+                    buffer: { type: "read-only-storage" },
+                },
+                {
+                    binding: 3,
+                    visibility: GPUShaderStage.VERTEX,
+                    buffer: { type: "uniform" },
+                },
+            ],
+        });
+    }
+
+    private createGlobalBindGroup(): GPUBindGroup {
+        return this.device.createBindGroup({
+            layout: this.globalBindGroupLayout,
+            entries: [
+                { binding: 0, resource: { buffer: this.buffers.view } },
+                { binding: 1, resource: { buffer: this.buffers.projection } },
+                { binding: 2, resource: { buffer: this.buffers.light } },
+                { binding: 3, resource: { buffer: this.buffers.screenSize } },
+            ],
+        });
+    }
+
+    private async createGaussianSplats(): Promise<GaussianSplats> {
+        const response = await fetch(`./assets/${Renderer.PLY_FILE_NAME}`);
+        const blob = await response.blob();
+        const file = new File([blob], Renderer.PLY_FILE_NAME);
+
+        const parser = new PlyProcessor();
+        await parser.parsePlyFileAndPopulateGaussianSplats(file);
+
+        return new GaussianSplats(
+            this.device,
+            parser.getGaussianSplats(),
+            this.globalBindGroupLayout,
+            this.canvasFormat
+        );
+    }
+
+    private async createPoints(): Promise<Points> {
+        // const pointsResponse = await fetch('./assets/points.json');
+        // const pointsData = await pointsResponse.json();
+        const response = await fetch(`./assets/${Renderer.PLY_FILE_NAME}`);
+        const blob = await response.blob();
+        const file = new File([blob], Renderer.PLY_FILE_NAME);
+
+        const parser = new PlyProcessor();
+        await parser.parsePlyFileAndPopulateGaussianSplats(file);
+
+        return new Points(
+            this.device,
+            parser.getGaussianSplats(),
+            this.globalBindGroupLayout,
+            this.canvasFormat
+        );
+    }
+
+    private createRenderPassDescriptor(): GPURenderPassDescriptor {
+        return {
+            colorAttachments: [
+                {
+                    view: this.context.getCurrentTexture().createView(),
+                    loadOp: "clear",
+                    clearValue: { r: 0, g: 0, b: 0, a: 1 },
+                    storeOp: "store",
+                },
+            ],
+        };
+    }
+
+    private getProjectionMatrix(): Mat4 {
+        return mat4.perspective(
+            Renderer.FOV_Y,
+            this.canvas.width / this.canvas.height,
+            Renderer.NEAR,
+            Renderer.FAR
+        );
+    }
+
+    private updateCameraTracking(): boolean {
+        if (vec3.equalsApproximately(this.lastCameraPosition, this.scene.camera.position)) {
+            return false;
+        }
+
+        this.lastCameraPosition = vec3.clone(this.scene.camera.position);
+        return true;
+    }
+
+    private async updateGlobalStagingBuffers(
+        viewMatrix: Mat4,
+        projectionMatrix: Mat4
+    ): Promise<void> {
+        await this.writeToStagingBuffer(this.stagingBuffers.view, viewMatrix);
+        await this.writeToStagingBuffer(this.stagingBuffers.projection, projectionMatrix);
+        await this.writeToStagingBuffer(this.stagingBuffers.light, this.getLightData());
+        await this.writeToStagingBuffer(
+            this.stagingBuffers.screenSize,
+            this.getScreenSizeData()
+        );
+    }
+
+    private async writeToStagingBuffer(
+        buffer: GPUBuffer,
+        data: Float32Array<ArrayBufferLike>
+    ): Promise<void> {
+        await buffer.mapAsync(GPUMapMode.WRITE);
+        new Float32Array(buffer.getMappedRange()).set(data);
+        buffer.unmap();
+    }
+
+    private getLightData(): Float32Array {
+        const lightData = new Float32Array(
+            this.scene.lights.length * Renderer.FLOATS_PER_LIGHT
+        );
+
+        for (let i = 0; i < this.scene.lights.length; i++) {
+            const light = this.scene.lights[i];
+            const offset = i * Renderer.FLOATS_PER_LIGHT;
+
+            lightData[offset + 0] = light.position[0];
+            lightData[offset + 1] = light.position[1];
+            lightData[offset + 2] = light.position[2];
+            lightData[offset + 3] = light.padding;
+        }
+
+        return lightData;
+    }
+
+    private getScreenSizeData(): Float32Array {
+        return new Float32Array([this.canvas.width, this.canvas.height, 0, 0]);
+    }
+
+    private copyGlobalBuffers(commandEncoder: GPUCommandEncoder): void {
+        commandEncoder.copyBufferToBuffer(
+            this.stagingBuffers.view,
+            0,
+            this.buffers.view,
+            0,
+            Renderer.MAT4_FLOATS * Float32Array.BYTES_PER_ELEMENT
+        );
+
+        commandEncoder.copyBufferToBuffer(
+            this.stagingBuffers.projection,
+            0,
+            this.buffers.projection,
+            0,
+            Renderer.MAT4_FLOATS * Float32Array.BYTES_PER_ELEMENT
+        );
+
+        commandEncoder.copyBufferToBuffer(
+            this.stagingBuffers.light,
+            0,
+            this.buffers.light,
+            0,
+            this.getLightBufferSize()
+        );
+
+        commandEncoder.copyBufferToBuffer(
+            this.stagingBuffers.screenSize,
+            0,
+            this.buffers.screenSize,
+            0,
+            Renderer.SCREEN_SIZE_FLOATS * Float32Array.BYTES_PER_ELEMENT
+        );
+    }
+
+    private updateCurrentRenderTarget(): void {
+        const colorAttachment = this
+            .renderPassDescriptor.colorAttachments?.[0] as GPURenderPassColorAttachment;
+
+        colorAttachment.view = this.context.getCurrentTexture().createView();
+    }
+
+    private updatePerformanceLabel(frameRenderStart: number): void {
+        const performanceLabel = document.getElementById("render-time");
+        if (!performanceLabel) return;
+
+        const frameRenderEnd = performance.now();
+        performanceLabel.innerText = (frameRenderEnd - frameRenderStart).toFixed(2);
+    }
+
+    private renderLoop = async (): Promise<void> => {
+        const frameRenderStart = performance.now();
+
+        const viewMatrix = this.scene.camera.getViewMatrix();
+        const projectionMatrix = this.getProjectionMatrix();
+        const shouldUpdateOrder = this.updateCameraTracking();
+
+        await this.updateGlobalStagingBuffers(viewMatrix, projectionMatrix);
+        this.updateCurrentRenderTarget();
+
+        const commandEncoder = this.device.createCommandEncoder();
+        this.copyGlobalBuffers(commandEncoder);
+
+        const basisUpdateBuffer = this.gaussianSplats.updateBasisBuffer(
+            this.device,
+            projectionMatrix,
+            viewMatrix,
+            this.canvas,
+            commandEncoder
+        );
+
+        let splatIndexBuffer: GPUBuffer | null = null;
+        if (shouldUpdateOrder) {
+            splatIndexBuffer = this.gaussianSplats.updateSplatIndexBuffer(
+                this.device,
+                projectionMatrix,
+                viewMatrix,
+                commandEncoder
+            );
+        }
+
+        const renderPass = commandEncoder.beginRenderPass(this.renderPassDescriptor);
+        this.gaussianSplats.render(renderPass, this.globalBindGroup);
+        // this.points.render(renderPass, this.globalBindGroup);
+        renderPass.end();
+
+        this.queue.submit([commandEncoder.finish()]);
+
+        this.queue.onSubmittedWorkDone().then(() => {
+            basisUpdateBuffer.destroy();
+            splatIndexBuffer?.destroy();
+            this.updatePerformanceLabel(frameRenderStart);
+        });
+
+        requestAnimationFrame(this.renderLoop);
+    };
+
+    cleanup(): void {
+        this.buffers.view.destroy();
+        this.buffers.projection.destroy();
+        this.buffers.light.destroy();
+        this.buffers.screenSize.destroy();
+
+        this.stagingBuffers.view.destroy();
+        this.stagingBuffers.projection.destroy();
+        this.stagingBuffers.light.destroy();
+        this.stagingBuffers.screenSize.destroy();
+    }
+}
+```
+
+### src/scene.ts
+```
+import { vec3, type Vec3 } from "wgpu-matrix";
+import { Camera } from "./camera";
+
+export class Light {
+    position: Vec3;
+    padding = 0.0;
+    constructor(position: Vec3) {
+        this.position = vec3.clone(position);
+    }
+}
+
+export class Scene {
+    camera: Camera;
+    lights: Light[] = [];
+    private isDragging = false;
+
+    constructor() {
+        this.camera = new Camera(vec3.create(-1, 0, 0), 0, 0);
+        this.lights.push(new Light(vec3.create(11, -15, -12)));
+
+        this.setupInput();
+    }
+
+    private setupInput() {
+        const canvas = document.getElementById("gfxCanvas") as HTMLCanvasElement;
+        if (!canvas) {
+            console.warn("Canvas not found");
+            return;
+        }
+
+        canvas.tabIndex = 1;
+        canvas.focus();
+
+        canvas.addEventListener("mousedown", (e) => {
+            if (e.button !== 0) return;  // Left click only
+            this.isDragging = true;
+            canvas.requestPointerLock();
+            e.preventDefault();
+        });
+
+        document.addEventListener("mouseup", (e) => {
+            if (e.button === 0) {  // Left button release
+                this.isDragging = false;
+                document.exitPointerLock();
+            }
+        });
+
+        document.addEventListener("mousemove", (e) => {
+            if (!this.isDragging) return;
+
+            const sensitivity = 0.3;
+            const deltaX = e.movementX * sensitivity;
+            const deltaY = e.movementY * sensitivity;
+
+            this.camera.euler[2] += deltaX;
+            this.camera.euler[1] += deltaY;
+            this.camera.euler[1] = Math.max(-85, Math.min(85, this.camera.euler[1]));
+            this.camera.update();
+        });
+
+        document.addEventListener("keydown", (e) => {
+            const speed = 0.25;
+            switch (e.code) {
+                case "KeyW": this.camera.pan(speed, 0, 0); break;
+                case "KeyS": this.camera.pan(-speed, 0, 0); break;
+                case "KeyA": this.camera.pan(0, -speed, 0); break;
+                case "KeyD": this.camera.pan(0, speed, 0); break;
+                case "KeyQ": this.camera.pan(0, 0, -speed); break;
+                case "KeyE": this.camera.pan(0, 0, speed); break;
+            }
+        });
+
+        // Light controls
+        const lightInputs = ["lightX", "lightY", "lightZ"] as const;
+        lightInputs.forEach((id, i) => {
+            const input = document.getElementById(id) as HTMLInputElement;
+            if (input) {
+                input.value = this.lights[0].position[i].toFixed(1);
+                input.addEventListener("input", () => {
+                    this.lights[0].position[i] = parseFloat(input.value) || 0;
+                });
+            }
+        });
+    }
+}
+```
+
+### src/shaders/point.wgsl
+```
+@group(0) @binding(0) var<uniform> view: mat4x4<f32>;
+@group(0) @binding(1) var<uniform> projection: mat4x4<f32>;
+
+struct VertexOutput {
+    @builtin(position) clipPosition: vec4<f32>,
+    @location(0) color: vec4<f32>,
+};
+
+@vertex
+fn vs_main(
+    @location(0) inPos: vec3<f32>,
+    @location(1) color: vec3<f32>,
+    @location(2) opacity: f32
+) -> VertexOutput {
+    var out: VertexOutput;
+    out.color = vec4<f32>(color, opacity);
+    out.clipPosition = projection * view * vec4<f32>(inPos, 1.0);
+    return out;
+}
+
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    return in.color;
+}
+```
+
+### src/shaders/splat3d.wgsl
+```
+@group(0) @binding(0)
+var<uniform> uView: mat4x4<f32>;
+
+@group(0) @binding(1)
+var<uniform> uProjection: mat4x4<f32>;
+
+@group(0) @binding(2)
+var<storage, read> uLights: array<vec4<f32>>;
+
+@group(0) @binding(3)
+var<uniform> uScreenSize: vec4<f32>;
+
+@group(1) @binding(0)
+var<storage, read> inCentroids: array<vec3<f32>>;
+
+@group(1) @binding(1)
+var<storage, read> inBasis: array<vec4<f32>>;
+
+@group(1) @binding(2)
+var<storage, read> inColors: array<vec4<f32>>;
+
+struct VertexInput {
+    @location(0) quadPos: vec2<f32>,
+    @location(1) instanceId: u32,
+};
+
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) localCoord: vec2<f32>,
+    @location(1) color: vec4<f32>,
+};
+
+fn viewport_to_ndc_scale(screenSize: vec2<f32>) -> vec2<f32> {
+    return vec2<f32>(2.0 / screenSize.x, 2.0 / screenSize.y);
+}
+
+fn gaussian_alpha(coord: vec2<f32>, sigma: f32) -> f32 {
+    let r2 = dot(coord, coord);
+    let sigma2 = sigma * sigma;
+    let norm = 1.0 / (sigma * sqrt(2.0 * 3.14));
+    return norm * exp(-0.5 * r2 / sigma2);
+}
+
+@vertex
+fn vs_main(in: VertexInput) -> VertexOutput {
+    var out: VertexOutput;
+
+    let centroid = inCentroids[in.instanceId];
+    let basis = inBasis[in.instanceId];
+    let color = inColors[in.instanceId];
+
+    let clipCenter = uProjection * uView * vec4<f32>(centroid, 1.0);
+    let ndcCenter = clipCenter.xyz / clipCenter.w;
+
+    let basisScale = viewport_to_ndc_scale(uScreenSize.xy);
+    let basisOffset =
+        in.quadPos.x * basis.xy +
+        in.quadPos.y * basis.zw;
+    let ndcOffset = basisOffset * basisScale;
+
+    out.localCoord = in.quadPos;
+    out.color = color;
+    out.position = vec4<f32>(
+        (ndcCenter.xy + ndcOffset) * clipCenter.w,
+        ndcCenter.z * clipCenter.w,
+        clipCenter.w
+    );
+
+    return out;
+}
+
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    let scaledCoord = in.localCoord * 2.0;
+    let falloff = -dot(scaledCoord, scaledCoord);
+
+    if (falloff < -4.0) {
+        discard;
+    }
+
+    let alpha = gaussian_alpha(in.localCoord, 0.25);
+    return vec4<f32>(in.color.rgb, in.color.a * alpha);
+}
+```

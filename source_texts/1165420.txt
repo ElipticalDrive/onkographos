@@ -1,0 +1,353 @@
+MeshNet: GPU-Driven Visibility Culling as a Network
+Transport Filter for Real-Time Multiplayer
+Hiyadi
+Abstract
+We present MeshNet, a technique that repurposes GPU visibility culling data — already computed for rendering — as
+a real-time network transport filter in multiplayer applications. By reading back the results of GPU-side frustum and
+occlusion culling to the CPU, the network layer can selectively transmit only the state of entities determined to be
+visible by the GPU. Preliminary measurements on a proof-of-concept implementation show that GPU culling reduces
+the visible entity set to near zero when the player faces away from the scene, suggesting potential bandwidth
+reductions of 8-15x in occluder-dense environments — though end-to-end network filtering has not yet been
+validated. The technique eliminates an entire class of information-disclosure cheats (wallhacks) and imposes nearzero additional computational cost since the visibility data is a free byproduct of the rendering pipeline. We describe
+the architecture, analyze its properties, discuss server-authoritative variants, present preliminary measurements, and
+outline the conditions required for full validation.
+1. Introduction
+In real-time multiplayer systems, the server must continuously transmit entity state (position, velocity, orientation) to
+connected clients. The naive approach — broadcasting all entity states to all clients — scales poorly: with N players,
+outbound bandwidth grows as O(N^2). Area-of-interest (AOI) management mitigates this by filtering entities based
+on spatial proximity, typically using distance thresholds or spatial partitioning on the CPU.
+However, CPU-based AOI is fundamentally coarse. A distance-based filter cannot distinguish between an enemy
+standing in the open 50 meters away (visible, relevant) and one standing behind a concrete wall at the same distance
+(invisible, irrelevant). The server transmits both, wasting bandwidth and — critically — exposing position data that
+enables wallhack cheats.
+Modern GPU-driven rendering pipelines perform fine-grained visibility determination as part of their normal
+operation. Mesh shader architectures with amplification shaders execute per-meshlet frustum culling and hierarchical
+Z-buffer (Hi-Z) occlusion culling entirely on the GPU, producing a precise set of visible geometry each frame. This
+visibility data exists in GPU memory but is traditionally discarded after rendering.
+MeshNet bridges the gap between GPU visibility and network transport by reading back this culling result to the CPU
+and using it to filter outbound entity replication. The key insight is that the GPU has already solved the visibility
+problem for rendering — reusing this solution for networking is essentially free.
+2. Background
+2.1 GPU-Driven Rendering and Mesh Shaders
+DirectX 12 mesh shaders (SM 6.5) replace the traditional vertex/geometry shader pipeline with a two-stage model:
+Amplification Shader (AS): Executes per-meshlet, performing culling tests. Only visible meshlets proceed
+to the mesh shader. The AS outputs a payload containing a visibility bitmask.
+Mesh Shader (MS): Generates vertices and primitives for visible meshlets only.
+This architecture moves culling from the CPU to the GPU, where it executes in massively parallel fashion. A typical
+amplification shader tests:
+1. Frustum culling — sphere-vs-plane test against view frustum
+2. Cone backface culling — reject meshlets facing away from camera
+3. Hi-Z occlusion culling — test projected bounding sphere against a hierarchical depth buffer from the
+previous frame
+4. Sub-pixel rejection — discard meshlets that project smaller than a pixel
+The result is that only truly visible meshlets invoke the mesh shader, with rejection rates that can exceed 90% in
+dense, occluder-rich scenes.
+2.2 Hi-Z Occlusion Culling
+Hierarchical Z-buffer (Hi-Z) culling constructs a depth pyramid (mip chain) from the previous frame's depth buffer,
+typically using AMD FidelityFX Single Pass Downsampler (SPD) in a single compute dispatch. The amplification shader
+projects each meshlet's bounding sphere to screen space using analytical sphere projection [Mara & McGuire 2013],
+determines the appropriate mip level, samples the Hi-Z pyramid, and compares against the meshlet's depth. Objects
+fully occluded by closer geometry are culled before any vertex processing occurs.
+2.3 Network Replication in Multiplayer Games
+Traditional multiplayer replication broadcasts entity states at a fixed tick rate (20-60 Hz). Each snapshot contains
+position, velocity, and metadata for relevant entities. With E entities per client and C clients:
+Bandwidth_out = C * E * S * T
+Where S is bytes per entity state and T is tick rate. For 500 clients seeing 200 entities each at 50 bytes and 20
+ticks/second:
+500 * 200 * 50 * 20 = 100 MB/s
+This represents the primary scalability bottleneck for dense multiplayer servers.
+2.4 Prior Work
+Valorant Fog of War [Riot Games, 2020]: Server-side simplified line-of-sight calculation determines whether enemy
+data should be transmitted. This prevents wallhacks but requires the server to perform per-player visibility
+computation, adding CPU cost proportional to player count.
+Overwatch Relevancy System [Blizzard, GDC 2017] [9]: Distance-based and team-based filtering reduces replication
+set size but does not account for occlusion.
+Nanite (Unreal Engine 5) [Epic Games, 2021]: GPU-driven visibility buffer for rendering with software rasterization of
+small triangles. The visibility data is not exposed to gameplay or networking systems.
+Star Citizen Server Meshing [Cloud Imperium Games, 2023]: Zone-based spatial partitioning across multiple servers.
+Macro-level filtering without per-player visibility.
+None of these approaches use GPU rendering visibility data to directly drive network transport filtering.
+3. MeshNet Architecture
+3.1 Overview
+MeshNet inserts a lightweight feedback path from the GPU rendering pipeline to the network transport layer:
+GPU Amplification Shader
+|
+| (frustum + Hi-Z culling, per meshlet)
+v
+Visibility Result (bitmask / count)
+|
+| (CopyResource to READBACK heap, ~4 KB)
+v
+CPU Readback (1 frame latency)
+|
+| (entity-level visibility set)
+v
+Network Filter
+|
+| (only visible entities replicated)
+v
+Outbound Packets
+3.2 Visibility Readback
+After the amplification shader executes, the pipeline statistics query ( D3D12_QUERY_TYPE_PIPELINE_STATISTICS1 )
+provides MSInvocations — the exact count of mesh shader threadgroups that executed. This gives an aggregate
+visibility metric at zero additional GPU cost, as the query is already part of the standard DX12 pipeline.
+For per-entity visibility (required for network filtering), two approaches are viable:
+Approach A: Atomic visibility buffer. The amplification shader atomically writes to a RWByteAddressBuffer (1
+byte per object) when a meshlet passes all culling tests. This buffer is copied to a readback heap via CopyResource
+at the end of the frame. Cost: one atomic write per visible meshlet group, one DMA copy per frame.
+Approach B: Indirect count readback. When using GPU work graphs or ExecuteIndirect , the draw count buffer
+already contains the number of visible draw commands. Reading this single uint32 back to the CPU provides the
+aggregate metric. Per-entity information requires reading the indirect argument buffer.
+3.3 Network Integration
+The CPU-side network tick reads the visibility buffer from the previous frame (one frame of latency, ~16ms at 60 FPS).
+For each entity in the replication set, it checks the visibility byte:
+for each entity e in replication_set:
+if visibility_buffer[e.render_id] > 0:
+packet.add(e.state)
+else:
+skip
+// entity not visible, don't transmit
+The network tick rate (typically 20-60 Hz) is lower than the render frame rate, so multiple frames of visibility data are
+available per network tick. A conservative approach uses the union of visibility over the last N frames to avoid
+popping:
+visible[e] = any(visibility_buffer_frame[f][e] for f in last_N_frames)
+Where N corresponds to 100-200ms of frames, providing a temporal margin that accounts for fast camera motion.
+3.4 Bandwidth Analysis
+With MeshNet filtering, the bandwidth equation becomes:
+Bandwidth_out = C * V * S * T
+Where V is the average number of visible entities per client, replacing E (all entities in range). In typical game
+environments:
+E
+V
+(classic)
+(MeshNet)
+Open field, few occluders
+200
+150
+1.3x
+Urban environment
+200
+30-50
+4-7x
+Indoor / corridor
+200
+10-20
+10-20x
+Looking at wall/sky
+200
+Scenario
+0
+(measured)
+Reduction
+total
+These figures are theoretical projections based on typical visibility
+ratios in game environments, not empirical measurements. Actual
+reduction depends on scene geometry, occluder density, and player
+behavior. The projections assume per-entity visibility filtering is
+implemented (see Section 6.3).
+For a hypothetical 500-client scenario:
+Classic:
+500 * 200 * 50 * 20 = 100 MB/s
+MeshNet:
+500 *
+15 * 50 * 20 = 7.5 MB/s
+(indoor/urban estimate)
+If validated, this reduction would directly translate to increased player capacity on the same server hardware.
+4. Anti-Cheat Properties
+4.1 Wallhack Elimination
+A wallhack modifies the client to render entities that are normally occluded or behind walls. Traditional netcode
+defeats this only if the server withholds occluded entity data. MeshNet naturally enables this:
+The server receives the client's visibility set (or computes its own approximation)
+Entities not in the visibility set are not transmitted
+The client's memory never contains the position of occluded entities
+There is nothing to hack — the data does not exist on the client
+4.2 Trust Model Considerations
+Client-authoritative visibility (low security): The client reports its visibility set to the server. The server transmits
+only those entities. A malicious client could report "everything is visible" to receive all data. Suitable for cooperative
+games or games where wallhacking is not a concern.
+Server-authoritative visibility (high security): The server maintains a simplified visibility model (coarse raycasting,
+portal-based, or precomputed PVS) and uses it to filter replication independently of client claims. The GPU visibility
+on the client is used only for rendering and local bandwidth estimation. This is the model used by Valorant's Fog of
+War.
+Hybrid model (recommended): The server performs coarse visibility (distance + sector-based, O(1) per entity pair)
+and the client's GPU provides fine-grained visibility. The server's filter is a superset of the client's — it may send
+slightly more than needed but never sends entities the server considers fully occluded. The client's GPU culling then
+further reduces what is rendered.
+Server filter (coarse, authoritative):
+200 → 60 entities
+Client GPU filter (fine, local only):
+60 → 15 entities rendered
+This hybrid achieves most of the bandwidth savings while maintaining server authority.
+5. Implementation Considerations
+5.1 Latency
+The readback introduces one to two frames of latency. The Hi-Z depth pyramid is built from frame N-1's depth
+buffer; the amplification shader culls against it in frame N; the CPU reads the result in frame N+1. This yields ~33ms
+of total latency at 60 FPS between an object's actual position and its reflection in the visibility buffer. This is well
+within the tolerance of network ticks running at 20-60 Hz (50-16ms per tick). The temporal visibility union (Section
+3.3) further absorbs any discrepancy.
+5.2 Readback Cost
+CopyResource from a DEFAULT heap to a READBACK heap is a DMA operation that does not stall the GPU pipeline.
+For a visibility buffer of 4096 entities at 1 byte each, the transfer is 4 KB — negligible on PCIe 4.0 (32 GB/s theoretical
+bandwidth).
+5.3 Entity-to-Meshlet Mapping
+The amplification shader operates on meshlets, not game entities. A mapping from meshlet groups to entity IDs is
+required. This can be stored in the meshlet descriptor ( StructuredBuffer<MeshletDescriptor> ) as an additional
+field. When the AS determines a meshlet is visible, it writes the entity ID to the visibility buffer rather than the meshlet
+index.
+5.4 Compatibility
+MeshNet requires:
+GPU mesh shader support (DirectX 12 SM 6.5, Vulkan EXT_mesh_shader)
+Amplification/task shader with programmable culling
+Readback heap for GPU→CPU data transfer
+This corresponds to NVIDIA Turing+ (2018), AMD RDNA2+ (2020), and Intel Arc (2022). As of 2026, this covers the
+majority of discrete GPUs in active use.
+5.5 Scalability
+The approach scales with GPU parallelism rather than CPU cores:
+Player count
+Classic CPU cost
+MeshNet GPU cost
+MeshNet CPU cost
+100
+100 * cull_cost
+~0.01ms (shared)
+100 * filter_cost
+500
+500 * cull_cost
+~0.01ms (shared)
+500 * filter_cost
+2000
+2000 * cull_cost
+~0.02ms (shared)
+2000 * filter_cost
+Where filter_cost (a single byte lookup per entity) is orders of magnitude cheaper than cull_cost (frustum +
+occlusion testing).
+6. Preliminary Results
+The current implementation constitutes a proof of concept, not a complete validation. We describe what has been
+measured and what remains to be tested.
+6.1 What Has Been Implemented
+A DX12 mesh shader engine with amplification shader culling (frustum + Hi-Z)
+MSInvocations readback via D3D12_QUERY_TYPE_PIPELINE_STATISTICS1 — this provides an
+aggregate meshlet count post-culling, not per-entity visibility
+An ENet-based multiplayer client/server with 60 Hz snapshot replication (48 bytes per entity)
+A real-time HUD displaying GPU visibility metrics alongside network entity counts
+6.2 What Has Been Measured
+Test configuration: NVIDIA RTX 4080 Super, 2560x1440, 32 threads/group AS, Hi-Z via AMD FidelityFX SPD (13 mips).
+With 30 replicated entities in a procedural scene:
+Camera direction
+CPU Visible (frustum)
+GPU Visible (meshlets)
+GPU Cull %
+Facing scene
+30
+640
+0% (all visible)
+Partial view
+20
+320
+~50%
+Facing sky
+0
+0
+100%
+Facing wall
+5
+32
+~95%
+GPU mesh shader pass time: 0.01 ms. The culling cost is not separable from the rendering cost since the amplification
+shader is part of the same dispatch — this is the point. MeshNet adds no measurable overhead because the visibility
+data is a byproduct, not an additional computation.
+6.3 What Has NOT Been Implemented Yet
+The following components are described in this paper as architecture but have not been validated empirically:
+1. Per-entity visibility buffer (Section 3.2, Approach A): The current readback is an aggregate count
+( MSInvocations ), not a per-entity byte buffer. The atomic write approach is architecturally straightforward
+but has not been implemented or measured.
+2. Network filter integration: The network layer does not yet consume the visibility data to filter outbound
+packets. The bandwidth savings in Section 6.4 are projected, not measured.
+3. Large-scale testing: All measurements are with 30 entities. The 500-player scenarios are extrapolations
+based on the observed visibility ratios. Real performance at scale may differ due to GPU occupancy changes,
+readback buffer size, and network stack overhead.
+4. Comparison with AOI baseline: No side-by-side comparison with a distance-based AOI implementation
+has been performed. The "classic" bandwidth figures use a simple multiplication model, not a measured AOI
+system.
+5. Temporal visibility union: The multi-frame conservative visibility approach (Section 3.3) is described but
+not implemented.
+6.4 Projected Bandwidth Savings (Not Yet Validated)
+Extrapolating from measured visibility ratios to a 500-player scenario:
+Classic (distance-based AOI):
+500 * 200 * 48 * 20 = 96 MB/s
+MeshNet (urban environment):
+500 *
+15 * 48 * 20 =
+7.2 MB/s
+MeshNet (indoor/corridor):
+500 *
+8 * 48 * 20 =
+3.8 MB/s
+Projected reduction factor: 8-15x depending on environment density. These figures require validation with a full
+implementation.
+6.5 Conditions for Full Validation
+To move from proof of concept to validated technique, the following must be completed:
+1. Implement per-entity visibility buffer (RWByteAddressBuffer, atomic writes in AS)
+2. Integrate visibility buffer readback into the network tick loop
+3. Test with 200+ simultaneous entities across varied environments
+4. Implement and measure a distance-based AOI baseline in the same engine
+5. Collect statistics over sustained gameplay sessions (60+ seconds), not single-frame snapshots
+6. Test on both NVIDIA (Ada) and AMD (RDNA3) to confirm cross-vendor performance
+7. Measure the actual packet reduction on the wire (bytes/s with vs. without MeshNet)
+7. Limitations
+1. One frame latency: Visibility is from frame N-1. Fast lateral movement can cause momentary invisibility of
+entities entering the view. The temporal union mitigates this but does not eliminate it entirely for very fast
+motion.
+2. Not server-authoritative by default: The GPU visibility is computed on the client. For anti-cheat, a serverside approximation is still needed (Section 4.2).
+3. Mesh shader dependency: Requires SM 6.5 mesh/amplification shaders. Traditional vertex shader pipelines
+would need a separate compute pass for visibility, reducing the "free byproduct" advantage.
+4. Particle and transparent objects: The Hi-Z test operates on opaque depth. Transparent or particle-heavy
+occluders will not register in the depth buffer, potentially over-reporting visibility. This is conservative (no
+false negatives) but reduces the bandwidth savings in scenes with heavy transparency.
+5. Entity granularity: The culling operates at meshlet level. An entity with many meshlets may have some
+visible and some culled. The visibility buffer must use per-entity OR semantics (visible if any meshlet is
+visible), which is the correct behavior for networking.
+6. Proof of concept stage: As detailed in Section 6.3, several core components remain unimplemented. The
+bandwidth reduction claims are projections based on partial measurements, not end-to-end validated
+results.
+7. Reconnection and zone transitions: When a player first connects or transitions between server zones, no
+visibility history exists. The server must send a full entity snapshot until the visibility buffer is populated
+(typically 2-3 frames). This is consistent with standard multiplayer reconnection protocols but should be
+handled explicitly.
+8. Network jitter: If a packet is delayed and the visibility state changes between send and receive, the client
+may receive data for entities no longer visible. This is over-send (conservative), not under-send, so it causes
+no gameplay errors but slightly reduces the effective bandwidth savings.
+8. Future Work
+Delta visibility encoding: Only transmit entity state changes when visibility state transitions (invisible →
+visible). This could further reduce bandwidth by 2-3x in semi-static scenes.
+Predictive visibility: Use camera velocity to predict which entities will become visible in the next 100-200ms
+and pre-fetch their state, eliminating pop-in.
+GPU work graph integration: DirectX 12 Work Graphs (Tier 1.1) with mesh nodes could unify the culling,
+rendering, and visibility output in a single GPU-scheduled graph.
+Server-side GPU culling: Run a lightweight GPU culling pass on the server for each connected player's view
+frustum, providing server-authoritative visibility without the cost of CPU raycasting.
+9. Conclusion
+MeshNet demonstrates that GPU-driven rendering pipelines produce visibility data that is directly applicable to
+network transport filtering. Preliminary measurements confirm that the GPU's culling results can be read back to the
+CPU at effectively zero cost, and that the visible entity count varies dramatically with camera orientation — dropping
+to zero when no game entities are in view. This validates the core premise: the GPU already knows what the player
+sees, and this information can drive network replication.
+The projected bandwidth reduction of 8-15x in occluder-dense environments, while not yet validated end-to-end,
+follows directly from the measured visibility ratios. Full validation requires implementing per-entity visibility readback
+and integrating it into the network transport layer (Section 6.5).
+The technique is enabled by the mesh shader architecture (DX12 SM 6.5 / Vulkan EXT_mesh_shader) which places
+programmable culling early in the GPU pipeline, making visibility data available before any vertex processing. As
+mesh shader adoption increases across the GPU ecosystem, MeshNet represents a natural convergence of rendering
+and networking that has not been previously exploited.
+References
+[1] Karis, B., Stubbe, R., Wihlidal, G. (2021). "A Deep Dive into Nanite Virtualized Geometry." SIGGRAPH Advances in
+Real-Time Rendering.
+[2] Mara, M. & McGuire, M. (2013). "2D Polyhedral Bounds of a Clipped, Perspective-Projected 3D Sphere." Journal of
+Computer Graphics Techniques (JCGT), Vol. 2, No. 2.
+[3] Wihlidal, G. (2015). "Optimizing the Graphics Pipeline with Compute." GDC, Ubisoft Montréal.
+[4] Riot Games Anti-Cheat Team (2020). "VALORANT's Fog of War." Riot Games Tech Blog.
+[5] AMD (2022). "FidelityFX Single Pass Downsampler (SPD) v2.1." GPUOpen.
+[6] Kubisch, C. & Tavenrath, M. (2022). "Introduction to Mesh Shaders." NVIDIA Developer Blog.
+[7] Hämäläinen, J., Koskela, T. et al. (2024). "GPU-Driven Rendering in Alan Wake 2." GDC, Remedy Entertainment.
+[8] Microsoft (2023). "Work Graphs in DirectX 12." DirectX Developer Blog.
+[9] Vondrak, T. (2017). "Overwatch Gameplay Architecture and Netcode." GDC, Blizzard Entertainment.

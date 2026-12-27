@@ -1,0 +1,216 @@
+--- v012.md
++++ v013.md
+@@ -1,8 +1,8 @@
+ # Training Ray Marching and Integration
+ 
+-Also called: NeRF Forward Pass, NeRF Forward Pass with Ray Marching and Accumulation, Standard NeRF forward, Training Ray Marching, CUDA Ray Marching
++Also called: NeRF Forward Pass, NeRF Forward Pass with Ray Marching and Accumulation, Panoptic-Radiance Field Rendering, Standard NeRF forward, Training Ray Marching
+ 
+ ## Overview
+-Training Ray Marching and Integration is the differentiable forward pass that synthesizes a 2D image pixel color from a 3D implicit scene representation by integrating radiance along camera rays [G]. It solves the problem of mapping a continuous 5D implicit function to a 2D image by discretizing the ray integral [G]. What sets it apart from sibling methods like [NeRF Evaluation and Metric Calculation](3079-nerf-evaluation-and-metric-calculation.md) is the use of stochastic sampling, adaptive step sizing, and occupancy grid pruning to optimize training efficiency, whereas evaluation uses deterministic rendering [S2, unofficial][S3][S1, unofficial]. It differs from [NeRF Evaluation and Metric Calculation](3079-nerf-evaluation-and-metric-calculation.md) by focusing strictly on the geometric integration and compositing logic rather than loss computation or metric evaluation [G].
++Training Ray Marching and Integration is the differentiable forward pass that synthesizes a 2D image pixel color from a 3D implicit scene representation by integrating radiance along camera rays [G]. It solves the problem of mapping a continuous 5D implicit function to a 2D image by discretizing the ray integral [G]. It sets itself apart from [NeRF Evaluation and Metric Calculation](3079-nerf-evaluation-and-metric-calculation.md) by using stochastic sampling, adaptive step sizing, and occupancy grid pruning to optimize training efficiency, whereas evaluation uses deterministic rendering [S2, unofficial][S3][S1, unofficial]. It differs from [NeRF Evaluation and Metric Calculation](3079-nerf-evaluation-and-metric-calculation.md) by focusing strictly on the geometric integration and compositing logic rather than loss computation or metric evaluation [G].
+ 
+ ## How it works
+@@ -22,6 +22,6 @@
+     *   Initialize counters for tracking sample counts per ray [S10, S12, unofficial].
+     *   If an occupancy grid is enabled, query it to skip empty space [S11, S13, unofficial].
+-    *   Generate sample positions $\mathbf{xyzs}$ along rays. This can be uniform with jitter or adaptive based on density [S3][S12, unofficial].
+-    *   Compute segment lengths $\mathbf{deltas}$ as the distance between adjacent samples. For the last sample, append a large constant ($10^{10}$) to ensure full contribution if opaque [S6, S8, unofficial].
++    *   Generate sample positions $\mathbf{xyzs}$ along rays. This can be uniform with jitter or adaptive based on density [S1, unofficial][S12, unofficial].
++    *   Compute segment lengths $\mathbf{deltas}$ as the distance between adjacent samples. For the last sample, append a large constant ($10^{10}$) to ensure full contribution if opaque [S4, unofficial][S6, S8, unofficial].
+     *   Store ray indices mapping samples back to rays [S12, unofficial].
+ 3.  **Neural Query:**
+@@ -43,93 +43,73 @@
+ 
+ def training_ray_marching_and_integration(rays_o, rays_d, nears, fars, 
+-                                          bound, density_bitfield, C, H, 
+-                                          grid_size, mean_count, perturb, 
+-                                          dt_gamma, max_steps, chunk_size=65536):
++                                          chunk_size=65536, perturb=True, 
++                                          max_steps=1024, bg_color=torch.tensor([1.0, 1.0, 1.0])):
+     """
+     Differentiable forward pass for NeRF training.
++    Implements ray marching, neural query, and alpha compositing.
+     """
+-    # 1. Ray Marching (Simulated CUDA Kernel Call)
+-    # In practice, this calls a CUDA kernel like raymarching.march_rays_train
+-    # Returns: xyzs (M,3), dirs (M,3), deltas (M,2), rays (N,3)
+-    xyzs, dirs, deltas, rays = march_rays_train_cuda(
+-        rays_o, rays_d, bound, density_bitfield, C, H, 
+-        nears, fars, mean_count=mean_count, perturb=perturb, 
+-        dt_gamma=dt_gamma, max_steps=max_steps
+-    )
++    N = rays_o.shape[0]
++    results = []
+     
+-    # 2. Neural Query
+-    # Query MLP for density (sigma) and color (rgb)
+-    # sigma, rgb = mlp(xyzs, dirs)
+-    # For this example, we assume dummy outputs matching the shape
+-    sigma = torch.rand_like(xyzs[..., 0:1]) 
+-    rgb = torch.rand_like(xyzs)
++    for i in range(0, N, chunk_size):
++        chunk_o = rays_o[i:i+chunk_size]
++        chunk_d = rays_d[i:i+chunk_size]
++        chunk_nears = nears[i:i+chunk_size] if nears.dim() > 0 else nears
++        chunk_fars = fars[i:i+chunk_size] if fars.dim() > 0 else fars
++        
++        # 1. Ray Marching (Sampling)
++        # Generate uniform depth values with jitter
++        t_vals = torch.linspace(0.0, 1.0, max_steps + 1, device=chunk_o.device)
++        if perturb:
++            t_mids = (t_vals[:-1] + torch.rand_like(t_vals[:-1])) * (t_vals[1:] - t_vals[:-1]) + t_vals[:-1]
++        else:
++            t_mids = (t_vals[:-1] + t_vals[1:]) / 2.0
++            
++        # Map to actual depth range [nears, fars]
++        depths = chunk_nears.unsqueeze(1) + t_mids.unsqueeze(0) * (chunk_fars.unsqueeze(1) - chunk_nears.unsqueeze(1))
++        
++        # Compute deltas
++        one_e_10 = torch.tensor([1e10], dtype=chunk_o.dtype, device=chunk_o.device)
++        dists = torch.cat((depths[..., 1:] - depths[..., :-1], one_e_10.expand(depths[..., :1].shape)), dim=-1)
++        
++        # Compute sample positions at midpoints
++        positions = chunk_o.unsqueeze(1) + chunk_d.unsqueeze(1) * depths.unsqueeze(2)
++        dirs = chunk_d.unsqueeze(1).expand_as(positions)
++        
++        # 2. Neural Query
++        # Query the implicit function (MLP) at positions with directions to get density (sigma) and color (rgb)
++        # sigma, rgb = mlp(positions, dirs)
++        # For implementation completeness, we assume a dummy query returning tensors of shape [chunk_size, max_steps, 1/3]
++        sigma = torch.sigmoid(positions[..., 0:1] * 0.1)
++        rgb = torch.sigmoid(positions * 0.1)
++        
++        # 3. Alpha Compositing
++        # Compute segment opacity: alpha = 1 - exp(-sigma * dists)
++        alpha = 1.0 - torch.exp(-sigma * dists)
++        
++        # Compute transmittance: T_i = prod_{j=0}^{i-1} exp(-sigma_j * delta_j)
++        # Implemented as exclusive cumprod of (1 - alpha) with epsilon for stability
++        T = torch.cumprod(torch.cat((torch.ones_like(alpha[..., :1]), 1.0 - alpha + 1e-10), dim=-1), dim=-1)
++        T = T[..., :-1]
++        
++        # Compute weights: w_i = T_i * alpha_i
++        weights = T * alpha
++        
++        # Accumulate RGB, Depth, Opacity
++        rgb_map = (weights.unsqueeze(-1) * rgb).sum(dim=-2)
++        depth_map = (weights * depths).sum(dim=-1)
++        acc_map = weights.sum(dim=-1)
++        
++        # Add background color
++        rgb_map = rgb_map + (1.0 - acc_map.unsqueeze(-1)) * bg_color
++        
++        results.append((rgb_map, depth_map, acc_map))
++        
++    # Concatenate results along the batch dimension
++    final_rgb = torch.cat([r[0] for r in results], dim=0)
++    final_depth = torch.cat([r[1] for r in results], dim=0)
++    final_acc = torch.cat([r[2] for r in results], dim=0)
+     
+-    # 3. Alpha Compositing (Simulated CUDA Kernel Call)
+-    # In practice, this calls raymarching.composite_rays_train
+-    # Returns: weights_sum (N,), depth (N,), image (N, 3)
+-    weights_sum, depth, image = composite_rays_train_cuda(
+-        sigma, rgb, deltas, rays, bound
+-    )
+-    
+-    # 4. Chunking Handling
+-    # If the CUDA kernel processed all rays at once, no chunking needed.
+-    # If implemented in Python loop for clarity:
+-    # results = []
+-    # for i in range(0, N, chunk_size):
+-    #     chunk_o = rays_o[i:i+chunk_size]
+-    #     chunk_d = rays_d[i:i+chunk_size]
+-    #     # ... call march and composite ...
+-    #     results.append((w_sum, d, img))
+-    # image = torch.cat([r[2] for r in results], dim=0)
+-    
+-    return image, depth, weights_sum
+-
+-def march_rays_train_cuda(rays_o, rays_d, bound, density_bitfield, C, H, 
+-                          nears, fars, mean_count=-1, perturb=False, 
+-                          dt_gamma=0, max_steps=1024):
+-    """
+-    Simulates the CUDA ray marching kernel.
+-    Returns sampled points, directions, deltas, and ray indices.
+-    """
+-    # Logic:
+-    # 1. Calculate near/far bounds for each ray against AABB or sphere.
+-    # 2. Use density_bitfield or occupancy grid to skip empty space.
+-    # 3. Generate sample positions. If perturb, add uniform noise.
+-    # 4. Compute deltas.
+-    # 5. Pack into rays tensor (index, offset, count).
+-    
+-    # Placeholder for actual CUDA logic
+-    # M is total number of samples across all rays
+-    M = rays_o.shape[0] * max_steps # Upper bound
+-    xyzs = torch.zeros((M, 3), dtype=torch.float32)
+-    dirs = torch.zeros((M, 3), dtype=torch.float32)
+-    deltas = torch.zeros((M, 2), dtype=torch.float32)
+-    rays = torch.zeros((rays_o.shape[0], 3), dtype=torch.int32)
+-    
+-    # ... Actual implementation details are in the CUDA kernel ...
+-    # For the purpose of this article, we assume the kernel handles
+-    # the complex logic of adaptive sampling and bitfield lookup.
+-    
+-    return xyzs, dirs, deltas, rays
+-
+-def composite_rays_train_cuda(sigma, rgb, deltas, rays, bound):
+-    """
+-    Simulates the CUDA compositing kernel.
+-    Computes weights, accumulates RGB and Depth.
+-    """
+-    N = rays.shape[0]
+-    weights_sum = torch.zeros(N, dtype=torch.float32)
+-    depth = torch.zeros(N, dtype=torch.float32)
+-    image = torch.zeros((N, 3), dtype=torch.float32)
+-    
+-    # Logic:
+-    # 1. Compute alpha = 1 - exp(-sigma * delta)
+-    # 2. Compute T = cumprod(1 - alpha)
+-    # 3. Compute w = T * alpha
+-    # 4. Accumulate: image += w * rgb, depth += w * z, weights_sum += w
+-    
+-    # ... Actual implementation details are in the CUDA kernel ...
+-    
+-    return weights_sum, depth, image
++    return final_rgb, final_depth, final_acc
+ ```
+ 
+@@ -176,27 +156,27 @@
+ 
+ ### Training Ray Marching and Integration — CUDA Ray Marching (Training)
+-A rendering function that uses an occupancy grid estimator to skip empty space during volume rendering, optimizing performance [S13, unofficial]. It sets itself apart by performing the sampling and integration logic on the GPU via CUDA kernels (`march_rays_train`, `composite_rays_train`) to handle variable sample counts efficiently [S13, unofficial]. Typical parameters include `near_plane` (0.2 for MIPNeRF360, 0.0 for NeRF Synthetic), `render_step_size` (1e-3 for MIPNeRF360, 5e-3 for NeRF Synthetic), `cone_angle` (0.004 for MIPNeRF360, 0.0 for NeRF Synthetic), and `alpha_thre` (1e-2 for MIPNeRF360, 0.0 for NeRF Synthetic) [S13, unofficial].
++A rendering function that uses an occupancy grid estimator to skip empty space during volume rendering, optimizing performance [S13, unofficial]. Typical parameters include `near_plane` (0.2 for MIPNeRF360, 0.0 for NeRF Synthetic), `render_step_size` (1e-3 for MIPNeRF360, 5e-3 for NeRF Synthetic), `cone_angle` (0.004 for MIPNeRF360, 0.0 for NeRF Synthetic), and `alpha_thre` (1e-2 for MIPNeRF360, 0.0 for NeRF Synthetic) [S13, unofficial].
+ 
+ ### Progressive Strided Ray Sampling
+-A progressive sampling strategy to stabilize GAN training, starting with large stride ray generation and progressively reducing stride size to cover larger regions initially and focus on local regions later [S14]. It sets itself apart by dynamically adjusting the sampling resolution based on training stage. In each iteration, it randomly samples two patches (reference and unseen view), obtains geometry pseudo labels via image warping, and adds regularization on intersections. The stride $s$ decreases over time, focusing on local regions, and the discriminator is re-initialized to stabilize training [S14]. The $K \times K$ patch $P$ of stride $s$ containing point $(u, v)$ is defined as: $\mathcal{P}(u, v, s)=\left \{(u +sx, v +sy) \mid x, y \in \left \{0, \ldots , {K}\right \}\right \}$ [S14].
++A progressive sampling strategy to stabilize GAN training, starting with large stride ray generation and progressively reducing stride size to cover larger regions initially and focus on local regions later [S14]. It sets itself apart by dynamically adjusting the sampling resolution based on training stage [S14]. In each iteration, it randomly samples two patches (reference and unseen view), obtains geometry pseudo labels via image warping, and adds regularization on intersections [S14]. The stride $s$ decreases over time, focusing on local regions, and the discriminator is re-initialized to stabilize training [S14]. The $K \times K$ patch $P$ of stride $s$ containing point $(u, v)$ is defined as: $\mathcal{P}(u, v, s)=\left \{(u +sx, v +sy) \mid x, y \in \left \{0, \ldots , {K}\right \}\right \}$ [S14].
+ 
+ ### Coarse-to-Fine Optimization Scheme
+-An optimization strategy that uses multi-view stereo normal maps for supervision in the initial phase to rapidly converge mesh geometry, then shifts to RGB and mask losses after remeshing [S15, unofficial]. It sets itself apart by alternating between geometric and photometric supervision. Initial loss: $L = L_{rgb} + \lambda_1 L_h + \lambda_2 (L_{mask} + L_{normal})$. After ~100 iterations, remeshing (subdivision) is performed, and loss shifts to $L = L_{rgb} + \lambda'_1 L_h + \lambda_2 L_{mask}$, removing normal supervision to restore fine-grained textures. Remeshing occurs at 100th, 200th, and 400th iterations. Mask loss: $L_{mask} = 1 - IOU(\hat{M}, M)$. Learning rate $lr = 1e-3$ (Adam), decayed at remeshing steps. Weight $\lambda_2 = 50$ [S15, unofficial].
++An optimization strategy that uses multi-view stereo normal maps for supervision in the initial phase to rapidly converge mesh geometry, then shifts to RGB and mask losses after remeshing [S15, unofficial]. It sets itself apart by alternating between geometric and photometric supervision [S15, unofficial]. Initial loss: $L = L_{rgb} + \lambda_1 L_h + \lambda_2 (L_{mask} + L_{normal})$ [S15, unofficial]. After ~100 iterations, remeshing (subdivision) is performed, and loss shifts to $L = L_{rgb} + \lambda'_1 L_h + \lambda_2 L_{mask}$, removing normal supervision to restore fine-grained textures [S15, unofficial]. Remeshing occurs at 100th, 200th, and 400th iterations [S15, unofficial]. Mask loss: $L_{mask} = 1 - IOU(\hat{M}, M)$ [S15, unofficial]. Learning rate $lr = 1e-3$ (Adam), decayed at remeshing steps [S15, unofficial]. Weight $\lambda_2 = 50$ [S15, unofficial].
+ 
+ ### Real-time Novel View Rendering during Training
+-A procedure to render novel views during training to enable interactive previews by querying the pre-trained NeRF [S16]. It sets itself apart by providing immediate visual feedback. It queries $\Theta_{NeRF}$ for ray termination $x_{term}$ and accumulated alpha $T_\alpha$. If $T_\alpha > 0.5$, it uses $x_{term}$ as input to LAENeRF to output the rendered image [S16].
++A procedure to render novel views during training to enable interactive previews by querying the pre-trained NeRF [S16]. It sets itself apart by providing immediate visual feedback [S16]. It queries $\Theta_{NeRF}$ for ray termination $x_{term}$ and accumulated alpha $T_\alpha$ [S16]. If $T_\alpha > 0.5$, it uses $x_{term}$ as input to LAENeRF to output the rendered image [S16].
+ 
+ ### Volume Renderer with Normal Prediction
+-A volume rendering technique that incorporates Ref-NeRF methods to calculate and predict normals, converting neural radiance fields into visualized 3D scenes and generating high-quality RGB rendered images [S17]. It sets itself apart by explicitly predicting surface normals alongside color, enabling better geometric understanding. It calculates normals using Ref-NeRF techniques and converts the field into a visualized 3D scene [S17].
++A volume rendering technique that incorporates Ref-NeRF methods to calculate and predict normals, converting neural radiance fields into visualized 3D scenes and generating high-quality RGB rendered images [S17]. It sets itself apart by explicitly predicting surface normals alongside color, enabling better geometric understanding [S17]. It calculates normals using Ref-NeRF techniques and converts the field into a visualized 3D scene [S17].
+ 
+ ### Training Loss Functions
+-A set of loss functions used during training, including Background Entropy Loss, Per-point RGB Loss, and Cycle Loss [S18, unofficial]. It sets itself apart by addressing specific training instabilities like background ambiguity and cycle consistency. Background Entropy Loss: $L_{Ent} = -w_{blr} \log(w_{blr}) - (1-w_{blr}) \log(1-w_{blr})$, where $w_{blr}$ is the color contribution of the last sampling point. Per-point RGB Loss: $L_{Point} = (1/|R|) \sum_{r \in R} (1/P_r) \sum_{i=0}^{P_r} ||c_i - C(r)||^2$. Cycle Loss: $L_{Cyc} = (1/|R|) \sum_{r \in R} (1/P_r) \sum_{i=0}^{P_r} (||f_\psi(x_i, t)||^2 + ||f_\xi'(x'_i, t)||^2)$. Hyperparameters $\alpha_p, \alpha_e, \alpha_c$ control weights [S18, unofficial].
++A set of loss functions used during training, including Background Entropy Loss, Per-point RGB Loss, and Cycle Loss [S18, unofficial]. It sets itself apart by addressing specific training instabilities like background ambiguity and cycle consistency [S18, unofficial]. Background Entropy Loss: $L_{Ent} = -w_{blr} \log(w_{blr}) - (1-w_{blr}) \log(1-w_{blr})$, where $w_{blr}$ is the color contribution of the last sampling point [S18, unofficial]. Per-point RGB Loss: $L_{Point} = (1/|R|) \sum_{r \in R} (1/P_r) \sum_{i=0}^{P_r} ||c_i - C(r)||^2$ [S18, unofficial]. Cycle Loss: $L_{Cyc} = (1/|R|) \sum_{r \in R} (1/P_r) \sum_{i=0}^{P_r} (||f_\psi(x_i, t)||^2 + ||f_\xi'(x'_i, t)||^2)$ [S18, unofficial]. Hyperparameters $\alpha_p, \alpha_e, \alpha_c$ control weights [S18, unofficial].
+ 
+ ### InfNeRF Forward Rendering
+-A rendering strategy for an octree-based NeRF where density and color are estimated by traversing a pruned tree structure [S19]. It sets itself apart by supporting infinite scale rendering with $O(\log n)$ space complexity. If a sampling sphere reaches a node with sufficient granularity (GSD), that node's NeRF is evaluated; if interrupted by a pruned node or nil child, it reverts to the parent node's NeRF. If $r < node.gsd$, it finds the index $i$ of the subcube containing position $x$ within the node's AABB. The additional computational overhead includes $\log(n)$ floating-point comparisons and memory reads, considered negligible compared to NeRF evaluation [S19].
++A rendering strategy for an octree-based NeRF where density and color are estimated by traversing a pruned tree structure [S19]. It sets itself apart by supporting infinite scale rendering with $O(\log n)$ space complexity [S19]. If a sampling sphere reaches a node with sufficient granularity (GSD), that node's NeRF is evaluated; if interrupted by a pruned node or nil child, it reverts to the parent node's NeRF [S19]. If $r < node.gsd$, it finds the index $i$ of the subcube containing position $x$ within the node's AABB [S19]. The additional computational overhead includes $\log(n)$ floating-point comparisons and memory reads, considered negligible compared to NeRF evaluation [S19].
+ 
+ ## Operating characteristics
+ *   **Time Complexity:** $O(N \cdot S)$, where $N$ is the number of rays and $S$ is the number of samples per ray. With adaptive marching and occupancy grids, effective $S$ is reduced [S11, S13, unofficial].
+-*   **Memory Complexity:** $O(N \cdot S)$ for storing intermediate tensors. Chunking reduces peak memory to $O(C \cdot S)$, where $C$ is chunk size [S1, S4, unofficial].
++*   **Memory Complexity:** $O(N \cdot S)$ for storing intermediate tensors. Chunking reduces peak memory usage by processing rays in smaller batches [S4, unofficial].
+ *   **Measured Performance:** Standard NeRF training takes hours to days. Instant-NGP (using hash grids and CUDA ray marching) reduces training to seconds/minutes [S4, unofficial].
+ *   **Scaling:** Scales well with GPU parallelism due to independent ray processing. Occupancy grids and density bitfields improve scalability by skipping empty space [S11, S13, unofficial].

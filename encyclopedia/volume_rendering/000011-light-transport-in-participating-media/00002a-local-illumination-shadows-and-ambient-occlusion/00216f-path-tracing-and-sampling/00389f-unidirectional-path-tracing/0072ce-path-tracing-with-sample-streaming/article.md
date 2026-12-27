@@ -1,0 +1,116 @@
+# Path Tracing with Sample Streaming
+
+Also called: Streaming Path Tracing
+
+## Overview
+Path Tracing with Sample Streaming is a unidirectional path tracing algorithm that maintains a single active ray alternating between scattering and shadow states, using Woodcock tracking for distance sampling and sample streaming for batch inference [S1]. It decouples sample coordinate computation from shading logic to facilitate Structure-of-Arrays (SoA) layouts, which optimize coalesced global memory accesses during ray marching [S1].
+
+## How it works
+The method implements a unidirectional path tracer where each ray alternates between a scattering state (propagating through the medium) and a shadow state (estimating transmittance to light sources) [S1]. The core design separates the `sample` function, which computes the next interaction coordinate and handles state transitions, from the `shade` function, which handles throughput accumulation, Russian Roulette, and volume boundary checks [S1].
+
+### Inputs and Outputs
+*   **Inputs**: A set of primary rays; a volume representation capable of evaluating extinction coefficient $\sigma_t(\mathbf{x})$ and phase function; light source parameters [S1].
+*   **Outputs**: Not given in the sources.
+
+### Data Structures
+The implementation uses a Structure-of-Arrays (SoA) layout for rays to facilitate coalesced global memory accesses [S1]. Key fields per ray include: `org` (origin), `next_coordinate` (last hit point), `throughput` (accumulated radiance weight), `shadow` (boolean state flag), and `valid` (active status) [S1].
+
+### Woodcock Tracking
+Distance sampling uses Woodcock (delta) tracking [S1]. Given a maximum extinction coefficient $\mu_{\max}$ and uniform random variables $\zeta, \xi \sim U[0,1]$, a candidate distance is computed as:
+$$t = -\frac{\ln(1-\zeta)}{\mu_{\max}}$$
+A real collision occurs if $\xi < \frac{\sigma_t(\mathbf{x} + t\omega)}{\mu_{\max}}$; otherwise it is a null collision and the loop repeats [S1]. If the ray exits the volume without a real collision, the function returns `INVALID` [S1].
+
+### Algorithm Steps
+1. **Initialization**: Initialize rays (exact initial values not given in the sources) [S1].
+2. **Sample Coordinate (`sample` function)**: If `ray.has_hit(t)` is true, set `ray.next_coordinate = ray.at(t)` and return `true` [S1]. If `ray.shadow` is true, compute direct lighting transmittance to the light source using Woodcock tracking, set `ray.shadow = false`, re-generate a scattering coordinate via Woodcock tracking, and if a hit is found, update `ray.next_coordinate` and return `true` [S1]. Otherwise return `false` [S1].
+3. **Shade and Advance (`shade` function)**: If `ray.is_null_collision()` is true, return `true` (ray terminated) [S1]. If `ray.shadow` is true, set `ray.shadow = false` [S1]. Else, apply Russian Roulette; if terminated, return `false` [S1]. Update `ray.throughput *= phase_function(params, ray)` [S1]. Advance `ray.org = ray.next_coordinate` [S1]. Set `ray.shadow = true` [S1]. Return `ray.intersect_volume()` to check volume bounds [S1].
+4. **Main Loop**: Iterate while `ray.valid`. Call `sample()`. If it returns `true`, save ray state; else accumulate pixel color and terminate [S1]. Call `shade()`. If it returns `true`, terminate; else continue [S1].
+
+### Pseudocode
+> **Unverified code.** The code below did not pass a test run against a reference implementation, or no test fits it, so it may contain errors.
+
+```python
+import math
+import random
+
+def woodcock_track(ray, mu_max):
+    """Generates a sample distance using Woodcock tracking."""
+    while True:
+        zeta = random.uniform(0, 1)
+        xi = random.uniform(0, 1)
+        t = -math.log(1 - zeta) / mu_max
+        x = ray.org + t * ray.direction
+        if xi < ray.volume_sigma_t(x) / mu_max:
+            return t  # Real collision
+        # Null collision: loop repeats
+    return float('inf')  # Exited volume
+
+def russian_roulette(ray):
+    """Terminates ray with probability 1 - max(throughput). Scales throughput by 1/max(throughput) if survived [G]."""
+    p = max(ray.throughput)
+    if p == 0:
+        return True
+    if random.uniform(0, 1) < 1 - p:
+        return True
+    ray.throughput /= p
+    return False
+
+def sample(ray):
+    """Computes the next sample coordinate and handles shadow-to-scattering transition."""
+    if ray.has_hit():
+        ray.next_coordinate = ray.at(ray.hit_t)
+        return True
+    if ray.shadow:
+        # Sources do not provide direct lighting computation details.
+        ray.shadow = False
+        # Sources do not provide scattering ray switch details.
+        # Sources do not provide coordinate regeneration details.
+        if ray.has_hit():
+            ray.next_coordinate = ray.at(ray.hit_t)
+            return True
+    return False
+
+def shade(params, ray):
+    """Handles throughput, Russian Roulette, and state transitions."""
+    if ray.is_null_collision():
+        return True
+    if ray.shadow:
+        ray.shadow = False
+        # Sources do not provide scattering ray switch details.
+    else:
+        if russian_roulette(ray):
+            return False
+        ray.throughput *= phase_function(params, ray)
+        ray.org = ray.next_coordinate
+        ray.shadow = True
+    return ray.intersect_volume()
+
+def render_kernel(params, rays):
+    """Main streaming loop."""
+    for ray in rays:
+        # Sources do not provide ray initialization details.
+        valid = sample(ray)
+        if valid:
+            save_ray(params, ray)
+        else:
+            accumulate_pixel_color(params, ray)
+        done = shade(params, ray)
+        if done:
+            break
+```
+
+### Parameters and Edge Cases
+*   **Null Collisions**: If Woodcock tracking returns a null collision, the tracking loop repeats until a real collision or volume exit occurs [S1].
+*   **Russian Roulette**: Used to terminate paths with low throughput [S1].
+*   **Precision and Boundaries**: Floating-point precision in tracking and boundary intersection handling are not given in the sources.
+
+## Operating characteristics
+*   **Performance**: Optimized for ray marching by computing sample coordinates separately after compaction, organizing samples in a Structure-of-Arrays layout to facilitate coalesced global memory accesses [S1].
+*   **Strengths**: Efficient batched inference, unified loop for scattering and shadowing, correct handling of volumetric interactions [S1].
+*   **Verification**: The approach was verified through pixel-wise comparison with a reference mega-kernel implementation [S1].
+
+## Background
+The method was introduced to address the computational cost of neural volume representations by minimizing the number of sample evaluations required [S1]. It builds on standard unidirectional path tracing principles but adapts the loop structure to support sample streaming and state alternation [S1]. The approach was verified through pixel-wise comparison with a reference mega-kernel implementation [S1].
+
+## Sources
+[S1] Interactive Volume Visualization via Multi-Resolution Hash Encoding, https://arxiv.org/abs/2207.11620, fetched 2026-10-26

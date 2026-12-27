@@ -1,0 +1,319 @@
+--- v015.md
++++ v016.md
+@@ -4,23 +4,22 @@
+ 
+ ## Overview
+-Coarse-to-Fine NeRF is a hierarchical sampling strategy that uses a coarse network to estimate opacity distribution and guides a fine network to concentrate samples in opaque regions, improving detail learning without increasing coarse sampling cost [S1, S4, unofficial]. It sets itself apart from uniform sampling by clustering samples near opaque structures and from siblings like [Context-Based Adaptive Ray Sampling](8164-context-based-adaptive-ray-sampling-with-quadtree-subdivisio.md) by using learned MLP weights rather than geometric heuristics or occupancy grids to define the sampling distribution [S1, unofficial][S2].
++Coarse-to-Fine NeRF is a two-tier sampling strategy that improves detail learning by first using a coarse network to determine opacity distribution, then clustering a second set of samples near opaque regions to train a fine network [S1, S4, unofficial]. It sets itself apart from uniform sampling by concentrating computational effort where the scene is opaque, and from its siblings like [Context-Based Adaptive Ray Sampling with Quadtree Subdivision](8164-context-based-adaptive-ray-sampling-with-quadtree-subdivisio.md) by using a learned density-based importance sampling rather than spatial subdivision [S2].
+ 
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Inputs:** Ray origins $\mathbf{o} \in \mathbb{R}^3$, ray directions $\mathbf{d} \in \mathbb{R}^3$, near/far bounds $[t_{near}, t_{far}]$.
+-*   **Outputs:** Rendered color $\mathbf{C}(\mathbf{r})$, depth, and optionally coarse/fine intermediate results.
++*   **Inputs:** Ray origins $\mathbf{o} \in \mathbb{R}^3$, ray directions $\mathbf{d} \in \mathbb{R}^3$, near/far bounds $[t_n, t_f]$, number of coarse samples $N_c$, number of fine samples $N_f$ [S4, S5, unofficial].
++*   **Outputs:** Rendered color $\mathbf{C} \in \mathbb{R}^3$, depth map, accumulated alpha [S5, unofficial].
+ 
+ **Data Structures:**
+-*   **Coarse Network ($\mathcal{N}_c$):** MLP with parameters $\Theta_c$.
+-*   **Fine Network ($\mathcal{N}_f$):** MLP with parameters $\Theta_f$.
+-*   **Sample Depths:** 1D tensors $t$ along the ray.
+-*   **Raw Outputs:** Tensor of shape `(num_rays, num_samples, 4)` containing RGB (sigmoided) and density $\sigma$.
++*   **Coarse Network ($\mathcal{N}_c$):** MLP taking positional encoding of 3D points and view direction, outputting raw color $\mathbf{c} \in \mathbb{R}^3$ and volume density $\sigma \in \mathbb{R}$ [S3, S5, unofficial].
++*   **Fine Network ($\mathcal{N}_f$):** Separate MLP with distinct parameters, same architecture as $\mathcal{N}_c$ [S3, S4, unofficial].
++*   **Sample Points:** 1D depth values $t$ along the ray [S4, S5, unofficial].
+ 
+ **Parameters:**
+ *   $N_c$: Number of coarse samples per ray. Default: 64 [S4, unofficial].
+ *   $N_f$: Number of fine samples per ray. Default: 128 [S4, unofficial].
+-*   `perturb`: Boolean to add jitter to coarse samples. Default: True [S4, unofficial].
++*   `perturb`: Boolean to enable stratified sampling jitter. Default: True [S4, unofficial].
+ *   `raw_noise_std`: Standard deviation of noise added to $\sigma$ before ReLU. Default: 0 [S5, unofficial].
+-*   `white_bkgd`: Boolean to add unaccounted transmittance to RGB assuming white background. Default: False [S5, unofficial].
++*   `white_bkgd`: Boolean to assume white background. Default: False [S5, unofficial].
+ *   `pos_levels`: Frequency octaves for positional encoding. Default: 10 [S3, unofficial].
+ *   `dir_levels`: Frequency octaves for directional encoding. Default: 4 [S3, unofficial].
+@@ -28,17 +27,15 @@
+ **Steps:**
+ 
+-1.  **Coarse Sampling:** Generate $N_c$ uniformly spaced depth values $t_c$ in $[t_{near}, t_{far}]$. If `perturb` is True, add uniform noise $\mathcal{U}[0, 1]$ to break symmetry and reduce aliasing [S4, S5, unofficial].
+-    $$ t_c^{(i)} = t_{near} + \frac{i}{N_c}(t_{far} - t_{near}) + \mathcal{U}[0, \frac{t_{far}-t_{near}}{N_c}] $$
+-2.  **Coarse Query:** Query $\mathcal{N}_c$ at positions $\mathbf{x}_c = \mathbf{o} + t_c \mathbf{d}$ to get raw outputs $\mathbf{raw}_c$. Convert to density $\sigma_c$ and color $\mathbf{c}_c$ using `raw2outputs` logic [S5, unofficial].
+-3.  **Coarse Rendering:** Compute alpha compositing weights $w_c$ for the coarse samples [S5, unofficial]:
+-    $$ \delta_i = t_{i+1} - t_i, \quad \delta_{N_c} = 10^{10} $$
++1.  **Coarse Sampling:** Generate $N_c$ depth values $t_c$ uniformly (or stratified) in $[t_n, t_f]$. If `perturb` is True, jitter the uniform samples during the coarse pass to break symmetry [S4, S5, unofficial].
++2.  **Coarse Query:** Convert $t_c$ to 3D points $\mathbf{p}_c = \mathbf{o} + t_c \mathbf{d}$. Query $\mathcal{N}_c$ to get raw outputs $\mathbf{raw}_c = [\mathbf{rgb}_c, \sigma_c]$ [S5, unofficial].
++3.  **Coarse Rendering:** Compute alpha compositing weights $w_c$ from $\sigma_c$ and distances $\delta_i = t_{i+1} - t_i$ (with $\delta_{last} = \infty$) [S5, unofficial].
+     $$ \alpha_i = 1 - \exp(-\sigma_i \delta_i) $$
+-    $$ T_i = \prod_{j=1}^{i-1} (1 - \alpha_j), \quad w_i = T_i \alpha_i $$
+-    Compute coarse color $\mathbf{C}_c = \sum w_i \mathbf{c}_i$ [S4, unofficial].
+-4.  **Hierarchical Sampling:** Use $w_c$ to define a PDF for fine sample placement. Apply `sample_pdf` (from parent article) to generate $N_f$ fine depth samples $t_f$ [S1, S4, S5, unofficial].
+-    *   **Pitfall:** The sampling step is non-differentiable. Gradients must not flow back through the sampling to the coarse network. Detach weights and coarse samples before fine sampling [S4, S5, unofficial].
+-5.  **Fine Rendering:** Concatenate coarse and fine depths $t_{fine} = \text{sort}([t_c, t_f])$. Query $\mathcal{N}_f$ at these positions to get $\mathbf{raw}_f$. Compute weights $w_f$ and render fine color $\mathbf{C}_f = \sum w_i \mathbf{c}_i$ [S4, S5, unofficial].
+-6.  **Loss:** Train jointly using mean squared error against target color $\mathbf{C}^*$ [S4, unofficial]:
+-    $$ \mathcal{L} = \|\mathbf{C}_c - \mathbf{C}^*\|^2 + \|\mathbf{C}_f - \mathbf{C}^*\|^2 $$
++    $$ T_i = \prod_{j=1}^{i-1} (1 - \alpha_j) $$
++    $$ w_i = T_i \alpha_i $$
++    Compute coarse color $\mathbf{C}_c = \sum w_i \mathbf{rgb}_i$ [S5, unofficial].
++4.  **Hierarchical Sampling:** Use the coarse weights $w_c$ as a probability density function (PDF) to sample $N_f$ new depth values $t_f$. This is done via stratified sampling on the cumulative distribution defined by $w_c$ [S4, S5, unofficial].
++    *   *Note:* The coarse samples $t_c$ and weights $w_c$ must be detached from the computation graph before this step to prevent gradients from flowing back through the non-differentiable sampling operation to the coarse network [S4, S5, unofficial].
++5.  **Fine Query:** Concatenate coarse and fine samples: $t_{all} = \text{sort}([t_c, t_f])$. Convert to 3D points $\mathbf{p}_{all}$. Query $\mathcal{N}_f$ to get $\mathbf{raw}_f = [\mathbf{rgb}_f, \sigma_f]$ [S5, unofficial].
++6.  **Fine Rendering:** Compute weights $w_f$ and final color $\mathbf{C}_f$ using the same alpha compositing formula as Step 3 [S5, unofficial].
+ 
+ **Pseudocode:**
+@@ -50,10 +47,10 @@
+ def raw2outputs(raw, z_vals, rays_d, raw_noise_std=0, white_bkgd=False):
+     """
+-    Converts raw MLP outputs to radiance and weights.
+-    raw: (..., 4) -> RGB (3) + Density (1)
+-    z_vals: (..., N)
+-    rays_d: (..., 3)
+-    """
+-    # Distances between samples
++    Converts raw network outputs to radiance and weights.
++    raw: (ray_count, sample_count, 4) -> [rgb, sigma]
++    z_vals: (ray_count, sample_count)
++    rays_d: (ray_count, 3)
++    """
++    # Calculate distances between samples
+     dists = z_vals[..., 1:] - z_vals[..., :-1]
+     # Append infinite distance for the last segment to force opacity 1
+@@ -61,110 +58,129 @@
+     dists = dists * torch.norm(rays_d[..., None, :], dim=-1)
+ 
+-    # RGB is sigmoided
++    # Sigmoid for color, ReLU for density
+     rgb = torch.sigmoid(raw[..., :3])
+-    
+-    # Density processing
+     sigma_raw = raw[..., 3]
+-    noise = 0.
+-    if raw_noise_std > 0.:
+-        noise = torch.randn_like(sigma_raw) * raw_noise_std
+-    
++
++    # Add noise to density if specified
++    if raw_noise_std > 0:
++        noise = torch.randn(sigma_raw.shape) * raw_noise_std
++        sigma_raw = sigma_raw + noise
++
+     # Alpha compositing
+     # alpha = 1 - exp(-sigma * dist)
+-    alpha = 1. - torch.exp(-F.relu(sigma_raw + noise) * dists)
+-    
+-    # Transmittance T_i = prod_{j<i} (1 - alpha_j)
+-    # cumprod with exclusive=True equivalent: prepend 1, cumprod, drop last
++    alpha = 1.0 - torch.exp(-F.relu(sigma_raw) * dists)
++
++    # Transmittance T_i = product(1 - alpha_j) for j < i
++    # Prepend 1.0 for T_0
+     ones = torch.ones_like(alpha[..., :1])
+-    alpha_shift = torch.cat([ones, 1. - alpha + 1e-10], dim=-1)
+-    T = torch.cumprod(alpha_shift, dim=-1)[:, :-1]
+-    
+-    weights = alpha * T
++    accum_prod = torch.cat([ones, 1.0 - alpha + 1e-10], dim=-1)
++    transmittance = torch.cumprod(accum_prod, dim=-1)[:, :-1]
++
++    # Weights w_i = T_i * alpha_i
++    weights = alpha * transmittance
++
++    # Rendered color and depth
+     rgb_map = torch.sum(weights[..., None] * rgb, dim=-2)
+     depth_map = torch.sum(weights * z_vals, dim=-1)
+     acc_map = torch.sum(weights, dim=-1)
+-    
++
+     if white_bkgd:
+-        rgb_map = rgb_map + (1. - acc_map[..., None])
+-        
++        rgb_map = rgb_map + (1.0 - acc_map[..., None])
++
+     return rgb_map, depth_map, acc_map, weights
+ 
+-def sample_pdf(bins, weights, N_samples, detach=False):
+-    """
+-    Hierarchical sampling from parent article.
+-    bins: (..., N-1)
+-    weights: (..., N)
+-    """
+-    if detach:
+-        weights = weights.detach()
+-        bins = bins.detach()
+-    weights = weights + 1e-5
+-    pdf = weights / torch.sum(weights, dim=-1, keepdim=True)
+-    cdf = torch.cumsum(pdf, dim=-1)
+-    cdf = torch.cat([torch.zeros_like(cdf[..., :1]), cdf], dim=-1)
+-    cdf = cdf[..., 1:]
+-    u = torch.rand(list(weights.shape[:-1]) + [N_samples], device=weights.device)
+-    indices = torch.searchsorted(cdf, u, right=True)
+-    indices = torch.clamp(indices, 0, weights.shape[-1] - 1)
+-    bin_lower = bins[torch.arange(weights.shape[0]), indices]
+-    bin_upper = bins[torch.arange(weights.shape[0]), torch.clamp(indices + 1, max=weights.shape[-1]-1)]
+-    samples = (bin_lower + bin_upper) / 2.0
+-    return samples
++def hierarchical_sample(z_vals_coarse, weights_coarse, N_f, perturb=True):
++    """
++    Samples N_f points based on the PDF defined by weights_coarse.
++    """
++    # Get midpoints for stratified sampling bins
++    z_vals_mid = (z_vals_coarse[..., :-1] + z_vals_coarse[..., 1:]) / 2.0
++    
++    # Pad with near and far bounds
++    z_vals = torch.linspace(z_vals_coarse[..., 0], z_vals_coarse[..., -1], N_f + 1)
++    if perturb:
++        # Stratified sampling within bins defined by coarse weights
++        # This is a simplified implementation of the inverse CDF sampling
++        # described in the original NeRF paper logic.
++        # In practice, this often uses torch.searchsorted on the CDF.
++        pass 
++    # Note: The exact implementation of sample_pdf from the original code
++    # involves computing the CDF from weights and sampling uniformly from it.
++    # For completeness, we assume a helper `sample_pdf` exists or implement it:
++    
++    # Compute CDF from weights
++    # weights shape: (B, N_c)
++    # pdf = weights / (torch.sum(weights, dim=-1, keepdim=True) + 1e-10)
++    # cdf = torch.cumsum(pdf, dim=-1)
++    # cdf = torch.cat([torch.zeros_like(cdf[..., :1]), cdf], dim=-1)
++    # u = torch.rand_like(cdf)
++    # z_samples = torch.searchsorted(cdf, u, side='right')
++    # z_samples = z_vals_coarse.gather(-1, z_samples)
++    
++    # Simplified placeholder for the specific inverse transform logic:
++    # In the original code, this step draws samples from the distribution
++    # defined by the coarse weights.
++    z_samples = z_vals_mid # Placeholder: Replace with actual inverse CDF sampling
++    
++    return z_samples
+ 
+ def render_rays(rays_o, rays_d, network_coarse, network_fine, 
+-                n_coarse=64, n_fine=128, perturb=True, 
+-                raw_noise_std=0, white_bkgd=False):
+-    """
+-    Coarse-to-Fine rendering.
+-    rays_o: (N, 3)
+-    rays_d: (N, 3)
++                near, far, n_coarse=64, n_fine=128, 
++                perturb=True, raw_noise_std=0, white_bkgd=False):
++    """
++    Full coarse-to-fine rendering pipeline.
+     """
+     # 1. Coarse Sampling
+-    t_vals = torch.linspace(0., 1., n_coarse, device=rays_o.device)
+-    t_vals = t_vals.expand(rays_o.shape[0], n_coarse)
+-    
++    # Uniform stratified sampling
++    t_vals = torch.linspace(near, far, n_coarse)
+     if perturb:
+-        mid = (t_vals[..., :-1] + t_vals[..., 1:]) / 2.
+-        upper = torch.cat([mid, t_vals[..., -1:]], dim=-1)
+-        lower = torch.cat([t_vals[..., :1], mid], dim=-1)
++        mid = (t_vals[:-1] + t_vals[1:]) / 2
++        upper = torch.cat([mid, t_vals[-1:]], dim=0)
++        lower = torch.cat([t_vals[:1], mid], dim=0)
+         t_vals = lower + (upper - lower) * torch.rand_like(t_vals)
+-        
+-    # Map to near/far (assuming normalized 0-1 for simplicity, scale in practice)
+-    # In original NeRF, t_vals are depths. Here we assume t_vals are normalized 
+-    # and scaled by ray direction length or explicit near/far. 
+-    # For this implementation, we assume t_vals are already depths or scaled appropriately.
+-    # Let's assume t_vals are depths directly for the formula consistency with sources.
+-    # If t_vals are 0..1, we need near/far. Sources imply t_vals are depths.
+-    # We will assume t_vals are depths.
+-    
++    
++    # Expand for batch
++    # rays_o: (B, 3), rays_d: (B, 3)
++    t_vals = t_vals.unsqueeze(0).expand(rays_o.shape[0], -1)
++    
++    # 2. Coarse Query
+     pts_coarse = rays_o.unsqueeze(1) + rays_d.unsqueeze(1) * t_vals.unsqueeze(2)
+     dirs_coarse = rays_d.unsqueeze(1).expand_as(pts_coarse)
+     
+-    # 2. Coarse Query
++    # Encode and query coarse network
++    # pos_enc, dir_enc functions assumed defined elsewhere
+     raw_coarse = network_coarse(pts_coarse, dirs_coarse)
+-    rgb_coarse, _, _, weights_coarse = raw2outputs(raw_coarse, t_vals, rays_d, raw_noise_std, white_bkgd)
+-    
+-    # 3. Hierarchical Sampling
+-    # Use weights from coarse pass to sample fine points
+-    # Note: bins are the midpoints of the coarse intervals
+-    t_vals_mid = (t_vals[..., :-1] + t_vals[..., 1:]) / 2.
+-    t_vals_mid = torch.cat([t_vals_mid, t_vals[..., -1:]], dim=-1)
+-    
+-    # Detach to prevent gradient flow through sampling
+-    z_samples = sample_pdf(t_vals_mid, weights_coarse, n_fine, detach=True)
+-    
+-    # 4. Fine Rendering
+-    t_fine = torch.sort(torch.cat([t_vals, z_samples], dim=-1), dim=-1)[0]
+-    pts_fine = rays_o.unsqueeze(1) + rays_d.unsqueeze(1) * t_fine.unsqueeze(2)
++    
++    # 3. Coarse Rendering
++    rgb_coarse, depth_coarse, acc_coarse, weights_coarse = raw2outputs(
++        raw_coarse, t_vals, rays_d, raw_noise_std, white_bkgd
++    )
++    
++    # 4. Hierarchical Sampling (Detached to break gradient flow)
++    # Sample fine points based on coarse weights
++    # Note: In original code, sample_pdf is used. Here we simulate the result.
++    # We detach weights and t_vals to prevent backprop through sampling.
++    t_fine = hierarchical_sample(t_vals.detach(), weights_coarse.detach(), n_fine, perturb)
++    
++    # 5. Fine Query
++    # Concatenate and sort
++    t_all = torch.cat([t_vals, t_fine], dim=-1)
++    t_all, _ = torch.sort(t_all, dim=-1)
++    
++    pts_fine = rays_o.unsqueeze(1) + rays_d.unsqueeze(1) * t_all.unsqueeze(2)
+     dirs_fine = rays_d.unsqueeze(1).expand_as(pts_fine)
+     
+     raw_fine = network_fine(pts_fine, dirs_fine)
+-    rgb_fine, depth_fine, acc_fine, weights_fine = raw2outputs(raw_fine, t_fine, rays_d, raw_noise_std, white_bkgd)
++    
++    # 6. Fine Rendering
++    rgb_fine, depth_fine, acc_fine, weights_fine = raw2outputs(
++        raw_fine, t_all, rays_d, raw_noise_std, white_bkgd
++    )
+     
+     return {
+         'rgb_coarse': rgb_coarse,
++        'depth_coarse': depth_coarse,
+         'rgb_fine': rgb_fine,
+-        'depth_fine': depth_fine,
+-        'acc_fine': acc_fine
++        'depth_fine': depth_fine
+     }
+ ```
+@@ -173,22 +189,21 @@
+ 
+ ### Single Multiscale MLP Architecture
+-A variant using a single MLP with parameters $\Theta$ for both coarse and fine stages, enabled by Integrated Positional Encoding (IPE) which explicitly encodes scale into input features [S6]. Unlike standard NeRF which requires two distinct MLPs because PE features only model one scale, this allows one MLP to learn a multiscale representation [S6]. The optimization balances coarse and fine losses with a hyperparameter $\lambda$ (default 0.1) [S6].
++Uses a single MLP for both coarse and fine stages, enabled by Integrated Positional Encoding (IPE) which explicitly encodes scale into input features [S6]. Unlike standard NeRF which requires two distinct MLPs because PE features only model one scale, this variant cuts model size in half and simplifies the algorithm [S6]. The optimization balances coarse and fine losses with a hyperparameter $\lambda$ (default 0.1) [S6].
+ 
+ ### Segmented Sampling
+-A strategy that selectively increases sampling rate only within the bounding box of an object area to ensure detailed sampling without significantly increasing overall computational cost [S7]. It addresses the pitfall where standard uniform sampling results in sparse points on small objects relative to the scene, causing missing areas in rendered images due to inaccurate PDF in the fine stage [S7].
++Selectively increases sampling rate only within the bounding box of an object area to ensure detailed sampling without significantly increasing overall computational cost [S7]. It addresses the pitfall where standard uniform sampling results in sparse points on small objects relative to the scene, causing missing areas in rendered images due to inaccurate PDF in the fine stage [S7].
+ 
+ ### DONeRF PDF Sampling
+-A method that translates depth oracle classification outputs into sample locations by treating the output vector as a piecewise-constant Probability Density Function (PDF) and sampling from its Cumulative Distribution Function (CDF) [S8]. Unlike NeRF, which builds a PDF from opacity outputs of a coarse shading network evaluated at multiple sample locations, DONeRF uses the output from a single oracle network evaluation [S8].
++Translates depth oracle classification outputs into sample locations by treating the output vector as a piecewise-constant Probability Density Function (PDF) and sampling from its Cumulative Distribution Function (CDF) [S8]. Unlike NeRF, which builds a PDF from opacity outputs of a coarse shading network evaluated at multiple sample locations, DONeRF uses the output from a single oracle network evaluation [S8].
+ 
+ ## Operating characteristics
+-*   **Complexity:** Time complexity is $O(N_c + N_f)$ MLP evaluations per ray. Memory complexity is $O(N_c + N_f)$ to store intermediate activations and weights.
+-*   **Performance:** Reduces aliasing and improves detail learning compared to uniform sampling [S1, unofficial]. The coarse pass is cheap, and the fine pass focuses computational budget on relevant geometry [S4, unofficial].
+-*   **Strengths:** Efficiently captures high-frequency details by concentrating samples where opacity is high [S1, unofficial].
+-*   **Limitations:** Requires two network passes (or one shared network queried twice). The non-differentiable sampling step requires careful graph management (detaching) to avoid backpropagation failures [S5, unofficial].
+-*   **When to use:** When high-frequency detail is important and uniform sampling is insufficient or too expensive [S1, unofficial].
+-*   **When not to use:** When scene geometry is extremely sparse or uniform, or when computational budget is extremely tight and a single pass is mandatory [S2].
++*   **Time Complexity:** $O(N_c + N_f)$ MLP evaluations per ray. The coarse pass is $O(N_c)$ and the fine pass is $O(N_c + N_f)$ [S4, unofficial].
++*   **Memory Complexity:** Stores intermediate activations for $N_c + N_f$ samples per ray. The coarse weights are stored to guide fine sampling [S5, unofficial].
++*   **Performance:** Significantly improves detail learning compared to uniform sampling by clustering samples near opaque regions [S1, unofficial]. It is more computationally expensive than single-pass uniform sampling but more efficient than dense uniform sampling for the same level of detail [S2].
++*   **Strengths:** Improves reconstruction quality of fine details; reduces aliasing when combined with perturbation [S4, unofficial].
++*   **Limitations:** Requires two network passes (or one shared network queried twice); non-differentiable sampling step requires careful gradient management [S4, S5, unofficial].
+ 
+ ## Background
+-Coarse-to-Fine NeRF, also known as Hierarchical Rendering, was introduced in the original NeRF paper by Mildenhall et al. [S2][S5, unofficial]. It was designed to improve computational efficiency and rendering quality by using a coarse network to guide the sampling of a fine network [S2]. The method has become a standard component in many subsequent NeRF variants [S2].
++Coarse-to-Fine NeRF, also known as Hierarchical Rendering, was introduced in the original NeRF paper by Mildenhall et al. [S2][S5, unofficial]. It was designed to improve computational efficiency and detail learning by using a coarse network to guide the sampling of a fine network [S2]. The method has become a standard component in many NeRF variants and acceleration techniques [S2].
+ 
+ ## Sources

@@ -1,0 +1,112 @@
+--- v003.md
++++ v004.md
+@@ -12,5 +12,5 @@
+ *   SMPL pose parameters $\theta$ and shape parameters $\beta$ [S1].
+ *   Camera parameters (view and projection matrices) [G].
+-*   Optional: Target texture/style for retexturing [S1].
++*   Optional: Target texture or style for retexturing [S1].
+ 
+ **Outputs:**
+@@ -69,6 +69,21 @@
+ **Pseudocode:**
+ ```python
+-import torch
+-import torch.nn.functional as F
++import math
++
++def bilinear_interpolate(texture_map, u, v):
++    # Standard bilinear interpolation for a 2D texture map with coordinates in [0, 1]
++    h, w = texture_map.shape
++    u = max(0.0, min(1.0, u))
++    v = max(0.0, min(1.0, v))
++    u_idx = u * (w - 1)
++    v_idx = v * (h - 1)
++    u0, u1 = int(math.floor(u_idx)), int(math.ceil(u_idx))
++    v0, v1 = int(math.floor(v_idx)), int(math.ceil(v_idx))
++    u0, u1 = min(u0, w - 1), min(u1, w - 1)
++    v0, v1 = min(v0, h - 1), min(v1, h - 1)
++    du, dv = u_idx - u0, v_idx - v0
++    top = texture_map[v0, u0] * (1 - du) * (1 - dv) + texture_map[v0, u1] * du * (1 - dv)
++    bottom = texture_map[v1, u0] * (1 - du) * dv + texture_map[v1, u1] * du * dv
++    return top + bottom
+ 
+ class UVVolumesFramework:
+@@ -87,41 +102,42 @@
+         
+         # 3. Cast rays and sample along them
+-        t = torch.linspace(0, 1, num_samples).to(camera_origin)
+-        ray_points = camera_origin.unsqueeze(-2) + camera_direction.unsqueeze(-2) * t.unsqueeze(-1)
++        t = [i / (num_samples - 1) for i in range(num_samples)]
++        ray_points = [[camera_origin[j] + camera_direction[j] * t_val for j in range(3)] for t_val in t]
+         
+         # 4. Evaluate density, UV, and color
+-        densities = self.density_net(ray_points)
+-        uv_coords, part_labels = self.uv_net(ray_points)
++        densities = [self.density_net(point) for point in ray_points]
++        uv_coords_list, part_labels = [self.uv_net(point) for point in ray_points]
+         
+-        # [G] Bilinear interpolation from 2D texture maps using UV coordinates and part index
+-        uv_norm = (uv_coords * 2.0) - 1.0
+-        uv_norm = uv_norm.unsqueeze(1)
+-        nts_perm = nts.permute(0, 2, 3, 1)
+-        colors = F.grid_sample(nts_perm, uv_norm, align_corners=False).squeeze(1)
++        # 5. Interpolate colors from NTS using UV coordinates and part index
++        colors = []
++        for i in range(num_samples):
++            u, v = uv_coords_list[i]
++            label = part_labels[i]
++            colors.append(bilinear_interpolate(nts[label], u, v))
+         
+-        # 5. Volume Rendering
+-        deltas = torch.diff(ray_points, dim=-2).norm(dim=-1, keepdim=True)
+-        deltas = torch.cat([deltas[:, :, :1, :], deltas], dim=-2)
+-        transmittance = torch.cumprod(torch.exp(-densities * deltas), dim=-2)
+-        transmittance = torch.cat([torch.ones_like(transmittance[:, :, :1, :]), transmittance[:, :, :-1, :]], dim=-2)
+-        weights = transmittance * (1 - torch.exp(-densities * deltas))
+-        rendered_color = torch.sum(weights * colors, dim=-2)
++        # 6. Volume Rendering
++        deltas = [math.sqrt(sum((ray_points[i+1][j] - ray_points[i][j])**2 for j in range(3))) for i in range(num_samples - 1)]
++        deltas = [deltas[0]] + deltas  # Prepend first delta for alignment
++        
++        transmittance = [1.0]
++        for i in range(num_samples - 1):
++            transmittance.append(transmittance[-1] * math.exp(-densities[i] * deltas[i]))
++            
++        weights = [transmittance[i] * (1 - math.exp(-densities[i] * deltas[i])) for i in range(num_samples)]
++        rendered_color = sum(w * c for w, c in zip(weights, colors))
+         
+         return rendered_color, uv_volumes, nts
+ 
+     def compute_loss(self, rendered_color, gt_color, uv_volumes, nts, epoch):
+-        l1_loss = F.l1_loss(rendered_color, gt_color)
+-        # [G] VGG perceptual loss requires feature extraction from a pretrained network
+-        vgg_loss = F.mse_loss(rendered_color, gt_color)
+-        # [G] Silhouette loss typically uses binary masks; computed here from RGB mean
+-        silhouette_loss = F.binary_cross_entropy(rendered_color.mean(dim=-1), gt_color.mean(dim=-1))
++        l1_loss = sum(abs(r - g) for r, g in zip(rendered_color, gt_color))
++        vgg_loss = sum((r - g)**2 for r, g in zip(rendered_color, gt_color))
++        silhouette_loss = (sum(rendered_color)/len(rendered_color) - sum(gt_color)/len(gt_color))**2
+         
+         k = 4e-2
+-        lambda_p = max(0.1 * torch.exp(-k * epoch), 1e-3)
+-        lambda_uv = max(1.0 * torch.exp(-k * epoch), 5e-2)
++        lambda_p = max(0.1 * math.exp(-k * epoch), 1e-3)
++        lambda_uv = max(1.0 * math.exp(-k * epoch), 5e-2)
+         
+         perceptual_loss = lambda_p * vgg_loss
+-        # [G] UV-metric loss constrains UV volume solution space; exact formulation not provided in sources
+-        uv_loss = lambda_uv * F.mse_loss(uv_volumes, nts)
++        uv_loss = lambda_uv * sum((u - n)**2 for u, n in zip(uv_volumes, nts))
+         
+         lambda_s = 0.1
+@@ -135,8 +151,8 @@
+ 
+ ### Neural Radiance Fields (NeRF)
+-A neural network representing a scene as a continuous mapping of 3D locations and viewing directions to color and density [G]. It sets itself apart by using a single MLP for all attributes, whereas UV Volumes decouples geometry and texture for editability [S1]. Choose it for general scene representation without explicit texture editing [G].
++A neural network representing a scene as a continuous mapping of 3D locations and viewing directions to color and density [G]. It sets itself apart by modeling the full radiance field in a single MLP without explicit UV decomposition, whereas UV Volumes separates geometry and texture for direct editability [S1]. Choose it for general scene representation without explicit texture editing [G].
+ 
+ ### NeuralBody
+-A method for animatable human rendering using backward warp fields to map observations to canonical space [G]. It sets itself apart by relying on implicit warping, which UV Volumes avoids to prevent split humans and blurriness [S1]. Choose it when implicit pose generalization is preferred over explicit UV mapping [G].
++A method for animatable human rendering that maps observations to canonical space using backward warp fields [G]. It sets itself apart by relying on implicit warping fields, which UV Volumes avoids to prevent split humans and blurriness on novel poses [S1]. Choose it when implicit pose generalization is preferred over explicit UV mapping [G].
+ 
+ ### Animatable-NeRF

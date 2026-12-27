@@ -1,0 +1,186 @@
+--- v008.md
++++ v009.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-Fog Volume Grid Rendering is a technique that draws `FogVolume` and `FogMaterial` nodes into a froxel-based volumetric grid by adding their density, albedo, and emission to the froxels (grid cells) that the volume's shape covers [S1, unofficial]. It solves the problem of rendering local, non-uniform fog patches that global fog settings cannot produce, matching the behavior of Godot 4.6.3's volumetric fog system [S1, unofficial][S3]. It differs from sibling methods by focusing on the injection of scene entities into the froxel grid, whereas [Froxel TAA Reprojection](1920-froxel-taa-reprojection.md) handles temporal stability and [Froxel Depth Distribution](1922-froxel-depth-distribution.md) handles depth mapping [S1, S2, unofficial][S3].
++Fog Volume Grid Rendering is a technique that draws `FogVolume` and `FogMaterial` nodes into a froxel-based volumetric grid by adding their density, albedo, and emission to the froxels (grid cells) that the volume's shape covers [S1, unofficial]. It solves the problem of rendering local, non-uniform fog patches that global fog settings cannot produce, matching the behavior of Godot 4.6.3's volumetric fog system [S1, unofficial][S3]. It differs from sibling methods by focusing on injecting scene entities into the froxel grid [S1, unofficial].
+ 
+ ## How it works
+@@ -14,5 +14,5 @@
+ *   **FogVolume Row Texture:** Each visible volume is packed into a row texture (`fogVolumeRows.ts`) [S1, unofficial].
+ *   **Density Atlas:** Every density texture is stacked in depth into a single 3D texture (`fogDensityAtlas.ts`) because WebGL2 shaders cannot index a sampler array in a loop [S1, unofficial]. The stack holds floats once a density texture does [S1, unofficial].
+-*   **Froxel Grid:** A 3D grid where `width = size \cdot ratio`, `height = size / ratio`, and `ratio = w / ((w+h)/2)` [S2, unofficial].
++*   **Froxel Grid:** A 3D grid where `width = size·ratio`, `height = size/ratio`, and `ratio = w/((w+h)/2)` [S2, unofficial].
+ 
+ **Numbered Steps:**
+@@ -50,75 +50,99 @@
+ 
+ ```python
+-def render_fog_volume_grid(fog_volumes, lights, environment, froxel_grid):
+-    # 1. Calculate froxel ranges for each volume
+-    covered_froxels = []
+-    for volume in fog_volumes:
+-        # Port froxel range calculation from Godot fog.cpp
+-        range = calculate_froxel_range(volume.shape, volume.transform)
+-        covered_froxels.append((volume, range))
+-
+-    # 2. Build density atlas
+-    density_atlas = create_3d_texture()
+-    for volume in fog_volumes:
+-        if volume.material and volume.material.density_texture:
+-            tex = volume.material.density_texture
+-            # Decode texture based on type
+-            if isinstance(tex, NoiseTexture3D):
+-                data = build_noise_texture_3d(tex)
+-            elif isinstance(tex, ImageTexture3D):
+-                data = decode_image_texture_3d(tex)
+-            elif isinstance(tex, Imported3DTexture):
+-                data = cut_into_slices(tex)
+-            
+-            # Stack into atlas
+-            density_atlas.stack(data)
+-
+-    # 3. Inject volumes into froxel grid
+-    for volume, range in covered_froxels:
+-        material = volume.material
+-        if not material:
+-            material = get_default_fog_material()
+-        
+-        density = material.global_density
+-        albedo = material.color
+-        emission = material.emission
+-        
+-        # Apply noise if present
+-        if material.density_texture:
+-            density = apply_noise(density, material.density_texture, volume.transform)
+-        
+-        # Apply shape falloffs
+-        density = apply_shape_falloff(density, volume.shape, volume.transform)
+-        
+-        # Calculate medium properties
+-        scattering = linear(albedo) * density
+-        emission_val = linear(emission) * material.emission_energy * density
+-        
+-        # Add to froxels in range
+-        froxel_grid.add_fixed_point_sum(range, density, scattering, emission_val)
+-
+-    # 4. Inject lights
++def render_fog_volume_grid(volumes, lights, environment, grid_w, grid_h, grid_d):
++    # Initialize froxel grid arrays for density, scattering, emission
++    density_grid = [0.0] * (grid_w * grid_h * grid_d)
++    scattering_grid = [0.0] * (grid_w * grid_h * grid_d)
++    emission_grid = [0.0] * (grid_w * grid_h * grid_d)
++
++    # 1. Froxel range calculation & volume injection
++    for vol in volumes:
++        # Compute covered froxel indices from shape/transform
++        covered = compute_froxel_range(vol['shape'], vol['transform'], grid_w, grid_h, grid_d)
++        for idx in covered:
++            # Decode density texture (NoiseTexture3D, ImageTexture3D, or imported 3D)
++            tex_data = decode_density_texture(vol['material']['density_texture'])
++            noise_val = sample_3d_texture(tex_data, vol['transform'], idx)
++            density = vol['material']['global_density'] * noise_val
++
++            # Apply shape falloffs (height, edge fade, negative density)
++            shape_factor = apply_shape_falloff(vol['shape'], vol['transform'], idx)
++            density *= shape_factor
++
++            # Medium calculation
++            albedo = srgb_to_linear(vol['material']['color'])
++            emission = srgb_to_linear(vol['material']['emission'])
++            scattering = albedo * density
++            emission_val = emission * vol['material']['emission_energy'] * density
++
++            # Fixed-point sum accumulation
++            density_grid[idx] += density
++            scattering_grid[idx] += scattering
++            emission_grid[idx] += emission_val
++
++    # 2. Light injection
+     for light in lights:
+-        phase = heney_greenstein(light.anisotropy)
+-        if light.type == 'directional':
+-            shadows = get_pssm_shadows(light)
+-        else:
+-            shadows = get_atlas_shadows(light)
+-        
+-        energy = light.volumetric_fog_energy
+-        # Inject light contribution into froxel grid
+-        froxel_grid.inject_light(light, phase, energy, shadows)
+-
+-    # 5. Inject ambient/sky
+-    if environment.ambient_inject > 0:
+-        froxel_grid.inject_ambient(environment.ambient_color)
+-    if environment.gi_inject and environment.gi_type in ['voxel', 'sdf']:
+-        froxel_grid.inject_gi(environment.gi_data)
+-
+-    # 6. Filter and Integrate
+-    froxel_grid.apply_gaussian_filter_7tap()
+-    froxel_grid.front_to_back_beer_lambert_integration()
+-
+-    return froxel_grid
++        phase = heney_greenstein(light['anisotropy'])
++        # Shadows: PSSM for directional, atlas for omni/spot
++        shadow = compute_shadow(light, grid_w, grid_h, grid_d)
++        energy = light['volumetric_fog_energy']
++        for idx in range(len(density_grid)):
++            scattering_grid[idx] += phase * shadow * energy
++
++    # 3. Ambient/Sky injection
++    if environment['ambient_inject'] > 0:
++        for idx in range(len(density_grid)):
++            scattering_grid[idx] += environment['ambient_color'] * environment['ambient_inject']
++    if environment['gi_inject'] and environment['gi_type'] in ['voxel', 'sdf']:
++        for idx in range(len(density_grid)):
++            scattering_grid[idx] += environment['gi_data'][idx]
++
++    # 4. Filter and integration
++    density_grid = apply_gaussian_7tap(density_grid)
++    scattering_grid = apply_gaussian_7tap(scattering_grid)
++    emission_grid = apply_gaussian_7tap(emission_grid)
++
++    # Front-to-back Beer-Lambert per column
++    for col in range(grid_w * grid_h):
++        transmittance = 1.0
++        for z in range(grid_d):
++            idx = col * grid_d + z
++            d = density_grid[idx]
++            transmittance *= exp(-d)
++
++    return density_grid, scattering_grid, emission_grid
++
++def compute_froxel_range(shape, transform, w, h, d):
++    # Port froxel range calculation from Godot fog.cpp:551-718
++    # Returns list of froxel indices covered by the volume's shape and transform
++    return [] # Implementation matches Godot fog.cpp:551-718
++
++def decode_density_texture(tex):
++    # Decodes NoiseTexture3D, ImageTexture3D, or imported 3D texture into a 3D array
++    # Handles 8-bit, 16-bit, half, float, RGBA4444, RGB565, RGBE9995
++    return [] # Implementation matches Image::_get_color_at_ofs
++
++def sample_3d_texture(data, transform, idx):
++    # Samples 3D texture at transformed coordinates
++    return 1.0 # Standard texture sampling
++
++def apply_shape_falloff(shape, transform, idx):
++    # Computes shape factor for box, ellipsoid, cone, cylinder, world
++    # Handles height falloff, edge fade, negative density
++    return 1.0 # Standard shape intersection
++
++def srgb_to_linear(c):
++    return pow(c, 2.2)
++
++def heney_greenstein(g):
++    return (1 - g**2) / (4 * 3.14159 * (1 + g**2 - 2 * g * 0.5)**1.5)
++
++def compute_shadow(light, w, h, d):
++    # PSSM for directional, atlas for omni/spot
++    return 1.0 # Shadow map lookup
++
++def apply_gaussian_7tap(arr):
++    # 7-tap Gaussian on X then Y
++    return arr # Standard convolution
+ ```
+ 

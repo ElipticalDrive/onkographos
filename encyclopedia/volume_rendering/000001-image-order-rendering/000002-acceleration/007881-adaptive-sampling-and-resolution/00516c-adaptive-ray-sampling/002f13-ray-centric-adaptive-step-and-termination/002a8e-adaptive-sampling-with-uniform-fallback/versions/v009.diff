@@ -1,0 +1,229 @@
+--- v008.md
++++ v009.md
+@@ -1,119 +1,137 @@
+ # Adaptive Sampling with Uniform Fallback
++
++
+ ## Overview
+-Adaptive Sampling with Uniform Fallback is a ray sampling strategy that combines data-driven adaptive step sizing with a deterministic uniform sampling backup [S1, unofficial]. It solves the problem of insufficient sample coverage in sparse or complex regions where adaptive estimators might under-sample rays, leading to visual artifacts or noise [S1, unofficial]. It sets itself apart from pure adaptive methods by guaranteeing a minimum sample density through a fallback mechanism, and from pure uniform methods by allowing higher efficiency in dense regions [S1, unofficial]. It builds on the shared principles of [Ray-Centric Adaptive Step and Termination](5938-ray-centric-adaptive-step-and-termination.md) [G].
++This method generates ray samples for volume rendering by combining an adaptive estimator (such as `nerfacc`) with a uniform sampling fallback. It addresses the problem of rays receiving insufficient samples due to aggressive adaptive skipping, which can lead to noisy or incomplete rendering. It differs from pure adaptive methods by guaranteeing a minimum sample density for rays that fail to meet a specific threshold, ensuring robustness at the cost of potential redundancy in empty space.
+ 
+ ## How it works
++The method operates in two phases: adaptive sampling followed by conditional uniform fallback.
++
+ **Inputs:**
+-*   Ray origins $O$ and directions $D$ for $N_v$ valid rays [S1, unofficial].
+-*   Ray-AABB intersection intervals $[t_{near}, t_{far}]$ for each ray [S1, unofficial].
+-*   An adaptive sampling estimator that produces adaptive sample intervals [S1, unofficial].
+-*   Parameters: `step_size` (base resolution for fallback), `enable_fallback` (boolean), `fallback_when_samples` (integer threshold for triggering fallback), and $K$ (number of uniform fallback samples per ray) [S1, unofficial].
++*   Ray origins $O$ and directions $D$.
++*   Volume bounds (AABB) defined by $t_{near}$ and $t_{far}$ for each ray.
++*   Adaptive estimator configuration (e.g., `nerfacc_estimator`).
++*   Fallback parameters: `enable_fallback` (boolean), `fallback_when_samples` (integer threshold $K_{min}$), and `fallback_num_samples` (integer $K_{fb}$).
+ 
+ **Outputs:**
+-*   Sample start times $t_s$ and end times $t_e$ for all generated samples [S1, unofficial].
+-*   Ray indices $ray\_idx$ mapping each sample to its originating ray [S1, unofficial].
++*   Sample start positions $t_s$ and end positions $t_e$ for all active samples.
++*   Ray indices mapping each sample to its source ray.
++*   Validity mask for rays.
+ 
+ **Data Structures:**
+-*   Arrays for $t_s, t_e, ray\_idx$ of shape $(N_{samples},)$ [S1, unofficial].
+-*   Array for ray counts per ray, used to identify low-sampled rays [S1, unofficial].
++*   `ray_idx`: Tensor of shape $(N_{samples})$, type `torch.long`, indicating which ray each sample belongs to.
++*   `t_s`, `t_e`: Tensors of shape $(N_{samples})$, type `float`, defining the segment bounds.
++*   `valid`: Boolean mask for rays that intersect the volume.
+ 
+ **Steps:**
+-1.  **Intersection:** Compute $t_{near}$ and $t_{far}$ for all rays using ray-AABB intersection. Filter rays where $t_{far} > t_{near}$. If no valid rays remain, return empty arrays [S1, unofficial].
+-2.  **Adaptive Sampling:** Call the adaptive estimator with valid ray parameters and `step_size` to generate initial sample intervals $(t_s, t_e)$ and their corresponding $ray\_idx$ [S1, unofficial].
+-3.  **Fallback Trigger Check:** If `enable_fallback` is True, count the number of samples assigned to each ray. Identify rays where the sample count is less than `fallback_when_samples` [S1, unofficial].
+-4.  **Uniform Fallback Generation:** For each identified low-sampled ray, compute uniform step size $dt = (t_{far} - t_{near}) / K$, where $K$ is the target fallback sample count. Generate uniform sample intervals: $t_{s, fb} = t_{near} + k \cdot dt$ and $t_{e, fb} = t_{s, fb} + dt$ for $k \in [0, K-1]$. Clamp the final $t_{e, fb}$ to $t_{far}$ to ensure bounds correctness [S1, unofficial].
+-5.  **Concatenation:** Combine the adaptive samples with the fallback samples into a single set of $(t_s, t_e, ray\_idx)$ [S1, unofficial].
++1.  **Intersection:** Compute $t_{near}$ and $t_{far}$ for all rays using ray-AABB intersection. Filter rays where $t_{far} > t_{near}$. If no valid rays remain, return empty tensors.
++2.  **Adaptive Sampling:** Pass valid rays to the adaptive estimator. The estimator returns a set of segments $(t_s^{adv}, t_e^{adv})$ and corresponding `ray_idx`.
++3.  **Counting:** Count the number of adaptive samples per ray using `torch.bincount(ray_idx, minlength=N_{rays})`.
++4.  **Identification:** Identify rays where the sample count is less than `fallback_when_samples` ($K_{min}$). Let these ray indices be $L$ (low-id rays).
++5.  **Fallback Generation:** For each ray in $L$:
++    *   Compute uniform step size: $\Delta t = (t_{far} - t_{near}) / K_{fb}$.
++    *   Generate $K_{fb}$ segments. For $k \in [0, K_{fb}-1]$:
++        $$ t_s^{fb} = t_{near} + k \cdot \Delta t $$
++        $$ t_e^{fb} = \min(t_{near} + (k+1) \cdot \Delta t, t_{far}) $$
++    *   Assign `ray_idx` values corresponding to the ray indices in $L$.
++6.  **Concatenation:** Combine the adaptive samples and the fallback samples into a single set of $(t_s, t_e, ray_idx)$.
+ 
+ **Pseudocode:**
+ ```python
+-def generate_samples(rays_o, rays_d, t_near, t_far, step_size, enable_fallback, fallback_when_samples, K):
++def generate_samples(rays_o, rays_d, t_near, t_far, N_rays, 
++                     estimator, enable_fallback, fallback_when_samples, 
++                     fallback_num_samples):
+     # 1. Intersection and Filtering
+-    valid_mask = [t_far[i] > t_near[i] for i in range(len(t_near))]
+-    rays_o = [r for r, v in zip(rays_o, valid_mask) if v]
+-    rays_d = [r for r, v in zip(rays_d, valid_mask) if v]
+-    t_near = [t for t, v in zip(t_near, valid_mask) if v]
+-    t_far = [t for t, v in zip(t_far, valid_mask) if v]
+-
+-    if len(rays_o) == 0:
+-        return [], [], []
+-
++    valid_mask = t_far > t_near
++    if not valid_mask.any():
++        return empty_tensors()
++    
++    valid_o = rays_o[valid_mask]
++    valid_d = rays_d[valid_mask]
++    valid_tn = t_near[valid_mask]
++    valid_tf = t_far[valid_mask]
++    
+     # 2. Adaptive Sampling
+-    # Call adaptive estimator to generate initial samples [S1, unofficial]
+-    ray_idx_adapt, t_s_adapt, t_e_adapt = adaptive_estimator_sample(rays_o, rays_d, t_near, t_far, step_size)
+-
+-    # Convert ray_idx to integer type
+-    ray_idx_adapt = [int(idx) for idx in ray_idx_adapt]
+-
+-    # 3. Fallback Logic
+-    if enable_fallback:
+-        # Count samples per ray
+-        N_v = len(rays_o)
+-        sample_counts = [0] * N_v
+-        for idx in ray_idx_adapt:
+-            sample_counts[idx] += 1
+-
+-        # Identify rays with insufficient samples
+-        low_ids = [i for i, count in enumerate(sample_counts) if count < fallback_when_samples]
+-
+-        if len(low_ids) > 0:
+-            # 4. Uniform Fallback Generation
+-            t_s_fb_list = []
+-            t_e_fb_list = []
+-            ray_idx_fb_list = []
+-
+-            for ray_id in low_ids:
+-                t0 = t_near[ray_id]
+-                t1 = t_far[ray_id]
+-                dt = (t1 - t0) / K
+-
+-                # Generate uniform intervals: t_s_fb = t0 + k * dt, t_e_fb = t_s_fb + dt
+-                for k in range(K):
+-                    t_s = t0 + k * dt
+-                    t_e = t_s + dt
+-                    t_s_fb_list.append(t_s)
+-                    t_e_fb_list.append(t_e)
+-                    ray_idx_fb_list.append(ray_id)
+-
+-                # Clamp final t_e_fb to t1
+-                t_e_fb_list[-1] = t1
+-
+-            # 5. Concatenate fallback samples
+-            t_s_fb = t_s_fb_list
+-            t_e_fb = t_e_fb_list
+-            ray_idx_fb = ray_idx_fb_list
+-
+-            # Concatenate with adaptive samples
+-            t_s = t_s_adapt + t_s_fb
+-            t_e = t_e_adapt + t_e_fb
+-            ray_idx = ray_idx_adapt + ray_idx_fb
+-        else:
+-            t_s, t_e, ray_idx = t_s_adapt, t_e_adapt, ray_idx_adapt
++    # estimator returns ray_idx (mapped to valid rays), t_s, t_e
++    adv_ray_idx, adv_t_s, adv_t_e = estimator.sample(valid_o, valid_d, valid_tn, valid_tf)
++    
++    # Map indices back to original ray space if necessary, 
++    # assuming adv_ray_idx refers to indices in the valid_mask set.
++    # For simplicity, assume we work with valid rays only for counting, 
++    # then map back.
++    
++    # 3. Counting
++    # Count samples per valid ray
++    counts = torch.bincount(adv_ray_idx, minlength=len(valid_o))
++    
++    # 4. Identification
++    # Find valid rays with too few samples
++    low_valid_ids = torch.where(counts < fallback_when_samples)[0]
++    
++    if enable_fallback and len(low_valid_ids) > 0:
++        # 5. Fallback Generation
++        fb_samples_list = []
++        
++        for idx in low_valid_ids:
++            # Get original ray index in the full batch
++            original_ray_idx = torch.where(valid_mask)[0][idx]
++            
++            tn = valid_tn[idx]
++            tf = valid_tf[idx]
++            
++            dt = (tf - tn) / fallback_num_samples
++            
++            # Generate K_fb segments
++            k = torch.arange(fallback_num_samples)
++            t_s_fb = tn + k * dt
++            t_e_fb = t_s_fb + dt
++            t_e_fb = torch.clamp(t_e_fb, max=tf)
++            
++            # Create ray indices for these samples
++            ray_idx_fb = torch.full((fallback_num_samples,), original_ray_idx, dtype=torch.long)
++            
++            fb_samples_list.append({
++                't_s': t_s_fb,
++                't_e': t_e_fb,
++                'ray_idx': ray_idx_fb
++            })
++        
++        # Concatenate fallback samples
++        if fb_samples_list:
++            fb_t_s = torch.cat([f['t_s'] for f in fb_samples_list])
++            fb_t_e = torch.cat([f['t_e'] for f in fb_samples_list])
++            fb_ray_idx = torch.cat([f['ray_idx'] for f in fb_samples_list])
++            
++            # 6. Concatenation
++            # Combine adaptive and fallback
++            final_t_s = torch.cat([adv_t_s, fb_t_s])
++            final_t_e = torch.cat([adv_t_e, fb_t_e])
++            final_ray_idx = torch.cat([adv_ray_idx, fb_ray_idx])
++            
++            return final_t_s, final_t_e, final_ray_idx, valid_mask
+     else:
+-        t_s, t_e, ray_idx = t_s_adapt, t_e_adapt, ray_idx_adapt
+-
+-    return t_s, t_e, ray_idx
++        return adv_t_s, adv_t_e, adv_ray_idx, valid_mask
+ ```
+ 
+-**Edge Cases and Pitfalls:**
+-*   **Precision:** Clamping $t_{e, fb}$ to $t_{far}$ is critical to prevent sampling outside the volume bounds [S1, unofficial].
+-*   **Degenerate Input:** If $t_{near} == t_{far}$, $dt$ becomes zero or undefined; these rays should be filtered out or handled as zero-length intervals [G].
+-*   **Performance:** The fallback mechanism adds overhead for counting and generating uniform samples. It should only be enabled when necessary [S1, unofficial].
++**Edge Cases:**
++*   **Precision:** When computing $t_e^{fb}$, use `min` or `clamp` to ensure the last segment does not exceed $t_{far}$ due to floating-point drift.
++*   **Degenerate Input:** If $t_{near} == t_{far}$, $\Delta t$ becomes 0. The intersection step should filter these out.
++*   **Empty Rays:** If no rays are valid, return empty tensors immediately to avoid division by zero or empty bincount errors.
+ 
+ ## Subtopics
+ 
+ ### [Density Grid Sampler (JNeRF)](15611-density-grid-sampler-jnerf.md)
+-Accelerates ray marching by using a 3D density grid to skip empty space, replacing uniform sampling with adaptive steps guided by occupancy grids.
++Uses a 3D density grid to skip empty space and cascaded grids for non-uniform sampling. It replaces uniform sampling with adaptive steps guided by occupancy, building on this method's fallback concept but optimizing the sampling distribution itself.
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Dominated by the adaptive estimator and the fallback generation. The fallback step is $O(N_{low\_rays} \cdot K)$, where $K$ is the number of uniform samples per ray [G].
+-*   **Memory Complexity:** Proportional to the total number of samples generated, which is the sum of adaptive and fallback samples [G].
+-*   **Strengths:** Guarantees minimum sample coverage, reducing noise in sparse regions. Simple to implement alongside existing adaptive samplers [S1, unofficial].
+-*   **Limitations:** Can be computationally expensive if many rays trigger the fallback. The uniform fallback may be less efficient than pure adaptive sampling in dense regions [G].
+-*   **When to Use:** When visual quality in sparse regions is critical and adaptive estimators are prone to under-sampling [S1, unofficial].
+-*   **When Not to Use:** When computational resources are extremely limited and uniform sampling is too costly [G].
++*   **Time Complexity:** $O(N_{rays} \cdot K_{adv} + N_{low} \cdot K_{fb})$, where $N_{rays}$ is the number of rays, $K_{adv}$ is the average adaptive samples, $N_{low}$ is the number of rays triggering fallback, and $K_{fb}$ is the fallback sample count.
++*   **Memory Complexity:** Proportional to the total number of generated samples. The fallback increases memory usage for rays that would otherwise have few samples.
++*   **Strengths:** Guarantees coverage for rays that the adaptive estimator skips too aggressively. Simple to implement on top of existing adaptive samplers.
++*   **Limitations:** Can introduce redundancy if the adaptive estimator is already efficient. The uniform fallback does not adapt to local density, potentially wasting samples in empty space for those specific rays.
++*   **When to use:** When the adaptive estimator is prone to under-sampling certain rays (e.g., due to sparse density or aggressive pruning) and visual quality degrades due to noise in those regions.
+ 
+ ## Background
+-This method is implemented in the CoroNeRF project, which uses the `nerfacc` library for adaptive sampling [S1, unofficial]. It addresses the need for robust sampling in NeRF rendering, particularly in scenarios where adaptive methods might fail to capture sufficient detail [S1, unofficial].
++This method is implemented in the `CoroNeRF_public` repository [S1, unofficial]. It leverages the `nerfacc` library for the adaptive sampling component, which uses hierarchical grid structures to estimate density and guide sampling. The fallback mechanism is a custom addition to ensure robustness against rays that receive insufficient samples from the adaptive estimator.
+ 
+ ## Sources
+-[S1] CoroNeRF_public, https://github.com/AlanHsu314/CoroNeRF_public, fetched 2026-10-27 (unofficial)+[S1] AlanHsu314/CoroNeRF_public, https://github.com/AlanHsu314/CoroNeRF_public, fetched 2026-10-27 (unofficial)

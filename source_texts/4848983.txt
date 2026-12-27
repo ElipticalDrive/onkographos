@@ -1,0 +1,1063 @@
+23 November 2026
+Render Scale and Splat Footprint
+in GPU-Sorted Gaussian Splatting
+Harsh P
+ORCID 0009-0005-1038-6781
+render scale 1.0
+0.5, as the engine draws it
+0.5, corrected
+forward pass 62.7 ms
+62.6 ms, 19.8 dB
+21.4 ms, 28.0 dB
+Figure 1. A capture of a town square (4.56M splats, 1920×1080 output, Intel UHD
+620) rendered at full resolution and at a render scale of 0.5. As the engine draws it,
+the half-scale frame costs the same as the full one and is blurred, because every splat
+is drawn twice as wide as it should be. With the footprint corrected, the same render
+scale costs a third as much and scores 28.0 dB against the full-resolution frame instead
+of 19.8 dB. Capture by Ian Jenkins, CC BY 4.0.
+Abstract
+Rendering below native resolution is the standard way to trade image quality for fill
+cost. In the GPU-sorted Gaussian splat renderer of PlayCanvas 2.21.4 on WebGPU
+this lever does almost nothing: at render scale s every splat is drawn 1/s times too
+wide, so the number of fragments a splat covers does not change with s and the forward
+pass costs the same at half scale as at full. The compute projector sizes splats in pixels
+of the camera’s target, while the vertex stage converts to clip space with the size of the
+target the pass is rendering into. We derive the error, measure it on two GPUs across
+a sweep of render scales, where footprint area follows the predicted 1/s2 to within 1%,
+and measure its cost on two captures, where the forward pass stays flat from scale 1.0
+to 0.4. A correction that scales each splat by s before projection restores the expected
+cost curve and image quality. We also report what the correction gets wrong: because
+it is one shader define on a shared material it over-corrects every other camera that
+draws splats, and it tightens the frustum-edge cull. The same mismatch reappears
+1
+23 November 2026
+wherever a pass renders at a size other than the scene’s, including a half-resolution
+depth prepass. Probes, raw data and plotting scripts are available from the author on
+request.
+1.
+Introduction
+Reducing the render scale is the least controversial performance lever in realtime graphics. The scene is drawn into a smaller target, the result is upsampled
+to the output, and the saving is roughly proportional to the number of pixels
+removed. For Gaussian splatting [Kerbl et al. 2023] it ought to be unusually effective, because a splat renderer spends most of its frame blending overlapping
+translucent quads, which is fill-bound work.
+On a WebGPU target we found that it was not. Lowering the render scale
+from 1.0 to 0.5 left the cost of the splat forward pass unchanged, and the
+frame at 0.5 was far blurrier than a half-resolution image should be. This
+report explains why, measures how much, and gives a correction together with
+its limits.
+The cause is not in the splatting algorithm. It is an interaction between two
+reasonable decisions in the engine: sizing splats once per camera in a compute
+pass, and converting to clip space per render pass. Under a scaled pass the
+two disagree by exactly the scale factor. The defect is invisible on the engine’s
+other splat path, which is the one WebGL2 uses, and that is why it survived.
+Contributions.
+• The mismatch, located in the engine source and derived: the footprint is
+1/s too wide and 1/s2 too large in area, and in pass pixels it is independent of s (Sections 3–4).
+• Measurements on two GPUs: the footprint across fourteen render scales
+against the analytic prediction, and forward-pass cost on two real captures, a street at 250k splats and a town square at 4.56M (Section 6).
+• A correction that costs nothing at scale 1, how it was verified against the
+engine’s CPU-sorted path, and what it gets wrong: other cameras and
+the frustum edge (Sections 7–8).
+• The same mismatch in other passes that render at a size other than the
+scene’s, including a half-resolution depth prepass, and a unit-test pattern
+that tells us when an engine upgrade makes the correction redundant
+(Sections 9–11).
+2
+23 November 2026
+2.
+Related work
+Splat footprints. A 3D Gaussian projects to a 2D Gaussian whose covariance
+follows from the local aﬀine approximation of the projection, a formulation that
+goes back to EWA splatting [Zwicker et al. 2002], which also combines each
+footprint with a screen-space low-pass filter. 3D Gaussian splatting [Kerbl et al.
+2023] renders scenes this way with a sorted, visibility-aware rasteriser, and its
+implementations dilate each projected covariance by a small constant in pixels.
+Either way the footprint is defined in pixels of the target being rendered, which
+is exactly the quantity that goes wrong here. Mip-Splatting [Yu et al. 2024]
+studies what happens to splats when the sampling rate changes, attributing
+part of the resulting artefacts to that fixed screen-space dilation and replacing
+it with a 2D Mip filter. Its concern is correctly sized splats rendered at a
+different sampling rate from training; ours is an implementation in which the
+size itself is computed for the wrong resolution.
+Resolution scaling and upsampling. Rendering below output resolution and
+reconstructing is common practice; temporal antialiasing and its extension to
+temporal upsampling are surveyed by Yang et al. [Yang et al. 2020]. Joint
+bilateral upsampling [Kopf et al. 2007] upsamples a low-resolution solution
+using a high-resolution image as the guide, and is one of three upsamplers we
+compare for the depth prepass in Section 10.
+Splats on the web. Splat rendering in browsers through WebGPU [Ninomiya
+et al. 2026] has been studied for speed, for example WebSplatter [Han et al.
+2026], which moves sorting and culling onto the GPU. This report makes no
+speed claim for a renderer. It concerns a sizing error in one engine’s GPUsorted path [PlayCanvas 2026], and the general shape of that error.
+3.
+3.1.
+Background
+Projecting a splat
+For a splat with centre x, rotation R and per-axis scale S = diag(σx , σy , σz ),
+the engine forms a 2D covariance in screen units of a target of width W as
+Σ′ = T (RS)(RS)T T T + 0.3 I,
+T ∝ f = W P00 ,
+(1)
+where T is the Jacobian of the projection at the splat’s view-space centre,
+scaled by the engine’s focal term f , P00 is the first entry of the projection
+matrix, and 0.3 I is a fixed screen-space dilation. The eigenvalues λ1,2 of Σ′
+√
+set the radii ri = 2λi of the quad drawn along each eigenvector. Ignoring the
+dilation, ri is linear in the splat’s scale and in W . Only that proportionality
+3
+23 November 2026
+correction: scale ← s· scale
+before projection
+camera’s target
+W × H, the output
+sizes
+compute projector
+f = W P00 , axis vectors
+in units of W
+cache, once per camera
+pass’s target
+sW × sH, the
+scaled scene
+converts
+vertex stage
+clip offset = axis · w / (sW )
+quad 1/s
+too wide,
+area 1/s2
+Figure 2. Where the footprint goes wrong. The projector sizes each splat in pixels
+of the camera’s target (prepareRenderView); the vertex stage converts those pixels to
+clip space with the size of the target the scene pass is rendering into (viewport_size,
+set per pass). Under a render scale s < 1 the two widths differ by s. The correction
+(blue) shrinks each splat before projection so the product comes out right.
+matters below.
+3.2.
+Two splat paths in one engine
+PlayCanvas 2.21.4 [PlayCanvas 2026] draws splats through one of two renderers. The CPU-sorted renderer sorts on a worker thread and computes Equation 1 in the vertex stage, per quad corner, from the uniform viewport_size of
+the pass being drawn. The GPU-sorted renderer, which WebGPU selects by
+default, splits the work: a compute projector evaluates Equation 1 once per
+splat per camera and writes the clip centre and two pixel-space axis vectors to
+a cache; a radix sort orders the cache; and a small vertex stage expands each
+entry into a quad. The split is sensible. Projection and sorting happen once,
+whatever the number of passes that later draw the result.
+3.3.
+Render scale in a pass chain
+A post-processing chain in this engine renders the scene into its own target,
+scaled from the output by a factor s (renderTargetScale), then composes that
+target to the output. The camera itself keeps rendering to the output: its
+renderTarget is unset, and the scene target belongs to the chain.
+4.
+The mismatch
+Figure 2 shows the two steps. The projector reads the width it sizes against
+from the camera (scene/gsplat-unified/gsplat-hybrid-renderer.js):
+const rt = cam.renderTarget;
+4
+23 November 2026
+const viewportWidth = Math.floor((xrView ? xrView.viewport.z
+: rt ? rt.width : this.device.width) * rect.z);
+while the renderer fills viewport_size from the target of the pass it is executing
+(scene/renderer/renderer.js),
+let viewportWidth = xrView ? xrView.viewport.z
+: target ? target.width : this.device.width;
+and the hybrid vertex stage uses it to turn the cached pixel offsets into clip
+space (gsplat/vert/gsplatHybrid.js):
+let c = vec2f(proj.w) * uniform.viewport_size.zw;
+let clipOffset = pixelOffset * c;
+Under a chain, the camera has no render target, so the projector sizes
+against the device, width W . The scene pass renders into the chain’s target,
+width sW . Write the axis length the projector produces as ℓ = κW , where κ
+depends only on the splat and the view. The vertex stage emits a normaliseddevice offset
+ℓ
+κ
+δ=
+= ,
+(2)
+sW
+s
+whereas a renderer that sized against the pass would compute ℓ∗ = κsW and
+emit δ ∗ = κ. The splat is therefore drawn
+δ
+1
+= times too wide,
+∗
+δ
+s
+1
+times too large in area.
+s2
+(3)
+Expressed in pixels of the pass itself the engine’s footprint is δ · sW/2 = κW/2,
+which does not depend on s at all. A splat covers the same number of fragments
+at any render scale, so a fill-bound forward pass costs the same at any render
+scale. That is the whole of the observed symptom, and Equation 3 is the
+prediction the measurements below are compared with.
+The same logic is present in the later 2.22.2 and 2.23.3 releases and on the
+engine’s main branch as of 7 November 2026 (commit eb5f1c2). The CPUsorted path reads viewport_size for both steps and has no mismatch, and it is
+the path the engine selects on WebGL2.
+5.
+Measurement setup
+Harness. All measurements run the engine headless in Node.js on Dawn’s WebGPU implementation [Dawn contributors 2026], over Direct3D 12, through
+the real pass chain of our renderer. For the render-scale measurements the
+chain holds nothing but the scene pass and the compose; Section 10 adds
+the depth and lighting passes. A camera frame is rebuilt for every measured
+configuration. The harness is not a browser: there is no compositor and no
+5
+23 November 2026
+presentation pacing, so absolute timings describe this harness, and the comparisons between arms at the same setting are the result.
+Hardware. One laptop with two GPUs: an Intel UHD Graphics 620 (Gen 9,
+D3D12 driver 26.20.100.7372) and an NVIDIA GeForce GTX 1050 (Pascal,
+driver 32.0.15.8129), with an Intel Core i5-8250U, Windows 10 build 19045,
+Node.js 25.3.0 and PlayCanvas 2.21.4. Each run records the adapter Dawn
+reports and the display driver Windows reports; the records are in data/hardware.json. The engine requests a high-performance adapter by default, which
+on this machine resolves to the discrete GPU, so every run selects its adapter
+explicitly.
+Footprint. A 5 × 5 grid of round splats (σ = 0.08 m in plane, 0.008 m deep,
+1 m apart, opacity 0.99) viewed from 6 m with a 60◦ field of view, rendered
+at 256 × 256 and at 768 × 768 output. A pixel is lit when its green channel
+exceeds 40 of 255. We record the width of the lit run through the centre splat,
+the lit pixels of the centre splat’s connected component, and the lit pixels of
+the whole frame. All are in output pixels and all are reported relative to scale
+1. Fourteen scales from 0.40 to 1.00, each measured five times per arm from a
+fresh camera frame, with the arms and scales interleaved.
+Cost. Two captures at 1920 × 1080: a street in Aix-en-Provence decimated
+to 250k splats, and Quality Square in Ludlow at 4.56M splats. The engine’s
+GPU profiler writes timestamp queries around every pass and reports them
+asynchronously; the harness counts each resolved frame once, and only frames
+rendered after the configuration was stood up. One run is 16 settling frames
+followed by the median over 24 resolved frames. Each point is ten runs, visited
+in a rotated order of scales and an alternating order of arms, so that slow drift
+in clock or temperature lands on every point. We report the median over runs
+and the interquartile range.
+The filter on when a frame was rendered matters. The profiler’s reports
+arrive several frames after the frames they time, so sampling its per-pass results
+once per rendered frame, which is the obvious method, reads frames drawn
+under the previous configuration for a while after a switch. A first version of
+our prepass timing (Section 10) did this, and it reported an upsample pass in
+the arm that has none. Re-timed with the filter, its other numbers moved by
+at most 0.1 ms on the NVIDIA GPU; both versions are in the data.
+6
+23 November 2026
+model 1/s2 (dotted)
+lit pixels relative to scale 1
+5
+engine
+corrected
+4
+3
+2
+1
+0.45
+0.5
+0.6
+0.7
+0.8
+0.9
+1
+render scale s
+Figure 3. Lit pixels of a 5 × 5 splat grid at 768 × 768, relative to scale 1, on the Intel
+GPU. As the engine draws it (orange) the coverage follows the 1/s2 of Equation 3,
+drawn dotted as a model, to within 1%. Corrected (blue) it stays within 1.7% of 1.
+Every value was identical over five repeats (Table 1). At 0.40 the uncorrected splats
+merge into one another and the measure stops meaning anything, so that scale is left
+off the plot.
+256 × 256
+768 × 768
+Scale
+engine
+corrected
+model
+engine
+corrected
+model
+1.00
+0.85
+0.70
+0.50
+0.45
+14 px, 1.00
+18 px, 1.45
+22 px, 2.12
+30 px, 4.12
+34 px, 5.09
+14 px, 1.00
+16 px, 1.04
+16 px, 1.04
+16 px, 1.13
+16 px, 1.15
+1.00
+1.38
+2.04
+4.00
+4.94
+44 px, 1.00
+52 px, 1.39
+64 px, 2.06
+90 px, 4.03
+100 px, 4.98
+44 px, 1.00
+44 px, 1.01
+44 px, 1.01
+44 px, 1.01
+46 px, 1.02
+1.00
+1.38
+2.04
+4.00
+4.94
+Table 1. Centre-splat width in output pixels, and frame coverage relative to scale 1, on
+the Intel GPU, for a subset of the fourteen scales measured (all are in data/footprint*.csv). The model column is 1/s2 . The residual of the corrected arm at 256 × 256
+comes from the fixed dilation and pixel quantisation of a 14 px splat: it falls from
+13% to 1% when the same view is rendered three times finer. Over five repeats every
+cell was identical. The NVIDIA GPU gives the same widths except one pixel at 0.45,
+768 × 768, and coverage within 0.6% in every cell where the splats have not merged.
+6.
+6.1.
+Results
+Footprint
+Figure 3 and Table 1 give the footprint. The measured widths and areas follow
+Equation 3: at 0.5 the centre splat is 90 px wide instead of 44 and the frame
+7
+23 November 2026
+measured = predicted
+engine
+corrected
+measured lit pixels, relative to scale 1
+5
+4
+3
+2
+1
+1
+2
+3
+4
+5
+predicted by Equation 3, 1/s2
+Figure 4. Every footprint measurement against the prediction of Equation 3: thirteen
+render scales, two output sizes, two GPUs. As the engine draws them (orange) the
+points lie on the dashed line where measurement equals prediction, within 1% at
+768 × 768 and within 5% at 256 × 256, where a 14 px splat is coarsely quantised.
+Corrected (blue), they lie on the horizontal line at 1 whatever the scale: the footprint
+no longer depends on it.
+has 4.03 times the lit pixels it has at scale 1, against a prediction of 4.00.
+The residual above the model is the fixed dilation of Equation 1 and pixel
+quantisation, both of which matter more for a small splat. The corrected arm
+holds the width at 44–46 px and the coverage within 1.7% of scale 1 at every
+scale.
+Figure 4 puts every measurement against the prediction. These numbers
+are deterministic on a given GPU: every cell was identical across five repeats,
+so there is no spread to draw. Across the two GPUs they differ by at most
+0.6%. We have not traced that difference; it is an order of magnitude below
+every effect reported here.
+6.2.
+Forward-pass cost
+Figure 5 shows the symptom directly. As the engine draws it, the forward pass
+on the street costs 11.9 ms at scale 1.0 and 12.4 ms at 0.5 on the Intel GPU,
+and 3.31 against 3.55 ms on the NVIDIA GPU: lowering the render scale made
+the pass slightly more expensive, not less. On the town square the pass costs
+62.7 ms at every scale on the Intel GPU. With the correction the same pass
+falls to 3.34 ms on the street (0.28 of native) and 21.4 ms on the town square
+8
+23 November 2026
+street, 250k, GTX 1050
+10
+forward pass, ms
+forward pass, ms
+street, 250k, UHD 620
+5
+engine
+corrected
+2
+1
+0
+0
+0.4
+0.6
+0.8
+0.4
+1
+0.6
+0.8
+1
+render scale s
+render scale s
+town square, 4.56M, UHD 620
+town square, 4.56M, GTX 1050
+20
+forward pass, ms
+60
+forward pass, ms
+3
+40
+20
+0
+15
+10
+5
+0
+0.4
+0.6
+0.8
+1
+0.4
+render scale s
+0.6
+0.8
+1
+render scale s
+Figure 5. GPU time of the splat forward pass against render scale at 1920 × 1080
+output: median of ten runs, bars span the interquartile range (mostly narrower than
+the markers). As the engine draws it (orange) the pass costs the same from 1.0 down
+to 0.4 on both captures and both GPUs. Corrected (blue) it falls with the pixel count.
+The dotted line is a model, the native cost times s2 , which is what a purely fill-bound
+pass would cost; the corrected pass sits slightly above it because part of its cost does
+not scale with pixels.
+(0.34) at 0.5, close to the quarter a fill-bound pass predicts.
+Table 2 and Figure 6 put the forward pass beside the whole frame. The
+part that runs once per splat, culling, prefix sums, the projector and the radix
+sort, is 18% of the native frame on the street and 44% on the town square on
+the Intel GPU. A render scale cannot reduce it below the number of splats in
+view, so even a correct render scale leaves the town square at half its native
+cost rather than a quarter. For a large capture on integrated graphics, render
+scale is a lever on half the frame.
+On the town square the per-splat work does fall with the correction, from
+50.8 to 34.9 ms on the Intel GPU and from 9.5 to 6.5 ms on the NVIDIA
+GPU, most of it in the radix sort. On the street it does not move. We did
+9
+23 November 2026
+Capture
+GPU
+Configuration
+per splat
+forward
+frame
+street, 250k
+UHD 620
+scale 1.0
+0.5, engine
+0.5, corrected
+2.74
+2.74
+2.79
+11.88
+12.42
+3.34
+15.66
+15.96
+6.88
+GTX 1050
+scale 1.0
+0.5, engine
+0.5, corrected
+0.56
+0.56
+0.55
+3.31
+3.55
+0.90
+3.99
+4.21
+1.56
+UHD 620
+scale 1.0
+0.5, engine
+0.5, corrected
+50.82
+50.77
+34.88
+62.70
+62.55
+21.45
+114.74
+114.21
+57.13
+GTX 1050
+scale 1.0
+0.5, engine
+0.5, corrected
+9.46
+9.45
+6.55
+20.29
+20.34
+6.41
+29.89
+29.91
+13.07
+town square, 4.56M
+Table 2. GPU time in milliseconds, median of ten runs at 1920 × 1080. Per splat is
+every pass that runs once per splat rather than per fragment: interval culling, prefix
+sums, the projector and the radix sort. The frame is every timed pass, those plus the
+forward pass and the compose.
+not record the number of splats that survive projection, so the cause is an
+inference: after the correction the minimum-size and minimum-contribution
+culls compare against footprints in pass pixels (Section 7), so at 0.5 more of a
+dense capture’s sub-pixel splats are culled and fewer are sorted. A decimated
+capture has few such splats, which fits the street being unchanged.
+6.3.
+Image quality
+The engine’s half-scale frame is also a worse picture than a half-scale frame
+has to be, because oversized splats smear detail across their neighbours. We
+score each 0.5 frame against the native frame on luma, with PSNR and SSIM
+as our harness computes them (8×8 windows at stride 4):
+street, 250k
+town square, 4.56M
+Scale 0.5
+PSNR
+SSIM
+PSNR
+SSIM
+engine
+corrected
+19.9 dB
+41.7 dB
+0.842
+0.996
+19.8 dB
+28.0 dB
+0.484
+0.857
+The correction is worth 22 dB on the street and 8 dB on the town square. The
+town square keeps more detail above the half-resolution grid, so even a correct
+half-scale frame loses more there (Figure 1). Figure 7 puts the cost and the
+picture side by side, before and after the correction.
+10
+23 November 2026
+per splat (cull, project, sort)
+per pixel (forward, compose)
+street, UHD 620: 1.0
+0.5 engine
+0.5 corrected
+street, GTX 1050: 1.0
+0.5 engine
+0.5 corrected
+town square, UHD 620: 1.0
+0.5 engine
+0.5 corrected
+town square, GTX 1050: 1.0
+0.5 engine
+0.5 corrected
+0
+25%
+50%
+75%
+100%
+GPU time relative to the native frame
+Figure 6. Where the frame goes, relative to the full-resolution frame on the same
+capture and GPU. As the engine draws it, the 0.5 frame costs what the full one does.
+Corrected, the per-pixel part falls to about a quarter, and what is left is dominated
+by work done once per splat, which a render scale cannot touch. On the 4.56M-splat
+capture that per-splat work also falls, because more sub-pixel splats are culled at the
+smaller size.
+7.
+The correction
+Equation 1 is linear in the splat’s scale. Multiplying the scale by s before projection makes the projector’s axis lengths κsW , and the vertex stage’s division
+by sW then yields the correct δ ∗ = κ. The engine exposes a hook that runs
+on every splat before projection, and the correction lives there:
+fn modifySplatRotationScale(originalCenter: vec3f, modifiedCenter: vec3f,
+rotation: ptr<function, vec4f>,
+scale: ptr<function, vec3f>) {
+#ifdef SPLAT_TARGET_SCALE
+*scale = *scale * {SPLAT_TARGET_SCALE};
+#endif
+}
+Why a define and not a uniform. The projector’s bind group is fixed by the
+engine, so there is no slot for a new uniform. The value is a material define,
+which the projector’s shader inherits. Every distinct value is a shader compile,
+so s is quantised to three decimals and the define is written only when it
+changes.
+11
+23 November 2026
+engine
+corrected
+1.05
+1.07
+1.00
+1
+1.00
+0.5
+0.34
+0.28
+0.32
+0.27
+picture at 0.5
+PSNR against native, dB
+cost relative to native
+forward pass at 0.5, relative to scale 1
+41.7
+40
+27.99
+20
+19.9
+19.77
+street
+town sq.
+0
+0
+street
+street
+town sq.
+town sq.
+UHD 620 GTX 1050 UHD 620 GTX 1050
+Figure 7. Before and after the correction, at render scale 0.5 and 1920 × 1080 output.
+Left: the forward pass’s GPU time relative to the same pass at scale 1, median of ten
+runs; the dashed line is the quarter a purely fill-bound pass would cost. As the engine
+draws it the pass costs what it costs at full resolution, or slightly more; corrected
+it costs 0.27 to 0.34 of that. Right: the 0.5 frame scored against the full-resolution
+frame.
+When it applies. Only on the GPU-sorted renderer, only on WebGPU, and
+only while a camera frame is rendering below scale 1. At s = 1 the define is
+absent and the shader is the engine’s own, so the correction is on by default
+and costs nothing on an unscaled chain.
+The other terms land in the right pixels too. After the correction the projector
+evaluates s2 T (RS)(RS)T T T + 0.3I, and the vertex stage draws that in units of
+the pass. That is the covariance projected at the pass’s own resolution plus the
+fixed dilation in the pass’s units, which is what the CPU-sorted path computes
+from its own viewport. The same holds for the minimum-pixel-size cull and
+the minimum-contribution cull, which compare quantities derived from the
+corrected covariance. The comparison below checks the whole of this against
+that path.
+Checked against the path without the bug. The CPU-sorted path sizes every
+splat against the pass and needs no correction, so it is the reference. We
+rendered the footprint grid at 768 × 768 through both paths at six scales from
+1.0 to 0.45. The corrected GPU-sorted path gave the same centre-splat width
+as the CPU-sorted path at every scale (44 px, and 46 px at 0.45) and a frame
+coverage within 0.22% of it, on both GPUs. The CPU-sorted path also covers
+slightly more at lower scales, 1.35% more at 0.45 than at 1.0, which is the same
+12
+23 November 2026
+width, px (off → on)
+Scale
+main
+1.00
+0.85
+0.70
+0.50
+32 → 32
+37 → 32
+45 → 32
+63 → 32
+coverage ratio, on/off
+own target viewport rect main own target viewport rect
+12 → 12
+12 → 10
+12 → 8
+12 → 6
+12 → 12
+12 → 10
+12 → 8
+12 → 6
+1.00
+0.73
+0.49
+0.25
+1.00
+0.73
+0.51
+0.26
+1.00
+0.73
+0.51
+0.26
+Table 3. Three cameras drawing the same splat grid in one frame, with the correction
+off and on, on the Intel GPU (the NVIDIA GPU gives the same widths and coverage
+ratios within 0.002). The main camera renders through the scaled chain and the
+correction fixes it: its width returns to the 32 px it has at scale 1. The other two have
+no mismatch, and the correction shrinks their splats by the same factor, to s2 of their
+area. Data: data/second-camera-*.csv.
+residual the corrected arm shows in Table 1: it belongs to rendering a small
+splat into fewer pixels, not to the correction. (Data: data/reference-*.csv. The
+engine sorts that path on a Web Worker, which our Node.js harness supplies
+through a small shim over worker threads.)
+8.
+8.1.
+What the correction gets wrong
+Every other camera
+The define is set on the one splat material the engine shares between all cameras. Any other camera that draws splats while the define is set is scaled by
+s too, whether or not it has a mismatch to correct. Two kinds of camera in
+our renderer have none: a camera with its own render target, which is how
+our lamp shadow cameras and a reflection probe are built, since the projector
+then sizes against that target and the pass renders into it; and a camera with
+a viewport rectangle and no target, which is how a rear-view mirror is built,
+since both steps then read the device size times the rectangle.
+Table 3 measures both. The correction restores the main camera and
+shrinks the other two by exactly the factor it applies: at 0.5 their splats keep a
+quarter of their area. A lamp shadow map drawn this way holds casters thinner than the surfaces they stand for, and a reflection probe covers less than it
+should. We have not measured what that does to the shadows or reflections in
+a real capture.
+Our renderer handles the mirror by suppressing the correction while the
+mirror is drawing, which puts the main camera back to its uncorrected size for
+that manoeuvre: nothing is worse than without the correction, and the mirror,
+13
+23 November 2026
+CPU-sorted (no mismatch)
+GPU-sorted, corrected
+light inside the frame
+1.5
+1
+culled by the
+corrected path
+0.5
+0
+−60
+−50
+−40
+−30
+−20
+−10
+0
+10
+20
+splat centre relative to the left edge, output px (negative = outside)
+Figure 8. One large round splat (standard deviation 18.5 px) moved out of the frame
+through its left edge at render scale 0.5, on the Intel GPU. The vertical axis is the
+summed green of the output frame, relative to the CPU-sorted path with the splat
+centred on the edge. The corrected path matches the reference to within 1% while
+the splat is culled by neither, then drops to zero 30 px outside the edge, where the
+reference still puts 16% of that light into the picture and keeps some until 45 px. The
+NVIDIA GPU gives the same curve. Drawn by the engine without the correction, the
+same splat puts three to four times as much light into the frame and reaches 50 px
+out, off the scale of this plot.
+which is what the user is looking at while it is on, is right. For cameras with
+their own targets there is no such trade in the current code, and we list it
+as a limitation. A correction that is right for every camera needs a value per
+camera, which the engine’s fixed bind group does not allow from outside. The
+fix belongs in the engine: size splats against the target the pass will actually
+render into, or pass the ratio per camera. We have not implemented either.
+8.2.
+The frustum edge
+The projector culls a splat whose projected extent does not reach the screen:
+√
+its centre, in pixels of W , is compared with the edges using the radius 2a
+from Equation 1. After the correction the radius has been multiplied by s, but
+the centre is still in pixels of W . A splat whose centre lies outside the frame
+by between s times its reach and its full reach is therefore culled, although its
+drawn footprint still reaches into the frame.
+Figure 8 measures it with one large splat moved across the frame’s left edge.
+The corrected path follows the CPU-sorted reference until the splat’s centre
+is 25 px outside the frame, then culls it, while the reference keeps drawing its
+tail until 45 px. For a large splat near the edge this is a pop: its light vanishes
+from the border of the frame one step before it should. We have not measured
+14
+23 November 2026
+Pass
+Mismatch?
+Evidence and treatment
+Scene pass under
+render scale s
+Splat depth prepass at
+half the scene’s size
+yes, 1/s
+This report. Corrected by the define.
+yes, 2×
+Coverage 4.00 of the expected
+without a factor, 0.986 with one
+(Section 10).
+Bound a viewport from the camera’s
+target; the shadow vanished at 0.5
+(luma 178 of 178 under the caster).
+Now reads the per-pass
+viewport_size: 93 of 178, against 91
+at scale 1.
+Read depth at its own pixel divided
+by the map’s size. Now reads by
+texture coordinate.
+Over-corrected by the define
+(Table 3).
+Over-corrected; the correction is
+suppressed while it draws.
+Sizes and converts with one viewport.
+Shadow receiver
+rebuilding world
+position under a scaled
+chain
+yes
+Velocity pass reading
+the prepass depth
+yes
+Camera with its own
+render target
+Camera with a
+viewport rectangle
+CPU-sorted path, any
+size
+no
+no
+no
+Table 4. Passes that render at a size other than the scene’s in our renderer. The
+shadow-receiver figures are luma under the caster over luma in the open at shadow
+strength 0.8, from our earlier probe log.
+how often that is visible in a real capture. It affects only splats whose footprint
+is large compared with the distance of their centre from the edge, which in a
+scene are the splats nearest the camera.
+9.
+The same mismatch elsewhere
+The error is not specific to render scale. It appears wherever a pass renders at
+a size other than the scene’s while something upstream sized its work against
+the scene. Table 4 lists every such pass we found in our renderer.
+The pattern is the same in every row: a quantity in pixels is produced
+against one target and consumed against another. In each case the fix was to
+make both sides read the same size, and in each case the symptom looked like
+something else, a blurry preset, a missing shadow, a smeared motion vector,
+before it was traced.
+15
+23 November 2026
+10.
+A half-resolution depth prepass
+Our lighting passes need a per-pixel depth and normal for the captured surface,
+which a splat-inclusive depth prepass provides by re-rasterising every splat the
+scene pass draws. On the town square at 960×540 that prepass costs 5.3 ms on
+the NVIDIA GPU and 31.5 ms on the Intel GPU (Table 6). Every consumer
+already samples depth by texture coordinate, so the prepass can be smaller
+than the scene, and at half size it hits the mismatch in the opposite direction:
+the prepass renders into a target half the scene’s size while the projector sized
+for the scene, so every splat is drawn twice as wide.
+Footprint. The prepass variant of the vertex stage multiplies its footprint by
+the ratio of the prepass size to the scene size, set per pass. We render one
+flat disc at 640 × 360 and count the texels its depth covers in the published
+full-size map, with the prepass at full size and at half. With the factor, the
+half-size prepass covers 0.986 of what the full-size one does; without it, 4.00
+times as much. Under a 0.7 render scale, where this factor and the correction
+of Section 7 compose, it covers 1.028. All three were identical over five repeats
+and on both GPUs. (Our earlier log recorded 1.001 for the composed case; we
+have not traced the difference.)
+Consumers need full-size maps. Taken directly, each 2 × 2 block of the image
+shares one depth and one normal, and a lit wall stair-steps. An upsample
+pass writes full-size maps from the small ones: the nearest of the four closest
+texels names the surface, and only taps within 3% of its depth are blended. A
+silhouette stays a step rather than being averaged across.
+What half size costs in accuracy. We light both captures at dusk with one
+lamp at 960 × 540 and compare the half-size chain with the full-size one per
+output pixel (Table 5). Rendering the full-size chain twice gives the floor: on
+the street it is not deterministic, because splats at the same depth trade places
+between runs, and on the town square it is. The half-size depth is off by 0.2%
+at the median. The lit picture scores 28.5 to 29.9 dB against the full-size one
+on the street, whose floor is itself only 34.7 to 35.3 dB, and 35.2 dB on the town
+square. Much of the difference is at depth edges: 38 to 42% of it on the 21%
+of street pixels that lie on one, and 52% on the town square’s 15% (Figure 9).
+Which upsampler. The lower block of Table 5 does not give one answer. On
+the street, blending only the taps that agree in depth cuts the median error of
+the nearest texel by a quarter, and a joint bilateral upsample [Kopf et al. 2007]
+guided by the photograph does no better. On the town square the nearest
+texel has the lowest median error of the three, and the joint bilateral beats
+16
+23 November 2026
+street, 250k
+Half size against full size
+Depth, median relative error
+Depth, 90th percentile
+Normal, median angle
+Lit picture, PSNR (dB)
+Lit picture, SSIM
+half
+town square, 4.56M
+floor
+half
+floor
+0.20%
+0.06% 0.24%
+2.4%
+0.8% 1.6%
+3.2◦
+2.3◦
+2.6◦
+28.5–29.9
+34.7–35.3
+35.2
+0.915–0.917 0.959–0.960 0.978
+0.00%
+0.01%
+2.0◦
+49.8–50.0
+0.999
+Upsampler, median relative depth error (computed offline on the same maps)
+nearest texel
+0.26–0.27%
+0.19%
+depth agreement, bilinear (ours)
+0.20%
+0.24%
+joint bilateral, colour guide
+0.20%
+0.23%
+Table 5. The half-size depth chain against the full-size one at 960 × 540, on both
+GPUs; where they differ the range is given. Floor is the full-size chain against itself
+run a second time. The lower block evaluates three upsamplers offline on the same
+small maps.
+Figure 9. The town square lit through the half-size depth chain (left) and the luma
+difference from the full-size chain, amplified eight times (right). The difference sits
+on silhouettes and on geometry finer than two pixels: the car, the foliage, the edges
+of the cobbles. Flat walls are unchanged. The parked car’s number plate is blurred.
+Capture by Ian Jenkins, CC BY 4.0.
+ours. We chose the upsampler on the street alone. The town square says the
+choice should have been made on more than one capture, and we report it as
+measured rather than re-tune it here. The joint bilateral would also have to
+wait for the scene’s colour, which exists only after the scene pass, so it cannot
+feed passes that run before it.
+What half size saves. Table 6 gives the cost, timed as in Section 5 but paired
+within each of ten rounds. The per-pixel passes, depth normals and their
+smoothing, fall by close to the factor of four in pixels. The prepass falls by
+much less, most of all on the town square, where it keeps 62% of its cost on
+17
+23 November 2026
+UHD 620
+GTX 1050
+full
+half
+full
+half
+Capture
+Pass
+street, 250k
+prepass
+depth normals
+normal smoothing
+upsample
+chain
+4.26
+4.65
+8.70
+–
+17.60
+1.77
+1.18
+2.16
+0.72
+5.83
+0.70
+0.56
+1.11
+–
+2.37
+0.26
+0.15
+0.29
+0.10
+0.80
+town square, 4.56M
+prepass
+depth normals
+normal smoothing
+upsample
+chain
+31.51
+4.46
+8.39
+–
+44.37
+19.56
+1.18
+2.10
+0.72
+23.58
+5.31
+0.56
+1.11
+–
+6.98
+2.78
+0.15
+0.29
+0.10
+3.31
+Table 6. GPU time of the depth chain in milliseconds at 960 × 540, median of ten
+paired rounds. The chain is the sum of the rows above it, taken per round. On the
+Intel GPU the street’s absolute times were about a third lower in a session an hour
+earlier (chain 12.9 ms, not 17.6), while the half-to-full ratio moved only from 0.37 to
+0.33: read the Intel milliseconds as indicative and the ratios as the result.
+the Intel GPU and 52% on the NVIDIA GPU: at 4.56M splats it is dominated
+by vertex work, which a smaller target does not reduce. The upsample adds
+0.72 ms on the Intel GPU and 0.10 ms on the NVIDIA GPU. Overall the halfsize chain costs a third of the full-size one on the street and about half on the
+town square.
+11.
+Pinning a dependency’s behaviour
+A correction for a dependency’s bug has an unusual failure mode. If the dependency fixes the bug, the correction does not become harmless; it becomes
+the bug, applied in the other direction. Nothing in our own code changes when
+that happens, so no test of our own code can notice.
+We therefore pin the dependency. A unit test reads the three engine sources
+quoted in Section 4 and asserts that the mismatch is still there:
+test(’the projector sizes splats against the CAMERA target’, () => {
+const src = engine(’scene/gsplat-unified/gsplat-hybrid-renderer.js’);
+const body = src.slice(src.indexOf(’prepareRenderView(’), ...);
+expect(body).toContain(’const rt = cam.renderTarget;’);
+expect(body).toMatch(/viewportWidth = Math\.floor\(\(xrView \? .../);
+});
+test(’while the vertex stage converts with the PASS target’, () => {
+expect(engine(’scene/renderer/renderer.js’)).toMatch(/let viewportWidth = .../);
+expect(engine(’.../gsplatHybrid.js’))
+.toContain(’let c = vec2f(proj.w) * uniform.viewport_size.zw;’);
+});
+18
+23 November 2026
+The test does not check our code. It checks the assumption our code is
+built on, and when an engine upgrade changes that assumption it fails and
+says what to remove. The cost is that an upgrade which merely reformats
+those lines also fails it, and someone reads the new source. That is the right
+way round: a false alarm costs minutes, while a doubled correction ships a
+renderer that draws every splat too small.
+12.
+Limitations
+All timings come from one laptop, through a headless harness rather than
+a browser, and absolute milliseconds will differ in a browser and on other
+hardware. The comparisons between arms are paired within that harness and
+are the result we rely on. The footprint results are deterministic on the two
+GPUs we have, and we have not run them on a mobile GPU, where the engine’s
+choice of path is the same but tiling hardware may change the cost curve.
+The correction is specific to PlayCanvas 2.21.4’s GPU-sorted path and to
+the version range the test in Section 11 pins. It over-corrects cameras with their
+own targets and tightens the frustum-edge cull (Section 8). In our renderer
+the first of these shrinks the splats in every lamp shadow map drawn while
+the main camera renders below scale 1, since each lamp’s shadow camera is an
+ordinary camera with its own target and its own projection.
+We have not measured the correction in a browser end to end, nor in
+Chrome’s or Safari’s WebGPU implementations, where the same engine code
+runs.
+13.
+Conclusion
+Render scale is supposed to be the cheapest quality lever in real-time graphics.
+In a GPU-sorted splat renderer it did nothing, for a reason that is one line to
+state and hard to see: the saving and the regression were the same factor and
+cancelled exactly, so the frame at half scale cost what it did at full scale and
+simply looked worse. We report it because a silent cancellation is an unusually
+hard performance bug to find, and because its shape, a size produced against
+one target and consumed against another, turned up three more times in the
+same renderer.
+Availability
+The correction, the probes that produce every number in this report, their raw
+output, the hardware records and the scripts that turn them into the figures
+19
+23 November 2026
+are available from the author on request.
+Acknowledgements
+Quality Square, Ludlow is a capture by Ian Jenkins (https://superspl.at/scene/
+ca36efcc), published under CC BY 4.0 (https://creativecommons.org/licenses/
+by/4.0/). The images here are our renders of it, cropped, with the number
+plate blurred where noted. The Aix-en-Provence street is from a capture by
+splatmotion3dgs; it contributes timings only and appears in no image.
+References
+Dawn contributors. webgpu: WebGPU for Node.js (dawn bindings), version
+0.4.0. https://github.com/dawn-gpu/node-webgpu, 2026. 5
+Han, Y., Xu, C., Ye, X., Bi, W., Dong, Z., and Ma, Y. WebSplatter: Enabling cross-device eﬀicient Gaussian splatting in web browsers via WebGPU. arXiv:2602.03207, 2026. Submitted 3 February 2026. 3
+Kerbl, B., Kopanas, G., Leimkühler, T., and Drettakis, G. 3D Gaussian splatting for real-time radiance field rendering. ACM Transactions on Graphics,
+42(4):1–14, 2023. URL: https://doi.org/10.1145/3592433. 2, 3
+Kopf, J., Cohen, M. F., Lischinski, D., and Uyttendaele, M. Joint bilateral
+upsampling. ACM Transactions on Graphics, 26(3):96, 2007. URL: https:
+//doi.org/10.1145/1276377.1276497. 3, 16
+Ninomiya, K., Jones, B., and Blandy, J. WebGPU. W3C Candidate Recommendation Draft, https://www.w3.org/TR/webgpu/, 2026. Version of 15
+September 2026. 3
+PlayCanvas.
+PlayCanvas engine, version 2.21.4.
+https://github.com/
+playcanvas/engine/releases/tag/v2.21.4, 2026. Release published 13 August
+2026. 3, 4
+Yang, L., Liu, S., and Salvi, M. A survey of temporal antialiasing techniques.
+Computer Graphics Forum, 39(2):607–621, 2020. URL: https://doi.org/10.
+1111/cgf.14018. 3
+Yu, Z., Chen, A., Huang, B., Sattler, T., and Geiger, A. Mip-splatting: Aliasfree 3D Gaussian splatting. In 2024 IEEE/CVF Conference on Computer
+Vision and Pattern Recognition (CVPR), pages 19447–19456. IEEE, 2024.
+URL: https://doi.org/10.1109/cvpr52733.2024.01839. 3
+20
+23 November 2026
+Zwicker, M., Pfister, H., van Baar, J., and Gross, M. EWA splatting. IEEE
+Transactions on Visualization and Computer Graphics, 8(3):223–238, 2002.
+URL: https://doi.org/10.1109/tvcg.2002.1021576. 3
+21

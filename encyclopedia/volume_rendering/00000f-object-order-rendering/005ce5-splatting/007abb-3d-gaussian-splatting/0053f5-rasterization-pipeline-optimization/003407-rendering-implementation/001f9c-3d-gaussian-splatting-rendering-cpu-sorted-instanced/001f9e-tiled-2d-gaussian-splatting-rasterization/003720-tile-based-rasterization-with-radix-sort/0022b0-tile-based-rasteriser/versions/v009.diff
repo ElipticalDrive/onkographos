@@ -1,0 +1,408 @@
+--- v008.md
++++ v009.md
+@@ -4,189 +4,242 @@
+ 
+ ## Overview
+-The tile-based rasteriser sorts projected 2D Gaussian splats once per frame to serve both forward rendering and backpropagation [S1, unofficial]. It solves the depth-ordering problem for millions of splats by dividing the image into $16 \times 16$ tiles and using a single global radix sort, eliminating sequential primitive processing steps [S2][S3, unofficial]. Unlike per-pixel sorting, which is too slow for real-time performance, this method achieves parallel depth resolution and compact per-tile lists, enabling the backward pass to reuse the same sorted lists for gradient computation without additional sorting [S1, unofficial][S2].
++The tile-based rasteriser is the core rendering component of 3D Gaussian Splatting that sorts projected Gaussian splats once per frame to serve both forward rendering and backpropagation [S1, unofficial]. It divides the image into 16×16-pixel tiles, assigns each splat to overlapping tiles, and uses a single global GPU radix sort to resolve depth ordering within each tile in parallel [S2][S3, S4, unofficial]. This approach eliminates sequential primitive processing steps, producing more compact per-tile lists and enabling real-time performance by sharing one sort for both rendering and training [S1, S3, unofficial].
+ 
+ ## How it works
+-**Inputs and Outputs:**
+-*   **Inputs:** A list of $N$ projected 2D Gaussian splats. Each splat $i$ is defined by its center $(x_i, y_i)$, 2D covariance matrix $\Sigma'_i$, color $c_i$, opacity $\alpha_i$, and depth $Z_c$ [S1, unofficial][S2].
+-*   **Outputs:** A sorted list of (splat, tile) pairs, and the final rendered image with alpha-blended colors [S1, unofficial][S2].
++**Inputs:**
++- $N$ 3D Gaussians defined by mean $\mu_i$, covariance $\Sigma_i$, color $c_i$, and opacity $\alpha_i$ in world space.
++- Camera view configuration (projection matrix, intrinsics).
++- Image dimensions $w \times h$.
++
++**Outputs:**
++- Final color image buffer.
++- Gradients for training (position, shape, opacity, color).
+ 
+ **Data Structures:**
+-*   **Splat List:** An array of $N$ splats [S1, unofficial][S2].
+-*   **Tile Grid:** The image is divided into a grid of tiles with dimensions $T_w \times T_h$. The standard tile size is $16 \times 16$ pixels [S2][S3, unofficial][S4, unofficial].
+-*   **Sort Key:** A 64-bit integer key for each (splat, tile) pair. The key is constructed as:
+-    $$ \text{key} = (\text{tile\_id} \ll 32) \mid (\text{uint32\_t})Z_c $$
+-    where `tile_id` is the 1D tile index ($y \times \text{grid\_width} + x$) and $Z_c$ is cast to a 32-bit unsigned integer [S2][S3, unofficial]. The exact size of the tile index depends on the number of tiles fitting the current resolution [S2][S3, unofficial].
++1. **Splat List:** An array of structures, one per (Gaussian, tile) pair. Each element contains:
++   - `tile_id`: 1D tile index ($y \times \text{grid\_width} + x$).
++   - `depth`: Camera-space depth $Z_c$ (cast to 32-bit unsigned integer).
++   - `gaussian_id`: Index of the original Gaussian.
++   - `projected_params`: 2D mean $(x, y)$, projected covariance $\Sigma'$, color $c$, opacity $\alpha$.
++2. **Sort Keys:** An array of 64-bit integers, one per splat instance.
++   - Layout: $\text{key} = (\text{tile\_id} \ll 32) \mid (\text{uint32\_t})Z_c$.
++   - The high 32 bits encode the tile ID; the low 32 bits encode the depth $Z_c$.
++   - The cast to `uint32_t` preserves monotonicity of depth for sorting [S2][S3, unofficial].
++3. **Tile Ranges:** An array of start and end indices into the sorted splat list for each tile, computed by comparing higher 32 bits of adjacent keys [S2][S3, unofficial].
++
++**Parameters:**
++- Tile size: 16×16 pixels [S2][S3, S4, unofficial].
++- Key size: 64 bits [S2][S3, unofficial].
++- Alpha threshold for skipping: $\alpha < 1/255$ [S2].
++- Max accumulated opacity: 0.9999 [S2].
++- Alpha clamp: 0.99 [S2].
+ 
+ **Steps:**
+-1.  **Tile Assignment:** Each Gaussian is assigned to every tile its projected 2D splat touches. If a splat straddles tile boundaries, it is duplicated into each relevant tile, creating one work item per (Gaussian, tile) pair [S1, unofficial][S4, unofficial].
+-2.  **Key Packing:** For each (splat, tile) pair, a 64-bit integer sort key is constructed. The tile ID is packed into the high bits, and the splat's depth $Z_c$ is packed into the low bits [S2][S4, unofficial].
+-3.  **Global Radix Sort:** A single GPU radix sort is performed over all (splat, tile) pairs [S2][S3, unofficial]. This simultaneously bins splats by tile ID (ensuring contiguity) and sorts them by depth within each tile [S3, unofficial][S4, unofficial].
+-4.  **Range Identification:** Per-tile ranges in the sorted array are identified by comparing the higher 32 bits of each element with its two neighbors using one thread per 64-bit element [S2][S3, unofficial]. This eliminates sequential primitive processing steps and produces more compact per-tile lists [S2][S3, unofficial].
+-5.  **Rendering:** Each tile is processed by one GPU thread block that walks the sorted list. For each pixel in a tile, front-to-back compositing is performed using the tile's sorted list of splats, evaluating per-pixel alpha $\alpha_i(\mathbf{x})$ and breaking early when transmittance $T < \epsilon$ [S1, unofficial][S4, unofficial].
+-6.  **Backpropagation:** The same sorted lists are reused for backpropagation, allowing gradients to flow to position, shape, opacity, and color without additional sorting [S1, unofficial].
+-
+-**Parameters:**
+-*   **Tile Size:** $16 \times 16$ pixels [S2][S3, unofficial][S4, unofficial].
+-*   **Key Size:** 64 bits (32 bits depth, 32 bits tile index) [S2][S3, unofficial].
+-*   **Alpha Clamping:** Alpha is clamped with 0.99 from above [S2].
+-*   **Blending Stop:** Before including a Gaussian in the forward pass, the accumulated opacity if it were included is computed, and front-to-back blending stops before it can exceed 0.9999 [S2].
+-*   **Skip Threshold:** Blending updates with $\alpha < 1/255$ are skipped [S2].
++
++1. **Projection and Assignment:**
++   Project each 3D Gaussian to 2D screen space using EWA projection [S1, unofficial]. For each Gaussian, determine which 16×16 tiles its projected 2D ellipse overlaps. If a splat overlaps multiple tiles, instantiate it in the splat list for each relevant tile, creating one work item per (Gaussian, tile) pair [S1, unofficial][S2][S3, S4, unofficial].
++
++2. **Key Generation:**
++   For each splat instance, construct a 64-bit sort key:
++   $$ \text{key} = (\text{tile\_id} \ll 32) \mid (\text{uint32\_t})Z_c $$
++   where `tile_id` is the 1D tile index and $Z_c$ is the camera-space depth [S2][S3, S4, unofficial].
++
++3. **Global Radix Sort:**
++   Perform a single GPU radix sort over all splat instances using the 64-bit keys [S1, unofficial][S2][S3, S4, unofficial]. This simultaneously bins splats by tile ID (ensuring contiguity) and sorts them by depth within each tile [S4, unofficial]. The result is a sorted array where splats belonging to the same tile are contiguous and ordered front-to-back [S1, S4, unofficial].
++
++4. **Tile Range Identification:**
++   Identify the start and end indices in the sorted array for each tile. This is done in parallel by launching one thread per 64-bit element to compare its higher 32 bits with its two neighbors [S2][S3, unofficial].
++
++5. **Forward Rendering (Compositing):**
++   For each tile, launch one GPU thread block. The block walks the sorted list of splats for that tile and applies front-to-back alpha compositing for each pixel in the tile [S1, S4, unofficial].
++   - For each pixel $\mathbf{x}$ in the tile, iterate through the sorted splats.
++   - Compute per-pixel alpha $\alpha_i(\mathbf{x})$ for the current splat.
++   - Update accumulated opacity $T$ and color $C$:
++     $$ C = C + \alpha_i(\mathbf{x}) \cdot c_i \cdot T $$
++     $$ T = T \cdot (1 - \alpha_i(\mathbf{x})) $$
++   - Stop early when $T < \epsilon$ or accumulated opacity exceeds 0.9999 [S2][S4, unofficial].
++   - Clamp alpha with 0.99 from above [S2].
++   - Skip blending updates with $\alpha < 1/255$ [S2].
++
++6. **Backward Pass:**
++   Reuse the same sorted lists from the forward pass to compute gradients [S1, unofficial]. Gradients flow to position, shape, opacity, and color of every Gaussian without additional sorting [S1, unofficial].
++   - Reconstruct intermediate opacity values needed for gradient computation by dividing accumulated opacity by Gaussian opacity $\alpha$ [S2].
++   - Handle numerical instability by skipping blending updates with $\alpha < 1/255$ and clamping $\alpha$ with 0.99 [S2].
+ 
+ **Pseudocode:**
++
+ ```python
+-import math
+-
+-def tile_based_rasterization(splats, image_width, image_height, tile_size=16):
+-    """
+-    Renders 3D Gaussian splats using tile-based rasterization.
++def tile_based_rasterizer(gaussians, camera, image_width, image_height):
++    # Constants
++    TILE_SIZE = 16
++    GRID_WIDTH = (image_width + TILE_SIZE - 1) // TILE_SIZE
++    GRID_HEIGHT = (image_height + TILE_SIZE - 1) // TILE_SIZE
++    ALPHA_SKIP_THRESHOLD = 1.0 / 255.0
++    ALPHA_CLAMP_MAX = 0.99
++    ACCUMULATED_OPAQUE_THRESHOLD = 0.9999
++
++    # Step 1: Projection and Assignment
++    splat_instances = []
++    for i, g in enumerate(gaussians):
++        # Project Gaussian to 2D screen space
++        x, y, sigma_prime, z_c = project_gaussian_2d(g, camera)
++        
++        # Determine overlapping tiles
++        tile_x_start = max(0, int(x - 2 * sqrt(sigma_prime[0,0])) // TILE_SIZE)
++        tile_x_end = min(GRID_WIDTH - 1, int(x + 2 * sqrt(sigma_prime[0,0])) // TILE_SIZE)
++        tile_y_start = max(0, int(y - 2 * sqrt(sigma_prime[1,1])) // TILE_SIZE)
++        tile_y_end = min(GRID_HEIGHT - 1, int(y + 2 * sqrt(sigma_prime[1,1])) // TILE_SIZE)
++        
++        for ty in range(tile_y_start, tile_y_end + 1):
++            for tx in range(tile_x_start, tile_x_end + 1):
++                tile_id = ty * GRID_WIDTH + tx
++                # Create splat instance
++                instance = {
++                    'gaussian_id': i,
++                    'tile_id': tile_id,
++                    'depth': z_c,
++                    'x': x,
++                    'y': y,
++                    'sigma_prime': sigma_prime,
++                    'color': g.color,
++                    'opacity': g.opacity
++                }
++                splat_instances.append(instance)
++
++    # Step 2: Key Generation
++    keys = []
++    for inst in splat_instances:
++        # Pack tile_id into high 32 bits, depth into low 32 bits
++        key = (inst['tile_id'] << 32) | (inst['depth'] & 0xFFFFFFFF)
++        keys.append(key)
++
++    # Step 3: Global Radix Sort
++    # Sort keys and rearrange splat_instances accordingly
++    sorted_indices = radix_sort(keys)
++    sorted_instances = [splat_instances[i] for i in sorted_indices]
++    sorted_keys = [keys[i] for i in sorted_indices]
++
++    # Step 4: Tile Range Identification
++    tile_ranges = {}
++    for ty in range(GRID_HEIGHT):
++        for tx in range(GRID_WIDTH):
++            tile_id = ty * GRID_WIDTH + tx
++            # Find range in sorted_instances with this tile_id
++            # Parallel implementation: compare higher 32 bits with neighbors
++            start = None
++            end = None
++            for idx, inst in enumerate(sorted_instances):
++                if inst['tile_id'] == tile_id:
++                    if start is None:
++                        start = idx
++                    end = idx + 1
++            if start is not None:
++                tile_ranges[tile_id] = (start, end)
++
++    # Step 5: Forward Rendering
++    image = zeros((image_height, image_width, 3))
+     
+-    Args:
+-        splats: List of N splats, each with attributes:
+-            - center: (x, y) in screen space
+-            - cov2d: 2x2 covariance matrix Sigma'
+-            - color: RGB color
+-            - opacity: alpha value
+-            - depth: Z_c (view space depth)
+-        image_width: Width of the image in pixels
+-        image_height: Height of the image in pixels
+-        tile_size: Size of each tile in pixels (default 16)
++    for tile_id, (start_idx, end_idx) in tile_ranges.items():
++        ty = tile_id // GRID_WIDTH
++        tx = tile_id % GRID_WIDTH
++        tile_splats = sorted_instances[start_idx:end_idx]
+         
+-    Returns:
+-        rendered_image: Image buffer with final colors
+-    """
+-    tile_width = math.ceil(image_width / tile_size)
+-    tile_height = math.ceil(image_height / tile_size)
+-    
+-    work_items = []
+-    
+-    for i, splat in enumerate(splats):
+-        min_x, max_x, min_y, max_y = get_splat_tile_bounds(splat.center, splat.cov2d, tile_size)
+-        
+-        min_tx = math.floor(min_x / tile_size)
+-        max_tx = math.floor(max_x / tile_size)
+-        min_ty = math.floor(min_y / tile_size)
+-        max_ty = math.floor(max_y / tile_size)
+-        
+-        for ty in range(max(0, min_ty), min(tile_height, max_ty + 1)):
+-            for tx in range(max(0, min_tx), min(tile_width, max_tx + 1)):
+-                tile_id = ty * tile_width + tx
+-                key = (tile_id << 32) | (splat.depth & 0xFFFFFFFF)
+-                work_items.append((i, tile_id, key))
+-    
+-    # 2. Key Packing & 3. Global Radix Sort: Sort work_items by key using a GPU radix sort. 
+-    # This bins by tile_id and sorts by depth within each tile.
+-    work_items.sort(key=lambda item: item[2])
+-    
+-    # 4. Range Identification
+-    tile_ranges = {}
+-    if not work_items:
+-        return empty_image(image_width, image_height)
+-        
+-    current_tile = work_items[0][1]
+-    start_idx = 0
+-    
+-    for idx, item in enumerate(work_items):
+-        tile_id = item[1]
+-        if tile_id != current_tile:
+-            tile_ranges[current_tile] = (start_idx, idx)
+-            current_tile = tile_id
+-            start_idx = idx
+-    tile_ranges[current_tile] = (start_idx, len(work_items))
+-    
+-    # 5. Rendering
+-    rendered_image = empty_image(image_width, image_height)
+-    epsilon = 1e-4
+-    
+-    for tile_id, (start, end) in tile_ranges.items():
+-        tile_splat_indices = [work_items[i][0] for i in range(start, end)]
+-        ty = tile_id // tile_width
+-        tx = tile_id % tile_width
+-        
+-        for py in range(ty * tile_size, min((ty + 1) * tile_size, image_height)):
+-            for px in range(tx * tile_size, min((tx + 1) * tile_size, image_width)):
++        # Launch thread block for this tile
++        # Each thread handles one pixel in the tile
++        for py in range(TILE_SIZE):
++            for px in range(TILE_SIZE):
++                pixel_x = tx * TILE_SIZE + px
++                pixel_y = ty * TILE_SIZE + py
++                
++                if pixel_x >= image_width or pixel_y >= image_height:
++                    continue
++                
++                accumulated_color = [0.0, 0.0, 0.0]
++                accumulated_opacity = 0.0
+                 T = 1.0
+-                color = (0.0, 0.0, 0.0)
+-                
+-                for splat_idx in tile_splat_indices:
+-                    splat = splats[splat_idx]
+-                    alpha = evaluate_gaussian_alpha(splat.center, splat.cov2d, px, py)
+-                    
+-                    if alpha < 1/255:
++                
++                for inst in tile_splats:
++                    # Compute per-pixel alpha
++                    alpha = compute_pixel_alpha(inst, pixel_x, pixel_y)
++                    
++                    # Skip if alpha is too small
++                    if alpha < ALPHA_SKIP_THRESHOLD:
+                         continue
+                     
+-                    alpha = min(alpha, 0.99)
+-                    
+-                    new_alpha = 1.0 - T * (1.0 - alpha)
+-                    if new_alpha > 0.9999:
++                    # Clamp alpha
++                    alpha = min(alpha, ALPHA_CLAMP_MAX)
++                    
++                    # Check if we are effectively opaque
++                    if 1.0 - accumulated_opacity > ACCUMULATED_OPAQUE_THRESHOLD:
+                         break
+-                        
+-                    color += splat.color * alpha * T
++                    
++                    # Update color and opacity
++                    accumulated_color[0] += alpha * inst['color'][0] * T
++                    accumulated_color[1] += alpha * inst['color'][1] * T
++                    accumulated_color[2] += alpha * inst['color'][2] * T
++                    accumulated_opacity += alpha * T
+                     T *= (1.0 - alpha)
+-                    
+-                    if T < epsilon:
+-                        break
+-                
+-                rendered_image[py, px] = color
+-                
+-    return rendered_image
+-
+-def evaluate_gaussian_alpha(center, cov2d, px, py):
+-    dx = px - center[0]
+-    dy = py - center[1]
+-    inv_cov = invert_matrix(cov2d)
+-    exponent = -0.5 * (dx * inv_cov[0][0] * dx + 2 * dx * inv_cov[0][1] * dy + dy * inv_cov[1][1] * dy)
+-    return math.exp(exponent)
+-
+-def empty_image(width, height):
+-    return [[(0.0, 0.0, 0.0) for _ in range(width)] for _ in range(height)]
+-
+-def get_splat_tile_bounds(center, cov2d, tile_size):
+-    eigenvalues = compute_eigenvalues(cov2d)
+-    sigma_x = math.sqrt(eigenvalues[0])
+-    sigma_y = math.sqrt(eigenvalues[1])
+-    min_x = center[0] - 3 * sigma_x
+-    max_x = center[0] + 3 * sigma_x
+-    min_y = center[1] - 3 * sigma_y
+-    max_y = center[1] + 3 * sigma_y
+-    return min_x, max_x, min_y, max_y
+-
+-def compute_eigenvalues(matrix):
+-    a, b = matrix[0][0], matrix[0][1]
+-    c, d = matrix[1][0], matrix[1][1]
+-    trace = a + d
+-    det = a * d - b * c
+-    discriminant = trace * trace - 4 * det
+-    if discriminant < 0:
+-        discriminant = 0
+-    sqrt_disc = math.sqrt(discriminant)
+-    eig1 = (trace + sqrt_disc) / 2
+-    eig2 = (trace - sqrt_disc) / 2
+-    return eig1, eig2
+-
+-def invert_matrix(matrix):
+-    a, b = matrix[0][0], matrix[0][1]
+-    c, d = matrix[1][0], matrix[1][1]
+-    det = a * d - b * c
+-    if det == 0:
+-        return [[1.0, 0.0], [0.0, 1.0]]
+-    inv_det = 1.0 / det
+-    return [[d * inv_det, -b * inv_det], [-c * inv_det, a * inv_det]]
++                
++                image[pixel_y, pixel_x] = accumulated_color
++
++    return image, sorted_instances, sorted_keys
+ ```
+ 
+-**Edge Cases and Pitfalls:**
+-*   **Numerical Instability:** During the backward pass, reconstructing intermediate opacity values by dividing accumulated opacity by Gaussian opacity alpha is prone to numerical instabilities (e.g., division by 0) [S2]. This is addressed by skipping blending updates with $\alpha < 1/255$ and clamping $\alpha$ with 0.99 from above [S2].
+-*   **Sorting Complexity:** Sorting per pixel is too slow for millions of splats; tile-based sorting with a single global radix sort is required for real-time performance [S1, unofficial].
+-*   **Straddling Splats:** A splat straddling tile boundaries is duplicated into each relevant tile. This results in a moderate increase in Gaussians to process, which is amortized by simpler control flow and high parallelism of optimized GPU Radix sort [S2][S3, unofficial].
++## Subtopics
++
++### Opacity-Thresholded Tile Intersection Filtering
++- **What it is:** A filtering technique that excludes splats from tile processing if their projected opacity is below a threshold.
++- **Difference:** Reduces the number of splats processed per tile by ignoring negligible contributions.
++- **When to choose:** When performance is critical and some visual quality loss is acceptable.
++- **Link:** [Opacity-Thresholded Tile Intersection Filtering](2109-opacity-thresholded-tile-intersection-filtering.md)
++
++### Tile-Based Culling
++- **What it is:** A culling technique that removes splats that do not overlap with any tile.
++- **Difference:** Reduces the number of splats assigned to tiles, decreasing memory and computation.
++- **When to choose:** When many splats are outside the view frustum or very small.
++- **Link:** [Tile-Based Culling](2819-tile-based-culling.md)
++
++### Gaussian Rasterization Key Generation
++- **What it is:** The process of generating 64-bit sort keys for splat instances.
++- **Difference:** Focuses on the key packing strategy (tile ID and depth).
++- **When to choose:** When implementing the sorting step.
++- **Link:** [Gaussian Rasterization Key Generation](5133-gaussian-rasterization-key-generation.md)
++
++### Tile Range Identification
++- **What it is:** The process of finding the start and end indices of splats for each tile in the sorted array.
++- **Difference:** Enables efficient per-tile processing by avoiding linear scans.
++- **When to choose:** After sorting to access tile-specific splats.
++- **Link:** [Tile Range Identification](5135-tile-range-identification.md)
++
++### FlashGS
++- **What it is:** An optimized version of 3D Gaussian Splatting with faster rendering.
++- **Difference:** Uses additional optimizations beyond tile-based rasterization.
++- **When to choose:** When maximum performance is required.
++- **Link:** [FlashGS](7331-flashgs.md)
++
++### Tile-based Depth Sorting
++- **What it is:** Sorting splats by depth within each tile.
++- **Difference:** General concept of depth sorting within tiles.
++- **When to choose:** When implementing depth-ordered compositing.
++- **Link:** [Tile-based Depth Sorting](8038-tile-based-depth-sorting.md)
++
++### CUDA Voxelizer Pipeline
++- **What it is:** A pipeline for voxelizing 3D Gaussians.
++- **Difference:** Uses voxelization instead of splatting.
++- **When to choose:** When voxel-based rendering is preferred.
++- **Link:** [CUDA Voxelizer Pipeline](19191-cuda-voxelizer-pipeline.md)
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** One O(n) radix sort over all (splat, tile) pairs replaces thousands of per-tile sorts [S4, unofficial]. The sorting is performed once per frame [S1, unofficial].
+-*   **Memory Complexity:** The number of work items increases due to splat duplication across tiles, but this is moderate and amortized by the efficiency of the radix sort [S2][S3, unofficial].
+-*   **Measured Performance:** On the Mip-NeRF360 benchmark, the method reaches 27.21 dB PSNR and 0.214 LPIPS at 134 fps, surpassing the previous quality leader in perceptual similarity while trailing marginally in PSNR and rendering roughly three orders of magnitude faster [S1, unofficial].
+-*   **Strengths:** Eliminates sequential primitive processing steps, produces more compact per-tile lists, and allows the backward pass to reuse the same sorted lists for training [S2][S3, unofficial][S1, unofficial].
+-*   **Limitations:** Numerical instability during the backward pass if not handled with clamping and thresholding [S2].
+-*   **When to Use:** When real-time rendering and training of 3D Gaussian Splatting are required, especially with millions of splats [S1, unofficial].
++- **Time Complexity:** One $O(n)$ radix sort over all (splat, tile) pairs replaces thousands of per-tile sorts [S4, unofficial]. Sorting is shared by both rendering and training [S1, unofficial].
++- **Memory Complexity:** Moderate increase in Gaussians to process due to duplication across tiles, amortized by simpler control flow and high parallelism [S2].
++- **Measured Performance:** On the Mip-NeRF360 benchmark, the method reaches 27.21 dB PSNR and 0.214 LPIPS at 134 fps, surpassing previous quality leaders in perceptual similarity while trailing marginally in PSNR and rendering roughly three orders of magnitude faster [S1, unofficial].
++- **Scaling:** Scales well with resolution due to tile-based processing and parallel radix sort [S2][S4, unofficial].
++- **Strengths:** Real-time performance, shared sort for rendering and training, eliminates sequential primitive processing [S1, S3, unofficial].
++- **Limitations:** Numerical instability during backward pass when reconstructing intermediate opacity values [S2].
++- **When to use:** Real-time rendering and training of 3D Gaussian Splatting.
++- **When not:** When per-pixel sorting is feasible (e.g., very few splats) or when voxelization is preferred.
+ 
+ ## Background
+-The tile-based rasteriser was introduced in the paper "3D Gaussian Splatting for Real-Time Radiance Field Rendering" by Kerbl et al. [S2][S3, unofficial]. It is a key component of the 3D Gaussian Splatting rendering pipeline, which also includes anisotropic 3D Gaussian projection, EWA projection, and adaptive density control [S1, unofficial]. The method builds on the assumption of a high load of small splats and optimizes for this by sorting splats once for each frame using radix sort [S2][S3, unofficial]. It eliminates sequential primitive processing steps compared to previous methods like [Lassner and Zollhofer 2021] [S2][S3, unofficial].
++The tile-based rasteriser was introduced in the 3D Gaussian Splatting paper by Kerbl et al. [S2][S3, unofficial]. It was designed to address the bottleneck of sorting millions of splats per pixel, which is too slow for real-time performance [S1, unofficial]. The method leverages GPU radix sort for parallel sorting and tile-based processing to reduce redundant computations [S4, unofficial]. It has become a standard component in 3D Gaussian Splatting implementations, enabling real-time novel-view synthesis [S1, unofficial].
+ 
+ ## Sources

@@ -1,0 +1,152 @@
+Contribute to TzlilO/Knot-a-Surface development by creating an account on GitHub.
+
+Fix B-spline fitting: solve for control points via least-squares instead of using grid samples directly by Copilot · Pull Request #4 · TzlilO/Knot-a-Surface · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+Copilot
+AI
+commented
+Mar 9, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Grid-interpolated surface samples were being assigned directly as B-spline control points. Since evaluate_surface() applies basis functions to control points, this caused silent double-smoothing: once from the Gaussian pre-filter, once from basis function evaluation.
+New module: modules/fitting/bspline_fitting.py
+Implements proper regularized least-squares fitting solving (AᵀWA + λLᵀL)P = AᵀWD:
+BSplineBasis — vectorized Cox-de Boor recursion (same array-slice pattern as cox_de_boor_basis_and_derivative in BSpline.py); Piegl & Tiller Eq. 9.68 knot averaging with subsampling to handle clustered parameter distributions
+BSplineSurfaceFitter.fit() — scattered data path; sparse collocation matrix via chunked outer products, full thin-plate regularization including cross-derivative term P[i+1,j+1] - P[i+1,j] - P[i,j+1] + P[i,j]
+BSplineSurfaceFitter.fit_from_grid() — exploits tensor-product separability; solves two 1-D systems instead of the full (Nu·Nv)² system; axis-aligned regularization only (L = Lᵤ⊗I + I⊗Lᵥ)
+verify_basis_consistency() — cross-checks NumPy and PyTorch basis at 50 random parameter values (atol=1e-5)
+nurbs_from_pointcloud.py → _fit_bspline_to_grid()
+Keeps 3×3 median filter (outlier removal, not smoothing)
+Removes Gaussian pre-filter — regularization λ subsumes its role
+Calls BSplineSurfaceFitter.fit_from_grid() to produce geometrically correct control points
+Prints per-surface RMS residual for diagnostics
+spline_local_init.py → seed_control_grid()
+Adds use_lsq_fitting: bool = True parameter:
+```
+# New default: proper least-squares control points
+ctrl_pts, knot_u, knot_v = seed_control_grid(xyz, uv, use_lsq_fitting=True)
+
+# Legacy scatter-gather fallback still available
+ctrl_pts, knot_u, knot_v = seed_control_grid(xyz, uv, use_lsq_fitting=False)
+```
+When True, replaces the index_put_ weighted-average accumulation with BSplineSurfaceFitter.fit(). The old code path is preserved intact.
+Original prompt
+Problem
+The current B-spline fitting pipeline has a fundamental mathematical error: it treats grid-interpolated surface samples as control points. In both entry points:
+modules/fitting/nurbs_from_pointcloud.py → _fit_bspline_to_grid() (lines 1751–1797): After median filtering and Gaussian smoothing the resampled grid, it directly assigns grid_xyz as control_points in the returned NURBSSurfaceData. The smoothed grid samples are DATA points on the surface, not control points of a B-spline.
+modules/utils/spline_local_init.py → seed_control_grid() (lines 221–331): Uses scatter-gather weighted averaging (index_put_ with accumulate=True) to fill a control grid from point cloud data. This computes a weighted average of nearby points per grid cell — again, not least-squares B-spline fitting.
+A B-spline surface S(u,v) = Σ_i Σ_j N_i(u) N_j(v) P_{ij} evaluates TO surface points via basis functions. The control points P_{ij} should be solved for via a least-squares system so that S(u_k, v_k) ≈ x_k for data points x_k. When grid samples are used directly as control points, the downstream evaluate_surface() in Spline.py/BSpline.py applies basis functions to these "control points" and produces a double-smoothed version of the data — a silent geometric bias.
+The correct approach is to solve the regularized normal equations:
+```
+(A^T W A + λ L^T L) P = A^T W D
+```
+where A is the tensor-product collocation matrix, D is the data, L is a thin-plate regularization matrix, and λ controls smoothness.
+Required Changes
+1. Create modules/fitting/bspline_fitting.py — The Core Fitter
+Create a new module implementing proper least-squares B-spline surface fitting with:
+BSplineFitResult dataclass: Holds control_points [H,W,3], control_colors [H,W,3], knots_u, knots_v, degree_u, degree_v, residual_rms, parameterization.
+BSplineBasis class with:
+evaluate(params, knots, degree, n_ctrl) → [M, n_ctrl] basis matrix. CRITICAL: Must use fully vectorized Cox-de Boor recursion that mirrors the structure of the existing PyTorch cox_de_boor_basis_and_derivative in modules/utils/BSpline.py (lines 339–421). Specifically:
+Zero-degree: indicator functions on half-open knot spans, with right-endpoint inclusion for the last span
+Recursion: vectorized left/right coefficient computation using array slicing (NOT per-knot-interval Python loops)
+The pattern should be: left_denom = knots[d:d+n_basis] - knots[:n_basis], left_coeff = (u_col - knots[:n_basis]) / left_denom, etc.
+create_knot_vector(n_ctrl, degree, params=None) → clamped knot vector using Piegl & Tiller averaging method (Eq. 9.68) when params provided, uniform otherwise. Must satisfy: knots[:degree+1] == 0, knots[-degree-1:] == 1, non-decreasing. Add subsampling of params to ~1000 values before averaging to handle clustered parameter distributions (e.g. from spherical parameterization).
+BSplineSurfaceFitter class with:
+__init__(n_ctrl_u, n_ctrl_v, degree_u, degree_v, smoothing, data_dependent_knots)
+fit(points, uv_params, colors=None, point_weights=None) → BSplineFitResult for scattered data:
+Build sparse collocation matrix A using vectorized chunked outer products (NOT Python loop over N points). Use chunk_size=8192, compute Bu_chunk[:,:,None] * Bv_chunk[:,None,:] per chunk, extract nonzeros.
+Build full thin-plate regularization including the cross-derivative term d²P/dudv ≈ P[i+1,j+1] - P[i+1,j] - P[i,j+1] + P[i,j] (weighted by √2 since we're stacking and will square via L^T L).
+Solve (A^T W A + λ L^T L) P = A^T W D per coordinate using scipy.sparse.linalg.lsqr.
+Report RMS residual.
+fit_from_grid(grid_xyz, grid_rgb, n_ctrl_u=None, n_ctrl_v=None) → BSplineFitResult for gridded data:
+Exploit tensor-product separability: solve lhs_u @ Z = Bu^T @ Grid @ Bv then lhs_v @ P^T = Z^T.
+Use axis-aligned regularization ONLY (no cross-derivative) — document that separable solver requires L = L_u ⊗ I + I ⊗ L_v.
+Clean implementation: no dead code, no unused variables.
+verify_basis_consistency(knots_u, knots_v, ...) → bool: Test that the NumPy basis evaluation matches the PyTorch cox_de_boor_basis_and_derivative at 50 random parameter values within atol=1e-5. Import from modules.utils.BSpline or modules.basis.cox_de_boor — wrap in try/except ImportError for when PyTorch isn't available.
+Helper _build_regularization_matrix(Hu, Wv) for scattered case (with cross-derivative).
+Helper _second_diff_1d(n) for separable grid case.
+Helper _compute_grid_residual(grid_xyz, ctrl_pts, Bu, Bv).
+2. Modify modules/fitting/nurbs_from_pointcloud.py → _fit_bspline_to_grid()
+Replace the body of _fit_bspline_to_grid (lines 1751–1797) to:
+Keep the median filter preprocessing (size=3) — this is outlier removal, different from smoothing.
+**Remove the Gaussian ...
+This pull request was created from Copilot chat.
+💬 We'd love your input! Share your thoughts on Copilot coding agent in our 2 minute survey.
+Initial plan
+0af1947
+Copilot
+AI
+assigned
+Copilot and
+TzlilO
+Mar 9, 2026
+Copilot started work on behalf of
+TzlilO
+March 9, 2026 10:20
+View session
+Copilot
+AI
+and others
+added 2 commits
+March 9, 2026 10:30
+Fix B-spline fitting: replace grid-as-control-points with proper leas…
+…
+9c86cde
+```
+…t-squares fitting
+
+Co-authored-by: TzlilO <124275898+TzlilO@users.noreply.github.com>
+```
+Add .gitignore to exclude __pycache__ and build artifacts
+…
+91a9238
+```
+Co-authored-by: TzlilO <124275898+TzlilO@users.noreply.github.com>
+```
+Copilot
+AI
+changed the title
+[WIP] Fix control points assignment in B-spline fitting pipeline
+Fix B-spline fitting: solve for control points via least-squares instead of using grid samples directly
+Mar 9, 2026
+Copilot finished work on behalf of
+TzlilO
+March 9, 2026 10:32
+TzlilO
+commented
+Jun 11, 2026
+Copy link
+Copy Markdown
+Owner
+Closed: superseded by the full refactor on main (commit 77c1f74+). Control-point fitting is now handled by MBA init (modules/fitting/mba.py).
+TzlilO
+closed this
+Jun 11, 2026
+This was referenced Jul 19, 2026
+UI/UX overhaul: info popup, stage tool rail, free-camera commander
+#9
+Merged
+Mesh-extraction geometry supervision in the optimizer
+#13
+Merged
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+2 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

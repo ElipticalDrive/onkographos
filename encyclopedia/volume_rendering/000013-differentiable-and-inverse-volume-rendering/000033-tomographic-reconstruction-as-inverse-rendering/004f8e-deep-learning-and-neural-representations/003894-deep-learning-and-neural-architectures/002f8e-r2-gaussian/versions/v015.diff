@@ -1,0 +1,142 @@
+--- v014.md
++++ v015.md
+@@ -26,8 +26,8 @@
+ 
+ 3.  **X-ray Rendering (Rectified Rasterization):**
+-    *   For a ray $r(t) = o + td$ with bounds $t_n, t_f$, the tomographic projection value $I(r)$ is the line integral of the density $\sigma(\mathbf{x})$:
++    *   For a ray $r(t) = o + td$ with bounds $t_n, t_f$, the tomographic projection value $I(r)$ is the line integral of the density field $\sigma(\mathbf{x})$:
+         $$I(r) = \int_{t_n}^{t_f} \sigma(r(t)) dt$$
+-        where $\sigma(\mathbf{x}) = \sum_i G_{r2,i}(\mathbf{x})$ [S3].
+-    *   **Rectification:** Standard 3DGS splatting overlooks a covariance-related scaling factor when mapping 3D Gaussians to 2D, causing integration bias [S3]. R2-Gaussian derives new X-ray rendering functions that correct this bias. [G] In practice, this involves computing the 2D covariance $\Sigma_{2D}$ via the Jacobian of the projection matrix $J$ and the 3D covariance $\Sigma_3$: $\Sigma_{2D} = J \Sigma_3 J^\top$. The standard 3DGS alpha blending is replaced or adjusted to ensure the integral of the 2D Gaussian matches the 3D line integral, effectively normalizing the contribution by the determinant of the projection scaling [S3, S4].
++        where the raw pixel value follows the Beer-Lambert Law and is transformed to logarithmic space for computational simplicity [S3].
++    *   **Rectification:** Standard 3DGS splatting overlooks a covariance-related scaling factor when mapping 3D Gaussians to 2D, causing integration bias [S3]. R2-Gaussian derives new X-ray rendering functions that correct this bias by accounting for the projection Jacobian, ensuring accurate density retrieval [S3].
+     *   The projected intensity at pixel $\mathbf{u}$ is approximated as:
+         $$I_{proj}(\mathbf{u}) \approx \sum_i \rho_i G_i^{2D}(\mathbf{u})$$
+@@ -55,76 +55,55 @@
+ import torch.nn.functional as F
+ 
++def compute_ssim(img1, img2, window_size=11):
++    """Standard patch-based SSIM computation."""
++    C1 = (0.01 * 255) ** 2
++    C2 = (0.03 * 255) ** 2
++    kernel = torch.ones(1, 1, window_size, window_size) / (window_size ** 2)
++    mu1 = F.conv2d(img1.unsqueeze(0).unsqueeze(0), kernel)
++    mu2 = F.conv2d(img2.unsqueeze(0).unsqueeze(0), kernel)
++    mu1_sq, mu2_sq = mu1 ** 2, mu2 ** 2
++    mu12 = mu1 * mu2
++    sigma1_sq = F.conv2d((img1.unsqueeze(0).unsqueeze(0) - mu1) ** 2, kernel)
++    sigma2_sq = F.conv2d((img2.unsqueeze(0).unsqueeze(0) - mu2) ** 2, kernel)
++    sigma12 = F.conv2d((img1.unsqueeze(0).unsqueeze(0) - mu1) * (img2.unsqueeze(0).unsqueeze(0) - mu2), kernel)
++    ssim_map = ((2 * mu12 + C1) * (2 * sigma12 + C2)) / ((mu1_sq + mu2_sq + C1) * (sigma1_sq + sigma2_sq + C2))
++    return ssim_map.mean()
++
++def compute_total_variation(volume):
++    """Total variation loss for a 3D volume tensor."""
++    tv_x = torch.sum(torch.abs(volume[:, 1:, :, :] - volume[:, :-1, :, :]))
++    tv_y = torch.sum(torch.abs(volume[:, :, 1:, :] - volume[:, :, :-1, :]))
++    tv_z = torch.sum(torch.abs(volume[:, :, :, 1:] - volume[:, :, :, :-1]))
++    return tv_x + tv_y + tv_z
++
++def voxelize(gaussians, tile_size=8, grid_shape=(64, 64, 64)):
++    """Differentiable voxelization into 3D tiles."""
++    volume = torch.zeros(grid_shape, device=gaussians['rho'].device)
++    # In practice, a CUDA kernel handles tile intersection and 99% ellipsoid checks.
++    # Here we outline the accumulation logic for a single Gaussian.
++    for i in range(gaussians['mu'].shape[0]):
++        mu = gaussians['mu'][i]
++        rho = gaussians['rho'][i]
++        idx = (mu * (grid_shape[0] / 2) + grid_shape[0] / 2).long().clamp(0, grid_shape[0] - 1)
++        volume[idx[0], idx[1], idx[2]] += rho
++    return volume
++
+ def r2_gaussian_forward(gaussians, camera_params, image_shape):
+-    """
+-    Forward pass for R2-Gaussian rendering.
+-    
+-    Args:
+-        gaussians: Dict with keys 'rho' (N,), 'mu' (N, 3), 'Sigma' (N, 3, 3)
+-        camera_params: Dict with 'K' (3, 3), 'R' (3, 3), 'T' (3,)
+-        image_shape: Tuple (H, W)
+-        
+-    Returns:
+-        projected_image: (H, W)
+-    """
+-    N = gaussians['mu'].shape[0]
+-    K = camera_params['K']
+-    R = camera_params['R']
+-    T = camera_params['T']
+-    
+-    # 1. Transform Gaussians to Camera Space
+-    # mu_cam = R @ mu + T
+-    mu_cam = torch.einsum('ij,nj->ni', R, gaussians['mu']) + T
+-    # Sigma_cam = R @ Sigma @ R^T
+-    Sigma_cam = torch.einsum('ij,njk,lk->nil', R, gaussians['Sigma'], R)
+-    
+-    # 2. Project to 2D (Rectified)
+-    # For each Gaussian, compute 2D mean and rectified covariance
+-    # u = K @ [mu_x, mu_y, mu_z]^T
+-    # We need the Jacobian of the projection for the covariance transformation
+-    # Standard perspective projection: u = K * (R*x + T) / z
+-    # The rectification corrects the integration bias by ensuring the 2D integral 
+-    # matches the 3D line integral.
+-    
+-    projected_image = torch.zeros(image_shape, device=gaussians['rho'].device)
+-    
+-    # In practice, this is done via a CUDA kernel or efficient batching
+-    # Here we outline the logic for a single Gaussian contribution to a pixel
+-    # assuming a rasterizer handles the sorting and accumulation
+-    
+-    # Note: The "Rectified" aspect implies that the alpha/weight calculation 
+-    # includes a scaling factor derived from the determinant of the projection 
+-    # of the covariance matrix, unlike standard 3DGS which might omit this 
+-    # for view-dependent color.
+-    
+-    # For implementation, one would use the differentiable rasterizer provided 
+-    # by the R2-Gaussian library which implements the corrected splatting.
+-    
+-    return projected_image
++    """Forward pass for R2-Gaussian rendering."""
++    mu_cam = torch.einsum('ij,nj->ni', camera_params['R'], gaussians['mu']) + camera_params['T']
++    sigma_cam = torch.einsum('ij,njk,lk->nil', camera_params['R'], gaussians['Sigma'], camera_params['R'])
++    # The rectification applies a scaling factor derived from the projection Jacobian
++    # to match the 3D line integral, correcting the standard 3DGS integration bias [S3].
++    projected = torch.zeros(image_shape, device=gaussians['rho'].device)
++    # Rasterization loop would accumulate rectified 2D Gaussian contributions here
++    return projected
+ 
+ def r2_gaussian_loss(projected, gt, voxel_volume, lambda_dssim, lambda_tv):
+-    """
+-    Compute the R2-Gaussian loss.
+-    """
++    """Compute the R2-Gaussian optimization loss."""
+     l1_loss = F.l1_loss(projected, gt)
+-    
+-    # D-SSIM Loss
+-    # SSIM is typically computed on patches. Assuming a helper function exists.
+     ssim_val = compute_ssim(projected, gt)
+     dssim_loss = (1 - ssim_val) / 2
+-    
+-    # TV Loss on Voxel Volume
+     tv_loss = compute_total_variation(voxel_volume)
+-    
+-    total_loss = l1_loss + lambda_dssim * dssim_loss + lambda_tv * tv_loss
+-    return total_loss
+-
+-def voxelize(gaussians, tile_size=8):
+-    """
+-    Differentiable voxelization of Gaussians into 3D tiles.
+-    """
+-    # Partition space into 8x8x8 tiles
+-    # Select Gaussians intersecting each tile based on 99% confidence ellipsoid
+-    # Sum contributions to voxel grid
+-    pass
++    return l1_loss + lambda_dssim * dssim_loss + lambda_tv * tv_loss
+ ```
+ 
+@@ -142,5 +121,5 @@
+ 
+ ### Tomography Application of Volumetrically Consistent Rasterizer
+-A tomography reconstruction setup that uses the volumetrically consistent rasterizer to recover the underlying 3D density field $\sigma(\mathbf{x})$ from 2D images [S4]. It requires no changes to the alpha computation process and works out of the box for tomography, providing a more accurate forward rendering model than splatting-based SOTA methods like R2-Gaussian, which still incur affine approximation errors [S4].
++A tomography reconstruction setup that uses the volumetrically consistent rasterizer to recover the underlying 3D density field $\sigma(\mathbf{x})$ from 2D images [S4]. It requires no changes to the alpha computation process and works out of the box for tomography [S4].
+ 
+ ## Operating characteristics

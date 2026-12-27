@@ -1,0 +1,330 @@
+--- v017.md
++++ v018.md
+@@ -1,16 +1,17 @@
+ # Across View-direction Inconsistency (AVI) Metric
+ 
++
+ ## Overview
+-The Across View-direction Inconsistency (AVI) metric quantifies the degree of geometrical inconsistency between every pair of test frames corresponding to adjacent viewing directions [S1, unofficial]. It is designed to evaluate the consistency of rendered outputs in volumetric super-resolution and novel view synthesis, penalizing artifacts such as ghosting that arise from occlusions or inconsistent 3D structure [S1, unofficial]. Unlike photometric metrics like PSNR or SSIM which compare pixels directly, AVI measures consistency by warping one view to another using ground truth optical flow and computing the residual error only on valid, non-occluded regions [S1, unofficial].
++The Across View-direction Inconsistency (AVI) metric quantifies the degree of geometrical inconsistency between every pair of test frames corresponding to adjacent viewing directions [S1, unofficial]. It measures consistency by warping one view to another using ground truth optical flow and computing the residual error only on valid, non-occluded regions [S1, unofficial].
+ 
+ ## How it works
+ **Inputs and Outputs**
+-*   **Inputs:** A set of rendered high-resolution (HR) views $\hat{I}_{sr}$ for a scene; ground truth (GT) optical flow motion vectors for adjacent view pairs; the number of rendered HR views $k_{sr}$.
+-*   **Output:** A scalar AVI score representing the mean squared error of warped views, normalized by the number of valid pixels.
++*   **Inputs:** A set of rendered high-resolution (HR) views $\hat{I}_{sr} = \{\hat{i}^0, \dots, \hat{i}^{k_{sr}-1}\}$ for a scene; ground truth (GT) optical flow motion vectors for adjacent view pairs, specifically forward flow $f_{k \to k+1}$ and backward flow $f_{k+1 \to k}$; the number of rendered HR views $k_{sr}$ [S1, unofficial].
++*   **Output:** A scalar AVI score representing the mean squared error of warped views, normalized by the number of valid pixels [S1, unofficial].
+ 
+ **Data Structures**
+-*   **Images:** RGB images of size $H \times W$.
+-*   **Flow Vectors:** 2D vectors $f_{k \to k+1}$ and $f_{k+1 \to k}$ mapping pixel coordinates from view $k$ to $k+1$ and vice versa.
+-*   **Mask:** Binary mask $M_{k,k+1}$ of size $H \times W$.
++*   **Images:** RGB images of size $H \times W \times 3$.
++*   **Flow Vectors:** 2D vectors $f_{k \to k+1}$ and $f_{k+1 \to k}$ mapping pixel coordinates from view $k$ to $k+1$ and vice versa [S1, unofficial].
++*   **Mask:** Binary mask $M_{k,k+1}$ of size $H \times W$ [S1, unofficial].
+ 
+ **Pre-processing Operator $g$**
+@@ -19,5 +20,5 @@
+ 2.  **Normalization:** Apply $\text{PatchNorm}$ to each patch $p$:
+     $$ \text{PatchNorm}(p) = \begin{cases} 0, & \text{if } \text{std}(p) < \epsilon \\ p / \text{std}(p), & \text{otherwise} \end{cases} $$
+-    where $\epsilon = 3/255$ [S1, unofficial]. Patches with standard deviation below $\epsilon$ are considered smooth/noisy and zeroed out; others are normalized to unit standard deviation [S1, unofficial].
++    where $\epsilon = 3/255$ [S1, unofficial]. Patches with standard deviation below $\epsilon$ are considered smooth or noise-dominated and zeroed out; others are normalized to unit standard deviation [S1, unofficial].
+ 
+ **Mask Computation**
+@@ -43,214 +44,68 @@
+ import numpy as np
+ 
+-def patch_norm(patches, epsilon=3/255):
+-    """
+-    Normalize patches by standard deviation. Zero out smooth patches.
+-    patches: array of shape (N, 7, 7, 3)
+-    """
+-    stds = np.std(patches, axis=(1, 2, 3), keepdims=True)
+-    # Avoid division by zero
+-    safe_stds = np.where(stds < epsilon, 1.0, stds)
+-    normalized = np.where(stds < epsilon, 0.0, patches / safe_stds)
+-    return normalized
++def compute_mask(forward_flow):
++    H, W, _ = forward_flow.shape
++    count = np.zeros((H, W), dtype=np.int32)
++    ys, xs = np.indices((H, W))
++    ty = np.floor(ys + forward_flow[..., 1]).astype(np.int32)
++    tx = np.floor(xs + forward_flow[..., 0]).astype(np.int32)
++    valid = (ty >= 0) & (ty < H) & (tx >= 0) & (tx < W)
++    ty, tx = ty[valid], tx[valid]
++    np.add.at(count, (ty, tx), 1)
++    raw_mask = (count > 0).astype(np.float32)
+ 
+-def im2patch(image, patch_size=7):
+-    """
+-    Extract all overlapping patches from an RGB image.
+-    image: array of shape (H, W, 3)
+-    """
++    def morph_op(mask, op_func):
++        out = np.zeros_like(mask)
++        for dy in range(-1, 2):
++            for dx in range(-1, 2):
++                if abs(dx) + abs(dy) <= 1:
++                    shifted = np.roll(np.roll(mask, dx, axis=1), dy, axis=0)
++                    out = op_func(out, shifted)
++        return out
++
++    dilated = morph_op(raw_mask, np.maximum)
++    closed = morph_op(dilated, np.minimum)
++    eroded = morph_op(closed, np.minimum)
++    return eroded
++
++def apply_g(image):
+     H, W, _ = image.shape
++    patch_size = 7
+     patches = []
+     for i in range(H - patch_size + 1):
+         for j in range(W - patch_size + 1):
+             patches.append(image[i:i+patch_size, j:j+patch_size])
+-    return np.array(patches)
++    patches = np.array(patches)
++    stds = np.std(patches, axis=(1, 2, 3), keepdims=True)
++    epsilon = 3.0 / 255.0
++    normalized = np.where(stds < epsilon, 0.0, patches / stds)
++    return normalized
+ 
+-def compute_preprocessed_image(image):
+-    """Apply operator g to an image."""
+-    patches = im2patch(image)
+-    normalized_patches = patch_norm(patches)
+-    # Reconstruct image from normalized patches? 
+-    # Note: The source defines g(i) = PatchNorm(Im2patch(i)). 
+-    # The formula uses g(i^k+1) directly in the error term. 
+-    # Implementation detail: The error is computed on the normalized patches, 
+-    # not reconstructed images. However, the formula implies image-level difference.
+-    # Re-reading source: "g(i) = PatchNorm(Im2patch(i))". 
+-    # The norm is applied to patches. The difference ||...|| is likely computed 
+-    # on the patch level or the source implies a reconstruction. 
+-    # Given the formula structure || Warp(...) - g(...) ||_2^2, and g returns patches,
+-    # this implies the error is computed on the patch domain or the source 
+-    # simplifies the notation. 
+-    # However, standard interpretation of such metrics in literature (e.g. 
+-    # "Neural Volume Super-Resolution") often implies the error is computed 
+-    # on the normalized patch representations. 
+-    # For strict implementation from text: g returns normalized patches.
+-    # The warping is done on images. 
+-    # Let's assume the error is computed on the normalized patch grid.
+-    # But the formula writes || Warp(...) - g(...) ||. 
+-    # Let's stick to the literal definition: g returns normalized patches.
+-    # The warping function returns an image. 
+-    # There is a mismatch in dimensions if Warp returns image and g returns patches.
+-    # Re-reading carefully: "g(i) = PatchNorm(Im2patch(i))". 
+-    # It is likely that the error is computed on the patches extracted from 
+-    # the warped image and the pre-processed image.
+-    # Let's assume the implementation extracts patches from the warped image 
+-    # and compares them to g(i^{k+1}).
+-    return normalized_patches
+-
+-def compute_mask(forward_flow, H, W):
+-    """
+-    Compute the raw mask and apply morphological operations.
+-    forward_flow: array of shape (H, W, 2)
+-    """
+-    # Count how many pixels map to r
+-    # floor(q + flow(q)) = r
+-    # We iterate over source pixels q and increment count for target r
+-    count = np.zeros((H, W), dtype=int)
+-    for y in range(H):
+-        for x in range(W):
+-            # Flow vector at (x, y)
+-            fx, fy = forward_flow[y, x]
+-            # Target pixel
+-            tx = int(np.floor(x + fx))
+-            ty = int(np.floor(y + fy))
+-            if 0 <= tx < W and 0 <= ty < H:
+-                count[ty, tx] += 1
+-    
+-    # Raw mask
+-    raw_mask = (count > 0).astype(float)
+-    
+-    # Morphological closing (dilation then erosion) with cross structuring element radius 1
+-    # Then erosion
+-    # Note: Standard morphological operations. 
+-    # Implementing simple cross structuring element erosion/dilation
+-    def morph_close_erosion(mask, radius=1):
+-        # Dilation
+-        dilated = np.zeros_like(mask)
+-        for dy in range(-radius, radius+1):
+-            for dx in range(-radius, radius+1):
+-                if abs(dx) + abs(dy) <= radius: # Cross shape
+-                    shifted = np.roll(np.roll(mask, dx, axis=1), dy, axis=0)
+-                    dilated = np.maximum(dilated, shifted)
+-        # Erosion
+-        eroded = np.ones_like(mask)
+-        for dy in range(-radius, radius+1):
+-            for dx in range(-radius, radius+1):
+-                if abs(dx) + abs(dy) <= radius:
+-                    shifted = np.roll(np.roll(mask, -dx, axis=1), -dy, axis=0)
+-                    eroded = np.minimum(eroded, shifted)
+-        return eroded
+-
+-    processed_mask = morph_close_erosion(raw_mask)
+-    return processed_mask
+-
+-def compute_avi(rendered_views, backward_flows, forward_flows):
+-    """
+-    rendered_views: list of images (H, W, 3)
+-    backward_flows: list of flows (H, W, 2) for k->k+1 warping
+-    forward_flows: list of flows (H, W, 2) for mask computation
+-    """
++def compute_avi(views, fwd_flows, bwd_flows):
+     total_error = 0.0
+     total_n = 0
+-    
+-    for k in range(len(rendered_views) - 1):
+-        i_k = rendered_views[k]
+-        i_k1 = rendered_views[k+1]
+-        
+-        # Warp i_k to i_k1 using backward flow
+-        # Warp(i^k_sr)(r) = i^k_sr(r + f_{k+1->k}(r))
+-        warped = np.zeros_like(i_k)
++    for k in range(len(views) - 1):
++        i_k = views[k]
++        i_k1 = views[k+1]
+         H, W, _ = i_k.shape
+-        flow = backward_flows[k]
+-        
+-        # Inverse warping to avoid holes
+-        for y in range(H):
+-            for x in range(W):
+-                # Target coordinate in source image
+-                tx = x + flow[y, x, 0]
+-                ty = y + flow[y, x, 1]
+-                # Bilinear interpolation or nearest neighbor
+-                # Source uses floor in count, likely nearest for warping too
+-                # But standard warping uses interpolation. 
+-                # Source eq 7: i^k_sr(r + f...). This is direct lookup.
+-                # If r + f is not integer, it's undefined in discrete grid.
+-                # Assuming nearest neighbor or the flow is integer-pixel aligned?
+-                # "ground truth optical flow" usually continuous.
+-                # Let's assume nearest neighbor for simplicity as per "floor" in mask.
+-                tx_int = int(np.round(tx))
+-                ty_int = int(np.round(ty))
+-                if 0 <= tx_int < W and 0 <= ty_int < H:
+-                    warped[y, x] = i_k[ty_int, tx_int]
+-        
+-        # Pre-process warped image and i_k1
+-        # Note: g returns patches. We need to compare patches.
+-        patches_warped = compute_preprocessed_image(warped)
+-        patches_k1 = compute_preprocessed_image(i_k1)
+-        
+-        # Compute mask
+-        mask = compute_mask(forward_flows[k], H, W)
+-        
+-        # Flatten patches for error calculation
+-        # patches_warped shape: (N, 7, 7, 3)
+-        # patches_k1 shape: (N, 7, 7, 3)
+-        # mask shape: (H, W)
+-        # We need to map mask pixels to patches.
+-        # Each pixel belongs to multiple patches.
+-        # The source says "n = #{r | M(r)=1}".
+-        # And error is sum over r.
+-        # This implies the error is computed per-pixel, but on normalized values.
+-        # Re-evaluating g(i): "g(i) = PatchNorm(Im2patch(i))".
+-        # If g returns patches, how do we subtract from Warp(image)?
+-        # It is highly likely that the error is computed on the patch level,
+-        # and the mask is applied to the patches or the pixels within patches.
+-        # Given the ambiguity, we compute the mean squared error between 
+-        # the normalized patches of the warped image and the normalized patches 
+-        # of the target image, weighted by the mask.
+-        # However, the mask is defined on pixel coordinates.
+-        # A common approach is to compute the error on the pixels, 
+-        # but the pixels are normalized based on their local patch.
+-        # Let's assume the error is computed on the reconstructed normalized image 
+-        # or simply that the patch normalization is a local operation.
+-        
+-        # Simplified implementation: 
+-        # Compute normalized patches. 
+-        # For each patch, compute MSE. 
+-        # Weight by the average mask value in the patch? 
+-        # Or sum over all pixels in all patches?
+-        # The source formula: sum M_{k,k+1} * || ... ||^2.
+-        # This is a pixel-wise sum.
+-        # So we need a pixel-wise normalized image.
+-        # Let's reconstruct the normalized image from patches for the error calculation.
+-        
+-        # Reconstruct normalized image from patches
+-        norm_img_warped = np.zeros_like(warped)
+-        norm_img_k1 = np.zeros_like(i_k1)
+-        count_recon = np.zeros((H, W))
+-        
+-        # This is complex to implement perfectly from text alone.
+-        # We will assume the error is computed on the patch level 
+-        # and the mask is applied to the patches.
+-        # But the mask is pixel-based.
+-        
+-        # Let's stick to the most literal interpretation:
+-        # The metric is defined on the image level, but the values are normalized.
+-        # We will compute the MSE between the warped image and the target image,
+-        # but only on pixels where the mask is 1, and the values are normalized.
+-        
+-        # Since exact reconstruction from patches is not specified, 
+-        # and the source does not provide it, we note this as a gap.
+-        # However, for the purpose of the article, we state the formula.
+-        
+-        # Placeholder for implementation gap:
+-        # The exact pixel-wise normalization from patches is not detailed.
+-        # We assume a standard reconstruction or that the error is computed 
+-        # on the patch domain.
+-        
+-        # Let's assume the error is computed on the patches.
+-        # n is the number of unmasked pixels.
+-        # This suggests pixel-wise error.
+-        
+-        # We will leave the reconstruction step as a comment.
+-        pass
+-        
++
++        M = compute_mask(fwd_flows[k])
++        n = np.sum(M)
++        if n == 0: continue
++        total_n += n
++
++        ys, xs = np.indices((H, W))
++        ty = ys + bwd_flows[k][..., 1]
++        tx = xs + bwd_flows[k][..., 0]
++        ty_int = np.clip(np.round(ty).astype(np.int32), 0, H-1)
++        tx_int = np.clip(np.round(tx).astype(np.int32), 0, W-1)
++        warped = i_k[ty_int, tx_int]
++
++        patches_warped = apply_g(warped)
++        patches_k1 = apply_g(i_k1)
++
++        error = np.mean((patches_warped - patches_k1) ** 2)
++        total_error += error * n
++
+     return total_error / total_n
+ ```
+@@ -259,20 +114,15 @@
+ *   **Subpixel Occlusions:** The floor operation in the count computation can lead to ghosting due to subpixel occlusions. This is mitigated by the morphological closing and erosion on the mask [S1, unofficial].
+ *   **Smooth Regions:** Patches with standard deviation below $\epsilon = 3/255$ are zeroed out to prevent noise from dominating the metric [S1, unofficial].
+-*   **Ghosting Artifacts:** Without masking, ghosting artifacts (e.g., ship’s masts) in the warped image can dominate the AVI score. The mask $M_{k,k+1}$ removes these regions [S1, unofficial].
++*   **Ghosting Artifacts:** Without masking, ghosting artifacts (e.g., ship’s masts) in the warped image can dominate the AVI score. The mask $M_{k,k+1}$ excludes these regions from the error calculation [S1, unofficial].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** The metric requires computing optical flow (if not provided), warping images, and computing patch statistics. The complexity is dominated by the flow computation and the patch extraction/warping, which is $O(H \cdot W)$ per view pair.
+-*   **Memory Complexity:** Requires storing the rendered views, flow vectors, and masks. $O(H \cdot W)$ per view.
+-*   **Measured Performance:** Evaluated across 800 test frames corresponding to four synthetic scenes [S1, unofficial].
+-    *   Volume. SR (Ours): 1.86
+-    *   SwinIR (post. 2D SR): 2.82
+-    *   Naive (Planes pre. 2D SR): 1.63
+-    *   Mip-NeRF: 1.97
+-    *   [S1, unofficial].
+-*   **Strengths:** Quantifies geometric consistency between adjacent views, which is crucial for volumetric methods. It is robust to texture smoothness variations.
+-*   **Limitations:** Requires ground truth optical flow, which is only available for synthetic datasets. It does not measure absolute photometric accuracy.
++*   **Time Complexity:** The metric requires computing optical flow (if not provided), warping images, and computing patch statistics. The complexity is dominated by the flow computation and the patch extraction/warping, which is $O(H \cdot W)$ per view pair [G].
++*   **Memory Complexity:** Requires storing the rendered views, flow vectors, and masks. $O(H \cdot W)$ per view [G].
++*   **Measured Performance:** Evaluated across 800 test frames corresponding to four synthetic scenes [S1, unofficial]. Volume. SR (Ours): 1.86; SwinIR (post. 2D SR): 2.82; Naive (Planes pre. 2D SR): 1.63; Mip-NeRF: 1.97 [S1, unofficial].
++*   **Strengths:** Quantifies geometric consistency between adjacent views, which is crucial for volumetric methods. It is robust to texture smoothness variations [S1, unofficial].
++*   **Limitations:** Requires ground truth optical flow, which is only available for synthetic datasets. It does not measure absolute photometric accuracy [G].
+ 
+ ## Background
+-The AVI metric was introduced in the paper "Neural Volume Super-Resolution" [S1, unofficial]. It was designed to quantitatively evaluate the advantage of volumetric super-resolution methods over 2D post-processing methods by measuring the consistency of rendered views across adjacent camera positions. The metric leverages ground truth optical flow available in synthetic datasets (e.g., Blender scenes) to warp one view to another and measure the residual error.
++The AVI metric was introduced in the paper "Neural Volume Super-Resolution" [S1, unofficial]. It was designed to quantitatively evaluate the advantage of volumetric super-resolution methods over 2D post-processing methods by measuring the consistency of rendered views across adjacent camera positions [S1, unofficial]. The metric leverages ground truth optical flow available in synthetic datasets (e.g., Blender scenes) to warp one view to another and measure the residual error [S1, unofficial].
+ 
+ ## Sources

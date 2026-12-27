@@ -1,0 +1,413 @@
+Contribute to metalogi/TerrainGen development by creating an account on GitHub.
+
+M3: LOD selection and geomorphing by metalogi · Pull Request #4 · metalogi/TerrainGen · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+metalogi
+commented
+Sep 7, 2026
+Copy link
+Copy Markdown
+Owner
+Implements M3 of SonomaRevisedPlan.md, to Docs/M3_Geomorphing_Plan.md. M2 rendered root quads only — six chunks on a cube-sphere, no subdivision anywhere. This adds subdivision and the geomorph that makes LOD transitions invisible, replacing both "T-junction stitching" and "LOD transition morphing" from the original roadmap with one mechanism.
+Landed as M3a then M3b, as the plan asks, so selector bugs stayed separable from shader bugs — they present identically, both as cracks.
+M3a — LOD selection (228e8ad)
+LodMath holds the thresholds. Split distance and morph range come from the nominal node size S0 / 2^d, never SurfaceMath.NodeWorldSize: measured size varies across one cube face at a fixed depth (1.1793:1 at depth 3, 1.3279 at depth 8), so measured thresholds do not nest by exactly 2 and two same-depth nodes on one face disagree about how far through the morph they are — at depth 8, k = 1.000 against k = 0.383. The divisor is a shifted power of two, so the nesting assertion needs no delta. No UnityEngine import, so it runs in the out-of-Editor harness; the TerrainSettings overload of Create lives in LodMathSettings.cs.
+LodSelector descends from each root every frame over a Dictionary<NodeId, NodeState> — no tree of node objects, and nothing allocated once warm. A split node keeps drawing until all four children are resident, then flips in one frame; eviction against MaxResidentChunks takes complete sibling groups and collapses them into the already-resident parent. Chunks arrive hidden and the next Run shows them, which costs a frame of latency and rules out drawing a child over the parent it replaces.
+M3b — the geomorph (14d3339)
+ChunkMeshJob has written morph targets into TEXCOORD2/TEXCOORD3 since M2 and nothing read them. Now the shader does, in all four passes — ForwardLit, ShadowCaster, DepthOnly and DepthNormals each declare their own Attributes, and DepthOnly had only POSITION. Morphing the forward pass alone leaves shadows and the depth prepass on unmorphed geometry, which presents as shadow acne and depth-test dropouts that look nothing like the cause.
+The factor is computed from the unmorphed position: that is what makes every pass agree on k for a given vertex, and what makes two chunks sharing a vertex agree — same world position, same distance, same k. Ranges come from a global float4[32] rather than a per-chunk MaterialPropertyBlock, which would break SRP batching — the reason depth travels in TEXCOORD2.w in the first place.
+Two corrections found by testing in the Editor
+The morph range was off by one level (98e0476). MorphRange used the node's own split distance as the morph end, which is what SonomaRevisedPlan.md §4.4 and the M3 plan both say. That is wrong: a node's own split distance is where it hands over to its children, not where its parent takes over. A chunk fully morphed there draws its parent's geometry while its coarser neighbour, also fully morphed, draws its grandparent's.
+Measured over 12 camera states, the original definition put 130,140 of 130,140 cross-depth boundary samples exactly 1.0 effective LOD apart, independent of SplitFactor and MorphStartFraction — a seam along every boundary in the world and a full level of pop at every swap. end_d is now 2 × SplitDistance(d).
+That alone was not enough. Selection uses a per-node bounding-sphere distance while the morph uses a per-vertex distance, and a coarse leaf's own patch reaches past its sphere distance, giving
+```
+MorphStartFraction ≤ 1 − (Hysteresis + SizeSpread / SplitFactor) / 2
+```
+which measurement confirms as correct and slightly conservative. Its consequence is that SplitFactor = 2 is not usable with a per-vertex morph at all: on a cube sphere with any hysteresis it allows a morph window under 1% wide. Defaults are now SplitFactor 3, HysteresisFactor 1.1, MorphStartFraction 0.15, and LodMath.Create throws above the ceiling rather than shipping a hairline seam that is easy to blame on something else. SurfaceMath.MaxNodeSizeSpread supplies the per-topology constant — π/2 tangent-adjusted cube sphere, √3 unadjusted, 1 plane grid, 1.02 cylinder.
+Elevation needed morphing too (c448647). TEXCOORD3 goes float3 → float4, carrying the target's elevation; TerrainVertex goes 76 → 80 bytes. The elevation drives the band blend, so leaving it on the fine value while the geometry moved to the coarse one shifted the colour bands at exactly the moment the parent took over — a colour seam where there was no geometric one. This is the one place M2's guess at the vertex layout came up short.
+Tests
+57 EditMode tests, up from 42. 51 of them run outside the Editor and pass there; the six that cannot need Burst, Mesh/GameObject, or both.
+LodMathTests (7) — exact range nesting, the measured-size mutation reproducing C1's figures, the MorphStartFraction ceiling, hysteresis, child/parent vertex coincidence asserted bit-identical, and that the morph completes where the parent takes over.
+LodBoundaryTests (2) — the test M3b was missing. Two chunks meeting at a surface point must agree on depth − k, the effective LOD each draws. Zero violations at the shipped defaults; the companion reproduces the old range definition and asserts it breaks every boundary by exactly 1.0. Everything in LodMathTests checks the ranges against each other, which is exactly how the off-by-one survived the first pass — nothing checked them against a selected tree.
+LodSelectorTests (3) — atomic swap and complete coverage asserted on every frame of the fill, sibling-group eviction asserted on what leaves the resident set, and zero per-frame allocation.
+GeomorphTests (2) — a fully morphed child is its parent: every morph target is the corresponding parent vertex (position, normal, elevation, depth), and three of every four child cells collapse while the fourth reproduces a parent cell with the same three indices in the same order. Plus a guard that the morph is applied in all four shader passes, because that regression is silent.
+SurfaceGeometryTests gains a numeric re-derivation of MaxNodeSizeSpread, as with the adjacency table.
+Verified in the Editor by @metalogi: tests green, no popping, no seams with skirts disabled.
+Plan corrections folded in
+SonomaRevisedPlan.md §4.4 now carries three, rather than the two the M3 plan anticipated:
+Split distance must be nominal, not measured.
+MorphStartFraction ≤ 0.5 was never stated, and follows from §4.4's own requirement.
+end_d is the split distance of depth d−1, and node extent rules out SplitFactor 2 entirely.
+Known, and deliberately not addressed here
+Triangle count. ≈2.35M visible at the shipped defaults (1358 chunks, 1020 leaves), against CLAUDE.md's stated 50K–500K target. Cost scales with SplitFactor², and SplitFactor 3 is the floor for a usable morph window. Either the target moves or the configuration does; the plan defers the profiling pass to M6.
+2:1 quadtree balancing, out of scope per the plan. Skirts stay in the codebase as the transient-state fallback and remain on by default; SkirtsEnabled turns them off to prove the morph.
+Cross-cube-edge boundaries are excluded from LodBoundaryTests: two faces reach a shared edge by different parameterisations, a separate bounded discrepancy that skirts cover.
+🤖 Generated with Claude Code
+metalogi
+and others
+added 9 commits
+September 7, 2026 11:08
+M3a: LOD selection, atomic swap and the resident budget
+…
+228e8ad
+```
+M2 rendered root quads only. This adds subdivision.
+
+LodMath holds the thresholds. Split distance and morph range come from the
+*nominal* node size S0/2^d, never SurfaceMath.NodeWorldSize: measured size
+varies across one cube face at a fixed depth (1.1793:1 at depth 3, 1.3279 at
+depth 8), so measured thresholds do not nest by exactly 2 and two same-depth
+nodes on one face disagree about how far through the morph they are -- at
+depth 8, k = 1.000 against k = 0.383. LodMathTests reproduces that figure as
+the mutation check. The divisor is a shifted power of two so the nesting
+assert needs no delta. Create validates MorphStartFraction <= 0.5, which
+follows from requiring the fine side at k = 1 where the coarse side is at
+k = 0, and which SonomaRevisedPlan section 4.4 did not state.
+
+LodMath.cs imports no UnityEngine so it runs in the out-of-Editor harness;
+the TerrainSettings overload of Create sits in LodMathSettings.cs.
+
+LodSelector descends from each root every frame over a Dictionary<NodeId,
+NodeState> -- no tree of node objects, and nothing allocated once warm. A
+split node keeps drawing until all four children are resident, then flips in
+one frame; eviction against MaxResidentChunks takes complete sibling groups
+and collapses them into the already-resident parent. Chunks arrive hidden and
+the next Run shows them, which costs a frame of latency and rules out drawing
+a child over the parent it replaces.
+
+GenerationScheduler.ChunkReady now carries the mesh job's measured height
+bounds, which the selector needs for its bounding sphere.
+
+TerrainSettings gains SplitFactor, MorphStartFraction, PreloadFactor and
+SkirtsEnabled, renames MaxActiveChunks to MaxResidentChunks and drops
+LodDistances; TerrainSettings.asset is migrated in the same commit. The
+budget default goes to 2000 because the shipped configuration's wanted set
+measures 766 nodes, and a budget under the working set thrashes.
+
+ChunkPool.Dispose now destroys the chunk GameObjects too and uses
+DestroyImmediate outside play mode, so LodSelectorTests can drive the real
+pool and tear it down.
+
+Six new pure tests and three Editor ones; 47 of the 51 run outside the
+Editor and pass. The shader is untouched: the morph is M3b.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+```
+Add the .meta files Unity generated for the M3a sources
+…
+ca9c501
+```
+Five new scripts from the previous commit, imported and assigned GUIDs by
+the Editor. Nothing else changed on import -- TerrainSettings.asset was
+migrated by hand and Unity accepted it as written.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+```
+M3b: the vertex-shader geomorph
+…
+14d3339
+```
+M2 wrote morph targets into TEXCOORD2/TEXCOORD3 on every vertex and nothing
+read them. This reads them.
+
+SonomaTerrainTriplanar gains SonomaMorphFactor / SonomaMorph in HLSLINCLUDE,
+applied in all four passes -- ForwardLit, ShadowCaster, DepthOnly and
+DepthNormals each declare their own Attributes, so each needed the morph
+attributes adding. DepthOnly had only POSITION. Morphing the forward pass
+alone leaves shadows and the depth prepass on unmorphed geometry, which
+presents as shadow acne and depth-test dropouts that look nothing like the
+cause; GeomorphTests.ShaderMorphsInEveryPass reads the source and checks,
+because the failure is silent.
+
+The factor is computed from the UNMORPHED position. That is what makes every
+pass agree on k for a given vertex, and what makes two chunks sharing a
+vertex agree -- same world position, same distance, same k.
+
+Ranges come from a global float4[32] that TerrainRoot.PushMorphRanges sets
+each frame, not from a per-chunk MaterialPropertyBlock: a property block
+breaks SRP batching, which is the reason depth travels in TEXCOORD2.w in the
+first place. Pushed per frame rather than once because shader globals are
+process-wide.
+
+GeomorphTests.ChildAtFullMorphEqualsParent is the milestone's headline test.
+It builds a parent and all four children through the real job path and
+asserts both halves of the invariant: every child vertex's morph target is
+the parent vertex it corresponds to, position and normal; and at full morph
+three of every four child cells collapse to zero area while the fourth
+reproduces a parent cell with the same three indices in the same order. The
+index arithmetic was also verified out of Editor for R = 5, 9 and 33.
+
+Elevation is deliberately not morphed -- there is no coarse elevation in the
+vertex layout to morph towards, and adding one would widen TEXCOORD3 to a
+float4. Noted in the shader and in CLAUDE.md.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+```
+Add the .meta file Unity generated for GeomorphTests
+…
+aec992d
+```
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+```
+Fix the morph range: a chunk finishes morphing where its PARENT takes…
+…
+98e0476
+```
+… over
+
+The reported popping and the thin steady-state seams with skirts off are one
+bug. LodMath.MorphRange used the node's OWN split distance as the morph end,
+which is what SonomaRevisedPlan section 4.4 and the M3 plan both say. That is
+off by one level: a node's own split distance is where it hands over to its
+CHILDREN, not where its parent takes over. A chunk fully morphed there draws
+its parent's geometry while its coarser neighbour, also fully morphed, draws
+its grandparent's.
+
+Measured against a simulated selection over 12 camera states, the old
+definition put 100% of cross-depth boundary samples exactly 1.0 effective LOD
+apart -- 130,140 of 130,140, independent of SplitFactor and
+MorphStartFraction. A seam along every boundary in the world, and a full
+level of pop at every swap. end_d is now 2 * SplitDistance(d), written that
+way so depth 0 needs no special case.
+
+That alone was not enough. Selection uses a per-node bounding-sphere distance
+while the morph uses a per-vertex distance, and a coarse leaf's own patch
+reaches past its sphere distance. The shared point of a boundary can sit at
+up to Hysteresis + SizeSpread/SplitFactor times the coarse node's split
+distance, so
+
+    MorphStartFraction <= 1 - (Hysteresis + SizeSpread / SplitFactor) / 2
+
+which measurement confirms as correct and slightly conservative. Its
+consequence is that SplitFactor 2 is not usable with a per-vertex morph at
+all: on a cube sphere with any hysteresis it allows a morph window under 1%
+wide. Defaults are now SplitFactor 3, HysteresisFactor 1.1,
+MorphStartFraction 0.15, and LodMath.Create throws on a combination above the
+ceiling rather than shipping a hairline seam that is easy to blame on
+something else. Chunk cost scales with SplitFactor squared: 1358 wanted and
+1020 leaves, against 766 and 576 before.
+
+SurfaceMath.MaxNodeSizeSpread supplies the per-topology constant -- pi/2 for
+a tangent-adjusted cube sphere, sqrt(3) unadjusted, 1 for a plane grid, 1.02
+for a cylinder -- re-derived numerically by SurfaceGeometryTests, as with the
+adjacency table.
+
+New LodBoundaryTests measures the property that actually decides whether the
+terrain cracks: two chunks meeting at a surface point must agree on depth - k,
+the effective LOD they are drawing. Zero violations at the shipped defaults;
+the companion test reproduces the old definition and asserts it breaks every
+boundary by exactly 1.0. Everything in LodMathTests checks the ranges against
+each other, which is why the off-by-one survived -- nothing checked them
+against a selected tree.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+```
+Add the .meta file Unity generated for LodBoundaryTests
+…
+f1e3eec
+```
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+```
+Morph the elevation as well as position and normal
+…
+c448647
+```
+TEXCOORD3 goes from float3 to float4: xyz is still the geomorph target
+normal, w is now the target's elevation, sampled at the parent's band limit
+alongside everything else the coarse job already produces. TerrainVertex goes
+from 76 bytes to 80.
+
+The elevation drives the band blend in the fragment stage, so leaving it on
+the fine value while the geometry moved to the coarse one shifted the colour
+bands at exactly the moment the parent took over -- a colour seam where there
+was no geometric one. It blends on the same k as position and normal, so
+SonomaMorph now returns the factor it used rather than making ForwardLit
+recompute it.
+
+Only ForwardLit reads .w; ShadowCaster and DepthNormals take the float4
+because the vertex layout is shared, and say so.
+
+GeomorphTests asserts the new component is the parent vertex's own elevation
+bit for bit -- both sides come from the same pure height function at the same
+band limit on a bit-identical surface position, so there is nothing to round.
+
+This was the one place M2's guess at the vertex layout came up short. Noted
+as such in CLAUDE.md rather than left as a clean-sounding claim that the
+layout was settled once.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+```
+Fix three LodSelector defects from review; SplitFactor 3 -> 4
+…
+b5d9189
+```
+Preload never fired. The test compared each CHILD's distance against
+PreloadDistance(depth + 1), which works out to PreloadFactor / 2 of the
+parent's own split distance -- 0.75 at the default 1.5. Preload only runs on a
+node that did not split, so its distance is already at or beyond
+SplitDistance(depth), and a child's bounding sphere sits inside its parent's;
+the condition was unsatisfiable. Measured out of Editor, the old form preloaded
+exactly zero nodes at every camera placement tried, so every subdivision waited
+on four cold chunks while the atomic swap held the parent at coarse LOD.
+Nothing caught it because the selector is correct without preload -- the tree
+converges, the swap stays atomic, coverage stays complete, and the only symptom
+is latency. The test is now on the parent's own distance, all four children go
+together, and ChildrenAreRequestedBeforeTheParentSplits asserts it.
+
+Preload turns out to be the most expensive knob here, so PreloadFactor drops
+to 1.15: worst case over a face the working set is 2382 chunks at 1.0, 2970 at
+1.15 and 4326 at 1.5.
+
+Eviction rescanned everything, repeatedly. TryFindFurthestCollapsible walked
+every resident node per evicted group, calling NodeDistance -- five
+trigonometric surface evaluations -- on each. The collapsible groups are now
+gathered once and drained furthest-first from a distance cached in NodeState,
+which Descend already computed this frame. Gathering once is safe because
+collapses cannot invalidate each other: a candidate's four children are leaves,
+so no candidate is another candidate's child. What is given up is the cascade
+within a frame, which the next frame's pass takes instead; the budget warning
+moves to "over budget and nothing at all was collapsible", which is the honest
+test for stuck now that progress can span frames.
+
+A node's bounding sphere is MOVED by terrain, not inflated by it. NodeDistance
+padded the radius with max(|MinHeight|, |MaxHeight|), the absolute elevation.
+That bounds the geometry but grows without limit relative to the node, because
+elevation is fixed while the node halves each level: measured on SampleScene, a
+300 m sphere with HeightScale 50, the pad reached 10.5x the node size at depth
+7 and 21x at depth 8. Every node within about forty metres of the camera
+returned distance 0, so the tree split to MaxDepth everywhere regardless of
+where the camera was. Centring on the node's own mid-elevation and widening by
+half its relief keeps the sphere proportional: 0.30 of the node size, flat
+across depth and independent of radius and HeightScale.
+
+That pad enters the LOD boundary condition exactly where SizeSpread does, so
+LodMath.MaxHalfRelief inverts MaxMorphStartFraction for it. It is deliberately
+not a Create-time throw. Fbm relief at a given scale is a property of the noise,
+not the configuration: measured, halfRelief / nodeSize is flat across depth but
+runs 1.83 at persistence 0.4, 3.15 at 0.5, 7.74 at 0.6 and 21.2 at 0.7 in units
+of HeightScale/S0, and an analytic worst case covering all of them is about 4x
+the truth -- tight enough to refuse worlds that are fine, SampleScene among
+them. So LodSelector.OnChunkReady warns once against terrain that exists,
+naming the measured relief, the allowance and the levers. LodBoundaryTests now
+pads its simulated selection by exactly MaxHalfRelief, so an inversion wrong in
+the unsafe direction opens boundaries at precisely the relief it permits.
+
+SplitFactor moves to 4, which is what lets SampleScene carry a 50 m HeightScale
+on a 300 m sphere: it raises the MorphStartFraction ceiling and MaxHalfRelief
+together, taking the allowance from 0.115 to 0.415 of node size against a
+measured 0.30. At 3, six of the nine depths overran by up to 2.8x. Cost scales
+with the square -- the working set goes 1878 to 2970 -- so MaxResidentChunks
+goes to 3200, about 310 MB of vertex data at resolution 33.
+
+LodSelectorTests drops to MorphStartFraction 0.12. At SplitFactor 2 and
+hysteresis 1.2 on a plane the allowance is (0.3 - 2*frac) of node size, so 0.14
+left 0.0200 against a measured worst half-relief of 0.0224 and the fixture
+printed the roughness warning on every run. Safe to change alone:
+MorphStartFraction feeds only MorphRange and MaxHalfRelief, never selection, so
+the preload test's measured geometry is untouched.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+```
+Fix five defects from review: queue priority, budget warning, shadow …
+…
+3e9bd21
+```
+…morph
+
+Queue priority went stale the moment it was set. GenerationScheduler.Enqueue
+returned early for a node already queued, so a chunk kept the priority it was
+first sighted with. Priority is distance / NominalSize and the camera moves, so
+that number is wrong by the next frame: the preload margin enters a node at
+PreloadFactor * SplitFactor node sizes, and by the time the camera arrived and
+the tree was waiting on that node to split, it generated after every entry
+whose own stale priority happened to be smaller -- including nodes the camera
+had since flown away from. That is the four-chunks-of-latency-per-subdivision
+symptom preload exists to remove, and it hid exactly the way the M3a preload
+defect did: the tree still converges, the swap stays atomic, coverage stays
+complete, and nothing was asserting on ordering. Enqueue now re-prices in
+place, which needs the heap indexed by node, so _queued is gone and _heapAt
+carries membership as well as the slot. LodSelector.Want calls Enqueue every
+frame while a node's Chunk is null and stops once it is resident, which is also
+what keeps the steady-state frame free of heap traffic and
+SelectorDoesNotAllocatePerFrame passing.
+
+The budget warning could not fire in the case it was written for. b5d9189
+moved it to "over budget AND nothing at all was collapsible", reasoning that a
+pass which did evict something may still be over budget and yet be making
+progress. That is true, but a tree deep enough to overrun its budget always has
+a collapsible sibling group somewhere: the collapse succeeds, the count comes
+back under budget, and both halves of the condition go false while the
+build/evict/rebuild churn runs on in silence at a full Burst job and mesh
+upload per chunk per frame. Only a budget below the six root quads ever reached
+it. The honest question is whether the wanted set fits, not what eviction
+managed to do about it, so the test is now _nodes.Count against the budget --
+after ReleaseUnwanted that is exactly the set this frame wants resident, and it
+strictly subsumes the old condition. EvictionTakesCompleteSiblingGroups drives
+600 frames of precisely that churn, which is how the gap survived.
+
+The shadow pass morphed against the wrong camera. SonomaMorphFactor measured
+distance from _WorldSpaceCameraPos. URP restores that for the main-light shadow
+pass explicitly -- MainLightShadowCasterPass calls ShadowUtils.SetCameraPosition,
+commented "not set for passes executed before normal rendering" -- and
+AdditionalLightsShadowCasterPass does not. So with a shadow-casting point or
+spot light and no shadowed directional light, the ShadowCaster pass read
+whatever was last bound, morphed by a different k than ForwardLit and DepthOnly
+used, and cast shadows from geometry that was never drawn: the same shadow acne
+along LOD boundaries that the morph-in-every-pass rule exists to prevent,
+reached from the other side. TerrainRoot.PushShaderGlobals now pushes
+_SonomaViewPosition once a frame, and Update reads the camera once and hands the
+same Vector3 to LodSelector.Run with the origin added back -- so selection and
+the morph cannot drift apart within a frame either. ShaderMorphsInEveryPass
+asserts it on SonomaMorphFactor's body rather than the file, because the comment
+above the function names the builtin it is avoiding.
+
+MaxDepth had no upper bound. LodMath.Create guarded maxDepth < 0 and nothing
+else, and neither failure past the top is loud. Past
+NodeId.MaxAddressableDepth (30), Span evaluates 1 << 31 == int.MinValue and the
+UV accessors return small negative numbers, so a node lands somewhere plausible
+but wrong -- the trap NodeId.Parent already guards at the other end. Past 31 the
+shader's 32-entry _SonomaMorphRanges runs out; its clamp bounds the read but
+does not degrade gracefully, because slot 31's range is centimetres wide, so the
+chunk is pinned at k = 1 and drawn permanently morphed onto its parent rather
+than unmorphed as TerrainRoot's comment claimed. The constant lives on NodeId
+because that is what sets it, and is enforced in LodMath.Create because that is
+where configuration is validated -- not in the NodeId constructor, which runs
+inside Burst jobs and on every Child() call.
+
+CLAUDE.md still said the default SplitFactor is 3. b5d9189 moved it to 4 and
+updated two other passages in the same file but not that one.
+
+Verified: 53 UnityEngine-free EditMode tests pass out of Editor, including the
+new MaxAddressableDepthIsTheLastDepthWhoseSpanIsPositive and both halves of the
+depth bound in MorphStartFractionAboveTheCeilingIsRejected. The indexed heap was
+fuzzed over 3000 randomised trials against a reference model -- heap property,
+index map consistency, pop-returns-the-true-minimum, drain ordering -- and
+mutation-tested to confirm the harness bites: deleting any one of the four
+_heapAt assignments or either direction of the re-price sift fails it.
+RequeueingAQueuedNodeRepricesIt, ShaderMorphsInEveryPass and play mode are
+Editor-only and still want a Test Runner pass; the shader changed, so the
+point/spot-light shadow case is worth looking at by eye.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+```
+metalogi
+merged commit 741bd83
+into
+main
+Sep 8, 2026
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

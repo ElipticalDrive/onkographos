@@ -1,0 +1,214 @@
+Deep learning training framework for image super resolution and restoration. - Faster GAN steps: DySample Triton kernel, compiled losses by the-database · Pull Request #338 · the-database/traiNNer-redux
+
+Faster GAN steps: DySample Triton kernel, compiled losses by the-database · Pull Request #338 · the-database/traiNNer-redux · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+the-database
+commented
+Nov 22, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Owner
+Speedups for GAN training, on an RTX 5090 (fp16 AMP, batch 16, 256px HR):
+Template
+Before
+After
+Change
+SPAN GAN
+175.5 ms
+114.4 ms
+−35%
+SPAN GAN, use_cuda_graph
+161.9 ms
+104.7 ms
+−35%
+SPAN OTF GAN
+178.3 ms
+117.7 ms
+−34%
+DAT_2 OTF GAN, use_cuda_graph
+309 ms
+281 ms
+−9%
+Eager DAT_2 OTF GAN is CPU-bound and unchanged: master 506 ms, this branch 502 ms (mean of 3 alternating runs each). Reserved VRAM on SPAN GAN drops from 7.04 to 5.67 GB.
+Where the time went
+Part of the step
+ms
+Share
+DUnet discriminator step (real and fake, forward and backward)
+70
+40%
+Perceptual loss (VGG19, fp32)
+48
+27%
+GAN loss for the generator (DUnet forward and backward)
+36
+20%
+SPAN generator
+18
+10%
+HSLuv and MS-SSIM losses
+15
+9%
+Changes
+DySample hands the next convolution input that's already in the right dtype and layout (175 → 169 ms).
+Under AMP, grid_sample runs in float32 and returns a contiguous tensor, while the models are channels_last. The convolution after it copied the output to channels_last, autocast cast it back to fp16, and backward copied the gradient back twice.
+DySample now converts the output in one copy when a convolution follows: its own end_conv, or the convolution after it in DUnet's Up blocks.
+Autocast would make the same cast, so outputs are unchanged, and fp16 gradients are bit-identical. bf16 and fp32 gradients differ only by grid_sample's usual atomic-add noise.
+DUnet is the discriminator in 196 of the 199 GAN templates.
+DySample samples with a Triton kernel on CUDA (149 → 114 ms).
+The kernel reads the input in its own dtype and layout, computes in float32 with grid_sample's exact rules, and writes the output in the dtype and layout the next layer wants. That removes the copies around grid_sample, and grid_sample's own slow backward.
+The forward accumulates in grid_sample's order and is bit-identical to it; the existing test against Spandrel's DySample still passes at zero tolerance on CUDA.
+The backward adds input gradients with float32 atomics over contiguous channels, as grid_sample's backward does.
+CPU tensors, torch.compile, TorchScript and ONNX export keep grid_sample.
+DUnet DySample layer (fp16, forward+backward)
+grid_sample path
+Kernel
+512 ch, 32×32
+1.85 ms
+0.31 ms
+256 ch, 64×64
+4.20 ms
+0.66 ms
+128 ch, 128×128
+9.95 ms
+1.54 ms
+New compile_losses option, on by default (169 → 149 ms).
+It compiles the perceptual and HSLuv losses even when use_compile is off. That fuses their elementwise work without making their gradients less accurate.
+Loss
+Eager
+Compiled
+Gradient error
+Perceptual (fp32 storage, TF32 convs)
+48.1 ms
+35.0 ms
+vs strict fp32: 3.30% → 3.29%
+HSLuv
+11.1 ms
+2.4 ms
+vs float64 on real images: 2.31e-3 → 2.24e-3
+For comparison, perceptualfp16loss takes 28.8 ms with a 4.60% gradient error against strict fp32. Most of the default's gap to strict fp32 comes from its TF32 convolutions.
+The first run compiles for about 40 s and adds about 65 MB to the compile cache. These losses never change, so later runs with the same batch and patch size reuse it, even after changing the generator arch.
+It's skipped on the CPU and without triton.
+Testing
+30-step SPAN GAN loss curves stay within eager's own run-to-run noise: worst relative difference 1.8e-3 with both losses compiled, against 1.6e-3 between two eager runs. That holds with and without use_cuda_graph, and the graph still records with the compiled loss.
+DUnet with and without the DySample changes: forward outputs are bit-identical under fp16, bf16 and fp32.
+tests/test_utils/test_dysample_kernel.py compares the kernel with F.grid_sample (output, input gradient and grid gradient) across dtypes, layouts and odd sizes, with grid points past the border.
+With the kernel, 30-step SPAN GAN and SPAN OTF GAN loss curves stay within eager's run-to-run noise, with and without use_cuda_graph.
+Model, loss and DySample/DUnet arch tests pass.
+the-database
+added 4 commits
+November 22, 2026 03:51
+DySample: hand the next convolution conv-ready input
+…
+391a48c
+```
+Under AMP, grid_sample runs in float32 and returns a contiguous tensor,
+while the models are channels_last. The convolution after it then copied
+the output to channels_last, autocast cast it back to fp16, and backward
+copied the gradient back twice. DySample now converts its output to the
+input's dtype and layout in one copy when a convolution follows: its own
+end_conv, or the convolution after it in DUnet's Up blocks. Autocast would
+make the same cast, so outputs are unchanged and fp16 gradients are
+bit-identical. The grouped input is also converted in one copy instead of
+two.
+
+SPAN GAN template step (DUnet discriminator, fp16, batch 16, RTX 5090):
+175 -> 169 ms.
+```
+Compile the perceptual loss by default
+…
+e24ca0c
+```
+The perceptual loss runs VGG19 in fp32, and much of its time went to the
+elementwise work between the convolutions (normalization, ReLUs, the
+per-layer criterion). torch.compile fuses it at the same precision: the
+loss goes from 48 to 35 ms on the SPAN GAN template (batch 16, 256px,
+RTX 5090), and its gradient error against strict fp32 is unchanged
+(3.29% vs 3.30%; the gap to strict fp32 comes from TF32 convolutions).
+
+New option compile_perceptual_loss, on by default and independent of
+use_compile. It compiles in about 20-30 s on the first iteration, and
+since VGG19 never changes, later runs with the same batch and patch size
+reuse the cache (18 MB). It's skipped on the CPU and without triton.
+
+SPAN GAN template step: 169 -> 154 ms.
+```
+Compile the HSLuv loss by default too, as compile_losses
+…
+9b0b607
+```
+compile_perceptual_loss becomes compile_losses and also covers HSLuvLoss.
+HSLuv is pure elementwise color math, and compiling it takes it from 11
+to 2.4 ms on the SPAN GAN template. On real images its gradients are as
+close to float64 as eager's (2.24e-3 vs 2.31e-3).
+
+SPAN GAN template step: 154 -> 149 ms. With both losses compiled, the
+first run compiles for about 40 s and the cache is about 65 MB; later
+runs reuse it.
+```
+DySample: sample with a Triton kernel on CUDA
+…
+74055af
+```
+Under AMP, grid_sample runs in float32 on a contiguous tensor. DySample
+had to copy its channels_last input to split the channel groups, cast it
+to float32, and convert the output back for the next convolution, then do
+the same in backward, and grid_sample's own backward was slow at these
+sizes.
+
+The kernel reads the input in its own dtype and layout, computes in
+float32 with grid_sample's exact rules (bilinear, border padding,
+align_corners=False), and writes the output in the dtype and layout the
+next layer wants. Its forward accumulates in grid_sample's order and is
+bit-identical to it; the backward adds input gradients with float32
+atomics over contiguous channels and sums the grid gradient in-program.
+CPU tensors, torch.compile, TorchScript and ONNX export keep grid_sample.
+
+DUnet's DySample layers, fp16, batch 16: 1.85 / 4.20 / 9.95 ms ->
+0.31 / 0.66 / 1.54 ms forward+backward. SPAN GAN template step: 149 ->
+114 ms, and 7.0 -> 5.7 GB reserved VRAM.
+```
+the-database
+changed the title
+Faster GAN steps: leaner DySample, compiled perceptual loss
+Faster GAN steps: DySample Triton kernel, compiled losses
+Nov 22, 2026
+the-database
+mentioned this pull request
+Nov 22, 2026
+Fix training resume and accelerate HAT, DAT, Compact, and SPAN
+#339
+Merged
+Merge master into gan-step-speed
+c4bf86c
+Hide details
+View details
+the-database
+merged commit bed8b90
+into
+master
+Nov 22, 2026
+5 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

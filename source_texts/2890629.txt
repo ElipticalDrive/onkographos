@@ -1,0 +1,104 @@
+As posted here: https://discourse.julialang.org/t/understanding-random-serialization-when-using-spawn-in-a-parallel-region/133824?u=mmesiti, it has become clear that the way that the loop in getXBubble! is parallelized among threads migh...
+
+Load balancing: new understanding. Also affects MPI. · Issue #38 · NilsNiggemann/PMFRG.jl · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Load balancing: new understanding. Also affects MPI. #38
+New issue
+Copy link
+New issue
+Copy link
+Open
+Open
+Load balancing: new understanding. Also affects MPI.#38
+Copy link
+Description
+mmesiti
+opened on Nov 12, 2025
+Issue body actions
+As posted here: https://discourse.julialang.org/t/understanding-random-serialization-when-using-spawn-in-a-parallel-region/133824?u=mmesiti, it has become clear that the way that the loop in getXBubble! is parallelized among threads might lead to pretty extreme random variations in run time.
+Some ways to address the problem have been suggested in that thread on the Discourse, but there is a better way: since the workload for each iteration of the loop in i_t follows the formula $L(i_t) = K + M i_t$, we can pair iterations on $i_t$ obtaining "equally heavy" chunks of work, since
+$L(n+1) + L(N-n) = 2K+MN \forall 0 \leq n \leq N-1$, and are able to schedule everything in a much simpler way, even statically, which is necessary to get reproducible results for benchmarking.
+This has already been implemented in https://github.com/mmesiti/PMFRG.jl/blob/master/src/Flowequations_Dense.jl#L147-L196, and it has eliminated the problems with thread starvation seen on the master branch.
+Once the time measurements have become less random, it has become clear that in the MPI version of the code there is a load balancing issue. The approach followed so far there was to divide the triangle described by $1 \leq i_t \leq N$, $1\leq i_u \leq N$, $i_u \leq i_t$ in trapezoids having similar area. This would give an "optimal" load balancing only in the case where all the load came from addX!, whose computation can exploit the $t \leftrightarrow u$ symmetry. addXTilde! and getKataninProp!, though, do not follow this. And indeed, now that the fluctuations of the run times have been vastly reduced, it turns out that this load balancing scheme is substantially wrong, and moreover, it looks like the observation $L(n+1) + L(N-n) = 2K+MN \forall 0 \leq n \leq N-1$ would lead to a much simpler load balancing scheme.
+Activity
+NilsNiggemann commented on Nov 18, 2025
+NilsNiggemann
+on Nov 18, 2025
+Owner
+More actions
+I did not know that taking and putting buffers can sometimes cause performance issues.
+Looking at the thread it seems like I am not the only one though.
+I agree that solving this issue might be very nice! I also wonder, does this new version also do a better job at keeping the threads busy around 100%? I remember that this was generally not quite the case in the past.
+I think the assumption that most of the load comes from addX! should be well-justified for all performance intensive simulations.
+The change you propose looks simple enough, although I am not a fan of allocating a big array with loop indices:
+´collect(
+(is, it) for is in isrange, it = 1:div(length(itrange), 2, RoundUp)´
+But probably this also has negligible GC overhead, it should be fixable but maybe not worth the effort/complexity.
+I suppose before we merge this, it might also be interesting to check out alternatives.
+One possibly simpler alternative might be ChunkSplitters.jl (https://github.com/JuliaFolds2/ChunkSplitters.jl).
+This is a pretty light-weight package that we could use to divide the range (ns,nt) into nThreads equally-sized chunks.
+This package allows a "round-robin" splitting which scatters consecutive iterations across different work-chunks (i.e. such that a pair (ns,nt), (ns,nt+1) are not in the same work chunk. I think this should also do the trick right?
+That way we also get rid of putting and taking buffers which might cause thread locking. The workflow should be something like
+```
+work_chunks =  collect(ChunkSplitters.chunks(Iterators.product(isrange, it in itrange),size=Threads.nthreads()),split=ChunkSplitters.RoundRobin())
+Thread.@threads for i in eachindex(work_chunks)
+  Buffer = Buffers[i]
+  for (is,it) in work_chunks[i]
+    [...]
+```
+Did you try something like this already?
+mmesiti commented on Nov 18, 2025
+mmesiti
+on Nov 18, 2025
+CollaboratorAuthor
+More actions
+I did not know that taking and putting buffers can sometimes cause performance issues.
+This is also puzzling honestly. To me it looks like there's a bug in the scheduler. With other versions of Julia this was not happening, or at least it was not so catastrophic, AFAICT. I would love to be proven wrong. Anyway, the empirical evidence keeps suggesting that fixing the non-determinism has also a good effect on performance. I'll try to stay away from dynamic scheduling whenever possible.
+Once the time measurements have become less random, it has become clear that in the MPI version of the code there is a load balancing issue.
+I need to update on this: This is actually not true. The load balancing was not bad, and actually, I remember seeing in the past that there were no particular problems with it. It turned out that for some reasons the first node of the slurm allocation was running at 2.56GHz on average, while all the other nodes where struggling to reach 1GHz. A distributed dynamic load balancing scheme would have solved the problem too, but actually setting --cpu-freq=3000000-3000000 as a slurm option was a much simpler fix. Still, why some nodes decide to go semi-idle when there's so much to do is beyond my comprehension.
+The change you propose looks simple enough, although I am not a fan of allocating a big array with loop indices:
+´collect(
+(is, it) for is in isrange, it = 1:div(length(itrange), 2, RoundUp)´
+But probably this also has negligible GC overhead, it should be fixable but maybe not worth the effort/complexity.
+I did not bother coming up with something better because I had worse problems, but I do agree that there must be a better solution. I've read already of ChunkSplitters, but (I just checked) it does not support chunking of product iterators. Notice that itrange might actually be a vector now.
+So maybe instead of
+```
+    Threads.@threads :static for (is, it_iteration) in collect(
+        (is, it) for is in isrange, it = 1:div(length(itrange), 2, RoundUp)
+    )
+```
+we could go for something as simple as
+```
+    Threads.@threads :static for _i in 1:length(isrange)*length(itrange)
+      it_iteration = _i % length(itrange) + 1
+      is = div(_i,length(itrange)) + 1
+      ...
+```
+Which assigns to each thread consecutive chunks of indices.
+I also wonder, does this new version also do a better job at keeping the threads busy around 100%? I remember that this was generally not quite the case in the past.
+The past has been very long. If you refer to my experiments, where I saw a lot of idling in the pprof flamegraphs. Someone this year pointed out to me that it was mostly garbage collector threads idling (there's many of them). Had you had a look at this on your own?
+Sign up for free to join this conversation on GitHub. Already have an account? Sign in to comment
+Metadata
+Metadata
+Assignees
+No one assigned
+Labels
+No labels
+No labels
+Type
+No type
+Projects
+No projects
+Milestone
+No milestone
+Relationships
+None yet
+Development
+No branches or pull requests
+Issue actions
+Open in GitHub Copilot app
+You can’t perform that action at this time.

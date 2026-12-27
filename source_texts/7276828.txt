@@ -1,0 +1,1852 @@
+Graft: Scaling Gaussian Splatting Training through Gradient Factorization
+Sungju Kim1 , Seongtae Bang2 , Minho Kim2 , Jeasuk Woo1 , Daehoon Kim1
+arXiv:2612.28181v1 [cs.LG] 17 Dec 2026
+1 Yonsei University
+Abstract
+termediates, placing substantial pressure on GPU memory
+capacity.
+Most of this memory footprint comes from appearance parameters. In 3DGS, these parameters are spherical harmonic
+(SH) coefficients that describe how a Gaussian’s color varies
+with viewing direction. They account for approximately 81%
+of all Gaussian parameters. Recent systems relieve this GPU
+memory pressure by offloading these coefficients and their
+optimizer states to host memory. This saves GPU memory
+but introduces CPU updates and host–GPU transfers into
+the training pipeline: the GPU sends SH gradients to the
+CPU, which must update the coefficients and return them for
+subsequent GPU use. To reduce these overheads, CLM [30]
+exploits parameter reuse across views within a batch to reduce
+redundant transfers and overlaps host updates with GPU computation, thereby reducing GPU stalls caused by offloading.
+GS-Scale [10] exploits visibility sparsity to reduce immediate
+CPU work by deferring updates for Gaussians invisible in the
+current view. These techniques reduce offloading overhead,
+but substantial GPU compute-idle time remains. On a scene
+with 28.2 million Gaussians, the GPU executes no compute
+kernel for 48.8% of each training step with CLM at batch size
+8 and 79.8% with GS-Scale at batch size 1.
+Two main factors contribute to these GPU stalls. First,
+systems such as CLM and GS-Scale reduce redundant transfers or defer updates, but still communicate full SH gradients.
+Transferring these gradients consumes host–GPU bandwidth,
+while reading them alongside parameters and optimizer states
+adds to the host-memory bandwidth demand and prolongs
+bandwidth-limited Adam updates. Second, although these
+systems overlap host updates with GPU computation, synchronization remains coarse-grained. For example, gradient
+transfers begin only after a view’s SH gradients have been
+generated, even when some Gaussians’ reconstruction inputs
+are ready earlier. This delays host processing and can lead to
+GPU stalls. During forward, coarse-grained synchronization
+can delay SH-independent GPU operations or make an earlier view wait for parameter preparation needed only by later
+views.
+Host offloading enables 3D Gaussian Splatting (3DGS) training beyond GPU memory capacity by storing appearance parameters (81% of all Gaussian parameters) and their optimizer
+states in host memory. However, full-gradient transfers and
+coarse-grained synchronization leave the GPU compute-idle
+for 79.8% and 48.8% of a training step in GS-Scale (batch size
+1) and CLM (batch size 8), respectively, on a 28.2M-Gaussian
+scene. We present Graft, a host-offloading system that aligns
+gradient representation and scheduling with the per-primitive
+dependencies of sparse 3DGS training. Graft reduces each
+per-view appearance gradient from 48 to 6 FP32 values and
+fuses gradient reconstruction with host optimizer updates to
+reduce host memory traffic. It further overlaps host updates
+with backward computation and first-use appearance restoration with the subsequent forward pass. Across six scenes
+with up to 39.4M Gaussians, Graft achieves geometric-mean
+throughput speedups of 3.27× over GS-Scale and 1.87× over
+CLM at matched batch sizes, without stale updates or changes
+to optimizer semantics, while maintaining comparable GPU
+memory usage and rendering quality.
+1
+2 DGIST
+Introduction
+3D Gaussian Splatting (3DGS) [5] has emerged as a leading
+representation for high-quality, real-time novel view synthesis
+in applications such as virtual reality and digital twins. Rather
+than encoding a scene in compact neural weights [18, 20],
+3DGS models it as a large collection of explicit Gaussian
+primitives rendered via differentiable rasterization. Training
+adjusts each Gaussian’s geometry and view-dependent appearance to reproduce images captured from different viewpoints.
+Scaling this explicit representation to large scenes can require
+tens of millions of Gaussians [6,13–15], each carrying its own
+parameters, gradients, and optimizer states. For example, with
+FP32 Adam [7], these states occupy 944 bytes per Gaussian.
+A scene with 40 million Gaussians therefore requires 37.8 GB
+for training state alone, before accounting for rendering in1
+These limitations motivate us to revisit what host updates
+require and when their results are needed. Our key observation is that each Gaussian’s SH gradient admits a compact
+factorized representation, whose inputs can become ready
+before a view’s backward pass finishes, while its updated
+SH parameters are needed only at their first use in the next
+batch. Specifically, instead of computing and transferring a
+full per-view SH gradient vector for each Gaussian on the
+GPU, we can transfer its much smaller color gradient and
+viewing direction, from which the host can reconstruct the
+SH gradient. Reconstructing gradients directly within host
+Adam also eliminates writing them to an intermediate hostmemory buffer and reading them back for the update. This
+trades additional host computation for reduced transfer and
+memory traffic, which can shorten offloaded work when host
+updates are memory-bandwidth-bound.
+Beyond reducing data movement, we can further overlap
+host work with GPU computation by exploiting when gradient
+reconstruction inputs become available and when updated SH
+coefficients are needed. During backward, the inputs required
+to reconstruct each Gaussian’s SH gradient can become ready
+before the backward pass of the entire view completes. Transferring these inputs as they become ready allows host processing to overlap with the remaining backward computation
+within the same view. During the next forward pass, updated
+SH coefficients are not required until SH evaluation. Thus,
+once the GPU has updated its resident non-SH parameters,
+it can begin SH-independent operations while host updates
+continue. Moreover, since each view requires only the SH
+coefficients it uses, preparing these coefficients in order of
+first use allows earlier views to render while the host prepares
+coefficients needed only by later views. Together, these opportunities extend CPU–GPU overlap into both the current
+backward pass and the next forward pass, reducing GPU stalls
+caused by host work.
+Building on these observations, we propose Graft, a hostoffloading system for large-scale 3DGS training. First, Graft
+uses factorized gradients to reduce both host–GPU communication and host-memory traffic by avoiding full SH gradients
+as an intermediate representation. For each Gaussian and view,
+the SH gradient is an outer product of the SH basis values and
+the RGB color gradient. Because the viewing direction determines the basis values, Graft represents the gradient using
+just six FP32 values: a three-dimensional viewing direction
+and a three-component color gradient. We call this compact
+representation a factorized gradient. In the 3DGS configuration we target, these six values determine all 48 SH-gradient
+components, reducing the gradient payload from 192 B to
+24 B per Gaussian per view, excluding indexing metadata.
+The host reconstructs and sums the batch’s contributions directly within Adam, using the resulting gradients without
+writing and rereading a full-gradient buffer. Together, these
+changes shorten transfers and bandwidth-limited host updates,
+reducing the work that can stall the GPU. This benefit is not
+limited to host offloading: reconstructing gradients directly
+within a GPU optimizer also avoids writing and rereading full
+SH gradients in GPU memory. Thus, the same representation
+can reduce memory traffic and intermediate storage even in
+GPU-only training.
+Second, Graft reduces GPU stalls by scheduling GPU-tohost gradient transfers according to each Gaussian’s readiness and host-to-GPU parameter preparation according to its
+first use. During backward, it tracks completion of the tiles
+contributing to each Gaussian and transfers ready factorized
+gradients while the GPU continues processing the view. It
+prioritizes inputs from each Gaussian’s last contributing view,
+enabling host Adam updates as soon as all of that Gaussian’s
+batch contributions have arrived. During the next forward
+pass, the GPU begins SH-independent operations after updating its non-SH parameters, while host updates continue. After
+completing the previous batch’s updates, the host restores and
+transfers SH coefficients in the order Gaussians are first used
+in the next batch. Each view can begin SH evaluation once
+its required coefficients arrive, overlapping its rendering with
+host preparation of coefficients needed only by later views.
+We implement Graft on top of the CLM runtime and gsplat.
+Across six large-scale scenes containing up to 39.4 million
+Gaussians, Graft achieves geometric-mean end-to-end training throughput speedups of 3.27× over GS-Scale at batch size
+1 and 1.87× over CLM at matched batch sizes, while maintaining comparable GPU memory usage and rendering quality.
+We also evaluate factorized gradients with fused reconstruction in GPU-only training. Across the evaluated 3DGS, 2DGS,
+and 4DGS configurations, this combination improves throughput by 8.0–24.1% over the corresponding deferred-update
+or SelectiveAdam baseline and reduces peak allocated GPU
+memory by 1.6–5.3 GB.
+2
+2.1
+Background
+3D Gaussian Splatting Training
+3DGS [5] represents a 3D scene as a collection of explicit
+Gaussian primitives that can be rendered from different camera viewpoints. During training, the parameters of these Gaussians are optimized to minimize the difference between rendered and ground-truth images through differentiable rasterization. Figure 1 illustrates the overall training process of
+3DGS.
+Gaussian Representation. Each Gaussian stores two groups
+of parameters ( 1 ): non-SH parameters that describe its geometry and opacity, and SH coefficients that describe its viewdependent color. The non-SH parameters consist of 11 scalar
+values for position, scale, rotation, and opacity. The SH coefficients consist of 48 scalar values (16 per RGB channel for SH
+up to degree 3). With FP32 Adam [7], storing each scalar parameter together with its gradient and two optimizer moments
+2
+⑧ Periodic
+(
+Densification
+Value (Symbol)
+3D Mean ( µ )
+3D Covariance ( Σ )
+Opacity ( o )
+SH Coefficient ( SH )
+Portion
+5.08%
+11.86%
+1.69%
+81.36%
+Depth
+②
+Culling
+① Parameters
+Input
+Position
+Shape
+Opacity
+Color
+)
+④
+Sorting
+③
+Projection
+⑥ Loss
+Computation
+Loss(
+Initialized
+Gaussians
+⑤ Evaluate Color
+2D
+(Rendering)
+Gaussians
+⑦ Gradient & Parameter Update
+3D
+Gaussians
+)
+Rendered
+Image
+,
+GroundTruth
+Figure 1: Overview of 3DGS training. The forward pass projects Gaussians and composites their view-dependent colors into an image. The
+backward pass propagates the image loss to the Gaussian parameters. Periodic densification adjusts the set of Gaussians throughout training.
+: SH-Dependent
+SH-Independent
+GPU
+PCIe
+CPU
+last BWD of batch T
+GPU
+PCIe
+CPU
+BWDT
+: Cull/Order (GPU)
+: D2H Grad.
+: H2D
+: Host Update
+cull/order
+GPU Stall
+H2D0
+192 B
+Host Update (T)
+: Restore
+: GPU Stall
+Non-SH0
+SH0
+BWD0
+Non-SH0
+SH0
+BWD0
+(a) CLM
+cull
+GPU Stall
+Dependency-Aware Scheduling (Section 4.3)
+GPU
+PCIe
+CPU
+last BWD of batch T
+24B
+(+ 4B Slot)
+GPU Stall
+H2D0
+Parameter Restore
+192 B
+deferred Adam (T-1)
+cull/order Non-SH0
+H2D0
+Reconstruct Gradient &
+Fused Update (T)
+V0
+SH0
+(b) GS-Scale
+BWD0
+H2D1
+Speedup with Minimized GPU Stall.
+V1
+Factorized Gradient and Fused Host Updates (Section 4.2)
+(c) Graft
+Figure 2: Comparison of host-offloaded 3DGS training pipelines. Each timeline shows the boundary between batches T and T + 1. In (c), Vb
+denotes the Gaussians first accessed by view b of the next batch (§4.3.2).
+2.2
+requires 16 B. Consequently, SH-related tensors account for
+768 B of the 944 B training state per Gaussian (≈81%).
+Host-Offloaded 3DGS Training
+Scaling 3DGS to tens of millions of Gaussians improves rendering quality at the cost of memory. For example, on Rubble,
+increasing the number of Gaussians from 11.2M to 40.4M
+improves PSNR from 26.28 to 27.28 dB [31], but increases
+the memory footprint of Gaussian training states alone from
+10.6 GB to 38.1 GB with FP32 Adam. This makes large-scale
+3DGS training prone to out-of-memory (OOM) failures on
+commodity GPUs. Because SH coefficients and their optimizer states dominate memory usage while each view accesses only a small subset of Gaussians, both CLM [30] and
+GS-Scale [10] offload SH coefficients and their optimizer
+states to host memory. During training, the GPU fetches only
+the SH coefficients required for rendering and transfers their
+gradients back to the host for optimizer updates. The two
+systems exploit different Gaussian access patterns.
+CLM with Intra-Batch Reuse. CLM builds on Grendel’s multiview training [31], processing multiple views sequentially
+as micro-batches before a single optimizer step. To reduce
+redundant parameter transfers, CLM exploits intra-batch SH
+coefficient reuse by ordering views via a traveling salesperson
+problem (TSP) formulation that maximizes visibility overlap
+between consecutive micro-batches. CLM also overlaps host
+optimizer updates with GPU computation by updating Gaussians whose gradient contributions are complete while the
+GPU processes subsequent micro-batches (Figure 2a).
+GS-Scale with Inter-Batch Sparsity. GS-Scale targets single-
+Forward and Backward Passes. Given a camera view, the forward pass first performs frustum culling to discard Gaussians
+outside the camera frustum ( 2 ) and projects the remaining
+Gaussians onto the 2D image plane ( 3 ). The projected Gaussians are assigned to overlapping screen tiles and sorted by
+depth within each tile ( 4 ). All these operations depend only
+on non-SH parameters. The renderer then evaluates the SH
+basis functions at each Gaussian’s viewing direction and computes its view-dependent color from a weighted sum of the
+resulting basis values, using the SH coefficients as weights.
+These colors are composited via alpha blending to produce
+the rendered image ( 5 ). The rendered image is compared
+with the ground-truth image to compute the loss ( 6 ), which
+is then propagated back to the Gaussian parameters ( 7 ). During backward rasterization, each Gaussian’s color gradient
+(dColor), a three-component gradient with respect to its RGB
+color, is computed by accumulating contributions from all
+screen tiles it overlaps. Backpropagation through SH color
+evaluation then computes the SH coefficient gradients (dSH)
+using the color gradient and the corresponding SH basis values. Adam uses the resulting SH and non-SH gradients to
+update the Gaussian parameters. Periodically, 3DGS clones,
+splits, and prunes Gaussians ( 8 ), dynamically changing the
+set of Gaussians and their associated training states.
+3
+GS-Scale
+0
+125.0
+207.4
+200
+CPU tail (D2H)
+Restore
+Other stall
+Host scatter
+25.2
+67.0
+186.6
+619.9
+400
+Latency
+(ns/Gaussian)
+GPU compute
+CPU tail
+600
+21.0
+CLM
+0
+670.6
+400
+1,309.8
+554.1
+800
+1200
+GS-Scale
+CLM
+8
+16
+100
+0
+1
+2
+4
+Number of threads
+Figure 4: Host update latency per Gaussian versus CPU thread count.
+Batch time (ms)
+Figure 3: Batch execution time on Rubble with 28.2M Gaussians.
+GPU stall denotes time during which no compute kernel executes
+on the GPU. The number at the end of each bar gives the total batch
+execution time in milliseconds.
+updates. As described in §2.1, SH gradient computation expands a three-component color gradient (dColor) into 48 SH
+coefficient gradients (dSH) per Gaussian and view. Both CLM
+and GS-Scale perform this expansion on the GPU and transfer SH gradients in their expanded form. While this avoids
+additional host arithmetic, each expanded gradient consists
+of 48 FP32 values, inflating both PCIe traffic and the volume
+of gradient data accessed by the host optimizer.
+However, avoiding host arithmetic at the expense of increased data movement is an unfavorable trade-off. Figure 4
+shows that host optimizer updates exhibit diminishing returns
+as the number of CPU threads increases: doubling the thread
+count from 8 to 16 reduces per-Gaussian update latency by
+only 12.3% in CLM and 9.2% in GS-Scale. This limited
+scaling reflects the memory-bandwidth bottleneck of host optimizer updates [10], indicating that trading additional host
+arithmetic for reduced memory traffic is favorable.
+Factorized Structure of SH Gradients. Examining the inputs
+required for each Gaussian’s optimizer update reveals that
+transferring materialized SH gradients is unnecessary; instead,
+the host can reconstruct them directly. Let µi denote the position of Gaussian i and ov the camera position for view v. The
+normalized viewing direction is di,v = (µi − ov )/∥µi − ov ∥2 .
+For SH up to degree 3, the renderer computes the color of
+channel c as
+(︄
+)︄
+view training (B = 1), exploiting inter-batch visibility sparsity
+by deferring optimizer updates for invisible Gaussians. Because non-zero Adam moments can still modify parameters
+even with zero gradients, GS-Scale tracks deferred batches
+and restores parameters using a lookup table (LUT) when
+Gaussians become visible again. Parameter forwarding then
+makes the restored parameters available to the GPU before
+host optimizer updates complete (Figure 2b).
+3
+200
+Motivation and Opportunities
+Despite exploiting intra-batch parameter reuse and inter-batch
+sparsity, existing host-offloading systems still suffer from substantial GPU stalls. Figure 3 shows the batch execution time
+breakdown on Rubble with 28.2M Gaussians. The GPU remains compute-idle for 79.8% of total batch time in GS-Scale
+(B = 1) and 48.8% in CLM (B = 8). Exposed host optimizer
+execution (CPU tail) accounts for 33.5% and 42.3% of total
+batch time, respectively. Deferral reduces host optimizer work
+but does not remove it, because deferred parameters must still
+be restored before rendering. GS-Scale serializes this restoration with the forward pass, adding another 30.1% of batch
+time to the critical path.
+These observations motivate us to revisit the dataflow underlying host-offloaded 3DGS training. Although existing
+systems exploit primitive-level access patterns, they retain
+two characteristics of layer-centric offloading: transferring
+materialized gradients produced by GPU operators and synchronizing GPU and host execution at coarse operator or
+batch boundaries. This dataflow overlooks the primitive-level
+structure of 3DGS computation, where both the information
+required for optimizer updates and the associated producer–
+consumer dependencies are defined on a per-Gaussian basis.
+We examine how these properties expose opportunities to
+reduce unnecessary data movement (§3.1) and avoid unnecessary serialization (§3.2).
+15
+Ci,v,c = max
+∑ Yk (di,v )Si,k,c + 0.5, 0 ,
+(1)
+k=0
+where Yk denotes the k-th SH basis function and Si,k,c denotes
+the corresponding SH coefficient.
+Let gi,v,c = ∂Lv /∂Ci,v,c denote the color gradient obtained
+from backward rasterization, where Lv is the loss of view
+v, and let Mi,v,c denote the binary clamping mask from the
+forward pass. With the clamp-adjusted color gradient g̃i,v,c =
+Mi,v,c gi,v,c , the chain rule gives the gradient of each SH coefficient as
+∂Lv
+= Yk (di,v )g̃i,v,c .
+(2)
+∂Si,k,c
+Equation 2 expresses the per-view SH gradient as an outer
+product of the 16 SH basis values and the three-component
+clamp-adjusted color gradient. Because all basis values are
+fully determined by the three-component viewing direction,
+the 48 SH gradients can be represented by just six FP32
+values, which we call a factorized gradient:
+3.1 Trading Host Computation for Reduced
+Gradient Traffic
+Existing systems use materialized SH gradients as the interface between GPU backward computation and host optimizer
+Fi,v = (di,v , g̃i,v ).
+4
+(3)
+Table 1: Per-view gradient timeline on Rubble with 28.2M Gaussians,
+measured in milliseconds from the start of backward rasterization.
+The first four columns after the system name report when the indicated fraction of color gradients is final. GS-Scale uses B = 1. CLM
+uses B = 8, with times averaged over the eight views in a batch.
+Color gradients finalized
+System
+25%
+50%
+75%
+100%
+6.4
+8.3
+11.0
+14.4
+17.6
+23.2
+24.2
+32.7
+GS-Scale
+CLM
+60
+SH-indep. GPU work
+43.3
+40
+20
+0
+4.9
+5.9 11.4 8.0
+B=4
+7.6%
+B = 8 B = 16
+13.5% 70.0%
+(a) Overlap before the first SH access.
+D2H
+start
+58.7
+44.3
+273.4
+51.0
+First view
+64.3
+Batch size
+% of batch
+CPU tail
+SH grad.
+generation
+of screen tiles and camera views, its actual data dependencies
+need not align with these boundaries.
+Backward Pass. Existing systems wait for SH gradient generation to complete before offloading gradients. As shown
+in §3.1, however, the information required to reconstruct a
+Gaussian’s SH gradient is already available once its color
+gradient becomes final. Within a view, the color gradient of
+Gaussian i is final as soon as all screen tiles overlapping that
+Gaussian have accumulated their contributions, independent
+of the remaining backward computation.
+Table 1 quantifies the gap between per-Gaussian gradient
+readiness and actual gradient offloading on Rubble. In GSScale, half of the color gradients are final by 11.0 ms and all
+by 24.2 ms. Yet SH gradient generation completes at 58.7 ms,
+and D2H transfer does not begin until 273.4 ms because batch
+T waits for the overlapped host optimizer update of batch
+T − 1 to finish. CLM exhibits a similar gap: half of the color
+gradients are final by 14.4 ms and all by 32.7 ms, whereas SH
+gradients complete at 44.3 ms and D2H starts at 51.0 ms.
+These measurements show that existing systems delay gradient offloading well past the point when per-Gaussian gradients become final. Rather than waiting for the entire backward pass to finish, factorized gradients can be transferred
+progressively as individual Gaussians complete their tile accumulations, overlapping gradient transfers and host updates
+with ongoing backward rasterization.
+Forward Pass. A similar mismatch exists between the synchronization boundaries of host-side operations and the actual
+consumption of updated parameters in the forward pass. CLM
+waits for the host optimizer to finish before starting the next
+batch, while GS-Scale serializes parameter restoration with
+subsequent rendering. However, the forward pass does not
+require all updated parameters at its start.
+As described in §2.1, frustum culling, projection, tile assignment, and depth sorting do not depend on SH coefficients
+(Figure 1, 2 – 4 ). Once the required non-SH parameters are
+available, these operations can proceed concurrently with
+host-side SH parameter updates and restoration. On Rubble,
+this SH-independent GPU work can hide 13.5% of CLM’s
+CPU tail at B = 8 and 70.0% at B = 16, assuming full overlap
+(Figure 5a).
+Even when forward execution reaches SH-dependent operations, not all SH coefficients are needed at once. Within a
+multi-view batch, views are rendered sequentially, and each
+view accesses only the SH coefficients of its visible Gaussians.
+On Rubble at B = 8, the first view accesses only 16.9% of
+the Gaussians visible across the batch (Figure 5b), while the
+remaining 83.1% are first accessed in later views.
+These observations show that the deadline for preparing
+each Gaussian’s SH coefficients is determined by its first use
+rather than a coarse batch-wide barrier. Respecting these perGaussian dependencies allows SH parameter preparation to
+overlap with both SH-independent operations and the rendering of earlier views
+Later views
+1
+32.8%
+4
+16.9%
+8
+12.4%
+16
+10.3%
+32
+7.6%
+64
+0%
+50%
+100%
+100%
+Batch-visible share
+(b) First SH access by view.
+Figure 5: SH dependencies in the next batch on Rubble. (a) CLM’s
+exposed host optimizer time (CPU tail) and the next batch’s SHindependent GPU work, both as shares of batch time. Percentages
+below the batch sizes give the fraction of the CPU tail that this GPU
+work could hide. (b) Gaussians visible in each batch, grouped by
+whether the first view or a later view first reads their SH coefficients.
+This representation shrinks each per-view gradient from 48 to
+six values (8× smaller) with no mathematical approximation.
+Opportunity for Fused Host Updates. While transferring factorized gradients reduces PCIe traffic, materializing expanded
+SH gradients in host memory before Adam would still incur
+the DRAM read and write traffic of a full gradient tensor.
+Because Adam updates are independent across Gaussians,
+however, the host can reconstruct and accumulate each Gaussian’s gradient contributions directly inside its Adam update,
+avoiding an intermediate full-gradient buffer in DRAM.
+Beyond reducing PCIe and host DRAM traffic, factorized
+gradients also change when gradients can be offloaded. Because a Gaussian’s factorized gradient can be formed as soon
+as its color gradient becomes final, offloading no longer needs
+to wait for full SH gradient generation on the GPU—an opportunity we examine next alongside forward-pass dependencies
+(§3.2).
+3.2 Expanding the Overlap Window via PerPrimitive Dependencies
+Reducing offloading cost alone is insufficient if offloading
+operations remain serialized with GPU computation. The
+available overlap window is governed by when gradient information becomes ready for offloading and when updated
+parameters are required by the GPU. Existing systems enforce
+these dependencies at coarse operator or batch boundaries.
+However, because each Gaussian participates in only a subset
+5
+: PCIe transfer
+: State read / write
+: Data flow
+PCIe
+Host DRAM
+CPU
+Raster backward
+SH, m, v
+CPU Adam
+Table 2: PCIe gradient transfer per batch. U is the number of distinct
+visible Gaussians and R ≥ U is the number of visible Gaussian–view
+pairs. Payloads consist of SH and opacity for GS-Scale, SH for CLM,
+and factorized gradients for Graft.
+GPU
+SH backward
+Full SH grad.
+(48 floats / Gaussian)
+192 B (48 * 4B)
+GPU
+(a) Full SH gradient transfer (CLM / GS-Scale)
+PCIe
+Raster backward
+(tile counter → 0)
+Bundle ready gradients
+(double-buffered)
+update
+Full SH Gradient array
+Factorized grad.
+1
+24 B (+4B slot)
+Host DRAM
+SH, m, v
+3
+Receive buffer
+2
+& Slot-to-Position map
+Metadata (B)
+CPU
+Reconstruct
+Full SH Gradient &
+Fused Update
+(b) Graft: factorized gradients + fused host update
+Figure 6: SH gradient offloading and host update dataflow in (a)
+existing systems and (b) Graft.
+Graft Design
+4.1
+Overview
+Graft redesigns the offloading dataflow and execution schedule around the per-Gaussian dependencies identified in §3. It
+builds on CLM’s intra-batch parameter reuse [30] and GSScale’s deferred updates [10]. The GPU holds non-SH parameters and active SH coefficients for the current batch, while
+the host keeps all SH coefficients, their optimizer moments,
+and deferred-step counters.
+Redesigning the Offloading Dataflow (§4.2). Graft offloads
+factorized gradients instead of full SH gradients and reconstructs them within host Adam updates, reducing PCIe and
+host DRAM traffic (Figure 6).
+Dependency-Aware Scheduling (§4.3). Figure 2c shows the
+pipeline across batches T and T +1. Graft progressively offloads gradients and executes host updates during backward
+rasterization. The GPU starts the SH-independent portion of
+the next forward pass while the host completes the remaining
+updates. The host then restores and transfers SH coefficients
+in first-use order, overlapping them with GPU execution.
+4.2
+Redesigning the Offloading Dataflow
+4.2.1
+Factorized Gradient Offloading
+Payload (B)
+Slot/pair
+ID/Gauss.
+Total (B)
+GS-Scale
+CLM
+Graft
+196/pair
+192/Gauss.
+24/pair
+–
+–
+4
+–
+–
+4
+196R
+≥ 192U
+28R + 4U
+representation in Equation 3, comprising the normalized viewing direction di,v and the clamp-adjusted color gradient g̃i,v
+(Figure 6b, 1 ). Because forming these factors requires no
+access to SH coefficients, the GPU skips full SH gradient
+generation and computes only the viewing-direction gradients
+needed for position updates.
+Communication Cost. Unlike existing systems that transfer
+gradients in a fixed order determined by batch visibility, Graft
+offloads gradients dynamically as they become ready (§4.3.1).
+Because this arrival order is not predetermined, the host cannot infer which Gaussian or view an incoming gradient belongs to from its position alone. To resolve this, Graft attaches
+lightweight indexing metadata (Table 2): a 4 B slot index per
+Gaussian–view pair to group a Gaussian’s per-view gradients,
+and a 4 B row ID once per visible Gaussian to identify which
+Gaussian to update in host memory.
+Including this metadata, Graft transfers (28R + 4U) B per
+batch. In single-view training (R = U), factorization always reduces D2H traffic, transferring 32/196 of GS-Scale’s 196R B
+(an 83.7% reduction). In multi-view training, however, because Graft sends one factorized gradient per view rather than
+a single GPU-accumulated gradient per Gaussian, the D2H
+benefit holds up to an upper bound on intra-batch reuse R/U:
+even against an idealized lower bound of 192U B (full GPUside accumulation with one transfer per visible Gaussian),
+Graft transfers less data whenever R/U < 188/28 ≈ 6.7.
+Summary of Opportunities. The primitive-level structure of
+3DGS exposes two complementary opportunities for efficient
+offloading: shrinking communication and host memory traffic through gradient factorization, and widening the overlap
+window through per-Gaussian dependency scheduling. Exploiting these opportunities jointly reduces total offloading
+work while hiding the remaining host execution and transfers
+behind GPU computation.
+4
+System
+4.2.2
+Fused Gradient Reconstruction and Update
+Transferring factorized gradients shrinks PCIe traffic, but materializing expanded SH gradients in host memory before
+Adam would still incur the DRAM read and write traffic of
+a full gradient tensor. To avoid this, Graft fuses gradient reconstruction and accumulation directly into the host Adam
+update (Figure 6b). Let Vi denote the set of views that access
+Gaussian i. For a batch of B views with mean-reduced loss
+L = B1 ∑v Lv , the batch gradient for SH coefficient Si,k,c is
+To reduce both GPU backward work and PCIe gradient traffic,
+Graft offloads compact factorized gradients instead of materialized full SH gradients (Figure 6). Whereas existing systems
+run SH backward on the GPU to produce 48-float (192 B) SH
+gradients (Figure 6a), Graft transfers only the six-float (24 B)
+Gi,k,c =
+1
+∑ Yk (di,v ) g̃i,v,c ,
+B v∈
+V
+(4)
+i
+where the denominator B reflects the full batch mean even
+when Gaussian i is visible in only a subset of views.
+6
+0
+0
+1
+1
+0
+1
+1
+2
+2
+3
+2
+2
+→
+→
+3
+4
+4
+3
+① Before
+1
+1
+3
+4
+2
+3
+2
+② Tile 0
+done.
+3
+③ Tile 1
+done.
+Gaussian
+① →② → ③
+(tiles)
+Final
+state
+1 (0)
+1 →0 → 0
+2 (0,1)
+2 →1 → 0
+Ready
+3 (1,3)
+2 →2 → 1
+Pending
+4 (2)
+1 →1 → 1
+Pending
+update only if it comes from the Gaussian’s last contributing
+view in the batch. Graft uses the batch visibility bitmap to
+identify these last-use Gaussians for the current view. In Figure 8a, Gaussians G0 and G1 receive their final contributions
+in views 1 and 2, respectively, so their view-0 gradients cannot
+yet trigger host updates.
+Graft therefore prioritizes last-use gradients for early
+offloading during backward rasterization, while deferring
+intermediate-view transfers until backward completes. Ready
+gradients are grouped into bundles to amortize transfer overhead and double-buffered to overlap extraction with PCIe
+transfer. Once preceding micro-batch gradients have arrived
+and been indexed, each incoming last-use bundle lets the host
+immediately execute fused Adam for its Gaussians.
+Decoupling Gradient Arrival from Consumption. Because gradients arrive in dynamic readiness order rather than grouped
+by Gaussian, physically reorganizing payloads on the host
+would add extra DRAM traffic. Graft avoids this by indexing received gradients indirectly. Using the batch visibility
+bitmap, each Gaussian is assigned a contiguous range of logical slots—one per contributing view—and the GPU attaches
+the corresponding slot index si,v to each factorized gradient.
+As shown in Figure 6b, the host appends arriving gradients
+to the receive buffer Recv in arrival order and maintains a
+slot-to-position map Pos that maps each logical slot si,v to
+its physical position r in the buffer (i.e., Pos[si,v ] = r). Fused
+Adam then gathers all contributing gradients of a Gaussian
+via Recv[Pos[s]] over its logical slot range, avoiding extra
+data movement in host DRAM.
+Ready
+Figure 7: Per-Gaussian color-gradient readiness during backward
+rasterization.
+View 0
+View 1
+View 2
+View 3
+G0
+Grad.
+Last
+–
+–
+G1
+Grad.
+–
+Last
+–
+Last use → host update readiness
+(a) Last-use-prioritized gradient offloading.
+View 0
+View 1
+View 2
+View 3
+G0
+–
+First
+–
+Reuse
+G1
+First
+Reuse
+Reuse
+–
+First use → parameter restoration order
+(b) First-use-ordered SH restoration.
+Figure 8: Visibility-aware scheduling of gradient offloading and SH
+restoration across views.
+Because Adam updates are independent across Gaussians,
+each host thread reconstructs and consumes one Gaussian’s
+gradients without writing an intermediate full-gradient array
+to DRAM. Specifically, a thread gathers the Gaussian’s factorized gradients from the receive buffer via indirect indexing
+( 2 , §4.3.1), evaluates the SH basis for each contributing view,
+and accumulates the 48-element gradient in a thread-private
+accumulator kept in registers or L1 cache. It then divides the
+accumulated gradient by B and updates the Gaussian’s SH
+coefficients and optimizer moments (m, v) directly in host
+DRAM ( 3 ).
+4.3
+Dependency-Aware Scheduling
+4.3.1
+Pipelining Gradient Production and Consumption
+4.3.2
+Extending Overlap Across Batch Boundaries
+SH-Independent Forward Execution. Even with early backward offloading, host updates can extend past GPU backward
+computation (Figure 2c). Graft hides this remaining tail by
+starting SH-independent operators of the next forward pass
+early. Specifically, frustum culling, projection, tile assignment,
+and depth sorting do not depend on SH coefficients. Once
+GPU-resident non-SH parameters are updated, Graft runs
+these operators for batch T +1 concurrently with the host’s
+remaining updates for batch T , while culling also identifies
+the Gaussians visible in each upcoming view.
+First-Use-Ordered Restoration. Rather than restoring all required SH coefficients before the first view, Graft schedules
+restoration and H2D transfers in first-use order. Let Gb denote
+the set of Gaussians accessed by micro-batch
+b of batch T +1.
+⋃︁
+The disjoint first-use sets Vb = Gb \ j<b G j partition all Gaussians visible in the batch; in Figure 8b, Gaussian G1 belongs
+to V0 and Gaussian G0 to V1 . The host restores and transfers each Vb in order, allowing earlier views to render while
+preparing SH coefficients for later views. Restoration updates
+host SH coefficients in-place—avoiding separate restoration
+buffers—while deferring optimizer moment decay to the subsequent host Adam update.
+Gradient Readiness. To start offloading before backward rasterization finishes, Graft tracks when each Gaussian’s color
+gradient becomes final. Each Gaussian maintains a counter
+initialized to its number of assigned screen tiles, and each tile
+decrements the counter after accumulating its contribution.
+As soon as the counter reaches zero, the Gaussian’s factorized
+gradient is ready to be formed and offloaded without waiting
+for the remaining backward work. In Figure 7, Gaussian 1
+becomes ready as soon as tile 0 finishes, whereas Gaussian 2
+waits for both tile 0 and tile 1.
+Last-Use-Prioritized Offloading. In multi-view (i.e., batched)
+training, a finalized per-view gradient can trigger a host Adam
+7
+5
+Table 3: Evaluated scenes. Aerial is MatrixCity SmallCity aerial;
+† BigCity is used only for scaling (Figure 12b).
+Implementation
+We implement Graft on top of the CLM runtime [21, 30]
+and gsplat 1.5.3 [28] using PyTorch 2.8 and CUDA 12.9.
+Graft retains CLM’s micro-batching, view ordering, visibility
+bitmaps, and parameter layout.
+Dataset
+Scene
+Train
+Test
+Resolution
+Factor
+Mill-19 [25]
+Rubble
+Building
+1,657
+1,920
+21
+20
+1152 × 864
+4
+Gradient Readiness. We extend gsplat’s backward rasterization kernel with per-Gaussian tile counters initialized from
+tile intersections, emitting zero-tile Gaussians upfront. After
+gradient accumulation, each tile block issues a device-wide
+__threadfence() and atomically decrements its assigned
+counters, including masked-out tiles. Threads observing a
+1 → 0 transition append ready IDs into bundles of up to
+65,536 entries (§6.4.2) using warp-aggregated atomics, and
+the last writer publishes each bundle to mapped pinned host
+memory via __threadfence_system().
+GauU-Scene [26]
+SZTU
+LFLS
+SZIIT
+1,350
+995
+1,093
+150
+111
+122
+1600 × 1064
+3.4175
+MatrixCity [11]
+Aerial
+BigCity†
+5,621
+51,632
+741
+9,066
+1600 × 900
+1920 × 1080
+1.2
+1
+6
+Evaluation
+We evaluate Graft’s end-to-end training performance (§6.2),
+isolate speedup sources via ablation and latency breakdown
+(§6.3), analyze scaling, communication, and host efficiency
+(§6.4), and test generality across platforms and GPU-only
+training (§6.5).
+Gradient Extraction and Transfer. A dedicated host thread
+releases the Python GIL, polls bundle readiness flags with
+acquire loads, and alternates across two CUDA streams with
+independent staging buffers. For each ready bundle, the extraction kernel masks color gradients using pre-clamp forward
+colors and packs each factorized gradient with a 4 B slot index, plus a 4 B row ID for last-use bundles. Intermediate-view
+transfers and viewing-direction gradient computation execute
+on separate streams. Since H2D latency gates SH evaluation,
+we retain CLM’s sparse gather for H2D, but use copy engines
+via cudaMemcpyAsync for D2H to avoid Streaming Multiprocessor (SM) contention as D2H traffic grows with batch size
+(§6.3).
+6.1
+Experimental Setup
+Workloads and Comparisons. We train the six scenes in Table 3 from their initial point clouds for 200,000 image presentations. All systems share gsplat 1.5.3 and GS-Scale’s
+periodic densification recipe [10, 24]. We compare singleview training (B = 1) against GS-Scale and batched training
+against CLM [30], retaining each baseline’s native culling,
+reuse, transfer, and optimizer policies. Following CLM, we
+use B = 8 for Rubble and B = 64 for Aerial, and use B = 8 for
+the remaining four scenes, which have similar image counts
+to Rubble (Table 3). As a throughput and capacity reference,
+we evaluate GPU-only gsplat [28] with dense Adam. We
+also evaluate gradient factorization under GPU-only SelectiveAdam [16] (§6.5.2). Unless stated otherwise, speedups
+report throughput ratios over the corresponding offloading
+baseline on the same workload, hardware, and batch size.
+Hardware. Our primary platform pairs an RTX A5000 (24 GB,
+PCIe 4.0 ×16) with a Ryzen 7 7700X (8 cores, 16 threads)
+and 64 GB DDR5 memory. We also evaluate two PCIe 5.0
+×16 platforms with 256 GB host memory: System B (RTX
+5080 16 GB, Xeon w7-3445 with 20 cores/40 threads) and
+System C (RTX PRO 6000 Blackwell Max-Q 96 GB, Xeon
+6511P with 16 cores/32 threads). During prolonged training
+on Intel platforms, subnormal Adam moments cause a sharp
+throughput drop in CLM. For a fair comparison, we enable
+flush-to-zero (FTZ) for all host optimizers across all three
+systems.
+Fused Host Optimizer and Deferred State. To locate each
+Gaussian’s gradient slots without padding, the GPU densely
+assigns ni = |Vi | contiguous slots by prefix-summing visibility counts, keeping total slots at R rather than N · B, where N
+is the total number of Gaussians. Given the final slot index
+slast in the last-use bundle, the host counts ni locally from the
+visibility bitmap and recovers the starting slot as slast − ni + 1,
+avoiding transfer of the GPU-side offset array. We process
+bundles in parallel with OpenMP and fuse SH basis evaluation, L1-resident 48-float accumulation, and Adam updates
+using AVX-512/AVX2 FMA, precomputed lane permutations,
+and software prefetching for Adam state rows. To track decoupled SH restoration and moment decay without extra metadata, we reuse GS-Scale’s 8-bit deferred-step counter τ. Upon
+restoring SH coefficients after q deferred steps, the host sets
+τ = −(q + 1) so the sign marks completed restoration and
+−τ−1 records remaining decay steps. During the fused Adam
+update, the optimizer applies this deferred decay and sets
+τ = −1, which the end-of-batch increment resets to zero. All
+outstanding deferred updates are flushed before densification.
+6.2
+Use of AI Assistance. We developed Graft with the assistance
+of AI coding agents (Claude Opus 5 and GPT-6 Sol) for
+implementation and debugging, and used them for manuscript
+editing.
+End-to-End Training
+Training Throughput. Figure 9 compares end-to-end training
+throughput across the six large-scale scenes. Graft achieves
+2.56–3.53× the throughput of GS-Scale in single-view training (3.27× geometric mean) and 1.41–2.75× that of CLM in
+8
+Building
+8.5M
+SZIIT
+9.8M
+SZTU
+15.1M
+LFLS
+15.8M
+Aerial
+39.4M
+Peak Host
+RSS (GB)
+40
+30
+20
+10
+0
+Table 4: Rendering quality after 200K image presentations. Baselines: GS-Scale (single-view) and CLM (batched).
+Scene
+Base
+SSIM (↑)
+Graft
+Base
+Graft
+Base
+Graft
+26.59
+22.69
+24.55
+23.49
+22.39
+27.75
+.810
+.775
+.774
+.830
+.718
+.873
+.809
+.773
+.775
+.831
+.718
+.875
+.191
+.214
+.269
+.177
+.297
+.125
+.191
+.213
+.266
+.177
+.297
+.124
+Batched (CLM)
+Rubble
+26.74
+Building
+22.57
+SZIIT
+24.42
+SZTU
+23.50
+LFLS
+22.52
+Aerial
+27.75
+26.69
+22.63
+24.41
+23.59
+22.50
+27.76
+.811
+.773
+.775
+.831
+.720
+.874
+.810
+.773
+.773
+.830
+.717
+.874
+.191
+.216
+.268
+.177
+.295
+.124
+.191
+.218
+.270
+.179
+.298
+.124
+Building
+8.5M
+SZIIT
+9.8M
+SZTU
+15.1M
+LFLS
+15.8M
+Aerial
+39.4M
+Rubble
+6.8M
+Building
+8.5M
+SZIIT
+9.8M
+SZTU
+15.1M
+LFLS
+15.8M
+Aerial
+39.4M
+OOM
+(b) Peak host resident set size (RSS).
+Figure 10: Peak memory on the RTX A5000 (24 GB).
+LPIPS (↓)
+Single-view (GS-Scale)
+Rubble
+26.67
+Building
+22.75
+SZIIT
+24.42
+SZTU
+23.47
+LFLS
+22.39
+Aerial
+27.74
+Rubble
+6.8M
+GS-Scale
+Graft (single­view)
+GPU-Only (single-view)
+(a) Peak GPU
+reserved
+CLM
+Graft
+(batched)memory usage.
+GPU-Only (batched)
+Figure 9: End-to-end training throughput on the RTX A5000, normalized to GS-Scale (B = 1). Batched training uses B = 64 on Aerial
+and B = 8 elsewhere.
+PSNR (↑)
+GPU-Only (single-view)
+GPU-Only (batched)
+OOM
+24
+16
+8
+0
+Graft (single­view)
+Graft (batched)
+OOM
+OOM
+Rubble
+6.8M
+Peak GPU
+Memory (GB)
+GS-Scale
+CLM
+OOM
+6
+4
+2
+0
+GPU-Only (single-view)
+GPU-Only (batched)
+Graft (single­view)
+Graft (batched)
+OOM
+Norm. Throughput
+GS-Scale
+CLM
+Table 5: Cumulative ablation on the RTX A5000. Tail and Restore denote exposed CPU tail and SH restoration time, respectively (gradient
+D2H for CLM). Other denotes the remaining batch execution time.
+All configurations use SM-based transfers except Graft (DMA).
+batched training (1.87× geometric mean). On the five scenes
+that fit in GPU memory, batched Graft reaches 95.1–107.2%
+of the GPU-only dense-Adam reference, indicating that most
+host-offloading latency is hidden behind GPU computation.
+In single-view training, Graft outperforms the dense-Adam
+reference by 1.74–2.12×, primarily because deferred updates
+skip invisible Gaussians rather than updating every Gaussian
+at each step.
+Config.
+img/s Speedup
+Other Tail Restore
+(ms) (ms)
+(ms)
+Rubble (6.8M, B = 8)
+CLM
++Deferred
++Fact. Offload (§4.2.1, §4.3.1)
++Fused (§4.2.2)
++Forward (§4.3.2)
+Graft (DMA, §5)
+25.9
+25.4
+28.9
+31.3
+35.0
+36.2
+1.00×
+0.98×
+1.12×
+1.21×
+1.35×
+1.40×
+249.5 53.9
+245.3 28.0
+216.7 30.0
+217.4 6.5
+218.3 0.0
+213.0 0.0
+5.0
+40.8
+29.0
+30.6
+8.9
+6.6
+Aerial (39.4M, B = 64)
+CLM
++Deferred
++Fact. Offload (§4.2.1, §4.3.1)
++Fused (§4.2.2)
++Forward (§4.3.2)
+Graft (DMA, §5)
+24.4
+23.0
+27.0
+28.0
+28.5
+29.3
+1.00×
+0.94×
+1.11×
+1.15×
+1.17×
+1.20×
+2560.2 0.0
+2540.6 0.0
+2152.8 40.4
+2126.3 0.0
+2226.1 0.0
+2158.3 0.0
+43.4
+218.1
+156.5
+149.7
+2.0
+2.3
+6.3
+Ablation Study and Latency Breakdown
+We isolate the contribution of each mechanism through cumulative ablation (Table 5) and execution-time breakdown
+(Figure 11). Both experiments use the training configurations from Figure 9 on fixed checkpoints of Rubble (6.8M
+Gaussians) and Aerial (39.4M Gaussians) with densification
+disabled.
+Deferred Updates. Adding GS-Scale’s deferred updates directly to CLM (+Deferred) reduces host optimizer work but
+introduces synchronous SH restoration overhead. On Rubble, restoration latency outweighs the shorter CPU tail; on
+Aerial, CLM already hides host updates. As a result, throughput drops to 0.98× on Rubble and 0.94× on Aerial relative
+to CLM, showing that deferred updates alone are insufficient.
+Factorized Offloading and Fused Host Updates. Factorized
+offloading (+Fact. Offload) reduces D2H traffic and GPU interference while allowing host work to start during backward
+rasterization. This improves throughput over +Deferred by
+14.0% on Rubble and 17.5% on Aerial. However, the shorter
+GPU execution leaves less time to hide host updates, increasing the exposed CPU tail to 30.0 and 40.4 ms, respectively.
+Rendering Quality. Table 4 confirms that offloading factorized gradients and reconstructing them on the host preserves
+rendering quality. Across all six scenes and both training
+modes after 200,000 image presentations, Graft matches both
+offloading baselines, with maximum absolute differences of
+0.13 dB in PSNR, 0.003 in SSIM, and 0.003 in LPIPS.
+Memory Usage. Figure 10 shows peak GPU memory and
+host RSS on the RTX A5000 (24 GB). Across the five scenes
+that fit in GPU memory, Graft reduces peak GPU memory
+by 70.2–73.8% in single-view training and 66.4–68.5% in
+batched training. On Aerial (39.4M Gaussians), where GPUonly training runs out of memory, Graft requires only 10.0 GB
+at B = 1 and 16.6 GB at B = 64. Compared with existing
+offloading systems, Graft achieves higher throughput with
+comparable GPU memory usage and lower host RSS (25.6–
+32.0% lower than GS-Scale and 2.8–12.7% lower than CLM)
+by avoiding intermediate full-gradient buffers (§4.2.2) and
+separate restoration buffers (§4.3.2).
+9
+Restore (H2D)
+Other stall
+GS-Scale
+10
+Rubble (6.8M)
+160
+297.5
+117.5
+41.5
+34.3
+300
+8.0M
+8.2M
+8.4M
+20.0M
+20.0M
+20.3M
+20.2M
+20.8M
+0
+10
+28.2M
+32.0M
+32.1M
+32.3M
+32.8M
+5
+0
+1
+8
+64 1
+8
+64 1
+8
+64 1
+8
+64 1
+8
+64
+Batch size
+Figure 11: Per-image latency breakdown on Rubble (6.8M) and
+Aerial (39.4M) via Nsight Systems on RTX A5000 (numbers: total
+ms/img).
+6
+4
+2
+0
+GPU-Only (single-view)
+GPU-Only (batched)
+Graft (single­view)
+Graft (batched)
+25M
+50M
+OOM
+GS-Scale
+CLM
+OOM
+Norm. Throughput
+(a) Scaling across batch sizes and model sizes.
+Fusing gradient reconstruction and accumulation into host
+Adam (+Fused) avoids intermediate full-gradient materialization, cutting the exposed CPU tail to 6.5 ms on Rubble and to
+0.0 ms on Aerial. Together, these mechanisms achieve 1.21×
+and 1.15× the throughput of CLM, though SH restoration
+latency remains exposed.
+Cross-Batch Pipelining and Copy-Engine Transfers. SHindependent forward execution and first-use-ordered SH
+restoration (+Forward) extend overlap across batch boundaries (§4.3.2). This removes the remaining CPU tail on Rubble and cuts exposed SH restoration latency from 30.6 to
+8.9 ms on Rubble and from 149.7 to 2.0 ms on Aerial. Finally,
+switching to copy-engine D2H transfers (§5) adds another
+3.5% throughput on Rubble and 3.1% on Aerial. The complete system reaches 1.40× and 1.20× the throughput of
+CLM, with most gains coming from the proposed dataflow
+and scheduling mechanisms.
+Latency Breakdown. Figure 11 confirms that Graft overlaps
+both host updates and SH restoration with GPU computation.
+On Rubble (B = 8), exposed non-GPU time decreases from
+10.4 to 4.8 ms/img. The gains are even larger in single-view
+training (B = 1), where Graft cuts exposed non-GPU time
+by 86.0% on Rubble and 87.8% on Aerial, reducing total
+per-image latency from 151.1 to 47.3 ms and from 297.5 to
+117.5 ms, respectively.
+70M
+(b) Scaling to larger models on BigCity scene.
+Figure 12: Throughput across batch and model sizes on the RTX
+A5000, normalized per scale to (a) GS-Scale (B = 1) and (b) Graft
+(B = 1). In (b), B = 1 compares against GS-Scale and B = 64 against
+CLM (OOM: host for GS-Scale, GPU for GPU-only).
+D2H (MB/img)
+GS-Scale
+CLM
+Graft
+Rubble
+Aerial
+200
+100
+0
+1
+4
+8
+16
+32
+64
+1
+4
+8
+16
+32
+64
+Batch size (B)
+Figure 13: GPU-to-host gradient volume per training image. Graft’s
+volume includes slot indices and row IDs (§4.2.1). GS-Scale supports
+single-view training (B = 1) only.
+sweep batch sizes across all 15 checkpoints, running 1,000
+optimizer steps (1,000 × B image presentations) per configuration with densification disabled. As shown in Figure 12a,
+Graft consistently outperforms CLM across batch and model
+sizes, achieving geometric-mean speedups of 3.2× at B = 4
+and 2.1× at B = 8. Although gains narrow as batch size increases, Graft still delivers 1.1–1.3× the throughput of CLM
+at B = 64.
+We further evaluate larger models of 25M, 50M, and 70M
+Gaussians on BigCity (Figure 12b). GPU-only training exhausts GPU memory at all three scales, and GS-Scale exhausts host memory at 70M Gaussians. In contrast, Graft
+trains successfully at all three scales, achieving 1.49–1.83×
+the throughput of CLM at B = 64.
+Performance Analysis
+We examine how Graft scales with batch and model sizes
+(§6.4.1) and quantify its efficiency in gradient offloading
+(§6.4.2) and host updates (§6.4.3).
+6.4.1
+8.3M
+5
+Per-image latency (ms)
+6.4
+SZTU
+8.3M
+OOM
+200
+SZIIT
+OOM
+100
+Graft
+LFLS
+OOM
+120
+~20M
+80
+CLM
+Building
+5
+0
+10
+~28–32M
+40
+Aerial (39.4M)
+GS-Scale (B=1)
+Graft (B=1)
+CLM (B=64)
+Graft (B=64)
+0
+~8M
+151.1
+47.3
+38.9
+28.4
+Norm. throughput
+GS-Scale (B=1)
+Graft (B=1)
+CLM (B=8)
+Graft (B=8)
+0
+Rubble
+OOM
+CPU tail (D2H)
+Restore (CPU)
+OOM
+GPU compute
+CPU tail
+Scaling with Batch Size and Model Size
+6.4.2
+Five of the six scenes in Figure 9 fit in GPU memory on
+the RTX A5000. To evaluate Graft under tighter memory
+constraints, we test three model sizes for each of these five
+scenes: roughly 8M Gaussians that fit in GPU memory, plus
+20M and 28–32M Gaussians that exceed GPU capacity. We
+Gradient Offloading Efficiency
+Gradient Transfer Volume. Figure 13 shows that Graft cuts
+GPU-to-host gradient traffic on Rubble by 83.7% relative to
+GS-Scale, and by 76.6% (B = 8) and 53.3% (B = 64) relative
+to CLM. At B = 8, per-image gradient traffic drops from 104.5
+10
+Median
+1
+4 8 16 32 64
+Batch size (B)
+(a) Intra-batch Gaussian reuse.
+Table 7: Host update costs. Each entry reports baseline / Graft, where
+the baseline is GS-Scale for B = 1 and CLM otherwise.
+Min–max
+1.25 Full accum. (192 B)
+1.00
+0.75
+0.50
+0.25
+0
+1 4 8 16 32 64
+Batch size (B)
+(b) Relative gradient traffic.
+Figure 14: Impact of intra-batch reuse on gradient traffic: (a) fraction
+of visible Gaussians accessed by ni ≥2–16 views/batch; (b) factorized traffic ((28R + 4U) B) relative to ideal per-batch full-gradient
+accumulation (192U B).
+Half of gradients
+on host
+Raster BWD
+ends
+CLM
+Graft
+31.2
+1.7
+–
+24.1
+29.8
+26.9
+Batch time
+(ms)
+Update
+(ns/Gaussian)
+Rubble (1)
+Rubble (8)
+Aerial (1)
+Aerial (64)
+1.0/1.0
+6.8/4.2
+2.4/2.4
+39.4/31.0
+5.2/2.1
+1.9/1.1
+11.8/5.3
+1.6/1.2
+55.5/29.3
+241.0/131.7
+142.6/75.2
+1413.2/1182.1
+55.4/29.3
+35.6/31.4
+60.6/32.0
+35.8/38.2
+Norm.
+Throughput
+10
+8
+6
+4
+2
+0
+GPU-Only (single-view)
+GPU-Only (batched)
+Graft (single­view)
+Graft (batched)
+Rubble
+6.8M
+Building
+8.5M
+SZIIT
+9.8M
+SZTU
+15.1M
+LFLS
+15.8M
+Aerial
+39.4M
+GS-Scale
+Graft (single­view)
+GPU-Only (single-view)
+B (RTX
+5080, 16 GB).
+CLM(a) System
+Graft
+(batched)
+GPU-Only (batched)
+to 24.5 MB.
+To see how Gaussian reuse affects these savings, we analyze 16 checkpoints, combining the 15 from Figure 12a
+with the Aerial checkpoint from §6.2. Factorized offloading
+transfers less data than ideal full-gradient accumulation whenever mean reuse R/U is below 6.7 (§4.2.1). As batch size
+grows, higher reuse (Figure 14a) lowers median savings over
+ideal accumulation from 76.4% at B = 8 to 8.1% at B = 64
+(Figure 14b), yet factorization still wins in 12 of the 16 checkpoints at B = 64. Moreover, the full-gradient baseline is only
+an idealized lower bound. In practice, CLM accumulates gradients only across consecutive micro-batches and re-transfers
+a Gaussian across visibility gaps. As a result, Graft transfers less data than CLM across all evaluated configurations,
+including Rubble at B = 64.
+Progressive Gradient Offloading. Beyond reducing transfer
+volume, Graft streams gradients to the host during backward
+rasterization using per-Gaussian completion tracking (§4.3.1).
+As shown in Table 6, Graft begins offloading 1.7 ms into
+backward rasterization, whereas CLM starts at 31.2 ms, after
+backward finishes at 29.8 ms. In Graft, half of the gradients
+reach the host by 24.1 ms, before backward ends at 26.9 ms,
+widening the overlap window between host updates and GPU
+computation.
+We also evaluate bundle-size sensitivity on Rubble (28.2M
+Gaussians, B = 8). Throughput stays within 0.8% of the default across bundle sizes from 32K to 1M, with modest drops
+at 16K (2.2%) and 4M (3.5%). We default to 64K to keep
+GPU staging buffers compact.
+6.4.3
+DRAM
+(GB/img)
+Norm.
+Throughput
+D2H
+start
+Updates
+(M/batch)
+GS-Scale
+CLM
+Table 6: Per-view gradient transfer timeline on Rubble (6.8M Gaussians, B = 8), measured in milliseconds from the start of backward
+rasterization.
+System
+Scene (B)
+OOM
+OOM
+ni ≥ 16
+OOM
+OOM
+ni ≥ 8
+OOM
+OOM
+ni ≥ 4
+100
+75
+50
+25
+0
+Relative to
+full accum.
+Visible
+Gaussians (%)
+ni ≥ 2
+10
+8
+6
+4
+2
+0
+Rubble
+6.8M
+Building
+8.5M
+SZIIT
+9.8M
+SZTU
+15.1M
+LFLS
+15.8M
+Aerial
+39.4M
+(b) System C (RTX PRO 6000 Max-Q, 96 GB).
+Figure 15: Training throughput across hardware platforms, normalized to GS-Scale for each platform and scene.
+Single-View Training. At B = 1, Graft and GS-Scale update
+the same number of Gaussians. Despite host-side reconstruction, Graft reduces host DRAM traffic by 54.8–60.0% and
+nearly halves per-Gaussian update latency on both scenes.
+These gains come from avoiding intermediate full-gradient
+materialization (§4.2.2) and separate SH restoration buffers
+(§4.3.2).
+Batched Training. In batched training, deferred updates also
+reduce the number of Gaussians updated per batch. On Rubble (B = 8), Graft cuts updates from 6.8M to 4.2M and
+batch update time by 45.4%. Even on Aerial (B = 64), where
+per-Gaussian latency is slightly higher than CLM (38.2 vs.
+35.8 ns), updating 21.4% fewer Gaussians reduces total batch
+update time by 16.4%. Across both batched workloads, Graft
+cuts host DRAM traffic by 25.9–40.7% relative to CLM, lowering overall host update costs despite host-side reconstruction.
+6.5
+Generality
+We evaluate Graft across hardware platforms (§6.5.1) and test
+gradient factorization in GPU-only training across splatting
+variants and optimizer policies (§6.5.2).
+6.5.1
+Performance Across Hardware Platforms
+Figure 15 shows that Graft maintains its throughput advantage
+on both PCIe 5.0 platforms. On System B (16 GB RTX 5080),
+Graft achieves 2.8–3.6× the throughput of GS-Scale and 1.6–
+2.2× that of CLM, while training scenes that exceed GPU
+memory in GPU-only mode. On System C (96 GB RTX PRO
+Host Update Efficiency
+Factorized offloading lowers GPU computation and D2H traffic but shifts gradient reconstruction to the host. Table 7 quantifies the resulting host DRAM traffic and update latency.
+11
+Table 8: GPU-only training on RTX A5000: throughput (img/s) /
+peak GPU memory (GB). gsplat [28] and 2DGS use Rubble (8.3M);
+4DGS uses N3V cook_spinach (3.5M). +Fused adds fused gradient
+reconstruction.
+Deferred
+Setting
+Dense Adam
+gsplat (B = 1)
+gsplat (B = 8)
+2DGS (B = 1)
+4DGS (B = 4)
+Base
++Fused
+8
+Large-Scale 3DGS Training. VastGaussian, CityGaussian, and
+Hierarchical 3DGS partition large scenes spatially [6, 13, 14],
+while Grendel distributes training across GPUs [31]. These
+approaches are orthogonal to single-GPU host offloading and
+can be combined with Graft. On a single GPU, CLM and
+GS-Scale offload SH coefficients and optimizer states using intra-batch reuse and inter-batch deferral [10, 30], respectively, but both transfer full SH gradients and synchronize at
+coarse boundaries. In contrast, Graft offloads factorized gradients and preserves exact dense-Adam semantics by retaining
+coefficient-wise moments and batch-gradient accumulation,
+avoiding stale updates or the algorithmic approximations of
+TideGS [32] and decoupled optimization [3].
+Optimizer Offloading. ZeRO-Offload, ZeRO-Infinity, Deep
+Optimizer States, and Ratel overlap host optimizer updates
+with neural-network layer execution [12, 17, 22, 23], while
+GreedySnake and ReplayOpt relax update or state-restoration
+timing [2, 29]. In 3DGS, however, dependencies vary per
+Gaussian and per view rather than per layer. Graft addresses
+this structure by tracking per-Gaussian tile completion for
+early offloading, restoring deferred SH coefficients in-place
+in first-use order, and deferring moment restoration to host
+Adam.
+Sparse Access and Gradient Communication. Prior work optimizes sparse embedding training by exploiting predictable access patterns and restructuring gradient aggregation [1,8,9,19].
+In Gaussian splatting, parameter demand is governed by viewdependent visibility, whereas gradient readiness depends on
+the completion of contributing tiles. Graft leverages these
+properties to schedule SH transfers ahead of rendering and
+identify communication-ready gradients during backward rasterization.
+SelectiveAdam
+Base
++Fused
+10.4 / 8.5 18.9 / 8.2 21.3 / 6.5 24.9 / 8.1 30.9 / 6.5
+26.0 / 13.1 29.2 / 13.1 34.3 / 10.6 32.8 / 12.7 38.6 / 10.2
+6.4 / 10.6 8.5 / 10.7
+9.5 / 7.9 10.2 / 10.6 12.5 / 7.9
+10.0 / 13.7 11.3 / 13.7 12.2 / 8.4 12.1 / 13.7 14.2 / 8.4
+6000 Max-Q), Graft achieves 2.1–2.8× and 1.4–1.5× the
+throughput of GS-Scale and CLM, respectively. Thus, Graft’s
+gains hold across CPU/GPU architectures, memory capacities,
+and PCIe generations.
+6.5.2
+Generality Across Splatting Variants and Optimizers
+Gradient factorization is also effective without host offloading,
+as it avoids materializing full per-view appearance gradients
+in GPU memory. Appearance gradients in 3DGS [28] and
+2DGS [4] share the same outer-product structure between the
+SH basis and the color gradient. The SH representation in
+4DGS [27] preserves this structure with an additional temporal modulation of the basis. We therefore apply fused gradient
+reconstruction directly to GPU optimizers across these variants (§4.2.2).
+Table 8 evaluates this optimization under two optimizer
+policies. Deferred updates [10] preserve dense Adam semantics, whereas SelectiveAdam [16] skips updates to invisible Gaussians. Across all configurations, fusion improves
+throughput by 8.0–17.5% over deferred updates and 17.4–
+24.1% over SelectiveAdam, while reducing peak GPU memory by 1.6–5.3 GB. Thus, gradient factorization generalizes
+beyond host offloading, 3DGS, and a single optimizer policy.
+7
+Related Work
+9
+Conclusion
+We presented Graft, a host-offloading system for large-scale
+3DGS training that aligns gradient representation and scheduling granularity with per-Gaussian data dependencies. By offloading compact factorized gradients, fusing reconstruction
+into host Adam, and pipelining transfers and restoration across
+view and batch boundaries, Graft removes the communication
+and synchronization bottlenecks of prior offloading systems.
+Across six large-scale scenes, Graft achieves geometric-mean
+speedups of 3.27× over GS-Scale (B = 1) and 1.87× over
+CLM (batched) while preserving rendering quality, maintaining comparable GPU memory, and cutting peak host RSS by
+25.6–32.0% over GS-Scale and 2.8–12.7% over CLM. These
+gains hold across scene scales, batch sizes, and hardware
+platforms, and fused factorized reconstruction also improves
+throughput and lowers GPU memory usage in GPU-only training across 3DGS, 2DGS, and 4DGS.
+Discussion
+Hybrid Gradient Representation. As analyzed in §4.2.1, transferring an accumulated full SH gradient uses fewer bytes
+when a Gaussian appears in seven or more views within a
+batch. We evaluated a hybrid scheme that accumulates full
+gradients for these high-reuse Gaussians while keeping factorized gradients for the rest. On Rubble (6.8M Gaussians,
+B = 64), this hybrid approach cuts D2H traffic by 28.3%,
+yet lowers training throughput by 12.0% and adds 1.5 GB of
+peak pinned host memory. Although D2H volume decreases,
+performing hybrid full-gradient accumulation on the GPU
+increases GPU contention, outweighing the communication
+savings once transfers are overlapped. Graft therefore adopts
+a uniform factorized representation.
+12
+References
+[16] Saswat Subhajyoti Mallick, Rahul Goel, Bernhard Kerbl, Markus Steinberger, Francisco Vicente Carrasco, and Fernando De La Torre. Taming
+3DGS: High-quality radiance fields with limited resources. In SIGGRAPH Asia 2024 Conference Papers (SA Conference Papers). ACM,
+2024.
+[1] Saurabh Agarwal, Chengpo Yan, Ziyi Zhang, and Shivaram Venkataraman. Bagpipe: Accelerating deep recommendation model training.
+In Proceedings of the 29th ACM Symposium on Operating Systems
+Principles (SOSP), pages 348–363. ACM, 2023.
+[17] Avinash Maurya, Jie Ye, M. Mustafa Rafique, Franck Cappello, and
+Bogdan Nicolae. Deep optimizer states: Towards scalable training of
+transformer models using interleaved offloading. In Proceedings of
+the 25th International Middleware Conference (Middleware), pages
+404–416. ACM, 2024.
+[2] Seongtae Bang, Gyeongseo Park, Kyeonghyeon Ryu, and Daehoon
+Kim. ReplayOpt: Optimizer-state replay to resolve critical-path bottlenecks in offloaded training. IEEE Computer Architecture Letters,
+25(1):142–145, 2026.
+[3] Renjie Ding, Yaonan Wang, Min Liu, Jialin Zhu, Jiazheng Wang, Jiahao
+Zhao, Wenting Shen, Feixiang He, and Xiang Chen. A step to decouple optimization in 3DGS. In C. Vondrick, B. Hariharan, C. Raffel,
+L. Pinto, and A. Faust, editors, International Conference on Learning
+Representations (ICLR), volume 2026, pages 6858–6892, 2026.
+[18] Ben Mildenhall, Pratul P. Srinivasan, Matthew Tancik, Jonathan T.
+Barron, Ravi Ramamoorthi, and Ren Ng. NeRF: Representing scenes
+as neural radiance fields for view synthesis. In European Conference on
+Computer Vision (ECCV), volume 12346 of Lecture Notes in Computer
+Science, pages 405–421. Springer, 2020.
+[4] Binbin Huang, Zehao Yu, Anpei Chen, Andreas Geiger, and Shenghua
+Gao. 2D gaussian splatting for geometrically accurate radiance fields.
+In ACM SIGGRAPH 2024 Conference Papers. ACM, 2024.
+[19] Jason Mohoney, Roger Waleffe, Henry Xu, Theodoros Rekatsinas, and
+Shivaram Venkataraman. Marius: Learning massive graph embeddings
+on a single machine. In 15th USENIX Symposium on Operating Systems Design and Implementation (OSDI), pages 533–549. USENIX
+Association, 2021.
+[5] Bernhard Kerbl, Georgios Kopanas, Thomas Leimkühler, and George
+Drettakis. 3D gaussian splatting for real-time radiance field rendering.
+ACM Transactions on Graphics, 42(4), 2023.
+[20] Thomas Müller, Alex Evans, Christoph Schied, and Alexander Keller.
+Instant neural graphics primitives with a multiresolution hash encoding.
+ACM Transactions on Graphics, 41(4), 2022.
+[6] Bernhard Kerbl, Andréas Meuleman, Georgios Kopanas, Michael Wimmer, Alexandre Lanvin, and George Drettakis. A hierarchical 3D
+gaussian representation for real-time rendering of very large datasets.
+ACM Transactions on Graphics, 43(4), 2024.
+[21] NYU Systems. CLM-GS. https://github.com/nyu-systems/
+CLM-GS, 2025. GitHub repository.
+[7] Diederik P. Kingma and Jimmy Ba. Adam: A method for stochastic
+optimization. In International Conference on Learning Representations
+(ICLR), 2015. arXiv:1412.6980.
+[22] Samyam Rajbhandari, Olatunji Ruwase, Jeff Rasley, Shaden Smith,
+and Yuxiong He. ZeRO-Infinity: Breaking the GPU memory wall
+for extreme scale deep learning. In International Conference for High
+Performance Computing, Networking, Storage and Analysis (SC), pages
+1–14. ACM, 2021.
+[8] Youngeun Kwon, Yunjae Lee, and Minsoo Rhu. Tensor casting: Codesigning algorithm-architecture for personalized recommendation
+training. In IEEE International Symposium on High-Performance
+Computer Architecture (HPCA), pages 235–248. IEEE, 2021.
+[23] Jie Ren, Samyam Rajbhandari, Reza Yazdani Aminabadi, Olatunji
+Ruwase, Shuangyan Yang, Minjia Zhang, Dong Li, and Yuxiong He.
+ZeRO-Offload: Democratizing billion-scale model training. In USENIX
+Annual Technical Conference (ATC), pages 551–564. USENIX Association, 2021.
+[9] Youngeun Kwon and Minsoo Rhu. Training personalized recommendation systems from (GPU) scratch: Look forward not backwards. In
+Proceedings of the 49th Annual International Symposium on Computer
+Architecture (ISCA), pages 860–873. ACM, 2022.
+[10] Donghyun Lee, Dawoon Jeong, Jae W. Lee, and Hongil Yoon. GSScale: Unlocking large-scale 3D gaussian splatting training via host
+offloading. In Proceedings of the 31st ACM International Conference
+on Architectural Support for Programming Languages and Operating
+Systems, Volume 2 (ASPLOS), pages 860–875. ACM, 2026.
+[24] SNU-ARC. GS-Scale. https://github.com/SNU-ARC/GS-Scale,
+2025. GitHub repository.
+[25] Haithem Turki, Deva Ramanan, and Mahadev Satyanarayanan. MegaNeRF: Scalable construction of large-scale NeRFs for virtual flythroughs. In IEEE/CVF Conference on Computer Vision and Pattern
+Recognition (CVPR), pages 12912–12921. IEEE, 2022.
+[11] Yixuan Li, Lihan Jiang, Linning Xu, Yuanbo Xiangli, Zhenzhi Wang,
+Dahua Lin, and Bo Dai. MatrixCity: A large-scale city dataset for
+city-scale neural rendering and beyond. In IEEE/CVF International
+Conference on Computer Vision (ICCV), pages 3205–3215. IEEE, 2023.
+[26] Butian Xiong, Zhuo Li, and Zhen Li. GauU-Scene: A scene reconstruction benchmark on large scale 3D reconstruction dataset using gaussian
+splatting. arXiv preprint arXiv:2401.14032, 2024.
+[12] Changyue Liao, Mo Sun, Zihan Yang, Jun Xie, Kaiqi Chen, Binhang
+Yuan, Fei Wu, and Zeke Wang. Ratel: Optimizing holistic data movement to fine-tune 100B model on a consumer GPU. In 2025 IEEE 41st
+International Conference on Data Engineering (ICDE), pages 292–306.
+IEEE, 2025.
+[27] Zeyu Yang, Hongye Yang, Zijie Pan, and Li Zhang. Real-time photorealistic dynamic scene representation and rendering with 4D gaussian
+splatting. In International Conference on Learning Representations
+(ICLR), 2024.
+[13] Jiaqi Lin, Zhihao Li, Xiao Tang, Jianzhuang Liu, Shiyong Liu, Jiayue
+Liu, Yangdi Lu, Xiaofei Wu, Songcen Xu, Youliang Yan, and Wenming
+Yang. VastGaussian: Vast 3D gaussians for large scene reconstruction.
+In IEEE/CVF Conference on Computer Vision and Pattern Recognition
+(CVPR), pages 5166–5175. IEEE, 2024.
+[28] Vickie Ye, Ruilong Li, Justin Kerr, Matias Turkulainen, Brent Yi,
+Zhuoyang Pan, Otto Seiskari, Jianbo Ye, Jeffrey Hu, Matthew Tancik,
+and Angjoo Kanazawa. gsplat: An open-source library for gaussian
+splatting. Journal of Machine Learning Research, 26(34):1–17, 2025.
+[29] Yishu Yin and Xuehai Qian. GreedySnake: Accelerating SSDoffloaded LLM training with efficient scheduling and optimizer step
+overlapping. arXiv preprint, 2025.
+[14] Yang Liu, Chuanchen Luo, Lue Fan, Naiyan Wang, Junran Peng, and
+Zhaoxiang Zhang. CityGaussian: Real-time high-quality large-scale
+scene rendering with gaussians. In European Conference on Computer
+Vision (ECCV), volume 15074 of Lecture Notes in Computer Science,
+pages 265–282. Springer, 2024.
+[30] Hexu Zhao, Xiwen Min, Xiaoteng Liu, Moonjun Gong, Yiming Li,
+Ang Li, Saining Xie, Jinyang Li, and Aurojit Panda. CLM: Removing
+the GPU memory barrier for 3D gaussian splatting. In Proceedings of
+the 31st ACM International Conference on Architectural Support for
+Programming Languages and Operating Systems, Volume 2 (ASPLOS),
+pages 377–393. ACM, 2026.
+[15] Yang Liu, Chuanchen Luo, Zhongkai Mao, Junran Peng, and Zhaoxiang Zhang. CityGaussianV2: Efficient and geometrically accurate
+reconstruction for large-scale scenes. In International Conference on
+Learning Representations (ICLR), 2025. arXiv:2411.00771.
+13
+[31] Hexu Zhao, Haoyang Weng, Daohan Lu, Ang Li, Jinyang Li, Aurojit
+Panda, and Saining Xie. On scaling up 3D gaussian splatting training.
+In International Conference on Learning Representations (ICLR), 2025.
+arXiv:2406.18533.
+[32] Chonghao Zhong, Linfeng Shi, Chen Hua, Tiecheng Sun, Hao Zhao,
+Binhang Yuan, and Chaojian Li. TideGS: Scalable training of over one
+billion 3D gaussian splatting primitives via out-of-core optimization. In
+Proceedings of the 43rd International Conference on Machine Learning
+(ICML), volume 306 of Proceedings of Machine Learning Research,
+pages 164545–164562. PMLR, 2026.
+14

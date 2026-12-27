@@ -1,0 +1,124 @@
+--- v003.md
++++ v004.md
+@@ -8,5 +8,5 @@
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Inputs:** A query ray $r(z)$ defined by two points $p_i, p_j$ in the query view; camera poses $(R, t)$ for $m$ source views; camera calibration matrix $K$; $N$ sample points $\{z_k\}_{k=1}^N$ along the ray; feature dimension $C$; number of attention heads $H$ [S1].
++*   **Inputs:** A query ray defined by origin $p_i$ and direction $\frac{p_j - p_i}{\|p_j - p_i\|}$; camera poses $(R_j, t_j)$ for $m$ source views; camera calibration matrix $K$; $N$ sample points $\{z_k\}_{k=1}^N$ along the ray; feature dimension $C$; number of attention heads $H$ [S1].
+ *   **Outputs:** A refined semantic ray feature $s$ and rendered semantic logits $\hat{S}(r)$ [S1].
+ 
+@@ -61,10 +61,10 @@
+ ```python
+ import torch
+-import torch.nn as nn
+ import torch.nn.functional as F
+ 
+ def cross_reprojection_attention(
+-    query_points_i: torch.Tensor,
+-    query_points_j: torch.Tensor,
++    ray_origin: torch.Tensor,
++    ray_direction: torch.Tensor,
++    step: float,
+     source_poses: list,
+     K: torch.Tensor,
+@@ -73,7 +73,11 @@
+     feature_dim: int = 256,
+     num_heads: int = 8,
+-    geometry_network: nn.Module = None,
+-    cnn_extractor: nn.Module = None,
+-    tau: float = 1.0
++    geometry_network: torch.nn.Module = None,
++    cnn_extractor: torch.nn.Module = None,
++    tau: float = 1.0,
++    W_q: torch.Tensor = None,
++    W_k: torch.Tensor = None,
++    W_v: torch.Tensor = None,
++    W_o: torch.Tensor = None
+ ) -> torch.Tensor:
+     """
+@@ -81,20 +85,16 @@
+     Returns: semantic_logits (C_semantic,)
+     """
++    device = ray_origin.device
+     m = len(source_poses)
+     
+-    # 1. Ray Definition
+-    direction = (query_points_j - query_points_i) / torch.norm(query_points_j - query_points_i)
+-    # Standard NeRF stratified sampling is used in practice [G].
+-    z_samples = torch.linspace(0.0, 1.0, num_samples, device=query_points_i.device)
++    # 1. Ray Sampling: z_k = k * step
++    z_samples = torch.arange(num_samples, device=device, dtype=ray_origin.dtype) * step
+     
+     # 2. Build 3D Contextual Space M
+-    M = torch.zeros(m, num_samples, feature_dim, device=query_points_i.device)
++    M = torch.zeros(m, num_samples, feature_dim, device=device)
+     
+     for i, (R, t) in enumerate(source_poses):
+-        dir_exp = direction.unsqueeze(0).expand(num_samples, -1)
+-        pi_exp = query_points_i.unsqueeze(0).expand(num_samples, -1)
+-        
+-        # r(z) = pi + z * direction
+-        r_z = pi_exp + z_samples.unsqueeze(1) * dir_exp  # (N, 3)
++        # r(z) = pi + z * d
++        r_z = ray_origin.unsqueeze(0) + z_samples.unsqueeze(1) * ray_direction.unsqueeze(0)  # (N, 3)
+         
+         # Warping: r*(z) = K * pi(R * r(z) + t)
+@@ -110,15 +110,9 @@
+     M_prime = torch.zeros_like(M)
+     
+-    W_q = nn.Parameter(torch.randn(feature_dim, feature_dim))
+-    W_k = nn.Parameter(torch.randn(feature_dim, feature_dim))
+-    W_v = nn.Parameter(torch.randn(feature_dim, feature_dim))
+-    W_o = nn.Parameter(torch.randn(feature_dim, feature_dim))
+-    
+     for i in range(m):
+         F_i = M[i]  # (N, C)
+-        
+-        Q = torch.einsum('nc,cd->nd', F_i, W_q)
+-        K_att = torch.einsum('nc,cd->nd', F_i, W_k)
+-        V = torch.einsum('nc,cd->nd', F_i, W_v)
++        Q = F_i @ W_q  # (N, C)
++        K_att = F_i @ W_k  # (N, C)
++        V = F_i @ W_v  # (N, C)
+         
+         dk = feature_dim // num_heads
+@@ -132,15 +126,13 @@
+         out_heads = torch.matmul(attn_weights, V_heads)
+         out = out_heads.transpose(0, 1).contiguous().view(num_samples, feature_dim)
+-        F_i_prime = torch.einsum('nc,cd->nd', out, W_o)
+-        
++        F_i_prime = out @ W_o
+         M_prime[i] = F_i_prime
+ 
+     # 4. Cross-View Sparse Attention & Semantic Ray Construction
+     # Compute weights w subject to 0 < w_i < tau/m and sum(w)=1 [S1]
+-    # Constraint projection is implemented via clamping and renormalization [G].
+-    raw_scores = torch.randn(m, device=M_prime.device)
++    raw_scores = torch.randn(m, device=device)
+     w_base = F.softmax(raw_scores, dim=0)
+     w = torch.clamp(w_base, min=1e-6, max=tau / m)
+-    w = w / w.sum()
++    w = w / w.sum()  # Project to simplex [G]
+     
+     # Aggregate features: s(z_k) = sum_i w_i * F'_i(r*(z_k))
+@@ -148,5 +140,4 @@
+ 
+     # 5. Semantic Field Rendering
+-    # Predict density sigma from Geometry-aware Network [S1]
+     sigma = geometry_network(s)  # (N,)
+     
+@@ -157,6 +148,5 @@
+     
+     # T(z_k) = exp(- sum_{k'=1}^{k-1} sigma(z_{k'}) * delta_{k'})
+-    T_prev = 1.0 - alphas[:-1]
+-    T = torch.cat([torch.tensor([1.0], device=sigma.device), torch.cumprod(T_prev, dim=0)])
++    T = torch.exp(-torch.cat([torch.zeros(1, device=device), torch.cumsum(sigma[:-1] * deltas[:-1], dim=0)]))  # (N,)
+     
+     # Render: S_hat(r) = sum T(z_k) * alpha_k * s(z_k)
+@@ -173,5 +163,5 @@
+ **Edge Cases and Pitfalls:**
+ *   **Precision:** The projection function $\pi(u)$ involves division by $u_z$. Ensure $u_z$ is not zero (ray parallel to image plane) to avoid division by zero. Add a small epsilon [G].
+-*   **Boundaries:** The reprojection $r^*(z)$ may fall outside the image boundaries of source views. The CNN extractor should handle out-of-bounds coordinates (e.g., via padding or clamping) [S1].
++*   **Boundaries:** The reprojection $r^*(z)$ may fall outside the image boundaries of source views. The CNN extractor should handle out-of-bounds coordinates (e.g., via padding or clamping) [G].
+ *   **Degenerate Input:** The method assumes known camera poses $(R, t)$ and calibration $K$ [S1].
+ 

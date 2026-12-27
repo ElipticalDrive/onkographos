@@ -1,0 +1,279 @@
+A framework for out-of-core and parallel execution - Replace CUDA.synchronize() with CuEvent-based synchronization by victorcamaraa · Pull Request #700 · JuliaParallel/Dagger.jl
+
+Replace CUDA.synchronize() with CuEvent-based synchronization by victorcamaraa · Pull Request #700 · JuliaParallel/Dagger.jl · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+victorcamaraa
+commented
+Apr 17, 2026
+Copy link
+Copy Markdown
+Replaces all CUDA.synchronize() device-wide barriers in CUDAExt.jl with CuEvent-based synchronization.
+The old approach issued a full cuDeviceSynchronize on every data movement and gpu_synchronize() call, stalling the CPU until the entire device was idle. The new approach records a CuEvent on the relevant stream and issues a GPU-side wait, so only the streams that actually share data are synchronized and the CPU is never blocked unnecessarily.
+The one exception is DtoH transfers, where the CPU genuinely needs to wait for data to arrive in host memory, those use CUDA.synchronize(ev), which is a CPU wait scoped to a single event rather than the full device.
+Changes
+_sync_with_context: captures caller's stream before context switch, replaces CUDA.synchronize() with CuEvent record + GPU-side CUDA.wait
+gpu_synchronize: captures user's ambient stream before context switch, same event pattern
+HtoD move: drops CUDA.synchronize() entirely — stream ordering is sufficient
+DtoH move: replaces full barrier with CUDA.synchronize(ev) scoped to the active stream
+DtoD same-device move: drops barrier — task graph ordering guarantees upstream completion
+DtoD cross-device move: replaces source-side barrier with a CuEvent that the destination stream GPU-waits on
+gpu_synchronize(::Val{:CUDA}): refactored to call gpu_synchronize(proc) per device for consistency
+Notes:
+These implementations were tested on a single GTX 1060 6GB; therefore, I was not able to test DtoD
+Debugging and partial implementation were assisted by Claude Sonnet 4.7 and Gemini
+jpsamaroo
+approved these changes
+Apr 21, 2026
+View reviewed changes
+jpsamaroo
+left a comment
+Copy link
+Copy Markdown
+Member
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Great work! I have some tweaks for you to make, but this otherwise is looking good!
+Comment thread
+ext/CUDAExt.jl
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+Comment thread
+ext/CUDAExt.jl
+Outdated
+CUDA.record(ev, stream())
+CUDA.synchronize(ev) # CPU waits ONLY for this stream to finish
+return adapt(Array, x)
+jpsamaroo
+Apr 21, 2026
+Copy link
+Copy Markdown
+Member
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+I don't think this is necessary - CUDA.synchronize() is a stream-local sync (it's the same as CUDA.synchronize(stream()).
+Comment thread
+ext/CUDAExt.jl
+function Dagger.move(from_proc::CPUProc, to_proc::CuArrayDeviceProc, x)
+with_context(to_proc) do
+arr = adapt(CuArray, x)
+CUDA.synchronize()
+jpsamaroo
+Apr 21, 2026
+Copy link
+Copy Markdown
+Member
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+These are necessary to ensure that x isn't modified before it's read into arr, I believe.
+Comment thread
+ext/CUDAExt.jl
+_x = Array{T,N}(undef, size(x))
+copyto!(_x, x)
+CUDA.synchronize()
+jpsamaroo
+Apr 21, 2026
+Copy link
+Copy Markdown
+Member
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Same with this function, this shouldn't be necessary.
+Comment thread
+ext/CUDAExt.jl
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+Comment thread
+ext/CUDAExt.jl
+Outdated
+Array(unwrap(x))
+end
+end
+end
+jpsamaroo
+Apr 21, 2026
+Copy link
+Copy Markdown
+Member
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Suggested change
+end
+end
+Comment thread
+ext/CUDAExt.jl
+Outdated
+Comment on lines
++269
+to
++271
+ev = CUDA.CuEvent()
+CUDA.record(ev, stream())
+CUDA.synchronize(ev)
+jpsamaroo
+Apr 21, 2026
+Copy link
+Copy Markdown
+Member
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+This could actually just be done as CUDA.synchronize(), we don't need an event here.
+Comment thread
+ext/CUDAExt.jl
+Outdated
+if from_proc == to_proc
+with_context(CUDA.synchronize, from_proc)
+return x
+jpsamaroo
+Apr 21, 2026
+Copy link
+Copy Markdown
+Member
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Suggested change
+Comment thread
+ext/CUDAExt.jl
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+Comment thread
+ext/CUDAExt.jl
+Outdated
+host_copy = with_context(from_proc) do
+ev = CUDA.CuEvent()
+CUDA.record(ev, stream())
+CUDA.synchronize(ev)
+jpsamaroo
+Apr 21, 2026
+Copy link
+Copy Markdown
+Member
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+This one also is probably just CUDA.synchronize()
+Replace CUDA.synchronize() with CuEvent-based synchronization
+7b6da27
+victorcamaraa
+force-pushed
+the
+CuEvent-sync
+branch
+from
+f45a3d2 to
+7b6da27
+Compare
+April 22, 2026 21:00
+jpsamaroo
+added 5 commits
+November 30, 2026 16:03
+Merge master while preserving current copy paths and host-visible eve…
+…
+291e9ec
+```
+…nt completion
+
+Current master already uses tracked events and copy streams for peer copies. Keep its allocation-lifetime and IPC guarantees. A GPU-side wait on an ambient stream cannot implement gpu_synchronize or protect a later consumer on a different stream; wait for the producer event on the CPU instead. Retain required host-transfer synchronization.
+
+Written by an AI agent on jpsamaroo’s review feedback.
+```
+Exercise cross-GPU copies with the existing greedy scheduling policy
+…
+ae201c3
+```
+The programmable cost-minimizing policy is named NaiveScheduler, as implemented since c8c9599. GreedyScheduler was never defined; the typo stopped multi-device CUDA and ROCm tests before exercising peer copies.
+
+Written by an AI agent on jpsamaroo’s review feedback.
+```
+Preserve kernel exception checks after event synchronization
+…
+7af7a07
+```
+CUDA5.0 and5.11 stream waits check pending kernel exceptions, while event waits do not. Check exceptions explicitly when a zero-argument API is available; otherwise preserve the public stream barrier. Disable event timing. Add an isolated-process GPU failure regression so older devices that trap cannot poison the rest of the suite. Happy/error-path source-bound probe6assertions pass; real GPU execution awaits CI. Event-substitution latency and allocation benefit over existing stream waits remains unverified; no cache added.
+
+Written by an AI agent on jpsamaroo’s review feedback.
+```
+Pass current cost metadata and task scopes to the naive scheduler
+…
+e5da4f8
+```
+The removed4argument estimator crashed newly enabled multiGPU tests. Preserve Argument positions, unwrap dependency modifiers, provide result-type-only metadata for unlaunched dependencies, and honor each task scope before ranking. Single-candidate scopes return directly; local planners avoid selfRPC. CPU regression prefailed withMethodError; patched wrapper/keyword/exact-scope/unlauncheddependency cases5assertions pass. Distributed andGPU execution pending.
+
+Written by an AI agent on jpsamaroo’s review feedback.
+```
+Keep naive placement uniform when rank-local cost metrics differ
+…
+1646d22
+```
+Uniform accelerations cannot rank tasks from per-rank pressure, transfer metadata, or random cost ties. Use canonical candidate order and task-UID rotation, retaining normal cost ranking for Distributed execution. Two-rank metadata-only control with opposite pressure maps chose[2,1] before; after, both ranks choose the same candidate and pass all3assertions each, including exact-scope preservation. No divergent tasks are launched.
+
+Written by an AI agent on jpsamaroo’s review feedback.
+```
+codecov
+Bot
+commented
+Dec 1, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Codecov Report
+❌ Patch coverage is 77.50000% with 9 lines in your changes missing coverage. Please review.
+✅ Project coverage is 64.43%. Comparing base (46f6315) to head (1646d22).
+Files with missing lines
+Patch %
+Lines
+ext/CUDAExt.jl
+0.00%
+7 Missing ⚠️
+src/datadeps/scheduling.jl
+93.93%
+2 Missing ⚠️
+Additional details and impacted files
+```
+@@            Coverage Diff             @@
+##           master     #700      +/-   ##
+==========================================
++ Coverage   64.35%   64.43%   +0.08%     
+==========================================
+  Files         126      126              
+  Lines       20191    20224      +33     
+==========================================
++ Hits        12993    13032      +39     
++ Misses       7198     7192       -6     
+```
+☔ View full report in Codecov by Harness.
+📢 Have feedback on the report? Share it here.
+🚀 New features to boost your workflow:
+❄️ Test Analytics: Detect flaky tests, report on failures, and find test suite problems.
+📦 JS Bundle Analysis: Save yourself from yourself by tracking and limiting bundle sizes in JS merges.
+This branch has not been deployed
+No deployments
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+2 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

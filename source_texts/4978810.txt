@@ -1,0 +1,804 @@
+Contribute to ParadiseEngine/ParadiseEngine development by creating an account on GitHub.
+
+Rendering.Pbr: GPU-driven culling — occlusion, LOD and instancing in one pass (#457) by quabug · Pull Request #464 · ParadiseEngine/ParadiseEngine · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+quabug
+commented
+Dec 1, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+Closes #457
+This is the whole of #457 in one PR: CPU-path instancing under occlusion and mesh levels of detail, then a GPU-driven path (persistent instance store, frustum culling per view, LOD selection, two-phase HZB occlusion, multi-draw), and a stress scene with measurements. It replaces the stacked PRs #458–#463, which are closed and point here. It touches 71 files (+5264 / −187), and each step is its own commit, so the history can be reviewed commit by commit.
+1. CPU path: instancing under occlusion, levels of detail (was #458)
+Indirect first instance. IRenderer.SupportsIndirectFirstInstance is requested from Dawn and in the browser shim, and is false by default.
+Instancing under occlusion. With occlusion on, batches stay batched. Instancing.CompactCulled adds each batch's surviving draws to its indirect record with atomicAdd. Depth priming and the main pass then draw each batch with one DrawIndexedIndirect. Without the feature, each original draw gets its own indirect draw, as before.
+Levels of detail.
+PbrMesh.Lods takes PbrMeshLod(primitives, screenSize); an empty level culls the instance.
+LodSelection picks the level from projected size, with bias, per-instance hysteresis and a forced level for debugging.
+Shadows choose their own level (ShadowBias).
+The PbrInstance stays the same object across a level switch, so motion history survives it.
+2. Persistent GPU instance store (was #459)
+Visible lists. Instanced shaders read instanceDraws[visibleInstances[SV_InstanceID]] (group 0 binding 2). CPU batches bind an identity list, so their images are unchanged. Custom instanced programs now need bindings 1 and 2.
+The GPU-driven path. GpuScene keeps one slot per instance and uploads only what changed. GpuDrivenFeature builds the frame's GpuDrivenFrameData.
+Settings. scene.Visibility.GpuDriven selects the path, and the rendering.gpuDriven feature switch turns it off. The CPU path stays the default, with no automatic threshold.
+Shaders. New GPU-driven variants: gpuCull, depthNormalPrepassGpu, shadowGpu and motionVectorsGpu.
+3. GPU frustum culling per view (was #460)
+Camera and shadows. The camera frustum test runs on the GPU (gpuIntersectsFrustum). Shadow.CullGpu culls every slot against every shadow view.
+Packed tables. The mesh, level, level-group and group tables are packed into one uint4 buffer (gpuTables.slang, GpuTableOffsets). That keeps each cull pass within WebGPU's default of 8 storage buffers.
+4. GPU LOD selection (was #461)
+Selection on the GPU. gpuCull.slang selects each level from GpuMesh.lodSphere, with the same rules as LodSelection.
+Per-slot state. LodStateBuffer keeps hysteresis per slot: the camera level in bits 0–7, the shadow level in bits 8–15.
+5. Two-phase HZB occlusion (was #462)
+Pass order:
+Main.DepthPrime draws what was visible last frame (bit 16 of the level state).
+GpuDriven.DepthPyramid builds the depth pyramid.
+GpuDriven.CullOcclusion tests the rest against the pyramid.
+Main.DepthPrime.Late draws the newly visible instances.
+Interaction with CPU occlusion. OcclusionCullingFeature stays out of GPU-driven frames. Shadow views get frustum culling and LOD only, no occlusion.
+Dozen workaround. The pyramid texel reads in occluded() avoid a loop, because a loop hung Mesa Dozen while it compiled the pipeline. rendering.md documents why.
+6. MultiDrawIndexedIndirect fast path (was #463)
+New command. RenderCommandKind.MultiDrawIndexedIndirect (opcode 16), with IRenderer.SupportsMultiDrawIndirect false by default. The browser shim loops over drawIndexedIndirect.
+Explicit opt-in. It needs WebGpuRendererOptions.AllowUnsafeApis, which is off by default. That option creates Dawn's instance with allow_unsafe_apis and asks for feature 0x50031.
+DawnNative calls WebGPUSharp's internal instance constructors by reflection, with [DynamicDependency] for trimming.
+It doesn't use [UnsafeAccessor] because Coyote's rewriter crashes on those externs.
+Geometry pool. On such a device, rigid static primitives go into shared pages (GeometryPool; PbrPrimitive.VertexByteOffset and IndexByteOffset). Groups are numbered in draw order, so each run of groups sharing pipeline, material and buffers is one call.
+7. Stress scene and measurements
+Paradise.Rendering.Pbr.Benchmarks.
+The scene: up to 50,000 instances of 200 meshes, 3 levels each, 8 materials and a sun with 4 shadow cascades, rendered headless at 1280×720.
+It reports the renderer's CPU work, submit time, frame time and GPU pass timestamps.
+Run it with -f net11.0 -p:ParadiseProfiling=true.
+Results. The full table is in the project's README and on Rendering.Pbr: GPU-driven culling — occlusion culling, LOD and instancing in one pass #457. At 50,000 instances on an RX 6900 XT (WSL2, Dawn Vulkan over Mesa Dozen):
+Path
+Engine ms
+Submit ms
+Frame ms
+GPU passes ms
+Calls (scene + shadow)
+CPU path
+46.71
+89.72
+150.27
+14.22
+33280 + 1680
+CPU path, occlusion
+48.61
+204.18
+287.79
+16.38
+33280 + 1680
+GPU-driven
+4.73
+1787.07
+2336.72
+15.01
+601 + 2404
+GPU-driven, occlusion
+4.79
+2266.84
+2967.41
+16.25
+1202 + 2404
+GPU-driven, multi-draw
+4.95
+88.15
+129.85
+14.09
+27 + 108
+GPU-driven, occlusion, multi-draw
+4.65
+110.21
+161.28
+14.29
+54 + 108
+Renderer CPU work. It is about 10× lower on the GPU-driven path and nearly flat as instances grow.
+Dozen's indirect-call cost. On this host each indirect call through an instanced pipeline costs about 0.6 ms in Dozen. So the GPU-driven path pays off here only with multi-draw. The likely cause is that Dozen patches the first instance into each such call, because D3D12's SV_InstanceID excludes it.
+Structure of the GPU-driven code
+GpuDrivenFeature owns the instance store, the camera cull and the occlusion phases, and publishes GpuDrivenFrameData.
+GpuShadowCasters, owned by ShadowFeature, holds the GPU shadow cull and the caster pipeline. ShadowFeature keeps only the planning: it declares the cull for its planned views and draws each view's groups through it.
+GpuDrivenFrameData.DrawGroups is the one draw loop used by the main pass, depth priming, the prepass, motion vectors and the shadow views. It forms runs and chooses multi-draw.
+Each pass supplies only its pipeline per group, through a struct IGpuGroupPipelines, so the loop allocates nothing.
+The GPU draws stay inside the passes the CPU-path draws use, so a mixed frame needs no extra render passes.
+Known limitation
+No occlusion for the CPU-path instances in a GPU-driven frame. OcclusionCullingFeature stays off in such a frame. Skinned, dynamic, blended and alpha-tested instances, which stay on the CPU path, are therefore frustum-culled but not occlusion-culled. They still prime depth as occluders.
+This is documented in PbrVisibility.GpuDriven, GpuDrivenFeature, the Pbr README and rendering.md.
+Culling them against the depth pyramid is tracked in GPU-driven frames skip occlusion culling for the instances left on the CPU path #466.
+Tests (each GPU result checked against a CPU reference)
+VisibilityTests, InstancingTests, LodTests, MotionVectorsTests: the CPU path, run both with and without IndirectFirstInstance.
+GpuDrivenTests, GpuTablesTests, GpuLodTests, GpuOcclusionTests: the GPU-driven path.
+Visible lists, frustum results, levels frame by frame, the pyramid and each slot's occlusion decision are compared with CPU references.
+Images are compared with the CPU path and with unculled frames.
+GpuMultiDrawTests: multi-draw must match the plain path pixel for pixel; it skips where the adapter offers no multi-draw. The pool's ranges are tested too.
+MultiDrawIndirectTests (WebGPU): default devices refuse the command, and devices created with AllowUnsafeApis work.
+RenderCommandLayoutTests, plus the browser wire-contract and shim tests.
+Verified on WSL2 (RX 6900 XT, Dawn Vulkan over Mesa Dozen; multi-draw offered)
+The stack was merged with current main (#455, #456), with PARADISE_REQUIRE_GPU=1, on net11.0:
+Pbr.Test 410/410
+WebGPU.Test 110 passed, 1 Windows-only skip
+Sdf.Test 60/60
+Rendering.Test 207/207
+Architecture.Test 15/15
+Browser.Test 23/23
+Runtime.Test 30/30
+Ui.ImGui.Test 51 passed, 2 skips
+Assets.Textures.Test 22/22
+The WebGPU Coyote rewrite and its 200 iterations
+The full solution builds for net10.0 and net11.0 with warnings as errors. #458 was also verified on Apple M-series (Metal), Pbr 380/380.
+quabug
+added 14 commits
+December 1, 2026 21:15
+Rendering.Pbr: keep instancing under GPU occlusion, add mesh levels o…
+…
+250afd0
+```
+…f detail
+
+Towards #457
+
+- Request IndirectFirstInstance where the adapter offers it (Dawn and the
+  browser shim) and report it as IRenderer.SupportsIndirectFirstInstance.
+- With occlusion culling active, opaque instance batches stay batched: a
+  compute pass (Instancing.CompactCulled) copies each batch's surviving
+  instances into a culled instance buffer from the batch's first slot and
+  counts them into one indexed-indirect record per batch. Depth priming and
+  the main pass draw each batch with one indirect draw. Without the feature
+  batches fall back to one indirect draw per original draw.
+- PbrMesh.Lods adds levels of detail, selected per instance on the CPU by
+  projected size with hysteresis, a scene and per-instance bias and a
+  coarser shadow bias. The instance keeps its identity across levels, so
+  motion history survives a switch; a differing shadow level is drawn only
+  by shadow maps.
+```
+Rendering.Pbr: instanced shaders read instanceDraws through a visible…
+…
+af3bf2b
+```
+…-instance list
+
+Towards #457
+```
+Rendering.Pbr: GPU-driven instances from a persistent instance store
+…
+f289a59
+```
+scene.Visibility.GpuDriven moves eligible opaque instances into stable GPU slots, uploaded only
+when they change, and draws them with one indexed-indirect call per primitive and winding per
+pass, listed by a compute pass for the camera and the shadow casters.
+
+Towards #457
+```
+Rendering.Pbr: cull GPU-driven instances against the camera and every…
+…
+03a2a0b
+```
+… shadow view on the GPU
+
+GpuDriven.Cull tests each instance's bounds against the camera's frustum, and Shadow.CullGpu lists
+the instances each admitted shadow view keeps, cascades included, in place of the CPU caster test.
+The group tables travel packed in one buffer so each pass stays within eight storage buffers.
+
+Towards #457
+```
+Rendering.Pbr: select GPU-driven levels of detail on the GPU
+…
+99d5350
+```
+GpuDriven.Cull picks each slot's camera and shadow levels as LodSelection does, from level 0's
+bounding sphere, the scene's biases and forced level and the instance's bias, keeping hysteresis
+state per slot; shadow views cull at the shadow level it picked. GPU-driven instances no longer run
+the CPU selection.
+
+Towards #457
+```
+Rendering.Pbr: two-phase GPU occlusion against a depth pyramid for GP…
+…
+63892e2
+```
+…U-driven instances
+
+The first phase primes what was visible last frame; a hierarchical depth pyramid built from that depth
+culls the rest, and what it shows visible draws in a late priming pass and the main pass. This
+replaces the occluder depth pass for GPU-driven frames.
+
+Towards #457
+```
+Rendering: MultiDrawIndexedIndirect fast path for GPU-driven groups
+…
+8159a63
+```
+WebGpuRendererOptions.AllowUnsafeApis (off by default) creates Dawn's instance with allow_unsafe_apis,
+which exposes multi-draw indirect; IRenderer.SupportsMultiDrawIndirect reports it and the new
+MultiDrawIndexedIndirect command issues it through a P/Invoke. On such a device the PBR renderer pools
+rigid geometry into shared pages, numbers GPU-driven groups in draw order and draws each run of groups
+that share pipeline, material and buffers with one call.
+
+Towards #457
+```
+Merge remote-tracking branch 'origin/main' into pikibun/implement-457…
+…
+6c61faa
+```
+…-4c374e3f83c7
+```
+Merge branch 'pikibun/implement-457-4c374e3f83c7' into pikibun/457-st…
+…
+5388f71
+```
+…ep2-gpu-instance-store
+```
+Merge branch 'pikibun/457-step2-gpu-instance-store' into pikibun/457-…
+…
+e425d77
+```
+…step4-gpu-frustum-culling
+```
+Merge branch 'pikibun/457-step4-gpu-frustum-culling' into pikibun/457…
+…
+5e5f402
+```
+…-gpu-lod-selection
+```
+Merge branch 'pikibun/457-gpu-lod-selection' into pikibun/457-step6-t…
+…
+a7c3d6a
+```
+…wo-phase-occlusion
+```
+Merge branch 'pikibun/457-step6-two-phase-occlusion' into pikibun/457…
+…
+7c8a97b
+```
+…-step7-multi-draw
+```
+Rendering.Pbr: GPU-driven culling stress scene and its measurements
+…
+025429d
+```
+Paradise.Rendering.Pbr.Benchmarks renders up to 50,000 instances of 200 meshes with three levels of
+detail through the CPU path and the GPU-driven path, with and without occlusion and multi-draw, and
+reports the renderer's CPU work, submit time, frame time and GPU pass timestamps.
+
+Closes #457
+```
+quabug
+mentioned this pull request
+Dec 1, 2026
+Rendering.Pbr: GPU-driven culling — occlusion culling, LOD and instancing in one pass
+#457
+Closed
+quabug
+added 2 commits
+December 2, 2026 00:46
+Rendering.WebGPU: reach WebGPUSharp's instance constructors by reflec…
+…
+6582363
+```
+…tion, not [UnsafeAccessor]
+
+Coyote's rewriter, which the WebGPU Coyote runner applies to this assembly, fails on the empty bodies
+of [UnsafeAccessor] externs (ILProcessor.InsertBefore(null)). DynamicDependency keeps the constructors
+and Start under trimming.
+
+Towards #457
+```
+Merge branch 'pikibun/457-step7-multi-draw' into pikibun/457-stress-s…
+…
+5aadbfd
+```
+…cene
+```
+opencara
+Bot
+requested changes
+Dec 1, 2026
+View reviewed changes
+opencara
+Bot
+left a comment
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Reviewed by Claude Opus 5.5
+Summary
+1 important · 2 nits · 0 pre-existing
+The benchmark project does what the description says. One configuration check is missing, though. On adapters without indirect first-instance support, the three GPU-driven rows (without multi-draw) silently measure the CPU path but are still printed under their GPU-driven labels. I checked the code by reading only and built nothing, so the README's numbers are unverified.
+Findings
+[Important] src/Rendering/Paradise.Rendering.Pbr.Benchmarks/Program.cs:46-53: On adapters without indirect first-instance support, the GPU-driven rows print CPU-path numbers under GPU-driven labels.
+What the code does: Measure skips a configuration only when multi-draw is unsupported (if (configuration.MultiDraw && !backend.SupportsMultiDrawIndirect)). After that it always sets scene.Visibility.GpuDriven = configuration.GpuDriven.
+What the renderer does: PbrRenderer.cs:397 turns the GPU path off on these adapters without saying so: var gpuDriven = scene.Visibility.GpuDriven && ... && _renderer.SupportsIndirectFirstInstance;.
+Result: On such an adapter, the "GPU-driven" and "GPU-driven, occlusion" rows show CPU-path engine time and draw calls under the wrong labels. The multi-draw rows can be affected the same way, since multi-draw only runs on the GPU-driven path; they only escape when multi-draw itself is missing too. Nothing in the output tells the reader the numbers are wrong.
+Fix: Add a second check that matches the existing multi-draw one: when configuration.GpuDriven && !backend.SupportsIndirectFirstInstance, print the "not offered by this adapter" row and return null.
+[Nit] src/Rendering/Paradise.Rendering.Pbr.Benchmarks/README.md:42-43: The README says the results are "the median of 20 frames after 5 warm-up frames". The commands shown above it don't pass any frame options, so they use the defaults of 60 frames and 10 warm-up frames (README lines 19-20). Running them won't reproduce the table's method. Fix: add --frames 20 --warmup 5 to the command that produced the table.
+[Nit] src/Rendering/Paradise.Rendering.Pbr.Benchmarks/Program.cs:108: In Options.Parse, the loop for (var i = 0; i + 1 < args.Length; i += 2) drops a final flag that has no value without any warning. For example, --instances 50000 --only runs as if --only wasn't given. Fix: reject an odd number of arguments with an error.
+Open the interactive review map · 71 files · +5264 −187 · 4 findings
+opencara
+Bot
+requested changes
+Dec 1, 2026
+View reviewed changes
+opencara
+Bot
+left a comment
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Reviewed by Claude Opus 5.5
+Summary
+0 of 3 prior items resolved (1 important, 2 nits still open) · 0 new findings
+The only change since 025429d5e785 is a merge from the parent branch pikibun/457-step7-multi-draw. It brings in commit 6582363, which edits only src/Rendering/Paradise.Rendering.WebGPU/Internal/DawnNative.cs. That commit belongs to the stacked parent PR, so it's out of scope here. Nothing in the benchmark project changed, so the earlier feedback still applies. I reviewed by reading the code only and built nothing.
+Prior findings
+Still open: src/Rendering/Paradise.Rendering.Pbr.Benchmarks/Program.cs:46-53. The only skip check is if (configuration.MultiDraw && !backend.SupportsMultiDrawIndirect). After it, the code always sets scene.Visibility.GpuDriven = configuration.GpuDriven. On adapters without indirect first-instance support, PbrRenderer quietly falls back to the CPU path, so the GPU-driven rows show CPU-path numbers under GPU-driven labels. The fix is still to also skip when configuration.GpuDriven && !backend.SupportsIndirectFirstInstance and print the "not offered by this adapter" row.
+Findings
+[Nit] src/Rendering/Paradise.Rendering.Pbr.Benchmarks/README.md:42-43: still open. The README says the results are "the median of 20 frames after 5 warm-up frames". The commands shown don't pass --frames 20 --warmup 5, so they run with the defaults of 60 frames and 10 warm-up frames.
+[Nit] src/Rendering/Paradise.Rendering.Pbr.Benchmarks/Program.cs:108: still open. The loop for (var i = 0; i + 1 < args.Length; i += 2) still drops a final flag that has no value without a warning. For example, --instances 50000 --only runs as if --only wasn't given.
+quabug
+added 8 commits
+December 2, 2026 01:12
+Merge remote-tracking branch 'origin/main' into pikibun/implement-457…
+…
+a1dfd9b
+```
+…-4c374e3f83c7
+```
+Merge branch 'pikibun/implement-457-4c374e3f83c7' into pikibun/457-st…
+…
+836fb79
+```
+…ep2-gpu-instance-store
+```
+Merge branch 'pikibun/457-step2-gpu-instance-store' into pikibun/457-…
+…
+593ffa9
+```
+…step4-gpu-frustum-culling
+```
+Merge branch 'pikibun/457-step4-gpu-frustum-culling' into pikibun/457…
+…
+6016e4e
+```
+…-gpu-lod-selection
+```
+Merge branch 'pikibun/457-gpu-lod-selection' into pikibun/457-step6-t…
+…
+47aee63
+```
+…wo-phase-occlusion
+```
+Merge branch 'pikibun/457-step6-two-phase-occlusion' into pikibun/457…
+…
+836b62a
+```
+…-step7-multi-draw
+```
+Merge branch 'pikibun/457-step7-multi-draw' into pikibun/457-stress-s…
+…
+bb254c5
+```
+…cene
+```
+Rendering.Pbr.Benchmarks: target $(ParadiseTargetFrameworks), as ever…
+…
+271bc73
+```
+…y project now does
+
+Towards #457
+```
+opencara
+Bot
+requested changes
+Dec 1, 2026
+View reviewed changes
+opencara
+Bot
+left a comment
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Reviewed by Claude Opus 5.5
+Summary
+0 important · 0 nit · 0 pre-existing
+The prior [Important] finding is still open: 0 of 1 resolved. Since 5aadbfd69ce5 there is one merge from the parent branch pikibun/457-step7-multi-draw, which brings in the stacked parent PRs' changes and is out of scope here. There is also one commit for this PR, 271bc73. It moves Paradise.Rendering.Pbr.Benchmarks.csproj to <TargetFrameworks>$(ParadiseTargetFrameworks)</TargetFrameworks>, so it matches every other project and the new TargetFrameworkTests. It also adds -f net11.0 to the README's dotnet run commands, which a multi-target Exe needs. That change is correct, and Program.cs is untouched. The two earlier nits (the README's frame and warm-up counts, and a final flag with no value being dropped without a warning) are also unchanged. I reviewed by reading the code only and built nothing.
+Prior findings
+Still open: src/Rendering/Paradise.Rendering.Pbr.Benchmarks/Program.cs:46-53. The only skip check is still configuration.MultiDraw && !backend.SupportsMultiDrawIndirect, and after it the code always sets scene.Visibility.GpuDriven = configuration.GpuDriven. On an adapter without indirect first-instance support, PbrRenderer falls back to the CPU path without saying so, and the GPU-driven rows show CPU-path numbers. To fix it, also skip when configuration.GpuDriven && !backend.SupportsIndirectFirstInstance, and print the "not offered by this adapter" row.
+Findings
+None.
+quabug
+changed the title
+Rendering.Pbr: GPU-driven culling stress scene and its measurements
+Rendering.Pbr: GPU-driven culling — occlusion, LOD and instancing in one pass (#457)
+Dec 1, 2026
+quabug
+mentioned this pull request
+Dec 1, 2026
+Rendering.Pbr: keep instancing under GPU occlusion, add mesh levels of detail
+#458
+Closed
+This was referenced Dec 1, 2026
+Rendering.Pbr: GPU-driven instances from a persistent instance store
+#459
+Closed
+Rendering.Pbr: GPU frustum culling per view for GPU-driven instances, shadow cascades included
+#460
+Closed
+Rendering.Pbr: GPU level-of-detail selection for GPU-driven instances, matched against LodSelection
+#461
+Closed
+Rendering.Pbr: two-phase GPU occlusion against a hierarchical depth pyramid for GPU-driven instances
+#462
+Closed
+Rendering: MultiDrawIndexedIndirect fast path for GPU-driven groups, behind an explicit allow_unsafe_apis option
+#463
+Closed
+Rendering.Pbr.Benchmarks: skip GPU-driven rows the adapter can't run,…
+…
+56ae387
+```
+… reject a flag without a value
+
+- A GPU-driven configuration on an adapter without indirect first instance printed CPU-path numbers
+  under its GPU-driven label, since PbrRenderer falls back without saying so. It now prints the row
+  with the missing feature, as a missing multi-draw already did.
+- A trailing option with no value is an error instead of being ignored.
+- The README gives the exact commands behind its tables (--frames 20 --warmup 5).
+
+Towards #457
+```
+quabug
+commented
+Dec 1, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+Addressed in 56ae387:
+[Important] GPU-driven rows on adapters without indirect first instance. Measure now skips any GPU-driven configuration when !backend.SupportsIndirectFirstInstance, as it already did for multi-draw. It prints the row with the feature that's missing (indirect first instance not offered by this adapter or multi-draw indirect not offered by this adapter) instead of numbers. Multi-draw configurations are GPU-driven too, so they're covered.
+[Nit] README method. The README now shows the exact commands behind each table: --frames 20 --warmup 5, plus --instances 50000 --moving 1000 with the two --only filters for the moving-instances table.
+[Nit] Trailing flag. Options.Parse rejects an odd argument count, for example Option '--only' has no value., instead of ignoring the flag.
+Tested locally: the build passes with warnings as errors, --instances 1000 --only throws the error above, and a GPU-driven run on the RX 6900 XT still prints all four GPU-driven rows. This adapter offers indirect first instance, so I couldn't exercise the new skip row locally.
+opencara
+Bot
+approved these changes
+Dec 1, 2026
+View reviewed changes
+opencara
+Bot
+left a comment
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Reviewed by Claude Opus 5.5
+Summary
+0 important · 0 nit · 0 pre-existing
+The one open [Important] item from the last review is now fixed. Since 271bc73 there is one new commit, 56ae387, and it changes only the benchmark's Program.cs and README.md. I reviewed by reading the code and built nothing. Nothing to fix.
+Prior findings
+Fixed: src/Rendering/Paradise.Rendering.Pbr.Benchmarks/Program.cs:46-56. Measure now skips a GPU-driven configuration when !backend.SupportsIndirectFirstInstance, and prints the row with "indirect first instance not offered by this adapter". This matches the fallback condition in PbrRenderer.cs:397, so a GPU-driven row can no longer show CPU-path numbers without saying so. The skip runs before the multi-draw check, so a multi-draw row on an adapter missing both features names the more basic missing feature first.
+The earlier nits are also handled:
+Flag with no value: Options.Parse (Program.cs:113-116) now throws when a flag has no value, instead of quietly dropping it. The loop bound changed to i < args.Length, which is safe because the arguments are guaranteed to come in pairs.
+README counts: the README now shows the exact command behind the results, with --frames 20 --warmup 5, and the arguments used for the moving-instances table.
+Findings
+None.
+Pbr.Benchmarks: add Apple M3 Max (Metal) results to the README (#457)
+91679a4
+quabug
+commented
+Dec 1, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+Benchmark on Apple M3 Max (Metal)
+I ran Paradise.Rendering.Pbr.Benchmarks at 56ae387 on an Apple M3 Max (30-core GPU, 36 GB), macOS 26.6.2, Dawn on Metal, .NET 11:
+```
+dotnet run -c Release -f net11.0 -p:ParadiseProfiling=true --project src/Rendering/Paradise.Rendering.Pbr.Benchmarks -- --frames 20 --warmup 5
+```
+This adapter doesn't offer multi-draw indirect, so the tool printed "not offered by this adapter" for every multi-draw row. They're left out below.
+Static scene, 1280×720, median of 20 frames after 5 warm-up:
+Instances
+Path
+Engine ms
+Submit ms
+Frame ms
+GPU passes ms
+Scene calls
+Shadow calls
+12500
+CPU path
+7.33
+13.40
+30.94
+10.03
+8259
+1231
+12500
+CPU path, occlusion
+7.82
+17.91
+35.56
+12.52
+8259
+1231
+12500
+GPU-driven
+1.23
+1.99
+8.43
+6.88
+601
+2404
+12500
+GPU-driven, occlusion
+1.25
+2.61
+11.18
+8.26
+1202
+2404
+25000
+CPU path
+12.67
+24.47
+49.09
+16.97
+16620
+1465
+25000
+CPU path, occlusion
+14.46
+32.64
+60.43
+19.27
+16620
+1465
+25000
+GPU-driven
+1.48
+1.94
+12.61
+12.52
+601
+2404
+25000
+GPU-driven, occlusion
+1.73
+2.43
+13.91
+12.19
+1202
+2404
+50000
+CPU path
+27.14
+48.28
+96.53
+27.59
+33280
+1680
+50000
+CPU path, occlusion
+28.82
+63.59
+116.70
+31.46
+33280
+1680
+50000
+GPU-driven
+3.45
+2.31
+21.62
+20.45
+601
+2404
+50000
+GPU-driven, occlusion
+3.31
+2.51
+23.84
+20.12
+1202
+2404
+50,000 instances, 1,000 moving each frame (--instances 50000 --moving 1000, once with --only "CPU path" and once with --only GPU-driven):
+Path
+Engine ms
+Submit ms
+Frame ms
+GPU passes ms
+CPU path
+26.78
+47.28
+95.16
+26.87
+CPU path, occlusion
+29.22
+62.83
+116.61
+31.65
+GPU-driven
+6.72
+2.84
+26.34
+21.04
+GPU-driven, occlusion
+6.00
+3.25
+27.31
+19.92
+What this shows:
+The GPU-driven path wins on Metal without multi-draw. At 50k instances, submit falls from 48 ms to 2.3 ms and frame time from 97 ms to 22 ms (about 4.5×). Under Dozen the same path takes about 1.8 s to submit, which confirms that the per-indirect-call cost comes from Dozen, not from the renderer.
+The renderer's own CPU work falls about 8× (27 ms to 3.4 ms) and stays nearly flat as instances grow. Moving 1,000 instances adds about 3 ms of store uploads.
+GPU passes are shorter on the GPU-driven path here (20 ms against 28 ms at 50k). On the RX 6900 XT both paths took about the same time.
+Occlusion costs 1–3 ms on the GPU-driven path and up to 20 ms on the CPU path. The open field gives it little to reject.
+The README now has these results in a Metal section (91679a4).
+opencara
+Bot
+approved these changes
+Dec 1, 2026
+View reviewed changes
+opencara
+Bot
+left a comment
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Reviewed by Claude Opus 5.5
+Summary
+0 important · 0 nit · 0 pre-existing
+Since 56ae387 there is one new commit, 91679a4, and it only changes src/Rendering/Paradise.Rendering.Pbr.Benchmarks/README.md. It adds Apple M3 Max (Metal) results. I checked its claims against its own tables and they hold up:
+The engine's CPU work drops about 8× (27.14 → 3.45 ms).
+Submit time falls from 48 ms to 2.3 ms, and frame time from 97 ms to 22 ms.
+Moving 1,000 instances adds about 3 ms (3.45 → 6.72 ms).
+Occlusion costs 1–3 ms on the GPU-driven path and up to 20 ms on the CPU path (96.53 → 116.70 ms at 50,000).
+The note that the multi-draw rows are skipped matches how the tool handles a missing feature (Program.cs:46-56). I only read the code; I didn't build or run anything. Nothing to fix.
+Prior findings
+The previous review had no open [Important] findings.
+Findings
+None.
+quabug
+mentioned this pull request
+Dec 1, 2026
+GPU-driven frames skip occlusion culling for the instances left on the CPU path
+#466
+Open
+Rendering.Pbr: document that GPU-driven frames don't occlusion-cull t…
+…
+7a79f61
+```
+…he CPU path's draws
+
+OcclusionCullingFeature stays off in a GPU-driven frame, so instances left on the CPU path
+(skinned, dynamic, blended, alpha-tested) are frustum-culled but not occlusion-culled. Said in
+PbrVisibility.GpuDriven, GpuDrivenFeature, the Pbr README and rendering.md; the fix is #466.
+
+Towards #457
+```
+opencara
+Bot
+approved these changes
+Dec 1, 2026
+View reviewed changes
+opencara
+Bot
+left a comment
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Reviewed by Claude Opus 5.5
+Summary
+0 important · 0 nit · 0 pre-existing
+There is one new commit since 91679a4, 7a79f61, and it only changes documentation. It states the existing limitation that in a GPU-driven frame with occlusion on, instances left on the CPU path are culled against the camera's view but not against occluders. Those instances still help hide other objects, because they are drawn into the early depth pass. The commit adds this note in four places: docs/development/rendering.md:220-223, the remarks on GpuDrivenFeature (GpuDrivenFeature.cs:21-22), PbrVisibility.GpuDriven (PbrScene.cs:459-461) and the Pbr README.md:99-101. Each note points to the follow-up issue 466.
+The new text matches the rest of the PR's documentation. rendering.md already says that Main.DepthPrime draws the CPU path's occluders together with the GPU-driven instances. The README lists skinned, dynamic, blended and alpha-tested instances as staying on the CPU path, which matches the eligibility rule in the GpuDriven remarks: rigid, static, opaque and no alpha cutout. No code changed. I only read the diff; I didn't build or run anything. Nothing to fix.
+Prior findings
+The previous review had no open [Important] findings.
+Findings
+None.
+quabug
+added 2 commits
+December 2, 2026 03:13
+Rendering.Pbr: GPU shadow casters in their own class, one GPU-driven …
+…
+a0d0955
+```
+…draw loop
+
+- GpuShadowCasters owns what ShadowFeature did for GPU-driven instances: the Shadow.CullGpu pass,
+  its pipelines, uniforms, records and visible lists, the caster pipeline and the view projections.
+  ShadowFeature declares it for its planned views and draws a view's groups through it; it keeps
+  only the frame data, for planning and cascade bounds (703 -> 551 lines).
+- GpuDrivenFrameData.DrawGroups is the one loop the main pass, depth priming, prepass, motion
+  vectors and shadow views draw their groups with: it forms runs of groups sharing a pipeline,
+  buffers and (in the main pass) a material, binds them, and issues one multi-draw or one indirect
+  call per group. A pass supplies its pipeline per group through a struct IGpuGroupPipelines, so the
+  loop is specialised and allocates nothing.
+
+No behaviour change: Pbr.Test 410/410, and the stress scene's draw calls are unchanged.
+
+Towards #457
+```
+Merge remote-tracking branch 'origin/main' into pikibun/457-stress-scene
+7a7ed23
+opencara
+Bot
+approved these changes
+Dec 1, 2026
+View reviewed changes
+opencara
+Bot
+left a comment
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Reviewed by Claude Opus 5.5
+Summary
+0 important · 0 nit · 0 pre-existing
+The previous review had no [Important] findings, so nothing was outstanding. Two commits have landed since 7a79f61:
+a0d0955, a refactor. It moves the GPU-driven shadow-caster code out of ShadowFeature into a new GpuShadowCasters class. It also merges the five separate copies of the GPU-driven draw loop into one, GpuDrivenFrameData.DrawGroups.
+7a7ed23, a clean merge of main. It brings in the SDF header work from PR 465 and had no conflicts. That code is outside this PR, so I didn't review it.
+I compared the new shared loop with each copy it replaces, and the behaviour is the same:
+Main pass (SceneFeature.cs:150-151): runs still split when the pipeline, the material or the buffers change. The material is bound in group 2 only when it changes, and the indirect-draw count is still kept.
+Depth priming (SceneFeature.cs:145, PrimePipelines): no materials are passed, so runs don't split on material, just as with the old prime || check. A group that doesn't hide other objects still gets an invalid pipeline and is skipped.
+Prepass and motion vectors (PrepassFeature.cs:242, MotionVectorsFeature.cs:150): these keep the same pipeline and buffer checks. The new skip for an invalid pipeline does nothing here, because the pipeline chosen from a group's facing is always valid.
+Shadow views (GpuShadowCasters.cs:93-99): one fixed pipeline, with runs split on buffers only, as before. The dynamic offset per view, the shadow argument buffer and _gpu.GroupCount for the record offsets are all unchanged. Declare now checks gpu.Active itself and stores the frame data that Record reads. That data is always fresh when Record runs, because the atlas pass is created only on the same path that calls Declare (ShadowFeature.cs:173-176).
+Clean-up: ShadowFeature.Dispose calls _gpuCasters.Dispose(), which frees every resource the old method freed.
+The rendering.md changes match the new code. I only read the code; I didn't build or run anything. Nothing to fix.
+Prior findings
+The previous review had no [Important] findings.
+Findings
+None.
+Hide details
+View details
+quabug
+merged commit fad5c1e
+into
+main
+Dec 1, 2026
+17 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+quabug
+deleted the
+pikibun/457-stress-scene
+branch
+December 1, 2026 19:37
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

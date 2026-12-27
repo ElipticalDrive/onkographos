@@ -1,0 +1,271 @@
+A browser-based 3D DICOM viewer powered by C++20, WebAssembly, and WebGPU. Runs DICOM parsing, volume rendering, and on-device AI lung segmentation entirely client-side—no medical data uploads required. - feat: Volume texture + raymarch + window/level (issue #29) by nowead · Pull Request #31 · OmniMed3D/omnimed3d
+
+feat: Volume texture + raymarch + window/level (issue #29) by nowead · Pull Request #31 · OmniMed3D/omnimed3d · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+nowead
+commented
+Aug 18, 2026
+Copy link
+Copy Markdown
+Member
+Summary
+Replaces WebGPUDevice::renderFrame()'s clear-color-only pass with a real front-to-back raymarch: HU volume texture sampling, clinical window/level via a transfer-function LUT (4 baseline presets), and mask-overlay compositing in the same pass. Stands up the Slang shader toolchain (ADR-0002) and a minimal render-graph resource-state tracker (ADR-0001) for the first time -- both were previously Accepted decisions with no code behind them yet.
+Part
+engine (C++ / RHI / Vulkan / WebGPU)
+viewer (frontend web viewer)
+dicom-parser (shared DICOM parser library)
+ai-pipeline (Python / segmentation / inference)
+infra (Docker / deployment)
+docs / other
+Type
+feat — new feature
+fix — bug fix
+refactor — no functional change
+docs — documentation only
+chore — build/CI/tooling/config
+test — adding/modifying tests, no other production code changes
+(6 commits, feat/test/docs mixed -- see commit log; each independently reviewable.)
+Review notes
+6 commits:
+feat: add Slang volume raymarch shader and slangc build toolchain -- engine/shaders/, resolving slangc as an external host tool (vcpkg classic-mode install, find_program), compiling to both WGSL (consumed) and SPIR-V (generated for a future Vulkan backend, per ADR-0002), embedded as a constexpr C++ string header.
+feat: add a minimal ADR-0001 render graph (core::RenderGraph) -- a real resource-state tracker (not yet real barrier emission -- WebGPU/Dawn infers its own), with its own native ctest suite.
+feat: wire the WebGPU raymarch pipeline into WebGPUDevice -- pipeline/bind-group/sampler/LUT setup, auto-framed camera, setWindowLevel/setColormapPreset + WASM exports, mask texture now allocated eagerly in loadVolume() instead of lazily on the first mask slice.
+test: verify the raymarch pass renders real DICOM data end-to-end -- new Playwright visual-verification test; also fixes Playwright-on-Windows (real system Chrome via channel: "chrome", a Dawn/D3D12 DXC issue specific to Playwright's own bundled Chromium test build).
+docs: update engine docs for the volume raymarch pass -- PRD §5.3.1, viewer/README.md.
+test: verify the mask overlay actually composites (issue #29 DoD gap) -- found during pre-PR review that the repo's dummy ONNX fixture can never produce a non-background mask class (it's a static Concat of the input with itself across class channels, so argmax always picks class 0) -- a screenshot-diff test through the real Inference Worker path would have been a false pass for this DoD item. Added a test that calls engine_apply_mask_slice directly with synthetic non-zero class data instead, isolating the engine's own compositor (in scope here) from model quality (out of scope here).
+Scope: single dense 3D texture, no brick atlas/LOD (explicitly deferred per the roadmap); one fixed mask-highlight color, not a per-class palette (matches current one-model P0 scope); fixed auto-framed camera, no interactive controls yet (REQ-R06, separate viewer/ work).
+Testing
+ctest (engine) -- passing, including new RenderGraphTest (state-machine correctness, independent of any GPU).
+WASM rebuild -- clean; touching only the .slang source correctly triggers regeneration through the whole slangc → embed → relink dependency chain.
+npx playwright test -- 3/3 passing: existing data-pipeline test (unaffected by this change), new real-DICOM visual-render test (screenshot bytes differ before/after a real volume loads), new mask-overlay test (screenshot bytes differ before/after a synthetic mask class is applied).
+Manually verified in a real (non-headless) browser against real CT_small.dcm data -- actual CT anatomy renders with correct windowing (bone bright, soft tissue gray), not noise.
+Checklist
+Branch name and commit messages follow CONTRIBUTING.md conventions
+.clang-format applied (C++ changes) / black . applied (Python changes) -- N/A, no .clang-format config exists in this repo yet; C++ changes hand-matched to surrounding file style
+Synced against latest main, conflicts resolved
+Linked issue referenced below, if any (Closes #...)
+Closes #29 -- all 5 Definition-of-Done items are met (unlike the prior #21 PR, no item is left open here: volume sampling, front-to-back raymarch, window/level presets, real-DICOM visual verification, and mask-overlay visual verification are all done and reproducibly tested).
+nowead
+added 6 commits
+August 18, 2026 21:24
+feat: add Slang volume raymarch shader and slangc build toolchain
+…
+0a33ea0
+```
+- Add engine/shaders/CMakeLists.txt: resolves slangc via find_program
+  (vcpkg's classic-mode tools/shader-slang install as a hint, same
+  "external per-machine tool on PATH" pattern already used for emsdk),
+  compiles each .slang source to both WGSL and SPIR-V (ADR-0002), and
+  embeds the WGSL output as a constexpr C++ string header
+  (EmbedShader.cmake) so no runtime filesystem access is needed for
+  shaders at all.
+- Add engine/shaders/src/volume_raymarch.slang: full-screen-triangle
+  vertex stage, front-to-back Beer-Lambert raymarch fragment stage
+  sampling the HU volume texture and segmentation mask texture,
+  clinical window/level normalization, and mask-overlay compositing in
+  the same per-step loop (mask sampled via Load only, never
+  interpolated -- discrete class indices, same nearest-only rule PRD
+  5.3.1 mandates for the producer side's own upscaling).
+- Wire engine/shaders/ into the top-level build unconditionally (not
+  EMSCRIPTEN-gated -- slangc always runs on the host regardless of
+  target).
+
+This is ADR-0002's shader-source strategy actually wired into the
+build for the first time -- previously Accepted but never implemented
+(engine/shaders/src/ held only a .gitkeep).
+```
+feat: add a minimal ADR-0001 render graph (core::RenderGraph)
+…
+de0b427
+```
+Add core::RenderGraph: a resource-state tracker (declareResource/
+transition/currentState) that logs invalid transitions -- e.g. binding
+a texture for shader reads before anything ever wrote to it. Today
+(WebGPU only) this is bookkeeping and invariant-checking rather than
+real barrier emission, since WebGPU/Dawn infers its own resource
+transitions -- but it is the seam a second (Vulkan) backend's real
+logical-state -> barrier-value lookup table plugs into later, without
+touching call sites that already report through this class.
+
+Restructure core/ to the include/<name>/ convention already used by
+rhi/ (core/ was the flat-layout outlier, and had no headers at all
+before this). Add core_tests (native-only, ctest, hand-rolled
+assertions matching dicom-parser's no-framework style) covering the
+state-machine's valid/invalid transition rules independent of any GPU.
+
+This is ADR-0001's render graph actually implemented for the first
+time -- previously Accepted but core/ held only an empty placeholder
+namespace. Minimal by design (matches the roadmap's own "minimal
+functionality + correct invariants, not full features" principle for
+this step), not a general barrier-emitting graph yet.
+```
+feat: wire the WebGPU raymarch pipeline into WebGPUDevice
+…
+680dbdb
+```
+Replace WebGPUDevice::renderFrame()'s clear-only pass with the real
+raymarch pipeline (REQ-R02/R03, issue #29):
+
+- Render pipeline, bind group layout, and bind group built from the
+  compiled volume_raymarch.wgsl -- UBO (camera/AABB/ray/window/mask
+  params), volume texture + linear sampler, mask texture (Load only),
+  256x1 grayscale transfer-function LUT texture. Alpha blend
+  One/OneMinusSrcAlpha, matching Mini-Engine-reference's validated
+  premultiplied compositing.
+- loadVolume() now also allocates the mask texture eagerly (previously
+  lazy, on the first applyMaskSlice call) so the bind group always has
+  a valid mask texture view to reference -- WebGPU zero-initializes it,
+  so an all-background mask is already correct before any segmentation
+  slice arrives, preserving PRD 5.3.2's "volume renders immediately,
+  mask fills in progressively" decoupling model.
+- loadVolume() auto-frames a default camera and world-space AABB from
+  the volume's voxel dimensions + physical spacing -- world axes match
+  the canonical LPS convention issue #21 already normalizes to
+  upstream (X=Left, Y=Posterior, Z=Superior), so up=+Z puts patient-
+  Superior at the top of the frame. No interactive camera controls yet
+  (REQ-R06, separate not-yet-started viewer/ work).
+- rhi::Device gains setWindowLevel/setColormapPreset (4 baseline
+  clinical presets -- Lung/Bone/Soft Tissue/Brain, values sourced from
+  Mini-Engine-reference per PRD Appendix A's explicit instruction),
+  exported from main_wasm.cpp as engine_set_window_level/
+  engine_set_colormap_preset.
+- WebGPUDevice now reports resource-state transitions (volume/mask
+  texture writes and reads, swapchain use) through core::RenderGraph.
+- Add glm via FetchContent in rhi_webgpu's own CMakeLists.txt for
+  camera/projection math -- not vcpkg.json, since the wasm-windows
+  preset doesn't wire in vcpkg's toolchain file at all (only
+  windows-default/macos-default do); matches CLAUDE.md 7's own
+  "WASM-only deps use FetchContent" convention and Mini-Engine-
+  reference's identical glm block.
+```
+test: verify the raymarch pass renders real DICOM data end-to-end
+…
+2df58a5
+```
+Extend shell-mask-integration.spec.ts with a second test (issue #29
+DoD): screenshots the canvas before any volume loads (flat clear-color
+baseline) and after a real CT_small.dcm loads through the real Parse
+Worker -> Shell -> engine_load_volume path, then asserts the two
+screenshots' bytes differ. No pixel-decoding dependency needed -- a
+real difference in rendered output changes the encoded PNG bytes,
+byte-identical screenshots would mean the raymarch pass drew literally
+nothing different from the clear-only baseline.
+
+This is the first thing in this repo that asserts anything about what's
+actually on screen; no headless-Chrome screenshot tooling existed here
+before this (the one prior "verified with a screenshot" note was a
+manual, non-reproducible, one-off step).
+
+Fix playwright.config.ts for Windows along the way: Playwright's own
+bundled Chromium test build gets a WebGPU adapter with
+--use-angle=d3d11 but then fails device creation ("DynamicLib.Open:
+dxil.dll Windows Error: 87" deep in Dawn's D3D12 backend, despite
+dxil.dll/dxcompiler.dll being physically present next to that build's
+chrome.exe -- root cause not pinned down further). The real system
+Chrome install (channel: "chrome") does not hit this. Config now
+branches by process.platform -- macOS keeps the existing
+--use-angle=metal + bundled-Chromium path unchanged.
+
+viewer/package-lock.json changes are npm's own lockfile normalization
+from installing dependencies at the workspace root for the first time
+this session (to run the above), not a manual edit.
+```
+docs: update engine docs for the volume raymarch pass (issue #29)
+…
+4f32b52
+```
+- PRD 5.3.1 "Engine Integration Point": the render pass that samples
+  the volume/mask textures now exists (front-to-back raymarch,
+  window/level, mask overlay) -- was the last-named remaining gap.
+  Also notes the mask texture is now allocated eagerly in loadVolume()
+  rather than lazily on the first mask slice.
+- viewer/README.md: the "Any visual rendering" gap is resolved -- what
+  remains is interactive camera controls and a window/level UI
+  (REQ-R06 / roadmap step 8), not the render pass itself. Documents
+  the new visual-verification test and the Windows Playwright fix.
+
+CLAUDE.md and the local engine roadmap doc were also updated to match
+(slangc install instructions, WASM build no longer placeholder-only,
+step 6/7 marked complete) but both are gitignored, so those edits are
+local-only and not part of this commit.
+```
+test: verify the mask overlay actually composites (issue #29 DoD gap)
+…
+f1f70f0
+```
+Add a third e2e test asserting the mask overlay visually changes the
+rendered output. Found via manual pre-PR verification that the
+existing dummy ONNX fixture (tests/fixtures/generate-dummy-onnx.py) is
+a static Concat of the input with itself across all class channels --
+argmax always picks class 0 (background) by construction, so it can
+never exercise the real mask-overlay code path through the Inference
+Worker. A screenshot taken through that path was (correctly)
+byte-identical before/after "applying" an all-background mask, which
+would have been a false pass for this DoD item if left unchecked.
+
+This test instead calls engine_apply_mask_slice directly with
+synthetic non-zero class data, isolating exactly what the DoD asks
+about (does the engine's own compositor work) from model quality,
+which is out of scope here -- same direct-WASM-export pattern
+engine/tests/wasm_smoke/shell.html already used before Shell wiring
+existed. Visually confirmed via a saved screenshot before writing this
+test: a red highlight composites correctly over the synthetic mask
+region, positioned as expected.
+```
+nowead
+requested a review
+from hyuniverse
+August 18, 2026 12:49
+nowead
+self-assigned this
+Aug 18, 2026
+nowead
+added
+the
+enhancement
+New feature or request
+label
+Aug 18, 2026
+hyuniverse
+approved these changes
+Aug 18, 2026
+View reviewed changes
+nowead
+changed the title
+Feat: Volume texture + raymarch + window/level (issue #29)
+feat: Volume texture + raymarch + window/level (issue #29)
+Aug 18, 2026
+Hide details
+View details
+nowead
+merged commit 26333db
+into
+main
+Aug 18, 2026
+1 of 2 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+nowead
+mentioned this pull request
+Aug 18, 2026
+Feat: Volume texture + raymarch + window/level (REQ-R02/R03)
+#29
+Closed
+5 tasks
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+enhancement
+New feature or request
+2 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

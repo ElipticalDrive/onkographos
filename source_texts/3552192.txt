@@ -1,0 +1,139 @@
+Tensor Core Matrix Multiplication on the NVIDIA
+T4:
+A WMMA FP16 GEMM with Double Buffering,
+Compared Against cuBLAS
+Syed Tarteel Ejaz
+Lahore, Pakistan | syedtarteelejaz@gmail.com
+Code: github.com/19YearsOlds/61.-Tensor-Core-GEMM-WMMA-FP16-on-NVIDIA-T4
+November 2026
+Abstract. Matrix multiplication (GEMM) is the main cost in deep-learning workloads, and Tensor
+Cores are the hardware NVIDIA GPUs provide to speed it up. This report describes a from-scratch
+CUDA GEMM that uses the WMMA API with FP16 inputs and FP32 accumulation, in two forms: a
+baseline with one shared-memory buffer and a double-buffered version that overlaps loading the
+next tile with computing the current one. Both were verified against cuBLAS and benchmarked on a
+Tesla T4 (Turing, sm_75) in Google Colab at three matrix sizes. The kernels reach about 63–67% of
+cuBLAS throughput. On this GPU, double buffering gave no measurable gain over the single-buffer
+baseline. The report explains the design, states what the T4 can and cannot do (it has no hardware
+asynchronous copy), gives a likely reason for the flat result, and lists what would be tried next.
+Keywords: CUDA, Tensor Cores, WMMA, GEMM, FP16, double buffering, cuBLAS, Tesla T4,
+shared memory, GPU performance.
+1. Introduction
+Almost every layer in a neural network reduces to a matrix multiplication, so the speed of GEMM largely
+sets the speed and cost of training and inference. Vendor libraries such as cuBLAS are heavily tuned, and
+writing a kernel by hand is the best way to understand where that performance comes from. The goal of this
+project was to write a Tensor Core GEMM directly, add the two standard latency-hiding techniques (double
+buffering and asynchronous copies), and measure honestly how close it gets to cuBLAS.
+The main contributions are: (1) a readable WMMA GEMM in about 150 lines of CUDA with a tiling scheme
+that is explained in full; (2) a single source file that picks a hardware cp.async pipeline on Ampere-class
+GPUs (sm_80 and newer) and a register-prefetch pipeline on Turing; (3) a self-checking benchmark that
+compares correctness and speed against cuBLAS; and (4) a measured result, including a negative one, with a
+discussion of why.
+2. Background
+Tensor Cores and WMMA. Tensor Cores multiply small matrix tiles in a single hardware operation. CUDA
+exposes them through the WMMA API (mma.h), where the 32 threads of a warp cooperatively hold a 16x16
+tile (a fragment) and call mma_sync. Inputs here are FP16; the running sum is FP32, which is the usual
+mixed-precision choice because summing thousands of FP16 values would lose accuracy.
+The T4. The Tesla T4 is a Turing-generation GPU (compute capability 7.5) with a 70 W power limit. Its
+datasheet FP16 Tensor Core peak is 65 TFLOPS, but a 70 W part cannot hold full clocks under sustained
+matrix work, so real throughput is much lower. That is why this report compares against cuBLAS measured
+on the same card rather than against the datasheet number.
+Asynchronous copies. The cp.async instruction copies data from global to shared memory in the
+background without passing through registers. It was introduced with Ampere (sm_80). The T4 does not
+Tensor Core GEMM on the NVIDIA T4 - 1
+have it. On Turing, the closest equivalent is to issue the global loads into registers early, do the math, and
+only then write the registers to shared memory.
+3. Implementation
+The kernel computes C = A x B with A (MxK) and B (KxN) in FP16, row-major, and C in FP32. Dimensions
+must be multiples of 128 (M, N) and 32 (K).
+3.1 Tiling
+Each thread block computes a 128x128 tile of C and walks along K in steps of 32. A block has 256 threads (8
+warps) laid out 2x4; each warp owns a 64x32 sub-tile built from 4x2 WMMA fragments, so each thread
+holds 64 accumulator registers. Each thread moves two 16-byte vectors of A and two of B per k-tile.
+Shared-memory rows are padded by 8 halves, which reduces bank conflicts and keeps the row stride and
+fragment addresses valid for WMMA's alignment rules.
+3.2 Kernel versions
+v1 (baseline): load a tile into a single shared buffer, synchronise, compute, synchronise. The block waits for
+each load. v2 (double-buffered): two shared buffers. While the Tensor Cores work on one, the next tile is
+fetched for the other, with one barrier per k-tile. On sm_80+ the fetch is a real cp.async group with
+commit and wait; on sm_75 the fetch goes into registers first and is stored to the second buffer after the math.
+A compile-time check on __CUDA_ARCH__ selects the path, so one source file serves both.
+for (kt = 0; kt < K/32; kt++) {
+// v2, Turing path
+if (kt+1 < KT) load_next_tile_to_registers(kt+1);
+tensor_core_math(buffer[kt & 1]);
+if (kt+1 < KT) store_registers_to(buffer[(kt+1) & 1]);
+__syncthreads();
+// one barrier per tile
+}
+4. Experimental Setup
+Hardware and software: Tesla T4 (sm_75) on Google Colab, driver 580.82.07, compiled with nvcc using
+-O3 -arch=sm_75 and linked with cuBLAS. Reference: cublasGemmEx with FP16 inputs, FP32
+output, FP32 compute and tensor ops enabled. A row-major product is obtained by swapping the operands
+(CT = BT AT). Inputs: random values in [-0.5, 0.5]. Timing: CUDA events, 5 warm-up launches, then the
+mean of 50 launches. Throughput: 2MNK divided by time. Correctness: maximum absolute difference to
+the cuBLAS output divided by its largest magnitude, required to be below 1e-2. Sizes: square matrices of
+1024, 2048 and 4096.
+5. Results
+Size
+cuBLAS
+(ms / TFLOPS)
+v1 single buffer
+(ms / TFLOPS / % of cuBLAS)
+v2 double buffer
+(ms / TFLOPS / % of cuBLAS)
+1024
+0.088 / 24.48
+0.135 / 15.91 / 65.0%
+0.132 / 16.22 / 66.2%
+2048
+0.555 / 30.94
+0.877 / 19.59 / 63.3%
+0.881 / 19.51 / 63.1%
+4096
+6.157 / 22.32
+9.166 / 14.99 / 67.2%
+9.387 / 14.64 / 65.6%
+Table 1. Measured time, throughput and share of cuBLAS on a Tesla T4. All outputs passed the correctness check.
+Tensor Core GEMM on the NVIDIA T4 - 2
+Figure 1. Throughput of cuBLAS and the two kernels; labels show percent of cuBLAS.
+Both kernels land between 63% and 67% of cuBLAS at every size. The largest gap between v1 and v2 is 1.6
+percentage points (at 4096, in favour of v1), which is within what run-to-run variation on a power-limited
+GPU could produce. These figures come from a single Colab session, so they should be read as approximate.
+6. Discussion
+Why double buffering did not help. The expectation was that overlapping loads with math would hide
+memory latency. It did not show up in the measurements. A plausible explanation, which has not yet been
+confirmed with a profiler, is occupancy. v1 uses about 18.9 KB of static shared memory per block, so by
+shared memory alone three blocks can sit on one SM, and those blocks already hide each other's memory
+waits. v2 needs about 37.9 KB per block; two of them would need roughly 76 KB, more than the 64 KB
+available per SM on the T4, so only one block fits. The overlap inside a block is then largely cancelled by
+having fewer blocks to switch between. Confirming this would take occupancy and tensor-pipe utilisation
+counters from Nsight Compute.
+Why about 65% and not 100%. cuBLAS selects tile shapes per problem size and uses deeper pipelines and
+tuned low-level code. This kernel uses one fixed tile shape, stores accumulators from fragments straight to
+global memory (which is not an ideal access pattern), and uses padding rather than a swizzled
+shared-memory layout. The absolute throughput on the T4 (14–31 TFLOPS) is also far below the 65
+TFLOPS datasheet peak; the 70 W power limit is the likely cause, though this was not measured here.
+Asynchronous copies. Real cp.async could not be measured because the target GPU does not support it.
+The Ampere path is included in the source and was written to the documented instruction semantics, but it
+has not been run in this study.
+7. Limitations and Future Work
+Limitations: square, row-major problems only; sizes restricted to multiples of 128/128/32; no edge-tile
+handling; no alpha/beta scaling; one GPU model; one session of measurements without confidence intervals;
+the Ampere cp.async path untested. Planned next steps, in the order expected to matter most: (1) stage the
+output through shared memory for coalesced stores; (2) profile occupancy and the tensor pipe with Nsight
+Compute to test the explanation above; (3) try a three-stage pipeline and a smaller shared footprint so two
+blocks fit per SM; (4) use a swizzled shared-memory layout; (5) run the same source on an Ampere or newer
+GPU to measure the real cp.async benefit.
+Tensor Core GEMM on the NVIDIA T4 - 3
+8. Reproducibility
+The complete source (gemm.cu), a ready-to-run Colab notebook and a README are in the repository listed
+on the first page. To reproduce: open the notebook in Google Colab, select a T4 runtime, and choose Run all.
+The program prints the table in Section 5 together with the correctness check.
+References
+[1] NVIDIA. CUDA C++ Programming Guide, section on Warp Matrix Functions (WMMA). docs.nvidia.com/cuda.
+[2] NVIDIA. cuBLAS Library Documentation, cublasGemmEx. docs.nvidia.com/cuda/cublas.
+[3] Z. Jia, M. Maggioni, J. Smith, D. P. Scarpazza. Dissecting the NVIDIA Turing T4 GPU via Microbenchmarking.
+arXiv:1903.07486, 2019.
+[4] S. Markidis, S. W. D. Chien, E. Laure, I. B. Peng, J. S. Vetter. NVIDIA Tensor Core Programmability, Performance
+& Precision. arXiv:1803.04014, 2018.
+Tensor Core GEMM on the NVIDIA T4 - 4

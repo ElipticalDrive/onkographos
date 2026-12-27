@@ -1,0 +1,316 @@
+CUDA accelerated gradient boosted decision trees and random forests for NVIDIA GPUs. Fastest-growing tree. - perf(cuda): eliminate per-tree CUDA stream, arena malloc, host shrink_to_fit, and sync thrash by maxwbuckley · Pull Request #670 · MechaFauna-ai/Falcata
+
+perf(cuda): eliminate per-tree CUDA stream, arena malloc, host shrink_to_fit, and sync thrash by maxwbuckley · Pull Request #670 · MechaFauna-ai/Falcata · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+maxwbuckley
+commented
+Nov 28, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Collaborator
+Summary
+Eliminates per-tree host and CUDA lifecycle overhead across CUDATree and CUDASingleGPUTreeLearner (100% bit-identical):
+Persistent Learner-Owned cuda_tree_stream_ (cuda_tree.{hpp,cpp}, cuda_single_gpu_tree_learner.{hpp,cpp}):
+Creates one persistent blocking cuda_tree_stream_ per CUDASingleGPUTreeLearner (safe for multi-threaded RF forest_batched) and lends it to CUDATree with owns_cuda_stream_ = false, eliminating per-tree cudaStreamCreate/cudaStreamDestroy (standalone CUDATree still owns a stream; CUDATree(const Tree*) no longer creates an unused stream).
+Refcounted Chunked Device Arena for Retained cuda_leaf_value_ & Categorical Bitsets (cuda_tree.{hpp,cpp}, cuda_single_gpu_tree_learner.{hpp,cpp}):
+Adds CUDATreeDeviceSlab<T> / CUDATreeDeviceArena<T> (geometric 64 KiB → 1 MiB 32-byte-aligned append-only slabs, refcounted via std::shared_ptr<Slab> stored on CUDATree ahead of its CUDAVector views so trees safely outlive learner reset/teardown).
+Replaces per-tree cudaMalloc + sync cudaMemcpy in ShrinkHostVectorsAndReleaseDevice(), RebuildFromHostSplits(), and ReturnCategoricalArena() with arena bump-allocation + async stream-0 D2D copies.
+Eliminated Dummy new Tree(2, ...) & 16× Oversized Host resize + shrink_to_fit() Thrash (tree.{h,cpp}, cuda_tree.{hpp,cpp}, gbdt.cpp, rf.hpp):
+GBDT::TrainOneIter, GBDT::VectorTrainOneIter, and RF::TrainOneIter only construct the constant fallback Tree when tree_learner_->Train(...) is not invoked.
+Adds Tree(..., DeferredHostStorageTag, reserve_leaves) reserving last_tree_num_leaves_ capacity during BeforeTrain() overlap with zero memset(0), so CUDATree::ToHost() scatters directly via std::vector::assign() with zero shrink_to_fit() on the GPU-idle critical path.
+Adds pointer overload CUDATree::SyncNodeCountsFromPartition(const data_size_t*, int).
+Eliminated Redundant cudaMemset, SynchronizeCUDADevice(), and Feature-Source Uploads (cuda_tree.{cpp,cu}, cuda_column_data.cpp, cuda_device_levels.{hpp,cu}, cuda_single_gpu_tree_learner.{hpp,cpp}):
+Fuses root initialization (leaf_value[0], leaf_weight[0], leaf_parent[0]) directly into DeviceLevelResetKernel on the device_tree path (with lazy LaunchInitTreeRootKernel() fallback for non-device-tree/host/vector-leaf paths).
+Skips redundant SynchronizeCUDADevice() when device_tree_completed_ is true (blocking find_stream sync already covers stream 0, find_stream, tree_stream, and bynode_stream_).
+Caches host_device_level_feature_source_ + H2D upload keyed by (cuda_column_data(), column_view_generation()) and removes double SynchronizeCUDADevice() in CUDATree::AddPredictionToScore.
+Benchmarks (RTX 5090, 3-Pair Interleaved ABBA vs origin/master)
+18/21 steady pair wins (6/7 cells 3/3) and 18/21 train pair wins, 7/7 exact tree_md5:
+Cell
+off train (s)
+on train (s)
+train Δ
+wins
+off steady (ms)
+on steady (ms)
+steady Δ
+wins
+tree_md5
+covtype_shallow_nonquant_det
+0.6542
+0.6439
+-1.57%
+3/3
+3.4474
+3.3844
+-1.83%
+3/3
+exact match
+fraud_deep_fixed
+0.2840
+0.2812
+-0.99%
+3/3
+0.4996
+0.4915
+-1.62%
+3/3
+exact match
+covtype_deep_fixed
+1.3023
+1.2992
+-0.24%
+2/3
+3.1828
+3.1381
+-1.40%
+3/3
+exact match
+covtype_deep_stoch
+1.2363
+1.2294
+-0.56%
+3/3
+3.1752
+3.1526
+-0.71%
+3/3
+exact match
+numerai_v6_deep_stoch
+0.8137
+0.7942
+-2.40%
+3/3
+1.3575
+1.3491
+-0.62%
+3/3
+exact match
+higgs_deep_stoch
+0.8782
+0.8809
++0.31%
+2/3
+1.9862
+1.9807
+-0.28%
+3/3
+exact match
+year_deep_fixed
+0.5901
+0.5814
+-1.47%
+2/3
+1.1378
+1.1390
++0.11%
+0/3
+exact match
+Verification
+Clean Ninja CUDA (sm_120) build with -DUSE_WERROR=ON.
+tests/gates/lattice.py (*/quant, */quant-deep, */fixedpoint, categorical*/*, graph*/*): 65/65 cells green.
+pytest (test_cuda_device_tree*.py, test_cuda_categorical*.py, RF, DART, bagging, refit, linear, vector-leaf): 363 passed, 5 skipped, 0 failed.
+11-mode bit-identity & 25-booster lifecycle/refit/rollback/reset/predict/destroy stress test: 11/11 exact MD5, 0 leaks, 0 dangling pointers.
+cpplint: 0 errors across all 13 modified C++/CUDA files.
+Accepted caveats (re-review, 28 November 2026)
+Recorded so a later regression can be traced back here. Switch: none (no cuda_plan key; bisect to the merge commit). The same text is kept in docs/accepted-caveats.md.
+The tree-end device sync is dropped whenever the complete device tree finished and no prefill was launched.
+The argument is that the find-stream sync covers the legacy stream's tree-start work because every stream
+involved is blocking; a new non-blocking stream on that path would break it (selective trees keep the full
+sync for that reason).
+Defects involving this pull request that were fixed on the integration branch local/integ-649-671 (the stack lands through that branch; this branch alone does not contain these fixes unless a commit on it is named):
+cuda: single-thread multi-stream concurrent multiclass GBDT round execution (multiclass_concurrent) #656 + perf(cuda): indirect device-level graph parameters to eliminate CUDA graph key churn #667 / perf(cuda): eliminate per-tree CUDA stream, arena malloc, host shrink_to_fit, and sync thrash #670 / perf(cuda): async GPU compact-view prefill across device_tree and AsyncTreeStart #665 / cuda: tree-boundary fusion (robust_scale_async, discretize_root_sums, const_hess_no_write, grad_minmax_fuse) #653 / cuda: prescaled int64[2] + branchless lo/hi 32-bit ATOMS.ADD for deterministic non-quantized histograms (nonquant_fixed_prescale) #654 / cuda: parallel R3 live selective device loop with O(1) tie-free resolve & bitonic rank (selective_r3_device) #652 / cuda: batched level sparse histogram construct unlocking complete device_tree for sparse datasets (sparse_batched_level) #659 (06800cf5, 02653b92, d0b0c334, 88f65231, 57b42f2b, b00d7ed8, a0c52468): the concurrent multiclass path never filled the indirect graph parameters, and several launches ran on the legacy stream instead of the slot's stream. The asynchronous starts now build and launch device levels through TrainDeviceLevels' own helpers.
+perf(cuda): eliminate per-tree CUDATree and GBDT lifecycle thrash (W4…
+…
+4f64c67
+```
+…-B2)
+```
+chatgpt-codex-connector
+Bot
+commented
+Nov 28, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Codex Review Summary: ✅ Completed
+This comment shows the latest Codex review activity on this pull request.
+Review
+Status
+Commit
+Review trigger
+📝 Code Review
+✅ Completed 2026-11-28T11:17:05.560081Z
+4f64c67
+PR opened
+ℹ️ About Codex in GitHub
+Your team has set up Codex to review pull requests in this repo. Reviews are triggered when you
+Open a pull request for review
+Mark a draft as ready
+Comment "@codex review" or "@codex security review".
+Codex reacts with 👀 while any review is running, comments if it has suggestions, and reacts with 👍 once all reviews finish with no findings.
+fix(cuda): address W4-B2 review polish items and add lifecycle tests
+f7dd407
+maxwbuckley
+commented
+Nov 28, 2026
+Copy link
+Copy Markdown
+Collaborator
+Author
+Automated Code Review Summary (Claude + Codex)
+Reviewed origin/master..HEAD independently with both Claude and Codex (model_reasoning_effort="high"):
+Both Claude & Codex found 0 P0s and 0 confirmed correctness bugs — verified refcounted CUDATreeDeviceArena lifetime and member destruction order, borrowed cuda_tree_stream_ cleanup on finalization, DeferredHostStorageTag invariants across all paths, and stream ordering.
+P1/P2 polish (Claude + Codex):
+Add a dedicated regression test file (tests/python_package_test/test_cuda_tree_lifecycle.py) covering learner teardown/tree outliving learner, arena slab rollover + rollback/truncation, deferred root init on stumps & fallbacks, feature-source cache invalidation, and full-capacity leaf_parent_ sizing.
+Add exact-size allocation fallback on arena geometric-slab OOM.
+Preserve full num_leaves_ entries for leaf_parent_ across readback/shrink.
+Unify DeviceLevelResetKernel root-init gating on !tree->root_initialized() and use a process-wide atomic counter for column_view_generation_.
+Follow-up Commit (f7dd407f)
+include/Falcata/cuda/cuda_tree.hpp: Added exact-size aligned slab fallback on cudaErrorMemoryAllocation in CUDATreeDeviceArena::Allocate, CUDATree::root_initialized(), and kLeafParent leaf_entries = true.
+src/io/tree.cpp & src/io/cuda/cuda_tree.cpp: Preserved num_leaves_ entries for leaf_parent_ in DeferredHostStorageTag, ToHost(), and ShrinkHostVectorsAndReleaseDevice().
+include/Falcata/cuda/cuda_column_data.hpp, src/io/cuda/cuda_column_data.cpp, src/treelearner/cuda/cuda_single_gpu_tree_learner.cpp: Switched column_view_generation_ to a process-wide monotonic std::atomic<uint64_t> counter (NextColumnViewGeneration()) and gated reset-kernel root writes on cfg.whole_tree && !record_split_infos && !tree->root_initialized().
+tests/python_package_test/test_cuda_tree_lifecycle.py: Added 10 focused regression tests covering all lifecycle, arena rollover, stump/fallback root init, feature-source cache, and full-capacity leaf_parent_ invariants.
+Re-verification: -DUSE_WERROR=ON build clean, cpplint + ruff 0 errors, 10/10 test_cuda_tree_lifecycle.py passing, 65/65 lattice green on RTX 5090.
+This was referenced Nov 28, 2026
+cuda: tree-boundary fusion (robust_scale_async, discretize_root_sums, const_hess_no_write, grad_minmax_fuse)
+#653
+Merged
+cuda: single-thread multi-stream concurrent multiclass GBDT round execution (multiclass_concurrent)
+#656
+Merged
+BelixRogner
+mentioned this pull request
+Nov 28, 2026
+cuda: cancellation-free lean FP64 multiclass softmax (softmax_fp64_lean)
+#649
+Merged
+This was referenced Nov 28, 2026
+cuda: parallel R3 live selective device loop with O(1) tie-free resolve & bitonic rank (selective_r3_device)
+#652
+Merged
+cuda: prescaled int64[2] + branchless lo/hi 32-bit ATOMS.ADD for deterministic non-quantized histograms (nonquant_fixed_prescale)
+#654
+Merged
+cuda: batched level sparse histogram construct unlocking complete device_tree for sparse datasets (sparse_batched_level)
+#659
+Merged
+perf(cuda): async GPU compact-view prefill across device_tree and AsyncTreeStart
+#665
+Merged
+perf(cuda): indirect device-level graph parameters to eliminate CUDA graph key churn
+#667
+Merged
+BelixRogner
+commented
+Nov 28, 2026
+Copy link
+Copy Markdown
+Collaborator
+Reviewer-Session: 527491f6-be99-4f6c-a7f1-5b1ec8059223
+Reviewer-Family: gemini
+Reviewed-SHA: f7dd407
+Verdict: APPROVE
+Blocking Findings
+None.
+Non-Blocking Notes
+Minor phrasing nuance in the accepted caveat: The PR's accepted caveat states "The tree-end device sync is dropped whenever the complete device tree finished and no prefill was launched." In the code (if (!device_tree_completed_)), the tree-end device sync is actually dropped whenever device_tree_completed_ is true even when a compact prefill was launched (as noted in the inline comment "preserves prefetch_stream_ overlap"). This is safe because prefetch_stream_ (cudaStreamNonBlocking) uses its own prefill_pinned_ buffer + fill_done_event_alt_ rather than tree_start_uploads_ / tree_meta_batch_ (which upload exclusively on legacy stream 0 and are covered by blocking find_stream's cudaStreamSynchronize). The caveat's main warning — that adding a new non-blocking stream to tree-start uploads would break this invariant — is accurate and non-blocking.
+Arena slab retention on partial tree drops (DART / rollback_one_iter): Because CUDATreeDeviceArena is append-only per slab (up to 1 MiB), dropping individual trees while sibling trees in the same slab remain alive retains that slab until all trees referencing it are destroyed. Bounded to at most 1 MiB per active slab; acceptable trade-off for eliminating per-tree cudaMalloc/cudaFree.
+What I Checked
+Persistent stream & refcounted device arenas:
+Verified CUDASingleGPUTreeLearner creates one persistent blocking cuda_tree_stream_ (cudaStreamCreate), lends it to CUDATree with owns_cuda_stream_ = false, and destroys it in ~CUDASingleGPUTreeLearner(), while standalone CUDATree still owns and destroys its stream and CUDATree(const Tree*) avoids creating an unused stream.
+Verified CUDATreeDeviceSlab<T> / CUDATreeDeviceArena<T>: 32-byte-aligned bump allocation, geometric growth 64 KiB → 1 MiB, OOM fallback on cudaErrorMemoryAllocation (clearing sticky error via cudaGetLastError() before exact-size fallback), and member declaration order on CUDATree (retained_*_slab_ declared before CUDAVector views so views are destroyed before slab refcounts drop).
+Verified stream ordering for async D2D copies in ShrinkHostVectorsAndReleaseDevice() and ReturnCategoricalArena(): both run on legacy stream 0, strictly ordered after blocking cuda_tree_stream_ / find_stream and before the next tree's writes to the pooled buffer or categorical growth arena.
+Deferred host storage & kLeafParent readback:
+Verified Tree(..., DeferredHostStorageTag, reserve_leaves) leaves leaf_depth_ and leaf_value_ at size 1 (and leaf_values_vec_ at leaf_value_dim_), pre-reserves last_tree_num_leaves_ without zero-filling, and is consistent across Split*, ReplaySplitHostMirrors (UpdateLeafDepthOnSplit), ToHost (pooled + non-pooled), RebuildFromHostSplits, ShrinkHostVectorsAndReleaseDevice, and AsConstantTree.
+Verified changing CUDATreePooledLayout::kLeafParent to leaf_entries = true matches WholeActiveReadbackKernel (which reads layout.fields[field].leaf_entries dynamically) and preserves all num_leaves_ entries.
+Deferred root init, feature-source cache & sync removals:
+Verified defer_root_init (vec_num_targets_ <= 1 && root_sums_deferred_ && DeviceTreeRequested()), DeviceLevelResetKernel root writes (gated on cfg.whole_tree && !record_split_infos && !tree->root_initialized(), covering both quantized tree_leaf_value and non-quantized tree_leaf_value_zero), LaunchDeviceLevelGraph key inclusion of the three root pointers, and EnsureRootInitializedOnDevice() on all fallback/host paths.
+Verified CUDAColumnData::NextColumnViewGeneration() uses a process-wide monotonic std::atomic<uint64_t> across all 7 column-view mutation sites (including ResizeWhenCopySubrow), preventing pointer-reuse ABA, and ReleaseDeviceLevelGraphs() / SetupDeviceLevels() invalidate device_level_feature_source_valid_.
+Verified removing SynchronizeCUDADevice() in CUDATree::AddPredictionToScore (under async_tree_start) and LaunchAddPredictionToScoreKernel (retaining SynchronizeCUDAStream(nullptr) before freeing temporary restored structure/cat buffers): audited all callers (CUDAScoreUpdater, GBDT::UpdateScore, DART::DropTrees / Shrinkage / AddBias, RF, LinearTree LeafIndexOnDevice), confirming stream-0 ordering covers every subsequent kernel and !boosting_on_cuda_ immediately performs a stream-0 D2H copy.
+Verified skipping SynchronizeCUDADevice() when device_tree_completed_ is true: verified TreeStartUploads and TreeStartMetaBatch upload only on legacy stream 0, find_stream is blocking and synchronized inside TrainDeviceLevels, bynode_stream_ is joined to find_stream, and prefetch_stream_ uses independent prefill_pinned_ staging.
+Bit-identity, tests & caveats:
+Pure lifecycle/scheduling optimization; no algorithmic or floating-point order changes, so bit-identity holds unconditionally.
+Reviewed tests/python_package_test/test_cuda_tree_lifecycle.py: covers learner reset/teardown outliving trees, multi-slab rollover + rollback_one_iter for both numerical and categorical arenas, deferred root init on stumps and fallbacks, feature-source cache invalidation across feature_fraction / bagging / subsets / ResetTrainingData, and full-capacity leaf_parent_ + refit.
+This was referenced Nov 28, 2026
+cuda: all-FP32 quantized warp split finder (warp_find_fp32)
+#650
+Merged
+perf(cuda): complete device-tree PDL graph chain and L2-sized leaf-map warm-clear gate
+#666
+Closed
+Hide details
+View details
+BelixRogner
+merged commit 81d4c83
+into
+master
+Nov 28, 2026
+26 of 28 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+maxwbuckley
+added a commit
+that referenced
+this pull request
+Nov 29, 2026
+Merge master (#649 #652 #657 #658 #660 #661 #662 #664 #670, build #672-…
+…
+44fbf1d
+```
+…#675) into perf/cuda-w4b1-sub-find
+
+Conflicts in cuda_best_split_finder.cu: WarpFindBest's two bin loads keep
+#662's default-bin skip (t != skip_t) and read through #671's load_bin;
+the level launch keeps WarpFindDiscretizedActive() and its CHECK and takes
+#662's warp order / block-only launch (num_launch_tasks is gone).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+```
+maxwbuckley
+added a commit
+that referenced
+this pull request
+Nov 29, 2026
+Merge origin/master (57cbe23) into perf/cuda-l6-prefill-dt
+…
+1c1f317
+```
+Conflicts, all in the CUDA tree learner:
+- cuda_histogram_constructor.cpp: #657's pair_code5_flat_table marginal table against this PR's
+  BuildCompactMetaHost split. The table is built on the synchronous BuildCompactView path only, after
+  BuildCompactMetaHost; a prefill hit leaves compact_pair_num_marginals_ at 0 (the table is one buffer the
+  previous tree's constructs still read while the prefill runs), so the code-word epilogue takes its
+  table-free mode on prefilled trees.
+- cuda_histogram_constructor_kernels.cuh: #657's int EPILOGUE_MODE replaces bool EPILOGUE_FLAT in this
+  PR's ALL_ROWS (direct) code-word kernel instantiations and shape cache.
+- cuda_single_gpu_tree_learner.{cpp,hpp}: #670's cached device-level feature source (with its valid flag)
+  replaces this PR's copy of the same cache; InvalidatePrefillMeta clears the flag. The end-of-tree sync keeps
+  #670's skip for a completed device tree and this PR's stream-0 sync when a prefill was launched.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+```
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+2 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

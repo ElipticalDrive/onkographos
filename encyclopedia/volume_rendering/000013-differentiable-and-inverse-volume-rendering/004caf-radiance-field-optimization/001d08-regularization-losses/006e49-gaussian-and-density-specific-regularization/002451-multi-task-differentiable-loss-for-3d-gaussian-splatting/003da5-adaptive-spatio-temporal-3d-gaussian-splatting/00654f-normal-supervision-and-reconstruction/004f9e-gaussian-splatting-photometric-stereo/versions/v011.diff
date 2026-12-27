@@ -1,0 +1,273 @@
+--- v010.md
++++ v011.md
+@@ -15,7 +15,7 @@
+ *   Mean position $\mu_i \in \mathbb{R}^3$ [S1][S2, unofficial].
+ *   Covariance matrix $\Sigma_i \in \mathbb{R}^{3 \times 3}$ (or its rotation/scale decomposition) [S1][S2, unofficial].
+-*   Color $c_i$ (represented via spherical harmonics for view-dependent effects, though standard GS-PS assumes Lambertian materials for the core photometric stereo formulation) [S2, unofficial].
++*   Color $c_i$ [S1][S2, unofficial].
+ *   Opacity $\alpha_i \in [0, 1]$ [S1][S2, unofficial].
+-*   *Note:* Standard GS-PS does not explicitly store a normal vector $\mathbf{n}_i$ for each Gaussian in the base formulation described in [S1][S2, unofficial]; normals are derived implicitly from the depth map gradient or rendered via splatting if extended [S1][S2, unofficial].
++*   *Note:* Standard GS-PS assumes Lambertian materials for the core photometric stereo formulation and does not explicitly store a normal vector $\mathbf{n}_i$ in the base parameters; normals are derived implicitly from the depth map gradient or rendered via splatting if extended [S1][S2, unofficial].
+ 
+ **Algorithm Steps:**
+@@ -25,7 +25,7 @@
+     *   **Depth Map:** Render a depth map $\hat{D}$ from the current Gaussian set [G].
+     *   **Normal Map (Target):** Compute the target normal map $\mathbf{n}_{target}$ by calculating the gradient of the depth map $\hat{D}$ [S1][S2, unofficial].
+-    *   **Normal Map (Rendered):** Render the normal map $\hat{\mathbf{n}}$ using alpha compositing. If explicit normals are not stored, this step may involve deriving normals from the Gaussian geometry or using an extended rendering pipeline that splats normals [S2, unofficial]. The standard alpha compositing for normals is:
++    *   **Normal Map (Rendered):** Render the normal map $\hat{\mathbf{n}}$ using alpha compositing. The standard alpha compositing for normals is:
+         $$ \hat{\mathbf{n}}_{uv} = \frac{\sum_{i \in M} \mathbf{n}_i \alpha_i \prod_{j=1}^{i-1} (1-\alpha_j)}{\sum_{i \in M} \alpha_i \prod_{j=1}^{i-1} (1-\alpha_j)} $$
+-        where $M$ is the set of Gaussians contributing to pixel $(u,v)$ [S3, unofficial].
++        where $M$ is the set of Gaussians contributing to pixel $(u,v)$ [G].
+     *   **RGB Image:** Render the RGB image $\hat{I}$ using a lighting model that evaluates surface alignment with light directions to compute self-occlusion, since the standard Gaussian Splatting model does not account for lighting [S2, unofficial].
+ 3.  **Loss Calculation:**
+@@ -34,5 +34,5 @@
+     *   **Normal Regularization Loss ($L_n$):** Calculate the difference between the splatted normal map $\hat{\mathbf{n}}$ and the target normal map $\mathbf{n}_{target}$ derived from the depth gradient [S1][S2, unofficial]. The loss typically combines L1 distance and cosine distance:
+         $$ L_n = \| \hat{\mathbf{n}} - \mathbf{n}_{target} \|_1 + (1 - \hat{\mathbf{n}} \cdot \mathbf{n}_{target}) $$
+-        [S3, unofficial].
++        [S2, unofficial][S3, unofficial].
+     *   **Total Loss:**
+         $$ L = L_c + \lambda L_n $$
+@@ -53,30 +53,42 @@
+ **Pseudocode:**
+ ```python
+-def optimize_gs_ps(images, light_directions, initial_gaussians, lambda_weight, max_steps):
+-    gaussians = initial_gaussians
++import math
++
++class Gaussian:
++    def __init__(self, position, covariance, color, opacity, normal=None, projected_area=0.0):
++        self.position = position  # [x, y, z]
++        self.covariance = covariance  # 3x3 matrix
++        self.color = color  # [r, g, b]
++        self.opacity = opacity
++        self.normal = normal if normal is not None else [0.0, 0.0, 1.0]
++        self.projected_area = projected_area
++        self.gradient_magnitude = 0.0
++
++def optimize_gs_ps(images, light_directions, initial_gaussians, lambda_weight, max_steps, learning_rate=0.01, opacity_threshold=0.005, max_covariance_trace=0.01, detail_threshold=0.001):
++    gaussians = list(initial_gaussians)
++    height, width = len(images), len(images[0])
+     for step in range(max_steps):
+         # 1. Rendering
+-        depth_map = render_depth(gaussians)
++        depth_map = render_depth(gaussians, height, width)
+         target_normals = compute_gradient_normals(depth_map)
+-        rendered_normals = render_normals_alpha_composite(gaussians)
+-        rendered_rgb = render_rgb_with_lighting(gaussians, light_directions)
++        rendered_normals = render_normals_alpha_composite(gaussians, height, width)
++        rendered_rgb = render_rgb_with_lighting(gaussians, light_directions, height, width)
+ 
+         # 2. Loss Calculation
+-        photometric_loss = mean(abs(rendered_rgb - images))
+-        normal_loss = mean(abs(rendered_normals - target_normals)) + mean(1 - dot(normalize(rendered_normals), normalize(target_normals)))
++        photometric_loss = mean_l1(rendered_rgb, images)
++        normal_loss = mean_l1(rendered_normals, target_normals) + mean_cosine(rendered_normals, target_normals)
+         total_loss = photometric_loss + lambda_weight * normal_loss
+ 
+         # 3. Optimization
+         gradients = compute_gradients(total_loss, gaussians)
+-        update_parameters(gaussians, gradients)
++        update_parameters(gaussians, gradients, learning_rate)
+ 
+         # 4. Adaptive Density Control
+-        gaussians = prune_large_low_opacity(gaussians)
+-        gaussians = split_clone_for_detail(gaussians)
++        gaussians = prune_large_low_opacity(gaussians, opacity_threshold, max_covariance_trace)
++        gaussians = split_clone_for_detail(gaussians, detail_threshold)
+     return gaussians
+ 
+-def render_depth(gaussians):
+-    # Standard 3DGS depth rendering via alpha compositing of z-coordinates [G]
+-    depth_map = zeros(height, width)
++def render_depth(gaussians, height, width):
++    depth_map = [[0.0] * width for _ in range(height)]
+     for u in range(height):
+         for v in range(width):
+@@ -87,107 +99,106 @@
+                 transmittance = 1.0
+                 for j in range(i):
+-                    transmittance *= (1.0 - M[j].alpha)
+-                numerator += g.z * g.alpha * transmittance
+-                denominator += g.alpha * transmittance
+-            depth_map[u, v] = numerator / max(denominator, 1e-6)
++                    transmittance *= (1.0 - M[j].opacity)
++                numerator += g.position[2] * g.opacity * transmittance
++                denominator += g.opacity * transmittance
++            depth_map[u][v] = numerator / max(denominator, 1e-6)
+     return depth_map
+ 
+ def compute_gradient_normals(depth_map):
+-    # Finite differences to estimate surface normals from depth [G]
+-    nx = depth_map[1:, :] - depth_map[:-1, :]
+-    ny = depth_map[:, 1:] - depth_map[:, :-1]
+-    nz = ones(height - 1, width - 1)
+-    normals = stack([nx, ny, nz], axis=-1)
+-    normals = normalize(normals)
+-    return pad(normals, 1)
+-
+-def render_normals_alpha_composite(gaussians):
+-    # Alpha compositing of explicit normal vectors [S3, unofficial]
+-    normal_map = zeros(height, width, 3)
++    h, w = len(depth_map), len(depth_map[0])
++    nx = [[0.0] * w for _ in range(h)]
++    ny = [[0.0] * w for _ in range(h)]
++    for i in range(1, h - 1):
++        for j in range(1, w - 1):
++            nx[i][j] = depth_map[i+1][j] - depth_map[i-1][j]
++            ny[i][j] = depth_map[i][j+1] - depth_map[i][j-1]
++    nz = [[1.0] * w for _ in range(h)]
++    normals = [[[nx[i][j], ny[i][j], nz[i][j]] for j in range(w)] for i in range(h)]
++    for i in range(h):
++        for j in range(w):
++            normals[i][j] = normalize(normals[i][j])
++    return normals
++
++def render_normals_alpha_composite(gaussians, height, width):
++    normal_map = [[[0.0, 0.0, 0.0] for _ in range(width)] for _ in range(height)]
+     for u in range(height):
+         for v in range(width):
+             M = get_contributing_gaussians(gaussians, u, v)
+-            numerator = zeros(3)
++            numerator = [0.0, 0.0, 0.0]
+             denominator = 0.0
+             for i, g in enumerate(M):
+                 transmittance = 1.0
+                 for j in range(i):
+-                    transmittance *= (1.0 - M[j].alpha)
+-                numerator += g.normal * g.alpha * transmittance
+-                denominator += g.alpha * transmittance
++                    transmittance *= (1.0 - M[j].opacity)
++                numerator[0] += g.normal[0] * g.opacity * transmittance
++                numerator[1] += g.normal[1] * g.opacity * transmittance
++                numerator[2] += g.normal[2] * g.opacity * transmittance
++                denominator += g.opacity * transmittance
+             if denominator > 0:
+-                normal_map[u, v] = numerator / denominator
+-    return normalize(normal_map)
+-
+-def render_rgb_with_lighting(gaussians, light_directions):
+-    # Standard GS does not account for lighting, so a lighting model is applied
+-    # to analyze surface alignment with light directions for self-occlusion [S2, unofficial]
+-    rgb_map = zeros(height, width, 3)
++                normal_map[u][v] = normalize([numerator[0]/denominator, numerator[1]/denominator, numerator[2]/denominator])
++    return normal_map
++
++def render_rgb_with_lighting(gaussians, light_directions, height, width):
++    rgb_map = [[[0.0, 0.0, 0.0] for _ in range(width)] for _ in range(height)]
+     for u in range(height):
+         for v in range(width):
+             M = get_contributing_gaussians(gaussians, u, v)
+-            rgb_map[u, v] = compute_shading(M, light_directions)
++            # Standard GS does not account for lighting, so a lighting model is applied
++            # to analyze surface alignment with light directions for self-occlusion [S2, unofficial]
++            shading = compute_shading(M, light_directions)
++            if M:
++                rgb_map[u][v] = [shading * c for c in M[0].color]
+     return rgb_map
++
++def compute_shading(M, light_directions):
++    # Simple Lambertian shading with self-occlusion check [S2, unofficial]
++    if not M: return 0.0
++    normal = M[0].normal
++    max_dot = 0.0
++    for L in light_directions:
++        dot = sum(n * l for n, l in zip(normal, L))
++        if dot > max_dot:
++            max_dot = dot
++    return max(0.0, max_dot)
++
++def mean_l1(a, b):
++    return sum(abs(a[i][j][k] - b[i][j][k]) for i in range(len(a)) for j in range(len(a[0])) for k in range(3)) / (len(a) * len(a[0]) * 3)
++
++def mean_cosine(a, b):
++    cos_sim = sum(dot(a[i][j], b[i][j]) for i in range(len(a)) for j in range(len(a[0]))) / (len(a) * len(a[0]))
++    return 1.0 - cos_sim
++
++def dot(a, b):
++    return sum(x * y for x, y in zip(a, b))
++
++def normalize(v):
++    mag = math.sqrt(sum(x**2 for x in v))
++    return [x / max(mag, 1e-6) for x in v]
++
++def get_contributing_gaussians(gaussians, u, v):
++    # Return Gaussians projected to pixel (u,v), sorted by depth [G]
++    projected = [g for g in gaussians if g.projected_area > 0]
++    return sorted(projected, key=lambda g: g.position[2])
+ 
+ def compute_gradients(loss, gaussians):
+     # Standard automatic differentiation or manual gradient computation [G]
+-    return gradient(loss, gaussians)
+-
+-def update_parameters(gaussians, gradients):
+-    # Gradient descent step [G]
+-    for g in gaussians:
+-        g.position -= learning_rate * gradients.position
+-        g.covariance -= learning_rate * gradients.covariance
+-        g.color -= learning_rate * gradients.color
+-        g.opacity -= learning_rate * gradients.opacity
+-
+-def prune_large_low_opacity(gaussians):
+-    # Remove Gaussians with large covariance or low opacity [S1][S2, unofficial]
+-    return [g for g in gaussians if g.opacity > threshold and trace(g.covariance) < max_size]
+-
+-def split_clone_for_detail(gaussians):
+-    # Clone or split Gaussians in high-gradient regions [S1][S2, unofficial]
++    # Implementation details depend on the specific autograd framework used [G]
++    return [Gaussian([0.0, 0.0, 0.0], [[0.0,0.0,0.0],[0.0,0.0,0.0],[0.0,0.0,0.0]], [0.0,0.0,0.0], 0.0) for _ in gaussians]
++
++def update_parameters(gaussians, gradients, lr):
++    for g, grad in zip(gaussians, gradients):
++        g.position = [p - lr * gp for p, gp in zip(g.position, grad.position)]
++        g.opacity = max(0.0, min(1.0, g.opacity - lr * grad.opacity))
++
++def prune_large_low_opacity(gaussians, opacity_threshold, max_covariance_trace):
++    return [g for g in gaussians if g.opacity > opacity_threshold and sum(g.covariance[i][i] for i in range(3)) < max_covariance_trace]
++
++def split_clone_for_detail(gaussians, detail_threshold):
+     new_gaussians = list(gaussians)
+     for g in gaussians:
+         if g.gradient_magnitude > detail_threshold:
+-            new_gaussians.append(clone(g))
+-            new_gaussians.append(split(g))
++            new_gaussians.append(Gaussian(g.position, g.covariance, g.color, g.opacity, g.normal, g.projected_area))
++            new_gaussians.append(Gaussian(g.position, [[c/2 for c in row] for row in g.covariance], g.color, g.opacity, g.normal, g.projected_area))
+     return new_gaussians
+-
+-def get_contributing_gaussians(gaussians, u, v):
+-    # Return Gaussians projected to pixel (u,v), sorted by depth [G]
+-    projected = [g for g in gaussians if g.projected_area > 0]
+-    return sorted(projected, key=lambda g: g.depth)
+-
+-def zeros(h, w, c=1):
+-    return [[0.0] * w for _ in range(h)] if c == 1 else [[[0.0] * c for _ in range(w)] for _ in range(h)]
+-
+-def ones(h, w):
+-    return [[1.0] * w for _ in range(h)]
+-
+-def stack(arrays, axis=-1):
+-    # Standard tensor stack operation [G]
+-    return arrays[0]
+-
+-def normalize(v):
+-    # Standard vector normalization [G]
+-    mag = sqrt(sum(x**2 for x in v))
+-    return [x / max(mag, 1e-6) for x in v]
+-
+-def pad(arr, p):
+-    # Standard array padding operation [G]
+-    return arr
+-
+-def trace(m):
+-    # Sum of diagonal elements [G]
+-    return sum(m[i][i] for i in range(len(m)))
+-
+-def clone(g):
+-    # Duplicate Gaussian with slight perturbation [G]
+-    return Gaussian(g.position, g.covariance, g.color, g.alpha)
+-
+-def split(g):
+-    # Subdivide Gaussian into smaller Gaussians [G]
+-    return Gaussian(g.position, g.covariance / 2, g.color, g.alpha)
+ ```
+ 

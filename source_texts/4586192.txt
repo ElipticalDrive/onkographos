@@ -1,0 +1,324 @@
+Extensible, parallel implementations of t-SNE. Contribute to pavlin-policar/openTSNE development by creating an account on GitHub.
+
+Run the FFTW backend's transforms on multiple threads by pavlin-policar · Pull Request #299 · pavlin-policar/openTSNE · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+pavlin-policar
+commented
+Nov 17, 2026
+Copy link
+Copy Markdown
+Owner
+The FFTW backend computed every transform on a single thread regardless of n_jobs (point 1 of #285), and it rebuilt its plans and reallocated its buffers on every call. With FFTW installed, n_jobs > 1 therefore did nothing for the FFT, and builds with FFTW were up to 3.6× slower than the scipy fallback.
+This PR rewrites the FFTW backend so that it is the fastest option, by up to 1.8× on the gradient and 1.4× end to end over scipy.
+What changed
+Row and column passes, with work skipped. Each 2D transform is split into its row and column passes, the same way the scipy backend does it. The forward row pass skips the zero-padded half of the rows, and the inverse row pass skips the rows that are never read. That removes about a quarter of the transform work.
+Threading through OpenMP, not FFTW. Each pass is a batch of independent 1D transforms. It runs as chunks of transforms, each executed through one single-threaded plan with FFTW's thread-safe new-array execute functions, and spread across OpenMP threads. There are several chunks per thread, so a slow or busy core holds up the others less. Small grids use fewer threads (at least 64 transforms per thread), because a parallel region costs more than a few dozen short transforms.
+Plans and buffers are cached for the last grid size in each Python thread, so a call plans only when the grid size changes. Planning is serialized because FFTW's planner is not thread-safe. The 1D path caches its plans the same way and stays single-threaded.
+No new build dependency. Only libfftw3 is linked, so the build check in setup.py is unchanged.
+Docs: the README and installation notes now name scipy as the fallback and say when FFTW is faster.
+Why not FFTW's own threads (fftw3_threads)?
+I tried them first. With FFTW_ESTIMATE, the plans FFTW picks for 6–8 threads are often several times slower than its plans for 4 threads. For example, a 1134² transform pair took 12.1 ms on 8 threads and 3.9 ms on 4 (M1 Pro). The batched row/column plans had the same problem: up to 5× slower at 8 threads on some sizes.
+FFTW_MEASURE picks good plans but costs 0.1–3 s per grid size. A run passes through 60–106 grid sizes (table below), so whole runs took 1.6–3× longer than with scipy. Choosing the thread count per size by timing was also too expensive across that many sizes.
+Splitting the work into chunks scales steadily with threads and needs no tuning.
+Benchmarks
+Apple M1 Pro (8 performance + 2 efficiency cores), FFTW 3.3.11 and scipy 1.16.2 from conda-forge, Python 3.13. The three builds come from the same commit and differ only in the FFT backend. The order of the builds was rotated between rounds. Other processes were sampled every 15 s, and none ran heavily during the measurements.
+Gradient alone (estimate_negative_gradient_fft_2d, 20k points spread over the grid). Median of 3 rounds; rounds mostly agree within 8%. Grid side = 2 × interpolation points × boxes.
+grid side (interp. points)
+threads
+scipy
+FFTW (before)
+FFTW (this PR)
+this PR vs scipy
+120 (3)
+1
+1.8 ms
+1.9 ms
+1.7 ms
+1.07×
+120 (3)
+8
+2.6 ms
+1.8 ms
+1.7 ms
+1.55×
+600 (3)
+1
+16.8 ms
+18.0 ms
+14.4 ms
+1.16×
+600 (3)
+8
+11.3 ms
+17.7 ms
+7.3 ms
+1.53×
+1134 (3)
+1
+62.2 ms
+67.5 ms
+53.2 ms
+1.17×
+1134 (3)
+8
+33.3 ms
+67.0 ms
+18.1 ms
+1.84×
+1800 (3)
+1
+150.9 ms
+198.8 ms
+157.8 ms
+0.96×
+1800 (3)
+8
+68.2 ms
+198.2 ms
+43.1 ms
+1.58×
+3000 (3)
+1
+469.0 ms
+538.0 ms
+437.5 ms
+1.07×
+3000 (3)
+8
+170.1 ms
+535.6 ms
+105.6 ms
+1.61×
+6000 (3)
+1
+2276.5 ms
+2839.0 ms
+2320.3 ms
+0.98×
+6000 (3)
+8
+862.0 ms
+2783.1 ms
+531.9 ms
+1.62×
+1000 (5)
+1
+49.0 ms
+51.8 ms
+44.8 ms
+1.09×
+1000 (5)
+8
+31.3 ms
+51.8 ms
+18.4 ms
+1.70×
+5000 (5)
+1
+1501.2 ms
+2150.9 ms
+1815.6 ms
+0.83×
+5000 (5)
+8
+594.4 ms
+2148.7 ms
+363.0 ms
+1.64×
+Whole runs (250 early-exaggeration + 500 standard iterations, PCA initialization, fixed affinities). Mean of 2 rounds. "Grid sizes visited" comes from tracing the grid size at every iteration.
+data (cells)
+ints_in_interval
+dof
+n_jobs
+grid sizes visited
+scipy
+FFTW (before)
+FFTW (this PR)
+this PR vs scipy
+Macosko (44,808)
+1
+1
+8
+68 (up to 1134²)
+19.2 s
+27.5 s
+15.0 s
+1.28×
+Macosko (44,808)
+1
+1
+1
+68 (up to 1134²)
+52.4 s
+51.7 s
+47.6 s
+1.10×
+Macosko (44,808)
+1
+0.5
+8
+60 (up to 882²)
+18.5 s
+23.2 s
+14.8 s
+1.25×
+Macosko (44,808)
+1
+0.5
+1
+60 (up to 882²)
+46.4 s
+48.0 s
+45.9 s
+1.01×
+Macosko (44,808)
+0.5
+1
+8
+102 (up to 2340²)
+42.6 s
+96.6 s
+30.1 s
+1.41×
+Macosko (44,808)
+0.5
+1
+1
+102 (up to 2340²)
+112.9 s
+121.1 s
+105.6 s
+1.07×
+Macosko (44,808)
+0.5
+0.5
+8
+87 (up to 1782²)
+36.8 s
+66.3 s
+27.8 s
+1.32×
+Macosko (44,808)
+0.5
+0.5
+1
+87 (up to 1782²)
+84.0 s
+93.1 s
+81.8 s
+1.03×
+Zheng (250,000)
+1
+1
+8
+75 (up to 1248²)
+71.7 s
+80.9 s
+63.1 s
+1.14×
+Zheng (250,000)
+0.5
+1
+8
+106 (up to 2496²)
+99.8 s
+152.7 s
+82.1 s
+1.22×
+The final KL divergence agrees across the three builds to within 0.08%. Gradients agree with the scipy backend to within 5e-12 relative difference, in both 1D and 2D.
+Where it does not win: on a single thread with the largest grids (1800² and up), scipy's pocketfft is still slightly faster on the gradient: 4% at 1800², 2% at 6000² and 17% at 5000² with 5 interpolation points. End to end on one thread, this PR is still even with scipy or up to 10% faster, because those grids are only part of a run.
+Testing
+The full test suite passes with the FFTW backend: 289 passed, 22 skipped.
+A new test checks that the 2D gradient does not depend on the thread count. It uses grids large enough to split into uneven chunks at 1, 2, 3 and 8 threads, and the scipy backend passes it too.
+The existing concurrency test, with embeddings optimized in several Python threads at once, covers the plan cache.
+Not tested: Windows and Linux builds. The repository has no CI here, and the build check and linking are unchanged from before.
+Addresses #285. The scipy backend gained threaded transforms in 5a1d977; with this PR, both backends use n_jobs.
+pavlin-policar
+and others
+added 2 commits
+November 17, 2026 20:54
+perf: run the FFTW backend's transforms on multiple threads
+…
+baed1c7
+```
+The FFTW backend computed every transform on one thread whatever n_jobs
+was, rebuilt its plans and reallocated its buffers on every call, and
+transformed the full 2d grid where half the input is padding and three
+quarters of the output is discarded.
+
+- Split each 2d transform into its row and column passes, as the scipy
+  backend does. The forward row pass then skips the zero half of the
+  rows and the inverse row pass skips the rows that are never read,
+  about a quarter of the work.
+- Each pass is a batch of independent 1d transforms. Run it as chunks
+  of transforms, each through one single-threaded plan with FFTW's
+  thread-safe new-array execute functions, spread across OpenMP
+  threads. FFTW's own threading is not used: with FFTW_ESTIMATE, the
+  plans it picks for 6-8 threads are often several times slower than
+  for 4 (a 1134-point grid took 17.6 ms on 8 threads, 5.8 ms on 4, on an
+  M1 Pro), and finding a good one by measurement costs more than the
+  optimization itself as the grid grows through dozens of sizes. Split
+  into chunks, the transforms scale monotonically. Small grids run on
+  fewer threads, since a parallel region costs more than a few dozen
+  short transforms.
+- Keep the plans and buffers for the last grid size in each thread, as
+  the scipy backend does with its buffers, so a call plans and allocates
+  only when the grid size changes. Planning is serialized, since FFTW's
+  planner is not safe to call concurrently.
+- Cache the 1d plans the same way; the 1d transforms stay on one thread.
+
+This needs no library beyond libfftw3, so the build check is unchanged.
+
+A test checks that the gradient does not depend on the thread count,
+with grids large enough to split into uneven chunks on every count.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+docs: describe when FFTW is faster than the scipy fallback
+…
+26ce020
+```
+The installation notes still named numpy as the fallback FFT and said
+FFTW only mattered for millions of points. The fallback is scipy's FFT,
+and with the FFTW backend now running on multiple threads the difference
+shows mostly with n_jobs > 1 and large interpolation grids.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Hide details
+View details
+pavlin-policar
+merged commit 8e43aec
+into
+master
+Nov 18, 2026
+16 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+pavlin-policar
+deleted the
+fftw-threaded-backend
+branch
+November 18, 2026 08:16
+pavlin-policar
+mentioned this pull request
+Nov 18, 2026
+Multi-thread in FFT doesn't work
+#285
+Closed
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

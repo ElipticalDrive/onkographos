@@ -1,0 +1,145 @@
+# Neural Rendering on Apple Silicon
+
+A small neural network that turns a cheap, flat, game-style frame into a path-traced-looking
+one, live, on a Mac. Trained on self-made Blender data, exported to Core ML, and shown in a
+Metal viewer with a "how much neural" slider. Think of it as a hobby-sized version of the idea
+behind DLSS-style neural rendering: the game engine draws the skeleton, the network paints the
+flesh.
+
+![Rasterized input vs neural rendered vs path-traced reference](docs/images/hero.png)
+
+Left: what the GPU actually drew, flat colours and hard shadows. Middle: the network's output,
+26 ms later on the Neural Engine. Right: the path tracer's answer, which took seconds.
+The network has never seen this scene; it is a held-out test scene.
+
+## What the network does
+
+The rasterizer only knows each object's colour, shape, position and material *type*. The
+network is given exactly that (colour, normal, depth, object-space position, material id) and
+has to paint in everything the path tracer would compute: textures, bump detail, soft
+shadows, bounce light, reflections.
+
+![Four-panel comparison with the difference panel](docs/images/four_panel.png)
+
+![Second example](docs/images/example3.png)
+
+The fourth panel is the amplified difference between input and output, "what the network
+added". Structured materials (checker, tiles, wood grain) are reproduced almost exactly.
+Noise-based ones (marble floor, rust) come out flat: a 6.6 M-parameter network cannot memorise
+a random noise field, which is itself a useful finding.
+
+## Numbers
+
+On 240 frames from 15 scenes the network never trained on:
+
+| | rasterized input | neural output |
+|---|---|---|
+| PSNR vs path tracer | 23.5 dB | 29.5 dB |
+| LPIPS vs path tracer (lower is better) | 0.288 | 0.098 |
+
+Inference at 512 × 512 on an M4 Pro, fp16 Core ML:
+
+| compute units | ms / frame |
+|---|---|
+| Neural Engine | 26 |
+| GPU | 50 |
+| CPU | 115 |
+
+Model: 6.6 M parameters, deterministic U-Net (no noise input, same frame in → same frame out).
+Training: 32k steps, about 10 hours on the M4 Pro GPU (quality plateaued after ~22k). Data:
+2,000 image pairs from 100 procedural scenes, rendered in Blender (Eevee for the input, Cycles
+for the target), about 1.5 hours.
+
+## How this relates to DLSS 5
+
+Nvidia's DLSS 5 ("3D-Guided Neural Rendering", Gamescom 2026) is the same idea at
+production scale: the engine renders geometry and a cheap frame, a deterministic network
+repaints lighting and materials every frame, and the developer gets intensity sliders and
+masks. The public description (see [`docs/REFERENCES.md`](docs/REFERENCES.md) for sources)
+lines up with this project like so:
+
+| | DLSS 5 | this project |
+|---|---|---|
+| Model | one-step pixel-space diffusion transformer, 148 M params, FP8 | U-Net, 6.6 M params, fp16 |
+| Runtime inputs | colour frame + motion vectors | colour frame + G-buffers (albedo, normal, depth, object coords, material id) |
+| G-buffers | used as training-time supervision | used as runtime inputs |
+| Temporal stability | motion vectors + carried state | none yet (single frame) |
+| Deterministic | yes | yes |
+| Controls | structure / tone intensity, semantic masks | intensity slider, object masks |
+| Hardware | RTX 50 tensor cores, up to 4K | M4 Pro Neural Engine, 512² in 26 ms |
+
+Sources: [NVIDIA Research](https://research.nvidia.com/labs/adlr/DLSS5/),
+[NVIDIA GeForce News](https://www.nvidia.com/en-us/geforce/news/dlss-5-3d-guided-neural-rendering/),
+[igor'sLAB](https://www.igorslab.de/en/dlss-5-gamescom-2026-3d-guided-neural-rendering/),
+[Jon Peddie Research](https://www.jonpeddie.com/news/dlss-5-moves-ai-into-rendering/),
+[Back2Gaming](https://www.back2gaming.com/features/nvidia-dlss-5-technical-preview-3d-guided-neural-rendering/),
+[TechTimes](https://www.techtimes.com/articles/326364/20260902/dlss-5-benchmarks-use-6x-frame-multiplier-rtx-5070-actually-renders-44-fps.htm).
+
+This is not a reimplementation of Nvidia's system. It is a from-scratch miniature of the
+principle, small enough to train and run on a laptop, with the temporal part and the scale
+being the real gaps.
+
+## Why it works on an M4 Pro
+
+- **Neural Engine** runs the whole network: only plain ops (convs, GroupNorm, SiLU),
+  fixed 512² fp16 input, preprocessing baked into the graph. 26 ms per frame, measured
+  from Swift with zero-copy Metal buffers on both sides.
+- **GPU** did everything else: Cycles path tracing for the ground truth (Metal backend,
+  2.5 s per frame), the Eevee input renders, PyTorch training via MPS (1 s per step, bf16),
+  and the viewer's own raster and composite passes at 40 fps alongside inference.
+- **24 GB unified memory** held training, the perceptual loss network and the data loaders
+  without tiling. Time was the constraint, not memory.
+
+Details, limits and the Metal 4 path in [`docs/APPLE_SILICON.md`](docs/APPLE_SILICON.md).
+
+## How it works
+
+Full walkthrough in [`docs/HOW_IT_WORKS.md`](docs/HOW_IT_WORKS.md). The short version:
+
+```
+Blender scene (procedural props, flat "input" materials + rich "target" materials)
+   ├─ Eevee, GI off  → rgb, albedo, normal, depth, object coords, material id   (input, 14 ch)
+   └─ Cycles         → path-traced ground truth                                 (target)
+                 ↓ PyTorch / MPS: U-Net predicts target − input, L1 + VGG perceptual loss
+                 ↓ coremltools: fp16 ML Program, fixed 512² input, preprocessing baked in
+Swift + Metal viewer: draws the same scene with the same cheap shading → G-buffers → Core ML
+                       → composite: lerp(raster, neural, slider)
+```
+
+The reasoning behind each design choice is in [`docs/DESIGN.md`](docs/DESIGN.md).
+
+## Documentation
+
+| | |
+|---|---|
+| [`docs/HOW_IT_WORKS.md`](docs/HOW_IT_WORKS.md) | data, model, training, export, viewer, results, what a game would still need |
+| [`docs/APPLE_SILICON.md`](docs/APPLE_SILICON.md) | what each part of the M4 Pro does, measured numbers, limits, Metal 4 |
+| [`docs/DESIGN.md`](docs/DESIGN.md) | design decisions and Blender 5.0 specifics |
+| [`docs/REFERENCES.md`](docs/REFERENCES.md) | DLSS 5 sources, Apple and Blender docs, papers |
+| [`docs/HANDOFF.md`](docs/HANDOFF.md) | project status and how to resume the long runs |
+
+## Run it
+
+Requirements: Apple Silicon Mac, [Blender 5.0](https://www.blender.org/download/),
+Xcode (or the beta), [`uv`](https://docs.astral.sh/uv/), `ffmpeg` (`brew install uv ffmpeg`).
+
+```bash
+git clone https://github.com/pointlessduffin-21/neural-rendering-apple-silicon.git
+cd neural-rendering-apple-silicon
+./scripts/setup.sh          # Python 3.12 venv with torch, coremltools, ...
+make smoke                  # 2-minute end-to-end check on tiny data
+```
+
+Full pipeline (unattended, resumable):
+
+```bash
+make data                   # 2,000 pairs @ 512 px in Blender, ~1.5 h
+make train                  # ~1 s/step on an M4 Pro; 30k steps is plenty (results above); RESUME=1 to continue
+make export                 # -> exports/nr_512.mlpackage, verified against PyTorch
+make flythrough && make video   # -> exports/flythrough.mp4 (raster | neural | Cycles | added)
+make eval                   # PSNR / LPIPS table
+make viewer                 # live Metal + Core ML viewer
+```
+
+If your `xcode-select` points at the command line tools, pass the Xcode app for the Swift
+build: `make viewer DEVELOPER_DIR=/Applications/Xcode-beta.app`.

@@ -1,0 +1,136 @@
+Use case Vector fields (quiver plots) cannot be drawn today. Flow velocity, electric and magnetic fields, gradients, wind and displacement maps all need an arrow per sample, with direction and length given by its components, very often d...
+
+Plan 5: Vector field (quiver) series with a layered, assembled shader · Issue #25 · shim9610/figgy · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Plan 5: Vector field (quiver) series with a layered, assembled shader #25
+New issue
+Copy link
+New issue
+Copy link
+Closed
+Closed
+Plan 5: Vector field (quiver) series with a layered, assembled shader#25
+Copy link
+Labels
+enhancementNew feature or request
+Description
+shim9610
+opened on Oct 18, 2026
+Issue body actions
+Use case
+Vector fields (quiver plots) cannot be drawn today. Flow velocity, electric and magnetic fields, gradients, wind and displacement maps all need an arrow per sample, with direction and length given by its components, very often drawn over a heatmap or contour of a related scalar on the same grid.
+DataRenderType (crates/model/src/data_config.rs) has no series type whose marks have a per-point direction. Scatter markers rotate only by fixed shape, and errorbars draw axis-aligned extents.
+The annotation layer's Arrow (crates/model/src/annotation.rs) is a single CPU-rasterized decoration with MAX_ANNOTATIONS = 1024. It is not data, is not picked as data, and cannot draw thousands of arrows per frame.
+Hosts fake vectors today with one two-point line series per arrow, which floods the legend and the series table, has no arrow heads and cannot be updated as one column.
+Design decisions
+The vector renderer is a layered shader assembled in Rust. The arrow drawing must be reusable by a future 3D view without rewriting it, so it is split into WGSL fragments with fixed interfaces, and each pipeline is assembled from the fragments it needs:
+Glyph layer (glyph_arrow.wgsl): builds the shaft and head geometry and the fragment coverage (analytic AA) from a projected tail and tip plus pixel-space style (width, head length and width, pivot, minimum length). It knows nothing about axes, grids or the coordinate system. Shaft and head are screen-facing, so the same glyph serves a 3D projection as billboarded arrows.
+Input layer: turns instance_index into one arrow sample (origin: vec3<f32>, vector: vec3<f32>, color value) read from the column pool bound as storage (the way the field shaders bind it, SHADER_COMMON.md §5). Two fragments: vector_input_points.wgsl (index-aligned columns) and vector_input_grid.wgsl (MatrixRef indexing with MatrixOrientation and GridLayout). 2D inputs set z = 0.
+Projection layer: maps a sample to clip space and implements the scale mode (decision 4). This plan ships project_cartesian2d.wgsl, which carries the common Transform block and data_to_ndc / maybe_log. A 3D camera projection is a later fragment with the same interface.
+Entry (vector_entry.wgsl): vs / fs that call the three layers.
+Rust assembles a module by concatenating fragments in a declared order (include_str!), with the fragment list as the module's identity. Assembly is deterministic; there is no runtime string templating.
+Scope: only the vector pipelines are assembled in this plan. Existing shaders keep their current structure; migrating them is not part of this work.
+Both input forms are first-class, and the grid form shares the heatmap's grid. A vector series names either point columns or a grid:
+Points: SeriesConfig.x_column / y_column are the anchors and u, v are index-aligned columns, following the errorbar extra-column pattern.
+Grid: u and v are MatrixRefs over the same x_column / y_column, MatrixOrientation and GridLayout a heatmap or contour uses, so drawing arrows over an existing field means adding one series that references the same coordinate columns. With Centers the arrow sits on the coordinate; with Edges it sits at the cell center, computed in axis space so it is centered on screen on log axes too (the same cell center selection_details already reports for edge grids). Shape mismatches draw the smallest common extent and report the truncation, as MatrixRef::effective_extent does.
+The renderer does not change the dimension of the data. It draws the vectors it is given. It does not derive vectors from a scalar field (gradients), and it does not reduce vectors to scalars: coloring by magnitude takes a host-supplied magnitude column or matrix. Visual helpers that only choose display parameters are allowed (decision 4).
+Arrow length scaling is an explicit style value. Two modes:
+VectorScale::Data { factor }: the tip is origin + factor·vector in data units. Meaningful when both axes share units; tips zoom with the data.
+VectorScale::Pixels { px_per_unit }: screen length is px_per_unit·|vector| logical pixels, and the direction is the data-space direction projected through the live transform, the way contour_label.wgsl orients labels ("exact on a linear axis, the local direction on a logarithmic one"). Arrows keep their screen length under zoom. This is the default because figgy has no equal-aspect option and Data arrows look rotated when x and y have different px-per-unit.
+The helper VectorStyle::fit_scale(&ColumnStats, &ColumnStats, target_px) fills either mode from the component bounds, the way auto_ticks fills tick spacing.
+Precise draw style only. Like fields and contours (effective_series_primitives), vector series are skipped by stylized draw styles, with a RenderWarning rather than silently.
+No streaming. Vector series require GPU-resident columns and are rejected for streamed sources with an explicit reason; streaming support is not planned. Per-frame updates use upsert_column on fixed ids, as examples/animated_lines.rs does.
+Proposed behavior
+A. Shader assembly
+A small ShaderAssembly in the renderer: an ordered list of named fragments, concatenated into one WGSL module. Each fragment documents the functions it provides and requires; the entry fragment is last.
+Every assembled combination (points or grid input × Cartesian 2D projection × fill/selection entries) is listed once, compiled in shader_compile_tests.rs, recorded in shader_pipeline_contract.json and included in the browser warmup, so a missing fragment fails coverage the same way a missing source does today.
+tests/shader_consistency.rs keeps checking the common Transform / Style blocks, now inside project_cartesian2d.wgsl. A new test checks that the assembled source equals the concatenation of its fragments, so no pipeline edits a fragment privately.
+B. Model
+DataRenderType::Vector { components: VectorComponents, style: VectorStyle } with
+VectorComponents::Points { u: ColumnId, v: ColumnId }
+VectorComponents::Grid { u: MatrixRef, v: MatrixRef } (both must share orientation and layout with each other; the coordinate columns come from the series).
+VectorStyle { color: Color, width_px, scale: VectorScale, pivot: VectorPivot { Tail, Middle, Tip }, head_length_px, head_width_px, min_length_px, color_map: Option<VectorColorMap> }.
+Head sizes are logical pixels, like ArrowStyle. An arrow shorter than its head scales the head down with it; an arrow shorter than min_length_px (default 0) is not drawn.
+VectorColorMap names a column (points) or a MatrixRef (grid) mapped through Config.colorbar, reusing plan 4's color normalization (Plan 4: Per-point color and size mapping for scatter series (color-mapped scatter, bubble charts) #24). With one z scale per chart, arrows colored over a heatmap share the heatmap's colorbar; a different quantity needs a subplot.
+Point counts truncate to the shortest index-aligned column and are reported through SeriesDrawInfo { drawn_count, truncated }. Lengths are never used to infer a grid or a layout.
+New columns and matrices are enumerated by visit_series_columns, the web referenced_columns and the fit-token stamps, so removal cascades, validation and cache stamps cover them.
+A 3D component (w) is not added now. The shader interface is already vec3, so a 3D view adds an optional field later without changing the 2D model.
+C. Rendering
+No vertex buffers: the draw is draw(0..ARROW_VERTICES, 0..count) and the input layer fetches by instance_index. This also keeps the pipelines clear of the WebGPU default max_vertex_buffers limit.
+The shaft normal is computed in pixel space (as line_columnar.wgsl does), so width stays constant under unequal px-per-unit.
+Log axes: an anchor that is non-positive on a log axis is masked like scatter samples (sample_valid). In Data mode a tip that is non-positive on a log axis hides that arrow; in Pixels mode the local direction is used.
+Any non-finite coordinate or component hides that arrow. A zero vector draws nothing but keeps its index.
+Draw order follows SSOT series order, so a vector series listed after a heatmap or contour draws over it.
+D. Interaction, legend and fit
+Picking is at the arrow anchor, through the point pick with the gate radius from the head width. Points report PickedData::Point { index }; grids report PickedData::MatrixCell { x_index, y_index } in canonical x/y order, as heatmap cells do. Selection refs, step_selection and the selection ring reuse existing code. Hit testing along the whole shaft is a follow-up.
+selection_details returns the anchor, u, v (and the color value when mapped), read from the GPU like other selections.
+Legend: a short arrow symbol (rule plus head glyph) in the series color inside the fixed symbol field; with a color map, the colorbar reports the colors.
+Auto-fit: Data mode includes tips, through a new GPU reducer mode next to the errorbar PointsX/Y/XY modes, because tips are data coordinates. Pixels mode fits anchors only.
+E. WASM
+FiggyChart accepts the new series type in both forms; web/SCHEMA.md and WASM.md document it, including selection_details fields.
+F. Tests
+Assembly: every listed combination compiles, appears in the pipeline contract and warmup, and equals the concatenation of its fragments; the common blocks stay consistent.
+Pixel regressions at 1x/2x: direction and length in both scale modes, all three pivots, head scaling for short arrows, min_length_px, color mapping.
+Grid form: Centers and Edges placement (including log axes), both orientations, shape truncation, and a vector series sharing the coordinate columns and grid settings of a heatmap and of a contour in one chart.
+Unequal px-per-unit: Pixels arrows keep their data-space angle and pixel length; Data arrows match the data tip.
+Non-finite and zero vectors, rejection of streamed sources.
+Picking for both forms, selection ring, selection_details, step_selection; auto-fit with and without tips; column removal cascade; serialization round trip.
+Alternatives and constraints
+Rejected: one monolithic vector_columnar.wgsl bound to the Cartesian Transform. A 3D view would have to copy the glyph code.
+Rejected: keeping the glyph as another byte-identical common block copied into each shader (the SHADER_COMMON.md mechanism). It works for 2D, but every new projection would add another full copy; assembly keeps one source per fragment.
+Rejected: arrows as annotations (CPU raster, capped at 1024, not data).
+Rejected: renderer-computed vectors from a scalar field and renderer-computed magnitudes; both change the dimension of the data.
+Follow-ups: a 3D projection fragment and camera (its own plan), whole-shaft hit testing. Streamlines are out of scope; a host that integrates them can draw the result as line series.
+Work order: (1) ShaderAssembly, contract, warmup and tests, (2) model variant with both forms, validation, column enumeration and fit_scale, (3) glyph, Cartesian 2D projection and point input with solid color in both scale modes, (4) grid input including Edges centers and the shared-grid tests with heatmaps and contours, (5) picking, selection, legend and auto-fit, (6) color mapping after Plan 4: Per-point color and size mapping for scatter series (color-mapped scatter, bubble charts) #24 lands its normalization, (7) WASM and docs.
+Platforms: native (Vulkan/DX12/Metal) and WASM/WebGPU.
+Public additions, released with a 0.x minor bump of renderer/model.
+Related: plan 5 of the chart-type roadmap. Plan 4 (#24, scatter color and size mapping) provides the color normalization used in step 6; plan 6 (#26) covers polar and radar charts.
+Activity
+shim9610
+added
+enhancementNew feature or request
+on Oct 18, 2026
+shim9610
+changed the title [-]Plan 5: Vector field (quiver) series[/-] [+]Plan 5: Vector field (quiver) series with a layered, assembled shader[/+] on Oct 18, 2026
+shim9610 commented on Oct 18, 2026
+shim9610
+on Oct 18, 2026 – with Claude
+OwnerAuthor
+More actions
+Implementation is up on branch claude/loving-noether-abyiuz (pull request to follow this comment). Three points differ from the plan text above and are worth a decision before merge:
+Decision 5, RenderWarning. Stylized draw styles (Sketch, Milkyway, Constellation) skip vector series silently, the way they skip style maps and value maps, instead of emitting a RenderWarning. This follows the ruling in Plan 4: Per-point color and size mapping for scatter series (color-mapped scatter, bubble charts) #24 against adding a warning channel for stylized styles; it is documented in CONFIG.md and the CHANGELOG. Say the word and a warning can be added.
+Section D, auto-fit. Data-scaled point vectors include their tips (new GpuSeriesExtentMode::VectorTips). Grid vectors fit their anchors only (the coordinates under Centers, the cell centres under Edges), so a grid's data-scaled tips are not part of the fit. Fitting grid tips would need a second reducer over the grid table; it is left out of this PR.
+Section D, picking. Grid vectors are picked by cell containment on the u grid, exactly as heatmap cells are (the data pick's Field geometry), rather than by an anchor radius. Point vectors are picked at the anchor with radius max(head_width, width) / 2. Whole-shaft hit testing stays a follow-up as planned.
+Also found and fixed while writing the pixel tests: the arrow quad's second triangle repeated a corner and left a wedge of every arrow undrawn.
+Generated by Claude Code
+shim9610
+added a commit that references this issue on Oct 18, 2026
+Merge pull request #29 from shim9610/claude/loving-noether-abyiuz
+...
+50d4e20
+shim9610
+closed this as completedon Oct 18, 2026
+Sign up for free to join this conversation on GitHub. Already have an account? Sign in to comment
+Metadata
+Metadata
+Assignees
+No one assigned
+Labels
+enhancementNew feature or request
+Type
+No type
+Projects
+No projects
+Milestone
+No milestone
+Relationships
+None yet
+Development
+No branches or pull requests
+Issue actions
+Open in GitHub Copilot app
+You can’t perform that action at this time.

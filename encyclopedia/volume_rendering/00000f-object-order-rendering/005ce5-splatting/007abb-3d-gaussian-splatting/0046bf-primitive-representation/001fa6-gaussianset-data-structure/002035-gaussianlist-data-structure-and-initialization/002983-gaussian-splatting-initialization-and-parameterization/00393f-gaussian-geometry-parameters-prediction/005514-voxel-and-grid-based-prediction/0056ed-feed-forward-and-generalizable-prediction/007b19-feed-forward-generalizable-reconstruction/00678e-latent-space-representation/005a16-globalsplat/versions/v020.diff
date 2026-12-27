@@ -1,0 +1,289 @@
+--- v019.md
++++ v020.md
+@@ -7,12 +7,12 @@
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Input:** A set of $C$ input views $\mathcal{I} = \{I_i\}_{i=1}^C$ with known camera poses $T_i$ and intrinsics $\kappa_i$.
+-*   **Output:** An explicit set of $N$ 3D Gaussians $\{g_k\}_{k=1}^N$, each defined by mean $\mu$, scale $S$, rotation $R$, opacity $\alpha$, and SH coefficients $c$.
++*   **Input:** A set of $C$ input views $\mathcal{I} = \{I_i\}_{i=1}^C$ with known camera poses $T_i$ and intrinsics $\kappa_i$ [S1].
++*   **Output:** An explicit set of $N$ 3D Gaussians $\{g_k\}_{k=1}^N$, each defined by mean $\mu$, scale $S$, rotation $R$, opacity $\alpha$, and SH coefficients $c$ [S1].
+ 
+ **Data Structures:**
+ 1.  **Latent Tokens:** A set of $M$ learnable latent tokens $l_j \in \mathbb{R}^d$ and learnable register tokens. $M=2048$, $d=512$ [S1].
+-2.  **Input Patches:** Image patches $x$ of size $8 \times 8$.
++2.  **Input Patches:** Image patches $x$ of size $8 \times 8$ [S1].
+ 3.  **Gaussian Candidates:** For each latent token $p$, the decoder predicts $K_s=16$ candidates for geometry and appearance attributes [S1]:
+-    *   Geometry: $\mathbf{X}_p \in \mathbb{R}^{16 \times 3}$ (means), $\mathbf{S}_p \in \mathbb{R}^{16 \times 3}$ (scales), $\mathbf{R}_p \in \mathbb{R}^{16 \times 6}$ (6D rotations), $\mathbf{O}_p \in \mathbb{R}^{16 \times 1}$ (opacity logits), $\boldsymbol{\ell}_p \in \mathbb{R}^{16 \times 1}$ (importance scores).
++    *   Geometry: $\mathbf{X}_p \in \mathbb{R}^{16 \times 3}$ (means), $\mathbf{S}_p \in \mathbb{R}^{16 \times 3}$ (scales), $\mathbf{R}_p \in \mathbb{R}^{16 \times 6}$ (6D rotations), $\mathbf{O}_p \in \mathbb{R}^{16 \times 1}$ (opacity logits), $\boldsymbol{\ell}_p \in \mathbb{R}^{16 \times 1}$ (importance scores) [S1].
+     *   Appearance: $\mathbf{C}_p \in \mathbb{R}^{16 \times (3 D_{\text{SH}})}$ (SH coefficients), where $D_{\text{SH}} = (3+1)^2 = 16$ [S1].
+ 
+@@ -68,203 +68,65 @@
+ 
+ ```python
+-import torch
+-import torch.nn as nn
+-import torch.nn.functional as F
+-
+-class GlobalSplat:
+-    def __init__(self, M=2048, d=512, B=4, L=2, K_s=16, final_stage=3):
+-        self.M = M
+-        self.d = d
+-        self.B = B
+-        self.L = L
+-        self.K_s = K_s
+-        self.final_stage = final_stage
+-        self.G = 2 ** final_stage
+-        self.b_s = K_s // self.G
++def global_splat_forward(images, poses, intrinsics):
++    # 1. Scene Normalization
++    C = len(poses)
++    centers = [pose[:3, 3] for pose in poses]
++    o_avg = sum(centers) / C
++    # Compute axes by averaging viewing directions and re-orthonormalizing
++    T_avg = compute_average_pose(centers, viewing_directions)
++    T_hat = [inverse(T_avg) @ pose for pose in poses]
++    centers_hat = [T[:3, 3] for T in T_hat]
++    s = max(norm(a - b) for a in centers_hat for b in centers_hat)
++    centers_scaled = [o / s for o in centers_hat]
++    
++    # 2. Input Context Construction
++    patches = []
++    for i in range(C):
++        img = preprocess(images[i]) # Resize, crop to 256x256
++        patchified_rgb = extract_patches(img, size=8)
++        rays = compute_plucker_rays(poses[i], intrinsics[i])
++        patchified_rays = extract_patches(rays, size=8)
++        ray_emb = linear_layer(patchified_rays)
++        cam_code = encode_camera(intrinsics[i], centers[i])
++        cam_tokens = ray_emb + broadcast(cam_code, patchified_rgb.shape)
++        context_tokens = concat(cam_tokens, patchified_rgb, dim=-1)
++        patches.append(context_tokens)
++    input_context = concat(patches, dim=0)
++    
++    # 3. Dual-Branch Encoder
++    latent_tokens = initialize_latent_tokens(M=2048, d=512)
++    for j in range(B=4):
++        f_geo = proj_geo(latent_tokens)
++        f_app = proj_app(latent_tokens)
++        for branch in [geo, app]:
++            f_cross = cross_attention(input_context, f_branch)
++            for _ in range(L=2):
++                f_self = self_attention(f_cross)
++                f_cross = f_cross + f_self
++            f_branch = f_cross
++        fused = concat(f_geo, f_app, dim=-1)
++        latent_tokens = mixer_mlp(fused) + latent_tokens
+         
+-        # Learnable parameters
+-        self.latent_tokens = nn.Parameter(torch.randn(M, d))
+-        self.register_tokens = nn.Parameter(torch.randn(M, d)) # Simplified register token handling
+-        
+-        # Encoder components
+-        self.proj_geo = nn.Linear(d, d)
+-        self.proj_app = nn.Linear(d, d)
+-        self.cross_att_geo = nn.MultiheadAttention(d, num_heads=8)
+-        self.cross_att_app = nn.MultiheadAttention(d, num_heads=8)
+-        self.self_att_geo = nn.ModuleList([nn.MultiheadAttention(d, num_heads=8) for _ in range(L)])
+-        self.self_att_app = nn.ModuleList([nn.MultiheadAttention(d, num_heads=8) for _ in range(L)])
+-        self.mixer_mlp = nn.Sequential(
+-            nn.Linear(2 * d, 2 * d),
+-            nn.ReLU(),
+-            nn.Linear(2 * d, d)
+-        )
+-        
+-        # Decoder components
+-        self.dec_geo = nn.Linear(d, K_s * (3 + 3 + 6 + 1 + 1)) # X, S, R, O, l
+-        self.dec_app = nn.Linear(d, K_s * (3 * 16)) # C (SH degree 3 -> 16 coeffs per channel)
+-        
+-        # Ray projection
+-        self.W_ray = nn.Linear(6, 256) # Assuming Plücker rays are 6D
+-        
+-    def normalize_scene(self, poses, intrinsics):
+-        # poses: (C, 4, 4), intrinsics: (C, 3, 3)
+-        C = poses.shape[0]
+-        centers = poses[:, :3, 3]
+-        o_avg = centers.mean(dim=0)
+-        
+-        # Simplified axis computation: average viewing directions
+-        # In practice, this requires extracting viewing directions and re-orthonormalizing
+-        # Here we assume T_avg is computed externally or via a helper
+-        # For implementation completeness, we assume T_avg is provided or computed
+-        # T_avg_inv = ... # Compute inverse of average pose
+-        # T_hat = T_avg_inv @ poses
+-        
+-        # Scale normalization
+-        # s = max distance between any two camera centers
+-        dists = torch.cdist(centers, centers)
+-        s = dists.max()
+-        
+-        # Scale centers
+-        centers_scaled = centers / s
+-        return centers_scaled, s
+-
+-    def build_input_context(self, images, poses, intrinsics):
+-        # images: (C, 3, 256, 256)
+-        # Patchify images
+-        patches = F.unfold(images, kernel_size=8, stride=8) # (C, 3*64, H*W/64)
+-        patches = patches.permute(0, 2, 1).reshape(-1, 8, 8, 3) # (C*H*W/64, 8, 8, 3)
+-        u_rgb = patches # Simplified
+-        
+-        # Compute Plücker rays and patchify (simplified)
+-        # r_i,p would be computed from poses and intrinsics
+-        # For this pseudocode, we assume r_i,p is available as (C*H*W/64, 6)
+-        # r_flat = ... 
+-        # r_flat = r_flat.reshape(-1, 6)
+-        # u_cam_ray = self.W_ray(r_flat) # (N_patches, 256)
+-        
+-        # Camera encoding
+-        # e_i = W_proj([MLP_K(phi(kappa_i)); PE(o_i)])
+-        # This is per-view, broadcast to patches
+-        # e_i shape: (C, 256)
+-        # u_cam = u_cam_ray + e_i_broadcast
+-        
+-        # u_i = concat(u_cam, u_rgb)
+-        # u_i shape: (C*H*W/64, 512)
+-        return patches # Placeholder for actual context tensor
+-
+-    def encode(self, input_context):
+-        # input_context: (N_patches, 512)
+-        # Initialize latent tokens
+-        l = self.latent_tokens.clone() # (M, d)
+-        
+-        for j in range(self.B):
+-            # Project to streams
+-            f_geo = self.proj_geo(l)
+-            f_app = self.proj_app(l)
++    # 4. Decoder Candidate Prediction
++    geo_preds = dec_geo(latent_tokens) # Shape: (M, 16, 14)
++    app_preds = dec_app(latent_tokens) # Shape: (M, 16, 48)
++    
++    # 5. Coarse-to-Fine Merging
++    stage = 3
++    G = 2 ** stage
++    b_s = 16 // G
++    final_gaussians = []
++    for p in range(M):
++        for g in range(G):
++            group_indices = slice(g * b_s, (g + 1) * b_s)
++            weights = softmax(geo_preds[p, group_indices, 13] / tau, dim=0)
++            merged_X = sum(weights[k] * geo_preds[p, group_indices, k, :3] for k in range(b_s))
++            merged_S = sum(weights[k] * geo_preds[p, group_indices, k, 3:6] for k in range(b_s))
++            merged_R = sum(weights[k] * geo_preds[p, group_indices, k, 6:12] for k in range(b_s))
++            merged_O = sum(weights[k] * geo_preds[p, group_indices, k, 12] for k in range(b_s))
++            merged_C = sum(weights[k] * app_preds[p, group_indices, k, :] for k in range(b_s))
++            final_gaussians.append((merged_X, merged_S, merged_R, merged_O, merged_C))
+             
+-            # Cross Attention
+-            # q, k, v for cross attention
+-            # q from latent, k,v from input context
+-            f_geo_cross, _ = self.cross_att_geo(
+-                f_geo.unsqueeze(0).transpose(0, 1), # (1, M, d)
+-                input_context.unsqueeze(0).transpose(0, 1), # (1, N, d)
+-                input_context.unsqueeze(0).transpose(0, 1)
+-            )
+-            f_geo_cross = f_geo_cross.transpose(0, 1).squeeze(0) # (M, d)
+-            
+-            f_app_cross, _ = self.cross_att_app(
+-                f_app.unsqueeze(0).transpose(0, 1),
+-                input_context.unsqueeze(0).transpose(0, 1),
+-                input_context.unsqueeze(0).transpose(0, 1)
+-            )
+-            f_app_cross = f_app_cross.transpose(0, 1).squeeze(0)
+-            
+-            # Self Attention
+-            for l_idx in range(self.L):
+-                f_geo_self, _ = self.self_att_geo[l_idx](
+-                    f_geo_cross.unsqueeze(0).transpose(0, 1),
+-                    f_geo_cross.unsqueeze(0).transpose(0, 1),
+-                    f_geo_cross.unsqueeze(0).transpose(0, 1)
+-                )
+-                f_geo_self = f_geo_self.transpose(0, 1).squeeze(0)
+-                f_geo_cross = f_geo_cross + f_geo_self # Residual connection assumed
+-                
+-                f_app_self, _ = self.self_att_app[l_idx](
+-                    f_app_cross.unsqueeze(0).transpose(0, 1),
+-                    f_app_cross.unsqueeze(0).transpose(0, 1),
+-                    f_app_cross.unsqueeze(0).transpose(0, 1)
+-                )
+-                f_app_self = f_app_self.transpose(0, 1).squeeze(0)
+-                f_app_cross = f_app_cross + f_app_self
+-            
+-            # Merge
+-            merged = torch.cat([f_geo_cross, f_app_cross], dim=-1)
+-            l = self.mixer_mlp(merged) + l # Residual connection assumed
+-            
+-        return l
+-
+-    def decode_and_merge(self, latent_tokens, stage=None):
+-        if stage is None:
+-            stage = self.final_stage
+-        
+-        G = 2 ** stage
+-        b_s = self.K_s // G
+-        
+-        # Predict candidates
+-        geo_preds = self.dec_geo(latent_tokens) # (M, K_s * 14)
+-        app_preds = self.dec_app(latent_tokens) # (M, K_s * 48)
+-        
+-        # Reshape
+-        geo_preds = geo_preds.view(latent_tokens.shape[0], self.K_s, -1)
+-        app_preds = app_preds.view(latent_tokens.shape[0], self.K_s, -1)
+-        
+-        # Split geometry
+-        X = geo_preds[:, :, :3]
+-        S = geo_preds[:, :, 3:6]
+-        R = geo_preds[:, :, 6:12]
+-        O = geo_preds[:, :, 12:13]
+-        l_scores = geo_preds[:, :, 13:14]
+-        
+-        # Stage-dependent merging
+-        final_X = []
+-        final_S = []
+-        final_R = []
+-        final_O = []
+-        final_C = []
+-        
+-        for p in range(latent_tokens.shape[0]):
+-            # Partition into G groups
+-            candidates_X = X[p].view(G, b_s, 3)
+-            candidates_S = S[p].view(G, b_s, 3)
+-            candidates_R = R[p].view(G, b_s, 6)
+-            candidates_O = O[p].view(G, b_s, 1)
+-            candidates_l = l_scores[p].view(G, b_s, 1)
+-            candidates_C = app_preds[p].view(G, b_s, -1)
+-            
+-            # Compute weights
+-            # l_scores: (G, b_s, 1)
+-            weights = F.softmax(candidates_l / 0.1, dim=1) # Temperature tau=0.1 assumed
+-            
+-            # Merge
+-            merged_X = (weights * candidates_X).sum(dim=1)
+-            merged_S = (weights * candidates_S).sum(dim=1)
+-            merged_R = (weights * candidates_R).sum(dim=1)
+-            merged_O = (weights * candidates_O).sum(dim=1)
+-            merged_C = (weights * candidates_C).sum(dim=1)
+-            
+-            final_X.append(merged_X)
+-            final_S.append(merged_S)
+-            final_R.append(merged_R)
+-            final_O.append(merged_O)
+-            final_C.append(merged_C)
+-            
+-        return torch.stack(final_X), torch.stack(final_S), torch.stack(final_R), torch.stack(final_O), torch.stack(final_C)
+-
+-    def forward(self, images, poses, intrinsics):
+-        centers_scaled, s = self.normalize_scene(poses, intrinsics)
+-        input_context = self.build_input_context(images, poses, intrinsics)
+-        latent_tokens = self.encode(input_context)
+-        X, S, R, O, C = self.decode_and_merge(latent_tokens)
+-        return X, S, R, O, C
++    return final_gaussians
+ ```
+ 
+@@ -274,5 +136,5 @@
+ *   **Scalability:** The number of Gaussians is fixed at 16K (range 2K-32K) regardless of the number of input views, preventing representation bloat [S1].
+ *   **Strengths:** Ultra-low GPU memory usage, minimal disk size, extremely fast inference, and strong large-context quality-efficiency trade-off compared to dense pipelines [S1].
+-*   **Limitations:** Relies on a fixed number of Gaussians, which may limit detail in extremely complex scenes compared to adaptive methods. Performance is evaluated on specific datasets (RealEstate10K, ACID) [S1].
++*   **Limitations:** Relies on a fixed number of Gaussians, which may limit detail in extremely complex scenes compared to adaptive methods [S1]. Performance is evaluated on specific datasets (RealEstate10K, ACID) [S1].
+ *   **When to use:** When computational efficiency, low memory footprint, and fast inference are critical, and the scene context is large (many input views) [S1].
+ *   **When not to use:** When maximum possible geometric detail is required regardless of resource cost, or when the scene is very small/simple where dense methods might be more efficient [S1].

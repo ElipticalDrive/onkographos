@@ -1,0 +1,569 @@
+Open MPI main development repository. Contribute to open-mpi/ompi development by creating an account on GitHub.
+
+accelerator/cuda: copy small buffers with GDRCopy when it is available by yinliaws · Pull Request #14899 · open-mpi/ompi · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+yinliaws
+commented
+Dec 1, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+Every copy between host and device memory goes through cuMemcpyAsync on the component's stream followed by cuStreamSynchronize, which costs several microseconds even for a few bytes. A PML that stages device buffers through host memory pays it on both sides of every small message.
+This uses GDRCopy for small copies when it is available. GDRCopy maps device memory into the process through the GPU's BAR, so a small copy becomes a CPU store or load.
+libgdrapi is opened at run time on the first small copy, so there is no build-time dependency, and a node without the gdrdrv driver keeps the stream path at no extra cost.
+Each device allocation is pinned and mapped once and kept in a small cache keyed by its CUDA buffer ID, which is never reused within a process, so a freed allocation is never mistaken for a new one at the same address. Entries of freed allocations are released at the next cache miss, and allocations above accelerator_cuda_gdrcopy_max_pin (64 MiB) are not pinned.
+By default the legacy default stream is synchronized when busy before a copy, which keeps the ordering of the stream path; accelerator_cuda_gdrcopy_sync_default_stream turns that off.
+Managed memory and device-to-device copies keep the stream path, as does any copy GDRCopy fails.
+CPU reads through the BAR are slow, so copies from device memory have a lower limit (4 KB) than copies to it (32 KB). Both are MCA parameters, and accelerator_cuda_gdrcopy turns the path off.
+This removes most of the copy cost from the latency of small device messages.
+Builds with and without CUDA. Tested with the OSU benchmarks with data validation, host and device buffers, and with a new check-mpirun test run with GDRCopy on, off, and without its driver.
+github-actions
+Bot
+added
+the
+Target: main
+label
+Dec 1, 2026
+hppritcha
+commented
+Dec 2, 2026
+Copy link
+Copy Markdown
+Member
+Review of this PR (critical and optional items; trivial items omitted).
+Critical
+Ordering vs. legacy default stream. The existing path issues cuMemcpyAsync on opal_accelerator_cuda_memcpy_stream, which is created with flags 0 (a blocking stream), so it waits for prior legacy-default-stream work. The GDRCopy branch in accelerator_cuda_memcpy does a CPU load or store through the BAR with no such ordering. A kernel still running on the default stream that writes a buffer, followed directly by a small send from it, can read stale data. The option defaults to on. Suggested fix: synchronize the legacy default stream before the BAR access, or document the new requirement. Add a test with a default-stream kernel immediately before a small send, run with GDRCopy on and off.
+Optional
+Cost on nodes without GDRCopy. accelerator_cuda_gdr_copy runs cuPointerGetAttributes and takes the lock before checking accelerator_cuda_gdr_state == 0. On nodes without gdrdrv, every device copy under 32 KB pays those queries and then falls back. Checking the disabled state first would make the fallback free. Please measure OSU latency on a node without gdrdrv against main.
+Pin range may start before the allocation. accelerator_cuda_gdr_pin rounds pin_addr down to a 64 KB boundary, but range_start is not guaranteed to be 64 KB aligned. For an unaligned allocation the pin likely fails, and that allocation then stays on the stream path permanently. Small allocations are the target case, so please check on hardware which allocations actually get pinned.
+Lock held across the BAR copy. OPAL_THREAD_LOCK(&accelerator_cuda_gdr_lock) covers copy_to_mapping and copy_from_mapping, so up to 32 KB of CPU copy serializes every thread doing small device copies under MPI_THREAD_MULTIPLE. Consider narrowing the lock to the cache lookup and pin, or measure a multithreaded case.
+Freed allocations stay pinned. Entries for freed buffers keep their pin and mapping until evicted from the 32-entry cache. Each can pin up to gdrcopy_max_pin (1 GiB), so up to 32 GiB of BAR space can stay pinned after the application frees its buffers, and on GPUs with a small BAR1 aperture later pins may fail. Consider a smaller default max pin or cache size, and document the tradeoff.
+No make check test and no changelog entry. The four new MCA parameters are user-visible but have no release-notes entry under docs/release-notes/changelog/. The only validation so far is manual OSU runs. Please add a test that runs under make check covering the fallback and disabled paths, or state explicitly that the path is validated only manually.
+hppritcha
+reviewed
+Dec 2, 2026
+View reviewed changes
+Comment thread
+opal/mca/accelerator/cuda/accelerator_cuda.c
+return OPAL_SUCCESS;
+}
+if (opal_accelerator_cuda_gdrcopy && MCA_ACCELERATOR_TRANSFER_DTOD != type
+hppritcha
+Dec 2, 2026
+Copy link
+Copy Markdown
+Member
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+This branch copies without the ordering the stream path gets from opal_accelerator_cuda_memcpy_stream, which is a blocking stream and so waits for prior legacy-default-stream work. A kernel still running on the default stream that writes this buffer, followed by a small send from it, could read stale data here. Please synchronize the legacy default stream before the BAR access or document the new requirement, and add a test with a default-stream kernel immediately before a small send, run with GDRCopy on and off. Other items are in the summary comment.
+yinliaws
+Dec 17, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Agreed, and thanks for catching it. Before a copy through the BAR, the path now checks the legacy default stream and synchronizes it if it is busy, which gives the same ordering as the blocking memcpy stream. That costs roughly a microsecond and a half per copy when the stream is idle, and keeps most of the gain. accelerator_cuda_gdrcopy_sync_default_stream (on by default) turns it off for applications that complete that work before calling MPI. The new test writes a send buffer and clears a receive buffer on the legacy default stream, behind a long queue of work on it, and sends or receives right away. It passes with GDRCopy on, off, and with the driver missing, and it fails with the synchronization turned off, so it does catch the race.
+accelerator/cuda: copy small buffers with GDRCopy when it is available
+…
+28f32e7
+```
+Every copy between host and device memory goes through cuMemcpyAsync on
+the component's stream followed by cuStreamSynchronize, which costs
+several microseconds even for a few bytes. A PML that stages device
+buffers through host memory pays it on both sides of every small
+message.
+
+Use GDRCopy for small copies when it is available. GDRCopy maps device
+memory into the process through the GPU's BAR, so a small copy becomes
+a CPU store or load.
+
+libgdrapi is opened at run time on the first small copy, so there is
+no build-time dependency, and a node without the gdrdrv driver keeps
+the stream path; once that is known, a copy no longer queries its
+pointers before falling back.
+
+Each device allocation is pinned and mapped once and kept in a cache
+of 32 entries keyed by its CUDA buffer ID, which is never reused within
+a process, so a freed allocation is never mistaken for a new one at the
+same address. Allocations rarely start on a 64 KB GPU page, so the
+pinned range is rounded out to whole pages. A freed allocation keeps
+its pin and its BAR space until released, so every cache miss first
+releases the entries whose allocation no longer exists, and
+allocations above accelerator_cuda_gdrcopy_max_pin (64 MiB) are not
+pinned. The lock only covers the cache: the copy runs outside it, and
+an entry in use is never evicted.
+
+The stream path copies on a blocking stream, which waits for work on
+the legacy default stream. A CPU access through the BAR does not, so
+by default the legacy default stream is synchronized first when it is
+busy. accelerator_cuda_gdrcopy_sync_default_stream turns that off for
+applications that complete such work before calling MPI.
+
+Managed memory and device-to-device copies keep the stream path, as
+does any copy GDRCopy fails. CPU reads through the BAR are slow, so
+copies from device memory have a lower limit (4 KB) than copies to it
+(32 KB). Both are MCA parameters, and accelerator_cuda_gdrcopy turns
+the path off.
+
+Add a check-mpirun test, run with GDRCopy on, off, and with a GDRCopy
+library whose gdr_open fails: sizes around the limits, small unaligned
+allocations, managed memory, allocations freed after use, and buffers
+written or read on the legacy default stream right around a send or
+receive.
+
+Signed-off-by: Yin Li <yinliq@amazon.com>
+```
+yinliaws
+force-pushed
+the
+cuda-gdrcopy-main
+branch
+from
+83f2e8d to
+28f32e7
+Compare
+December 17, 2026 00:40
+yinliaws
+commented
+Dec 17, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+Review of this PR (critical and optional items; trivial items omitted).
+Critical
+Ordering vs. legacy default stream. The existing path issues cuMemcpyAsync on opal_accelerator_cuda_memcpy_stream, which is created with flags 0 (a blocking stream), so it waits for prior legacy-default-stream work. The GDRCopy branch in accelerator_cuda_memcpy does a CPU load or store through the BAR with no such ordering. A kernel still running on the default stream that writes a buffer, followed directly by a small send from it, can read stale data. The option defaults to on. Suggested fix: synchronize the legacy default stream before the BAR access, or document the new requirement. Add a test with a default-stream kernel immediately before a small send, run with GDRCopy on and off.
+Optional
+Cost on nodes without GDRCopy. accelerator_cuda_gdr_copy runs cuPointerGetAttributes and takes the lock before checking accelerator_cuda_gdr_state == 0. On nodes without gdrdrv, every device copy under 32 KB pays those queries and then falls back. Checking the disabled state first would make the fallback free. Please measure OSU latency on a node without gdrdrv against main.
+Pin range may start before the allocation. accelerator_cuda_gdr_pin rounds pin_addr down to a 64 KB boundary, but range_start is not guaranteed to be 64 KB aligned. For an unaligned allocation the pin likely fails, and that allocation then stays on the stream path permanently. Small allocations are the target case, so please check on hardware which allocations actually get pinned.
+Lock held across the BAR copy. OPAL_THREAD_LOCK(&accelerator_cuda_gdr_lock) covers copy_to_mapping and copy_from_mapping, so up to 32 KB of CPU copy serializes every thread doing small device copies under MPI_THREAD_MULTIPLE. Consider narrowing the lock to the cache lookup and pin, or measure a multithreaded case.
+Freed allocations stay pinned. Entries for freed buffers keep their pin and mapping until evicted from the 32-entry cache. Each can pin up to gdrcopy_max_pin (1 GiB), so up to 32 GiB of BAR space can stay pinned after the application frees its buffers, and on GPUs with a small BAR1 aperture later pins may fail. Consider a smaller default max pin or cache size, and document the tradeoff.
+No make check test and no changelog entry. The four new MCA parameters are user-visible but have no release-notes entry under docs/release-notes/changelog/. The only validation so far is manual OSU runs. Please add a test that runs under make check covering the fallback and disabled paths, or state explicitly that the path is validated only manually.
+Thanks for the thorough review. I've pushed an update.
+Ordering vs. legacy default stream. Fixed as described in the inline reply: by default the legacy default stream is synchronized when busy, and there is a test for it.
+Cost on nodes without GDRCopy. The disabled state is now checked before any pointer query, so once the library or driver is known to be missing, a copy falls straight through to the stream path. I measured it with a GDRCopy library whose gdr_open fails, which is what happens without gdrdrv. Small device message latency and bandwidth were the same as main, as they were with accelerator_cuda_gdrcopy=0.
+Pin range before the allocation. I checked on hardware. Most small allocations (8 B to 4 KB) do not start on a 64 KB boundary. Pinning the range rounded down to whole GPU pages succeeded for all of them, and copies through it were correct. Pinning the exact, unaligned range failed in gdr_map. So the rounding is what makes small allocations work. I added a comment saying so, and the test sends from many small allocations.
+Lock held across the BAR copy. The lock now covers only the cache lookup and the pin. Each entry has a count of copies in progress, the copy runs outside the lock, and an entry in use is never evicted.
+Freed allocations stay pinned. You're right. On hardware, freed allocations that were still pinned kept their BAR1 space until they were unpinned, and the driver gave no callback. Every cache miss now first releases the entries whose allocation no longer exists, checked by the buffer ID at the allocation's start. The default gdrcopy_max_pin is now 64 MiB instead of 1 GiB, which bounds what the cache can hold between misses, and its description and the changelog explain the tradeoff.
+Test and changelog. There is a check-mpirun test, ompi/test/mpirun/accelerator_cuda_gdrcopy.c, skipped without a CUDA device. It is run with GDRCopy on, off, and with a GDRCopy library whose gdr_open fails. It covers sizes around both limits, small unaligned allocations, managed memory, allocations freed after use, and the default-stream ordering. All four parameters are in the v6.1.x changelog, plus the new one for the default-stream synchronization.
+With these changes, small device message latency is still well below main (roughly a third lower at a few bytes), and small message bandwidth is about twice as high. From 4 KB up, both match main.
+yinliaws
+requested a review
+from hppritcha
+December 17, 2026 00:46
+hppritcha
+reviewed
+Dec 21, 2026
+View reviewed changes
+Comment thread
+opal/mca/accelerator/cuda/accelerator_cuda_component.c
+float *opal_accelerator_cuda_mem_bw = NULL;
+bool opal_accelerator_cuda_gdrcopy = true;
+size_t opal_accelerator_cuda_gdrcopy_htod_limit = 32768;
+hppritcha
+Dec 21, 2026
+Copy link
+Copy Markdown
+Member
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+are these parameters optimized for a particular host cpu/gpu interconnect?
+hppritcha
+reviewed
+Dec 21, 2026
+View reviewed changes
+Comment thread
+opal/mca/accelerator/cuda/accelerator_cuda.c
+Outdated
+}
+for (int i = 0; i < ACCELERATOR_CUDA_GDR_CACHE_SIZE; ++i) {
+entry = &accelerator_cuda_gdr_cache[accelerator_cuda_gdr_next_evict];
+accelerator_cuda_gdr_next_evict = (accelerator_cuda_gdr_next_evict + 1)
+hppritcha
+Dec 21, 2026
+Copy link
+Copy Markdown
+Member
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Cache thrash with more than 32 live allocations. When an application sends from more than 32 device allocations in turn, every small copy misses: 32 cuPointerGetAttributes calls for the freed-entry sweep, then pin + map + get_info, plus unmap + unpin of the evicted entry. That is several ioctls plus an mmap/munmap per copy, likely costlier than the ~10 µs stream path this replaces (halo exchanges or per-peer staging buffers would hit this). The test's 64-small-allocation loop exercises exactly this pattern but only checks correctness. Could you measure latency for N > 32 buffers against main? Consider making the cache size an MCA parameter, using LRU rather than round-robin eviction, and/or backing off pinning when the miss rate stays high.
+hppritcha
+reviewed
+Dec 21, 2026
+View reviewed changes
+Comment thread
+opal/mca/accelerator/cuda/accelerator_cuda.c
+Outdated
+OPAL_THREAD_UNLOCK(&accelerator_cuda_gdr_lock);
+if (opal_accelerator_cuda_gdrcopy_sync_default_stream
+&& CUDA_ERROR_NOT_READY == cuStreamQuery(CU_STREAM_LEGACY)
+hppritcha
+Dec 21, 2026
+Copy link
+Copy Markdown
+Member
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+cuStreamQuery errors bypass the ordering sync. Only CUDA_ERROR_NOT_READY triggers the synchronize; any other error (e.g. CUDA_ERROR_INVALID_CONTEXT on a thread with no current context, or a sticky error from an earlier failed kernel) goes straight to the BAR copy unsynchronized, where the stream path would have reported the error. Suggest:
+```
+CUresult q = cuStreamQuery(CU_STREAM_LEGACY);
+if (CUDA_ERROR_NOT_READY == q) {
+    q = cuStreamSynchronize(CU_STREAM_LEGACY);
+}
+if (CUDA_SUCCESS != q) {
+    copied = -1;
+}
+```
+hppritcha
+reviewed
+Dec 21, 2026
+View reviewed changes
+Comment thread
+opal/mca/accelerator/cuda/accelerator_cuda.c
+entry->pin_addr = start & ~(ACCELERATOR_CUDA_GDR_PAGE_SIZE - 1);
+entry->pin_len = ((start + size + ACCELERATOR_CUDA_GDR_PAGE_SIZE - 1)
+& ~(ACCELERATOR_CUDA_GDR_PAGE_SIZE - 1)) - entry->pin_addr;
+if (entry->pin_len > opal_accelerator_cuda_gdrcopy_max_pin) {
+hppritcha
+Dec 21, 2026
+Copy link
+Copy Markdown
+Member
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Large / pooled allocations never benefit, but still pay the lookup. Since the whole allocation is pinned and anything over gdrcopy_max_pin is skipped, applications that sub-allocate from large slabs (PyTorch caching allocator, RMM, Kokkos) never get the fast path, yet each small copy from them still pays the attribute queries + lock + scan before falling back. Consider pinning a bounded window around the copied address (e.g. a 2 MiB-aligned region) keyed by (buffer ID, window base).
+Related question: has VMM memory (cuMemCreate/cuMemMap with gpuDirectRDMACapable) been tested with an unmap/remap at the same VA? If the buffer ID doesn't change across a remap, a cached pin would point at the old physical pages.
+hppritcha
+reviewed
+Dec 21, 2026
+View reviewed changes
+Comment thread
+opal/mca/accelerator/cuda/accelerator_cuda.c
+Outdated
+static int accelerator_cuda_gdr_open(void)
+{
+const char *libraries[] = {"libgdrapi.so.2", "libgdrapi.so", NULL};
+hppritcha
+Dec 21, 2026
+Copy link
+Copy Markdown
+Member
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Hard-coded GDRCopy ABI with an unversioned fallback. The layouts of gdr_info_v2_t and gdr_mh_t are copied by hand, and falling back to plain libgdrapi.so could pick up a future major version with a different layout, in which case get_info would write past the stack struct. Suggest loading only libgdrapi.so.2, or checking that gdr_runtime_get_version() reports major version 2 before using the library.
+hppritcha
+reviewed
+Dec 21, 2026
+View reviewed changes
+Comment thread
+opal/mca/accelerator/cuda/accelerator_cuda.c
+Outdated
+/* gdr_open fails when the gdrdrv kernel driver is not loaded */
+accelerator_cuda_gdr = accelerator_cuda_gdr_fn.open();
+if (NULL == accelerator_cuda_gdr) {
+goto error;
+hppritcha
+Dec 21, 2026
+Copy link
+Copy Markdown
+Member
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+No diagnostic when GDRCopy isn't used. Library not found, a missing symbol (GDRCopy releases that predate gdr_get_info_v2), and gdr_open failing (no gdrdrv) all fall back silently. A verbose-level message for each case would help users figure out why they aren't getting the fast path.
+hppritcha
+reviewed
+Dec 21, 2026
+View reviewed changes
+Comment thread
+ompi/test/mpirun/Makefile.am
+$(MPICC) -shared -fPIC -Wl,-soname,libgdrapi.so.2 \
+"$(srcdir)/accelerator_cuda_gdrcopy_stub.c" \
+-o accelerator_cuda_gdrcopy_stub.so; \
+for gdr in 1 0; do \
+hppritcha
+Dec 21, 2026
+Copy link
+Copy Markdown
+Member
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Test doesn't confirm the GDRCopy path was exercised. On a node without gdrdrv, the accelerator_cuda_gdrcopy 1 run silently takes the stream path and reports PASS, so it is indistinguishable from the 0 run. Consider running with --mca accelerator_base_verbose 10 and checking for the "using GDRCopy" line, or printing SKIP when GDRCopy is not active.
+hppritcha
+commented
+Dec 21, 2026
+Copy link
+Copy Markdown
+Member
+Second-round review. Thanks for the thorough update — all items from the first round (legacy-stream ordering, fallback cost without GDRCopy, lock scope, freed allocations staying pinned, test and changelog) look addressed. No critical issues this round; the following are optional, with inline comments where they anchor to code.
+Optional
+Cache thrash with more than 32 live allocations. With a working set above 32 allocations, every small copy misses: 32 cuPointerGetAttributes calls for the freed-entry sweep, pin + map + get_info, and unmap + unpin of the evicted entry — likely slower than the stream path. The test's 64-allocation loop hits exactly this but only checks correctness. Please measure N > 32 buffers against main; consider an MCA-tunable cache size, LRU eviction, and/or backing off when the miss rate is high. Since the feature is on by default, this is the one I'd most like to see data on before merge.
+cuStreamQuery errors bypass the ordering sync. Only CUDA_ERROR_NOT_READY triggers the synchronize; other errors (no current context, sticky errors) proceed with an unsynchronized BAR copy. Treat any non-success result as "take the stream path".
+Large / pooled allocations never benefit but pay the lookup. Allocations over gdrcopy_max_pin (typical of PyTorch/RMM/Kokkos slabs) always fall back after queries + lock + scan. Consider pinning a bounded window around the copy, keyed by (buffer ID, window base). Also: has VMM memory (cuMemCreate/cuMemMap, RDMA-capable) been tested across unmap/remap at the same VA?
+Hard-coded GDRCopy ABI with an unversioned fallback. Loading plain libgdrapi.so could pick up an incompatible future major version; get_info would then overrun the stack struct. Load only libgdrapi.so.2 or check gdr_runtime_get_version().
+No diagnostic when GDRCopy isn't used. Missing library, missing symbol (older GDRCopy without gdr_get_info_v2), and gdr_open failure all fall back silently; a verbose message per case would help users.
+Test doesn't confirm the GDRCopy path ran. Without gdrdrv, the "gdrcopy 1" run silently uses the stream path and reports PASS. Check for the "using GDRCopy" verbose line, or report SKIP when it isn't active.
+User docs. The new parameters and behavior are only in the changelog. docs/tuning-apps/accelerators/cuda.rst ("Run-time tuning and debugging") should describe the five MCA parameters, the BAR-space tradeoff, and when it is safe to turn off accelerator_cuda_gdrcopy_sync_default_stream.
+hppritcha
+commented
+Dec 21, 2026
+Copy link
+Copy Markdown
+Member
+of these optional items in #14899 (comment) i think 5 and 7 are the most important to address. gdrcopy using other MPI implementations has often been frustrating to diagnose when problems show up.
+accelerator/cuda: harden the GDRCopy path (review follow-up)
+…
+7c4c1ac
+```
+Follow-ups to the review of the GDRCopy fast path:
+
+- Keep cache misses from making small copies slower than the stream
+  path: evict the least recently used entry, release the pins of freed
+  allocations only when the cache or the pinned-bytes budget is full,
+  stop pinning new allocations for a while when the miss rate shows the
+  working set does not fit, and never create an entry for an allocation
+  too large to pin. Add accelerator_cuda_gdrcopy_cache_size and
+  accelerator_cuda_gdrcopy_max_pinned. A failed pin is no longer
+  remembered forever, since BAR space can come back.
+- Take the stream path on any cuStreamQuery error, not only when the
+  stream is busy, so the stream path reports it.
+- Check gdr_runtime_get_version() of every libgdrapi candidate
+  (libgdrapi.so.2, then libgdrapi.so) and skip one that is not 2.x, as
+  the gdr_info_v2_t layout is only known for 2.x.
+- Say, at accelerator_base_verbose 10, why GDRCopy is not used.
+- Add accelerator_cuda_gdrcopy_flush_writes to flush the GPUDirect RDMA
+  writes after a copy to device memory, for consumers other than work
+  launched later on the buffer's own GPU.
+- Make the check-mpirun test say when GDRCopy was not in use, and fail
+  when the library without a driver is not detected.
+
+Signed-off-by: George Bosilca <gbosilca@nvidia.com>
+```
+bosilca
+commented
+Dec 22, 2026
+Copy link
+Copy Markdown
+Member
+Performance numbers for the GDRCopy path, with the review fixes applied (cache LRU and back-off, byte budget, cuStreamQuery error handling, version-checked library lookup).
+Setup. One node, 2 ranks on separate GPUs, --mca pml ob1 --mca btl self,sm. 8x H100 80GB (driver 580.95.05), GDRCopy 2.5 with gdrdrv loaded. Release build (--disable-debug --with-platform=optimized, -O3 -DNDEBUG). OSU Micro-Benchmarks 7.5.2, -i 5000 -x 500, median of 3 runs. "off" is --mca accelerator_cuda_gdrcopy 0 (the stream path, same as main). "no driver" is a preloaded libgdrapi.so.2 whose gdr_open fails, as on a node without gdrdrv.
+Latency (osu_latency, one-way, microseconds)
+size
+D->D off
+D->D on
+speedup
+H->D off
+H->D on
+speedup
+D->H off
+D->H on
+speedup
+1
+14.86
+4.33
+3.43x
+7.64
+2.33
+3.28x
+7.68
+2.33
+3.30x
+64
+15.24
+5.20
+2.93x
+7.86
+2.82
+2.79x
+7.84
+2.80
+2.80x
+512
+15.52
+6.60
+2.35x
+8.15
+3.65
+2.23x
+8.15
+3.74
+2.18x
+1024
+15.71
+8.18
+1.92x
+8.34
+4.59
+1.82x
+8.35
+4.47
+1.87x
+4096
+17.79
+13.42
+1.33x
+10.09
+7.92
+1.27x
+10.10
+7.78
+1.30x
+16384
+23.15
+17.39
+1.33x
+13.94
+11.16
+1.25x
+14.02
+11.10
+1.26x
+32768
+36.31
+24.67
+1.47x
+24.32
+16.56
+1.47x
+24.40
+16.54
+1.48x
+65536
+51.61
+39.39
+1.31x
+38.23
+26.90
+1.42x
+38.52
+26.90
+1.43x
+(Copies from device memory above 4 KiB, and copies to it above 32 KiB, take the stream path.)
+Node without gdrdrv
+The "no driver" run is within 1% of "off" at every size and direction (ratio 0.987 to 1.006, in the noise), so a node without the driver pays nothing for the feature.
+Bandwidth (osu_bw D->D, MB/s)
+size
+off
+on
+1 KiB
+107.5
+156.3
+4 KiB
+400.7
+392.7
+32 KiB
+1405.2
+1810.8
+64 KiB
+1810.5
+2101.2
+256 KiB
+2312.7
+2394.6
+1 MiB
+2482.0
+2469.4
+4 MiB
+2526.9
+2495.5
+Large messages do not use GDRCopy; the differences from 512 KiB up (-1.2% to +0.4%) are run-to-run noise.
+Working set larger than the cache
+8-byte (and 1 KiB) ping-pong cycling over N distinct 1 MiB device allocations, one-way microseconds, default accelerator_cuda_gdrcopy_cache_size of 32:
+buffers
+8 B off
+8 B on
+1 KiB off
+1 KiB on
+1
+14.84
+5.24
+15.71
+8.07
+32
+14.99
+5.37
+15.82
+8.42
+33
+14.98
+6.37
+15.83
+9.81
+64
+14.97
+14.92
+15.81
+16.04
+256
+14.98
+15.47
+15.88
+16.37
+Without the LRU eviction and back-off in the follow-up commit, every copy missed once the working set passed 32 allocations: 83 us at 33 buffers, 96 us at 64 and 90 us at 256 (8 B, same node), against 15 us for the stream path. With them, a working set that does not fit the cache costs at most about 3% over the stream path.
+Correctness
+check-mpirun's accelerator_cuda_gdrcopy passes with GDRCopy on, off, with the no-driver library, and with accelerator_cuda_gdrcopy_flush_writes 1. It also builds and passes (GDRCopy reported as not used) on a --disable-dlopen configuration.
+bosilca
+requested changes
+Dec 22, 2026
+View reviewed changes
+bosilca
+left a comment
+Copy link
+Copy Markdown
+Member
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Thanks for the follow-up changes. The performance improvements are impressive, and most of the concerns raised in the previous review have been addressed. I still have a few concerns about correctness and portability.
+1. Thread safety of GDRCopy
+The reference counting mechanism protects individual mappings against eviction while a copy is in progress. However, it does not protect GDRCopy's internal state.
+GDRCopy 2.5 explicitly states that it is not thread-safe. In particular, gdr_map() and gdr_unmap() modify global mapping-type counters that are read by both copy functions to determine the required memory fence.
+Consequently, with MPI_THREAD_MULTIPLE, a copy can race with the mapping or unmapping of an unrelated allocation. We need to ensure that mapping operations cannot execute concurrently with copies. A reader-writer lock might be an option to preserve concurrency between copies.
+Additionally, accelerator_cuda_gdr_state is declared volatile and read outside the lock while another thread can write it under the lock. volatile does not provide synchronization guarantees. We should use an atomic variable instead.
+2. Pointer classification failure
+In accelerator_cuda_gdr_copy(), when the transfer direction is unspecified and the destination is device memory, a failed source pointer query is implicitly treated as an indication that the source is host memory. This could result in the CPU attempting to dereference a device pointer.
+I would suggest changing the condition to:
+```
+if (CUDA_SUCCESS != cuPointerGetAttributes(1, attrs, other_value, (CUdeviceptr) src)
+    || CU_MEMORYTYPE_DEVICE == other_type) {
+    return OPAL_ERR_NOT_AVAILABLE;
+}
+```
+This is consistent with the destination pointer check earlier in the same function.
+3. GPUDirect RDMA write flushing
+The return value of cuFlushGPUDirectRDMAWrites() is currently ignored. Moreover, for CUDA versions prior to 11.3, the operation is compiled out, but the MCA parameter remains available.
+If the user explicitly requests this ordering guarantee, we should either provide it or report that it cannot be satisfied. Silently ignoring the request could lead to correctness issues that are particularly difficult to diagnose.
+4. Testing with --disable-dlopen (non-blocking)
+The missing-driver test explicitly expects the gdr_open failed diagnostic. However, when Open MPI is configured with --disable-dlopen, accelerator_cuda_gdr_open() returns before reaching gdr_open(). The MPI program can validate all the data and print PASS, yet the Makefile will still report a failure.
+Could we use $(OMPI_INFO) --parsable --config to check for option:dlopen:yes and skip just the missing-driver scenario when dynamic loading is disabled? The first two runs would still validate the stream fallback.
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+Target: main
+3 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

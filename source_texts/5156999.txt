@@ -1,0 +1,193 @@
+GOAT H1: Halo: Combat Evolved ported from its decompilation to macOS, Windows, Linux, Android and VR - rt2: the reflections', the light grid's and the bounce's draws as two raygen kernels (shading, shadow rays) by erincena · Pull Request #1674 · OpenH1/goath1
+
+rt2: the reflections', the light grid's and the bounce's draws as two raygen kernels (shading, shadow rays) by erincena · Pull Request #1674 · OpenH1/goath1 · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+erincena
+commented
+Dec 2, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Collaborator
+Lever 1 of the round-3 plan, second pass: three indirect draws split into a shading kernel and a lean rays kernel, as #1661 did for main DI. Base numbers on b30 1814:
+the reflections (specular): 2.04 ms, visible_through 27% of samples;
+the light grid: 2.29 ms, visible_through 33%;
+the bounce: 3.59 ms, visible_through 19%.
+They share one record machinery (lt/indirect.glsl's wave_*), so they're in one PR. Stacked on #1671: it shares the records image and its helper. Base is rt2-di-reservoir-wave; merge #1671 first.
+What it does
+lit_through(f, ray...) (lt/indirect.glsl) is f * through_from(...). The sun and sky shadow terms the reflections use go through it: suns_rows (the narrow suns at a reflection's hit, via hit_cached), the shine's sun loop in direct_specular, and sky_escaped. In every other kernel it is the old expression, bit for bit (through_by is through_from with owner = carrier).
+e1_indirect_specular_shade.rgen (LT_WAVE_SHADE): the same specular_main. While it runs, lit_through keeps up to 2 terms a pixel as records: f times the factors its caller multiplies it by afterwards (wave_scale: albedo, the hit's tint, fade, lobe weight), the ray, and a slot (shine, ray sum, or sky). Each kept term contributes 0 to the shading kernel's own sums. Terms past 2, or rays whose ids the record can't hold, are traced in place as before.
+At its end the shading kernel writes a 2-texel head: the shine and ray sum without the kept terms, plus hits, escaped, empty and the guide distance. It writes exit 0 at every pixel whose outputs it wrote itself (no surface or no lobe), because the image held another draw's texels before.
+e1_indirect_specular_trace.rgen (LT_WAVE_TRACE): adds each record's f x through to its slot, then runs specular_main's tail (result, direct guide, indirect guide). 36 KB.
+A sky term is counted escaped only where its light is non-zero and finite, as specular_main counted it. So the rays' mean (met) is the same.
+No new VRAM. The records use the main direct light's records image, which the direct light is done with by the time the reflections draw. That image now only grows, to the largest inputs asked (lt_di_records), so a direct light at a reduced resolution and the reflections at the lighting's never remake it.
+The reflections' target and guides get storage usage where the kernels exist.
+The old draw stays for:
+devices without raygen kernels;
+the glass's mirror rays;
+the lean set (HALO_LT_LEAN=1, whose kernels these are not);
+a kernel still compiling (both are asked before either runs, and at map preparation).
+Why the light is the same (to float rounding)
+Each kept term is the one kernel's f x through, with the same ray (origin, d, t, mask kept as raw bits; these rays have receiver -1 and no owner or carrier).
+The term is multiplied by its caller's later factors in a different order, and summed in a different order.
+The one kernel zeroed a whole sum when it was not finite: the shine (direct_specular), a hit's radiance (reflection_radiance, and again after the tint).
+A kept term's light is f x through, with through finite in [0, 1]. So the one kernel's sum was non-finite exactly where f or the sum's other terms were.
+wave_drop drops the sum and every record kept since the sum began in those cases.
+The single remaining difference is a sum that overflowed only once the kept terms were added in (around 1e38).
+Not measured (no GPU runs, per the round's rules). For main's combined check: the per-channel means should match master to rounding. A pixel writes and reads 2 head texels plus 3 texels per kept term (at most 128 B each way).
+Checks: python3 tools/vulkan_lt_shaders.py --check: 46 kernels compile, spirv-val clean. goat-rig @omarchy build rt2-specular-wave builds with no warnings in the changed files. tools/test_rt2_light_colour.py passes. tools/test_rt2_cache_layout.py fails as it does on master (DI_GRID and SPECULAR_RAY share bit 8192); this change doesn't touch that.
+The light grid (e1_indirect_grid_shade.rgen / _trace.rgen):
+Kept terms are the face's direct light (hit_direct: each kind's RIS pick and the two heroes through di_hit_layers, plus the wide and narrow suns) and the indirect ray's hit's narrow suns. hit_path sets the hit's factor, through x albedo.
+di_hit_layers' term is kept as f*w (or f/density) times through, only in the shading kernels. The other kernels keep the old expression.
+The head (3 texels): the cell's three means after this frame's light without the kept terms (unclamped), the count, the face normal, and known/escaped/side flags.
+The rays' kernel adds each term's share. grid_main's mean += (e - mean) / count is linear in e, so the share is 1/count of its light, applied as e, as 3 lum(v) n (or side) and as lum(v) for the sky. Then it clamps as grid_main does.
+front and indirect are each dropped with their records where not finite, as before.
+The bounce (e1_indirect_bounce_shade.rgen with LT_RAYGEN, so its shading keeps the SER reorder, and _trace.rgen):
+Kept terms are each hit's narrow suns.
+The head holds the rays' sum without them, the rays' count, the code, the hit distance, and the history's mean and count.
+The rays' kernel computes e = (sum + kept) / rays and adds the history mean's share (kept / rays / count), then writes the outputs as the raygen main did (history, guide).
+ReSTIR GI's draw is not split.
+Layout: a launch texel's texels sit one after another in the image's rows, and the image's room is shared out over the launch, at most 6 records a texel. That gives:
+the reflections: 2 records a pixel;
+the grid (160x5760 cells): 5;
+the bounce (half resolution): 6.
+The parts need no image of their own. indirect_wave falls back to the old draw if the records have no room for one record a texel.
+Not in this PR: the cache update. Its path writes the cache up to 4 times, at different vertices. Each write's value is linear in the hits' shadow terms, with its own coefficients and layers. Splitting it means moving those writes (the atomics) into the rays' kernel, which is a design of its own.
+erin.cena
+added 4 commits
+December 1, 2026 23:52
+rt2: the unified light's reservoirs' draws as raygen kernels (shading…
+…
+60c00b9
+```
+…, rays)
+
+The level's light sources' and the dynamic lights' reservoir draws split the
+way the main draw was (#1661): a shading kernel draws RIS, the history and
+the merge's targets and keeps its two rays (the fresh pick's shadow ray, the
+history's validation ray) and the merge's inputs as records in the main
+draw's records image; a lean rays' kernel walks them and runs the same merge
+(di_merge, factored out of di_sample). Rays kept whole (d, t, receiver, owner,
+carrier, mask) and the merge's hash state kept, so the reservoirs are the
+same bit for bit. Old draws stay for devices without raygen kernels and
+while a kernel compiles.
+```
+rt2: the reflections' draw as two raygen kernels (shading, shadow rays)
+…
+66b7201
+```
+The reflections' draw (specular_main) split the way the main direct light was:
+the shading kernel draws it as before but keeps the suns' and the sky's
+shadow-ray terms (lit_through: f, the factors after it, the ray) as records in
+the direct light's records image, up to two a pixel (the rest traced in
+place), and the rays' kernel walks them, adds their light to the shine or the
+rays' sum (a sky term counted escaped where its light is not 0, as before) and
+writes the outputs. Non-finite terms drop their sum and its records, as the
+one kernel's tests did. The records image is shared and only grows, so the
+direct light at a reduced resolution and the reflections at the lighting's
+never make it again. Old draw kept for devices without raygen kernels, the
+glass, the lean set and while a kernel compiles.
+```
+rt2: the light grid's draw as two raygen kernels; the indirect record…
+…
+450ec13
+```
+…s laid out by the launch
+
+The light grid's draw (grid_main) split as the reflections' was: its face's
+direct light (each kind's pick and the heroes through di_hit_layers, the
+suns) and the indirect ray's hit's narrow suns kept as records, the rays'
+kernel adding their share (1 / count of their light) to the cell's means and
+clamping as grid_main does. The indirect parts' records are laid out by
+their launch (a texel's records one after the other in the image's rows,
+the image's room shared out, at most 6 a texel), so the grid's 160x5760
+cells keep 5 records each at 1080p in the direct light's records image.
+```
+rt2: the bounce's draw as two raygen kernels (its shading reordered a…
+…
+2251cc2
+```
+…s before, its hits' narrow suns' rays apart)
+
+bounce_main's hits' narrow suns (hit_cached's, through hit_path's scale) kept
+as records; the rays' kernel adds them to the rays' sum, e their mean, and the
+history's mean their share (1 / count), then writes the outputs as the raygen
+main did. The shading kernel keeps the reorder (LT_RAYGEN). Not ReSTIR GI's
+draw.
+```
+erincena
+changed the title
+rt2: the reflections' draw as two raygen kernels (shading, shadow rays)
+rt2: the reflections', the light grid's and the bounce's draws as two raygen kernels (shading, shadow rays)
+Dec 2, 2026
+Merge master (light store, register work, RADV kernel set) into rt2-s…
+…
+db2ad23
+```
+…pecular-wave
+
+The reflections', the grid's and the bounce's two-kernel split now goes
+through master's indirect_launch (indirect_wave_part), never for the
+store-reading parts or HALO_LT_DI=old; the grid's split only where the grid
+is launched whole (HALO_LT_GRID_LIST=0), its work lists the default. A hit's
+one shadow ray (one_end) is kept as a record in the shading kernels. The
+reservoir split from #1671 is dropped for master's single reservoir
+launches (LT_DI_LAUNCH). The six kernels are registered in the backend's
+table (with their RADV set), which they were not before.
+```
+erincena
+commented
+Dec 2, 2026
+Copy link
+Copy Markdown
+Collaborator
+Author
+merged master (store), resolution notes: the three splits now hang off master's indirect_launch (indirect_wave_part); the store-reading kernels, HALO_LT_DI=old and ReSTIR GI keep master's paths. The grid's split runs only with HALO_LT_GRID_LIST=0, since master's work lists are the default and the two don't combine. Master's one shadow ray per hit (one_end) is now the record the shading kernels keep, in place of the old per-term rays in di_hit_layers. The reservoir split from #1671 is dropped in favor of master's single reservoir launches (LT_DI_LAUNCH); only the grow-only records image is kept. Fixed along the way: the six shade/trace kernels were never in the backend's kernel table, so before this they could not load. They're registered now, RADV set included, and the bounce shade kernel has LT_REORDER. vulkan_lt_shaders --check: 67 kernels + 47 RADV compile, spirv-val clean. 5900X builds of db2ad23 pass: release + linux_replay, and Windows. Not timed. The PR base is still rt2-di-reservoir-wave and should probably move to master.
+erincena
+changed the base branch from
+rt2-di-reservoir-wave
+to
+master
+December 2, 2026 22:24
+erincena
+commented
+Dec 3, 2026
+Copy link
+Copy Markdown
+Collaborator
+Author
+Timed on master 8176e6a (4090, replay cost, store off): b30 +0.30 ms, a10 +0.18 ms against master; picture unchanged. Closing as slower; the branch stays.
+erincena
+closed this
+Dec 3, 2026
+erincena
+mentioned this pull request
+Dec 3, 2026
+rt2: 120 fps at 4K, worked back from the budget (store-era lighting pass, DLSS SR, visibility pass)
+#1717
+Closed
+startupfoundry
+deleted the
+rt2-specular-wave
+branch
+December 4, 2026 16:53
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

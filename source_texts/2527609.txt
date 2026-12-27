@@ -1,0 +1,264 @@
+This repository contains the implementation of our novel approach associated with the paper "Don't Splat Your Gaussians" to modeling and rendering scattering and emissive media using volumetric primitives with the Mitsuba renderer. - volumetric_primitives/volprim/integrators/volprim_tomography.py at main · facebookresearch/volumetric_primitives
+
+volumetric_primitives/volprim/integrators/volprim_tomography.py at main · facebookresearch/volumetric_primitives · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+FilesExpand file tree
+main
+/
+volprim_tomography.py
+Copy path
+Blame
+More file actions
+Blame
+More file actions
+Latest commit
+History
+History
+History
+132 lines (95 loc) · 5.16 KB
+main
+/
+volprim_tomography.py
+Copy path
+Top
+File metadata and controls
+Code
+Blame
+132 lines (95 loc) · 5.16 KB
+Raw
+Copy raw file
+Download raw file
+Open symbols panel
+Edit and raw actions
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+20
+21
+22
+23
+24
+25
+26
+27
+28
+29
+30
+31
+32
+33
+34
+35
+36
+37
+38
+39
+40
+41
+42
+43
+44
+45
+46
+47
+48
+49
+50
+51
+52
+53
+54
+55
+56
+57
+58
+59
+60
+61
+62
+63
+64
+65
+66
+67
+68
+69
+70
+71
+72
+73
+74
+75
+76
+77
+78
+79
+80
+81
+82
+83
+84
+85
+86
+87
+88
+89
+90
+91
+92
+93
+94
+95
+96
+97
+98
+99
+100
+101
+102
+103
+104
+105
+106
+107
+108
+109
+110
+111
+112
+113
+114
+115
+116
+117
+118
+119
+120
+121
+122
+123
+124
+125
+126
+127
+128
+129
+130
+131
+132
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+#
+# This source code is licensed under the MIT license found in the
+# LICENSE file in the root directory of this source tree.
+from __future__ import annotations # Delayed parsing of type annotations
+import drjit as dr
+import mitsuba as mi
+from mitsuba.ad.integrators.common import RBIntegrator
+from .common import *
+class VolumetricPrimitiveTomographyIntegrator(RBIntegrator):
+'''
+This plugin implements a simple tomography integrator for ellipsoids shapes,
+which only account for the absorption in the volume (e.g. no scattering).
+Parameters:
+max_depth (int): Maximum path depth. A value of -1 indicates no limit.
+kernel_type (str): Name of the kernel to use for rendering the volumetric primitives, one of ['gaussian', 'epanechnikov'].
+hide_emitters (bool): Hide emitters from indirect light sampling.
+'''
+def __init__(self, props=mi.Properties()):
+super().__init__(props)
+max_depth = int(props.get("max_depth", 64))
+if max_depth < 0 and max_depth != -1:
+raise Exception('"max_depth" must be set to -1 (infinite) or a value >= 0')
+self.max_depth = mi.UInt32(max_depth if max_depth != -1 else 0xFFFFFFFF) # Map -1 (infinity) to 2^32-1 bounces
+# Those kernel parameters are required for the volumetric transmittance model
+props['kernel_full_range'] = True
+props['kernel_normalized'] = False
+self.kernel = Kernel.factory(props)
+def eval_transmission(self, si, ray, active):
+'''
+Evaluate the transmission model on intersected volumetric primitives
+'''
+ellipsoid = Ellipsoid.gather(si.shape, si.prim_index, active)
+sigmat = si.shape.eval_attribute_1('sigma_t', si, active)
+density = self.kernel.density_integral(ray, ellipsoid, None, None, active)
+return dr.exp(-density * sigmat)
+@dr.syntax
+def sample(self, mode, scene, sampler, ray, δL, state_in, active, **kwargs):
+# This integrator only supports environment emitters
+emitter = scene.environment()
+# --------------------- Configure integrator state ---------------------
+primal = mode == dr.ADMode.Primal
+ray = mi.Ray3f(dr.detach(ray))
+active = mi.Bool(active)
+depth = mi.UInt32(0)
+if not primal: # If the gradient is zero, stop early
+active &= dr.any((δL != 0))
+L = mi.Spectrum(0.0 if primal else state_in) # Radiance accumulator
+δL = mi.Spectrum(δL if δL is not None else 0) # Differential radiance
+β = mi.Spectrum(1.0) # Path throughput weight
+# ----------------------------- Main loop ------------------------------
+while dr.hint(active, label=f"Primitive tracing ({mode.name})"):
+# --------------------- Find next intersection ---------------------
+si = scene.ray_intersect(
+ray,
+coherent=(depth == 0),
+ray_flags=mi.RayFlags.All | mi.RayFlags.BackfaceCulling,
+active=active,
+)
+# ----------------- Primitive emission evaluation ------------------
+Le = mi.Spectrum(0.0)
+with dr.resume_grad(when=not primal):
+transmission = self.eval_transmission(si, ray, active)
+β[active] *= transmission
+# -------------- Differential phase only (PRB logic) ---------------
+with dr.resume_grad(when=not primal):
+if not primal:
+# Differentiable reflected indirect radiance for primitives
+Lr_ind = L * transmission / dr.detach(transmission)
+# Differentiable Monte Carlo estimate of all contributions
+Lo = Le + Lr_ind
+Lo = dr.select(active & dr.isfinite(Lo), Lo, 0.0)
+if mode == dr.ADMode.Backward:
+dr.backward_from(δL * Lo)
+else:
+δL += dr.forward_to(Lo)
+# -------------- Interaction with environment emitter --------------
+escaped_medium = active & ~si.is_valid()
+escaped_medium &= ~((depth == 0) & mi.Bool(self.hide_emitters))
+L_dir = dr.select(escaped_medium, β * emitter.eval(si, escaped_medium) , 0.0)
+# ------- Update loop variables based on current interaction -------
+L[active] = (L + L_dir) if primal else (L - L_dir)
+# Spawn new ray (don't use si.spawn_ray to avoid self intersections)
+ray.o[active] = si.p + ray.d * 1e-4
+# ----------------------- Stopping criterion -----------------------
+active &= si.is_valid()
+depth[active] += 1
+# # Kill path if has insignificant contribution
+# active &= dr.max(β) > 0.01
+# Don't estimate next recursion if we exceeded number of bounces
+active &= depth < self.max_depth
+return L if primal else δL, True, [], L
+def to_string(self):
+return f"VolumetricPrimitiveTomographyIntegrator[]"
+mi.register_integrator("volprim_tomography", lambda props: VolumetricPrimitiveTomographyIntegrator(props))
+You can’t perform that action at this time.

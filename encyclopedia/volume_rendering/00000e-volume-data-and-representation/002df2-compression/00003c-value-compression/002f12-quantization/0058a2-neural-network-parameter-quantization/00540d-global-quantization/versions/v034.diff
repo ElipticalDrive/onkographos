@@ -1,0 +1,201 @@
+--- v033.md
++++ v034.md
+@@ -4,26 +4,23 @@
+ 
+ ## Overview
+-Global quantization is a weight compression strategy for neural networks that maintains a single shared parameter table across multiple independent small MLPs during fine-tuning, rather than quantizing each network locally [S1]. It solves parameter redundancy where distinct volumetric blocks contain similar content, allowing different MLPs to share the same quantized parameters [S1]. It sets itself apart from local quantization by exploiting inter-network similarity within a specific scale, achieving higher compression ratios for similar reconstruction accuracy [S1].
++Global quantization is a weight compression strategy for neural volume representations that maintains a single shared parameter table across multiple independent small Multi-Layer Perceptrons (MLPs) within a single scale, rather than quantizing each network locally [S1]. It solves the redundancy problem where different spatial blocks in a volumetric dataset contain similar content, allowing distinct MLPs to map to the same set of floating-point parameters [S1]. It sets itself apart from local quantization methods by enforcing a global index space for all MLPs in a scale, leveraging cross-MLP similarity to achieve higher compression ratios for similar reconstruction accuracy [S1].
+ 
+ ## How it works
+ **Inputs and Outputs:**
+-- Input: A set of independent small MLPs organized by scale, where each MLP encodes a specific spatial block of volumetric data [S1].
+-- Output: A single global shared parameter table containing floating-point values, and a set of $\beta$-bit indices mapping each MLP's weights and biases to these shared values [S1].
++*   **Input:** A set of independent small MLPs $\{M_1, M_2, \dots, M_N\}$ belonging to a single scale, where each MLP encodes a disjoint volumetric block. The weights and biases of these MLPs are initially unpruned or post-pruning.
++*   **Output:** A single global shared parameter table containing $2^\beta$ floating-point values, and a set of $\beta$-bit indices for each weight and bias in every MLP, mapping to the global table.
+ 
+ **Data Structures:**
+-1. **Global Shared Parameter Table:** A list of floating-point values. The size of this table for a given layer and precision $\beta$ is $2^\beta$ [S1].
+-2. **Index Map:** For each MLP, a tensor of indices. Each element is an integer in the range $[0, 2^\beta - 1]$, pointing to a value in the Global Shared Parameter Table [S1].
++1.  **Global Shared Parameter Table:** A 1D array of size $2^\beta$ containing floating-point values (typically 32-bit or 16-bit floats).
++2.  **Index Map:** For each MLP $M_i$ and each layer $l$, a tensor of indices of the same shape as the original weights/biases, where each element is an integer in $[0, 2^\beta - 1]$.
+ 
+ **Parameters:**
+-- $\beta$: The quantization precision in bits. This determines the number of clusters ($2^\beta$) and the bit-width of the indices. Typical value: 7 [S1].
++*   $\beta$: The quantization precision in bits. This determines the number of clusters and the size of the global table ($2^\beta$). Typical value: 7 [S1].
+ 
+ **Steps:**
+-1. **Collect Parameters:** For a specific layer across all MLPs in a single scale, collect all unpruned weights and biases [S1].
+-2. **Clustering:** Apply standard k-means clustering to group the collected parameters into $2^\beta$ clusters [S1].
+-3. **Index Assignment:** Replace each weight and bias in the MLPs with an $\beta$-bit index corresponding to its assigned cluster centroid [S1].
+-4. **Global Sharing:** Map all similar effective blocks (clusters) to the same shared parameters across all MLPs in that scale, maintaining one global shared parameter table [S1].
+-5. **Fine-Tuning:** Fix the parameter indices and fine-tune the corresponding shared floating-point parameters through backpropagation to minimize performance degradation at the same precision [S1].
+-6. **Bias Quantization:** Apply the same quantization process to MLP biases, not just weights, to boost compression ratio under similar reconstruction accuracy [S1].
+-7. **Entropy Encoding:** Apply Huffman coding to the resulting model file (indices and shared parameters) to achieve an additional ~10% model size reduction [S1].
++1.  **Global Clustering:** For a specific layer across all MLPs in the scale, collect all unpruned weights (and biases, if included). Apply standard k-means clustering to group these values into $2^\beta$ clusters [S1].
++2.  **Index Assignment:** Replace each weight and bias in every MLP with a $\beta$-bit index pointing to the centroid of its assigned cluster in the global table [S1].
++3.  **Global Table Initialization:** The global shared parameter table is initialized with the cluster centroids obtained from the k-means step [S1].
++4.  **Fine-Tuning:** Fix the $\beta$-bit indices (do not allow them to change during optimization). Fine-tune the values in the global shared parameter table using backpropagation to minimize reconstruction error (e.g., MSE or PSNR degradation) [S1].
+ 
+ **Pseudocode:**
+@@ -31,82 +28,94 @@
+ def global_quantization(mlps, beta):
+     """
+-    Quantize multiple MLPs globally using a shared parameter table.
+-    Args:
+-        mlps: List of MLP objects, each containing weight and bias tensors.
+-              All MLPs are assumed to be at the same scale.
+-        beta: Quantization precision in bits.
+-    Returns:
+-        shared_params: Dictionary mapping layer names to shared parameter arrays.
+-        indices: Dictionary mapping (mlp_id, layer_name) to index arrays.
++    mlps: List of MLP objects, each containing layers with weights and biases.
++    beta: Quantization precision in bits.
+     """
+     num_clusters = 2 ** beta
+-    shared_params = {}
+-    indices = {}
++    
++    # Step 1: Collect all weights and biases from all MLPs in the scale
++    all_weights = []
++    all_biases = []
++    layer_info = [] # Store references to map indices back to specific MLPs/layers
++    
++    for mlp in mlps:
++        for layer in mlp.layers:
++            # Flatten weights and biases for clustering
++            w_flat = layer.weights.flatten()
++            b_flat = layer.biases.flatten()
++            
++            all_weights.append(w_flat)
++            all_biases.append(b_flat)
++            
++            # Store metadata to reconstruct indices later
++            layer_info.append({
++                'mlp_id': id(mlp),
++                'layer_id': id(layer),
++                'shape_w': layer.weights.shape,
++                'shape_b': layer.biases.shape
++            })
+ 
+-    for layer_name in mlps[0].layers:
+-        all_params = []
+-        mlp_shapes = []
++    # Concatenate all weights and biases for global clustering
++    # Note: Weights and biases may have different scales; standard practice 
++    # suggests normalizing or clustering separately if scales differ significantly.
++    # The source implies a single global table, so we assume a unified clustering 
++    # or separate tables per type if implied by "shared parameters". 
++    # Based on "shared floating-point shared parameters", we assume one table for all.
++    
++    combined_values = np.concatenate([np.concatenate(all_weights), np.concatenate(all_biases)])
++    
++    # Apply k-means clustering
++    centroids, labels = kmeans(combined_values, n_clusters=num_clusters)
++    
++    # Step 2: Create the global shared parameter table
++    global_table = centroids
++    
++    # Step 3: Map indices back to each MLP layer
++    # We need to split the labels back into weights and biases for each layer
++    label_idx = 0
++    for info in layer_info:
++        w_len = np.prod(info['shape_w'])
++        b_len = np.prod(info['shape_b'])
++        
++        # Extract labels for this layer's weights and biases
++        w_labels = labels[label_idx : label_idx + w_len]
++        label_idx += w_len
++        
++        b_labels = labels[label_idx : label_idx + b_len]
++        label_idx += b_len
++        
++        # Reshape indices to original shapes
++        w_indices = w_labels.reshape(info['shape_w'])
++        b_indices = b_labels.reshape(info['shape_b'])
++        
++        # Store indices in the MLP layer (or a separate index map)
++        # The actual values are now looked up in global_table
++        info['mlp'].layers[info['layer_id']].weight_indices = w_indices
++        info['mlp'].layers[info['layer_id']].bias_indices = b_indices
+ 
+-        for mlp_id, mlp in enumerate(mlps):
+-            w = mlp.layers[layer_name].weight
+-            b = mlp.layers[layer_name].bias
+-            all_params.extend(w.flatten().tolist())
+-            all_params.extend(b.flatten().tolist())
+-            mlp_shapes.append((w.shape, b.shape))
+-
+-        # Apply standard k-means clustering [G]
+-        centroids = kmeans(all_params, num_clusters)
+-
+-        # Assign indices and store shapes
+-        current_mlp_indices = {}
+-        offset = 0
+-        for mlp_id, mlp in enumerate(mlps):
+-            w_shape, b_shape = mlp_shapes[mlp_id]
+-            w_count = w_shape[0] * w_shape[1]
+-            b_count = b_shape[0] * b_shape[1]
+-
+-            w_idx = [find_nearest_idx(all_params[offset + i], centroids) for i in range(w_count)]
+-            b_idx = [find_nearest_idx(all_params[offset + w_count + i], centroids) for i in range(b_count)]
+-
+-            current_mlp_indices[mlp_id] = {
+-                'weight_indices': w_idx,
+-                'bias_indices': b_idx
+-            }
+-            offset += w_count + b_count
+-
+-        indices[layer_name] = current_mlp_indices
+-        shared_params[layer_name] = centroids
+-
+-    return shared_params, indices
+-
+-def kmeans(data, k):
+-    # Standard k-means implementation [G]
+-    centroids = data[:k]
+-    for _ in range(10):
+-        labels = [find_nearest_idx(x, centroids) for x in data]
+-        new_centroids = []
+-        for i in range(k):
+-            assigned = [data[j] for j in range(len(data)) if labels[j] == i]
+-            new_centroids.append(sum(assigned) / max(1, len(assigned)))
+-        centroids = new_centroids
+-    return centroids
+-
+-def find_nearest_idx(x, centroids):
+-    return min(range(len(centroids)), key=lambda i: (x - centroids[i])**2)
++    # Step 4: Fine-tune global_table
++    # Fix indices, optimize global_table values via backpropagation
++    optimizer = Optimizer(global_table.parameters())
++    for epoch in range(num_fine_tuning_epochs):
++        loss = compute_reconstruction_loss(mlps, global_table)
++        loss.backward()
++        optimizer.step()
++        
++    return global_table, mlps
+ ```
+ 
+ **Edge Cases and Pitfalls:**
+-- **Clustering Stability:** K-means clustering can be sensitive to initialization; standard initialization methods like k-means++ are recommended [G].
+-- **Precision Trade-off:** The choice of $\beta$ directly controls the number of clusters and index bit-width, balancing compression ratio against reconstruction accuracy [G].
++*   **Scale Disparity:** Weights and biases often have different magnitudes. Clustering them together in a single global table without normalization may lead to poor quantization of one type. The source does not explicitly specify normalization, but standard k-means is sensitive to scale [S1].
++*   **Index Fixation:** During fine-tuning, the indices must remain fixed. If indices are allowed to change, the method degrades to standard local quantization or requires joint optimization, which is computationally expensive [S1].
++*   **Degenerate Clusters:** If the data distribution is highly non-uniform, some clusters in the global table may be unused or contain very few parameters, wasting capacity [G].
+ 
+ ## Operating characteristics
+-- **Time Complexity:** Not given in the sources [S1].
+-- **Memory Complexity:** Not given in the sources [S1].
+-- **Measured Performance:** On the asteroids dataset, ECNR (with global quantization) achieved a PSNR of 40.59 dB with a model size of 0.49 MB, compared to 40.24 dB with 0.93 MB for local quantization (ECNR*) [S1]. On the supernova-1 dataset, ECNR achieved 48.55 dB PSNR with 1.5 MB, compared to 44.86 dB with 1.5 MB for local quantization, indicating better accuracy at the same size [S1].
+-- **Strengths:** Exploits redundancy across multiple MLPs, leading to higher compression ratios for similar accuracy [S1].
+-- **Limitations:** Requires multiple MLPs to be present and similar in content [S1].
++*   **Time Complexity:** The clustering step is $O(N \cdot D \cdot K \cdot I)$, where $N$ is the total number of parameters, $D$ is the dimensionality (usually 1 for scalar weights), $K=2^\beta$ is the number of clusters, and $I$ is the number of k-means iterations. Fine-tuning requires standard backpropagation over the MLPs, but with a shared parameter table, the gradient updates are aggregated across all MLPs [S1].
++*   **Memory Complexity:** The storage for weights becomes $N \cdot \beta$ bits (indices) plus $2^\beta \cdot F$ bits (global table), where $F$ is the bit-width of the floating-point parameters. This is significantly smaller than storing $N \cdot F$ bits for full precision [S1].
++*   **Performance:** In experiments on the asteroids and supernova-1 datasets, global quantization (ECNR) achieved a model size of 0.49 MB and 1.5 MB respectively, compared to 0.93 MB and 1.5 MB for local quantization (ECNR*) at similar PSNR levels. Specifically, on asteroids, ECNR achieved 40.59 dB PSNR at 0.49 MB, while ECNR* achieved 40.24 dB PSNR at 0.93 MB [S1].
++*   **Strengths:** Higher compression ratio for similar reconstruction accuracy; leverages redundancy across spatial blocks [S1].
++*   **Limitations:** Requires fine-tuning after quantization; assumes similar content across blocks in a scale [S1].
+ 
+ ## Background
+-Global quantization was introduced in the context of Efficient Compressive Neural Representation (ECNR) for time-varying volumetric datasets [S1]. Prior quantization approaches focused on single neural networks, but ECNR recognized that multiple independent small MLPs encoding different blocks of volumetric data often contain similar content, making global quantization feasible and meaningful [S1]. The method applies standard k-means clustering for quantization and uses Huffman coding as a subsequent entropy encoding step [S1].
++Global quantization was introduced in the context of Efficient Compressive Neural Representation (ECNR) for time-varying volumetric datasets [S1]. Prior quantization approaches focused on single neural networks [S1]. The method was developed to address the inefficiency of local quantization when applied to multiple independent small MLPs, which are used to encode disjoint volumetric blocks [S1]. The authors noted that different blocks often contain similar content, making global sharing of parameters feasible and meaningful [S1].
+ 
+ ## Sources

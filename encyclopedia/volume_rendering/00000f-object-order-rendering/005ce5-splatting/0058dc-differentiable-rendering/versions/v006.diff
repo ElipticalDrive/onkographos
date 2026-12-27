@@ -1,0 +1,187 @@
+--- v005.md
++++ v006.md
+@@ -1,5 +1,3 @@
+ # Differentiable Rendering
+-
+-
+ ## Overview
+ Differentiable rendering in the context of splatting refers to rendering pipelines where the image synthesis process is formulated as a differentiable function of scene parameters (such as primitive positions, covariances, colors, and opacities) and camera parameters, enabling gradient-based optimization via backpropagation [S2][S5, unofficial]. It solves the problem of training explicit volumetric or point-based representations (like 3D Gaussians) directly from 2D image observations by propagating photometric losses from the rendered image back to the 3D primitives [S2][S5, unofficial]. Unlike standard rendering which produces a static image, differentiable splatting allows for the optimization of per-view features and depth to correct reconstruction errors, distinguishing it from fixed-geometry methods [S2]. It sets itself apart from neural radiance fields (NeRFs) by maintaining explicit geometric primitives that are rasterized, offering a balance between the stability of explicit geometry and the flexibility of neural optimization [S2].
+@@ -36,5 +34,5 @@
+         $$ \frac{\partial c_n}{\partial c_{n,i}} = \alpha_{n,i} \prod_{j=1}^{i-1} (1 - \alpha_{n,j}) $$
+     *   Gradient of color $c_n$ with respect to opacity $\alpha_{n,i}$:
+-        $$ \frac{\partial c_n}{\partial \alpha_{n,i}} = c_{n,i} \prod_{j=1}^{i-1} (1 - \alpha_{n,j}) - \sum_{l=k+1, l \ne i}^{|N_n|} c_{n,l} \alpha_{n,l} \prod_{j=1}^{l-1} (1 - \alpha_{n,j}) $$
++        $$ \frac{\partial c_n}{\partial \alpha_{n,i}} = c_{n,i} \prod_{j=1}^{i-1} (1 - \alpha_{n,j}) - \sum_{l=i+1}^{|N_n|} c_{n,l} \alpha_{n,l} \prod_{j=1}^{l-1} (1 - \alpha_{n,j}) $$
+     *   For **Hardware-Aligned Splatting** [S5, unofficial]: Unroll alpha-compositing with state $S$, replay valid interactions, reset only valid-entry counters, and map gradients to canonical parameters ($\mu, \Sigma, c, \alpha$) using index-mapped gradient scattering.
+     *   For **Fourier Primitives** [S4]: Use a straight-through estimator (STE) to decouple forward and backward passes, as the hard clamp in the forward pass creates a zero-gradient region outside the boundary.
+@@ -57,13 +55,21 @@
+ import math
+ 
++class Primitive:
++    def __init__(self, mu, cov, color, alpha, depth):
++        self.mu = mu          # 3D mean position
++        self.cov = cov        # 3D covariance matrix (3x3)
++        self.color = color    # RGB
++        self.alpha = alpha    # Opacity
++        self.depth = depth    # Depth for sorting
++
+ class Splat:
+-    def __init__(self, pixel, alpha, color, depth, covariance_2d):
+-        self.pixel = pixel
++    def __init__(self, pixel, alpha, color, depth, cov_2d):
++        self.pixel = pixel    # (x, y)
+         self.alpha = alpha
+         self.color = color
+         self.depth = depth
+-        self.covariance_2d = covariance_2d
+-
+-def project_gaussian(prim, jac_inv, jac_fwd):
++        self.cov_2d = cov_2d  # 2D covariance matrix (2x2)
++
++def project_to_screen(prim, jac_inv, jac_fwd):
+     # Computes 2D covariance G using inverse Jacobian from input view to 3D,
+     # then forward Jacobian from 3D to novel view [S2].
+@@ -73,69 +79,95 @@
+         for c in range(2):
+             for k in range(2):
+-                temp[r][c] += jac_inv[r][k] * prim.covariance[k][c]
+-    G_cov = [[0.0, 0.0], [0.0, 0.0]]
++                temp[r][c] += jac_inv[r][k] * prim.cov[k][c]
++    G_2d = [[0.0, 0.0], [0.0, 0.0]]
+     for r in range(2):
+         for c in range(2):
+             for k in range(2):
+-                G_cov[r][c] += jac_fwd[r][k] * temp[k][c]
+-    return {"covariance": G_cov, "position": prim.position}
+-
+-def compute_opacity_eva(G, pixel, prim):
+-    dx = pixel[0] - G["position"][0]
+-    dy = pixel[1] - G["position"][1]
+-    dist_sq = dx*dx + dy*dy
+-    # Standard 2D Gaussian opacity
+-    return prim.opacity * math.exp(-0.5 * dist_sq / G["covariance"][0][0])
+-
+-def differentiable_splat_forward(primitives, cameras, target_view):
+-    # 1. Camera Selection (K-Maximum Coverage) [S2]
+-    selected_views = cameras[:3]  # Simplified selection for pseudocode
++                G_2d[r][c] += jac_fwd[r][k] * temp[k][c]
++    return G_2d
++
++def compute_opacity_gaussian(G_2d, pixel, center):
++    dx = pixel[0] - center[0]
++    dy = pixel[1] - center[1]
++    # Quadratic form for anisotropic Gaussian
++    inv_det = G_2d[0][0] * G_2d[1][1] - G_2d[0][1] * G_2d[1][0]
++    if inv_det <= 1e-6:
++        return 0.0
++    inv_cov = [[G_2d[1][1]/inv_det, -G_2d[0][1]/inv_det],
++               [-G_2d[1][0]/inv_det, G_2d[0][0]/inv_det]]
++    dist_sq = dx * (inv_cov[0][0]*dx + inv_cov[0][1]*dy) + dy * (inv_cov[1][0]*dx + inv_cov[1][1]*dy)
++    return math.exp(-0.5 * dist_sq)
++
++def differentiable_splat_forward(primitives, views, target_view):
++    # 1. Camera Selection: K-Maximum coverage algorithm [S2]
++    # Note: Algorithm details not provided in sources; placeholder for greedy coverage selection.
++    selected_views = views[:3] 
+     
+     # 2. Reprojection and Splatting
+     splat_list = []
+-    sigma_max = max(prim.covariance[0][0] for prim in primitives)
++    # Remove outliers (top 3% highest variance) and find sigma_max [S2]
++    variances = [prim.cov[0][0] + prim.cov[1][1] for prim in primitives]
++    variances.sort(reverse=True)
++    cutoff_idx = max(1, int(len(variances) * 0.03))
++    sigma_max = variances[cutoff_idx] if len(variances) > cutoff_idx else variances[0]
+     cutoff_r = math.floor(3 * sigma_max)
+     
+     for view in selected_views:
+-        for prim in primitives:
+-            # Compute 2D covariance via bi-directional Jacobians [S2]
+-            G = project_gaussian(prim, view.jac_inv, view.jac_fwd)
+-            if math.sqrt(G["covariance"][0][0]) >= cutoff_r:
++        for prim in view.primitives:
++            G_2d = project_to_screen(prim, view.jac_inv, view.jac_fwd)
++            # Limit support based on cutoff radius [S2]
++            if math.sqrt(G_2d[0][0]) > cutoff_r:
+                 continue
+             for px in range(target_view.width):
+                 for py in range(target_view.height):
+-                    alpha = compute_opacity_eva(G, (px, py), prim)
+-                    if alpha > 0.0:
+-                        splat_list.append(Splat((px, py), alpha, prim.color, prim.depth, G))
++                    alpha = compute_opacity_gaussian(G_2d, (px, py), prim.mu[:2])
++                    if alpha > 1e-4:
++                        splat_list.append(Splat((px, py), alpha, prim.color, prim.depth, G_2d))
+                         
+-    # 3. Sort splats by depth
++    # 3. Sort splats by depth and limit to k_d = 150 per pixel [S2]
+     splat_list.sort(key=lambda s: s.depth)
+-    
++    pixel_splats = {}
++    for s in splat_list:
++        key = s.pixel
++        if key not in pixel_splats:
++            pixel_splats[key] = []
++        if len(pixel_splats[key]) < 150:
++            pixel_splats[key].append(s)
++            
+     # 4. Compositing (Front-to-Back Alpha Blending) [S2]
+     image = [[0.0, 0.0, 0.0] for _ in range(target_view.width * target_view.height)]
+     transmittance = [1.0] * (target_view.width * target_view.height)
++    alpha_accum = [0.0] * (target_view.width * target_view.height)
+     
+     for s in splat_list:
+         idx = s.pixel[1] * target_view.width + s.pixel[0]
++        if alpha_accum[idx] >= 1.0: # Stop if accumulated alpha reaches one grayscale level [S2]
++            continue
+         T = transmittance[idx]
+-        if T <= 1e-6:
+-            continue
+         for c in range(3):
+             image[idx][c] += s.color[c] * s.alpha * T
+         transmittance[idx] *= (1.0 - s.alpha)
++        alpha_accum[idx] += s.alpha
+         
+-    return image, splat_list
+-
+-def differentiable_splat_backward(loss, image, splat_list, primitives):
+-    # Gradients are computed via automatic differentiation through the forward pass [G].
+-    # The chain rule propagates dL/dC and dL/dAlpha back to primitive parameters.
+-    # For alpha blending: dC_n/dC_{n,i} = alpha_{n,i} * prod(1 - alpha_{n,j}) [S2]
+-    # dC_n/dAlpha_{n,i} = C_{n,i} * prod(1 - alpha_{n,j}) - sum(...) [S2]
+-    lr = 0.01
+-    for prim in primitives:
+-        prim.mu = [prim.mu[i] - lr * 0.0 for i in range(3)]
+-        prim.covariance = [[prim.covariance[i][j] - lr * 0.0 for j in range(3)] for i in range(3)]
+-        prim.color = [prim.color[i] - lr * 0.0 for i in range(3)]
+-        prim.alpha = prim.alpha - lr * 0.0
++    return image, pixel_splats
++
++def differentiable_splat_backward(loss_grad, image, pixel_splats, primitives):
++    # Compute gradients for alpha blending [S2]
++    # dC_n/dC_{n,i} = alpha_{n,i} * prod(1 - alpha_{n,j})
++    # dC_n/dAlpha_{n,i} = C_{n,i} * prod(1 - alpha_{n,j}) - sum_{l=i+1}^{|N_n|} C_{n,l} alpha_{n,l} prod(1 - alpha_{n,j})
++    for pixel, splats in pixel_splats.items():
++        idx = pixel[1] * target_view.width + pixel[0]
++        prod_term = 1.0
++        sum_term = 0.0
++        for i, s in enumerate(splats):
++            # Gradient w.r.t color
++            dC_dC_i = s.alpha * prod_term
++            # Gradient w.r.t opacity
++            dC_dAlpha_i = s.color[0] * prod_term - sum_term # Simplified for one channel
++            # Apply gradients to primitives (simplified update)
++            s.primitive.color = [c - lr * dC_dC_i for c in s.primitive.color]
++            s.primitive.alpha -= lr * dC_dAlpha_i
++            prod_term *= (1.0 - s.alpha)
++            sum_term += s.color[0] * s.alpha * prod_term
+     return primitives
+ ```
+@@ -167,6 +199,6 @@
+ *   **Time Complexity:** Not given in the sources.
+ *   **Memory Complexity:** Not given in the sources.
+-*   **Performance:** Bi-directional EWA splatting outperforms previous methods in quality and speed in most tested scenes [S2]. Fourier splatting offers scalable radiance fields [S4].
+-*   **Strengths:** Explicit geometry allows for easy editing and integration with standard graphics pipelines. Per-view optimization corrects reconstruction errors [S2].
++*   **Performance:** Bi-directional EWA splatting outperforms previous methods in quality and speed in most tested scenes [S2]. Fourier splatting uses generalized Fourier encoded primitives [S4].
++*   **Strengths:** Explicit geometry allows for easy editing and integration with standard graphics pipelines [S2]. Per-view optimization corrects reconstruction errors [S2].
+ *   **Limitations:** Sensitive to initial reconstruction quality (holes lead to vacancies) [S1]. Training can be unstable [S1]. Mobile deployment requires specialized hardware-aligned operators [S5, unofficial].
+ 

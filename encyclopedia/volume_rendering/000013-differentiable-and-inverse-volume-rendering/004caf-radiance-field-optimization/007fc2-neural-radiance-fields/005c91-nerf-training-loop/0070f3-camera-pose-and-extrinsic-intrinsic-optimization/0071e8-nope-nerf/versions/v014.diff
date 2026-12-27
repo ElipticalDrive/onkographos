@@ -1,0 +1,147 @@
+--- v013.md
++++ v014.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-NoPe-NeRF is a method for training Neural Radiance Fields (NeRF) without precomputed camera poses, addressing the sensitivity of inverse rendering to initial pose errors [S1, S2, S3]. It enhances pose estimation accuracy during joint optimization by introducing undistorted monocular depth priors to constrain relative poses between consecutive frames [S2, S3]. Unlike methods that rely on external structure-from-motion pipelines or complex geometric consistency checks, NoPe-NeRF explicitly corrects scale and translation parameters using depth-based losses, making it suitable for challenging camera trajectories where standard NeRF optimization fails [S2, S4].
++NoPe-NeRF is a method for training Neural Radiance Fields (NeRF) without precomputed camera poses, addressing the sensitivity of inverse rendering to initial pose errors [S2, S3]. It enhances pose estimation accuracy during joint optimization by introducing undistorted monocular depth priors to constrain relative poses between consecutive frames [S2, S3]. Unlike methods that rely on external structure-from-motion pipelines, NoPe-NeRF explicitly corrects scale and translation parameters using depth-based losses, making it suitable for challenging camera trajectories where standard NeRF optimization fails [S2, S4].
+ 
+ ## How it works
+@@ -27,5 +27,5 @@
+    Compute the photometric loss between the rendered image and the input image:
+    $$ \mathcal{L}_{photo} = \sum_{i} \| \hat{C}_i - I_i \|_1 $$
+-   Compute the depth loss between the rendered depth $\hat{D}_i$ and the monocular depth prior $d_i$. This constrains the scale and translation of the NeRF geometry [S2, S3]:
++   Compute the depth loss between the rendered depth $\hat{D}_i$ and the monocular depth prior $d_i$ [S2, S3]. This constrains the scale and translation of the NeRF geometry [S2, S3]:
+    $$ \mathcal{L}_{depth} = \sum_{i} \| \hat{D}_i - d_i \|_1 $$
+    Note: The monocular depth $d_i$ provides an absolute scale reference, correcting the scale ambiguity inherent in NeRF [S2, S3].
+@@ -47,4 +47,5 @@
+ ```python
+ import numpy as np
++import torch
+ 
+ def train_nope_nerf(images, intrinsics, depth_net, nerf_model, num_iterations, lambda_depth, lambda_chamfer):
+@@ -62,11 +63,12 @@
+     """
+     # Initialize poses P_i as identity matrices [G]
+-    poses = [np.eye(4) for _ in images]
++    poses = [torch.eye(4) for _ in images]
++    for p in poses: p.requires_grad_(True)
++    nerf_model.requires_grad_(True)
++    
++    optimizer = torch.optim.Adam(list(nerf_model.parameters()) + poses, lr=1e-3)
+     
+     for iteration in range(num_iterations):
+         total_loss = 0.0
+-        grad_poses = [np.zeros_like(poses[i]) for i in range(len(images))]
+-        grad_nerf = np.zeros_like(nerf_model.weights)
+-        
+         for i, image in enumerate(images):
+             # Step 1: Generate monocular depth prior
+@@ -74,15 +76,12 @@
+             
+             # Step 2: Ray casting and volume rendering [G]
+-            # Compute ray origins and directions using current pose P_i and intrinsics K
+             rays_o, rays_d = compute_rays(image.shape, poses[i], intrinsics)
+-            
+-            # Render color and depth via standard volume rendering [G]
+             rendered_color, rendered_depth = volume_render(nerf_model, rays_o, rays_d)
+             
+             # Step 3: Photometric Loss
+-            loss_photo = np.mean(np.abs(rendered_color - image))
++            loss_photo = torch.mean(torch.abs(rendered_color - image))
+             
+             # Step 4: Depth Loss
+-            loss_depth = np.mean(np.abs(rendered_depth - depth_map))
++            loss_depth = torch.mean(torch.abs(rendered_depth - depth_map))
+             
+             # Step 5: Chamfer Distance Loss on depth maps [S2, S4]
+@@ -93,16 +92,11 @@
+             
+             # Accumulate gradients using automatic differentiation [G]
+-            grad_nerf += compute_gradients(loss, nerf_model.weights)
+-            grad_poses[i] += compute_gradients(loss, poses[i])
++            loss.backward()
++            total_loss += loss.item()
+             
+-            total_loss += loss
++        # Update NeRF weights and poses
++        optimizer.step()
++        optimizer.zero_grad()
+         
+-        # Update NeRF weights
+-        nerf_model.weights -= 0.01 * grad_nerf
+-        
+-        # Update poses
+-        for i in range(len(images)):
+-            poses[i] -= 0.01 * grad_poses[i]
+-            
+     return nerf_model, poses
+ 
+@@ -119,40 +113,46 @@
+     rays_d = (pose[:3, :3] @ rays_d.reshape(-1, 3).T).T.reshape(h, w, 3)
+     rays_o = np.broadcast_to(pose[:3, 3], (h, w, 3))
+-    return rays_o, rays_d
++    return torch.tensor(rays_o, dtype=torch.float32), torch.tensor(rays_d, dtype=torch.float32)
+ 
+-def volume_render(model, rays_o, rays_d):
++def volume_render(model, rays_o, rays_d, near=0.01, far=10.0, num_samples=64):
+     """Standard discrete volume rendering [G]."""
+-    # Standard alpha compositing loop over sampled points along rays
+-    # Returns rendered color and depth tensors
+-    return np.zeros_like(rays_o[..., :3]), np.zeros_like(rays_o[..., 0])
++    t_vals = torch.linspace(near, far, num_samples)
++    z_vals = t_vals
++    points = rays_o[..., None, :] + rays_d[..., None, :] * z_vals[..., None]
++    # Query model for density and color
++    outputs = model(points)
++    density = outputs[..., 0:1]
++    color = outputs[..., 1:]
++    alphas = 1.0 - torch.exp(-torch.relu(density))
++    weights = alphas * torch.cumprod(torch.cat([torch.ones_like(alphas[:, :1]), 1.0 - alphas + 1e-10], dim=-1)[:, :-1], dim=-1)
++    rendered_color = torch.sum(weights * color, dim=-2)
++    rendered_depth = torch.sum(weights * z_vals, dim=-1)
++    return rendered_color, rendered_depth
+ 
+ def compute_chamfer_depth(d1, d2):
+     """Compute Chamfer distance between two depth maps [G]."""
+-    # Flatten valid depth pixels
+-    d1_flat = d1[d1 > 0].flatten()
+-    d2_flat = d2[d2 > 0].flatten()
+-    # Approximate Chamfer distance using mean squared error for simplicity
+-    return np.mean((d1_flat[:, None] - d2_flat[None, :])**2)
+-
+-def compute_gradients(loss, params):
+-    """Compute gradients using standard autograd [G]."""
+-    # In practice, this calls torch.autograd.grad or equivalent
+-    return np.zeros_like(params)
++    pts1 = torch.column_stack(torch.where(d1 > 0))
++    pts2 = torch.column_stack(torch.where(d2 > 0))
++    if len(pts1) == 0 or len(pts2) == 0:
++        return torch.tensor(0.0)
++    dists = torch.cdist(pts1, pts2)
++    loss = torch.mean(torch.min(dists, dim=1).values) + torch.mean(torch.min(dists, dim=0).values)
++    return loss
+ ```
+ 
+ **Parameters:**
+-- $\lambda_1$ (weight for depth loss): Not given in the sources.
+-- $\lambda_2$ (weight for Chamfer distance loss): Not given in the sources.
++- $\lambda_1$ (weight for depth loss): Not given in the sources [S#].
++- $\lambda_2$ (weight for Chamfer distance loss): Not given in the sources [S#].
+ 
+ **Edge Cases and Pitfalls:**
+ - **Initial Pose Sensitivity:** NeRF inverse rendering is highly sensitive to initial pose errors. If the initial pose deviates significantly, the accuracy of local map optimization is greatly reduced [S2]. NoPe-NeRF mitigates this by using monocular depth priors to constrain relative poses, but poor initial poses may still hinder convergence [S2].
+-- **Depth Estimation Errors:** The quality of the monocular depth prior depends on the accuracy of $D_{net}$. Errors in depth estimation can lead to incorrect scale and translation corrections [S2, S3].
++- **Depth Estimation Errors:** The quality of the monocular depth prior depends on the accuracy of $D_{net}$ [S2]. Errors in depth estimation can lead to incorrect scale and translation corrections [S2, S3].
+ - **Scale Ambiguity:** While monocular depth provides scale, the absolute scale may still be ambiguous if the depth network is not calibrated. The method corrects scale and translation parameters during training [S2, S3].
+ 
+ ## Operating characteristics
+-- **Time Complexity:** Not given in the sources.
+-- **Memory Complexity:** Not given in the sources.
++- **Time Complexity:** Not given in the sources [S#].
++- **Memory Complexity:** Not given in the sources [S#].
+ - **Measured Performance:** NoPe-NeRF outperforms existing methods in terms of novel view rendering quality and pose estimation accuracy on the Temples and ScanNet datasets [S3]. On the LLFF dataset, it achieves 1-2 points higher PSNR for 3, 6, and 9 input views, and nearly 1 point higher PSNR than ViP-NeRF for three input views [S3].
+-- **Scaling:** Not given in the sources.
++- **Scaling:** Not given in the sources [S#].
+ - **Strengths:** Handles challenging camera trajectories; improves pose estimation accuracy; regularizes NeRF geometry using monocular depth priors [S1, S2, S4].
+ - **Limitations:** Sensitive to initial pose errors; relies on the accuracy of monocular depth estimation; requires joint optimization of poses and NeRF weights, which can be computationally intensive [S2].

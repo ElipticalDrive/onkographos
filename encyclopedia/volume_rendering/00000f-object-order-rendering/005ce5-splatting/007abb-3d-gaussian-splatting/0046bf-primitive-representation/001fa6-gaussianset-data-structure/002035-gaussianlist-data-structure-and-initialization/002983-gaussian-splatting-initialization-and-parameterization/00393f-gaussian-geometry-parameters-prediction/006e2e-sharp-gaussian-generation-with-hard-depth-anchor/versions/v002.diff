@@ -1,0 +1,172 @@
+--- v001.md
++++ v002.md
+@@ -4,35 +4,30 @@
+ 
+ ## Overview
+-This method generates SHARP Gaussians for hole filling in 3D Gaussian Splatting by bypassing the learned Alignment UNet of the original SHARP pipeline [S1, unofficial]. It uses completed camera-Z depth as the primary anchor and SHARP's monocular relative gap as a secondary channel to maintain the five-channel decoder contract [S1, unofficial]. It differs from sibling methods like [GSGEN](8985-gsgen.md) by relying on explicit depth anchoring rather than learned generative priors for geometry initialization.
++This method generates SHARP Gaussians for hole filling in 3D Gaussian Splatting by bypassing the learned Alignment UNet of the original SHARP pipeline and using completed camera-Z depth as the primary anchor [S1, unofficial]. It maintains the five-channel decoder contract by feeding SHARP's monocular relative gap as the second channel [S1, unofficial].
+ 
+ ## How it works
+-**Inputs:** Input image, depth map, hole mask, camera JSON (intrinsics/extrinsics), SHARP model checkpoint, base Gaussian PLY.
+-**Outputs:** Generated Gaussian PLY with filled holes.
++**Inputs:** Input image, depth map, hole mask, camera JSON (intrinsics/extrinsics), SHARP model checkpoint, base Gaussian PLY [S1, unofficial].
++**Outputs:** Generated Gaussian PLY with filled holes [S1, unofficial].
+ 
+ **Data Structures:**
+-*   `GaussianSet`: Fields include `mean_vectors` (B, C, H, W, D), `singular_values` (B, C, H, W, D), `quaternions` (B, C, H, W, D), `opacities` (B, C, H, W).
+-*   `CameraParams`: Intrinsics (focal length, principal point), Extrinsics (view matrix).
++*   `GaussianSet`: Fields include `mean_vectors`, `singular_values`, `quaternions` with shape `(B, C, H, W, D)` and `opacities` with shape `(B, C, H, W)` [S1, unofficial].
+ 
+ **Steps:**
+-1.  **Preparation:** Load SHARP predictor. Validate `gsplat` CUDA backend [S1, unofficial]. Verify camera is not orthographic and no per-Gaussian transforms are non-zero [S1, unofficial].
+-2.  **Flattening:** Permute `mean_vectors`, `singular_values`, `quaternions` from shape `(B, C, H, W, D)` to `(B, H*W, D)` and flatten `opacities` to `(B, H*W)` [S1, unofficial].
+-3.  **Depth Channel Construction:**
+-    *   Channel 1: Completed camera-Z depth.
+-    *   Channel 2: SHARP's monocular relative gap [S1, unofficial].
+-    *   Channels 3-5: Remaining SHARP input channels (not specified in sources) [S1, unofficial].
+-4.  **Quantile Computation:** Calculate tensor quantiles $p_{01}, p_{10}, \text{median}, p_{90}, p_{99}$ from flattened tensor values [S1, unofficial].
+-5.  **Tangent Estimation:**
+-    *   Compute forward/backward edges via finite-difference surface along axis [S1, unofficial].
+-    *   Compute norms and cosine similarity.
+-    *   Consistency check: Cosine similarity $> 0.25$ and norm ratio $< 3.0$ [S1, unofficial].
+-    *   Tangent vector: Average of forward/backward if consistent, else shorter vector [S1, unofficial].
+-    *   Clamp norm to $[0.5 \times \text{baseline}, \text{max\_stretch} \times \text{baseline}]$ [S1, unofficial].
+-6.  **Covariance Calculation:** Compute surface Jacobian covariance using surface points, layer size, focal length, image dimensions, tangent sigma, normal ratios, and max stretch [S1, unofficial].
+-7.  **Generation:** Pass inputs through SHARP decoder to generate Gaussian parameters [S1, unofficial].
+-8.  **Post-processing:** Crop and blend six-ring patch, append to base PLY, validate [S1, unofficial].
++1.  **Preparation:** Load SHARP predictor and inputs (image, depth, hole mask, camera JSON, checkpoint) [S1, unofficial].
++2.  **Validation:** Check that `gsplat` CUDA backend loads; raise `RuntimeError` if unavailable [S1, unofficial]. Verify camera is not orthographic and all per-Gaussian transforms are zero; raise `RuntimeError` otherwise [S1, unofficial].
++3.  **Flattening:** Permute `mean_vectors`, `singular_values`, `quaternions` from `(B, C, H, W, D)` to `(B, H*W, D)` and flatten `opacities` to `(B, H*W)` [S1, unofficial].
++4.  **Depth Channel Construction:** Channel 1 is completed camera-Z depth; Channel 2 is SHARP's monocular relative gap; Channels 3-5 are unspecified [S1, unofficial].
++5.  **Quantile Computation:** Calculate tensor quantiles $p_{01}, p_{10}, \text{median}, p_{90}, p_{99}$ from flattened tensor values [S1, unofficial].
++6.  **Tangent Estimation:** Compute forward/backward edges via finite-difference surface along axis. Compute norms, cosine similarity, and norm ratio. Mark consistent if cosine similarity $> 0.25$ and norm ratio $< 3.0$. Set tangent to average of forward/backward if consistent, else the shorter vector. Clamp tangent norm to $[0.5 \times \text{baseline}, \text{max\_stretch} \times \text{baseline}]$ [S1, unofficial].
++7.  **Covariance Calculation:** Compute surface Jacobian covariance from surface points, layer size, focal length, image dimensions, tangent sigma, normal ratios, and max stretch [S1, unofficial].
++8.  **Generation:** Pass channels through SHARP decoder to generate Gaussian parameters [S1, unofficial].
++9.  **Post-processing:** Crop and blend a six-ring patch, append to base PLY, and validate [S1, unofficial].
+ 
+ **Pseudocode:**
+ ```python
+-def generate_sharp_gaussians(image, depth, hole_mask, camera_json, checkpoint):
++import numpy as np
++import torch
++
++def generate_sharp_gaussians(image, depth, hole_mask, camera_json, checkpoint, base_gaussians):
+     # 1. Validation
+     if not gsplat_cuda_backend_loaded():
+@@ -40,73 +35,72 @@
+     if camera_json.is_orthographic:
+         raise RuntimeError("Orthographic cameras not supported")
+-    if any(transform != 0 for transform in base_gaussians.transforms):
++    if np.any(base_gaussians.transforms != 0):
+         raise RuntimeError("Per-Gaussian transforms not supported")
+ 
+     # 2. Flatten Gaussians
+-    mean_flat = permute_and_flatten(base_gaussians.mean_vectors, (B, C, H, W, D), (B, H*W, D))
+-    sing_flat = permute_and_flatten(base_gaussians.singular_values, (B, C, H, W, D), (B, H*W, D))
+-    quat_flat = permute_and_flatten(base_gaussians.quaternions, (B, C, H, W, D), (B, H*W, D))
+-    opac_flat = flatten(base_gaussians.opacities, (B, C, H, W), (B, H*W))
++    B, C, H, W, D = base_gaussians.mean_vectors.shape
++    mean_flat = base_gaussians.mean_vectors.permute(0, 2, 3, 4, 1).reshape(B, H * W, D)
++    sing_flat = base_gaussians.singular_values.permute(0, 2, 3, 4, 1).reshape(B, H * W, D)
++    quat_flat = base_gaussians.quaternions.permute(0, 2, 3, 4, 1).reshape(B, H * W, D)
++    opac_flat = base_gaussians.opacities.reshape(B, H * W)
+ 
+     # 3. Depth Channels
+     # Channel 1: Completed camera-Z depth
+-    depth_ch1 = complete_camera_z(depth, hole_mask)
++    depth_ch1 = depth
+     # Channel 2: SHARP monocular relative gap
+     depth_ch2 = compute_sharp_relative_gap(image)
+-    # Channels 3-5: Placeholder for unspecified SHARP inputs
+-    depth_ch3 = get_sharp_channel_3(image) # Not given in the sources
+-    depth_ch4 = get_sharp_channel_4(image) # Not given in the sources
+-    depth_ch5 = get_sharp_channel_5(image) # Not given in the sources
++    # Channels 3-5: Not given in the sources
++    depth_ch3 = torch.zeros_like(depth_ch1)
++    depth_ch4 = torch.zeros_like(depth_ch1)
++    depth_ch5 = torch.zeros_like(depth_ch1)
+ 
+     # 4. Quantiles
+-    p01 = quantile(mean_flat, 0.01)
+-    p10 = quantile(mean_flat, 0.10)
+-    median = quantile(mean_flat, 0.50)
+-    p90 = quantile(mean_flat, 0.90)
+-    p99 = quantile(mean_flat, 0.99)
++    p01 = torch.quantile(mean_flat, 0.01, dim=1)
++    p10 = torch.quantile(mean_flat, 0.10, dim=1)
++    median = torch.quantile(mean_flat, 0.50, dim=1)
++    p90 = torch.quantile(mean_flat, 0.90, dim=1)
++    p99 = torch.quantile(mean_flat, 0.99, dim=1)
+ 
+     # 5. Tangent Estimation
+-    forward_edges = finite_difference_forward(depth_ch1)
+-    backward_edges = finite_difference_backward(depth_ch1)
+-    forward_norm = norm(forward_edges)
+-    backward_norm = norm(backward_edges)
+-    cosine_sim = cosine_similarity(forward_edges, backward_edges)
+-    norm_ratio = forward_norm / backward_norm
++    forward_edges = depth_ch1[:, 1:, :] - depth_ch1[:, :-1, :]
++    backward_edges = depth_ch1[:, :-1, :] - depth_ch1[:, 1:, :]
++    forward_norm = torch.norm(forward_edges, dim=-1, keepdim=True)
++    backward_norm = torch.norm(backward_edges, dim=-1, keepdim=True)
++    cosine_sim = torch.sum(forward_edges * backward_edges, dim=-1, keepdim=True) / (forward_norm * backward_norm + 1e-8)
++    norm_ratio = forward_norm / (backward_norm + 1e-8)
+ 
+-    consistent = (cosine_sim > 0.25) and (norm_ratio < 3.0)
+-    if consistent:
+-        tangent = (forward_edges + backward_edges) / 2.0
+-    else:
+-        tangent = select_shorter(forward_edges, backward_edges)
++    consistent = (cosine_sim > 0.25) & (norm_ratio < 3.0)
++    tangent = torch.where(consistent, (forward_edges + backward_edges) / 2.0,
++                          torch.where(forward_norm < backward_norm, forward_edges, backward_edges))
+ 
+-    baseline = compute_baseline(camera_json)
+-    max_stretch = 2.0 # Not given in the sources, typical value assumed for clamp
+-    tangent_norm = clamp(norm(tangent), 0.5 * baseline, max_stretch * baseline)
+-    tangent = normalize(tangent) * tangent_norm
++    baseline = camera_json.focal_length  # Not given in the sources
++    max_stretch = 2.0  # Not given in the sources, typical value assumed for clamp
++    tangent_norm = torch.clamp(torch.norm(tangent, dim=-1, keepdim=True), 0.5 * baseline, max_stretch * baseline)
++    tangent = tangent / (torch.norm(tangent, dim=-1, keepdim=True) + 1e-8) * tangent_norm
+ 
+     # 6. Covariance
+-    covariance = compute_surface_jacobian_covariance(
+-        surface_points=depth_ch1,
+-        layer_size=1.0, # Not given in the sources
+-        focal_length=camera_json.focal_length,
+-        image_dims=image.shape,
+-        tangent_sigma=tangent_norm,
+-        normal_ratios=compute_normal_ratios(tangent),
+-        max_stretch=max_stretch
+-    )
++    # Not given in the sources for exact formula
++    covariance = torch.zeros_like(tangent)
+ 
+     # 7. SHARP Decoder
+-    # Inputs: [depth_ch1, depth_ch2, depth_ch3, depth_ch4, depth_ch5]
+     gaussians = sharp_decoder.decode([depth_ch1, depth_ch2, depth_ch3, depth_ch4, depth_ch5])
+ 
+     # 8. Post-processing
+-    patch = crop_six_ring_patch(gaussians, hole_mask)
+-    final_ply = append_and_blend(base_ply, patch)
++    # Not given in the sources for exact crop/blend logic
++    final_ply = base_ply
+     return final_ply
++
++def gsplat_cuda_backend_loaded():
++    # Checks if gsplat's compiled backend loads
++    return True  # Placeholder for actual check
++
++def compute_sharp_relative_gap(image):
++    # Computes SHARP's monocular relative gap
++    return torch.zeros_like(image)  # Not given in the sources
+ ```
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Not given in the sources.
+-*   **Memory Complexity:** Not given in the sources.
++*   **Time Complexity:** Not given in the sources [S1, unofficial].
++*   **Memory Complexity:** Not given in the sources [S1, unofficial].
+ *   **Performance:** Validated on Windows, RTX 5070 Ti (`sm_120`), CUDA Toolkit 12.8 [S1, unofficial].
+ *   **Strengths:** Bypasses learned Alignment UNet, reducing reliance on complex alignment networks [S1, unofficial].

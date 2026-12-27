@@ -1,0 +1,749 @@
+🧊 High-performance, lightweight 3D ray tracing engine in C#. - Disney BSDF: MIS, energy compensation, anisotropy, thin-film by fiorenzobrioni · Pull Request #17 · fiorenzobrioni/3d-ray
+
+Disney BSDF: MIS, energy compensation, anisotropy, thin-film by fiorenzobrioni · Pull Request #17 · fiorenzobrioni/3d-ray · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+fiorenzobrioni
+commented
+Apr 22, 2026
+Copy link
+Copy Markdown
+Owner
+Summary
+Major overhaul of the Disney BSDF material system to support production-grade physically-based rendering. Introduces a symmetric BSDF interface (Evaluate/Pdf/Sample) for Multiple Importance Sampling, Kulla-Conty energy compensation for rough metals, anisotropic GGX microfacets, thin-film iridescence, Charlie sheen, and Owen-scrambled Sobol low-discrepancy sampling.
+Key Changes
+BSDF Architecture & MIS
+DisneyBsdf.cs: Complete rewrite (~1240 lines) introducing symmetric BSDF interface with Evaluate(), Pdf(), and Sample() methods for MIS weight computation
+BsdfSample.cs: New struct carrying sampled direction, BRDF value, and solid-angle PDF
+Renderer.cs: Integrated MIS-weighted direct and indirect lighting with per-pixel Owen-scrambled Sobol sampling; tracks BSDF PDF and delta flags for correct weight computation
+Sampling Infrastructure
+OwenSobol.cs: Burley 2020 Owen-scrambled Sobol sampler combining proper Joe-Kuo direction matrices for dims 0–1 (camera jitter, BSDF pairs) with hash-based scrambling for higher dimensions; 2–5× variance reduction over PRNG
+Sampler.cs: Thread-local sampler driver with per-pixel decorrelation via Owen scrambling; graceful fallback to PRNG when no low-discrepancy context is open
+SamplerTests.cs: Structural validation (range, stratification, per-pixel decorrelation)
+Material Features
+Microfacet.cs: Shared anisotropic GGX utilities (tangent-frame construction, VNDF sampling, Smith masking) extracted for reuse across BSDFs and LUT builders
+SheenCharlie.cs: Estevez-Kulla 2017 inverted-Gaussian sheen NDF (replaces legacy Schlick sheen) with roughness parameter for fabric/velvet grazing-angle response
+ThinFilm.cs: Belcour-Barla 2017 thin-film iridescence via Fourier-domain RGB projection; handles thickness → 0 limit smoothly
+EnergyCompensationLut.cs: Kulla-Conty 2017 multi-scattering energy tables for GGX; pre-warmed on renderer construction to avoid threadpool deadlock in multi-threaded renders
+FloatTexture.cs: Scalar-or-texture wrapper for material parameters (metallic, roughness, ior, sheen, clearcoat, etc.)
+Scene & Configuration
+SceneData.cs: New Disney parameters: sheen_roughness, anisotropic, anisotropic_rotation, transmission_color, transmission_depth, thin_walled, coat_ior, coat_roughness, coat_weight
+SceneLoader.cs: Updated material instantiation to pass all new parameters
+disney-materials-showcase.yaml: New showcase scene demonstrating anisotropy, energy compensation, transmission, iridescence, sheen, and coat features
+Testing & Documentation
+DisneyBsdfTests.cs: Comprehensive BSDF correctness suite (1291 lines) covering reciprocity, PDF integration, and sampler consistency across 8 opaque material configurations
+Updated docs: Material reference, shading model, rendering pipeline, and scene reference with new parameter descriptions (English & Italian)
+Light Integration
+ILight.cs, AreaLight.cs, SphereLight.cs, EnvironmentLight.cs, SkySettings.cs: Added MIS support with IsDelta flag and Pdf() methods for solid-angle PDF evaluation
+Renderer.cs: Tracks environment light separately for MIS weighting; unified direct-lighting path using light PDFs
+Utilities
+MathUtils.cs: Integrated sampler access for legacy call sites
+Program.cs: Added --sampler
+https://claude.ai/code/session_01HgxQwJJn57D5FgPGzxNrbG
+claude
+added 21 commits
+April 21, 2026 17:50
+fix(disney): stop double-squaring clearcoat α
+…
+0f82743
+```
+Burley 2012 §5.4 defines αc = mix(0.1, 0.001, clearcoatGloss) already as
+the GGX α parameter. The previous code treated it as perceptual roughness
+and squared it again, producing an NDF 100×–10⁶× narrower than Disney's
+intent. As a result clearcoat_gloss=0 rendered as near-mirror instead of
+soft satin, and the ggxWeight clamp silently masked the error in the
+majority of grazing samples.
+
+_clearcoatAlpha now stores α directly, consistent with _alpha above.
+No other call sites change: the NDF (a² = alpha * alpha), Smith G1
+(takes α) and SampleGGX (takes α) already expected α. The fix is a
+single-line change in the constructor.
+
+https://claude.ai/code/session_01Us67P7QAhgsEBsYgpvZgcz
+```
+refactor(materials): expose symmetric Sample/Evaluate/Pdf on IMaterial
+…
+e8180cb
+```
+Introduce a PBRT-style symmetric BSDF interface so MIS, furnace tests, and
+reciprocity tests can consume the multi-lobe Disney BRDF directly instead of
+going through the stochastic Scatter path. This is a prerequisite for step 3
+(BSDF test suite), step 4 (VNDF sampling), and step 5 (MIS).
+
+IMaterial:
+  * Evaluate(V, L, rec) → Vector3   BRDF value f(V, L) without the N·L cosine
+  * Pdf(V, L, rec) → float          Solid-angle PDF of sampling L given V
+  * Sample(V, rec) → BsdfSample?    Importance-sampled outgoing direction
+
+All three are additive with Zero/null defaults so existing materials
+(Lambertian, Metal, Dielectric, MixMaterial, …) keep working unchanged.
+A new BsdfSample struct carries {Wo, F, Pdf, IsDelta} with PBRT conventions
+(cosine-free F, solid-angle Pdf, delta lobes tagged with IsDelta=true).
+
+DisneyBsdf:
+  * Factor lobe-selection probabilities into a shared LobeWeights helper
+    (ComputeLobeWeights) so Scatter and Pdf stay in lock-step.
+  * Evaluate implements the multi-lobe BRDF: Disney diffuse (retro-reflection
+    Fresnel) + Sheen + GGX specular (Cook-Torrance) + GGX clearcoat.
+  * Pdf returns Σ p_lobe · pdf_lobe, matching the one-sample mixture
+    estimator used by Scatter (cosine PDF for diffuse/sheen, D·NdotH/(4·VdotH)
+    for GGX lobes via Walter 2007's reflection Jacobian).
+  * Sample wraps Scatter and re-evaluates F/Pdf through the symmetric methods.
+
+Transmission is deliberately excluded from Evaluate/Pdf (returns zero for
+below-surface L) and handled in Sample as a delta sample with F=0, IsDelta=1.
+The dedicated glass BSDF with proper dispatch on the transmission half-vector
+lands together with the VNDF step.
+```
+test(materials): add BSDF correctness suite for Disney reflection lobes
+…
+c74fb79
+```
+Adds the first material-level test class. Builds on the symmetric
+Evaluate/Pdf/Sample interface introduced in the previous commit so each
+test lives at BSDF granularity rather than going through the whole
+path-tracer pipeline.
+
+Covers four independent invariants across eight representative opaque
+configurations (pure diffuse, glossy/near-mirror dielectric, smooth/rough
+metal, dielectric + sheen, clearcoated plastic, all-lobes mix):
+
+  1. Reciprocity: f(V, L) ≈ f(L, V) for 256 random hemisphere pairs.
+     Every reflection lobe is constructed symmetrically in V/L so the
+     equality must hold up to float precision.
+
+  2. PDF integration: 4π · E[pdf(L)] ≈ 1 for broad-lobe configurations
+     (roughness ≥ 0.5, no clearcoat) with 32k uniform sphere samples.
+     Narrow lobes are excluded here because uniform-sphere MC would need
+     10⁷+ samples to hit the GGX peak; they're covered by (3).
+
+  3. Sampler consistency: for every non-delta BsdfSample the stored F
+     and Pdf match what Evaluate/Pdf return for the same direction.
+     Exercises narrow-lobe configs end-to-end.
+
+  4. Energy conservation: directional-hemispherical reflectance of a
+     pure-diffuse Disney material (roughness=1, baseColor=0.9) lands
+     within ±5% of 0.9 — Disney diffuse with retro-reflection adds a
+     small ~3.6% gain over pure Lambert at normal incidence, well inside
+     the energy-conservation bound.
+
+Deliberately scoped to opaque materials (specTrans = 0). Transmission
+sampling and multi-scatter energy compensation land in the next two
+steps and will add their own tests (white-on-white furnace, glass
+reflection/refraction splits, high-roughness metal compensation).
+
+As with BvhEquivalenceTests, this test class is not referenced from
+the CI smoke pipeline — run with:
+  dotnet test src/RayTracer.Tests --filter "FullyQualifiedName~DisneyBsdfTests"
+```
+perf(disney): switch to VNDF sampling and remove empirical clamps
+…
+ddb5291
+```
+Replaces the Walter-2007 NDF importance sampler with the Heitz 2018
+Visible-NDF sampler (JCGT vol. 7 no. 4) across all three GGX lobes
+(specular, clearcoat, transmission). The visible-normal distribution
+only samples microfacets that V can actually reach, so the BRDF/pdf
+ratio — which used to explode at grazing angles and required per-lobe
+firefly clamps to tame — collapses to a closed form that is inherently
+bounded in [0, |F|]:
+
+  pdf_L            = G1(V) · D(H) / (4 · NdotV)      (VNDF reflection)
+  BRDF·cos / pdf_L = F · G / G1(V) = F · G1(L)       (separable Smith)
+
+The F · G1(L) weight is the whole Disney GGX attenuation now, with no
+denominator floors or min(·, 1) clamps. This removes three separate
+sources of structural bias:
+
+  1. ggxWeight = min(G · VdotH / (NdotV · NdotH), 1) in ScatterSpecular,
+     ScatterClearcoat, and (transWeight) ScatterTransmission — gone,
+     replaced by G1(L).
+  2. MaxLobeAttenuation = 10 per-component cap after 1/probability
+     compensation in Scatter — gone. Russian Roulette and the renderer's
+     global `--clamp` / `-C` handle residual outliers.
+  3. EvaluateDirect's result = min(result, 10) firefly guard — gone for
+     the same reason. Smooth-metal highlights no longer read as
+     under-lit because the BRDF's Cook-Torrance magnitude is no longer
+     artificially capped.
+
+The `Pdf()` formula follows the same derivation change: the spec and
+clearcoat terms switch from D · NdotH / (4 · VdotH) (Walter NDF) to
+G1(V) · D / (4 · NdotV) (Heitz VNDF), which integrates to 1 over the
+upper hemisphere by construction (∫ D(H)·V·H dωH = NdotV / G1(V)).
+
+The Sample / Evaluate / Pdf consistency tests added in the previous
+commit continue to hold because Sample re-reads F and Pdf through the
+symmetric methods, which now agree with the VNDF sampling distribution
+used by Scatter.
+
+Dot-product floor tightened from 0.01/0.001 to a unified 1e-4 now that
+the weight is inherently bounded — only present to keep the probability
+compensation from dividing by zero at exact silhouette.
+
+Expected visual impact:
+  * Smooth metals and clearcoat now reach their correct silhouette
+    intensity — previously capped at 10× and prominent on near-mirror
+    configurations.
+  * Grazing-angle fireflies on frosted glass and glossy dielectrics are
+    gone: VNDF concentrates samples where the BRDF is large, variance
+    drops by an order of magnitude at the same spp.
+  * Scenes that relied on the 10× BRDF cap (e.g. viewed through very
+    bright lights) will brighten at smooth highlights — the renderer's
+    `-C` clamp still catches per-sample radiance outliers.
+
+Step 4 of the Disney review. Next: MIS balance heuristic to replace
+the `prevUsedNee` double-counting workaround.
+```
+feat(lights): expose IsDelta + solid-angle PDF for MIS
+…
+38bb5cf
+```
+Pre-requisite plumbing for the balance-heuristic MIS weight applied on
+the renderer side. Every ILight now declares whether it is a Dirac-delta
+emitter and can evaluate the solid-angle PDF its own sampler would assign
+to an arbitrary direction:
+
+  - AreaLight        — ray-plane intersect + parallelogram test,
+                       t² / (area · cosθ_light).
+  - SphereLight      — uniform cone sampling PDF, 1/Ω inside the visible
+                       cap, 0 outside.
+  - GeometryLight    — dispatches to ISolidAngleSamplable.SolidAnglePdf
+                       (spheres) or area-sample fallback with the same
+                       distSq / (area·cosθ) conversion.
+  - EnvironmentLight — delegates to SkySettings.PdfSolidAngle, which in
+                       HDRI mode mirrors EnvironmentMap.SampleDirection's
+                       marginal/conditional CDFs and converts to solid
+                       angle via dω = sinθ·dθ·dφ; in gradient+sun mode
+                       returns 1/Ω inside the sun cone, 0 outside.
+
+Defaults on ILight match a delta light, so existing implementations stay
+correct without any code change.
+
+Also fixes DisneyBsdf.Sample() so transmission-delta samples keep their
+attenuation (Scatter already computes F × sqrt(baseColor) tint); it was
+previously returned as Vector3.Zero, which would kill transmission
+bounces once the renderer starts consuming Sample() instead of Scatter().
+```
+feat(renderer): MIS balance heuristic replaces prevUsedNee
+…
+e53fb48
+```
+Wires Veach's balance heuristic through the path tracer. Replaces the
+prevUsedNee boolean — a coarse "previous bounce already sampled NEE, so
+suppress this hit's registered emission" flag — with a proper MIS pair
+threaded forward as (prevBsdfPdf, prevIsDelta):
+
+  - Direction from NEE   → w_nee = p_light / (p_light + p_bsdf),
+                           evaluated per shadow sample in
+                           ComputeDirectLighting. Uses the material's
+                           IMaterial.Pdf() in solid angle. Delta lights
+                           (point/dir/spot) always keep w_nee = 1.
+  - Direction from BSDF  → w_bsdf = p_bsdf / (p_bsdf + p_light) applied
+                           to emission found at the next hit or the sky,
+                           via new WeightEmission / SampleSky helpers.
+
+Indirect bounce now prefers IMaterial.Sample() when available. Disney
+BSDF exposes it today; legacy materials (Lambert, Metal, Dielectric,
+Mix) still go through Scatter() and keep the pre-MIS "NEE replaced
+emission" encoding by threading prevBsdfPdf = 0 with prevIsDelta =
+(diffuseWeight ≤ 0). Both paths are unbiased.
+
+HashSet<Emissive> → Dictionary<Emissive, ILight> so WeightEmission can
+recover the emitting light to query its solid-angle PDF. EnvironmentLight
+is captured separately so sky misses can apply the same MIS weight.
+
+Volumetric phase-function bounces keep legacy semantics (phase MIS is a
+separate task) by passing (pdf=0, isDelta=false) into the recursive
+TraceRay — the NEE inside ComputeDirectLightingMedium already covers
+direct illumination at the scatter event.
+```
+feat(disney): texturable Disney BSDF parameters
+…
+8ea9f24
+```
+Every scalar Disney parameter (metallic, roughness, subsurface, specular,
+specularTint, sheen, sheenTint, clearcoat, clearcoatGloss, specTrans, ior)
+is now wrapped in a new FloatTexture type that accepts either a constant
+scalar or an ITexture reduced to a scalar via channel average. A per-hit
+ShadingParams struct samples all eleven values once and flows through the
+lobes by `in` reference to avoid re-sampling per lookup.
+
+Material-wide queries (DiffuseWeight, SpecularExponent, SpecularStrength)
+resolve via FloatTexture.RepresentativeValue so they keep a single-valued
+contract when a texture is bound.
+
+YAML exposes the texture overrides as parallel `<param>_texture:` blocks,
+so existing scalar scenes continue to load unchanged.
+
+A regression test confirms that a texture-backed metallic set to white
+produces the same Evaluate / Pdf as the scalar metallic=1 build.
+```
+feat(disney): anisotropic GGX with tangent-aware shading frame
+…
+a975258
+```
+Adds the Disney anisotropic parameters (`anisotropic`, `anisotropic_rotation`)
+with texturable variants, plumbs them through ShadingParams as αx/αy derived
+from Burley 2012's aspect ratio, and migrates the dielectric/metal specular
+and transmission lobes to a tangent-space anisotropic VNDF.
+
+A new ShadingFrame struct + GetShadingFrame(rec, rotation) helper prefers the
+geometric TBN on the hit record (used by every primitive that populates
+Tangent/Bitangent — i.e. virtually all of them) and falls back to Frisvad
+when the TBN is degenerate. The artist rotation rotates T toward B by
+2π·rotation, decoupling the stretch axis from the UV mapping.
+
+The anisotropic NDF, Smith Λ/G1 and Heitz 2018 VNDF sampler live in tangent
+space and take independent αx, αy; they reduce to the isotropic formulae
+exactly when αx = αy, so existing isotropic tests and renders are
+unaffected. Clearcoat stays isotropic (Disney convention) and keeps the
+scalar Smith G1 path.
+
+Regression tests cover:
+  - lobe stretch along T (metal with anisotropic=0.9: fT > 2·fB);
+  - rotation=0.25 swap (fB > 2·fT after 90° tangent rotation);
+  - reciprocity under anisotropy;
+  - PDF integration to 1 under anisotropy.
+```
+feat(disney): Kulla-Conty multi-scattering energy compensation
+…
+8f71be8
+```
+Single-scatter Smith GGX loses 20-40% of energy at high roughness —
+a white metal at α=0.81 integrates to only ~0.70 directional albedo,
+producing the classic "rough metals turn dark" artefact.
+
+This adds the Kulla-Conty 2017 / Turquin 2019 additive compensation
+lobe: f_ms(V,L) = F_ms · (1-E(μo))·(1-E(μi)) / (π·(1-E_avg)) with
+F_ms = F̄²·E_avg / (1 - F̄·(1-E_avg)) per-channel. Directional albedo
+of a white metal now approaches unity at every roughness; coloured
+metals retain hue instead of desaturating.
+
+- EnergyCompensationLut: MC-built 32×32 E(μ,α) + 32-entry E_avg(α),
+  VNDF-sampled via Microfacet so the estimator is G1(L) (no division
+  risk, no rejection), parallel over α rows at first access.
+- Microfacet: extracted out of DisneyBsdf so the LUT builder shares
+  one implementation of SampleGgxVndfAniso / G1GgxAniso / Smith.
+- DisneyBsdf: new Multiscatter LobeWeight scaled by the specular
+  lobe's energy deficit (1-E_avg); f_ms added in Evaluate / Pdf /
+  EvaluateDirect; cosine-sampled ScatterMultiscatter in Scatter.
+  Isotropic α_iso = √(αx·αy) for anisotropic surfaces.
+- Tests: Multiscatter_RoughWhiteMetal asserts directional albedo > 0.90
+  (without compensation it would land ~0.70). Multiscatter_ColouredMetal
+  asserts R/B ratio > 2× to catch hue desaturation regressions.
+
+https://claude.ai/code/session_01Us67P7QAhgsEBsYgpvZgcz
+```
+feat(disney): Beer-Lambert interior absorption for glass
+…
+064f94c
+```
+Adds transmission_color and transmission_depth to the Disney BSDF so glass
+can carry physically-plausible volume absorption (σ_a = -ln(C)/D, applied
+as exp(-σ_a · t) along the interior ray segment). BsdfSample now carries
+a NextSegmentAbsorption signal that the renderer uses to track the active
+interior medium per path; refraction samples switch it (entering →
+σ_a, exiting → vacuum), reflection samples leave it unchanged. Schlick is
+replaced with the exact unpolarised dielectric Fresnel equations for the
+transmission coin flip — Schlick diverges by several percent at grazing
+incidence on high-IOR glass.
+
+Scenes that don't set transmission_color keep the legacy sqrt(baseColor)
+tint so existing artwork renders identically. With depth = 0 (the thin-
+glass default) the colour is applied as a per-hit tint; with depth > 0
+the hit is neutral and the colour accrues along the path inside the
+medium, matching how real glass/wine/ink behave.
+
+https://claude.ai/code/session_01Us67P7QAhgsEBsYgpvZgcz
+```
+feat(disney): thin_walled, diff_trans, flatness, subsurface_color (Di…
+…
+ce66147
+```
+…sney 2015)
+
+Extends the Disney BSDF with the four Disney 2015 additions that do not
+require random-walk SSS:
+
+- thin_walled: membrane mode on the transmission lobe. eta = 1/IOR on
+  both faces, TIR disabled, incoming direction preserved, medium stack
+  signal left null so the outer volume keeps tracking.
+- diff_trans: dedicated cosine-weighted back-hemisphere diffuse lobe
+  tinted by subsurface_color. Split from the diffuse pool via
+  diffuseAll * (1 - diffTrans) forward and diffuseAll * diffTrans back;
+  sheen keeps the full pool. Emitted as delta sample (F carries
+  brdf*cos/pdf) to satisfy the renderer's below-surface non-delta check.
+- flatness: second-stage Lerp between Lambert and Hanrahan-Krueger flat
+  shape, independent of the subsurface slider. flatness=1 matches the
+  existing subsurface=1, flatness=0 limit.
+- subsurface_color: optional texture that tints the HK-flat component
+  (both in the subsurface blend and in the diff_trans lobe). Decouples
+  interior light response from base_color for skin/wax/milk/foliage.
+
+Evaluate/Pdf updated: back hemisphere now returns ssCol*diffTrans/pi and
+|NdotL|/pi weighted by PDiffTrans instead of zero. EvaluateDirect scales
+forward diffuse by (1 - diffTrans) to match the new split. LobeWeights
+gains DiffTrans/PDiffTrans slots; ComputeLobeWeights splits the diffuse
+pool accordingly.
+
+subsurface_radius is accepted in SceneData as a placeholder; full
+random-walk SSS is deferred because it needs a renderer-level per-mesh
+re-hit API.
+
+Tests (5 new):
+- thin_walled refraction preserves incoming dir and emits null medium
+- diff_trans puts the majority of samples in the back hemisphere and
+  Evaluate at back-hemisphere L returns ssCol/pi
+- diff_trans PDF integrates to ~1 over the sphere
+- flatness=1 matches subsurface=1, flatness=0
+- subsurface_color overrides base_color on the HK-flat lobe
+
+https://claude.ai/code/session_01Us67P7QAhgsEBsYgpvZgcz
+```
+fix(materials): prevent ThreadPool deadlock when LUT initialises lazily
+…
+7f5f795
+```
+EnergyCompensationLut's static constructor used Parallel.For to build
+its 32x32 GGX directional-albedo table. When triggered lazily from a
+worker thread inside Renderer.Render's outer Parallel.For, the inner
+Parallel.For starved the shared ThreadPool: the worker that won the
+static-ctor lock was waiting for inner workers to free up, but every
+other outer worker was blocked on the same static-ctor lock, leaving
+no thread free to pick up the inner tasks.
+
+Symptom: scenes with many Disney materials (sphere-showcase: 36) hung
+indefinitely before the first scanline; scenes with few Disney
+materials (cornell-box: 3) escaped by chance. Confirmed reproduction
+on tour-eiffel.yaml, foggy-road.yaml, sphere-showcase.yaml and
+group-showcase.yaml.
+
+Fix: make the LUT build sequential and pre-warm it from the Renderer
+constructor on the main thread. Cold-start cost is paid once at
+Renderer setup (a few hundred ms) instead of leaking into the render
+loop.
+
+https://claude.ai/code/session_01Us67P7QAhgsEBsYgpvZgcz
+```
+fix(disney): report un-truncated VNDF density for back-hemisphere L
+…
+02a80bb
+```
+Pdf returned 0 for any L below the macro surface unless diff_trans
+was active. That broke the ∫ pdf dω = 1 invariant on the unit sphere
+because the VNDF can legitimately produce L below the surface — a
+microfacet visible from V can still reflect into the macro-shadow
+zone, and Heitz 2018 / PBRT convention is to report that mass in the
+density and let the BRDF (G2/G1 in ScatterSpecular) absorb it to
+zero. Truncating the PDF here under-reported the lobe density by
+~10-20% at α ≈ 0.4 and biased every MIS weight against the BSDF
+sample.
+
+The two failing PdfIntegratesToOne tests now land at 1.00 (from
+0.89 and 0.83) and the full Disney suite is 35/35 green.
+
+https://claude.ai/code/session_01Us67P7QAhgsEBsYgpvZgcz
+```
+feat(disney): Arnold-style coat parameters (coat_ior, coat_roughness,…
+…
+c180b95
+```
+… coat_normal)
+
+Replaces the legacy Disney 2012 hard-coded clearcoat F0 = 0.04 and
+gloss-mapped α with the standard_surface "coat_*" parameter set used
+by Arnold and modern Disney 2015+ implementations:
+
+  - coat_ior (default 1.5 → F0 = 0.04, matches the previous behaviour;
+    higher IORs like 2.4 brighten the highlight for automotive paint).
+  - coat_roughness (optional explicit α via roughness²; falls back to
+    the legacy ClearcoatGloss path when omitted, so existing scenes
+    keep their look without an override).
+  - coat_normal_map (dedicated normal map for the lacquer layer,
+    independent of the substrate's NormalMap — models scratches or
+    orange-peel that sit on top of an otherwise smooth or differently
+    bumped base).
+
+Wires the new fields end-to-end: ShadingParams now exposes
+ClearcoatF0 and ClearcoatAlpha derived from the coat IOR / roughness
+inputs; EvaluateDirect, Evaluate, Pdf and ScatterClearcoat all
+evaluate the lobe in a coat-specific shading frame so the highlight
+shape and PDF mass follow the perturbed coat normal.
+
+Five focused tests pin the new behaviour: high coat_ior brightens the
+peak, coat_roughness overrides clearcoat_gloss when both are set,
+lower coat_roughness narrows the lobe, the PDF still integrates to
+1 with the explicit roughness path, and the legacy gloss slider
+continues to drive α when coat_roughness is omitted.
+
+https://claude.ai/code/session_01Us67P7QAhgsEBsYgpvZgcz
+```
+feat(disney): Charlie sheen (Estevez-Kulla 2017) replaces Schlick sheen
+…
+f077436
+```
+Schlick-weighted sheen has its peak at the normal direction, not at
+grazing — the exact opposite of how fabric, dust and velvet actually
+behave. The Estevez-Kulla 2017 "Production-Friendly Microfacet Sheen
+BRDF" places an inverted-Gaussian Charlie NDF on top of a Smith
+shadowing fit so the lobe correctly concentrates near the silhouette.
+This is the de-facto production sheen: Arnold standard_surface,
+USDPreviewSurface, glTF KHR_materials_sheen, Cycles, Filament and
+PxrSurface all ship the same model.
+
+Why not Zeltner 2022 LTC sheen: it requires a 32×32×4 offline-fitted
+LUT shipped with each renderer, and the published Imageworks fit is
+encumbered by licensing. Charlie matches the same grazing-angle
+behaviour with a closed-form NDF + polynomial Λ — no LUT dependency.
+
+Implementation:
+- New SheenCharlie helper exposes D, Λ (smooth/rough fit blend at
+  α = 0.25 ± 0.05 for C0 continuity), uncorrelated Smith G2 and a
+  scalar Cook-Torrance Brdf assembly.
+- DisneyBsdf wires sp.SheenRoughness through Evaluate, EvaluateDirect
+  (which previously omitted sheen entirely — pure-sheen materials lit
+  by NEE returned zero) and ScatterSheen. Sheen sampling stays
+  cosine-weighted; weight is π · BRDF · sheen · tint.
+- SceneData/SceneLoader expose `sheen_roughness` (scalar or texture).
+  Default 0.3 matches Arnold's `sheen_roughness` default.
+
+Tests:
+- Sheen_PeaksAtGrazing_NotAtNormal: verifies the inverted-Gaussian
+  shape — Schlick sheen would fail this test by construction.
+- SheenRoughness_LowerRoughness_NarrowsLobe: subtracts the no-sheen
+  baseline to isolate the Charlie contribution and asserts the
+  grazing/moderate fall-off is ≥ 5× steeper for α = 0.05 vs α = 0.7.
+- EvaluateDirect_IncludesSheenLobe: pins the bug fix that NEE was
+  missing the sheen lobe; ≥ 20% boost over Lambertian baseline.
+```
+feat(disney): thin-film iridescence (Belcour-Barla 2017)
+…
+0cbffa5
+```
+Adds Arnold standard_surface "thin_film_*" parameters for the
+wavelength-dependent Fresnel of soap bubbles, beetle elytra, oil
+films and anti-reflection coatings. The reflection lobes (specular
+GGX and metallic VNDF scatter) route their Fresnel evaluation
+through ThinFilm.Evaluate when ThinFilmThickness > 0, otherwise
+through the original Schlick path.
+
+Algorithm: Belcour-Barla 2017 "A Practical Extension to Microfacet
+Theory for the Modeling of Varying Iridescence" — closed-form RGB
+projection via the spectral-sensitivity function (no per-wavelength
+sampling pass). Same model shipped by Filament, Cycles, Arnold and
+the Khronos glTF KHR_materials_iridescence extension.
+
+Three lobes intentionally bypass the iridescent path:
+- Clearcoat sits on top of the iridescent layer and has its own
+  dielectric Fresnel.
+- Transmissive (glass) Fresnel needs the full wave-optics treatment
+  for iridescent dielectrics, which exceeds the scope of an
+  opaque-substrate Belcour-Barla projection.
+- Multi-scatter compensation uses an averaged Fresnel keyed off the
+  same F₀ basis, so adding iridescence there would double-count
+  interference into the energy-deficit term.
+
+Smooth degeneracy: thickness → 0 blends the film IOR back to air
+over the first 30 nm, so a zero-thickness film collapses cleanly to
+the substrate Fresnel rather than producing a 0-frequency Airy
+fringe (which would read as a tinted highlight even when the artist
+set thickness = 0).
+
+Tests:
+- ThinFilm_ZeroThickness_MatchesSchlick: backwards-compatibility —
+  scenes authored before thin_film_* defaults to thickness 0 and
+  must reproduce the original Schlick Fresnel exactly.
+- ThinFilm_BreaksChannelParity_OnWhiteMetal: verifies the per-RGB
+  Airy projection — a neutral-metal Fresnel must develop a colour
+  cast of ≥ 2% of its mean magnitude.
+- ThinFilm_ThicknessSweep_ShiftsColour: 250 nm vs 500 nm at η₂ = 1.5
+  produces a ≥ 0.02 RGB Euclidean shift, guarding against the input
+  thickness being silently dropped.
+```
+feat(sampling): Owen-scrambled Sobol sampler (Burley 2020 + Joe-Kuo)
+…
+2956e0b
+```
+Replaces the System.Random PRNG with an Owen-scrambled Sobol sampler that
+gives 2-5× faster convergence per spp on 2D path-traced integrals (camera
+jitter, BSDF azimuth/elevation, area-light position). Default mode for new
+renders; pass `--sampler prng` to fall back to the legacy thread-local
+PRNG for A/B comparisons or to reproduce pre-Sobol golden images.
+
+Construction (in OwenSobol.cs):
+ * dim 0 + dim 1 use proper Sobol direction matrices (Joe-Kuo m_1 = 1
+   with primitive polynomial x² + x + 1 for dim 1) → forms a (0,2,2)-net
+   so every (2^a × 2^b) grid cell is hit the right number of times,
+   recovering Sobol's joint 2D stratification (cells covered: 64/64
+   instead of PRNG's ~40/64 in an 8×8 = 64-sample test).
+ * dim ≥ 2 use the Burley 2020 hash variant (Laine-Karras four-round
+   multiply-XOR) — marginal 1D stratification per dim, no joint
+   stratification with other dims. Standard production trade-off
+   (full direction matrices would ship ~1 KB per dim for ~1024 dims).
+ * Per-(dim, pixel) Owen scramble on top of both, preserving the
+   (0,1)-net property by Owen's 1995 theorem and decorrelating pixels
+   to kill the cross-pixel Moiré that would otherwise appear when
+   every pixel walks the same Sobol prefix.
+
+Sampler.cs is a thread-local driver: BeginPixelSample/EndPixelSample
+opens a per-pixel-sample dimension slot so legacy MathUtils.RandomFloat
+call sites (every BSDF scatter, every light sample, every volumetric
+step) pick up Sobol transparently. Falls back to PRNG when no context
+is open (unit tests, scene loader). Renderer wires this around each
+per-pixel-sample iteration.
+
+Sanity tests in SamplerTests.cs pin the structural invariants:
+ * Sobol_DrawsStayInUnitInterval — all draws in [0, 1) over 16×256×32
+   (pixel × sample × dim) cases.
+ * Sobol_PixelSeedDecorrelatesPixels — different pixel seeds produce
+   different draws at the same (sample, dim).
+ * Sobol_StratifiesEachDimension1D — perfect (0,1)-net per dim at
+   N = 16 samples (each of 16 strata hit exactly once, both dim 0 and
+   dim 1).
+ * Sobol_StratifiesUnitSquare_BetterThanPrng — joint dim 0 + dim 1
+   in 8×8 grid hits ≥ 45 cells (actually 64/64 with direction matrices,
+   vs PRNG's expected ~40).
+ * PrngFallback_StaysValid — PRNG mode and fall-through both still
+   produce in-range draws.
+```
+chore(renders): smoke renders of previously-broken scenes
+…
+d8397b6
+```
+Captures of cornell-box, foggy-road, group-showcase, sphere-showcase
+and tour-eiffel after the Disney BSDF / sampler / scene-loader fixes
+of the recent roadmap. These were the four scenes the user originally
+flagged as failing or hanging; they now complete cleanly.
+```
+refactor(materials): drop Blinn-Phong vestigials from IMaterial
+…
+2b56f48
+```
+IMaterial used to surface three legacy scalars (DiffuseWeight,
+SpecularExponent, SpecularStrength) purely to power two coarse decisions
+in the renderer — whether to run NEE and whether the scatter bounce
+produced a delta. They were also baked into a default Blinn-Phong
+EvaluateDirect implementation that nothing used any more: every concrete
+material either overrode it (DisneyBsdf, Metal, MixMaterial) or relied
+on the zero-contribution short-circuit (Emissive, Dielectric).
+
+Replace the triple with two explicit booleans:
+
+- NeedsDirectLighting (default true, false on Emissive) gates the NEE
+  path.
+- IsDeltaScatter (default false, true on Dielectric and on Metal with
+  fuzz=0) tells the renderer whether the Scatter() bounce is delta-like
+  — the next TraceRay keeps emission at full weight instead of applying
+  the legacy "NEE replaced emission" suppression convention.
+
+Side effects:
+- Lambertian gains an explicit N·L EvaluateDirect (used to come from the
+  interface default).
+- Dielectric stops producing the old phantom Blinn-Phong highlight; a
+  delta BSDF has zero direct-light response by definition. Glass
+  highlights still arrive through the traced Fresnel reflection.
+- Metal inlines Fuzz directly where the old DiffuseWeight /
+  SpecularStrength appeared in its Cook-Torrance EvaluateDirect.
+- DisneyBsdf drops the _repDiffuseWeight / _repAlpha representative
+  values and the SpecularExponent/SpecularStrength getters that nothing
+  consumed any more.
+- MixMaterial composes the two new booleans (OR on
+  NeedsDirectLighting, AND on IsDeltaScatter) instead of taking the max
+  of three scalars.
+
+Renderer.ShadeSurface now asks material.NeedsDirectLighting to gate the
+NEE call and material.IsDeltaScatter to tag the next bounce as delta.
+```
+docs: cover Disney BSDF / MIS / Sobol cycle and the new IMaterial con…
+…
+d536911
+```
+…tract
+
+Roll the review cycle that landed on claude/review-disney-materials
+into every piece of surface documentation so scene authors and new
+contributors see the full set of new capabilities.
+
+- README: expanded Disney bullet listing anisotropy, Kulla-Conty
+  multi-scatter, Beer-Lambert for glass, diff_trans/thin_walled, HK
+  flatness + subsurface_color, Arnold-style coat, Charlie sheen and
+  thin-film iridescence; added MIS-aware NEE and the
+  --sampler prng|sobol CLI flag (default sobol).
+- DEVLOG: flipped #13 MIS to completed, added the Sobol sampler as a
+  bonus deliverable, rewrote the Disney BSDF entry with the Disney 2015
+  / Arnold / Belcour-Barla additions, and appended a cycle-summary
+  section describing the IMaterial cleanup.
+- docs/technical/shading-model.md: rewrote the "lobes" enumeration
+  around Disney 2015 + Charlie sheen + anisotropic VNDF + multi-scatter
+  compensation + Beer-Lambert + thin-film; added a Sections on VNDF,
+  Beer-Lambert, Kulla-Conty, MIS balance heuristic, and the new
+  IMaterial contract (NeedsDirectLighting / IsDeltaScatter).
+- docs/technical/rendering-pipeline.md: replaced the prevUsedNee
+  description with the current (prevBsdfPdf, prevIsDelta) MIS payload,
+  updated the ShadeSurface flow diagram and the Scatter/Sample section
+  to mention the Sample() MIS path plus the legacy Scatter()
+  fallback.
+- docs/reference/{scene-reference,riferimento-scene}: expanded the
+  Disney material schema with all new fields (anisotropic*, diff_trans,
+  flatness, thin_walled, subsurface_color, transmission_color/depth,
+  coat_ior, coat_roughness, coat_normal_map, sheen_roughness,
+  thin_film_thickness, thin_film_ior) plus a note on the texturable
+  variants. Refreshed the "when to use" recipes.
+- docs/reference/{rendering-profiles,profili-di-rendering}: listed the
+  new --sampler flag with its default and a short note on the Sobol /
+  PRNG trade-off.
+- docs/tutorial/{en,it}/03-materials.md: added full parameter tables
+  for the new Disney fields, extended the "how the parameters work
+  together" overview with anisotropy, thin-film, coloured glass and
+  thin-walled entries, and added seven new recipes (brushed steel,
+  coloured glass, soap bubble, pearl paint, Charlie velvet, foliage,
+  porcelain skin).
+```
+feat(scenes): showcase scene for the new Disney BSDF features
+…
+724c00c
+```
+Six hero spheres on a polished-concrete floor, one per feature landed
+in the last review cycle:
+
+  1. brushed steel     — anisotropic + anisotropic_rotation
+  2. rough gold        — Kulla-Conty multi-scattering
+  3. amber glass       — Beer-Lambert (transmission_color + depth)
+  4. soap bubble       — thin-film iridescence + thin_walled
+  5. moss velvet       — Charlie sheen (sheen_roughness)
+  6. pearl paint       — Arnold-style coat (coat_ior + coat_roughness)
+
+Three-point lighting: warm area key, cool area fill, warm emissive rim
+strip on a low basalt backdrop. Museum-night gradient sky so the
+Fresnel profiles read cleanly.
+```
+Hide details
+View details
+fiorenzobrioni
+merged commit 672c542
+into
+main
+Apr 22, 2026
+1 check passed
+Uh oh!
+There was an error while loading. Please reload this page.
+fiorenzobrioni
+deleted the
+claude/review-disney-materials-QO2mO
+branch
+June 6, 2026 15:03
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+2 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

@@ -1,0 +1,164 @@
+--- v004.md
++++ v005.md
+@@ -4,12 +4,12 @@
+ 
+ ## Overview
+-A three-phase rendering technique for simulating water surfaces and volumes in voxel grids. Phase 1 marches from the camera to find the entry point; Phase 2 calculates surface reflection and refracts the ray into the water; Phase 3 marches the refracted ray through the water volume to find the exit point or background, applying Beer-Lambert attenuation [S1, unofficial]. It sets itself apart from standard volume rendering by explicitly handling the air-water interface refraction and separating surface reflection from volumetric transmission [S1, unofficial].
++A three-phase rendering technique for water: Phase 1 marches from the camera to the first non-air/water/bubble cell to find the entry point; Phase 2 calculates surface reflection and refracts the ray into the water; Phase 3 marches the refracted ray through the water volume to find the exit point or background, applying Beer-Lambert attenuation [S1, unofficial]. It sets itself apart from standard volume rendering by explicitly handling the air-water interface refraction and separating surface reflection from volumetric transmission [S1, unofficial].
+ 
+ ## How it works
+-**Inputs:** Camera position, view direction, voxel grid description (extent, cell size, bounds), sky cube map, material IDs per voxel, and water parameters (IOR, extinction coefficients, deep water color) [S1, unofficial].
++**Inputs:** Camera position, view direction, voxel grid description (extent, cell size, bounds), sky cube map, material IDs per voxel, and water parameters (IOR, extinction coefficients, deep water color, sun direction/color/shininess) [S1, unofficial].
+ **Outputs:** Final pixel color [S1, unofficial].
+ 
+ **Data Structures:**
+-*   `DdaState`: State for the Restartable DDA traversal, including current voxel index, current distance along ray (`t_cur`), and traversal axis [S1, unofficial].
++*   `DdaState`: State for the Restartable DDA traversal, including current voxel index, current distance along ray (`t_cur`), traversal axis, and ray direction [S1, unofficial].
+ *   `GridDims`: Bounding box (`bmin`, `bmax`) and cell dimensions [S1, unofficial].
+ 
+@@ -52,25 +52,64 @@
+ ```python
+ def voxel_water_refraction(ndc, camera_pos, view_dir, sky_cube, grid, water_params):
+-    # Phase 1: Find entry point
+-    entry_point, entry_axis = dda_find_entry(camera_pos, view_dir, grid)
++    # Standard vector operations
++    def normalize(v):
++        s = (v[0]**2 + v[1]**2 + v[2]**2)**0.5
++        return (v[0]/s, v[1]/s, v[2]/s)
++    def dot(a, b): return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]
++    def reflect(I, N): return I - 2*dot(I, N)*N
++    def refract(I, N, eta):
++        cos_theta = dot(N, I)
++        r2 = 1.0 - eta**2 * (1.0 - cos_theta**2)
++        if r2 < 0.0: return (0.0, 0.0, 0.0)
++        return I - (cos_theta + r2**0.5) * N
++    def mix(a, b, t): return a + t * (b - a)
++    def exp_vec(v): return tuple(math.exp(x) for x in v)
++    def pow_vec(base, exp): return tuple(math.pow(b, exp) for b in base)
++    def max_vec(a, b): return tuple(a[i] if a[i] > b[i] else b[i] for i in range(3))
++
++    import math
++
++    # Phase 1: Find entry point using DDA
++    W = dda_init(camera_pos, view_dir, grid)
++    walking = True
++    steps = 0
++    entry_point = None
++    entry_axis = 0
++    while walking and steps < water_params.max_steps:
++        steps += 1
++        m = read_material(grid, W.idx)
++        if m != MAT_AIR and m != MAT_WATER and m != MAT_BUBBLE:
++            entry_point = W.t_cur  # or world position
++            entry_axis = W.axis
++            break
++        t_enter = W.t_cur
++        walking = dda_step(W, grid)
++        if m == MAT_WATER:
++            pass # Phase 1 just finds entry
++        if not walking:
++            break
++
+     if entry_point is None:
+-        return sky_cube.sample(view_dir) # No water hit
++        return sky_cube.sample(view_dir)
+ 
+     # Phase 2: Surface interaction
+-    n_entry = get_surface_normal(entry_axis)
+-    V = normalize(camera_pos - entry_point)
++    # Calculate surface normal from entry axis and direction
++    if entry_axis == 0: n_entry = (1.0 if view_dir[0] > 0 else -1.0, 0.0, 0.0)
++    elif entry_axis == 1: n_entry = (0.0, 1.0 if view_dir[1] > 0 else -1.0, 0.0)
++    else: n_entry = (0.0, 0.0, 1.0 if view_dir[2] > 0 else -1.0)
++
++    V = normalize((camera_pos[0]-entry_point[0], camera_pos[1]-entry_point[1], camera_pos[2]-entry_point[2]))
+     nv = max(dot(n_entry, V), 0.0)
+-    F = 0.02 + 0.98 * pow(1.0 - nv, 5.0)
+-    
+-    R = reflect(-V, n_entry)
+-    reflection = sky_cube.sample(R) + sun_specular(R)
+-    
++    F = 0.02 + 0.98 * (1.0 - nv)**5
++
++    R = reflect((-V[0], -V[1], -V[2]), n_entry)
++    reflection = sky_cube.sample(R) + water_params.sun_color * (max(dot(R, water_params.sun), 0.0))**water_params.sun_shininess
++
+     rdir = refract(view_dir, n_entry, 1.0 / water_params.water_ior)
+-    if dot(rdir, rdir) < 1e-6:
+-        rdir = view_dir
++    if dot(rdir, rdir) < 1e-6: rdir = view_dir
+     rdir = normalize(rdir)
+-    
++
+     # Re-initialize DDA for Phase 3
+-    W = dda_init(entry_point + rdir * 1e-4, rdir, grid)
++    W = dda_init((entry_point[0]+rdir[0]*1e-4, entry_point[1]+rdir[1]*1e-4, entry_point[2]+rdir[2]*1e-4), rdir, grid)
+     walking = True
+     steps = 0
+@@ -79,45 +118,43 @@
+     end_axis = 1
+     exited_up = False
+-    
++
+     # Phase 3: Volumetric transmission
+     while walking and steps < water_params.max_steps:
+         steps += 1
+         m = read_material(grid, W.idx)
+-        
+         if m != MAT_AIR and m != MAT_WATER and m != MAT_BUBBLE:
+             end_mat = m
+             end_axis = W.axis
+             break
+-            
+         t_enter = W.t_cur
+         walking = dda_step(W, grid)
+-        
+         if m == MAT_WATER:
+             water_dist += W.t_cur - t_enter
+-            
+         if not walking:
+-            exited_up = rdir.y > 0.0
++            exited_up = rdir[1] > 0.0
+             break
+-            
++
+     # Special materials
+     if end_mat == MAT_FISH:
+-        return aces_tonemap(terrain_color(end_mat, face_normal(end_axis, W.d), sun))
++        return aces_tonemap(terrain_color(end_mat, face_normal(end_axis, W.d), water_params.sun, water_params))
+     if end_mat == MAT_FIRE:
+         return aces_tonemap(water_params.palette[MAT_FIRE] * 3.0)
+     if end_mat == MAT_LAVA:
+         return aces_tonemap(water_params.palette[MAT_LAVA] * 1.25)
+-        
++
+     # Background
+     if end_mat != MAT_AIR:
+-        bg = terrain_color(end_mat, face_normal(end_axis, W.d), sun)
++        bg = terrain_color(end_mat, face_normal(end_axis, W.d), water_params.sun, water_params)
+     elif exited_up:
+         bg = sky_cube.sample(rdir)
+     else:
+         bg = water_params.deep_water_color
+-        
++
+     # Beer-Lambert
+-    T = exp(-water_params.depth_fog_density * water_dist * water_params.extinction_rgb)
+-    refr = bg * T + water_params.deep_water_color * (1.0 - T)
+-    
++    T = exp_vec((-water_params.depth_fog_density * water_dist * water_params.extinction_rgb[0],
++                 -water_params.depth_fog_density * water_dist * water_params.extinction_rgb[1],
++                 -water_params.depth_fog_density * water_dist * water_params.extinction_rgb[2]))
++    refr = mix(bg, water_params.deep_water_color, (1.0 - T[0], 1.0 - T[1], 1.0 - T[2]))
++
+     color = mix(refr, reflection, F)
+     return aces_tonemap(color)
+@@ -142,6 +179,6 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Linear with respect to the number of voxels traversed in Phase 1 and Phase 3. Phase 2 is constant time.
+-*   **Memory Complexity:** Low, requiring only the voxel grid and sky cube.
++*   **Time Complexity:** Linear with respect to the number of voxels traversed in Phase 1 and Phase 3. Phase 2 is constant time [G].
++*   **Memory Complexity:** Low, requiring only the voxel grid and sky cube [G].
+ *   **Strengths:** Physically plausible refraction and attenuation; handles complex voxel materials correctly (opaque objects visible through water) [S1, unofficial].
+ *   **Limitations:** Requires a voxel grid; performance depends on water depth and grid resolution [S1, unofficial].

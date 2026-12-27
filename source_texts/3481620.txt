@@ -1,0 +1,338 @@
+Header-only C++17 library for signed distance fields, BVHs, CSG and ray tracing on CPUs and GPUs (CUDA/HIP) - [DO NOT MERGE] PC-6: build a PointCloudBVH with GPU::parallelFor by rmrsk · Pull Request #199 · EBGeometry/EBGeometry
+
+[DO NOT MERGE] PC-6: build a PointCloudBVH with GPU::parallelFor by rmrsk · Pull Request #199 · EBGeometry/EBGeometry · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+rmrsk
+commented
+Oct 17, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Collaborator
+Merge order: tier 5. Roadmap (after #230 and the leaf wide loads, #213). See the roadmap, #232.
+Summary
+Do not merge. This is a roadmap item, to come back to once the GPU port has hardened.
+Background
+PORTING.md lists PC-6 [MAJOR]: no PackedBVH is ever built on a device. PointCloudBVH already answers queries on a device, but it can only be built on the host. Its builder is a recursive in-place partition that writes host std::vectors and copies them into the pool once at the end.
+Solution
+PointCloudBVH::buildParallel(Pool&, positions, leafSize) builds a different tree. Every step is a trivially copyable functor run through GPU::parallelFor(), so the steps run as kernels in a CUDA or HIP translation unit and as host loops otherwise:
+Bounding box of the cloud: one box per chunk of 256 points, then a single thread merges the chunks.
+A Morton key {code, index} for every point, padded up to a power of two with keys that sort last.
+A bitonic sort, ordering by code with ties broken by index, so the result is unique.
+Point groups of W consecutive sorted points (PointAoSoA::packUnchecked), plus the per-point leaf order and own-leaf group range tables.
+Nodes of a perfect K-ary tree, one thread per node. The tree is the shallowest one whose leaves hold about the target leaf size, and it never has more leaves than groups, so no leaf is empty. Leaf j holds groups [⌊jG/L⌋, ⌊(j+1)G/L⌋). The shape depends only on the point count, so each thread derives its node's depth-first index from the base-K digits of its level position. From the same position it gets the node's children and primitive range. An interior node's level-order index doubles as its child-box row.
+Boxes: first the leaves from their points, then one interior level per launch from the bottom up, each node writing its SIMD row.
+Supporting changes:
+PackedBVH::reserveLayout() reserves the three arrays at their final sizes (contents unspecified) and returns the Layout.
+PackedBVH::writeChildBoxRow() is device-callable and fills an interior node's SoA row from its children's boxes.
+PODVector::reserveSizedFrom() reserves an array that a kernel will fill.
+PointSoAT/PointAoSoA::packUnchecked() and SFC::Morton::encode() are now EBGEOMETRY_HOST_DEVICE. Morton uses literal masks so the device pass doesn't need the static array.
+In a CUDA or HIP build the pool must be managed memory, because the kernels write it and the host copies the positions in. In a host build it is a host pool. Scratch arrays (keys, chunk boxes) come from a second pool on the same resource and are released on return.
+Tests (TestPointCloudBVH):
+Every point lands in exactly one leaf lane.
+External closest points, self k-nearest (which exercises the seeding tables) and allNearestNeighbors all match brute force across:
+leaf sizes of 1, 7, 16·W and larger than the cloud;
+(K, W) of (2, 1), (3, 2) and (8, 8);
+clouds of 1 to 17 points, a flat cloud, and a tight cluster with outliers;
+an empty cloud.
+A death test covers a zero leaf size.
+A [gpu] test builds in managed memory (emulated device memory in a host build) and checks device queries against the host-built tree, with identical indices.
+Checks run locally:
+ctest --preset debug: 494/494 pass.
+TestPointCloudBVH passes under clang (both precisions), the both-precision GCC build and ASan/UBSan.
+The HIP build compiles and runs; the device parts skip because there is no GPU here.
+Pre-commit hooks pass (format, Doxygen, codespell, check-device-math).
+Sphinx builds with only the 8 TikZ-image warnings that already occur without a local pdflatex.
+Docs: ImplemPointCloud.rst describes the parallel build, ImplemBVH.rst the two PackedBVH hooks, the TestingLocally.rst coverage row is updated, and PORTING.md drops the PC-6 bullet and rewrites "Device builds" to list what is still open.
+Side-effects
+The tree is not the constructor's tree. Its splits follow the Morton curve, not the points, so for a cloud far from uniform the boxes can be looser and queries slower. Query results are the same.
+The bitonic sort does n log² n work over about log²(n)/2 launches (around 300 launches for 16M points). Nothing has been measured on a device.
+reserveLayout() hands back arrays that nothing checks. The caller is responsible for a well-formed tree, unlike the host constructors, which check every array.
+In a CUDA or HIP translation unit, buildParallel needs a visible device and managed memory. The host test therefore skips in a GPU build without a device.
+Alternative solutions
+An LBVH (Karras 2012) built over the sorted codes. It splits on the highest differing bit, so it adapts to clustering, but the tree is binary and irregular. Collapsing it into a K-wide PackedBVH in depth-first order needs a subtree-size pass and a prefix sum. The perfect tree avoids all of that, at the cost of fit on skewed clouds.
+A radix sort in place of the bitonic one: linear work, but it needs a device-wide prefix sum, which the library doesn't have yet. PORTING.md lists it as open.
+A general device build of PackedBVH over arbitrary primitives. That is left for a consumer that needs it.
+Reviewer checklist (to be completed by a human)
+The test suite compiles and runs to completion without warnings or errors.
+All relevant new features are documented in the user documentation (Sphinx).
+This contribution does not break existing sections in the user documentation.
+All relevant APIs are documented in the doxygen documentation.
+Appropriate labels have been assigned to this PR.
+New or revised proper licensing and copyright information is in place.
+A PR review has been run using @claude review.
+The continuous integration and testing hooks at GitHub run to completion.
+Generated by Claude Code
+PC-6: build a PointCloudBVH with GPU::parallelFor
+…
+55e7947
+```
+PointCloudBVH::buildParallel() sorts the points along a Morton curve with
+a bitonic sort, cuts them into groups of W, and spreads the groups over
+the leaves of a perfect K-ary tree. Since the shape depends only on the
+point count, each node computes its depth-first index, children and
+primitive range from its position, and one thread writes it. Boxes are
+merged level by level from the leaves. Every step is a parallelFor
+functor, so in a CUDA or HIP translation unit the build runs on the
+device (in managed memory), and as host loops otherwise.
+
+Supporting changes:
+- PackedBVH::reserveLayout() reserves the arrays at their final sizes,
+  and writeChildBoxRow() (device-callable) fills an interior node's SIMD
+  row from its children.
+- PODVector::reserveSizedFrom() reserves an array that a kernel fills.
+- PointSoAT/PointAoSoA::packUnchecked() and SFC::Morton::encode() are
+  device-callable.
+
+Tests check the build against brute force over leaf sizes, branching
+factors, widths, and flat and clustered clouds. A [gpu] test queries a
+device-memory build on the device against the host-built tree.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Re4VjUqjBtfzYiBfYTEUms
+```
+rmrsk
+commented
+Oct 17, 2026
+Copy link
+Copy Markdown
+Collaborator
+Author
+@claude review
+Generated by Claude Code
+rmrsk
+added
+do not merge
+Do not merge this yet
+bvh
+Affects the bounding volume hierarchies functionalities
+point clouds
+Affects point cloud functionality
+labels
+Oct 17, 2026
+rmrsk
+marked this pull request as ready for review
+October 17, 2026 18:19
+github-actions
+Bot
+commented
+Oct 17, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Claude finished @rmrsk's task in 32s —— View job
+Review of PR #199 (PC-6: PointCloudBVH::buildParallel)
+I reviewed Source/EBGeometry_PointCloudBVHParallelImplem.hpp in full. I did not read the other changed files in detail, and I did not build or run anything. The headline result is that I found no correctness bugs in the algorithm. I have two small hardening suggestions and a few notes.
+What I checked and found correct
+Bitonic sort: the pair index mapping i = (t/j)*2j + t%j, the direction test (i & k) == 0 and the k/j loops are the standard network. The numKeys == 1 case skips the loop. Ties break on index and padding sorts last, so the result is unique.
+Tree shape:
+depthFirst is the right base-K digit walk.
+firstGroup/leafOf are consistent: leafOf returns the largest j with firstGroup(j) <= g.
+The shape loop (L*K <= G) guarantees L <= G, so no leaf is empty.
+Each leaf holds the groups [⌊jG/L⌋, ⌊(j+1)G/L⌋).
+Box passes: the leaf boxes clamp the point range to numPoints, so the last partial group is handled. AABBT's default is an inverted box (the merge identity), so InteriorBoxes merging into a default bv is correct. The interior passes run bottom-up, one launch per level, which gives the needed ordering. GPU::transform synchronizes (GPUTransformImplem.hpp:145), so releasing the scratch pool on return is safe.
+Reservations: every reservation happens before base and scratchBase are resolved, which matches the "a reserve can move the block" comment.
+Suggestions
+Overflow with more than 2³¹ points (ParallelImplem.hpp:735-739).
+numKeys is a uint32_t doubled until it reaches numPoints.
+If numPoints > 2^31, numKeys wraps to 0 and the loop never ends.
+The numNodes <= UINT32_MAX check happens earlier and doesn't cover this.
+Add an EBGEOMETRY_REQUIRE(a_positions.size() <= (1u << 31), ...), or compute numKeys in uint64_t and require it fits.
+static_cast<uint32_t>(a_positions.size()) also silently truncates above 2³², so the same check should come before it.
+The Key struct is 16 bytes with padding. At 2²⁸ points the sort scratch is already about 4 GiB, so a documented size limit is worth having.
+Morton quantization with a huge extent (MortonKeys, line 354).
+hi[dir] - lo[dir] can overflow to inf for float clouds that span more than about 3.4e38 across.
+Then (p-lo)/inf*span is 0 for every point, or NaN if p-lo is also inf. NaN goes through clamp and then a cast to unsigned, which is undefined behaviour.
+This is only an edge case. Results stay correct, because query correctness doesn't depend on the order, but the code is cheap to harden: compute in T(0.5)*hi - T(0.5)*lo form, or reject such clouds in requireValidCloud.
+Notes (no change required)
+MergeBoxes is a single thread looping over numPoints/256 chunks. That is about 65k iterations at 16M points, which is fine, and your PR text already says so.
+WriteNodes recomputes levelBegin in a loop per thread, which is O(depth²) per node with tiny depth. This is fine.
+The less function in PointCloudBVHParallel is a very generic name. It's namespaced, so there is no clash today.
+Side-effects I agree with: the Morton-split tree can be loose on clustered clouds, and reserveLayout() returns unchecked arrays. Both are documented. The "do not merge" label and the roadmap framing look right.
+Per CLAUDE.md, check that Tests/InstantiateAll.cpp instantiates buildParallel for float and double. I didn't look at that file in this review.
+The device-gating of the host test (skip when no device) is reasonable. The GPU path remains unverified until it runs on real hardware, as the PR says.
+Overall the design is sound, with only the two hardening items above.
+PC-6: fix the Release array-bounds error and harden the build
+…
+1629130
+```
+- GCC's -Warray-bounds in Release could not see that a point group
+  holds at least one point, and reported that packUnchecked() might read
+  lane UINT32_MAX. The count is now clamped to at least 1, which never
+  changes it.
+- buildParallel() is limited to 2^31 points, the most the 32-bit key
+  count can pad to a power of two.
+- Morton quantization halves the coordinates before subtracting, so a
+  float cloud wider than the largest float no longer gets an infinite
+  extent. A test covers such a cloud.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Re4VjUqjBtfzYiBfYTEUms
+```
+rmrsk
+commented
+Oct 17, 2026
+Copy link
+Copy Markdown
+Collaborator
+Author
+Thanks for the review. 1629130 addresses it and fixes CI.
+CI: the "Release build" job failed on GCC's -Warray-bounds in InstantiateAll. In Release, GCC could not see that a point group holds at least one point, so it reported that packUnchecked() might read lane count - 1 = UINT32_MAX. PackGroups now clamps the count to at least 1; every group starts before the last point, so the clamp never changes the value. I reproduced the error locally with the release-test preset, and that whole tree now builds clean.
+More than 2³¹ points: done. buildParallel requires at most 2³¹ points, the largest count whose power-of-two key padding still fits in 32 bits. The check runs before any cast. requireValidCloud already bounded the count below UINT32_MAX, so the static_cast could not truncate. The doc comment now gives the limit and the scratch cost: 16 bytes per key, with the key count rounded up to a power of two.
+Morton extent overflow: done. The quantization computes (p/2 - lo/2) / (hi/2 - lo/2), which gives the same ratio without an infinite extent. A new test builds a float and a double cloud spanning ±0.9·max and checks that every sampled point is its own closest point.
+On the notes:
+InstantiateAll instantiates PointCloudBVH<float> and <double> explicitly, and that instantiates the static buildParallel too. That is why the Release failure surfaced there.
+less stays as it is, namespaced in PointCloudBVHParallel.
+Checks on 1629130, all passing:
+TestPointCloudBVH under debug, clang (both precisions), ASan/UBSan and release-test.
+The HIP build compiles and its host part runs.
+Pre-commit hooks.
+@claude review
+Generated by Claude Code
+github-actions
+Bot
+commented
+Oct 17, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Claude finished @rmrsk's task in 23s —— View job
+Review of 1629130 (PC-6 follow-up)
+I read the diff of 1629130 and the sort loop in EBGeometry_PointCloudBVHParallelImplem.hpp. I did not build or run anything.
+One bug remains at the new size limit.
+Sort loop wraps at numKeys == 2^31 (ParallelImplem.hpp:786): for (uint32_t k = 2; k <= numKeys; k *= 2).
+The new check allows up to 2^31 points, so numKeys can be 2^31.
+When k reaches 2^31, k *= 2 wraps to 0. Then 0 <= numKeys holds, and the loop restarts with j = k/2 = 0. It never ends.
+This happens for any cloud with more than 2^30 points.
+Fix, either one:
+Cap the limit at 1 << 30 points.
+Write the loop as for (uint32_t k = 2; k != 0 && k <= numKeys; k *= 2). Better still, count passes (for (uint32_t k = 2; ; k *= 2) { ...; if (k == numKeys) break; }).
+The 16-bytes-per-key note puts 2^30 points at 16 GiB of scratch, so capping at 2^30 is also the more honest documented limit.
+The while (numKeys < numPoints) numKeys *= 2 loop is fine at 2^31. It stops at 2^31 and does not wrap.
+Nothing tests this, which is reasonable, so the doc comment and the REQUIRE should match the loop.
+The other changes look right.
+PackGroups clamp: max(1U, min(W, numPoints - begin)) never changes the value, since every group starts before the last point. It is a reasonable way to quiet GCC's -Warray-bounds.
+Morton extent: T(0.5)*hi - T(0.5)*lo avoids the infinite extent, and the ratio is unchanged. The scaling is exact in binary floating point except for denormals. Those could lose a bit, but only the sort order is affected, not query correctness.
+Doc comment: it now states the limit and the 16-bytes-per-key scratch cost.
+InstantiateAll: your explanation is consistent with the Release failure.
+Apart from the wrap above, I have nothing else to flag. Given the "do not merge" label, this is not urgent.
+Fix this →
+· branch claude/pc-6
+rmrsk
+mentioned this pull request
+Oct 17, 2026
+Point clouds built where their pool is, on the device included, and rebuilt in place
+#201
+Merged
+9 tasks done
+PC-6: stop the bitonic sort's outer loop from wrapping at 2^31 keys
+…
+60c6580
+```
+At 2^31 keys, the last doubling of k gave 0, which still passed
+k <= numKeys, so the loop never ended. It now also stops when k is 0.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Re4VjUqjBtfzYiBfYTEUms
+```
+rmrsk
+commented
+Oct 17, 2026
+Copy link
+Copy Markdown
+Collaborator
+Author
+Good catch. Fixed in 60c6580: the outer sort loop is now for (uint32_t k = 2; k != 0 && k <= numKeys; k *= 2).
+At 2³¹ keys, the pass with k = 2^31 runs.
+The next doubling gives 0, and the loop stops.
+That keeps the 2³¹ limit the REQUIRE and doc comment state, so the three now agree. The shared GPU::bitonicSort in #201 uses the same guard.
+TestPointCloudBVH passes in debug and release-test.
+Generated by Claude Code
+This was referenced Oct 17, 2026
+GPU port
+#115
+Closed
+[DO NOT MERGE] Batched traversal: a Morton query order and pruneTraverseBatch
+#202
+Closed
+PointCloud leaf scan: wide loads, so nvcc cannot spread them out (from #194)
+#213
+Closed
+rmrsk
+marked this pull request as draft
+October 23, 2026 06:26
+This was referenced Oct 23, 2026
+Roadmap: merge order of features
+#232
+Open
+Simulations/: a folder for complete EBGeometry programs (particle settling and collisions, neighbour merges)
+#249
+Closed
+SphereCloudBVH: a BVH over spheres of varying radius (polydisperse particles), built on a device
+#250
+Closed
+GPU: build a mesh's PackedBVH on a device (PC-6, meshes; after #199 and #201)
+#261
+Closed
+rmrsk
+mentioned this pull request
+Oct 30, 2026
+MPI integrations: geometry queries without communication, and one geometry per node
+#274
+Closed
+rmrsk
+commented
+Nov 2, 2026
+Copy link
+Copy Markdown
+Collaborator
+Author
+Folded into #201 (commit 9889c7d), so that one receipt and one review cover the shared code. The device build is now a linear BVH over Morton-sorted points, the same tree on the host and the device; #201's body describes it.
+rmrsk
+closed this
+Nov 2, 2026
+rmrsk
+deleted the
+claude/pc-6
+branch
+November 16, 2026 20:01
+rmrsk
+mentioned this pull request
+Dec 21, 2026
+GPU builds sort their keys with a radix sort
+#424
+Merged
+9 tasks done
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+bvh
+Affects the bounding volume hierarchies functionalities
+do not merge
+Do not merge this yet
+point clouds
+Affects point cloud functionality
+2 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

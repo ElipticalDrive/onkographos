@@ -1,0 +1,131 @@
+# CUDA Stream Pipeline
+
+[![CUDA compile](https://github.com/pazderskitomikopj28-commits/cuda-stream-pipeline/actions/workflows/cuda-build.yml/badge.svg)](https://github.com/pazderskitomikopj28-commits/cuda-stream-pipeline/actions/workflows/cuda-build.yml)
+
+这个项目用一个可验证的分块 FMA pipeline 对比同步执行、多 Stream 直接提交和
+CUDA Graph 回放。计算量可以在运行时调整，用来观察工作负载从传输受限向计算受限
+变化时，Pinned Memory、异步 H2D/D2H、Stream 和 Graph 各自解决了什么问题。
+
+## 关键设计
+
+- Host 端使用 `cudaHostAlloc`，否则 `cudaMemcpyAsync` 可能退化为同步路径；
+- 每个 Stream 有独立的 device staging buffer，按 chunk 轮转；
+- 依靠同一 Stream 的顺序语义安全复用 staging buffer，Host 不逐 chunk 等待；
+- 每个 Stream 在最后记录完成 Event，Host 只等待这些 Event；
+- Kernel、H2D、D2H 都带上明确的 Stream；
+- 同步版本与异步版本使用同一输入、同一计算和同一误差检查，避免“快但算错”。
+- `--compute-iters` 每次增加两条相关 FMA（按惯例计 4 FLOP），程序同时报告
+  端到端有效带宽和名义 GFLOP/s；
+- Graph 版本为每个 Stream 捕获一条固定的 chunk 序列，构图和实例化不计入回放
+  时间，并与直接提交版本复用同样的分块、staging buffer 和完成 Event。
+- 大规模运行默认均匀抽检 8192 个输出并报告 `verified_elements`，避免 CPU 参考
+  计算掩盖 sweep 的可执行性；`--verify-samples 0` 可启用全量校验，单元测试始终
+  使用全量校验覆盖非整除 chunk 边界。
+
+## 构建和运行
+
+Windows PowerShell（默认使用 D 盘工具链、MSVC 14.38 和 RTX 4060 的 `sm_89`）：
+
+```powershell
+.\scripts\build_windows.ps1
+& D:\DevTools\Builds\cuda-stream-pipeline-rtx4060\Release\stream_pipeline.exe `
+  --mode all --elements 16777216 --chunks 32 --streams 4 --iters 10 `
+  --compute-iters 64
+```
+
+如果源码路径含中文，脚本会自动创建英文目录联接后再调用 `nvcc`，构建产物仍
+统一放在 `D:\DevTools\Builds`。Linux 或其他工具链可继续使用通用 CMake 命令：
+
+```bash
+cmake -S . -B build -DCMAKE_CUDA_ARCHITECTURES=80
+cmake --build build --config Release
+ctest --test-dir build --output-on-failure
+./build/stream_pipeline --mode all --elements 16777216 --chunks 32 \
+  --streams 4 --iters 10 --compute-iters 64
+```
+
+Windows 可执行文件通常位于 `build/Release/stream_pipeline.exe`，请按实际 CMake generator 调整脚本中的路径。
+
+## VSCode 开发
+
+仓库包含 `.vscode/launch.json` 和 `tasks.json`。在 Windows 上打开仓库后，Run and
+Debug 中可选择 `Debug multi-stream pipeline`、`Debug allocation benchmark` 或
+测试配置；按 F5 会调用 `scripts/build_windows.ps1`，在
+`D:\DevTools\Builds\cuda-stream-pipeline-vscode-debug` 生成 Debug 目标并运行 CTest。
+
+`.devcontainer/devcontainer.json` 提供 CUDA 12.4 GPU 容器配置，并在容器中安装
+Nsight VSCode Edition、C/C++ 和 CMake Tools。需要 Docker Desktop 的 WSL2 GPU 后端。
+
+## Nsight Systems
+
+```bash
+nsys profile --trace=cuda,nvtx,osrt --stats=true -o reports/stream_pipeline \
+  ./build/stream_pipeline --mode async --elements 16777216 --chunks 32 --streams 4 --iters 3
+```
+
+Windows 使用以下命令；脚本会从可执行文件所在的英文目录启动 Nsight，避开旧版
+工具对中文当前目录的编码问题，并默认使用 Windows 支持的 `cuda,nvtx` trace：
+
+```powershell
+.\scripts\profile.ps1 `
+  -Executable D:\DevTools\Builds\cuda-stream-pipeline-rtx4060\Release\stream_pipeline.exe `
+  -ReportDir D:\DevTools\Profiles\stream-pipeline -Mode graph -ComputeIters 64
+```
+
+`--mode` 支持 `pageable-sync`、`pinned-sync`、`async`、`graph` 和 `all`。
+程序报告四条可区分的路径：Pageable+同步、Pinned+同步、Pinned+多 Stream 直接
+提交、Pinned+多 Stream Graph 回放。异步加速应与 Pinned+同步比较；Graph 则应与
+直接提交比较，避免把页锁内存收益、并发收益和提交开销混为一谈。
+
+在时间线中应当检查：不同 Stream 的 memcpy 与 Kernel 是否交错、是否有意外的 default-stream barrier、staging buffer 是否造成等待。只有看到时间线重叠，才能声称发生了异步并发；单凭 API 名称不能证明性能提升。
+
+## Stream-ordered 内存分配
+
+仓库还包含独立的 `allocation_bench`，用于比较传统 `cudaMalloc/cudaFree`
+与 `cudaMallocAsync/cudaFreeAsync`：
+
+```powershell
+& D:\DevTools\Builds\cuda-stream-pipeline-rtx4060\Release\allocation_bench.exe `
+  --mode all --bytes 4194304 --cycles 1000
+```
+
+`all` 模式报告三个对照：
+
+- `legacy`：每个 cycle 执行分配、marker kernel 和释放，传统释放路径形成 Host
+  等待点；
+- `async_sync_each`：使用默认 memory pool，但每个 cycle 都同步，用来隔离池化
+  分配本身的收益；
+- `async_batched`：同一 Stream 中按顺序提交分配、kernel 和释放，默认只在全部
+  cycle 之后同步一次。`--batch N` 可改为每 N 个 cycle 同步。
+
+每条路径先预热，计时后另做首尾 marker 校验。异步路径在测量期间提高默认池的
+release threshold，结束后恢复原值并执行 trim；输出中的 `pool_reserved_bytes` 是
+trim 前的当前保留量。这里测的是一个完整的 stream-ordered 使用周期，而不是脱离
+依赖关系的孤立 API 调用延迟。
+
+## 可扩展练习
+
+1. 改变 `chunks` 和 `streams`，记录小 chunk 的 launch/同步开销；
+2. 增加 CUDA Event 的 device-only 时间，同时保留 host wall-clock 的端到端延迟；
+3. 固定总数据量，对 `--compute-iters` 做 sweep，定位传输受限和计算受限的转折；
+4. 比较直接提交和 Graph 回放的 CUDA API 调用数及 Host 端提交时间；
+5. 在其他 GPU 环境中用对应异步拷贝和队列 API 重做时间线验证，不要假定不同平台的队列语义完全等价。
+
+`scripts/sanitize.sh` 会在真实 NVIDIA GPU 上依次运行 memcheck 和 racecheck；GitHub Actions 负责无 GPU 的 CUDA 编译检查。
+
+Windows 对应命令为：
+
+```powershell
+.\scripts\sanitize.ps1 -BuildDir D:\DevTools\Builds\cuda-stream-pipeline-rtx4060
+```
+
+RTX 4060 Laptop GPU 的 Stream sweep、负加速分析和 Nsight Systems 摘要见
+[`docs/results/rtx4060-laptop-2026-08-30.md`](docs/results/rtx4060-laptop-2026-08-30.md)；
+计算强度 sweep、CUDA Graph 对照和 API 调用计数见
+[`docs/results/rtx4060-compute-graph-2026-08-30.md`](docs/results/rtx4060-compute-graph-2026-08-30.md)；
+stream-ordered memory pool 的分配规模、同步频率 sweep 和 Nsight API 证据见
+[`docs/results/rtx4060-allocation-pool-2026-08-30.md`](docs/results/rtx4060-allocation-pool-2026-08-30.md)。
+
+## 许可证
+
+MIT

@@ -1,0 +1,76 @@
+# difix-turbo
+
+A from-scratch implementation of the **Difix3D+** idea ([Wu et al., CVPR 2025](https://research.nvidia.com/labs/toronto-ai/difix3d/)):
+a **single-step diffusion model** that removes artifacts from novel-view renders of a 3D reconstruction (NeRF,
+Gaussian or Beta splatting), guided by a real reference photo. The cleaned renders can then be distilled back
+into the 3D model as extra training views.
+
+Built on SD-Turbo, with the one-step image-to-image tricks of
+[img2img-turbo](https://github.com/GaParmar/img2img-turbo).
+
+![Training triplet: sparse-view render, real target, reference](docs/sample_pair.jpg)
+
+*A training triplet made by [`tools/make_pairs.py`](tools/make_pairs.py) from a phone capture: a render from a
+model trained on every 6th frame only, the real photo at that pose, and the nearest training frame as reference.*
+
+## Model ([`difix/model.py`](difix/model.py))
+
+```
+render ──VAE enc──► z_r ──noise to t=199──┐
+                                          ├──► UNet (1 step) ──► ẑ_r ──VAE dec (+ skip from render enc)──► refined
+ref    ──VAE enc──► z_ref (clean) ────────┘        ▲
+                                                   └ self-attention over render+ref tokens ("reference mixing")
+```
+
+- **Single step.** Only the render's latent is noised, to a small timestep (τ = 199). That's enough for the
+  model to repaint floaters and blur without losing the content. One UNet evaluation predicts the noise and
+  gives the clean latent in closed form, x₀ = (z_τ − √(1−ᾱ)·ε̂)/√ᾱ.
+- **Reference mixing.** A custom attention processor concatenates the tokens of the render and the reference in
+  every UNet self-attention layer ((B·V, N, C) → (B, V·N, C)), so the render can borrow texture and detail from
+  the real photo. Cross-attention to the fixed prompt ("remove degradation") stays per view.
+- **VAE skip connections.** The decoder gets 1×1-conv skips from the render's own encoder features
+  (img2img-turbo), which keeps fine structure aligned with the input instead of hallucinated.
+- **What trains.** LoRA (rank 16) on all UNet attention projections, LoRA (rank 4) on the VAE decoder, and the
+  four skip convolutions, initialised near zero so training starts from "no skip". The SD-Turbo weights stay
+  frozen in fp16, and the text encoder is dropped after encoding the fixed prompt once.
+
+## Data ([`tools/make_pairs.py`](tools/make_pairs.py))
+
+Difix needs (artifact render, clean target, reference) triplets. They come from your own captures, using the
+paper's *sparse reconstruction* degradation:
+
+1. Train a Beta-splatting model on every *k*-th frame of a posed capture (default k = 6).
+2. Render it at the frames it never saw. Those renders carry real novel-view artifacts.
+3. Pair each render with the real photo at that pose (target) and the nearest training frame (reference).
+
+On three 1-minute phone captures, k = 6 gives 150 triplets per capture, with renders at 25–27 dB PSNR against
+the real photos.
+
+## Training and evaluation
+
+```bash
+python tools/make_pairs.py --dataset runs/car/dataset --out data/car      # per capture
+python train.py --train data/car1 data/car2 --val data/car3 --out ckpt/run1 --steps 3000
+python evaluate.py --ckpt ckpt/run1/difix_lora.pt --data data/car3 --out results/car3   # PSNR / SSIM / LPIPS
+python refine.py --ckpt ckpt/run1/difix_lora.pt --renders renders/ --refs refs/ --out refined/
+```
+
+The loss is MSE + LPIPS (VGG) on random 256 px crops. Validation uses a capture that's held out entirely and
+reports metrics for the render before and after refining.
+
+**Hardware.** The model is set up to be memory-lean: frozen fp16 weights, decoder-only VAE LoRA, gradient
+checkpointing in the UNet and VAE decoder, and batch 1 with accumulation. Training still needs a GPU with
+more than 6 GB. I haven't trained it on my 6 GB laptop GPU, so **this repository has no trained weights or
+results yet**.
+
+## Differences from my earlier version
+
+At Spyne I implemented Difix inside img2img-turbo with a UNet inflated to 3D (Tune-A-Video-style temporal
+attention across views) and CLIP image embeddings of five reference views as conditioning. This rewrite keeps
+the multi-view idea but implements it as an attention processor on the standard 2D UNet, which is lighter and
+closer to the paper. It contains no Spyne code, data or weights.
+
+## License
+
+MIT (see [LICENSE](LICENSE)). The VAE skip-connection forward passes follow img2img-turbo (MIT). SD-Turbo
+weights are downloaded from Hugging Face under Stability AI's license and are not redistributed here.

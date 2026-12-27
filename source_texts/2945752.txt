@@ -1,0 +1,143 @@
+DESIGN.md carries DDP as a single line under Open questions — "DDP: shard chunks across ranks" — and nothing in src/ knows about rank or world_size. That one line is the easy half. Reading LanceDB's data-loading guide against our design ...
+
+Distributed data parallelism: rank-aware chunk assignment, a cache-safe shuffle rule, and per-rank budgets · Issue #44 · emfdavid/insitubatch · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Distributed data parallelism: rank-aware chunk assignment, a cache-safe shuffle rule, and per-rank budgets #44
+New issue
+Copy link
+New issue
+Copy link
+Open
+Open
+Distributed data parallelism: rank-aware chunk assignment, a cache-safe shuffle rule, and per-rank budgets#44
+Copy link
+Labels
+enhancementNew feature or requestperformanceThroughput, latency, or memory behaviour
+Description
+emfdavid
+opened on Sep 1, 2026
+Issue body actions
+DESIGN.md carries DDP as a single line under Open questions — "DDP: shard chunks
+across ranks" — and nothing in src/ knows about rank or world_size. That one line is
+the easy half. Reading LanceDB's
+data-loading guide against our design
+surfaced three consequences of sharding that we have not recorded, one of which is a
+design decision we would get wrong by default.
+Filing for discussion rather than as a work item: the shuffle contract and the residency
+budget are both load-bearing, and per CLAUDE.md that makes this an issue first.
+1. The assignment function has storage consequences
+The article's four strategies, with the storage behaviour we would inherit:
+strategy
+storage access
+stability under insert/delete
+distribution
+round-robin
+"about the worst possible choice" — disjoint; at low rank counts every rank effectively downloads the whole dataset
+none
+broad
+random
+same as round-robin
+none
+broad
+hash
+same scatter as random
+stable
+broad
+sequential
+one contiguous block per rank; best IO
+mostly stable
+narrow — only safe with no order-based pattern
+Round-robin is PyTorch's DistributedSampler default at shuffle=False, so it is what we
+get by not deciding.
+Our unit is already the chunk, which gives us most of the locality these strategies fight
+over — a rank reading scattered chunks still reads whole chunks. So the choice is narrower
+for us than for a row store, but it is not free: with persist=True it decides which rank's
+NVMe holds which chunk, and with windowed sampling it decides how many window reads straddle
+a rank boundary (the same spill that made one shared pool the right call for ds.train /
+ds.val, now across processes where no pool is shared).
+2. The cache-locality rule — the part we would get wrong
+"If we are using a cache then we should take care to only shuffle the rows, and not the
+split assignments. This way, our data does not migrate to a different server and disrupt
+our cache."
+Our per-epoch chunk permutation is keyed on (seed, epoch) and permutes which chunks are
+scheduled. Applied across ranks, that is exactly the forbidden operation: every epoch,
+every rank's working set moves to a different rank. With persist=True each rank's
+cache_dir then thrashes completely each epoch — the cross-run decode-once property inverts
+into a guaranteed miss.
+The rule to adopt: rank assignment is fixed for the run; the per-epoch permutation happens
+within a rank's chunk set. Cheap to implement, invisible until someone runs 8 ranks with
+a persistent cache, and expensive to retrofit once a seed→order contract is published.
+3. Concurrency and residency budgets are per-process and multiply
+max_inflight is per-process. The article's oversubscription case is 16 workers × 64
+requests = 1024 concurrent → throttling, cascading retries, "throughput will grind to a
+halt." An N-rank job silently issues N× our tuned value against one bucket. LanceDB
+absorbs this with an AIMD retry window ("similar to TCP throughput windows"); we have a
+fixed dial and no backoff. At minimum this needs documented per-rank sizing; whether we
+want adaptive concurrency is a separate question worth asking.
+block_chunks shrinks per rank. Each rank sees ~1/N of the chunks, and
+InSituDataset caps the auto-raised block_chunks at the array's chunk count. On a small
+or heavily sharded dataset that cap now binds per rank, shrinking the shuffle window —
+and a batch_size wider than a rank's chunk count re-enters the class of configuration
+that deadlocked before docs: name concurrent iterations as the cause when the residency budget starves #39. The starvation detector will catch it; the sizing rule should
+prevent it.
+Residency is per rank too, so the auto-sized budget documentation ("sized for one
+iteration") needs a second multiplier, or an explicit statement that it is per process.
+4. Elastic determinism — decide it before the assignment function
+The article's scheme: pick a highly composite number of splits larger than any GPU count
+(48 → runs identically on 1, 2, 3, 4, 6, 8, 12, 16, 24, 48 GPUs), so that global batch
+composition is invariant to world size. Per-GPU batches cannot be preserved and do not need
+to be — the ranks are in lock step, so only the global batch has to match. That is what lets
+a job resume 8 → 6 GPUs after a failure, or scale 8 → 16 when capacity frees up.
+We have never considered this. It matters now because it constrains the assignment
+function: chunks → a fixed set of virtual splits → ranks is elastic; chunks → ranks directly
+is not, and cannot be made so later without breaking the seed→order contract. Our
+block-local shuffle would additionally have to be defined per virtual split for
+global-batch identity to hold — worth confirming before committing.
+5. It pairs with resumption
+state_dict / load_state_dict (also in Open questions) is the other half of the same
+feature: elastic determinism is only useful if you can restart. Their state is small — seed,
+split count, epoch, samples consumed — and ours is nearly identical, since order is already
+a flat ledger and the permutation is keyed on (seed, epoch). Scope them together.
+Open questions
+Does insitubatch read torch.distributed itself, or take rank / world_size /
+num_virtual_splits as plain arguments and stay framework-neutral? (The second matches
+"Batch is numpy, frameworks are thin adapters".)
+How does rank sharding compose with the ds.train / ds.val / ds.test views — shard
+each split independently, or shard once and intersect?
+One cache_dir per rank, or a shared one? cache_dir: no cross-process arbitration, and cache identity is not per-variable #42 (no cross-process arbitration) is a
+prerequisite either way, and DDP is the configuration that makes it certain rather than
+hypothetical.
+Is a per-rank describe() (InSituDataset.describe(): effective config, geometry, memory estimate, and warnings for pathological layouts #43) the place to surface the derived per-rank budgets?
+Not in scope
+Model/tensor/pipeline parallelism. Those keep every rank on identical data and change
+nothing for the loader; only data parallelism touches this.
+Activity
+emfdavid
+added
+enhancementNew feature or request
+performanceThroughput, latency, or memory behaviour
+on Sep 1, 2026
+Sign up for free to join this conversation on GitHub. Already have an account? Sign in to comment
+Metadata
+Metadata
+Assignees
+No one assigned
+Labels
+enhancementNew feature or requestperformanceThroughput, latency, or memory behaviour
+Type
+No type
+Projects
+No projects
+Milestone
+No milestone
+Relationships
+None yet
+Development
+No branches or pull requests
+Issue actions
+Open in GitHub Copilot app
+You can’t perform that action at this time.

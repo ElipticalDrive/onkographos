@@ -1,0 +1,60 @@
+# Monte Carlo Sampling and Estimation
+## Overview
+This family covers Monte Carlo methods for estimating light transport in participating media [G]. It solves the problem of computing radiance contributions from absorption, emission, and scattering by stochastically integrating the radiative transfer equation [G]. It differs from deterministic ray marching by sampling continuous path space to avoid discretization bias, and includes density-estimation methods like photon mapping that decouple transport from image formation [G].
+## Shared principles
+
+## Subtopics
+
+### [Volumetric Radiance Estimators](818-volumetric-radiance-estimators.md)
+Volumetric Radiance Estimators are a family of nine distinct methods introduced by Jarosz et al. [2011a] that estimate equilibrium radiance in participating media by reconstructing continuous fields from discrete samples (photons or beams) using spatial blurring kernels. They differ from unbiased path integral estimators by not being formulated as general path sampling techniques, and they differ from sibling methods like [Homogeneous Medium Sampling](980-homogeneous-medium-sampling.md) by relying on pre-computed photon data structures rather than on-the-fly ray marching.
+
+### [Path Integral Framework](873-path-integral-framework.md)
+The Path Integral Framework expresses light transport in participating media as a non-recursive integral over the space of all possible light paths, converting the recursive rendering equation into a form suitable for Monte Carlo integration. It solves the problem of computing pixel intensity by summing the contributions of every path connecting a light source to the camera, explicitly handling multiple scattering events in volumes. It sets itself apart from recursive methods by treating the entire light transport history as a single high-dimensional integral, allowing for the unification of surface and volume interactions under a single measure.
+
+### [Homogeneous Medium Sampling](980-homogeneous-medium-sampling.md)
+Homogeneous Medium Sampling determines the distance to the next interaction (scattering or absorption) for a ray traversing a participating medium with constant optical properties. It solves the problem of simulating light transport in uniform volumes by sampling the free-path length from the exponential distribution derived from Beer's law, allowing rays to bounce within the volume or exit to surface geometry. It differs from [Heterogeneous Medium Sampling](6654-heterogeneous-medium-sampling.md) by assuming spatially constant extinction coefficients, and from [Constant Distance Sampling](12250-constant-distance-sampling.md) by sampling interaction distances from the exact transmittance distribution rather than fixed intervals.
+
+### [Delta tracking](985-delta-tracking.md)
+Delta tracking is a Monte Carlo method for sampling the distance to the next interaction (scattering or absorption) in a heterogeneous participating medium. It solves the problem of unbiased free-path sampling in media where the extinction coefficient $\sigma_t(\mathbf{x})$ varies spatially, avoiding the numerical integration errors and bias inherent in deterministic ray marching. Unlike ray marching, which discretizes the volume into fixed steps, delta tracking samples the continuous distribution exactly without grid constraints, treating the medium as if it were filled with fictitious "null" particles to homogenize the density to a constant upper bound (majorant). This allows the use of closed-form exponential sampling for step sizes, with the actual interaction type determined probabilistically at each tentative collision.
+
+### [Multiple Importance Sampling for Volumetric Path Tracing](1167-multiple-importance-sampling-for-volumetric-path-tracing.md)
+Multiple Importance Sampling (MIS) for volumetric path tracing reduces variance in spectral rendering by combining contributions from unidirectional path sampling (phase function sampling) and light sampling (Next Event Estimation, NEE). It solves the problem of high variance when a path vertex is near a light source but was reached via scattering, or when the light source is small and hard to hit via scattering. Unlike standard path tracing which uses only one strategy, MIS balances these strategies using the power heuristic, requiring careful caching of PDFs across index-matching surfaces.
+
+### [Biased Sampling for Path Depth](1338-biased-sampling-for-path-depth.md)
+Biased Sampling for Path Depth is a variance reduction technique for volumetric path tracing in dense, highly anisotropic participating media (such as clouds) that exponentially decays the medium's extinction coefficient and anisotropy parameter as the ray depth increases. By reducing the frequency of scattering events and the directionality of scattering at deeper bounces, the method significantly shortens path lengths and accelerates convergence, trading a slight, visually negligible bias for massive performance gains.
+
+### [Unified Points, Beams, and Paths (UPBP)](1402-unified-points-beams-and-paths-upbp.md)
+Unified Points, Beams, and Paths (UPBP) is a combined rendering algorithm that fuses volumetric density estimation estimators (Point-Point, Point-Beam, Beam-Beam) with unbiased bidirectional path tracing (BPT) using Multiple Importance Sampling (MIS). It solves the problem of efficiently simulating light transport in diverse participating media by automatically selecting the most suitable representation—points for high-order scattering, beams for low-order scattering, and paths for volume effects with specular surfaces—thereby mitigating the weaknesses of individual estimators. Unlike its siblings, UPBP subsumes the methods of Georgiev et al. [2012] and Hachisuka et al. [2012] by treating them as special cases within a unified MIS framework.
+
+### [Joint Path Vertex Sampling](2136-joint-path-vertex-sampling.md)
+Joint Path Vertex Sampling is a method for constructing a full light transport path by connecting a light subpath endpoint $\mathbf{a}$ and an eye subpath endpoint $\mathbf{d}$ via a connection subpath containing two new vertices $\mathbf{b}$ and $\mathbf{c}$. It solves the high variance associated with standard vertex-vertex connections in participating media by using three random decisions (two distances and one direction) to sample the connection subpath from a joint probability density function (PDF) proportional to the geometry and scattering terms. Unlike sibling methods such as [Equiangular Sampling](link), [Virtual Ray Lights](6665-virtual-ray-lights-vrls.md), and [Bridge Sampling](3881-bridge-sampling.md) which use 0, 1, or 2 random decisions, this method explicitly samples the intermediate direction $\boldsymbol{\omega}_{cb}$ to cancel out singularities in the path contribution function, thereby reducing variance.
+
+### [Optimized Monte Carlo Integrator](9013-optimized-monte-carlo-integrator.md)
+The Optimized Monte Carlo Integrator computes radiance scattered inside a homogeneous, box-shaped participating medium from a collimated light source towards the camera. It solves the problem of redundant geometric traversal in single-scattering estimation by caching segment properties and using importance sampling proportional to the geometry-dependent transmittance. It sets itself apart from standard ray marching by pre-computing a cumulative distribution histogram of trapezoidal segments to select interaction points directly, and from Delta Tracking by exploiting the specific convex geometry of a box to allow analytic integration of unoccluded paths.
+
+### [Photon Mapping](14521-photon-mapping.md)
+Photon mapping is a stochastic method that samples interaction points from a function of the extinction coefficient $\kappa_t$. It solves the problem of noisy indirect lighting and caustics by decoupling light transport from image formation, storing photon data in a spatial structure for density estimation. It is distinguished from its siblings, such as [Path Integral Framework](873-path-integral-framework.md) and [Volumetric Radiance Estimators](818-volumetric-radiance-estimators.md), by decoupling light transport from image formation, storing photons for later density estimation, which introduces bias through density estimation parameters.
+
+### [Monte-Carlo Light Transport Solver](23278-monte-carlo-light-transport-solver.md)
+The Monte-Carlo Light Transport Solver estimates full global illumination (direct and indirect) in scenes represented by Gaussian surfels by performing Monte-Carlo estimation of a double integral over interaction points. It importance samples positions $x$ and $x'$ using the underlying Gaussian distributions. It is distinguished from its sibling Hybrid Light Transport Solver by stochastically estimating the entire light transport, whereas the hybrid solver factors out direct illumination to reduce variance. Compared to the [Center-to-Center Approximation](23291-center-to-center-approximation.md), it provides an unbiased estimate of the propagated incoming radiance integral but incurs higher variance and computational expense.
+
+### [Noise-to-Noise Training for Volume Rendering](23329-noise-to-noise-training-for-volume-rendering.md)
+This method trains a neural network to approximate the average voxel throughput function $\phi_{\mathcal{V}}(\omega_o, \omega_i)$ using noise-to-noise training. It replaces expensive offline integration with a learned estimator that generalizes across incident and exitant directions. It differs from [Volumetric Radiance Estimators](818-volumetric-radiance-estimators.md) by focusing on the throughput function between specific boundary points rather than full radiance, and from [Delta tracking](985-delta-tracking.md) by using neural networks to approximate the integral rather than sampling the medium directly.
+
+### [Direct Lighting for Volumes (Single Scattering)](23704-direct-lighting-for-volumes-single-scattering.md)
+This method calculates the contribution to ray radiance from direct illumination (single scattering) by importance sampling light sources, solving the failure of brute-force scattering sampling for small light sources. It replaces the low-probability event of a scattering event coincidentally directing light toward a source with a direct query to the light geometry, resembling a Kajiya-style path tracer for participating media.
+
+### [Radiance Caching for Participating Media](23738-radiance-caching-for-participating-media.md)
+Radiance caching for participating media is a view-driven Monte Carlo technique that efficiently computes lighting in participating media by sparsely sampling inscattered radiance and caching it for extrapolation, thereby eliminating repeated eye integration for neighboring pixels. It distinguishes itself from sibling methods like [Photon Mapping](14521-photon-mapping.md) by concentrating samples where illumination is most important to the eye rather than scattering throughout the entire medium, and it improves upon [Volumetric Radiance Estimators](818-volumetric-radiance-estimators.md) by using exponential extrapolation and gradient-based error metrics to handle the exponential attenuation inherent in light transport.
+
+#### Importance Sampling of Multiple Scattering Directions
+- [S1, unofficial] A technique used to address the computational challenge of rendering fire smoke, specifically handling multiple scattering directions.
+
+#### Metropolis-Hastings Sampling for Multiple Scattering
+- [S1, unofficial] A multiple scattering scheme based on Metropolis-Hasting sampling, analyzed in the thesis.
+
+## Background
+The application of Monte Carlo methods to volumetric rendering was analyzed in a thesis focusing on fire and smoke data [S1, unofficial]. The work examined techniques such as importance sampling of multiple scattering directions and Metropolis-Hastings sampling for multiple scattering [S1, unofficial].
+
+## Sources
+[S1] Visualization of Smoke and Fire Data Based on the Fire Dynamics Simulation Model, https://doi.org/10.13016/m2bm1b, fetched 2026-10-26 (unofficial)

@@ -1,0 +1,1627 @@
+# WebGL 3D Gaussian Splatting Renderer
+
+Javascript and WebGL2 implementation of a 3D gaussian rasterizer based on the paper [3D Gaussian Splatting
+for Real-Time Radiance Field Rendering](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/).
+
+I tried to match as closely as possible the original C++/CUDA implementation (which is split into multiple repositories) so that the question "where are these calculations coming from?" can easily be answered when looking through the code.
+
+## Live Demo
+
+[https://webgl-gaussian-splatting.vercel.app/](https://webgl-gaussian-splatting.vercel.app/).
+
+## Background
+
+I wanted to get a better understanding on how 3D gaussians splats are used in rasterization pipelines to achieve real time results, so I tried to reimplement the rendering algorithm in a framework I'm familiar with (WebGL).
+The next step if I find the time will be to make a WebGPU version too in order to compare the performances.
+
+## NeRFs and Gaussian Splatting
+
+(WIP)
+
+## Implementation Details
+
+In this implementation, each gaussian is processed by a vertex shader to create a screen-space bounding rectangle made of 4 vertices, which is then colorized using a fragment shader.
+
+#### Scale, Rotation, 3D covariance
+
+In the original implementation, the scale and rotation attributes for each gaussian are sent to the GPU in order to calculate its 3D covariance matrix, which is ultimately used to compute its screen-space bouding rectangle. This allow to dynamically resize the splats for visualization purposes.
+
+In this implementation, the 3D covariance is pre-computed as a one-time operation to avoid recomputing it at each frame, and also avoid sending the scale and rotation attributes to the GPU.
+The splat size parameter is used differently to still allow to dynamically resize the splats 
+
+#### Harmonics
+
+The gaussians don't have a "color" attribute, instead their color is encoded using 16 spherical harmonics (that are vectors of 3 components). This allow for a more realistic view-dependant lighting, however it needs 48 floats per gaussian which is huge for scenes that typically have millions of gaussians.
+Fortunately, not all of the harmonics coefficients are necessary to compute the final color, using more will only increase the accuracy. Here are the different degrees we can use:
+
+- Degree 3: 16 harmonics (48 floats) per gaussian
+- Degree 2: 9 harmonics (27 floats) per gaussian
+- Degree 1: 4 harmonics (12 floats) per gaussian
+- Degree 0: 1 harmonic (3 floats) per gaussian [no view-dependant lighting]
+
+All degrees above 0 are view-dependant and the color for each gaussian needs to be recomputed each time the view matrix is updated.
+Using degree 0 for this implementation is clearly the best in term of performances as it avoid sending any spherical harmonic to the GPU, and allow to pre-compute the gaussian color as a one-time operation before rendering.
+The visual impact is clearly negligible compared to the performance gain.
+
+#### Sorting
+
+(WIP)
+
+## Code Structure
+
+src/
+- **main.js**: Setup and render
+- **loader.js**: Load and pre-process a .ply file containing gaussian data
+- **worker-sort.js**: Web Worker that sorts gaussian splats by depth
+- **camera.js**: Camera manager
+
+- **utils.js**: WebGL & utilities
+
+shaders/
+- **splat_vertex.glsl**: vertex shader that processes 4 vertices per gaussian to compute its 2d bounding quad
+
+- **splat_fragment.glsl**: fragment shader that processes and colorize all pixels for each gaussian
+
+## Reference
+
+- [Original paper](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/) (3D Gaussian Splatting
+for Real-Time Radiance Field Rendering)
+
+- [Webgl Splat Renderer by antimatter15](https://github.com/antimatter15/splat): clean and concise implementation with no external library from which are coming many optimizations related to sorting (web-worker, view matrix difference treshold, count sort)
+
+### shaders/gizmo_fragment.glsl
+```
+#version 300 es
+precision mediump float;
+
+in vec2 coord;
+in float isPlane;
+
+out vec4 fragColor;
+
+void main() {
+    // Draw dots
+    if (isPlane < 0.5) {
+        float R = smoothstep(.2, .05, length(coord));
+        fragColor = vec4(R, 0, 0, R);
+    }
+    // Draw plane
+    else {
+        const float thickness = .03;
+        float d =  smoothstep(0., thickness, abs(fract(coord.x * 60.) - .5));
+        d = min(d, smoothstep(0., thickness, abs(fract(coord.y * 60.) - .5)));
+        fragColor = vec4(1, 0, 0, 1. - d);
+    }
+}
+```
+
+### shaders/gizmo_vertex.glsl
+```
+#version 300 es
+precision mediump float;
+
+in vec3 a_pos;
+
+out vec2 coord;
+out float isPlane;
+
+uniform mat4 projmatrix;
+uniform float draw_plane;
+uniform float aspect;
+
+void main() {
+    vec4 pos = projmatrix * vec4(a_pos, 1.0);
+    vec2 corner = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2) - 1.;
+    corner *= .2;
+
+    isPlane = draw_plane;
+    coord = corner;
+    corner *= 1. - draw_plane;
+
+    gl_Position = pos + vec4(corner * vec2(1, aspect), 0.0, 0.0);
+}
+```
+
+### shaders/splat_fragment.glsl
+```
+#version 300 es
+precision mediump float;
+
+uniform bool show_depth_map;
+
+in vec3 col;
+in float scale_modif;
+in float depth;
+in vec4 con_o;
+in vec2 xy;
+in vec2 pixf;
+
+out vec4 fragColor;
+
+vec3 depth_palette(float x) { 
+    x = min(1., x);
+    return vec3( sin(x*6.28/4.), x*x, mix(sin(x*6.28),x,.6) );
+}
+
+// Original CUDA implementation: https://github.com/graphdeco-inria/diff-gaussian-rasterization/blob/main/cuda_rasterizer/forward.cu#L263
+void main() {
+
+    // Resample using conic matrix (cf. "Surface 
+    // Splatting" by Zwicker et al., 2001)
+    vec2 d = xy - pixf;
+    float power = -0.5 * (con_o.x * d.x * d.x + con_o.z * d.y * d.y) - con_o.y * d.x * d.y;
+
+    if (power > 0.) {
+        discard;
+    }
+
+    // (Custom) As the covariance matrix is calculated in a one-time operation on CPU in this implementation,
+    // we need to apply the scale modifier differently to still allow for real-time scaling of the splats.
+    power *= scale_modif;
+
+    // Eq. (2) from 3D Gaussian splatting paper.
+    float alpha = min(.99f, con_o.w * exp(power));
+    
+    // (Custom) Colorize with depth value instead of color (z-buffer visualization)
+    vec3 color = col;
+    if (show_depth_map) {
+        color = depth_palette(depth * .08);
+    }
+
+    if (alpha < 1./255.) {
+        discard;
+    }
+
+    // Eq. (3) from 3D Gaussian splatting paper.
+    fragColor = vec4(color * alpha, alpha);
+}
+```
+
+### shaders/splat_vertex.glsl
+```
+#version 300 es
+in vec3 a_center;
+in vec3 a_col;
+in float a_opacity;
+in vec3 a_covA;
+in vec3 a_covB;
+
+uniform float W;
+uniform float H;
+uniform float focal_x;
+uniform float focal_y;
+uniform float tan_fovx;
+uniform float tan_fovy;
+uniform float scale_modifier;
+uniform mat4 projmatrix;
+uniform mat4 viewmatrix;
+uniform vec3 boxmin;
+uniform vec3 boxmax;
+
+out vec3 col;
+out float depth;
+out float scale_modif;
+out vec4 con_o;
+out vec2 xy;
+out vec2 pixf;
+
+vec3 computeCov2D(vec3 mean, float focal_x, float focal_y, float tan_fovx, float tan_fovy, float[6] cov3D, mat4 viewmatrix) {
+    vec4 t = viewmatrix * vec4(mean, 1.0);
+
+    float limx = 1.3 * tan_fovx;
+    float limy = 1.3 * tan_fovy;
+    float txtz = t.x / t.z;
+    float tytz = t.y / t.z;
+    t.x = min(limx, max(-limx, txtz)) * t.z;
+    t.y = min(limy, max(-limy, tytz)) * t.z;
+
+    mat3 J = mat3(
+        focal_x / t.z, 0, -(focal_x * t.x) / (t.z * t.z),
+        0, focal_y / t.z, -(focal_y * t.y) / (t.z * t.z),
+        0, 0, 0
+    );
+
+    mat3 W =  mat3(
+        viewmatrix[0][0], viewmatrix[1][0], viewmatrix[2][0],
+        viewmatrix[0][1], viewmatrix[1][1], viewmatrix[2][1],
+        viewmatrix[0][2], viewmatrix[1][2], viewmatrix[2][2]
+    );
+
+    mat3 T = W * J;
+
+    mat3 Vrk = mat3(
+        cov3D[0], cov3D[1], cov3D[2],
+        cov3D[1], cov3D[3], cov3D[4],
+        cov3D[2], cov3D[4], cov3D[5]
+    );
+
+    mat3 cov = transpose(T) * transpose(Vrk) * T;
+
+    cov[0][0] += .3;
+    cov[1][1] += .3;
+    return vec3(cov[0][0], cov[0][1], cov[1][1]);
+}
+
+float ndc2Pix(float v, float S) {
+    return ((v + 1.) * S - 1.) * .5;
+}
+
+#define hash33(p) fract(sin( (p) * mat3( 127.1,311.7,74.7 , 269.5,183.3,246.1 , 113.5,271.9,124.6) ) *43758.5453123)
+
+// Original CUDA implementation: https://github.com/graphdeco-inria/diff-gaussian-rasterization/blob/main/cuda_rasterizer/forward.cu#L156
+void main() {
+    vec3 p_orig = a_center;
+
+    // Discard splats outside of the scene bounding box (should not happen)
+    // if (p_orig.x < boxmin.x || p_orig.y < boxmin.y || p_orig.z < boxmin.z ||
+    //     p_orig.x > boxmax.x || p_orig.y > boxmax.y || p_orig.z > boxmax.z) {
+    //         gl_Position = vec4(0, 0, 0, 1);
+    //         return;
+    //     }
+
+    // Transform point by projecting
+    vec4 p_hom = projmatrix * vec4(p_orig, 1);
+    float p_w = 1. / (p_hom.w + 1e-7);
+    vec3 p_proj = p_hom.xyz * p_w;
+
+    // Perform near culling, quit if outside.
+    vec4 p_view = viewmatrix * vec4(p_orig, 1);
+    if (p_view.z <= .4) {
+        gl_Position = vec4(0, 0, 0, 1);
+        return;
+    }
+
+    // (Webgl-specific) The covariance matrix is pre-computed on the CPU for faster performance
+    float cov3D[6] = float[6](a_covA.x, a_covA.y, a_covA.z, a_covB.x, a_covB.y, a_covB.z);
+    // computeCov3D(a_scale, scale_modifier, a_rot, cov3D);
+
+    // Compute 2D screen-space covariance matrix
+    vec3 cov = computeCov2D(p_orig, focal_x, focal_y, tan_fovx, tan_fovy, cov3D, viewmatrix);
+
+    // Invert covariance (EWA algorithm)
+    float det = (cov.x * cov.z - cov.y * cov.y);
+    if (det == 0.) {
+        gl_Position = vec4(0, 0, 0, 1);
+        return;
+    }
+    float det_inv = 1. / det;
+    vec3 conic = vec3(cov.z, -cov.y, cov.x) * det_inv;
+
+    // Compute extent in screen space (by finding eigenvalues of
+    // 2D covariance matrix). Use extent to compute the bounding
+    // rectangle of the splat in screen space.
+
+    float mid = 0.5 * (cov.x + cov.z);
+    float lambda1 = mid + sqrt(max(0.1, mid * mid - det));
+    float lambda2 = mid - sqrt(max(0.1, mid * mid - det));
+    float my_radius = ceil(3. * sqrt(max(lambda1, lambda2)));
+    vec2 point_image = vec2(ndc2Pix(p_proj.x, W), ndc2Pix(p_proj.y, H));
+
+    // (Webgl-specific) As the covariance matrix is calculated as a one-time operation on CPU in this implementation,
+    // we need to apply the scale modifier differently to still allow for real-time scaling of the splats.
+    my_radius *= .15 + scale_modifier * .85;
+    scale_modif = 1. / scale_modifier;
+
+    // (Webgl-specific) Convert gl_VertexID from [0,1,2,3] to [-1,-1],[1,-1],[-1,1],[1,1]
+    vec2 corner = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2) - 1.;
+    // Vertex position in screen space
+    vec2 screen_pos = point_image + my_radius * corner;
+
+    // Store some useful helper data for the fragment stage
+    col = a_col;
+    con_o = vec4(conic, a_opacity);
+    xy = point_image;
+    pixf = screen_pos;
+    depth = p_view.z;
+
+    // (Webgl-specific) Convert from screen-space to clip-space
+    vec2 clip_pos = screen_pos / vec2(W, H) * 2. - 1.;
+
+    gl_Position = vec4(clip_pos, 0, 1);
+}
+```
+
+### src/camera.js
+```
+const { mat4, vec3, vec4 } = glMatrix
+
+class Camera {
+    constructor({target = [0, 0, 0], up = [0, 1, 0], camera = [], defaultCameraMode} = {}) {
+        this.target = [...target] // Position of look-at target
+        this.up = [...up]         // Up vector
+
+        // Camera spherical coordinates (around the target)
+        this.theta  = camera[0] ?? -Math.PI/2
+        this.phi    = camera[1] ?? Math.PI/2
+        this.radius = camera[2] ?? 3
+
+        // Y Field of view
+        this.fov_y = 0.820176
+
+        // False: orbit around object (mouse + wheel)
+        // True: free-fly (mouse + AWSD)
+        this.freeFly = settings.freeFly = defaultCameraMode !== 'orbit'
+
+        // Indicate that the camera moved and the splats need to be sorted
+        this.needsWorkerUpdate = true
+
+        // Is the user dragging the mouse?
+        this.isDragging = false
+
+        // Disable user input
+        this.disableMovement = false
+
+        // Enable ray cast for camera calibration
+        this.isCalibrating = false
+        this.calibrationPoints = []
+
+        // Keyboard state
+        this.keyStates = {
+            KeyW: false,
+            KeyS: false,
+            KeyA: false,
+            KeyD: false,
+            ShiftLeft: false,
+            Space: false
+        }
+
+        // Helper vectors
+        this.pos = vec3.create()
+        this.front = vec3.create()
+        this.right = vec3.create()        
+
+        // Helper matrices
+        this.viewMatrix = mat4.create()
+        this.projMatrix = mat4.create()
+        this.viewProjMatrix = mat4.create()
+        this.lastViewProjMatrix = mat4.create()
+        this.sceneRotationMatrix = rotateAlign(this.up, [0, 1, 0])
+
+        // Matrices sent to the GPU
+        this.vm = mat4.create()
+        this.vpm = mat4.create()
+
+        // Rotate camera around target (mouse)
+        gl.canvas.addEventListener('mousemove', e => {
+            if (!e.buttons || this.disableMovement) return
+
+            this.theta -= e.movementX * 0.01 * .5
+            this.phi = Math.max(1e-6, Math.min(Math.PI - 1e-6, this.phi + e.movementY * 0.01 * .5))
+            this.isDragging = true
+
+            requestRender()
+        })
+
+        // Rotate camera around target (touch)
+        const lastTouch = {}
+        gl.canvas.addEventListener('touchstart', e => {
+            e.preventDefault()
+            if (e.touches.length == 0 || this.disableMovement) return
+
+            lastTouch.clientX = e.touches[0].clientX
+            lastTouch.clientY = e.touches[0].clientY
+        })
+        gl.canvas.addEventListener('touchmove', e => {
+            e.preventDefault()
+            if (e.touches.length == 0 || this.disableMovement) return
+
+            const touch = e.touches[0]
+            const movementX = touch.clientX - lastTouch.clientX
+            const movementY = touch.clientY - lastTouch.clientY
+            lastTouch.clientX = touch.clientX
+            lastTouch.clientY = touch.clientY
+
+            this.theta -= movementX * 0.01 * .5 * .3
+            this.phi = Math.max(1e-6, Math.min(Math.PI - 1e-6, this.phi + movementY * 0.01 * .5))
+
+            requestRender()
+        })
+
+        // Zoom in and out
+        gl.canvas.addEventListener('wheel', e => {
+            if (this.freeFly || this.disableMovement) return
+
+            this.radius = Math.max(1, this.radius + e.deltaY * 0.01)
+
+            requestRender()
+        })
+
+        // Free-fly movement
+        document.addEventListener('keydown', e => {
+            if (!this.freeFly || this.disableMovement || this.keyStates[e.code] == null) 
+                return
+            this.keyStates[e.code] = true
+        })
+
+        document.addEventListener('keyup', e => {
+            if (!this.freeFly || this.disableMovement || this.keyStates[e.code] == null) 
+                return
+            this.keyStates[e.code] = false
+        })
+
+        // Gizmo event
+        gl.canvas.addEventListener('mouseup', e => {
+            if (this.isDragging) {
+                this.isDragging = false
+                return
+            }
+            if (this.disableMovement || !this.isCalibrating) return
+
+            this.raycast(e.clientX, e.clientY)
+        })
+
+        // Update camera from mouse and keyboard inputs
+        setInterval(this.updateKeys.bind(this), 1000/60)
+    }
+
+    // Reset parameters on new scene load
+    setParameters({target = [0, 0, 0], up = [0, 1, 0], camera = [], defaultCameraMode} = {}) {
+        this.target = [...target]
+        this.up = [...up]
+        this.theta  = camera[0] ?? -Math.PI/2
+        this.phi    = camera[1] ?? Math.PI/2
+        this.radius = camera[2] ?? 3
+        this.freeFly = settings.freeFly = defaultCameraMode !== 'orbit'
+        this.needsWorkerUpdate = true
+        this.sceneRotationMatrix = rotateAlign(this.up, [0, 1, 0])
+        camController.resetCalibration()
+    }
+
+    updateKeys() {
+        if (Object.values(this.keyStates).every(s => !s) || this.disableMovement) return
+
+        const front = this.getFront()
+        const right = vec3.cross(this.right, front, this.up)
+
+        if (this.keyStates.KeyW) vec3.add(this.target, this.target, vec3.scale(front, front, settings.speed))
+        if (this.keyStates.KeyS) vec3.subtract(this.target, this.target, vec3.scale(front, front, settings.speed))
+        if (this.keyStates.KeyA) vec3.add(this.target, this.target, vec3.scale(right, right, settings.speed))
+        if (this.keyStates.KeyD) vec3.subtract(this.target, this.target, vec3.scale(right, right, settings.speed))
+        if (this.keyStates.ShiftLeft) vec3.add(this.target, this.target, vec3.scale(vec3.create(), this.up, settings.speed))
+        if (this.keyStates.Space) vec3.subtract(this.target, this.target, vec3.scale(vec3.create(), this.up, settings.speed))
+
+        requestRender()
+    }
+
+    getPos(radius = this.radius) {
+        const pos = [
+            radius * Math.sin(this.phi) * Math.cos(this.theta),
+            radius * Math.cos(this.phi),
+            radius * Math.sin(this.phi) * Math.sin(this.theta)
+        ]
+
+        return vec3.transformMat3(pos, pos, this.sceneRotationMatrix)
+    }
+
+    getFront() {
+        const front = vec3.subtract(this.front, [0,0,0], this.getPos())
+        vec3.normalize(front, front)
+        return front
+    }
+
+    update() {
+        // Update current position
+        vec3.add(this.pos, this.target, this.getPos(this.freeFly ? 1 : this.radius))
+
+        // Create a lookAt view matrix
+        mat4.lookAt(this.viewMatrix, this.pos, this.target, this.up)
+
+        // Create a perspective projection matrix
+        const aspect = gl.canvas.width / gl.canvas.height
+        mat4.perspective(this.projMatrix, this.fov_y, aspect, 0.1, 100)
+
+		// Convert view and projection to target coordinate system
+        // Original C++ reference: https://gitlab.inria.fr/sibr/sibr_core/-/blob/gaussian_code_release_union/src/projects/gaussianviewer/renderer/GaussianView.cpp#L464
+        mat4.copy(this.vm, this.viewMatrix)
+        mat4.multiply(this.vpm, this.projMatrix, this.viewMatrix)
+
+        invertRow(this.vm, 1)
+        invertRow(this.vm, 2)
+        invertRow(this.vpm, 1)
+
+        // (Webgl-specific) Invert x-axis
+        invertRow(this.vm, 0)
+        invertRow(this.vpm, 0)
+
+        this.updateWorker()
+    }
+
+    updateWorker() {
+        // Calculate the dot product between last and current view-projection matrices
+        // If they differ too much, the splats need to be sorted
+        const dot = this.lastViewProjMatrix[2]  * this.vpm[2] 
+                  + this.lastViewProjMatrix[6]  * this.vpm[6]
+                  + this.lastViewProjMatrix[10] * this.vpm[10]
+        if (Math.abs(dot - 1) > 0.01) {
+            this.needsWorkerUpdate = true
+            mat4.copy(this.lastViewProjMatrix, this.vpm)
+        }
+
+        // Sort the splats as soon as the worker is available
+        if (this.needsWorkerUpdate && !isWorkerSorting) {
+            this.needsWorkerUpdate = false
+            isWorkerSorting = true
+            worker.postMessage({
+                viewMatrix:  this.vpm, 
+                maxGaussians: settings.maxGaussians,
+                sortingAlgorithm: settings.sortingAlgorithm
+            })
+        }
+    }
+
+    raycast(x, y) {
+        if (this.calibrationPoints.length >= 3) return
+        
+        // Calculate ray direction from mouse position
+        const Px = (x / window.innerWidth * 2 - 1)
+        const Py = -(y / window.innerHeight * 2 - 1)
+        const cameraToWorld = mat4.invert(mat4.create(), this.vpm)
+        const rayOriginWorld = vec3.transformMat4(vec3.create(), this.pos, cameraToWorld)
+        const rayPWorld = vec3.transformMat4(vec3.create(), [Px, Py, 1], cameraToWorld)
+        const rd = vec3.subtract(vec3.create(), rayPWorld, rayOriginWorld)
+        vec3.normalize(rd, rd)
+
+        // Raycast the gaussian splats
+        const hit = { id: -1, dist: 1e9 }
+        for (let i = 0; i < gaussianCount; i++) {
+            const pos = positionData.slice(i * 3, i * 3 + 3)
+            const alpha = opacityData[i]
+
+            if (alpha < 0.1) continue
+
+            const t = raySphereIntersection(this.pos, rd, pos, 0.1)
+
+            if (t > 0.4 && t < hit.dist) {
+                hit.id = i
+                hit.dist = t
+            }
+        }
+
+        if (hit.id == -1) return null
+
+        const hitPosition = vec3.add(vec3.create(), this.pos, vec3.scale(vec3.create(), rd, hit.dist))
+        this.calibrationPoints.push(hitPosition)
+
+        // Update gizmo renderer
+        gizmoRenderer.setPlaneVertices(...this.calibrationPoints)
+        requestRender()
+
+        return rd
+    }
+
+    resetCalibration() {
+        this.isCalibrating = false
+        this.calibrationPoints = []
+        gizmoRenderer.setPlaneVertices()
+    }
+
+    finishCalibration() {
+        this.isCalibrating = false
+        this.calibrationPoints = []
+        cam.up = gizmoRenderer.planeNormal
+        cam.sceneRotationMatrix = rotateAlign(gizmoRenderer.planeNormal, [0, 1, 0])
+        requestRender()
+    }
+}
+
+const invertRow = (mat, row) => {
+    mat[row + 0] = -mat[row + 0]
+    mat[row + 4] = -mat[row + 4]
+    mat[row + 8] = -mat[row + 8]
+    mat[row + 12] = -mat[row + 12]
+}
+
+// Calculate the rotation matrix that aligns v1 with v2
+// https://gist.github.com/kevinmoran/b45980723e53edeb8a5a43c49f134724
+function rotateAlign(v1, v2) {
+    const axis = [
+      v1[1] * v2[2] - v1[2] * v2[1],
+      v1[2] * v2[0] - v1[0] * v2[2],
+      v1[0] * v2[1] - v1[1] * v2[0]
+    ]
+
+    const cosA = v1[0] * v2[0] + v1[1] * v2[1] + v1[2] * v2[2]
+    const k = 1.0 / (1.0 + cosA)
+  
+    const result = [
+      (axis[0] * axis[0] * k) + cosA, (axis[1] * axis[0] * k) - axis[2], (axis[2] * axis[0] * k) + axis[1],
+      (axis[0] * axis[1] * k) + axis[2], (axis[1] * axis[1] * k) + cosA, (axis[2] * axis[1] * k) - axis[0],
+      (axis[0] * axis[2] * k) - axis[1], (axis[1] * axis[2] * k) + axis[0], (axis[2] * axis[2] * k) + cosA
+    ]
+  
+    return result
+}
+
+// Calculate the intersection distance between a ray and a sphere
+// Return -1 if no intersection
+const raySphereIntersection = (rayOrigin, rayDirection, sphereCenter, sphereRadius) => {
+    const oc = vec3.subtract(vec3.create(), rayOrigin, sphereCenter)
+    const a = vec3.dot(rayDirection, rayDirection)
+    const b = 2 * vec3.dot(oc, rayDirection)
+    const c = vec3.dot(oc, oc) - sphereRadius * sphereRadius
+    const discriminant = b * b - 4 * a * c
+    if (discriminant < 0) return -1
+    return (-b - Math.sqrt(discriminant)) / (2 * a)
+}
+```
+
+### src/gizmo.js
+```
+class GizmoRenderer {
+    async init() {
+        const vertexShaderSource = await fetchFile('shaders/gizmo_vertex.glsl')
+        const fragmentShaderSource = await fetchFile('shaders/gizmo_fragment.glsl')
+
+        this.program = createProgram(gl, vertexShaderSource, fragmentShaderSource)
+        this.buffer = gl.createBuffer()
+
+        this.planeVertices = []
+    }
+
+    // Construct a plane from 3 vertices
+    setPlaneVertices(v1 = [], v2 = [], v3 = []) {
+        // Return if there are not enough vertices
+        if (v1.length * v2.length * v3.length === 0) {
+            this.planeVertices = new Float32Array([...v1, ...v2, ...v3])
+            return
+        }
+
+        // Update GUI
+        if (camController.p.textContent !== camController.texts['calibrated']) {
+            camController.p.textContent = camController.texts['calibrated']
+            camController.finish.enable()
+        }
+        
+        // Calculate center of selection
+        const center = vec3.add(vec3.create(), v1, vec3.add(vec3.create(), v2, v3))
+        vec3.scale(center, center, 1 / 3)
+
+        // Calculate normal vector and 2 orthogonal vectors
+        const normal = vec3.normalize(vec3.create(), vec3.cross(vec3.create(), vec3.subtract(vec3.create(), v2, v1), vec3.subtract(vec3.create(), v3, v1)))
+        const u = vec3.normalize(vec3.create(), vec3.subtract(vec3.create(), v2, v1))
+        const v = vec3.normalize(vec3.create(), vec3.cross(vec3.create(), normal, u))
+        
+        // Rotate orthogonal vectors by 45 degree along the normal
+        const rotM = mat4.fromRotation(mat4.create(), Math.PI/4, normal)
+        vec3.transformMat4(u, u, rotM)
+        vec3.transformMat4(v, v, rotM)
+
+        // Calculate 4 vertices to form a square
+        const scale = 15
+        vec3.add(v1, center, vec3.scale(vec3.create(), u, -scale))
+        vec3.add(v2, center, vec3.scale(vec3.create(), v, scale))
+        vec3.add(v3, center, vec3.scale(vec3.create(), v, -scale))
+        const v4 = vec3.add(vec3.create(), center, vec3.scale(vec3.create(), u, scale))
+
+        this.planeVertices = new Float32Array([...v1, ...v2, ...v3, ...v4])
+        this.planeNormal = normal
+        if (this.planeNormal[2] < 0) vec3.scale(this.planeNormal, this.planeNormal, -1)        
+    }
+
+    render() {
+        if (!settings.showGizmo || this.planeVertices.length === 0) return
+
+        gl.useProgram(this.program)
+
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.buffer)
+        gl.bufferData(gl.ARRAY_BUFFER, this.planeVertices, gl.DYNAMIC_DRAW)
+        
+        const positionAttributeLocation = gl.getAttribLocation(this.program, "a_pos")
+        gl.vertexAttribPointer(positionAttributeLocation, 3, gl.FLOAT, false, 0, 0)
+
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA)
+        gl.uniformMatrix4fv(gl.getUniformLocation(this.program, 'projmatrix'), false, cam.vpm)
+
+        const cornerCount = this.planeVertices.length / 3
+        const drawCorners = cornerCount < 4
+        gl.uniform1f(gl.getUniformLocation(this.program, 'draw_plane'), drawCorners ? 0 : 1)
+        gl.uniform1f(gl.getUniformLocation(this.program, 'aspect'), gl.canvas.width / gl.canvas.height)
+
+        if (drawCorners) {
+            gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this.planeVertices.length / 3)
+        }
+        else {
+            gl.vertexAttribDivisor(positionAttributeLocation, 0)
+            gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+        }        
+        
+        // Undo WebGL state changes
+        gl.blendFunc(gl.ONE_MINUS_DST_ALPHA, gl.ONE)
+        gl.bindBuffer(gl.ARRAY_BUFFER, positionBuffer);
+        gl.bufferData(gl.ARRAY_BUFFER, positionData, gl.DYNAMIC_DRAW);
+        gl.vertexAttribPointer(positionAttributeLocation, 3, gl.FLOAT, false, 0, 0)
+        gl.vertexAttribDivisor(positionAttributeLocation, 1)
+    }
+}
+```
+
+### src/gui.js
+```
+const SORTING_ALGORITHMS = [
+    'count sort',
+    'quick sort',
+    'Array.sort'
+]
+
+let maxGaussianController = null
+let camController = {
+    texts: {
+        'default': 'When in calibration mode, you can click on 3 points in your scene to define the ground and orientate the camera accordingly.',
+        'calibrating': 'Click on 3 points in your scene to define a plane.',
+        'calibrated': 'Click on Apply to orientate the camera so that the defined plane is parallel to the ground.'
+    }
+}
+
+// Init settings GUI panel
+function initGUI() {
+    const gui = new lil.GUI({title: 'Settings'})
+
+    // Main settings
+    const sceneNames = Object.entries(defaultCameraParameters).map(([name, { size }]) => `${name} (${size})`)
+    settings.scene = sceneNames[0]
+    gui.add(settings, 'scene', sceneNames).name('Scene').listen()
+       .onChange((scene) => loadScene({ scene }))
+
+    gui.add(settings, 'renderResolution', 0.1, 1, 0.01).name('Preview Resolution')
+
+    maxGaussianController = gui.add(settings, 'maxGaussians', 1, settings.maxGaussians, 1).name('Max Gaussians')
+       .onChange(() => {
+            cam.needsWorkerUpdate = true
+            cam.updateWorker()
+        })
+
+    gui.add(settings, 'scalingModifier', 0.01, 1, 0.01).name('Scaling Modifier')
+        .onChange(() => requestRender())
+
+    // File upload handler
+    gui.add(settings, 'uploadFile').name('Upload .ply file')
+    document.querySelector('#input').addEventListener('change', async e => {
+        if (e.target.files.length === 0) return
+        try {
+            await loadScene({ file: e.target.files[0] })
+        } catch (error) {
+            document.querySelector('#loading-text').textContent = `An error occured when trying to read the file.`
+            throw error
+        }
+    })
+
+    // Other settings
+    const otherFolder = gui.addFolder('Other Settings').close()
+
+    otherFolder.add(settings, 'sortingAlgorithm', SORTING_ALGORITHMS).name('Sorting Algorithm')
+
+    otherFolder.add(settings, 'sortTime').name('Sort Time').disable().listen()
+
+    otherFolder.addColor(settings, 'bgColor').name('Background Color')
+       .onChange(value => {
+        document.body.style.backgroundColor = value
+        requestRender()
+    })
+
+    otherFolder.add(settings, 'speed', 0.01, 2, 0.01).name('Camera Speed')
+
+    otherFolder.add(settings, 'fov', 30, 110, 1).name('FOV')
+       .onChange(value => {
+        cam.fov_y = value * Math.PI / 180
+        requestRender()
+    })
+
+    otherFolder.add(settings, 'debugDepth').name('Show Depth Map')
+       .onChange(() => requestRender())
+
+    // Camera calibration folder
+    addCameraCalibrationFolder(gui)
+
+    // Camera controls folder
+    addControlsFolder(gui)
+    
+    // Github panel
+    addGithubLink(gui)
+}
+
+function addCameraCalibrationFolder(gui) {
+    const folder = gui.addFolder('Camera Calibration').close()
+    const p = document.createElement('p')
+    p.className = 'controller'
+    p.textContent = camController.texts['default']
+
+    camController.p = p
+
+    camController.resetCalibration = () => {
+        cam.resetCalibration()
+        camController.finish.disable()
+        camController.start.name('Start Calibration')
+        camController.start.updateDisplay()
+        p.textContent = camController.texts['default']
+    }
+
+    camController.start = folder.add(settings, 'calibrateCamera').name('Start Calibration')
+        .onChange(() => {
+            if (cam.isCalibrating) {
+                camController.resetCalibration()
+                requestRender()
+            }
+            else {
+                cam.isCalibrating = true
+                camController.start.name('Abort Calibration')
+                camController.start.updateDisplay()
+                p.textContent = camController.texts['calibrating']
+            }
+        })
+
+    camController.finish = folder.add(settings, 'finishCalibration').name('Apply changes').disable()
+        .onChange(() => {
+            cam.isCalibrating = false
+            cam.finishCalibration()
+
+            camController.finish.disable()
+            camController.start.name('Calibrate Camera')
+            camController.start.updateDisplay()
+            camController.showGizmo.show()
+            p.textContent = camController.texts['default']
+        })
+
+    camController.showGizmo = folder.add(settings, 'showGizmo').name('Show Plane').hide()
+        .onChange(() => requestRender())
+
+    // Camera calibration text info
+    folder.children[0].domElement.parentNode.insertBefore(p, folder.children[0].domElement)
+}
+
+function addControlsFolder(gui) {
+    const controlsFolder = gui.addFolder('Controls')
+    controlsFolder.add(settings, 'freeFly').name('Free Flying').listen()
+       .onChange(value => {
+            cam.freeFly = value
+            requestRender()
+        })
+
+    // Free-fly text info
+    const controlsHelp = document.createElement('div')
+    controlsHelp.style.padding = '4px'
+    controlsHelp.style.lineHeight = '1.2'
+    controlsHelp.innerHTML = `
+        <u>Freefly controls:</u><br>
+        <span class='ctrl-key'>WASD, ZQSD</span>: forward/left/backward/right <br>
+        <span class='ctrl-key'>Shift/Space</span>: move down/up <br>
+        <br>
+        <u>Orbit controls:</u><br>
+        <span class='ctrl-key'>Left click + drag</span>: rotate around target <br>
+        <span class='ctrl-key'>Mouse wheel</span>: zoom in/out
+    `
+    controlsFolder.domElement.lastChild.appendChild(controlsHelp)
+}
+
+function addGithubLink(gui) {
+    const githubLogo = `
+    <div style="margin-right: 4px">
+        <svg width="20" height="20" viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg">
+            <path d="M48.854 0C21.839 0 0 22 0 49.217c0 21.756 13.993 40.172 33.405 46.69 2.427.49 3.316-1.059 3.316-2.362 0-1.141-.08-5.052-.08-9.127-13.59 2.934-16.42-5.867-16.42-5.867-2.184-5.704-5.42-7.17-5.42-7.17-4.448-3.015.324-3.015.324-3.015 4.934.326 7.523 5.052 7.523 5.052 4.367 7.496 11.404 5.378 14.235 4.074.404-3.178 1.699-5.378 3.074-6.6-10.839-1.141-22.243-5.378-22.243-24.283 0-5.378 1.94-9.778 5.014-13.2-.485-1.222-2.184-6.275.486-13.038 0 0 4.125-1.304 13.426 5.052a46.97 46.97 0 0 1 12.214-1.63c4.125 0 8.33.571 12.213 1.63 9.302-6.356 13.427-5.052 13.427-5.052 2.67 6.763.97 11.816.485 13.038 3.155 3.422 5.015 7.822 5.015 13.2 0 18.905-11.404 23.06-22.324 24.283 1.78 1.548 3.316 4.481 3.316 9.126 0 6.6-.08 11.897-.08 13.526 0 1.304.89 2.853 3.316 2.364 19.412-6.52 33.405-24.935 33.405-46.691C97.707 22 75.788 0 48.854 0z" fill="#fff"/>
+        </svg>
+    </div>`
+
+    const githubElm = document.createElement('div')
+    githubElm.style.display = 'flex'
+    githubElm.style.justifyContent = 'center'
+    githubElm.style.alignItems = 'center'
+    githubElm.style.borderTop = '1px solid #424242'
+    githubElm.style.padding = '4px 0'
+    
+    const githubLink = document.createElement('a')
+    githubLink.style.color = 'white'
+    githubLink.href = 'https://github.com/kishimisu/Gaussian-Splatting-WebGL'
+    githubLink.textContent = 'github.com/Gaussian-Splatting-WebGL'
+    githubLink.target = '_blank'
+    githubLink.rel = 'noopener noreferrer'
+    githubElm.innerHTML = githubLogo
+    githubElm.appendChild(githubLink)
+
+    gui.domElement.appendChild(githubElm)
+}
+```
+
+### src/loader.js
+```
+// Load all gaussian data from a point-cloud file
+// Original C++ implementation: https://gitlab.inria.fr/sibr/sibr_core/-/blob/gaussian_code_release_union/src/projects/gaussianviewer/renderer/GaussianView.cpp#L70
+async function loadPly(content) {
+    // Read header
+    const start = performance.now()
+    const contentStart = new TextDecoder('utf-8').decode(content.slice(0, 2000))
+    const headerEnd = contentStart.indexOf('end_header') + 'end_header'.length + 1
+    const [ header ] = contentStart.split('end_header')
+
+    // Get number of gaussians
+    const regex = /element vertex (\d+)/
+    const match = header.match(regex)
+    gaussianCount = parseInt(match[1])
+
+    document.querySelector('#loading-text').textContent = `Success. Initializing ${gaussianCount} gaussians...`
+
+    // Create arrays for gaussian properties
+    const positions = []
+    const opacities = []
+    const rotations = []
+    const scales = []
+    const harmonics = []
+    const colors = []
+    const cov3Ds = []
+
+    // Scene bouding box
+    sceneMin = new Array(3).fill(Infinity)
+    sceneMax = new Array(3).fill(-Infinity)
+
+    // Helpers
+    const sigmoid = (m1) => 1 / (1 + Math.exp(-m1))
+    const NUM_PROPS = 62
+
+    // Create a dataview to access the buffer's content on a byte levele
+    const view = new DataView(content)
+
+    // Get a slice of the dataview relative to a splat index
+    const fromDataView = (splatID, start, end) => {
+        const startOffset = headerEnd + splatID * NUM_PROPS * 4 + start * 4
+
+        if (end == null) 
+            return view.getFloat32(startOffset, true)
+
+        return new Float32Array(end - start).map((_, i) => view.getFloat32(startOffset + i * 4, true))
+    }
+
+    // Extract all properties for a gaussian splat using the dataview
+    const extractSplatData = (splatID) => {
+        const position = fromDataView(splatID, 0, 3)
+        // const n = fromDataView(splatID, 3, 6) // Not used
+        const harmonic = fromDataView(splatID, 6, 9)
+        
+        const H_END = 6 + 48 // Offset of the last harmonic coefficient
+        const opacity = fromDataView(splatID, H_END)
+        const scale = fromDataView(splatID, H_END + 1, H_END + 4)
+        const rotation = fromDataView(splatID, H_END + 4, H_END + 8)
+    
+        return { position, harmonic, opacity, scale, rotation }
+    }
+
+    for (let i = 0; i < gaussianCount; i++) {
+        // Extract data for current gaussian
+        let { position, harmonic, opacity, scale, rotation } = extractSplatData(i)
+        
+        // Update scene bounding box
+        sceneMin = sceneMin.map((v, j) => Math.min(v, position[j]))
+        sceneMax = sceneMax.map((v, j) => Math.max(v, position[j]))
+
+        // Normalize quaternion
+        let length2 = 0
+
+        for (let j = 0; j < 4; j++)
+            length2 += rotation[j] * rotation[j]
+
+        const length = Math.sqrt(length2)
+
+        rotation = rotation.map(v => v / length)  
+
+        // Exponentiate scale
+        scale = scale.map(v => Math.exp(v))
+
+        // Activate alpha
+        opacity = sigmoid(opacity)
+        opacities.push(opacity)
+
+        // (Webgl-specific) Equivalent to computeColorFromSH() with degree 0:
+        // Use the first spherical harmonic to pre-compute the color.
+        // This allow to avoid sending harmonics to the web worker or GPU,
+        // but removes view-dependent lighting effects like reflections.
+        // If we were to use a degree > 0, we would need to recompute the color 
+        // each time the camera moves, and send many more harmonics to the worker:
+        // Degree 1: 4 harmonics needed (12 floats) per gaussian
+        // Degree 2: 9 harmonics needed (27 floats) per gaussian
+        // Degree 3: 16 harmonics needed (48 floats) per gaussian
+        const SH_C0 = 0.28209479177387814
+        const color = [
+            0.5 + SH_C0 * harmonic[0],
+            0.5 + SH_C0 * harmonic[1],
+            0.5 + SH_C0 * harmonic[2]
+        ]
+        colors.push(...color)
+        // harmonics.push(...harmonic)
+
+        // (Webgl-specific) Pre-compute the 3D covariance matrix from
+        // the rotation and scale in order to avoid recomputing it at each frame.
+        // This also allow to avoid sending rotations and scales to the web worker or GPU.
+        const cov3D = computeCov3D(scale, 1, rotation)
+        cov3Ds.push(...cov3D)
+        // rotations.push(...rotation)
+        // scales.push(...scale)
+
+        positions.push(...position)
+    }
+
+    console.log(`Loaded ${gaussianCount} gaussians in ${((performance.now() - start)/1000).toFixed(3)}s`)
+    
+    return { positions, opacities, colors, cov3Ds }
+}
+
+// Converts scale and rotation properties of each
+// Gaussian to a 3D covariance matrix in world space.
+// Original CUDA implementation: https://github.com/graphdeco-inria/diff-gaussian-rasterization/blob/main/cuda_rasterizer/forward.cu#L118
+const { mat3 } = glMatrix
+const tmp = mat3.create()
+const S = mat3.create()
+const R = mat3.create()
+const M = mat3.create()
+const Sigma = mat3.create()
+function computeCov3D(scale, mod, rot) {
+    // Create scaling matrix
+    mat3.set(S,
+        mod * scale[0], 0, 0,
+        0, mod * scale[1], 0,
+        0, 0, mod * scale[2]
+    )
+
+    const r = rot[0]
+    const x = rot[1]
+    const y = rot[2]
+    const z = rot[3]
+
+    // Compute rotation matrix from quaternion
+    mat3.set(R,
+        1. - 2. * (y * y + z * z), 2. * (x * y - r * z), 2. * (x * z + r * y),
+        2. * (x * y + r * z), 1. - 2. * (x * x + z * z), 2. * (y * z - r * x),
+        2. * (x * z - r * y), 2. * (y * z + r * x), 1. - 2. * (x * x + y * y)
+    )
+
+    mat3.multiply(M, S, R)  // M = S * R
+
+    // Compute 3D world covariance matrix Sigma
+    mat3.multiply(Sigma, mat3.transpose(tmp, M), M)  // Sigma = transpose(M) * M
+
+    // Covariance is symmetric, only store upper right
+    const cov3D = [
+        Sigma[0], Sigma[1], Sigma[2],
+        Sigma[4], Sigma[5], Sigma[8]
+    ]
+
+    return cov3D
+}
+
+// Download a .ply file from a ReadableStream chunk by chunk and monitor the progress
+async function downloadPly(reader, contentLength) {
+    return new Promise(async (resolve, reject) => {        
+        const buffer = new Uint8Array(contentLength)
+        let downloadedBytes = 0
+
+        const readNextChunk = async () => {
+            const { value, done } = await reader.read()
+
+            if (!done) {
+                downloadedBytes += value.byteLength
+                buffer.set(value, downloadedBytes - value.byteLength)
+
+                const progress = (downloadedBytes / contentLength) * 100
+                document.querySelector('#loading-bar').style.width = progress + '%'
+                document.querySelector('#loading-text').textContent = `Downloading 3D scene... ${progress.toFixed(2)}%`
+
+                readNextChunk()
+            }
+            else {
+                resolve(buffer)
+            }
+        }
+
+        readNextChunk()
+    })
+}
+```
+
+### src/main.js
+```
+let gl, program
+let cam = null
+let worker = null
+let isWorkerSorting = false
+let canvasSize = [0, 0]
+
+let renderFrameRequest = null
+let renderTimeout = null
+
+let gaussianCount
+let sceneMin, sceneMax
+
+let gizmoRenderer = new GizmoRenderer()
+let positionBuffer, positionData, opacityData
+
+const settings = {
+    scene: 'room',
+    renderResolution: 0.2,
+    maxGaussians: 1e6,
+    scalingModifier: 1,
+    sortingAlgorithm: 'count sort',
+    bgColor: '#000000',
+    speed: 0.07,
+    fov: 47,
+    debugDepth: false,
+    freeFly: false,
+    sortTime: 'NaN',
+    uploadFile: () => document.querySelector('#input').click(),
+
+    // Camera calibration
+    calibrateCamera: () => {},
+    finishCalibration: () => {},
+    showGizmo: true
+}
+
+const defaultCameraParameters = {
+    'room': {
+        up: [0, 0.886994, 0.461779],
+        target: [-0.428322434425354, 1.2004123210906982, 0.8184626698493958],
+        camera: [4.950796326794864, 1.7307963267948987, 2.5],
+        defaultCameraMode: 'freefly',
+        size: '270mb'
+    },
+    'building': {
+        up: [0, 0.968912, 0.247403],
+        target: [-0.262075, 0.76138, 1.27392],
+        camera: [ -1.1807959999999995, 1.8300000000000007, 3.99],
+        defaultCameraMode: 'orbit',
+        size: '326mb'
+    },
+    'garden': {
+        up: [0.055540, 0.928368, 0.367486],
+        target: [0.338164, 1.198655, 0.455374],
+        defaultCameraMode: 'orbit',
+        size: '1.07gb [!]'
+    }
+}
+
+async function main() {
+    // Setup webgl context and buffers
+    const { glContext, glProgram, buffers } = await setupWebglContext()
+    gl = glContext; program = glProgram // Handy global vars
+
+    if (gl == null || program == null) {
+        document.querySelector('#loading-text').style.color = `red`
+        document.querySelector('#loading-text').textContent = `Could not initialize the WebGL context.`
+        throw new Error('Could not initialize WebGL')
+    }
+
+    // Setup web worker for multi-threaded sorting
+    worker = new Worker('src/worker-sort.js')
+
+    // Event that receives sorted gaussian data from the worker
+    worker.onmessage = e => {
+        const { data, sortTime } = e.data
+
+        if (getComputedStyle(document.querySelector('#loading-container')).opacity != 0) {
+            document.querySelector('#loading-container').style.opacity = 0
+            cam.disableMovement = false
+        }
+
+        const updateBuffer = (buffer, data) => {
+            gl.bindBuffer(gl.ARRAY_BUFFER, buffer)
+            gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW)
+        }
+
+        updateBuffer(buffers.color, data.colors)
+        updateBuffer(buffers.center, data.positions)
+        updateBuffer(buffers.opacity, data.opacities)
+        updateBuffer(buffers.covA, data.cov3Da)
+        updateBuffer(buffers.covB, data.cov3Db)
+
+        // Needed for the gizmo renderer
+        positionBuffer = buffers.center
+        positionData = data.positions
+        opacityData = data.opacities
+
+        settings.sortTime = sortTime
+
+        isWorkerSorting = false
+        requestRender()
+    }
+
+    // Setup GUI
+    initGUI()
+
+    // Setup gizmo renderer
+    await gizmoRenderer.init()
+
+    // Load the default scene
+    await loadScene({ scene: settings.scene })
+}
+
+// Load a .ply scene specified as a name (URL fetch) or local file
+async function loadScene({scene, file}) {
+    gl.clearColor(0, 0, 0, 0)
+    gl.clear(gl.COLOR_BUFFER_BIT)
+    if (cam) cam.disableMovement = true
+    document.querySelector('#loading-container').style.opacity = 1
+
+    let reader, contentLength
+
+    // Create a StreamableReader from a URL Response object
+    if (scene != null) {
+        scene = scene.split('(')[0].trim()
+        const url = `https://huggingface.co/kishimisu/3d-gaussian-splatting-webgl/resolve/main/${scene}.ply`
+        const response = await fetch(url)
+        contentLength = parseInt(response.headers.get('content-length'))
+        reader = response.body.getReader()
+    }
+    // Create a StreamableReader from a File object
+    else if (file != null) {
+        contentLength = file.size
+        reader = file.stream().getReader()
+        settings.scene = 'custom'
+    }
+    else
+        throw new Error('No scene or file specified')
+
+    // Download .ply file and monitor the progress
+    const content = await downloadPly(reader, contentLength)
+
+    // Load and pre-process gaussian data from .ply file
+    const data = await loadPly(content.buffer)
+
+    // Send gaussian data to the worker
+    worker.postMessage({ gaussians: {
+        ...data, count: gaussianCount
+    } })
+
+    // Setup camera
+    const cameraParameters = scene ? defaultCameraParameters[scene] : {}
+    if (cam == null) cam = new Camera(cameraParameters)
+    else cam.setParameters(cameraParameters)
+    cam.update()
+
+    // Update GUI
+    settings.maxGaussians = Math.min(settings.maxGaussians, gaussianCount)
+    maxGaussianController.max(gaussianCount)
+    maxGaussianController.updateDisplay()
+}
+
+function requestRender(...params) {
+    if (renderFrameRequest != null) 
+        cancelAnimationFrame(renderFrameRequest)
+
+    renderFrameRequest = requestAnimationFrame(() => render(...params)) 
+}
+
+// Render a frame on the canvas
+function render(width, height, res) {
+    // Update canvas size
+    const resolution = res ?? settings.renderResolution
+    const canvasWidth = width ?? Math.round(canvasSize[0] * resolution)
+    const canvasHeight = height ?? Math.round(canvasSize[1] * resolution)
+
+    if (gl.canvas.width != canvasWidth || gl.canvas.height != canvasHeight) {
+        gl.canvas.width = canvasWidth
+        gl.canvas.height = canvasHeight
+    }
+
+    // Setup viewport
+    gl.viewport(0, 0, gl.canvas.width, gl.canvas.height)
+    gl.clearColor(0, 0, 0, 0)
+    gl.clear(gl.COLOR_BUFFER_BIT)
+    gl.useProgram(program)
+
+    // Update camera
+    cam.update()
+
+    // Original implementation parameters
+    const W = gl.canvas.width
+    const H = gl.canvas.height
+    const tan_fovy = Math.tan(cam.fov_y * 0.5)
+    const tan_fovx = tan_fovy * W / H
+    const focal_y = H / (2 * tan_fovy)
+    const focal_x = W / (2 * tan_fovx)
+
+    gl.uniform1f(gl.getUniformLocation(program, 'W'), W)
+    gl.uniform1f(gl.getUniformLocation(program, 'H'), H)
+    gl.uniform1f(gl.getUniformLocation(program, 'focal_x'), focal_x)
+    gl.uniform1f(gl.getUniformLocation(program, 'focal_y'), focal_y)
+    gl.uniform1f(gl.getUniformLocation(program, 'tan_fovx'), tan_fovx)
+    gl.uniform1f(gl.getUniformLocation(program, 'tan_fovy'), tan_fovy)
+    gl.uniform1f(gl.getUniformLocation(program, 'scale_modifier'), settings.scalingModifier)
+    gl.uniform3fv(gl.getUniformLocation(program, 'boxmin'), sceneMin)
+    gl.uniform3fv(gl.getUniformLocation(program, 'boxmax'), sceneMax)
+    gl.uniformMatrix4fv(gl.getUniformLocation(program, 'projmatrix'), false, cam.vpm)
+    gl.uniformMatrix4fv(gl.getUniformLocation(program, 'viewmatrix'), false, cam.vm)
+
+    // Custom parameters
+    gl.uniform1i(gl.getUniformLocation(program, 'show_depth_map'), settings.debugDepth)
+
+    // Draw
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, settings.maxGaussians)
+
+    // Draw gizmo
+    gizmoRenderer.render()
+
+    renderFrameRequest = null
+
+    // Progressively draw with higher resolution after the camera stops moving
+    let nextResolution = Math.floor(resolution * 4 + 1) / 4
+    if (nextResolution - resolution < 0.1) nextResolution += .25
+
+    if (nextResolution <= 1 && !cam.needsWorkerUpdate && !isWorkerSorting) {
+        const nextWidth = Math.round(canvasSize[0] * nextResolution)
+        const nextHeight = Math.round(canvasSize[1] * nextResolution)
+
+        if (renderTimeout != null) 
+            clearTimeout(renderTimeout)
+
+        renderTimeout = setTimeout(() => requestRender(nextWidth, nextHeight, nextResolution), 200)
+    }
+}
+
+window.onload = main
+```
+
+### src/utils.js
+```
+// Creates the webgl context, shader program and attribute buffers
+async function setupWebglContext() {
+    const canvas = document.querySelector('canvas')
+    const gl = canvas.getContext('webgl2')
+
+    // Handle canvas resize
+    const resizeObserver = new ResizeObserver(onCanvasResize)
+    resizeObserver.observe(canvas, {box: 'content-box'})
+
+    // Load shaders
+    const vertexShaderSource = await fetchFile('shaders/splat_vertex.glsl')
+    const fragmentShaderSource = await fetchFile('shaders/splat_fragment.glsl')
+
+    // Create shader program
+    const program = createProgram(gl, vertexShaderSource, fragmentShaderSource)
+
+    const setupAttributeBuffer = (name, components) => {
+        const location = gl.getAttribLocation(program, name)
+        const buffer = gl.createBuffer()
+        gl.bindBuffer(gl.ARRAY_BUFFER, buffer)
+        gl.enableVertexAttribArray(location)
+        gl.vertexAttribPointer(location, components, gl.FLOAT, false, 0, 0)
+        gl.vertexAttribDivisor(location, 1)
+        return buffer
+    }
+
+    // Create attribute buffers
+    const buffers = {
+        color: setupAttributeBuffer('a_col', 3),
+        center: setupAttributeBuffer('a_center', 3),
+        opacity: setupAttributeBuffer('a_opacity', 1),
+        // scale: setupAttributeBuffer('a_scale', 3),
+        // rot: setupAttributeBuffer('a_rot', 4),
+        covA: setupAttributeBuffer('a_covA', 3),
+        covB: setupAttributeBuffer('a_covB', 3),
+    }
+
+    // Set correct blending
+    gl.disable(gl.DEPTH_TEST)
+	gl.enable(gl.BLEND)
+	gl.blendFunc(gl.ONE_MINUS_DST_ALPHA, gl.ONE)
+
+    return { glContext: gl, glProgram: program, buffers }
+}
+
+// https://webglfundamentals.org/webgl/lessons/webgl-resizing-the-canvas.html
+function onCanvasResize(entries) {
+    for (const entry of entries) {
+        let width, height
+        let dpr = window.devicePixelRatio
+
+        if (entry.devicePixelContentBoxSize) {
+            width = entry.devicePixelContentBoxSize[0].inlineSize
+            height = entry.devicePixelContentBoxSize[0].blockSize
+            dpr = 1
+        } else if (entry.contentBoxSize) {
+            if (entry.contentBoxSize[0]) {
+                width = entry.contentBoxSize[0].inlineSize
+                height = entry.contentBoxSize[0].blockSize
+            } else {
+                width = entry.contentBoxSize.inlineSize
+                height = entry.contentBoxSize.blockSize
+            }
+        } else {
+            width = entry.contentRect.width
+            height = entry.contentRect.height
+        }
+
+        canvasSize = [width * dpr, height * dpr]
+    }
+    
+    if (cam != null) requestRender()
+}
+
+// Create a program from a vertex and fragment shader
+function createProgram(gl, vertexShaderSource, fragmentShaderSource) {
+    const program = gl.createProgram()
+
+    const vertexShader = createShader(gl, gl.VERTEX_SHADER, vertexShaderSource)
+    const fragmentShader = createShader(gl, gl.FRAGMENT_SHADER, fragmentShaderSource)
+    gl.attachShader(program, vertexShader)
+    gl.attachShader(program, fragmentShader)
+    gl.linkProgram(program)
+
+    const success = gl.getProgramParameter(program, gl.LINK_STATUS)
+    if (success) return program
+
+    console.log(gl.getProgramInfoLog(program))
+    gl.deleteProgram(program)
+}
+
+// Create and compile a shader from source
+function createShader(gl, type, source) {
+    const shader = gl.createShader(type)
+    gl.shaderSource(shader, source)
+    gl.compileShader(shader)
+
+    const success = gl.getShaderParameter(shader, gl.COMPILE_STATUS)
+
+    if (success) return shader
+
+    console.log(gl.getShaderInfoLog(shader))
+    gl.deleteShader(shader)
+}
+
+// Fetch a file from a path
+async function fetchFile(path, type = 'text') {
+    const response = await fetch(path)
+    return response[type]()
+}
+
+// Hex string to [0,1] RGB array
+function hexToRGB(hex) {
+    const pairs = hex.match(/\w{1,2}/g)
+    return [
+        parseInt(pairs[0], 16) / 255,
+        parseInt(pairs[1], 16) / 255,
+        parseInt(pairs[2], 16) / 255
+    ]
+}
+```
+
+### src/worker-sort.js
+```
+const data = {}
+let gaussians
+let depthIndex
+
+onmessage = function(event) {
+    // Init web worker event
+    if (event.data.gaussians) {
+        gaussians = event.data.gaussians
+        gaussians.totalCount = gaussians.count
+
+        depthIndex = new Uint32Array(gaussians.count)
+
+        console.log(`[Worker] Received ${gaussians.count} gaussians`)
+
+        data.positions = new Float32Array(gaussians.count * 3)
+        data.opacities = new Float32Array(gaussians.count)
+        data.cov3Da = new Float32Array(gaussians.count * 3)
+        data.cov3Db = new Float32Array(gaussians.count * 3)
+        data.colors = new Float32Array(gaussians.count * 3)
+    }
+    // Sort gaussians event
+    else if (event.data.viewMatrix) {
+        const { viewMatrix, maxGaussians, sortingAlgorithm } = event.data
+
+        const start = performance.now()
+
+        gaussians.count = Math.min(gaussians.totalCount, maxGaussians)
+
+        // Sort the gaussians!
+        sortGaussiansByDepth(depthIndex, gaussians, viewMatrix, sortingAlgorithm)
+
+        // Update arrays containing the data
+        for (let j = 0; j < gaussians.count; j++) {
+            const i = depthIndex[j]
+
+            data.colors[j*3] = gaussians.colors[i*3]
+            data.colors[j*3+1] = gaussians.colors[i*3+1]
+            data.colors[j*3+2] = gaussians.colors[i*3+2]
+
+            data.positions[j*3] = gaussians.positions[i*3]
+            data.positions[j*3+1] = gaussians.positions[i*3+1]
+            data.positions[j*3+2] = gaussians.positions[i*3+2]
+
+            data.opacities[j] = gaussians.opacities[i]
+
+            // Split the covariance matrix into two vec3
+            // so they can be used as vertex shader attributes
+            data.cov3Da[j*3] = gaussians.cov3Ds[i*6]
+            data.cov3Da[j*3+1] = gaussians.cov3Ds[i*6+1]
+            data.cov3Da[j*3+2] = gaussians.cov3Ds[i*6+2]
+
+            data.cov3Db[j*3] = gaussians.cov3Ds[i*6+3]
+            data.cov3Db[j*3+1] = gaussians.cov3Ds[i*6+4]
+            data.cov3Db[j*3+2] = gaussians.cov3Ds[i*6+5]
+        }
+
+        const sortTime = `${((performance.now() - start)/1000).toFixed(3)}s`
+        console.log(`[Worker] Sorted ${gaussians.count} gaussians in ${sortTime}. Algorithm: ${sortingAlgorithm}`)
+
+        postMessage({
+            data, sortTime,
+        })
+    }
+}
+
+function sortGaussiansByDepth(depthIndex, gaussians, viewMatrix, sortingAlgorithm) {
+    const calcDepth = (i) => gaussians.positions[i*3] * viewMatrix[2] +
+                             gaussians.positions[i*3+1] * viewMatrix[6] +
+                             gaussians.positions[i*3+2] * viewMatrix[10]
+
+    // Default javascript sort [~0.9s]
+    if (sortingAlgorithm == 'Array.sort') {
+        const indices = new Array(gaussians.count)
+            .fill(0)
+            .map((_, i) => ({
+                depth: calcDepth(i),
+                index: i
+            }))
+            .sort((a, b) => a.depth - b.depth)
+            .map(v => v.index)
+
+        depthIndex.set(indices)
+    }
+    // Quick sort algorithm (Hoare partition scheme) [~0.4s]
+    else if (sortingAlgorithm == 'quick sort') {
+        const depths = new Float32Array(gaussians.count)
+
+        for (let i = 0; i < gaussians.count; i++) {
+            depthIndex[i] = i
+            depths[i] = calcDepth(i)
+        }
+
+        quicksort(depths, depthIndex, 0, gaussians.count - 1)
+    }
+    // 16 bit single-pass counting sort [~0.3s]
+    // https://github.com/antimatter15/splat
+    else if (sortingAlgorithm == 'count sort') {
+        let maxDepth = -Infinity;
+        let minDepth = Infinity;
+        let sizeList = new Int32Array(gaussians.count);
+
+        for (let i = 0; i < gaussians.count; i++) {
+            const depth = (calcDepth(i) * 4096) | 0
+
+            sizeList[i] = depth
+            maxDepth = Math.max(maxDepth, depth)
+            minDepth = Math.min(minDepth, depth)
+        }
+        
+        let depthInv = (256 * 256) / (maxDepth - minDepth);
+        let counts0 = new Uint32Array(256*256);
+        for (let i = 0; i < gaussians.count; i++) {
+            sizeList[i] = ((sizeList[i] - minDepth) * depthInv) | 0;
+            counts0[sizeList[i]]++;
+        }
+        let starts0 = new Uint32Array(256*256);
+        for (let i = 1; i < 256*256; i++) starts0[i] = starts0[i - 1] + counts0[i - 1];
+        for (let i = 0; i < gaussians.count; i++) depthIndex[starts0[sizeList[i]]++] = i;
+    }
+}
+
+// Quicksort algorithm - https://en.wikipedia.org/wiki/Quicksort#Hoare_partition_scheme
+function quicksort(A, B, lo, hi) {
+    if (lo < hi) {
+        const p = partition(A, B, lo, hi) 
+        quicksort(A, B, lo, p)
+        quicksort(A, B, p + 1, hi) 
+    }
+}
+function partition(A, B, lo, hi) {
+    const pivot = A[Math.floor((hi - lo)/2) + lo]
+    let i = lo - 1 
+    let j = hi + 1
+  
+    while (true) {
+        do { i++ } while (A[i] < pivot)
+        do { j-- } while (A[j] > pivot)
+    
+        if (i >= j) return j
+        
+        let tmp = A[i]; A[i] = A[j]; A[j] = tmp // Swap A
+            tmp = B[i]; B[i] = B[j]; B[j] = tmp // Swap B
+    }    
+}
+```

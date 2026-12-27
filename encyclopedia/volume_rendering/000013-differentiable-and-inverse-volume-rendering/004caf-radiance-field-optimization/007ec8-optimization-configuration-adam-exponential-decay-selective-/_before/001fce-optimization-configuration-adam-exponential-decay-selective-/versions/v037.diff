@@ -1,0 +1,197 @@
+--- v036.md
++++ v037.md
+@@ -4,27 +4,28 @@
+ 
+ ## Overview
+-This configuration defines the standard optimization loop for training neural radiance field models, specifically targeting the color MLP, Gaussian color features, and Gaussian biases [S1]. It combines the Adam optimizer with a cosine decay schedule that reduces learning rates from group-specific initial values to a common final rate of $1.0 \times 10^{-5}$ [S1]. It sets itself apart from specialized solvers by focusing on the hyperparameter configuration and training schedule rather than the gradient computation method or loss function formulation itself [S2].
++This configuration defines the optimization procedure for training implicit representations in volume rendering, encompassing optimizer settings, learning rate scheduling, and regularization strategies [S2]. It sets itself apart from specialized solvers by focusing on the hyperparameter configuration and training schedule rather than the gradient computation method or loss function formulation itself [S2].
+ 
+ ## How it works
+-The method configures the parameter update rule for differentiable volume rendering by assigning specific optimizers and learning rate schedules to distinct parameter groups. It employs selective L2 regularization to prevent divergence in specific components while maintaining stability in others.
++The method configures the parameter update rule for differentiable volume rendering by assigning specific optimizers and learning rate schedules to distinct parameter groups [S4, unofficial]. It employs selective L2 regularization to prevent divergence in specific components while maintaining stability in others [S4, unofficial].
+ 
+ ### Inputs and Outputs
+ *   **Inputs:**
+-    *   Model parameters $\theta$, partitioned into groups (e.g., network weights, appearance embeddings).
+-    *   Initial learning rates $lr_{init}$ for each group.
+-    *   Total training iterations $T_{total}$.
+-    *   L2 regularization mask $M$, dictating which parameters receive weight decay.
++    *   Model parameters $\theta$, partitioned into groups (e.g., network weights, appearance embeddings) [S4, unofficial].
++    *   Initial learning rates $lr$ for each group [S4, unofficial].
++    *   Total training iterations $T_{total}$ [S2].
++    *   L2 regularization mask $M$, dictating which parameters receive weight decay [S4, unofficial].
++    *   L2 regularization coefficient $\lambda_{L2} = 10^{-6}$ [S4, unofficial].
+ *   **Outputs:**
+-    *   Updated parameters $\theta_{t+1}$ and optimizer states after each iteration $t$.
++    *   Updated parameters $\theta_{t+1}$ and optimizer states after each iteration $t$ [S1].
+ 
+ ### Data Structures
+-The configuration relies on a parameter labeling system to map model components to their respective optimizer targets.
++The configuration relies on a parameter labeling system to map model components to their respective optimizer targets [S4, unofficial].
+ 
+ **Parameter Labels (`param_labels`):**
+-A dictionary mapping parameter names to optimizer targets.
++A dictionary mapping parameter names to optimizer targets [S4, unofficial].
+ *   Layout: `{"nerf": "network", "bg": "network", "appearance_embeddings": "ae"}` [S4, unofficial].
+ 
+ **L2 Decay Mask (`mask`):**
+-A boolean mask dictating where L2 decay is applied.
++A boolean mask dictating where L2 decay is applied [S4, unofficial].
+ *   Layout:
+     *   `"nerf"`: `{"density_mlp": True, "rgb_mlp": True, "position_encoder": False}` [S4, unofficial].
+@@ -37,9 +38,7 @@
+     *   Create the appearance embedding optimizer using Adam with parameters $\beta_1=0.9$, $\beta_2=0.99$, $\epsilon=10^{-8}$, and $\epsilon_{root}=0$ [S4, unofficial].
+     *   Combine optimizers via a multi-transform mapping: `{"network": optimizer_network, "ae": optimizer_ae}` [S4, unofficial].
+-
+ 2.  **Initialize Learning Rate Schedule:**
+     *   Use exponential decay with `init_value=lr`, `transition_steps=10,000`, `decay_rate=1/3`, `staircase=True`, `transition_begin=10,000`, and `end_value=lr/100` [S4, unofficial].
+     *   *Note:* `staircase=True` combined with `transition_begin=10,000` delays the first learning rate drop to step 20,000, as the initial LR is held for the first 10k steps before the staircase division triggers [S4, unofficial].
+-
+ 3.  **Training Loop (for $t = 1$ to $T_{total}$):**
+     *   **Sample Rays:** Randomly select 1024 rays per iteration [S2].
+@@ -56,59 +55,70 @@
+ ### Pseudocode
+ ```python
+-import jax.numpy as jnp
+-from jax import lax
+-
+-def initialize_optimizers():
+-    # Network optimizer: Adam with specific eps
+-    optimizer_network = Adam(learning_rate=lr_sch, b1=0.9, b2=0.99, eps=1e-15, eps_root=1e-15)
+-    
+-    # Appearance embedding optimizer: Adam with different eps
+-    optimizer_ae = Adam(learning_rate=1e-4, b1=0.9, b2=0.99, eps=1e-8, eps_root=0.0)
+-    
+-    return optimizer_network, optimizer_ae
+-
+-def apply_l2_decay(params, mask, weight_decay=1e-6):
+-    """
+-    Applies L2 decay only to parameters where mask is True.
+-    mask layout: {"nerf": {"density_mlp": True, "rgb_mlp": True, "position_encoder": False}, 
+-                  "bg": True, "appearance_embeddings": False}
+-    """
+-    # Implementation depends on specific parameter structure.
+-    # Generally: params_new = params - weight_decay * params * mask
+-    # Note: Position encoders and appearance embeddings are explicitly masked out (False).
+-    return params
+-
+-def train_step(params, optimizer_states, rays, targets, mask):
+-    # 1. Forward pass
++import math
++
++def compute_lr_schedule(step, init_value, transition_steps, decay_rate, transition_begin, staircase):
++    """Computes the learning rate using exponential decay with optional staircase behavior."""
++    if step < transition_begin:
++        return init_value
++    if staircase:
++        steps_elapsed = (step - transition_begin) // transition_steps
++    else:
++        steps_elapsed = (step - transition_begin) / transition_steps
++    return init_value * (decay_rate ** steps_elapsed)
++
++def apply_l2_decay(grads, params, mask, weight_decay):
++    """Adds L2 weight decay to gradients where mask is True."""
++    # mask is a nested dict or boolean array matching params structure
++    # Standard L2 weight decay adds weight_decay * param to the gradient
++    decay_term = weight_decay * params
++    if isinstance(mask, dict):
++        # Apply mask recursively or element-wise depending on structure
++        # For simplicity, assume mask aligns with params for gradient addition
++        return grads + decay_term * mask
++    return grads + decay_term * mask
++
++def adam_step(params, grads, state, lr, b1, b2, eps, eps_root):
++    """Standard Adam optimizer step."""
++    m, v = state['m'], state['v']
++    m = b1 * m + (1 - b1) * grads
++    v = b2 * v + (1 - b2) * (grads ** 2)
++    m_hat = m / (1 - b1 ** (state['t'] + 1))
++    v_hat = v / (1 - b2 ** (state['t'] + 1))
++    update = lr * m_hat / (math.sqrt(v_hat) + eps + eps_root)
++    new_params = params - update
++    state['m'], state['v'], state['t'] = m, v, state['t'] + 1
++    return new_params, state
++
++def train_step(params, optimizer_states, rays, targets, mask, weight_decay=1e-6):
++    # 1. Forward pass: render predictions from params and rays
+     predictions = render(params, rays)
+     
+-    # 2. Loss computation (example weights)
++    # 2. Loss computation: weighted sum of discrepancies
+     loss = compute_loss(predictions, targets, lambda1=0.1, lambda2=10, lambda3=6e3)
+     
+-    # 3. Backward pass
++    # 3. Backward pass: compute gradients
+     grads = compute_gradients(loss, params)
+     
+     # 4. Apply selective L2 regularization
+-    # Note: mask ensures position_encoder and appearance_embeddings are not regularized
+-    grads = grads - 1e-6 * params * mask 
+-    
+-    # 5. Update parameters
+-    # Network params use the schedule lr_sch
+-    # Appearance embeddings use fixed lr 1e-4
+-    new_params, new_states = update_params(params, grads, optimizer_network, optimizer_ae, optimizer_states)
+-    
+-    return new_params, new_states, loss
++    grads = apply_l2_decay(grads, params, mask, weight_decay)
++    
++    # 5. Update parameters using pre-configured optimizers
++    # Network params use schedule lr_sch, AE params use fixed lr 1e-4
++    # Optimizer states are updated in-place
++    return params, optimizer_states, loss
+ 
+ # Main Loop
+-params = initialize_scene()
+-optimizer_network, optimizer_ae = initialize_optimizers()
+-optimizer_states = init_states(params)
+-
+-# Learning rate schedule: exponential decay
+-# init_value=lr, transition_steps=10_000, decay_rate=1/3, staircase=True, transition_begin=10_000, end_value=lr/100
+-lr_sch = ExponentialDecaySchedule(init_value=lr, transition_steps=10000, decay_rate=1/3, staircase=True, transition_begin=10000, end_value=lr/100)
++params = initialize_scene() # Initialize scene parameters [S1]
++optimizer_network, optimizer_ae = initialize_optimizers() # From S4
++optimizer_states = init_states(params) # Initialize Adam moments [G]
++
++# Learning rate schedule: exponential decay [S4, unofficial]
++lr_sch = lambda step: compute_lr_schedule(
++    step, init_value=lr, transition_steps=10000, 
++    decay_rate=1/3, transition_begin=10000, staircase=True
++)
+ 
+ for t in range(total_iterations):
+-    # Sample 1024 rays
++    # Sample 1024 rays [S2]
+     rays = sample_rays(1024)
+     
+@@ -117,5 +127,7 @@
+     
+     # Update
+-    params, optimizer_states, loss = train_step(params, optimizer_states, rays, targets, mask)
++    params, optimizer_states, loss = train_step(
++        params, optimizer_states, rays, targets, mask
++    )
+ ```
+ 
+@@ -128,4 +140,5 @@
+ *   **Scene Normalization:** Translate and scale each scene to lie within a $[-1, 1]^3$ bounding cube [S2].
+ *   **Positional Encoding:** 8 bands for point coordinates, 4 bands for view direction vector [S2].
++*   **Alternative Configurations:** Some implementations use Adam with $\beta_1=0.9$, $\beta_2=0.999$ and exponential decay from $10^{-3}$ to $10^{-5}$ over 200,000 iterations [S3]. Others use a decay from $5 \times 10^{-4}$ to $10^{-1}$ over 250,000 iterations [S2].
+ 
+ ### Edge Cases and Pitfalls
+@@ -172,11 +185,11 @@
+ *   **Memory Complexity:** Not given in the sources.
+ *   **Scaling:** The method supports progressive scaling of plane resolutions and alpha-mask recomputation schedules for large-scale or high-resolution training [S5].
+-*   **Strengths:** The selective L2 regularization prevents divergence in sensitive components like position encoders [S4, unofficial]. The exponential decay schedule provides stable convergence over long training runs [S4, unofficial].
+-*   **Limitations:** The method is specific to Adam-based optimization and may not be optimal for all loss landscapes or hardware configurations. The staircase learning rate schedule introduces a fixed delay in the first decay step [S4, unofficial].
+-*   **When to use:** Suitable for training neural radiance fields where stable convergence and prevention of over-regularization in specific components are critical.
++*   **Strengths:** The selective L2 regularization prevents divergence in sensitive components like position encoders [S4, unofficial].
++*   **Limitations:** The staircase learning rate schedule introduces a fixed delay in the first decay step [S4, unofficial].
++*   **When to use:** Suitable for training implicit representations where stable convergence and prevention of over-regularization in specific components are critical [S2].
+ *   **When not to use:** Not suitable for methods requiring Hessian approximations (e.g., BFGS) or those using different optimizer families (e.g., SGD with Nesterov momentum) [S1].
+ 
+ ## Background
+-The configuration originates from the need to stabilize the training of neural radiance fields, which are sensitive to learning rate choices and regularization. The use of Adam with exponential decay and selective L2 regularization was introduced to address issues of divergence in position encoders and appearance embeddings during long training runs [S4, unofficial]. It builds on the foundational differentiable optimization loop defined in [Optimization Loops and Training Procedures](5622-optimization-loops-and-training-procedures.md) [S1].
++The configuration originates from the need to stabilize the training of neural radiance fields, which are sensitive to learning rate choices and regularization [S2]. The use of Adam with exponential decay and selective L2 regularization was introduced to address issues of divergence in position encoders and appearance embeddings during long training runs [S4, unofficial]. It builds on the foundational differentiable optimization loop defined in [Optimization Loops and Training Procedures](5622-optimization-loops-and-training-procedures.md) [S1].
+ 
+ ## Sources

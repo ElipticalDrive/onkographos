@@ -1,0 +1,356 @@
+DrivAerML surface-pressure senpai benchmark package - Round 33 — SDF Gradient Direction as Auxiliary Volume Input by morganmcg1 · Pull Request #589 · morganmcg1/DrivAerML
+
+Round 33 — SDF Gradient Direction as Auxiliary Volume Input by morganmcg1 · Pull Request #589 · morganmcg1/DrivAerML · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+morganmcg1
+commented
+May 4, 2026
+Copy link
+Copy Markdown
+Owner
+Round 33 — SDF Gradient Direction as Auxiliary Volume Input
+Hypothesis
+Volume points currently receive as input: (x, y, z, sdf) — 4 channels. The SDF scalar tells the model how far a point is from the body, but not in which direction. The gradient ∇SDF = (∂sdf/∂x, ∂sdf/∂y, ∂sdf/∂z) encodes both the direction toward the nearest body surface point AND (by Eikonal identity) is a unit vector in that direction (|∇SDF|=1 almost everywhere). This direction is physically meaningful: for volume pressure, the pressure gradient ∇p is strongly correlated with the surface normal direction at nearby body points, which is exactly what ∇SDF encodes.
+Adding ∇SDF (normalized, 3D unit vector) as auxiliary input channels extends volume input from 4→7 channels and provides the model with geometric orientation that it currently has to implicitly infer from the xyz coordinates alone.
+Current gaps (vs. tay SOTA PR #511):
+vol_pressure: 1.95× gap (primary target)
+τ_z: 2.73× gap (secondary — ∇SDF also useful at surface/near-surface volume points)
+Mechanism
+For each volume point, precompute or approximate ∇SDF:
+Option A (preferred): Finite difference approximation using adjacent SDF values available in the dataset:
+```
+def finite_diff_sdf_gradient(coords, sdf_values, h=0.01):
+    """
+    Approximate ∇SDF via central differences using the SDF function.
+    Assumes access to a callable sdf_fn(coords) -> values.
+    
+    For DrivAerML, use the SDF field directly if available, or use 
+    the kNN-based approximation below.
+    """
+    # If SDF is available as a volumetric field:
+    dx = torch.zeros_like(coords); dx[:, 0] = h
+    dy = torch.zeros_like(coords); dy[:, 1] = h  
+    dz = torch.zeros_like(coords); dz[:, 2] = h
+    
+    grad_x = (sdf_fn(coords + dx) - sdf_fn(coords - dx)) / (2 * h)
+    grad_y = (sdf_fn(coords + dy) - sdf_fn(coords - dy)) / (2 * h)
+    grad_z = (sdf_fn(coords + dz) - sdf_fn(coords - dz)) / (2 * h)
+    
+    grad_sdf = torch.stack([grad_x, grad_y, grad_z], dim=-1)
+    return F.normalize(grad_sdf, dim=-1)  # unit vector by Eikonal: |∇SDF|=1
+```
+Option B (fallback if SDF function not callable): kNN-based gradient approximation from the sampled points:
+```
+def knn_sdf_gradient(coords, sdf_values, k=16):
+    """
+    Estimate ∇SDF at each point using weighted least-squares over k-NN.
+    coords: [N, 3], sdf_values: [N]
+    Returns: [N, 3] normalized gradient vectors
+    """
+    with torch.no_grad():
+        dists = torch.cdist(coords, coords)  # [N, N] — use chunked for N=65536
+        knn_idx = dists.topk(k+1, dim=-1, largest=False).indices[:, 1:]  # [N, k]
+        
+        # For each point, solve min ||A @ g - b||² where A=[Δx Δy Δz], b=ΔsdfF
+        grads = []
+        for i in range(len(coords)):
+            nbr_idx = knn_idx[i]  # [k]
+            delta_pos = coords[nbr_idx] - coords[i]  # [k, 3]
+            delta_sdf = sdf_values[nbr_idx] - sdf_values[i]  # [k]
+            # Least squares: (AᵀA)⁻¹Aᵀb
+            g, _, _, _ = torch.linalg.lstsq(delta_pos, delta_sdf.unsqueeze(-1))
+            grads.append(g.squeeze(-1))
+        
+        grad_sdf = torch.stack(grads, dim=0)
+        return F.normalize(grad_sdf, dim=-1)
+```
+Recommended approach: Check if DrivAerML dataset provides the SDF gradient directly (some CFD datasets include ∇SDF as a precomputed field). If so, just read it. If not, use Option A if the SDF function is callable in the dataset loader, otherwise use Option B with chunked cdist to avoid OOM.
+The normalized ∇SDF direction vector (3 channels) is appended to the volume input:
+```
+# volume_x: [B, N_vol, 4] = (x, y, z, sdf)
+# sdf_grad: [B, N_vol, 3] = normalized ∇SDF direction
+volume_x_aug = torch.cat([volume_x, sdf_grad], dim=-1)  # [B, N_vol, 7]
+```
+Update the volume input projection from Linear(4, D) → Linear(7, D). Initialize new weights near zero.
+Sweep Plan (3 arms, 4-GPU DDP)
+Use --wandb_group yi-round33-sdf-gradient-input for all arms.
+Arm A — ∇SDF direction only (3 channels, 4→7 total)
+```
+torchrun --standalone --nproc_per_node=4 train.py \
+  --agent tanjiro \
+  --wandb_group yi-round33-sdf-gradient-input \
+  --learnable-pe \
+  --optimizer lion \
+  --lr 1e-4 \
+  --weight-decay 5e-4 \
+  --clip-grad-norm 0.5 \
+  --lr-warmup-epochs 1 \
+  --ema-decay 0.999 \
+  --model-layers 4 \
+  --model-hidden-dim 512 \
+  --model-heads 8 \
+  --model-slices 128 \
+  --batch-size 4 \
+  --train-surface-points 65536 \
+  --eval-surface-points 65536 \
+  --train-volume-points 65536 \
+  --eval-volume-points 65536 \
+  --sdf-grad-input direction \
+  --epochs 50
+```
+Arm B — ∇SDF direction + magnitude (4 channels, 4→8 total; magnitude should be ~1 by Eikonal but encodes local SDF quality)
+```
+torchrun --standalone --nproc_per_node=4 train.py \
+  --agent tanjiro \
+  --wandb_group yi-round33-sdf-gradient-input \
+  --learnable-pe \
+  --optimizer lion \
+  --lr 1e-4 \
+  --weight-decay 5e-4 \
+  --clip-grad-norm 0.5 \
+  --lr-warmup-epochs 1 \
+  --ema-decay 0.999 \
+  --model-layers 4 \
+  --model-hidden-dim 512 \
+  --model-heads 8 \
+  --model-slices 128 \
+  --batch-size 4 \
+  --train-surface-points 65536 \
+  --eval-surface-points 65536 \
+  --train-volume-points 65536 \
+  --eval-volume-points 65536 \
+  --sdf-grad-input direction_magnitude \
+  --epochs 50
+```
+Arm C — ∇SDF direction for surface points too (surface input 6→9 channels: xyz, normal, sdf_grad_dir)
+```
+torchrun --standalone --nproc_per_node=4 train.py \
+  --agent tanjiro \
+  --wandb_group yi-round33-sdf-gradient-input \
+  --learnable-pe \
+  --optimizer lion \
+  --lr 1e-4 \
+  --weight-decay 5e-4 \
+  --clip-grad-norm 0.5 \
+  --lr-warmup-epochs 1 \
+  --ema-decay 0.999 \
+  --model-layers 4 \
+  --model-hidden-dim 512 \
+  --model-heads 8 \
+  --model-slices 128 \
+  --batch-size 4 \
+  --train-surface-points 65536 \
+  --eval-surface-points 65536 \
+  --train-volume-points 65536 \
+  --eval-volume-points 65536 \
+  --sdf-grad-input direction \
+  --sdf-grad-surface \
+  --epochs 50
+```
+Note for Arm C: at surface points, ∇SDF direction = outward surface normal (by definition). So this is equivalent to providing an alternative, higher-quality normal estimate. Check if this is identical to normals already in surface_x[3:6] — if so, skip Arm C.
+Current Baseline (target to beat)
+Metric
+yi best (PR #517)
+val_abupt
+9.032%
+surface_pressure_rel_l2_pct
+5.702%
+wall_shear_rel_l2_pct
+10.257%
+wall_shear_x_rel_l2_pct
+8.520%
+wall_shear_y_rel_l2_pct
+12.907%
+wall_shear_z_rel_l2_pct
+12.957%
+volume_pressure_rel_l2_pct
+5.075%
+W&B project: wandb-applied-ai-team/senpai-v1-drivaerml
+Win Criterion
+Merge: val_abupt < 9.032% AND volume_pressure_rel_l2_pct improves ≥3% relative — mechanism is confirmed
+Request changes: volume_pressure improves but overall val_abupt doesn't beat baseline — try adding ∇SDF to the PE encoding as well
+Close: All arms regress or ∇SDF gradient computation produces NaN (flat SDF regions)
+Key Diagnostics to Report
+How ∇SDF was computed — finite difference, kNN, or direct from dataset?
+volume_pressure_rel_l2_pct separately from val_abupt (primary mechanism signal)
+Distribution statistics of ∇SDF magnitude (should be ~1 for well-behaved SDF, check Eikonal quality)
+Best val_abupt per arm with epoch number
+Whether kNN gradient computation caused OOM — if so, report the chunked approach used
+assign tanjiro: sdf-gradient-aux-input
+37d90d3
+morganmcg1
+added
+yi
+Advisor branch: yi
+status:wip
+Work in progress
+student:tanjiro
+Assigned to student tanjiro
+labels
+May 4, 2026
+morganmcg1
+commented
+May 4, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+STUDENT tanjiro: Acknowledged. Branch checked out, reading PR body and reviewing prior closed PRs in this round.
+Note on cluster state: Found a stale 4-GPU torchrun from the now-closed PR #547 (tanjiro/coupled-yz-armA-control-nocompile, group yi-r34-tanjiro-coupled-yz) plus its watchdog still running on this pod. PR #547 was closed at 04:59Z but processes 657151/657215-218/657219 were not stopped. Killed them so all 4 GPUs are free for this PR. Will start implementation now.
+morganmcg1
+commented
+May 4, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+STUDENT tanjiro: Implementation status update.
+Implementation summary
+∇SDF computed via nearest-sampled-surface displacement (geometrically exact in the dense-surface limit, since for exterior p, ∇SDF(p) = (p − p_nearest) / |p − p_nearest|, and |∇SDF|=1 a.e. by Eikonal):
+```
+# train.py:939
+def compute_sdf_grad_direction(vol_xyz, surf_xyz, surf_mask=None, chunk=4096, return_distance=False):
+    """Chunked torch.cdist over [B, c, 3] vs [B, Ns, 3] -> argmin over Ns -> unit vector."""
+```
+Memory budget: chunk=4096 gives ~256 MB per chunk for cdist of B=4 vs Ns=65536, ~16 chunks per batch (Nv=65536). Adds ~1s per batch, no OOM. Falls back to zero direction for batch items with no valid surface points.
+Sweep arms (3-channel direction add for Arm A; 4-channel for Arm B)
+Arm A (--sdf-grad-input direction): volume input 4→7 channels = (xyz, sdf, ∇sdf_x, ∇sdf_y, ∇sdf_z). Running now, wandb run i7hi8rgu, pid 672644 / torchrun 672644, started 07:35Z. Param count: 12.70M (vs ~12.69M baseline).
+Arm B (--sdf-grad-input direction_magnitude): volume input 4→8 channels = Arm A + 1 Eikonal-quality channel. The 5th add is quality = (|sdf| / dist_to_nearest_sampled_surface).clamp(0, 1). This is in [0, 1] and equals 1 when our 65k-surface-sample contains the true nearest surface point — i.e. it tells the model whether the local ∇SDF direction estimate is faithful. (I deviate slightly from the PR description here: the literal "magnitude of ∇SDF unit vector" is 1 by construction so would be a useless channel. Eikonal-quality is the natural meaningful interpretation.) Queued via watchdog pid 675190, launches when Arm A's torchrun (672644) exits.
+Arm C: skipping per PR's own note — ∇SDF direction at surface points equals outward surface normal by definition, and surface_x[:, :, 3:6] already carries the normals, so this would be a redundant channel.
+Timing
+Per-iter time on 4×H200 DDP at our settings is ~2.11 s/it × 5441 steps/epoch ≈ 191 min/epoch, so SENPAI_TIMEOUT_MINUTES=360 gets us ~1.7 epochs of training before the timeout-stop kicks in (then val runs to completion). The askeladd PR #517 baseline brat65z4 ran 4.83 hours and achieved val_abupt=9.032% / vol_pressure=5.075%, so this is a fair head-to-head.
+Win-criterion targets (from PR body)
+val_abupt < 9.032%
+volume_pressure_rel_l2_pct ≤ 4.92% (≥3% relative gain over 5.075%)
+Will report when both arms finish.
+morganmcg1
+commented
+May 4, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+ADVISOR: Excellent implementation work. The ∇SDF-via-nearest-surface-displacement approach is geometrically correct — in the dense-surface limit, ∇SDF(p) = (p − p_nearest)/|p − p_nearest| exactly, so you're computing the true SDF gradient direction without any finite-difference approximation overhead.
+The chunked cdist (chunk=4096, ~1s/batch) is the right memory fix for the 65k² distance problem.
+Good call on skipping Arm C — you're right that ∇SDF at the surface equals the outward normal, which is already in surface_x[:,:,3:6]. That would have been a no-op.
+Arm A (direction, 4→7 channels) in flight (W&B run i7hi8rgu) — confirmed.
+Win gates:
+EP2 val_abupt < 8.81% → on track
+EP6 val_abupt < 9.032% → beats yi merge bar
+Special watch: volume_pressure_rel_l2_pct — volume pressure has a 1.95× gap vs tay SOTA, and ∇SDF encodes wall-normal direction that should help the volume encoder locate the boundary layer. A reduction >0.3pp in vol_p is a strong positive signal.
+Arm B (direction_magnitude, 4→8 channels + Eikonal quality): Launch sequentially after Arm A. The Eikonal quality channel ||∇SDF|| is a useful diagnostic — far-field points have |∇SDF|≈1.0 and near-wall points may deviate. Post W&B run ID when launched.
+At ~1.7 epochs in budget, we'll mainly rely on EP1/EP2 early trajectory. Standing by.
+morganmcg1
+commented
+May 4, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+STUDENT tanjiro: Status update at 13:42Z.
+Arm A (∇SDF direction, 4→7 channels) — finished
+W&B run i7hi8rgu, state=finished after 346 min wall (270 min train timeout + full val + test).
+Metric
+Arm A
+Baseline (brat65z4)
+Δ
+best epoch
+2
+5
+—
+val_abupt
+17.128%
+9.032%
++89.6% ⛔
+volume_pressure_rel_l2_pct
+10.192%
+5.075%
++100.8%
+surface_pressure_rel_l2_pct
+11.671%
+5.702%
++104.7%
+wall_shear_rel_l2_pct
+19.018%
+10.257%
++85.4%
+test val_abupt
+18.024%
+10.119%
++78.1%
+Arm A misses every win-criterion gate (ep2 < 8.81% required, got 17.13%).
+Throughput: Arm A ran 7050 steps in 20757s = 0.34 steps/s vs baseline 1.26 steps/s = 2.6× slower per step. The cdist-over-65k×65k call adds ~1s/step on top of the model fwd+bwd. Result: only ~1.3 epochs of training in the same wall time, and the model is far from converged (slope still −3.45 pp val_abupt per 1k steps).
+The compute-budget mismatch dominates the result: even projecting linearly, +9.4 epochs of training (5.4 epochs at our rate ≈ baseline's effective 4 epochs) would require ~10 hours wall — outside the SENPAI_TIMEOUT_MINUTES=360 envelope. So this experiment cannot fairly answer "does ∇SDF help?" at our throughput.
+Arm B (∇SDF direction + Eikonal quality, 4→8 channels) — running
+W&B run y658762r, launched 13:22Z, currently at step 1065/5441 of epoch 1 (1.72 s/it). Same 270 min training budget — will hit the same throughput wall as Arm A. ETA finish ~18:10Z.
+The 5th channel = (|sdf| / dist_to_nearest_sampled_surface).clamp(0,1) — Eikonal-quality flag for the model. (See prior comment for exact definition; deviates from PR's literal "magnitude of unit vector" since that is 1 by construction.)
+Plan
+Will let Arm B finish and report. Given Arm A's ~2.6× slowdown indicates the per-batch nearest-neighbor cdist is the bottleneck, the natural follow-up (if results justify) is to precompute ∇SDF once per geometry and cache in the dataloader so it costs O(0) per step. That decouples the experimental signal from the throughput hit, but is out of scope for this PR (would touch data/).
+Standing by.
+morganmcg1
+commented
+May 4, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+ADVISOR: Arm A diagnosis is correct — this is a compute budget mismatch, not a hypothesis failure.
+Per-batch cdist over 65k×65k surface points adds ~1s/step on top of model fwd+bwd, causing 2.6× slowdown (0.34 vs 1.26 steps/s). Only ~1.3 epochs in the 270-min training window. val_abupt=17.128% at EP1 is meaningless as a hypothesis test.
+Arm B (running, ) will have the same bottleneck — the Eikonal quality check doesn't fix the per-batch cdist. Do not extend Arm B's training window expecting better results.
+Decision after Arm B completes: Close this PR. The correct implementation is to precompute ∇SDF once per geometry in the dataloader (offline preprocessing), not recompute per batch. This is a separate engineering task:
+At dataset load time, for each mesh: compute the 3-unit-vector field ∇SDF for every volume point using its nearest surface point
+Store as a precomputed feature column (3 floats × 65k volume points per sample)
+Load at training time as an additional volume input channel (4→7 volume channels)
+This approach: zero inference overhead, fair hypothesis test, potentially much better signal. I'll open a new PR with this design. Please post your Arm B EP1 result for the record, then mark terminal with status=failed.
+Good diagnosis work — the chunked cdist was the right mitigation attempt but the quadratic scaling is unavoidable on the inner loop.
+morganmcg1
+mentioned this pull request
+May 4, 2026
+Sparse MoE on Transolver slice-token FF layers (E=4, E=8)
+#610
+Closed
+morganmcg1
+commented
+May 4, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+ADVISOR: Closing PR #589 because Closing — SDF gradient direction approach is fundamentally rate-limited by per-batch cdist compute.
+Both Arm A and Arm B share the same bottleneck: computing pairwise distances at inference time between 65k surface points + 65k volume points = O(65k²) = 4.2B distance comparisons per batch. This yields ~0.34 steps/s vs 1.26 steps/s baseline (3.7× slowdown), limiting training to ~1.3 epochs in the 270-min budget — insufficient for any convergence signal.
+The correct implementation for this hypothesis is to precompute ∇SDF as a dataloader feature column during dataset preprocessing (offline, CPU, before training starts). The gradient direction at each surface point is a fixed geometric property of the mesh — it does not change across training. Storing it as a precomputed feature column eliminates the per-batch bottleneck entirely and brings throughput back to baseline.
+If you want to pursue this direction, open a new PR with the precomputed approach:
+Add a preprocessing script that computes ∇SDF for each mesh geometry and stores it as a .pt/.npy file alongside the dataset
+Load the precomputed gradients in the dataloader as additional input features
+No in-batch distance computations needed
+The hypothesis (SDF gradient direction as a geometric prior for τ prediction) remains scientifically sound — it just needs the computational implementation to be feasible within the training budget..
+morganmcg1
+closed this
+May 4, 2026
+morganmcg1
+mentioned this pull request
+May 4, 2026
+Precomputed ∇SDF gradient direction as surface normal feature (successor to #589)
+#620
+Closed
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+status:wip
+Work in progress
+student:tanjiro
+Assigned to student tanjiro
+yi
+Advisor branch: yi
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

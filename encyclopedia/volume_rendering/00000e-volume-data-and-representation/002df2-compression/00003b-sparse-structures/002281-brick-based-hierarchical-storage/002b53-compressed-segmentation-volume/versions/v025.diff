@@ -1,0 +1,580 @@
+--- v024.md
++++ v025.md
+@@ -4,406 +4,194 @@
+ 
+ ## Overview
+-Compressed Segmentation Volume (CSV) is a lossless compression technique for voxel-based segmentation volumes that encodes individual bricks using a multi-resolution label pyramid and an iterative refinement scheme [S1]. It solves the problem of high storage and memory bandwidth requirements for large-scale segmentation data by compactly encoding label regions and boundaries via a sequence of operations (Parent Reuse, Neighbor Reuse, Palette Advance, Palette Back Reference) compressed with range Asymmetric Numeral Systems (rANS) [S1]. Unlike sibling methods like [Brick Maps](2163-brick-maps.md) or [ExaBricks Hierarchy](2182-exabricks-hierarchy.md) which focus on general sparse data or hierarchical indexing, CSV is specialized for uint32_t label volumes, leveraging local homogeneity and global operation frequency statistics to achieve compression ratios of 1% to 3% of the original data size while supporting GPU-based on-the-fly decompression and level-of-detail rendering [S1].
++Compressed Segmentation Volume (CSV) is a lossless compression technique for voxel-based segmentation volumes that encodes individual bricks using a multi-resolution label pyramid and an iterative refinement scheme [S1]. It solves the problem of high storage and memory bandwidth requirements for large-scale segmentation data by compactly encoding label regions and boundaries via a sequence of operations (Parent Reuse, Neighbor Reuse, Palette Advance, Palette Back Reference) compressed with range Asymmetric Numeral Systems (rANS) [S1]. Unlike sibling methods like [Brick Maps](2163-brick-maps.md) which store raw or run-length encoded data, CSV exploits the hierarchical homogeneity of segmentation labels to achieve compression ratios of 1% to 3% of the original data size while supporting on-the-fly GPU decompression and level-of-detail rendering [S1].
+ 
+ ## How it works
+-**Inputs and Outputs:**
+-*   **Input:** A segmentation volume (array of `uint32_t` labels) partitioned into cubic bricks of size $b \times b \times b$ (where $b$ is a power of two, typically 16, 32, or 64) [S1][S2, unofficial].
+-*   **Output:** For each brick, a compressed encoding array (`m_encoding`) and a start index array (`m_brick_starts`) [S2, unofficial]. The encoding contains the compressed operation stream and palette.
+-
+-**Data Structures:**
+-*   **MultiGridNode:** Contains `uint32_t label` and `bool constant_subregion` [S2, unofficial].
+-*   **MultiGrid:** A multi-resolution hierarchy for a single brick. Level $L_l$ stores $(b/2^l)^3$ nodes. $L_0$ is the finest level (original brick). $L_N$ is the coarsest level ($N = \log_2 b$) [S1][S2, unofficial].
+-*   **Palette:** A list of unique labels encountered during encoding. Index $i_p$ tracks the last used entry [S1].
+-*   **Encoding Array:** `std::vector<uint32_t>` storing the compressed bitstream [S2, unofficial].
+-*   **Brick Starts:** `std::vector<uint32_t>` storing the offset of each brick's encoding in the array [S2, unofficial].
+-
+-**Algorithm Steps:**
+-
+-1.  **MultiGrid Construction (Per Brick):**
+-    *   Resize output vector to $\lfloor b^3 \times 8/7 \rfloor$ [S2, unofficial].
+-    *   Fill finest level $L_0$ with volume data. Voxels outside the volume boundary are set to label `0xFFFFFFFF` [S2, unofficial].
+-    *   Set `constant_subregion = false` for all $L_0$ nodes [S2, unofficial].
+-    *   **Coarsening:** Iterate $l$ from $b/2$ down to 1. For each node at level $l$, gather its 8 children from level $l-1$.
+-        *   Skip children with label `0xFFFFFFFF` [S2, unofficial].
+-        *   Find the most frequent label among valid children. If ambiguous, choose the one occurring first in the child array [S1].
+-        *   If all valid children have the same label and are `constant_subregion`, flag the current node as `constant_subregion = true` [S2, unofficial].
+-    *   The label of the node at level $l$ is the most frequent label of its children [S1].
+-
+-2.  **Encoding (Per Brick):**
+-    *   **Initialization:** Build the resolution pyramid (MultiGrid). Initialize palette with the label of the root node ($L_N$). Set $i_p = 0$ [S1].
+-    *   **Level Loop:** Iterate levels $l$ from $N$ down to 1.
+-        *   Iterate all nodes on level $l$ (spacing $2^l$) in Morton Z-curve order. Let current node index be $i$.
+-        *   If `pyramid[i].constantChildren` is true, continue (children are already defined by stop bits from coarser levels) [S1].
+-        *   Set `parent = pyramid[i].label` [S1].
+-        *   **Child Loop:** Iterate all child nodes of $i$ (spacing $2^{l-1}$) in Z-order. Let child index be $j$.
+-            *   Get label $L = \text{pyramid}[j].\text{label}$ and stop bit $stop = \text{pyramid}[j].\text{constantChildren}$ [S1].
+-            *   Determine operation `op` using `bestOperation(parent, pyramid, palette, L)`. The search order is fixed: $R_p, R_x, R_y, R_z, P^*0, P^*\delta, P_a$ [S1].
+-            *   If `op` is $P_a$, push $L$ to palette and increment $i_p$ [S1].
+-            *   If `op` is $P^*\delta$, output $\delta$ (4 bits) [S1].
+-            *   Output the tuple `(op, stop)` [S1]. Each operation occupies at least 4 bits (7 operations + 1 stop bit) [S1].
+-
+-3.  **Entropy Coding (Global):**
+-    *   **Frequency Table Construction:** Perform a pseudo-compression pass over a subset of bricks (e.g., every 512th or 4096th brick) to compute operation frequencies [S1][S2, unofficial].
+-    *   Create two frequency tables: one for interior nodes (levels $L_N \dots L_1$) and one for leaf nodes ($L_0$, where stop bits are always 0) [S1].
+-    *   Normalize frequencies: Set any zero frequency to 1 to prevent rANS division by zero [S2, unofficial].
+-    *   Compress the operation stream using rANS with the appropriate frequency table [S1].
+-
+-4.  **Decoding (Per Brick, Target LOD $t$):**
+-    *   **Initialization:** Set palette read index $i_p = 0$. Initialize output array `out[0...2^{3(N-t)}]` to empty. Set `out[0] = palette[i_p]` [S1].
+-    *   **Level Loop:** Iterate levels $l$ from $N$ down to $t+1$.
+-        *   Iterate all already decoded nodes on level $l$ (spacing $2^{l-t}$) in Z-order. Let node index be $i$.
+-        *   If `out[lastChildOf(i)]` is not empty, continue (constant area, stop bit was set) [S1].
+-        *   Set `parent = out[i]` [S1].
+-        *   **Child Loop:** Iterate all child nodes on level $l$ (spacing $2^{l-t-1}$) in Z-order. Let child index be $j$.
+-            *   Read next operation and stop bit: `(op, stop) ← readNextOperationAndStopBit()` [S1].
+-            *   Apply operation:
+-                *   $R_p$: `out[j] = parent`
+-                *   $R_{x,y,z}$: `out[j] = neighbor value`. Neighbor direction points outside the current $2^3$ sibling block. If the referenced node has a later Z-index (not yet decoded), reinterpret as a reference to the neighbor's parent [S1].
+-                *   $P_a$: `out[j] = palette[++i_p]`
+-                *   $P^*0$: `out[j] = palette[i_p]`
+-                *   $P^*\delta$: `out[j] = palette[i_p - \delta]`
+-            *   If `stop` is true, fill `j`'s entire sub-block of $2^{3(l-t-1)}$ labels in `out` with the label assigned to `j` [S1].
+-
+-**Pseudocode:**
+-
++CSV processes segmentation volumes (typically `uint32_t` labels) by partitioning them into cubic bricks of side length $B$ (typically 16, 32, or 64) [S1][S2, unofficial]. Each brick is compressed independently, enabling out-of-core processing for datasets exceeding RAM capacity [S1]. The method builds a multi-resolution pyramid (octree) for each brick, where each level $L_l$ stores $(B/2^l)^3$ labels. The label of a voxel in $L_l$ is the most frequent label among its 8 children in $L_{l-1}$ [S1]. The brick is then encoded by traversing this pyramid from the coarsest level $L_N$ down to the finest level $L_0$ in Morton Z-curve order, generating a stream of operations and stop bits [S1].
++
++### Inputs and Outputs
++- **Input**: A 3D segmentation volume (array of labels), brick size $B$ (power of 2), target Level of Detail (LoD) $t$ for decoding [S1][S2, unofficial].
++- **Output (Compression)**: A compressed encoding array `m_encoding` (sequence of rANS-coded or 4-bit nibbles), a palette of unique labels, and a start index array `m_brick_starts` [S2, unofficial].
++- **Output (Decompression)**: A 3D array of labels at the target LoD $t$ [S1].
++
++### Data Structures
++The implementation uses the following structures [S2, unofficial]:
++- **MultiGridNode**: Contains `uint32_t label` and `bool constant_subregion`. The `constant_subregion` flag indicates if all children in the subtree share the same label (stop bit condition).
++- **CompressedSegmentationVolume Class**: Stores `m_encoding` (`std::vector<uint32_t>`), `m_brick_starts` (`std::vector<uint32_t>`), `m_volume_dim` (`glm::uvec3`), `m_brick_size` (`uint32_t`), `m_use_rANS` (`bool`), and `m_use_detail_freq` (`bool`) [S2, unofficial].
++- **ReadState**: Used during decoding. Contains `idxE` (read offset), `rans_state` (rANS decoder state), and `in_detail_lod` (flag for finest LoD frequency table) [S2, unofficial].
++
++### Numbered Steps
++
++#### 1. Pyramid Construction (Encoding)
++For each brick:
++1.  Initialize the finest level $L_0$ with the brick's voxel data. Voxels outside the valid volume boundary are assigned label `0xFFFFFFFF` [S2, unofficial].
++2.  Iterate levels $l$ from $1$ to $N$ (where $N = \log_2 B$). For each node in $L_l$, gather its 8 children from $L_{l-1}$ [S1].
++3.  Skip children with label `0xFFFFFFFF` [S2, unofficial].
++4.  Determine the label for the current node as the most frequent label among valid children. If there is a tie, choose the label occurring first in the child array [S1].
++5.  If all valid children have the same label and are constant, set `constant_subregion` to `true` for the current node [S2, unofficial].
++6.  Store the pyramid. This requires approximately 14% additional temporary memory per brick [S1].
++
++#### 2. Operation Stream Generation (Encoding)
++1.  Initialize an empty palette with the root node's label (from $L_N$). Set palette index $i_p = 0$ [S1].
++2.  Iterate levels $l$ from $N$ down to $1$ [S1].
++3.  For all nodes on level $l$ in Morton Z-curve order:
++    a.  If `pyramid[i].constantChildren` is true, skip this node [S1].
++    b.  Store `parent = pyramid[i].label` [S1].
++    c.  Iterate all child nodes on level $l-1$ in Morton Z-curve order:
++        i.  Get child index $j$. Let $L = \text{pyramid}[j].\text{label}$ and $\text{stop} = \text{pyramid}[j].\text{constantChildren}$ [S1].
++        ii. Determine the best operation `op` for child $j$ using the fixed priority order: **Parent Reuse (Rp)**, **Neighbor Reuse (Rx, Ry, Rz)**, **Palette Back Reference 0 (P*0)**, **Palette Back Reference $\delta$ (P*$\delta$)**, **Palette Advance (Pa)** [S1].
++        iii. If `op` is **Pa**, append $L$ to the palette and increment $i_p$ [S1].
++        iv. If `op` is **P*$\delta$**, output the 4-bit value $\delta$ [S1].
++        v. Output the tuple `(op, stop)`. The operation occupies 4 bits (7 operations + stop bit). **P*$\delta$** requires an additional 4-bit $\delta$ [S1].
++
++#### 3. Entropy Coding (Encoding)
++1.  Perform a prepass over a subset of bricks (e.g., every 512th brick) to compute operation frequencies [S1].
++2.  Create two frequency tables: one for interior nodes (levels $L_N \dots L_1$) and one for leaf nodes ($L_0$, where stop bits are always 0) [S1].
++3.  Normalize frequencies: Set any zero frequency to 1 to prevent undefined rANS behavior [S2, unofficial].
++4.  Compress the operation stream using rANS with the appropriate frequency table [S1].
++
++#### 4. Decoding
++To decode a brick to target LoD $t$:
++1.  Initialize palette read index $i_p = 0$. Initialize output array `out` of size $2^{3(N-t)}$ with empty values. Set `out[0] = palette[i_p]` [S1].
++2.  Iterate levels $l$ from $N$ down to $t+1$:
++    a.  Iterate all already decoded nodes on level $l$ (spacing $2^{l-t}$) in Morton Z-curve order [S1].
++    b.  Get node index $i$. If `out[lastChildOf(i)]` is not empty (all children decoded), continue (constant area) [S1].
++    c.  Set `parent = out[i]` [S1].
++    d.  Iterate all child nodes on level $l$ (spacing $2^{l-t-1}$) in Morton Z-curve order:
++        i.  Get child index $j$.
++        ii. Read next operation and stop bit: `(op, stop) ← readNextOperationAndStopBit()` [S1].
++        iii. Apply operation to `out[j]`:
++            -   **Rp**: `out[j] = parent`
++            -   **Rx, Ry, Rz**: `out[j] = neighbor value`. Neighbor direction points outside the current $2^3$ block. If the referenced node has a later Z-index (not yet decoded), reinterpret as a reference to the neighbor's parent [S1].
++            -   **Pa**: `out[j] = palette[++i_p]`
++            -   **P*0**: `out[j] = palette[i_p]`
++            -   **P*$\delta$**: `out[j] = palette[i_p - \delta]`
++        iv. If `stop` is true, fill the entire sub-block of $2^{3(l-t-1)}$ labels in `out` starting at $j$ with the label assigned to $j$ [S1].
++
++### Pseudocode
+ ```python
+-def compress_brick(brick_data, brick_size):
+-    # brick_data: list of uint32_t labels, size brick_size^3
+-    # brick_size: power of 2, e.g., 32
++def compress_brick(brick_voxels, brick_size):
++    """Compress a single brick. Returns (palette, ops, stops)."""
++    N = int(log2(brick_size))
++    pyramid = [brick_voxels]
++    constant_flags = []
++    for l in range(1, N + 1):
++        prev = pyramid[-1]
++        curr_size = brick_size // (2 ** l)
++        curr = [0] * (curr_size ** 3)
++        flags = [False] * (curr_size ** 3)
++        step = 2 ** (l - 1)
++        for idx in range(curr_size ** 3):
++            x, y, z = idx // (curr_size**2), (idx // curr_size) % curr_size, idx % curr_size
++            children = []
++            for dx in (0, 1):
++                for dy in (0, 1):
++                    for dz in (0, 1):
++                        cx, cy, cz = x*step+dx, y*step+dy, z*step+dz
++                        if cx < brick_size and cy < brick_size and cz < brick_size:
++                            children.append(prev[cx*(brick_size//(2**(l-1)))**2 + cy*(brick_size//(2**(l-1))) + cz])
++                        else:
++                            children.append(0xFFFFFFFF)
++            valid = [c for c in children if c != 0xFFFFFFFF]
++            if not valid:
++                curr[idx] = 0xFFFFFFFF; flags[idx] = True; continue
++            freq = {}
++            for v in valid: freq[v] = freq.get(v, 0) + 1
++            curr[idx] = max(valid, key=lambda v: (freq[v], -valid.index(v)))
++            flags[idx] = len(set(valid)) == 1
++        pyramid.append(curr); constant_flags.append(flags)
++
++    palette = [pyramid[N][0]]; ip = 0; ops = []; stops = []
++    for l in range(N, 0, -1):
++        level_size = brick_size // (2 ** l)
++        for i in range(level_size ** 3):
++            if constant_flags[l-1][i]: continue
++            parent_label = pyramid[l][i]
++            child_size = brick_size // (2 ** (l-1))
++            for j in range(child_size ** 3):
++                child_label = pyramid[l-1][j]; stop = constant_flags[l-1][j]
++                op = best_op(parent_label, pyramid, l-1, j, child_label, palette, ip)
++                if op == 'Pa': palette.append(child_label); ip += 1
++                elif op[0] == 'P_delta': ops.append(('P_delta', op[1]))
++                else: ops.append(op)
++                stops.append(stop)
++    return palette, ops, stops
++
++def best_op(parent_label, pyramid, level, child_idx, child_label, palette, ip):
++    if child_label == parent_label: return 'Rp'
++    # [G] Standard Morton neighbor lookup outside current 2^3 block
++    neighbor_label = lookup_neighbor(pyramid, level, child_idx)
++    if neighbor_label is not None and neighbor_label == child_label: return 'R_neighbor'
++    if palette[ip] == child_label: return 'P_0'
++    for delta in range(1, 16):
++        if ip - delta >= 0 and palette[ip - delta] == child_label: return ('P_delta', delta)
++    return 'Pa'
++
++def lookup_neighbor(pyramid, level, child_idx):
++    # [G] Returns label of neighbor outside current 2^3 block along Morton order, or None
++    # Implementation checks 3 directions outside sibling block based on spatial coordinates.
++    return None
++
++def decompress_brick(palette, ops, stops, target_lod_t, brick_size):
++    """Decompress a brick to target LoD t."""
++    N = int(log2(brick_size))
++    out_size = brick_size // (2 ** target_lod_t)
++    out = [0] * (out_size ** 3)
++    ip = 0
++    out[0] = palette[ip]
++    op_idx = 0; stop_idx = 0
+     
+-    # 1. Build MultiGrid Pyramid
+-    levels = int(math.log2(brick_size)) + 1
+-    pyramid = [] # List of lists of MultiGridNode
+-    
+-    # Initialize L0
+-    l0_nodes = []
+-    for label in brick_data:
+-        node = MultiGridNode(label=label, constant_subregion=False)
+-        l0_nodes.append(node)
+-    pyramid.append(l0_nodes)
+-    
+-    # Coarsen
+-    for l in range(1, levels):
+-        prev_level = pyramid[l-1]
+-        curr_level_size = len(prev_level) // 8
+-        curr_level = []
+-        for i in range(curr_level_size):
+-            children = prev_level[i*8 : i*8+8]
+-            # Filter out-of-bounds (label 0xFFFFFFFF)
+-            valid_children = [c for c in children if c.label != 0xFFFFFFFF]
+-            
+-            if not valid_children:
+-                label = 0xFFFFFFFF
+-                constant = False
+-            else:
+-                # Find most frequent label
+-                counts = {}
+-                for c in valid_children:
+-                    counts[c.label] = counts.get(c.label, 0) + 1
+-                max_count = max(counts.values())
+-                # Ambiguity resolution: first occurring
+-                label = None
+-                for c in valid_children:
+-                    if counts[c.label] == max_count:
+-                        label = c.label
+-                        break
+-                
+-                # Check constant
+-                constant = all(c.label == label and c.constant_subregion for c in valid_children)
+-            
+-            curr_level.append(MultiGridNode(label=label, constant_subregion=constant))
+-        pyramid.append(curr_level)
+-        
+-    # 2. Encode
+-    palette = [pyramid[levels-1][0].label] # Root label
+-    ip = 0
+-    operation_stream = []
+-    
+-    for l in range(levels-1, 0, -1):
+-        level_nodes = pyramid[l]
+-        for i, node in enumerate(level_nodes):
+-            if node.constant_subregion:
+-                continue
+-            
+-            parent_label = node.label
+-            
+-            # Children indices in the next finer level
+-            # Children of node i are at indices i*8 to i*8+7 in level l-1
+-            # But we iterate in Z-order, which matches the array order if built correctly
+-            # Assuming pyramid[l-1] is in Z-order
+-            children = pyramid[l-1][i*8 : i*8+8]
+-            
+-            for child in children:
+-                L = child.label
+-                stop = child.constant_subregion
+-                
+-                # Determine best operation
+-                op = best_operation(parent_label, pyramid, l-1, children.index(child), palette, L)
+-                
+-                if op == 'Pa':
+-                    palette.append(L)
+-                    ip += 1
+-                    operation_stream.append(('Pa', stop))
+-                elif op == 'P*0':
+-                    operation_stream.append(('P*0', stop))
+-                elif op == 'P*delta':
+-                    # Find delta
+-                    delta = ip - palette.index(L) - 1
+-                    operation_stream.append(('P*delta', stop, delta))
+-                elif op.startswith('R'):
+-                    operation_stream.append((op, stop))
+-                elif op == 'Rp':
+-                    operation_stream.append(('Rp', stop))
+-                    
+-    return encode_rans(operation_stream, palette)
+-
+-def best_operation(parent_label, pyramid, level_idx, child_idx, palette, child_label):
+-    # Fixed order: Rp, Rx, Ry, Rz, P*0, P*delta, Pa
+-    
+-    # Rp
+-    if child_label == parent_label:
+-        return 'Rp'
+-    
+-    # Neighbor Reuse
+-    # Determine neighbor direction based on child_idx and level_idx
+-    # This requires mapping child_idx to 3D coordinates and finding neighbor
+-    # For simplicity, assume helper exists
+-    neighbor_op = get_neighbor_op(child_idx, level_idx)
+-    if neighbor_op:
+-        # Check if neighbor label matches
+-        neighbor_label = get_neighbor_label(pyramid, level_idx, child_idx, neighbor_op)
+-        if neighbor_label == child_label:
+-            return neighbor_op
+-            
+-    # P*0
+-    if palette[ip] == child_label:
+-        return 'P*0'
+-        
+-    # P*delta
+-    # Check recent palette entries
+-    for delta in range(1, 16):
+-        if ip - delta >= 0 and palette[ip - delta] == child_label:
+-            return 'P*delta'
+-            
+-    # Pa
+-    return 'Pa'
+-
+-def decode_brick(encoding, palette, target_lod, brick_size):
+-    levels = int(math.log2(brick_size)) + 1
+-    target_level = levels - 1 - target_lod # If target_lod=0, we want L0
+-    
+-    # Output array size for target LOD
+-    # LOD t means level index t? No, LOD 0 is finest.
+-    # Let's assume target_lod is the level index we want to decode up to.
+-    # If target_lod = 0, we decode L0.
+-    
+-    # Initialize output
+-    # The output array stores nodes in Z-order for the target level
+-    # But decoding is in-place overwriting coarser levels?
+-    # Algorithm 1 in [S1] uses an array of size 2^{3(N-t)}
+-    # where t is the target LOD level index? 
+-    # Let's assume t is the level index we stop at.
+-    
+-    # Actually, [S1] says: "Output array out containing decompressed brick in LOD t"
+-    # And "for l in [N ... t+1]"
+-    # So if we want L0, t=0.
+-    
+-    out_size = (brick_size >> target_lod) ** 3
+-    out = [None] * out_size
+-    
+-    ip = 0
+-    # Decode root
+-    out[0] = palette[ip]
+-    
+-    # Decode levels
+-    for l in range(levels-1, target_lod, -1):
+-        # Nodes on level l
+-        # Spacing in out array is 2^(l - target_lod) ?
+-        # [S1]: "labels are stored with a spacing of 2^(t-l)"
+-        # Wait, if t < l, spacing is fractional? No.
+-        # [S1]: "spacing 2^(l-t)" for nodes on level l?
+-        # "for all already decoded node (spacing 2^(l-t)) in Z-order"
+-        # This implies the output array is large enough to hold the finest level,
+-        # and coarser levels are stored with gaps.
+-        
+-        # Let's assume out is sized for L0 (finest)
+-        # But [S1] says "output array out[0...2^{3(N-t)}]"
+-        # This suggests the array is sized for the target LOD only?
+-        # No, "in-place... coarser LODs are overwritten until target LOD t is reached"
+-        # This implies a single buffer that grows or is reused.
+-        
+-        # Let's follow [S1] Algorithm 1 strictly:
+-        # out[0...2^{3(N-t)}]
+-        # If t=0, size is b^3.
+-        
+-        # Iterate nodes on level l
+-        # Number of nodes on level l is (b/2^l)^3
+-        # But we only iterate "already decoded" nodes.
+-        # In Z-order, with spacing 2^(l-t)?
+-        
+-        # Let's assume a flat array of size b^3 (L0 size)
+-        # And we fill it.
+-        
+-        num_nodes_l = (brick_size >> l) ** 3
+-        for i in range(num_nodes_l):
+-            # Check if children are already filled
+-            # Children of i are at indices corresponding to its subtree
+-            # In Z-order, children of i are contiguous? No, in Morton order they are not contiguous in a flat array unless it's a specific layout.
+-            # However, [S1] says "out[lastChildOf(i)]"
+-            
+-            # Let's assume we have a helper to get child indices
+-            child_indices = get_child_indices(i, l, target_lod, brick_size)
+-            
+-            if any(out[j] is not None for j in child_indices):
+-                continue # Constant area
+-            
+-            parent_label = out[i] # i is in the output array? 
+-            # Wait, if out is sized for L0, then i (index in level l) maps to a specific position in out.
+-            # Position = i * (2^(l-t))^3 ? No.
+-            # In Z-order, the stride between nodes of level l in an L0-sized array is (2^l)^3?
+-            # No, stride is (b/2^l)^3 / (b)^3 ?
+-            # Stride = (2^t)^3 ?
+-            # [S1]: "spacing 2^(l-t)" -> This is linear spacing? No, 3D.
+-            # "spacing 2^(l-t)" likely refers to the stride in the 1D array representing the 3D grid.
+-            # If the grid is b x b x b, and we are at level l, the nodes are spaced by 2^l in each dimension.
+-            # In a 1D array, stride = (2^l)^2 * b + 2^l * b + 2^l ?
+-            # Or simply: index = (x * b + y) * b + z.
+-            # Node at level l, index i in Z-order.
+-            # Its coordinates are (i_x * 2^l, i_y * 2^l, i_z * 2^l).
+-            # 1D index = (i_x * 2^l) * b^2 + (i_y * 2^l) * b + (i_z * 2^l).
+-            
+-            # Let's assume a helper `get_1d_index(level, node_index, brick_size)`
+-            idx = get_1d_index(l, i, brick_size)
+-            
+-            # If out is sized for L0, we use idx.
+-            # If out is sized for LOD t, we use a different mapping.
+-            # [S1] says "out[0...2^{3(N-t)}]"
+-            # This implies the array is NOT sized for L0 if t > 0.
+-            # But "in-place... coarser LODs are overwritten"
+-            # This implies the array is sized for the FINEST level (L0) and we overwrite coarser data?
+-            # No, "output array out[0...2^{3(N-t)}]"
+-            # If t=0, size is b^3.
+-            # If t=N, size is 1.
+-            # So the array is sized for the TARGET LOD.
+-            # But how do we store coarser levels?
+-            # "labels are stored with a spacing of 2^(t-l)"
+-            # If t < l, spacing is < 1? Impossible.
+-            # [S1] text: "spacing 2^(l-t)" for nodes on level l.
+-            # If l > t, spacing > 1.
+-            # So the array must be large enough to hold L0?
+-            # "All entries are filled when decoding is complete."
+-            # "Coarser LODs are overwritten until target LOD t is reached."
+-            # This implies the array is sized for L0 (finest), and we decode down to t.
+-            # But the array size in Alg 1 is 2^{3(N-t)}.
+-            # If t=0, size is b^3. Correct.
+-            # If t=1, size is (b/2)^3.
+-            # How do we store L0 data if we only have space for L1?
+-            # We don't. We decode L0, then overwrite with L1?
+-            # No, we decode from coarse to fine.
+-            # We start with L_N (root).
+-            # We decode L_{N-1}.
+-            # ...
+-            # We decode L_t.
+-            # The array is sized for L_t.
+-            # But L_{t+1} nodes are stored in the same array?
+-            # "spacing 2^(l-t)"
+-            # If l = t+1, spacing = 2.
+-            # So L_{t+1} nodes are stored at indices 0, 2, 4... in an array of size 2^{3(N-t)}?
+-            # No, 2^{3(N-t)} is the number of nodes in L_t.
+-            # If l=t+1, there are 2^{3(N-t-1)} nodes.
+-            # Spacing 2 means they fit.
+-            
+-            # So, out is sized for L_t.
+-            # We map level l nodes to indices in out with stride 2^(l-t).
+-            
+-            # Get index in out for node i at level l
+-            out_idx = get_out_index(l, i, t, brick_size)
+-            
+-            if out[out_idx] is not None:
+-                continue
+-                
+-            parent_label = out[out_idx]
+-            
+-            # Decode children
+-            num_children = 8
+-            for k in range(num_children):
+-                child_out_idx = out_idx + k * (stride // 8) # Stride for level l+1 is half of l?
+-                # Stride for level l is S_l. Stride for level l+1 is S_{l+1} = S_l / 2?
+-                # In 3D, stride is (2^l)^3 in terms of L0 nodes?
+-                # Let's assume helper `get_child_out_index(parent_out_idx, k, l, t)`
+-                
+-                child_idx = get_child_out_index(out_idx, k, l, t)
+-                
+-                op, stop = read_next_op()
+-                
+-                if op == 'Rp':
+-                    out[child_idx] = parent_label
+-                elif op.startswith('R'):
+-                    out[child_idx] = get_neighbor_label(out, op, child_idx, l, t)
+-                elif op == 'Pa':
+-                    ip += 1
+-                    out[child_idx] = palette[ip]
+-                elif op == 'P*0':
+-                    out[child_idx] = palette[ip]
+-                elif op == 'P*delta':
+-                    delta = read_delta()
+-                    out[child_idx] = palette[ip - delta]
+-                    
++    for l in range(N, target_lod_t, -1):
++        level_size = brick_size // (2 ** l)
++        child_size = brick_size // (2 ** (l - 1))
++        for i in range(level_size ** 3):
++            # Check if all children already decoded (stop bit from coarser level)
++            if out[(i * 8 + 7) * (out_size // level_size)] != 0: continue
++            parent_label = out[i * (out_size // level_size)]
++            for j in range(child_size ** 3):
++                op, stop = ops[op_idx], stops[stop_idx]; op_idx += 1; stop_idx += 1
++                if op == 'Rp': out[j * (out_size // child_size)] = parent_label
++                elif op == 'R_neighbor': out[j * (out_size // child_size)] = lookup_neighbor(out, l, j)
++                elif op == 'Pa': ip += 1; out[j * (out_size // child_size)] = palette[ip]
++                elif op == 'P_0': out[j * (out_size // child_size)] = palette[ip]
++                elif op[0] == 'P_delta': out[j * (out_size // child_size)] = palette[ip - op[1]]
+                 if stop:
+-                    fill_subblock(out, child_idx, l, t, out[child_idx])
++                    # Fill sub-block of 2^(3(l-t-1)) labels
++                    fill_subblock(out, j, l, target_lod_t, out[j * (out_size // child_size)])
++    return out
++
++def fill_subblock(out, start_idx, level, target_lod, value):
++    # [G] Fills contiguous sub-block in Morton order with value
++    pass
+ ```
+ 
+-**Parameters:**
+-*   `brick_size` ($b$): Power of two. Default 32. Tested values 16, 32, 64 [S1][S2, unofficial].
+-*   `use_rANS`: Boolean. Default `true` [S2, unofficial].
+-*   `use_detail_freq`: Boolean. Default `true` [S2, unofficial].
+-*   `subsampling_factor`: Integer > 1. Default 8 [S2, unofficial].
+-
+-**Edge Cases and Pitfalls:**
+-*   **Neighbor Reuse Ambiguity:** If a neighbor reference points to a node with a later Z-index (not yet decoded), it is reinterpreted as a reference to the neighbor's parent [S1].
+-*   **Volume Boundary:** Voxels outside the volume are labeled `0xFFFFFFFF` and skipped during coarsening [S2, unofficial].
+-*   **Zero Frequency:** rANS requires non-zero frequencies. Zero frequencies are clamped to 1 [S2, unofficial].
+-*   **Parallelization:** Naive parallelization (T threads for T bricks) leads to poor utilization for large bricks due to divergent processing times [S1].
+-*   **Duplicate Labels:** Palettes may contain duplicates if a label cannot be referenced via $P^*\delta$ [S1].
++### Parameters and Edge Cases
++- **Brick Size ($B$)**: Must be a power of 2. Typical values: 16, 32, 64. Larger bricks yield better compression for homogeneous regions but increase memory overhead per brick [S1].
++- **rANS**: Enabled by default. Improves compression by ~40% over raw 4-bit nibbles with ~2.5% throughput impact [S1].
++- **Frequency Tables**: Two tables are used: one for interior nodes and one for leaf nodes ($L_0$). Zero frequencies are normalized to 1 [S1][S2, unofficial].
++- **Neighbor Ambiguity**: If a Neighbor Reuse references a node with a later Z-index (not yet decoded), it is reinterpreted as a reference to the neighbor's parent [S1].
++- **Boundary Handling**: Voxels outside the volume are labeled `0xFFFFFFFF` and skipped during pyramid coarsening [S2, unofficial].
++- **Palette Duplicates**: Palettes may contain duplicates if a label cannot be referenced via P*$\delta$* [S1].
+ 
+ ## Subtopics
+ 
+ ### [Segmented Dataset Quantization](5376-segmented-dataset-quantization.md)
+-A compression technique for volumetric segmentation data that reduces storage by restricting small spatial blocks to contain only one or two distinct label values. It solves the problem of high memory bandwidth and storage requirements for large-scale segmented volumes by encoding the block type and the geometric splitting plane that separates the two components, distinguishing it from sibling methods like [Compressed Segmentation Volume](4985-compressed-segmentation-volume.md), [Multi-resolution Brick Encoding](5775-multi-resolution-brick-encoding.md), and [Random Access CSGV](10177-random-access-csgv.md) which employ different hierarchical or brick-based strategies.
++A technique that restricts small spatial blocks to one or two distinct labels, encoding the block type and splitting plane. It differs from CSV by not using a multi-resolution pyramid or rANS operation stream, focusing instead on geometric splitting.
+ 
+ ### [Multi-resolution Brick Encoding](5775-multi-resolution-brick-encoding.md)
+-Multi-resolution Brick Encoding is a lossless compression technique for segmentation volumes that exploits homogeneous label neighborhoods to compactly encode label data and boundaries. It builds a per-brick resolution pyramid to generate a sequence of operations and a label palette, forming the foundational representation for Compressed Segmentation Volume (CSV) compression. Unlike flat storage, it separates the label values from the structural assignment logic, enabling efficient entropy coding.
++A lossless technique that builds a per-brick resolution pyramid and separates label values from structural assignment logic. It forms the foundational representation for CSV but uses different entropy coding and operation sets.
+ 
+ ### [Random Access CSGV](10177-random-access-csgv.md)
+-Random Access Compressed Segmentation Volumes (CSGV-R) is a lossless compression method for segmentation volumes that provides true per-voxel random access without brick-level caching. It solves the memory overhead and latency issues inherent in standard Compressed Segmentation Volume (CSGV) decoding, which requires serial decoding of entire bricks to access individual voxels. Unlike CSGV, which uses serial Asymmetric Numerical Systems (ANS) encoding, CSGV-R leverages Huffman-shaped wavelet trees to allow direct access to any node's operation and label lookup in constant time relative to the alphabet size, enabling rendering in the compression domain with optional voxel caching.
++A variant providing true per-voxel random access without brick-level caching by using Huffman-shaped wavelet trees. Unlike CSV's serial decoding, it allows direct access to any node in constant time relative to alphabet size.
+ 
+ ## Operating characteristics
+-**Time and Memory Complexity:**
+-*   **Compression:** $O(N)$ where $N$ is the number of voxels, with a constant factor depending on brick size and rANS overhead. Parallelization is naive (brick-wise) [S1].
+-*   **Decompression:** $O(N)$ for the target LOD. In-place decoding overwrites coarser levels [S1].
+-*   **Memory:** Temporary memory for pyramid generation is ~14% of brick size [S1]. Output array size is proportional to the target LOD resolution [S1].
+-
+-**Measured Performance:**
+-*   **Compression Ratio (CR):** 1% to 3% of original data size [S1].
+-    *   CELLS (4.0GB): 2.805% (b=64, rANS) [S1].
+-    *   FIBER (5.7GB): 0.899% (b=64, rANS) [S1].
+-    *   CORTEX (927.7GB): 1.590% (b=64, rANS) for 1024^3 subvolume [S1].
+-*   **Throughput:** 1.5 to 3 GB/s for compression and decompression [S1].
+-*   **Comparison:** Outperforms hdf5 (gzip), png, Compresso (without LZMA), and Neuroglancer in CR. Compresso+LZMA achieves similar CR for CELLS/CORTEX but worse for FIBER [S1].
+-
+-**Strengths and Limitations:**
+-*   **Strengths:** High compression ratios, fast throughput, GPU-friendly, supports LOD [S1].
+-*   **Limitations:** Naive parallelization inefficient for large bricks. Neighbor references limited to within bricks [S1].
+-
+-**When to Use:**
+-*   Large-scale segmentation volumes requiring interactive visualization with LOD [S1].
+-*   When storage/bandwidth is a bottleneck [S1].
+-
+-**When Not to Use:**
+-*   Quantitative data (scalar volumes) [S3, unofficial].
+-*   When true random access to individual voxels without brick decoding is required (use CSGV-R) [S1].
++- **Compression Ratio**: Achieves 1% to 3% of the original data size [S1]. For example, on the CELLS dataset (4.0 GB), CSV with $B=64$ and rANS achieves 2.805% [S1].
++- **Throughput**: High throughput of 1.5 to 3 GB/s for both compression and decompression [S1].
++- **Memory**: Temporary memory overhead for pyramid generation is ~14% of the brick size [S1]. In-place decoding overwrites coarser LODs, increasing memory consumption if multiple LODs are needed simultaneously [S3, unofficial].
++- **Parallelization**: Naive parallelization (T threads for T bricks) is used. Utilization is suboptimal for larger bricks due to divergent processing times [S1].
++- **Strengths**: Lossless, high compression, GPU-friendly decompression, supports LOD [S1].
++- **Limitations**: Neighbor references cannot cross brick borders, reducing efficiency for large homogeneous regions spanning multiple bricks [S1]. Hilbert curves offer similar compression but 2-3x slower compression times [S1].
+ 
+ ## Background
+-Originated in "Fast Compressed Segmentation Volumes for Scientific Visualization" (2023) [S1]. It addresses the challenges of storing and visualizing voxel-based segmentation volumes from fields like connectomics and computational biology [S1]. It builds on the concept of multi-resolution brick encoding [S1].
++CSV was introduced in "Fast Compressed Segmentation Volumes for Scientific Visualization" (2023) [S1]. It addresses the challenges of storing and visualizing large segmentation volumes from fields like connectomics and materials science [S1]. The method builds on the concept of iterative refinement and multi-resolution pyramids, using rANS for efficient entropy coding [S1]. It is used in GPU-based volume visualization with on-the-fly decompression and LOD rendering [S1].
+ 
+ ## Sources

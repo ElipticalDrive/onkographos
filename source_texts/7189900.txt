@@ -1,0 +1,1202 @@
+LargeGS: Efficient Gaussian Splatting Training
+for Large-Scale UAV Scene Reconstruction
+Lin Chen1,2
+Yuhang Guo1,2
+Zhenyu Xia1,2
+Pengcheng Han1,2
+Shuhui Bu1,2,∗
+1 School of Aeronautics, Northwestern Polytechnical University, Xi’an 710072, China
+2 National Key Laboratory of Aircraft Configuration Design, Xi’an 710072, China
+∗ Correspondence: bushuhui@nwpu.edu.cn
+arXiv:2612.23870v1 [cs.CV] 15 Dec 2026
+Abstract
+Aerial surveys acquired by unmanned aerial vehicles (UAVs) can contain thousands of
+overlapping photographs. Reconstructing a large scene from these images with 3D Gaussian
+splatting enables interactive inspection from new viewpoints, but training can exceed the
+memory of a single graphics processing unit (GPU). Keeping appearance parameters and
+optimizer states in host memory alleviates this constraint at the cost of frequent data transfers
+and repeated copying. We propose LargeGS, a view-adaptive training pipeline that uses
+the Gaussians selected for each camera to organize appearance transfers and size temporary
+rendering buffers. Within this pipeline, a factored spherical harmonic gradient representation
+allows the host optimizer to update 48 color coefficients per Gaussian from six values per view.
+During density control, a lineage-based refinement algorithm tracks how Gaussians inherit
+appearance and rebuilds the higher-order appearance tables only once per refinement event.
+We evaluated LargeGS on two real UAV surveys from Mill19 and four synthetic configurations
+from MatrixCity. LargeGS trained 1.53 to 2.11 times as fast as a baseline using the same host
+offloading policy. Both systems produced similar image quality on held-out views. On Mill19
+Building, training time fell from 59.7 to 28.3 minutes while mean peak GPU memory remained
+below 4.3 GiB. The number of Gaussians selected by individual cameras varied ninefold within
+this survey, even at a fixed resolution. This variation helps explain why the total population
+alone cannot predict the communication required for a view. On the larger synthetic aerial
+scene, LargeGS trained a model with 29.9 million Gaussians on a workstation where GPU-only
+training ran out of memory, at the cost of higher host memory use than the offloaded baseline.
+Keywords: UAV remote sensing; large-scale 3D reconstruction; 3D Gaussian splatting; novel
+view synthesis; host offloading
+1
+Introduction
+Remote sensing with unmanned aerial vehicles (UAVs) provides detailed views of terrain and built
+structures across large areas. A single survey can contain thousands of overlapping photographs
+acquired along successive flight lines [1]. For visual inspection, an analyst may want to follow
+a road across several images or examine a slope from a viewpoint between camera positions.
+Reconstructing the scene with 3D Gaussian splatting (3DGS) makes it possible to render such
+views interactively [2, 3].
+The challenge is to train a single model that covers the entire survey on the available hardware.
+Overlap between adjacent photographs supports camera registration, yet each photograph observes only a fraction of the scene. The trainer updates the model from one view at a time while
+retaining parameters and optimizer states for surfaces across all flight lines. As density control
+adds Gaussians to represent finer detail, the memory required for this persistent state can grow far
+beyond that of the initial point cloud.
+On the Mill19 Building survey, for example, training starts from 1.99 million points reconstructed by structure from motion (SfM) and ends with nearly eight million Gaussians. At this
+scale, storing 48 spherical harmonic (SH) color coefficients, opacity and two Adam moments per
+parameter requires about 4.7 GB in single precision. Geometry, gradients and rendering buffers
+1
+require additional space. On the larger MatrixCity aerial configuration [4], our GPU-only trainer
+ran out of memory on a 48 GB GPU as density control expanded the optimizer state.
+One way to fit larger scenes on a single GPU is to keep the appearance parameters and their
+optimizer states in host memory. GS-Scale [5] keeps geometry on the GPU and transfers only
+the appearance rows selected for the current camera. On Building, this reduces mean peak GPU
+memory from 11.34 GiB for GPU-only training in gsplat [6] to 4.27 GiB. Yet the same 30,000 updates
+take 59.7 minutes instead of 25.5. This tradeoff raises a question: How much of the data moved during
+training is actually needed to update appearance?
+The cost of offloading varies from one photograph to the next. The number of Gaussians
+selected for a view determines how much appearance data the renderer needs, while their projected
+footprints determine how much temporary storage it requires. Even after selection, the GPU
+returns a separate gradient for each SH coefficient, although all coefficients of a Gaussian share the
+same viewing direction and color derivatives. Density control introduces another source of data
+movement: cloning, splitting and pruning can each copy the entire set of higher-order coefficients
+and their optimizer states, even for Gaussians whose appearance never changes during those edits.
+We propose LargeGS, a system that accelerates large-scale 3DGS training on a single GPU
+while keeping appearance parameters and their optimizer states in host memory (Figure 1). Our
+key observation is that a compact description of an update can replace much of the data transferred
+or copied during training. Our main contributions are as follows:
+• We design a view-adaptive training pipeline for large outdoor scenes on a single GPU. The
+pipeline coordinates the transfer of selected appearance parameters with workload-balanced
+rendering and adapts temporary GPU storage to the current view. This reduces training time
+while keeping the full appearance model and its optimizer states in host memory.
+• We propose a factored SH gradient representation that reduces GPU-to-CPU communication
+without sacrificing the model’s capacity to represent view-dependent color. At SH degree
+three, the CPU optimizer can update all 48 coefficients of each Gaussian from just six values
+per view.
+• We introduce a lineage-based refinement algorithm that eliminates repeated copies of
+appearance data during density control. By tracking how Gaussians inherit appearance
+across successive edits, we reorganize higher-order coefficients and their optimizer states
+only once per refinement event.
+GPU: geometry and rendering
+UAV image and
+camera pose
+Select Gaussians
+for this view
+Size buffers, render
+and differentiate
+Appearance
+SH
+factors
+Selected IDs
+CPU: appearance and optimizer states
+Lineage-based
+refinement
+Full appearance
+model
+Factored SH gradients
+CPU optimizer
+Updated parameters
+Figure 1: LargeGS training for a single survey model. Each view requires only a subset of appearance
+parameters on the GPU. Solid arrows show the per-view update, including the return of SH gradient
+factors. Dashed arrows show how periodic refinement reorganizes the appearance model in host memory.
+We evaluate LargeGS on two UAV surveys from Mill19 and examine how the number of
+Gaussians selected by a camera varies within and between surveys. Relative to GS-Scale, LargeGS
+2
+reduced training time from 59.7 to 28.3 minutes on Building and from 44.3 to 23.1 minutes
+on Rubble at similar overall image quality. Four synthetic MatrixCity configurations extend
+the evaluation to larger initial point clouds and different viewing geometries. Across all six
+configurations, LargeGS achieved 1.53–2.11× speedups over GS-Scale. On the larger MatrixCity
+aerial configuration, where GPU-only training ran out of memory, LargeGS finished with 29.9
+million Gaussians and a mean peak GPU footprint of 10.54 GiB.
+2
+Related Work
+2.1
+Large-Scale Reconstruction from Aerial Imagery
+In an aerial survey, neighboring photographs often share much of their content, whereas images
+acquired at opposite ends of the survey may have little in common. This locality makes spatial
+partitioning a natural way to scale neural radiance fields [7]. Mega-NeRF assigns observations
+to spatially specialized networks for large aerial captures [1], while Block-NeRF trains separate
+radiance fields for blocks of an urban environment [8].
+With explicit Gaussians, partitioning also determines which cameras supervise each group
+of primitives. VastGaussian assigns cameras and points to cells using visibility and merges the
+cells after optimization [9]. HUG combines visibility-based partitioning with hierarchical training
+for aerial scenes [10]. A related question is how much detail to render at a given distance. Kerbl
+et al. [11] consolidate independently trained regions into a hierarchy, while CityGaussian uses a
+global scene prior for training and selects levels of detail by block at rendering time [12].
+The reconstruction objective depends on the intended remote sensing product [3]. CityGaussianV2 uses depth regression and a modified densification rule to improve surface reconstruction [13]. ARSGaussian uses airborne LiDAR to constrain the growth of Gaussians [14], and
+Yan et al. [15] adapt density control and orthographic rendering for UAV orthophoto generation.
+We focus on perspective inspection from new viewpoints. We train one model per survey from
+registered images and measure the time and memory needed to achieve comparable image quality
+at withheld camera poses.
+2.2
+Model Size and Training Memory
+The size of a saved model and the peak memory needed to train it are different constraints.
+LightGaussian prunes a trained model, distills its view-dependent color into a lower SH degree
+and quantizes the result [16]. Reducing the number of stored coefficients can also begin during
+optimization. Papantonakis et al. [17] adapt the number of SH bands to individual Gaussians and
+combine this with pruning and quantization. These approaches reduce the amount of data needed
+to store and transmit the reconstructed scene.
+Other methods directly constrain the model during training. Taming 3DGS guides densification toward a prescribed population [18], Speedy-Splat integrates pruning with more precise
+localization of projected Gaussians [19], and ContraGS trains a codebook representation without
+requiring fewer primitives [20]. LargeGS instead reduces the data needed to update a given model.
+For example, a Gaussian can retain all 48 degree-three color coefficients even when the optimizer
+receives only six values describing their gradients.
+2.3
+Distributed Training and Host Offloading
+When the training state exceeds the capacity of one GPU, a system can distribute the work
+across devices. DOGS trains local models and enforces agreement on Gaussians shared across
+blocks [21]. Grendel partitions the parameters and image computation of a single model across
+GPUs, exchanging the Gaussians needed by each pixel partition [22]. On a single workstation with
+one GPU, host memory provides an alternative place to store parameters and optimizer states.
+3
+The benefit of host offloading depends on which parameters the next update will access. ZeROOffload moves optimizer computation and state to the CPU to reduce GPU memory use during
+neural network training [23]. For sparsely accessed embedding tables, ScratchPipe uses upcoming
+requests to prefetch the needed entries [24]. In 3DGS, camera pose and the evolving geometry
+determine which Gaussians enter each view. Density control can also change the identity and
+order of the stored entries.
+GS-Scale keeps geometry on the GPU for frustum culling and stores appearance parameters
+and their Adam moments on the CPU. It forwards selected parameters for the next view and
+defers updates to reduce unnecessary host accesses [5]. CLM exploits overlap between views:
+it schedules microbatches to reuse Gaussians in GPU memory and starts the CPU update for a
+Gaussian after its last use in a batch [25].
+View selection and caching reduce the number of Gaussians transferred and the frequency of
+those transfers. LargeGS addresses two costs that remain. For each selected Gaussian, it reduces
+the amount of gradient data returned to the CPU. During density control, it reduces the number of
+times the CPU copies appearance data across successive edits.
+2.4
+Efficient Differentiable Rendering
+The projected footprint of a Gaussian determines how many image tiles it intersects and how
+many pixels contribute to its gradient. FlashGS uses precise intersection tests to avoid redundant
+tile assignments and adapts scheduling to the projected footprint [26]. During backpropagation, DISTWAR combines gradient contributions within a warp to reduce contention on atomic
+updates [27].
+FasterGS [28] divides each tile’s depth-ordered list of Gaussians into groups for parallel processing. Its backward pass accumulates pixel contributions for each Gaussian and then evaluates
+parameter gradients in parallel across Gaussians. This separation provides a natural point to
+reduce communication: once the GPU has accumulated the color derivatives, it can send them to
+the host before expanding them into SH coefficient gradients. LargeGS implements this transfer
+using the FasterGS rasterizer and the training infrastructure of gsplat [6].
+3
+Materials and Methods
+3.1
+View Locality and Model Growth in Aerial Surveys
+The final LargeGS model of Mill19 Building contains nearly eight million Gaussians. At the same
+image resolution, one held-out camera selects about 150,000 of them, while another selects 1.35
+million (Figure 6). An update from the second view would therefore require about nine times as
+much SH gradient data as an update from the first, even though both views use the same model.
+Let Mt denote the number of Gaussians selected by frustum culling for image t and Nt the
+total number in the model. At a fixed SH degree, the GPU returns gradient data for Mt Gaussians.
+Density control can instead require the CPU to reorganize appearance data for all Nt Gaussians,
+including those outside the current view. Even splitting a few Gaussians can trigger a full copy of
+the appearance tables.
+This distinction motivates two ways to reduce data movement: send fewer values per selected
+Gaussian and rebuild the full appearance tables fewer times during refinement.
+The largest component of the model describes how color varies with viewing direction. For
+Gaussian i and color channel c, the color before clamping is [2]
+c˜︁ic (di ) = 12 +
+K l −1
+∑ sikc Yk (di ),
+K l = ( l + 1)2 ,
+(1)
+k =0
+where di points from the camera to the Gaussian center, sikc is a learned coefficient and Yk is a real
+spherical harmonic basis function. At degree l = 3, each Gaussian has 48 color coefficients. Three
+4
+describe its direction-independent color and the other 45 describe its appearance from different
+viewpoints.
+Table 1: Persistent storage per Gaussian at SH degree three. Each parameter and its two Adam moments
+use single precision.
+Field
+Parameters
+Bytes
+Opacity
+Constant color
+Higher-order color
+Geometry
+1
+3
+45
+10
+12
+36
+540
+120
+Total
+59
+708
+Location
+CPU
+CPU
+CPU
+GPU
+The higher-order coefficients and their Adam moments account for 540 of the 588 bytes of
+appearance data per Gaussian (Table 1). At 30 million Gaussians, these values alone occupy
+16.2 GB. Storing them on the CPU frees GPU memory, but the cost of accessing them depends on
+the operation. A single image produces gradients for the selected Gaussians. A refinement that
+splits even a small fraction of the model can force the trainer to rebuild the entire table.
+3.2
+View-Adaptive Training Pipeline
+Selecting Gaussians for a camera view requires their geometry but not their color or opacity. We
+therefore keep geometry on the GPU and store appearance parameters and their Adam moments
+in host memory. While the GPU computes gradients for the current image, the CPU prepares the
+next view by predicting and transferring only the appearance parameters of the Gaussians selected
+for that camera [5].
+LargeGS also uses this selection to size the temporary buffers for rendering (Figure 1). The
+number of selected Gaussians determines how many appearance values to transfer, but the storage
+needed by the workload-balanced rasterizer [28] depends on how many image tiles their projected
+footprints intersect. We use the selected population as an initial estimate and expand the buffers if
+the view generates more intersections than expected. This avoids reserving the maximum capacity
+for every view.
+Splitting or removing a Gaussian can change the indices of other Gaussians. To keep each
+gradient associated with the Gaussian that produced it, LargeGS completes pending updates
+before refinement and repeats selection for the next camera on the revised model.
+3.3
+Factored SH Gradient Representation
+3.3.1
+What a Single View Determines
+A Gaussian may cover thousands of pixels across several image tiles, yet its color depends on
+a single viewing direction. Once the renderer has accumulated the pixel contributions, the SH
+gradients of different Gaussians can be computed independently. We use this independence to
+move the expansion of SH gradients from the GPU to the CPU optimizer.
+Let gic = ∂L/∂˜︁
+cic denote the accumulated color derivative for Gaussian i and channel c,
+including the effect of clamping. Differentiating Equation 1 gives
+∂L
+= Yk (di ) gic ,
+∂sikc
+H i = y ( d i ) gT
+i ,
+(2)
+where y(di ) contains the Kl active basis values and gi contains the three color derivatives. The
+Kl × 3 gradient matrix Hi has rank at most one. Moreover, the CPU can recover the entire basis
+vector from the three components of di . The GPU therefore needs to send neither the matrix nor
+the basis vector.
+5
+GPU
+Explicit
+Factored
+Evaluate all
+SH gradients
+Retain gi and di
+Transfer per Gaussian
+48 values (192 B)
+6 values (24 B)
+CPU
+Write gradient
+table
+Read table
+and update
+Reconstruct gradients
+inside the optimizer
+Figure 2: Two ways to update the same 48 SH coefficients for one view. Each square represents one FP32
+value. The factored representation transfers three color derivatives (blue) and three direction components
+(green). Reconstructing the gradients inside the optimizer also eliminates a write and a read of the
+expanded gradient table.
+At degree three, an explicit return requires 16 × 3 floating-point values per Gaussian. LargeGS
+sends just gi and di , reducing the SH gradient transfer for a view from 192Mt to 24Mt bytes in
+single precision (Figure 2). At degree zero the constant basis needs no direction, so only the three
+color derivatives cross the interface. These counts exclude opacity and row indices.
+We retain the viewing direction from the forward pass and compute the contribution of color
+to position gradients on the GPU. The six-value representation applies to a single view. If multiple
+cameras contribute to the same update, their directions generally differ, so the optimizer must sum
+the corresponding outer products before applying Adam.
+3.3.2
+Reconstructing Gradients inside the Optimizer
+Transferring six values instead of 48 solves only part of the problem. Expanding the factors into
+a dense gradient table on the CPU would first write and then read 192 bytes for each selected
+Gaussian at degree three. For a view selecting one million Gaussians, these two accesses amount
+to 384 MB of logical reads and writes, compared with 168 MB saved across the GPU–CPU link. The
+two costs depend on different memory systems.
+LargeGS parallelizes the appearance update across Gaussians on the CPU. Each worker evaluates Equation 2 for its assigned Gaussians and uses the resulting gradients immediately in the
+Adam update. This avoids writing and rereading a shared coefficient-gradient table while retaining the same trainable coefficients and moments. The GPU computes and applies the geometry
+updates separately.
+A Gaussian outside the current view receives no gradient from the image, but its previous
+Adam moments can still change its appearance [29]. When a deferred update is due for such a
+Gaussian, the CPU optimizer uses a zero current gradient rather than skipping the update [5]. No
+gradient data need to cross the GPU–CPU link for that Gaussian.
+3.4
+Lineage-Based Refinement
+Density control changes the population of Gaussians by cloning, splitting and pruning. A conventional implementation rebuilds contiguous parameter and optimizer tables after each edit.
+A Gaussian can therefore be copied several times before the next image is rendered, even if it
+survives the entire sequence unchanged.
+Our approach relies on a distinction between geometry and appearance. A split changes
+geometry immediately, but each child inherits its higher-order SH coefficients from a single parent.
+The strategy we use chooses edits without inspecting these coefficients or their moments. We can
+6
+therefore apply the edits to geometry while recording the origin of each Gaussian’s appearance.
+Only the final population needs a new set of appearance tables (Figure 3).
+Initial model
+Split A
+Clone B
+Prune C
+Repeated
+copying
+A
+B
+C
+A
+B
+C B∗
+B
+C B∗ A∗ A∗
+B B∗ A∗ A∗
+Lineage-based
+refinement
+A
+B
+C
+A
+B
+C B∗
+B
+C B∗ A∗ A∗
+B B∗ A∗ A∗
+Source and reset flag only
+Figure 3: Tracing appearance through three edits. Letters identify the original Gaussian. Tall blocks contain
+higher-order coefficients and Adam moments; short blocks record only lineage. An asterisk marks a new
+Gaussian whose moments start at zero. The original B and its clone therefore share coefficients but not
+optimizer history. Both methods produce the same final tables.
+3.4.1
+Preserving Coefficients and Optimizer History
+A Gaussian and its clone initially have the same color coefficients but different optimizer histories.
+The original retains its Adam moments, whereas the clone starts with zero moments. To preserve
+both outcomes, we define the lineage of an output Gaussian j after edit r as a source index sr ( j) in
+the original model and a flag br ( j) indicating whether its moments must be reset.
+Initially s0 ( j) = j and b0 ( j) = 0. Let pr ( j) be the input Gaussian that supplies the coefficients of
+output j, and let zr ( j) indicate that the edit creates a new Gaussian. Each edit updates the lineage
+by composition:
+sr ( j) = sr−1 ( pr ( j)),
+(3)
+br ( j) = br−1 ( pr ( j)) ∨ zr ( j).
+Pruned Gaussians have no output. A surviving Gaussian retains both its source and reset flag. A
+child inherits the same source but sets the flag, which stays set even if later edits move that child
+to a different position. This rule also covers a child that is itself split within the same refinement
+event.
+Let W contain the original 45 higher-order coefficients per Gaussian and M, V their two Adam
+moments. After the last edit J, LargeGS constructs the three output tables directly:
+Wj′ = Ws J ( j) ,
+M′j = (1 − b J ( j)) Ms J ( j) ,
+(4)
+Vj′ = (1 − b J ( j))Vs J ( j) .
+Each step of Equation 3 preserves the source of the copied coefficients and records every reset that
+repeated copying would apply. Equation 4 therefore gives the same higher-order state for a fixed
+sequence of edits. This argument would not apply to an operation that blends appearance from
+several parents or uses intermediate SH values to decide which Gaussians to prune.
+3.4.2
+Cost of Repeated Copies
+Let Nr be the population after edit r. Counting only writes of higher-order coefficients and
+moments, the two approaches require
+J
+Bcopy = 540 ∑ Nr ,
+Blineage = 540NJ
+r =1
+7
+bytes.
+(5)
+For three edits of roughly equal population N, the method avoids two intermediate outputs
+totaling approximately 1080N bytes. To apply the same edits to the source indices and reset flags,
+we use three temporary arrays of three double-precision values per Gaussian, totaling 72 bytes per
+Gaussian. When an event rebuilds the tables only once, there is no intermediate copy to eliminate.
+The original and final tables can coexist during reconstruction, so fewer writes need not imply
+lower peak host memory.
+3.5
+Precision and Scheduling
+LargeGS uses the same allocation policy for every scene. We initially allow eight tile intersections
+per selected Gaussian, rounding the total up to a power of two between 216 and 226 entries.
+Subsequent views start with at least the last successful capacity. If the buffer overflows, the
+renderer doubles its capacity up to the same limit and repeats preprocessing rather than dropping
+contributions.
+The CPU stores all appearance parameters and Adam moments in single precision. We use
+half precision only when transferring the selected higher-order coefficients to the GPU, reducing
+their size from 180 to 90 bytes per Gaussian. The renderer converts them back to single precision.
+Opacity, constant color and the gradient factors remain in single precision. We transfer eight-bit
+images in their original format [30] and normalize them on the GPU. This requires one byte per
+color channel instead of four for normalized single-precision pixels.
+To overlap host processing with GPU computation, the trainer prepares the next view while
+differentiating the current image. The predicted appearance and the geometry used for selection
+can therefore precede the latest update. This one-step lookahead and coefficient rounding can
+affect the training trajectory. We assess their combined impact with the other system changes by
+evaluating held-out views after training.
+3.6
+Datasets and Experimental Design
+We use two UAV surveys from Mill19 [1] to study the time required to reconstruct large outdoor
+scenes. Building covers an elongated structure and adjoining roads. Rubble includes irregular
+piles of material and exposed terrain. The surveys have similar initial point counts and the same
+image resolution (Table 2), but their Gaussian populations grow at different rates. This allows us
+to examine how the cost of maintaining appearance changes as the models develop.
+Table 2: Images and initial Gaussian populations. The MatrixCity aerial configurations use the same
+camera poses but different point clouds and resolutions.
+Dataset
+Configuration
+Initial Gaussians
+Image size
+Train/test images
+Mill19
+Building
+Rubble
+1,988,574
+2,072,189
+1152 × 864
+1152 × 864
+1920/20
+1657/21
+Aerial-small
+Aerial-large
+Street-small
+Street-full
+2,220,135
+15,540,941
+4,402,960
+36,171,332
+1600 × 900
+1920 × 1080
+1000 × 1000
+1000 × 1000
+5508/113
+5508/113
+40/10
+6923/142
+MatrixCity
+We order the registered Mill19 photographs by filename and hold out every 97th image on
+Building and every 83rd on Rubble, starting with the first. We downsample the images by
+four along each axis and rescale the camera intrinsics. All methods use the supplied COLMAP
+reconstruction [31], including the registered camera poses, but exclude the held-out images from
+photometric training.
+Four configurations of the same synthetic city in MatrixCity [4] extend the comparison to larger
+initial models and different viewing geometries. The aerial pair varies both resolution and point
+8
+count. The street pair holds resolution fixed while expanding from a 50-frame subset to the full
+sequence. Within each configuration we use the same initial point cloud and image sequence for
+all methods.
+3.7
+Comparison Protocol
+We compare LargeGS with optimized GS-Scale [5], which uses the same placement of appearance
+and geometry, and with GPU-only 3DGS in gsplat [2, 6]. The first comparison measures training
+speed under the same offloading policy. The second quantifies the memory and throughput
+tradeoff when the full model fits on the GPU. We record out-of-memory failures at the original
+resolution and point count.
+All methods train for 30,000 updates with one image per update. We increase the SH degree
+from zero to three in steps of one every 1000 updates. The loss combines 0.8L1 and 0.2(1 − SSIM).
+Initial position and scale learning rates are 8 × 10−6 and 0.0025 for Building and MatrixCity, and
+1.6 × 10−5 and 0.005 for Rubble. Density control runs at 100-step intervals between steps 500 and
+15,000, with opacity resets every 3000 steps.
+We use a Ryzen 9 9950X, 123 GiB of host memory and an RTX 4090 modified to 48 GB, with
+PyTorch 2.2.0, CUDA 12.1 and 16 OpenMP threads. On the AMD host, we rebuild the GS-Scale CPU
+optimizer and use PyTorch Adam in place of the Intel IPEX interface. For the main comparison,
+we run each method twice per configuration with seed 42. Training runs are serial and have no
+imposed GPU memory limit. Both street configurations reuse GS-Scale measurements with the
+same hardware, inputs and evaluator.
+We measure elapsed time from launch through final saving and native validation. All methods
+save after the last optimizer update. Speedup is the ratio of mean training times. We sample GPU
+memory and host resident set size (RSS) at 1 Hz and average the two run peaks. The GPU peak for
+each run is the larger of peak process memory and the maximum decrease in free device memory
+since launch. Sampling may miss brief peaks.
+A common evaluator renders all held-out views after training, outside the timed interval. We
+average peak signal-to-noise ratio (PSNR), structural similarity (SSIM) [32] and learned perceptual
+image patch similarity (LPIPS) [33] across test images and then across runs.
+We first compare GS-Scale and the LargeGS pipeline with explicit SH gradients and repeated
+copying in both systems. We then hold the LargeGS renderer, image transfer and buffer policy
+fixed to measure the additional effects of factored gradients and lineage-based refinement.
+3.8
+Measuring View Locality
+We use two comparisons to distinguish the effect of camera position and orientation from that of
+model size. Within each Mill19 survey we hold the trained model and resolution fixed and vary
+the camera. Between the two MatrixCity aerial configurations we keep the same 113 camera poses
+but change the input point cloud and resolution together. The latter comparison shows how the
+same set of views samples two different reconstructions; it does not isolate resolution from point
+density.
+For each final LargeGS model, we count the Gaussians selected by the common evaluator’s
+frustum test at every held-out camera. This test precedes compositing, so a selected Gaussian
+can be occluded. We average counts across cameras and the two trained models within each
+configuration. For the Mill19 examples, we average the two counts for each camera and show the
+views with the smallest and largest means, irrespective of image quality.
+We use the observed counts to compare two hypothetical gradient transfers for exactly the
+same view. At degree three, returning explicit gradients for M selected Gaussians would require
+192M bytes, compared with 24M bytes for the factored representation. For comparison, a single
+full write of the higher-order appearance tables would require 540N bytes at the final population
+N. These estimates describe the final models. The held-out images did not enter optimization, and
+no backward pass was timed on them.
+9
+4
+Results
+4.1
+Training Time and GPU Memory
+LargeGS trained faster than GS-Scale in all six configurations, with speedups ranging from 1.53×
+to 2.11× (Table 3). On the two Mill19 surveys, the time saved amounted to 31.4 minutes per
+reconstruction on Building and 21.1 minutes on Rubble. Both offloaded systems completed all six
+configurations. The GPU-only trainer completed four.
+Table 3: Training results by dataset and configuration. Each entry averages two 30,000-step runs. Init. is
+the initial population in millions; GPU is the mean sampled peak in GiB. Bold indicates the best result per
+configuration; arrows indicate the preferred direction. OOM denotes insufficient memory on the 48 GB
+GPU.
+Dataset
+Time (s) ↓ GPU ↓ PSNR (dB) ↑ SSIM ↑ LPIPS ↓
+Configuration
+Init. Method
+Building
+GPU-only 3DGS
+1.989 GS-Scale
+LargeGS
+1530.15 11.342
+3581.12 4.271
+1698.49 4.234
+20.5315 0.70148 0.30727
+20.4934 0.70098 0.30840
+20.5167 0.70163 0.30705
+Rubble
+GPU-only 3DGS
+2.072 GS-Scale
+LargeGS
+1128.47
+2655.27
+1388.31
+8.679
+3.097
+2.803
+24.7217 0.74888 0.27944
+24.7010 0.74848 0.28015
+24.8861 0.75058 0.27873
+Aerial-small
+GPU-only 3DGS
+2.220 GS-Scale
+LargeGS
+2695.72 24.979
+3318.61 6.336
+1744.18 6.505
+25.6404 0.76282 0.34399
+25.6503 0.76283 0.34361
+25.6355 0.76278 0.34363
+Aerial-large
+GPU-only 3DGS OOM (2/2)
+—
+15.541 GS-Scale
+6076.80 13.336
+LargeGS
+3975.26 10.541
+—
+—
+—
+27.7964 0.84456 0.22218
+27.8103 0.84503 0.22150
+Street-small
+GPU-only 3DGS
+4.403 GS-Scale
+LargeGS
+8.250
+8.172
+5.231
+21.3736 0.74031 0.35188
+21.8792 0.74794 0.35363
+21.8606 0.74107 0.35588
+Street-full
+GPU-only 3DGS OOM (2/2)
+—
+36.171 GS-Scale
+4690.01 40.907
+LargeGS
+2957.74 21.242
+—
+—
+—
+18.8224 0.62825 0.69934
+18.8759 0.63047 0.69512
+Mill19
+MatrixCity
+969.71
+2648.61
+1521.89
+On Building and Rubble, LargeGS retained 90.1% and 81.3% of GPU-only throughput while
+using 37.3% and 32.3% of its mean peak GPU memory, respectively. The ordering differed between
+the two smaller MatrixCity configurations. On Street-small, GPU-only training finished first,
+whereas on Aerial-small, LargeGS trained 1.55× as fast as the GPU-only system. Aerial-small was
+also the only configuration where LargeGS used more GPU memory than GS-Scale (6.50 versus
+6.34 GiB).
+The two largest initial models exceeded the capacity of GPU-only training at different stages.
+On Aerial-large, the optimizer ran out of memory as density control added Gaussians. On Streetfull, backpropagation exhausted device memory. At the original point counts and resolutions,
+LargeGS trained 1.53× and 1.59× as fast as GS-Scale, respectively. On Street-full, mean peak GPU
+memory also fell from 40.91 to 21.24 GiB.
+4.2
+Held-Out Image Quality
+LargeGS and GS-Scale achieved similar overall image quality on held-out views (Table 3). Figure 4
+shows where all three methods recover the same features and where detail is lost. On Building, the
+boundary between pavement and vegetation remains visible, but structural members in shadow
+are less distinct than in the photograph. On Rubble, the renderings reproduce the arrangement of
+the piles but lose detail near the left image boundary.
+10
+GPU-only 3DGS
+GS-Scale
+LargeGS
+Rubble
+Building
+Ground truth
+Figure 4: Held-out UAV photographs and novel views rendered by the three systems on Mill19. Insets
+show the same central crop in each column.
+4.3
+Model Size, Training Time and Memory
+The configuration with the longest training time differed from the one with the highest peak GPU
+memory (Figure 5). Aerial-large grew from 15.54 to 29.94 million Gaussians with LargeGS and
+took 66.3 minutes to train. Street-full started with 36.17 million Gaussians but ended with only
+1.73 million. It finished 17 minutes sooner, yet used twice as much GPU memory at peak. The final
+population alone therefore gives an incomplete picture of the resources needed during training.
+GPU-only 3DGS
+(a) Final Gaussians (M)
+GS-Scale
+LargeGS
+Initial population (a)
+(b) Training time (min)
+(c) Peak GPU memory (GiB)
+Building
+1.99M initial
+8.0
+28.3
+4.2
+Rubble
+2.07M initial
+5.2
+23.1
+2.8
+Aerial-small
+2.22M initial
+14.9
+29.1
+6.5
+Street-small
+4.40M initial
+1.3
+25.4
+OOM
+Aerial-large
+5.2
+OOM
+15.54M initial
+OOM
+29.9
+66.3
+OOM
+Street-full
+36.17M initial
+OOM
+OOM
+1.7
+0
+10.5
+49.3
+10
+20
+30
+40
+0
+25
+50
+21.2
+75
+100
+0
+10
+20
+30
+40
+Figure 5: Model size and training cost across six configurations ordered by initial Gaussian count. (a) Bars
+show final populations; vertical marks show the shared initial population. (b) Elapsed time for 30,000
+updates. (c) Sampled peak GPU memory. Bars are means of two runs; numeric labels identify LargeGS
+results. OOM indicates that GPU-only training exhausted memory in both runs.
+Building and Rubble illustrate how model growth can differ even at the same resolution. Both
+began with about two million Gaussians. By step 7500, Building had 4.91 million and Rubble
+4.03 million. At the last refinement, copying the higher-order appearance state once would write
+4.31 GB on Building and 2.82 GB on Rubble.
+11
+The reduction in GPU memory came with different host memory costs across surveys (Table 4).
+LargeGS used more host memory than GS-Scale on both Mill19 surveys and both MatrixCity aerial
+configurations, but less on the two street configurations. On Aerial-large, mean peak host memory
+rose from 57.30 to 64.58 GiB. On Street-full it fell from 90.30 to 66.46 GiB.
+Table 4: Mean final population and mean peak host memory over two runs. Bold marks the lowest host
+memory use among methods that completed training. Dashes indicate GPU memory exhaustion.
+Host RSS (GiB) ↓
+Final Gaussians (millions)
+Dataset
+Configuration GPU-only GS-Scale LargeGS GPU-only GS-Scale LargeGS
+Mill19
+Building
+Rubble
+Aerial-small
+Aerial-large
+MatrixCity
+Street-small
+Street-full
+4.4
+7.850
+5.116
+7.919
+5.108
+7.975
+5.223
+3.09
+3.11
+16.97
+11.87
+17.84
+12.89
+14.883
+—
+1.207
+—
+14.828
+29.735
+1.207
+1.634
+14.897
+29.935
+1.268
+1.731
+4.19
+—
+1.75
+—
+30.12
+57.30
+12.35
+90.30
+32.50
+64.58
+9.15
+66.46
+How Much of the Model Does One Camera Select?
+Even with the model and image resolution fixed, the number of Gaussians selected for rendering
+varied substantially within each UAV survey (Figure 6). On Building, the smallest selection
+contained about 150,000 Gaussians and the largest 1.35 million, a ninefold difference. On Rubble
+the corresponding counts were 298,000 and 961,000. In both surveys, the views with the largest
+selections include substantial foreground structures or terrain. The counts reflect the camera
+frustum and the learned distribution of Gaussians, not a measurement of ground area.
+Building and Aerial-large illustrate why the population of the full model and the subset selected
+by a camera must be considered separately (Table 5). Aerial-large contains 3.75 times as many
+Gaussians, but the mean fraction selected per camera falls from 10.61% to 2.59% (Table 5). The
+estimated SH gradient volume per view is therefore 8.4% smaller on Aerial-large, whereas one full
+write of its higher-order appearance tables requires 16.17 rather than 4.31 GB. The same ordering
+occurs within MatrixCity: Street-small has fewer than one-tenth as many Gaussians as Aerial-small
+but a larger mean selection per view.
+Table 5: View locality in the final LargeGS models. Total and selected populations are in millions. The
+gradient columns estimate the data returned for a single view at SH degree three. The last column gives
+the size of one complete copy of the higher-order coefficients and their Adam moments. Data volumes use
+decimal units.
+Gaussian population
+SH gradients (MB/view)
+Host state
+Dataset
+Configuration
+Total
+Selected
+Share
+Explicit
+Factored
+Copy (GB)
+Mill19
+Building
+Rubble
+7.975
+5.223
+0.846
+0.611
+10.61%
+11.69%
+162.48
+117.27
+20.31
+14.66
+4.31
+2.82
+MatrixCity
+Aerial-small
+Aerial-large
+Street-small
+Street-full
+14.897
+29.935
+1.268
+1.731
+0.417
+0.775
+0.528
+0.358
+2.80%
+2.59%
+41.65%
+20.70%
+80.13
+148.81
+101.43
+68.79
+10.02
+18.60
+12.68
+8.60
+8.04
+16.17
+0.68
+0.93
+The two aerial configurations use the same camera poses. Their mean selected fractions were
+close (2.80% and 2.59%), but the absolute number of selected Gaussians rose from 417,000 to
+775,000. For these views, the estimated size of a factored gradient return rose from 10.02 to
+18.60 MB. Thus the selected fraction alone does not describe the amount of data exchanged, even
+when the camera positions are unchanged.
+12
+Rubble | 0.298 M selected
+Building | 1.352 M selected
+Rubble | 0.961 M selected
+Maximum
+Minimum
+Building | 0.150 M selected
+Figure 6: UAV photographs at the held-out camera positions with the smallest (top) and largest (bottom)
+Gaussian selections in each Mill19 survey. Counts are averaged over the two final LargeGS models before
+identifying the extrema. All photographs have the same evaluation resolution of 1152 × 864.
+4.5
+Ablation of the Proposed Methods
+4.5.1
+Cumulative Effects on Training Time
+Table 6 separates the change in training pipeline from the two algorithmic changes. The first two
+rows of each group use explicit SH gradients and repeated copying. The next two rows introduce
+factored gradients and then lineage-based refinement, keeping the LargeGS renderer, image
+transfer and workspace policy fixed. With explicit gradients and repeated copying, the LargeGS
+Table 6: Cumulative ablation at 30,000 updates. Speedup is relative to GS-Scale; GPU denotes peak
+memory in GiB. Each intermediate Aerial-large variant uses one run. All other rows average two runs.
+The first and last rows reuse Table 3. Bold indicates the best result per group.
+Backbone SH gradients Refinement Time (s) ↓ Speedup ↑ GPU ↓ PSNR (dB) ↑ SSIM ↑ LPIPS ↓
+Mill19: Building
+GS-Scale Explicit
+LargeGS Explicit
+LargeGS Factored
+LargeGS Factored
+Copy
+Copy
+Copy
+Lineage
+3581.12
+2318.10
+1763.89
+1698.49
+1.00×
+1.54×
+2.03×
+2.11×
+4.271
+4.598
+4.368
+4.234
+20.4934 0.70098
+20.5244 0.70197
+20.5356 0.70264
+20.5167 0.70163
+0.30840
+0.30706
+0.30504
+0.30705
+MatrixCity: Aerial-large
+GS-Scale Explicit
+LargeGS Explicit
+LargeGS Factored
+LargeGS Factored
+Copy
+Copy
+Copy
+Lineage
+6076.80
+4887.86
+4238.99
+3975.26
+1.00×
+1.24×
+1.43×
+1.53×
+13.336
+11.270
+11.334
+10.541
+27.7964 0.84456
+27.8594 0.84544
+27.8104 0.84500
+27.8103 0.84503
+0.22218
+0.22050
+0.22150
+0.22150
+pipeline reduced training time relative to GS-Scale by 35.3% and 19.6% on Building and Aeriallarge, respectively. These differences measure the pipeline as a whole, not the renderer alone. On
+13
+this fixed pipeline, factored SH gradients reduced training time by 23.9% and 13.3%, respectively.
+Lineage-based refinement then reduced the remaining time by 3.7% and 6.2%. Together, the two
+algorithms saved 26.7% and 18.7% relative to the LargeGS control with explicit gradients and
+repeated copying.
+Two controls help explain the pipeline’s resource use. On Building, adaptive allocation reduced
+peak reserved GPU memory from 2244 to 1016 MiB during the first 128 updates, before refinement
+began. In separate 30,000-step comparisons under matched nominal GPU memory budgets,
+transferring eight-bit rather than normalized single-precision images yielded 1.045× and 1.018×
+speedups on Aerial-small and Aerial-large, respectively. Each comparison used two runs per
+variant, with the single-precision results taken from earlier runs.
+4.5.2
+Factored SH Gradient Representation
+Does transferring fewer gradient values save time once the CPU has to reconstruct them? On
+Aerial-small, we compared explicit SH gradients with the factored representation using the same
+renderer and refinement algorithm. Both variants transferred images in single precision. Factoring
+the gradients and reconstructing them inside the CPU optimizer reduced mean training time by
+12.77%, or 4.4 minutes per reconstruction (Table 7). Mean peak GPU memory fell from 6.97 to
+5.96 GiB and mean peak host memory from 34.06 to 30.70 GiB.
+Table 7: SH gradient representation on Aerial-small. Each row averages two 30,000-step runs. Quality
+metrics cover all 113 held-out views. Bold marks the better result for each metric.
+SH gradients
+Explicit
+Factored
+Time (s) ↓
+Final (M)
+PSNR (dB) ↑
+SSIM ↑
+LPIPS ↓
+2068.29
+1804.16
+14.931
+14.919
+25.6610
+25.6387
+0.76300
+0.76282
+0.34363
+0.34336
+A separate pair of complete aerial runs tested whether the location of gradient reconstruction
+mattered. Both variants transferred the same six values at degree three. Expanding the gradients
+into a dense host table before optimization took 2133.37 s, compared with 2031.74 s when the
+optimizer reconstructed them directly. The 4.76% reduction in this pair shows that the intermediate
+table carries a cost even after the communication volume has been reduced.
+4.5.3
+Lineage-Based Refinement
+On Building, the Gaussian population grew fourfold, but refinement ended halfway through training. With factored gradients enabled, lineage-based refinement saved 65.40 s per reconstruction
+(3.71%). Table 8 examines the memory cost of this last step in Table 6. Mean peak host memory
+rose from 11.25 to 17.84 GiB, although the final Gaussian populations differed by only 0.3%.
+Table 8: Refinement on Building with the renderer, gradient path and workspace policy fixed. Each row
+averages two 30,000-step runs. GPU and host RSS are mean sampled peaks in GiB. Bold marks the better
+result for each metric.
+Refinement
+Time (s)
+Final (M)
+GPU
+Host RSS
+PSNR
+SSIM
+LPIPS
+Repeated copying
+Lineage
+1763.89
+1698.49
+8.000
+7.975
+4.368
+4.234
+11.25
+17.84
+20.5356
+20.5167
+0.70264
+0.70163
+0.30504
+0.30705
+14
+5
+Discussion
+5.1
+When Does Reducing Data Movement Save Time?
+A larger model need not require more communication for a typical camera. For the mean held-out
+selection, factoring the SH gradients would save about 142 MB per view on Building and 130 MB
+on Aerial-large at degree three (Table 5). In contrast, one full copy of the higher-order appearance
+state would be almost four times as large on Aerial-large. Thus a model can place greater demands
+on host memory during refinement even when it requires fewer gradient values per view.
+The balance also changes as the model learns view-dependent color. During the first 1000
+updates, only the constant term is active and both representations require three values per Gaussian.
+At degree three, the explicit representation requires 48 values and the factored representation six.
+This difference persists after density control stops.
+Lineage-based refinement depends instead on how many Gaussians the model contains and
+how often a sequence of edits would rewrite their appearance. Near the last refinement, a single
+extra copy on Building would write roughly 1.5 GB more than on Rubble (Figure 5a). Yet even
+a large model offers little opportunity for savings if an event changes its layout only once. The
+number of images in a survey alone therefore tells us little about the benefit of either method.
+How much of the total saving precedes the two algorithmic changes? On Building, the
+difference between the two pipelines with explicit gradients and repeated copying was 21.1 of the
+31.4 minutes saved overall. On Aerial-large it was 19.8 of 35.0 minutes (Table 6). These differences
+account for 67% and 57% of the observed time savings in this order of comparison. They reflect
+the combined effect of renderer choice, data transfer and memory management. The experiment
+does not isolate the contribution of any one of these components.
+5.2
+Implications for UAV Reconstruction
+For a survey that fits on a workstation GPU, the practical question is how much extra time it
+takes to free device memory. On Building, offloading with GS-Scale added 34.2 minutes relative
+to GPU-only training. With LargeGS, the difference narrowed to 2.8 minutes. On Rubble the
+corresponding differences were 25.4 and 4.3 minutes. For a user processing several surveys, these
+differences accumulate with each reconstruction.
+For larger models, the peak during training matters more than the size of the saved model.
+Street-full illustrates this distinction: its final population was less than one-twentieth of its initial
+population, yet GPU-only training ran out of memory. Conversely, Aerial-large placed increasing
+demands on memory as it grew. Both offloaded systems finished these workloads, with LargeGS
+saving about 29 minutes on Street-full and 35 minutes on Aerial-large relative to GS-Scale.
+Host memory can become the limiting resource. In lineage-based refinement, the original
+coefficients must remain available while the trainer constructs the final tables. On Building,
+eliminating intermediate copies saved about a minute at the cost of 6.59 GiB of additional peak
+host memory (Table 8). The choice between repeated copying and lineage-based refinement
+therefore depends on the host memory available during model growth.
+5.3
+Combining View Locality with Other Scaling Strategies
+Spatial partitioning and host offloading address different limits on the size of a reconstruction.
+Dividing a survey into cells [9, 10] reduces the number of Gaussians that a refinement in one cell
+can affect. For a camera looking entirely within that cell, the number of Gaussians selected for
+rendering might change very little. In this case, partitioning would reduce the cost of rebuilding
+appearance tables more than the cost of returning a view’s gradients. A camera near a cell boundary
+poses a different problem because training several local models may require the same observation
+more than once.
+15
+Overlap between successive UAV images also creates opportunities for reuse. A cache such as
+that in CLM [25] can retain Gaussian attributes for several views. Those views need not share an
+SH gradient: both the direction to the Gaussian and the color derivative can change as the camera
+moves. Combining the two approaches would therefore require a choice between accumulating
+coefficient gradients on the GPU and transferring several sets of factors to the host.
+For example, if one Gaussian contributes to k views in a batch at degree three, sending one set
+of factors for each view requires 6k values. Returning a single accumulated coefficient gradient
+requires 48 values. Ignoring indices, the two representations are equal in size at eight contributing
+views. This comparison concerns the gradient values for one Gaussian, not the batch size or an
+empirical crossover in training speed. It suggests that the number of views sharing a Gaussian
+would be a useful quantity to measure when extending LargeGS to multi-view updates.
+5.4
+Scope and Limitations
+Our evaluation concerns perspective inspection within a registered survey. A roof edge can appear
+sharp in a synthesized view even when its elevation is wrong. Measuring geometric accuracy
+requires independent observations or control points [3], and orthographic mapping requires
+additional tests of occlusions and seams [15]. The held-out views also come from the same survey,
+so they do not test changes in illumination or surface conditions between flights.
+The two methods preserve the coefficient gradients for a given view and the inheritance
+rules for a given sequence of edits. A complete training run can nevertheless follow a different
+trajectory because of coefficient rounding, one-step lookahead and floating-point accumulation
+order. We measured repeated runs with one seed on a single workstation. The balance between
+communication, host memory access and rendering may differ on systems with other CPU, GPU
+and interconnect bandwidths.
+6
+Conclusions
+The number of Gaussians in a survey and the number selected by a camera need not grow together.
+In our experiments, the larger MatrixCity aerial model contained 3.75 times as many Gaussians as
+Mill19 Building, yet its held-out cameras selected fewer on average. LargeGS adapts appearance
+transfers and temporary rendering storage to each view while keeping the full appearance model
+in host memory. Within this pipeline, two algorithms address distinct costs. Factored SH gradients
+reduce the information returned for each selected Gaussian, while lineage-based refinement avoids
+repeated copies of the full appearance tables. Both methods preserve the number of trainable
+coefficients per Gaussian.
+Across six Mill19 and MatrixCity configurations, LargeGS achieved 1.53–2.11× speedups
+over GS-Scale with similar overall image quality on held-out views. With explicit gradients and
+repeated copying, the LargeGS pipeline reduced training time by 35.3% on Building and 19.6%
+on Aerial-large relative to GS-Scale. Adding the two algorithms to that pipeline reduced the
+remaining time by 26.7% and 18.7%, respectively. On the two Mill19 surveys, LargeGS retained
+81–90% of GPU-only throughput while using roughly one-third of its mean peak GPU memory. On
+the larger MatrixCity aerial configuration, where GPU-only training ran out of memory, LargeGS
+trained a model with 29.9 million Gaussians in 66.3 minutes, compared with 101.3 minutes for
+GS-Scale. This reduction in turnaround time came with a host memory cost: mean peak resident
+memory rose from 57.30 to 64.58 GiB.
+References
+[1] Haithem Turki, Deva Ramanan, and Mahadev Satyanarayanan. Mega-NeRF: Scalable construction
+of large-scale NeRFs for virtual fly-throughs. In IEEE/CVF Conference on Computer Vision and Pattern
+Recognition, pages 12922–12931, 2022. URL https://arxiv.org/abs/2112.10703.
+16
+[2] Bernhard Kerbl, Georgios Kopanas, Thomas Leimkühler, and George Drettakis. 3D gaussian splatting
+for real-time radiance field rendering. ACM Transactions on Graphics, 42(4), 2023. URL https://repo
+-sam.inria.fr/fungraph/3d-gaussian-splatting/.
+[3] Wenbao Fan, Bo Wang, Junqiang Ye, Ruoyu Zha, and Hongyu Chen. 3D gaussian splatting for
+large-scale remote sensing: A PRISMA-informed scoping review of scalability, geometric reliability,
+and benchmarking across UAV/aerial and satellite imagery. Remote Sensing, 18(13):2224, 2026. doi:
+10.3390/rs18132224.
+[4] Yixuan Li, Lihan Jiang, Linning Xu, Yuanbo Xiangli, Zhenzhi Wang, Dahua Lin, and Bo Dai. MatrixCity:
+A large-scale city dataset for city-scale neural rendering and beyond. In IEEE/CVF International
+Conference on Computer Vision (ICCV), pages 3205–3215, 2023.
+[5] Donghyun Lee, Dawoon Jeong, Jae W. Lee, and Hongil Yoon. GS-Scale: Unlocking large-scale 3D
+gaussian splatting training via host offloading. In 31st ACM International Conference on Architectural
+Support for Programming Languages and Operating Systems (ASPLOS ’26), Volume 2, 2026. doi: 10.1145/37
+79212.3790167.
+[6] Vickie Ye, Ruilong Li, Justin Kerr, Matias Turkulainen, Brent Yi, Zhuoyang Pan, Otto Seiskari, Jianbo
+Ye, Jeffrey Hu, Matthew Tancik, and Angjoo Kanazawa. gsplat: An open-source library for gaussian
+splatting. Journal of Machine Learning Research, 26(34):1–17, 2025. URL https://www.jmlr.org/paper
+s/v26/24-1476.html.
+[7] Ben Mildenhall, Pratul P. Srinivasan, Matthew Tancik, Jonathan T. Barron, Ravi Ramamoorthi, and Ren
+Ng. NeRF: Representing scenes as neural radiance fields for view synthesis. In European Conference on
+Computer Vision, pages 405–421, 2020. doi: 10.1007/978-3-030-58452-8_24.
+[8] Matthew Tancik, Vincent Casser, Xinchen Yan, Sabeek Pradhan, Ben Mildenhall, Pratul P. Srinivasan,
+Jonathan T. Barron, and Henrik Kretzschmar. Block-NeRF: Scalable large scene neural view synthesis.
+In IEEE/CVF Conference on Computer Vision and Pattern Recognition, pages 8248–8258, 2022. URL
+https://arxiv.org/abs/2202.05263.
+[9] Jiaqi Lin, Zhihao Li, Xiao Tang, Jianzhuang Liu, Shiyong Liu, Jiayue Liu, Yangdi Lu, Xiaofei Wu,
+Songcen Xu, Youliang Yan, and Wenming Yang. VastGaussian: Vast 3D gaussians for large scene
+reconstruction. In IEEE/CVF Conference on Computer Vision and Pattern Recognition, pages 5166–5175,
+2024. URL https://vastgaussian.github.io/.
+[10] Mai Su, Zhongtao Wang, Huishan Au, Yilong Li, Xizhe Cao, Chengwei Pan, Yisong Chen, and Guoping
+Wang. HUG: Hierarchical urban gaussian splatting with block-based reconstruction for large-scale
+aerial scenes. In IEEE/CVF International Conference on Computer Vision, pages 28839–28848, 2025.
+[11] Bernhard Kerbl, Andréas Meuleman, Georgios Kopanas, Michael Wimmer, Alexandre Lanvin, and
+George Drettakis. A hierarchical 3D gaussian representation for real-time rendering of very large
+datasets. ACM Transactions on Graphics, 43(4), 2024. URL https://repo-sam.inria.fr/fungraph/h
+ierarchical-3d-gaussians/.
+[12] Yang Liu, He Guan, Chuanchen Luo, Lue Fan, Naiyan Wang, Junran Peng, and Zhaoxiang Zhang.
+CityGaussian: Real-time high-quality large-scale scene rendering with gaussians. In European Conference
+on Computer Vision, 2024. URL https://arxiv.org/abs/2404.01133.
+[13] Yang Liu, Chuanchen Luo, Zhongkai Mao, Junran Peng, and Zhaoxiang Zhang. CityGaussianV2:
+Efficient and geometrically accurate reconstruction for large-scale scenes. In International Conference on
+Learning Representations, 2025. URL https://arxiv.org/abs/2411.00771.
+[14] Yiling Yao, Bing Zhang, Wenjuan Zhang, Lianru Gao, Dailiang Peng, Bocheng Li, Yaning Wang, and
+Bowen Wang. ARSGaussian: 3D gaussian splatting with LiDAR for aerial remote sensing novel view
+synthesis. ISPRS Journal of Photogrammetry and Remote Sensing, 231:288–306, 2026. doi: 10.1016/j.isprsj
+prs.2025.10.022.
+[15] Ke Yan, Hui Wang, Zhuxin Li, Yuting Wang, Shuo Li, and Liyong Wang. A 3D gaussian splatting
+method with deterministic structure-sensitive adaptive density control for UAV orthophoto generation.
+Remote Sensing, 18(9):1400, 2026. doi: 10.3390/rs18091400.
+[16] Zhiwen Fan, Kevin Wang, Kairun Wen, Zehao Zhu, Dejia Xu, and Zhangyang Wang. LightGaussian:
+Unbounded 3D gaussian compression with 15x reduction and 200+ FPS. In Advances in Neural
+Information Processing Systems, volume 37, 2024. URL https://arxiv.org/abs/2311.17245.
+[17] Panagiotis Papantonakis, Georgios Kopanas, Bernhard Kerbl, Alexandre Lanvin, and George Drettakis.
+Reducing the memory footprint of 3D gaussian splatting. Proceedings of the ACM on Computer Graphics
+and Interactive Techniques, 7(1):1–17, 2024. doi: 10.1145/3651282.
+17
+[18] Saswat Subhajyoti Mallick, Rahul Goel, Bernhard Kerbl, Markus Steinberger, Francisco Vicente Carrasco, and Fernando De La Torre. Taming 3DGS: High-quality radiance fields with limited resources.
+In SIGGRAPH Asia 2024 Conference Papers, pages 1–11, 2024. doi: 10.1145/3680528.3687694.
+[19] Alex Hanson, Allen Tu, Geng Lin, Vasu Singla, Matthias Zwicker, and Tom Goldstein. Speedy-Splat:
+Fast 3D gaussian splatting with sparse pixels and sparse primitives. In IEEE/CVF Conference on Computer
+Vision and Pattern Recognition, pages 21537–21546, 2025.
+[20] Sankeerth Durvasula, Sharanshangar Muhunthan, Zain Moustafa, Richard Chen, Ruofan Liang, Yushi
+Guan, Nilesh Ahuja, Nilesh Jain, Selvakumar Panneer, and Nandita Vijaykumar. ContraGS: Codebookcondensed and trainable gaussian splatting for fast, memory-efficient reconstruction. In IEEE/CVF
+International Conference on Computer Vision, pages 28935–28945, 2025.
+[21] Yu Chen and Gim Hee Lee. DOGS: Distributed-oriented gaussian splatting for large-scale 3D reconstruction via gaussian consensus. In Advances in Neural Information Processing Systems, volume 37, 2024.
+URL https://arxiv.org/abs/2405.13943.
+[22] Hexu Zhao, Haoyang Weng, Daohan Lu, Ang Li, Jinyang Li, Aurojit Panda, and Saining Xie. On
+scaling up 3D gaussian splatting training. In International Conference on Learning Representations, 2025.
+URL https://arxiv.org/abs/2406.18533.
+[23] Jie Ren, Samyam Rajbhandari, Reza Yazdani Aminabadi, Olatunji Ruwase, Shuangyan Yang, Minjia
+Zhang, Dong Li, and Yuxiong He. ZeRO-Offload: Democratizing billion-scale model training. In
+USENIX Annual Technical Conference, pages 551–564, 2021. URL https://www.usenix.org/confere
+nce/atc21/presentation/ren-jie.
+[24] Youngeun Kwon and Minsoo Rhu. Training personalized recommendation systems from (GPU) scratch:
+Look forward not backwards. In 49th Annual International Symposium on Computer Architecture, pages
+860–873, 2022. doi: 10.1145/3470496.3527386.
+[25] Hexu Zhao, Xiwen Min, Xiaoteng Liu, Moonjun Gong, Yiming Li, Ang Li, Saining Xie, Jinyang Li, and
+Aurojit Panda. CLM: Removing the GPU memory barrier for 3D gaussian splatting. In 2026 International
+Conference on Architectural Support for Programming Languages and Operating Systems (ASPLOS ’26), 2026.
+doi: 10.1145/3779212.3790140.
+[26] Guofeng Feng, Siyan Chen, Rong Fu, Zimu Liao, Yi Wang, Tao Liu, Boni Hu, Linning Xu, Zhilin Pei,
+Hengjie Li, Xiuhong Li, Ninghui Sun, Xingcheng Zhang, and Bo Dai. FlashGS: Efficient 3D gaussian
+splatting for large-scale and high-resolution rendering. In IEEE/CVF Conference on Computer Vision and
+Pattern Recognition, pages 26652–26662, 2025.
+[27] Sankeerth Durvasula, Adrian Zhao, Fan Chen, Ruofan Liang, Pawan Kumar Sanjaya, and Nandita
+Vijaykumar. DISTWAR: Fast differentiable rendering on raster-based rendering pipelines. arXiv preprint
+arXiv:2401.05345, 2024. URL https://arxiv.org/abs/2401.05345.
+[28] Xiaofeng Liu, Guanchen Meng, Risheng Liu, and Xin Fan. FasterGS: Workload-balanced gaussian
+splatting for faster training and rendering. In 34th ACM International Conference on Multimedia, 2026.
+doi: 10.1145/3767308.3836315.
+[29] Diederik P. Kingma and Jimmy Ba. Adam: A method for stochastic optimization. In International
+Conference on Learning Representations (ICLR), 2015. URL https://arxiv.org/abs/1412.6980.
+[30] LichtFeld Studio. LichtFeld Studio. https://github.com/MrNeRF/LichtFeld- Studio, 2025.
+Software, commit 66184e2629ec5a31c28f5339fbc6c8770d12c194.
+[31] Johannes L. Schönberger and Jan-Michael Frahm. Structure-from-motion revisited. In IEEE Conference
+on Computer Vision and Pattern Recognition, pages 4104–4113, 2016.
+[32] Zhou Wang, Alan C. Bovik, Hamid R. Sheikh, and Eero P. Simoncelli. Image quality assessment: From
+error visibility to structural similarity. IEEE Transactions on Image Processing, 13(4):600–612, 2004. doi:
+10.1109/TIP.2003.819861.
+[33] Richard Zhang, Phillip Isola, Alexei A. Efros, Eli Shechtman, and Oliver Wang. The unreasonable
+effectiveness of deep features as a perceptual metric. In IEEE Conference on Computer Vision and Pattern
+Recognition, pages 586–595, 2018.
+18

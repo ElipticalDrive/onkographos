@@ -1,0 +1,213 @@
+# CarlaGS: 3D Gaussian Splatting reconstruction of a CARLA driving loop
+
+Reconstructs a simulated town from a car's camera rig as a **dynamic Gaussian
+scene graph**, trained with a **hand-written CUDA differentiable rasterizer**,
+with a **live browser GUI** showing the reconstruction as it converges.
+
+The car drives a **closed loop**, it returns to its starting point, so the end
+of the sequence re-observes the beginning from a different lateral offset and
+heading, giving the photometric objective a loop-closure constraint.
+
+```
+CARLA 0.9.15 (Town10HD)  ──►  closed-loop capture  ──►  Gaussian scene graph
+   exact poses                 3 cameras + LiDAR          background node
+   GT vehicle boxes            sampled every 1.5 m        + one node per car
+   depth/semantics                                        + learned sky
+   (held out)                                                   │
+                                                      custom CUDA rasterizer
+                                                      3DGS-MCMC densification
+                                                                │
+                                                       live visor GUI :8080
+```
+
+## What was built
+
+| piece | notes |
+|---|---|
+| **Simulator** | CARLA 0.9.15, synchronous, deterministic, fixed exposure |
+| **Route** | closed loop from CARLA's lane graph, 727 m, scored to reject out-and-back degenerates |
+| **Rasterizer** | written from scratch in CUDA: tile binning, 64-bit radix sort, EWA projection, front-to-back compositing, SH, and the full analytic adjoint |
+| **Method** | Street Gaussians / OmniRe scene graph + 3DGS-MCMC (NeurIPS 2024) densification |
+| **Sky** | learned equirectangular environment map, composited by residual transmittance |
+| **GUI** | visor: GT/render/error triptych, live curves, free-fly 3D viewport, node toggles |
+
+No code was copied from any 3DGS implementation. The rasterizer is derived in
+[`docs/rasterizer_math.md`](docs/rasterizer_math.md) and validated against an
+independently written PyTorch reference, the two analytic gradients agree to
+**~1e-7**.
+
+## Results
+
+[![Result Video](https://raw.githubusercontent.com/Sujay-BU/CARLA_3D_Gaussian_Splatting/main/videos/Preview.jpg)](https://raw.githubusercontent.com/Sujay-BU/CARLA_3D_Gaussian_Splatting/main/videos/loop01_showcase.mp4)
+
+713 m closed loop through CARLA Town10HD, 455 captured frames, 30 NPC vehicles
+(25 became dynamic nodes), 1.5 M Gaussians, 30 000 iterations in **71 minutes on
+a 6 GB laptop GPU**, peaking at 2.52 GB.
+
+| held-out metric (171 views, whole frames held out) | |
+|---|---|
+| PSNR | **23.62** |
+| SSIM | **0.789** |
+| LPIPS (VGG) | 0.389 |
+| depth MAE vs CARLA's depth buffer (never supervised) | **4.98 m** |
+| PSNR on vehicle pixels only | 18.63 |
+
+Buildings, road markings, traffic lights and street furniture reconstruct
+cleanly and hold their geometry from a camera displaced off the driven path;
+switching the vehicle nodes off deletes the traffic and leaves the road behind
+it intact. The road surface is the weakest region (radial streaking, a forward
+rig gets almost no parallax on the plane it is driving along).
+
+**Does the dynamic scene graph earn its place?** Matched 30,000-iteration
+ablation against a single static Gaussian field:
+
+| | scene graph | static only |
+|---|---|---|
+| PSNR | **23.62** | 22.79 |
+| PSNR, vehicle pixels | **18.63** | 14.55 |
+| depth MAE | **4.98 m** | 9.56 m |
+
+The depth margin is the interesting one. Tracked through training, the static
+field's depth error climbs 4.1 → 9.9 → 17.5 m while the scene graph stays flat
+near 6 m: a static field can only explain a moving car by depositing
+semi-transparent geometry along the path it drove, so it buys its photometric
+score with phantom obstacles. Full numbers, the convergence curve and an honest
+read of the failure modes are in [`docs/results.md`](docs/results.md).
+
+## Why these choices
+
+Full reasoning, including rejected alternatives, is in
+[`docs/design_decisions.md`](docs/design_decisions.md). The short version:
+
+- **CARLA** is the only open driving simulator that provides all of: documented
+  Python API, exact ego poses, per-actor ground-truth 3D boxes, a lane-level
+  route planner, and synchronised RGB+depth+semantic+LiDAR capture. Every one of
+  those is used here.
+- **A scene graph** because a moving car is photometrically inconsistent across
+  frames. A single static Gaussian field can only fit it by smearing
+  semi-transparent Gaussians along the swept path, which ruins both the car and
+  the road under it. Binding Gaussians to a moving frame makes the car a
+  consistent target, and makes vehicles individually removable.
+- **3DGS-MCMC** because this ran on a **6 GB laptop GPU**. Vanilla 3DGS lets the
+  Gaussian count emerge from a densification heuristic; on a 700 m street loop
+  that reaches several million and does not fit. MCMC reframes densification as
+  resampling dead Gaussians onto live ones, which makes population size a
+  *parameter* rather than an outcome. That is the only reason a full loop trains
+  on this hardware.
+
+## Quickstart
+
+Full instructions, including the hybrid-graphics gotcha that makes CARLA hang,
+are in [`docs/reproduction.md`](docs/reproduction.md).
+
+```bash
+# 1. environment (a new anaconda env; the whole toolchain lives inside it)
+conda create -y -n carla-gs python=3.10 -c conda-forge
+conda install -y -n carla-gs -c conda-forge -c nvidia gxx_linux-64=13 \
+    gcc_linux-64=13 ninja cmake cuda-nvcc=12.8 cuda-cudart-dev=12.8 \
+    cuda-cccl=12.8 cuda-nvrtc-dev=12.8 cuda-libraries-dev=12.8 cuda-version=12.8
+conda activate carla-gs
+pip install torch==2.7.1 torchvision==0.22.1 \
+    --index-url https://download.pytorch.org/whl/cu128
+pip install "numpy<2" carla==0.9.15 viser==0.2.23 opencv-python-headless \
+    imageio imageio-ffmpeg tqdm pyyaml matplotlib plyfile scipy networkx \
+    pillow tensorboard lpips scikit-image rich pytest
+
+# 2. build the CUDA rasterizer and check it
+export CUDA_HOME=$CONDA_PREFIX
+export CC=$CONDA_PREFIX/bin/x86_64-conda-linux-gnu-gcc
+export CXX=$CONDA_PREFIX/bin/x86_64-conda-linux-gnu-g++
+pip install -e . --no-build-isolation
+pytest tests/ -q
+
+# 3. capture (CARLA server must be running, see docs/reproduction.md §2)
+python -m carlags.capture.record --out data/town10_loop \
+    --max-frames 520 --vehicles 30 --seed 7 --stride-m 1.5
+python scripts/validate_capture.py data/town10_loop
+
+# 4. train, shut CARLA down first, it holds 5.7 GB
+python scripts/train.py --data data/town10_loop --out runs/loop01
+#    → live GUI at http://localhost:8080
+
+# 5. evaluate + render the demo videos
+python scripts/evaluate.py --data data/town10_loop --ckpt runs/loop01/ckpt_final.pt
+
+# 6. reopen a finished run in the GUI at any time
+python scripts/view.py --ckpt runs/loop01/ckpt_final.pt
+#    → http://localhost:8080, fly the camera through the reconstruction,
+#      toggle the vehicle nodes on/off, pick which frame's traffic to place
+
+# 7. record a showcase video of the best run into videos/
+python scripts/record_video.py
+```
+
+## Verification
+
+Correctness is important because both halves of
+this system can fail *silently*: a wrong frame convention still produces
+plausible-looking data, and a wrong gradient still decreases the loss.
+
+**Rasterizer and scene graph** (`pytest tests/`, 16 tests): the CUDA forward
+matches an independent brute-force PyTorch forward to < 2e-4; the hand-written
+adjoint matches autograd through that reference to ~1e-7; finite differences
+agree to < 1e-3 on probes screened for smoothness. Separately: quaternion
+conversion at a half turn (a car heading along -X, where the naive trace branch
+divides by zero), Eq. 9's relocation identity checked against a hand-evaluated
+value, relocation leaving the rendered image unchanged, Adam state surviving
+`append`/`prune`, and the sky's azimuth wrap.
+
+That screening turned out to matter. Naive finite differencing *fails* here for
+two reasons that are properties of the rasterizer, not bugs: the loss is only
+piecewise smooth (tile membership, the 1/255 alpha floor and the transmittance
+early-out are step functions), and differencing an absolute loss of ~1e-1 whose
+change is ~1e-6 leaves two significant float32 digits. Both were confirmed
+empirically before the test was rewritten, see
+[`docs/design_decisions.md`](docs/design_decisions.md) §4.
+
+**Capture** (`scripts/validate_capture.py`): LiDAR taken to world and projected
+into each camera reproduces that camera's depth buffer to a **median of 2–5 cm**;
+the loop closes; camera axes are level; ground-truth boxes contain LiDAR returns
+and project onto vehicle-class pixels.
+
+That check earned its keep immediately, it caught that **CARLA 0.9.14 renumbered
+the semantic labels** (`10` is *terrain* in 0.9.15, not *vehicle*; cars are `14`),
+which every pre-0.9.14 tutorial gets wrong.
+
+Two further problems were found by measurement rather than by inspection, and
+both are written up in [`docs/design_decisions.md`](docs/design_decisions.md):
+
+- **The first capture was five stops underexposed** (mean pixel 17.6/255) because
+  the camera's f-stop was pinned without the rest of the exposure triangle. It
+  still trained, and still produced a respectable PSNR. Caught by looking at the
+  images. The 455-frame capture was redone.
+- **3DGS-MCMC's Eq. 10 regulariser does not transfer to a long trajectory.** It
+  applies to every Gaussian every iteration, while the photometric term only
+  touches the ~2% in the current view, so on a 713 m loop the scene bleeds to
+  death faster than it can be rebuilt. The symptom was a *plateau*, not a
+  divergence: PSNR stuck at 16.5 dB while depth error grew from 7.9 m to 13.4 m.
+  Restricting the prior to rendered Gaussians fixes it, verified by a controlled
+  three-way comparison.
+
+## Documentation
+
+| document | contents |
+|---|---|
+| [`docs/design_decisions.md`](docs/design_decisions.md) | every non-obvious choice, with rejected alternatives and the 6 GB arithmetic |
+| [`docs/rasterizer_math.md`](docs/rasterizer_math.md) | full derivation of the forward pass and its adjoint |
+| [`docs/architecture.md`](docs/architecture.md) | data flow, module layout, key data structures |
+| [`docs/coordinate_frames.md`](docs/coordinate_frames.md) | the four frames, the conversions, and why they cancel |
+| [`docs/reproduction.md`](docs/reproduction.md) | step-by-step setup and troubleshooting |
+| [`docs/results.md`](docs/results.md) | measured metrics and ablations |
+
+## References
+
+- Kerbl et al., *3D Gaussian Splatting for Real-Time Radiance Field Rendering*,
+  SIGGRAPH 2023, the representation.
+- Yan et al., *Street Gaussians: Modeling Dynamic Urban Scenes with Gaussian
+  Splatting*, ECCV 2024, static/dynamic decomposition with tracked boxes.
+- Chen et al., *OmniRe: Omni Urban Scene Reconstruction*, ICLR 2025, the
+  Gaussian scene-graph formulation.
+- Kheradmand et al., *3D Gaussian Splatting as Markov Chain Monte Carlo*,
+  NeurIPS 2024, the densification scheme implemented here (Eqs. 8–10).
+- Zwicker et al., *EWA Splatting*, TVCG 2002, the projected-covariance
+  approximation the rasterizer is built on.

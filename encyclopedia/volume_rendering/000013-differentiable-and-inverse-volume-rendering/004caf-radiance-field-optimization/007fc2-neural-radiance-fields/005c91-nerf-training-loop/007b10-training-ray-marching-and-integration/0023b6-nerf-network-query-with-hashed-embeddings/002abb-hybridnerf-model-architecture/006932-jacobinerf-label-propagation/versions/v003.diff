@@ -1,0 +1,247 @@
+--- v002.md
++++ v003.md
+@@ -24,9 +24,9 @@
+ **Algorithm Steps:**
+ 
+-The method supports two settings: Sparse and Dense.
++The method supports two settings: Sparse and Dense [S2].
+ 
+ 1.  **Gradient Computation:** For each labeled pixel $s_k$ in the source view (where $k=1 \dots K$), compute the gradient $\partial \Phi_{J,s_k}$ of the mutual information shaping objective with respect to the network parameters $\theta$ [S2]. Normalize $\|\partial \Phi_{J,s_k}\| \approx 1.0$ [S2].
+ 2.  **Perturbation and Synthesis (Core Propagation):** For each selected gradient index $k \in \{1, \dots, K\}$:
+-    a. Generate a perturbed model instance: $\Phi_J^{(k)} = \Phi_J(:, \theta + \sigma \partial \Phi_{J,s_k})$ [S2].
++    a. Generate a perturbed model instance: $\Phi_J(\cdot; \theta + \sigma \partial \Phi_{J,s_k})$ [S2].
+     b. Synthesize the perturbed image at the target pixel $p_{t_i}$ with origin $o_t$ and direction $v_{pt_t}$: $I_k(p_{t_i}) = \Phi_J(o_t, v_{pt_t}; \theta + \sigma \partial \Phi_{J,s_k})$ [S2]. This yields a $K$-dimensional response vector for the target pixel, where the $k$-th component corresponds to the response induced by perturbing along the gradient of the $k$-th class label [S2].
+ 3.  **Label Assignment (Sparse Setting):** For each target pixel, assign the label $k$ corresponding to the maximum response in the $K$-dimensional vector: $\hat{y} = \arg\max_k I_k(p_{t_i})$ [S2].
+@@ -35,5 +35,5 @@
+     b. **Response Evaluation:** For each combination, perturb the model along the corresponding $K$ gradients and synthesize the response for the *source* view (where the ground truth dense label is known) [S2].
+     c. **Selection Metric:** Calculate the gain in mean Intersection over Union (mIoU) between the predicted label (derived from the $\arg\max$ of the response) and the ground truth dense label [S2].
+-    d. **Selection:** Choose the combination of gradients that yields the largest positive gain. Discard the combination if the gain is $\le 0$ [S2].
++    d. **Selection:** Choose the combination of gradients that yields the largest positive gain [S2]. Discard the combination if the gain is $\le 0$ [S2].
+     e. **Iteration:** Repeat steps (a-d) for subsequent iterations, sampling new combinations [S2].
+     f. **Termination:** Stop when 5 qualified selections (combinations) are obtained. This results in a total of $5 \times K$ selected gradients used for the final propagation [S2].
+@@ -49,62 +49,64 @@
+ import random
+ 
+-def compute_gradient(model, params, pixel_coords, class_id):
+-    """Compute gradient of MI-shaping loss w.r.t. params for a labeled pixel."""
+-    # Standard autograd call; returns tensor of same shape as params
+-    loss = model.mi_shaping_loss(params, pixel_coords, class_id)
+-    grad = torch.autograd.grad(loss, params, retain_graph=True)[0]
++def compute_gradient(model, params, pixel_coords, class_id, epsilon=1e-4):
++    """Compute gradient of MI-shaping loss w.r.t. params using finite differences [G]."""
++    grad = [0.0] * len(params)
++    base_loss = model.mi_shaping_loss(params, pixel_coords, class_id)
++    for i in range(len(params)):
++        params_plus = params[:]
++        params_plus[i] += epsilon
++        loss_plus = model.mi_shaping_loss(params_plus, pixel_coords, class_id)
++        grad[i] = (loss_plus - base_loss) / epsilon
+     return grad
+ 
+ def normalize_vector(v):
+-    """L2 normalize a tensor/vector."""
+-    norm = math.sqrt(sum(x**2 for x in v.flatten()))
+-    if norm == 0: return v
+-    return [x / norm for x in v.flatten()]
+-
+-def stack_tensors(tensor_list, axis=-1):
+-    """Stack a list of tensors along a new axis."""
+-    import torch
+-    return torch.stack(tensor_list, dim=axis)
+-
+-def calculate_miou(pred, gt):
+-    """Calculate mean IoU between prediction and ground truth."""
+-    import torch
+-    classes = torch.unique(gt)
++    """L2 normalize a list/vector."""
++    norm = math.sqrt(sum(x**2 for x in v))
++    if norm == 0: return v[:]
++    return [x / norm for x in v]
++
++def stack_responses(responses, axis=-1):
++    """Stack K response images into a (H, W, K) structure."""
++    H, W = len(responses[0]), len(responses[0][0])
++    stacked = [[[0.0]*len(responses) for _ in range(W)] for _ in range(H)]
++    for k, img in enumerate(responses):
++        for h in range(H):
++            for w in range(W):
++                stacked[h][w][k] = img[h][w]
++    return stacked
++
++def calculate_miou(pred_labels, gt_labels):
++    """Calculate mean IoU between prediction and ground truth label grids."""
++    classes = sorted(set(gt_labels))
+     ious = []
+     for c in classes:
+-        pred_c = (pred == c)
+-        gt_c = (gt == c)
+-        intersection = torch.sum(pred_c & gt_c).item()
+-        union = torch.sum(pred_c | gt_c).item()
+-        if union == 0: ious.append(1.0)
+-        else: ious.append(intersection / union)
++        pred_c = [1 if p == c else 0 for p in pred_labels]
++        gt_c = [1 if g == c else 0 for g in gt_labels]
++        intersection = sum(p & g for p, g in zip(pred_c, gt_c))
++        union = sum(p | g for p, g in zip(pred_c, gt_c))
++        ious.append(intersection / union if union > 0 else 1.0)
+     return sum(ious) / len(ious) if ious else 0.0
+ 
+ def aggregation_mlp_forward(response_map):
+-    """Lightweight MLP to map K-dim responses to K-dim logits."""
+-    # Standard 2-layer MLP forward pass [G]
+-    import torch
+-    # Assuming response_map shape: (H, W, K)
+-    h = torch.relu(response_map @ torch.randn(K, K) + torch.randn(K))
+-    logits = h @ torch.randn(K, K)
++    """Lightweight MLP to map K-dim responses to K-dim logits [G]."""
++    H, W, K = len(response_map), len(response_map[0]), len(response_map[0][0])
++    W1 = [[0.1]*K for _ in range(K)]
++    b1 = [0.0]*K
++    W2 = [[0.1]*K for _ in range(K)]
++    logits = [[[0.0]*K for _ in range(W)] for _ in range(H)]
++    for h in range(H):
++        for w in range(W):
++            x = response_map[h][w]
++            h1 = [max(0, sum(x[j]*W1[j][k] for j in range(K)) + b1[k]) for k in range(K)]
++            logits[h][w] = [sum(h1[j]*W2[j][k] for j in range(K)) for k in range(K)]
+     return logits
+ 
+-def jacobi_label_propagation(model, theta, source_labels, target_view, sigma=0.1, K=10):
+-    """
+-    model: JacobiNeRF function Phi_J(theta, ray)
+-    theta: Current network parameters
+-    source_labels: List of (pixel_coord, class_id) tuples for the source view
+-    target_view: Camera pose (origin, direction) for the target view
+-    sigma: Perturbation magnitude (default 0.1)
+-    K: Number of classes
+-    """
+-    # Step 1: Compute gradients for source labels
++def jacobi_label_propagation_sparse(model, theta, source_labels, target_view, sigma=0.1, K=10):
++    """Sparse setting: one labeled pixel per class in source view."""
+     gradients = {}
+     for pixel, class_id in source_labels:
+         grad = compute_gradient(model, theta, pixel, class_id)
+-        grad = normalize_vector(grad)
+-        gradients[class_id] = grad
+-
+-    # Step 2 & 3: Sparse Propagation
++        gradients[class_id] = normalize_vector(grad)
++
+     responses = []
+     for k in range(K):
+@@ -114,15 +116,18 @@
+         perturbed_image = model(theta_perturbed, target_view)
+         responses.append(perturbed_image)
+-    
+-    response_map = stack_tensors(responses, axis=-1)
+-    predicted_labels = torch.argmax(response_map, dim=-1)
++
++    response_map = stack_responses(responses, axis=-1)
++    predicted_labels = []
++    for h in range(len(response_map)):
++        for w in range(len(response_map[0])):
++            predicted_labels.append(response_map[h][w].index(max(response_map[h][w])))
+     return predicted_labels
+ 
+-def jacobi_label_propagation_dense(model, theta, source_dense_labels, target_view, sigma=0.1, K=10):
++def jacobi_label_propagation_dense(model, theta, source_dense_labels, source_view, target_view, sigma=0.1, K=10):
+     """Dense setting with adaptive sampling and aggregation MLP."""
+     selected_gradients = []
+     qualified_count = 0
+     iteration = 0
+-    
++
+     while qualified_count < 5:
+         candidates = []
+@@ -130,12 +135,11 @@
+             combo = []
+             for k in range(K):
+-                class_pixels = [p for p, c in enumerate(source_dense_labels) if c == k]
+-                pixel = random.choice(class_pixels)
+-                combo.append(pixel)
++                class_pixels = [i for i, c in enumerate(source_dense_labels) if c == k]
++                combo.append(random.choice(class_pixels))
+             candidates.append(combo)
+-        
+-        best_gain = -1
++
++        best_gain = -1.0
+         best_grads = None
+-        
++
+         for combo in candidates:
+             combo_grads = []
+@@ -143,23 +147,25 @@
+                 class_id = source_dense_labels[pixel]
+                 grad = compute_gradient(model, theta, pixel, class_id)
+-                grad = normalize_vector(grad)
+-                combo_grads.append(grad)
+-            
++                combo_grads.append(normalize_vector(grad))
++
+             source_responses = []
+             for grad in combo_grads:
+                 theta_pert = [theta[i] + sigma * grad[i] for i in range(len(theta))]
+-                src_img = model(theta_pert, source_view_camera)
++                src_img = model(theta_pert, source_view)
+                 source_responses.append(src_img)
+-            
+-            response_map = stack_tensors(source_responses, axis=-1)
++
++            response_map = stack_responses(source_responses, axis=-1)
+             logits = aggregation_mlp_forward(response_map)
+-            pred_labels = torch.argmax(logits, dim=-1)
+-            
++            pred_labels = []
++            for h in range(len(logits)):
++                for w in range(len(logits[0])):
++                    pred_labels.append(logits[h][w].index(max(logits[h][w])))
++
+             gain = calculate_miou(pred_labels, source_dense_labels)
+-            
++
+             if gain > best_gain:
+                 best_gain = gain
+                 best_grads = combo_grads
+-        
++
+         if best_gain > 0:
+             selected_gradients.extend(best_grads)
+@@ -167,5 +173,5 @@
+         else:
+             break
+-            
++
+         iteration += 1
+         if iteration > 100: break
+@@ -176,15 +182,18 @@
+         tgt_img = model(theta_pert, target_view)
+         final_responses.append(tgt_img)
+-        
+-    response_map = stack_tensors(final_responses, axis=-1)
++
++    response_map = stack_responses(final_responses, axis=-1)
+     final_logits = aggregation_mlp_forward(response_map)
+-    final_labels = torch.argmax(final_logits, dim=-1)
++    final_labels = []
++    for h in range(len(final_logits)):
++        for w in range(len(final_logits[0])):
++            final_labels.append(final_logits[h][w].index(max(final_logits[h][w])))
+     return final_labels
+ ```
+ 
+ **Edge Cases and Pitfalls:**
+-*   **Perturbation Magnitude ($\sigma$):** If $\sigma$ is too small, the propagation response is weak and noisy, leading to failure. If $\sigma$ is too large, the first-order Taylor expansion approximation underlying the method becomes invalid, degrading results [S2]. The value $\sigma=0.1$ is recommended [S2].
++*   **Perturbation Magnitude ($\sigma$):** If $\sigma$ is too small, the propagation response is weak and noisy, leading to failure [S2]. If $\sigma$ is too large, the first-order Taylor expansion approximation underlying the method becomes invalid, degrading results [S2]. The value $\sigma=0.1$ is recommended [S2].
+ *   **Gradient Norm:** Gradients must be normalized to have a norm close to 1.0 to ensure the cosine similarity approximation holds [S2].
+-*   **Dense Sampling Failure:** If the adaptive sampling yields no combinations with positive gain, the process may stall. The implementation should discard such gradients [S2].
++*   **Dense Sampling Failure:** If the adaptive sampling yields no combinations with positive gain, the process may stall [S2]. The implementation should discard such gradients [S2].
+ 
+ ## Subtopics
+@@ -198,5 +207,5 @@
+ ## Operating characteristics
+ *   **Time Complexity:** The method requires $O(N_{grad} \cdot N_{pixels})$ forward passes, where $N_{grad}$ is the number of selected gradients (e.g., $5K$ in dense setting) and $N_{pixels}$ is the number of target pixels [S2]. In the dense adaptive sampling phase, this is multiplied by the number of iterations and candidate combinations (20 per iteration) [S2].
+-*   **Memory Complexity:** Requires storing the perturbed model parameters for each gradient evaluation. Since perturbations are applied to the same base model, memory overhead is proportional to the number of simultaneous perturbations if parallelized, or linear with the number of sequential forward passes [G].
++*   **Memory Complexity:** Requires storing the perturbed model parameters for each gradient evaluation [G].
+ *   **Performance:** On ScanNet, JacobiNeRF achieves higher mIoU and Total Accuracy compared to S-NeRF and D-NeRF, particularly in far-view scenarios (e.g., 0.47 mIoU vs 0.28 for S-NeRF in far views with 1 source view) [S2].
+ *   **Strengths:** Does not require retraining the network; leverages mutual information gradients for robust propagation; effective for both sparse and dense label transfer [S2].

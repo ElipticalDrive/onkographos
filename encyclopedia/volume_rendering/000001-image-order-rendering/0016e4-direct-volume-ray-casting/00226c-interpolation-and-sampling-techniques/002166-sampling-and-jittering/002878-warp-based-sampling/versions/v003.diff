@@ -1,0 +1,122 @@
+--- v002.md
++++ v003.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-Warp-based Sampling is a GPU optimization strategy for direct volume ray casting that improves texture cache performance by reorganizing thread warps to align sampling directions with the volume's memory strides [S1]. Unlike standard sampling where a warp processes a block of pixels, Warp Marching assigns a single warp to a single ray, marching through the volume in chunks equal to the warp size [S1]. This approach minimizes memory stride within the atomic scheduling unit (the warp), making it particularly effective for rendering large dynamic volumes at low resolutions where view-independent performance is critical [S1].
++Warp-based Sampling is a GPU optimization strategy for direct volume ray casting that improves texture cache performance by reorganizing thread warps to align sampling directions with the volume's memory strides [S1]. Unlike standard sampling where a warp processes a block of pixels, Warp Marching assigns a single warp to a single ray, marching through the volume in chunks equal to the warp size [S1]. This approach minimizes memory stride within the atomic scheduling unit (the warp), making it particularly effective for rendering large dynamic volumes at low resolutions where stable frame rates across viewing directions are critical [S1].
+ 
+ ## How it works
+@@ -14,5 +14,5 @@
+ *   **Thread Organization:** Threads are grouped into warps of 32 consecutive threads, which form the atomic scheduling unit in CUDA [S1].
+ *   **Shared Memory:** Used for intermediate color accumulation [S1].
+-    *   **SBShuffle (Single Buffer Shared Warp Marching):** Requires 9 `float4` variables per warp (8 for thread-local samples + 1 for intermediate reduction result) [S1].
++    *   **SBShared (Single Buffer Shared Warp Marching):** Requires 9 `float4` variables per warp (8 for thread-local samples + 1 for intermediate reduction result) [S1].
+     *   **DBShuffle (Double Buffer Shared Warp Marching):** Uses a double-buffering accumulation scheme to enhance GPU resource utilization [S1].
+ *   **Binary Mask:** Each thread maintains a single binary bit indicating if its current sample has non-zero alpha [S1].
+@@ -69,63 +69,44 @@
+     return Float4(density, density, density, density)
+ 
+-def warp_ballot(predicate: bool, lane_id: int, warp_size: int) -> int:
+-    """Simulates __ballot(): returns bitmask of active threads in the warp."""
+-    mask = 0
+-    for i in range(warp_size):
+-        if predicate:
+-            mask |= (1 << i)
+-    return mask
+-
+-def warp_shfl_down(value: Float4, offset: int, lane_id: int, warp_size: int, buffer: List[Float4]) -> Float4:
+-    """Simulates __shfl_down(): returns value from thread (lane_id + offset)."""
+-    neighbor_id = lane_id + offset
+-    if neighbor_id < warp_size:
+-        return buffer[neighbor_id]
+-    return Float4(0.0, 0.0, 0.0, 0.0)
+-
+-def warp_marching_kernel(ray_origin: Tuple[float, float, float], ray_direction: Tuple[float, float, float],
+-                         ray_length: float, volume: List, transfer_fn, warp_size: int = 32) -> Float4:
++def warp_marching(ray_origin: Tuple[float, float, float], ray_direction: Tuple[float, float, float], 
++                  t_min: float, t_max: float, step_size: float, volume: List, 
++                  transfer_fn, warp_size: int = 32) -> Float4:
+     """
+-    Simulates a single warp processing one ray using Warp Marching.
+-    lane_id is the thread's index within the warp (0..31).
++    Simulates Warp Marching for a single ray.
++    Each warp processes one ray, marching warp_size samples per step.
+     """
+-    lane_id = 0  # Each thread executes this with a unique lane_id
+-    shared_accumulators = [Float4(0.0, 0.0, 0.0, 0.0)] * 9  # SBShuffle layout [S1]
++    accumulated_color = Float4(0.0, 0.0, 0.0, 0.0)
++    t = t_min
+     
+-    step_size = ray_length / warp_size
+-    ray_t = 0.0
+-    accumulated_color = Float4(0.0, 0.0, 0.0, 0.0)
+-    
+-    while ray_t < ray_length:
+-        # 1. Sample and Transfer (parallel across lanes)
+-        sample_colors = [transfer_fn(sample_volume(ray_origin, ray_direction, ray_t + i * step_size, volume)) for i in range(warp_size)]
+-        has_alpha = [c.a > 0.0 for c in sample_colors]
++    while t < t_max:
++        # 1. Parallel sampling across the warp
++        sample_colors = []
++        active_bits = []
++        for i in range(warp_size):
++            sample_t = t + i * step_size
++            if sample_t > t_max:
++                sample_colors.append(Float4(0.0, 0.0, 0.0, 0.0))
++                active_bits.append(False)
++            else:
++                density = sample_volume(ray_origin, ray_direction, sample_t, volume)
++                c = transfer_fn(density)
++                sample_colors.append(c)
++                active_bits.append(c.a > 0.0)
++                
++        # 2. Warp voting (__ballot)
++        warp_has_alpha = any(active_bits)
+         
+-        # 2. Warp Voting
+-        warp_state = warp_ballot(has_alpha[lane_id], lane_id, warp_size)
++        if warp_has_alpha:
++            # 3. Reduction blending (front-to-back)
++            step_contribution = sample_colors[0]
++            for i in range(1, warp_size):
++                step_contribution = blend_rgba(step_contribution, sample_colors[i])
++                
++            # 4. Accumulation (simulating shared memory read/write)
++            accumulated_color = blend_rgba(accumulated_color, step_contribution)
++            
++        t += step_size * warp_size
+         
+-        if warp_state != 0:
+-            # 3. Reduction Blending
+-            local_color = sample_colors[lane_id]
+-            for offset in [16, 8, 4, 2, 1]:
+-                neighbor_color = warp_shfl_down(local_color, offset, lane_id, warp_size, sample_colors)
+-                if has_alpha[lane_id]:
+-                    local_color = blend_rgba(local_color, neighbor_color)
+-            
+-            # 4. Accumulate to shared memory
+-            if lane_id == 0:
+-                shared_accumulators[0] = local_color
+-            
+-            # 5. Read accumulated and blend with current step result
+-            prev_accum = shared_accumulators[0]
+-            final_warp_color = blend_rgba(prev_accum, local_color)
+-            
+-            if lane_id == 0:
+-                shared_accumulators[0] = final_warp_color
+-        
+-        # 6. Advance ray
+-        ray_t += step_size
+-        
+-    return shared_accumulators[0]
++    return accumulated_color
+ ```
+ 
+@@ -138,5 +119,5 @@
+ 
+ **Edge Cases and Pitfalls**
+-*   **Viewing Direction:** Performance varies significantly with viewing direction [S1]. Standard sampling is best when facing the $XY$ plane, but Warp Marching is superior when facing the $ZY$ plane (up to 4x speedup) [S1].
++*   **Viewing Direction:** Performance is designed to be view-independent, minimizing variations across directions [S1]. However, alignment with the volume's $X$-dimension (smallest memory stride) yields optimal cache hit rates [S1]. Standard sampling outperforms Warp Marching when facing the $XY$ plane, but Warp Marching achieves >4× speedup when facing the $ZY$ plane [S1].
+ *   **Cache Coherence:** If the major sampling direction is not aligned with the volume's $X$ dimension, texture cache hit rates drop [S1].
+ *   **Pre-integration:** Requires two density values per thread (front and back of slab) and specific shuffling logic (`__shfl_down`) [S1].

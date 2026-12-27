@@ -1,0 +1,3452 @@
+# EB-NeRF
+EB-NeRF: Expert-blended Neural Radiance Fields with Generalized Parameter Initialization
+
+### train.py
+```
+import os
+import itertools
+from datetime import datetime
+
+from omegaconf import OmegaConf
+from argparse import ArgumentParser
+
+from pathlib import Path
+import logging
+from torch.utils.tensorboard import SummaryWriter
+import matplotlib.pyplot as plt
+import imageio
+
+import random
+import numpy as np
+from tqdm import tqdm
+
+import torch
+from torch import nn, optim
+import torch.backends.cudnn
+
+import models
+import data
+import utils
+
+#region Configuration
+parser = ArgumentParser('NeRF Blending')
+add = parser.add_argument
+add('--config', '-c', type=str, nargs='*', default=[])
+
+add('--device', type=str)
+add('--seed', type=int)
+add('--deterministic', action='store_true')
+
+add('--split', type=str)
+add('--no_shuffle', action='store_true')
+add('--n_rays', type=int)
+
+add('--expname', '-n', type=str)
+add('--architecture', '-a', type=str, choices=models.generator.arch_names)
+
+add('--epochs', type=int)
+add('--learning_rate', type=float)
+
+add('--eval_period', type=int)
+add('--render_period', type=int)
+
+del add
+CFG = parser.parse_args()
+CFG = {key: val for key, val in vars(CFG).items() if val is not None}
+
+OmegaConf.register_new_resolver('auto_device', resolver=lambda: 'cuda:0' if torch.cuda.is_available() else 'cpu')
+OmegaConf.register_new_resolver('today', resolver=lambda: datetime.today().strftime('%y%m%d'))
+OmegaConf.register_new_resolver('now', resolver=lambda: datetime.today().strftime('%H%M%S'))
+CFG = OmegaConf.create(CFG)
+
+cfg_list = []
+for cfg_name in ['default'] + CFG.config:
+    cfg_name = os.path.join('./config', cfg_name.replace('.', os.sep))
+    if not cfg_name.lower().endswith('.yaml'):
+        cfg_name += '.yaml'
+    cfg_list.append(OmegaConf.load(cfg_name))
+CFG = OmegaConf.merge(*cfg_list, CFG)
+
+split_filename = f'./config/split/{CFG.split}'
+if not split_filename.lower().endswith('.yaml'):
+    split_filename += '.yaml'
+SPLIT_INFO = OmegaConf.load(split_filename)
+#endregion
+
+#region Exp. directory, Logging
+EXP_DIR = Path('./log').joinpath(CFG.expname)
+CODE_DIR = EXP_DIR.joinpath('code')
+CKPT_FILENAME = EXP_DIR.joinpath('ckpt.pth')
+LOG_FILENAME = EXP_DIR.joinpath('train.log')
+
+CODE_DIR.mkdir(parents=True, exist_ok=True)
+
+logger = logging.getLogger('TRAIN')
+logger.setLevel(logging.INFO)
+formatter = logging.Formatter('%(asctime)s - %(message)s')
+file_handler = logging.FileHandler(LOG_FILENAME)
+file_handler.setLevel(logging.INFO)
+file_handler.setFormatter(formatter)
+logger.addHandler(file_handler)
+
+def _print(*args, sep=' ', cli=True, file=True):
+    str_args = [str(arg) for arg in args]
+    line = sep.join(str_args)
+    if file:
+        logger.info(line)
+    if cli:
+        print(line)
+
+_print(CFG)
+
+writer = SummaryWriter(EXP_DIR)
+os.system(f'cp "{__file__}" "{CODE_DIR}"')
+os.system(f'cp "{split_filename}" "{CODE_DIR}/split.yaml"')
+#endregion
+
+#region Device, Reproduction
+DEVICE = torch.device(CFG.device.lower())
+SEED = torch.default_generator.initial_seed() if CFG.seed is None else CFG.seed
+SEED = SEED % 2**32
+DETERMINISTIC = CFG.deterministic
+random.seed(SEED)
+np.random.seed(SEED)
+torch.manual_seed(SEED)
+if DEVICE.type == 'cuda':
+    torch.cuda.set_device(DEVICE)
+    torch.cuda.manual_seed(SEED)
+    torch.backends.cudnn.benchmark = not DETERMINISTIC
+    torch.backends.cudnn.deterministic = DETERMINISTIC
+#endregion
+
+#region Dataset
+def load_datasets(split: str):
+    kwargs = dict(
+        split=split,
+        N_rand=CFG.n_rays
+    )
+    for info in SPLIT_INFO[f'novel_{split}']:
+        data_name, scene_name = info.split('.')
+        yield data.RayDataset(data_name, scene_name, **kwargs)
+
+trainset_cycle = itertools.cycle(load_datasets('train'))
+evalset_cycle = itertools.cycle(load_datasets('val'))
+#endregion
+
+#region Experts, Networks, Optimizer
+load_expert_fn = {
+    models.generator.VANILLA_NERF: lambda data_name, scene_name: 
+        torch.load(f'nerf/logs/{data_name}/e100k/{scene_name}/100000.tar')['network_fine_state_dict'],
+}[CFG.architecture]
+experts_info = [info.split('.') for info in SPLIT_INFO['experts']]
+experts = [load_expert_fn(data_name, scene_name) for data_name, scene_name in experts_info]
+
+pool = models.blending.pool.TensorBlendingPool(experts)
+serializer = pool.serializer
+blender = models.blending.Blender(expert_dim=pool.expert_dim, num_experts=pool.num_experts, transit_steps=1).to(DEVICE)
+
+generator_kwargs = models.generator.arch_kwargs_map[CFG.architecture]
+generator = models.generator.Generator(arch=CFG.architecture, **generator_kwargs).to(DEVICE).eval()
+optimizer = optim.Adam(params=generator.parameters(), lr=CFG.learning_rate)
+#endregion
+
+#region Training Loop
+with tqdm(range(1, CFG.epochs + 1), desc='EPOCH', position=1, leave=False) as epoch_bar:
+    for epoch in epoch_bar:
+        _print(f'[EPOCH {epoch}]', cli=False)
+        check_period = lambda p: ((epoch % p == 1) or (epoch == CFG.epochs))
+        
+        # train blender
+        blender.train()
+        train_rays, train_rgbs = next(trainset_cycle)[0]
+        
+        # blending
+        weights = blender(train_rays)  # ..........................................| 1. Inference blending weights.
+        expert_inf = pool(weights)  # tensor form with grads ......................| 2. Actually blend the experts.
+        generator.load_state_dict(serializer.deserialize(expert_inf)) # ...........| 3. Apply to the network.
+
+        output = generator(train_rays)  # .........................................| 4. TODO: Synthesize the novel-view.
+        generator_loss = nn.functional.mse_loss(output, train_rgbs)  # ............| 5. TODO: Calculate the loss as like NeRF.
+        generator_loss.backward()  # ..............................................| 6. Calculate the generator gradient.
+        
+        # gradient stitching
+        current_learning_rate = optimizer.param_groups[0]['lr']  # ................| 7. Make a pseudo ground truth.
+        expert_inf_updated = generator.state_dict()
+        expert_inf_grad = serializer(expert_inf_updated, acquire_grad=True)
+        generator.zero_grad()  # ..................................................| Discard redundant gradients.
+        expert_inf_target = expert_inf.clone().detach()
+        expert_inf_target -= expert_inf_grad * current_learning_rate  
+        blender_loss = nn.functional.mse_loss(expert_inf, expert_inf_target)  # ...| 8. Calculate the blender MSE.
+        _print(f'{generator_loss=:.5E}', cli=False)
+        _print(f'{blender_loss=:.5E}', cli=False)
+        
+        optimizer.zero_grad()
+        blender_loss.backward()
+        optimizer.step()
+        
+        with torch.no_grad():
+            # eval blender if it is the epoch to
+            if check_period(CFG.eval_period):
+                blender.eval()
+                eval_rays, eval_rgbs = next(evalset_cycle)[0]
+                
+                weights = blender(eval_rays)
+                expert_inf = pool(weights)
+                generator.load_state_dict(serializer.deserialize(expert_inf)) 
+                
+                output = generator(eval_rays)
+                # TODO: render output, eval_rgbs to images here.
+                psnr       = utils.metrics.psnr(output, eval_rgbs)              
+                ssim       = utils.metrics.ssim(output, eval_rgbs)              
+                lpips_alex = utils.metrics.lpips(output, eval_rgbs, net='alex') 
+                lpips_vgg  = utils.metrics.lpips(output, eval_rgbs, net='vgg')  
+                epoch_bar.set_postfix_str(f'PSNR={psnr:.2f}, SSIM={ssim:.4f}')
+                _print(f'PSNR={psnr:.2f}', cli=False)
+                _print(f'SSIM={ssim:.5f}', cli=False)
+                _print(f'LPIPS_alex={lpips_alex:.4f}', cli=False)
+                _print(f'LPIPS_vgg={lpips_vgg:.4f}', cli=False)
+            else:
+                dataset = None
+
+            # render demo video
+            if check_period(CFG.render_period):
+                if dataset is None:
+                    eval_rays, eval_rgbs = next(evalset_cycle)[0]
+                # TODO:
+            pass
+#endregion
+```
+
+### data/__init__.py
+```
+import os, sys
+if __name__ == '__main__':
+    sys.path.append(os.path.abspath('.'))
+    
+from omegaconf import OmegaConf
+from io import StringIO
+
+import torch
+from torch.utils.data import Dataset
+
+from data.blender import BlenderDataset
+from data.llff import LlffDataset
+
+
+__DATAROOT = './nerf/data'
+__CONFIGROOT = './nerf/configs'
+LLFF_DATA = 'llff'
+SYNTHETIC = 'synth'
+__DATADIR_MAP = {
+    LLFF_DATA: 'nerf_llff_data',
+    SYNTHETIC: 'nerf_synthetic',
+}
+
+dataset_names = (LLFF_DATA, SYNTHETIC)
+scenes_map = {data_name: sorted(os.listdir(os.path.join(__DATAROOT, __DATADIR_MAP[data_name])))
+              for data_name in dataset_names}
+if 'README.txt' in scenes_map[SYNTHETIC]:
+    os.remove(os.path.join(__DATAROOT, __DATADIR_MAP[SYNTHETIC], 'README.txt'))
+    scenes_map[SYNTHETIC].remove('README.txt')
+scene_names = sorted(sum([scenes_map[dn] for dn in dataset_names], []))
+
+
+def _get_datadir(dataset, scene):
+    if dataset not in dataset_names:
+        raise RuntimeError(f'Invalid {dataset=}. Please select one of {dataset_names}.')
+    
+    dataset_dir = os.path.join(__DATAROOT, __DATADIR_MAP[dataset])
+    scenes = scenes_map[dataset]
+    if isinstance(scene, int):
+        scene = scenes[scene]
+    
+    if scene not in scenes:
+        raise RuntimeError(f'Scene \'{scene}\' does not exist. Please select one of {scenes}.')
+    
+    return os.path.join(dataset_dir, scene)
+
+
+def _get_config(scene):
+    if scene not in scene_names:
+        raise RuntimeError(f'Invalid scene={scene}. Please select one of {scene_names}.')
+    
+    filename = os.path.join(__CONFIGROOT, f'{scene}.txt')
+    with open(filename, 'r') as file:
+        lines = file.readlines()
+    content = ''.join([line.replace(' =', ':', 1) for line in lines])
+    content = StringIO(content)
+    return dict(OmegaConf.load(content))
+        
+
+class RayDataset(Dataset):
+    @staticmethod
+    def __embed(x: torch.Tensor, L: int):
+        n, d = x.shape
+        pi_x = torch.pi * x
+        pi_x = pi_x.unsqueeze(-2).expand(n, L, d)
+        coef = torch.pow(2, torch.arange(L))
+        coef = coef.unsqueeze(-1).expand(L, d)
+        coef = coef.unsqueeze(0).expand(n, L, d)
+
+        period_out = torch.stack([
+            torch.sin(coef * pi_x), torch.cos(coef * pi_x)
+        ], dim=-1).flatten(start_dim=1)
+        out = torch.cat([x, period_out], dim=1)
+        return out
+    
+    def __init__(self, dataset, scene, split='train', N_rand=10):
+        self.dataset = dataset
+        self.scene = scene
+        self.split = split
+        self.N_rand = N_rand
+        
+        config = _get_config(scene)
+        config['N_rand'] = self.N_rand
+        config['split'] = self.split
+        
+        datadir = _get_datadir(dataset, scene)
+        dataset_cls = {
+            SYNTHETIC: BlenderDataset,
+            LLFF_DATA: LlffDataset,
+        }[dataset]
+        self.__dataset = dataset_cls(data_dir=datadir, **config)
+    
+    def __getitem__(self, idx):
+        rays, rgbs = self.__dataset[idx]
+        x = RayDataset.__embed(rays[0], L=10)
+        d = RayDataset.__embed(rays[1], L=4)
+        rays = torch.cat([x, d], dim=1)
+        return rays, rgbs
+    
+    def __len__(self):
+        return len(self.__dataset)
+
+
+dataset = RayDataset(LLFF_DATA, 'fern', split='train')
+rays, rgbs = dataset[0]
+print(rays.shape)
+print(rgbs.shape)
+
+dataset = RayDataset(LLFF_DATA, 'fern', split='val')
+rays, rgbs = dataset[0]
+print(rays.shape)
+print(rgbs.shape)
+
+# import matplotlib.pyplot as plt
+# plt.imshow(images.view(32, 32, 3))
+# plt.savefig('temp/temp.png')
+
+# dataset = RayDataset(SYNTHETIC, 'lego')
+# rays, images = dataset[0]
+# print(rays.shape)
+# print(images.shape)
+```
+
+### data/blender.py
+```
+import os
+import json
+import numpy as np
+import torch
+import imageio
+import cv2
+import time
+from torch.utils.data import Dataset
+
+trans_t = lambda t : torch.Tensor([
+    [1,0,0,0],
+    [0,1,0,0],
+    [0,0,1,t],
+    [0,0,0,1]]).float()
+
+rot_phi = lambda phi : torch.Tensor([
+    [1,0,0,0],
+    [0,np.cos(phi),-np.sin(phi),0],
+    [0,np.sin(phi), np.cos(phi),0],
+    [0,0,0,1]]).float()
+
+rot_theta = lambda th : torch.Tensor([
+    [np.cos(th),0,-np.sin(th),0],
+    [0,1,0,0],
+    [np.sin(th),0, np.cos(th),0],
+    [0,0,0,1]]).float()
+
+def pose_spherical(theta, phi, radius):
+    c2w = trans_t(radius)
+    c2w = rot_phi(phi/180.*np.pi) @ c2w
+    c2w = rot_theta(theta/180.*np.pi) @ c2w
+    c2w = torch.Tensor(np.array([[-1,0,0,0],[0,0,1,0],[0,1,0,0],[0,0,0,1]])) @ c2w
+    return c2w
+
+class BlenderDataset(Dataset):
+    def __init__(self, data_dir, half_res=False, testskip=1, white_bkgd=False, N_rand=None, split='train', **kwargs):
+        self.data_dir = data_dir
+        self.half_res = half_res
+        self.testskip = testskip
+        self.white_bkgd = white_bkgd
+        self.N_rand = N_rand
+        self.near = 2.
+        self.far = 6.
+        images, self.poses, self.render_poses, self.hwf, self.self_split_indices = \
+            self.load_blender_data(basedir=data_dir, half_res=half_res, testskip=testskip)
+        
+        if white_bkgd:
+            self.images = images[...,:3]*images[...,-1:] + (1.-images[...,-1:])
+        else:
+            self.images = images[...,:3]
+        
+        i_train, i_val, i_test = self.self_split_indices
+        self.i_train = {
+            'train': i_train,
+            'val': i_val,
+            'test': i_test,
+        }[split]
+
+        
+    def __len__(self):
+        return 1
+    
+    def __getitem__(self, _):
+        rays, target_s = self.generate_rays()
+        rays = torch.from_numpy(rays).float()
+        target_s = torch.from_numpy(target_s).float()
+        return rays, target_s
+    
+    def load_blender_data(self, basedir, half_res=False, testskip=1):
+        splits = ['train', 'val', 'test']
+        metas = {}
+        for s in splits:
+            with open(os.path.join(basedir, 'transforms_{}.json'.format(s)), 'r') as fp:
+                metas[s] = json.load(fp)
+
+        all_imgs = []
+        all_poses = []
+        counts = [0]
+        for s in splits:
+            meta = metas[s]
+            imgs = []
+            poses = []
+            if s=='train' or testskip==0:
+                skip = 1
+            else:
+                skip = testskip
+                
+            for frame in meta['frames'][::skip]:
+                fname = os.path.join(basedir, frame['file_path'] + '.png')
+                imgs.append(imageio.imread(fname))
+                poses.append(np.array(frame['transform_matrix']))
+            imgs = (np.array(imgs) / 255.).astype(np.float32) # keep all 4 channels (RGBA)
+            poses = np.array(poses).astype(np.float32)
+            counts.append(counts[-1] + imgs.shape[0])
+            all_imgs.append(imgs)
+            all_poses.append(poses)
+        
+        i_split = [np.arange(counts[i], counts[i+1]) for i in range(3)]
+        
+        imgs = np.concatenate(all_imgs, 0)
+        poses = np.concatenate(all_poses, 0)
+        
+        H, W = imgs[0].shape[:2]
+        camera_angle_x = float(meta['camera_angle_x'])
+        focal = .5 * W / np.tan(.5 * camera_angle_x)
+        
+        render_poses = torch.stack([pose_spherical(angle, -30.0, 4.0) for angle in np.linspace(-180,180,40+1)[:-1]], 0)
+        
+        if half_res:
+            H = H//2
+            W = W//2
+            focal = focal/2.
+
+            imgs_half_res = np.zeros((imgs.shape[0], H, W, 4))
+            for i, img in enumerate(imgs):
+                imgs_half_res[i] = cv2.resize(img, (W, H), interpolation=cv2.INTER_AREA)
+            imgs = imgs_half_res
+            # imgs = tf.image.resize_area(imgs, [400, 400]).numpy()
+
+            
+        return imgs, poses, render_poses, [H, W, focal], i_split
+
+    def generate_rays(self):
+        
+        H, W, focal = self.hwf
+        K = np.array([[focal, 0, 0.5 * W], [0, focal, 0.5 * H], [0, 0, 1]])
+        np.random.seed(int(time.time() * 1e6) % (2**32))
+        img_i = np.random.choice(self.i_train)
+        
+        # Randomly choose one image index from the training set
+        target = self.images[img_i]
+        pose = self.poses[img_i, :3, :4]
+
+        rays_o, rays_d = self.get_rays_np(H, W, K, pose)  # (H, W, 3), (H, W, 3)
+
+        if self.N_rand is not None:
+            dH = int(H//2 * 0.5)
+            dW = int(W//2 * 0.5)
+            coords = np.stack(
+                np.meshgrid(
+                    np.linspace(H//2 - dH, H//2 + dH - 1, 2*dH), 
+                    np.linspace(W//2 - dW, W//2 + dW - 1, 2*dW)
+                ), -1)
+            # coords = np.stack(np.meshgrid(np.linspace(0, H - 1, H), np.linspace(0, W - 1, W)), -1)  # (H, W, 2)
+            coords = np.reshape(coords, [-1, 2])  # (H * W, 2)
+            select_inds = np.random.choice(coords.shape[0], size=[self.N_rand], replace=False)  # (N_rand,)
+            select_coords = coords[select_inds].astype(int)  # (N_rand, 2)
+            rays_o = rays_o[select_coords[:, 0], select_coords[:, 1]]  # (N_rand, 3)
+            rays_d = rays_d[select_coords[:, 0], select_coords[:, 1]]  # (N_rand, 3)
+
+            rays = np.stack([rays_o, rays_d], 0)  # (2, N_rand, 3)
+            #  rays = rays.transpose(1, 0, 2)  # (N_rand, 2, 3)
+            target_s = target[select_coords[:, 0], select_coords[:, 1]]
+        return rays, target_s
+    
+    def get_rays_np(self, H, W, K, c2w):
+        i, j = np.meshgrid(np.arange(W, dtype=np.float32), np.arange(H, dtype=np.float32), indexing='xy')
+        dirs = np.stack([(i-K[0][2])/K[0][0], -(j-K[1][2])/K[1][1], -np.ones_like(i)], -1)
+        # Rotate ray directions from camera frame to the world frame
+        rays_d = np.sum(dirs[..., np.newaxis, :] * c2w[:3,:3], -1)  # dot product, equals to: [c2w.dot(dir) for dir in dirs]
+        # Translate camera frame's origin to the world frame. It is the origin of all rays.
+        rays_o = np.broadcast_to(c2w[:3,-1], np.shape(rays_d))
+        return rays_o, rays_d
+```
+
+### data/llff.py
+```
+import os
+import numpy as np
+import torch
+import imageio
+import time
+from torch.utils.data import Dataset
+
+class LlffDataset(Dataset):
+    def __init__(self, data_dir, factor, recenter=True, bd_factor=.75, spherify=False,
+                 N_rand = None, path_zfloat=False, llffhold = 8, no_ndc = True, split='train', **kwargs):
+        
+        self.N_rand = N_rand
+        self.images, poses, bds, render_poses, i_test = self.load_llff_data(data_dir, factor,
+                                                                  recenter=recenter, bd_factor=bd_factor,
+                                                                  spherify=spherify)
+        self.hwf = poses[0,:3,-1]
+        self.poses = poses[:,:3,:4]
+        
+        if not isinstance(i_test, list):
+            i_test = [i_test]
+
+        if llffhold > 0:
+            print('Auto LLFF holdout,', llffhold)
+            i_test = np.arange(self.images.shape[0])[::llffhold]
+
+        i_val = i_test
+        i_train = np.array([i for i in np.arange(int(self.images.shape[0])) if
+                        (i not in i_test and i not in i_val)])
+        if no_ndc:
+            self.near = np.ndarray.min(bds) * .9
+            self.far = np.ndarray.max(bds) * 1.
+        else:
+            self.near = 0.
+            self.far = 1.
+        
+        self.i_train = {
+            'train': i_train,
+            'val': i_val,
+            'test': i_test,
+        }[split]
+        
+    def __len__(self):
+        return 1
+    
+    def __getitem__(self, _):
+        rays, target_s = self.generate_rays()
+        rays = torch.from_numpy(rays).float()
+        target_s = torch.from_numpy(target_s).float()
+        return rays, target_s
+    
+    def load_llff_data(self, basedir, factor=8, recenter=True, bd_factor=.75, spherify=False, path_zflat=False):
+        
+        poses, bds, imgs = self._load_data(basedir, factor=factor) # factor=8 downsamples original imgs by 8x
+        print('Loaded', basedir, bds.min(), bds.max())
+        
+        # Correct rotation matrix ordering and move variable dim to axis 0
+        poses = np.concatenate([poses[:, 1:2, :], -poses[:, 0:1, :], poses[:, 2:, :]], 1)
+        poses = np.moveaxis(poses, -1, 0).astype(np.float32)
+        imgs = np.moveaxis(imgs, -1, 0).astype(np.float32)
+        images = imgs
+        bds = np.moveaxis(bds, -1, 0).astype(np.float32)
+        
+        # Rescale if bd_factor is provided
+        sc = 1. if bd_factor is None else 1./(bds.min() * bd_factor)
+        poses[:,:3,3] *= sc
+        bds *= sc
+        
+        if recenter:
+            poses = self.recenter_poses(poses)
+            
+        if spherify:
+            poses, render_poses, bds = self.spherify_poses(poses, bds)
+        else:            
+            c2w = self.poses_avg(poses)
+            print('recentered', c2w.shape)
+            print(c2w[:3,:4])
+
+            ## Get spiral
+            # Get average pose
+            up = self.normalize(poses[:, :3, 1].sum(0))
+
+            # Find a reasonable "focus depth" for this dataset
+            close_depth, inf_depth = bds.min()*.9, bds.max()*5.
+            dt = .75
+            mean_dz = 1./(((1.-dt)/close_depth + dt/inf_depth))
+            focal = mean_dz
+
+            # Get radii for spiral path
+            shrink_factor = .8
+            zdelta = close_depth * .2
+            tt = poses[:,:3,3] # ptstocam(poses[:3,3,:].T, c2w).T
+            rads = np.percentile(np.abs(tt), 90, 0)
+            c2w_path = c2w
+            N_views = 120
+            N_rots = 2
+            if path_zflat:
+    #             zloc = np.percentile(tt, 10, 0)[2]
+                zloc = -close_depth * .1
+                c2w_path[:3,3] = c2w_path[:3,3] + zloc * c2w_path[:3,2]
+                rads[2] = 0.
+                N_rots = 1
+                N_views/=2
+
+            # Generate poses for spiral path
+            render_poses = self.render_path_spiral(c2w_path, up, rads, focal, zdelta, zrate=.5, rots=N_rots, N=N_views)
+            
+            
+        render_poses = np.array(render_poses).astype(np.float32)
+
+        c2w = self.poses_avg(poses)
+        print('Data:')
+        print(poses.shape, images.shape, bds.shape)
+        
+        dists = np.sum(np.square(c2w[:3,3] - poses[:,:3,3]), -1)
+        i_test = np.argmin(dists)
+        print('HOLDOUT view is', i_test)
+        
+        images = images.astype(np.float32)
+        poses = poses.astype(np.float32)
+
+        return images, poses, bds, render_poses, i_test
+    
+    def generate_rays(self):
+        H, W, focal = self.hwf
+        K = np.array([[focal, 0, 0.5 * W], [0, focal, 0.5 * H], [0, 0, 1]])
+        # np.random.seed(int(time.time() * 1e6) % (2**32))
+        img_i = np.random.choice(self.i_train)
+        
+        # Randomly choose one image index from the training set
+        target = self.images[img_i]
+        pose = self.poses[img_i, :3, :4]
+
+        rays_o, rays_d = self.get_rays_np(H, W, K, pose)  # (H, W, 3), (H, W, 3)
+
+        if self.N_rand is not None:
+            dH = int(H//2 * 0.5)
+            dW = int(W//2 * 0.5)
+            coords = np.stack(
+                np.meshgrid(
+                    np.linspace(H//2 - dH, H//2 + dH - 1, 2*dH), 
+                    np.linspace(W//2 - dW, W//2 + dW - 1, 2*dW)
+                ), -1)
+            # coords = np.stack(np.meshgrid(np.linspace(0, H - 1, H), np.linspace(0, W - 1, W)), -1)  # (H, W, 2)
+            coords = np.reshape(coords, [-1, 2])  # (H * W, 2)
+            select_inds = np.random.choice(coords.shape[0], size=[self.N_rand], replace=False)  # (N_rand,)
+            select_coords = coords[select_inds].astype(int)  # (N_rand, 2)
+            rays_o = rays_o[select_coords[:, 0], select_coords[:, 1]]  # (N_rand, 3)
+            rays_d = rays_d[select_coords[:, 0], select_coords[:, 1]]  # (N_rand, 3)
+            
+            near = self.near * np.ones_like(rays_d[..., :1])
+            far = self.far * np.ones_like(rays_d[..., :1])
+            rays = np.concatenate([rays_o, rays_d, near, far], axis=-1)
+
+            rays = np.stack([rays_o, rays_d], 0)  # (2, N_rand, 3)
+            #  rays = rays.transpose(1, 0, 2)  # (N_rand, 2, 3)
+            target_s = target[select_coords[:, 0], select_coords[:, 1]]
+        return rays, target_s
+    
+    def _load_data(self, basedir, factor=None, width=None, height=None, load_imgs=True):
+        poses_arr = np.load(os.path.join(basedir, 'poses_bounds.npy'))
+        poses = poses_arr[:, :-2].reshape([-1, 3, 5]).transpose([1,2,0])
+        bds = poses_arr[:, -2:].transpose([1,0])
+        
+        img0 = [os.path.join(basedir, 'images', f) for f in sorted(os.listdir(os.path.join(basedir, 'images'))) \
+                if f.endswith('JPG') or f.endswith('jpg') or f.endswith('png')][0]
+        sh = imageio.imread(img0).shape
+        
+        sfx = ''
+        if factor is not None:
+            sfx = '_{}'.format(factor)
+            self._minify(basedir, factors=[factor])
+            factor = factor
+        elif height is not None:
+            factor = sh[0] / float(height)
+            width = int(sh[1] / factor)
+            self._minify(basedir, resolutions=[[height, width]])
+            sfx = '_{}x{}'.format(width, height)
+        elif width is not None:
+            factor = sh[1] / float(width)
+            height = int(sh[0] / factor)
+            self._minify(basedir, resolutions=[[height, width]])
+            sfx = '_{}x{}'.format(width, height)
+        else:
+            factor = 1
+        
+        imgdir = os.path.join(basedir, 'images' + sfx)
+        if not os.path.exists(imgdir):
+            print( imgdir, 'does not exist, returning' )
+            return
+        
+        imgfiles = [os.path.join(imgdir, f) for f in sorted(os.listdir(imgdir)) if f.endswith('JPG') or f.endswith('jpg') or f.endswith('png')]
+        if poses.shape[-1] != len(imgfiles):
+            print( 'Mismatch between imgs {} and poses {} !!!!'.format(len(imgfiles), poses.shape[-1]) )
+            return
+        
+        sh = imageio.imread(imgfiles[0]).shape
+        poses[:2, 4, :] = np.array(sh[:2]).reshape([2, 1])
+        poses[2, 4, :] = poses[2, 4, :] * 1./factor
+        
+        if not load_imgs:
+            return poses, bds
+        
+        def imread(f):
+            if f.endswith('png'):
+                return imageio.imread(f, ignoregamma=True)
+            else:
+                return imageio.imread(f)
+            
+        imgs = imgs = [imread(f)[...,:3]/255. for f in imgfiles]
+        imgs = np.stack(imgs, -1)  
+        
+        print('Loaded image data', imgs.shape, poses[:,-1,0])
+        return poses, bds, imgs
+    
+    def get_rays_np(self, H, W, K, c2w):
+        i, j = np.meshgrid(np.arange(W, dtype=np.float32), np.arange(H, dtype=np.float32), indexing='xy')
+        dirs = np.stack([(i-K[0][2])/K[0][0], -(j-K[1][2])/K[1][1], -np.ones_like(i)], -1)
+        # Rotate ray directions from camera frame to the world frame
+        rays_d = np.sum(dirs[..., np.newaxis, :] * c2w[:3,:3], -1)  # dot product, equals to: [c2w.dot(dir) for dir in dirs]
+        # Translate camera frame's origin to the world frame. It is the origin of all rays.
+        rays_o = np.broadcast_to(c2w[:3,-1], np.shape(rays_d))
+        return rays_o, rays_d
+        ##################################################
+    
+    def _minify(self, basedir, factors=[], resolutions=[]):
+        needtoload = False
+        for r in factors:
+            imgdir = os.path.join(basedir, 'images_{}'.format(r))
+            if not os.path.exists(imgdir):
+                needtoload = True
+        for r in resolutions:
+            imgdir = os.path.join(basedir, 'images_{}x{}'.format(r[1], r[0]))
+            if not os.path.exists(imgdir):
+                needtoload = True
+        if not needtoload:
+            return
+        
+        from subprocess import check_output
+        
+        imgdir = os.path.join(basedir, 'images')
+        imgs = [os.path.join(imgdir, f) for f in sorted(os.listdir(imgdir))]
+        imgs = [f for f in imgs if any([f.endswith(ex) for ex in ['JPG', 'jpg', 'png', 'jpeg', 'PNG']])]
+        imgdir_orig = imgdir
+        
+        wd = os.getcwd()
+
+        for r in factors + resolutions:
+            if isinstance(r, int):
+                name = 'images_{}'.format(r)
+                resizearg = '{}%'.format(100./r)
+            else:
+                name = 'images_{}x{}'.format(r[1], r[0])
+                resizearg = '{}x{}'.format(r[1], r[0])
+            imgdir = os.path.join(basedir, name)
+            if os.path.exists(imgdir):
+                continue
+                
+            print('Minifying', r, basedir)
+            
+            os.makedirs(imgdir)
+            check_output('cp {}/* {}'.format(imgdir_orig, imgdir), shell=True)
+            
+            ext = imgs[0].split('.')[-1]
+            args = ' '.join(['mogrify', '-resize', resizearg, '-format', 'png', '*.{}'.format(ext)])
+            print(args)
+            os.chdir(imgdir)
+            check_output(args, shell=True)
+            os.chdir(wd)
+            
+            if ext != 'png':
+                check_output('rm {}/*.{}'.format(imgdir, ext), shell=True)
+                print('Removed duplicates')
+            print('Done')
+    
+    def recenter_poses(self, poses):
+    
+        poses_ = poses+0
+        bottom = np.reshape([0,0,0,1.], [1,4])
+        c2w = self.poses_avg(poses)
+        c2w = np.concatenate([c2w[:3,:4], bottom], -2)
+        bottom = np.tile(np.reshape(bottom, [1,1,4]), [poses.shape[0],1,1])
+        poses = np.concatenate([poses[:,:3,:4], bottom], -2)
+
+        poses = np.linalg.inv(c2w) @ poses
+        poses_[:,:3,:4] = poses[:,:3,:4]
+        poses = poses_
+        return poses
+    
+    def spherify_poses(self, poses, bds):
+        
+        p34_to_44 = lambda p : np.concatenate([p, np.tile(np.reshape(np.eye(4)[-1,:], [1,1,4]), [p.shape[0], 1,1])], 1)
+        
+        rays_d = poses[:,:3,2:3]
+        rays_o = poses[:,:3,3:4]
+
+        def min_line_dist(rays_o, rays_d):
+            A_i = np.eye(3) - rays_d * np.transpose(rays_d, [0,2,1])
+            b_i = -A_i @ rays_o
+            pt_mindist = np.squeeze(-np.linalg.inv((np.transpose(A_i, [0,2,1]) @ A_i).mean(0)) @ (b_i).mean(0))
+            return pt_mindist
+
+        pt_mindist = min_line_dist(rays_o, rays_d)
+        
+        center = pt_mindist
+        up = (poses[:,:3,3] - center).mean(0)
+
+        vec0 = self.normalize(up)
+        vec1 = self.normalize(np.cross([.1,.2,.3], vec0))
+        vec2 = self.normalize(np.cross(vec0, vec1))
+        pos = center
+        c2w = np.stack([vec1, vec2, vec0, pos], 1)
+
+        poses_reset = np.linalg.inv(p34_to_44(c2w[None])) @ p34_to_44(poses[:,:3,:4])
+
+        rad = np.sqrt(np.mean(np.sum(np.square(poses_reset[:,:3,3]), -1)))
+        
+        sc = 1./rad
+        poses_reset[:,:3,3] *= sc
+        bds *= sc
+        rad *= sc
+        
+        centroid = np.mean(poses_reset[:,:3,3], 0)
+        zh = centroid[2]
+        radcircle = np.sqrt(rad**2-zh**2)
+        new_poses = []
+        
+        for th in np.linspace(0., 2.*np.pi , 120):
+
+            camorigin = np.array([radcircle * np.cos(th), radcircle * np.sin(th), zh])
+            up = np.array([0, 0, -1.])
+
+            vec2 = self.normalize(camorigin)
+            vec0 = self.normalize(np.cross(vec2, up))
+            vec1 = self.normalize(np.cross(vec2, vec0))
+            pos = camorigin
+            p = np.stack([vec0, vec1, vec2, pos], 1)
+
+            new_poses.append(p) 
+
+        new_poses = np.stack(new_poses, 0)
+        
+        new_poses = np.concatenate([new_poses, np.broadcast_to(poses[0,:3,-1:], new_poses[:,:3,-1:].shape)], -1)
+        poses_reset = np.concatenate([poses_reset[:,:3,:4], np.broadcast_to(poses[0,:3,-1:], poses_reset[:,:3,-1:].shape)], -1)
+        
+        return poses_reset, new_poses, bds
+    
+    def render_path_spiral(self, c2w, up, rads, focal, zdelta, zrate, rots, N):
+        render_poses = []
+        rads = np.array(list(rads) + [1.])
+        hwf = c2w[:,4:5]
+        
+        for theta in np.linspace(0., 2. * np.pi * rots, N+1)[:-1]:
+            c = np.dot(c2w[:3,:4], np.array([np.cos(theta), -np.sin(theta), -np.sin(theta*zrate), 1.]) * rads) 
+            z = self.normalize(c - np.dot(c2w[:3,:4], np.array([0,0,-focal, 1.])))
+            render_poses.append(np.concatenate([self.viewmatrix(z, up, c), hwf], 1))
+        return render_poses
+    
+    
+    def poses_avg(self, poses):
+        
+        hwf = poses[0, :3, -1:]
+
+        center = poses[:, :3, 3].mean(0)
+        vec2 = self.normalize(poses[:, :3, 2].sum(0))
+        up = poses[:, :3, 1].sum(0)
+        c2w = np.concatenate([self.viewmatrix(vec2, up, center), hwf], 1)
+        
+        return c2w
+    
+    def normalize(self, x):
+        return x / np.linalg.norm(x)
+    
+    def viewmatrix(self, z, up, pos):
+        vec2 = self.normalize(z)
+        vec1_avg = up
+        vec0 = self.normalize(np.cross(vec1_avg, vec2))
+        vec1 = self.normalize(np.cross(vec2, vec0))
+        m = np.stack([vec0, vec1, vec2, pos], 1)
+        return m
+```
+
+### models/__init__.py
+```
+from models import generator, blending
+```
+
+### models/generator.py
+```
+import os, sys
+if __name__ == '__main__':
+    sys.path.append(os.path.abspath('.'))
+# sys.path.append(os.path.abspath('./point_nerf'))
+sys.path.append(os.path.abspath('./instant_ngp'))
+
+import torch
+from torch import nn
+
+from nerf.run_nerf_helpers import NeRF as VanillaNeRF
+# from point_nerf.models.neural_points_volumetric_model import NeuralPointsVolumetricModel as PointNeRF
+# from instant_ngp.nerf.network import NeRFNetwork as InstantNGP
+
+
+VANILLA_NERF = 'vanilla_nerf'
+# POINT_NERF = 'point_nerf'  # TODO:
+# INSTANT_NGP = 'instant_npg'
+arch_names = (
+    VANILLA_NERF,
+    # POINT_NERF,
+    # INSTANT_NGP,
+)
+
+arch_kwargs_map = {
+    VANILLA_NERF: torch.load('./models/kwargs_fine.pt'),
+}
+
+
+class Generator(nn.Module):
+    __arch_map = {
+        VANILLA_NERF: {
+            'class': VanillaNeRF,
+            'preproc': lambda x: (x,),
+            'postproc': lambda _: _,
+        },
+        # POINT_NERF: {  # TODO:
+        #     'class': PointNeRF,
+        #     'preproc': lambda _: _,
+        #     'postproc': lambda _: _,
+        # },
+        # INSTANT_NGP: {
+        #     'class': InstantNGP,
+        #     'preproc': lambda x: torch.split(x, [3, 3], dim=1),
+        #     'postproc': lambda out: torch.cat([out[1], out[0].unsqueeze(-1)], dim=1),
+        # }
+    }
+    
+    def __init__(self, arch, *args, **kwargs):
+        super(Generator, self).__init__()
+        self.arch = arch
+        self.args = args
+        self.kwargs = kwargs
+        
+        if self.arch not in arch_names:
+            raise RuntimeError(f'Invalid {arch=}. Please select one of {arch_names}.')
+        
+        arch = Generator.__arch_map[arch]
+        self.network = arch['class'](*args, **kwargs)
+        self.preproc = arch['preproc']
+        self.postproc = arch['postproc']
+        
+    def forward(self, x):
+        x = self.preproc(x)
+        y = self.network(*x)
+        return self.postproc(y)
+    
+    def __str__(self) -> str:
+        return str(self.network)
+    
+    def __repr__(self):
+        return repr(self.network)
+
+
+def __test__(num_rays=16, cuda=0):
+    shape_x = (num_rays, 6)
+    shape_y = (num_rays, 4)
+    sample_x = torch.randn(*shape_x).cuda(cuda)
+    
+    for arch in arch_names:
+        print(arch, end=' ')
+        net = Generator(arch=arch).eval().cuda(cuda)
+        out = net(sample_x)
+        print(out.shape)
+        assert (out.shape == shape_y)
+    
+
+if __name__ == '__main__':
+    __test__()
+    print('PASSED:', __file__)
+```
+
+### nerf/load_LINEMOD.py
+```
+import os
+import torch
+import numpy as np
+import imageio 
+import json
+import torch.nn.functional as F
+import cv2
+
+
+trans_t = lambda t : torch.Tensor([
+    [1,0,0,0],
+    [0,1,0,0],
+    [0,0,1,t],
+    [0,0,0,1]]).float()
+
+rot_phi = lambda phi : torch.Tensor([
+    [1,0,0,0],
+    [0,np.cos(phi),-np.sin(phi),0],
+    [0,np.sin(phi), np.cos(phi),0],
+    [0,0,0,1]]).float()
+
+rot_theta = lambda th : torch.Tensor([
+    [np.cos(th),0,-np.sin(th),0],
+    [0,1,0,0],
+    [np.sin(th),0, np.cos(th),0],
+    [0,0,0,1]]).float()
+
+
+def pose_spherical(theta, phi, radius):
+    c2w = trans_t(radius)
+    c2w = rot_phi(phi/180.*np.pi) @ c2w
+    c2w = rot_theta(theta/180.*np.pi) @ c2w
+    c2w = torch.Tensor(np.array([[-1,0,0,0],[0,0,1,0],[0,1,0,0],[0,0,0,1]])) @ c2w
+    return c2w
+
+
+def load_LINEMOD_data(basedir, half_res=False, testskip=1):
+    splits = ['train', 'val', 'test']
+    metas = {}
+    for s in splits:
+        with open(os.path.join(basedir, 'transforms_{}.json'.format(s)), 'r') as fp:
+            metas[s] = json.load(fp)
+
+    all_imgs = []
+    all_poses = []
+    counts = [0]
+    for s in splits:
+        meta = metas[s]
+        imgs = []
+        poses = []
+        if s=='train' or testskip==0:
+            skip = 1
+        else:
+            skip = testskip
+            
+        for idx_test, frame in enumerate(meta['frames'][::skip]):
+            fname = frame['file_path']
+            if s == 'test':
+                print(f"{idx_test}th test frame: {fname}")
+            imgs.append(imageio.imread(fname))
+            poses.append(np.array(frame['transform_matrix']))
+        imgs = (np.array(imgs) / 255.).astype(np.float32) # keep all 4 channels (RGBA)
+        poses = np.array(poses).astype(np.float32)
+        counts.append(counts[-1] + imgs.shape[0])
+        all_imgs.append(imgs)
+        all_poses.append(poses)
+    
+    i_split = [np.arange(counts[i], counts[i+1]) for i in range(3)]
+    
+    imgs = np.concatenate(all_imgs, 0)
+    poses = np.concatenate(all_poses, 0)
+    
+    H, W = imgs[0].shape[:2]
+    focal = float(meta['frames'][0]['intrinsic_matrix'][0][0])
+    K = meta['frames'][0]['intrinsic_matrix']
+    print(f"Focal: {focal}")
+    
+    render_poses = torch.stack([pose_spherical(angle, -30.0, 4.0) for angle in np.linspace(-180,180,40+1)[:-1]], 0)
+    
+    if half_res:
+        H = H//2
+        W = W//2
+        focal = focal/2.
+
+        imgs_half_res = np.zeros((imgs.shape[0], H, W, 3))
+        for i, img in enumerate(imgs):
+            imgs_half_res[i] = cv2.resize(img, (W, H), interpolation=cv2.INTER_AREA)
+        imgs = imgs_half_res
+        # imgs = tf.image.resize_area(imgs, [400, 400]).numpy()
+
+    near = np.floor(min(metas['train']['near'], metas['test']['near']))
+    far = np.ceil(max(metas['train']['far'], metas['test']['far']))
+    return imgs, poses, render_poses, [H, W, focal], K, i_split, near, far
+```
+
+### nerf/load_blender.py
+```
+import os
+import torch
+import numpy as np
+import imageio 
+import json
+import torch.nn.functional as F
+import cv2
+
+
+trans_t = lambda t : torch.Tensor([
+    [1,0,0,0],
+    [0,1,0,0],
+    [0,0,1,t],
+    [0,0,0,1]]).float()
+
+rot_phi = lambda phi : torch.Tensor([
+    [1,0,0,0],
+    [0,np.cos(phi),-np.sin(phi),0],
+    [0,np.sin(phi), np.cos(phi),0],
+    [0,0,0,1]]).float()
+
+rot_theta = lambda th : torch.Tensor([
+    [np.cos(th),0,-np.sin(th),0],
+    [0,1,0,0],
+    [np.sin(th),0, np.cos(th),0],
+    [0,0,0,1]]).float()
+
+
+def pose_spherical(theta, phi, radius):
+    c2w = trans_t(radius)
+    c2w = rot_phi(phi/180.*np.pi) @ c2w
+    c2w = rot_theta(theta/180.*np.pi) @ c2w
+    c2w = torch.Tensor(np.array([[-1,0,0,0],[0,0,1,0],[0,1,0,0],[0,0,0,1]])) @ c2w
+    return c2w
+
+
+def load_blender_data(basedir, half_res=False, testskip=1):
+    splits = ['train', 'val', 'test']
+    metas = {}
+    for s in splits:
+        with open(os.path.join(basedir, 'transforms_{}.json'.format(s)), 'r') as fp:
+            metas[s] = json.load(fp)
+
+    all_imgs = []
+    all_poses = []
+    counts = [0]
+    for s in splits:
+        meta = metas[s]
+        imgs = []
+        poses = []
+        if s=='train' or testskip==0:
+            skip = 1
+        else:
+            skip = testskip
+            
+        for frame in meta['frames'][::skip]:
+            fname = os.path.join(basedir, frame['file_path'] + '.png')
+            imgs.append(imageio.imread(fname))
+            poses.append(np.array(frame['transform_matrix']))
+        imgs = (np.array(imgs) / 255.).astype(np.float32) # keep all 4 channels (RGBA)
+        poses = np.array(poses).astype(np.float32)
+        counts.append(counts[-1] + imgs.shape[0])
+        all_imgs.append(imgs)
+        all_poses.append(poses)
+    
+    i_split = [np.arange(counts[i], counts[i+1]) for i in range(3)]
+    
+    imgs = np.concatenate(all_imgs, 0)
+    poses = np.concatenate(all_poses, 0)
+    
+    H, W = imgs[0].shape[:2]
+    camera_angle_x = float(meta['camera_angle_x'])
+    focal = .5 * W / np.tan(.5 * camera_angle_x)
+    
+    render_poses = torch.stack([pose_spherical(angle, -30.0, 4.0) for angle in np.linspace(-180,180,40+1)[:-1]], 0)
+    
+    if half_res:
+        H = H//2
+        W = W//2
+        focal = focal/2.
+
+        imgs_half_res = np.zeros((imgs.shape[0], H, W, 4))
+        for i, img in enumerate(imgs):
+            imgs_half_res[i] = cv2.resize(img, (W, H), interpolation=cv2.INTER_AREA)
+        imgs = imgs_half_res
+        # imgs = tf.image.resize_area(imgs, [400, 400]).numpy()
+
+        
+    return imgs, poses, render_poses, [H, W, focal], i_split
+```
+
+### nerf/load_deepvoxels.py
+```
+import os
+import numpy as np
+import imageio 
+
+
+def load_dv_data(scene='cube', basedir='/data/deepvoxels', testskip=8):
+    
+
+    def parse_intrinsics(filepath, trgt_sidelength, invert_y=False):
+        # Get camera intrinsics
+        with open(filepath, 'r') as file:
+            f, cx, cy = list(map(float, file.readline().split()))[:3]
+            grid_barycenter = np.array(list(map(float, file.readline().split())))
+            near_plane = float(file.readline())
+            scale = float(file.readline())
+            height, width = map(float, file.readline().split())
+
+            try:
+                world2cam_poses = int(file.readline())
+            except ValueError:
+                world2cam_poses = None
+
+        if world2cam_poses is None:
+            world2cam_poses = False
+
+        world2cam_poses = bool(world2cam_poses)
+
+        print(cx,cy,f,height,width)
+
+        cx = cx / width * trgt_sidelength
+        cy = cy / height * trgt_sidelength
+        f = trgt_sidelength / height * f
+
+        fx = f
+        if invert_y:
+            fy = -f
+        else:
+            fy = f
+
+        # Build the intrinsic matrices
+        full_intrinsic = np.array([[fx, 0., cx, 0.],
+                                   [0., fy, cy, 0],
+                                   [0., 0, 1, 0],
+                                   [0, 0, 0, 1]])
+
+        return full_intrinsic, grid_barycenter, scale, near_plane, world2cam_poses
+
+
+    def load_pose(filename):
+        assert os.path.isfile(filename)
+        nums = open(filename).read().split()
+        return np.array([float(x) for x in nums]).reshape([4,4]).astype(np.float32)
+
+
+    H = 512
+    W = 512
+    deepvoxels_base = '{}/train/{}/'.format(basedir, scene)
+
+    full_intrinsic, grid_barycenter, scale, near_plane, world2cam_poses = parse_intrinsics(os.path.join(deepvoxels_base, 'intrinsics.txt'), H)
+    print(full_intrinsic, grid_barycenter, scale, near_plane, world2cam_poses)
+    focal = full_intrinsic[0,0]
+    print(H, W, focal)
+
+    
+    def dir2poses(posedir):
+        poses = np.stack([load_pose(os.path.join(posedir, f)) for f in sorted(os.listdir(posedir)) if f.endswith('txt')], 0)
+        transf = np.array([
+            [1,0,0,0],
+            [0,-1,0,0],
+            [0,0,-1,0],
+            [0,0,0,1.],
+        ])
+        poses = poses @ transf
+        poses = poses[:,:3,:4].astype(np.float32)
+        return poses
+    
+    posedir = os.path.join(deepvoxels_base, 'pose')
+    poses = dir2poses(posedir)
+    testposes = dir2poses('{}/test/{}/pose'.format(basedir, scene))
+    testposes = testposes[::testskip]
+    valposes = dir2poses('{}/validation/{}/pose'.format(basedir, scene))
+    valposes = valposes[::testskip]
+
+    imgfiles = [f for f in sorted(os.listdir(os.path.join(deepvoxels_base, 'rgb'))) if f.endswith('png')]
+    imgs = np.stack([imageio.imread(os.path.join(deepvoxels_base, 'rgb', f))/255. for f in imgfiles], 0).astype(np.float32)
+    
+    
+    testimgd = '{}/test/{}/rgb'.format(basedir, scene)
+    imgfiles = [f for f in sorted(os.listdir(testimgd)) if f.endswith('png')]
+    testimgs = np.stack([imageio.imread(os.path.join(testimgd, f))/255. for f in imgfiles[::testskip]], 0).astype(np.float32)
+    
+    valimgd = '{}/validation/{}/rgb'.format(basedir, scene)
+    imgfiles = [f for f in sorted(os.listdir(valimgd)) if f.endswith('png')]
+    valimgs = np.stack([imageio.imread(os.path.join(valimgd, f))/255. for f in imgfiles[::testskip]], 0).astype(np.float32)
+    
+    all_imgs = [imgs, valimgs, testimgs]
+    counts = [0] + [x.shape[0] for x in all_imgs]
+    counts = np.cumsum(counts)
+    i_split = [np.arange(counts[i], counts[i+1]) for i in range(3)]
+    
+    imgs = np.concatenate(all_imgs, 0)
+    poses = np.concatenate([poses, valposes, testposes], 0)
+    
+    render_poses = testposes
+    
+    print(poses.shape, imgs.shape)
+    
+    return imgs, poses, render_poses, [H,W,focal], i_split
+```
+
+### nerf/load_llff.py
+```
+import numpy as np
+import os, imageio
+
+
+########## Slightly modified version of LLFF data loading code 
+##########  see https://github.com/Fyusion/LLFF for original
+
+def _minify(basedir, factors=[], resolutions=[]):
+    needtoload = False
+    for r in factors:
+        imgdir = os.path.join(basedir, 'images_{}'.format(r))
+        if not os.path.exists(imgdir):
+            needtoload = True
+    for r in resolutions:
+        imgdir = os.path.join(basedir, 'images_{}x{}'.format(r[1], r[0]))
+        if not os.path.exists(imgdir):
+            needtoload = True
+    if not needtoload:
+        return
+    
+    from shutil import copy
+    from subprocess import check_output
+    
+    imgdir = os.path.join(basedir, 'images')
+    imgs = [os.path.join(imgdir, f) for f in sorted(os.listdir(imgdir))]
+    imgs = [f for f in imgs if any([f.endswith(ex) for ex in ['JPG', 'jpg', 'png', 'jpeg', 'PNG']])]
+    imgdir_orig = imgdir
+    
+    wd = os.getcwd()
+
+    for r in factors + resolutions:
+        if isinstance(r, int):
+            name = 'images_{}'.format(r)
+            resizearg = '{}%'.format(100./r)
+        else:
+            name = 'images_{}x{}'.format(r[1], r[0])
+            resizearg = '{}x{}'.format(r[1], r[0])
+        imgdir = os.path.join(basedir, name)
+        if os.path.exists(imgdir):
+            continue
+            
+        print('Minifying', r, basedir)
+        
+        os.makedirs(imgdir)
+        check_output('cp {}/* {}'.format(imgdir_orig, imgdir), shell=True)
+        
+        ext = imgs[0].split('.')[-1]
+        args = ' '.join(['mogrify', '-resize', resizearg, '-format', 'png', '*.{}'.format(ext)])
+        print(args)
+        os.chdir(imgdir)
+        check_output(args, shell=True)
+        os.chdir(wd)
+        
+        if ext != 'png':
+            check_output('rm {}/*.{}'.format(imgdir, ext), shell=True)
+            print('Removed duplicates')
+        print('Done')
+            
+        
+        
+        
+def _load_data(basedir, factor=None, width=None, height=None, load_imgs=True):
+    
+    poses_arr = np.load(os.path.join(basedir, 'poses_bounds.npy'))
+    poses = poses_arr[:, :-2].reshape([-1, 3, 5]).transpose([1,2,0])
+    bds = poses_arr[:, -2:].transpose([1,0])
+    
+    img0 = [os.path.join(basedir, 'images', f) for f in sorted(os.listdir(os.path.join(basedir, 'images'))) \
+            if f.endswith('JPG') or f.endswith('jpg') or f.endswith('png')][0]
+    sh = imageio.imread(img0).shape
+    
+    sfx = ''
+    
+    if factor is not None:
+        sfx = '_{}'.format(factor)
+        _minify(basedir, factors=[factor])
+        factor = factor
+    elif height is not None:
+        factor = sh[0] / float(height)
+        width = int(sh[1] / factor)
+        _minify(basedir, resolutions=[[height, width]])
+        sfx = '_{}x{}'.format(width, height)
+    elif width is not None:
+        factor = sh[1] / float(width)
+        height = int(sh[0] / factor)
+        _minify(basedir, resolutions=[[height, width]])
+        sfx = '_{}x{}'.format(width, height)
+    else:
+        factor = 1
+    
+    imgdir = os.path.join(basedir, 'images' + sfx)
+    if not os.path.exists(imgdir):
+        print( imgdir, 'does not exist, returning' )
+        return
+    
+    imgfiles = [os.path.join(imgdir, f) for f in sorted(os.listdir(imgdir)) if f.endswith('JPG') or f.endswith('jpg') or f.endswith('png')]
+    if poses.shape[-1] != len(imgfiles):
+        print( 'Mismatch between imgs {} and poses {} !!!!'.format(len(imgfiles), poses.shape[-1]) )
+        return
+    
+    sh = imageio.imread(imgfiles[0]).shape
+    poses[:2, 4, :] = np.array(sh[:2]).reshape([2, 1])
+    poses[2, 4, :] = poses[2, 4, :] * 1./factor
+    
+    if not load_imgs:
+        return poses, bds
+    
+    def imread(f):
+        if f.endswith('png'):
+            return imageio.imread(f, ignoregamma=True)
+        else:
+            return imageio.imread(f)
+        
+    imgs = imgs = [imread(f)[...,:3]/255. for f in imgfiles]
+    imgs = np.stack(imgs, -1)  
+    
+    print('Loaded image data', imgs.shape, poses[:,-1,0])
+    return poses, bds, imgs
+
+    
+            
+            
+    
+
+def normalize(x):
+    return x / np.linalg.norm(x)
+
+def viewmatrix(z, up, pos):
+    vec2 = normalize(z)
+    vec1_avg = up
+    vec0 = normalize(np.cross(vec1_avg, vec2))
+    vec1 = normalize(np.cross(vec2, vec0))
+    m = np.stack([vec0, vec1, vec2, pos], 1)
+    return m
+
+def ptstocam(pts, c2w):
+    tt = np.matmul(c2w[:3,:3].T, (pts-c2w[:3,3])[...,np.newaxis])[...,0]
+    return tt
+
+def poses_avg(poses):
+
+    hwf = poses[0, :3, -1:]
+
+    center = poses[:, :3, 3].mean(0)
+    vec2 = normalize(poses[:, :3, 2].sum(0))
+    up = poses[:, :3, 1].sum(0)
+    c2w = np.concatenate([viewmatrix(vec2, up, center), hwf], 1)
+    
+    return c2w
+
+
+
+def render_path_spiral(c2w, up, rads, focal, zdelta, zrate, rots, N):
+    render_poses = []
+    rads = np.array(list(rads) + [1.])
+    hwf = c2w[:,4:5]
+    
+    for theta in np.linspace(0., 2. * np.pi * rots, N+1)[:-1]:
+        c = np.dot(c2w[:3,:4], np.array([np.cos(theta), -np.sin(theta), -np.sin(theta*zrate), 1.]) * rads) 
+        z = normalize(c - np.dot(c2w[:3,:4], np.array([0,0,-focal, 1.])))
+        render_poses.append(np.concatenate([viewmatrix(z, up, c), hwf], 1))
+    return render_poses
+    
+
+
+def recenter_poses(poses):
+
+    poses_ = poses+0
+    bottom = np.reshape([0,0,0,1.], [1,4])
+    c2w = poses_avg(poses)
+    c2w = np.concatenate([c2w[:3,:4], bottom], -2)
+    bottom = np.tile(np.reshape(bottom, [1,1,4]), [poses.shape[0],1,1])
+    poses = np.concatenate([poses[:,:3,:4], bottom], -2)
+
+    poses = np.linalg.inv(c2w) @ poses
+    poses_[:,:3,:4] = poses[:,:3,:4]
+    poses = poses_
+    return poses
+
+
+#####################
+
+
+def spherify_poses(poses, bds):
+    
+    p34_to_44 = lambda p : np.concatenate([p, np.tile(np.reshape(np.eye(4)[-1,:], [1,1,4]), [p.shape[0], 1,1])], 1)
+    
+    rays_d = poses[:,:3,2:3]
+    rays_o = poses[:,:3,3:4]
+
+    def min_line_dist(rays_o, rays_d):
+        A_i = np.eye(3) - rays_d * np.transpose(rays_d, [0,2,1])
+        b_i = -A_i @ rays_o
+        pt_mindist = np.squeeze(-np.linalg.inv((np.transpose(A_i, [0,2,1]) @ A_i).mean(0)) @ (b_i).mean(0))
+        return pt_mindist
+
+    pt_mindist = min_line_dist(rays_o, rays_d)
+    
+    center = pt_mindist
+    up = (poses[:,:3,3] - center).mean(0)
+
+    vec0 = normalize(up)
+    vec1 = normalize(np.cross([.1,.2,.3], vec0))
+    vec2 = normalize(np.cross(vec0, vec1))
+    pos = center
+    c2w = np.stack([vec1, vec2, vec0, pos], 1)
+
+    poses_reset = np.linalg.inv(p34_to_44(c2w[None])) @ p34_to_44(poses[:,:3,:4])
+
+    rad = np.sqrt(np.mean(np.sum(np.square(poses_reset[:,:3,3]), -1)))
+    
+    sc = 1./rad
+    poses_reset[:,:3,3] *= sc
+    bds *= sc
+    rad *= sc
+    
+    centroid = np.mean(poses_reset[:,:3,3], 0)
+    zh = centroid[2]
+    radcircle = np.sqrt(rad**2-zh**2)
+    new_poses = []
+    
+    for th in np.linspace(0.,2.*np.pi, 120):
+
+        camorigin = np.array([radcircle * np.cos(th), radcircle * np.sin(th), zh])
+        up = np.array([0,0,-1.])
+
+        vec2 = normalize(camorigin)
+        vec0 = normalize(np.cross(vec2, up))
+        vec1 = normalize(np.cross(vec2, vec0))
+        pos = camorigin
+        p = np.stack([vec0, vec1, vec2, pos], 1)
+
+        new_poses.append(p)
+
+    new_poses = np.stack(new_poses, 0)
+    
+    new_poses = np.concatenate([new_poses, np.broadcast_to(poses[0,:3,-1:], new_poses[:,:3,-1:].shape)], -1)
+    poses_reset = np.concatenate([poses_reset[:,:3,:4], np.broadcast_to(poses[0,:3,-1:], poses_reset[:,:3,-1:].shape)], -1)
+    
+    return poses_reset, new_poses, bds
+    
+
+def load_llff_data(basedir, factor=8, recenter=True, bd_factor=.75, spherify=False, path_zflat=False):
+    poses, bds, imgs = _load_data(basedir, factor=factor) # factor=8 downsamples original imgs by 8x
+    print('Loaded', basedir, bds.min(), bds.max())
+    
+    # Correct rotation matrix ordering and move variable dim to axis 0
+    poses = np.concatenate([poses[:, 1:2, :], -poses[:, 0:1, :], poses[:, 2:, :]], 1)
+    poses = np.moveaxis(poses, -1, 0).astype(np.float32)
+    imgs = np.moveaxis(imgs, -1, 0).astype(np.float32)
+    images = imgs
+    bds = np.moveaxis(bds, -1, 0).astype(np.float32)
+    
+    # Rescale if bd_factor is provided
+    sc = 1. if bd_factor is None else 1./(bds.min() * bd_factor)
+    poses[:,:3,3] *= sc
+    bds *= sc
+    
+    if recenter:
+        poses = recenter_poses(poses)
+        
+    if spherify:
+        poses, render_poses, bds = spherify_poses(poses, bds)
+
+    else:
+        
+        c2w = poses_avg(poses)
+        print('recentered', c2w.shape)
+        print(c2w[:3,:4])
+
+        ## Get spiral
+        # Get average pose
+        up = normalize(poses[:, :3, 1].sum(0))
+
+        # Find a reasonable "focus depth" for this dataset
+        close_depth, inf_depth = bds.min()*.9, bds.max()*5.
+        dt = .75
+        mean_dz = 1./(((1.-dt)/close_depth + dt/inf_depth))
+        focal = mean_dz
+
+        # Get radii for spiral path
+        shrink_factor = .8
+        zdelta = close_depth * .2
+        tt = poses[:,:3,3] # ptstocam(poses[:3,3,:].T, c2w).T
+        rads = np.percentile(np.abs(tt), 90, 0)
+        c2w_path = c2w
+        N_views = 120
+        N_rots = 2
+        if path_zflat:
+#             zloc = np.percentile(tt, 10, 0)[2]
+            zloc = -close_depth * .1
+            c2w_path[:3,3] = c2w_path[:3,3] + zloc * c2w_path[:3,2]
+            rads[2] = 0.
+            N_rots = 1
+            N_views/=2
+
+        # Generate poses for spiral path
+        render_poses = render_path_spiral(c2w_path, up, rads, focal, zdelta, zrate=.5, rots=N_rots, N=N_views)
+        
+        
+    render_poses = np.array(render_poses).astype(np.float32)
+
+    c2w = poses_avg(poses)
+    print('Data:')
+    print(poses.shape, images.shape, bds.shape)
+    
+    dists = np.sum(np.square(c2w[:3,3] - poses[:,:3,3]), -1)
+    i_test = np.argmin(dists)
+    print('HOLDOUT view is', i_test)
+    
+    images = images.astype(np.float32)
+    poses = poses.astype(np.float32)
+
+    return images, poses, bds, render_poses, i_test
+```
+
+### nerf/run_nerf.py
+```
+import os
+import configargparse
+import numpy as np
+import imageio
+
+import time
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import torch.multiprocessing as mp
+from tqdm import tqdm, trange
+
+import matplotlib.pyplot as plt
+
+from run_nerf_helpers import *
+
+from load_llff import load_llff_data
+from load_deepvoxels import load_dv_data
+from load_blender import load_blender_data
+from load_LINEMOD import load_LINEMOD_data
+
+
+device = None
+np.random.seed(0)
+DEBUG = None
+log_filename = None
+
+
+def batchify(fn, chunk):
+    """Constructs a version of 'fn' that applies to smaller batches.
+    """
+    if chunk is None:
+        return fn
+    def ret(inputs):
+        return torch.cat([fn(inputs[i:i+chunk]) for i in range(0, inputs.shape[0], chunk)], 0)
+    return ret
+
+
+def run_network(inputs, viewdirs, fn, embed_fn, embeddirs_fn, netchunk=1024*64):
+    """Prepares inputs and applies network 'fn'.
+    """
+    inputs_flat = torch.reshape(inputs, [-1, inputs.shape[-1]])
+    embedded = embed_fn(inputs_flat)
+
+    if viewdirs is not None:
+        input_dirs = viewdirs[:,None].expand(inputs.shape)
+        input_dirs_flat = torch.reshape(input_dirs, [-1, input_dirs.shape[-1]])
+        embedded_dirs = embeddirs_fn(input_dirs_flat)
+        embedded = torch.cat([embedded, embedded_dirs], -1)
+
+    outputs_flat = batchify(fn, netchunk)(embedded)
+    outputs = torch.reshape(outputs_flat, list(inputs.shape[:-1]) + [outputs_flat.shape[-1]])
+    return outputs
+
+
+def batchify_rays(rays_flat, chunk=1024*32, **kwargs):
+    """Render rays in smaller minibatches to avoid OOM.
+    """
+    all_ret = {}
+    for i in range(0, rays_flat.shape[0], chunk):
+        ret = render_rays(rays_flat[i:i+chunk], **kwargs)
+        for k in ret:
+            if k not in all_ret:
+                all_ret[k] = []
+            all_ret[k].append(ret[k])
+
+    all_ret = {k : torch.cat(all_ret[k], 0) for k in all_ret}
+    return all_ret
+
+
+def render(H, W, K, chunk=1024*32, rays=None, c2w=None, ndc=True,
+                  near=0., far=1.,
+                  use_viewdirs=False, c2w_staticcam=None,
+                  **kwargs):
+    """Render rays
+    Args:
+      H: int. Height of image in pixels.
+      W: int. Width of image in pixels.
+      focal: float. Focal length of pinhole camera.
+      chunk: int. Maximum number of rays to process simultaneously. Used to
+        control maximum memory usage. Does not affect final results.
+      rays: array of shape [2, batch_size, 3]. Ray origin and direction for
+        each example in batch.
+      c2w: array of shape [3, 4]. Camera-to-world transformation matrix.
+      ndc: bool. If True, represent ray origin, direction in NDC coordinates.
+      near: float or array of shape [batch_size]. Nearest distance for a ray.
+      far: float or array of shape [batch_size]. Farthest distance for a ray.
+      use_viewdirs: bool. If True, use viewing direction of a point in space in model.
+      c2w_staticcam: array of shape [3, 4]. If not None, use this transformation matrix for 
+       camera while using other c2w argument for viewing directions.
+    Returns:
+      rgb_map: [batch_size, 3]. Predicted RGB values for rays.
+      disp_map: [batch_size]. Disparity map. Inverse of depth.
+      acc_map: [batch_size]. Accumulated opacity (alpha) along a ray.
+      extras: dict with everything returned by render_rays().
+    """
+    if c2w is not None:
+        # special case to render full image
+        rays_o, rays_d = get_rays(H, W, K, c2w)
+    else:
+        # use provided ray batch
+        rays_o, rays_d = rays
+
+    if use_viewdirs:
+        # provide ray directions as input
+        viewdirs = rays_d
+        if c2w_staticcam is not None:
+            # special case to visualize effect of viewdirs
+            rays_o, rays_d = get_rays(H, W, K, c2w_staticcam)
+        viewdirs = viewdirs / torch.norm(viewdirs, dim=-1, keepdim=True)
+        viewdirs = torch.reshape(viewdirs, [-1,3]).float()
+
+    sh = rays_d.shape # [..., 3]
+    if ndc:
+        # for forward facing scenes
+        rays_o, rays_d = ndc_rays(H, W, K[0][0], 1., rays_o, rays_d)
+
+    # Create ray batch
+    rays_o = torch.reshape(rays_o, [-1,3]).float()
+    rays_d = torch.reshape(rays_d, [-1,3]).float()
+
+    near, far = near * torch.ones_like(rays_d[...,:1]), far * torch.ones_like(rays_d[...,:1])
+    rays = torch.cat([rays_o, rays_d, near, far], -1)
+    if use_viewdirs:
+        rays = torch.cat([rays, viewdirs], -1)
+
+    # Render and reshape
+    all_ret = batchify_rays(rays, chunk, **kwargs)
+    for k in all_ret:
+        k_sh = list(sh[:-1]) + list(all_ret[k].shape[1:])
+        all_ret[k] = torch.reshape(all_ret[k], k_sh)
+
+    k_extract = ['rgb_map', 'disp_map', 'acc_map']
+    ret_list = [all_ret[k] for k in k_extract]
+    ret_dict = {k : all_ret[k] for k in all_ret if k not in k_extract}
+    return ret_list + [ret_dict]
+
+
+def render_path(render_poses, hwf, K, chunk, render_kwargs, gt_imgs=None, savedir=None, render_factor=0):
+
+    H, W, focal = hwf
+
+    if render_factor!=0:
+        # Render downsampled for speed
+        H = H // render_factor
+        W = W // render_factor
+        focal = focal / render_factor
+        
+    rgbs, disps = [], []
+    t = time.time()
+    for i, c2w in enumerate(tqdm(render_poses)):
+        print(i, time.time() - t)
+        t = time.time()
+        rgb, disp, acc, _ = render(H, W, K, chunk=chunk, c2w=c2w[:3,:4], **render_kwargs)
+        rgbs.append(rgb.cpu().numpy())
+        disps.append(disp.cpu().numpy())
+        if i==0:
+            print(rgb.shape, disp.shape)
+
+        """
+        if gt_imgs is not None and render_factor==0:
+            p = -10. * np.log10(np.mean(np.square(rgb.cpu().numpy() - gt_imgs[i])))
+            print(p)
+        """
+        if savedir is not None:
+            rgb8 = to8b(rgbs[-1])
+            filename = os.path.join(savedir, '{:03d}.png'.format(i))
+            imageio.imwrite(filename, rgb8)
+
+    rgbs = np.stack(rgbs, 0)
+    disps = np.stack(disps, 0)
+
+    return rgbs, disps
+
+
+def create_nerf(args):
+    """Instantiate NeRF's MLP model.
+    """
+    if args.transfer is not None:
+        
+        data_name, scene_name = args.transfer.split('.')
+        ckpt = torch.load(f'./logs/{data_name}/e100k/{scene_name}/100000.tar')
+        coarse_state_dict = ckpt['network_fn_state_dict']
+        fine_state_dict = ckpt['network_fine_state_dict']
+    
+    embed_fn, input_ch = get_embedder(args.multires, args.i_embed)
+
+    input_ch_views = 0
+    embeddirs_fn = None
+    if args.use_viewdirs:
+        embeddirs_fn, input_ch_views = get_embedder(args.multires_views, args.i_embed)
+    output_ch = 5 if args.N_importance > 0 else 4
+    skips = [4]
+    model_kwargs = dict(
+        D=args.netdepth, W=args.netwidth,
+        input_ch=input_ch, output_ch=output_ch, skips=skips,
+        input_ch_views=input_ch_views, use_viewdirs=args.use_viewdirs,
+    )
+    model = NeRF(**model_kwargs).to(device)
+    if args.transfer is not None:
+        print('Loading coarse state_dict...')
+        model.load_state_dict(coarse_state_dict)
+    torch.save(model_kwargs, os.path.join(args.basedir, args.expname, 'model_kwargs_coarse.pt'))
+    grad_vars = list(model.parameters())
+
+    model_fine = None
+    if args.N_importance > 0:
+        model_kwargs = dict(
+            D=args.netdepth_fine, W=args.netwidth_fine,
+            input_ch=input_ch, output_ch=output_ch, skips=skips,
+            input_ch_views=input_ch_views, use_viewdirs=args.use_viewdirs,
+        )
+        model_fine = NeRF(**model_kwargs).to(device)
+        if args.transfer is not None:
+            print('Loading fine state_dict...')
+            model_fine.load_state_dict(fine_state_dict)
+        torch.save(model_kwargs, os.path.join(args.basedir, args.expname, 'model_kwargs_fine.pt'))
+        grad_vars += list(model_fine.parameters())
+
+    network_query_fn = lambda inputs, viewdirs, network_fn : run_network(inputs, viewdirs, network_fn,
+                                                                embed_fn=embed_fn,
+                                                                embeddirs_fn=embeddirs_fn,
+                                                                netchunk=args.netchunk)
+
+    # Create optimizer
+    optimizer = torch.optim.Adam(params=grad_vars, lr=args.lrate, betas=(0.9, 0.999))
+
+    start = 0
+    basedir, expname = args.basedir, args.expname
+    ##########################
+
+    # Load checkpoints
+    if args.ft_path is not None and args.ft_path!='None':
+        ckpts = [args.ft_path]
+    else:
+        ckpts = [os.path.join(basedir, expname, f) for f in sorted(os.listdir(os.path.join(basedir, expname))) if 'tar' in f]
+
+    print('Found ckpts', ckpts)
+    if len(ckpts) > 0 and not args.no_reload:
+        ckpt_path = ckpts[-1]
+        print('Reloading from', ckpt_path)
+        ckpt = torch.load(ckpt_path)
+
+        start = ckpt['global_step']
+        optimizer.load_state_dict(ckpt['optimizer_state_dict'])
+
+        # Load model
+        model.load_state_dict(ckpt['network_fn_state_dict'])
+        if model_fine is not None:
+            model_fine.load_state_dict(ckpt['network_fine_state_dict'])
+
+    ##########################
+
+    render_kwargs_train = {
+        'network_query_fn' : network_query_fn,
+        'perturb' : args.perturb,
+        'N_importance' : args.N_importance,
+        'network_fine' : model_fine,
+        'N_samples' : args.N_samples,
+        'network_fn' : model,
+        'use_viewdirs' : args.use_viewdirs,
+        'white_bkgd' : args.white_bkgd,
+        'raw_noise_std' : args.raw_noise_std,
+    }
+
+    # NDC only good for LLFF-style forward facing data
+    if args.dataset_type != 'llff' or args.no_ndc:
+        print('Not ndc!')
+        render_kwargs_train['ndc'] = False
+        render_kwargs_train['lindisp'] = args.lindisp
+
+    render_kwargs_test = {k : render_kwargs_train[k] for k in render_kwargs_train}
+    render_kwargs_test['perturb'] = False
+    render_kwargs_test['raw_noise_std'] = 0.
+
+    return render_kwargs_train, render_kwargs_test, start, grad_vars, optimizer
+
+
+def raw2outputs(raw, z_vals, rays_d, raw_noise_std=0, white_bkgd=False, pytest=False):
+    """Transforms model's predictions to semantically meaningful values.
+    Args:
+        raw: [num_rays, num_samples along ray, 4]. Prediction from model.
+        z_vals: [num_rays, num_samples along ray]. Integration time.
+        rays_d: [num_rays, 3]. Direction of each ray.
+    Returns:
+        rgb_map: [num_rays, 3]. Estimated RGB color of a ray.
+        disp_map: [num_rays]. Disparity map. Inverse of depth map.
+        acc_map: [num_rays]. Sum of weights along each ray.
+        weights: [num_rays, num_samples]. Weights assigned to each sampled color.
+        depth_map: [num_rays]. Estimated distance to object.
+    """
+    raw2alpha = lambda raw, dists, act_fn=F.relu: 1.-torch.exp(-act_fn(raw)*dists)
+
+    dists = z_vals[...,1:] - z_vals[...,:-1]
+    dists = torch.cat([dists, torch.Tensor([1e10]).expand(dists[...,:1].shape)], -1)  # [N_rays, N_samples]
+
+    dists = dists * torch.norm(rays_d[...,None,:], dim=-1)
+
+    rgb = torch.sigmoid(raw[...,:3])  # [N_rays, N_samples, 3]
+    noise = 0.
+    if raw_noise_std > 0.:
+        noise = torch.randn(raw[...,3].shape) * raw_noise_std
+
+        # Overwrite randomly sampled data if pytest
+        if pytest:
+            np.random.seed(0)
+            noise = np.random.rand(*list(raw[...,3].shape)) * raw_noise_std
+            noise = torch.Tensor(noise)
+
+    alpha = raw2alpha(raw[...,3] + noise, dists)  # [N_rays, N_samples]
+    # weights = alpha * tf.math.cumprod(1.-alpha + 1e-10, -1, exclusive=True)
+    weights = alpha * torch.cumprod(torch.cat([torch.ones((alpha.shape[0], 1)), 1.-alpha + 1e-10], -1), -1)[:, :-1]
+    rgb_map = torch.sum(weights[...,None] * rgb, -2)  # [N_rays, 3]
+
+    depth_map = torch.sum(weights * z_vals, -1)
+    disp_map = 1./torch.max(1e-10 * torch.ones_like(depth_map), depth_map / torch.sum(weights, -1))
+    acc_map = torch.sum(weights, -1)
+
+    if white_bkgd:
+        rgb_map = rgb_map + (1.-acc_map[...,None])
+
+    return rgb_map, disp_map, acc_map, weights, depth_map
+
+
+def render_rays(ray_batch,
+                network_fn,
+                network_query_fn,
+                N_samples,
+                retraw=False,
+                lindisp=False,
+                perturb=0.,
+                N_importance=0,
+                network_fine=None,
+                white_bkgd=False,
+                raw_noise_std=0.,
+                verbose=False,
+                pytest=False):
+    """Volumetric rendering.
+    Args:
+      ray_batch: array of shape [batch_size, ...]. All information necessary
+        for sampling along a ray, including: ray origin, ray direction, min
+        dist, max dist, and unit-magnitude viewing direction.
+      network_fn: function. Model for predicting RGB and density at each point
+        in space.
+      network_query_fn: function used for passing queries to network_fn.
+      N_samples: int. Number of different times to sample along each ray.
+      retraw: bool. If True, include model's raw, unprocessed predictions.
+      lindisp: bool. If True, sample linearly in inverse depth rather than in depth.
+      perturb: float, 0 or 1. If non-zero, each ray is sampled at stratified random points in time.
+      N_importance: int. Number of additional times to sample along each ray.
+        These samples are only passed to network_fine.
+      network_fine: "fine" network with same spec as network_fn.
+      white_bkgd: bool. If True, assume a white background.
+      raw_noise_std: ...
+      verbose: bool. If True, print more debugging info.
+    Returns:
+      rgb_map: [num_rays, 3]. Estimated RGB color of a ray. Comes from fine model.
+      disp_map: [num_rays]. Disparity map. 1 / depth.
+      acc_map: [num_rays]. Accumulated opacity along each ray. Comes from fine model.
+      raw: [num_rays, num_samples, 4]. Raw predictions from model.
+      rgb0: See rgb_map. Output for coarse model.
+      disp0: See disp_map. Output for coarse model.
+      acc0: See acc_map. Output for coarse model.
+      z_std: [num_rays]. Standard deviation of distances along ray for each
+        sample.
+    """
+    N_rays = ray_batch.shape[0]
+    rays_o, rays_d = ray_batch[:,0:3], ray_batch[:,3:6] # [N_rays, 3] each
+    viewdirs = ray_batch[:,-3:] if ray_batch.shape[-1] > 8 else None
+    bounds = torch.reshape(ray_batch[...,6:8], [-1,1,2])
+    near, far = bounds[...,0], bounds[...,1] # [-1,1]
+
+    t_vals = torch.linspace(0., 1., steps=N_samples)
+    if not lindisp:
+        z_vals = near * (1.-t_vals) + far * (t_vals)
+    else:
+        z_vals = 1./(1./near * (1.-t_vals) + 1./far * (t_vals))
+
+    z_vals = z_vals.expand([N_rays, N_samples])
+
+    if perturb > 0.:
+        # get intervals between samples
+        mids = .5 * (z_vals[...,1:] + z_vals[...,:-1])
+        upper = torch.cat([mids, z_vals[...,-1:]], -1)
+        lower = torch.cat([z_vals[...,:1], mids], -1)
+        # stratified samples in those intervals
+        t_rand = torch.rand(z_vals.shape)
+
+        # Pytest, overwrite u with numpy's fixed random numbers
+        if pytest:
+            np.random.seed(0)
+            t_rand = np.random.rand(*list(z_vals.shape))
+            t_rand = torch.Tensor(t_rand)
+
+        z_vals = lower + (upper - lower) * t_rand
+
+    pts = rays_o[...,None,:] + rays_d[...,None,:] * z_vals[...,:,None] # [N_rays, N_samples, 3]
+
+
+    # raw = run_network(pts)
+    raw = network_query_fn(pts, viewdirs, network_fn)
+    rgb_map, disp_map, acc_map, weights, depth_map = raw2outputs(raw, z_vals, rays_d, raw_noise_std, white_bkgd, pytest=pytest)
+
+    if N_importance > 0:
+
+        rgb_map_0, disp_map_0, acc_map_0 = rgb_map, disp_map, acc_map
+
+        z_vals_mid = .5 * (z_vals[...,1:] + z_vals[...,:-1])
+        z_samples = sample_pdf(z_vals_mid, weights[...,1:-1], N_importance, det=(perturb==0.), pytest=pytest)
+        z_samples = z_samples.detach()
+
+        z_vals, _ = torch.sort(torch.cat([z_vals, z_samples], -1), -1)
+        pts = rays_o[...,None,:] + rays_d[...,None,:] * z_vals[...,:,None] # [N_rays, N_samples + N_importance, 3]
+
+        run_fn = network_fn if network_fine is None else network_fine
+        # raw = run_network(pts, fn=run_fn)
+        raw = network_query_fn(pts, viewdirs, run_fn)
+
+        rgb_map, disp_map, acc_map, weights, depth_map = raw2outputs(raw, z_vals, rays_d, raw_noise_std, white_bkgd, pytest=pytest)
+
+    ret = {'rgb_map' : rgb_map, 'disp_map' : disp_map, 'acc_map' : acc_map}
+    if retraw:
+        ret['raw'] = raw
+    if N_importance > 0:
+        ret['rgb0'] = rgb_map_0
+        ret['disp0'] = disp_map_0
+        ret['acc0'] = acc_map_0
+        ret['z_std'] = torch.std(z_samples, dim=-1, unbiased=False)  # [N_rays]
+
+    for k in ret:
+        if (torch.isnan(ret[k]).any() or torch.isinf(ret[k]).any()) and DEBUG:
+            print(f"! [Numerical Error] {k} contains nan or inf.")
+
+    return ret
+
+
+def config_parser():
+    parser = configargparse.ArgumentParser()
+    parser.add_argument('--config', is_config_file=True, 
+                        help='config file path')
+    parser.add_argument('--device', type=int, default=-1, 
+                        help='index of the gpu to use. -1 to use cpu.')
+    parser.add_argument('--debug', default=False, action='store_true', 
+                        help='flag for debug mode.')
+    parser.add_argument("--expname", type=str, 
+                        help='experiment name')
+    parser.add_argument("--basedir", type=str, default='./logs/', 
+                        help='where to store ckpts and logs')
+    parser.add_argument("--datadir", type=str, default='./data/llff/fern', 
+                        help='input data directory')
+    parser.add_argument("--transfer", type=str, default=None, 
+                        help='an expert to initialize with')
+
+    # training options
+    parser.add_argument("--n_iters", type=int, default=200_000, 
+                        help='layers in network')
+    parser.add_argument("--netdepth", type=int, default=8, 
+                        help='layers in network')
+    parser.add_argument("--netwidth", type=int, default=256, 
+                        help='channels per layer')
+    parser.add_argument("--netdepth_fine", type=int, default=8, 
+                        help='layers in fine network')
+    parser.add_argument("--netwidth_fine", type=int, default=256, 
+                        help='channels per layer in fine network')
+    parser.add_argument("--N_rand", type=int, default=32*32*4, 
+                        help='batch size (number of random rays per gradient step)')
+    parser.add_argument("--lrate", type=float, default=5e-4, 
+                        help='learning rate')
+    parser.add_argument("--lrate_decay", type=int, default=250, 
+                        help='exponential learning rate decay (in 1000 steps)')
+    parser.add_argument("--chunk", type=int, default=1024*32, 
+                        help='number of rays processed in parallel, decrease if running out of memory')
+    parser.add_argument("--netchunk", type=int, default=1024*64, 
+                        help='number of pts sent through network in parallel, decrease if running out of memory')
+    parser.add_argument("--no_batching", action='store_true', 
+                        help='only take random rays from 1 image at a time')
+    parser.add_argument("--no_reload", action='store_true', 
+                        help='do not reload weights from saved ckpt')
+    parser.add_argument("--ft_path", type=str, default=None, 
+                        help='specific weights npy file to reload for coarse network')
+
+    # rendering options
+    parser.add_argument("--N_samples", type=int, default=64, 
+                        help='number of coarse samples per ray')
+    parser.add_argument("--N_importance", type=int, default=0,
+                        help='number of additional fine samples per ray')
+    parser.add_argument("--perturb", type=float, default=1.,
+                        help='set to 0. for no jitter, 1. for jitter')
+    parser.add_argument("--use_viewdirs", action='store_true', 
+                        help='use full 5D input instead of 3D')
+    parser.add_argument("--i_embed", type=int, default=0, 
+                        help='set 0 for default positional encoding, -1 for none')
+    parser.add_argument("--multires", type=int, default=10, 
+                        help='log2 of max freq for positional encoding (3D location)')
+    parser.add_argument("--multires_views", type=int, default=4, 
+                        help='log2 of max freq for positional encoding (2D direction)')
+    parser.add_argument("--raw_noise_std", type=float, default=0., 
+                        help='std dev of noise added to regularize sigma_a output, 1e0 recommended')
+
+    parser.add_argument("--render_only", action='store_true', 
+                        help='do not optimize, reload weights and render out render_poses path')
+    parser.add_argument("--render_test", action='store_true', 
+                        help='render the test set instead of render_poses path')
+    parser.add_argument("--render_factor", type=int, default=0, 
+                        help='downsampling factor to speed up rendering, set 4 or 8 for fast preview')
+
+    # training options
+    parser.add_argument("--precrop_iters", type=int, default=0,
+                        help='number of steps to train on central crops')
+    parser.add_argument("--precrop_frac", type=float,
+                        default=.5, help='fraction of img taken for central crops') 
+
+    # dataset options
+    parser.add_argument("--dataset_type", type=str, default='llff', 
+                        help='options: llff / blender / deepvoxels')
+    parser.add_argument("--testskip", type=int, default=8, 
+                        help='will load 1/N images from test/val sets, useful for large datasets like deepvoxels')
+
+    ## deepvoxels flags
+    parser.add_argument("--shape", type=str, default='greek', 
+                        help='options : armchair / cube / greek / vase')
+
+    ## blender flags
+    parser.add_argument("--white_bkgd", action='store_true', 
+                        help='set to render synthetic data on a white bkgd (always use for dvoxels)')
+    parser.add_argument("--half_res", action='store_true', 
+                        help='load blender synthetic data at 400x400 instead of 800x800')
+
+    ## llff flags
+    parser.add_argument("--factor", type=int, default=8, 
+                        help='downsample factor for LLFF images')
+    parser.add_argument("--no_ndc", action='store_true', 
+                        help='do not use normalized device coordinates (set for non-forward facing scenes)')
+    parser.add_argument("--lindisp", action='store_true', 
+                        help='sampling linearly in disparity rather than depth')
+    parser.add_argument("--spherify", action='store_true', 
+                        help='set for spherical 360 scenes')
+    parser.add_argument("--llffhold", type=int, default=8, 
+                        help='will take every 1/N images as LLFF test set, paper uses 8')
+
+    # logging/saving options
+    parser.add_argument("--i_print",   type=int, default=100, 
+                        help='frequency of console printout and metric loggin')
+    parser.add_argument("--i_img",     type=int, default=500, 
+                        help='frequency of tensorboard image logging')
+    parser.add_argument("--i_weights", type=int, default=10000, 
+                        help='frequency of weight ckpt saving')
+    parser.add_argument("--i_testset", type=int, default=50000, 
+                        help='frequency of testset saving')
+    parser.add_argument("--i_video",   type=int, default=50000, 
+                        help='frequency of render_poses video saving')
+
+    return parser
+
+
+def train():
+    parser = config_parser()
+    args = parser.parse_args()
+    
+    global device, DEBUG
+    if args.device == -1:
+        device = 'cpu'
+    else:
+        os.environ["CUDA_DEVICE_ORDER"] = 'PCI_BUS_ID'
+        os.environ["CUDA_VISIBLE_DEVICES"] = f'{args.device}'
+        device = 'cuda'
+    DEBUG = args.debug
+
+    # Load data
+    K = None
+    if args.dataset_type == 'llff':
+        images, poses, bds, render_poses, i_test = load_llff_data(args.datadir, args.factor,
+                                                                  recenter=True, bd_factor=.75,
+                                                                  spherify=args.spherify)
+        hwf = poses[0,:3,-1]
+        poses = poses[:,:3,:4]
+        print('Loaded llff', images.shape, render_poses.shape, hwf, args.datadir)
+        if not isinstance(i_test, list):
+            i_test = [i_test]
+
+        if args.llffhold > 0:
+            print('Auto LLFF holdout,', args.llffhold)
+            i_test = np.arange(images.shape[0])[::args.llffhold]
+
+        i_val = i_test
+        i_train = np.array([i for i in np.arange(int(images.shape[0])) if
+                        (i not in i_test and i not in i_val)])
+
+        print('DEFINING BOUNDS')
+        if args.no_ndc:
+            near = np.ndarray.min(bds) * .9
+            far = np.ndarray.max(bds) * 1.
+            
+        else:
+            near = 0.
+            far = 1.
+        print('NEAR FAR', near, far)
+
+    elif args.dataset_type == 'blender':
+        images, poses, render_poses, hwf, i_split = load_blender_data(args.datadir, args.half_res, args.testskip)
+        print('Loaded blender', images.shape, render_poses.shape, hwf, args.datadir)
+        i_train, i_val, i_test = i_split
+
+        near = 2.
+        far = 6.
+
+        if args.white_bkgd:
+            images = images[...,:3]*images[...,-1:] + (1.-images[...,-1:])
+        else:
+            images = images[...,:3]
+
+    elif args.dataset_type == 'LINEMOD':
+        images, poses, render_poses, hwf, K, i_split, near, far = load_LINEMOD_data(args.datadir, args.half_res, args.testskip)
+        print(f'Loaded LINEMOD, images shape: {images.shape}, hwf: {hwf}, K: {K}')
+        print(f'[CHECK HERE] near: {near}, far: {far}.')
+        i_train, i_val, i_test = i_split
+
+        if args.white_bkgd:
+            images = images[...,:3]*images[...,-1:] + (1.-images[...,-1:])
+        else:
+            images = images[...,:3]
+
+    elif args.dataset_type == 'deepvoxels':
+
+        images, poses, render_poses, hwf, i_split = load_dv_data(scene=args.shape,
+                                                                 basedir=args.datadir,
+                                                                 testskip=args.testskip)
+
+        print('Loaded deepvoxels', images.shape, render_poses.shape, hwf, args.datadir)
+        i_train, i_val, i_test = i_split
+
+        hemi_R = np.mean(np.linalg.norm(poses[:,:3,-1], axis=-1))
+        near = hemi_R-1.
+        far = hemi_R+1.
+
+    else:
+        print('Unknown dataset type', args.dataset_type, 'exiting')
+        return
+
+    # Cast intrinsics to right types
+    H, W, focal = hwf
+    H, W = int(H), int(W)
+    hwf = [H, W, focal]
+
+    if K is None:
+        K = np.array([
+            [focal, 0, 0.5*W],
+            [0, focal, 0.5*H],
+            [0, 0, 1]
+        ])
+
+    if args.render_test:
+        render_poses = np.array(poses[i_test])
+
+    # Create log dir and copy the config file
+    basedir = args.basedir
+    expname = args.expname
+    os.makedirs(os.path.join(basedir, expname), exist_ok=True)
+    f = os.path.join(basedir, expname, 'args.txt')
+    with open(f, 'w') as file:
+        for arg in sorted(vars(args)):
+            attr = getattr(args, arg)
+            file.write('{} = {}\n'.format(arg, attr))
+    if args.config is not None:
+        f = os.path.join(basedir, expname, 'config.txt')
+        with open(f, 'w') as file:
+            file.write(open(args.config, 'r').read())
+
+    # Create nerf model
+    render_kwargs_train, render_kwargs_test, start, grad_vars, optimizer = create_nerf(args)
+    global_step = start
+
+    bds_dict = {
+        'near' : near,
+        'far' : far,
+    }
+    render_kwargs_train.update(bds_dict)
+    render_kwargs_test.update(bds_dict)
+
+    # Move testing data to GPU
+    render_poses = torch.Tensor(render_poses).to(device)
+
+    # Short circuit if only rendering out from trained model
+    if args.render_only:
+        print('RENDER ONLY')
+        with torch.no_grad():
+            if args.render_test:
+                # render_test switches to test poses
+                images = images[i_test]
+            else:
+                # Default is smoother render_poses path
+                images = None
+
+            testsavedir = os.path.join(basedir, expname, 'renderonly_{}_{:06d}'.format('test' if args.render_test else 'path', start))
+            os.makedirs(testsavedir, exist_ok=True)
+            print('test poses shape', render_poses.shape)
+
+            rgbs, _ = render_path(render_poses, hwf, K, args.chunk, render_kwargs_test, gt_imgs=images, savedir=testsavedir, render_factor=args.render_factor)
+            print('Done rendering', testsavedir)
+            imageio.mimwrite(os.path.join(testsavedir, 'video.mp4'), to8b(rgbs), fps=30, quality=8)
+
+            return
+
+    # Prepare raybatch tensor if batching random rays
+    N_rand = args.N_rand
+    use_batching = not args.no_batching
+    if use_batching:
+        # For random ray batching
+        print('get rays')
+        rays = np.stack([get_rays_np(H, W, K, p) for p in poses[:,:3,:4]], 0) # [N, ro+rd, H, W, 3]
+        print('done, concats')
+        rays_rgb = np.concatenate([rays, images[:,None]], 1) # [N, ro+rd+rgb, H, W, 3]
+        rays_rgb = np.transpose(rays_rgb, [0,2,3,1,4]) # [N, H, W, ro+rd+rgb, 3]
+        rays_rgb = np.stack([rays_rgb[i] for i in i_train], 0) # train images only
+        rays_rgb = np.reshape(rays_rgb, [-1,3,3]) # [(N-1)*H*W, ro+rd+rgb, 3]
+        rays_rgb = rays_rgb.astype(np.float32)
+        print('shuffle rays')
+        np.random.shuffle(rays_rgb)
+
+        print('done')
+        i_batch = 0
+
+    # Move training data to GPU
+    if use_batching:
+        images = torch.Tensor(images).to(device)
+    poses = torch.Tensor(poses).to(device)
+    if use_batching:
+        rays_rgb = torch.Tensor(rays_rgb).to(device)
+
+
+    N_iters = args.n_iters + 1
+    print('Begin')
+    print('TRAIN views are', i_train)
+    print('TEST views are', i_test)
+    print('VAL views are', i_val)
+
+    # Summary writers
+    # writer = SummaryWriter(os.path.join(basedir, 'summaries', expname))
+    
+    start = start + 1
+    for i in trange(start, N_iters):
+        time0 = time.time()
+
+        # Sample random ray batch
+        if use_batching:
+            # Random over all images
+            batch = rays_rgb[i_batch:i_batch+N_rand] # [B, 2+1, 3*?]
+            batch = torch.transpose(batch, 0, 1)
+            batch_rays, target_s = batch[:2], batch[2]
+
+            i_batch += N_rand
+            if i_batch >= rays_rgb.shape[0]:
+                print("Shuffle data after an epoch!")
+                rand_idx = torch.randperm(rays_rgb.shape[0])
+                rays_rgb = rays_rgb[rand_idx]
+                i_batch = 0
+
+        else:
+            # Random from one image
+            img_i = np.random.choice(i_train)
+            target = images[img_i]
+            target = torch.Tensor(target).to(device)
+            pose = poses[img_i, :3,:4]
+
+            if N_rand is not None:
+                rays_o, rays_d = get_rays(H, W, K, torch.Tensor(pose))  # (H, W, 3), (H, W, 3)
+
+                if i < args.precrop_iters:
+                    dH = int(H // 2 * args.precrop_frac)
+                    dW = int(W // 2 * args.precrop_frac)
+                    coords = torch.stack(
+                        torch.meshgrid(
+                            torch.linspace(H // 2 - dH, H // 2 + dH - 1, 2 * dH), 
+                            torch.linspace(W // 2 - dW, W // 2 + dW - 1, 2 * dW)
+                        ), -1)
+                    if i == start:
+                        print(f"[Config] Center cropping of size {2*dH} x {2*dW} is enabled until iter {args.precrop_iters}")                
+                else:
+                    coords = torch.stack(torch.meshgrid(torch.linspace(0, H-1, H), torch.linspace(0, W-1, W)), -1)  # (H, W, 2)
+
+                coords = torch.reshape(coords, [-1,2])  # (H * W, 2)
+                select_inds = np.random.choice(coords.shape[0], size=[N_rand], replace=False)  # (N_rand,)
+                select_coords = coords[select_inds].long()  # (N_rand, 2)
+                rays_o = rays_o[select_coords[:, 0], select_coords[:, 1]]  # (N_rand, 3)
+                rays_d = rays_d[select_coords[:, 0], select_coords[:, 1]]  # (N_rand, 3)
+                batch_rays = torch.stack([rays_o, rays_d], 0)
+                target_s = target[select_coords[:, 0], select_coords[:, 1]]  # (N_rand, 3)
+
+        #####  Core optimization loop  #####
+        rgb, disp, acc, extras = render(H, W, K, chunk=args.chunk, rays=batch_rays,
+                                                verbose=i < 10, retraw=True,
+                                                **render_kwargs_train)
+
+        optimizer.zero_grad()
+        img_loss = img2mse(rgb, target_s)
+        trans = extras['raw'][...,-1]
+        loss = img_loss
+        psnr = mse2psnr(img_loss)
+
+        if 'rgb0' in extras:
+            img_loss0 = img2mse(extras['rgb0'], target_s)
+            loss = loss + img_loss0
+            psnr0 = mse2psnr(img_loss0)
+
+        loss.backward()
+        optimizer.step()
+
+        # NOTE: IMPORTANT!
+        ###   update learning rate   ###
+        decay_rate = 0.1
+        decay_steps = args.lrate_decay * 1000
+        new_lrate = args.lrate * (decay_rate ** (global_step / decay_steps))
+        for param_group in optimizer.param_groups:
+            param_group['lr'] = new_lrate
+        ################################
+
+        dt = time.time()-time0
+        # print(f"Step: {global_step}, Loss: {loss}, Time: {dt}")
+        #####           end            #####
+
+        # Rest is logging
+        if i % args.i_weights==0 or i == 1:
+            path = os.path.join(basedir, expname, '{:06d}.tar'.format(i))
+            torch.save({
+                'global_step': global_step,
+                'network_fn_state_dict': render_kwargs_train['network_fn'].state_dict(),
+                'network_fine_state_dict': render_kwargs_train['network_fine'].state_dict(),
+                'optimizer_state_dict': optimizer.state_dict(),
+            }, path)
+            print('Saved checkpoints at', path)
+
+        if i%args.i_video==0 and i > 0:
+            # Turn on testing mode
+            with torch.no_grad():
+                rgbs, disps = render_path(render_poses, hwf, K, args.chunk, render_kwargs_test)
+            print('Done, saving', rgbs.shape, disps.shape)
+            moviebase = os.path.join(basedir, expname, 'spiral_{:06d}_'.format(i))
+            imageio.mimwrite(moviebase + 'rgb.mp4', to8b(rgbs), fps=30, quality=8)
+            imageio.mimwrite(moviebase + 'disp.mp4', to8b(disps / np.max(disps)), fps=30, quality=8)
+
+        if i%args.i_testset==0 and i > 0:
+            testsavedir = os.path.join(basedir, expname, 'testset_{:06d}'.format(i))
+            os.makedirs(testsavedir, exist_ok=True)
+            print('test poses shape', poses[i_test].shape)
+            with torch.no_grad():
+                render_path(torch.Tensor(poses[i_test]).to(device), hwf, K, args.chunk, render_kwargs_test, gt_imgs=images[i_test], savedir=testsavedir)
+            print('Saved test set')
+
+        if (i % args.i_print) == 0 or i == 1:
+            line = f"[TRAIN] Iter: {i} Loss: {loss.item()}  PSNR: {psnr.item()}"
+            tqdm.write(line)
+            f = os.path.join(basedir, expname, 'train.log')
+            with open(f, 'a') as file:
+                print(line, file=file)
+
+        global_step += 1
+
+
+if __name__=='__main__':
+    torch.set_default_tensor_type('torch.cuda.FloatTensor')
+    train()
+```
+
+### nerf/run_nerf_helpers.py
+```
+import torch
+# torch.autograd.set_detect_anomaly(True)
+import torch.nn as nn
+import torch.nn.functional as F
+import numpy as np
+
+
+# Misc
+img2mse = lambda x, y : torch.mean((x - y) ** 2)
+mse2psnr = lambda x : -10. * torch.log(x) / torch.log(torch.Tensor([10.]))
+to8b = lambda x : (255*np.clip(x,0,1)).astype(np.uint8)
+
+
+# Positional encoding (section 5.1)
+class Embedder:
+    def __init__(self, **kwargs):
+        self.kwargs = kwargs
+        self.create_embedding_fn()
+        
+    def create_embedding_fn(self):
+        embed_fns = []
+        d = self.kwargs['input_dims']
+        out_dim = 0
+        if self.kwargs['include_input']:
+            embed_fns.append(lambda x : x)
+            out_dim += d
+            
+        max_freq = self.kwargs['max_freq_log2']
+        N_freqs = self.kwargs['num_freqs']
+        
+        if self.kwargs['log_sampling']:
+            freq_bands = 2.**torch.linspace(0., max_freq, steps=N_freqs)
+        else:
+            freq_bands = torch.linspace(2.**0., 2.**max_freq, steps=N_freqs)
+            
+        for freq in freq_bands:
+            for p_fn in self.kwargs['periodic_fns']:
+                embed_fns.append(lambda x, p_fn=p_fn, freq=freq : p_fn(x * freq))
+                out_dim += d
+                    
+        self.embed_fns = embed_fns
+        self.out_dim = out_dim
+        
+    def embed(self, inputs):
+        return torch.cat([fn(inputs) for fn in self.embed_fns], -1)
+
+
+def get_embedder(multires, i=0):
+    if i == -1:
+        return nn.Identity(), 3
+    
+    embed_kwargs = {
+        'include_input' : True,
+        'input_dims' : 3,
+        'max_freq_log2' : multires-1,
+        'num_freqs' : multires,
+        'log_sampling' : True,
+        'periodic_fns' : [torch.sin, torch.cos],
+    }
+    
+    embedder_obj = Embedder(**embed_kwargs)
+    embed = lambda x, eo=embedder_obj : eo.embed(x)
+    return embed, embedder_obj.out_dim
+
+# Model
+class NeRF(nn.Module):
+    def __init__(self, D=8, W=256, input_ch=3, input_ch_views=3, output_ch=4, skips=[4], use_viewdirs=False):
+        """ 
+        """
+        super(NeRF, self).__init__()
+        self.D = D
+        self.W = W
+        self.input_ch = input_ch
+        self.input_ch_views = input_ch_views
+        self.skips = skips
+        self.use_viewdirs = use_viewdirs
+        
+        self.pts_linears = nn.ModuleList(
+            [nn.Linear(input_ch, W)] + [nn.Linear(W, W) if i not in self.skips else nn.Linear(W + input_ch, W) for i in range(D-1)])
+        
+        ### Implementation according to the official code release (https://github.com/bmild/nerf/blob/master/run_nerf_helpers.py#L104-L105)
+        self.views_linears = nn.ModuleList([nn.Linear(input_ch_views + W, W//2)])
+
+        ### Implementation according to the paper
+        # self.views_linears = nn.ModuleList(
+        #     [nn.Linear(input_ch_views + W, W//2)] + [nn.Linear(W//2, W//2) for i in range(D//2)])
+        
+        if use_viewdirs:
+            self.feature_linear = nn.Linear(W, W)
+            self.alpha_linear = nn.Linear(W, 1)
+            self.rgb_linear = nn.Linear(W//2, 3)
+        else:
+            self.output_linear = nn.Linear(W, output_ch)
+
+    def forward(self, x):
+        # x.shape        = (N_rays * N_point_on_a_ray) x (input_ch + input_ch_views)  
+        #                = (1024 * 64)                 x (63 + 27)
+        # input_ch       = cat(g(x), x, g(y), y, g(z), z)
+        # input_ch_views = cat(g(dx), dx, g(dy), dy, g(dz), dz)
+        input_pts, input_views = torch.split(x, [self.input_ch, self.input_ch_views], dim=-1)
+        h = input_pts
+        for i, l in enumerate(self.pts_linears):
+            h = self.pts_linears[i](h)
+            h = F.relu(h)
+            if i in self.skips:
+                h = torch.cat([input_pts, h], -1)
+
+        if self.use_viewdirs:
+            alpha = self.alpha_linear(h)
+            feature = self.feature_linear(h)
+            h = torch.cat([feature, input_views], -1)
+        
+            for i, l in enumerate(self.views_linears):
+                h = self.views_linears[i](h)
+                h = F.relu(h)
+
+            rgb = self.rgb_linear(h)
+            outputs = torch.cat([rgb, alpha], -1)
+        else:
+            outputs = self.output_linear(h)
+
+        return outputs
+
+    def load_weights_from_keras(self, weights):
+        assert self.use_viewdirs, "Not implemented if use_viewdirs=False"
+        
+        # Load pts_linears
+        for i in range(self.D):
+            idx_pts_linears = 2 * i
+            self.pts_linears[i].weight.data = torch.from_numpy(np.transpose(weights[idx_pts_linears]))    
+            self.pts_linears[i].bias.data = torch.from_numpy(np.transpose(weights[idx_pts_linears+1]))
+        
+        # Load feature_linear
+        idx_feature_linear = 2 * self.D
+        self.feature_linear.weight.data = torch.from_numpy(np.transpose(weights[idx_feature_linear]))
+        self.feature_linear.bias.data = torch.from_numpy(np.transpose(weights[idx_feature_linear+1]))
+
+        # Load views_linears
+        idx_views_linears = 2 * self.D + 2
+        self.views_linears[0].weight.data = torch.from_numpy(np.transpose(weights[idx_views_linears]))
+        self.views_linears[0].bias.data = torch.from_numpy(np.transpose(weights[idx_views_linears+1]))
+
+        # Load rgb_linear
+        idx_rbg_linear = 2 * self.D + 4
+        self.rgb_linear.weight.data = torch.from_numpy(np.transpose(weights[idx_rbg_linear]))
+        self.rgb_linear.bias.data = torch.from_numpy(np.transpose(weights[idx_rbg_linear+1]))
+
+        # Load alpha_linear
+        idx_alpha_linear = 2 * self.D + 6
+        self.alpha_linear.weight.data = torch.from_numpy(np.transpose(weights[idx_alpha_linear]))
+        self.alpha_linear.bias.data = torch.from_numpy(np.transpose(weights[idx_alpha_linear+1]))
+
+
+# Ray helpers
+def get_rays(H, W, K, c2w):
+    i, j = torch.meshgrid(torch.linspace(0, W-1, W), torch.linspace(0, H-1, H))  # pytorch's meshgrid has indexing='ij'
+    i = i.t()
+    j = j.t()
+    dirs = torch.stack([(i-K[0][2])/K[0][0], -(j-K[1][2])/K[1][1], -torch.ones_like(i)], -1)
+    # Rotate ray directions from camera frame to the world frame
+    rays_d = torch.sum(dirs[..., np.newaxis, :] * c2w[:3,:3], -1)  # dot product, equals to: [c2w.dot(dir) for dir in dirs]
+    # Translate camera frame's origin to the world frame. It is the origin of all rays.
+    rays_o = c2w[:3,-1].expand(rays_d.shape)
+    return rays_o, rays_d
+
+
+def get_rays_np(H, W, K, c2w):
+    i, j = np.meshgrid(np.arange(W, dtype=np.float32), np.arange(H, dtype=np.float32), indexing='xy')
+    dirs = np.stack([(i-K[0][2])/K[0][0], -(j-K[1][2])/K[1][1], -np.ones_like(i)], -1)
+    # Rotate ray directions from camera frame to the world frame
+    rays_d = np.sum(dirs[..., np.newaxis, :] * c2w[:3,:3], -1)  # dot product, equals to: [c2w.dot(dir) for dir in dirs]
+    # Translate camera frame's origin to the world frame. It is the origin of all rays.
+    rays_o = np.broadcast_to(c2w[:3,-1], np.shape(rays_d))
+    return rays_o, rays_d
+
+
+def ndc_rays(H, W, focal, near, rays_o, rays_d):
+    # Shift ray origins to near plane
+    t = -(near + rays_o[...,2]) / rays_d[...,2]
+    rays_o = rays_o + t[...,None] * rays_d
+    
+    # Projection
+    o0 = -1./(W/(2.*focal)) * rays_o[...,0] / rays_o[...,2]
+    o1 = -1./(H/(2.*focal)) * rays_o[...,1] / rays_o[...,2]
+    o2 = 1. + 2. * near / rays_o[...,2]
+
+    d0 = -1./(W/(2.*focal)) * (rays_d[...,0]/rays_d[...,2] - rays_o[...,0]/rays_o[...,2])
+    d1 = -1./(H/(2.*focal)) * (rays_d[...,1]/rays_d[...,2] - rays_o[...,1]/rays_o[...,2])
+    d2 = -2. * near / rays_o[...,2]
+    
+    rays_o = torch.stack([o0,o1,o2], -1)
+    rays_d = torch.stack([d0,d1,d2], -1)
+    
+    return rays_o, rays_d
+
+
+# Hierarchical sampling (section 5.2)
+def sample_pdf(bins, weights, N_samples, det=False, pytest=False):
+    # Get pdf
+    weights = weights + 1e-5 # prevent nans
+    pdf = weights / torch.sum(weights, -1, keepdim=True)
+    cdf = torch.cumsum(pdf, -1)
+    cdf = torch.cat([torch.zeros_like(cdf[...,:1]), cdf], -1)  # (batch, len(bins))
+
+    # Take uniform samples
+    if det:
+        u = torch.linspace(0., 1., steps=N_samples)
+        u = u.expand(list(cdf.shape[:-1]) + [N_samples])
+    else:
+        u = torch.rand(list(cdf.shape[:-1]) + [N_samples])
+
+    # Pytest, overwrite u with numpy's fixed random numbers
+    if pytest:
+        np.random.seed(0)
+        new_shape = list(cdf.shape[:-1]) + [N_samples]
+        if det:
+            u = np.linspace(0., 1., N_samples)
+            u = np.broadcast_to(u, new_shape)
+        else:
+            u = np.random.rand(*new_shape)
+        u = torch.Tensor(u)
+
+    # Invert CDF
+    u = u.contiguous()
+    inds = torch.searchsorted(cdf, u, right=True)
+    below = torch.max(torch.zeros_like(inds-1), inds-1)
+    above = torch.min((cdf.shape[-1]-1) * torch.ones_like(inds), inds)
+    inds_g = torch.stack([below, above], -1)  # (batch, N_samples, 2)
+
+    # cdf_g = tf.gather(cdf, inds_g, axis=-1, batch_dims=len(inds_g.shape)-2)
+    # bins_g = tf.gather(bins, inds_g, axis=-1, batch_dims=len(inds_g.shape)-2)
+    matched_shape = [inds_g.shape[0], inds_g.shape[1], cdf.shape[-1]]
+    cdf_g = torch.gather(cdf.unsqueeze(1).expand(matched_shape), 2, inds_g)
+    bins_g = torch.gather(bins.unsqueeze(1).expand(matched_shape), 2, inds_g)
+
+    denom = (cdf_g[...,1]-cdf_g[...,0])
+    denom = torch.where(denom<1e-5, torch.ones_like(denom), denom)
+    t = (u-cdf_g[...,0])/denom
+    samples = bins_g[...,0] + t * (bins_g[...,1]-bins_g[...,0])
+
+    return samples
+```
+
+### utils/__init__.py
+```
+from utils import metrics
+```
+
+### utils/metrics.py
+```
+from typing import Literal
+import torch
+import pytorch_msssim
+import lpips as lpipslib
+
+__lpips = {
+    'alex': lpipslib.LPIPS(net='alex', verbose=False),
+    'vgg': lpipslib.LPIPS(net='vgg', verbose=False),
+    'squeeze': lpipslib.LPIPS(net='squeeze', verbose=False),
+}
+
+
+def mean_squared_error(img1: torch.Tensor, img2: torch.Tensor, size_average: bool=True):
+    mse = torch.nn.functional.mse_loss(img1, img2, reduction='none')
+    mse = torch.mean(mse, dim=tuple(range(1, mse.ndim)))
+    if size_average:
+        mse = torch.mean(mse)
+    return mse
+
+def psnr(img1: torch.Tensor, img2: torch.Tensor, data_range: int=1, size_average: bool=True):
+    mse = mean_squared_error(img1, img2, size_average=size_average)
+    return 10.0 * torch.log10(data_range / mse)
+
+def ssim(img1: torch.Tensor, img2: torch.Tensor,
+         data_range: int=1, size_average: bool=True,
+         window_size: int = 11, sigma: float = 1.5, 
+         k1: float = 0.01, k2: float = 0.03):
+    return pytorch_msssim.ssim(img1, img2, data_range=data_range, size_average=size_average, 
+                               win_size=window_size, win_sigma=sigma, K=(k1, k2))
+
+def lpips(img1: torch.Tensor, img2: torch.Tensor, net=Literal['alex', 'vgg'], data_range: int=1, size_average: bool=True):
+    value = __lpips[net](img1 / data_range, img2 / data_range).flatten()
+    if size_average:
+        return value.mean()
+    else:
+        return value
+
+
+def __test():
+    batch_size = 2
+    height, width = 224, 224
+    
+    img1 = torch.rand(batch_size, 3, height, width, requires_grad=True)
+    img2 = torch.rand(batch_size, 3, height, width, requires_grad=True)
+
+    psnr_value = psnr(img1, img2, size_average=False)
+    ssim_value = ssim(img1, img2, size_average=False)
+    lpips_alex_value = lpips(img1, img2, net='alex', size_average=False)
+    lpips_vgg_value = lpips(img1, img2, net='vgg', size_average=False)
+    lpips_squeeze_value = lpips(img1, img2, net='squeeze', size_average=False)
+    
+    print(f'{psnr_value=}')
+    print(f'{ssim_value=}')
+    print(f'{lpips_alex_value=}')
+    print(f'{lpips_vgg_value=}')
+    print(f'{lpips_squeeze_value=}')
+    
+    scores = torch.stack([psnr_value, ssim_value, 
+                          lpips_alex_value, lpips_vgg_value, 
+                          lpips_squeeze_value], dim=0)
+    scores.mean(dim=1).sum().backward()
+    print('Backward OK')
+
+
+if __name__ == '__main__':
+    __test()
+```
+
+### models/blending/__init__.py
+```
+from models.blending.blender import Blender
+from models.blending import pool, serialization
+```
+
+### models/blending/blender.py
+```
+import os, sys
+if __name__ == '__main__':
+    sys.path.append(os.path.abspath('.'))
+
+from typing import Literal
+import functools
+
+import torch
+from torch import nn
+
+
+class Blender(nn.Module):
+    __aggregation_fn_map = {
+        None     : lambda x: x,
+        'none'   : lambda x: x,
+        'linear' : lambda x: x / torch.sum(dim=-1, keepdim=True),
+        'softmax': functools.partial(torch.softmax, dim=-1),
+    }
+    
+    def __init__(self, expert_dim: int, num_experts: int, 
+                 transit_steps: int=3, W_last: int=1024, batch_groups: int=1, 
+                 D=8, W=256, input_ch=3, input_ch_views=3, skips=[4], use_viewdirs=False, 
+                 aggregation: Literal[None, 'none', 'linear', 'softmax']=None, **_):
+        super(Blender, self).__init__()
+        
+        self.expert_dim = expert_dim
+        self.num_experts = num_experts
+        self.transit_steps = transit_steps
+        self.W_last = W_last
+        self.batch_groups = batch_groups
+        
+        self.D, self.W = D, W
+        self.input_ch = input_ch
+        self.input_ch_views = input_ch_views
+        self.skips = skips
+        self.use_viewdirs = use_viewdirs
+        
+        self.aggregation = aggregation
+        
+        self.pts_linears = nn.ModuleList(
+            [nn.Linear(input_ch, W)] + 
+            [nn.Linear(W, W) if i not in self.skips else nn.Linear(W + input_ch, W) 
+             for i in range(D - 1)])
+
+        if use_viewdirs:
+            self.feature_linear = nn.Linear(W, W)
+            ### Implementation according to the official code release 
+            # (https://github.com/bmild/nerf/blob/master/run_nerf_helpers.py#L104-L105)
+            self.views_linears = nn.ModuleList([nn.Linear(input_ch_views + W, W // 2)])
+            out_size = W // 2
+        else:
+            out_size = W
+            
+        self.last_w_layer = nn.Linear(out_size, W_last)
+        self.group_batches = lambda x: torch.stack([x[i::batch_groups][:x.size(0) // batch_groups] 
+                                                    for i in range(batch_groups)], dim=0)
+        self.symm_avg_pool = functools.partial(torch.mean, dim=1)
+        
+        dims = torch.linspace(W_last, expert_dim * num_experts, transit_steps + 1)
+        dims = dims.round().int()
+        self.output_linear = nn.ModuleList([
+            nn.Linear(dims[i], dims[i + 1])
+            for i in range(len(dims) - 1)
+        ])
+        
+    def forward(self, x):
+        input_pts, input_views = torch.split(x, [self.input_ch, self.input_ch_views], dim=-1)
+        h = input_pts
+        for i, l in enumerate(self.pts_linears):
+            h = self.pts_linears[i](h)
+            h = torch.relu(h)
+            if i in self.skips:
+                h = torch.cat([input_pts, h], -1)
+
+        if self.use_viewdirs:
+            feature = self.feature_linear(h)
+            h = torch.cat([feature, input_views], -1)
+            for i, l in enumerate(self.views_linears):
+                h = self.views_linears[i](h)
+                h = torch.relu(h)
+        
+        h = torch.relu(self.last_w_layer(h))
+        h = self.group_batches(h)
+        h = self.symm_avg_pool(h)
+        
+        for layer in self.output_linear:
+            h = torch.relu(layer(h))
+            
+        h = h.reshape(-1, self.num_experts, self.expert_dim).mean(dim=0)
+        output = Blender.__aggregation_fn_map[self.aggregation](h)
+        
+        return output
+
+
+if __name__ == '__main__':
+    kwargs = dict(
+        batch_groups=1,
+        # expert_dim=595844,
+        expert_dim=24,
+        num_experts=5,
+        W_last=1024,
+        aggregation='softmax',
+    )
+
+    device = 'cuda'
+    sample_x = torch.randn(10000, 6).to(device)
+    net = Blender(**kwargs).to(device)
+
+    assert net(sample_x).shape == (5, 24)
+```
+
+### models/blending/pool.py
+```
+import os, sys
+if __name__ == '__main__':
+    sys.path.append(os.getcwd())
+
+from abc import ABC, abstractmethod
+from typing import Iterable, Union, OrderedDict
+from models.blending.serialization import Serializer
+
+import torch
+from torch import nn
+
+
+class BlendingPoolBase(ABC):
+    def __init__(self, experts: Iterable[Union[nn.Module, OrderedDict]]):
+        if len(experts) < 2:
+            raise RuntimeError('More than one experts are required.')
+        
+        self._serializer = Serializer.from_hint(experts[0])
+        self._experts = self._serializer(experts)
+        
+    @property
+    def num_experts(self):
+        return self._experts.size(0)
+    
+    @property
+    def expert_dim(self):
+        return self._experts.size(1)
+    
+    @property
+    def serializer(self):
+        return self._serializer
+        
+    @abstractmethod
+    def blend(self, weights: torch.Tensor, deserialize: bool=False):
+        pass
+        
+    @abstractmethod
+    def __len__(self):
+        pass
+    
+    def __str__(self):
+        return f'{str(type(self).__name__)}(len={len(self)})'
+    
+    
+class ElementBlendingPool(BlendingPoolBase):
+    def __init__(self, experts: Iterable[Union[nn.Module, OrderedDict]]):
+        super(ElementBlendingPool, self).__init__(experts)
+        self.__len = self._experts.size(1)
+
+    def blend(self, weights: torch.Tensor, deserialize: bool=False):
+        if self._experts.shape != weights.shape:
+            raise RuntimeError('The shape of the weight must be (num_experts, flattened_expert_size).')
+        
+        weighted_experts = self._experts * weights
+        new_expert = weighted_experts.sum(dim=0, keepdim=True)  # (1, dim)
+        if deserialize:
+            new_expert = next(self._serializer.deserialize(new_expert))
+        return new_expert
+        
+    def __len__(self):
+        return self.__len
+    
+    
+class TensorBlendingPool(BlendingPoolBase):
+    def __init__(self, experts: Iterable[Union[nn.Module, OrderedDict]]):
+        super(TensorBlendingPool, self).__init__(experts)
+        self.__len = len(experts[0].state_dict() if isinstance(experts[0], nn.Module) else experts[0])
+        
+    def blend(self, weights: torch.Tensor, deserialize: bool=False):
+        if self._experts.size(0) != weights.size(0):
+            raise RuntimeError('The number of experts and the number of weights must be equal.')
+        if self.__len != weights.size(1):
+            raise RuntimeError('The number of parameter tensors and the dimension of a weight must be equal.')
+        
+        new_expert = []
+        for offset, size, weight in zip(self._serializer.offsets, self._serializer.sizes, weights.T):
+            params = self._experts[:, offset:offset+size]
+            new_params = (params * weight[:, None]).sum(dim=0, keepdim=True)
+            new_expert.append(new_params)
+        new_expert = torch.cat(new_expert, dim=1)
+        
+        if deserialize:
+            new_expert = next(self._serializer.deserialize(new_expert))
+        return new_expert
+        
+    def __len__(self):
+        return self.__len
+
+
+pool_map = {
+    'element': ElementBlendingPool,
+    'tensor': TensorBlendingPool,
+}
+pool_names = list(pool_map.keys())
+
+
+if __name__ == '__main__':
+    device = torch.device('cuda:0')
+    
+    sample_x = torch.randn(4, 10).to(device)
+    generate_expert = lambda: nn.Sequential(
+        nn.Linear(sample_x.size(1), 20), nn.ReLU(inplace=True),
+        nn.Linear(20, 5), nn.ReLU(inplace=True),
+        nn.Linear(5, 10), nn.Sigmoid(),
+    ).to(device)
+    expert_scheme = {key: val.shape for key, val in generate_expert().state_dict().items()}
+    
+    n_experts = 5
+    experts = [generate_expert().state_dict() for _ in range(n_experts)]
+
+    net = generate_expert()
+    for name in pool_names:
+        print(name)
+        pool = pool_map[name](experts)
+        weights = nn.Parameter(torch.ones(pool.num_experts, len(pool), requires_grad=True).to(device))
+        print('weight:', weights.shape)
+        expert = pool.blend(weights)
+        print('expert:', expert.shape)
+        print()
+```
+
+### models/blending/serialization.py
+```
+from typing import Iterable, Union, OrderedDict
+
+import torch
+from torch import nn
+
+
+class Serializer:
+    @staticmethod
+    def from_hint(hint: Union[nn.Module, OrderedDict]):
+        if isinstance(hint, nn.Module):
+            hint = hint.state_dict()
+        keys, shapes = [], []
+        for key, val in hint.items():
+            keys.append(key)
+            shapes.append(val.shape)
+        return Serializer(keys, shapes)
+    
+    def __init__(self, keys, shapes):
+        if len(keys) != len(shapes):
+            raise RuntimeError('Expected same number of keys and shapes.')
+        
+        self.__keys = tuple(keys)
+        self.__shapes = tuple(tuple(sh) for sh in shapes)
+        self.__sizes = tuple(torch.tensor(sh).prod().int().item() for sh in self.__shapes)
+        self.__offsets = tuple(torch.tensor([0] + list(self.__sizes)).cumsum(dim=0)[:-1].tolist())
+        
+    def serialize(self, state_dicts: Iterable[OrderedDict], acquire_grad: bool=False):
+        if acquire_grad:
+            get_fn = lambda x: x.grad
+        else:
+            get_fn = lambda x: x
+        
+        return torch.stack([
+            torch.cat([get_fn(param).view(-1) for param in state_dict.values()], dim=0)
+            for state_dict in state_dicts], dim=0)
+    
+    def deserialize(self, params: torch.Tensor):
+        for param in params:
+            yield OrderedDict({
+                key: param[offset:offset+size].reshape(shape)
+                for key, offset, size, shape 
+                in zip(self.__keys, self.__offsets, self.__sizes, self.__shapes)
+            })
+            
+    @property
+    def keys(self):
+        return self.__keys
+    
+    @property
+    def offsets(self):
+        return self.__offsets
+        
+    @property
+    def sizes(self):
+        return self.__sizes
+    
+    @property
+    def shapes(self):
+        return self.__shapes
+        
+    @property
+    def metadata(self):
+        return dict(zip(self.__keys, zip(self.__offsets, self.__sizes, self.__shapes)))
+    
+    def __call__(self, state_dicts: Iterable[OrderedDict]):
+        return self.serialize(state_dicts)
+    
+    def __str__(self):
+        lines = ['Serializer(', '  # key: (offset, size, shape) #'] + \
+            [f'    {key}: {val},' for key, val in self.metadata.items()] + [')']
+        return '\n'.join(lines)
+
+    def __repr__(self):
+        return str(self)
+        
+
+if __name__ == '__main__':
+    make_expert = lambda: nn.Linear(1, 2).state_dict()
+
+    hint = make_expert()
+    serializer = Serializer.from_hint(hint)
+    print(serializer)
+    print()
+
+    experts = [make_expert() for _ in range(3)]
+    print(experts)
+    print()
+
+    params = serializer(experts)
+    print(params)
+    print()
+
+    recovered = list(serializer.deserialize(params))
+    print(recovered)
+```
+
+### nerf/tools/__init__.py
+```
+
+```
+
+### nerf/tools/cmd_runner.py
+```
+import os
+from argparse import ArgumentParser
+import multiprocessing as mp
+import threading
+import socket
+from time import sleep
+from tqdm import tqdm
+
+import protocol
+
+'''
+python tools/cmd_runner.py
+'''
+parser = ArgumentParser('Command Runner')
+parser.add_argument('--port', '-p', type=int, default=7007)
+parser.add_argument('--buffer-size', '-b', type=int, default=1024)
+parser.add_argument('--delay', '-d', type=int, nargs='*', default=None)
+args = parser.parse_args()
+
+PORT = args.port
+BUF_SIZE = args.buffer_size
+
+if args.delay is not None:
+    delay = ([0] * (3 - len(args.delay))) + args.delay
+    delay[1] += delay[2] // 60
+    delay[2] = delay[2] % 60
+    delay[0] += delay[1] // 60
+    delay[1] = delay[1] % 60
+    
+    delay_secs = delay[0] * 3600 + delay[1] * 60 + delay[2]
+    for _ in tqdm(range(delay_secs), desc=f'DELAY: {delay[0]}H_{delay[1]}M_{delay[2]}S'):
+        sleep(1)
+
+client = socket.socket(socket.AF_INET, socket.SocketKind.SOCK_STREAM)
+client.connect(('localhost', PORT))
+
+signal_queue = mp.Queue()
+quit_flag = mp.Value('b', False)
+
+def recv_daemon(client, signal_queue, quit_flag):
+    while not quit_flag.value:
+        signal = protocol.recv(client, BUF_SIZE)
+        if signal != '':
+            signal_queue.put(signal)
+            
+thread = threading.Thread(target=recv_daemon, args=[client, signal_queue, quit_flag])
+thread.start()
+            
+def wait_signal(request: str):
+    global signal_queue
+    
+    protocol.send(client, request)
+    while signal_queue.qsize() == 0:
+        sleep(0.2)
+    signal = signal_queue.get()
+    return signal
+
+try:
+    got_quit = False
+    while True:
+        signal = wait_signal(protocol.CMD_ACQUIRE)
+        if signal == protocol.CMD_QUIT:
+            got_quit = True
+            break
+        else:
+            print('COMMAND:', f'"{signal}"')
+            os.system(signal)
+            print()
+        
+    if not got_quit:
+        wait_signal(protocol.CMD_QUIT)
+    else:
+        print('[Server-side Interrupt]')
+except KeyboardInterrupt:
+    wait_signal(protocol.CMD_QUIT)
+    print('[Keyboard Interrupt]')
+finally:
+    quit_flag.value = True
+    thread.join()
+```
+
+### nerf/tools/cmd_streamer.py
+```
+import os
+from pathlib import Path
+from argparse import ArgumentParser
+
+import threading
+import multiprocessing
+import socket
+
+import re
+import numpy as np
+import torch
+from tqdm import tqdm
+
+import protocol
+
+# Arguments
+value_pattern = re.compile(r'^[+-]?\d+(\.\d?)?$')
+range_pattern = re.compile(r'^[-+]?[0-9]*\.?[0-9]+:[-+]?[0-9]*\.?[0-9]+(:[-+]?[0-9]*\.?[0-9]+)?$')
+linspace_pattern = re.compile(r'^[-+]?[0-9]*\.?[0-9]+_[-+]?[0-9]*\.?[0-9]+_[-+]?[0-9]*\.?[0-9]+$')
+list_pattern = re.compile(r'^\[([+-]?\d+(\.\d?)?,)*[+-]?\d+(\.\d?)?\,?\]$')
+
+'''
+python tools/cmd_streamer.py -d 0 1 2 3 -r train_nerf_synthetic -v
+python tools/cmd_streamer.py -d 0 1 2 3 -r train_nerf_llff_data -v
+python tools/cmd_streamer.py -d 0 1 2 3 -r train_nerf_llff_cross -v
+'''
+parser = ArgumentParser('Command Streaming Center')
+parser.add_argument('--devices', '-d', type=int, nargs='*', default=list(range(torch.cuda.device_count())))
+parser.add_argument('--port', '-p', type=int, default=7007)
+parser.add_argument('--buffer-size', '-b', type=int, default=1024)
+parser.add_argument('--recipe', '-r', type=str, required=True)
+parser.add_argument('--head', '-H', type=int, default=None)
+parser.add_argument('--run-immediately', '-R', action='store_true', default=None)
+parser.add_argument('--verbose', '-v', action='store_true', default=None)
+args = parser.parse_args()
+
+if args.verbose:
+    print(args)
+
+PORT = args.port
+BUF_SIZE = args.buffer_size
+if args.head == None:
+    HEAD = np.inf
+elif args.head <= 0:
+    raise ValueError('Head must be a positive integer.')
+else:
+    HEAD = args.head
+
+filename = os.path.join('./recipes', args.recipe)
+commands = []
+with open(filename, 'r') as file:
+    for line in file.readlines():
+        line = line.strip()
+        if line != '' and not line.startswith('#'):
+            commands.append(line)
+            if args.verbose:
+                print(f'"{line}')
+                
+            if (HEAD >= 0) and (len(commands) >= HEAD):
+                break
+print()
+
+if not args.run_immediately:
+    query = '\0'
+    while True:
+        query = input('Start hosting? [Y/n] ').strip().lower()
+        if query in {'', 'y'}:
+            break
+        elif query == 'n':
+            exit()
+
+# Hosting
+with socket.socket(socket.AddressFamily.AF_INET, socket.SocketKind.SOCK_STREAM) as server:
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind(('', PORT))
+    server.listen()
+    server.settimeout(1)
+
+    num_clients = 0
+    print_lock = threading.Lock()
+    def s_print(*args, sep=' ', end='\n'):
+        global print_lock
+        print_lock.acquire()
+        print(*args, sep=sep, end=end)
+        print_lock.release()
+            
+    threads, clients = {}, {}
+    try:
+        with tqdm(total=len(commands), desc=f'{args.port}', leave=False) as progress_bar:
+            def update_postfix_str():
+                progress_bar.set_postfix_str(f'# clients={num_clients}')
+            
+            cmd_index = multiprocessing.Value('i', 0)
+            progress_lock = threading.Lock()
+            interrupt_flag = multiprocessing.Value('b', False)
+            def handle_client(client: socket.socket, idx: int):
+                global num_clients, cmd_index, progress_lock
+                global threads, clients
+                
+                progress_lock.acquire()
+                num_clients += 1
+                update_postfix_str()
+                progress_lock.release()
+                
+                # Start transactions
+                request = ''
+                while request != protocol.CMD_QUIT:
+                    if interrupt_flag.value:
+                        break
+                    
+                    request = protocol.recv(client, BUF_SIZE)
+                    if request == protocol.CMD_ACQUIRE:
+                        if cmd_index.value < len(commands):
+                            cmd = commands[cmd_index.value].replace('[ID]', str(args.devices[idx % len(args.devices)]))
+                            cmd_index.value += 1
+                            
+                            protocol.send(client, cmd)
+                            progress_lock.acquire()
+                            progress_bar.update()
+                            progress_lock.release()
+                        else:
+                            break
+
+                protocol.send(client, protocol.CMD_QUIT)
+                client.close()
+                progress_lock.acquire()
+                num_clients -= 1
+                update_postfix_str()
+                del clients[idx]
+                progress_lock.release()
+            
+            while cmd_index.value < len(commands):
+                try:
+                    client, _ = server.accept()
+                    thread = threading.Thread(target=handle_client, args=(client, num_clients))
+                    threads[num_clients] = thread
+                    clients[num_clients] = client
+                    thread.start()
+                except socket.timeout:
+                    pass
+            
+            for client in clients.values():
+                protocol.send(client, protocol.CMD_QUIT)
+            print('All commands have been exectued.')
+    except KeyboardInterrupt: 
+        interrupt_flag.value = True
+        print('[Keyboard Interrupt]')
+    finally:
+        for thread in threads.values():
+            thread.join()
+        for client in clients.values():
+            client.close()
+        server.close()
+```
+
+### nerf/tools/nvidia-processes.py
+```
+import os
+
+
+with os.popen('nvidia-smi') as proc:
+    lines = proc.readlines()
+    lines.reverse()
+    
+    count = 0
+    for i, line in enumerate(lines):
+        if line[0] == '+':
+            count += 1
+            if count == 2:
+                from_here = lines[:i + 1]
+                from_here.reverse()
+                print(''.join(from_here))
+                exit()
+```
+
+### nerf/tools/protocol.py
+```
+import socket
+
+CMD_ACQUIRE = 'acq'
+CMD_QUIT = 'quit'
+
+def send(sckt: socket.socket, data: str):
+    return sckt.send(f'{data}\0'.encode())
+
+def recv(sckt: socket.socket, buffer_size: int):
+    return sckt.recv(buffer_size).decode().split('\0')[0]
+```
+
+### nerf/tools/read_eval.py
+```
+import os, sys
+sys.path.append(os.path.abspath('.'))
+
+import importlib
+from glob import glob
+import argparse
+
+evaluation = importlib.import_module('evaluation')
+test = getattr(evaluation, 'test')
+
+parser = argparse.ArgumentParser()
+parser.add_argument('--device', type=str)
+parser.add_argument('--checkpoint', type=str)
+parser.add_argument('--tag', type=str)
+parser.add_argument('--visualize', '-v', action='store_true', default=False)
+
+args = parser.parse_args()
+checkpoint = args.checkpoint
+tag = args.tag
+
+ckpt_dir = os.path.join('log', checkpoint)
+eval_glob = os.path.join(ckpt_dir, tag)
+eval_filenames = sorted(glob(eval_glob))
+
+history = []
+for eval_filename in eval_filenames:
+    tag = eval_filename.replace(ckpt_dir, '')[1:]
+    acc, fr = test(checkpoint=checkpoint, tag=tag, device=args.device, visualize=args.visualize)
+    history.append((tag, acc, fr))
+print()
+
+for tag, acc, fr in history:
+    print(f'{tag}\t{100.0 - acc:.3f}\t{fr:.3f}')
+```

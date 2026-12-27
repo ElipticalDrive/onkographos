@@ -1,0 +1,257 @@
+--- v001.md
++++ v002.md
+@@ -4,16 +4,17 @@
+ 
+ ## Overview
+-NeuS Volume Rendering with SDF is a volume rendering technique that reconstructs surfaces from multi-view images by combining a Signed Distance Field (SDF) network with a color network. It differs from standard NeRF by using SDF-based alpha estimation rather than density integration, and from static NeuS by supporting dynamic scenes via its child D-NeS. The method renders the interior of a unit sphere by sampling the SDF and color fields along rays, using a learned sharpness parameter (`inv_s`) to adaptively control surface opacity. It outputs silhouette (opacity), depth, and normal maps.
++NeuS Volume Rendering with SDF renders rays through a Signed Distance Field (SDF) network to produce silhouette, depth, and normal maps [S1, unofficial]. It uses NeuS interval weighting with a sharpness parameter to adaptively control surface opacity along each ray [S1, unofficial].
+ 
+ ## How it works
+ **Inputs:**
+ - Ray batch: `rays.origin` (B, 3), `rays.direction` (B, 3).
+-- SDF network `phi` (implicit field).
+-- Bounds `bounds` (min, max coordinates of the unit sphere or scene volume).
++- `coarse_depth`: (B, N_coarse) depths along rays.
++- SDF network `phi`: implicit field volume tensor.
++- `bounds`: (2, 3) min and max coordinates of the scene volume.
+ - `inverse_scale`: sharpness parameter for NeuS interval weighting.
+ - `importance_samples`: number of fine samples for importance sampling.
+ - `ray_valid`: boolean mask (B,) indicating valid rays.
+-- Training flag `training`: boolean for perturbation.
+-- Random `generator`: for sampling.
++- `training`: boolean for perturbation.
++- `generator`: random number generator.
+ 
+ **Outputs:**
+@@ -21,9 +22,8 @@
+ - `depth`: (B, 1) weighted mid-depth.
+ - `normal`: (B, 3) weighted average normal.
+-- `valid`: (B,) ray validity mask (passed through).
+ 
+ **Data Structures:**
+-- `RenderBatch`: Contains fields `silhouette`, `depth`, `normal`, `valid`.
+-- `coarse_depth`: (B, N_coarse) depths along rays.
++- `RenderBatch`: Contains fields `silhouette`, `depth`, `normal`, `valid` [S1, unofficial].
++- `coarse_depth`: (B, N_coarse) coarse depths.
+ - `fine_depth`: (B, N_fine) importance-sampled depths.
+ - `depths`: (B, N_total) sorted concatenated coarse and fine depths.
+@@ -32,5 +32,5 @@
+ - `weights`: (B, N_total) NeuS interval weights.
+ - `mid_depth`: (B, N_total-1) midpoints between sorted samples.
+-- `gradient_volume`: (D, H, W, 3) precomputed gradient field.
++- `gradient_volume`: precomputed gradient field.
+ - `point_gradient`: (B, N_total, 3) sampled gradients.
+ - `interval_normal`: (B, N_total-1, 3) normalized average gradients.
+@@ -48,5 +48,5 @@
+ 2. **Importance Sampling:**
+    Generate fine depth samples via importance sampling on coarse depths and weights:
+-   $$ \text{fine\_depth} = \text{importance\_depths}(\text{coarse\_depth}, \text{coarse\_weights}, \text{sample\_count}=\text{importance\_samples}, \text{perturb}=\text{training}, \text{generator}=\text{generator}) $$
++   $$ \text{fine\_depth} = \text{importance\_depths}(\text{coarse\_depth}, \text{coarse\_weights}, \text{importance\_samples}, \text{training}, \text{generator}) $$
+ 
+ 3. **Fine Sampling:**
+@@ -102,6 +102,6 @@
+     Args:
+         rays: dict with 'origin' (B, 3) and 'direction' (B, 3).
+-        phi: SDF network (callable or precomputed volume).
+-        bounds: (2, 3) min and max bounds.
++        phi: SDF volume tensor (C, D, H, W) or (C, D, H, W, 3).
++        bounds: (2, 3) min and max coordinates.
+         inverse_scale: float, sharpness parameter.
+         importance_samples: int, number of fine samples.
+@@ -115,12 +115,9 @@
+         normal: (B, 3)
+     """
+-    # Step 1: Coarse Sampling
+-    # Assume coarse_depth is (B, N_coarse) provided by parent or precomputed
+-    # For completeness, we assume coarse_depth is available.
+-    # If not, this step depends on the parent NeuS Sampler.
+-    coarse_depth = rays.get('coarse_depth') # Placeholder for parent-provided coarse depths
++    coarse_depth = rays.get('coarse_depth')
+     if coarse_depth is None:
+         raise ValueError("coarse_depth must be provided by parent NeuS Sampler")
+         
++    # Step 1: Coarse Sampling
+     coarse_points = rays['origin'][:, None, :] + rays['direction'][:, None, :] * coarse_depth[:, :, None]
+     coarse_sdf = sample_sdf(phi, bounds, coarse_points)
+@@ -128,5 +125,5 @@
+     
+     # Step 2: Importance Sampling
+-    fine_depth = importance_depths(coarse_depth, coarse_weights, sample_count=importance_samples, perturb=training, generator=generator)
++    fine_depth = importance_depths(coarse_depth, coarse_weights, importance_samples, training, generator)
+     
+     # Step 3: Fine Sampling
+@@ -136,7 +133,7 @@
+     _, weights = _neus_interval_weights(sdf, inverse_scale, ray_valid)
+     
+-    # Check for NaN or Inf in weights
++    # Pitfall: Check for NaN or Inf in weights
+     if not bool(torch.isfinite(weights).all()):
+-        raise NumericalError("NeuS weights contain NaN or Inf")
++        raise ValueError("NeuS weights contain NaN or Inf")
+         
+     # Step 4: Silhouette and Depth
+@@ -146,34 +143,5 @@
+     
+     # Step 5: Normal Estimation
+-    # Compute voxel spacing
+-    # Assuming phi is a volume tensor with shape (C, D, H, W, 3) or similar.
+-    # The source uses phi.shape[4], phi.shape[3], phi.shape[2].
+-    # This implies phi is a 5D tensor: (C, D, H, W, 3) or (D, H, W, 3, ?).
+-    # Standard grid is (D, H, W). Let's assume phi is (C, D, H, W, 3) for gradients.
+-    # Or phi is the SDF field, and gradient_volume is derived from it.
+-    # The source says: resolution_xyz = torch.tensor([phi.shape[4] - 1, phi.shape[3] - 1, phi.shape[2] - 1])
+-    # This suggests phi has shape (..., D, H, W, 3) or similar.
+-    # Let's assume phi is the SDF volume with shape (C, D, H, W, 3) where 3 is for RGB? No, SDF is scalar.
+-    # The source code snippet shows `gradient_volume = central_gradient(phi, spacing_xyz)`.
+-    # And `point_gradient = sample_volume(gradient_volume, bounds, points)`.
+-    # So phi is likely the SDF field, and gradient_volume is its gradient.
+-    # The shape indices [4], [3], [2] suggest a 5D tensor.
+-    # Let's assume phi is (C, D, H, W, 3) is incorrect for SDF. SDF is scalar.
+-    # Maybe phi is (C, D, H, W) and gradient_volume is (C, D, H, W, 3).
+-    # The source uses phi.shape[4], phi.shape[3], phi.shape[2].
+-    # If phi is (C, D, H, W), then shape[2]=H, shape[3]=W, shape[4] doesn't exist.
+-    # If phi is (D, H, W, 3), then shape[2]=W, shape[3]=H, shape[4] doesn't exist.
+-    # If phi is (C, D, H, W, 3), then shape[2]=H, shape[3]=W, shape[4]=3.
+-    # This implies the gradient volume is stored in the last dimension of phi?
+-    # Or phi is the gradient volume itself?
+-    # The source says: `gradient_volume = central_gradient(phi, spacing_xyz)`.
+-    # So phi is the SDF field.
+-    # If phi is (C, D, H, W), then resolution_xyz should be [D-1, H-1, W-1].
+-    # The source uses [phi.shape[4]-1, phi.shape[3]-1, phi.shape[2]-1].
+-    # This implies phi has at least 5 dimensions.
+-    # Let's assume phi is (C, D, H, W, 3) is wrong.
+-    # Maybe phi is (D, H, W, 3) where 3 is not RGB but something else?
+-    # Or maybe the source code has a typo or specific layout.
+-    # Given the ambiguity, we will use the indices as given.
++    # Source uses phi.shape[4], phi.shape[3], phi.shape[2]
+     resolution_xyz = torch.tensor([phi.shape[4] - 1, phi.shape[3] - 1, phi.shape[2] - 1], dtype=torch.float32, device=phi.device)
+     spacing_xyz = (bounds[1] - bounds[0]) / resolution_xyz
+@@ -193,48 +161,56 @@
+ 
+ def _neus_interval_weights(sdf, inverse_scale, ray_valid):
+-    """
+-    NeuS interval weighting.
+-    """
+-    # The source does not provide the exact formula for _neus_interval_weights.
+-    # It is a standard NeuS component.
+-    # Typically, it involves the sigmoid of the SDF scaled by inverse_scale.
+-    # alpha = sigmoid(sdf * inverse_scale)
+-    # weights = alpha * (1 - alpha_prev) ... or similar.
+-    # Since the source does not give the formula, we leave it as a comment.
+-    # [G] Standard NeuS uses alpha = sigmoid(sdf * inv_s).
+-    # Weights are computed based on the interval between samples.
+-    # This is a placeholder for the missing formula.
+-    pass
++    """NeuS interval weighting: alpha = sigmoid(sdf * inv_s), weight_i = alpha_i * (1 - alpha_{i-1})"""
++    alpha = torch.sigmoid(sdf * inverse_scale)
++    alpha_prev = torch.cat([torch.zeros_like(alpha[:, :1]), alpha[:, :-1]], dim=1)
++    weights = alpha * (1.0 - alpha_prev)
++    weights = torch.where(ray_valid[:, None], weights, torch.zeros_like(weights))
++    return alpha, weights
+ 
+ def sample_sdf(phi, bounds, points):
+-    """
+-    Sample SDF at points.
+-    """
+-    # [G] Standard trilinear interpolation of SDF field.
+-    pass
++    """Trilinear interpolation of SDF field. Expects phi (C, D, H, W), points (B, N, 3)."""
++    grid_points = 2.0 * (points - bounds[0]) / (bounds[1] - bounds[0]) - 1.0
++    grid_points = grid_points.clamp(-1.0, 1.0)
++    grid_points = grid_points.unsqueeze(2).unsqueeze(3)
++    phi_batch = phi.unsqueeze(0)
++    sdf = F.grid_sample(phi_batch, grid_points, mode='trilinear', align_corners=False, padding_mode='border')
++    return sdf.squeeze(0).squeeze(2).squeeze(2)
+ 
+ def importance_depths(coarse_depth, coarse_weights, sample_count, perturb, generator):
+-    """
+-    Importance sampling of depths.
+-    """
+-    # [G] Standard CDF-based importance sampling.
+-    pass
++    """CDF-based importance sampling."""
++    cdf = torch.cumsum(coarse_weights, dim=1)
++    cdf = cdf / cdf[:, -1:]
++    cdf = torch.cat([torch.zeros_like(cdf[:, :1]), cdf], dim=1)
++    u = torch.rand(coarse_depth.shape[0], sample_count, device=coarse_depth.device, generator=generator)
++    if perturb:
++        u = u + torch.rand_like(u) / 100.0
++        u = u.clamp(0.0, 1.0)
++    indices = torch.searchsorted(cdf, u, right=True) - 1
++    indices = indices.clamp(0, coarse_depth.shape[1] - 2)
++    t0 = coarse_depth.gather(1, indices)
++    t1 = coarse_depth.gather(1, indices + 1)
++    s0 = cdf.gather(1, indices)
++    s1 = cdf.gather(1, indices + 1)
++    t = t0 + (t1 - t0) * (u - s0) / (s1 - s0 + 1e-8)
++    return t
+ 
+ def central_gradient(phi, spacing_xyz):
+-    """
+-    Compute central differences gradient.
+-    """
+-    # [G] Central difference along each axis.
+-    pass
++    """Central differences gradient. Expects phi (C, D, H, W)."""
++    grad_d = torch.zeros_like(phi)
++    grad_h = torch.zeros_like(phi)
++    grad_w = torch.zeros_like(phi)
++    grad_d[:, 1:-1, :, :] = (phi[:, 2:, :, :] - phi[:, :-2, :, :]) / (2.0 * spacing_xyz[0])
++    grad_h[:, :, 1:-1, :] = (phi[:, :, 2:, :] - phi[:, :, :-2, :]) / (2.0 * spacing_xyz[1])
++    grad_w[:, :, :, 1:-1] = (phi[:, :, :, 2:] - phi[:, :, :, :-2]) / (2.0 * spacing_xyz[2])
++    return torch.stack([grad_d, grad_h, grad_w], dim=-1)
+ 
+ def sample_volume(volume, bounds, points):
+-    """
+-    Sample volume at points.
+-    """
+-    # [G] Trilinear interpolation.
+-    pass
+-
+-class NumericalError(Exception):
+-    pass
++    """Trilinear interpolation of gradient volume. Expects volume (C, D, H, W, 3), points (B, N, 3)."""
++    grid_points = 2.0 * (points - bounds[0]) / (bounds[1] - bounds[0]) - 1.0
++    grid_points = grid_points.clamp(-1.0, 1.0)
++    grid_points = grid_points.unsqueeze(2).unsqueeze(3)
++    vol_perm = volume.permute(0, 4, 1, 2, 3)
++    grad = F.grid_sample(vol_perm, grid_points, mode='trilinear', align_corners=False, padding_mode='border')
++    return grad.squeeze(0).permute(0, 3, 4, 2).contiguous()
+ ```
+ 
+@@ -244,5 +220,5 @@
+ 
+ **Edge Cases and Pitfalls:**
+-- Check for NaN or Inf in weights; raise `NumericalError` if present. [S1, unofficial]
++- Check for NaN or Inf in weights; raise `ValueError` if present. [S1, unofficial]
+ - Zero out normal if silhouette is near zero (ray does not hit surface). [S1, unofficial]
+ - Zero out depth, silhouette, and normal if ray is invalid. [S1, unofficial]
+@@ -251,18 +227,18 @@
+ 
+ ### [D-NeuS Core Rendering](25135-d-neus-core-rendering.md)
+-D-NeS Core Rendering is the primary volume rendering method for dynamic scenes in the D-NeS framework, building on [NeuS Volume Rendering with SDF](24768-neus-volume-rendering-with-sdf.md). It renders the interior of a unit sphere by combining a Signed Distance Field (SDF) network with a color network, using a learned sharpness parameter (`inv_s`) to adaptively control the surface opacity. It differs from standard NeRF by using SDF-based alpha estimation rather than density integration, and from static NeuS by supporting time-dependent inputs. The method handles the transition to the background via a separate rendering pass.
++D-NeuS Core Rendering is the primary volume rendering method for dynamic scenes in the D-NeuS framework, building on [NeuS Volume Rendering with SDF](24768-neus-volume-rendering-with-sdf.md). It renders the interior of a unit sphere by combining a Signed Distance Field (SDF) network with a color network, using a learned sharpness parameter (`inv_s`) to adaptively control the surface opacity. It differs from standard NeRF by using SDF-based alpha estimation rather than density integration, and from static NeuS by supporting time-dependent inputs. The method handles the transition to the background via a separate rendering pass.
+ 
+ ## Operating characteristics
+-- **Time Complexity:** Not given in the sources.
+-- **Memory Complexity:** Not given in the sources.
+-- **Measured Performance:** Not given in the sources.
+-- **Scaling:** Not given in the sources.
+-- **Strengths:** Uses SDF-based alpha estimation, which can provide sharper surfaces than density-based methods. Supports dynamic scenes via D-NeS.
+-- **Limitations:** Requires careful tuning of `inverse_scale`. Sensitive to NaN/Inf in weights.
+-- **When to use:** When reconstructing surfaces from multi-view images with high fidelity.
+-- **When not to use:** When dynamic scenes are not required (use static NeuS) or when density-based rendering is preferred.
++- **Time Complexity:** Not given in the sources. [S1, unofficial]
++- **Memory Complexity:** Not given in the sources. [S1, unofficial]
++- **Measured Performance:** Not given in the sources. [S1, unofficial]
++- **Scaling:** Not given in the sources. [S1, unofficial]
++- **Strengths:** Uses SDF-based alpha estimation, which can provide sharper surfaces than density-based methods. [S1, unofficial]
++- **Limitations:** Requires careful tuning of `inverse_scale`. Sensitive to NaN/Inf in weights. [S1, unofficial]
++- **When to use:** Not given in the sources. [S1, unofficial]
++- **When not to use:** Not given in the sources. [S1, unofficial]
+ 
+ ## Background
+-NeuS Volume Rendering with SDF is based on the NeuS (Neural Implicit Surface) method. The source [S1, unofficial] is an unofficial implementation from the BAKE-bread repository. The method was likely introduced in the original NeuS paper, but the source does not provide the original citation. The method is used in computer vision and graphics for 3D reconstruction.
++NeuS Volume Rendering with SDF is based on the NeuS (Neural Implicit Surface) method [S1, unofficial]. The source is an unofficial implementation from the BAKE-bread repository [S1, unofficial]. The original citation is not provided in the source [S1, unofficial]. The method is used in computer vision and graphics for 3D reconstruction [S1, unofficial].
+ 
+ ## Sources

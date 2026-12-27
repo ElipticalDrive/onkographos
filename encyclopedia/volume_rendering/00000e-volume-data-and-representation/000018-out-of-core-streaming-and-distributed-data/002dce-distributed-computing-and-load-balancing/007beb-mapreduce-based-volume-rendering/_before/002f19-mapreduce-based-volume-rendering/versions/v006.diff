@@ -1,0 +1,215 @@
+--- v005.md
++++ v006.md
+@@ -10,7 +10,7 @@
+ 
+ ### Inputs and Outputs
+-*   **Input**: A large volumetric dataset stored on disk, partitioned into bricks (Chunks).
+-*   **Output**: A final composited 2D image.
+-*   **Intermediate Data**: Ray fragments (key-value pairs) generated during the Map phase and sorted during the Sort phase.
++*   **Input**: A large volumetric dataset stored on disk, partitioned into bricks (Chunks) [S1][S2, unofficial].
++*   **Output**: A final composited 2D image [S1][S2, unofficial].
++*   **Intermediate Data**: Ray fragments (key-value pairs) generated during the Map phase and sorted during the Sort phase [S1][S2, unofficial].
+ 
+ ### Data Structures
+@@ -24,13 +24,13 @@
+ ### Numbered Steps
+ 
+-1.  **Mapper Initialization**: The Mapper allocates static GPU data, such as the view matrix. This occurs at the beginning of the process and does not require asynchronous handling [S1][S2, unofficial].
++1.  **Mapper Initialization**: The Mapper allocates static GPU data, such as the view matrix. This occurs at the beginning of the process and does not require asynchronous handling [S1].
+ 2.  **Map Stage (Ray Casting)**:
+     *   A Chunk is streamed to a GPU Mapper. Volume data is copied synchronously to the GPU (required for CUDA 3D textures) [S1][S2, unofficial].
+     *   A CUDA kernel is executed. The kernel uses a 2D grid of 2D blocks, where each block is $16 \times 16$ threads [S1][S2, unofficial]. The grid size matches the sub-image size onto which the chunk projects [S1][S2, unofficial].
+     *   Each thread casts a ray. Rays are intersected against the Chunk's bounding box; non-intersecting rays are discarded [S1][S2, unofficial].
+-    *   For intersecting rays, non-adaptive trilinear sampling is used. Rays advance through the chunk at fixed increments until exit [S1][S2, unofficial].
++    *   For intersecting rays, non-adaptive trilinear sampling is used. Rays advance through the chunk at fixed increments until exit [S1].
+     *   Early ray termination is applied [S1][S2, unofficial].
+     *   Front-to-back compositing is performed using a texture-based 1D transfer function to determine the final color and opacity of the ray fragment [S1][S2, unofficial].
+-    *   Every GPU thread must emit a key-value pair. If a thread computes a useless pair (e.g., no intersection), it emits a placeholder that is later discarded [S1][S2, unofficial].
++    *   Every GPU thread must emit a key-value pair. If a thread computes a useless pair (e.g., no intersection), it emits a placeholder that is later discarded [S1].
+     *   Ray fragments are sent asynchronously to the Partition stage once enough pairs are generated [S1][S2, unofficial].
+ 3.  **Partition Stage**:
+@@ -38,5 +38,5 @@
+     *   Distribution is per-pixel round-robin. The target Reducer is determined by:
+         $$ ReducerID = Key \pmod{Y} $$
+-        Where $Y$ is the number of nodes/reducers [S1][S2, unofficial].
++        Where $Y$ is the number of nodes/reducers [S1].
+     *   This method is empirically the highest-performing distribution strategy [S1][S2, unofficial].
+ 4.  **Sort Stage**:
+@@ -48,52 +48,63 @@
+ 5.  **Reduce Stage (Compositing)**:
+     *   Reducers iterate through the sorted data to composite ray fragments for a single pixel [S1][S2, unofficial].
+-    *   All ray fragments for a given pixel are sorted in ascending depth order [S1][S2, unofficial].
++    *   All ray fragments for a given pixel are sorted in ascending depth order [S1].
+     *   Fragments are composited and blended against the background color using front-to-back compositing [S1][S2, unofficial].
+     *   Reducers execute on the CPU or GPU. Empirically, CPU compositing is quicker due to the overhead of sorting ray fragments on the GPU, though GPU compositing may become efficient with hundreds or thousands of GPUs [S1][S2, unofficial].
+-6.  **Image Stitching**: A separate phase where final pixels are assembled. This happens in parallel and requires copying data from the GPU [S1][S2, unofficial].
++6.  **Image Stitching**: A separate phase where final pixels are assembled. This happens in parallel and requires copying data from the GPU [S1].
+ 
+ ### Pseudocode
+ 
+ ```python
+-# Mapper Initialization
+ def mapper_init():
+     # Allocate static GPU data (e.g., view matrix)
+     gpu_alloc_static_data()
+ 
+-# Map Stage: Ray Casting
+-def mapper_execute(chunk):
+-    # Request GPU memory for volume data
+-    gpu_mem = gpu_allocate(chunk.size)
+-    
+-    # Synchronous copy to GPU (required for 3D texture)
+-    gpu_copy_sync(chunk.data, gpu_mem)
+-    
+-    # Load volume into 3D texture
+-    texture = gpu_create_3d_texture(gpu_mem)
+-    
+-    # Define kernel configuration
+-    block_size = (16, 16, 1)
+-    grid_size = calculate_grid_size(chunk.sub_image_dims)
+-    
+-    # Execute Ray Casting Kernel
+-    # Each thread corresponds to a pixel in the sub-image
+-    ray_cast_kernel<<<grid_size, block_size>>>(texture, chunk.bbox, transfer_function)
+-    
+-    # Kernel emits key-value pairs (pixel_index, ray_fragment)
+-    # Useless pairs emit placeholders
+-    fragments = kernel_get_output()
+-    
+-    # Free GPU memory for volume data
+-    gpu_free(gpu_mem)
+-    
++def mapper_execute(chunk, view_matrix, transfer_func):
++    fragments = []
++    # Grid matches sub-image size, blocks are 16x16
++    for y in range(0, chunk.image_height, 16):
++        for x in range(0, chunk.image_width, 16):
++            for dy in range(16):
++                for dx in range(16):
++                    px = x + dx
++                    py = y + dy
++                    # Compute ray origin and direction for pixel
++                    ray_o, ray_d = compute_ray(px, py, view_matrix)
++                    # Intersect with chunk bounding box
++                    t_min, t_max = intersect_bbox(ray_o, ray_d, chunk.bbox)
++                    if t_min > t_max:
++                        # Emit placeholder for non-intersecting rays
++                        key = py * chunk.final_image_width + px
++                        fragments.append((key, (0.0, 0.0, 0.0), 0.0, 0.0))
++                        continue
++                    
++                    t = t_min
++                    step = chunk.step_size
++                    accum_color = (0.0, 0.0, 0.0)
++                    accum_alpha = 0.0
++                    
++                    while t < t_max:
++                        # Sample volume at current position
++                        sample = trilinear_sample(chunk.texture, ray_o + ray_d * t)
++                        color, alpha = transfer_func(sample)
++                        
++                        # Front-to-back compositing
++                        new_color = accum_color * (1.0 - alpha) + color * alpha
++                        new_alpha = accum_alpha + alpha * (1.0 - accum_alpha)
++                        accum_color = new_color
++                        accum_alpha = new_alpha
++                        
++                        if accum_alpha >= 1.0:
++                            break
++                        t += step
++                        
++                    key = py * chunk.final_image_width + px
++                    fragments.append((key, accum_color, accum_alpha, t))
+     return fragments
+ 
+-# Partition Stage
+ def partition(fragments, num_nodes):
+     partitioned_data = {}
+     for frag in fragments:
+-        # Key is pixel index
+-        key = frag.key
+-        # Round-robin distribution
++        key = frag[0]
+         reducer_id = key % num_nodes
+         if reducer_id not in partitioned_data:
+@@ -102,44 +113,36 @@
+     return partitioned_data
+ 
+-# Sort Stage
+ def sort(partitioned_data):
+     sorted_data = {}
+     for reducer_id, frags in partitioned_data.items():
+-        # Specialized counting sort
+-        # Runs in O(n) time
+-        sorted_frags = counting_sort(frags, key_extractor=extract_key)
++        # Counting sort runs in O(n) time
++        sorted_frags = counting_sort(frags, key_extractor=lambda f: f[0])
+         sorted_data[reducer_id] = sorted_frags
+     return sorted_data
+ 
+-# Reduce Stage
+-def reduce(sorted_data, num_nodes):
++def reduce(sorted_data, background_color):
+     final_image = {}
+     for reducer_id, frags in sorted_data.items():
+-        # Group fragments by pixel key
+         pixel_groups = group_by_key(frags)
+-        
+         for pixel_key, pixel_frags in pixel_groups.items():
+-            # Ascending-depth sort is implicit in the MapReduce sort
+-            # or required here if not fully sorted by depth within key
+-            pixel_frags.sort(key=extract_depth)
++            # Ascending-depth sort
++            pixel_frags.sort(key=lambda f: f[3])
+             
+-            # Front-to-back compositing
+-            color, opacity = (0.0, 0.0, 0.0), 0.0
+-            background_color = (0.0, 0.0, 0.0)
++            accum_color = (0.0, 0.0, 0.0)
++            accum_alpha = 0.0
+             
+             for frag in pixel_frags:
+-                # Standard front-to-back compositing
+-                alpha = frag.opacity
+-                color = color * (1 - alpha) + frag.color * alpha
+-                opacity = opacity + alpha * (1 - opacity)
+-                
+-                # Early termination if opacity is 1.0
+-                if opacity >= 1.0:
++                color, alpha, depth = frag[1], frag[2], frag[3]
++                # Front-to-back compositing
++                new_color = accum_color * (1.0 - alpha) + color * alpha
++                new_alpha = accum_alpha + alpha * (1.0 - accum_alpha)
++                accum_color = new_color
++                accum_alpha = new_alpha
++                if accum_alpha >= 1.0:
+                     break
+             
+             # Blend against background
+-            final_color = color + background_color * (1 - opacity)
++            final_color = accum_color + background_color * (1.0 - accum_alpha)
+             final_image[pixel_key] = final_color
+-            
+     return final_image
+ ```
+@@ -154,10 +157,10 @@
+ 
+ ### Edge Cases and Pitfalls
+-*   **GPU Memory Constraint**: Any single Map (ray casting) task must fit in the GPU's main memory. Large volumes must be bricked and mapped in stages [S1][S2, unofficial].
++*   **GPU Memory Constraint**: Any single Map (ray casting) task must fit in the GPU's main memory. Large volumes must be bricked and mapped in stages [S1].
+ *   **GPU Memory Constraint**: Any single Reduce (compositing of a single pixel) task must completely reside in the GPU's main memory if executed on GPU [S1].
+ *   **Synchronous Copy Requirement**: CUDA 3D textures require synchronous memory copies for volume data loading. Asynchronous copies cannot be used [S1][S2, unofficial].
+ *   **Memory Allocation Overhead**: GPU memory allocation/deallocation functions are implicitly synchronous and have high overhead; they are omitted from staging functions [S1][S2, unofficial].
+-*   **Key Existence Probability**: If a key $X$ exists, all keys $0 \le X$ have a high probability of existing. This allows for efficient binning but assumes dense pixel coverage [S1][S2, unofficial].
+-*   **Placeholder Emission**: Every GPU thread must emit a key-value pair. Useless pairs must emit placeholders that are later discarded, adding overhead [S1][S2, unofficial].
++*   **Key Existence Probability**: If a key $X$ exists, all keys $0 \le X$ have a high probability of existing. This allows for efficient binning but assumes dense pixel coverage [S1].
++*   **Placeholder Emission**: Every GPU thread must emit a key-value pair. Useless pairs must emit placeholders that are later discarded, adding overhead [S1].
+ *   **Network vs. Memory Speed**: Network transmission time is several orders of magnitude higher than GPU-to-CPU transfer time. The worst-case communication load is $Y-1$ requests of size $\text{sizeof(Ray Fragment)} \times O(BX/Y)$ per node, where $Y$ is nodes, $B$ is bricks, and $X$ is pixels [S1].
+ 
+@@ -174,5 +177,5 @@
+ *   **Ray Fragment Bounds**: For an image of $X$ pixels, $Y$ nodes, and $B$ bricks, the lower bound on generated ray fragments is $O(X)$ and the loose upper bound is $O(BX)$ [S1][S2, unofficial].
+ *   **Performance Metrics**:
+-    *   **VPS (Voxels Per Second)**: Illustrates software and GPU memory/bus performance [S1].
++    *   **VPS (Voxels Per Second)**: Illustrates the performance of the software, and also the PCI-e bus and memory system of the GPU [S1].
+     *   **Runtime**: Inversely correlated to frame rate [S1].
+     *   **Parallel Efficiency**: Measures scalability; goal is to double GPUs and achieve nearly double performance [S1].

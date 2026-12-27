@@ -1,0 +1,179 @@
+--- v004.md
++++ v005.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-Sample Matching for Extinction Gradients is a differentiable volumetric path tracing method that reduces the variance of extinction coefficient gradients by evaluating the positive scattering term and the negative transmittance term at shared spatial locations along each path segment [S1, unofficial][S2, unofficial]. Unlike the base [Volumetric Path Tracing](1863-volumetric-path-tracing.md) method, which estimates these two opposing terms at unrelated points, this technique exploits their negative correlation to cancel variance, while maintaining the same primal rendering output [S1, unofficial][S2, unofficial].
++Sample Matching for Extinction Gradients is a differentiable volumetric path tracing method that reduces the variance of extinction coefficient gradients by evaluating the positive scattering term and the negative transmittance term at shared spatial locations along each path segment [S1, unofficial][S2, unofficial]. Unlike the base [Volumetric Path Tracing](1863-volumetric-path-tracing.md) method, which estimates these two opposing terms at unrelated points, this technique exploits their negative correlation to cancel variance while maintaining the identical primal rendering output [S1, unofficial][S2, unofficial].
+ 
+ ## How it works
+@@ -19,13 +19,11 @@
+ 1.  **Primal Pass:** Execute path tracing identical to the base [Volumetric Path Tracing](1863-volumetric-path-tracing.md) integrator [S1, unofficial]. Perform no gradient sampling [S2, unofficial].
+ 2.  **Record Writing:** For each path segment, write one small record with masked scatter values to a global buffer; the values die at the end of the iteration [S2, unofficial].
+-3.  **Reservoir Management:** If `segment_slots` is less than `max_depth + 1`, maintain only the reservoir's running weight in loop state to avoid continuation spills [S2, unofficial].
+-4.  **Adjoint Kernel 1 (Path Replay):** Replay the primal path for each pixel and write the corresponding Segment Record to the global buffer [S1, unofficial][S2, unofficial].
+-5.  **Adjoint Kernel 2 (Gradient Sampling):** Read Segment Records from the buffer and trace fresh rays for gradient samples, processing one lane per record [S1, unofficial][S2, unofficial].
+-6.  **Sample Matching:** Evaluate both the scattering term (positive contribution) and the transmittance term (negative contribution) at the shared segment location [S1, unofficial][S2, unofficial].
+-7.  **Accumulation:** Combine the matched terms and accumulate the gradient into the output buffer [S2, unofficial].
++3.  **Adjoint Kernel 1 (Path Replay):** Replay the primal path for each pixel and write the corresponding Segment Record to the global buffer [S1, unofficial][S2, unofficial].
++4.  **Adjoint Kernel 2 (Gradient Sampling):** Read Segment Records from the buffer and trace fresh rays for gradient samples, processing one lane per record [S1, unofficial][S2, unofficial].
++5.  **Sample Matching:** Evaluate both the scattering term (positive contribution) and the transmittance term (negative contribution) at the shared segment location [S1, unofficial][S2, unofficial].
+ 
+ ### Formulas
+ *   **Transmittance:** $T = e^{-\tau}$, where $\tau = \sigma_t \Delta t$ is the optical depth over path length $\Delta t$ [G].
+-*   **Gradient Estimation:** The gradient is computed as the difference between the scattering and transmittance partial derivatives, both evaluated at the same spatial point $\mathbf{p}$ on the segment [G].
++*   **Gradient Estimation:** The gradient is computed by evaluating the scattering and transmittance partial derivatives at the same spatial point $\mathbf{p}$ on the segment, turning their negative correlation into variance reduction [S2, unofficial].
+ 
+ ### Parameters
+@@ -43,23 +41,8 @@
+ ### Pseudocode
+ ```python
+-# Standard operations [G]
+-def sample_distance(pos, dir, medium):
+-    return medium.sample_distance(pos, dir)
++import math
+ 
+-def sample_phase(dir, phase_func):
+-    return phase_func.sample(dir)
+-
+-def trace_scattering_gradient(pos, dir, medium, rng):
+-    return medium.trace_scattering_gradient(pos, dir, rng)
+-
+-def trace_transmittance_gradient(pos, dir, medium, rng):
+-    return medium.trace_transmittance_gradient(pos, dir, rng)
+-
+-# Primal Pass
+ def primal_pass(scene, camera, rng, segment_slots, max_depth):
+     buffer = []
+-    reservoir_weight = 0.0
+-    reservoir_record = None
+-
+     for pixel in camera.rays:
+         throughput = 1.0
+@@ -67,20 +50,15 @@
+         dir = pixel.direction
+         wavelengths = pixel.wavelengths
+-
++        reservoir_weight = 0.0
++        reservoir_record = None
+         for depth in range(max_depth):
+-            dist = sample_distance(pos, dir, scene.medium)
++            dist = scene.medium.sample_distance(pos, dir)
+             next_pos = pos + dist * dir
+             sigma_t = scene.medium.extinction(next_pos)
+             sigma_s = scene.medium.scattering(next_pos)
+-            sigma_e = scene.medium.emission(next_pos)
+-
+             record = {
+-                'pos': next_pos,
+-                'dir': dir,
+-                'throughput': throughput,
+-                'wavelengths': wavelengths,
+-                'depth': depth
++                'pos': next_pos, 'dir': dir, 'throughput': throughput,
++                'wavelengths': wavelengths, 'depth': depth
+             }
+-
+             if segment_slots == 1:
+                 weight = throughput * sigma_s / sigma_t
+@@ -95,22 +73,60 @@
+                     weight = throughput * sigma_s / sigma_t
+                     reservoir_weight += weight
++                    buffer.append(record)
+                     if rng.uniform() < weight / reservoir_weight:
+-                        buffer.append(record)
+                         buffer[-1] = record
+-
+             if sigma_s == 0:
+                 break
+-
+-            new_dir = sample_phase(dir, scene.phase)
+-            throughput *= (sigma_s / sigma_t) * exp(-sigma_t * dist) * scene.phase(dir, new_dir)
++            new_dir = scene.phase.sample(dir)
++            throughput *= (sigma_s / sigma_t) * math.exp(-sigma_t * dist) * scene.phase(dir, new_dir)
+             pos = next_pos
+             dir = new_dir
+-
+         if segment_slots == 1 and reservoir_record is not None:
+             buffer.append(reservoir_record)
+-
+     return buffer
+ 
+-# Adjoint Pass Kernel 2: Gradient Sampling
++def adjoint_kernel_1(scene, camera, rng, segment_slots, max_depth):
++    buffer = []
++    for pixel in camera.rays:
++        throughput = 1.0
++        pos = pixel.origin
++        dir = pixel.direction
++        wavelengths = pixel.wavelengths
++        reservoir_weight = 0.0
++        reservoir_record = None
++        for depth in range(max_depth):
++            dist = scene.medium.sample_distance(pos, dir)
++            next_pos = pos + dist * dir
++            sigma_t = scene.medium.extinction(next_pos)
++            sigma_s = scene.medium.scattering(next_pos)
++            record = {
++                'pos': next_pos, 'dir': dir, 'throughput': throughput,
++                'wavelengths': wavelengths, 'depth': depth
++            }
++            if segment_slots == 1:
++                weight = throughput * sigma_s / sigma_t
++                reservoir_weight += weight
++                if rng.uniform() < weight / reservoir_weight:
++                    reservoir_record = record
++            else:
++                slot = min(depth, segment_slots - 1)
++                if slot < segment_slots - 1:
++                    buffer.append(record)
++                else:
++                    weight = throughput * sigma_s / sigma_t
++                    reservoir_weight += weight
++                    buffer.append(record)
++                    if rng.uniform() < weight / reservoir_weight:
++                        buffer[-1] = record
++            if sigma_s == 0:
++                break
++            new_dir = scene.phase.sample(dir)
++            throughput *= (sigma_s / sigma_t) * math.exp(-sigma_t * dist) * scene.phase(dir, new_dir)
++            pos = next_pos
++            dir = new_dir
++        if segment_slots == 1 and reservoir_record is not None:
++            buffer.append(reservoir_record)
++    return buffer
++
+ def adjoint_kernel_2(scene, segment_records, rng, gradient_samples_per_segment):
+     total_grad = 0.0
+@@ -119,21 +135,13 @@
+         dir = record['dir']
+         throughput = record['throughput']
+-
+         scat_grad = 0.0
+         for _ in range(gradient_samples_per_segment):
+-            scat_grad += trace_scattering_gradient(pos, dir, scene.medium, rng)
++            scat_grad += scene.medium.trace_scattering_gradient(pos, dir, rng)
+         scat_grad /= gradient_samples_per_segment
+-
+         trans_grad = 0.0
+         for _ in range(gradient_samples_per_segment):
+-            trans_grad += trace_transmittance_gradient(pos, dir, scene.medium, rng)
++            trans_grad += scene.medium.trace_transmittance_gradient(pos, dir, rng)
+         trans_grad /= gradient_samples_per_segment
+-
+-        # Apply inverse selection probability weight for reservoir-sampled slots [G]
+-        weight = 1.0
+-        if segment_slots == 1:
+-            weight = reservoir_weight / (depth + 1) # Approximation; exact weight depends on path length distribution [G]
+-        
+-        total_grad += throughput * weight * (scat_grad - trans_grad)
++        total_grad += throughput * (scat_grad - trans_grad)
+     return total_grad
+ ```
+@@ -142,5 +150,5 @@
+ *   **Time Complexity:** The primal pass is identical to [Volumetric Path Tracing](1863-volumetric-path-tracing.md) [S1, unofficial]. The adjoint pass adds overhead proportional to `gradient_samples_per_segment` and the number of segments [S2, unofficial]. Gradient sampling takes 1.2–1.55× longer in RGB and 0.74–0.82× in spectral variants on a microbenchmark [S2, unofficial].
+ *   **Memory Complexity:** Depends on `segment_slots` [S2, unofficial]. Value 1 adds ~32 MiB overhead vs base [S2, unofficial]. Default (`max_depth + 1`) adds ~4.6 GB overhead on a typical wavefront [S2, unofficial].
+-*   **Performance:** Primal speedup: 72.1 s vs 104.5 s at 64 spp because the plugin consumes null collisions in one fused C++ walk instead of paying `optixTrace` for each [S2, unofficial]. Variance reduction: On a Bunny cloud scene (768×576, 8 spp), 4 slots reduced variance from 136.5 (DRT reference) to 46.4 (occupied voxels) and 81.4 (all voxels), a 0.26× factor [S2, unofficial]. Accuracy: Gradients agree with finite differences within 1% in RGB and spectral variants [S1, unofficial].
++*   **Performance:** Primal speedup: 72.1 s vs 104.5 s at 64 spp because the plugin consumes null collisions in one fused C++ walk instead of paying `optixTrace` for each [S2, unofficial]. Variance reduction: On a Bunny cloud scene (768×576, 8 spp, N=516 adjoint renders), 4 slots reduced variance from 136.5 (DRT reference) to 46.4 (occupied voxels) and 81.4 (all voxels), a 0.26× factor [S2, unofficial]. Accuracy: Gradients agree with finite differences within 1% in RGB and spectral variants [S1, unofficial].
+ *   **Strengths:** Significant variance reduction for extinction gradients; supports spectral and RGB variants; efficient primal rendering via fused null-collision walk [S1, unofficial][S2, unofficial].
+ *   **Limitations:** High memory usage with default `segment_slots`; polarized variants and forward mode are not supported [S1, unofficial][S2, unofficial].

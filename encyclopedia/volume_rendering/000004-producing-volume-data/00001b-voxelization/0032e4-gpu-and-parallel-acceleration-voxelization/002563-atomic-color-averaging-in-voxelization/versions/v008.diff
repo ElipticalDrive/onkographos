@@ -1,0 +1,259 @@
+--- v007.md
++++ v008.md
+@@ -4,138 +4,159 @@
+ 
+ ## Overview
+-Atomic Color Averaging is a GPU-based technique for compositing multiple fragment colors into a single voxel during parallel voxelization [S2, unofficial]. It solves the write-ordering problem where multiple triangles rasterize fragments into the same destination voxel in arbitrary order, which would otherwise cause flickering and non-time-coherent results [S2, unofficial]. It differs from [Per-Pixel Linked List Voxelization](1187-per-pixel-linked-list-voxelization.md) by storing a single averaged value per voxel rather than a list of fragments [S2, unofficial].
++Atomic Color Averaging is a GPU-based technique for compositing multiple fragment colors into a single voxel during parallel voxelization. It solves the write-ordering problem where multiple triangles rasterize fragments into the same destination voxel in arbitrary order, which would otherwise cause flickering and non-time-coherent results [S2, unofficial]. Unlike standard rasterization where the ROP ensures ordered composition, this method uses integer atomic compare-and-swap operations to incrementally compute a running average of all incoming fragment colors [S1, S2, unofficial]. It is distinguished from [Per-Pixel Linked List Voxelization](1187-per-pixel-linked-list-voxelization.md) by avoiding dynamic memory allocation for lists, and from [Non-Atomic Voxel Texture Update](12738-non-atomic-voxel-texture-update.md) by relying on hardware atomic primitives rather than manual read-modify-write sequences [S1, S2, unofficial].
+ 
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Input:** A 3D voxel grid (texture) with an unsigned integer format (typically `R32UI` or similar 32-bit integer format) [S1, unofficial][S2, unofficial].
+-*   **Input:** Fragment color `color.rgb` (RGB) and a weight/counter component [S1, unofficial].
+-*   **Output:** The voxel texture updated with the running average color and sample count.
++- Input: Fragment shader outputs a 3D coordinate (`voxelCoord`) and a 3-component color (`color.rgb`) for each triangle fragment.
++- Output: A 3D texture (`voxel3DData`) storing the averaged color and sample count per voxel.
+ 
+ **Data Structures:**
+-The voxel texture stores a single 32-bit unsigned integer per voxel [S1, unofficial][S2, unofficial]. This integer packs four 8-bit unsigned normalized (UNORM) values using `packUnorm4x8` [S1, unofficial].
+-*   **Layout:** The 32 bits are divided into four 8-bit channels: R, G, B, and A [S2, unofficial].
+-*   **Semantic Mapping:**
+-    *   Bits 0-7 (R): Red channel of the average color [S2, unofficial].
+-    *   Bits 8-15 (G): Green channel of the average color [S2, unofficial].
+-    *   Bits 16-23 (B): Blue channel of the average color [S2, unofficial].
+-    *   Bits 24-31 (A): Sample count (integer), scaled by 255.0 [S1, unofficial].
++The voxel texture uses an unsigned integer format (e.g., `R32UI` in OpenGL) to store packed RGBA8 data. Each voxel texel is a 32-bit unsigned integer (`uint`) packed as follows:
++- Bits 0-7: Red component ($C_R$)
++- Bits 8-15: Green component ($C_G$)
++- Bits 16-23: Blue component ($C_B$)
++- Bits 24-31: Sample count ($N$)
++
++The color components are stored as normalized unsigned integers (0-255). The sample count is stored in the alpha channel position, also as an 8-bit integer (0-255). This packing allows the entire state (color + count) to be swapped atomically in a single 32-bit operation [S1, S2, unofficial].
+ 
+ **Algorithm Steps:**
+-1.  **Initialization:** The voxel texture is initialized to zero before voxelization begins [S1, unofficial].
+-2.  **Packing:** For each fragment contributing to a voxel at `voxelCoord`, pack the fragment's RGB color and a counter increment (`1.0 / 255.0`) into a `uint` [S1, unofficial].
+-    *   Formula: `nextUint = packUnorm4x8(vec4(color.rgb, 1.0 / 255.0f))` [S1, unofficial].
+-3.  **Atomic Compare-and-Swap Loop:**
+-    *   Perform an atomic compare-and-swap (`imageAtomicCompSwap`) on the voxel data at `voxelCoord`, comparing the previous value `prevUint` (initially 0) with the new packed value `nextUint` [S1, unofficial].
+-    *   Store the result in `curUint` [S1, unofficial].
+-    *   **Loop Condition:** While `curUint != prevUint` (indicating a race condition where another thread modified the voxel):
+-        1.  Set `prevUint = curUint` [S1, unofficial].
+-        2.  **Unpack:** Decode `curUint` into a `vec4` named `avg` using `unpackUnorm4x8` [S1, unofficial].
+-        3.  **Extract Count:** Retrieve the existing sample count from the alpha channel: `count = uint(avg.a * 255.0f)` [S1, unofficial].
+-        4.  **Calculate New Average:** Compute the incremental moving average of the color and increment the count [S1, unofficial][S2, unofficial].
+-            *   Formula: `avg = vec4((avg.rgb * count + color.rgb) / float(count + 1), float(count + 1) / 255.0f)` [S1, unofficial].
+-            *   This implements the incremental moving average: $C_{i+1} = \frac{iC_i + x_{i+1}}{i+1}$, where $C_i$ is the current average, $x_{i+1}$ is the new color, and $i$ is the previous count [S2, unofficial].
+-        5.  **Re-pack:** Pack the updated `avg` back into a `uint`: `nextUint = packUnorm4x8(avg)` [S1, unofficial].
+-        6.  **Retry:** Perform another `imageAtomicCompSwap` with the new `nextUint` and the updated `prevUint` [S1, unofficial].
+-4.  **Completion:** When `curUint == prevUint`, the atomic operation succeeded, and the voxel contains the correct running average for all fragments processed so far [S1, unofficial].
++1. **Initialization:** The voxel texture is initialized to zero (empty).
++2. **Fragment Processing:** For each fragment intersecting a voxel:
++   a. Pack the current fragment color and an initial count of 1 into a `uint`. The count is represented as $1/255.0$ in the alpha channel position, which corresponds to the integer value 1 when multiplied by 255.
++   b. Perform an atomic compare-and-swap (`imageAtomicCompSwap`) on the voxel texture at `voxelCoord`. The expected value (`prevUint`) is the value read before the operation; the new value (`nextUint`) is the packed data.
++   c. If the swap fails (the returned `curUint` differs from `prevUint`), a race condition occurred. The thread must:
++      i. Unpack `curUint` to retrieve the current average color (`avg.rgb`) and the current sample count (`count`).
++      ii. Compute the new incremental moving average using the formula:
++          $$C_{new} = \frac{count \cdot C_{avg} + C_{frag}}{count + 1}$$
++          where $C_{avg}$ is the current average color, $C_{frag}$ is the incoming fragment color, and $count$ is the number of samples already averaged.
++      iii. Update the count to $count + 1$.
++      iv. Pack the new average color and the new count into `nextUint`.
++      v. Retry the atomic compare-and-swap with the new `nextUint` and the updated `prevUint` (which is now `curUint`).
++   d. Repeat step 2c until the compare-and-swap succeeds (i.e., `curUint == prevUint`).
+ 
+ **Pseudocode:**
+ ```python
+-def pack_unorm4x8(v):
+-    # Packs a 4-tuple of floats in [0.0, 1.0] into a 32-bit unsigned integer.
+-    # R=bits 0-7, G=8-15, B=16-23, A=24-31.
+-    return (int(v[0] * 255) & 0xFF) | \
+-           ((int(v[1] * 255) & 0xFF) << 8) | \
+-           ((int(v[2] * 255) & 0xFF) << 16) | \
+-           ((int(v[3] * 255) & 0xFF) << 24)
++# Helper functions for packing/unpacking
++def pack_unorm4x8(vec4):
++    """
++    Packs a vec4 (r, g, b, a) where each component is in [0, 1]
++    into a uint.
++    Layout: [a:8][b:8][g:8][r:8] (Little-endian bit interpretation for packing)
++    Note: The source code in [S1, unofficial] uses packUnorm4x8 which typically maps
++    vec4.w to the highest byte. We assume standard packing:
++    uint = (uint(a*255) << 24) | (uint(b*255) << 16) | (uint(g*255) << 8) | uint(r*255)
++    """
++    r = int(vec4.r * 255.0) & 0xFF
++    g = int(vec4.g * 255.0) & 0xFF
++    b = int(vec4.b * 255.0) & 0xFF
++    a = int(vec4.a * 255.0) & 0xFF
++    return (a << 24) | (b << 16) | (g << 8) | r
+ 
+-def unpack_unorm4x8(u):
+-    # Unpacks a 32-bit unsigned integer into a 4-tuple of floats in [0.0, 1.0].
+-    return (u & 0xFF) / 255.0, ((u >> 8) & 0xFF) / 255.0, ((u >> 16) & 0xFF) / 255.0, ((u >> 24) & 0xFF) / 255.0
++def unpack_unorm4x8(val):
++    """
++    Unpacks a uint into a vec4.
++    """
++    r = (val & 0xFF) / 255.0
++    g = ((val >> 8) & 0xFF) / 255.0
++    b = ((val >> 16) & 0xFF) / 255.0
++    a = ((val >> 24) & 0xFF) / 255.0
++    return vec4(r, g, b, a)
+ 
+-def image_atomic_comp_swap(img, coord, expected, desired):
+-    # Simulates hardware compare-and-swap on a 3D texture.
+-    # Returns the value at img[coord] before the swap.
+-    current = img[coord]
+-    if current == expected:
+-        img[coord] = desired
+-    return current
++def atomic_color_averaging(voxel3DData, voxelCoord, fragColor):
++    """
++    voxel3DData: Coherent volatile uimage3D
++    voxelCoord: ivec3
++    fragColor: vec3 (RGB, values in [0, 1])
++    """
++    
++    # Initial pack: color + count of 1
++    # Alpha channel holds the count. 1/255.0f represents count=1.
++    initial_alpha = 1.0 / 255.0
++    nextUint = pack_unorm4x8(vec4(fragColor.r, fragColor.g, fragColor.b, initial_alpha))
++    prevUint = 0
++    curUint = imageAtomicCompSwap(voxel3DData, voxelCoord, prevUint, nextUint)
++    
++    # Loop until no conflict
++    while curUint != prevUint:
++        prevUint = curUint
++        
++        # Unpack current value
++        avg = unpack_unorm4x8(curUint)
++        
++        # Extract count from alpha channel
++        count = int(avg.a * 255.0)
++        
++        # Calculate new average: (avg.rgb * count + fragColor.rgb) / (count + 1)
++        # Note: avg.rgb and fragColor.rgb are in [0, 1]
++        new_avg_rgb = (avg.rgb * count + fragColor.rgb) / float(count + 1)
++        
++        # Update count
++        new_count = count + 1
++        
++        # Pack new average and count
++        # Clamp count to 255 to prevent overflow in 8-bit alpha channel?
++        # The source [S1, unofficial] does not explicitly clamp, but 8-bit alpha limits count to 255.
++        # If count exceeds 255, precision is lost or overflow occurs.
++        if new_count > 255:
++            new_count = 255
++            
++        nextUint = pack_unorm4x8(vec4(new_avg_rgb.r, new_avg_rgb.g, new_avg_rgb.b, new_count / 255.0))
++        
++        curUint = imageAtomicCompSwap(voxel3DData, voxelCoord, prevUint, nextUint)
+ 
+-def atomic_color_average(voxel3DData, voxelCoord, color):
+-    # color: 3-tuple of floats in [0.0, 1.0]
+-    # voxel3DData: 3D array simulating uimage3D
+-    # voxelCoord: 3-tuple of integers
+-
+-    # Pack new value: RGB + counter increment (1/255)
+-    next_uint = pack_unorm4x8((color[0], color[1], color[2], 1.0 / 255.0))
+-    prev_uint = 0
+-    cur_uint = image_atomic_comp_swap(voxel3DData, voxelCoord, prev_uint, next_uint)
+-
+-    # Loop until no race condition (CAS succeeds)
+-    while cur_uint != prev_uint:
+-        prev_uint = cur_uint
+-
+-        # Unpack current stored value
+-        avg = unpack_unorm4x8(cur_uint)
+-
+-        # Extract existing count from alpha channel
+-        count = int(avg[3] * 255.0)
+-
+-        # Calculate new running average
+-        # avg[:3] is previous average, count is previous number of samples
+-        # color is new fragment color
+-        new_avg_rgb = tuple((avg[i] * count + color[i]) / (count + 1) for i in range(3))
+-        new_count = (count + 1) / 255.0
+-
+-        avg = (new_avg_rgb[0], new_avg_rgb[1], new_avg_rgb[2], new_count)
+-
+-        # Re-pack and retry
+-        next_uint = pack_unorm4x8(avg)
+-        cur_uint = image_atomic_comp_swap(voxel3DData, voxelCoord, prev_uint, next_uint)
++    return unpack_unorm4x8(curUint)
+ ```
+ 
+ **Parameters:**
+-*   **Combination Scheme:** Simple averaging of all incoming values is the default [S2, unofficial]. Coverage-based combination is mentioned as a sophisticated alternative but is not implemented in the standard method [S2, unofficial].
+-*   **Format:** RGBA8 (packed into 32-bit integer) [S1, unofficial][S2, unofficial].
++- **Combination Scheme:** Simple arithmetic averaging is the default [S2, unofficial]. Coverage-based combination is mentioned as a sophisticated alternative but is not implemented in the basic method [S2, unofficial].
++- **Texture Format:** `R32UI` (or equivalent unsigned integer format) is required for atomic operations [S2, unofficial]. The internal packing is RGBA8 [S1, unofficial].
+ 
+ **Edge Cases and Pitfalls:**
+-*   **Overflow:** Using RGBA8 format causes overflow problems when summing values directly because only 8 bits are available per component [S2, unofficial]. The incremental moving average formula avoids this by normalizing after each addition [S2, unofficial].
+-*   **Atomic Restrictions:** Image-atomic operations in OpenGL 4.2 are restricted to 32-bit signed/unsigned integer types, preventing direct use of `imageAtomicAdd` on floating-point textures (e.g., RGBA16F/32F) [S2, unofficial].
+-*   **Performance Degradation:** Lower resolution voxelization can be slower than higher resolution due to an increase in the number of collisions (race conditions) encountered per voxel when using emulated atomics [S2, unofficial].
++- **Overflow:** Using RGBA8 format limits the sample count to 255. If more than 255 fragments hit the same voxel, the count overflows, leading to incorrect averaging [S2, unofficial].
++- **Precision:** The 8-bit color components limit color precision. Incremental averaging can accumulate floating-point errors, though the integer packing mitigates some representation issues [S2, unofficial].
++- **Performance:** Emulating atomic operations with compare-and-swap loops is significantly slower than native atomic add operations. Performance drops dramatically with high collision rates [S2, unofficial].
++- **Resolution Paradox:** Lower resolution voxelization can be slower than higher resolution because the number of collisions per voxel increases as voxel size grows [S2, unofficial].
++- **API Restrictions:** OpenGL 4.2 restricts image atomic operations to 32-bit signed/unsigned integers, preventing direct use of `imageAtomicAdd` on floating-point textures [S2, unofficial].
+ 
+ ## Subtopics
+ 
+ ### [Sparse Voxel List and Indirect Commands](5682-sparse-voxel-list-and-indirect-commands.md)
+-Tracks occupied voxels during rasterization to issue indirect draw calls and restrict compute shader reads/writes, reducing thread usage. Choose when memory bandwidth or thread count is a bottleneck.
++This method fills a sparse voxel list during GPU-based voxelization to track occupied voxels. It uses the list to populate an indirect command buffer that restricts compute shader reads and writes to only occupied voxels, thereby reducing thread usage. It also leverages the list to unpack the final texture into RGBA8 format.
+ 
+ ### [Non-Atomic Voxel Texture Update](12738-non-atomic-voxel-texture-update.md)
+-Updates a voxel texture by averaging fragment colors to reduce flickering, avoiding floating-point atomics by using a read-modify-write sequence instead of hardware atomics, accepting race condition risk for broader compatibility. Choose when hardware lacks 32-bit integer image atomics or when race conditions can be tolerated.
++This method updates a voxel texture by averaging incoming fragment colors to reduce flickering artifacts, explicitly avoiding floating-point atomic operations. It differs from [Atomic Color Averaging in Voxelization](3529-atomic-color-averaging-in-voxelization.md) by performing a direct read-modify-write sequence instead of relying on hardware atomics.
+ 
+ ### Temporal Synchronization for Voxel Coloring
+-Enables voxel-by-voxel coloring by synchronizing spatial voxel generation with an LC color filter's switching state [S3]. Uses a femtosecond laser at 1 kHz and a 60 Hz filter switching every 17 pulses [S3]. Choose for holographic-laser-excited volumetric displays requiring per-voxel color control [S3].
++This variant enables voxel-by-voxel coloring by temporally synchronizing the spatial position of generated voxels with the switching state of an LC color filter [S3]. It sets the femtosecond laser repetition frequency to 1 kHz and switches the LC color filter to different single colors (e.g., cyan, magenta, yellow) synchronized with the laser pulses [S3]. The filter refresh rate is 60 Hz, with a color switching interval of 17 pulses per color change [S3]. In demonstrations, a sphere with 472 voxels used seven different color values, and a flower with 1206 voxels used different colors for the stem, petals, and center [S3].
+ 
+ ## Operating characteristics
+ **Time and Memory Complexity:**
+-*   **Time:** Performance depends heavily on the number of collisions (multiple fragments targeting the same voxel). The FP32 atomicAdd emulation is up to 25 times slower than the native operation when many collisions occur [S2, unofficial].
+-*   **Memory:** Requires a 32-bit integer texture format (e.g., `R32UI`) to store the packed RGBA8 data [S1, unofficial][S2, unofficial].
++- **Time:** The method involves a loop with atomic compare-and-swap operations. The number of iterations depends on the collision rate. In cases of high collisions, the emulation is up to 25 times slower than native atomic operations [S2, unofficial].
++- **Memory:** The voxel texture stores one 32-bit integer per voxel. No additional dynamic memory is required for linked lists or buffers, unlike [Per-Pixel Linked List Voxelization](1187-per-pixel-linked-list-voxelization.md) [S1, S2, unofficial].
+ 
+ **Measured Performance:**
+-On the Stanford Dragon mesh, execution times for voxelization with atomic averaging (RGBA8) were significantly higher than standard writes [S2, unofficial]. For a resolution of 128, RGBA8 atomic averaging took 69.80 ms compared to 1.18 ms for standard write [S2, unofficial]. For resolution 512, it took 31.40 ms compared to 1.47 ms [S2, unofficial]. Hardware atomic operations provided a 2x speedup over the cross-vendor emulation path, but are not exposed for image access in OpenGL 4.2 [S2, unofficial].
++Performance data from the Stanford Dragon mesh [S2, unofficial]:
++- **RGBA8 Format:**
++  - Resolution 128: 69.80 ms (Rasterization Merge)
++  - Resolution 512: 31.40 ms (Rasterization Merge)
++- **R32F Format (FP32 AtomicAdd Emulation):**
++  - Resolution 128: 62.1 ms (Rasterization Merge)
++  - Resolution 512: 30.74 ms (Rasterization Merge)
++- **Comparison:** Native hardware atomic operations (marked with *) are significantly faster. For example, at Resolution 128, R32F native atomic add takes 1.40 ms vs 62.1 ms for emulation [S2, unofficial].
+ 
+ **Strengths and Limitations:**
+-*   **Strengths:** Guarantees time-coherent results without flickering during dynamic revoxelization [S2, unofficial]. Avoids the need for floating-point atomics which may not be supported [S1, unofficial].
+-*   **Limitations:** High latency under contention due to the compare-and-swap loop [S2, unofficial]. Lower resolution grids suffer from higher collision rates, leading to slower performance [S2, unofficial].
++- **Strengths:** Simple implementation; no dynamic memory allocation; handles arbitrary write order; works with standard OpenGL 4.2 features [S1, S2, unofficial].
++- **Limitations:** Slow under high collision rates; limited to 255 samples per voxel due to 8-bit alpha; precision loss from incremental averaging and 8-bit color storage [S2, unofficial].
+ 
+ **When to Use:**
+-Use when real-time, flicker-free voxelization is required and the target hardware supports 32-bit integer image atomics [S2, unofficial]. Avoid when performance is critical and collision rates are high, or when floating-point precision is required and hardware supports native FP atomics [S2, unofficial].
++- Suitable for real-time voxelization where collision rates are moderate and memory bandwidth is a constraint.
++- Useful when floating-point atomics are not available or supported by the hardware/driver [S1, unofficial].
++
++**When Not to Use:**
++- High-resolution scenes with high triangle density leading to frequent voxel collisions [S2, unofficial].
++- Applications requiring high color precision or support for more than 255 samples per voxel [S2, unofficial].
+ 
+ ## Background
+-**Origin:**
+-The method is described in the context of OpenGL Insights: *Octree-Based Sparse Voxelization Using the GPU Hardware Rasterizer* by Cyril Crassin and Simon Green [S1, unofficial]. It was adopted to handle real-time revoxelization without artifacts [S1, unofficial].
+-
+-**History and Development:**
+-The technique addresses the limitations of standard rasterization ROP units, which ensure fragment composition order, in the context of parallel voxel fragment generation where order is unpredictable [S2, unofficial]. It was developed as a workaround for the lack of floating-point atomic operations in OpenGL 4.2 [S2, unofficial].
+-
+-**Applications:**
+-Used in voxel cone tracing renderers and sparse voxel octree visualizations [S1, unofficial]. Also referenced in the context of volumetric displays using holographic-laser-excited graphics, where temporal synchronization is used for coloring [S3].
++The method was described in the context of real-time voxel cone tracing rendering [S1, unofficial]. It is based on techniques presented in "OpenGL Insights: Octree-Based Sparse Voxelization Using the GPU Hardware Rasterizer" by Cyril Crassin and Simon Green [S1, S2, unofficial]. The approach addresses the limitations of OpenGL 4.2's atomic operation support, which is restricted to 32-bit integers [S2, unofficial]. It is commonly used in GPU-based voxelization pipelines that require color compositing without external libraries or extensions like `NV_shader_atomic_float` [S1, unofficial].
+ 
+ ## Sources

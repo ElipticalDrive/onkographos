@@ -1,0 +1,392 @@
+Contribute to mdrondinelli/fpsparty development by creating an account on GitHub.
+
+Direct lighting: two-ray MIS over a merged distant environment by mdrondinelli · Pull Request #28 · mdrondinelli/fpsparty · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+mdrondinelli
+commented
+Sep 23, 2026
+Copy link
+Copy Markdown
+Owner
+Rewrites the direct lighting estimator as two-technique MIS in pair space, adds emissive blocks, and fixes two defects found along the way. Six commits, each building and testing clean on its own — worth reviewing in order rather than as one diff.
+Read in this order
+1. Rename distant irradiance to direct — mechanical, 518 insertions / 518 deletions, no behaviour change. Skim it. scene::elements::Distant_light is untouched; that one really is distant.
+2. Estimate direct lighting with one merged distant environment — the core. The sun and sky stop being separate emitters, because they are not separable by direction: the sky's radiance inside the solar disc is in-scatter, which the sun does not occlude, so partitioning the sphere between them drops it. They become two lobes of one emitter's sampler, and every ray evaluates sky everywhere plus sun inside the disc.
+```
+p_env(ω) = p_cone·[ω ∈ disc]/Ω + (1 − p_cone)·cosθ/π
+p_brdf(ω) = cosθ/π
+denominator = p_env + p_brdf = cone_density + (2 − p_cone)·cosθ/π
+```
+Also collapses the two raw render targets into one, and the three trace pass classes into one.
+3. Trace emissive blocks on the BRDF ray — emissive blocks previously lit nothing. This is the P(K)·p_K = 0 case of the same denominator, not a special case.
+4. Keep pixels with a black environment valid — bugfix. A pixel whose sun and sky both integrated to exactly zero was written by no trace, and the raw target outlives the frame, so the temporal pass accumulated whatever geometry last wrote that texel.
+5. Assert that cone samples lie inside the solar disc — bugfix. The cone spans 181 representable float32 values, so rotating a cone sample and re-testing it against the disc bound fails for ~0.40% of samples at a low sun. Each failure drops the sun term and the cone density together, returning 1–12% of the correct value.
+6. Share the trace interface, history helpers and sample layout — refactor. Deduplicates the push-constant block that was maintained in three copies, which is the shape of bug that already bit once this session.
+Verification
+Every commit: shaders compile, both development and profiling configs build with zero warnings under -Werror, 8/8 tests pass. The tip additionally runs 12s with Vulkan validation live and zero VUIDs.
+The estimator was checked against analytic references by Monte Carlo before implementation — unbiased for a visible sun, a bright sky, a fully occluded sun, a half-blocked sun, and no sun.
+Known, deliberate
+Where the environment ray is skipped, the BRDF sample still divides by 2·cosθ/π rather than cosθ/π, so MIS weights sum to ½ there. Harmless only because the same condition makes that term's integrand identically zero. Fixing it needs a sentinel or a fourth field in the sample; deferred.
+The sun and sky queues now name sampler lobes, not emitters, so direct_trace_sun.comp evaluates the sky too. cone/cosine would say it better.
+🤖 Generated with Claude Code
+https://claude.ai/code/session_01UoGCTeHikrmQjZmSGbUeAH
+mdrondinelli
+and others
+added 12 commits
+September 14, 2026 18:58
+Cut the a-trous filter to 9 taps and thin its per-tap math
+…
+25f0206
+```
+The spatial filter dominated the frame. Its time was spent on ALU
+instructions, but waiting on texture fetches rather than on arithmetic
+throughput, so the tap count is what mattered: 5x5 taps x 4 fetches x 5
+iterations is 500 fetches per pixel. A 3x3 kernel makes that 180.
+
+The kernel becomes {1, 2, 1} / 4. Each iteration now reaches one step
+instead of two, so with the same 1/2/4/8/16 schedule the footprint is
+63x63 rather than 125x125. No holes open up -- every step stays within a
+pixel of the radius already covered continuously by the iterations before
+it.
+
+The per-tap arithmetic was also doing work it did not need to, none of
+which glslc removed on its own:
+
+- pow(dot, 128) compiled to a log/exp pair. 128 is a power of two, so a
+  chain of seven squarings gives the same value.
+- The luminance weight's sqrt and divide depend only on the center pixel,
+  but were emitted inside the tap loop. Splitting the weight functions so
+  the center-pixel part is its own call pays them once per pixel.
+- The depth and luminance weights are both exp(-x), so their exponents
+  sum and exponentiate once instead of twice.
+- The kernel array was indexed from a loop the compiler leaves rolled,
+  which put it in function-local storage. A formula in |d| keeps it in
+  registers.
+
+Verified against the optimized SPIR-V: per tap, Pow 1 -> 0, Exp 2 -> 1,
+Sqrt 1 -> 0, FDiv 3 -> 2, and both function-scope arrays gone. The
+substitutions agree with the originals to within float32 rounding -- at
+most 2.3e-6 absolute on a weight in [0, 1].
+
+Nsight measures the frame at 4.8ms, down from 7.3ms.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UoGCTeHikrmQjZmSGbUeAH
+```
+Split the block grid into separate shape and material grids
+…
+e3ab09b
+```
+The sky trace was the longest pass in the frame, at a 65% L1TEX hit rate
+against the sun trace's 93%. Both trace the same grid over the same
+binned sample lists, so the difference is ray direction: sun rays all sit
+within the 0.53-degree solar cone and step in near-lockstep, while sky
+rays are spread over a cosine hemisphere and each lane walks its own path.
+
+Layout made that worse than it needed to be. Cells were an array of
+structs -- shape index, color index, and a float emissivity scale, padded
+to 8 bytes -- so a chunk was 512 bytes and stepping in z moved 128 bytes
+per cell, a fresh cache line every step. Traversal reads only the shape
+index; color and emissivity are used at the hit, and shadow rays discard
+them entirely.
+
+Shapes and materials are now separate grids in the same allocation, the
+material grid reached through a second buffer reference at an offset the
+caller pushes. Traversal reads one byte per cell, so a chunk's shapes are
+64 bytes and a ray crossing it touches two 32-byte sectors whichever way
+it runs. Materials are read at most once per ray, both sites being
+terminal, so the second fetch is cheap against up to trace_max_steps
+shape fetches.
+
+Both grids stay chunked as types rather than strides, so the 64 cannot
+drift apart from the 4x4x4 the index math assumes; the CPU mirrors
+asserts on both chunk sizes. Dropping emissivity_scale to float16_t and
+the padding with it also takes the whole buffer from 512 to 320 bytes per
+chunk. The only emissivity_scale in the tree is 80.0, which fp16 holds
+exactly.
+
+Needed shaderFloat16 on the device; storageBuffer16BitAccess was already
+enabled, but the float16_t type wants the arithmetic feature too.
+
+Nsight measures the sky trace at 0.8ms, down from 1.2ms, at a 78% hit
+rate. The rest of the gap to the sun trace is direction incoherence,
+which layout does not address.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UoGCTeHikrmQjZmSGbUeAH
+```
+Skip the entity head grid with a per-chunk cell mask
+…
+c0b6f38
+```
+Splitting shapes from materials left the entity head grid as the largest
+thing traversal touches: an int per cell, 256 bytes a chunk, loaded every
+step against the shapes' 64 -- and nearly always to find -1, since almost
+no cell contains an entity.
+
+A mask grid now summarizes it, one bit per cell, so a chunk's answer to
+"is there anything here" is eight bytes and shares a sector with three
+neighbouring chunks. The head grid is read only once a bit says
+otherwise. Cells that do hold entities pay two loads rather than one,
+which is the right trade while entities are sparse; a world dense with
+them would erode it.
+
+The binning pass already has one workgroup per chunk, and local_head
+tells each thread whether its own cell is occupied, so building the mask
+is a two-word shared reduction. The early return above it is uniform --
+it tests gl_WorkGroupID.x -- so the barriers stay in uniform control
+flow.
+
+The mask is a third region of the binning buffer, reached by a third
+pushed reference, and sits first as the smallest and hottest. Rt_entity_
+grid becomes Rt_entity_head_grid, so that the pair reads the way the
+block grid's shape/material split does rather than leaving the older name
+to mean whichever half.
+
+Traversal now touches 72 bytes a chunk rather than 320. Nsight measures
+the sky trace's L1TEX hit rate at 80-85%, up from 78%, the whole command
+buffer at ~4.6ms, down from 4.8ms, and the binning pass unchanged below
+0.01ms -- though with a single entity in the scene.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UoGCTeHikrmQjZmSGbUeAH
+```
+Add a BRDF sampling technique and combine the two by MIS
+…
+f73193e
+```
+The light picker starves whichever emitter it judges dimmer, and the case
+where that hurts is a surface facing the sun but standing in shadow: p_sun
+is near one, so the single ray almost always goes to an occluded sun and
+returns nothing, while the sky -- the only thing actually lighting the
+surface -- is sampled once in a hundred frames and amplified by a hundred
+when it is. Spiky in exactly the place a denoiser cannot help.
+
+A second ray per pixel now cosine-samples the BRDF and accounts for every
+emitter along the direction it chose, and the two techniques are combined
+with the balance heuristic. Simulated over p_sun from 0.1 to 0.99 the
+estimator stays within 0.03% of ground truth, and in the shadowed
+sun-facing case the relative standard deviation of one pixel-frame falls
+from 10.07 to 0.10.
+
+Under the balance heuristic a technique's weight divided by its own
+sampling density is one over the summed density of every technique that
+could have produced the direction, so no weights appear in the shaders --
+only distant_irradiance_sun_density and ..._sky_density, and the estimator
+they serve is stated once above them. The picked ray keeps evaluating only
+the light it picked; the BRDF ray sums a term per emitter, each over its
+own density, which is not double counting.
+
+The picked probability now travels in the sample rather than being
+re-derived per ray, which removes a transmittance lookup and a sky
+irradiance sample from both existing traces. Summing the techniques also
+means the moments must be taken after the sum, so the temporal pass
+computes them from the summed colour and the raw luminance targets are
+gone -- one of them is reused as the BRDF technique's colour target, so
+the image count is unchanged.
+
+The three traces share the G-buffer setup through
+Distant_irradiance_shading_point, which carries the offset ray origin so a
+trace cannot forget to nudge it off the surface.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UoGCTeHikrmQjZmSGbUeAH
+```
+Rename distant irradiance to direct
+…
+50a83d0
+```
+The buffers and passes named distant_irradiance_ hold direct lighting, so
+the prefix becomes direct_ across nine shaders, the pass translation units
+and their header guards, build.sh's shader list and CMakeLists.txt.
+Distant_light_sample, Distant_light_samples and the sample buffers lose
+the distant_light_ prefix the same way.
+
+scene::elements::Distant_light and its call sites are untouched: that is
+the scene graph's directional light element, which is distant.
+
+Names only, no behaviour change. The light-picking pass keeps light_pick
+in its name, which still describes what it does.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UoGCTeHikrmQjZmSGbUeAH
+```
+Estimate direct lighting with one merged distant environment
+…
+992a2dd
+```
+The sun and sky stop being separate emitters. They are not separable by
+direction -- the sky's radiance inside the solar disc is in-scatter, which
+the sun does not occlude -- so they become two lobes of one emitter's
+direction sampler:
+
+  p_env(w) = p_cone * [w in disc] / sun_solid_angle
+           + (1 - p_cone) * cos_theta / pi
+
+p_cone is the sun's share of the two analytically integrated unshadowed
+contributions, computed per pixel. A sample is an (emitter, direction)
+pair: the environment sampler and the BRDF sampler each produce one, and
+the balance heuristic gives both the summed density p_env + p_brdf, which
+folds to cone_density + (2 - p_cone) * cos_theta / pi. Every ray now
+evaluates the sky everywhere and the sun inside the solar disc, so no
+direction belongs to one emitter alone.
+
+direct_light_pick.comp becomes direct_sample_gen.comp and emits one
+environment sample plus one BRDF sample per surface pixel rather than
+picking a single technique. The sun and sky queues stay separate as
+coherence bins; the queue an entry sits in selects the lobe that drew it.
+
+The two raw render targets collapse into one. The sun and sky traces
+partition the pixels between them and initialize it, the BRDF trace reads
+and adds, and the graph orders the BRDF trace behind the other two
+through that read rather than through a three-way disjointness
+declaration. The temporal pass reads one target instead of summing two,
+and the three trace pass classes collapse into one parameterized by
+pipeline and sample queue.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UoGCTeHikrmQjZmSGbUeAH
+```
+Trace emissive blocks on the BRDF ray
+…
+d9667fe
+```
+The BRDF trace switches to the hit-returning trace_ray overload and pays
+out hit.emissivity when its ray ends on a surface instead of escaping.
+Emissive blocks previously lit nothing: only the environment was ever
+evaluated, and a ray that hit geometry returned zero.
+
+An emissive surface is a separate emitter, and here disjoint support is
+real -- a ray either escapes or it hits something -- so the pair the BRDF
+ray produces names one emitter and gets one term. Nothing samples such a
+surface by index yet, so P(K) * p_K is 0, the denominator is the BRDF
+density alone, and its cosine cancels the integrand's, leaving pi times
+the emitted radiance. That is the P(K) = 0 case of the same denominator
+every other term uses, not a special case: a sampler that aims at
+surfaces puts P(K) * p_K back.
+
+The environment traces keep the visibility-only overload. A block hit
+means the environment is occluded along that direction and contributes
+nothing; the block's own term belongs to the BRDF ray.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UoGCTeHikrmQjZmSGbUeAH
+```
+Keep pixels with a black environment valid
+…
+4829d40
+```
+A pixel whose sun and sky both integrate to exactly zero was marked
+invalid and appended to no sample queue, so no trace wrote its texel of
+the raw irradiance target. That target is one image that outlives the
+frame, and direct_temporal.comp zeroes only pixels with no geometry, so a
+surface pixel falling into this case fed the temporal pass whatever
+geometry last wrote that texel.
+
+The gate existed only to avoid dividing by zero when forming p_cone, so
+it now guards the division instead of the pixel. Validity depends on
+depth alone, which makes the coverage invariant exact: sample generation
+marks valid precisely the pixels the temporal pass reads the target for.
+
+The environment ray is still skipped when the environment is black, since
+that is all it could return, and the BRDF ray is not, since emissive
+geometry is still reachable. Sample generation writes zero to the texels
+that lose their environment ray, which the BRDF trace then adds to.
+
+This is reachable: the transmittance LUT integrates an unclamped
+exponential density along a chord that passes through the planet for a
+below-horizon sun, so exp(-optical_depth) flushes to exactly zero in
+fp32, and the sky view LUT and its irradiance cube follow.
+
+Known and left alone: where the environment ray is skipped, the BRDF
+sample still carries p_cone = 0 and divides by 2 * cos_theta / pi rather
+than cos_theta / pi, so its weight is half what a single technique should
+get. p_cone cannot distinguish "did not run" from "ran with no cone
+mass". It is harmless because the same condition makes that term's
+integrand identically zero.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UoGCTeHikrmQjZmSGbUeAH
+```
+Assert that cone samples lie inside the solar disc
+…
+7a83dfa
+```
+square_to_cone draws a direction whose cos_theta lies in
+[cos_sun_angular_radius, 1], and make_basis rotates it onto the sun. The
+trace then recovered that cosine with a dot product and tested it against
+the same bound. Rounding in the rotation can put the result below it.
+
+The margin is small: 1 - cos_sun_angular_radius is 1.0788e-05 and the
+float32 gap below 1.0 is 5.96e-08, so the cone spans 181 representable
+values. Simulating the shader arithmetic in float32 over 400000 samples,
+the fraction of cone samples that test outside the disc is 0 for a sun
+overhead or at 45 degrees and 1586 in 400000, or 0.40 percent, for a sun
+direction of (0.97, 0.12, 0.2) normalized, with a worst case of 3 ulp.
+The result depends on which helper axis make_basis picks and how much
+cancellation the rotation suffers.
+
+A sample that fails the test loses the sun from the integrand and the
+cone lobe from the density together. Those do not cancel: the denominator
+falls by about 4300x while the numerator falls by about 300000x, so the
+sample returns roughly 1 to 12 percent of its correct value depending on
+p_cone, a dropout rather than a firefly.
+
+direct_environment_contribution now takes the answer from its caller,
+since a cone sample is inside the disc by construction. Other samplers
+keep the geometric test. sun_direction is normalized where a basis or a
+dot product is built from it, so a non-unit direction cannot bias the
+test either.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UoGCTeHikrmQjZmSGbUeAH
+```
+Share the trace interface, history helpers and sample layout
+…
+c4ae14d
+```
+Three copies of the trace push-constant block, one per trace shader, had
+to be kept in agreement with each other and with Direct_trace_pass. A
+mismatched offset in that block is not a compile error; it silently binds
+the wrong descriptor. direct_trace_interface.glsl makes it one
+declaration.
+
+The sample buffer's layout was spelled as the literals 12 and 16 in
+fill_buffer, in four push_buffer_reference calls and in the allocation
+size, with the reasoning only in a comment. direct_sample_layout.hpp
+names direct_sample_count_offset, direct_sample_count_size,
+direct_sample_data_offset and direct_sample_stride, shared by both
+translation units.
+
+The temporal reprojection helpers move to direct_history.glsl, so the
+trace shaders stop pulling them in through direct_common.glsl; only
+direct_temporal.comp uses them.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UoGCTeHikrmQjZmSGbUeAH
+```
+Remove comment.
+6636ac1
+Clean up comments in rt.glsl
+ad49942
+mdrondinelli
+merged commit c769355
+into
+main
+Sep 24, 2026
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

@@ -1,0 +1,136 @@
+--- v030.md
++++ v031.md
+@@ -17,10 +17,10 @@
+ 
+ **Algorithm Steps:**
+-1.  **Freeze Pre-trained Weights:** Keep the density MLP weights $\phi_\sigma$ and all layers of the color MLP except the last one fixed. Specifically, the penultimate layer output $h_{x,\theta}$ is computed using the original pre-trained weights [S1].
+-2.  **Initialize Last Layer:** Initialize the new last layer weights $\phi'_{last}$ (typically by copying the original last layer weights or initializing randomly, though the source implies direct optimization of $\phi'_{last}$) [S1].
++1.  **Freeze Pre-trained Weights:** Keep the density MLP weights $\phi_\sigma$ and all layers of the color MLP except the last one fixed [S1]. Specifically, the penultimate layer output $h_{x,\theta}$ is computed using the original pre-trained weights [S1].
++2.  **Initialize Last Layer:** Initialize the new last layer weights $\phi'_{last}$ by copying the original last layer weights [S1].
+ 3.  **Forward Pass (Rendering):** For each pixel $(i,j)$ in the edited image $I_{edit}$, render the color $C'_{ij}$ using the volume rendering integral with the frozen pre-trained features and the current $\phi'_{last}$ [S1]. The color prediction is given by:
+     $$ C'_{ij} = MLP_{last}(h_{x,\theta}, \phi'_{last}) $$
+-    where $h_{x,\theta}$ is the output of the penultimate layer for the ray corresponding to pixel $(i,j)$ [S1].
+-4.  **Loss Computation:** Calculate the Mean Squared Error (MSE) between the rendered color $C'_{ij}$ and the target edited color $C_{ij}$ from $I_{edit}$ [S1]:
++    where $h_{x,\theta}$ is the output of the penultimate layer, which depends on the position $x$ and the view direction $\theta$ [S1].
++4.  **Loss Computation:** Calculate the sum of squared errors between the rendered color $C'_{ij}$ and the target edited color $C_{ij}$ from $I_{edit}$ [S1]:
+     $$ L = \sum_{i,j} \| C_{ij} - C'_{ij} \|^2 $$
+     where $C_{ij}$ is the original RGB value from the training image (the edited view) [S1].
+@@ -36,64 +36,57 @@
+ **Pseudocode:**
+ ```python
+-def last_layer_retraining(pretrained_nerf, edited_image, iterations=200, lr=0.01):
+-    """
+-    Retrains only the last layer of the color MLP to match an edited view.
++def last_layer_retraining(pretrained_model, edited_image, iterations=200, lr=0.01):
++    # Extract frozen components
++    penultimate_layer = pretrained_model.color_mlp.penultimate_layer
++    frozen_features = pretrained_model.hash_grids
++    original_last_weights = pretrained_model.color_mlp.last_layer.weights.clone()
+     
+-    Args:
+-        pretrained_nerf: Object containing frozen MLP weights and feature grids.
+-        edited_image: Tensor of shape (H, W, 3) representing the target color edit.
+-        iterations: Number of optimization steps.
+-        lr: Learning rate for Adam optimizer.
+-        
+-    Returns:
+-        updated_nerf: NeRF object with updated last layer weights.
+-    """
+-    # Extract the frozen penultimate layer output function
+-    # h(x, theta) depends on position x and view direction theta
+-    get_penultimate_output = pretrained_nerf.get_penultimate_layer_output
+-    
+-    # Initialize new last layer weights (copy from original or random)
+-    # In IReNe, this is the only set of parameters being optimized
+-    last_layer_weights = pretrained_nerf.color_mlp.last_layer.weights.clone()
++    # Initialize trainable last layer weights
++    last_layer_weights = original_last_weights.clone()
+     last_layer_weights.requires_grad = True
+     
+-    # Create optimizer for the last layer only
+-    optimizer = torch.optim.Adam([last_layer_weights], lr=lr)
+-    
+-    # Rendered image tensor to store results during training
+-    # Shape: (H, W, 3)
+-    rendered_image = torch.zeros_like(edited_image)
++    # Adam optimizer state
++    m = zeros_like(last_layer_weights)
++    v = zeros_like(last_layer_weights)
++    t = 0
+     
+     for step in range(iterations):
+-        optimizer.zero_grad()
++        t += 1
++        grad = zeros_like(last_layer_weights)
+         
+-        # Render the scene using the frozen pre-trained features and current last layer weights
+-        # This involves sampling rays for each pixel (i, j) in the edited image
+-        # and computing the volume rendering integral.
+-        # The color for each ray is computed as:
+-        # C' = MLP_last(h(x, theta), last_layer_weights)
++        # Render scene and compute gradients for all pixels
++        for i in range(edited_image.height):
++            for j in range(edited_image.width):
++                rays = generate_rays_for_pixel(i, j, edited_image.shape)
++                pixel_grad = zeros_like(last_layer_weights)
++                rendered_color = 0.0
++                T = 1.0  # Transmittance
++                
++                # Volume rendering integral
++                for k in range(len(rays)):
++                    x, theta = rays[k].position, rays[k].direction
++                    h = penultimate_layer(frozen_features, x, theta)
++                    c = dot(h, last_layer_weights)
++                    alpha, sigma = compute_density(frozen_features, x)
++                    delta = rays[k].distance
++                    rendered_color += T * alpha * c
++                    T *= exp(-sigma * delta)
++                
++                # Loss gradient: dL/dc = 2 * (c - target)
++                target = edited_image[i, j]
++                dL_dc = 2.0 * (rendered_color - target)
++                # Gradient flows back through the last layer linear combination
++                pixel_grad += dL_dc * h
++                
++                grad += pixel_grad
+         
+-        # Note: The exact rendering loop depends on the specific differentiable renderer
+-        # implementation (e.g., Instant-NGP). Here we assume a function that
+-        # renders the current parameters to an image.
+-        rendered_image = render_image(
+-            get_penultimate_output, 
+-            last_layer_weights, 
+-            edited_image.shape
+-        )
++        # Adam update step
++        m = 0.9 * m + 0.1 * grad
++        v = 0.999 * v + 0.001 * grad**2
++        m_hat = m / (1 - 0.9**t)
++        v_hat = v / (1 - 0.999**t)
++        last_layer_weights -= lr * m_hat / (sqrt(v_hat) + 1e-8)
+         
+-        # Compute MSE loss between rendered image and edited image
+-        loss = torch.mean((rendered_image - edited_image) ** 2)
+-        
+-        # Backward pass
+-        loss.backward()
+-        
+-        # Update last layer weights
+-        optimizer.step()
+-        
+-    # Return the updated NeRF structure with the new last layer weights
+-    updated_nerf = pretrained_nerf
+-    updated_nerf.color_mlp.last_layer.weights = last_layer_weights.detach()
+-    return updated_nerf
++    return last_layer_weights
+ ```
+ 
+@@ -114,6 +107,6 @@
+ *   **Strengths:** Preserves existing view-dependent information (specularities) and geometric consistency from the pre-trained model; rapid editing speed [S1].
+ *   **Limitations:** May cause color bleeding into unedited regions if not combined with segmentation techniques; quality depends on the quality of the pre-trained feature representations [S1].
+-*   **When to use:** When instant recoloring of a pre-trained NeRF is required, and preserving view-dependent effects is important.
+-*   **When not to use:** When the edit requires significant geometric changes or when the pre-trained model's feature representations are insufficient to support the desired color change without artifacts.
++*   **When to use:** When instant recoloring of a pre-trained NeRF is required, and preserving view-dependent effects is important [S1].
++*   **When not to use:** When the edit requires significant geometric changes or when the pre-trained model's feature representations are insufficient to support the desired color change without artifacts [S1].
+ 
+ ## Background

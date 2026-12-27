@@ -1,0 +1,227 @@
+--- v007.md
++++ v008.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-The DVGO forward pass renders a 3D scene represented by a direct voxel grid of density and color features into a 2D image by querying the grid along camera rays and compositing the results [S1, unofficial]. It differs from standard NeRF by replacing the multi-layer perceptron (MLP) with a direct lookup in a 3D texture (voxel grid), enabling significantly faster training and inference while maintaining view-dependent color through auxiliary feature vectors [S1, unofficial].
++The DVGO forward pass renders a 3D scene represented by a direct voxel grid of density and color features into a 2D image by querying the grid along camera rays and compositing the results [S1, unofficial]. It builds on [Neural volume rendering](1576-neural-volume-rendering.md) by replacing the standard MLP query with a direct voxel grid lookup, enabling significantly faster training and inference [S1, unofficial].
+ 
+ ## How it works
+@@ -12,5 +12,5 @@
+ *   `rays_o`: Origin of each ray, shape $(N, 3)$, where $N$ is the number of pixels (rays) [S1, unofficial].
+ *   `rays_d`: Direction of each ray, shape $(N, 3)$ [S1, unofficial].
+-*   `near`, `far`: Near and far clipping planes for ray marching [S1, unofficial].
++*   `near`, `far`: Near and far distances along the ray for sampling [S1, unofficial].
+ *   `stepsize`: Distance between sample points along the ray [S1, unofficial].
+ *   `render_kwargs`: Dictionary containing optional flags (`render_features`, `render_diffuse`, `render_depth`) and background color `bg` [S1, unofficial].
+@@ -27,13 +27,10 @@
+ 
+ ### Data Structures
+-*   **Density Grid ($V_\sigma$)**: A 3D tensor of shape $(D_x, D_y, D_z)$ storing raw density values [S1, unofficial].
+-*   **Color Feature Grid ($V_c$)**: A 3D tensor of shape $(D_x, D_y, D_z, k_0)$ storing feature vectors. $k_0$ is the feature dimension [S1, unofficial].
+-*   **RGB Network ($\text{rgbnet}$)**: A small MLP (optional) that maps color features and view direction to final RGB [S1, unofficial].
+-*   **Diffuse Color Grid ($V_d$)**: A 3D tensor of shape $(D_x, D_y, D_z, 3)$ storing diffuse color components (if `use_diffuse_color` is enabled) [S1, unofficial].
++*   **Model Attributes**: The forward pass relies on model fields including `mask_cache`, `density` (density field function), `diffuse` (diffuse color field function, if enabled), `rgbnet` (optional MLP), `voxel_size_ratio`, `act_shift`, `fast_color_thres`, `use_diffuse_color`, `rgbnet_full_implicit`, and `rgbnet_direct` [S1, unofficial].
+ *   **Mask Cache**: A boolean grid or hash map indicating free space, used to skip empty regions [S1, unofficial].
+ 
+ ### Parameters
+ *   `interval`: Sampling interval for density-to-alpha conversion. Calculated as `stepsize * voxel_size_ratio` [S1, unofficial].
+-*   `act_shift`: Shift parameter for the density activation function (e.g., sigmoid shift) [S1, unofficial].
++*   `act_shift`: Shift parameter for the density activation function [S1, unofficial].
+ *   `fast_color_thres`: Threshold for early ray termination. If alpha or weight exceeds this, subsequent samples are skipped [S1, unofficial].
+ *   `use_diffuse_color`: Boolean flag to enable diffuse color rendering [S1, unofficial].
+@@ -43,15 +40,15 @@
+ ### Steps
+ 
+-1.  **Ray Sampling**: Generate sample points along each ray. For each ray $i \in [0, N-1]$, compute sample positions $\mathbf{x}_j = \mathbf{o}_i + t_j \mathbf{d}_i$, where $t_j$ are evenly spaced between `near` and `far` with spacing `stepsize`. Collect all points into `ray_pts` of shape $(M, 3)$, along with corresponding `ray_id` and `step_id` (index along the ray) [S1, unofficial].
+-2.  **Free Space Culling**: If `mask_cache` is present, filter `ray_pts`, `ray_id`, and `step_id` to keep only points where `mask_cache(ray_pts)` is true [S1, unofficial].
+-3.  **Density Query**: Query the density grid $V_\sigma$ at `ray_pts` using trilinear interpolation. Let $\sigma_j$ be the raw density value for sample $j$ [S1, unofficial].
+-4.  **Density to Alpha Conversion**: Convert raw density $\sigma_j$ to alpha $\alpha_j$ using the `Raw2Alpha` function: $\alpha_j = 1 - \exp(-(\sigma_j + \text{act\_shift}) \cdot \text{interval})$ [S1, unofficial].
+-5.  **Early Termination (Alpha)**: If `fast_color_thres > 0`, filter samples where $\alpha_j > \text{fast\_color\_thres}$. Remove these samples from `ray_pts`, `ray_id`, `step_id`, `density`, and `alpha` [S1, unofficial].
+-6.  **Weight Computation**: Compute accumulated transmittance $T_j$ and weights $w_j$ for each sample. $T_1 = 1$, $T_{j} = T_{j-1} \cdot (1 - \alpha_{j-1})$ for $j > 1$ (assuming sorted by depth). $w_j = T_j \cdot \alpha_j$. Compute `alphainv_last` (total transmittance at the end of the ray): $T_{M+1} = T_M \cdot (1 - \alpha_M)$ [S1, unofficial].
+-7.  **Early Termination (Weight)**: If `fast_color_thres > 0`, filter samples where $w_j > \text{fast\_color\_thres}$. Remove these samples [S1, unofficial].
+-8.  **Color Query**: Query the color feature grid $V_c$ at `ray_pts` to get features $\mathbf{k}_j \in \mathbb{R}^{k_0}$. If `use_diffuse_color` is true, query the diffuse color grid $V_d$ to get $\mathbf{d}_j \in \mathbb{R}^3$ [S1, unofficial].
+-9.  **RGB Computation**: If `rgbnet` is None, set $\mathbf{c}_j = \text{sigmoid}(\mathbf{d}_j)$ (if diffuse is used) or use features directly [S1, unofficial]. If `rgbnet` is not None, compute positional encoding of view direction $\mathbf{d}_i$ for the ray containing sample $j$, concatenate with $\mathbf{k}_j$, pass through `rgbnet`, and apply sigmoid. If `rgbnet_direct` is true, add diffuse color: $\mathbf{c}_j = \mathbf{c}_j + \mathbf{d}_j$ [S1, unofficial].
+-10. **Compositing**: Compute final RGB for each ray $i$: $\text{rgb}_i = \sum_{j \in \text{ray } i} w_j \cdot \mathbf{c}_j + T_{M+1} \cdot \mathbf{bg}$, where $\mathbf{bg}$ is the background color [S1, unofficial].
+-11. **Optional Outputs**: If `render_features`: Sum `weights * k_j` grouped by `ray_id`. If `render_diffuse`: Sum `weights * sigmoid(d_j)` grouped by `ray_id`. If `render_depth`: Sum `weights * step_id` grouped by `ray_id` [S1, unofficial].
++1.  **Ray Sampling**: Sample query points on rays using `self.sample_ray` with inputs `rays_o`, `rays_d`, `near`, `far`, and `stepsize`. This returns `ray_pts` (M, 3), `ray_id` (M), and `step_id` (M) [S1, unofficial].
++2.  **Free Space Culling**: If `mask_cache` is not None, filter `ray_pts`, `ray_id`, and `step_id` by keeping only points where `mask_cache(ray_pts)` is true [S1, unofficial].
++3.  **Density Query**: Query the density field for the sampled points: `density = self.density(ray_pts)` [S1, unofficial].
++4.  **Density to Alpha**: Convert density to alpha using `self.activate_density(density, interval)`. This applies the `Raw2Alpha` function with `self.act_shift` and `interval` [S1, unofficial].
++5.  **Early Termination (Alpha)**: If `fast_color_thres > 0`, filter points where `alpha > fast_color_thres`. Update `ray_pts`, `ray_id`, `step_id`, `density`, and `alpha` to keep only these points [S1, unofficial].
++6.  **Weight Computation**: Compute accumulated transmittance weights using `Alphas2Weights.apply(alpha, ray_id, N)`. This returns `weights` and `alphainv_last` [S1, unofficial].
++7.  **Early Termination (Weight)**: If `fast_color_thres > 0`, filter points where `weights > fast_color_thres`. Update `weights`, `alpha`, `ray_pts`, `ray_id`, and `step_id` to keep only these points [S1, unofficial].
++8.  **Color Query**: If `use_diffuse_color` is true, query the diffuse color field: `diffuse = self.diffuse(ray_pts)` [S1, unofficial].
++9.  **RGB Computation**: If `rgbnet` is None, set `rgb = torch.sigmoid(diffuse)`. Otherwise, compute view-dependent color: flatten viewdirs with positional embedding, concatenate with `k0` (if `not self.rgbnet_full_implicit`), pass through `rgbnet`, and apply sigmoid (with or without diffuse addition based on `self.rgbnet_direct`) [S1, unofficial].
++10. **Compositing**: Compute final RGB via ray marching: `rgb_marched = segment_coo(src=(weights.unsqueeze(-1) * rgb), index=ray_id, out=torch.zeros([N, 3]), reduce='sum')` [S1, unofficial]. Add background color: `rgb_marched += (alphainv_last.unsqueeze(-1) * render_kwargs['bg'])` [S1, unofficial].
++11. **Optional Outputs**: If `render_features`, compute `features_marched` by summing `weights * k0` grouped by `ray_id` using `segment_coo` [S1, unofficial]. If `render_diffuse`, compute `diffuse_marched` by summing `weights * torch.sigmoid(diffuse)` grouped by `ray_id` using `segment_coo` [S1, unofficial]. If `render_depth`, compute `depth` by summing `weights * step_id` grouped by `ray_id` using `segment_coo` [S1, unofficial].
+ 
+ ### Pseudocode
+@@ -59,8 +56,10 @@
+ ```python
+ import torch
+-import torch.nn.functional as F
+ 
+ def dvgo_forward_pass(rays_o, rays_d, near, far, stepsize, model, render_kwargs):
+-    N = rays_o.shape[0]
++    N = int(rays_o.shape[0])
++    # 1. Ray Sampling
++    # In practice, this uses model.sample_ray(rays_o, rays_d, near, far, stepsize)
++    # Returns ray_pts (M, 3), ray_id (M), step_id (M)
+     num_samples = int((far - near) / stepsize)
+     t_vals = torch.linspace(0., 1., num_samples, device=rays_o.device)
+@@ -69,6 +68,6 @@
+     M = N * num_samples
+     ray_pts_flat = ray_pts.reshape(-1, 3)
+-    ray_id = torch.arange(N, device=rays_o.device).unsqueeze(1).expand(-1, num_samples).reshape(-1)
+-    step_id = torch.arange(num_samples, device=rays_o.device).unsqueeze(0).expand(N, -1).reshape(-1)
++    ray_id = torch.arange(N, device=rays_o.device, dtype=torch.long).unsqueeze(1).expand(-1, num_samples).reshape(-1)
++    step_id = torch.arange(num_samples, device=rays_o.device, dtype=torch.long).unsqueeze(0).expand(N, -1).reshape(-1)
+ 
+     # 2. Free Space Culling
+@@ -90,11 +89,9 @@
+ 
+     # 3. Density Query
+-    norm_pts = (ray_pts_flat - model.xyz_min) / (model.xyz_max - model.xyz_min)
+-    norm_pts = torch.clamp(norm_pts, 0.0, 1.0)
+-    density = trilinear_interpolate(model.density_grid, norm_pts)
++    density = model.density(ray_pts_flat)
+ 
+     # 4. Density to Alpha
+     interval = stepsize * model.voxel_size_ratio
+-    alpha = 1.0 - torch.exp(-(density + model.act_shift) * interval)
++    alpha = model.activate_density(density, interval)
+ 
+     # 5. Early Termination (Alpha)
+@@ -109,9 +106,10 @@
+ 
+     # 6. Weight Computation
+-    # Sort by ray_id and step_id
++    # Sort by ray_id and step_id to ensure correct transmittance accumulation
+     sort_idx = torch.argsort(ray_id * 100000 + step_id)
+     ray_id = ray_id[sort_idx]
+     step_id = step_id[sort_idx]
+     alpha = alpha[sort_idx]
++    density = density[sort_idx]
+ 
+     one_minus_alpha = 1.0 - alpha
+@@ -140,4 +138,5 @@
+         weights = weights[weight_mask]
+         T = T[weight_mask]
++        density = density[weight_mask]
+         M = ray_pts_flat.shape[0]
+         counts = torch.bincount(ray_id, minlength=N)
+@@ -147,25 +146,23 @@
+ 
+     # 8. Color Query
+-    norm_pts_filtered = (ray_pts_flat - model.xyz_min) / (model.xyz_max - model.xyz_min)
+-    norm_pts_filtered = torch.clamp(norm_pts_filtered, 0.0, 1.0)
+-    color_features = trilinear_interpolate(model.color_grid, norm_pts_filtered)
++    diffuse = torch.zeros(M, 3, device=rays_o.device)
++    if model.use_diffuse_color:
++        diffuse = model.diffuse(ray_pts_flat)
++
++    # 9. RGB Computation
+     rgb = torch.zeros(M, 3, device=rays_o.device)
+-    diffuse = torch.zeros(M, 3, device=rays_o.device)
+-
+-    if model.use_diffuse_color:
+-        diffuse = trilinear_interpolate(model.diffuse_grid, norm_pts_filtered)
+-
+     if model.rgbnet is None:
+         if model.use_diffuse_color:
+             rgb = torch.sigmoid(diffuse)
+-        else:
+-            if color_features.shape[1] == 3:
+-                rgb = color_features
+-            else:
+-                rgb = torch.zeros(M, 3, device=rays_o.device)
+     else:
+         viewdirs = rays_d[ray_id]
+         viewdirs_pe = positional_encoding(viewdirs)
+-        input_color = torch.cat([color_features, viewdirs_pe], dim=-1)
++        # k0 is the output of model.density or a separate feature query; 
++        # here we assume model.density returns features if rgbnet is used, or we query a feature field [G]
++        k0 = model.density(ray_pts_flat) 
++        if not model.rgbnet_full_implicit:
++            input_color = torch.cat([k0, viewdirs_pe], dim=-1)
++        else:
++            input_color = viewdirs_pe
+         raw_rgb = model.rgbnet(input_color)
+         rgb = torch.sigmoid(raw_rgb)
+@@ -173,5 +170,5 @@
+             rgb = rgb + torch.sigmoid(diffuse)
+ 
+-    # 9. Compositing
++    # 10. Compositing
+     rgb_marched = segment_coo(
+         src=weights.unsqueeze(-1) * rgb,
+@@ -183,11 +180,11 @@
+     rgb_marched = rgb_marched + alphainv_last_per_ray.unsqueeze(-1) * bg
+ 
+-    # 10. Optional Outputs
++    # 11. Optional Outputs
+     extras = {}
+     if render_kwargs.get('render_features', False):
+         extras['features_marched'] = segment_coo(
+-            src=weights.unsqueeze(-1) * color_features,
++            src=weights.unsqueeze(-1) * k0,
+             index=ray_id,
+-            out=torch.zeros(N, color_features.shape[1], device=rays_o.device),
++            out=torch.zeros(N, k0.shape[1], device=rays_o.device),
+             reduce='sum'
+         )
+@@ -217,35 +214,4 @@
+     }
+ 
+-def trilinear_interpolate(grid, points):
+-    """Standard trilinear interpolation [G]."""
+-    grid_shape = torch.tensor(grid.shape, device=points.device, dtype=torch.float32)
+-    coords = points * (grid_shape - 1)
+-    x0 = torch.clamp(torch.floor(coords[:, 0]).long(), 0, grid_shape[0]-1)
+-    y0 = torch.clamp(torch.floor(coords[:, 1]).long(), 0, grid_shape[1]-1)
+-    z0 = torch.clamp(torch.floor(coords[:, 2]).long(), 0, grid_shape[2]-1)
+-    x1 = torch.clamp(x0 + 1, 0, grid_shape[0]-1)
+-    y1 = torch.clamp(y0 + 1, 0, grid_shape[1]-1)
+-    z1 = torch.clamp(z0 + 1, 0, grid_shape[2]-1)
+-    dx = coords[:, 0] - x0.float()
+-    dy = coords[:, 1] - y0.float()
+-    dz = coords[:, 2] - z0.float()
+-    # Interpolate values at corners
+-    v000 = grid[x0, y0, z0]
+-    v100 = grid[x1, y0, z0]
+-    v010 = grid[x0, y1, z0]
+-    v110 = grid[x1, y1, z0]
+-    v001 = grid[x0, y0, z1]
+-    v101 = grid[x1, y0, z1]
+-    v011 = grid[x0, y1, z1]
+-    v111 = grid[x1, y1, z1]
+-    # Trilinear combination
+-    v00 = v000 * (1 - dx) + v100 * dx
+-    v01 = v001 * (1 - dx) + v101 * dx
+-    v10 = v010 * (1 - dx) + v110 * dx
+-    v11 = v011 * (1 - dx) + v111 * dx
+-    v0 = v00 * (1 - dy) + v10 * dy
+-    v1 = v01 * (1 - dy) + v11 * dy
+-    return v0 * (1 - dz) + v1 * dz
+-
+ def positional_encoding(x, min_deg=0, max_deg=10, scale=1, base_freq=2.0):
+     """Standard sinusoidal positional encoding [G]."""
+@@ -259,6 +225,8 @@
+     """PyTorch segment reduction using scatter_add_."""
+     if reduce == 'sum':
+-        out = out.expand_as(src)
+-        out.scatter_add_(0, index.unsqueeze(-1).expand_as(out), src)
++        # Ensure index is long for scatter_add_
++        index = index.to(torch.long)
++        index_expanded = index.unsqueeze(-1).expand_as(src)
++        out.scatter_add_(0, index_expanded, src)
+         return out
+     else:
+@@ -279,5 +247,5 @@
+ 
+ ## Background
+-DVGO (Direct Voxel Grid Optimization) was introduced as a method to accelerate NeRF training by replacing the MLP with a direct voxel grid. It builds on the principles of neural volume rendering [S1, S2, unofficial]. The method was developed to address the computational bottleneck of MLP queries in NeRF, enabling real-time or near-real-time training and rendering.
++Not given in the sources.
+ 
+ ## Sources

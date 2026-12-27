@@ -1,0 +1,170 @@
+--- v004.md
++++ v005.md
+@@ -4,87 +4,90 @@
+ 
+ ## Overview
+-Expected Term Rendering computes the expected termination distance (mean depth) for each ray by integrating the density field along the ray path [S1, S2, S3, unofficial]. It outputs a scalar metric representing the mean distance to the first significant density threshold, rather than a color or a hard binary threshold [S1, S2, unofficial]. It differs from its sibling [Sigma-Threshold Depth Rendering](5955-sigma-threshold-depth-rendering.md) by integrating weighted distance contributions across samples rather than returning a hard binary threshold distance [S1, S2, unofficial].
++Expected Term Rendering computes the expected termination distance (mean depth) for each ray by integrating the density field along the ray path [S1, S2, S3, unofficial]. It outputs a 1D tensor of size $Q$ (number of rays) containing the expected distance for each ray [S1, S3, unofficial]. It differs from standard volume rendering, which integrates color and density, by outputting a scalar metric representing the mean distance to the first significant density threshold [S1, S2, unofficial].
+ 
+ ## How it works
+ **Inputs and Outputs:**
+-- **Input:** A density grid (volume), ray origins, ray directions, and rendering options (near/far bounds, sampling strategy).
+-- **Output:** A 1D tensor of size $Q$ (number of rays) containing the expected termination distance for each ray [S1, S3, unofficial]. The tensor layout is `kStrided`, device matches ray origins, and `requires_grad` is typically `false` for the forward pass [S1, S3, unofficial].
++- **Input:** A density grid (volume), ray origins ($Q \times 3$), ray directions ($Q \times 3$), near and far clipping planes, and sampling parameters.
++- **Output:** A 1D tensor of size $Q$ with dtype and device matching `rays.origins`, layout `kStrided`, and `requires_grad=false` [S1, S3, unofficial].
+ 
+ **Data Structures:**
+-- **Rays:** Defined by origins ($Q \times 3$) and directions ($Q \times 3$).
++- **Rays:** Defined by origins and directions.
+ - **Grid:** Sparse or dense voxel grid storing density values.
+ - **Options:** Includes `near`, `far`, and sampling parameters.
+ 
+ **Algorithm Steps:**
+-1.  **Initialization:** Create an output tensor `results` of shape $\{Q\}$ with dtype matching `rays.origins.dtype()`, layout `kStrided`, device matching `rays.origins.device()`, and `requires_grad=false` [S1, S3, unofficial].
+-2.  **Ray Specification:** For each ray, determine the valid interval $[t_{min}, t_{max}]$ within the volume bounds and near/far planes [S2, unofficial].
+-3.  **Kernel Launch:** Launch a CUDA kernel `device::render_ray_expected_term_kernel` [S1, S2, unofficial].
+-    -   Number of blocks: `CUDA_N_BLOCKS_NEEDED(Q, TRACE_RAY_CUDA_THREADS)` [S1, S2, unofficial].
+-    -   Threads per block: `TRACE_RAY_CUDA_THREADS` [S1, unofficial].
+-    -   Arguments: `grid`, `rays`, `opt`, `results.data_ptr<float>()` [S1, S2, unofficial].
+-4.  **Kernel Execution (Per Ray):**
+-    -   Sample points along the ray within $[t_{min}, t_{max}]$ [S1, unofficial].
+-    -   For each sample point $i$ at distance $t_i$:
+-        -   Query density $\sigma_i$ from the grid.
+-        -   Compute transmittance $T_i = \exp(-\sum_{j=0}^{i-1} \sigma_j \Delta t_j)$ [G].
+-        -   Compute weight $w_i = T_i (1 - \exp(-\sigma_i \Delta t_i))$ [G].
+-        -   Accumulate expected distance: $E[t] += w_i \cdot t_i$ [S1, S2, unofficial].
+-    -   The result for the ray is the accumulated $E[t]$ [S1, S3, unofficial].
++1. **Initialization:** Create an output tensor `results` of shape $\{Q\}$ with dtype matching `rays.origins.dtype()`, layout `kStrided`, device matching `rays.origins.device()`, and `requires_grad=false` [S1, S3, unofficial].
++2. **Ray Specification:** For each ray, determine the valid interval $[t_{min}, t_{max}]$ within the volume bounds and near/far planes [S2, unofficial].
++3. **Kernel Launch:** Launch a CUDA kernel `device::render_ray_expected_term_kernel` [S1, S2, unofficial].
++   - Number of blocks: `CUDA_N_BLOCKS_NEEDED(Q, TRACE_RAY_CUDA_THREADS)` [S1, S2, unofficial].
++   - Threads per block: `TRACE_RAY_CUDA_THREADS` [S1, unofficial].
++   - Arguments: `grid`, `rays`, `opt`, `results.data_ptr<float>()` [S1, S2, unofficial].
++4. **Kernel Execution (Per Ray):**
++   - Sample points along the ray within $[t_{min}, t_{max}]$ [S1, unofficial].
++   - For each sample point $i$ at distance $t_i$:
++     - Query density $\sigma_i$ from the grid.
++     - Compute transmittance $T_i = \exp(-\sum_{j=0}^{i-1} \sigma_j \Delta t_j)$ [G].
++     - Compute weight $w_i = T_i (1 - \exp(-\sigma_i \Delta t_i))$ [G].
++     - Accumulate expected distance: $E[t] += w_i \cdot t_i$ [G].
++   - The result for the ray is the accumulated $E[t]$ [S1, S3, unofficial].
+ 
+ **Pseudocode:**
+ ```python
+-def render_ray_expected_term(grid, rays_origins, rays_directions, near, far, options):
++import math
++
++def render_ray_expected_term(grid, rays_origins, rays_directions, near, far, num_samples):
+     """
+     Computes expected termination distance for a batch of rays.
+     
+     Args:
+-        grid: Density volume accessor.
+-        rays_origins: Tensor of shape (Q, 3).
+-        rays_directions: Tensor of shape (Q, 3).
++        grid: Density volume accessor with query(point) -> float.
++        rays_origins: List of (x, y, z) tuples, length Q.
++        rays_directions: List of (x, y, z) tuples, length Q.
+         near: Float, near plane distance.
+         far: Float, far plane distance.
+-        options: Rendering options (e.g., num_samples).
++        num_samples: Integer, number of samples per ray.
+         
+     Returns:
+-        results: Tensor of shape (Q,) with expected distances.
++        results: List of floats, length Q, with expected distances.
+     """
+-    Q = rays_origins.shape[0]
+-    results = torch.zeros(Q, dtype=rays_origins.dtype, device=rays_origins.device, requires_grad=False)
++    Q = len(rays_origins)
++    results = [0.0] * Q
+     
+-    # Determine ray bounds
+-    t_min, t_max = compute_ray_bounds(rays_origins, rays_directions, grid.bounds, near, far)
+-    
+-    # Sample points along rays
+-    # Assuming uniform sampling for simplicity; actual implementation may use stratified or adaptive sampling
+-    num_samples = options.num_samples
+-    t_samples = torch.linspace(0, 1, num_samples, device=rays_origins.device).unsqueeze(0).expand(Q, -1)
+-    t_samples = t_samples * (t_max - t_min).unsqueeze(1) + t_min.unsqueeze(1)
+-    
+-    # Sample points in 3D
+-    ray_dirs = rays_directions / rays_directions.norm(dim=1, keepdim=True)
+-    sample_points = rays_origins.unsqueeze(1) + t_samples.unsqueeze(2) * ray_dirs.unsqueeze(1)
+-    
+-    # Query densities
+-    densities = grid.query(sample_points) # Shape (Q, num_samples)
+-    
+-    # Compute alpha and weights
+-    dt = (t_max - t_min).unsqueeze(1) / (num_samples - 1) # Approximate delta t
+-    alphas = 1.0 - torch.exp(-densities * dt)
+-    
+-    # Compute transmittance
+-    # T_i = exp(-sum_{j=0}^{i-1} sigma_j * dt_j)
+-    # Using cumulative sum for efficiency
+-    sigma_dt = densities * dt
+-    cum_sigma_dt = torch.cumsum(sigma_dt, dim=1)
+-    T = torch.exp(-torch.cat([torch.zeros(Q, 1, device=densities.device), cum_sigma_dt[:, :-1]], dim=1))
+-    
+-    # Compute weights
+-    weights = T * alphas
+-    
+-    # Compute expected distance
+-    # E[t] = sum(w_i * t_i)
+-    expected_term = torch.sum(weights * t_samples, dim=1)
+-    
+-    return expected_term
++    for r in range(Q):
++        o = rays_origins[r]
++        d = rays_directions[r]
++        
++        # Normalize direction
++        d_len = math.sqrt(d[0]**2 + d[1]**2 + d[2]**2)
++        if d_len == 0.0:
++            results[r] = far
++            continue
++        d = (d[0]/d_len, d[1]/d_len, d[2]/d_len)
++        
++        # Compute ray bounds (simplified AABB intersection)
++        t_min = max(near, 0.0)
++        t_max = far
++        # In a full implementation, t_min and t_max would be clamped to the volume's bounding box.
++        if t_min >= t_max:
++            results[r] = far
++            continue
++            
++        dt = (t_max - t_min) / num_samples
++        transmittance = 1.0
++        expected_dist = 0.0
++        
++        for i in range(num_samples):
++            t_i = t_min + (i + 0.5) * dt
++            p = (o[0] + t_i * d[0], o[1] + t_i * d[1], o[2] + t_i * d[2])
++            sigma = grid.query(p)
++            
++            alpha = 1.0 - math.exp(-sigma * dt)
++            weight = transmittance * alpha
++            expected_dist += weight * t_i
++            transmittance *= (1.0 - alpha)
++            
++        results[r] = expected_dist
++        
++    return results
+ ```
+ 
+@@ -106,6 +109,6 @@
+ ## Operating characteristics
+ - **Time Complexity:** $O(Q \cdot N)$, where $Q$ is the number of rays and $N$ is the number of samples per ray.
+-- **Memory Complexity:** $O(Q \cdot N)$ for storing intermediate densities and transmittances, or $O(Q)$ if computed in-place on GPU.
+-- **Performance:** Performance depends on the density grid access pattern and sampling strategy. Sparse grids may require additional overhead for lookup [S1, S2, unofficial].
++- **Memory Complexity:** $O(Q)$ for storing the output tensor, plus $O(1)$ per ray for intermediate transmittance and expected distance accumulators.
++- **Performance:** Performance depends on the density grid access pattern and sampling strategy.
+ - **Strengths:** Provides a smooth, differentiable depth estimate. Useful for inverse rendering and depth supervision [S1, S2, S3, unofficial].
+ - **Limitations:** Sensitive to noise in the density field. May produce biased estimates if the density distribution is not well-behaved [G].
+@@ -114,5 +117,5 @@
+ 
+ ## Background
+-Expected Term Rendering is used in differentiable volume rendering pipelines, particularly in the context of neural radiance fields (NeRF) and inverse rendering [S1, S2, S3, unofficial]. It is implemented in libraries such as `nerf-factory` and `svox2` [S1, S2, unofficial]. The method is closely related to the concept of expected depth in volume rendering literature.
++Expected Term Rendering is used in differentiable volume rendering pipelines, particularly in the context of neural radiance fields (NeRF) and inverse rendering [S1, S2, S3, unofficial]. The method is closely related to the concept of expected depth in volume rendering literature.
+ 
+ ## Sources

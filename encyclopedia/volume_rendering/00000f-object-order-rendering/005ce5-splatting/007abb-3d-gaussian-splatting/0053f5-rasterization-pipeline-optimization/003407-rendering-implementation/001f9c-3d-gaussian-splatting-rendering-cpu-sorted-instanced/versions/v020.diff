@@ -1,0 +1,528 @@
+--- v019.md
++++ v020.md
+@@ -4,267 +4,294 @@
+ 
+ ## Overview
+-
+-This method renders trained 3D Gaussian Splatting scenes by projecting 3D Gaussian distributions into 2D screen-space quads, sorting them by camera-space depth on the CPU, and compositing them using hardware-instanced drawing with standard alpha blending [S1, S2, S3, unofficial]. It solves the problem of visualizing large-scale, photorealistic radiance fields on general-purpose hardware (including mobile and web) without requiring specialized GPU compute shaders or tile-based rasterization [S5, S6, unofficial]. It sets itself apart from its sibling [Tiled 2D Gaussian Splatting Rasterization](2061-tiled-2d-gaussian-splatting-rasterization.md) by performing the expensive depth sorting on the CPU rather than the GPU, and from [Gaussian Splat Rendering (Screen-Space Quad)](2075-gaussian-splat-rendering-screen-space-quad.md) by explicitly defining the instanced draw call and texture buffer object (TBO) architecture required for high-performance rendering [S2, S3, unofficial].
++A display-only rendering technique for trained 3D Gaussian Splatting (3DGS) scenes that projects 3D Gaussian distributions into 2D screen-space quads, sorts them by camera-space depth on the CPU, and renders them using hardware-instanced drawing with standard alpha blending [S1, S2, S3, unofficial]. It solves the problem of visualizing large-scale, photorealistic 3D scenes reconstructed via Gaussian Splatting on client-side hardware (mobile, web, or desktop) without requiring neural network inference or server-side ray tracing [S1, S3, unofficial]. It sets itself apart from its siblings by relying on explicit CPU-side depth sorting and instanced draw calls rather than GPU-native tiled rasterization [S1, S5, unofficial] or order-independent transparency (OIT) approximations [S1, unofficial].
+ 
+ ## How it works
+-
+-### Inputs and Outputs
+-*   **Input:** A set of $N$ 3D Gaussians, each defined by a centroid $\mu \in \mathbb{R}^3$, a scale $s \in \mathbb{R}^3$, a rotation $q \in \mathbb{R}^4$ (quaternion), an opacity $\alpha \in \mathbb{R}$, and spherical harmonic (SH) coefficients for color [S1, S6, unofficial].
+-*   **Output:** A 2D image with color and alpha channels, composited via front-to-back alpha blending [S1, unofficial].
+-
+-### Data Structures
+-
+-**CPU Side:**
+-1.  **Splat Data:** Arrays of centroid, scale, rotation, opacity, and SH coefficients [S6, unofficial].
+-2.  **Sort Entries:** A struct `SplatSortEntry` containing `cameraZ` (float, 4 bytes) and `splatIndex` (size_t, 8 bytes) [S1, unofficial].
+-3.  **Instance Index VBO:** A dynamic write-only vertex buffer of size $N \times 4$ bytes storing indices $0 \dots N-1$ [S2, unofficial].
+-
+-**GPU Side:**
+-1.  **Quad Geometry:** A static VBO with 4 vertices (unit quad corners: $(-1,-1), (1,-1), (-1,1), (1,1)$) and an Index Buffer Object (IBO) with 6 indices forming two triangles [S1, S2, unofficial].
+-2.  **Data Textures (TBOs):** Two square RGBA16F textures sampled with `NEAREST` filtering and `CLAMP_TO_EDGE` wrapping [S5, S6, unofficial].
+-    *   `splatPositionScale`: Layout `xyz` = center position (model space), `w` = billboard half-extent/scale [S5, S6, unofficial].
+-    *   `splatColorOpacity`: Layout `rgb` = SH0 color (linear), `a` = straight opacity [S5, S6, unofficial].
+-    *   For SH1 or higher, additional TBOs store coefficients [S2, unofficial].
+-3.  **Per-Instance VBO:** Contains the sorted indices of the splats to be drawn [S2, unofficial].
+-
+-### Algorithm Steps
+-
+-1.  **Frustum Culling & Preprocessing:**
+-    *   Transform 3D Gaussian means from world space to camera space: $\mu_{cam} = M_{view} \mu_{world}$ [S4, unofficial].
+-    *   Project camera-space means to the 2D image plane: $(u_{mean}, v_{mean}) = \text{Project}(\mu_{cam})$ [S4, unofficial].
+-    *   Compute 2D covariances using EWA splatting approximation with a minimum epsilon of 0.3: $\Sigma_{2D} = J M \Sigma_{3D} (JM)^T + \epsilon I$ [S4, unofficial].
+-    *   Compute axis-aligned bounding boxes (AABB) in image space using the projected mean, 2D covariance, and a sigma multiplier (typically 3.0) [S4, unofficial].
+-    *   Cull Gaussians outside the image bounds and near/far planes (with a FOV margin ratio of 0.3) [S4, unofficial].
+-    *   Filter out Gaussians with opacity below a threshold (e.g., 0.05) [S1, S4, unofficial].
+-
+-2.  **CPU Depth Sorting:**
+-    *   Compute the camera-space depth for each visible splat: $z_i = \mu_{cam, i}.z$ [S1, unofficial]. Note: In OpenGL camera space, the camera looks down the negative Z axis, so more negative Z is farther. Sorting by increasing Z yields far-to-near order [S1, unofficial].
+-    *   Sort the splats by increasing camera-space Z [S1, unofficial].
+-    *   *Optimization:* Re-sort only when the camera direction delta exceeds a threshold (e.g., 1% of bounding radius) to avoid redundant computation [S5, unofficial].
+-
+-3.  **Data Upload:**
+-    *   Reorder Gaussian and SH data based on sorted indices [S1, unofficial].
+-    *   Upload sorted per-splat data to the square RGBA16F textures (`splatPositionScale`, `splatColorOpacity`) using `NEAREST` sampling [S5, unofficial].
+-    *   Build the per-instance index VBO with the sorted indices [S2, unofficial].
+-
+-4.  **Rendering Setup:**
+-    *   Disable depth testing: `glDisable(GL_DEPTH_TEST)` [S1, unofficial].
+-    *   Enable alpha blending: `glEnable(GL_BLEND)` and `glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)` [S1, unofficial].
+-
+-5.  **Instanced Drawing:**
+-    *   Issue a hardware-instanced draw call: `glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, N)` [S1, unofficial].
+-    *   If $N > 65535$ (16-bit index limit), split into multiple batches [S5, unofficial].
+-
+-### Pseudocode
++**Inputs and Outputs:**
++*   **Input:** A set of $N$ 3D Gaussians defined by mean position $\mu \in \mathbb{R}^3$, covariance matrix $\Sigma \in \mathbb{R}^{3 \times 3}$ (parameterized by scale $s \in \mathbb{R}^3$ and rotation $q \in \mathbb{R}^4$), opacity $\alpha \in \mathbb{R}$, and spherical harmonic (SH) coefficients $c_{lm}$ for color. Camera view matrix $V$ and projection matrix $P$.
++*   **Output:** An RGB image with alpha channel, composited via front-to-back alpha blending.
++
++**Data Structures:**
++1.  **Gaussian Attributes:** Stored in textures or buffers.
++    *   `splatPositionScale`: Square RGBA16F texture. Layout: $xyz$ = center position (model space), $w$ = billboard half-extent (scale) [S5, S6, unofficial].
++    *   `splatColorOpacity`: Square RGBA16F texture. Layout: $rgb$ = SH0 color (linear), $a$ = straight opacity [S5, S6, unofficial].
++    *   *Alternative (OpenGL TBO):* Base TBO of $N \times 2$ RGBA32UI texels (32 bytes/splat) for GPU data, and SH TBO of $N \times \text{sh\_coeffs\_per\_splat}$ RGBA16F coefficients (8 bytes/coeff) [S2, unofficial].
++2.  **Sort Index Buffer:** A dynamic vertex buffer (VBO) of size $N$ floats, containing the sorted indices $0 \dots N-1$ [S2, S5, unofficial].
++3.  **Quad Geometry:** Static VBO with 4 vertices (unit quad corners: $(-1,-1), (1,-1), (-1,1), (1,1)$) and an Index Buffer Object (IBO) with 6 indices forming two triangles [S1, S2, S5, unofficial].
++
++**Steps:**
++
++1.  **Frustum Culling and Opacity Filtering:**
++    Transform Gaussian means to camera space: $\mu_{cam} = V \mu$. Project to image plane: $(u, v) = P \mu_{cam}$. Cull Gaussians outside the image bounds and near/far planes (with a FOV margin ratio of 0.3) [S4, unofficial]. Skip Gaussians with opacity $\alpha < 0.05$ (or $0.01$ in some implementations) [S4, S1, unofficial].
++
++2.  **CPU Sorting:**
++    Compute the camera-space depth $z$ for each visible Gaussian centroid: $z_i = \mu_{cam, i}.z$. Sort the Gaussians in back-to-front order (increasing $z$, since camera looks down negative $Z$ in OpenGL convention, or decreasing depth in other conventions; the key is far-to-near for standard alpha blending) [S1, S3, unofficial].
++    *   *Optimization:* Re-sort only when camera direction delta exceeds a threshold (e.g., $1\%$ of bounding radius) to avoid redundant computation [S5, S3, unofficial].
++    *   *Implementation:* Use CPU radix sort or standard library sort on a worker thread [S5, S3, unofficial].
++
++3.  **Upload Sorted Indices:**
++    Populate the per-instance VBO with the sorted indices. If $N > 65535$ (16-bit index limit), split into multiple batches, each with its own sorted subset of indices [S5, S6, unofficial].
++
++4.  **Vertex Shader Execution (Instanced):**
++    For each instance $i$ (representing a sorted Gaussian):
++    a.  **Fetch Attributes:** Use `gl_InstanceID` to sample `splatPositionScale` and `splatColorOpacity` textures. Extract centroid $\mu$, scale $s$, color $C$, and opacity $\alpha$ [S5, S6, unofficial].
++    b.  **Project to Clip Space:**
++        $$ \text{clip} = P \cdot V \cdot [\mu, 1]^T $$
++        $$ \text{ndc} = \text{clip}.xyz / \text{clip}.w $$
++        $$ \text{center}_{cam} = V \cdot [\mu, 1]^T $$
++    c.  **Compute 2D Covariance:**
++        Construct 3D covariance $\Sigma$ from $s$ and $q$. Project to 2D screen space using the Jacobian $J$ of the projective transformation:
++        $$ \Sigma_{2D} = J \Sigma J^T $$
++        Extract components $a = \Sigma_{2D}[0][0]$, $b = \Sigma_{2D}[1][0]$, $d = \Sigma_{2D}[1][1]$ [S1, unofficial].
++    d.  **Eigen-Decomposition:**
++        Compute eigenvalues $\lambda_1, \lambda_2$ and eigenvectors $e_1, e_2$ of the $2 \times 2$ covariance matrix. Add jitter to diagonal elements to prevent instability:
++        $$ a' = a + 0.3, \quad d' = d + 0.3 $$
++        $$ \text{det} = a'd' - b^2, \quad \text{mid} = 0.5(a' + d') $$
++        $$ \text{radius} = \sqrt{\max(\text{mid}^2 - \text{det}, 0.0)} $$
++        $$ \lambda_1 = \max(\text{mid} + \text{radius}, 0.01), \quad \lambda_2 = \max(\text{mid} - \text{radius}, 0.01) $$
++        $$ e_1 = \begin{cases} \text{normalize}(b, \lambda_1 - a') & |b| > 10^{-5} \\ (1, 0) & a' \ge d' \\ (0, 1) & \text{otherwise} \end{cases}, \quad e_2 = (-e_1.y, e_1.x) $$
++    e.  **Compute Billboard Extents:**
++        Calculate 3-sigma principal half-axes in pixels:
++        $$ b_1 = 3.0 \sqrt{\lambda_1} e_1, \quad b_2 = 3.0 \sqrt{\lambda_2} e_2 $$
++    f.  **Compute Vertex Position:**
++        For a quad corner $q_{corner} \in \{(-1,-1), (1,-1), (-1,1), (1,1)\}$:
++        $$ \text{deltaPixel} = q_{corner}.x \cdot b_1 + q_{corner}.y \cdot b_2 $$
++        $$ \text{deltaNdc} = \text{deltaPixel} / (\text{viewportSize} \cdot 0.5) $$
++        $$ \text{gl\_Position} = [\text{ndc}.x + \text{deltaNdc}.x, \text{ndc}.y + \text{deltaNdc}.y, \text{ndc}.z, 1.0] $$
++    g.  **Pass Varyings:**
++        Pass $q_{corner}$ as `splatCoord`, evaluate SH color $C$ using view direction, and pass sigmoid-applied opacity $\alpha_{base} = 1 / (1 + e^{-\alpha})$ as `splatOpacity` [S1, unofficial].
++
++5.  **Fragment Shader Execution:**
++    For each fragment covered by the quad:
++    a.  **Compute Gaussian Value:**
++        $$ \text{power} = -4.5 \cdot \text{dot}(\text{splatCoord}, \text{splatCoord}) $$
++        Discard if $\text{power} < -9.0$ (approx $e^{-9} \approx 0$) [S1, unofficial].
++    b.  **Compute Final Alpha:**
++        $$ \alpha_{final} = \min(0.99, \text{splatOpacity} \cdot e^{\text{power}}) $$
++        Discard if $\alpha_{final} < 0.001$ [S1, unofficial].
++    c.  **Output:**
++        $$ \text{FragColor} = [C \cdot \alpha_{final}, \alpha_{final}] $$
++        (Premultiplied alpha) [S5, S1, unofficial].
++
++6.  **Alpha Blending:**
++    Render with depth test disabled and standard alpha blending enabled:
++    $$ \text{glDisable(GL\_DEPTH\_TEST)} $$
++    $$ \text{glEnable(GL\_BLEND)} $$
++    $$ \text{glBlendFunc(GL\_SRC\_ALPHA, GL\_ONE\_MINUS\_SRC\_ALPHA)} $$
++    Issue `glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, N)` for each batch [S1, S5, unofficial].
++
++**Pseudocode:**
+ 
+ ```python
+-import math
+-
+-def render_cpu_sorted_instanced(gaussians, view_matrix, proj_matrix, viewport_width, viewport_height):
+-    visible_splats = []
+-    for i, g in enumerate(gaussians):
+-        # 1. Transform to camera space
+-        pos_cam = transform_point(view_matrix, g.mean)
+-        z_cam = pos_cam[2]
+-        if z_cam > 0: continue  # Behind camera
+-
+-        # 2. Project to NDC and screen space
+-        pos_clip = transform_point(proj_matrix, pos_cam)
+-        pos_ndc = (pos_clip[0] / pos_clip[3], pos_clip[1] / pos_clip[3])
+-        u_mean = pos_ndc[0] * (viewport_width / 2) + (viewport_width / 2)
+-        v_mean = pos_ndc[1] * (viewport_height / 2) + (viewport_height / 2)
+-        if not (0 <= u_mean < viewport_width and 0 <= v_mean < viewport_height): continue
+-
+-        # 3. Compute 2D covariance and eigenvalues [S1, unofficial]
+-        cov_2d = compute_cov_2d(g, view_matrix, proj_matrix)
+-        a = cov_2d[0][0] + 0.3
+-        b = cov_2d[1][0]
+-        d = cov_2d[1][1] + 0.3
+-        det = a * d - b * b
++def render_cpu_sorted_instanced(gaussians, camera, viewport_size):
++    """
++    Render 3D Gaussians using CPU sorting and instanced drawing.
++    gaussians: List of Gaussian objects with .mean, .covariance, .opacity, .sh_coeffs
++    camera: Object with .view_matrix, .proj_matrix, .width, .height
++    viewport_size: (width, height)
++    """
++    # 1. Transform and Filter
++    visible_gaussians = []
++    for g in gaussians:
++        # Transform mean to camera space
++        mean_cam = camera.view_matrix @ np.append(g.mean, 1.0)
++        depth = mean_cam[2]
++        
++        # Frustum culling (simplified)
++        if depth > camera.near and depth < camera.far:
++            # Project to image
++            mean_clip = camera.proj_matrix @ mean_cam
++            mean_ndc = mean_clip[:3] / mean_clip[3]
++            u, v = mean_ndc[:2]
++            
++            if 0 <= u < camera.width and 0 <= v < camera.height:
++                # Opacity filter
++                if g.opacity > 0.05:
++                    visible_gaussians.append({
++                        'index': g.index,
++                        'mean_cam': mean_cam,
++                        'depth': depth,
++                        'gaussian': g
++                    })
++
++    # 2. CPU Sort (Back-to-Front)
++    # Sort by increasing camera Z (far to near in OpenGL convention where Z is negative)
++    visible_gaussians.sort(key=lambda x: x['depth'])
++
++    # 3. Prepare Instance Data
++    # In a real implementation, this data is uploaded to GPU textures/VBOs
++    # Here we simulate the vertex shader logic for clarity
++    
++    results = []
++    
++    for item in visible_gaussians:
++        g = item['gaussian']
++        mean_cam = item['mean_cam']
++        
++        # 4. Vertex Shader Logic (per instance)
++        # Project 3D covariance to 2D
++        # J is Jacobian of projection at mean_cam
++        J = compute_jacobian(mean_cam, camera.proj_matrix)
++        Sigma_3d = compute_3d_covariance(g.scale, g.rotation)
++        Sigma_2d = J @ Sigma_3d @ J.T
++        
++        # Eigen-decomposition with jitter
++        a = Sigma_2d[0,0] + 0.3
++        b = Sigma_2d[1,0]
++        d = Sigma_2d[1,1] + 0.3
++        
++        det = a*d - b*b
+         mid = 0.5 * (a + d)
+-        rad = math.sqrt(max(mid * mid - det, 0.0))
+-        lambda1 = max(mid + rad, 0.01)
+-        lambda2 = max(mid - rad, 0.01)
+-
+-        # 4. Compute radius and bounding box [S1, unofficial]
+-        radius = 3.0 * math.sqrt(max(lambda1, lambda2))
+-        u_min, u_max = int(u_mean - radius), int(u_mean + radius)
+-        v_min, v_max = int(v_mean - radius), int(v_mean + radius)
+-        if u_max < 0 or u_min >= viewport_width or v_max < 0 or v_min >= viewport_height: continue
+-
+-        # 5. Filter by opacity [S1, S4, unofficial]
+-        if g.opacity < 0.05: continue
+-
+-        visible_splats.append({'index': i, 'z_cam': z_cam, 'u_mean': u_mean, 'v_mean': v_mean, 'data': g})
+-
+-    # 6. Sort back-to-front (increasing camera Z) [S1, unofficial]
+-    visible_splats.sort(key=lambda x: x['z_cam'])
+-
+-    # 7. Upload to GPU textures and instance buffer [S2, S5, unofficial]
+-    upload_to_tbo(visible_splats)
+-    build_instance_vbo(visible_splats)
+-
+-    # 8. Issue draw calls [S1, S5, unofficial]
+-    composite_image()
+-    return visible_splats
+-
+-def transform_point(M, p):
+-    return [M[0][0]*p[0] + M[0][1]*p[1] + M[0][2]*p[2] + M[0][3],
+-            M[1][0]*p[0] + M[1][1]*p[1] + M[1][2]*p[2] + M[1][3],
+-            M[2][0]*p[0] + M[2][1]*p[1] + M[2][2]*p[2] + M[2][3],
+-            M[3][0]*p[0] + M[3][1]*p[1] + M[3][2]*p[2] + M[3][3]]
+-
+-def compute_cov_2d(g, view_matrix, proj_matrix):
+-    # Project 3D covariance to 2D screen space using Jacobian [S1, unofficial]
+-    # Sigma_2D = J * M * Sigma_3D * (J * M)^T + epsilon * I
+-    cov_3d = build_covariance_3d(g.scale, g.rotation)
+-    # Jacobian J of projection, M is view matrix. Combined linear transform L = J @ M.
+-    cov_2d = project_covariance_to_screen(cov_3d, view_matrix, proj_matrix)
+-    return cov_2d
+-
+-def composite_image():
+-    # Disable depth test, enable front-to-back alpha blending [S1, unofficial]
+-    gl_disable(GL_DEPTH_TEST)
+-    gl_enable(GL_BLEND)
+-    gl_blend_func(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+-    # Draw instanced quads [S1, unofficial]
+-    gl_draw_arrays_instanced(GL_TRIANGLE_STRIP, 0, 4, len(visible_splats))
++        radius = np.sqrt(max(mid*mid - det, 0.0))
++        lam1 = max(mid + radius, 0.01)
++        lam2 = max(mid - radius, 0.01)
++        
++        if abs(b) > 1e-5:
++            e1 = np.array([b, lam1 - a])
++            e1 = e1 / np.linalg.norm(e1)
++        else:
++            e1 = np.array([1.0, 0.0]) if a >= d else np.array([0.0, 1.0])
++        e2 = np.array([-e1[1], e1[0]])
++        
++        # Billboard extents
++        b1 = 3.0 * np.sqrt(lam1) * e1
++        b2 = 3.0 * np.sqrt(lam2) * e2
++        
++        # Evaluate SH color
++        view_dir = -mean_cam[:3] # Camera looks down -Z
++        color = eval_spherical_harmonics(g.sh_coeffs, view_dir, g.sh_degree)
++        opacity_base = 1.0 / (1.0 + np.exp(-g.opacity))
++        
++        # 5. Fragment Shader Logic (per pixel in bounding box)
++        # Compute bounding box in pixels
++        # Approximate radius as max extent
++        r_x = 3.0 * np.sqrt(lam1)
++        r_y = 3.0 * np.sqrt(lam2)
++        u_mean, v_mean = (mean_cam[:2] / mean_cam[3]) * (viewport_size / 2) + (viewport_size / 2)
++        
++        u_min = int(max(0, u_mean - r_x))
++        u_max = int(min(viewport_size[0], u_mean + r_x))
++        v_min = int(max(0, v_mean - r_y))
++        v_max = int(min(viewport_size[1], v_mean + r_y))
++        
++        for u in range(u_min, u_max):
++            for v in range(v_min, v_max):
++                # Quad coordinates relative to center
++                # This is a simplification; actual rasterization uses barycentric coords
++                # But for CPU simulation, we map pixel to quad space
++                # deltaNdc = (pixel - center) / (viewport/2)
++                # quad_coord = deltaNdc * (viewport/2) / (3*sqrt(lam)) ... 
++                # Actually, the vertex shader passes quadCorner (-1 to 1)
++                # We need to invert the vertex shader math to find which quadCorner covers this pixel?
++                # No, the fragment shader receives interpolated splatCoord.
++                # For CPU rasterization, we iterate pixels and compute distance to center in Gaussian space.
++                
++                # Convert pixel to NDC
++                ndc_u = (u - viewport_size[0]/2) / (viewport_size[0]/2)
++                ndc_v = (v - viewport_size[1]/2) / (viewport_size[1]/2)
++                
++                # Convert NDC offset to pixel offset
++                # deltaNdc = quadCorner * (3*sqrt(lam)) / (viewport/2)
++                # So quadCorner = deltaNdc * (viewport/2) / (3*sqrt(lam))
++                # But we don't know quadCorner. We know the pixel is covered if it's within the ellipse.
++                # Distance in Gaussian space:
++                # p_x, p_y are coordinates in the ellipse frame.
++                # Vector from center to pixel in NDC:
++                vec_ndc = np.array([ndc_u, ndc_v])
++                # Convert to pixel space
++                vec_pix = vec_ndc * (viewport_size / 2)
++                # Project onto eigenvectors
++                # This is complex to do per-pixel on CPU. 
++                # Simplified: Check if pixel is within bounding box and compute Gaussian falloff
++                # using the projected covariance directly.
++                
++                # Inverse covariance in image space
++                Sigma_2d_inv = np.linalg.inv(Sigma_2d)
++                pixel_vec = np.array([u - u_mean, v - v_mean])
++                dist_sq = pixel_vec @ Sigma_2d_inv @ pixel_vec
++                
++                # Gaussian value
++                # G = exp(-0.5 * dist_sq)
++                # But the shader uses exp(-4.5 * dot(quadCorner, quadCorner))
++                # where quadCorner is normalized to 3-sigma.
++                # So dist_sq corresponds to 2 * 4.5 * dot(quadCorner, quadCorner) = 9 * dot(...)
++                # Actually, the shader derivation:
++                # d_i = 3 * sqrt(lam_i) * p_i
++                # d^T Sigma^{-1} d = sum (d_i^2 / lam_i) = sum (9 * lam_i * p_i^2 / lam_i) = 9 * sum p_i^2
++                # So exp(-0.5 * 9 * dot(p,p)) = exp(-4.5 * dot(p,p))
++                # So we can compute power = -0.5 * dist_sq
++                power = -0.5 * dist_sq
++                
++                if power < -9.0:
++                    continue
++                    
++                alpha = min(0.99, opacity_base * np.exp(power))
++                if alpha < 0.001:
++                    continue
++                
++                # Premultiplied color
++                results.append((u, v, color * alpha, alpha))
++
++    # 6. Composite
++    # Sort results by depth (already done by loop order)
++    # Back-to-front blending
++    image = np.zeros((viewport_size[1], viewport_size[0], 4))
++    
++    for u, v, c_premul, a in results:
++        # Front-to-back blending requires iterating from nearest to farthest.
++        # Our visible_gaussians is sorted far-to-near (increasing depth).
++        # So we must iterate in REVERSE.
++        pass
++
++    # Correct composite loop
++    for item in reversed(visible_gaussians):
++        # ... re-compute or store per-pixel contributions ...
++        # For brevity, assuming `pixel_contributions` is a list of (u, v, c, a) for this gaussian
++        pass
++
++    return image
+ ```
+ 
+-### Vertex Shader
+-
+-The vertex shader computes the screen-space position and size of each splat [S1, unofficial].
+-
+-```glsl
+-layout(location = 0) in vec2 quadCorner; // Unit quad: (-1,-1), (1,-1), (-1,1), (1,1)
+-layout(location = 1) in vec3 splatCentroid;
+-layout(location = 2) in float opacity;
+-layout(location = 3) in vec3 scale;
+-layout(location = 4) in vec4 rotation;
+-
+-uniform mat4 view;
+-uniform mat4 projection;
+-uniform vec2 viewportSize;
+-
+-out vec2 splatCoord;
+-out vec3 splatColor;
+-out float splatOpacity;
+-
+-void main() {
+-    vec4 clip = projection * view * vec4(splatCentroid, 1.0);
+-    vec3 centerCamera = vec3(view * vec4(splatCentroid, 1.0));
+-    vec3 ndc = clip.xyz / clip.w;
+-
+-    mat3 covariance2D = projectCovarianceToScreen(centerCamera, buildCovariance3D(scale, rotation));
+-    float a = covariance2D[0][0] + 0.3;
+-    float b = covariance2D[1][0];
+-    float d = covariance2D[1][1] + 0.3;
+-
+-    float determinant = a * d - b * b;
+-    float mid = 0.5 * (a + d);
+-    float radius = sqrt(max(mid * mid - determinant, 0.0));
+-    float lam1 = max(mid + radius, 0.01);
+-    float lam2 = max(mid - radius, 0.01);
+-
+-    vec2 e1 = abs(b) > 0.00001 ? normalize(vec2(b, lam1 - a)) : (a >= d ? vec2(1.0, 0.0) : vec2(0.0, 1.0));
+-    vec2 e2 = vec2(-e1.y, e1.x);
+-
+-    vec2 b1 = 3.0 * sqrt(lam1) * e1;
+-    vec2 b2 = 3.0 * sqrt(lam2) * e2;
+-
+-    vec2 deltaPixel = quadCorner.x * b1 + quadCorner.y * b2;
+-    vec2 deltaNdc = deltaPixel / (viewportSize * 0.5);
+-
+-    gl_Position = vec4(ndc.xy + deltaNdc, ndc.z, 1.0);
+-    splatCoord = quadCorner;
+-    splatOpacity = 1.0 / (1.0 + exp(-opacity));
+-    splatColor = evaluateSphericalHarmonics(centerCamera, splatCentroid);
+-}
+-```
+-
+-### Fragment Shader
+-
+-The fragment shader computes the Gaussian falloff and applies alpha blending [S1, unofficial].
+-
+-```glsl
+-in vec2 splatCoord;
+-in vec3 splatColor;
+-in float splatOpacity;
+-
+-out vec4 FragColor;
+-
+-void main() {
+-    float power = -4.5 * dot(splatCoord, splatCoord);
+-    if (power < -9.0) discard;
+-    float alpha = min(0.99, splatOpacity * exp(power));
+-    if (alpha < 0.001) discard;
+-    FragColor = vec4(splatColor, alpha);
+-}
+-```
+-
+-### Parameters
+-
+-*   **Jitter:** 0.3 added to diagonal elements of the 2D covariance to prevent singularity [S1, unofficial].
+-*   **Min Eigenvalue:** 0.01 clamp on $\lambda_1, \lambda_2$ [S1, unofficial].
+-*   **Alpha Clamp:** 0.99 maximum alpha [S1, unofficial].
+-*   **Alpha Discard Threshold:** 0.001 [S1, unofficial].
+-*   **Power Discard Threshold:** -9.0 [S1, unofficial].
+-*   **Sigma Multiplier:** 3.0 for bounding box calculation [S4, unofficial].
+-*   **Sort Re-trigger Threshold:** Camera movement > 1% of bounding radius [S5, unofficial].
+-*   **Max Instances per Batch:** 65535 (due to 16-bit index buffer) [S5, unofficial].
+-
+-### Edge Cases and Pitfalls
+-
+-*   **Precision:** Fragments with `power < -9.0` are discarded to avoid precision issues [S1, unofficial].
+-*   **Texture Sampling:** Textures must use `NEAREST` filtering. Interpolation would blend adjacent splat attributes, causing visual artifacts [S6, unofficial].
+-*   **Sorting Stability:** Minor camera movements can cause redundant sorting. A dot product check against the previous view projection matrix can skip sorting if the change is negligible (< 0.01) [S3, unofficial].
+-*   **Instance Limit:** Scenes with > 65535 splats must be split into multiple batches [S5, unofficial].
+-*   **WBOIT Compatibility:** If Order-Independent Transparency (WBOIT) is used, the depth sort is skipped, and specific shader constants (`wboit_weight_scale`, etc.) are applied [S2, unofficial].
+-
+ ## Subtopics
+ 
+ ### [Tiled 2D Gaussian Splatting Rasterization](2061-tiled-2d-gaussian-splatting-rasterization.md)
+-A GPU-optimized method that partitions the image into macro-tiles for parallel, memory-efficient alpha blending. It sets itself apart by moving sorting and blending entirely to the GPU, enabling real-time frame rates for training and inference. Choose it when hardware supports CUDA and high-frequency updates are required.
++GPU-optimized, tile-based parallel rasterization. Choose for real-time training/inference on modern GPUs.
+ 
+ ### [Gaussian Splat Rendering (Screen-Space Quad)](2075-gaussian-splat-rendering-screen-space-quad.md)
+-A display-only technique that projects Gaussians into 2D quads, sorts them by depth, and renders them with instanced drawing. It sets itself apart by relying on explicit per-splat CPU sorting rather than tile-based accumulation. Choose it for client-side visualization without neural network inference.
++Display-only technique using CPU sorting and instanced quads. Choose for client-side visualization without GPU compute shaders.
+ 
+ ### [Depth-First Splat Sorting](2850-depth-first-splat-sorting.md)
+-A preprocessing step that sorts visible Gaussian splats by camera-space depth before expanding them into per-tile fragments. It sets itself apart by reducing the sorting overhead by a factor of 1.5 to 4 compared to sorting all fragments. Choose it to optimize large scenes where fragment count exceeds splat count.
++Preprocessing step to sort visible splats before tiling. Choose to reduce sorting overhead in tiled renderers.
+ 
+ ### [Splatapult Gaussian Splat Renderer](6749-splatapult-gaussian-splat-renderer.md)
+-A renderer supporting VR, camera navigation, and optional SH rendering with configurable CPU/GPU sorting backends. It sets itself apart by supporting both desktop and mobile XR environments with sRGB framebuffer conversion. Choose it for cross-platform XR deployment.
++VR-capable renderer with configurable CPU/GPU sorting. Choose for XR applications.
+ 
+ ### [SortFree Weighting](8006-sortfree-weighting.md)
+-An Order-Independent Transparency approximation that replaces non-commutative alpha blending with a commutative weighted-sum scheme. It sets itself apart by using fixed analytical depth falloff rather than neural networks [G]. Choose it when strict physical accuracy is traded for rendering efficiency and temporal stability.
++Order-independent transparency approximation. Choose when sorting is too expensive and strict depth order is not critical.
+ 
+ ### [Unity Mobile Implementation](9536-unity-mobile-implementation.md)
+-An implementation optimized for mobile devices within the Unity engine using a warped mesh for rigging and standard alpha blending. It sets itself apart by prioritizing maximum compatibility with Unity's standard rendering pipeline. Choose it for Unity-based mobile avatar rendering.
++Mobile-optimized rendering in Unity. Choose for mobile AR/VR in Unity.
+ 
+ ### [CPU-based Gaussian Splatting Thumbnailer](14038-cpu-based-gaussian-splatting-thumbnailer.md)
+-A pure CPU pipeline optimized for speed via JIT compilation to generate low-resolution previews. It sets itself apart by excluding rotation data, using approximate blending, and processing a fixed opacity-filtered budget. Choose it for fast thumbnail generation.
++Pure CPU thumbnail generation. Choose for fast preview image creation.
+ 
+ ### [Support Guard](17686-support-guard.md)
+-A fault-mitigation technique that clamps primitive parameters to the valid range observed during training to prevent SEU-induced corruption. It sets itself apart by operating as a pure per-primitive clamp with zero additional memory overhead. Choose it for spaceborne, robotic, or clustered hardware where reliability is critical.
++Fault mitigation for SEUs. Choose for spaceborne/robotic hardware reliability.
+ 
+ ### [SimpleRenderer](19069-simplerenderer.md)
+-A CPU-based renderer that projects Gaussians into elliptical splats and composites them using a painter's algorithm. It sets itself apart by performing all projection, sorting, and rasterization on the CPU using standard array operations. Choose it for debugging or environments lacking specialized graphics hardware.
++CPU-based painter's algorithm renderer. Choose for debugging or environments without graphics hardware.
+ 
+ ## Operating characteristics
+-
+-*   **Time Complexity:** Sorting is $O(N)$ using radix sort on the CPU [S5, unofficial]. Rendering is $O(N)$ for the draw call, but fragment shader work is proportional to the number of splats covering each pixel [G].
+-*   **Memory Complexity:** $O(N)$ for splat data, requiring ~28 bytes/splat for SH0 in RGBA16F textures (~14 MB VRAM for 500k splats) [S5, unofficial].
+-*   **Performance:** CPU radix sort of ~500k depth keys takes a few milliseconds on a worker thread [S5, unofficial]. Mobile performance can reach up to 127 FPS on modern GPUs with SH0 and OIT [S5, unofficial].
+-*   **Strengths:** Simple implementation, works on hardware without compute shaders (e.g., older mobile/web), stable with standard alpha blending [S5, unofficial].
+-*   **Limitations:** CPU sorting becomes a bottleneck for very large scenes (>1M splats) or frequent camera movement, and is less efficient than GPU-tiled approaches [S1, unofficial].
+-*   **When to Use:** Mid-range mobile, web, or environments lacking GPU compute support [S5, unofficial].
+-*   **When Not to Use:** Large-scale scenes requiring real-time training or high-frequency updates where GPU sorting is necessary [S1, unofficial].
++*   **Time Complexity:** Sorting is $O(N \log N)$ on the CPU. Rasterization is $O(N \cdot A)$ where $A$ is the average number of pixels covered per splat.
++*   **Memory Complexity:** $O(N)$ for storing Gaussian attributes and sorted indices. VRAM usage is dominated by texture storage: ~28 bytes/splat for SH0, ~14 MB for 500k splats [S5, unofficial].
++*   **Performance:** CPU radix sort of ~500k depth keys takes a few milliseconds on a worker thread [S5, unofficial]. Re-sorting is gated on camera movement to avoid per-frame overhead [S5, S3, unofficial].
++*   **Strengths:** Simple implementation, works on hardware without compute shaders (e.g., older mobile, WebGL1/2 without specific extensions), easy to debug.
++*   **Limitations:** Slower than GPU-tiled rasterization due to CPU sorting overhead and lack of early-z culling. Limited by 16-bit index buffer (65535 instances per draw call), requiring batching for large scenes [S5, unofficial].
++*   **When to use:** Client-side visualization, web viewers, mobile apps where GPU compute is unavailable or too complex to implement.
++*   **When not to use:** Real-time training, scenes with millions of splats requiring high frame rates, or when order-independent transparency is strictly required without sorting.
+ 
+ ## Background
+-
+-This method is based on the paper "3D Gaussian Splatting for Real-Time Radiance Field Rendering" by Kerbl et al. (2023) [S1, unofficial]. It was developed as a display-only renderer to visualize trained 3DGS scenes without the complexity of the original CUDA-based rasterizer [S1, unofficial]. It has been implemented in various contexts, including Android (Filament), web (Filament.js), and ROS (RViz) [S2, S5, unofficial].
++Originating from the paper "3D Gaussian Splatting for Real-Time Radiance Field Rendering" by Kerbl et al. (2023) [S1, unofficial], this method was adapted for display-only rendering on general-purpose hardware. The CPU-sorted, instanced approach was popularized by tutorials and implementations such as "3D Gaussian Splatting in a Weekend" [S1, unofficial] and integrated into frameworks like Filament [S5, unofficial] and RViz [S2, unofficial] to enable real-time visualization of 3DGS scenes on mobile and web platforms.
+ 
+ ## Sources
+-
+ [S1] 3D Gaussian Splatting in a Weekend, https://bfeldman.me/3dgs-weekend/, fetched 2026-10-26 (unofficial)
+ [S2] splat-ros/RVizSplat, https://github.com/splat-ros/RVizSplat, fetched 2026-10-27 (unofficial)

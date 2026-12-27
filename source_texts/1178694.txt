@@ -1,0 +1,801 @@
+GPU Instancing Summary OloEngine lacks a GPU instancing system. When rendering many copies of the same mesh (foliage, rocks, crowds, particle-like objects, RTS armies, city props), each is currently drawn with a separate draw call. GPU i...
+
+GPU Instancing · Issue #173 · drsnuggles8/OloEngineBase · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+GPU Instancing #173
+New issue
+Copy link
+New issue
+Copy link
+Closed
+Closed
+GPU Instancing#173
+Copy link
+Labels
+featureNew feature or request
+Description
+drsnuggles8
+opened on Mar 17, 2026
+Issue body actions
+GPU Instancing
+Summary
+OloEngine lacks a GPU instancing system. When rendering many copies of the same mesh (foliage, rocks, crowds, particle-like objects, RTS armies, city props), each is currently drawn with a separate draw call. GPU instancing renders thousands of identical meshes in a single draw call by sending per-instance data (transform, color, etc.) as a buffer, dramatically reducing CPU overhead.
+Motivation
+RPGs/MMOs: forests with thousands of trees, grass, rocks, city buildings
+RTS/Management sims: hundreds of units or guests on screen
+FPS: bullet decals, shell casings, props
+Any open-world game: environmental detail (fences, lampposts, barrels)
+Currently, the foliage system mentions instancing in comments but particles explicitly note "without instancing"
+Proposed Implementation
+1. Directory Structure
+```
+OloEngine/src/OloEngine/Renderer/Instancing/
+├── InstancedMeshRenderer.h / .cpp   # Core instanced draw system
+├── InstanceBuffer.h / .cpp          # Per-instance data GPU buffer
+├── InstanceBatch.h / .cpp           # Groups instances sharing same mesh + material
+└── InstanceCuller.h / .cpp          # Frustum cull individual instances before submission
+```
+2. Instance Buffer
+Per-instance data stored in an SSBO or vertex buffer:
+```
+struct InstanceData
+{
+    glm::mat4 Transform;              // 64 bytes — model matrix
+    glm::vec4 Color = { 1, 1, 1, 1 }; // 16 bytes — per-instance tint
+    f32 CustomFloat = 0.0f;           // 4 bytes  — e.g., wind sway phase, health bar %
+    u32 Padding[3] = {};              // 12 bytes — align to 96 bytes
+};
+
+class InstanceBuffer
+{
+public:
+    void Initialize(u32 maxInstances);
+    void Destroy();
+
+    void SetData(const std::vector<InstanceData>& instances);
+    void SetDataRange(u32 offset, u32 count, const InstanceData* data);
+
+    [[nodiscard]] u32 GetSSBO() const;
+    [[nodiscard]] u32 GetInstanceCount() const;
+    [[nodiscard]] u32 GetMaxInstances() const;
+
+    // Dynamic growth: double buffer size if needed
+    void EnsureCapacity(u32 requiredCount);
+
+private:
+    u32 m_SSBO = 0;
+    u32 m_MaxInstances = 0;
+    u32 m_ActiveInstances = 0;
+};
+```
+3. Instance Batch
+Groups all instances of the same mesh + material for a single draw call:
+```
+class InstanceBatch
+{
+public:
+    InstanceBatch(const Ref<Mesh>& mesh, const Ref<Material>& material);
+
+    void AddInstance(const InstanceData& data);
+    void ClearInstances();
+    void UploadToGPU();
+    void Draw() const;
+
+    [[nodiscard]] u32 GetInstanceCount() const;
+    [[nodiscard]] const Ref<Mesh>& GetMesh() const;
+    [[nodiscard]] const Ref<Material>& GetMaterial() const;
+
+private:
+    Ref<Mesh> m_Mesh;
+    Ref<Material> m_Material;
+    std::vector<InstanceData> m_Instances;
+    InstanceBuffer m_Buffer;
+    bool m_Dirty = false;
+};
+```
+4. Instanced Mesh Renderer
+Central system that collects instanced draw requests and batches them:
+```
+class InstancedMeshRenderer
+{
+public:
+    static void Initialize();
+    static void Shutdown();
+
+    // Submit an instance for drawing this frame
+    static void Submit(const Ref<Mesh>& mesh, const Ref<Material>& material, const InstanceData& instance);
+
+    // Flush all batches — called by SceneRenderPass
+    static void Flush(const glm::mat4& viewProjection);
+
+    // Stats
+    [[nodiscard]] static u32 GetDrawCallCount();
+    [[nodiscard]] static u32 GetTotalInstanceCount();
+    [[nodiscard]] static u32 GetBatchCount();
+
+private:
+    // Key = hash of (mesh ID + material ID)
+    static inline std::unordered_map<u64, InstanceBatch> s_Batches;
+    static inline u32 s_DrawCalls = 0;
+    static inline u32 s_TotalInstances = 0;
+};
+```
+5. Instanced Draw Call (OpenGL)
+In the OpenGL platform layer:
+```
+// Draw N instances of the same VAO
+void OpenGLRendererAPI::DrawInstanced(const Ref<VertexArray>& vao, u32 instanceCount)
+{
+    vao->Bind();
+    glDrawElementsInstanced(
+        GL_TRIANGLES,
+        vao->GetIndexBuffer()->GetCount(),
+        GL_UNSIGNED_INT,
+        nullptr,
+        instanceCount
+    );
+}
+```
+6. Instanced Shader
+Modify the PBR shader to read per-instance data from SSBO:
+```
+// In vertex shader:
+layout(std430, binding = 5) readonly buffer InstanceDataBuffer
+{
+    InstanceData instances[];
+};
+
+void main()
+{
+    InstanceData inst = instances[gl_InstanceID];
+    mat4 modelMatrix = inst.Transform;
+
+    vec4 worldPos = modelMatrix * vec4(a_Position, 1.0);
+    gl_Position = u_ViewProjection * worldPos;
+
+    // Pass per-instance data to fragment shader
+    v_InstanceColor = inst.Color;
+}
+```
+7. Instance Culling
+Frustum-cull individual instances before uploading to GPU:
+```
+class InstanceCuller
+{
+public:
+    // Filter instances by frustum, return only visible ones
+    static std::vector<InstanceData> CullInstances(
+        const std::vector<InstanceData>& instances,
+        const Frustum& frustum,
+        const AABB& meshLocalBounds);
+
+    // GPU-based culling (advanced — compute shader)
+    static void CullInstancesGPU(
+        u32 inputSSBO, u32 outputSSBO, u32 instanceCount,
+        const Frustum& frustum, const AABB& meshLocalBounds);
+};
+```
+8. ECS Component
+```
+struct InstancedMeshComponent
+{
+    AssetHandle MeshAsset;
+    AssetHandle MaterialAsset;
+
+    // Instances can be defined inline (for small sets) or loaded from asset
+    std::vector<InstanceData> Instances;
+
+    // Or reference an instance placement asset
+    AssetHandle InstancePlacementAsset;  // .oloinstances file with transforms
+
+    // Runtime settings
+    f32 CullDistance = 500.0f;         // Don't render beyond this
+    bool CastShadows = true;
+    bool ReceiveShadows = true;
+    bool FrustumCull = true;
+};
+```
+9. Integration with Scene Render Pass
+In SceneRenderPass, collect all InstancedMeshComponent entities and submit their instances:
+```
+auto view = scene->GetAllEntitiesWith<InstancedMeshComponent, TransformComponent>();
+for (auto entityId : view)
+{
+    auto& imc = view.get<InstancedMeshComponent>(entityId);
+    auto& transform = view.get<TransformComponent>(entityId);
+
+    for (auto& instance : imc.Instances)
+    {
+        // Apply entity transform as parent
+        InstanceData worldInstance = instance;
+        worldInstance.Transform = transform.GetTransform() * instance.Transform;
+
+        InstancedMeshRenderer::Submit(meshAsset, materialAsset, worldInstance);
+    }
+}
+InstancedMeshRenderer::Flush(viewProjection);
+```
+10. Integration with Foliage System
+The existing terrain foliage system should use instancing. Each foliage type (grass, flowers, bushes) becomes an instance batch:
+```
+// In FoliageRenderPass:
+for (auto& foliageLayer : terrain.FoliageLayers)
+{
+    for (auto& placement : foliageLayer.VisiblePlacements)
+    {
+        InstancedMeshRenderer::Submit(foliageLayer.Mesh, foliageLayer.Material, placement.ToInstanceData());
+    }
+}
+```
+11. Instance Placement Editor
+Editor tools for placing instanced objects:
+Scatter Brush: paint instances on terrain/surfaces with density, randomization, and slope filtering
+Instance List View: table showing all instances with transform editing
+Import/Export: .oloinstances files for sharing placement data
+12. Shadow Instancing
+Instanced meshes should also cast instanced shadows. Extend ShadowRenderPass to use glDrawElementsInstanced for shadow map generation.
+13. LOD Integration
+Combine with existing LOD system — select LOD mesh per-instance based on distance, group by LOD level into separate batches.
+14. Renderer Statistics
+Add to RendererProfiler:
+Instanced draw calls vs. individual draw calls
+Total instances rendered
+Instances culled by frustum
+GPU memory used by instance buffers
+15. Testing
+Create OloEngine/tests/Rendering/InstancedRenderingTest.cpp:
+Instance buffer create/upload/resize
+Batch grouping: same mesh+material → one batch
+Instance culling reduces instance count
+Draw call count verification (1 call per batch)
+LOD+instancing interaction
+Create benchmark:
+10,000 instances of same mesh: measure draw calls and frame time
+Compare with non-instanced equivalent
+Acceptance Criteria
+InstanceBuffer manages per-instance data in GPU SSBO
+InstanceBatch groups same mesh+material instances for single draw call
+InstancedMeshRenderer auto-batches submit calls and flushes per frame
+OpenGLRendererAPI::DrawInstanced() issues glDrawElementsInstanced
+PBR shader reads per-instance transforms from SSBO via gl_InstanceID
+CPU-side frustum culling of individual instances
+InstancedMeshComponent for scene entities
+Integration with SceneRenderPass and ShadowRenderPass
+Integration with foliage system
+Editor scatter brush for painting instances on surfaces
+Renderer profiler stats for instanced draws
+10,000+ instances rendered in 1-2 draw calls
+Unit tests and performance benchmarks
+👀React with 👀1Reacted by coderabbitai
+Activity
+drsnuggles8
+added
+featureNew feature or request
+on Mar 17, 2026
+coderabbitai commented on Mar 17, 2026
+coderabbitaiBot
+on Mar 17, 2026 – with coderabbitai
+Contributor
+More actions
+🔗 Related PRs
+#128 - Feature/terrain [merged]
+#150 - Add local fog volume support with evaluation functions and UI integration [merged]
+#154 - feat: Implement LOD system with LODGroup and LODLevel components, inc… [merged]
+#155 - Implement Depth Prepass and Occlusion Culling in Renderer [merged]
+#157 - feat: Enhance rendering pipeline with updated uniform buffer structur… [merged]
+📝 Issue Planner
+Check the box below or use the @coderabbitai plan command to generate an implementation plan and prompts that you can use with your favorite coding assistant.
+Create Plan
+🧪 Issue enrichment is currently in open beta.
+To disable automatic issue enrichment, add the following to your .coderabbit.yaml:
+```
+issue_enrichment:
+  auto_enrich:
+    enabled: false
+```
+💬 Have feedback or questions? Drop into our discord!
+coderabbitai commented on Mar 17, 2026
+coderabbitaiBot
+on Mar 17, 2026 – with coderabbitai
+Contributor
+More actions
+Coding Plan
+Summary
+Create a parallel SSBO-based explicit instancing path using the GPU particle system as reference, separate from the existing auto-batching command bucket system
+Use StorageBuffer abstraction for SSBO management at binding slot 9, with gl_InstanceID indexing in shader variants
+Follow existing data-driven caster patterns (like ShadowFoliageCaster) for shadow pass integration rather than callbacks
+Integrate with Scene entity traversal via new InstancedMeshComponent, with CPU frustum culling before GPU upload to minimize bandwidth
+Design Choices
+Design Choice 1: SSBO vs Vertex Buffer for instance data
+Options Considered:
+Divisor-1 vertex attributes (existing foliage pattern) — simpler shader setup, limited by VAO complexity
+SSBO with gl_InstanceID indexing (GPU particle pattern) — no size limit, more flexible per-instance data, cleaner separation
+Chosen Option: 2
+Rationale: SSBO-based instancing provides unlimited instance counts and follows the GPU particle system pattern already established in the codebase.
+Design Choice 2: Integration approach with existing command system
+Options Considered:
+Extend existing DrawMeshInstancedCommand to support SSBO-based instance data
+Create a new explicit instancing path parallel to the auto-batching system
+Chosen Option: 2
+Rationale: A separate explicit instancing path serves different use cases—auto-batching optimizes similar individual meshes while explicit instancing handles pre-defined instance sets. This avoids complicating the existing auto-batch logic.
+💡 User Tips
+Regenerate the plan with different choices with @coderabbitai <feedback>.
+Implementation Steps
+Phase 1: Core Instancing Infrastructure
+Establish the foundational classes for managing per-instance data and batching. This phase creates the data structures and memory management without rendering integration.
+Task 1: Create InstanceData Structure
+Define the per-instance data POD struct that will be uploaded to the GPU.
+Create OloEngine/src/OloEngine/Renderer/Instancing/InstanceData.h with a 96-byte aligned struct containing Transform (mat4), Color (vec4), CustomFloat (f32), and padding
+Match the GPU particle system's std430 layout conventions for SSBO compatibility
+Add static_assert for trivially copyable and size verification (existing command struct pattern)
+Task 2: Implement InstanceBuffer
+Create a wrapper around StorageBuffer that manages dynamic growth and partial updates.
+Create OloEngine/src/OloEngine/Renderer/Instancing/InstanceBuffer.h/.cpp
+Wrap Ref<StorageBuffer> with Initialize(maxInstances), Destroy(), SetData(), SetDataRange()
+Implement EnsureCapacity() using the existing StorageBuffer::Resize() pattern (delete + recreate)
+Track m_MaxInstances and m_ActiveInstances for stats reporting
+Use factory pattern matching StorageBuffer::Create(size, binding, usage)
+Task 3: Implement InstanceBatch
+Create the batch class that groups instances sharing the same mesh and material.
+Create OloEngine/src/OloEngine/Renderer/Instancing/InstanceBatch.h/.cpp
+Hold Ref<Mesh>, Ref<Material>, std::vector<InstanceData>, and an InstanceBuffer
+Implement AddInstance(), ClearInstances(), UploadToGPU() (marks dirty, uploads on next draw)
+Store a dirty flag to avoid redundant GPU uploads when instance data unchanged
+Match the foliage FoliageLayerDrawInfo pattern of caching GPU-ready state
+Task 4: Implement InstancedMeshRenderer Core
+Create the central static system that collects instanced draw requests and manages batches.
+Create OloEngine/src/OloEngine/Renderer/Instancing/InstancedMeshRenderer.h/.cpp
+Implement Initialize() / Shutdown() for lifecycle management (called from Renderer::Init/Shutdown)
+Implement Submit(mesh, material, instanceData) that hashes mesh+material into batch lookup key
+Use std::unordered_map<u64, InstanceBatch> keyed by combined asset handle hash
+Implement batch creation on first submit (lazy initialization pattern)
+Provide GetDrawCallCount(), GetTotalInstanceCount(), GetBatchCount() for stats
+🤖 Prompt for AI agents
+```
+Implement the core instancing infrastructure — the foundational data structures
+and memory management classes required before any rendering integration.
+
+**Task 1: `InstanceData` struct**
+(`OloEngine/src/OloEngine/Renderer/Instancing/InstanceData.h`)
+- Define a 96-byte aligned POD struct with fields: `Transform` (mat4), `Color`
+(vec4), `CustomFloat` (f32), and padding
+- Follow std430 layout conventions used by the GPU particle system for SSBO
+compatibility
+- Add `static_assert` checks for trivially copyable and correct struct size
+(matching existing command struct patterns)
+
+**Task 2: `InstanceBuffer` class**
+(`OloEngine/src/OloEngine/Renderer/Instancing/InstanceBuffer.h/.cpp`)
+- Wrap a `Ref<StorageBuffer>` member
+- Expose: `Initialize(maxInstances)`, `Destroy()`, `SetData()`, `SetDataRange()`
+- Implement `EnsureCapacity()` using `StorageBuffer::Resize()` pattern (delete +
+recreate)
+- Track `m_MaxInstances` and `m_ActiveInstances` for stats reporting
+- Use `StorageBuffer::Create(size, binding, usage)` factory pattern
+
+**Task 3: `InstanceBatch` class**
+(`OloEngine/src/OloEngine/Renderer/Instancing/InstanceBatch.h/.cpp`)
+- Hold members: `Ref<Mesh>`, `Ref<Material>`, `std::vector<InstanceData>`, and
+an `InstanceBuffer`
+- Implement `AddInstance()`, `ClearInstances()`, `UploadToGPU()`
+- `UploadToGPU()` should mark dirty and only upload when data has changed (dirty
+flag pattern)
+- Mirror the `FoliageLayerDrawInfo` pattern of caching GPU-ready state
+
+**Task 4: `InstancedMeshRenderer` core**
+(`OloEngine/src/OloEngine/Renderer/Instancing/InstancedMeshRenderer.h/.cpp`)
+- Implement as a central static system
+- `Initialize()` / `Shutdown()` for lifecycle management
+- `Submit(mesh, material, instanceData)`: hash mesh+material asset handles into
+a `u64` key, look up or lazily create an `InstanceBatch` in
+`std::unordered_map<u64, InstanceBatch>`
+- Expose `GetDrawCallCount()`, `GetTotalInstanceCount()`, `GetBatchCount()` for
+stats reporting
+```
+Phase 2: GPU Integration and Shader Support
+Wire up the GPU draw path including shader binding layout, instanced shader variant, and the flush mechanism.
+Task 1: Add SSBO Binding Slot
+Register the instance data SSBO binding in the shader binding layout.
+Update OloEngine/src/OloEngine/Renderer/ShaderBindingLayout.h to add SSBO_INSTANCE_DATA = 9 constant
+Add comment documenting the binding slot purpose (following existing slot documentation pattern)
+Update any binding validation helpers if present (IsKnownSSBOBinding)
+Task 2: Create Instanced PBR Shader
+Create a shader variant that reads per-instance data from SSBO.
+Create OloEditor/assets/shaders/PBR_Instanced.glsl based on PBR.glsl
+Add layout(std430, binding = 9) readonly buffer InstanceDataBuffer { InstanceData instances[]; };
+Replace model matrix uniform with instances[gl_InstanceID].Transform lookup
+Pass instances[gl_InstanceID].Color to fragment for per-instance tinting
+Maintain 3-MRT output (color, entityID, view-normal) matching scene framebuffer format
+For entityID output, pass a base entity ID uniform and add gl_InstanceID offset or output 0/-1
+Task 3: Implement InstancedMeshRenderer Flush
+Complete the draw path that binds resources and issues instanced draw calls.
+Implement Flush(viewProjection) in InstancedMeshRenderer.cpp
+For each batch: upload dirty instance data, bind the SSBO to slot 9, bind material/shader, call RenderCommand::DrawIndexedInstanced()
+Reset all batches after flush (ClearInstances()) for next frame
+Track draw call count and total instances for profiler reporting
+Use existing RenderCommand::DrawIndexedInstanced() which wraps glDrawElementsInstanced
+🤖 Prompt for AI agents
+```
+Wire up the GPU draw path by registering the SSBO binding slot, creating the
+instanced PBR shader variant, and implementing the flush mechanism in
+`InstancedMeshRenderer`.
+
+**Task 1: SSBO binding slot**
+(`OloEngine/src/OloEngine/Renderer/ShaderBindingLayout.h`)
+- Add constant `SSBO_INSTANCE_DATA = 9`
+- Add a documentation comment explaining the binding slot's purpose, following
+the existing slot documentation pattern
+- Update `IsKnownSSBOBinding` or any binding validation helpers if present
+
+**Task 2: Instanced PBR shader** (`OloEditor/assets/shaders/PBR_Instanced.glsl`)
+- Base this file on `PBR.glsl`
+- Add SSBO block: `layout(std430, binding = 9) readonly buffer
+InstanceDataBuffer { InstanceData instances[]; };`
+- Replace the model matrix uniform with `instances[gl_InstanceID].Transform`
+- Pass `instances[gl_InstanceID].Color` to the fragment stage for per-instance
+tinting
+- Preserve the 3-MRT output layout (color, entityID, view-normal) to match the
+scene framebuffer format
+- For the entityID MRT output, either pass a base entity ID uniform and add
+`gl_InstanceID` as offset, or output 0/-1
+
+**Task 3: `Flush(viewProjection)`**
+(`OloEngine/src/OloEngine/Renderer/Instancing/InstancedMeshRenderer.cpp`)
+- Iterate all batches in the map
+- For each batch: call `UploadToGPU()` if dirty, bind SSBO to slot 9, bind
+material/shader, call `RenderCommand::DrawIndexedInstanced()`
+- After all batches are drawn, call `ClearInstances()` on each batch to reset
+for next frame
+- Accumulate draw call count and total instance count for profiler reporting
+```
+Phase 3: Scene and ECS Integration
+Connect the instancing system to the entity-component system and scene rendering pipeline.
+Task 1: Create InstancedMeshComponent
+Define the ECS component for instanced mesh entities.
+Add InstancedMeshComponent struct to OloEngine/src/OloEngine/Scene/Components.h
+Include AssetHandle MeshAsset, AssetHandle MaterialAsset, std::vector<InstanceData> Instances
+Add runtime settings: CullDistance, CastShadows, FrustumCull flags
+Follow existing component patterns (default constructors, simple POD-like design)
+Task 2: Implement InstanceCuller
+Create CPU-side frustum culling for individual instances before GPU upload.
+Create OloEngine/src/OloEngine/Renderer/Instancing/InstanceCuller.h/.cpp
+Implement CullInstances(instances, frustum, meshLocalBounds) returning filtered vector
+Transform each instance's local AABB by its transform matrix, test against frustum
+Use existing Frustum class and AABB intersection patterns from the codebase
+Optionally support distance culling via an additional distance threshold parameter
+Task 3: Integrate with Scene Entity Traversal
+Add entity iteration for InstancedMeshComponent in the scene rendering pipeline.
+Update OloEngine/src/OloEngine/Scene/Scene.cpp render methods (OnRenderRuntime, OnRenderEditor)
+Add EnTT view: m_Registry.view<TransformComponent, InstancedMeshComponent>()
+For each entity: resolve mesh/material assets, apply entity transform as parent to all instances
+Call InstanceCuller::CullInstances() if FrustumCull enabled, then submit visible instances to InstancedMeshRenderer::Submit()
+Task 4: Wire Up SceneRenderPass Integration
+Ensure instanced draws are flushed at the correct point in the render pass execution.
+Call InstancedMeshRenderer::Flush(viewProjection) from appropriate location in scene rendering flow
+Options: call from SceneRenderPass::Execute() after command bucket dispatch, or from Renderer3D::EndScene()
+Match the foliage render pass pattern where specialized rendering happens after main opaque geometry
+Ensure depth testing state is correct (read existing depth buffer from opaque pass)
+🤖 Prompt for AI agents
+```
+Connect the instancing system to the ECS and scene rendering pipeline by adding
+a new component, a CPU culler, entity traversal, and the flush call site.
+
+**Task 1: `InstancedMeshComponent`**
+(`OloEngine/src/OloEngine/Scene/Components.h`)
+- Add a struct with: `AssetHandle MeshAsset`, `AssetHandle MaterialAsset`,
+`std::vector<InstanceData> Instances`
+- Add runtime settings: `CullDistance`, `CastShadows`, `FrustumCull`
+- Follow existing component patterns: default constructors, simple POD-like
+design
+
+**Task 2: `InstanceCuller`**
+(`OloEngine/src/OloEngine/Renderer/Instancing/InstanceCuller.h/.cpp`)
+- Implement static method `CullInstances(instances, frustum, meshLocalBounds)`
+returning a filtered `std::vector<InstanceData>`
+- For each instance, transform the mesh's local AABB by the instance's transform
+matrix and test against the frustum
+- Use the existing `Frustum` class and AABB intersection utilities from the
+codebase
+- Optionally accept an additional distance threshold parameter for distance
+culling
+
+**Task 3: Scene entity traversal** (`OloEngine/src/OloEngine/Scene/Scene.cpp`)
+- In both `OnRenderRuntime` and `OnRenderEditor`, add an EnTT view:
+`m_Registry.view<TransformComponent, InstancedMeshComponent>()`
+- For each entity: resolve mesh/material assets from their `AssetHandle`s, apply
+entity `TransformComponent` as parent transform to all instances
+- If `FrustumCull` is enabled on the component, call
+`InstanceCuller::CullInstances()` before submitting
+- Submit visible instances via `InstancedMeshRenderer::Submit(mesh, material,
+instanceData)`
+
+**Task 4: Flush call site**
+- Call `InstancedMeshRenderer::Flush(viewProjection)` from either
+`SceneRenderPass::Execute()` (after command bucket dispatch) or
+`Renderer3D::EndScene()`
+- Follow the foliage render pass pattern — flush after main opaque geometry
+- Confirm depth testing state is correct so instanced draws read the existing
+opaque depth buffer
+```
+Phase 4: Shadow Integration, Profiler, and Testing
+Complete the system with shadow support, performance metrics, and validation tests.
+Task 1: Add Instanced Shadow Casters to ShadowRenderPass
+Extend the shadow pass to render instanced meshes into shadow maps.
+Add ShadowInstancedCaster struct to OloEngine/src/OloEngine/Renderer/Passes/ShadowRenderPass.h (following ShadowFoliageCaster pattern)
+Add std::vector<ShadowInstancedCaster> m_InstancedCasters and AddInstancedCaster() method
+In RenderCascadeOrFace(), iterate instanced casters: bind depth shader, bind instance SSBO, call DrawIndexedInstanced
+Create ShadowDepth_Instanced.glsl shader variant that reads transforms from SSBO
+Clear caster vector at end of Execute() (existing pattern)
+Task 2: Add RendererProfiler Metrics
+Track instancing-specific statistics in the profiler.
+Add MetricType enum values in OloEngine/src/OloEngine/Renderer/Debug/RendererProfiler.h: InstancedDrawCalls, TotalInstances, InstancesCulled
+Add corresponding fields to FrameData struct and Reset() method
+Update IncrementCounter() switch cases
+Call IncrementCounter() from InstancedMeshRenderer::Flush() and InstanceCuller::CullInstances()
+Add display names/units/colors via GetMetricTypeName() etc.
+Task 3: Create Unit Tests
+Validate the instancing system with automated tests.
+Create OloEngine/tests/Rendering/InstancedRenderingTest.cpp
+Test InstanceBuffer: create, upload, resize/capacity growth
+Test InstanceBatch: add instances, verify grouping by mesh+material hash
+Test InstanceCuller: verify frustum culling reduces instance count correctly
+Test InstancedMeshRenderer: verify batch count and draw call count after submits
+Follow existing test patterns in Rendering/CommandBucketTest.cpp using GoogleTest fixtures
+Task 4: Initialize/Shutdown in Renderer Lifecycle
+Ensure the instancing system is properly initialized and cleaned up.
+Call InstancedMeshRenderer::Initialize() from Renderer::Init() in OloEngine/src/OloEngine/Renderer/Renderer.cpp
+Call InstancedMeshRenderer::Shutdown() from Renderer::Shutdown()
+Load instanced shaders (PBR_Instanced, ShadowDepth_Instanced) during initialization
+Store shader refs in InstancedMeshRenderer static data or Renderer3DData
+🤖 Prompt for AI agents
+```
+Complete the instancing system with shadow map support, profiler metrics, unit
+tests, and proper renderer lifecycle wiring.
+
+**Task 1: Shadow pass extension**
+(`OloEngine/src/OloEngine/Renderer/Passes/ShadowRenderPass.h/.cpp`)
+- Add a `ShadowInstancedCaster` struct following the `ShadowFoliageCaster`
+pattern
+- Add `std::vector<ShadowInstancedCaster> m_InstancedCasters` and
+`AddInstancedCaster()` method
+- In `RenderCascadeOrFace()`, iterate `m_InstancedCasters`: bind the depth
+shader, bind instance SSBO, call `DrawIndexedInstanced`
+- Create `ShadowDepth_Instanced.glsl` — a shadow depth shader variant that reads
+transforms from the SSBO using `gl_InstanceID`
+- Clear `m_InstancedCasters` at the end of `Execute()` following existing
+cleanup patterns
+
+**Task 2: Profiler metrics**
+(`OloEngine/src/OloEngine/Renderer/Debug/RendererProfiler.h`)
+- Add `MetricType` enum values: `InstancedDrawCalls`, `TotalInstances`,
+`InstancesCulled`
+- Add corresponding fields to the `FrameData` struct and include them in
+`Reset()`
+- Update `IncrementCounter()` switch cases to handle new metric types
+- Register display names, units, and colors via `GetMetricTypeName()` and
+related helpers
+- Call `IncrementCounter()` from `InstancedMeshRenderer::Flush()` and
+`InstanceCuller::CullInstances()`
+
+**Task 3: Unit tests** (`OloEngine/tests/Rendering/InstancedRenderingTest.cpp`)
+- Follow the GoogleTest fixture pattern from `Rendering/CommandBucketTest.cpp`
+- Write tests covering: `InstanceBuffer` create/upload/resize, `InstanceBatch`
+grouping by mesh+material hash, `InstanceCuller` frustum culling reducing
+instance count, `InstancedMeshRenderer` batch count and draw call count after
+submits
+
+**Task 4: Renderer lifecycle** (`OloEngine/src/OloEngine/Renderer/Renderer.cpp`)
+- Call `InstancedMeshRenderer::Initialize()` inside `Renderer::Init()`
+- Call `InstancedMeshRenderer::Shutdown()` inside `Renderer::Shutdown()`
+- Load `PBR_Instanced` and `ShadowDepth_Instanced` shaders during initialization
+- Store shader refs in `InstancedMeshRenderer` static data or `Renderer3DData`
+```
+Research
+The engine uses a Molecular Matters-style command bucket architecture where draw commands are submitted as POD packets with 64-bit sort keys, then batch-sorted and dispatched. An auto-batching path already exists (CommandBucket::BatchCommands() merges DrawMeshCommand into DrawMeshInstancedCommand), but it uses FrameDataBuffer for transform storage, which is designed for UBO-sized data. The foliage system demonstrates CPU-driven instancing using divisor-1 VBOs. The GPU particle system provides a reference implementation for SSBO-based rendering with gl_InstanceIndex. The engine has a full StorageBuffer abstraction for SSBOs, with binding slots 0-8 reserved (slot 9+ free). PBR shaders output 3 MRTs (color, entityID, view-normal). Shadow rendering uses a data-driven caster list pattern (AddMeshCaster, AddSkinnedCaster, etc.) iterated per cascade/light.
+🚀 Next Steps
+🤖 All AI agent prompts combined
+```
+Task: 1
+
+Implement the core instancing infrastructure — the foundational data structures
+and memory management classes required before any rendering integration.
+
+**Task 1: `InstanceData` struct**
+(`OloEngine/src/OloEngine/Renderer/Instancing/InstanceData.h`)
+- Define a 96-byte aligned POD struct with fields: `Transform` (mat4), `Color`
+(vec4), `CustomFloat` (f32), and padding
+- Follow std430 layout conventions used by the GPU particle system for SSBO
+compatibility
+- Add `static_assert` checks for trivially copyable and correct struct size
+(matching existing command struct patterns)
+
+**Task 2: `InstanceBuffer` class**
+(`OloEngine/src/OloEngine/Renderer/Instancing/InstanceBuffer.h/.cpp`)
+- Wrap a `Ref<StorageBuffer>` member
+- Expose: `Initialize(maxInstances)`, `Destroy()`, `SetData()`, `SetDataRange()`
+- Implement `EnsureCapacity()` using `StorageBuffer::Resize()` pattern (delete +
+recreate)
+- Track `m_MaxInstances` and `m_ActiveInstances` for stats reporting
+- Use `StorageBuffer::Create(size, binding, usage)` factory pattern
+
+**Task 3: `InstanceBatch` class**
+(`OloEngine/src/OloEngine/Renderer/Instancing/InstanceBatch.h/.cpp`)
+- Hold members: `Ref<Mesh>`, `Ref<Material>`, `std::vector<InstanceData>`, and
+an `InstanceBuffer`
+- Implement `AddInstance()`, `ClearInstances()`, `UploadToGPU()`
+- `UploadToGPU()` should mark dirty and only upload when data has changed (dirty
+flag pattern)
+- Mirror the `FoliageLayerDrawInfo` pattern of caching GPU-ready state
+
+**Task 4: `InstancedMeshRenderer` core**
+(`OloEngine/src/OloEngine/Renderer/Instancing/InstancedMeshRenderer.h/.cpp`)
+- Implement as a central static system
+- `Initialize()` / `Shutdown()` for lifecycle management
+- `Submit(mesh, material, instanceData)`: hash mesh+material asset handles into
+a `u64` key, look up or lazily create an `InstanceBatch` in
+`std::unordered_map<u64, InstanceBatch>`
+- Expose `GetDrawCallCount()`, `GetTotalInstanceCount()`, `GetBatchCount()` for
+stats reporting
+===============================================================================
+
+Task: 2
+
+Wire up the GPU draw path by registering the SSBO binding slot, creating the
+instanced PBR shader variant, and implementing the flush mechanism in
+`InstancedMeshRenderer`.
+
+**Task 1: SSBO binding slot**
+(`OloEngine/src/OloEngine/Renderer/ShaderBindingLayout.h`)
+- Add constant `SSBO_INSTANCE_DATA = 9`
+- Add a documentation comment explaining the binding slot's purpose, following
+the existing slot documentation pattern
+- Update `IsKnownSSBOBinding` or any binding validation helpers if present
+
+**Task 2: Instanced PBR shader** (`OloEditor/assets/shaders/PBR_Instanced.glsl`)
+- Base this file on `PBR.glsl`
+- Add SSBO block: `layout(std430, binding = 9) readonly buffer
+InstanceDataBuffer { InstanceData instances[]; };`
+- Replace the model matrix uniform with `instances[gl_InstanceID].Transform`
+- Pass `instances[gl_InstanceID].Color` to the fragment stage for per-instance
+tinting
+- Preserve the 3-MRT output layout (color, entityID, view-normal) to match the
+scene framebuffer format
+- For the entityID MRT output, either pass a base entity ID uniform and add
+`gl_InstanceID` as offset, or output 0/-1
+
+**Task 3: `Flush(viewProjection)`**
+(`OloEngine/src/OloEngine/Renderer/Instancing/InstancedMeshRenderer.cpp`)
+- Iterate all batches in the map
+- For each batch: call `UploadToGPU()` if dirty, bind SSBO to slot 9, bind
+material/shader, call `RenderCommand::DrawIndexedInstanced()`
+- After all batches are drawn, call `ClearInstances()` on each batch to reset
+for next frame
+- Accumulate draw call count and total instance count for profiler reporting
+===============================================================================
+
+Task: 3
+
+Connect the instancing system to the ECS and scene rendering pipeline by adding
+a new component, a CPU culler, entity traversal, and the flush call site.
+
+**Task 1: `InstancedMeshComponent`**
+(`OloEngine/src/OloEngine/Scene/Components.h`)
+- Add a struct with: `AssetHandle MeshAsset`, `AssetHandle MaterialAsset`,
+`std::vector<InstanceData> Instances`
+- Add runtime settings: `CullDistance`, `CastShadows`, `FrustumCull`
+- Follow existing component patterns: default constructors, simple POD-like
+design
+
+**Task 2: `InstanceCuller`**
+(`OloEngine/src/OloEngine/Renderer/Instancing/InstanceCuller.h/.cpp`)
+- Implement static method `CullInstances(instances, frustum, meshLocalBounds)`
+returning a filtered `std::vector<InstanceData>`
+- For each instance, transform the mesh's local AABB by the instance's transform
+matrix and test against the frustum
+- Use the existing `Frustum` class and AABB intersection utilities from the
+codebase
+- Optionally accept an additional distance threshold parameter for distance
+culling
+
+**Task 3: Scene entity traversal** (`OloEngine/src/OloEngine/Scene/Scene.cpp`)
+- In both `OnRenderRuntime` and `OnRenderEditor`, add an EnTT view:
+`m_Registry.view<TransformComponent, InstancedMeshComponent>()`
+- For each entity: resolve mesh/material assets from their `AssetHandle`s, apply
+entity `TransformComponent` as parent transform to all instances
+- If `FrustumCull` is enabled on the component, call
+`InstanceCuller::CullInstances()` before submitting
+- Submit visible instances via `InstancedMeshRenderer::Submit(mesh, material,
+instanceData)`
+
+**Task 4: Flush call site**
+- Call `InstancedMeshRenderer::Flush(viewProjection)` from either
+`SceneRenderPass::Execute()` (after command bucket dispatch) or
+`Renderer3D::EndScene()`
+- Follow the foliage render pass pattern — flush after main opaque geometry
+- Confirm depth testing state is correct so instanced draws read the existing
+opaque depth buffer
+===============================================================================
+
+Task: 4
+
+Complete the instancing system with shadow map support, profiler metrics, unit
+tests, and proper renderer lifecycle wiring.
+
+**Task 1: Shadow pass extension**
+(`OloEngine/src/OloEngine/Renderer/Passes/ShadowRenderPass.h/.cpp`)
+- Add a `ShadowInstancedCaster` struct following the `ShadowFoliageCaster`
+pattern
+- Add `std::vector<ShadowInstancedCaster> m_InstancedCasters` and
+`AddInstancedCaster()` method
+- In `RenderCascadeOrFace()`, iterate `m_InstancedCasters`: bind the depth
+shader, bind instance SSBO, call `DrawIndexedInstanced`
+- Create `ShadowDepth_Instanced.glsl` — a shadow depth shader variant that reads
+transforms from the SSBO using `gl_InstanceID`
+- Clear `m_InstancedCasters` at the end of `Execute()` following existing
+cleanup patterns
+
+**Task 2: Profiler metrics**
+(`OloEngine/src/OloEngine/Renderer/Debug/RendererProfiler.h`)
+- Add `MetricType` enum values: `InstancedDrawCalls`, `TotalInstances`,
+`InstancesCulled`
+- Add corresponding fields to the `FrameData` struct and include them in
+`Reset()`
+- Update `IncrementCounter()` switch cases to handle new metric types
+- Register display names, units, and colors via `GetMetricTypeName()` and
+related helpers
+- Call `IncrementCounter()` from `InstancedMeshRenderer::Flush()` and
+`InstanceCuller::CullInstances()`
+
+**Task 3: Unit tests** (`OloEngine/tests/Rendering/InstancedRenderingTest.cpp`)
+- Follow the GoogleTest fixture pattern from `Rendering/CommandBucketTest.cpp`
+- Write tests covering: `InstanceBuffer` create/upload/resize, `InstanceBatch`
+grouping by mesh+material hash, `InstanceCuller` frustum culling reducing
+instance count, `InstancedMeshRenderer` batch count and draw call count after
+submits
+
+**Task 4: Renderer lifecycle** (`OloEngine/src/OloEngine/Renderer/Renderer.cpp`)
+- Call `InstancedMeshRenderer::Initialize()` inside `Renderer::Init()`
+- Call `InstancedMeshRenderer::Shutdown()` inside `Renderer::Shutdown()`
+- Load `PBR_Instanced` and `ShadowDepth_Instanced` shaders during initialization
+- Store shader refs in `InstancedMeshRenderer` static data or `Renderer3DData`
+```
+💡 Iterate on the plan with:
+@coderabbitai <feedback>
+```
+Example Feedback
+- `@coderabbitai` You can skip phase 3. Add a simple unit test case for phase 2.
+- `@coderabbitai` For design choice 1 go ahead with option 3 and replan.
+```
+💬 Have feedback or questions? Drop into our discord!
+drsnuggles8 commented on May 19, 2026
+drsnuggles8
+on May 19, 2026
+OwnerAuthor
+More actions
+closed with pull request #222
+drsnuggles8
+closed this as completedon May 19, 2026
+Sign up for free to join this conversation on GitHub. Already have an account? Sign in to comment
+Metadata
+Metadata
+Assignees
+No one assigned
+Labels
+featureNew feature or request
+Type
+No type
+Projects
+No projects
+Milestone
+No milestone
+Relationships
+None yet
+Development
+No branches or pull requests
+Issue actions
+Open in GitHub Copilot app
+You can’t perform that action at this time.

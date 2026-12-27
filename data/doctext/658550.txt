@@ -1,0 +1,394 @@
+### nerf/model.py
+```
+import torch
+import torch.nn as nn
+import tinycudann as tcnn
+
+class Voxels(nn.Module):
+    
+    def __init__(self, nb_voxels=100, scale=1, device='cpu'):
+        super(Voxels, self).__init__()
+        
+        self.voxels = torch.nn.Parameter(torch.rand((nb_voxels, nb_voxels, nb_voxels, 4), 
+                                                    device=device, requires_grad=True))
+        
+        self.nb_voxels = nb_voxels
+        self.device = device
+        self.scale = scale
+        
+    def forward(self, xyz, d):
+        
+        x = xyz[:, 0]
+        y = xyz[:, 1]
+        z = xyz[:, 2]
+        
+        cond = (x.abs() < (self.scale / 2)) & (y.abs() < (self.scale / 2)) & (z.abs() < (self.scale / 2))
+        
+        indx = (x[cond] / (self.scale / self.nb_voxels) + self.nb_voxels / 2).type(torch.long)
+        indy = (y[cond] / (self.scale / self.nb_voxels) + self.nb_voxels / 2).type(torch.long)
+        indz = (z[cond] / (self.scale / self.nb_voxels) + self.nb_voxels / 2).type(torch.long)
+        
+        colors_and_densities = torch.zeros((xyz.shape[0], 4), device=xyz.device)
+        colors_and_densities[cond, :3] = self.voxels[indx, indy, indz, :3]
+        colors_and_densities[cond, -1] = self.voxels[indx, indy, indz, -1]
+         
+        return torch.sigmoid(colors_and_densities[:, :3]), torch.relu(colors_and_densities[:, -1:])
+        
+    
+    def intersect(self, x, d):
+        return self.forward(x, d)
+    
+    
+class Nerf(nn.Module):
+    
+    def __init__(self, Lpos=10, Ldir=4, hidden_dim=256):
+        super(Nerf, self).__init__()
+        
+        '''
+            input value: 60 + 3
+
+            60 -> 10 * 6 , 10 is between 0 to 9, 6 is because we have sin and cos for X, Y and Z
+            3 -> x, y, z
+        '''
+
+        self.block1 = nn.Sequential(nn.Linear(Lpos * 6 + 3, hidden_dim), nn.ReLU(),
+                                    nn.Linear(hidden_dim, hidden_dim), nn.ReLU(),
+                                    nn.Linear(hidden_dim, hidden_dim), nn.ReLU(),
+                                    nn.Linear(hidden_dim, hidden_dim), nn.ReLU(),
+                                    nn.Linear(hidden_dim, hidden_dim), nn.ReLU())
+        
+        self.block2 = nn.Sequential(nn.Linear(hidden_dim + Lpos * 6 + 3, hidden_dim), nn.ReLU(),
+                                    nn.Linear(hidden_dim, hidden_dim), nn.ReLU(),
+                                    nn.Linear(hidden_dim, hidden_dim), nn.ReLU(),
+                                    nn.Linear(hidden_dim, hidden_dim + 1),)
+        
+        self.rgb_head = nn.Sequential(nn.Linear(hidden_dim + Ldir * 6 + 3, hidden_dim // 2), nn.ReLU(),
+                                      nn.Linear(hidden_dim // 2, 3), nn.Sigmoid())
+        
+        self.Lpos = Lpos
+        self.Ldir = Ldir
+        
+    def positional_encoding(self, x, L):
+        out = [x]
+        for j in range(L):
+            out.append(torch.sin(2 ** j * x))
+            out.append(torch.cos(2 ** j * x))
+        return torch.cat(out, dim=1)
+        
+    def forward(self, xyz, d):
+        
+        x_emb = self.positional_encoding(xyz, self.Lpos) # [batch_size, Lpos * 6 + 3]
+        d_emb = self.positional_encoding(d, self.Ldir) # [batch_size, Ldir * 6 + 3]
+        
+        h = self.block1(x_emb) # [batch_size, hidden_dim]
+        h = self.block2(torch.cat((h, x_emb), dim=1)) # [batch_size, hidden_dim + 1]
+        sigma = h[:, -1]
+        h = h[:, :-1] # [batch_size, hidden_dim]
+        c = self.rgb_head(torch.cat((h, d_emb), dim=1))
+        
+        return c, torch.relu(sigma)
+        
+    
+    def intersect(self, x, d):
+        return self.forward(x, d)
+```
+
+### voxels/dataset.py
+```
+import torch
+import numpy as np
+import os
+import imageio
+import matplotlib.pyplot as plt
+from torch.utils.data import DataLoader
+
+def get_rays(datapath, mode='train'):
+    
+    pose_file_names = [f for f in os.listdir(datapath + f'/{mode}/pose') if f.endswith('.txt')]
+    intrisics_file_names = [f for f in os.listdir(datapath + f'/{mode}/intrinsics') if f.endswith('.txt')]
+    img_file_names = [f for f in os.listdir(datapath + '/imgs') if mode in f]
+
+    assert len(pose_file_names) == len(intrisics_file_names)
+    assert len(img_file_names) == len(pose_file_names)
+    
+    # Read
+    N = len(pose_file_names)
+    poses = np.zeros((N, 4, 4))
+    intrinsics = np.zeros((N, 4, 4))
+    
+    images = []
+    
+    for i in range(N):
+        name = pose_file_names[i]
+        
+        pose = open(datapath + f'/{mode}/pose/' + name).read().split()
+        poses[i] = np.array(pose, dtype=float).reshape(4, 4)
+        
+        intrinsic = open(datapath + f'/{mode}/intrinsics/' + name).read().split()
+        intrinsics[i] = np.array(intrinsic, dtype=float).reshape(4, 4)
+        
+        # Read images
+        img = imageio.imread(datapath + '/imgs/' + name.replace('txt', 'png')) / 255.
+        images.append(img[None, ...])
+
+    images = np.concatenate(images)
+    
+    H = images.shape[1]
+    W = images.shape[2]
+    
+    if images.shape[3] == 4: #RGBA -> RGB
+        images = images[..., :3] * images[..., -1:] + (1 - images[..., -1:])
+
+    rays_o = np.zeros((N, H*W, 3))
+    rays_d = np.zeros((N, H*W, 3))
+    target_px_values = images.reshape((N, H*W, 3))
+    
+    for i in range(N):
+        
+        c2w = poses[i]
+        f = intrinsics[i, 0, 0]
+
+        u = np.arange(W)
+        v = np.arange(H)
+        u, v = np.meshgrid(u, v)
+        dirs = np.stack((
+            u - W / 2,             # x
+            -(v - H / 2),          # y
+            - np.ones_like(u) * f  # z
+        ), axis=-1)
+
+        '''
+            @ is a standard matrix multiplication like np.dot
+
+            [..., None] (or equivalently [..., np.newaxis]) adds an extra dimension along the last axis of the array.
+            (c2w[:3, :3] @ dirs[..., None]) is [400, 400, 3, 1], squeeze(-1) removes the last dimension
+
+            All other “leading” dimensions (e.g. (H, W)) are treated as batch dimensions and are broadcast accordingly.
+
+            When we talk about matrix multiplication with multidimensional arrays, NumPy will treat all dimensions before
+            the last two as “batch” (or “batching”) dimensions. It effectively performs the matrix multiplication on each 
+            slice of the array along those leading dimensions. For example, a shape (H, W, 3, 3) multiplied by a shape 
+            (H, W, 3, 1) means NumPy does (3×3) @ (3×1) for each of the (H, W) positions, giving a (H, W, 3, 1) result.
+        '''
+        dirs = (c2w[:3, :3] @ dirs[..., None]).squeeze(-1)
+
+        # np.linalg.norm calculate the euclidian distance or any other measure of distance
+        # -1 means the last axis
+        dirs = dirs / np.linalg.norm(dirs, axis=-1, keepdims=True)
+
+        rays_d[i] = dirs.reshape(-1, 3) # [400, 400, 3] -> [160000, 3]
+        rays_o[i] += c2w[:3, 3] # c2w[:3, 3] is a rotation matrix
+
+    return rays_o, rays_d, target_px_values
+```
+
+### voxels/main_voxel.py
+```
+import torch
+import torch.nn as nn
+import numpy as np
+
+import os
+import imageio
+import matplotlib.pyplot as plt
+from torch.utils.data import DataLoader
+
+from dataset import get_rays
+from rendering import rendering
+from model import Voxels
+from ml_helpers import training
+
+
+batch_size = 1024
+
+o, d, target_px_values = get_rays(r'C:\Users\leosn\Desktop\NERF\fox', mode='train')
+
+dataloader = DataLoader(
+    torch.cat((torch.from_numpy(o).reshape(-1, 3),
+    torch.from_numpy(d).reshape(-1, 3),
+    torch.from_numpy(target_px_values).reshape(-1, 3)), dim=1),
+    batch_size=batch_size, 
+    shuffle=True
+)
+
+model = Voxels(nb_voxels=100, scale=1, device='cpu')
+
+img = rendering(model, torch.from_numpy(o[2]), torch.from_numpy(d[2]), 8, 12)
+
+plt.imshow(img.reshape(400, 400, 3).data.cpu().numpy())
+plt.show()
+```
+
+### voxels/ml_helpers.py
+```
+from tqdm import tqdm
+from rendering import rendering
+import torch
+
+def training(model, optimizer, scheduler, tn, tf, nb_bins, nb_epochs, data_loader, device='cpu'):
+    
+    training_loss = []
+    for epoch in (range(nb_epochs)):
+        for batch in tqdm(data_loader):
+            o = batch[:, :3].to(device)
+            d = batch[:, 3:6].to(device)
+            
+            target = batch[:, 6:].to(device)
+            
+            # Initialy the model uses random values for the voxels
+            # The model is updated by the optimizer
+            # The initial o and d are from real data
+            prediction = rendering(model, o, d, tn, tf, nb_bins=nb_bins, device=device)
+            
+            loss = ((prediction - target)**2).mean()
+            
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+            training_loss.append(loss.item())
+
+            '''
+                optimizer.zero_grad()
+
+                - Before computing a new gradient, we zero out (reset) all the gradients in the model's parameters.
+                - If we don't zero them, PyTorch would accumulate gradients from each .backward() call.
+
+                loss.backward()
+
+                - Computes the derivative of the loss with respect to each parameter in the model that has requires_grad=True.
+                - This is the actual “backpropagation” step.
+                - After this call, each parameter's .grad field holds the computed gradient.
+                
+                optimizer.step()
+
+                - Uses the gradients computed from .backward() to update the model's parameters.
+                - The exact update rule depends on the optimizer (e.g., SGD, Adam).
+                - This is where the learning actually happens.
+
+                training_loss.append(loss.item())
+
+                - loss.item() converts the loss tensor (containing a single scalar value) into a regular Python float.
+                - Appending that value to a list (here, training_loss) is a way to log or keep track of the loss as 
+                  training progresses, for later visualization or analysis.
+            '''
+            
+        scheduler.step()
+        
+        torch.save(model.cpu(), 'model_nerf')
+        model.to(device)
+        
+    return training_loss
+```
+
+### voxels/model.py
+```
+import torch
+import torch.nn as nn
+
+class Voxels(nn.Module):
+    
+    def __init__(self, nb_voxels=100, scale=1, device='cpu'):
+        super(Voxels, self).__init__()
+        # 4 [R, G, B, density]
+        # nb_voxels = nb_bins
+        # nb_voxels is the number of samples in each dimensions xyz, because it is a cube
+        self.voxels = torch.nn.Parameter(torch.rand(
+            (nb_voxels, nb_voxels, nb_voxels, 4), 
+            device=device, 
+            requires_grad=True
+        ))
+
+        '''
+            In PyTorch, any tensor you want the optimizer to update (i.e., learnable weights) needs 
+            to be registered as a Parameter in an nn.Module. By wrapping your voxel tensor 
+            with torch.nn.Parameter(...), you ensure:
+
+            - It shows up in model.parameters() – so that any optimizer (like Adam or SGD) can see and update it.
+            - It participates in autograd – PyTorch will track gradients for it and backpropagate changes through it.
+
+            If you just stored self.voxels as a regular torch.Tensor, it would not be recognized as part of the model’s 
+            trainable parameters, and thus it would remain fixed during training.
+        '''
+        
+        self.nb_voxels = nb_voxels
+        self.device = device
+        self.scale = scale
+        '''
+            The scale is the size of the cube, so if the scale is 1, the 
+            cube will have a size of 1x1x1
+            The scale is used to normalize the values of the voxels, 
+            so the values of the voxels are between -0.5 and 0.5
+
+            E.g.: If the scale is 1, betweeh -0.5 and 0.5 we have 100 voxels
+        '''
+        
+    def forward(self, xyz, d):
+        
+        x = xyz[:, 0] # [nb_rays, 3]
+        y = xyz[:, 1] # [nb_rays, 3]
+        z = xyz[:, 2] # [nb_rays, 3]
+        
+        '''
+            The scale have to be divided by 2 because the values of the voxels are between -0.5 and 0.5
+        '''
+        cond = (x.abs() < (self.scale / 2)) & (y.abs() < (self.scale / 2)) & (z.abs() < (self.scale / 2))
+        
+        indx = (x[cond] / (self.scale / self.nb_voxels) + self.nb_voxels / 2).type(torch.long)
+        indy = (y[cond] / (self.scale / self.nb_voxels) + self.nb_voxels / 2).type(torch.long)
+        indz = (z[cond] / (self.scale / self.nb_voxels) + self.nb_voxels / 2).type(torch.long)
+        
+        # (xyz.shape[0], 4) -> [R, G, B, density]
+        colors_and_densities = torch.zeros((xyz.shape[0], 4), device=xyz.device)
+        colors_and_densities[cond, :3] = self.voxels[indx, indy, indz, :3] # RGB
+        colors_and_densities[cond, -1] = self.voxels[indx, indy, indz, -1] # Density
+        
+        # return sigma/density and colors
+        # sigmoid output dimension -> [0, 1] and relu output dimension -> [0, inf]
+        # color must be between 0 and 1 and the density must be between 0 and inf
+        return torch.sigmoid(colors_and_densities[:, :3]), torch.relu(colors_and_densities[:, -1:])
+        
+    
+    def intersect(self, x, d):
+        return self.forward(x, d)
+```
+
+### voxels/rendering.py
+```
+import torch
+
+def compute_accumulated_transmittance(betas):
+    accumulated_transmittance = torch.cumprod(betas, 1)     
+    return torch.cat((torch.ones(accumulated_transmittance.shape[0], 1, device=accumulated_transmittance.device),
+                      accumulated_transmittance[:, :-1]), dim=1)
+
+def rendering(model, rays_o, rays_d, tn, tf, nb_bins=100, device='cpu', white_bckgr=True):
+    
+    t = torch.linspace(tn, tf, nb_bins).to(device) # [nb_bins]
+
+    # delta -> t_{i+1} - t_{i} = On the code (t_{i+1} - t_{-1}) + torch.tensor([1e10](very large number))
+    delta = torch.cat((t[1:] - t[:-1], torch.tensor([1e10], device=device)))
+    
+    # r(t) = o + t * d
+    x = rays_o.unsqueeze(1) + t.unsqueeze(0).unsqueeze(-1) * rays_d.unsqueeze(1) # [nb_rays, nb_bins, 3]    
+    
+    # Results of using the sigma(density) and the color function
+    # Input model.intersect -> xyz = [nb_rays, 3]
+    colors, density = model.intersect(x.reshape(-1, 3), rays_d.expand(x.shape[1], x.shape[0], 3).transpose(0, 1).reshape(-1, 3))
+    
+    colors = colors.reshape((x.shape[0], nb_bins, 3)) # [nb_rays, nb_bins, 3] [H*W, 100, 3]
+    density = density.reshape((x.shape[0], nb_bins)) # [H*W, 100]
+    
+    # T(t) = exp(- \int_{0}^{t} \sigma(r(t)) dt)
+    alpha = 1 - torch.exp(- density * delta.unsqueeze(0)) # [nb_rays, nb_bins, 1]
+        
+    weights = compute_accumulated_transmittance(1 - alpha) * alpha # [nb_rays, nb_bins] for each ray we have 100 samples
+    
+    if white_bckgr:
+        c = (weights.unsqueeze(-1) * colors).sum(1) # [nb_rays, 3]
+        weight_sum = weights.sum(-1) # [nb_rays]
+        return c + 1 - weight_sum.unsqueeze(-1)
+    else:
+        c = (weights.unsqueeze(-1) * colors).sum(1) # [nb_rays, 3]
+    
+    return c
+```

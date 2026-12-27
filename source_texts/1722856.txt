@@ -1,0 +1,541 @@
+Tensors and Dynamic neural networks in Python with strong GPU acceleration - scatter_reduce: add "none"/"last" reduction to skip atomic ops by karangehlod · Pull Request #198236 · pytorch/pytorch
+
+scatter_reduce: add "none"/"last" reduction to skip atomic ops by karangehlod · Pull Request #198236 · pytorch/pytorch · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+karangehlod
+commented
+Sep 22, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Summary
+Closes / addresses #198222.
+This PR adds reduce="none" (and its alias reduce="last") to Tensor.scatter_reduce_. When indices are known to be distinct (e.g. the output of argsort or a random permutation), all existing reductions unnecessarily go through the atomic-ops path. "none" simply overwrites the destination with the source value — no atomics, fully deterministic.
+ReductionType.h — add NONE to enum; "none" and "last" both parse to it.
+TensorAdvancedIndexing.cpp — short-circuit before the expanded-index path for NONE and call the existing scatter_stub (no atomics, no MEAN post-processing).
+cpu/ReduceUtils.h — add NONE to AT_DISPATCH_REDUCTION_TYPES macro and to init_value/update templates.
+cpu/ScatterGatherKernel.cpp, cuda/ScatterGatherKernel.cu — NONE case using existing tensor_assign functor.
+FunctionsManual.cpp — backward zeroes gradient at indexed positions (self was overwritten) and gathers grad to src; JVP is linear like sum/mean.
+_meta_registrations.py, _inductor/lowering.py, _tensor_docs.py — Python layer updated to accept "none"/"last".
+test_scatter_gather_ops.py — test_scatter_reduce_none covers all dtypes with unique indices for both include_self values, verifies the "last" alias, and checks exact values at non-indexed positions.
+Duplicate indices are documented as undefined behavior so the backward is a simple grad.scatter(dim, index, 0) / grad.gather(dim, index).
+Test plan
+python test/test_scatter_gather_ops.py TestScatterGatherDeviceCPU.test_scatter_reduce_none_cpu_float32
+python test/test_scatter_gather_ops.py TestScatterGatherDeviceCUDA.test_scatter_reduce_none_cuda_float32 (CI)
+Full CI green
+cc @jgong5 @mingfeima @XiaobingSuper @sanchitintel @ashokei @jingxu10 @aditew01 @voznesenskym @penguinwu @EikanWang @Guobing-Chen @zhuhaozhe @blzheng @wenzhe-nrv @jiayisunx @ipiszy @kadeng @muchulee8 @amjames @chauhang @aakhundov @coconutruben @jataylo
+pytorch-bot
+Bot
+commented
+Sep 22, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+PR Status: in progress
+Please address review feedback on your PR either with a code/PR description change. If a review comment is irrelevant, react with 👎 on that specific comment to reject it, and leave a short reply explaining why. The change must pass any running CI and existing failures must be classified as unrelated (see status below in this comment).
+Passing automated review does not guarantee that this PR will be merged. It still requires maintainer review and may be closed if its design or direction does not align with the project.
+To minimize iteration time, feel free to run the pr-review skill from the repo locally. To trigger a fresh automated review, make a new push or comment @pytorchbot review. To bypass automated review, please add the "no automated review" label.
+🟡 AUTOMATED REVIEW - Changes requested:
+```
+The PR adds reduce="none" and its alias "last" to scatter_reduce, which
+overwrite the destination instead of reducing into it, with eager, autograd,
+meta and inductor support. Recommendation: Request Changes. The blockers are the
+deterministic-mode failure on CUDA/XPU and the untested backward/JVP formulas;
+the unreachable NONE plumbing and the ONNX KeyError should also be fixed, and a
+maintainer should decide whether the mode (especially "last") should exist.
+```
+Findings (6):
+```
+[major] aten/src/ATen/native/TensorAdvancedIndexing.cpp:2404
+reduce="none" raises under torch.use_deterministic_algorithms(True) on CUDA and
+XPU, while "sum" and "mean" don't. The early return calls scatter_stub directly;
+scatter_cuda_kernel (cuda/ScatterGatherKernel.cu:662-664) calls
+alertNotDeterministic("scatter_cuda_") unconditionally, so deterministic-mode
+users get a RuntimeError. This bypasses the deterministic _scatter_via_index_put
+path that scatter_impl already provides for plain scatter (index_put_ with
+accumulate=false). Fix: route NONE through scatter_impl(self, dim, index, src,
+out, scatter_reduce_stub, scatter_stub) with no reduce, exactly as
+scatter_src_out does, inheriting the deterministic path and the index.numel()==0
+early exit. The PR description's "fully deterministic" claim is false on CUDA as
+written.
+
+[major] torch/csrc/autograd/FunctionsManual.cpp:7758
+The new autograd and inductor code has no tests. test_scatter_reduce_none checks
+only eager forward values; the scatter_reduce_backward branch, the JVP change
+(:7661-7662), the meta registration and the inductor lowering are all
+unexercised. Existing reductions get coverage from OpInfo variants
+(common_methods_invocations.py, variant_test_name='sum', etc.) driving
+gradcheck, gradgradcheck, forward AD, meta, vmap and inductor tests. Add a
+variant_test_name='none' OpInfo; since sample_inputs_scatter_reduce uses
+gather_variable (can produce duplicate indices), the new variant needs unique
+indices (e.g. torch.randperm-based). Also add a deterministic-mode CUDA test for
+the deterministic-mode issue.
+
+[minor] aten/src/ATen/native/ReductionType.h:7
+Most of the ReductionType::NONE plumbing is unreachable and the enum value isn't
+needed. scatter_reduce_two (TensorAdvancedIndexing.cpp:2402-2408) returns early
+for NONE, never reaching can_use_expanded_index_path, scatter_impl or
+scatter_reduce_two_stub. Dead: allow_none in scatter_impl (:2261-2262), NONE
+case in scatter_reduce_exclude_self_helper (:2166-2168), NONE cases in the
+CPU/CUDA scatter_reduce_two kernels, and all cpu/ReduceUtils.h changes. The
+AT_DISPATCH_REDUCTION_TYPES change adds an extra template instantiation per
+dtype to cpu_scatter_reduce_expanded_index and three spmm_reduce call sites,
+costing compile time and binary size. A new enumerator also exposes every other
+switch over it in- and out-of-tree, e.g. reduce_op_to_mps_string
+(mps/operations/ScatterGather.mm:368) has no NONE case or default. Simpler:
+check the string up front in scatter_reduce_two (if (reduce == "none" || reduce
+== "last")) and in the meta check, and drop the NONE enumerator, allow_none and
+every per-stub case.
+
+[minor] aten/src/ATen/native/ReductionType.h:23
+The TorchScript ONNX exporter crashes with KeyError on the new mode:
+torch/onnx/_internal/torchscript_exporter/symbolic_opset16.py:145-152 looks up
+reduce_mode[reduce], which has no "none" or "last" key. ONNX ScatterElements
+natively supports reduction="none", so add "none": "none" and "last": "none", or
+raise an explicit OnnxExporterError.
+
+(2 more not shown, see the review run)
+```
+Reviewed commit: 764d39d
+Review run
+🔗 Helpful Links
+🧪 See artifacts and rendered test results at hud.pytorch.org/pr/198236
+📄 Preview Python docs built from this PR
+📄 Preview C++ docs built from this PR
+🤖 See Auto PR Triage runs for this PR
+❓ Need help or want to give feedback on the CI? Visit the bot commands wiki
+Note: Links to docs will display an error until the docs builds have been completed.
+✅ You can merge normally! (2 Unrelated Failures)
+As of commit 764d39d with merge base 1a0b56b ():
+UNSTABLE - The following jobs are marked as unstable, possibly due to flakiness on trunk:
+inductor / unit-test / inductor-cpu-test / test (inductor_aoti_fallback, 1, 2, mt-l-x86iamx-8-64, unstable) (gh)
+test/inductor/test_aot_inductor_arrayref.py::AOTInductorTestABICompatibleCpuWithStackAllocation::test_aoti_debug_printer_codegen_cpu_with_stack_allocation
+inductor / unit-test / inductor-cpu-test / test (inductor_aoti_fallback, 2, 2, mt-l-x86iamx-8-64, unstable) (gh)
+RuntimeError: Expected to find regex "aoti_torch_tensor_to_ivalue\\(wrap_with_raii_handle_if_needed\\(reinterpret_tensor_wrapper.*tmp_aoti_torch_\\w*scaled_dot_product\\w*_input_0\\)" but did not find it
+This comment was automatically generated by Dr. CI and updates every 15 minutes.
+pytorch-bot
+Bot
+added
+ciflow/inductor
+ciflow/torchtitan
+Run TorchTitan integration tests
+module: cpu
+CPU specific problem (e.g., perf, algorithm)
+module: inductor
+labels
+Sep 22, 2026
+linux-foundation-easycla
+Bot
+commented
+Sep 22, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+The committers listed above are authorized under a signed CLA.
+✅ login: karangehlod / name: Karan Gehlod (4594b04)
+pytorch-bot
+Bot
+commented
+Sep 22, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Workflows were awaiting approval. CI has now been triggered for the ciflow labels on this PR.
+pytorch-bot
+Bot
+commented
+Sep 22, 2026
+Copy link
+Copy Markdown
+The following ciflow label(s) have been added but CI has not been triggered yet because the workflows are awaiting approval:
+ciflow/inductor
+ciflow/torchtitan
+Once a maintainer approves the workflows (scroll to the bottom of the PR page), the corresponding CI jobs will be triggered automatically. Please ping one of the reviewers if you do not have access to approve and run workflows.
+pytorchbot
+added
+the
+open source
+label
+Sep 22, 2026
+karangehlod
+commented
+Sep 22, 2026
+Copy link
+Copy Markdown
+Author
+@pytorchbot label "release notes: scatter & gather"
+pytorch-bot
+Bot
+commented
+Sep 22, 2026
+Copy link
+Copy Markdown
+Didn't find following labels among repository labels: release notes: scatter & gather
+karangehlod
+force-pushed
+the
+scatter-reduce-none-reduction
+branch
+from
+4c2dce3 to
+4594b04
+Compare
+September 22, 2026 17:49
+karangehlod
+commented
+Sep 22, 2026
+Copy link
+Copy Markdown
+Author
+@pytorchbot label "topic: not user facing"
+pytorch-bot
+Bot
+added
+the
+topic: not user facing
+topic category
+label
+Sep 22, 2026
+karangehlod
+commented
+Sep 22, 2026
+Copy link
+Copy Markdown
+Author
+@pytorchbot label "release notes: indexing"
+pytorch-bot
+Bot
+added
+the
+release notes: indexing
+label
+Sep 22, 2026
+karangehlod
+commented
+Sep 22, 2026
+Copy link
+Copy Markdown
+Author
+@pytorchbot label -r "topic: not user facing"
+pytorch-bot
+Bot
+commented
+Sep 22, 2026
+Copy link
+Copy Markdown
+❌ 🤖 pytorchbot command failed:
+```
+@pytorchbot: error: unrecognized arguments: -r
+
+usage: @pytorchbot [-h]
+                   
+                   {merge,revert,rebase,label,drci,lint,fix-lint,apply-lint,cherry-pick}
+                   ...
+```
+Try @pytorchbot --help for more info.
+karangehlod
+commented
+Sep 22, 2026
+Copy link
+Copy Markdown
+Author
+Could a maintainer please remove the topic: not user facing label? It was added by mistake — this is a user-facing new feature and release notes: indexing is the correct label.
+karangehlod
+marked this pull request as ready for review
+September 22, 2026 18:02
+karangehlod
+requested review from
+Aidyn-A,
+albanD,
+eqy,
+soulitzer and
+syed-ahmed
+as code owners
+September 22, 2026 18:02
+drisspg
+added
+the
+triaged
+This issue has been looked at a team member, and triaged and prioritized into an appropriate module
+label
+Sep 22, 2026
+karangehlod
+force-pushed
+the
+scatter-reduce-none-reduction
+branch
+from
+4594b04 to
+4f730e7
+Compare
+September 29, 2026 09:06
+scatter_reduce: add "none"/"last" reduction to skip atomic ops
+…
+764d39d
+```
+Tensor.scatter_reduce_ now accepts reduce="none" (or the alias reduce="last") as
+a non-reducing scatter: the destination at each index is simply overwritten by
+the source value. Duplicate indices are documented as undefined behavior, so the
+backward uses a simple gather/scatter-zero rather than the atomic-safe formulas
+the other reductions require.
+
+Motivation: when indices are known to be distinct (e.g. the output of argsort or
+a random permutation), every existing reduction still takes the atomic-ops path
+unnecessarily. "none" bypasses that entirely, giving a deterministic, non-atomic
+result.
+
+Suggested review order:
+
+ReductionType.h holds the new enum value and the string parsing. "none"/"last"
+are gated behind an opt-in allow_none flag rather than accepted unconditionally,
+because get_reduction_enum is shared with segment_reduce and sparse mm_reduce.
+Neither of those has a NONE path, so accepting the string there would have made
+them silently fall through to their default reduction instead of raising. Only
+the scatter_reduce call sites in TensorAdvancedIndexing.cpp pass allow_none=true.
+index_reduce is unaffected either way, since its meta function whitelists reduce
+separately.
+
+TORCH_IMPL_FUNC(scatter_reduce_two) then short-circuits NONE before the
+expanded-index path and calls the existing scatter_stub, which is already a plain
+non-atomic assign. The NONE cases added to the CPU/CUDA kernel switches and to
+the ReduceUtils helpers keep those switches exhaustive over the enum; the
+short-circuit means they are not reached today.
+
+For torch.compile, use_scatter_fallback previously routed every reduce other than
+None and "sum" to the ATen kernel, so a lowering for "none" on its own would have
+been dead code and the compiled path would have kept the fallback. Since "none"
+is semantically identical to inductor's existing no-reduction path, it now takes
+the same early return and codegens a plain non-atomic store (scatter_mode=None).
+
+FunctionsManual.cpp holds the autograd formulas: backward zeroes the gradient at
+indexed positions, since self was overwritten there, and gathers grad to src.
+JVP is linear, like sum and mean.
+
+Test Plan:
+
+```
+python test/test_scatter_gather_ops.py \
+    TestScatterGatherDeviceCPU.test_scatter_reduce_none_cpu_float32
+python test/test_scatter_gather_ops.py \
+    TestScatterGatherDeviceCPU.test_scatter_reduce_none_not_shared_with_other_reductions_cpu_float32
+```
+
+test_scatter_reduce_none covers all dtypes with unique indices for both
+include_self values, checks that "last" and "none" agree exactly, and checks
+values at both indexed and non-indexed positions.
+test_scatter_reduce_none_not_shared_with_other_reductions pins that
+segment_reduce still rejects "none"/"last". CUDA coverage comes from the same
+device-generic tests in CI.
+
+Authored with assistance from Claude Code.
+
+Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>
+```
+karangehlod
+force-pushed
+the
+scatter-reduce-none-reduction
+branch
+from
+4f730e7 to
+764d39d
+Compare
+September 30, 2026 06:53
+jansel
+commented
+Sep 30, 2026
+Copy link
+Copy Markdown
+Contributor
+@claude review these changes
+claude
+Bot
+commented
+Sep 30, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Claude finished @jansel's task in 2m 35s —— View job
+I think this needs discussion before merging. The new reduce="none" mode behaves exactly like the existing Tensor.scatter_(dim, index, src), and its autograd path isn't tested.
+Full review
+PR Review: #198236
+Summary
+The PR adds reduce="none" and an alias reduce="last" to scatter_reduce. It gives a plain overwrite scatter with no atomics, and adds matching autograd, meta and Inductor support. No REVIEW.md files apply.
+Problems found:
+The new mode repeats an operation that already exists.
+The "last" name promises behavior the code doesn't guarantee.
+A lot of the new NONE kernel code can never run.
+The autograd, forward-AD and Inductor paths have no tests.
+API Design
+The feature is the same as Tensor.scatter_. The new path in TensorAdvancedIndexing.cpp (scatter_reduce_two) just calls scatter_stub, the same kernel scatter_ uses. The new backward in FunctionsManual.cpp:7758-7763 (grad.scatter(dim, index, 0) / grad.gather(dim, index)) matches the existing scatter.src entry in tools/autograd/derivatives.yaml:1520-1523 line for line. Inductor also already lowers scatter_ through scatter_reduce_ with reduce=None, which is the path the new Inductor change reuses. include_self does nothing in this mode. As I read it, users can already get this with x.scatter_(dim, index, src), with no atomics and the same gradient formula. The PR, or Support Tensor.scatter_reduce_ with "none"/"last" reduction #198222, should explain what scatter_reduce(..., "none") offers that scatter_ doesn't. Otherwise this adds a second way to do the same thing to a public op.
+The name "last" is misleading. It suggests "last write wins" for duplicate indices, but the docs call duplicates undefined behavior, and the CUDA tensor_assign path doesn't promise any write order. Drop the alias, or make it keep its promise.
+"none" is easy to confuse with None. In torch/_inductor/lowering.py and use_scatter_fallback, reduce=None already means "plain scatter". A string "none" next to that invites confusion.
+The docs contradict themselves. In torch/_tensor_docs.py:4530, reduce is still described as "the reduction operation to apply for non-unique indices", but the new text says non-unique indices are undefined for "none". The formula section of the same docstring, and torch.scatter_reduce in _torch_docs.py, weren't updated either.
+Code Quality
+Most of the NONE plumbing can never run. scatter_reduce_two returns early for NONE before it reaches the expanded-index path or scatter_impl. So these additions never execute:
+the NONE case in scatter_reduce_exclude_self_helper (TensorAdvancedIndexing.cpp:2166)
+allow_none=use_new_options in scatter_impl (:2261)
+the NONE cases in scatter_reduce_two_cpu_kernel / scatter_reduce_two_cuda_kernel
+the NONE branches in init_value and update in cpu/ReduceUtils.h
+They also have costs:
+Adding NONE to AT_DISPATCH_REDUCTION_TYPES compiles extra NONE versions of cpu_scatter_reduce_expanded_index and all three SpmmReduceKernel.cpp dispatches. That grows the binary for code nothing calls.
+update() returning y isn't a well-defined "last" when the reduce runs in parallel.
+Other switch (ReductionType) sites still don't handle NONE, which is inconsistent: index_reduce init (TensorAdvancedIndexing.cpp:1337), cuda/Indexing.cu:1350, the MPS reduce_op_to_mps_string, and the other scatter kernels.
+A simpler design would keep NONE out of the kernel layer. For example, handle "none" in scatter_reduce_two and the meta check without adding an enum value. Or, if the enum stays, reject NONE with TORCH_INTERNAL_ASSERT at those sites instead of adding fake implementations.
+Deterministic mode is skipped. scatter_ on CUDA/XPU with torch.use_deterministic_algorithms(True) goes through _scatter_via_index_put inside scatter_impl. The new early return skips that. So scatter_reduce(..., "none") and scatter_ behave differently under deterministic mode, and the PR body's claim of "fully deterministic" only holds for unique indices.
+The new comments are too long for this repo's style. The docstring added to the scatter_reduce_ lowering in torch/_inductor/lowering.py:5256-5262 and the allow_none comment in ReductionType.h are more verbose than the surrounding code (see CLAUDE.md on keeping comments minimal).
+Testing
+The new autograd paths are untested. No scatter_reduce OpInfo variant for "none" was added in common_methods_invocations.py, unlike the existing sum/prod/mean/amax/amin variants. So the new scatter_reduce_backward branch, the forward-AD (scatter_reduce_jvp) change, and the meta and torch.compile paths never run under gradcheck or the OpInfo test suites.
+The Inductor change is untested. Nothing checks that the use_scatter_fallback / backend_reduce_str changes produce a correct, non-fallback kernel for "none" and "last" with both include_self values.
+Recommendation
+Needs Discussion. The main question is why this belongs in scatter_reduce when scatter_ already exists. If it goes ahead: drop or rename "last", remove the code that can never run, and add an OpInfo variant plus an Inductor test. The missing tests on their own would mean Request Changes.
+eqy
+removed their request for review
+October 5, 2026 20:59
+pytorch-bot
+Bot
+added
+the
+in progress
+PR is being worked on by the author, until the automated review accepts it
+label
+Oct 30, 2026
+github-actions
+Bot
+requested changes
+Oct 30, 2026
+View reviewed changes
+github-actions
+Bot
+left a comment
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Automated review of 764d39d: changes requested before human review.
+The PR adds reduce="none" and its alias "last" to scatter_reduce, which overwrite the destination instead of reducing into it, with eager, autograd, meta and inductor support. Recommendation: Request Changes. The blockers are the deterministic-mode failure on CUDA/XPU and the untested backward/JVP formulas; the unreachable NONE plumbing and the ONNX KeyError should also be fixed, and a maintainer should decide whether the mode (especially "last") should exist.
+🔴 2 blocking findings are attached to the code below.
+⚪ 4 non-blocking findings
+pytorch/aten/src/ATen/native/ReductionType.h
+Line 7
+in
+764d39d
+enum class ReductionType {MAX, MEAN, MIN, SUM, PROD, NONE};
+Most of the ReductionType::NONE plumbing is unreachable and the enum value isn't needed. scatter_reduce_two (TensorAdvancedIndexing.cpp:2402-2408) returns early for NONE, never reaching can_use_expanded_index_path, scatter_impl or scatter_reduce_two_stub. Dead: allow_none in scatter_impl (:2261-2262), NONE case in scatter_reduce_exclude_self_helper (:2166-2168), NONE cases in the CPU/CUDA scatter_reduce_two kernels, and all cpu/ReduceUtils.h changes. The AT_DISPATCH_REDUCTION_TYPES change adds an extra template instantiation per dtype to cpu_scatter_reduce_expanded_index and three spmm_reduce call sites, costing compile time and binary size. A new enumerator also exposes every other switch over it in- and out-of-tree, e.g. reduce_op_to_mps_string (mps/operations/ScatterGather.mm:368) has no NONE case or default. Simpler: check the string up front in scatter_reduce_two (if (reduce == "none" || reduce == "last")) and in the meta check, and drop the NONE enumerator, allow_none and every per-stub case.
+pytorch/aten/src/ATen/native/ReductionType.h
+Line 23
+in
+764d39d
+} else if (allow_none && (reduce == "none" || reduce == "last")) {
+The TorchScript ONNX exporter crashes with KeyError on the new mode: torch/onnx/_internal/torchscript_exporter/symbolic_opset16.py:145-152 looks up reduce_mode[reduce], which has no "none" or "last" key. ONNX ScatterElements natively supports reduction="none", so add "none": "none" and "last": "none", or raise an explicit OnnxExporterError.
+pytorch/torch/_tensor_docs.py
+Line 4530
+in
+764d39d
+reduce (str): the reduction operation to apply for non-unique indices
+The documentation is incomplete for the new mode. The opening paragraph of the scatter_reduce_ docstring (torch/_tensor_docs.py:4495-4496) still lists only the five original reductions. The reduce argument is still described as "the reduction operation to apply for non-unique indices", but the new mode requires unique indices. include_self is silently ignored for "none", and neither the docs nor any argument check says so.
+pytorch/torch/_tensor_docs.py
+Line 4531
+in
+764d39d
+(:obj:`"sum"`, :obj:`"prod"`, :obj:`"mean"`, :obj:`"amax"`, :obj:`"amin"`,
+Needs maintainer decision: the new mode duplicates Tensor.scatter_, and the "last" alias promises behaviour the implementation doesn't give. With distinct indices, scatter_reduce_(dim, index, src, "none") equals the existing scatter_(dim, index, src), which already uses no atomics; this adds a second public spelling that would become part of the core-tagged scatter_reduce.two contract. "last" suggests last-write-wins for duplicates, but docs say duplicate behaviour is undefined and on CUDA write order is nondeterministic; two names for one mode also goes against having a single way to do things. If the feature stays, drop "last".
+Please address the findings and push; a new commit normally gets a fresh automated review.
+This review is AI-generated and advisory. Each new automated review replaces the previous one.
+Comment thread
+aten/src/ATen/native/TensorAdvancedIndexing.cpp
+// "none"/"last": no reduction, just overwrite; avoids atomic ops entirely
+if (op == ReductionType::NONE) {
+if (index.numel() > 0) {
+scatter_stub(
+github-actions
+Bot
+Oct 30, 2026
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+🔴 reduce="none" raises under torch.use_deterministic_algorithms(True) on CUDA and XPU, while "sum" and "mean" don't. The early return calls scatter_stub directly; scatter_cuda_kernel (cuda/ScatterGatherKernel.cu:662-664) calls alertNotDeterministic("scatter_cuda_") unconditionally, so deterministic-mode users get a RuntimeError. This bypasses the deterministic scatter_via_index_put path that scatter_impl already provides for plain scatter (index_put with accumulate=false). Fix: route NONE through scatter_impl(self, dim, index, src, out, scatter_reduce_stub, scatter_stub) with no reduce, exactly as scatter_src_out does, inheriting the deterministic path and the index.numel()==0 early exit. The PR description's "fully deterministic" claim is false on CUDA as written.
+Comment thread
+torch/csrc/autograd/FunctionsManual.cpp
+Tensor grad_distributed = grad / N_to_distribute;
+grad_self = (self == result) * grad_distributed;
+grad_src = (src == value) * grad_distributed.gather(dim, index);
+} else if (reduce == "none" || reduce == "last") {
+github-actions
+Bot
+Oct 30, 2026
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+🔴 The new autograd and inductor code has no tests. test_scatter_reduce_none checks only eager forward values; the scatter_reduce_backward branch, the JVP change (:7661-7662), the meta registration and the inductor lowering are all unexercised. Existing reductions get coverage from OpInfo variants (common_methods_invocations.py, variant_test_name='sum', etc.) driving gradcheck, gradgradcheck, forward AD, meta, vmap and inductor tests. Add a variant_test_name='none' OpInfo; since sample_inputs_scatter_reduce uses gather_variable (can produce duplicate indices), the new variant needs unique indices (e.g. torch.randperm-based). Also add a deterministic-mode CUDA test for the deterministic-mode issue.
+sumnlikeshane
+mentioned this pull request
+Dec 13, 2026
+[Autograd] Incorrect amin/amax gradients in scatter_reduce and index_reduce with include_self=False
+#209400
+Open
+nlgranger
+commented
+Dec 14, 2026
+Copy link
+Copy Markdown
+@karangehlod do you think you can rebase and complete your PR ?
+This branch has not been deployed
+No deployments
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+ciflow/inductor
+ciflow/torchtitan
+Run TorchTitan integration tests
+in progress
+PR is being worked on by the author, until the automated review accepts it
+module: cpu
+CPU specific problem (e.g., perf, algorithm)
+module: inductor
+open source
+release notes: indexing
+topic: not user facing
+topic category
+triaged
+This issue has been looked at a team member, and triaged and prioritized into an appropriate module
+5 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

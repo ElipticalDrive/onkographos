@@ -1,0 +1,181 @@
+A CUDA stream is an in-order queue of GPU ops. Overlap H→D, kernels, and D→H across streams — and avoid the legacy default-stream fences between blocking streams in one context.
+
+CUDA Streams: Asynchronous Execution and Concurrency | Abhik Sarkar
+Skip to main content
+CUDA Streams: Asynchronous Execution and Concurrency
+A CUDA stream is an in-order queue of GPU ops. Overlap H→D, kernels, and D→H across streams — and avoid the legacy default-stream fences between blocking streams in one context.
+Why the GPU waits between copies
+Nsight shows H→D, then a kernel, then D→H, then the same three bars again. SMs sit idle while the copy engine works. The copy engine sits idle while SMs work. Nothing is “wrong” with the kernel. The schedule never puts independent engines to work at the same time.
+A CUDA stream is an in-order queue of GPU work: kernels, memcpys, events. Same stream → serial. Different streams → the hardware may run phases together if they need different engines (or spare SM capacity).
+Four chunks in twelve steps or six
+Give each copy and each kernel one unit of time. Assume one engine for each copy direction, enough compute capacity to run one kernel at a time, and independent buffers for the chunks. These are the assumptions behind the timeline below.
+One stream. Each chunk takes three steps. For N chunks that’s 3N steps, or 12 for four chunks.
+Four streams. The first result still takes three steps. By then the GPU can copy the next input, run the current kernel and return the previous output together. In this ideal schedule each result after the first takes one more step. Four chunks finish in 3 + 3 = 6 steps. For N chunks and enough streams, the total including startup and drain is N + 2.
+Try two streams next. The first stream has to finish its output copy before it can begin the next input copy. That extra dependency stretches the four-chunk schedule to seven steps.
+Helpful background
+CUDA contexts
+Follow resource ownership, current-context binding, primary contexts and lifecycle boundaries.
+Read alongsideOpen full page
+Where the three stages overlap
+Change the stream count for the same four chunks and watch H→D · kernel · D→H fill in.
+Stream pipeline
+1 · default2 streams4 streams
+12u
+wall time · 4 chunks · serial baseline
+engines 33%
+t0 · now 1/3
+Hardware engines (not stream lanes) · hollow = idle engines while one phase runs
+H→D
+kernel
+D→H
+Stream pipeline example
+```
+cudaMemcpy(d, h, n, H2D);        // one queuemyKernel<<<g,b>>>(...);          // default streamcudaMemcpy(out, d, n, D2H);      // then next chunk
+```
+One stream: only one engine can run this chunk’s next phase. The other two sit hollow until the FIFO advances.
+One in-order queue means phases of chunk N+1 cannot start until chunk N finishes. Copy engines and SMs take turns — the authored model fills one of three engine slots at a time.
+C++
+```
+// Async API + explicit stream — the building blocks
+cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, stream);
+myKernel<<<grid, block, 0, stream>>>(args);
+cudaMemcpyAsync(host, dst, bytes, cudaMemcpyDeviceToHost, stream);
+```
+Kernel launch is already asynchronous with respect to the host. Overlap depends on which stream you pass and whether the host buffer is pinned.
+How the legacy default stream orders other work
+In legacy mode, a bare cudaMemcpy or myKernel<<<g,b>>> uses the legacy default stream. It waits for work already queued in blocking streams in that context. Later work in those streams waits for the legacy operation. Streams created with cudaStreamNonBlocking and streams in other contexts are outside that implicit ordering rule.
+You can create four non-default streams and still open a gap among blocking streams in one context with one forgotten synchronous memcpy.
+Default stream trap · same-context blocking streams
+stray defaultexplicit only
+4u stall
+units frozen by one default-stream op
+issuing
+t0
+Stream activity · amber = default-stream work (peers idle)
+stream 0
+stream 1
+stream 2
+default
+Default-stream example
+```
+kernel<<<g,b,0,s0>>>(...);   // non-default OKcudaMemcpy(d, h, n, H2D);    // DEFAULT — trap// s0/s1 wait until default drains
+```
+Streams look healthy… until one host call without a stream lands on the default queue.
+The legacy default stream implicitly synchronizes with blocking streams in the same context. A legacy cudaMemcpy (or any default-stream kernel) orders work across those blocking streams. cudaStreamNonBlocking streams and other contexts are exempt.
+Which operation needs to wait?
+Eventually the host needs to ask “is it done?” Use the lightest tool that fits.
+CallWhat waits?
+cudaDeviceSynchronize()The host thread waits for earlier work across the current context.
+cudaStreamSynchronize(s)The host thread waits for preceding work in s.
+cudaStreamQuery(s)The host checks completion without waiting for the stream.
+cudaStreamWaitEvent(s, done, 0)Future work in s waits for the work captured by done. The host can keep submitting work.
+C++
+```
+cudaEvent_t done;
+cudaEventCreate(&done);
+
+myKernel<<<grid, block, 0, streamA>>>(d_data);
+cudaEventRecord(done, streamA);
+
+// streamB waits on GPU work, not on the host thread
+cudaStreamWaitEvent(streamB, done, 0);
+consumerKernel<<<grid, block, 0, streamB>>>(d_data);
+cudaEventDestroy(done);  // the queued wait remains in effect
+```
+The consumer waits only for work recorded by done. Work added to streamA after that recording can continue independently. For GPU timing, record two timing-enabled events around the work, wait for the stop event to complete, then call cudaEventElapsedTime. The interval can include work from other streams.
+Four ways to lose overlap
+With the same streams idea, there are four ways people accidentally kill concurrency.
+Stream pitfalls
+pinneddefaultalloccount
+Trap
+Pageable host buffer
+A pageable buffer may force the driver to stage the data in pinned memory or wait for the stream. Check the trace for a blocked host thread.
+sync
+Fix
+cudaMallocHost / pin
+True async H→D/D→H. DMA can run while kernels and the host keep going.
+Streams only buy concurrency the hardware can honor. Pageable “async”, default-stream fences, and sync allocs are the three ways people invent serialization without meaning to.
+Stream priorities
+C++
+```
+int lo, hi;
+cudaDeviceGetStreamPriorityRange(&lo, &hi);
+cudaStream_t hot;
+cudaStreamCreateWithPriority(&hot, cudaStreamNonBlocking, hi);
+```
+The smaller number in the priority range is the higher priority. For a latency-sensitive inference stream beside bulk training, hi asks CUDA to favor pending compute work when it can. It neither preempts a running kernel nor guarantees which launch goes next. The current implementation leaves host-to-device and device-to-host copy priorities unchanged.
+PyTorch
+python
+```
+import torch
+
+s1 = torch.cuda.Stream()
+s2 = torch.cuda.Stream()
+
+with torch.cuda.stream(s1):
+    a = torch.randn(1024, 1024, device='cuda')
+    b = a @ a.T
+
+s2.wait_stream(s1)
+with torch.cuda.stream(s2):
+    c = b.softmax(dim=-1)
+    b.record_stream(s2)  # protect b storage until this consumer finishes
+
+torch.cuda.synchronize()
+```
+On non-default streams, you establish producer/consumer order with wait_stream or events. Here s2.wait_stream(s1) orders the softmax after production of b. Allocation lifetime is separate: b.record_stream(s2) prevents allocator reuse while the consumer is pending. Retaining the storage until an explicit completion wait is an alternative. The allocator does not infer arbitrary data dependencies, and record_stream does not create an execution dependency. Custom CUDA ops must use the current PyTorch stream or establish equivalent explicit dependencies.
+Putting four streams to work
+Never leave critical path work on the legacy default stream — explicit streams (or per-thread default) everywhere you care about overlap.
+Pin host memory for cudaMemcpyAsync — pageable “async” is often a silent sync tax.
+Pipeline H→D / kernel / D→H with 2–4 streams first. Measure before trying sixteen.
+Prefer events and stream waits over cudaDeviceSynchronize in production loops.
+Keep allocs out of the hot path — pool or cudaMallocAsync; setup-time malloc only.
+Here h[i] and out[i] are pinned host buffers. Each chunk has a separate device buffer d[i]. Keep the buffers alive until their streams finish and check each CUDA return value in application code.
+C++
+```
+cudaStream_t streams[4];
+for (int i = 0; i < 4; i++)
+  cudaStreamCreateWithFlags(&streams[i], cudaStreamNonBlocking);
+
+for (int i = 0; i < nChunks; i++) {
+  auto s = streams[i % 4];
+  cudaMemcpyAsync(d[i], h[i], bytes, cudaMemcpyHostToDevice, s);
+  kernel<<<grid, block, 0, s>>>(d[i]);
+  cudaMemcpyAsync(out[i], d[i], bytes, cudaMemcpyDeviceToHost, s);
+}
+for (int i = 0; i < 4; i++) {
+  cudaStreamSynchronize(streams[i]);
+  cudaStreamDestroy(streams[i]);
+}
+```
+When streams are the wrong tool
+Multi-process GPU sharing → CUDA MPS, not more streams in one process.
+Cross-device work → NCCL / peer memcpy; streams do not cross devices.
+One long kernel, nothing to overlap → fix the kernel; streams only hide independent latency.
+Streams keep the GPU fed. Get the compute right first, then stop wasting engines between phases.
+Further reading
+CUDA default-stream synchronization rules — blocking, non-blocking and per-thread defaults
+CUDA C++ Programming Guide — Streams — official semantics
+CUDA Best Practices — Concurrent Execution — overlap patterns
+PyTorch CUDA semantics — streams, events, memory
+CUDA stream management, event management and copy synchronization specify the guarantees behind the examples.
+Related concepts
+GPU & High-Performance Computing
+CUDA Contexts: Ownership, Current Stack, Isolation
+Deep dive into the CUDA context object: control vs data plane, inventory (memory, modules, streams, events, graphs), push/pop/setCurrent stacks, primary retain/release, flags and limits, isolation, cost, and traps.
+GPU & High-Performance Computing
+CUDA Context vs Streams vs MPS: Which Layer Fixes What
+Decision map for CUDA: a context is per-process GPU state, a stream is an in-order queue inside a context, and MPS co-schedules work across client contexts on Volta+. Pick the layer that matches the problem.
+GPU & High-Performance Computing
+CUDA Multi-Process Service (MPS): Concurrent Client Contexts
+Why ordinary multi-process CUDA time slicing can leave SMs idle, how Volta+ MPS co-schedules separate client contexts, execution-resource caps, and when to choose MPS or MIG.
+GPU & High-Performance Computing
+NVIDIA Device Files in /dev/
+How /dev/nvidia*, nvidiactl, nvidia-uvm, and DRI nodes map major/minor numbers to the driver, what CUDA opens first, and the minimum mount set for containers.
+GPU & High-Performance Computing
+NVIDIA vs AMD for Deep Learning: CUDA vs ROCm and the Datacenter Accelerators
+NVIDIA vs AMD for deep learning compared at both layers: the CUDA vs ROCm software moat, the microarchitecture (warp vs wavefront, SM vs CU, Tensor vs Matrix Cores), and the datacenter accelerators (H100/H200/B200 vs MI300X/MI325X).
+GPU & High-Performance Computing
+Flynn's Classification: Taxonomy of Computer Architectures
+Flynn's Classification explained — SISD, SIMD, MISD, MIMD with interactive architecture explorer, SIMD evolution from MMX to AMX, branch divergence visualization, and workload-architecture throughput comparison.
+Mastodon

@@ -1,0 +1,262 @@
+--- v003.md
++++ v004.md
+@@ -1,95 +1,197 @@
+ # Slab-based Raycasting
+ 
+-Also called: Slab-based Raycaster
++Also called: Image-order bricking, Slab-based Raycaster
+ 
+ ## Overview
+-Slab-based raycasting is a CUDA GPU optimization for direct volume rendering that caches sampled voxels in shared memory as slabs to improve performance when volume data is accessed multiple times, such as for gradient calculation in Phong lighting [S1, unofficial]. It sets itself apart from basic raycasting by trading increased shared memory overhead and reduced early ray termination granularity for cache hits on repeated voxel access [S1, unofficial]. Unlike hardware texture caches, which benefit from large viewports where adjacent rays hit the same voxels, the slab cache is most efficient when the data set resolution is high compared to the viewport size [S1, unofficial].
++Slab-based raycasting is a CUDA-specific acceleration technique for direct volume rendering that groups rays into rectangular screen regions (slabs) to cache sampled voxel data in shared memory [S1]. It solves the performance bottleneck of gradient calculation for lighting models (e.g., Phong) by reusing samples for adjacent rays, distinguishing itself from hardware texture caching by being most effective when the volume resolution is high relative to the viewport size [S1][S2, unofficial].
+ 
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Input:** Volume dataset, ray origin and direction per pixel, thread block configuration ($bs_x, bs_y$), and slab depth ($sd$) [S1, unofficial].
+-*   **Output:** Rendered image with lighting applied [S1, unofficial].
++*   **Input:** 3D volume texture, camera parameters (view plane, projection type), thread block dimensions ($bs_x, bs_y$), slab depth parameter ($sd$).
++*   **Output:** Rendered image pixels with lighting and compositing applied.
+ 
+ **Data Structures:**
+-*   **Shared Memory Cache:** A contiguous block storing $bs_x \times bs_y \times sd$ sampled voxels [S1, unofficial].
+-*   **Voxel Layout:** The cache stores voxel values and gradients for the slab [G].
++*   **Shared Memory Cache:** A 3D array of size $bs_x \times bs_y \times sd$ storing sampled voxel values (color/opacity) [S1][S2, unofficial].
++    *   Dimensions: $bs_x$ (threads in x-dimension), $bs_y$ (threads in y-dimension), $sd$ (samples per ray) [S1][S2, unofficial].
++    *   Total size: $bs_x \times bs_y \times sd \times \text{sizeof(sample)}$ [S1][S2, unofficial].
++    *   Layout: Rays with the same distance to the camera lie on the same slice (z-dimension) in the cache [S1].
+ 
+ **Parameters:**
+-*   $bs_x, bs_y$: Thread block dimensions [S1, unofficial].
+-*   $sd$: Slab depth (number of voxels along the ray stored in the cache) [S1, unofficial].
+-*   $sd_{opt}$: Optimal slab depth, which depends on the specific dataset [S1, unofficial].
++*   $bs$: Thread block size ($bs_x \times bs_y$). Influences shared memory usage and occupancy [S2, unofficial].
++*   $sd$: Slab depth. Controls the number of samples written into the cache per ray simultaneously [S1][S2, unofficial]. Optimal value $sd_{opt}$ depends on the dataset [S1][S2, unofficial].
++*   Typical Values: On GTX 280, optimal configurations often approach the 16 kB shared memory limit (e.g., 15,360 bytes for $bs=16\times30, sd=16$) [S1][S2, unofficial].
+ 
+ **Algorithm Steps:**
+-1.  **Block Initialization:** Each thread in the block determines its ray parameters and calculates the spatial extent of the current slab along the ray [G].
+-2.  **Slab Fetch:** Threads cooperatively fetch $bs_x \times bs_y \times sd$ sampled voxels from global memory into the shared memory cache [S1, unofficial].
+-3.  **Border Handling:** Additional border voxels may be fetched to handle gradient calculations at the edges of the slab, introducing overhead [S1, unofficial].
+-4.  **Synchronization:** All threads synchronize to ensure the slab is fully loaded into shared memory before processing begins [G].
+-5.  **Ray Casting Loop:** Threads iterate through the slab depth $sd$ [S1, unofficial]. For each step, they read the voxel value and gradient from shared memory, compute lighting (e.g., Phong), and perform volume integration [S1, unofficial].
+-6.  **Early Termination Check:** The ray checks for termination [S1, unofficial]. Only complete slabs can be terminated, not individual rays, which reduces efficiency for solid data [S1, unofficial].
+-7.  **Next Slab:** If the ray has not terminated and more volume remains, the block fetches the next slab into shared memory and repeats steps 2–6 [G].
+-8.  **Write Output:** The final accumulated color and opacity are written to global memory [G].
++
++1.  **Start Point Preprocessing:**
++    *   To ensure correct gradient calculation, all ray start points in a slab must have the same distance to the camera [S1].
++    *   Threads in a block use shared memory and synchronization to find the minimum camera distance among all rays in the slab [S1].
++    *   Each ray's start point is adjusted to this minimum distance [S1].
++    *   **Pitfall:** If the view plane is not parallel to a side of the proxy geometry cube, rays have different distances, causing incorrect gradients [S1]. This alignment step solves that [S1].
++    *   **Boundary Check:** Before each 3D texture fetch, check if texture coordinates lie outside $[0,1]^3$ due to modified start points [S1].
++
++2.  **Main Loop Part 1 (Cache Fill):**
++    *   Traverse the ray from the start point.
++    *   Write up to $sd$ samples into the shared memory cache [S1].
++    *   Rays with the same distance to the camera occupy the same slice in the cache [S1].
++    *   **Border Handling:** For rays adjacent to the slab boundary, execute only Part 1 to write samples into the cache for inner rays' gradient calculation [S1]. This prevents grid pattern artifacts caused by gradient discontinuities [S1][S2, unofficial].
++
++3.  **Synchronization:**
++    *   Perform a thread barrier synchronization (`__syncthreads()`) after filling the cache to ensure all samples are available [S1].
++
++4.  **Main Loop Part 2 (Lighting and Compositing):**
++    *   Traverse the ray again, starting from the beginning [S1].
++    *   Read samples directly from shared memory instead of the texture [S1].
++    *   Apply lighting and compositing using the cached samples [S1].
++
++5.  **Gradient Calculation:**
++    *   Calculate gradients in eye space using adjacent samples [S1].
++    *   Neighbors are taken from:
++        *   Top, left, bottom, right rays on the same slice (same camera distance) [S1].
++        *   Next and previous samples on the current ray [S1].
++    *   Transform gradients from eye space to object space for lighting [S1].
++    *   **Pitfall:** Gradients computed from slab data are less exact than those from basic raycasting [S1][S2, unofficial].
++
++6.  **Early Ray Termination (ERT):**
++    *   ERT is less efficient because only complete slabs can be terminated, not individual rays [S1][S2, unofficial].
++    *   Determine if *all* rays in the slab have reached the required alpha threshold before terminating further traversal [S1].
++    *   Use a flag in shared memory for synchronization to check the status of all rays [S1].
+ 
+ **Pseudocode:**
++
+ ```python
+-def slab_raycast(ray_origin, ray_direction, volume_data, bs_x, bs_y, sd, step_size):
+-    # Shared memory cache: bs_x * bs_y * sd sampled voxels
+-    shared_voxels = [0.0] * (bs_x * bs_y * sd)
+-    shared_grads = [0.0] * (bs_x * bs_y * sd * 3)
++# Shared memory declaration (conceptual)
++# __shared__ float cache[BS_X][BS_Y][SD];
++# __shared__ float min_dist;
++# __shared__ int termination_flag;
++
++def slab_based_raycasting(thread_id, block_id, volume_texture, bs_x, bs_y, sd):
++    # 1. Start Point Preprocessing
++    # Find minimum distance to camera for all rays in the block
++    my_dist = get_ray_start_distance(thread_id)
++    min_dist = reduce_min(my_dist) # Using shared memory reduction
+     
+-    current_slab_t = 0.0
+-    tid = 0  # Thread index within block
++    # Adjust start point to minimum distance
++    adjusted_start = adjust_start_point(thread_id, min_dist)
+     
+-    # 1. Cooperative fetch into shared memory
++    # 2. Main Loop Part 1: Fill Cache
++    # Traverse ray and fill cache with 'sd' samples
+     for i in range(sd):
+-        t = current_slab_t + i * step_size
+-        pos = [ray_origin[d] + ray_direction[d] * t for d in range(3)]
+-        global_idx = volume_index(pos)
+-        shared_voxels[tid * sd + i] = volume_data[global_idx]
+-        shared_grads[(tid * sd + i) * 3 : (tid * sd + i) * 3 + 3] = compute_gradient(volume_data, global_idx)
++        sample_pos = get_sample_position(adjusted_start, i)
+         
+-    # 2. Synchronize block
+-    # __syncthreads()
++        # Check bounds to handle adjusted start points
++        if is_inside_volume(sample_pos):
++            val = texture_fetch(volume_texture, sample_pos)
++        else:
++            val = 0.0 # Or appropriate background value
++            
++        # Store in shared memory
++        cache[thread_id.x][thread_id.y][i] = val
++        
++    # 3. Synchronization
++    __syncthreads__()
+     
+-    # 3. Process slab
+-    out_color = [0.0, 0.0, 0.0]
+-    out_alpha = 0.0
++    # 4. Main Loop Part 2: Lighting and Compositing
++    # Reset ray traversal or continue from where Part 1 left off?
++    # Sources say "traversal is started from the beginning" [S1]
++    current_pos = adjusted_start
++    accumulated_color = 0.0
++    accumulated_alpha = 0.0
++    
++    # We need to iterate through the slab depth again, plus potentially more
++    # The slab cache only holds 'sd' samples. We must manage the sliding window.
++    # However, the description implies a two-pass approach over the slab.
++    # Let's assume we process the slab depth first.
++    
+     for i in range(sd):
+-        val = shared_voxels[tid * sd + i]
+-        grad = shared_grads[(tid * sd + i) * 3 : (tid * sd + i) * 3 + 3]
+-        color = phong_lighting(val, grad)
+-        alpha = transfer_function(val)
+-        out_color = [out_color[d] + color[d] * alpha * (1.0 - out_alpha) for d in range(3)]
+-        out_alpha += alpha * (1.0 - out_alpha)
+-        if out_alpha >= 0.99:
+-            break
+-            
+-    # 4. Advance slab
+-    current_slab_t += sd * step_size
++        sample_val = cache[thread_id.x][thread_id.y][i]
++        
++        # Gradient Calculation
++        # Get neighbors from same slice (same i)
++        grad_eye = calculate_gradient_eye_space(
++            cache, thread_id.x, thread_id.y, i, bs_x, bs_y
++        )
++        
++        # Transform gradient to object space
++        grad_obj = transform_gradient(grad_eye)
++        
++        # Apply Lighting (e.g., Phong)
++        light_intensity = compute_phong_lighting(sample_val, grad_obj)
++        
++        # Compositing
++        accumulated_color, accumulated_alpha = composite(
++            accumulated_color, accumulated_alpha,
++            sample_val.color, sample_val.alpha, light_intensity
++        )
++        
++        # Early Ray Termination Check
++        if accumulated_alpha > ALPHA_THRESHOLD:
++            # Check if ALL rays in slab are terminated
++            if all_rays_terminated():
++                break
++                
++    # 5. Write Result
++    write_pixel(thread_id, accumulated_color)
+ 
+-def volume_index(pos): return int(pos[0]) + int(pos[1]) * 100 + int(pos[2]) * 10000
+-def compute_gradient(data, idx): return [0.1, 0.2, 0.3]
+-def phong_lighting(val, grad): return [val * 0.8, val * 0.8, val * 0.8]
+-def transfer_function(val): return min(val * 0.1, 1.0)
++def calculate_gradient_eye_space(cache, tx, ty, i, bs_x, bs_y):
++    # Get current sample
++    current = cache[tx][ty][i]
++    
++    # Get neighbors on same slice (same i)
++    # Top (ty-1), Bottom (ty+1), Left (tx-1), Right (tx+1)
++    # Handle boundaries by checking if neighbor exists in block
++    # If neighbor is out of block, it might be in a border ray's cache
++    # or requires border handling logic described in sources [S1]
++    
++    # For simplicity, assume border rays have filled their caches for inner rays
++    top = cache[tx][ty-1][i] if ty > 0 else current
++    bottom = cache[tx][ty+1][i] if ty < bs_y-1 else current
++    left = cache[tx-1][ty][i] if tx > 0 else current
++    right = cache[tx+1][ty][i] if tx < bs_x-1 else current
++    
++    # Next and previous samples on current ray
++    next_sample = cache[tx][ty][i+1] if i+1 < sd else current
++    prev_sample = cache[tx][ty][i-1] if i > 0 else current
++    
++    # Calculate gradient vector (simplified)
++    grad_x = right - left
++    grad_y = top - bottom
++    grad_z = next_sample - prev_sample
++    
++    return (grad_x, grad_y, grad_z)
++
++def all_rays_terminated():
++    # Check shared memory flag set by all threads
++    # This requires a reduction or atomic operation
++    # Simplified: assume a shared flag is set if any ray is NOT terminated
++    # If flag is 0, all are terminated
++    return shared_termination_flag == 0
+ ```
+ 
+ **Edge Cases and Pitfalls:**
+-*   **Overhead:** For basic raycasting, caching adds 23–67% overhead because each voxel is accessed only once [S1, unofficial].
+-*   **Early Termination:** Only complete slabs can be terminated, not individual rays, leading to performance decreases with solid/non-transparent data [S1, unofficial].
+-*   **Shared Memory Limits:** The cache size is $bs_x \times bs_y \times sd$ [S1, unofficial]. For optimal configurations, this requires 15,360 bytes, close to the 16 kB maximum on older GPUs, allowing only one thread block per multiprocessor [S1, unofficial].
+-*   **Gradient Accuracy:** Gradients computed from slab data are less exact than those from direct global memory access [S1, unofficial].
++*   **Gradient Accuracy:** Gradients are less exact than basic raycasting [S1][S2, unofficial].
++*   **Grid Artifacts:** If border handling is omitted, grid patterns appear due to gradient discontinuities [S1][S2, unofficial].
++*   **ERT Efficiency:** Solid/non-transparent data suffers performance decreases because only complete slabs can be terminated [S1][S2, unofficial].
++*   **Shared Memory Limits:** High shared memory usage may limit concurrency (e.g., only one block per multiprocessor on GTX 280) [S1][S2, unofficial].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Not given in the sources. Measured overhead for basic raycasting is 23–67%, while Phong lighting achieves 12–78% speedup [S1, unofficial].
+-*   **Memory Complexity:** Not given in the sources. Shared memory usage is $bs_x \times bs_y \times sd$ voxels [S1, unofficial].
+-*   **Measured Performance:** On the GeForce GTX 280 with the `vmhead` dataset (512²×294, 16-bit) and Phong lighting at 512² viewport, slab-based raycasting achieved 67.9 fps vs 40.7 fps basic, a +78.2% speedup with block size 16×30 and slab depth 16 [S1, unofficial]. On the GeForce GTX 280 with the `engine` dataset (256²×128, 8-bit) and Phong lighting at 512² viewport, it achieved 77.1 fps vs 77.6 fps basic, a -0.6% change with block size 8×16 [S1, unofficial].
+-*   **Scaling:** Speedup decreases with increasing viewport size because larger viewports increase hardware texture cache hit rates due to spatial locality, reducing the relative benefit of the slab cache [S1, unofficial].
+-*   **Strengths:** Significant speedup for large, semi-transparent datasets with high resolution relative to viewport size, especially when lighting calculations require multiple voxel accesses [S1, unofficial].
+-*   **Limitations:** Poor performance for small, solid datasets or basic raycasting due to overhead and inefficient early termination [S1, unofficial]. Limited by shared memory size, potentially reducing occupancy [S1, unofficial].
+-*   **When to Use:** Direct volume rendering of semi-transparent, high-resolution data with Phong lighting on GPUs with sufficient shared memory [S1, unofficial].
+-*   **When Not to Use:** Basic raycasting, small solid datasets, or when early ray termination is critical for performance [S1, unofficial].
++*   **Time Complexity:** Depends on slab depth and viewport size. Overhead for basic raycasting (no lighting) is 23-67% due to cache management [S1][S2, unofficial].
++*   **Memory Complexity:** Shared memory usage is $bs_x \times bs_y \times sd$ samples [S1][S2, unofficial].
++*   **Measured Performance:**
++    *   **GTX 280, vmhead (512x512x294, 16-bit, semi-transparent):** Slab-based Phong lighting achieved 67.9 FPS vs 38.1 FPS for basic CUDA (+78.2% speedup) with $bs=16\times30, sd=16$ [S1][S2, unofficial].
++    *   **GTX 280, engine (256x256x128, 8-bit, solid):** Slab-based Phong lighting achieved 77.1 FPS vs 77.6 FPS for basic CUDA (-0.6% change) with $bs=8\times16$ [S1][S2, unofficial].
++    *   **Speedup Range:** 12-78% for large 16-bit semi-transparent datasets; performance decreases for small 8-bit solid datasets [S2, unofficial].
++*   **Scaling:** Speedup decreases with increasing viewport size because hardware texture cache hits increase with locality [S2, unofficial].
++*   **Strengths:** Significant speedup for lighting calculations on high-resolution, semi-transparent data [S1][S2, unofficial].
++*   **Limitations:** Inefficient for basic raycasting (overhead); less efficient ERT for solid data; less exact gradients [S1][S2, unofficial].
++*   **When to Use:** Direct volume rendering with lighting (Phong) on high-resolution, semi-transparent data [S1][S2, unofficial].
++*   **When Not to Use:** Basic raycasting without lighting; small, solid datasets; viewports where hardware cache locality is high [S1][S2, unofficial].
+ 
+ ## Background
+-Slab-based raycasting was developed as part of CUDA-based direct volume rendering techniques, specifically tested on the GeForce GTX 280 [S1, unofficial]. It was designed to address the inefficiency of repeated volume data access for lighting calculations by leveraging shared memory [S1, unofficial]. The method is particularly relevant for medical imaging applications, where data sets typically have high resolution and are semi-transparent [S1, unofficial].
++*   **Origin:** Introduced in the paper "An Advanced Volume Raycasting Technique Using GPU Stream Processing" [S1][S2, unofficial].
++*   **History:** Developed as an alternative to object-order bricking, which was problematic for CUDA due to limited shared memory and difficult ray setup for individual bricks [S1]. It leverages the CUDA architecture's shared memory for image-order processing [S1].
++*   **Usage:** Designed for direct volume rendering, particularly useful for semi-transparent data [S2, unofficial].
+ 
+ ## Sources
+-[S1] SCITEPRESS - SCIENCE AND TECHNOLOGY PUBLICATIONS, https://www.scitepress.org/PublishedPapers/2010/28432/, fetched 2026-10-27 (unofficial)+[S1] AN ADVANCED VOLUME RAYCASTING TECHNIQUE USING GPU STREAM PROCESSING, https://pdfs.semanticscholar.org/102e/328f78bd5f5f07b13b172fae5f6cf58c818e.pdf, fetched 2026-10-26
++[S2] SCITEPRESS - SCIENCE AND TECHNOLOGY PUBLICATIONS, https://www.scitepress.org/PublishedPapers/2010/28432/, fetched 2026-10-27 (unofficial)

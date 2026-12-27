@@ -1,0 +1,156 @@
+--- v009.md
++++ v010.md
+@@ -8,6 +8,6 @@
+ ## How it works
+ **Inputs and Outputs**
+-- **Inputs**: Camera position, load distance, unload distance, chunk size, thread pool configuration [S1, unofficial].
+-- **Outputs**: A set of active chunks in the world map, serialized data for unloaded chunks, and rendered meshes for active chunks [S1, unofficial].
++- **Inputs**: Camera position, load distance, unload distance, chunk size, and thread pool configuration [S1, unofficial].
++- **Outputs**: A set of active chunks in the world map and rendered meshes for active chunks [S1, unofficial].
+ 
+ **Data Structures**
+@@ -57,7 +57,6 @@
+        - Serialize the chunk if it has been modified [S1, unofficial].
+        - Return the chunk to the dealer [S1, unofficial].
+-     - If locked fails (chunk is in use):
+-       - Push the chunk back to an `undeleted` list [S1, unofficial].
+-       - Re-queue it to `toDelete` for retry in the next frame [S1, unofficial].
++     - If locking fails (chunk is in use):
++       - Push the chunk back to an `undeleted` list, then back to `toDelete` for retry in the next frame [S1, unofficial].
+ 
+ 3. **Thread Loop (Worker Threads)**
+@@ -103,5 +102,5 @@
+ class Chunk:
+     def __init__(self, pos, manager):
+-        self.pos = pos
++        self.pos = pos  # 2D grid coordinates (x, y)
+         self.voxel_map = None
+         self.light_map = None
+@@ -113,5 +112,5 @@
+ 
+     def generate_voxel_map(self):
+-        # [G] Generate voxel data using fractal Brownian motion noise with octaves, frequency, amplitude, lacunarity, and persistence
++        # [G] Generate voxel data using fractal Brownian motion noise with octaves, frequency=1.0, amplitude=1.0, lacunarity=2.0, persistence=0.5
+         self.voxel_map = [0] * (16 ** 3)
+ 
+@@ -125,5 +124,5 @@
+ 
+ class ChunkManager:
+-    def __init__(self, num_threads=1):
++    def __init__(self, num_threads=1, load_distance=10, unload_distance=8, chunk_size=16):
+         self.chunks = {}
+         self.map_mutex = threading.Lock()
+@@ -131,9 +130,11 @@
+         self.condition = threading.Condition(self.map_mutex)
+         self.to_delete = []
+-        self.undeleted = []
+         self.should_terminate = False
+         self.camera_pos = (0.0, 0.0, 0.0)
++        self.load_distance = load_distance
++        self.unload_distance = unload_distance
++        self.chunk_size = chunk_size
+         self.threads = []
+-        
++
+         for _ in range(num_threads):
+             t = threading.Thread(target=self.worker_loop)
+@@ -149,5 +150,5 @@
+                     break
+                 chunk = self.task_queue.get()
+-            
++
+             if chunk is None:
+                 break
+@@ -157,16 +158,13 @@
+                     if chunk.pos not in self.chunks:
+                         continue
+-                
++
+                 if chunk.voxel_map is None:
+                     chunk.generate_voxel_map()
+-                
++
+                 chunk.state = ChunkState.BlockArrayInitialized
+-                
+                 chunk.generate_light_map()
+                 chunk.state = ChunkState.LightMapGenerated
+-                
+                 self.regenerate_neighbor_meshes(chunk)
+                 chunk.build_mesh()
+-                
+                 chunk.state = ChunkState.MeshBuilt
+                 chunk.state = ChunkState.Ready
+@@ -178,16 +176,19 @@
+     def world_to_chunk(self, world_pos):
+         # [G] Convert world coordinates to chunk grid coordinates
+-        return (world_pos[0] // 16, world_pos[1] // 16)
++        return (world_pos[0] // self.chunk_size, world_pos[1] // self.chunk_size)
+ 
+     def chunk_distance(self, chunk_pos):
+         # [G] Calculate Euclidean distance from camera to chunk center
+-        center = (chunk_pos[0] * 16.0, chunk_pos[1] * 16.0, 0.0)
+-        return math.sqrt((center[0] - self.camera_pos[0])**2 + (center[1] - self.camera_pos[1])**2 + (center[2] - self.camera_pos[2])**2)
++        center = (chunk_pos[0] * self.chunk_size + self.chunk_size / 2.0,
++                  chunk_pos[1] * self.chunk_size + self.chunk_size / 2.0, 0.0)
++        return math.sqrt((center[0] - self.camera_pos[0])**2 +
++                         (center[1] - self.camera_pos[1])**2 +
++                         (center[2] - self.camera_pos[2])**2)
+ 
+     def update_queue(self, camera_pos):
+         self.camera_pos = camera_pos
+         chunk_pos_center = self.world_to_chunk(camera_pos)
+-        load_range = int(LOAD_DISTANCE)
+-        
++        load_range = int(self.load_distance)
++
+         with self.map_mutex:
+             for i in range(-load_range, load_range + 1):
+@@ -195,9 +196,9 @@
+                     chunk_pos = (chunk_pos_center[0] + i, chunk_pos_center[1] + j)
+                     dist = self.chunk_distance(chunk_pos)
+-                    threshold = LOAD_DISTANCE * CHUNK_SIZE
+-                    
++                    threshold = self.load_distance * self.chunk_size
++
+                     if dist >= threshold:
+                         continue
+-                    
++
+                     if chunk_pos not in self.chunks:
+                         new_chunk = Chunk(chunk_pos, self)
+@@ -208,25 +209,27 @@
+ 
+     def unload_chunks(self):
+-        unload_range = int(UNLOAD_DISTANCE)
+         to_delete = []
+-        
++        undeleted = []
++
+         with self.map_mutex:
+             for pos, chunk in list(self.chunks.items()):
+                 dist = self.chunk_distance(pos)
+-                threshold = UNLOAD_DISTANCE * CHUNK_SIZE
+-                
++                threshold = self.unload_distance * self.chunk_size
++
+                 if dist >= threshold:
+                     to_delete.append(chunk)
+                     del self.chunks[pos]
+-        
++
+         for chunk in to_delete:
+             acquired = chunk.mutex.acquire(blocking=False)
+             if acquired:
+                 # [G] Serialize chunk data to disk if modified
+-                chunk.manager.return_to_dealer(chunk)
++                self.return_to_dealer(chunk)
+                 chunk.mutex.release()
+             else:
+-                self.undeleted.append(chunk)
+-                to_delete.append(chunk)
++                undeleted.append(chunk)
++
++        # Re-queue undeleted chunks to to_delete for retry in the next frame
++        self.to_delete = undeleted
+ 
+     def return_to_dealer(self, chunk):

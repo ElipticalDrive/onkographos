@@ -1,0 +1,178 @@
+--- v005.md
++++ v006.md
+@@ -1,83 +1,122 @@
+ # Ray Compaction
++
++Also called: SDF Ray Compaction
++
+ ## Overview
+-Ray Compaction is a parallel primitive that filters a list of active rays by removing terminated ones and compacting the survivors into a dense, contiguous buffer [S1, unofficial]. It solves the problem of sparse ray lists, ensuring subsequent processing stages operate only on valid rays [G]. It sets itself apart from siblings like [Ray Buffer Reordering](4073-ray-buffer-reordering.md) by serving as a foundational atomic-indexing step, whereas [In-Kernel Stream Compaction (InK-Compact)](6991-in-kernel-stream-compaction-ink-compact.md) avoids separate prefix-sum launches [G].
++Ray Compaction is a parallel GPU primitive that filters a list of ray payloads, removing terminated rays and packing the remaining active rays into a dense, contiguous array [S1, unofficial][S2, unofficial]. It solves the problem of sparse ray lists where many rays have terminated (e.g., due to hitting a surface or exiting the volume), which causes inefficient memory access and wasted computation in subsequent traversal or shading stages [S1, unofficial][S2, unofficial]. Unlike [In-Kernel Stream Compaction (InK-Compact)](6991-in-kernel-stream-compaction-ink-compact.md) which is a general-purpose primitive, Ray Compaction is specialized for ray tracing contexts, often separating shadow rays or rays outside the bounding box into distinct buffers [S2, unofficial]. It builds on [Parallel and GPU primitives](771-parallel-and-gpu-primitives.md).
+ 
+ ## How it works
+-**Inputs and Outputs:**
+-- Input: `rays_alive_old` (array of ray state/position data), `rays_t_old` (array of ray termination flags or distances), `N` (number of input rays) [S1, unofficial].
+-- Output: `rays_alive` (compacted ray data), `rays_t` (compacted flags), `alive_count` (total number of surviving rays) [S1, unofficial].
++**Inputs:**
++- `rays_alive_old`: Array of ray payloads (e.g., position, direction, distance) from the previous step.
++- `rays_t_old`: Array of termination flags or distances. A value `< 0` indicates termination [S1, unofficial]. Alternatively, a boolean `alive` flag within a payload struct [S2, unofficial].
++- `src_positions`: Array of ray origins/positions [S2, unofficial].
++- `src_distances`, `src_prev_distances`, `src_total_distances`, `src_min_visibility`: Additional ray state arrays [S2, unofficial].
++- `aabb`: Axis-Aligned Bounding Box defining the volume of interest [S2, unofficial].
++
++**Outputs:**
++- `rays_alive`: Dense array of active ray payloads.
++- `rays_t`: Dense array of corresponding termination flags/distances.
++- `dst_final_*`: Optional arrays for shadow rays or rays outside the AABB [S2, unofficial].
+ 
+ **Data Structures:**
+-- `rays_alive_old`: Array of size $N$ [S1, unofficial].
+-- `rays_t_old`: Array of size $N$. Rays are considered terminated if `rays_t_old[n] < 0` [S1, unofficial].
+-- `rays_alive`: Array of size $N$ (worst case) [S1, unofficial].
+-- `rays_t`: Array of size $N$ [S1, unofficial].
+-- `alive_counter`: Global atomic integer, initialized to 0 [S1, unofficial].
++- Ray Payload: A struct or parallel arrays containing ray state. In [S2, unofficial], it includes `payload`, `positions`, `distances`, `prev_distances`, `total_distances`, and `min_visibility`.
++- Counters: Global atomic counters (`alive_counter`, `finalCounter`) initialized to 0.
+ 
+ **Steps:**
+-1. Initialize `alive_counter` to 0 [S1, unofficial].
+-2. Launch a GPU kernel with one thread per input ray $n$ ($0 \le n < N$) [S1, unofficial].
+-3. Each thread $n$ checks if its ray is alive: `if rays_t_old[n] >= 0` [S1, unofficial].
+-4. If alive:
+-   a. Atomically increment `alive_counter` to obtain a unique new index: `index = atomicAdd(&alive_counter, 1)` [S1, unofficial].
+-   b. Copy the ray data: `rays_alive[index] = rays_alive_old[n]` [S1, unofficial].
+-   c. Copy the termination flag: `rays_t[index] = rays_t_old[n]` [S1, unofficial].
+-5. After kernel completion, read `alive_counter` to determine the number of valid rays in the output buffers [S1, unofficial].
++1. Initialize global atomic counters for active rays and final/shadow rays to 0.
++2. Launch a GPU kernel where each thread `n` processes one ray.
++3. Determine if the ray is alive:
++   - If using `rays_t_old[n]`, check if `rays_t_old[n] >= 0` [S1, unofficial].
++   - If using a payload struct, check if `src_payload.alive` is true [S2, unofficial].
++4. If the ray is alive:
++   - Compute the new index: `idx = atomicAdd(alive_counter, 1)` [S1, unofficial][S2, unofficial].
++   - Copy the ray data to the output arrays at `idx`:
++     - `rays_alive[idx] = rays_alive_old[n]` (or equivalent payload copy) [S1, unofficial][S2, unofficial].
++     - `rays_t[idx] = rays_t_old[n]` (or equivalent distance copy) [S1, unofficial][S2, unofficial].
++     - Copy additional state arrays (`src_positions`, `src_distances`, etc.) if present [S2, unofficial].
++5. If the ray is not alive (terminated):
++   - Check if the ray position is inside the AABB: `aabb.contains(src_positions[i])` [S2, unofficial].
++   - If inside the AABB:
++     - Compute the new index: `idx = atomicAdd(finalCounter, 1)` [S2, unofficial].
++     - Copy relevant data to `dst_final` arrays [S2, unofficial].
++     - Set `dst_final_distances[idx] = 1.0f` to encode a shadowing factor [S2, unofficial].
++   - If outside the AABB:
++     - In `compact_kernel_sdf`, do not copy to final buffers [S2, unofficial].
++     - In `compact_kernel_shadow_sdf`, copy all final samples to track partial visibility [S2, unofficial].
+ 
+ **Pseudocode:**
+ ```python
+-def atomic_add(counter, value):
+-    counter[0] += value
+-    return counter[0] - value
++# Global atomic counters
++alive_counter = 0
++finalCounter = 0
+ 
+-def ray_compaction_kernel(rays_alive_old, rays_t_old, rays_alive, rays_t, alive_counter, thread_id):
+-    if thread_id < len(rays_t_old):
+-        if rays_t_old[thread_id] >= 0:
+-            index = atomic_add(alive_counter, 1)
+-            rays_alive[index] = rays_alive_old[thread_id]
+-            rays_t[index] = rays_t_old[thread_id]
+-
+-def compact_rays(rays_alive_old, rays_t_old, N):
+-    rays_alive = [0] * N
+-    rays_t = [0] * N
+-    alive_counter = [0]
+-    alive_count = 0
+-
+-    for tid in range(N):
+-        ray_compaction_kernel(rays_alive_old, rays_t_old, rays_alive, rays_t, alive_counter, tid)
+-
+-    alive_count = alive_counter[0]
+-    return rays_alive, rays_t, alive_count
++def compact_kernel(rays_alive_old, rays_t_old, src_positions, src_distances, src_prev_distances, src_total_distances, src_min_visibility, aabb, rays_alive, rays_t, dst_final_payloads, dst_final_positions, dst_final_distances):
++    n = get_thread_index()
++    
++    # Determine alive status
++    # Method 1: Using rays_t_old < 0 as termination flag [S1, unofficial]
++    is_alive = rays_t_old[n] >= 0
++    
++    # Method 2: Using payload.alive flag [S2, unofficial]
++    # is_alive = src_payloads[n].alive
++    
++    if is_alive:
++        idx = atomic_add(alive_counter, 1)
++        
++        # Copy active ray data
++        rays_alive[idx] = rays_alive_old[n]
++        rays_t[idx] = rays_t_old[n]
++        
++        # Copy additional state if present [S2, unofficial]
++        dst_final_payloads[idx] = src_payloads[n] # Or specific payload field
++        dst_final_positions[idx] = src_positions[n]
++        dst_final_distances[idx] = src_distances[n]
++        dst_final_prev_distances[idx] = src_prev_distances[n]
++        dst_final_total_distances[idx] = src_total_distances[n]
++        dst_final_min_visibility[idx] = src_min_visibility[n]
++        
++    else:
++        # Ray is terminated
++        if aabb.contains(src_positions[n]):
++            idx = atomic_add(finalCounter, 1)
++            
++            # Copy to final buffers for shadowing/visibility tracking [S2, unofficial]
++            dst_final_payloads[idx] = src_payloads[n]
++            dst_final_positions[idx] = src_positions[n]
++            dst_final_distances[idx] = 1.0f # Hack to encode shadowing factor [S2, unofficial]
++            
++            # Note: In compact_kernel_shadow_sdf, all final samples are copied [S2, unofficial]
++            # In compact_kernel_sdf, rays outside AABB are not copied [S2, unofficial]
+ ```
+ 
+ **Parameters:**
+-- `N`: Number of input rays. Typical values depend on resolution (e.g., $W \times H$ for primary rays) [G].
+-- Termination Threshold: Defined by application logic; rays terminate when `rays_t_old[n] < 0` [S1, unofficial].
++- `alive_counter`: Atomic integer, initial value 0.
++- `finalCounter`: Atomic integer, initial value 0.
++- `aabb`: Bounding box for spatial culling [S2, unofficial].
+ 
+ **Edge Cases and Pitfalls:**
+-- **Precision:** Atomic operations on integers are precise. If `rays_t` stores floating-point termination distances, ensure the comparison logic (`>= 0`) aligns with the termination definition [G].
+-- **Boundaries:** Output buffers must be sized to $N$ to handle the case where all rays survive [G].
+-- **Degenerate Input:** If all rays terminate, `alive_count` is 0, and subsequent steps must handle empty buffers [G].
++- **Precision:** Atomic operations on counters must be used to avoid race conditions when multiple threads write to the same output array [S1, unofficial][S2, unofficial].
++- **Boundaries:** The AABB check is critical for separating active rays from shadow rays or rays that should be discarded [S2, unofficial].
++- **Termination Flag:** The definition of "terminated" varies. Some implementations use `t < 0` [S1, unofficial], others use a boolean flag [S2, unofficial]. The implementer must ensure consistency with the preceding traversal step.
+ 
+ ## Subtopics
+ 
+ ### [Ray Buffer Reordering](4073-ray-buffer-reordering.md)
+-Uses double-buffering and atomic counters to reorder rays without prior sorting. Choose when maintaining strict input-output order is required without global reductions [G].
++Rearranges compacted rays for spatial coherence.
+ 
+ ### [In-Kernel Stream Compaction (InK-Compact)](6991-in-kernel-stream-compaction-ink-compact.md)
+-Computes output indices entirely within a single kernel using bit-decomposition scans. Choose when minimizing kernel launch overhead and synchronization is critical [G].
++General-purpose in-kernel compaction primitive.
+ 
+ ## Operating characteristics
+-- **Time Complexity:** $O(N)$ work, where $N$ is the number of input rays [S1, unofficial]. The atomic add operation is the bottleneck, potentially causing contention [G].
+-- **Memory Complexity:** $O(N)$ for input and output buffers [S1, unofficial].
+-- **Performance:** Performance depends heavily on the ratio of alive rays. High contention on `alive_counter` can reduce throughput [G].
+-- **Strengths:** Simple to implement; low memory overhead compared to sorting-based methods [G].
+-- **Limitations:** Atomic contention can limit scalability on high-core-count GPUs [G].
+-- **When to Use:** When ray lists are moderately sparse and simplicity is preferred [G].
+-- **When Not to Use:** When strict input order preservation is required without additional sorting steps, or when extreme sparsity makes sorting-based approaches more efficient [G].
++- **Time Complexity:** O(N) where N is the number of input rays, as each ray is processed once. The atomic operations may introduce contention, but this is typically low for well-distributed rays.
++- **Memory Complexity:** O(M) where M is the number of active rays, for the output arrays.
++- **Performance:** Improves performance by reducing the number of rays processed in subsequent stages, leading to better cache utilization and reduced memory bandwidth usage [S1, unofficial][S2, unofficial].
++- **Strengths:** Simple to implement, effective for sparse ray lists, integrates well with GPU parallelism.
++- **Limitations:** Atomic contention can become a bottleneck if many rays terminate simultaneously. Does not reorder rays, which may lead to poor spatial coherence for subsequent traversal [S1, unofficial].
+ 
+ ## Background
+-Originating from parallel volume rendering implementations on GPUs, Ray Compaction is a standard technique for managing active ray lists [G]. It is commonly found in CUDA-based volume renderers where efficient memory usage and processing of only active rays are critical [G]. The method leverages atomic operations, a fundamental GPU primitive, to achieve thread-safe compaction [S1, unofficial].
++Ray Compaction is a common technique in GPU-based ray tracing and volume rendering, particularly in neural rendering frameworks like Instant Neural Graphics Primitives (NGP) and its variants [S2, unofficial]. It is used to manage the dynamic nature of ray lists where rays terminate at different times. The method is often implemented as a CUDA kernel, leveraging atomic operations for parallel insertion [S1, unofficial][S2, unofficial].
+ 
+ ## Sources
+-[S1] megvii-research/cv-master-ex, https://github.com/megvii-research/cv-master-ex, fetched 2026-10-27 (unofficial)+[S1] megvii-research/cv-master-ex, https://github.com/megvii-research/cv-master-ex, fetched 2026-10-27 (unofficial)
++[S2] jaeyeol816/Dynamic-NGPs, https://github.com/jaeyeol816/Dynamic-NGPs, fetched 2026-10-27 (unofficial)

@@ -1,0 +1,276 @@
+Contribute to taojin-6/volumetric_kit_recon development by creating an account on GitHub.
+
+perf(mesh): resolve the 2x2x2 neighbourhood on-device, not on the host by taojin-6 · Pull Request #54 · taojin-6/volumetric_kit_recon · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+taojin-6
+commented
+Aug 8, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Owner
+The sparse kernel's neighbour table was built on the CPU — an unordered_map of every active block coordinate, then eight lookups per block. An O(N*8) serial pass whose cost tracks the whole active set, rebuilt every extract whether or not anything moved.
+Measured through volumetric_kit_ios's scanner on an M5 iPad Pro at 107k blocks: 102.2 ms of a 132.7 ms extract, against 25.9 ms for the marching-cubes dispatch it existed to feed.
+The fix is what we already did twice
+Both prior implementations of this pipeline resolve neighbours on-device. The CUDA and Metal marching cubes in implicit_world_reconstruction each carry a shared/threadgroup s_neighbor_cache[3][3][3], filled by initNeighborCache from device-side findVoxelBlockByCoord probes. No host table on either backend. The host pass here was the outlier, not a design choice.
+So: one workgroup per block instead of a flat voxel grid. Threads 0-7 each probe one octant into shared int s_neighbour[8], barrier(), then every thread strides over the block's voxels. Eight probes amortise over voxels_per_block cells.
+Measured, same device and scene, 111747 blocks / 3.36M triangles
+phase
+before
+after
+extract
+132.7 ms
+42.0 ms
+3.2×
+lut
+102.2
+0.0
+eliminated
+dispatch
+25.9
+32.2
++25%
+compact
+0.5
+9.3
+see below
+upload
+0.2
+0.1
+Two of those need explaining rather than hand-waving:
+dispatch +25% is the probe prologue — 8 lanes walking buckets while the other 248 wait at the barrier(), serialised ahead of every cell in the block. (Corrected in review: this was first read as lost occupancy. It is not. At block_size 8, voxels_per_block is 512 = 2·256, so the old gid / 512 was already constant across each 256-thread group — every workgroup already belonged to one block, and only the group count changed, 2 per block → 1. There was no packing to lose.)
+compact ×18 is not new work. It is a fence wait the 102 ms host stall used to hide. With the host no longer sleeping through the GPU's queue, compaction's submit lands behind the previous frame's dispatch instead of on an idle device; on iOS it also contends the submit mutex it shares with the renderer. The total is what moved.
+What this changes downstream
+dispatch is now 77% of extract where it was 20%. The profile has inverted — but the corrected attribution above changes where to aim. The +25% is a per-block prologue, which neither reducing cells (coarser voxels, adaptive resolution) nor reducing blocks (incremental dirty-only extraction) touches; the cheapest win is the probe itself — spreading the 8 across subgroups, or one lane per bucket slot with a reduction. Left unmeasured rather than guessed at, per this repo's own lesson about profiling the phase before optimising it. Worth knowing before anyone starts on any of the three.
+Design notes
+hash_lookup.glsl is a new read-only traversal in the volume tier, mirroring block_exists but returning the pointer and taking neither the bucket lock nor the acquire memoryBarrierBuffer() that guards block_exists's ptr/pos pair. It does include hash_common.glsl — the pc block that collides with an includer's own push constants is opt-out via VR_HASH_COMMON_NO_PUSH_CONSTANTS, so only the table shape has to arrive as arguments and the hash ABI stays singly defined. (Corrected in review: the first cut mirrored the constants under a Vr prefix, reasoning the prefix would force a compile error on drift. glslc rejects a duplicate const int kFreeEntry outright, so identical names are the guard and a prefix is exactly what lets two divergent sets coexist silently.) Dropping the lock and the fence is sound only because the meshing dispatch is quiescent, the same property that let the host resolve the neighbourhood from a snapshot — stated on MarchingCubes::extract_device, where a caller meets it, as well as on VoxelHashMap::entries_buffer.
+Binding 2 is reused for the entries rather than added, so the descriptor count stays 8 and the corner gather changes by exactly one line: neighbour_ptr[block_i * 8 + oi] → s_neighbour[oi].
+The voxel loop strides a fixed 256 rather than one thread per voxel. A 512-thread workgroup would silently assume block_size == 8 and break at 16.
+The early return keys on gl_WorkGroupID, uniform across the workgroup, so all threads return or none — a non-uniform return past the barrier() would be undefined.
+neighbour_lut_ms is removed from ExtractTimings with the phase it measured. (Corrected in review: it was first kept as a zeroed phase to preserve a caller's read-out shape. A permanently-0.00 row in the very overlay that diagnosed this is worse than an absent one, and it left a restart()/lap() pair around zero statements.)
+Verification
+26/26 tests on MoltenVK, including marching_cubes_sparse, which checks the extracted surface — so the on-device probe produces the same geometry as the host table did, block seams included.
+On device: 1204 fused frames, 3.7M triangles at peak, zero mvk-errors, no refits, clean exit.
+Not addressed here — and now the largest remaining item
+There is still no vertex sharing: 11159133 verts / 3719711 tris is exactly 3.0, one vertex per triangle corner. Both prior implementations shared them in-block via per-voxel edge ownership (s_edge_vtx[512][3]). A closed surface wants V ≈ T/2, so that is ~6× of the vertex arena — 3089 MB of ring at last measurement, which is what has been triggering jetsam on device. It needs the same workgroup-per-block shape this PR introduces, so it builds directly on top.
+🤖 Generated with Claude Code
+Review follow-up (f1dbf7a)
+Fifteen findings from /code-review; all addressed. The three that mattered:
+The collision-chain half of vrFindBlockPtr was exercised by no test. Every sparse fixture uses bucket_size 8 / num_buckets 128, whose 216 block coords peak at bucket occupancy 4 — allocate_in_overflow is never entered, so nothing is reachable only through a chain, and stubbing the walk to return -1; left every suite green. marching_cubes_sparse_test now re-meshes the identical field through bucket_size 2 / num_buckets 512, asserts via HashDiagnostics that it does spill before trusting what it proves, and requires a triangle-for-triangle match. The mutation fails it.
+entries_buffer_size() reported the full table size on a moved-from map while entries_buffer() correctly reported VK_NULL_HANDLE (grid_ is a POD the defaulted move copies), so the pair these accessors exist to spell would feed {VK_NULL_HANDLE, 0, 30 MB} to vkUpdateDescriptorSets. Both gate on valid() now, pinned in volume_hash_map_test.
+The installed contract said the opposite of the code. marching_cubes.hpp still promised "a host-built 2×2×2 neighbour table … so the kernel needs no device-side hash probe", and the quiescence precondition appeared only on the volume accessor. Corrected, and stated on extract_device. CLAUDE.md, its phase table and CHANGELOG.md are updated in the same change, with a 2026-08-08 decision recording what the mesh→volume coupling costs.
+Also: the entries binding uses its real range and is range-checked (entries_buffer_size() had shipped with zero call sites); the three table-shape push fields are assigned by name, so transposing num_buckets/bucket_size — same-typed, adjacent, offsets 32/36 — is no longer representable; gl_LocalInvocationIndex replaces gl_LocalInvocationID.x at both sites; hash_lookup.glsl and hash_common.glsl gained include guards; the dead volume/hash.hpp include is gone.
+Booked, not fixed: the entries buffer is host-visible, so the 102 ms → 0 ms win is a unified-memory measurement and a discrete GPU pays scattered PCIe reads per probe (TODO(mesh) at the binding); and the fixed 256-thread group idles most lanes below block_size 8 and multiplies the group count by 256/voxels_per_block against maxComputeWorkGroupCount[0].
+Deliberately not applied, with the reasoning recorded where someone would try it:
+No early exit on the first free primary slot. Insertion takes the first empty slot, but delete_primary clears an arbitrary one in place, so a bucket may hold a free slot ahead of an occupied one. block_exists scans in full for that reason and so must this — the suggested break would silently drop blocks after any remove().
+No acquire memoryBarrierBuffer() in the probe. block_exists needs its acquire because it runs inside an allocating dispatch. Here there is no concurrent writer to pair with, so one would be a per-slot cost buying nothing — and would read as though the traversal were safe against a concurrent insert, which no barrier can make it: a walk can also meet a chain mid-splice. The doc claiming it differed "only in returning the pointer and in taking no locks" was false and now names all three differences and the single reason for them.
+Verified: 26/26 on MoltenVK, 26/26 under ASan+UBSan, fuse_viewer + fuse_render build against gfx, pinned clang-format clean. fuse_replica on Replica room0 (120 frames) gives 832 518 vertices / 277 506 triangles — the figure CLAUDE.md records for main, so the geometry is unchanged end to end.
+perf(mesh): resolve the 2x2x2 neighbourhood on-device, not on the host
+…
+15949c5
+```
+The sparse kernel's neighbour table was built on the CPU: an unordered_map of
+every active block coordinate, then eight lookups per block. That is an O(N*8)
+serial pass whose cost tracks the whole active set, rebuilt every extract whether
+or not anything moved. Measured through volumetric_kit_ios's scanner on an M5 iPad
+Pro at 107k blocks, it was **102.2 ms of a 132.7 ms extract** -- against 25.9 ms
+for the marching-cubes dispatch it existed to feed.
+
+The kernel now resolves the neighbourhood itself. One WORKGROUP per block instead
+of a flat voxel grid, threads 0..7 each probe one octant into `shared int
+s_neighbour[8]`, barrier, then every thread strides over the block's voxels. Eight
+probes amortise over voxels_per_block cells.
+
+This is how both prior implementations of this pipeline did it. The CUDA and Metal
+marching cubes in implicit_world_reconstruction each carry a shared/threadgroup
+`s_neighbor_cache[3][3][3]` filled by `initNeighborCache` from device-side
+`findVoxelBlockByCoord` probes -- no host table on either backend. The host pass
+here was the outlier, not the design.
+
+Measured on the same device and scene, at 111747 blocks / 3.36 M triangles:
+
+                   before      after
+  extract          132.7 ms    42.0 ms      3.2x
+  lut              102.2       0.0
+  dispatch          25.9      32.2
+  compact            0.5       9.3
+  upload             0.2       0.1
+
+Two of those need explaining. `dispatch` rising ~25% is the probes plus a real
+occupancy change: a workgroup whose cells all bail early now idles where the flat
+dispatch packed work densely. And `compact` rising 18x is not new work -- it is a
+fence wait that the 102 ms host stall used to hide. With the host no longer
+sleeping through the GPU's queue, compaction's submit lands behind the previous
+frame's dispatch instead of on an idle device, and on iOS it also contends the
+submit mutex it shares with the renderer. The total is what moved.
+
+What this changes downstream: `dispatch` is now 77% of extract where it was 20%,
+so the profile has inverted. Reducing *cells* -- coarser voxels, adaptive
+resolution -- and reducing *blocks* -- incremental dirty-only extraction -- are
+now aimed at the dominant cost rather than at a fifth of it.
+
+`hash_lookup.glsl` is a new read-only traversal in the volume tier, mirroring
+`block_exists` but returning the pointer and taking no locks. It cannot include
+hash_common.glsl (that declares its own `pc` block, which collides with any kernel
+that has push constants), so it takes the table shape as arguments. No locks is
+sound only because the meshing dispatch is quiescent -- the same property that let
+the host resolve the neighbourhood from a snapshot -- and
+`VoxelHashMap::entries_buffer` says so in an @warning rather than leaving it to be
+rediscovered.
+
+Deliberate choices worth naming:
+
+- Binding 2 is reused for the entries rather than added, so the descriptor count
+  stays 8 and the corner-gather code changes by exactly one line
+  (`neighbour_ptr[block_i * 8 + oi]` -> `s_neighbour[oi]`).
+- The voxel loop strides a fixed 256 rather than one thread per voxel. A
+  512-thread workgroup would silently assume block_size == 8 and break at 16.
+- The early return keys on gl_WorkGroupID, which is uniform across the workgroup,
+  so all threads return or none -- a non-uniform return past the barrier would be
+  undefined.
+- `neighbour_lut_ms` stays in ExtractTimings as a zeroed phase so a caller's
+  read-out keeps its shape and the phase's disappearance reads as 0 rather than a
+  missing field.
+
+Verified: 26/26 tests on MoltenVK, including marching_cubes_sparse, which checks
+the extracted surface -- so the on-device probe produces the same geometry as the
+host table did, block seams included. On device: 1204 fused frames, 3.7 M
+triangles at peak, zero mvk-errors, no refits, clean exit.
+
+Not addressed here, and now the largest remaining item: there is still no vertex
+sharing. 11159133 verts / 3719711 tris is exactly 3.0, one vertex per triangle
+corner, where both prior implementations shared them in-block via per-voxel edge
+ownership (`s_edge_vtx[512][3]`). A closed surface wants V ~ T/2, so that is ~6x
+of the vertex arena -- 3089 MB of ring at last measurement.
+
+Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>
+```
+taojin-6
+self-assigned this
+Aug 8, 2026
+fix(mesh): make the on-device probe testable, bounded, and singly-def…
+…
+f1dbf7a
+```
+…ined
+
+Review of #54. Fifteen findings; all addressed, three by deciding NOT to make
+the change and saying why.
+
+**The chain half of vrFindBlockPtr was covered by nothing.** Every sparse
+fixture used bucket_size 8 / num_buckets 128, whose 216 block coords peak at
+bucket occupancy 4 -- allocate_in_overflow is never entered, so no entry is
+reachable only through a chain. Replacing the chain walk with `return -1;` left
+every suite green. The suite now meshes the identical field through
+bucket_size 2 / num_buckets 512, asserts through HashDiagnostics that it *does*
+spill before trusting what it proves, and requires the mesh to match the
+reference triangle for triangle. Confirmed: the mutation fails it, and fails
+only it -- everything before line 441 still passes, which is the blindness.
+Production is the overflow case (defaults are 50x30000 with max_chain 128).
+
+**One definition of the hash ABI, not a fourth mirror.** hash_lookup.glsl had
+restated HashEntry, the sentinels and the three primes under a `Vr` prefix, on
+the theory that the prefix would force a compile error on drift. It does the
+opposite, checked against glslc: a duplicate `const int kFreeEntry` is a hard
+redefinition error, so *identical* names are the guard and a prefix is what lets
+two divergent sets coexist in silence -- resolving neighbours from the wrong
+bucket and dropping surface at seams under Status::ok. hash_common.glsl's `pc`
+block is opt-out (VR_HASH_COMMON_NO_PUSH_CONSTANTS) and both headers gained
+include guards, so only the table *shape* still arrives as arguments. The sparse
+kernel's own BlockIndex mirror goes too.
+
+**Bind the size that was published for it.** entries_buffer_size() shipped with
+zero call sites while the binding used VK_WHOLE_SIZE -- the accessor added to
+avoid exactly that. It is bound and range-checked now: this is the one buffer in
+the extract another tier sized, and resize doubles it. Being uncalled is also how
+it went unnoticed that it reported the full table size on a *moved-from* map
+while entries_buffer() correctly reported VK_NULL_HANDLE (grid_ is a POD the
+defaulted move copies), so the pair they exist to spell would feed
+{VK_NULL_HANDLE, 0, 30 MB} to vkUpdateDescriptorSets -- invalid usage, undefined
+with layers off. Both gate on valid() now, pinned in volume_hash_map_test, and
+the pre-fix accessor fails it.
+
+**Docs that asserted the reversed property.** marching_cubes.hpp still promised
+"a host-built 2x2x2 neighbour table ... so the kernel needs no device-side hash
+probe" -- the exact opposite, in an installed header, while the quiescence
+precondition the change introduces appeared only on the volume accessor. Stated
+on extract_device now, where a caller meets it. CLAUDE.md, its phase table, the
+ExtractTimings rationale and CHANGELOG.md are corrected in the same change, per
+this file's own rule, and a 2026-08-08 decision records what the mesh->volume
+coupling costs.
+
+**Booked rather than guessed at.** The +25% dispatch cost was attributed to lost
+occupancy; at block_size 8, voxels_per_block is 512 = 2*256, so `gid / 512` was
+already constant across each 256-thread group and every workgroup already
+belonged to one block -- only the group count changed (2 per block -> 1). The
+cost is the prologue: 8 lanes walking buckets while 248 wait at the barrier. That
+redirects the follow-up from cells and blocks to the probe itself, left unmeasured
+per this repo's own lesson. Also booked: the entries buffer is host-visible, so
+the 102 ms -> 0 ms win is a unified-memory measurement and a discrete GPU pays
+scattered PCIe reads (TODO(mesh) at the binding); and the fixed 256-thread group
+idles most lanes below block_size 8 *and* multiplies the group count by
+256/voxels_per_block against maxComputeWorkGroupCount[0].
+
+**Three findings deliberately not applied.**
+- *No early exit on the first free primary slot.* Insertion takes the first empty
+  slot, but delete_primary clears an arbitrary one in place, so a bucket may hold
+  a free slot ahead of an occupied one. block_exists scans in full for that
+  reason and so must this; the note now says so where someone would try it.
+- *No acquire memoryBarrierBuffer() in the probe.* block_exists needs its acquire
+  because it runs inside an allocating dispatch. Here there is no concurrent
+  writer to pair with, so one would be a per-slot cost buying nothing -- and would
+  read as though the traversal were safe against a concurrent insert, which no
+  barrier can make it: a walk can meet a chain mid-splice. The doc claiming it
+  differed "only in returning the pointer and in taking no locks" was false and is
+  corrected to name all three differences and the single reason for them.
+- *Prologue parallelisation left to a measured follow-up*, not applied blind.
+
+Removed rather than zeroed: ExtractTimings::neighbour_lut_ms, its restart/lap
+pair around zero statements, its total_ms() term and fuse_viewer's row -- a
+permanently-0.00 row in the overlay that diagnosed this is worse than an absent
+one. Also dropped the now-dead volume/hash.hpp include, and the three table-shape
+push fields are assigned by name so transposing num_buckets and bucket_size
+(same-typed, adjacent, offsets 32/36) is no longer representable.
+
+Verified: 26/26 on MoltenVK, 26/26 under ASan+UBSan, fuse_viewer + fuse_render
+build against gfx, pinned clang-format clean. fuse_replica on Replica room0
+(120 frames) gives 832518 vertices / 277506 triangles -- the figure CLAUDE.md
+records for main, so the geometry is unchanged end to end.
+
+Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>
+```
+Hide details
+View details
+taojin-6
+merged commit dfb556d
+into
+main
+Aug 9, 2026
+12 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+taojin-6
+deleted the
+perf/device-neighbour-probe
+branch
+August 9, 2026 07:29
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

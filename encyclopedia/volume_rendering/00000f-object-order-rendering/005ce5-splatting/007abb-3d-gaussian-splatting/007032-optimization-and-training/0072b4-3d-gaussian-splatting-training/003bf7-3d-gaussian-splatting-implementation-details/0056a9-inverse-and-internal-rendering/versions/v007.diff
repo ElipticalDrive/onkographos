@@ -1,0 +1,164 @@
+--- v006.md
++++ v007.md
+@@ -3,16 +3,16 @@
+ 
+ ## Overview
+-Inverse and Internal Rendering extends 3D Gaussian Splatting (3DGS) to handle scenarios where standard surface-based supervision is insufficient or unavailable, specifically targeting internal volumetric structures [S1], unknown lighting conditions, and global illumination effects [S2, unofficial]. It solves the problem that conventional 3DGS optimizes only camera-visible surfaces, leaving occluded interiors empty, and relies on known camera poses and direct lighting [G]. This family sets itself apart from standard 3DGS by introducing plane-based cross-sectional supervision for internal reconstruction [S1], pose-free conditional splatting for sliced data [15745-inner-3d-gaussian-splatting.md], and analytical gradient propagation through global illumination solvers for material and lighting optimization [23297-gradient-calculation-for-global-illumination.md].
++Inverse and Internal Rendering extends 3D Gaussian Splatting (3DGS) to handle scenarios where standard surface-based supervision is insufficient or unavailable, specifically targeting internal volumetric structures [S1] and global illumination effects [S2, unofficial]. It solves the problem that conventional 3DGS optimizes only camera-visible surfaces, leaving occluded interiors empty, and relies on known camera poses and direct lighting [G]. This family sets itself apart from standard 3DGS by introducing plane-based cross-sectional supervision for internal reconstruction [S1], pose-free conditional splatting for sliced data [15745-inner-3d-gaussian-splatting.md], and analytical gradient propagation through global illumination solvers for material and lighting optimization [23297-gradient-calculation-for-global-illumination.md].
+ 
+ ## Shared principles
+-The methods in this family share the core 3D Gaussian representation defined in [3D Gaussian Splatting Implementation Details](9128-3d-gaussian-splatting-implementation-details.md) [S1]. Each primitive $i$ is defined by:
++The methods in this family share the core 3D Gaussian representation defined in [3D Gaussian Splatting Implementation Details](9128-3d-gaussian-splatting-implementation-details.md) [G]. Each primitive $i$ is defined by:
+ *   Mean position $\mu_i \in \mathbb{R}^3$ [G]
+-*   Covariance matrix $\Sigma_i \in \mathbb{R}^{3 \times 3}$, decomposed into scaling $S$ and rotation $R$ such that $\Sigma = RSS^\top R^\top$ [S1]
++*   Covariance matrix $\Sigma_i \in \mathbb{R}^{3 \times 3}$, decomposed into scaling $S$ and rotation $R$ such that $\Sigma = RSS^\top R^\top$ [G]
+ *   Opacity $\alpha_i$ [G]
+-*   Color $c_i$, often modeled via Spherical Harmonics (SH) coefficients [S1]
+-
+-The screen-space contribution of the $i$-th splat at pixel $(u, v)$ on a slice at depth $t$ is computed as density $p_i(u, v, t)$ multiplied by opacity $\alpha_i$ and color $c_i$ [S1]. The final color is accumulated front-to-back [S1]:
++*   Color $c_i$, often modeled via Spherical Harmonics (SH) coefficients [G]
++
++The screen-space contribution of the $i$-th splat at pixel $(u, v)$ on a slice at depth $t$ is computed as density $p_i(u, v, t)$ multiplied by opacity $\alpha_i$ and color $c_i$ [15745-inner-3d-gaussian-splatting.md]. The final color is accumulated front-to-back [15745-inner-3d-gaussian-splatting.md]:
+ $$ I(u, v, t) = \sum_{i=1}^{N} p_i(u, v, t)\alpha_i c_i \prod_{j=1}^{i-1} (1 - p_j(u, v, t)\alpha_j) $$
+-where $N$ is the total number of Gaussians, and $(u, v)$ are pixel coordinates with $u \in [0, W - 1]$ and $v \in [0, H - 1]$ for an image of width $W$ and height $H$ [S1]. The 3D Gaussian density is defined by an unnormalized Gaussian function [S1]:
++where $N$ is the total number of Gaussians, and $(u, v)$ are pixel coordinates with $u \in [0, W - 1]$ and $v \in [0, H - 1]$ for an image of width $W$ and height $H$ [15745-inner-3d-gaussian-splatting.md]. The 3D Gaussian density is defined by an unnormalized Gaussian function [15745-inner-3d-gaussian-splatting.md]:
+ $$ p(x) = e^{-\frac{1}{2} (x-\mu)^\top \Sigma^{-1} (x-\mu)} $$
+ Optimization is performed by minimizing a loss function $\mathcal{L}$ against target data (images, cross-sections, or radiance gradients), requiring differentiable rendering pipelines that support backpropagation through the splatting and compositing operations [G].
+@@ -138,72 +138,101 @@
+     """
+     N = len(surfels)
+-    surfel_map = {s.id: s for s in surfels}
++    vis_set = set(visibility_pairs)
+     grads_E = {s.id: [0.0] * len(s.E) for s in surfels}
+     grads_f = {s.id: [0.0] * len(s.f) for s in surfels}
+     grads_geom = {s.id: [0.0] * len(s.p) for s in surfels}
+ 
++    # Step 1: Compute Gradients w.r.t. Emissions
+     for i in surfels:
+         grads_E[i.id] = list(loss_grad_B[i.id])
+         for j in surfels:
+-            if (j.id, i.id) in visibility_pairs or (i.id, j.id) in visibility_pairs:
++            # Check visibility: V_ji = V_ij (source says V_bar_ji = V_ij)
++            if (j.id, i.id) in vis_set or (i.id, j.id) in vis_set:
++                # Compute integral term: f_i(omega_l) * (Y(omega_l)^T * (f_j^c x dL/dE_j)) * V_ji
++                # Cross product: f_j^c x dL/dE_j
+                 cross_term = [j.f[k] * grads_E[j.id][(k+1)%3] - j.f[(k+1)%3] * grads_E[j.id][(k+2)%3] for k in range(3)]
++                # Dot product: Y(omega_l)^T * cross_term
+                 dot_term = sum(i.Y[k] * cross_term[k] for k in range(3))
+-                V_ji = get_visibility(i, j)
+-                f_norm = sum(f*f for f in i.f)**0.5
+-                if f_norm > 1e-8:
+-                    term = [dot_term * V_ji / i.f[k] for k in range(3)]
++                
++                # Visibility factor
++                V_ji = 1.0 if (j.id, i.id) in vis_set else 0.0
++                
++                # Scaling factor 1/f_i
++                # Guard against division by zero [G]
++                f_norm_sq = sum(f*f for f in i.f)
++                if f_norm_sq > 1e-8:
++                    inv_f = 1.0 / f_norm_sq
++                    term = [dot_term * V_ji * inv_f * i.f[k] for k in range(3)]
+                     grads_E[i.id] = [grads_E[i.id][k] + term[k] for k in range(3)]
+ 
++    # Step 2: Compute Gradients w.r.t. Materials (BRDF)
+     for i in surfels:
+-        f_norm = sum(f*f for f in i.f)**0.5
+-        if f_norm > 1e-8:
+-            grads_f[i.id] = [grads_E[i.id][k] * (i.B[k] - i.E[k]) / i.f[k] for k in range(3)]
++        f_norm_sq = sum(f*f for f in i.f)
++        if f_norm_sq > 1e-8:
++            inv_f = 1.0 / f_norm_sq
++            grads_f[i.id] = [grads_E[i.id][k] * (i.B[k] - i.E[k]) * inv_f * i.f[k] for k in range(3)]
+         else:
+             grads_f[i.id] = [0.0, 0.0, 0.0]
+ 
+-    for i in surfels:
+-        grads_geom[i.id] = [0.0] * len(i.p)
++    # Step 3: Compute Gradients w.r.t. Geometry
++    # From Decay Term (Eq. 19) and Directional Effects (Eq. 20)
++    
++    # Decay Term Gradients
+     for a in surfels:
+         for b in surfels:
+-            if (a.id, b.id) in visibility_pairs:
++            if (a.id, b.id) in vis_set:
++                # Compute integral term for decay
++                # Numerator: (Y_bar^T * (f_b^c x dL/dE_b)) * (Y^T * B_a^c)
+                 cross_b = [b.f[k] * grads_E[b.id][(k+1)%3] - b.f[(k+1)%3] * grads_E[b.id][(k+2)%3] for k in range(3)]
+                 term1 = sum(b.Y[k] * cross_b[k] for k in range(3))
++                
+                 term2 = sum(a.Y[k] * a.B[k] for k in range(3))
++                
++                # Denominator: s_a^u s_a^u s_b^u s_b^u
++                # [G] Assuming s^u is related to scale/area. Exact definition not fully detailed in notes.
+                 denom = (a.scale ** 2) * (b.scale ** 2)
++                
+                 if denom > 1e-8:
+                     integrand = (term1 * term2) / denom
+-                    dV_dbeta = compute_geometry_derivative_decay(a, b, i)
+-                    grads_geom[i.id] = [grads_geom[i.id][k] + integrand * dV_dbeta[k] for k in range(len(i.p))]
++                    
++                    # Derivative of (V_ab s_a^u s_a^u s_b^u) w.r.t beta_i
++                    # [G] The sources do not provide the explicit analytical form for d(V_ab s_a^u s_a^u s_b^u)/d(beta_i).
++                    # Implementer must derive this based on the specific geometry parameter beta_i.
++                    dV_dbeta = [0.0] * len(a.p) 
++                    
++                    grads_geom[i.id] = [grads_geom[i.id][k] + integrand * dV_dbeta[k] for k in range(len(a.p))]
++
++    # Directional Effects Gradients
+     for i in surfels:
+         for j in surfels:
+-            if (i.id, j.id) in visibility_pairs:
++            if (i.id, j.id) in vis_set:
++                # First term: integral over P_i, P_j
++                # [V_ji * (Y^T * B_j^c) * (f_i^c x dL/dE_i)]^T * Y_bar'(omega_I) * d(omega_I)/d(beta_i)
+                 cross_i = [i.f[k] * grads_E[i.id][(k+1)%3] - i.f[(k+1)%3] * grads_E[i.id][(k+2)%3] for k in range(3)]
+                 term1_inner = sum(i.Y[k] * cross_i[k] for k in range(3))
+-                term1_outer = V_ji * sum(j.Y[k] * j.B[k] for k in range(3)) * term1_inner
+-                domega_dbeta = compute_geometry_derivative_directional(i, j, i)
+-                dY_domega = compute_SH_derivative(j.Y, i, j)
++                term1_outer = 1.0 * sum(j.Y[k] * j.B[k] for k in range(3)) * term1_inner
++                
++                # Derivative of omega_I w.r.t beta_i
++                # [G] The sources do not provide the explicit analytical form for d(omega_I)/d(beta_i).
++                domega_dbeta = [0.0] * len(i.p)
++                
++                # Y_bar'(omega_I) derivative of SH basis
++                # [G] The sources do not provide the explicit analytical form for Y_bar'(omega_I).
++                dY_domega = [0.0] * 3
++                
+                 grads_geom[i.id] = [grads_geom[i.id][k] + term1_outer * dY_domega[k] * domega_dbeta[k] for k in range(len(i.p))]
++                
++                # Second term: integral over P_j, P_i
++                # [V_bar_ji * (Y_bar^T * (f_j^c x dL/dE_j)) * B_i^c]^T * Y'(omega_I) * d(omega_I)/d(beta_i)
+                 cross_j = [j.f[k] * grads_E[j.id][(k+1)%3] - j.f[(k+1)%3] * grads_E[j.id][(k+2)%3] for k in range(3)]
+                 term2_inner = sum(j.Y[k] * cross_j[k] for k in range(3))
+-                term2_outer = V_ij * term2_inner * sum(i.Y[k] * i.B[k] for k in range(3))
+-                domega_dbeta_2 = compute_geometry_derivative_directional(j, i, i)
+-                dY_domega_2 = compute_SH_derivative(i.Y, j, i)
++                term2_outer = 1.0 * term2_inner * sum(i.Y[k] * i.B[k] for k in range(3))
++                
++                domega_dbeta_2 = [0.0] * len(i.p)
++                dY_domega_2 = [0.0] * 3
++                
+                 grads_geom[i.id] = [grads_geom[i.id][k] + term2_outer * dY_domega_2[k] * domega_dbeta_2[k] for k in range(len(i.p))]
++
+     return grads_E, grads_f, grads_geom
+-
+-def get_visibility(surfel_a, surfel_b):
+-    return surfel_a.visibility_cache.get(surfel_b.id, 0.0)
+-
+-def compute_geometry_derivative_decay(a, b, i):
+-    # [G] Implementation detail: This requires the specific analytical form of V_ab and s^u in terms of p, S, T.
+-    return [0.0] * len(i.p)
+-
+-def compute_geometry_derivative_directional(i, j, target):
+-    # [G] Computes d(omega_I) / d(beta_target). omega_I is the incident direction.
+-    return [0.0] * len(target.p)
+-
+-def compute_SH_derivative(Y, surfel_i, surfel_j):
+-    # [G] Computes derivative of SH basis w.r.t direction.
+-    return [0.0] * 3
+ ```
+ 

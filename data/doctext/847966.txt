@@ -1,0 +1,2401 @@
+# mipnerf_pl
+
+## Installation
+
+```
+
+conda create --name mipnerf python=3.9
+conda activate mipnerf
+pip3 install torch torchvision --extra-index-url https://download.pytorch.org/whl/cu113
+pip install -r requirements.txt
+```
+## Dataset
+```
+python datasets/convert_blender_data.py --blender_dir UZIP_DATA_DIR --out_dir OUT_DATA_DIR
+
+```
+## Train
+To train a single-scale `lego` Mip-NeRF:
+```
+python train.py --out_dir OUT_DIR --data_path UZIP_DATA_DIR --dataset_name blender exp_name EXP_NAME
+```
+To train a multi-scale `lego` Mip-NeRF:
+```
+python train.py --out_dir OUT_DIR --data_path OUT_DATA_DIR --dataset_name multi_blender exp_name EXP_NAME
+```
+
+## Evaluation
+
+```
+python eval.py --ckpt CKPT_PATH --out_dir OUT_DIR --scale 4 --save_image
+
+python eval.py --ckpt CKPT_PATH --out_dir OUT_DIR --scale 4 --summa_only
+```
+
+### eval.py
+```
+import argparse
+import os
+import torch
+from tqdm import tqdm
+from datasets import dataset_dict
+from torch.utils.data import DataLoader
+from datasets.datasets import Rays_keys, Rays
+from utils.caculator import eval_errors, summarize_results
+from utils.visualize import save_images
+from render_video import generate_video
+from models.mip import rearrange_render_image
+from models.nerf import MipNeRFSystem
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--ckpt", help="Path to ckpt.")
+parser.add_argument("--data", help="Path to data.")
+parser.add_argument("--out_dir", help="Output directory.", type=str, required=True)
+parser.add_argument("--chunk_size", help="Chunck size for render.", type=int, default=12288)
+parser.add_argument("--white_bkgd", help="Train set image background color.", type=bool, default=True)
+parser.add_argument('--save_image', help='whether save predicted image', action='store_true')
+parser.add_argument('--summa_only', help='Only summarize results', action='store_true')
+parser.add_argument('--scale', help='eval scale', type=int, required=True, choices=[1, 4])
+parser.add_argument('--base_size', help='source image size', type=list, default=[800, 800])
+
+
+def main(args):
+    device = torch.device('cuda') if torch.cuda.is_available() else torch.device('cpu')
+    model = MipNeRFSystem.load_from_checkpoint(args.ckpt).to(device).eval()
+
+    hparams = model.hparams
+    exp_name = hparams['exp_name']
+    if args.summa_only:
+        return [exp_name]
+    test_dataset = dataset_dict[model.hparams['dataset_name']](data_dir=args.data,
+                                                               split='test',
+                                                               white_bkgd=hparams['val.white_bkgd'],
+                                                               batch_type=hparams['val.batch_type'],
+                                                               # factor=2
+                                                               )
+
+    test_loader = DataLoader(test_dataset, batch_size=1, shuffle=False, num_workers=4, pin_memory=True)
+    psnr_values = []
+    ssim_values = []
+    n = -1
+    for i in range(args.scale):
+        save_path = os.path.join(args.out_dir, 'test', exp_name, str(2 ** i))
+        os.makedirs(save_path, exist_ok=True)
+    with torch.no_grad():
+        for idx, batch in enumerate(tqdm(test_loader)):
+            if idx % args.scale == 0:
+                n += 1
+            rays, rgbs = batch
+            rays = Rays(*[getattr(rays, name).to(device) for name in Rays_keys])
+            rgbs = rgbs.to(device)
+            _, height, width, _ = rgbs.shape  # N H W C
+            single_image_rays, val_mask = rearrange_render_image(rays, args.chunk_size)
+            coarse_rgb, fine_rgb = [], []
+            distances, accs = [], []
+            with torch.no_grad():
+                for batch_rays in single_image_rays:
+                    _, (f_rgb, distance, acc) = model(batch_rays, False, args.white_bkgd)
+                    fine_rgb.append(f_rgb)
+                    distances.append(distance)
+                    accs.append(acc)
+
+            fine_rgb = torch.cat(fine_rgb, dim=0)
+            distances = torch.cat(distances, dim=0)
+            accs = torch.cat(accs, dim=0)
+
+            fine_rgb = fine_rgb.reshape(1, height, width, fine_rgb.shape[-1])  # N H W C
+            distances = distances.reshape(height, width)  # H W
+            accs = accs.reshape(height, width)  # H W
+            psnr_val, ssim_val = eval_errors(fine_rgb, rgbs)
+            psnr_values.append(psnr_val.cpu().item())
+            ssim_values.append(ssim_val.cpu().item())
+            out_path = os.path.join(args.out_dir, 'test', exp_name, str(int(args.base_size[0] / width)))
+            if args.save_image:
+                save_images(fine_rgb, distances, accs, out_path, n)
+        with open(os.path.join(args.out_dir, 'test', exp_name, 'psnrs.txt'), 'w') as f:
+            f.write(' '.join([str(v) for v in psnr_values]))
+        with open(os.path.join(args.out_dir, 'test', exp_name, 'ssims.txt'), 'w') as f:
+            f.write(' '.join([str(v) for v in ssim_values]))
+        generate_video(os.path.join(args.out_dir, 'test', exp_name))
+        return [exp_name]
+
+
+if __name__ == '__main__':
+    args = parser.parse_args()
+    blender_scenes = main(args)
+    print('PSNR | SSIM | Average')
+    if args.scale == 1:
+        print(summarize_results(args.out_dir, blender_scenes, 1))
+    else:
+        print(summarize_results(args.out_dir, blender_scenes, args.scale))
+```
+
+### render_video.py
+```
+import numpy as np
+from utils.visualize import create_spheric_poses
+from tqdm import tqdm
+import os
+import argparse
+import collections
+import torch
+from torch.utils.data import Dataset, DataLoader
+from utils.visualize import save_images
+from models.mip import rearrange_render_image
+from models.nerf import MipNeRFSystem
+
+Rays = collections.namedtuple(
+    'Rays',
+    ('origins', 'directions', 'viewdirs', 'radii', 'lossmult', 'near', 'far'))
+Rays_keys = Rays._fields
+
+
+class RenderGen(Dataset):
+    def __init__(self, base_focal, base_size, scales=4):
+        super(RenderGen, self).__init__()
+        self.base_focal = base_focal
+        self.base_size = base_size
+        self.scales = scales  # if multi else 1
+        self.near = 2
+        self.far = 6
+        self._generate_rays()
+
+    def _generate_rays(self):
+        """Generating rays for all images."""
+        cam2world = create_spheric_poses(4)
+        width = np.ones(len(cam2world)) * self.base_size[0]
+        height = np.ones(len(cam2world)) * self.base_size[1]
+        focal = np.ones(len(cam2world)) * self.base_focal
+
+        def res2grid(w, h):
+            return np.meshgrid(  # pylint: disable=unbalanced-tuple-unpacking
+                np.arange(w, dtype=np.float32) + .5,  # X-Axis (columns)
+                np.arange(h, dtype=np.float32) + .5,  # Y-Axis (rows)
+                indexing='xy')
+
+        widths = []
+        heights = []
+        focals = []
+        cam2worlds = []
+
+        for i in range(self.scales):
+            widths.append(width / 2 ** i)
+            heights.append(height / 2 ** i)
+            focals.append(focal / 2 ** i)
+            cam2worlds.append(cam2world)
+        widths = np.hstack(widths)
+        heights = np.hstack(heights)
+        focals = np.hstack(focals)
+        cam2worlds = np.vstack(cam2worlds)
+        self.n_sample = len(cam2worlds)
+        fx = np.array(focals)
+        fy = np.array(focals)
+        cx = np.array(widths) * .5
+        cy = np.array(heights) * .5
+        arr0 = np.zeros_like(cx)
+        arr1 = np.ones_like(cx)
+        pix2cam = np.array([
+            [arr1 / fx, arr0, -cx / fx],
+            [arr0, -arr1 / fy, cy / fy],
+            [arr0, arr0, -arr1],
+        ])
+        pix2cam = np.moveaxis(pix2cam, -1, 0)
+        xy = [res2grid(w, h) for w, h in zip(widths, heights)]
+        pixel_dirs = [np.stack([x, y, np.ones_like(x)], axis=-1) for x, y in xy]
+        camera_dirs = [v @ p2c[:3, :3].T for v, p2c in zip(pixel_dirs, pix2cam)]
+        directions = [(v @ c2w[:3, :3].T).copy() for v, c2w in zip(camera_dirs, cam2worlds)]
+        origins = [
+            np.broadcast_to(c2w[:3, -1], v.shape).copy()
+            for v, c2w in zip(directions, cam2worlds)
+        ]
+        viewdirs = [
+            v / np.linalg.norm(v, axis=-1, keepdims=True) for v in directions
+        ]
+
+        def broadcast_scalar_attribute(x):
+            return [
+                x * np.ones_like(origins[i][..., :1])
+                for i in range(len(origins))
+            ]
+
+        lossmult = broadcast_scalar_attribute(1).copy()
+        near = broadcast_scalar_attribute(self.near).copy()
+        far = broadcast_scalar_attribute(self.far).copy()
+        dx = [
+            np.sqrt(np.sum((v[:-1, :, :] - v[1:, :, :]) ** 2, -1)) for v in directions
+        ]
+        dx = [np.concatenate([v, v[-2:-1, :]], 0) for v in dx]
+        # Cut the distance in half, and then round it out so that it's
+        # halfway between inscribed by / circumscribed about the pixel.
+        radii = [v[..., None] * 2 / np.sqrt(12) for v in dx]
+        self.rays = Rays(
+            origins=origins,
+            directions=directions,
+            viewdirs=viewdirs,
+            radii=radii,
+            lossmult=lossmult,
+            near=near,
+            far=far)
+        del origins, directions, viewdirs, radii, lossmult, near, far, xy, pixel_dirs, camera_dirs
+
+    def __len__(self):
+        return self.n_sample
+
+    def __getitem__(self, index):
+        rays = Rays(*[getattr(self.rays, key)[index] for key in Rays_keys])
+        return rays
+
+
+def run_render(args):
+    device = torch.device('cuda') if torch.cuda.is_available() else torch.device('cpu')
+    model = MipNeRFSystem.load_from_checkpoint(args.ckpt).to(device).eval()
+
+    hparams = model.hparams
+    exp_name = hparams['exp_name']
+
+    for i in range(args.scale):
+        os.makedirs(os.path.join(args.out_dir, 'render_spheric', exp_name, str(2 ** i)), exist_ok=True)
+
+    focal = .5 * args.base_size[0] / np.tan(.5 * args.camera_angle_x)
+    render_dataset = RenderGen(focal, args.base_size, args.scale)
+    nums = int(len(render_dataset) / args.scale)
+
+    render_loader = DataLoader(render_dataset, batch_size=1, shuffle=False, num_workers=4, pin_memory=True)
+    with torch.no_grad():
+        for idx, rays in enumerate(tqdm(render_loader)):
+            rays = Rays(*[getattr(rays, name).float().to(device) for name in Rays_keys])
+            _, height, width, _ = rays.origins.shape  # N H W C
+            single_image_rays, _ = rearrange_render_image(rays, args.chunk_size)
+            fine_rgb = []
+            distances, accs = [], []
+            with torch.no_grad():
+                for batch_rays in single_image_rays:
+                    _, (f_rgb, distance, acc) = model(batch_rays, False, args.white_bkgd)
+                    fine_rgb.append(f_rgb)
+                    distances.append(distance)
+                    accs.append(acc)
+
+            fine_rgb = torch.cat(fine_rgb, dim=0)
+            distances = torch.cat(distances, dim=0)
+            accs = torch.cat(accs, dim=0)
+
+            fine_rgb = fine_rgb.reshape(1, height, width, fine_rgb.shape[-1])  # N H W C
+            distances = distances.reshape(height, width)  # H W
+            accs = accs.reshape(height, width)  # H W
+            out_path = os.path.join(args.out_dir, 'render_spheric', exp_name, str(int(args.base_size[0] / width)))
+            save_images(fine_rgb, distances, accs, out_path, idx%nums)
+    generate_video(os.path.join(args.out_dir, 'render_spheric', exp_name))
+
+
+def generate_video(image_path):
+    import glob
+    from PIL import Image
+    import imageio
+    scale_dir = os.listdir(image_path)
+    tmp = []
+    for s in scale_dir:
+        if os.path.isdir(os.path.join(image_path, s)):
+            tmp.append(s)
+    scale_dir = tmp
+    del tmp
+    for i in range(len(scale_dir)):
+        imgs = []
+        images = glob.glob(os.path.join(image_path, str(2 ** i), '*_rgb.png'))
+        if len(images) == 0:
+            continue
+        images.sort()
+        for img_file in images:
+            img = np.array(Image.open(img_file))
+            imgs.append(img.astype(np.uint8))
+        imgs += imgs[::-1]
+        filename = 'video_{}.mov'.format(str(2 ** i))
+        imageio.mimwrite(os.path.join(image_path, str(2 ** i), filename), imgs, fps=40, quality=10)
+        print('generate video in {}'.format(os.path.join(image_path, str(2 ** i), filename)))
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--ckpt", help="Path to ckpt.")
+    parser.add_argument("--out_dir", help="Output directory.", type=str, required=True)
+    parser.add_argument("--chunk_size", help="Chunck size for render.", type=int, default=12288)
+    parser.add_argument("--white_bkgd", help="Train set image background color.", type=bool, default=True)
+    parser.add_argument("--render_images_dir", help="already render image directory.", type=str, default=None)
+    parser.add_argument('--scale', help='must specify nums of scale', type=int, required=True)
+    parser.add_argument('--base_size', help='source image size', type=list, default=[800, 800])
+    parser.add_argument('--camera_angle_x', help='camera_angle_x in source dataset',
+                        type=float, default=0.6911112070083618)
+    parser.add_argument('--gen_video_only', help='if you have generate image already, you can generate video '
+                                                 'and do not need render again', action='store_true')
+    args = parser.parse_args()
+    if not args.gen_video_only:
+        run_render(args)
+    else:
+        assert args.render_images_dir is not None, \
+            'only generate video, you must give the different scale image base dir'
+        generate_video(args.render_images_dir)
+```
+
+### train.py
+```
+from models.nerf import MipNeRFSystem
+# pytorch-lightning
+from pytorch_lightning import Trainer
+from pytorch_lightning.callbacks import ModelCheckpoint, TQDMProgressBar
+from pytorch_lightning.loggers import TensorBoardLogger
+from pytorch_lightning.plugins import DDPPlugin
+import argparse
+import os
+from configs.config import parse_args
+import torch
+import numpy as np
+import random
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--data_path", help="data path.", type=str, required=True)
+parser.add_argument("--out_dir", help="Output directory.", type=str, required=True)
+parser.add_argument("--dataset_name", help="Single or multi data.", type=str, choices=['multi_blender', 'blender'],
+                    required=True)
+parser.add_argument("--config", help="Path to config file.", required=False, default='./configs/lego.yaml')
+parser.add_argument("opts", nargs=argparse.REMAINDER,
+                    help="Modify hparams. Example: train.py resume out_dir TRAIN.BATCH_SIZE 2")
+
+
+def setup_seed(seed):
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    np.random.seed(seed)
+    random.seed(seed)
+    torch.backends.cudnn.deterministic = True
+
+
+def main(hparams):
+    setup_seed(hparams['seed'])
+    system = MipNeRFSystem(hparams)
+    ckpt_cb = ModelCheckpoint(dirpath=os.path.join(hparams['out_dir'], 'ckpt', hparams['exp_name']),
+                              save_last=True,
+                              monitor='val/psnr',
+                              mode='max',
+                              save_top_k=2,
+                              )
+    pbar = TQDMProgressBar(refresh_rate=1)
+    callbacks = [ckpt_cb, pbar]
+
+    logger = TensorBoardLogger(save_dir=os.path.join(hparams['out_dir'], "logs"),
+                               name=hparams['exp_name'],
+                               default_hp_metric=False)
+
+    trainer = Trainer(
+        max_steps=hparams['optimizer.max_steps'],
+        max_epochs=-1,
+        callbacks=callbacks,
+        val_check_interval=hparams['val.check_interval'],
+        logger=logger,
+        enable_model_summary=False,
+        accelerator='auto',
+        devices=hparams['num_gpus'],
+        num_sanity_val_steps=1,
+        benchmark=True,
+        profiler="simple" if hparams['num_gpus'] == 1 else None,
+        strategy=DDPPlugin(find_unused_parameters=False) if hparams['num_gpus'] > 1 else None,
+        limit_val_batches=hparams['val.sample_num']
+    )
+
+    trainer.fit(system, ckpt_path=hparams['checkpoint.resume_path'])
+
+
+if __name__ == "__main__":
+    main(parse_args(parser))
+```
+
+### configs/config.py
+```
+# this file is modified from tandem https://github.com/tum-vision/tandem
+import yaml
+import argparse
+import os
+from ast import literal_eval
+from os.path import dirname, join, isdir
+from typing import Tuple
+import shutil
+import glob
+
+DEFAULT_CONFIG_FILE = join(dirname(__file__), 'default.yaml')
+
+
+def _parse_dict(d, d_out=None, prefix=""):
+    if d is None:
+        return {}
+    d_out = d_out if d_out is not None else {}
+    for k, v in d.items():
+        if isinstance(v, dict):
+            _parse_dict(v, d_out, prefix=prefix + k + '.')
+        else:
+            if isinstance(v, str):
+                try:
+                    v = literal_eval(v)  # try to parse
+                except (ValueError, SyntaxError):
+                    pass  # v is really a string
+
+            if isinstance(v, list):
+                v = tuple(v)
+            d_out[prefix + k] = v
+    if prefix == "":
+        return d_out
+
+
+def load(fname):
+    with open(fname, 'r') as fp:
+        return _parse_dict(yaml.safe_load(fp))
+
+
+def merge_from_config(config, config_merge):
+    for k, v in config_merge.items():
+        # assert k in config, f"The key {k} is not in the base config for the merge."
+        # if not k in config:
+            # print("Add new args {} to config".format(k))
+        config[k] = v
+
+
+def merge_from_file(config, fname):
+    merge_from_config(config, load(fname))
+
+
+def merge_from_list(config, list_merge):
+    assert len(list_merge) % 2 == 0, "The list must have key value pairs."
+    config_merge = _parse_dict(dict(zip(list_merge[0::2], list_merge[1::2])))
+    merge_from_config(config, config_merge)
+
+
+def default():
+    return load(DEFAULT_CONFIG_FILE)
+
+
+def parse_args(parser: argparse.ArgumentParser) -> Tuple[str, dict, str, argparse.Namespace]:
+    args = parser.parse_args()
+
+    # out_dir = os.path.realpath(args.out_dir)
+    # if args.rm_out_dir:
+    #     if os.path.exists(out_dir):
+    #         shutil.rmtree(out_dir)
+
+    # This is ddp save
+    # os.makedirs(out_dir, exist_ok=True)
+    # regular_files = tuple(sorted(glob.iglob(join(out_dir, '**/*'), recursive=True)))
+    # regular_files = tuple(x for x in regular_files if not isdir(x))
+    # if len(regular_files) != 0:
+    #     msg = f"The output directory {out_dir} is not empty, it has {len(regular_files)} files." \
+    #           f" Due to the specifics of pytorch lightning and ddp we only support" \
+    #           f" empty/non-existent output directories.\n\n" \
+    #           f"The files are: {regular_files}."
+    #     # raise RuntimeError(msg)
+
+    config = default()
+    config_path = args.config
+
+    if config_path is not None:
+        merge_from_file(config, config_path)
+    if args.opts is not None:
+        merge_from_list(config, args.opts)
+    args_dict = args.__dict__
+    for k, v in args_dict.items():
+        if not k in config:
+            config[k] = v
+    return config
+```
+
+### datasets/__init__.py
+```
+from .datasets import Blender, Multicam
+dataset_dict = {
+    'blender': Blender,
+    'multi_blender': Multicam}
+```
+
+### datasets/datasets.py
+```
+# This file is modified from official mipnerf
+
+import json
+import os
+from os import path
+import cv2
+import numpy as np
+import torch
+from PIL import Image
+import collections
+from torch.utils.data import Dataset
+
+Rays = collections.namedtuple(
+    'Rays',
+    ('origins', 'directions', 'viewdirs', 'radii', 'lossmult', 'near', 'far'))
+Rays_keys = Rays._fields
+
+
+def namedtuple_map(fn, tup):
+
+    return type(tup)(*map(fn, tup))
+
+
+class BaseDataset(Dataset):
+
+
+    def __init__(self, data_dir, split, white_bkgd=True, batch_type='all_images', factor=0):
+        super(BaseDataset, self).__init__()
+        self.near = 2
+        self.far = 6
+        self.split = split
+        self.data_dir = data_dir
+        self.white_bkgd = white_bkgd
+        self.batch_type = batch_type
+        self.images = None
+        self.rays = None
+        self.it = -1
+        self.n_examples = 1
+        self.factor = factor
+
+    def _flatten(self, x):
+        # Always flatten out the height x width dimensions
+        x = [y.reshape([-1, y.shape[-1]]) for y in x]
+        if self.batch_type == 'all_images':
+            # If global batching, also concatenate all data into one list
+            x = np.concatenate(x, axis=0)
+        return x
+
+    def _train_init(self):
+        self._load_renderings()
+        self._generate_rays()
+
+        if self.split == 'train':
+            assert self.batch_type == 'all_images', 'The batch_type can only be all_images with flatten'
+            # flatten the ray and image dimension together.
+            self.images = self._flatten(self.images)
+            self.rays = namedtuple_map(self._flatten, self.rays)
+
+        else:
+            assert self.batch_type == 'single_image', 'The batch_type can only be single_image without flatten'
+
+    def _val_init(self):
+        self._load_renderings()
+        self._generate_rays()
+
+    def _generate_rays(self):
+        raise ValueError('Implement in different dataset.')
+
+    def _load_renderings(self):
+        raise ValueError('Implement in different dataset.')
+
+    def __len__(self):
+        return len(self.images)
+
+    def __getitem__(self, index):
+        if self.split == 'val':
+            index = (self.it + 1) % self.n_examples
+            self.it += 1
+        rays = Rays(*[getattr(self.rays, key)[index] for key in Rays_keys])
+        return rays, self.images[index]
+
+
+class Multicam(BaseDataset):
+
+    def __init__(self, data_dir, split='train', white_bkgd=True, batch_type='all_images'):
+        super(Multicam, self).__init__(data_dir, split, white_bkgd, batch_type)
+        if split == 'train':
+            self._train_init()
+        else:
+            # for val and test phase, keep the image shape
+            assert batch_type == 'single_image', 'The batch_type can only be single_image without flatten'
+            self._val_init()
+
+    def _load_renderings(self):
+        with open(os.path.join(self.data_dir, 'metadata.json'), 'r') as fp:
+            self.meta = json.load(fp)[self.split]
+        self.meta = {k: np.array(self.meta[k]) for k in self.meta}
+        # should now have ['pix2cam', 'cam2world', 'width', 'height'] in self.meta
+        images = []
+        for relative_path in self.meta['file_path']:
+            image_path = os.path.join(self.data_dir, relative_path)
+            with open(image_path, 'rb') as image_file:
+                image = np.array(Image.open(image_file), dtype=np.float32) / 255.
+            if self.white_bkgd:
+                image = image[..., :3] * image[..., -1:] + (1. - image[..., -1:])
+            images.append(image[..., :3])
+        self.images = images
+        del images
+        self.n_examples = len(self.images)
+
+    def _generate_rays(self):
+        pix2cam = self.meta['pix2cam'].astype(np.float32)
+        cam2world = self.meta['cam2world'].astype(np.float32)
+        width = self.meta['width'].astype(np.float32)
+        height = self.meta['height'].astype(np.float32)
+
+        def res2grid(w, h):
+            return np.meshgrid(  # pylint: disable=unbalanced-tuple-unpacking
+                np.arange(w, dtype=np.float32) + .5,  # X-Axis (columns)
+                np.arange(h, dtype=np.float32) + .5,  # Y-Axis (rows)
+                indexing='xy')
+
+        xy = [res2grid(w, h) for w, h in zip(width, height)]
+        pixel_dirs = [np.stack([x, y, np.ones_like(x)], axis=-1) for x, y in xy]
+        camera_dirs = [v @ p2c[:3, :3].T for v, p2c in zip(pixel_dirs, pix2cam)]
+        directions = [(v @ c2w[:3, :3].T).copy() for v, c2w in zip(camera_dirs, cam2world)]
+        origins = [
+            np.broadcast_to(c2w[:3, -1], v.shape).copy()
+            for v, c2w in zip(directions, cam2world)
+        ]
+        viewdirs = [
+            v / np.linalg.norm(v, axis=-1, keepdims=True) for v in directions
+        ]
+
+        def broadcast_scalar_attribute(x):
+            return [
+                np.broadcast_to(x[i], origins[i][..., :1].shape).astype(np.float32)
+                for i in range(len(self.images))
+            ]
+
+        lossmult = broadcast_scalar_attribute(self.meta['lossmult']).copy()
+        near = broadcast_scalar_attribute(self.meta['near']).copy()
+        far = broadcast_scalar_attribute(self.meta['far']).copy()
+
+        # Distance from each unit-norm direction vector to its x-axis neighbor.
+        dx = [
+            np.sqrt(np.sum((v[:-1, :, :] - v[1:, :, :]) ** 2, -1)) for v in directions
+        ]
+        dx = [np.concatenate([v, v[-2:-1, :]], 0) for v in dx]
+        # Cut the distance in half, and then round it out so that it's
+        # halfway between inscribed by / circumscribed about the pixel.
+        radii = [v[..., None] * 2 / np.sqrt(12) for v in dx]
+
+        self.rays = Rays(
+            origins=origins,
+            directions=directions,
+            viewdirs=viewdirs,
+            radii=radii,
+            lossmult=lossmult,
+            near=near,
+            far=far)
+        del origins, directions, viewdirs, radii, lossmult, near, far, xy, pixel_dirs, camera_dirs
+
+
+class Blender(BaseDataset):
+    def __init__(self, data_dir, split='train', white_bkgd=True, batch_type='all_images', factor=0):
+        super(Blender, self).__init__(data_dir, split, white_bkgd, batch_type, factor)
+        if split == 'train':
+            self._train_init()
+        else:
+            # for val and test phase, keep the image shape
+            assert batch_type == 'single_image', 'The batch_type can only be single_image without flatten'
+            self._val_init()
+
+    def _load_renderings(self):
+        with open(path.join(self.data_dir, 'transforms_{}.json'.format(self.split)), 'r') as fp:
+            meta = json.load(fp)
+        images = []
+        cams = []
+        for i in range(len(meta['frames'])):
+            frame = meta['frames'][i]
+            fname = os.path.join(self.data_dir, frame['file_path'] + '.png')
+            with open(fname, 'rb') as imgin:
+                image = np.array(Image.open(imgin), dtype=np.float32) / 255.
+                if self.factor == 2:
+                    [halfres_h, halfres_w] = [hw // 2 for hw in image.shape[:2]]
+                    image = cv2.resize(image, (halfres_w, halfres_h), interpolation=cv2.INTER_AREA)
+                elif self.factor > 0:
+                    raise ValueError('Blender dataset only supports factor=0 or 2, {} '
+                                     'set.'.format(self.factor))
+            cams.append(np.array(frame['transform_matrix'], dtype=np.float32))
+            if self.white_bkgd:
+                image = image[..., :3] * image[..., -1:] + (1. - image[..., -1:])
+            images.append(image[..., :3])
+
+        self.images = images
+        del images
+        self.h, self.w = self.images[0].shape[:-1]
+        self.camtoworlds = cams
+        del cams
+        camera_angle_x = float(meta['camera_angle_x'])
+        self.focal = .5 * self.w / np.tan(.5 * camera_angle_x)
+        self.n_examples = len(self.images)
+
+    def _generate_rays(self):
+        x, y = np.meshgrid(  # pylint: disable=unbalanced-tuple-unpacking
+            np.arange(self.w, dtype=np.float32),  # X-Axis (columns)
+            np.arange(self.h, dtype=np.float32),  # Y-Axis (rows)
+            indexing='xy')
+        camera_dirs = np.stack(
+            [(x - self.w * 0.5 + 0.5) / self.focal,
+             -(y - self.h * 0.5 + 0.5) / self.focal, -np.ones_like(x)],
+            axis=-1)
+
+        directions = [(camera_dirs @ c2w[:3, :3].T).copy() for c2w in self.camtoworlds]
+
+        origins = [
+            np.broadcast_to(c2w[:3, -1], v.shape).copy()
+            for v, c2w in zip(directions, self.camtoworlds)
+        ]
+        viewdirs = [
+            v / np.linalg.norm(v, axis=-1, keepdims=True) for v in directions
+        ]
+
+        def broadcast_scalar_attribute(x):
+            return [
+                x * np.ones_like(origins[i][..., :1])
+                for i in range(len(self.images))
+            ]
+
+        lossmults = broadcast_scalar_attribute(1).copy()
+        nears = broadcast_scalar_attribute(self.near).copy()
+        fars = broadcast_scalar_attribute(self.far).copy()
+
+        # Distance from each unit-norm direction vector to its x-axis neighbor.
+        dx = [
+            np.sqrt(np.sum((v[:-1, :, :] - v[1:, :, :]) ** 2, -1)) for v in directions
+        ]
+        dx = [np.concatenate([v, v[-2:-1, :]], 0) for v in dx]
+        # Cut the distance in half, and then round it out so that it's
+        # halfway between inscribed by / circumscribed about the pixel.
+
+        radii = [v[..., None] * 2 / np.sqrt(12) for v in dx]
+
+        self.rays = Rays(
+            origins=origins,
+            directions=directions,
+            viewdirs=viewdirs,
+            radii=radii,
+            lossmult=lossmults,
+            near=nears,
+            far=fars)
+        del origins, directions, viewdirs, radii, lossmults, nears, fars, camera_dirs
+
+
+class RealData360(BaseDataset):
+    def __init__(self, data_dir, split='train', white_bkgd=True, batch_type='all_images', factor=0):
+        super(RealData360, self).__init__(data_dir, split, white_bkgd, batch_type, factor)
+        if split == 'train':
+            self._train_init()
+        else:
+            # for val and test phase, keep the image shape
+            assert batch_type == 'single_image', 'The batch_type can only be single_image without flatten'
+            self._val_init()
+
+    def _load_renderings(self):
+        # Load images.
+        imgdir_suffix = ''
+        if self.factor > 0:
+            imgdir_suffix = '_{}'.format(self.factor)
+        else:
+            factor = 1
+        imgdir = path.join(self.data_dir, 'images' + imgdir_suffix)
+        if not path.exists(imgdir):
+            raise ValueError('Image folder {} does not exist.'.format(imgdir))
+        imgfiles = [
+            path.join(imgdir, f)
+            for f in sorted(os.listdir(imgdir))
+            if f.endswith('JPG') or f.endswith('jpg') or f.endswith('png')
+        ]
+        images = []
+        for imgfile in imgfiles:
+            with open(imgfile, 'rb') as imgin:
+                image = np.array(Image.open(imgin), dtype=np.float32) / 255.
+                images.append(image)
+        images = np.stack(images, axis=-1)
+
+        # Load poses and bds.
+        with open(path.join(self.data_dir, 'poses_bounds.npy'), 'rb') as fp:
+            poses_arr = np.load(fp)
+        poses = poses_arr[:, :-2].reshape([-1, 3, 5]).transpose([1, 2, 0])
+        bds = poses_arr[:, -2:].transpose([1, 0])
+        if poses.shape[-1] != images.shape[-1]:
+            raise RuntimeError('Mismatch between imgs {} and poses {}'.format(
+                images.shape[-1], poses.shape[-1]))
+
+        # Update poses according to downsampling.
+        poses[:2, 4, :] = np.array(images.shape[:2]).reshape([2, 1])
+        poses[2, 4, :] = poses[2, 4, :] * 1. / self.factor
+
+        # Correct rotation matrix ordering and move variable dim to axis 0.
+        poses = np.concatenate(
+            [poses[:, 1:2, :], -poses[:, 0:1, :], poses[:, 2:, :]], 1)
+        poses = np.moveaxis(poses, -1, 0).astype(np.float32)
+        images = np.moveaxis(images, -1, 0)
+        bds = np.moveaxis(bds, -1, 0).astype(np.float32)
+
+        # Recenter poses.
+        poses = self._recenter_poses(poses)
+        poses = self._spherify_poses(poses)
+        # Select the split.
+        i_test = np.arange(images.shape[0])[::8]
+        i_train = np.array(
+            [i for i in np.arange(int(images.shape[0])) if i not in i_test])
+        if self.split == 'train':
+            indices = i_train
+        else:
+            indices = i_test
+        images = images[indices]
+        poses = poses[indices]
+        bds = bds[indices]
+        self._read_camera()
+        self.K[:2, :] /= self.factor
+        self.K_inv = np.linalg.inv(self.K)
+        self.K_inv[1:, :] *= -1
+        self.bds = bds
+        self.images = images
+        self.camtoworlds = poses[:, :3, :4]
+        self.focal = poses[0, -1, -1]
+        self.h, self.w = images.shape[1:3]
+        self.resolution = self.h * self.w
+        self.n_examples = images.shape[0]
+
+    def _generate_rays(self):
+
+        def res2grid(w, h):
+            return np.meshgrid(  # pylint: disable=unbalanced-tuple-unpacking
+                np.arange(w, dtype=np.float32) + .5,  # X-Axis (columns)
+                np.arange(h, dtype=np.float32) + .5,  # Y-Axis (rows)
+                indexing='xy')
+
+        xy = res2grid(self.w, self.h)
+        pixel_dirs = np.stack([xy[0], xy[1], np.ones_like(xy[0])], axis=-1)
+        camera_dirs = pixel_dirs @ self.K_inv.T
+        directions = ((camera_dirs[None, ..., None, :] * self.camtoworlds[:, None, None, :3, :3]).sum(axis=-1))
+        origins = np.broadcast_to(self.camtoworlds[:, None, None, :3, -1],
+                                  directions.shape)
+        viewdirs = directions / np.linalg.norm(directions, axis=-1, keepdims=True)
+
+        # Distance from each unit-norm direction vector to its x-axis neighbor.
+        dx = np.sqrt(
+            np.sum((directions[:, :-1, :, :] - directions[:, 1:, :, :]) ** 2, -1))
+        dx = np.concatenate([dx, dx[:, -2:-1, :]], 1)
+
+        # Cut the distance in half, and then round it out so that it's
+        # halfway between inscribed by / circumscribed about the pixel.
+        radii = dx[..., None] * 2 / np.sqrt(12)
+        ones = np.ones_like(origins[..., :1])
+        near_fars = np.broadcast_to(self.bds[:, None, None, :], [*directions.shape[:-1], 2])
+        self.rays = Rays(
+            origins=origins,
+            directions=directions,
+            viewdirs=viewdirs,
+            radii=radii,
+            lossmult=ones,
+            near=near_fars[..., 0:1],
+            far=near_fars[..., 1:2])
+        del origins, directions, viewdirs, radii, near_fars, ones, xy, pixel_dirs, camera_dirs
+
+    def _recenter_poses(self, poses):
+        poses_ = poses.copy()
+        bottom = np.reshape([0, 0, 0, 1.], [1, 4])
+        c2w = self._poses_avg(poses)
+        c2w = np.concatenate([c2w[:3, :4], bottom], -2)
+        bottom = np.tile(np.reshape(bottom, [1, 1, 4]), [poses.shape[0], 1, 1])
+        poses = np.concatenate([poses[:, :3, :4], bottom], -2)
+        poses = np.linalg.inv(c2w) @ poses
+        poses_[:, :3, :4] = poses[:, :3, :4]
+        poses = poses_
+        return poses
+
+    def _read_camera(self):
+        import struct
+        # modified from https://github.com/colmap/colmap/blob/dev/scripts/python/read_write_model.py
+
+        def read_next_bytes(fid, num_bytes, format_char_sequence, endian_character="<"):
+            data = fid.read(num_bytes)
+            return struct.unpack(endian_character + format_char_sequence, data)
+
+        with open(path.join(self.data_dir, 'sparse', '0', 'cameras.bin'), "rb") as fid:
+            num_cameras = read_next_bytes(fid, 8, "Q")[0]
+            camera_properties = read_next_bytes(
+                fid, num_bytes=24, format_char_sequence="iiQQ")
+            num_params = 4
+            params = read_next_bytes(fid, num_bytes=8 * num_params,
+                                     format_char_sequence="d" * num_params)
+            self.K = np.array([[params[0], 0, params[2]],
+                               [0, params[1], params[3]],
+                               [0, 0, 1]])
+
+    def _poses_avg(self, poses):
+        hwf = poses[0, :3, -1:]
+        center = poses[:, :3, 3].mean(0)
+        vec2 = self._normalize(poses[:, :3, 2].sum(0))
+        up = poses[:, :3, 1].sum(0)
+        c2w = np.concatenate([self._viewmatrix(vec2, up, center), hwf], 1)
+        return c2w
+
+    def _viewmatrix(self, z, up, pos):
+        vec2 = self._normalize(z)
+        vec1_avg = up
+        vec0 = self._normalize(np.cross(vec1_avg, vec2))
+        vec1 = self._normalize(np.cross(vec2, vec0))
+        m = np.stack([vec0, vec1, vec2, pos], 1)
+        return m
+
+    def _normalize(self, x):
+        return x / np.linalg.norm(x)
+
+    def _spherify_poses(self, poses):
+        p34_to_44 = lambda p: np.concatenate([
+            p,
+            np.tile(np.reshape(np.eye(4)[-1, :], [1, 1, 4]), [p.shape[0], 1, 1])
+        ], 1)
+        rays_d = poses[:, :3, 2:3]
+        rays_o = poses[:, :3, 3:4]
+
+        def min_line_dist(rays_o, rays_d):
+            a_i = np.eye(3) - rays_d * np.transpose(rays_d, [0, 2, 1])
+            b_i = -a_i @ rays_o
+            pt_mindist = np.squeeze(-np.linalg.inv(
+                (np.transpose(a_i, [0, 2, 1]) @ a_i).mean(0)) @ (b_i).mean(0))
+            return pt_mindist
+
+        pt_mindist = min_line_dist(rays_o, rays_d)
+        center = pt_mindist
+        up = (poses[:, :3, 3] - center).mean(0)
+        vec0 = self._normalize(up)
+        vec1 = self._normalize(np.cross([.1, .2, .3], vec0))
+        vec2 = self._normalize(np.cross(vec0, vec1))
+        pos = center
+        c2w = np.stack([vec1, vec2, vec0, pos], 1)
+        poses_reset = (
+                np.linalg.inv(p34_to_44(c2w[None])) @ p34_to_44(poses[:, :3, :4]))
+        poses_reset = np.concatenate([
+            poses_reset[:, :3, :4],
+            np.broadcast_to(poses[0, :3, -1:], poses_reset[:, :3, -1:].shape)
+        ], -1)
+        return poses_reset
+
+
+def contract(x):
+    return (2 - 1/torch.norm(x, dim=-1, keepdim=True)) * x/torch.norm(x, dim=-1, keepdim=True)
+
+if __name__ == '__main__':
+    torch.manual_seed(0)
+    from torch.autograd.functional import jvp, jacobian
+    inputs = torch.randn(1, 2, 3, requires_grad=True)
+    print(inputs)
+    out = contract(inputs)
+    print(out)
+    jvpout = jvp(contract, inputs, torch.ones_like(inputs))
+    print(jacobian(contract, inputs))
+```
+
+### models/__init__.py
+```
+
+```
+
+### models/mip.py
+```
+import torch
+from einops import rearrange
+import numpy as np
+from datasets.datasets import Rays_keys, Rays
+#from functorch import jacrev, vmap
+
+
+def distloss(weight, samples):
+    '''
+    mip-nerf 360 sec.4
+    weight: [B, N]
+    samples:[N, N+1]
+    '''
+    interval = samples[:, 1:] - samples[:, :-1]
+    mid_points = (samples[:, 1:] + samples[:, :-1]) * 0.5
+    loss_uni = (1/3) * (interval * weight.pow(2)).sum(-1).mean()
+    ww = weight.unsqueeze(-1) * weight.unsqueeze(-2)          # [B,N,N]
+    mm = (mid_points.unsqueeze(-1) - mid_points.unsqueeze(-2)).abs()  # [B,N,N]
+    loss_bi = (ww * mm).sum((-1,-2)).mean()
+    return loss_uni + loss_bi
+
+def lift_gaussian(directions, t_mean, t_var, r_var, diagonal):
+    """Lift a Gaussian defined along a ray to 3D coordinates."""
+    mean = torch.unsqueeze(directions, dim=-2) * torch.unsqueeze(t_mean, dim=-1)  # [B, 1, 3]*[B, N, 1] = [B, N, 3]
+    d_norm_denominator = torch.sum(directions ** 2, dim=-1, keepdim=True) + 1e-10
+    # min_denominator = torch.full_like(d_norm_denominator, 1e-10)
+    # d_norm_denominator = torch.maximum(min_denominator, d_norm_denominator)
+
+    if diagonal:
+        d_outer_diag = directions ** 2  # eq (16)
+        null_outer_diag = 1 - d_outer_diag / d_norm_denominator
+        t_cov_diag = torch.unsqueeze(t_var, dim=-1) * torch.unsqueeze(d_outer_diag,
+                                                                      dim=-2)  # [B, N, 1] * [B, 1, 3] = [B, N, 3]
+        xy_cov_diag = torch.unsqueeze(r_var, dim=-1) * torch.unsqueeze(null_outer_diag, dim=-2)
+        cov_diag = t_cov_diag + xy_cov_diag
+        return mean, cov_diag
+    else:
+        d_outer = torch.unsqueeze(directions, dim=-1) * torch.unsqueeze(directions,
+                                                                        dim=-2)  # [B, 3, 1] * [B, 1, 3] = [B, 3, 3]
+        eye = torch.eye(directions.shape[-1], device=directions.device)  # [B, 3, 3]
+        # [B, 3, 1] * ([B, 3] / [B, 1])[..., None, :] = [B, 3, 3]
+        null_outer = eye - torch.unsqueeze(directions, dim=-1) * (directions / d_norm_denominator).unsqueeze(-2)
+        t_cov = t_var.unsqueeze(-1).unsqueeze(-1) * d_outer.unsqueeze(-3)  # [B, N, 1, 1] * [B, 1, 3, 3] = [B, N, 3, 3]
+        xy_cov = t_var.unsqueeze(-1).unsqueeze(-1) * null_outer.unsqueeze(
+            -3)  # [B, N, 1, 1] * [B, 1, 3, 3] = [B, N, 3, 3]
+        cov = t_cov + xy_cov
+        return mean, cov
+
+
+def conical_frustum_to_gaussian(directions, t0, t1, base_radius, diagonal, stable=True):
+    if stable:
+        mu = (t0 + t1) / 2
+        hw = (t1 - t0) / 2
+        t_mean = mu + (2 * mu * hw ** 2) / (3 * mu ** 2 + hw ** 2)
+        t_var = (hw ** 2) / 3 - (4 / 15) * ((hw ** 4 * (12 * mu ** 2 - hw ** 2)) /
+                                            (3 * mu ** 2 + hw ** 2) ** 2)
+        r_var = base_radius ** 2 * ((mu ** 2) / 4 + (5 / 12) * hw ** 2 - 4 / 15 *
+                                    (hw ** 4) / (3 * mu ** 2 + hw ** 2))
+    else:
+        t_mean = (3 * (t1 ** 4 - t0 ** 4)) / (4 * (t1 ** 3 - t0 ** 3))
+        r_var = base_radius ** 2 * (3 / 20 * (t1 ** 5 - t0 ** 5) / (t1 ** 3 - t0 ** 3))
+        t_mosq = 3 / 5 * (t1 ** 5 - t0 ** 5) / (t1 ** 3 - t0 ** 3)
+        t_var = t_mosq - t_mean ** 2
+    return lift_gaussian(directions, t_mean, t_var, r_var, diagonal)
+
+
+def cast_rays(t_samples, origins, directions, radii, ray_shape, diagonal=True):
+    t0 = t_samples[..., :-1]  # [B, n_samples]
+    t1 = t_samples[..., 1:]
+    if ray_shape == 'cone':
+        gaussian_fn = conical_frustum_to_gaussian
+    elif ray_shape == 'cylinder':
+        raise NotImplementedError
+    else:
+        assert False
+    means, covs = gaussian_fn(directions, t0, t1, radii, diagonal)
+    means = means + torch.unsqueeze(origins, dim=-2)
+    return means, covs
+
+
+def sample_along_rays_360(origins, directions, radii, num_samples, near, far, randomized, disparity, ray_shape):
+    batch_size = origins.shape[0]
+    t_samples = torch.linspace(0., 1., num_samples + 1, device=origins.device)
+    far_inv = 1 / far
+    near_inv = 1 / near
+    t_inv = far_inv * t_samples + (1 - t_samples) * near_inv
+
+    if randomized:
+        mids = 0.5 * (t_inv[..., 1:] + t_inv[..., :-1])
+        upper = torch.cat([mids, t_inv[..., -1:]], -1)
+        lower = torch.cat([t_inv[..., :1], mids], -1)
+        t_rand = torch.rand(batch_size, num_samples + 1, device=origins.device)
+        t_inv = lower + (upper - lower) * t_rand
+    else:
+        # Broadcast t_inv to make the returned shape consistent.
+        t_inv = torch.broadcast_to(t_inv, [batch_size, num_samples + 1])
+    t = 1 / t_inv
+    means, covs = cast_rays(t, origins, directions, radii, ray_shape, False)
+    return t_inv, (means, covs)
+
+
+def sample_along_rays(origins, directions, radii, num_samples, near, far, randomized, disparity, ray_shape):
+    batch_size = origins.shape[0]
+
+    t_samples = torch.linspace(0., 1., num_samples + 1, device=origins.device)
+
+    if disparity:
+        t_samples = 1. / (1. / near * (1. - t_samples) + 1. / far * t_samples)
+    else:
+        # t_samples = near * (1. - t_samples) + far * t_samples
+        t_samples = near + (far - near) * t_samples
+
+    if randomized:
+        mids = 0.5 * (t_samples[..., 1:] + t_samples[..., :-1])
+        upper = torch.cat([mids, t_samples[..., -1:]], -1)
+        lower = torch.cat([t_samples[..., :1], mids], -1)
+        t_rand = torch.rand(batch_size, num_samples + 1, device=origins.device)
+        t_samples = lower + (upper - lower) * t_rand
+    else:
+        # Broadcast t_samples to make the returned shape consistent.
+        t_samples = torch.broadcast_to(t_samples, [batch_size, num_samples + 1])
+    means, covs = cast_rays(t_samples, origins, directions, radii, ray_shape)
+    return t_samples, (means, covs)
+
+
+def sorted_piecewise_constant_pdf(bins, weights, num_samples, randomized):
+    # Pad each weight vector (only if necessary) to bring its sum to `eps`. This
+    # avoids NaNs when the input is zeros or small, but has no effect otherwise.
+    eps = 1e-5
+    weight_sum = torch.sum(weights, dim=-1, keepdim=True)  # [B, 1]
+    padding = torch.maximum(torch.zeros_like(weight_sum), eps - weight_sum)
+    weights += padding / weights.shape[-1]
+    weight_sum += padding
+
+    # Compute the PDF and CDF for each weight vector, while ensuring that the CDF
+    # starts with exactly 0 and ends with exactly 1.
+    pdf = weights / weight_sum
+    cdf = torch.cumsum(pdf[..., :-1], dim=-1)
+    cdf = torch.minimum(torch.ones_like(cdf), cdf)
+    cdf = torch.cat([torch.zeros(list(cdf.shape[:-1]) + [1], device=cdf.device),
+                     cdf,
+                     torch.ones(list(cdf.shape[:-1]) + [1], device=cdf.device)],
+                    dim=-1)  # [B, N]
+
+    # Draw uniform samples.
+    if randomized:
+        s = 1 / num_samples
+        u = (torch.arange(num_samples, device=cdf.device) * s)[None, ...]
+        u = u + torch.empty(list(cdf.shape[:-1]) + [num_samples], device=cdf.device).uniform_(
+            to=(s - torch.finfo(torch.float32).eps))
+        # `u` is in [0, 1) --- it can be zero, but it can never be 1.
+        u = torch.minimum(u, torch.full_like(u, 1. - torch.finfo(torch.float32).eps, device=u.device))
+    else:
+        # Match the behavior of jax.random.uniform() by spanning [0, 1-eps].
+        u = torch.linspace(0., 1. - torch.finfo(torch.float32).eps, num_samples, device=cdf.device)
+        u = torch.broadcast_to(u, list(cdf.shape[:-1]) + [num_samples])
+    u = u.contiguous()
+    try:
+        inds = torch.searchsorted(cdf, u, right=True)
+    except:
+        # for lower version torch that does not have torch.searchsorted,
+        # you need to manually install from
+        # https://github.com/aliutkus/torchsearchsorted
+        from torchsearchsorted import searchsorted
+        inds = searchsorted(cdf, u, side='right')
+    below = torch.max(torch.zeros_like(inds - 1), inds - 1)
+    above = torch.min((cdf.shape[-1] - 1) * torch.ones_like(inds), inds)
+    inds_g = torch.stack([below, above], -1)  # (batch, N_samples, 2)
+
+    matched_shape = [inds_g.shape[0], inds_g.shape[1], cdf.shape[-1]]
+    cdf_g = torch.gather(cdf.unsqueeze(1).expand(matched_shape), 2, inds_g)
+    bins_g = torch.gather(bins.unsqueeze(1).expand(matched_shape), 2, inds_g)
+    denom = (cdf_g[..., 1] - cdf_g[..., 0])
+    denom = torch.where(denom < 1e-5, torch.ones_like(denom), denom)
+    t = (u - cdf_g[..., 0]) / denom
+    samples = bins_g[..., 0] + t * (bins_g[..., 1] - bins_g[..., 0])
+    return samples
+
+
+def resample_along_rays(origins, directions, radii, t_samples, weights, randomized, ray_shape, stop_grad,
+                        resample_padding):
+    if stop_grad:
+        with torch.no_grad():
+            weights_pad = torch.cat([weights[..., :1], weights, weights[..., -1:]], dim=-1)
+            weights_max = torch.maximum(weights_pad[..., :-1], weights_pad[..., 1:])
+            weights_blur = 0.5 * (weights_max[..., :-1] + weights_max[..., 1:])
+
+            # Add in a constant (the sampling function will renormalize the PDF).
+            weights = weights_blur + resample_padding
+
+            new_t_vals = sorted_piecewise_constant_pdf(
+                t_samples,
+                weights,
+                t_samples.shape[-1],
+                randomized,
+            )
+    else:
+        weights_pad = torch.cat([weights[..., :1], weights, weights[..., -1:]], dim=-1)
+        weights_max = torch.maximum(weights_pad[..., :-1], weights_pad[..., 1:])
+        weights_blur = 0.5 * (weights_max[..., :-1] + weights_max[..., 1:])
+
+        # Add in a constant (the sampling function will renormalize the PDF).
+        weights = weights_blur + resample_padding
+
+        new_t_vals = sorted_piecewise_constant_pdf(
+            t_samples,
+            weights,
+            t_samples.shape[-1],
+            randomized,
+        )
+    means, covs = cast_rays(new_t_vals, origins, directions, radii, ray_shape)
+    return new_t_vals, (means, covs)
+
+
+def expected_sin(x, x_var):
+    """Estimates mean and variance of sin(z), z ~ N(x, var)."""
+    # When the variance is wide, shrink sin towards zero.
+    y = torch.exp(-0.5 * x_var) * torch.sin(x)  # [B, N, 2*3*L]
+    y_var = 0.5 * (1 - torch.exp(-2 * x_var) * torch.cos(2 * x)) - y ** 2
+    y_var = torch.maximum(torch.zeros_like(y_var), y_var)
+    return y, y_var
+
+
+def integrated_pos_enc_360(means_covs):
+    P = torch.tensor([[0.8506508, 0, 0.5257311],
+                      [0.809017, 0.5, 0.309017],
+                      [0.5257311, 0.8506508, 0],
+                      [1, 0, 0],
+                      [0.809017, 0.5, -0.309017],
+                      [0.8506508, 0, -0.5257311],
+                      [0.309017, 0.809017, -0.5],
+                      [0, 0.5257311, -0.8506508],
+                      [0.5, 0.309017, -0.809017],
+                      [0, 1, 0],
+                      [-0.5257311, 0.8506508, 0],
+                      [-0.309017, 0.809017, -0.5],
+                      [0, 0.5257311, 0.8506508],
+                      [-0.309017, 0.809017, 0.5],
+                      [0.309017, 0.809017, 0.5],
+                      [0.5, 0.309017, 0.809017],
+                      [0.5, -0.309017, 0.809017],
+                      [0, 0, 1],
+                      [-0.5, 0.309017, 0.809017],
+                      [-0.809017, 0.5, 0.309017],
+                      [-0.809017, 0.5, -0.309017]]).T
+    means, covs = means_covs
+    P = P.to(means.device)
+    means, x_cov = parameterization(means, covs)
+    y = torch.matmul(means, P)
+    y_var = torch.sum((torch.matmul(x_cov, P)) * P, -2)
+    return expected_sin(torch.cat([y, y + 0.5 * torch.tensor(np.pi)], dim=-1), torch.cat([y_var] * 2, dim=-1))[0]
+
+
+def integrated_pos_enc(means_covs, min_deg, max_deg, diagonal=True):
+    if diagonal:
+        means, covs_diag = means_covs
+        scales = torch.tensor([2 ** i for i in range(min_deg, max_deg)], device=means.device)  # [L]
+        # [B, N, 1, 3] * [L, 1] = [B, N, L, 3]->[B, N, 3L]
+        y = rearrange(torch.unsqueeze(means, dim=-2) * torch.unsqueeze(scales, dim=-1),
+                      'batch sample scale_dim mean_dim -> batch sample (scale_dim mean_dim)')
+        # [B, N, 1, 3] * [L, 1] = [B, N, L, 3]->[B, N, 3L]
+        y_var = rearrange(torch.unsqueeze(covs_diag, dim=-2) * torch.unsqueeze(scales, dim=-1) ** 2,
+                          'batch sample scale_dim cov_dim -> batch sample (scale_dim cov_dim)')
+    else:
+        means, x_cov = means_covs
+        num_dims = means.shape[-1]
+        # [3, L]
+        basis = torch.cat([2 ** i * torch.eye(num_dims, device=means.device) for i in range(min_deg, max_deg)], 1)
+        y = torch.matmul(means, basis)  # [B, N, 3] * [3, 3L] = [B, N, 3L]
+        y_var = torch.sum((torch.matmul(x_cov, basis)) * basis, -2)
+    # sin(y + 0.5 * torch.tensor(np.pi)) = cos(y) 中国的学生脑子一定出现那句 “奇变偶不变 符号看象限”
+    return expected_sin(torch.cat([y, y + 0.5 * torch.tensor(np.pi)], dim=-1), torch.cat([y_var] * 2, dim=-1))[0]
+
+
+def pos_enc(x, min_deg, max_deg, append_identity=True):
+    """The positional encoding used by the original NeRF paper."""
+    scales = torch.tensor([2 ** i for i in range(min_deg, max_deg)], device=x.device)
+    # [B, 1, 3] * [L, 1] = [B, L, 3] -> [B, 3L]
+    xb = rearrange(torch.unsqueeze(x, dim=-2) * torch.unsqueeze(scales, dim=-1),
+                   'batch scale_dim x_dim -> batch (scale_dim x_dim)')
+    four_feat = torch.sin(torch.cat([xb, xb + 0.5 * torch.tensor(np.pi)], dim=-1))  # [B, 2*3*L]
+    if append_identity:
+        return torch.cat([x] + [four_feat], dim=-1)  # [B, 2*3*L+3]
+    else:
+        return four_feat
+
+
+def volumetric_rendering(rgb, density, t_samples, dirs, white_bkgd):
+    t_mids = 0.5 * (t_samples[..., :-1] + t_samples[..., 1:])
+    t_interval = t_samples[..., 1:] - t_samples[..., :-1]  # [B, N]
+    # models/mip.py:8 here sample point by multiply the interval with the direction without normalized, so
+    # the delta is norm(t1*d-t2*d) = (t1-t2)*norm(d)
+    delta = t_interval * torch.linalg.norm(torch.unsqueeze(dirs, dim=-2), dim=-1)
+    # Note that we're quietly turning density from [..., 0] to [...].
+    density_delta = density[..., 0] * delta
+
+    alpha = 1 - torch.exp(-density_delta)
+    trans = torch.exp(-torch.cat([
+        torch.zeros_like(density_delta[..., :1]),
+        torch.cumsum(density_delta[..., :-1], dim=-1)
+    ], dim=-1))
+    weights = alpha * trans  # [B, N]
+
+    comp_rgb = (torch.unsqueeze(weights, dim=-1) * rgb).sum(axis=-2)  # [B, N, 1] * [B, N, 3] -> [B, 3]
+    acc = weights.sum(axis=-1)
+    distance = (weights * t_mids).sum(axis=-1)
+    distance = torch.clamp(torch.nan_to_num(distance), t_samples[:, 0], t_samples[:, -1])
+    if white_bkgd:
+        comp_rgb = comp_rgb + (1. - torch.unsqueeze(acc, dim=-1))
+    return comp_rgb, distance, acc, weights
+
+
+def rearrange_render_image(rays, chunk_size=4096):
+    # change Rays to list: [origins, directions, viewdirs, radii, lossmult, near, far]
+    single_image_rays = [getattr(rays, key) for key in Rays_keys]
+    val_mask = single_image_rays[-3]
+
+    # flatten each Rays attribute and put on device
+    single_image_rays = [rays_attr.reshape(-1, rays_attr.shape[-1]) for rays_attr in single_image_rays]
+    # get the amount of full rays of an image
+    length = single_image_rays[0].shape[0]
+    # divide each Rays attr into N groups according to chunk_size,
+    # the length of the last group <= chunk_size
+    single_image_rays = [[rays_attr[i:i + chunk_size] for i in range(0, length, chunk_size)] for
+                         rays_attr in single_image_rays]
+    # get N, the N for each Rays attr is the same
+    length = len(single_image_rays[0])
+    # generate N Rays instances
+    single_image_rays = [Rays(*[rays_attr[i] for rays_attr in single_image_rays]) for i in range(length)]
+    return single_image_rays, val_mask
+
+
+def contract(x):
+    # x: [N, 3]
+    return (2 - 1 / (torch.norm(x, dim=-1, keepdim=True))) * x / torch.norm(x, dim=-1, keepdim=True)
+
+
+def parameterization(means, covs):
+
+    B, N, _ = means.shape
+    means = means.reshape([-1, 3])
+    if len(covs.shape) == 4:
+        covs = covs.reshape(-1, 3, 3)
+    else:
+        covs = covs.reshape(-1, 3)
+    contr_mask = (torch.norm(means, dim=-1, keepdim=True) > 1).detach()
+    with torch.no_grad():
+        jac = vmap(jacrev(contract))(means)
+        print('11', jac.shape, covs.shape)
+    means = torch.where(contr_mask, contract(means), means)
+    covs = torch.where(contr_mask.unsqueeze(-1).expand(jac.shape), jac, covs)
+    return means.reshape([B, N, 3]), covs.reshape([B, N, 3, 3])
+
+
+if __name__ == '__main__':
+    torch.manual_seed(0)
+    batch_size = 4096
+    origins = torch.rand([batch_size, 3])
+    directions = torch.rand(batch_size, 3)
+    radii = torch.rand([batch_size, 1])
+    num_samples = 64
+    near = torch.rand([batch_size, 1])
+    far = torch.rand([batch_size, 1])
+    randomized = True
+    disparity = False
+    ray_shape = 'cone'
+
+    means = torch.rand(4096, 32, 3, requires_grad=True)
+    convs = torch.rand(4096, 32, 3, 3, requires_grad=True)
+    # print(s.shape)
+    ss = sample_along_rays_360(origins, directions, radii, num_samples, near, far, randomized, disparity, ray_shape)
+    print(ss[0].shape, ss[1][0].shape, ss[1][1].shape)
+    s = integrated_pos_enc_360(ss[1])
+    # print(s.shape)
+    # ss = mipnerf360_scale(means, 0, 2)
+    # print(s)
+    # print(jac)
+```
+
+### models/mip_nerf.py
+```
+import torch
+from einops import repeat
+from models.mip import sample_along_rays, integrated_pos_enc, pos_enc, volumetric_rendering, resample_along_rays
+from collections import namedtuple
+
+
+def _xavier_init(linear):
+    torch.nn.init.xavier_uniform_(linear.weight.data)
+
+
+class MLP(torch.nn.Module):
+
+    def __init__(self, net_depth: int, net_width: int, net_depth_condition: int, net_width_condition: int,
+                 skip_index: int, num_rgb_channels: int, num_density_channels: int, activation: str,
+                 xyz_dim: int, view_dim: int):
+        super(MLP, self).__init__()
+        self.skip_index: int = skip_index  # Add a skip connection to the output of every N layers.
+        layers = []
+        for i in range(net_depth):
+            if i == 0:
+                dim_in = xyz_dim
+                dim_out = net_width
+            elif (i - 1) % skip_index == 0 and i > 1:
+                dim_in = net_width + xyz_dim
+                dim_out = net_width
+            else:
+                dim_in = net_width
+                dim_out = net_width
+            linear = torch.nn.Linear(dim_in, dim_out)
+            _xavier_init(linear)
+            if activation == 'relu':
+                layers.append(torch.nn.Sequential(linear, torch.nn.ReLU(True)))
+            else:
+                raise NotImplementedError
+        self.layers = torch.nn.ModuleList(layers)
+        del layers
+        self.density_layer = torch.nn.Linear(net_width, num_density_channels)
+        _xavier_init(self.density_layer)
+        self.extra_layer = torch.nn.Linear(net_width, net_width)  # extra_layer is not the same as NeRF
+        _xavier_init(self.extra_layer)
+        layers = []
+        for i in range(net_depth_condition):
+            if i == 0:
+                dim_in = net_width + view_dim
+                dim_out = net_width_condition
+            else:
+                dim_in = net_width_condition
+                dim_out = net_width_condition
+            linear = torch.nn.Linear(dim_in, dim_out)
+            _xavier_init(linear)
+            if activation == 'relu':
+                layers.append(torch.nn.Sequential(linear, torch.nn.ReLU(True)))
+            else:
+                raise NotImplementedError
+        self.view_layers = torch.nn.Sequential(*layers)
+        del layers
+        self.color_layer = torch.nn.Linear(net_width_condition, num_rgb_channels)
+
+    def forward(self, x, view_direction=None):
+        num_samples = x.shape[1]
+        inputs = x  # [B, N, 2*3*L]
+        for i, layer in enumerate(self.layers):
+            x = layer(x)
+            if i % self.skip_index == 0 and i > 0:
+                x = torch.cat([x, inputs], dim=-1)
+        raw_density = self.density_layer(x)
+        if view_direction is not None:
+            # Output of the first part of MLP.
+            bottleneck = self.extra_layer(x)
+            # Broadcast condition from [batch, feature] to
+            # [batch, num_samples, feature] since all the samples along the same ray
+            # have the same viewdir.
+            # view_direction: [B, 2*3*L] -> [B, N, 2*3*L]
+            view_direction = repeat(view_direction, 'batch feature -> batch sample feature', sample=num_samples)
+            x = torch.cat([bottleneck, view_direction], dim=-1)
+            # Here use 1 extra layer to align with the original nerf model.
+            x = self.view_layers(x)
+        raw_rgb = self.color_layer(x)
+        return raw_rgb, raw_density
+
+
+class MipNerf(torch.nn.Module):
+
+    def __init__(self, num_samples: int = 128,
+                 num_levels: int = 2,
+                 resample_padding: float = 0.01,
+                 stop_resample_grad: bool = True,
+                 use_viewdirs: bool = True,
+                 disparity: bool = False,
+                 ray_shape: str = 'cone',
+                 min_deg_point: int = 0,
+                 max_deg_point: int = 16,
+                 deg_view: int = 4,
+                 density_activation: str = 'softplus',
+                 density_noise: float = 0.,
+                 density_bias: float = -1.,
+                 rgb_activation: str = 'sigmoid',
+                 rgb_padding: float = 0.001,
+                 disable_integration: bool = False,
+                 append_identity: bool = True,
+                 mlp_net_depth: int = 8,
+                 mlp_net_width: int = 256,
+                 mlp_net_depth_condition: int = 1,
+                 mlp_net_width_condition: int = 128,
+                 mlp_skip_index: int = 4,
+                 mlp_num_rgb_channels: int = 3,
+                 mlp_num_density_channels: int = 1,
+                 mlp_net_activation: str = 'relu'):
+        super(MipNerf, self).__init__()
+        self.num_levels = num_levels  # The number of sampling levels.
+        self.num_samples = num_samples  # The number of samples per level.
+        self.disparity = disparity  # If True, sample linearly in disparity, not in depth.
+        self.ray_shape = ray_shape  # The shape of cast rays ('cone' or 'cylinder').
+        self.disable_integration = disable_integration  # If True, use PE instead of IPE.
+        self.min_deg_point = min_deg_point  # Min degree of positional encoding for 3D points.
+        self.max_deg_point = max_deg_point  # Max degree of positional encoding for 3D points.
+        self.use_viewdirs = use_viewdirs  # If True, use view directions as a condition.
+        self.deg_view = deg_view  # Degree of positional encoding for viewdirs.
+        self.density_noise = density_noise  # Standard deviation of noise added to raw density.
+        self.density_bias = density_bias  # The shift added to raw densities pre-activation.
+        self.resample_padding = resample_padding  # Dirichlet/alpha "padding" on the histogram.
+        self.stop_resample_grad = stop_resample_grad  # If True, don't backprop across levels')
+        mlp_xyz_dim = (max_deg_point - min_deg_point) * 3 * 2
+        mlp_view_dim = deg_view * 3 * 2
+        mlp_view_dim = mlp_view_dim + 3 if append_identity else mlp_view_dim
+        self.mlp = MLP(mlp_net_depth, mlp_net_width, mlp_net_depth_condition, mlp_net_width_condition,
+                       mlp_skip_index, mlp_num_rgb_channels, mlp_num_density_channels, mlp_net_activation,
+                       mlp_xyz_dim, mlp_view_dim)
+        if rgb_activation == 'sigmoid':  # The RGB activation.
+            self.rgb_activation = torch.nn.Sigmoid()
+        else:
+            raise NotImplementedError
+        self.rgb_padding = rgb_padding
+        if density_activation == 'softplus':  # Density activation.
+            self.density_activation = torch.nn.Softplus()
+        else:
+            raise NotImplementedError
+
+    def forward(self, rays: namedtuple, randomized: bool, white_bkgd: bool):
+        ret = []
+        t_samples, weights = None, None
+        for i_level in range(self.num_levels):
+            # key, rng = random.split(rng)
+            if i_level == 0:
+                # Stratified sampling along rays
+                t_samples, means_covs = sample_along_rays(
+                    rays.origins,
+                    rays.directions,
+                    rays.radii,
+                    self.num_samples,
+                    rays.near,
+                    rays.far,
+                    randomized,
+                    self.disparity,
+                    self.ray_shape,
+                )
+            else:
+                t_samples, means_covs = resample_along_rays(
+                    rays.origins,
+                    rays.directions,
+                    rays.radii,
+                    t_samples,
+                    weights,
+                    randomized,
+                    self.ray_shape,
+                    self.stop_resample_grad,
+                    resample_padding=self.resample_padding,
+                )
+            if self.disable_integration:
+                means_covs = (means_covs[0], torch.zeros_like(means_covs[1]))
+            samples_enc = integrated_pos_enc(
+                means_covs,
+                self.min_deg_point,
+                self.max_deg_point,
+            )  # samples_enc: [B, N, 2*3*L]  L:(max_deg_point - min_deg_point)
+
+            # Point attribute predictions
+            if self.use_viewdirs:
+                viewdirs_enc = pos_enc(
+                    rays.viewdirs,
+                    min_deg=0,
+                    max_deg=self.deg_view,
+                    append_identity=True,
+                )
+                raw_rgb, raw_density = self.mlp(samples_enc, viewdirs_enc)
+            else:
+                raw_rgb, raw_density = self.mlp(samples_enc)
+
+            # Add noise to regularize the density predictions if needed.
+            if randomized and (self.density_noise > 0):
+                raw_density += self.density_noise * torch.randn(raw_density.shape, dtype=raw_density.dtype)
+
+            # Volumetric rendering.
+            rgb = self.rgb_activation(raw_rgb)  # [B, N, 3]
+            rgb = rgb * (1 + 2 * self.rgb_padding) - self.rgb_padding
+            density = self.density_activation(raw_density + self.density_bias)  # [B, N, 1]
+            comp_rgb, distance, acc, weights = volumetric_rendering(
+                rgb,
+                density,
+                t_samples,
+                rays.directions,
+                white_bkgd=white_bkgd,
+            )
+            ret.append((comp_rgb, distance, acc, weights, t_samples))
+
+        return ret
+```
+
+### models/nerf.py
+```
+import torch
+from pytorch_lightning import LightningModule
+from models.mip_nerf import MipNerf
+from models.mip import rearrange_render_image, distloss
+from utils.caculator import calc_psnr
+from datasets import dataset_dict
+
+from utils.lr_schedule import MipLRDecay
+from torch.utils.data import DataLoader
+from utils.visualize import stack_rgb, visualize_depth
+
+
+class MipNeRFSystem(LightningModule):
+    def __init__(self, hparams):
+        super(MipNeRFSystem, self).__init__()
+        self.save_hyperparameters(hparams)
+        self.train_randomized = hparams['train.randomized']
+        self.val_randomized = hparams['val.randomized']
+        self.white_bkgd = hparams['train.white_bkgd']
+        self.val_chunk_size = hparams['val.chunk_size']
+        self.batch_size = self.hparams['train.batch_size']
+        self.mip_nerf = MipNerf(
+            num_samples=hparams['nerf.num_samples'],
+            num_levels=hparams['nerf.num_levels'],
+            resample_padding=hparams['nerf.resample_padding'],
+            stop_resample_grad=hparams['nerf.stop_resample_grad'],
+            use_viewdirs=hparams['nerf.use_viewdirs'],
+            disparity=hparams['nerf.disparity'],
+            ray_shape=hparams['nerf.ray_shape'],
+            min_deg_point=hparams['nerf.min_deg_point'],
+            max_deg_point=hparams['nerf.max_deg_point'],
+            deg_view=hparams['nerf.deg_view'],
+            density_activation=hparams['nerf.density_activation'],
+            density_noise=hparams['nerf.density_noise'],
+            density_bias=hparams['nerf.density_bias'],
+            rgb_activation=hparams['nerf.rgb_activation'],
+            rgb_padding=hparams['nerf.rgb_padding'],
+            disable_integration=hparams['nerf.disable_integration'],
+            append_identity=hparams['nerf.append_identity'],
+            mlp_net_depth=hparams['nerf.mlp.net_depth'],
+            mlp_net_width=hparams['nerf.mlp.net_width'],
+            mlp_net_depth_condition=hparams['nerf.mlp.net_depth_condition'],
+            mlp_net_width_condition=hparams['nerf.mlp.net_width_condition'],
+            mlp_skip_index=hparams['nerf.mlp.skip_index'],
+            mlp_num_rgb_channels=hparams['nerf.mlp.num_rgb_channels'],
+            mlp_num_density_channels=hparams['nerf.mlp.num_density_channels'],
+            mlp_net_activation=hparams['nerf.mlp.net_activation']
+        )
+
+    def forward(self, batch_rays: torch.Tensor, randomized: bool, white_bkgd: bool):
+        # TODO make a multi chunk
+        res = self.mip_nerf(batch_rays, randomized,
+                            white_bkgd)  # num_layers result
+        return res
+
+
+    def setup(self, stage):
+        dataset = dataset_dict[self.hparams['dataset_name']]
+
+        self.train_dataset = dataset(data_dir=self.hparams['data_path'],
+                                     split='train',
+                                     white_bkgd=self.hparams['train.white_bkgd'],
+                                     batch_type=self.hparams['train.batch_type'],
+                                     )
+        self.val_dataset = dataset(data_dir=self.hparams['data_path'],
+                                   split='val',
+                                   white_bkgd=self.hparams['val.white_bkgd'],
+                                   batch_type=self.hparams['val.batch_type']
+                                   )
+
+    def configure_optimizers(self):
+        optimizer = torch.optim.Adam(
+            self.mip_nerf.parameters(), lr=self.hparams['optimizer.lr_init'])
+        scheduler = MipLRDecay(optimizer, self.hparams['optimizer.lr_init'], self.hparams['optimizer.lr_final'],
+                               self.hparams['optimizer.max_steps'], self.hparams['optimizer.lr_delay_steps'],
+                               self.hparams['optimizer.lr_delay_mult'])
+        return [optimizer], [{'scheduler': scheduler, 'interval': 'step'}]
+
+    def train_dataloader(self):
+        return DataLoader(self.train_dataset,
+                          shuffle=True,
+                          num_workers=self.hparams['train.num_work'],
+                          batch_size=self.hparams['train.batch_size'],
+                          pin_memory=True)
+
+    def val_dataloader(self):
+        # must give 1 worker
+        return DataLoader(self.val_dataset,
+                          shuffle=False,
+                          num_workers=1,
+                          # validate one image (H*W rays) at a time
+                          batch_size=1,
+                          pin_memory=True,
+                          persistent_workers=True)
+
+    def training_step(self, batch, batch_nb):
+        rays, rgbs = batch
+        ret = self(rays, self.train_randomized, self.white_bkgd)
+        # calculate loss for coarse and fine
+        mask = rays.lossmult
+        if self.hparams['loss.disable_multiscale_loss']:
+            mask = torch.ones_like(mask)
+        losses = []
+        distlosses = []
+        for (rgb, _, _, weights, t_samples) in ret:
+            losses.append(
+                (mask * (rgb - rgbs[..., :3]) ** 2).sum() / mask.sum())
+            distlosses.append(distloss(weights, t_samples))
+        # The loss is a sum of coarse and fine MSEs
+        mse_corse, mse_fine = losses
+        loss = self.hparams['loss.coarse_loss_mult'] * \
+            (mse_corse + 0.01 * distlosses[0]) + mse_fine + 0.01*distlosses[-1]
+        with torch.no_grad():
+            psnrs = []
+            for (rgb, _, _, _, _) in ret:
+                psnrs.append(calc_psnr(rgb, rgbs[..., :3]))
+            psnr_corse, psnr_fine = psnrs
+        self.log('lr', self.optimizers().optimizer.param_groups[0]['lr'])
+        self.log('train/loss', loss)
+        self.log('train/psnr', psnr_fine, prog_bar=True)
+
+        return loss
+
+    def validation_step(self, batch, batch_nb):
+        _, rgbs = batch
+        rgb_gt = rgbs[..., :3]
+        coarse_rgb, fine_rgb, val_mask = self.render_image(batch)
+
+        val_mse_coarse = (val_mask * (coarse_rgb - rgb_gt)
+                          ** 2).sum() / val_mask.sum()
+        val_mse_fine = (val_mask * (fine_rgb - rgb_gt)
+                        ** 2).sum() / val_mask.sum()
+
+        val_loss = self.hparams['loss.coarse_loss_mult'] * \
+            val_mse_coarse + val_mse_fine
+
+        val_psnr_fine = calc_psnr(fine_rgb, rgb_gt)
+
+        log = {'val/loss': val_loss, 'val/psnr': val_psnr_fine}
+        stack = stack_rgb(rgb_gt, coarse_rgb, fine_rgb)  # (3, 3, H, W)
+        self.logger.experiment.add_images('val/GT_coarse_fine',
+                                          stack, self.global_step)
+        return log
+
+    def validation_epoch_end(self, outputs):
+        mean_loss = torch.stack([x['val/loss'] for x in outputs]).mean()
+        mean_psnr = torch.stack([x['val/psnr'] for x in outputs]).mean()
+
+        self.log('val/loss', mean_loss)
+        self.log('val/psnr', mean_psnr, prog_bar=True)
+
+    def render_image(self, batch):
+        rays, rgbs = batch
+        _, height, width, _ = rgbs.shape  # N H W C
+        single_image_rays, val_mask = rearrange_render_image(
+            rays, self.val_chunk_size)
+        coarse_rgb, fine_rgb = [], []
+        distances = []
+        with torch.no_grad():
+            for batch_rays in single_image_rays:
+                (c_rgb, _, _, _, _), (f_rgb, distance, _, _, _) = self(
+                    batch_rays, self.val_randomized, self.white_bkgd)
+                coarse_rgb.append(c_rgb)
+                fine_rgb.append(f_rgb)
+                distances.append(distance)
+
+        coarse_rgb = torch.cat(coarse_rgb, dim=0)
+        fine_rgb = torch.cat(fine_rgb, dim=0)
+        distances = torch.cat(distances, dim=0)
+        distances = distances.reshape(1, height, width)  # H W
+        distances = visualize_depth(distances)
+        self.logger.experiment.add_image('distance', distances, self.global_step)
+
+        coarse_rgb = coarse_rgb.reshape(
+            1, height, width, coarse_rgb.shape[-1])  # N H W C
+        fine_rgb = fine_rgb.reshape(
+            1, height, width, fine_rgb.shape[-1])  # N H W C
+        return coarse_rgb, fine_rgb, val_mask
+```
+
+### utils/caculator.py
+```
+from typing import Tuple
+import numpy as np
+import os
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+# all copyright belong to pytorch geometry
+def gaussian(window_size, sigma):
+    def gauss_fcn(x):
+        return -(x - window_size // 2) ** 2 / float(2 * sigma ** 2)
+
+    gauss = torch.stack(
+        [torch.exp(torch.tensor(gauss_fcn(x))) for x in range(window_size)])
+    return gauss / gauss.sum()
+
+
+def get_gaussian_kernel(ksize: int, sigma: float) -> torch.Tensor:
+    if not isinstance(ksize, int) or ksize % 2 == 0 or ksize <= 0:
+        raise TypeError("ksize must be an odd positive integer. Got {}"
+                        .format(ksize))
+    window_1d: torch.Tensor = gaussian(ksize, sigma)
+    return window_1d
+
+
+def get_gaussian_kernel2d(ksize: Tuple[int, int],
+                          sigma: Tuple[float, float]) -> torch.Tensor:
+    if not isinstance(ksize, tuple) or len(ksize) != 2:
+        raise TypeError("ksize must be a tuple of length two. Got {}"
+                        .format(ksize))
+    if not isinstance(sigma, tuple) or len(sigma) != 2:
+        raise TypeError("sigma must be a tuple of length two. Got {}"
+                        .format(sigma))
+    ksize_x, ksize_y = ksize
+    sigma_x, sigma_y = sigma
+    kernel_x: torch.Tensor = get_gaussian_kernel(ksize_x, sigma_x)
+    kernel_y: torch.Tensor = get_gaussian_kernel(ksize_y, sigma_y)
+    kernel_2d: torch.Tensor = torch.matmul(
+        kernel_x.unsqueeze(-1), kernel_y.unsqueeze(-1).t())
+    return kernel_2d
+
+
+class SSIM(nn.Module):
+    def __init__(
+            self,
+            window_size: int,
+            reduction: str = 'none',
+            max_val: float = 1.0) -> None:
+        super(SSIM, self).__init__()
+        self.window_size: int = window_size
+        self.max_val: float = max_val
+        self.reduction: str = reduction
+
+        self.window: torch.Tensor = get_gaussian_kernel2d(
+            (window_size, window_size), (1.5, 1.5))
+        self.padding: int = self.compute_zero_padding(window_size)
+
+        self.C1: float = (0.01 * self.max_val) ** 2
+        self.C2: float = (0.03 * self.max_val) ** 2
+
+    @staticmethod
+    def compute_zero_padding(kernel_size: int) -> int:
+        """Computes zero padding."""
+        return (kernel_size - 1) // 2
+
+    def filter2D(
+            self,
+            input: torch.Tensor,
+            kernel: torch.Tensor,
+            channel: int) -> torch.Tensor:
+        return F.conv2d(input, kernel, padding=self.padding, groups=channel)
+
+    def forward(self, img1: torch.Tensor, img2: torch.Tensor) -> torch.Tensor:
+        if not torch.is_tensor(img1):
+            raise TypeError("Input img1 type is not a torch.Tensor. Got {}"
+                            .format(type(img1)))
+        if not torch.is_tensor(img2):
+            raise TypeError("Input img2 type is not a torch.Tensor. Got {}"
+                            .format(type(img2)))
+        if not len(img1.shape) == 4:
+            raise ValueError("Invalid img1 shape, we expect BxCxHxW. Got: {}"
+                             .format(img1.shape))
+        if not len(img2.shape) == 4:
+            raise ValueError("Invalid img2 shape, we expect BxCxHxW. Got: {}"
+                             .format(img2.shape))
+        if not img1.shape == img2.shape:
+            raise ValueError("img1 and img2 shapes must be the same. Got: {}"
+                             .format(img1.shape, img2.shape))
+        if not img1.device == img2.device:
+            raise ValueError("img1 and img2 must be in the same device. Got: {}"
+                             .format(img1.device, img2.device))
+        if not img1.dtype == img2.dtype:
+            raise ValueError("img1 and img2 must be in the same dtype. Got: {}"
+                             .format(img1.dtype, img2.dtype))
+        # prepare kernel
+        b, c, h, w = img1.shape
+        tmp_kernel: torch.Tensor = self.window.to(img1.device).to(img1.dtype)
+        kernel: torch.Tensor = tmp_kernel.repeat(c, 1, 1, 1)
+
+        # compute local mean per channel
+        mu1: torch.Tensor = self.filter2D(img1, kernel, c)
+        mu2: torch.Tensor = self.filter2D(img2, kernel, c)
+
+        mu1_sq = mu1.pow(2)
+        mu2_sq = mu2.pow(2)
+        mu1_mu2 = mu1 * mu2
+
+        # compute local sigma per channel
+        sigma1_sq = self.filter2D(img1 * img1, kernel, c) - mu1_sq
+        sigma2_sq = self.filter2D(img2 * img2, kernel, c) - mu2_sq
+        sigma12 = self.filter2D(img1 * img2, kernel, c) - mu1_mu2
+
+        ssim_map = ((2 * mu1_mu2 + self.C1) * (2 * sigma12 + self.C2)) / \
+                   ((mu1_sq + mu2_sq + self.C1) * (sigma1_sq + sigma2_sq + self.C2))
+
+        loss = ssim_map
+        # loss = torch.clamp(1. - ssim_map, min=0, max=1) / 2.
+
+        if self.reduction == 'mean':
+            loss = torch.mean(loss)
+        elif self.reduction == 'sum':
+            loss = torch.sum(loss)
+        elif self.reduction == 'none':
+            pass
+        return loss
+
+
+def summarize_results(folder, scene_names, num_buckets):
+    metric_names = ['psnrs', 'ssims']
+    precisions = [4, 4, 4, 4]
+
+    results = []
+    for scene_name in scene_names:
+        values = []
+        for metric_name in metric_names:
+            filename = os.path.join(folder, 'test', scene_name, f'{metric_name}.txt')
+            with open(filename) as f:
+                v = np.array([float(s) for s in f.readline().split(' ')])
+                values.append(np.mean(np.reshape(v, [-1, num_buckets]), 0))
+        results.append(np.concatenate(values))
+    avg_results = np.mean(np.array(results), 0)
+
+    # psnr, ssim, lpips = np.mean(np.reshape(avg_results, [-1, num_buckets]), 1)
+    psnr, ssim = np.mean(np.reshape(avg_results, [-1, num_buckets]), 1)
+
+    mse = np.exp(-0.1 * np.log(10.) * psnr)
+    dssim = np.sqrt(1 - ssim)
+    avg_avg = np.exp(np.mean(np.log(np.array([mse, dssim]))))
+
+    s = []
+    for i, v in enumerate(np.reshape(avg_results, [-1, num_buckets])):
+        s.append(' '.join([f'{s:0.{precisions[i]}f}' for s in v]))
+    s.append(f'{avg_avg:0.{precisions[-1]}f}')
+    return ' | '.join(s)
+
+
+def ssim(
+        img1: torch.Tensor,
+        img2: torch.Tensor,
+        window_size: int,
+        reduction: str = 'none',
+        max_val: float = 1.0) -> torch.Tensor:
+    r"""Function that measures the Structural Similarity (SSIM) index between
+    See :class:`torchgeometry.losses.SSIM` for details.
+        - Input: :math:`(B, C, H, W)`
+        - Target :math:`(B, C, H, W)`
+        - Output: scale, if reduction is 'none', then :math:`(B, C, H, W)`
+    """
+    return SSIM(window_size, reduction, max_val)(img1, img2)
+
+
+def calc_mse(x: torch.Tensor, y: torch.Tensor):
+    """
+    Calculates the mean square error between tensors `x` and `y`.
+    """
+    return torch.mean((x - y) ** 2)
+
+
+def calc_psnr(x: torch.Tensor, y: torch.Tensor):
+    """
+    Calculates the Peak-signal-to-noise ratio between tensors `x` and `y`.
+    """
+    mse = calc_mse(x, y)
+    psnr = -10.0 * torch.log10(mse)
+    return psnr
+
+
+def eval_errors(pred_color: torch.Tensor, batch_pixels: torch.Tensor):
+    psnr_val = calc_psnr(pred_color, batch_pixels)
+    if pred_color.shape[-1] == 3 and batch_pixels.shape[-1] == 3:
+        pred_color = pred_color.permute(0, 3, 1, 2)
+        batch_pixels = batch_pixels.permute(0, 3, 1, 2)
+    ssim_val = ssim(pred_color, batch_pixels, window_size=11, reduction='mean')
+    return psnr_val, ssim_val
+```
+
+### utils/lr_schedule.py
+```
+import torch
+import numpy as np
+
+
+class MipLRDecay(torch.optim.lr_scheduler._LRScheduler):
+    def __init__(self, optimizer,
+                 lr_init: float,
+                 lr_final: float,
+                 max_steps: int,
+                 lr_delay_steps: int,
+                 lr_delay_mult: float):
+        self.lr_init = lr_init
+        self.lr_final = lr_final
+        self.max_steps = max_steps
+        self.lr_delay_steps = lr_delay_steps
+        self.lr_delay_mult = lr_delay_mult
+        super(MipLRDecay, self).__init__(optimizer)
+    def get_lr(self):
+        if self.lr_delay_steps > 0:
+            # A kind of reverse cosine decay.
+            delay_rate = self.lr_delay_mult + (1 - self.lr_delay_mult) * np.sin(
+                0.5 * np.pi * np.clip(self.last_epoch / self.lr_delay_steps, 0, 1))
+        else:
+            delay_rate = 1.
+        t = np.clip(self.last_epoch / self.max_steps, 0, 1)
+        log_lerp = np.exp(np.log(self.lr_init) * (1 - t) + np.log(self.lr_final) * t)
+        return [delay_rate * log_lerp]
+```
+
+### utils/visualize.py
+```
+import torch
+import os
+import torchvision
+import torchvision.transforms as T
+import numpy as np
+import cv2
+from PIL import Image
+import matplotlib.pyplot as plt
+from scipy.spatial.transform import Rotation as R
+
+
+def normalize(v):
+    """Normalize a vector."""
+    return v / np.linalg.norm(v)
+
+
+def vis_lr(lr_init: float = 5e-4,
+           lr_final: float = 5e-6,
+           max_steps: int = 2000000,
+           lr_delay_steps: int = 2500,
+           lr_delay_mult: float = 0.01):
+    def get_lr(last_epoch):
+        if lr_delay_steps > 0:
+            # A kind of reverse cosine decay.
+            delay_rate = lr_delay_mult + (1 - lr_delay_mult) * np.sin(
+                0.5 * np.pi * np.clip(last_epoch / lr_delay_steps, 0, 1))
+
+        else:
+            delay_rate = 1.
+        t = np.clip(last_epoch / max_steps, 0, 1)
+        log_lerp = np.exp(np.log(lr_init) * (1 - t) + np.log(lr_final) * t)
+        return [delay_rate * log_lerp]
+
+    lr = []
+    step = []
+    for i in range(max_steps):
+        step += [i]
+        lr += get_lr(i)
+    p = np.stack([step, lr], 1)
+    plt.plot(p[:, 0], p[:, 1])
+    plt.xscale('log')
+    plt.yscale('log')
+    plt.show()
+
+
+def save_image_tensor(image: torch.tensor, height: int, width: int, save_path: str, nhwc: bool = True):
+    image = image.detach().cpu().clamp(0.0, 1.0)
+    if image.dim() == 3:
+        image = image[None, ...]
+        if nhwc:  # nhwc -> nchw
+            image = image.permute(0, 3, 1, 2)
+        torchvision.utils.save_image(image, save_path)
+    elif image.dim() == 4:
+        if nhwc:  # nhwc -> nchw
+            image = image.permute(0, 3, 1, 2)
+        torchvision.utils.save_image(image, save_path)
+    elif image.dim() == 2:  # flatten
+        image = image.reshape(1, height, width, 1)
+        if nhwc:  # nhwc -> nchw
+            image = image.permute(0, 3, 1, 2)
+        torchvision.utils.save_image(image, save_path)
+    else:
+        raise NotImplementedError
+
+
+def save_images(rgb, dist, acc, path, idx):
+    B, H, W, C = rgb.shape
+    color_dist = visualize_depth(dist)
+    color_acc = visualize_depth(acc)
+    save_image_tensor(rgb, H, W, os.path.join(path, str('{:05d}'.format(idx)) + '_rgb' + '.png'))
+    save_image_tensor(color_dist, H, W, os.path.join(path, str('{:05d}'.format(idx)) + '_dist' + '.png'), False)
+    save_image_tensor(color_acc, H, W, os.path.join(path, str('{:05d}'.format(idx)) + '_acc' + '.png'), False)
+
+
+def visualize_depth(depth, cmap=cv2.COLORMAP_JET):
+    """
+    depth: (H, W)
+    """
+    x = depth.cpu().numpy()
+    if len(x.shape) > 2:
+        x = np.squeeze(x)
+    x = np.nan_to_num(x)  # change nan to 0
+    mi = np.min(x)  # get minimum depth
+    ma = np.max(x)
+    x = (x - mi) / max(ma - mi, 1e-8)  # normalize to 0~1
+    x = (255 * x).astype(np.uint8)
+    x_ = Image.fromarray(cv2.applyColorMap(x, cmap))
+    x_ = T.ToTensor()(x_)  # (3, H, W)
+    return x_
+
+
+def gen_render_path(c2ws, N_views=30):
+    N = len(c2ws)
+    rotvec, positions = [], []
+    rotvec_inteplat, positions_inteplat = [], []
+    weight = np.linspace(1.0, .0, N_views // 3, endpoint=False).reshape(-1, 1)
+    for i in range(N):
+        r = R.from_matrix(c2ws[i, :3, :3])
+        euler_ange = r.as_euler('xyz', degrees=True).reshape(1, 3)
+        if i:
+            mask = np.abs(euler_ange - rotvec[0]) > 180
+            euler_ange[mask] += 360.0
+        rotvec.append(euler_ange)
+        positions.append(c2ws[i, :3, 3:].reshape(1, 3))
+
+        if i:
+            rotvec_inteplat.append(weight * rotvec[i - 1] + (1.0 - weight) * rotvec[i])
+            positions_inteplat.append(weight * positions[i - 1] + (1.0 - weight) * positions[i])
+
+    rotvec_inteplat.append(weight * rotvec[-1] + (1.0 - weight) * rotvec[0])
+    positions_inteplat.append(weight * positions[-1] + (1.0 - weight) * positions[0])
+
+    c2ws_render = []
+    angles_inteplat, positions_inteplat = np.concatenate(rotvec_inteplat), np.concatenate(positions_inteplat)
+    for rotvec, position in zip(angles_inteplat, positions_inteplat):
+        c2w = np.eye(4)
+        c2w[:3, :3] = R.from_euler('xyz', rotvec, degrees=True).as_matrix()
+        c2w[:3, 3:] = position.reshape(3, 1)
+        c2ws_render.append(c2w.copy())
+    c2ws_render = np.stack(c2ws_render)
+    return c2ws_render
+
+
+def create_spiral_poses(radii, focus_depth, n_poses=120):
+
+    poses_spiral = []
+    for t in np.linspace(0, 4 * np.pi, n_poses + 1)[:-1]:  # rotate 4pi (2 rounds)
+        # the parametric function of the spiral (see the interactive web)
+        center = np.array([np.cos(t), -np.sin(t), -np.sin(0.5 * t)]) * radii
+
+        # the viewing z axis is the vector pointing from the @focus_depth plane
+        # to @center
+        z = normalize(center - np.array([0, 0, -focus_depth]))
+
+        # compute other axes as in @average_poses
+        y_ = np.array([0, 1, 0])  # (3)
+        x = normalize(np.cross(y_, z))  # (3)
+        y = np.cross(z, x)  # (3)
+
+        poses_spiral += [np.stack([x, y, z, center], 1)]  # (3, 4)
+
+    return np.stack(poses_spiral, 0)  # (n_poses, 3, 4)
+
+
+def create_spheric_poses(radius, n_poses=120):
+
+    def spheric_pose(theta, phi, radius):
+        trans_t = lambda t: np.array([
+            [1, 0, 0, 0],
+            [0, 1, 0, 0],
+            [0, 0, 1, t],
+            [0, 0, 0, 1],
+        ])
+
+        rot_phi = lambda phi: np.array([
+            [1, 0, 0, 0],
+            [0, np.cos(phi), -np.sin(phi), 0],
+            [0, np.sin(phi), np.cos(phi), 0],
+            [0, 0, 0, 1],
+        ])
+
+        rot_theta = lambda th: np.array([
+            [np.cos(th), 0, -np.sin(th), 0],
+            [0, 1, 0, 0],
+            [np.sin(th), 0, np.cos(th), 0],
+            [0, 0, 0, 1],
+        ])
+
+        c2w = rot_theta(theta) @ rot_phi(phi) @ trans_t(radius)
+        c2w = np.array([[-1, 0, 0, 0], [0, 0, 1, 0], [0, 1, 0, 0], [0, 0, 0, 1]]) @ c2w
+        return c2w[:3]
+
+    spheric_poses = []
+    for th in np.linspace(0, 2 * np.pi, n_poses + 1)[:-1]:
+        spheric_poses += [spheric_pose(th, -np.pi / 5, radius)]  # 36 degree view downwards
+    return np.stack(spheric_poses, 0)
+
+
+def stack_rgb(rgb_gt, coarse_rgb, fine_rgb):
+    img_gt = rgb_gt.squeeze(0).permute(2, 0, 1).cpu()  # (3, H, W)
+    coarse_rgb = coarse_rgb.squeeze(0).permute(2, 0, 1).cpu()
+    fine_rgb = fine_rgb.squeeze(0).permute(2, 0, 1).cpu()
+
+    stack = torch.stack([img_gt, coarse_rgb, fine_rgb])  # (3, 3, H, W)
+    return stack
+```
+
+### utils/visualize_cameras.py
+```
+import open3d as o3d
+import json
+import numpy as np
+import cv2
+import os
+import argparse
+from utils.visualize import create_spheric_poses
+
+np.random.seed(11)
+
+
+def get_camera_frustum(img_size, K, W2C, frustum_length=0.5, color=[0., 1., 0.]):
+    W, H = img_size
+    hfov = np.rad2deg(np.arctan(W / 2. / K[0, 0]) * 2.)
+    vfov = np.rad2deg(np.arctan(H / 2. / K[1, 1]) * 2.)
+    half_w = frustum_length * np.tan(np.deg2rad(hfov / 2.))
+    half_h = frustum_length * np.tan(np.deg2rad(vfov / 2.))
+
+    # build view frustum for camera (I, 0)
+    frustum_points = np.array([[0., 0., 0.],  # frustum origin
+                               [-half_w, -half_h, frustum_length],  # top-left image corner
+                               [half_w, -half_h, frustum_length],  # top-right image corner
+                               [half_w, half_h, frustum_length],  # bottom-right image corner
+                               [-half_w, half_h, frustum_length]])  # bottom-left image corner
+    frustum_lines = np.array([[0, i] for i in range(1, 5)] + [[i, (i + 1)] for i in range(1, 4)] + [[4, 1]])
+    frustum_colors = np.tile(np.array(color).reshape((1, 3)), (frustum_lines.shape[0], 1))
+
+    # frustum_colors = np.vstack((np.tile(np.array([[1., 0., 0.]]), (4, 1)),
+    #                            np.tile(np.array([[0., 1., 0.]]), (4, 1))))
+
+    # transform view frustum from (I, 0) to (R, t)
+    C2W = np.linalg.inv(W2C)
+    frustum_points = np.dot(np.hstack((frustum_points, np.ones_like(frustum_points[:, 0:1]))), C2W.T)
+    frustum_points = frustum_points[:, :3] / frustum_points[:, 3:4]
+
+    return frustum_points, frustum_lines, frustum_colors
+
+
+def frustums2lineset(frustums):
+    N = len(frustums)
+    merged_points = np.zeros((N * 5, 3))  # 5 vertices per frustum
+    merged_lines = np.zeros((N * 8, 2))  # 8 lines per frustum
+    merged_colors = np.zeros((N * 8, 3))  # each line gets a color
+
+    for i, (frustum_points, frustum_lines, frustum_colors) in enumerate(frustums):
+        merged_points[i * 5:(i + 1) * 5, :] = frustum_points
+        merged_lines[i * 8:(i + 1) * 8, :] = frustum_lines + i * 5
+        merged_colors[i * 8:(i + 1) * 8, :] = frustum_colors
+
+    lineset = o3d.geometry.LineSet()
+    lineset.points = o3d.utility.Vector3dVector(merged_points)
+    lineset.lines = o3d.utility.Vector2iVector(merged_lines)
+    lineset.colors = o3d.utility.Vector3dVector(merged_colors)
+
+    return lineset
+
+
+def visualize_cameras(colored_camera_dicts, sphere_radius, geometry_file=None, geometry_type='mesh'):
+    sphere = o3d.geometry.TriangleMesh.create_sphere(radius=sphere_radius, resolution=10)
+    sphere = o3d.geometry.LineSet.create_from_triangle_mesh(sphere)
+    sphere.paint_uniform_color((1, 0, 0))
+
+    coord_frame = o3d.geometry.TriangleMesh.create_coordinate_frame(size=0.5, origin=[0., 0., 0.])
+    things_to_draw = [sphere, coord_frame]
+
+    idx = 0
+    for color, camera_dict in colored_camera_dicts:
+        idx += 1
+
+        cnt = 0
+        frustums = []
+        for img_name in sorted(camera_dict.keys()):
+            K = np.array(camera_dict[img_name]['K']).reshape((4, 4))
+            W2C = np.array(camera_dict[img_name]['W2C']).reshape((4, 4))
+            img_size = camera_dict[img_name]['img_size']
+            camera_size = camera_dict[img_name]['camera_size']
+            frustums.append(get_camera_frustum(img_size, K, W2C, frustum_length=camera_size, color=color))
+            cnt += 1
+        cameras = frustums2lineset(frustums)
+        things_to_draw.append(cameras)
+
+    if geometry_file is not None:
+        if geometry_type == 'mesh':
+            geometry = o3d.io.read_triangle_mesh(geometry_file)
+            geometry.compute_vertex_normals()
+        elif geometry_type == 'pointcloud':
+            geometry = o3d.io.read_point_cloud(geometry_file)
+        else:
+            raise Exception('Unknown geometry_type: ', geometry_type)
+
+        things_to_draw.append(geometry)
+
+    o3d.visualization.draw_geometries(things_to_draw)
+
+
+def convert_pose(C2W):
+    flip_yz = np.eye(4)
+    flip_yz[1, 1] = -1
+    flip_yz[2, 2] = -1
+    C2W = np.matmul(C2W, flip_yz)
+    return C2W
+
+
+def read_single_scale_cam(path):
+    with open(path, 'r') as fp:
+        meta = json.load(fp)
+    frame = meta['frames'][0]
+    fname = os.path.join(os.path.join(*path.split('/')[:-1]), frame['file_path'] + '.png')
+    if not fname.startswith('/'):
+        fname = '/' + fname
+    h, w, _ = cv2.imread(fname, -1).shape
+    focal = .5 * w / np.tan(.5 * float(meta['camera_angle_x']))
+    K = [[focal, 0, w / 2, 0], [0, focal, h / 2, 0], [0, 0, 1, 0], [0, 0, 0, 1]]
+    cams_dict = {}
+    z = []
+    for i in range(len(meta['frames'])):
+        frame = meta['frames'][i]
+        C2W = np.array(frame['transform_matrix'], dtype=np.float32)
+        # convert to right-down-forward coordinate
+        z.append(C2W[2, 3])
+        C2W = convert_pose(C2W)
+        W2C = np.eye(4)
+        W2C[:3, :3] = C2W[:3, :3].T
+        W2C[:3, 3] = -C2W[:3, :3].T @ C2W[:3, 3]
+        cams_dict[frame['file_path'].split('/')[-1]] = {
+            'K': K,
+            'W2C': W2C.flatten(),
+            'img_size': [w, h],
+            'camera_size': 1
+        }
+    return cams_dict, np.percentile(z, 90)
+
+
+def read_multi_scale_cam(path):
+    splits = ['train', 'val', 'test']
+    with open(path, 'r') as fp:
+        meta = json.load(fp)
+    colored_camera_dicts = []
+    render_color = np.random.rand(3)
+    for split in splits:
+        file_paths = meta[split]['file_path']
+        c2ws = np.array(meta[split]['cam2world'])
+        focals = np.array(meta[split]['focal'])
+        widths = np.array(meta[split]['width'])
+        heights = np.array(meta[split]['height'])
+        color = np.random.rand(3)
+        camera_size = 1
+        for i in range(4):
+            file_path = file_paths[i::4]
+            c2w = c2ws[i::4]
+            focal = focals[i::4]
+            width = widths[i::4]
+            height = heights[i::4]
+            K = [[focal[0], 0, width[0] / 2, 0], [0, focal[0], height[0] / 2, 0], [0, 0, 1, 0], [0, 0, 0, 1]]
+            cams_dict = {}
+            z = []
+            for j in range(len(file_path)):
+                C2W = c2w[j]
+                z.append(C2W[2, 3])
+                C2W = convert_pose(C2W)
+                W2C = np.eye(4)
+                W2C[:3, :3] = C2W[:3, :3].T
+                W2C[:3, 3] = -C2W[:3, :3].T @ C2W[:3, 3]
+                cams_dict[file_path[j]] = {
+                    'K': K,
+                    'W2C': W2C.flatten(),
+                    'img_size': [width[j], height[j]],
+                    'camera_size': camera_size
+                }
+            if split == 'train':
+                colored_camera_dicts.append((render_color, create_spheric_cam(focal[0], [width[0], height[0]],
+                                                                              np.percentile(z, 90), camera_size)))
+            camera_size /= 2
+            colored_camera_dicts.append((color, cams_dict))
+
+    return colored_camera_dicts
+
+
+def create_spheric_cam(focal, img_size, radius, camera_size=1):
+    w, h = img_size
+    K = [[focal, 0, w / 2, 0], [0, focal, h / 2, 0], [0, 0, 1, 0], [0, 0, 0, 1]]
+    cams_dict = {}
+    C2Ws = create_spheric_poses(radius)
+    for i in range(len(C2Ws)):
+        C2W = C2Ws[i, ...]
+        # convert to right-down-forward coordinate
+        C2W = convert_pose(C2W)
+        W2C = np.eye(4)
+        W2C[:3, :3] = C2W[:3, :3].T
+        W2C[:3, 3] = -C2W[:3, :3].T @ C2W[:3, 3]
+        cams_dict[str(i)] = {
+            'K': K,
+            'W2C': W2C.flatten(),
+            'img_size': [w, h],
+            'camera_size': camera_size
+        }
+    return cams_dict
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--data_path", help="Path to data.",)
+    parser.add_argument("-- ", help="Whether vis multi camera.", action='store_true')
+    args = parser.parse_args()
+    sphere_radius = 1.
+    if not args.multi_scale:
+        train_cam_dict, radius = read_single_scale_cam(os.path.join(args.data_path, 'transforms_train.json'))
+        val_cam_dict, _ = read_single_scale_cam(os.path.join(args.data_path, 'transforms_val.json'))
+        test_cam_dict, _ = read_single_scale_cam(os.path.join(args.data_path, 'transforms_test.json'))
+        cam = train_cam_dict[list(train_cam_dict.keys())[0]]
+        render_dict = create_spheric_cam(cam['K'][0][0],
+                                         cam['img_size'], radius)
+        colored_camera_dicts = [([0, 1, 0], train_cam_dict),
+                                ([0, 0, 1], val_cam_dict),
+                                ([1, 1, 0], test_cam_dict),
+                                ([0, 1, 1], render_dict),
+                                ]
+    else:
+        colored_camera_dicts = read_multi_scale_cam(os.path.join(args.data_path, 'metadata.json'))
+
+    visualize_cameras(colored_camera_dicts, sphere_radius)
+```

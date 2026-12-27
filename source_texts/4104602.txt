@@ -1,0 +1,147 @@
+LingBot-Navi: Scene‑aware Navigation with Spatial Memory - feat(render): add fused Brush-aligned CUDA backend (60x–160x faster, -50% VRAM, >61 dB) by soul667 · Pull Request #2 · Robbyant/lingbot-navi
+
+feat(render): add fused Brush-aligned CUDA backend (60x–160x faster, -50% VRAM, >61 dB) by soul667 · Pull Request #2 · Robbyant/lingbot-navi · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+soul667
+commented
+Nov 27, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Motivation / Root Cause
+On large indoor 3DGS scenes (e.g., demo.ply with 24.63M Gaussians), the current perspective rendering path in GaussianScene runs ~2.25 FPS and peaks at ~20.1 GB VRAM on a single GPU due to:
+Per-frame pure-PyTorch projection and SH3 evaluation over all 24.63M Gaussians without spatial culling.
+Loose AABB tile assignment + 64-bit global radix sort over tens of millions of (tile, Gaussian) pairs.
+Severe per-tile load imbalance in indoor corridors/doorways (median ~3.9K vs. max ~108K Gaussians/tile), causing one thread block per 16×16 tile to stall all other SMs.
+Multiple synchronous GPU→CPU transfers and CPU-side NumPy depth normalization.
+Method
+This PR introduces a self-contained, Apache-2.0 JIT-compiled CUDA backend (data_toolkit/render/_gsplat/fused_brush_cuda.py) integrated into GaussianScene with backend="auto" | "fused_cuda" | "gsplat" (100% backward-compatible; automatically falls back to CalibratedPinhole if nvcc/ninja is unavailable, and retains existing ortho=True / z_range paths):
+Dual-Bucket Tight-Voxel Frustum Culling (Lossless): Groups regular splats (r_brush <= 0.35m) into 0.50m contiguous voxels while assigning oversized wall/floor splats individual bounding spheres so large Gaussians never bloat voxel bounds.
+Single-Pass Warp-Ballot Brush Projection + Exact Ellipse-Tile Intersection: Fuses the exact Brush-aligned 5-plane frustum check, stable/dual rescue, 0.3f low-pass conic, and FlashGS-style exact quadratic-form ellipse-tile intersection into one warp-compacted CUDA pass (eliminates ~25% false tile pairs losslessly).
+Vectorized 128-bit FP16 SH3: Stores SH3 coefficients in FP16 and loads 48 coefficients via 6× uint4 vectorized loads per surviving splat, cutting SH3 VRAM and global memory traffic in half.
+32-bit Packed Radix Sort: Packs (tile_id, monotonic float-depth) into 32-bit keys for CUB DeviceRadixSort (4 passes instead of 6 on 64-bit).
+Front-Batch-First HiGS Split-Tile Rasterizer + Direct GPU Post-Processing: Runs the front 1,024 splats per tile first (saturating most tiles directly), splits only remaining dense tail tiles into parallel bounded batches across all SMs, composites front-to-back associatively, and writes uint8 RGB, metric radial depth, and alpha directly on GPU with pinned-memory D2H.
+Optional Lightweight Zone-PVS Bitmask (set_pvs_mask): Supports an optional 4-byte/splat uint32 visibility bitmask for even higher throughput on pre-indexed indoor maps.
+Benchmarks
+1. All 36 Official LingBot-Navi Real 3DGS Scenes (release-v1, RTX 4090, 640×480, 1,440 Views)
+Evaluated across all 36 official lingbot scenes (12.77M–29.70M Gaussians, mean 23.94M, 40 navigation poses/scene):
+Metric (36 Scenes, 1,440 Views)
+Upstream GaussianScene (gsplat)
+Fused CUDA (No PVS)
+Delta / Speedup
+Scene-Mean E2E FPS
+3.71 FPS
+171.49 FPS (120.55–284.67)
+47.43× (38.64×–56.80×)
+Pooled E2E FPS
+3.36 FPS
+161.00 FPS
+47.96×
+Peak VRAM (Mean / Max)
+20.31 GB / 27.53 GB
+9.80 GB / 12.19 GB
+-51.7% (fits 24 GB GPUs)
+RGB PSNR vs. gsplat
+Baseline
+60.12 dB mean (60.66 dB median)
+Lossless alignment
+Radial Depth MAE
+Baseline
+0.451 mm median (1.080 mm mean)
+Sub-millimeter
+Alpha MAE
+Baseline
+0.00007
+Exact
+2. demo.ply (24.63M Gaussians, 49 Unseen Blind-Test Views)
+All metrics measured against the original 24.63M GaussianScene Brush renderer (2.25 FPS, 20.07 GB peak VRAM) across 39 held-out trajectory views + 10 random 6-DoF off-trajectory views:
+Configuration
+Hardware
+480p E2E FPS (Speedup)
+Peak VRAM
+PSNR vs. Upstream
+Radial Depth MAE
+Upstream GaussianScene (gsplat)
+RTX A6000
+2.25 FPS (1.0×)
+20.07 GB
+Baseline
+Baseline
+Fused CUDA (ColdStart, No PVS)
+RTX A6000
+134.6 FPS (60×)
+~10.1 GB (-50%)
+61.66 dB (min 58.18)
+0.089 mm
+Fused CUDA (ColdStart, No PVS)
+RTX 5880 Ada
+215.9 FPS (96×) (359.8 FPS traj)
+10.07 GB (-50%)
+61.66 dB
+0.089 mm
+Fused CUDA + Optional PVS (tau=0.002)
+RTX 5880 Ada
+257.8 FPS (115×)
+~10.1 GB
+58.10 dB
+0.156 mm
+At 1280×720 across all 387 trajectory frames on RTX 5880 Ada (ColdStart, No PVS), the fused backend sustains 270.8 FPS average.
+Cross-Architecture Verification Matrix
+Verified JIT compilation, GaussianScene A/B equivalence (RGB, radial depth, alpha), ortho=True / z_range fallback paths, and 2M-splat 480p E2E throughput across 4 GPU architectures/environments:
+GPU
+Arch / PyTorch / CUDA
+A/B PSNR vs. gsplat
+Depth / Alpha MAE
+ortho + z_range
+2M 480p E2E
+RTX 3090
+sm_86 · torch 2.4.1+cu124
+70.13 dB (min 67.84)
+0.000 mm / 0.00000
+PASS
+621.7 FPS
+RTX A6000
+sm_86 · torch 2.5.1+cu121
+70.22 dB (min 67.97)
+0.000 mm / 0.00000
+PASS
+657.8 FPS
+RTX 5880 Ada
+sm_89 · torch 2.7.0+cu128
+61.66 dB (demo.ply)
+0.089 mm (demo.ply)
+PASS
+941.8 FPS
+RTX 4090
+sm_89 · torch 2.7.0+cu128
+70.38 dB (min 68.44)
+0.000 mm / 0.00000
+PASS
+1064.1 FPS
+Confirmed backend="auto" falls back cleanly when CUDA JIT tooling (nvcc / ninja) is absent, and ortho=True / z_range continue using the existing gsplat path.
+feat(render): add fused Brush-aligned CUDA backend for 60x-160x faste…
+…
+5e21479
+```
+…r 3DGS rendering
+```
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

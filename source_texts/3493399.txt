@@ -1,0 +1,569 @@
+TurboQuant KV Cache Compression — Working Implementation Ready for Review Summary Working implementation of TurboQuant (Zandieh et al., "TurboQuant: Online Vector Quantization for Quantized KV Cache in Large Language Models", ICLR 2026) ...
+
+TurboQuant KV Cache Compression — Working Implementation Ready for Review · Issue #1509 · ikawrakow/ik_llama.cpp · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+TurboQuant KV Cache Compression — Working Implementation Ready for Review #1509
+New issue
+Copy link
+New issue
+Copy link
+Closed
+Closed
+TurboQuant KV Cache Compression — Working Implementation Ready for Review#1509
+Copy link
+Description
+veritatisquaesitoressumus
+opened on Mar 25, 2026
+Issue body actions
+TurboQuant KV Cache Compression — Working Implementation Ready for Review
+Summary
+Working implementation of TurboQuant (Zandieh et al., "TurboQuant: Online Vector Quantization for Quantized KV Cache in Large Language Models", ICLR 2026) for KV cache compression in ik_llama.cpp.
+What it does: Compresses KV cache from FP16 to 3 bits per value with 4.9x compression and near-zero accuracy loss (MSE 0.034, matching the paper within 1%).
+Why it matters: On a 3× RTX 3090 setup (72GB VRAM), a 70B model at Q4_K_M uses ~38-48GB for weights, leaving 24-34GB for KV cache. With FP16 KV, that caps context at ~70-109K tokens. With TQ3, the same VRAM holds ~347-536K tokens — full 262K native context windows fit entirely in VRAM with room to spare.
+Status: CPU implementation complete, 18/18 tests passing. CUDA kernels written, awaiting GPU validation. 6-phase integration spec complete. No existing implementations in any llama.cpp fork as of this date.
+Validated Test Results
+```
+[Test 3] Quantize/Dequantize Round-trip MSE
+  b=3: Avg MSE = 0.034144  (paper: ~0.034)  ratio = 1.00
+  b=4: Avg MSE = 0.009253  (paper: ~0.009)  ratio = 0.99
+
+[Test 5] Norm Preservation
+  Original norm: 3.7000  Reconstructed norm: 3.7118
+
+[Test 6] Compression Ratios
+  TQ3: 52 bytes per 128-value vector vs 256 bytes FP16 = 4.9x
+  TQ4: 68 bytes per 128-value vector vs 256 bytes FP16 = 3.8x
+
+[Test 8] Speed Benchmark (10000 vectors)
+  Quantize:   180.0 ms  (55,556 vectors/sec)  [CPU only]
+  Dequantize: 160.0 ms  (62,500 vectors/sec)  [CPU only]
+
+Results: 18 passed, 0 failed
+```
+Algorithm Overview
+TurboQuant quantizes each head-dimension vector (d=128) independently:
+Quantize (KV cache write):
+Store ||x|| as float32 norm (4 bytes)
+Normalize: x_unit = x / ||x||
+Rotate: y = Π · x_unit (Π is a fixed random orthogonal matrix, generated once at cache init with deterministic seed)
+For each y[j], find nearest Lloyd-Max codebook centroid index (3 bits for TQ3, 4 bits for TQ4)
+Bit-pack 128 indices into 48 bytes (TQ3) or 64 bytes (TQ4)
+TQ3 total: 52 bytes per vector (4 norm + 48 packed indices)
+TQ4 total: 68 bytes per vector (4 norm + 64 packed indices)
+Dequantize (KV cache read / attention):
+Unpack indices
+Map indices → codebook centroids
+Rotate back: x_hat = Π^T · y_hat
+Scale by stored norm
+Why it works:
+Random rotation makes all coordinates of unit vectors follow the same Beta distribution (Lemma 1 in paper). The Lloyd-Max codebook is MSE-optimal for that distribution. Since the rotation is orthogonal, MSE is preserved in the original space. The paper proves this achieves near-optimal distortion rate (Theorem 1).
+Memory Layout
+```
+// TQ3: 52 bytes per 128-value block
+typedef struct {
+    float norm;                    // 4 bytes: vector norm
+    uint8_t packed_indices[48];    // 48 bytes: 128 × 3-bit indices, bit-packed
+} block_tq3;                       // Total: 52 bytes (vs 256 bytes FP16)
+
+// TQ4: 68 bytes per 128-value block
+typedef struct {
+    float norm;                    // 4 bytes: vector norm
+    uint8_t packed_indices[64];    // 64 bytes: 128 × 4-bit indices, bit-packed
+} block_tq4;                       // Total: 68 bytes (vs 256 bytes FP16)
+```
+Block size is 128 values — maps directly to attention head dimension (n_embd_head_k = 128 for most 70B models including Llama 3.x and Qwen2.5).
+Projected Impact
+70B model (Q4_K_M, ~38GB weights) on 72GB VRAM (34GB free for KV):
+KV Type Bytes/token Max context in 34GB
+FP16 327,680 ~109K tokens
+Q8_0 163,840 ~218K tokens
+TQ3 66,560 ~536K tokens
+TQ4 87,040 ~410K tokens
+72B VL model (Q4_K_M, ~48GB weights + 1.35GB mmproj) on 72GB VRAM (~22GB free for KV):
+KV Type Bytes/token Max context in 22GB
+FP16 327,680 ~70K tokens
+Q8_0 163,840 ~141K tokens
+TQ3 66,560 ~347K tokens
+TQ4 87,040 ~265K tokens
+Integration Plan (6 Phases)
+Phase 1: New GGML Type Registration
+Where: ggml/include/ggml.h
+Add GGML_TYPE_TQ3 and GGML_TYPE_TQ4 to the type enum. Register in ggml_type_size, ggml_type_name, ggml_blck_size tables. Block size = 128 values.
+Phase 2: KV Cache Type Support
+Where: src/llama-kv-cache.cpp
+Add TQ3/TQ4 to allowed cache-type-k and cache-type-v values.
+Usage: --cache-type-k tq3 --cache-type-v tq3
+Phase 3: Quantize on KV Write
+Where: KV cache write path in src/llama-kv-cache.cpp
+When cache type is TQ3/TQ4, intercept the FP16/FP32 K or V vector before cache write, call tq_quantize(), store the block_tq3 struct in the cache buffer.
+Phase 4: Dequantize on KV Read (Flash Attention)
+Where: ggml/src/ggml-cuda/fattn-*.cu
+Two approaches:
+4a. Non-fused (initial, zero-risk): Dequantize TQ3 blocks back to FP16 before flash attention runs. FA kernels unchanged.
+4b. Fused (optimization): Compute Q · dequant(K) without materializing the dequantized vector. Uses pre-rotated queries: Q_rot = Q · Π^T, then dots against codebook values directly. Requires modifying FA kernels but avoids the dequant memory allocation.
+Phase 5: Rotation Matrix Lifecycle
+One tq_context per KV cache (K and V each). Initialized once at model load with deterministic seed. The rotation matrix is 64 KB in GPU global memory — negligible.
+Phase 6: CLI Flags
+Where: common/arg.cpp
+Add tq3 and tq4 to allowed values for --cache-type-k and --cache-type-v.
+Files
+The implementation consists of:
+File Purpose Status
+ggml_turboquant.h Header: types, codebooks, API Complete
+ggml_turboquant.c CPU: quantize, dequant, rotation, bit-pack Complete, 18/18 tests
+ggml_turboquant.cu CUDA: GPU quantize/dequant + fused attention dot Complete, needs GPU test
+tq_test.c Test harness Complete
+turboquant_codebooks.json Pre-computed Lloyd-Max codebooks for d=128 Complete
+Full source: https://gist.github.com/veritatisquaesitoressumus/6aa5973955007ffd858889c76aa60408
+What's NOT included
+QJL error correction (Algorithm 2 from paper): Paper shows TQ_mse alone (Algorithm 1) is sufficient for KV cache compression. QJL adds inner-product unbiasedness but costs an extra bit per coordinate. Not needed for the KV cache use case.
+Actual ik_llama.cpp source modifications: This is the standalone implementation + integration spec. Intended for review before applying to the codebase.
+Build (test harness only)
+```
+gcc -O2 -o tq_test ggml_turboquant.c tq_test.c -lm
+./tq_test
+# Expected: 18 passed, 0 failed
+```
+References
+Zandieh, Amir, et al. "TurboQuant: Online Vector Quantization for Quantized KV Cache in Large Language Models." ICLR 2026. arXiv:2504.19874
+Related mainline discussion: ggml-org/llama.cpp#20969
+👍React with 👍5Reacted by magikRUKKOLA, abc-nix, Mikhail Komarov, lin72h and firengate
+Activity
+Next
+abc-nix commented on Mar 25, 2026
+abc-nix
+on Mar 25, 2026
+Contributor
+More actions
+Open a PR so we can all test it. Testing PPL for different models and running some real world tests would be a better way to validate this.
+veritatisquaesitoressumus commented on Mar 25, 2026
+veritatisquaesitoressumus
+on Mar 25, 2026
+Author
+More actions
+The standalone implementation (CPU + CUDA) and the 6-phase integration spec are in the gist. The code compiles and tests clean but isn't wired into the ik_llama.cpp build yet — that's the next step.
+If anyone wants to take a run at the integration before I get to it, the spec covers all the hook points: GGML type registration, KV cache write/read paths, flash attention dequant, and CLI flags. The gist has everything needed.
+There's also a parallel effort on mainline — @mudler has a branch that builds and quantizes: https://github.com/mudler/llama.cpp/tree/feat/turbo-quant — might be worth comparing approaches.
+ikawrakow commented on Mar 25, 2026
+ikawrakow
+on Mar 25, 2026
+Owner
+More actions
+We can see that the code can quantize floating point values to 3 or 4 bits, and can de-quantize the quants back to floats. But this is also true for the existing KV cache quantization type. Hence, to understand if this new approach brings advantages, it needs to be integrated into ik_llama.cpp so one can compare quality and performance against the existing quantization types. RMSE is not a very good predictor for that.
+👍React with 👍5Reacted by magikRUKKOLA, lin72h, Unai, FNsi and firengate
+veritatisquaesitoressumus commented on Mar 25, 2026
+veritatisquaesitoressumus
+on Mar 25, 2026
+Author
+More actions
+Understood — agreed that integrated benchmarks are what matters here. I'm working toward an integration on a local build (3× RTX 3090, Qwen2.5-VL-72B) and will share perplexity and performance comparisons against existing KV cache types once that's running. The analysis posted above on the CUDA integration path is part of that effort.
+The core claim is that the rotation preprocessing step before quantization preserves more information at the same bit rate than direct quantization, particularly at 3-bit. Integrated benchmarks will either show that or they won't.
+👀React with 👀1Reacted by magikRUKKOLA
+ubergarm commented on Mar 25, 2026
+ubergarm
+on Mar 25, 2026
+Contributor
+More actions
+I see some more info on TurboQuant here:
+https://research.google/blog/turboquant-redefining-ai-efficiency-with-extreme-compression/
+Someone sent me what appears to be llama.cpp implementation here, haven't tested or looked closer:
+mudler/llama.cpp@dee102d
+Gotta run right now, but will check in more on this soon to see if its any good.
+ikawrakow commented on Mar 25, 2026
+ikawrakow
+on Mar 25, 2026
+Owner
+More actions
+The core claim is that the rotation preprocessing step before quantization preserves more information at the same bit rate
+ik_llama.cpp can use Hadamard transforms for quantized KV cache, which is also known to preserves more information, so we need to see if this is better than that.
+👍React with 👍6Reacted by ubergarm, muscleriot, magikRUKKOLA, lin72h, Roman Khomutov and firengate
+👀React with 👀3Reacted by Juk Armstrong, lin72h and firengate
+jukofyork commented on Mar 25, 2026
+jukofyork
+on Mar 25, 2026
+Contributor
+More actions
+Would be interesting to compare with the Hadamard transforms already implemented here:
+#1033
+Counterintuitively this seems to benefit Q4_0 (with uniform quant bins) much more than IQ4_NL (with more "Normal like" bins), and you would assume the latter would be much closer to the actual Lloyd-Max codebook after the Hadamard transform!
+👀React with 👀3Reacted by magikRUKKOLA, lin72h and firengate
+ubergarm commented on Mar 26, 2026
+ubergarm
+on Mar 26, 2026
+Last edited by ubergarm
+Contributor
+More actions
+I YOLO vibe coded a patch for tq3_0 CPU-only here: https://github.com/ubergarm/ik_llama.cpp/tree/ug/turboquant-tq3_0 based on @Aaryan-Kapoor 's brnach: https://github.com/Aaryan-Kapoor/llama.cpp/tree/turboquant-tq3_0
+It at least starts up when running llama-server -khad -ctk tq3_0 -ctv tq3_0 ... running CPU-only in a quick test with Qwen3.5-35B-A3B and inferences a single shot okay from the web-ui.
+```
+llama_kv_cache_init:        CPU KV buffer size =   622.81 MiB
+llama_init_from_model: KV self size  =  560.00 MiB, K (tq3_0):  280.00 MiB, V (tq3_0):  280.00 MiB
+```
+I'll have some time to compare perplexity tomorrow and see if it is even a valid patch or just bogus hah... Feel free anyone to try otherwise.
+Not sure if it would be good to try llama-perplexity -c 512 like usual over entire wiki.test.raw, or attempt to increase context length?
+UPDATE
+Recompiled with -DGGML_IQK_FA_ALL_QUANTS=ON to fill in some of the data that was nan without this compile flag.
+I took some llama-perplexity runs against wiki.test.raw on CPU-only backend. For some reason I got nan using quantization types below q6_0 which surprised me, and I re-tested some on tip of main which still threw nan; so not sure what that is about.
+I'm not sure if this vibe coded implementation is accurate, but it does give similar PPL here on ik as does the original mainline patch (Aaryan-Kapoor/turboquant-tq3_0@1fb1fb3a 6.6911 +/- 0.04273, 481 tok/sec)
+k-cache
+v-cache
+ug/turboquant-tq3_0@2fd66fa5
+f16
+f16
+6.5792 +/- 0.04196, 1292.15 tok/sec
+q6_0
+q6_0
+6.5794 +/- 0.04196, 1275.62 tok/sec
+-khad q6_0
+q6_0
+6.5792 +/- 0.04197, 1274.83 tok/sec
+iq4_nl
+iq4_nl
+6.6033 +/- 0.04215, 1204.68 tok/sec
+-khad iq4_nl
+iq4_nl
+6.5975 +/- 0.04210, 1231.59 tok/sec
+q4_0
+q4_0
+6.6104 +/- 0.04213, 1271.17 tok/sec
+-khad q4_0
+q4_0
+6.6054 +/- 0.04211, 1268.53 tok/sec
+-khad q4_0
+-vhad q4_0
+6.5939 +/- 0.04206, 1279.09 tok/sec ***
+tq3_0
+tq3_0
+6.6872 +/- 0.04270, 572.75 tok/sec
+-khad tq3_0
+tq3_0
+6.6967 +/- 0.04273, 484.01 tok/sec
+*** this data point collected with on ik/v_cache_hadamard@d11e1b2c PR #1527
+👈 Details
+Experiment
+Measure perplexity against wiki.test.raw varying kv-cache quantization.
+Test Quant
+ubergarm/Qwen3.5-35B-A3B-GGUF Q4_0 19.776 GiB (4.901 BPW)
+Test Rig
+AMD EPYC 9975 128-Core w/ 12x64GiB DDR5@6400MT/s NPS1 Single Socket (~538 GB/s via mlc)
+Compiled CPU-only backend
+```
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=OFF -DGGML_RPC=OFF -DGGML_BLAS=OFF -DGGML_VULKAN=OFF -DGGML_IQK_FA_ALL_QUANTS=ON
+cmake --build build --config Release -j $(nproc)
+```
+Command
+```
+# seed does nothing as no sampling here, but is fun
+model=/ubergarm/Qwen3.5-35B-A3B-GGUF/Qwen3.5-35B-A3B-Q4_0.gguf
+    #-ctk f16 -ctv f16 \
+numactl -N "$SOCKET" -m "$SOCKET" \
+./build/bin/llama-perplexity \
+    -m "$model" \
+    -f wiki.test.raw \
+    -khad -ctk q6_0 -ctv q6_0 \
+    --seed 1337 \
+    --ctx-size 512 \
+    -ub 512 -b 2048 \
+    --no-mmap \
+    --numa numactl \
+    --threads 96 \
+    --threads-batch 128
+```
+👍React with 👍1Reacted by firengate
+❤️React with ❤️3Reacted by Aaryan Kapoor, FNsi and firengate
+🚀React with 🚀3Reacted by Aaryan Kapoor, FNsi and firengate
+👀React with 👀2Reacted by lin72h and firengate
+FNsi commented on Mar 27, 2026
+FNsi
+on Mar 27, 2026
+Last edited by FNsi
+More actions
+I took some llama-perplexity runs against wiki.test.raw on CPU-only backend. For some reason I got nan using quantization types below q6_0 which surprised me, and I re-tested some on tip of main which still threw nan; so not sure what that is about.
+Ik said that in an issue about quant below q6_0. (And there's no q5 kv in ik llamacpp)
+```
+GGML_IQK_FA_ALL_QUANTS=ON adds
+
+Q4_0
+Q4_1
+IQ4_NL
+```
+👍React with 👍2Reacted by ubergarm and firengate
+ikawrakow commented on Mar 27, 2026
+ikawrakow
+on Mar 27, 2026
+Owner
+More actions
+@ubergarm
+For CPU-only inference, as @FNsi points out you need to build with -DGGML_IQK_FA_ALL_QUANTS=ON. The CPU backend does not support Q5_0 or Q5_1 even with GGML_IQK_FA_ALL_QUANTS turned on (as I did not see the point of it).
+As we can see from the Q6_0 result (absolutely zero degradation compared to f16), Qwen-3.5-35B-A3B is very forgiving to KV cache quantization, so not sure it is the best model to measure quality degradation to to KV cache quantization. There is a PR in mainline where Georgi is "raising the bar" by adding Hadamard transforms to llama.cpp 3.5 months after ik_llama.cpp. You may want to use one of the models tested there where PPL goes crazy for 4-bit quantized cache.
+👍React with 👍2Reacted by ubergarm and firengate
+Dampfinchen commented on Mar 27, 2026
+Dampfinchen
+on Mar 27, 2026
+More actions
+I YOLO vibe coded a patch for tq3_0 CPU-only here: https://github.com/ubergarm/ik_llama.cpp/tree/ug/turboquant-tq3_0 based on @Aaryan-Kapoor 's brnach: https://github.com/Aaryan-Kapoor/llama.cpp/tree/turboquant-tq3_0
+It at least starts up when running llama-server -khad -ctk tq3_0 -ctv tq3_0 ... running CPU-only in a quick test with Qwen3.5-35B-A3B and inferences a single shot okay from the web-ui.
+llama_kv_cache_init: CPU KV buffer size = 622.81 MiB
+llama_init_from_model: KV self size = 560.00 MiB, K (tq3_0): 280.00 MiB, V (tq3_0): 280.00 MiB
+I'll have some time to compare perplexity tomorrow and see if it is even a valid patch or just bogus hah... Feel free anyone to try otherwise.
+Not sure if it would be good to try llama-perplexity -c 512 like usual over entire wiki.test.raw, or attempt to increase context length?
+UPDATE
+I took some llama-perplexity runs against wiki.test.raw on CPU-only backend. For some reason I got nan using quantization types below q6_0 which surprised me, and I re-tested some on tip of main which still threw nan; so not sure what that is about.
+I'm not sure if this vibe coded implementation is accurate, but it does give similar PPL here on ik as does the original mainline patch (Aaryan-Kapoor/turboquant-tq3_0@1fb1fb3a 6.6911 +/- 0.04273, 481 tok/sec)
+k-cache v-cache ug/turboquant-tq3_0@2fd66fa5
+f16 f16 6.5792 +/- 0.04196, 1292.15 tok/sec
+q6_0 q6_0 6.5794 +/- 0.04196, 1275.62 tok/sec
+-khad q6_0 q6_0 6.5792 +/- 0.04197, 1274.83 tok/sec
+q5_1 q5_1 nan
+q5_0 q5_0 nan
+iq4_nl iq4_nl nan
+q4_1 q4_1 nan
+q4_0 q4_0 nan
+-khad q4_0 q4_0 nan
+tq3_0 tq3_0 6.6872 +/- 0.04270, 572.75 tok/sec
+-khad tq3_0 tq3_0 6.6967 +/- 0.04273, 484.01 tok/sec
+👈 Details
+This branch has much better results:
+https://github.com/spiritbuun/llama-cpp-turboquant-cuda -feature/turboquant-kv-cache
+ikawrakow commented on Mar 27, 2026
+ikawrakow
+on Mar 27, 2026
+Owner
+More actions
+This branch has much better results:
+https://github.com/spiritbuun/llama-cpp-turboquant-cuda -feature/turboquant-kv-cache
+Much better in what sense?
+```
+git clone https://github.com/spiritbuun/llama-cpp-turboquant-cuda
+cd llama-cpp-turboquant-cuda
+git checkout feature/turboquant-kv-cache
+mkdir cuda && cd cuda
+cmake -DGGML_CUDA=ON ..
+make -j
+./bin/llama-perplexity -m llama-3.1-8b.gguf -f wiki.test.raw -t 1 -ngl 100 -ctk turbo4 -ctv turbo4
+perplexity: 0.74 seconds per pass - ETA 1.73 minutes
+[1]125770461.5663,[2]967583328.5333,[3]787638965.0920,[4]138418155.9236,[5]97742183.9566,[6]413425748.6205,[7]1010708916.8371,[8]1305757670.1739,[9]1172727892.8572,[10]545924304.9265,[11]625862801.5199,[12]993903455.7581,^C
+```
+Oops.
+```
+./bin/llama-perplexity -m llama-3.1-8b.gguf -f wiki.test.raw -t 1 -ngl 100 -ctk turbo3 -ctv turbo3
+CUDA error: an illegal memory access was encountered
+  current device: 1, in function ggml_cuda_flash_attn_ext_mma_f16_case at /home/iwan/other/tmp/llama-cpp-turboquant-cuda/ggml/src/ggml-cuda/template-instances/../fattn-mma-f16.cuh:1757
+  cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(fattn_kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_total)
+```
+CPU-only crashes right away.
+For Qwen-3.5-35B-A3B we get with turbo4
+```
+Final estimate: PPL = 11.9286 +/- 0.08481
+```
+i.e., much higher than Ubergarm's results. turbo3 crashes there as well. llama-bench does not work with turbo-quants, but judging by llama-perplexity performance it is significantly slower than f16 KV cache (~20% slower, which is a lot considering how little time is spent in attention calculations when running PPL calculations).
+@Dampfinchen Can you tell us how we get these "much better results"?
+Dampfinchen commented on Mar 27, 2026
+Dampfinchen
+on Mar 27, 2026
+More actions
+Using turbo4 is not recommended. Use turbo3 instead.
+As for the crash, try using the latest build, maybe it has been fixed. Please build with cuda FA all quants flag, too. More info here: spiritbuun/buun-llama-cpp@b18c95f
+Test results from their twitter account:
+👍React with 👍2Reacted by Fernando Mumbach and firengate
+ubergarm commented on Mar 27, 2026
+ubergarm
+on Mar 27, 2026
+Last edited by ubergarm
+Contributor
+More actions
+@Dampfinchen
+I got a newer version working that you linked, and both turbo3 and 4 look much worse than q4_0 even when testing (this was against mainline, i did not vibe port anything to ik as it does not look worth the bother yet imo).
+In fact this CUDA implementation looks worse than the CPU implementation I tested above.
+mainline llama.cpp spiritbuun:feature/turboquant-kv-cache@6cdd9db
+NOTE: This is not including latest improvements from: https://github.com/ggml-org/llama.cpp/pull/ 21038
+k-cache
+v-cache
+TURBO_LAYER_ADAPTIVE
+PPL
+tok/sec
+f16
+f16
+-
+6.5791 +/- 0.04196
+4566.36
+q8_0
+q8_0
+-
+6.5795 +/- 0.04195
+4556.09
+q4_0
+q4_0
+-
+6.6147 +/- 0.04216
+4561.15
+turbo4
+turbo4
+1
+9.2434 +/- 0.06249
+4510.68
+turbo4
+turbo4
+5
+13.3202 +/- 0.09794
+4506.16
+turbo3
+turbo3
+1
+9.2400 +/- 0.06246
+4525.64
+turbo3
+turbo3
+5
+13.3156 +/- 0.09792
+4513.74
+👈 Details
+Model used: https://huggingface.co/ubergarm/Qwen3.5-35B-A3B-GGUF?show_file_info=Qwen3.5-35B-A3B-Q4_0.gguf
+```
+NVIDIA-SMI 580.105.08             Driver Version: 580.105.08     CUDA Version: 13.0
+Device 0: NVIDIA RTX A6000, compute capability 8.6, VMM: yes, VRAM: 48539 MiB
+sched_reserve: Flash Attention was auto, set to enabled
+
+cmake -B build -DGGML_CUDA=ON -DGGML_CUDA_FA_ALL_QUANTS=1 -DGGML_VULKAN=OFF -DLLAMA_CURL=OFF -DGGML_SCHED_MAX_COPIES=1 -DGGML_CUDA_F16=ON
+cmake --build build --config Release -j $(nproc)
+
+    # -ctk f16 -ctv f16 \
+CUDA_VISIBLE_DEVICES="0," \
+TURBO_LAYER_ADAPTIVE=1 \
+./build/bin/llama-perplexity \
+    --model "$model"\
+    -f wiki.test.raw \
+    --seed 1337 \
+    -ctk turbo3 -ctv turbo3 \
+    -ub 4096 -b 4096 \
+    --ctx-size 512 \
+    -ngl 99 \
+    --threads 1 \
+    --no-mmap
+```
+👍React with 👍6Reacted by Laika, Eugene Klimov, adamo1139, phate_wang, lin72h and firengate
+spiritbuun commented on Mar 27, 2026
+spiritbuun
+on Mar 27, 2026
+More actions
+@Dampfinchen
+I got a newer version working that you linked, and both turbo3 and 4 look much worse than q4_0 even when testing (this was against mainline, i did not vibe port anything to ik as it does not look worth the bother yet imo).
+In fact this CUDA implementation looks worse than the CPU implementation I tested above.
+I can't reproduce this on my 3090 with the same parameters (Qwen3.5-35B-A3B-Q4_0, -c 512, seed 1337, turbo3 LA=1). My f16: 6.5776, matches yours perfectly. My turbo3: 6.6112 vs your 9.24 (+40.4%??)
+I think somehow FA became unactive in your build. Can you remake with --fresh -B build, and confirm that FA is included and active?
+👀React with 👀2Reacted by ubergarm and FNsi
+54 remaining items
+Load more
+jagmarques commented on Apr 8, 2026
+jagmarques
+on Apr 8, 2026
+More actions
+Two new findings from today's GPU session (Mistral-7B, L4, 1742-tok). First, attention sharpening works: scaling quantized keys by sqrt(1.05) gives a free +0.05pp quality improvement across eviction rates. Second, 8-bit values with 3-bit keys (K3V8) gives +0.71% PPL at 2.6x compression, nearly lossless. Values need more precision than keys at every bit width we've tested.
+ghost commented on Apr 8, 2026
+ghost
+on Apr 8, 2026
+More actions
+Two new findings from today's GPU session (Mistral-7B, L4, 1742-tok). First, attention sharpening works: scaling quantized keys by sqrt(1.05) gives a free +0.05pp quality improvement across eviction rates. Second, 8-bit values with 3-bit keys (K3V8) gives +0.71% PPL at 2.6x compression, nearly lossless. Values need more precision than keys at every bit width we've tested.
+Is there a reason why I always see PPL benchmarks made with really old models and low context? Mistral 7B isn't even moe. Those setups are really not indicative of the average use case, and PPL is the benchmark that's least damaged by kv cache quantization, especially at low context.
+3 bit keys appear lossless on PPL but sounds like they could hugely damage needle in haystack performance, especially when reasoning is involved, have you tested that? Tuning everything according to PPL sounds like a huge mistake.
+jagmarques commented on Apr 8, 2026
+jagmarques
+on Apr 8, 2026
+More actions
+Fair point. PPL at 1742 tokens on Mistral-7B is a narrow validation. We haven't run NIAH or reasoning benchmarks yet. The real scorer comparison (key-key = real at 1742tok, but key-key catastrophically fails at 5K+) already shows PPL can hide context-length-dependent failures. NIAH and GSM8K are the right next steps, we just need A100 credits to test at longer contexts. Thanks for pushing on this.
+ikawrakow commented on Apr 8, 2026
+ikawrakow
+on Apr 8, 2026
+Owner
+More actions
+Is there a reason why I always see PPL benchmarks made with really old models and low context? Mistral 7B isn't even moe.
+For what it is worth, Mistral7 KV cache quantizes exceptionally well. I observe a PPL increase of 0.3% over f16 using Q4_0 (with -khad -vhad). This is 4.5 bpw, so requires much less storage than K3V8 (6 bpw). Q6_0 (with or without Hadamard, 6.5 bpw) is 0.01% higher than f16, so actually lossless as measured by PPL.
+In a previous life I used to be associate editor of the main journal in my field. People would submit papers showing a "typical example" of applying their new shiny thing to some problem. With time, a "typical example" became an inside joke among my scientists friends as what it basically meant was "the only time the freaking thing actually worked".
+Why am I telling you this? Because if you pick your models and your tests very carefully, you can indeed show a "lossless" KV cache compression using one of the hypes of the day.
+jagmarques commented on Apr 8, 2026
+jagmarques
+on Apr 8, 2026
+More actions
+Good data point. Your Q4_0 at 4.5bpw gets +0.3% which is better quality than our 2-bit E8 at +0.82%, but at 2.25x the bitwidth. Different points on the Pareto curve. Agree Mistral-7B is too easy — the NIAH results we just posted (40% recall at K3V2-35%) prove it. Need to test on harder models at longer context.
+jagmarques commented on Apr 8, 2026
+jagmarques
+on Apr 8, 2026
+More actions
+@FNsi repo is here: https://github.com/jagmarques/nexusquant
+Ph0rk0z commented on Apr 8, 2026
+Ph0rk0z
+on Apr 8, 2026
+Contributor
+More actions
+You can also do the reverse and use outliers to say that 8bit kv is le bad.
+ikawrakow commented on Apr 8, 2026
+ikawrakow
+on Apr 8, 2026
+Owner
+More actions
+Different points on the Pareto curve.
+Not really, if we look at this:
+Second, 8-bit values with 3-bit keys (K3V8) gives +0.71% PPL at 2.6x compression, nearly lossless.
+which came from here. That specific point is at 6 bpw, so really very far away from the Pareto frontier.
+jagmarques commented on Apr 8, 2026
+jagmarques
+on Apr 8, 2026
+More actions
+You're right, K3V8 at 6bpw is not competitive with Q6_0 at 6.5bpw. That was a bad comparison on my part. The only region where eviction-based compression makes sense is below 2bpw where traditional quantization can't go — but as our own NIAH results show, quality there is questionable. Appreciate the honest feedback.
+ikawrakow commented on Apr 8, 2026
+ikawrakow
+on Apr 8, 2026
+Owner
+More actions
+You're right, K3V8 at 6bpw is not competitive with Q6_0 at 6.5bpw.
+Wrong again. To see how far you are from the Pareto, you compare your K3V8 at (6 bpw, +0.71%) to my Q4_0 at (4.5 bpw, +0.31%). Can you see it now? Or do you need a plot?
+jagmarques commented on Apr 8, 2026
+jagmarques
+on Apr 8, 2026
+More actions
+My bad, you're right. Q4_0 at 4.5bpw dominates K3V8 at 6bpw on both axes. I'll stop making comparisons I haven't verified.
+ghost commented on Apr 8, 2026
+ghost
+on Apr 8, 2026
+More actions
+This gives me massive AI generated messages vibes
+nawoa commented on Apr 8, 2026
+nawoa
+on Apr 8, 2026
+More actions
+This gives me massive AI generated messages vibes
+Agreed. Where's the shouting, name-calling, and thinly-veiled legal threats? Seriously though he has a slightly questionable photo, he hadn't uploaded a single line of code prior to a few months ago, all his repos are AI-related, but he calls himself a cybersecurity engineer...
+JMPSequeira commented on Apr 9, 2026
+JMPSequeira
+on Apr 9, 2026
+More actions
+Here he's João André Marques
+And here he's José Marques
+@jagmarques How about a recipe for spaghetti bolognese?
+ikawrakow
+closed this as completedon Apr 9, 2026
+Sign up for free to join this conversation on GitHub. Already have an account? Sign in to comment
+Metadata
+Metadata
+Assignees
+No one assigned
+Labels
+No labels
+No labels
+Type
+No type
+Projects
+No projects
+Milestone
+No milestone
+Relationships
+None yet
+Development
+No branches or pull requests
+Issue actions
+Open in GitHub Copilot app
+You can’t perform that action at this time.

@@ -1,0 +1,123 @@
+# Matrix Multiplication Kernel Optimization 
+
+<br> <br> <br> 
+
+
+
+## v0 - Naive Kernel (451 GFLOPS, 2.7% of cuBLAS)
+Currently, each thread computes only one output for C, reading everything directly from the Dynamic Random-Access Memory (DRAM). This serves as the correctness baseline, to prove that the math is right and a starting point
+to measure against. Nothing is being reused, no share memory, and every read is a 400-cycle trip to global memory. 
+
+
+<img width="1680" height="888" alt="v0_naive" src="https://github.com/user-attachments/assets/ab17889f-437d-4948-91ec-d6227134c156" />
+
+<br> <br> 
+
+## v1 - Global-memory coalescing (1,876, 4.2x)
+In this stage we remap the indices so that the threads in a warp read adjacent addresses. When threads are reading from scattered or segmented addresses, performance tanks because of separate transactions for certain threads.
+That's why we want to combine as many memory requests as we can together, which we can do by processing threads in parallel and creating one big memory request for adjacent addresses. In frameworks like CUDA, the X-axis is driven by the built-in variable threadIdx.x, which represents the 
+unique ID of each parallel thread. Essentially, visualize a row of data, and we want threads to process elements in that row (thread 0 on col 0, thread 1 on col 1, thread 2 on col 2,...) that are next to each other so we can create a grouping, which results in faster memory retrieval because those elements are 
+stored in memory next to each other. 
+
+<br> 
+
+<img width="1680" height="888" alt="v1_coalescing" src="https://github.com/user-attachments/assets/32534141-afeb-42b4-98fa-347a1032a1e6" />
+
+<br> <br> 
+
+## v2 - Shared-memory Tiling (2,442, 5.4x)
+
+Even now that we have coalescing, we still have a really big waste problem because every thread computing an output of C needs an entire row from A AND a column
+of B, like how matrix multiplication for C = A x B works. Neighboring threads need almost all of the same values, but right now each one is going to the 
+DRAM and fetching its own copy, but these are expensive trips and cost compute latency. To fix this, we use shared memory, which basically serves as a small, 
+very fast scratchpad that lives directly on the chip itself, per (Streaming Multiprocessor, which is basically the middle layer of the GPU compute hierarchy, and lives
+right above the cores and responsible for thread scheduling and execution). The idea is that this scratchpad, or whiteboard, that allows the threads to 
+share resources on, has limited storage space, so we can't copy over A and B directly, but we can copy over portinos called "tiles." For example, usually 32x32 tiles of 
+A and B are taken out, but a 32 x 32 tile of A can be put on the white board, and the RESPECTIVE 32 x 32 tile of B can also be put there, and then these threads are able to 
+reuse the same numbers of A and B to compute their partial dot products for the corresponding output location in C. Instead of travelling to DRAM so many times, we can 
+allow the threads to reuse numbers amongst themselves as much as they may need to compute their corresponding outputs. This is called tiling, and now we can work through
+solving C by loading tiles of A and B onto shared memory, calculating the products for the corresponding tile in C, and then grab new tiles until C is done. There are also 
+two notable synchronizations that happen during this stage, and simply put, there is one that happens right after the tile is loaded, synching all the threads to ensure that fast threads aren't working ahead, 
+and another stage that checks that ALL the threads are DONE with their computations, before loading the next tile on.
+
+<img width="1680" height="888" alt="v2_smem_tiling" src="https://github.com/user-attachments/assets/535be7a8-2ad3-48c8-a9f3-07145f21ed51" />
+
+
+<br> <br> 
+
+## v3 - 1-D Register Tiling (6,635, 14.7x)
+
+DRAM traffic is controlled, so the new bottleneck is shared memory itself. Only one output per thread results in a constant retrieval from the shared 
+for operands. To fix this, we can go one layer lower in the memory hierarchy, ino the registers, which sit right next to the read, and costs basically nothing
+for them to read from. Now, this stage basically gives each thread the responsibility of not computing just ONE output for C, but an entire COLUMN of C. So now when
+a thread loads a value from the shared memory into the register, it can reuse that single value across N results instead of just one. We're allocating more
+work to each thread on purpose, because we're doing the same amt of math but with less shared memory reads per output. 
+
+<br> 
+
+<img width="1680" height="888" alt="v3_1d_register_tiling" src="https://github.com/user-attachments/assets/0b2f2c33-b7d2-4fe6-85ca-a7d2232ec788" />
+
+
+
+<br> <br> 
+
+## v4 - 2-D Register Tiling (8,406, 18.6x)
+
+This stage is js an extension of v3 into two dimensions. Each thread now can compute an NxN patch of C. It loads a small column fragment of A (N values), 
+and a row fragment of B (N values), and multiplies all the pairs, producing N x N results from just N + N loads. This ratio indicates a high **arithmetic intensity**, 
+which is the amount of math you do per byte you move. A lot of these optimizations are doing exactly that. Let's say we load an 8 value row fragment/column fragment, 
+then we compute 64 multiply-adds from just 16 register loads, which allows the math logic blocks (ALUs) to stay busy. 
+
+<br> 
+
+<img width="1680" height="888" alt="v4_2d_register_tiling" src="https://github.com/user-attachments/assets/46436708-4471-4fdd-b0bf-d5b57ac7ec84" />
+
+
+
+<br> <br> 
+
+## v5 - Vectorized 128-bit Loads (9,043, 20.1x)
+
+By now the loads are super cheap, but we're still issuing a lot of load instructions, which are essentially assembly instructions that bring the next 
+chunks of A and B into the execution pipeline, but costs clock cycles and memory bandwidth every time it runs. A single thread can load 128 bits onto an instruction, so instead of 4 separate 32 bit float loads, we pack them into one 128 bit float4 load. We're moving the same amount of bytes, but using just a quarter of the instruction. Basically we're just telling the hardware "grab these four neighboring pieces (elements that sit next to each other in physical memory) in a single go," which keep the memory pipeline full, and lets the GPU's internal scheduler free up because now it can use the freed slots for the actual math (matrix multiplication or addition). 
+
+<br>
+
+<img width="1680" height="888" alt="v5_vectorized_loads" src="https://github.com/user-attachments/assets/bbcdf285-e631-40e8-a9ae-fd1a6bdc31b1" />
+
+
+<br> <br> 
+
+## v6 - Warp Tiling (9,145, ~= v5)
+
+Now, we're going to add a middle level to dividing up the work. Instead of going from block tile → thread tile, we go from block tile → warp tile → thread tile. A warp is simply just a group of 32 threads that the GPU executes together in a lockstep, so giving each warp its own explicit sub-tile matches how the hardware actually schedules work. TBH, by now the kernel for me is compute bound and not memory bound, so reorganizing memory access isn't really buying anything or any speedup. The reason I'd do it is more so because tensor cores (processing units that accelerate matrix multiply by doing massive parallel operations in a single clock cycle) are warp-level hardware, thus an entire warp cooperates to issue one matrix instruction. Without this hierarchy in place, the data in the registers isn't in the geometric format required for the Tensor Cores to execute.  
+
+<br>
+
+
+<img width="1680" height="888" alt="v6_warp_tiling" src="https://github.com/user-attachments/assets/db4e2d56-3440-433c-ad6b-40364fa0aafd" />
+
+
+
+<br> <br> 
+
+## v7 - Double Buffering / cp.async (9,838, 59% of cuBLAS)
+
+Up to now there's a hidden stall in the tile loop: load a tile, wait, compute it, load the next one, wait again. 
+Compute and memory sit idle taking turns. In this stage we overlap them using two shared-memory buffers that ping-pong: while the threads compute
+on tile k sitting in buffer A, the cp.async instruction (issued via inline PTX) asynchronously copies tile k+1 straight from DRAM into
+buffer B, without the threads having to babysit the transfer. By the time the math on tile k finishes, the next tile is already waiting, 
+and the buffers swap roles. This is software pipelining — DRAM latency doesn't go away, it just hides behind computation instead of blocking it.
+At 2048³ this kernel reaches 83% of cuBLAS.
+
+
+<br> <br> 
+
+## v8 - Tensor Cores / wmma (35,385, 78x)
+
+Everything so far has been about feeding the standard CUDA cores more efficiently — and we've maxed out what they can do. 
+This stage swaps the compute engine itself. Tensor cores are dedicated matrix-multiply units on the GPU, and through the wmma 
+(warp matrix multiply-accumulate) API, a whole warp cooperatively hands them a 16x16 tile of A and a 16x16 tile of B in fp16 
+and gets back the full 16x16 product accumulated in fp32 — one instruction, an entire matrix multiply. This is exactly why v6's
+warp-level structure had to exist first. The result is a 3.6x jump in a single step, 43 TFLOPS at 2048³, with output bit-identical
+to cuBLAS's own fp16 tensor-core path.

@@ -1,0 +1,423 @@
+--- v027.md
++++ v028.md
+@@ -4,185 +4,257 @@
+ 
+ ## Overview
+-GPU Ray Casting for Light Field Display is a direct volume rendering method designed for interactive light field displays, utilizing Multi-Camera Optical Projection (MCOP) to compute ray parameters via a coarsely tessellated proxy geometry [S1]. It solves the problem of incorrect per-pixel ray parameter values caused by standard vertex attribute interpolation in non-homogeneous projections, ensuring continuous perceived images for multiple viewers [S1]. Unlike traditional multiview technologies that restrict users to fixed positions due to discrete viewing zones, this method provides a fully continuous 3D experience by projecting rays from specific emitter positions through screen pixels into the volume [S1].
++GPU Ray Casting for Light Field Display is a direct volume rendering technique designed for interactive light field displays that uses Multi-Camera Optical Projection (MCOP) to compute correct per-pixel ray parameters, avoiding the interpolation errors inherent in standard vertex attribute interpolation [S1]. It differs from standard hardware-accelerated volume rendering by explicitly modeling the projector geometry and virtual viewer position to generate rays that respect the continuous viewing zones of the light field, rather than treating the display as a single planar surface [S1].
+ 
+ ## How it works
+-**Inputs and Outputs:**
+-*   **Inputs:** Volume data stored in a 4-component texture (RGB: precomputed gradient, A: voxel value) [S1]; a 1D RGBA lookup table for transfer functions [S1]; uniform parameters for projector position ($E_w$), virtual observer distance ($V_d$), virtual observer height ($V_h$), step size ($DL$), screen pixel size ($S_0$), angular spread ($\tan\Phi$), log2 voxel size ($\log_2V$), inverse model-view matrix ($mv_{inv}$), and maximum mipmap level ($L_{max}$) [S1].
+-*   **Outputs:** A fragment color and opacity structure `fragment_out` containing the composited result [S1].
+-
+-**Data Structures:**
+-*   `ray_t`: Struct containing `org` (ray origin in texture space), `dir` (normalized ray direction), and `len` (integration length) [S1].
+-*   `fragment_out`: Struct containing `color` (RGBA output) [S1].
+-
+-**Numbered Steps:**
+-1.  **Proxy Geometry Setup:** Render a coarsely tessellated (8x8 quads) slightly enlarged bounding volume as a proxy [S1].
+-2.  **Vertex Shader MCOP Projection:** For each vertex, compute the projected position $S$ in the display reference frame using MCOP equations [S1]. Pass normalized and unnormalized coordinates to the fragment stage [S1].
+-3.  **Ray Origin and Direction Computation:** In the fragment shader, receive the unnormalized projected position $S$ [S1]. Compute the ray direction $d$ using the MCOP projection parameterized by emitter $E$ and virtual viewer parameters $V$ [S1]:
+-    $$ d = \left[ \frac{S_x - E_x}{E_z}, \frac{S_y - V_y}{V_z}, -1 \right] $$
+-    [S1]
+-4.  **Coordinate Transformation:** Transform the infinite ray defined by $S$ and $d$ into local volume coordinates (coincident with texture coordinates) by applying the world-to-texture homogeneous transform matrix (inverse model-view) [S1].
+-5.  **Ray Clipping and Validation:** Clip the line against the unit box to compute ray entry point and integration lengths [S1]. If the length is null (or less than epsilon), discard the fragment [S1].
+-6.  **Ray Marching Loop:** Step through the ray in a loop, performing volume resampling and compositing until the volume is exited or full opacity is reached [S1].
+-7.  **Mipmap Level Selection:** At each sampling step, compute the depth $z$ of the current sample by transforming its position in texture space to world (screen-aligned) space using a single dot product [S1]. Compute the mipmap level $l$ using the equation:
+-    $$ l = \text{median}(0, L_{max}, \lfloor \log_2 \frac{s(z)}{v_0} \rfloor) $$
+-    where $s(z)$ is the variable step-size, $L_{max}$ is the maximum mipmap level, and $v_0$ is the voxel size at the finest level [S1]. Access the texture using `tex3Dlod` or equivalent intrinsic [S1].
+-8.  **Compositing:** Accumulate color and opacity using front-to-back compositing [S1]. Apply transfer function and shading to get color $C_i$ and opacity $a_i$ [S1].
+-
+-**Pseudocode:**
++### Inputs and Outputs
++**Inputs:**
++*   Volumetric data stored in a single 4-component 3D texture (RGB: unscaled precomputed gradient; A: voxel value) [S1].
++*   A 1D RGBA lookup table (LUT) for transfer function modulation [S1].
++*   Uniform parameters:
++    *   `Ew` (float3): Projector position (emitter) [S1].
++    *   `Vd` (float): Virtual observer distance [S1].
++    *   `Vh` (float): Virtual observer height [S1].
++    *   `log2V` (float): Log2 of the finest voxel size [S1].
++    *   `DL` (float): Integration step size [S1].
++    *   `S0` (float): Screen pixel size [S1].
++    *   `tanPhi` (float): Angular spread factor [S1].
++    *   `mv_inv` (float4x4): Inverse model-view matrix (world-to-texture transform) [S1].
++    *   `a_max` (float): Opacity threshold for early ray termination [G].
++*   Screen coordinates $(x, y)$ for the current fragment [S1].
++
++**Outputs:**
++*   `fragment_out`: A `float4` color value containing the accumulated color in RGB and accumulated opacity in A [S1].
++
++### Data Structures
++The method defines two primary structures for ray state and output:
++
++```cpp
++struct ray_t {
++    float3 org; // Ray origin in texture coordinates
++    float3 dir; // Normalized ray direction in texture coordinates
++    float len;  // Integration length within the volume
++};
++
++struct fragment_out {
++    float4 color; // Accumulated color (RGB) and opacity (A)
++};
++```
++
++### Algorithm Steps
++
++1.  **Proxy Geometry Setup**: A coarsely tessellated proxy geometry (8x8 quads) representing a slightly enlarged bounding volume is used. This geometry is streamed through the vertex shader, which performs the MCOP projection to compute normalized and unnormalized projected coordinates, passing them to the fragment stage [S1]. This avoids the error where linear interpolation of vertex attributes produces incorrect per-pixel ray parameters for the curved MCOP projection [S1].
++
++2.  **Ray Origin and Direction Computation**: In the fragment shader, the unnormalized projected position $S$ (representing the screen pixel position in the display reference frame) is received. The ray direction $\vec{d}$ in world coordinates is computed using the MCOP projection parameterized by the emitter $\vec{E}$ and virtual viewer parameters $\vec{V}$ [S1]:
++    $$
++    \vec{d}_{world} = \left[ \frac{S_x - E_x}{E_z}, \frac{S_y - V_y}{V_z}, -1 \right]
++    $$
++    Note: The source code in [S1] implements this slightly differently for the specific coordinate system, computing `ray_d` as:
++    ```cpp
++    float4 ray_o = float4(x, y, 0, 0);
++    float4 ray_d = float4(-(Ew.x-x)/Ew.z, (Vh-y)/Vd, -1, 0);
++    ```
++    Here, $x, y$ are the screen coordinates, $E_w$ is the projector position, and $V_d, V_h$ are virtual observer parameters [S1].
++
++3.  **Coordinate Transformation**: The ray is transformed from world coordinates to local volume (texture) coordinates using the inverse model-view matrix `mv_inv` [S1]:
++    ```cpp
++    float3 tex_o = mul(mv_inv, ray_o).xyz;
++    float3 tex_e = mul(mv_inv, ray_o + ray_d).xyz;
++    ```
++
++4.  **Ray Clipping and Validation**: The ray is clipped against the unit box (the volume bounds in texture space) to determine the entry point and integration length [S1]:
++    ```cpp
++    ray_t result;
++    result.dir = normalize(tex_e - tex_o);
++    float2 tmin_tmax = clip_to_unit_box(tex_o, result.dir);
++    result.org = tex_o + result.dir * tmin_tmax.x;
++    result.len = tmin_tmax.y - tmin_tmax.x;
++    ```
++    If `result.len` is less than a small epsilon, the fragment is discarded as it lies outside the volume [S1].
++
++5.  **Ray Marching Loop**: The ray is stepped through the volume. At each step:
++    *   **Mipmap Level Selection**: The depth $z$ of the current sample in world space is computed using a dot product with the model-view matrix row [S1]:
++        $$
++        z = | \vec{m}_{2} \cdot \vec{p}_{uvw} |
++        $$
++        where $\vec{m}_{2}$ is the third row (index 2) of the model-view matrix and $\vec{p}_{uvw}$ is the homogeneous position of the current sample [S1]. The mipmap level $l$ is then calculated to match the spatial resolution at depth $z$:
++        $$
++        l = \text{median}(0, L_{max}, \lfloor \log_2 \frac{s(z)}{v_0} \rfloor)
++        $$
++        In the implementation, this is approximated as:
++        ```cpp
++        float z = abs(dot(glstate.matrix.modelview[0][2], float4(uvw.xyz, 1.0)));
++        float mipmap_l = log2(S0 + 2 * tanPhi * z) - log2V;
++        ```
++        where $s(z)$ is the variable step-size, $v_0$ is the finest voxel size, and $L_{max}$ is the maximum mipmap level [S1].
++    *   **Texture Sampling**: The volume is sampled using `tex3Dlod` (or `mipmap_value`) at the computed mipmap level [S1]:
++        ```cpp
++        float4 gggv = mipmap_value(uvw.xyz, mipmap_l);
++        ```
++    *   **Shading and Transfer Function**: The color $C_i$ and opacity $\alpha_i$ are derived from the sampled gradient and voxel value using a transfer function and shading model (e.g., Phong illumination) [S1]. The specific implementation is omitted in the source code but relies on the 1D LUT and precomputed gradients [S1].
++    *   **Compositing**: Front-to-back compositing accumulates the result [S1]:
++        $$
++        I = I + (1 - \alpha_{in}) \cdot \alpha_i \cdot C_i
++        $$
++        $$
++        \alpha_{out} = \alpha_{in} + (1 - \alpha_{in}) \cdot \alpha_i
++        $$
++    *   **Stepping**: The UVW coordinate is advanced:
++        ```cpp
++        uvw += delta_dir;
++        ```
++
++### Pseudocode
++The following pseudocode combines the vertex/fragment logic described in [S1] into a single coherent fragment shader implementation. It assumes helper functions `clip_to_unit_box` and `mipmap_value` are available.
++
+ ```python
+-import math
+-
+ # Uniforms
+-Ew: list[float]       # Projector position [Ex, Ey, Ez]
+-Vd: float             # Virtual observer distance
+-Vh: float             # Virtual observer height
+-log2V: float          # log2 voxel size
+-DL: float             # Step size
+-S0: float             # Screen pixel size
+-tanPhi: float         # Angular spread factor
+-mv_inv: list[list[float]] # 4x4 inverse model-view matrix (row-major)
+-L_max: int            # Maximum mipmap level
+-
+-# Helper: Matrix-vector multiplication (row-major matrix * column vector)
+-def mat_vec_mul(M: list[list[float]], v: list[float]) -> list[float]:
+-    return [
+-        M[0][0]*v[0] + M[0][1]*v[1] + M[0][2]*v[2] + M[0][3]*v[3],
+-        M[1][0]*v[0] + M[1][1]*v[1] + M[1][2]*v[2] + M[1][3]*v[3],
+-        M[2][0]*v[0] + M[2][1]*v[1] + M[2][2]*v[2] + M[2][3]*v[3],
+-        M[3][0]*v[0] + M[3][1]*v[1] + M[3][2]*v[2] + M[3][3]*v[3]
+-    ]
+-
+-# Helper: Dot product
+-def dot(a: list[float], b: list[float]) -> float:
+-    return sum(x * y for x, y in zip(a, b))
+-
+-# Helper: Normalize vector
+-def normalize(v: list[float]) -> list[float]:
+-    length = (sum(x*x for x in v)) ** 0.5
+-    return [x / length for x in v]
++uniform float3 Ew;       # Projector position
++uniform float Vd;        # Virtual observer distance
++uniform float Vh;        # Virtual observer height
++uniform float log2V;     # log2(voxel_size)
++uniform float DL;        # Step size
++uniform float S0;        # Screen pixel size
++uniform float tanPhi;    # Angular spread factor
++uniform float a_max;     # Max opacity for early termination
++uniform float4x4 mv_inv; # Inverse model-view matrix
++
++struct ray_t {
++    float3 org;
++    float3 dir;
++    float len;
++};
++
++struct fragment_out {
++    float4 color;
++};
+ 
+ # Helper: Clip ray to unit box [0,1]^3
+-# Returns [t_min, t_max] or [-1.0, -1.0] if no intersection
+-def clip_to_unit_box(origin: list[float], direction: list[float]) -> list[float]:
+-    t_min = -float('inf')
+-    t_max = float('inf')
+-    for i in range(3):
+-        if abs(direction[i]) > 1e-6:
+-            t1 = (0.0 - origin[i]) / direction[i]
+-            t2 = (1.0 - origin[i]) / direction[i]
+-            t_enter = min(t1, t2)
+-            t_exit = max(t1, t2)
+-            t_min = max(t_min, t_enter)
+-            t_max = min(t_max, t_exit)
+-        else:
+-            if origin[i] < 0.0 or origin[i] > 1.0:
+-                return [-1.0, -1.0]
+-    if t_min > t_max:
+-        return [-1.0, -1.0]
+-    return [t_min, t_max]
+-
+-# Helper: Sample texture with mipmap level
+-def mipmap_value(uvw: list[float], level: float) -> list[float]:
+-    # Returns RGBA value as list of 4 floats
+-    # Implementation depends on specific GPU API (e.g., tex3Dlod in HLSL)
+-    pass
++# Returns {tmin, tmax} such that org + dir * t is in the box
++# If no intersection, returns {inf, -inf} or similar invalid range
++float2 clip_to_unit_box(float3 org, float3 dir) {
++    float3 t0 = (0.0 - org) / dir;
++    float3 t1 = (1.0 - org) / dir;
++    float3 tmin = min(t0, t1);
++    float3 tmax = max(t0, t1);
++    float t_enter = max(max(tmin.x, tmin.y), tmin.z);
++    float t_exit = min(min(tmax.x, tmax.y), tmax.z);
++    return float2(t_enter, t_exit);
++}
++
++# Helper: Sample texture with mipmap LOD
++float4 mipmap_value(float3 uvw, float l) {
++    # Implementation depends on GPU API (e.g., tex3Dlod in HLSL)
++    # Returns RGBA
++    return texture3Dlod(volume_tex, float4(uvw, l));
++}
+ 
+ # Helper: Apply transfer function and shading
+-def apply_transfer_and_shading(value: float, gradient: list[float]) -> tuple:
+-    # Returns (color: list[float], opacity: float)
+-    # Implementation details omitted in source [S1]
+-    pass
+-
+-def ray_at_xy(x: float, y: float, mv_inv: list[list[float]]) -> dict:
+-    # Compute ray passing through pixel in world coords
+-    ray_o = [x, y, 0.0, 0.0]
+-    ray_d = [-(Ew[0] - x) / Ew[2], (Vh - y) / Vd, -1.0, 0.0]
+-
+-    # Transform from world to texture coordinates
+-    tex_o = mat_vec_mul(mv_inv, ray_o)[:3]
+-    tex_e = mat_vec_mul(mv_inv, [ray_o[i] + ray_d[i] for i in range(4)])[:3]
+-
+-    # Clip ray to volume box
+-    dir = normalize([tex_e[i] - tex_o[i] for i in range(3)])
+-    tmin_tmax = clip_to_unit_box(tex_o, dir)
+-
+-    org = [tex_o[i] + dir[i] * tmin_tmax[0] for i in range(3)]
+-    length = tmin_tmax[1] - tmin_tmax[0]
+-
+-    return {"org": org, "dir": dir, "len": length}
+-
+-def fragment_shader(Qw: list[float]) -> list[float]:
+-    # Compute ray in tex coords
+-    ray = ray_at_xy(Qw[0], Qw[1], mv_inv)
+-
+-    if ray["len"] < 1e-6:
+-        return [0.0, 0.0, 0.0, 0.0] # Out of bounds
+-
+-    # Ray composition
+-    delta_dir = [ray["dir"][i] * DL for i in range(3)]
+-    N = int(ray["len"] / DL)
+-    uvw = ray["org"]
+-    I = [0.0, 0.0, 0.0]
+-    a = 0.0
+-    a_max = 0.99 # Threshold for early termination
+-
+-    for i in range(N):
+-        if a >= a_max:
+-            break
+-
+-        # Find distance from screen
+-        # Using the Z-axis row of the inverse model-view matrix
+-        z = abs(dot(mv_inv[2], uvw + [1.0]))
++# Takes gradient (RGB) and value (A) from texture
++float3 apply_shading(float3 grad, float val) {
++    # Example: Phong shading using gradient as normal
++    float3 N = normalize(grad);
++    float3 L = normalize(float3(0, 0, 1)); # Light direction
++    float3 V = normalize(float3(0, 0, 1)); # View direction
++    float3 R = reflect(-L, N);
++    float diff = max(dot(N, L), 0.0);
++    float spec = pow(max(dot(R, V), 0.0), 32.0);
++    # Apply transfer function to val for alpha and base color
++    # This part is implementation-specific [S1]
++    float alpha = val; 
++    float3 color = diff * float3(1,1,1) + spec * float3(1,1,1);
++    return color; 
++}
++
++fragment_out fragment_shader(float2 screen_pos) {
++    float x = screen_pos.x;
++    float y = screen_pos.y;
++
++    # 1. Compute Ray in World Coordinates
++    # Ray origin at screen plane z=0
++    float4 ray_o = float4(x, y, 0, 0);
++    # Ray direction via MCOP projection [S1]
++    float4 ray_d = float4(-(Ew.x - x) / Ew.z, (Vh - y) / Vd, -1, 0);
++
++    # 2. Transform to Texture Coordinates
++    float3 tex_o = mul(mv_inv, ray_o).xyz;
++    float3 tex_e = mul(mv_inv, ray_o + ray_d).xyz;
++
++    # 3. Clip and Validate
++    ray_t ray;
++    ray.dir = normalize(tex_e - tex_o);
++    float2 tmin_tmax = clip_to_unit_box(tex_o, ray.dir);
++    
++    # If length is null or negative, discard
++    if (tmin_tmax.y <= tmin_tmax.x || tmin_tmax.x < 0.0) {
++        discard;
++    }
++
++    ray.org = tex_o + ray.dir * tmin_tmax.x;
++    ray.len = tmin_tmax.y - tmin_tmax.x;
++
++    # 4. Initialize Compositing
++    float3 delta_dir = ray.dir * DL;
++    int N = int(ray.len / DL);
++    float3 uvw = ray.org;
++    float3 I = float3(0, 0, 0);
++    float a = 0.0;
++
++    # 5. Ray Marching Loop
++    for (int i = 0; i < N && a < a_max; ++i) {
++        # Compute depth z for mipmap selection
++        # Using model-view matrix row 2 (z-axis in view space)
++        float z = abs(dot(glstate.matrix.modelview[0][2], float4(uvw.xyz, 1.0)));
+ 
+         # Compute mipmap level
+-        mipmap_l = math.log2(S0 + 2 * tanPhi * z) - log2V
+-        mipmap_l = max(0.0, min(mipmap_l, float(L_max)))
++        # l = median(0, Lmax, floor(log2(s(z)/v0)))
++        # Implementation approximation [S1]:
++        float mipmap_l = log2(S0 + 2 * tanPhi * z) - log2V;
++        
++        # Clamp mipmap level to valid range [0, Lmax]
++        # Lmax is not explicitly passed, assume texture handles it or clamp to 10
++        mipmap_l = clamp(mipmap_l, 0.0, 10.0);
+ 
+         # Sample texture
+-        gggv = mipmap_value(uvw, mipmap_l)
+-
+-        # Extract value and gradient
+-        value = gggv[3]
+-        gradient = gggv[:3]
+-
+-        # Apply transfer function and shading
+-        C_i, a_i = apply_transfer_and_shading(value, gradient)
+-
+-        # Accumulate color and opacity
+-        I = [I[j] + (1.0 - a) * C_i[j] for j in range(3)]
+-        a = a + (1.0 - a) * a_i
+-
+-        # Step along ray
+-        uvw = [uvw[j] + delta_dir[j] for j in range(3)]
+-
+-    return I + [a]
++        float4 gggv = mipmap_value(uvw, mipmap_l);
++        
++        # Extract gradient (RGB) and value (A)
++        float3 grad = gggv.rgb;
++        float val = gggv.a;
++
++        # Apply shading and transfer function
++        # Note: The source code leaves C_i and a_i undefined [S1]
++        # We assume a standard shading model for demonstration
++        float3 C_i = apply_shading(grad, val);
++        float a_i = val; # Simplified opacity from value
++
++        # Front-to-back compositing
++        I = I + (1.0 - a) * C_i;
++        a = a + (1.0 - a) * a_i;
++
++        # Step
++        uvw += delta_dir;
++    }
++
++    fragment_out OUT;
++    OUT.color = float4(I, a);
++    return OUT;
++}
+ ```
+ 
+-**Parameters:**
+-*   `Ew`: Projector position (uniform float3) [S1].
+-*   `Vd`: Virtual observer distance (uniform float) [S1].
+-*   `Vh`: Virtual observer height (uniform float) [S1].
+-*   `log2V`: Log2 of voxel size (uniform float) [S1].
+-*   `DL`: Step size (uniform float) [S1].
+-*   `S0`: Screen pixel size (uniform float) [S1].
+-*   `tanPhi`: Angular spread factor (uniform float) [S1].
+-*   Proxy Tessellation: 8x8 quads [S1].
+-
+-**Edge Cases and Pitfalls:**
+-*   **Vertex Attribute Interpolation Error:** Standard interpolation does not produce correct per-pixel ray parameter values for MCOP. This is handled by using a proxy geometry and computing projections in the vertex shader [S1].
+-*   **Tile Misalignment Artifacts:** When objects are moved with a slow refresh rate, misalignment between tiles can become visible because the 96 display projectors are updated in batches of 16 [S1].
+-*   **Ray Length Validation:** If the ray length is less than epsilon, the fragment is discarded as it is out of bounds [S1].
++### Edge Cases and Pitfalls
++*   **Vertex Interpolation Error**: Standard fixed-function pipeline interpolation fails for MCOP because the projection cannot be recast into a traditional homogeneous matrix, and long lines appear curved. Using a coarse proxy geometry (8x8 quads) and computing projections in the vertex shader is required [S1].
++*   **Tile Misalignment**: The display projectors are updated in batches of 16. If objects move too slowly relative to the refresh rate, misalignment artifacts between tiles become visible [S1].
++*   **Ray Out of Bounds**: If the clipped ray length is null or negative, the fragment must be discarded [S1].
++*   **Precision**: The mipmap level calculation relies on accurate depth estimation. Using a single dot product for $z$ assumes the model-view matrix correctly aligns the z-axis with the screen depth [S1].
+ 
+ ## Operating characteristics
+-*   **Time and Memory Complexity:** The method requires millions of rays to be propagated for hundreds of steps through the volume at full resolution (1 ray/pixel, 1 sample/voxel), making it computationally intensive [S1].
+-*   **Measured Performance:** Performance is limited by single GPU volume renderer performance at full resolution [S1]. To improve interactive frame rates, the sampling rate is lowered during interaction by reducing pixel count (2.5mm precision on screen) and doubling the integration step-size [S1].
+-*   **Scaling:** The method scales with the number of projectors (96 in the cited implementation) and the resolution of the volume data [S1].
+-*   **Strengths:** Provides a fully continuous perceived image, unlike other multiview technologies that force users into fixed positions due to abrupt view-image changes [S1]. Supports parallax effects and good registration between displayed object space and physical space [S1].
+-*   **Limitations:** Single GPU performance bottleneck at full resolution [S1]. Tile misalignment artifacts can occur with slow refresh rates [S1].
+-*   **When to use:** Interactive light field displays requiring continuous 3D viewing for multiple users [S1].
+-*   **When not to use:** When high resolution and full sampling rate are required for static scenes without interaction, or when hardware does not support the required texture operations [S1].
++*   **Time Complexity**: $O(N \cdot P)$, where $N$ is the number of samples per ray (determined by `ray.len / DL`) and $P$ is the number of pixels (projectors). The use of mipmap-based sampling allows for variable step sizes, potentially reducing $N$ for distant samples [S1].
++*   **Memory Complexity**: $O(V)$ for the volume texture, where $V$ is the number of voxels, plus $O(L)$ for the mipmap pyramid and 1D LUT [S1].
++*   **Performance**: At full resolution (1 ray/pixel, 1 sample/voxel), performance is limited by the GPU's ability to propagate millions of rays. Interactive frame rates are achieved by lowering the sampling rate (reducing pixel count to 2.5mm precision and doubling step size) [S1].
++*   **Strengths**: Provides a fully continuous perceived image, unlike discrete multiview technologies. Supports parallax, accommodation, and stereo cues [S1].
++*   **Limitations**: Performance degrades with high resolution and fine step sizes. Tile misalignment artifacts can occur during slow object movement [S1].
+ 
+ ## Background
+-The method was introduced by Agus et al. in 2008 in the paper "GPU Accelerated Direct Volume Rendering on an Interactive Light Field Display" [S1]. It builds on the MCOP (Multi-Camera Optical Projection) approach, which was developed to provide a continuous viewing experience for light field displays, contrasting with earlier multiview technologies that suffered from discrete viewing zones [S1]. The implementation utilizes OpenGL and Cg for GPU acceleration [S1].
++The method was introduced by Agus et al. in 2008 [S1]. It builds on the principles of GPU-accelerated volume rendering and adapts them for light field displays using MCOP projection. The approach contrasts with traditional multiview technologies that suffer from abrupt view-image changes when crossing discrete viewing zones [S1].
+ 
+ ## Sources

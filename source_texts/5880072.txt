@@ -1,0 +1,239 @@
+Analysis of the reference binary (reverse-engineered v146 build) shows a dedicated deterministic noise subsystem keyed off --fingerprint, gated by --fingerprint-noise, covering canvas readback, text measurement, client rects, and audio. ...
+
+deterministic seeded noise on canvas/text/geometry/audio readbacks · Issue #204 · smeinecke/FlareSolverr · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+deterministic seeded noise on canvas/text/geometry/audio readbacks #204
+New issue
+Copy link
+New issue
+Copy link
+Done
+Feature
+#228
+Done
+deterministic seeded noise on canvas/text/geometry/audio readbacks#204
+Feature
+#228
+Copy link
+Labels
+stealthStealth patch / fingerprint surface work
+Description
+smeinecke
+opened on Dec 6, 2026
+Issue body actions
+Analysis of the reference binary (reverse-engineered v146 build) shows a dedicated deterministic noise subsystem keyed off --fingerprint, gated by --fingerprint-noise, covering canvas readback, text measurement, client rects, and audio. This is separate from the coherent-identity patches (#196) because it changes rendered/measured data rather than reported identity.
+Confirmed patch sites in the binary
+blink::StaticBitmapImage::ShuffleSubchannelColorData - canvas toDataURL/toBlob readback path
+Canvas getImageData noise path (fingerprinting-canvas-image-data-noise feature string present)
+measureText noise (fingerprinting-canvas-measuretext-noise feature string present)
+blink::Range::getClientRects / getBoundingClientRect, blink::Element::GetClientRectsNoAdjustment / GetBoundingClientRectNoLifecycleUpdate, blink::HTMLElement::offsetWidth/offsetHeight - geometry noise
+ApplyAudioFingerprintNoise - AudioContext/OfflineAudioContext sample noise
+WebGL readPixels noise path
+Dynamic confirmation (seed matrix, headless, windows profile)
+Canvas 2D fillText + getImageData:
+Same seed twice: byte-identical output (fully deterministic, no per-session randomness)
+Different seeds: different image hash - but noise is sparse/subtle, solid-fill pixels are untouched
+measureText: stock returns quantized values (31.14453125), reference build returns seed-dependent perturbed values (31.144430189194594 vs 31.144473844812335 across seeds) - noise magnitude ~1e-4px, large enough to break fingerprint equality, small enough to survive layout sanity checks
+Simple getBoundingClientRect on a plain div showed no perturbation in the probe - geometry noise is either conditional or subpixel-small. Needs a sharper probe (fractional-sized elements).
+Design notes for implementation
+Noise is seeded from the master --fingerprint seed (same coherence model as single-seed coherent hardware/OS identity #196), so the same identity replays byte-identical fingerprints across sessions - this is the critical property (random-per-load noise is itself a bot signal).
+--fingerprint-noise is a separate on/off switch embedded in the binary, so noise can be toggled independently of identity spoofing.
+Exact noise distribution (per-pixel bit flips vs additive noise, magnitude distribution, which channels) is still being decoded from ShuffleSubchannelColorData - will follow up.
+Activity
+smeinecke commented on Dec 6, 2026
+smeinecke
+on Dec 6, 2026
+OwnerAuthor
+More actions
+Reference binary analysis - consolidated final spec
+Everything below is verified bit-exact against the live reference build unless noted. city64 = libc++ std::__murmur2_or_cityhash<uint64_t,64> (backing std::hash<std::string> in LLVM libc++ - a distinct CityHash64 derivative, NOT stock v1.0.3/v1.1.1; source in Chromium tree at third_party/libc++/src/include/__functional/hash.h). Validated Python implementation exists in the analysis notes. All hash inputs are the raw --fingerprint switch value (decimal string) concatenated with a salt.
+Master hash primitive
+Identified late - all earlier brute-force attempts failed solely because stock CityHash variants were tried. Verified against 4 independent surfaces (quota/canvas/measureText/rects), so the primitive is certain.
+Canvas readback noise (StaticBitmapImage::ShuffleSubchannelColorData)
+Sparse per-channel LSB manipulation on a handful of pixels:
+Size gate: images with width or height < 8 untouched.
+Master hash: H = city64(seed + "_pos").
+For i in 0 .. min(pixel_count, 10) - 1:
+pos = ((i ^ lo32(H)) * 0x17385ca9 + 0x47502932) mod 2^32 mod pixel_count (all 32-bit unsigned)
+x = pos % width, y = pos / width
+Per-pixel bit selection: h2 = city64(seed + "_" + str(x) + "_" + str(y)); bits 0/1/2 of h2 are the target LSB values for the three color channels.
+Application: each channel byte becomes (v & 0xfe) | bit - an LSB set, not a flip, so a position produces no visible change when the pixel already carries the target bit.
+Verification: computed position lists for seeds 12345/54321 contain all 9 empirically observed positions each plus exactly one extra (2261/388) - the extras being positions where the LSB-set was a no-op. Magnitude: at most ~30 channel-bytes per image changed by ±1, invisible but fingerprint-breaking. Deterministic replay per seed+size.
+Audio noise (ApplyAudioFingerprintNoise)
+```
+H = city64(seed + "audio")
+per sample i: d = (i ^ lo32(H)) * 0x17385ca9 + 0x47502932   (32-bit unsigned)
+noise = (float(d) * 2^-32 - 0.5) * 1e-5        -> +-5e-6
+sample_out = clamp(sample + noise, -1.0, 1.0)
+```
+Scalar loop plus SSE vectorized path for len >= 8 (2^39 float-normalization bit trick). Same LCG constants as canvas positions - it is the product-wide PRNG building block.
+Applied unconditionally including digital silence - dynamically confirmed: a 256-sample all-zero OfflineAudioContext buffer comes out entirely non-zero (+-1e-5 range) on the reference build, exactly zero on stock. Deliberate design tradeoff: noise-in-silence is theoretically detectable, but selective application would create worse inconsistencies.
+Related: RealtimeAudioDestinationHandler::SampleRate returns constant 48000.0 whenever fingerprinting is active, flattening host hardware variance (44.1k/96k) to the most common desktop value.
+measureText noise
+```
+factor = 1 + (lo32(city64(seed + "clientrects_noise_x")) / 4294967295.0 - 0.5) * 1e-5
+width_out = width_true * factor
+```
+Divisor is 2^32-1 (4294967295.0), not 2^32.
+Quirk: the salt is literally clientrects_noise_x even for measureText - patchset reuse.
+The hash input does NOT include the measured text - the factor is a per-seed constant, so all strings scale uniformly. (An earlier note claiming content-dependent noise was wrong.)
+Verified: seeds 12345/54321 widths invert to the identical true width; ratio matches prediction with 0 error.
+Gated additionally by runtime feature FingerprintingCanvasMeasureTextNoise.
+Client rects / geometry noise (per-Document constant shift)
+Computed once in the Document constructor, stored as two doubles at Document+0x6b0:
+```
+v = city64(seed + "offset_x") & 7         (same for y with "offset_y")
+units = v + (v >= 4 ? 1 : 0) - 4          -> {-4,-3,-2,-1,+1,+2,+3,+4}  (never zero, signed!)
+shift_px = units / 64
+```
+Verified on 3 seeds: 12345 -> (+1,+1)/64; 54321 -> (+2,+3)/64; 77777 -> (+4,+2)/64.
+Corrects an earlier note: the shift is signed +-1..4/64px, not positive-only.
+Applied to x/y of getBoundingClientRect/getClientRects. Element width/height untouched; integer offsetWidth/Height unaffected (subpixel).
+Identical across all elements in a document, so relational measurements cancel out.
+Dynamic confirmation matrix (empirical evidence)
+Rects: stock x=8 exactly; seed 12345 x=8.015625; seed 54321 x=8.03125 - matching the formulas above.
+WebGL readPixels 16x16 solid fill: stock 0 diffs; reference 7-8 of 256 pixels with LSB-changed channels, positions varying per seed - matches min(pixels,10) with some no-op LSB-sets.
+Audio silence: see above.
+Same seed repeated is byte-identical everywhere; different seeds differ.
+Gating
+--fingerprint required; --fingerprint-noise=false (literal string compare) disables all noise surfaces cleanly - verified x=100 exactly with noise off.
+smeinecke
+added the
+Feature
+issue type on Dec 6, 2026
+smeinecke
+added
+stealthStealth patch / fingerprint surface work
+on Dec 6, 2026
+smeinecke
+changed the title [-]stealth: deterministic seeded noise on canvas/text/geometry/audio readbacks[/-] [+]deterministic seeded noise on canvas/text/geometry/audio readbacks[/+] on Dec 6, 2026
+smeinecke
+added a commit that references this issue on Dec 7, 2026
+Deterministic seeded readback noise (Patch 21, issue #204) (#225)
+...
+938a370
+smeinecke commented on Dec 7, 2026
+smeinecke
+on Dec 7, 2026
+OwnerAuthor
+More actions
+Shipped in #225 (master 938a370)
+The deterministic seeded noise subsystem is implemented as Patch 21 (fingerprint-noise) and validated end-to-end against the spec consolidated in this issue.
+Evidence chain (non-circular)
+The city64 primitive is verbatim libc++ __murmur2_or_cityhash<uint64_t,64> extracted from llvm-project, with chromium's ABI version 2 confirmed in __config_site (enables the fixed len-4-8 path that small seeds hit)
+A standalone oracle build of that verbatim source reproduces the reference binary's measured values byte-exactly: quota vectors (12345 -> 527953376, 54321 -> 594197555), rect shifts (12345 -> +1,+1 / 54321 -> +2,+3 / 77777 -> +4,+2 units of 1/64px), and measureText factor inversion with zero error for both published widths - including the clientrects_noise_x salt quirk and the 4294967295.0 divisor
+python (stealth_profile.cityhash64_libcxx) and the generated C++ header both match the oracle on 85/85 vectors across all length classes, embedded as permanent regression anchors; the len 33-64 path is required because 20-digit seeds push salts past 32 bytes
+Surfaces (all default-on, STEALTH_NOISE=0 ablation)
+canvas getImageData/toDataURL/toBlob/convertToBlob LSB noise, WebGL readPixels (RGBA/UNSIGNED_BYTE only), measureText whole-text width factor, Element/Range rect x/y subpixel shift, offline-audio +-5e-6 additive noise.
+Two zero-copy traps in v159 were designed around: ImageDataBuffer and CanvasAsyncBlobCreator both alias live canvas memory on their fast paths, so noise forces private copies first - shared canvas content is never mutated. Audio noise applies once before promise resolution so promise/event/copyFromChannel agree.
+Runtime validation: 31/31 probes byte-exact against prediction
+Four-arm matrix (same-seed x2, cross-seed, ablation) against the compiled dev binary: every noised surface matches the python reference constructions bit-for-bit; same-seed replay is byte-identical across launches; the ablation arm is stock-exact everywhere; double-readbacks do not compound (LSB-set idempotency).
+Application compatibility measured as release criteria: requested sample rates honored, silence noise within +-5e-6, above-unity content flattens to exactly 1.0 (reference clamp tradeoff, now measured), detached-element rects stay exactly zero, hit testing unaffected, WebGL view-offset sentinels untouched, below-gate readbacks exact.
+Compile-gate notes
+The first self-hosted build failed on chromium's hardened warning set; fixes: byte-wise LE loads replacing memcpy (bit-identical, endianness-explicit), the unsafe-buffer-usage pragma exemption chromium itself uses for verbatim low-level code, explicit narrowing casts, base::NoDestructor for the cached seed. Rebuild 47939070090 compiled clean; a consistency gap found in re-review (out-of-bounds getImageData early return bypassing noise) was fixed in the same pass.
+Production master build is running; :latest verification follows on completion.
+smeinecke commented on Dec 7, 2026
+smeinecke
+on Dec 7, 2026
+OwnerAuthor
+More actions
+Production rollout verified - closing as delivered.
+:latest carries fingerprint-noise (16 patches total, alongside screen-geometry); master build 47947553392 succeeded and the downstream release-docker / refresh-release-binaries pipelines both completed green. Any deployment pulling the image now gets deterministic seeded noise on all five surface families, default-on, with STEALTH_NOISE=0 as the ablation lever.
+smeinecke
+closed this as completedon Dec 7, 2026
+smeinecke commented on Dec 8, 2026
+smeinecke
+on Dec 8, 2026
+OwnerAuthor
+More actions
+Detection finding + content-aware redesign spec (reopening the noise question)
+Post-release evidence: master CI went red once the noise-carrying :latest image reached integration tests. The bot-web-challenge readback-analysis detectors statically identify all three noise families:
+canvas:solid-fill-readback-noise - sparse single-bit deviations in uniform fills (8/4096 pixels suffice)
+geometry:uniform-subpixel-shift - all integer-positioned probes share an identical per-seed shift (-3/64px in evidence)
+audio:silence-noise - nonzero samples in digital silence
+Root design flaw: noise is applied content-blind. Solid fills and silence have zero cross-machine variance on real hardware - they carry no fingerprint, so noise there is pure detectability cost. And rect shifts are constant per seed across elements, which is itself a uniform signature. Since these shapes were transcribed faithfully from the reference binary, the reference implementation is itself detectable by this analysis class - significant threat-model evidence.
+Immediate mitigation shipped in PR #227: STEALTH_NOISE back to opt-in.
+Redesign spec (option A)
+Content-aware canvas/WebGL noise: analyze the readback region before noising; skip noise where content is uniform (all pixels identical within the region). Rationale: uniform content has no inter-machine variance to protect - a real readback of it is perfectly uniform. Noise continues on textured/structured content where natural rasterizer variance plausibly exists. Care: the uniformity test must match what detectors can compute (exact pixel equality over the whole readback), and partial-uniform regions need a policy (recommend: noise only non-uniform rows/blocks, or skip only fully-uniform readbacks - measure both).
+Audio silence preservation: do not noise samples that are exactly zero in the render (digital silence stays digital silence). Noise non-zero content only, keeping the +-5e-6 amplitude and +-1 clamp.
+Per-element independent geometry noise: replace the per-seed constant rect shift with per-node/per-query shifts derived from seed + element identity, breaking the uniform-shift signature. Note the deeper tension: real geometry variance is layout-coherent, so independent noise is still detectable by sufficiently sophisticated relative-position analysis - document as residual risk, matching the reference's own exposure.
+Validation: the bot-web-challenge static.html + challenge.json flows must produce zero noise-artifact findings with noise enabled; the byte-exact prediction harness needs updating for the content-aware paths.
+Open question for the issue: whether the redesigned noise can ever survive an attacker who computes the exact expected readback for the known chromium build (they control the rendered content). For canvas, natural cross-machine variance exists only in font rasterization/AA/compositing - the noise budget is bounded by plausibility, not by what we can technically add.
+smeinecke
+added a commit that references this issue on Dec 8, 2026
+Revert Patch 21 noise to opt-in pending content-aware redesign (#227)
+...
+ced155c
+smeinecke commented on Dec 8, 2026
+smeinecke
+on Dec 8, 2026
+OwnerAuthor
+More actions
+v2 validation evidence (dev binary 159.0.8154.59-dev-6e534d6)
+Compile: clean in the real chromium toolchain, first try - the local shim-harness iteration against the exact warning set paid off again.
+Byte-exact prediction harness: 35/35 probes pass. Every surface matches the python oracle bit-for-bit across same-seed/cross-seed/ablation arms. Notable validation catches, all prediction/fixture-side rather than browser behavior:
+the oracle's audio addition used the unrounded float64 input operand; browser buffers hold float32, so the operand must round before the add - sub-ULP artifacts, fixed
+the fractional geometry probe overlapped the integer one (my layout bug), breaking the hit-testing probe
+webgl_small expectation was stale after the two-tone probe redesign
+Detector validation - the release criterion: both bot-web-challenge flows that failed with v1 artifacts (test_static_challenge_basic_stealth, test_challenge_with_json_output) pass with noise enabled on the v2 binary. This is structural, not probabilistic: uniform/silent/integer content round-trips bit-exactly by construction, so the detectors have nothing to fire on regardless of seed.
+Semantic verification highlights:
+solid-fill canvas: bit-exact in the seeded arm (v1: sparse deviations)
+WebGL two-tone: noise exists but concentrates within 1px of the edge column, +-1 LSB, alpha untouched
+digital silence: exact zeros in the seeded arm; nonzero DC content carries the noise series byte-exactly
+integer-positioned elements: exactly integer; fractional positions shift per the position-keyed prediction keyed on unnoised coordinates
+Default-on restored in the same PR: STEALTH_NOISE unset now enables noise again (=0 ablates). The v1 detection finding that forced the opt-in is closed by construction.
+Remaining before close: production binary rollout after merge, then a repeat of the bot-web-challenge validation against the production image.
+smeinecke
+reopened this on Dec 8, 2026
+smeinecke
+added a commit that references this issue on Dec 8, 2026
+Content-aware readback noise (Patch 21 v2, issue #204) (#228)
+...
+877ebe5
+smeinecke
+closed this as completedin #228on Dec 8, 2026
+smeinecke commented on Dec 8, 2026
+smeinecke
+on Dec 8, 2026
+OwnerAuthor
+More actions
+v2 merged - production rollout in flight
+PR #228 merged as master 877ebe5 with CI 19/19 green. The green integration matrix is itself transition evidence: CI exercises the v1 production :latest binary, where noise correctly stays OFF by default because the default-on activation keys on the fingerprint-noise-v2 manifest marker - v1 binaries only get noise through explicit STEALTH_NOISE=1.
+Production build 48053470809 dispatched against the merge commit. Once it publishes:
+verify :latest carries fingerprint-noise-v2 in the manifest
+repeat the bot-web-challenge detector validation against the production image with default-on noise (no env opts - the real production shape)
+close this issue
+Docs follow-up in #229 (AGENTS.md + STEALTH_DESIGN.md still described v1 semantics).
+smeinecke commented on Dec 8, 2026
+smeinecke
+on Dec 8, 2026
+OwnerAuthor
+More actions
+Generation-3 constraint (post-closure note)
+The v2 rollout was refuted within hours by the first-party detector evolution (bot-web-challenge d8cbce0): hasAudioConstantDCNoise and hasSiblingLayoutIncoherence extend exactness analysis to constant nonzero DC audio and width-determined sibling layout offsets - both render exactly on stock browsers, so any noise there is positive proof of manipulation regardless of seeding or keying.
+Noise is therefore opt-in only as of PR #234. The viable generation-3 design space is narrow but real: noise may only touch content with no universal exactness property - complex textured pixel regions, non-constant audio waveforms. Not coincidentally, that is exactly the content fingerprinting scripts render, so the restriction costs little anti-fingerprinting value. Exact content (solid fills, silence, constant DC, integer-determined geometry) must pass through bit-exactly - permanently.
+The deeper lesson, now demonstrated twice: the reference binary this shape was transcribed from is itself detectable by statistical exactness analysis. Detector-evasion, not reference parity, is the spec.
+Sign up for free to join this conversation on GitHub. Already have an account? Sign in to comment
+Metadata
+Metadata
+Assignees
+No one assigned
+Labels
+stealthStealth patch / fingerprint surface work
+Type
+Feature
+Projects
+No projects
+Milestone
+No milestone
+Relationships
+None yet
+Development
+No branches or pull requests
+Issue actions
+Open in GitHub Copilot app
+You can’t perform that action at this time.

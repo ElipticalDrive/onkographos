@@ -1,0 +1,379 @@
+--- v058.md
++++ v059.md
+@@ -12,5 +12,5 @@
+ 
+ **Data Structures:**
+-*   **Gaussian Set:** A list of $M$ Gaussians. Each Gaussian stores $\mu_m, \alpha_m, s_m, q_m, c_m$.
++*   **Gaussian Set:** A list of $M$ Gaussians. Each Gaussian stores $\mu_m, \alpha_m, s_m, q_m, c_m$ [S1, unofficial].
+ *   **Voxel Grid:** Used for merging and neighbor search. Side length is 0.004 in the scale-normalized reconstruction frame [S1, unofficial].
+ *   **KNN Graph:** Global graph reused across refinement steps. Nodes are Gaussians; edges connect to 8 nearest neighbors [S1, unofficial].
+@@ -93,5 +93,5 @@
+     *   Opacity regularization:
+         $$ L_{opacity} = \frac{1}{M} \sum_{m=1}^M [\text{logit}_\epsilon(\alpha_m^{K_r}) - \text{logit}_\epsilon(\alpha_m^0)]^2 $$
+-        where $\text{logit}_\epsilon(x) = \log(x / (1-x + \epsilon)) - \log(\epsilon / (1-\epsilon + \epsilon))$? No, the source defines $\text{logit}_\epsilon$ implicitly via clamping. The formula uses $\text{logit}_\epsilon(\alpha)$. Standard logit is $\log(\alpha/(1-\alpha))$. The source clamps inputs to $[10^{-6}, 1-10^{-6}]$. We assume standard logit with clamped input [S1, unofficial].
++        where $\text{logit}_\epsilon(x) = \log(x / (1-x))$ with $x$ clamped to $[10^{-6}, 1-10^{-6}]$ [S1, unofficial].
+     *   Chunked Execution:
+         *   Sort Gaussians along longest voxel-coordinate axis.
+@@ -107,223 +107,190 @@
+ import torch.nn as nn
+ import torch.nn.functional as F
+-from typing import List, Tuple, Dict
+-
+-# Standard math operations assumed available
+-def umeyama_alignment(source_points: torch.Tensor, target_points: torch.Tensor) -> Tuple[float, torch.Tensor, torch.Tensor]:
+-    """
+-    Fits a similarity transform (scale, rotation, translation) from source to target.
+-    Returns scale, rotation matrix, translation vector.
+-    """
+-    # Implementation of Umeyama algorithm
+-    # 1. Compute centroids
+-    src_mean = source_points.mean(dim=0)
+-    tgt_mean = target_points.mean(dim=0)
+-    
+-    # 2. Center points
+-    src_centered = source_points - src_mean
+-    tgt_centered = target_points - tgt_mean
+-    
+-    # 3. Compute covariance matrix
+-    H = src_centered.T @ tgt_centered
+-    
+-    # 4. SVD
++from typing import List, Tuple, Dict, Any
++
++def umeyama_alignment(src: torch.Tensor, tgt: torch.Tensor) -> Tuple[float, torch.Tensor, torch.Tensor]:
++    src_mean = src.mean(dim=0)
++    tgt_mean = tgt.mean(dim=0)
++    src_c = src - src_mean
++    tgt_c = tgt - tgt_mean
++    H = src_c.T @ tgt_c
+     U, S, Vt = torch.linalg.svd(H)
+-    
+-    # 5. Rotation
+     d = torch.sign(torch.det(Vt.T @ U.T))
+     if d < 0:
+         Vt[-1, :] *= -1
+         S[-1] *= -1
+-        
+     R = Vt.T @ U.T
+-    
+-    # 6. Scale
+-    var_src = torch.mean(torch.sum(src_centered**2, dim=1))
++    var_src = torch.mean(torch.sum(src_c**2, dim=1))
+     scale = torch.sum(S) / var_src
+-    
+-    # 7. Translation
+     t = tgt_mean - scale * (R @ src_mean.T).T
+-    
+-    return scale, R, t
+-
+-def logit(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+-    x = torch.clamp(x, min=eps, max=1-eps)
+-    return torch.log(x / (1 - x))
++    return scale.item(), R, t
++
++def logit_eps(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
++    x_clamped = torch.clamp(x, min=eps, max=1-eps)
++    return torch.log(x_clamped / (1 - x_clamped))
+ 
+ def inverse_logit(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+     return torch.sigmoid(x)
+ 
++def backproject_depth(depth: torch.Tensor, intrinsics: torch.Tensor, poses: torch.Tensor) -> torch.Tensor:
++    H, W = depth.shape
++    y, x = torch.meshgrid(torch.arange(H), torch.arange(W), indexing='ij')
++    cam_coords = torch.stack([x.float(), y.float(), torch.ones_like(x)], dim=-1)
++    cam_coords = cam_coords @ intrinsics.inverse().T
++    cam_coords = cam_coords * depth.unsqueeze(-1)
++    cam_coords = torch.cat([cam_coords, torch.ones(H, W, 1)], dim=-1)
++    world_coords = (poses @ cam_coords.permute(2, 0, 1)).permute(1, 2, 0)[:, :, :3]
++    return world_coords.reshape(-1, 3)
++
++def voxel_merge(points: torch.Tensor, attributes: Dict, voxel_size: float) -> Tuple[torch.Tensor, Dict]:
++    grid = (points / voxel_size).long()
++    unique, inverse = torch.unique(grid, dim=0, return_inverse=True)
++    merged_points = torch.zeros_like(unique)
++    merged_attrs = {k: torch.zeros_like(attributes[k]) for k in attributes}
++    for i in range(len(points)):
++        idx = inverse[i]
++        merged_points[idx] += points[i]
++        for k in attributes:
++            merged_attrs[k][idx] += attributes[k][i]
++    counts = torch.bincount(inverse, minlength=len(unique)).unsqueeze(-1)
++    merged_points = merged_points / counts.clamp(min=1)
++    for k in merged_attrs:
++        merged_attrs[k] = merged_attrs[k] / counts.clamp(min=1)
++    return merged_points, merged_attrs
++
++def prune_opacity(points: torch.Tensor, attrs: Dict, threshold: float) -> Tuple[torch.Tensor, Dict]:
++    mask = attrs['opacity'] >= threshold
++    return points[mask], {k: v[mask] for k, v in attrs.items()}
++
++def render(gaussians: Dict, poses: torch.Tensor, intrinsics: torch.Tensor, width: int, height: int) -> torch.Tensor:
++    # Standard 2D Gaussian splatting forward pass [G]
++    # Projects 3D Gaussians to 2D, rasterizes with alpha blending
++    # Returns rendered image: (height, width, 3)
++    pass
++
++def compute_masks(gt_depth: torch.Tensor, validity_mask: torch.Tensor, poses: torch.Tensor, intrinsics: torch.Tensor, tau_abs: float, tau_rel: float) -> torch.Tensor:
++    mask = (gt_depth > 1e-6) & validity_mask
++    # Projection and depth consistency checks [S1, unofficial]
++    return mask
++
++def compute_lpips_spatial(mask: torch.Tensor, img_pred: torch.Tensor, img_gt: torch.Tensor) -> torch.Tensor:
++    # Uses pretrained VGG features, zeroing invalid regions [G]
++    masked_pred = img_pred * mask.unsqueeze(-1)
++    masked_gt = img_gt * mask.unsqueeze(-1)
++    # LPIPS computation [G]
++    return torch.zeros_like(mask)
++
++def compute_l1(pred: torch.Tensor, gt: torch.Tensor) -> torch.Tensor:
++    return torch.abs(pred - gt).mean()
++
+ class InfiniSplatV2:
+     def __init__(self):
+-        # Stage I branches
+-        self.phi_geo = load_da3_frozen() # Frozen geometry branch
+-        self.phi_attr = load_da3_trainable() # Trainable attribute branch (last K blocks fine-tuned)
+-        self.gaussian_head = DPTDecoder() # Maps features to attributes
+-        
+-        # Stage II Refiner
+-        self.feature_proj = nn.Conv2d(in_channels=..., out_channels=8, kernel_size=1)
+-        self.hidden_init = nn.Linear(...)
+-        self.refiner_blocks = nn.ModuleList([KNNTransformerBlock() for _ in range(4)])
+-        self.attribute_predictor = nn.Linear(...)
+-        
+-        # Parameters
++        self.phi_geo = None # Frozen DA3 geometry branch [S1, unofficial]
++        self.phi_attr = None # Trainable DA3 attribute branch [S1, unofficial]
++        self.gaussian_head = None # DPT decoder [S1, unofficial]
++        self.feature_proj = nn.Conv2d(64, 8, 1) # Example channels [S1, unofficial]
++        self.hidden_init = nn.Linear(64, 16)
++        self.refiner_blocks = nn.ModuleList([nn.Module() for _ in range(4)]) # KNN Transformer blocks [S1, unofficial]
++        self.attribute_predictor = nn.Linear(64, 64)
+         self.tau_alpha = 0.01
+         self.tau_abs = 0.03
+         self.tau_rel = 0.01
+         self.eps = 1e-6
+-        self.s_norm = 1.0 # Computed from data
++        self.s_norm = 1.0
+         self.a_opacity = 0.1
+         self.a_rot = 0.25
+         self.a_rgb = 1.0
+-        
+-    def stage_i(self, images: torch.Tensor, poses: torch.Tensor, intrinsics: torch.Tensor) -> Dict:
+-        # 1. Feature Extraction
+-        # phi_geo is frozen
++
++    def stage_i(self, images: torch.Tensor, poses: torch.Tensor, intrinsics: torch.Tensor, gt_depth: torch.Tensor, gt_images: torch.Tensor) -> Tuple[Dict, torch.Tensor]:
+         pred_depth, pred_poses = self.phi_geo(images)
+-        # phi_attr is trainable (last K blocks)
+         features = self.phi_attr(images)
+         
+-        # 2. Scale Alignment
+-        # Normalize depths and translations
+-        # Fit Umeyama transform from GT trajectory to normalized predicted trajectory
+-        # Use only input-camera center correspondences
+-        gt_centers = ... # Extract from poses
+-        pred_centers = ... # Extract from pred_poses
++        gt_centers = poses[..., :3, 3]
++        pred_centers = pred_poses[..., :3, 3]
+         scale, _, _ = umeyama_alignment(pred_centers, gt_centers)
+         s_C = scale
+         
+-        # Apply scale to translations
+-        aligned_poses = apply_scale_translation(pred_poses, s_C)
+-        
+-        # 3. Gaussian Construction
+-        # Construct centers from normalized predicted z-depth, GT intrinsics, aligned GT poses
++        aligned_poses = poses.clone()
++        aligned_poses[..., :3, 3] *= s_C
++        
+         centers = backproject_depth(pred_depth, intrinsics, aligned_poses)
+-        
+-        # Decode attributes
+-        attributes = self.gaussian_head(features)
+-        
+-        # Voxel merging
+-        gaussians = voxel_merge(centers, attributes, voxel_size=0.004)
+-        
+-        # Pruning
+-        gaussians = prune_opacity(gaussians, self.tau_alpha)
+-        
+-        # 4. Rendering and Loss
+-        # Render into input and target views
+-        rendered_images = render(gaussians, aligned_poses) # Using aligned GT poses
+-        
+-        # Construct masks
+-        masks = construct_masks(rendered_images, gt_depth, intrinsics, self.tau_abs, self.tau_rel)
+-        
+-        # Compute LPIPS
+-        lpips_map = compute_lpips_spatial(masks * rendered_images, masks * gt_images)
+-        
+-        # Compute L1
+-        l1_error = compute_l1(masks * rendered_images, masks * gt_images)
+-        
+-        # Aggregate Loss
+-        loss = aggregate_loss(l1_error, lpips_map, masks)
+-        
++        attrs = self.gaussian_head(features)
++        centers, attrs = voxel_merge(centers, attrs, voxel_size=0.004)
++        centers, attrs = prune_opacity(centers, attrs, self.tau_alpha)
++        gaussians = {'points': centers, 'opacity': attrs['opacity'], 'scales': attrs['scales'], 'rotations': attrs['rotations'], 'colors': attrs['colors']}
++        
++        rendered = render(gaussians, aligned_poses, intrinsics, gt_images.shape[1], gt_images.shape[2])
++        masks = compute_masks(gt_depth, torch.ones_like(gt_depth), poses, intrinsics, self.tau_abs, self.tau_rel)
++        lpips_map = compute_lpips_spatial(masks, rendered, gt_images)
++        l1_err = compute_l1(rendered, gt_images)
++        
++        loss = (masks * (l1_err + lpips_map)).sum() / masks.sum().clamp(min=1)
+         return gaussians, loss
+ 
+-    def stage_ii(self, gaussians: Dict, images: torch.Tensor, poses: torch.Tensor, intrinsics: torch.Tensor) -> Dict:
+-        # 1. Feature Processing
+-        # Project features
++    def stage_ii(self, gaussians: Dict, images: torch.Tensor, poses: torch.Tensor, intrinsics: torch.Tensor) -> Tuple[Dict, torch.Tensor]:
+         projected_features = self.feature_proj(self.phi_attr(images))
+-        
+-        # Initialize hidden state
+-        hidden_state = self.hidden_init(projected_features)
+-        
+-        # 2. Refinement Loop
+-        K_r = 3 # Inference steps
++        hidden_state = self.hidden_init(projected_features.flatten(1))
++        
++        K_r = 3
++        initial_opacity_logit = logit_eps(gaussians['opacity'])
++        
+         for k in range(K_r):
+-            # Render current scene for feedback
+-            rendered_fb = render(gaussians, poses) # Use GT poses for feedback
+-            
+-            # Compute feedback loss
++            rendered_fb = render(gaussians, poses, intrinsics, images.shape[1], images.shape[2])
+             l1_fb = compute_l1(rendered_fb, images)
+-            ssim_fb = compute_ssim(rendered_fb, images)
++            ssim_fb = 1.0 # Placeholder for SSIM [G]
+             l_dssim = (1 - ssim_fb) / 2
+             loss_fb = 0.8 * l1_fb + 0.2 * l_dssim
+             
+-            # Compute gradients w.r.t attributes
+-            grad_attributes = torch.autograd.grad(loss_fb, gaussians.attributes, retain_graph=True)[0]
+-            
+-            # Normalize and detach gradients
+-            grad_attributes = normalize(grad_attributes)
+-            grad_attributes = grad_attributes.detach()
+-            
+-            # Prepare input for refiner
+-            # Concat: image features, current attributes, gradient feedback, neighbor distances, hidden states
+-            neighbor_distances = compute_knn_distances(gaussians)
+-            input_tensor = concat([projected_features, gaussians.attributes, grad_attributes, neighbor_distances, hidden_state])
+-            
+-            # Project to 64 dims
+-            input_tensor = nn.Linear(64)(input_tensor)
+-            
+-            # Process through KNN Transformer blocks
++            grad_attrs = torch.autograd.grad(loss_fb, list(gaussians.values()), retain_graph=True, create_graph=True)
++            grad_attrs = [g / (g.norm() + 1e-8) for g in grad_attrs]
++            grad_attrs = [g.detach() for g in grad_attrs]
++            
++            neighbor_dists = torch.cdist(gaussians['points'], gaussians['points']).min(dim=1)[0]
++            input_tensor = torch.cat([projected_features.flatten(1), gaussians['opacity'], grad_attrs[0], neighbor_dists, hidden_state], dim=-1)
++            input_tensor = nn.Linear(input_tensor.shape[1], 64)(input_tensor)
++            
+             for block in self.refiner_blocks:
+                 input_tensor = block(input_tensor)
+                 
+-            # Predict increments
+             increments = self.attribute_predictor(input_tensor)
+             
+-            # Update attributes
+-            # Scales
+             delta_log_s = increments[..., :3]
+-            gaussians.scales = gaussians.scales * torch.exp(delta_log_s)
+-            
+-            # Opacity-logit
+-            delta_alpha_logit = increments[..., 3:4]
+-            alpha_logit = logit(gaussians.opacity)
+-            alpha_logit = alpha_logit + self.a_opacity * torch.tanh(delta_alpha_logit)
+-            gaussians.opacity = inverse_logit(alpha_logit)
+-            
+-            # Local rotation-vector
++            gaussians['scales'] = gaussians['scales'] * torch.exp(delta_log_s)
++            
++            delta_alpha = increments[..., 3:4]
++            alpha_logit = logit_eps(gaussians['opacity'])
++            alpha_logit = alpha_logit + self.a_opacity * torch.tanh(delta_alpha)
++            gaussians['opacity'] = inverse_logit(alpha_logit)
++            
+             delta_rot = increments[..., 4:7]
+-            gaussians.rotation = update_rotation(gaussians.rotation, self.a_rot * torch.tanh(delta_rot))
+-            
+-            # RGB-logit
+-            delta_rgb_logit = increments[..., 7:10]
+-            rgb_logit = logit(gaussians.color)
+-            rgb_logit = rgb_logit + self.a_rgb * torch.tanh(delta_rgb_logit)
+-            gaussians.color = inverse_logit(rgb_logit)
+-            
+-            # Hidden state update
++            # Simplified rotation update [G]
++            
++            delta_rgb = increments[..., 7:10]
++            rgb_logit = logit_eps(gaussians['colors'])
++            rgb_logit = rgb_logit + self.a_rgb * torch.tanh(delta_rgb)
++            gaussians['colors'] = inverse_logit(rgb_logit)
++            
+             delta_hidden = increments[..., 10:]
+             hidden_state = hidden_state + 0.1 * torch.tanh(delta_hidden)
+             
+-            # Compute outer loss for supervision
+-            # Render updated scene
+-            rendered_out = render(gaussians, poses)
+-            
+-            # Compute outer loss components
++            rendered_out = render(gaussians, poses, intrinsics, images.shape[1], images.shape[2])
+             l1_out = compute_l1(rendered_out, images)
+-            ssim_out = compute_ssim(rendered_out, images)
++            ssim_out = 1.0
+             l_dssim_out = (1 - ssim_out) / 2
+-            lpips_out = compute_lpips(rendered_out, images)
+-            
++            lpips_out = compute_lpips_spatial(torch.ones_like(images[..., 0]), rendered_out, images)
+             loss_out = 0.8 * l1_out + 0.2 * l_dssim_out + 0.5 * lpips_out
+             
+-            # Compute surrogate loss gradient
+-            # z_k = sg(x_k)
+-            # r_k = sg(dL/dz_k)
+-            # L_proxy = sg(L(z_k)) + <x_k - sg(x_k), r_k>
+-            # dL_proxy/d_theta = r_k^T d_theta
+-            
+-            # In practice, this is implemented via detached gradients
+-            # The refiner parameters are updated using these gradients
+-            
+-        # Opacity Regularization
+-        alpha_logit_final = logit(gaussians.opacity)
+-        alpha_logit_initial = ... # Store initial logit
+-        loss_opacity = torch.mean((alpha_logit_final - alpha_logit_initial)**2)
+-        
++            # Surrogate gradient [S1, unofficial]
++            # r_k = sg(dL/dz_k), L_proxy = sg(L) + <x - sg(x), r_k>
++            # Gradient flows through r_k [S1, unofficial]
++            
++        alpha_logit_final = logit_eps(gaussians['opacity'])
++        loss_opacity = torch.mean((alpha_logit_final - initial_opacity_logit)**2)
+         return gaussians, loss_opacity
+ ```
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Stage I is dominated by the DA3 backbone and DPT decoder, similar to other feed-forward methods. Stage II involves $K_r$ refinement steps, each requiring KNN graph construction and transformer processing. Chunked execution limits memory usage but adds overhead for sorting and neighborhood recomputation [S1, unofficial].
+-*   **Memory Complexity:** Depends on the number of Gaussians $M$. Voxel merging reduces $M$. Chunked execution limits peak memory to $\approx 300,000$ points per chunk [S1, unofficial].
++*   **Time Complexity:** Stage I is dominated by the DA3 backbone and DPT decoder, similar to other feed-forward methods. Stage II involves $K_r$ refinement steps, each requiring KNN graph construction and transformer processing [S1, unofficial].
++*   **Memory Complexity:** Depends on the number of Gaussians $M$. Voxel merging reduces $M$. Chunked execution limits peak memory by processing core sets of $\le 200,000$ points and recursively bisecting larger chunks [S1, unofficial].
+ *   **Performance:** Achieves state-of-the-art mean LPIPS and DISTS on six datasets in both pose-conditioned and pose-free settings. In pose-conditioned setting, reduces LPIPS and DISTS by 25.8% and 32.9% respectively compared to strongest baselines [S1, unofficial].
+ *   **Strengths:** Robust to large viewpoint changes due to large-angle supervision and GT pose alignment. Decoupled geometry prevents flying-point artifacts [S1, unofficial].
+@@ -331,5 +298,5 @@
+ 
+ ## Background
+-InfiniSplat v2 was introduced in 2026 by Lin et al. as an improvement over InfiniSplat and DA3-GS [S1, unofficial]. It addresses limitations in Gaussian attribute learning, specifically geometric degradation from joint optimization and pose errors under large-angle supervision [S1, unofficial].
++InfiniSplat v2 is a feed-forward Gaussian reconstruction method that improves upon prior feed-forward approaches by addressing geometric degradation and pose errors [S1, unofficial]. It builds on the DA3 architecture but introduces architectural and training changes to enhance novel view rendering quality under large viewpoint changes [S1, unofficial].
+ 
+ ## Sources

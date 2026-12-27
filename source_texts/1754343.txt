@@ -1,0 +1,468 @@
+Federated Learning Interoperability Platform. Contribute to yoviny/FLIP development by creating an account on GitHub.
+
+Derive prostate NIfTI with the platform's dcm2niix, and pair image and masks by affine by atriaybagur · Pull Request #2 · yoviny/FLIP · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+atriaybagur
+commented
+Sep 2, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Collaborator
+Description
+convert_mha_to_nifti.py is gone. The simulator's nifti/<patient>/<patient>_<study>_<modality>.nii.gz now comes from the DICOM series convert_mha_to_dicom.py writes, converted by the exact image the trusts' XNAT runs — ghcr.io/londonaicentre/xnat-dcm2niix:<pin>, read from trust/xnat/xnat/config/dcm2niix_command.json so there is no second pin to drift — with the platform's flags (-z y) plus -b y -ba n for a BIDS sidecar.
+```
+download-prostate-data → convert-prostate-to-dicom → convert-prostate-to-nifti → partition-prostate-data
+                                  (tags written once)      (platform's dcm2niix)
+```
+Why chain rather than keep two converters. The acquisition metadata PI-CAI leaves in the .mha headers is written once, into the DICOM, and read back by dcm2niix into the sidecar — Manufacturer, ManufacturersModelName, PatientSex, PatientAge, plus PatientID/StudyID/AccessionNumber/SeriesDescription and the geometry — instead of PRESERVED_SOURCE_TAGS and SIDECAR_TAGS each carrying a copy of the list. And what the simulator trains on is byte-for-byte what an fl-client receives after image pull.
+That second point is not cosmetic — please read this part
+Verified on two PI-CAI patients (10 series, 1.3 s with 8 workers):
+check
+result
+dcm2niix NIfTI resampled onto the .mha grid
+voxel-identical, max|Δ| = 0 — same physical image
+raw voxel array
+the .mha array flipped along one axis; direction row sign flipped, origin moved ~165–200 mm
+picai_labels (labels/, zonal_labels/)
+in the .mha convention, not dcm2niix's — same direction/origin/grid as the .mha
+So on the platform, the image an fl-client gets from XNAT and the label the enrichment step uploads differ by an axis flip. The old direct .mha conversion hid that in the simulator, because it matched the labels by construction.
+Root cause, traced. Nothing is geometrically wrong: once both sides are reoriented by affine, the dcm2niix image and the .mha-derived files are identical (arrays equal, affines within 4 µm). The difference is storage order. dcm2niix reverses the DICOM row axis on purpose — opts->isFlipY = true by default (nii_flipY() in saveDcm2NiiCore; the other branch prints "DICOM row order preserved: may appear upside down in tools that ignore spatial transforms"), and only a hidden -y n turns it off, which the XNAT registration does not pass. SimpleITK (the .mha writer, and what produced picai_labels) keeps ITK index order with an L,P,S affine; dcm2niix's output is the same array flipped along axis 1 with an L,A,S affine. Then dataset.py paired image and masks by raw index: nib.load(...).get_fdata(), no reorientation. That is a regression from upstream — MambaX-Net's PicSegDataset loads the image and both masks through nutil.load(), which calls check_orientation() and reorients everything to RAS; the port replaced it with bare nib.load (a copy of check_orientation is still in wip/nifti_utilities.py, unused). On 10000_1000000 the whole-gland mask mirrored across the image's A-P midline overlaps its true position with Dice 0.52.
+Fixed here (second commit), per Alex's call to use the MONAI loader with orientation: PicaiDataset now reads through LoadImaged → Orientationd(axcodes="RAS") on the image and both masks → ResampleToMatchd of the masks onto the image grid (nearest, zero-padded — the zonal label is on a 25-slice grid where the image has 31, and a label must not bleed past its own extent). Output tensors, the fingerprint NIfTI pair and its (1, h, w, d) zooms keep their shape and meaning, so calculate_dataset_fingerprint_segmentation.py and custom_collate.py are untouched. labels=None on Orientationd opts into MONAI 1.6's announced default instead of tripping the FutureWarning the test suite escalates.
+fl-tutorials/tests/test_prostate_dataset_orientation.py writes one study twice — image in dcm2niix's order and in SimpleITK's, masks always in SimpleITK's — and asserts the gland is bright exactly where the mask is set, PZ ∪ TZ tiles the gland, both storage orders give identical tensors, and the fingerprint pair shares one affine. 3/8 fail on the old loader, 8/8 pass now. On the real study the loader's output equals nibabel's canonical arrays exactly, and the resampled zonal label matches nibabel's own nearest resample with Dice 1.0000.
+Details
+One docker run per series, 8 in parallel by default, skips series whose output exists, --image overrides the pin for experiments. Needs Docker; the image pulls on first use.
+Dropped from the sidecar vs the old SIDECAR_TAGS: AcquisitionDate (dcm2niix doesn't emit it; StudyDate is in the DICOM and the OMOP export) and PatientIdentityRemoved (constant YES on PI-CAI).
+dtype: dcm2niix writes int16 where the .mha was uint16; values are unchanged (max 3871 fits).
+Docs: prostate/README.md, datasets/README.md, the Makefile comment.
+Testing
+ruff clean on the new script, the loader and the test.
+Real conversion of patients 10000 and 10001 (all five modalities each), plus the voxel/geometry comparison above.
+make -C fl-tutorials pytest: 123 passed, 12 skipped (the new file is 8 of them).
+make -C fl-tutorials lint is red on this fork's develop already — 210 ruff findings in wip/, experiment_planner.py, custom_collate.py, dataset_fingerprint.py — none in files this PR touches, so the "Lint + transform tests" check will stay red until those are cleaned up.
+Zonal labels padded onto the T2W grid at download (7174dcf)
+Testing the pairs in a real ITK-SNAP (3.8.0 and 4.4.0 under Xvfb) showed the dcm2niix image and the picai_labels masks load and align in every version — ITK-SNAP places layers by header, so the LAS/LPS storage difference is invisible to it — but 67 of the 300 fold-0 zonal masks are refused with "Mismatched Dimensions". Cause, verified by reproduction: picai_labels publishes the HeviAI23 zonal labels as the model's argmax on PI-CAI's preprocessing grid, picai_prep's crop_or_pad(physical_size=[81, 192, 192], crop_only=True) — a centre crop of the T2W at native spacing. Running that function on all 300 T2W images reproduces the published zonal size and origin 300/300. Scans already inside 192 × 192 × 81 mm are untouched (233); larger acquisitions — PCNN's 350 mm field of view above all (58 of its 69) — lose their outer rows/columns/slices. The model's own softmax (Zenodo 7615350) is on the full T2W grid and exactly zero outside the box, and the whole-gland label is on the T2W grid for all 300, so padding the crop back is exact.
+download_data.py now does that once, right after the download: each zonal label onto its whole-gland sibling's grid by integer lattice offset, zeros outside, the crop's own affine shifted back; anything that is not a sub-lattice is refused, not resampled; the published file is kept in zonal_labels_raw/; idempotent. It is what PicaiDataset's loader already did on the fly, so training tensors are unchanged (torch-equal on real studies). tests/test_prostate_zonal_label_padding.py pins it. On fold 0: 300/300 zonal labels on the T2W grid, 67 padded, voxel-identical at identical positions, and the formerly refused 10000_1000000 opens in ITK-SNAP 4.4.0 as a segmentation. Reported upstream as DIAGNijmegen/picai_labels#20.
+refactor(fl-tutorials): derive prostate NIfTI from the DICOM with the…
+…
+64d79c8
+```
+… platform's dcm2niix
+
+convert_mha_to_nifti.py is gone. The simulator's
+nifti/<patient>/<patient>_<study>_<modality>.nii.gz now comes from the DICOM
+series convert_mha_to_dicom.py writes, converted by the exact image the trusts'
+XNAT Container Service runs -- ghcr.io/londonaicentre/xnat-dcm2niix:<pin>, read
+from trust/xnat/xnat/config/dcm2niix_command.json so there is no second pin to
+drift -- with the platform's flags (-z y) plus -b y -ba n for a BIDS sidecar.
+
+Two things this buys. The acquisition metadata PI-CAI leaves in the .mha
+headers is written once, into the DICOM, and read back by dcm2niix into the
+sidecar (Manufacturer, ManufacturersModelName, PatientSex, PatientAge, plus
+PatientID/StudyID/AccessionNumber/SeriesDescription and the geometry), instead
+of two parallel converters each carrying a copy of the tag list. And what the
+simulator trains on is byte-for-byte what an fl-client receives after image
+pull.
+
+That second point turned out not to be cosmetic. On two PI-CAI patients (10
+series, 1.3 s with 8 workers):
+
+  resampled onto the .mha grid   -> voxel-identical, max|delta| = 0
+  raw array                      == .mha array flipped along one axis;
+                                    direction row sign flipped, origin moved
+  picai_labels                   -> in the .mha convention, NOT dcm2niix's
+
+So the image an fl-client gets from XNAT and the label the enrichment step
+uploads differ by an axis flip, and the old direct .mha conversion hid that in
+the simulator because it matched the labels by construction. The tutorial's
+dataset.py reads nib.load(...).get_fdata() with no affine-based reorientation,
+so on the platform the mask lands flipped against the image. The spleen
+tutorial avoids the same trap with Orientationd on both keys. Flagged in the
+PR for the training side; not changed here.
+
+Dropped from the sidecar relative to the old SIDECAR_TAGS: AcquisitionDate
+(dcm2niix does not emit it; StudyDate is in the DICOM and the OMOP export) and
+PatientIdentityRemoved (constant YES on this dataset).
+
+Needs Docker. One container per series, skips series already converted,
+--image overrides the pin for experiments.
+
+Signed-off-by: at24_bioeng625-pc <alexandre.triay_bagur@kcl.ac.uk>
+```
+atriaybagur
+temporarily deployed
+to
+flip
+September 2, 2026 00:06 — with
+GitHub Actions
+Inactive
+atriaybagur
+temporarily deployed
+to
+flip
+September 2, 2026 00:06 — with
+GitHub Actions
+Inactive
+atriaybagur
+temporarily deployed
+to
+flip
+September 2, 2026 00:06 — with
+GitHub Actions
+Inactive
+atriaybagur
+temporarily deployed
+to
+flip
+September 2, 2026 00:06 — with
+GitHub Actions
+Inactive
+atriaybagur
+temporarily deployed
+to
+flip
+September 2, 2026 00:06 — with
+GitHub Actions
+Inactive
+atriaybagur
+temporarily deployed
+to
+flip
+September 2, 2026 00:06 — with
+GitHub Actions
+Inactive
+atriaybagur
+temporarily deployed
+to
+flip
+September 2, 2026 00:06 — with
+GitHub Actions
+Inactive
+atriaybagur
+temporarily deployed
+to
+flip
+September 2, 2026 00:06 — with
+GitHub Actions
+Inactive
+fix(fl-tutorials): pair prostate image and masks by affine, not stora…
+…
+789c131
+```
+…ge order
+
+dcm2niix -- the converter every fl-client's images come through -- stores a
+volume with the DICOM row axis reversed (its isFlipY default, on and not
+exposed in the command XNAT registers) and corrects the affine to match. The
+PI-CAI masks the enrichment step uploads are in the order SimpleITK writes.
+Same voxels, opposite row order, both affines right.
+
+PicaiDataset read all three with nib.load(...).get_fdata() and paired them by
+index, so on the platform the mask lands mirrored across the image's
+anterior-posterior midline: whole-gland Dice 0.52 against its true position on
+10000_1000000. Upstream MambaX-Net loads through nutil.load(), which reorients
+to RAS; the port dropped that, and the old .mha -> NIfTI converter hid the loss
+by writing images in the masks' order.
+
+The loader is now MONAI: LoadImaged -> Orientationd(RAS) on image and both
+masks -> ResampleToMatchd of the masks onto the image grid (nearest,
+zero-padded -- a 25-slice zonal label must not bleed past its extent, and the
+whole-gland and zonal grids do differ on real studies). Output tensors, the
+fingerprint NIfTI pair and its (1, h, w, d) zooms keep their shape and meaning.
+labels=None on Orientationd opts into MONAI 1.6's announced default instead of
+tripping the FutureWarning the suite escalates to an error.
+
+tests/test_prostate_dataset_orientation.py writes one study twice -- image in
+dcm2niix's order, image in SimpleITK's, masks always in SimpleITK's -- and
+asserts the gland is bright exactly where the mask is set, that PZ/TZ tile the
+gland, that both storage orders give identical tensors, and that the
+fingerprint pair shares one affine. 3/8 fail on the old loader; 8/8 pass now.
+On the real study the loader output equals nibabel's canonical arrays exactly
+and the resampled zonal label matches nibabel's nearest resample with Dice
+1.0000. Full fl-tutorials suite: 123 passed, 12 skipped.
+
+Signed-off-by: at24_bioeng625-pc <alexandre.triay_bagur@kcl.ac.uk>
+```
+atriaybagur
+temporarily deployed
+to
+flip
+September 2, 2026 10:55 — with
+GitHub Actions
+Inactive
+atriaybagur
+temporarily deployed
+to
+flip
+September 2, 2026 10:55 — with
+GitHub Actions
+Inactive
+atriaybagur
+temporarily deployed
+to
+flip
+September 2, 2026 10:55 — with
+GitHub Actions
+Inactive
+atriaybagur
+temporarily deployed
+to
+flip
+September 2, 2026 10:55 — with
+GitHub Actions
+Inactive
+atriaybagur
+temporarily deployed
+to
+flip
+September 2, 2026 10:55 — with
+GitHub Actions
+Inactive
+atriaybagur
+temporarily deployed
+to
+flip
+September 2, 2026 10:55 — with
+GitHub Actions
+Inactive
+atriaybagur
+temporarily deployed
+to
+flip
+September 2, 2026 10:55 — with
+GitHub Actions
+Inactive
+atriaybagur
+temporarily deployed
+to
+flip
+September 2, 2026 10:55 — with
+GitHub Actions
+Inactive
+atriaybagur
+changed the title
+Derive prostate NIfTI from the DICOM with the platform's own dcm2niix — and what that reveals about the labels
+Derive prostate NIfTI with the platform's dcm2niix, and pair image and masks by affine
+Sep 2, 2026
+atriaybagur
+mentioned this pull request
+Sep 2, 2026
+prostate_project: PI-CAI fold 0 as a seed-pipeline cohort, split by scanner vendor, with label enrichment
+#3
+Merged
+6 tasks done
+fix(fl-tutorials): pad the PI-CAI zonal labels onto the T2W grid at d…
+…
+7174dcf
+```
+…ownload
+
+picai_labels publishes the HeviAI23 zonal (PZ/TZ) labels as the model's argmax
+exported on PI-CAI's preprocessing grid: picai_prep's
+crop_or_pad(physical_size=[81, 192, 192], crop_only=True), a centre crop of the
+T2W at native spacing. A scan that already fits in 192 x 192 x 81 mm comes out
+unchanged (233 of the 300 fold-0 studies); a larger acquisition, e.g. PCNN's
+350 mm field of view, loses its outer rows, columns or slices (the other 67, 58
+of them PCNN), so its zonal file is smaller than the T2W and ITK-SNAP refuses it
+with "Mismatched Dimensions". The model's own softmax (Zenodo 7615350) is on the
+full T2W grid and exactly zero outside the box, and the whole-gland (Bosma22b)
+label is on the T2W grid for every study; running picai_prep's function on all
+300 T2W images reproduces the published zonal size and origin 300/300.
+
+download_data.py now pads every zonal label onto its whole-gland sibling's grid
+right after the download: an integer lattice offset, zeros outside, the crop's
+own affine shifted back, so no voxel moves and none is interpolated. It is what
+PicaiDataset's loader already did on the fly (ResampleToMatchd, zero padding),
+so training tensors are unchanged - the tutorial loader returns torch-equal
+tensors from the published and the padded file. Anything that is not a
+sub-lattice of its sibling (different spacing or direction, off the lattice, or
+outside the box) is refused rather than resampled; header rounding between the
+two label writers (up to 3e-4 in the direction cosines, 0.08 voxel in the
+offset across all 1,500 studies) is tolerated. The published file is kept in
+zonal_labels_raw/, the run is idempotent, and a replacement lands by atomic
+rename. With this, image, whole-gland mask and zonal mask share one set of
+dimensions on disk, in XNAT after enrichment, and in any viewer; verified on
+fold 0 (300/300 on the T2W grid, 67 padded, voxel-identical at identical
+positions) and by loading a formerly refused study in ITK-SNAP 4.4.0.
+
+nibabel joins the prostate project's dependencies (the pad is header
+arithmetic; the fl-tutorials suite runs in flip-utils' env, which has it).
+
+Signed-off-by: at24_bioeng625-pc <alexandre.triay_bagur@kcl.ac.uk>
+```
+atriaybagur
+temporarily deployed
+to
+flip
+September 2, 2026 17:50 — with
+GitHub Actions
+Inactive
+atriaybagur
+temporarily deployed
+to
+flip
+September 2, 2026 17:50 — with
+GitHub Actions
+Inactive
+atriaybagur
+temporarily deployed
+to
+flip
+September 2, 2026 17:50 — with
+GitHub Actions
+Inactive
+atriaybagur
+temporarily deployed
+to
+flip
+September 2, 2026 17:50 — with
+GitHub Actions
+Inactive
+atriaybagur
+temporarily deployed
+to
+flip
+September 2, 2026 17:50 — with
+GitHub Actions
+Inactive
+atriaybagur
+temporarily deployed
+to
+flip
+September 2, 2026 17:50 — with
+GitHub Actions
+Inactive
+atriaybagur
+temporarily deployed
+to
+flip
+September 2, 2026 17:50 — with
+GitHub Actions
+Inactive
+atriaybagur
+temporarily deployed
+to
+flip
+September 2, 2026 17:50 — with
+GitHub Actions
+Inactive
+atriaybagur
+marked this pull request as ready for review
+September 2, 2026 18:34
+atriaybagur
+requested a review
+from yoviny
+September 2, 2026 18:34
+atriaybagur
+commented
+Sep 2, 2026
+Copy link
+Copy Markdown
+Collaborator
+Author
+@yoviny this one is ready for review. Three things to look at, in order: the dcm2niix-derived NIfTI (convert_dicom_to_nifti.py), the loader that pairs image and masks by affine (dataset.py + tests/test_prostate_dataset_orientation.py), and today's download_data.py change that pads the picai_labels zonal masks onto the T2W grid at download (67 of the 300 fold-0 studies are published on PI-CAI's 81 × 192 × 192 mm crop — details and the upstream report in the description, DIAGNijmegen/picai_labels#20). The only red check is the fork's pre-existing Lint + transform tests job, which fails on experiment_planner.py and friends before pytest runs; the new tests pass locally in the same suite. #3 stacks on this, so this one first.
+yoviny
+temporarily deployed
+to
+flip
+September 3, 2026 12:29 — with
+GitHub Actions
+Inactive
+yoviny
+temporarily deployed
+to
+flip
+September 3, 2026 12:29 — with
+GitHub Actions
+Inactive
+yoviny
+temporarily deployed
+to
+flip
+September 3, 2026 12:29 — with
+GitHub Actions
+Inactive
+yoviny
+temporarily deployed
+to
+flip
+September 3, 2026 12:29 — with
+GitHub Actions
+Inactive
+yoviny
+temporarily deployed
+to
+flip
+September 3, 2026 12:29 — with
+GitHub Actions
+Inactive
+yoviny
+temporarily deployed
+to
+flip
+September 3, 2026 12:29 — with
+GitHub Actions
+Inactive
+yoviny
+temporarily deployed
+to
+flip
+September 3, 2026 12:29 — with
+GitHub Actions
+Inactive
+yoviny
+temporarily deployed
+to
+flip
+September 3, 2026 12:29 — with
+GitHub Actions
+Inactive
+swap AI label download paths and remove unused label padding functions
+fd5760c
+Hide details
+View details
+yoviny
+merged commit 5894e19
+into
+develop
+Sep 3, 2026
+21 of 22 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+yoviny
+deleted the
+prostate-nifti-via-dcm2niix
+branch
+September 3, 2026 12:41
+Hide environments
+Show environments
+This branch was previously deployed
+1 inactive
+deployment
+flip
+—
+fd5760c5
+Deployed
+Sep 3, 2026 by
+yoviny
+via data-access-api-integration #21
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+2 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

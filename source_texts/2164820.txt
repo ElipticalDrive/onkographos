@@ -1,0 +1,759 @@
+Biofueld game school projects. Contribute to tonytranrp/World development by creating an account on GitHub.
+
+Streamed world, GPU brick cache and deterministic terrain (decisions 0006-0009) by tonytranrp · Pull Request #4 · tonytranrp/World · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+tonytranrp
+commented
+Nov 20, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Owner
+Implements decisions 0006 (world residency and storage tiers), 0007 (GPU brick cache) and 0008 (deterministic terrain floats). Decision 0009 records the implementation choices, a correction to 0006's level numbering, the GPU deviations and the measurements.
+World_Core
+Per-chunk storage: the subtree under each level-4 node (16 m) owns its arenas; chunks are dropped whole; snapshots stay one reference count with no allocation.
+Not-resident regions (0xC000_0000): reads report them, edits are refused, unload/build_region load and free them; encoding tag 4.
+Bottom-up builder with RegionSource; decoding by construction (48-62 MiB/s, up from 1.3).
+Chunk operations: listing with generations, compaction, region copies, coarse summaries, edit overlays with MaterialId::KEEP, O(1) take_chunk/insert_chunk, memory breakdown.
+Compact bricks: full leaves of a brick's default material cost nothing; generated chunks shrink 37-57%.
+Persistence: region files (zstd), checksummed write-ahead edit log, LZ4 codec for the warm tier.
+World_Gen and World_Cpu_Ref
+Deterministic heightfield terrain v1 (own scalar Perlin, no FMA or libm), generator versioning, golden hashes on Windows, macOS arm64 and macOS x86_64 (Rosetta).
+Caves (generator version 2): tunnels and caverns from 3D noise sampled every metre, carved at quarter-metre resolution under 3 m of rock, with interval skipping; point queries and chunk builds agree bit for bit. Version 1 keeps its hashes.
+ChunkSource (a chunk builds in 39 ms) and CoarseSource for the coarse tier.
+Exact CPU reference tracer with forced stop levels, not-resident hits, camera and PNG output.
+World_Render (decision 0007)
+GPU node and brick formats, pools sized from adapter limits, StagingBelt uploads and a four-dispatch apply pass, primary trace with footprint and residency stops, stamp-based eviction, request feedback, stage 1 (distance) and stage 2 (ray-guided).
+GPU hits equal the dense reference on every pixel (WARP and RTX 4070); pools equal the CPU model word for word.
+Brick loading encodes in parallel and copies stored palette blocks (encoder 103 -> 326 MiB/s, loading 245 MiB/s on 8 threads).
+Stage 1 selection is bounded by the view: growth walks only nodes that want refining and is skipped while the camera is still; shrink resumes across frames. Idle frames 140-220 ms -> 4-6 ms with 650k records.
+World_Game
+residency: the streamed world around the player with worker threads and an I/O thread, saves of edited chunks (overlay or full plus coarse summary), warm cache, pending edits for unloaded chunks, crash recovery from the log, coarse ring, and a render tree fed to the GPU cache.
+interaction: dig (left click) and build (right click) through it.
+App: --screenshot PATH for automated runs.
+Measured (RTX 4070 laptop)
+What
+Before
+After
+First edit after a snapshot (466 MiB tree)
+92.7 µs
+6.2 µs
+Decode a save
+1.3 MiB/s
+48-62 MiB/s
+Build a generated chunk
+490 ms
+39 ms
+Generated chunk memory
+2.2-8.7 MiB
+0.9-5.4 MiB
+Full-detail sphere, debug build
+298 MiB, 8.0 s
+151 MiB, 4.8 s
+GPU trace 1280x720, full / footprint
+7.8 / 1.47 ms
+GPU brick encoder
+103 MiB/s
+326 MiB/s
+Stage 1 idle frame, 650k records (dev build)
+140-220 ms
+4-6 ms
+Chunk seed to tree with caves (surface / underground)
+112 / 104 ms
+Runtime: the app streams 276 chunks, keeps 19,125 bricks resident on the GPU and renders coarse terrain out to 384 m.
+Tests
+Workspace (cargo xtask check): 563 pass; full profile 577 pass. GPU tests: 14 pass on the software adapter. Foundation full profile (one million edits): 358 pass.
+CI: the mutation job now caps each process at 6 GiB (a runaway mutant had shut down the runner).
+Instruction gate (bench-instructions): passing
+Against main, after fixes found from CI's Callgrind profiles and a chunk index (chunk key to id, verified on every hit, shared by snapshots): random reads -36%, writes into an empty tree -2%, dense -4%, batched edits +1%, box fills +4.6%, edit after a snapshot +3%, encode 0%, decode -97%. Free lists are copy-on-write per size, so the first write after a snapshot copies only what it touches. Criterion on Windows: random reads 2.3 vs 6.0 ms, writes 3.8-4.2 vs 4.3 ms.
+Follow-ups
+Floor Mac (Metal, Radeon 5300M) unverified on hardware; --mac-floor settings run on Windows.
+Caves roughly double hot memory around the player (151 -> 289 MiB) and settle time (5 -> 9-10 s, dev build).
+🤖 Generated with Claude Code
+tonytranrp
+and others
+added 24 commits
+November 19, 2026 14:17
+World_Core: bottom-up builder, region sources and decode by construction
+…
+44f14ca
+```
+The builder writes canonical leaves and nodes straight into a store,
+children before parents, each block allocated once at its final size.
+RegionSource describes content by uniform cubes and leaves, so solid ground
+and open sky cost one question per node; VoxelTree::from_source and
+build_region use it, and graft swaps a built subtree in along one path.
+Decoding walks the validated body once more through the builder instead of
+one set per voxel: 49 MiB/s on terrain and 67 MiB/s on dense blocks, up
+from 1.2-1.4 MiB/s (decision 0006).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+World_Gen: deterministic heightfield terrain v1 (decision 0008)
+…
+6cfbc4b
+```
+- noise: SplitMix64 / FNV-1a hashing and streams, Ken Perlin's improved
+  noise ported to plain f32 (checked against the reference value
+  noise(3.14, 42, 7)), fBm and ridged sums with clamped octaves,
+  smoothstep, bilinear and piecewise-linear curves. No mul_add, no libm.
+- Generator built from (seed, GeneratorVersion, TerrainConfig); unsupported
+  versions and invalid configs are errors. Every output carries a
+  GeneratorId (seed, version, config fingerprint).
+- Continental fields on a 1 m lattice, regional relief and slope on a
+  4-voxel lattice, surface layers (grass, dirt, stone by slope, altitude
+  and moisture). Lattice values depend only on their index, so whole
+  chunks, coarse passes and single-column queries agree bit for bit.
+- ChunkColumns (1024 x 1024 columns, per-voxel material lookup),
+  CoarseColumns (every 4^k voxels), ChunkSource (exact uniform-cube and
+  leaf queries for a bottom-up builder, shaped like RegionSource).
+- TerrainConfig is a ConfigAsset (config/terrain.ron) with validation
+  and good defaults; no file is added to assets/config.
+- Golden hashes for fixed seeds and chunks, property tests (determinism
+  across threads, seams, coarse = fine, bounds, chunk source exactness,
+  RON round trip), Criterion benches.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+World_Cpu_Ref: exact CPU reference tracer, camera and PNG output
+…
+1e9b108
+```
+- trace: the dubiousconst282 64-tree traversal over any VoxelSource
+  (octant mirroring, mask skipping, ancestor stack). Hit decisions are
+  integer comparisons; distances are computed exactly as the dense DDA
+  does, crossings are ordered by (t, axis), and leaving an empty cell
+  jumps the other axes to the DDA's own voxel, so hits match
+  World_Testkit's DDA bit for bit on the CPU. Integer hit records (voxel,
+  level, face, material) plus t; forced stop level with an exact
+  most-common representative material; max distance; errors, not
+  panics, on bad input.
+- camera: pinhole camera in voxel units, right-handed +Y up, pixel
+  centres, documented f32 order of operations, tan(fov/2) as input.
+- output: G-buffer with exact comparison and a stable hash, flat face
+  shading from the MaterialTable, deterministic PNG via the png crate
+  already in the lockfile.
+- Tests: proptests against the dense DDA and the brute-force slab test on
+  DenseGrid and VoxelTree (lattice rays through edges and faces, rays
+  from outside the scene and the world, inside-solid rays, stop levels
+  against a brute-force coarsened scene), a golden image of a fixed
+  scene (tests/golden/steps_and_sphere.png, created with UPDATE_GOLDEN=1),
+  and a generated-terrain chunk rendered to a PNG.
+- Bench: primary rays at 256x256 against the dense DDA.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+CI: run World_Gen golden hashes as x86_64 under Rosetta on macOS
+…
+b0f6780
+```
+Windows x86_64 and macOS arm64 already run them in their test steps.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+World_Core: per-chunk storage and not-resident regions
+…
+bb44231
+```
+The subtree under each level-4 node (1024 voxels, 16 m) is a chunk with its
+own arenas. Writers enter a chunk at the chunk level and drop it whole when
+its region becomes air, one material or not resident, so freeing returns
+memory at once and copy-on-write stays inside one chunk. The chunk table and
+chunks sit behind Arcs: a snapshot is still one reference count and
+allocates nothing.
+
+A chunk-level or larger region can be not resident (child word
+0xC000_0000): NodeKind/NodeRef::NotResident, lookup() returning None,
+is_resident, VoxelTree::unloaded and unload, and edits there fail with
+EditError::NotResident. build_region over an unloaded region loads it.
+Chunks carry generation counters for upload invalidation. The encoding
+gains tag 4 for not-resident children (decision 0006).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Merge World_Gen terrain v1 and the CPU reference tracer
+0b039c0
+Connect World_Gen chunks to the tree builder; tracer reports unloaded…
+…
+e871c6c
+```
+… regions
+
+ChunkSource implements RegionSource and proves soil cubes uniform from a
+min/max pyramid of layer bounds, and reads each leaf column once: a surface
+chunk builds in 47 ms (90 ms from seed to tree), down from 490 ms. Tests
+check a generated chunk voxel for voxel against the generator, canonical
+form, and loading and unloading a chunk in an unloaded tree.
+
+The CPU reference tracer stops at not-resident regions and reports them
+(TraceHit::resident = false, level = the unloaded cell).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+World_Core: chunk listing, compaction, region copies, coarse summarie…
+…
+2ca2c45
+```
+…s, overlays
+
+chunks() lists live chunks with generation and storage; compact_chunk
+rebuilds one depth first into fresh arenas; extract and extract_coarse copy
+a region, the latter with each cell reduced to its most common material
+(the summary an evicted, edited chunk keeps for distant detail).
+
+overlay() diffs a chunk against the RegionSource it was generated from,
+with MaterialId::KEEP (u16::MAX, now refused by the material table) where
+nothing changed; apply_overlay rebuilds the chunk from base plus overlay.
+memory_breakdown() splits live bytes by node and record kind. The testkit's
+DenseWorld is a RegionSource (decision 0006).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+World_Core: compression codecs, region files and the write-ahead edit…
+…
+56b364f
+```
+… log
+
+codec: LZ4 (lz4_flex 0.12, safe modes) for the warm tier and zstd at the
+fastest level (ruzstd, already in the lockfile) for region files; decoding
+refuses any output that is not exactly the stated length.
+
+region: one file per 256 m region holding overlay, full and coarse records
+of saved chunks, checksummed table and records, written atomically by
+rename. wal: append-only edit and fill records with checksums; a torn tail
+is cut on reopen; checkpoints and reset (decision 0006).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+World_Core: move whole chunks between trees in O(1)
+…
+f1ab940
+```
+take_chunk detaches a chunk-level region (it becomes not resident) and
+insert_chunk adopts it into another tree without copying its pages, so
+chunks generated or decoded on worker threads join the world with one
+graft (decision 0006).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+World_Gen: coarse chunk source for the distant tier
+…
+3c6dba3
+```
+CoarseSource reads coarse columns as cells of one material each (the
+sample's material at the cell's middle height), so a distant chunk builds
+as uniform cells: no leaves and a fraction of the full chunk's storage
+(decision 0006).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+World_Render: GPU brick cache format, pools, streaming and primary tr…
+…
+e73a7f7
+```
+…ace (decision 0007)
+
+- brick_cache/format: 16-byte Pod node records (internal, brick, not
+  resident, uniform), variable-size brick blocks (leaf masks, payloads,
+  decision 0005 palette blocks), representative materials, a CPU decoder.
+- brick_cache/pool: segment sizing from adapter limits with a 256 MiB
+  fallback, offset-allocator brick space sized for the mean block, node
+  child groups, brick ids, GPU buffers.
+- brick_cache/stream: the feed contract (VoxelWorldFeed), the residency
+  table and its operations, stage-1 selection with hysteresis, a frame
+  driver with edited bricks first, the upload batch and its CPU model,
+  StagingBelt upload and the apply pass.
+- brick_cache/feedback and evict: request and victim blocks, a ring of
+  three read-back buffers, the age-histogram eviction pass.
+- passes/primary and assets/shaders: 64-tree traversal with masks, an
+  ancestor stack and octant mirroring, footprint and residency stops,
+  32-bit atomic requests; integer hit records.
+- Bevy wiring: extraction, render-graph systems, voxel composite with
+  depth, a built-in debug scene; config/brick_cache.ron.
+- Tests: encoder round trip and residency consistency properties, budget
+  order, hysteresis, shader constant mirror; GPU trace equals the
+  brute-force DDA, coarse residency and footprint levels.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+World_Game residency: streamed world with tiers, workers, saves and c…
+…
+08941bb
+```
+…rash recovery
+
+StreamedWorld keeps the full-detail sphere around the player loaded,
+nearest first, through an I/O thread (sole owner of region files) and
+worker threads that generate, merge overlays and encode chunks, handing
+chunks over in O(1). Edited chunks are saved on eviction (overlay or full,
+plus a coarse summary), kept warm as LZ4, and rejoin from memory if the
+player returns before the write. Every edit is logged first; edits to
+unloaded chunks wait and apply on load; save_all empties the log, and a
+crash replays it. A coarse tree of uniform cells covers the ring beyond.
+
+Configs residency.ron and terrain.ron hot-reload (the world reopens).
+interaction digs (left click) and builds (right click) through it. Chunk
+operation and codec benchmarks; decision 0009 records the implementation
+choices and the chunk level numbering.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+CI: cap memory per process in mutation testing
+…
+10ae339
+```
+A mutant that makes rank() return 0 sent tests into unbounded allocation,
+and the 16 GB runner was shut down mid-shard (twice, shards 2 and 3).
+ulimit -v 6 GiB with two jobs makes such a test fail on its own, which
+cargo-mutants counts as caught.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+World_Render: FXC-safe traversal, runtime fixes, GPU cache and render…
+…
+9428a00
+```
+… tests
+
+- Traversal: no runtime-indexed writes to vectors or private arrays (D3D's
+  FXC, which Bevy uses without dxcompiler.dll, cannot unroll around them);
+  the ancestor stack lives in workgroup memory. Test devices use FXC too.
+- Stage 1 follows the first perspective camera, not a UI view; composite
+  bind groups are rebuilt only when their inputs change; cache statistics
+  are logged at frames 1, 100 and every 1000.
+- The debug module (src/debug, force-added: the root .gitignore ignores
+  every folder named debug) with the built-in scene.
+- Tests: GPU pools equal the CPU model under upload/apply/evict cycles,
+  the eviction pass matches its CPU model, destroyed bricks never stay
+  visible and ray requests page them back, the debug scene renders
+  through the whole plugin offscreen (PNG under target/world_render),
+  stage 1 refines the debug scene from the default camera.
+- Benches: encoder, allocators, residency (Criterion) and GPU timing.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Residency: wait for config files, refuse foreign-generator overlays, …
+…
+9497d8c
+```
+…log settle time
+
+The world opens once the residency and terrain files are applied (or after
+3 s with safe defaults) instead of opening on defaults and again on load.
+An overlay saved by another generator version is refused and kept on disk.
+The first time the full-detail sphere is loaded, the time is logged: 8.0 s
+for 280 chunks (298 MiB) in a debug build on the RTX 4070 laptop.
+AGENTS.md documents the streamed world.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+World_Core: compact bricks, full leaves of a default material cost no…
+…
+ba90ed9
+```
+…thing
+
+The byte breakdown showed full single-material leaves at 42-62% of a
+generated chunk's live bytes. A level-1 block now starts with a header (a
+default mask and the most common full material, ties to the lower id);
+those leaves have no record and Node::info counts the rest. Generated
+chunks shrink 37-57% (4.09 -> 2.07 MiB, 8.69 -> 5.37 MiB). Saves and the
+GPU format are unchanged: both go through the read interface.
+
+Full profile (one million edits): 358 Foundation tests pass.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Merge the GPU brick cache (in progress) into voxel-core-tiers
+66a4283
+World_Render: encode bricks reading each voxel once
+…
+b4718a2
+```
+The encoder counted the representative material in a separate pass over
+all 4096 voxels and built every leaf palette by sorting 64 voxels. It now
+reads each solid voxel once, builds palette and counts together, and
+takes single-material leaves straight from the stored palette. About 3x
+faster on the terrain benchmark (142k bricks/s, 103 MiB/s).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+World_Render: map NotResident to the GPU not-resident kind
+…
+766e837
+```
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Merge the GPU brick cache encoder speed-up
+81d51d5
+Feed the GPU brick cache from the streamed world
+…
+3d5f7c0
+```
+StreamedWorld keeps a render tree: the loaded chunks of the world tree
+(shared, never copied) and the coarse chunks where those are not loaded.
+Each frame the residency plugin publishes its snapshot to VoxelWorldFeed
+with the edited bricks plus one brick per swapped chunk, which makes the
+cache rebuild that region; a newly opened world replaces the feed. The
+camera is put at eye height when a world opens.
+
+Runtime on the RTX 4070 laptop: 276 chunks (151 MiB) settle in 4.8 s, the
+cache keeps 19125 bricks (13.7 MB) resident, 1804 coarse columns reach
+384 m. app gains --screenshot PATH for automated runs; the cache logs its
+view point. .gitignore anchors /debug/ (it hid World_Render's src/debug).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Headless-safe interaction, hot-reload test fixes, decision 0009 measu…
+…
+a5ca2ef
+```
+…rements
+
+The dig and build systems do nothing without mouse input, so headless apps
+run the game plugin. The camera reload test adds the asset plugin the
+game's configs need. Decision 0009 records the render tree, the GPU
+deviations from 0007 and the measured numbers.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Merge remote-tracking branch 'origin/main' into voxel-core-tiers
+0918e2c
+coderabbitai
+Bot
+commented
+Nov 20, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Important
+Trigger review
+This repository does not receive automatic reviews because it has fewer than 10 stars.
+Run configuration
+Source mode: Auto
+Repository: Unavailable
+Branch: Unavailable
+File: No configuration file from this repository applied
+Commit: Unavailable
+Layers: defaults
+Review profile: CHILL
+Plan: Advanced
+Run ID: d045daf1-1627-4814-845e-de9ab4ee3501
+Autofix · Keep fixing CodeRabbit findings and required CI, and resolving merge conflicts
+Thanks for using CodeRabbit! It's free for OSS, and your support helps us grow. If you like it, consider giving us a shout-out.
+Share
+X
+Mastodon
+Reddit
+LinkedIn
+tonytranrp
+and others
+added 5 commits
+November 19, 2026 17:05
+World_Render: parallel brick loading and stored palette block copies
+…
+574edb7
+```
+Residency::load_bricks hands out brick ids in order, encodes on scoped
+threads and places the results sequentially, so the pools match loading
+one brick at a time (tested). The encoder copies a leaf's stored palette
+block when World_Core exposes it through NodeView::palette_block, which
+the shared block format allows. Encoder 103 -> 326 MiB/s; loading 245
+MiB/s on 8 threads.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+World_Gen: caves as generator version 2
+…
+3bbdd41
+```
+Three 3D fBm fields sampled every metre, upsampled to a quarter-metre
+lattice where tunnels (two fields crossing zero) and caverns (a third
+field high) combine, then trilinearly interpolated to voxels below a rock
+cover. Lattice values depend only on their global index, so point queries
+and chunk grids agree bit for bit. Interval skipping by per-cell corner
+bounds, a pyramid over them, and corner-voxel bounds inside one cell.
+Version 1 stays supported with unchanged golden hashes; version 2 has its
+own. Generator::chunk_source builds chunks with caves; the game uses it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+World_Render: stage 1 selection bounded by the view
+…
+689b534
+```
+Stage 1 walked all ~650k records every frame (140-220 ms idle). Growth now
+descends only into nodes that want refining, culls children by squared
+distance before any lookup, and is skipped while the camera stays within
+lod.regrow_voxels and the table is unchanged. Shrink resumes across frames
+under lod.max_visits_per_frame. The eviction check counts bricks from the
+id allocator. Idle frames: 4-6 ms. Decision 0009 records caves, this, and
+the measurements.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+World_Core: one copy-on-write check per chunk write, no virtual chunk…
+…
+c4b11df
+```
+… lookup
+
+Writes into a chunk ran Arc::make_mut on the chunk table and the chunk for
+every store access. The writer now checks the chunk out at its first write
+(made unique once), reaches it with Arc::get_mut, and checks it back in with
+its new root and generation when it leaves the chunk; reads before the first
+write stay atomic-free, so a write that changes nothing copies nothing.
+Readers index the chunk slice directly instead of through a trait object.
+Criterion on Windows against the previous commit: set 8.2 -> 6.5-7.2 ms,
+apply 2.2 -> 1.8-2.0 ms, fill 0.80 -> 0.64-0.72 ms, random get 7.1 -> 5.9-6.5 ms.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+World_Core: single-pass brick defaults, residency checked by the writ…
+…
+8959205
+```
+…e itself
+
+Brick packing finds the default material in one pass when no leaf is full or
+every full leaf is one material, falling back to counting otherwise (tested,
+including the tie rule). VoxelTree::set no longer walks the top levels to
+check residency before writing: the write walks the same path and refuses
+at an unloaded child before anything changes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+tonytranrp
+and others
+added 16 commits
+November 19, 2026 19:01
+World_Core: keep the lookup step and the writer's store access inlined
+…
+6befc10
+```
+Callgrind profiles from CI showed step() compiled as a call, so the page
+reader's cached page went through memory at every level: 70% more
+instructions per lookup than main. step and record_voxel are now
+inline(always); the writer's store, store_mut, existing and child and the
+forest's chunk get inline hints. Criterion: random get 6.0 (main) -> 4.6 ms,
+coherent get 3.1 -> 2.9 ms.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+World_Core: patch full mixed leaves in place, pack bricks in one pass
+…
+9a29f53
+```
+patch_record refused any leaf with all 64 voxels solid, so every edit in a
+dense block of mixed materials decoded and repacked its whole brick. Only a
+full single-material leaf can be a brick default or collapse it, so the
+check is now uniform() rather than a full mask. Brick packing computes the
+mask, the collapse test and the default in one pass, counting materials only
+when full leaves differ.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+World_Core: move packed node arrays instead of clearing and copying t…
+…
+9f1c051
+```
+…wice
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+World_Core: point lookups skip the not-resident test inside chunks
+…
+e2e1667
+```
+A lookup now walks the top levels, where words may be not resident, then
+the chunk, where they never are, without a chunk-level test per step; step
+takes the difference as a const parameter. The cursor keeps one inlined
+copy (two measured slower). The writer's store access, existing, child and
+the forest's chunk are inline(always): profiles showed them as calls.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Decision 0009: World_Core point-operation costs against main, causes …
+…
+93a9a97
+```
+…and fixes
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+World_Core: one-pass brick packing, node words tested for the common …
+…
+4b25cf5
+```
+…case first
+
+Packing stores mixed leaves during the scan and notes full single-material
+leaves, counting materials in a second pass only when those differ. A
+lookup step tests the uniform bit before the not-resident word, so the
+usual child-node case costs one test.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Decision 0009: final instruction counts against main
+…
+9fcb8ba
+```
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+World_Core: pass packed node content by reference
+…
+ec637c1
+```
+Writer::write took the 800-byte Packed value by move, copying it at every
+rebuilt level. Criterion: set 5.7 -> 5.05 ms, apply 1.6 -> 1.41 ms,
+fill 0.59 -> 0.57 ms (main: 4.3, 1.32, 0.49).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+World_Core: steps above the chunk level skip the brick test
+…
+14a5fd6
+```
+step takes two const flags, whether a node may hold not-resident words and
+whether it may be a level-1 node, so each walk tests only what can occur on
+its side of the chunk level.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Decision 0009: instruction counts at 14a5fd6
+…
+e0364c8
+```
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+World_Core: chunk index for point reads
+…
+8698588
+```
+The forest keeps chunk key -> id and id -> key behind Arcs (shared by
+snapshots, copied with the chunk table on the first write after one). A
+point read whose chunk the index knows goes straight to the chunk root,
+skipping the five top levels; a hit counts only when the id is live and its
+key matches, so a stale or missing entry falls back to the walk and is
+never wrong. Chunks are linked where their position is known (voxel writes,
+fills, grafts, region builds) and unlinked when freed. Tested against cursor
+walks through moves between trees, unloads, collapses and snapshots.
+Criterion: random get 4.6 -> 2.4 ms (main 6.0), coherent get 2.9 -> 1.4 ms.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+World_Core: writes and fills inside one indexed chunk go straight to it
+…
+0958b87
+```
+A voxel batch or box that lies in one chunk the index knows is written
+inside that chunk directly; the words above it stand unless the chunk
+collapses to air or one material, which a graft at the chunk's place then
+records. fill_box skips its residency walk for such a box. Tested with a
+write that collapses an indexed chunk and one that splits it again.
+Criterion: set 5.05 -> 3.8 ms (main 4.3), fill 0.57 -> 0.51 ms (main 0.49).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Decision 0009: the chunk index and its measurements
+…
+06ae356
+```
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+World_Core: free lists copy on write; link touches nothing when uncha…
+…
+a7954c0
+```
+…nged
+
+The first write to a chunk after a snapshot cloned its free lists even when
+it allocated and freed nothing; they now sit behind Arcs and are copied
+only when changed. Re-linking a chunk at the key it already has no longer
+copies the snapshot-shared key list. First edit after a snapshot of a
+466 MiB tree: 6.3 -> 2.8 us; 1,000 scattered edits after one: -16%.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+World_Core: share word-block free lists per size until written
+…
+dd8a860
+```
+The first write to a chunk after a snapshot copied all 192 free lists
+(one allocation per non-empty size) as soon as it allocated a block. Each
+size's list is now an optional Arc: cloning the allocator copies reference
+counts, and a write copies only the list it touches.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Decision 0009: copy-on-write free lists; instruction gate passes
+…
+ee24af0
+```
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+tonytranrp
+enabled auto-merge
+November 20, 2026 06:29
+World_Render: floor Mac fixes (internal resolution, config-sized pool…
+…
+79bad9f
+```
+…s, node pool pressure)
+
+Found by running --mac-floor on the Radeon Pro 5300M:
+
+- internal_resolution was only logged. Views taller than the profile's
+  internal height are now traced at that height (keeping their aspect)
+  and the composite stretches the hits over the viewport; stage 1 picks
+  detail from the traced height, so the floor no longer asks for 1440p
+  detail from a 64 MiB node pool.
+- The pools were sized on the first render frame, before brick_cache.ron
+  was applied, so its pool sizes were ignored. The render world now waits
+  for the file to be applied (or a 3 s grace, or no config registry).
+- A full node pool refused expansions forever. Expansion refusals now raise
+  a pressure multiplier on the detail threshold of nodes (levels 2 and up;
+  bricks keep theirs), so the shrink walk collapses the farthest nodes and
+  stage 1 stops asking for what does not fit; it falls back when the pool
+  drains below 80% after a cooldown. The pressure is logged per cache report.
+
+Tested: trace size math, the pressure rule, and a frame loop on a pool too
+small for the view (settles with no refusals, keeps bricks, stays consistent).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Hide details
+View details
+tonytranrp
+merged commit 1cab728
+into
+main
+Nov 20, 2026
+8 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

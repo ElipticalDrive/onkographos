@@ -1,0 +1,1815 @@
+All Roads Lead to Radix: Boosting Address Translation Locality
+with Accordion Page Tables
+Nevena Stojkovic
+Stanford University
+Stanford, CA, USA
+Kaiyang Zhao
+Carnegie Mellon University
+Pittsburgh, PA, USA
+Patrick Coppock
+Dimitrios Skarlatos
+arXiv:2612.10432v1 [cs.AR] 7 Dec 2026
+Carnegie Mellon University
+Pittsburgh, PA, USA
+Carnegie Mellon University
+Pittsburgh, PA, USA
+physical memory contiguity: aligning large virtual memory regions
+with equally large contiguous physical regions to reduce the number
+of translations through huge pages or range mappings [5, 9, 23, 24,
+40, 41, 51, 53, 72, 74]. This strategy hinges on the availability of
+large contiguous physical memory regions which are increasingly
+scarce in fragmented datacenter environments [74].
+Another research thrust revisits the translation data structure itself, exploring hashed page tables as an alternative to radix trees [19,
+30, 34, 37, 59, 62, 65, 71]. Early implementations suffered from practical limitations, but recent designs have demonstrated their viability at scale [59, 61, 62, 71]. Hashed tables sidestep serial walks
+by issuing parallel lookups and resolving hash collisions on the fly.
+However, even state-of-the-art approaches [59, 61, 62] fall short of
+eliminating multi-access translation overhead. Instead of reducing
+memory references, they trade sequential access for parallel access, often increasing traffic and pressure on shared caches. Recent
+work, LVM [73], resolves the limitation of hashed page tables with
+a near-optimal page table structure that relies on a learned virtual
+memory approach that dynamically learns the distribution of the
+virtual address space, providing single-access translation.
+Despite their promise, these techniques have largely remained
+research prototypes and have not been integrated into commercial
+processors. While they offer compelling alternatives to radix page
+tables in terms of performance, they demand deep changes across
+the OS and hardware stack. Realizing these designs in practice
+would require hardware vendors to overhaul existing radix-based
+translation mechanisms and drive corresponding upstream modifications in major operating systems such as Linux and Windows.
+This is a costly and risky endeavor, hindering adoption.
+A unifying theme behind both thrusts is to exploit physical contiguity: either with huge pages and range translations, or with contiguous page table structure. For example, hashed page tables [59]
+require contiguity for the entire backing table, and LVM [73] requires contiguous gapped page tables. Unfortunately, large contiguous regions are scarce in production servers. Still, not all hope is lost:
+small pockets of contiguity, 32–512 KB, are reliably abundant [74].
+In this paper, we introduce Accordion, a novel page table architecture that surgically enhances radix-based translation by dynamically exploiting small, plentiful contiguous regions at page table
+allocation time. Rather than relying on fixed-size 4KB page table
+blocks, Accordion allocates variable-sized page tables that adapt
+to contiguity the system can provide. This enables each page table
+level to span far more tables of the lower levels, particularly at the
+leaves, widening coverage and improving locality.
+Abstract
+The rapid growth of datacenter memory capacity and the rise of
+memory-intensive workloads have amplified the cost of virtual
+memory translation. The need for fast address translation has
+pushed the research community to redesign the virtual memory
+subsystem across OS and hardware. Yet, the disruptive nature of
+these proposals has hindered their adoption in real processors. Additionally, a common idea in many optimizations is to exploit physical
+contiguity, through huge pages for data or through contiguous page
+table structures like hashed page tables. Unfortunately, large contiguous regions are scarce in production servers. On the other hand,
+small pockets of contiguity, a few 10s KB, are reliably abundant.
+We propose Accordion, a novel page table architecture that surgically enhances radix-based address translation by harnessing these
+small, contiguous regions at page table allocation time. Accordion
+allocates variable-sized page tables that dynamically leverage available contiguity. It allows each page table level to cover significantly
+more entries of the lower levels, particularly at leaves, expanding
+their effective coverage and boosting locality. To translate the gains
+of page table organization into performance, Accordion introduces
+a novel page walk cache (PWC). It leverages the expanded coverage to shrink the number of required cache entries and reduce
+translation overhead.
+We prototype the OS support for Accordion in Linux and evaluate
+it via full-system hardware simulation. Across a range of workloads,
+Accordion reduces address translation overhead by 41%, yielding
+an average 1.13× speedup over radix page tables.
+1
+Eliot Solomon
+Carnegie Mellon University
+Pittsburgh, PA, USA
+Introduction
+The rapid growth of datacenter memory capacity, along with a
+surge in memory-intensive workloads, has pushed virtual memory
+translation to the forefront as a critical performance bottleneck. In
+response, CPU vendors have spent more than a decade expanding
+TLB and page walk cache capacities in an architectural arms race.
+Yet these efforts are falling short. Production studies from Google
+and Meta attribute ≈20% of execution cycles to page walks [31, 74].
+The problem is worsening, due to three compounding factors: (i)
+fundamental limits on TLB scaling that have pushed access latencies
+past L2 cache speeds [69], (ii) the emergence of TB-scale memory
+enabled by technologies like CXL [33, 56], and (iii) the growing
+dominance of memory-intensive workloads.
+A large body of prior work has sought to mitigate translation
+overhead [1–3, 7–9, 11–15, 17, 18, 23, 28, 29, 31, 35, 36, 38–40, 42, 45,
+49–53, 55, 59–62, 65, 67, 68, 71, 72, 74]. One research thrust targets
+1
+% of Free Memory
+Nevena Stojkovic, Kaiyang Zhao, Eliot Solomon, Patrick Coppock, Dimitrios Skarlatos
+A central challenge is exposing this structural information to
+hardware. To address it, we explore the design space between strict,
+uniform page table allocation and flexible layouts. The outcome
+is a minimal, practical mechanism: page table entries, enriched
+with compact allocation-size metadata, are paired with a new page
+walk cache (PWC) that leverages this metadata to capitalize on the
+expanded coverage. The resulting PWC design reduces the required
+number of cache entries and sharply cuts translation overhead.
+We prototype the OS support for Accordion in Linux and evaluate
+it using real-system experiments and full-system simulation. Across
+workloads, Accordion reduces address translation overhead by 41%,
+yielding an average 1.13× speedup over radix page tables.
+In summary, the contributions of this paper are:
+60%
+50%
+40%
+30%
+20%
+10%
+0%
+Figure 1: Available physical contiguity of a median server in
+Meta’s production datacenters, as profiled by LVM [73].
+• Accordion, a novel page table architecture that leverages physically contiguous memory regions to improve locality and expand
+page-walk coverage.
+• A Linux prototype of Accordion OS support, along with two
+Accordion hardware designs that span the space between rigid
+and flexible page table allocation strategies.
+• A detailed evaluation of Accordion with real-system experiments,
+full-system simulation, hardware area and power analysis, and
+comparison against state-of-the-art designs.
+2
+32KB 64KB 128KB256KB512KB 1MB 2MB 256MB 1GB
+Available Physical Contiguity of a Median Server
+Background and Motivation
+Radix Page Tables. Modern processors translate virtual to physical addresses by walking a hierarchical radix tree from its root to a
+leaf. A virtual address splits into a page offset and a virtual page
+number (VPN), and the VPN is partitioned into one index per level.
+At each level the hardware uses that index to select an entry pointing to the next-level table, until a leaf entry identifies the physical
+page holding the data. In x86-64 the tree has four levels: the Page
+Global Directory (PGD), Page Upper Directory (PUD), Page Middle
+Directory (PMD), and Page Table Entry (PTE). Each level is a 4KB
+page of 512 eight-byte entries selected by a 9-bit index. The walk
+descends level by level and, at the terminal PTE, inserts the translation into the TLB and forms the physical address from the PTE’s
+page number and the offset. Translating one address takes up to
+four dependent, sequential memory references, and newer designs
+add a fifth level [32] that raises the worst-case cost. To reduce it,
+systems support large pages, e.g., a PMD-level entry maps a 2MB
+page and bypasses the PTE level.
+Page Walk Caches. To reduce page walk latency, processors integrate Page Walk Caches (PWCs). PWCs store recently accessed
+intermediate page table entries, those from the PGD, PUD, and PMD
+levels, but not the final PTEs [2, 7, 11, 12]. When a TLB miss occurs,
+the hardware walker probes the PWCs before issuing any requests
+to the cache hierarchy or memory. If a matching entry is found, the
+walker resumes translation from that level, bypassing the upper levels. By capturing locality in higher levels of the tree, PWCs reduce
+the number of memory references during address translation.
+Alternative Page Table Designs. With hashed page tables (HPTs) [19,
+25, 30, 34, 37, 59, 62, 65, 71], a hash function maps VPNs directly to
+entries, enabling single-access translation when collisions do not
+occur. HPTs face challenges [7, 71]: hash collisions, lack of support
+for dynamic resizing and multi-page-sizes, and poor cache locality
+2
+due to entry scattering. PTE entry clustering reduced some locality
+issues, but other limitations remained [71].
+Elastic cuckoo page tables (ECPTs) [59, 61, 62] further address
+HPT shortcomings with a dynamically resizable, 𝑑-ary cuckoo hash
+table [21, 48] that supports parallel lookups. This design improves
+performance, but translation issues multiple parallel memory accesses, trading sequential latency for extra memory traffic and cache
+pressure. Supporting multiple page sizes adds cost as ECPTs maintain separate tables for each size. Like traditional HPTs, ECPTs depend on contiguous physical allocation for their backing tables [61].
+Learned Virtual Memory (LVM) [73], replaces fixed hash functions with a learned index model. Lightweight models predict the
+location of a mapping by learning the structure of the virtual address space. Models index into the backing store gapped page tables
+which need to be physically contiguous.
+While effective, these designs represent departures from conventional radix-based translation and require substantial changes to
+hardware and OS, hindering adoption. We aim to accelerate traditional radix page walks while avoiding intrusive modifications to
+existing hardware-software interfaces.
+Memory Fragmentation in Production. Physical memory contiguity refers to free ranges of the physical address space that can be
+allocated as a single contiguous unit. Virtual memory systems have
+long exploited contiguity to reduce translation overhead. Huge
+pages map a larger range of virtual addresses with a single translation entry, relieving TLB pressure, while ECPT [59] and LVM [73]
+use contiguity to back the page table itself. However, contiguity is
+scarce in datacenters due to fragmentation [73, 74].
+Figure 1 shows production measurements reported by LVM [73],
+which profiled the free physical memory of servers in Meta’s datacenters. For a median server, the figure shows the fraction of free
+memory that resides in free blocks of at least a given size. Only 18%
+of free memory resides in 2MB blocks, while 59% resides in blocks
+of 32KB or larger. Thus, servers retain substantial physical contiguity, concentrated below 2MB and primarily between 32KB and
+512KB. Fragmentation also varies widely across servers: in another
+production study [74], 23% of servers have no 2MB contiguity at
+all. A page-table design intended for production deployment must
+therefore accommodate a wide range of contiguity levels.
+Prior translation schemes are poorly matched to this distribution.
+Huge pages and page-table designs such as ECPT [59] and FPT [50]
+derive their benefit from contiguous regions of 2MB or larger, and
+they revert to 4KB base-page behavior on servers where 2MB blocks
+are scarce or absent. The mid-sized blocks that account for most of
+the contiguous free memory thus remain unexploited. Accordion
+All Roads Lead to Radix: Boosting Address Translation Locality with Accordion Page Tables
+4KB
+cr3
+pgdp
+pgdp+1
+4KB
+..
+512GB
+pmdi
+3
+1GB
+pmdi+31
+512
+Entries
+pmdh
+512
+Entries
+pgdp
+pgdp+1
+cr3
+4KB
+ptek
+1
+4KB
+512
+Entries
+2
+4KB
+pudj
+pudj+1
+512GB
+2MB
+pudq
+1GB
+4KB
+4KB
+pmdi+31
+1GB
+(a) Radix Page Tables
+ptek
+128KB
+pmdh
+ptem
+ptem
+4KB
+1
+512 x 32
+Entries
+2
+pudq
+4KB
+8KB
+pmdi
+1GB
+3
+4KB
+512 x 2
+Entries
+…
+pudj
+pudj+1
+512
+Entries
+4KB
+4KB
+(b) Accordion Page Tables
+Figure 2: High-level contrast between (a) radix page tables, which use fixed 4KB allocations, and (b) Accordion Page Tables,
+which allocate each table at a variable contiguous size to increase coverage and enhance page-walk locality.
+4KB
+cr3
+PGD k
+is the
+first page-table
+to target this intermediate contiguity
+PUDdesign
+j
+PMD i
+PGD
+directly.k+1It exploitsPUDj+1
+whatever contiguity
+a server PTE
+offers,
+k from 32KB
+PMD i+32
+512GB
+blocks
+up to 2MB, to reduce4KB
+the cost of
+address translation.
+Page table allocation is behind the virtual memory subsystem. Increasing the physical allocation of page table pages does not restrict
+the page sizes for applications. An application may continue to use
+any page size (4KB, 2MB, 1GB), even if its page table structures
+expand into larger contiguous regions.
+Accordion must address several challenges. First, software and
+hardware must traverse page tables of varying allocation sizes: the
+indexing bits are not fixed and can vary dynamically. Second, software must communicate the allocation size to hardware efficiently,
+without introducing extra metadata overheads. Third, the PWC
+must dynamically identify the coverage of each entry so that it can
+maximize locality benefits without increasing page walk overheads.
+Finally, OS must allocate page tables based on available contiguity.
+1GB
+3
+PUD
+Design of Accordion
+8KB
+PTE m
+2MB
+128KB
+To address these challenges, we propose Accordion page tables.
+Ac4KB
+1GB translation cost by exploiting
+4KB
+cordion reduces address
+available
+and dynamic physical memory contiguity to allocate variable-sized
+page table regions, while introducing minimal changes to existing
+radix page table software and hardware.
+Figure 2 highlights the differences in radix page tables and Accordion. Figure 2(a) shows radix, page tables, which split a virtual
+address into fixed-size bit fields, one per level. Each field indexes
+a 4KB page table page whose entry points to the next-level table
+or stores the final translation. A key limitation is that each entry
+provides extremely limited coverage.
+For example, in Step 1 of Figure 2(a), pmd𝑖 maps to a single
+4KB PTE page containing 512 entries. Adjacent PMD entries such
+as pmd𝑖 and pmd𝑖+1 point to entirely different PTE pages (Step 2 )
+despite their proximity in the virtual address space. The same fragmentation occurs at higher levels, e.g., at the PUD layer in Step 3 .
+This rigid organization is a fundamental challenge in radix page
+tables. The number of page table pages required to cover a given
+region of the virtual address space increases drastically closer to
+the leaf nodes: by a factor of 512× per level. Hence, adjacent virtual
+pages of adjacent page table entries are scattered across different
+physical addresses, causing poor spatial locality. Specifically, hardware page walk caches (PWCs) observe high miss rates, particularly
+at lower levels, which leads to increased translation latency.
+Accordion addresses this challenge at its core by exploiting physical contiguity among page table pages. As shown in Figure 2(b),
+the key idea is to allocate page table pages contiguously whenever
+possible. This allows each table to span multiple consecutive 4KB
+physical pages. Treating these physically contiguous regions as a
+single logical table increases the coverage of parent entries in the
+tree, improving spatial locality and reducing pointer chasing.
+Step 1 in Figure 2(b) shows a 128KB PTE table in Accordion,
+which allows pmd𝑖 to cover 512 × 32 PTEs. Similarly, Step 2 shows
+an 8KB PMD table. In general, Accordion can dynamically choose
+any allocation size, from 4KB up to large regions for any level.
+3.1
+Accordion Page Table (PT) Organization
+Accordion generalizes the conventional radix walk to support mixedsize page tables. Each level of the page table hierarchy can occupy
+a contiguous region of size 2𝑛 × 4𝐾𝐵. Following the fragmentation
+analysis in §2, Accordion supports 𝑛 ∈ [0, 9], i.e., from 4KB to 2MB.
+To expose this information to the page walk procedure, the size
+of each page table is specified by a small metadata field, called the
+allocation Order bits or OB. Formally, a region of level L has a size of
+4𝐾𝐵 × 2𝑂𝐵 , where OB ranges from 0 to 9. An OB value of 0 denotes
+a 4KB table, while an OB value of 2 denotes a 16KB page table page,
+or in other words, a contiguous region of 2048 page table entries.
+This encoding allows the walker to efficiently determine the size of
+the next-level region. Hence, Accordion can represent traditional
+radix page tables with all entries having a size of OB equal to zero.
+Due to the Accordion’s dynamic sizes, the page walk needs to
+identify the correct indexing procedure on the fly based on the
+allocation size. There are multiple points in the design space that
+differ in the location where the OB field is stored and how it is
+utilized during the page walk. We offer two variants of Accordion
+page tables: grandparent and parent placement, which span the hardware–software tradeoff space: the former simplifies PWC lookup
+and integrates more easily into existing pipelines at the cost of
+coarser allocation, while the latter enables finer-grained contiguity
+and higher performance with modestly more complex lookup logic.
+We refer to the target page table as the child, with the parent
+being one level higher, and the grandparent two levels higher. If
+3
+Nevena Stojkovic, Kaiyang Zhao, Eliot Solomon, Patrick Coppock, Dimitrios Skarlatos
+VA[38:30]
+VA[29:21]
+Grandparent
+VA[47:39]
+cr3
++
+pgdk
+512GB
++
+4KB
+OB pudj
++
+VA[20:12]
+Parent
+base
+pmdi
+“OB = 5”
+1GB
+1 << OB
+2
+pmdi+31
+1
+PMD PWC
+Child
+“OB = 5”
+512 x 32
+Entries
+ptek
+128KB
+offset +
+3
++
+<< 12
+%
+4 final
+sub-table-id
+addr
+Tag
+1
+0x1200
+PMD 0x1220
+Address
+2MB
+lookup tag
+ptem
+-
+4KB
+<< 3
+sub-table-id
+2
+1 << OB
+%
+0x20000
+=
+3
+HIT
+<< 12
+1
+Figure 3: Accordion page table with grandparent placement.
+The Order field (OB) is stored in the grandparent pud entry.
+PTE Region
+Base Address
+V
+0x4
+VA [29:21]
+PTE Address
+128KB PTE region. Since each parent table is divided into equalsized regions, the start of every region can be computed directly
+instead of being stored explicitly, eliminating the need for additional
+metadata and simplifying the walk procedure.
+Figure 3 illustrates the page table walk procedure with grandparent placement. In the following, we will focus on the part of the
+walk starting from the PMD level.
+In Step 1 , the walker extracts the parent index, i, from the virtual
+address bits VA[29:21]. 𝑖, identifies the PMD entry that points to
+the base of the 128 KB page table region.
+In Step 2 , the walker reads the OB value from the 𝑝𝑢𝑑 𝑗 (𝑂𝐵 = 5)
+and determines that the region contains 2𝑂𝐵 = 32 sub-tables. Each
+sub-table corresponds to a 4KB PTE page, and the 32 pages are
+contiguous in physical memory.
+In Step 3 , the walker computes which sub-table within the
+region the current address maps to:
+Accordion Page Walk Cache Challenges
+A key challenge in Accordion PWC is to enable efficient lookups
+without relying on variable indexing structures that depend on the
+dynamically allocated size of page tables. Our goal is to augment
+the existing PWC structures at each level for simple and fast lookup
+operations while using the allocation size information to increase
+the locality of entries. The variable size of page tables complicates
+this goal: variable page table allocations demand variable-size tags.
+Consider two addresses, A and B, that fall into adjacent 4KB
+page tables. In a conventional PWC, each page table’s base address
+is independently cached, so A and B would map to two separate
+entries. However, in Accordion, we aim for both A and B to hit in
+the same cache entry whenever their page tables belong to the same
+contiguous table. Achieving this goal requires a lookup mechanism
+that can recognize variable-sized page tables and share a single
+base address entry in the PWC.
+We focus our discussion on the PMD and PMD-PWC, but the
+same design applies to all levels. Each PWC entry can now store the
+base address of a larger PTE table and hence provide coverage for
+multiple 4KB tables. In other words, each cached entry represents
+the first page table in a contiguous region, serving as the canonical
+base for that table. For instance, for a 128KB page table page, its
+parent entry covers 32 consecutive PTE tables. Here, a single PWC
+entry now covers 16,384 PTEs instead of 512, a factor of 32× increase
+in coverage, significantly improving the hit rate of the PWC.
+3.3
+VA [20:12]
+4
+Figure 4: PWC in Accordion with Grandparent placement.
+the target is the PTE level, then the PTE level is the child, the PMD
+level the parent, and the PUD level the grandparent.
+3.2
++
+sub_table_id = 𝑖 mod 2𝑂𝐵 .
+This value indicates the position of the PTE table inside the 128KB
+page table. For example, if sub_table_id = 7, the walker selects the
+eighth 4KB PTE table. To find the byte offset from the start of the
+region, the walker multiplies this index by 4096, as each PTE table
+has 512 entries of 8B each:
+offset = sub_table_id × 4096.
+In Step 4 , the walker adds this offset to the region’s base address
+to get the correct PTE sub-table’s physical address. Within that 4KB
+sub-table, the walker uses the next set of VA bits, VA[20:12], to
+index into the 8-byte PTE entry:
+Accordion PT with Grandparent Placement
+In the first variant, grandparent placement, the OB field is stored in
+the grandparent entry of the target page table. In this design, the
+OB size applies uniformly to all children under a given parent table.
+For example, if a PUD entry, 𝑝𝑢𝑑 𝑗 , has 𝑂𝐵 = 5, then 𝑝𝑚𝑑 entries
+within the PMD table pointed to by 𝑝𝑢𝑑 𝑗 all refer to the same PTE
+page table region of size 128KB. Figure 3 illustrates the design.
+This uniformity simplifies Accordion page table structure and
+the walk procedure. Page table entries within the parent level are
+uniformly grouped based on the OB field: a group of 2𝑂𝐵 entries
+points to the same 4𝐾𝐵 × 2𝑂𝐵 child page table. For example, 𝑂𝐵 = 5
+at the grandparent entry 𝑝𝑢𝑑 𝑗 produces a PMD parent table with
+aligned groups of 𝑝𝑚𝑑𝑖 ... 𝑝𝑚𝑑𝑖+31 entries, all mapping to the same
+final_addr = base + (sub_table_id × 4096) + (VA[20:12] × 8).
+3.4
+Accordion PWC for Grandparent Placement
+The advantage of the grandparent placement is that it simplifies
+PWC lookups, since the walker knows the size of the contiguous
+region encompassing the target page table in advance. On a page
+walk, Accordion determines the required table size and indexing
+before accessing the parent entry.
+Figure 4 shows the organization of the proposed PWC design for
+the grandparent placement scheme. As most PWCs assume fullyassociative caches, we will focus on such an organization. However,
+4
+All Roads Lead to Radix: Boosting Address Translation Locality with Accordion Page Tables
+cr3
++
+pgdk
+512GB
++
+pudj
++
+VA[20:12]
+i % 2OB == 0
+Parent
+OB pmdi
+“OB = 5”
+4KB
+Child
+512 x 32
+Entries
+ptek
+OB pmdi+31
+2MB
+1GB
+1
+(1 << OB) - 1 2
+offset +
+3
++
+&
+<< 12 4 final
+sub-table-id
+addr
+128KB
+ptem
+4KB
+Figure 5: Accordion page table with Parent placement. The
+Order field (OB) is stored in the parent pmd entry.
+as a sub-table. The number of sub-tables in a region is determined
+by the OB field: a region spans 2𝑂𝐵 sub-tables.
+Ideally, we would like full flexibility during allocation. For example, entries 𝑝𝑚𝑑 1 to 𝑝𝑚𝑑 3 could point to a 12KB PTE table. However,
+such freedom would require additional metadata to identify the
+starting and ending points of each allocation, which would greatly
+complicate the design and introduce extra memory accesses to
+retrieve the metadata.
+To simplify logic for determining which region a given parent entry belongs to, Accordion leverages a natural alignment constraint
+on allocations: an allocation containing 2𝑂𝐵 sub-tables can only
+start at an entry whose index 𝐼 satisfies:
+sub_table_id = VA[29:21] mod 2𝑂𝐵
+The final lookup tag is computed by subtracting the sub_table_id
+multiplied by 8 (since each page table entry is 8 bytes) from the PMD
+address obtained from the PUD-PWC. This operation is illustrated
+in Step 2 of Figure 4:
+lookup_tag = PMD Address − sub_table_id × 8,
+On a tag hit, in Step 3 , the PMD-PWC provides the base address
+of the PTE region. The final step is to calculate the full pte address
+shown in Step 4 that combines the sub_table_id with the VA[20:12]
+and the PTE region base address:
+𝐼 mod 2𝑂𝐵 = 0.
+pte_address = base + (sub_table_id × 4096) + (VA[20:12] × 8).
+Equivalently, the region spans entries [𝐼, 𝐼 + 2𝑂𝐵 − 1], ensuring
+that both the starting and ending indices align with allocation
+boundaries. This alignment property guarantees that the start index
+of a region can be obtained by zeroing the least significant OB bits
+of the current entry index, removing the need for extra metadata.
+Figure 5 shows an example page walk with the parent placement
+in Accordion. The example starts from the PMD level (i.e., PTE is
+the target level, PMD is the parent, and PUD is the grandparent).
+In Step 1 , the page walker uses the parent index 𝑖, which directly corresponds to the virtual-address bits VA[29:21]. This index
+identifies the position of the parent entry in the PMD table that
+points to the PTE table.
+In Step 2 , the walker reads the OB value from that parent entry
+and forms a mask (1 ≪ 𝑂𝐵) − 1, e.g., when 𝑂𝐵 = 5, the region
+covers 2𝑂𝐵 = 32 tables, and the mask is 0x1F.
+Step 3 applies this mask to determine which specific PTE subtable the current address belongs to:
+On a miss in the PMD-PWC, the page walk instead uses the
+PMD address combined with VA[29:21] to fetch the corresponding
+pmd entry. Since all pmd entries store the same PTE base address,
+the same steps as before are used to compute the tag that is then
+inserted into the PWC.
+3.5
+VA[38:30]
+VA[29:21]
+Grandparent
+VA[47:39]
+other organizations, i.e., direct-mapped and set-associative caches,
+follow the same principles.
+In grandparent placement, the lookup procedure is simplified
+since all child page tables under a given parent share the same allocation order. During a lookup, the OB, fetched with the grandparent
+entry, is used to compute the lookup tag, which is then compared
+against the tag stored in the PWC. Intuitively, the tag in the PWC
+is the first entry of a parent page table that points to a given region
+in the target page table.
+Concretely, the hardware first computes the sub-table ID, which
+identifies the 4KB sub-table corresponding to the target entry within
+the larger, contiguous allocation. This computation requires only
+simple arithmetic: shifting by the OB value and taking a modulo of
+the VA[29:21]. This operation is illustrated in Step 1 of Figure 4:
+Accordion PT with Parent Placement
+A limitation of this approach is that the OS must reserve the page
+table pages for all child nodes under each parent or ensure that
+the required 4𝐾𝐵 × 2𝑂𝐵 contiguous region is available at allocation.
+While dynamic allocation can be feasible under typical fragmentation levels, it can become difficult under severe fragmentation.
+Reserving page tables is inexpensive because the tables themselves
+are small, but doing so increases memory bloat. A more flexible design would instead allow the OS to allocate page tables on demand
+based on available contiguity and degrade gracefully when needed.
+To address the limitation of this scheme, we introduce a second
+variant: parent placement. As the name implies, the OB field is now
+stored in the parent entry that points directly to the child region.
+This design is shown in Figure 5.
+This approach enables Accordion to dynamically configure subentries in a parent page to use different allocation sizes. For example,
+within a PMD table, we may have one set of pmds for a 512KB PTE
+page, one set for a 256KB page, and two sets for 128KB pages. This
+flexibility allows the OS to adapt to the fragmentation level without
+page table reservations or constraints on future allocations.
+Here, multiple consecutive parent entries may describe a single
+contiguous region of child page tables, each of which we refer to
+sub_table_id = 𝑖 & (2𝑂𝐵 − 1).
+This works because, by construction, every region starts at an
+index that satisfies 𝑖 mod 2𝑂𝐵 = 0. Therefore, the lowest OB bits of
+𝑖 uniquely encode which sub-table within the PTE table is being
+accessed. The walker then multiplies this value by 4096 to compute
+the byte offset from the region’s base:
+offset = sub_table_id × 4096.
+Finally, in Step 4 , the walker adds this offset to the region’s base
+address to obtain the physical address of the correct PTE sub-table.
+Within that 4KB page, the next VPN bits, VA[20:12], are used to
+5
+Nevena Stojkovic, Kaiyang Zhao, Eliot Solomon, Patrick Coppock, Dimitrios Skarlatos
+PMD PWC
+(1 << (OB+3)) - 1
+PMD Address 0x1220
+VA [29:21]
+sub-table-id
+~
+&
+4
+&
+2
+V
+Tag
+OB
+PTE Region
+Base Address
+1
+0x1200
+5
+0x20000
+each entry in the PMD PWC, Accordion computes the mask as
+∼ ((1 << (OB + 3)) − 1). For the highlighted entry of PMD
+PWC in Figure 6, this mask is ∼ ((1 << (5 + 3)) − 1) =∼ (0xFF).
+Then, Accordion applies the mask to both PMD address and the
+tag from the PWC. In this example, the mask sets the 8 least significant bits to zero. Hence, after masking, both the PMD address
+and the tag result in 0x1200. This signals a hit in the cache, thus,
+the PTE region base address is read from the cache as 0x20000.
+To compute the sub-table id, Accordion applies the inverse of
+the mask on the pmd entry, as VA[29:21] & (∼ mask), which is
+0x4 & 0xFF = 0x4. To get the final pte address, Accordion computes base + (sub_table_id × 4096) + (VA[20:12] × 8), which is
+0x20000 + (0x4 × 4096) + (0x3 × 8) = 0x24018.
+1
+mask
+&
+2
+=
++
+3
+HIT
+VA [20:12]
+5
+<< 12
+PTE Address
+Figure 6: PWC in Accordion with Parent placement.
+select the corresponding 8B PTE entry:
+1
+2
+final_addr = base + (sub_table_id × 4096) + (VA[20:12] × 8).
+3
+Example. We reached the PMD level in the walk. VA[47:39], VA[38:30],
+VA[29:21], and VA[20:12] are 0x0, 0x1, 0x4, 0x3, respectively. The
+base address of the PMD table is 0x10000. Hence, the index of the
+target pmd is VA[29:21] = 0x4, and its address is 0x10000 + 0x4 × 8 =
+0x10020. From this address, Accordion reads that OB is 5 and the
+base address of the PTE region is 0x100000. This region is of size
+2𝑂𝐵 × 4KB = 128KB. To find the sub-table id for a given address
+within the PTE region, Accordion computes VA[29:21] & (2𝑂𝐵 − 1),
+which is 0x4 & 0x1F = 0x4. Thus, we need fifth sub-table in this
+128KB PTE region. The address of the target pte is final_addr =
+base + (sub_table_id × 4096) + (VA[20:12] × 8), which is 0x100000 +
+(0x4 × 4096) + (0x3 × 8) = 0x104018.
+This design lets each parent entry flexibly encode contiguity
+while keeping the hardware simple and arithmetic-based.
+4
+Accordion PWC for Parent Placement
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+6
+// Step 1: Alloc . largest avail . contiguous region
+static void * alloc_pagetable_region ( void )
+{
+int order = -1;
+for ( int o = MAX_ORDER ; o >= 0; o - -) {
+if ( zone_has_free_block (o))
+{ order = o; break ; }
+}
+if ( order < 0) order = 0;
+void * base = alloc_pages ( order );
+if (! base ) return NULL ;
+current ->mm -> last_pt_order = order ;
+return base ;
+}
+20
+21
+22
+23
+25
+In parent placement (Figure 6), each PWC entry stores the base
+tag of the contiguous region, and the OB value specifying its size
+(2𝑂𝐵 tables) is obtained from the data associated with that tag. On
+a lookup, the PWC compares the queried tag against all stored tags,
+using an OB-aware matching rule.
+In Step 1 , we create a mask using the OB bits. The mask removes
+the last OB + 3 bits of an address (extra three bits are for page table
+entry being 8 bytes). In Step 2 , we apply the mask to both the
+queried address and the tag in the PWC.
+We compare these obtained values in Step 3 . If tags after masking match, the lookup is a hit, since each cached tag represents the
+base of its contiguous region and the masking inherently ensures
+that the queried table lies within that region.
+On a hit, in Step 4 , we use the least significant OB + 3 bits of
+the pmd entry (VA[29:21]) to find the sub_table_id. The final step is
+the same as in grandparent placement, i.e., Step 5 calculates the
+full pte address by combining the sub-table-id with the VA[20:12]
+and the PTE base address.
+On a miss in the PMD-PWC, the page walk instead uses the PMD
+address combined with VA[29:21] to fetch the corresponding pmd
+entry. When the pmd entry arrives, the OB bits are used to store
+the tag in the PWC for later requests.
+Example. We reached the PMD level in the walk. VA[47:39], VA[38:30],
+VA[29:21], and VA[20:12] are 0x0, 0x1, 0x4, 0x3, respectively. For
+MAX_ORDER 9 // up to 2 MB
+PT_OB_SHIFT 55
+PT_OB_BITS 4
+PT_OB_MASK (((1 ULL << PT_OB_BITS ) - 1) << PT_OB_SHIFT )
+5
+24
+3.6
+# define
+# define
+# define
+# define
+26
+27
+28
+29
+30
+31
+32
+33
+34
+35
+36
+37
+// Step 2: Encode OB in the appropriate entry
+static inline void set_ob_entry ( void * entry ,
+phys_addr_t base ,
+unsigned int order ,
+bool parent_design ,
+unsigned int ind )
+{
+// For parent placement , verify index alignment
+if ( parent_design ) {
+while ( ind % (1 << order ) != 0 && order > 0)
+order - -; // fall back to smaller order
+}
+uint64_t masked_base = ( base & PAGE_MASK );
+uint64_t shift_order = order << PT_OB_SHIFT ;
+uint64_t val = masked_base | shift_order ;
+*( uint64_t *) entry = val ;
+}
+Listing 1: page table allocation and encoding in Accordion.
+3.7
+Accordion Page Table Allocation in the OS
+Accordion extends the OS with a dynamic page table allocation policy. Depending on the placement scheme, the OS allocates contiguous page table regions and encodes the corresponding contiguity
+order (OB) in different levels of the hierarchy, shown in Listing 1.
+In Step 1 , the allocator scans the buddy allocator for the largest
+contiguous free block available in the current NUMA zone. It starts
+from the highest order (MAX_ORDER) and descends until it finds a
+valid region. When memory is non-fragmented, the allocation can
+reach 2MB, covering 512 contiguous page table pages. If large blocks
+are unavailable, the allocator falls back to smaller regions.
+All Roads Lead to Radix: Boosting Address Translation Locality with Accordion Page Tables
+Table 1: Architectural parameters used in the evaluation.
+In Step 2 , the OS records the allocation’s contiguity order (OB)
+in the appropriate page table entry. The set_ob_entry() function
+takes a base address, the selected order, and the placement mode.
+For the grandparent placement, OB is stored one level above the
+allocated region, i.e., in the entry that points to the parent table.
+Since all child tables under a given parent share the same contiguity
+size, the allocator only checks for the largest available order within
+that scope and mirrors the same base address and OB value across
+all relevant parent entries.
+When an allocation with this placement fails (no available regions of a given size), the system updates the Order Bits (OBs) in the
+grandparent page table entry corresponding to the affected page table allocation to reflect a smaller contiguity order. This reduces the
+coverage of that entry while preserving correct address translation.
+Also, associated base pointers in the parent page table are updated
+consistently, and the Page Walk Cache is flushed to prevent stale
+metadata. The fallback simply adjusts contiguity metadata and does
+not require remapping, copying, or rewriting page table contents.
+Fallback events are infrequent because smaller contiguous regions
+are typically available, and across our experiments their overhead
+accounts for less than 1% of total runtime.
+For the parent placement, each entry describes a region of variable
+contiguity. Before encoding the OB bits, the allocator ensures that
+the selected order aligns with the table index, as shown in Lines 28–
+30 of Listing 1, enforcing the constraint:
+Processor Parameters
+Multicore chip
+L1 cache
+L2 cache
+L3 cache
+8 4-issue OoO cores, 128-entry ROB, 2GHz
+32KB, 8-way, 2 cyc. round trip (RT), 64B line
+512KB, 8-way, 16 cycles RT
+Slice: 2MB, 16-way, 56 cycles RT
+Per-Core MMU Parameters
+L1 DTLB (4KB pages)
+L1 DTLB (2MB pages)
+L1 DTLB (1GB pages)
+L2 DTLB (4KB pages)
+L2 DTLB (2MB pages)
+L2 DTLB (1GB pages)
+Page Walk Cache (PWC)
+64 entries, 4-way, 2 cycles RT
+32 entries, 4-way, 2 cycles RT
+4 entries, 2 cycles RT
+1024 entries, 12-way, 12 cycles RT
+1024 entries, 12-way, 12 cycles RT
+16 entries, 4-way, 12 cycles RT
+3 levels, 32 entries/level, FA, 4 cycles RT
+Main-Memory Parameters
+Capacity; #Channels; #Banks
+𝑡𝑅𝑃 -𝑡𝐶𝐴𝑆 -𝑡𝑅𝐶𝐷 -𝑡𝑅𝐴𝑆
+Frequency; Data rate
+64GB; 2; 8
+11-11-11-28
+DDR5-4800
+We evaluate allocation latency (§ 5.3, Fig. 13), fallback frequency
+(§ 5.4, Fig. 18), and region utilization (§ 5.5, Fig. 19).
+4
+Methodology
+Modeled Architectures. We use full-system, cycle-level simulations and model a server with 8 cores and 64 GB of main memory.
+We compare our design Accordion to conventional four-level Radix
+page tables and state-of-the-art hash-based Elastic Cuckoo Page
+Tables (ECPT ) [59]. We also evaluate recently proposed advanced
+baselines: Learned Virtual Memory (LVM) [73], coalesced MMU
+caches [12] (Coalescing), ASAP [45], FPT [50], and Midgard [26].
+For each system, we model standard 4KB data pages, and we also
+evaluate environments with transparent 2MB huge pages (THP).
+Table 1 shows the architectural parameters of our simulated
+system. Core is an out-of-order four-issue processor with private
+L1 and L2, and shared L3 caches. Every core includes L1 and L2
+TLBs with hardware page walkers. For all configurations that rely
+on radix page tables, we model page walk caches (PWCs), while
+ECPT includes Cuckoo walk tables and Cuckoo walk caches. The
+PWCs in both Radix and Accordion are modeled as split page table
+caches (SPTC) and each page table level (PGD/PUD/PMD) has a
+dedicated PWC [7]. In Accordion, each entry may cover a larger
+contiguous page table region (via OB metadata), increasing effective
+coverage and following the page walk semantics described in § 3.
+All ECPT parameters use their default values from the paper [59].
+Modeling Infrastructure. We use full-system simulation with
+QEMU [10], SST [54], and DRAMSim3 [43]. We also implement
+our proposed OS-level modifications in Linux 6.12 to quantify the
+runtime and software overheads of our design on real hardware.
+We experiment with different fragmentation levels using an opensource fragmentation tool [70] that runs inside the simulated Linux
+system. For a target block size, the tool allocates all free memory
+and then releases every page except one 4KB page per aligned
+block of that size, so that the buddy allocator cannot form free
+blocks of the target size while smaller blocks remain available.
+For example, a 1GB target leaves no free 1GB block. By varying
+the target size and the fraction of memory it is applied to, we
+construct a range of fragmentation states, from the production
+state of Figure 1 to more severe states that eliminate contiguity
+at smaller granularities. All configurations start from the same
+post-fragmentation checkpoint, so every design is evaluated under
+𝐼 start mod 2𝑂𝐵 = 0.
+If this constraint fails, when the allocation crosses a parent-table
+boundary, the allocator retries with a smaller order that satisfies the
+alignment condition. Once validated, the OB bits and base address
+are encoded in the parent entry, e.g., in 𝑝𝑚𝑑𝑖 , allowing each parent
+to flexibly map a contiguous region while preserving compatibility
+with the radix-style software walk.
+Implementation. We implement Accordion in Linux v6.12 kernel with ≈600 lines of code. We extend low-level allocators in the
+memory-management subsystem: pmd/pud/p4d/pte_alloc_one()
+to maintain Accordion’s contiguity-aware metadata and to guide
+page table placement. We also introduce minor cleanups to the
+surrounding page table creation logic (e.g., in mm/page_alloc.c
+and mm/memory.c) to ensure the allocator consistently respects our
+policy. All modifications are self-contained within mm/ and require
+no changes to user-space APIs or applications.
+Region Lifecycle. Accordion allocates page table regions on demand, using the largest contiguous block available when the first
+page table in a region is needed. With parent placement (the default),
+it reserves no memory in advance, and regions are never grown or
+migrated. If no large block is available, the allocator falls back to a
+smaller order, down to a 4KB table. Grandparent placement is less
+flexible: a single OB in the grandparent entry fixes one region size
+for all children of a parent. Without reservation, a parent whose
+uniform region cannot be formed falls back to 4KB tables, so 2MB
+allocation success drops to 42% at 70% fragmentation (versus 80%
+for parent placement). With reservation, the OS must set aside page
+table pages for all children of a parent up front, which lowers region
+utilization to 48% (versus 81%). In both variants, Accordion never
+triggers compaction, and regions are freed like regular page tables.
+7
+Nevena Stojkovic, Kaiyang Zhao, Eliot Solomon, Patrick Coppock, Dimitrios Skarlatos
+identical and reproducible memory conditions. For each state, we
+report the fraction of free memory in blocks of each size, the metric
+of Figure 1, as measured by Linux through /proc/buddyinfo.
+Workloads. We evaluate a diverse set of workloads with varying
+degrees of TLB pressure, in the domains of graph analytics, bioinformatics, high-performance computing (HPC), key-value stores,
+and systems. Specifically, we use six graph applications from the
+GraphBIG benchmark suite [47]: Degree Centrality (DC), which
+performs social graph analysis; Breadth-First Search (BFS) and
+Depth-First Search (DFS), which represent graph traversal algorithms; and three graph analytics kernels, Single Source Shortest
+Path (SSSP), Connected Components (CC), and PageRank (PR),for
+topological analysis, graph flow, and web relevance computations.
+We also use MUMmer from the BioBench suite [4], which performs genome-scale sequence alignment. From the HPC domain,
+we use GUPS from the HPC Challenge benchmark [44], a randomaccess workload that measures integer memory update throughput.
+For key-value store, we use Memcached [20], a distributed memory
+caching system. Finally, we use XSBench [66] which models a core
+compute kernel of the Monte Carlo neutron transport algorithm.
+We generate graphs with 1M nodes whose edges follow the Twitter dataset distribution. For Memcached we use workload B (95%
+read / 5% write, Zipfian request distribution). Memory footprints
+are 9.3 GB for the graphs, 6.9 GB for MUMmer, 32 GB for GUPS, 24
+GB for Memcached, and 5.6 GB for XSBench. For each workload,
+we conduct full-system simulations across all configurations. We
+execute detailed simulations on the region of interest (ROI) in each
+workload. We warm up the system for 50 million instructions per
+core, and then measure for 500 million instructions per core.
+Radix
+ECPT
+Accordion
+Radix-THP
+3.3 3.8 3.9
+ECPT-THP
+Accordion-THP
+nc
+h
+Me
+an
+SP
+XS
+Be
+SS
+mC
+GU
+PS
+MU
+M.
+PR
+Me
+DF
+S
+DC
+CC
+BF
+S
+Speedup
+2.00
+1.75
+1.50
+1.25
+1.00
+0.75
+0.50
+0.25
+0.00
+Figure 7: Normalized performance across workloads of Radix,
+ECPT and Accordion, with and without THP.
+Figure 7 also shows the speedup of the THP-enabled architectures over Radix (4KB data pages only). We observe substantial
+performance improvements compared to the 4KB-only baseline.
+With THPs, all architectures reduce the number of TLB misses on
+large contiguous 2MB data pages. Compared to Radix, Radix-THP
+achieves up to 3.3× speedup, while Accordion-THP delivers even
+higher gains of up to 3.5×. Accordion-THP consistently outperforms
+Radix-THP, achieving an average speedup of 1.07× over RadixTHP. On the other hand, ECPT-THP outperforms Radix-THP, with
+an average speedup of 1.042×. Thus, Accordion-THP outperforms
+ECPT-THP by an average of 1.025×. The benefits of THP-based data
+mappings and contiguity-aware page tables in Accordion are complementary: THPs reduce page walk frequency, while Accordion
+accelerates walks by shortening the translation path.
+5.2
+Understanding Accordion Benefits
+MMU Overhead. Figure 8 shows the normalized time spent on
+page walks. Compared to Radix, Accordion reduces page walk time
+by 41% on average with 4KB data pages. The improvement is particularly pronounced for workloads with irregular memory access
+patterns or high TLB pressure. With THP, Accordion still reduces
+translation overheads by 34%.
+5 Evaluation
+5.1 Application Speedup
+Figure 7 shows the speedup of ECPT and Accordion over Radix for
+setups with and without THP. All speedups are relative to Radix
+without THP. Here, the level of fragmentation is set to 0%. Later,
+we will see the results under different levels of fragmentation. We
+first focus on a setup without THP.
+Accordion outperforms Radix across all applications. By allocating page tables in larger contiguous regions, Accordion reduces
+pressure on PWCs, enabling higher hit rates and shortening page
+table walks. The gains are highest for applications with a large
+memory footprint (e.g., GUPS) and for those with irregular access
+patterns (e.g., XSBench). On average across all applications, Accordion has a speedup of 1.13× over Radix.
+By trading sequential memory accesses for parallel ones on a
+page walk, ECPT outperforms Radix. However, this design requires
+significant re-architecting of page table implementation and management, both in hardware and in software. Additionally, due to the
+inherently high memory parallelism during page walks, ECPT also
+creates more memory traffic due to page walks and consume a large
+amount of memory bandwidth, which may become a performance
+bottleneck as we will demonstrate in the next section. Accordion
+achieves an average speedup of 1.03× over ECPT while maintaining the memory space-efficient and memory bandwidth-efficient
+aspects of a radix page table structure.
+Normalized MMU Overhead
+1.0
+0.8
+0.6
+0.4
+0.2
+0.0 BFS
+Radix
+CC
+DC
+ECPT
+DFS MemC GUPS MUM.
+Accordion
+PR
+SSSP XSBen. Mean
+Figure 8: Average time in page walks, normalized to Radix.
+Page Walk Traffic. Figure 9 shows the page walk traffic, normalized to the corresponding Radix configuration (4KB and THP,
+respectively). Compared to Radix, Accordion reduces the page walk
+memory traffic by 42.3% because it increases the effective coverage
+of each PWC entry. Compared to ECPT, Accordion reduces page
+walk traffic by more than 1.5× on average. In ECPT, a page walk
+sends multiple parallel fetches to all tables for different ways and
+page sizes, leading to the increased bandwidth usage by page walks.
+8
+All Roads Lead to Radix: Boosting Address Translation Locality with Accordion Page Tables
+Accordion-4KB
+Accordion-THP
+ECPT-4KB
+ECPT-THP
+5.3
+BFS CC
+Sensitivity Studies
+Sensitivity to Memory Fragmentation. We define fragmentation
+level with respect to 2MB contiguity as 1 − 𝐹 ≥2MB /𝐹 , where 𝐹 is
+the total free memory and 𝐹 ≥2MB is the free memory in blocks of
+2MB or larger, both measured from the buddy-allocator free lists.
+0% means that all free memory can serve 2MB allocations, and the
+“no 2MB” means that no free block of 2MB or larger exists. The
+fragmentation tool [70] fragments memory to a target level, and we
+sweep 0%–90% in 10% steps, 99%, 99.9%, and “no 2MB”. Figure 12
+shows the speedup of Accordion over Radix under varying levels of
+physical memory fragmentation, from 0% to 99.9%. We also include
+a setup with no available 2MB regions. Accordion maintains stable
+performance across fragmentation scenarios even up to 40% fragmentation. Across most workloads, performance fluctuates within a
+narrow band of approximately 0.5%–1.5%. At higher fragmentation,
+Accordion still provides gains. The high fragmentation levels reflect
+the production servers in Section 2. The median Meta server (Figure 1) falls in the 80–90% range, and the “no 2MB” setup reflects the
+servers that lack any 2MB contiguity [74]. At 90% fragmentation,
+which is representative of heavily loaded, long-running datacenter
+environments, the average speedup is still 1.1× over Radix.
+Norm. PW Traffic
+2.50
+2.25
+2.00
+1.75
+1.50
+1.25
+1.00
+0.75
+0.50
+DC DFS MemC GUPS MUM. PR SSSP XSBen.Mean
+Figure 9: Normalized page walk traffic.
+L2 Cache Misses per Kilo-Instructions (MPKI). Figure 10 shows
+the L2 cache MPKI normalized to the corresponding Radix configuration. By reducing the number of memory accesses during page
+walks, Accordion lowers the pressure on the L2 cache, achieving
+34.4% lower L2 cache MPKI on average compared to Radix and 58.6%
+lower vs. ECPT. In contrast, ECPT incurs higher cache pressure
+due to multiple parallel accesses required to probe different cuckoo
+table locations during translation, bringing more page table entries
+to the caches and causing contention with application data.
+0%
+Accordion-THP
+ECPT-4KB
+Speedup over Radix
+Accordion-4KB
+ECPT-THP
+Norm. L2 MPKI
+2.50
+2.25
+2.00
+1.75
+1.50
+1.25
+1.00
+0.75
+0.50
+1.2
+1.0
+0.8
+0.6
+0.4
+0.2
+0.0 BFS
+BFS CC
+2MB Alloc. Time ( s)
+Accordion
+99%
+DFS MemC GUPS MUM.
+99.9%
+PR
+No-2MB
+SSSP XSBen. Mean
+375
+n.
+XS
+Be
+SS
+SP
+PR
+M.
+MU
+GU
+PS
+DF
+S
+3.75
+DC
+BF
+S
+90%
+37.5
+CC
+PWC Hit Rate (%)
+DC
+80%
+GUPS shows the highest sensitivity to fragmentation, decreasing
+from 1.265× at 0–20% fragmentation to 1.145× at 80%. Other workloads, such as XSBench, show a mild and smooth decline, while
+graph workloads and MUMmer experience negligible slowdowns.
+Although it is theoretically possible to recover 2MB contiguous
+regions through memory compaction, it becomes increasingly expensive as memory fragmentation increases. As shown in Figure 13,
+the allocation time for a 2MB region grows by nearly two orders
+of magnitude from low to highly fragmented memory. Accordion
+efficiently exploits smaller available contiguous regions are already
+available, rather than doing expensive defragmentation.
+PWC Hit Rate. Figure 11 shows PWC hit rate. Accordion improves
+PWC effectiveness by enabling each entry to cover larger contiguous regions of page tables. Radix achieves an average PWC hit rate
+of 44%, while Accordion increases this to 95% (12.6× reduction in
+MPKI). For some workloads (e.g., BFS, DFS), the hit rate increases
+from around 45% to as high as 99%. This higher hit rate directly
+reduces page walk latency and memory traffic, explaining the improvements observed in MMU overhead and overall performance.
+Radix
+CC
+60%
+Figure 12: Speedup of Accordion page tables over Radix page
+tables with different levels of memory fragmentation.
+DC DFS MemC GUPS MUM. PR SSSP XSBen.Mean
+Figure 10: Normalized L2 cache MPKI.
+100
+80
+60
+40
+20
+0
+40%
+0
+20
+40
+60
+Memory Fragmentation (%)
+80 85 90 9599
+Figure 13: Allocation time for a contiguous 2MB memory
+region under varying levels of fragmentation.
+Figure 11: PWC hit rate for Radix and Accordion.
+9
+Nevena Stojkovic, Kaiyang Zhao, Eliot Solomon, Patrick Coppock, Dimitrios Skarlatos
+Sensitivity to Maximum Available Contiguity. Figure 14 analyzes performance scaling with different levels of contiguity in
+PTE-level page tables, from 4KB to 2MB. In this way, we analyze
+Accordion’s performance with different maximum available contiguity. All workloads benefit from increased contiguity, but the
+magnitude of improvement varies depending on access locality and
+TLB pressure. GUPS exhibits the largest gain of 1.28× when PTEs
+are grouped in 2MB regions, DC and DFS improve by 14-15%.
+BFS
+CC
+GUPS
+MUMmer
+PR
+SSSP
+XSBench
+Speedup
+1.25
+1.20
+1.15
+1.10
+1.05
+1.00
+DC
+DFS
+2MB PTE allocations. As the availability of 2MB contiguous regions
+decreases, the performance of FPT degrades rapidly, eventually
+approaching the Radix baseline when no such regions remain. In
+contrast, Accordion maintains high performance even under severe
+fragmentation by transparently exploiting smaller contiguous page
+table regions. This highlights a key advantage of Accordion: rather
+than depending on the availability of 2MB contiguous allocations,
+it can adapt to the amount of contiguity present in the system and
+continue to provide substantial translation benefits.
+Sensitivity to PWC Size. Figure 16 varies the number of PWC
+entries per level from 8 to 128 (32 by default) at unchanged access
+latency. This setup favors Radix: Accordion’s area overhead (0.3%,
+Section 5.7) would buy less than one extra entry per level, and
+Accordion pays 2 extra cycles that larger Radix PWCs do not. Even
+so, a 4× larger PWC improves Radix by only 4%, while Accordion
+with the default size improves Radix by 13%. Accordion with only 8
+entries still outperforms Radix with 128 entries by 5.7%. Since each
+Accordion entry covers up to 512× more page table space, adding
+PWC entries cannot match its reach.
+4KB 8KB 16KB 32KB 64KB 128KB 256KB 512KB 1MB 2MB
+PTE Contiguity Size
+Figure 14: Accordion sensitivity to max available contiguity.
+Normalized IPC
+Radix
+1.0
+0.8
+0.6
+0.4
+0.2
+0.0
+Workloads with smaller footprints or limited translation activity
+(MUMmer and SSSP) see marginal benefits (≈1–3%). The majority
+of workloads exhibit near-linear improvement up to 512KB, after
+which gains stay flat, indicating diminishing returns once the PWC
+captures most of the contiguous region. Hence, even modest contiguity (100s of KBs) yields substantial benefits, while full 2MB
+coalescing provides additional but incremental improvements for
+translation-heavy workloads.
+The 32KB point in Figure 14 is the upper bound of Coalescing [12].
+Coalescing merges PWC entries only within one 64B cache line,
+i.e., eight PMD entries that point to eight 4KB PTE tables, so it can
+exploit at most 32KB of page table contiguity. Accordion improves
+on this bound as soon as regions grow beyond 32KB, without requiring 2MB contiguity. With 64KB regions, the average speedup
+already rises from 1.03× to 1.04×, and with 128KB and 256KB regions it reaches 1.06× and 1.08×, about two to three times the gain
+available to Coalescing. Contiguity beyond 32KB is common in production: on the median server in Figure 1, 44% of the free memory
+is in blocks of 64KB or larger and 35% in blocks of 128KB or larger.
+Coalescing cannot exploit this contiguity, whereas Accordion can.
+Speedup over Radix
+1.14
+1.12
+1.10
+1.08
+1.06
+1.04
+1.02
+1.00
+Accordion
+8
+16
+Accordion
+32
+64
+Number of PWC Entries per Level
+128
+Figure 16: IPC with different numbers of PWC entries per
+level, normalized to Radix with 32 entries.
+Sensitivity to TLB Capacity. We also evaluate a larger TLB to
+better understand the effectiveness of Accordion. We increase TLB
+capacity by 4× from 2K to 8K entries, while keeping the access
+latency unchanged. In Radix, increasing the L2 TLB size improves
+performance by 4.7%. Accordion with 2K and 8K entries improves
+performance over Radix with the same TLB size by 13% and 11%,
+respectively. Notably, Accordion with 2K entries still outperforms
+Radix with 8K TLB entries by 8%: Accordion improves translation
+efficiency beyond what can be achieved by scaling TLB capacity.
+Interaction with Prefetchers. Hardware prefetchers hide memory latency and could reduce the benefit of faster page walks. To
+quantify this, we use BertiGO [58], the best-performing prefetcher
+of the 4th Data Prefetching Championship, in both Radix and Accordion. Figure 17 shows the results, normalized to Radix without prefetching. On average, the prefetcher improves Radix by
+1.030× and Accordion from 1.132× to 1.161×. Hence, Accordion improves performance over Radix with the same prefetcher by 1.127×,
+retaining about 96% of its gain without prefetching. Even without prefetching, Accordion outperforms Radix with prefetching
+by 1.099×. The benefits remain largest for translation-intensive
+workloads with irregular accesses, e.g., GUPS and XSBench.
+Data prefetchers target the latency of data accesses, while Accordion reduces the latency and memory traffic of page walks.
+Prefetches might also require translations, and Accordion makes
+FPT
+20 18
+15
+12 10 9 8 7 6 5 4 3 2 1 0
+Fraction of Successful 2MB PTE Allocations (%)
+Figure 15: Impact of the availability of 2MB contiguous page
+table regions on Accordion and FPT performance.
+Figure 15 compares Accordion-4KB and FPT-4KB under increasingly fragmented memory by varying the fraction of successful
+10
+All Roads Lead to Radix: Boosting Address Translation Locality with Accordion Page Tables
+Radix
+Radix+Pref.
+Accordion
+Accordion+Pref.
+size (≈2–4 cycles), this overhead causes application performance to
+degrade by less than 1%. In return, parent placement has greater
+flexibility in allocating contiguous regions, allowing different child
+tables to use different contiguity levels and better adapt to fragmentation. Figure 19 shows the utilization of page table regions
+with the two design options. Parent placement improves memory
+utilization, increasing the average region utilization from 48% to
+81%. Additionally, parent placement shifts most regions into higher
+utilization ranges (above 70%), while grandparent placement results
+in a large fraction of underutilized regions.
+an
+Me
+Be
+nc
+h
+SP
+XS
+SS
+PR
+M.
+MU
+PS
+GU
+mC
+Me
+DF
+S
+DC
+CC
+BF
+S
+Speedup
+1.4
+1.2
+1.0
+0.8
+0.6
+0.4
+0.2
+0.0
+Figure 17: Speedup of Radix and Accordion without and with
+data prefetching (BertiGO [58]), normalized to base Radix.
+Grandparent Placement
+Fraction of Regions
+0.25
+0.20
+0.15
+0.10
+0.05
+0.00 0-10 10-20 20-30 30-40 40-50 50-60 60-70 70-80 80-90 90-100
+Page Table Region Utilization
+these walks faster. Irregular data prefetchers like Prodigy [64] and
+DMP [22] also target indirect data accesses rather than page table
+accesses. Thus, Accordion is complementary to them.
+Similarly, TLB prefetchers [67, 68] hide translation latency by
+issuing page walks ahead of demand. Each prefetch still traverses
+the page table, so Accordion’s higher PWC reach reduces the cost
+of these walks, too. We evaluate Accordion and Radix with Agile TLB Prefetcher [68]. Radix improves its performance by 4.5%,
+while Accordion improves its performance by 3.9%. Thus, with TLB
+prefetching, Accordion outperforms Radix by 1.126×.
+5.4
+5.6
+Figure 19: Utilization of contig. page table regions.
+Distribution of PTE Allocation Sizes
+1MB
+512KB
+256KB
+128KB
+Fraction of Alloc. (%)
+2MB
+50%
+60%
+70% 80% 90%
+Fragmentation Level
+99% 99.9% No-2MB
+Figure 18: Distribution of PTE allocation sizes in Accordion
+with different memory fragmentation levels.
+5.5
+Comparison to Advanced Baselines
+We compare Accordion to: (i) Midgard [26] reduces address translation overheads using an intermediate address space for data in the
+cache hierarchy, avoiding page walks for cache hits; (ii) ASAP [45]
+exploits virtual and physical contiguity to allocate leaf page tables in
+contiguous physical memory and prefetch them during page walks;
+(iii) Coalescing [12] coalesces MMU cache entries for contiguous
+page tables but at cache line granularity, i.e., exploiting the page
+table contiguity of up to only 32KB; (iv) FPT [50] and (v) LVM [73]
+uses learned index to reduce address translation overheads.
+All designs share the server configuration of Table 1. Radix-based
+designs (FPT, ASAP, Coalescing, Accordion) use the same PWCs
+configurations. LVM has its LVM-PWC with 16 fully associative
+entries at 2 cycles as in the paper. ASAP allocates its leaf-level
+page tables in contiguous physical memory and prefetches them on
+page walks; fragmentation makes such large contiguous allocations
+unrealistic. FPT folds adjacent levels of Radix Page Tables when
+2MB contiguous physical memory is available; due to fragmentation,
+such large allocations are difficult. Coalescing allocates up to 8
+contiguous PTEs in a single entry. Midgard uses the following
+configuration as in the original paper: VLB: L1(I,D): 48 entries, fully
+associative, 1 cycle L2 (VMA-based VLB): 16 VMA entries, 3 cycles.
+We measure that, for 4KB-sized pages, Midgard, ASAP, Coalescing,
+FPT, LVM, and Accordion achieve average speedups over Radix
+of 1.006, 1.053, 1.057, 1.098, 1.137, and 1.132, respectively. Similar
+performance gains are observed with THP.
+Table 2 shows sources of differences. Accordion has the shortest page walk time and the lowest L2 MPKI. ASAP shortens page
+walks via prefetching, but it increases page walk traffic by 17%. FPT
+reduces traffic by flattening levels when 2MB are available, but falls
+back to radix otherwise. Midgard avoids page walks for data that
+hits in the cache, so frequent L3 misses limit its benefit on largefootprint workloads. LVM matches the low traffic of Accordion,
+but requires a complete page table redesign. ECPT shortens walks
+Figure 18 shows the distribution of PTE allocation sizes, i.e., the
+allocation orders returned by the Linux buddy allocator for Accordion’s page table regions, under the same fragmentation levels as
+Figure 12. With 0–40% fragmentation, the allocator returns mostly
+2MB regions, with only small amounts of smaller regions. With
+50%–70% fragmentation, the allocator begins to rely on smaller
+regions as large contiguous regions become scarce. The share of
+2MB allocations drops from 90% to 80%, while 1MB and 512KB
+regions grow to 10% combined. Beyond 70%, the shift accelerates:
+at 90–99.9%, small and mid-sized allocations dominate, with 2MB
+allocations accounting for less than 20% of all allocations. This
+explains Figure 12: workloads that rely on large contiguity slow
+down the most as fragmentation forces smaller allocations, while
+the system’s ability to form 2MB tables up to 60% fragmentation
+explains the mild performance drop in that range.
+100
+80
+60
+40
+20
+0 40%
+Parent Placement
+Choice of Contiguity Information Encoding
+We compare parent and grandparent placement. While parent placement requires a few extra cycles in the PWC to determine the region
+11
+Nevena Stojkovic, Kaiyang Zhao, Eliot Solomon, Patrick Coppock, Dimitrios Skarlatos
+Table 2: Translation statistics with 4KB pages.
+Radix
+ECPT
+Midgard
+ASAP
+FPT
+LVM
+Accordion
+PW time
+PW traffic
+PWC hit rate
+L2 MPKI
+1.00
+0.75
+–
+0.84
+0.75
+0.69
+0.61
+1.00
+1.62
+0.89
+1.17
+0.63
+0.57
+0.58
+44%
+–
+–
+82%
+25%
+99%
+95%
+1.00
+1.58
+0.98
+1.01
+1.01
+0.99
+0.66
+table hierarchy. That contiguity can require 100s of MBs or even
+GBs, making it difficult to sustain in practice. ASAP could prefetch
+page table nodes organized under the Accordion layout.
+The majority of works that exploit physical memory contiguity
+focus on allocating large contiguous regions to data pages [5, 9,
+23, 24, 40, 41, 51, 53, 72, 74]. Accordion exploits contiguous regions
+to allocate page table pages. Tailored Page Sizes [27] and ARM’s
+mTHP [57] exploit variable-sized data pages to increase TLB reach
+and (i) reduce TLB miss frequency and (ii) reduce the cost of translation at the last level. Accordion focuses on page table allocation,
+using contiguous regions to reduce the cost of page walks rather
+than changing the size of mapped data pages. Moreover, page table pages tend to exhibit stronger spatial locality than data pages,
+making contiguity particularly beneficial to exploit at this level.
+However, such approaches are orthogonal and can be used together.
+In coalesced MMU caches [12], similar to coalesced TLBs [51],
+the page walker scans a cache line of page table entries and, if they
+are consecutive, coalesces them into a larger entry in the PWC. This
+coalescing offers limited gains because it caps contiguity at 32KB (8
+× 4KB) at the PMD level. Accordion can exploit whatever contiguity
+the system can provide, supporting multiple allocation sizes up to
+2MB. By making allocation sizes explicit, the page walker remains
+simple: it no longer needs to fetch and compare an entire cache line
+in the MMU, it directly retrieves only the requested entry.
+through parallel lookups, but generates 1.62× the traffic of Radix
+and 58% higher L2 MPKI. As all designs perform the same number
+of page walks, memory references per walk follow page walk traffic:
+Accordion reduces them from 1.92 to 1.09. With THP, trends are the
+same: versus Radix-THP, Accordion-THP reduces page walk time
+by 33% and traffic by 32%, raises the PWC hit rate from 59% to 97%,
+and reduces memory accesses per walk from 1.48 to 1.06.
+5.7
+Area and Power Analysis
+We used CACTI [6] with 22nm process to model the power, area, and
+latency of the modified structures. Accordion introduces additional
+OB metadata in the PWC and requires a small amount of extra logic
+during lookup. Our results show that the overhead is negligible:
+Accordion increases power consumption by only 0.4% and area by
+0.3%, while the PWC access latency increases by 2 cycles (for the
+parent placement) compared to the baseline Radix design. When
+we take into account the overall performance gains of 13% over
+Radix, the minimal modification to the PWC is well justified.
+5.8
+7
+Real-System Experiments
+We implemented translation structures and contiguity management
+policies in a modified Linux kernel and evaluated them on a real
+server (CloudLab c6620 node [16]). We measured (i) full-application
+performance across workloads and (ii) OS-level overheads using
+LMBench [46]. All experiments use our extended kernel modules
+and identical hardware configurations. Accordion’s kernel modifications do not introduce meaningful overhead to Linux. The difference
+between the two is 1–2%, which is within the measurement noise.
+To isolate the impact of kernel modifications on syscalls and lowlevel memory management, we ran the full LMBench suite on both
+kernels. Across all tests, including null call, null I/O, fork+exec, and
+context switch, our modified kernel remains within 1% of baseline,
+and most tests differ by less than 0.3%. Our kernel mechanisms for
+contiguity-aware page table allocation have negligible overhead.
+6
+Conclusion
+This paper presented Accordion, a contiguity-aware page table
+design that augments traditional radix-based translation. Accordion
+dynamically adapts the size of page table regions to match physical
+memory contiguity, improving PWC locality and reducing page
+walk overhead. Accordion preserves compatibility with existing
+hardware and OS interfaces, requiring only modest extensions to
+the Linux allocator and PWC.
+References
+[1] Keith Adams and Ole Agesen. 2006. A Comparison of Software and Hardware
+Techniques for x86 Virtualization. In Proceedings of the 12th International Conference on Architectural Support for Programming Languages and Operating Systems
+(ASPLOS XII).
+[2] Jeongseob Ahn, Seongwook Jin, and Jaehyuk Huh. 2012. Revisiting Hardwareassisted Page Walks for Virtualized Systems. In Proceedings of the 39th Annual
+International Symposium on Computer Architecture (ISCA’12). Portland, Oregon.
+[3] Hanna Alam, Tianhao Zhang, Mattan Erez, and Yoav Etsion. 2017. Do-It-Yourself
+Virtual Memory Translation. In Proceedings of the 44th Annual International
+Symposium on Computer Architecture (ISCA’17).
+[4] Kursad Albayraktaroglu, Aamer Jaleel, Xue Wu, Manoj Franklin, Bruce Jacob,
+Chau-Wen Tseng, and Donald Yeung. 2005. BioBench: A Benchmark Suite of
+Bioinformatics Applications. In IEEE International Symposium on Performance
+Analysis of Systems and Software (ISPASS’05).
+[5] Chloe Alverti, Stratos Psomadakis, Vasileios Karakostas, Jayneel Gandhi, Konstantinos Nikas, Georgios Goumas, and Nectarios Koziris. 2020. Enhancing and
+Exploiting Contiguity for Fast Memory Virtualization. In Proceedings of the 47th
+International Symposium on Computer Architecture (ISCA’20).
+[6] Rajeev Balasubramonian, Andrew B. Kahng, Naveen Muralimanohar, Ali Shafiee,
+and Vaishnav Srinivas. 2017. CACTI 7: New Tools for Interconnect Exploration
+in Innovative Off-Chip Memories. ACM Transactions on Architecture and Code
+Optimization 14, 2, Article 14 (June 2017), 14:1–14:25 pages.
+[7] Thomas W. Barr, Alan L. Cox, and Scott Rixner. 2010. Translation Caching: Skip,
+Don’t Walk (the Page Table). In Proceedings of the 2010 International Conference
+on Computer Architecture (ISCA’10).
+[8] Barr, Thomas W. and Cox, Alan L. and Rixner, Scott. 2011. SpecTLB: A Mechanism for Speculative Address Translation. In Proceedings of the 38th Annual
+International Symposium on Computer Architecture (ISCA’11).
+Related Work
+A large body of prior work tried to mitigate the address translation
+overheads [1–3, 7–9, 11–15, 17, 18, 23, 28, 29, 31, 35, 36, 38–40, 42,
+45, 49–53, 55, 59–62, 65, 67, 68, 71, 72, 74]. These works rely on
+alternative page table structures, large and coalesced translation
+entries, and huge page support in the OS. Earlier works [37, 63]
+describe encoding size metadata in page table entries for softwaremanaged TLBs. ASAP [45] accelerates radix page table walks by
+issuing base+offset prefetches to deeper levels in parallel with the
+conventional walk. Beyond increasing memory pressure with extra
+prefetches, ASAP depends on OS-enforced sorted virtual addresses
+and physically contiguous placement of an application’s entire page
+12
+All Roads Lead to Radix: Boosting Address Translation Locality with Accordion Page Tables
+[32] Intel. 2015. 5-Level Paging and 5-Level EPT (White Paper). https://software.intel.
+com/sites/default/files/managed/2b/80/5-level_paging_white_paper.pdf.
+[33] Intel. 2022. Intel® Optane™ Persistent Memory. https://www.intel.com/content/
+www/us/en/architecture-and-technology/optane-dc-persistent-memory.html.
+[34] Bruce L. Jacob and Trevor N. Mudge. 1998. A Look at Several Memory Management Units, TLB-refill Mechanisms, and Page Table Organizations. In Proceedings
+of the 8th International Conference on Architectural Support for Programming Languages and Operating Systems (ASPLOS VIII).
+[35] Sepehr Jalalian, Shaurya Patel, Milad Rezaei Hajidehi, Margo Seltzer, and Alexandra Fedorova. 2024. EXTMEM: Enabling Application-Aware Virtual Memory
+Management for Data-Intensive Applications. In Proceedings of the 2024 USENIX
+Annual Technical Conference (USENIX ATC’24).
+[36] Aamer Jaleel, Eiman Ebrahimi, and Sam Duncan. 2019. DUCATI: Highperformance Address Translation by Extending TLB Reach of GPU-accelerated
+Systems. ACM Trans. Archit. Code Optim. 16, 1, Article 6 (mar 2019), 24 pages.
+doi:10.1145/3309710
+[37] Joefon Jann, Paul Mackerras, John Ludden, Michael Gschwind, Wade Ouren,
+Stuart Jacobs, Brian F. Veale, and David Edelsohn. 2018. IBM POWER9 system
+software. IBM Journal of Research and Development 62, 4/5 (June 2018).
+[38] Konstantinos Kanellopoulos, Rahul Bera, Kosta Stojiljkovic, F. Nisa Bostanci,
+Can Firtina, Rachata Ausavarungnirun, Rakesh Kumar, Nastaran Hajinazar, Mohammad Sadrosadati, Nandita Vijaykumar, and Onur Mutlu. 2023. Utopia: Fast
+and Efficient Address Translation via Hybrid Restrictive & Flexible Virtualto-Physical Address Mappings. In Proceedings of the 56th Annual IEEE/ACM
+International Symposium on Microarchitecture (Toronto, ON, Canada) (MICRO
+’23). Association for Computing Machinery, New York, NY, USA, 1196–1212.
+doi:10.1145/3613424.3623789
+[39] Konstantinos Kanellopoulos, Hong Chul Nam, Nisa Bostanci, Rahul Bera, Mohammad Sadrosadati, Rakesh Kumar, Davide Basilio Bartolini, and Onur Mutlu.
+2023. Victima: Drastically Increasing Address Translation Reach by Leveraging
+Underutilized Cache Resources. In Proceedings of the 56th Annual IEEE/ACM
+International Symposium on Microarchitecture (Toronto, ON, Canada) (MICRO
+’23). Association for Computing Machinery, New York, NY, USA, 1178–1195.
+doi:10.1145/3613424.3614276
+[40] Vasileios Karakostas, Jayneel Gandhi, Furkan Ayar, Adrián Cristal, Mark D.
+Hill, Kathryn S. McKinley, Mario Nemirovsky, Michael M. Swift, and Osman
+Ünsal. 2015. Redundant Memory Mappings for Fast Access to Large Memories. In
+Proceedings of the 42nd Annual International Symposium on Computer Architecture
+(ISCA’15).
+[41] V. Karakostas, J. Gandhi, A. Cristal, M. D. Hill, K. S. McKinley, M. Nemirovsky,
+M. M. Swift, and O. S. Unsal. 2016. Energy-Efficient Address Translation. In
+Proceedings of 2016 IEEE International Symposium on High Performance Computer
+Architecture (HPCA’16).
+[42] Samuel T. King, George W. Dunlap, and Peter M. Chen. 2003. Operating System
+Support for Virtual Machines. In Proceedings of the 2003 USENIX Annual Technical
+Conference (USENIX ATC’03).
+[43] Shang Li, Zhiyuan Yang, Dhiraj Reddy, Ankur Srivastava, and Bruce Jacob. 2020.
+DRAMsim3: a cycle-accurate, thermal-capable DRAM simulator. IEEE Computer
+Architecture Letters 19, 2 (2020), 106–109.
+[44] Piotr R. Luszczek, David H. Bailey, Jack J. Dongarra, Jeremy Kepner, Robert F.
+Lucas, Rolf Rabenseifner, and Daisuke Takahashi. 2006. The HPC Challenge
+(HPCC) Benchmark Suite. In Proceedings of the 2006 ACM/IEEE Conference on
+Supercomputing (SC’06).
+[45] Artemiy Margaritov, Dmitrii Ustiugov, Edouard Bugnion, and Boris Grot. 2019.
+Prefetched Address Translation. In Proceedings of the 52nd Annual IEEE/ACM
+International Symposium on Microarchitecture (Columbus, OH, USA) (MICRO
+’52). Association for Computing Machinery, New York, NY, USA, 1023–1036.
+doi:10.1145/3352460.3358294
+[46] Larry McVoy and Carl Staelin. 1996. lmbench: portable tools for performance
+analysis. In Proceedings of the 1996 Annual Conference on USENIX Annual Technical
+Conference (ATEC’96). USENIX Association.
+[47] Lifeng Nai, Yinglong Xia, Ilie G. Tanase, Hyesoon Kim, and Ching-Yung Lin. 2015.
+GraphBIG: Understanding Graph Computing in the Context of Industrial Solutions. In International Conference for High Performance Computing, Networking,
+Storage and Analysis (SC’15).
+[48] Rasmus Pagh and Flemming Friche Rodler. 2004. Cuckoo Hashing. Journal of
+Algorithms 51, 2 (May 2004), 122–144.
+[49] Ashish Panwar, Sorav Bansal, and K. Gopinath. 2019. HawkEye: Efficient Finegrained OS Support for Huge Pages. In Proceedings of the Twenty-Fourth International Conference on Architectural Support for Programming Languages and
+Operating Systems (ASPLOS’19).
+[50] Chang Hyun Park, Ilias Vougioukas, Andreas Sandberg, and David Black-Schaffer.
+2022. Every walk’s a hit: making page walks single-access cache hits. In Proceedings of the 27th ACM International Conference on Architectural Support for
+Programming Languages and Operating Systems (Lausanne, Switzerland) (ASPLOS ’22). Association for Computing Machinery, New York, NY, USA, 128–141.
+doi:10.1145/3503222.3507718
+[9] Arkaprava Basu, Jayneel Gandhi, Jichuan Chang, Mark D. Hill, and Michael M.
+Swift. 2013. Efficient Virtual Memory for Big Memory Servers. In Proceedings of
+the 40th Annual International Symposium on Computer Architecture (ISCA’13).
+[10] Fabrice Bellard. 2005. QEMU, a fast and portable dynamic translator.. In USENIX
+annual technical conference, FREENIX Track, Vol. 41. USENIX, 10–5555.
+[11] Ravi Bhargava, Benjamin Serebrin, Francesco Spadini, and Srilatha Manne. 2008.
+Accelerating Two-dimensional Page Walks for Virtualized Systems. In Proceedings of the 13th International Conference on Architectural Support for Programming
+Languages and Operating Systems (ASPLOS XIII).
+[12] Abhishek Bhattacharjee. 2013. Large-reach Memory Management Unit Caches.
+In Proceedings of the 46th Annual IEEE/ACM International Symposium on Microarchitecture (MICRO-46).
+[13] Abhishek Bhattacharjee. 2017. Translation-Triggered Prefetching. In Proceedings
+of the 22nd International Conference on Architectural Support for Programming
+Languages and Operating Systems (ASPLOS’17).
+[14] Abhishek Bhattacharjee, Daniel Lustig, and Margaret Martonosi. 2011. Shared
+Last-level TLBs for Chip Multiprocessors. In Proceedings of the 2011 IEEE 17th
+International Symposium on High Performance Computer Architecture (HPCA’11).
+[15] Abhishek Bhattacharjee and Margaret Martonosi. 2010. Inter-Core Cooperative
+TLB Prefetchers for Chip Multiprocessors. In Proceedings of the 15th International
+Conference on Architectural Support for Programming Languages and Operating
+Systems (ASPLOS XV).
+[16] CloudLab. 2026. Hardware. https://docs.cloudlab.us/hardware.html.
+[17] Guilherme Cox and Abhishek Bhattacharjee. 2017. Efficient Address Translation
+for Architectures with Multiple Page Sizes. In Proceedings of the 22nd International
+Conference on Architectural Support for Programming Languages and Operating
+Systems (ASPLOS’17).
+[18] Christoffer Dall and Jason Nieh. 2014. KVM/ARM: The Design and Implementation of the Linux ARM Hypervisor. In Proceedings of the 19th International
+Conference on Architectural Support for Programming Languages and Operating
+Systems (ASPLOS’14).
+[19] Cort Dougan, Paul Mackerras, and Victor Yodaiken. 1999. Optimizing the Idle
+Task and Other MMU Tricks. In Proceedings of the Third Symposium on Operating
+Systems Design and Implementation (OSDI’99).
+[20] Brad Fitzpatrick. 2004. Distributed Caching with Memcached. Linux Journal
+2004, 124 (2004).
+[21] Dimitris Fotakis, Rasmus Pagh, Peter Sanders, and Paul Spirakis. 2005. Space Efficient Hash Tables with Worst Case Constant Access Time. Theory of Computing
+Systems 38, 2 (Feb. 2005), 229–248.
+[22] Gelin Fu, Tian Xia, Zhongpei Luo, Ruiyang Chen, Wenzhe Zhao, and Pengju Ren.
+2024. Differential-Matching Prefetcher for Indirect Memory Access. In 2024 IEEE
+International Symposium on High-Performance Computer Architecture (HPCA).
+439–453. doi:10.1109/HPCA57654.2024.00040
+[23] Jayneel Gandhi, Arkaprava Basu, Mark D. Hill, and Michael M. Swift. 2014. Efficient Memory Virtualization: Reducing Dimensionality of Nested Page Walks. In
+Proceedings of the 47th Annual IEEE/ACM International Symposium on Microarchitecture (MICRO-47). Cambridge, United Kingdom.
+[24] Jayneel Gandhi, Mark D. Hill, and Michael M. Swift. 2016. Agile Paging: Exceeding the Best of Nested and Shadow Paging. In Proceedings of the 43rd International
+Symposium on Computer Architecture (ISCA’16).
+[25] Charles Gray, Matthew Chapman, Peter Chubb, David Mosberger-Tang, and
+Gernot Heiser. 2005. Itanium — A System Implementor’s Tale. In Proceedings of
+the 2005 USENIX Annual Technical Conference (USENIX ATC’05).
+[26] Siddharth Gupta, Atri Bhattacharyya, Yunho Oh, Abhishek Bhattacharjee, Babak
+Falsafi, and Mathias Payer. 2021. Rebooting Virtual Memory with Midgard. In
+2021 ACM/IEEE 48th Annual International Symposium on Computer Architecture
+(ISCA). 512–525. doi:10.1109/ISCA52012.2021.00047
+[27] F. Guvenilir and Y. N. Patt. 2020. Tailored Page Sizes. In Proceedings of the 2020
+47th Annual International Symposium on Computer Architecture (ISCA’20).
+[28] Nastaran Hajinazar, Pratyush Patel, Minesh Patel, Konstantinos Kanellopoulos,
+Saugata Ghose, Rachata Ausavarungnirun, Geraldo F. Oliveira, Jonathan Appavoo, Vivek Seshadri, and Onur Mutlu. 2020. The Virtual Block Interface: A
+Flexible Alternative to the Conventional Virtual Memory Framework. In 2020
+ACM/IEEE 47th Annual International Symposium on Computer Architecture (ISCA).
+1050–1063. doi:10.1109/ISCA45697.2020.00089
+[29] Swapnil Haria, Mark D. Hill, and Michael M. Swift. 2018. Devirtualizing Memory
+in Heterogeneous Systems. In Proceedings of the 23rd International Conference
+on Architectural Support for Programming Languages and Operating Systems
+(ASPLOS’18). Williamsburg, VA, USA.
+[30] Jerry Huck and Jim Hays. 1993. Architectural Support for Translation Table
+Management in Large Address Space Machines. In Proceedings of the 20th Annual
+International Symposium on Computer Architecture (ISCA’93).
+[31] A.H. Hunter, Chris Kennelly, Paul Turner, Darryl Gove, Tipp Moseley, and
+Parthasarathy Ranganathan. 2021. Beyond malloc efficiency to fleet efficiency:
+a hugepage-aware memory allocator. In 15th USENIX Symposium on Operating
+Systems Design and Implementation (OSDI 21). USENIX Association, 257–273.
+https://www.usenix.org/conference/osdi21/presentation/hunter
+13
+Nevena Stojkovic, Kaiyang Zhao, Eliot Solomon, Patrick Coppock, Dimitrios Skarlatos
+[71] Idan Yaniv and Dan Tsafrir. 2016. Hash, Don’t Cache (the Page Table). In Proceedings of the 2016 ACM SIGMETRICS International Conference on Measurement
+and Modeling of Computer Science (SIGMETRICS’16).
+[72] Jiyuan Zhang, Weiwei Jia, Siyuan Chai, Peizhe Liu, Jongyul Kim, and Tianyin
+Xu. 2024. Direct Memory Translation for Virtualized Clouds. In Proceedings of
+the 29th ACM International Conference on Architectural Support for Programming
+Languages and Operating Systems, Volume 2 (, La Jolla, CA, USA,) (ASPLOS ’24).
+Association for Computing Machinery, New York, NY, USA, 287–304. doi:10.
+1145/3620665.3640358
+[73] Kaiyang Zhao, Yuang Chen, Xenia Xu, Dan Schatzberg, Nastaran Hajinaza,
+Rupin Vakharwala, Andy Anderson, and Dimitrios Skarlatos. 2025. Learning
+to Walk: Architecting Learned Virtual Memory Translation. In Proceedings of
+the 58th IEEE/ACM International Symposium on Microarchitecture (MICRO ’25).
+1777–1792.
+[74] Kaiyang Zhao, Kaiwen Xue, Ziqi Wang, Dan Schatzberg, Leon Yang, Antonis
+Manousis, Johannes Weiner, Rik Van Riel, Bikash Sharma, Chunqiang Tang,
+and Dimitrios Skarlatos. 2023. Contiguitas: The Pursuit of Physical Memory Contiguity in Datacenters. In Proceedings of the 50th Annual International
+Symposium on Computer Architecture (ISCA ’23). New York, NY, USA, 1–15.
+doi:10.1145/3579371.3589079
+[51] Binh Pham, Viswanathan Vaidyanathan, Aamer Jaleel, and Abhishek Bhattacharjee. 2012. CoLT: Coalesced Large-Reach TLBs. In Proceedings of the 45th
+IEEE/ACM International Symposium on Microarchitecture (MICRO-45).
+[52] Binh Pham, Ján Veselŷ, Gabriel H. Loh, and Abhishek Bhattacharjee. 2015. Large
+Pages and Lightweight Memory Management in Virtualized Environments: Can
+You Have it Both Ways?. In Proceedings of the 48th Annual IEEE/ACM International
+Symposium on Microarchitecture (MICRO-48). Waikiki, Hawaii, USA.
+[53] Stratos Psomadakis, Chloe Alverti, Vasileios Karakostas, Christos Katsakioris,
+Dimitrios Siakavaras, Konstantinos Nikas, Georgios Goumas, and Nectarios
+Koziris. 2024. Elastic Translations: Fast Virtual Memory with Multiple Translation Sizes . In 2024 57th IEEE/ACM International Symposium on Microarchitecture (MICRO). IEEE Computer Society, Los Alamitos, CA, USA, 17–35.
+doi:10.1109/MICRO61859.2024.00012
+[54] Arun F. Rodrigues, K. Scott Hemmert, Brian W. Barrett, Chad D. Kersey, Ron A.
+Oldfield, M. Weston, R. Risen, J. Cook, Paul Rosenfeld, E. CooperBalls, and
+Bruce L. Jacob. 2011. The structural simulation toolkit. SIGMETRICS Performance
+Evaluation Reviews 38, 4 (2011).
+[55] Jee Ho Ryoo, Nagendra Gulur, Shuang Song, and Lizy K. John. 2017. Rethinking
+TLB Designs in Virtualized Environments: A Very Large Part-of-Memory TLB. In
+Proceedings of the 44th Annual International Symposium on Computer Architecture
+(ISCA’17). Toronto, ON, Canada.
+[56] Samsung. 2019. Samsung Electronics Introduces Industry’s First 512GB
+CXL Memory Module. https://news.samsung.com/global/samsung-electronicsintroduces-industrys-first-512gb-cxl-memory-module.
+[57] Yang Shi and Olivier Singla. 2024. Multi-sized THP Performance Benchmarks and Analysis on ARM64. https://lpc.events/event/18/contributions/1721/
+attachments/1577/3281/mTHP_LPC2024.pdf.
+[58] Simranjit Singh, Agustín Navarro-Torres, and Alberto Ros. 2026. Pushing the
+Limits of the Berti Prefetcher. In 4th Data Prefetching Championship (DPC4),
+co-located with HPCA. https://github.com/CMU-SAFARI/DPC4.
+[59] Dimitrios Skarlatos, Apostolos Kokolis, Tianyin Xu, and Josep Torrellas. 2020.
+Elastic Cuckoo Page Tables: Rethinking Virtual Memory Translation for Parallelism. In Proceedings of the Twenty-Fifth International Conference on Architectural
+Support for Programming Languages and Operating Systems (Lausanne, Switzerland) (ASPLOS ’20).
+[60] J. E. Smith and Ravi Nair. 2005. The Architecture of Virtual Machines. IEEE
+Computer 38, 5 (2005), 32–38. doi:10.1109/MC.2005.173
+[61] Jovan Stojkovic, Namrata Mantri, Dimitrios Skarlatos, Tianyin Xu, and Josep
+Torrellas. 2023. Memory-Efficient Hashed Page Tables. In 2023 IEEE International Symposium on High-Performance Computer Architecture (HPCA). 1221–1235.
+doi:10.1109/HPCA56546.2023.10071061
+[62] Jovan Stojkovic, Dimitrios Skarlatos, Apostolos Kokolis, Tianyin Xu, and Josep
+Torrellas. 2022. Parallel Virtualized Memory Translation with Nested Elastic
+Cuckoo Page Tables. In Proceedings of the 27th ACM International Conference
+on Architectural Support for Programming Languages and Operating Systems
+(ASPLOS 2022). doi:10.1145/3503222.3507720
+[63] Cristian Szmajda and Gernot Heiser. 2003. Variable Radix Page Table: A Page
+Table for Modern Architectures. In Proceedings of the 8th Asia-Pacific Conference
+on Advances in Computer Systems Architecture (ACSAC).
+[64] Nishil Talati, Kyle May, Armand Behroozi, Yichen Yang, Kuba Kaszyk, Christos
+Vasiladiotis, Tarunesh Verma, Lu Li, Brandon Nguyen, Jiawen Sun, John Magnus
+Morton, Agreen Ahmadi, Todd Austin, Michael O’Boyle, Scott Mahlke, Trevor
+Mudge, and Ronald Dreslinski. 2021. Prodigy: Improving the Memory Latency
+of Data-Indirect Irregular Workloads Using Hardware-Software Co-Design. In
+2021 IEEE International Symposium on High-Performance Computer Architecture
+(HPCA). 654–667. doi:10.1109/HPCA51647.2021.00061
+[65] Madhusudhan Talluri and Mark D. Hill. 1994. Surpassing the TLB Performance
+of Superpages with Less Operating System Support. In Proceedings of the Sixth
+International Conference on Architectural Support for Programming Languages
+and Operating Systems (San Jose, California, USA) (ASPLOS VI). Association for
+Computing Machinery, New York, NY, USA, 171–182. doi:10.1145/195473.195531
+[66] John R Tramm, Andrew R Siegel, Tanzima Islam, and Martin Schulz. 2014. XSBench - The Development and Verification of a Performance Abstraction for
+Monte Carlo Reactor Analysis. In PHYSOR 2014 - The Role of Reactor Physics
+toward a Sustainable Future.
+[67] Georgios Vavouliotis, Lluc Alvarez, Boris Grot, Daniel Jiménez, and Marc Casas.
+2021. Morrigan: A Composite Instruction TLB Prefetcher. In MICRO-54: 54th
+Annual IEEE/ACM International Symposium on Microarchitecture (Virtual Event,
+Greece) (MICRO ’21). Association for Computing Machinery, New York, NY, USA,
+1138–1153. doi:10.1145/3466752.3480049
+[68] Georgios Vavouliotis, Lluc Alvarez, Vasileios Karakostas, Konstantinos Nikas,
+Nectarios Koziris, Daniel A. Jiménez, and Marc Casas. 2021. Exploiting Page Table
+Locality for Agile TLB Prefetching. In 2021 ACM/IEEE 48th Annual International
+Symposium on Computer Architecture (ISCA). 85–98. doi:10.1109/ISCA52012.2021.
+00016
+[69] www.7-cpu.com. 2023. Intel Skylake Timing. https://www.7-cpu.com/cpu/
+Skylake.html.
+[70] Zi Yan. 2026. Fragmentation Tool. https://github.com/x-y-z/fragm.
+14

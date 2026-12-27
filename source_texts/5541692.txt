@@ -1,0 +1,221 @@
+Step 4: 1D Thread Coarsening using GPU Registers<br>
+<br>
+https://ift.tt/st2xK0z<br>
+<br>
+<br>
+<br>
+
+<div><div><div><div>
+<div>
+<figure></figure><hr>
+<p>I want to start this post by doing a brief analysis of the kernel in step 4 (keeping actual hardware in mind). Compiling the code with flags <code>--ptxas-options=-v</code> outputs that we are using 8192 bytes (8 KB) of shared memory. As I am using 32x32 blocks, there are 1024 threads per blocks. Below are the specifications for the RTX 3090:</p>
+<ul>
+<li>Max Threads per Block: 1024</li>
+<li>Max Threads per SM: 1536</li>
+<li>Max Shared Memory per Block: 48 KB</li>
+<li>Max Shared Memory per SM: 100 KB</li>
+</ul>
+<p>As the whole block gets assigned to an SM, the program runs on the hardware as follows:</p>
+<ol>
+<li>
+<strong>Shared memory</strong>: We are using 8 KB per Block + 1 KB per Block for CUDA runtime usage results in the total of 9 KB per Block. The hardware supports 100 KB per Block, so based on this we can have up to 11 Blocks running per SM (at a time).</li>
+<li>
+<strong>Threads</strong>: We are using 1024 Threads per Block and the maximum of 1536 threads per SM is supported. This leads to just 1 block running per SM (at a time).</li>
+</ol>
+<p>What this means is that our code is running 1 block per SM in parallel at a time. So in short, a larger portion of the calculations are running in sequence. Wouldn't it be better if:</p>
+<ol>
+<li>We manually serialize a portion of the code? This way we can avoid the cost of letting hardware handle it automatically and also make sure that more blocks get assigned to an SM. </li>
+<li>Even though shared memory accesses are not that costly (compared to global memory), can we still reduce the number of shared memory accesses to make the code even faster? </li>
+</ol>
+<p>We can achieve both these goals by using a thread to compute multiple elements of the output matrix <strong><em>C </em></strong>and utilize registers wisely (such that memory accesses are even faster). </p>
+<h1>1D Thread Coarsening</h1>
+<p>The strategy here is to use a thread to compute multiple elements along the column of the output matrix <em><strong>C</strong></em>. Consider a simple 4x4 matrix multiplication. To solve this in parallel, let's define a 1x1 grid (i.e., 1 block only) and 1x8 block (i.e., 1D block with 8 threads in <em>x</em> direction). Even though the block is 1D, we can still distribute the threads to cover the 2D space (see Figure 1).</p>
+<figure><img src="https://0mean1sigma.com/content/images/2024/09/step5-fig1-1.png"><figcaption><span>Figure 1: 1 thread computing 2 elements of C along the column.</span></figcaption></figure><p>Just as before, we now load tiles of matrix <strong><em>A</em></strong> and <strong><em>B</em></strong> into shared memory (in multiple phases). The difference here is that a tile of A is 4x2 and a tile of B is 2x4. This is because, we still need a 4x4 output but have just 8 threads at our disposal. The thing about using 1D block is that, we can redistribute the threads along 4x2 and 2x4 dimensions ensuring coalesced global memory accesses (see Figure 2).</p>
+<figure><img src="https://0mean1sigma.com/content/images/2024/11/Step4_Figure2.gif"><figcaption><span>Figure 2: Loading tiles into shared memory</span></figcaption></figure><p>Once the tiles are in the shared memory, the kernel in step 4 performed standard matrix multiplication on these tiles. However, in this kernel, 1 thread computes 2 elements. So, we can use registers and store some data to reduce shared memory accesses (remember register is private to a thread so this was not possible in the previous kernels). We are going to do this by creating another loop (call this <code>k</code>) inside each each phase. This loop <code>k</code> will retrieve an element of <strong><em>B</em></strong> along the column and store it in a register. Then a final loop (call this <code>c</code>) just calculates the 2 elements of <strong><em>C</em></strong> assigned to the thread using the required elements of <strong><em>A</em></strong>.<strong><em> </em></strong>Figure 3 shows the whole process for Phase 0 (same thing is done in Phase 1, but with different matrix tiles).</p>
+<figure><img src="https://0mean1sigma.com/content/images/2024/11/Step4_Figure3.gif"><figcaption><span>Figure 3: Moving elements of B into thread registers</span></figcaption></figure><p>This might look a bit overwhelming, but just consider elements calculated by <strong><em>thread[0,0]</em></strong>, i.e., <strong><em>C[0,0]</em></strong> and <strong><em>C[1,0]</em></strong>:</p>
+<p><strong><u>Tiled Version with No Registers</u></strong></p>
+<p>$$C[0,0]= \overbrace{\overbrace{A[0,0] \cdot B[0,0]}^{k_{phase}=0} + \overbrace{A[0,1] \cdot B[1,0]}^{k_{phase}=1}}^{phase=0} + \overbrace{\overbrace{A[0,2] \cdot B[2,0]}^{k_{phase}=0} + \overbrace{A[0,3] \cdot B[3,0]}^{k_{phase}=1}}^{phase=1}$$</p>
+<p>$$C[1,0]= \underbrace{\underbrace{A[1,0] \cdot B[0,0]}_{k_{phase}=0} + \underbrace{A[1,1] \cdot B[1,0]}_{k_{phase}=1}}_{phase=0} + \underbrace{\underbrace{A[1,2] \cdot B[2,0]}_{k_{phase}=0} + \underbrace{A[1,3] \cdot B[3,0]}_{k_{phase}=1}}_{phase=1}$$</p>
+<p><strong><u>Tiled Version with Registers</u></strong></p>
+<figure><img src="https://0mean1sigma.com/content/images/2024/10/step5-fig4-1.png"></figure><hr>
+<p>Now, let's put everything we have discussed so far into code for general matrix multiplication. Defining grid and block dimensions require careful analysis now. We need to tie the tile sizes and the number of elements each thread computes together for compatibility. I decided to go with 64x8 tiles for <strong><em>A</em></strong> and 8x64 tiles for <strong><em>B</em></strong>. Based on this, in my code, each thread computes 8 elements.</p>
+<pre><code>// Coalescing Factor
+#define COARSE_FACTOR 8
+
+// Tiles of A
+#define tiles_A_rows 64
+#define tiles_A_cols 8
+
+// Tiles of B
+#define tiles_B_cols 64</code></pre>
+<p>As each thread in a block copies 1 element from global to shared memory, the block is 1D with 512 threads. As each thread is computing 8 elements along the column of <strong><em>C</em></strong>, a block is assigned to compute 64x64 tile of <strong><em>C</em></strong>. We can use this to define a grid that spans the whole matrix <strong><em>C</em></strong>.</p>
+<pre><code>// Kernel execution
+dim3 dim_grid(ceil(C_n_cols/(float)(tiles_B_cols)), ceil(C_n_rows/(float)(tiles_A_rows)));
+dim3 dim_block(tiles_A_rows*tiles_B_cols/COARSE_FACTOR);
+coarse_1d_mat_mul_kernel&lt;&lt;&lt;dim_grid, dim_block&gt;&gt;&gt;(d_A_ptr, d_B_ptr, d_C_ptr, C_n_rows, C_n_cols, A_n_cols);
+</code></pre>
+<div>
+<p>💡</p>
+<p>As each block has 512 threads and an SM can have a max of 1536 thread, there will be more than 1 block assigned to each SM! This will result in much better latency hiding.</p>
+</div>
+<p>We can now start defining the kernel function. As the block is 1D and threads will get distributed differently (based on what they're doing), we can do the bookkeeping beforehand.</p>
+<pre><code>__global__ void coarse_1d_mat_mul_kernel(float *d_A_ptr, float *d_B_ptr, float *d_C_ptr, int C_n_rows, int C_n_cols, int A_n_cols)
+{
+  // Details regarding this thread
+  const int by = blockIdx.y;
+  const int bx = blockIdx.x; 
+
+  const int tx = threadIdx.x; 
+
+  // 1D -&gt; 2D while loading A
+  const int A_view_ty = tx / tiles_A_cols;
+  const int A_view_tx = tx % tiles_A_cols;
+
+  // 1D -&gt; 2D while loading B
+  const int B_view_ty = tx / tiles_B_cols;
+  const int B_view_tx = tx % tiles_B_cols;
+
+  // Working on C[row,col]
+  const int row = tiles_A_rows*by + COARSE_FACTOR * (tx/tiles_B_cols);
+  const int col = tiles_B_cols*bx + (tx % tiles_B_cols);
+
+  // .
+  // .
+  // .
+}</code></pre>
+<p>Next step is to allocate the shared memory and load tiles of <strong><em>A</em></strong> and <strong><em>B</em></strong>. The thread to element mapping in this case is very similar to before. The only difference is that, we need to use the block indices carefully and load the correct tiles into shared memory. </p>
+<pre><code>__global__ void coarse_1d_mat_mul_kernel(float *d_A_ptr, float *d_B_ptr, float *d_C_ptr, int C_n_rows, int C_n_cols, int A_n_cols)
+{
+  // Details regarding this thread
+  const int by = blockIdx.y;
+  const int bx = blockIdx.x; 
+
+  const int tx = threadIdx.x; 
+
+  // 1D -&gt; 2D while loading A
+  const int A_view_ty = tx / tiles_A_cols;
+  const int A_view_tx = tx % tiles_A_cols;
+
+  // 1D -&gt; 2D while loading B
+  const int B_view_ty = tx / tiles_B_cols;
+  const int B_view_tx = tx % tiles_B_cols;
+
+  // Working on C[row,col]
+  const int row = tiles_A_rows*by + COARSE_FACTOR * (tx/tiles_B_cols);
+  const int col = tiles_B_cols*bx + (tx % tiles_B_cols);
+
+  // Allocating shared memory
+  __shared__ float sh_A[tiles_A_rows][tiles_A_cols];
+  __shared__ float sh_B[tiles_A_cols][tiles_B_cols];
+
+  // Phases
+  const int phases = ceil((float)A_n_cols/tiles_A_cols);
+
+  // Parallel mat mul
+  float value[COARSE_FACTOR] = {0.0f};
+  for (int phase = 0; phase &lt; phases; phase++)
+  {
+    // Load Tiles into shared memory
+    if ((by*tiles_A_rows + A_view_ty &lt; C_n_rows) &amp;&amp; ((phase*tiles_A_cols+A_view_tx) &lt; A_n_cols))
+      sh_A[A_view_ty][A_view_tx] = d_A_ptr[(by*tiles_A_rows + A_view_ty)*A_n_cols + (phase*tiles_A_cols+A_view_tx)];
+    else
+      sh_A[A_view_ty][A_view_tx] = 0.0f;
+    
+    if (((phase*tiles_A_cols + B_view_ty) &lt; A_n_cols) &amp;&amp; (bx*tiles_B_cols + B_view_tx &lt; C_n_cols))
+      sh_B[B_view_ty][B_view_tx] = d_B_ptr[(phase*tiles_A_cols + B_view_ty)*C_n_cols + (bx*tiles_B_cols + B_view_tx)];
+    else
+      sh_B[B_view_ty][B_view_tx] = 0.0f;
+    __syncthreads();
+
+    // .
+    // .
+    // .
+  }
+
+  // .
+  // .
+  // .
+}</code></pre>
+<p>Once the tiles are in shared memory, we define another loop <code>k</code> that puts an element of <strong><em>B</em></strong> into thread register. Then the final loop can just perform the standard dot product by retrieving elements of <strong><em>A</em></strong> one by one. After all the calculations, we just store the results back into matrix <strong><em>C</em></strong>.</p>
+<pre><code>__global__ void coarse_1d_mat_mul_kernel(float *d_A_ptr, float *d_B_ptr, float *d_C_ptr, int C_n_rows, int C_n_cols, int A_n_cols)
+{
+  // Details regarding this thread
+  const int by = blockIdx.y;
+  const int bx = blockIdx.x; 
+
+  const int tx = threadIdx.x; 
+
+  // 1D -&gt; 2D while loading A
+  const int A_view_ty = tx / tiles_A_cols;
+  const int A_view_tx = tx % tiles_A_cols;
+
+  // 1D -&gt; 2D while loading B
+  const int B_view_ty = tx / tiles_B_cols;
+  const int B_view_tx = tx % tiles_B_cols;
+
+  // Working on C[row,col]
+  const int row = tiles_A_rows*by + COARSE_FACTOR * (tx/tiles_B_cols);
+  const int col = tiles_B_cols*bx + (tx % tiles_B_cols);
+
+  // Allocating shared memory
+  __shared__ float sh_A[tiles_A_rows][tiles_A_cols];
+  __shared__ float sh_B[tiles_A_cols][tiles_B_cols];
+
+  // Phases
+  const int phases = ceil((float)A_n_cols/tiles_A_cols);
+
+  // Parallel mat mul
+  float value[COARSE_FACTOR] = {0.0f};
+  for (int phase = 0; phase &lt; phases; phase++)
+  {
+    // Load Tiles into shared memory
+    if ((by*tiles_A_rows + A_view_ty &lt; C_n_rows) &amp;&amp; ((phase*tiles_A_cols+A_view_tx) &lt; A_n_cols))
+      sh_A[A_view_ty][A_view_tx] = d_A_ptr[(by*tiles_A_rows + A_view_ty)*A_n_cols + (phase*tiles_A_cols+A_view_tx)];
+    else
+      sh_A[A_view_ty][A_view_tx] = 0.0f;
+    
+    if (((phase*tiles_A_cols + B_view_ty) &lt; A_n_cols) &amp;&amp; (bx*tiles_B_cols + B_view_tx &lt; C_n_cols))
+      sh_B[B_view_ty][B_view_tx] = d_B_ptr[(phase*tiles_A_cols + B_view_ty)*C_n_cols + (bx*tiles_B_cols + B_view_tx)];
+    else
+      sh_B[B_view_ty][B_view_tx] = 0.0f;
+    __syncthreads();
+
+    for (int k = 0; k &lt; tiles_A_cols; k++)
+    {
+      float B_val_register = sh_B[k][B_view_tx];
+      // Dot product
+      for (int c = 0; c &lt; COARSE_FACTOR; c++)
+        value[c] += sh_A[B_view_ty*COARSE_FACTOR+c][k] * B_val_register;  
+    }
+    __syncthreads();
+  }</code></pre>
+<div>
+<p>💡</p>
+<p>Note that we are performing boundary checks at every step, so this is valid for all matrix sizes!</p>
+</div>
+<h1>Benchmark</h1>
+<figure><img src="https://0mean1sigma.com/content/images/2024/10/step5-fig4.png"><figcaption><span>Figure 4: cuBLAS vs Shared Memory vs 1D Thread Coarsening</span></figcaption></figure><p>Figure 4 shows the GFLOPS for the shared memory code (where tile size is set to 32x32) and 1D thread coalescing kernel (where each thread computes 8 elements) against NVIDIA's SGEMM implementation. As we saw earlier that the shared memory version was achieving around 12% of what cuBLAS can do for large matrices. With 1D thread coarsening, the kernel is at around 37% of cuBLAS. This gives a big performance jump and a reason is that we are now spending more time performing calculations (and not accessing memory). So, why not keep up and make each thread compute even more elements by storing elements of both <strong><em>A</em></strong> and <strong><em>B</em></strong> in registers.</p>
+<hr>
+<h1>References</h1>
+<ol><li>1D thread coarsened matrix multiplication</li></ol>
+<figure><a href="https://github.com/tgautam03/xGeMM/blob/master/include/04_coarse_1d_xgemm.cuh?ref=0mean1sigma.com"><div>
+<p>xGeMM/include/04_coarse_1d_xgemm.cuh at master · tgautam03/xGeMM</p>
+<p>Accelerated General (FP32) Matrix Multiplication. Contribute to tgautam03/xGeMM development by creating an account on GitHub.</p>
+</div></a><figcaption><p><span>Header File</span></p></figcaption></figure><figure><a href="https://github.com/tgautam03/xGeMM/blob/master/src/04_coarse_1d_xgemm.cu?ref=0mean1sigma.com"><div>
+<p>xGeMM/src/04_coarse_1d_xgemm.cu at master · tgautam03/xGeMM</p>
+<p>Accelerated General (FP32) Matrix Multiplication. Contribute to tgautam03/xGeMM development by creating an account on GitHub.</p>
+</div></a><figcaption><p><span>Source File</span></p></figcaption></figure><ol start="2"><li>Benchmarking 1D thread coarsened matrix multiplication</li></ol>
+<figure><a href="https://github.com/tgautam03/xGeMM/blob/master/test/04_benchmark_coarse_1d.cu?ref=0mean1sigma.com"><div>
+<p>xGeMM/test/04_benchmark_coarse_1d.cu at master · tgautam03/xGeMM</p>
+<p>Accelerated General (FP32) Matrix Multiplication. Contribute to tgautam03/xGeMM development by creating an account on GitHub.</p>
+</div></a></figure>
+</div>
+</div></div></div></div><br>
+<br>
+<br>
+<br>
+<br>
+<br>
+via 0Mean1Sigma <br>
+<br>
+December 30, 2024 at 03:29PM

@@ -1,0 +1,215 @@
+--- v001.md
++++ v002.md
+@@ -6,19 +6,16 @@
+ ### Inputs and Outputs
+ **Inputs:**
+-- A set of $N$ 3D Gaussians $G_i$, each defined by:
+-  - Mean position $\mu_i \in \mathbb{R}^3$
+-  - Inverse covariance matrix $\Sigma_i^{-1} \in \mathbb{R}^{3 \times 3}$ (symmetric positive definite)
+-  - Intensity parameter $t_i \in \mathbb{R}$
+-- A target voxel grid with resolution $R_x \times R_y \times R_z$.
+-- (For Backward Pass) The gradient of the loss with respect to the volume output, $\nabla_{out} V$.
++- A set of $N$ 3D Gaussians $G_i$, each defined by mean position $\mu_i \in \mathbb{R}^3$, inverse covariance matrix $\Sigma_i^{-1} \in \mathbb{R}^{3 \times 3}$, and intensity parameter $t_i \in \mathbb{R}$ [S1].
++- A target voxel grid where each voxel value is the sum of contributions from all overlapping Gaussians [S1].
++- (For Backward Pass) The gradient of the loss with respect to the volume output, $\nabla_{out} V$ [S1].
+ 
+ **Outputs:**
+-- (Forward Pass) A voxel grid $V$ where each voxel value is the sum of contributions from all overlapping Gaussians.
+-- (Backward Pass) Gradients $\nabla_{t_i}$, $\nabla_{\mu_i}$, and $\nabla_{\Sigma_i^{-1}}$ for each Gaussian $G_i$.
++- (Forward Pass) A voxel grid $V$ with accumulated intensity contributions [S1].
++- (Backward Pass) Gradients $\nabla_{t_i}$, $\nabla_{\mu_i}$, and $\nabla_{\Sigma_i^{-1}}$ for each Gaussian $G_i$ [S1].
+ 
+ ### Data Structures
+-- **Gaussian Parameters:** Stored in global memory, loaded into shared memory per thread block for caching [S1].
+-- **Voxel Grid:** A 3D array of floating-point values.
+-- **Gradient Accumulators:** Separate 3D arrays or per-Gaussian buffers for accumulating gradients, requiring atomic operations for thread safety [S1].
++- **Gaussian Parameters:** Stored in global memory and loaded into shared memory per thread block for caching [S1].
++- **Voxel Grid:** A 3D array of floating-point values representing the reconstructed volume [S1].
++- **Gradient Accumulators:** Separate buffers for accumulating gradients, requiring atomic operations for thread safety [S1].
+ - **Work Queue:** A global counter for the work-stealing approach to distribute variable-sized influence regions among thread blocks [S1].
+ 
+@@ -58,68 +55,36 @@
+ 
+ ```python
+-# Forward Pass Kernel
+-@cuda.jit
+-def gaussian_voxelization_forward(gaussians, voxel_grid, grid_shape, sigma_scale):
+-    # Work-stealing initialization
+-    tid = cuda.threadIdx.x + cuda.blockIdx.x * cuda.blockDim.x
+-    num_threads = cuda.blockDim.x * gridDim.x
+-    
+-    # Global counter for work stealing
+-    global_counter = cuda.atomic.add(...) # Implementation detail for global counter
+-    
++import math
++
++def mat_vec_mul(M, v):
++    """Computes matrix-vector multiplication M @ v."""
++    return [sum(M[i][j] * v[j] for j in range(3)) for i in range(3)]
++
++def outer_product(u, v):
++    """Computes the outer product u @ v^T."""
++    return [[u[i] * v[j] for j in range(3)] for i in range(3)]
++
++def atomic_add(array, index, value):
++    """Simulates atomic addition for thread-safe accumulation."""
++    array[index] += value
++
++def extract_sigma(sigma_inv):
++    """Extracts standard deviation sigma from inverse covariance diagonal [G]."""
++    return [1.0 / (sigma_inv[i][i] ** 0.5) for i in range(3)]
++
++def gaussian_voxelization_forward(gaussians, voxel_grid, grid_shape):
++    """Forward pass kernel simulation."""
++    global_counter = 0
++    N = len(gaussians)
+     while global_counter < N:
+-        idx = cuda.atomic.add(global_counter, 1)
+-        if idx >= N:
+-            break
+-            
+-        # Load Gaussian parameters into shared memory
++        idx = global_counter
++        global_counter += 1
+         mu = gaussians[idx].mu
+         sigma_inv = gaussians[idx].sigma_inv
+         t = gaussians[idx].t
++        sigma = extract_sigma(sigma_inv)
+         
+-        # Compute influence region (3*sigma bounding box)
+-        # sigma is derived from sigma_inv or stored separately
+-        sigma = ... # Extract scale from sigma_inv
+-        min_coords = floor(mu - 3 * sigma)
+-        max_coords = ceil(mu + 3 * sigma)
+-        
+-        # Iterate over voxels in influence region
+-        for x in range(min_coords[0], max_coords[0]):
+-            for y in range(min_coords[1], max_coords[1]):
+-                for z in range(min_coords[2], max_coords[2]):
+-                    # Check bounds
+-                    if not (0 <= x < grid_shape[0] and 0 <= y < grid_shape[1] and 0 <= z < grid_shape[2]):
+-                        continue
+-                    
+-                    voxel_pos = float3(x, y, z)
+-                    d = voxel_pos - mu
+-                    D2 = dot(d, mat_vec_mul(sigma_inv, d))
+-                    contribution = t * exp(-0.5 * D2)
+-                    
+-                    # Atomic add to voxel grid
+-                    voxel_idx = x + y * grid_shape[0] + z * grid_shape[0] * grid_shape[1]
+-                    cuda.atomic.add(voxel_grid, voxel_idx, contribution)
+-
+-# Backward Pass Kernel
+-@cuda.jit
+-def gaussian_voxelization_backward(gaussians, voxel_gradients, grad_t, grad_mu, grad_sigma_inv, grid_shape, sigma_scale):
+-    tid = cuda.threadIdx.x + cuda.blockIdx.x * cuda.blockDim.x
+-    num_threads = cuda.blockDim.x * gridDim.x
+-    
+-    global_counter = cuda.atomic.add(...) # Reuse or new counter
+-    
+-    while global_counter < N:
+-        idx = cuda.atomic.add(global_counter, 1)
+-        if idx >= N:
+-            break
+-            
+-        mu = gaussians[idx].mu
+-        sigma_inv = gaussians[idx].sigma_inv
+-        t = gaussians[idx].t
+-        
+-        # Compute influence region
+-        sigma = ... # Extract scale
+-        min_coords = floor(mu - 3 * sigma)
+-        max_coords = ceil(mu + 3 * sigma)
++        min_coords = [int(mu[d] - 3 * sigma[d]) for d in range(3)]
++        max_coords = [int(mu[d] + 3 * sigma[d]) for d in range(3)]
+         
+         for x in range(min_coords[0], max_coords[0]):
+@@ -128,29 +93,50 @@
+                     if not (0 <= x < grid_shape[0] and 0 <= y < grid_shape[1] and 0 <= z < grid_shape[2]):
+                         continue
++                    voxel_pos = [float(x), float(y), float(z)]
++                    d = [voxel_pos[d] - mu[d] for d in range(3)]
++                    sigma_inv_d = mat_vec_mul(sigma_inv, d)
++                    D2 = sum(d[i] * sigma_inv_d[i] for i in range(3))
++                    contribution = t * math.exp(-0.5 * D2)
++                    voxel_idx = x + y * grid_shape[0] + z * grid_shape[0] * grid_shape[1]
++                    atomic_add(voxel_grid, voxel_idx, contribution)
++
++def gaussian_voxelization_backward(gaussians, voxel_gradients, grad_t, grad_mu, grad_sigma_inv, grid_shape):
++    """Backward pass kernel simulation."""
++    global_counter = 0
++    N = len(gaussians)
++    while global_counter < N:
++        idx = global_counter
++        global_counter += 1
++        mu = gaussians[idx].mu
++        sigma_inv = gaussians[idx].sigma_inv
++        t = gaussians[idx].t
++        sigma = extract_sigma(sigma_inv)
++        
++        min_coords = [int(mu[d] - 3 * sigma[d]) for d in range(3)]
++        max_coords = [int(mu[d] + 3 * sigma[d]) for d in range(3)]
++        
++        for x in range(min_coords[0], max_coords[0]):
++            for y in range(min_coords[1], max_coords[1]):
++                for z in range(min_coords[2], max_coords[2]):
++                    if not (0 <= x < grid_shape[0] and 0 <= y < grid_shape[1] and 0 <= z < grid_shape[2]):
++                        continue
++                    voxel_pos = [float(x), float(y), float(z)]
++                    d = [voxel_pos[d] - mu[d] for d in range(3)]
++                    sigma_inv_d = mat_vec_mul(sigma_inv, d)
++                    D2 = sum(d[i] * sigma_inv_d[i] for i in range(3))
++                    t_x = t * math.exp(-0.5 * D2)
+                     
+-                    voxel_pos = float3(x, y, z)
+-                    d = voxel_pos - mu
+-                    D2 = dot(d, mat_vec_mul(sigma_inv, d))
+-                    t_x = t * exp(-0.5 * D2)
+-                    
+-                    # Get gradient from output volume
+                     voxel_idx = x + y * grid_shape[0] + z * grid_shape[0] * grid_shape[1]
+                     grad_out = voxel_gradients[voxel_idx]
+                     
+-                    # Gradient for intensity t
+-                    grad_t_local = exp(-0.5 * D2) * grad_out
+-                    cuda.atomic.add(grad_t, idx, grad_t_local)
++                    grad_t_local = math.exp(-0.5 * D2) * grad_out
++                    atomic_add(grad_t, idx, grad_t_local)
+                     
+-                    # Gradient for mean mu
+-                    # grad_mu = t(x) * grad_out * Sigma_inv * d
+-                    sigma_inv_d = mat_vec_mul(sigma_inv, d)
+                     grad_mu_local = t_x * grad_out * sigma_inv_d
+-                    cuda.atomic.add(grad_mu, idx, grad_mu_local)
++                    atomic_add(grad_mu, idx, grad_mu_local)
+                     
+-                    # Gradient for inverse covariance Sigma_inv
+-                    # grad_Sigma_inv = -0.5 * t(x) * grad_out * d * d^T
+                     outer_dd = outer_product(d, d)
+-                    grad_sigma_inv_local = -0.5 * t_x * grad_out * outer_dd
+-                    cuda.atomic.add(grad_sigma_inv, idx, grad_sigma_inv_local)
++                    grad_sigma_inv_local = [-0.5 * t_x * grad_out * outer_dd[i][j] for i in range(3) for j in range(3)]
++                    atomic_add(grad_sigma_inv, idx, grad_sigma_inv_local)
+ ```
+ 
+@@ -163,5 +149,4 @@
+ - **Variable Patch Sizes:** PyTorch does not natively support slicing a batch of patches with different sizes. This is handled by developing a specialized CUDA kernel that dynamically computes each Gaussian's influence area [S1].
+ - **Precision:** The use of shared memory for caching Gaussian parameters reduces global memory traffic and accelerates computation, but requires careful management of shared memory size per block [S1].
+-
+ ## Subtopics
+ 
+@@ -174,5 +159,4 @@
+ 
+ ## Operating characteristics
+-- **Time Complexity:** The forward and backward passes are $O(N \cdot V_{avg})$, where $N$ is the number of Gaussians and $V_{avg}$ is the average number of voxels in the $3\sigma$ bounding box [S1]. The work-stealing approach ensures balanced workload distribution among thread blocks [S1].
+ - **Memory Complexity:** $O(V)$ for the voxel grid and $O(N)$ for Gaussian parameters and gradients [S1]. Shared memory is used to cache Gaussian parameters, reducing global memory traffic [S1].
+ - **Performance:** Achieves a 10x speedup for optimization and an order of magnitude reduction in memory consumption compared to baseline methods [S1].
+@@ -181,8 +165,6 @@
+ - **When to Use:** Sparse-view CT reconstruction where efficient volumetric representation and differentiable optimization are required [S1].
+ - **When Not to Use:** When hardware does not support CUDA or when the number of Gaussians is very small, making the overhead of the custom kernel unjustified [S1].
+-
+ ## Background
+ 3DGR-CT was introduced in the paper "3DGR-CT: Sparse-view CT reconstruction with a 3D Gaussian representation" [S1]. The method builds on the concept of using 3D Gaussians for volumetric representation, adapting it for CT reconstruction by incorporating a differentiable CT projector and a specialized voxelization kernel [S1]. The approach uses a two-stage optimization process: low-resolution optimization followed by full-resolution refinement [S1]. The Gaussian parameters are physically motivated, with truncation at $3\sigma$ and splitting parameters (scale factor 0.8, intensity halving) chosen for statistical soundness [S1].
+-
+ ## Sources
+ [S1] 3DGR-CT: Sparse-view CT reconstruction with a 3D Gaussian representation, https://doi.org/10.1016/j.media.2025.103585, fetched 2026-10-26

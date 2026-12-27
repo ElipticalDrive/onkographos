@@ -1,0 +1,1442 @@
+# PCA-Initialized 2D Gaussian Splatting
+
+A from-scratch differentiable 2D Gaussian rasterizer with adaptive density control and a PCA/SVD-based learned initializer.
+
+![Renderer sanity check](figures/renderer_sanity.png)
+
+*Ten hand-built Gaussians rendered by the implementation, with each primitive's 2σ ellipse drawn on the right. This is the geometric sanity check: anisotropic scales and rotations land where they should, and overlapping primitives composite front-to-back in index order.*
+
+---
+
+## At a Glance
+
+| | |
+|---|---|
+| **Renderer** | differentiable 2D Gaussian rasterizer, written from scratch in PyTorch |
+| **Primitive** | 9 parameters — position `x, y`, anisotropic scale `s_x, s_y`, rotation `θ`, colour `r, g, b`, opacity `α` |
+| **Rendering** | oriented Gaussian conics, front-to-back alpha compositing, gradients through all 9N parameters |
+| **Adaptive density** | prune / clone / split during optimization, with Adam state preserved across topology changes |
+| **Initializer** | PCA/SVD coefficients → small MLP → an initial Gaussian set, trained *through* the renderer |
+| **Supervision** | pixel reconstruction MSE only — no Gaussian ground-truth labels anywhere |
+| **Datasets** | MNIST, FashionMNIST, CIFAR10, Olivetti faces, STL-10 (kept at native 96×96) |
+| **Benchmark** | 10 held-out images per dataset, 50 head-to-head comparisons |
+| **Tests** | 36 tests, CPU only, no dataset download required |
+
+**Headline result.** PCA initialization finished with higher mean PSNR on all five datasets and won **50 / 50** held-out image comparisons. The smallest single-image margin was **+0.21 dB**; mean gains ranged from **+1.31 dB** (STL-10) to **+11.36 dB** (MNIST).
+
+The PCA initializer reached the random baseline's final PSNR **2.43×–10.40× earlier in the optimization schedule** across the five evaluated datasets. That figure is iteration-based, not wall-clock — see [Results](#results) for exactly how it is measured and why it is coarse.
+
+---
+
+## Why This Project
+
+Gaussian splatting represents an image as an explicit collection of Gaussian primitives optimized directly. In this implementation, their compositing order also matters because rendering is performed front-to-back.
+
+The fixed-N baseline in this project starts the Gaussian parameters from a random initialization. The main question is whether information from a dataset of related images can provide a better starting point.
+
+The question, narrowly: **can an image-derived structured initialization replace or improve a random initial Gaussian set?**
+
+The project explores three connected components:
+
+1. a **differentiable rasterizer**, so gradients reach every Gaussian parameter;
+2. **adaptive density control** for changing the primitive set during optimization;
+3. a **learned PCA/SVD initializer**, trained through the renderer itself.
+
+The initialization benchmark uses components 1 and 3 with fixed-N optimization; adaptive density control is a separate experiment and is not part of that comparison.
+
+This is coursework-scale work built on well-established ideas, not a new method. The initializer is described in the notebook as *EigenGS-inspired* — the idea of mapping an eigenimage representation into a Gaussian representation comes from that line of work, adapted here to 2D image reconstruction.
+
+## Differentiable 2D Gaussian Rasterizer
+
+Each primitive carries nine parameters: a centre, two scales, an orientation, an RGB colour and an opacity. The renderer turns the oriented scales into the three distinct entries of the inverse covariance — the **conic** `(a, b, c)` — in closed form, so **no matrix inverse ever appears in the render path**. The Gaussian kernel is then evaluated on the pixel grid and the primitives are composited front to back, each one attenuated by the transmittance of everything in front of it.
+
+Optimization never touches the physical parameters directly, since they are constrained (scales positive, colours and opacity in [0, 1], centres inside the image). Instead an unconstrained raw tensor is optimized and mapped through sigmoid/softplus activations; the inverse map exists too, which is what lets the adaptive machinery and the predictor hand physical Gaussians back into raw space.
+
+Correctness is tested, not asserted. Eight checks cover the peak-at-centre convention, isotropic rotational symmetry, scale-versus-energy monotonicity, whether `θ` reorients an elongated blob correctly, front-to-back occlusion, **finite non-zero gradients for all 9N parameters**, and the fact that swapping two primitives' order changes the rendered overlap. One cross-checks the closed-form conic against `torch.inverse` — a call that exists only in the test, never in the renderer.
+
+## Adaptive Density Control
+
+The number of Gaussians does not have to be chosen in advance. Starting from a small set, the fit periodically rewrites its own topology using the gradient of the loss with respect to the **physical** primitive centres:
+
+- **prune** primitives whose opacity has fallen below a threshold;
+- **clone** small primitives with a high centre-gradient (add detail where it is wanted);
+- **split** large primitives with a high centre-gradient into two smaller children;
+- cap the total at `max_N`, dropping newest-created rows first;
+- stop densifying at `densify_until` so the final topology has time to settle.
+
+![Adaptive density progress](figures/adaptive_density_progress.png)
+
+*MNIST refinement strip: the target, then checkpoints through the adaptive fit as the primitive count grows from 10 towards its cap.*
+
+The implementation detail worth pointing at: **changing the number of primitives changes the shape of the optimizer's parameter tensor.** Naively rebuilding the optimizer throws away Adam's accumulated moments and restarts every surviving primitive from scratch. Here the rebuild carries `exp_avg`, `exp_avg_sq` and the **step counter** across for every row that survives, so bias correction stays consistent, while freshly created children start from zero moments. Nine tests cover the topology rules and this state handling, including one asserting that survivors' moments transfer bit-for-bit and one asserting that new rows really are zeroed.
+
+## PCA/SVD-Based Initialization
+
+For each dataset, a PCA basis is fitted over the flattened images by thin SVD. The number of components is chosen from the cumulative explained variance (K₉₀ = the smallest count reaching 90 %), then capped to a model dimension `K_model`. An image is encoded as its top-`K_model` coefficient vector.
+
+![Cumulative explained variance](figures/pca_explained_variance.png)
+
+*Cumulative explained variance for all five datasets on one axis. Aligned faces need far fewer components than natural images.*
+
+Those coefficients feed a small MLP — `K → 256 → 512 → 9N` — whose output is reshaped into raw parameters for N Gaussians and mapped through the same activations the optimizer uses, so its prediction is always a valid Gaussian set. The predictor is trained **through the differentiable renderer** on pixel reconstruction MSE: render the predicted Gaussians, compare to the target image, backpropagate into the network. There are **no target Gaussian parameters** to imitate — the only supervision is the rendered image. A small engineered output-bias initialization means the very first forward pass already produces a sensible grid layout rather than noise.
+
+This is a dataset-specific PCA-based initializer. It is not a foundation model, not a generative model, and it predicts one starting point rather than a finished reconstruction.
+
+## Fair A/B Evaluation
+
+The whole claim rests on the two compared runs differing in *only* the initialization, so that requirement is **enforced in code** rather than promised in prose. `verify_part5_fairness` compares the two configurations field by field and fails unless all of these are equal:
+
+target hash · number of Gaussians · renderer · optimizer · learning rate · iteration budget · loss · PSNR function · split · image indices
+
+and unless `init_type` is the one thing that differs. The random baseline uses a **deterministic per-image seed**, recorded per row in the results table. The target is content-hashed so two runs can be proven to have seen the same image. There is also a **negative test** that plants a mismatch (a different N) and asserts that the contract catches it — a checker nobody ever sees fail is not a checker.
+
+## Results
+
+Means over 10 held-out images per dataset. Both columns use the same target, the same N, the same optimizer and the same iteration budget.
+
+| Dataset | N | K_model | Random final PSNR | PCA-init final PSNR | ΔPSNR | Iteration speed-up | Wins |
+|---|---|---|---|---|---|---|---|
+| MNIST | 80 | 64 | 28.72 dB | **40.07 dB** | **+11.36 dB** | 9.60× | 10/10 |
+| FashionMNIST | 80 | 64 | 28.99 dB | **34.97 dB** | **+5.98 dB** | 6.25× | 10/10 |
+| CIFAR10 | 120 | 96 | 32.15 dB | **36.79 dB** | **+4.64 dB** | 3.68× | 10/10 |
+| Olivetti | 160 | 59 | 30.82 dB | **36.14 dB** | **+5.31 dB** | 10.40× | 10/10 |
+| STL-10 | 200 | 128 | 26.53 dB | **27.84 dB** | **+1.31 dB** | 2.43× | 10/10 |
+
+![PCA vs random convergence on MNIST](figures/pca_convergence_mnist.png)
+
+**How the speed-up is measured, and its limits.** For each image, the threshold is that image's *random* run final PSNR; the speed-up is the iteration budget divided by the first logged PCA iteration reaching that threshold. Two consequences to keep in mind:
+
+- it is **iteration-based, not wall-clock**. Both branches use the same refinement routine and optimization settings, but no wall-clock timing was recorded. A wall-clock comparison would also need to account for predictor inference and the cost of training the initializer;
+- logging happens **every 25 iterations**, so the values are **checkpoint-quantized**. A 12.00× per-image figure means "already past the threshold at the first checkpoint" and is a lower bound; the coarse grid is why the numbers land on values like 9.60× and 6.25×.
+
+![Olivetti: random vs PCA initialization](figures/pca_vs_random_olivetti.png)
+
+*Olivetti faces, all ten held-out images: target, random-init reconstruction, PCA-init reconstruction and both absolute-error maps on a shared scale, with PSNR annotated per reconstruction.*
+
+One more check worth reporting: the predictor was applied across datasets (MNIST ↔ FashionMNIST). In both cross-dataset checks, the shifted predictor still outperformed random initialization, while losing 5.39 dB and 2.49 dB relative to its in-domain counterpart.
+
+## Interpreting the Dataset Differences
+
+The gains are not uniform, and the PCA evidence points at why. Components needed for 90 % of the variance:
+
+| Olivetti | FashionMNIST | MNIST | CIFAR10 | STL-10 |
+|---|---|---|---|---|
+| 59 | 82 | 85 | 96 | **327** |
+
+STL-10 requires substantially more PCA components: K₉₀ = 327, compared with 59–96 for the other four datasets. Its predictor was capped at `K_model = 128` — under half of what the dataset's own variance structure asks for. It is also the dataset with the smallest benefit (+1.31 dB, 2.43×), while the most compactly represented datasets show the largest ones.
+
+This pattern is **consistent with** the initializer working best where the dataset occupies a compact low-dimensional subspace, because that is where a short coefficient vector carries enough information to place a good starting layout. It is an observed relationship across five datasets, not a demonstrated cause: dataset resolution, class count and the K_model cap all vary together here, and the experiment was not designed to separate them.
+
+## Adaptive Density Control: A Negative Result
+
+Adaptive density is useful as a mechanism — it discovers a working capacity from a tiny start — but at a **budget-matched** comparison it does not reliably beat simply fixing N. Same target, same final N, same iteration count, same seed:
+
+| Dataset | Adaptive | Matched fixed-N | ΔPSNR |
+|---|---|---|---|
+| MNIST | 39.83 dB | 41.23 dB | **−1.39** |
+| FashionMNIST | 43.89 dB | 41.52 dB | **+2.37** |
+| CIFAR10 | 36.02 dB | 40.43 dB | **−4.40** |
+| Olivetti | 38.65 dB | 37.97 dB | **+0.69** |
+| STL-10 | 25.98 dB | 27.10 dB | **−1.13** |
+
+![Adaptive vs matched fixed-N](figures/adaptive_vs_fixed_budget.png)
+
+**Adaptive density lost to the matched fixed-N baseline on 3 of 5 datasets**, including by 4.40 dB on CIFAR10. It is also strongly sensitive to its own density-control policy: on STL-10, varying *only* the gradient percentile gave
+
+| Gradient percentile | 70 | 80 | 90 |
+|---|---|---|---|
+| Final N | 300 | 121 | 42 |
+| Final PSNR | 26.85 dB | 22.37 dB | 18.86 dB |
+
+— an 8 dB spread from one hyper-parameter. Adaptive topology should be read as an engineering mechanism whose payoff depends on the densification criterion, not as a universally beneficial upgrade.
+
+## Validation and Tests
+
+The notebook's own validation suites were extracted into pytest and run locally:
+
+```bash
+pytest -q
+# 36 passed in 34.87s
+```
+
+| Suite | Tests | Covers |
+|---|---|---|
+| `tests/test_renderer.py` | 8 | conic vs `torch.inverse`, gradients for all 9N parameters, compositing order, occlusion, kernel geometry |
+| `tests/test_adaptive_density.py` | 9 | prune / clone / split rules, `max_N` cap, Adam moment + step preservation, zero moments for new rows, `densify_until` stop |
+| `tests/test_pca_initializer.py` | 9 | PCA shapes, monotone cumulative variance, K₉₀ selection, rank-K MSE ordering, valid predicted parameter ranges, render-MSE-only loss, training improves |
+| `tests/test_fairness.py` | 10 | fairness contract passes, **fairness contract catches a planted mismatch**, shared optimizer routine, iterations-to-threshold and speed-up metrics, error maps, inits differ |
+
+All 36 run on CPU using synthetic fixtures generated by the renderer itself — **no dataset download and no network access**. There is no CI set up for this repository.
+
+## Project Structure
+
+```
+notebooks/gaussian_splatting_2d.ipynb   full experimental record: 130 cells,
+                                        167 saved outputs, 78 embedded figures
+figures/                                the six public figures, extracted
+                                        byte-exactly from the notebook outputs
+src/                                    renderer, optimization, adaptive_density,
+                                        pca_initializer, evaluation, utils
+tests/                                  the 36 extracted validation tests
+ENVIRONMENT.md                          result-producing vs validation environments
+requirements.txt                        dependencies (PyTorch installed separately)
+pytest.ini                              test discovery
+```
+
+The notebook is the primary artifact — it holds every result, table and figure as saved output. **`src/` was not the original development layout**: it is a faithful extraction of the validated notebook implementations into importable modules, so the core code can be read and tested without running a 15 MB notebook. Function bodies were copied verbatim; the only changes were import wiring and replacing two notebook globals with explicit parameters.
+
+## Running It
+
+**The tests** (CPU, no dataset downloads). Only `torch` is needed — the suite never touches `torchvision` or a dataset:
+
+```bash
+# 1. install a PyTorch build appropriate to your platform (the version used
+#    here was torch 2.11.0; the CPU build is enough for the tests)
+# 2. then:
+pip install -r requirements.txt
+pytest -q
+# 36 passed in 34.87s
+```
+
+PyTorch is intentionally absent from `requirements.txt`: on Linux, installing `torch==2.11.0` from PyPI drags in a multi-gigabyte NVIDIA/CUDA stack that nothing here needs. **CUDA is not required** for the tests or for the library code.
+
+**The full results** live in the notebook, not in a script, and it needs more than the tests do: `torchvision` for the MNIST / FashionMNIST / CIFAR10 / STL-10 loaders and `scikit-learn` for the Olivetti faces, both of which download their data automatically on first use. Every experiment is gated behind an execution flag. The reported run was executed in a **Google Colab GPU runtime**; `ENVIRONMENT.md` records its exact package versions and also what was *not* captured — the GPU model and the total wall-clock runtime. There is no single command that reproduces the whole benchmark, and although seeds are fixed throughout, GPU floating-point results are not guaranteed bit-identical across hardware.
+
+## Limitations
+
+- **2D only.** This is image reconstruction with 2D Gaussians, not 3D Gaussian Splatting: no cameras, no multi-view geometry, no scene reconstruction.
+- **Pure PyTorch renderer.** No custom CUDA kernel, no tiling, no sorting optimizations. It is written for clarity and differentiability, not throughput.
+- **Small images.** Up to STL-10 at 96×96. Nothing here says how the approach behaves at higher resolution.
+- **Five datasets, 10 held-out images each.** Fifty comparisons is enough to be consistent, not enough to generalize.
+- **Speed-up is iteration-based and checkpoint-quantized**, measured on a 25-iteration grid, and no wall-clock timing was recorded.
+- **The STL-10 predictor was capped** at `K_model = 128` against a K₉₀ of 327, so its weak result partly reflects a budget choice rather than a property of the method.
+- **Adaptive density does not consistently beat fixed-N** at a matched budget, and is highly sensitive to its gradient-percentile setting.
+- **Only PSNR and pixel MSE.** No SSIM, no LPIPS, no perceptual evaluation.
+- **No novelty claim.** The renderer follows established Gaussian-splatting practice and the initializer is explicitly EigenGS-inspired; the contribution here is a careful implementation and a controlled comparison.
+
+## References
+
+Prior work that motivates the two ideas this project builds on. This project is **not** a reproduction of either paper, and claims no novelty of its own.
+
+1. Lo-Wei Tai, Ching-En Li, Cheng-Lin Chen, Chih-Jung Tsai, Hwann-Tzong Chen, and Tyng-Luh Liu. [**EigenGS Representation: From Eigenspace to Gaussian Image Space**](https://openaccess.thecvf.com/content/CVPR2025/html/Tai_EigenGS_Representation_From_Eigenspace_to_Gaussian_Image_Space_CVPR_2025_paper.html). CVPR 2025, pp. 13487–13496. — the eigenspace-to-Gaussian idea behind the PCA-based initializer used here.
+
+2. Xinjie Zhang, Xingtong Ge, Tongda Xu, Dailan He, Yan Wang, Hongwei Qin, Guo Lu, Jing Geng, and Jun Zhang. [**GaussianImage: 1000 FPS Image Representation and Compression by 2D Gaussian Splatting**](https://link.springer.com/chapter/10.1007/978-3-031-72673-6_18). ECCV 2024. — prior work on representing images with 2D Gaussians.
+
+## Authorship, Provenance, and AI Assistance
+
+This project was completed by **Mohamed Awad** and **Rawey Sleiman**. Mohamed implemented most of the code and carried out most of the experimental work.
+
+**Provenance.** This repository is a cleaned portfolio version of a university project. The public packaging was created from the final validated notebook: academic submission metadata and personal identifiers were removed. The saved outputs and reported experimental results were preserved unchanged. The public package also exposes the core notebook implementations as importable modules, with only minimal import and context adaptations needed for standalone use. The original development history is not included in this repository.
+
+**AI assistance.** Claude was used during parts of implementation, debugging, review, and documentation. The code, experiments, extracted tests, and reported results were reviewed and validated as part of the project workflow.
+
+## License and Dataset Terms
+
+No repository license has been added yet. Dataset and model usage remains subject to their respective upstream licenses and terms — including MNIST, FashionMNIST, CIFAR10 and STL-10 as distributed by `torchvision`, and the Olivetti faces dataset as distributed by `scikit-learn`.
+
+### src/__init__.py
+```
+"""2D Gaussian splatting with PCA/SVD-based initialization.
+
+Faithful extraction of the validated notebook implementation. Submodules:
+
+  renderer          differentiable rasterizer, parameterization, metrics
+  optimization      fixed-N single-image fitting
+  adaptive_density  prune / clone / split with Adam-state surgery
+  pca_initializer   PCA utilities and the PCA-to-Gaussian predictor
+  evaluation        fair regular-vs-PCA benchmark machinery
+  utils             seeding, paths, image hashing
+"""
+```
+
+### src/adaptive_density.py
+```
+"""Adaptive density control: prune / clone / split with Adam-state surgery.
+
+Faithful extraction from the project notebook (notebooks/gaussian_splatting_2d.ipynb).
+The function bodies are copied verbatim from the notebook cells listed per function;
+algorithms, equations, defaults and numerical behaviour are unchanged.
+"""
+
+import math
+
+import pandas as pd
+import torch
+
+from .renderer import (
+    init_random_raw_gaussians,
+    mse,
+    physical_to_raw_gaussians,
+    psnr_from_mse,
+    raw_to_gaussians,
+    render_gaussians,
+)
+
+
+# --- Adam-state utilities across topology changes (notebook cell 61) ---
+
+
+def extract_adam_row_state(optimizer, param):
+    """Return (exp_avg, exp_avg_sq, step) for `param`, or zero moments if the
+    optimizer has not stepped yet."""
+    st = optimizer.state.get(param, {})
+    if 'exp_avg' in st:
+        exp_avg = st['exp_avg'].detach().clone()
+        exp_avg_sq = st['exp_avg_sq'].detach().clone()
+        step = st.get('step', 0)
+        step = float(step.item()) if torch.is_tensor(step) else float(step)
+    else:
+        exp_avg = torch.zeros_like(param)
+        exp_avg_sq = torch.zeros_like(param)
+        step = 0.0
+    return exp_avg, exp_avg_sq, step
+
+
+def rebuild_adam_with_state(old_optimizer, old_param, new_raw, row_mapping, lr):
+    """Build a new parameter/optimizer for `new_raw`, carrying Adam moments.
+
+    row_mapping[i] is the old row index that new row i inherits its moments from,
+    or None for a newly created Gaussian (which starts from zero moments). The
+    optimizer step counter is preserved so bias-correction stays consistent.
+    """
+    old_exp_avg, old_exp_avg_sq, old_step = extract_adam_row_state(old_optimizer, old_param)
+    new_param = torch.nn.Parameter(new_raw.detach().clone())
+    new_optimizer = torch.optim.Adam([new_param], lr=lr)
+
+    new_exp_avg = torch.zeros_like(new_param)
+    new_exp_avg_sq = torch.zeros_like(new_param)
+    for new_i, old_i in enumerate(row_mapping):
+        if old_i is not None:
+            new_exp_avg[new_i] = old_exp_avg[old_i]
+            new_exp_avg_sq[new_i] = old_exp_avg_sq[old_i]
+
+    state = new_optimizer.state[new_param]
+    state['exp_avg'] = new_exp_avg
+    state['exp_avg_sq'] = new_exp_avg_sq
+    state['step'] = torch.tensor(float(old_step))
+    return new_param, new_optimizer
+
+
+# --- topology update (notebook cell 62) ---
+
+
+def _sample_child_offset(generator, gauss_row, scale_frac):
+    """Deterministic offset (dx, dy) drawn from the Gaussian's oriented covariance."""
+    sx = float(gauss_row[2]); sy = float(gauss_row[3]); th = float(gauss_row[4])
+    u = torch.randn(2, generator=generator)
+    dxl = float(u[0]) * sx * scale_frac
+    dyl = float(u[1]) * sy * scale_frac
+    c, s = math.cos(th), math.sin(th)
+    return c * dxl - s * dyl, s * dxl + c * dyl
+
+
+def adaptive_density_update(raw_param, optimizer, grad_mu_avg, H, W, min_scale, lr,
+                            opacity_threshold, grad_threshold, scale_threshold,
+                            split_factor=1.6, max_N=500, seed=42):
+    """Grow / shrink the Gaussian set from the average physical-centre gradient.
+
+    Returns (new_raw_param, new_optimizer, summary). Surviving Gaussians keep their
+    raw values and Adam moments; clones/splits are appended with fresh moments.
+    """
+    with torch.no_grad():
+        gauss = raw_to_gaussians(raw_param, H, W, min_scale=min_scale)
+    old_raw = raw_param.detach()
+    N = old_raw.shape[0]
+    gen = torch.Generator(device='cpu').manual_seed(int(seed))
+
+    alpha = gauss[:, 8]
+    max_scale = torch.maximum(gauss[:, 2], gauss[:, 3])
+    g = grad_mu_avg.detach().reshape(-1).float()
+    mean_grad = float(g.mean()) if N > 0 else 0.0
+
+    new_rows, mapping = [], []
+    pruned = cloned = split = 0
+
+    for i in range(N):
+        if float(alpha[i]) < opacity_threshold:
+            pruned += 1
+            continue                          # prune: drop this Gaussian
+        # keep the survivor with its exact raw row + Adam moments
+        new_rows.append(old_raw[i:i + 1].clone())
+        mapping.append(i)
+
+        if float(g[i]) > grad_threshold:
+            if float(max_scale[i]) < scale_threshold:
+                # clone: add an offset copy (fresh moments)
+                child = gauss[i:i + 1].clone()
+                dx, dy = _sample_child_offset(gen, gauss[i], scale_frac=0.5)
+                child[0, 0] = float(min(max(float(child[0, 0]) + dx, 0.0), W - 1))
+                child[0, 1] = float(min(max(float(child[0, 1]) + dy, 0.0), H - 1))
+                new_rows.append(physical_to_raw_gaussians(child, H, W, min_scale=min_scale))
+                mapping.append(None)
+                cloned += 1
+            else:
+                # split: replace the survivor by two smaller children (fresh moments)
+                new_rows.pop(); mapping.pop()
+                for _ in range(2):
+                    child = gauss[i:i + 1].clone()
+                    child[0, 2] = child[0, 2] / split_factor
+                    child[0, 3] = child[0, 3] / split_factor
+                    dx, dy = _sample_child_offset(gen, gauss[i], scale_frac=1.0)
+                    child[0, 0] = float(min(max(float(child[0, 0]) + dx, 0.0), W - 1))
+                    child[0, 1] = float(min(max(float(child[0, 1]) + dy, 0.0), H - 1))
+                    new_rows.append(physical_to_raw_gaussians(child, H, W, min_scale=min_scale))
+                    mapping.append(None)
+                split += 1
+
+    if not new_rows:                          # never collapse to zero
+        new_rows.append(old_raw[0:1].clone())
+        mapping.append(0 if N > 0 else None)
+
+    # Enforce the cap: drop newest created rows first, protecting survivors.
+    capped = 0
+    if len(new_rows) > max_N:
+        created = [k for k, m in enumerate(mapping) if m is None]
+        n_drop = len(new_rows) - max_N
+        drop = set(created[-n_drop:]) if n_drop <= len(created) else set(created)
+        if len(drop) < n_drop:
+            survivors = [k for k, m in enumerate(mapping) if m is not None]
+            drop |= set(survivors[len(survivors) - (n_drop - len(drop)):])
+        capped = len(drop)
+        new_rows = [r for k, r in enumerate(new_rows) if k not in drop]
+        mapping = [m for k, m in enumerate(mapping) if k not in drop]
+
+    new_raw = torch.cat(new_rows, dim=0)
+    new_param, new_optimizer = rebuild_adam_with_state(optimizer, raw_param, new_raw, mapping, lr)
+    summary = dict(old_N=N, new_N=int(new_param.shape[0]), pruned=pruned, cloned=cloned,
+                   split=split, capped=capped, mean_grad=mean_grad,
+                   grad_threshold=float(grad_threshold),
+                   opacity_threshold=float(opacity_threshold),
+                   scale_threshold=float(scale_threshold))
+    return new_param, new_optimizer, summary
+
+
+# --- adaptive fitting loop (notebook cell 64) ---
+
+
+def fit_image_adaptive(target, init_N=10, max_N=300, iters=200, lr=0.03, seed=42,
+                       adapt_interval=25, opacity_threshold=0.02, grad_threshold=None,
+                       grad_percentile=75, scale_threshold=4.0, split_factor=1.6,
+                       min_scale=0.5, log_every=10, snapshot_iters=None, device=None,
+                       densify_until=None, densify_until_ratio=None):
+    if device is None:
+        device = target.device if isinstance(target, torch.Tensor) else torch.device('cpu')
+    target = target.to(device=device, dtype=torch.float32)
+    if target.ndim != 3 or target.shape[0] != 3:
+        raise ValueError(f"target must be (3, H, W); got {tuple(target.shape)}")
+    _, H, W = target.shape
+
+    # Densification cutoff: stop adapting after this iteration so the fixed set settles.
+    if densify_until is None and densify_until_ratio is not None:
+        densify_until = int(iters * densify_until_ratio)
+    if densify_until is None:
+        densify_until = iters                      # backward-compatible: adapt through the run
+    if adapt_interval is not None and adapt_interval > 0:
+        densify_until = (densify_until // adapt_interval) * adapt_interval   # align to schedule
+
+    raw_param = torch.nn.Parameter(
+        init_random_raw_gaussians(init_N, H, W, seed=seed, device=device).clone())
+    optimizer = torch.optim.Adam([raw_param], lr=lr)
+    snap_set = {int(s) for s in snapshot_iters} if snapshot_iters else set()
+    snapshots, ellipse_snapshots = {}, {}
+    rows, events = [], []
+
+    def _log(it):
+        with torch.no_grad():
+            g = raw_to_gaussians(raw_param, H, W, min_scale=min_scale)
+            img = render_gaussians(g, H, W, background=None)
+            loss_val = float(mse(img, target))
+        rows.append(dict(iteration=it, loss=loss_val, psnr=psnr_from_mse(loss_val),
+                         N=int(raw_param.shape[0])))
+        return g, img
+
+    g0, img0 = _log(0)
+    if 0 in snap_set:
+        snapshots[0] = img0.detach().cpu().clone()
+        ellipse_snapshots[0] = g0.detach().cpu().clone()
+
+    grad_accum = torch.zeros(raw_param.shape[0], device=device)
+    accum_count = 0
+
+    for it in range(1, iters + 1):
+        optimizer.zero_grad()
+        gaussians = raw_to_gaussians(raw_param, H, W, min_scale=min_scale)
+        gaussians.retain_grad()                       # keep grad of the physical tensor
+        img = render_gaussians(gaussians, H, W, background=None)
+        loss = mse(img, target)
+        loss.backward()
+        with torch.no_grad():
+            mu_grad = gaussians.grad[:, 0:2]          # gradient w.r.t. physical centres mu
+            grad_accum = grad_accum + mu_grad.norm(dim=1)
+            accum_count += 1
+        optimizer.step()
+
+        should_adapt = (adapt_interval is not None and adapt_interval > 0
+                        and it > 0 and it % adapt_interval == 0
+                        and it <= densify_until)
+        if should_adapt:
+            avg_grad = grad_accum / max(accum_count, 1)
+            if grad_threshold is None:
+                gt = float(torch.quantile(avg_grad, grad_percentile / 100.0)) if avg_grad.numel() else 0.0
+            else:
+                gt = float(grad_threshold)
+            raw_param, optimizer, summary = adaptive_density_update(
+                raw_param, optimizer, avg_grad, H, W, min_scale, lr,
+                opacity_threshold, gt, scale_threshold, split_factor, max_N, seed + it)
+            summary['iteration'] = it
+            summary['densify_until'] = densify_until
+            events.append(summary)
+            grad_accum = torch.zeros(raw_param.shape[0], device=device)
+            accum_count = 0
+
+        if (it % log_every == 0) or (it == iters):
+            _log(it)
+        if it in snap_set:
+            with torch.no_grad():
+                g = raw_to_gaussians(raw_param, H, W, min_scale=min_scale)
+                img_s = render_gaussians(g, H, W, background=None)
+            snapshots[it] = img_s.detach().cpu().clone()
+            ellipse_snapshots[it] = g.detach().cpu().clone()
+
+    with torch.no_grad():
+        final_gaussians = raw_to_gaussians(raw_param, H, W, min_scale=min_scale)
+        final_render = render_gaussians(final_gaussians, H, W, background=None)
+
+    history = (pd.DataFrame(rows).drop_duplicates('iteration', keep='last')
+               .sort_values('iteration').reset_index(drop=True))
+    cols = ['iteration', 'densify_until', 'old_N', 'new_N', 'pruned', 'cloned', 'split',
+            'capped', 'mean_grad', 'grad_threshold']
+    density_events = pd.DataFrame(events) if events else pd.DataFrame(columns=cols)
+
+    return dict(final_raw=raw_param.detach(), final_gaussians=final_gaussians.detach(),
+                final_render=final_render.detach(), history=history, snapshots=snapshots,
+                ellipse_snapshots=ellipse_snapshots, density_events=density_events,
+                config=dict(init_N=init_N, max_N=max_N, iters=iters, lr=lr, seed=seed,
+                            adapt_interval=adapt_interval, opacity_threshold=opacity_threshold,
+                            grad_percentile=grad_percentile, scale_threshold=scale_threshold,
+                            split_factor=split_factor, min_scale=min_scale,
+                            densify_until=densify_until))
+```
+
+### src/evaluation.py
+```
+"""Part 5 fair-benchmark machinery: the fairness contract, the two initializers, the pair runner and the speed-up metrics.
+
+Faithful extraction from the project notebook (notebooks/gaussian_splatting_2d.ipynb).
+The function bodies are copied verbatim from the notebook cells listed per function;
+algorithms, equations, defaults and numerical behaviour are unchanged.
+"""
+
+import torch
+
+from .optimization import fit_image_from_raw
+from .pca_initializer import pca_encode
+from .renderer import init_random_raw_gaussians
+from .utils import tensor_image_hash
+
+
+# --- fairness contract (notebook cell 115) ---
+
+
+def verify_part5_fairness(regular_config, pca_config):
+    shared_keys = ['target_hash', 'N', 'renderer', 'optimizer', 'learning_rate', 'iters',
+                   'loss', 'psnr_fn', 'split', 'indices']
+    mismatches = [(k, regular_config.get(k), pca_config.get(k))
+                  for k in shared_keys if regular_config.get(k) != pca_config.get(k)]
+    init_differs = (regular_config.get('init_type') != pca_config.get('init_type'))
+    return dict(fair=(len(mismatches) == 0 and init_differs), mismatches=mismatches,
+                init_differs=init_differs, regular_init=regular_config.get('init_type'),
+                pca_init=pca_config.get('init_type'))
+
+
+# --- initializers, pair runner and metrics (notebook cell 117) ---
+
+
+def get_regular_initial_raw(target, N, seed=42, device=None):
+    """Random raw Gaussian initialization (regular splatting)."""
+    device = device or (target.device if isinstance(target, torch.Tensor) else torch.device('cpu'))
+    _, H, W = target.shape
+    return init_random_raw_gaussians(N, H, W, seed=seed, device=device)
+
+
+def get_pca_initial_raw(target, dataset_name, part4_artifacts, device=None):
+    """Predictor-produced raw Gaussian initialization (PCA splatting). No optimization."""
+    art = part4_artifacts[dataset_name]
+    device = device or (target.device if isinstance(target, torch.Tensor) else torch.device('cpu'))
+    _, H, W = target.shape
+    z = pca_encode(target.unsqueeze(0), art['pca'], art['K_model']).to(device)
+    z = (z - art['z_mean']) / art['z_std']
+    with torch.no_grad():
+        raw = art['model'](z)                      # (1, N, 9) raw parameters
+    return raw[0].detach()
+
+
+def run_part5_pair(target, dataset_name, regular_init_raw, pca_init_raw, iters, lr,
+                   log_every=25, device=None):
+    """Run the regular and PCA branches through the same optimizer and collect metrics."""
+    regular = fit_image_from_raw(target, regular_init_raw, iters, lr, log_every, device)
+    pca = fit_image_from_raw(target, pca_init_raw, iters, lr, log_every, device)
+    _fp = lambda r: float(r['history'].iloc[-1]['psnr'])
+    _ip = lambda r: float(r['history'].iloc[0]['psnr'])
+    _fl = lambda r: float(r['history'].iloc[-1]['loss'])
+    fairness = dict(dataset=dataset_name, N=int(regular_init_raw.shape[0]), iters=iters, lr=lr,
+                    renderer='render_gaussians', optimizer='Adam', loss='pixel MSE',
+                    target_hash=tensor_image_hash(target))
+    return dict(regular=regular, pca=pca, fairness=fairness,
+                initial_psnr=dict(regular=_ip(regular), pca=_ip(pca)),
+                final_psnr=dict(regular=_fp(regular), pca=_fp(pca)),
+                final_loss=dict(regular=_fl(regular), pca=_fl(pca)),
+                history=dict(regular=regular['history'], pca=pca['history']))
+
+
+def iterations_to_reach(history, psnr_threshold):
+    """First iteration where PSNR >= threshold, else None."""
+    for _, row in history.iterrows():
+        if float(row['psnr']) >= psnr_threshold:
+            return int(row['iteration'])
+    return None
+
+
+def compute_speedup_metrics(regular_history, pca_history):
+    """Threshold = regular final PSNR; how many iterations PCA needs to match it."""
+    threshold = float(regular_history.iloc[-1]['psnr'])
+    reg_iters = iterations_to_reach(regular_history, threshold)
+    if reg_iters is None:
+        reg_iters = int(regular_history.iloc[-1]['iteration'])
+    pca_iters = iterations_to_reach(pca_history, threshold)
+    if pca_iters is None:
+        return dict(threshold=round(threshold, 2), regular_iters_to_threshold=reg_iters,
+                    pca_iters_to_threshold=None, speedup_ratio=None,
+                    note='PCA did not reach the regular final PSNR within the budget')
+    speedup = (reg_iters / pca_iters) if pca_iters > 0 else None
+    return dict(threshold=round(threshold, 2), regular_iters_to_threshold=reg_iters,
+                pca_iters_to_threshold=pca_iters,
+                speedup_ratio=(round(speedup, 2) if speedup is not None else None), note='')
+
+
+def make_error_map(target, reconstruction):
+    """Per-pixel absolute error averaged over channels -> (H, W)."""
+    t = target.detach().to('cpu', torch.float32)
+    r = reconstruction.detach().to('cpu', torch.float32)
+    return (t - r).abs().mean(dim=0)
+```
+
+### src/optimization.py
+```
+"""Fixed-N single-image optimization engines (pixel-MSE through the renderer).
+
+Faithful extraction from the project notebook (notebooks/gaussian_splatting_2d.ipynb).
+The function bodies are copied verbatim from the notebook cells listed per function;
+algorithms, equations, defaults and numerical behaviour are unchanged.
+"""
+
+import pandas as pd
+import torch
+
+from .renderer import (
+    init_random_raw_gaussians,
+    mse,
+    psnr_from_mse,
+    raw_to_gaussians,
+    render_gaussians,
+)
+
+
+# --- fixed-N optimizer (notebook cell 34) ---
+
+
+def fit_image(target, N, iters, lr, seed=42, init_raw=None, log_every=10,
+              snapshot_iters=None, min_scale=0.5, device=None):
+    """Optimize N Gaussians to reconstruct a target image by pixel-MSE gradient descent.
+
+    Args:
+        target: (3, H, W) tensor in [0, 1].
+        N: number of Gaussians (ignored if init_raw is given, which sets N).
+        iters: number of optimization steps.
+        lr: Adam learning rate.
+        seed: seed for the random initialization when init_raw is None.
+        init_raw: optional (N, 9) raw tensor to start from.
+        log_every: record loss/PSNR every this many steps (plus iter 0 and the last).
+        snapshot_iters: iterable of iterations at which to store the rendered image.
+        min_scale: scale floor passed to raw_to_gaussians.
+        device: compute device; defaults to the target's device or CPU.
+
+    Returns:
+        dict with final_raw, final_gaussians, final_render, history (DataFrame),
+        snapshots (dict iter -> image) and config.
+    """
+    if device is None:
+        device = target.device if isinstance(target, torch.Tensor) else torch.device('cpu')
+    target = target.to(device=device, dtype=torch.float32)
+    if target.ndim != 3 or target.shape[0] != 3:
+        raise ValueError(f"target must be (3, H, W); got {tuple(target.shape)}")
+    _, H, W = target.shape
+
+    if init_raw is None:
+        raw_init = init_random_raw_gaussians(N, H, W, seed=seed, device=device)
+    else:
+        raw_init = init_raw.detach().to(device=device, dtype=torch.float32).clone()
+        N = raw_init.shape[0]
+    raw = raw_init.clone().requires_grad_(True)
+
+    optimizer = torch.optim.Adam([raw], lr=lr)
+    snap_set = {int(s) for s in snapshot_iters} if snapshot_iters else set()
+    snapshots = {}
+    rows = []
+
+    def _render_now():
+        g = raw_to_gaussians(raw, H, W, min_scale=min_scale)
+        return render_gaussians(g, H, W, background=None)
+
+    # Iteration 0: the initialization, before any optimizer step.
+    with torch.no_grad():
+        img0 = _render_now()
+        loss0 = float(mse(img0, target))
+    rows.append(dict(iteration=0, loss=loss0, psnr=psnr_from_mse(loss0)))
+    if 0 in snap_set:
+        snapshots[0] = img0.detach().cpu().clone()
+
+    for it in range(1, iters + 1):
+        optimizer.zero_grad()
+        g = raw_to_gaussians(raw, H, W, min_scale=min_scale)
+        img = render_gaussians(g, H, W, background=None)
+        loss = mse(img, target)
+        loss.backward()
+        optimizer.step()
+
+        need_log = (it % log_every == 0) or (it == iters)
+        need_snap = it in snap_set
+        if need_log or need_snap:
+            with torch.no_grad():
+                img_now = _render_now()
+                loss_now = float(mse(img_now, target))
+            if need_log:
+                rows.append(dict(iteration=it, loss=loss_now, psnr=psnr_from_mse(loss_now)))
+            if need_snap:
+                snapshots[it] = img_now.detach().cpu().clone()
+
+    with torch.no_grad():
+        final_gaussians = raw_to_gaussians(raw, H, W, min_scale=min_scale)
+        final_render = render_gaussians(final_gaussians, H, W, background=None)
+
+    history = (pd.DataFrame(rows)
+               .drop_duplicates(subset='iteration', keep='last')
+               .sort_values('iteration')
+               .reset_index(drop=True))
+
+    return dict(
+        final_raw=raw.detach(),
+        final_gaussians=final_gaussians.detach(),
+        final_render=final_render.detach(),
+        history=history,
+        snapshots=snapshots,
+        config=dict(N=N, iters=iters, lr=lr, seed=seed, min_scale=min_scale),
+    )
+
+
+# --- the single optimizer shared by both Part 5 branches (notebook cell 117) ---
+
+
+def fit_image_from_raw(target, init_raw, iters, lr, log_every=25, device=None, min_scale=0.5):
+    """Optimize raw Gaussian parameters from a given initialization (the ONLY optimizer
+    used by both the regular and PCA branches)."""
+    if device is None:
+        device = target.device if isinstance(target, torch.Tensor) else torch.device('cpu')
+    target = target.to(device=device, dtype=torch.float32)
+    _, H, W = target.shape
+    raw = torch.nn.Parameter(init_raw.detach().to(device=device, dtype=torch.float32).clone())
+    optimizer = torch.optim.Adam([raw], lr=lr)
+
+    def _render():
+        return render_gaussians(raw_to_gaussians(raw, H, W, min_scale=min_scale), H, W, background=None)
+
+    with torch.no_grad():
+        img0 = _render(); loss0 = float(mse(img0, target))
+    initial_render = img0.detach().cpu().clone()
+    rows = [dict(iteration=0, loss=loss0, psnr=psnr_from_mse(loss0))]
+    for it in range(1, iters + 1):
+        optimizer.zero_grad()
+        loss = mse(_render(), target)
+        loss.backward()
+        optimizer.step()
+        if (it % log_every == 0) or (it == iters):
+            with torch.no_grad():
+                lv = float(mse(_render(), target))
+            rows.append(dict(iteration=it, loss=lv, psnr=psnr_from_mse(lv)))
+    with torch.no_grad():
+        final_gaussians = raw_to_gaussians(raw, H, W, min_scale=min_scale)
+        final_render = render_gaussians(final_gaussians, H, W, background=None)
+    history = (pd.DataFrame(rows).drop_duplicates('iteration', keep='last')
+               .sort_values('iteration').reset_index(drop=True))
+    return dict(final_raw=raw.detach(), final_gaussians=final_gaussians.detach(),
+                final_render=final_render.detach(), history=history,
+                initial_render=initial_render,
+                config=dict(iters=iters, lr=lr, min_scale=min_scale, N=int(raw.shape[0])))
+```
+
+### src/pca_initializer.py
+```
+"""PCA/SVD utilities and the PCA-to-Gaussian predictor trained through the renderer.
+
+Faithful extraction from the project notebook (notebooks/gaussian_splatting_2d.ipynb).
+The function bodies are copied verbatim from the notebook cells listed per function;
+algorithms, equations, defaults and numerical behaviour are unchanged.
+"""
+
+import math
+
+import numpy as np
+import pandas as pd
+import torch
+
+from .renderer import (
+    inverse_sigmoid,
+    inverse_softplus,
+    mse,
+    psnr_from_mse,
+    raw_to_gaussians,
+    render_gaussians,
+)
+from .utils import set_seed
+
+# Predictor hidden widths. In the notebook this came from
+# PART4_CONFIG['predictor_hidden'] = [256, 512]; it is a module default here so the
+# functions take no notebook globals.
+DEFAULT_PREDICTOR_HIDDEN = (256, 512)
+
+
+# --- PCA utilities (notebook cell 88) ---
+
+
+def flatten_images(images):
+    """(B, C, H, W) -> (B, D) with D = C*H*W."""
+    if images.ndim != 4:
+        raise ValueError(f"expected B x C x H x W; got {tuple(images.shape)}")
+    return images.reshape(images.shape[0], -1)
+
+
+def fit_pca_torch(images, center=True, method='exact', q=None, niter=6, threshold=0.90):
+    """Fit PCA on (B, C, H, W) images.
+
+    method='exact'   : reduced (thin) SVD, all min(B, D) components.
+    method='lowrank' : torch.svd_lowrank with rank q, for very wide matrices.
+
+    Ratios are normalised by the *true* total variance (trace of the covariance),
+    so with a low-rank fit the cumulative curve need not reach 1.0; reached_threshold
+    reports honestly whether the cumulative variance actually crosses the threshold.
+    """
+    X = flatten_images(images).to(torch.float32)               # (B, D)
+    B, D = X.shape
+    mean = X.mean(dim=0) if center else torch.zeros(D, dtype=X.dtype, device=X.device)
+    Xc = X - mean
+    total_variance = float(Xc.pow(2).sum() / max(B - 1, 1))    # trace of covariance
+    if method == 'lowrank':
+        qq = int(min(q or 512, min(B, D)))
+        _U, S, V = torch.svd_lowrank(Xc, q=qq, niter=niter)    # V: (D, qq)
+        components = V.t().contiguous()                        # (qq, D)
+    else:
+        _U, S, Vh = torch.linalg.svd(Xc, full_matrices=False)  # Vh: (R, D), R = min(B, D)
+        components = Vh
+    explained_variance = (S ** 2) / max(B - 1, 1)
+    explained_variance_ratio = explained_variance / (total_variance + 1e-12)
+    cumulative = torch.cumsum(explained_variance_ratio, dim=0)
+    reached_threshold = bool(cumulative.numel() and float(cumulative[-1]) >= threshold)
+    return dict(mean=mean, components=components, singular_values=S,
+                explained_variance=explained_variance,
+                explained_variance_ratio=explained_variance_ratio,
+                cumulative_explained_variance=cumulative,
+                image_shape=tuple(images.shape[1:]), num_samples=B, flat_dim=D,
+                method=method, total_variance=total_variance, reached_threshold=reached_threshold)
+
+
+def choose_k_for_variance(cumulative, threshold=0.90):
+    """Smallest K (a 1-based count) whose cumulative explained variance >= threshold."""
+    cum = cumulative.detach().cpu()
+    hit = torch.nonzero(cum >= threshold, as_tuple=False)
+    return int(cum.numel()) if hit.numel() == 0 else int(hit[0].item()) + 1
+
+
+def pca_encode(images, pca, K):
+    """(B, C, H, W) -> (B, K) coefficients in the top-K PCA subspace."""
+    X = flatten_images(images).to(pca['mean'].dtype).to(pca['mean'].device)
+    Xc = X - pca['mean']
+    return Xc @ pca['components'][:K].t()                       # (B, K)
+
+
+def pca_decode(z, pca, K, clamp=True):
+    """(B, K) coefficients -> (B, C, H, W) rank-K reconstruction."""
+    Xrec = z[:, :K] @ pca['components'][:K] + pca['mean']       # (B, D)
+    C, H, W = pca['image_shape']
+    imgs = Xrec.reshape(-1, C, H, W)
+    return imgs.clamp(0.0, 1.0) if clamp else imgs
+
+
+# --- predictor, batched rendering, light training (notebook cell 92) ---
+
+
+class PCAToGaussianPredictor(torch.nn.Module):
+    """MLP mapping a K_model PCA vector to raw parameters of N Gaussians."""
+    def __init__(self, K_model, N_gaussians, hidden=(256, 512)):
+        super().__init__()
+        h1, h2 = hidden
+        self.N = int(N_gaussians)
+        self.net = torch.nn.Sequential(
+            torch.nn.Linear(K_model, h1), torch.nn.ReLU(),
+            torch.nn.Linear(h1, h2), torch.nn.ReLU(),
+            torch.nn.Linear(h2, 9 * self.N))
+
+    def forward(self, z):
+        raw = self.net(z)                       # (B, 9N)
+        return raw.reshape(z.shape[0], self.N, 9)   # (B, N, 9) raw parameters
+
+
+def predict_gaussians_from_pca(model, z, H, W, min_scale=0.5):
+    """(B, K) -> (B, N, 9) physical Gaussians via the shared raw_to_gaussians map."""
+    raw = model(z)                              # (B, N, 9) raw
+    phys = [raw_to_gaussians(raw[b], H, W, min_scale=min_scale) for b in range(raw.shape[0])]
+    return torch.stack(phys, dim=0)             # (B, N, 9) physical
+
+
+def render_gaussian_batch(gaussian_batch, H, W, background=None):
+    """(B, N, 9) physical Gaussians -> (B, 3, H, W) rendered images (differentiable)."""
+    imgs = [render_gaussians(gaussian_batch[b], H, W, background=background)
+            for b in range(gaussian_batch.shape[0])]
+    return torch.stack(imgs, dim=0)
+
+
+def train_pca_predictor_light(images, K_model, N_gaussians, iters=80, lr=1e-3,
+                              batch_size=8, seed=42, device=None,
+                              hidden=DEFAULT_PREDICTOR_HIDDEN):
+    """Train the predictor through the renderer on pixel-reconstruction loss only."""
+    device = device or torch.device('cpu')
+    images = images.to(device=device, dtype=torch.float32)
+    B, C, H, W = images.shape
+    set_seed(seed)
+
+    pca = fit_pca_torch(images, center=True)
+    z_all = pca_encode(images, pca, K_model).to(device)                  # (B, K_model)
+    z_mean = z_all.mean(dim=0, keepdim=True)
+    z_std = z_all.std(dim=0, keepdim=True) + 1e-6
+    z_norm = (z_all - z_mean) / z_std                                    # standardized coefficients
+
+    model = PCAToGaussianPredictor(K_model, N_gaussians,
+                                   hidden=tuple(hidden)).to(device)
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+    gen = torch.Generator().manual_seed(seed)
+
+    def _eval_all():
+        with torch.no_grad():
+            g = predict_gaussians_from_pca(model, z_norm, H, W)
+            rend = render_gaussian_batch(g, H, W)
+            loss_val = float(mse(rend, images))
+        return loss_val, psnr_from_mse(loss_val)
+
+    rows = []
+    l0, p0 = _eval_all()
+    rows.append(dict(iteration=0, loss=l0, psnr=p0))
+    for it in range(1, iters + 1):
+        idx = torch.randperm(B, generator=gen)[:batch_size]
+        z_b, target_b = z_norm[idx], images[idx]
+        optimizer.zero_grad()
+        g_b = predict_gaussians_from_pca(model, z_b, H, W)
+        rend_b = render_gaussian_batch(g_b, H, W)
+        loss = mse(rend_b, target_b)             # rendered-image MSE ONLY (no Gaussian labels)
+        loss.backward()
+        optimizer.step()
+        if (it % max(1, iters // 10) == 0) or (it == iters):
+            lv, pv = _eval_all()
+            rows.append(dict(iteration=it, loss=lv, psnr=pv))
+
+    history = (pd.DataFrame(rows).drop_duplicates('iteration', keep='last')
+               .sort_values('iteration').reset_index(drop=True))
+    with torch.no_grad():
+        recons = render_gaussian_batch(predict_gaussians_from_pca(model, z_norm, H, W), H, W).detach().cpu()
+    return dict(model=model, pca=pca, z_mean=z_mean.detach(), z_std=z_std.detach(),
+                history=history, reconstructions=recons,
+                config=dict(K_model=K_model, N_gaussians=N_gaussians, iters=iters, lr=lr,
+                            batch_size=batch_size, seed=seed, H=H, W=W))
+
+
+# --- engineered output-bias init and full training (notebook cell 96) ---
+
+
+def initialize_predictor_output_bias(model, H, W, N_gaussians, min_scale=0.5,
+                                     mean_color=None, alpha=0.45, weight_scale=0.01, seed=42):
+    """Set the final-layer bias so the initial raw output maps to a sensible layout."""
+    N = int(N_gaussians)
+    ncol = int(math.ceil(math.sqrt(N)))
+    nrow = int(math.ceil(N / ncol))
+    ux, uy = [], []
+    for r in range(nrow):
+        for c in range(ncol):
+            if len(ux) < N:
+                ux.append((c + 0.5) / ncol)
+                uy.append((r + 0.5) / nrow)
+    ux = torch.tensor(ux).clamp(1e-3, 1 - 1e-3)
+    uy = torch.tensor(uy).clamp(1e-3, 1 - 1e-3)
+
+    target_scale = max(1.0, 0.5 * min(H, W) / math.sqrt(max(N, 1)))
+    if mean_color is None:
+        mean_color = (0.5, 0.5, 0.5)
+    mc = [float(min(max(v, 1e-3), 1 - 1e-3)) for v in mean_color]
+
+    rx = inverse_sigmoid(ux)
+    ry = inverse_sigmoid(uy)
+    rs = float(inverse_softplus(torch.tensor(max(target_scale - min_scale, 1e-3))))
+    rsx = torch.full((N,), rs)
+    rsy = torch.full((N,), rs)
+    rtheta = torch.zeros(N)
+    rr = inverse_sigmoid(torch.full((N,), mc[0]))
+    rg = inverse_sigmoid(torch.full((N,), mc[1]))
+    rb = inverse_sigmoid(torch.full((N,), mc[2]))
+    ralpha = inverse_sigmoid(torch.full((N,), float(min(max(alpha, 1e-3), 1 - 1e-3))))
+    raw_init = torch.stack([rx, ry, rsx, rsy, rtheta, rr, rg, rb, ralpha], dim=1).reshape(-1)  # (9N,)
+
+    last = model.net[-1]                     # final Linear(hidden, 9N)
+    with torch.no_grad():
+        last.bias.copy_(raw_init.to(last.bias.device, last.bias.dtype))
+        last.weight.mul_(weight_scale)       # shrink so first outputs ~ bias, still learnable
+    return model
+
+
+def train_pca_predictor_full(images, pca, K_model, N_gaussians, iters, lr, batch_size, seed,
+                             device=None, engineered_init=True, mean_color=None, val_images=None,
+                             hidden=DEFAULT_PREDICTOR_HIDDEN):
+    """Train the predictor through the renderer (pixel-MSE only) using a supplied PCA."""
+    device = device or torch.device('cpu')
+    images = images.to(device=device, dtype=torch.float32)
+    B, C, H, W = images.shape
+    set_seed(seed)
+
+    z_all = pca_encode(images, pca, K_model).to(device)
+    z_mean = z_all.mean(dim=0, keepdim=True)
+    z_std = z_all.std(dim=0, keepdim=True) + 1e-6
+    z_norm = (z_all - z_mean) / z_std
+
+    model = PCAToGaussianPredictor(K_model, N_gaussians,
+                                   hidden=tuple(hidden)).to(device)
+    if engineered_init:
+        if mean_color is None:
+            mean_color = tuple(float(v) for v in images.mean(dim=(0, 2, 3)))
+        initialize_predictor_output_bias(model, H, W, N_gaussians, mean_color=mean_color)
+
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+    gen = torch.Generator().manual_seed(seed)
+
+    def _eval(imgs, zn):
+        with torch.no_grad():
+            rend = render_gaussian_batch(predict_gaussians_from_pca(model, zn, H, W), H, W)
+            loss_val = float(mse(rend, imgs))
+        return loss_val, psnr_from_mse(loss_val)
+
+    rows = []
+    l0, p0 = _eval(images, z_norm)
+    rows.append(dict(iteration=0, loss=l0, psnr=p0))
+    for it in range(1, iters + 1):
+        idx = torch.randperm(B, generator=gen)[:batch_size]
+        optimizer.zero_grad()
+        g_b = predict_gaussians_from_pca(model, z_norm[idx], H, W)
+        rend_b = render_gaussian_batch(g_b, H, W)
+        loss = mse(rend_b, images[idx])           # rendered-image MSE ONLY (no Gaussian labels)
+        loss.backward()
+        optimizer.step()
+        if (it % max(1, iters // 10) == 0) or (it == iters):
+            lv, pv = _eval(images, z_norm)
+            rows.append(dict(iteration=it, loss=lv, psnr=pv))
+    history = (pd.DataFrame(rows).drop_duplicates('iteration', keep='last')
+               .sort_values('iteration').reset_index(drop=True))
+
+    val = None
+    if val_images is not None:
+        val_images = val_images.to(device=device, dtype=torch.float32)
+        z_val = (pca_encode(val_images, pca, K_model).to(device) - z_mean) / z_std
+        with torch.no_grad():
+            rend_v = render_gaussian_batch(predict_gaussians_from_pca(model, z_val, H, W), H, W)
+            per = [psnr_from_mse(float(mse(rend_v[i:i + 1], val_images[i:i + 1])))
+                   for i in range(val_images.shape[0])]
+        val = dict(psnr_mean=float(np.mean(per)), psnr_std=float(np.std(per)),
+                   recons=rend_v.detach().cpu(), targets=val_images.detach().cpu(), z_norm=z_val.detach())
+
+    return dict(model=model, pca=pca, z_mean=z_mean.detach(), z_std=z_std.detach(),
+                history=history, val=val,
+                config=dict(K_model=K_model, N_gaussians=N_gaussians, iters=iters, lr=lr,
+                            batch_size=batch_size, seed=seed, H=H, W=W))
+```
+
+### src/renderer.py
+```
+"""Differentiable 2D Gaussian rasterizer, parameterization and image metrics.
+
+Faithful extraction from the project notebook (notebooks/gaussian_splatting_2d.ipynb).
+The function bodies are copied verbatim from the notebook cells listed per function;
+algorithms, equations, defaults and numerical behaviour are unchanged.
+"""
+
+import math
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+try:  # soft import, mirroring the notebook
+    from PIL import Image
+    _PIL_OK = True
+except ImportError:  # pragma: no cover
+    Image = None
+    _PIL_OK = False
+
+
+# --- image helpers and metrics (notebook cell 10) ---
+
+
+def ensure_chw_float01(img) -> torch.Tensor:
+    """Return a float32 tensor of shape (C, H, W) with values in [0, 1].
+
+    Accepts torch.Tensor / numpy.ndarray of shape (H, W), (C, H, W) or (H, W, C),
+    or a PIL image. Values above 1.5 are assumed to be in [0, 255] and rescaled.
+    """
+    if _PIL_OK and isinstance(img, Image.Image):
+        arr = np.asarray(img)
+    elif isinstance(img, np.ndarray):
+        arr = img
+    elif isinstance(img, torch.Tensor):
+        arr = img.detach().cpu().numpy()
+    else:
+        raise TypeError(f"Unsupported image type: {type(img)}")
+
+    if arr.ndim == 2:
+        arr = arr[None, ...]  # (H, W) -> (1, H, W)
+    elif arr.ndim == 3:
+        # Heuristic: last dim is channels only if it is 1/3/4 and the first dim is not.
+        if arr.shape[-1] in (1, 3, 4) and arr.shape[0] not in (1, 3, 4):
+            arr = np.transpose(arr, (2, 0, 1))
+    else:
+        raise ValueError(f"Expected 2D or 3D image, got shape {arr.shape}")
+
+    t = torch.as_tensor(arr, dtype=torch.float32)
+    if t.max() > 1.5:
+        t = t / 255.0
+    return t.clamp_(0.0, 1.0)
+
+
+def grayscale_to_rgb(x: torch.Tensor) -> torch.Tensor:
+    """Duplicate a single-channel (C, H, W) tensor to three channels.
+
+    Three-channel input is returned unchanged so callers can apply the helper
+    uniformly across grayscale and colour datasets.
+    """
+    if x.ndim != 3:
+        raise ValueError(f"Expected (C, H, W); got shape {tuple(x.shape)}")
+    if x.shape[0] == 1:
+        return x.expand(3, -1, -1).contiguous()
+    if x.shape[0] == 3:
+        return x
+    raise ValueError(f"Expected C in {{1, 3}}, got C={x.shape[0]}")
+
+
+def mse(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    """Mean-squared error between two tensors of matching shape."""
+    if pred.shape != target.shape:
+        raise ValueError(f"Shape mismatch: {tuple(pred.shape)} vs {tuple(target.shape)}")
+    return (pred - target).pow(2).mean()
+
+
+def psnr_from_mse(mse_value, eps: float = 1e-12) -> float:
+    """PSNR in dB from a mean-squared error, assuming images in [0, 1] (MAX = 1)."""
+    if isinstance(mse_value, torch.Tensor):
+        mse_value = mse_value.item()
+    return -10.0 * math.log10(max(float(mse_value), eps))
+
+
+def psnr(pred: torch.Tensor, target: torch.Tensor) -> float:
+    """PSNR in dB, computed directly from prediction and target tensors."""
+    return psnr_from_mse(mse(pred, target))
+
+
+# --- renderer (notebook cell 20) ---
+
+
+def compute_conic(scales, theta, eps=1e-6):
+    """Closed-form inverse-covariance conic (a, b, c) from oriented scales.
+
+    Args:
+        scales: (N, 2) tensor of positive physical scales (s_x, s_y).
+        theta:  (N,)   tensor of rotation angles in radians.
+        eps:    floor on the scales for numerical stability.
+
+    Returns:
+        (N, 3) tensor whose columns are (a, b, c), the three distinct entries of
+        the symmetric inverse covariance Sigma^{-1} = [[a, b], [b, c]].
+    """
+    sx = scales[:, 0].clamp_min(eps)
+    sy = scales[:, 1].clamp_min(eps)
+    inv_sx2 = 1.0 / (sx * sx)
+    inv_sy2 = 1.0 / (sy * sy)
+    cos_t = torch.cos(theta)
+    sin_t = torch.sin(theta)
+    cos2 = cos_t * cos_t
+    sin2 = sin_t * sin_t
+    a = cos2 * inv_sx2 + sin2 * inv_sy2
+    b = cos_t * sin_t * (inv_sx2 - inv_sy2)
+    c = sin2 * inv_sx2 + cos2 * inv_sy2
+    return torch.stack([a, b, c], dim=-1)
+
+
+def gaussian_kernel_2d(centers, scales, theta, H, W, device=None, dtype=None):
+    """Evaluate the unnormalized 2D Gaussian kernel of every primitive on the grid.
+
+    Pixel coordinates run over x in [0, W-1] and y in [0, H-1]. The kernel is the
+    exponential of the negative half Mahalanobis form, so it equals 1 at a centre
+    that lies exactly on a pixel.
+
+    Args:
+        centers: (N, 2) tensor of centres (x, y).
+        scales:  (N, 2) tensor of scales (s_x, s_y).
+        theta:   (N,)   tensor of rotation angles.
+        H, W:    output height and width.
+
+    Returns:
+        (N, H, W) tensor of kernel values in (0, 1].
+    """
+    if device is None:
+        device = centers.device
+    if dtype is None:
+        dtype = centers.dtype
+
+    conic = compute_conic(scales, theta)          # (N, 3)
+    a = conic[:, 0].view(-1, 1, 1)
+    b = conic[:, 1].view(-1, 1, 1)
+    c = conic[:, 2].view(-1, 1, 1)
+
+    ys = torch.arange(H, device=device, dtype=dtype)
+    xs = torch.arange(W, device=device, dtype=dtype)
+    grid_y, grid_x = torch.meshgrid(ys, xs, indexing='ij')   # (H, W) each
+    grid_x = grid_x.unsqueeze(0)                             # (1, H, W)
+    grid_y = grid_y.unsqueeze(0)
+
+    dx = grid_x - centers[:, 0].view(-1, 1, 1)
+    dy = grid_y - centers[:, 1].view(-1, 1, 1)
+
+    exponent = -0.5 * (a * dx * dx + 2.0 * b * dx * dy + c * dy * dy)
+    return torch.exp(exponent)
+
+
+def render_gaussians(gaussians, H, W, background=None):
+    """Alpha-composite N Gaussians front-to-back into a 3 x H x W image.
+
+    Args:
+        gaussians: (N, 9) tensor in physical parameter space, columns
+                   [x, y, s_x, s_y, theta, r, g, b, alpha].
+        H, W:      output resolution.
+        background: None (black), a length-3 colour, or a (3, H, W) image.
+
+    Returns:
+        (3, H, W) rendered image, values approximately in [0, 1].
+    """
+    device = gaussians.device
+    dtype = gaussians.dtype
+    N = gaussians.shape[0]
+
+    centers = gaussians[:, 0:2]
+    scales = gaussians[:, 2:4]
+    theta = gaussians[:, 4]
+    colors = gaussians[:, 5:8]        # (N, 3)
+    alpha = gaussians[:, 8]           # (N,)
+
+    G = gaussian_kernel_2d(centers, scales, theta, H, W, device=device, dtype=dtype)  # (N, H, W)
+    w = alpha.view(-1, 1, 1) * G                                                      # (N, H, W)
+    # Clamp the per-Gaussian weight into [0, 1]. For valid physical parameters
+    # (alpha in [0, 1], G in (0, 1]) this is already satisfied, so the clamp is an
+    # identity on the forward pass and does not distort gradients; it only guards
+    # the cumulative-product transmittance if a caller passes out-of-range values.
+    w = w.clamp(0.0, 1.0)
+
+    one_minus = 1.0 - w                                       # (N, H, W)
+    cumprod = torch.cumprod(one_minus, dim=0)                 # inclusive prod_{j<=i}
+    ones = torch.ones(1, H, W, device=device, dtype=dtype)
+    # Exclusive transmittance T_i = prod_{j<i}(1 - w_j); T_0 = 1.
+    T = torch.cat([ones, cumprod[:-1]], dim=0)                # (N, H, W)
+
+    weighted = (w * T).unsqueeze(1)                           # (N, 1, H, W)
+    image = (colors.view(N, 3, 1, 1) * weighted).sum(dim=0)   # (3, H, W)
+
+    if background is None:
+        background = torch.zeros(3, device=device, dtype=dtype)
+    bg = background if isinstance(background, torch.Tensor) else torch.as_tensor(
+        background, device=device, dtype=dtype)
+    if bg.ndim == 1:
+        bg = bg.view(3, 1, 1)
+    T_bg = cumprod[-1].unsqueeze(0)                           # (1, H, W) = T_{N+1}
+    image = image + bg * T_bg
+    return image
+
+
+def make_gaussians(x, y, sx, sy, theta, r, g, b, alpha,
+                   device=None, dtype=torch.float32, requires_grad=False):
+    """Build an (N, 9) Gaussian tensor from per-parameter scalars or lists.
+
+    Scalars are broadcast to the common length so a single call can mix constant
+    columns (e.g. one theta) with per-Gaussian columns.
+    """
+    cols = [x, y, sx, sy, theta, r, g, b, alpha]
+    tens = [torch.as_tensor(v, dtype=dtype, device=device).reshape(-1) for v in cols]
+    N = max(t.numel() for t in tens)
+    fixed = []
+    for t in tens:
+        if t.numel() == 1:
+            t = t.expand(N)
+        elif t.numel() != N:
+            raise ValueError(f"Column length {t.numel()} is incompatible with N={N}.")
+        fixed.append(t)
+    out = torch.stack(fixed, dim=1).contiguous()
+    if requires_grad:
+        out.requires_grad_(True)
+    return out
+
+
+# --- raw <-> physical parameterization (notebook cells 32 and 60) ---
+
+
+def inverse_sigmoid(x, eps=1e-6):
+    """Logit: inverse of torch.sigmoid, for x in (0, 1)."""
+    x = torch.as_tensor(x, dtype=torch.float32)
+    x = x.clamp(eps, 1.0 - eps)
+    return torch.log(x) - torch.log1p(-x)
+
+
+def inverse_softplus(y, eps=1e-6):
+    """Inverse of softplus: returns a with softplus(a) = y, for y > 0."""
+    y = torch.as_tensor(y, dtype=torch.float32)
+    y = y.clamp_min(eps)
+    return torch.log(torch.expm1(y))
+
+
+def raw_to_gaussians(raw, H, W, min_scale=0.5):
+    """Map an (N, 9) unconstrained raw tensor to (N, 9) physical Gaussians.
+
+    Columns of both raw and output follow [x, y, sx, sy, theta, r, g, b, alpha].
+    Built by stacking columns (no in-place writes) so autograd flows cleanly.
+    """
+    x = torch.sigmoid(raw[:, 0]) * (W - 1)
+    y = torch.sigmoid(raw[:, 1]) * (H - 1)
+    sx = F.softplus(raw[:, 2]) + min_scale
+    sy = F.softplus(raw[:, 3]) + min_scale
+    theta = raw[:, 4]
+    r = torch.sigmoid(raw[:, 5])
+    g = torch.sigmoid(raw[:, 6])
+    b = torch.sigmoid(raw[:, 7])
+    alpha = torch.sigmoid(raw[:, 8])
+    return torch.stack([x, y, sx, sy, theta, r, g, b, alpha], dim=1)
+
+
+def init_random_raw_gaussians(N, H, W, seed=42, init_scale=None,
+                              device=None, dtype=torch.float32):
+    """Random but sensible raw initialization.
+
+    Centres are spread across the image, scales start a few pixels wide
+    (proportional to image size / sqrt(N) unless init_scale is given), rotations
+    are uniform, colours sit around mid-grey and opacities around 0.5. The raw
+    values are obtained by inverting the activations so the physical starting
+    point is controlled rather than arbitrary.
+    """
+    device = device or torch.device('cpu')
+    gen = torch.Generator(device='cpu').manual_seed(int(seed))
+    randn = lambda n: torch.randn(n, generator=gen, dtype=dtype)
+    rand = lambda n: torch.rand(n, generator=gen, dtype=dtype)
+
+    # Centres spread over the interior of the image.
+    ux = 0.05 + 0.90 * rand(N)
+    uy = 0.05 + 0.90 * rand(N)
+    rx = inverse_sigmoid(ux)
+    ry = inverse_sigmoid(uy)
+
+    # Scales: default target a few pixels wide, scaled to the image and count.
+    min_scale = 0.5
+    if init_scale is None:
+        init_scale = max(1.0, 0.5 * min(H, W) / math.sqrt(max(N, 1)))
+    target_scale = torch.full((N,), float(init_scale), dtype=dtype)
+    r_scale = inverse_softplus((target_scale - min_scale).clamp_min(1e-3))
+    rsx = r_scale + 0.10 * randn(N)
+    rsy = r_scale + 0.10 * randn(N)
+
+    rtheta = (rand(N) * 2.0 - 1.0) * math.pi          # uniform in (-pi, pi)
+    rr = 0.5 * randn(N)                               # colours near mid-grey
+    rg = 0.5 * randn(N)
+    rb = 0.5 * randn(N)
+    ralpha = 0.5 * randn(N)                           # opacity near 0.5
+
+    raw = torch.stack([rx, ry, rsx, rsy, rtheta, rr, rg, rb, ralpha], dim=1)
+    return raw.to(device=device, dtype=dtype).contiguous()
+
+
+def physical_to_raw_gaussians(gaussians, H, W, min_scale=0.5, eps=1e-6):
+    """Map physical (N, 9) Gaussians back to the raw space the optimizer uses.
+
+    Each value is clamped into the valid open interval before the inverse
+    activation, so inverse_sigmoid / inverse_softplus never receive 0, 1 or a
+    non-positive scale (which would map to +/- infinity).
+    """
+    x = gaussians[:, 0]
+    y = gaussians[:, 1]
+    sx = gaussians[:, 2]
+    sy = gaussians[:, 3]
+    theta = gaussians[:, 4]
+    r = gaussians[:, 5]
+    g = gaussians[:, 6]
+    b = gaussians[:, 7]
+    alpha = gaussians[:, 8]
+
+    rx = inverse_sigmoid(x / (W - 1), eps)
+    ry = inverse_sigmoid(y / (H - 1), eps)
+    rsx = inverse_softplus((sx - min_scale).clamp_min(eps), eps)
+    rsy = inverse_softplus((sy - min_scale).clamp_min(eps), eps)
+    rtheta = theta
+    rr = inverse_sigmoid(r, eps)
+    rg = inverse_sigmoid(g, eps)
+    rb = inverse_sigmoid(b, eps)
+    ralpha = inverse_sigmoid(alpha, eps)
+    return torch.stack([rx, ry, rsx, rsy, rtheta, rr, rg, rb, ralpha], dim=1)
+```
+
+### src/utils.py
+```
+"""Seeding, directory and image-hashing helpers.
+
+Faithful extraction from the project notebook (notebooks/gaussian_splatting_2d.ipynb).
+The function bodies are copied verbatim from the notebook cells listed per function;
+algorithms, equations, defaults and numerical behaviour are unchanged.
+"""
+
+import hashlib
+import random
+from pathlib import Path
+
+import numpy as np
+import torch
+
+# Global seed used throughout the notebook (cell 6).
+SEED = 42
+
+
+def set_seed(seed: int = SEED) -> None:
+    """Seed every relevant RNG so runs are reproducible."""
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def ensure_dir(p: Path) -> Path:
+    """Create a directory (and its parents) if it does not exist; return it."""
+    p = Path(p)
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def tensor_image_hash(image, scale=1000):
+    """Short, stable content hash of an image tensor (quantised to avoid float noise)."""
+    t = image.detach().to('cpu', torch.float32).contiguous()
+    q = torch.round(t * scale).to(torch.int32).numpy().tobytes()
+    return hashlib.sha1(q).hexdigest()[:10]
+```

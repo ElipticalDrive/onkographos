@@ -1,0 +1,407 @@
+Contribute to junlinp/tinysplat development by creating an account on GitHub.
+
+Implement the FastGS statistics FastGS needs on CUDA by junlinp · Pull Request #20 · junlinp/tinysplat · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+junlinp
+commented
+Aug 18, 2026
+Copy link
+Copy Markdown
+Owner
+FastGS depends on three per-render quantities from the rasterizer: VCD footprint hit counts, AbsGS |dL/dmean2d| sums, and screen-space radii. All three lived only in metal_backend, and the trainer imported them from there directly.
+On CUDA they resolved to stubs returning None, the trainer substituted all-zero VCD counts, no Gaussian ever cleared τ_d, and --fastgs completed with exit code 0 having silently never densified. That is why the 25.08 benchmark result was Apple-Silicon-only (#17).
+What's added
+footprint_hit_count_cuda
+CUDA port of Metal's footprint_hit_count: per projected Gaussian, count high-error pixels in its bbox it actually contributes to (alpha >= 1e-4)
+grad_means_abs
+AbsGS accumulator in the per-pixel backward — the signed accumulation loses the magnitude sum to cancellation, so |contribution| is accumulated separately
+cuda_backend.py
+the metal_backend FastGS API, backed by a per-render cache, scattering from projected (visible, depth-sorted) order back to original Gaussian indices
+fastgs_stats.py
+device dispatch — Metal first (unchanged on Apple Silicon), then CUDA
+The trainer imports from fastgs_stats instead of metal_backend, and --fastgs now raises instead of warning when neither backend can serve the stats. The old warning was easy to miss and the run that followed was silently useless.
+Results on an RTX 4090
+before
+after
+VCD counts p50/p90/max
+0 / 0 / 0
+80 / 758 / 123653
+absgrad p50/p90/max
+0 / 0 / 0
+1.04e-06 / 7.63e-06 / 3.35e-04
+vis_mean
+—
+322.3 (Metal baseline: 321.9)
+Clones and splits both fire. vis_mean landing within 0.1% of the Metal baseline is the strongest single check that the footprint bookkeeping is right.
+Metal is unaffected — the dispatcher prefers it and stats_backend_name() still reports "metal" on Apple Silicon. 11/11 FastGS helper tests still pass.
+A bug worth calling out
+The 2D mean gradients deliberately live outside the per-render session cache. FastGS re-renders K views to build its VCD scores, every forward clears the session, and that wiped the gradients the training backward had just stored — absgrad read back as exactly 0/0/0 and no split ever fired. Caching them separately, keyed by Gaussian count, fixes it. This is the kind of thing that would look like "AbsGS just doesn't work" rather than a lifetime bug.
+For the reviewer — this does not reach baseline quality yet
+CUDA training converges far slower than Metal: PSNR 11.93 vs 27.19 at step ~500, with gradients running ~200× smaller. That is not explained by anything in this PR, and I checked the obvious candidates:
+The per-pixel raster backward is validated against central finite differences (within 0.25% across 56 probes, #19).
+The fused projection VJP is validated against PyTorch autograd (float32-exact, #18).
+Metal's mean2d gradient formula is g_mx = dL_dgaussian * gaussian * ad_x, which reduces to exactly the same expression as ours — no NDC scaling on either side, so it is not a coordinate-convention difference.
+That leaves the path between them: how backends_3d/cuda.py propagates projected gradients back to the 3D parameters, in particular the pre-existing "re-compute the projection with gradient tracking" block whose own comment cites a PyTorch advanced-indexing backward bug. That is the next thing to investigate, and it suggests CUDA training may never have worked end-to-end.
+So: FastGS now runs correctly on CUDA and its statistics agree with Metal. Whether CUDA reaches 25.08 depends on resolving the convergence gap, which is a separate defect this PR makes visible rather than introduces.
+🤖 Generated with Claude Code
+Implement the FastGS statistics FastGS needs on CUDA
+…
+81a8f25
+```
+FastGS depends on three per-render quantities from the rasterizer: VCD
+footprint hit counts, AbsGS |dL/dmean2d| sums, and screen-space radii. All
+three were implemented only in metal_backend, and the trainer imported them
+from there directly. On CUDA they resolved to stubs returning None, the
+trainer substituted all-zero VCD counts, no Gaussian ever cleared tau_d, and
+--fastgs completed with exit code 0 having silently never densified. That is
+why the benchmark result was Apple-Silicon-only.
+
+Adds:
+
+  footprint_hit_count_cuda   CUDA port of the Metal footprint_hit_count
+                             kernel: per projected Gaussian, count the
+                             high-error pixels inside its bounding box that it
+                             actually contributes to (alpha >= 1e-4).
+
+  grad_means_abs             an AbsGS accumulator in the per-pixel backward.
+                             The signed accumulation loses the magnitude sum to
+                             cancellation, so |contribution| is accumulated
+                             separately.
+
+  cuda_backend.py            the metal_backend FastGS API, backed by a
+                             per-render cache in backends_3d.cuda, scattering
+                             results from projected (visible, depth-sorted)
+                             ordering back to original Gaussian indices.
+
+  fastgs_stats.py            device dispatch: Metal first (unchanged on Apple
+                             Silicon), then CUDA.
+
+The trainer now imports these from fastgs_stats rather than metal_backend, and
+--fastgs raises instead of warning when neither backend can serve them: the old
+warning was easy to miss and the run that followed was silently useless.
+
+The 2D mean gradients deliberately live outside the per-render session cache.
+FastGS re-renders K views to build its VCD scores, every forward clears the
+session, and that wiped the gradients the training backward had just stored --
+absgrad read back as exactly 0/0/0 and no split ever fired.
+
+Verified on an RTX 4090, truck:
+
+  VCD counts   p50/p90/max = 80 / 758 / 123653   (previously all zero)
+  absgrad      p50/p90/max = 1.04e-06 / 7.63e-06 / 3.35e-04  (previously 0/0/0)
+  vis_mean     322.3 against the Metal baseline's 321.9
+
+Clones and splits both fire. Metal behaviour is unchanged: the dispatcher
+prefers Metal, and stats_backend_name() still reports "metal" on Apple Silicon.
+
+Not yet at baseline quality. CUDA training converges far slower than Metal
+(PSNR 11.93 vs 27.19 at step ~500) and its gradients run ~200x smaller. The
+raster backward and the fused projection VJP are each validated independently
+-- against finite differences and against PyTorch autograd respectively -- and
+Metal's mean2d gradient formula reduces to the same expression as ours, so the
+discrepancy is upstream of both, in how the CUDA backend propagates projected
+gradients back to the 3D parameters. Tracked separately.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+```
+junlinp
+merged commit ab30422
+into
+main
+Aug 18, 2026
+junlinp
+deleted the
+fastgs-cuda
+branch
+August 18, 2026 01:44
+This was referenced Aug 18, 2026
+Correct the CUDA docs now that FastGS and convergence work there
+#22
+Merged
+CUDA path cannot reproduce the Metal benchmark result (25.08 PSNR on truck)
+#17
+Closed
+Make FastGS the default; warp-aggregate the backward's atomics
+#23
+Merged
+junlinp
+added a commit
+that referenced
+this pull request
+Aug 18, 2026
+Make FastGS the default; warp-aggregate the backward's atomics (#23)
+…
+375d9e6
+```
+* Make FastGS the default densification strategy
+
+FastGS is what the published benchmark numbers use, and it now works on both
+Metal and CUDA (#20, #21), so requiring an opt-in flag to get the documented
+quality is the wrong default. --no-fastgs selects the built-in path.
+
+Because it is now on by default, an unavailable stats backend must not make the
+trainer unusable -- on CPU there is no Metal or CUDA rasterizer to supply the
+VCD/AbsGS statistics. The guard now distinguishes the two cases:
+
+  - default and unavailable: warn and fall back to the built-in densify/prune
+  - explicitly requested (--fastgs on the command line) and unavailable: raise
+
+Silently not densifying is the failure mode that produced runs completing with
+exit code 0 at ~9 PSNR, so an explicit request must never degrade quietly.
+
+Also adds the missing `import sys` that the argv check needs.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+
+* Warp-aggregate the backward's gradient atomics
+
+The per-pixel backward issued one atomicAdd per pixel per Gaussian for each of
+the gradient components. At ~400k Gaussians that left the GPU latency-bound
+rather than compute-bound: 98% "utilization" but only 195W of a 450W budget and
+5.3GB of 24GB in use, which is the signature of stalled SMs rather than useful
+work.
+
+Every thread in a warp composites the same Gaussian at the same loop index, so
+the contributions can be reduced across the warp first and lane 0 issues a
+single atomic -- up to 32x less atomic traffic. This is what the Metal kernel
+already does via simd_sum().
+
+To make the shuffles well-defined the pass-2 loop no longer uses continue/break:
+a lane that misses the bounding box, or whose pixel has already saturated,
+contributes zero and still reaches the reduction. Transmittance advances only
+for lanes that actually hit.
+
+Measured on an RTX 4090, truck, N=136029:
+
+  backward kernel   9.94 ms -> 5.50 ms   (1.8x)
+  CUDA time/iter   21.4 ms  -> 14.5 ms   (1.5x)
+
+Correctness is unchanged: forward parity with the CPU reference still 0.05%
+relative with no pixel off by more than 0.02, and gradients still agree with
+central finite differences to 0.25% of each parameter's gradient scale.
+
+The profile now leads with aten::bmm at 38%, which is covariance_matrices()
+building the 3x3 covariance from quaternions and log-scales in PyTorch. Fusing
+that into the projection kernel -- the direct 3D Jacobian chain Metal already
+has -- is the next step and would remove it.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+
+---------
+
+Co-authored-by: Claude Opus 5 <noreply@anthropic.com>
+```
+junlinp
+added a commit
+that referenced
+this pull request
+Aug 18, 2026
+Correct the CUDA docs now that FastGS and convergence work there (#22)
+…
+4b7df20
+```
+scripts/vastai_truck_cuda.sh and the README both still described the state
+before #18-#21 and would actively mislead:
+
+  - The script deliberately omitted --fastgs and explained that FastGS was
+    Metal-only. That is no longer true (#20 adds the CUDA statistics, #21 adds
+    the EWA Jacobian clamp without which training does not converge), and
+    following the old advice would produce a run that cannot reach the
+    published quality. It now passes --fastgs.
+
+  - Its timing note claimed ~37-46 s/iter and ~308 h for 30k, and attributed
+    that to missing tile binning. Measured at 901a7db it is ~20 it/s, about 25
+    minutes for 30k. The note now records that, why it moved, and warns that
+    microbenchmarking the backward with synthetic 1-4px covariances understates
+    its cost by ~20x -- the mistake that sent an earlier diagnosis in the wrong
+    direction.
+
+  - The README's "3D CUDA backward is in projected 2D space only (full 3D
+    Jacobian chain not implemented)" read as a capability gap. The projected-2D
+    backward does recover 3D gradients, by re-running the projection under
+    autograd, and matches the CPU reference on every parameter. Reworded, and
+    the missing tile binning is now attributed to the standalone cuda/ Bazel
+    library rather than to the extension Python training actually uses.
+
+Adds a short backend table so it is clear both Metal and CUDA support the full
+pipeline including FastGS.
+
+Co-authored-by: Claude Opus 5 <noreply@anthropic.com>
+```
+junlinp
+added a commit
+that referenced
+this pull request
+Nov 19, 2026
+Implement the FastGS statistics FastGS needs on CUDA (#20)
+…
+287e0db
+```
+FastGS depends on three per-render quantities from the rasterizer: VCD
+footprint hit counts, AbsGS |dL/dmean2d| sums, and screen-space radii. All
+three were implemented only in metal_backend, and the trainer imported them
+from there directly. On CUDA they resolved to stubs returning None, the
+trainer substituted all-zero VCD counts, no Gaussian ever cleared tau_d, and
+--fastgs completed with exit code 0 having silently never densified. That is
+why the benchmark result was Apple-Silicon-only.
+
+Adds:
+
+  footprint_hit_count_cuda   CUDA port of the Metal footprint_hit_count
+                             kernel: per projected Gaussian, count the
+                             high-error pixels inside its bounding box that it
+                             actually contributes to (alpha >= 1e-4).
+
+  grad_means_abs             an AbsGS accumulator in the per-pixel backward.
+                             The signed accumulation loses the magnitude sum to
+                             cancellation, so |contribution| is accumulated
+                             separately.
+
+  cuda_backend.py            the metal_backend FastGS API, backed by a
+                             per-render cache in backends_3d.cuda, scattering
+                             results from projected (visible, depth-sorted)
+                             ordering back to original Gaussian indices.
+
+  fastgs_stats.py            device dispatch: Metal first (unchanged on Apple
+                             Silicon), then CUDA.
+
+The trainer now imports these from fastgs_stats rather than metal_backend, and
+--fastgs raises instead of warning when neither backend can serve them: the old
+warning was easy to miss and the run that followed was silently useless.
+
+The 2D mean gradients deliberately live outside the per-render session cache.
+FastGS re-renders K views to build its VCD scores, every forward clears the
+session, and that wiped the gradients the training backward had just stored --
+absgrad read back as exactly 0/0/0 and no split ever fired.
+
+Verified on an RTX 4090, truck:
+
+  VCD counts   p50/p90/max = 80 / 758 / 123653   (previously all zero)
+  absgrad      p50/p90/max = 1.04e-06 / 7.63e-06 / 3.35e-04  (previously 0/0/0)
+  vis_mean     322.3 against the Metal baseline's 321.9
+
+Clones and splits both fire. Metal behaviour is unchanged: the dispatcher
+prefers Metal, and stats_backend_name() still reports "metal" on Apple Silicon.
+
+Not yet at baseline quality. CUDA training converges far slower than Metal
+(PSNR 11.93 vs 27.19 at step ~500) and its gradients run ~200x smaller. The
+raster backward and the fused projection VJP are each validated independently
+-- against finite differences and against PyTorch autograd respectively -- and
+Metal's mean2d gradient formula reduces to the same expression as ours, so the
+discrepancy is upstream of both, in how the CUDA backend propagates projected
+gradients back to the 3D parameters. Tracked separately.
+```
+junlinp
+added a commit
+that referenced
+this pull request
+Nov 19, 2026
+Correct the CUDA docs now that FastGS and convergence work there (#22)
+…
+8a7a7ec
+```
+scripts/vastai_truck_cuda.sh and the README both still described the state
+before #18-#21 and would actively mislead:
+
+  - The script deliberately omitted --fastgs and explained that FastGS was
+    Metal-only. That is no longer true (#20 adds the CUDA statistics, #21 adds
+    the EWA Jacobian clamp without which training does not converge), and
+    following the old advice would produce a run that cannot reach the
+    published quality. It now passes --fastgs.
+
+  - Its timing note claimed ~37-46 s/iter and ~308 h for 30k, and attributed
+    that to missing tile binning. Measured at 901a7db it is ~20 it/s, about 25
+    minutes for 30k. The note now records that, why it moved, and warns that
+    microbenchmarking the backward with synthetic 1-4px covariances understates
+    its cost by ~20x -- the mistake that sent an earlier diagnosis in the wrong
+    direction.
+
+  - The README's "3D CUDA backward is in projected 2D space only (full 3D
+    Jacobian chain not implemented)" read as a capability gap. The projected-2D
+    backward does recover 3D gradients, by re-running the projection under
+    autograd, and matches the CPU reference on every parameter. Reworded, and
+    the missing tile binning is now attributed to the standalone cuda/ Bazel
+    library rather than to the extension Python training actually uses.
+
+Adds a short backend table so it is clear both Metal and CUDA support the full
+pipeline including FastGS.
+```
+junlinp
+added a commit
+that referenced
+this pull request
+Nov 19, 2026
+Make FastGS the default; warp-aggregate the backward's atomics (#23)
+…
+7feb190
+```
+* Make FastGS the default densification strategy
+
+FastGS is what the published benchmark numbers use, and it now works on both
+Metal and CUDA (#20, #21), so requiring an opt-in flag to get the documented
+quality is the wrong default. --no-fastgs selects the built-in path.
+
+Because it is now on by default, an unavailable stats backend must not make the
+trainer unusable -- on CPU there is no Metal or CUDA rasterizer to supply the
+VCD/AbsGS statistics. The guard now distinguishes the two cases:
+
+  - default and unavailable: warn and fall back to the built-in densify/prune
+  - explicitly requested (--fastgs on the command line) and unavailable: raise
+
+Silently not densifying is the failure mode that produced runs completing with
+exit code 0 at ~9 PSNR, so an explicit request must never degrade quietly.
+
+Also adds the missing `import sys` that the argv check needs.
+
+
+* Warp-aggregate the backward's gradient atomics
+
+The per-pixel backward issued one atomicAdd per pixel per Gaussian for each of
+the gradient components. At ~400k Gaussians that left the GPU latency-bound
+rather than compute-bound: 98% "utilization" but only 195W of a 450W budget and
+5.3GB of 24GB in use, which is the signature of stalled SMs rather than useful
+work.
+
+Every thread in a warp composites the same Gaussian at the same loop index, so
+the contributions can be reduced across the warp first and lane 0 issues a
+single atomic -- up to 32x less atomic traffic. This is what the Metal kernel
+already does via simd_sum().
+
+To make the shuffles well-defined the pass-2 loop no longer uses continue/break:
+a lane that misses the bounding box, or whose pixel has already saturated,
+contributes zero and still reaches the reduction. Transmittance advances only
+for lanes that actually hit.
+
+Measured on an RTX 4090, truck, N=136029:
+
+  backward kernel   9.94 ms -> 5.50 ms   (1.8x)
+  CUDA time/iter   21.4 ms  -> 14.5 ms   (1.5x)
+
+Correctness is unchanged: forward parity with the CPU reference still 0.05%
+relative with no pixel off by more than 0.02, and gradients still agree with
+central finite differences to 0.25% of each parameter's gradient scale.
+
+The profile now leads with aten::bmm at 38%, which is covariance_matrices()
+building the 3x3 covariance from quaternions and log-scales in PyTorch. Fusing
+that into the projection kernel -- the direct 3D Jacobian chain Metal already
+has -- is the next step and would remove it.
+
+
+---------
+```
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

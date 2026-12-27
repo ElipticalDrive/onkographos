@@ -1,0 +1,175 @@
+A deep dive into combining noise octaves into Fractal Brownian Motion, sharpening it into Ridged Multifractal terrain, and breaking grid artifacts with Domain Warping in a generic C++ noise combiner.
+
+The Noise Lab: Fractal Brownian Motion, Ridged Multifractal, and Domain Warping in C++ | Jakub Pradeniak - Engineering NotesSkip to main content
+In the previous parts of the Noise Lab series, we explored Value Noise, Improved Perlin Noise, Cellular Noise, and
+Simplex Noise. Each of these gives us a single, continuous field of pseudo-random values - useful, but on its own,
+far too smooth and uniform to pass as a believable terrain. Real mountains have jagged peaks and rolling foothills
+at the same time; a single noise octave can only give you one or the other.
+Today we’re breaking down FNoiseCombiner, the piece of the pipeline that layers any of those noise functions into
+Fractal Brownian Motion (fBm), sharpens it into Ridged Multifractal terrain, and applies Domain Warping
+to remove the last bit of grid-aligned monotony that fBm alone leaves behind.
+The Problem: One Octave Isn’t Enough
+A single call to a noise function produces one continuous frequency of detail. Zoom the frequency out and you get
+big, smooth rolling hills. Zoom it in and you get fine, busy detail - but you lose the large-scale shape entirely.
+Natural terrain is a superposition of both. Mountains have large-scale ridgelines, medium-scale outcroppings, and
+fine-scale rock detail, all stacked on top of each other. fBm reproduces this by summing several octaves of the same
+noise function, each at a different frequency and amplitude.
+Phase 1: The Math of Persistence, Lacunarity, and H
+Each octave $i$ in the sum contributes an amplitude $A_i$ and samples the noise function at frequency $f_i$:
+$$
+fBm(x) = \sum_{i=0}^{n-1} A_i \cdot \text{noise}(f_i \cdot x)
+$$
+FNoiseCombiner::GetFBMNoise evolves both values every iteration of the octave loop:
+```
+NoiseFrequency *= Lacunarity;
+Amplitude *= Persistence;
+```
+Lacunarity controls how quickly frequency grows per octave. A value of 2.0 doubles the frequency every
+octave - the near-universal default, since it guarantees each octave samples a genuinely new part of the noise
+field rather than overlapping the previous one.
+Persistence controls how quickly amplitude decays per octave. Low persistence (e.g. 0.3) means higher octaves
+barely register, producing smooth terrain. High persistence (e.g. 0.6+) keeps fine detail loud, producing jagged,
+noisy terrain.
+The classic academic formulation (Ebert et al., Texturing and Modeling, p. 437) doesn’t expose Persistence
+directly - it derives amplitude decay from a single fractal dimension parameter, $H$, via:
+$$
+\text{Persistence}^i = \text{Lacunarity}^{-H \cdot i}
+$$
+which rearranges to $\text{Persistence} = \text{Lacunarity}^{-H}$. Both are mathematically equivalent, but $H$ is an
+abstract exponent that’s hard to reason about intuitively, whereas Persistence is a direct, boundable multiplier
+you can expose as a designer-facing slider from 0 to 1. Since the substitution is a pure identity, nothing about the
+underlying math changes - only how the control surface is presented.
+Phase 2: One Function, Any Noise Type
+Rather than hard-coding which noise algorithm feeds the octave loop, FNoiseCombiner takes an ENoiseType and
+dispatches through a private helper:
+```
+float FNoiseCombiner::GetNoiseValue(
+	const ENoiseType NoiseType,
+	const float X,
+	const float Y,
+	const float Z,
+	const FNoiseData& NoiseData
+)
+{
+	switch (NoiseType)
+	{
+	case ENoiseType::ValueFast:
+		return FValueNoise::GetNoise(X, Y, Z, NoiseData);
+	case ENoiseType::ValueSpline:
+		return FValueNoiseSpline::GetNoise(X, Y, Z, NoiseData);
+	case ENoiseType::Simplex:
+		return FSimplexNoise::GetNoise(X, Y, Z, NoiseData);
+	case ENoiseType::Cellular:
+		return FCellularNoise::GetNoise(X, Y, Z, NoiseData);
+	case ENoiseType::Perlin:
+	default:
+		return FPerlinNoise::GetNoise(X, Y, Z, NoiseData);
+	}
+}
+```
+This indirection is what decouples “how we combine octaves” from “which noise function produces a single octave.”
+Every algorithm covered earlier in this series - Value, Perlin, Cellular, Simplex - can be dropped into the same
+fBm, Ridged Multifractal, and Domain Warping pipeline without a single change to the combination logic. Swapping the
+look of an entire terrain becomes a one-line change of ENoiseType, not a rewrite of the fractal loop.
+Phase 3: Ridged Multifractal
+Plain fBm produces rounded hills, because a noise function’s output passes straight into the sum. Ridged
+Multifractal instead folds the output around zero and squares it:
+```
+if (bUseRidged)
+{
+	NoiseValue = 1.f - FMath::Abs(NoiseValue);
+	NoiseValue *= NoiseValue;
+}
+```
+Taking 1 - |n| inverts the noise field so that values near zero - where the underlying noise crosses from
+positive to negative - become the highest points instead of the lowest. Squaring the result then sharpens the
+falloff on either side of that crossing, turning what would be a smooth hill crest into a narrow, steep-sided ridge.
+Layered across octaves, this is what produces the eroded, canyon-like silhouettes you see in mountain ranges, as
+opposed to the rolling, dune-like shapes plain fBm tends toward. The technique - and the exponent choice
+specifically - comes from Ebert et al., Texturing and Modeling, starting at page 505.
+Phase 4: Domain Warping
+Even a well-tuned fBm has a subtle tell: because every octave samples along the same coordinate axes, ridgelines and
+valleys tend to run in visibly consistent directions. Domain warping fixes this by displacing the input coordinates
+with noise before the octave loop ever runs:
+```
+FVector NoiseVertex = Vertex;
+
+if (bUseDomainWarping)
+{
+	float WarpX = GetNoiseValue(
+		NoiseType,
+		Vertex.X * BaseFrequency + DomainWarpingOffset.X,
+		Vertex.Y * BaseFrequency,
+		Vertex.Z * BaseFrequency,
+		NoiseData
+	);
+	float WarpY = GetNoiseValue(
+		NoiseType,
+		Vertex.X * BaseFrequency,
+		Vertex.Y * BaseFrequency + DomainWarpingOffset.Y,
+		Vertex.Z * BaseFrequency,
+		NoiseData
+	);
+	float WarpZ = GetNoiseValue(
+		NoiseType,
+		Vertex.X * BaseFrequency,
+		Vertex.Y * BaseFrequency,
+		Vertex.Z * BaseFrequency + DomainWarpingOffset.Z,
+		NoiseData
+	);
+	NoiseVertex += FVector(WarpX, WarpY, WarpZ) * DomainWarpingStrength;
+}
+```
+Notice that each axis samples the same underlying noise field, just offset along its own component -
+DomainWarpingOffset.X is only added to X when computing WarpX, and likewise for Y and Z. This is a
+deliberate trade-off: a fully independent warp would sample three separate noise fields (or a second full fBm pass,
+as some implementations do), guaranteeing the three axes are decorrelated. Here, a single noise field is reused
+three times with a per-axis offset baked in, which is one noise evaluation per axis instead of a full fractal
+re-evaluation - far cheaper when this runs per-vertex across an 800k-triangle planet mesh - at the cost of the axes
+being only approximately decorrelated rather than provably so. In practice, as long as DomainWarpingOffset isn’t
+trivially small, the correlation isn’t visually detectable in the final terrain.
+The warped vertex - not the original - is what feeds the octave loop from Phase 1, so every octave inherits the same
+displacement.
+Phase 5: Normalization
+Regardless of how many octaves run, or whether ridged/warping are enabled, the final division keeps output bounded:
+```
+if (MaxValue == 0.f)
+{
+	return 0.f;
+}
+
+return TotalValue / MaxValue;
+```
+MaxValue accumulates the theoretical maximum contribution (Amplitude before its own decay each iteration), so
+adding a fifth octave to an existing terrain generator never silently pushes every height value up - the output
+stays normalized to the same range no matter the octave count.
+The Takeaway
+FNoiseCombiner shows that fBm, Ridged Multifractal, and Domain Warping aren’t three separate systems - they’re
+three small transformations layered around the same octave-summation loop. Persistence and Lacunarity shape
+whether the base result reads as smooth or jagged; folding and squaring the per-octave value turns hills into ridges
+almost for free; and warping the input vertex before the loop runs removes axis-aligned regularity at the cost of a
+few extra noise evaluations per axis. Routing everything through ENoiseType means all of this applies identically
+regardless of which underlying noise algorithm is doing the actual sampling.
+Full source: NoiseCombiner.h ·
+NoiseCombiner.cpp
+References
+EBERT, David S., et al. Texturing and Modeling: A Procedural Approach. 3rd Edition, Morgan Kaufmann, 2003, p. 437 (fBm and the H parameter).
+EBERT, David S., et al. Texturing and Modeling: A Procedural Approach. 3rd Edition, Morgan Kaufmann, 2003, p. 505 onward (Ridged Multifractal).
+JP
+Jakub Pradeniak
+Senior Software Engineer & Tech Lead. I write about scalable systems, procedural generation and the theory underneath.
+About me →
+Related notes
+Game Engineering
+The Noise Lab: Cellular Noise, Distance Fields, and Voronoi Structures
+Game Engineering
+The Noise Lab: Simplex Noise, Tetrahedrons, and Isotropic Math
+Game Engineering
+The Noise Lab: Improved Perlin Noise, Quintic Curves, and Bitwise Math
+Search the notes
+This website uses cookies.
+I use basic analytics to see which technical articles you enjoy the most. No aggressive remarketing.
+More information.
+Accept All
+Essential Only
+Cookie settings

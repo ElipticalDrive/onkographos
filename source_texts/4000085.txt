@@ -1,0 +1,357 @@
+Neural Radiance Fields implementation for synthetic LEGO dataset - NeRF v2: training fixes, occupancy grid and full test-set evaluation by kshitijSharma2204 · Pull Request #1 · kshitijSharma2204/NERF-Project
+
+NeRF v2: training fixes, occupancy grid and full test-set evaluation by kshitijSharma2204 · Pull Request #1 · kshitijSharma2204/NERF-Project · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+kshitijSharma2204
+commented
+Nov 26, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Owner
+Summary
+This is the NeRF v2 work from the plan: same method, but the known problems in the training and
+evaluation code are fixed, there's an occupancy grid for empty-space skipping, and there's a
+proper evaluation on the full test split.
+Result after 200k steps on the RTX 3060 laptop: 31.20 ± 1.35 dB PSNR and 0.9615 ± 0.0051
+SSIM over all 200 test views (400x400, white background). Training took 7 h 28 min at
+commit 5df01d3. Full numbers and protocol are in docs/RESULTS.md.
+What's in it
+P1 to P8 from the plan:
+Ground truth composited onto white.
+Deterministic rendering for evaluation.
+Center-crop warm-up.
+LR decay.
+Full resumable checkpoints (atomic writes, RNG state, occupancy grid).
+Validation PSNR during training.
+scripts/evaluate.py and scripts/evaluate_saved_renders.py.
+Training images kept on the GPU.
+Two bugs I found along the way:
+Fine sample depths weren't detached, so fine-network gradients leaked into the coarse
+network.
+Resuming on the GPU crashed while restoring the RNG state.
+Raw density noise (std 1.0) during training. Without it, one of three seeds collapsed:
+the fine MLP went dead and rendered white.
+Occupancy grid (128³). In a 5k-step ablation it gave the same val PSNR (23.19 vs 23.19 dB)
+at 2.4x the speed (93 vs 223 ms/step).
+torch.compile and fused Adam, both fp32. Only about a 1% speedup, but harmless.
+Training progress bar with loss, PSNR and val PSNR.
+43 unit tests (run on CPU), plus ruff config.
+README and docs/RESULTS.md with v1 and v2 results kept separate. The v1 files in
+outputs/ are untouched, and v2 media is in outputs/v2/.
+No checkpoints, logs or data are committed. The other 192 test renders and the video frames
+are git-ignored, so only the eval files, the MP4/GIF and the 8 renders quoted in RESULTS.md
+are included.
+Test plan
+NERF_DEVICE=cpu .venv/bin/python -m pytest -q: 43 passed
+ruff check .: clean
+scripts/evaluate_saved_renders.py reproduces v1 (29.90 dB / 0.9448)
+Resume test: 1x1000 steps vs 2x500 steps match (identical losses up to the resume point, within 1e-4 after)
+200k run, evaluation and video finished; RESULTS.md numbers checked against metrics.json
+kshitijSharma2204
+added 25 commits
+November 25, 2026 19:17
+chore: ignore venv and tool caches, add dev requirements and ruff/pyt…
+…
+a6ab586
+```
+…est config
+```
+fix: composite RGBA targets onto a white background (P1)
+…
+fa27ed2
+```
+The loader used convert("RGB"), which drops alpha and leaves transparent
+pixels black, while the renderer composites onto white. Targets are now
+loaded as RGBA, resized with LANCZOS (Pillow premultiplies alpha) and
+composited with rgb * a + (1 - a). New config key data.white_bkgd; false
+keeps the v1 black-background loader for reproducing v1 numbers.
+```
+fix: deterministic sampling for rendering and evaluation (P2)
+…
+4847530
+```
+render_rays gains perturb (default True for training). With perturb=False
+coarse depths are not jittered and sample_pdf runs with det=True, so a view
+rendered twice from the same checkpoint is bit-identical. New render_image
+helper renders rays in chunks under no_grad with perturb=False; render.py
+uses it, loads checkpoints with weights_only=True and no longer hardcodes
+CUDA.
+
+Also stop gradients through the importance-sampled fine depths, as in the
+NeRF paper and nerf-pytorch (z_samples.detach()); before, fine-network
+gradients flowed back into the coarse weights through sample_pdf.
+
+Shared model/ray helpers move to scripts/utils.py.
+```
+feat: full-state checkpoints and true resume (P5)
+…
+687d59f
+```
+Checkpoints now hold coarse, fine, optimizer, LR state, step, python/numpy/
+torch/CUDA RNG states, the config and the git SHA, and load with
+weights_only=True. Saves are atomic; checkpoint_last.pth is always written
+and only the newest training.keep_ckpts (default 3) numbered files are kept.
+--resume restores everything, so a split run continues exactly where it
+stopped (bit-identical loss curve on CPU, see tests/test_checkpoint.py).
+
+train.py also: per-step metrics in logs/<exp>/metrics.jsonl, fails loudly on
+a non-finite loss instead of nan_to_num, zero_grad(set_to_none=True), and
+--set key=value config overrides.
+```
+feat: validation PSNR during training (P6)
+…
+8a50da8
+```
+Every training.val_interval steps (and at the last step) the fixed views in
+training.val_indices (default val r_0, r_33, r_66) are rendered
+deterministically in chunks under no_grad. TensorBoard gets val/psnr,
+per-view val/psnr_<name> and a render image next to loss/train, psnr/train,
+lr and time/ms_per_step; metrics.jsonl gets the same values. Validation time
+is excluded from ms/step.
+
+Adds scripts/metrics.py: PSNR and SSIM (11x11 Gaussian, sigma 1.5,
+C1=0.01^2, C2=0.03^2, valid convolution, float64), which reproduces the
+plan's v1 per-view numbers exactly.
+```
+feat: center-crop warm-up and GPU ray sampling (P3, P8)
+…
+58051d8
+```
+For the first training.precrop_iters steps (default 500) pixels are drawn
+only from the central training.precrop_frac (default 0.5) of the image, as
+in the original NeRF Blender setup; this prevents early collapse to a
+constant colour.
+
+Training images and poses now stay on the device and rays are built only
+for the sampled pixels, instead of recomputing a full image's rays in numpy
+on the CPU every step.
+```
+feat: exponential LR decay (P4)
+…
+87f5596
+```
+lr = lr0 * lr_decay_rate ** (step / lr_decay_steps), with lr0 = 5e-4,
+lr_decay_rate = 0.1 and lr_decay_steps = 500000 (nerf-pytorch Blender
+default, lrate_decay=500). The LR is a pure function of the step, so resume
+needs no scheduler state; the schedule is stored in the checkpoint for
+reference and lr is logged to TensorBoard and metrics.jsonl.
+```
+feat: fp32 speed switches: torch.compile and fused Adam
+…
+ab7b558
+```
+training.compile wraps both MLPs in torch.compile for the training forward
+pass (validation and checkpoints use the eager modules); training.fused_adam
+uses the fused CUDA Adam. Both keep fp32 math; TF32 is explicitly disabled
+for matmul and cuDNN. Peak GPU memory is logged next to ms/step. The unused
+render.render_only key is replaced by render.chunk_size.
+```
+fix: restore numpy RNG state from a checkpoint loaded onto CUDA
+…
+828e5d5
+```
+torch.load(map_location=cuda) moves every tensor in the checkpoint,
+including the numpy MT19937 key tensor, to the GPU; restore_rng then
+failed on .numpy(). Found by the GPU 2x500-step resume check; the CPU
+test could not see it. Adds a CUDA regression test.
+```
+feat: occupancy grid for empty-space skipping (own implementation)
+…
+2783474
+```
+A res^3 binary grid over the scene AABB (default 128^3 over [-1.5, 1.5]^3)
+starts fully occupied. After occupancy.warmup_steps, every update_every
+steps the coarse density is evaluated at one random point per cell and the
+cell's opacity estimate alpha = 1 - exp(-sigma * delta) is updated as a
+decaying maximum (ema = max(0.95 * ema, alpha), as in Instant-NGP); cells
+with ema > threshold are occupied. Coarse and fine samples in empty cells
+or outside the AABB skip the MLP and get sigma = 0, so only occupied
+samples are batched through the networks. The grid is saved in the
+checkpoint and reused for rendering; skipped/occupied fractions are
+logged. Disabled by default until the ablation is done.
+
+scripts/check_aabb.py carves a visual hull from the 100 training alpha
+masks: the hull of points seen by >= 10 views spans x [-0.62, 0.62],
+y [-1.15, 1.15], z [-0.55, 1.00], inside [-1.5, 1.5]^3 with >= 0.35 margin.
+
+NeRFMLP gains density() (trunk + sigma head only); state-dict keys are
+unchanged.
+```
+feat: evaluation scripts for v2 (all test views) and v1 (saved render…
+…
+2a86c48
+```
+…s) (P7)
+
+scripts/evaluate.py loads a checkpoint (and its occupancy grid), renders
+every view of the split deterministically to <outdir>/test/NNN.png and
+computes PSNR/SSIM of the 8-bit renders against white-composited ground
+truth. It writes <outdir>/eval/metrics.json (mean, std, min, max and
+per-view values, checkpoint step and git SHA, eval git SHA, config,
+resolution, background, render time per frame, device, torch version,
+protocol) and <outdir>/eval/per_view.csv. Two runs give identical metrics.
+
+scripts/evaluate_saved_renders.py reproduces v1 from outputs/150, 162, 178
+and 193.png with the v1 ground-truth protocol (convert("RGB") -> black
+background, LANCZOS to 400x400): 30.82 / 29.93 / 28.83 / 30.03 dB, mean
+29.90 dB, SSIM 0.9448.
+```
+feat: log coarse and fine training PSNR separately
+…
+1b297cd
+```
+The summed loss hid a run in which the fine MLP collapsed (all raw sigma
+< 0, rendering white) while the coarse MLP trained normally. Both PSNRs
+now go to TensorBoard (psnr/train, psnr/train_coarse) and metrics.jsonl.
+```
+feat: fly-around rendering and video encoding; protect v1 outputs
+…
+0fac6c9
+```
+render.py --path spherical renders a 360-degree orbit (pose_spherical as in
+the original NeRF code: elevation -30 deg, radius 4) and --video/--gif encode
+an H.264 MP4 and a small palette GIF with ffmpeg.
+
+The default --outdir was outputs/, where NNN.png frames would overwrite the
+v1 renders outputs/150.png etc.; it is now outputs/v2/renders and render.py
+refuses to write into outputs/ itself.
+```
+feat: optional raw density noise and softplus density activation
+…
+5343eec
+```
+Two opt-in config keys to address a dead-ReLU collapse seen in a 1k-step
+run (fine MLP: raw sigma < 0 everywhere, zero gradient, renders white):
+
+- model.raw_noise_std: Gaussian noise on raw sigma during training only,
+  the NeRF paper's own regulariser (paper: 1.0 for LLFF, 0 for Blender).
+- model.density_activation: relu (paper, default) or softplus(raw - 1)
+  (mip-NeRF style; never zero gradient).
+
+Defaults (0.0, relu) keep the previous behaviour bit for bit.
+```
+fix: always log the final training step; count elapsed steps for ms/step
+…
+a2e5765
+```
+A 1000-step run logged its last loss at step 950, so 'loss at step 1000'
+could not be reported. The last step is now always logged, and ms/step
+divides by the steps actually elapsed since the previous log or val
+instead of assuming log_interval.
+```
+feat: enable raw density noise (std 1.0) by default to prevent collapse
+…
+34150ef
+```
+With precrop alone, 1 of 3 seeds (seed 0) collapsed in 1k-step runs: the
+fine MLP's raw sigma went negative everywhere, so its ReLU had zero
+gradient and it rendered white (fine train PSNR 9.02 dB vs 19-20 dB for
+healthy seeds; identical with compile/fused Adam off). With
+model.raw_noise_std=1.0 seed 0 trains normally (fine 19.67 dB, loss 0.0235
+at step 950) at the same speed; softplus also works but is 8% slower.
+The paper used this regulariser for LLFF (std 1.0) and 0 for Blender.
+```
+chore: run_lego.sh runs the v2 pipeline
+…
+03e30ca
+```
+Train with --resume under systemd-inhibit, evaluate all test views into
+outputs/v2/eval, and render the fly-around MP4 and GIF into outputs/v2.
+Extra arguments are passed to train.py as --set overrides.
+```
+fix: harden resume, overrides, checkpoints and video frames (review)
+…
+5846876
+```
+From the ECC python-reviewer pass:
+- truncate_metrics tolerates a torn last line from a killed run and
+  rewrites metrics.jsonl atomically.
+- A fresh (non --resume) run refuses a logdir that already has
+  checkpoints, so a later --resume cannot pick up a stale run.
+- --set rejects items without '=' or with a non-section parent and warns
+  when it adds a key the config does not have.
+- No checkpoint is written for a non-finite loss.
+- render.py --video removes leftover NNN.png frames before rendering.
+- evaluate.py refuses outputs/ as outdir (v1 artifacts) and rejects
+  --limit <= 0; check_aabb.py handles non-RGBA images and an empty hull.
+```
+fix: fail on model-config mismatch; separate smoke evals (review)
+…
+78f6cdd
+```
+From the ECC mle-reviewer pass:
+- render/evaluate refuse a config whose model, data or occupancy grid
+  geometry differs from the config stored in the checkpoint (near/far,
+  activation or white_bkgd would otherwise silently change the render);
+  --resume refuses such changes too and only warns for training settings.
+- evaluate --limit N writes to eval_firstN/ and test_firstN/, never over
+  the full evaluation.
+- Resuming an already finished run no longer re-runs val or re-saves.
+- Checkpoint save time is excluded from ms/step; saves are fsynced.
+- Document that the grid's delta is in t units (|d| up to ~1.4).
+```
+feat: enable the occupancy grid by default
+…
+b59595f
+```
+Ablation at commit 34150ef, 5000 steps, seed 0, val r_0/r_33/r_66 every
+1000 steps:
+  grid off: 223.1 ms/step (median, steps >= 600), val PSNR 23.19 dB at
+            step 4999, wall clock 22 min 39 s
+  grid on:   93.0 ms/step, val PSNR 23.19 dB at step 4999, mean skipped
+            sample fraction 0.656 (steps >= 1000), wall clock 12 min 57 s
+The grid run trailed by 0.28 / 0.40 / 0.17 dB at steps 2000 / 3000 / 4000.
+```
+docs: README with v2 usage, v1 results, changes and grid ablation
+…
+0e1c07a
+```
+v1 results are labelled as 4 saved views, 400x400, black background, with
+the protocol and its limits. The v2 section is marked pending until the
+full run is evaluated.
+```
+feat: show loss, PSNR and val PSNR on the training progress bar
+…
+5df01d3
+```
+Progress bar refreshes once a second so it stays readable when written to a log
+file; run_lego.sh sets PYTHONUNBUFFERED so step lines appear live.
+```
+docs: v2 results (200k steps, 31.20 dB / 0.9615 on all 200 test views)
+…
+22ce6fb
+```
+README v2 section and docs/RESULTS.md with the numbers from outputs/v2/eval/metrics.json
+(commit 5df01d3, ./run_lego.sh training.max_steps=200000). Adds the eval files, the
+fly-around MP4/GIF and the test renders quoted in RESULTS.md.
+```
+docs: rewrite README in plainer language
+3f63800
+docs: rewrite RESULTS.md in plainer language
+ebc2269
+kshitijSharma2204
+merged commit 550811f
+into
+main
+Nov 26, 2026
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

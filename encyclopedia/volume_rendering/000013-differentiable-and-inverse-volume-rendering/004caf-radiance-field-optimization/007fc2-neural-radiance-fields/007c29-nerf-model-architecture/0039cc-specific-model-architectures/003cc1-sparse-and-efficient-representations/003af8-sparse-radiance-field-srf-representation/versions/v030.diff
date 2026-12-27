@@ -1,0 +1,129 @@
+--- v029.md
++++ v030.md
+@@ -5,5 +5,5 @@
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Input:** A set of posed 2D images (views) of a scene or object [S1].
++*   **Input:** Partial Sparse Radiance Fields (SRFs) [S1].
+ *   **Output:** A Sparse Radiance Field defined as a set of $M$ tuples, where each tuple contains integer coordinates $\mathbf{c}_m$ and a feature vector $\mathbf{f}_m$ [S1].
+ 
+@@ -19,12 +19,12 @@
+ 
+ **Rendering Integration:**
+-During training, rays are sampled at points $\mathbf{x}_i$ along the ray [G]. The SRF is queried to retrieve density $\sigma_i = \alpha_{i,j,k}$ and radiance features $\boldsymbol{\rho}_i$ [S1, G]. The pixel color $C(\mathbf{r})$ is computed via volumetric rendering:
++During training, rays are sampled at points $\mathbf{x}_i$ along the ray [G]. The SRF is queried to retrieve density $\alpha_i = \alpha_{i,j,k}$ and radiance features $\boldsymbol{\rho}_i$ [S1, G]. The pixel color $C(\mathbf{r})$ is computed via volumetric rendering:
+ $$
+-C(\mathbf{r}) = \sum_{i=1}^N T_i \alpha_i \mathbf{c}_i, \quad \text{where } \alpha_i = 1 - \exp(-\sigma_i \delta_i), \quad T_i = \prod_{j=1}^{i-1} (1 - \alpha_j)
++C(\mathbf{r}) = \sum_{i=1}^N T_i \alpha_i \boldsymbol{\rho}_i, \quad \text{where } \alpha_i = 1 - \exp(-\alpha_{i,j,k} \delta_i), \quad T_i = \prod_{j=1}^{i-1} (1 - \alpha_j)
+ $$
+-where $\sigma_i$ is the density from the SRF, $\mathbf{c}_i$ is the color derived from the SRF radiance features, and $\delta_i$ is the distance between samples [G].
++where $\alpha_{i,j,k}$ is the density from the SRF, $\boldsymbol{\rho}_i$ is the color derived from the SRF radiance features, and $\delta_i$ is the distance between samples [G].
+ 
+ **Optimization and Training:**
+-SRFs are typically optimized using an adaptation of Plenoxels [S1]. The optimization process minimizes the difference between rendered images and ground truth images [S1]. Specialized losses address specific challenges:
++SRFs are optimized using an adaptation of Plenoxels [S1]. The optimization process minimizes the difference between rendered images and ground truth images [S1]. Specialized losses address specific challenges:
+ 1.  **Density Loss:** A binary cross-entropy loss is applied to encourage dense surfaces [S1].
+ 2.  **Perceptual Loss:** Ensures rendered images remain close to ground truth, as 3D radiance color supervision alone may not guarantee rendering quality [S1].
+@@ -39,7 +39,9 @@
+ import math
+ 
+-def quantize(point, H):
+-    """Map continuous point in [0,1]^3 to integer grid coordinates."""
+-    return tuple(max(0, min(H - 1, int(p * H))) for p in point)
++def quantize(point, H, bbox_min, bbox_max):
++    """Map continuous point to integer grid coordinates [0, H-1]."""
++    normalized = [(p - bbox_min[k]) / (bbox_max[k] - bbox_min[k]) for k in range(3)]
++    normalized = [max(0.0, min(1.0, n)) for n in normalized]
++    return tuple(int(n * (H - 1)) for n in normalized)
+ 
+ def evaluate_sh(radiance_features, view_dir):
+@@ -47,21 +49,37 @@
+     # Standard SH evaluation: projects view_dir onto SH basis functions
+     # and computes dot product with radiance_features.
+-    return radiance_features  # Simplified; standard SH evaluation [G]
++    # For 3rd order SH (9 coefficients) per channel [G].
++    sh_coeffs = radiance_features
++    c1 = 0.488603
++    x, y, z = view_dir
++    sh0 = 0.282095
++    sh1 = -c1 * y
++    sh2 = c1 * z
++    sh3 = c1 * x
++    sh4 = c1 * (2 * z**2 - x**2 - y**2)
++    sh5 = -2 * c1 * x * y
++    sh6 = 2 * c1 * y * z
++    sh7 = -2 * c1 * x * z
++    sh8 = c1 * (x**2 - y**2)
++    basis = [sh0, sh1, sh2, sh3, sh4, sh5, sh6, sh7, sh8]
++    # Dot product for each RGB channel
++    r = sum(sh_coeffs[k] * basis[k] for k in range(9))
++    g = sum(sh_coeffs[k + 9] * basis[k] for k in range(9))
++    b = sum(sh_coeffs[k + 18] * basis[k] for k in range(9))
++    return [r, g, b]
+ 
+ class SRF:
+-    def __init__(self, resolution_H, feature_dim_d):
++    def __init__(self, resolution_H, feature_dim_d, bbox_min, bbox_max):
+         self.H = resolution_H
+         self.d = feature_dim_d
+-        self.tuples = []  # COO format: list of ((i,j,k), [density, r0,g0,b0,...])
++        self.bbox_min = bbox_min
++        self.bbox_max = bbox_max
++        self.tuples = {}  # COO format: dict mapping (i,j,k) to [density, r0,g0,b0,...]
+ 
+     def add_voxel(self, coords, density, radiance_features):
+-        feature_vector = [density] + radiance_features
+-        self.tuples.append((coords, feature_vector))
++        self.tuples[coords] = [density] + radiance_features
+ 
+     def query(self, x, y, z):
+-        for coords, features in self.tuples:
+-            if coords == (x, y, z):
+-                return features[0], features[1:]
+-        return None, None
++        return self.tuples.get((x, y, z), None)
+ 
+     def render_ray(self, ray_origin, ray_direction, num_samples, ray_length):
+@@ -73,11 +91,12 @@
+             t = i * delta
+             point = [ray_origin[k] + t * ray_direction[k] for k in range(3)]
+-            voxel_coords = quantize(point, self.H)
+-            density, radiance = self.query(*voxel_coords)
++            voxel_coords = quantize(point, self.H, self.bbox_min, self.bbox_max)
++            features = self.query(*voxel_coords)
+ 
+-            if density is not None:
++            if features is not None:
++                density = features[0]
++                radiance = features[1:]
+                 opacity = 1.0 - math.exp(-density * delta)
+-                view_dir = ray_direction
+-                color_contrib = evaluate_sh(radiance, view_dir)
++                color_contrib = evaluate_sh(radiance, ray_direction)
+ 
+                 color = [color[k] + transmittance * opacity * color_contrib[k] for k in range(3)]
+@@ -86,5 +105,5 @@
+             if transmittance < 1e-5:
+                 break
+-        return color
++        return color, transmittance
+ ```
+ 
+@@ -92,8 +111,8 @@
+ 
+ ### Multi-Resolution SRFs
+-Stores SRFs at multiple grid resolutions ($H \in \{32, 128, 512\}$) to support coarse-to-fine optimization pipelines [S1]. It sets itself apart by enabling hierarchical refinement without retraining the entire field [S1]. Choose it when scene complexity varies spatially or when iterative refinement is required. [Multi-Resolution SRFs](multi-resolution-srf.md)
++Stores SRFs at multiple grid resolutions ($H \in \{32, 128, 512\}$) to support coarse-to-fine optimization pipelines [S1]. Choose it when scene complexity varies spatially or when iterative refinement is required. [Multi-Resolution SRFs](multi-resolution-srf.md)
+ 
+ ### Partial SRFs
+-Represents incomplete or occluded objects by storing only visible or reconstructed voxels [S1]. It differs from full SRFs by handling noisy or sparse input observations during training [S1]. Choose it for robust novel view synthesis on out-of-distribution poses or partial scans. [Partial SRFs](partial-srf.md)
++Handles noisy or sparse input observations during training [S1]. Choose it for robust novel view synthesis on out-of-distribution poses or partial scans. [Partial SRFs](partial-srf.md)
+ 
+ ## Operating characteristics
+@@ -108,5 +127,5 @@
+ 
+ ## Background
+-The Sparse Radiance Field (SRF) representation was introduced in the context of the SPARF dataset, which contains one million 3D sparse radiance fields [S1]. It builds on the Plenoxels method, adapting it for large-scale learning from few input images [S1]. The SPARF dataset includes shapes from 13 different classes, rendered from 400 views [S1].
++The Sparse Radiance Field (SRF) representation was introduced in the context of the SPARF dataset, which contains one million 3D sparse radiance fields [S1]. The SPARF dataset includes shapes from 13 different classes, rendered from 400 views [S1].
+ 
+ ## Sources

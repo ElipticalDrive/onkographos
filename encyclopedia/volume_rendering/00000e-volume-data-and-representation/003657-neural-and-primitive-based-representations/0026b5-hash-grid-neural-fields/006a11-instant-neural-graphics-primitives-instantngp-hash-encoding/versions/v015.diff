@@ -1,0 +1,102 @@
+--- v014.md
++++ v015.md
+@@ -12,5 +12,5 @@
+ 
+ **Data Structures:**
+-The encoding relies on a set of $L$ hash tables. The memory layout is optimized for GPU cache usage:
++The encoding relies on a set of $L$ hash tables [S6, unofficial][S18]. The memory layout is optimized for GPU cache usage:
+ 1.  **Embeddings (`grid`):** A flattened 1D array of shape $[sO, C]$, where $sO = \sum_{l=0}^{L-1} \text{hashmap\_size}_l$ is the total capacity. Entries are stored at half precision (2 bytes) for performance, with a master copy in full precision for stable mixed-precision updates [S6, unofficial][S18].
+ 2.  **Offsets (`offsets`):** An integer array of size $L+1$. `offsets[l]` is the starting index in the `grid` array for level $l$. The size of the hash table for level $l$ is `hashmap_size_l = offsets[l+1] - offsets[l]` [S7, unofficial][S14, unofficial].
+@@ -29,5 +29,5 @@
+ 
+ 1.  **Input Validation:** Check if any input coordinate is outside $[0, 1]$. If so, set outputs to 0 and return (gradients initialized to 0) [S7, unofficial][S14, unofficial].
+-2.  **Level Iteration:** Iterate over each resolution level $l$ from $0$ to $L-1$.
++2.  **Level Iteration:** Iterate over each resolution level $l$ from $0$ to $L-1$ [S6, unofficial].
+ 3.  **Scale Calculation:** Compute the scale factor for the current level:
+     $$ \text{scale} = \exp_2(l \cdot S) \cdot H - 1.0 $$
+@@ -42,8 +42,8 @@
+     $$ \text{pos}[d] = \text{pos}[d] - \text{pos\_grid}[d] $$
+     [S7, unofficial][S17, unofficial].
+-6.  **Corner Iteration:** Iterate over all $2^D$ corners of the voxel defined by $\text{pos\_grid}$. For each corner index $idx \in [0, 2^D - 1]$:
++6.  **Corner Iteration:** Iterate over all $2^D$ corners of the voxel defined by $\text{pos\_grid}$ [S7, unofficial]. For each corner index $idx \in [0, 2^D - 1]$:
+     a. **Local Coordinate and Weight:** Determine the local grid coordinate $\text{pos\_grid\_local}$ and interpolation weight $w$. For each dimension $d$:
+-       - If bit $d$ of $idx$ is 0: $\text{pos\_grid\_local}[d] = \text{pos\_grid}[d]$ and weight factor is $(1 - \text{pos}[d])$.
+-       - If bit $d$ of $idx$ is 1: $\text{pos\_grid\_local}[d] = \text{pos\_grid}[d] + 1$ and weight factor is $\text{pos}[d]$.
++       - If bit $d$ of $idx$ is 0: $\text{pos\_grid\_local}[d] = \text{pos\_grid}[d]$ and weight factor is $(1 - \text{pos}[d])$ [S7, unofficial].
++       - If bit $d$ of $idx$ is 1: $\text{pos\_grid\_local}[d] = \text{pos\_grid}[d] + 1$ and weight factor is $\text{pos}[d]$ [S7, unofficial].
+        - $w = \prod_{d=0}^{D-1} \text{weight factor}_d$ [S15, unofficial][S17, unofficial].
+     b. **Hash Index Calculation:** Map the local grid coordinate to a hash table index using the spatial hash function:
+@@ -141,16 +141,21 @@
+     return outputs
+ 
+-def hash_grid_encode_backward(dy_dx, inputs, offsets, grid, L, C, D, H, S, grad_outputs):
++def hash_grid_encode_backward(inputs, offsets, grid, L, C, D, H, S, grad_outputs):
+     """
+     Backward pass for InstantNGP Hash Encoding.
+-    dy_dx: list of B vectors, each of size L*D*C, storing gradients w.r.t inputs
++    inputs: list of B vectors, each of size D, values in [0, 1]
++    offsets: list of L+1 integers, cumulative hash table sizes
++    grid: flattened list of floats, shape [sum(offsets), C]
++    L: number of levels
++    C: channels per level
++    D: input dimensionality
++    H: base resolution
++    S: scale factor exponent
+     grad_outputs: list of L lists of B lists of C, gradients of loss w.r.t outputs
+     """
+     B = len(inputs)
+-    # Initialize gradients for grid entries. 
+-    # In practice, this uses atomicAdd on GPU. Here we simulate accumulation.
+-    # We assume a flat gradient array for the grid.
+     total_size = offsets[L]
+     grad_grid = [0.0] * (total_size * C)
++    dy_dx = [[[[0.0] * C for _ in range(D)] for _ in range(L)] for _ in range(B)]
+     
+     for b in range(B):
+@@ -174,5 +179,4 @@
+                 w = 1.0
+                 pos_grid_local = [0] * D
+-                
+                 for d in range(D):
+                     if (idx & (1 << d)) == 0:
+@@ -188,23 +192,13 @@
+                 # Accumulate gradients into grid
+                 for ch in range(C):
+-                    # grad_outputs[l][b][ch] is dL/dy_lbc
+-                    # dy_lbc/d_grid_index = w
+                     grad_grid[index_base + ch] += w * grad_outputs[l][b][ch]
+                 
+                 # Compute input gradient dy_dx
+-                # dy_dx[b][l*D*C + d*C + ch]
+-                # This requires partial derivatives of pos w.r.t x, which is scale
+-                # And chain rule through interpolation weights
+-                # Simplified: accumulate into dy_dx buffer
+                 for d in range(D):
+                     for ch in range(C):
+-                        # Partial derivative of output w.r.t input x[d]
+-                        # d_out/d_xd = sum_over_corners( w * d_grid/d_xd )
+-                        # d_grid/d_xd = w * scale * (sign)
+-                        # This is complex to implement purely in Python without vectorization,
+-                        # but the logic follows the accumulation of w * scale * (pos[d] or 1-pos[d])
+-                        pass # Placeholder for complex derivative calculation
+-
+-    return grad_grid
++                        sign = 1.0 if (idx & (1 << d)) else -1.0
++                        dy_dx[b][l][d][ch] += w * scale * sign * grad_outputs[l][b][ch]
++                        
++    return grad_grid, dy_dx
+ ```
+ 
+@@ -246,10 +240,9 @@
+ ## Operating characteristics
+ **Time and Memory Complexity:**
+-*   **Time:** Lookup is $O(1)$ per level per point, independent of scene complexity, making it suitable for real-time rendering [S6, unofficial]. Performance remains constant as long as hash table sizes fit in GPU L2 cache (e.g., $2 \cdot L \cdot d \le 6 \text{ MB}$ on RTX 3090) [S6, unofficial].
++*   **Time:** Lookup is $O(1)$ per level per point, independent of scene complexity, making it suitable for real-time rendering [S6, unofficial]. Performance remains constant as long as hash table sizes fit in GPU L2 cache (e.g., $2 \cdot L \cdot T > 6 \text{ MB}$ on RTX 3090 causes significant drops) [S6, unofficial].
+ *   **Memory:** Scales with $L \cdot T \cdot F$. Significantly lower than dense grids which scale cubically with resolution [S13, unofficial][S18].
+ 
+ **Measured Performance:**
+-*   On NVIDIA RTX 3080/4070, training time is reduced from days to minutes [S4, unofficial].
+-*   Rendering at 1920x1080 takes tens of milliseconds [S6, unofficial].
++*   Enables training of high-quality neural graphics primitives in a matter of seconds, and rendering in tens of milliseconds at 1920×1080 [S6, unofficial].
+ 
+ **Strengths and Limitations:**

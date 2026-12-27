@@ -1,0 +1,269 @@
+--- v002.md
++++ v003.md
+@@ -30,5 +30,5 @@
+ 2.  **Selection Aggregation:** Retrieve all splat nodes and apply the global selection mask to identify active splats [S1, unofficial]. For each node, extract the raw means ($\mathbf{xyz}$) and raw opacity logits [S1, unofficial]. If `Ignore transparent splats` is enabled, filter splats where the individual opacity (derived from raw logits via a stable threshold comparison) is below `Minimum splat opacity` [S1, unofficial]. This uses per-splat opacity rather than accumulated rendered opacity, and does not identify floaters by connectivity [S1, unofficial]. Transform the remaining selected centers to world coordinates using the node's world transform matrix $\mathbf{M}$: $\mathbf{p}_{world} = \mathbf{p}_{local} \mathbf{M}_{3\times3}^T + \mathbf{M}_{3\times1}$ [S1, unofficial].
+ 3.  **Voxelization:** Rasterize the world-space centers into a sparse 3D grid, preserving separate height layers for floating blobs and overhangs [S1, unofficial]. The generator samples selected centers rather than each Gaussian's full ellipsoid [S1, unofficial].
+-4.  **Boundary Construction:** Determine the horizontal footprint (unique $(x, z)$ pairs) [S1, unofficial]. Identify the perimeter of the horizontal footprint [S1, unofficial]. For each $(x, z)$ in the footprint, determine the vertical extent $[y_{min}, y_{max}]$ based on the selected splat centers at that location [S1, unofficial]. If $(x, z)$ is on the perimeter (adjacent to an empty cell in the footprint), fill the voxel column from $y_{min}$ up to $y_{ceiling}$ [S1, unofficial]. If $(x, z)$ is internal, fill from $y_{min}$ to $y_{max}$ [S1, unofficial]. Perimeter walls occupy the inside boundary voxel column [S1, unofficial]. Calculate $y_{ceiling}$: the maximum $y$ coordinate of any selected splat center plus `Wall Height`, measured upward along the native -Y axis [S1, unofficial]. Disconnected footprint components remain separate [S1, unofficial].
++4.  **Boundary Construction:** Determine the horizontal footprint (unique $(x, z)$ pairs) [S1, unofficial]. Identify the perimeter of the horizontal footprint [S1, unofficial]. For each $(x, z)$ in the footprint, determine the vertical extent based on the selected splat centers at that location [S1, unofficial]. Perimeter cells fill from a calculated `low` up to `high`, where `high` includes the wall height [S1, unofficial]. Internal cells fill from `low` to `high`, where `high` excludes wall height [S1, unofficial]. Perimeter walls occupy the inside boundary voxel column [S1, unofficial]. Calculate $y_{ceiling}$: the maximum $y$ coordinate of any selected splat center plus `Wall Height`, measured upward along the native -Y axis [S1, unofficial]. Disconnected footprint components remain separate [S1, unofficial].
+ 5.  **Mesh Generation (Smooth Remesh):** Apply a light Gaussian filter to the 3D occupancy field with sigma `Smoothing Amount` [S1, unofficial]. Extract the surface using Lewiner's Marching Cubes algorithm on the filtered field [S1, unofficial]. Smoothing applies to OBJ/GLB/preview geometry, while voxel export retains the underlying occupancy grid (binary format remains solid/empty voxels) [S1, unofficial].
+ 6.  **Export:** OBJ/GLB output the generated mesh; GLB defaults to Lichtfeld world coordinates (native -Y up) [S1, unofficial]. Voxel export quantizes the ceiling to voxel size; binary roofs may extend less than one voxel beyond the exact mesh ceiling [S1, unofficial]. Encode the occupancy grid into the PlayCanvas voxel format [S1, unofficial].
+@@ -42,127 +42,55 @@
+ import math
+ 
+-def generate_collision_mesh(scene, selection_mask, params):
+-    """
+-    Generate collision mesh from selected splats.
+-    params: dict with keys 'detail_idx', 'wall_height', 'smoothing', 
+-            'ignore_transparent', 'opacity_cutoff'
+-    """
+-    # 1. Validate Scene
+-    if scene is None or scene.is_training:
+-        raise ValueError('Load a scene and pause training first.')
++def voxelize(mesh, max_voxels=5000000):
++    if 'voxels' in mesh:
++        voxels = {tuple(v) for v in mesh['voxels']}
++        if len(voxels) > max_voxels:
++            raise ValueError('Voxel export exceeds five million solid voxels.')
++        vertices = mesh['vertices']
++        bounds = {'min': [min(p[a] for p in vertices) for a in range(3)],
++                  'max': [max(p[a] for p in vertices) for a in range(3)]}
++        return encode_voxels(voxels, mesh['spacing'], bounds)
++    s = mesh['spacing']
++    cells = {(x, z): h for x, z, h in mesh['cells']}
++    corners = {}
++    for (x, z), h in cells.items():
++        for key in [(x, z), (x + 1, z), (x, z + 1), (x + 1, z + 1)]:
++            corners.setdefault(key, []).append(h)
++    heights = {key: sum(v) / len(v) for key, v in corners.items()}
++    voxels = set()
++    for x, z in cells:
++        values = [heights[k] for k in [(x, z), (x + 1, z), (x, z + 1), (x + 1, z + 1)]]
++        low = math.floor(min(values) / s) - 1
++        boundary = any(k not in cells for k in [(x - 1, z), (x + 1, z), (x, z - 1), (x, z + 1)])
++        high = math.ceil((max(values) + (mesh['wallHeight'] if boundary else 0)) / s) - 1
++        if len(voxels) + high - low + 1 > max_voxels:
++            raise ValueError('Voxel export exceeds 5 million solid voxels. Choose coarser mesh detail.')
++        voxels.update((x, y, z) for y in range(low, high + 1))
++    vertices = mesh['vertices']
++    bounds = {'min': [min(p[a] for p in vertices) for a in range(3)],
++              'max': [max(p[a] for p in vertices) for a in range(3)]}
++    return encode_voxels(voxels, s, bounds)
+ 
+-    # 2. Aggregate Selected Centers
+-    nodes = [n for n in scene.get_nodes() if n.type == 'SPLAT']
+-    total_gaussians = sum(n.gaussian_count for n in nodes)
+-    if len(selection_mask) != total_gaussians:
+-        raise ValueError('Selection layout does not match this scene.')
+-
+-    world_centers = []
+-    offset = 0
+-    for node in nodes:
+-        if not scene.is_node_effectively_visible(node.id):
+-            offset += node.gaussian_count
+-            continue
+-        count = node.gaussian_count
+-        node_mask = selection_mask[offset:offset+count]
+-        offset += count
+-        if not node_mask.any():
+-            continue
+-
+-        data = node.splat_data()
+-        means_raw = np.asarray(data.means_raw.cpu().numpy()).reshape(-1, 3)
+-        opacity_logits_raw = np.asarray(data.opacity_raw.cpu().numpy()).reshape(-1)
+-
+-        if data.has_deleted_mask():
+-            deleted = np.asarray(data.deleted.cpu().numpy()).reshape(-1).astype(bool)
+-            node_mask &= ~deleted
+-
+-        if params['ignore_transparent']:
+-            candidates = np.flatnonzero(node_mask)
+-            logits = opacity_logits_raw[candidates]
+-            cutoff = params['opacity_cutoff']
+-            if 0 < cutoff < 1:
+-                threshold = math.log(cutoff / (1 - cutoff))
+-                keep = logits >= threshold
+-            else:
+-                keep = np.ones_like(logits, dtype=bool)
+-            node_mask[candidates[~keep]] = False
+-
+-        if not node_mask.any():
+-            continue
+-
+-        selected_means = means_raw[node_mask]
+-        matrix = np.asarray(node.world_transform).reshape(4, 4)
+-        transformed = selected_means @ matrix[:3, :3].T + matrix[:3, 3]
+-        world_centers.append(transformed)
+-
+-    if not world_centers:
+-        raise ValueError('No selected splats remain. Lower the opacity cutoff or disable the transparent-splat filter.')
+-
+-    all_centers = np.concatenate(world_centers, axis=0)
+-    if len(all_centers) == 0:
+-        raise ValueError('No centers to voxelize.')
+-
+-    # 3. Voxelization and Boundary Construction
+-    details = [0.05, 0.1, 0.2, 0.5, 1.0]
+-    voxel_size = details[params['detail_idx']]
+-    wall_height = params['wall_height']
+-
+-    # Quantize centers to grid indices
+-    grid_coords = np.floor(all_centers / voxel_size).astype(int)
+-    footprint = {}
+-    for x, y, z in grid_coords:
+-        key = (x, z)
+-        if key not in footprint:
+-            footprint[key] = {'min_y': y, 'max_y': y}
+-        else:
+-            footprint[key]['min_y'] = min(footprint[key]['min_y'], y)
+-            footprint[key]['max_y'] = max(footprint[key]['max_y'], y)
+-
+-    # Calculate Ceiling Height
+-    global_max_y = np.max(all_centers[:, 1])
+-    ceiling_height_world = global_max_y + wall_height
+-    ceiling_grid_y = int(math.floor(ceiling_height_world / voxel_size))
+-
+-    # Identify Perimeter and Generate Voxels
+-    voxels = set()
+-    max_voxels = 5000000
+-    for (x, z), bounds in footprint.items():
+-        neighbors = [(x-1, z), (x+1, z), (x, z-1), (x, z+1)]
+-        is_perimeter = not any(n in footprint for n in neighbors)
+-        low_y = bounds['min_y']
+-        high_y = ceiling_grid_y if is_perimeter else bounds['max_y']
+-        for y in range(low_y, high_y + 1):
+-            voxels.add((x, y, z))
+-        if len(voxels) > max_voxels:
+-            raise ValueError('Voxel export exceeds 5 million solid voxels. Choose coarser mesh detail.')
+-
+-    # 4. Export (Voxel Format)
++def encode_voxels(voxels, resolution, scene_bounds):
+     if not voxels:
+         raise ValueError('No collision voxels to export.')
+-
+-    origin = [min(p[a] for p in voxels) for a in range(3)]
+-    maximum = [max(p[a] for p in voxels) for a in range(3)]
+-    origin_q = [v // 4 * 4 for v in origin]
+-    maximum_q = [(v // 4 + 1) * 4 for v in maximum]
+-
++    origin = [min(p[a] for p in voxels) // 4 * 4 for a in range(3)]
++    maximum = [(max(p[a] for p in voxels) // 4 + 1) * 4 for a in range(3)]
+     blocks = {}
+     for p in voxels:
+-        q = tuple(p[a] - origin_q[a] for a in range(3))
++        q = tuple(p[a] - origin[a] for a in range(3))
+         key = tuple(v // 4 for v in q)
+-        bit = q[0]%4 + (q[1]%4)*4 + (q[2]%4)*16
++        bit = q[0] % 4 + (q[1] % 4) * 4 + (q[2] % 4) * 16
+         blocks[key] = blocks.get(key, 0) | (1 << bit)
+-
+-    depth = max(1, (max((maximum_q[a]-origin_q[a])//4 for a in range(3))-1).bit_length())
++    depth = max(1, (max((maximum[a] - origin[a]) // 4 for a in range(3)) - 1).bit_length())
+     root = {}
+     for key, mask in blocks.items():
+         node = root
+-        for shift in range(depth-1, 0, -1):
+-            octant = ((key[0]>>shift)&1)|(((key[1]>>shift)&1)<<1)|(((key[2]>>shift)&1)<<2)
++        for shift in range(depth - 1, 0, -1):
++            octant = ((key[0] >> shift) & 1) | (((key[1] >> shift) & 1) << 1) | (((key[2] >> shift) & 1) << 2)
+             node = node.setdefault(octant, {})
+-        octant = (key[0]&1)|((key[1]&1)<<1)|((key[2]&1)<<2)
++        octant = (key[0] & 1) | ((key[1] & 1) << 1) | ((key[2] & 1) << 2)
+         node[octant] = mask
+-
+-    octree_nodes, leaf_data = [0], []
++    nodes, leaf_data = [0], []
+     queue = deque([(root, 0)])
+     interiors = mixed = 0
+@@ -170,30 +98,68 @@
+         node, index = queue.popleft()
+         if isinstance(node, int):
+-            if node == (1 << 64)-1:
+-                octree_nodes[index] = 0xFF000000
++            if node == (1 << 64) - 1:
++                nodes[index] = 0xFF000000
+             else:
+-                if len(leaf_data)//2 >= 1 << 24:
++                if len(leaf_data) // 2 >= 1 << 24:
+                     raise ValueError('Voxel format leaf limit exceeded.')
+-                octree_nodes[index] = len(leaf_data)//2
++                nodes[index] = len(leaf_data) // 2
+                 leaf_data.extend([node & 0xFFFFFFFF, node >> 32])
+                 mixed += 1
+         else:
+-            if len(octree_nodes)+len(node) > 1 << 24:
++            if len(nodes) + len(node) > 1 << 24:
+                 raise ValueError('Voxel format node limit exceeded.')
+-            first = len(octree_nodes)
+-            octree_nodes[index] = (sum(1<<octant for octant in node)<<24)|first
++            first = len(nodes)
++            nodes[index] = (sum(1 << octant for octant in node) << 24) | first
+             interiors += 1
+             for octant in sorted(node):
+-                queue.append((node[octant], len(octree_nodes)))
+-                octree_nodes.append(0)
++                queue.append((node[octant], len(nodes)))
++                nodes.append(0)
++    meta = dict(version='1.1', asset={'generator': 'Lichtfeld Collision Mesh 0.4.0'},
++                gridBounds={'min': [v * resolution for v in origin], 'max': [v * resolution for v in maximum]},
++                sceneBounds=scene_bounds, voxelResolution=resolution, leafSize=4,
++                treeDepth=depth, numInteriorNodes=interiors, numMixedLeaves=mixed,
++                nodeCount=len(nodes), leafDataCount=len(leaf_data))
++    binary = struct.pack(f'<{len(nodes) + len(leaf_data)}I', *(nodes + leaf_data))
++    return meta, binary
+ 
+-    meta = dict(version='1.1', asset={'generator':'Lichtfeld Collision Mesh 0.4.0'},
+-                gridBounds={'min':[v*voxel_size for v in origin_q],'max':[v*voxel_size for v in maximum_q]},
+-                sceneBounds={'min':list(np.min(all_centers, axis=0)), 'max':list(np.max(all_centers, axis=0))},
+-                voxelResolution=voxel_size, leafSize=4, treeDepth=depth,
+-                numInteriorNodes=interiors, numMixedLeaves=mixed,
+-                nodeCount=len(octree_nodes), leafDataCount=len(leaf_data))
+-    binary = struct.pack(f'<{len(octree_nodes)+len(leaf_data)}I', *(octree_nodes+leaf_data))
+-    return meta, binary, all_centers
++def generate():
++    # Obtain scene from host environment [G]
++    scene = lf.get_scene()
++    if scene is None or lf.context().is_training:
++        raise ValueError('Load a scene and pause training first.')
++    nodes = [n for n in scene.get_nodes() if n.type == lf.scene.NodeType.SPLAT]
++    total = sum(n.gaussian_count for n in nodes)
++    mask = scene.selection_mask
++    if mask is None:
++        raise ValueError('Select floor/ground splats first.')
++    mask = np.asarray(mask.cpu().numpy()).reshape(-1).astype(bool)
++    if len(mask) != total:
++        raise ValueError('Selection layout does not match this scene.')
++    chunks, source_names, offset, ignored = [], [], 0, 0
++    for n in nodes:
++        selected = mask[offset:offset + n.gaussian_count].copy()
++        offset += n.gaussian_count
++        if not scene.is_node_effectively_visible(n.id) or not selected.any():
++            continue
++        data = n.splat_data()
++        if data.has_deleted_mask():
++            selected &= ~np.asarray(data.deleted.cpu().numpy()).reshape(-1).astype(bool)
++        if ignore_transparent:
++            candidates = np.flatnonzero(selected)
++            logits = np.asarray(data.opacity_raw.cpu().numpy()).reshape(-1)[candidates]
++            keep = opacity_keep(logits, opacity_cutoff)
++            ignored += int((~keep).sum())
++            selected[candidates[~keep]] = False
++        xyz = np.asarray(data.means_raw.cpu().numpy())[selected]
++        if not len(xyz):
++            continue
++        source_names.append(n.name)
++        matrix = np.asarray(n.world_transform).reshape(4, 4)
++        chunks.append(xyz @ matrix[:3, :3].T + matrix[:3, 3])
++    if not chunks or not sum(len(c) for c in chunks):
++        raise ValueError('No selected splats remain. Lower the opacity cutoff or disable the transparent-splat filter.')
++    # Construct mesh from centers, spacing, wall height, and smoothing parameters [G]
++    mesh = build(np.concatenate(chunks), [.05, .1, .2, .5, 1.][detail], wall_height,
++                 smooth=surface_mode == 0, smoothing=smoothing)
+ ```
+ 
+@@ -207,5 +173,5 @@
+ *   **Time Complexity:** Linear with respect to the number of selected splats for rasterization; marching cubes complexity depends on the volume of the dense grid (capped at 32 million samples) [S1, unofficial].
+ *   **Memory Complexity:** Proportional to the number of solid voxels (capped at 5 million) and the resulting mesh triangles (capped at 2 million for smooth mode) [S1, unofficial].
+-*   **Performance:** The method is fast for sparse selections but can hit the 5 million voxel limit on dense, large-area ground selections [S1, unofficial]. Coarser mesh detail (e.g., 0.5m or 1.0m) reduces voxel count quadratically [S1, unofficial].
++*   **Performance:** The method is fast for sparse selections but can hit the 5 million voxel limit on dense, large-area ground selections [S1, unofficial]. Coarser mesh detail helps if voxel counts exceed limits [S1, unofficial].
+ *   **Strengths:** Handles floating objects and overhangs correctly by preserving vertical layers; explicit ceiling generation ensures watertight enclosures for navigation; smooth remeshing produces clean, manifold geometry suitable for physics engines [S1, unofficial].
+ *   **Limitations:** Sparse selection can leave floor gaps; the transparency filter may exclude dense low-opacity surfaces while keeping high-opacity floaters; thin geometry may distort during smoothing [S1, unofficial].

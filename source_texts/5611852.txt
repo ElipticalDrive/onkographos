@@ -1,0 +1,250 @@
+DirectX 12: DXR Ray Generation
+DirectX 12: DXR Ray Generation
+In the traditional graphics pipeline that has dominated real-time rendering for decades, the process is fundamentally object-centric. The GPU takes a list of triangles, projects them onto a 2D screen, and fills in the resulting pixels. While highly optimized, this approach struggles with phenomena that require global scene knowledge, such as reflections, refractions, and physically accurate shadows. DirectX Raytracing (DXR) flips this paradigm by introducing a view-centric approach. Instead of asking "Where does this triangle land on the screen?", we ask "What does the camera see through this specific pixel?". The entry point for this entire process is the Ray Generation shader. This tutorial provides an exhaustive look at the Ray Generation stage, from the fundamental mathematics of ray casting to advanced techniques like stochastic sampling and depth-of-field simulation.
+The Role of the Ray Generation Shader
+The Ray Generation shader is the "main" function of a raytracing pipeline. It is unique among DXR shaders because it is the only stage that is explicitly invoked by the CPU via the DispatchRays command. Unlike the Closest Hit or Miss shaders, which are triggered by hardware intersections or the absence thereof, the Ray Generation shader is where the developer takes control of the rendering grid. Conceptually, it is very similar to a Compute Shader, but it is specifically optimized to interact with the Raytracing Acceleration Structures and the specialized DXR pipeline state.
+When DispatchRays is called, the GPU launches a grid of threads. Each thread typically corresponds to a single pixel on the screen or a sample within a pixel. The primary responsibility of the Ray Generation shader is to define the origin and direction of a ray for each of these threads, initiate the traversal of the scene using the TraceRay intrinsic, and then process the results returned in the ray payload to write a final color to an output buffer. It is the architect of the scene's light transport, deciding how many rays are cast, how they are distributed, and how the resulting data is integrated into the final image.
+Implementing the C++ Dispatch Mechanism
+Before we can write the HLSL code for the Ray Generation shader, we must understand how the CPU communicates with it. In DirectX 12, we utilize the ID3D12GraphicsCommandList4 interface (or higher) to record the DispatchRays command. This command does not take a standard set of arguments like a draw call; instead, it relies on a D3D12_DISPATCH_RAYS_DESC structure. This structure is essentially a map that tells the GPU where the various shaders and their associated data are located in the Shader Binding Table (SBT).
+The Shader Binding Table is a region of GPU memory that we, as developers, must manually manage. It contains "Shader Records," which consist of a 32-byte Shader Identifier (retrieved from the Pipeline State Object) followed by any local root arguments. For the Ray Generation stage, the SBT usually contains a single record. This record might include a pointer to a constant buffer containing camera matrices or a handle to the output UAV (Unordered Access View) texture.
+```
+void ExecuteRaytracing(ID3D12GraphicsCommandList4* pCmdList, SceneResources* pResources)
+{
+    // The DispatchRays descriptor is the bridge between the CPU and the RayGen shader.
+    D3D12_DISPATCH_RAYS_DESC dispatchDesc = {};
+
+    // 1. Ray Generation Shader Record
+    // This points to the start of the SBT where the RayGen identifier is stored.
+    dispatchDesc.RayGenerationShaderRecord.StartAddress = pResources->SBT->GetGPUVirtualAddress();
+    dispatchDesc.RayGenerationShaderRecord.SizeInBytes = pResources->SbtEntrySize;
+
+    // 2. Miss Shader Table
+    // We must define where the Miss shaders start. Even if we only have one,
+    // we must provide the stride and total size.
+    dispatchDesc.MissShaderTable.StartAddress = pResources->SBT->GetGPUVirtualAddress() + pResources->MissTableOffset;
+    dispatchDesc.MissShaderTable.SizeInBytes = pResources->MissTableSize;
+    dispatchDesc.MissShaderTable.StrideInBytes = pResources->SbtEntrySize;
+
+    // 3. Hit Group Table
+    // This points to the Closest Hit, Any Hit, and Intersection shaders.
+    dispatchDesc.HitGroupTable.StartAddress = pResources->SBT->GetGPUVirtualAddress() + pResources->HitGroupTableOffset;
+    dispatchDesc.HitGroupTable.SizeInBytes = pResources->HitGroupTableSize;
+    dispatchDesc.HitGroupTable.StrideInBytes = pResources->SbtEntrySize;
+
+    // 4. Dispatch Dimensions
+    // These define the grid size. Typically, this matches the screen resolution.
+    dispatchDesc.Width = pResources->Width;
+    dispatchDesc.Height = pResources->Height;
+    dispatchDesc.Depth = 1;
+
+    // Bind the Raytracing Pipeline State Object (RTPSO)
+    pCmdList->SetPipelineState1(pResources->RTPSO.Get());
+
+    // Execute the dispatch. This triggers the Ray Generation shader on the GPU.
+    pCmdList->DispatchRays(&dispatchDesc);
+}
+```
+The SizeInBytes and StrideInBytes members are critical. DXR requires that shader records be aligned to 32 bytes (D3D12_RAYTRACING_SHADER_RECORD_BYTE_ALIGNMENT). If your records contain local root arguments (like a descriptor handle or a 64-bit GPU virtual address), you must ensure the stride is large enough to encompass the 32-byte identifier plus your custom data, all while maintaining the 32-byte alignment.
+The Mathematics of Ray Casting
+Once the DispatchRays command is executed, the GPU launches the Ray Generation shader. Each thread must now calculate a unique ray that passes from the camera "eye" through its assigned pixel on the "view plane." This involves transforming coordinates from screen space (pixels) to Normalized Device Coordinates (NDC), then to View Space, and finally to World Space.
+The screen space coordinate is provided by the DispatchRaysIndex() intrinsic. If our dispatch width is 1920, DispatchRaysIndex().x will range from 0 to 1919. To convert this to NDC, we divide the current index by the total dimensions (provided by DispatchRaysDimensions()). In NDC, the coordinates should range from -1 to 1, where (-1, -1) is the bottom-left and (1, 1) is the top-right.
+The fundamental ray equation is defined as:
+$$Ray(t) = O + t \cdot D$$
+Where $O$ is the ray origin (the camera position in world space), $D$ is the normalized ray direction, and $t$ is the distance along the ray. To find $D$, we take our NDC coordinate and multiply it by the inverse of the camera's projection matrix to get a vector in View Space. We then multiply that View Space vector by the inverse of the camera's view matrix (also known as the Camera-to-World matrix) to get the direction in World Space.
+```
+// HLSL Ray Generation Shader Basics
+
+struct RayPayload
+{
+    float4 Color;
+};
+
+// Global resources bound via the Root Signature
+RaytracingAccelerationStructure Scene : register(t0);
+RWTexture2D<float4> RenderTarget : register(u0);
+
+cbuffer CameraParams : register(b0)
+{
+    float4x4 ViewInv; // Inverse View Matrix
+    float4x4 ProjInv; // Inverse Projection Matrix
+};
+
+[shader("raygeneration")]
+void MyRayGenShader()
+{
+    // Retrieve the current pixel coordinate and the total screen size
+    uint2 launchIndex = DispatchRaysIndex().xy;
+    float2 dims = float2(DispatchRaysDimensions().xy);
+
+    // 1. Calculate the Normalized Device Coordinate (NDC)
+    // We add 0.5 to the index to shoot through the center of the pixel.
+    float2 d = (((float2)launchIndex + 0.5f) / dims) * 2.0f - 1.0f;
+
+    // Invert the Y-axis because screen coordinates start at the top-left (0,0)
+    // while NDC typically assumes the bottom-left is (-1, -1).
+    d.y = -d.y;
+
+    // 2. Unproject the NDC coordinate into View Space
+    // We assume a depth of 1.0 (the far plane) for the direction calculation.
+    float4 target = mul(float4(d.x, d.y, 1.0f, 1.0f), ProjInv);
+
+    // 3. Transform the View Space direction into World Space
+    // We normalize the target vector (after perspective divide) to get the direction.
+    float3 rayDir = mul(float4(normalize(target.xyz / target.w), 0.0f), ViewInv).xyz;
+
+    // 4. The ray origin is the world-space position of the camera
+    float3 rayOrigin = ViewInv[3].xyz;
+
+    // 5. Initialize the Ray Description
+    RayDesc ray;
+    ray.Origin = rayOrigin;
+    ray.Direction = rayDir;
+    ray.TMin = 0.001f; // Avoid self-intersection with the near plane or geometry
+    ray.TMax = 10000.0f; // Maximum distance the ray will travel
+
+    // 6. Trace the ray
+    RayPayload payload;
+    payload.Color = float4(0, 0, 0, 0);
+
+    TraceRay(Scene, RAY_FLAG_NONE, 0xFF, 0, 1, 0, ray, payload);
+
+    // 7. Write the result to the output texture
+    RenderTarget[launchIndex] = payload.Color;
+}
+```
+The TraceRay intrinsic is the most complex function in HLSL. It takes seven arguments: the Top-Level Acceleration Structure, ray flags (like RAY_FLAG_CULL_BACK_FACING_TRIANGLES), an instance inclusion mask, the hit group index offset, the hit group stride, the miss shader index, the ray description, and finally the payload. The payload is passed by reference; the Closest Hit or Miss shaders will modify it, and the Ray Generation shader will read the updated values after the TraceRay call returns.
+Advanced Ray Generation: Anti-Aliasing and Jittering
+One of the major advantages of raytracing is the ease with which we can implement high-quality anti-aliasing. In rasterization, we often rely on post-processing techniques like TAA (Temporal Anti-Aliasing) or expensive hardware techniques like MSAA. In Ray Generation, we can implement Super-Sampling by casting multiple rays per pixel or by using a technique called "Jittering."
+Jittering involves adding a small, random offset to the pixel coordinate before converting it to NDC. Instead of always shooting through the center of the pixel (0.5, 0.5), we pick a random point within the pixel's boundaries. Over many frames, if we accumulate the results, the jagged edges of geometry will naturally soften into a perfectly anti-aliased image. This is a form of Monte Carlo integration.
+```
+// Example of Jittered Ray Generation for Anti-Aliasing
+// This assumes we have a random number generator function available.
+
+float2 GetJitteredOffset(uint2 pixelIndex, uint frameIndex)
+{
+    // A simple pseudo-random generator based on pixel index and time
+    float r1 = GenerateRandomFloat(pixelIndex, frameIndex);
+    float r2 = GenerateRandomFloat(pixelIndex, frameIndex + 7);
+    return float2(r1, r2); // Returns values between 0.0 and 1.0
+}
+
+[shader("raygeneration")]
+void JitteredRayGen()
+{
+    uint2 launchIndex = DispatchRaysIndex().xy;
+    float2 dims = float2(DispatchRaysDimensions().xy);
+
+    // Get a random offset within the pixel bounds [0, 1]
+    float2 offset = GetJitteredOffset(launchIndex, GlobalFrameIndex);
+
+    // Use the offset instead of the fixed 0.5f
+    float2 d = (((float2)launchIndex + offset) / dims) * 2.0f - 1.0f;
+    d.y = -d.y;
+
+    // ... Proceed with unprojection and TraceRay as before ...
+}
+```
+This stochastic approach is the foundation for many advanced effects. By introducing randomness into the Ray Generation shader, we can simulate complex physical phenomena. For example, by jittering the ray origin within a disk, we can simulate the lens of a physical camera, creating a Depth of Field (DoF) effect. By jittering the ray direction over time, we can simulate Motion Blur.
+Simulated Depth of Field (DoF)
+In a standard "pinhole" camera model, everything in the scene is in perfect focus because all rays pass through a single point (the origin). In a real camera, the lens has a physical aperture. Light from a point in the scene passes through different parts of the lens and converges back to a single point on the sensor only if that point is at the "focal distance." Objects closer or further away appear blurred, creating a "Circle of Confusion."
+To simulate this in a Ray Generation shader, we define a lens radius and a focal distance. Instead of starting the ray at the camera origin, we pick a random point on a disk that represents the lens. We then calculate a point on the "focal plane" that a pinhole ray would have hit. Finally, we create a new ray that starts at the random point on the lens and passes through the point on the focal plane.
+```
+// Depth of Field Calculation in RayGen
+
+float3 CalculateDoFRay(float2 ndc, float lensRadius, float focalDistance, float3 origin, float4x4 ViewInv, float4x4 ProjInv)
+{
+    // 1. Calculate the standard pinhole ray direction in World Space
+    float4 target = mul(float4(ndc.x, ndc.y, 1.0f, 1.0f), ProjInv);
+    float3 pDir = mul(float4(normalize(target.xyz / target.w), 0.0f), ViewInv).xyz;
+
+    // 2. Calculate the focal point (where the pinhole ray hits the focal plane)
+    // We assume the pinhole ray origin is the center of the lens.
+    float3 focalPoint = origin + pDir * focalDistance;
+
+    // 3. Pick a random point on the lens disk (View Space)
+    float2 lPoint = RandomPointOnDisk() * lensRadius;
+
+    // 4. Transform the lens point to World Space
+    float3 worldLensPoint = origin + (ViewInv[0].xyz * lPoint.x) + (ViewInv[1].xyz * lPoint.y);
+
+    // 5. The new ray starts at the lens point and targets the focal point
+    float3 dofDir = normalize(focalPoint - worldLensPoint);
+
+    return dofDir;
+}
+```
+By increasing the lensRadius, the blur becomes more pronounced. By changing the focalDistance, we can change which part of the scene is in focus. This demonstrates how the Ray Generation shader serves as a powerful simulator of physical optics, far beyond the capabilities of a simple rasterizer.
+Recursive Raytracing and Path Tracing
+While the primary rays cast by the Ray Generation shader are necessary to see the scene, the real power of DXR lies in recursion. The Ray Generation shader is not limited to calling TraceRay once. For example, to implement reflections, the Closest Hit shader could signal the Ray Generation shader to cast a second ray, or the Closest Hit shader could call TraceRay itself.
+In a modern Path Tracer, the Ray Generation shader often initiates a loop. A ray is cast, hits a surface, and then a new ray is cast from that surface in a random direction to sample the incoming light. This continues until a maximum number of "bounces" is reached.
+```
+[shader("raygeneration")]
+void PathTracerRayGen()
+{
+    uint2 launchIndex = DispatchRaysIndex().xy;
+    float3 accumulatedColor = float3(0, 0, 0);
+    uint samplesPerPixel = 16;
+
+    for (uint i = 0; i < samplesPerPixel; i++)
+    {
+        RayDesc ray = SetupInitialRay(launchIndex, i);
+        RayPayload payload;
+        payload.Color = float4(0, 0, 0, 1.0); // 1.0 in alpha indicates throughput
+
+        // This is a simplified iterative path tracing loop
+        for (uint bounce = 0; bounce < 4; bounce++)
+        {
+            TraceRay(Scene, RAY_FLAG_NONE, 0xFF, 0, 1, 0, ray, payload);
+
+            // The payload would be structured to return the hit info
+            // and the next ray direction for the bounce.
+            if (payload.HitSky) 
+            {
+                accumulatedColor += payload.Color.rgb * payload.Throughput;
+                break;
+            }
+
+            // Update the ray for the next bounce
+            ray.Origin = payload.NextOrigin;
+            ray.Direction = payload.NextDirection;
+            payload.Throughput *= payload.SurfaceAlbedo;
+        }
+    }
+
+    RenderTarget[launchIndex] = float4(accumulatedColor / (float)samplesPerPixel, 1.0f);
+}
+```
+The Ray Generation shader is the conductor of this performance. It must carefully manage the payload data and the loop state. It's important to note that deep recursion can significantly impact performance, as it increases the register pressure and the complexity of the GPU's execution state.
+Optimization: Tiled Rendering and Denoising
+Raytracing is computationally expensive. Casting hundreds of rays per pixel is often too slow for real-time 60 FPS performance on current hardware. Consequently, Ray Generation shaders are often designed to work with "Denoising" filters. Instead of casting many rays per pixel, we might cast only one or two very noisy rays and then use a sophisticated spatio-temporal filter (like Nvidia's DLSS or AMD's FSR) to smooth the image.
+In these scenarios, the Ray Generation shader often outputs additional information to "G-Buffers," such as world-space normals, motion vectors, and depth. These auxiliary buffers are used by the denoiser to understand the geometry of the scene and intelligently blur the noise without losing sharp edges.
+Furthermore, we can optimize the dispatch itself. Instead of a simple 2D grid, we can use "Tiled" or "Variable Rate" raytracing. We might analyze the previous frame to identify areas of the screen with high detail or rapid motion and focus our ray budget there, while casting fewer rays in flat, static areas.
+Handling the Output: ASCII Visual Representation
+When the Ray Generation shader completes its TraceRay calls and processing, it writes to a RWTexture2D. In a real application, this is presented to the window. To visualize the concept of what the Ray Generation shader produces—a mapping of world-space data to a pixel grid—consider this ASCII representation of a simple raytraced sphere over a horizon.
+```
+Output of Ray Generation Shader (Conceptual Visual):
+
+. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 
+. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 
+. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 
+. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 
+. . . . . . . . . . . . . . . ( ( ( ( ( . . . . . . . . . . . . . . . . . 
+. . . . . . . . . . . . . . ( ( ( ( ( ( ( . . . . . . . . . . . . . . . . 
+. . . . . . . . . . . . . . ( ( ( ( ( ( ( . . . . . . . . . . . . . . . . 
+. . . . . . . . . . . . . . . ( ( ( ( ( . . . . . . . . . . . . . . . . . 
+_________________________________________________________________________
+# # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # 
+# # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # 
+# # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # 
+
+Legend:
+. = Miss Shader (Sky)
+( = Closest Hit Shader (Sphere Surface)
+_ = Closest Hit Shader (Horizon Line)
+# = Closest Hit Shader (Ground Plane)
+```
+In the Ray Generation shader, every character in that grid represents a unique execution of the VSMain or MyRayGenShader logic. The threads that hit the sphere executed different lighting code than the threads that hit the ground, but they were all coordinated by the same entry-point logic we have explored.
+Conclusion
+The Ray Generation shader is the most flexible and powerful stage in the DirectX Raytracing pipeline. It transcends the limitations of fixed-function hardware by giving the developer absolute control over how light is sampled and how the virtual camera perceives the world. By mastering the coordinate transformations, the TraceRay intrinsic, and stochastic techniques like jittering and lens simulation, you can create images of unparalleled realism. Whether you are building a simple shadow renderer or a complex multi-bounce path tracer, the Ray Generation shader is where your vision begins its journey through the scene. Success in DXR requires a deep respect for the mathematical foundations of optics and a meticulous approach to GPU memory management, but the rewards are a visual fidelity that was once the exclusive domain of offline movie rendering.
+Acceleration Structures
+Hit & Miss Shaders

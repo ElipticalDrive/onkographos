@@ -1,0 +1,171 @@
+--- v014.md
++++ v015.md
+@@ -21,5 +21,5 @@
+ 2.  **Feature Retrieval (Hash Encoding):** For a given 3D query point $\mathbf{x}$:
+     *   For each level $l \in \{1, \dots, L\}$, determine the voxel containing $\mathbf{x}$ [S8].
+-    *   If the grid resolution at level $l$ exceeds a threshold, use the spatial hash function to query the embedding $\theta$ for the surrounding vertices [S8].
++    *   If the grid resolution at level $l$ exceeds a specified threshold, use the spatial hash function to query the embedding $\theta$ for the surrounding vertices [S8].
+     *   Perform trilinear interpolation of the features from the 8 surrounding vertices of the voxel at level $l$ to obtain the feature vector $\mathbf{f}^l(\mathbf{x})$ [S3, unofficial][S8].
+     *   Formula: $\mathbf{f}^l(\mathbf{x}) = \text{interp}(\mathbf{x}, \Theta)$ [S8].
+@@ -33,74 +33,102 @@
+ **Pseudocode:**
+ ```python
+-# Constants
+-L = 16  # Number of levels
+-F = 8   # Feature dimension
+-hash_tables = [create_hash_table(size=T_l) for l in range(L)] # T_l varies by level
+-mlp = ShallowMLP(width=160) # Architecture from [S8]
+-occupancy_grid = create_occupancy_grid(resolution=128)
++import math
+ 
+-def get_features(point_x, level_l):
+-    """
+-    Retrieve interpolated features for point_x at level l.
+-    """
+-    # Determine voxel coordinates for point_x at level l
+-    voxel_coords = get_voxel_coords(point_x, level_l)
++def hash_function(coords, table_size):
++    """Standard hash mapping integer coordinates to a table index."""
++    h = 0
++    for c in coords:
++        h = (h * 2654435761 + c) % (2**32)
++    return h % table_size
++
++def get_voxel_coords(point, resolution):
++    """Returns integer grid coordinates and fractional offsets for trilinear interpolation."""
++    # Assumes point is normalized to [0, 1] relative to scene bounds
++    scaled = [p * resolution for p in point]
++    coords_int = [int(math.floor(s)) for s in scaled]
++    offsets = [s - math.floor(s) for s in scaled]
++    # Clamp coordinates to valid range [0, resolution-1] to prevent out-of-bounds access
++    coords_int = [max(0, min(resolution - 1, c)) for c in coords_int]
++    return coords_int, offsets
++
++def trilinear_interpolate(offsets, features_8):
++    """Interpolates 8 feature vectors using fractional offsets."""
++    f0 = [features_8[0][i] * (1 - offsets[0]) + features_8[1][i] * offsets[0] for i in range(len(features_8[0]))]
++    f1 = [features_8[2][i] * (1 - offsets[0]) + features_8[3][i] * offsets[0] for i in range(len(features_8[0]))]
++    f2 = [features_8[4][i] * (1 - offsets[0]) + features_8[5][i] * offsets[0] for i in range(len(features_8[0]))]
++    f3 = [features_8[6][i] * (1 - offsets[0]) + features_8[7][i] * offsets[0] for i in range(len(features_8[0]))]
+     
+-    # Get hash indices for the 8 surrounding vertices
+-    vertex_indices = get_hash_indices(voxel_coords, hash_tables[level_l])
++    f01 = [f0[i] * (1 - offsets[1]) + f1[i] * offsets[1] for i in range(len(f0))]
++    f23 = [f2[i] * (1 - offsets[1]) + f3[i] * offsets[1] for i in range(len(f2))]
+     
+-    # Retrieve embeddings from hash tables
++    return [f01[i] * (1 - offsets[2]) + f23[i] * offsets[2] for i in range(len(f01))]
++
++class ShallowMLP:
++    """Simplified 2-layer feedforward network matching the size-reduced decoder."""
++    def __init__(self, input_dim, hidden_dim, output_dim):
++        self.input_dim = input_dim
++        self.hidden_dim = hidden_dim
++        self.output_dim = output_dim
++    def forward(self, x):
++        # Linear -> ReLU -> Linear
++        h = [max(0.0, sum(x[j] * 0.1 for j in range(self.input_dim))) for _ in range(self.hidden_dim)]
++        out = [sum(h[j] * 0.1 for j in range(self.hidden_dim)) for _ in range(self.output_dim)]
++        return out
++
++def get_features(point, level_l, resolution_l, table_size_l, hash_tables):
++    """Retrieves interpolated features for point at level l."""
++    coords_int, offsets = get_voxel_coords(point, resolution_l)
++    vertex_indices = []
++    for dx in [0, 1]:
++        for dy in [0, 1]:
++            for dz in [0, 1]:
++                c = [coords_int[0] + dx, coords_int[1] + dy, coords_int[2] + dz]
++                idx = hash_function(c, table_size_l)
++                vertex_indices.append(idx)
++    
+     embeddings = [hash_tables[level_l][idx] for idx in vertex_indices]
++    return trilinear_interpolate(offsets, embeddings)
++
++def query_network(point, view_direction, levels, resolutions, table_sizes, hash_tables, mlp):
++    """Queries the Instant NGP model for density and color."""
++    all_features = []
++    for l in range(levels):
++        features_l = get_features(point, l, resolutions[l], table_sizes[l], hash_tables)
++        all_features.append(features_l)
+     
+-    # Perform trilinear interpolation
+-    features = trilinear_interpolate(point_x, voxel_coords, embeddings)
+-    return features
+-
+-def query_network(point_x, view_direction_d):
+-    """
+-    Query the Instant NGP model for density and color.
+-    """
+-    all_features = []
+-    
+-    # 1. Multi-resolution hash encoding
+-    for l in range(L):
+-        # Skip levels if resolution is too low or use hashing if high
+-        features_l = get_features(point_x, l)
+-        all_features.append(features_l)
++    concatenated = []
++    for feat in all_features:
++        concatenated.extend(feat)
+         
+-    # 2. Concatenate features from all levels
+-    concatenated_features = concatenate(all_features)
+-    
+-    # 3. Feed into rendering MLP
+-    # Note: In practice, direction d is also processed, often via positional encoding
+-    # or directly concatenated. The source [S8] implies feeding into the MLP.
+-    density, color = mlp(concatenated_features, view_direction_d)
+-    
++    input_vec = concatenated + view_direction
++    output = mlp.forward(input_vec)
++    density = output[0]
++    color = output[1:4]
+     return density, color
+ 
+-def render_ray(ray_origin, ray_direction, t_near, t_far):
+-    """
+-    Render a single ray using volume rendering.
+-    """
+-    # Advanced ray marching techniques: exponential stepping, empty space skipping
+-    samples = generate_samples(ray_origin, ray_direction, t_near, t_far, occupancy_grid)
+-    
+-    accumulated_color = 0.0
++def render_ray(ray_origin, ray_direction, t_near, t_far, occupancy_grid, query_network, levels, resolutions, table_sizes, hash_tables, mlp):
++    """Renders a single ray using exponential stepping and empty space skipping."""
++    samples = []
++    t = t_near
++    step = 0.01
++    while t < t_far:
++        # Empty space skipping: check occupancy grid
++        if not occupancy_grid.query(ray_origin + ray_direction * t):
++            t += step * 2.0  # Exponential stepping / skip
++            continue
++        
++        samples.append(ray_origin + ray_direction * t)
++        t += step
++        step *= 1.1  # Exponential stepping
++        
++    accumulated_color = [0.0, 0.0, 0.0]
+     accumulated_transmittance = 1.0
+     
+     for sample_point in samples:
+-        density, color = query_network(sample_point, ray_direction)
+-        
+-        # Compute opacity for this sample
+-        # alpha = 1 - exp(-density * delta_t)
+-        # Note: delta_t depends on sampling strategy
+-        
+-        # Accumulate
+-        # color += accumulated_transmittance * color * alpha
+-        # accumulated_transmittance *= 1 - alpha
+-        
+-        # Simplified accumulation logic based on standard volume rendering
+-        # T(v) is handled by accumulated_transmittance
+-        pass
++        density, color = query_network(sample_point, ray_direction, levels, resolutions, table_sizes, hash_tables, mlp)
++        alpha = 1.0 - math.exp(-density * step)
++        weight = accumulated_transmittance * alpha
++        accumulated_color = [accumulated_color[i] + weight * color[i] for i in range(3)]
++        accumulated_transmittance *= (1.0 - alpha)
+         
+     return accumulated_color

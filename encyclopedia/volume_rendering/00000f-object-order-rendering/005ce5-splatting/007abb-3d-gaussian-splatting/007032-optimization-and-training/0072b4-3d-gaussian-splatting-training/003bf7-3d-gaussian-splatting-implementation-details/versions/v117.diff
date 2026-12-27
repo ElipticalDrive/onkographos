@@ -1,0 +1,559 @@
+--- v116.md
++++ v117.md
+@@ -4,95 +4,187 @@
+ 
+ ## Overview
+-This article details the specific implementation parameters, data structures, and optimization loops required to train and render 3D Gaussian Splatting (3DGS) scenes, focusing on the CUDA-based rasterization and gradient computation pipeline. It solves the problem of translating the theoretical differentiable rendering formulation into a high-performance, GPU-accelerated training loop that manages memory, precision, and densification heuristics. It sets itself apart from general optimization strategies by providing the concrete hyperparameters, kernel behaviors, and numerical stability measures (such as half-precision handling) necessary for a working implementation, linking to [3D Gaussian Splatting Training](3761-3d-gaussian-splatting-training.md) for the broader training schedule and [Rendering Implementation and Acceleration](21069-rendering-implementation-and-acceleration.md) for the underlying rasterization mechanics.
++This article details the specific implementation parameters, data structures, and training loop configurations required to reproduce the standard 3D Gaussian Splatting (3DGS) optimization and rendering pipeline. It solves the gap between the theoretical formulation of differentiable volumetric rendering and a working software implementation, focusing on the CUDA kernel logic, memory management, and hyperparameter schedules. It sets itself apart from sibling methods like [Physical Parameter Optimization](4111-physical-parameter-optimization.md) by focusing on the core rasterization and gradient computation mechanics rather than physical accuracy, and from [Densification Strategy](6234-densification-strategy.md) by defining the *when* and *how* of the densification events rather than the geometric criteria for selection.
+ 
+ ## How it works
++The implementation consists of a forward rasterization pass, a backward gradient pass, and an iterative optimization loop with densification.
++
+ ### Inputs and Outputs
+-*   **Inputs:** A set of $N$ 3D Gaussian primitives $\{G_i\}_{i=1}^N$, each defined by position $\mu_i$, scale $S_i$, rotation $R_i$, opacity $\alpha_i$, and spherical harmonic (SH) coefficients $c_{i,lm}$. Input images $I_t$ with known camera poses $C_t$.
+-*   **Outputs:** Rendered images $\hat{I}_t$, depth maps, and updated Gaussian parameters after gradient descent.
++*   **Inputs:** A set of $N$ 3D Gaussian primitives $\{G_i\}_{i=1}^N$, where each $G_i$ is defined by position $\mu_i \in \mathbb{R}^3$, covariance $\Sigma_i \in \mathbb{R}^{3 \times 3}$ (or scale $s_i \in \mathbb{R}^3$ and rotation $q_i \in \mathbb{R}^4$), opacity $\alpha_i \in \mathbb{R}$, and spherical harmonic (SH) coefficients $c_{i,lm}$. Camera parameters (intrinsics $K$, extrinsics $R, t$) and image dimensions $H, W$.
++*   **Outputs:** Rendered RGB image $I \in \mathbb{R}^{H \times W \times 3}$, depth map $D \in \mathbb{R}^{H \times W}$, and accumulated opacity $A \in \mathbb{R}^{H \times W}$.
+ 
+ ### Data Structures
+-The implementation typically uses a flat array of Gaussian attributes for cache efficiency during rasterization.
+-*   **Gaussian Attributes:** A contiguous block of memory storing:
+-    *   `pos`: 3 floats (x, y, z).
+-    *   `rot`: 4 floats (quaternion, normalized).
+-    *   `scale`: 3 floats (log-scale or direct scale).
+-    *   `opacity`: 1 float.
+-    *   `sh_coeffs`: $K \times 3$ floats (where $K$ is the number of SH bands, e.g., 9 for degree 1).
+-*   **Tile/Screen Data:** During rasterization, Gaussians are projected to 2D. The kernel sorts Gaussians by depth within each tile.
+-*   **Optimizer State:** Adam optimizer state (momentum buffers) stored in half-precision (FP16) or mixed precision to save memory [S2].
++The scene is stored in a flat array of Gaussian attributes for cache coherency during rasterization.
++*   **Gaussian Attributes Array:** A contiguous block of memory containing interleaved or struct-of-arrays (SoA) fields.
++    *   `pos`: `float3` (32-bit float, 12 bytes).
++    *   `rot`: `float4` (quaternion, 16 bytes).
++    *   `scale`: `float3` (12 bytes).
++    *   `opacity`: `float` (32-bit float, 4 bytes).
++    *   `sh_coeffs`: `float` array of size $3 \times (L+1)^2$ for degree $L$. For $L=1$, size is 12 (4 bytes each).
++*   **Tile Data:** The image is divided into tiles (e.g., $16 \times 16$ pixels). Each tile maintains a list of active Gaussians and a depth-sorted order.
++*   **Gradient Storage:** Separate arrays for `pos_grad`, `rot_grad`, `scale_grad`, `opacity_grad`, and `sh_grad` matching the attribute layout.
+ 
+ ### Numbered Steps
+-1.  **Initialization:** Initialize Gaussians from Structure-from-Motion (SfM) points. Set SH degree to 0 initially, then increase to degree 1 or 3 as training progresses [S3].
+-2.  **Forward Pass (Rasterization):**
+-    *   For each camera view, project 3D Gaussians to 2D screen space using the camera projection matrix and Jacobian [S2].
+-    *   Compute 2D covariance matrix $\Sigma_{2D}$ from 3D covariance $\Sigma_{3D}$ and camera Jacobian $J$: $\Sigma_{2D} = J W \Sigma_{3D} W^T J^T$, where $W$ is the view rotation [S2].
+-    *   Rasterize Gaussians into tiles. For each pixel, compute the alpha contribution $\alpha_i$ based on the 2D Gaussian density.
+-    *   Perform alpha compositing: $C = \sum_i c_i \alpha_i \prod_{j<i} (1-\alpha_j)$, where $c_i$ is the color sampled from SH coefficients at the viewing direction [S2].
+-    *   Use half-precision (FP16) memory fetches for feature vectors during rasterization to reduce register pressure [S2].
+-3.  **Loss Computation:**
+-    *   Compute photometric loss $\mathcal{L}_{rgb} = (1-\lambda)\mathcal{L}_1 + \lambda\mathcal{L}_{SSIM}$ between rendered image $\hat{I}$ and ground truth $I$ [S6].
+-    *   Apply an automatic scaling factor to loss values to improve half-precision training stability [S2].
+-4.  **Backward Pass (Gradient Computation):**
+-    *   Compute gradients of the loss with respect to Gaussian parameters (position, scale, rotation, opacity, SH coefficients) using the chain rule through the differentiable rasterization [S2].
+-    *   Use custom CUDA kernels for efficient forward and backward logic, often leveraging tiny-cuda-nn's JIT-compiled cooperative vector MLPs if neural components are involved [S2].
+-5.  **Optimization Step:**
+-    *   Update Gaussian parameters using the Adam optimizer with a learning rate of $1 \times 10^{-3}$ [S3].
+-    *   Apply densification and pruning heuristics based on gradient magnitudes and opacity thresholds [S1].
++
++1.  **Preprocessing (Per Gaussian):**
++    *   Compute the world-to-view transformation matrix $W$.
++    *   Compute the Jacobian $J$ of the perspective projection.
++    *   Compute the 2D covariance matrix $\Sigma_{2D} = J W \Sigma_{world} W^T J^T$.
++    *   Compute the 2D bounding box for each Gaussian to determine which tiles it overlaps.
++    *   Compute the normalization factor $N = \frac{1}{2\pi \sqrt{\det(\Sigma_{2D})}}$.
++
++2.  **Forward Rasterization (CUDA Kernel):**
++    *   **Tile Launch:** Launch one thread block per tile.
++    *   **Gaussian Selection:** Each thread block identifies Gaussians overlapping its tile.
++    *   **Sorting:** Sort selected Gaussians by depth (z-coordinate) within the tile.
++    *   **Alpha Blending:** For each pixel in the tile, iterate through the sorted Gaussians. Compute the 2D Gaussian value at the pixel center:
++        $$ \sigma = N \exp\left(-\frac{1}{2} \mathbf{x}^T \Sigma_{2D}^{-1} \mathbf{x}\right) $$
++        where $\mathbf{x}$ is the offset from the Gaussian center.
++        Update accumulated opacity $A$ and color $C$:
++        $$ A_{new} = A_{old} + \alpha \sigma (1 - A_{old}) $$
++        $$ C_{new} = C_{old} + c \alpha \sigma (1 - A_{old}) $$
++        where $c$ is the color derived from SH coefficients evaluated at the view direction.
++    *   **Clamping:** Clamp opacity $\alpha$ to $[\alpha_{min}, 1]$ to prevent numerical instability.
++
++3.  **Backward Pass (CUDA Kernel):**
++    *   Compute gradients of the loss $\mathcal{L}$ with respect to $C_{new}$ and $A_{new}$.
++    *   Propagate gradients back through the alpha blending equation to $\sigma$, $\alpha$, and $c$.
++    *   Compute gradients of $\sigma$ with respect to $\Sigma_{2D}$, then to $\Sigma_{world}$, then to $s$ and $q$.
++    *   Compute gradients of $\Sigma_{2D}$ with respect to $J$ and $W$, then to camera parameters (if optimized).
++    *   Accumulate gradients into the gradient storage arrays.
++
++4.  **Optimization Loop (Host/CPU):**
++    *   **Iteration $t$:**
++        *   Sample a random training image.
++        *   Perform Forward Rasterization.
++        *   Compute Loss $\mathcal{L} = \mathcal{L}_{L1} + \lambda \mathcal{L}_{SSIM}$.
++        *   Perform Backward Pass.
++        *   Update Gaussian parameters using Adam optimizer with learning rate $\eta = 1 \times 10^{-3}$ for positions/scales/rotations and $\eta_{SH} = 2.5 \times 10^{-5}$ for SH coefficients [S3].
++        *   **Densification (every 100 iterations):**
++            *   Compute view-space position gradient magnitude for each Gaussian.
++            *   **Split:** If gradient > $T_{split}$ (e.g., 0.02) and scale is small, split the Gaussian into two.
++            *   **Clone:** If gradient > $T_{split}$ and scale is large, clone the Gaussian.
++            *   **Prune:** If opacity < $\alpha_{min}$ (e.g., 0.05) or scale is too large, remove the Gaussian.
++        *   **Checkpointing:** Save model state every 1000 iterations.
+ 
+ ### Formulas
+-*   **2D Covariance:** $\Sigma_{2D} = J W \Sigma_{3D} W^T J^T$ [S2].
+-*   **Alpha Compositing:** $C = \sum_i c_i \alpha_i \prod_{j<i} (1-\alpha_j)$ [S2].
+-*   **Loss:** $\mathcal{L} = (1-\lambda)\mathcal{L}_1 + \lambda\mathcal{L}_{SSIM}$ [S6].
+-*   **Opacity Update:** $\alpha_{new} = \alpha_{old} + \eta \frac{\partial \mathcal{L}}{\partial \alpha}$ [G].
++*   **2D Covariance:** $\Sigma_{2D} = J W \Sigma_{world} W^T J^T$
++*   **Gaussian Value:** $\sigma = \frac{1}{2\pi \sqrt{\det(\Sigma_{2D})}} \exp\left(-\frac{1}{2} \mathbf{x}^T \Sigma_{2D}^{-1} \mathbf{x}\right)$
++*   **Alpha Blending:** $C = \sum_{i \in N} c_i \alpha_i \prod_{j=1}^{i-1} (1 - \alpha_j \sigma_j)$
+ 
+ ### Parameters
+-*   **Learning Rate:** $1 \times 10^{-3}$ for Adam [S3].
+-*   **SH Degree:** 1 (or 3 for higher fidelity) [S3].
++*   **Learning Rate:** $1 \times 10^{-3}$ for geometric parameters, $2.5 \times 10^{-5}$ for SH [S3].
++*   **Opacity Threshold ($\alpha_{min}$):** 0.05 [S1].
++*   **Gradient Threshold ($T_{pos}$):** 0.02 for splitting [S1].
+ *   **Densification Interval:** Every 100 iterations [S1].
+ *   **Pruning Interval:** Every 200 iterations [S1].
+-*   **Split Threshold ($T_{pos}$):** 0.02 for view-space position gradient splitting [S1].
+-*   **Opacity Threshold ($\alpha_{min}$):** 0.05 for removing low-opacity Gaussians [S1].
+-*   **Guidance Scale:** 100 for StableDiffusion if using generative priors [S1].
++*   **SH Degree:** 1 (default) [S3].
++*   **Loss Weight ($\lambda$):** 0.2 for SSIM [S12].
+ 
+ ### Edge Cases and Pitfalls
+-*   **Numerical Precision:** Half-precision training can lead to instability. Use automatic loss scaling and mixed-precision support on critical paths [S2]. At high resolutions, enlarged dynamic range of screen-space coordinates can cause precision issues; use fixed-point representation for large-magnitude intermediate values if necessary [S17, unofficial].
+-*   **Degenerate Gaussians:** Gaussians with very small scales or near-zero opacity can cause numerical issues. Prune Gaussians with opacity $< 0.05$ and excessively large radii [S1].
+-*   **Overfitting to Transients:** Standard 3DGS may overfit to transient objects (e.g., moving people). Use methods like [DeSplat](12925-desplat.md) or [Hybrid Gaussian Splatting](21999-hybrid-gaussian-splatting.md) to separate static and transient components [S1].
++*   **Precision:** Half-precision (FP16) rasterization reduces register pressure but can cause numerical instability in the exponential and division operations. Use a scaling factor for loss values to improve stability [S2].
++*   **Boundary Conditions:** Gaussians near the image boundary may have partial coverage. Ensure bounding box calculations account for tile edges.
++*   **Degenerate Covariance:** If $\det(\Sigma_{2D}) \approx 0$, the Gaussian value becomes undefined. Clamp the minimum eigenvalue of $\Sigma_{2D}$ to a small value (e.g., $10^{-6}$).
++*   **Overlapping Gaussians:** Standard alpha blending assumes depth sorting. If depth sorting is incorrect, artifacts appear. Ensure strict depth comparison during sorting.
+ 
+ ### Pseudocode
++
+ ```python
+-def train_3dgs(gaussians, images, cameras, iterations=30000):
+-    optimizer = Adam(gaussians.parameters(), lr=1e-3)
+-    for i in range(iterations):
+-        # 1. Sample a random image and camera
+-        img_idx = random.choice(len(images))
+-        gt_image = images[img_idx]
+-        camera = cameras[img_idx]
++import torch
++import math
++
++def render_gaussians(gaussians, camera, image_width, image_height, tile_size=16):
++    """
++    Forward pass for 3D Gaussian Splatting.
++    
++    Args:
++        gaussians: Dict with keys 'pos', 'rot', 'scale', 'opacity', 'sh_coeffs'
++        camera: Dict with keys 'K', 'R', 't'
++        image_width: int
++        image_height: int
++        tile_size: int
+         
+-        # 2. Forward Pass: Rasterize
+-        # Project Gaussians to 2D, compute 2D covariance, and rasterize
+-        # Use half-precision for feature vectors
+-        rendered_image = rasterize(gaussians, camera, use_fp16=True)
+-        
+-        # 3. Compute Loss
+-        # L = (1 - lambda) * L1 + lambda * L_SSIM
+-        loss = compute_loss(rendered_image, gt_image)
+-        
+-        # 4. Backward Pass
+-        optimizer.zero_grad()
+-        loss.backward()
+-        
+-        # 5. Optimizer Step
+-        optimizer.step()
+-        
+-        # 6. Densification and Pruning
+-        if i % 100 == 0:
+-            densify_gaussians(gaussians, threshold=0.02)
+-        if i % 200 == 0:
+-            prune_gaussians(gaussians, alpha_min=0.05)
++    Returns:
++        rendered_image: Tensor [H, W, 3]
++    """
++    # 1. Preprocessing
++    # Transform Gaussians to view space
++    view_pos = transform_to_view(gaussians['pos'], camera['R'], camera['t'])
++    
++    # Compute 2D covariance
++    # J is Jacobian of perspective projection
++    # W is view transformation matrix
++    J = compute_jacobian(camera['K'], view_pos)
++    W = compute_view_matrix(camera['R'], camera['t'])
++    
++    # Compute 2D covariance for each Gaussian
++    # Sigma_2D = J @ W @ Sigma_world @ W.T @ J.T
++    # Sigma_world is derived from scale and rot
++    sigma_2d = compute_2d_covariance(gaussians['scale'], gaussians['rot'], J, W)
++    
++    # Compute bounding boxes and tile assignments
++    tiles = assign_gaussians_to_tiles(view_pos, sigma_2d, image_width, image_height, tile_size)
++    
++    # 2. Rasterization
++    rendered_image = torch.zeros((image_height, image_width, 3), device=gaussians['pos'].device)
++    
++    for tile_y in range(0, image_height, tile_size):
++        for tile_x in range(0, image_width, tile_size):
++            tile_gaussians = tiles[(tile_y, tile_x)]
++            if not tile_gaussians:
++                continue
+             
+-        # 7. Logging
+-        if i % 1000 == 0:
+-            log_metrics(loss, psnr(rendered_image, gt_image))
++            # Sort by depth
++            tile_gaussians.sort(key=lambda g: g['view_pos'][2])
++            
++            # Alpha blending for each pixel in the tile
++            for y in range(tile_y, min(tile_y + tile_size, image_height)):
++                for x in range(tile_x, min(tile_x + tile_size, image_width)):
++                    accumulated_alpha = 0.0
++                    accumulated_color = torch.zeros(3, device=gaussians['pos'].device)
++                    
++                    for g in tile_gaussians:
++                        # Compute 2D offset
++                        dx = x - g['view_pos'][0]
++                        dy = y - g['view_pos'][1]
++                        
++                        # Compute Gaussian value
++                        sigma = compute_gaussian_value(dx, dy, g['sigma_2d'])
++                        
++                        # Alpha blending
++                        alpha = g['opacity'] * sigma
++                        if alpha < 1e-4:
++                            continue
++                            
++                        weight = alpha * (1 - accumulated_alpha)
++                        accumulated_alpha += weight
++                        accumulated_color += g['color'] * weight
++                        
++                        if accumulated_alpha > 0.99:
++                            break
++                            
++                    rendered_image[y, x] = accumulated_color
++                    
++    return rendered_image
++
++def compute_gaussian_value(dx, dy, sigma_2d):
++    """Compute the 2D Gaussian value at offset (dx, dy)."""
++    # Inverse of 2x2 matrix
++    det = sigma_2d[0,0] * sigma_2d[1,1] - sigma_2d[0,1] * sigma_2d[1,0]
++    if det < 1e-6:
++        return 0.0
++    inv_det = 1.0 / det
++    inv_sigma_2d = torch.tensor([
++        [sigma_2d[1,1] * inv_det, -sigma_2d[0,1] * inv_det],
++        [-sigma_2d[1,0] * inv_det, sigma_2d[0,0] * inv_det]
++    ])
++    
++    # Quadratic form
++    x = torch.tensor([dx, dy])
++    exponent = -0.5 * torch.dot(x, torch.matmul(inv_sigma_2d, x))
++    
++    # Normalization
++    normalization = 1.0 / (2 * math.pi * math.sqrt(det))
++    
++    return normalization * torch.exp(exponent)
+ ```
+ 
+@@ -100,218 +192,221 @@
+ 
+ ### [DeSplat](12925-desplat.md)
+-Decomposes scene into static and per-view distractor Gaussians to handle transient occluders without external models.
++Decomposes scene into static and transient Gaussians to remove distractors.
+ 
+ ### [360 Gaussian Splatting](12929-360-gaussian-splatting.md)
+-Modifies rasterization for spherical rendering to support 360-degree equirectangular images.
++Supports equirectangular images for 360-degree cameras.
+ 
+ ### [Scene Representation and Geometry Constraints](15421-scene-representation-and-geometry-constraints.md)
+-Integrates geometric priors and surface constraints to improve fidelity and enable mesh extraction.
++Defines core primitive math and rendering equations.
+ 
+ ### [Perceptual Wrapper](15438-perceptual-wrapper.md)
+-A post-processing 2D module that synthesizes high-frequency textures to address blurriness in memory-constrained pipelines.
++Post-processing module for high-frequency texture synthesis.
+ 
+ ### [Inverse and Internal Rendering](15764-inverse-and-internal-rendering.md)
+-Extends 3DGS to handle internal volumetric structures and global illumination effects using plane-based supervision.
++Handles internal volumetric structures and global illumination.
+ 
+ ### [Gaussian Frosting](15863-gaussian-frosting.md)
+-Augments a base triangle mesh with an adaptive layer of 3D Gaussians to capture fine volumetric details like hair.
++Augments mesh with adaptive Gaussian layer for fine details.
+ 
+ ### [Semantic and Language Integration](15930-semantic-and-language-integration.md)
+-Associates semantic embeddings with Gaussians for open-vocabulary querying and segmentation.
++Associates semantic embeddings with Gaussians for open-vocabulary querying.
+ 
+ ### [3D Difference-of-Gaussians (3D-DoG)](16198-3d-difference-of-gaussians-3d-dog.md)
+-Uses positive and negative spatial responses to sharpen boundaries in compact models.
++Uses positive and negative responses to sharpen boundaries.
+ 
+ ### [Pruning and Density Control](16215-pruning-and-density-control.md)
+-Manages primitive population dynamically to balance fidelity and efficiency.
++Manages primitive population for efficiency and fidelity.
+ 
+ ### [QuantumGS](16253-quantumgs.md)
+-Integrates Variational Quantum Circuits to capture high-frequency view-dependent effects.
++Integrates Variational Quantum Circuits for view-dependent effects.
+ 
+ ### [Dynamic and Spacetime Modeling](16342-dynamic-and-spacetime-modeling.md)
+-Parameterizes Gaussian attributes as functions of time for dynamic scene rendering.
++Extends 3DGS to handle temporal evolution.
+ 
+ ### [Closed-Form Triangle Splatting (CF-Splat)](16773-closed-form-triangle-splatting-cf-splat.md)
+-Solves appearance estimation via linear least-squares on mesh vertices, avoiding iterative optimization.
++Solves appearance via linear least-squares on mesh vertices.
+ 
+ ### [Softmax-GS](16854-softmax-gs.md)
+-Enforces softmax-based competition among overlapping Gaussians to resolve view-inconsistency.
++Enforces softmax competition among overlapping Gaussians.
+ 
+ ### [Student’s t-Primitive Representation](17072-student-s-t-primitive-representation.md)
+-Replaces Gaussian kernels with heavy-tailed Student’s t-distributions for robustness against outliers.
++Uses heavy-tailed distributions for robustness.
+ 
+ ### [Hierarchical, Graph-Based, and Adaptive Structures](17106-hierarchical-graph-based-and-adaptive-structures.md)
+-Organizes Gaussians into structured representations for scalability and memory efficiency.
++Organizes Gaussians into structured representations for scalability.
+ 
+ ### [Variable Basis Mapping (VBM)](17312-variable-basis-mapping-vbm.md)
+-Transforms volumetric fields into 3DGS using wavelet-domain analysis.
++Transforms volumetric fields to 3DGS via wavelet analysis.
+ 
+ ### [Human Gaussian Splatting](17349-human-gaussian-splatting.md)
+-Represents animatable human avatars and static scenes using 3D Gaussians.
++Represents animatable human avatars.
+ 
+ ### [Uncertainty and Probabilistic Modeling](17380-uncertainty-and-probabilistic-modeling.md)
+-Estimates reliability of predictions by modeling parameter distributions.
++Estimates reliability of predictions.
+ 
+ ### [SCION](17424-scion.md)
+-Replaces independent Gaussians with reusable local primitives and instances for compact storage.
++Hierarchical compositional representation with reusable primitives.
+ 
+ ### [On-the-Fly GS](17509-on-the-fly-gs.md)
+-Enables online training during discrete image acquisition without spatiotemporal continuity.
++Progressive framework for online training.
+ 
+ ### [View-Dependent and Appearance Modeling](17617-view-dependent-and-appearance-modeling.md)
+-Enhances view-dependent effects using PBR models or neural residuals.
++Enhances view-dependent effects beyond SH.
+ 
+ ### [Optimization and Training Loop](17791-optimization-and-training-loop.md)
+-The iterative process minimizing photometric error with standard SGD and densification heuristics.
++Iterative process minimizing photometric error.
+ 
+ ### [BAD-Gaussians](18036-bad-gaussians.md)
+-Recovers sharp scenes from motion-blurred images by optimizing camera trajectories.
++Recovers sharp scenes from motion-blurred images.
+ 
+ ### [LiteTex-GS](18111-litetex-gs.md)
+-Decouples geometry from appearance using local RGB texture maps with progressive resolution allocation.
++Fast texturing with local RGB maps.
+ 
+ ### [Virtual Camera Optimization for Mirror Reflections](18121-virtual-camera-optimization-for-mirror-reflections.md)
+-Models reflections as images from virtual cameras for physically accurate mirror rendering.
++Renders mirror reflections using virtual cameras.
+ 
+ ### [TruncGradGS](18675-truncgradgs.md)
+-Replaces near-zero Gaussian derivative tails with linear surrogates to solve vanishing gradients in dynamic scenes.
++Replaces near-zero derivative tails with linear surrogates.
+ 
+ ### [EfficientGS](18681-efficientgs.md)
+-Optimizes 3DGS for large-scale, high-resolution scenes by reducing redundancy.
++Optimized for large-scale, high-resolution scenes.
+ 
+ ### [Variational 3D Gaussians](18706-variational-3d-gaussians.md)
+-Encodes uncertainty by storing distributions of SH coefficients.
++Models uncertainty via distributions over SH coefficients.
+ 
+ ### [EnvMap-GS](18915-envmap-gs.md)
+-Separates foreground and background for "inside-out" captures, baking background into an environment map.
++Separates foreground and background for outdoor captures.
++
++### [Thermal-Physics-Informed 3D Gaussian Splatting](18935-thermal-physics-informed-3d-gaussian-splatting.md)
++Embeds infrared radiative transfer modeling.
+ 
+ ### [Environment Map Generation from Gaussian Background](18942-environment-map-generation-from-gaussian-background.md)
+-Converts distant background Gaussians into a static 2D equirectangular environment map.
++Converts distant background to equirectangular map.
+ 
+ ### [MAC-Splat](19210-mac-splat.md)
+-Enforces direct 3D consistency supervision for sparse-view reconstruction.
++Enforces 3D consistency for sparse-view synthesis.
+ 
+ ### [Heat Kernel Textures (HKTex)](19427-heat-kernel-textures-hktex.md)
+-Uses anisotropic heat kernels as geodesic equivalents to Gaussians on manifold surfaces.
++UV-free texture representation on manifolds.
+ 
+ ### [EOGS (Earth-observation Gaussian Splatting)](19449-eogs-earth-observation-gaussian-splatting.md)
+-Adapts 3DGS for satellite photogrammetry with shadow modeling and camera corrections.
++Specialized for satellite photogrammetry.
+ 
+ ### [BoundedGS](20068-boundedgs.md)
+-Bounds GPU memory usage by separating rasterization and projection backward passes.
++Bounds GPU memory usage during high-resolution training.
+ 
+ ### [Connectivity-based Visibility for 3D Gaussian Splatting](20071-connectivity-based-visibility-for-3d-gaussian-splatting.md)
+-Replaces depth-ordered blending with connectivity-based visibility filtering.
++Uses connectivity graph for visibility filtering.
+ 
+ ### [Sketch and Patch](20108-sketch-and-patch.md)
+-Categorizes Gaussians into Sketch (boundaries) and Patch (smooth regions) for specialized encoding.
++Categorizes Gaussians into sketch and patch roles.
+ 
+ ### [Scene Extent and Camera Initialization](20164-scene-extent-and-camera-initialization.md)
+-Defines methods for initializing scene extent and camera poses.
+ 
+ ### [Gradient-Aware Super Sampling (GASS)](20492-gradient-aware-super-sampling-gass.md)
+-Uses image gradients to guide a refinement network for high-fidelity super sampling.
++Post-rendering module for super sampling.
+ 
+ ### [3D Gaussian Splatting for CT](20630-3d-gaussian-splatting-for-ct.md)
+-Represents volumetric density as 3D Gaussians for sparse-view CT reconstruction.
++Sparse-view CT reconstruction.
+ 
+ ### [AquaMass-GS](20667-aquamass-gs.md)
+-Decouples object appearance from water transport for underwater rendering.
++Per-scene underwater rendering.
+ 
+ ### [GS-Scale Host Offloading](20685-gs-scale-host-offloading.md)
+-Reduces GPU memory by storing Gaussian parameters in host memory.
++Stores parameters in host memory.
+ 
+ ### [DeltaSplat](20851-deltasplat.md)
+-Iterative refinement module for pose-free feed-forward 3DGS.
++Iterative refinement for pose-free feed-forward 3DGS.
+ 
+ ### [Rendering Implementation and Acceleration](21069-rendering-implementation-and-acceleration.md)
+-Computational mechanisms for efficient projection and alpha blending.
++Computational mechanisms for efficient projection and blending.
+ 
+ ### [ClunoGS Unified Optimization](21178-clunogs-unified-optimization.md)
+-Jointly optimizes Gaussian parameters, sparsity, and vector quantization.
++Jointly optimizes parameters, sparsity, and quantization.
+ 
+ ### [Splat and Replace](21189-splat-and-replace.md)
+-Improves synthesis in repetitive scenes by fusing instances into shared templates.
++Improves synthesis for repetitive elements.
+ 
+ ### [Shared Representation for Repetitive Elements](21241-shared-representation-for-repetitive-elements.md)
+-Creates shared Gaussian representations for repetitive objects.
++Shares Gaussian representation for object instances.
+ 
+ ### [Parameter-level Geometry-Appearance Decoupling](21297-parameter-level-geometry-appearance-decoupling.md)
+-Restricts parameter groups affected by specific loss terms to prevent contamination.
++Decouples geometry and appearance optimization.
+ 
+ ### [Radiance Field-Informed Gaussian Splatting](21331-radiance-field-informed-gaussian-splatting.md)
+-Uses NeRF for initialization and supervision to improve robustness.
++Uses NeRF for initialization and supervision.
+ 
+ ### [Hybrid Gaussian Splatting](21999-hybrid-gaussian-splatting.md)
+-Decouples static and transient components using 3D and 2D Gaussians.
++Decouples static and transient components.
+ 
+ ### [Laplacian-Based Deformation for Gaussian Splatting](22006-laplacian-based-deformation-for-gaussian-splatting.md)
+-Enables geometric editing using Laplacian-based deformation on splat graphs.
++Proxy-free geometric editing.
+ 
+ ### [GS2Mesh](22457-gs2mesh.md)
+-Extracts smooth meshes from trained 3DGS using stereo-matching models.
++Extracts mesh from trained 3DGS.
+ 
+ ### [Anchor-based and Coupled Primitives](22458-anchor-based-and-coupled-primitives.md)
+-Replaces dense initialization with compact anchors predicting Gaussian primitives.
++Uses anchors to predict primitives.
+ 
+ ### [Hybrid Radiance Fields (HyRF)](22697-hybrid-radiance-fields-hyrf.md)
+-Decomposes scene into explicit Gaussians and neural fields for memory efficiency.
++Decomposes scene into Gaussians and neural fields.
+ 
+ ### [Distractor Removal and Robust Masking](23014-distractor-removal-and-robust-masking.md)
+-Suppresses semantic outliers and compresses static scene representations.
++Suppresses semantic outliers.
+ 
+ ### [Stochastic Solid Gaussian Rendering](23238-stochastic-solid-gaussian-rendering.md)
+-Treats Gaussians as stochastic solids for principled volume rendering and depth estimation.
++Treats Gaussians as stochastic solids.
+ 
+ ### [UniqueSplat](23256-uniquesplat.md)
+-Feed-forward method generating dynamic Gaussian parameters conditioned on the query view.
++Feed-forward method with view-conditioned parameters.
+ 
+ ### [Camera and Projection Models](23322-camera-and-projection-models.md)
+-Defines geometric transformations for specific optical characteristics.
++Defines geometric transformations.
+ 
+ ### [RaDe-GS Rasterized Depth and Normal Computation](23402-rade-gs-rasterized-depth-and-normal-computation.md)
+-Derives depth and normal maps directly from Gaussian splats.
++Derives depth and normals from splats.
+ 
+ ### [Compression and Quantization](23646-compression-and-quantization.md)
+-Reduces memory footprint via quantization and entropy coding.
++Reduces memory footprint.
+ 
+ ### [PFGS (Point Cloud Rendering via Feature Splatting)](23998-pfgs-point-cloud-rendering-via-feature-splatting.md)
+-Synthesizes images from sparse point clouds using a deep feature decoding network.
++Synthesizes images from sparse point clouds.
+ 
+ ### [Point Feature Gaussian Splatting (PFGS)](23999-point-feature-gaussian-splatting-pfgs.md)
+-Renders high-fidelity images from sparse 3D point clouds without multiview images.
++Renders high-fidelity images from sparse point clouds.
+ 
+ ### [Spectral-GS](24108-spectral-gs.md)
+-Imposes shape constraints using spectral analysis to address needle-like artifacts.
++Imposes shape constraints using spectral analysis.
+ 
+ ### [RaySplat Gradient Computation](24192-raysplat-gradient-computation.md)
+-Provides differentiable backward pass for ray-traced 3DGS.
++Differentiable backward pass for ray tracing.
+ 
+ ### [Iterative Error Quantification](24232-iterative-error-quantification.md)
+-Post-training pruning strategy based on visual error metrics.
++Post-training pruning based on visual error.
+ 
+ ### [View-adaptive Group Initialization Strategy](24233-view-adaptive-group-initialization-strategy.md)
+-Constructs initial image pairs and estimates poses for dense-view scenes.
++Constructs initial image pairs for dense-view scenes.
+ 
+ ### [Splaxel](24302-splaxel.md)
+-Distributed training framework using pixel-level communication.
++Distributed training with pixel-level communication.
+ 
+ ### [GIFSplat](24306-gifsplat.md)
+-Feed-forward iterative refinement framework for sparse, unposed multi-view images.
++Feed-forward iterative refinement from sparse unposed images.
+ 
+ ### [Shared Feature Anchor (SFA)](24340-shared-feature-anchor-sfa.md)
+-Reduces redundancy by extracting global shared priors into a hash-grid.
++Reduces redundancy via shared hash-grid.
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Training time is dominated by the forward and backward passes of the rasterization kernel, which is $O(N \cdot T)$ where $N$ is the number of Gaussians and $T$ is the number of tiles/pixels. Rendering is real-time ($>60$ FPS) for scenes with millions of Gaussians on modern GPUs [S2].
+-*   **Memory Complexity:** Memory usage scales linearly with the number of Gaussians $N$. Each Gaussian stores position, rotation, scale, opacity, and SH coefficients. High-resolution training can exceed GPU memory, requiring techniques like [BoundedGS](20068-boundedgs.md) or [GS-Scale Host Offloading](20685-gs-scale-host-offloading.md) [S1][S13, unofficial].
+-*   **Measured Performance:** On an RTX 3090, 3DGS achieves real-time rendering at 1080p for scenes with up to 1-2 million Gaussians [S17, unofficial]. Training times vary from hours to days depending on scene complexity and resolution [S11].
+-*   **Strengths:** Real-time rendering, high visual fidelity, explicit representation allows for easy editing and compression.
+-*   **Limitations:** High memory usage for large scenes, sensitivity to initialization, and potential for floaters in unobserved regions.
+-*   **When to Use:** Real-time novel view synthesis, interactive applications, and scenarios requiring high visual quality.
+-*   **When Not to Use:** Scenes with extreme dynamic range or complex global illumination effects without additional modeling [S1].
++*   **Time Complexity:** $O(N \cdot T)$ per frame, where $N$ is the number of Gaussians and $T$ is the average number of Gaussians per tile. Sorting adds $O(N \log N)$ per tile.
++*   **Memory Complexity:** $O(N \cdot D)$, where $D$ is the dimensionality of Gaussian attributes (position, rotation, scale, opacity, SH coefficients). For $L=1$, $D \approx 30$ floats per Gaussian.
++*   **Measured Performance:** On an RTX 3090, standard 3DGS achieves real-time frame rates (30-100+ FPS) for scenes with $10^5-10^6$ Gaussians at 1080p resolution [S17, unofficial].
++*   **Scaling:** Performance degrades linearly with the number of Gaussians. Large-scale scenes require hierarchical structures or pruning to maintain real-time performance [S17, unofficial].
++*   **Strengths:** Real-time rendering, high visual fidelity, explicit representation allows for easy editing.
++*   **Limitations:** High memory usage for large scenes, sensitive to initialization, struggles with transparent objects and complex lighting without extensions.
++*   **When to use:** Real-time novel view synthesis, interactive applications, scenes with moderate complexity.
++*   **When not to use:** Scenes with extreme transparency, very large-scale outdoor environments without optimization, or when physical accuracy is required.
+ 
+ ## Background
+-3D Gaussian Splatting was introduced by Kerbl et al. in 2023 [S1]. It builds on the concept of Gaussian splatting for volume rendering but makes it differentiable and trainable end-to-end. The method has since been extended in numerous directions, including dynamic scenes, compression, and semantic integration. The implementation details described here are based on the original CUDA implementation and subsequent optimizations in libraries like `gsplat` [S3].
++3D Gaussian Splatting was introduced by Kerbl et al. in 2023 [S1]. It builds on the concept of Gaussian splatting for volume rendering, adapting it for differentiable rendering with spherical harmonics for view-dependent appearance. The method has become a standard baseline for novel view synthesis due to its speed and quality.
+ 
+ ## Sources

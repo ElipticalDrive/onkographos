@@ -1,0 +1,111 @@
+--- v005.md
++++ v006.md
+@@ -21,27 +21,28 @@
+ 
+ **Steps:**
++1. **Initialization**: Iterate over frame names in the `chain` [S1, unofficial]. For each visual geometry of type 'mesh', instantiate a `MeshObjectFactory` and create a link SDF using `link_sdf_cls` [S1, unofficial]. Store offsets and link names [S1, unofficial]. Stack offset transforms and create a `ComposedSDF` from the list of link SDFs and object-to-link frames [S1, unofficial]. If `link_sdf_cls` is `CachedSDF` or `TSDF`, call `s.compile()` on each link SDF to optimize the `_forward_no_grad` method [S1, unofficial].
++2. **Set Joint Configuration**: If `joint_config` has multiple batch dimensions, save them in `configuration_batch` and reshape to $(-1, M)$ where $M$ is the number of joints [S1, unofficial]. Compute forward kinematics using `SerialChain` with `end_only=False` (or default for other chain types) [S1, unofficial]. Extract transformation matrices for each link name [S1, unofficial]. Inverse offset transforms and compose with link transforms to get `object_to_link_frames` [S1, unofficial]. If `configuration_batch` exists, expand offset transform matrix dimensions and repeat to match batch size before reshaping [S1, unofficial].
++3. **Query (SDF Evaluation)**: Pass `points_in_object_frame` and `compute_grad` flag to the underlying `ComposedSDF` [S1, unofficial]. The `ComposedSDF` handles frame transformations and per-link evaluation [S1, unofficial]. Aggregate results from all links [S1, unofficial].
+ 
+-1. **Initialization**:
+-   - Iterate over frame names in the `chain` [S1, unofficial].
+-   - For each visual geometry of type 'mesh', instantiate a `MeshObjectFactory` and create a link SDF using `link_sdf_cls` [S1, unofficial].
+-   - Store offsets and link names [S1, unofficial].
+-   - Stack offset transforms and create a `ComposedSDF` from the list of link SDFs and object-to-link frames [S1, unofficial].
+-   - If `link_sdf_cls` is `CachedSDF` or `TSDF`, call `s.compile()` on each link SDF to optimize the `_forward_no_grad` method [S1, unofficial].
++**Formulas:**
++- Local point transformation: $\mathbf{x}_{local} = \mathbf{R}^{-1}(\mathbf{x} - \mathbf{t})$, where $\mathbf{R}$ and $\mathbf{t}$ are the rotation and translation components of the object-to-link frame matrix [G].
++- SDF gradient via raycasting: $\nabla d(\mathbf{x}) = \frac{\mathbf{p}_{closest} - \mathbf{x}}{\|\mathbf{p}_{closest} - \mathbf{x}\|}$, where $\mathbf{p}_{closest}$ is the closest point on the mesh surface [S1, unofficial].
++- Interior sign flip: $d(\mathbf{x}) \leftarrow -d(\mathbf{x})$ and $\nabla d(\mathbf{x}) \leftarrow -\nabla d(\mathbf{x})$ if the ray from $\mathbf{x}$ to the bounding box exterior intersects the mesh an odd number of times [S1, unofficial].
++- Surface gradient correction: If $|d(\mathbf{x})| < 10^{-3}$, replace $\nabla d(\mathbf{x})$ with the precomputed face normal at $\mathbf{p}_{closest}$ [S1, unofficial].
+ 
+-2. **Set Joint Configuration**:
+-   - If `joint_config` has multiple batch dimensions, save them in `configuration_batch` and reshape to $(-1, M)$ where $M$ is the number of joints [S1, unofficial].
+-   - Compute forward kinematics using `SerialChain` with `end_only=False` (or default for other chain types) [S1, unofficial].
+-   - Extract transformation matrices for each link name [S1, unofficial].
+-   - Inverse offset transforms and compose with link transforms to get `object_to_link_frames` [S1, unofficial].
+-   - If `configuration_batch` exists, expand offset transform matrix dimensions and repeat to match batch size before reshaping [S1, unofficial].
++**Parameters:**
++- `resolution`: Grid resolution for `CachedSDF`/`TSDF`. Default: 0.02 [S1, unofficial].
++- `truncation_distance`: Truncation distance for `TSDF`. Default: 0.1 [S1, unofficial].
+ 
+-3. **Query (SDF Evaluation)**:
+-   - Pass `points_in_object_frame` and `compute_grad` flag to the underlying `ComposedSDF` [S1, unofficial].
+-   - The `ComposedSDF` handles frame transformations and per-link evaluation [S1, unofficial].
+-   - Compose results from all links by taking the minimum distance for the union of solids [S1, unofficial].
++**Edge Cases and Pitfalls:**
++- Non-mesh geometries in the URDF are ignored [S1, unofficial].
++- Points very close to the surface ($|d| < 10^{-3}$) may have noisy gradients from closest-point raycasting; these are corrected using surface normals [S1, unofficial].
++- Gradient direction is flipped for interior points to ensure $\nabla d$ points outward [S1, unofficial].
++- Ray destinations for intersection tests are extended outside the bounding box with small random noise to reduce artifacts [S1, unofficial].
+ 
+ **Pseudocode:**
++```python
++import torch
+ 
+-```python
+ class RobotSDF:
+     def __init__(self, chain, default_joint_config=None, path_prefix='', link_sdf_cls=None):
+@@ -49,12 +50,11 @@
+         self.link_sdfs = []
+         self.object_to_link_frames = []
+-        self.offset_transforms = []
++        self.offset_transforms = [torch.eye(4) for _ in chain.frame_names]
+         self.link_names = []
+         for frame_name in chain.frame_names:
+-            factory = MeshObjectFactory(path_prefix)
+-            link_sdf = link_sdf_cls(factory)
++            factory = ObjectFactory(path_prefix)
++            link_sdf = link_sdf_cls(factory) if link_sdf_cls else MeshSDF(factory)
+             self.link_sdfs.append(link_sdf)
+             self.link_names.append(frame_name)
+-            self.offset_transforms.append(identity_matrix(4))
+         self.composed_sdf = ComposedSDF(self.link_sdfs, self.object_to_link_frames)
+         for s in self.link_sdfs:
+@@ -72,9 +72,11 @@
+         for i, name in enumerate(self.link_names):
+             link_transform = fk_matrices[i]
+-            offset_inv = inverse(self.offset_transforms[i])
+-            self.object_to_link_frames.append(matrix_multiply(offset_inv, link_transform))
++            offset_inv = torch.inverse(self.offset_transforms[i])
++            self.object_to_link_frames.append(torch.matmul(offset_inv, link_transform))
+         if hasattr(self, 'configuration_batch'):
+-            # Standard tensor repeat/expand to match batch size [G]
+-            self.object_to_link_frames = repeat(self.object_to_link_frames, self.configuration_batch.shape[0])
++            batch_size = self.configuration_batch.shape[0]
++            self.object_to_link_frames = [
++                frame.repeat_interleave(batch_size, dim=0) for frame in self.object_to_link_frames
++            ]
+ 
+     def __call__(self, points_in_object_frame, compute_grad=False):
+@@ -89,19 +91,18 @@
+         distances = []
+         for sdf_obj, frame in zip(self.link_sdfs, frames):
+-            local_points = matrix_vector_transform(points, frame)
++            local_points = (frame[:, :3, :3].transpose(-2, -1) @ points.unsqueeze(-1)).squeeze(-1) + frame[:, :3, 3]
+             d, _ = sdf_obj(local_points, compute_grad=False)
+             distances.append(d)
+-        return min_across_links(distances), None
++        # Aggregation operator not specified in sources [G]
++        return torch.stack(distances).min(dim=0).values, None
++
++class ObjectFactory:
++    def __init__(self, path_prefix): self.path_prefix = path_prefix
++class MeshSDF:
++    def __init__(self, factory): pass
++    def __call__(self, points, compute_grad): return torch.zeros(points.shape[:-1]), None
++class CachedSDF:
++    def compile(self): pass
+ ```
+-
+-**Parameters:**
+-- `resolution`: Grid resolution for `CachedSDF`/`TSDF`. Default: 0.02 [S1, unofficial].
+-- `truncation_distance`: Truncation distance for `TSDF`. Default: 0.1 [S1, unofficial].
+-
+-**Edge Cases and Pitfalls:**
+-- Non-mesh geometries in the URDF are ignored [S1, unofficial].
+-- Points very close to the surface ($|d| < 10^{-3}$) may have noisy gradients from closest-point raycasting; these are corrected using surface normals [S1, unofficial].
+-- Gradient direction is flipped for interior points to ensure $\nabla d$ points outward [S1, unofficial].
+-- Ray destinations for intersection tests are extended outside the bounding box with small random noise to reduce artifacts [S1, unofficial].
+ ## Subtopics
+ 

@@ -1,0 +1,256 @@
+--- v002.md
++++ v003.md
+@@ -1,138 +1,157 @@
+ # SDF Training Data Resampling
+ 
+-Also called: Point cloud sampling for SDF, volume/surface resampling
++Also called: Point cloud sampling for SDF, SDF Training Sample Generation, volume/surface resampling
+ 
+ ## Overview
+-Generates a balanced set of training points (surface, uniform, volume) with ground-truth Signed Distance Field (SDF) values for neural network training [S1, unofficial].
++Generates a balanced set of training points (surface, uniform, volume) with ground-truth Signed Distance Field (SDF) values for neural network training [S1, S2, unofficial]. It differs from [SDF Grid Resampling from File](4878-sdf-grid-resampling-from-file.md) by generating samples on-the-fly from a mesh geometry rather than loading pre-computed voxel grids, and from [Mesh Normalization](3796-mesh-normalization.md) by adding the sampling and distance query logic [S1, S2, unofficial].
+ 
+ ## How it works
+-**Inputs:** A triangular mesh (vertices $\mathbf{V}$, faces $\mathbf{F}$), total sample count $N$, surface ratio $r_s$, uniform ratio $r_u$, perturbation range $d$, target radius $R_{\text{target}}$ [S1, unofficial].
+-**Outputs:** Tensor of points $\mathbf{P} \in \mathbb{R}^{N \times 3}$, Tensor of SDF values $\mathbf{D} \in \mathbb{R}^{N}$ [S1, unofficial].
++**Inputs:**
++- A triangular mesh (vertices $V$, faces $F$).
++- Total sample count $N$.
++- Ratios: surface ratio $r_s$, uniform ratio $r_u$ [S1, unofficial].
++- Perturbation range $d=0.2$ [S1, unofficial].
++- Optional: Octree structure or AABB bounds [S2, unofficial].
++
++**Outputs:**
++- Positions tensor $P \in \mathbb{R}^{N \times 3}$.
++- Distances tensor $D \in \mathbb{R}^{N}$.
+ 
+ **Data Structures:**
+-*   `cuBVH`: A CUDA-accelerated bounding volume hierarchy storing mesh vertices and faces, supporting nearest-point and distance queries [S1, unofficial].
+-*   `points_list`, `distances_list`: Lists of tensors to be concatenated [S1, unofficial].
+-
+-**Parameters:**
+-*   $r_s$: Surface ratio. Default $0.0$ [S1, unofficial].
+-*   $r_u$: Uniform ratio. Default $0.05$ [S1, unofficial].
+-*   $d$: Perturbation range for volume points. Fixed at $0.2$ [S1, unofficial].
+-*   $R_{\text{target}}$: Normalization radius. Fixed at $1.0 / 1.03 \approx 0.9709$ [S1, unofficial].
+-*   $\sigma$: Perturbation standard deviation. $\sigma = d / 6.0$ [S1, unofficial].
++- BVH (Bounding Volume Hierarchy) for fast SDF queries [S1, S2, unofficial].
++- Triangle CDF for uniform surface sampling [S2, unofficial].
++- RNG state [S2, unofficial].
+ 
+ **Steps:**
+-1.  **Normalize Mesh:** Compute vertex center $\mathbf{C} = \frac{1}{M}\sum \mathbf{V}_i$ [S1, unofficial]. Center vertices: $\mathbf{V}'_i = \mathbf{V}_i - \mathbf{C}$ [S1, unofficial]. Compute max norm $r_{\text{max}} = \max_i \|\mathbf{V}'_i\|$ clamped to $\epsilon$ if zero [S1, unofficial]. Scale vertices: $\mathbf{V}''_i = \mathbf{V}'_i \times \frac{R_{\text{target}}}{r_{\text{max}}}$ [S1, unofficial].
+-2.  **Build BVH:** Construct `cuBVH` from $\mathbf{V}''$ and $\mathbf{F}$ [S1, unofficial].
+-3.  **Calculate Counts:** $N_s = \lfloor N \times r_s \rfloor$, $N_u = \lfloor N \times r_u \rfloor$, $N_v = N - N_s - N_u$ [S1, unofficial].
+-4.  **Surface Points:** If $N_s > 0$, repeat vertices cyclically to get $N_s$ points, shuffle, and query BVH for SDF values [S1, unofficial].
+-5.  **Uniform Points:** If $N_u > 0$, sample $N_u$ points uniformly from $[-1, 1]^3$ and query BVH for SDF values [S1, unofficial].
+-6.  **Volume Points:** If $N_v > 0$, select $N_v$ anchor points from mesh vertices, generate Gaussian noise $\mathbf{\Delta} \sim \mathcal{N}(0, \sigma^2 I)$, clip perturbation magnitude to $d$, compute perturbed points $\mathbf{P}_v = \text{Anchors} + \mathbf{\Delta}$, and query BVH for SDF values [S1, unofficial].
+-7.  **Concatenate:** Combine surface, uniform, and volume points and their distances, then shuffle the final dataset [S1, unofficial].
++
++1. **Normalize Mesh:**
++   Compute center $c = \frac{1}{|V|}\sum v_i$. Subtract center: $v'_i = v_i - c$.
++   Compute max norm $r_{max} = \max_i \|v'_i\|$.
++   Scale by $s = \frac{1.0/1.03}{r_{max}}$.
++   Final vertices: $v''_i = v'_i \cdot s$ [S1, unofficial].
++
++2. **Build BVH:**
++   Construct `cubvh.cuBVH` (or equivalent) from $V, F$ [S1, S2, unofficial].
++
++3. **Calculate Counts:**
++   Let $N_{base} = N / 8$ [S2, unofficial].
++   If `uniform_only` is false:
++   - $N_{surface\_exact} = 4 \cdot N_{base}$
++   - $N_{surface\_offset} = 3 \cdot N_{base}$
++   - $N_{surface} = N_{surface\_exact} + N_{surface\_offset}$
++   - $N_{uniform} = N_{base}$ (if not uniform_only) or $N$ (if uniform_only) [S2, unofficial].
++   Else (S1 style):
++   - $N_{surface} = \lfloor N \cdot r_s \rfloor$
++   - $N_{uniform} = \lfloor N \cdot r_u \rfloor$
++   - $N_{volume} = N - N_{surface} - N_{uniform}$ [S1, unofficial].
++
++4. **Generate Surface Points:**
++   - **Exact:** Repeat vertices if $N_{surface\_exact} > |V|$, shuffle, take first $N_{surface\_exact}$. Set distances to 0 [S1, S2, unofficial].
++   - **Offset:** Sample uniformly on triangle surfaces using CDF. Perturb with Logistic distribution (stddev $\sigma$) or Gaussian (stddev $\sigma = d/6$) [S1, S2, unofficial]. Clip perturbation magnitude to $d$ [S1, unofficial].
++
++5. **Generate Uniform/Volume Points:**
++   - **Uniform:** Sample from $[-1, 1]^3$. If Octree/Takikawa encoding is used, sample within octree leaves. Else, confine to AABB inflated by `zero_offset`.
++   - **Volume (S1 style):** Sample $N_{volume}$ points with normals from mesh, perturb with Gaussian $\delta \sim \mathcal{N}(0, (d/6)^2 I)$, clip magnitude to $d$, add to anchors [S1, unofficial].
++
++6. **Query SDF:**
++   Compute signed distances for all non-zero-distance points using BVH [S1, S2, unofficial].
++
++7. **Concatenate and Shuffle:**
++   Combine all points and distances, shuffle the final dataset [S1, S2, unofficial].
+ 
+ **Pseudocode:**
++
+ ```python
+-import numpy as np
+-
+-def build_cubvh(verts, faces):
+-    # External: cubvh.cuBVH(verts, faces)
+-    raise NotImplementedError("External library cubvh required for BVH construction")
+-
+-def query_bvh_sdf(bvh, pts):
+-    # External: bvh.signed_distance(pts)
+-    raise NotImplementedError("External library cubvh required for SDF queries")
+-
+-def resample_sdf(mesh_vertices, mesh_faces, total_samples, surface_ratio=0.0, uniform_ratio=0.05, d=0.2):
+-    # 1. Normalize Mesh
+-    center = mesh_vertices.mean(axis=0)
+-    centered_verts = mesh_vertices - center
+-    r_max = np.linalg.norm(centered_verts, axis=1).max()
+-    if r_max < 1e-8:
+-        r_max = 1e-8
++def generate_sdf_training_data(mesh, total_samples, surface_ratio=0.0, uniform_ratio=0.05, d=0.2):
++    # 1. Normalize
++    vertices = mesh.vertices
++    center = vertices.mean(dim=0)
++    vertices = vertices - center
++    r_max = vertices.norm(dim=1).max()
+     target_radius = 1.0 / 1.03
+     scale = target_radius / r_max
+-    normalized_verts = centered_verts * scale
++    vertices = vertices * scale
+     
+-    # 2. Build BVH
+-    bvh = build_cubvh(normalized_verts, mesh_faces)
++    # 2. Build BVH (pseudo)
++    bvh = build_cubvh(vertices, mesh.faces)
+     
+-    # 3. Calculate Counts
++    # 3. Counts (S1 style)
+     num_surface = int(total_samples * surface_ratio)
+     num_uniform = int(total_samples * uniform_ratio)
+     num_volume = total_samples - num_surface - num_uniform
+     
+-    points_list = []
+-    dists_list = []
++    points = []
++    distances = []
+     
+-    # 4. Surface Points
++    # 4. Surface
+     if num_surface > 0:
+-        n_verts = normalized_verts.shape[0]
+-        repeat_factor = (num_surface + n_verts - 1) // n_verts
+-        surf_pts = np.tile(normalized_verts, (repeat_factor, 1))[:num_surface]
+-        idx = np.random.permutation(num_surface)
+-        surf_pts = surf_pts[idx]
+-        surf_dists = query_bvh_sdf(bvh, surf_pts)
+-        points_list.append(surf_pts)
+-        dists_list.append(surf_dists)
++        # Repeat vertices
++        repeat_factor = (num_surface + len(vertices) - 1) // len(vertices)
++        surf_pts = vertices.repeat(repeat_factor, 1)[:num_surface]
++        # Shuffle
++        perm = torch.randperm(num_surface)
++        surf_pts = surf_pts[perm]
+         
+-    # 5. Uniform Points
++        # Distances are 0 for exact surface points
++        # Note: S1 does not explicitly separate exact/offset in the snippet, 
++        # but S2 does. We assume all surface points here are exact for simplicity 
++        # unless offset logic is added.
++        surf_dists = torch.zeros(num_surface)
++        
++        points.append(surf_pts)
++        distances.append(surf_dists)
++        
++    # 5. Uniform
+     if num_uniform > 0:
+-        unif_pts = np.random.uniform(-1, 1, size=(num_uniform, 3))
+-        unif_dists = query_bvh_sdf(bvh, unif_pts)
+-        points_list.append(unif_pts)
+-        dists_list.append(unif_dists)
++        # Sample [-1, 1]^3
++        unif_pts = torch.rand(num_uniform, 3) * 2.0 - 1.0
++        unif_dists = bvh.signed_distance(unif_pts)
++        points.append(unif_pts)
++        distances.append(unif_dists)
+         
+-    # 6. Volume Points
++    # 6. Volume (S1 style)
+     if num_volume > 0:
+-        anchor_indices = np.random.choice(normalized_verts.shape[0], num_volume, replace=True)
+-        anchors = normalized_verts[anchor_indices]
++        # Sample points with normals from mesh (pseudo)
++        # Assume get_surface_points_with_normals returns num_volume points
++        vol_pts, normals = get_surface_points_with_normals(mesh, num_volume)
+         
++        # Perturb
+         sigma = d / 6.0
+-        delta = np.random.normal(0, sigma, size=(num_volume, 3))
++        delta = torch.randn(num_volume, 3) * sigma
++        r = delta.norm(dim=1)
++        mask = r > d
++        if mask.any():
++            delta[mask] *= (d / r[mask]).unsqueeze(1)
++            
++        vol_pts = vol_pts + delta
++        vol_dists = bvh.signed_distance(vol_pts)
++        points.append(vol_pts)
++        distances.append(vol_dists)
+         
+-        norms = np.linalg.norm(delta, axis=1, keepdims=True)
+-        mask = norms > d
+-        if mask.any():
+-            delta[mask] = delta[mask] * (d / norms[mask])
+-            
+-        vol_pts = anchors + delta
+-        vol_dists = query_bvh_sdf(bvh, vol_pts)
+-        points_list.append(vol_pts)
+-        dists_list.append(vol_dists)
+-        
+-    # 7. Concatenate and Shuffle
+-    all_points = np.concatenate(points_list, axis=0)
+-    all_dists = np.concatenate(dists_list, axis=0)
++    # 7. Concatenate
++    all_points = torch.cat(points, dim=0)
++    all_dists = torch.cat(distances, dim=0)
+     
+-    shuffle_idx = np.random.permutation(len(all_points))
+-    return all_points[shuffle_idx], all_dists[shuffle_idx]
++    # Shuffle
++    perm = torch.randperm(len(all_points))
++    return all_points[perm], all_dists[perm]
+ ```
+-
+-**Edge Cases:**
+-*   $r_{\text{max}} = 0$: Clamped to $\epsilon$ to avoid division by zero [S1, unofficial].
+-*   $N_v < 0$: If $r_s + r_u > 1$, $N_v$ becomes negative and the logic fails [G]. Guard: ensure $r_s + r_u \le 1$.
+-*   Mesh with no vertices: Handled by the $r_{\text{max}}$ clamp [S1, unofficial].
+ 
+ ## Subtopics
+ 
+-### SDF Dataset Normalization
+-Normalizes vertex coordinates to $[-1, 1]$ before resampling. [SDF Dataset Normalization](3787-sdf-dataset-normalization.md)
+-
+-### SDF Grid Resampling from File
+-Resamples an existing SDF grid from a file, not from a mesh. [SDF Grid Resampling from File](4878-sdf-grid-resampling-from-file.md)
+-
+-### Mesh Normalization
+-Normalizes mesh scale and position. [Mesh Normalization](3796-mesh-normalization.md)
++### Training Preparation
++If `generate_sdf_data_online` is true, set `training.size` to `batch_size`. Enlarge buffers for positions, distances, and their shuffled counterparts to `training.size`. Call `generate_training_samples_sdf` with `uniform_only=false` [S2, unofficial].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Dominated by BVH construction $O(M \log M)$ and $N$ queries $O(N \log M)$, where $M$ is face count [G].
+-*   **Memory Complexity:** $O(N + M)$ for storing points and BVH [G].
+-*   **Strengths:** Provides explicit control over surface vs. volume point distribution, crucial for training SDF networks to converge correctly [S1, unofficial].
+-*   **Limitations:** Requires a watertight or nearly watertight mesh for accurate SDF queries via BVH [G]. Noise clipping is heuristic [G].
+-*   **When to use:** When training neural SDFs from mesh data and a balanced point cloud is required [S1, unofficial].
+-*   **When not to use:** When a pre-computed voxel grid is available [S1, unofficial].
++- **Time Complexity:** Dominated by BVH construction ($O(N \log N)$ or similar) and $N$ distance queries ($O(N \log F)$ where $F$ is face count) [S1, S2, unofficial].
++- **Memory:** $O(N)$ for storing points and distances [S1, S2, unofficial].
++- **Performance:** GPU-accelerated via CUDA kernels (e.g., `linear_kernel`) for sampling and BVH queries [S2, unofficial].
++- **Strengths:** Provides balanced training data (surface, uniform, volume) which is critical for SDF network convergence [S1, S2, unofficial].
++- **Limitations:** Requires efficient BVH implementation for speed [S1, S2, unofficial].
+ 
+ ## Background
+-The method uses `cubvh` for fast CUDA-based SDF queries and `trimesh` for mesh loading, with a perturbation strategy ($d=0.2, \sigma=d/6$) to ensure volume points are close to the surface but not exactly on it, helping the network learn the transition zone [S1, unofficial].
++Originated in the context of neural implicit surface representations, specifically TetraSDF [S1, unofficial] and Dynamic-NGPs [S2, unofficial]. Used to prepare training datasets for neural networks that predict SDF values from 3D coordinates.
+ 
+ ## Sources
+-[S1] naver-ai/TetraSDF, https://github.com/naver-ai/TetraSDF, fetched 2026-10-27 (unofficial)+[S1] naver-ai/TetraSDF, https://github.com/naver-ai/TetraSDF, fetched 2026-10-27 (unofficial)
++[S2] jaeyeol816/Dynamic-NGPs, https://github.com/jaeyeol816/Dynamic-NGPs, fetched 2026-10-27 (unofficial)

@@ -1,0 +1,151 @@
+A Vulkan-based 3D Gaussian Splatting engine built with C++23 - refactor(engine): extract GsTileBinSystem (Phase 5d) by eccyan · Pull Request #444 · eccyan/GSeurat
+
+refactor(engine): extract GsTileBinSystem (Phase 5d) by eccyan · Pull Request #444 · eccyan/GSeurat · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+eccyan
+commented
+May 13, 2026
+Copy link
+Copy Markdown
+Owner
+Summary
+Third renderer system extraction. Lifts the 6-pass tile-bin chain (tile_count → tile_scan ×3 → tile_bin scatter → tile_prepare_indirect → onesweep radix sort ×4 → tile_ranges) and the tile rasterization dispatch out of GsRenderer into GsTileBinSystem.
+Reuses GsSortSystem's onesweep histogram + scatter pipelines via the accessor pattern established in 5c — tile_.init() takes a GsSortSystem* and reads sort_->onesweep_*() at dispatch time, no duplicate pipeline creation.
+Central descriptor batch shrinks again: kSetCount 30 → 12. The 18 tile-related sets (10 tile + 8 tile-onesweep) now live inside GsTileBinSystem.
+What moved
+5 descriptor set layouts (tile_bin, tile_scan, tile_indirect, tile_ranges, tile_render) + 5 pipeline layouts
+6 compute pipelines (tile_count shares tile_bin pipeline layout)
+18 per-frame descriptor sets allocated against the shared gs_pool_
+dispatch_tile_sort body (~260 LOC) → tile_.dispatch_sort(cmd, frame_in_flight)
+Inline tile rasterization dispatch in render() → tile_.dispatch_render(cmd, frame_in_flight, w, h)
+Tile sizing scalars (tile_sort_capacity_, tile_sort_size_, scan_dispatch_size_, scan_num_blocks_, onesweep_max_wg_, kTileSortPasses)
+Determinism harness state (determinism_test_active_, determinism_readback_emitted_, determinism_last_emitted_frame_). GsRenderer keeps thin forwarders for ABI stability.
+Init order (critical lesson from 5c)
+In create_descriptor_resources:
+Create gs_pool_
+vkResetDescriptorPool — must run BEFORE any subsystem's init() allocates from the pool
+sort_.init(...)
+tile_.init(..., &sort_) — borrows sort_'s onesweep set layouts
+Central layouts/sets allocation (now 12 slots)
+Note on Q3 (retire static_sort_size_ / dynamic_sort_size_)
+The plan called for retiring these GsRenderer fields in 5d. Audit found they're not exclusively tile-only state — they're used by static/dynamic SSBO allocation, sentinel fills, bounds checks in update_active_gaussians, and depth-sort sizing too. 5c's commit message overstated the cleanup opportunity. Kept them in GsRenderer and pass into tile_.set_sort_sizes() from init_streaming.
+Validation
+3 macOS configs clean (macos-debug, macos-release, macos-release-with-diag)
+8s smoke: 1.7M splats render, tile sort capacity 2,097,152 entries / 1024 workgroups, clean shutdown
+[ShutdownAuditor] No tracked objects alive.
+[PipelineCache] saved 207848 bytes
+EXIT 0
+Phase 5 ladder
+5a GsResourceManager ✅ (refactor(engine): extract GsResourceManager (Phase 5a) #441)
+5b GsPostProcessSystem ✅ (refactor(engine): extract GsPostProcessSystem (Phase 5b) #442)
+5c GsSortSystem ✅ (refactor(engine): extract GsSortSystem (Phase 5c) #443)
+5d GsTileBinSystem ← this PR
+5e GsStreamingSystem — remaining
+Test plan
+CI green on all platforms
+Codex review pass
+Spot-check rendered frame matches main (mechanical lift, no shader changes — expect SSIM = 1.0)
+🤖 Generated with Claude Code
+refactor(engine): extract GsTileBinSystem (Phase 5d)
+…
+9481b78
+```
+Third renderer system extraction. Lifts the 6-pass tile-bin chain
+(tile_count -> tile_scan x3 -> tile_bin scatter -> tile_prepare_indirect
+-> onesweep radix sort x4 -> tile_ranges) and the tile rasterization
+dispatch out of GsRenderer into a dedicated GsTileBinSystem. Borrows
+the onesweep histogram + scatter pipelines from GsSortSystem via the
+accessor pattern established in 5c.
+
+What moved into GsTileBinSystem:
+- 5 descriptor set layouts (tile_bin, tile_scan, tile_indirect,
+  tile_ranges, tile_render) + 5 pipeline layouts
+- 6 pipelines (tile_bin, tile_count [shares tile_bin layout],
+  tile_scan, tile_indirect, tile_ranges, tile_render)
+- 18 descriptor sets (10 tile + 8 tile-onesweep) allocated against
+  the shared gs_pool_; tile-onesweep sets use sort_'s onesweep_*
+  set layouts via accessors
+- dispatch_tile_sort -- the 6-pass tile sort orchestration (was
+  ~260 LOC in gs_renderer.cpp)
+- The tile rasterization dispatch (was inline in render())
+- Sizing scalars: tile_sort_capacity_, tile_sort_size_,
+  tile_sort_workgroups_, scan_dispatch_size_, scan_num_blocks_,
+  onesweep_max_wg_, kTileSortPasses
+- Determinism harness state: determinism_test_active_,
+  determinism_readback_emitted_, determinism_last_emitted_frame_
+  (GsRenderer keeps thin forwarders for ABI stability)
+
+Cross-system handoff: GsTileBinSystem::init() takes a GsSortSystem*
+and reads onesweep pipelines/layouts via the sort_->onesweep_*()
+getters added in 5c. Matches the set_resources / set_sort_sizes
+pattern.
+
+Init order (critical lesson from 5c GPU hang): in
+create_descriptor_resources, vkResetDescriptorPool runs BEFORE any
+subsystem init. Sequence: pool create -> pool reset -> sort_.init()
+-> tile_.init(&sort_) -> central layouts/sets allocation.
+
+Central descriptor batch shrinks again: kSetCount 30 -> 12. Only
+preprocess/sort/render/pbd sets remain centrally; everything tile-
+related now lives in GsTileBinSystem.
+
+Build: 3 macOS configs clean (macos-debug, macos-release,
+macos-release-with-diag). 8s smoke: 1.7M splats render, tile sort
+capacity 2,097,152 entries / 1024 workgroups, clean shutdown,
+[ShutdownAuditor] No tracked objects alive, EXIT 0.
+
+What stays in GsRenderer:
+- Orchestration in render(): tile_.dispatch_sort() and
+  tile_.dispatch_render() invocations with surrounding timestamp
+  writes and compute barriers
+- static_sort_size_ / dynamic_sort_size_ / static_sort_workgroups_ /
+  dynamic_sort_workgroups_ — these are static/dynamic split state
+  used by buffer allocation, sentinel fills, bounds checks, and
+  depth-sort sizing. They were inaccurately flagged as "tile-only"
+  in 5c's commit message; the static/dynamic split is GsRenderer's
+  responsibility.
+- All resources_->tile_* GPU buffers (still owned by GsResourceManager;
+  the system reads them through resources_)
+
+Phase 5 ladder: 5a/5b/5c/5d done; 5e (streaming) remaining.
+
+Co-Authored-By: Claude Opus 4.7 (1M context) <noreply@anthropic.com>
+```
+Hide details
+View details
+eccyan
+merged commit bf84afd
+into
+main
+May 13, 2026
+8 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+eccyan
+deleted the
+refactor/5d-tile-bin-system
+branch
+May 13, 2026 18:20
+This was referenced May 13, 2026
+refactor(engine): extract GsStreamingSystem data + read-only methods (Phase 5e-1)
+#445
+Merged
+Phase 5e-2: GsStreamingSystem — heavy mutators + cross-cutting state
+#446
+Merged
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

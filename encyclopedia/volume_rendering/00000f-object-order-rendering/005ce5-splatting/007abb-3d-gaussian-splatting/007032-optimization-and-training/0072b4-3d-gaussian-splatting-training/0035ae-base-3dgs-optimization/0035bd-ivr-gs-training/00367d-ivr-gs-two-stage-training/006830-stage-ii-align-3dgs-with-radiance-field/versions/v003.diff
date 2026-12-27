@@ -1,0 +1,246 @@
+--- v002.md
++++ v003.md
+@@ -46,5 +46,5 @@
+ 
+ $$
+-G_i(x) = \exp\left(-\frac{1}{2} x^\top \Sigma_i^{-1} x\right) \quad (8)
++G_i(x) = \exp\left(-\frac{1}{2} x^\top \Sigma_i x\right) \quad (8)
+ $$
+ 
+@@ -81,9 +81,13 @@
+ *   $n_{dim}$: Number of sample points per axis in each grid cell [S1].
+ *   $\lambda_1, \lambda_2$: Weights for opacity and boundary errors. Not given in the sources.
+-*   $w_{rot}, w_{reg}, w_{con}$: Weights for the deformation graph optimization (Stage I). Values: 1, 10, 100 respectively [S1].
+ 
+ ### Pseudocode
+ 
+ ```python
++import math
++
++def sigmoid(x): return 1.0 / (1.0 + math.exp(-x))
++def exp(x): return math.exp(x)
++
+ def stage_2_align_3dgs_with_radiance_field(gaussians, deformation_graph, hyperparams):
+     """
+@@ -91,6 +95,6 @@
+     
+     Args:
+-        gaussians: List of Gaussian objects with attributes p, r, s, H, alpha_raw.
+-        deformation_graph: Object containing control_points (list of 3D vectors) and edge connections.
++        gaussians: List of Gaussian objects with attributes p, r, s_raw, H, alpha_raw, Sigma.
++        deformation_graph: Object containing control_points, affine_matrices, translations.
+         hyperparams: Dict with keys lambda_lpf, n_dim, lambda_1, lambda_2, max_iterations.
+     
+@@ -99,21 +103,31 @@
+     """
+     # 1. Initialization and Sampling
+-    aabbs = [compute_aabb(g.p, g.s) for g in gaussians]
+     sample_points = []
+-    for aabb in aabbs:
+-        sample_points.extend(uniform_grid_sample(aabb, hyperparams['n_dim']))
+-        
++    for g in gaussians:
++        aabb_min = [g.p[i] - g.s_raw[i] for i in range(3)]
++        aabb_max = [g.p[i] + g.s_raw[i] for i in range(3)]
++        for i in range(hyperparams['n_dim']):
++            for j in range(hyperparams['n_dim']):
++                for k in range(hyperparams['n_dim']):
++                    x = aabb_min[0] + (aabb_max[0] - aabb_min[0]) * (i + 0.5) / hyperparams['n_dim']
++                    y = aabb_min[1] + (aabb_max[1] - aabb_min[1]) * (j + 0.5) / hyperparams['n_dim']
++                    z = aabb_min[2] + (aabb_max[2] - aabb_min[2]) * (k + 0.5) / hyperparams['n_dim']
++                    sample_points.append([x, y, z])
++                    
+     # KNN adjacency to control points
+     control_points = deformation_graph.control_points
+-    sample_point_adjacency = compute_knn(sample_points, control_points, k=4)
+-    
++    sample_point_adjacency = []
++    for x in sample_points:
++        dists = [sum((x[d] - control_points[c][d])**2 for d in range(3)) for c in range(len(control_points))]
++        indices = sorted(range(len(dists)), key=lambda idx: dists[idx])[:4]
++        sample_point_adjacency.append(indices)
++        
+     # Spatial hash for fast updates
+-    spatial_hash = build_spatial_hash(gaussians, cell_size=hyperparams['n_dim'])
+-    
+-    # Pre-compute rest-shape features (baseline)
+-    F_rest = compute_radial_features(gaussians, sample_points)
+-    O_rest = compute_opacity_features(gaussians, sample_points)
+-    
+-    optimizer = AdamOptimizer(gaussians.parameters(), lr=0.001)
++    spatial_hash = {}
++    for idx, g in enumerate(gaussians):
++        gx, gy, gz = int(g.p[0]), int(g.p[1]), int(g.p[2])
++        spatial_hash.setdefault((gx, gy, gz), []).append(idx)
++        
++    optimizer = AdamOptimizer(gaussians, lr=0.001)
+     
+     for iteration in range(hyperparams['max_iterations']):
+@@ -122,10 +136,10 @@
+         # A. Ground Truth Features (F*, O*)
+         deformed_points = []
+-        for x_j in sample_points:
+-            weights = compute_deformation_weights(x_j, sample_point_adjacency)
++        for x_j, adj in zip(sample_points, sample_point_adjacency):
++            weights = compute_deformation_weights(x_j, adj, control_points)
+             deformed_pos = compute_embedded_deformation(x_j, weights, deformation_graph)
+             deformed_points.append(deformed_pos)
+             
+-        # Compute F* and O* at deformed positions using deformation gradient tensor
++        # Compute F* and O* at deformed positions using deformation gradient tensor [G]
+         F_star, O_star = compute_ground_truth_features(deformed_points, deformation_graph, hyperparams['n_dim'])
+         
+@@ -145,17 +159,13 @@
+         # D. Adaptive Anisotropic Low-Pass Filter
+         for g in gaussians:
+-            grid_cell = spatial_hash.get_cell(g.p)
+-            A_k = compute_deformation_gradient_matrix(grid_cell, deformation_graph)
++            cell = (int(g.p[0]), int(g.p[1]), int(g.p[2]))
++            A_k = compute_deformation_gradient_matrix(cell, deformation_graph, hyperparams['n_dim'])
+             R = quaternion_to_rotation_matrix(g.r)
+-            S = scale_to_matrix(g.s)
++            S = scale_to_matrix(g.s_raw)
+             Sigma_base = R @ S @ S.T @ R.T
+-            Sigma_filtered = Sigma_base + (hyperparams['lambda_lpf'] / (hyperparams['n_dim'] ** 2)) * (A_k @ A_k.T)
+-            g.Sigma = Sigma_filtered
++            g.Sigma = Sigma_base + (hyperparams['lambda_lpf'] / (hyperparams['n_dim'] ** 2)) * (A_k @ A_k.T)
+         
+         # E. Backpropagation and Update
+         E_total.backward()
+-        for g in gaussians:
+-            g.alpha = sigmoid(g.alpha_raw)
+-            g.s = exp(g.s_raw)
+         optimizer.step()
+         
+@@ -163,38 +173,8 @@
+ 
+ # Helper functions (self-contained)
+-def compute_aabb(center, scale):
+-    return (center - scale, center + scale)
+-
+-def uniform_grid_sample(aabb, n_dim):
+-    points = []
+-    for i in range(n_dim):
+-        for j in range(n_dim):
+-            for k in range(n_dim):
+-                x = aabb[0][0] + (aabb[1][0] - aabb[0][0]) * (i + 0.5) / n_dim
+-                y = aabb[0][1] + (aabb[1][1] - aabb[0][1]) * (j + 0.5) / n_dim
+-                z = aabb[0][2] + (aabb[1][2] - aabb[0][2]) * (k + 0.5) / n_dim
+-                points.append([x, y, z])
+-    return points
+-
+-def compute_knn(query_points, reference_points, k):
+-    adj = []
+-    for q in query_points:
+-        dists = [sum((q[i] - r[i])**2 for i in range(3)) for r in reference_points]
+-        indices = sorted(range(len(dists)), key=lambda i: dists[i])[:k]
+-        adj.append(indices)
+-    return adj
+-
+-def build_spatial_hash(gaussians, cell_size):
+-    grid = {}
+-    for i, g in enumerate(gaussians):
+-        cx, cy, cz = g.p
+-        gx, gy, gz = int(cx / cell_size), int(cy / cell_size), int(cz / cell_size)
+-        grid[(gx, gy, gz)] = grid.get((gx, gy, gz), []) + [i]
+-    return grid
+-
+-def compute_deformation_weights(x_j, adjacency):
++def compute_deformation_weights(x_j, adjacency, control_points):
+     weights = []
+     for idx in adjacency:
+-        dist_sq = sum((x_j[i] - deformation_graph.control_points[idx][i])**2 for i in range(3))
++        dist_sq = sum((x_j[d] - control_points[idx][d])**2 for d in range(3))
+         w = 1.0 / (dist_sq + 1e-8)
+         weights.append(w)
+@@ -208,7 +188,7 @@
+         Aj = graph.affine_matrices[idx]
+         tj = graph.translations[idx]
+-        diff = [x_j[i] - cp[i] for i in range(3)]
++        diff = [x_j[d] - cp[d] for d in range(3)]
+         transformed = [sum(Aj[i][k] * diff[k] for k in range(3)) + cp[i] + tj[i] for i in range(3)]
+-        pos = [pos[i] + w * transformed[i] for i in range(3)]
++        pos = [pos[d] + w * transformed[d] for d in range(3)]
+     return pos
+ 
+@@ -218,8 +198,8 @@
+     for x in deformed_points:
+         cell = (int(x[0]/n_dim), int(x[1]/n_dim), int(x[2]/n_dim))
+-        A_k = compute_deformation_gradient_matrix(cell, graph)
+-        # Transform rest-shape features using deformation gradient [G]
+-        F_star.append(A_k @ [1.0, 0.0, 0.0]) # Simplified harmonic transform
+-        O_star.append(0.0) # Placeholder for opacity ground truth computation
++        A_k = compute_deformation_gradient_matrix(cell, graph, n_dim)
++        # Apply deformation gradient to harmonic features as linear transform [G]
++        F_star.append([sum(A_k[i][k] * 1.0 for k in range(3)) for i in range(3)])
++        O_star.append(0.0)
+     return F_star, O_star
+ 
+@@ -228,9 +208,9 @@
+     for p in points:
+         val = 0.0
++        alpha = sigmoid(gaussians[0].alpha_raw) # Apply activation per 3DGS convention
+         for g in gaussians:
+-            diff = [p[i] - g.p[i] for i in range(3)]
+-            inv_cov = g.Sigma_inv
+-            exponent = -0.5 * sum(diff[i] * sum(inv_cov[i][k] * diff[k] for k in range(3)) for i in range(3))
+-            val += g.alpha * exp(exponent) * sum(g.H)
++            diff = [p[d] - g.p[d] for d in range(3)]
++            exponent = -0.5 * sum(diff[i] * sum(g.Sigma[i][k] * diff[k] for k in range(3)) for i in range(3))
++            val += alpha * exp(exponent) * sum(g.H)
+         features.append(val)
+     return features
+@@ -240,15 +220,15 @@
+     for p in points:
+         val = 0.0
++        alpha = sigmoid(gaussians[0].alpha_raw)
+         for g in gaussians:
+-            diff = [p[i] - g.p[i] for i in range(3)]
+-            inv_cov = g.Sigma_inv
+-            exponent = -0.5 * sum(diff[i] * sum(inv_cov[i][k] * diff[k] for k in range(3)) for i in range(3))
+-            val += g.alpha * exp(exponent)
++            diff = [p[d] - g.p[d] for d in range(3)]
++            exponent = -0.5 * sum(diff[i] * sum(g.Sigma[i][k] * diff[k] for k in range(3)) for i in range(3))
++            val += alpha * exp(exponent)
+         opacities.append(val)
+     return opacities
+ 
+-def compute_deformation_gradient_matrix(cell, graph):
++def compute_deformation_gradient_matrix(cell, graph, n_dim):
+     # Finite difference approximation of deformation field over grid cell [G]
+-    h = 1.0 / graph.n_dim
++    h = 1.0 / n_dim
+     J = [[0.0]*3 for _ in range(3)]
+     base = [cell[0]*h, cell[1]*h, cell[2]*h]
+@@ -256,7 +236,16 @@
+         offset = base[:]
+         offset[d] += h
+-        deformed_offset = compute_embedded_deformation(offset, compute_knn([offset], graph.control_points, 4), graph)
++        adj = compute_knn([offset], graph.control_points, 4)
++        deformed_offset = compute_embedded_deformation(offset, adj, graph)
+         J[d] = [(deformed_offset[i] - base[i]) / h for i in range(3)]
+     return J
++
++def compute_knn(query_points, reference_points, k):
++    adj = []
++    for q in query_points:
++        dists = [sum((q[d] - r[d])**2 for d in range(3)) for r in reference_points]
++        indices = sorted(range(len(dists)), key=lambda i: dists[i])[:k]
++        adj.append(indices)
++    return adj
+ 
+ def quaternion_to_rotation_matrix(q):
+@@ -267,5 +256,5 @@
+ 
+ def scale_to_matrix(s):
+-    return [[s[0], 0, 0], [0, s[1], 0], [0, 0, s[2]]]
++    return [[exp(s[0]), 0, 0], [0, exp(s[1]), 0], [0, 0, exp(s[2])]]
+ 
+ class AdamOptimizer:
+@@ -298,5 +287,5 @@
+ ### Time and Memory Complexity
+ *   **Time**: The method requires computing KNN for sample points and updating spatial hashes at each optimization iteration [S1]. The computation of radial features $F$ and $O$ scales with the number of Gaussians $n$ and sample points $m$ [S1]. The use of spatial hashing accelerates the update of spatial relations [S1].
+-*   **Memory**: Requires storing sample points, their adjacency to control points, and the spatial hash structure [S1]. The number of sample points is proportional to the number of Gaussians [S1].
++*   **Memory**: Requires storing sample points, their adjacency to control points, and the spatial hash structure [S1].
+ 
+ ### Measured Performance

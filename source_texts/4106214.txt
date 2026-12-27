@@ -1,0 +1,160 @@
+JAX-native tree toolkit for fast hierarchical tree structures: radix and k-d trees today, extensible to octrees and other trees in the near future. - Fast distributed kNN: each pass on fast_knn's Pallas traversal (B3, C2, C4) by TobiBu · Pull Request #137 · TobiBu/yggdrax
+
+Fast distributed kNN: each pass on fast_knn's Pallas traversal (B3, C2, C4) by TobiBu · Pull Request #137 · TobiBu/yggdrax · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+TobiBu
+commented
+Nov 24, 2026
+Copy link
+Copy Markdown
+Owner
+Why
+distributed_knn was not the fast kNN. The paper uses it for B3's kNN-CDF statistic and for the C2 and C4 rows. Each pass ran the flat XLA mutual walk, then a chunked XLA top_k over (leaf × leaf) blocks. On one A100 that took 21.8 s at N = 1e6 and 95 s at 4e6, while fast_knn on the same points takes 9.3 and 28.5 ms. The walk's capacities also ran out of memory at 1.6e7.
+What
+yggdrax.fast_knn.masked_knn: exact kNN of the query rows among the data rows of one padded point set, with the masks passed as traced arrays.
+Padding rows get the reserved Morton code, so they start no bucket.
+The pre-order kernel reads no data mask and names candidate j of a leaf slot[leaf, 0] + j. So non-data source lanes go to +inf with their slots kept, the node boxes cover data lanes only, and the query lanes are passed as the kernel's targets.
+Fixed bucket capacity with an overflow flag. A dense XLA reference serves CPUs.
+DistributedStatsConfig.knn_search = "auto" | "fast" | "walk", plus knn_leaf_size and knn_bucket_factor. "auto" picks fast where Pallas runs (Ampere or newer) and the walk elsewhere, including CPUs.
+Several devices:
+Pass 1 is the exact local kNN. Its k-th distance, recomputed in the input dtype, bounds r_k.
+The halo import is unchanged.
+Pass 2 runs masked_knn on [local ; halo], with no cell tree built there.
+Distances are recomputed from the live positions, re-sorted and cut at r_max.
+A bucket overflow sets walk_overflow in pass 2, or local_pass_overflow in pass 1, where it is harmless because it can only raise a bound.
+One device: no partition, halo or first pass. A single masked_knn runs over the input rows and returns the same output layout, flags and stats.
+Benches
+walk_stream.py gets --knn-search. The C4 kNN rows run the fast search with one chunk entry, because walk_chunks doesn't apply to it.
+gradient_accuracy.py: the far-pair gradient bound is chunked with lax.map. Computed all at once it allocated 6.6 GB at N = 16000, which killed the a5_gradient_accuracy row in the a882477 campaign. Bounds are unchanged on the smoke case.
+Docs: docs/distributed_statistics.md documents knn_search and the measurements.
+Numbers (A100, uniform, periodic, Q = N randoms, k = 8)
+N
+devices
+walk
+fast
+fast_knn alone
+1e5
+1
+2345 ms
+3.1 ms
+1e6
+1
+21.8 s
+18.0 ms
+9.3 ms
+4e6
+1
+95.1 s
+80.1 ms
+28.5 ms
+1.6e7
+1
+out of memory
+317 ms
+1e5
+2
+1173 ms
+22.8 ms
+1e5, clustered
+2
+601 ms (overflows)
+28.5 ms
+1e6
+2
+159 ms
+1e6, clustered
+2
+244 ms
+Accuracy: every row is exact against fast_knn. On 1 device the distances are identical. On 2 devices the inf patterns are identical and distances differ by ≤ 3e-5 relative, which is the halo's periodic shift in float32; the walk path shows the same.
+One device vs fast_knn: the remaining factor of 2–3 comes from one shared tree for data and randoms, where fast_knn gives the queries their own blocks.
+Several devices: the time is now mostly the halo machinery shared with ξ. At for_problem capacities on 1 device that was a 2^25-entry argsort in build_send_buffers, the local tree's geometry, and self-exchanges. That's a separate project.
+Multi-GPU runs need --xla_gpu_experimental_ragged_all_to_all_use_barrier_with_nccl=false, as the run list already sets.
+Tests
+masked_knn against its dense reference, with padding, data-only, query-only and dual-role rows (Pallas interpret mode, open and periodic), plus its overflow flag.
+knn_search="fast" against brute force on 1, 2, 4 and 8 CPU devices: adaptive on and off, random queries, the CDF, r_max, halo thinning, and the distance gradient against brute force.
+Existing distributed suites are unchanged: 231 passed on 8 CPU devices.
+Checks: pre-commit passes; basedpyright reports 0 errors.
+After merge
+Rerun b3_forecast, c2_*, c4_*_knn and a5_gradient_accuracy.
+🤖 Generated with Claude Code
+feat(distributed): fast distributed kNN -- each pass on fast_knn's Pa…
+…
+e727642
+```
+…llas traversal
+
+distributed_knn (B3's kNN-CDF statistic, C2, C4) searched with the flat XLA
+mutual walk + chunked (leaf x leaf) XLA top_k: 21.8 s at 1e6 on one A100,
+2300x behind fast_knn on the same points.
+
+- fast_knn.masked_knn: exact kNN of the query rows among the data rows of ONE
+  padded point set with traced masks. Padding rows get the reserved Morton
+  code (no bucket); non-data source lanes sit at +inf and the node boxes cover
+  data lanes only (the pre-order kernel reads no data mask; it names candidate
+  j of a leaf slot[leaf, 0] + j, so the slots stay); queries are the kernel's
+  targets. Static bucket capacity with an overflow flag; dense XLA reference
+  for CPUs.
+- DistributedStatsConfig.knn_search = "auto" | "fast" | "walk" (auto: fast
+  where Pallas runs, Ampere+), knn_leaf_size, knn_bucket_factor.
+  * fast, several devices: pass 1 is the exact local kNN (its k-th distance,
+    recomputed in the input dtype, bounds r_k), the halo import is unchanged,
+    pass 2 runs masked_knn on [local ; halo] (no cell tree there); distances
+    recomputed from live positions, re-sorted, cut at r_max; bucket overflow
+    -> walk_overflow (pass 2) / local_pass_overflow (pass 1, harmless).
+  * fast, one device: no partition, halo or first pass; one masked_knn over
+    the input rows, the same output layout, flags and stats.
+  * the kNN-CDF reduction is factored out (_knn_cdf) and shared.
+- One A100, uniform periodic, Q = N randoms, k = 8, exact vs fast_knn:
+  1e5 2345 -> 3.1 ms, 1e6 21.8 s -> 18.0 ms, 4e6 95 s -> 80 ms; 1.6e7 runs in
+  317 ms (the walk path's capacities OOMed there).
+- walk_stream.py --knn-search; the C4 kNN rows run the fast search with one
+  chunk entry (walk_chunks does not apply to it).
+- gradient_accuracy.py: the far-pair gradient bound is chunked (lax.map over
+  8192 pairs); all at once it allocated 6.6 GB at N = 16000 and the
+  a5_gradient_accuracy row died there. Bounds unchanged on the smoke case.
+
+Tests: masked_knn vs dense reference with padding / data-only / query-only /
+both rows (Pallas interpret, open + periodic) and its overflow flag;
+knn_search="fast" against brute force on 1/2/4/8 CPU devices (adaptive on/off,
+random queries, CDF, r_max, halo thinning) and its distance gradient; the
+existing distributed suites unchanged (231 passed on 8 CPU devices).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Hide details
+View details
+TobiBu
+merged commit 99bd046
+into
+paper/differentiable-applications
+Nov 24, 2026
+10 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+TobiBu
+deleted the
+claude/fast-distributed-knn
+branch
+November 24, 2026 08:05
+TobiBu
+mentioned this pull request
+Nov 24, 2026
+perf(distributed): fast multi-GPU halo -- stages cost what is live; fix _radix_layout node boxes
+#138
+Merged
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

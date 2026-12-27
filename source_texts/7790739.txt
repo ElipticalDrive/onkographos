@@ -1,0 +1,443 @@
+A collaboration friendly studio for NeRFs. Contribute to chris838/nerfstudio development by creating an account on GitHub.
+
+Align nerfacc renderers with nerfactory (#464) · chris838/nerfstudio@8379e53 · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+File tree
+Expand file treeCollapse file tree
+Open diff view settings
+Filter options
+nerfactory
+models
+instant_ngp.py
+renderers
+renderers.py
+Expand file treeCollapse file tree
+Open diff view settings
+Collapse file
+‎nerfactory/models/instant_ngp.py‎
+Copy file name to clipboardExpand all lines: nerfactory/models/instant_ngp.py
++29-29Lines changed: 29 additions & 29 deletions
+Original file line numberDiff line numberDiff line change
+@@ -35,7 +35,12 @@
+3535
+from nerfactory.models.base import Model
+3636
+from nerfactory.models.modules.ray_sampler import VolumetricSampler
+3737
+from nerfactory.optimizers.loss import MSELoss
+38-
+from nerfactory.utils import visualization
+38+
+from nerfactory.renderers.renderers import (
+39+
+AccumulationRenderer,
+40+
+DepthRenderer,
+41+
+RGBRenderer,
+42+
+)
+43+
+from nerfactory.utils import colors, visualization
+3944
+from nerfactory.utils.callbacks import (
+4045
+TrainingCallback,
+4146
+TrainingCallbackAttributes,
+@@ -93,18 +98,22 @@ def populate_modules(self):
+9398
+# torch or tiny-cuda-nn version
+9499
+self.field = field_implementation_to_class[self.config.field_implementation](self.scene_bounds.aabb)
+95100
+96-
+# to match Ruilong's code naming
+97101
+self.scene_aabb = Parameter(self.scene_bounds.aabb.flatten(), requires_grad=False)
+98102
+99103
+# Sampler
+100-
+101104
+self.sampler = VolumetricSampler(
+102105
+aabb=self.scene_aabb,
+103106
+density_fn=self.field.density_fn,
+104107
+grid_resolution=self.config.grid_resolution,
+105108
+num_samples=self.config.num_samples,
+106109
+)
+107110
+111+
+# renderers
+112+
+background_color = None if self.config.randomize_background else colors.WHITE
+113+
+self.renderer_rgb = RGBRenderer(background_color=background_color)
+114+
+self.renderer_accumulation = AccumulationRenderer()
+115+
+self.renderer_depth = DepthRenderer()
+116+
+108117
+# losses
+109118
+self.rgb_loss = MSELoss()
+110119
+@@ -143,38 +152,29 @@ def get_outputs(self, ray_bundle: RayBundle):
+143152
+)
+144153
+145154
+field_outputs = self.field(ray_samples)
+146-
+rgbs = field_outputs[FieldHeadNames.RGB]
+147-
+densities = field_outputs[FieldHeadNames.DENSITY]
+148155
+149156
+# accumulation
+150-
+compact_weights, compact_ray_indices = nerfacc.volumetric_rendering_weights(
+151-
+packed_info,
+152-
+densities,
+153-
+ray_samples.frustums.starts,
+154-
+ray_samples.frustums.ends,
+157+
+weights, ray_indices = nerfacc.volumetric_rendering_weights(
+158+
+packed_info=packed_info,
+159+
+sigmas=field_outputs[FieldHeadNames.DENSITY],
+160+
+frustum_starts=ray_samples.frustums.starts,
+161+
+frustum_ends=ray_samples.frustums.ends,
+155162
+)
+156-
+accumulated_color = nerfacc.volumetric_rendering_accumulate(compact_weights, compact_ray_indices, rgbs, n_rays)
+157-
+accumulated_weight = nerfacc.volumetric_rendering_accumulate(compact_weights, compact_ray_indices, None, n_rays)
+158-
+accumulated_depth = nerfacc.volumetric_rendering_accumulate(
+159-
+compact_weights,
+160-
+compact_ray_indices,
+161-
+(ray_samples.frustums.starts + ray_samples.frustums.ends) / 2.0,
+162-
+n_rays,
+163-
+)
+164-
+165-
+if self.config.randomize_background:
+166-
+# TODO(matt) Investigate randomizing per pixel not per batch.
+167-
+render_bkgd = torch.rand(3, device=accumulated_color.device)
+168-
+else:
+169-
+render_bkgd = torch.ones(3, device=self.device)
+170-
+accumulated_color = accumulated_color + render_bkgd * (1.0 - accumulated_weight)
+171163
+172-
+alive_ray_mask = accumulated_weight.squeeze(-1) > 0
+164+
+rgb = self.renderer_rgb(
+165+
+rgb=field_outputs[FieldHeadNames.RGB],
+166+
+weights=weights,
+167+
+ray_indices=ray_indices,
+168+
+num_rays=n_rays,
+169+
+)
+170+
+depth = self.renderer_depth(weights=weights, ray_samples=ray_samples, ray_indices=ray_indices, num_rays=n_rays)
+171+
+accumulation = self.renderer_accumulation(weights=weights, ray_indices=ray_indices, num_rays=n_rays)
+172+
+alive_ray_mask = accumulation.squeeze(-1) > 0
+173173
+174174
+outputs = {
+175-
+"rgb": accumulated_color,
+176-
+"accumulation": accumulated_weight,
+177-
+"depth": accumulated_depth,
+175+
+"rgb": rgb,
+176+
+"accumulation": accumulation,
+177+
+"depth": depth,
+178178
+"alive_ray_mask": alive_ray_mask, # the rays we kept from sampler
+179179
+}
+180180
+return outputs
+Collapse file
+‎nerfactory/renderers/renderers.py‎
+Copy file name to clipboardExpand all lines: nerfactory/renderers/renderers.py
++41-6Lines changed: 41 additions & 6 deletions
+Original file line numberDiff line numberDiff line change
+@@ -29,6 +29,7 @@
+2929
+import math
+3030
+from typing import Optional
+3131
+32+
+import nerfacc
+3233
+import torch
+3334
+from torch import nn
+3435
+from torchtyping import TensorType
+@@ -54,42 +55,57 @@ def combine_rgb(
+5455
+rgb: TensorType["bs":..., "num_samples", 3],
+5556
+weights: TensorType["bs":..., "num_samples", 1],
+5657
+background_color: Optional[TensorType[3]] = None,
+58+
+ray_indices: Optional[TensorType["num_samples"]] = None,
+59+
+num_rays: Optional[int] = None,
+5760
+) -> TensorType["bs":..., 3]:
+5861
+"""Composite samples along ray and render color image
+5962
+6063
+Args:
+6164
+rgb: RGB for each sample
+6265
+weights: Weights for each sample
+6366
+background_color: Background color as RGB. Defaults to random.
+67+
+ray_indices: Ray index for each sample, used when samples are packed.
+68+
+num_rays: Number of rays, used when samples are packed.
+6469
+6570
+Returns:
+6671
+Outputs rgb values.
+6772
+"""
+68-
+rgb = torch.sum(weights * rgb, dim=-2)
+73+
+if ray_indices is not None and num_rays is not None:
+74+
+rgb = nerfacc.volumetric_rendering_accumulate(weights, ray_indices, rgb, num_rays)
+75+
+accumulated_weight = nerfacc.volumetric_rendering_accumulate(weights, ray_indices, None, num_rays)
+76+
+else:
+77+
+rgb = torch.sum(weights * rgb, dim=-2)
+78+
+accumulated_weight = torch.sum(weights, dim=-2)
+6979
+7080
+if background_color is None:
+7181
+background_color = torch.rand_like(rgb).to(rgb.device)
+7282
+73-
+rgb = rgb + background_color.to(weights.device) * (1.0 - torch.sum(weights, dim=-2))
+83+
+rgb = rgb + background_color.to(weights.device) * (1.0 - accumulated_weight)
+7484
+7585
+return rgb
+7686
+7787
+def forward(
+7888
+self,
+7989
+rgb: TensorType["bs":..., "num_samples", 3],
+8090
+weights: TensorType["bs":..., "num_samples", 1],
+91+
+ray_indices: Optional[TensorType["num_samples"]] = None,
+92+
+num_rays: Optional[int] = None,
+8193
+) -> TensorType["bs":..., 3]:
+8294
+"""Composite samples along ray and render color image
+8395
+8496
+Args:
+8597
+rgb: RGB for each sample
+8698
+weights: Weights for each sample
+99+
+ray_indices: Ray index for each sample, used when samples are packed.
+100+
+num_rays: Number of rays, used when samples are packed.
+87101
+88102
+Returns:
+89103
+Outputs of rgb values.
+90104
+"""
+91105
+92-
+rgb = self.combine_rgb(rgb, weights, background_color=self.background_color)
+106+
+rgb = self.combine_rgb(
+107+
+rgb, weights, background_color=self.background_color, ray_indices=ray_indices, num_rays=num_rays
+108+
+)
+93109
+if not self.training:
+94110
+torch.clamp_(rgb, min=0.0, max=1.0)
+95111
+return rgb
+@@ -150,17 +166,24 @@ class AccumulationRenderer(nn.Module):
+150166
+def forward(
+151167
+cls,
+152168
+weights: TensorType["bs":..., "num_samples", 1],
+169+
+ray_indices: Optional[TensorType["num_samples"]] = None,
+170+
+num_rays: Optional[int] = None,
+153171
+) -> TensorType["bs":..., 1]:
+154172
+"""Composite samples along ray and calculate accumulation.
+155173
+156174
+Args:
+157175
+weights: Weights for each sample
+176+
+ray_indices: Ray index for each sample, used when samples are packed.
+177+
+num_rays: Number of rays, used when samples are packed.
+158178
+159179
+Returns:
+160180
+Outputs of accumulated values.
+161181
+"""
+162182
+163-
+accumulation = torch.sum(weights, dim=-2)
+183+
+if ray_indices is not None and num_rays is not None:
+184+
+accumulation = nerfacc.volumetric_rendering_accumulate(weights, ray_indices, None, num_rays)
+185+
+else:
+186+
+accumulation = torch.sum(weights, dim=-2)
+164187
+return accumulation
+165188
+166189
+@@ -177,12 +200,20 @@ def __init__(self, method: str = "expected") -> None:
+177200
+raise ValueError(f"{method} is an invalid depth calculation method")
+178201
+self.method = method
+179202
+180-
+def forward(self, weights: TensorType[..., "num_samples", 1], ray_samples: RaySamples) -> TensorType[..., 1]:
+203+
+def forward(
+204+
+self,
+205+
+weights: TensorType[..., "num_samples", 1],
+206+
+ray_samples: RaySamples,
+207+
+ray_indices: Optional[TensorType["num_samples"]] = None,
+208+
+num_rays: Optional[int] = None,
+209+
+) -> TensorType[..., 1]:
+181210
+"""Composite samples along ray and calculate disparities.
+182211
+183212
+Args:
+184213
+weights: Weights for each sample.
+185214
+ray_samples: Set of ray samples.
+215+
+ray_indices: Ray index for each sample, used when samples are packed.
+216+
+num_rays: Number of rays, used when samples are packed.
+186217
+187218
+Returns:
+188219
+Outputs of depth values.
+@@ -191,7 +222,11 @@ def forward(self, weights: TensorType[..., "num_samples", 1], ray_samples: RaySa
+191222
+if self.method == "expected":
+192223
+eps = 1e-10
+193224
+steps = (ray_samples.frustums.starts + ray_samples.frustums.ends) / 2
+194-
+depth = torch.sum(weights * steps, dim=-2) / (torch.sum(weights, -2) + eps)
+225+
+226+
+if ray_indices is not None and num_rays is not None:
+227+
+depth = nerfacc.volumetric_rendering_accumulate(weights, ray_indices, steps, num_rays)
+228+
+else:
+229+
+depth = torch.sum(weights * steps, dim=-2) / (torch.sum(weights, -2) + eps)
+195230
+196231
+depth = torch.clip(depth, steps[..., 0, :], steps[..., -1, :])
+197232
+0 commit comments
+Comments
+0 (0)
+You can’t perform that action at this time.

@@ -1,0 +1,102 @@
+# A WebGPU Fluid Simulation
+
+This repository contains a 2D fluid solver that runs in the browser. The numerical method is Jos Stam's *Stable Fluids*, and the graphics backend is WebGPU. You drag the pointer across the canvas to stir the fluid.
+
+Try the **[live demo](https://jeroenwjb.github.io/webgpu-fluid-sim/)**. A browser that supports WebGPU is required (Chrome/Edge 113+, or Firefox 141+).
+
+![A dye plume billowing and shedding filaments](docs/screenshot.png)
+
+## How it works
+
+Each frame, the simulation executes the whole Stable Fluids pipeline as a sequence of WebGPU compute passes:
+
+1. **Splat**: inject velocity and dye at the pointer's location, with the amount scaled by how fast it is moving
+2. **Diffuse**: relax the dye and velocity fields with a Jacobi iteration
+3. **Advect**: a semi-Lagrangian step. The tracer is traced backwards along the velocity field, then the field is resampled at that position
+4. **Vorticity confinement**: compute the curl and add energy back where it is rotating
+5. **Project**: remove divergence from the velocity. This means computing the divergence, solving a Poisson equation for the pressure, and subtracting the pressure gradient
+6. **Render**: draw the dye field over a fullscreen triangle
+
+It is the projection step that keeps it looking like a fluid instead of a smeared blur. Advecting the velocity by itself creates divergence (mass seeming to appear and vanish), and taking the pressure gradient away cancels it out.
+
+## Controls
+
+| Key     |                                                    |
+| ------- | -------------------------------------------------- |
+| drag    | inject dye and velocity                            |
+| `1`–`5` | show dye / velocity / divergence / pressure / curl |
+| `S`     | switch pressure solver                             |
+| `P`     | toggle the performance overlay                     |
+| `B`     | run a benchmark (results in the console)           |
+
+## Performance
+
+The overlay reports the GPU time spent in each stage, read from WebGPU timestamp queries. Measuring wall-clock frame time tells you nothing useful here: `requestAnimationFrame` is capped by vsync, so the readout stays pinned to 60/100/144 fps no matter how heavy the load is, and it says nothing about how much headroom is left.
+
+Projection accounts for most of the frame cost, because it performs 60 solver iterations while every other stage performs a single one. That makes it the only stage worth spending optimisation effort on, and the project therefore bundles three solvers, switchable at runtime and comparable against one another in the benchmark. Multigrid is the default; pressing `S` steps down first to red-black Gauss-Seidel and then to plain Jacobi.
+
+The `B` key runs a scripted stroke (180 warm-up frames, then 600 that are timed). The input is a pure function of the frame index, so all solvers are driven by exactly the same motion, and the timings are resolved on the GPU with no readback until the whole run is over. Two features of this harness are responsible for the numbers coming out repeatable:
+
+- **The benchmark does not wait on `requestAnimationFrame`.** With only about 3 ms of GPU work to do per 16.7 ms frame, the GPU sits idle for most of each frame and never keeps a boost clock. When paced that way, repeat runs differ by as much as 6× and the `min` statistic sits around a sixth of the median. Instead, work is submitted back-to-back through `queue.onSubmittedWorkDone()`, which keeps the GPU busy and shrinks the spread to roughly 5%. Lengthening the warm-up changes nothing, since the variance does not come from the solver not having settled.
+- **The comparisons are based on medians.** p95 sits 3–5× above the median because of occasional stalls, so the means wobble by around 20% from run to run, whereas the medians stay within about 5%.
+
+Measured on an RTX 4070:
+
+| solver                            | `project`   | residual  |
+| --------------------------------- | ----------- | --------- |
+| Jacobi, 60 iterations             | 0.70 ms     | 1.35      |
+| red-black Gauss-Seidel, 60 sweeps | 1.18 ms     | 0.72      |
+| **multigrid, 1 V-cycle**          | **0.59 ms** | **0.019** |
+
+The residual is the RMS of `Laplacian(p) − divergence`, in other words how close the solve actually got to converging. Judging by timing alone is a trap: a solver that only looks fast because it converges less accurately is not in fact faster.
+
+Multigrid lands about 70× closer to the converged solution than Jacobi *and* takes less time. It is a different strategy rather than a better version of the same smoothing. Jacobi and Gauss-Seidel both reduce high-frequency error fast and then drag along the smooth error, which makes up most of the error in a pressure field. Multigrid handles the smooth part on coarser grids, where that part stops looking smooth, and carries the fix back up. At full resolution only 4 smoothing sweeps are done; everything coarser runs on quarter-size grids and below, so the full hierarchy is cheaper than one additional full-resolution pass.
+
+**You can see the difference without consulting the numbers at all.** Because the dye is carried by the velocity field, any divergence that is left behind shows up as regions where more dye flows in than out. Splatting only adds dye, so the excess accumulates there and the image clips to white. Switching over to Jacobi fades the plumes out visibly quicker than multigrid does.
+
+Three findings, none of which you can see until you measure them:
+
+- **The textbook statement that Gauss-Seidel converges at twice the rate of Jacobi holds only in the limit.** After 60 iterations on a 512 grid, ρ_Jacobi ≈ 0.99998 while ρ_GS ≈ 0.99996; lifted to those powers the two are indistinguishable, because at this iteration count neither scheme has managed to touch the low-frequency error. For that reason a red-black version buys nothing over Jacobi here, unless the special ordering is put to use.
+- **Ping-pong buffering throws away the advantage that red-black ordering is supposed to give.** Each sweep must write the entire grid and drag the untouched colour class along with it, so the cost is 3× for only 2× the convergence. Writing in place cuts the sweep from 4.48 ms to 1.18 ms.
+- **Multigrid requires the grid spacing to be scaled explicitly.** The stencil is the bare `Σn − 4p`, with no `/h²` factor. That is consistent on a single grid, but it is wrong when moving between levels, because on a grid whose spacing is doubled the identical stencil produces 4× the value. Skip the ×4 scaling on the restricted residual and the corrections come back four times too weak, at which point multigrid measures worse than Jacobi.
+
+## Implementation notes
+
+- **Ping-pong textures.** A single pass never reads and writes the same texture inside one dispatch. Each pass reads from `field.read`, writes to `field.write`, and the two handles are then swapped. That is the mechanism that keeps the classic read-write conflict out of the pipeline.
+- **A single Jacobi kernel.** The diffusion step and the pressure solve are the identical relaxation, only the `alpha`/`rBeta` values differ. `jacobi.wgsl` is therefore written once, instead of being copied into two almost-identical shaders that would slowly drift out of sync.
+- **Difference stencils chosen to agree with each other.** The divergence uses forward differences while the pressure gradient uses backward ones. Composing the two gives back exactly the compact Laplacian that the Jacobi solve is inverting. If both were central differences, the projection would be solving a slightly different problem than the one the divergence measurement targets, and it would leave behind divergence that can never be removed. That shows up in the dye as blocky faceting.
+- **Scalar fields use `r32float`.** Both pressure and divergence are single-channel. In `rgba16float`, three of the four channels would sit unused, and `read_write` storage textures, which in-place red-black depends on, are only legal for 32-bit single-channel formats. This leads to two consequences. First, `layout: 'auto'` always works out a filterable `float` sample type, whereas `r32float` is `unfilterable-float`, so any pipeline that binds them must specify the layout explicitly. Second, nothing is able to bilinearly sample them, so the multigrid prolongation does the interpolation by hand with four `textureLoad`s instead of going through a sampler.
+- **Coarse grids solve for the error, not for the pressure.** A solution itself cannot be carried between grids in any useful way, but if `p̃` is the current estimate, the error `e = p − p̃` obeys `∇²e = b − ∇²p̃ = residual`. That is the same operator, and once it has been smoothed, `e` is smooth, which is precisely what a coarse grid is good at handling. So each level one step down computes a correction for the level above.
+- **The pressure requires its mean to be removed.** With free-slip walls on all sides, the Poisson problem is a pure Neumann one, meaning the pressure is determined only up to an additive constant. The solve is warm-started from the previous frame, so nothing anchors that constant, and it drifts in a random walk. The flow never notices, since it only ever uses the gradient, but left alone the value would eventually saturate the texture. The divergence also needs its mean stripped out, for a separate reason: the discrete problem has a solution only when the source sums to zero, and the one-sided stencils that clamp against opposite edges leave the sum slightly off.
+- **Texel centres sit at `(i + 0.5) / dims`.** Back-tracing advection to `previousPos / dims` instead lands half a texel off, which moves the whole field by about 0.5 texels *per advection step*, and advection runs twice a frame (once for velocity, once for dye), so at 60 fps the drift accumulates over two steps. What you actually see is the simulation slowly drifting toward one corner, which looks like a discretisation fault rather than what it is, a coordinate convention error. The identical pitfall waits in the multigrid prolongation, where a misaligned correction does not appear broken at all; it merely stops converging without any visible warning.
+- **Vorticity confinement.** Semi-Lagrangian advection is stable in the unconditional sense, but it pays for that stability in numerical dissipation. Each backward trace is a bilinear sample, a small amount of blur, so tiny vortices smear out over a frame or two. Confinement detects where the rotation is strongest and pushes energy back in along it. It does not fabricate detail; it simply stops the numerical scheme from erasing detail the simulation is already generating. It is also what separates the plume shown above from a plain smooth coloured blob.
+- **Free-slip walls.** Of the velocity, only the component aimed at the wall is damped. Reflecting it instead (`v → -v`) pumps energy into the projection's feedback loop, and the whole field blows up within a few seconds.
+- **GPU resources are pooled.** Uniform buffers and scratch textures are drawn from small ring pools instead of being created for each pass, and a uniform write is skipped whenever the contents are unchanged. Most parameters never change, so the amount of CPU→GPU traffic per frame is close to zero. Pooling also sidesteps a subtle aliasing problem. `queue.writeBuffer()` takes effect at *submit* time, not at the moment the encoder recorded the call, so a pass class that reuses one uniform buffer for two calls within the same frame ends up with the second call's values overwriting the first. In this pipeline that surfaces as the dye field quietly picking up the parameters that belonged to the velocity splat.
+- **Simulation resolution is decoupled from display resolution.** The grid follows the aspect ratio of the canvas so the fluid is never stretched, and it is reallocated at the start of a frame when the size changes. Doing it mid-encode would invalidate the bind groups.
+
+## Structure
+
+```
+src/
+  webgpu/      device + canvas setup, pipeline/layout helpers, GPU profiler, resource pools
+  sim/         one class per simulation stage
+    solvers/   the three pressure solvers behind a common interface
+  shaders/     one .wgsl per pass
+  input/       pointer tracking, kept WebGPU-unaware
+```
+
+A new solver is added by implementing `PressureSolver` and registering it. Once that is done it is available through `S` and can be benchmarked with `B`, with no changes needed to the projection code.
+
+## Running locally
+
+```
+npm install
+npm run dev
+```
+
+The build command is `npm run build`. The stack is TypeScript and Vite, with no framework.
+
+## Reference
+
+- Jos Stam, [*Stable Fluids*](https://pages.cs.wisc.edu/~chaol/data/cs777/stam-stable_fluids.pdf) (1999)
+- Mark Harris, [*Fast Fluid Dynamics Simulation on the GPU*](https://developer.nvidia.com/gpugems/gpugems/part-vi-beyond-triangles/chapter-38-fast-fluid-dynamics-simulation-gpu), GPU Gems ch. 38

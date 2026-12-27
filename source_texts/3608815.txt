@@ -1,0 +1,491 @@
+Core CuPy-based elevation mapping library extracted from elevation_mapping_cupy. - Add a GPU push-pull inpainting method by deepanaishtaweera · Pull Request #9 · leggedrobotics/elevation_mapping_cupy_core
+
+Add a GPU push-pull inpainting method by deepanaishtaweera · Pull Request #9 · leggedrobotics/elevation_mapping_cupy_core · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+deepanaishtaweera
+commented
+Nov 22, 2026
+Copy link
+Copy Markdown
+Collaborator
+Adds method: push_pull to the inpainting plugin: hole filling on the GPU that never reads anything back to the host. telea stays the default, so existing configs and users are unchanged.
+Why
+The inpaint layer is published in the main map, and computing it was the costliest part of a publish. The OpenCV path:
+reads the mask and the heights back to the host several times;
+runs cv.inpaint on the CPU;
+uploads the result again.
+Every read-back makes the caller wait for all queued GPU work. On a GPU shared with other jobs, that put a publish at around 15 ms. It also squeezes heights into 8 bits: 255 steps across the map's height range.
+How
+The fill is push-pull (Gortler et al. 1996) plus a few Laplace smoothing steps per level:
+Pull: each coarser level is the weighted mean of its 2×2 children, with weight min(1, sum).
+Push: each cell blends towards the bilinearly upsampled coarser level by 1 − weight.
+Smooth: 4 Jacobi Laplace steps follow on the same blend, so the result is a membrane fill.
+It runs as three small CUDA kernels. Observed cells (weight 1) keep their exact height, and cells flagged valid but non-finite count as holes. With no observed cell at all, the plugin returns the elevation layer unchanged, as the OpenCV path does.
+Results
+RTX PRO 6000 Blackwell.
+Speed, plugin alone (CPU time, median):
+map
+telea
+push_pull
+202²
+4.6 ms
+0.3 ms
+402²
+35 ms
+0.3 ms
+Accuracy on real GrandTour maps. I hid 15 % of the observed cells plus six 0.5 m patches in 25 maps, inpainted them, and compared against the hidden heights (133k cells):
+mean
+median
+p95
+telea
+1.48 cm
+0.64 cm
+4.74 cm
+push_pull
+1.18 cm
+0.33 cm
+4.25 cm
+Synthetic terrain:
+Inside the observed area, holes are 1.2 cm mean with telea and 0.26 cm with push_pull.
+Beyond the edge of what was observed, telea's gradient extrapolation is slightly better: 7.9 cm vs 9.0 cm.
+Live GrandTour replay (idle GPU, runs in the order new, old, new): publishing the main map (6 layers including inpaint) takes 2.17 ms with telea and 0.79 ms with push_pull.
+Tests
+test_inpainting.py:
+observed cells are unchanged, bit for bit;
+a plane is reproduced inside holes: scattered dropouts within 5 mm, a 1.25 m hole on a 30 % slope within 2 cm;
+a map with no observed cells comes back unchanged.
+test_host_syncs.py: reading the inpaint layer returns in under 50 ms while 100 ms of GPU work is queued.
+The core suite passes: 95 tests.
+Not in this PR
+min_filter still reads the GPU back after each iteration. Removing that alone changes its output, because its kernel updates the buffer it reads within a pass, so results depend on GPU scheduling. That fix needs to be its own PR.
+deepanaishtaweera
+added 2 commits
+November 22, 2026 11:33
+Add a GPU push-pull inpainting method
+…
+79df9e6
+```
+method: push_pull fills unobserved cells on the GPU with a push-pull
+pyramid plus a few Laplace smoothing steps per level. No host read-back,
+no 8-bit height quantisation; observed cells keep their exact height.
+telea stays the default.
+```
+Make push_pull_fill layout-safe and warn on unknown methods
+…
+8e2f71a
+```
+The kernels index row-major, but where/astype keep an F-ordered input's
+layout, so a transposed input was filled garbled. An unknown method name
+still falls back to telea, now with a warning.
+```
+deepanaishtaweera
+merged commit 179f6b9
+into
+main
+Nov 22, 2026
+deepanaishtaweera
+added a commit
+that referenced
+this pull request
+Nov 23, 2026
+Add a MuJoCo 4 simulation harness with ground truth and a speed bench (…
+…
+4a645b0
+```
+…#3)
+
+* Add MuJoCo simulation harness for elevation mapping validation
+
+Builds procedural terrain in MuJoCo, feeds ray-cast depth frames into
+ElevationMap, and scores the resulting map cell-for-cell against a
+top-down ray-cast ground-truth height map. Nothing renders: both the
+sensor and the ground truth are ray casts, so the harness runs headless.
+
+- sim/emsim/scenes.py    procedural terrain (8 scenes) with closed-form surfaces
+- sim/emsim/heightmap.py top-down ray-cast ground truth, aligned to the map grid
+- sim/emsim/sensor.py    pinhole depth camera via mj_multiRay, optional noise
+- sim/emsim/runner.py    drives ElevationMap over a trajectory, collects timings
+- sim/emsim/metrics.py   RMSE / MAE / bias / p95 / coverage
+- sim/emsim/cli.py       `pixi run sim --all --out sim/report`
+
+104 new tests covering accuracy per scene, gradient and step-height
+recovery, convergence, occlusion, robot-centric map shifting, layer
+semantics, plugins, and throughput. Ground truth is validated against
+each scene's independent analytic surface before any accuracy test
+relies on it.
+
+pixi.toml pins the toolchain (CuPy, MuJoCo, pytest) so `pixi run
+test-all` runs both the existing unit tests and the simulation suite.
+
+* Enable CUDA PyTorch in the pixi env so the traversability filter loads
+
+Stock PyPI has no CUDA-capable aarch64 torch wheel, so the traversability
+filter was silently disabled and three tests skipped. Take torch from
+NVIDIA's Jetson index instead, scoped to linux-aarch64 so the manifest
+still resolves on x86.
+
+That wheel links against cuDSS, which JetPack does not ship. Pulling
+nvidia-cudss-cu12 from PyPI and putting its lib directory on
+LD_LIBRARY_PATH keeps the environment self-contained -- no sudo, no
+writing into /usr/local/cuda.
+
+All 194 tests now run with nothing skipped. This also corrects the
+severity of the normal-map finding: with the filter loaded the normals
+are correct (15.18 deg recovered on a 15 deg ramp, normal_z = 0.9999 on
+flat ground). The defect is real but confined to the filter-disabled
+fallback path, where the layers silently go all-vertical with no warning.
+
+* Add figures for simulation runs and tests
+
+Two ways to see what a run did, both writing PNGs headless:
+
+  pixi run sim --scene mixed --trajectory line --plots all --out sim/report
+  pixi run pytest sim/tests --viz-dir sim/report
+
+The pytest option adds a `viz` fixture that is a no-op unless --viz-dir is
+passed, so tests can carry a figure of exactly what they assert without
+costing anything on a normal run.
+
+Five plot kinds in emsim/plotting.py:
+- comparison   ground truth, estimate, signed error side by side
+- layers       every exported layer on one sheet
+- surface      ground truth vs estimate as 3D surfaces
+- convergence  coverage and error against frame number
+- filmstrip    the robot-centric window sliding across a fixed world,
+               drawn in one shared world frame so the shift is visible
+
+Wired into the accuracy, shifting and layer tests.
+
+* Stop tracking agent worktrees
+
+A background agent worktree under .claude/worktrees/ was picked up by a
+git add -A. Remove it from the index and ignore the directory.
+
+* Assert normal layers without the traversability filter
+
+The two normals tests skipped whenever the traversability filter was
+unavailable, because the normal layers were fed from traversability_input,
+which only got filled inside the filter's guard -- so with the filter off
+every normal was (0, 0, 1) and the tests would have asserted against
+known-bad output.
+
+That is fixed in #4 (the dilation now runs unconditionally), so the skip
+guard has nothing left to protect against: the normals are correct with the
+filter enabled or disabled. Drop _require_working_normals and let both
+tests run in either configuration, which turns them into the regression
+test for #4 -- the ramp test is the one that discriminates, reading -0.0
+deg of tilt against the bug and ~15 deg once fixed.
+
+test_traversability_layer keeps its skip; it genuinely needs the learned
+weights. Update the README section that documented this as a live defect.
+
+* Add MuJoCo-LiDAR as an optional sensor backend, and scene previews
+
+The depth camera samples the ground densely and uniformly; a real LiDAR
+does not. emsim/lidar.py wraps mujoco-lidar to feed the map real scan
+patterns -- Velodyne vlp32/hdl64, Ouster os128, Livox mid360/avia/mid70/
+horizon (non-repetitive), airy96 and a plain grid.
+
+It presents the same interface as DepthSensor (pose_for then capture ->
+DepthCapture), so the run loop is unchanged; pick with
+RunConfig(sensor="lidar") or --sensor lidar.
+
+Notes on the integration:
+- mujoco-lidar takes the sensor pose from a site in the model, so scenes
+  now carry a geom-free "lidar_mount" mocap body. It holds no geoms, so
+  it cannot occlude anything or perturb the camera and ground-truth paths.
+- get_hit_points returns points in the sensor frame; verified against a
+  yawed sensor, where only R @ p + t lands on the terrain.
+- bodyexclude goes through args={} or the robot shell swallows every ray
+  from the inside.
+- A level-mounted spinning unit covers only ~12% of a 2.5 m disc, since
+  most rings sit above the horizon. Default tilt is 20 deg -> ~85%.
+- The cpu backend is mj_multiRay underneath, the same call the camera
+  uses, so it buys scan patterns rather than speed. warp/taichi/jax are
+  selectable via lidar_backend for large scans.
+
+Also adds `sim --preview`, drawing each scene as a 3D surface and a
+top-down height map with one frame from each sensor overlaid. Drawn from
+the scene geometry, not OpenGL: neither the Jetson's EGL vendor driver
+nor Mesa's software EGL works in this environment.
+
+221 tests pass (27 new).
+
+* Add the Warp GPU backend and rendered scene views
+
+Warp ray casting for the LiDAR backend, measured on an Orin against the
+CPU path at identical point counts:
+
+  vlp32  mixed  120k rays   145 ms -> 12.8 ms   (11x)
+  os128  mixed  260k rays   269 ms -> 30.0 ms   ( 9x)
+  vlp32  rough  120k rays   237 ms -> 13.4 ms   (18x)
+
+Results agree with the CPU reference to 1.5e-5, i.e. float32 precision.
+Kernels compile once (~14 s) and are cached in ~/.cache/warp; after that
+they load in under 2 ms. lidar_backend now defaults to "auto", which uses
+Warp when CUDA is present and falls back to cpu.
+
+warp-lang ships manylinux_2_34 wheels, so the platform entries declare
+glibc 2.34 (JetPack 6 is Ubuntu 22.04 / 2.35); uv otherwise assumes 2.28
+and rejects them.
+
+Also adds emsim/render.py and `pixi run render`, which renders scenes
+through MuJoCo's own rasteriser. Getting that working headless here took
+some doing:
+
+- Tegra's EGL exposes no usable EGL_PLATFORM_DEVICE_EXT display and is
+  GLES-only, while MuJoCo asks for desktop EGL_OPENGL_BIT. Rendering goes
+  through Mesa's software rasteriser with GALLIUM_DRIVER=llvmpipe;
+  otherwise Mesa tries the Tegra KMS nodes and reports "kmsro: driver
+  missing".
+- MuJoCo caches its EGL display on the first context, so a failed device
+  cannot be retried in-process. pick_egl_device() runs the handshake
+  itself first and sets MUJOCO_EGL_DEVICE_ID.
+- LD_LIBRARY_PATH must point at Mesa before the process starts, hence the
+  dedicated pixi task.
+
+Scenes gain a skybox, checker materials and directional lights so the
+terrain is legible. Materials and lights play no part in ray casting, so
+the sensor and ground-truth paths are unaffected. Rendered PNGs are
+gitignored.
+
+226 tests pass.
+
+* Document LiDAR ray-cast backend costs per scene
+
+Measured VLP-32 scan cost across the catalogue. Warp is 2.5-13x faster
+on most scenes, but on 'slope' it is 884x: 11 s per scan on CPU against
+12.5 ms.
+
+MuJoCo's CPU height-field ray cast walks the grid cell by cell, so a ray
+skimming along a flat height field crosses thousands of cells before it
+exits -- and a 360-degree LiDAR aims a whole ring that way. Warp builds a
+BVH and barely notices. That makes the GPU backend effectively mandatory
+for LiDAR on height-field scenes, not just an optimisation.
+
+* Guard against a silent LiDAR CPU fallback in the tests
+
+The tests already ran on Warp -- LidarSensor.backend and
+RunConfig.lidar_backend both default to "auto", which resolves to warp
+whenever warp-lang reports a CUDA device -- but nothing said so, and a
+fallback to cpu would have passed quietly while running up to 884x
+slower on height-field scenes.
+
+RunResult now records the concrete backend, the end-to-end LiDAR
+accuracy tests assert the run used the resolved default, and a new test
+fails (rather than skips) if CUDA is present but the default did not
+pick warp. The backend in use is printed once per run.
+
+* Add 6-DoF base motion to the simulated trajectories
+
+Every accuracy test drove a level base: nine of twelve trajectory uses
+were 'spin' (rotate in place), two were 'static', one was 'line', and
+'circle' was implemented but never used. Nothing combined translation
+with rotation, and nothing moved the base in z, roll or pitch at all --
+so a pose-handling error could hide behind a constant offset.
+
+Trajectories now produce full 6-DoF poses:
+
+- BodyMotion adds vertical bob, body-frame lateral sway and roll/pitch on
+  top of any path, quarter-cycle out of phase so the attitude traces a
+  loop rather than heaving. All amplitudes default to zero, so existing
+  runs are unchanged. BodyMotion.walking() uses trotting-quadruped
+  amplitudes: 4 cm bob, 3 cm sway, 4 deg roll, 3 deg pitch.
+- New 'figure8' path, whose yaw rate reverses sign twice per lap.
+- Sensors take a full body rotation rather than a yaw angle
+  (as_rotation_matrix accepts a yaw, an rpy triple or a matrix), so base
+  roll and pitch carry through to the camera and LiDAR on top of their
+  own mount tilt.
+- move_to now receives the real body attitude, not just the heading.
+
+29 new tests: path shapes, body-motion phase and amplitude bounds, sway
+staying perpendicular to the heading, and end-to-end accuracy under
+circle and figure8 with walking motion. 255 pass.
+
+Also fixes the height-field scenes z-fighting against the ground plane in
+renders, and adds 'side' and 'graze' camera presets -- the slope and
+rough terrains do not read from an elevated camera.
+
+* Use float instead of float16 in kernel helper signatures (#5)
+
+CuPy 14 only forward-declares the float16 class, so the map_utils preamble did not compile under CUDA 13, and on older CuPy the helpers silently rounded map coordinates to half precision. The helpers now take float; the unused round() helper of the polygon mask kernel is removed.
+
+* Fix Parameter.get_names/get_types on Python 3.14 (#6)
+
+Since Python 3.14 (PEP 649) self.__annotations__ resolves to simple_parsing's SerializableMixin annotations, so get_names() returned the wrong fields and get_types() failed. Read the dataclass fields and resolve their types with typing.get_type_hints(); test_parameter now asserts names, order and types.
+
+* Remove host syncs from the per-measurement calls (#7)
+
+update_map_with_kernel, input_image, move_to and move each read a value
+back from the GPU, which blocks the caller until all queued GPU work is
+done, so CPU and GPU never overlapped:
+- drift compensation: `error_cnt > min_height_drift_cnt` and the
+  max_drift check in Python;
+- semantic layers: `new_map[delete_new_layers] = 0.0` (boolean-mask
+  assignment reads the mask count back);
+- input_image: `t_cam_map.get()` for the kernel's scalar arguments;
+- shift_map_xy: `cp.abs(shift).sum() == 0` and slicing with device
+  scalars in pad_value.
+
+Now:
+- Drift compensation checks the noise thresholds (host floats) first and
+  keeps the count and drift checks on the GPU with cp.where.
+- cp.copyto(..., where=mask) for the masked reset.
+- ElevationMap.center_cpu: a host copy of `center`, updated alongside it
+  with the same dtypes and rounding, so moves and image projection do not
+  read the centre back. Host inputs (numpy position, R, t) cost no
+  read-back; device inputs still work and cost one, as before.
+
+The calls now return before their GPU work finishes: read their results
+on the same stream, or synchronize first.
+
+Measured (GrandTour-sized inputs, 200x200 map; CPU ms per call, then GPU):
+  Hesai 45 k points     0.87 -> 0.28 CPU, 0.87 -> 0.69 GPU
+  ZED depth 110 k       1.70 -> 0.28 CPU, 1.70 -> 1.52 GPU
+  image 960x540         0.31 -> 0.19 CPU, 0.31 -> 0.22 GPU
+  move_to               0.61 -> 0.11 CPU, 0.61 -> 0.11 GPU
+
+Equivalence on a scripted run (moves at half-cell positions, clouds,
+images; one point per cell so fusion order cannot matter): all layers
+bit-identical to before, except upper_bound under the robot, which
+differs between two runs of the old code too. With drift compensation
+active, the drift estimate matches to 1e-8.
+
+tests/test_host_syncs.py queues 100 ms of GPU work and checks that each
+call returns without waiting (fails on the previous code), and that
+center_cpu matches the device computation it replaces.
+
+* Add a GPU push-pull inpainting method (#9)
+
+* Add a GPU push-pull inpainting method
+
+method: push_pull fills unobserved cells on the GPU with a push-pull
+pyramid plus a few Laplace smoothing steps per level. No host read-back,
+no 8-bit height quantisation; observed cells keep their exact height.
+telea stays the default.
+
+* Make push_pull_fill layout-safe and warn on unknown methods
+
+The kernels index row-major, but where/astype keep an F-ordered input's
+layout, so a transposed input was filled garbled. An unknown method name
+still falls back to telea, now with a warning.
+
+* Make the min filter deterministic and sync-free (#10)
+
+Each pass now reads the previous pass's map/mask and writes the other
+buffer pair, so a pass spreads exactly dilation_size cells regardless of
+block scheduling (the in-place kernel read neighbours it was writing).
+The host-side "all cells valid" check after every pass is replaced by a
+per-pass flag the kernel sets on the GPU; passes after the map is full
+only copy, which matches the old early exit without a read-back.
+
+* Shift elements_to_shift arrays with the semantic map (#8)
+
+cp.roll returns a new array, and the loop in SemanticMap.shift_map_xy
+rebound only its local variable, so registered arrays (e.g. the
+class_max id_max state) stayed at their old cells after the map moved.
+Write the rolled array back into the dict before padding it.
+
+No code holds other references to these arrays (fusion looks them up in
+the dict on each call), so rebinding the dict entry is enough.
+
+* Speed up the visibility-cleanup ray march without changing its result (#11)
+
+- Rays of invalid points are no longer marched: every step failed the
+  validity check, so they never changed anything.
+- Layers are read only once a check needs them (most cells stop at the
+  valid or time layer) instead of all seven per step.
+- A ray stops once it has left the map's interior: cell indices change
+  monotonically along a ray, so it cannot come back.
+
+Launched one point at a time (no races) the old and new kernels give
+bit-identical maps. Adds tests for the cleanup itself.
+
+* Point the visibility-cleanup test at the package's plugin config
+
+Parameter() defaults to the relative config/plugin_config.yaml, which only
+exists when the tests run from a ROS checkout's root.
+
+* Move the simulation environment to CUDA 13 and MuJoCo 4
+
+One conda-forge CUDA 13.5 build (Python 3.12, CuPy, PyTorch) for x86 and every
+Jetson: Thor on JetPack 7 runs it as is, Orin on JetPack 6 through NVIDIA's
+cuda-compat-orin user-mode driver (pixi run cuda-compat, no root). MuJoCo 4
+needs Python >= 3.11. The core is used from source so its pyproject's
+cupy-cuda12x does not shadow the CUDA 13 CuPy.
+
+Add pixi run bench: per-frame mapping time for a depth camera, VLP-32 and
+OS-128 on 8 m and 16 m maps.
+
+The visibility-cleanup sim test asserted that cleanup reclaims cells in a
+static scene with exact poses, where no ray passes under a real surface; it
+held only by numerical accident and fails on x86 with MuJoCo 3.11 and 4. Keep
+the invariant (no downgrade without cleanup); the core test covers the
+positive case.
+
+* Address review: Orin override, odd map sizes, bench guard, figure-8 heading
+
+- JetPack 6 needs CONDA_OVERRIDE_CUDA=13.5 exported for every pixi command,
+  not only the install.
+- run() rejects an odd cell count: ground-truth cell centres are only on the
+  map's lattice for an even one (rmse 0.0118 vs 0.0087 on steps at 125 cells).
+- bench rejects --steps at or below the warm-up frames.
+- The figure-8 heading uses periodic central differences, so the first and
+  last poses face along the path.
+
+* Add an opt-in sensor-relative distance for the ramped height range (#12)
+
+* Add an opt-in sensor-relative distance for the ramped height range
+
+is_valid() computed the ramp distance d from the point's map-frame x, y,
+i.e. from the map origin rather than from the sensor. The further the robot
+drives from the origin, the larger d gets for every point, so the ramped
+ceiling stops rejecting high points and only max_height_range still applies.
+
+ramped_height_range_from_sensor (default False) measures d as the horizontal
+distance from the sensor, as the parameter docs describe. The default keeps
+the old behaviour so existing configurations do not change silently.
+
+* Bake the ramp distance expression in, and test both kernels get the flag
+
+The default now compiles the old expression rather than x - 0 * sx.
+
+* Sum the drift error per warp before adding it (#13)
+
+* Point the visibility-cleanup test at the package's plugin config
+
+Parameter() defaults to the relative config/plugin_config.yaml, which only
+exists when the tests run from a ROS checkout's root.
+
+(cherry picked from commit 18324f1)
+
+* Sum the drift error per warp before adding it
+
+Every matched point added into the same two scalars, error[0] and
+error_cnt[0]. Same-address float atomics serialise: on a Jetson Thor the
+kernel took 15 ms for a 19k-point depth frame (0.04 ms on a desktop GPU).
+A full warp now sums its lanes with shuffles and adds once; partial warps
+keep one atomic per point. The early returns become branches so the lanes
+reach the sum together. Same kernel signature; the sums differ only by float
+summation order, which atomics never fixed. The unused point_noise call goes.
+
+Thor, MuJoCo sim, per frame: depth camera 13.6 -> 8.0 ms, OS-128 25 -> 10 ms.
+
+* Pin the parameters the error-counting test depends on
+```
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

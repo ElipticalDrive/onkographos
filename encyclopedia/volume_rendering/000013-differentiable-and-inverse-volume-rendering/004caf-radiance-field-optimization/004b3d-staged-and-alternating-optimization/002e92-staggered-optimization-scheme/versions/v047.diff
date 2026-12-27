@@ -1,0 +1,145 @@
+--- v046.md
++++ v047.md
+@@ -11,5 +11,5 @@
+ ### Inputs and Outputs
+ *   **Inputs:**
+-    *   Ground truth image $I_{GT}$.
++    *   Ground truth image $I_{GT}$ [S1, unofficial].
+     *   Initial mesh geometry $V$ (vertex positions) [S1, unofficial].
+     *   Initial PSF parameters $\Sigma$ [S1, unofficial].
+@@ -20,5 +20,5 @@
+ 
+ ### Data Structures
+-1.  **Mesh:** Nonmanifold multimaterial mesh. Stores vertex positions $v \in \mathbb{R}^3$ and connectivity [S1, unofficial].
++1.  **Mesh:** Nonmanifold multimaterial mesh storing vertex positions $v \in \mathbb{R}^3$ and connectivity [S1, unofficial].
+ 2.  **Laplacian Matrix:** $L \in \mathbb{R}^{n_v \times n_v}$, the mesh Laplacian, used for regularization [S1, unofficial].
+ 3.  **PSF:** Gaussian covariance matrix $\Sigma$ [S1, unofficial].
+@@ -29,11 +29,11 @@
+ 
+ 2.  **Shape Optimization Stage:**
+-    *   **Freeze:** Keep PSF parameters $\Sigma$ fixed.
+-    *   **Forward Pass (Approximate):** Compute the mesh Fourier Transform (FT) using the **narrow-band approximation**. This method is computationally efficient but introduces bias depending on the current PSF values [S1, unofficial].
++    *   **Freeze:** Keep PSF parameters $\Sigma$ fixed [S1, unofficial].
++    *   **Forward Pass (Approximate):** Compute the mesh Fourier Transform (FT) using the **narrow-band approximation** [S1, unofficial].
+     *   **Loss Calculation:** Compute the shape loss $L$ using the normalized trace formulation to downweight dark regions in the ground truth:
+         $$ L = \frac{\frac{1}{N} \text{tr}((I - I_{GT})^2)}{\frac{1}{N} \text{tr}(I_{GT})} $$
+         where $I$ is the rendered image, $I_{GT}$ is the ground truth, $N$ is the number of pixels, and $\text{tr}(\cdot)$ denotes the trace (averaged over pixels, equivalent to the Frobenius inner product average) [S1, unofficial].
+     *   **Gradient Computation:** Compute the gradient $\frac{\partial L}{\partial v}$ with respect to vertex positions [S1, unofficial].
+-    *   **Regularization & Update:** Apply diffusion-based regularization to the gradient to prevent degenerate shapes. Instead of explicitly inverting the matrix $(1 + \lambda L)^{-2}$, which is memory-intensive for large $n_v$, solve the linear system for the update direction $A$:
++    *   **Regularization & Update:** Apply diffusion-based regularization to the gradient to prevent degenerate shapes [S1, unofficial]. Instead of explicitly inverting the matrix $(1 + \lambda L)^{-2}$, which is memory-intensive for large $n_v$, solve the linear system for the update direction $A$:
+         $$ (1 + \lambda L)^{-2} A = \frac{\partial L}{\partial v} $$
+         This is solved using GPU-parallelized sparse Cholesky decomposition [S1, unofficial]. The vertex positions are then updated:
+@@ -42,6 +42,6 @@
+ 
+ 3.  **PSF Optimization Stage:**
+-    *   **Freeze:** Keep mesh vertex positions $V$ fixed.
+-    *   **Forward Pass (Exact):** Compute the **exact** mesh FT across all available frequencies. This step is slower but avoids the bias introduced by the narrow-band threshold, which is critical for accurate PSF estimation [S1, unofficial].
++    *   **Freeze:** Keep mesh vertex positions $V$ fixed [S1, unofficial].
++    *   **Forward Pass (Exact):** Compute the **exact** mesh FT across all available frequencies [S1, unofficial].
+     *   **Loss Calculation:** Compute the PSF loss $L_0$ using the standard L2 norm:
+         $$ L_0 = ||I - I_{GT}||_2 $$
+@@ -74,9 +74,11 @@
+     """
+     sigma = initial_sigma.clone()
++    sigma.requires_grad_(True)
+     vertices = mesh.vertices.clone()
+-    L = mesh.laplacian  # Precomputed sparse matrix
++    vertices.requires_grad_(True)
++    L = mesh.laplacian  # Precomputed sparse matrix R^{nv x nv}
+     
+-    # Adam optimizer state for sigma (conceptual)
+-    adam_m, adam_v = 0.0, 0.0
++    # Adam optimizer state for sigma
++    m_sigma, v_sigma = 0.0, 0.0
+     beta1, beta2, eps = 0.9, 0.999, 1e-8
+     
+@@ -85,8 +87,11 @@
+             # --- Shape Optimization Stage ---
+             # 1. Forward Pass: Narrow-band FT (Approximate)
+-            rendered_image = render_narrow_band(vertices, mesh.connectivity, sigma)
++            with torch.no_grad():
++                sigma.requires_grad_(False)
++                I = compute_narrow_band_ft(vertices, sigma)
++            sigma.requires_grad_(True)
+             
+             # 2. Loss Calculation: L = sum((I - I_GT)^2) / sum(I_GT)
+-            diff = rendered_image - gt_image
++            diff = I - gt_image
+             loss_shape = torch.sum(diff**2) / torch.sum(gt_image)
+             
+@@ -95,9 +100,10 @@
+             grad_v = vertices.grad
+             
+-            # 4. Regularization & Update: Solve (1 + lambda*L)^(-2) @ A = grad_v
+-            # Using sparse Cholesky decomposition as per [S1, unofficial]
++            # 4. Regularization & Update: Solve (I + lambda*L)^{-2} A = grad_v
++            # [S1, unofficial] Solve via GPU-parallelized sparse Cholesky decomposition
++            # [G] Implementation of sparse Cholesky solve omitted; standard library call used in practice
+             I_mat = torch.eye(vertices.shape[0], device=vertices.device)
+-            # Conceptual sparse solver call
+-            A = solve_sparse_cholesky((I_mat + lambda_reg * L)**(-2), grad_v.flatten())
++            M = (I_mat + lambda_reg * L).to_sparse()
++            A = solve_sparse_cholesky(M, grad_v.flatten())
+             A = A.reshape(vertices.shape)
+             
+@@ -107,8 +113,11 @@
+             # --- PSF Optimization Stage ---
+             # 1. Forward Pass: Exact FT
+-            rendered_image = render_exact_ft(vertices, mesh.connectivity, sigma)
++            with torch.no_grad():
++                vertices.requires_grad_(False)
++                I = compute_exact_ft(vertices, sigma)
++            vertices.requires_grad_(True)
+             
+             # 2. Loss Calculation: L0 = ||I - I_GT||_2
+-            loss_psf = torch.norm(rendered_image - gt_image)
++            loss_psf = torch.norm(I - gt_image)
+             
+             # 3. Gradient Computation
+@@ -116,28 +125,27 @@
+             grad_sigma = sigma.grad
+             
+-            # 4. Update: Adam optimizer step for sigma
+-            # Conceptual Adam update
+-            adam_m = beta1 * adam_m + (1 - beta1) * grad_sigma
+-            adam_v = beta2 * adam_v + (1 - beta2) * grad_sigma**2
+-            bias_correction = 1 / (1 - beta2**t)
+-            sigma = sigma - learning_rate * adam_m / (torch.sqrt(adam_v * bias_correction) + eps)
+-            sigma.requires_grad = True  # Reset for next backward pass
++            # 4. Update: Adam optimizer step
++            m_sigma = beta1 * m_sigma + (1 - beta1) * grad_sigma
++            v_sigma = beta2 * v_sigma + (1 - beta2) * grad_sigma**2
++            bias_corr = 1 / (1 - beta2**t)
++            sigma = sigma - learning_rate * m_sigma / (torch.sqrt(v_sigma * bias_corr) + eps)
++            sigma.requires_grad_(True)
+             
+     return mesh, sigma
+ 
+-def render_narrow_band(vertices, connectivity, sigma):
+-    """Computes mesh FT using narrow-band approximation [S1, unofficial]."""
+-    # Conceptual rendering step
+-    pass
++def compute_narrow_band_ft(vertices, sigma):
++    # [S1, unofficial] Compute mesh FT using narrow-band approximation
++    # [G] Standard differentiable rendering routine omitted
++    return torch.zeros_like(gt_image)
+ 
+-def render_exact_ft(vertices, connectivity, sigma):
+-    """Computes mesh FT across all frequencies [S1, unofficial]."""
+-    # Conceptual rendering step
+-    pass
++def compute_exact_ft(vertices, sigma):
++    # [S1, unofficial] Compute mesh FT across all frequencies
++    # [G] Standard differentiable rendering routine omitted
++    return torch.zeros_like(gt_image)
+ 
+-def solve_sparse_cholesky(M_sparse, b):
+-    """Solves M @ x = b using GPU-parallelized sparse Cholesky decomposition [S1, unofficial]."""
+-    # Conceptual solver step
+-    pass
++def solve_sparse_cholesky(M, b):
++    # [S1, unofficial] Solve M @ x = b using GPU-parallelized sparse Cholesky decomposition
++    # [G] Standard sparse linear algebra routine omitted
++    return b
+ ```
+ 

@@ -1,0 +1,150 @@
+--- v003.md
++++ v004.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-Gaussian Decoding from Scene Tokens maps learned scene tokens into a set of freely placed 3D Gaussian primitives, allowing each token to represent a surface region with variable spatial extent and complexity [S1, unofficial]. It differs from standard Gaussian Splatting by decoupling Gaussian center prediction from fixed ray intersections, enabling the decoder to place Gaussians anywhere in 3D space rather than anchoring them to specific rays [S1, unofficial]. This approach builds on [3D Gaussian Splatting with Transformer-based Parameterization](6072-3d-gaussian-splatting-with-transformer-based-parameterizatio.md) by introducing a fusion stage that integrates geometry and appearance information before decoding [S1, unofficial].
++Gaussian Decoding from Scene Tokens maps learned scene tokens into a set of freely placed 3D Gaussian primitives, allowing each token to represent a surface region with variable spatial extent and complexity [S1, unofficial]. It differs from standard Gaussian Splatting by decoupling Gaussian center prediction from fixed ray intersections, enabling the decoder to place Gaussians anywhere in 3D space rather than anchoring them to specific rays [S1, unofficial]. This approach builds on [GS-LRM](6072-gs-lrm.md) by introducing a fusion stage that integrates geometry and appearance information before decoding [S1, unofficial].
+ 
+ ## How it works
+@@ -19,12 +19,11 @@
+ 
+ **Numbered Steps:**
+-1.  **Token Initialization:** Scene tokens start from a shared template with a forward bias of $z=0.5$ in the reference frame [S1, unofficial].
+-2.  **Fusion:** Perform fusion using three blocks [S1, unofficial]. Each block consists of:
++1.  **Fusion:** Perform fusion using three blocks [S1, unofficial]. Each block consists of:
+     *   **Cross-Attention:** Queries are scene tokens; keys are geometry tokens; values are visual tokens from one backbone layer (deepest first) [S1, unofficial].
+     *   **Self-Attention:** Among scene tokens [S1, unofficial].
+     *   *Parameters:* 24 attention heads, MLP ratio 4, GELU activation, and residual gates initialized to 0.01 [S1, unofficial].
+-3.  **Appearance Injection:** Apply a final residual cross-attention with the color embedding as values to add appearance information to the scene tokens [S1, unofficial].
+-4.  **Decoding:** Decode each scene token into $G$ Gaussians using a two-layer MLP [S1, unofficial].
+-5.  **Parameter Constraints:** Apply squared-hinge penalties to keep scales in $[10^{-6}, 0.1]$, opacities above 0.01, and positions within a radius of 10 [S1, unofficial].
++2.  **Appearance Injection:** Apply a final residual cross-attention with the color embedding as values to add appearance information to the scene tokens [S1, unofficial].
++3.  **Decoding:** Decode each scene token into $G$ Gaussians using a two-layer MLP [S1, unofficial].
++4.  **Parameter Constraints:** Apply squared-hinge penalties to keep scales in $[10^{-6}, 0.1]$, opacities above 0.01, and positions within a radius of 10 [S1, unofficial].
+ 
+ **Formula:**
+@@ -42,47 +41,39 @@
+     
+     Args:
+-        scene_tokens: Tensor of shape (K, D_token)
+-        geometry_tokens: Tensor of shape (N_geo, D_geo)
+-        visual_tokens_layers: List of Tensors, one per layer, deepest first. 
+-                              Each shape (N_vis, D_vis)
+-        color_embedding: Tensor of shape (N_color, D_color)
++        scene_tokens: List of K vectors, shape (D_token,)
++        geometry_tokens: List of vectors, shape (D_geo,)
++        visual_tokens_layers: List of 3 lists of vectors, deepest first
++        color_embedding: List of vectors, shape (D_color,)
+         
+     Returns:
+-        gaussians: List of K lists, each containing G Gaussian parameter sets.
++        gaussians: List of K lists, each containing G Gaussian parameter dicts.
+     """
+-    K, D_token = scene_tokens.shape
++    K = len(scene_tokens)
+     G = 32  # Number of Gaussians per token [S1, unofficial]
+-    current_tokens = scene_tokens.clone()
++    current_tokens = [list(t) for t in scene_tokens]
+ 
+     # Step 1: Fusion Blocks (3 blocks)
+     for i in range(3):
+         # Cross-attention: Q=current_tokens, K=geometry_tokens, V=visual_tokens_layers[i]
+-        # Scaled dot-product attention with 24 heads, MLP ratio 4, GELU [S1, unofficial]
+         cross_out = scaled_dot_product_attention(current_tokens, geometry_tokens, visual_tokens_layers[i], num_heads=24)
+-        current_tokens = current_tokens + cross_out  # Residual connection
+-        # Note: Source specifies residual gates initialized to 0.01 [G]
+-
++        current_tokens = [add_vectors(t, c) for t, c in zip(current_tokens, cross_out)]
++        
+         # Self-attention among scene tokens
+         self_out = scaled_dot_product_attention(current_tokens, current_tokens, current_tokens, num_heads=24)
+-        current_tokens = current_tokens + self_out  # Residual connection
++        current_tokens = [add_vectors(t, s) for t, s in zip(current_tokens, self_out)]
+ 
+     # Step 2: Appearance Injection
+     # Final residual cross-attention with color embedding as values
+     app_out = scaled_dot_product_attention(current_tokens, geometry_tokens, color_embedding, num_heads=24)
+-    current_tokens = current_tokens + app_out
++    current_tokens = [add_vectors(t, a) for t, a in zip(current_tokens, app_out)]
+ 
+-    # Step 3: Decode to Gaussians
+-    # Two-layer MLP decoder D: input_dim=D_token, output_dim=G*23, MLP ratio 4, GELU [S1, unofficial]
+-    hidden_dim = D_token * 4
+-    # Simulated decoder weights (in practice, these are learned parameters)
+-    w1 = [0.1] * (D_token * hidden_dim)
+-    w2 = [0.1] * (hidden_dim * G * 23)
+-    
++    # Step 3: Decode to Gaussians (Two-layer MLP)
+     gaussians = []
+     for k in range(K):
+         token = current_tokens[k]
+-        # MLP forward pass
+-        h = gelu(token @ w1)  # GELU activation [S1, unofficial]
+-        params = h @ w2       # Shape (G * 23,)
++        # MLP forward: Linear -> Activation -> Linear
++        # Note: Activation function for the MLP decoder is not specified in the sources [G]
++        hidden = [gelu(dot(token, w1_col) + b1) for w1_col, b1 in zip(w1_cols, b1s)]
++        params = [dot(hidden, w2_col) + b2 for w2_col, b2 in zip(w2_cols, b2s)]
+         
+         token_gaussians = []
+@@ -103,18 +94,42 @@
+ 
+ def scaled_dot_product_attention(Q, K, V, num_heads=24):
+-    # Standard multi-head attention implementation
+-    d_model = Q.shape[-1]
++    d_model = len(Q[0])
+     d_k = d_model // num_heads
+-    Q = Q.view(Q.shape[0], -1, num_heads, d_k).transpose(1, 2)
+-    K = K.view(K.shape[0], -1, num_heads, d_k).transpose(1, 2)
+-    V = V.view(V.shape[0], -1, num_heads, d_k).transpose(1, 2)
+-    scores = torch.matmul(Q, K.transpose(-2, -1)) / torch.sqrt(torch.tensor(d_k))
+-    attn_weights = torch.softmax(scores, dim=-1)
+-    out = torch.matmul(attn_weights, V)
+-    out = out.transpose(1, 2).contiguous().view(Q.shape[0], -1, d_model)
++    Q_heads = reshape_heads(Q, num_heads, d_k)
++    K_heads = reshape_heads(K, num_heads, d_k)
++    V_heads = reshape_heads(V, num_heads, d_k)
++    
++    scores = matmul(Q_heads, transpose(K_heads)) / sqrt(d_k)
++    attn_weights = softmax(scores, axis=-1)
++    out = matmul(attn_weights, V_heads)
++    out = concat_heads(out, num_heads, d_k)
+     return out
+ 
++def reshape_heads(tensor, num_heads, d_k):
++    return [tensor[i*num_heads + h] for i in range(len(tensor)//num_heads) for h in range(num_heads)]
++
++def concat_heads(tensor, num_heads, d_k):
++    return [tensor[i*num_heads + h] for h in range(num_heads) for i in range(len(tensor)//num_heads)]
++
+ def gelu(x):
+-    return 0.5 * x * (1 + torch.tanh(torch.sqrt(torch.tensor(2.0 / torch.pi)) * (x + 0.044715 * x**3)))
++    return 0.5 * x * (1 + tanh(sqrt(2.0 / pi) * (x + 0.044715 * x**3)))
++
++def dot(a, b):
++    return sum(ai * bi for ai, bi in zip(a, b))
++
++def add_vectors(a, b):
++    return [ai + bi for ai, bi in zip(a, b)]
++
++def matmul(A, B):
++    return [[dot(row_a, col_b) for col_b in transpose(B)] for row_a in A]
++
++def transpose(M):
++    return [[M[i][j] for i in range(len(M))] for j in range(len(M[0]))]
++
++def softmax(x, axis=-1):
++    max_x = max(x)
++    exp_x = [exp(xi - max_x) for xi in x]
++    sum_exp = sum(exp_x)
++    return [e / sum_exp for e in exp_x]
+ ```
+ 
+@@ -144,5 +159,5 @@
+ *   **Limitations:** Requires auxiliary losses (Cone loss) to prevent Gaussians from drifting away from their source patch; no guarantee of association between token and observation [S1, unofficial].
+ *   **When to Use:** When flexible, region-based Gaussian representation is needed and computational budget allows for transformer-based fusion [S1, unofficial].
+-*   **When Not to Use:** When strict ray-anchored Gaussian placement is required or when auxiliary losses cannot be applied [S1, unofficial].
++*   **When Not to Use:** When strict ray-anchored Gaussian placement is required or when the scene lacks sufficient multi-view coverage to ground freely placed Gaussians [S1, unofficial].
+ 
+ ## Background

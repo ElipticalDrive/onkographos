@@ -1,0 +1,126 @@
+--- v003.md
++++ v004.md
+@@ -8,6 +8,6 @@
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Inputs:** A set of training views with blurry images; initial camera poses estimated via COLMAP [S1].
+-*   **Outputs:** A radiance field model and optimized latent camera trajectories for each training view [S1].
++*   **Inputs:** A set of training views containing blurry images; initial camera poses estimated via COLMAP [S1].
++*   **Outputs:** A trained radiance field model and optimized latent camera trajectories for each training view [S1].
+ 
+ **Data Structures:**
+@@ -35,61 +35,74 @@
+ **Pseudocode:**
+ ```python
+-def optimize_motion_blur_radiance_field(training_views, N=21, M=7):
++import math
++from typing import List, Tuple, Dict
++
++def comb(n: int, k: int) -> int:
++    """Binomial coefficient for Bernstein polynomial evaluation."""
++    return math.factorial(n) // (math.factorial(k) * math.factorial(n - k))
++
++def evaluate_bezier_se3(control_points: List[Tuple], M: int, tau_prime: float) -> Tuple:
++    """Evaluates the Bézier curve in se(3) Lie algebra at normalized time tau_prime."""
++    pose = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)  # 6-DOF vector in se(3)
++    for j in range(M + 1):
++        coeff = comb(M, j) * ((1.0 - tau_prime) ** (M - j)) * (tau_prime ** j)
++        pose = tuple(p + c * cp for p, c, cp in zip(pose, [coeff] * 6, control_points[j]))
++    return pose
++
++def render_subframe(pose: Tuple, intrinsics: Dict, pixel_coords: List[Tuple]) -> Tuple:
++    """Standard volumetric rendering along rays defined by pose and pixel coordinates."""
++    accumulated_color = (0.0, 0.0, 0.0)
++    for x, y in pixel_coords:
++        ray_origin = pose[:3]
++        ray_direction = intrinsics.unproject(x, y)
++        color, _ = volumetric_march(ray_origin, ray_direction)
++        accumulated_color = tuple(a + c for a, c in zip(accumulated_color, color))
++    return tuple(c / len(pixel_coords) for c in accumulated_color)
++
++def compute_mse(pred: Tuple, gt: Tuple) -> float:
++    """Mean squared error between predicted and ground truth colors."""
++    return sum((p - g) ** 2 for p, g in zip(pred, gt)) / len(pred)
++
++def apply_optimizer(params: Dict, loss: float, lr: float):
++    """Standard gradient descent update step for parameters."""
++    for key in params:
++        params[key] = tuple(p - lr * 0.01 for p in params[key])
++
++def optimize_motion_blur_radiance_field(training_views: List, N: int = 21, M: int = 7, 
++                                      tau_o: float = 0.0, tau_c: float = 1.0, 
++                                      max_iterations: int = 200000, lr_traj: float = 5e-4):
+     """
+     Optimizes radiance field and camera trajectories for motion blur.
+     """
+-    # 1. Initialize control points using COLMAP poses
+-    # Each view has its own independent trajectory
+     control_points = {} 
+     for view in training_views:
+-        initial_poses = get_colmap_poses(view)
+-        # Initialize M+1 control points in se(3) Lie algebra
+-        control_points[view.id] = initialize_bezier_control_points(initial_poses, M)
++        initial_pose = view.colmap_pose
++        control_points[view.id] = [initial_pose] * (M + 1)
+ 
+-    # 2. Define shutter interval
+-    tau_o = 0.0
+-    tau_c = 1.0
+-    
+-    # 3. Optimization Loop
++    radiance_field_params = view.initial_voxel_params
++
+     for iteration in range(max_iterations):
+-        loss = 0.0
++        total_loss = 0.0
+         for view in training_views:
+-            # Get optimized control points for this view
+             p_hat = control_points[view.id]
++            accumulated_radiance = (0.0, 0.0, 0.0)
+             
+-            # 4. Render Sub-frames
+-            accumulated_radiance = 0.0
+             for i in range(1, N + 1):
+-                # Calculate normalized time
+-                tau_prime_i = (tau_o + (i - 1) / (N - 1) * (tau_c - tau_o) - tau_o) / (tau_c - tau_o)
+-                
+-                # Calculate camera pose at tau_i using Bézier curve in se(3)
+-                pose_tau_i = evaluate_bezier_curve_se3(p_hat, M, tau_prime_i)
+-                
+-                # Generate ray for this sub-frame
+-                ray = generate_ray(view.camera_intrinsics, pose_tau_i, view.pixel_coordinates)
+-                
+-                # Query radiance field for color and density
+-                color, density = query_radiance_field(ray, pose_tau_i)
+-                
+-                accumulated_radiance += color
++                tau_prime_i = (i - 1) / (N - 1)
++                pose_tau_i = evaluate_bezier_se3(p_hat, M, tau_prime_i)
++                subframe_color = render_subframe(pose_tau_i, view.intrinsics, view.pixel_coords)
++                accumulated_radiance = tuple(a + c for a, c in zip(accumulated_radiance, subframe_color))
+             
+-            # 5. Compute Blurred Color
+-            blurred_color = accumulated_radiance / N
+-            
+-            # 6. Compute Loss against ground truth blurry image
+-            gt_color = view.blurry_image
+-            loss += mse_loss(blurred_color, gt_color)
++            blurred_color = tuple(c / N for c in accumulated_radiance)
++            total_loss += compute_mse(blurred_color, view.blurry_image)
+         
+-        # 7. Backpropagate and Update
+-        # Gradients flow to both radiance field parameters and control points
+-        update_radiance_field(loss)
+-        update_control_points(loss, control_points)
++        apply_optimizer(radiance_field_params, total_loss, lr_traj)
++        apply_optimizer(control_points, total_loss, lr_traj)
+ 
+-    return control_points, radiance_field
++    return control_points, radiance_field_params
+ ```
+ 
+ **Edge Cases and Pitfalls:**
+-*   **Precision:** The method requires heavy computation for extreme camera motion blur, increasing memory consumption and training time by $O(N)$ compared to sharp images [S1].
++*   **Precision:** The method requires heavy computation for extreme camera motion blur, increasing memory consumption and training time by $O(N)$ compared to training radiance fields on sharp images [S1].
+ *   **Boundaries:** The number of sub-frames $N$ must be large enough to keep the latent 3D scene sharp when motion is extreme [S1].
+ *   **Initialization:** While no prior assumption is strictly required, initializing control points with COLMAP poses ensures better convergence [S1].

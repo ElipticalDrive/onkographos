@@ -1,0 +1,353 @@
+Train, inspect, edit, automate, and export 3D Gaussian Splatting scenes from a single native application. - COLMAP Text Import Performance by kmeirlaen · Pull Request #1344 · MrNeRF/LichtFeld-Studio
+
+COLMAP Text Import Performance by kmeirlaen · Pull Request #1344 · MrNeRF/LichtFeld-Studio · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+kmeirlaen
+commented
+Jun 28, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Collaborator
+Problem
+Loading large COLMAP text datasets was very slow in LichtFeld Studio. A text-only dataset with 986 cameras and 3,530,724 sparse points took about 147 seconds to import, with most of the time spent in COLMAP metadata and point cloud parsing before the scene became usable.
+The issue was most visible for datasets that only contain:
+cameras.txt
+images.txt
+points3D.txt
+We profiled 2 datasets for this improvement Results are:
+Dataset 1:
+```
+146876 ms -> 21715 ms
+Saved: 125161 ms
+Speedup: about 6.8x
+Reduction: about 85%
+```
+Dataset 2:
+68149 ms -> 45758 ms -> 30312 ms -> 17172 ms -> 10604 ms
+Observations
+Initial logs showed two major bottlenecks:
+images.txt was parsed twice during a normal full import.
+Both image observations and point tracks were parsed and stored even though normal dataset import only needs camera metadata and point cloud xyz/rgb.
+For the larger validation dataset colmap_lcc_images, the old import profile was:
+```
+Read images.txt took 52614 ms
+Read images.txt took 53351 ms
+Read COLMAP cameras and images (text) took 53804 ms
+Read points3D.txt took 40019 ms
+Read COLMAP point cloud (text) took 40376 ms
+COLMAP dataset loaded successfully in 146876 ms
+```
+Dataset consistency from the old run:
+```
+Cameras: 986
+Points: 3,530,724
+Format: COLMAP text
+```
+Analysis
+The loader was paying for data that was not needed by the normal import path:
+images.txt contains two logical lines per image: camera/image metadata and a large 2D observation line.
+Normal import needs image id, pose, camera id, and image name, but it does not need points2D.
+points3D.txt contains xyz/rgb/error plus track pairs.
+Normal point cloud import needs only xyz/rgb, but it was parsing and storing all track elements.
+The first optimization removed redundant work. Later optimizations separated the full reconstruction-preserving parse path from the fast normal-import path.
+Root Cause
+The COLMAP text loader used one general-purpose parser for multiple use cases:
+validating/importing a dataset for viewing/training
+preserving COLMAP observations/tracks for reconstruction export
+That general parser eagerly loaded observation and track data for all imports. For large reconstructions, this meant millions of unnecessary points2D and track entries were parsed, allocated, and copied. In addition, a top-level validation pass caused images.txt to be read before the actual import, duplicating one of the most expensive steps.
+Changes
+The import path was split into fast import-only readers while preserving the existing full readers for export/reconstruction workflows.
+Implemented changes:
+Removed the duplicate full validation parse from normal COLMAP loads.
+Kept validation behavior for validate_only.
+Added targeted [COLMAP_LOAD] timing logs for discovery, camera metadata, validation, alpha probing, point cloud loading, and centralization.
+Added read_images_text_camera_metadata_only(...) for normal imports.
+Made normal text image import skip 2D observation lines instead of parsing them.
+Added fast numeric parsing helpers using std::from_chars.
+Added a direct points3D.txt point-cloud reader that parses xyz/rgb straight into tensor source arrays.
+Avoided building intermediate Point3DData records for normal text point cloud import.
+Kept full observation/track-preserving text parsers available for COLMAP reconstruction/export paths.
+Iterations
+Iteration 1: Identify duplicate image parsing
+The original log showed images.txt parsed twice. The first parse came from validation, then the actual import parsed the same file again.
+Result on first test dataset:
+```
+Before: 68149 ms
+After removing duplicate validation parse: 45758 ms
+```
+Iteration 2: Skip observations and tracks during normal import
+The next logs showed that images.txt and points3D.txt still spent most time parsing unused data:
+```
+images.txt parse: 17570 ms, points2D=5,261,907
+points3D.txt parse: 12733 ms, track_elements=5,261,907
+```
+Normal import was changed to use parse_points2D=false and parse_tracks=false.
+Result on first test dataset:
+```
+45758 ms -> 30312 ms
+```
+Iteration 3: Directly skip image observation lines
+Even with parse_points2D=false, the image parser still probed large observation lines as possible metadata. The import path was changed to skip the documented COLMAP observation line directly.
+Result after rebuild:
+```
+images.txt parse dropped to about 4 ms
+```
+Iteration 4: Fast point cloud text import
+The point cloud path still parsed points3D.txt into Point3DData records, then copied the useful data into tensors. A direct point-cloud reader was added for normal import.
+Result on first test dataset:
+```
+30312 ms -> 17172 ms
+```
+Iteration 5: Streaming camera metadata reader
+The images.txt path still read the full file into strings even though only 437 or 986 metadata lines were needed. A streaming metadata-only reader was added.
+Result on first test dataset:
+```
+17172 ms -> 10604 ms
+```
+Iteration 6: Preserve one-line images.txt compatibility
+Copilot review identified that the direct observation-line skip assumed every COLMAP text image record had a following points2D line. That is the normal COLMAP layout, but some minimal text datasets and tests use one metadata line per image with no observation line.
+The fast path now uses a bounded lookahead:
+If the next physical line is another image metadata record, keep it for the next loop iteration.
+If the next physical line is an observation line, skip it without storing the full line.
+Keep the full parsers unchanged for reconstruction/export workflows that need observations.
+Latest run after this safety fix:
+```
+camera_metadata_fast: 2233 ms
+Read COLMAP cameras and images (text): 2655 ms
+point_cloud_fast: 18783 ms
+Read COLMAP point cloud (text): 18835 ms
+COLMAP dataset loaded successfully in 21505 ms
+```
+This added about 0.5 s to camera metadata parsing versus the previous fast run, while keeping the full import time effectively unchanged because points3D.txt parsing remains dominant.
+Final Results
+Validation Dataset: colmap_lcc_images
+Old import:
+```
+COLMAP dataset loaded successfully in 146876 ms
+986 cameras
+3,530,724 points
+```
+New import:
+```
+COLMAP dataset loaded successfully in 21715 ms
+986 cameras
+3,530,724 points
+```
+After the final streaming metadata change, the relevant phase timings were:
+```
+camera_metadata_fast: 1706 ms
+Read COLMAP cameras and images (text): 2106 ms
+point_cloud_fast: 19539 ms
+Read COLMAP point cloud (text): 19593 ms
+COLMAP dataset loaded successfully in 21715 ms
+```
+Overall improvement on this dataset:
+```
+146876 ms -> 21715 ms
+Saved: 125161 ms
+Speedup: about 6.8x
+Reduction: about 85%
+```
+First Test Dataset
+The smaller initial test dataset improved across the investigation as follows:
+```
+68149 ms -> 45758 ms -> 30312 ms -> 17172 ms -> 10604 ms
+```
+The final profile showed:
+```
+camera_metadata_fast: 803 ms
+Read COLMAP cameras and images (text): 1073 ms
+point_cloud_fast: 9489 ms
+COLMAP dataset loaded successfully in 10604 ms
+```
+Remaining Bottleneck
+After these changes, the remaining cost is almost entirely points3D.txt text parsing. This is expected for very large text point clouds:
+```
+3,530,724 points
+points3D.txt size: 380 MB
+point_cloud_fast: about 19.5 s
+```
+Compatibility Notes
+The normal import path now avoids observations and tracks by default, but the full parsers remain available. This keeps the optimization compatible with future track-based filtering if track loading is made explicit, for example:
+```
+TrackLoadMode::None
+TrackLoadMode::TrackLengthOnly
+TrackLoadMode::FullTracks
+```
+The important invariant is that normal import stays on the fast path, while workflows that need tracks opt into the extra parsing cost.
+Validation Behavior
+The duplicate top-level validation parse was removed, but normal imports still validate the dataset layout. Validation now happens inside the camera/image read path after the fast metadata-only image reader has loaded the COLMAP image records.
+Validation still covers the important data used by normal import:
+required COLMAP camera/image metadata files
+image folder existence
+missing image files referenced by COLMAP metadata
+ambiguous image basename references
+ambiguous mask/depth references
+missing camera_id references from images
+invalid or unsupported camera models during camera assembly
+malformed required camera/image/point fields that are consumed by the fast readers
+Additional checks still happen during camera assembly, including image lookup fallback and camera id/model validation.
+What changed intentionally:
+Normal import no longer parses images.txt points2D observations.
+Normal import no longer parses points3D.txt track pairs.
+Therefore normal import no longer validates corruption that exists only in unused observation or track data.
+This is acceptable for viewing/training import because that data is not consumed. Workflows that need observations or tracks, such as reconstruction-preserving export or future track-based filtering, should opt into the full parser or a dedicated track-loading mode. In those modes, the existing full observation/track-preserving parsers remain available and can perform the stricter validation.
+faster colmap txt loading
+b78f533
+Copilot
+AI
+review requested due to automatic review settings
+June 28, 2026 17:08
+Copilot started reviewing on behalf of
+kmeirlaen
+June 28, 2026 17:08
+View session
+Copilot
+AI
+reviewed
+Jun 28, 2026
+View reviewed changes
+Copilot
+AI
+left a comment
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Pull request overview
+Optimizes COLMAP text dataset import to reduce load times on large reconstructions by avoiding unnecessary parsing work (2D observations in images.txt and track data in points3D.txt), adding targeted timing logs, and introducing fast streaming/numeric parsing paths.
+Changes:
+Add [COLMAP_LOAD] discovery + phase timing logs and more granular LOG_TIMER_DEBUG scopes during load.
+Switch normal text import to a streaming images.txt camera-metadata-only reader and a direct points3D.txt point-cloud reader (parsing only xyz/rgb).
+Remove the duplicate top-level validation parse from normal loads (keeping explicit validation for validate_only).
+Reviewed changes
+Copilot reviewed 2 out of 2 changed files in this pull request and generated 2 comments.
+File
+Description
+src/io/loaders/colmap_loader.cpp
+Adds discovery/timing logs and restructures validation so normal loads avoid an extra validation pass while validate_only still performs layout validation.
+src/io/formats/colmap.cpp
+Introduces fast text parsing helpers, streaming images.txt metadata reader, fast points3D.txt point-cloud reader, and updates validation/import paths to use the fast readers with timing logs.
+💡 Add Copilot custom instructions for smarter, more guided reviews. Learn how to get started.
+Comment thread
+src/io/formats/colmap.cpp
+Comment on lines
+937
+to
++946
+if (line_idx + 1 < lines.size()) {
+ImageData maybe_next_image;
+if (!parse_image_metadata_line(lines[line_idx + 1], maybe_next_image)) {
+img.points2D = parse_points2D_text_line(lines[line_idx + 1]);
+if (!parse_points2d) {
+++line_idx;
+} else {
+ImageData maybe_next_image;
+if (!parse_image_metadata_line(lines[line_idx + 1], maybe_next_image)) {
+img.points2D = parse_points2D_text_line(lines[line_idx + 1]);
+total_points2d += img.points2D.size();
+++line_idx;
+}
+Comment thread
+src/io/formats/colmap.cpp
+Comment on lines
++1005
+to
++1008
+images.push_back(std::move(img));
+file.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+++file_lines;
+}
+copilot findings
+8dbc1d0
+kmeirlaen
+requested a review
+from Copilot
+June 28, 2026 17:32
+Copilot started reviewing on behalf of
+kmeirlaen
+June 28, 2026 17:32
+View session
+Copilot
+AI
+reviewed
+Jun 28, 2026
+View reviewed changes
+Copilot
+AI
+left a comment
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Pull request overview
+Copilot reviewed 2 out of 2 changed files in this pull request and generated 1 comment.
+Comment thread
+src/io/formats/colmap.cpp
+Comment on lines
++1320
+to
++1323
+Tensor means = Tensor::from_vector(positions, {point_count, 3}, Device::CUDA);
+Tensor colors_tensor = Tensor::from_blob(colors.data(), {point_count, 3}, Device::CPU, DataType::UInt8)
+.to(Device::CUDA)
+.contiguous();
+kmeirlaen
+commented
+Jun 28, 2026
+Copy link
+Copy Markdown
+Collaborator
+Author
+Fixed copilot comments, not sure about the last copilot comment, the same is present in other locations of the code, fixing it everywhere would bypass the purpose of this PR. might be good to look into though.
+kmeirlaen
+marked this pull request as ready for review
+June 28, 2026 17:43
+MrNeRF
+commented
+Jun 29, 2026
+Copy link
+Copy Markdown
+Owner
+Fixed copilot comments, not sure about the last copilot comment, the same is present in other locations of the code, fixing it everywhere would bypass the purpose of this PR. might be good to look into though.
+As long as it not popping up somewhere I would just leave it as is.
+Hide details
+View details
+MrNeRF
+merged commit a9187e8
+into
+MrNeRF:master
+Jun 29, 2026
+5 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+kmeirlaen
+deleted the
+faster-colmap-txt-loading
+branch
+December 10, 2026 10:35
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+3 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

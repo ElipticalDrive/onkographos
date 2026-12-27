@@ -1,0 +1,307 @@
+Open-source photogrammetry engine: photos to camera poses, dense point clouds, textured meshes, DEMs and orthomosaics. C++20, Python, Vulkan. - Depth maps: coarse-to-fine PatchMatch by aniketpratapsingh · Pull Request #39 · aniketpratapsingh/alphashape
+
+Depth maps: coarse-to-fine PatchMatch by aniketpratapsingh · Pull Request #39 · aniketpratapsingh/alphashape · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+aniketpratapsingh
+commented
+Oct 26, 2026
+Copy link
+Copy Markdown
+Owner
+Summary
+BuildDepthMaps ran the whole PatchMatch search at the working resolution, so most of a camera's sweeps were spent walking away from a random start. This adds a coarse-to-fine pass: the search runs first on a reduced copy of the block, and each finer level starts from the level beneath.
+New stereo/depth_pyramid.{hpp,cpp} — the plan and the carry. Level count (automatic / explicit / single, always clamped so the coarsest level keeps an interior), iteration split (finest 40 %, the rest 60 % split the same way, ≥ 2 sweeps per level), per-level stream keys, box-2×2 reduction, hole-aware bilinear upsample, and the local search radius.
+The carry is exact. scaled_calibration() halves the focal length and re-expresses the principal point about the halved image centre, so the bearing of coarse pixel j is the bearing of fine index 2j + 0.5. Depth along a bearing and a reference-frame normal are the same numbers at both levels — no scale factor, no rotation — so the upsample is interpolation only.
+CPU: the search is now run_level(LevelPlan) driven by a coarsest-to-finest loop. A warm-started level seeds from the inherited plane and evaluates it at its own geometry, since a cost is only comparable within one level. The random-search radius starts at the measured local inverse-depth variation (pyramid_search_span) and halves per iteration as before.
+GPU: pm_init / pm_refine / pm_finalize are reused per level, with the inherited map uploaded into the state buffers. pm_init gained a seed_mode push-constant so it evaluates the inherited plane instead of drawing a random one. The upsample runs on the host, where PatchMatch's working memory already lives. The shaders stay unoptimised as before (see engine/src/gpu/CMakeLists.txt).
+BuildDepthMaps params: pyramid_levels (0 = automatic, 1 = single = the pre-pyramid behaviour, N = exactly N) and pyramid_min_size (256 px). The resolved level count is folded into the depth-map fingerprint only when it exceeds 1, so a project built before the pyramid is still reused by a single-level run and rebuilt by a pyramid run.
+Tests
+New engine/tests/test_patch_match_pyramid.cpp:
+Test
+What it pins
+LevelCountAutomaticHalvesToMinSize
+the automatic/explicit/single rules and the geometry cap
+IterationPlanSplitsFinestForty
+the documented split, the budget floor, and that every plan sums to the budget
+LevelSeedKeepsTheFinestStream
+level 0 is the configured seed — single-level draws are unchanged
+DownsampleIsTheWorkingReduction
+the pyramid uses the same box filter as the task's downscale
+BuiltPyramidIsConsistentWithItsCalibrations
+the bearing identity that makes the carry exact
+UpsampleCarriesDepthsAndRenormalisesNormals
+a coarse hole is not averaged in; all-hole cell stays a hole
+SearchSpanMeasuresLocalVariation
+the warm-start radius
+PyramidMatchesSingleLevelOnSmooth
+median relative depth difference ≤ 5e-3 against a single level
+PyramidSeededConsistent
+a patch that is exactly flat after the 2×2 reduction (so the coarse level masks it out) is filled at the fine level
+PyramidDeterministic
+bit-identical run to run, and the seed actually reaches the pyramid
+PyramidFasterOnLarge
+≥ 1.6× at equal accuracy on a 4 MP plane (timing-gated)
+PatchMatchGpu.PyramidAgreesWithCpu is the GPU-side gate at the pyramid default. The existing RefineSweepsMatchCpu and InitialPlanesMatchCpu gates now pin pyramid_levels = 1 explicitly, because their thresholds are calibrated on the flat search they were written against; the plane, dense and aerial agreement tests do the same.
+Test plan
+CI green (Linux GCC + lavapipe, macOS, Windows)
+GitLab T4 lane green
+PyramidFasterOnLarge speed-up and the dense/aerial accuracy numbers recorded from the CI logs
+aniketpratapsingh
+added 9 commits
+October 27, 2026 00:54
+Depth maps: coarse-to-fine PatchMatch
+…
+cfc00c9
+```
+BuildDepthMaps ran the whole PatchMatch search at the working resolution, so
+most of a camera's sweeps were spent walking away from a random start. A
+pyramid fixes that: the search runs first on a reduced copy of the block, where
+a plane window covers twice the scene for a quarter of the pixels, and each
+finer level starts from the level beneath.
+
+The transfer is exact because of scaled_calibration(): halving a calibration
+halves the focal length and re-expresses the principal point about the halved
+image centre, so the bearing of coarse pixel j is the bearing of fine index
+2j + 0.5. A depth along a bearing and a reference-frame normal are therefore
+the same numbers at both levels -- no scale factor, no rotation -- and the
+carry is a hole-aware bilinear interpolation (invalid depths carry no weight
+and the remaining taps renormalise, so a coarse hole never drags a neighbour
+toward -1) plus a renormalised normal.
+
+New stereo/depth_pyramid.{hpp,cpp} owns the plan and the carry: the level
+count (automatic, explicit, or single, always clamped so the coarsest level
+keeps an interior), the iteration split (finest 40%, the rest 60% split the
+same way, at least two sweeps per level, so 2 levels/6 sweeps is 4+2), the
+per-level stream keys (level 0 IS the configured seed, so a single-level run
+draws exactly what it drew before), the box-2x2 reduction and the upsample.
+
+The CPU search became run_level(LevelPlan) driven by a coarsest-to-finest
+loop; a warm-started level seeds each pixel from the inherited plane and
+evaluates it at its own geometry, because a cost is only comparable within one
+level and the evaluation is what rejects an inherited plane that no longer
+faces the reference. The random-search radius now starts from the measured
+local inverse-depth variation of the inherited map (pyramid_search_span),
+floored and capped, and halves per iteration as before.
+
+The GPU path reuses pm_init/pm_refine/pm_finalize per level with the inherited
+map uploaded into the state buffers; pm_init gained a seed_mode push constant
+so it evaluates the inherited plane instead of drawing a random one. The
+upsample runs on the host, which is where PatchMatch's working memory already
+lives. Both paths read the same plan and the same span, so their agreement
+figures stay meaningful.
+
+BuildDepthMaps gained pyramid_levels (0 = automatic, 1 = single, the
+pre-pyramid behaviour) and pyramid_min_size (256 px). The resolved level count
+is folded into the depth-map fingerprint only when it exceeds 1, so a project
+built before the pyramid is still reused by a single-level run and rebuilt by
+a pyramid run.
+```
+Depth maps: changelog, heavy lane and test fixes for the pyramid
+fcd3d52
+Depth maps: fold neighbour levels one halving at a time; fix -Wsign-c…
+…
+18da6c0
+```
+…onversion
+```
+Depth maps: limitations for coarse-to-fine; tidy the span sampler's c…
+…
+e194fce
+```
+…omparisons
+```
+Depth maps: document the coarse-to-fine pass at the top of patch_matc…
+…
+1e9baf4
+```
+…h.cpp
+```
+Depth maps: bound the pyramid's smooth-scene test against the flat ru…
+…
+b9758aa
+```
+…n, not an absolute floor
+```
+ci(gitlab): run the PatchMatch pyramid suite on the T4 lane
+e89f6fc
+ci: surface benchmark measurements from the test lanes
+…
+850d201
+```
+The benchmark-shaped tests print their numbers and then assert on them, but
+ctest hides a passing test's output, so the measurement was only visible when
+a test failed -- which is the one case where nobody wants it. Print the
+bracket-tagged lines from LastTest.log in the lane's summary step.
+```
+ci: print the lane's benchmark measurements on macOS and Windows too
+cbec7d2
+aniketpratapsingh
+commented
+Oct 26, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+Measured results (CI, 2026-10-26, commit cbec7d2)
+Speed-up at equal accuracy — PatchMatchPyramid.PyramidFasterOnLarge
+1024x1024 plane, 3 levels, schedule [2, 2, 2], 6 sweeps each side.
+Platform
+Flat
+Pyramid
+Speed-up
+Flat median err
+Pyramid median err
+macOS arm64 (heavy lane)
+4.53 s
+2.01 s
+2.25x
+0.00431
+0.00193
+Tesla T4 (GitLab lane)
+15.24 s
+7.11 s
+2.14x
+0.00431
+0.00193
+Linux GCC / lavapipe
+—
+—
+(timing lane is macOS+T4)
+0.00806
+0.00738
+The pyramid is more accurate than the flat search on this fixture, not merely equal, because the coarse level hands the fine one a plane near the right basin.
+GPU speed-up with the pyramid on (T4, hardware)
+PatchMatchGpu.TimingAgainstCpu (single level, unchanged) is 7.94x. AerialBlockValidFractionMatchesCpu (also single level) is 9.41x / 9.57x / 9.92x, vs 3.34x / 3.90x / 1.70x on the macOS paravirtual GPU.
+Accuracy, before and after
+No regression anywhere. Flat-run figures are identical to main (the single-level tests pin pyramid_levels = 1).
+Test
+Result
+PatchMatch.FrontoParallelPlane / SlantedPlane / DistortedProjection
+pass, unchanged (single level)
+PatchMatchPyramid.PyramidMatchesSingleLevelOnSmooth
+median |diff| 0.00329 (bound 5e-3), 2 levels, 71300 px
+PatchMatchPyramid.PyramidSeededConsistent
+coarse map: 16500 found, 2700 holes; fine level filled 1596 (59 %) and kept 16500/16500 coarse cells
+PatchMatchGpu.PyramidAgreesWithCpu
+99.92 % of 38106 px within 1 % (T4 hardware); 99.93 % on lavapipe
+PatchMatchGpu.RefineSweepsMatchCpu
+100.00 % of 38165; normals 99.99 % (T4, hardware)
+PatchMatchGpu.InitialPlanesMatchCpu
+depth 100.00 %, normal 100.00 %, cost 100.00 %
+PatchMatchGpu.DenseFixtureAccuracy
+100.0 % of 38165, validity identical
+PatchMatchGpu.DenseFusedCloudMeetsAccuracyContract
+gpu 91933 pts median 0.0142 p90 0.0698; cpu 91931 / 0.0142 / 0.0698
+PatchMatchGpu.AerialBlockValidFractionMatchesCpu
+valid 81.6/93.7/91.3 %, agreement 100.0 % on all three
+TimingAgainstCpu reports 1.06x on the macOS paravirtual GPU; that is the pre-existing figure, not a pyramid result, and it is reported rather than asserted because CI sets ALPHASHAPE_PERF_ASSERTS=0 (documented in engine/LIMITATIONS.md).
+Checks
+All 35 checks green: Linux (GCC + lavapipe), macOS (light + heavy), Windows (clang-cl + lavapipe), ASan+UBSan (4 lanes + slow-gpu), CodeQL, shard coverage, and ci/gitlab/gitlab.com (Tesla T4, pipeline 2991596043).
+aniketpratapsingh
+added 6 commits
+October 27, 2026 03:37
+stereo: build neighbour reductions per level, not for the whole run
+…
+21788ed
+```
+The pyramid derived and held a reduced copy of every neighbour for every
+level for the entire run: sum(f * N) images on a level-f pyramid, while only
+one level's worth is ever live. Build each level's reductions when that level
+starts and release them at the end of the iteration.
+
+Level f is still the original reduced f times, one halving at a time, so the
+truncating sizes and the principal-point formula keep the same chain the
+reference pyramid follows. A halving is a pure function of its input, so the
+result is bit-identical to reusing the level above.
+```
+stereo: an explicit single level does not require pyramid_min_size
+…
+a353bef
+```
+pyramid_level_count() threw on min_size <= 0 unconditionally, while
+run_patch_match's own validation allows a single-level run with min_size 0
+(there is no halving to stop). A caller asking for exactly one level now gets
+it without consulting the floor; an automatic pyramid still rejects it.
+```
+stereo: a pyramid level's progress share is its sweeps over the run's
+…
+875476b
+```
+run_gpu_level() computes `progress_base + progress_scale * done / sweeps_total`
+where sweeps_total is THIS level's half-sweep count, but the caller set
+progress_scale to 1 / total_sweeps. A single-level run therefore reported
+done / (sweeps * sweeps) -- a 6-iteration search finished its sweeps at 1/12 of
+the bar and only jumped to 1.0 on the trailing tick.
+
+Set the scale to the level's own share, local_sweeps / total_sweeps, so a level
+contributes exactly its part and the levels add up to 1.0. Pin the shape on
+both paths: monotone, reaching the end from the sweeps, the last pre-final
+report >= 0.8 for a single-level 6-iteration run and >= 0.99 for a long one,
+and the coarse level of a two-level run reporting inside its own share.
+```
+dense: pin the pyramid level count in the map fingerprint
+…
+eee8c41
+```
+The level count is part of a map's identity, with the documented exception that
+a single-level run folds nothing. Assert both directions: a pyramid_levels=1
+map is reusable by a single-level run (and by a stored map with no recorded
+count, which IS one), while a three-level and a two-level map are each their
+own identity and never match it.
+```
+stereo: tighten the level reductions and the progress tests
+…
+5db3c4b
+```
+The per-level reduction chain starts with one explicit halving of the original
+and continues from there, so it no longer needs a "first iteration" branch.
+
+The GPU progress test pins one dispatch per submission so its exact fractions
+do not depend on how fast the device is, and asserts the coarse half of a
+two-level run reports strictly inside its share. Add the end-to-end single-level
+search with pyramid_min_size 0: it must produce exactly the map a defined floor
+produces, not merely avoid throwing.
+```
+stereo: fix the sign-conversion and size the progress fixtures for ASan
+…
+461ae05
+```
+The odd-size upsample fixture multiplied an int width into a std::size_t
+element count, which is -Werror under the tree's -Wsign-conversion. Convert
+each factor and derive the cell count once.
+
+The progress test sweeps 120 times for its long run, so shrink the plane it
+sweeps: the asserted values are the schedule, not the surface, and the
+sanitizer lane should not pay for a 96x72 map it does not measure.
+```
+Hide details
+View details
+aniketpratapsingh
+merged commit 940a66c
+into
+main
+Oct 26, 2026
+37 of 39 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+aniketpratapsingh
+deleted the
+feat/patchmatch-coarse-to-fine
+branch
+October 26, 2026 23:43
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

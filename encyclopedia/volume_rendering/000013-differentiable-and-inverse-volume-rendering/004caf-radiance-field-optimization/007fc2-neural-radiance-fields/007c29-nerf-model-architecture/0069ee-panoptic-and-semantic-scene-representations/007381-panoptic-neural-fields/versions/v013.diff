@@ -1,0 +1,195 @@
+--- v012.md
++++ v013.md
+@@ -63,121 +63,117 @@
+ import numpy as np
+ 
+-def svd_orthogonalize(R):
+-    """Project R onto SO(3) using SVD."""
+-    U, S, Vt = np.linalg.svd(R)
+-    return U @ Vt
++def positional_encoding(x, num_frequencies):
++    """Standard NeRF positional encoding."""
++    x_enc = []
++    for i in range(num_frequencies):
++        freq = 2.0 ** i * np.pi
++        x_enc.append(np.sin(freq * x))
++        x_enc.append(np.cos(freq * x))
++    return np.concatenate(x_enc)
+ 
+-def query_stuff_mlp(x, d, stuff_mlp):
+-    """Query the static background MLP."""
+-    # Apply positional encoding for x (L=10) and d (L=2)
+-    x_enc = positional_encoding(x, num_frequencies=10)
+-    d_enc = positional_encoding(d, num_frequencies=2)
+-    return stuff_mlp(x_enc, d_enc)
++def interpolate_track(track, time):
++    """Linear interpolation of track translation and rotation at arbitrary time."""
++    idx = np.searchsorted(track.timestamps, time)
++    t_frac = (time - track.timestamps[idx-1]) / (track.timestamps[idx] - track.timestamps[idx-1])
++    R = track.rotations[idx-1] + t_frac * (track.rotations[idx] - track.rotations[idx-1])
++    t = track.translations[idx-1] + t_frac * (track.translations[idx] - track.translations[idx-1])
++    T = np.eye(4)
++    T[:3, :3] = R
++    T[:3, 3] = t
++    return T
+ 
+-def query_thing_mlp(x_world, d, thing_mlp, track, time):
+-    """Query a specific object's MLP."""
+-    # Interpolate track to get transformation at time
++def check_obb_intersection(point, track, time):
++    """Check if point lies inside the oriented bounding box at given time."""
+     T = interpolate_track(track, time)
+-    # Transform to object coordinates
+-    x_obj = T.inverse() @ x_world
+-    # Apply positional encoding for x_obj (L=6) and d (L=2)
+-    x_enc = positional_encoding(x_obj, num_frequencies=6)
+-    d_enc = positional_encoding(d, num_frequencies=2)
+-    return thing_mlp(x_enc, d_enc)
++    T_inv = np.linalg.inv(T)
++    point_local = T_inv[:3, :3].T @ (point - T_inv[:3, 3])
++    return np.all(np.abs(point_local) <= track.extent)
+ 
+-def render_ray(ray_origin, ray_direction, time, stuff_mlp, thing_mpls, tracks, num_samples=1024):
+-    """Volume render a single ray."""
+-    # Sample points along ray
+-    t_vals = np.linspace(0, 1, num_samples)
+-    points = ray_origin + ray_direction * t_vals
+-    
+-    # Determine which points are inside which bounding boxes
+-    # This requires checking intersection with each track's bounding box at 'time'
+-    # For simplicity, assume we have a mask for each thing
+-    inside_masks = [check_box_intersection(p, track, time) for track in tracks]
+-    
+-    # Initialize accumulators
++def softmax(logits):
++    """Numerically stable softmax."""
++    e = np.exp(logits - np.max(logits))
++    return e / np.sum(e)
++
++def mse_loss(pred, target):
++    return np.mean((pred - target) ** 2)
++
++def cross_entropy_loss(pred_probs, target_probs):
++    return -np.sum(target_probs * np.log(pred_probs + 1e-8))
++
++def render_ray(ray_origin, ray_direction, time, stuff_mlp, thing_mpls, tracks, step=0.5, max_dist=100.0, num_classes=10):
++    """Volume render a single ray through the panoptic field."""
++    t_vals = np.arange(0, max_dist, step)
++    num_samples = len(t_vals)
++    delta = step
++
+     accumulated_transmittance = 1.0
+     rendered_color = np.zeros(3)
+     rendered_semantics = np.zeros(num_classes)
+     rendered_depth = 0.0
+-    rendered_weight = 0.0
+-    
+-    for i, point in enumerate(points):
+-        # Calculate density and transmittance contribution
+-        # Check if point is inside any object box
++
++    for i in range(num_samples):
++        point = ray_origin + ray_direction * t_vals[i]
++
+         hit_thing = None
+-        for k, mask in enumerate(inside_masks):
+-            if mask[i]:
++        for k, track in enumerate(tracks):
++            if check_obb_intersection(point, track, time):
+                 hit_thing = k
+                 break
+-        
++
+         if hit_thing is not None:
+-            # Query Thing MLP
+-            sigma, color, sem_logits = query_thing_mlp(
+-                point, ray_direction, thing_mpls[hit_thing], 
+-                tracks[hit_thing], time
++            sigma, color, sem_logits = thing_mpls[hit_thing](
++                positional_encoding(point, num_frequencies=6),
++                positional_encoding(ray_direction, num_frequencies=2)
+             )
+-            # Use stuff sigma for transmittance calculation if needed, 
+-            # but typically thing sigma dominates inside box. 
+-            # PNF uses sum of contributions. 
+-            # Note: Standard NeRF transmittance T_i = exp(-sum(sigma * delta))
+-            # Here we sum sigmas from all active fields.
+         else:
+-            # Query Stuff MLP
+-            sigma, color, sem_logits = query_stuff_mlp(
+-                point, ray_direction, stuff_mlp
++            sigma, color, sem_logits = stuff_mlp(
++                positional_encoding(point, num_frequencies=10),
++                positional_encoding(ray_direction, num_frequencies=2)
+             )
+-            
+-        # Compute weight for this sample
+-        # delta is distance between samples
+-        delta = t_vals[i+1] - t_vals[i] if i < num_samples - 1 else 0
++
+         alpha = 1.0 - np.exp(-sigma * delta)
+-        
+         weight = accumulated_transmittance * alpha
+-        
++
+         rendered_color += weight * color
+         rendered_semantics += weight * softmax(sem_logits)
+         rendered_depth += weight * t_vals[i]
+-        rendered_weight += weight
+-        
++
+         accumulated_transmittance *= (1.0 - alpha)
+-        
++
+         if accumulated_transmittance < 1e-4:
+             break
+-            
++
+     return rendered_color, rendered_semantics, rendered_depth
+ 
+-def train_step(batch, stuff_mlp, thing_mpls, tracks, optimizer):
+-    """Single training step."""
++def train_step(batch, stuff_mlp, thing_mpls, tracks, optimizer, lambda_sem=0.1):
++    """Single training step with SVD orthogonalization."""
+     optimizer.zero_grad()
++    total_loss = 0.0
+     
+-    total_loss = 0
+     for ray_origin, ray_direction, gt_color, gt_semantics in batch:
+-        # Render
+         pred_color, pred_semantics, _ = render_ray(
+             ray_origin, ray_direction, time, stuff_mlp, thing_mpls, tracks
+         )
+         
+-        # Compute Losses
+         color_loss = mse_loss(pred_color, gt_color)
+-        sem_loss = cross_entropy_loss(pred_semantics, gt_semantics)
+-        
+-        # Scale semantic loss
+-        loss = color_loss + 0.1 * sem_loss # lambda=0.1 example
+-        
++        sem_loss = cross_entropy_loss(softmax(pred_semantics), gt_semantics)
++        loss = color_loss + lambda_sem * sem_loss
+         total_loss += loss
+     
+     total_loss.backward()
+-    
+-    # Update MLP weights
+     optimizer.step()
+     
+-    # Orthogonalize rotations
+     for track in tracks:
+-        track.R = svd_orthogonalize(track.R)
++        U, S, Vt = np.linalg.svd(track.R)
++        track.R = U @ Vt
+         
+     return total_loss.item()
+ ```
++
++**Edge Cases and Pitfalls:**
++*   **Rotation Optimization:** Optimizing rotation matrices requires maintaining orthogonality; after each gradient descent step, orthogonalize $\mathbf{R}$ using SVD to project it back onto SO(3) [S2].
++*   **Detection Errors:** The framework does not handle missing/duplicate detections, incorrect class predictions, or deformable objects [S2].
++*   **Light Transport:** Does not model complex light transport effects such as shadowing under object motion [S2].
++*   **Compute Intensity:** The method is compute-intensive and currently limited to offline applications [S2].
+ 
+ ## Operating characteristics

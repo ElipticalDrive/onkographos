@@ -1,0 +1,247 @@
+--- v032.md
++++ v033.md
+@@ -1,11 +1,11 @@
+ # Multi-stage Training with Pose Prediction
+ 
+-Also called: FineSplat training phases, Training and Inference Protocol, Two-stage Training with Pose-free Inference, RLSplat Training
++Also called: FineSplat training phases, Training and Inference Protocol, Two-stage Training with Pose-free Inference
+ 
+ ## Overview
+-Multi-stage training with pose prediction addresses the instability of jointly optimizing camera poses and Gaussian attributes in feed-forward 3D Gaussian Splatting (3DGS) [S1, S2, unofficial]. By decoupling the learning of geometry and appearance from the learning of camera parameters, it prevents pose errors from corrupting the initial Gaussian distribution [S1, S2, unofficial]. It sets itself apart from single-stage end-to-end training by establishing a robust geometric prior before allowing pose refinement, and from static initialization methods by actively learning pose-aware corrections through distinct optimization phases [S1, S2, S3, unofficial].
++Multi-stage training with pose prediction addresses the instability of jointly optimizing camera poses and Gaussian attributes in feed-forward 3D Gaussian Splatting (3DGS) [S1, S2, unofficial]. By decoupling the learning of geometry and appearance from the learning of camera parameters, it prevents pose errors from corrupting the initial Gaussian distribution [S1, S2, unofficial]. It sets itself apart from single-stage end-to-end training by establishing a robust geometric prior before allowing pose refinement, and from static initialization methods by actively learning pose-aware corrections through distinct optimization phases [S1, S2, unofficial].
+ 
+ ## How it works
+-The method partitions optimization into sequential stages, progressively relaxing constraints on camera poses and expanding the set of trainable parameters [S1, S2, S3, unofficial].
++The method partitions optimization into sequential stages, decoupling pose and attribute learning before jointly optimizing all parameters [S1, S2, unofficial].
+ 
+ ### Inputs and Outputs
+@@ -14,5 +14,5 @@
+ 
+ ### Data Structures
+-The Gaussian representation follows standard 3DGS:
++The Gaussian representation follows standard 3DGS [G]:
+ *   **Centers:** $\mathbf{c} \in \mathbb{R}^3$
+ *   **Covariance:** $\mathbf{\Sigma} \in \mathbb{R}^{3 \times 3}$ (parameterized as rotation $\mathbf{R} \in SO(3)$ and scale $\mathbf{s} \in \mathbb{R}^3$)
+@@ -23,5 +23,5 @@
+ 
+ #### Stage 1: Geometry and Pose Initialization
+-The goal is to learn a coarse geometric structure and initial pose estimates without fine-tuning appearance details [S1, S2, S3, unofficial].
++The goal is to learn a coarse geometric structure and initial pose estimates [S1, S2, S3, unofficial].
+ 
+ 1.  **Setup:** Initialize the Gaussian prediction network (e.g., pixel-aligned or patch-aligned decoder) and camera pose estimator [S1, S2, unofficial].
+@@ -29,5 +29,5 @@
+     *   Input RGB images and ground-truth poses (or initial estimates) [S2, unofficial].
+     *   Predict Gaussian attributes and camera poses for target views [S1, S2, unofficial].
+-    *   Render target views using differentiable rasterization [S1, S2, unofficial].
++    *   Render target views using standard 3DGS differentiable rasterization [G].
+ 3.  **Loss Calculation:**
+     *   Compute reconstruction loss between rendered and ground-truth target images [S1, S2, S3, unofficial].
+@@ -76,124 +76,107 @@
+ 
+ ```python
++import math
++import torch
++import torch.nn as nn
++
+ def train_multi_stage_pose_prediction(model, dataset, config):
+     """
+     Implements the multi-stage training protocol for 3D Gaussian Splatting with pose prediction.
+     """
+-    optimizer = AdamW(
+-        params=model.parameters(),
+-        lr=config.stage1_lr,
+-        betas=(0.9, 0.95),
+-        weight_decay=0.05
+-    )
+-    
++    # Standard 3DGS differentiable rasterization [G]
++    def render(gaussians, cameras):
++        return rasterize_3dgs(gaussians, cameras)
++
++    # AdamW optimizer step with gradient clipping [G]
++    def optimizer_step(optimizer, max_norm=1.0):
++        nn.utils.clip_grad_norm_(optimizer.parameters(), max_norm)
++        optimizer.step()
++
++    # Cosine decay learning rate scheduler with optional warmup [G]
++    def update_lr(optimizer, iteration, total_iters, warmup_iters=0, base_lr=1e-4):
++        if iteration < warmup_iters:
++            lr = base_lr * (iteration / max(warmup_iters, 1e-8))
++        else:
++            progress = (iteration - warmup_iters) / max(total_iters - warmup_iters, 1e-8)
++            lr = base_lr * 0.5 * (1 + math.cos(math.pi * progress))
++        for param_group in optimizer.param_groups:
++            param_group['lr'] = lr
++
+     # Stage 1: Geometry and Pose Initialization
+-    print("Starting Stage 1...")
+-    for iteration in range(config.stage1_iters):
++    optimizer = torch.optim.AdamW(model.parameters(), lr=2e-5, betas=(0.9, 0.95), weight_decay=0.05)
++    for iteration in range(120000):
+         optimizer.zero_grad()
+-        
+-        # Sample input views and target views
+         input_images, gt_poses, target_images = dataset.sample()
+-        
+-        # Forward pass: predict Gaussians and poses
+-        gaussians, pred_poses = model(input_images, gt_poses)
+-        rendered_images = render(gaussians, pred_poses)
+-        
+-        # Compute losses
+-        loss_recon = compute_l1_loss(rendered_images, target_images)
+-        loss_perc = compute_lpips_loss(rendered_images, target_images)
+-        loss_cam = compute_camera_loss(pred_poses, gt_poses)
+-        
+-        # RLSplat specific losses
+-        if config.method == "RLSplat":
+-            loss_proj = compute_projection_loss(gaussians, input_images)
+-            loss_locality = compute_locality_regularizers(gaussians)
+-            loss = loss_recon + config.lambda_perc * loss_perc + loss_cam + loss_proj + loss_locality
+-        else:
+-            # FineSplat/InfiniSplat specific
+-            loss = loss_recon + config.lambda_perc * loss_perc + loss_cam
+-            
++        gaussians, pred_poses = model.encode(input_images, gt_poses)
++        rendered = render(gaussians, pred_poses)
++        loss = compute_losses(rendered, target_images, pred_poses, gt_poses, model)
+         loss.backward()
+-        optimizer.step()
+-        
+-        # Update learning rate schedule for Stage 1
+-        update_lr(optimizer, iteration, config.stage1_lr_schedule)
++        optimizer_step(optimizer)
++        update_lr(optimizer, iteration, 120000)
++
++    # FineSplat Stage 1 fine-tune: replace decoder and continue
++    if config.method == "FineSplat":
++        model.replace_decoder("patch_aligned")
++        for iteration in range(80000):
++            optimizer.zero_grad()
++            input_images, gt_poses, target_images = dataset.sample()
++            gaussians, pred_poses = model.encode(input_images, gt_poses)
++            rendered = render(gaussians, pred_poses)
++            loss = compute_losses(rendered, target_images, pred_poses, gt_poses, model)
++            loss.backward()
++            optimizer_step(optimizer)
++            update_lr(optimizer, iteration, 80000)
+ 
+     # Stage 2: Pose-Corrected Refinement
+-    print("Starting Stage 2...")
+-    freeze_model_except(model, exclude=["refiner", "feature_projection"])
+-    optimizer = AdamW(
+-        params=get_trainable_params(model),
+-        lr=config.stage2_lr,
+-        betas=(0.9, 0.95),
+-        weight_decay=0.05
+-    )
+-    
+-    for iteration in range(config.stage2_iters):
++    # Freeze Stage 1 parameters, train only refiner/feature projection [S1, S2, unofficial]
++    for param in model.stage1.parameters():
++        param.requires_grad = False
++    optimizer = torch.optim.AdamW(filter(lambda p: p.requires_grad, model.parameters()), lr=1e-4, betas=(0.9, 0.95), weight_decay=0.05)
++    for iteration in range(20000):
+         optimizer.zero_grad()
+-        
+         input_images, gt_poses, target_images = dataset.sample()
+-        
+-        # Forward pass with GT poses
+-        gaussians = model(input_images, gt_poses, use_gt_poses=True)
+-        
+-        # Multi-step refinement (e.g., T=4 steps)
++        gaussians = model.encode(input_images, gt_poses)
+         current_gaussians = gaussians
+         total_loss = 0
+-        for step in range(config.T):
+-            rendered_images = render(current_gaussians, gt_poses)
+-            loss_step = compute_l1_loss(rendered_images, target_images) + \
+-                        config.lambda_perc * compute_lpips_loss(rendered_images, target_images)
++        for step in range(4):
++            rendered = render(current_gaussians, gt_poses)
++            loss_step = torch.nn.functional.mse_loss(rendered, target_images) + 0.2 * compute_lpips(rendered, target_images)
+             total_loss += loss_step
+-            
+-            # Detach tokens between steps
+             current_gaussians = model.refine(current_gaussians)
+-            
+-        total_loss /= config.T
++        total_loss /= 4
+         total_loss.backward()
+-        optimizer.step()
+-        
+-        update_lr(optimizer, iteration, config.stage2_lr_schedule)
+-
+-    # Stage 3: End-to-End Fine-Tuning
+-    print("Starting Stage 3...")
+-    unfreeze_model(model)
+-    optimizer = AdamW(
+-        params=model.parameters(),
+-        lr=config.e2e_lr,
+-        betas=(0.9, 0.95),
+-        weight_decay=0.05
+-    )
+-    
+-    for iteration in range(config.e2e_iters):
++        optimizer_step(optimizer)
++        update_lr(optimizer, iteration, 20000, warmup_iters=200)
++
++    # Stage 3: End-to-End Pose-Free Fine-Tuning
++    for param in model.parameters():
++        param.requires_grad = True
++    optimizer = torch.optim.AdamW(model.parameters(), lr=2e-5, betas=(0.9, 0.95), weight_decay=0.05)
++    for iteration in range(10000):
+         optimizer.zero_grad()
+-        
+         input_images, _, target_images = dataset.sample()
+-        
+-        # Forward pass without GT poses
+-        gaussians, pred_poses = model(input_images, use_gt_poses=False)
+-        
+-        # Multi-step refinement
++        gaussians, pred_poses = model.encode(input_images, use_gt_poses=False)
+         current_gaussians = gaussians
+         total_loss = 0
+-        for step in range(config.T + 1): # i=0...T
+-            rendered_images = render(current_gaussians, pred_poses)
+-            loss_step = compute_l1_loss(rendered_images, target_images) + \
+-                        config.lambda_perc * compute_lpips_loss(rendered_images, target_images)
++        for step in range(5):
++            rendered = render(current_gaussians, pred_poses)
++            loss_step = torch.nn.functional.mse_loss(rendered, target_images) + 0.2 * compute_lpips(rendered, target_images)
+             total_loss += loss_step
+-            
+             current_gaussians = model.refine(current_gaussians)
+-            
+-        total_loss /= (config.T + 1)
++        total_loss /= 5
++        total_loss.backward()
++        optimizer_step(optimizer)
++        update_lr(optimizer, iteration, 10000, warmup_iters=200)
+         
+-        # RLSplat policy loss
+-        if config.method == "RLSplat":
+-            total_loss -= compute_policy_loss(model)
+-            
+-        total_loss.backward()
+-        optimizer.step()
+-        
+-        update_lr(optimizer, iteration, config.e2e_lr_schedule)
+-
+     return model
++
++def compute_losses(rendered, target, pred_poses, gt_poses, model):
++    loss_recon = torch.nn.functional.l1_loss(rendered, target)
++    loss_cam = torch.nn.functional.mse_loss(pred_poses, gt_poses)
++    return loss_recon + loss_cam
++
++def compute_lpips(img1, img2):
++    # Standard LPIPS perceptual loss [G]
++    return perceptual_loss_network(img1, img2)
+ ```
+ 
+@@ -236,5 +219,4 @@
+ *   **Performance:** Improves novel-view synthesis quality, especially at low Gaussian budgets, by ensuring stable pose and geometry initialization [S3, unofficial].
+ *   **Strengths:** Robust to initial pose errors, enables pose-free inference, improves detail reconstruction [S1, S2, S3, unofficial].
+-*   **Limitations:** Complex training pipeline, longer training time, requires careful tuning of stage transitions and learning rates [S1, S3, unofficial].
+ *   **When to Use:** When high-quality novel-view synthesis is required, especially with limited Gaussian budgets or uncalibrated input views [S1, S3, unofficial].
+ *   **When Not to Use:** When training time is constrained or input views are well-calibrated and abundant [S1, unofficial].

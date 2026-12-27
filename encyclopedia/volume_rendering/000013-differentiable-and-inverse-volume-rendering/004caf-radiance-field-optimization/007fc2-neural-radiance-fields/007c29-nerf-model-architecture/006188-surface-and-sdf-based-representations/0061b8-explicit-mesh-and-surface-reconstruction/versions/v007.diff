@@ -1,0 +1,181 @@
+--- v006.md
++++ v007.md
+@@ -1,147 +1,52 @@
+ # Explicit Mesh and Surface Reconstruction
+ 
++Also called: Explicit Mesh Reconstruction from Neural Fields
+ 
+ ## Overview
+-This family extracts explicit 3D meshes or deformable anchor grids from implicit neural fields to enable real-time rendering and standard mesh processing [G]. Unlike sibling methods that rely on continuous volume rendering integrals over sampled points along rays, these methods compute surface intersections with discrete geometry (meshes or voxel vertices) to determine opacity and color, often replacing deep MLPs with shallow CNNs or direct feature interpolation to achieve higher efficiency [G].
++This family of methods extracts or optimizes an explicit polygonal mesh representation from implicit neural radiance fields or signed distance functions (SDFs), enabling real-time rendering and standard geometric processing. Unlike sibling methods that rely on volumetric integration of neural densities [S1] or deformable voxel anchors [18140-neural-deformable-anchor-neuda.md], explicit reconstruction bypasses ray marching by directly mapping neural outputs to triangle meshes, often using distillation or density thresholding [18147-neural-duplex-radiance-fields-ndrf.md].
+ 
+ ## Shared principles
+-Builds on [Surface and SDF-Based Representations](18411-surface-and-sdf-based-representations.md) [G]. The children do not share a common rendering mechanism beyond the parent's principles [G]. The following pseudocode implements the NeuDA rendering pipeline, which uses deformable anchors to compute features, evaluates an SDF network, calculates opacity via a differentiable step function, and accumulates color along rays [G].
++The core mechanism involves three steps: (1) predicting an SDF value $s(\mathbf{x})$ from a neural network, (2) mapping $s(\mathbf{x})$ to volume density $\sigma(\mathbf{x})$ or opacity $\alpha$, and (3) rendering via standard volumetric integration [S1].
+ 
+-```python
+-import math
+-import torch
++**SDF to Density Mapping**
++The SDF $s(\mathbf{x})$ is transformed into density $\sigma$ such that high density occurs near $s(\mathbf{x}) \approx 0$. Common mappings include:
++1.  **CDF-based (VolSDF/NeuS):** Uses the Cumulative Distribution Function of a Laplace or Gaussian distribution. For NeuS, the transmittance is reparameterized to maximize slope at the zero-crossing . VolSDF uses a specific mapping to bound quadrature error [S1].
++2.  **Softplus/Exponential (IDR/General):** $\sigma(\mathbf{x}) = \text{softplus}(-s(\mathbf{x})/\beta)$ or similar exponential forms, where $\beta$ controls the sharpness [G].
++3.  **Piecewise Exponential (I2-SDF):**
++    $$
++    \sigma(\mathbf{x}) = 
++    \begin{cases} 
++    \frac{1}{\beta} \left( 1 - \exp\left(\frac{d(\mathbf{x})}{\beta}\right) \right) & \text{if } d(\mathbf{x}) < 0 \\
++    \frac{1}{2\beta} \exp\left(-\frac{d(\mathbf{x})}{2\beta}\right) & \text{if } d(\mathbf{x}) \ge 0
++    \end{cases}
++    $$
++    where $d(\mathbf{x})$ is the SDF and $\beta$ is a learnable sparsity parameter .
+ 
+-def frequency_encoding(p, level):
+-    """Applies positional encoding to a 3D point p at a specific grid level."""
+-    factor = 2**level * math.pi
+-    return torch.cat([torch.sin(factor * p), torch.cos(factor * p)])
++**Rendering**
++The rendered color $\hat{C}(\mathbf{r})$ is computed using standard volume rendering:
++$$ \hat{C}(\mathbf{r}) = \sum_{i=1}^{N} T_i \alpha_i \mathbf{c}_i $$
++where $\alpha_i = 1 - \exp(-\sigma_i \delta_i)$ and $T_i = \prod_{j=1}^{i-1} (1 - \alpha_j)$ [S1].
+ 
+-def get_voxel_vertices(x_norm, grid_size):
+-    """Returns the 8 vertex indices of the voxel containing x_norm in a grid of size grid_size."""
+-    x_int = torch.floor(x_norm * grid_size).long()
+-    x_int = torch.clamp(x_int, 0, grid_size - 1)
+-    vertices = []
+-    for i in range(2):
+-        for j in range(2):
+-            for k in range(2):
+-                idx = (x_int[0] + i) * grid_size**2 + (x_int[1] + j) * grid_size + (x_int[2] + k)
+-                vertices.append(idx)
+-    return vertices
+-
+-def get_anchor_feature(sample_point, grid_level, grid_size, anchors):
+-    """Computes the interpolated feature for a sample point using deformable anchors."""
+-    x_norm = sample_point / grid_size
+-    vertex_indices = get_voxel_vertices(x_norm, grid_size)
+-    
+-    interpolated_feature = torch.zeros(6)
+-    weights = []
+-    
+-    for v_idx in vertex_indices:
+-        p_v_base = anchors['p'][v_idx]
+-        delta_p_v = anchors['delta_p'][v_idx]
+-        p_v_effective = p_v_base + delta_p_v
+-        
+-        dot_product = torch.dot(sample_point, p_v_effective)
+-        norm_sample = torch.norm(sample_point)
+-        norm_anchor = torch.norm(p_v_effective)
+-        
+-        if norm_sample < 1e-8 or norm_anchor < 1e-8:
+-            w_hat = 0.0
+-        else:
+-            w_hat = dot_product / (norm_sample * norm_anchor)
+-        weights.append(w_hat)
+-        
+-    weights_tensor = torch.tensor(weights, dtype=torch.float32)
+-    sum_weights = torch.sum(weights_tensor)
+-    if abs(sum_weights) < 1e-8:
+-        normalized_weights = torch.zeros_like(weights_tensor)
+-    else:
+-        normalized_weights = weights_tensor / sum_weights
+-        
+-    for i, v_idx in enumerate(vertex_indices):
+-        p_v_effective = anchors['p'][v_idx] + anchors['delta_p'][v_idx]
+-        feat = frequency_encoding(p_v_effective, grid_level)
+-        interpolated_feature += normalized_weights[i] * feat
+-        
+-    return interpolated_feature
+-
+-def compute_normal(sdf_net, x_i, grids):
+-    """Computes surface normal via finite differences of the SDF network w.r.t spatial coordinates [G]."""
+-    eps = 1e-4
+-    normals = []
+-    for dim in range(3):
+-        dx = torch.zeros_like(x_i)
+-        dx[dim] = eps
+-        feat_plus = torch.zeros(0)
+-        feat_minus = torch.zeros(0)
+-        for grid in grids:
+-            feat_plus = torch.cat([feat_plus, get_anchor_feature(x_i + dx, grid['level'], grid['size'], grid['anchors'])])
+-            feat_minus = torch.cat([feat_minus, get_anchor_feature(x_i - dx, grid['level'], grid['size'], grid['anchors'])])
+-        sdf_plus = sdf_net(feat_plus)['sdf']
+-        sdf_minus = sdf_net(feat_minus)['sdf']
+-        grad = (sdf_plus - sdf_minus) / (2 * eps)
+-        normals.append(grad)
+-    return torch.stack(normals)
+-
+-def neuda_render(ray_origin, ray_direction, grids, sdf_net, color_net, s_param, t_min, t_max, N_samples):
+-    """Renders a single ray using NeuDA."""
+-    t_values = torch.linspace(t_min, t_max, N_samples)
+-    sample_points = ray_origin.unsqueeze(1) + t_values.unsqueeze(0) * ray_direction.unsqueeze(1)
+-    
+-    accumulated_transmittance = 1.0
+-    rendered_color = torch.zeros(3)
+-    
+-    for i in range(N_samples):
+-        x_i = sample_points[i]
+-        feature = torch.zeros(0)
+-        for grid in grids:
+-            feat_level = get_anchor_feature(x_i, grid['level'], grid['size'], grid['anchors'])
+-            feature = torch.cat([feature, feat_level])
+-            
+-        sdf_output = sdf_net(feature)
+-        f_xi = sdf_output['sdf']
+-        z_xi = sdf_output['geo']
+-        
+-        if i < N_samples - 1:
+-            x_next = sample_points[i+1]
+-            feat_next = torch.zeros(0)
+-            for grid in grids:
+-                feat_next = torch.cat([feat_next, get_anchor_feature(x_next, grid['level'], grid['size'], grid['anchors'])])
+-            sdf_output_next = sdf_net(feat_next)
+-            f_xi_next = sdf_output_next['sdf']
+-        else:
+-            f_xi_next = f_xi
+-            
+-        phi_s_xi = 1.0 / (1.0 + torch.exp(-s_param * f_xi))
+-        phi_s_xi_next = 1.0 / (1.0 + torch.exp(-s_param * f_xi_next))
+-        
+-        denominator = phi_s_xi + 1e-8
+-        alpha = torch.clamp((phi_s_xi - phi_s_xi_next) / denominator, min=0.0)
+-        
+-        if alpha > 0:
+-            normal = compute_normal(sdf_net, x_i, grids)
+-            color = color_net(ray_direction, normal, z_xi)
+-            rendered_color += accumulated_transmittance * alpha * color
+-            accumulated_transmittance *= (1.0 - alpha)
+-            
+-        if accumulated_transmittance < 1e-5:
+-            break
+-            
+-    return rendered_color
+-```
++**Geometry Regularization**
++To ensure $s(\mathbf{x})$ is a true distance function, the Eikonal equation $\|\nabla s(\mathbf{x})\| = 1$ is enforced via a regularization loss $L_{eik}$ .
+ 
+ ## Subtopics
+ 
+ ### [Neural Deformable Anchor (NeuDA)](18140-neural-deformable-anchor-neuda.md)
+-NeuDA is a neural implicit representation for high-fidelity surface reconstruction that replaces learnable feature vectors at voxel vertices with optimized 3D positions, called anchors, to adaptively encode local geometry. It solves the limitation of standard voxel grids where uniformly distributed features fail to capture small structures with complicated topologies or sharp local details. Unlike [Instant-NGP](18147-instant-ngp.md) which uses multi-resolution hash encoding and may suffer from hash collision, NeuDA uses hierarchical voxel grids with deformable anchors to better exploit spatial context. It builds on [NeuS](18147-neus.md) but allows for a shallower SDF network (4 layers vs 8) due to the improved scene representation capability of the deformable anchor structure.
++NeuDA is a neural implicit representation for high-fidelity surface reconstruction that replaces learnable feature vectors at voxel vertices with optimized 3D positions (anchors) to adaptively encode local geometry [18140-neural-deformable-anchor-neuda.md]. It solves the limitation of standard voxel grids where uniformly distributed features fail to capture small structures with complicated topologies by allowing anchors to move from grid corners to the vicinity of abrupt geometry-changing areas [18140-neural-deformable-anchor-neuda.md]. Unlike Instant-NGP which uses multi-resolution hash encoding and may suffer from hash collision, NeuDA uses hierarchical voxel grids with deformable anchors [18140-neural-deformable-anchor-neuda.md].
+ 
+ ### [Neural Duplex Radiance Fields (NDRF)](18147-neural-duplex-radiance-fields-ndrf.md)
+-Neural Duplex Radiance Fields (NDRF) is a method to distill a pretrained Neural Radiance Field (NeRF) into a mesh-based representation that enables real-time view synthesis. It overcomes inaccuracies in 3D surface reconstruction by learning aggregated radiance information from a reliable interval of ray-surface intersections (a 'duplex' interval) rather than a single surface point. Unlike NeRF, which uses a deep MLP for every sample, NDRF uses a shallow CNN to exploit local geometric relationships of nearby pixels, achieving high-quality appearance with lower computational cost.
++Neural Duplex Radiance Fields (NDRF) is a method for distilling a pretrained Neural Radiance Field (NeRF) into a mesh-based representation that enables real-time view synthesis [18147-neural-duplex-radiance-fields-ndrf.md]. It solves the high computational cost of NeRF rendering by replacing dense volumetric sampling with a "duplex" interval defined by two ray-surface intersections on a proxy mesh, aggregating radiance features via a shallow convolutional network (CNN) rather than a deep MLP [18147-neural-duplex-radiance-fields-ndrf.md]. Unlike its sibling [Neural Deformable Anchor (NeuDA)](18140-neural-deformable-anchor-neuda.md) which uses deformable anchors, NDRF relies on a static two-layer mesh extracted from the source NeRF, serving as a post-processing step that requires no retraining of the original scene [18147-neural-duplex-radiance-fields-ndrf.md].
+ 
+ ### Explicit Mesh Reconstruction from Neural Fields
+-An algorithm to extract an explicit 3D mesh representation from the implicit neural radiance field learned by CodeNeRF, allowing for 3D reconstruction from a single input image [S1]. It feeds the center coordinates of a $256^3$ voxel grid to the CodeNeRF MLP to obtain volume density values $\sigma$, applies the Marching Cubes algorithm to find mesh vertices, and casts rays along vertex normals to associate colors to the vertices [S1].
++#### definition
++- [S1] An algorithm to extract an explicit 3D mesh representation from the implicit neural radiance field learned by CodeNeRF, allowing for 3D reconstruction from a single input image.
++#### step
++- [S1] Feed the center coordinates of a 256^3 voxel grid to the CodeNeRF MLP to obtain volume density values σ.
++- [S1] Apply the Marching Cubes algorithm to the volume density values σ to find mesh vertices.
++- [S1] Cast rays along the vertex normals of the generated mesh to associate colors to the vertices.
+ 
+ ## Background
+-The concept of extracting explicit meshes from neural fields was introduced in CodeNeRF, which disentangles shape and appearance to allow 3D reconstruction from a single input image [S1]. CodeNeRF implicitly represents the 3D structure and uses volume density values from a voxel grid to generate meshes via Marching Cubes [S1].
++The concept of extracting explicit geometry from implicit neural representations emerged as a solution to the computational inefficiency of volumetric ray marching in NeRFs. CodeNeRF introduced the direct extraction of meshes from disentangled neural fields for single-image reconstruction [S1]. Subsequent methods like NDRF focused on distilling pretrained NeRFs into mesh-based proxies for real-time rendering, while NeuDA improved geometric fidelity through deformable anchor grids [18140-neural-deformable-anchor-neuda.md][18147-neural-duplex-radiance-fields-ndrf.md].
+ 
+ ## Sources

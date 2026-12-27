@@ -1,0 +1,2257 @@
+Leech Lattice Vector Quantization
+for Efficient LLM Compression
+Tycho F. A. van der Ouderaa
+Mart van Baalen Paul Whatmough
+Qualcomm AI Research∗
+Markus Nagel
+arXiv:2603.11021v2 [cs.LG] 7 Jul 2026
+Abstract
+Scalar quantization of large language models (LLMs) is fundamentally limited by
+information-theoretic bounds. While vector quantization (VQ) overcomes these
+limits by encoding blocks of parameters jointly, practical implementations must
+avoid the need for expensive lookup mechanisms or other explicit codebook storage. Lattice approaches address this through highly structured and dense packing.
+This paper explores the Leech lattice, which, with its optimal sphere packing and
+kissing configurations at 24 dimensions, is the highest dimensional lattice known
+with such optimal properties. To make the Leech lattice usable for LLM quantization, we extend an existing search algorithm based on the extended Golay code
+construction, to i) support indexing, enabling conversion to and from bitstrings
+without materializing the codebook, ii) allow angular search over union of Leech
+lattice shells, iii) propose fully-parallelisable dequantization kernel. Lastly, we
+provide a geometric reinterpretation of combining shape–gain quantization with
+GPTQ-style Hessian corrections: the standard scale-correction step of shape–gain
+acts as a retraction onto a product of spheres, yielding a Spherical GPTQ primarily
+acting on directions. We find that low-angular-distortion LLVQ reduces sensitivity
+to Hadamard/rotation preprocessing, and enables a strong Hadamard-free PTQ
+in practice. LLVQ delivers state-of-the-art LLM quantization performance, outperforming recent methods such as Quip#, QTIP, and PVQ. The results highlight
+the effectiveness of high-dimensional lattices for scalable, theoretically grounded
+model compression.
+1
+Introduction
+Quantization is a critical technique for compressing large language models (LLMs). Traditionally,
+this has been approached through scalar quantization, where individual weights are represented
+using fewer bits. While simple and widely adopted, classical results in rate–distortion theory
+(originating with Shannon) show that memoryless mappings are, in general, suboptimal: achieving
+the optimal distortion at a given rate typically requires coding over blocks rather than symbol-bysymbol mappings (Shannon, 1948; Shannon et al., 1959). Perhaps surprisingly, this even holds for
+completely independent and isotropically distributed sources, such as Gaussian vectors, where block
+coding strictly outperforms scalar methods in the rate-distortion trade-off (Gray & Neuhoff, 2002).
+Consequently, scalar quantization is fundamentally limited when targeting aggressive compression
+without significant accuracy loss.
+To overcome these limitations, vector quantization (VQ) (Gersho & Gray, 2012) encodes blocks of
+weights jointly. Concretely, a d-dimensional block represented by a b-bit index selects one codeword from a set of size 2b , yielding an average rate of b/d bits per weight. From a deep-learning
+practitioner’s perspective, this is akin to assigning a dedicated dtype to an entire block of weights
+rather than to each scalar entry: the block is stored as a single compact integer index instead of many
+∗ Qualcomm AI Research is an initiative of Qualcomm Technologies, Inc.
+Correspondence to: {touderaa,mart,pwhatmou,markusn}@qti.qualcomm.com.
+Preprint.
+independent scalars. A naive realization of this idea is to materialize the codebook explicitly and perform nearest-neighbor lookup among its 2b high-dimensional codewords. GPTVQ (Van Baalen et al.,
+2024) demonstrates that such unstructured VQ can be applied to LLMs; however, the explicit-table
+approach scales poorly with dimension d, because both storage and lookup costs grow exponentially
+with the vector dimensionality.
+This underscores a limitation of the classical theory: Shannon’s results establish the optimality of
+block coding in principle, yet offer no guidance on practical implementations. The key challenge,
+therefore, is to design VQ schemes that avoid an explicitly stored codebook and exhaustive nearestneighbor search, while still admitting large representable sets. A considerable body of research has
+explored how to impose structure on vector quantizers to avoid the prohibitive cost of unstructured
+nearest-neighbor search. Recent work on LLM quantization have exploited such structured representations, such as Quip# (Tseng et al., 2024a), which uses the E8 lattice; QTIP (Tseng et al., 2024b),
+which employs trellis-based constructions to scale to higher dimensions; and PVQ (van der Ouderaa
+et al., 2024), which uses flexible high-dimensional pyramids as quantization rules.
+The use of lattices for quantizing LLM weights was recently popularized by QuIP#, which employs
+the E8 lattice in eight dimensions. Together with the Leech lattice, these occupy a distinguished
+place in mathematics: E8 achieves optimal sphere packing in dimension 8, while the Leech lattice
+does so in dimension 24. These are the highest dimensions in which optimal lattice packings are
+known, proven only recently through breakthroughs in harmonic analysis and modular forms, work
+that earned Maryna Viazovska the 2022 Fields Medal (International Mathematical Union, 2022).
+Practical scalable VQ methods must deliver good rate–distortion performance on target distributions while enabling fast quantization and dequantization. To do so, it should support: (i) efficient
+nearest-neighbour search on the (implicit) quantization grid, (ii) a compact integer or bitstring representation of each quantized vector, and (iii) a fast mapping from this index back to its corresponding
+representative vector. All without explicitly storing the codebook in memory. Lastly, we find that
+matching the original norm in shape–gain can be viewed as a retraction onto a constant-norm manifold, which when paired with GPTQ, suggests a natural Spherical GPTQ interpretation in which
+error-feedback updates act primarily on directions rather than magnitudes.
+Our proposed method, Leech Lattice Vector Quantization (LLVQ), a codebook-free quantization
+framework built on the structure of the Leech lattice, satisfies all these criteria. LLVQ leverages
+the geometric structure of the Leech lattice to provide state-of-the-art vector quantization for large
+language models, delivering superior accuracy–model-size trade-offs. Specifically, our contributions
+are as follows:
+1. Extend codebook-free nearest neighbour algorithm of Adoul & Barth (1988) on the Leech
+lattice to allow indexing, enabling conversion to and from indices/bitstrings without materializing a codebook, required for actual compressed representations.
+2. Extend codebook-free nearest neighbour algorithm on the Leech lattice to allow angular
+search over union of Leech lattice shells, required for shape-gain Leech lattice quantization.
+3. Propose a fully parallelizable kernel for fast dequantization of spherically bounded Leech
+lattice points using fast modulo arithmetic.
+4. Spherical GPTQ: We show that the standard scale correction used in shape–gain quantization,
+when interleaved with GPTQ-style Hessian error feedback, is naturally interpreted as a
+(hyper)sphere-constrained variant of GPTQ on a product of spheres. We find that this is very
+effective for directional LLVQ codes, and allows for a strong Hadamard-free PTQ.
+5. Scientific findings on Gaussian source: establish that union of shells achieves lower angular
+distortion than using single shells (App. G), and demonstrate that Leech shape-gain codes
+can improve signal-to-noise over spherical shaping (App. H).
+LLVQ achieves state-of-the-art 2 bit per weight PTQ quantization of large language models, consistently surpassing AQLM, QuIP# and QTIP across perplexity metrics and downstream tasks on
+various common LLM models, such as from the Llama-2, Llama-3, Ministral-3 and Qwen-v3 architectures. In addition, the algorithm naturally allow a wide variety of bit-widths (unlike competing
+approaches, often relyng on techniques such as residual vector quantization RVQ (Tseng et al., 2024a)
+to increase bitrates). Further paired with Spherical GPTQ, LLVQ remains competitive even without
+Hadamard rotations, suggesting a practical route to rotation-free, low-latency PTQ. Altogether, the
+findings highlight high-dimensional lattice methods as a powerful path toward scalable, low-distortion
+compression of modern neural networks.
+2
+2
+The Leech Lattice
+In this work, we use the Leech lattice Λ24 as the foundation for our quantization codebook. Its
+exceptional symmetry, high minimum distance, and rich shell structure make it uniquely suited for
+constructing efficient, low-distortion spherical codes with fast encoding and decoding procedures.
+2.1
+Definition and Properties
+A lattice in Rn is a discrete
+Pnadditive subgroup generated by an integer linear combination of basis
+vectors b1 , . . . , bn : Λ = { i=1 ki bi | ki ∈ Z} . The Leech lattice Λ24 is a renowned 24-dimensional
+lattice, owing to its numerous optimal geometric properties. It achieves the densest and provably
+optimal sphere packing in 24 dimensions and exhibits a massive automorphism group (of size
+roughly 8.3 × 1018 ), reflecting a high degree of symmetry. Dense sphere packing is often cited as a
+desirable property for quantization because, under the standard high-rate assumption that the source
+is approximately uniform at the scale of the Voronoi cell. In addition, the Voronoi cell of Λ24 has an
+exceptionally low normalized second moment, further minimizing distortion under these second-order
+(quadratic) approximations. We note that normalizing Leech lattice vectors also produce remarkably
+uniform spherical codes, allowing high-performant finite bitrate quantization not just in Euclidean,
+but also in spherical geometry (e.g. shape-gain quantization, see subsection 2.2).
+Several equivalent constructions of Λ24 exist (see Conway & Sloane, 2013 for an authoritative
+reference). We adopt the formulation based on the extended binary Golay code, which provides
+an explicit coordinate representation of the lattice. The proposed neighbour search and indexing
+procedures operate directly in R24 while internally exploiting the Golay-derived structure. This
+avoids having to enumerate or materialize an astronomically large set of lattice points.
+2.2
+Finite Codes from Lattice Shells
+Lattices are infinite, highly structured point sets in Rn . While they provide a rich mathematical
+structure, quantization requires a finite subset, where the codebook must consist of a limited number
+of points so that each codeword can be represented using a fixed number of bits (just as integers form
+an infinite set, but any integer-based datatype must restrict its representable range). To transform a
+lattice into a practical finite representation, it is common to use spherical shaping, in which we retain
+only those lattice points whose Euclidean norm does not exceed a chosen radius.
+A useful property of many lattices, including the Leech lattice, is that their points naturally partition
+into shells: sets of lattice points lying at the same squared Euclidean norm. Consequently, these shells
+occur at discrete radii (of integer squared norm) and exhibit rich combinatorial structure that can be
+exploited for fast search and efficient enumeration. We now formalize the partitioning of the Leech
+lattice into shells. For each integer m ≥ 2, we define the m-th shell as
+Shell(m) = {v ∈ Λ24
+|
+∥v∥22 = 2m}.
+(1)
+The minimal squared norm of Λ24 is 4 (for m = 2). The disjoint shells partition the full lattice:
+∞
+M
+[
+[
+Λ24 =
+Shell(m), and define ball-cuts Λ24 (M ) =
+Shell(m).
+(2)
+m=2
+m=2
+up to squared norm M = 2m. Since shells are disjoint, the cardinality is a cumulative sum:
+M
+X
+N (M ) = |Λ24 (M )| =
+n(m), with n(m) = |Shell(m)|
+(3)
+m=2
+These shell sizes are the coefficients
+Table 1: Shell structure of the Leech lattice Λ24 .
+of the Leech lattice theta series
+√
+m Radius 2m Shell cardinality n(m) Cumulative count N (m) Bits / dim
+(Leech, 1967), but for our purposes
+2
+2
+196,560
+196,560
+0.75
+√
+they can be treated as fixed combina3
+16,773,120
+16,969,680
+1.042
+√6
+4
+2√ 2
+398,034,000
+415,003,680
+1.208
+torial quantities that can be precom5
+10
+4,629,381,120
+5,044,384,800
+1.375
+puted or tabulated. Since M controls
+.
+√
+26
+16,993,109,532,672
+280,974,212,784,720
+2.000
+the size of the bounded lattice subset, 13
+.
+√
+it can be thought of as a parameter
+19
+38
+1,104,550,081,689,600
+23,546,209,100,646,960
+2.292
+that governs both the bitrate and the
+effective fineness of the quantization grid. Table 1 reports the number of points per shell n(m),
+3
+cumulative number of points N (M ) together with the required bits per dimension ⌈log2 N (M )⌉/24
+needed to store an index identifying lattice points within the bounded set. An alternative way to
+construct a finite subset from a lattice, beyond spherical shaping, is the shape–gain approach (Sabin
+& Gray, 1982; Hamkins & Zeger, 2002), in which vector magnitudes and directions are quantized
+separately. The magnitude is handled by a standard scalar quantizer, while the direction is mapped to
+a spherical code, i.e., a finite set of points on the high-dimensional unit sphere. Such spherical codes
+can be constructed by normalizing all lattice points in one or more shells. For shape–gain, it is not so
+much the packing density of a lattice, but rather the uniformity of the constructed spherical code that
+determines the quantization performance. Interestingly, the Leech lattice excels on both fronts: it
+has exceptionally high packing density (Conway & Sloane, 2013), and its shells yield remarkably
+uniform spherical codes. In App. H, we compare spherical shaping with shape–gain quantization
+for Gaussian sources using the Leech lattice and find that both perform very well, with shape–gain
+achieving slightly improved rate–distortion in our setting, motivating its use.
+One may also wonder whether it is preferable to form a spherical code using individual shells or
+using a cumulative union of shells. We investigate this in App. G and find that using the union of
+shells up to m yields a more uniform spherical code, by a lower empirical angular error to the closest
+point per bitwidth, compared to using individual shells. We conjecture that this trend persists, and
+that cumulative unions of shells achieve strictly lower distortion than the rate–distortion at infinite
+rate limits. This motivated our use of cumulative shell unions in shape-gain.
+2.3
+Extended Golay Code construction of Λ24
+For efficient search in Λ24 , we follow (Adoul & Barth,
+1988) and use the classical construction of the Leech
+lattice from the extended Golay code (Conway &
+Sloane, 2013). This representation organizes the lattice as an implicit hierarchy of integer vectors. The
+extended Golay code G24 ⊂ F24
+2 is the unique binary
+code of size 4096, whose nonzero codewords have
+Hamming weights in {8, 12, 16, 24}.
+Table 2: Composition of lattice vectors
+grouped by equivalence class. For each class,
+the columns indicate the multiplicities of coordinates equal to ±7, ±6, . . . , ±0, describing
+the canonical coordinate pattern of vectors in
+that class. Shell cardinalities increase with m.
+m parity
+count ±8 ±7 ±6 ±5 ±4 ±3 ±2 ±1 ±0
+2 even
+1104 0
+0 0 0 2 0 0 0 22
+even
+97152 0
+0 0 0 0 0 8 0 16
+odd
+98304 0
+0 0 0 0 1 0 23 0
+3 even
+3108864 0
+0 0 0 1 0 8 0 15
+even
+5275648 0
+0 0 0 0 0 12 0 12
+odd
+98304 0
+0 0 1 0 0 0 23 0
+odd
+8290304 0
+0 0 0 0 3 0 21 0
+4 even
+170016 0
+0 0 0 4 0 0 0 20
+even
+48 1
+0 0 0 0 0 0 0 23
+even 46632960 0 0 0 0 2 0 8 0 14
+even
+777216 0
+0 1 0 0 0 7 0 16
+even 126615552 0 0 0 0 1 0 12 0 11
+even 24870912 0 0 0 0 0 0 16 0 8
+odd 24870912 0 0 0 1 0 2 0 21 0
+odd 174096384 0 0 0 0 0 5 0 19 0
+Vectors in Λ24 are first grouped by shell, and within
+shells, vectors share the same unordered multiset
+of absolute values form a class, represented by a
+canonical leader up to admissible permutations and
+sign choices. Each class is intrinsically even or
+odd (whether it is a subset of Leven or Lodd , defined
+shortly), determining the permissible coordinate permutations and sign assignments, dictated by
+the underlying Golay structure. Our proposed indexing scheme follows the same hierarchy. For
+example, the first shell contains 196,560 lattice points, of which the first 1,104 belong to the first
+class, consisting of vectors with two coordinates equal to 4 and twenty-two equal to 0 (see Table 2).
+The (nearest neighbour) quantization- and dequantization algorithms exploit the hierarchy to avoid
+explicit enumeration of lattice points.
+Integer-coordinate formulation.
+The Leech lattice can be defined as the union of:
+1
+L =L
+∪ Lodd ,
+Λ24 = √ Lint ⊂ R24 ,
+8
+a scaled union of two integer-valued sets which we call the even and odd cosets,
+
+
+
+
+(i) xi ≡ 1 (mod 2)
+(i) xi ≡ 0 (mod 2)
+
+
+
+
+
+mod 2 ∈ G24
+(x − 1)/2 mod 2 ∈ G24
+Leven = x ∈ Z24 (ii) (x/2)
+Lodd = x ∈ Z24 (ii) X
+X
+
+
+
+(iii)
+xi ≡ 0 (mod 8)
+(iii)
+xi ≡ 4 (mod 8)
+int
+even
+i
+(4)
+(5)
+i
+where the roles of the three constraints are:
+(i) Parity constraint: forces vector in even or odd coset.
+(ii) Golay constraint: ensures mod-2 reductions of halved vectors match codewords of G24 .
+(iii) Sum constraint: enforces the global congruence needed for the resulting lattice to be even.
+√
+and we write 1 = (1, . . . , 1) ∈ Z24 . With the 1/ 8 normalization, the lattice is even and unimodular.
+4
+2.4
+Class Structure and Leaders
+Each shell Shell(m) can be decomposed into different classes, where we define a class as a set of all
+lattice points obtainable from one another by the allowed permutations of coordinates and sign flips.
+Table 2 lists the classes in the first three shells of the Leech lattice, together with their cardinalities.
+For convenience, we select a single representative from each equivalence class under coordinate
+permutations; typically this is the point whose coordinates have been reordered so that their absolute
+values appear in a fixed canonical order. We refer to this representative as the leader. In the
+integer embedding, these leaders admit a compact combinatorial description: up to permutation of
+coordinates, each class is characterized by a multiset
+X
+{ ap11 , ap22 , . . . , apkk },
+pi = 24, where ai ∈ √18 Z
+(6)
+i
+Absolute coordinates ai and exponents pi fully specify vector coordinate compositions of each class.
+Even and Odd Classes Each class lies entirely in either Leven or Lodd , and this determines how its
+nonzero coordinates may be placed and signed. A leader fixes the multiset of absolute coordinate
+values and whether the class is even or odd. What remains unspecified is how those fixed coordinate
+values are placed across the 24 positions and which sign patterns are allowed. Given a Golay
+codeword c ∈ G24 , define
+F0 (c)={ i : ci =0 }, F1 (c)={ i : ci =1 }.
+(7)
+For even classes, admissible placements arise only from Golay codewords c whose Hamming weight
+matches the number of coordinates of the leader congruent to 2 (mod 4). For any such c, coordinates
+with xi ≡ 0 (mod 4) must lie in F0 (c), and those with xi ≡ 2 (mod 4) must lie in F1 (c), up to
+permutation. Signs of coordinates in F0 (c) are unrestricted because the 0 (mod 4) congruence
+is
+P
+invariant under sign flips. Signs in F1 (c) are constrained only by the global condition i xi ≡ 0
+(mod 8), which fixes the parity of the number of negative signs among the F1 (c) entries. Thus, even
+classes admit only those placements induced by compatible Golay codewords and a correspondingly
+restricted set of sign patterns. For odd classes, every codeword c ∈ G24 yields a valid placement. The
+congruence conditions then determine the coordinate types uniquely: positions in F0 (c) carry entries
+with xi ≡ 1 (mod 4), and positions in F1 (c) carry entries with xi ≡ 3 (mod 4). Consequently, the
+sign pattern is fixed by these congruences (up to an overall sign flip).
+2.5
+Subclass Counts and Class Cardinality
+The cardinality of each class follows directly from combinatorial coordinate placements, signs,
+and coordinate multiplicities. Fix a leader with condensed multiset {ap11 , . . . , apkk }. The number
+of lattice points in its class factorizes into: (a) the number A of Golay codewords c ∈ G24 that
+yield an admissible placement for this leader (odd classes have A = 4096; even classes have
+A ∈ {1, 759, 2576, 759, 1} depending on the required weight), (b) the number 2B of admissible sign
+assignments consistent with parity and the global mod–8 sum constraint, (c) the multinomial factor
+Q24! accounting for permutations of coordinates with identical absolute values, and (d) an additional
+i pi ! Q
+divisor j qj ! capturing permutations that act trivially because equal-valued coordinates fall within
+the same Golay subset F0 (c) or F1 (c). The class cardinality is A · 2B · Qk24! p ! · Q 1qj ! ..
+i=1
+3
+i
+j
+Leech Lattice Vector Quantization (LLVQ)
+We build upon the fast exact nearest neighbour search for single Leech lattice shells by Adoul & Barth
+(1988). This method generates candidates via leaders (the canonical absolute-value patterns) and
+uses Golay-derived placements, parity-constrained sign patterns, to rank dot products with the input.
+On a single shell, this dot-product ranking coincides with Euclidean ranking (see Sec. 3.1 below).
+We generalize and extend the algorithm in two important ways: (i) we enable nearest neighbour
+search over multiple Λ24 (m) shells, where candidate norms vary and Euclidean vs. angular scoring
+no longer coincide; and allow support for both Euclidean scoring (for spherical shaping) and angular
+scoring (for shape–gain), discussed in §3.1; and (ii) we introduce a bijective indexing mechanism
+aligned with the Leech lattice hierarchy (shells, classes, and local symmetries), yielding compact
+integer codes and exact reconstruction through the dequantizer (see §3.2, §A). Finally, we describe
+Spherical GPTQ, a norm-preserving GPTQ variant for directional codes like LLVQ (§3.3).
+5
+3.1
+Extending to Spherical Search in Λ24 (m)
+In the original single-shell setting of Adoul & Barth (1988), all candidates share the same norm so Euclidean and angular distances induce the same ordering: ∥x−v∥2 =∥x∥2 +∥v∥2 −2⟨x, v⟩ (fixed ∥v∥)
+Consequently, ranking by −⟨x, v⟩ is equivalent to minimizing ∥x−v∥. For LLVQ we generalize the
+search to multiple shells of Λ24 (m). Since candidate norms vary across shells the Euclidean vs. angular equivalence no longer holds. We add support for two metrics: Euclidean distance (for spherical
+shaping), and angular distance via cosine similarity (for shape–gain). This can be implemented by
+normalizing both the input and candidates, x̂=x/∥x∥ and v̂=v/∥v∥ and maximizing ⟨x̂, v̂⟩.
+3.2
+Indexing Scheme
+While nearest neighbour algorithm by Adoul & Barth (1988) introduced an elegant exact search
+algorithm over leaders, placements, and signs, it does not provide a bijective indexing scheme, which
+is required for quantization-based compression. For compression, each lattice vector must correspond
+to a unique integer index (or bitstring), and this mapping must be efficiently invertible. We therefore
+extend the procedure to allow indexing of Leech lattice vectors aligned with its described hierarchical
+structure. First, shells are ordered by increasing radius: the first 196,560 indices correspond to
+the first shell, the next 16,773,120 indices correspond to the second shell, and so on. Within each
+shell, we assign consecutive index ranges to the classes (e.g., based on cardinality or any other fixed,
+consistent ordering). Inside each class, the remaining degrees of freedom: permutations, sign flips,
+or other symmetries, are indexed locally. The local class index is combined with the shell and class
+indices through standard index linearization (as used when flattening a multidimensional array into a
+1-dimensional array). This yields a unique and invertible global index for every vector. The inverse
+mapping follows the usual unflattening procedure: integer division recovers the shell and class, and
+modulo recovers the index inside the class.
+We index vectors according to the natural hierarchy of shells, classes, and intra-class ordering.
+(1) Shell level
+Shells are ordered by increasing squared norm. Let n(m) = |Shell(m)| and
+P
+N (m) =
+ℓ≤m n(ℓ) be cumulative offsets. The global indices {0, . . . , N (2) − 1} enumerate
+Shell(2), the next {N (2), . . . , N (3) − 1} enumerate Shell(3), and so on.
+(2) Class level Within shell m, we fix a deterministic total order over its classes (e.g., lexicographic
+on leaders, then parity, then a fixed tie-break) and assign to each class a contiguous subrange whose
+length equals its cardinality. Per shell, leaders, class sizes, and cumulative offsets are stored solely to
+support dequantization (shell/class lookup and vector reconstruction from indices).
+(3) Local symmetry level Within each class, the local index is obtained by decomposing the integer
+into successive choices: first the Golay refinement, then the sign pattern, and finally the permutation
+coset. This is implemented by repeated modulo and integer-division operations.
+3.3
+Spherical GPTQ: A geometric interpretation of Scale-corrected Shape-Gain with GPTQ
+When LLVQ is used in a shape–gain regime, the quantizer primarily determines a vector direction,
+while magnitudes are handled by an explicit gain quantizer. In practice, shape–gain pipelines are
+often coupled with a scale-correction step (App. E): after quantizing the direction, the reconstruction
+is rescaled to minimize Euclidean distance with the original vector.
+We observe that, when this scale correction is interleaved with GPTQ-style Hessian error feedback,
+it admits a clean geometric interpretation: the gain reset is precisely a retraction onto a product of
+constant-norm manifolds (hypersphere). This yields a Spherical GPTQ viewpoint in which the greedy
+PTQ dynamics operate predominantly on directions. Concretely, given a block w and a candidate
+w̃ = Q(w), the gain reset can be written as
+ŵ = Π∥w∥ (w̃) :=
+∥w∥2
+w̃,
+∥w̃∥2
+(8)
+and GPTQ residuals are formed using ŵ rather than w̃. We refer to this combined procedure as
+Spherical GPTQ. The interpretation also enables a clean ablation showing that the Leech codebook
+and norm-preserving corrections each improve PTQ in isolation and are complementary when
+combined (further details and ablations in App. I).
+6
+3.00
+4
+SQNR and Retention on Gaussian Source
+2.75
+Distortion in SQNR (bits)
+2.50
+Shannon bound D * = 2 2R
+LLVQ/Leech (pareto shape-gain)
+LLVQ/Leech (spherical shaping)
+E8P/Quip#
+E8 (cubic)
+Uniform
+We evaluate quantization performance by generating i.i.d. sam2.25
+ples w ∼ N (0, 1) from a zero-mean, unit-variance Gaussian
+2.00
+distribution, applying the quantization scheme at different bi1.75
+trates, and measuring the resulting distortion. The distortion
+is computed as the mean squared error (MSE) between the
+1.50
+original and quantized samples. For n samples {wi }ni=1 and
+1.25
+quantizer q(·), we can obtain an unbiased estimate of the em1.00
+1.4 1.6 1.8 2.0 2.2 2.4 2.6 2.8 3.0
+pirical quantization error per weight
+Rate in bits
+n
+X
+1
+\
+[ =
+MSE
+∥wi − q(wi )∥22 /D, D = dim(wi ) (9) Figure 1: SQNRbits versus bitrate
+n i=1
+(bits/dim) on Gaussian source.
+
+[ . For an ideal Gaussian source, the Shannon rate–
+\ bits = − 1 log2 MSE
+and the empirical SQNR
+2
+distortion function gives the minimum achievable MSE at rate R as MSE∗ (R) = σ 2 2−2R . For
+our unit-variance source (σ 2 = 1), this becomes MSE∗ (R) = 2−2R . Using the same
+ convention
+for SQNR in bits, the optimal (Shannon) SQNR is SQNR∗bits (R) = − 12 log2 2−2R = R. Thus,
+following this convention, the Shannon limit for a Gaussian source corresponds to the straight line
+SQNR∗bits (R) = R (i.e., a y = x line) in the SQNR–versus–rate plot. To convert to the other common
+base-10 decibel (dB) unit, multiply SQNRbits with 20 log10 (2) ≈ 6.0206.
+Due to structural constraints, practical quantizers inevitably fall below the theoretical limit. Figure 1
+shows SQNR versus bitrate behavior on an idealistic Gaussian source. Among the evaluated methods,
+our LLVQ construction attains the highest empirical SQNR at each tested bitrate, consistently
+outperforming existing approaches and tracking the Shannon bound more closely than the baselines.
+\
+SQNRbits
+We quantify closeness to the Shannon limit by measuring retention: Ret(%) = SQNR
+∗ (R) ×100 with
+bits
+∗
+conveniently SQNRbits (R) = R, under our convention of measuring SQNR in bits.
+Table 3: Gaussian information retention at 2 bits/dim.
+As summarized in Table 3, the empirical SQNR and retention scores at
+R = 2 bits/dim reveal clear gaps in
+performance across quantizers. Uniform quantization performs worst, reflecting its known suboptimality in
+Gaussian sources, while structured lattice-based schemes such as cubically bounded E8 and E8P/Quip
+# achieve notably higher retention. Our LLVQ constructions achieve the best performance, achieving
+MSE and SQNR closest to the Shannon limit. This shows that LLVQ uses the available bitrate
+more efficiently, yielding substantially lower distortion on Gaussian inputs than existing lattice-based
+approaches.
+Method
+Uniform
+Lloyd-Max
+E8 (cubic)
+LLVQ/Leech [spherical shaping] (Ours)
+LLVQ/Leech [shape-gain] (Ours)
+Theoretical limit
+5
+Dim
+1
+1
+8
+24
+24
+-
+[
+MSE ↓
+0.15
+0.12
+0.103
+0.084
+0.078
+0.0625
+\
+SQNR (bits) ↑
+1.37
+1.53
+1.64
+1.79
+1.84
+2
+Ret (%) ↑
+69
+77
+82.0
+89.4
+92.1
+100
+LLM Quantization Results
+For empirical results, we compute (GPTQ-style) layer-wise Hessians on 6,100 sequences from
+DCLM-edu (Li et al., 2024; Allal et al., 2025), matching the calibration set size used in prior work
+(Tseng et al., 2024a). When finetuning is applied, we update only the input scales, scalars shared
+across rows, which add a negligible number of bits per weight and relatively little risk of overfitting.
+5.1
+PTQ Results (Own Pipeline)
+We begin by evaluating post-training quantization (PTQ) using a unified quantization pipeline
+enabling a strict apples-to-apples comparison across methods. Table 10 summarizes PTQ results
+on Llama-2 7B, Llama-3 8B, Ministral-3 8B, and Qwen-v3 4B and 8B under this setup. The gap
+between scalar baselines (RTN, GPTQ (Frantar et al., 2022), Quarot (Ashkboos et al., 2024)) and
+higher-dimensional VQ methods is immediately evident: naive 2-bit RTN yields extremely high
+perplexity and severe task degradation, while GPTQ and Quarot improve stability through Hessian
+curvature and Hadamard rotations, yet remain constrained by the limited representational capacity of
+1D quantization.
+7
+Table 4: Comparison with wider set of methods for quantizing Llama-v2 7B model using different
+quantization methods, evaluated by wikitext-2 (Wiki) perplexity at 4096 context length and downstream task performance (CSR and MMLU), comparing results in literature. LLVQ consistently
+outperforms standard vector quantization approaches in performance against bits per parameter (Bits).
+Method
+Baseline
+Quip#
+LLVQ (Ours)
+LLVQ (Ours)
+Quip
+OmniQ
+AQLM
+Quip#
+QTIP
+PV-tuning
+LLVQ (Ours)
+LLVQ (Ours)
+Details (from literature)
+(Ours)
+Tables 4 & 10 of Quip# paper
+[spherical shaping]
+[shape-gain, 2 bit gain]
+Table 3 of Quip# paper
+Table 3 of Quip# paper
+Tables 5 & 6 of QTIP paper
+Tables 5 & 6 of QTIP paper
+Tables 5 & 6 of QTIP paper
+Table 8 of PV-tuning paper
+[spherical shaping]
+[shape-gain, 2 bit gain]
+Finetuned
+No
+No
+No
+Yes
+Yes
+Yes
+Yes
+Yes
+Yes
+Yes
+Yes
+LM Eval
+acc
+acc/acc_norm
+acc
+acc
+acc
+acc
+not reported
+not reported
+not reported
+acc
+acc
+acc
+Wiki ↓
+5.11
+8.22
+7.61
+6.83
+6.93
+6.19
+5.86
+5.84
+5.60
+5.48
+BPW
+16
+2
+2
+2
+2
+2
+2.07
+2
+2
+2
+2
+2
+Arc-C ↑
+43.2
+32.5
+34.7
+35.5
+19.4
+21.6
+32.8
+35.2
+35.7
+38.4
+40.6
+39.8
+Arc-E ↑
+75.6
+42.8
+69.3
+69.8
+26.0
+35.2
+63.7
+65.3
+65.6
+71.2
+72.9
+72.9
+Llama-2 7B
+BoolQ ↑ Winogrande ↑
+79.3
+69.9
+62.3
+62.4
+67.5
+64.6
+73.0
+66.9
+54.6
+51.8
+57.5
+51.5
+74.8
+65.7
+75.4
+64.9
+75.9
+64.7
+66.7
+70.9
+65.1
+75.3
+66.3
+Hellaswag ↑
+57.1
+46.6
+49.7
+53.5
+52.5
+54.1
+PiQA ↑
+78.1
+71.2
+73.5
+75.2
+77.0
+75.5
+77.1
+Higher-dimensional approaches, such as Quip#, substantially reduce this gap. However, our LLVQ
+method, employing Leech-lattice-based 24-dimensional vector quantization, consistently achieves
+the strongest 2-bit performance across all metrics. Wikitext perplexity, MMLU accuracy, and CSR
+all show clear gains over Quip#, demonstrating that high-dimensional structured lattices provide
+markedly more efficient weight-space packing than both scalar and E8-based quantizers.
+5.2
+Spherical GPTQ and Hadamard-Free PTQ
+Following prior work (Ashkboos et al., 2024; Chee et al., 2023), we consider randomized Hadamard
+rotations on layer inputs/outputs, which often improve quantization but may require online application
+when not fusible into weights, increasing latency. We additionally evaluate Spherical GPTQ, a normpreserving GPTQ variant obtained by applying the standard shape–gain scale-corrections within the
+GPTQ loop (see Sec. I). Empirically, we find Spherical GPTQ substantially reduces the reliance on
+Hadamard/rotation preprocessing, enabling strong Hadamard-free (or Hadamard-reduced) PTQ for
+LLVQ (Table 5).
+Table 5: Sherical GPTQ interpretation and
+Hadamard-free PTQ: ablation with and without
+Hadamard-free PTQ. Table 5 summarizes Hadamard rotations, evaluated on Wikitext-2 peran ablation over (i) scalar integer baselines, plexity (PPL) and downstream tasks (CSR and
+(ii) E8P/Quip#, and (iii) LLVQ, under differ- MMLU). LLVQ remains competitive without rotaent preprocessing choices. Two trends emerge. tions when norm-preserving corrections are used,
+First, rotations strongly benefit scalar quantiza- indicating reduced reliance on online transforms.
+Llama-2 7B
+tion and low-dimensional codes, consistent with Method (no finetune)
+Dim BPW Hadamard
+Wiki ↓ MMLU ↑ CSR ↑
+1
+16
+5.12
+45.7
+70.4
+their limited representational flexibility. Second, Baseline
+Integer (GPTQ)
+1
+2
+No Rotation
+3411.6
+26.6
+39.7
+Integer
+(Quarot)
+1
+2
+Input
+41.87
+27.0
+41.7
+LLVQ remains competitive without rotations Integer
+1
+2
+Input + Output
+37.83
+26.1
+48.4
+8
+2
+No Rotation
+105.98
+24.8
+44.9
+when paired with the Spherical GPTQ interpreta- E8P
+E8P
+8
+2
+Input
+9.24
+31.0
+59.8
+(Quip#)
+8
+2
+Input + Output
+7.96
+30.5
+61.4
+tion: norm preservation eliminates the dominant E8P
+LLVQ [spherical shaping]
+24
+2
+No Rotation
+191.90
+24.0
+53.5
+[spherical shaping]
+24
+2
+Input
+6.80
+35.1
+65.4
+failure mode (radial drift), making Hadamard LLVQ
+LLVQ [spherical shaping]
+24
+2
+Input + Output
+7.61
+33.4
+62.1
+LLVQ
+[shape-gain,
+2
+bit
+gain]
+24
+2
+No
+Rotation
+7.27
+29.8
+61.5
+preprocessing far less critical. In particular, LLVQ [shape-gain, 2 bit gain] 24 2 Input
+6.90
+36.0
+63.6
+LLVQ shape–gain exhibits strong Hadamard- LLVQ [shape-gain, 2 bit gain] 24 2 Input + Output 6.83 34.9 64.6
+free PTQ behavior, indicating that sufficiently high-dimensional, low-angular-distortion codes can
+mitigate or even remove the need for online rotations.
+From a geometric perspective, the combination of (a) high-dimensional lattice-based directional
+quantization and (b) norm-preserving GPTQ updates yields an effectively (hyper-)Spherical PTQ
+procedure: quantization primarily induces angular error, while block norms are preserved and refined
+via closed-form scaling. We emphasize that Spherical GPTQ is not the only reason LLVQ outperforms
+baselines such as E8P/Quip# and QTIP, since even when we remove shape–gain completely and use
+standard (Euclidean) GPTQ, Table 5 shows that LLVQ still outperforms the E8 /Quip# codebook.
+This is expected: beyond its favourable spherical-code properties, the Leech lattice also provides a
+lower-distortion Euclidean quantization grid than E8 at comparable rates, so its advantage persists
+even without norm-preserving (spherical) corrections.
+5.3
+Comparison to Results in Literature
+In addition to the unified PTQ evaluation presented earlier, where all methods are assessed under the
+exact same pipeline for strict apples-to-apples comparison, Table 4 further broadens the analysis to
+include results previously reported in the literature. Although published baselines such as OmniQ,
+8
+Table 6: Comparison of performance after quantizing Llama-2, Llama-3, Ministral-3 and Qwen-v3
+language models using different quantization methods, evaluated by Wikitext-2 (Wiki) perplexity at
+4096 context length and downstream task performance (CSR and MMLU) on own consistent training
+pipeline. LLVQ consistently outperforms standard vector quantization approaches.
+Method (same pipeline)
+Baseline
+GPTQ + Rotation (Quarot)
+Quip#/E8P12
+QTIP (3INST)
+LLVQ [spherical shaping] (ours)
+LLVQ [shape-gain, 2 bit gain] (ours)
+LLVQ [shape-gain, 0 bit gain] (ours)
+Quip#/E8P12
+QTIP (3INST)
+LLVQ [spherical shaping] (ours)
+LLVQ [shape-gain, 2 bit gain] (ours)
+LLVQ [shape-gain, 0 bit gain] (ours)
+Finetuned
+No
+No
+No
+No
+No
+No
+Yes
+Yes
+Yes
+Yes
+Yes
+BPW
+2
+2
+2
+2
+2
+2
+2
+2
+2
+2
+2
+2
+Wiki↓
+5.11
+41.87
+7.96
+7.28
+7.61
+6.83
+6.48
+5.73
+5.50
+5.60
+5.48
+5.33
+Llama-2 7B
+MMLU↑ CSR↑
+45.7
+70.4
+27.0
+41.7
+30.5
+61.4
+34.2
+63.0
+33.4
+62.1
+34.9
+64.6
+35.4
+66.5
+30.6
+64.9
+36.9
+66.5
+35.8
+65.3
+37.3
+66.8
+38.0
+68.1
+Wiki↓
+5.75
+94.37
+12.25
+9.59
+11.49
+9.35
+8.50
+7.92
+7.28
+7.64
+7.29
+6.99
+Llama-3 8B
+MMLU↑ CSR↑
+65.5
+74.6
+25.2
+43.3
+40.5
+62.0
+50.1
+66.4
+41.9
+64.8
+48.7
+66.4
+52.6
+69.3
+48.1
+66.7
+53.5
+69.1
+47.8
+68.7
+53.4
+70.0
+55.7
+70.7
+Ministral-3 8B instruct
+Wiki↓ MMLU↑ CSR↑
+6.44
+65.1
+76.4
+41.22
+26.7
+44.4
+10.83
+49.6
+65.7
+8.96
+55.0
+71.6
+10.32
+50.2
+66.5
+8.56
+56.6
+71.3
+8.11
+58.4
+72.2
+7.54
+54.9
+70.6
+7.06
+56.7
+73.3
+7.34
+53.8
+70.5
+7.04
+57.6
+72.5
+6.83
+59.2
+73.0
+Wiki↓
+12.41
+280.7
+21.15
+17.04
+21.80
+15.54
+17.05
+10.52
+9.61
+10.13
+9.51
+9.26
+Qwen-3 4B
+MMLU↑ CSR↑
+70.2
+71.2
+26.3
+43.6
+48.6
+57.2
+57.4
+63.5
+50.5
+58.7
+59.3
+64.1
+60.7
+63.6
+52.9
+65.2
+59.5
+66.9
+54.9
+65.1
+60.9
+67.6
+62.8
+66.1
+Wiki↓
+8.99
+41.62
+12.80
+11.17
+12.20
+10.82
+10.19
+8.31
+7.82
+8.09
+7.79
+7.59
+Qwen-3 8B
+MMLU↑ CSR↑
+74.9
+74.0
+29.9
+47.8
+60.5
+67.0
+66.1
+71.1
+63.7
+68.7
+67.2
+69.9
+69.3
+70.2
+63.7
+70.1
+68.0
+72.8
+66.4
+71.5
+68.8
+72.6
+69.6
+72.3
+AQLM, Quip#, and QTIP may slightly differ in training conditions, calibration set composition, and
+dataset sizes, these comparisons remain highly meaningful performance across independent pipelines.
+Optionally, we incorporate a lightweight fine-tuning step that learns an element-wise multiplicative
+correction on the inputs of each linear layer, following (Tseng et al., 2024a); equivalently, this can
+be viewed as learning per-column scaling factors for the weight matrices. Because these scalars are
+shared across rows, the overhead is negligible (less than 0.001 bits per weight even in full 32-bit
+precision). We train only these scale parameters for a short run of roughly 52M tokens. This minimal
+adaptation reliably improves perplexity, MMLU, and CSR across quantization methods, acting as a
+lightweight alignment step.
+Notably, LLVQ maintains a clear advantage compared to the strongest results reported across the
+broader literature. Crucially, LLVQ without any fine-tuning is competitive, sometimes surpassing, the
+performance of the best baselines with fine-tuning. This despite that we use a very strict definition
+of “no fine-tuning” for our own method, meaning that all corrections arise solely from layer-local,
+Hessian-based updates derived from activation statistics, with no reliance on gradient updates, such
+as the inter-layer fine-tuning used in Quip# and QTIP, and without any end-to-end tuning of the
+quantized model. Overall, LLVQ achieves state-of-the-art performance in a strictly PTQ setting,
+outperforming methods that rely on additional fine-tuning for recovery. When fine-tuning is added
+(for LLVQ, only shared row-/column-wise scale terms), the performance gap widens further, yielding
+results close to the baseline model (2.5%–7.6% degradation in benchmark accuracies), pushing the
+frontier of practical LLM quantization into the ultra-low-bitrate regime of just 2 bits per weight.
+6
+Conclusion
+We introduced Leech Lattice Vector Quantization (LLVQ), a practical high-dimensional vector
+quantizer, grounded in the geometric and combinatorial structure of the Leech lattice. LLVQ provides
+an expressive and computationally efficient alternative to conventional scalar and low-dimensional
+vector quantizers. Our contributions include: (i) an extended shell-based search procedure supporting
+multi-shell codes, (ii) a fully invertible indexing scheme enabling codebook-free quantization and
+dequantization, and (iii) demonstrating Leech-lattice-based vector quantization of LLMs.
+Finally, we provided a geometric interpretation of combining shape–gain with scale-corrections and
+GPTQ-style corrections: we show the standard scale-correction used in shape–gain acts as a retraction
+onto a product of spheres, yielding a Spherical GPTQ viewpoint where the residual distortion is
+dominated by angular error. This perspective is particularly natural for spherical (directional) codes,
+which we show can also be constructed from the Leech lattice, and empirically demonstrate reduced
+sensitivity to Hadamard/rotation preprocessing enabling Hadamard-free PTQ, reducing or eliminating
+the need for online Hadamard transforms at inference time.
+Experimentally, LLVQ achieves state-of-the-art performance in both idealized and practical settings.
+On Gaussian sources, LLVQ realizes the highest SQNR among competing quantizers, achieving
+over 92% retention of the Shannon limit at 2 bits/dim. On all assessed large language models of the
+Llama-2 and Llama-3, Ministral-3, and Qwen-v3 model families, LLVQ consistently outperforms
+existing PTQ baselines such as AQLM, Quip# and QTIP across perplexity and downstream task
+performance. This shows that the theoretical benefits of high-dimensional lattices on Gaussian data
+translates to practical benefits for modern LLM compression.
+Overall, LLVQ demonstrates that high-dimensional lattices offer substantial benefits for modern
+neural network compression. We hope this work inspires further exploration of mathematically
+grounded quantization schemes for scalable and efficient large model deployment.
+9
+References
+Adoul, J.-P. and Barth, M. Nearest neighbor algorithm for spherical codes from the leech lattice.
+IEEE transactions on information theory, 34(5):1188–1202, 1988.
+Allal, L. B., Lozhkov, A., Bakouch, E., Blázquez, G. M., Penedo, G., Tunstall, L., Marafioti, A.,
+Kydlíček, H., Lajarín, A. P., Srivastav, V., et al. Smollm2: When smol goes big–data-centric
+training of a small language model. arXiv preprint arXiv:2502.02737, 2025.
+Ashkboos, S., Mohtashami, A., Croci, M. L., Li, B., Cameron, P., Jaggi, M., Alistarh, D., Hoefler,
+T., and Hensman, J. Quarot: Outlier-free 4-bit inference in rotated llms. Advances in Neural
+Information Processing Systems, 37:100213–100240, 2024.
+Bannai, E. and Sloane, N. J. Uniqueness of certain spherical codes. Canadian Journal of Mathematics,
+33(2):437–449, 1981.
+Chee, J., Cai, Y., Kuleshov, V., and De Sa, C. M. Quip: 2-bit quantization of large language models
+with guarantees. Advances in neural information processing systems, 36:4396–4429, 2023.
+Conway, J. H. and Sloane, N. J. A. Sphere packings, lattices and groups, volume 290. Springer
+Science & Business Media, 2013.
+Ericson, T. and Zinoviev, V. Codes on Euclidean spheres, volume 63. Elsevier, 2001.
+Frantar, E., Ashkboos, S., Hoefler, T., and Alistarh, D. Gptq: Accurate post-training quantization for
+generative pre-trained transformers. arXiv preprint arXiv:2210.17323, 2022.
+Gersho, A. and Gray, R. M. Vector quantization and signal compression, volume 159. Springer
+Science & Business Media, 2012.
+Gray, R. M. and Neuhoff, D. L. Quantization. IEEE transactions on information theory, 44(6):
+2325–2383, 2002.
+Hamkins, J. and Zeger, K. Gaussian source coding with spherical codes. IEEE Transactions on
+Information Theory, 48(11):2980–2989, 2002.
+International Mathematical Union. Fields medals 2022, 2022. URL https://www.mathunion.
+org/imu-awards/fields-medal/fields-medals-2022.
+Kabatiansky, G. A. and Levenshtein, V. I. On bounds for packings on a sphere and in space. Problemy
+peredachi informatsii, 14(1):3–25, 1978.
+Leech, J. Notes on sphere packings. Canadian Journal of Mathematics, 19:251–267, 1967.
+Li, J., Fang, A., Smyrnis, G., Ivgi, M., Jordan, M., Gadre, S., Bansal, H., Guha, E., Keh, S., Arora,
+K., et al. Datacomp-lm: In search of the next generation of training sets for language models.
+Advances in Neural Information Processing Systems, 37:14200–14282, 2024.
+Nagel, M., Amjad, R. A., Van Baalen, M., Louizos, C., and Blankevoort, T. Up or down? adaptive
+rounding for post-training quantization. In International conference on machine learning, pp.
+7197–7206. PMLR, 2020.
+Odlyzko, A. M. and Sloane, N. J. New bounds on the number of unit spheres that can touch a unit
+sphere in n dimensions. Journal of Combinatorial Theory, Series A, 26(2):210–214, 1979.
+Sabin, M. and Gray, R. Product code vector quantizers for speech waveform coding. In Globecom
+1982-Global Telecommunications Conference, volume 3, pp. 1087–1091, 1982.
+Shannon, C. E. A mathematical theory of communication. The Bell system technical journal, 27(3):
+379–423, 1948.
+Shannon, C. E. et al. Coding theorems for a discrete source with a fidelity criterion. IRE Nat. Conv.
+Rec, 4(142-163):1, 1959.
+Tseng, A., Chee, J., Sun, Q., Kuleshov, V., and De Sa, C. Quip#: Even better llm quantization with
+hadamard incoherence and lattice codebooks. arXiv preprint arXiv:2402.04396, 2024a.
+10
+Tseng, A., Sun, Q., Hou, D., and De Sa, C. M. Qtip: Quantization with trellises and incoherence
+processing. Advances in Neural Information Processing Systems, 37:59597–59620, 2024b.
+Tseng, A., Sun, Z., and De Sa, C.
+arXiv:2505.22988, 2025.
+Model-preserving adaptive rounding.
+arXiv preprint
+Van Baalen, M., Kuzmin, A., Koryakovskiy, I., Nagel, M., Couperus, P., Bastoul, C., Mahurin, E.,
+Blankevoort, T., and Whatmough, P. Gptvq: The blessing of dimensionality for llm quantization.
+arXiv preprint arXiv:2402.15319, 2024.
+van der Ouderaa, T. F., Nagel, M., Van Baalen, M., Asano, Y. M., and Blankevoort, T. The llm
+surgeon. arXiv preprint arXiv:2312.17244, 2023.
+van der Ouderaa, T. F., Croci, M. L., Hilmkil, A., and Hensman, J. Pyramid vector quantization for
+llms. arXiv preprint arXiv:2410.16926, 2024.
+11
+12
+A
+Dequantizer
+The dequantizer recovers a 24-dimensional integer vector from its global integer index:
+Dequantizer : {1, . . . , N (m)} → Lint (m) ⊂ Z24 .
+(10)
+Because the indexing is hierarchical, the inverse map of the dequantizer mirrors this structure and
+consists of a small number of inexpensive integer operations.
+1. Shell Identification. Given an index I, determine the shell by locating the unique k such that
+N (k) < I ≤ N (k + 1). This requires only a lookup in a small table of cumulative shell sizes. The
+shell-local index is Ishell = I − N (k).
+2. Class Identification. Each shell contains a fixed, precomputed list of classes with cumulative
+offsets C1 , C2 , . . . , CJ . The class index j satisfies Cj−1 < Ishell ≤ Cj , and the class-local index is
+Iclass = Ishell − Cj−1 .
+3. Unpacking local symmetries. Within a class, degrees of freedom factor into (i) a Golay refinement of cardinality A, (ii) a valid sign configuration with 2B possibilities, and (iii) a permutation coset
+encoded by a rank in its orbit. The class-local index is unflattened by modulo and integer-division:
+
+
+r = Iclass mod A,
+I ′ = ⌊Iclass /A⌋ , s = I ′ mod 2B , I ′′ = I ′ /2B ,
+(11)
+where r selects the Golay refinement, s selects the sign pattern, and I ′′ encodes the permutation rank.
+4. Reconstruction of the integer vector. Starting from the class leader, reconstruction proceeds in
+three conceptual stages while avoiding enumerations. First, the absolute-value pattern is rearranged
+by applying the permutation encoded by I ′′ , yielding the correct coordinate placement for the class.
+Next, signs are assigned in a manner consistent with the class constraints: for odd leaders, all 4096
+Golay codewords are admissible, and sign allocation follows the fixed 1 mod 4 versus 3 mod 4
+structure; for even leaders, only refinements of the appropriate Golay weight are allowed, and the
+sign vector must satisfy the Conway–Sloane parity and sum constraints. Finally, the Golay refinement
+r specifies the congruence class of (x − m1)/2 mod 2, thereby fixing the remaining binary degrees
+of freedom and completing the integer vector in Lint (m).
+5. Parallel Implementation (kernel). All components of the dequantizer, shell lookup, class
+lookup, and local symmetry unflattening, depend only on small static tables, integer prefix-sum scans,
+integer division and modulo, and local combinatorial reconstruction. There are no dependencies
+between vectors, no large memory accesses. Further, the procedure is therefore trivially parallelizable
+across blocks of 24-dimensional vectors and maps naturally to GPU execution (e.g., a CUDA kernel).
+13
+B
+Overall of Shape-gain Quantization Procedure with Hessian Corrections
+f ← W(l) , we process
+We quantize each layer in a sequential, block-wise manner. Starting from W
+input-channel blocks Q1 , . . . , Qm in a fixed left-to-right order. At step t, we apply shape–gain
+f :,Q by quantizing its directions and then
+quantization to the current (already corrected) block W
+t
+f :,Q −
+resetting the scale to match the original block norm. We form the GPTQ error E:,Qt = W
+t
+S
+Ŵ:,Qt , which is then propagated into the remaining, unprocessed columns R = u>t Qu using the
+f (rather than the original W)
+analytic Hessian correction derived in Sec. F.2. Using the current W
+is essential: it ensures that each subsequent block is quantized only after compensating for errors
+introduced earlier, so the procedure greedily minimizes the local quadratic proxy at every step while
+keeping already-quantized blocks fixed. Interestingly, the combination of resetting the scales which is
+standard in shape-gain quantization and GPTQ-like updates admits a simple geometric interpretation,
+the scale reset enforces a constant-norm constraint on each block, so quantization primarily induces
+angular (directional) error on a product of spheres. The subsequent Hessian-based correction then
+propagates this residual angular error through the local quadratic surrogate, yielding a GPTQ-style
+update that effectively operates on the hypersphere rather than in unconstrained Euclidean space (see
+Sec. I).
+Algorithm 1 Overall Shape–Gain Quantization with Hessian Corrections
+Require: Layer weights W(l) ∈ Rdout ×din , calibration inputs X ∈ RN ×din , block size b=24, direction quantizer Qshape (Leech), optional gain quantizer Qgain
+1: for each layer l do
+2:
+H ← N1 X⊤ X
+3:
+U ← chol(H−1 )⊤
+f ← W(l)
+4:
+W
+5:
+Partition {1, . . . , din } into blocks Q1 , . . . , Qm of size b (last may be smaller)
+6:
+for t = 1 to m do
+S
+7:
+Q ← Qt , R ← u>t Qu
+8:
+for each row i = 1 to dout (in parallel) do
+f i,Q
+9:
+v←W
+10:
+v̂ ← ∥v∥2 · Qdir (v/∥v∥2 )
+11:
+optionally: v̂ ← Qgain (∥v∥2 ) · Qdir (v/∥v∥2 )
+12:
+Ŵi,Q ← v̂
+13:
+end for
+f :,Q − Ŵ:,Q
+14:
+E:,Q ← W
+f
+15:
+W:,Q ← Ŵ:,Q
+16:
+if R ̸= ∅ then
+
+f :,R ← W
+f :,R − E:,Q U−1 UQR
+17:
+W
+QQ
+18:
+end if
+19:
+end for
+f
+20:
+W(l) ← W
+21: end for
+14
+C
+Efficient Implementation and CUDA Kernel
+C.1
+Timing results on NVIDIA with CUDA kernel
+We implement a fused CUDA kernel that performs both dequantization and dot product accumulation
+directly, avoiding materialization of the weight matrix and reduces memory traffic and improves
+throughput. This is especially important for autoregressive inference regime of large language models,
+where computation is typically memory-bound. We stick to the single shell M = 3 case for simplicity.
+Empirically, we observe that the fused LLVQ kernel achieves competitive performance on NVIDIA
+GPUs. The LLVQ kernel is faster than the FP16 matrix–vector baseline, demonstrating that the
+structured LLVQ representation can be evaluated efficiently without materializing the full weight
+matrix. While our current implementation is slightly slower than QTIP, LLVQ outperforms QTIP
+in terms of representation quality, as reflected by the perplexity and downstream evaluation results
+reported in the main paper.
+Remark. We emphasize that this work does not aim to make definitive claims about optimized
+runtime performance, since low-level kernel engineering and hardware-specific optimizations can
+likely further improve the runtime of our kernel implementations. Such optimizations are largely
+orthogonal to the main contribution of this paper, which focuses on the quality of the representation
+and its impact on perplexity and downstream metrics. Nevertheless, we include these timing measurements to demonstrate the feasibility of the approach and its compatibility with efficient fused
+implementations.
+Table 7: CUDA kernel runtime for fused dequantization with matrix–vector (matvec) products
+Shape
+FP16 matvec
+FP16 matvec
+LLVQ-FP16 (fused dequant + matvec)
+Kernel
+(4096×4096)·(4096×1)
+(4096×4104)·(4104×1)
+(4096×4104)·(4104×1)
+15
+Runtime
+16.3 µs
+17.69 µs
+11.94 µs (1.36/1.48× speedup)
+D
+Shape-Gain Quantization and Constructing Spherical Codes from Lattices
+An alternative to spherical shaping, where all lattice points within a prescribed radius are taken as the
+finite quantization grid, is shape–gain quantization (Sabin & Gray, 1982; Hamkins & Zeger, 2002;
+Gersho & Gray, 2012). In shape–gain, the magnitude of a vector (its “gain”) is quantized separately
+using a standard scalar quantizer, while its direction (its “shape”) is quantized using a spherical
+quantizer defined over a spherical code, i.e., a finite subset of points on the high-dimensional unit
+sphere. Although this approach is slightly more involved than spherical shaping, as it requires two
+quantizers rather than one, it can yield superior rate–distortion performance for Gaussian sources, as
+we demonstrate in App. H.
+More formally, shape–gain quantization considers (polar-)decomposing each vector into its shape
+(direction) and gain (magnitude). Any non-zero vector x ∈ Rn can be written as
+x = r u,
+r = ∥x∥ ∈ R, u = x/∥x∥ ∈ Sn−1 .
+(12)
+Quantization then treats r and u separately, so that the overall code becomes the Cartesian product of
+a scalar quantizer on R and a quantizer on the sphere Sn−1 . For Gaussian sources, this factorization
+is particularly appealing: the gain r follows a root chi-square distribution (since r2 ∼ χ2n ), which
+can be accurately quantized using an analytically tractable inverse CDF. The core design challenge
+therefore lies in constructing expressive, approximately uniformly distributed, and high-rate spherical
+codes, together with algorithms that efficiently map a vector to its nearest code point on the sphere
+and represent that point using a compact index.
+Spherical codes A spherical code is formally defined as a (d, N, s)-code: a collection of N points
+on the sphere S d−1 such that the inner product between any two distinct points is at most s. An
+optimal (d, N, s)-code is one for which no (d, N0 , s)-code with N0 > N exists. Among the most
+celebrated examples are the minimal vectors of the E8 and Leech lattices, which yield an (8, 240, 12 )code and a (24 196,560, 12 )-code, respectively. Their optimality was established by Kabatiansky &
+Levenshtein (1978); Odlyzko & Sloane (1979), and their uniqueness by Bannai & Sloane (1981).
+These spherical codes also solve the kissing number problem in their respective dimensions, achieving
+240 contacts in R8 and 196,560 in R24 (Ericson & Zinoviev, 2001; Conway & Sloane, 2013).
+Despite their optimality, the first shells of E8 and the Leech lattice contain too few points to serve
+as high-bitrate spherical codes: log2 (240)/8 ≈ 1 bit/dim for E8 and log2 (196,560)/24 ≈ 0.73
+bit/dim for the Leech lattice. Such bitrates are insufficient for practical neural network quantization,
+which typically operates in the 2–3 bits/dim or higher (up to 16) range. To obtain richer directional
+codebooks, we consider a normalized spherically bounded subset of the Leech lattice, i.e., the union
+of all lattice points within a chosen radius, which forms a dense spherical code after normalization.
+These multi-shell Leech-based codes serve as the foundation for our angular quantization scheme.
+Their geometric uniformity minimizes directional distortion, and their high density supports bitrates
+compatible with modern compression and quantization needs. When combined with an appropriate
+scalar quantizer for the gain, the resulting shape-gain quantizer performs well not only for ideal
+Gaussian sources but also for real-world neural network weight distributions.
+16
+E
+Quantizer/dequantizer block diagrams
+We quantize a vector w ∈ Rd using a mapping q : Rd → [1, N (m)], where the integer index
+range [1, N (m)] is sized such that log2 (N (m))/24 equals the desired bits per dimension. The
+quantizer output is iŵ = q(w), and the reconstruction is obtained via the dequantizer Dequantizer :
+[1, N (m)] → Rd , yielding ŵ = Dequantizer(iŵ ). This abstraction covers a family of encoders
+with geometric preprocessing (e.g., shaping or factorization) followed by index selection, and a
+corresponding inverse mapping at the decoder.
+Spherical shaping. Figure 2 depicts the spherical shaping variant based on a ball cut of the Leech
+lattice. The vector w is first projected into a spherical shaping region, typically the Euclidean ball
+B(0, R), and the index is selected by nearest-neighbor search over Λ24 ∩ B(0, R):
+iŵ = q(w) = arg
+min
+∥w − ci ∥22 ,
+ŵ = ciŵ .
+i: ci ∈Λ24 ∩B(0,R)
+This realizes high shaping efficiency while enforcing a finite-energy codebook.
+Figure 2: Spherical shaping: ball cut of the Leech lattice with nearest-neighbor selection over
+Λ24 ∩ B(0, R).
+Shape–gain. In the shape–gain framework, w = g s with g = ∥w∥2 and s = w/∥w∥2 ∈ Sd−1 .
+The independent variant in Fig. 3 applies separate quantizers to shape and gain,
+iŵ = q(w) = qshape (s), qgain (g) ∈ [1, N (m)],
+and the dequantizer reconstructs ŝ and ĝ and returns ŵ = ĝ ŝ. While computationally simple,
+independence may induce norm mismatch because angular errors perturb the effective magnitude.
+Figure 3: Shape–gain with independent quantization of shape s and gain g, producing an index in
+[1, N (m)] and reconstruction ŵ = ĝ ŝ.
+To mitigate this, Fig. 4 implements shape–gain with optimal scales (post-shape gain optimization).
+After selecting the shape index, the quantized direction ŝ is known;
+ the encoder computes
+γ ⋆ = ⟨w, ŝ⟩,
+iŵ = qshape (s), qgain|ŝ (γ ⋆ ) ∈ [1, N (m)],
+and the dequantizer mirrors this conditional mapping to obtain ĝ and reconstruct ŵ = ĝ ŝ. Unless
+stated otherwise, this shape–gain with optimal scales configuration is the one used in our main LLVQ
+experiments due to its superior rate–distortion behavior.
+Dequantizer. Given the integer index iŵ ∈ [1, N (m)], the dequantizer in Fig. 5 maps back to Rd
+by retrieving the appropriate representatives (lattice point or shape/gain codewords) and recombining
+them:
+Dequantizer : [1, N (m)] → Rd ,
+ŵ = Dequantizer(iŵ ).
+This guarantees consistency with the encoder’s shaping or factorization policy.
+17
+Figure 4: Shape–gain with optimal scales: post-shape gain optimization via a shape-conditioned gain
+quantizer.
+Figure 5: Dequantizer mapping the integer index iŵ ∈ [1, N (m)] to the reconstruction ŵ ∈ Rd .
+A detailed comparison between spherical shaping and shape–gain is provided in Appendix H. There,
+we found shape–gain to yield improved performance over spherical shaping, when using the Leech lattice; accordingly, we adopt the shape–gain with optimal scales scheme in our main LLVQ experiments
+unless explicitly noted otherwise.
+18
+F
+Algorithm specification
+F.1
+Optimal scales under shape–gain
+A key benefit of spherical (shape–gain) vector quantization is that the shape quantizer can be made
+scale-invariant: it depends only on direction. Concretely, let u = w/∥w∥2 and define a spherical
+quantizer q(w) ≡ q(u) whose codewords have fixed norm (e.g., ∥q(u)∥2 = 1). Then for any s > 0,
+
+
+
+
+sw
+w
+q(sw) = q
+=q
+= q(w),
+∥sw∥2
+∥w∥2
+i.e., q is invariant to positive rescalings.2 As a result, a scaled reconstruction of the form ŵ(β) =
+β q(w/β) simplifies (for β > 0) to
+ŵ(β) = β q(w),
+eliminating the need for a line search over β and yielding closed-form optimal scales.
+Optimal closed-form scale for weight-space error. With q := q(w) fixed, the scale minimizing
+the weight reconstruction error is
+q⊤ w
+β∗ = arg min ∥w − β q∥22 = ⊤ ,
+(13)
+β
+q q
+i.e., the projection of w onto its quantized shape q. In the group-wise case, where weights are
+partitioned into blocks wi , the same form applies per block:
+q(wi )⊤ wi
+βi∗ =
+.
+q(wi )⊤ q(wi )
+Optimal closed-form scales for activation-space (local output) error.
+columns wi ∈ Rdout and input x ∈ RG :
+G
+X
+Wx =
+wi x i .
+Consider a linear map with
+i=1
+c x = PG βi q(wi ) xi . Define
+Approximating wi ≈ βi q(wi ) yields W
+
+i=1
+A := q(w1 )x1 , . . . , q(wG )xG ∈ Rdout ×G ,
+b := W x ∈ Rdout .
+Then the optimal group-wise scales are the least-squares solution
+β∗ = arg min ∥b − Aβ∥22 = (A⊤ A)−1 A⊤ b,
+β
+(14)
+or, more robustly, with damping λ > 0:
+β∗ = (A⊤ A + λI)−1 A⊤ b,
+and for multiple calibration inputs one can stack the corresponding (A, b) pairs across samples and
+solve the resulting (regularized) least-squares problem.
+2 For s < 0, directions flip. If the codebook is antipodally symmetric (contains ±c), then one can also enforce q(−w) =
+−q(w). Otherwise we restrict to s > 0.
+19
+F.2
+Hessian-based corrections
+In post-training quantization, analytic correction steps are interleaved with quantization to compensate
+for errors introduced by already quantized weights by adjusting the remaining ones. Instead of full
+fine-tuning, these corrections rely on fast analytic solutions.
+Local Hessian Corrections (block / vector form) Consider a linear layer y = Wx and a quantized
+weight matrix Ŵ = q(W), with error ∆W = Ŵ − W. A standard local proxy objective (Nagel
+et al., 2020) is the expected output MSE
+
+
+
+Llocal = E ∥∆Wx∥22 = Tr ∆W Hin ∆W⊤ ,
+Hin = E[xx⊤ ].
+(15)
+In practice Hin is approximated by the empirical second moment H̃in = N1 X⊤ X from a calibration
+set X ∈ RN ×Din , which yields a Monte Carlo approximation that converges to the population
+objective as N → ∞ under i.i.d. sampling.
+P
+The loss decomposes over rows: Llocal = r ∆wr⊤ Hin ∆wr ,
+so each row can be optimized independently. For a single row, suppose we quantize a set of columns
+Q (possibly a block of size |Q| > 1) and treat the remaining columns as R. Partition the Hessian and
+the error accordingly:
+
+
+HQQ HQR
+Hin =
+,
+∆w = [∆wQ ; ∆wR ].
+HRQ HRR
+Holding ∆wQ fixed and minimizing ∆w⊤ Hin ∆w over ∆wR gives the analytic correction
+⋆
+∆wR
+= − H−1
+RR HRQ ∆wQ .
+Applied row-wise, this yields the matrix update (“:” denotes all rows)
+⋆
+⊤
+∆W:,R
+= − ∆W:,Q H−1
+RR HRQ
+⋆
+(equivalently ∆W:,R
+= − ∆W:,Q H−1
+QQ HQR under block identities).
+Efficient implementation via inverse-Hessian Cholesky (GPTQ-style). Let G = H−1
+in and
+compute an upper-triangular factor U such that G = U⊤ U (e.g., U ← chol(G)⊤ ). When processing
+columns left-to-right,
+at any step
+
+ where Q precedes R in the current ordering, U has the block
+UQQ UQR
+structure U =
+, and the GPTQ compensation for quantization error on Q can be
+0
+URR
+written without forming inverses as
+
+W:,R ← W:,R − E:,Q U−1
+E:,Q = W:,Q − Ŵ:,Q .
+QQ UQR ,
+This generalizes the scalar GPTQ/OPTQ update (Frantar et al., 2022) (|Q| = 1) to vector/block
+updates, and can be interpreted as a Schur-complement / conditioning step in the local quadratic.
+Question: Are local proxy objectives problematic? The local proxy objective above minimizes the
+expected layer-output distortion E∥(Ŵ−W)x∥22 using only the input second moment Hin = E[xx⊤ ]
+(Nagel et al., 2020). From a second-order perspective, this corresponds to a very coarse approximation
+of the global curvature of the end-to-end loss: (i) it effectively treats layers as decoupled (a blockdiagonal approximation across layers, ignoring cross-layer coupling and error propagation), and (ii)
+within each layer it retains only the input-side curvature while discarding loss-dependent outputside weighting and the effects of downstream nonlinearities. Equivalently, it can be viewed as a
+Kronecker-/Gauss–Newton-like surrogate that keeps Hin but replaces the output factor by an identity
+(or constant) term, thereby ignoring how sensitive different output directions are under the task loss.
+More faithful curvature surrogates that incorporate loss information and/or cross-layer interactions
+(e.g., approximations to the global Hessian or related second-order structure) can yield stronger compression performance, but typically require backward passes and higher calibration cost (van der Ouderaa et al., 2023; Tseng et al., 2025). Since our focus in this work is on the representation/quantizer
+rather than on increasingly powerful correction procedures, we evaluate all methods under the same
+local, GPTQ-like correction scheme (generalized to vector updates) to isolate gains attributable to
+the representation (Frantar et al., 2022). Global-Hessian-based corrections are orthogonal to our
+contribution, and combining them with our representation is a natural direction for future work
+(van der Ouderaa et al., 2023; Tseng et al., 2025).
+20
+G Question: Is it better to construct spherical codes from a single Leech shell
+or a union of shells?
+High–dimensional spherical codes derived from the Leech lattice can be constructed in multiple
+ways, depending on how lattice points are selected and normalized. In practice, two natural options
+arise: selecting points from a single Leech shell, or taking the union of multiple shells up to a radius
+threshold. Since these constructions differ in both cardinality growth and geometric diversity, it is not
+immediately clear which yields better angular uniformity per bit. Here, we empirically compare the
+two. Given a spherical code constructed from the Leech lattice in R24 , is it better (in terms of angular
+uniformity per bit) to take a single shell m or to take the union of all shells up to m?
+For a finite set of unit vectors C ⊂ S23 , we define:
+bits = log2 |C|,
+q(x) = arg min arccos(x⊤ y)/π,
+y∈C\{x}
+Angular distance to closest point D(x, q(x))
+where q(x) is the nearest neighbor of x in C under angular distance. We measure angular distance
+DS23 : R24 × R24 → [0, 1], shorthand D, between a point and its closest radial neighbour:
+D(x, q(x)) = arccos(x⊤ q(x))/π,
+the angular distance between x and its nearest neighbor. We report the distribution of D(x, q(x))
+after sampling x from a radially uniform source (such as x ∼ N (0, I) normalized to unit norm).
+0.105
+Empirical spherical uniformity of codes
+0.100
+0.095
+0.090
+0.085
+0.080
+0.075
+Leech, just shell(m)
+Leech, union shell(:m)
+E8P12
+0.070
+0.065
+1.6
+1.7
+1.8 1.9 2.0 2.1
+Bits per dimension log2(N)/d
+2.2
+2.3
+Figure 6: Empirical angular separation vs. rate. For each code, we show the distribution over
+nearest–neighbor angle against bits per dimension log2 (N )/d. The two Leech-based constructions
+are traced by varying m (single shell m vs. union 1:m). We compare to E8P12 and find that it lies
+above the Leech curves at the same bits (worse angular separation), while between the Leech variants
+the union has slightly superior angular distance.
+We evaluate three code families as a function of bits: (1) Leech (single shell m), i.e., points from a
+single Leech shell projected to the unit sphere; (2) Leech (union up to m), i.e., the cumulative union
+of shells 1:m, all normalized to unit norm; and (3) the E8P12 product code for reference, normalized
+to the unit sphere and stacked three times to allow comparison in 24 dimensions. Figure 6 shows
+violin plots of the resulting distributions over D24 (x, q(x)) versus bits for these three constructions.
+Empirically, we find that both Leech constructions, single shell m and union up to shell m, perform
+similarly, with the union exhibiting slightly better code quality per bit as measured by angular
+uniformity.
+Key finding 1: Union of shells provide lowest angular distortion. Our empirical results indicate
+that spherical codes formed by normalizing a union of Leech lattice shells yields a slightly better
+Gaussian rate–distortion curves compared to forming spherical codes from individual Leech lattice
+shells. We therefore adopt this approach in our method and recommend doing the same.
+Key finding 2: Single shell provides a simpler algorithm. Although a union of shells results
+in slightly lower angular distortion, the difference between the two is small. From a hardware
+perspective, however, using a single shell offers significant advantages. In particular, a constant
+norm implies a fixed scaling between dot products, eliminating the need to rescale intermediate dot
+product results before aggregation (as in group-wise or block quantization), along with its associated
+complications.
+21
+H
+Question: which has lowest distortion: ‘spherical shaping’ or
+‘shape–gain’?
+We consider two natural ways to construct a finite representation from a finite set of spherically
+bounded Leech lattice points (or from a single lattice shell), namely spherical shaping, which uses
+the unnormalized points directly, and shape–gain, which separates direction and magnitude via a
+projected spherical code for shape and a scalar gain code. Define Cspherical-shaping = Λ24 (m), the set
+of all lattice points in Λ24 whose squared norm is at most m. We keep every lattice point inside a
+ball, and the resulting codebook directly inherits both its directions and its radii from the geometry
+of Λ24 , up to a channel-wise or global scale. Intuitively, this is a very simple construction: one
+hyperparameter m determines both how far the code extends in radius and how many points it
+contains. The tradeoff between shape and gain is fixed implicitly by the lattice itself.
+For shape–gain, we instead separate a vector into its magnitude and direction, x = r u with u =
+x/∥x∥ and r = ∥x∥, and quantize these two pieces independently. Formally, define the shape code
+Cshape = { x/∥x∥ : x ∈ Λ24 (m) }, i.e., lattice points normalized to lie on the unit sphere, which gives
+a dense spherical code on S 23 . The gain is represented by a scalar gain code Cgain (e.g., matched to
+a χ24 distribution for Gaussian sources). The full shape–gain code is then Cshape-gain = { r̂ û : û ∈
+Cshape , r̂ ∈ Cgain } = Cgain × Cshape . Intuitively, spherical shaping uses the raw lattice: you pick a
+lattice vector and both its direction and its length are “baked in.” In contrast, shape–gain forces every
+codeword direction to live on the sphere (from the projected lattice) and assigns its radius explicitly
+through the gain quantizer.
+Because shape–gain has two components, it requires a choice of how to allocate bits between the
+direction (shape) part and the radius (gain) part. High-resolution theory provides a useful heuristic:
+in n dimensions, about 1/n of the total bits should be devoted to gain, meaning that for n = 24
+one should allocate roughly 1/24 of the rate to Cgain and the remainder to Cshape . This gives a
+principled starting point and greatly reduces the effective search over hyperparameters. In contrast,
+the spherically bounded code Cspherically-bounded = Λ24 (m) has only one hyperparameter m, which
+makes it easier to sweep but less expressive: it cannot optimize radius resolution independently of
+directional resolution.
+We therefore compare these two constructions empirically under matched rate budgets: (i) the
+spherically bounded approach using Cspherically-bounded = Λ24 (m), and (ii) the shape–gain approach
+using Cshape-gain = Cgain × Cshape , where Cshape = {x/∥x∥ : x ∈ Λ24 (m)} and Cgain is a χ24 -matched
+scalar quantizer with approximately 1/24 of the available bits. This allows us to isolate the effect of
+separating radius and direction from the effect of simply using a spherically truncated lattice.
+Method
+Leech (spherical bounding)
+Leech (shape-gain)
+Leech (shape-gain)
+Leech (shape-gain)
+Leech (shape-gain)
+Code
+Λ24 (13)
+norm(Λ24 (13)) + 0 χ-gain bits
+norm(Λ24 (12)) + 1 χ-gain bits
+norm(Λ24 (11)) + 2 χ-gain bits
+norm(Λ24 (10)) + 4 χ-gain bits
+2.00000 + 0.00000
+1.95833 + 0.04167
+1.91667 + 0.08333
+1.83333 + 0.16667
+Bits/dim
+2.0
+2.0
+2.0
+2.0
+2.0
+[
+MSE
+0.084
+0.085
+0.078
+0.080
+0.085
+\
+SQNR (bits)
+1.787
+1.782
+1.843
+1.825
+1.780
+Ret(%)
+89.37
+89.12
+92.14
+91.24
+89.01
+Table 8: Comparison between spherical shaping and shape–gain quantization at a fixed budget of 2
+bits/dim. For shape–gain we vary the allocation between directional (shape) bits and radial (gain) bits
+while keeping the total rate fixed.
+Taken together, the results in Table 8 reveal several consistent trends regarding the relative behaviour
+of spherical shaping and the shape–gain construction at a fixed rate of 2 bits/dim. In particular,
+although spherical shaping provides a clean geometric baseline, the shape–gain decomposition offers
+clear advantages in both distortion and retention.
+• Key finding 1. Shape–gain can improve performance over spherical shaping.
+• Key finding 2. The 1/n gain-bit heuristic is reasonable but not always optimal at finite rate.
+High-resolution theory in n dimensions suggests allocating approximately 1/n of the bits to
+the gain; for n = 24 this corresponds to 2 gain bits (0.083 bits/dim), whereas our empirical
+optimum is 1 gain bit (0.041 bits/dim).
+• Key finding 3. For the Leech-lattice shape–gain code at 2 bits/dim, we recommend using 1
+or 2 gain bits per vector of length 24 (0.041-0.08333 bits/dim), though practitioners should
+consider running similar sweeps when targeting other bitrates to obtain the best quantization
+performance.
+22
+I
+Spherical GPTQ and Rotation/Hadamard-free PTQ
+This appendix provides full derivations and pseudocode for Spherical GPTQ, which is introduced
+in the main paper in subsection 3.3. Applying vector or shape–gain quantization inside GPTQ
+immediately raises a practical question: what do we do with magnitudes? Given a weight block (or
+row/column vector) w, a shape–gain view decomposes it into a direction and a gain, w = su with
+u ∈ Sd−1 and s = ∥w∥2 . After quantizing the direction (the “shape”), there are multiple reasonable
+choices for the gain before also quantizing it: (i) keep the original gain (s = ∥w∥2 ), (ii) choose s to
+minimize the post-quantization MSE (optionally Hessian-weighted), and (a) quantize s immediately
+per GPTQ block, or (b) keep s in high precision during GPTQ and only quantize/solve for it after
+all blocks are processed. While these choices are often treated as engineering details, in a Hessianaware procedure like GPTQ they change the effective update rule: the residual corrections depend
+on the magnitude of previously-quantized blocks, hence different gain policies induce different
+error-feedback dynamics.
+Vector GPTQ (Euclidean) Generalizing GPTQ to vector quantization can be viewed as approximately solving, block-by-block or coordinate-by-coordinate,
+1
+min (w − ŵ)⊤ H(w − ŵ),
+(16)
+ŵ∈C 2
+by greedily quantizing a subset of coordinates/blocks and propagating the resulting error to the
+remaining ones using a Cholesky factor of H −1 . Algorithm 1 (Vector GPTQ) instantiates this
+Euclidean mechanism: after quantizing the current coordinate (or vector chunk), the residual is
+updated by a Hessian-preconditioned correction on the yet-unquantized coordinates.
+When the quantizer Q is primarily directional (e.g., shape–gain codes or lattice-based VQ used
+as a spherical code), the Euclidean GPTQ inner loop can exhibit an important interaction with the
+Hessian-weighted error-feedback updates. Although quantization always induces both angular and
+radial error, we empirically find that the radial component can become disproportionately large across
+greedy block steps.
+Spherical GPTQ (Riemmanian) Motivated by the standard “gain reset” step in classical shape–
+gain quantization, where one quantizes direction and then matches the original norm, we introduce a
+simple drop-in modification to the GPTQ loop: after quantizing a block, we retract the candidate
+back to the original constant-norm manifold (keeping high-precision), preserving direction while
+eliminating norm error. For a vector w and its quantized candidate w̃ = Q(w), the spherical retraction
+is
+∥w∥2
+w̃.
+(17)
+ŵsph = Π∥w∥ (w̃) :=
+∥w̃∥2
+In our block setting, quantization is performed row-wise on each row-block Wi,B ∈ R|B| , and we
+apply the same retraction per row:
+∥Wi,B ∥2
+Ŵi,B =
+W̃i,B .
+∥W̃i,B ∥2
+Geometrically, equation 17 is a retraction onto a product of spheres (one sphere per row-block),
+turning the otherwise Euclidean GPTQ inner loop into a Riemannian step: quantization selects a
+direction (a point in the tangent space proxy), and the retraction maps it back onto the fixed-norm
+manifold. This motivates the name Spherical GPTQ. Importantly, the retraction is codebook-agnostic:
+any quantizer that produces a candidate w̃ can be followed by Π∥w∥ (·) as a drop-in modification.
+Operationally, this corresponds to keeping gains in high precision during the GPTQ loop: we quantize
+primarily directions, set the block norm to match the original, and then compute the GPTQ error using
+the retracted weights. Concretely, for each block B we quantize to obtain R̃:,B , retract row-wise to
+R:,B as above, form the residual E:,B = W:,B − R:,B , and propagate this residual to the remaining
+blocks using the standard GPTQ correction.
+After all blocks are quantized (directions fixed), we optionally refine magnitudes by solving for
+optimal gains (group scales) in closed form. The post-processing step in Algorithm 2 forms, for each
+row i, a small linear system over blocks with
+⊤
+⊤
+Mi,pq = Ri,Bp HBp Bq Ri,B
+,
+ri,p = Ri,Bp HWi,:
+,
+q
+23
+and solves Mi si = ri , followed by Ri,B ← si,B Ri,B . Conceptually, this computes the Hessianweighted best gains given fixed directions: we set directions via (spherical) GPTQ, then perform a
+single global gain update at the end.
+I.1
+Pseudocode for Vector GPTQ (Euclidean) and Spherical GPTQ (Riemmanian)
+Algorithm 2 Vector GPTQ (Euclidean)
+Require: W ∈ Rk×d , SPD H ∈ Rd×d , blocks Q1 , . . . , Qm (processing order), quantizer Q
+1: U ← chol(H−1 )⊤
+▷ H−1 = U⊤ U, U upper-triangular
+f ←W
+2: W
+3: for t = 1 to m do
+S
+4:
+Q ← Qt , R ← u>t Qu
+f :,Q )
+5:
+Ŵ:,Q ← Q(W
+f
+6:
+E:,Q ← W:,Q − Ŵ:,Q
+f :,Q ← Ŵ:,Q
+7:
+W
+8:
+if R ̸= ∅ then
+
+f :,R ← W
+f :,R − E:,Q U−1 UQR
+▷ right-side triangular solve in UQQ
+9:
+W
+QQ
+10:
+end if
+11: end for
+f
+12: return Ŵ ← W
+Algorithm 3 Spherically Projected GPTQ with Group-scales (Riemannian)
+Require: W ∈ Rk×d , SPD H ∈ Rd×d , blocks Q1 , . . . , Qm , quantizer Q, damping λ ≥ 0
+1: U ← chol(H−1 )⊤
+f ←W
+2: W
+3: for t = 1 to m do
+S
+4:
+Q ← Qt , R ← u>t Qu
+f :,Q )
+f :,Q ← ∥W:,Q ∥F Q(W
+5:
+W
+f
+∥Q(W:,Q )∥F
+f :,Q
+E:,Q ← W:,Q − W
+if R ̸= ∅ then
+
+f :,R ← W
+f :,R − E:,Q U−1 UQR
+8:
+W
+QQ
+9:
+end if
+10: end for
+▷ Final per-row block scale refinement in the Hessian metric
+11: for i = 1 to k do
+f i,Q HQ Q W
+f⊤
+12:
+Mi [p, q] ← W
+∀ p, q ∈ {1, . . . , m}
+p
+p q
+i,Qq
+⊤
+f
+13:
+ri [p] ← Wi,Q HQ ,: W
+∀ p ∈ {1, . . . , m}
+6:
+7:
+p
+p
+i,:
+si ← (Mi + λI)−1 ri
+for p = 1 to m do
+f i,Q ← si [p] W
+f i,Q
+16:
+W
+p
+p
+17:
+end for
+18: end for
+f
+19: return Ŵ ← W
+14:
+15:
+24
+I.2
+Ablation: Ablating need for Hadamard rotations under Spherical GPTQ
+Table 9: Extended ablation study with and without Hadamard rotations, evaluated on wikitext-2
+perplexity (PPL) and downstream tasks (CSR and MMLU). LLVQ consistently outperforms standard
+VQ approaches in performance against bits per weight (BPW).
+Method (all results in this table are without finetuning)
+Baseline
+Integer (GPTQ)
+Integer (Quarot)
+Integer
+E8P
+E8P
+E8P (Quip#)
+LLVQ [spherical shaping]
+LLVQ [spherical shaping]
+LLVQ [spherical shaping]
+LLVQ [spherical shaping] (forced angular correction)
+LLVQ [spherical shaping] (forced angular correction)
+LLVQ [spherical shaping] (forced angular correction)
+LLVQ [shape-gain w/ 2 bit gain] (forced Euclidean correction)
+LLVQ [shape-gain w/ 2 bit gain] (forced Euclidean correction)
+LLVQ [shape-gain w/ 2 bit gain] (forced Euclidean correction)
+LLVQ [shape-gain w/ 2 bit gain]
+LLVQ [shape-gain w/ 2 bit gain]
+LLVQ [shape-gain w/ 2 bit gain]
+Dim
+1
+1
+1
+1
+8
+8
+8
+24
+24
+24
+24
+24
+24
+24
+24
+24
+24
+24
+24
+BPW
+16
+2
+2
+2
+2
+2
+2
+2
+2
+2
+2
+2
+2
+2
+2
+2
+2
+2
+2
+Hadamard
+No Rotation
+Input
+Input + Output
+No Rotation
+Input
+Input + Output
+No Rotation
+Input
+Input + Output
+No Rotation
+Input
+Input + Output
+No Rotation
+Input
+Input + Output
+No Rotation
+Input
+Input + Output
+Effective
+Correction
+GPTQ
+GPTQ
+GPTQ
+GPTQ
+GPTQ
+GPTQ
+GPTQ
+GPTQ
+GPTQ
+Spherical GPTQ
+Spherical GPTQ
+Spherical GPTQ
+GPTQ
+GPTQ
+GPTQ
+Spherical GPTQ
+Spherical GPTQ
+Spherical GPTQ
+Wiki ↓
+5.12
+3411.6
+41.87
+37.83
+105.98
+9.24
+7.96
+191.90
+6.80
+7.61
+6.90
+6.70
+6.75
+13.17
+7.28
+7.31
+7.27
+6.90
+6.83
+Llama-2 7B
+MMLU ↑ CSR ↑
+45.7
+70.4
+26.6
+39.7
+27.0
+41.7
+26.1
+48.4
+24.8
+44.9
+31.0
+59.8
+30.5
+61.4
+24.0
+53.5
+35.1
+65.4
+33.4
+62.1
+37.4
+63.8
+35.1
+65.4
+36.9
+63.8
+26.5
+58.5
+34.1
+62.8
+35.3
+62.8
+29.8
+61.5
+36.0
+63.6
+34.9
+64.6
+Empirically, we find that:
+1. Key finding 1. Spherical GPTQ can improve results over Euclidean GPTQ. Spherical
+GPTQ serves as a simple drop-in modification to standard GPTQ that improves quantization
+quality by explicitly removing radial error through norm preservation. By projecting
+quantized vectors back onto the constant-norm manifold, it ensures that residual corrections
+focus on the most relevant degrees of freedom. Empirically, this can lead to improved
+performance across quantizers without requiring changes to the underlying codebook,
+demonstrating that spherical projection itself is a robust and broadly applicable enhancement
+to GPTQ.
+2. Key finding 2. Spherical GPTQ is most effective with low angular distortion codes.
+Empirically, we find that quantizers with low angular distortion (such as LLVQ) achieve
+the best overall performance. Notably, improvements correlate more strongly with reduced
+angular distortion than with low MSE under a Gaussian source model. We find that allocating
+bits to gain becomes largely unnecessary: capacity is better spent entirely on encoding
+directions. We observe an the empirical shift from using explicit gain quantization (e.g., 2bit gains under Euclidean GPTQ) to effectively zero-bit gains under Spherical GPTQ, since
+norm preservation combined with low angular distortion makes additional gain resolution
+redundant.
+3. Key finding 2. LLVQ outperforms under both Euclidean GPTQ and Spherical GPTQ.
+LLVQ achieves the best accuracy–compression trade-offs compared to baselines regardless
+of whether the correction step is Euclidean (standard GPTQ) or spherical, indicating that its
+gains stem from the representation rather than a particular correction heuristic. The strong
+results under forced mismatched corrections further suggest that LLVQ is robust to the
+specific correction dynamics used.
+4. Key finding 3. Diminishing returns from Hadamard rotations. With spherical corrections, the incremental benefit of Hadamard preprocessing is substantially reduced: once
+radial errors are eliminated and the residual updates focus on directions, the remaining
+distortion is dominated by the intrinsic angular resolution of the codebook rather than by
+coordinate anisotropy that rotations would mitigate.
+5. Key finding 4. Bit allocation shifts toward directions (“0-bit gains”). When the underlying quantization grid has low angular distortion (e.g., strong vector/lattice codes), spherical
+GPTQ makes allocating bits to gains less attractive. In this regime, we observe that the
+optimal shape–gain budget shifts from explicit gain quantization (e.g., “2-bit gains”) toward
+effectively no gain bits: all capacity is used to encode directions, while magnitudes are
+handled by the high-precision spherical constraint during GPTQ and a single closed-form
+Hessian update afterward.
+25
+J
+Additional results on smaller Llama-3.2 1B and Llama-3.2 3B models
+Table 10: Comparison of performance after quantizing smaller Llama-3.2 1B and Llama 3.2 3B
+language models using different quantization methods, evaluated by Wikitext-2 (Wiki) perplexity at
+4096 context length and downstream task performance (CSR and MMLU) on own consistent training
+pipeline. LLVQ consistently outperforms standard vector quantization approaches.
+Method (same pipeline)
+Baseline
+GPTQ + Rotation (Quarot)
+E8P/Quip# (Euclidean GPTQ)
+E8P (+Spherical GPTQ)
+LLVQ (spherical shaping, Euclidean GPTQ) (ours)
+LLVQ (spherical shaping, Spherical GPTQ) (ours)
+LLVQ (shape-gain w/ 0 bit gain, Euclidean GPTQ) (ours)
+LLVQ (shape-gain w/ 0 bit gain, Spherical GPTQ) (ours)
+LLVQ (shape-gain w/ 2 bit gain, Euclidean GPTQ) (ours)
+LLVQ (shape-gain w/ 2 bit gain, Spherical GPTQ) (ours)
+E8P/Quip#
+LLVQ (spherical shaping, Euclidean GPTQ) (ours)
+LLVQ (spherical shaping, Spherical GPTQ) (ours)
+LLVQ (shape-gain w/ 0 bit gain, Euclidean GPTQ) (ours)
+LLVQ (shape-gain w/ 0 bit gain, Spherical GPTQ) (ours)
+LLVQ (shape-gain w/ 2 bit gain, Euclidean GPTQ) (ours)
+LLVQ (shape-gain w/ 2 bit gain, Spherical GPTQ) (ours)
+Finetuned
+No
+No
+No
+No
+No
+No
+No
+No
+No
+Yes
+Yes
+Yes
+Yes
+Yes
+Yes
+Yes
+BPW
+2
+2
+2
+2
+2
+2
+2
+2
+2
+2
+2
+2
+2
+2
+2
+2
+2
+Hadamard
+Input + Output
+Input + Output
+Input + Output
+Input + Output
+Input + Output
+Input + Output
+Input + Output
+Input + Output
+Input + Output
+Input + Output
+Input + Output
+Input + Output
+Input + Output
+Input + Output
+Input + Output
+Input + Output
+Input + Output
+26
+Wiki↓
+12.14
+1158.7
+38.07
+24.21
+25.36
+23.76
+47.78
+21.36
+26.85
+23.08
+16.67
+14.25
+14.18
+16.92
+13.66
+14.94
+14.42
+Llama-3.2 1B
+MMLU↑ CSR↑
+46.2
+61.8
+24.2
+36.9
+26.4
+49.4
+31.29
+52.1
+33.1
+53.1
+30.2
+53.5
+25.1
+47.5
+32.5
+54.1
+27.7
+51.3
+31.1
+52.4
+26.5
+52.0
+32.7
+54.4
+28.6
+55.1
+26.1
+51.4
+34.5
+55.3
+27.6
+53.6
+33.3
+54.4
+Wiki↓
+10.48
+30.77
+20.34
+18.40
+19.70
+32.20
+15.93
+22.96
+18.81
+11.13
+10.10
+10.10
+11.01
+9.73
+10.40
+10.17
+Llama-3.2 3B
+MMLU↑ CSR↑
+59.8
+67.6
+36.4
+42.3
+46.0
+47.1
+37.9
+48.6
+44.8
+45.6
+42.1
+49.3
+50.2
+43.4
+51.3
+48.9
+49.2
+54.9
+58.3
+60.5
+59.2
+52.0
+60.0
+58.2
+59.1
+61.0
+62.4
+63.0
+58.9
+62.9
+61.9
+62.9

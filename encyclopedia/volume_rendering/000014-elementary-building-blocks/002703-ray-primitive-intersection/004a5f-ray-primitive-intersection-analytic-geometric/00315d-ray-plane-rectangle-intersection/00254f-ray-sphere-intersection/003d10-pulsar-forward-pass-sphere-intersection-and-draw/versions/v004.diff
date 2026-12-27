@@ -1,0 +1,138 @@
+--- v003.md
++++ v004.md
+@@ -29,5 +29,5 @@
+ ### Steps
+ 1. **Sorting and Bounding:** Sort spheres to find an arbitrary number of closest spheres to the camera [S1]. Manual sorting is used instead of OPTIX to avoid the runtime hit and because OPTIX does not provide access to the acceleration structure [S1]. During sorting, find the enclosing rectangle for all visible spheres and use this information for tighter bounds of the region to draw [S1].
+-2. **Block-wise Intersection Search:** Launch GPU blocks of $16 \times 16$ threads [S1]. Implement intersection search through coalesced loading of the intersection information structures and testing of the limits of the current pixel block [S1]. Write access to the shared memory buffer needs to be properly synchronized [S1]. If the buffer becomes too full or the spheres are exhausted, Step 3 execution is invoked to clear it [S1].
++2. **Block-wise Intersection Search:** Launch GPU blocks of $16 \times 16$ threads [S1]. Implement intersection search through coalesced loading of the intersection information structures and testing of the limits of the current pixel block [S1]. Write access to the shared memory buffer needs to be properly synchronized [S1]. If the buffer becomes too full or the spheres are exhausted, Step 2 execution is invoked to clear it [S1].
+ 3. **Draw Operation (Step 2):** Each pixel thread works autonomously [S1]. The draw operation is executed for each pixel separately and for each sphere draw information that has been loaded into the shared memory buffer [S1]. Because every pixel is processed by its own thread, write conflicts for the channel information are avoided and each pixel thread can work through the list of loaded draw information at full speed [S1]. Track intersection depths for each sphere using a small optimized priority queue to track the IDs and intersection depths of the closest five spheres for the backward pass [S1]. Update the denominator of the rendering equation to continuously track the minimum required depth that a sphere must have for an $n$ percent contribution to the color channels [S1]. Each pixel thread can vote whether it is 'done' with processing spheres and future spheres would have not enough impact; if all pixels in a block vote 'done', execution is terminated [S1]. The vote is implemented through a thread-warp-block stage-wise reduction operation [S1]. If a backward pass is intended, write information from the forward pass into a buffer [S1].
+ 4. **Backward Pass (Optional):** Parallelize the backward pass over the pixels [S1]. Each thread only processes the spheres that have been detected at the pixel position, but requires synchronization for gradient accumulation for each sphere [S1]. Reserve memory to store all sphere specific gradients [S1]. Accumulate sphere gradients through synchronized access from each pixel thread [S1]. Allocate a buffer for the camera gradient information per sphere [S1]. Accumulate camera gradients sphere-wise and run a device-wide reduction as a post-processing step, because synchronizing the accumulation of camera gradients causes too much memory pressure [S1]. Normalize sphere gradients by averaging over the number of pixels from which they are computed [S1]. Normalize camera gradients by taking the area that each sphere covers in the image as a normalization factor, together with a constant $1 \times 10^{-3}$ [S1]. Gradient computation for each gradient is only performed if the gradients are required by the PyTorch autodiff framework [S1].
+@@ -36,18 +36,11 @@
+ ```python
+ import math
++import heapq
+ 
+-# Constants
+-BLOCK_SIZE = 256  # 16x16 threads, 8 warps per block [S1]
+-MAX_TRACKED_SPHERES = 5  # Fixed at compile time [S1]
+-EARLY_TERMINATION_THRESHOLD = 0.01  # Default 1% [S1]
+-CAMERA_GRAD_NORM_CONSTANT = 1e-3  # [S1]
+-
+-class Sphere:
+-    def __init__(self, center, radius, color, opacity, sphere_id):
+-        self.center = center
+-        self.radius = radius
+-        self.color = color
+-        self.opacity = opacity
+-        self.sphere_id = sphere_id
++# Constants from sources [S1]
++BLOCK_SIZE = 256  # 16x16 threads, 8 warps per block
++MAX_TRACKED_SPHERES = 5  # Fixed at compile time
++EARLY_TERMINATION_THRESHOLD = 0.01  # Default 1%
++CAMERA_GRAD_NORM_CONSTANT = 1e-3
+ 
+ def ray_sphere_intersect(origin, direction, sphere):
+@@ -65,14 +58,10 @@
+     return t, hit_point, normal
+ 
+-def sphere_intersects_block(sphere, bx, by, bw, bh):
+-    # Axis-aligned bounding box test against block bounds [G]
+-    return (sphere.center[0] - sphere.radius <= bx + bw and sphere.center[0] + sphere.radius >= bx and
+-            sphere.center[1] - sphere.radius <= by + bh and sphere.center[1] + sphere.radius >= by)
+-
+ def pulsar_forward_pass(spheres, camera_origin, camera_directions, W, H):
+-    # Step 1: Sorting and Bounding
+-    sorted_spheres = sorted(enumerate(spheres), key=lambda x: math.dist(camera_origin, x[1].center))
+-    # Compute enclosing rectangle for visible spheres [S1]
+-    # (Sources do not specify exact bounding box algorithm)
++    # Step 1: Sorting and Bounding [S1]
++    # Sort spheres to find closest to camera; manual sorting avoids OPTIX runtime hit [S1]
++    sorted_spheres = sorted(enumerate(spheres), key=lambda x: math.sqrt(sum((camera_origin[i]-x[1].center[i])**2 for i in range(3))))
++    # Find enclosing rectangle for visible spheres for tighter draw bounds [S1]
++    # (Exact bounding algorithm not specified in sources)
+ 
+     # Initialize buffers
+@@ -82,11 +71,14 @@
+     camera_gradients = [0.0]*len(spheres)
+ 
+-    # Step 2 & 3: Block-wise Intersection and Draw
++    # Step 2 & 3: Block-wise Intersection and Draw [S1]
+     for by in range(0, H, 16):
+         for bx in range(0, W, 16):
++            # Shared memory buffer size is a multiple of block size to accommodate all hits [S1]
+             shared_buffer = []
+-            # Coalesced loading and intersection search [S1]
++            # Coalesced loading and intersection search for current pixel block [S1]
+             for idx, sphere in sorted_spheres:
+-                if sphere_intersects_block(sphere, bx, by, 16, 16):
++                # Test limits of current pixel block [S1]
++                if (sphere.center[0] - sphere.radius <= bx + 16 and sphere.center[0] + sphere.radius >= bx and
++                    sphere.center[1] - sphere.radius <= by + 16 and sphere.center[1] + sphere.radius >= by):
+                     shared_buffer.append((idx, sphere))
+ 
+@@ -104,10 +96,9 @@
+                         if hit:
+                             depth, point, normal = hit
+-                            # Priority Queue Update [S1]
+-                            pq.append((depth, idx))
+-                            pq.sort(key=lambda p: p[0])
++                            # Track IDs and intersection depths for closest five spheres [S1]
++                            heapq.heappush(pq, (depth, idx))
+                             if len(pq) > MAX_TRACKED_SPHERES:
+-                                pq.pop()
+-                            # Update rendering equation denominator [S1]
++                                heapq.heappop(pq)
++                            # Update denominator to track minimum required depth for n% contribution [S1]
+                             denom += sphere.opacity
+                             # Compute color contribution [G]
+@@ -117,5 +108,5 @@
+                                 done = True
+ 
+-                    # Backward Pass Buffer Write [S1]
++                    # Write forward pass information to backward buffer if intended [S1]
+                     backward_buffers[y][x] = {
+                         'norm_factor': denom,
+@@ -124,24 +115,24 @@
+                     }
+ 
+-            # Early termination vote via thread-warp-block reduction [S1]
++            # Early termination vote via thread-warp-block stage-wise reduction [S1]
+             # If all pixels in block vote done, terminate block loop
+-            # (Sources do not specify exact reduction implementation)
++            # (Exact reduction implementation not specified in sources)
+ 
+-    # Step 4: Backward Pass (Optional)
+-    # Gradient computation only if required by autodiff framework [S1]
+-    # Parallelize over pixels [S1]
++    # Step 4: Backward Pass (Optional) [S1]
++    # Gradient computation only if required by PyTorch autodiff framework [S1]
+     for y in range(H):
+         for x in range(W):
+             state = backward_buffers[y][x]
+             if state is None: continue
++            # Parallelize over pixels; each thread processes detected spheres [S1]
+             for d, sid in state['depths']:
+-                # Sphere gradient accumulation via synchronized access [S1]
+-                # (Sources do not specify exact atomic/sync mechanism)
++                # Accumulate sphere gradients through synchronized access from each pixel thread [S1]
++                # (Exact synchronization mechanism not specified in sources)
+                 pass
+-            # Camera gradient accumulation sphere-wise [S1]
++            # Accumulate camera gradients sphere-wise [S1]
+             pass
+ 
+-    # Normalize sphere gradients by averaging over pixel count [S1]
+-    # Normalize camera gradients by area * CAMERA_GRAD_NORM_CONSTANT [S1]
++    # Normalize sphere gradients by averaging over the number of pixels from which they are computed [S1]
++    # Normalize camera gradients by taking the area that each sphere covers in the image as a normalization factor, together with 1e-3 [S1]
+     return image, sphere_gradients, camera_gradients
+ ```
+@@ -150,6 +141,6 @@
+ - **Buffer Overflow:** The shared memory buffer must be synchronized and cleared if it becomes full or spheres are exhausted [S1].
+ - **Memory Pressure:** Synchronizing camera gradient accumulation per pixel causes too much memory pressure; use sphere-wise accumulation and device-wide reduction [S1].
+-- **Precision:** Use double precision for intersection calculations if necessary to avoid artifacts, though not explicitly stated, standard practice in ray tracing [G].
+-- **Degenerate Input:** Empty sphere list or zero-radius spheres should be handled gracefully [G].
++- **Precision:** Not given in the sources.
++- **Degenerate Input:** Not given in the sources.
+ 
+ ## Operating characteristics

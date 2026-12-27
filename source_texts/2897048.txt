@@ -1,0 +1,2001 @@
+MIXED PRECISION TRAINING OF NEURAL ODES∗
+arXiv:2510.23498v2 [cs.LG] 30 Apr 2026
+ELENA CELLEDONI† , BRYNJULF OWREN∗‡ , LARS RUTHOTTO § , AND NICOLE
+TIANJIAO YANG¶
+Abstract. Exploiting low-precision computations has become a standard strategy in deep learning to address the growing computational costs imposed by ever larger models and datasets. However,
+naı̈vely performing all computations in low precision can lead to roundoff errors and instabilities.
+Therefore, mixed precision training schemes usually store the weights in high precision and use lowprecision computations only for whitelisted operations. Despite their success, these principles are
+currently not reliable for training continuous-time architectures such as neural ordinary differential
+equations (Neural ODEs). This paper presents a mixed precision training framework for neural
+ODEs consisting of explicit ODE solvers and a custom backpropagation scheme and shows their
+effectiveness in a range of learning tasks. Our scheme uses low-precision computations for evaluating
+the velocity, parameterized by the neural network, and for storing intermediate states, while numerical reliability is provided by custom dynamic adjoint scaling and by accumulating the solution
+and gradients in higher precision. These contributions address two key challenges in training neural
+ODEs: the computational cost of repeated network evaluations and the growth of memory requirements with the number of time steps or layers. Along with the paper we publish our extendable,
+open-source PyTorch package rampde, whose syntax resembles that of leading packages to provide a
+drop-in replacement in existing codes. We demonstrate the reliability and effectiveness of our scheme
+using challenging test cases and on neural ODE applications in image classification and generative
+models, achieving approximately 50% memory reduction and up to 2× speedup while maintaining
+accuracy comparable to single-precision training.
+Key words. Mixed precision computing, deep learning, neural ODEs
+MSC codes. 68T07, 65L06, 65G50
+1. Introduction. Mixed precision training (MPT) has become a standard practice in deep learning to mitigate the growth of computational costs associated with
+increasing models and data sizes. It is increasingly used in various learning tasks,
+including natural language processing, computer vision [15], and it has also made
+inroads into scientific machine learning [12].
+Mixed precision training aims to reduce the computational costs of training by
+evaluating as many compute-intensive parts of the deep network in low-precision arithmetic as possible, while using as few high-precision operators as necessary to preserve
+training stability and match the accuracy of networks trained using high-precision
+arithmetic. The two most significant aspects in which MPT lowers computational
+costs are enabling the training of larger models and larger batch sizes by storing
+hidden activations and features in low precision and reducing computational time
+when models are sized to take advantage of tensor compute units available in modern
+hardware accelerators such as graphical processing units (GPUs).
+In addition to the growing size of models and data, the widespread use of MPT
+∗ Submitted to the editors November 12, 2025.
+Funding: LR’s and NTY’s work was supported by the Office of Naval Research award N0001424-1-2221/ P00003 and also in part by NSF award DMS 2038118. The project was supported by the
+Horizon Europe, MSCA-SE project 101131557 (REMODEL).
+† NTNU
+– Norwegian University of Science and Technology, Trondheim, Norway
+(elena.celledoni@ntnu.no, https://www.ntnu.edu/employees/elena.celledoni)
+‡ (brynjulf.owren@ntnu.no, https://www.ntnu.edu/employees/brynjulf.owren)
+§ Emory University, Atlanta, GA, USA (lruthotto@emory.edu, https://www.math.emory.edu/
+∼lruthot/)
+¶ University of Tennessee, Knoxville, TN, USA (nicole.yang@utk.edu, https://nicoletyang.github.
+io)
+1
+2
+E. CELLEDONI ET AL.
+in deep learning can be explained by several characteristics of the problem [14]. First,
+training is inherently stochastic due to the presence of noise in the data and updates
+in stochastic gradient methods. Second, deep networks are composed of a small subset of linear algebra routines, often involving dense arrays, which are ideal targets
+for developing specialized hardware that reduces computation times and energy consumption. Third, the optimization problem is only a surrogate for the actual goal of
+learning and therefore does not need to be solved with high accuracy.
+Most MPT algorithms today maintain the network weights in high precision to
+prevent cancellation errors during optimization steps, but quantize the weights to low
+precision to accelerate the forward and backward passes. During network evaluations,
+whitelisted, compute-intensive operators are evaluated in low precision, high precision
+is used for delicate operations such as accumulation and some nonlinearities, and
+the loss function is scaled before backpropagation to maximize the range and avoid
+overflow and underflow [21]. This strategy balances computational efficiency with
+numerical stability: compute-intensive operations benefit from hardware acceleration
+while sensitive accumulations maintain accuracy through higher precision. Developing
+MPT algorithms is also simplified by the integration of these algorithms into modern
+deep learning software, such as PyTorch, JAX, and Keras.
+Despite these advances, existing MPT techniques can be unreliable for training
+neural ordinary differential equations (Neural ODEs), which are continuous-time models in which the forward propagation involves the numerical solution of initial value
+problems whose dynamics are parameterized by a neural network [6, 11, 4]. Due to the
+nonlinearity of neural networks, Neural ODEs typically rely on explicit time integrators, which can necessitate many steps and thereby exacerbate computational costs
+and memory requirements. Calculating the gradient of the loss function with respect
+to the network weights requires solving a continuous or discrete adjoint equation. We
+demonstrate theoretically and experimentally that the straightforward application of
+MPT can lead to the accumulation of roundoff errors during time integration, resulting in growing errors in the solution and gradients as the number of time steps
+increases. The main contributions of this paper are:
+1. Mixed precision ODE solvers and backpropagation: We design and
+analyze mixed precision explicit solvers for neural ODEs with a custom backpropagation scheme that stores weights, states, and adjoints in high precision while evaluating networks in low precision, achieving approximately 50%
+memory reduction and up to 2× speedup in our largest example.
+2. Dynamic adjoint scaling: We develop an adaptive scaling heuristic to maximally exploit the limited range of float16 during backpropagation and prevent over- and underflow without requiring additional hyperparameter tuning.
+3. Theoretical analysis: We show that roundoff errors remain in the order of
+the unit roundoff of the low precision and do not grow uncontrollably with
+the number of time steps.
+4. Implementation: We provide the open-source PyTorch package rampde (robust automatic mixed precision for differential equations) that serves as a
+drop-in replacement for existing neural ODE implementations at
+https://github.com/EmoryMLIP/rampde
+Our paper is structured as follows. In section 2, we provide some background on
+mixed precision algorithms in scientific computing and deep learning. In section 3,
+we describe our mixed precision training framework for neural ODEs. In section 4
+we perform a roundoff error analysis of our forward and backward schemes to show
+that errors are dominated by roundoff errors in the low-precision network evaluation
+MIXED PRECISION TRAINING OF NEURAL ODES
+3
+and nearly independent of the number of integration steps. In section 5, we describe
+our open-source implementation rampde. In section 6, we demonstrate reliability and
+broad applicability to neural ODE training problems arising in image classification and
+generative modeling. In section 7, we discuss our findings and outline the potential
+for future improvements.
+2. Background. Let us introduce our main notation, briefly review the mixed
+precision training (MPT) framework for deep learning, and provide background for
+our contribution by discussing recent works on MPT in scientific machine learning.
+Notation. Without loss of generality, we describe unsupervised training of a neural network F ∶ Rn × Rp → Rm with n input features, m output features, and p parameters using samples x from the data distribution πdata by minimizing the regularized
+loss function
+L(θ) = Ex∼πdata [ℓ(F (x, θ))] +
+α
+∥θ∥2 .
+2
+Here, the choice of loss function ℓ ∶ Rm → R depends on the task, and we use a
+Tikhonov regularizer (in this context known as weight decay) controlled by the parameter α ≥ 0. The design of the neural network also varies depending on the context.
+When training the network using stochastic approximation schemes such as stochastic
+gradient descent (SGD), the objective function and its gradient are approximated using a batch of independent and identically distributed (i.i.d.) samples B = {x1 , . . . , xb }
+LB (θ) =
+1
+α
+2
+∑ ℓ(F (xi , θ)) + ∥θ∥ .
+∣B∣ xi ∈B
+2
+Mixed Precision Training (MPT). Let us briefly review the principles of MPT
+proposed in [21] that are widely adopted in deep learning, discuss their implementation in modern machine learning software, and their use in scientific applications.
+These principles establish the foundation for our neural ODE-specific adaptations,
+particularly in handling the unique challenges of time integration. The goal of MPT
+is to combine low- and high-precision arithmetic to reduce the costs (in terms of
+memory, energy, and computational time) of network training while achieving similar
+precision compared to pure high-precision training.
+Following standard practice of deep learning today, we use 16-bit floating point
+formats (either float16 or bfloat16) as low precision and float32 as high precision.
+The main difference between the low-precision formats is the allocation of bits between
+the mantissa and exponent. The float16 or IEEE-754 half precision has one sign,
+five exponent bits, and ten mantissa bits, while bfloat16, developed by Google [16],
+has one sign, eight exponent bits, and seven mantissa bits. The bfloat16 format
+is appealing because its range coincides with that of float32, which usually alleviates the need to modify the network architecture and adjust hyperparameters and
+also simplifies conversion. In comparison, float16, uses more bits for the mantissa,
+resulting in higher precision but a smaller range.
+n
+n
+We denote by Q16 ∶ Rn → F16
+and Q32 ∶ Rn → F32
+the quantization operators that
+map the elements of an input vector or tensor to the set of representable numbers in
+the 16-bit and 32-bit floating point representations, respectively.
+For ease of presentation, consider a simple stochastic gradient descent (SGD)
+scheme for training the network, and note that MPT can be similarly used for other
+stochastic approximation methods. Given a master copy of the weights θ k in high
+4
+E. CELLEDONI ET AL.
+precision, the kth iteration of SGD in MPT performs the update
+(2.1)
+θ k+1 = θ k − γk Q32 (∇(Sk ⋅ LBk (Q16 (θ k ))))/Sk ,
+where Bk is a randomly sampled batch from the training set, γk > 0 is the step size
+(or learning rate), and Sk is a loss scaling factor that aims to maximize the range
+of the low-precision floating point system and avoid underflow and overflow during
+derivative computations. In MPT, the input features are also converted to match the
+precision of the weights. The sequence of learning rates is chosen by the user and
+the loss scale Sk is updated heuristically during training. Choosing Sk effectively is
+crucial since too small values can lead to underflow, which means that small entries
+in the gradient are lost, and too large values can lead to overflow, which means that
+updates need to be discarded. The most widely used heuristics therefore halve Sk
+when gradients overflow and double it when no overflow occurred in a user-defined
+number of the last few consecutive steps.
+Since a single scaling factor cannot keep the scales of all hidden layers in a meaningful range for deep and complex network architectures, adaptive loss scaling schemes
+use layer-dependent scaling factors [31]. The proposed heuristic for computing the
+scaling factors automatically during training reduced the time to convergence and
+improved accuracy compared to standard MPT techniques in examples from image
+classification and object detection.
+Modern deep learning software packages simplify the use and experimentation
+with mixed precision algorithms by providing automatic mixed precision (AMP) contexts. These AMP contexts whitelist compute-intensive operations that are usually
+safe in low precision (e.g., dense matrix-matrix operations, convolutions, etc.) and
+blacklist more delicate operations (e.g., norms, accumulations, nonlinearities such as
+softmax, etc.) When evaluating the neural network and its gradients in an AMP
+context, the inputs of the whitelisted operations are automatically converted and performed with that precision. Although this adds convenience, it can complicate the
+interpretation of mixed precision schemes such as (2.1) since only parts of weights
+and operations may be performed in low precision.
+Another practical aspect of MPT on modern GPU hardware is that some linear
+algebra operations leverage mixed precision algorithms internally. One prominent
+example is the introduction of block fused multiply-adds (FMAs) in tensor compute
+units, which is described and analyzed in detail in [1]. Block FMAs add accuracy
+for operations on 16-bit tensors, as accumulation is done in single precision intermediates that are then rounded to half precision [16]. With appropriately sized matrix
+dimensions, observed speed-ups of tensor compute units can be up to 8 times with a
+reduced loss of accuracy compared to pure 16-bit operations [1, 21].
+Mixed precision training has also been used in scientific machine learning (SciML)
+tasks such as solving partial differential equations (PDEs) with Physics-Informed Neural Networks (PINNs) and Deep Operator Networks (DeepONet). As expected, pure
+low-precision training can fail in SciML tasks, but the use of the MPT framework can
+lead to effective training at reduced costs when hyperparameters and loss functions
+are chosen adequately [12].
+Neural ODEs. Instead of defining the neural network as the composition of a finite
+number of layers, Neural ODEs are continuous-time models that define F (x, θ) = y(T )
+as the terminal state of the initial value problem
+(2.2)
+d
+y(t) = f (t, y(t), θ(t)),
+dt
+for t ∈ (0, T ],
+and
+y(0) = x.
+MIXED PRECISION TRAINING OF NEURAL ODES
+5
+Here, T is the terminal time, f ∶ [0, T ] × Rn × Rp → Rn is a neural network with potentially time-dependent weights θ ∶ [0, T ] → Rp . Although first instances of continuoustime recurrent neural networks can be dated back at least to the 1980s (see historical
+notes in [20]) and ODE-based architectures have also been used for time series regression in the 1990s (see, for example, [26]), their recent interpretation as continuous
+residual networks has contributed to their reemergence; see [6, 11]. The term neural
+ODE was coined in [4], and their use has spread to other deep learning tasks such as
+generative modeling [10, 22, 7], mean field games [28], and optimal control [23]. A
+widely used implementation in the PyTorch framework is the torchdiffeq project [3].
+Generalizations to rough paths and stochastic dynamics also provide the basis of Neural SDEs [17] and score-based generative models [29].
+A key distinguishing factor in neural ODE implementations is the order of differentiation and discretization. Optimize-then-discretize algorithms such as [4, 10],
+derive the gradient of the objective function in continuous time, and use adaptive time
+integrators for the forward and adjoint process to approximate the update in each step.
+Although this simplifies their use, the implicit function theorem requires that both
+ODEs be solved relatively accurately to approximate the continuous gradient with
+sufficient accuracy [8, 24]. Discretize-then-optimize approaches first discretize the
+problem in time and then compute the gradient of the discrete problem analytically
+or through automatic differentiation. The main advantage is that the accuracy of the
+time integrator can be chosen arbitrarily without compromising the accuracy of the
+(discrete) gradient. In general, and in particular in machine learning tasks, using a
+lower accuracy for the ODE solver is attractive and can lead to significant speedups
+when the data is noisy and the ODE is not derived from first principles. In an MPT
+framework it is not clear that the ODE can be solved as accurately as required in the
+optimize-then-discretize approach (i.e., the adaptive solver may fail because required
+step sizes are rounded to zero or accuracy is limited by low-precision evaluations of
+f ) and therefore, we limit the discussion to discretize-then-optimize methods.
+Mixed precision implementations of additive Runge-Kutta (RK) schemes have also
+been proposed in [9] and their performance has been analyzed in [2]. These works aim
+to speed up implicit steps of the solvers using low precision (here single precision),
+while using high precision (here double or quadruple) for explicit steps to maintain
+overall accuracy. Performance evaluations on IBM Power9 and Intel chips show speedups and reductions in energy costs for specific solver parameters and software kernels.
+Such schemes could be attractive for neural ODEs in an optimize-then-discretize approach; however, implicit steps are rarely used in deep learning due to the nonlinearity
+introduced by the neural network, which often has limited exploitable structure for
+the nonlinear solver. As noted above, following the ODE trajectory with high accuracy is usually less important in a learning context than in physical models, as long
+as the neural ODE leads to effective learning. A complementary line of work [5] targets explicit stabilized Runge–Kutta (RKC) methods for stiff problems, which avoid
+implicit solves altogether by using many cheap explicit stages whose stability region
+grows as s2 with the stage count s. Since the interior stability stages exist only to
+enlarge the stability region and do not contribute to accuracy, they are demoted to
+low precision via a linearised Jacobian increment, yielding a mixed-precision scheme
+with no low-precision implicit solve. In order to apply any of these schemes for neural
+ODE training, the principles we propose in this work for simpler time integrators can
+be applied to derive an effective mixed-precision backward propagation.
+6
+E. CELLEDONI ET AL.
+Algorithm 3.1 Mixed Precision Forward Pass
+Require: time steps 0 ≤ t0 < t1 < ⋅ ⋅ ⋅ < tN = T , initial state y0 = x, weights θ,
+increment function Φ(f, y, t, h, θ)
+Ensure: state trajectory { Q16 (yi )}N
+i=0 in low precision
+1: y ← Q32 (x) {loop invariant: y is the high-precision representation of yi }
+2: for i = 0 to N − 1 do
+3:
+hi ← ti+1 − ti
+4:
+dy ← Φ(f, Q16 (y), ti , hi , Q16 (θ)) {evaluate increment in low precision}
+5:
+y ← y + hi Q32 (dy) {accumulate in high precision}
+6:
+yi+1 ← Q16 (y) {store state in low precision}
+7: end for
+8: return { yi }N
+i=0
+3. Mixed Precision Training of Neural ODEs. We describe our mixed precision scheme for optimization problems governed by a neural ODE such as (2.2),
+the custom backpropagation scheme to compute gradients of the loss with respect to
+time, input features, and weights, and our dynamic adjoint scaling to maximize the
+range of the low precision.
+Let t ∈ RN +1 with 0 = t0 < t1 < ⋯ < tN = T be a partition of the time interval
+and let hi = ti+1 − ti be the size of the ith step where i = 0, . . . , N − 1. For ease of
+presentation, we assume a batch-size of one example. Given the initial state y0 =
+y(0) = x, we are interested in approximating the ODE solution yi ≈ y(ti ) with an
+explicit single-step method of the form
+yi+1 = yi + hi Φ(f, yi , ti , hi , θ),
+where different choices of the increment function, Φ, lead to different time stepping
+schemes. For example, Φ(f, yi , ti , hi , θ) = f (ti , yi , θ(ti )) leads to the forward Euler
+method.
+To limit roundoff errors during time integration, we store the current state and
+compute the accumulation in high-precision, which gives the mixed precision step
+yi+1 = yi + hi Q32 (Φ(f, Q16 (yi ), ti , hi , Q16 (θ))).
+Similar to (2.1), the computationally expensive part of evaluating the neural network
+is performed in low precision. To save memory, our method stores and returns the
+intermediate states {yi (t, x, θ)}N
+i=0 in low precision; see Algorithm 3.1 for a summary.
+Using the output from the forward propagation, we approximate an objective
+functional of the form
+L(t, x, θ) = ∫
+T
+0
+R(t, y(t), θ(t))dt + C(y(T ))
+with running cost R and terminal cost C. We use a quadrature, leading to the discrete
+objective function
+N
+(3.1)
+L({yi (t, x, θ)}N
+i=0 , θ, t) = ∑ wi R(ti , yi , θ(ti )) + C(yN ).
+i=0
+In the backward pass, we differentiate the objective function with respect to the
+intermediate states of the ODE, the neural network weights, and the time steps by
+MIXED PRECISION TRAINING OF NEURAL ODES
+7
+∂C
+) ∈ Rp , and
+), g = Q32 ( ∂L
+reversing the time integration. We initialize a = Q32 ( ∂y
+∂θ
+N
+) ∈ RN +1 .
+t′ = Q32 ( ∂L
+∂t
+Our dynamic adjoint scaling scheme, which can be seen as an adaptation of the
+layer-wise scaling in [31] to the ODE setting, scales the adjoint variable so that the
+range of the low-precision system is maximally exploited. To minimize the risk of
+underflow, we initialize the adjoint scale to SN = 2⌊− log2 (uL ∥a∥)⌋ to ensure that ∥SN a∥ ≈
+1
+. Here, uL is the unit roundoff of the low precision, ∥ ⋅ ∥ is the infinity norm of a
+uL
+vector. For the float16 format it is uL ∶= 2−11 and for bfloat16 it is uL = 2−8 . To
+avoid additional errors from rounding the mantissa, we round the loss scale to a power
+of two so that the scaling only affects the exponent.
+For i = N − 1, N − 2, . . . , 0, we use automatic differentiation to compute the vector⊺
+⊺
+⊺
+⊺
+) , ( ∂Φ
+) , ( ∂Φ
+) ] in low precision to
+) , ( ∂Φ
+Jacobian products (vjp) with JΦ = [( ∂Φ
+∂y
+∂t
+∂h
+∂θ
+compute the updates
+(3.2)
+[da⊺ , dt⊺ , dh⊺ , dg⊺ ] = Q16 (Si a)⊺ JΦ (f, yi , ti , hi , θ).
+Since all these derivatives are along the direction a, the computations are combined
+into one call of the automatic differentiation and the computational graph is built
+only once by recomputing the increment function using the ith state in low precision.
+If any of the steps, da, dt, dh, dg contains any overflow or not-a-number (NaN),
+we halve the scale factor setting Si ← Si /2 and repeat (3.2) until all quantities are
+finite. These computations re-use the computational graph and do not require additional recomputation of the increment function. When dynamic scaling is not used,
+our implementation either performs no overflow checking for optimal performance
+(float32, bfloat16) or returns infinity gradients for compatibility with PyTorch’s
+GradScaler (float16 without dynamic scaling).
+After successful computation of the updates, we accumulate the derivative information in high precision by setting
+(3.3)
+(3.4)
+(3.5)
+(3.6)
+t′i ← t′i + (hi /Si )Q32 (dti − dhi ) − Q32 (Φ(f, yi , ti , hi , θ)⊺ a)
+t′i+1 ← t′i+1 + (hi /Si )dhi + Q32 (Φ(f, yi , ti , hi , θ)⊺ a)
+∂R
+a ← a + wi Q32 (
+) − (hi /Si )Q32 (da)
+∂y
+g ← g + (hi /Si )Q32 (dg).
+If no re-scaling was needed in the Jacobian computation, all these quantities are finite,
+and the adjoint variable is small (i.e., ∥a∥uL ≤ 12 ) we double the scale factor for the
+next time step. This completes the step, and we continue with the (i − 1)th step.
+= a, dL
+= g, dL
+= t′ , and is
+This process yields the total derivatives of the loss, dL
+dx
+dθ
+dt
+summarized in Algorithm 3.2.
+Example 3.1. To assess the effectiveness of our custom backpropagation and dynamic adjoint scaling, we consider the following test problem
+(3.7)
+y ′ (t) = −λ(t)y(t),
+where
+λ(t) = θ 1 t2 + θ 2 t + θ 3 ,
+whose analytical solution is
+(3.8)
+y(t) = x exp (− (
+θ1 3 θ2 2
+t + t + θ 3 t)) .
+3
+2
+and y(0) = x
+8
+E. CELLEDONI ET AL.
+Algorithm 3.2 Mixed Precision Backward Pass with Dynamic Adjoint Scaling
+N
+Require: state trajectory {yi }N
+i=0 , loss function L({yi (t, x, θ)}i=0 , θ, t), parameters
+p
+θ ∈ R , maximum number of attempts kmax
+, dL , dL
+Ensure: total derivatives dL
+dx dθ dt
+1: a ← Q32 ( ∂y
+∂L
+N
+) , t′ = Q32 ( ∂L
+) {partials in high precision}
+) , g = Q32 ( ∂L
+∂θ
+∂t
+2: SN ← 2⌊− log2 (uL ∥a∥)⌋ {initialize scaling factor}
+3: θ ← Q16 (θ) {weights in low precision}
+4: for i = N − 1 to 0 do
+5:
+hi ← ti+1 − ti
+dy ← Φ(f, yi , ti , hi , θ) {re-compute with low precision}
+Si ← Si+1 {seed scale from previous step}
+for k = 1, . . . , kmax do
+da⊺ , dti , dhi , dg⊺ ← Q16 (Si a)⊺ JΦ (f, yi , ti , hi , θ)
+if da, dg, dti , dhi all finite then
+break {accept sensitivities}
+12:
+end if
+13:
+Si ← Si /2 {halve scale on overflow and retry}
+14:
+end for
+15:
+if da, dg, dti , dhi not all finite then
+16:
+error: dynamic adjoint scaling failed at step i
+17:
+end if
+18:
+t′i ← t′i + (hi /Si )Q32 (dti − dhi ) − Q32 (Φ(f, yi , ti , hi , θ)⊺ ai+1 ){high-precision}
+19:
+t′i+1 ← t′i+1 + (hi /Si )dhi + Q32 (Φ(f, yi , ti , hi , θ)⊺ ai+1 ) {high-precision update}
+) − (hi /Si )Q32 (da) {high-precision update}
+20:
+a ← a + wi Q32 ( ∂R
+∂y
+21:
+g ← g + (hi /Si )Q32 (dg) {high-precision update}
+22:
+if k = 1 (no scaling was needed) and ∥a∥ ≤ 2u1L then
+23:
+Si ← 2Si
+24:
+end if
+25: end for
+dL
+dL
+dL
+26: return dx = a, dθ = g, dt = t′
+6:
+7:
+8:
+9:
+10:
+11:
+We select the parameters of this problem such that ∣y(t)∣ and ∣y ′ (t)∣ span nearly the
+entire range of the normal numbers in float16, which is [2−14 , 65504]. We use the
+terminal time T = 2.65, the weights θ = (8, −11, 2−16 ), and the initial state x = 65504
+.
+180
+We use a 4th-order Runge-Kutta method with 400 equidistant time steps. As can be
+seen in Figure 1, the analytical solution and its derivative vary by orders of magnitude
+and remain within the normal range of float16. The low-precision approximation
+(indicated by a dashed red line) fits the analytical solution closely.
+In Table 1, we report the relative errors between the true quantities and the
+numerical approximations of the terminal state and the derivatives of the loss function
+1
+2
+L({yi }N
+i=1 , θ, t) = 2 ∥yN ∥2 with respect to the initial state and the components of θ for
+the precision of float32 and float16 and with and without scaling. As expected,
+scaling does not affect the accuracy of high-precision computations but is crucial
+in float16. Here, derivative computations underflow without scaling, whereas our
+dynamic scaling heuristic yields gradient approximations nearly as accurate as the
+forward solve. It is important to note that simply scaling the loss function to avoid
+underflow would cause overflow at intermediate time steps in this example.
+9
+MIXED PRECISION TRAINING OF NEURAL ODES
+float16 min normal
+float16 max normal
+|y(t)|, analytic
+yi , RK4 float16
+|y ′ (t)|, velocity
+105
+103
+101
+10−1
+10−3
+10−5
+0
+0.2 0.4 0.6 0.8
+1
+1.2 1.4 1.6 1.8
+t
+2
+2.2 2.4 2.6
+Fig. 1: Log-scale plot of ∣y(t)∣ (black solid line) and ∣y ′ (t)∣ (blue solid line) used in
+Theorem 3.1 and the numerical approximation of the solution using RK4 with 400
+equidistant time steps in float16. The horizontal dashed lines indicate the range of
+the normal numbers in float16. In this set up, the ODE almost exhausts the range
+of float16, complicating the derivative computation.
+dtype
+scaling
+RE y(T )
+RE ∂y0
+RE ∂θ1
+RE ∂θ2
+RE ∂θ3
+float32
+float32
+float16
+float16
+bfloat16
+bfloat16
+none
+dynamic
+none
+dynamic
+none
+dynamic
+7.01e-5
+7.01e-5
+3.67e-3
+3.67e-3
+3.65e-2
+3.65e-2
+1.40e-4
+1.60e-4
+1.99e+3
+5.89e-3
+4.50e-2
+4.49e-2
+1.25e-4
+1.28e-4
+1.00e+0
+6.05e-3
+5.24e-2
+5.24e-2
+1.30e-4
+1.35e-4
+1.00e+0
+5.96e-3
+4.96e-2
+4.95e-2
+1.34e-4
+1.45e-4
+1.00e+0
+5.88e-3
+4.73e-2
+4.73e-2
+Table 1: Comparing the relative errors (RE) of numerical approximations of the
+1
+2
+terminal state and the derivatives of L({yi }N
+i=1 , θ, t) = 2 ∥yN ∥2 with respect to the
+initial state and weights for different precisions and scaling strategies in Theorem 3.1.
+The table demonstrates the necessity and effectiveness of dynamic adjoint scaling in
+float16, which leads to gradient approximations with accuracy comparable to the
+forward solve. As expected, the gradient scaling has little effect on float32 and
+bfloat16 as they have the same range.
+4. Roundoff Error Analysis. We show that, for sufficiently regular ODEs,
+the relative errors of the forward solution, adjoint variables, and gradients between
+the exact time integrator and our mixed precision scheme are of the order of the low
+precision unit roundoff and do not grow uncontrolled with the number of time steps.
+For brevity, we limit our analysis to the error introduced by finite-precision arithmetic but note that our result can be used to bound the overall error between the
+numerical and true solution. To this end, we note that the total error comprises the
+discretization error and the mixed precision error. If the latter can be bounded independently of the step size, this means that our mixed precision scheme is expected to
+show the same order of convergence until the discretization error reaches that level.
+In our analysis, we consider a fixed θ and equidistant time grid with step size h to
+simplify our notation; that is, we write the update mapping as Φ = Φ(y) suppressing
+the dependence on f , h and θ. Unless otherwise noted, products and divisions of two
+vectors in this section are to be understood component-wise. We denote exact quan-
+10
+E. CELLEDONI ET AL.
+tities (computed in infinite precision) without decoration (for example, Φ, yi , ai ) and
+rounded quantities (computed in finite precision) with a tilde (for example, Φ̃, ỹi , ãi ),
+following the convention of Higham [13]. We denote error vectors as ex = x − x̃ (exact
+minus rounded) and, for vectors x with non-zero components, relative error vectors
+as δ x = exx . The vectors rL and rH with ∥rL ∥ ≤ uL and ∥rH ∥ ≤ uH denote the relative
+quantization errors and uL and uH are the unit roundoffs of the low and high precision, respectively. We assume round-to-nearest mode, the IEEE 754 default rounding
+mode. As common, we measure all errors in the infinity norm of a vector and to ease
+notation, we drop the subscript on norms.
+The quantization errors satisfy
+Q16 (x) = x̃ = (1 + r16 )x,
+for
+∥r16 ∥ ≤ uL ,
+where 1 is a vector of all ones and x̃ denotes the rounded value. We further assume
+that Q32 (x) introduces no error when converting from low to high precision, as lowprecision values are exactly representable in high precision. However, rounding the
+result of an addition in high precision introduces an error
+Q32 (x + y) = (1 + r32 )(x + y)
+with
+∥r32 ∥ ≤ uH .
+To simplify our notation, we ignore the running costs as they can be added to the
+state vector.
+We denote with DΦ and ∇C the Jacobian of Φ and gradient of C in exact arithmetic, and with DΦ̃(y) and ∇C̃ their finite precision counterparts obtained using
+automatic differentiation and finite precision arithmetic.
+Assumption 4.1.
+1. Smoothness and boundedness: The increment function Φ is bounded and
+has bounded first and second derivatives, and we denote with LΦ and LDΦ
+constants such that
+(4.1)
+∥DΦ(y)∥ ≤ LΦ ,
+∥D2 Φ(y)∥ ≤ LDΦ ,
+∀y ∈ Rd ,
+i = 1, . . . , N,
+and similarly for its finite precision implementation we assume there is a
+constant LΦ̃ such that
+(4.2)
+∥DΦ̃(y)∥ ≤ LΦ̃ ,
+for all y ∈ Rd ,
+i = 1, . . . , N.
+This constant depends on the number and nature of floating point operations
+performed in each evaluation.
+The cost function C is differentiable and has bounded derivatives, with Lipschitz constant L∇C , for all x, y ∈ Rd ,
+(4.3)
+∥∇C(x) − ∇C(y)∥ ≤ L∇C ∥x − y∥.
+2. Behavior along the states sequences: The components of the states
+y1 , y2 , . . . , yN are bounded above by My . If components are zero or nearzero, one could add a small shift my to avoid division by zero when deriving
+relative errors. We also assume there are constants Gy and Ga such that
+Gy ∶= max ∥
+i
+Φ̃i (yi )
+∥,
+ỹ i+1
+Ga ∶= max ∥
+i
+dã i
+∥.
+ã i−1
+11
+MIXED PRECISION TRAINING OF NEURAL ODES
+And there are constants µy and µa such that
+µy ∶= max ∥ỹ i ∥ ∥ỹ −1
+i+1 ∥,
+0≤i≤N −1
+µa ∶= max ∥ã i+1 ∥ ∥ã −1
+i ∥.
+0≤i≤N −1
+There is a constant m∇C such that m∇C ∶= mini ∥∇C(yi )∥.
+3. Relative error bounds in terms of the precision: There exist constants
+MΦ , MDΦ , and M∇C and the following bounds of the relative error of lowprecision evaluations. Along {yi }N
+i=0 we have
+(4.4)
+(4.5)
+(4.6)
+δ Φ(yi ) ∶=
+Φ(yi ) − Φ̃(yi )
+,
+Φ̃(yi )
+∥δ Φ(yi ) ∥ ≤ MΦ uL ,
+∥DΦ(yi )⊺ − DΦ̃(yi )⊺ ∥ ≤ MDΦ uL ∥DΦ̃(yi )⊺ ∥,
+δ ∇C ∶=
+∇C(yi ) − ∇C̃(yi )
+,
+∇C̃(yi )
+∥δ ∇C ∥ ≤ M∇C uL .
+The goal of this section is to prove the following error estimates.
+Theorem 4.2 (Main result). Under Theorem 4.1 and with ∥δ y0 ∥ = O(uL ) +
+O(uH /h), our mixed precision time integrator and custom backward satisfy:
+1. accuracy of the state: ∥δ yi ∥ = O(uL ) + O(uH /h);
+2. accuracy of the adjoint: ∥δ ai ∥ = O(uL ) + O(uH /h);
+3. accuracy of the gradient: ∥δ g ∥ = O(uL ) + O(uH /h).
+The theorem has practical implications for choosing a step size. Balancing the two
+bounds O(uL ) and O(uH /h) yields a crossover at h ∼ uH /uL . For h ≫ uH /uL , the
+O(uL ) term dominates and the mixed precision scheme works well. For h ≪ uH /uL ,
+the accumulation term O(uH /h) dominates and limits the performance of mixed precision training. In between, the performance depends on the constants.
+Lemma 4.3 (Forward error). Under Theorem 4.1, for all i = 1, . . . , N , the relative
+i
+forward propagation error δ yi = yiỹ−ỹ
+satisfies
+i
+(4.7)
+∥δ yi ∥ ≤ ∥δ y0 ∥ exp(ti K1 ) + (exp(ti K1 ) − 1) (K2 uL + K3
+uH
+),
+h
+for constants K1 , K2 , K3 independent of h.
+Proof. The ith step of the exact and mixed precision scheme are, respectively,
+yi+1 = yi + hΦ(yi )
+(1 + ri+1
+H )ỹi+1 = (ỹi + hΦ̃(ỹi ))
+Subtracting the two gives the error
+(4.8)
+yi+1 − ỹi+1 = (yi − ỹi ) + h (Φ(yi ) − Φ̃(ỹi )) + ri+1
+H ỹi+1 .
+Using Taylor’s theorem, the error in the step computation can be expressed as
+Φ(yi ) − Φ̃(ỹi ) = Φ(yi ) − Φ(ỹi ) + Φ(ỹi ) − Φ̃(ỹi )
+= DΦ(x̃i )eyi + eΦ(yi )
+where DΦ is the Jacobian of the increment function Φ, the jth component of x̃i is
+between the corresponding components of ỹi and yi , and eΦ(yi ) = Φ(ỹi ) − Φ̃(ỹi ).
+Substituting this into (4.8) gives
+eyi+1 = (I + hDΦ(x̃i ))eyi + heΦ(yi ) + ri+1
+H ỹi+1 ,
+12
+E. CELLEDONI ET AL.
+where I denotes the identity matrix. At this point, we can already see that the error
+due to the low-precision computation of the increment function is scaled by h while
+the roundoff error from adding the increment is not, which can cause it to dominate
+the error propagation as the total number of time steps, N , increases. To get a relative
+error, we divide component-wise by ỹi+1 and simplify
+eΦ(yi )
++ ri+1
+δ yi+1 = ỹi+1 −1 (I + hDΦ(x̃i ))ỹi δ yi + h
+H ,
+ỹi+1
+and obtain the bound
+∥δ yi+1 ∥ ≤ ∥ỹi+1 −1 (I + hDΦ(x̃i )) ỹi ∥ ∥δ yi ∥ + h ∥
+eΦ(yi )
+∥ + ∥ri+1
+H ∥.
+ỹi+1
+To obtain a step-dependent bound on the first term, we use (4.1) and obtain
+∥ỹi+1 −1 (I + hDΦ(yi )) ỹi ∥ ≤ 1 + h(Gy + LΦ µy ) + uH ,
+where we have used that
+i+1
+−1
+ỹi+1 −1 ỹi = ỹi+1 −1 ((1 − ri+1
+H )ỹi+1 − hΦ̃(ỹi )) = 1 − rH − hỹi+1 Φ̃(ỹi ),
+and therefore ∥ỹi+1 −1 ỹi ∥ ≤ 1 + hGy + uH upon discarding higher order terms in h.
+To obtain a step-independent bound on the second term, we use (4.4) and obtain
+∥
+eΦ(yi )
+Φ̃(ỹi )
+Φ̃(ỹi )
+∥=∥
+δ Φ(yi ) ∥ ≤ ∥
+∥ ∥δ Φ(yi ) ∥ ≤ Gy MΦ uL .
+ỹi+1
+ỹi+1
+ỹi+1
+This gives the recursive error bound
+∥δ yi+1 ∥ ≤ (1 + hα) ∥δ yi ∥ + (hβuL + uH ),
+with α = µy LΦ + Gy and β = MΦ Gy and applying the linear recursion formula [30,
+Lemma 7.2.2.2], we get finally
+∥δ yi ∥ ≤ exp(ti α)∥δ y0 ∥ +
+exp(ti α) − 1
+uH
+(βuL +
+).
+α
+h
+Lemma 4.4 (Adjoint error). Under Theorem 4.1, the relative adjoint error δ ai =
+satisfies
+ai −ãi
+ãi
+∥δ ai ∥ ≤ exp((T − ti )K4 )∥δ aN ∥ + K5 ∥δy0 ∥ + (K6 uL + K7
+uH
+),
+h
+for constants K4 , K5 , K6 , K7 independent of h.
+Proof. The relative error in the terminal adjoint state is equal to the relative
+error of the low-precision evaluation of ∇C, that is, δ aN = δ ∇C . For the i < N th step,
+subtracting the low-precision adjoint step, ãi−1 from exact counterpart, ai−1 , we get
+the error propagation
+eai−1 = eai − hedai + ri−1
+H ãi−1 ,
+where the error in the increment is given by
+edai = da i − dã i = DΦ(yi−1 )⊺ ai − DΦ̃(ỹi−1 )⊺ ãi
+= DΦ(yi−1 )⊺ eai + (DΦ(yi−1 ) − DΦ̃(ỹi−1 ))⊺ ãi .
+13
+MIXED PRECISION TRAINING OF NEURAL ODES
+This gives the error propagation
+⊺
+eai−1 = (I − hDΦ(yi−1 )⊺ )eai − h (DΦ(yi−1 ) − DΦ̃(ỹi−1 )) ãi + ri−1
+H ãi−1 .
+By dividing component-wise by ãi−1 and simplifying
+⊺
+δ ai−1 = ãi−1 −1 (I − hDΦ(yi−1 )⊺ )ãi ⋅ δ ai − hãi−1 −1 (DΦ(yi−1 ) − DΦ̃(ỹi−1 )) ãi + ri−1
+H .
+Using the bounds on the Jacobian, we see that
+∥ãi−1 −1 (I − hDΦ(yi−1 )⊺ )ãi ∥ ≤ 1 + h(Ga + µa LΦ ) + uH
+where we have used
+i−1
+ãi−1 −1 ãi = ãi−1 −1 ((1−ri−1
+H )ãi−1 +hdai ) = 1−rH +h
+dai
+,
+ãi−1
+∥ãi−1 −1 ãi ∥ ≤ 1+hGa +uH .
+Taking the norm of both sides and using the triangle inequality, and dropping terms
+O(huH ), we obtain
+∥δ ai−1 ∥ ≤ (1 + h(µa LΦ + Ga ))∥δ ai ∥ + hµa ∥DΦ(yi−1 )⊺ − DΦ̃(ỹi−1 )⊺ ∥ + uH .
+To obtain a step-independent bound on the second term, we compute
+∥DΦ(yi−1 )⊺ − DΦ̃(ỹi−1 )⊺ ∥ = ∥(DΦ(yi−1 ) − DΦ(ỹi−1 ))⊺ + (DΦ(ỹi−1 ) − DΦ̃(ỹi−1 ))⊺ ∥
+≤ ∥(DΦ(ỹi−1 ) − DΦ(yi−1 ))⊺ ∥ + ∥(DΦ(ỹi−1 ) − DΦ̃(ỹi−1 ))⊺ ∥
+≤ LDΦ ∥δ yi−1 ỹi−1 ∥ + uL MDΦ ∥DΦ̃(ỹi−1 )⊺ ∥
+≤ LDΦ My ∥δ yi−1 ∥ + uL MDΦ LΦ̃ ,
+where we used the Lipschitz continuity of DΦ, (4.5), the upper bound of {∥yi ∥}N
+i=0 and
+the boundedness of DΦ̃ (4.2). Dropping higher order terms, we obtain the recursive
+error bound
+∥δ ai−1 ∥ ≤ (1 + hγ)∥δ ai ∥ + hθ∥δyi−1 ∥ + (hσuL + uH ),
+with γ = (µa LΦ + Ga ), τ = µa LDΦ My , σ = µa MDΦ LΦ̃ . Using (4.7), we can bound the
+contributions of the forward error as
+∥δ yi ∥ ≤ ∥δ y0 ∥ exp(tN K1 ) + K̃2 uL + K̃3
+uH
+,
+h
+∀i,
+where K̃2 = (exp(tN K1 ) − 1)K2 and K̃3 = (exp(tN K1 ) − 1)K3 . This allows us to
+apply [30, Lemma 7.2.2.2] to
+∥δ ai−1 ∥ ≤ (1 + hγ)∥δ ai ∥ + h (τ ∥δ y0 ∥ exp(tN K1 ) + (τ K̃2 + σ)uL + (τ K̃3 + 1)
+uH
+),
+h
+which gives the final estimate
+∥δ ai ∥ ≤ exp((tN − ti )γ)∥δ aN ∥
++
+τ ∥δ y0 ∥
+uH
+exp((tN − ti )γ) − 1
+(
++ (τ K̃2 + σ)uL + (τ K̃3 + 1) ) .
+γ
+exp(tN K1 )
+h
+14
+E. CELLEDONI ET AL.
+Lemma 4.5 (Gradient error). Under Theorem 4.1, the relative error of g = dL
+dθ
+satisfies
+∥δ g ∥ = O(uL ) + O(uH /h).
+Proof. The gradient accumulations are
+N −1
+g = h ∑ Q32 (
+i=0
+∂Φ
+(Q16 (yi ))⊺ Q16 (ai )) .
+∂θ
+The sum contains N = T /h terms, so we must make sure it does not grow unboundedly.
+Each term in the sum has an error of hO(uL ) from the low-precision computations,
+and the high-precision summation adds O(uH ) for each of the N terms. Since N and
+h cancel in the uL term (giving N hO(uL ) = T O(uL )), while the high-precision errors
+accumulate as N O(uH ) = Th O(uH ), the result follows.
+We are finally ready to prove our main result Theorem 4.2.
+Proof of Theorem 4.2. The first item follows from Lemma 4.3. The second item
+follows from Lemma 4.4, noting that using (4.3) and (4.6) we have
+∥δ aN ∥ ≤ ∥
+∇C(yN ) − ∇C̃(ỹN )
+∥
+∇C̃(ỹN )
+∇C(ỹN ) − ∇C̃(ỹN )
+∇C(yN ) − ∇C(ỹN )
+∥+∥
+∥
+∇C̃(ỹN )
+∇C̃(ỹN )
+L∇C
+≤
+My ∥δyN ∥ + M∇C uL ,
+m∇C
+≤∥
+and using Lemma 4.3 for bounding ∥δ yN ∥. The third item follows from Lemma 4.5.
+We note the recurrent theme that the low-precision errors enter through function
+evaluations multiplied by h and thus accumulate as O(uL ), independent of h while
+the high-precision errors from the state, adjoint, and gradient updates accumulate as
+O(uH /h).
+5. Implementation and Software. We implement the mixed precision forward propagation of Algorithm 3.1 and the customized backward propagation with
+dynamic scaling of Algorithm 3.2 for neural ODEs in the PyTorch package rampde.
+The package is designed to train neural ODEs using mixed precision as effectively
+as in single precision while reducing memory usage and time to solution. We use
+PyTorch’s built-in autocast functionality and hardware support to accelerate computations particularly on modern GPUs equipped with tensor compute units.
+To allow users to experiment with rampde without excessive code changes, our
+software is designed to closely mirror that of torchdiffeq [3], the perhaps most
+commonly used library for neural ODE training. In most cases, using our package
+only requires changing an import and adding an autocast context, as illustrated in
+the minimal example in Figure 2.
+A key difference to torchdiffeq is that our package is limited to discretize-thenoptimize schemes using fixed time steps.
+The autocast context in the above example controls the mixed precision computation including casting variables and accelerating whitelisted operations; see the
+documentation of PyTorch’s built-in autocast functionality [25]. Our current implementation is limited to CUDA-enabled GPUs, where we support both float16
+MIXED PRECISION TRAINING OF NEURAL ODES
+15
+#from torchdiffeq import odeint
+from rampde import odeint
+...
+with autocast(device_type=’cuda’, dtype=dtype_low):
+y = odeint(func, y0, timesteps)
+loss = L(y)
+loss.backward()
+Fig. 2: Minimal example for switching from torchdiffeq to rampde requires only
+changing the import statement and wrapping the ODE solve, loss evaluation, and
+backward pass in a PyTorch autocast context that specifies the low-precision dtype.
+and bfloat16 arithmetic. Users can also experiment with bfloat16 on some CPUs.
+When mixed precision is not supported (e.g., on Apple Silicon/MPS devices), the
+code automatically falls back to single-precision arithmetic.
+The rampde package can be installed via pip or conda. The source code is hosted
+on Github where we also provide detailed instructions, minimal examples, and list all
+required dependencies with explicit version constraints. We publish the code under
+the permissive MIT license.
+The key component of our package is the mixed precision forward propagation
+in Algorithm 3.1 and the custom backpropagation with dynamic adjoint scaling in Algorithm 3.2. Our package is designed modularly to allow extending the available forward solvers (currently, forward Euler and RK4) and scaling (currently, no scaling for
+testing and dynamic adjoint scaling as default).
+To achieve optimal performance across different precision formats and scaling requirements, we provide three backward pass implementations that share the same
+forward propagation. The unscaled variant eliminates overflow checking and scaling
+infrastructure for minimal overhead and is the default for float32 and bfloat16,
+where the wider range makes overflow unlikely. The unscaled-safe variant adds exception handling for overflow protection and is the default for float16 without dynamic
+scaling. It provides compatibility with PyTorch’s standard GradScaler when overflow
+protection is needed without dynamic scaling overhead. The dynamic variant implements the full scaling algorithm from Algorithm 3.2 with automatic scale adjustment
+for most robust float16 training. The appropriate solver variant is automatically
+selected based on the precision format and loss scaler type, removing the burden of
+manual selection from users while ensuring optimal performance for each configuration.
+Although the package is primarily designed to support the development of mixed
+precision algorithms for neural ODE, our implementation is optimized to be deployed
+on recent GPUs with tensor compute units and we tested the code on NVIDIA RTX
+A6000 GPUs. On our hardware, we find that the performance gains can be significant
+when the problem sizes are adequate for tensor cores and sufficiently large.
+To verify the correctness of our code, we include a suite of unit tests. Using a
+linear ODE system, we test the approximation of solution and gradients. Using a
+nonlinear ODE, we test the correctness of our manual backward propagation. Using Theorem 3.1, we test the effectiveness of our adjoint scaling. We also implement a
+regression test using a linear ODE to ensure that future updates to the code maintain
+some speed-ups for sufficiently large systems on our hardware.
+One limitation of our package is that our custom backward pass casts all neural
+16
+E. CELLEDONI ET AL.
+network weights and inputs to the specified low precision rather than using autocast.
+This implementation was needed because of the limited interoperability of PyTorch’s
+autocast and autograd features. This means that all operations, including blacklisted
+ones in autocast, are performed in low-precision. To avoid possible discrepancies
+between forward and backward pass, users need to add manual casting operations
+around blacklisted operations in their neural network model. We closely monitor
+release notes of future versions of PyTorch and will update our code when the support
+for automatic mixed precision is sufficiently improved.
+6. Numerical Experiments. In this section, we demonstrate the effectiveness
+of our mixed precision training framework for neural ODEs across three learning
+tasks of increasing computational complexity. All experiments were conducted on
+NVIDIA RTX A6000 GPUs, which provide hardware acceleration for both float16
+and bfloat16 arithmetic through tensor compute units. We implemented our algorithms in PyTorch and provide the open-source rampde package for reproducibility.
+We compare our implementation against the widely-used torchdiffeq package [3]
+across different floating-point precisions and experiment with different scaling strategies.
+6.1. Continuous Normalizing Flows. Continuous Normalizing Flows (CNFs)
+are a class of generative models that compute a transformation between a complex
+target distribution, πdata , represented by samples and a simple base distribution, π1 ,
+usually a standard normal through a continuous-time flow [4, 10]. Using the change
+of variables formula, it can be seen that the log-likelihood of a data point x ∼ πdata
+under the flow is given by
+(6.1)
+log πdata (x) = log π1 (z(1)) − ℓ(1),
+where z(1) and ℓ(1) are the terminal state of the neural ODE system with joint state
+y(t) = [z(t), ℓ(t)]⊺ ,
+dy
+v(t, z(t), θ)
+= f (t, y(t), θ) = [
+],
+)
+−tr ( ∂v
+dt
+∂z
+t ∈ (0, 1],
+x
+y(0) = [ ] .
+0
+Here, z(t) ∈ Rd tracks the trajectories of the samples, ℓ(t) ∈ R computes the volume
+change, and the velocity field v ∶ [0, 1]×Rd ×Rp → Rd is parameterized by a neural network. To train the network weights, we minimize the expected negative log-likelihood
+over πdata . To generate new samples, we reverse the flow with terminal state obtained
+from the standard normal distribution. Assuming backward stability and sufficiently
+accurate time integration, the neural ODE enables tractable computations of the inverse of the flow and likelihood estimation. The high accuracy requirements in the
+ODE solver make CNF an interesting testbed problem for mixed precision training.
+We evaluate our mixed precision framework on three standard 2D benchmark
+datasets (2-spirals [18], 8-Gaussians, and checkerboard). To enable a direct comparison with torchdiffeq, we modify the implementation of the two-dimensional toy
+problems used in [10]. We use the discretize-then-optimize approach and integrate
+the augmented ODE using RK4 with 128 fixed timesteps. We use the Adam optimizer and train for 2000 iterations with batch size 1024 and learning rate 0.01 without
+weight decay. We evaluate the performance using validation negative log-likelihood
+and assess the visual quality of generated samples. Following [10], we parameterize
+MIXED PRECISION TRAINING OF NEURAL ODES
+17
+the vector field using a hypernetwork, that is,
+v(t, z, θ) =
+1 w
+∑ Uj (t) ⋅ tanh(Wj (t)z + bj (t)),
+w j=1
+where {Wj (t), bj (t), Uj (t)}w
+j=1 are computed using three fully connected layers with
+hidden dimension 32, generating w = 128 sets of time-dependent weights for the velocity field with weights θ. The most significant modification we made to the code is
+replacing the stochastic trace estimation with a direct implementation of tr(∂v/∂z),
+because the automatic differentiation did not reliably compute derivatives in the precision set by autocast in our experiments.
+Figure 3 visualizes the quality of generated samples across different precision formats and scaling strategies. Both torchdiffeq and rampde produce visually indistinguishable samples to single precision when proper scaling is applied, demonstrating
+that mixed precision training leads to performance similar to that of single precision.
+The quantitative results in Table 2 confirm this observation, with validation losses
+remaining consistent across precisions when scaling is enabled. One indication that
+scaling is essential can be seen in the torchdiffeq results at float16 where the training fails to reduce the validation loss. The losses of all models start at approximately
+4 for the 2-spirals dataset but for torchdiffeq without gradient scaling, the final
+loss is around 9.0, compared to 2.7 for the successful experiments. We observe similar
+results for torchdiffeq without scaling on the other datasets. Both gradient scaling
+and dynamic adjoint scaling effectively stabilize the float16 training.
+The two ODE solver implementations differ in their computational cost due to
+their different memory-compute tradeoffs. While torchdiffeq stores all intermediate
+states and computational graphs during the forward pass, rampde saves only the states
+and recomputes the ODE dynamics during backpropagation, which lowers memory
+usage at the cost of additional computation. This results in a large reduction of memory usage (1.3GB for torchdiffeq to 35MB for rampde in float32) while increasing
+the backward pass time by approximately 50% for rampde. For these small-scale 2D
+problems, reducing the precision did not yield wall-clock speedups. This is probably
+due to the small problem size, which leads to poor utilization of the hardware’s tensor
+cores and the overhead of precision conversions.
+Next, we illustrate the behavior of roundoff errors in both approaches to empirically support our theoretical analysis in section 4. To this end, we use a network
+trained using rampde in float32 using the 2 spirals dataset and evaluate the relative errors of state and gradients to double precision as the number of time steps
+increases. In Figure 4, we show the relative errors for float16 with proper scaling,
+that is, gradient scaling for torchdiffeq and dynamic adjoint scaling for rampde.
+It can be seen that both approaches accurately approximate the terminal state and
+the initial adjoint, which is the derivative for the initial value. For torchdiffeq we
+notice a slight positive trend in the errors of the weight gradients in this example.
+As expected from our theory, the error in the weight gradients is comparable for the
+different step sizes in rampde.
+6.2. Optimal Transport Flows. We test the impact of mixed precision training on a CNF example with optimal transport regularization using the BSDS300
+dataset [19] following the experimental setup in our previous work [22]. The dataset
+is a 63-dimensional feature representation derived from natural image patches in the
+original Berkeley segmentation dataset. The dataset size makes it an attractive target
+for mixed precision training because of the large memory and computational costs and
+18
+E. CELLEDONI ET AL.
+rampde
+torchdiffeq
+rampde
+torchdiffeq
+rampde
+target
+float16 dynamic
+target
+float16 dynamic
+target
+float16 dynamic
+float16 grad
+float16 none
+bfloat16
+torchdiffeq
+Fig. 3: Comparison of continuous normalizing flow (CNF) sample quality in subsection 6.1 across precision formats and ODE solvers on 2D datasets also used in [10].
+The columns contain the datasets: 2-spirals (left pair), 8-Gaussians (center pair), and
+checkerboard (right pair) datasets. For each dataset, there are two columns, comparing torchdiffeq (left) and rampde (right). Rows demonstrate different precision and
+scaling configurations. The bottom row shows ground truth targets with float16
+dynamic scaling, which is only available in rampde. Across these tests, the rampde
+solver exhibits visually comparable sample quality even without loss scaling.
+because, when adding the time to the ODE state as done in OT-Flow, the network is
+evaluated with 64-dimensional inputs, which increases tensor core utilization.
+Unlike standard CNFs, OT Flows adds transport costs to regularize the training
+objective and uses the underlying optimality condition to express the optimal velocity
+as the negative gradient of the value function. The training objective reads
+(6.2)
+1
+L(θ) = Ex∼πdata [α1 ( ∥z(1)∥2 − ℓ(1)) + cL (1) + α2 cHJB (1)]
+2
+where z(1), ℓ(1), cL (1), cHJB (1) track the trajectory of the sample, the volume change,
+the transport costs, and the violation of the Hamilton-Jacobi-Bellman (HJB) equation, respectively. They are the terminal states of the augmented neural ODE with
+states y(t) = [z(t), ℓ(t), cL (t), cHJB (t)]⊺ and dynamics
+⎡
+⎤
+−∇V (t, y(t), θ)
+⎢
+⎥
+⎢
+⎥
+dy
+∆V (t, y(t), θ)
+⎢
+⎥
+⎥,
+= fOT (t, y(t), θ) = ⎢
+1
+2
+⎢
+⎥
+∥∇V
+(t,
+y(t),
+θ)∥
+dt
+2
+⎢ ∂V
+⎥
+⎢∣ (t, y(t), θ) + 1 ∥∇V (t, y(t), θ)∥2 ∣⎥
+⎣ ∂t
+⎦
+2
+⎡x⎤
+⎢ ⎥
+⎢0⎥
+⎢ ⎥
+y(0) = ⎢ ⎥ .
+⎢0⎥
+⎢ ⎥
+⎢0⎥
+⎣ ⎦
+The OT-Flow approach parameterizes the value function V ∶ [0, 1] × Rd × Rp → R
+and computes its gradient and Laplacian analytically. For this experiment, we use a
+19
+MIXED PRECISION TRAINING OF NEURAL ODES
+Table 2: Mixed precision training results for Continuous Normalizing Flows (CNFs) on
+the 2D datasets 2-spirals [18], 8-Gaussians, and checkerboard. We test torchdiffeq
+and rampde with network evaluations in float32, bfloat16, and float16. For the
+latter, we test gradient scaling (Grad), no scaling (None), and dynamic scaling (Dyn).
+Both solvers achieve comparable results to single precision in bfloat16 and float16
+with proper scaling. For float16 without scaling, torchdiffeq performs 2000 iterations without NaN exceptions but the training loss increases. Since these are
+small-scale tests, we observe no speedup and only slight memory savings compared
+to single precision. As expected, rampde uses significantly less memory at the cost of
+more expensive backpropagation.
+float32
+torchdiffeq rampde
+bfloat16
+torchdiffeq rampde
+Metric
+float16
+torchdiffeq
+Grad
+None
+Grad
+rampde
+None
+Dyn
+2-spirals
+Val Loss
+Avg Fwd Time (s)
+Avg Bwd Time (s)
+Total Time (s)
+Max Memory
+2.671
+0.41
+0.60
+2026.2
+1.3GB
+2.670
+0.27
+0.88
+2312.0
+35.3MB
+2.667
+0.47
+0.68
+2304.1
+919.5MB
+2.674
+0.32
+1.03
+2694.3
+29.6MB
+2.666
+0.48
+0.70
+2362.9
+919.5MB
+9.065
+0.49
+0.70
+2377.7
+919.5MB
+2.679
+0.33
+1.16
+2980.1
+29.7MB
+2.664
+0.33
+1.15
+2961.7
+29.7MB
+2.673
+0.33
+1.68
+4009.8
+29.5MB
+8-Gaussians
+Val Loss
+Avg Fwd Time (s)
+Avg Bwd Time (s)
+Total Time (s)
+Max Memory
+2.805
+0.42
+0.61
+2047.5
+1.3GB
+2.882
+0.28
+0.89
+2329.2
+35.3MB
+2.888
+0.48
+0.69
+2341.1
+919.5MB
+2.859
+0.33
+1.04
+2747.4
+29.6MB
+2.831
+0.49
+0.72
+2407.5
+919.5MB
+9.448
+0.49
+0.71
+2389.6
+919.5MB
+2.840
+0.32
+1.15
+2949.1
+29.7MB
+2.828
+0.33
+1.16
+2985.9
+29.7MB
+2.879
+0.33
+1.71
+4082.5
+29.5MB
+checkerboard
+Val Loss
+Avg Fwd Time (s)
+Avg Bwd Time (s)
+Total Time (s)
+Max Memory
+3.565
+0.41
+0.61
+2038.6
+1.3GB
+3.592
+0.27
+0.89
+2328.9
+35.3MB
+3.565
+0.48
+0.69
+2336.2
+919.5MB
+3.560
+0.33
+1.05
+2755.6
+29.6MB
+3.549
+0.48
+0.71
+2384.2
+919.5MB
+12.366
+0.49
+0.71
+2399.6
+919.5MB
+3.604
+0.33
+1.15
+2958.0
+29.7MB
+3.566
+0.33
+1.17
+3005.6
+29.7MB
+3.573
+0.33
+1.70
+4068.0
+29.5MB
+wider version of the architecture as in [22], which consists of an opening layer with
+64 inputs (concatenating z(t) and t) and 1024 outputs, followed by one residual layer
+and one affine layer that maps the 1024 outputs to a scalar. The activation function
+is the antiderivative of the tanh function, which we compute in single precision. As
+in [22], we use α1 = 800, α2 = 2000. Sample quality is evaluated using the Maximum
+Mean Discrepancy (MMD) metric in addition to the individual loss components. The
+ODE is integrated using RK4 with 16 equidistant time steps during both training
+and 30 during evaluation. We train for up to 10,000 iterations with batch size 512,
+employing the same stopping criteria as in the original OT-Flow experiments to enable
+early stopping when the validation loss stops improving.
+Table 3 presents the results on the BSDS300 dataset using a set-up similar to
+that of the CNF experiment. Our baseline in this experiment is TensorFloat-32
+(tfloat32), which is the default float32 mode on modern NVIDIA GPUs (Ampere
+and newer). Unlike pure float32, tfloat32 internally uses mixed precision within
+tensor cores. Specifically, it rounds float32 inputs to 10-bit mantissas while maintaining the 8-bit exponent range, effectively performing computations in a reduced
+precision before accumulating in float32. This hardware-level mixed precision provides speed benefits while maintaining the programming interface of float32. In
+this experiment, float16 training fails to converge without gradient scaling due to
+NaN in the gradients in the beginning of training. This indicates that the limited
+range of float16 requires careful scaling or hyperparameter tuning to prevent gradi-
+20
+E. CELLEDONI ET AL.
+Euler
+torchdiffeq
+rampde
+100
+100
+10−1
+10−1
+10−2
+10−2
+10−3
+10−3
+10−4
+64
+128
+256
+512
+1024
+2048
+10−4
+4096
+Relative Error
+RK4
+10−1
+10−2
+10−3
+10−4
+64
+128
+256
+512
+1024
+2048
+4096
+100
+100
+128
+256
+512
+1024
+2048
+4096
+Solution
+10
+Backward (solid):
+10−2
+10−3
+10−4
+64
+Forward (dashed):
+−1
+64
+128
+256
+512
+1024
+2048
+4096
+Initial Value
+Layer 1 Weights
+Layer 1 Bias
+Layer 2 Weights
+Layer 2 Bias
+Output Weights
+Output Bias
+Number of Time Steps
+Fig. 4: Roundoff error experiment for the 2D Continuous Normalizing Flow training
+using the 2-spirals dataset in subsection 6.1. We compare the accuracy of forward
+(dashed) and backward propagation (solid) in float16 for torchdiffeq (left) and
+rampde (right) for forward Euler (top) and RK4 (bottom) as the number of time
+steps increases. We measure the relative error of each quantity specified in the legend
+against the float64 computation. The accuracy of the solution and gradients for the
+initial value is consistent for torchdiffeq, while the gradients of the neural network
+weights become slightly less accurate as N grows. Consistent with our analysis in section 4, the relative errors for rampde remain stable.
+ent underflow. With appropriate scaling strategies, all precision configurations achieve
+comparable validation metrics: negative log-likelihoods range from -159 to -167, transport costs remain bounded between 2.8 and 3.3, and HJB penalties stay close to 1.0,
+indicating that the mixed precision schemes perform comparably to single precision.
+The Maximum Mean Discrepancy (MMD) values, which measure sample quality, are
+comparable (∈ [0.02, 0.05]) in all successful configurations, indicating a comparable
+match between the data and the generated distributions across the precisions.
+Compared to the small-scale CNF experiment, the memory savings of the mixed
+precision training for each scheme are more pronounced (almost 50% savings for
+torchdiffeq and 25% savings for rampde). As before, rampde significantly reduces
+the memory footprint in each configuration. We observe a modest speedup in the
+float16 and bfloat16 configurations compared to tfloat32, especially in the average time of the forward passes. As expected, rampde’s backward pass takes longer
+than in torchdiffeq due to the recomputation of the dynamics. The overall training
+time varies slightly due to the early stopping.
+This experiment demonstrates that mixed precision training can be attractive for
+high-dimensional optimal transport problems, with the choice of precision and solver
+depending on the specific computational constraints. For memory-limited scenarios
+typical in large-scale generative modeling, rampde with bfloat16 offers an excellent
+balance, providing 10× memory reduction with only modest speed penalties. When
+training speed is paramount and memory is available, torchdiffeq with bfloat16
+21
+MIXED PRECISION TRAINING OF NEURAL ODES
+Table 3: Mixed precision training results for optimal transport flows (OT-Flow) on
+the 63-dimensional BSDS300 feature dataset. We test torchdiffeq and rampde across
+tfloat32, bfloat16, and float16 precisions and for the latter use different scaling
+strategies (Grad=gradient scaling, None=no scaling, Dyn=dynamic adjoint scaling).
+Both solvers fail to converge in float16 without gradient scaling (indicated by ”—”).
+With proper scaling, all configurations achieve similar validation metrics but vary in
+computational costs. By avoiding re-computations in the backward pass, torchdiffeq
+generally is faster but requires more memory. In contrast, rampde achieves significant
+memory savings at some additional costs during the backward pass. Both schemes
+see slight speedups in 16-bit precisions compared to tfloat32.
+tfloat32
+torchdiffeq
+rampde
+bfloat16
+torchdiffeq
+rampde
+Metric
+Val Loss
+Val L
+Val NLL
+Val HJB
+Val MMD
+Avg Fwd Time (s)
+Avg Bwd Time (s)
+Avg Time per Step (s)
+Total Time (s)
+Total Iterations
+Max Memory (GB)
+-128767.7
+3.001
+-163.7
+1.079
+0.0332
+0.246
+0.374
+0.620
+6016.0
+9,700
+18.9
+-124379.1
+3.292
+-159.0
+1.416
+0.0237
+0.195
+0.613
+0.808
+5898.5
+7,300
+2.0
+-129675.6
+2.986
+-164.8
+1.061
+0.0285
+0.211
+0.310
+0.521
+5160.7
+9,900
+11.1
+-128714.9
+2.871
+-163.4
+1.000
+0.0469
+0.163
+0.515
+0.677
+6569.3
+9,700
+1.5
+float16
+torchdiffeq
+Grad
+None
+-131398.6
+3.041
+-167.0
+1.093
+0.0285
+0.212
+0.310
+0.521
+5005.2
+9,600
+11.1
+—
+—
+—
+—
+—
+—
+—
+—
+—
+—
+—
+Grad
+rampde
+None
+Dyn
+-131309.3
+3.059
+-166.9
+1.098
+0.0328
+0.161
+0.537
+0.698
+6701.3
+9,600
+1.5
+—
+—
+—
+—
+—
+—
+—
+—
+—
+—
+—
+-129021.0
+3.114
+-164.0
+1.086
+0.0276
+0.162
+0.780
+0.942
+9140.8
+9,700
+1.5
+delivers the fastest convergence.
+6.3. STL-10 Image Classification. To evaluate the potential of our mixed
+precision scheme to reduce memory consumption and improve training time on a
+large-scale learning problem, we apply it to train a Neural ODE-based convolutional
+neural network to classify the STL-10 dataset. Rather than improving the stateof-the-art accuracy, we focus on the computational aspects of this problem and the
+comparison of our algorithm to torchdiffeq in different precisions.
+The STL-10 dataset contains 13,000 labeled natural images divided into 10 classes
+and is derived from the larger ImageNet dataset. We split the 5,000 training images
+into 4,000 training and 1,000 validation images, and evaluate on the full set of 8,000
+test images. Each image has three color channels for RGB and is 96 × 96 pixels.
+In order to generalize effectively from only 500 labeled training images per class,
+we use data augmentation during training. We upscale the images to 128 × 128 to
+use the tensor cores efficiently, and we use a random resize crop with a uniform
+scale sampled from [0.5, 1.0] and aspect ratio from [0.75, 1.33]. We then apply a
+random horizontal flip (probability 0.5) and apply a color jitter to manipulate the
+brightness, contrast, saturation, and hue with respective maximum adjustments of
+0.4, 0.4, 0.4, and 0.1. To encourage the model to focus more on shapes, texture, and
+edges rather than relying on color information, we convert the image to grayscale with
+0.1 probability. Finally, we normalize the image to zero mean and unit variance using
+the per-channel mean and standard deviation computed from the training images. For
+the validation and test images, we only perform center cropping to 128 × 128, tensor
+conversion, and normalization.
+We use a version of the parabolic CNN architecture proposed in [27] with about
+12.6M trainable weights. This architecture provides a particularly challenging test
+case for mixed precision training because its hyperparameter choice is less well under-
+22
+E. CELLEDONI ET AL.
+stood and it is critical to avoid precision-specific hyperparameter optimization. The
+architecture consists of several blocks, three of which are defined as neural ODEs. The
+first block is an opening layer that maps the RGB images to 128 channels with a 3 × 3
+convolution followed by instance normalization and ReLU activation. The output of
+the opening layer is used as the initial state of the first neural ODE block governed
+by the dynamics
+(6.3)
+d
+y(t) = −W(t)⊺ N (σ (W(t)y(t) + b(t))) ,
+dt
+t ∈ (0, 1].
+Here, b is a bias, W is a convolution operator with 128 input and output channels and
+3×3 stencils, N denotes the instance normalization, and σ is the ReLU activation. We
+discretize the neural ODE with four equidistant RK4 steps and model the weights and
+biases as piecewise constants on each time interval. The terminal state of the neural
+ODE block is then fed into a connecting block that consists of a 3 × 3 convolution
+that doubles the number of channels, instance normalization, ReLU activation, and
+an average pooling layer to halve the number of pixels in each direction. This is
+followed by another neural ODE block of the form (6.3) but with twice the number
+of channels, followed by another connector, and a final neural ODE block with 512
+channels and images of size 32 × 32. Finally, the feature channels are global averaged
+to reduce sensitivity to translations before the final fully connected layer. The loss
+function is a softmax cross-entropy loss.
+We investigate whether evaluating the forward pass and backward pass in 16-bit
+precisions using PyTorch’s autocast context can lead to similar performance to single
+precision training at reduced computational cost. For rampde, this means that the
+three neural ODE blocks are evaluated with our custom mixed precision handling,
+while the opening and connecting blocks use the default whitelisted and blacklisted
+operators. We use the same strategy to evaluate the model when testing our rampde
+package and the baseline, torchdiffeq.
+We compare tfloat32, bfloat16, and float16 floating-point precisions and for
+the latter we experiment with gradient scaling, dynamic scaling (rampde only) and
+no scaling. Each configuration is trained with SGD (momentum 0.9, weight decay
+5 × 10−4 ) for 160 epochs, batch size 16, initial learning rate 0.05, and a cosine annealing schedule. All experiments use a fixed random seed of 25 for data splitting
+and model initialization to ensure reproducibility. We calculate the loss and accuracy
+on the training and validation sets and plot the training loss versus wall-clock time
+in Figure 5. After the training is completed, we compute the accuracy and loss on the
+canonical 8,000-image STL-10 test split. We summarize all key performance metrics
+and additional statistics (training time, peak memory) in Table 4.
+Although we used the same random seed for the data split and initialization,
+we observed that training is not fully deterministic, which is likely due to nondeterministic low-level hardware behavior.
+At float16, torchdiffeq fails early on in the training as the loss is beyond the
+representable range (at iteration 9 without gradient scaling and iteration 31 with
+scaling). This demonstrates the need for careful combination of the precisions or
+more flexible dynamic scaling schemes when training neural ODEs in float16. In
+contrast, our rampde implementation successfully trains in float16 even without
+scaling, though dynamic scaling provides the best results.
+This experiment indicates that MPT can achieve memory and runtime reduction for large-scale problems while maintaining competitive accuracy. Comparing the
+memory usage across implementations, rampde reduces peak memory from 21.5GB to
+23
+MIXED PRECISION TRAINING OF NEURAL ODES
+Training Loss vs Training Time
+Training Loss
+10
+▲ torchdiffeq (dashed):
+tfloat32
+bfloat16
+0
+■ rampde (solid):
+tfloat32
+bfloat16
+float16+Dyn
+float16+None
+10−1
+10−2
+0
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+Training Time (hours)
+Fig. 5: Training loss convergence for the STL-10 experiment in subsection 6.3 comparing torchdiffeq (triangular markers, dashed lines) and rampde (square markers, solid
+lines) in different precisions. The plot shows training loss (log scale) versus wall-clock
+time in hours, demonstrating that mixed precision variants can achieve comparable
+final loss values more quickly. For clarity, we omit rampde in float16 with gradient
+scaling as its curve is similar to that without scaling. We also omit torchdiffeq at
+float16 as it failed with NaN after a few training steps even with gradient scaling.
+Table 4: STL10 image classification performance for torchdiffeq and rampde. Our
+rampde implementation achieves similar accuracy in 16-bit than in single precision
+while reducing the memory footprint and training time by almost a factor of two.
+With float16 precision it works well with gradient scaling (Grad) but achieves slightly
+better test accuracy with dynamic scaling (Dyn) albeit at some additional cost during
+backward. Torchdiffeq fails in float16 without loss scaling due to a NaN.
+float32
+torchdiffeq rampde
+tfloat32
+torchdiffeq rampde
+bfloat16
+torchdiffeq rampde
+Metric
+STL10
+Val Acc
+Val Loss
+Test Acc
+Test Loss
+Avg Fwd Time (s)
+Avg Bwd Time (s)
+Max Memory
+0.762
+0.878
+0.742
+0.929
+0.29
+0.55
+21.5GB
+0.797
+0.752
+0.786
+0.768
+0.28
+0.77
+4.5GB
+0.742
+0.934
+0.746
+0.885
+0.28
+0.51
+21.5GB
+0.780
+0.765
+0.792
+0.745
+0.27
+0.73
+4.3GB
+0.735
+0.914
+0.747
+0.890
+0.19
+0.34
+6.9GB
+0.805
+0.667
+0.795
+0.732
+0.15
+0.40
+2.2GB
+torchdiffeq
+Grad
+0.110
+2.326
+0.100
+2.337
+1.16
+1.09
+6.9GB
+float16
+rampde
+Dyn
+Grad
+None
+0.783
+0.790
+0.778
+0.798
+0.15
+0.67
+2.4GB
+0.775
+0.824
+0.771
+0.808
+0.15
+0.43
+2.3GB
+0.784
+0.759
+0.787
+0.748
+0.15
+0.43
+2.3GB
+4.3GB in single precision, approximately a 5× reduction. For runtime performance,
+the fastest configuration overall is torchdiffeq with bfloat16 (0.19s forward, 0.34s
+backward per iteration). The fastest rampde configuration (bfloat16: 0.15s forward,
+0.40s backward) achieves comparable forward pass speed and only 43% overhead in
+the backward pass, while using 3× less memory (2.2GB vs 6.9GB). Within rampde,
+mixed precision variants provide approximately 1.8× speedup compared to tfloat32
+(0.27s vs 0.15s forward pass). Most importantly, all configurations maintain test accuracy above 77% when proper scaling is used, validating that neural ODEs can be
+effectively trained in mixed precision without sacrificing model performance or requiring precision-specific hyperparameter tuning. A step-size stability experiment on
+one of the trained STL-10 neural ODE blocks, sweeping hρ(J)/2 across the Dahlquist
+24
+E. CELLEDONI ET AL.
+boundary for the precision formats considered here, is reported in Appendix A.
+7. Discussion. We developed and analyzed mixed precision training (MPT)
+techniques for Neural ODEs that take advantage of low-precision support in modern
+hardware and improve scalability to larger problem sizes. Neural ODEs present unique
+challenges for existing MPT frameworks due to the potential accumulation of roundoff
+errors over many time steps. Following the intuition from roundoff error analysis and
+existing MPT guidelines, we accumulate in high precision while computing expensive
+neural network evaluations in low precision. We carefully analyze roundoff errors,
+provide an efficient implementation, and thoroughly validate our approach. Our results demonstrate that mixed precision neural ODEs can achieve accuracy comparable
+to single-precision training while offering significant memory reduction and, for adequately sized problems, also reduced training times.
+Our MPT approach has three main pillars. First, we designed explicit ODE
+solvers that maintain states and accumulate in high precision (float32) while evaluating the neural network in low precision (float16 or bfloat16) and implemented
+a custom backward propagation scheme that uses a similar principle for differentiation. Second, we developed a dynamic adjoint scaling scheme that adapts layer-wise
+scaling ideas to the continuous-time setting and automatically maintains the range
+during backpropagation. Third, our roundoff error analysis proves that this intuitive approach is theoretically sound in that the relative errors remain O(uL ) and
+do not accumulate uncontrollably with the number of time steps for reasonable step
+sizes. The CNF experiments empirically confirm that roundoff errors of our scheme
+behave as predicted by our theoretical analysis while that of our benchmark method,
+torchdiffeq, shows slight increase of errors for smaller step sizes.
+Our experiments demonstrate the potential of mixed precision training for neural
+ODEs. In the STL-10 image classification task, we achieved almost a 2× speedup and
+2× memory reduction using float16 and bfloat16 precisions compared to tfloat32,
+while maintaining over 76% test accuracy across all properly scaled configurations.
+The OT-Flow experiments on 63-dimensional data showed modest speedups with
+float16 and bfloat16 compared to tfloat32, validating the approach for moderately high-dimensional generative modeling tasks.
+Based on our theoretical and empirical findings, we offer the following recommendations for using mixed precision neural ODEs. We emphasize that MPT is most
+beneficial for problems with moderate accuracy requirements where data is inherently
+noisy and that are sufficiently large such that memory and the computational time of
+tensor-core friendly operations are limiting factors. In such situations, rampde with
+bfloat16 provides a good accuracy-memory tradeoff and may be sufficient. If more
+accuracy is required, rampde with gradient or dynamic scaling is worth considering
+and in our experiments did not require additional hyperparameter tuning that is otherwise common in float16. Finally, MPT can be attractive even if training times are
+higher when deployment requires low-precision inference, as MPT directly optimizes
+quantized neural ODEs and can avoid post-training quantization errors.
+Our approach has several limitations that suggest directions for future research.
+Performance gains are hardware-dependent, with best results on GPUs with tensor
+core support. Our current implementation focuses on explicit solvers, which are standard in deep learning applications where the nonlinearity of neural networks makes
+implicit methods less attractive. Several research directions appear promising. Extending to 8-bit quantization would provide extreme compression, though our theoretical analysis suggests this may be challenging with O(uL ) ≈ 2−3 or O(uL ) ≈ 2−4
+MIXED PRECISION TRAINING OF NEURAL ODES
+25
+depending on the format. Adapting the framework to neural stochastic differential
+equations (neural SDEs) would broaden applicability to score-based generative models and stochastic control problems. Applying these techniques to optimal control
+problems and PDE-constrained optimization, where neural ODEs show increasing
+promise, could enable new applications.
+Acknowledgements. We thank Deepanshu Verma for his help in investigating
+different mixed precision training frameworks and many useful discussions. In accordance with SIAM’s editorial policy on AI usage, we describe our use of AI tools in
+as much detail as possible: We used generative search and ChatGPT’s DeepResearch
+to assist in discovering related literature in the machine learning domain. We used
+Claude Code with Sonnet 4 and Opus 4 as a coding assistant to: (1) refactor and optimize our prototype implementations to a publishable state enabling reproducibility;
+(2) expand unit test coverage; (3) help document the code; (4) develop reproducible
+scripts for generating all figures and tables presented in this paper. These scripts
+are available in our repository. Additionally, we used LLMs to polish the manuscript
+text for grammar, clarity, and consistency of mathematical notation. We take full
+responsibility for the accuracy and integrity of all content in this paper.
+Appendix A. Numerical Exploration of Step Size Stability.
+We perform a numerical experiment to examine whether reducing the working
+precision of the ODE right-hand side narrows the admissible step-size range of an
+explicit integrator applied to one of the trained neural ODE blocks used in the STL10 classifier of subsection 6.3. The experiment complements Theorem 4.2, whose
+bound O(uL ) + O(uH /h) separates the two contributions to the accumulated error
+but does not, on its own, address the classical Dahlquist stability picture for a given
+integrator. Our setting is similar to the experiments in [5] and our observations are
+consistent with the order-preservation result of their Theorem 3.6.
+A.1. Test problem. We use the middle of the three neural ODE blocks in
+the trained STL-10 network (denoted ode2 in our implementation). The block has
+C = 256 channels and spatial size 64 × 64, and its weights W(t) ∈ RC×C×3×3 and biases
+b(t) ∈ RC are learned as piecewise-constant functions of t on four intervals; see (6.3).
+We use the weights from the first interval so that the right-hand side is autonomous.
+Writing K = W(0) and b = b(0), we compare two right-hand sides:
+linearized:
+parabolic:
+d
+y = −K⊺ (M ⊙ Ky),
+dt
+d
+y = −K⊺ σ(Ky + b),
+dt
+with σ = ReLU and the mask M = 1{Ky0 + b > 0} frozen at the initial state y0 .
+The Jacobian of the linearized block, J = −K⊺ diag(M)K, is constant and symmetric
+negative semidefinite. The parabolic block has the same symmetric negative semidefinite structure [5, Assumption 3.2] but carries a state-dependent mask and is therefore
+nonlinear.
+Initial conditions are taken from the STL-10 test set: four images, resized to
+128 × 128 and normalized with the training statistics, are pushed through the trained
+opening and first-ODE layers of the network so that y0 follows the activation distribution seen at inference. The spectral radius ρ(J) is estimated by 50 power iterations on
+double-precision Jacobian-vector products, and the maximum over the four samples
+is used to set the step size.
+26
+E. CELLEDONI ET AL.
+parabolic block
+linearized block
+blowup
+∥y N ∥ / ∥y 0 ∥
+100.4
+100.4
+100.2
+100
+100
+10−0.2
+10−0.2
+10−1
+10−1
+10−3
+10−3
+reference
+float64
+float32
+bfloat16
+solid: rampde
+dotted: naı̈ve-mixed
+rampde
+naı̈ve-mixed
+float16
+solid: rampde (+DynScaler)
+dotted: naı̈ve-mixed
+rampde
+naı̈ve-mixed
+block variants
+linearized:
+
+ẏ = −K ⊤ M ⊙ (Ky)
+∥gmode ∥ − ∥gfloat64 ∥ / ∥gfloat64 ∥
+̸
+(gmode , gfloat64 ) [rad]
+100.2
+self-stabilizes
+parabolic:
+ẏ = −K ⊤ σ(Ky + b)
+σ = ReLU
+M = 1{Ky 0 + b > 0} frozen at y 0
+10−1
+10−1
+10−4
+10−4
+10−7
+10−7
+10−0.2
+100
+α = ∆t ρ(J)/2
+100.2
+100
+101
+α = ∆t ρ(J)/2
+Fig. 6: Step-size stability diagnostics for the linearized (left) and parabolic (right)
+blocks across six precision modes. Top row: forward growth ∥yN ∥2 /∥y0 ∥2 versus
+α = hρ(J)/2. Middle row: adjoint direction error in radians. Bottom row: relative
+adjoint magnitude error. Shaded regions mark the empirical blow-up regime; the
+dashed vertical line in the left column marks the Dahlquist boundary α = 1. Solid
+lines denote rampde with a float32 accumulator; dotted lines denote naı̈ve mixedprecision without the accumulator.
+A.2. Integrator and sweep. We integrate with forward Euler using step size
+h = α⋅2/ρ(J) for α ∈ {0.5, 0.99, 1, 2, 3, 4, 5, 6, 7}, covering the interior of the stability region, its boundary, and the unstable regime. The number of steps is fixed at N = 1000
+for both the forward and backward propagation, so the horizon T = N h grows linearly
+with α. This choice exposes accumulated roundoff. We compare six precision modes:
+float64 and float32 reference paths; rampde with the default float32 accumulator
+and a bfloat16 or float16 right-hand side (the latter with dynamic scaling); and
+two naı̈ve mixed-precision baselines that store the state in bfloat16 or float16 without a high-precision accumulator. We report three diagnostics: (i) ∥yN ∥2 /∥y0 ∥2 , the
+forward growth; (ii) ∠(gmode , gfp64 ), the angle in radians between the adjoint gradient in each mode and the double precision reference, with g = ∇y0 21 ∥yN ∥22 ; (iii) the
+relative magnitude error ∣∥gmode ∥ − ∥gfp64 ∥∣/∥gfp64 ∥.
+A.3. Observations.
+Linearized block.. The empirical forward blow-up boundary coincides with the
+Dahlquist prediction α = 1 for every precision considered. Inside the stable range,
+MIXED PRECISION TRAINING OF NEURAL ODES
+27
+Table 5: Adjoint direction error ∠(gmode , gfp64 ) in radians at α = 0.5 on the linearized
+block of Figure 6, read from gradient angle linearized.csv.
+∠(gmode , gfp64 ) [rad]
+mode
+float32
+rampde (bfloat16)
+rampde (float16)
+naı̈ve mixed (bfloat16)
+naı̈ve mixed (float16)
+2.7 × 10−4
+2.9 × 10−3
+3.6 × 10−4
+1.5 × 10−1
+3.4 × 10−2
+α ≤ 0.99, all six precisions saturate at the structural floor ∥Pker(J) y0 ∥/∥y0 ∥ ≈ 0.69
+set by the kernel of J; the differences between modes at α = 0.5 are below 4% of
+this floor. The adjoint direction errors at α = 0.5 are summarized in Table 5. The
+rampde scheme, which evaluates the right-hand side in low precision but accumulates
+the state in float32, produces direction errors one to two orders of magnitude below
+the corresponding naı̈ve mixed-precision baseline at the same mantissa width.
+Parabolic block.. The state-dependent mask stabilizes the dynamics in this example: forward trajectories remain finite up to α = 4 and blow up at α = 5 for every
+precision, consistent with a fixed point of −K⊺ σ(Ky + b) = 0. Inside the stable range,
+the forward ratio saturates near 0.84, with all six precisions agreeing with the reference to O(10−3 ) at α = 0.5. The adjoint direction errors at α = 0.5 are O(10−3 ) rad
+for rampde (bfloat16), O(10−4 ) rad for rampde (float16), and O(10−2 ) rad for the
+naı̈ve mixed-precision baselines; the accumulator advantage shrinks as α increases and
+dissipation dominates, so that at α = 3 the bfloat16 modes agree to O(10−3 ) rad.
+The relative adjoint magnitude errors follow the same ordering and remain below
+5 × 10−3 in all stable precisions.
+A.4. Interpretation. The admissible step-size range is given by the Dahlquist
+boundary in the linearized case and by the self-stabilization of the nonlinear mask
+in the parabolic case, and we do not observe any narrowing of that range as the
+working precision of the right-hand side is reduced to bfloat16 or float16. The
+observed ordering of adjoint direction errors – float32-accumulator schemes close
+to float64, naı̈ve mixed-precision one to two orders looser – is consistent with the
+order-preservation result in [5, Theorem 3.6] in the symmetric negative semidefinite
+regime where it applies; we do not claim to prove such a result here. In the present
+experiment, this regime corresponds to the linearized block and, by virtue of the
+frozen mask, approximately to the parabolic block away from the self-stabilization
+boundary.
+REFERENCES
+[1] P. Blanchard, N. J. Higham, F. Lopez, T. Mary, and S. Pranesh, Mixed Precision Block
+Fused Multiply-Add: Error Analysis and Application to GPU Tensor Cores, SIAM Journal
+on Scientific Computing, 42 (2020), pp. C124–C141, https://doi.org/10.1137/19M1289546,
+https://epubs.siam.org/doi/10.1137/19M1289546 (accessed 2025-05-28).
+[2] B. Burnett, S. Gottlieb, Z. J. Grant, and A. Heryudono, Performance evaluation
+of mixed-precision Runge–Kutta methods, arXiv, (2021), https://doi.org/10.48550/arxiv.
+2107.03357, https://arxiv.org/abs/2107.03357.
+[3] R. T. Q. Chen, torchdiffeq, 2018, https://github.com/rtqichen/torchdiffeq.
+[4] R. T. Q. Chen, Y. Rubanova, J. Bettencourt, and D. Duvenaud, Neural Ordinary Dif-
+28
+E. CELLEDONI ET AL.
+ferential Equations, Dec. 2019, https://doi.org/10.48550/arXiv.1806.07366, http://arxiv.
+org/abs/1806.07366 (accessed 2025-05-28). arXiv:1806.07366 [cs].
+[5] M. Croci and G. R. de Souza, Mixed-precision explicit stabilized runge–kutta methods
+for single- and multi-scale differential equations, Journal of Computational Physics, 464
+(2022), p. 111349.
+[6] W. E, A Proposal on Machine Learning via Dynamical Systems, Communications in Mathematics and Statistics, 5 (2017), pp. 1–11, https://doi.org/10.1007/s40304-017-0103-z,
+http://link.springer.com/10.1007/s40304-017-0103-z (accessed 2025-05-28).
+[7] C. Finlay, J.-H. Jacobsen, L. Nurbekyan, and A. Oberman, How to Train Your Neural
+ODE: the World of Jacobian and Kinetic Regularization, in Proceedings of the 37th International Conference on Machine Learning, vol. 119 of Proceedings of Machine Learning
+Research, PMLR, 11 2020, pp. 3154 – 3164.
+[8] A. Gholami, K. Keutzer, and G. Biros, ANODE: Unconditionally Accurate MemoryEfficient Gradients for Neural ODEs, arXiv.org, cs.LG (2019), arXiv.org, https://arxiv.
+org/abs/1902.10298.
+[9] Z. J. Grant, Perturbed Runge–Kutta Methods for Mixed Precision Applications, Journal of
+Scientific Computing, 92 (2022), p. 6, https://doi.org/10.1007/s10915-022-01801-2, https:
+//link.springer.com/10.1007/s10915-022-01801-2 (accessed 2025-05-28).
+[10] W. Grathwohl, R. T. Q. Chen, J. Bettencourt, I. Sutskever, and D. Duvenaud,
+FFJORD: Free-form Continuous Dynamics for Scalable Reversible Generative Models,
+in International Conference on Learning Representations, 10 2019.
+[11] E. Haber and L. Ruthotto, Stable architectures for deep neural networks, Inverse Problems, 34 (2018), p. 014004, https://doi.org/10.1088/1361-6420/aa9a90, http://arxiv.org/
+abs/1705.03341 (accessed 2025-05-28). arXiv:1705.03341 [cs].
+[12] J. Hayford, J. Goldman-Wetzler, E. Wang, and L. Lu, Speeding up and reducing
+memory usage for scientific machine learning via mixed precision, Jan. 2024, https:
+//doi.org/10.48550/arXiv.2401.16645, http://arxiv.org/abs/2401.16645 (accessed 2025-0528). arXiv:2401.16645 [cs].
+[13] N. J. Higham, Accuracy and Stability of Numerical Algorithms, SIAM, Philadelphia, PA,
+2nd ed., 2002.
+[14] N. J. Higham and T. Mary, Mixed precision algorithms in numerical linear algebra, Acta
+Numerica, 31 (2022), pp. 347–414, https://doi.org/10.1017/S0962492922000022, https://
+www.cambridge.org/core/product/identifier/S0962492922000022/type/journal article (accessed 2025-05-28).
+[15] X. Jia, S. Song, W. He, Y. Wang, H. Rong, F. Zhou, L. Xie, Z. Guo, Y. Yang, L. Yu,
+T. Chen, G. Hu, S. Shi, and X. Chu, Highly Scalable Deep Learning Training System
+with Mixed-Precision: Training ImageNet in Four Minutes, arXiv, (2018), https://doi.
+org/10.48550/arxiv.1807.11205, https://arxiv.org/abs/1807.11205.
+[16] D. Kalamkar, D. Mudigere, N. Mellempudi, D. Das, K. Banerjee, S. Avancha, D. T.
+Vooturi, N. Jammalamadaka, J. Huang, H. Yuen, J. Yang, J. Park, A. Heinecke, E. Georganas, S. Srinivasan, A. Kundu, M. Smelyanskiy, B. Kaul, and
+P. Dubey, A Study of BFLOAT16 for Deep Learning Training, June 2019, https:
+//doi.org/10.48550/arXiv.1905.12322, http://arxiv.org/abs/1905.12322 (accessed 2025-0528). arXiv:1905.12322 [cs].
+[17] P. Kidger, On Neural Differential Equations, Feb. 2022, https://doi.org/10.48550/arXiv.2202.
+02435, http://arxiv.org/abs/2202.02435 (accessed 2025-05-28). arXiv:2202.02435 [cs].
+[18] K. J. Lang and M. J. Witbrock, Learning to tell two spirals apart, in Proceedings of the
+1988 Connectionist Models Summer School, San Mateo, CA, 1989, Morgan Kaufmann,
+pp. 52–59.
+[19] D. Martin, C. Fowlkes, D. Tal, and J. Malik, A database of human segmented natural
+images and its application to evaluating segmentation algorithms and measuring ecological statistics, in Proceedings Eighth IEEE International Conference on Computer Vision
+(ICCV 2001), vol. 2, Vancouver, Canada, 2001, IEEE, pp. 416–423.
+[20] S. Massaroli, M. Poli, J. Park, A. Yamashita, and H. Asama, Dissecting Neural ODEs,
+Jan. 2021, https://doi.org/10.48550/arXiv.2002.08071, http://arxiv.org/abs/2002.08071
+(accessed 2025-05-28). arXiv:2002.08071 [cs].
+[21] P. Micikevicius, S. Narang, J. Alben, G. Diamos, E. Elsen, D. Garcia, B. Ginsburg,
+M. Houston, O. Kuchaiev, G. Venkatesh, and H. Wu, Mixed Precision Training,
+Feb. 2018, https://doi.org/10.48550/arXiv.1710.03740, http://arxiv.org/abs/1710.03740
+(accessed 2025-05-28). arXiv:1710.03740 [cs].
+[22] D. Onken, S. W. Fung, X. Li, and L. Ruthotto, OT-Flow: Fast and Accurate Continuous
+Normalizing Flows via Optimal Transport, in Proceedings of the AAAI Conference on
+MIXED PRECISION TRAINING OF NEURAL ODES
+29
+Artificial Intelligence, vol. 35, AAAI Press, 2021, pp. 9223–9232, arXiv.org.
+[23] D. Onken, L. Nurbekyan, X. Li, S. W. Fung, S. Osher, and L. Ruthotto, A Neural
+Network Approach for High-Dimensional Optimal Control, arXiv, (2021), https://arxiv.
+org/abs/2104.03270.
+[24] D. Onken and L. Ruthotto, Discretize-Optimize vs. Optimize-Discretize for Time-Series
+Regression and Continuous Normalizing Flows, arXiv.org, cs.LG (2020), arXiv.org.
+[25] PyTorch Team, Automatic Mixed Precision package - torch.amp, 2024, https://pytorch.org/
+docs/stable/amp.html. Accessed August 2025.
+[26] R. Rico-Martı́nez, K. Krischer, and I. G. Kevrekidis, Discrete- vs. Continuous-time Nonlinear Signal Processing of Cu Electrodissolution Data, Chemical Engineering Communications, 118 (1992), pp. 25 – 48, https://doi.org/10.1080/00986449208936084.
+[27] L. Ruthotto and E. Haber, Deep Neural Networks Motivated by Partial Differential Equations, Journal of Mathematical Imaging and Vision, (2020).
+[28] L. Ruthotto, S. J. Osher, W. Li, L. Nurbekyan, and S. W. Fung, A machine learning
+framework for solving high-dimensional mean field game and mean field control problems,
+Proceedings of the National Academy of Sciences, 117 (2020), pp. 9183 – 9193, https:
+//doi.org/10.1073/pnas.1922204117/-/dcsupplemental. Supported by NSF DMS 1751636.
+[29] Y. Song, J. Sohl-Dickstein, D. P. Kingma, A. Kumar, S. Ermon, and B. Poole, ScoreBased Generative Modeling through Stochastic Differential Equations, arXiv, (2020), https:
+//arxiv.org/abs/2011.13456.
+[30] J. Stoer and R. Bulirsch, Introduction to Numerical Analysis, Texts in Applied Mathematics,
+Springer, New York, NY, 3 ed., 2002, https://doi.org/10.1007/978-0-387-21738-3, https:
+//doi.org/10.1007/978-0-387-21738-3.
+[31] R. Zhao, B. Vogel, and T. Ahmed, Adaptive Loss Scaling for Mixed Precision Training,
+Oct. 2019, https://doi.org/10.48550/arXiv.1910.12385, http://arxiv.org/abs/1910.12385
+(accessed 2025-05-28). arXiv:1910.12385 [cs].

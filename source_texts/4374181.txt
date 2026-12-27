@@ -1,0 +1,216 @@
+A rendering and content framework for C++20 applications, built on Vulkan 1.3.  Tourmaline provides an opinionated GPU-driven renderer, a scene and asset pipeline, and the runtime infrastructure needed to bring authored content into native applications. - RFC: GPUScene GPU-driven sphere hierarchy and multi-view visibility by striker-samuel · Pull Request #372 · striker-samuel/tourmaline
+
+RFC: GPUScene GPU-driven sphere hierarchy and multi-view visibility by striker-samuel · Pull Request #372 · striker-samuel/tourmaline · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+striker-samuel
+commented
+Nov 16, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Owner
+GPUScene GPU-driven sphere visibility — RFC
+Separate authored transform dependencies from a GPU-resident balanced sphere visibility hierarchy. Preserve flattened static transforms; no AABB visibility hierarchy and no per-frame CPU visibility traversal.
+Architecture
+GPUScene-owned, packed 96-byte BVH4 sphere nodes, 16-byte leaves, GPU per-view frontier/masks and GPU-produced candidate streams.
+Shared GPU traversal for Main + 4 directional cascade RenderViews with independently conservative visibility decisions and off-camera casters.
+GPU level frontier compaction, per-view range prefix/scatter, device-driven candidate counts/dispatch and counted indirect draws.
+Keep the existing GPUScene generation/owner checks, LOD and material/PSO logic; migrate the existing CPU-dependent CandidateValidator preparation and kernels deliberately.
+Define correct, GPU-resident overflow/all-owned fallback and flight-safe RenderGraph barriers before exclusive cutover.
+Newly specified: data layout, VRAM costs and pipeline integration
+The full RFC now includes byte-level proposed layouts, 65,536-leaf/5-view illustrative allocations, math/bandwidth/dispatch cost models, named GPU passes, barriers, shader integration points, and gated rollout criteria. The tree itself is ~2 MiB at that example scale; existing fixed-size 8-bin raster indirect buffers can reach 160 MiB per view (800 MiB for five views), motivating GPU compact commands and count buffers. All figures are capacity examples, not measured allocations.
+Design-only PR. No working implementation or performance gains claimed. Keep the GPU shader integration and measured regression in #371 in view.
+Full RFC.
+striker-samuel
+added 2 commits
+November 16, 2026 17:00
+docs: propose independent GPUScene visibility BVH and SIMD multi-view…
+…
+87f6869
+```
+… traversal
+```
+docs: refine visibility RFC around balanced sphere hierarchy, not AABBs
+615b59d
+striker-samuel
+changed the title
+RFC: separate GPUScene visibility hierarchy with SIMD BVH and multi-view culling
+RFC: balanced sphere visibility tree with SIMD multi-view traversal (no AABB)
+Nov 16, 2026
+docs: redesign visibility RFC for GPU-resident sphere tree and GPU mu…
+…
+3f51511
+```
+…lti-view traversal
+```
+striker-samuel
+changed the title
+RFC: balanced sphere visibility tree with SIMD multi-view traversal (no AABB)
+RFC: GPUScene GPU-driven sphere hierarchy and multi-view visibility
+Nov 16, 2026
+docs: specify GPUScene visibility ABI, memory model, GPU costs and Re…
+…
+43d5480
+```
+…nderGraph integration
+```
+striker-samuel
+added a commit
+that referenced
+this pull request
+Nov 16, 2026
+perf(gpu-scene): add the P0 GPU visibility ABI + stage profiling (#372)
+…
+27d26ef
+```
+First implementation checkpoint of the GPUScene sphere-tree RFC
+(docs/gpu_scene_visibility_hierarchy_proposal.md). No behavior change: the
+CPU candidate selector and CandidateValidator::Prepare remain authoritative.
+
+- gpu_visibility_frame.h: the forward GPU-output ABI — GpuVisibilityCounters
+  (GPU-written, dispatch-indirect-consumed, with an all-or-safe-fallback
+  overflow gate), GpuVisibilityView (compact per-view output), and
+  GpuVisibilityFrame (CPU-published capacity + snapshot epoch). Sizes pinned
+  by static_assert; no consumer yet (P1/P2 land the traversal).
+- WorldRendererGpuSceneCascades.inl: time the CPU ticket snapshot separately
+  from the coarse selection and the per-cascade preparation, and report all
+  three in the 60-frame [GpuSceneShadow] diagnostic.
+- test_gpu_scene_validation.cpp: pin the new ABI's sizeof/offsetof and
+  trivially-copyable contract.
+```
+striker-samuel
+added a commit
+that referenced
+this pull request
+Nov 16, 2026
+feat(gpu-scene): add the P1 flat multi-view leaf classifier (#372)
+…
+68f3364
+```
+First P1 artifact: a GPU compute pass that classifies every GPUScene leaf
+against every active RenderView (Main + C0..C3) and writes a per-leaf view
+mask — the GPU replacement for the CPU SelectPassedInstanceRangesFrame leaf
+scan. This is the classification stage only; the per-view prefix/scatter
+compaction, GPU-produced candidate counts, and dispatch-indirect instance
+cull are the next steps, so the CPU selector remains authoritative.
+
+- gpu_scene_leaf_classify.cs.hlsl: reads the leaf table + per-view planes,
+  mirrors the CPU PossibleLeafInFrustum AABB test (incomplete/nonfinite
+  bounds fail open), and writes a uint32 view mask per leaf.
+- gpu_scene_leaf_classify.h: the C++ push ABI (LeafClassifyPush, 3 BDA
+  pointers + counts at offset 24) + the 128 B LeafClassifyView, pinned by
+  static_assert. No dispatch consumer yet.
+```
+docs(#372): reframe the pipeline around a leaf work queue + fused ins…
+…
+a28db0c
+```
+…tance pass
+
+The per-view, per-instance prefix/scatter compaction would 5x-amplify the
+instance work across the cascade chains. Instead: compact ACTIVE LEAVES
+(one uint32 mask each) into a leaf work queue, then run a fused instance pass
+that loads each instance/mesh/LOD/geometry once, evaluates the leaf's active
+views, and emits per-view work via subgroup ballots + block aggregation.
+
+This targets the ~40 ms preC cost directly rather than the ~0.32 ms CPU
+selection.
+```
+striker-samuel
+added a commit
+that referenced
+this pull request
+Nov 16, 2026
+feat(gpu-scene): add the P1 leaf work queue compaction stage (#372)
+…
+666320f
+```
+The leaf classifier (gpu_scene_leaf_classify) writes one uint32 mask per
+leaf. This stage compacts ACTIVE leaves (mask != 0) into a bounded work list,
+one entry per active leaf carrying its stable instance range ONCE — the fused
+instance pass reads the range here and never re-expands millions of instances
+into per-view candidate arrays.
+
+Compaction is block-aggregated: each workgroup computes a block-level
+exclusive prefix, reserves a contiguous output range with one InterlockedAdd,
+and scatters its surviving leaves — no per-draw global atomics. The
+active-leaf count is a single device counter for the next stage's
+dispatch-indirect (never read back to the CPU on a normal frame).
+
+- gpu_scene_leaf_compact.cs.hlsl: block compaction of active leaves.
+- gpu_scene_leaf_compact.h: LeafWorkEntry / LeafCounters / LeafCompactPush
+  ABI, pinned by static_assert. No dispatch consumer yet.
+```
+striker-samuel
+added a commit
+that referenced
+this pull request
+Nov 16, 2026
+feat(gpu-scene): add the fused multi-view instance cull shader (#372)
+…
+294d019
+```
+The core of the fused pipeline: consume the leaf work queue and read each of
+an active leaf's instances ONCE, validating generation/ownership/CastShadow
+once and emitting ONE fused verdict per instance carrying a per-view mask.
+This replaces the four per-cascade cull passes that load the same instances
+four times (the 5x verdict-write amplification).
+
+First correctness-first version: one thread per active leaf walking its range
+sequentially, and a sparse per-instance verdict output indexed by instance
+slot. The workgroup/leaf-chunk threading with subgroup ballots + block
+aggregation, the compact per-view output, and the downstream work-select
+consumption are the follow-ups. Compiles under DXC (cs_6_7); runtime wiring +
+validation readback remain (build is blocked by the running caldera import).
+
+- gpu_scene_fused_cull.cs.hlsl
+- gpu_scene_fused_cull.h (FusedVerdict + FusedCullPush ABI, static_assert-pinned)
+```
+Hide details
+View details
+striker-samuel
+merged commit 87af5ac
+into
+master
+Nov 17, 2026
+3 of 6 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+striker-samuel
+deleted the
+proposal/gpuscene-visibility-bvh-multiview
+branch
+November 17, 2026 16:05
+striker-samuel
+added a commit
+that referenced
+this pull request
+Nov 17, 2026
+docs(todo): track the three merged design RFCs (#375/#372/#365) with …
+…
+c94ee0f
+```
+…their non-goals
+
+Add the shared WorldSerialization service (#375, with its explicit non-goals), the GPU-driven sphere visibility hierarchy (#372), and the pak-precounted linear PSO bins (#365) to the active backlog. All three are PARTIAL: design/RFC/code-foundation landed, implementation pending.
+```
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

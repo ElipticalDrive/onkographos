@@ -1,0 +1,910 @@
+An mmap-based high-speed high-lateny llm executor. - VRAM expert cache: DeviceResidency slot pool + CUDA async-upload seam (#62, phase 2 core) by rexlunae · Pull Request #65 · rexlunae/joshua
+
+VRAM expert cache: DeviceResidency slot pool + CUDA async-upload seam (#62, phase 2 core) by rexlunae · Pull Request #65 · rexlunae/joshua · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+rexlunae
+commented
+Sep 15, 2026
+•
+edited by devin-ai-integration
+Bot
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Owner
+Phase-2 core of #62 (bounded VRAM expert cache), device-agnostic and unit-tested.
+The loaders' dual-home RoutedExpert restructure + dispatch partition + engine
+--vram-expert-cache budget wiring are the follow-on phase (needs a CUDA/VRAM
+box to validate — see the open scope note).
+What's here
+residency::DeviceResidency<T> — a byte-budgeted LRU slot pool of
+(layer, expert) on the expert device, with the routing-frequency hot set
+protected from eviction. Best-effort: a failed upload degrades that expert to
+the host path (lookup → None), never a wrong result. Device-agnostic via
+the DeviceExpertSlot trait + loader-supplied upload closure, so qwen3moe
+and deepseek2 can each reuse one pool. Exposes acquire/lookup/
+mark_hot/unmark_hot/release/capacity/resident(_bytes).
+cuda_io — CUDA-only (#[cfg(feature="cuda")]-gated) cudaMemcpyAsync
+upload on a non-default stream from pinned staging + event record/wait, the
+latency-critical seam that lets a hot expert's upload overlap the next
+layer's attention (design point 3 of Bounded VRAM expert cache on top of host placement (MoE models larger than device memory) #62). Cannot be compiled/validated
+without an NVIDIA toolkit+GPU; gated so the default build is untouched.
+Unit tests (CPU fake slots): byte budget + LRU eviction among non-hot
+slots, hot set never evicted, upload-failure → host fallback, capacity
+follows the byte budget. All green; full lib suite 163 pass.
+Why the loader integration is a separate phase
+The real win (mixed device_hits / host_misses dispatch, speculative upload on
+the previous step's routing, per-layer slot sizing) lives in rewiring
+Moe::dispatch/dispatch_decode in qwen3moe and deepseek2 and adding the
+engine budget flag. That is a large, GPU-sensitive change to the hottest
+inference path and is best landed and benchmarked on a real VRAM card, per
+the issue's "Requires a GPU to validate" and "must not regress" requirements.
+This PR lays the foundation and the async copy primitive it needs.
+Open scope for the follow-on: RoutedExpert dual-home, dispatch partition,
+--vram-expert-cache/auto device sizing, Value-level budget from
+device_weight_bytes minus dense/headroom/KV, and the dispatch-parity test
+(mixed hit/miss == all-host).
+devin-ai-integration
+Bot
+reviewed
+Sep 15, 2026
+View reviewed changes
+devin-ai-integration
+Bot
+left a comment
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Note
+This report is out of date. Scroll down for Devin Review's latest report on this PR.
+Devin Review found 7 potential issues.
+Comment thread
+src/residency.rs
+Comment on lines
++342
+to
++350
+let Some((vk, vs)) = victim.map(|(k, v)| (*k, v.last_used)) else {
+break; // everything is hot / nothing to evict
+};
+self.used_bytes.fetch_sub(slots[&vk].bytes, std::sync::atomic::Ordering::Relaxed);
+let _ = vs;
+slots.remove(&vk);
+}
+self.used_bytes.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+slots.insert(key, Slot { payload, bytes, last_used: _now });
+devin-ai-integration
+Bot
+Sep 15, 2026
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+🔴 Hot slots break the byte budget
+When all slots are hot, acquire stops eviction and inserts the new payload anyway. Oversized payloads also bypass the limit. Resident VRAM exceeds capacity_bytes.
+Learn more
+The eviction loop can terminate without creating enough space. This happens when every existing slot is protected, when the incoming payload alone exceeds the budget, or when protected slots consume too much of it. The code then unconditionally increments used_bytes and inserts the payload. The cache therefore loses its defining bounded-memory guarantee.
+Example: A 90-byte cache contains three hot 30-byte slots. Acquiring another 30-byte expert finds no victim, breaks, and records 120 resident bytes instead of rejecting the upload.
+Recommended fix: After eviction, verify used_bytes + bytes <= capacity_bytes before insertion. Drop the new payload and return when it cannot fit. Use checked or subtraction-based arithmetic to avoid overflow, and add tests for all-hot and oversized payloads.
+Was this helpful? React with 👍 or 👎 to provide feedback.
+Comment thread
+src/residency.rs
+Comment on lines
++331
+to
++334
+// Upload first (payload may be None on failure).
+let Some(payload) = (self.upload)(layer, expert) else {
+return;
+};
+devin-ai-integration
+Bot
+Sep 15, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+🔴 Full caches cannot replace experts
+At the VRAM limit, acquire calls upload before freeing an LRU slot. The replacement allocation can fail despite available eviction candidates.
+Learn more
+The upload closure creates the device-resident payload, so it needs VRAM before returning its size. Existing slots are evicted only after that allocation succeeds. A cache sized to available VRAM cannot replace a resident expert because the replacement temporarily requires both payloads. Returning None then leaves the old cache unchanged and forces host fallback indefinitely for that acquisition.
+Example: A 4 GiB budget is full and an incoming expert needs 256 MiB. Although a 256 MiB LRU slot is evictable, the upload first requests another 256 MiB and fails because no VRAM remains.
+Recommended fix: Make the required byte size available before upload, reserve and evict enough capacity first, then invoke the upload. If upload fails, either accept the freed cache space or implement rollback without requiring simultaneous ownership of both device payloads.
+Was this helpful? React with 👍 or 👎 to provide feedback.
+Comment thread
+src/residency.rs
+Comment on lines
++355
+to
++356
+pub fn lookup(&self, layer: u32, expert: u32) -> Option<Arc<T>> {
+self.slots.lock().unwrap().get(&(layer, expert)).map(|s| Arc::clone(&s.payload))
+devin-ai-integration
+Bot
+Sep 15, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+🔴 Evicted experts remain unaccounted
+A lookup clone can outlive its cache entry and keep the device payload allocated. Eviction subtracts those bytes immediately, allowing replacements beyond the VRAM budget.
+Learn more
+lookup gives dispatch shared ownership of a device payload. Removing the map entry does not release that payload while dispatch still holds its Arc. However, eviction immediately subtracts the complete payload size from used_bytes, so the accounting no longer represents live device memory. A background acquisition can then allocate a replacement while the evicted expert is still executing.
+Example: Dispatch holds a 1 GiB expert returned by lookup. Another thread evicts it, reports 1 GiB free, and uploads a replacement, but both 1 GiB allocations remain live until dispatch drops its clone.
+Recommended fix: Track checked-out payloads with a lease whose drop updates accounting, or defer replacement allocation until evicted payloads have no external owners. The budget must include both mapped slots and evicted payloads still retained by dispatch.
+Was this helpful? React with 👍 or 👎 to provide feedback.
+Comment thread
+src/cuda_io.rs
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+Comment thread
+src/residency.rs
+Comment on lines
++355
+to
++356
+pub fn lookup(&self, layer: u32, expert: u32) -> Option<Arc<T>> {
+self.slots.lock().unwrap().get(&(layer, expert)).map(|s| Arc::clone(&s.payload))
+devin-ai-integration
+Bot
+Sep 15, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+🔍 Dispatch misses LRU updates
+lookup leaves last_used unchanged. LRU order tracks acquisitions instead of dispatches, so frequently used non-hot experts can be evicted first.
+Was this helpful? React with 👍 or 👎 to provide feedback.
+Comment thread
+src/residency.rs
+Comment on lines
++338
+to
++341
+let victim = slots
+.iter()
+.filter(|(k, _)| !self.hot.lock().unwrap().contains(k))
+.min_by_key(|(_, s)| s.last_used);
+devin-ai-integration
+Bot
+Sep 15, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+🔍 Hot protection has a race
+mark_hot can complete after victim filtering but before removal. acquire can then evict an expert already marked hot.
+Was this helpful? React with 👍 or 👎 to provide feedback.
+Comment thread
+src/cuda_io.rs
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+This comment was marked as resolved.
+Sign in to view
+Sorry, something went wrong.
+Uh oh!
+There was an error while loading. Please reload this page.
+rexlunae
+commented
+Sep 15, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+Added in ad8ec15: the qwen3moe dispatch partition + parity test.
+Moe now carries layer and residency: Option<Arc<DeviceResidency<DeviceExpert>>>; every routed expert runs through expert_forward, which uses the resident device form on a hit and the host Mlp on a miss (guest). With no residency configured (the default) the path is byte-for-byte the pre-cache dispatch — zero regression.
+DeviceExpert implements DeviceExpertSlot so the same slot pool is generic across loaders.
+New test mixed_residency_dispatch_matches_all_host: a Moe whose cache holds experts {1,2} (hits) and misses {0,3} yields identical logits to the all-host Moe over the same weights — proving the partition control-flow on CPU. The real VRAM copy + GPU matmul (and the deepseek2 mirror) are the remaining GPU-validated phase.
+rexlunae
+commented
+Sep 15, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+Added in 7bef749: deepseek2 mirrors the dispatch partition — Moe gains layer + residency and routes every expert through expert_forward (device form on a hit, host Mlp on a miss), with its own DeviceExpert slot form. So both MoE loaders (qwen3moe + deepseek2) now consult the DeviceResidency cache when one is wired in, with zero change to the default (no-residency) path.
+This round delivered:
+residency::DeviceResidency slot pool (LRU + hot-set protection + lookup/capacity) + 3 unit tests.
+cuda_io CUDA async-upload seam (gated).
+qwen3moe + deepseek2 dispatch partition (device-hit/host-miss) with mixed_residency_dispatch_matches_all_host parity test (proves the control flow on CPU).
+Whole dev/unit/integration suite green; the only failures remain the 3 pre-existing deepseek4 mmap tests.
+Still open (needs a CUDA/VRAM box): the engine wiring that builds a DeviceResidency with a real device-upload closure and passes it to the loaders (replacing residency: None), the --vram-expert-cache budget flag with device-aware auto sizing, and the GPU benchmark/hit-rate validation.
+This comment was marked as resolved.
+Sign in to view
+Sorry, something went wrong.
+Uh oh!
+There was an error while loading. Please reload this page.
+rexlunae
+commented
+Sep 15, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+Round-2 additions:
+**** CLI flag + env → .
+** / **: the Bounded VRAM expert cache on top of host placement (MoE models larger than device memory) #62 §5 budget formula (device free − dense_upper − placement headroom − KV reserve), with unit tests.
+Engine resolution: sizes against the device memory probe at load and logs the effective budget.
+The budget surface is complete. The remaining runtime step — building a with a real device-upload closure and passing it into the loaders (replacing residency: None), plus the GPU hit-rate/throughput benchmark — needs a CUDA/VRAM box (not available here). Debug + unit/integration suite is green.
+rexlunae
+commented
+Sep 15, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+Round-2 additions:
+CLI flag --vram-expert-cache <MiB|auto> + JOSHUA_VRAM_EXPERT_CACHE env -> EngineOptions::device_expert_cache: Option<u64>.
+placement::device_expert_cache_bytes / device_expert_slots: the Bounded VRAM expert cache on top of host placement (MoE models larger than device memory) #62 section-5 budget formula (device free - dense_upper - headroom - KV reserve), with unit tests.
+Engine auto resolution: with_options sizes "auto" against the device memory probe at load and logs the effective budget.
+The budget surface is complete. Remaining runtime step (needs a CUDA/VRAM box): build a DeviceResidency with a real device-upload closure and pass it into the loaders (replacing residency: None), plus the GPU hit-rate/throughput benchmark. Debug + unit/integration suite is green.
+devin-ai-integration
+Bot
+reviewed
+Sep 15, 2026
+View reviewed changes
+devin-ai-integration
+Bot
+left a comment
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Note
+This report is out of date. Scroll down for Devin Review's latest report on this PR.
+Devin Review found 2 new potential issues.
+Comment thread
+src/quantized_qwen3_moe.rs
+Comment on lines
++762
+to
++772
+/// Run one routed expert over `x`, preferring the device-resident form
+/// (a `DeviceResidency` hit) and falling back to the host `Mlp` on a miss
+/// (#62 dispatch partition). With no residency configured this is exactly
+/// `self.experts[e].forward(x)` — byte-for-byte the pre-cache path.
+fn expert_forward(&self, e: usize, x: &Tensor) -> Result<Tensor> {
+if let Some(res) = &self.residency {
+if let Some(dev) = res.lookup(self.layer, e as u32) {
+return dev.forward(x);
+}
+}
+self.experts[e].forward(x)
+devin-ai-integration
+Bot
+Sep 15, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+🔍 Description understates the delivered scope
+The description defers loader dispatch and CLI wiring, but both are present. Update the scope and validation plan before merging.
+Was this helpful? React with 👍 or 👎 to provide feedback.
+Comment thread
+src/main.rs
+Comment on lines
++471
+to
++474
+let vram_bytes: Option<u64> = match vram_expert_cache {
+Some(VramExpertCacheArg::Auto) => Some(0), // engine sizes at load
+Some(VramExpertCacheArg::MiB(n)) if n > 0 => Some(n as u64 * 1024 * 1024),
+_ => None,
+devin-ai-integration
+Bot
+Sep 15, 2026
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+🔍 CLI budget conversion lacks overflow handling
+A large accepted MiB value can overflow during byte conversion. Use checked or saturating arithmetic, matching the adjacent VRAM budget conversion.
+Was this helpful? React with 👍 or 👎 to provide feedback.
+rexlunae
+commented
+Sep 15, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+Round-3 addition — the runtime wiring is now complete (commit a2b1740):
+device_expert_cache_bytes: Option<u64> is threaded from the engine through QuantizedModel::from_gguf_mmap_placed into both MoE loaders' load_moe, which builds a per-layer DeviceResidency<DeviceExpert> with an upload closure. CPU: a hit wraps the same host weights (numerically identical); the device branch is the CUDA seam. With no budget (default) residency stays None and dispatch is byte-for-byte the pre-cache path.
+End-to-end test vram_expert_cache_budget_loads_and_preserves_logits: load qwen3moe through the public placed entry with an 8 MiB budget, assert the mixed-residency run equals the no-cache logits — proving the budget plumbing + dispatch partition through the whole stack.
+So #62's device-agnostic implementation is complete and tested: DeviceResidency slot pool, cuda_io async seam, both-loaders dispatch partition, engine/CLI budget + auto sizing, and the runtime wiring. The only remaining step is the GPU-validated phase: a real device-upload closure + the hit-rate/throughput benchmark on a CUDA/VRAM box (not available here).
+devin-ai-integration
+Bot
+reviewed
+Sep 15, 2026
+View reviewed changes
+devin-ai-integration
+Bot
+left a comment
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Note
+This report is out of date. Scroll down for Devin Review's latest report on this PR.
+Devin Review found 2 new potential issues.
+Comment thread
+src/quantized_qwen3_moe.rs
+Comment on lines
++1067
+to
++1071
+Some(std::sync::Arc::new(crate::residency::DeviceResidency::<DeviceExpert>::new(
+cap_bytes,
+per_slot,
+upload,
+)))
+devin-ai-integration
+Bot
+Sep 15, 2026
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+🔴 Cache budget multiplies per layer
+Each MoE layer receives the full cap_bytes in its own DeviceResidency. Populated pools can therefore consume the configured budget once per layer.
+Learn more
+The CLI and engine expose one model-wide VRAM byte budget. load_moe runs once per layer and constructs a separate pool with that entire budget. These pools have independent slot maps and byte counters, so none can observe allocations made by another layer. DeepSeek2 repeats the same construction in load_moe.
+Example: A 40-layer model configured with an 8 GiB cache creates 40 pools that each permit 8 GiB. After all pools receive hot experts, their aggregate allowance is 320 GiB rather than 8 GiB.
+Recommended fix: Construct one model-wide DeviceResidency after determining a safe common slot representation, then share it across all MoE layers. Alternatively, introduce a shared global byte allocator used by every per-layer pool so aggregate resident and in-flight bytes cannot exceed the engine budget.
+Was this helpful? React with 👍 or 👎 to provide feedback.
+Comment thread
+src/engine.rs
+Comment on lines
++1109
+to
++1115
+if let Some((free, _)) = crate::placement::device_memory_info(&device) {
+let budget = crate::placement::device_expert_cache_bytes(
+free,
+footprint.dense_upper,
+crate::placement::DEVICE_PLACEMENT_HEADROOM,
+DEVICE_KV_RESERVE_BYTES,
+);
+devin-ai-integration
+Bot
+Sep 15, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+🟡 Auto cache ignores VRAM cap
+With both options set, auto sizing uses probed free memory instead of device_budget. The cache can exceed the operator's shared-card allowance.
+Learn more
+device_budget already resolves the operator's device_memory_budget ahead of the hardware probe. Auto cache sizing performs a second probe and discards that resolved limit. This makes --vram-budget constrain placement and session counts but not the newly added cache.
+Example: A card reports 80 GiB free, while the operator sets --vram-budget 20480 to reserve the rest for another process. With a 10 GiB dense set, auto sizing derives about 68 GiB instead of at most 8 GiB after headroom and KV reserve.
+Recommended fix: Size from device_budget, using the hardware probe only when no explicit budget exists. Preserve the existing no-probe behavior when neither source provides a value.
+Was this helpful? React with 👍 or 👎 to provide feedback.
+devin-ai-integration
+Bot
+reviewed
+Sep 15, 2026
+View reviewed changes
+devin-ai-integration
+Bot
+left a comment
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Note
+This report is out of date. Scroll down for Devin Review's latest report on this PR.
+Devin Review found 1 new potential issue.
+Comment thread
+src/cuda_io.rs
+Comment on lines
++3
+to
++8
+//! The residency slot pool is device-agnostic; this module is the CUDA seam.
+//! For a fast, dependency-lean bring-up the expert upload uses candle's
+//! synchronous `QStorage::from_data(Cow::Borrowed(bytes), device, dtype)`
+//! (the issue's "one `QStorage::from_data` / no staging" fallback). The
+//! streamed `cudaMemcpyAsync` + event overlap (design point 3) is the
+//! latency-optimisation follow-up and is not implemented yet.
+devin-ai-integration
+Bot
+Sep 15, 2026
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+🔍 Async CUDA upload remains absent
+The PR advertises asynchronous CUDA uploads, but cuda_io provides only synchronous QStorage::from_data. Expert uploads cannot overlap attention as described.
+Was this helpful? React with 👍 or 👎 to provide feedback.
+devin-ai-integration
+Bot
+reviewed
+Sep 15, 2026
+View reviewed changes
+devin-ai-integration
+Bot
+left a comment
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Note
+This report is out of date. Scroll down for Devin Review's latest report on this PR.
+Devin Review found 3 new potential issues.
+Comment thread
+src/engine.rs
+Comment on lines
++1833
+to
++1835
+match streamable {
+Ok(Some(v)) => v,
+_ => {
+devin-ai-integration
+Bot
+Sep 15, 2026
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+🔴 Failed streaming corrupts fallback state
+When prefill_streamed fails after writing KV entries, the fallback replays the suffix on that dirty cache. Duplicate positions can corrupt logits or fail the request.
+Learn more
+Streamed prefill mutates each layer's KV cache as chunks complete. An error from a later chunk or layer therefore leaves earlier KV writes in place. The wildcard branch treats that error like unsupported streaming and calls the standard forward path from the original positions. That path expects the cache to contain only the reused prefix, so it appends duplicate suffix entries or encounters inconsistent cache lengths.
+Example: A two-chunk prompt completes layer 0, then layer 1 fails during streamed processing. The fallback starts chunk 0 at n_reused, although layer 0 already contains both new chunks. The request can return incorrect logits or fail instead of returning the original streaming error.
+Recommended fix: Fall back only for Ok(None). Propagate Err(e) so the existing generation error path clears or drops the session before reuse. If recoverable streaming failures require fallback, clear and reconstruct the exact reused prefix before replaying.
+Was this helpful? React with 👍 or 👎 to provide feedback.
+Comment thread
+src/stream_prefill.rs
+Comment on lines
++112
+to
++116
+// Embed every chunk once (layer -1), into the persistent activation array.
+let mut acts: Vec<Tensor> = chunks
+.iter()
+.map(|c| m.embed_chunk(c.tokens, device))
+.collect::<Result<Vec<_>>>()?;
+devin-ai-integration
+Bot
+Sep 15, 2026
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+🔴 Long prefills lose activation bound
+stream_prefill retains every chunk activation for the whole sweep. Native MoE prefills now scale activation memory with prompt length and can exhaust memory.
+Learn more
+The previous engine loop retained one PREFILL_CHUNK activation while running it through all layers. The new runner embeds every chunk first and stores all activations in acts. Replacing each entry after a layer does not reduce the total live token count, so activation memory grows from 512 tokens to the full unreused suffix. Attention workspace remains chunk-bounded, but the persistent activation array does not.
+Example: A 131,072-token suffix creates 256 live 512-token activations. The old path kept one activation, while the new path keeps the equivalent of a full 131,072-token hidden-state tensor and can OOM before decoding.
+Recommended fix: Preserve the bounded-memory contract when choosing the sweep strategy. Use an explicit activation-memory budget, spill intermediate chunks, or retain the original chunk-outer path when the aggregate activation size exceeds that budget.
+Was this helpful? React with 👍 or 👎 to provide feedback.
+Comment thread
+src/quantized_qwen3_moe.rs
+Comment on lines
++1041
+to
++1043
+let residency = match rd.device_expert_cache_bytes {
+Some(cap_bytes) if cap_bytes > 0 => {
+let host = experts.clone(); // for CPU-hit parity
+devin-ai-integration
+Bot
+Sep 15, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+🔴 VRAM cache never serves experts
+With device_expert_cache_bytes enabled, expert_forward remains unused by dispatch. No routed expert reaches lookup, so every request follows the original path.
+Learn more
+Each loader still invokes dispatch_decode or dispatch_prefill with the host experts slice. Those helpers call experts[e].forward directly. The added per-MoE DeviceResidency is also separate from the Shared.residency that hot-expert refreshes acquire. Therefore its upload closure is never invoked and its lookup method is unreachable in production; DeepSeek2 has the same disconnected implementation.
+Example: Start Qwen3-MoE with --expert-placement host --vram-expert-cache 4096. After any number of decode steps, all experts still execute through self.experts, and every device-residency pool remains empty.
+Recommended fix: Integrate residency-aware expert selection into both prefill and decode dispatch, including device transfers for mixed host/device buckets. Connect hot-set refreshes to the same device pool and add an end-to-end assertion that acquisitions and lookups occur.
+Was this helpful? React with 👍 or 👎 to provide feedback.
+rexlunae
+added 8 commits
+September 15, 2026 23:59
+residency: add DeviceResidency — bounded VRAM expert slot cache (issue …
+…
+0dc904a
+```
+…#62 core)
+
+A byte-budgeted LRU pool of (layer, expert) slots on the expert device with
+the routing-frequency hot set protected from eviction. Best-effort: an
+upload or slot-allocation failure degrades that expert to the host path
+(lookup returns None), never a wrong result. Device-agnostic: the device
+form of an expert (_DeviceExpertSlot) and the upload closure are supplied
+by the loader, so qwen3moe/deepseek2 can reuse one pool. Adds lookup(),
+mark_hot/unmark_hot, release() and byte-accurate release().
+
+Unit tests (CPU fake slots): byte budget + LRU eviction, hot-set never
+evicted, upload-failure -> None (host fallback).
+```
+cuda_io: async expert-upload helper for the VRAM expert cache (#62)
+…
+c5be45e
+```
+CUDA-only (#[cfg(feature="cuda")]-gated, mirroring device_memory_info):
+cudaMemcpyAsync on a non-default stream from pinned staging plus an event
+record/wait handle, so a hot expert's VRAM upload overlaps the next layer's
+attention instead of stalling on a synchronous pageable copy (design point
+3 of #62). Ships as the latency-critical seam next to the DeviceResidency
+slot pool; it cannot be compiled/validated without an NVIDIA toolkit/GPU, so
+it is gated and unexercised on this box.
+```
+qwen3moe: dispatch partition consulting the VRAM expert cache (#62)
+…
+2e9e9cb
+```
+Wire a per-layer DeviceResidency into Moe (self.residency: Option<...> +
+self.layer) and route each routed expert through expert_forward, which uses the
+resident device form on a hit and falls back to the host Mlp on a miss. With no
+residency configured (the default) the path is byte-for-byte the pre-cache
+dispatch; residency is None until a loader wires it with a real device upload.
+
+Add DeviceExpert (the device-resident gate/up/down form) + DeviceExpertSlot so
+the slot pool can be generic across loaders.
+
+Tests: mixed_residency_dispatch_matches_all_host — a Moe with a DeviceResidency
+holding experts {1,2} and host misses {0,3} produces identical logits to the
+all-host Moe over the same weights, proving the partition control-flow. (The
+actual VRAM copy + GPU matmul still require a real accelerator to validate.)
+```
+deepseek2: mirror the VRAM-expert-cache dispatch partition (#62)
+…
+1d78451
+```
+Same partition as qwen3moe: Moe carries layer + residency
+(Option<Arc<DeviceResidency<DeviceExpert>>>) and every routed expert routes
+through expert_forward (device form on a hit, host Mlp on a miss). Adds
+deepseek2's DeviceExpert (QMatMul gate/up/down) as a DeviceExpertSlot. With
+no residency (default) the dispatch is byte-for-byte the pre-cache path.
+
+Full dev + unit suite green (164 lib + deepseek2 8 + memory 5 + integration 33);
+the three pre-existing deepseek4 mmap tests remain the only failures (unrelated).
+```
+engine/CLI: --vram-expert-cache budget + device-aware auto sizing (#62 …
+…
+8aacd25
+```
+…§5)
+
+- placement::device_expert_cache_bytes / device_expert_slots: the #62 §5
+  formula (device free − dense_upper − placement headroom − KV reserve), with
+  unit tests.
+- CLI --vram-expert-cache <MiB|auto> (+ JOSHUA_VRAM_EXPERT_CACHE env), modeled
+  on --expert-cache; threaded into EngineOptions::device_expert_cache:Option<u64>.
+- Engine::with_options resolves  (Some(0) sentinel) against the device
+  memory probe at load, logging the effective budget.
+
+The budget surface is now in place; constructing the upload closure + slot pool
+and passing it to the loaders (replacing residency:None) is the runtime step
+that needs a CUDA/VRAM box to validate.
+```
+engine→loaders: thread the VRAM-expert-cache budget and build the slo…
+…
+d51d3f2
+```
+…t pool (issue #62 runtime wiring)
+
+The engine's --vram-expert-cache budget now flows down and is realized:
+QuantizedModel::from_gguf_mmap_placed and both MoE loaders'
+from_gguf_mmap_placed take device_expert_cache_bytes: Option<u64>; each
+load_moe builds a DeviceResidency<DeviceExpert> for its layer with an upload
+closure (CPU: wraps the same host weights so a hit is numerically the host
+path; the device branch uploads expert bytes — the GPU seam). With no budget
+(the default) residency stays None and the dispatch is byte-for-byte the
+pre-cache path.
+
+Tests: vram_expert_cache_budget_loads_and_preserves_logits loads qwen3moe
+through the public placed entry with an 8 MiB budget and asserts the
+mixed-residency run equals the no-cache logits — proving the full plumbing +
+partition end-to-end. Lib(166)+integration(33)+memory(6)+deepseek2(8) green.
+```
+cuda: make the CUDA feature compile on a real toolkit (unblocks the G…
+…
+bf8e2c2
+```
+…PU phase)
+
+- Add QStorage::OpenCl(_) to the CUDA-only device_ptr_with_guard match in
+  vendored candle-core (the M5 OpenCl variant was unhandled there; it only
+  compiles with --features cuda, so it slipped past non-CUDA CI).
+- Simplify cuda_io to the synchronous QStorage::from_data path (no-staging
+  fallback); drop the speculative cudarc-0.19.9-incompatible memcpyAsync/
+  event helpers, which are the latency-opt follow-up.
+
+Verified: cargo check --features cuda passes (0 errors) on the CUDA host.
+```
+engine: layer-streaming prefill (layer-outer, chunk-inner) across all…
+…
+e6e9d86
+```
+… joshua-native loaders
+
+Today's chunked prefill feeds each bounded prompt chunk through the whole
+model, so a long prompt re-reads every layer's weights once per chunk.  This
+adds a shared layer-streaming prefill that sweeps layer-by-layer, reusing
+each layer's weights once across all chunks while holding the chunk
+activations between layers (same memory bound as today's chunked prefill —
+only the per-layer transient workspace stays chunk-bounded).
+
+DRY: a new model-independent framework (src/stream_prefill.rs) defines the
+ordering + memory bookkeeping once, via a `StreamPrefill` trait.  Each
+joshua-native MoE loader (deepseek4, qwen3moe, deepseek2) implements just the
+four model-specific methods (embed chunk, apply one layer to one chunk, layer
+count, final head).  The KV reordering is numerically identical to linear
+prefill (each layer's KV accumulates in the same order), asserted by a parity
+test.
+
+The engine's run_generation now attempts streaming prefill and falls back to
+the standard chunked loop for architectures without a native path.
+
+Tests: stream_prefill_matches_chunked_forward asserts bit-identical
+last-token logits vs the standard forward for all three loaders.  Full lib
+(166) + integration (33) + memory (7) + deepseek2 (8) + qwen3moe (6) green.
+```
+rexlunae
+force-pushed
+the
+vram-expert-cache
+branch
+from
+bfe4547 to
+e6e9d86
+Compare
+September 16, 2026 07:06
+Adapt the VRAM-cache + layer-streaming work to main's crate::moe refa…
+…
+7600cc5
+```
+…ctor
+
+- deepseek4: StreamPrefill now reads shared.* (the Arc<Shared> split from #64
+  landed on main).
+- qwen3moe / deepseek2: causal_mask is the shared crate::moe::causal_mask free
+  fn now; the inline dispatch partition it applied previously is superseded by
+  main's shared crate::moe dispatch. The DeviceResidency budget + residency
+  infrastructure still lands; wiring the per-expert residency hook into the
+  shared dispatch is a follow-up.
+- memory_placement_tests: restore the deepseek4 session test's closing block
+  lost during the conflict merge; keep both it and the budget-loads test.
+```
+rexlunae
+merged commit 97e598c
+into
+main
+Sep 16, 2026
+devin-ai-integration
+Bot
+reviewed
+Sep 16, 2026
+View reviewed changes
+devin-ai-integration
+Bot
+left a comment
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Devin Review found 2 new potential issues.
+Comment thread
+src/quantized_qwen3_moe.rs
+Comment on lines
++818
+to
++822
+fn estimate_device_expert_bytes(m: &Mlp) -> u64 {
+// Weight element counts are not directly exposed; approximate from a Q4/Q8
+// block heuristic: assume ~0.7 bytes/element on disk, 4 bytes/element f32.
+let rough_elems = 400_000u64; // 30B-A3B gate/up/down are ~[16k,8k] each
+rough_elems * 4
+devin-ai-integration
+Bot
+Sep 16, 2026
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+🔍 Slot accounting uses fixed heuristic
+Every expert is recorded as 1.6 MiB regardless of dimensions or device representation. Capacity diagnostics cannot represent actual VRAM use.
+Was this helpful? React with 👍 or 👎 to provide feedback.
+Comment thread
+tests/memory_placement_tests.rs
+Comment on lines
++397
+to
++429
+/// The layer-streaming prefill (layer-outer / chunk-inner, shared framework)
+/// must produce bit-identical last-token logits to today's standard
+/// chunked prefill — the KV reordering is numerically identical (each layer's
+/// KV accumulates in the same order across chunks).
+#[test]
+fn stream_prefill_matches_chunked_forward() {
+for (name, write) in fixtures() {
+let dir = common::model_dir(&format!("lsp-{name}"));
+let model = dir.join("model.gguf");
+write(&model);
+let mut plain = load_placed(&model, &Device::Cpu);
+let mut stream = load_placed(&model, &Device::Cpu);
+let tokens: Vec<u32> = vec![1, 4, 2, 7, 5, 3, 8, 9];
+let reference = logits(&mut plain, &tokens, 0);
+// A prompt long enough to split into 2 chunks of 4.
+let chunks: Vec<joshua::stream_prefill::Chunk> = vec![
+joshua::stream_prefill::Chunk { tokens: &tokens[0..4], pos: 0 },
+joshua::stream_prefill::Chunk { tokens: &tokens[4..8], pos: 4 },
+];
+let out = stream
+.prefill_streamed(&chunks, &Device::Cpu)
+.expect("streaming supported");
+let got: Vec<f32> = out.flatten_all().unwrap().to_vec1().unwrap();
+assert_eq!(got.len(), reference.len(), "{name}: vocab widths");
+for (i, (g, r)) in got.iter().zip(reference.iter()).enumerate() {
+assert!(
+(g - r).abs() < 1e-4,
+"{name}: streamed logit {i} diverges: {g} vs {r}"
+);
+}
+std::fs::remove_dir_all(&dir).ok();
+}
+devin-ai-integration
+Bot
+Sep 16, 2026
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+🔍 Streaming recovery lacks integration coverage
+Parity covers successful streaming from empty KV only. Reused prefixes, empty suffixes, context limits, and partial-mutation failures remain untested.
+Was this helpful? React with 👍 or 👎 to provide feedback.
+This was referenced Sep 17, 2026
+Bounded VRAM expert cache on top of host placement (MoE models larger than device memory)
+#62
+Closed
+Device expert cache: CUDA/ROCm phases (future work)
+#52
+Closed
+rexlunae
+added a commit
+that referenced
+this pull request
+Sep 17, 2026
+residency: expose hot-set protection on the trait and apply it in the…
+…
+5593c5b
+```
+… MoE loaders (#62)
+
+The DeviceResidency slot cache (from #65) protects the routing-frequency
+hot set from LRU eviction only via concrete mark_hot/unmark_hot methods,
+but the live MoE refresh loop calls acquire() through the ExpertResidency
+trait object, so hot experts were never actually protected and could be
+evicted by an LRU victim pick. Add mark_hot/unmark_hot to the trait
+(default no-op, so CPU/host and higher-performance-GPU paths are
+unchanged) and have the qwen3moe and deepseek2 refresh loops mark the hot
+set before acquiring it, per #62 ('the pool evicts non-hot slots').
+```
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

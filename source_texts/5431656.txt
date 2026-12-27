@@ -1,0 +1,220 @@
+ TorchLean is the first unified Lean 4 framework for neural-network specification, execution, and verification.  - feat(libtorch): piecewise-linear table lookup on device buffers by NicolasRouquette · Pull Request #53 · lean-dojo/TorchLean
+
+feat(libtorch): piecewise-linear table lookup on device buffers by NicolasRouquette · Pull Request #53 · lean-dojo/TorchLean · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+NicolasRouquette
+commented
+Nov 27, 2026
+Copy link
+Copy Markdown
+Contributor
+Summary
+Buffer.tableSegments, Buffer.tableLookupForward and Buffer.tableLookupBackward evaluate a
+function tabulated on a uniform grid at device-held coordinates, by linear interpolation between
+the two samples around each coordinate (the uniform-grid analogue of np.interp), with its
+pullback. A layered table holds one function per layer and takes each element's layer from a
+second buffer. The table positions stay on the device throughout.
+They are built from three new buffer operations:
+Buffer.floor: aten::floor, through the existing operation list.
+Buffer.gatherAt table size positions count: table[positions[i]] at positions held in a
+binary32 or binary64 buffer. A NaN position reads as 0, and every position is clamped to
+[0, size - 1] before it is truncated, so no selection leaves the table. The clamp is applied
+again to the integer index, because past 2^24 entries size - 1 can round to size in
+binary32.
+Buffer.scatterAddAt size positions values count: its pullback with respect to the table, the
+same addressing into a fresh zero buffer through aten::scatter_add_.
+With i = ⌊u⌋ and w = u - i for the clamped coordinate u, the value is v₀ + (v₁ - v₀) · w.
+The coordinate's cotangent is the segment slope times the upstream cotangent, zero where the clamp
+is active (the rule of clampBackward). The table's cotangent scatters (1 - w) and w times
+the upstream cotangent to the two samples. Buffer.tableSegments? checks a nonempty table,
+native buffers of one dtype, and layers · width ≤ 2^24 in binary32 (2^53 in binary64). Within
+that bound the positions and the weight are exact, and only the interpolation rounds. A NaN
+coordinate or layer index gives a NaN value.
+Files:
+TorchLean/CUDA/LibTorch/TableLookup.lean: the lookup and its pullback.
+TorchLean/CUDA/LibTorch/Buffer.lean, Kernels.lean: the externs of floor, gatherAt and
+scatterAddAt.
+csrc/libtorch/operations.h, torchlean.cpp, unavailable.c: the three exports.
+csrc/libtorch/schemas.h, docs/TRUST_BOUNDARIES.md: floor joins the dispatcher schema
+table. index_select, scatter_add_, fmin, fmax, minimum, to.dtype and zeros were
+already registered, and the index-selection entry now names these buffers among its uses.
+csrc/libtorch/tests/elementwise/regression.cpp: the three exports in the no-autograd export
+check (count 37 → 40).
+Why
+A calibration curve or an inverted response table is commonly evaluated by interpolating a
+tabulated function at computed coordinates. On the device, the gather that Op.gather provides
+takes its positions from the host as Array Nat, so a lookup at coordinates computed in device
+buffers would copy them to the host and back. Here the segment is located, read and
+differentiated on the device.
+Not in this PR
+There is no tape operation or Kernel.ofOp entry for the lookup, and no CPU specification it is
+checked against bit for bit. The test checks it against a host reference on fixtures where every
+operation is exact. Both can follow on these buffers.
+Relation to #50 and #52
+Independent of both. It conflicts textually with them in two places: the no_device_check list
+in csrc/libtorch/schemas.h, which each branch extends and reflows, and the no-autograd
+export_count in regression.cpp (40 here, 45 on #52; 48 together). I'll rebase whichever of
+these merges second.
+Tests
+TorchLeanTest/CUDA/TableLookup.lean, in binary32 and binary64:
+On a two-layer table, the forward value, the coordinate cotangent and the table cotangent are
+compared with a host reference, at coordinates covering both clamps, the grid's nodes, its last
+node, interior points and a repeated segment, and layer indices covering both layer clamps.
+Every sample, coordinate and cotangent is a small dyadic number, so each operation is exact and
+the comparison is bit for bit, whatever order repeated positions accumulate in. The one-layer
+lookup without a layer buffer is compared the same way.
+A NaN coordinate and a NaN layer index each give a NaN value.
+gatherAt and scatterAddAt are checked at a NaN, ±∞, -1, -0, fractional positions,
+the last index, past it, and 10³⁰.
+In binary32 with 2^24 + 4 entries, positions +∞ and 2^24 + 3, which rounds to size,
+read the last entry.
+tableSegments? rejects an empty table, a table without layers, a table past the binary32
+position bound, and a layer buffer of another dtype.
+Checks run
+On 88261356, RTX A4500 (sm_86), torch 2.13.0+cu130, CUDA 13.0, Lean v4.36.0:
+build / run
+result
+-Kcuda=true build nn_tests_suite
+Build completed successfully (17634 jobs).
+TORCHLEAN_REQUIRE_CUDA=1 nn_tests_suite
+table lookup: device values and pullbacks match the host reference ✓, == TorchLean: all curated tests passed ==
+scripts/checks/cuda.sh parity
+PASS: 2402489 exact/EqUpToNaN comparisons; 197494 NaN encoding differences, with the no-autograd export check at 40
+build TorchLean.CUDA TorchLeanTest (no CUDA, stub exports)
+Build completed successfully (11972 jobs).
+python3 scripts/checks/repo_lint.py
+OK: no issues found.
+Two negative controls, each run through the same suite and then reverted:
+Without the clamp on the integer index, the past-2^24 check trips ATen's
+scatter gather kernel index out of bounds device assert.
+With the layer's NaN not carried into the weight, the NaN check fails with
+got [NaN, 1.000000, 4.125000]: a NaN layer index reads table[0].
+Not run: lake test without LibTorch, the host bridge of #43, scripts/checks/cuda.sh sanitize,
+and the PyTorch/ONNX interoperability checks.
+NicolasRouquette
+added 2 commits
+November 27, 2026 08:27
+Add device-addressed gather, scatter-add and floor, and a table looku…
+…
+b3313eb
+```
+…p on device buffers
+
+Buffer.gatherAt and Buffer.scatterAddAt read and accumulate at positions held in a binary32 or
+binary64 buffer: a NaN position reads as 0, and positions are clamped to the table both before and
+after their conversion to an index. Buffer.floor is aten::floor. Buffer.tableSegments,
+tableLookupForward and tableLookupBackward compose them into a piecewise-linear lookup on a
+uniform, optionally layered grid, with its pullback; a NaN coordinate or layer index gives a NaN
+value.
+```
+Test the table lookup and its device addressing against a host reference
+…
+8826135
+```
+The lookup and its pullback against a host reference on an exact fixture, NaN coordinates and
+layer indices, gatherAt and scatterAddAt at NaN, infinite, fractional and out-of-range positions
+and past 2^24 entries in binary32, and the three exports in the no-autograd export check.
+```
+devin-ai-integration
+Bot
+mentioned this pull request
+Nov 27, 2026
+docs(blueprint): record TorchLean #52 and #53 in the ledger and the extension figure
+nasa-jpl/PropertyKindCalculus#120
+Merged
+NicolasRouquette
+commented
+Nov 28, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+I pushed one more commit, 8cf40fc8, a one-line fix for something only a CUDA host shows:
+scripts/checks/cuda.sh parity did not link on this branch.
+```
+regression.cpp:(.text._ZN9torchlean12device_guardC2Ev[_ZN9torchlean12device_guardC5Ev]+0x1a): undefined reference to `torchlean::on_host()'
+/usr/bin/ld: torchlean_elementwise_regression: hidden symbol `_ZN9torchlean7on_hostEv' isn't defined
+```
+Why the visibility has to change. torchlean_libtorch.h declares the torchlean namespace
+visibility("hidden"), so the shared library exports only what is marked otherwise. This PR added
+on_host() there and calls it from two inline functions in the same header: the device_guard
+constructor, which invoke constructs, and device(). An inline function is compiled into every
+translation unit that includes the header. That includes the native regression tests, which link
+against libtorchlean_libtorch.so from outside it. Their copy of device_guard refers to
+on_host(), and a hidden symbol is not in the library's dynamic symbol table, so the link fails.
+initialize() and device_index() are in the same position and are already exported with
+visibility("default") ("Exported for the native tests, whose copies of invoke call them"). The
+fix gives on_host() the same attribute and extends that comment. Moving the constructor out of
+line would not help: it would be a hidden symbol of the library too.
+Why CI did not see it. cuda.sh parity needs a GPU and no workflow runs it.
+Checked on a CUDA host (Lean v4.36.0, -Kcuda=true), before and after the commit:
+on_host in nm -D --defined-only
+cuda.sh parity
+d1f44f24
+absent
+link error above
+8cf40fc8
+present
+PASS: 2402489 exact/EqUpToNaN comparisons; 197494 NaN encoding differences
+At 8cf40fc8, nn_tests_suite also passes on the device (TORCHLEAN_REQUIRE_CUDA=1) and on the
+host bridge (TORCHLEAN_LIBTORCH_DEVICE=cpu), and scripts/checks/repo_lint.py reports no issues.
+Robertboy18
+force-pushed
+the
+main
+branch
+from
+d0e0c69 to
+71f513f
+Compare
+December 7, 2026 16:13
+Robertboy18
+commented
+Dec 8, 2026
+Copy link
+Copy Markdown
+Member
+Nice catch on size - 1 rounding up past 2^24 entries! For the lookup itself I'd still go with a checked kernel through Expr.toIndex and Expr.ofIndex from #44. If you want these buffer operations in too, they need a dtype check on the table and a check of size against layers * width.
+Robertboy18
+force-pushed
+the
+main
+branch
+from
+d55dc00 to
+41562cf
+Compare
+December 9, 2026 01:00
+Robertboy18
+commented
+Dec 14, 2026
+Copy link
+Copy Markdown
+Member
+Thanks Nicolas, could you rebase this onto main now that the December release is in? Main changed quite a bit, so it'll be easier to see what's left after that.
+Robertboy18
+commented
+Dec 16, 2026
+Copy link
+Copy Markdown
+Member
+Thanks Nicolas, and thanks again for the 2^24 catch! I think the right home for this is a checked kernel through Expr.toIndex and Expr.ofIndex, which is where #44 is heading, so I'll close this one in favor of that route.
+Robertboy18
+closed this
+Dec 16, 2026
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+2 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

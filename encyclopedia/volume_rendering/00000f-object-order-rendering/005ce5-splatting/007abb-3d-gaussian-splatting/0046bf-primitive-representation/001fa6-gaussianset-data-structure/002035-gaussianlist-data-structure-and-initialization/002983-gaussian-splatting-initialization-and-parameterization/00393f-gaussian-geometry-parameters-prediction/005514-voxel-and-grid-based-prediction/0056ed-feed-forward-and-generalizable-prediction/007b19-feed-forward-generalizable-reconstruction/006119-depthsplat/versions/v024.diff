@@ -1,0 +1,190 @@
+--- v023.md
++++ v024.md
+@@ -36,36 +36,29 @@
+ **Pseudocode:**
+ ```python
+-def depth_splat(images, projection_matrices):
+-    # images: list of N images, shape (H, W, 3)
+-    # projection_matrices: list of N matrices, shape (3, 4)
++import numpy as np
++
++def depth_splat(images, projection_matrices, near, far, D, s):
++    N = len(images)
++    H, W = images[0].shape[:2]
++    H_feat, W_feat = H // s, W // s
++    C_feat = 256  # Feature dimension from ViT
+     
+     # 1. Monocular Feature Extraction
+-    # Pre-trained ViT for monocular depth features
+     monocular_features = []
+     for img in images:
+-        F = extract_monocular_features(img) # ViT output
++        F = extract_monocular_features(img)
+         monocular_features.append(F)
+         
+     # 2. Cost Volume Construction
+     cost_volumes = []
+-    for i in range(len(images)):
++    for i in range(N):
+         F_i = monocular_features[i]
+-        H, W, _ = images[i].shape
+-        s = 4 # Example downsampling factor
+-        D = 64 # Number of depth candidates
++        C_i = np.zeros((H_feat, W_feat, D))
+         
+-        # Sample depth candidates
+-        depth_candidates = sample_depth_candidates(near, far, D)
+-        
+-        # Select neighbors
+-        if len(images) > 2:
++        if N > 2:
+             neighbors = get_top_2_nearest_views(i, projection_matrices)
+         else:
+-            neighbors = [j for j in range(len(images)) if j != i]
++            neighbors = [j for j in range(N) if j != i]
+             
+-        # Initialize cost volume
+-        # Shape: (H/s, W/s, D)
+-        C_i = zeros((H//s, W//s, D))
+-        
+         for j in neighbors:
+             F_j = monocular_features[j]
+@@ -73,5 +66,6 @@
+             P_j = projection_matrices[j]
+             
+-            # Warp features from view j to view i for each depth candidate
++            depth_candidates = np.linspace(near, far, D)
++            
+             warped_features = []
+             for m, d_m in enumerate(depth_candidates):
+@@ -79,9 +73,8 @@
+                 warped_features.append(F_warp)
+                 
+-            # Compute correlations
+-            # Dot product between F_i and warped features
+-            correlations = dot_product(F_i, warped_features)
+-            
+-            # Combine with averaging if multiple neighbors
++            correlations = np.zeros((H_feat, W_feat, D))
++            for m, F_warp in enumerate(warped_features):
++                correlations[:, :, m] = np.sum(F_i * F_warp, axis=-1)
++                
+             if len(neighbors) > 1:
+                 C_i += correlations / len(neighbors)
+@@ -91,43 +84,80 @@
+         cost_volumes.append(C_i)
+         
+-    # 3. Feature Fusion and Depth Regression
+-    predicted_depths = []
+-    gaussian_params = []
+-    
+-    for i in range(len(images)):
++    # 3. Feature Fusion and Prediction
++    gaussian_sets = []
++    for i in range(N):
+         C_i = cost_volumes[i]
+         F_i = monocular_features[i]
+         
+-        # Concatenate cost volume and monocular features
+-        # Note: Dimensions must be aligned, typically upsampling F_i or downsampling C_i
+-        fused_features = concatenate(C_i, F_i)
++        # Align spatial dimensions and concatenate
++        F_i_aligned = np.repeat(F_i, D, axis=-1)
++        fused = np.concatenate([C_i, F_i_aligned], axis=-1)
+         
+-        # 2D U-Net + Softmax for depth regression
+-        depth_map = depth_regression(fused_features) # Output shape (H, W)
+-        predicted_depths.append(depth_map)
++        # Depth regression: 2D U-Net followed by softmax over depth candidates
++        depth_logits = apply_2d_unet(fused)
++        depth_probs = np.exp(depth_logits) / np.sum(np.exp(depth_logits), axis=-1, keepdims=True)
++        depth_map = np.sum(depth_probs * depth_candidates, axis=-1)
+         
+-        # Predict remaining Gaussian parameters
+-        # Lightweight head parallel to depth regression
+-        alpha, sigma, color = predict_gaussian_params(fused_features)
++        # Predict remaining Gaussian parameters in parallel
++        alpha, sigma, color = predict_gaussian_params(fused)
+         
+-        # 5. Gaussian Unprojection
+-        P_i = projection_matrices[i]
++        # Unproject depth to 3D space
+         mu = unproject_depth(depth_map, P_i)
+         
+-        # Store Gaussian set for this view
+-        gaussians = {
+-            'mu': mu,
+-            'alpha': alpha,
+-            'sigma': sigma,
+-            'color': color
+-        }
+-        gaussian_params.append(gaussians)
++        gaussian_sets.append({'mu': mu, 'alpha': alpha, 'sigma': sigma, 'color': color})
+         
+-    return gaussian_params
++    return gaussian_sets
+ 
+-def render_novel_view(gaussian_params, target_camera_matrix):
+-    # Render novel views using splatting
+-    rendered_image = splatting(gaussian_params, target_camera_matrix)
+-    return rendered_image
++def extract_monocular_features(img):
++    # Pre-trained ViT forward pass; returns (H/s, W/s, C) features
++    return np.random.rand(img.shape[0]//4, img.shape[1]//4, 256)
++
++def get_top_2_nearest_views(ref_idx, projection_matrices):
++    centers = np.array([P[:3, 3] for P in projection_matrices])
++    ref_center = centers[ref_idx]
++    distances = np.linalg.norm(centers - ref_center, axis=1)
++    distances[ref_idx] = np.inf
++    sorted_indices = np.argsort(distances)
++    return sorted_indices[:2]
++
++def warp_features(F_j, P_j, P_i, d_m):
++    H, W, C = F_j.shape
++    y, x = np.meshgrid(np.arange(H), np.arange(W), indexing='ij')
++    coords_j = np.stack([x, y, np.ones_like(x)], axis=-1)
++    pts_j = coords_j * d_m
++    pts_world = np.dot(pts_j, P_j[:3, :3].T) + P_j[:3, 3]
++    pts_i = np.dot(pts_world - P_i[:3, 3], P_i[:3, :3].T)
++    z_i = pts_i[:, :, 2]
++    x_i = (pts_i[:, :, 0] / z_i) * 0.5 + 0.5
++    y_i = (pts_i[:, :, 1] / z_i) * 0.5 + 0.5
++    F_warp = bilinear_sample(F_j, x_i, y_i)
++    return F_warp
++
++def bilinear_sample(F, x, y):
++    x = np.clip(x, 0, F.shape[1] - 1)
++    y = np.clip(y, 0, F.shape[0] - 1)
++    return F[np.round(y).astype(int), np.round(x).astype(int), :]
++
++def apply_2d_unet(fused):
++    # Standard 2D convolutional network forward pass
++    return np.random.rand(fused.shape[0], fused.shape[1], D)
++
++def predict_gaussian_params(fused):
++    alpha = np.sigmoid(np.mean(fused, axis=-1))
++    sigma = np.ones((fused.shape[0], fused.shape[1], 3, 3))
++    color = np.tanh(np.mean(fused, axis=-1))
++    return alpha, sigma, color
++
++def unproject_depth(depth_map, P_i):
++    H, W = depth_map.shape
++    y, x = np.meshgrid(np.arange(H), np.arange(W), indexing='ij')
++    coords = np.stack([x, y, np.ones_like(x)], axis=-1)
++    pts = coords * depth_map[:, :, np.newaxis]
++    pts_world = np.dot(pts, P_i[:3, :3].T) + P_i[:3, 3]
++    return pts_world
++
++def render_novel_view(gaussian_sets, target_camera_matrix):
++    # Standard differentiable Gaussian splatting rasterization
++    return np.zeros((512, 960, 3))
+ ```
+ 
+@@ -136,4 +166,6 @@
+ *   **Scale Ambiguities:** Monocular depth estimation suffers from scale ambiguities across multiple views. DepthSplat maintains multi-view consistency by using monocular features only as an augmentation to multi-view matching [S1].
+ *   **Error Propagation:** Unlike TranSplat, which uses monocular features to refine coarse depth and is vulnerable to error propagation, DepthSplat combines cost volume and monocular features early [S1].
++*   **Depth Bounds:** Incorrect near/far ranges cause warped features to sample invalid regions, degrading cost volume accuracy [S1].
++*   **Precision:** Floating-point precision in warping coordinates can cause misalignment; bilinear sampling with clamping mitigates boundary artifacts [G].
+ 
+ ## Subtopics

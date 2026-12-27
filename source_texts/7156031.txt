@@ -1,0 +1,277 @@
+3D 生成、Diffusion、Flow Matching、Geometry 与论文源码复习笔记
+
+DCx 设计思路 - 数字研究展览馆
+跳转至
+DCx 设计思路：面向 UDF 的 Dual Contouring¶
+这一页专门讲 DCx 的设计动机、算法 pipeline、优化式 active cube 选择、thinning、expanded cubes 和 V2M 查找表。论文与代码链接见文末。
+30 秒回答¶
+DCx 不是新的神经网络，而是一种面向 Unsigned Distance Function（UDF） 的 meshing 方法。它扩展经典 Dual Contouring，重点解决三个问题：
+```
+UDF 没有 sign change -> 经典 DC 无法可靠判定 active cube
+UDF 在零水平集附近不稳定 -> QEF / gradient 容易失效
+non-manifold / open boundary -> 经典 DC 连接规则不适用
+```
+DCx 的两个核心设计：
+优化式 active cube 检测 / 顶点定位：不再依赖 sign change，而是把采样点沿 UDF gradient 投影到零水平集。
+Expanded Cubes + V2M Lookup Table：用 2 × 2 × 2 voxel 块作为局部配置单元，查表生成 mesh；对需要邻居信息的 case 做一致性检查。
+1. 整体 Pipeline¶
+```
+flowchart LR
+  UDF["Neural UDF<br/>或 GT UDF"]:::input --> SAMP["采样 / 补充采样<br/>UDF <= δ0"]:::proc
+  SAMP --> PROJ["Gradient 投影<br/>line search 到零水平集"]:::proc
+  PROJ --> ACT["优化式 active cube 选择"]:::proc
+  ACT --> THIN["Thinning<br/>去除冗余 / 非流形 voxel"]:::proc
+  THIN --> V2M["V2M Lookup Table<br/>expanded cubes"]:::table
+  V2M --> MESH["初始 mesh"]:::out
+  MESH --> POST["Post-processing / 顶点精修"]:::out
+
+  classDef input fill:#eff6ff,stroke:#2563eb,color:#1e3a8a,stroke-width:1.5px;
+  classDef proc fill:#fefce8,stroke:#ca8a04,color:#713f12,stroke-width:1.5px;
+  classDef table fill:#f0fdf4,stroke:#16a34a,color:#166534,stroke-width:1.5px;
+  classDef out fill:#fff7ed,stroke:#c2410c,color:#7c2d12,stroke-width:1.5px;
+```
+来源：/pub/data/panxin/DCx/DCX_paper.md 第 4-5 节。
+2. 为什么经典 DC 不能直接用在 UDF 上？¶
+经典 DC 假设：
+```
+有符号距离场 SDF
+-> 一条 grid edge 两端 sign 不同
+-> 这条边穿过表面
+-> 这个 cell 是 active cube
+```
+但 UDF 只有距离大小：
+```
+f(x) = distance to surface >= 0
+```
+表面两侧都是正值：
+```
+没有 sign change
+```
+因此：
+active cube 检测不可靠；
+QEF 需要的法向 / 交点不稳定；
+在零水平集附近 gradient 可能不准确；
+non-manifold / open boundary 更容易出现 holes 和碎片。
+DCx 的出发点就是：
+不要依赖 sign change，改用优化式投影和 expanded cube 查表。
+3. 优化式 Active Cube 选择¶
+3.1 初始采样¶
+给定 UDF 和分辨率，先选 voxel centroid：
+```
+u(p_i) <= δ0
+```
+这些 centroid 形成初始点集：
+```
+P_init
+```
+3.2 沿 gradient 投影¶
+UDF 的梯度理论上指向最近的零水平集。
+DCx 不让点自由移动，而是限制在 gradient 方向上做一维搜索：
+\[
+\min_{s_i} \; u\left(p_i + s_i \nabla u(p_i)\right)
+\]
+其中 $s_i$ 是第 $i$ 个点的标量步长。
+这样做比直接自由投影更稳定，因为：
+限制在 gradient 方向；
+不容易被局部噪声带偏；
+可以用 VectorAdam 等优化器稳定求解。
+论文实现中使用：
+```
+Vector Adam optimizer
+200 iterations
+learning rate = 0.01
+```
+优化后的点集记为：
+```
+P_op
+```
+包含至少一个 P_op 点的 voxel 被标记为 active。
+3.3 补充采样¶
+对于 boundary active cube，DCx 会在邻域做 stochastic sampling，缓解欠采样：
+```
+neighbor voxel centroid 的 u(p) < δ1
+-> 在该 voxel 内随机生成一个 supplementary sample
+```
+4. Thinning：去除冗余 voxel¶
+因为 neural UDF 不准确，一些点可能没有真正落到零水平集，导致多余 active voxel。DCx 用 thinning 处理两类问题。
+Condition 1：Case 8 结构不合法¶
+Case 8 有严格的结构条件。
+对于每个 Case 8 expanded cube：
+```
+检查局部 voxel 配置是否满足有效结构条件
+-> 不满足的 voxel 删除
+-> 重复直到不再删除
+```
+Condition 2：多余 non-manifold¶
+对每个 active voxel，在它的 3 × 3 × 3 邻域局部生成 mesh：
+```
+如果所有边都是 boundary edge
+且至少有一条边端点在 non-manifold edge 上
+-> 这个 voxel 很可能是多余的非表面 voxel
+-> 删除
+```
+thinning 的目的：
+去掉噪声；
+保持一层表面结构；
+避免多余的 non-manifold 结构。
+5. Expanded Cubes¶
+DCx 不直接对单个 voxel 建面，而是对：
+```
+2 × 2 × 2 = 8 个 voxel
+```
+组成一个 expanded cube。
+相邻 expanded cubes 会重叠，共享：
+```
+2 × 2 × 1 = 4 个 voxel
+```
+把 8 个 voxel 看成 dual cube 的 8 个顶点：
+```
+active voxel -> dual cube 上的一个 active vertex
+```
+meshing 任务就变成：
+```
+在 dual cube 内部连接 active vertices
+-> 形成 mesh patch
+-> 保持相邻 expanded cubes 之间的一致性
+```
+这比经典 DC 的“单 cell + crossed edge”更鲁棒，因为：
+局部窗口更大；
+可以编码更复杂的 non-manifold 配置；
+可以显式处理 overlap 区域的一致性。
+6. V2M Lookup Table¶
+6.1 8-bit mask¶
+每个 expanded cube 有 8 个 voxel，每个 voxel 是 active / inactive：
+```
+8-bit mask ∈ [0, 255]
+```
+总共 2^8 = 256 种局部配置。
+6.2 对称约简¶
+旋转、镜像等价的配置合并；少于 3 个 active voxel 的配置删除。
+最终得到：
+```
+17 个代表性 case
+```
+例如：
+```
+3-1, 3-2
+4-1, 4-2
+5-1, 5-2, 5-3
+6-1, 6-2
+7
+8
+...
+```
+6.3 三条设计原则¶
+对每个 case，可能存在多种连接方式。DCx 用三条原则选择：
+A. Connectivity
+一个 expanded cube 内的 patch 必须形成一个单连通分量，不能有缝。
+B. Consistent Spatial Partitioning
+active voxels 将空间分成若干子区域；mesh patch 必须把这些子区域分得一致，位置也一致。
+C. Minimality
+non-manifold 只在必要时引入：
+优先 non-manifold edge 更少；
+其次 face 更少。
+6.4 Group 1 与 Group 2¶
+Group 1：Context-Unaware
+```
+只看当前 expanded cube 的 case
+-> 直接查表生成面
+```
+Group 2：Context-Aware
+```
+当前 expanded cube 想生成某个 candidate face
+-> 检查相邻 expanded cube 的 case ID
+-> 邻居也认为这个 face 存在时才生成
+```
+Group 2 里还有需要 anchor point 的 case：
+```
+在 expanded cube 内部引入 anchor
+-> anchor 连接到对应 face 的 vertices
+-> 分割复杂局部结构
+```
+6.5 代码里的表¶
+实际实现：
+```
+DCX/V2M_tables_with_3_special_classes.hpp
+DCX/thinning_and_reconstruction_with_3_special_classes.cpp
+```
+关键变量：
+```
+cube_class[256]                  # 8-bit mask -> case ID
+face_table[...]                  # 普通 face 连接
+edge_table[...]                  # edge 级检查
+face_table_for_class_10          # class 10 特殊表
+added_checking_for_class_3       # class 3 额外检查
+added_checking_for_class_10      # class 10 额外检查
+```
+运行时：
+```
+8 个 voxel
+-> 8-bit mask
+-> cube_class[mask]
+-> case ID
+-> 查表
+-> Group 2 检查邻居
+-> 生成 faces
+-> 去重 / 一致性处理
+```
+7. 和其他方法对比¶
+方法
+输入
+active 检测
+顶点
+连接
+non-manifold
+Marching Cubes
+SDF / occupancy
+sign change
+边上插值
+256 case lookup
+有限
+经典 DC
+SDF / Hermite
+sign change
+QEF
+crossed edge 连 4 cell
+可能产生
+Manifold DC
+SDF / Hermite
+sign change
+QEF + 规则
+manifold 规则
+专门处理
+DCUDF
+UDF
+double covering / 优化
+优化
+double cover / 图割
+支持
+DCx
+UDF
+优化式 active cube
+优化式
+expanded cube + V2M
+支持
+Trellis FDG
+learned latent
+SS Decoder / C2S
+网络预测
+edge flags + quad_lerp
+取决于预测
+8. 一句话总结¶
+DCx 的设计思路是：对 UDF 不再依赖 sign change，而是用 gradient 投影 + 优化确定 active cubes，用 thinning 去掉冗余 voxel，再用 expanded cube 和 V2M lookup table 生成同时支持 manifold / non-manifold 的 mesh。
+9. 论文与代码¶
+DCx paper
+Bao et al., Dual Contouring over Expanded Cubes (DCx) for Zero-Level Set Extraction from Neural Unsigned Distance Functions, SIGGRAPH 2026
+https://doi.org/10.1145/3811388
+DCx code
+https://github.com/jjjkkyz/DCx
+本地代码
+/pub/data/panxin/DCx
+相关页面
+Dual Contouring 家族：DC、DCUDF、DCx 与 Trellis Flexible Dual Grid
+10. 核验说明¶
+pipeline、优化投影、thinning、expanded cubes、V2M：来自 DCX_paper.md。
+cube_class、face_table、added_checking_for_class_3/10 等表：来自 DCX/V2M_tables_with_3_special_classes.hpp。
+C++ 运行逻辑：来自 DCX/thinning_and_reconstruction_with_3_special_classes.cpp。
+回到页面顶部

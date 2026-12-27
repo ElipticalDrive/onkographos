@@ -1,0 +1,99 @@
+--- v015.md
++++ v016.md
+@@ -33,5 +33,5 @@
+         *   Disable depth testing and face culling [S4, unofficial].
+         *   Enable color logic operation `GL_OR` to accumulate bits [S4, unofficial].
+-        *   Render the mesh triangles. The vertex shader transforms vertices to clip space [S3, unofficial]. The fragment shader calculates the integer voxel coordinates corresponding to the fragment's position and writes to the 3D image buffer using OpenGL image store operations (e.g., `imageStore`) [S3, unofficial][S4, unofficial].
++        *   Render the mesh triangles. The vertex shader transforms vertices from local space to world space, then maps them to normalized device coordinates (NDC) based on the grid bounds [S3, unofficial]. The fragment shader calculates the integer voxel coordinates corresponding to the fragment's position and writes to the 3D image buffer using OpenGL image store operations [S3, unofficial]. Alternative implementations use hardware rasterization with color logic operations (`GL_OR`) or additive blending to accumulate occupancy bits [S4, unofficial][S5, unofficial].
+         *   *Note:* Some implementations use a 2D texture per slab with additive blending to accumulate bit masks, assuming opaque mesh fragments [S5, unofficial].
+ 
+@@ -56,28 +56,60 @@
+ **Pseudocode:**
+ ```python
+-def rasterize_mesh_to_grid(mesh, resolution):
++def rasterize_mesh_to_grid(mesh_vertices, mesh_faces, resolution):
+     # 1. Grid Initialization
+-    bbox_min, bbox_max = compute_bounding_box(mesh.vertices)
+-    bbox_size = bbox_max - bbox_min
++    bbox_min = [min(v[i] for v in mesh_vertices) for i in range(3)]
++    bbox_max = [max(v[i] for v in mesh_vertices) for i in range(3)]
++    bbox_size = [bbox_max[i] - bbox_min[i] for i in range(3)]
+     voxel_size = min(bbox_size) / resolution
+-    grid_dims = ceil(bbox_size / voxel_size)
+-    grid_dims = align_up(grid_dims, 32)
+-    origin = (bbox_min + bbox_max) / 2 - 0.5 * grid_dims * voxel_size
+-    
+-    # 2. Projection Passes
+-    projections = {axis: allocate_3d_texture(grid_dims) for axis in 'XYZ'}
+-    
+-    for axis in 'XYZ':
+-        for slab_idx in range(0, grid_dims[axis], 32):
+-            setup_orthographic_camera(axis, slab_idx, voxel_size, bbox_min, bbox_max)
+-            bind_texture_slice(projections[axis], slab_idx // 32)
+-            disable_depth_test()
+-            disable_face_culling()
+-            enable_logic_op(GL_OR)
+-            render_mesh_to_3d_texture(mesh, projections[axis], origin, voxel_size)
+-            
+-    # 3. Compilation (Optional)
+-    final_grid = combine_projections(projections, grid_dims)
+-    return final_grid
++    grid_dims = [int((bbox_size[i] / voxel_size) + 0.999999) for i in range(3)]
++    grid_dims = [((d + 31) // 32) * 32 for d in grid_dims]
++    origin = [(bbox_min[i] + bbox_max[i]) / 2.0 - 0.5 * grid_dims[i] * voxel_size for i in range(3)]
++
++    # Storage: 1-bit per voxel, packed into uint32. Size = ceil(Nx*Ny*Nz / 32)
++    total_voxels = grid_dims[0] * grid_dims[1] * grid_dims[2]
++    grid = [0] * ((total_voxels + 31) // 32)
++
++    axes = ['x', 'y', 'z']
++    for ax in axes:
++        ax_idx = axes.index(ax)
++        for slab_start in range(0, grid_dims[ax_idx], 32):
++            slab_end = min(slab_start + 32, grid_dims[ax_idx])
++            near_plane = origin[ax_idx] + slab_start * voxel_size
++            far_plane = origin[ax_idx] + slab_end * voxel_size
++            rasterize_slab(mesh_vertices, mesh_faces, ax_idx, near_plane, far_plane, voxel_size, origin, grid, grid_dims, slab_start)
++    return grid
++
++def rasterize_slab(vertices, faces, axis, near, far, voxel_size, origin, grid, grid_dims, slab_start):
++    for i in range(0, len(faces), 3):
++        p0 = vertices[faces[i]]
++        p1 = vertices[faces[i+1]]
++        p2 = vertices[faces[i+2]]
++        tri_min = [min(p0[j], p1[j], p2[j]) for j in range(3)]
++        tri_max = [max(p0[j], p1[j], p2[j]) for j in range(3)]
++        if tri_max[axis] < near or tri_min[axis] > far:
++            continue
++        vox_min = [max(0, int((tri_min[j] - origin[j]) / voxel_size)) for j in range(3)]
++        vox_max = [min(grid_dims[j] - 1, int((tri_max[j] - origin[j]) / voxel_size)) for j in range(3)]
++        for x in range(vox_min[0], vox_max[0] + 1):
++            for y in range(vox_min[1], vox_max[1] + 1):
++                for z in range(vox_min[2], vox_max[2] + 1):
++                    if is_voxel_covered(x, y, z, p0, p1, p2, axis, voxel_size, origin):
++                        set_voxel_bit(grid, grid_dims, x, y, z)
++
++def is_voxel_covered(x, y, z, p0, p1, p2, axis, voxel_size, origin):
++    proj_p0 = [p0[j] for j in range(3) if j != axis]
++    proj_p1 = [p1[j] for j in range(3) if j != axis]
++    proj_p2 = [p2[j] for j in range(3) if j != axis]
++    center = [(x + 0.5) * voxel_size + origin[0], (y + 0.5) * voxel_size + origin[1]]
++    denom = (proj_p1[0] - proj_p0[0]) * (proj_p2[1] - proj_p0[1]) - (proj_p1[1] - proj_p0[1]) * (proj_p2[0] - proj_p0[0])
++    if denom == 0: return False
++    w1 = ((center[0] - proj_p0[0]) * (proj_p2[1] - proj_p0[1]) - (center[1] - proj_p0[1]) * (proj_p2[0] - proj_p0[0])) / denom
++    w2 = ((center[1] - proj_p0[1]) * (proj_p2[0] - proj_p0[0]) - (center[0] - proj_p0[0]) * (proj_p2[1] - proj_p0[1])) / denom
++    w3 = 1.0 - w1 - w2
++    return 0.0 <= w1 <= 1.0 and 0.0 <= w2 <= 1.0 and 0.0 <= w3 <= 1.0
++
++def set_voxel_bit(grid, grid_dims, x, y, z):
++    idx = x + grid_dims[0] * (y + grid_dims[1] * z)
++    grid[idx // 32] |= (1 << (idx % 32))
+ ```
+ 
+@@ -97,5 +129,5 @@
+ 
+ ### [Derived Grid Rasterization](11477-derived-grid-rasterization.md)
+-Derived Grid Rasterization converts an unstructured 3D volume mesh (e.g., tetrahedra, hexahedra) into a dense, regular 3D voxel grid spanning the mesh's Axis-Aligned Bounding Box (AABB). It maps each voxel to its owning unstructured cell and local tetrahedron index, enabling direct structured lookup for volume ray-marching and axis-aligned slice planes. Unlike sibling methods that produce sparse structures or rely on different rasterization primitives, this method explicitly stores cell connectivity per voxel for subsequent rendering.
++Derived Grid Rasterization converts an unstructured 3D volume mesh (e.g., tetrahedra, hexahedra) into a dense, regular 3D voxel grid spanning the mesh's Axis-Aligned Bounding Box (AABB). It maps each voxel to its owning unstructured cell and local tetrahedron index, enabling direct structured lookup for volume ray-marching and axis-aligned slice planes.
+ 
+ ### [Unstructured Mesh Pixelization via Convex Element Containment](11479-unstructured-mesh-pixelization-via-convex-element-containmen.md)

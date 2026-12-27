@@ -1,0 +1,285 @@
+--- v003.md
++++ v004.md
+@@ -3,5 +3,5 @@
+ 
+ ## Overview
+-Parallel Linear Assignment Sorting (PLAS) is a highly parallel 2D sorting algorithm designed to organize millions of high-dimensional Gaussian splat attributes into a 2D grid layout [S1]. It solves the problem of inefficient traditional grid-sorting algorithms (like SOM or LAS) when applied to large-scale 3D Gaussian Splatting (3DGS) data, enabling continuous sorting during training without inflating duration [S1]. PLAS increases spatial correlation within 2D attribute grids, which facilitates efficient compression, while maintaining the visual quality required for rendering [S1, S2]. It sets itself apart from siblings like [Stop-the-pop](1472-stop-the-pop.md) by focusing on data structure optimization for compression rather than just rendering artifact reduction, and differs from [Back-to-Front Splat Rendering](13646-back-to-front-splat-rendering.md) by operating on the attribute storage layout rather than the per-pixel compositing order.
++Parallel Linear Assignment Sorting (PLAS) is a highly parallel 2D sorting algorithm designed to organize millions of high-dimensional Gaussian splat attributes into a 2D grid layout [S1]. It solves the problem of inefficient traditional grid-sorting algorithms (like SOM or LAS) when applied to large-scale 3D Gaussian Splatting (3DGS) data, enabling continuous sorting during training without inflating duration [S1]. PLAS increases spatial correlation within 2D attribute grids, which facilitates efficient compression, while maintaining the visual quality required for rendering [S1, S2].
+ 
+ ## How it works
+@@ -15,5 +15,5 @@
+ 1.  **Gaussian Attributes:** Each splat $i$ has a parameter vector. For 3DGS, this typically includes 59 attributes: 3 for position, 3 for scale, 4 for rotation (quaternion), 1 for opacity, 3 for SH-DC, and 45 for SH-AC [S2].
+ 2.  **Key Vector:** A 6-dimensional vector $\mathbf{k}_i$ is constructed for sorting, composed of the 3D position and the 3 SH-DC coefficients [S2]. This assumes Gaussians with similar positions and colors share similar values in other attributes [S2].
+-3.  **Grid:** A 2D grid of size $n_{sidelen} \times n_{sidelen}$, where $n_{sidelen} = \lfloor \sqrt{N} \rfloor$. If $N$ is not a perfect square, Gaussians with the lowest opacity values are pruned to fit the largest square grid [S1][S3, unofficial].
++3.  **Grid:** A 2D grid of size $n_{sidelen} \times n_{sidelen}$, where $n_{sidelen} = \lfloor \sqrt{n_{gs}} \rfloor$ [S3, unofficial]. If $n_{gs}$ is not a perfect square, Gaussians with the lowest opacity values are pruned to fit the largest square grid [S1][S3, unofficial].
+ 4.  **Target Grid:** A smoothed version of the current grid state, used as the reference for assignment [S1].
+ 
+@@ -30,5 +30,5 @@
+ 1.  **Initialization:**
+     *   Calculate $n_{gs}$, the number of splats [S3, unofficial].
+-    *   Determine grid side length $n_{sidelen} = \lfloor \sqrt{n_{gs}} \rfloor$.
++    *   Determine grid side length $n_{sidelen} = \lfloor \sqrt{n_{gs}} \rfloor$ [S3, unofficial].
+     *   If $n_{sidelen}^2 < n_{gs}$, prune splats with the lowest opacity until the count matches $n_{sidelen}^2$ [S1][S3, unofficial].
+     *   Map Gaussians to random positions in the $n_{sidelen} \times n_{sidelen}$ grid to avoid local minima [S1].
+@@ -57,169 +57,138 @@
+ 
+ ### Pseudocode
+-
+ ```python
+-import math
+ import numpy as np
+-
+-def plas_sort(splats, num_attributes=59):
++import itertools
++
++def gaussian_blur_2d(data, radius):
++    """Applies a 2D Gaussian blur to a (H, W, D) array using separable convolution [G]."""
++    kernel_size = 2 * radius + 1
++    x = np.arange(kernel_size)
++    kernel = np.exp(-((x - radius)**2) / (2 * radius**2))
++    kernel = kernel / kernel.sum()
++    blurred = np.zeros_like(data)
++    for d in range(data.shape[2]):
++        col = np.convolve(data[:, :, d].flatten(), kernel, mode='same').reshape(data.shape[:2])
++        blurred[:, :, d] = np.convolve(col.flatten(), kernel, mode='same').reshape(data.shape[:2])
++    return blurred
++
++def plas_sort(splats):
+     """
+     Sorts Gaussian splats into a 2D grid using PLAS.
+-    
+     Args:
+-        splats: List of dictionaries or objects containing Gaussian attributes.
+-                Each splat must have 'means' (3D position) and 'sh_dc' (3D SH-DC coefficients).
+-                Other attributes are assumed to be accessible.
+-        num_attributes: Number of attribute channels per splat (default 59 for 3DGS).
+-    
++        splats: List of dicts/objects with 'means' (3D), 'sh_dc' (3D), 'opacity' (float), and other attrs.
+     Returns:
+-        sorted_grids: Dictionary mapping attribute names to 2D numpy arrays of shape (n_sidelen, n_sidelen).
++        sorted_grids: Dict mapping attr names to (n_sidelen, n_sidelen, D) arrays.
+         permutation: Array of indices mapping original splat order to grid positions.
+     """
+     n_gs = len(splats)
+-    
+-    # 1. Grid Size and Pruning
+-    n_sidelen = int(math.isqrt(n_gs))
++    n_sidelen = int(np.sqrt(n_gs))
+     target_count = n_sidelen * n_sidelen
+     
+-    # Prune lowest opacity splats if necessary
++    # Prune lowest opacity splats if N is not a perfect square [S1][S3, unofficial]
+     if n_gs > target_count:
+         opacities = np.array([s['opacity'] for s in splats])
+-        prune_indices = np.argsort(opacities)[:n_gs - target_count]
+-        # Mark for removal
+-        splats = [s for i, s in enumerate(splats) if i not in prune_indices]
++        prune_idx = np.argsort(opacities)[:n_gs - target_count]
++        mask = np.ones(n_gs, dtype=bool)
++        mask[prune_idx] = False
++        splats = [s for i, s in enumerate(splats) if mask[i]]
+         n_gs = target_count
+-    
+-    # 2. Initialization
+-    # Construct key vectors: [x, y, z, sh_dc_0, sh_dc_1, sh_dc_2]
+-    keys = np.array([[s['means'][0], s['means'][1], s['means'][2], 
++
++    # Construct key vectors: [x, y, z, sh_dc_0, sh_dc_1, sh_dc_2] [S2]
++    keys = np.array([[s['means'][0], s['means'][1], s['means'][2],
+                       s['sh_dc'][0], s['sh_dc'][1], s['sh_dc'][2]] for s in splats])
+     
+-    # Normalize keys for distance calculation (simplified normalization to [0,1] range)
+-    # In practice, each dimension should be normalized independently with weights [S1]
+-    key_min = keys.min(axis=0)
+-    key_max = keys.max(axis=0)
+-    key_range = key_max - key_min
+-    key_range[key_range == 0] = 1.0
+-    keys_normalized = (keys - key_min) / key_range
+-    
+-    # Initialize grid with random permutation
++    # Normalize keys independently to [0, 1] per dimension [S1]
++    keys_min = keys.min(axis=0)
++    keys_max = keys.max(axis=0)
++    keys_range = keys_max - keys_min
++    keys_range[keys_range == 0] = 1.0
++    keys_norm = (keys - keys_min) / keys_range
++    
++    # Initialize grid with random permutation to avoid local minima [S1]
+     grid_indices = np.random.permutation(n_gs)
+     grid_shape = (n_sidelen, n_sidelen)
+     
+-    # 3. Main Loop
++    # Initial radius and convergence tracking [S1]
+     phi = n_sidelen**2 - 1
+     prev_dist = float('inf')
+-    
++
+     while phi >= 1:
+-        # Low-pass filtering to create target grid
+-        # Flatten grid indices to 1D for filtering
++        # Flatten grid indices and fetch corresponding normalized keys [S1]
+         grid_flat = grid_indices.reshape(-1)
+-        keys_flat = keys_normalized[grid_flat]
+-        
+-        # Apply Gaussian blur with radius phi to keys_flat
+-        # This creates the target grid T
+-        target_flat = gaussian_blur_1d(keys_flat, radius=phi)
+-        
+-        # Reshape target back to 2D grid structure for distance calculation
+-        target_grid = target_flat.reshape(grid_shape, -1)
+-        
+-        # Block shifting
++        keys_flat = keys_norm[grid_flat]
++        
++        # Low-pass filtering to construct idealized target grid [S1]
++        keys_2d = keys_flat.reshape(grid_shape, -1)
++        target_2d = gaussian_blur_2d(keys_2d, radius=int(phi))
++        target_flat = target_2d.reshape(-1, target_2d.shape[-1])
++        
++        # Shift all blocks by random Δx, Δy to cover grid borders [S1]
+         delta_x = np.random.randint(0, n_sidelen)
+         delta_y = np.random.randint(0, n_sidelen)
+-        shifted_grid_indices = np.roll(grid_indices.reshape(grid_shape), shift=(delta_y, delta_x), axis=(0, 1)).flatten()
+-        
+-        # Block Processing
++        shifted_grid = np.roll(grid_indices.reshape(grid_shape), shift=(delta_y, delta_x), axis=(0, 1))
++        shifted_flat = shifted_grid.reshape(-1)
++        
++        # Determine block size, enforcing minimum of 16 [S1]
+         beta = phi + 1
+         if beta < 16:
+             beta = 16
+             
+-        # Process blocks in parallel (simulated here sequentially for clarity)
+-        # In GPU implementation, this is done in parallel threads
++        new_indices = np.zeros_like(grid_indices)
++        
++        # Process blocks in parallel (simulated sequentially here) [S1]
+         for y in range(0, n_sidelen, beta):
+             for x in range(0, n_sidelen, beta):
+-                # Extract block
+-                block_y_end = min(y + beta, n_sidelen)
+-                block_x_end = min(x + beta, n_sidelen)
+-                block_indices = shifted_grid_indices[y:block_y_end, x:block_x_end].flatten()
++                y_end = min(y + beta, n_sidelen)
++                x_end = min(x + beta, n_sidelen)
++                block_flat = shifted_flat[y:y_end, x:x_end].reshape(-1)
+                 
+-                # Split into groups of 4
+-                # Pad if necessary
+-                if len(block_indices) % 4 != 0:
+-                    block_indices = np.pad(block_indices, (0, 4 - len(block_indices) % 4), mode='constant', constant_values=-1)
+-                
+-                groups = block_indices.reshape(-1, 4)
++                # Pad to multiple of 4 for grouping
++                pad_len = (4 - len(block_flat) % 4) % 4
++                if pad_len > 0:
++                    block_flat = np.pad(block_flat, (0, pad_len), constant_values=-1)
++                groups = block_flat.reshape(-1, 4)
+                 
+                 for group in groups:
+-                    # Skip if padding was added
+                     if -1 in group:
+                         continue
+-                        
+-                    # Evaluate all 24 permutations
++                    # Map flat indices back to 2D coordinates within the block
++                    coords = [divmod(idx, n_sidelen) for idx in group]
++                    
+                     best_perm = None
+                     best_dist = float('inf')
+                     
+-                    # Get positions in the 2D grid for these 4 elements
+-                    # We need to map the flat group indices back to 2D coordinates within the block
+-                    # For simplicity, assume we have the 2D coordinates of the 4 elements
+-                    # In reality, we track (y, x) for each index
++                    # Evaluate all 24 permutations for the group of 4 [S1]
++                    for p in itertools.permutations(group):
++                        dist = sum(np.linalg.norm(keys_norm[p_i] - target_flat[c_i]) for p_i, c_i in zip(p, coords))
++                        if dist < best_dist:
++                            best_dist = dist
++                            best_perm = p
+                     
+-                    # Placeholder for permutation logic
+-                    # perms = itertools.permutations(group)
+-                    # for p in perms:
+-                    #     dist = sum(distance(keys_normalized[idx], target_grid[y_offset, x_offset]) for idx, (y_offset, x_offset) in zip(p, coords))
+-                    #     if dist < best_dist:
+-                    #         best_dist = dist
+-                    #         best_perm = p
+-                    
+-                    # Apply best_perm to the block (omitted for brevity, assuming best_perm is found)
+-                    pass
+-        
+-        # Update grid_indices with the new assignments from block processing
+-        # (This step involves merging the processed blocks back into the grid)
+-        
+-        # Convergence Check
+-        current_dist = np.mean(np.linalg.norm(keys_normalized[grid_indices] - target_flat.reshape(-1), axis=1))
+-        
++                    # Apply best permutation to the new grid
++                    for i, val in enumerate(best_perm):
++                        new_indices[coords[i][0] * n_sidelen + coords[i][1]] = val
++                        
++        grid_indices = new_indices
++        
++        # Measure mean L2 distance between sorted grid and target grid [S1]
++        current_dist = np.mean(np.linalg.norm(keys_norm[grid_indices] - target_flat, axis=1))
++        
++        # Convergence logic: shift if improvement < 0.01%, else decay radius [S1]
+         if prev_dist - current_dist < 0.0001 * prev_dist:
+-            # Improvement less than 0.01%, try new shift
+             continue
+         else:
+             prev_dist = current_dist
+             phi = 0.95 * phi
+-            
+-    # 4. Finalization
+-    # Apply permutation to all attribute grids
++
++    # Finalization: apply permutation uniformly to all attribute grids [S2]
+     sorted_grids = {}
+     for attr_name in splats[0].keys():
+         if attr_name in ['means', 'sh_dc']:
+-            continue # Already used for keys
++            continue
+         attr_values = np.array([s[attr_name] for s in splats])
+-        sorted_attr = attr_values[grid_indices]
+-        sorted_grids[attr_name] = sorted_attr.reshape(grid_shape, -1)
++        sorted_grids[attr_name] = attr_values[grid_indices].reshape(grid_shape, -1)
+         
+     return sorted_grids, grid_indices
+-
+-def gaussian_blur_1d(data, radius):
+-    """
+-    Applies a 1D Gaussian blur to a flattened array of vectors.
+-    """
+-    # Implementation of Gaussian blur
+-    # This is a placeholder for the actual filtering operation
+-    # The filter size is determined by radius phi
+-    kernel_size = 2 * radius + 1
+-    kernel = np.exp(-np.arange(-radius, radius + 1)**2 / (2 * (radius/2)**2))
+-    kernel /= kernel.sum()
+-    
+-    # Apply convolution to each dimension of the vector
+-    blurred = np.zeros_like(data)
+-    for i in range(data.shape[1]):
+-        blurred[:, i] = np.convolve(data[:, i], kernel, mode='same')
+-    return blurred
+-
+-def distance(v1, v2):
+-    """
+-    Calculates the L2 distance between two vectors.
+-    """
+-    return np.linalg.norm(v1 - v2)
+ ```
+ 
+@@ -231,6 +200,6 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** The algorithm runs in seconds for millions of Gaussians on a GPU [S1]. The complexity is dominated by the block-wise linear assignment, which is $O(N \cdot \beta^2 \cdot 24)$ per iteration, where $N$ is the number of splats and $\beta$ is the block size [S1]. The number of iterations depends on the radius decay.
+-*   **Memory Complexity:** Requires storage for the 2D grid of attributes and the target grid. The memory footprint is proportional to the number of Gaussians and attributes [S1].
++*   **Time Complexity:** The algorithm runs in seconds for millions of Gaussians on a GPU [S1]. The complexity is dominated by the block-wise linear assignment, which is $O(N \cdot \beta^2 \cdot 24)$ per iteration, where $N$ is the number of splats and $\beta$ is the block size [S1]. The number of iterations depends on the radius decay [S1].
++*   **Memory Complexity:** Requires storage for the 2D grid of attributes and the target grid [S1].
+ *   **Performance:** PLAS significantly reduces storage size by a factor of 17x to 42x while maintaining high visual quality [S1]. It enables continuous sorting during training without inflating training duration [S1].
+ *   **Strengths:** Highly parallel, efficient for large-scale data, improves compression efficiency [S1, S2].

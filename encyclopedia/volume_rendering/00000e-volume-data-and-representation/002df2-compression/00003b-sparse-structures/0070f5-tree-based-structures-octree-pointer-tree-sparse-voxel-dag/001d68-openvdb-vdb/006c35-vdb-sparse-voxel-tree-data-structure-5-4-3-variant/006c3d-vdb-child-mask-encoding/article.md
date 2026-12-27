@@ -1,0 +1,101 @@
+# VDB Child Mask Encoding
+
+Also called: Child presence mask, Topology mask
+
+## Overview
+VDB Child Mask Encoding is a bit-vector mechanism used within the OpenVDB sparse voxel tree to indicate the existence of child nodes [S1, unofficial]. It solves the problem of sparse storage by allowing a parent node to omit children that contain no data, storing only a bitmask to define the tree topology and the sorted order of the remaining children [S1, unofficial]. It is distinct from the Value Mask, which encodes data uniformity (tiles) rather than structural presence [S1, unofficial].
+
+## How it works
+**Inputs and Outputs:**
+*   **Input:** The spatial coordinates $(x, y, z)$ of a potential child relative to its parent, and the node type (3-node, 4-node, or 5-node) which determines the dimension $dim$ [S1, unofficial].
+*   **Output:** A bit index into a contiguous array of 64-bit integers representing the presence of that child [S1, unofficial].
+
+**Data Structures:**
+The mask is stored as an array of 64-bit unsigned integers (`u64`) [S1, unofficial]. The size of the array depends on the node type:
+*   **5-node:** $32,768$ bits, stored as $512$ `u64`s [S1, unofficial].
+*   **4-node:** $4,096$ bits, stored as $64$ `u64`s [S1, unofficial].
+*   **3-node:** $512$ bits, stored as $8$ `u64`s [S1, unofficial].
+
+**Numbered Steps:**
+1.  Determine the dimension $dim$ based on the node type [S1, unofficial].
+2.  Calculate the bit index for a child at relative coordinates $(x, y, z)$ using the dimension $dim$ [S1, unofficial]. The valid range for $x, y, z$ is $[0, dim)$ [S1, unofficial].
+3.  Store children in the file sequentially, sorted by their calculated `bit_index` [S1, unofficial]. The mask defines both the topology (which children exist) and the storage order [S1, unofficial].
+
+**Formulas:**
+*   **Standard Formula:** $bit\_index = z + y \cdot dim + x \cdot dim \cdot dim$, where $dim = 1 \ll log2dim$ [S1, unofficial].
+*   **Optimized Bitwise Formula:** $bit\_index = z \ | \ (y \ll log2dim) \ | \ (x \ll (log2dim \ll 1))$ [S1, unofficial]. This replaces addition with bitwise OR to avoid overflow logic, packing the coordinates into a single integer [S1, unofficial].
+*   **Fused Multiply Add (MADD) Formula:** $bit\_index = madd(madd(x, (1 \ll log2dim), y), (1 \ll log2dim), z)$, where $madd(a, b, c) = a \cdot b + c$ [S1, unofficial].
+
+**Parameters:**
+*   $log2dim$: Log base 2 of the dimension. Typical values are $3$ for 3-nodes ($dim=8$), $4$ for 4-nodes ($dim=16$), and $5$ for 5-nodes ($dim=32$) [S1, unofficial].
+
+**Edge Cases and Pitfalls:**
+*   The coordinates $x, y, z$ must be strictly within $[0, dim)$ [S1, unofficial].
+*   The underlying integer type for the mask array is an implementation detail, as long as the bits are written out and read in the correct order [S1, unofficial].
+
+**Pseudocode:**
+> **Unverified code.** The code below did not pass a test run against a reference implementation, or no test fits it, so it may contain errors.
+
+```python
+def calculate_bit_index(x: int, y: int, z: int, log2dim: int) -> int:
+    """
+    Calculate the bit index for a child node at relative coordinates (x, y, z).
+    
+    Args:
+        x: Relative x coordinate [0, 2^log2dim)
+        y: Relative y coordinate [0, 2^log2dim)
+        z: Relative z coordinate [0, 2^log2dim)
+        log2dim: Log base 2 of the dimension (e.g., 3 for 8x8x8, 4 for 16x16x16, 5 for 32x32x32)
+        
+    Returns:
+        The integer index of the bit in the mask array.
+    """
+    return z | (y << log2dim) | (x << (log2dim << 1))
+
+def set_child_present(mask_array: list, x: int, y: int, z: int, log2dim: int) -> None:
+    """
+    Set the bit in the mask array indicating a child exists at (x, y, z).
+    
+    Args:
+        mask_array: List of 64-bit integers representing the mask.
+        x, y, z: Relative coordinates.
+        log2dim: Log base 2 of the dimension.
+    """
+    bit_index = calculate_bit_index(x, y, z, log2dim)
+    array_index = bit_index // 64
+    bit_position = bit_index % 64
+    mask_array[array_index] |= (1 << bit_position)
+
+def is_child_present(mask_array: list, x: int, y: int, z: int, log2dim: int) -> bool:
+    """
+    Check if a child exists at (x, y, z) based on the mask.
+    
+    Args:
+        mask_array: List of 64-bit integers representing the mask.
+        x, y, z: Relative coordinates.
+        log2dim: Log base 2 of the dimension.
+        
+    Returns:
+        True if the child exists, False otherwise.
+    """
+    bit_index = calculate_bit_index(x, y, z, log2dim)
+    array_index = bit_index // 64
+    bit_position = bit_index % 64
+    return (mask_array[array_index] >> bit_position) & 1 == 1
+```
+
+## Subtopics
+
+### VDB Tile Optimization
+An optimization where a child node's subtree is omitted if all voxels within that child's span have the same value [S1, unofficial]. The single uniform value is stored at the parent level [S1, unofficial]. Such a child is called a **tile** [S1, unofficial]. It uses a **Value Mask**, which is identical in structure to the Child Mask (one bit per potential child), but a set bit indicates uniformity rather than existence [S1, unofficial].
+
+## Operating characteristics
+*   **Memory:** The mask adds fixed overhead per node. For a 5-node, this is 512 `u64`s (4 KB). For a 4-node, 64 `u64`s (512 B). For a 3-node, 8 `u64`s (64 B) [S1, unofficial].
+*   **Access:** Accessing a child's presence requires calculating the `bit_index` and performing a bitwise check on the corresponding `u64` [S1, unofficial].
+*   **Storage:** Children are stored sequentially, sorted by their calculated `bit_index` [S1, unofficial].
+
+## Background
+The specific bit-mask encoding scheme described here was reverse-engineered from the OpenVDB C++ source code and binary file structures, as no formal public specification existed at the time of the primary source's publication [S1, unofficial].
+
+## Sources
+[S1] JangaFX - Insight: VDB, a deep dive, https://jangafx.com/insights/vdb-a-deep-dive, fetched 2026-10-27 (unofficial)

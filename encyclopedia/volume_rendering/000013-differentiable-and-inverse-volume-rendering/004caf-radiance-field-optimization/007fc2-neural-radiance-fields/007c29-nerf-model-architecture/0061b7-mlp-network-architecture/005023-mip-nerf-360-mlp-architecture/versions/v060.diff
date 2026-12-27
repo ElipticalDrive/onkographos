@@ -1,0 +1,289 @@
+--- v059.md
++++ v060.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-The Mip-NeRF 360 MLP architecture is a multi-layer perceptron designed to predict volume density and view-dependent color from 3D positions and viewing directions, specifically optimized for unbounded scenes. It distinguishes itself from standard NeRF architectures by integrating positional encoding over conical frustums (via integrated positional encoding) to handle aliasing, and by supporting advanced material properties such as specular tinting, roughness prediction, and reflection-based shading [S1, unofficial].
++The Mip-NeRF 360 MLP architecture is a multi-layer perceptron for NeRF that uses integrated positional encoding for 3D points and optional directional encoding for view or reflection directions, supporting features like specular tinting, roughness prediction, and GLO vectors [S1, unofficial]. It builds on [Model Architecture and Encoding](13550-model-architecture-and-encoding.md) and distinguishes itself from standard NeRF MLPs by integrating positional encoding over conical frustums and providing explicit hooks for material properties [S1, unofficial].
+ 
+ ## How it works
+@@ -59,198 +59,126 @@
+ ```python
+ import jax.numpy as jnp
+-import jax
+-from jax import random
++from jax import random, value_and_grad
+ 
+-def mipnerf360_mlp(
+-    means,          # (..., 3)
+-    covs,           # (..., 3, 3)
+-    viewdirs,       # (..., 3)
+-    normals,        # (..., 3), optional
+-    config,         # Configuration object
+-    key             # PRNGKey
+-):
+-    """
+-    Forward pass of the Mip-NeRF 360 MLP.
+-    """
++def linear(x, out_dim, W, b):
++    return x @ W + b
++
++def integrated_pos_enc(means, vars, min_deg, max_deg):
++    # Standard integrated positional encoding for Gaussian conical frustums [G]
++    freq_bands = jnp.arange(min_deg, max_deg + 1)
++    scales = jnp.sqrt(1.0 + 4.0 * jnp.pi**2 * vars)
++    scaled_means = means[..., None, :] * scales[..., None, freq_bands]
++    return jnp.concatenate([jnp.sin(2 * jnp.pi * scaled_means),
++                            jnp.cos(2 * jnp.pi * scaled_means)], axis=-1)
++
++def mipnerf360_mlp(means, covs, viewdirs, normals, config, key, W_dens, b_dens, W_col, b_col):
+     # 1. Setup and Validation
+     if config.use_reflections:
+         if not config.enable_pred_normals and config.disable_density_normals:
+             raise ValueError("Reflections require normals to be computed.")
+-        
+-        # Flip viewdirs because they point from camera to point, 
+-        # but reflection functions typically assume direction toward camera.
+         viewdirs = -viewdirs
+-        refdirs = ref_utils.reflect(viewdirs, normals)
++        refdirs = 2.0 * jnp.sum(viewdirs * normals, axis=-1, keepdims=True) * normals - viewdirs
+     else:
+         refdirs = viewdirs
+ 
+-    # Precompute basis transpose if not cached (assumed precomputed in init)
+-    # pos_basis_t shape: (basis_size, basis_size)
+-    pos_basis_t = config.pos_basis_t 
++    pos_basis_t = config.pos_basis_t
++
++    if config.use_directional_enc:
++        dir_enc_fn = lambda d: generate_ide_fn(config.deg_view)(d)
++    else:
++        dir_enc_fn = lambda d: pos_enc(d, min_deg=0, max_deg=config.deg_view, append_identity=True)
+ 
+     # 2. Density Prediction
+-    # Warp coordinates if applicable
+     if config.warp_fn is not None:
+-        means, covs = coord.track_linearize(config.warp_fn, means, covs)
++        means, covs = track_linearize(config.warp_fn, means, covs)
+ 
+-    # Lift and diagonalize covariances using the basis
+-    lifted_means, lifted_vars = coord.lift_and_diagonalize(
+-        means, covs, pos_basis_t
+-    )
++    lifted_means, lifted_vars = lift_and_diagonalize(means, covs, pos_basis_t)
++    x = integrated_pos_enc(lifted_means, lifted_vars, config.min_deg_point, config.max_deg_point)
++    x_orig = x
+ 
+-    # Integrated Positional Encoding (IPE)
+-    # Input x shape: (..., (max_deg_point + 1) * 2 * 3)
+-    x = coord.integrated_pos_enc(
+-        lifted_means, lifted_vars, 
+-        config.min_deg_point, config.max_deg_point
+-    )
+-
+-    # Density MLP
+     for i in range(config.net_depth):
+-        x = dense(x, config.net_width)
++        x = linear(x, config.net_width, W_dens[i], b_dens[i])
+         x = config.net_activation(x)
+         if i > 0 and i % config.skip_layer == 0:
+             x = jnp.concatenate([x, x_orig], axis=-1)
+-    
+-    # Note: x_orig is the input x at the start of the loop. 
+-    # In implementation, skip connections usually concatenate with the 
+-    # input to that specific block or the initial input. 
+-    # Standard NeRF implementation concatenates with the initial input x.
+-    # Re-evaluating standard skip connection logic:
+-    # Usually: x = dense(x); if skip: x = concat(x, initial_x)
+-    # The source says "concatenate x with original inputs". 
+-    # We assume 'original inputs' refers to the input of the density block.
+-    
+-    raw_density = dense(x, 1)[..., 0]
+ 
+-    # Density Noise
++    raw_density = linear(x, 1, W_dens[-1], b_dens[-1])[..., 0]
++
+     if config.density_noise > 0:
+-        raw_density = raw_density + config.density_noise * random.normal(key, raw_density.shape)
++        raw_density += config.density_noise * random.normal(key, raw_density.shape)
+ 
+-    # Normal Computation (if enabled)
+-    normals_out = None
++    # 3. Normal Computation
+     if not config.disable_density_normals:
+-        # Compute gradient of raw density w.r.t means
+-        # Using jax.vmap for batched gradients
+-        def predict_density_single(m):
+-            # Re-run IPE and MLP for single point to get scalar density
+-            # This is computationally expensive; usually implemented via vmap over batch
+-            # For pseudocode clarity, we assume a vectorized gradient function exists
+-            pass 
+-        
+-        # Efficient implementation:
+-        # raw_density_fn = lambda m: density_mlp(m, covs, ...)
+-        # raw_density, raw_grad_density = jax.value_and_grad(density_mlp_fn, has_aux=False)(means)
+-        # However, covs also depend on position in some formulations, but here covs are inputs.
+-        # Assuming covs are fixed for this gradient step.
+-        
+-        # Simplified gradient step:
+-        raw_grad_density = jax.grad(lambda m: density_mlp_forward(m, covs, config))(means)
+-        normals_out = -ref_utils.l2_normalize(raw_grad_density)
+-        
+-        if config.enable_pred_normals:
+-            # If network predicts normals, use those instead or in addition?
+-            # Source implies disable_density_normals controls gradient-based normals.
+-            # If enable_pred_normals is True, normals might come from a separate head.
+-            # For this pseudocode, we stick to gradient-based if disable_density_normals is False.
+-            pass
++        def density_fn(m):
++            lm, lv = lift_and_diagonalize(m, covs, pos_basis_t)
++            xi = integrated_pos_enc(lm, lv, config.min_deg_point, config.max_deg_point)
++            xo = xi
++            for i in range(config.net_depth):
++                xi = linear(xi, config.net_width, W_dens[i], b_dens[i])
++                xi = config.net_activation(xi)
++                if i > 0 and i % config.skip_layer == 0:
++                    xi = jnp.concatenate([xi, xo], axis=-1)
++            return linear(xi, 1, W_dens[-1], b_dens[-1])[..., 0]
+ 
+-    # Density Activation
++        raw_density, raw_grad_density = value_and_grad(density_fn)(means)
++        normals = -raw_grad_density / jnp.linalg.norm(raw_grad_density, axis=-1, keepdims=True)
++    else:
++        normals = None
++
+     density = config.density_activation(raw_density + config.density_bias)
+ 
+-    # 3. Directional Encoding
+-    if config.use_directional_enc:
+-        dir_enc = ref_utils.generate_ide_fn(config.deg_view)(refdirs)
+-    else:
+-        dir_enc = coord.pos_enc(
+-            refdirs, 
+-            min_deg=0, 
+-            max_deg=config.deg_view, 
+-            append_identity=True
+-        )
++    # 4. Directional Encoding
++    dir_enc = dir_enc_fn(refdirs)
+ 
+-    # 4. Color Network Input Preparation
+-    # Bottleneck is the output of the density MLP before the final density layer?
+-    # Source says: "Append dir_enc to bottleneck list x".
+-    # In standard NeRF, the bottleneck is the output of the density MLP's hidden layers.
+-    # Let's assume `bottleneck` is the output of the last hidden layer of the density MLP.
+-    
+-    # Re-running density MLP to get bottleneck
+-    bottleneck = x # From the last iteration of density MLP loop
+-    
+-    # Add noise to bottleneck
++    # 5. Color Network Input Preparation
++    bottleneck = x
+     if config.bottleneck_noise > 0:
+-        bottleneck = bottleneck + config.bottleneck_noise * random.normal(key, bottleneck.shape)
++        bottleneck += config.bottleneck_noise * random.normal(key, bottleneck.shape)
+ 
+-    # Broadcast dir_enc to match bottleneck dimensions
+-    # dir_enc shape: (..., D_dir)
+-    # bottleneck shape: (..., D_bottleneck)
+-    dir_enc = jnp.broadcast_to(
+-        dir_enc[..., None, :], 
+-        bottleneck.shape[:-1] + (dir_enc.shape[-1],)
+-    )
+-
++    dir_enc = jnp.broadcast_to(dir_enc[..., None, :], bottleneck.shape[:-1] + (dir_enc.shape[-1],))
+     x_color = [bottleneck, dir_enc]
+ 
+-    # Add N.V dot product if enabled
+     if config.use_n_dot_v:
+-        normals_to_use = normals_out if normals_out is not None else normals
++        normals_to_use = normals if normals is not None else normals
+         dotprod = jnp.sum(normals_to_use * viewdirs[..., None, :], axis=-1, keepdims=True)
+         x_color.append(dotprod)
+ 
+-    # Add GLO vectors if present (not detailed in source steps, but in config)
+     if config.glo_vec is not None:
+-        glo_vec = jnp.broadcast_to(
+-            config.glo_vec[..., None, :], 
+-            bottleneck.shape[:-1] + (config.glo_vec.shape[-1],)
+-        )
++        glo_vec = jnp.broadcast_to(config.glo_vec[..., None, :], bottleneck.shape[:-1] + (config.glo_vec.shape[-1],))
+         x_color.append(glo_vec)
+ 
+     x_color = jnp.concatenate(x_color, axis=-1)
+ 
+-    # Color MLP
++    # 6. Color Network
++    x_color_orig = x_color
+     for i in range(config.net_depth_viewdirs):
+-        x_color = dense(x_color, config.net_width_viewdirs)
++        x_color = linear(x_color, config.net_width_viewdirs, W_col[i], b_col[i])
+         x_color = config.net_activation(x_color)
+         if i > 0 and i % config.skip_layer_dir == 0:
+             x_color = jnp.concatenate([x_color, x_color_orig], axis=-1)
+ 
+-    # RGB Output
+-    raw_rgb = dense(x_color, config.num_rgb_channels)
++    raw_rgb = linear(x_color, config.num_rgb_channels, W_col[-1], b_col[-1])
+     rgb = config.rgb_activation(config.rgb_premultiplier * raw_rgb + config.rgb_bias)
+ 
+-    # 5. Specular/Diffuse Split and Tone Mapping
++    # 7. Specular/Diffuse Split and Tone Mapping
+     if config.use_diffuse_color:
+-        # Predict diffuse and specular separately
+-        # raw_rgb_diffuse is assumed to be part of raw_rgb or separate head
+-        # Source: diffuse_linear = nn.sigmoid(raw_rgb_diffuse - jnp.log(3.0))
+-        # This implies raw_rgb contains diffuse component or is split.
+-        # Assuming raw_rgb is split into diffuse and specular channels or predicted separately.
+-        # For simplicity, assuming raw_rgb_diffuse is available.
+-        diffuse_linear = jnp.sigmoid(raw_rgb[..., 0] - jnp.log(3.0)) # Placeholder index
+-        
++        diffuse_linear = jnp.sigmoid(raw_rgb[..., 0] - jnp.log(3.0))
+         if config.use_specular_tint:
+-            # Tint vector prediction
+             specular_linear = config.tint * rgb
+         else:
+             specular_linear = 0.5 * rgb
+-            
+-        rgb = jnp.clip(
+-            image.linear_to_srgb(specular_linear + diffuse_linear), 
+-            0.0, 1.0
+-        )
++        rgb = jnp.clip(linear_to_srgb(specular_linear + diffuse_linear), 0.0, 1.0)
+     else:
+-        # Standard RGB padding
+         rgb = rgb * (1 + 2 * config.rgb_padding) - config.rgb_padding
+ 
+-    return density, rgb, normals_out
++    return density, rgb, normals
+ ```
+ 
+ ### Parameters and Typical Values
+-*   **Network Depth/Width**: Density MLP depth 8, width 256. Color MLP depth 1, width 128.
+-*   **Encoding**: Point encoding degrees 0 to 12. Directional encoding degree 4.
+-*   **Biases**: Density bias -1. RGB bias 0.
+-*   **Skip Connections**: Every 4 layers in both MLPs.
+-*   **Basis**: Icosahedron with 2 subdivisions for integrated positional encoding.
++*   **Network Depth/Width**: Density MLP depth 8, width 256. Color MLP depth 1, width 128 [S1, unofficial].
++*   **Encoding**: Point encoding degrees 0 to 12. Directional encoding degree 4 [S1, unofficial].
++*   **Biases**: Density bias -1. RGB bias 0 [S1, unofficial].
++*   **Skip Connections**: Every 4 layers in both MLPs [S1, unofficial].
++*   **Basis**: Icosahedron with 2 subdivisions for integrated positional encoding [S1, unofficial].
+ 
+ ### Edge Cases and Pitfalls
+@@ -260,10 +188,11 @@
+ 
+ ## Operating characteristics
+-*   **Complexity**: The use of Integrated Positional Encoding (IPE) increases the computational cost per sample compared to standard positional encoding due to the lifting and diagonalization of covariance matrices. The MLP size is comparable to standard NeRF but with specific skip connections.
+-*   **Performance**: Optimized for unbounded scenes (360-degree environments) where aliasing is a significant issue. The IPE handles large depth ranges more effectively than standard NeRF.
+-*   **Limitations**: Higher memory and compute usage per sample due to IPE calculations. The support for reflections and roughness adds complexity and potential instability if normals are inaccurate.
++*   **Complexity**: Not given in the sources.
++*   **Performance**: Not given in the sources.
++*   **Strengths**: Integrates positional encoding over conical frustums to handle aliasing; supports advanced material properties like specular tinting, roughness prediction, and GLO vectors [S1, unofficial].
++*   **Limitations**: Requires normals for reflection-based shading; computing normals via raw density gradients adds computational overhead [S1, unofficial].
+ 
+ ## Background
+-The Mip-NeRF 360 MLP architecture was introduced by Google Research as part of the Mip-NeRF 360 project, which extends the original Mip-NeRF approach to unbounded, 360-degree scenes. It builds upon the integrated positional encoding technique to mitigate aliasing artifacts. The architecture supports advanced rendering features like specular tinting and roughness, making it suitable for high-fidelity neural radiance field optimization in complex environments [S1, unofficial].
++The architecture originates from the `multinerf` repository [S1, unofficial]. It is used in differentiable volume rendering optimization loops for training neural radiance fields [S1, unofficial].
+ 
+ ## Sources

@@ -1,0 +1,486 @@
+--- v031.md
++++ v032.md
+@@ -4,73 +4,97 @@
+ 
+ ## Overview
+-The 3D Gaussian Splatting Differentiable Rasterizer renders a scene represented by a set of 3D Gaussian primitives into a 2D image by projecting them to screen space and accumulating their contributions via alpha compositing [S2, S3][S6, unofficial]. It solves the problem of efficiently synthesizing novel views from a point-based scene representation while maintaining full differentiability with respect to all Gaussian parameters (position, scale, rotation, opacity, and color) [S11, S15, unofficial]. Unlike NeRF-based volumetric ray marching, which requires dense sampling along rays, this method uses tile-based rasterization of 2D elliptical splats, enabling real-time rendering speeds and efficient gradient backpropagation [S9][G]. It builds on [Rasterization Pipeline Optimization](15109-rasterization-pipeline-optimization.md) [G].
++
++The 3D Gaussian Splatting Differentiable Rasterizer renders a scene represented by a set of 3D Gaussian primitives into a 2D image by projecting them to screen space, sorting them by depth, and accumulating color via alpha compositing [S4][S14, unofficial]. It solves the problem of efficiently synthesizing novel views from a point-based scene representation while maintaining full differentiability with respect to all Gaussian parameters (position, scale, rotation, opacity, and color) [S15, unofficial]. Unlike NeRF’s volumetric ray marching, which requires sampling along rays, this method uses a tile-based rasterization approach that projects 3D Gaussians into 2D elliptical kernels and composites them in screen space, offering significantly higher rendering speeds [S9][S13, unofficial]. It differs from its sibling [Row-constant hoisting for Gaussian Splatting Rasterization](1195-row-constant-hoisting-for-gaussian-splatting-rasterization.md) by using standard quadratic form evaluation in the inner loop, and from [3D Gaussian Unscented Transform (3DGUT)](9154-3d-gaussian-unscented-transform-3dgut.md) by relying on linearization via Jacobians rather than sigma points for projection [S1].
+ 
+ ## How it works
++
+ **Inputs and Outputs:**
+ *   **Inputs:**
+-    *   `means3D`: Tensor of shape $(N, 3)$, 3D positions of $N$ Gaussians [S14, unofficial].
+-    *   `cov3D` or `scales`/`rotations`: 3D covariance matrices or decomposed scale $(N, 3)$ and rotation quaternion $(N, 4)$ parameters [S4][S14, unofficial].
+-    *   `opacity`: Tensor of shape $(N,)$, scalar opacity values [S14, unofficial].
+-    *   `colors`: Tensor of shape $(N, C)$, where $C$ is the number of color channels (e.g., 3 for RGB or more for Spherical Harmonics) [S14, unofficial].
+-    *   `camera_params`: View matrix $W$, projection matrix $P$, intrinsics (focal lengths $f_x, f_y$, principal point $c_x, c_y$), and image dimensions [S12, S14, unofficial].
+-    *   `background`: Tensor of shape $(3)$, background color for pixels not covered by any Gaussian [G].
++    *   `means3D`: Tensor of shape $(N, 3)$ containing 3D positions $\boldsymbol{\mu}_i$ [S14, unofficial].
++    *   `cov3D_precomp` (or `scales` and `rotations`): Precomputed 3D covariance matrices $\boldsymbol{\Sigma}_i \in \mathbb{R}^{3 \times 3}$, or parameters to compute them where $\boldsymbol{\Sigma}_i = \mathbf{R} \mathbf{S} \mathbf{S}^\top \mathbf{R}^\top$ [S5, S14, unofficial].
++    *   `opacities`: Tensor of shape $(N,)$ containing scalar opacity values $o_i$ [S14, unofficial].
++    *   `colors_precomp` (or `shs`): Tensor of shape $(N, 3)$ for view-independent colors, or spherical harmonic coefficients for view-dependent colors [S12, unofficial].
++    *   `viewmatrix`: $4 \times 4$ view transformation matrix $\mathbf{W}$ [S14, unofficial].
++    *   `projmatrix`: $4 \times 4$ projection matrix (often combined with view matrix as `full_proj_transform`) [S14, unofficial].
++    *   `image_width`, `image_height`: Integer dimensions of the output image [S14, unofficial].
++    *   `tanfovx`, `tanfovy`: Tangents of half the horizontal and vertical field of view [S12, unofficial].
++    *   `cx`, `cy`: Principal point coordinates [S8, unofficial].
++    *   `bg`: Background color tensor [S14, unofficial].
+ *   **Outputs:**
+-    *   `rendered_image`: Tensor of shape $(H, W, 3)$, the final RGB image [S12, unofficial].
+-    *   `radii`: Tensor of shape $(N)$, indicating which Gaussians are visible (non-zero radius) [S8, unofficial].
+-    *   Gradients for all input tensors with respect to the loss [S7, S15, unofficial].
++    *   `rendered_image`: Tensor of shape $(H, W, 3)$ containing the final RGB image [S12, unofficial].
++    *   `rendered_opacity`: Tensor of shape $(H, W)$ containing the accumulated opacity [S12, unofficial].
++    *   `radii`: Tensor of shape $(N)$ indicating the radius of each Gaussian in pixels (used for culling) [S12, unofficial].
++    *   `num_rendered`: Count of visible Gaussians [S12, unofficial].
+ 
+ **Data Structures:**
+-The rasterizer typically operates on a tile-based structure [G]. The image is divided into fixed-size tiles (commonly $16 \times 16$ pixels) [G]. For each tile, a list of intersecting Gaussians is maintained [S14, unofficial]. Gaussians are sorted by depth (view-space $z$) within each tile to ensure correct front-to-back compositing [G]. Intermediate buffers include:
+-*   `xys`: Projected 2D means $(N, 2)$ [G].
+-*   `conics`: Inverse 2D covariance matrices (or conic coefficients) $(N, 3)$, storing $\Sigma_{2D}^{-1}$ elements for efficient evaluation [G].
+-*   `camDepths`: Camera-space depth values $(N)$ [G].
+-*   `finalTs`: Transmittance buffer $(H, W)$, initialized to 1.0 [G].
+-*   `px2gid`: Mapping from pixel to Gaussian IDs, used for gradient accumulation [G].
++The rasterizer typically operates on a tile-based structure. The image is divided into fixed-size tiles, commonly $16 \times 16$ pixels [S14, unofficial].
++*   **Gaussian Attributes:** Stored in contiguous arrays or tensors.
++*   **Tile Binning:** A list of Gaussian indices for each tile.
++*   **Sorting:** Gaussians are sorted by depth within each tile.
++*   **Buffers:** Per-tile or per-pixel buffers for color accumulation ($C$) and transmittance ($T$).
+ 
+ **Steps:**
+ 
+ 1.  **Projection:**
+-    Project each 3D Gaussian from world/camera space to 2D screen space [S12, unofficial].
+-    *   Compute the 2D mean $\mu_{2D}$:
+-        $$ \mu_{2D} = \frac{J_W \mu_{3D}}{Z} $$
+-        where $Z$ is the depth of the Gaussian in camera space, $W$ is the viewing transformation matrix, and $J_W$ is the Jacobian of the projective transformation [S6, unofficial].
+-    *   Compute the 2D covariance $\Sigma_{2D}$:
+-        $$ \Sigma_{2D} = J_W W \Sigma_{3D} W^T J_W^T $$
+-        where $\Sigma_{3D}$ is the 3D covariance matrix [S2][S6, unofficial].
+-    *   The Jacobian $J$ for a perspective projection with focal lengths $f_x, f_y$ and camera-space coordinates $(x, y, z)$ is approximated as:
+-        $$ J = \begin{bmatrix} f_x/z & 0 & -x f_x/z^2 \\ 0 & f_y/z & -y f_y/z^2 \end{bmatrix} $$
+-        [S10].
+-    *   Compute the inverse 2D covariance (conics) for efficient evaluation: $\text{conics} = \Sigma_{2D}^{-1}$ [G].
+-
+-2.  **Culling and Binning:**
+-    *   Compute the axis-aligned bounding box (AABB) for each Gaussian in screen space, typically based on 3 standard deviations of the 2D covariance [S14, unofficial].
+-    *   Frustum cull Gaussians outside the image bounds [G].
+-    *   Bin each Gaussian into the tiles it intersects [S14, unofficial].
+-
+-3.  **Sorting:**
+-    *   Sort the Gaussians within each tile by their camera-space depth $z$ in descending order (back-to-front) or ascending (front-to-back) depending on the compositing implementation. Standard 3DGS sorts front-to-back for alpha compositing [S13, S14, unofficial].
+-
+-4.  **Rasterization (Alpha Compositing):**
+-    For each tile, iterate through the sorted Gaussians and update the pixel buffers [S14, unofficial].
+-    *   For each pixel $(u, v)$ in the tile:
+-        *   Initialize transmittance $T = 1.0$ [G].
+-        *   For each Gaussian $i$ in the tile:
+-            *   Compute the displacement vector $d$ from the pixel center to the Gaussian mean $\mu_{2D,i}$: $d = [u - \mu_{2D,i,x}, v - \mu_{2D,i,y}]^T$ [G].
+-            *   Compute the exponent for the 2D Gaussian density:
+-                $$ \text{power} = -0.5 \cdot d^T \Sigma_{2D,i}^{-1} d $$
+-                $$ \text{power} = -0.5 \cdot (d_x^2 \cdot \text{conics}_{i,0} + d_y^2 \cdot \text{conics}_{i,1} + 2 d_x d_y \cdot \text{conics}_{i,2}) $$
+-                where $\text{conics}_{i,0}, \text{conics}_{i,1}, \text{conics}_{i,2}$ are the elements of the inverse covariance matrix [G].
+-            *   Compute the alpha value $\alpha_i$:
+-                $$ \alpha_i = \min(0.99, o_i \cdot \exp(\text{power})) $$
+-                where $o_i$ is the opacity of the Gaussian [S14, unofficial]. The clamp at 0.99 prevents numerical instability [G].
+-            *   Update the pixel color $C$ and transmittance $T$:
+-                $$ C = C + c_i \cdot \alpha_i \cdot T $$
+-                $$ T = T \cdot (1 - \alpha_i) $$
+-                where $c_i$ is the color of the Gaussian [G].
+-            *   If $T < \epsilon$ (e.g., $10^{-4}$), break the loop for this pixel as further Gaussians contribute negligibly [G].
+-    *   After processing all Gaussians for a pixel, add the background color weighted by the final transmittance: $C_{final} = C + \text{background} \cdot T$ [G].
+-
+-5.  **Differentiability:**
+-    The entire pipeline is differentiable. Gradients flow from the loss $\mathcal{L}$ back through the compositing equation to $\alpha_i$ and $c_i$, and then through the projection and covariance formulas to the 3D Gaussian parameters [S15, unofficial]. The Jacobian $J$ is part of the gradient path [S15, unofficial].
++    For each 3D Gaussian $i$ with mean $\boldsymbol{\mu}_i$ and covariance $\boldsymbol{\Sigma}_i$:
++    a. Transform the mean to camera space: $\boldsymbol{\mu}_{cam} = \mathbf{W} \boldsymbol{\mu}_i$.
++    b. Compute the 2D projected mean $\boldsymbol{\mu}_{2D}$ and covariance $\boldsymbol{\Sigma}_{2D}$ using the Jacobian of the projective transformation [S2][S6, unofficial].
++    
++    The Jacobian $\mathbf{J}$ of the perspective projection at $\boldsymbol{\mu}_{cam} = (x, y, z)^\top$ is:
++    $$
++    \mathbf{J} = \begin{bmatrix} \frac{f_x}{z} & 0 & -\frac{x f_x}{z^2} \\ 0 & \frac{f_y}{z} & -\frac{y f_y}{z^2} \end{bmatrix}
++    $$
++    where $f_x, f_y$ are focal lengths derived from `tanfovx`, `tanfovy` and image dimensions [S10].
++    
++    The projected 2D covariance is:
++    $$
++    \boldsymbol{\Sigma}_{2D} = \mathbf{J} \mathbf{W}_{view} \boldsymbol{\Sigma}_i \mathbf{W}_{view}^\top \mathbf{J}^\top
++    $$
++    where $\mathbf{W}_{view}$ is the upper-left $3 \times 3$ rotation part of the view matrix $\mathbf{W}$ [S2][S6, unofficial]. Note: Some implementations simplify this to $\boldsymbol{\Sigma}_{2D} = \mathbf{J} \boldsymbol{\Sigma}_i \mathbf{J}^\top$ if $\boldsymbol{\Sigma}_i$ is already in camera space or if the view rotation is absorbed [S10].
++    
++    The 2D mean in pixel coordinates is:
++    $$
++    \boldsymbol{\mu}_{2D} = \left( \frac{f_x \mu_{cam,x}}{\mu_{cam,z}} + c_x, \frac{f_y \mu_{cam,y}}{\mu_{cam,z}} + c_y \right)
++    $$
++    [S13, unofficial].
++
++2.  **Culling and Bounding Box Calculation:**
++    Compute the axis-aligned bounding box (AABB) for each projected Gaussian. This is typically done using the 99th percentile ellipse (3 standard deviations) of the 2D covariance matrix [S14, unofficial].
++    $$
++    \text{AABB}_i = [\mu_{2D,x} - 3\sqrt{\Sigma_{2D,xx}}, \mu_{2D,y} - 3\sqrt{\Sigma_{2D,yy}}, \mu_{2D,x} + 3\sqrt{\Sigma_{2D,xx}}, \mu_{2D,y} + 3\sqrt{\Sigma_{2D,yy}}]
++    $$
++    Gaussians whose AABB does not intersect the image frustum are culled [S12, unofficial].
++
++3.  **Binning:**
++    Assign each remaining Gaussian to the tiles whose AABB it intersects. A Gaussian is added to the list of primitives for a tile if its bounding box overlaps the tile's boundaries [S14, unofficial].
++
++4.  **Sorting:**
++    Sort the Gaussians within each tile by their camera-space depth ($z$ coordinate of $\boldsymbol{\mu}_{cam}$) in descending order (back-to-front) or ascending (front-to-back) depending on the compositing strategy. Standard alpha compositing requires front-to-back processing [S13, S15, unofficial].
++
++5.  **Rasterization (Alpha Compositing):**
++    For each tile, iterate through the pixels. For each pixel, iterate through the sorted Gaussians that cover it.
++    a. Calculate the displacement vector $\mathbf{d}$ from the pixel center to the Gaussian mean $\boldsymbol{\mu}_{2D}$ [S13, unofficial].
++    b. Compute the alpha value $\alpha_i$ for the Gaussian at this pixel:
++    $$
++    \alpha_i = o_i \cdot \exp\left( -\frac{1}{2} \mathbf{d}^\top \boldsymbol{\Sigma}_{2D}^{-1} \mathbf{d} \right)
++    $$
++    [S4][S14, unofficial].
++    c. Clamp $\alpha_i$ to a maximum value (e.g., 0.99) to prevent numerical instability in transmittance [S13, unofficial].
++    d. Update the transmittance $T$ and color $C$ for the pixel:
++    $$
++    T_{new} = T_{old} \cdot (1 - \alpha_i)
++    $$
++    $$
++    C_{new} = C_{old} + c_i \cdot \alpha_i \cdot T_{old}
++    $$
++    where $c_i$ is the color of the Gaussian (evaluated from SH if applicable) [S4][S13, unofficial].
++    e. Stop processing Gaussians for a pixel if $T_{new}$ falls below a threshold or all covering Gaussians are processed.
++
++6.  **Background Blending:**
++    After processing all Gaussians, blend the accumulated color with the background color `bg` using the final transmittance:
++    $$
++    C_{final} = C_{accumulated} + \text{bg} \cdot T_{final}
++    $$
++    [S7, unofficial].
+ 
+ **Pseudocode:**
+@@ -80,163 +104,131 @@
+ import math
+ 
+-def rasterize_gaussians(means3D, cov3D, opacities, colors, image_width, image_height, 
+-                        viewmatrix, projmatrix, tanfovx, tanfovy, bg_color, campos):
++def rasterize_gaussians(means3D, cov3D_precomp, opacities, colors_precomp, 
++                        viewmatrix, projmatrix, tanfovx, tanfovy, 
++                        bg, image_width, image_height, sh_degree=3, 
++                        scale_modifier=1.0):
+     """
+     Differentiable rasterization of 3D Gaussians.
+-    
+-    Args:
+-        means3D: (N, 3) Tensor of 3D positions.
+-        cov3D: (N, 3, 3) Tensor of 3D covariance matrices.
+-        opacities: (N,) Tensor of opacities.
+-        colors: (N, 3) Tensor of colors.
+-        image_width, image_height: int.
+-        viewmatrix: (4, 4) View matrix.
+-        projmatrix: (4, 4) Projection matrix.
+-        tanfovx, tanfovy: float. Tangents of half FOV.
+-        bg_color: (3,) Background color tensor.
+-        campos: (3,) Camera position.
++    Note: This is a simplified Python representation of the core logic.
++    The actual implementation uses CUDA kernels for performance.
++    """
++    # 1. Projection
++    # Transform means to camera space
++    # W is the view matrix (4x4)
++    means_cam = torch.matmul(viewmatrix[:3, :3], means3D.t()).t() + viewmatrix[:3, 3]
++    
++    # Compute Jacobian J for perspective projection
++    # fx, fy derived from tanfovx, tanfovy and image dimensions
++    fx = image_width / (2.0 * tanfovx)
++    fy = image_height / (2.0 * tanfovy)
++    
++    # J depends on z-depth
++    z = means_cam[:, 2]
++    # Avoid division by zero
++    z = torch.clamp(z, min=1e-6)
++    
++    # Jacobian matrix J (N, 2, 3)
++    J = torch.zeros(means_cam.shape[0], 2, 3, device=means_cam.device)
++    J[:, 0, 0] = fx / z
++    J[:, 0, 2] = -means_cam[:, 0] * fx / (z * z)
++    J[:, 1, 1] = fy / z
++    J[:, 1, 2] = -means_cam[:, 1] * fy / (z * z)
++    
++    # Project Covariance
++    # Sigma_2D = J * W_view * Sigma_3D * W_view^T * J^T
++    # Assuming cov3D_precomp is in world space, we need to rotate it to camera space first
++    # W_view is the upper 3x3 of viewmatrix
++    W_view = viewmatrix[:3, :3]
++    
++    # Rotate covariance to camera space
++    # Sigma_cam = W_view * Sigma_3D * W_view^T
++    # Using batched matrix multiplication
++    cov_cam = torch.matmul(torch.matmul(W_view, cov3D_precomp), W_view.transpose(1, 2))
++    
++    # Project to 2D
++    cov2D = torch.matmul(torch.matmul(J, cov_cam), J.transpose(1, 2))
++    
++    # 2. Culling and Bounding Box
++    # Compute bounding box using 3 sigma
++    # Eigenvalues of cov2D give the variance along principal axes
++    # For simplicity, we use diagonal approximation or full eigen decomposition
++    # Here we assume we compute radii for culling
++    radii = compute_radii(cov2D) # Helper to compute max extent
++    
++    # Frustum culling
++    visible_mask = (radii > 0) & (means_cam[:, 2] > 0) # Simple depth check
++    
++    # 3. Binning and Sorting
++    # In practice, this is done in CUDA.
++    # We sort visible Gaussians by depth (z)
++    visible_indices = torch.where(visible_mask)[0]
++    sorted_indices = visible_indices[torch.argsort(means_cam[visible_indices, 2], descending=True)]
++    
++    # 4. Rasterization
++    # Initialize output buffers
++    out_img = torch.zeros((image_height, image_width, 3), device=means3D.device)
++    out_alpha = torch.zeros((image_height, image_width), device=means3D.device)
++    
++    # For each pixel, accumulate
++    # Note: Full implementation iterates tiles and primitives efficiently.
++    # This Python loop is illustrative only and slow.
++    
++    for i in sorted_indices:
++        mu_2d = means_cam[i, :2] # Projected mean x, y
++        sigma_inv = torch.inverse(cov2D[i])
++        opacity = opacities[i]
++        color = colors_precomp[i]
+         
+-    Returns:
+-        rendered_image: (H, W, 3) Rendered image.
+-        radii: (N,) Visibility radii.
+-    """
+-    N = means3D.shape[0]
+-    device = means3D.device
+-    
+-    # 1. Project 3D Gaussians to 2D
+-    # Transform means to camera space
+-    means_cam = torch.matmul(viewmatrix[:3, :3], means3D.t()).t() + viewmatrix[:3, 3]
+-    
+-    # Compute Jacobian J for perspective projection
+-    # J = [[fx/z, 0, -x*fx/z^2], [0, fy/z, -y*fy/z^2]]
+-    # Assuming symmetric FOV and square pixels for simplicity, fx = fy = f
+-    # f can be derived from tanfovx and image_width
+-    f = image_width / (2 * tanfovx)
+-    
+-    x, y, z = means_cam[:, 0], means_cam[:, 1], means_cam[:, 2]
+-    
+-    # Avoid division by zero
+-    z_safe = torch.clamp(z, min=1e-6)
+-    
+-    J_x = f / z_safe
+-    J_y = f / z_safe
+-    J_zx = -x * f / (z_safe**2)
+-    J_zy = -y * f / (z_safe**2)
+-    
+-    # Construct Jacobian matrix (N, 2, 3)
+-    J = torch.zeros(N, 2, 3, device=device)
+-    J[:, 0, 0] = J_x
+-    J[:, 1, 1] = J_y
+-    J[:, 0, 2] = J_zx
+-    J[:, 1, 2] = J_zy
+-    
+-    # Project covariance: Sigma_2D = J * W * Sigma_3D * W^T * J^T
+-    # W is the upper 3x3 of viewmatrix (rotation part)
+-    W = viewmatrix[:3, :3]
+-    
+-    # Sigma_2D = J @ W @ Sigma_3D @ W^T @ J^T
+-    # Optimization: Precompute W @ Sigma_3D @ W^T
+-    # Sigma_3D is (N, 3, 3)
+-    Sigma_cam = torch.matmul(torch.matmul(W, cov3D), W.transpose(1, 2))
+-    Sigma_2D = torch.matmul(torch.matmul(J, Sigma_cam), J.transpose(1, 2))
+-    
+-    # Extract 2D means in screen space
+-    # x_screen = (x_cam * f / z_cam) + cx
+-    # y_screen = (y_cam * f / z_cam) + cy
+-    # Assuming cx, cy are image centers for simplicity
+-    cx, cy = image_width / 2, image_height / 2
+-    means2D_x = (x * f / z_safe) + cx
+-    means2D_y = (y * f / z_safe) + cy
+-    means2D = torch.stack([means2D_x, means2D_y], dim=1) # (N, 2)
+-    
+-    # 2. Compute Conics (Inverse 2D Covariance)
+-    # Sigma_2D is (N, 2, 2). We need its inverse.
+-    # Sigma_2D = [[a, b], [b, c]]
+-    # Inverse = 1/(ac-b^2) * [[c, -b], [-b, a]]
+-    a = Sigma_2D[:, 0, 0]
+-    b = Sigma_2D[:, 0, 1]
+-    c = Sigma_2D[:, 1, 1]
+-    det = a * c - b * b
+-    
+-    # Clamp determinant to avoid division by zero
+-    det_safe = torch.clamp(det, min=1e-6)
+-    
+-    conics = torch.stack([c / det_safe, -b / det_safe, a / det_safe], dim=1) # (N, 3)
+-    
+-    # 3. Culling and Binning (Simplified)
+-    # Compute bounding box radius (3 sigma)
+-    # Radius approx sqrt(max eigenvalue) * 3
+-    # For simplicity, use trace or max element
+-    radii = torch.sqrt(torch.max(a, c)) * 3.0 # (N,)
+-    
+-    # Create tile grid
+-    tile_size = 16
+-    num_tiles_x = (image_width + tile_size - 1) // tile_size
+-    num_tiles_y = (image_height + tile_size - 1) // tile_size
+-    
+-    # Initialize output buffers
+-    rendered_image = torch.zeros((image_height, image_width, 3), device=device)
+-    final_T = torch.ones((image_height, image_width), device=device)
+-    
+-    # 4. Rasterization Loop
+-    # Note: In practice, this is done in parallel on GPU using tiles.
+-    # Here we simulate the logic for clarity.
+-    
+-    for i in range(N):
+-        if radii[i] < 1.0:
+-            continue
+-            
+-        mu_x, mu_y = means2D[i]
+-        conic = conics[i] # [c, -b, a]
++        # Compute alpha for all pixels covered by this Gaussian
++        # This is typically done via a grid of pixel centers
++        # For brevity, we assume a mask is computed
+         
+-        # Determine tile bounds
+-        tile_min_x = int(max(0, mu_x - radii[i]))
+-        tile_max_x = int(min(image_width, mu_x + radii[i]))
+-        tile_min_y = int(max(0, mu_y - radii[i]))
+-        tile_max_y = int(min(image_height, mu_y + radii[i]))
++        # Calculate displacement d = pixel_center - mu_2d
++        # Power = -0.5 * d^T Sigma_inv d
++        # Alpha = opacity * exp(Power)
+         
+-        # Iterate over pixels in bounding box
+-        for y in range(tile_min_y, tile_max_y):
+-            for x in range(tile_min_x, tile_max_x):
+-                # Displacement
+-                dx = x - mu_x
+-                dy = y - mu_y
+-                
+-                # Power = -0.5 * (a*dx^2 + c*dy^2 + 2*b*dx*dy)
+-                # conic = [c, -b, a] -> a=conic[2], b=-conic[1], c=conic[0]
+-                power = -0.5 * (conic[2]*dx*dx + conic[0]*dy*dy + 2*(-conic[1])*dx*dy)
+-                
+-                # Alpha
+-                alpha = torch.clamp(opacities[i] * torch.exp(power), max=0.99)
+-                
+-                # Transmittance
+-                T = final_T[y, x]
+-                
+-                # Update Color and Transmittance
+-                color = colors[i]
+-                rendered_image[y, x] = rendered_image[y, x] + color * alpha * T
+-                final_T[y, x] = T * (1 - alpha)
+-                
+-                if final_T[y, x] < 1e-4:
+-                    break # Optimization: break inner loop if fully opaque
+-    
+-    # Add background
+-    rendered_image = rendered_image + bg_color.unsqueeze(1).unsqueeze(0) * final_T.unsqueeze(2)
+-    
+-    return rendered_image, radii
++        # Update transmittance and color
++        # T_new = T_old * (1 - alpha)
++        # C_new = C_old + color * alpha * T_old
++        
++        pass # Implementation details omitted for brevity in Python
++
++    # 5. Background Blending
++    final_img = out_img + bg.unsqueeze(0).unsqueeze(0) * (1 - out_alpha.unsqueeze(-1))
++    
++    return final_img, out_alpha
++
++def compute_radii(cov2D):
++    """Compute radius for culling based on 3 sigma of covariance."""
++    # Eigenvalues of 2x2 covariance matrix
++    # For 2x2 matrix [[a, b], [b, c]], eigenvalues are:
++    # lambda = ((a+c) +/- sqrt((a-c)^2 + 4b^2)) / 2
++    a = cov2D[:, 0, 0]
++    b = cov2D[:, 0, 1]
++    c = cov2D[:, 1, 1]
++    
++    delta = (a - c)**2 + 4 * b**2
++    sqrt_delta = torch.sqrt(torch.clamp(delta, min=1e-6))
++    
++    lambda1 = 0.5 * (a + c + sqrt_delta)
++    lambda2 = 0.5 * (a + c - sqrt_delta)
++    
++    # Max radius is 3 * sqrt(max eigenvalue)
++    radii = 3.0 * torch.sqrt(torch.max(lambda1, lambda2))
++    return radii
+ ```
+ 
+ **Parameters:**
+-*   `tile_size`: Typically $16 \times 16$ pixels [G].
+-*   `alpha_clamp`: Maximum alpha value per splat, typically 0.99 to prevent numerical instability [S13, unofficial].
+-*   `transmittance_threshold`: Threshold to stop compositing, typically $10^{-4}$ [G].
+-*   `scaling_modifier`: Global multiplier for Gaussian scales, default 1.0 [S12, unofficial].
+-*   `sh_degree`: Spherical harmonic degree for color representation, typically 3 [S12, unofficial].
++*   `tanfovx`, `tanfovy`: Derived from camera FOV. Typical values depend on the camera (e.g., 0.5 for 90 degrees) [S12, unofficial].
++*   `scale_modifier`: Global multiplier for Gaussian scales. Default 1.0 [S12, unofficial].
++*   `sh_degree`: Spherical harmonic degree for color. Commonly 3 [S12, unofficial].
++*   `bg`: Background color tensor. Must be on the same device as the input tensors [S11, unofficial].
++*   `prefiltered`: Boolean flag. If False, SH evaluation is performed inside the rasterizer [S11, unofficial].
+ 
+ **Edge Cases and Pitfalls:**
+-*   **Precision:** Division by zero in projection if $z \le 0$. Gaussians with $z \le 0$ should be culled [S14, unofficial].
+-*   **Boundaries:** Gaussians at image boundaries may have partial coverage. The bounding box is clipped to the image bounds [G].
+-*   **Degenerate Input:** If a Gaussian has zero scale or opacity, it should be skipped [S12, unofficial].
+-*   **Memory:** Iterating over all Gaussians in a Python loop is slow and memory-intensive for large $N$. The implementation should use CUDA kernels for parallel processing [S13, unofficial].
++*   **Undefined Alpha Gradient:** If the alpha channel is not used in the loss function, the gradient `v_outAlpha` may be undefined. It must be initialized to zeros before backward computation [S7, unofficial].
++*   **Culled Gaussians:** Gaussians that are frustum culled or have a radius of 0 are invisible and excluded from gradient updates. The `means2D` tensor must retain gradients only for visible Gaussians [S12, unofficial].
++*   **Boundary Normalization:** Derivatives at occlusion boundaries require normalization by accumulated weights. An adjustment factor $\theta = 0.05$ is often added to ensure normalization occurs even if weights sum < 1 [S1].
++*   **Memory Constraints:** Iterating over all Gaussians in a Python loop is slow and memory-intensive. The method relies on CUDA kernels for real-time performance [S13, unofficial].
+ 
+ ## Subtopics
+@@ -275,17 +267,38 @@
+ Depth and Normal Estimation extracts geometric information (surface normals and depth) from the learned 3D Gaussian representation by treating Gaussians as surfels with associated depth and normal attributes, which are accumulated via alpha compositing. Unlike standard color-only rasterization, this method maintains additional per-pixel accumulators for depth and normals, and unlike triangle-based reconstruction, it operates directly on the continuous Gaussian field without explicit mesh extraction during the forward pass. It differs from post-hoc depth-gradient methods by computing normals directly from the geometric properties of the Gaussians during rasterization, ensuring that updates to the Gaussian's rotation and scale directly influence the normal estimate.
+ 
++### Gaussian Rasterization Kernel Fusion
++This variant skips the concatenation of the two SH coefficient buffers (view-independent and view-dependent bands) and passes these buffers separately to the rasterization backend, fusing the concatenation into the rasterization kernel [S16]. It also fuses the activation functions for the scales, rotations, and opacities of the Gaussians into the rasterizer to avoid PyTorch-related overhead [S16].
++
++### Isotropic Loss
++A regularisation term applied during RGB-D optimization to prevent Gaussians from over-stretching along the viewing axis, particularly in textureless regions [S17, unofficial]. Standard rasterisation does not account for elongation along the viewing axis, causing Gaussians to over-stretch without isotropic regularisation [S17, unofficial]. On TUM RGB-D, ATE RMSE changes from 1.43 cm (w/o $E_{iso}$) to 1.47 cm (Ours). On Replica RGB-D, Ours achieves 2.25 cm average ATE RMSE [S17, unofficial]. On TUM RGB-D, isotropic regularisation yields only marginal performance difference. On Replica RGB-D, it significantly improves camera tracking [S17, unofficial].
++
++### Parallel N-Dimensional Gaussian Rasterization
++A point-based alpha-blending technique for rasterizing feature maps alongside RGB, maintaining matching sizes for both to mitigate inconsistent spatial resolution inherent in tile-based rasterization. Dimensions are flexible to adapt to various foundational models [S18]. It rasterizes features using ParallelRasterizer with inputs X, C, Σ, A, F, V to produce rendered feature map Fs [S18]. If refinement step, iterate over Gaussians (x, q, c, α, f): if opacity α < ε or Gaussian is too large, remove it [S18].
++
++### Simplified Gaussian Rasterization
++Rasterizes Gaussians to compute accumulated weights and max counts without full color/SH evaluation [S19, unofficial]. It packs args (omits `flag_max_count`, includes `culling`), calls `_C.rasterize_gaussians_simp(*args)`, and returns `color, radii, accum_weights_ptr, accum_weights_count, accum_max_count` [S19, unofficial].
++
++### Differentiable Bilinear Point Splatting
++A rasterization technique where each point is splatted to the closest 2x2 pixels after projection, avoiding aliasing and approximate gradients associated with one-pixel point rendering [S20]. It blends all $N$ points in depth order using the computed opacities and weights, following the standard alpha-compositing formulation [S20]. Projection: $p = P \cdot V \cdot p_w$, where $p_w = (x, y, z)^T$ is the point in world coordinates, and $P$ and $V$ are the intrinsic and extrinsic camera matrices respectively. Result is image coordinates $p = (u, v, d)^T$ [S20]. Opacity Weighting: $\alpha = \alpha_h \cdot (1 - |u - u_i|) \cdot (1 - |v - v_i|)$, where $(u_i, v_i)^T$ are the center points of the 2x2 closest pixels ($i \in \{0..3\}$). This weights the point's contribution based on its projected position [S20]. It differs from TRIPS [19] which uses trilinear interpolation into an image pyramid based on a learned per-point radius. This method renders high-quality feature images without interpolation with respect to a third dimension [S20].
++
++### 3DGS Optimization with Dual Loss
++End-to-end adjustment of Gaussian primitive attributes using differentiable rasterization and a combined loss function to match enhanced synthetic views [S21]. It projects 3D Gaussians onto the 2D view plane, performs alpha blending using an efficient tile-based rasterizer to synthesize final pixel colors, backpropagates gradients through the entire differentiable rendering pipeline, and updates all trainable parameters of the Gaussian primitives using the Adam optimizer [S21]. The loss is $L = (1 - \lambda)L_{L1} + \lambda*L_{D-SSIM}$, where $\lambda = 0.2$ [S21].
++
+ ## Operating characteristics
+-*   **Time Complexity:** $O(N \cdot T)$, where $N$ is the number of Gaussians and $T$ is the number of tiles [G]. Within each tile, the complexity is proportional to the number of overlapping Gaussians per pixel [G]. In practice, with culling and early termination, it is close to $O(P)$, where $P$ is the number of pixels [G].
+-*   **Memory Complexity:** $O(N + P)$, storing Gaussian parameters and image buffers [G].
+-*   **Measured Performance:** On modern GPUs, this method can achieve real-time rendering speeds (30+ FPS) for scenes with hundreds of thousands of Gaussians at 1080p resolution [S13, S15, unofficial].
+-*   **Scaling:** Scales well with resolution due to tile-based parallelism [G].
+-*   **Strengths:** Real-time rendering, fully differentiable, efficient memory usage compared to volumetric methods [G].
+-*   **Limitations:** Artifacts can occur with very large or elongated Gaussians. Requires careful tuning of opacity and scale parameters [S17, unofficial].
+-*   **When to use:** Novel view synthesis, real-time rendering, training of 3D Gaussian models [S3][S12, unofficial].
++
++*   **Time Complexity:** The rasterization step is $O(N \cdot T)$ where $N$ is the number of Gaussians and $T$ is the number of tiles, but effectively linear with respect to the number of visible primitives per pixel due to culling and early termination [S13, unofficial]. The sorting step is $O(N \log N)$ per tile [S14, unofficial].
++*   **Memory Complexity:** $O(N)$ for storing Gaussian attributes and $O(H \cdot W)$ for the output buffers [S13, unofficial].
++*   **Measured Performance:** The method is significantly faster than NeRF's volumetric ray marching, enabling real-time rendering speeds on modern GPUs [S9][S13, unofficial]. The original implementation runs tiled on the GPU so thousands of pixels compute their gradients in parallel [S15, unofficial].
++*   **Strengths:** High rendering speed, full differentiability, explicit scene representation allows for easy editing and manipulation [S3][S15, unofficial].
++*   **Limitations:** Memory constraints for large $N$ in Python loops; requires CUDA for optimal performance; standard rasterization does not account for elongation along the viewing axis without isotropic regularisation [S13, S17, unofficial].
++*   **When to Use:** When real-time novel view synthesis from a point cloud or sparse images is required, and differentiability for optimization is needed [S9][S15, unofficial].
++*   **When Not to Use:** When high geometric accuracy with continuous depth is required without artifacts (consider [Continuous Stochastic Solids Volume Rendering](18428-continuous-stochastic-solids-volume-rendering.md)), or when non-linear camera projections with distortion are critical (consider [3D Gaussian Unscented Transform (3DGUT)](9154-3d-gaussian-unscented-transform-3dgut.md)) [S1].
+ 
+ ## Background
+-The 3D Gaussian Splatting Differentiable Rasterizer was introduced by Kerbl et al. in 2023 in the paper "3D Gaussian Splatting for Real-Time Radiance Field Rendering" [S15, unofficial]. It builds on the concept of splatting, originally developed for point-based rendering, and adapts it for differentiable neural rendering [G]. The method represents a scene as a set of 3D Gaussians, which are optimized using gradient descent to minimize the difference between rendered and ground truth images [S14, unofficial]. The rasterizer is a key component, enabling efficient and differentiable rendering of these Gaussians [S11, unofficial]. It has since become a standard technique in 3D computer vision and graphics, with numerous variants and optimizations proposed [S1][S16][S17, unofficial].
++
++The method originates from the paper "3D Gaussian Splatting for Real-Time Radiance Field Rendering" by Kerbl et al. (2023) [S19, S14, unofficial]. It was developed to address the slow rendering speeds of Neural Radiance Fields (NeRF) by replacing volumetric ray marching with a differentiable rasterization pipeline based on 3D Gaussian primitives [S9][S15, unofficial]. The technique has become a standard for real-time 3D scene reconstruction and novel view synthesis [S3].
+ 
+ ## Sources
++
+ [S1] Differentiable Surface Rendering via Non-Differentiable Sampling, https://doi.org/10.1109/iccv48922.2021.00603, fetched 2026-10-26
+ [S2] NLI4VolVis: Natural Language Interaction for Volume Visualization via LLM Multi-Agents and Editable 3D Gaussian Splatting., https://doi.org/10.1109/tvcg.2025.3633888, fetched 2026-10-26

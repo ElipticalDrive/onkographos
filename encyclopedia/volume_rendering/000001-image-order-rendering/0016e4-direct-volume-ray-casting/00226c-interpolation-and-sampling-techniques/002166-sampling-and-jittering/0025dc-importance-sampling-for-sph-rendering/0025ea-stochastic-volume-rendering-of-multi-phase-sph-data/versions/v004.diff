@@ -1,0 +1,167 @@
+--- v003.md
++++ v004.md
+@@ -38,35 +38,20 @@
+ ### Numbered Steps
+ 
+-1.  **Ray Initialization**: For each pixel, generate a primary ray $\mathbf{r}(t) = \mathbf{o} + t\mathbf{d}$ [G].
+-2.  **Ray Marching Loop**: Iterate along the ray for a fixed number of steps or until the ray exits the domain [G].
+-    a.  **Determine Sampling Position**: Calculate the current sampling point $\mathbf{x}$ on the ray [S1].
+-    b.  **Identify Relevant Grid Cell**: Find the grid cell containing $\mathbf{x}$ [S1].
+-    c.  **Stochastic Particle Sampling**:
+-        i.  Retrieve the list of particles in the current cell from the acceleration structure [S1].
+-        ii. Select a subset of these particles using stochastic sampling [S1]. The probability of selecting a particle is determined by an importance measure based on view-dependent factors and spatial complexity [S1].
+-        iii. To ensure coalesced memory access on GPUs, all threads in a work group share the same random offset, but their local work group index is added as an offset to the selection [S1]. The selected subset is always a contiguous block of particles in memory [S1].
+-    d.  **SPH Evaluation**:
+-        i.  For each selected particle $j$, compute the kernel weight $W(\mathbf{x} - \mathbf{p}_j)$ using the chosen kernel function (cubic spline or Epanechnikov) [S1].
+-        ii. Estimate the field value (e.g., density, phase indicator) at $\mathbf{x}$ by summing contributions from selected particles [S1].
+-        iii. Determine the dominant phase at $\mathbf{x}$ based on the phase IDs of the contributing particles [S1].
+-        iv. Compute gradients if needed for surface reconstruction [S1].
+-    e.  **Shading**:
+-        i.  **Volumetric Shading**: If the ray segment is within a homogeneous phase, use pre-integrated transfer functions [EKE01] for opacity and color accumulation [S1]. Pre-integration assumes fixed segment length and cannot handle phase transitions [S1].
+-        ii. **Surface Shading**: If the ray segment crosses a phase interface, use a multi-material model [S1]. Apply Blinn-Phong BRDF for surface shading [S1].
+-        iii. **Single Scattering**: Optionally perform stochastic single scattering to improve spatial perception of phase interfaces [S1].
+-    f.  **Accumulation**: Accumulate color and opacity along the ray using standard volume rendering integral equations [G].
+-3.  **Final Color**: Output the accumulated color for the pixel [G].
++1.  **Determine new sampling position $\mathbf{x}$**: Calculate the current point along the ray based on the current step index and step size [S1].
++2.  **Query potentially relevant particles from the grid using stochastic sampling**: Identify the grid cell containing $\mathbf{x}$, retrieve its contiguous particle block, and select a subset using a shared random offset plus a local work-group index to ensure coalesced memory access [S1].
++3.  **Evaluate SPH over these particles to determine phase densities, attributes, and gradients at $\mathbf{x}$**: Compute kernel weights for the selected particles, sum their contributions to estimate density, identify the dominant phase, and accumulate gradients for interface reconstruction [S1].
++4.  **Perform shading of the ray segment with optional single scattering ray cast**: Apply volumetric shading with pre-integrated transfer functions for homogeneous segments, or surface shading with Blinn-Phong BRDF for phase transitions, and optionally add stochastic single scattering [S1].
+ 
+ ### Formulas
+ 
+-**SPH Kernel Functions:**
+-*   The exact mathematical expressions for the kernel functions are Not given in the sources [S1].
+-*   The cubic spline kernel is smoother but has twice the support width of the Epanechnikov kernel, requiring more particle accesses [S1].
+-
+-**Importance Sampling Probability:**
+-*   The probability $P_i$ of selecting particle $i$ is proportional to an importance measure $I_i$ [S1]. The exact formula for $I_i$ is Not given in the sources, but it is derived from view-dependent factors and spatial complexity [S1].
++**SPH Density Estimation:**
++*   $\rho(\mathbf{x}) = \sum_{j \in \text{subset}} m_j W(\mathbf{x} - \mathbf{p}_j, h)$ [G]
++*   $W$ is the kernel function; the cubic spline kernel is smoother but has twice the support width of the Epanechnikov kernel, requiring more particle accesses [S1].
++
++**Phase Determination:**
++*   The dominant phase at $\mathbf{x}$ is the phase ID $\phi_j$ that appears most frequently among the contributing particles in the subset [S1].
+ 
+ **Pre-integrated Transfer Function:**
+-*   For homogeneous segments, the transmittance $T$ and color $C$ are pre-computed in a 2D texture based on segment length $L$ and optical depth $\tau = \int \sigma_t ds$ [EKE01]. This is not applicable to segments with phase transitions [S1].
++*   For homogeneous segments, transmittance $T$ and color $C$ are sampled from a 2D texture indexed by segment length $L$ and optical depth $\tau = \int \sigma_t ds$ [EKE01]. This assumes fixed segment length and cannot be applied to segments with phase transitions [S1].
+ 
+ ### Parameters
+@@ -90,32 +75,61 @@
+ 
+ def evaluate_kernel(r, h, kernel_type):
+-    # Exact kernel formulas not given in sources [G]
+     if r >= h:
+         return 0.0
++    q = r / h
+     if kernel_type == "cubic_spline":
+-        # Standard cubic spline kernel approximation [G]
+-        q = r / h
+-        return (1.0 - 6.0 * q**2 + 6.0 * q**3) if q < 1.0 else 0.0
+-    else: # Epanechnikov
+-        q = r / h
++        # Standard cubic spline kernel [G]
++        return 1.0 - 6.0 * q**2 + 6.0 * q**3
++    else:
++        # Standard Epanechnikov kernel [G]
+         return 0.75 * (1.0 - q**2)
+ 
+-def render_sph_volume(ray_origin, ray_dir, grid, particles, random_table,
++def compute_surface_shading(normal, light_dir, view_dir):
++    # Blinn-Phong BRDF for surface shading [S1]
++    half = [light_dir[i] + view_dir[i] for i in range(3)]
++    half_len = math.sqrt(sum(h**2 for h in half))
++    if half_len == 0:
++        return {"color": [0.0, 0.0, 0.0], "alpha": 0.0}
++    half = [h / half_len for h in half]
++    diff = max(0.0, sum(normal[i] * half[i] for i in range(3)))
++    return {"color": [diff, diff, diff], "alpha": 0.5}
++
++def compute_volumetric_shading(optical_depth, transfer_func):
++    # Pre-integrated transfer function for homogeneous segments [S1]
++    alpha = 1.0 - math.exp(-optical_depth)
++    color = transfer_func(optical_depth)
++    return {"color": color, "alpha": alpha}
++
++def compute_single_scattering(ray_dir, light_dir, particles):
++    # Stochastic single scattering to improve spatial perception [S1]
++    scatter = [0.0, 0.0, 0.0]
++    for p in particles:
++        dx = light_dir[0] - ray_dir[0]
++        dy = light_dir[1] - ray_dir[1]
++        dz = light_dir[2] - ray_dir[2]
++        dist = math.sqrt(dx*dx + dy*dy + dz*dz)
++        if dist > 0:
++            scatter = [scatter[i] + 1.0/dist for i in range(3)]
++    return {"color": scatter, "alpha": 0.1}
++
++def render_sph_volume(ray_origin, ray_dir, step_size, grid, particles, random_table,
+                       num_steps, kernel_type, max_samples_per_cell,
+-                      workgroup_id, local_id, transfer_func, light_sources,
++                      workgroup_id, local_id, transfer_func, light_dir,
+                       enable_single_scattering):
+     color = [0.0, 0.0, 0.0]
+     alpha = 0.0
+     t = 0.0
+-    step_length = 1.0 / num_steps  # Assumes ray length normalized to 1 [G]
+     previous_phase = -1
+ 
+     for step in range(num_steps):
+-        x = ray_origin[0] + t * ray_dir[0], ray_origin[1] + t * ray_dir[1], ray_origin[2] + t * ray_dir[2]
++        # 1. Determine new sampling position x
++        x = [ray_origin[i] + t * ray_dir[i] for i in range(3)]
++        
++        # 2. Query potentially relevant particles from the grid using stochastic sampling
+         cell_idx = grid.query_cell(x)
+         cell_particles = grid.cells[cell_idx].particle_block
+ 
+         if len(cell_particles) == 0:
+-            t += step_length
++            t += step_size
+             continue
+ 
+@@ -127,4 +141,5 @@
+         subset = cell_particles[sample_idx:end_idx]
+ 
++        # 3. Evaluate SPH over these particles to determine phase densities, attributes, and gradients at x
+         density = 0.0
+         phase_id = -1
+@@ -144,20 +159,19 @@
+             gradient[2] += p.mass * w * dz
+ 
++        # 4. Perform shading of the ray segment with optional single scattering ray cast
+         if phase_id != previous_phase:
+-            # Surface shading with Blinn-Phong BRDF [S1]
+-            shading = compute_surface_shading(x, gradient, light_sources) [G]
++            shading = compute_surface_shading(gradient, light_dir, ray_dir)
+         else:
+-            # Volumetric shading with pre-integrated transfer functions [S1]
+-            optical_depth = compute_optical_depth(density, step_length) [G]
+-            shading = lookup_preintegrated_transfer(optical_depth, transfer_func) [G]
++            optical_depth = density * step_size
++            shading = compute_volumetric_shading(optical_depth, transfer_func)
+ 
+         if enable_single_scattering:
+-            shading += compute_single_scattering(x, ray_dir, subset) [G]
+-
+-        color[0] += shading.color[0] * shading.alpha * (1.0 - alpha)
+-        color[1] += shading.color[1] * shading.alpha * (1.0 - alpha)
+-        color[2] += shading.color[2] * shading.alpha * (1.0 - alpha)
+-        alpha += (1.0 - alpha) * shading.alpha
+-        t += step_length
++            sc = compute_single_scattering(ray_dir, light_dir, subset)
++            shading["color"] = [shading["color"][i] + sc["color"][i] for i in range(3)]
++            shading["alpha"] = min(1.0, shading["alpha"] + sc["alpha"])
++
++        color = [color[i] + shading["color"][i] * shading["alpha"] * (1.0 - alpha) for i in range(3)]
++        alpha += (1.0 - alpha) * shading["alpha"]
++        t += step_size
+         previous_phase = phase_id
+ 
+@@ -170,5 +184,5 @@
+ ## Operating characteristics
+ 
+-*   **Time Complexity**: Depends on the number of particles sampled per step [S1]. By sampling a subset, it reduces the complexity from $O(N)$ per step to $O(k)$ where $k \ll N$ [S1]. The overall complexity is $O(R \cdot S \cdot k)$ where $R$ is the number of rays, $S$ is the number of steps per ray, and $k$ is the number of sampled particles per step [S1].
++*   **Time Complexity**: The method scales continuously from a fast, interactive preview to a more accurate volume rendering at higher cost by adjusting the number of selected particles based on desired quality and an importance measure derived from data values [S1].
+ *   **Memory Complexity**: $O(N)$ for storing particles and the grid [S1]. The grid adds minimal overhead as it only stores references [S1].
+ *   **Performance**: Scales continuously from fast, interactive previews to high-quality rendering by adjusting the number of sampled particles [S1].

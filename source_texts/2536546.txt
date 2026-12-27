@@ -1,0 +1,377 @@
+An open-source JavaScript library for world-class 3D globes and maps :earth_americas: - Optimize GS RAM by danielzhong · Pull Request #13229 · CesiumGS/cesium
+
+Optimize GS RAM by danielzhong · Pull Request #13229 · CesiumGS/cesium · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+danielzhong
+commented
+Feb 26, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Member
+Description
+When navigating a scene with a Gaussian Splat tileset, the engine would continuously load new tiles without ever unloading tiles that had left the view. This resulted in ever-increasing memory usage, leading to a performance "brick wall" and browser crashes once approximately 20 million splats were "loaded" (consuming ~6GB of RAM).
+I found 3 potential bugs:
+1. totalMemoryUsageInBytes = geometry + texture + batch, but geometryByteLength is NaN in GS:
+In GaussianSplat3DTileContent.js, The ModelComponents.Attribute object does NOT have a byteLength
+property (it has typedArray, but not byteLength).
+```
+// Original code
+return this.gltfPrimitive.attributes.reduce((totalLength, attribute) => {
+  return totalLength + attribute.byteLength;  // attribute.byteLength = undefined
+}, 0);
+
+// 0 + undefined = NaN → NaN + undefined = NaN → Result: NaN
+```
+NaN then is written into the tileset global statistics
+```
+// Cesium3DTilesetStatistics.js (line 89)
+this.geometryByteLength += content.geometryByteLength;
+
+// 0 + NaN = NaN → Any number + NaN = NaN
+```
+totalMemoryUsageInBytes becomes NaN
+```
+// Cesium3DTileset.js (line 1722)
+return (
+  statistics.texturesByteLength +   // Normal number, e.g. 300MB
+  statistics.geometryByteLength +   // NaN ← here
+  statistics.batchTableByteLength   // 0
+);
+
+// Any number + NaN = NaN
+```
+Cache eviction while condition is always false
+```
+// Cesium3DTilesetCache.js - unloadTiles()
+
+while (
+  node !== sentinel &&
+  (tileset.totalMemoryUsageInBytes > tileset.cacheBytes || trimTiles)
+  //          ↑ NaN              >   536870912
+  //                               = false (JavaScript rule: any comparison with NaN is false)
+) {
+  // This loop body will never execute
+}
+```
+Attempted solution:
+Change the sum to attribute.typedArray?.byteLength ?? 0, This produces a real value (~10 MB per tile × N tiles).
+However:
+totalMemoryUsageInBytes =
+texturesByteLength (normal) +
+geometryByteLength (now has value)
+= 300MB + 1000MB
+= 1300MB > cacheBytes (512MB)
+Cesium detects memory over budget → triggers increaseScreenSpaceError →
+SSE changes → during zoom in, already loaded tiles are marked as "no longer needed" →
+everything gets evicted → next frame reloads → infinite load/unload loop →
+every zoom in/out stutters(because no cache/reload).
+So I chose to return 0 because Gaussian Splats do not use GPU VBOs. There may be a better solution, but for now I think this approach may "fixes" the issue.
+2 When a tile is evicted, it destroys the gaussianSplatPrimitive.
+This logic looks incorrect to me because gaussianSplatPrimitive is shared across all tiles in the tileset. However, this function is triggered during Cesium3DTilesetCache.unloadTiles().
+60e038d
+3 texturesByteLength Null Pointer Crash
+When the primitive is not initialized yet or has already been destroyed,
+this._tileset.gaussianSplatPrimitive.gaussianSplatTexture throws an error, so I added a null guard.
+Result:
+Before:
+```
+total=NaNMB  geo=NaNMB   ← NaN confirmed
+→ no [GS evict] at all   ← LRU never fires
+tex: 13.3 → 83.4 → 102.5 → 104.9MB  ← grows unbounded
+```
+After:
+```
+total=5.7MB  geo=0.0MB   ← valid numbers
+→ [GS evict] fires repeatedly  ← LRU working correctly
+per-tile release: pos+rot+sca+sh ≈ 7–20 MB of CPU memory freed
+```
+Issue number and link
+https://github.com/iTwin/platform-bentley-community/issues/309#issuecomment-3959193589
+Testing plan
+Author checklist
+I have submitted a Contributor License Agreement
+I have added my name to CONTRIBUTORS.md
+I have updated CHANGES.md with a short summary of my change
+I have added or updated unit tests to ensure consistent code coverage
+I have updated the inline documentation, and included code examples where relevant
+I have performed a self-review of my code
+danielzhong
+added 2 commits
+February 25, 2026 22:19
+upload
+52504df
+update
+60e038d
+github-actions
+Bot
+commented
+Feb 26, 2026
+Copy link
+Copy Markdown
+Contributor
+Thank you for the pull request, @danielzhong!
+✅ We can confirm we have a CLA on file for you.
+danielzhong
+commented
+Feb 26, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Member
+Author
+Since I don’t have the exact environment or an extreme edge-case test dataset, I can’t say with 100% confidence that this completely resolves the RAM issue. However, I ran local tests with a limited memory setup using tileset.cacheBytes = 50 * 1024 * 1024;, and it worked as expected. I’m open to any feedback on this PR!
+javagl
+commented
+Feb 26, 2026
+Copy link
+Copy Markdown
+Contributor
+Each point that you mentioned seems to make sense for me. But there's something missing about the "big picture" on my side.
+About 1.: I had seen the NaN in the "Geometry Memory" section, but considered this hardly be more than a ~"UI-level glitch". Specifically: It did not seem to be related to the rendering becoming "blocked".
+Interlude about the geometryByteLength in Cesium3DTileContent: I recently stumbled over that, in the context of #12977, and my verdict right now is that this does not make sense. It still has to be implemented, but nobody knows what the "right" way of implementing it is - namely, whether it should be the amount of geometry that is currently loaded, the geometry that is rendered, and (orthogonal to that) whether it should refer to the data that is on the CPU or on the GPU. You may have seen that most impementations simply return 0 there anyhow. One could be tempted to consider this as "not being important". But it is important: At some point, this value turned from a purely informative (and possibly wrong...) value that was shown in the UI, into a (still possibly wrong...) value that governs a crucial aspect of the behavior!. Namely, when it was used for updating the MSSE based on the cacheBytes. Now, one can argue that the gaussian splatting content should return that 0 there. But technically, a gaussian splat data set is just a glTF data set, AKA a Model, which does return the actual geometry size there (the difference is only ~"how things are rendered", so to speak). It's inconsistent, but there is no way out of that. If returning 0 resolves the issue, that's as good as it gets.
+About 2.:
+This logic looks incorrect to me because gaussianSplatPrimitive is shared across all tiles in the tileset.
+That's definitely true ... on one level: Destroying a content should not destroy that gaussianSplatPrimitive.
+On other levels (not really relevant for this PR, but maybe worth mentioning):
+There is no gaussianSplatPrimitive property in Cesium3DTileset (and certainly not one that is documented in any way). This property is just randomly stored there, by the GaussianSplat3DTileContent. There is no lifecycle associated with that. It is never destroyed (even when the tileset is destroyed).
+The gaussianSplatPrimitive may (probably) not be part of the tileset. When two tilesets are loaded that both contain gaussian splats, there currently is no mechanism for establishing a sort order between the splats. The gaussianSplatPrimitive might have to go the the Scene level
+I used the previous state (before the change here), and inserted some consloe.log... statements where the gaussianSplatPrimitive was created or destroyed. Apparently, it was only created once. I have never seen it being destroyed. Apparently, content is never unloaded. Too many details to zoom into...
+Bottom line: I tried out this state, and it seems to resolve the issue for me (even though I don't fully understand why...)
+danielzhong
+marked this pull request as ready for review
+February 26, 2026 17:48
+danielzhong
+self-assigned this
+Feb 26, 2026
+Base automatically changed from
+DanielZ/Splat_FIX
+to
+main
+February 27, 2026 20:41
+Merge branch 'main' into DanielZ/Splat_FIX2
+9fb5765
+ggetz
+commented
+Feb 27, 2026
+Copy link
+Copy Markdown
+Contributor
+Thanks @danielzhong! If we're reasonably confident on the fix for each of the bugs mentioned in the PR description, could we add unit tests to verify?
+ggetz
+commented
+Feb 27, 2026
+Copy link
+Copy Markdown
+Contributor
+Also, could you please add an update to CHANGES.md? It doesn't need too much detail—It should explain the change from the user's perspective, i.e. "Fixed memory leak when rendering Gaussian splat 3D tilesets".
+danielzhong
+added 2 commits
+February 27, 2026 16:15
+test
+0eea2e2
+fix test
+e8c63e9
+danielzhong
+requested a review
+from ggetz
+February 27, 2026 21:44
+danielzhong
+added 4 commits
+February 27, 2026 17:16
+test
+79ffcc7
+test
+57c1550
+Merge branch 'main' into DanielZ/Splat_FIX2
+8ab15a9
+Merge branch 'main' into DanielZ/Splat_FIX2
+1ecb2cc
+ggetz
+approved these changes
+Mar 3, 2026
+View reviewed changes
+ggetz
+left a comment
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+The code updates look good to me.
+@danielzhong Could you merge in main and resolve any conflicts?
+danielzhong
+added 2 commits
+March 3, 2026 12:44
+Merge branch 'main' into DanielZ/Splat_FIX2
+f16cf90
+lint
+6fd5adf
+danielzhong
+added this pull request to the merge queue
+Mar 3, 2026
+Merged
+via the queue into
+main
+with commit d09afa3
+Mar 3, 2026
+danielzhong
+deleted the
+DanielZ/Splat_FIX2
+branch
+March 3, 2026 18:00
+ggetz
+reviewed
+Mar 3, 2026
+View reviewed changes
+Comment thread
+CHANGES.md
+- Fixed a point-rendering regression which caused points to render as circles rather than squares. Such points now will only render as circles when their width is specified via the [BENTLEY_materials_point_style](https://github.com/CesiumGS/glTF/pull/91) glTF extension (which requires that such points be circular). [#13217](https://github.com/CesiumGS/cesium/issues/13217)
+- Fixed a coordinate switching bug in `OpenCageGeocoderService`. [#13138](https://github.com/CesiumGS/cesium/issues/13138)
+- Fixed a regex expression used to find metadata variables in `CustomShader`s, and extended it to work with `metadataClass` and `metadataStatistics`. [#13231](https://github.com/CesiumGS/cesium/pull/13231).
+- Fixed memory leak when rendering Gaussian splat 3D tilesets. [#13229](https://github.com/CesiumGS/cesium/pull/13229/)
+ggetz
+Mar 3, 2026
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+@danielzhong Version 1.139 went out yesterday (2026-03-02). This change should be reported under the next version, 1.140 instead.
+ggetz
+Mar 3, 2026
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Since this has been merged, I'll push a small update to this in main.
+ggetz
+Mar 3, 2026
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Fixed in 2856236
+danielzhong
+Mar 3, 2026
+Copy link
+Copy Markdown
+Member
+Author
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Great, thanks!
+hahahahahahahahahahh
+Mar 12, 2026
+Copy link
+Copy Markdown
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+@danielzhong Version 1.139 went out yesterday (2026-03-02). This change should be reported under the next version, 1.140 instead.@danielzhong Version 1.139 went out yesterday (2026-03-02). This change should be reported under the next version, 1.140 instead.@danielzhong 1.139版本已于昨日（2026年3月2日）发布。此变更应在下一个版本1.140中进行报告。
+Since version 40 has specific requirements for WebGL, could we have a minor version to support this feature?
+ggetz
+Mar 12, 2026
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+@hahahahahahahahahahh We typically don't do patch releases for single features.
+Are you referring to the "Breaking Changes" listed for 1.140? What are your concerns there? It's very likely that, unless you have very specific system requirements, the breaking changes are unlikely to affect your users.
+hahahahahahahahahahh
+Mar 16, 2026
+Copy link
+Copy Markdown
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Billboards and labels now require device support for WebGL 2, or WebGL 1 with ANGLE_instanced_arrays and MAX_VERTEX_TEXTURE_IMAGE_UNITS > 0. #13053 #13253
+As some of my users may be using old computers, I'm worried that their machines won't be able to support this content.
+javagl
+Mar 16, 2026
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Does anyone know, from the tip of their head, whether splats have specific WebGL support requirements?
+(Specifically: I wouldn't be surprised if they also required WebGL 2, but maybe they don't. And ... another vague gut feeling: Any device that is so old that it does not support WebGL 2 (or the given WebGL 1 extension) will likely have a hard time rendering splats in general, because they can be quite demanding in terms of GPU power...)
+danielzhong
+Mar 16, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Member
+Author
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+I think the current Cesium JS Gaussian splat implementation is effectively WebGL 2 only. It relies on integer textures/samplers, texelFetch/textureSize, gl_VertexID, and UINT-based per-instance splat indices, and Cesium’s WebGL 1 shader fallback does not translate those features. So I would not expect CesiumJS Gaussian splats to run on WebGL 1 without a separate fallback implementation. Also, devices old enough to miss WebGL 2 are generally poor targets for splat rendering anyway.
+javagl
+Mar 16, 2026
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Also, devices old enough to miss WebGL 2 are generally poor targets for splat rendering anyway.
+Fixed 😁
+danielzhong
+mentioned this pull request
+Mar 18, 2026
+BufferPrimitiveCollection: Material API
+#13313
+Merged
+5 of 6 tasks
+j9liu
+mentioned this pull request
+Mar 23, 2026
+Explore possible Gaussian Splat optimizations
+CesiumGS/cesium-unreal#1814
+Closed
+danielzhong
+mentioned this pull request
+May 12, 2026
+Crash when loading large Gaussian Splats Tileset
+#13483
+Closed
+2 tasks
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+4 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

@@ -1,0 +1,82 @@
+Part of #1269. #2080, the split this builds on, is merged; this PR is one commit on `main` `afc5ee8`, `655885e`. It was `7f4b22d` and before that `bad5f04`, stacked on #2080.
+
+#2080 splits a program with atomics only when they are 32-bit AND or OR whose old value is unused (the sub-dword stores). It declines every other atomic. For a global (UAV) 32-bit add that is safe to cut around. The add still runs exactly once per lane, in the piece where it stands. The UAV barrier between dispatches orders it before every later piece. Its old value is a live value like any other. The title's meshlet-cull program 1ada490879c33c0e (48,191 DXIL instructions; two guest add sites, which become eight DXIL atomic adds across its heap windows) was declined for this alone. With this change it splits into 4 pieces and builds cold in 0.86 s instead of 1.93 s.
+
+**What is in it**
+
+- `crates/xcl/src/gpu/dxil/module/split.rs`: `dx.op.atomicBinOp.i32` with ADD is now admitted. Each add stays at its original site and runs once whenever control reaches it, as before. Its old value goes to later pieces in an existing continuation slot when it is live there. The rule against polling is conservative. If a program has an add and any loop (including a self-loop) contains an atomic or a raw-buffer, typed-buffer or texture load, it keeps the whole pipeline, because such a loop could poll memory the add changes. It doesn't try to prove that the load aliases the add or decides the loop's exit.
+- Tests: a GPU test where each lane does an add, uses its old value, and then reads the counter back 24 times in later pieces. All 64 words match the whole shader and a CPU reference: 32 counters incremented exactly once and 32 outputs that consume the old value. A CPU test checks the refusal for a program that could poll.
+
+**Tested**
+
+- Ryzen 9 9950X, RTX 5070 Ti (NVIDIA 610.74), Windows 11 build 26200, release, DXC 1.9.2609.
+- **Cold pipeline build of 1ada490879c33c0e** as the title emits it (the whole binary is byte-identical to the title's cache, and so are its samplers), fresh process, implicit caches off, split pieces on 16 threads:
+
+  | Form | Wall | Pieces | Slowest piece | Sum of pieces |
+  |---|---|---|---|---|
+  | Whole | 1.93 s | 1 | | |
+  | Split | 0.86 s | 4 | 0.86 s | 3.09 s |
+
+  2.2× faster. All 4 pieces pass the DXC 1.9 validator, and the chain uses 7,488 scratch dwords per group.
+- `cargo test --release --offline --workspace -- --test-threads=4` on `e3c50c1`, the same change before #2080's README-only rebase onto `main` `f5c5bdf`: 1160 passed, 0 failed, 46 ignored, with 25 skip notices across 15 tests (no native wave64, unsupported per-lane forms, no heap windows). All five `dispatch_chain` GPU tests ran. Four passed with their output read back: the new `dispatch_chain_carries_uav_add_result_to_later_load`, plus `wave32_live_loops`, `divergent_forward_edges_3d` and `wave64_live_loops_and_exchange`. `native_wave64_builds_whole` skipped its GPU part as expected on this card. The CPU refusal test passed. On `bad5f04` the six `dispatch_chain` tests pass again.
+- **AMD Radeon (native wave64) and RTX 5090, measured by @nnonno91** ([comment](https://github.com/xcl-dev/xcl/pull/2123#issuecomment-7154366534)) on `bad5f04` with DXC 1.8.2502: the six `dispatch_chain` tests pass on both. On the Radeon none skip, and the native-wave64 test checks its GPU output. On both GPUs the new atomic-add test matches all 64 expected words for the whole shader and the split chain.
+- **AMD RDNA4, measured by @bielfreedom** ([comment](https://github.com/xcl-dev/xcl/pull/2123#issuecomment-7155296528)), RX 9070 XT, on `bad5f04`: on that adapter this change splits only 2 more of the title's 2,689 compute programs (462 → 464), both about 125 KB in 2 pieces, 2.7 → 2.1 s for the pair. 1ada490879c33c0e is not among them there; why hasn't been checked. The `dispatch_chain` and `split::tests` tests pass, 6 of 6, with no skips.
+- **AMD Radeon RX 9070, regression pair by @Toons29** ([comment](https://github.com/xcl-dev/xcl/pull/2123#issuecomment-7160900824)), Ryzen 7 7800X3D, on `d43468f` (this branch before the latest rebase), 60 s of a title on the default route: `main` `568e7db` 1566 frames and this PR 1635, peak commit 14592 / 14592 MB, no crash or device removal in either.
+- `cargo test --workspace -- --test-threads=4` (debug) on `655885e`: 1265 passed, 0 failed, 46 ignored. 25 SKIPPED notices: no native wave64 on this card, three per-lane FP16 forms the per-lane lowering refuses, and no heap windows. The split tests alone with the DXC 1.9 validator: 33 passed, 0 failed, 1 ignored, no skips.
+- **RTX 3080 Ti, checked by @thehollowedone** ([comment](https://github.com/xcl-dev/xcl/pull/2123#issuecomment-7163477521)) on `655885e`, DXC 1.8: 1,265 passed, 0 failed, 46 ignored. Two extra controls of theirs pass with no skips: a contended 32-lane UAV add reaches 225 with all 32 expected old values in both forms, and a loop with a UAV read keeps the whole pipeline.
+- **AMD RDNA4 on Linux, tested by @ClosetPie107** ([comment](https://github.com/xcl-dev/xcl/pull/2123#issuecomment-7184812121)), RX 9070 (RADV, native wave64) under Proton Experimental with vkd3d-proton, `655885e` merged onto `main` `b49be18`: `gpu::dxil::module::split::` 10 passed, 0 failed, 0 ignored, no skips, so the GPU dispatch-chain tests, the new atomic-add one included, ran on that card. A 300 s retail run of `main` `b49be18` with 7 PRs stacked (this one and #1540, #1675, #1844, #1899, #2369, #2422): exit 0, 0 crashes, 0 device removals, 2,014 presents, 44,546 chained split-compute dispatches across 245 split programs. That run is of the whole stack, not of this PR alone.
+
+**Regression run**
+
+The branch was rebased onto `main` `afc5ee8`, which has #2080, #2107 and #2126. The conflicts were in `split.rs` and the README, both with #2107. The planner now checks this PR's polling rule first, then #2107's four-times ceiling. Both PRs' tests are kept.
+
+`scripts/smoke.ps1 -Seconds 120`, the same retail title, one after the other on the machine under **Tested**, release builds from clean trees.
+
+`main` `afc5ee8` (this PR's base):
+
+```
+xcl-smoke v1
+commit: afc5ee86ae3a9521c9f15d96505cd73fe72f2191
+gpu: NVIDIA GeForce RTX 5070 Ti
+title: ea3b5e4d
+seconds: 120
+exit: 0x0
+frames shown: 1287 (PresentX 1287)
+presents per 2 s (last 3): 0 0 0
+device removals: 0
+crashes: 0
+peak commit: 28897 MB
+```
+
+this PR, `655885e`:
+
+```
+xcl-smoke v1
+commit: 655885ec578a156bef587002e23f439722bf897f
+gpu: NVIDIA GeForce RTX 5070 Ti
+title: ea3b5e4d
+seconds: 120
+exit: 0x0
+frames shown: 1320 (PresentX 1320)
+presents per 2 s (last 3): 0 0 0
+device removals: 0
+crashes: 0
+peak commit: 29075 MB
+```
+
+PR vs `main`: 1320 / 1287 frames (103 %), peak commit 29075 / 28897 MB (101 %); device removals 0 and crashes 0 on the PR run, 0 and 0 on `main`.
+
+Both runs use `XCL_DIRECT_DXIL=1` and start with the same private XCL pipeline cache, holding only the pipeline list; the driver's own cache was left alone. `main` now splits too, and logged `compute split: 8 programs split, 42 pieces built, 52 chained dispatches issued` at 120 s. This PR logged `24 programs split, 103 pieces built, 70 chained dispatches issued` (0 chains by 60 s, 68 by 70 s), and neither run logged a `piece ... refused` warning. How far the title gets before it stops varies between runs, so the difference in split programs isn't all this change. Both runs present no frames in their last 6 s, for a reason this change doesn't touch. The log doesn't say whether 1ada490879c33c0e was among the split programs, so this run checks for regressions but doesn't show the build gain.
+
+**Not tested**
+
+- 1ada490879c33c0e's output on the GPU with title inputs: there is no seeded input for it.
+- GPU time of the split form.
+- 64-bit atomics, and 32-bit atomics other than add (and the unused-result AND/OR #2080 already takes): they still keep the whole pipeline.
+- AMD, native wave64 on hardware, Linux.
+
+**AI use**
+
+OpenAI Codex (GPT-6) wrote the change and the tests. Claude Code (Claude Opus 5.5) helpers ran the driver timings, and Claude Code wrote this description and opened the PR.
+
+🤖 Generated with [Claude Code](https://claude.com/claude-code)

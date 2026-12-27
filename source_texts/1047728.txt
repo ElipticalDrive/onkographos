@@ -1,0 +1,182 @@
+Status: Rudimentary — current DOF uses a simple 7×7 Gaussian blur weighted by circle of confusion. This is not a physically based bokeh effect and does not produce the hexagonal/polygonal aperture shapes expected in AAA presentation. Pro...
+
+Cinematic Depth of Field (Bokeh DOF) · Issue #75 · Far-Beyond-Pulsar/Helio · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Cinematic Depth of Field (Bokeh DOF) #75
+New issue
+Copy link
+New issue
+Copy link
+Closed
+Task
+Closed
+Cinematic Depth of Field (Bokeh DOF)#75
+Task
+Copy link
+Assignees
+Labels
+enhancementNew feature or requesthelp wantedExtra attention is needed
+Description
+tristanpoland
+opened on Jul 15, 2026
+Issue body actions
+Status: Rudimentary — current DOF uses a simple 7×7 Gaussian blur weighted by circle of confusion. This is not a physically based bokeh effect and does not produce the hexagonal/polygonal aperture shapes expected in AAA presentation.
+Problem
+The current DOF in crates/helio-pass-postprocess/shaders/postprocess.wgsl:560-591 is a single-pass Gaussian blur:
+```
+let taps = 7u;
+let step = radius / f32(taps);
+for (var dy = -(i32(taps) / 2); dy <= i32(taps) / 2; dy++) {
+    for (var dx = -(i32(taps) / 2); dx <= i32(taps) / 2; dx++) {
+        let offset = vec2<f32>(f32(dx), f32(dy)) * step * (1.0 / dims);
+        let tap = textureSampleLevel(hdr_input, linear_samp, uv + offset, 0.0).rgb;
+        let w = exp(-f32(dx * dx + dy * dy) / (2.0 * radius * 0.5));
+        blurred += tap * w;
+        total += w;
+    }
+}
+```
+Problems:
+Fixed 7×7 taps — at large bokeh radii, the sample count is far too low (produces visible blur structure)
+Gaussian falloff — produces a smooth circular blur, not the polygonal aperture shape from real camera lenses
+No half-resolution split — the blur runs at full resolution for every pixel, making large-radius DOF expensive
+No physically based CoC — the circle-of-confusion function at lines 562-570 uses a simplified linear model without proper thin-lens optics
+dof_aperture_blades stored but unused — PostProcessSettings has dof_aperture_blades in crates/libhelio/src/postprocess.rs:269 but the shader never reads it
+Current state
+crates/helio-pass-postprocess/shaders/postprocess.wgsl:560-591 — Gaussian DOF with 7×7 taps
+crates/helio-pass-postprocess/shaders/postprocess.wgsl:562-570 — CoC calculation (linear depth, focal distance/region, near/far transition)
+crates/libhelio/src/postprocess.rs:93-101 — DOF uniforms: dof_focal_distance, dof_focal_region, dof_near_transition, dof_far_transition, dof_scale, dof_max_bokeh_size, dof_enabled
+crates/libhelio/src/postprocess.rs:269 — dof_aperture_blades: u32 in PostProcessSettings (unused in shader)
+No half-resolution ring buffer, no separable blur, no bokeh shape texture
+Required work
+1. Bokeh shape texture generation
+Generate a bokeh shape texture from aperture blade count:
+```
+crates/helio-pass-postprocess/src/bokeh_shape.rs
+```
+A CPU-generated wgpu::Texture (or a small compute shader that writes it) containing the polygonal aperture shape for the configured blade count (5, 6, 7, 8, 9 blades). The texture encodes the aperture's light transmission mask:
+Regular polygon inscribed in a circle of radius 1.0
+Soft edges (0.5 px Gaussian transition) for the aperture opening
+Black outside the aperture for occlusion by blades
+Store an array of pre-computed bokeh shapes indexed by blade count (3-11 blades). Upload as a small 2D texture array (64×64 per slice) available to the DOF shader.
+2. Half-resolution split-pass DOF
+Replace the single-pass full-res blur with a common two-pass DOF pipeline:
+Pass 1 — CoC pre-pass (compute, full-res tile classification):
+```
+crates/helio-pass-dof/src/shaders/dof_coc.wgsl
+```
+Read depth, compute CoC per pixel
+Tile classification: for each 16×16 tile, determine min/max CoC and classify as:
+TILE_IN_FOCUS: all CoC < 0.5 → skip blur entirely for this tile
+TILE_NEAR: foreground blur only
+TILE_FAR: background blur only
+TILE_BOTH: mixed near/far (use slow path)
+Write CoC buffer (R16Float, half resolution) + tile classification buffer
+Pass 2 — Gather (compute, half-resolution):
+```
+crates/helio-pass-dof/src/shaders/dof_gather.wgsl
+```
+For each output pixel at half resolution, gather samples from the full-res scene colour within the CoC radius
+Weight each sample by the bokeh shape texture at the sample's offset (convolved with the aperture polygon)
+Use a spiraling Poisson disc pattern (pre-computed, 32-64 samples) for the gather positions, clamped to dof_max_bokeh_size
+Near-blur and far-blur accumulate separately to avoid bleeding across the focal plane
+Pass 3 — Composite (fullscreen triangle, full-res):
+```
+crates/helio-pass-dof/src/shaders/dof_composite.wgsl
+```
+Blend the half-res near-blur, far-blur, and in-focus full-res image:
+In-focus pixels pass through
+Near-blur pixels use the near-blurred half-res, upsampled with bilinear + CoC-aware clamp (to prevent fg colour bleeding into bg)
+Far-blur pixels use the far-blurred half-res with the same treatment
+3. GPU data structures
+Add to GpuPostProcessUniforms in crates/libhelio/src/postprocess.rs:
+```
+// Replace current DOF fields (16 bytes) with extended set (32 bytes):
+pub dof_focal_distance: f32,
+pub dof_focal_region: f32,
+pub dof_aperture_shape: f32,   // blade count (5-9), 0 = circular (Gaussian)
+pub dof_aperture_rotation: f32, // rotation of the aperture polygon in radians
+pub dof_near_transition: f32,
+pub dof_far_transition: f32,
+pub dof_max_bokeh_size: f32,
+pub dof_sensor_diagonal: f32,  // physical sensor size for proper CoC scaling
+pub dof_enabled: u32,
+pub dof_pad: [f32; 3],
+```
+4. New pass crate (helio-pass-dof)
+```
+crates/helio-pass-dof/src/lib.rs
+crates/helio-pass-dof/shaders/dof_coc.wgsl
+crates/helio-pass-dof/shaders/dof_gather.wgsl
+crates/helio-pass-dof/shaders/dof_composite.wgsl
+```
+reads: "pre_aa" (or the current scene colour), "depth"
+writes: "post_dof" (final colour after DOF)
+Intermediate: CoC buffer (internal, R16Float half-res), tile classification buffer (internal, R8UI), near-blur accumulation (internal, Rgba16Float half-res × 2 for near/far)
+The existing post-process uber-shader at postprocess.wgsl currently runs DOF inline (step 9 in fs_uber). Replace this: the uber-shader writes to "pre_dof", and the DOF pass reads "pre_dof" + "depth" and writes "post_dof", which the rest of the post-process chain consumes. Update the default graph in crates/helio-default-graphs/src/lib.rs to insert the DOF pass between the existing uber-fs and the final output.
+5. Transition plan
+The current Gaussian DOF is embedded in the post-process uber-shader. Keep it as a fallback option for performance-constrained platforms (WebGPU, low-end mobile). Gate the new bokeh DOF behind a feature flag:
+DOF_MODE_GAUSSIAN = 0 (current, cheap)
+DOF_MODE_BOKEH = 1 (new, expensive)
+Selectable per post-process volume via PostProcessSettings.dof_mode.
+Quality gates
+Bokeh polygons have the correct number of blades and visible rotation
+Near-blur foreground elements do not bleed colour into distant background pixels
+Constant-thin-lens CoC model matches reference photographs at equivalent f-numbers and focal lengths
+Half-resolution gather path produces < 1.5 ms GPU cost at 1440p with dof_max_bokeh_size = 20
+Tile classification correctly skips in-focus tiles (zero GPU work for flat landscape scenes at infinity focus)
+No visible temporal instability from the Poisson gather pattern between frames
+Gaussian fallback produces identical output to current postprocess.wgsl:560-591
+No regression in WASM builds when DOF is disabled
+Activity
+tristanpoland
+added
+enhancementNew feature or request
+help wantedExtra attention is needed
+on Jul 15, 2026
+tristanpoland
+added the
+Task
+issue type on Jul 15, 2026
+tristanpoland
+added this to Pulsar Trackeron Jul 15, 2026
+github-project-automation
+moved this to Todo in Pulsar Trackeron Jul 15, 2026
+tristanpoland
+moved this from Todo to In Progress in Pulsar Trackeron Jul 28, 2026
+tristanpoland
+self-assigned this
+on Jul 28, 2026
+tristanpoland
+moved this from In Progress to Pending Release in Pulsar Trackeron Jul 28, 2026
+tristanpoland
+closed this as completedby moving to Pending Release in Pulsar Trackeron Jul 28, 2026
+tristanpoland
+moved this from Pending Release to Released in Pulsar Trackeron Dec 3, 2026
+Sign up for free to join this conversation on GitHub. Already have an account? Sign in to comment
+Metadata
+Metadata
+Assignees
+tristanpoland
+Labels
+enhancementNew feature or requesthelp wantedExtra attention is needed
+Type
+Task
+Projects
+Pulsar Tracker
+Status
+Released
+Show more project fields
+Milestone
+No milestone
+Relationships
+None yet
+Development
+No branches or pull requests
+Issue actions
+Open in GitHub Copilot app
+You can’t perform that action at this time.

@@ -1,0 +1,177 @@
+--- v007.md
++++ v008.md
+@@ -28,5 +28,5 @@
+     [S1]
+ 
+-2.  **Compute Gaussian Scores:** Initialize $S_G = \mathbf{0} \in \mathbb{R}^M$ [S1]. For each Gaussian $g_j \in \mathcal{G}$, perform an auxiliary rendering pass or use cached projection data to obtain per-pixel attributes for all views $v_i$ where $g_j$ contributes [S1]. For each contributing pixel $p$ in view $v_i$, retrieve attributes: positional gradient magnitude $\nabla_{g_j}$, pixel count $c_{g_j,i}$, binary coverage mask $\mathbb{1}_{g_j}$, pixel-to-center distance $D_{g_j}$, saliency value $S_{v_i}$, blending weight $B_{g_j}$, depth $z_{g_j}$, opacity $o_{g_j}$, and scale $s_{g_j}$ [S1]. Apply median scaling to each attribute across the dataset to remove outliers [S1]. Compute the local score contribution $F$ by summing the median-scaled attributes multiplied by their tunable coefficients for specific use cases and the photometric loss $L_1(v_i, r_i)$ [S1]. Accumulate $F$ over all covered pixels to update $S_{G,j}$ [S1].
++2.  **Compute Gaussian Scores:** Initialize $S_G = \mathbf{0} \in \mathbb{R}^M$ [S1]. For each Gaussian $g_j \in \mathcal{G}$, perform an auxiliary rendering pass or use cached projection data to obtain per-view attributes for all views $v_i$ where $g_j$ contributes [S1]. For each view, retrieve attributes: positional gradient magnitude $\nabla_{g_j}$, pixel count $c_{g_j,i}$, binary coverage mask $\mathbb{1}_{g_j}$, pixel-to-center distance $D_{g_j}$, saliency value $S_{v_i}$, blending weight $B_{g_j}$, depth $z_{g_j}$, opacity $o_{g_j}$, and scale $s_{g_j}$ [S1]. Apply median scaling to each attribute across the entire dataset to remove outliers [S1]. Compute the local score contribution $F$ by summing the median-scaled attributes multiplied by their tunable coefficients, then multiply the result by the photometric loss $L_1(v_i, r_i)$ [S1]. Accumulate $F$ over all $N$ views to update $S_{G,j}$ [S1].
+ 
+ 3.  **Resampling (Densification):** Sample $B$ indices from $\{1, \dots, M\}$ using $S_G$ as sampling weights [S1]. For each sampled Gaussian $g_{src}$, clone it to create a new Gaussian $g_{new}$ with identical position, scale, and rotation [G]. Set $g_{new}$ opacity to $o_{src} / 2$ to preserve total opacity contribution [G]. Add $g_{new}$ to $\mathcal{G}$ [S1].
+@@ -40,62 +40,77 @@
+ import random
+ 
+-def steerable_densification(Gaussians, Views, Rendered, GroundTruth, Budget, Iteration):
+-    # Step 1: Compute Saliency Matrices
++def steerable_densification(Gaussians, Views, Rendered, GroundTruth, Budget):
++    H, W = len(GroundTruth[0]), len(GroundTruth[0][0])
++
++    # Step 1: Compute Per-View Saliency Matrices
+     SaliencyMatrices = []
+     for v in Views:
+-        L1_Loss = [[abs(GroundTruth[v][y][x] - Rendered[v][y][x]) for x in range(W)] for y in range(H)]
+-        Laplacian = apply_laplacian_filter(Rendered[v])
+-        ROI_Mask = get_roi_mask(v)
+-        S_v = [[ROI_Mask[y][x] * (0.5 * L1_Loss[y][x] + 0.5 * Laplacian[y][x]) for x in range(W)] for y in range(H)]
++        L1_map = [[abs(GroundTruth[v][y][x] - Rendered[v][y][x]) for x in range(W)] for y in range(H)]
++        Laplacian_map = [[0.0]*W for _ in range(H)]
++        for y in range(1, H-1):
++            for x in range(1, W-1):
++                Laplacian_map[y][x] = (L1_map[y-1][x] + L1_map[y+1][x] +
++                                       L1_map[y][x-1] - 4*L1_map[y][x] + L1_map[y][x+1])
++        ROI_mask = [[1.0]*W for _ in range(H)]
++        S_v = [[ROI_mask[y][x] * (0.5 * L1_map[y][x] + 0.5 * Laplacian_map[y][x]) for x in range(W)] for y in range(H)]
+         SaliencyMatrices.append(S_v)
+ 
+     # Step 2: Compute Gaussian Scores
++    # [G] Auxiliary rendering pass to collect per-Gaussian per-view attributes
++    # We gather all attribute values across the dataset to compute medians
++    all_attrs = {'grad': [], 'count': [], 'dist': [], 'saliency': [], 'blend': [], 'depth': [], 'opacity': [], 'scale': []}
++    for g in Gaussians:
++        for v_idx, v in enumerate(Views):
++            # [G] Rasterizer provides these aggregates per Gaussian per view
++            all_attrs['grad'].append(g.grad_magnitude)
++            all_attrs['count'].append(g.pixel_count_in_view[v_idx])
++            all_attrs['dist'].append(g.avg_distance_in_view[v_idx])
++            all_attrs['saliency'].append(g.avg_saliency_in_view[v_idx])
++            all_attrs['blend'].append(g.avg_blend_weight_in_view[v_idx])
++            all_attrs['depth'].append(g.avg_depth_in_view[v_idx])
++            all_attrs['opacity'].append(g.opacity)
++            all_attrs['scale'].append(g.scale)
++
++    # Compute medians for outlier removal
++    medians = {}
++    for key in all_attrs:
++        vals = sorted(all_attrs[key])
++        medians[key] = vals[len(vals)//2] if vals else 1.0
++
++    weights = {'grad': 50, 'count': 0.1, 'dist': 50, 'saliency': 10, 'blend': 50, 'depth': 5, 'opacity': 100, 'scale': 25}
+     GaussianScores = [0.0] * len(Gaussians)
+-    weights = {'grad': 50, 'count': 0.1, 'dist': 50, 'saliency': 10, 'blend': 50, 'depth': 5, 'opacity': 100, 'scale': 25}
+-
+-    # Collect all attribute values for median scaling
+-    attr_values = {'grad': [], 'count': [], 'dist': [], 'saliency': [], 'blend': [], 'depth': [], 'opacity': [], 'scale': []}
+-    for j, g in enumerate(Gaussians):
+-        # [G: requires auxiliary rendering pass or cached projection data]
+-        pixels_data = get_gaussian_pixel_data(g, Views)
+-        for view_idx, view in enumerate(Views):
+-            if view not in pixels_data: continue
+-            L1_val = L1_Loss_map[view_idx]
+-            S_v = SaliencyMatrices[view_idx]
+-            for p in pixels_data[view]:
+-                attr_values['grad'].append(p.grad_magnitude)
+-                attr_values['count'].append(p.pixel_count)
+-                attr_values['dist'].append(p.distance_to_center)
+-                attr_values['saliency'].append(S_v[p.y][p.x])
+-                attr_values['blend'].append(p.blending_weight)
+-                attr_values['depth'].append(p.depth)
+-                attr_values['opacity'].append(g.opacity)
+-                attr_values['scale'].append(g.scale)
+-
+-    # Compute medians for scaling
+-    medians = {k: (sorted(v)[len(v)//2] if v else 1.0) for k, v in attr_values.items()}
+ 
+     for j, g in enumerate(Gaussians):
+         score = 0.0
+-        pixels_data = get_gaussian_pixel_data(g, Views)
+-        for view_idx, view in enumerate(Views):
+-            if view not in pixels_data: continue
+-            L1_val = L1_Loss_map[view_idx]
+-            S_v = SaliencyMatrices[view_idx]
+-            for p in pixels_data[view]:
+-                scaled_grad = p.grad_magnitude / medians['grad']
+-                scaled_count = p.pixel_count / medians['count']
+-                scaled_dist = p.distance_to_center / medians['dist']
+-                scaled_saliency = S_v[p.y][p.x] / medians['saliency']
+-                scaled_blend = p.blending_weight / medians['blend']
+-                scaled_depth = p.depth / medians['depth']
+-                scaled_opacity = g.opacity / medians['opacity']
+-                scaled_scale = g.scale / medians['scale']
++        for v_idx, v in enumerate(Views):
++            # Retrieve attributes for this Gaussian in this view
++            grad_mag = g.grad_magnitude
++            pixel_count = g.pixel_count_in_view[v_idx]
++            dist_val = g.avg_distance_in_view[v_idx]
++            saliency_val = g.avg_saliency_in_view[v_idx]
++            blend_val = g.avg_blend_weight_in_view[v_idx]
++            depth_val = g.avg_depth_in_view[v_idx]
++            opacity_val = g.opacity
++            scale_val = g.scale
+ 
+-                local_score = (weights['grad'] * scaled_grad + weights['count'] * scaled_count +
+-                               weights['dist'] * scaled_dist + weights['saliency'] * scaled_saliency +
+-                               weights['blend'] * scaled_blend + weights['depth'] * scaled_depth +
+-                               weights['opacity'] * scaled_opacity + weights['scale'] * scaled_scale)
+-                score += local_score * L1_val[p.y][p.x]
++            # Median scaling
++            s_grad = grad_mag / medians['grad']
++            s_count = pixel_count / medians['count']
++            s_dist = dist_val / medians['dist']
++            s_saliency = saliency_val / medians['saliency']
++            s_blend = blend_val / medians['blend']
++            s_depth = depth_val / medians['depth']
++            s_opacity = opacity_val / medians['opacity']
++            s_scale = scale_val / medians['scale']
++
++            # Weighted sum for F
++            local_F = (weights['grad'] * s_grad + weights['count'] * s_count +
++                       weights['dist'] * s_dist + weights['saliency'] * s_saliency +
++                       weights['blend'] * s_blend + weights['depth'] * s_depth +
++                       weights['opacity'] * s_opacity + weights['scale'] * s_scale)
++
++            # Multiply by photometric loss and accumulate over views
++            L1_val = g.avg_L1_loss_in_view[v_idx]
++            score += local_F * L1_val
+         GaussianScores[j] = score
+ 
+@@ -108,39 +123,11 @@
+     for idx in sampled_indices:
+         src_g = Gaussians[idx]
+-        new_g = clone(src_g)
+-        new_g.opacity /= 2.0
++        new_g = type(src_g)(src_g.position, src_g.scale, src_g.rotation, src_g.opacity / 2.0, src_g.color)
+         new_gaussians.append(new_g)
+     Gaussians.extend(new_gaussians)
+ 
+     # Step 4: Pruning
+-    Gaussians = [g for g in Gaussians if g.opacity >= 0.025 and not is_excessive_size(g)]
++    Gaussians = [g for g in Gaussians if g.opacity >= 0.025 and g.scale < MAX_SCENE_DIAGONAL]
+     return Gaussians
+-
+-def apply_laplacian_filter(img):
+-    # Standard 3x3 Laplacian kernel convolution
+-    kernel = [[0, 1, 0], [1, -4, 1], [0, 1, 0]]
+-    H, W = len(img), len(img[0])
+-    out = [[0.0]*W for _ in range(H)]
+-    for y in range(1, H-1):
+-        for x in range(1, W-1):
+-            out[y][x] = sum(kernel[i][j] * img[y+i-1][x+j-1] for i in range(3) for j in range(3))
+-    return out
+-
+-def get_roi_mask(v):
+-    # [G] Returns a binary mask of ones; users can substitute region-specific masks
+-    return [[1.0]*W for _ in range(H)]
+-
+-def get_gaussian_pixel_data(g, Views):
+-    # [G] Returns dict mapping view -> list of pixel objects with attributes
+-    # Implementation requires projecting Gaussians to 2D and accumulating per-pixel contributions
+-    return {}
+-
+-def clone(g):
+-    # [G] Returns a shallow copy of the Gaussian primitive
+-    return type(g)(g.position, g.scale, g.rotation, g.opacity, g.color)
+-
+-def is_excessive_size(g):
+-    # [G] Returns True if Gaussian scale exceeds scene diagonal threshold
+-    return False
+ ```
+ 

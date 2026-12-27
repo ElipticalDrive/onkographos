@@ -1,0 +1,163 @@
+SSAO (Screen Space Ambient Occlusion) Adds a screen-space ambient occlusion pass that darkens concave regions (corners, crevices, undercuts) by estimating how occluded each pixel is from its local hemisphere. The implementation follows t...
+
+SSAO (Screen Space Ambient Occlusion) · Issue #37 · marko-koljancic/solarxy · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+SSAO (Screen Space Ambient Occlusion) #37
+New issue
+Copy link
+New issue
+Copy link
+Closed
+Closed
+SSAO (Screen Space Ambient Occlusion)#37
+Copy link
+Assignees
+Milestone
+Solarxy 0.3.0-alpha
+Description
+marko-koljancic
+opened on Mar 31, 2026
+Issue body actions
+SSAO (Screen Space Ambient Occlusion)
+Adds a screen-space ambient occlusion pass that darkens concave regions (corners, crevices, undercuts) by estimating how occluded each pixel is from its local hemisphere. The implementation follows the classic Crytek SSAO method with a cosine-distributed hemisphere kernel: a G-buffer pre-pass writes world normals to a screen-resolution texture; an SSAO pass samples around each pixel in the hemisphere and accumulates occlusion; a bilateral blur removes noise while preserving edges. The final AO value multiplies the ambient term in the existing composite pass. If a mesh also has a baked AO texture (from Task 1's ORM slot), both are multiplied together for maximum quality.
+Files to create
+src/cgi/ssao.rs
+src/cgi/shaders/gbuffer.wgsl
+src/cgi/shaders/ssao.wgsl
+src/cgi/shaders/ssao_blur.wgsl
+Files to change
+src/cgi/bind_groups.rs
+src/cgi/pipelines.rs
+src/cgi/shaders/composite.wgsl
+src/state.rs
+Implementation details
+G-buffer pass (gbuffer.wgsl + new pipeline in pipelines.rs) — renders all opaque geometry before the main pass:
+Vertex shader: identical to the main vertex shader (same vertex layout, same camera + instance bind groups)
+Fragment shader: outputs world-space normal to @location(0) as vec4(N_world * 0.5 + 0.5, 1.0) (pack into 0–1 range for Rgba16Float storage)
+Render target: a screen-resolution Rgba16Float texture created at the same size as the swap chain, owned by SsaoState
+Depth attachment: reuse the existing main depth texture (G-buffer and main pass share depth — G-buffer writes depth first, main pass reads it for SSAO)
+MSAA: G-buffer is rendered at sample count 1 (SSAO is a screen-space effect, does not need MSAA)
+src/cgi/ssao.rs — SsaoState struct owns:
+rustpub normals_texture: wgpu::Texture, // Rgba16Float, screen resolution
+pub normals_view: wgpu::TextureView,
+pub ao_raw_texture: wgpu::Texture, // R8Unorm, screen resolution
+pub ao_raw_view: wgpu::TextureView,
+pub ao_blurred_texture: wgpu::Texture, // R8Unorm, screen resolution
+pub ao_blurred_view: wgpu::TextureView,
+pub kernel_buffer: wgpu::Buffer, // 64 × [f32;4] hemisphere samples
+pub noise_texture: wgpu::Texture, // 4×4 Rg16Float rotation vectors
+pub gbuffer_bind_group: wgpu::BindGroup,
+pub ssao_bind_group: wgpu::BindGroup,
+pub blur_h_bind_group: wgpu::BindGroup,
+pub blur_v_bind_group: wgpu::BindGroup,
+pub read_bind_group: wgpu::BindGroup, // blurred AO for composite
+Kernel generation in SsaoState::new: generate 64 hemisphere samples using a cosine-weighted distribution; scale each sample's length by lerp(0.1, 1.0, (i/64)^2) to concentrate samples near the origin (standard accelerating interpolant for SSAO quality); store as [f32; 4] (xyz + w=0 padding for alignment).
+Noise texture: generate a 4×4 Rg16Float texture of random 2D rotation vectors (unit vectors in the xy plane); this rotates the kernel per-pixel to break the 4×4 tiling pattern and allow a smaller sample count.
+ssao.wgsl — fullscreen quad pass consuming the G-buffer normal texture and the main depth texture:
+wgsl// Inputs: normals texture, depth texture, kernel buffer, noise texture, camera uniform
+// For each screen pixel:
+// 1. Sample world normal from normals texture, decode from 0-1 range
+// 2. Reconstruct view-space position from depth + inverse projection matrix
+// 3. Fetch noise rotation vector, construct TBN matrix to orient hemisphere
+// 4. For each of 64 kernel samples:
+// a. Rotate sample by TBN
+// b. Project to screen space, sample depth at that UV
+// c. Compare reconstructed depth vs sampled depth
+// d. Apply range-check weight (ignore samples too far away in depth)
+// e. Accumulate occlusion
+// 5. Output: 1.0 - (occlusion / 64.0) → R8Unorm
+The camera uniform must expose near, far, and inv_proj (inverse projection matrix) for depth linearization and position reconstruction. Add these fields to the CameraUniform struct in camera.rs if not already present.
+ssao_blur.wgsl — bilateral separable blur, two passes (horizontal then vertical):
+4×4 kernel radius
+Depth-aware: compute a weight based on the difference in linearized depth between the center pixel and the sample pixel; if abs(center_depth - sample_depth) > threshold, weight → 0 (do not blur across geometry edges)
+Pass 1: horizontal blur, reads ao_raw, writes ao_blurred scratch
+Pass 2: vertical blur, reads scratch, writes final ao_blurred
+composite.wgsl — add SSAO bindings:
+wgsl@group(2) @binding(0) var t_ssao: texture_2d;
+@group(2) @binding(1) var s_ssao: sampler;
+struct CompositeParams {
+bloom_strength: f32,
+bloom_enabled: u32,
+ssao_enabled: u32,
+ssao_strength: f32,
+}
+In the fragment shader, after assembling the base color:
+wgslif composite.ssao_enabled != 0u {
+let ao = textureSample(t_ssao, s_ssao, in.uv).r;
+// Modulate only the ambient term, not direct light
+color *= mix(1.0, ao, composite.ssao_strength);
+}
+bind_groups.rs — add three new layouts: gbuffer (normals texture + depth texture, fragment), ssao (G-buffer inputs + kernel buffer + noise texture + camera, fragment), ssao_read (blurred AO texture + sampler, fragment). Also extend composite layout to include the SSAO texture bindings.
+pipelines.rs — add: G-buffer pipeline (geometry pass, fragment outputs normals), SSAO pipeline (fullscreen, fragment outputs raw AO), SSAO blur H pipeline (fullscreen), SSAO blur V pipeline (fullscreen).
+state.rs — insert the four new passes into the render loop before the composite pass when SSAO is enabled:
+G-buffer pass (write normals)
+SSAO pass (write raw AO)
+SSAO blur H pass
+SSAO blur V pass
+Composite pass (now reads blurred AO)
+Key Shift+A toggles SSAO. When disabled, skip all four passes entirely — the composite bind group must still be valid, so bind a 1×1 white texture as the SSAO input when SSAO is off (this gives ao=1.0, no occlusion). The preference ssao_enabled is persisted to the config file.
+Validate in isolation before wiring the full effect: add a temporary debug view that renders the raw normals texture or the raw AO texture as a fullscreen override (a single key or HUD toggle). This makes it trivial to confirm each stage independently before combining them.
+Acceptance criteria
+SSAO visibly darkens concave regions, corners, and crevices on a typical model with nontrivial geometry
+Shift+A toggles SSAO; HUD shows SSAO: on/off
+No perceptible noise or grain in the blurred AO result at the default 64-sample setting
+No AO bleeding across silhouette edges — the bilateral blur prevents ambient occlusion from a foreground object darkening the background behind it
+When SSAO is off, no G-buffer or SSAO passes are executed — frame time is identical to pre-task baseline
+When a mesh has both a baked ORM AO channel (Task 1) and screen-space AO, both are multiplied — the combination is darker than either alone
+MSAA resolve happens before the composite pass that reads SSAO — no ordering bug at different MSAA sample counts
+Activity
+marko-koljancic
+added this to the Solarxy 0.3.0 milestone on Mar 31, 2026
+marko-koljancic
+added this to Solarxyon Mar 31, 2026
+marko-koljancic
+added
+New Feature
+on Mar 31, 2026
+github-project-automation
+moved this to Todo in Solarxyon Mar 31, 2026
+marko-koljancic
+moved this from Backlog to To Do in Solarxyon Apr 1, 2026
+marko-koljancic
+changed the title [-]SSAO support[/-] [+] SSAO (Screen Space Ambient Occlusion)[/+] on Apr 1, 2026
+marko-koljancic
+moved this from To Do to In Progress in Solarxyon Apr 1, 2026
+marko-koljancic
+moved this from In Progress to In Testing in Solarxyon Apr 2, 2026
+marko-koljancic
+modified the milestones: Solarxy 0.3.0, Solarxy 0.4.0 on Apr 2, 2026
+marko-koljancic
+moved this from In Testing to Done in Solarxyon Apr 2, 2026
+marko-koljancic
+closed this as completedby moving to Done in Solarxyon Apr 2, 2026
+marko-koljancic
+self-assigned this
+on Apr 5, 2026
+Sign up for free to join this conversation on GitHub. Already have an account? Sign in to comment
+Metadata
+Metadata
+Assignees
+marko-koljancic
+Labels
+No labels
+No labels
+Type
+No type
+Projects
+Solarxy
+Status
+Done
+Show more project fields
+Milestone
+Solarxy 0.3.0-alpha
+Relationships
+None yet
+Development
+No branches or pull requests
+Issue actions
+Open in GitHub Copilot app
+You can’t perform that action at this time.

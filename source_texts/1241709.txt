@@ -1,0 +1,95 @@
+> 🤖 由 JasonGu 的 AI agent（OpenCode / DeepSeek V4.1 Flash）提交，不代表维护者已审阅。
+
+## 要解决的问题
+
+桌面端目前只有**离线烘焙**的 probe-volume GI：`prism-build-pipeline bake-gi` 做多 bounce 路径追踪，写出 `assets/gi/probe_volume.bin`，运行时经 `GraphRenderer::load_probe_volume_file` 上传，再由 `scene_frag.slang` 采样。静态场景够用，但光源移动、物体移动 / 生成、程序化关卡都不会更新间接光；而且引擎侧还没有真正的调用点，`SceneScope` 现在只上传一份合成的天空 SH volume（见 `docs/DESIGN.md:165`、`crates/prism-render/src/scene_scope.rs:110`）。
+
+实时 GI 所需的基础其实已经就位，缺的是每帧更新 probe / radiance cache 的 producer：
+
+- 能力探测与设备启用：`crates/prism-render/src/capabilities.rs:31` 的 `RayTracingCaps`、`:82` 的 `has_ray_query()`；`crates/prism-render/src/context.rs:569-633` 在创建 device 时启用 `VK_KHR_ray_query` / `VK_KHR_acceleration_structure` / `buffer_device_address`。
+- BLAS / TLAS：`crates/prism-render/src/acceleration_structure.rs` 已有构建器。
+- 计算管线：`crates/prism-render/src/compute.rs` 的包装器注释里写着「未来的 DDGI 实时更新通道使用」。
+- RayQuery 的 Slang → SPIR-V 链路已经跑通：`assets/shaders/slang/gi_bake.slang:144`、`path_integrator.slang`、`pt_render.slang`。
+- 表示层与消费端是 producer-agnostic 的：`crates/prism-render/src/gi.rs:1-20` 定义 SH-9 `ProbeVolumeInfo` 与求值，`assets/shaders/slang/gi.slang` 与 Rust 逐字节对齐，forward pass 的 set 5 已绑定（`crates/prism-render/src/forward_pass.rs:284`），`assets/shaders/slang/scene_frag.slang:804-830` 采样 irradiance 与 radiance。
+- 已经有实时路径追踪通道：`crates/prism-render/src/pt_pass.rs`（`pathtrace` feature，`RenderMode::PathTrace`，每帧 1 spp + 时间累积，`crates/prism-engine/src/config/mod.rs:37`），SHaRC / NRC 可以直接挂在这条链上。
+
+目标：**完整接入 RTXGI 的两代算法**，不是只做 DDGI 的第一步：
+
+- **RTXGI v1.3 DDGI**：实时漫反射 GI（probe 更新链、probe relocation / classification、infinite scrolling volumes、probe variability、多 volume 与旋转、16-bit irradiance 等完整特性）。
+- **RTXGI v2.0 SHaRC + NRC**：世界空间 radiance cache，作为现有 `PathTracePass` 的次级 bounce 加速；SHaRC 面向所有 RT GPU，NRC 是 Tensor Core（NVIDIA）专用增强。
+- **配套的 RT 光照能力**：inline RayQuery 软阴影与 RT 反射，让“完整一套 RTXGI”在画面上成立；这部分不属于 RTXGI SDK 本身，但在同一个渲染特性族里。
+- **移动端**：Android 设备探测到 `VK_KHR_ray_query` 时启用 DDGI；不支持时保持烘焙 / IBL 回退。
+
+> 版本说明：本 issue 链接的 RTXGI v2.0 是 NRC + SHaRC，**DDGI 在 v1.x**：<https://github.com/NVIDIAGameWorks/RTXGI-DDGI>（v1.3.7）。v1.2.0 起支持 Vulkan 与 Linux（x86 / ARM），v1.3.0 起 probe 资源改用 `Texture2DArray`、支持 bindless 与 push constants，和本仓库的 Vulkan ray-query 路线一致。
+
+## 建议方案
+
+### 阶段 1：DDGI 核心
+
+1. **采样后端用 inline RayQuery**（`VK_KHR_ray_query`），不引入 `VK_KHR_ray_tracing_pipeline`。这和现有 `gi_bake.slang`、`docs/mobile-raytracing-gi-design.md` 的方向一致，RDNA2+ / Turing+ 都能跑。
+2. **不复制表示层**：沿用 `ProbeVolumeInfo` + 线性 SH-9 3D texture。新增 `ddgi_resolve` compute pass，把 RTXGI 的 probe atlas（v1.3 是 `Texture2DArray` 的 tile 布局）解析成现有网格，再交给 `scene_frag`。离线烘焙、DDGI、SHaRC 共用同一份 `gi.rs` / `gi.slang` 消费逻辑。
+3. **Pass 拆分**（RenderGraph compute 节点）：`ddgi_clear` → `ddgi_update_irradiance`（每 probe 可配置射线数，默认 64；RTXGI 1.3 要求 64 的倍数，命中后用上一帧 distance atlas 做 Chebyshev 可见性加权）→ `ddgi_update_distance`（八面体 distance atlas）→ `ddgi_blend`（hysteresis + 变化检测）→ `ddgi_resolve`（atlas → 线性 SH-9）。
+
+### 阶段 2：DDGI 完整特性（v1.3）
+
+- probe **relocation** 与 **classification**（固定射线、背面阈值、共享内存优化）；
+- **infinite scrolling volumes**（相机跟随、滚动平面清除、hysteresis 归零）；
+- **多 volume** 与旋转、volume 边界淡出、每 volume 独立参数；
+- **probe variability**（v1.3.5，收敛后暂停 ray tracing，事件驱动唤醒）；
+- 16-bit / channel irradiance、GPU 内存统计、debug 可视化（probe irradiance / distance / variability）；
+- 遵守仓库的坐标与矩阵约定（右手、相机看向 −Z、列主序 mat4）。
+
+### 阶段 3：SHaRC（RTXGI v2.0）
+
+- 在现有 `PathTracePass`（`pathtrace` feature）里把次级 bounce 的命中点辐射度改为查 SHaRC 世界空间 cache；
+- primary ray 仍走路径追踪，cache 只负责 indirect bounce，保持与现在的 reference PT 的对比开关（同机截图 / 误差指标）；
+- 复用 `bake_common.rs` 的 TLAS / BLAS、`pt_render.slang` 的 push constants 与资源布局；
+- 需要新增的 Vulkan 能力（如 cooperative matrix / 64-bit atomics）按 `rt_caps` 逐项探测，缺一项就退到“无 cache 的 PT”。
+
+### 阶段 4：NRC（RTXGI v2.0）
+
+- 仅 NVIDIA Tensor Core（Turing / Ada 及以后）可用；能力不足时退回 SHaRC，再退回普通路径追踪；
+- 评估 RTXGI v2 的 NRC 库与 Vulkan 路径（是否需要 NVAPI / CUDA / cooperative vector 互操作），确认许可证与分发方式后再决定 vendor 还是重写；
+- 作为实验性设置暴露（`nrc = off | auto`），默认关，避免非 NVIDIA 设备误开。
+
+### 阶段 5：配套 RT 光照与移动端
+
+- **RT 软阴影**：inline RayQuery 对 TLAS 做可见性查询，替代 / 混合 shadow map；保留 shadow map 作为低端回退。
+- **RT 反射**：粗糙度分层的 RayQuery 反射 + 时域降噪（可先复用现有 ReSTIR / TAA 资源），与 IBL / probe radiance 混合。
+- **Android**：`rt_caps.has_ray_query()` 为真时启用 DDGI（probe 数 / 射线数按移动端预算下调）；否则保持烘焙 / IBL。真机验证按仓库现有的 Android / aarch64 流程执行。
+
+### 工程接线（所有阶段共用）
+
+- 新组件 `ProbeVolume`（origin、probe counts、spacing、ray 距离、hysteresis、normal / view bias、energy preservation、relocation / classification / scrolling 开关），在 `prism-scene` 注册并走 RSCN v4，编辑器检查器可编辑。
+- `SceneScope` 按组件创建 / 销毁 volume 资源；`GraphRenderer` 在 TLAS 更新后调度各 pass；没有组件时保持现有合成 volume。
+- `RenderSettings` 增加 `gi_mode = Off | Baked | Dynamic` 与 `gi_backend = Ddgi | Sharc | Nrc`（默认 `Baked` / `Ddgi`）；没有 ray query 能力时强制回退并只 `warn!` 一次。`scene_frag` 目前正常模式总是走 probe 分支（`PBR_FLAG_GI` 只是 isolate 标记），`Off` / 强度混合需要在 frame UBO 或 push constants 里补一个 `gi_strength`。
+- 编辑器：probe volume 的线框 / 球体可视化、逐 volume 参数、bake 按钮、SHaRC / NRC 调试视图（参照 RTXGI test harness 的 probe 可视化）。
+- 文档：`docs/DESIGN.md` §6、`docs/mobile-raytracing-gi-design.md` 的桌面 / 移动分支、`assets/shaders/budgets.json` 的资源预算。
+
+## 备选方案 / 取舍
+
+- **直接 vendor RTXGI SDK**：DDGI v1.3 的 host 代码是 D3D12 / NVRHI 风格，本仓库是 raw ash + Slang，host 无法复用，shader 只能作为算法参考移植；NRC / SHaRC 的 v2.0 库同样要先评估依赖与许可证。任何源码拷贝都要先确认分发条款，这里不做假设。
+- **分阶段而不是一次性全上**：RTXGI 的算法链、移动端预算和 NRC 的硬件门槛差异很大；建议每个阶段独立 PR / 独立开关，同机截图与 benchmark 作为验收。本 issue 作为总追踪，不要求一次 PR 完成。
+- **不用 RTXGI，自己实现 DDGI**：数学是公开的（Majercik 2019），但 relocation / classification / scrolling / variability 的工程细节很多，先对着 RTXGI 参考实现做能少走弯路；后续可以替换实现而保持资源契约不变。
+- **SSGI 作为无 RT 桌面的降级档**：不依赖 RT 硬件、移动端可用，但屏幕外信息缺失、遮挡处漏光；和 DDGI 不冲突，可作为 `gi_mode = Dynamic` 的 fallback。
+
+## 区域
+
+render（DDGI / SHaRC / NRC pass、TLAS、描述符与布局、RT 阴影 / 反射）、engine（`ProbeVolume` 组件、`RenderSettings`、`PathTracePass` 接线）、scene（组件注册、RSCN）、editor（volume 编辑、debug 可视化、bake）、shaders（Slang 移植与预算）、android（能力探测与预算）、build（NRC / SHaRC 依赖与许可证评估）、docs。
+
+## 验收标准
+
+阶段 1：
+
+- [ ] 动态点光 + 移动物体的场景出现实时间接光；PR 里附同机前后截图。
+- [ ] `Off` / `Baked` / `Dynamic` 切换不崩溃；无 RT 能力的设备自动回退且只警告一次。
+- [ ] Vulkan validation 全程无错误；`cargo test -p prism-render -p prism-scene` 与 `python scripts/pr_ready.py` 通过。
+- [ ] `ProbeVolume` 能在 `.scene.json` 编辑并完成 RSCN v4 往返（schema hash 变更随组件一起提交）。
+
+阶段 2–5：
+
+- [ ] relocation / classification / scrolling / variability 各自有开关和可视化；关闭时结果与阶段 1 一致。
+- [ ] SHaRC 与 reference PT 的同机误差指标、帧时间对比；NRC 在非 Tensor Core 设备上正确回退。
+- [ ] RT 软阴影 / 反射与 shadow map / IBL 的回退路径都能跑；同机 golden frame 在容差内。
+- [ ] Android 真机（支持 ray query 的 GPU）跑通 DDGI，记录帧时间与温度 / 功耗；不支持时回退无报错。
+- [ ] shader 预算、`spirv-val`、`pr_ready.py` 全部通过；新增依赖的许可证已确认。

@@ -1,0 +1,262 @@
+--- v014.md
++++ v015.md
+@@ -49,5 +49,5 @@
+     *   The local number of resulting clusters $q_k$ is selected to be proportional to the total node weight in its local graph [S1, unofficial].
+     *   This scheme reduces variations in cluster weights to improve the efficiency of subsequent graph-partitioning based remapping [S1, unofficial].
+-    *   The k-way partitioning performed in each processor effectively constitutes a K-way global clustering solution $C = [C_1, C_2, ..., C_K]$ [S1, unofficial].
++    *   The $q_k$-way partitioning performed in each processor effectively constitutes a $K$-way global clustering solution $C = [C_1, C_2, ..., C_K]$ [S1, unofficial].
+ 3.  **Update Connectivity:** In the `CellArray` structure of each local cell-cluster, the four global neighbor-cell identifiers of each cell are replaced by the global-cluster identifiers and local indices of the respective neighbor cells. This maintains connectivity information between cell-clusters within the local indexing scheme [S1, unofficial].
+ 4.  **Assign Global IDs:** Each cluster in the overall environment is assigned a unique global cluster identifier, and the global mapping function $M_e$ is determined [S1, unofficial].
+@@ -59,188 +59,81 @@
+ ### Pseudocode
+ ```python
+-def local_clustering_phase(local_cells, global_graph_qv, total_target_clusters, num_processors):
+-    """
+-    Performs object-space decomposition with local clustering.
+-    
+-    Args:
+-        local_cells: List of tetrahedral cells owned by this processor P_k.
+-        global_graph_qv: The global view-independent visualization graph (adjacency list).
+-        total_target_clusters: Total number of clusters C_total for the entire system.
+-        num_processors: Total number of processors A.
+-        
+-    Returns:
+-        local_cluster_data: Dictionary mapping local_cluster_id -> ClusterData
+-        global_cluster_map: List of (mapping, pointer) for all global clusters
+-        contracted_graph_qc: The contracted visualization graph Q_c
+-        migration_costs: List of migration costs for all global clusters
+-    """
+-    
++def local_clustering_phase(local_cells, global_adj, target_clusters, num_processors):
+     # Step 1: Construct Local Graph
+-    local_graph_nodes = {cell.id for cell in local_cells}
+-    local_graph_edges = []
++    local_cell_ids = {cell.id for cell in local_cells}
++    local_adj = {cid: [n for n in global_adj[cid] if n in local_cell_ids] for cid in local_cell_ids}
++
++    # Step 2: Local Clustering
++    local_weight = sum(cell.volume for cell in local_cells)
++    # q_k is proportional to local weight. Global weight reduction is required to compute the exact proportion [G].
++    global_weight = all_reduce_sum(local_weight)
++    q_k = max(1, round(target_clusters * (local_weight / global_weight)))
++
++    # Partition local graph into q_k clusters using a standard k-way partitioner [G]
++    local_partition_ids = k_way_partition(local_adj, q_k)
++
++    local_clusters = {pid: [] for pid in range(q_k)}
+     for cell in local_cells:
+-        for neighbor_id in global_graph_qv.neighbors(cell.id):
+-            if neighbor_id in local_graph_nodes:
+-                local_graph_edges.append((cell.id, neighbor_id))
+-    
+-    # Define a simple Graph class for the local graph
+-    class Graph:
+-        def __init__(self, nodes, edges):
+-            self.nodes = nodes
+-            self.edges = edges
+-            self.adj = {n: [] for n in nodes}
+-            for u, v in edges:
+-                self.adj[u].append(v)
+-                self.adj[v].append(u)
+-        def neighbors(self, node):
+-            return self.adj.get(node, [])
++        local_clusters[local_partition_ids[cell.id]].append(cell)
+ 
+-    local_graph = Graph(nodes=local_graph_nodes, edges=local_graph_edges)
+-    
+-    # Step 2: Local Clustering with METIS
+-    local_weight = sum(cell.volume for cell in local_cells)
+-    
+-    # Determine local number of clusters q_k proportional to local weight
+-    # The sources state sum(q_k) is proportional to total node weight.
+-    # Assuming a global weight reduction has occurred or is handled externally.
+-    q_k = calculate_proportional_clusters(local_weight, total_target_clusters, num_processors)
+-    
+-    # Perform k-way partitioning using METIS
+-    local_partition_ids = metis_partition(local_graph, k=q_k)
+-    
+-    # Group cells by partition ID
+-    local_clusters = {}
++    # Step 3 & 4: Update Connectivity and Assign Global IDs
++    global_cluster_ids = {pid: pid + num_processors * current_rank() for pid in local_clusters}
++
++    local_cluster_data = {}
++    for pid, cells in local_clusters.items():
++        gcid = global_cluster_ids[pid]
++        vertices = set()
++        cell_array = []
++        for cell in cells:
++            vertices.update(cell.vertices)
++            new_neighbors = []
++            for n_id in cell.neighbors:
++                n_gcid = get_global_cluster_id(n_id)
++                n_local_idx = get_local_index_in_cluster(n_gcid, n_id)
++                new_neighbors.append((n_gcid, n_local_idx))
++            cell_array.append({'id': cell.id, 'neighbors': new_neighbors})
++
++        total_volume = sum(c.volume for c in cells)
++        local_cluster_data[gcid] = {
++            'vertex_array': list(vertices),
++            'cell_array': cell_array,
++            'total_volume': total_volume
++        }
++
++    # Step 5: Construct Local Contracted Graph Q_c
++    contracted_nodes = list(global_cluster_ids.values())
++    contracted_edges = set()
+     for cell in local_cells:
+-        pid = local_partition_ids[cell.id]
+-        if pid not in local_clusters:
+-            local_clusters[pid] = []
+-        local_clusters[pid].append(cell)
+-        
+-    # Step 3 & 4: Update Connectivity and Assign Global IDs
+-    global_cluster_ids = assign_global_cluster_ids(local_clusters.keys())
+-    
+-    local_cluster_data = {}
+-    for local_pid, cells in local_clusters.items():
+-        global_cid = global_cluster_ids[local_pid]
+-        
+-        # Create ClusterData
+-        vertex_array = extract_vertices(cells)
+-        cell_array = build_cell_array(cells, global_cluster_ids) # Replaces neighbor IDs with (global_cluster_id, local_index)
+-        total_volume = sum(cell.volume for cell in cells)
+-        
+-        cluster_data = ClusterData(
+-            vertex_array=vertex_array,
+-            cell_array=cell_array,
+-            total_volume=total_volume
+-        )
+-        local_cluster_data[global_cid] = cluster_data
+-        
+-    # Step 5: Construct Local Contracted Graph Q_c
+-    contracted_graph_nodes = list(global_cluster_ids.values())
+-    contracted_graph_edges = []
+-    
+-    # Check connectivity between clusters
+-    for cell in local_cells:
+-        for neighbor_id in global_graph_qv.neighbors(cell.id):
+-            neighbor_global_cid = get_global_cluster_id_for_cell(neighbor_id)
+-            my_global_cid = get_global_cluster_id_for_cell(cell.id)
+-            
+-            if my_global_cid != neighbor_global_cid:
+-                contracted_graph_edges.append((my_global_cid, neighbor_global_cid))
+-                
+-    contracted_graph_qc = Graph(nodes=contracted_graph_nodes, edges=contracted_graph_edges)
+-    
++        my_gcid = global_cluster_ids[local_partition_ids[cell.id]]
++        for n_id in cell.neighbors:
++            n_gcid = get_global_cluster_id(n_id)
++            if my_gcid != n_gcid:
++                contracted_edges.add((min(my_gcid, n_gcid), max(my_gcid, n_gcid)))
++
+     # Step 6: Broadcast Global Graph
+-    global_contracted_graph = all_to_all_broadcast(contracted_graph_qc)
+-    
++    global_contracted_graph = all_to_all_broadcast(contracted_edges)
++
+     # Step 7 & 8: Compute and Broadcast Migration Costs
+     ray_segment_size = get_ray_segment_info_size()
+     migration_costs = {}
+-    
+-    for global_cid, cluster_data in local_cluster_data.items():
+-        cost = len(cluster_data.cell_array) / ray_segment_size # Approximation of size ratio
+-        migration_costs[global_cid] = cost
+-        
++    for gcid, data in local_cluster_data.items():
++        cost = len(data['cell_array']) / ray_segment_size
++        migration_costs[gcid] = cost
++
+     global_migration_costs = all_to_all_broadcast(migration_costs)
+-    
+-    # Construct ClusterMapArray
++
++    # Build ClusterMapArray
++    all_global_ids = all_gather(global_cluster_ids.values())
+     global_cluster_map = []
+-    for global_cid in sorted(global_cluster_ids.values()):
+-        if global_cid in local_cluster_data:
+-            mapping = current_processor_id # P_k
+-            pointer = local_cluster_data[global_cid]
++    for gcid in all_global_ids:
++        if gcid in local_cluster_data:
++            mapping = current_rank()
++            pointer = local_cluster_data[gcid]
+         else:
+-            mapping = get_owner_processor(global_cid) # From broadcast or global registry
++            mapping = get_owner_processor(gcid)
+             pointer = None
+-        global_cluster_map.append((mapping, pointer))
+-        
++        global_cluster_map.append({'mapping': mapping, 'pointer': pointer})
++
+     return local_cluster_data, global_cluster_map, global_contracted_graph, global_migration_costs
+-
+-# Helper definitions to make pseudocode self-contained
+-def calculate_proportional_clusters(local_weight, total_target_clusters, num_processors):
+-    # Placeholder for the proportional logic described in [S1, unofficial]
+-    # q_k = c * a_k where a_k is local weight and c is a scaling factor
+-    # sum(q_k) = c * sum(a_k) = total_target_clusters => c = total_target_clusters / sum(a_k)
+-    # Since sum(a_k) is not available locally, this step implies a prior global reduction.
+-    return max(1, round(total_target_clusters * (local_weight / 1.0))) # Simplified
+-
+-def metis_partition(graph, k):
+-    # Simulates METIS k-way partitioning
+-    # Returns a dict mapping node_id -> partition_id
+-    partition_ids = {}
+-    for i, node in enumerate(graph.nodes):
+-        partition_ids[node] = i % k
+-    return partition_ids
+-
+-def assign_global_cluster_ids(local_cluster_pids):
+-    # Simulates global unique ID assignment
+-    return {pid: pid + 1000 for pid in local_cluster_pids}
+-
+-def extract_vertices(cells):
+-    vertices = set()
+-    for cell in cells:
+-        vertices.update(cell.vertices)
+-    return list(vertices)
+-
+-def build_cell_array(cells, global_cluster_ids):
+-    # Replaces neighbor IDs with (global_cluster_id, local_index) pairs
+-    cell_array = []
+-    for cell in cells:
+-        new_neighbors = []
+-        for neighbor_id in cell.neighbors:
+-            # Find which cluster the neighbor belongs to
+-            # In a real scenario, this requires a global mapping lookup
+-            neighbor_cluster_id = get_global_cluster_id_for_cell(neighbor_id)
+-            local_index = get_local_index_in_cluster(neighbor_cluster_id, neighbor_id)
+-            new_neighbors.append((neighbor_cluster_id, local_index))
+-        cell_array.append({'id': cell.id, 'neighbors': new_neighbors})
+-    return cell_array
+-
+-def get_global_cluster_id_for_cell(cell_id):
+-    # Placeholder for lookup
+-    return 0
+-
+-def get_local_index_in_cluster(cluster_id, cell_id):
+-    # Placeholder for lookup
+-    return 0
+-
+-def all_to_all_broadcast(data):
+-    # Simulates MPI all-to-all broadcast
+-    return data
+-
+-def get_ray_segment_info_size():
+-    return 1.0
+-
+-def current_processor_id():
+-    return 0
+-
+-def get_owner_processor(cluster_id):
+-    return 0
+-
+-class ClusterData:
+-    def __init__(self, vertex_array, cell_array, total_volume):
+-        self.vertex_array = vertex_array
+-        self.cell_array = cell_array
+-        self.total_volume = total_volume
+ ```
+ 

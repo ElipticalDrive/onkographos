@@ -1,0 +1,324 @@
+--- v005.md
++++ v006.md
+@@ -7,16 +7,16 @@
+ 
+ ## How it works
+-The method processes a single block of volume data at a time. The task shader workgroup identifies occupied cells, compacts their indices, and divides them into lists suitable for mesh shader workgroups.
++The method processes a single block of volume data at a time [S1, S2]. The task shader workgroup identifies occupied cells, compacts their indices, and divides them into lists suitable for mesh shader workgroups [S2].
+ 
+ ### Inputs and Outputs
+ **Inputs:**
+-*   A block of $N=256$ cells from the input volume.
+-*   The Marching Cubes (MC) lookup table for cell state determination.
++*   A block of $N=256$ cells from the input volume [S1, S2].
++*   The Marching Cubes (MC) lookup table for cell state determination [G].
+ 
+ **Outputs (Memory Interface Block):**
+-*   `dense_occupancy_index`: A buffer containing a compact list of indices of occupied cells within the block.
+-*   `occupied_cell_list_offset`: An array of size 32 storing the start offset (in `dense_occupancy_index`) for each mesh shader workgroup's list.
+-*   `occupied_list_length`: An array of size 32 storing the number of cells in each mesh shader workgroup's list.
+-*   `gl_TaskCountNV`: An output variable indicating the total number of mesh shader workgroups emitted.
++*   `dense_occupancy_index`: A buffer containing a compact list of indices of occupied cells within the block [S2].
++*   `occupied_cell_list_offset`: An array of size 32 storing the start offset (in `dense_occupancy_index`) for each mesh shader workgroup's list [S2].
++*   `occupied_list_length`: An array of size 32 storing the number of cells in each mesh shader workgroup's list [S2].
++*   `gl_TaskCountNV`: An output variable indicating the total number of mesh shader workgroups emitted [S2].
+ 
+ ### Data Structures
+@@ -36,23 +36,23 @@
+ 
+ 1.  **Individual Cell Classification and Vertex Count Generation**:
+-    The task shader workgroup, consisting of 32 threads, processes the 256 cells. Each thread handles several cells.
+-    *   Each thread samples the required voxels to determine the state of its assigned cells.
+-    *   Each thread looks up the cell state in the MC lookup table.
+-    *   Each thread stores an occupancy flag for each cell.
+-    *   Each thread writes the number of vertices required for the isosurface in each cell to a shared memory buffer.
++    The task shader workgroup, consisting of 32 threads, processes the 256 cells [S1, S2]. Each thread handles several cells [S1, S2].
++    *   Each thread samples the required voxels to determine the state of its assigned cells [S1, S2].
++    *   Each thread looks up the cell state in the MC lookup table [S1, S2].
++    *   Each thread stores an occupancy flag for each cell [S1, S2].
++    *   Each thread writes the number of vertices required for the isosurface in each cell to a shared memory buffer [S1, S2].
+     *   **Note**: The task shader stops the MC algorithm after determining the per-cell vertex count. It does not extract primitives to avoid the high memory cost of sending indexed vertex buffers (which would require capacity for 12 vertices per cell) [S1, S2].
+ 
+ 2.  **Stream Compaction (Reduction)**:
+-    A reduction is performed to create a compact list of occupied cells in `dense_occupancy_index`.
++    A reduction is performed to create a compact list of occupied cells in `dense_occupancy_index` [S1, S2].
+     *   The 32 threads perform a reduction to obtain the offset of each occupied cell's index in the dense set of indices [S1, S2].
+-    *   Each group of 32 cells is processed in successive iterations.
+-    *   From each iteration, a cell obtains a local offset within its group of 32 cells.
++    *   Each group of 32 cells is processed in successive iterations [S1, S2].
++    *   From each iteration, a cell obtains a local offset within its group of 32 cells [S1, S2].
+     *   The last thread in the workgroup shares the total number of occupied cells within each group, allowing each thread to calculate a global offset for all cells within the block [S1, S2].
+     *   Expensive atomic operations are omitted; offsets are shared via `subgroupBroadcast` operations [S1, S2].
+ 
+ 3.  **Task Generation**:
+-    A single thread traverses the compacted occupied cell buffer to divide cells into lists for mesh shader workgroups.
+-    *   The thread accumulates the number of vertices for each occupied cell.
+-    *   A list ends when it comprises 32 cells or if the maximum 96 vertices would be exceeded.
++    A single thread traverses the compacted occupied cell buffer to divide cells into lists for mesh shader workgroups [S1, S2].
++    *   The thread accumulates the number of vertices for each occupied cell [S1, S2].
++    *   A list ends when it comprises 32 cells or if the maximum 96 vertices would be exceeded [S1, S2].
+     *   The start offset and length for each completed list are stored in `occupied_cell_list_offset` and `occupied_list_length` buffers, respectively [S1, S2].
+     *   One thread writes the number of mesh shader workgroups created into `gl_TaskCountNV` [S1, S2].
+@@ -62,12 +62,15 @@
+ ```python
+ # Shared memory buffers within the task shader workgroup
+-# occupancy_flags: array[256] of bool
+-# vertex_counts: array[256] of int
+-# compacted_indices: array[256] of int (output to dense_occupancy_index)
+-# local_offsets: array[256] of int
++occupancy = [False] * 256
++v_counts = [0] * 256
++local_offsets = [0] * 256
++group_counts = [0] * 8
++cumulative_offset = 0
+ 
+ # Global buffers (written to interface block)
+-# occupied_cell_list_offset: array[32] of int
+-# occupied_list_length: array[32] of int
++dense_occupancy_index = [0] * 256
++occupied_cell_list_offset = [0] * 32
++occupied_list_length = [0] * 32
++gl_TaskCountNV = 0
+ 
+ # Parameters
+@@ -78,145 +81,85 @@
+ MAX_LISTS = 32
+ 
+-def task_shader_cell_classification(block_cells, mc_lookup_table):
+-    """
+-    block_cells: array[256] of cell states (or voxel values to derive state)
+-    """
+-    thread_id = get_thread_id()
+-    shared_occupancy = [False] * BLOCK_SIZE
+-    shared_v_counts = [0] * BLOCK_SIZE
+-    
+-    # Step 1: Individual Cell Classification
+-    # Each thread processes BLOCK_SIZE / WORKGROUP_SIZE = 8 cells
+-    cells_per_thread = BLOCK_SIZE // WORKGROUP_SIZE
+-    
+-    for i in range(cells_per_thread):
+-        cell_idx = thread_id * cells_per_thread + i
+-        # Determine cell state and vertex count using MC algorithm
+-        # Note: Only vertex count is needed, not primitive extraction
+-        is_occupied, v_count = classify_cell_mc(block_cells[cell_idx], mc_lookup_table)
+-        
+-        shared_occupancy[cell_idx] = is_occupied
+-        shared_v_counts[cell_idx] = v_count if is_occupied else 0
++# Standard MC lookup determines occupancy and vertex count [G]
++def mc_lookup(cell_voxels):
++    # Returns (is_occupied: bool, vertex_count: int)
++    pass
+ 
+-    # Synchronize to ensure all occupancy flags and vertex counts are written
+-    sync_threads()
++# Standard barrier for shared memory synchronization [G]
++def barrier():
++    pass
+ 
+-    # Step 2: Stream Compaction (Reduction)
+-    # Calculate local offsets for occupied cells within the workgroup
+-    # Using a parallel prefix sum (scan) or reduction approach
+-    
+-    # Initialize local offset to 0
+-    local_offset = 0
+-    
+-    # Perform inclusive scan of occupancy flags to determine positions
+-    # Since we need global offsets later, we first compute local positions
+-    # and then add the global offset from previous groups.
+-    # However, the source describes a reduction to get offsets.
+-    # We simulate the logic: count occupied cells before current cell in this group.
+-    
+-    occupied_count_in_group = 0
+-    for i in range(BLOCK_SIZE):
+-        if shared_occupancy[i]:
+-            # The position in the compacted array is the count of occupied cells before this one
+-            compacted_idx = occupied_count_in_group
+-            compacted_indices[compacted_idx] = i
+-            occupied_count_in_group += 1
+-            
+-    # The last thread knows the total occupied cells in this group
+-    total_occupied_in_group = occupied_count_in_group
+-    
+-    # To calculate global offsets, we need the sum of occupied cells in previous groups.
+-    # Since this is a single workgroup processing one block, and the reduction
+-    # is described as intra-workgroup for groups of 32 cells, we assume
+-    # the block is processed as a whole or in sub-groups.
+-    # The source says: "each group of 32 cells is processed in successive iterations."
+-    # This implies a loop over 8 iterations of 32 cells.
+-    
+-    # Re-implementing the iterative group processing as described:
+-    # We need to store global offsets. Let's assume a shared buffer for global offsets.
+-    global_offsets = [0] * BLOCK_SIZE
+-    
+-    # Iteration 0 to 7 (processing 32 cells each)
+-    for group in range(8):
+-        start_cell = group * 32
+-        end_cell = start_cell + 32
+-        
+-        # Count occupied cells in this group
+-        group_occupied_count = 0
+-        for i in range(start_cell, end_cell):
+-            if shared_occupancy[i]:
+-                group_occupied_count += 1
+-        
+-        # The last thread in the workgroup (thread 31) broadcasts this count
+-        # But since we are in a single workgroup, we can use shared memory.
+-        # Let's assume we have a shared variable for the cumulative offset.
+-        # Actually, the source says: "the last thread in the workgroup shares the total number...
+-        # allowing each thread to calculate a global offset".
+-        
+-        # We need to accumulate the offset from previous groups.
+-        # Let's assume `cumulative_offset` is maintained in shared memory.
+-        # For simplicity, we calculate local offsets and add a global base.
+-        # The source implies a reduction across the whole block, but split into 32-cell chunks.
+-        
+-        # Let's stick to the high-level description:
+-        # 1. Local offset within the 32-cell group.
+-        # 2. Global offset = sum of occupied cells in previous groups.
+-        
+-        # Since we can't easily do a multi-group reduction in simple pseudocode without
+-        # defining the reduction kernel, we will assume the `compacted_indices`
+-        # are filled correctly based on the local scan, and the global offset
+-        # is handled by the task generation step which traverses the buffer.
+-        # Wait, the source says the reduction obtains the offset in the dense_occupancy_index buffer.
+-        # This means we need to know WHERE to write in the output buffer.
+-        
+-        # Let's assume a standard parallel scan for the 256 cells.
+-        # For the purpose of this article, we define the logical outcome:
+-        # `compacted_indices` contains the indices of occupied cells in order.
+-        pass
++# Thread identifier within the workgroup [G]
++thread_id = gl_WorkGroupIndex.x * 32 + gl_LocalInvocationIndex
+ 
+-    # Step 3: Task Generation
+-    # A single thread (e.g., thread 0) traverses the compacted_indices buffer
+-    # and divides cells into lists for mesh shader workgroups.
+-    
+-    if thread_id == 0:
+-        list_count = 0
+-        current_list_vertex_sum = 0
+-        current_list_cell_count = 0
+-        current_list_start_idx = 0
+-        
+-        # Iterate through all occupied cells
+-        num_occupied = 0
+-        for i in range(BLOCK_SIZE):
+-            if shared_occupancy[i]:
+-                num_occupied += 1
+-        
+-        # Traverse the compacted list
+-        for i in range(num_occupied):
+-            cell_idx = compacted_indices[i]
+-            v_count = shared_v_counts[cell_idx]
+-            
+-            current_list_vertex_sum += v_count
+-            current_list_cell_count += 1
+-            
+-            # Check if list is full
+-            if current_list_cell_count == 32 or current_list_vertex_sum >= MAX_VERTICES_PER_WORKGROUP:
+-                # Save list info
+-                occupied_cell_list_offset[list_count] = current_list_start_idx
+-                occupied_list_length[list_count] = current_list_cell_count
+-                list_count += 1
+-                
+-                # Reset for next list
+-                current_list_start_idx = i + 1
+-                current_list_vertex_sum = 0
+-                current_list_cell_count = 0
+-        
+-        # Handle the last list if it wasn't closed by the condition
+-        if current_list_cell_count > 0:
+-            occupied_cell_list_offset[list_count] = current_list_start_idx
+-            occupied_list_length[list_count] = current_list_cell_count
++# Step 1: Individual Cell Classification
++cells_per_thread = BLOCK_SIZE // WORKGROUP_SIZE  # 8
++for i in range(cells_per_thread):
++    cell_idx = thread_id * cells_per_thread + i
++    is_occ, vc = mc_lookup(volume_voxels[cell_idx])
++    occupancy[cell_idx] = is_occ
++    v_counts[cell_idx] = vc if is_occ else 0
++barrier()
++
++# Step 2: Stream Compaction (Reduction)
++# Process 8 successive groups of 32 cells
++for g in range(8):
++    start = g * 32
++    end = start + 32
++    # Each thread handles 4 cells in this group
++    local_count = 0
++    for i in range(start, end, 8):
++        if occupancy[i + thread_id]:
++            local_count += 1
++    group_counts[g] = local_count
++    barrier()
++
++    # Last thread broadcasts cumulative offset from previous groups
++    if thread_id == 31:
++        cumulative_offset = sum(group_counts[:g])
++    barrier()
++
++    # Calculate global offsets for occupied cells in this group
++    local_idx = 0
++    for i in range(start, end):
++        if occupancy[i]:
++            local_offsets[i] = cumulative_offset + local_idx
++            local_idx += 1
++    barrier()
++
++# Write compacted indices to dense_occupancy_index
++for i in range(BLOCK_SIZE):
++    if occupancy[i]:
++        dense_occupancy_index[local_offsets[i]] = i
++barrier()
++
++# Step 3: Task Generation
++if thread_id == 0:
++    list_count = 0
++    current_v_sum = 0
++    current_c_count = 0
++    current_start = 0
++
++    num_occ = sum(occupancy)
++    for i in range(num_occ):
++        cell_idx = dense_occupancy_index[i]
++        vc = v_counts[cell_idx]
++        current_v_sum += vc
++        current_c_count += 1
++
++        if current_c_count == 32 or current_v_sum >= MAX_VERTICES_PER_WORKGROUP:
++            occupied_cell_list_offset[list_count] = current_start
++            occupied_list_length[list_count] = current_c_count
+             list_count += 1
+-            
+-        # Write task count
+-        gl_TaskCountNV = list_count
++            current_start = i + 1
++            current_v_sum = 0
++            current_c_count = 0
++
++    if current_c_count > 0:
++        occupied_cell_list_offset[list_count] = current_start
++        occupied_list_length[list_count] = current_c_count
++        list_count += 1
++
++    gl_TaskCountNV = list_count
+ ```
+ 
+@@ -238,12 +181,12 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity**: The classification step is $O(N)$ where $N$ is the number of cells in the block (256). The stream compaction is also $O(N)$. Task generation is $O(K)$ where $K$ is the number of occupied cells.
++*   **Performance**: The method minimizes mesh shader invocations by acting only on occupied cells, which has a significant positive effect on performance [S1, S2]. The use of `subgroupBroadcast` operations avoids expensive atomic operations, improving efficiency [S1, S2].
+ *   **Memory Complexity**: The interface block memory is minimized by using 8-bit indices for cell IDs and limiting the number of lists to 32. The memory overhead is significantly lower than sending indexed vertex buffers [S1, S2].
+-*   **Performance**: The method minimizes mesh shader invocations by acting only on occupied cells, which has a significant positive effect on performance [S1, S2]. The use of `subgroupBroadcast` operations avoids expensive atomic operations, improving efficiency [S1, S2].
+-*   **Strengths**: High performance in scenes with sparse geometry; efficient use of GPU resources by minimizing workgroup launches; low memory bandwidth usage for interface data.
+-*   **Limitations**: Requires NVIDIA Turing hardware or later for task and mesh shader support; performance is dependent on the sparsity of the volume data; the fixed block size of 256 cells may not be optimal for all data distributions.
++*   **Strengths**: High performance in scenes with sparse geometry; efficient use of GPU resources by minimizing workgroup launches; low memory bandwidth usage for interface data [S1, S2].
++*   **Limitations**: Requires NVIDIA Turing hardware or later for task and mesh shader support; performance is dependent on the sparsity of the volume data; the fixed block size of 256 cells may not be optimal for all data distributions [S1, S2].
++*   **Time Complexity**: Not given in the sources.
+ 
+ ## Background
+-The method was introduced in the paper "Efficient Direct Isosurface Rasterization of Scalar Volumes" [S1, S2]. It leverages the task and mesh shader pipeline introduced with NVIDIA Turing hardware to optimize the extraction of isosurfaces from scalar volumes. The approach builds on the principles of blocky meshing, specifically focusing on efficient task generation for mesh shaders.
++The method was introduced in the paper "Efficient Direct Isosurface Rasterization of Scalar Volumes" [S1, S2]. It leverages the task and mesh shader pipeline introduced with NVIDIA Turing hardware to optimize the extraction of isosurfaces from scalar volumes. The approach builds on the principles of blocky meshing, specifically focusing on efficient task generation for mesh shaders [S1, S2].
+ 
+ ## Sources

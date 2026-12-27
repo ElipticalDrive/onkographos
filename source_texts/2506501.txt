@@ -1,0 +1,358 @@
+1. Multiple Importance Sampling (MIS) for Punctual Lights The Issue In Monte Carlo path tracing, punctual lights (Point, Spot, Directional) are mathematically considered Delta Distributions (or Dirac Delta functions). This means they emi...
+
+MIS and pdf fix proposes for light sampling · Issue #38 · nvpro-samples/vk_gltf_renderer · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+MIS and pdf fix proposes for light sampling #38
+New issue
+Copy link
+New issue
+Copy link
+Closed
+Closed
+MIS and pdf fix proposes for light sampling#38
+Copy link
+Assignees
+Description
+tigrazone
+opened on Jan 5, 2026
+Issue body actions
+1. Multiple Importance Sampling (MIS) for Punctual Lights
+The Issue
+In Monte Carlo path tracing, punctual lights (Point, Spot, Directional) are mathematically considered Delta Distributions (or Dirac Delta functions). This means they emit light from an infinitely small point or single direction.
+Probability of Sampling: The probability of hitting a specific point light purely by random BSDF sampling (RAY bouncing off a surface) is statistically zero.
+Previous Implementation: The code was calculating a standard MIS weight using the selection probability (e.g., 1/N_lights) and mixing it with the BSDF PDF.
+Result:
+weight = p_light / (p_light + p_bsdf)
+Since p_light was a small finite number (e.g., 0.1) and p_bsdf was also finite, the weight became significantly less than 1.0 (e.g., 0.15). However, since the BSDF strategy never contributes (probability 0), the NEE strategy should have had a weight of 1.0. This caused the lights to appear significantly darker than they should be, violating energy conservation.
+The Fix
+We introduced explicit handling for Delta lights using the DIRAC constant.
+Explicit Identification: We now explicitly treat Point, Spot, and Directional lights as Delta lights.
+Correct PDF Assignment:
+NEE Strategy: When we explicitly sample a light, we set directLight.pdf = DIRAC.
+BSDF Strategy: For independent random sampling (like Environment sampling), the probability of generating a direction that hits a point light is 0.0.
+Correct Weighting: The MIS calculation was updated to check if directLight.pdf is DIRAC. If so, the weight is forced to 1.0.
+Benefit
+This ensures physical correctness and energy conservation. Punctual lights will now have their full intended intensity, matching reference renderers like PBRT or Mitsuba.
+2. PDF Separation
+The Issue
+The variable directLight.pdf was being used for two conflicting purposes:
+Monte Carlo Normalization: To divide the light intensity (Energy / Probability).
+MIS Weighting: To compare against the BSDF PDF.
+For delta lights, the "Probability" for Normalization is the Discrete Selection Probability (1/N), whereas the "Probability" for MIS is effectively infinite (Dirac).
+The Fix
+We separated these concepts in the sampleLights function:
+We use the discrete selectionPdf (1/N) to normalize the radiance intensity.
+We then set directLight.pdf to DIRAC (Infinite) to indicate its nature to the MIS heuristic.
+Benefit
+This removes mathematical ambiguity and allows the shader to produce unbiased results for both Area lights (which use standard MIS) and Punctual lights (which use pure NEE).
+3. Code Changes (Before vs After)
+File: [gltf_pathtrace.slang] -> Function: sampleLights
+BEFORE
+```
+  void sampleLights(in float3 pos, float3 normal, in float3 worldRayDirection, inout uint seed, out DirectLight directLight)
+{
+
+  float3 radiance             = float3(0.);
+  directLight.pdf             = 0.0;
+  directLight.distance        = INFINITE;
+  directLight.radianceOverPdf = float3(0.0);
+  float envPdf                = 0.0;
+
+  // We use the one-sample model to perform multiple importance sampling
+  // between point lights and environment lights.
+  // See section 9.2.4 of https://graphics.stanford.edu/papers/veach_thesis/thesis.pdf .
+
+  // Probability we'll select each sampling scheme (TODO: adjust these based on
+  // scene characteristics: light intensity vs environment intensity)
+  float lightWeight = (pushConst.gltfScene.numLights > 0) ? 0.5 : 0.0;
+  float envWeight =
+      ((pushConst.frameInfo->environmentType == EnvSystem::eSky) || pushConst.frameInfo.envIntensity.x > 0.0) ? 0.5 : 0.0;
+
+  // Normalize weights
+  float totalWeight = lightWeight + envWeight;
+  if(totalWeight == 0.0f)
+  {
+    return;  // No lights to sample
+  }
+
+  lightWeight /= totalWeight;
+  envWeight /= totalWeight;
+
+  // Decide whether to sample the light or the environment.
+  bool sampleLights = (rand(seed) <= lightWeight);
+
+  // We'll choose a direction from one technique, but for MIS we need the
+  // PDFs of each technique in the direction we chose. That's why we always get
+  // the light PDF (which is constant), but only sample a light if
+  // `sampleLights` is true.
+
+  // Lights
+  if(lightWeight > 0)
+  {
+    directLight.pdf = 1.0 / pushConst.gltfScene.numLights;
+    if(sampleLights)  // Use this technique for MIS?
+    {
+      int lightIndex = min(int(rand(seed) * pushConst.gltfScene.numLights), pushConst.gltfScene.numLights - 1);
+      GltfLight light = pushConst.gltfScene.lights[lightIndex];  // RenderLightBuf(sceneDesc.lightAddress)._[lightIndex];
+      LightContrib contrib  = singleLightContribution(light, pos, normal, float2(rand(seed), rand(seed)));
+      directLight.direction = -contrib.incidentVector;
+      radiance              = contrib.intensity / (directLight.pdf * lightWeight);
+      directLight.distance  = contrib.distance;
+    }
+  }
+
+  // Environment
+  if(envWeight > 0)
+  {
+    if(pushConst.frameInfo->environmentType == EnvSystem::eSky)
+    {
+      if(!sampleLights)  // Use this technique for MIS?
+      {
+        float2            random_sample = float2(rand(seed), rand(seed));
+        SkySamplingResult skySample     = samplePhysicalSky(*pushConst.skyParams, random_sample);
+        directLight.direction           = skySample.direction;
+        envPdf                          = skySample.pdf;
+        radiance                        = skySample.radiance / (envPdf * envWeight);
+      }
+      else
+      {
+        envPdf = samplePhysicalSkyPDF(*pushConst.skyParams, directLight.direction);
+      }
+    }
+    else
+    {
+      if(!sampleLights)  // Use this technique for MIS?
+      {
+        float3 rand_val = float3(rand(seed), rand(seed), rand(seed));
+        float4 radiance_pdf = environmentSample(texturesHdr[HDR_IMAGE_INDEX], envSamplingData, rand_val, directLight.direction);
+        envPdf                = radiance_pdf.w;
+        radiance              = radiance_pdf.xyz * pushConst.frameInfo.envIntensity / (envPdf * envWeight);
+        directLight.direction = rotate(directLight.direction, float3(0, 1, 0), pushConst.frameInfo.envRotation);
+      }
+      else
+      {
+        float3 dir          = rotate(directLight.direction, float3(0, 1, 0), -pushConst.frameInfo->envRotation);
+        float2 uv           = getSphericalUv(dir);
+        float4 radiance_pdf = texturesHdr[HDR_IMAGE_INDEX].SampleLevel(uv, 0);
+        envPdf              = radiance_pdf.w;
+      }
+    }
+  }
+
+  // MIS weight calculation
+  float misWeight = (sampleLights ? directLight.pdf : envPdf) / (directLight.pdf + envPdf);
+  radiance *= misWeight;
+  // Update the total PDF
+  directLight.pdf = lightWeight * directLight.pdf + envWeight * envPdf;
+
+  directLight.radianceOverPdf = radiance;  // Radiance over PDF
+  return;
+}
+```
+AFTER
+```
+  void sampleLights(in float3 pos, float3 normal, in float3 worldRayDirection, inout uint seed, out DirectLight directLight)
+{
+
+  float3 radiance             = float3(0.);
+  directLight.pdf             = 0.0;
+  directLight.distance        = INFINITE;
+  directLight.radianceOverPdf = float3(0.0);
+  float envPdf                = 0.0;
+
+  // We use the one-sample model to perform multiple importance sampling
+  // between point lights and environment lights.
+  // See section 9.2.4 of https://graphics.stanford.edu/papers/veach_thesis/thesis.pdf .
+
+  // Probability we'll select each sampling scheme (TODO: adjust these based on
+  // scene characteristics: light intensity vs environment intensity)
+  float lightWeight = (pushConst.gltfScene.numLights > 0) ? 0.5 : 0.0;
+  float envWeight =
+      ((pushConst.frameInfo->environmentType == EnvSystem::eSky) || pushConst.frameInfo.envIntensity.x > 0.0) ? 0.5 : 0.0;
+
+  // Normalize weights
+  float totalWeight = lightWeight + envWeight;
+  if(totalWeight == 0.0f)
+  {
+    return;  // No lights to sample
+  }
+
+  lightWeight /= totalWeight;
+  envWeight /= totalWeight;
+
+  // Decide whether to sample the light or the environment.
+  bool sampleLights = (rand(seed) <= lightWeight);
+
+  // We'll choose a direction from one technique, but for MIS we need the
+  // PDFs of each technique in the direction we chose. That's why we always get
+  // the light PDF (which is constant), but only sample a light if
+  // `sampleLights` is true.
+
+  // Lights
+  if(lightWeight > 0)
+  {
+    float selectionPdf = 1.0 / pushConst.gltfScene.numLights;
+    directLight.pdf    = 0.0;  // Default PDF for delta lights in a random direction is 0
+
+    if(sampleLights)  // Use this technique for MIS?
+    {
+      int       lightIndex = min(int(rand(seed) * pushConst.gltfScene.numLights), pushConst.gltfScene.numLights - 1);
+      GltfLight light      = pushConst.gltfScene.lights[lightIndex];
+      LightContrib contrib = singleLightContribution(light, pos, normal, float2(rand(seed), rand(seed)));
+      directLight.direction = -contrib.incidentVector;
+      radiance              = contrib.intensity / (selectionPdf * lightWeight);
+      directLight.distance  = contrib.distance;
+      directLight.pdf       = DIRAC;  // Punctual lights are Delta lights
+    }
+  }
+
+  // Environment
+  if(envWeight > 0)
+  {
+    if(pushConst.frameInfo->environmentType == EnvSystem::eSky)
+    {
+      if(!sampleLights)  // Use this technique for MIS?
+      {
+        float2            random_sample = float2(rand(seed), rand(seed));
+        SkySamplingResult skySample     = samplePhysicalSky(*pushConst.skyParams, random_sample);
+        directLight.direction           = skySample.direction;
+        envPdf                          = skySample.pdf;
+        radiance                        = skySample.radiance / (envPdf * envWeight);
+      }
+      else
+      {
+        envPdf = samplePhysicalSkyPDF(*pushConst.skyParams, directLight.direction);
+      }
+    }
+    else
+    {
+      if(!sampleLights)  // Use this technique for MIS?
+      {
+        float3 rand_val = float3(rand(seed), rand(seed), rand(seed));
+        float4 radiance_pdf = environmentSample(texturesHdr[HDR_IMAGE_INDEX], envSamplingData, rand_val, directLight.direction);
+        envPdf                = radiance_pdf.w;
+        radiance              = radiance_pdf.xyz * pushConst.frameInfo.envIntensity / (envPdf * envWeight);
+        directLight.direction = rotate(directLight.direction, float3(0, 1, 0), pushConst.frameInfo.envRotation);
+      }
+      else
+      {
+        float3 dir          = rotate(directLight.direction, float3(0, 1, 0), -pushConst.frameInfo->envRotation);
+        float2 uv           = getSphericalUv(dir);
+        float4 radiance_pdf = texturesHdr[HDR_IMAGE_INDEX].SampleLevel(uv, 0);
+        envPdf              = radiance_pdf.w;
+      }
+    }
+  }
+
+  // MIS weight calculation
+  float misWeight = 1.0f;
+  if(directLight.pdf == DIRAC)
+  {
+    misWeight = 1.0f;
+  }
+  else
+  {
+    float pdfSum = lightWeight * directLight.pdf + envWeight * envPdf;
+    if(pdfSum > 0.0)
+      misWeight = (sampleLights ? lightWeight * directLight.pdf : envWeight * envPdf) / pdfSum;
+  }
+
+  radiance *= misWeight;
+  // Update the total PDF
+  if(directLight.pdf != DIRAC)
+  {
+    directLight.pdf = lightWeight * directLight.pdf + envWeight * envPdf;
+  }
+
+  directLight.radianceOverPdf = radiance;  // Radiance over PDF
+  return;
+}
+```
+Activity
+tigrazone commented on Jan 6, 2026
+tigrazone
+on Jan 6, 2026
+Author
+More actions
+float3 dir = rotate(directLight.direction, float3(0, 1, 0), -pushConst.frameInfo->envRotation);
+maybe it is typo?
+w/o typo
+float3 dir = rotate(directLight.direction, float3(0, 1, 0), -pushConst.frameInfo.envRotation);
+tigrazone commented on Jan 6, 2026
+tigrazone
+on Jan 6, 2026
+Author
+More actions
+and one more change
+float misWeight = (lastSamplePdf == DIRAC) ? 1.0 : (lastSamplePdf / (lastSamplePdf + envPdf));
+->
+float envSelWeight = (pushConst.gltfScene.numLights > 0) ? 0.5 : 1.0;
+float misWeight = (lastSamplePdf == DIRAC) ? 1.0 : (lastSamplePdf / (lastSamplePdf + envSelWeight * envPdf));
+mklefrancois commented on Jan 6, 2026
+mklefrancois
+on Jan 6, 2026
+Collaborator
+More actions
+Thanks @tigrazone for pointing out those issues. We will have a look at it.
+Would it be possible to provide scenes for testing?
+P-S. Are you aware of area light support in glTF, any extensions providing this information?
+tigrazone commented on Jan 6, 2026
+tigrazone
+on Jan 6, 2026
+Author
+More actions
+I dont have scenes to test it. I asked AI to check mis, nee, path tracer and compare with mitsuba, pbrt and this is AI proposition.
+I dont know extension for area lights support. Just collect emissive triangles and sample I think is enought. Also you can use GltfLight structure to save indexes of vertices, instance id for sample by singleLightContribution()
+tigrazone commented on Jan 6, 2026
+tigrazone
+on Jan 6, 2026
+Author
+More actions
+older tech
+proposed
+mklefrancois commented on Jan 7, 2026
+mklefrancois
+on Jan 7, 2026
+Collaborator
+More actions
+We are currently investigating this issue and modifications will be made to how lights contribute, especially when HDR or Sky environments are also contributing. As you pointed out, the current implementation was not applying the weights correctly, which resulted in punctual lights appearing dimmer than they should.
+Current work in progress
+Before
+After
+For the Bistrot scene, the directional light rotation was set to {-120, 0 ,0}
+tigrazone commented on Jan 7, 2026
+tigrazone
+on Jan 7, 2026
+Author
+More actions
+I'm happy to help
+mklefrancois
+self-assigned this
+on Jan 8, 2026
+tigrazone
+closed this as completedon Jan 14, 2026
+Sign up for free to join this conversation on GitHub. Already have an account? Sign in to comment
+Metadata
+Metadata
+Assignees
+mklefrancois
+Labels
+No labels
+No labels
+Type
+No type
+Projects
+No projects
+Milestone
+No milestone
+Relationships
+None yet
+Development
+No branches or pull requests
+Issue actions
+Open in GitHub Copilot app
+You can’t perform that action at this time.

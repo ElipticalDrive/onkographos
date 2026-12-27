@@ -1,0 +1,1263 @@
+RadiK: Scalable and Optimized GPU-Parallel
+Radix Top-K Selection
+arXiv:2501.14336v1 [cs.DS] 24 Jan 2025
+Yifei Li1 , Bole Zhou2 , Jiejing Zhang1 , Xuechao Wei1 , Yinghan Li1 , and Yingda Chen1
+1
+Alibaba Group, 2 Independent
+{lyf383659,jiejing.zjj,yingda.chen}@alibaba-inc.com, zhoubole@aliyun.com
+Abstract
+Top-k selection, which identifies the largest or smallest k elements from a data set, is a
+fundamental operation in data-intensive domains such as databases and deep learning, so its
+scalability and efficiency are critical for these high-performance systems. However, previous
+studies on its efficient GPU implementation are mostly merge-based and rely heavily on the
+fast but size-limited on-chip memory, thereby limiting the scalability with a restricted upper
+bound on k. This work introduces a scalable and optimized GPU-parallel radix top-k selection
+that supports significantly larger k values than existing methods without compromising efficiency, regardless of input length and batch size. Our method incorporates a novel optimization
+framework tailored for high memory bandwidth and resource utilization, achieving up to 2.5×
+speedup over the prior art for non-batch queries and up to 4.8× speedup for batch queries.
+In addition, we propose an adaptive scaling technique that strengthens the robustness, which
+further provides up to 2.7× speedup on highly adversarial input distributions.
+1
+Introduction
+Top-k selection, or top-k for short, is a classic algorithmic challenge that involves identifying the k
+largest or smallest elements out of n input elements according to some predefined sorting criterion.
+Top-k is a variant of k-selection that selects exactly the kth element. Often, top-k algorithms return
+not only the values but also their corresponding indices within the input array. This is extremely
+useful not only in traditional scenarios such as high-volume databases [16, 32, 34] where queries
+may involve selecting the top-k records, but also in cutting-edge deep learning applications such
+as large language model (LLM) inference services [9, 15, 30] where the output is sampled from the
+most probable k tokens.
+In recent years, there has been an explosion in both the amount of data and the amount of
+computing power required to analyze the data, especially as deep learning has become increasingly
+important in numerous applications. The Graphics Processing Unit (GPU) is a well-established
+type of massively parallel hardware that was originally designed for graphics rendering, but is now
+becoming a common choice for extreme computing power [11, 37]. Thus many popular frameworks
+or engines for high-volume data processing in various application areas have provided the ability
+to offload intensive computations to GPUs, such as TensorFlow [1] and PyTorch [27], two widelyused deep learning frameworks, MapD [32], a commonly-accepted GPU-powered database, and
+Faiss [16], a well-known library for similarity search and clustering of dense vectors.
+Under such circumstances, research on top-k sees a trend to migrate from traditional single- or
+multi-core processors to GPUs in order to make better use of the available computing power and to
+This paper is published at the 38th ACM International Conference on Supercomputing (ICS ’24).
+fit into these frameworks. A naı̈ve idea called “Sort & Choose” [3, 10, 34] is to sort the entire input
+and select the k elements from one end of the sorted array. Although there are fast GPU sorting
+algorithms such as Radix Sort [22, 35] and Bitonic Sort [6, 28], this still requires much more work
+than necessary, especially when k is much smaller than the input length n. There are also attempts
+to directly adapt the priority queue to GPUs, i.e., maintaining per-thread priority queues to find
+local top-k, and performing a final reduction across all threads to get the global top-k. However,
+per-thread priority queues suffer from thread divergence due to the highly data-dependent thread
+execution path [34], which should always be avoided in the Single-Instruction Multiple-Thread
+(SIMT) architecture of GPUs.
+For massively parallel hardware like GPUs, merge-based algorithms are often good choices.
+There is practical work combining the priority queue and Bitonic Sort to build fast GPU top-k [16].
+Besides, k-selection is also a reasonable starting point for top-k, and as the duality of Bitonic Sort,
+Bitonic Select ranks a qualified candidate on GPUs [34]. However, the scalability of both these
+merge-based methods is limited by a restricted upper bound on k, typically 512 or 1024, because the
+O(k) sorting and merging utility must entirely reside in the fast but size-limited on-chip memory.
+Such constraints are problematic for real-world applications, such as the k-nearest neighbors
+(KNN) operation in dense vector databases [16], where a k up to several thousand is useful in largescale scenarios, including e-commerce recommendation systems. Another illustration involves LLM
+inference engines. For each token generated by the model, the final sampling step often involves
+selecting the k tokens with the highest probabilities from the whole vocabulary [18, 38]. Both large
+and small k values have their place [15], and real-world LLM services must tolerate k values up to
+the vocabulary size which can reach 100k for models like GPT-4 [26]. LLM inference engines such
+as vLLM [20] commonly adopt “Sort & Choose” as a fallback. However, our performance profiling
+of a typical inference engine using CUB sort [23] indicates that sorting alone can consume as much
+as 28.9% of the total execution time when serving a model with 7 billion parameters on a single
+NVIDIA A10 GPU – a significant bottleneck.
+Apart from the merge-based Bitonic Select, distribution-based methods are also promising, such
+as Radix Select [3,40] and Bucket Select [3,4], inspired by Radix Sort and Bucket Sort, respectively.
+They divide the input into subsets called bins or buckets, and quickly reduce the problem size by
+focusing only on the bin of the kth element, iteration by iteration. The number of bins is a constant
+value, so all the bins can reside in on-chip memory of any appropriate size, allowing arbitrary k ≤ n.
+However, if n is too large to fit in on-chip memory, the input elements themselves must reside in
+larger off-chip memory, and it degrades performance to access off-chip memory every iteration.
+Moreover, Radix Select is vulnerable to skewed input distributions, and as for Bucket Select, it
+relies on the predetermined minimum and maximum values of the input which adds overhead.
+On the other hand, the need for batch queries must be taken into account, for batching is key
+to achieving high throughput in real-world applications [17,19]. A lack of batch query optimization
+can result in excessive kernel launch overhead and suboptimal resource utilization. Additionally,
+batch queries often involve concatenating multiple input arrays with varying lengths, which may
+violate address alignment assumptions and consequently reduce memory bandwidth on GPUs.
+To implement efficient GPU top-k without compromising scalability and robustness, we introduce a massively parallel radix top-k algorithm that not only supports much greater k than the
+prior art, but also preserves high efficiency for large k and input lengths, regardless of the batch
+size. Based on Radix Select, our method features a carefully designed optimization framework
+aiming at maximizing memory bandwidth and resource utilization in both batch and non-batch
+scenarios. Furthermore, for robustness concerns, we design a scaling technique to overcome the
+2
+inherent vulnerability of Radix Select with respect to adversarial input distributions.
+In summary, we claim the following contributions.
+• We optimize the off-chip memory access for radix top-k with a set of optimizations including
+hierarchical atomics and flush-efficient write buffer, which empowers our method to outperform the prior art by up to a factor of 2.5 for non-batch queries.
+• We propose a set of optimizations targeting batch queries, including task rescheduling and
+offset padding, which further speed up our method by up to a factor of 4.8 for batch queries.
+• We analyze the impact of adversarial input distributions, propose a lightweight refinement to
+improve robustness, and demonstrate its effectiveness with experiments.
+The rest of the paper is organized as follows. Section 2 presents the background and our
+motivation. Section 3 details our optimization framework which improves memory bandwidth and
+resource utilization for higher scalability. Section 4 covers a discussion on input data distribution
+and robustness, as well as our refinement against adversarial distributions. Section 5 evaluates the
+performance of this work in various scenarios. Section 6 briefly reviews related work, and finally,
+Section 7 concludes this paper.
+2
+Background and Motivation
+2.1
+GPU Programming Model
+NVIDIA GPUs and the CUDA toolkit [25] make one of the common choices for general-purpose
+GPU programming. This section briefly introduces some basic concepts of the CUDA GPU programming model [24] we exploit in our work.
+2.1.1
+Thread Hierarchy
+A function, also known as a kernel, is executed in parallel by multiple GPU threads in the SingleInstruction Multiple-Thread (SIMT) model. A GPU has hundreds of Streaming Multiprocessors
+(SMs), each containing numerous cores. To map threads to hardware, threads are organized into
+a hierarchy. The innermost level called warp is a handful of consecutive threads, typically 32,
+executing the same instruction simultaneously. Consecutive warps of threads are grouped into a
+block, and all threads in a block execute on the same SM. Blocks are further grouped into a grid
+and are automatically scheduled by the hardware.
+2.1.2
+Memory Hierarchy
+The highest level of the memory hierarchy is the thread-local registers. CUDA provides warp
+primitives to exchange register data between threads within a warp. Threads in the same block
+share a high-speed on-chip shared memory (SMEM) of relatively limited capacity, which is useful for
+inter-warp but intra-block communication. Registers and SMEM are both SM on-chip resources,
+while the off-chip VRAM, called global memory (GMEM), is shared by all SMs as well as all
+blocks. Generally, inter-block communication uses global memory. Global memory provides much
+3
+lower bandwidth than shared memory, but its capacity is orders of magnitude larger than on-chip
+memory. The on-chip L2 cache helps speed up global memory access.
+2.1.3
+Global Memory Access Tricks
+Several generic optimizations help improve global memory bandwidth. One trick is called coalesced
+memory access pattern [13], where threads within a warp access successive memory addresses
+simultaneously to improve bandwidth. Another called packed data type helps save the amortized
+overhead of memory access. For example, 4 consecutive 8-bit integers can be loaded with only 1
+memory load instruction by treating them as a 32-bit integer, as long as the address of the first
+8-bit integer is 4-byte aligned. The maximum size supported by a single memory access instruction
+on NVIDIA GPUs is 16 bytes.
+2.2
+2.2.1
+GPU Top-K Algorithms
+Merge-Based Priority Queue
+Although the traditional priority queue implies poor data parallelism, a subtly designed mergebased priority queue, called Warp Select [16], becomes a state-of-the-art GPU top-k algorithm.
+Utilizing a single warp, each thread maintains a sorted thread queue, and all threads together
+maintain a sorted warp queue whose elements are smaller than those in the thread queues, making
+the entire data structure a parallel min-heap. The main idea is to filter inputs with thread queues
+before updating them to the warp queue with Odd-Size Sort, a merge-based sorting algorithm
+derived from Bitonic Sort [6, 28]. However, as the input length n increases, it suffers from low
+parallelism because it employs only one warp to parse the entire input.
+Block Select [40] improves parallelism by organizing 2 – 4 warps into a block with the help
+of shared memory to deal with an input array. It further derives Multi-Block Select, or Grid
+Select, which coordinates multiple blocks via global memory to further improve parallelism for
+even larger inputs. However, it requires tuning as a hyper-parameter the number of elements
+parsed by each block, to find an optimum between overall parallelism and per-block utilization. We
+find this method sensitive to this hyper-parameter in practice, especially when k is large, which
+hurts usability.
+Apart from parallelism concerns, another major drawback is that k is limited by the size of the
+register file and the SMEM, since the high performance of these merge-based methods relies on
+keeping the O(k)-sized sorting network entirely on chip for high bandwidth. Both Warp Select and
+Block Select are implemented as building blocks in Faiss [16] which requires k to be no larger than
+1024 or 2048.
+2.2.2
+Merge-Based Selection
+Top-k can be regarded as a variant of k-selection, which is usually the dual of sorting. Another
+state-of-the-art GPU top-k algorithms, Bitonic Select [34], is derived from Bitonic Sort [6, 28].
+Instead of sorting the entire input, Bitonic Select only needs to generate sorted runs of length k,
+saving a lot of resources. These sequences are finally merged to produce a single sorted array of
+length k, i.e., the top-k output. Unfortunately, as a merge-based algorithm, Bitonic Select suffers
+4
+from the same limitation on k as the merge-based priority queues in Section 2.2.1 due to the on-chip
+sorting network of size O(k).
+2.2.3
+Distribution Selection
+Distribution selection algorithms such as Radix Select [3, 40] and Bucket Select [3, 4] differ from
+merge-based selection in that they only consume a constant amount of on-chip resources to keep
+track of a histogram that records the number of elements falling into each bin or bucket, allowing
+them to tolerate a much larger k. Only the bin containing the kth element is passed to the next
+iteration. In this way, the problem size will be quickly reduced if only a few elements share the
+same bin with the kth element. Unlike Bitonic Select which outputs all top-k elements, distribution
+selection only finds the kth element, namely the pivot. It is necessary to apply a filter to the input
+array to find all elements greater or less than the pivot [40].
+The problem is that multiple blocks are required for better parallelism when the input size n is
+large, in which case the histogram and other intermediate states must be stored in a workspace in
+off-chip global memory for inter-block communication, and this can be troublesome and expensive.
+Besides, the performance degrades when the inputs follow skewed distributions, because the target
+bin may contain a large fraction of the input elements.
+2.3
+Motivation and Challenges
+Our goal is to develop a scalable GPU top-k algorithm that supports sufficiently large k and input
+length n, while maintaining high efficiency in both batch and non-batch scenarios. We find Radix
+Select to be a promising candidate, for it has no inherent flaw that prevents k from increasing,
+unlike the merge-based methods mentioned before. In this section, we first present an overview of
+the radix top-k algorithm, and then discuss the challenges we face to achieve our goal.
+2.3.1
+Overview of Radix Top-K
+Algorithm 1 presents (GPU) radix top-k with two phases: ➊ finding the pivot, i.e., the kth element,
+in the Radix Select phase; ➋ filtering out top-k elements from the original inputs with the pivot
+as a cutoff in the Filter phase. The workflow is shown in Figure 1.
+Input array
+(candidates)
+➊ Radix Select phase
+No
+With next digit
+Find pivot?
+➋ Filter phase
+Filter input
+with pivot
+Compute
+histogram
+Find target
+bin and new 𝑘
+Yes
+Select
+candidates
+Output
+Figure 1: Workflow of radix top-k
+The whole process involves four subroutines:
+5
+Algorithm 1: Radix top-k for a single input array
+Input : Array X of size n, integer k > 0, digit width d > 0
+Output: Array Y of size k containing top-k of X
+1 // Digit for the target bin is [low, high)
+2 high ← bit width of the element in X;
+3 low ← high − d;
+4 candidates ← X ;
+5 // Phase 1:
+Radix Select
+6 while | candidates | > 1 and high > 0 do
+7
+histogram ← countBin(candidates, low, high);
+8
+bin, k ← selectBin(histogram, k);
+9
+candidates ← selectCandidate(candidates, bin);
+10
+// Move towards the next digit
+11
+high ← high − d;
+12
+low ← max(low − d, 0);
+13 end
+14 // Phase 2:
+Filter
+15 pivot ← candidates [0] ;
+16 Y ← filter(X, pivot, k);
+// all inputs are candidates
+// distinct candidate
+• countBin computes the histogram where each bin records the number of elements that fall
+in it;
+• selectBin identifies the bin containing the pivot as well as the new k indicating the rank
+of the pivot in that bin;
+• selectCandidate selects all elements belonging to the bin from the old candidates to
+produce new candidates;
+• filter identifies the output top-k elements from the original input with the pivot as a cutoff.
+Intermediate states such as histogram and candidates are stored in the workspace in global
+memory. At the beginning of phase ➋, there must be only one distinct element in the candidates,
+which is the pivot. The final output is not sorted by nature, so extra sorting may be required
+according to the application.
+The digit width is d, and the number of bins equals the number of distinct digits, i.e., the radix
+r = 2d . We assume Most Significant Digit (MSD) Radix Select [3, 35]. Each pass only focuses on
+the bin containing the pivot, and only 1/2d of the elements are expected to present at the next
+pass given uniformly distributed inputs. A larger d implies a faster decrease in the problem size,
+possibly fewer phase ➊ iterations. The digit width can be extended to 8 bits or even further [40].
+2.3.2
+Challenges of GPU Radix Top-K
+Vanilla Algorithm 1 encounters two challenges on GPUs.
+Global memory access. Among the four subroutines, it is standard procedure [3, 22, 35] for
+selectBin to find the bin with a parallel prefix scan over the histogram. However, the other
+three are more challenging because they write to possibly variable-length arrays in global memory,
+which require multiple blocks to improve parallelism and may encounter conflicts. Early literature
+on Radix Sort suggests allocating many copies of the workspace in global memory to avoid write
+6
+conflicts [22]. A large-scale reduction is required to merge these copies, and a huge number of global
+memory accesses can become a bottleneck. Atomic operations shed new light on this problem [40],
+with which blocks sharing the same global workspace can easily resolve conflicts, eliminating the
+extra copies of workspace in global memory as well as the number of global memory accesses.
+However, a new issue arises in that each thread can issue O(n) atomics, and busy global atomics
+drastically degrade bandwidth. To the best of our knowledge, this issue lacks discussion in typical
+GPU-parallel algorithms, as they neither rely as heavily on atomics as radix top-k nor recognize it
+as a bottleneck.
+Batch query elasticity. Algorithm 1 is not a natural fit for batch queries. Apart from simply
+running tasks one by one, another common solution on GPUs to deal with a batch query containing
+B tasks is to start B folds of thread blocks, one fold per task, and leave the block scheduling to
+hardware. However, this does not work as ideally for GPU radix top-k as it does for typical GPU
+algorithms including the matrix multiplication where the workload keeps steady throughout the
+whole process. Instead, the problem size of radix top-k may be greatly reduced in the latter stages
+of each task, keeping only a small portion of SMs busy, resulting in low overall resource utilization.
+Additionally, as mentioned above, radix top-k makes heavy use of global memory access, but
+concatenated inputs may violate memory alignment assumptions and prohibit some memory access
+optimizations.
+3
+Optimization Framework
+To address the challenges above, we design an optimization framework with which we build a
+scalable GPU radix top-k that achieves a high efficiency for large k and large input length n,
+regardless of batched or non-batched queries.
+Batch query
+optimizations
+Input arrays
+(candidates)
+Task
+rescheduling
+Offset
+padding
+Scaling
+Partitions
+Robustness
+refinement
+With next digit
+Global memory
+access optimizations
+Hierarchical
+atomics
+Compute
+histogram
+Flush-efficient
+write buffer
+Output
+Select
+candidates
+Yes
+Filter input
+with pivot
+Find pivot?
+Find target
+bin and new 𝑘
+No
+Figure 2: Overview of our optimization framework
+As shown in Figure 2, our framework consists of two sets of optimizations for global memory
+access and batch queries, respectively. The optimizations are primarily guided by three common
+principles in performance optimization [14, 24]:
+7
+1. constructing a hierarchy to balance capacity and speed;
+2. aggregating operations to reduce amortized overhead;
+3. rescheduling and overlapping to hide latency and stalls.
+In addition to the two groups of optimizations, we propose a robustness refinement by adaptively
+scaling the input elements to improve performance given adversarial input distributions. We highlight our contributions in bold in Figure 2.
+3.1
+3.1.1
+Global Memory Access Optimizations
+Hierarchical Atomics
+This optimization is guided by principle (1), built atop the CUDA memory and thread hierarchies.
+The discussion below takes countBin as an example, while it also applies to selectCandidate and
+filter.
+template < typename T , int BLOCK , int LOW , int HIGH >
+__global__ void countBin ( int * histogram ,
+3
+const T * candidates , int length ) {
+4
+constexpr int WIDTH = 1 << ( HIGH - LOW ) ;
+5
+// block - local histogram , zero - initialized
+6
+__shared__ int blockHist [ WIDTH ];
+7
+for ( int i = threadIdx . x ; i < WIDTH ; i += BLOCK )
+8
+blockHist [ i ] = 0;
+9
+__syncthreads () ;
+10
+// stage to block - local histogram
+11
+int tid = blockIdx . x * BLOCK + threadIdx . x ;
+12
+if ( tid < length ) {
+13
+int bin = getDigit < LOW , HIGH >( candidates [ tid ]) ;
+14
+// this is further optimized to warp primitives
+15
+// and block atomics by compilers
+16
+atomicAdd ( blockHist + bin , 1) ;
+17
+}
+18
+__syncthreads () ;
+19
+// merge into global histogram
+20
+for ( int i = threadIdx . x ; i < WIDTH ; i += BLOCK )
+21
+if ( blockHist [ i ] > 0)
+22
+// global atomics
+23
+atomicAdd ( histogram + i , blockHist [ i ]) ;
+24 }
+1
+2
+Figure 3: CUDA pseudo-code for countBin kernel
+The pseudo-code for the optimized countBin is shown in Figure 3. Instead of each thread
+directly maintaining the histogram in the global memory, thread blocks maintain in SMEM their
+local histograms of the elements assigned to this block. In this way, the global histogram is
+distributed to all blocks, and whenever a block finishes, its local “shard” is merged into the global
+histogram with only a constant number of global atomics. A block-local histogram contains r = 2d
+bins, regardless of k.
+Threads within a block still need atomics to update the block-local histogram, but they use
+cheaper block atomics with fewer side effects. Further, a warp can aggregate its block atomics with
+8
+warp primitives1 , reducing the impact of atomics to a greater extent [2]. A comparison between
+different levels of the atomic hierarchy is shown in Table 1.
+Table 1: Levels of the atomic operation hierarchy
+Level of atomics
+Warp
+Block
+Grid
+3.1.2
+Executor
+All threads within a warp (via warp primitives)
+One thread from each warp within a block
+One thread from each block within the grid
+Level of memory
+Registers
+Shared memory
+Global memory
+Cost
+Very low
+Low
+High
+Flush-Efficient Write Buffer
+To reuse thread blocks, when scanning a large array such as the input X or the candidates,
+the array is divided into partitions. A block is assigned multiple partitions and processes these
+partitions one at a time by looping over them. For simplicity, assume that each thread processes
+one element out of a partition, then the size of a partition equals the number of threads in a block,
+denoted by BLOCK.
+In selectCandidate and filter, each thread needs to filter elements from partitions and
+write them back to global memory. This usually involves a global counter indicating the next
+position where an element should be written, which needs to be updated with global atomics. The
+hierarchical atomics applies to this global counter. There is another problem: for each element
+to be written, a thread must perform the write immediately in order to move quickly to the
+subsequent partitions, resulting in busy and fragmented global memory writes that reduce the
+memory bandwidth.
+In fact, this is similar to the cache system in that whenever a dirty block is evicted, it must
+be written back to the main memory, but the cache cannot move on until the write is complete,
+resulting in high latency [14]. The cache system needs to hide latency, while we need to improve
+bandwidth, but we can still adopt the write buffer from it. Elements can be temporarily aggregated
+in the buffer, and threads perform a burst write when needed, which is more likely to achieve higher
+memory bandwidth. Naturally, this buffer resides in SMEM and is shared by all threads within
+the block.
+The remaining problem is to decide the size of this buffer to maximize the efficiency of the buffer
+flush. The maximum number of elements a block needs to write to the global memory is equal to
+the number of elements the block processes, which is proportional to the input size and can be very
+large. So we can only reserve a small buffer and flush it periodically before it overflows. A naı̈ve
+idea is to assign one slot to each thread, and the buffer capacity is BLOCK, which is also the size of
+a partition. In this way, after processing each partition, the buffer must be flushed if not empty,
+because the next partition can overflow the buffer at any time, even if there is only one element in
+the buffer now.
+In Figure 4, taking selectCandidate as an example, a better solution is to set the buffer
+capacity to 2 · BLOCK, and to flush the buffer only when the occupied size exceeds BLOCK, i.e., half
+of the capacity. A block consumes no more than BLOCK slots per pass when looping over partitions.
+As long as the occupied size at the end of a pass is less than BLOCK, the empty buffer is sufficient
+for the next pass.
+1
+The warp primitives are not shown in Figure 3, because the latest compilers can automatically replace them with
+warp primitives [2].
+9
+template < typename T , int BLOCK , int LOW , int HIGH >
+__global__ void selectCandidate ( T * candidatesOut ,
+3
+int * globalCount , const T * candidatesIn ,
+4
+int bin , int length ) {
+5
+// buffer capacity equals 2 * BLOCK
+6
+__shared__ T blockCache [2 * BLOCK ];
+7
+__shared__ int blockCount [1];
+8
+if ( threadIdx . x == 0) blockCount [0] = 0;
+9
+__syncthreads () ;
+10
+// reuse blocks and loop over partitions
+11
+int tid = blockIdx . x * BLOCK + threadIdx . x ;
+12
+int stride = gridDim . x * BLOCK ;
+13
+for ( int idx = tid ; idx < length ; idx += stride ) {
+14
+T data = candidatesIn [ idx ];
+15
+// buffer candidate in block shared memory
+16
+if ( bin == getDigit < LOW , HIGH >( data ) ) {
+17
+int pos = atomicAdd ( blockCount , 1) ;
+18
+blockCache [ pos ] = data ;
+19
+}
+20
+__syncthreads () ;
+21
+// write - back and flush buffer when necessary
+22
+int cnt = blockCount [0];
+23
+__syncthreads () ;
+24
+if ( cnt > BLOCK ) {
+25
+if ( threadIdx . x == 0)
+26
+blockCount [0] = atomicAdd ( globalCount , cnt ) ;
+27
+__syncthreads () ;
+28
+int base = blockCount [0];
+29
+__syncthreads () ;
+30
+// aggregated write - back , then reset buffer
+31
+for ( int pos = threadIdx . x ; pos < cnt ;
+32
+pos += BLOCK )
+33
+candidatesOut [ base + pos ] = blockCache [ pos ];
+34
+if ( threadIdx . x == 0) blockCount [0] = 0;
+35
+__syncthreads () ;
+36
+}
+37
+}
+38 }
+1
+2
+Figure 4: Pseudo-code for selectCandidate kernel
+Let GRID be the grid size, i.e., the number of blocks, and n be the size of the candidates. Using
+the buffer of capacity BLOCK, in the worst case, each block flushes every pass, and the number of
+flushes per block is bounded by
+l
+m
+n
+,
+(1)
+GRID · BLOCK
+i.e., the number of partitions assigned to each block. More precisely, suppose the inputs are
+uniformly distributed, i.e., an element falls into the target bin with probability 1/2d . Then the
+expected number of flushes per block per pass is
+ d
+BLOCK
+2 −1
+.
+1−
+2d
+10
+(2)
+0
+2
+Old candidates 12
+Bin
+3
+6
+8
+10
+12
+14
+16
+18
+5
+6
+10
+6
+11
+8
+11
+7
+12
+10
+7
+15
+8
+12
+9
+0
+0
+1
+1
+2
+1
+2
+2
+2
+1
+3
+2
+1
+3
+2
+3
+2
+0
+Iterations over
+partitions
+Write buffer
+4
+0
+Pass 0
+Pass 1
+Pass 2
+Block 0 Block 1 Block 2 Block 0 Block 1 Block 2 Block 0 Block 1 Block 2
+5
+6
+6
+5
+6
+6
+7
+6
+7
+Buffer flushes
+New candidates
+5
+6
+7
+7
+6
+Inputs are unsigned 4-bit integers, with BLOCK = 2, GRID = 3, n = 18, d = 2, and bin=1. The buffer capacity is
+n
+2 · BLOCK = 4. The partition size is 2, and each block processes exactly GRID·BLOCK
+= 3 partitions, one partition
+per pass. Block 1 flushes the buffer at the end of pass 1, while a single final flush is sufficient for Block 0 and
+Block 2.
+Figure 5: Aggregated write-back with flush-efficient buffer
+Thus the expected number of all flushes per block is
+"
+ d
+BLOCK # l
+m
+2 −1
+n
+1−
+.
+GRID · BLOCK
+2d
+(3)
+For large input length n, BLOCK is typically selected to be sufficiently large, and the value of eq. (2)
+is close to 1 (e.g., when BLOCK = 1024 and d = 8, this value is about 0.98), which implies that
+eq. (1) is a tight upper bound of eq. (3).
+On the contrary, with the flush-efficient buffer of capacity 2·BLOCK, each flush at least aggregates
+BLOCK + 1 elements. Given uniformly distributed inputs, 1/2d of the BLOCK elements parsed by each
+block per pass are expected to fall into the target bin. Then the expected number of all flushes
+per block is bounded by
+l
+m
+BLOCK
+n
+(4)
+2d (BLOCK + 1) GRID · BLOCK
+m
+n
+1 l
+≈ d
+,
+(5)
+2 GRID · BLOCK
+which is reduced by about a factor of 2d compared with eq. (1), while the buffer capacity increases
+only by a factor of 2.
+Figure 5 gives an example of aggregated write-back to global memory where only one flush
+per block is sufficient. Such aggregated write-back not only obeys principle (2), but also fits well
+with the coalesced memory access pattern and the packed data type, further improving memory
+bandwidth.
+Under some circumstances, the number of flushes can be further reduced. The filter kernel
+is very similar to the selectCandidate kernel, except that filter returns a fixed-length array
+of exactly k elements.Taking advantage of the template metaprogramming, we design a series of
+specialized filter kernels targeting different sizes of k. Using the write buffer capacity as a
+template argument, an example of such specialization can be kernels with buffer capacities of 128,
+256, and so on. If k ≤ 128, the filter with buffer capacity 128 will be used. For very large k, we
+11
+also define a fallback kernel with the reusable buffer strategy described earlier. The advantage of
+a fixed-capacity buffer is that it needs to be flushed only once.
+3.2
+3.2.1
+Batch Query Optimizations
+Task Rescheduling
+The optimizations in Section 3.1 are sufficient for the non-batch query with only one input array.
+However, as mentioned in Section 2.3.2, due to the particular temporal dynamics of the radix
+top-k problem size, the goal of efficient batch queries requires more effort to improve the resource
+utilization in the latter stages of the Radix Select phase.
+Utilization
+Task 0
+Task 1
+Utilization
+Task 2
+time
+(a) before
+time
+(b) after
+Figure 6: Task rescheduling improves utilization
+As shown in Figure 6(a), for each task in a batch, the first iteration usually achieves a high
+utilization, while the following iterations require only a relatively small fraction of the computing
+power. Based on this observation and inspired by principle (3), we reschedule tasks as in Figure 6(b),
+grouping the first iterations of all tasks horizontally, and stacking each one of the subsequent
+iterations of all tasks vertically, i.e., the second iteration of all tasks running in parallel, and so on.
+In this way, following principle (2), we can further reuse thread blocks between stacked tasks by
+dividing partitions in both the input length dimension and the task index dimension, reducing the
+cost of kernel launches.
+3.2.2
+Offset Padding on Demand
+To save bandwidth, the input arrays of a batch query are often concatenated into a compact stridefree array, together with a much smaller array containing the start addresses, i.e., offsets, of each
+input. However, the length of each task varies and the offsets do not always align to some convenient
+bound for the packed data type, preventing the use of this trick. We propose a simple fix by leftpadding input array offsets on demand. If the size of the packed data type is PACKSIZE, we use
+the nearest PACKSIZE-aligned address to the left of the original start address as a surrogate. When
+loading packed elements from the global memory, the surrogate offset is used instead of the original
+offset. Only the first pack is aware of the padding, so we simply patch the thread whose global
+thread index on the input length dimension equals 0 to omit the leading padding. An example is
+given in Figure 7.
+12
+0
+2
+4
+Batch input 12
+0
+5
+6
+No padding 12
+0
+5
+6
+Memory load
+16B
+With padding 12
+Memory load
+0
+5
+16B
+6
+6
+10
+6
+8
+11
+8
+10
+11
+7
+12
+12
+10
+10
+10
+6
+11
+8
+11
+7
+12
+4B
+4B
+4B
+4B
+4B
+4B
+8B
+10
+6
+11
+8
+11
+7
+12
+4B
+4B 16B
+4B 16B
+14
+7
+15
+7
+15
+8B
+10
+16
+8
+12
+18
+9
+0
+20
+3
+12
+8
+12
+9
+0
+3
+12
+4B
+4B
+4B
+4B
+4B
+4B
+12
+9
+0
+3
+12
+7
+15
+8
+4B
+4B
+4B 16B 16B
+Four arrays of 32-bit integers are concatenated into a compact batch input, each containing 5 elements. Without
+padding, 15 global memory load transactions are required due to alignment restrictions. With on-demand offset
+padding, however, only 11 transactions are sufficient. The packed data type trick applies to every task and
+PACKSIZE is 16 bytes here. Highlighted 16-byte memory loads contain leading padding.
+Figure 7: On-demand padding saves memory transactions
+4
+Discussion on Distribution and Robustness
+The optimizations in Section 3 have ensured scalability and efficiency in most cases, but the vulnerability with respect to adversarial input distributions is still a nonnegligible concern. In this section,
+we will first discuss the input data distribution in real-world applications. Then, we will analyze
+the impact of adversarial distributions and propose an adaptive scaling technique to improve the
+robustness.
+4.1
+Data Distribution in Applications
+Two of the important applications of top-k include the vector database and the LLM inference.
+For the vector database, as mentioned in Section 1, a common scenario is the KNN query. As
+a preprocessing step, the base vectors are often clustered around several centroids. During the
+KNN query service, top-k parses the distances between pairs of multidimensional vectors in the
+same k-means cluster [16,31], and researchers have shown that these distances follow approximately
+normal distributions [29, 36], implying low skewness.
+For the LLM inference, top-k handles the discrete token sampling probability which is usually
+the softmax of model output scores over a vocabulary whose length is 100k to 150k [5, 26]. The
+distribution of the probability is rather diverse [15], where the so-called flat distribution is not
+rare. The flat distribution occurs when a number of tokens are similarly suitable for the next
+word, resulting in a distribution of low skewness. On the contrary, in the peaked distribution one
+or two tokens concentrate most of the probability mass, e.g., 0,8 or even 0.9, suggesting a nearly
+deterministic choice of the next token to be generated, while the probabilities of the other tokens are
+almost uniformly distributed within a narrow range. Soon we will show that the peaked distribution
+can be adversarial for radix top-k.
+4.2
+Robustness Analysis
+Radix-based methods have been known to be vulnerable to skewed distributions since their proposal.
+Treating inputs as bit strings, MSD radix top-k scans from the most significant end to the other
+with the digit width d as step size, and breaks whenever only one candidate corresponds to the digit
+to scan. Essentially, the speed of this algorithm depends on the number of Radix Select iterations.
+13
+If a large fraction of the inputs cluster near the pivot, i.e., the kth elements, many elements will
+share the same highest digits with it. Under such circumstances, in the early iterations, these
+elements will fall into the same bin as the pivot, preventing rapid reduction of the problem size.
+GPUs are mostly used for floating-point arithmetic. To analyze the robustness of radix top-k,
+we take the 32-bit floating point (FP32) as an example. IEEE-754 floating point, the most common
+layout of FP32, defines the most significant bit as the sign bit, the next 8 bits as the exponent, and
+the lower 23 bits as the fraction. We choose a 12-bit digit, so in the first pass, the digit contains
+the sign bit, all of the exponent bits, and the highest 3 fraction bits, as shown in Figure 8.
+Most significant 12-bit digit
+0
+1
+Sign
+2
+3
+4
+5
+6
+7
+8
+9
+10 11 12
+16
+Exponent
+24
+32
+Fraction
+Figure 8: Most significant 12-bit digit of FP32
+Consider an extreme case where all n input elements a0 , a1 , . . . , an fall into the same bin after
+the first pass, i.e., they share the same highest 12 bits. Then it satisfies that:
+1. they are of the same sign;
+2. they are of the same exponent, denoted h, and we have h = ⌊log2 |ai |⌋ for every ai ;
+3. for any two different keys ai and aj , we have
+|ai − aj | < 2h−3 = 2⌊log2 |ai |⌋−3 ,
+(6)
+because they share the highest 3 fraction bits representing 2h−1 , 2h−2 , and 2h−3 , respectively.
+This reveals the fact that the performance of radix top-k is NOT solely determined by the
+skewness of the input distribution. Instead, the choice of the digit width d, the data format, and
+the range of the inputs all play significant roles. For example, whatever the distribution, if the
+range of the FP32 inputs is [128.6, 128.7], then all the inputs will share the same sign bit which is
+0, the same exponent which is 7 (encoded as 0x86), and the same highest 3 fraction bits which are
+all 0. Given d = 12, it is easy to see that in the first iteration, all the inputs fall into the same bin,
+resulting in a highly adversarial case, even if the inputs simply follow a uniform distribution.
+This suggests that the peaked distribution in the LLM inference can be adversarial. As long as
+k is larger than one or two, i.e., the pivot does not belong to the most outstanding tokens, a lot of
+tokens may share the same bin with the pivot in the first iteration and degrade the performance.
+4.3
+Adaptive Scaling Technique
+Now that the source of the vulnerability is identified, we propose a lightweight and adaptive refinement for robustness by randomly drawing an element as from the input elements and then
+subtracting it from all elements, which adds little overhead. This technique is a kind of scaling,
+since floating points will adjust their exponents accordingly. After scaling, the upper bound of the
+distance between the adjusted ai and aj remains unchanged:
+|(ai − as ) − (aj − as )| = |ai − aj | < 2⌊log2 |ai |⌋−3 .
+14
+(7)
+But the threshold that ai − as and aj − as still cannot be distinguished in the first iteration now
+becomes
+|(ai − as ) − (aj − as )| < 2⌊log2 |ai −as |⌋−3 .
+(8)
+As long as |ai | > |ai − as |, it holds that
+2⌊log2 |ai |⌋−3 > 2⌊log2 |ai −as |⌋−3 ,
+(9)
+which means that the adjusted ai and aj are more likely to be distinguished in the first iteration
+of Radix Select.
+We justify the choice of as as follows. If the adversarial distribution is unimodal, the condition
+|ai | > |ai − as | can be easily satisfied. If it is bimodal, suppose one of the peaks is near the kth
+element, namely peak A, and the other peak B. The more elements cluster around peak A, the
+more the performance of radix top-k should have degraded, but the more likely it is that the as
+is near peak A, thus satisfying |ai | > |ai − as | for that peak. Even if as is chosen near peak B, at
+least peak B will be scattered in this iteration, and peak A will be most likely to be scattered in
+the next iteration. As the number of peaks continues to increase, the adversarial impact decreases
+inversely.
+5
+Evaluation
+5.1
+Methodology
+To better illustrate the advantages of our top-k query algorithm, we conduct the following experiments:
+1. varying k and input length for non-batch queries;
+2. varying k, input length, and batch size for batch queries;
+3. ablation study on optimizations;
+4. cases where k is up to a quantile;
+5. evaluating scaling technique on adversarial distributions.
+Experiments 1 – 3 evaluate our optimizations, experiment 4 evaluates the scalability when k =
+O(n), and experiment 5 evaluates our refinement on robustness. These experiments show that
+our algorithm remains efficient for very large k and input length n, for both non-batch and batch
+queries, and for either adversarial or non-adversarial distributions, proving its efficiency, scalability,
+and robustness.
+5.2
+Setup
+We compare this work with the following state-of-the-art methods mentioned in Sections 2.2.1
+and 2.2.2.
+• Bitonic Select (bitonic) [34]: we use the open-source codes by the original authors2 .
+2
+https://github.com/anilshanbhag/gpu-topk
+15
+• Priority queue with Block Select (PQ-block) [16]: we use the open-source codes by Faiss3 .
+• Priority queue with Grid Select (PQ-grid) [40]: we implement it by ourselves.
+Test programs are built with CUDA toolkit version 11.6. We run the experiments on a server
+running CentOS 7.4 with kernel version 4.9, equipped with the following hardware:
+• CPU: 2 × Intel Xeon Platinum 8163 @ 2.50 GHz (Skylake with 24 cores, 48 threads);
+• GPU: NVIDIA Tesla T4 @ 1.59 GHz with VRAM @ 5.00 GHz (Turing, driver version
+525.60.13).
+We use the FP32 data type in our evaluation. The results should not show substantial differences
+for other common data types such as 16-bit floating point (FP16) and brain floating point (bfloat16
+or BF16), because our radix-based method treats any data type as a bit string. Theoretically, our
+method should perform even better with these 16-bit types which are commonly used in the latest
+deep learning applications, since a shorter type implies fewer iterations.
+Some hyper-parameters such as the digit width d and the thread block size BLOCK are mentioned in our work. In real-life products, they should be tuned to meet business requirements and
+deployed hardware, while in our evaluation, we use a set of parameters showing good performance
+in representative test cases. Specifically, we choose d = 12 of which our hardware is capable. As
+for BLOCK, in general, it should be adjusted according to the input size. It should be noted that
+our method shows a stable performance with respect to reasonable choices of hyper-parameters.
+For a fair comparison, if not specified, outputs will be sorted and all results will include the
+sorting penalty in the following evaluation. In most cases, this cost only takes a negligible portion,
+e.g., 0.1% to 0.6% in Figure 11(b), of the total execution time of our method.
+5.3
+Optimization Results
+5.3.1
+Non-Batch Query
+To compare the performance of our proposed method with the state of the art in non-batch scenarios, we perform experiments on different combinations of k and input length n. The inputs
+are randomly sampled from the uniform distribution over [0, 1]. As mentioned in Section 2.2.2,
+Bitonic Select only supports k ≤ 512. The latest open-source implementation of PQ-block supports k ≤ 2048 on our platform. We do not evaluate PQ-grid for k ≥ 1024, yet its performance has
+already dropped to a rather low level when k = 512.
+The results are shown in Figure 9, where the y-axis is in logarithmic scale because PQ-block is
+orders of magnitude slower than the others. Our method outperforms all the others in terms of both
+efficiency and scalability, being the fastest in all test cases, and the only one capable of k > 2048. It
+gains increasing advantage as k and n getting larger, and as shown in Figure 10, when k = 512 and
+n = 229 , our method achieves up to 2.5× speedup over Bitonic Select, the second fastest method in
+nearly all cases. Moreover, the performance of this work remains incredibly stable as k increases,
+while the latency of the other methods increases rapidly. PQ-grid shows comparable performance
+only when k ≤ 128. PQ-block performs disappointingly for any n ≥ 221 because its parallelism is
+too low for such large inputs. For comparison, the evaluation of this scenario is limited to inputs
+no larger than 216 in the original paper [16].
+3
+https://github.com/facebookresearch/faiss
+16
+Figure 9: Latency (logarithmic scale) in ms for non-batch query, k and n are powers of 2, k from
+16 to 4096, n from 221 to 229
+Figure 10: Latency in ms for non-batch query, n = 229
+5.3.2
+Batch Query
+In the batch query evaluation, we omit PQ-grid because its latency is too much larger than the
+other methods, though it performs better than PQ-block in non-batch queries. This is mainly due
+to the choice of its hyper-parameter which requires careful tuning for any relatively large batch
+size. PQ-block supports batch queries by nature, while Bitonic Select does not, so we simply loop
+it over tasks. Although in practice the length of each task may be different in a batch query, in
+this section we use isometric tasks in every batch, because PQ-block requires so. This cancels the
+benefit of offset padding, but later we will measure its effect with an ablation study in Section 5.3.3.
+We arrange three sets of experiments, each varying one of k, the input length n of each task, and
+the batch size, with the other two factors fixed. The inputs follow the uniform distribution on [0, 1].
+The results are shown in Figure 11. Our method still performs the best in all test cases,
+achieving up to 4.8× speedup over PQ-block when n = 220 in Figure 11(a). Its latency also
+presents a satisfactory increasing rate as n and k increase.
+In Figure 11(c), our method outperforms the others though, its latency increases faster than
+that of PQ-block. The results suggest that our proposed method is best at the use cases where n
+is large and the batch size stays in a reasonable range. We justify this scenario by the fact that in
+the latest practical LLMs, the batch size almost always remains no larger than 8 or 16 due to the
+per-task memory pre-allocation [39], while n is often the vocabulary size which has reached 100k
+(nearly 217 ) for GPT-4 and keeps growing [26].
+17
+(b) batch size = 16, n = 222
+(a) batch size = 16, k = 512
+(c) n = 222 , k = 512
+Figure 11: Latency in ms for batch query
+5.3.3
+Ablation Study
+To measure the contribution of each optimization, we design an ablation study. Since it is hard
+to completely decouple the hierarchical atomics from the write buffer, we regard them as a single
+component labeled (1). The other two components are: (2) task rescheduling, and (3) offset
+padding. The baseline is a naı̈ve implementation following Algorithm 1. For each component, we
+evaluate its isolated variant which only applies this component to the baseline, and its exclude-one
+variant which applies all the other components to the baseline. The full variant includes all three
+components. We choose a representative scenario where the batch size is 16 and k = 2048. To
+present the effect of (3), we set the length of the first task to n = 220 − 1, and use n = 220 for the
+other tasks, so that their offsets are all odd and thus prohibit packed data type. The inputs follow
+the uniform distribution on [0, 1].
+The results are shown in Figure 12. Components (1) and (2) each considerably decrease the
+latency, while (3) has no effect by itself, because without (2), each task is regarded as a single
+non-batch query, which prevents the packed data type in order to avoid invalid memory address.
+However, it is counterintuitive that except-(1) and except-(3) are both worse than only-(2). Note
+that (1) improves global memory write but adds per-element overhead, while (3) improves global
+memory read but decreases the parallelism because each thread parses more elements. We can
+infer from the phenomenon that (2) provides the major part of the speedup in batch queries and
+the negative effect of (1) or (3) cancels its performance gain. Combining all components together,
+18
+The columns labeled “only” are the isolated variants, while the columns labeled “except” are the exclude-one
+variants.
+Figure 12: Ablation study results
+however, with more elements loaded by (3), the longer per-element computation pipeline required
+by (1) can overlap to hind latency. Thus the full variant shows the best performance.
+5.4
+Quantile Results
+To better illustrate the scalability of our proposed method with respect to k, we further evaluate
+three cases where k = O(n), including the percentile, the quartile, and the median. The batch
+size and the input length n are arranged the same as Figure 11(a). Since the prior art cannot
+support such large k, we simply compare the performance of our method in different settings, using
+a constant k = 512 as the baseline which is also the case in Figure 11(a).
+Figure 13: Latency in ms with different k = O(n), batch size = 16
+The results are shown in Figure 13, where the output sorting cost is excluded, because the
+output length is very large in these cases. In general, the execution time increases as k increases.
+When k is the median, the latency only increases by 50% compared with the baseline for n = 222 ,
+while the value of k has already increased 4096 times, implying great scalability with respect to k.
+19
+5.5
+Robustness Results
+To show the impact of adversarial distributions on radix top-k and the effect of our scaling technique
+against such impact, we design the following experiments. As analyzed in Section 4.2, we use
+uniform distributions with small ranges as representative adversarial distributions. We evaluate
+the performance with a fixed k = 512, varying the input length, with and without scaling, on
+inputs generated from two distributions: (1) all elements sampled from Uniform[0.6, 0.7], and (2)
+all elements sampled from Uniform[128.6, 128.7]. These two distributions differ from each other
+in that the elements in case (1) can still be distinguished by the most significant 12-bit digit,
+while all elements in case (2) share the same most significant digit, implying an adversarial input
+distribution.
+(a) Uniform[0.6, 0.7], ours only
+(b) Uniform[128.6, 128.7], ours only
+(c) Uniform[0.6, 0.7], all
+(d) Uniform[128.6, 128.7], all
+Figure 14: Latency in ms with and without scaling technique
+The results are shown in Figure 14. In both cases, scaling helps improve performance against
+adversarial distributions. In particular, in case (2) where the most significant digit cannot distinguish any two of the input keys, scaling improves the performance by up to a factor of 2.7. Besides,
+Figures 14(c) and 14(d) show that in both cases our method significantly outperforms the prior art,
+no matter with or without scaling. The other methods are insensitive to the input distribution,
+and with scaling, our method is also able to perform as well in case (2) as in case (1).
+According to the analysis in Section 4, the cases above are sufficient to illustrate the robustness
+of our method against adversarial distributions. However, to make the evaluation more thorough,
+we also conduct the same test on the Zipfian distribution, a commonly known skewed distribution.
+20
+(a) ours only, without scaling
+(b) comparison with the prior art
+Figure 15: Performance comparison on Zipfian distribution
+We sample inputs from a Zipfian distribution with skewness equal to 1.1. Figure 15(a) shows that
+the impact of Zipf(n, 1.1) distribution on our method is similar to Uniform[0.6, 0.7], far less adversarial than Uniform[128.6, 128.7]. Moreover, Figure 15(b) shows that our method still significantly
+outperforms the others with the Zipfian input distribution.
+We do not include bitonic in this section of the evaluation. Note that bitonic is insensitive to
+data distribution, so its performance in these cases should be the same as the cases with inputs
+following Uniform[0, 1]. Since our method with scaling performs as well in these cases as it does in
+Figure 11, the comparison between our method with scaling and bitonic should also be the same
+as Figure 11, which does not change the conclusions in this section.
+6
+Related Work
+6.1
+Parallel Sorting on GPUs
+Sorting and its derivatives are building blocks of practical GPU top-k algorithms. A number of GPU
+sorting algorithms have been studied in recent years [6, 7, 12, 22, 28, 33, 35], among which Bitonic
+Sort and Radix Sort are two representatives. Bitonic Sort [6, 28] works atop bitonic sequences,
+each consisting of two subsequences of the same length sorted in opposite directions. A bitonic
+sequence can be sorted in parallel by a sorting network. The vanilla Bitonic Sort can only deal
+with inputs of length equal to a power of 2 [6], while a virtual padding technique [28] extends it for
+arrays of arbitrary size. Similar to Radix Select, Radix Sort [22, 33, 35] scatters elements into bins,
+but this time every bin needs to be sorted and the output is the concatenation of all bins. Global
+memory access is also a problem, and to improve memory bandwidth, Hybrid Radix Sort performs
+block-local sort for bins whose sizes are small enough [35]. However, this does not help in Radix
+Select, because Radix Select uses a prefix sum to find the pivot instead of sorting any bin.
+6.2
+Workload Reduction for Top-K Selection
+As mentioned in Section 2.2.3, the key to distribution selection is to reduce the problem size by
+focusing on the bin containing the kth element. There is other work aimed at reducing the top-k
+workload in general scenarios. Dr. Top-K [10] is a delegate-centric system that helps reduce the
+21
+workload of GPU top-k including Radix Select, Bucket Select, and Bitonic Select, by dividing the
+input into sub-ranges and selecting the delegates from them. However, its benefit decays as k
+increases, while our proposed method is insensitive to k. External merge sort [8] targets even more
+enormous use cases where k is so large that the output will not fit in the primary memory. It is
+guided by histograms and uses a cutoff filter to help maintain a priority queue, thus reducing the
+size of the input to be sorted or written to secondary storage. The scopes of these methods are
+fundamentally different from ours.
+6.3
+Concurrent and Recent Work
+A concurrent but independent work on GPU top-k selection [41] extends the discussion in an earlier
+work [40], including Grid Select which is one of our baselines in Section 5. It proposes AIR Top-K,
+which also addresses optimizations and robustness of radix top-k, but in a completely different
+way than our work. We focus on optimizing individual kernels of radix top-k, while AIR TopK focuses on kernel fusion. As for robustness, we change the input data distribution with the
+help of our scaling technique, while AIR Top-K changes its buffering strategy depending on the
+distribution. Compared with the recent poster on scalable GPU radix top-k [21], this paper adds
+substantially new insights into data distribution and robustness as in Section 4, and includes a
+detailed introduction to real-world applications as well as more thorough experiments, especially
+for quantile scenarios and adversarial distributions.
+7
+Conclusion
+We present a scalable GPU top-k that is highly efficient for large k and huge input length regardless
+of batch size. Our carefully designed optimization framework consists of two sets of optimizations:
+the global memory access optimizations with hierarchical atomics and the flush-efficient write buffer,
+and the batch query optimizations with task rescheduling and on-demand offset padding. Experiments show that our method gains up to 2.5× speedup for non-batch queries and 4.8× for batch
+queries. Moreover, we address the impact of adversarial distributions with a lightweight scaling
+technique, which improves the performance by up to 2.7× on highly adversarial distributions. Taken
+together, these results confirm the efficiency, scalability, and robustness of our method.
+References
+[1] M. Abadi, P. Barham, J. Chen, Z. Chen, A. Davis, J. Dean, M. Devin, S. Ghemawat, G. Irving,
+M. Isard, M. Kudlur, J. Levenberg, R. Monga, S. Moore, D. G. Murray, B. Steiner, P. Tucker,
+V. Vasudevan, P. Warden, M. Wicke, Y. Yu, and X. Zheng, “TensorFlow: A system for largescale machine learning,” in Proceedings of the 12th USENIX Conference on Operating Systems
+Design and Implementation, ser. OSDI’16. USA: USENIX Association, 2016, pp. 265–283.
+[2] A. Adinets. (2014) CUDA pro tip: Optimized filtering with warp-aggregated atomics.
+NVIDIA. [Online]. Available: https://developer.nvidia.com/blog/cuda-pro-tip-optimizedfiltering-warp-aggregated-atomics/
+[3] T. Alabi, J. D. Blanchard, B. Gordon, and R. Steinbach, “Fast k -selection algorithms for
+graphics processing units,” ACM J. Exp. Algorithmics, vol. 17, 10 2012.
+22
+[4] D. C. S. Allison and M. T. Noga, “Selection by distributive partitioning,” Inf. Process. Lett.,
+vol. 11, no. 1, pp. 7–8, 1980.
+[5] J. Bai, S. Bai, Y. Chu, Z. Cui, K. Dang, X. Deng, Y. Fan, W. Ge, Y. Han, F. Huang, B. Hui,
+L. Ji, M. Li, J. Lin, R. Lin, D. Liu, G. Liu, C. Lu, K. Lu, J. Ma, R. Men, X. Ren, X. Ren,
+C. Tan, S. Tan, J. Tu, P. Wang, S. Wang, W. Wang, S. Wu, B. Xu, J. Xu, A. Yang, H. Yang,
+J. Yang, S. Yang, Y. Yao, B. Yu, H. Yuan, Z. Yuan, J. Zhang, X. Zhang, Y. Zhang, Z. Zhang,
+C. Zhou, J. Zhou, X. Zhou, and T. Zhu, “Qwen technical report,” 2023, arXiv:2309.16609.
+[6] K. E. Batcher, “Sorting networks and their applications,” in Proceedings of the April 30–May
+2, 1968, Spring Joint Computer Conference, ser. AFIPS ’68 (Spring). New York, NY, USA:
+Association for Computing Machinery, 1968, pp. 307–314.
+[7] M. Cho, D. Brand, R. Bordawekar, U. Finkler, V. Kulandaisamy, and R. Puri, “PARADIS:
+An efficient parallel algorithm for in-place radix sort,” Proc. VLDB Endow., vol. 8, no. 12, pp.
+1518–1529, aug 2015.
+[8] Y. Chronis, T. Do, G. Graefe, and K. Peters, “External merge sort for top-k queries: Eager
+input filtering guided by histograms,” in Proceedings of the 2020 ACM SIGMOD International
+Conference on Management of Data, ser. SIGMOD ’20. New York, NY, USA: Association
+for Computing Machinery, 2020, pp. 2423–2437.
+[9] A. Fan, M. Lewis, and Y. Dauphin, “Hierarchical neural story generation,” in Proceedings of
+the 56th Annual Meeting of the Association for Computational Linguistics (Volume 1: Long
+Papers), I. Gurevych and Y. Miyao, Eds. Melbourne, Australia: Association for Computational Linguistics, Jul. 2018, pp. 889–898.
+[10] A. Gaihre, D. Zheng, S. Weitze, L. Li, S. L. Song, C. Ding, X. S. Li, and H. Liu, “Dr. Topk: Delegate-centric top-k on GPUs,” in Proceedings of the International Conference for High
+Performance Computing, Networking, Storage and Analysis, ser. SC ’21. New York, NY,
+USA: Association for Computing Machinery, 2021.
+[11] M. Gokhale, J. Cohen, A. Yoo, W. M. Miller, A. Jacob, C. Ulmer, and R. Pearce, “Hardware
+technologies for high-performance data-intensive computing,” Computer, vol. 41, no. 4, pp.
+60–68, 2008.
+[12] N. Govindaraju, J. Gray, R. Kumar, and D. Manocha, “GPUTeraSort: High performance
+graphics co-processor sorting for large database management,” in Proceedings of the 2006
+ACM SIGMOD International Conference on Management of Data, ser. SIGMOD ’06. New
+York, NY, USA: Association for Computing Machinery, 2006, pp. 325–336.
+[13] M. Harris. (2013) How to access global memory efficiently in CUDA C/C++ kernels.
+NVIDIA. [Online]. Available: https://developer.nvidia.com/blog/how-access-global-memoryefficiently-cuda-c-kernels/
+[14] J. L. Hennessy and D. A. Patterson, Computer Architecture: A Quantitative Approach, 6th ed.
+San Francisco, CA, USA: Morgan Kaufmann Publishers Inc., 2017.
+[15] A. Holtzman, J. Buys, L. Du, M. Forbes, and Y. Choi, “The curious case of neural text degeneration,” in 8th International Conference on Learning Representations, ICLR 2020, Addis
+Ababa, Ethiopia, April 26-30, 2020. Virtual Only Conference: OpenReview.net, 2020, pp.
+3679 – 3694.
+23
+[16] J. Johnson, M. Douze, and H. Jégou, “Billion-scale similarity search with GPUs,” IEEE Transactions on Big Data, vol. 7, no. 3, pp. 535–547, 2019.
+[17] A. Kashi, P. Nayak, D. Kulkarni, A. Scheinberg, P. Lin, and H. Anzt, “Batched sparse iterative solvers on GPU for the collision operator for fusion plasma simulations,” in 2022 IEEE
+International Parallel and Distributed Processing Symposium, IPDPS 2022. Lyon, France:
+IEEE, May 30 – June 3 2022, pp. 157–167.
+[18] W. Kool, H. van Hoof, and M. Welling, “Stochastic beams and where to find them: The
+gumbel-top-k trick for sampling sequences without replacement,” in Proceedings of the 36th
+International Conference on Machine Learning, ser. Proceedings of Machine Learning Research, K. Chaudhuri and R. Salakhutdinov, Eds., vol. 97. Long Beach, CA, USA: PMLR,
+2019, pp. 3499–3508.
+[19] J. Kosaian, A. Phanishayee, M. Philipose, D. Dey, and R. Vinayak, “Boosting the throughput
+and accelerator utilization of specialized CNN inference beyond increasing batch size,” in
+Proceedings of the 38th International Conference on Machine Learning, ser. Proceedings of
+Machine Learning Research, M. Meila and T. Zhang, Eds., vol. 139. Virtual Event: PMLR,
+18–24 Jul 2021, pp. 5731–5741.
+[20] W. Kwon, Z. Li, S. Zhuang, Y. Sheng, L. Zheng, C. H. Yu, J. Gonzalez, H. Zhang, and I. Stoica,
+“Efficient memory management for large language model serving with pagedattention,” in
+Proceedings of the 29th Symposium on Operating Systems Principles, ser. SOSP ’23. New
+York, NY, USA: Association for Computing Machinery, 2023, pp. 611–626.
+[21] Y. Li, B. Zhou, J. Zhang, X. Wei, Y. Li, and Y. Chen, “Poster: Radik: Scalable radix
+top-k selection on gpus,” in Proceedings of the 29th ACM SIGPLAN Annual Symposium on
+Principles and Practice of Parallel Programming, ser. PPoPP ’24. New York, NY, USA:
+Association for Computing Machinery, 2024, pp. 472–474.
+[22] D. Merrill and A. Grimshaw, “High performance and scalable radix sorting: A case study of
+implementing dynamic parallelism for gpu computing,” Parallel Processing Letters, vol. 21,
+no. 02, pp. 245–272, 2011.
+[23] NVIDIA, CUB, NVIDIA, 2022. [Online]. Available: https://docs.nvidia.com/cuda/cub/index.
+html
+[24] NVIDIA, CUDA C++ Programming Guide, NVIDIA, 2024. [Online]. Available:
+//docs.nvidia.com/cuda/cuda-c-programming-guide/index.html
+https:
+[25] NVIDIA, CUDA Toolkit Documentation, NVIDIA, 2024. [Online]. Available:
+//docs.nvidia.com/cuda/
+https:
+[26] OpenAI. (2024) How to count tokens with tiktoken. OpenAI. [Online]. Available: https:
+//github.com/openai/openai-cookbook/blob/555bbc0d34cb6f1f0702e7e36b4bcc0d6d4697d8/
+examples/How to count tokens with tiktoken.ipynb
+[27] A. Paszke, S. Gross, F. Massa, A. Lerer, J. Bradbury, G. Chanan, T. Killeen, Z. Lin,
+N. Gimelshein, L. Antiga, A. Desmaison, A. Köpf, E. Yang, Z. DeVito, M. Raison, A. Tejani, S. Chilamkurthy, B. Steiner, L. Fang, J. Bai, and S. Chintala, “PyTorch: An imperative
+style, high-performance deep learning library,” in Proceedings of the 33rd International Conference on Neural Information Processing Systems. Red Hook, NY, USA: Curran Associates
+Inc., 2019, pp. 8024–8035.
+24
+[28] H. Peters, O. Schulz-Hildebrandt, and N. Luttenberger, “Fast in-place sorting with CUDA
+based on bitonic sort,” in Parallel Processing and Applied Mathematics, R. Wyrzykowski,
+J. Dongarra, K. Karczewski, and J. Wasniewski, Eds. Berlin, Heidelberg: Springer, 2010, pp.
+403–410.
+[29] J. Philip. (2007) The probability distribution of the distance between two random points in a
+box. KTH. [Online]. Available: https://people.kth.se/∼johanph/habc.pdf
+[30] A. Radford, J. Wu, R. Child, D. Luan, D. Amodei, I. Sutskever et al., “Language models are
+unsupervised multitask learners,” OpenAI blog, vol. 1, no. 8, p. 9, 2019.
+[31] R. Radu, I. Radulescu, C. Truica, E. S. Apostol, and M. Mocanu, “Clustering documents using
+the document to vector model for dimensionality reduction,” in IEEE International Conference
+on Automation, Quality and Testing, Robotics, AQTR 2020. Cluj-Napoca, Romania: IEEE,
+May 21 – 23 2020, pp. 1–6.
+[32] C. Root and T. Mostak, “MapD: A GPU-powered big data analytics and visualization platform,” in ACM SIGGRAPH 2016 Talks, ser. SIGGRAPH ’16. New York, NY, USA: Association for Computing Machinery, 2016.
+[33] N. Satish, M. Harris, and M. Garland, “Designing efficient sorting algorithms for manycore
+gpus,” in 2009 IEEE International Symposium on Parallel and Distributed Processing. Rome,
+Italy: IEEE, 2009, pp. 1–10.
+[34] A. Shanbhag, H. Pirk, and S. Madden, “Efficient top-k query processing on massively parallel
+hardware,” in Proceedings of the 2018 International Conference on Management of Data, ser.
+SIGMOD ’18. New York, NY, USA: Association for Computing Machinery, 2018, pp. 1557–
+1570.
+[35] E. Stehle and H.-A. Jacobsen, “A memory bandwidth-efficient hybrid radix sort on GPUs,” in
+Proceedings of the 2017 ACM International Conference on Management of Data, ser. SIGMOD
+’17. New York, NY, USA: Association for Computing Machinery, 2017, pp. 417–432.
+[36] B. Thirey and R. Hickman, “Distribution of euclidean distances between randomly distributed
+gaussian points in n-space,” 2015, arXiv:1508.02238.
+[37] J. S. Vetter, R. Brightwell, M. Gokhale, P. McCormick, R. Ross, J. Shalf, K. Antypas,
+D. Donofrio, A. Dubey, T. Humble, C. Schuman, B. Van Essen, S. Yoo, A. Aiken, D. Bernholdt,
+S. Byna, K. Cameron, F. Cappello, B. Chapman, A. Chien, M. Hall, R. Hartman-Baker, Z. Lan,
+M. Lang, J. Leidel, S. Li, R. Lucas, J. Mellor-Crummey, P. Peltz Jr., T. Peterka, M. Strout,
+and J. Wilke, “Extreme heterogeneity 2018: Productive computational science in the era of
+extreme heterogeneity - report for DOE ASCR basic research needs workshop on extreme
+heterogeneity,” US Department of Energy, Office of Science, Advanced Scientific Computing
+Research, United States, Tech. Rep., 2018.
+[38] L. Vilnis, Y. Zemlyanskiy, P. Murray, A. T. Passos, and S. Sanghai, “Arithmetic sampling:
+Parallel diverse decoding for large language models,” in Proceedings of the 40th International
+Conference on Machine Learning, ser. Proceedings of Machine Learning Research, A. Krause,
+E. Brunskill, K. Cho, B. Engelhardt, S. Sabato, and J. Scarlett, Eds., vol. 202. Honolulu, HI,
+USA: PMLR, 23–29 Jul 2023, pp. 35 120–35 136.
+25
+[39] G.-I. Yu, J. S. Jeong, G.-W. Kim, S. Kim, and B.-G. Chun, “Orca: A distributed serving
+system for Transformer-Based generative models,” in 16th USENIX Symposium on Operating
+Systems Design and Implementation (OSDI 22). Carlsbad, CA, USA: USENIX Association,
+Jul. 2022, pp. 521–538.
+[40] C. Zhang and Y. Wang. (2020) Accelerating top-k computation on GPU. NVIDIA. [Online].
+Available: https://live.nvidia.cn/gtc-od/attachments/CNS20315.pdf
+[41] J. Zhang, A. Naruse, X. Li, and Y. Wang, “Parallel top-k algorithms on gpu: A comprehensive
+study and new methods,” in Proceedings of the International Conference for High Performance
+Computing, Networking, Storage and Analysis, ser. SC ’23. New York, NY, USA: Association
+for Computing Machinery, 2023.
+26

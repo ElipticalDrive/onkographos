@@ -1,0 +1,312 @@
+LLM inference in C/C++. Contribute to GenerelSchwerz/llama.cpp development by creating an account on GitHub.
+
+kv-cache : spend the partial residency budget on the slowest link first by Piggidragon · Pull Request #68 · GenerelSchwerz/llama.cpp · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+Piggidragon
+commented
+Sep 3, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Overview
+Depends on #67. The base repository has no branch to target, so this branch includes the #67 commits. Merge #67 first.
+Builds on the residency PR. There, --kv-gpu-layers spreads round-robin over the owning devices, so each device gives up the same number of layers. That is the right default only when the devices are alike.
+A device-resident layer saves the host-to-device transfer it would otherwise cost every token, and that transfer costs most where the link is slowest. On an asymmetric pair the two links differ by a lot:
+```
+llama_pick_gpu_resident_layers: CUDA0: host-to-device 24.5 GB/s   (RTX 4070, gen4 x16)
+llama_pick_gpu_resident_layers: CUDA1: host-to-device  3.3 GB/s   (RTX 3060, gen3 x4)
+```
+This PR measures the host-to-device bandwidth once at startup, using the storage the cache is delivered from (pinned or pageable), and spends the budget on the slowest device first. Devices within 15% of each other stay in one group and keep the round-robin, so a symmetric machine sees no change.
+Memory budget
+The residency set is bounded by the free memory of each device. The first version of the bound kept only 1/8 of free memory back. The compute buffers and recurrent state allocated after the cache did not fit in that, so a request that reached the bound failed to start (failed to allocate compute pp buffers). It also sized layers with its own formula, which charged SWA layers the full context (about 85x too much for Gemma 4 at 131k).
+Now:
+With --kv-gpu-layers set, the context first builds the caches without KV storage and runs the existing size-only reserve (the path the fit dry run uses), which gives the compute buffer size of each device.
+In that pass each cache records the K/V tensors of the layers it owns, so the picker sizes the real tensors. SWA cell counts, DSV4, MLA, shared layers and the tensor split come from the caches, not from per-arch code.
+Budget per device = free - compute buffers - non-KV device state (recurrent) - free/8 margin for runtime pools.
+The fit dry run keeps attention KV on the host. Fit plans the weights, and residency uses the free memory that fit leaves.
+Not reserved: memory that other processes or a later context (draft/MTP) allocate.
+Testing
+Ordering, Qwen3.8-27B-UD-Q5_K_M, 15216-token prompt, -c 20480 -n 128 -ngl 99, f16 cache, -sm layer -nkvo --kv-cpu-pinned --recurrent-state-offload. 16 owned attention layers, 8 per GPU. "round-robin" is #67, "slowest first" is this PR.
+--kv-gpu-layers
+pp round-robin
+pp slowest first
+tg round-robin
+tg slowest first
+0
+611.67
+611.23
+4.34
+4.34
+2
+620.45
+627.17
+4.79
+5.20
+4
+629.41
+644.61
+5.35
+6.50
+8
+649.38
+979.28
+6.97
+12.97
+16 (all)
+979.95
+977.19
+17.77
+17.77
+At 8 layers, where the 3060 holds none of the host-resident cache, both orders use the same memory, but generation is +86% faster and prefill +51% faster.
+Memory bound, RTX 4070 + RTX 3060, 17k-token prompt:
+Model, context, request
+Before
+After
+Qwen3.8-27B Q5_K_M, 131k, kvgl 16, -fit off
+compute buffer out of memory on CUDA1
+6 layers, runs, 652/701 MiB free
+Qwen3.8-27B Q4_K_XL, 131k, kvgl 999, default fit
+-
+10 layers, runs, 794/605 MiB free
+Gemma 4 26B (iSWA), 131k, kvgl 999
+-
+all 30 layers, runs
+Nemotron-H 30B, 262k, kvgl 999
+-
+all 6 attention layers, runs
+test-llama-archs --test-kv-residency passes, with an added capacity case for memory the context reserves. These also pass: test-phase-aware-workspace, test-live-context-workspace, test-recurrent-state-rollback*, test-save-load-state and test-llama-archs -s 1.
+Not done here
+Deriving --attn-split or --tensor-split from the same measurement. It would change the reduction order for every multi-GPU user, so it waits until it has run on more than one machine.
+Retrying with fewer layers when an allocation still fails.
+Requirements
+I have read and agree with the contributing guidelines
+AI usage disclosure: YES - implemented by an agent on my instruction, see the Assisted-by: commit trailers.
+🤖 Generated with Claude Code
+https://claude.ai/code/session_01TrrQUGmn1qZsxKF3p9TvYh
+This was referenced Sep 3, 2026
+ggml-meta : split a host-resident KV cache by head
+#66
+Closed
+ggml-meta : split a host-resident KV cache by head
+#57
+Closed
+github-actions
+Bot
+added
+the
+testing
+label
+Sep 3, 2026
+GenerelSchwerz
+commented
+Sep 5, 2026
+Copy link
+Copy Markdown
+Owner
+Automated preliminary review by Codex; the repository owner plans a separate manual review.
+Verdict: FAIL.
+Blocking
+The current live-base synthetic merge does not compile at src/llama-model.cpp:2532: specialized_placement is undeclared. Compiler output from Linux x64, Linux ARM64, Windows ARM64, and WASM all reaches this diagnostic.
+llama_dev_h2d_bandwidth() always allocates its source with ggml_backend_dev_host_buffer_type() (src/llama-model.cpp:2245), while the real KV cache uses pageable CPU storage unless kv_cpu_pinned is enabled (src/llama-kv-cache.cpp:21; the default is false at src/llama-context.cpp:4077). The ranking therefore measures a different transfer path for the default configuration.
+The slow-link-first loop at src/llama-model.cpp:2338 spends every eligible layer on the slowest group before moving on, but considers neither device free memory nor each layer's actual KV size/layout, including SWA versus full-cache and MLA K-only cases. Allocation is attempted only later and fails outright at src/llama-kv-cache.cpp:382; there is no retry or redistribution, so this policy can turn an otherwise working configuration into a startup allocation failure.
+Will slow review
+The automatic multi-device placement policy at src/llama-model.cpp:2316 has no linked issue or design agreement. The added test at tests/test-llama-archs.cpp:1047 only proves one MTP layer leaves host storage; it does not cover asymmetric link ranking, default pageable storage, memory pressure, SWA/MLA, or fallback behavior. This PR is also stacked on kv-cache : resolve the partial KV residency set once for the model #67, which has a FAIL review verdict.
+Developmental progress
+Actual residency is now reconciled back into cparams.kv_gpu_layers at src/llama-model.cpp:2833, and MTP coverage was added at tests/test-llama-archs.cpp:1047. Those are useful fixes, but integration and policy correctness remain unacceptable.
+Reviewed head: fe9617ec9f46e775b6d6a1445ff60cfd6d5444c7
+Piggidragon
+added 2 commits
+September 6, 2026 01:34
+kv-cache : resolve the partial KV residency set once for the model
+…
+eacf736
+```
+--kv-gpu-layers was resolved inside each cache, so a cache built from several
+sub-caches (iSWA, DSA, DSV4, MSA) would have given each of them the full budget
+and was disabled for all of them. It also counted layers the attention cache does
+not own, so on a hybrid model most of the budget went to recurrent layers, and it
+took layers in layer order, which fills the device owning the first layers and
+leaves the free memory of the others unused.
+
+Resolve one set of layer indices for the whole model instead, from the layers the
+requesting context actually owns, and take them per owning device. An MTP context
+owns the nextn layers, which sit above the layers of the main context.
+
+Assisted-by: Claude Opus 5
+```
+kv-cache : pick the residency set from what the caches own and keep
+…
+fe498b7
+```
+The picker excluded every recurrent layer and counted its own choice as the result.
+Falcon H1 marks all of its layers recurrent yet caches all of them, so a request
+placed nothing; Nemotron H caches only the non-recurrent layers without an FFN, so
+part of the budget went to layers the cache then dropped, and the count still said
+they were resident, which can enable the attention compute offload for nothing.
+
+Ask the same ownership filter the hybrid cache uses, and report the layers the
+caches did place.
+
+Assisted-by: Claude Opus 5
+```
+Piggidragon
+force-pushed
+the
+mgpu/kv-residency-bandwidth
+branch
+from
+fe9617e to
+3c04a16
+Compare
+September 6, 2026 06:04
+Piggidragon
+added 4 commits
+September 7, 2026 21:50
+kv-cache : claim a picked residency layer once
+…
+5c9a74f
+```
+A cache built from several sub-caches placed the same layer in each of them.
+The residency tests get their own invocation instead of running in the arch sweep.
+
+Assisted-by: Claude Opus 5
+```
+kv-cache : spend the partial residency budget on the slowest link first
+…
+2acc150
+```
+A device-resident layer saves the host-to-device transfer it would otherwise cost
+every token, which is worth most where the link is slowest. Measure the bandwidth
+once at startup, through the same path the cache is delivered on, and take the
+layers of the slowest device first. Devices within 15 percent of each other stay
+one group and keep the round-robin, so their memory use stays even.
+
+Assisted-by: Claude Opus 5
+```
+kv-cache : bound the residency set by the free memory of each device
+…
+a4b51f2
+```
+The ranking measured a pinned source buffer while the cache uses pageable storage
+unless kv_cpu_pinned is set, so it timed a path the default configuration does not
+take. It also gave every eligible layer of the slowest device away without looking
+at the free memory of that device or at the size of the layer, and the cache has no
+fallback if its allocation then fails.
+
+Measure the storage the cache will use, and stop taking layers from a device before
+its reported free memory runs out.
+
+Assisted-by: Claude Opus 5
+```
+kv-cache : bound the residency set per device behind a meta device
+…
+3944f4e
+```
+A meta device reports the free memory of all its devices while a layer only
+takes its share from each, the layer estimate now errs high rather than low,
+and the link measurement is kept instead of re-run for every context.
+
+Assisted-by: Claude Opus 5
+```
+Piggidragon
+force-pushed
+the
+mgpu/kv-residency-bandwidth
+branch
+from
+3c04a16 to
+3944f4e
+Compare
+September 7, 2026 20:02
+kv-cache : preserve context ownership in partial KV placement
+…
+3f02d74
+```
+Refresh the PR against llama/dev. Fix router and nextn ownership, scope the sliding-window guard to owned layers, and strengthen placement tests and documentation.
+
+Assisted-by: Codex
+```
+GenerelSchwerz
+mentioned this pull request
+Sep 12, 2026
+kv-cache : resolve the partial KV residency set once for the model
+#67
+Open
+kv-cache : fix partial residency capacity accounting
+…
+cb357c2
+```
+Integrate the reviewed PR67 ownership fixes and size resident KV through the cache layout and backend allocation rules.
+
+Assisted-by: Codex
+```
+github-actions
+Bot
+added
+documentation
+Improvements or additions to documentation
+examples
+labels
+Sep 12, 2026
+Piggidragon
+added 2 commits
+September 13, 2026 22:30
+kv-cache : size partial residency from the real caches and compute bu…
+…
+b56425b
+```
+…ffers
+
+The residency budget ignored the compute buffers and recurrent state allocated after the cache, so a request that reached the free memory bound failed to allocate the compute buffers. Layer sizes also came from a separate formula that charged SWA layers the full context.
+
+Measure the compute buffers with a size-only reserve before the cache is created, record the tensors each cache owns in a pass without KV storage, and pick against the free memory minus both. The fit dry run keeps attention KV on the host.
+
+Assisted-by: Claude Opus 5
+Claude-Session: https://claude.ai/code/session_01TrrQUGmn1qZsxKF3p9TvYh
+```
+Merge llama/dev into mgpu/kv-residency-bandwidth
+…
+0cb1bc6
+```
+# Conflicts:
+#	tests/test-llama-archs.cpp
+```
+This was referenced Sep 17, 2026
+ggml-meta : split a host-resident KV cache by head
+Piggidragon/llama.cpp#5
+Open
+server : allow cache reuse for text-only prompts with mmproj loaded
+#60
+Closed
+ggml : report allocation failure from the meta buffer type
+#64
+Closed
+llama : split a tied output projection under split mode tensor
+#65
+Closed
+dflash : run DFlash2 under split mode tensor
+#89
+Closed
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+documentation
+Improvements or additions to documentation
+examples
+testing
+2 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

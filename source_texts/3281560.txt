@@ -1,0 +1,413 @@
+Babylon.js is a powerful, beautiful, simple, and open game and rendering engine packed into a friendly JavaScript framework. - Downsampled SphericalHarmonics Creation by kzhsw · Pull Request #18186 · BabylonJS/Babylon.js
+
+Downsampled SphericalHarmonics Creation by kzhsw · Pull Request #18186 · BabylonJS/Babylon.js · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+kzhsw
+commented
+Mar 27, 2026
+Copy link
+Copy Markdown
+Contributor
+Summary
+Reduce the CPU cost of SphericalPolynomial generation by reading from a lower mip level of the cubemap instead of the full-resolution mip 0. For the synchronous CPU-data path, apply a box-filter downsample before integration. The optimization is opt-in via a instance flag on BaseTexture, defaulting to 0 (current behavior preserved).
+Motivation
+CubeMapToSphericalPolynomialTools.ConvertCubeMapTextureToSphericalPolynomial is one of the most expensive synchronous CPU operations triggered during texture load (EquiRectangular and HDR). It iterates every texel of all 6 cubemap faces, performing per-texel atan2 (x4), gamma correction (Math.pow x3), SH basis evaluation (x9), and vector accumulation. For a 2048x2048 cubemap this is ~25 million texels and ~100 million atan2 calls.
+The GPU readback path compounds this: it calls flushFramebuffer() (pipeline stall) then readPixels on 6 full-resolution faces (384 MB for 2048 RGBA float), transferring data that will be reduced to 27 floats.
+The output — 3rd-order spherical harmonics (9 RGB coefficients) — has an angular resolution of ~90 degrees. A 32x32 or 64x64 cubemap face contains more than enough information to produce identical SH3 coefficients. Everything above ~16x16 per face is oversampling for this purpose.
+Quality Analysis
+SH band 2 (the highest band in 3rd-order) corresponds to angular features of ~90 degrees. The Nyquist criterion for band-2 SH requires roughly 6x6 samples per face. A 64x64 face provides 10x oversampling even after downsampling.
+Expected quality by target size:
+Target
+Samples per face
+vs. Nyquist
+Perceptual difference
+64
+4096
+~113x
+Imperceptible
+32
+1024
+~28x
+Imperceptible
+16
+256
+~7x
+Negligible, may show on extreme directional HDRIs
+8
+64
+~1.8x
+Noticeable on strong directional environments
+The default target of 64 is conservative. Aggressive users can lower it to 32 with no visible difference.
+The box filter introduces slight averaging versus point-sampling each texel, but this is beneficial: it suppresses high-frequency noise (bright point lights in HDRIs) that SH3 cannot represent anyway and that the existing MAX_HDRI_VALUE clamp was designed to mitigate.
+Migration / Backward Compatibility
+Default off: zero impact on existing users.
+Opt-in: BaseTexture._sphericalPolynomialTargetSize = 0 at app startup.
+No breaking API changes. The new instance properties and constructor arguments are additive with a default fallback.
+If a future major version wants to flip the default, that is a separate decision.
+Scope of Code Changes
+baseTexture.polynomial.ts
+Added _sphericalPolynomialTargetSize: number via module augmentation on BaseTexture
+Initialized to 0 on prototype (default = full resolution, no behavior change)
+cubeTexture.ts
+Added sphericalPolynomialTargetSize?: number to ICubeTextureCreationOptions
+Wired through constructor options handling
+envCubeTexture.ts
+Added sphericalPolynomialTargetSize = 0 constructor parameter
+Stores on instance; passes to ConvertCubeMapToSphericalPolynomial in the eager (HDR/EXR) path
+hdrCubeTexture.ts
+Added sphericalPolynomialTargetSize = 0 constructor parameter, passes through to EnvCubeTexture
+equiRectangularCubeTexture.ts
+Added sphericalPolynomialTargetSize = 0 constructor parameter, stores on instance
+Added side-effect import of baseTexture.polynomial
+cubemapToSphericalPolynomial.ts (main logic)
+GPU path (ConvertCubeMapTextureToSphericalPolynomial): reads texture._sphericalPolynomialTargetSize, if mipmaps available reads from computed mip level, otherwise falls back to CPU box-filter downsample after readback
+CPU path (ConvertCubeMapToSphericalPolynomial): accepts optional targetSize parameter, downsamples each face before integration
+_DownsampleFace: box-filter averaging helper, handles both Float32Array and Uint8Array
+_NearestPow2Floor: clamps non-pow-2 target sizes to nearest power-of-two (rounding down) — so passing e.g. 100 silently becomes 64
+Alternatives Considered
+Alternative
+Why not (for now)
+GPU Accelerated SH projection
+High impact but large change, engine-backend-specific (WebGL vs WebGPU). Good follow-up, orthogonal to this proposal.
+Web Worker offload
+Unblocks main thread but does not reduce total CPU cost. The readback stall remains. Complementary, not a replacement.
+Always skip polynomial, use irradiance texture
+Changes visual output for all users. Not backward compatible as a default.
+Accumulate directly into SP basis (TODO at line 137)
+Saves one conversion step but the loop cost is identical. Negligible speedup.
+Test and Benchmark
+Use this playground to compare performance and max diff after this against the default behavior:
+https://playground.babylonjs.com/#2FDQT5#3075
+Note that these times are only approximate, as the code includes several asynchronous tasks.
+Forum post
+https://forum.babylonjs.com/t/downsampled-sphericalharmonics-creation/62858
+kzhsw
+added 6 commits
+March 27, 2026 10:52
+Downsampled SphericalHarmonics Creation
+…
+2bf4af1
+```
+## Summary
+
+Reduce the CPU cost of `SphericalPolynomial` generation by reading from a lower mip level of the cubemap instead of the full-resolution mip 0. For the synchronous CPU-data path, apply a box-filter downsample before integration. The optimization is opt-in via a instance flag on `BaseTexture`, defaulting to `0` (current behavior preserved).
+
+## Motivation
+
+`CubeMapToSphericalPolynomialTools.ConvertCubeMapTextureToSphericalPolynomial` is one of the most expensive synchronous CPU operations triggered during texture load (EquiRectangular and HDR). It iterates every texel of all 6 cubemap faces, performing per-texel `atan2` (x4), gamma correction (`Math.pow` x3), SH basis evaluation (x9), and vector accumulation. For a 2048x2048 cubemap this is ~25 million texels and ~100 million `atan2` calls.
+
+The GPU readback path compounds this: it calls `flushFramebuffer()` (pipeline stall) then `readPixels` on 6 full-resolution faces (384 MB for 2048 RGBA float), transferring data that will be reduced to 27 floats.
+
+The output — 3rd-order spherical harmonics (9 RGB coefficients) — has an angular resolution of ~90 degrees. A 32x32 or 64x64 cubemap face contains more than enough information to produce identical SH3 coefficients. Everything above ~16x16 per face is oversampling for this purpose.
+
+## Quality Analysis
+
+SH band 2 (the highest band in 3rd-order) corresponds to angular features of ~90 degrees. The Nyquist criterion for band-2 SH requires roughly 6x6 samples per face. A 64x64 face provides 10x oversampling even after downsampling.
+
+Expected quality by target size:
+
+| Target | Samples per face | vs. Nyquist | Perceptual difference |
+|--------|-----------------|-------------|----------------------|
+| 64 | 4096 | ~113x | Imperceptible |
+| 32 | 1024 | ~28x | Imperceptible |
+| 16 | 256 | ~7x | Negligible, may show on extreme directional HDRIs |
+| 8 | 64 | ~1.8x | Noticeable on strong directional environments |
+
+The default target of 64 is conservative. Aggressive users can lower it to 32 with no visible difference.
+
+The box filter introduces slight averaging versus point-sampling each texel, but this is beneficial: it suppresses high-frequency noise (bright point lights in HDRIs) that SH3 cannot represent anyway and that the existing `MAX_HDRI_VALUE` clamp was designed to mitigate.
+
+## Migration / Backward Compatibility
+
+- **Default off**: zero impact on existing users.
+- **Opt-in**: `BaseTexture._sphericalPolynomialTargetSize = 0` at app startup.
+- No breaking API changes. The new instance properties and constructor arguments are additive with a default fallback.
+- If a future major version wants to flip the default, that is a separate decision.
+
+## Scope of Code Changes
+1. baseTexture.polynomial.ts
+
+- Added _sphericalPolynomialTargetSize: number via module augmentation on BaseTexture
+- Initialized to 0 on prototype (default = full resolution, no behavior change)
+
+2. cubeTexture.ts
+
+- Added sphericalPolynomialTargetSize?: number to ICubeTextureCreationOptions
+- Wired through constructor options handling
+
+3. envCubeTexture.ts
+
+- Added sphericalPolynomialTargetSize = 0 constructor parameter
+- Stores on instance; passes to ConvertCubeMapToSphericalPolynomial in the eager (HDR/EXR) path
+
+4. hdrCubeTexture.ts
+
+- Added sphericalPolynomialTargetSize = 0 constructor parameter, passes through to EnvCubeTexture
+
+5. equiRectangularCubeTexture.ts
+
+- Added sphericalPolynomialTargetSize = 0 constructor parameter, stores on instance
+- Added side-effect import of baseTexture.polynomial
+
+6. cubemapToSphericalPolynomial.ts (main logic)
+
+- GPU path (ConvertCubeMapTextureToSphericalPolynomial): reads texture._sphericalPolynomialTargetSize, if mipmaps available reads from computed mip level, otherwise falls back to CPU box-filter downsample after readback
+- CPU path (ConvertCubeMapToSphericalPolynomial): accepts optional targetSize parameter, downsamples each face before integration
+- _DownsampleFace: box-filter averaging helper, handles both Float32Array and Uint8Array
+- _NearestPow2Floor: clamps non-pow-2 target sizes to nearest power-of-two (rounding down) — so passing e.g. 100 silently becomes 64
+
+
+## Alternatives Considered
+
+| Alternative | Why not (for now) |
+|-------------|-------------------|
+| [GPU Accelerated SH projection](https://forum.babylonjs.com/t/gpu-sphericalharmonics-creation/62341) | High impact but large change, engine-backend-specific (WebGL vs WebGPU). Good follow-up, orthogonal to this proposal. |
+| Web Worker offload | Unblocks main thread but does not reduce total CPU cost. The readback stall remains. Complementary, not a replacement. |
+| Always skip polynomial, use irradiance texture | Changes visual output for all users. Not backward compatible as a default. |
+| Accumulate directly into SP basis (TODO at line 137) | Saves one conversion step but the loop cost is identical. Negligible speedup. |
+
+## Test and Benchmark
+
+Use this playground to compare performance and max diff after this against the default behavior:
+<https://playground.babylonjs.com/#2FDQT5#3075>
+Note that these times are only approximate, as the code includes several asynchronous tasks.
+```
+CubeMapToSphericalPolynomialTools: implement downsampling
+…
+8eeaf05
+```
+Added functionality for downsampling cubemap faces and improved performance in conversion to spherical polynomial.
+
+- GPU path (ConvertCubeMapTextureToSphericalPolynomial): reads texture._sphericalPolynomialTargetSize, if mipmaps available reads from computed mip level, otherwise falls back to CPU box-filter downsample after readback
+- CPU path (ConvertCubeMapToSphericalPolynomial): accepts optional targetSize parameter, downsamples each face before integration
+- _DownsampleFace: box-filter averaging helper, handles both Float32Array and Uint8Array
+- _NearestPow2Floor: clamps non-pow-2 target sizes to nearest power-of-two (rounding down) — so passing e.g. 100 silently becomes 64
+```
+Add sphericalPolynomialTargetSize to CubeTexture options
+…
+09f17cb
+```
+Added sphericalPolynomialTargetSize option to ICubeTextureCreationOptions interface and CubeTexture constructor.
+```
+Enhance EnvCubeTexture with sphericalPolynomialTargetSize
+…
+cf7e1da
+```
+Added sphericalPolynomialTargetSize = 0 constructor parameter
+Stores on instance; passes to ConvertCubeMapToSphericalPolynomial in the eager (HDR/EXR) path
+```
+Add sphericalPolynomialTargetSize to HDRCubeTexture
+…
+d0f26b4
+```
+Added sphericalPolynomialTargetSize = 0 constructor parameter, passes through to EnvCubeTexture.
+```
+Add sphericalPolynomialTargetSize to EquiRectangularCubeTexture
+…
+169bb49
+```
+Added sphericalPolynomialTargetSize = 0 constructor parameter, stores on instance
+Added side-effect import of baseTexture.polynomial
+```
+Popov72
+commented
+Mar 27, 2026
+Copy link
+Copy Markdown
+Contributor
+/azp run
+azure-pipelines
+Bot
+commented
+Mar 27, 2026
+Copy link
+Copy Markdown
+Azure Pipelines successfully started running 1 pipeline(s).
+bjsplat
+commented
+Mar 27, 2026
+Copy link
+Copy Markdown
+Collaborator
+Please make sure to label your PR with "bug", "new feature" or "breaking change" label(s).
+To prevent this PR from going to the changelog marked it with the "skip changelog" label.
+bjsplat
+commented
+Mar 27, 2026
+Copy link
+Copy Markdown
+Collaborator
+Snapshot stored with reference name:
+refs/pull/18186/merge
+Test environment:
+https://snapshots-cvgtc2eugrd3cgfd.z01.azurefd.net/refs/pull/18186/merge/index.html
+To test a playground add it to the URL, for example:
+https://snapshots-cvgtc2eugrd3cgfd.z01.azurefd.net/refs/pull/18186/merge/index.html#WGZLGJ#4600
+Links to test your changes to core in the published versions of the Babylon tools (does not contain changes you made to the tools themselves):
+https://playground.babylonjs.com/?snapshot=refs/pull/18186/merge
+https://sandbox.babylonjs.com/?snapshot=refs/pull/18186/merge
+https://gui.babylonjs.com/?snapshot=refs/pull/18186/merge
+https://nme.babylonjs.com/?snapshot=refs/pull/18186/merge
+To test the snapshot in the playground with a playground ID add it after the snapshot query string:
+https://playground.babylonjs.com/?snapshot=refs/pull/18186/merge#BCU1XR#0
+If you made changes to the sandbox or playground in this PR, additional comments will be generated soon containing links to the dev versions of those tools.
+bjsplat
+commented
+Mar 27, 2026
+Copy link
+Copy Markdown
+Collaborator
+Interaction tests
+https://snapshots-cvgtc2eugrd3cgfd.z01.azurefd.net/refs/pull/18186/merge/testResults/interactionplaywright/index.html
+bjsplat
+commented
+Mar 27, 2026
+Copy link
+Copy Markdown
+Collaborator
+WebGL2 visualization test reporter:
+https://snapshots-cvgtc2eugrd3cgfd.z01.azurefd.net/refs/pull/18186/merge/testResults/webgl2playwright/index.html
+bjsplat
+commented
+Mar 27, 2026
+Copy link
+Copy Markdown
+Collaborator
+Visualization tests for WebGPU
+https://snapshots-cvgtc2eugrd3cgfd.z01.azurefd.net/refs/pull/18186/merge/testResults/webgpuplaywright/index.html
+sebavan
+requested a review
+from Popov72
+March 27, 2026 13:16
+This comment was marked as duplicate.
+Sign in to view
+Sorry, something went wrong.
+Uh oh!
+There was an error while loading. Please reload this page.
+Popov72
+reviewed
+Mar 30, 2026
+View reviewed changes
+Popov72
+left a comment
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Code Review
+Thanks for the thorough PR description — the motivation, quality analysis, and alternatives section are excellent.
+Comment thread
+packages/dev/core/src/Misc/HighDynamicRange/cubemapToSphericalPolynomial.ts
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+Comment thread
+packages/dev/core/src/Misc/HighDynamicRange/cubemapToSphericalPolynomial.ts
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+Popov72
+added
+new feature
+optimizations
+labels
+Mar 30, 2026
+kzhsw
+and others
+added 2 commits
+March 31, 2026 10:25
+Fix mipmaps detection and non-power-of-two texture size
+…
+5e81ce6
+```
+If `texture._texture` is `null`, optional chaining yields `undefined`, and `undefined !== false` is `true` — so `hasMipmaps` becomes `true` even when no mipmaps exist. The code would then attempt `readPixels` at a non-zero mip level.
+
+For non-power-of-two source textures, `size >> mipLevel` may not match the actual GPU mip dimensions. Consider using the formula that matches GPU mip size calculation.
+
+Co-authored-by: Popov72 <github@evpopov.com>
+```
+Merge branch 'BabylonJS:master' into patch-3
+bae8cd3
+Popov72
+commented
+Mar 31, 2026
+Copy link
+Copy Markdown
+Contributor
+/azp run
+azure-pipelines
+Bot
+commented
+Mar 31, 2026
+Copy link
+Copy Markdown
+Azure Pipelines successfully started running 1 pipeline(s).
+Popov72
+approved these changes
+Mar 31, 2026
+View reviewed changes
+bjsplat
+commented
+Mar 31, 2026
+Copy link
+Copy Markdown
+Collaborator
+Reviewer - this PR has made changes to one or more package.json files.
+bjsplat
+commented
+Mar 31, 2026
+Copy link
+Copy Markdown
+Collaborator
+Interaction tests
+https://snapshots-cvgtc2eugrd3cgfd.z01.azurefd.net/refs/pull/18186/merge/testResults/interactionplaywright/index.html
+bjsplat
+commented
+Mar 31, 2026
+Copy link
+Copy Markdown
+Collaborator
+Visualization tests for WebGPU
+https://snapshots-cvgtc2eugrd3cgfd.z01.azurefd.net/refs/pull/18186/merge/testResults/webgpuplaywright/index.html
+bjsplat
+commented
+Mar 31, 2026
+Copy link
+Copy Markdown
+Collaborator
+WebGL2 visualization test reporter:
+https://snapshots-cvgtc2eugrd3cgfd.z01.azurefd.net/refs/pull/18186/merge/testResults/webgl2playwright/index.html
+deltakosh
+merged commit 33b2b14
+into
+BabylonJS:master
+Mar 31, 2026
+kzhsw
+deleted the
+patch-3
+branch
+April 1, 2026 01:35
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+new feature
+optimizations
+4 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

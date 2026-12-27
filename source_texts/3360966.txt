@@ -1,0 +1,414 @@
+Steve's Game Library — Rust game-building libraries for AI coding agents - Trace scene rays through the hardware path's baseline form (#23, PR 3) by stevepryde · Pull Request #188 · stevepryde/sgl
+
+Trace scene rays through the hardware path's baseline form (#23, PR 3) by stevepryde · Pull Request #188 · stevepryde/sgl · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+stevepryde
+commented
+Oct 5, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Owner
+Part of #23. This is PR 3 of the sequence in #174, the baseline hardware trace. It builds on PR 2 (#181), whose acceleration structures the scene's rays now trace. Hardware ray tracing stays off by default and in every preset (D-28). Tests and examples turn it on explicitly.
+Where it plugs in (AR-9)
+Stage order: no new stage. Prepare now prepares the frame's acceleration structures before it updates the ray instances, since the portable BVHs cover what the TLAS does not hold. The builds are still recorded after the deform pass. World-space reflections and the dynamic GI trace compose the ray function set of the path the frame's rays take, and on the hardware path they bind the TLAS in their group 3.
+Layers:
+shading: scene_rays_predicate.wgsl, scene_rays_walk.wgsl, scene_rays_portable.wgsl, scene_rays_hardware.wgsl, scene_rays_query_opaque.wgsl, RayQueryForm and ray_trace_root.
+scene: narrowed portable coverage, deforming entries, deformation edits.
+view: HardwareRays lent through FrameContext, HardwareRayTracing in the effective configuration, and TracePaths, a tracing stage's program, layout and group 3 for each path.
+stages: world reflections and dynamic GI.
+renderer: reporting only.
+Contracts touched: Ray source (predicate and walk split, one function set per root, deforming entries, deformed hit decode, portable coverage), Bind groups (the TLAS at group 3 binding 16 on the tracing stages' hardware path), Settings (Renderer::ray_tracing_in_effect, ray_tracing_error), and the dynamic GI pause rule.
+Deletes: nothing. The portable path stays as the fallback (AR-3).
+First step: the hardware vs CPU oracle test on Metal
+scene::rays::hardware_tests, on the owner's Mac (Apple M5, macOS 27, Metal, naga/wgpu 29.0.4):
+one_ray_meets_one_triangle (run alone first): one triangle, one ray, one dispatch. It passed in 2.2 s with no hang.
+hardware_rays_match_the_oracle: a small scene built, deformed and structured as a renderer's prepare builds it, traced through the hardware form's root via the ray harness (scene::rays::query). The oracle is a brute-force f64 one over world planes and edges with the predicate's rules: no BVH, no TLAS, no Moller-Trumbore solve.
+Content: a wall; a single-sided square seen from its back; a double-sided one seen from its back; a model whose blended square hides an opaque one; an all-blended model; a hidden group's square before an opaque one; a masked square (a predicate instance on the walk); a mirrored moving square; a moving square; an exactly tied pair both accept; a coplanar pair the single-sided rule splits; nested closed boxes traced from inside; and a deforming instance of an opaque and a masked square, horizontal at rest and turned upright by its joint.
+Functions: nearest under both side policies, visibility under both, moving-only nearest with and without a receiver, static-only visibility with an open end, with and without a receiver, and the decoded hit (distance, geometric and shading normals).
+Rays: about 2 100 in each of 9 batches: a camera grid, rays from inside the boxes, and rays from below.
+Runs: twice. Once at the device's limits, where the TLAS holds every opaque and deforming instance. Once with the TLAS held to 4 instances, where the walk covers the rest.
+Results: every ray the oracle decides matches; the oracle sets aside rays within 1e-4 of an edge, a cut-out boundary, an interval end or grazing. Exact ties are accepted either way. A tie the single-sided rule splits may skip to the hit behind it, the limitation the spec states. Each run takes under 3 s.
+Mutations: each was applied and reverted in one command, and each changed only shader logic, never ray-source, BVH or AS layout. Every one fails the test on the defect it names: accepting every committed hit; judging sides by world-space winding (the mirrored square); judging deforming hits at their rest pose; the moving-only function taking every kind; not composing the walk (the masked predicate instance); stepping past a rejected any-hit instead of restarting nearest (a nearer occluder skipped); decoding at the rest pose; ignoring the receiver.
+Behaviour verified: Metal ray queries via naga 29 behave as the design assumes. A single rayQueryProceed after initialisation gives the committed hit. The cull mask selects kinds. instance_custom_data, geometry_index, primitive_index and barycentrics (those of vertices 1 and 2) match the portable path's conventions.
+What changed
+WGSL (shading):
+scene_rays_walk.wgsl owns the kinds' bits (SCENE_KIND_*), which are also the TLAS instance masks, tied to Rust's MASK_STATIC/MASK_MOVING by the layout test. It also owns the one static-then-moving walk (scene_walk), which the portable function set and the hardware module's composition both call.
+scene_rays_predicate.wgsl: the one predicate, split so that its checks needing no solve (scene_accepts_triangle: receiver, group, blended) and the rest (scene_accepts_solved: interval and open end, side from object-space winding via scene_winding, cut-out) serve both paths, with ray validity and SCENE_SIDES_*.
+scene_rays_walk.wgsl: the portable traversal, whose Moller-Trumbore solve feeds the predicate.
+scene_rays_portable.wgsl: the portable function set.
+scene_rays_hardware.wgsl: the TLAS binding, the re-trace and the visibility ray's two steps, the composition with the walk over the instance BVHs of the same kinds, the per-ray budget SCENE_MOST_HARDWARE_STEPS (256), and the function set.
+scene_rays_query_opaque.wgsl: the baseline query and the hardware path's composition root. It forces opacity and proceeds once.
+scene_rays.wgsl: the hit decode reads positions, normals and tangents through the object record's deformed slot (scene_shown_position/scene_shown_frame). vertex_pull.wgsl shares the deformed readers.
+Visibility rays: any hit first, then nearest queries from the interval's start, stepping to the next f32 (at least the least normal) past each rejected hit.
+RayQueryForm::Baseline: derived by the renderer for every native backend. shading::ray_trace_root(form) picks the root a tracing pipeline composes. The Candidates variant lands with PR 7.
+Portable coverage: on a hardware-traced frame, the instance BVHs bound only the capture-visible, non-deforming instances the TLAS does not hold, and no all-blended model. The static BVH rebuilds when the set of static instances it covers changes, as well as after a static edit.
+Deforming instances: their entries are written as any instance's are. Their hits decode deformed. A capture-visible deforming instance's pose or deformation is now a Scene::deformation_edits edit, which wakes a converged dynamic GI volume only while the hardware path traces it.
+Effective configuration: HardwareRayTracing { Off, Unsupported, On(form) }. Renderer::ray_tracing_in_effect(&settings) and Renderer::ray_tracing_error() report the path: no ray queries, or no memory for the TLAS.
+Stages: world-space reflections and the dynamic GI trace keep their programs per path in view::trace_paths::TracePaths, with the TLAS appended to their group 3 on the hardware path. Each path's group 3 is cached (CachedGroup). On the hardware path it is keyed on a TLAS generation, which the scene changes whenever it replaces its TLAS (grown, or the structures freed and built again), since wgpu gives a TLAS binding no identity to compare. A group is therefore remade only when its TLAS or another of its entries changes, on paused dynamic GI frames too. The dynamic GI trace's group 3 now lives there rather than per volume.
+Examples: the dynamic GI example opts in with --hardware-ray-tracing and prints whether the hardware path was in effect. The streaming example's flag now traces too.
+Docs: CHANGELOG, package README (Hardware ray tracing, world-space reflections, deformation limits, dynamic GI pause), crates/sgl-3d/docs (settings row, features, consumer guide) and the roadmap status.
+Spec corrections (small, amended here)
+A deforming instance's entry is written as any instance's is (it was "while the hardware path is in effect"). Only the hardware path reads it. This spares rewriting every entry when the setting turns on; it costs one 80-byte entry upload per moved deforming instance on a traced frame.
+The baseline query forces opacity (RAY_FLAG_FORCE_OPAQUE), so one proceed ends the traversal on every backend. naga's MSL proceed returns true until terminated, so it is never looped on.
+RayQueryForm has only Baseline until the candidate form lands.
+The static BVH also rebuilds when the set of static instances it covers changes (Ray source row).
+The validation names the oracle actually used: f64 world planes and edges with the predicate's rules, the portable tests' technique. The spec had named geometry::obstructed_distance, which has no material rules.
+SCENE_MOST_HARDWARE_STEPS is set from steps counted on the GPU by an untracked instrumented build of the hardware module, not from the CPU oracle, whose brute force does not reach the examples' scale. The spec's budget wording now says so.
+Validation
+CARGO_BUILD_JOBS=3 bun scripts/tasks.ts check passed on the owner's Mac (Apple M5, macOS 27) at acd3137 (1194 native and WASM tests including GPU tests, and the browser lane). On the final head, 92b32f6, rebased onto 88f6de9 (Let a material keep its own light out of dynamic GI (#183) #186), the full check passes too: licence notices, fmt, clippy, 1194 native and WASM tests including GPU tests, and the browser lane. Clippy with diagnostics and the wasm32 build pass as well. On the GPU, the changed tests pass: the oracle test with the double-sided back face, and world reflections with the TLAS replaced between frames. A mutation that ignores the TLAS generation in the group-3 cache fails the latter ("the floor reflects the wall 1.1 km away").
+New GPU tests, each reported unsupported, never passed, where the adapter has no ray queries:
+The two oracle tests above.
+world_space_rays_on_the_hardware_path_reflect_deforming_instances: the hardware path reflects the 300 m wall as the portable path does, and a deforming wall in its place only on the hardware path. An instance added between the frames replaces the TLAS, so a group-3 cache that kept the old TLAS would show the moved wall.
+a_deformation_wakes_a_converged_volume_while_the_hardware_path_traces: the hardware path's converged light matches the portable path's within 0.02. A mutation where every query misses fails it, 0.50 against 0.57. A deformation wakes the volume only on the hardware path.
+the_renderer_reports_whether_the_hardware_path_traces: on a device without ray queries and on one with them.
+The existing scene::rays GPU tests (25) pass after the predicate and walk split.
+Measurements (RD-6)
+Owner's Mac (Apple M5, Metal, macOS 27), release builds, quiet GPU window. Each pair is compared only where the passes the path does not touch (TAA, opaque) match. Between runs the GPU clocked at two speeds, about 1.8× apart.
+Dynamic GI (dynamic_gi --timing --frames 300, 480×320, 8×5×8 probes, two moving boxes; median / p95 over the last 150 frames). Runs alternated portable, hardware, portable, hardware:
+path
+dynamic GI rays
+dynamic GI blend
+opaque (clock check)
+portable
+0.724 / 0.865 ms
+0.277 / 1.198 ms
+0.430 ms
+hardware, same clock
+0.148 / 0.177 ms
+0.287 / 0.329 ms
+0.469 ms
+portable (again)
+0.693 / 0.762 ms
+0.264 / 0.992 ms
+0.419 ms
+hardware, faster clock
+0.088 / 0.096 ms
+0.153 / 0.172 ms
+0.242 ms
+At the same clock, the dynamic GI trace is about 4.9× faster on the hardware path.
+World-space reflections, streaming example (streaming walk fly, 1920×1080, TAA, Crystal SSR full; 600 frames after stream-in; TAA 1.597 against 1.595 ms, so the clocks match):
+run
+world reflection rays, portable
+hardware
+GPU frame portable / hardware
+walk
+0.080 / 0.096 ms
+0.093 / 0.109 ms
+6.765 / 6.778 ms median
+fly
+0.075 / 0.101 ms
+0.094 / 0.134 ms
+6.474 / 6.665 ms median
+The streaming route traces no world-space rays, so these figures are the pass's fixed per-pixel cost. The terrain's roughness is 0.9 and the creatures' 0.6, above Crystal's 0.2 cutoff, and the water is a blended receiver, which world rays skip. The step counter recorded no ray. The hardware program costs 0.013–0.019 ms more per pass even so.
+World-space reflections on a world-ray workload. An untracked harness: the ssr example's 1 km glossy strip (roughness 0.1) with its posts and boxes, plus 60 moving boxes along it, Crystal SSR full plus world-space reflections, 960×540, the camera moving 1 m a frame. 120 frames a run, the first 8 dropped; runs alternated portable, hardware, portable, hardware. TAA was 0.408–0.412 ms in every run, so the clocks match:
+run
+world reflection rays (median / p95)
+GPU frame (median)
+portable
+0.372 / 0.471 ms
+2.453 ms
+hardware
+0.083 / 0.115 ms
+2.162 ms
+portable (again)
+0.374 / 0.463 ms
+2.430 ms
+hardware (again)
+0.084 / 0.117 ms
+2.172 ms
+On real world-ray work the hardware trace is about 4.5× faster, about 0.29 ms of a 2.4 ms frame. The harness is untracked, as PR 2's was. It is the ssr example with moving boxes, world-space reflections and the hardware flag added.
+Static-BVH ramp-in (streaming): the static BVH rebuilt exactly as often with hardware tracing on as off: 349 calls on walk, 430 on fly, each a static edit. Every new or remeshed chunk's BLAS is built in the frame it arrives under the 400 000-vertex budget (1.44 and 3.74 a frame), so no instance is pending at a traced frame and nothing ramps in. With the TLAS holding every chunk, the static BVH bounds nothing on the hardware path (0.0 µs a call, against 20.3 µs for all ~250 chunks on the portable path). A real ramp-in happens when a game turns the setting on with its world loaded. Estimated from the walk's figures (about 2 700 vertices a chunk, about 250 chunks), about 670 k vertices then build over two frames. The static BVH then rebuilds over at most the same instances, so it costs at most the portable path's 20 µs a frame for those frames. This ramp-in was not run itself, since the example cannot turn the setting on mid-run.
+Steps per ray (SCENE_MOST_HARDWARE_STEPS = 256), counted on the GPU by an untracked instrumented build:
+Dynamic GI example: every one of the 6.79 M probe and visibility rays took one query.
+World-ray harness: every one of the 6.62 M moving-nearest rays took one query. Of 275 k static visibility rays, 273 901 took one and 702 took three: their any-hit look was rejected, then two nearest queries.
+Masked deforming content, the worst case under the baseline. Only masked deforming instances ride the TLAS and re-trace past cut-out texels; masked static models stay on the portable walk with its own visit cap. The untracked harness has the skinned example's 9 tentacles, each crowned with a swaying, deforming bundle of 24 masked, double-sided hair cards (three quarters of each card cut out), on a glossy floor under a 7×4×7 dynamic GI volume, with world-space reflections, 960×540, 120 frames. Most queries a ray took:
+rays
+count
+most
+moving nearest (world reflections)
+4.47 M
+27
+all nearest (DDGI probe rays)
+2.00 M
+29
+all any-hit (DDGI visibility rays)
+0.77 M
+25
+static any-hit
+0.58 M
+1
+97 % of rays took one query, about 1 % five or more.
+The cap started at 64, which the hair cards reach to within a factor of 2.2. It is now 256, about nine times the worst measured (four times the earlier 64), for denser hair. It still bounds every ray: a ray that reaches it reports a miss, or a visibility ray unoccluded, as the portable walk does at its visit cap. The larger cap costs time only on rays that cross many cut-out texels on characters.
+Memory and build time: unchanged from PR 2 (#181), whose structures these rays trace.
+AR-10 review (at e7936ab): resolutions
+Step evidence: the masked hair-card harness on the skinned example reaches at most 29 steps. The cap is now 256, recorded in the comment and above.
+AR-2: Rust's MASK_STATIC/MASK_MOVING are tied to WGSL's kind bits (SCENE_KIND_STATIC/SCENE_KIND_MOVING, which replace SCENE_TLAS_*) in rust_constants_match_wgsl_twins. Changing Rust's mask alone fails it.
+Oracle test: a double-sided square seen from its back is added.
+Docs: the README, features.md and the CHANGELOG say that a deforming instance the device cannot hold is seen by no ray.
+Group-3 cache: keyed on a TLAS generation (CachedGroup::get_with_structures), so it is remade only when the TLAS or another entry changes. A test catches a stale TLAS.
+Nits:
+stages/dynamic_gi.rs (857 lines): issue SGL3D: split stages/dynamic_gi.rs by concern (AR-8) #191 filed.
+The NO_RAY_QUERIES message no longer tells a browser game to request a feature.
+The four static-then-moving walk copies are folded into scene_walk in scene_rays_walk.wgsl.
+The positional tuples in WorldReflections::encode and RayInstances::update are replaced by named parameters and StaticBuild.
+Rebase: onto origin/main at 88f6de9 (Let a material keep its own light out of dynamic GI (#183) #186). The CHANGELOG and docs/features.md conflicts kept both sides.
+Risks
+Only the baseline form exists, and it is validated on Metal alone. Vulkan and DX12 run the same baseline code untested locally: no such hardware here, and MoltenVK has no ray queries.
+The tie limitation (stated in the spec) is pinned by the test, not removed.
+wgpu's ray queries are experimental. A driver fault would surface as a device loss, not as a wrong answer this test can see.
+On the streaming route the hardware world-space pass costs 0.013–0.019 ms more than the portable one while tracing nothing (the larger program); on real world-ray work it is about 4.5× faster.
+The consumer's content (Hyperdrive, pinned to SGL 0.1.0) is not measured. Neither the step cap nor the timings come from its route yet.
+One TLAS holds both kinds, selected by mask, as Wicked's does. Moving-only rays therefore traverse a TLAS that also holds every static instance. Even so, they measure about 4.5× faster than the portable moving BVH, so no split is proposed.
+🤖 Generated with Claude Code
+stevepryde
+and others
+added 4 commits
+October 5, 2026 20:56
+Trace scene rays through the hardware path's baseline form (#23, PR 3)
+…
+8db8578
+```
+Split the shared predicate and the portable walk out of the portable
+module, add the hardware module (re-trace, composition with the portable
+walk, per-ray budget) and the baseline query module, narrow the portable
+coverage to what the TLAS does not hold, write deforming instances'
+entries and decode their hits through the object record, and test the
+hardware trace against a brute-force CPU oracle on Metal.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Compose world reflections and dynamic GI per ray path; report the har…
+…
+f4059b4
+```
+…dware path
+
+World-space reflections and the dynamic GI trace compose the ray function
+set of the path a frame's rays take and bind the TLAS on the hardware path.
+Renderer::ray_tracing_in_effect and ray_tracing_error report it; a
+deforming instance's edits wake a converged dynamic GI volume while the
+hardware path traces it. The dynamic GI example opts in with
+--hardware-ray-tracing. Docs, CHANGELOG and spec amendments.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Record the hardware step budget's measurement
+…
+d754982
+```
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Record the world-space rays' hardware steps
+…
+88384d8
+```
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+stevepryde
+mentioned this pull request
+Oct 5, 2026
+SGL3D: split stages/dynamic_gi.rs by concern (AR-8)
+#191
+Closed
+stevepryde
+and others
+added 2 commits
+October 5, 2026 21:04
+Resolve the AR-10 review's nits
+…
+fbf9ebf
+```
+Tie the TLAS masks to the walk's kind bits in the layout test; fold the
+static-then-moving walk into scene_walk; key the tracing stages' group 3
+on a TLAS generation; add a double-sided back face to the oracle scene;
+say that a deforming instance the device cannot hold is seen by no ray;
+replace positional tuple parameters; reword the no-ray-queries error.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Raise the hardware step cap to 256 from the hair-card measurement
+…
+92b32f6
+```
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+stevepryde
+force-pushed
+the
+claude/issue-23-trace
+branch
+from
+8d95ea3 to
+92b32f6
+Compare
+October 5, 2026 10:37
+Correct the step cap's stated margin
+…
+0d9b2de
+```
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+stevepryde
+merged commit 8de7452
+into
+main
+Oct 5, 2026
+stevepryde
+mentioned this pull request
+Oct 5, 2026
+Build model BVHs by the surface area heuristic (#187)
+#189
+Merged
+stevepryde
+added a commit
+that referenced
+this pull request
+Oct 5, 2026
+Resolve the AR-10 review of the GPU draw lists (#24 PR 2)
+…
+ea35b1e
+```
+- Pulled vertices read their index and deformed position through one
+  reader each, the deformed one #188's shared `scene_deformed_position`.
+- Placing an instance's candidates is transactional: the sets and slots
+  are copied before and restored on a refusal, the instance's held
+  candidates leave their sets before its new ones join, and an edit that
+  places many instances again takes the same steps first as a dry run on
+  copies, checking the device's limits after each placement. Sets take
+  their material's look with each candidate, so they and the dry run need
+  no scene; CPU tests near a lowered limit cover the refusal, the
+  re-placement and the dry run against the placements.
+- A failed statistics map drops that frame's statistics instead of
+  panicking.
+- CHANGELOG: the measured cluster-list size, `&mut self` on the
+  statistics, `geometry_stats_for_model` only with diagnostics.
+- One shared camera/shadow variant rule; batching keeps a mobility test;
+  the LOD test takes rotated, nonuniformly scaled poses; comment and
+  README fixes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+This was referenced Oct 5, 2026
+Build the camera's and cascades' draw lists on the GPU (#24 PR 2)
+#190
+Merged
+Let world-space reflections reach static geometry (#23, PR 4)
+#193
+Merged
+stevepryde
+added a commit
+that referenced
+this pull request
+Oct 5, 2026
+Build the camera's and cascades' draw lists on the GPU (#24 PR 2) (#190)
+…
+f2aa895
+```
+* Build the camera's and cascades' draw lists on the GPU (#24 PR 2)
+
+The camera's opaque and masked surfaces and each directional cascade now
+draw from lists the GPU builds every frame, in the form of Bevy 9d12036's
+meshlet hardware raster: after the deform pass a cull stage runs, per
+view, an instance cull over the scene's draw candidates (population, level
+of detail, frustum), a finalize that writes the section cull's indirect
+dispatch, and a section cull that appends each passed candidate's
+128-triangle sections to its set's region by an atomic add on the set's
+draw_indirect instance count. Each set draws with one draw_indirect, its
+region bound as the draw-instance buffer; vertices past a section's
+triangles are a finite dummy outside the clip volume.
+
+The scene keeps the candidates (one per instance mesh), level chains and
+sets up with its edits and indexes the instances holding blended meshes;
+PreparedModel packs each mesh's section table into its ray words. The CPU
+camera and frame-cascade populations are deleted with #180's
+InstanceVisibility oracle; blended surfaces, local-light faces and probe
+captures keep CPU-built lists. Statistics are counted on the GPU and read
+back without blocking; set_mesh_lods and PreparedModel::new refuse past
+MAX_MESH_LODS and MAX_MESH_SECTIONS.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+* Resolve the AR-10 review of the GPU draw lists (#24 PR 2)
+
+- Pulled vertices read their index and deformed position through one
+  reader each, the deformed one #188's shared `scene_deformed_position`.
+- Placing an instance's candidates is transactional: the sets and slots
+  are copied before and restored on a refusal, the instance's held
+  candidates leave their sets before its new ones join, and an edit that
+  places many instances again takes the same steps first as a dry run on
+  copies, checking the device's limits after each placement. Sets take
+  their material's look with each candidate, so they and the dry run need
+  no scene; CPU tests near a lowered limit cover the refusal, the
+  re-placement and the dry run against the placements.
+- A failed statistics map drops that frame's statistics instead of
+  panicking.
+- CHANGELOG: the measured cluster-list size, `&mut self` on the
+  statistics, `geometry_stats_for_model` only with diagnostics.
+- One shared camera/shadow variant rule; batching keeps a mobility test;
+  the LOD test takes rotated, nonuniformly scaled poses; comment and
+  README fixes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+* Resolve the delta review of the candidate placement (#24 PR 2)
+
+- A mirror marks each changed record once (a bit a record), so the change
+  list stays within the records and the copy a placement takes of the
+  sets costs the sets, not the edits since the last upload; a CPU test
+  of 10,000 placements into two sets fails without it.
+- `mesh_need` takes a mesh's base section count and alternatives, and
+  `set_mesh_lods`'s dry run calls it as placement does.
+- An edit's dry run and its placements group the instances by model in
+  one walk, so a material shared by many models costs one walk.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+---------
+
+Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
+```
+This was referenced Oct 5, 2026
+Add the hardware path's candidate form for Vulkan and DX12 (#23, PR 7)
+#197
+Merged
+Ray-traced shadows: trace, slots, temporal blend and mask (#23, PR 5)
+#198
+Merged
+Roadmap 13: Hardware ray-traced reflections and shadows
+#23
+Closed
+Metal hardware ray-tracing passes slower under wgpu 30
+#221
+Closed
+SGL3D: Metal runs the hardware path's candidate form (#211)
+#222
+Merged
+World-space reflections: trace only the pixels that need rays
+#223
+Closed
+stevepryde
+deleted the
+claude/issue-23-trace
+branch
+October 13, 2026 08:21
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

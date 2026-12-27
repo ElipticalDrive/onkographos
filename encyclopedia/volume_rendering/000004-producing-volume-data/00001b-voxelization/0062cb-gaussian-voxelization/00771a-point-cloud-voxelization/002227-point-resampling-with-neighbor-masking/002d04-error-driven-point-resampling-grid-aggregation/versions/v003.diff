@@ -1,0 +1,210 @@
+--- v002.md
++++ v003.md
+@@ -3,115 +3,125 @@
+ 
+ ## Overview
+-This method accumulates per-pixel rendering errors from multiple camera views into a 3D voxel grid to compute mean error density, which guides point resampling for tetrahedral grid refinement [S1, unofficial]. It distinguishes itself from its parent [Point Resampling with Neighbor Masking](2710-point-resampling-with-neighbor-masking.md) by driving the resampling probability based on quantitative rendering error rather than topological neighbor status [S1, unofficial].
++This method refines a point cloud for tetrahedral grid rendering by accumulating per-pixel rendering errors from multiple camera views into a 3D voxel grid to compute mean error density [S1, unofficial]. It guides point resampling by spawning new points directly within error-weighted voxels, avoiding the aggressive thresholding or cleaning that typically degrades quality or inflates memory usage in naive point-growing strategies [S1, unofficial]. It builds on [Point Resampling with Neighbor Masking](2710-point-resampling-with-neighbor-masking.md) by providing the error metric that drives the resampling decisions.
+ 
+ ## How it works
+ **Inputs:**
+-- Input points, camera views, `voxel_resolution`, `resolution`, `aggregation_method`, `resampled_points_method`, and `device` [S1, unofficial].
++- `voxel_resolution`: Integer, default 32. Grid resolution in each dimension [S1, unofficial].
++- `resolution`: List of integers, default `[1024, 1024]`. Camera image resolution [S1, unofficial].
++- `aggregation_method`: String, default `'interpolation'`. Method for aggregating sampled points [S1, unofficial].
++- `resampled_points_method`: String, default `'partial'`. Strategy for point resampling [S1, unofficial].
++- `device`: String, default `'cuda'`. Compute device [S1, unofficial].
++- A set of camera views, each providing rendered positions and masks.
+ 
+ **Outputs:**
+-- A refined set of points distributed according to the computed error density, and a voxel grid containing mean error values per voxel [S1, unofficial].
++- A refined point cloud with points spawned in high-error regions.
++- A voxel grid containing mean error density values.
+ 
+ **Data Structures:**
+-- `Grid`: A 3D voxel grid structure initialized with `Grid(voxel_resolution, -1.0, 2.0)` [S1, unofficial].
++- `Grid`: A 3D voxel grid structure.
++  - `voxel_resolution`: The resolution of the grid.
++  - `density`: A 3D tensor storing the accumulated mean error density.
++  - `point_voxel_idx`: A method to convert 3D world positions to voxel indices.
++  - `sample_points`: A method to generate new points based on the grid's density/error distribution.
+ 
+ **Steps:**
+-1. Initialize grid with `Grid(voxel_resolution, -1.0, 2.0)` [S1, unofficial].
+-2. For each camera, render positions and masks via `render_pos_mask` [S1, unofficial].
+-3. Filter pixels where `current_mask.squeeze(-1) > 0.5` [S1, unofficial].
+-4. Convert filtered positions to voxel indices via `grid.point_voxel_idx` [S1, unofficial].
+-5. Validate indices against grid bounds [S1, unofficial].
+-6. Flatten indices and scatter-add errors and counts to 1D tensors [S1, unofficial].
+-7. Reshape back to 3D and accumulate across cameras [S1, unofficial].
+-8. Compute mean error: `grid_point_errors = torch.where(grid_point_counts > 0, grid_point_errors / grid_point_counts, grid_point_errors)` [S1, unofficial].
+-9. Assign to `grid.density` and sample points via `grid.sample_points` [S1, unofficial].
++1. Initialize the voxel grid with `Grid(voxel_resolution, -1.0, 2.0)` [S1, unofficial]. The bounds `-1.0` and `2.0` likely define the spatial extent or normalization range for the voxel coordinates.
++2. For each camera view in the set:
++   a. Render positions and masks using `render_pos_mask` [S1, unofficial].
++   b. Filter pixels where `current_mask.squeeze(-1) > 0.5` to identify active pixels [S1, unofficial].
++   c. Convert the filtered 3D positions to voxel indices using `grid.point_voxel_idx` [S1, unofficial].
++   d. Validate the indices against the grid bounds to ensure they are within `[0, voxel_resolution-1]` for all dimensions [S1, unofficial].
++   e. Flatten the valid voxel indices into a 1D tensor `flattened_voxel_indices` [S1, unofficial].
++   f. Compute the per-pixel rendering error for the filtered pixels. Let this be `masked_error` [S1, unofficial].
++   g. Scatter-add the errors and counts to 1D tensors using `flattened_voxel_indices` as indices [S1, unofficial]. Specifically:
++      $$ \text{grid\_point\_errors\_flat} \leftarrow \text{grid\_point\_errors\_flat} + \text{masked\_error} $$
++      $$ \text{grid\_point\_counts\_flat} \leftarrow \text{grid\_point\_counts\_flat} + 1 $$
++      This is implemented as `grid_point_errors_flat.scatter_add_(0, flattened_voxel_indices, masked_error)` [S1, unofficial].
++3. Reshape the 1D error and count tensors back to 3D grids corresponding to the voxel resolution [S1, unofficial].
++4. Accumulate the error and count grids across all camera views [S1, unofficial].
++5. Compute the mean error density for each voxel:
++   $$ \text{grid\_point\_errors} = \begin{cases} \frac{\text{grid\_point\_errors}}{\text{grid\_point\_counts}} & \text{if } \text{grid\_point\_counts} > 0 \\ \text{grid\_point\_errors} & \text{otherwise} \end{cases} $$
++   This is implemented as `grid_point_errors = torch.where(grid_point_counts > 0, grid_point_errors / grid_point_counts, grid_point_errors)` [S1, unofficial].
++6. Assign the computed mean error to `grid.density` [S1, unofficial].
++7. Sample new points from the grid using `grid.sample_points`, guided by the error density [S1, unofficial]. The specific sampling strategy (e.g., proportional to error) is determined by the `aggregation_method` and `resampled_points_method` parameters.
+ 
+ **Pseudocode:**
+ ```python
+-import torch
+-
+-class Grid:
+-    def __init__(self, resolution, min_val, max_val):
+-        self.resolution = resolution
+-        self.min_val = min_val
+-        self.max_val = max_val
+-        self.density = None
+-        
+-    def point_voxel_idx(self, points):
+-        # Maps 3D points to integer voxel indices within [0, resolution-1] [G]
+-        normalized = (points - self.min_val) / (self.max_val - self.min_val) * self.resolution
+-        return torch.clamp(normalized.long(), 0, self.resolution - 1)
+-        
+-    def sample_points(self, method):
+-        # Samples new points weighted by self.density using the specified strategy [G]
+-        ...
+-
+-def render_pos_mask(points, camera, resolution):
+-    # Projects points to camera space, returns 3D positions and visibility mask [G]
+-    ...
+-
+-def compute_error(points, camera, positions):
+-    # Computes per-pixel rendering error (e.g., depth or color difference) [G]
+-    ...
+-
+-def error_driven_resampling(points, cameras, voxel_resolution=32, resolution=[1024, 1024], 
+-                            aggregation_method='interpolation', resampled_points_method='partial', 
+-                            device='cuda'):
+-    # 1. Initialize grid
+-    grid = Grid(voxel_resolution, -1.0, 2.0)
+-    grid_point_errors = torch.zeros(voxel_resolution**3, device=device)
+-    grid_point_counts = torch.zeros(voxel_resolution**3, dtype=torch.int, device=device)
++def error_driven_resampling(cameras, voxel_resolution=32, resolution=[1024, 1024], 
++                            aggregation_method='interpolation', 
++                            resampled_points_method='partial', device='cuda'):
++    # Initialize grid structures
++    grid = Grid(voxel_resolution, -1.0, 2.0, device=device)
++    
++    # Initialize accumulation tensors
++    # Assuming grid has dimensions (voxel_resolution, voxel_resolution, voxel_resolution)
++    grid_point_errors_flat = torch.zeros(voxel_resolution**3, device=device)
++    grid_point_counts_flat = torch.zeros(voxel_resolution**3, device=device)
+     
+     for camera in cameras:
+-        # 2. Render positions and masks
+-        positions, current_mask = render_pos_mask(points, camera, resolution)
++        # Render positions and masks
++        positions, masks = render_pos_mask(camera, resolution=resolution)
+         
+-        # 3. Filter pixels
+-        valid_mask = current_mask.squeeze(-1) > 0.5
+-        valid_positions = positions[valid_mask]
+-        valid_errors = compute_error(points, camera, valid_positions)
++        # Filter active pixels
++        active_mask = masks.squeeze(-1) > 0.5
++        filtered_positions = positions[active_mask]
++        # Compute error for active pixels (implementation detail depends on error metric)
++        # Let's assume a function compute_error exists that returns scalar errors
++        masked_error = compute_error(camera, filtered_positions)
+         
+-        # 4. Convert to voxel indices
+-        voxel_indices = grid.point_voxel_idx(valid_positions)
++        # Convert positions to voxel indices
++        voxel_indices = grid.point_voxel_idx(filtered_positions)
+         
+-        # 5. Validate indices
+-        valid_idx_mask = (voxel_indices >= 0).all(dim=1) & (voxel_indices < voxel_resolution).all(dim=1)
+-        valid_indices = voxel_indices[valid_idx_mask]
+-        valid_errors = valid_errors[valid_idx_mask]
++        # Validate indices
++        valid_indices = (voxel_indices >= 0).all(dim=1) & (voxel_indices < voxel_resolution).all(dim=1)
++        valid_voxel_indices = voxel_indices[valid_indices]
++        valid_errors = masked_error[valid_indices]
+         
+-        if len(valid_indices) == 0:
+-            continue
+-            
+-        # 6. Flatten and scatter-add
+-        flattened_indices = valid_indices.flatten()
+-        grid_point_errors.scatter_add_(0, flattened_indices, valid_errors)
+-        grid_point_counts.scatter_add_(0, flattened_indices, torch.ones_like(flattened_indices, dtype=torch.int))
++        # Flatten indices for scatter_add
++        flattened_voxel_indices = valid_voxel_indices[:, 0] * (voxel_resolution**2) + \
++                                  valid_voxel_indices[:, 1] * voxel_resolution + \
++                                  valid_voxel_indices[:, 2]
+         
+-    # 7. Reshape back to 3D and accumulate across cameras (accumulation happens in loop)
+-    # 8. Compute mean error
+-    grid_point_errors = torch.where(grid_point_counts > 0, grid_point_errors / grid_point_counts.float(), grid_point_errors)
++        # Scatter add errors and counts
++        grid_point_errors_flat.scatter_add_(0, flattened_voxel_indices, valid_errors)
++        grid_point_counts_flat.scatter_add_(0, flattened_voxel_indices, torch.ones_like(valid_errors))
+     
+-    # 9. Assign density and resample
+-    grid.density = grid_point_errors.reshape(voxel_resolution, voxel_resolution, voxel_resolution)
+-    new_points = grid.sample_points(resampled_points_method)
++    # Reshape to 3D
++    grid_point_errors = grid_point_errors_flat.view(voxel_resolution, voxel_resolution, voxel_resolution)
++    grid_point_counts = grid_point_counts_flat.view(voxel_resolution, voxel_resolution, voxel_resolution)
++    
++    # Compute mean error
++    grid_point_errors = torch.where(grid_point_counts > 0, grid_point_errors / grid_point_counts, grid_point_errors)
++    
++    # Assign to grid density
++    grid.density = grid_point_errors
++    
++    # Sample points based on density
++    new_points = grid.sample_points(aggregation_method=aggregation_method, 
++                                    resampled_points_method=resampled_points_method)
+     
+     return new_points
+ ```
+ 
+-**Parameters:**
+-- `voxel_resolution`: int, default 32. Grid resolution in each dimension [S1, unofficial].
+-- `resolution`: list, default [1024, 1024]. Camera image resolution [S1, unofficial].
+-- `aggregation_method`: str, default 'interpolation'. Method for aggregating sampled points [S1, unofficial].
+-- `resampled_points_method`: str, default 'partial'. Strategy for point resampling [S1, unofficial].
+-- `device`: str, default 'cuda'. Compute device [S1, unofficial].
++**Edge Cases and Pitfalls:**
++- **Zero Counts:** Voxels with no active pixels have a count of 0. The mean error calculation must handle this division by zero, typically by leaving the error value unchanged or setting it to 0 [S1, unofficial].
++- **Index Out of Bounds:** Voxel indices must be validated against the grid bounds to prevent memory access errors during scatter operations [S1, unofficial].
++- **Precision:** Accumulating errors across many cameras and pixels may lead to precision issues if not handled carefully. Using appropriate data types (e.g., float32 or float64) is important [G].
++- **Error Metric:** The specific formula for `compute_error` is not detailed in the sources. It likely involves comparing rendered colors/depths with ground truth or previous iterations [G].
+ 
+-**Edge Cases and Pitfalls:**
+-- **Zero Counts:** Voxels with no valid pixel projections have zero counts, requiring division-by-zero handling via `torch.where` [S1, unofficial].
+-- **Boundary Validation:** Voxel indices must be strictly validated against grid bounds to prevent out-of-bounds memory access during scatter operations [S1, unofficial].
++## Subtopics
++
++### [VET Point Spawning](19093-vet-point-spawning.md)
++VET Point Spawning is a process to add points to a point cloud based on a visual error volume to improve neural rendering quality. Unlike naive point-growing strategies or methods that unproject pixel errors into voxels (such as SNP), VET spawns points directly within error-weighted voxels, avoiding the need for aggressive thresholding or cleaning that typically degrades quality or inflates memory usage.
+ 
+ ## Operating characteristics
+-Not given in the sources.
++- **Time Complexity:** Depends on the number of cameras, pixels, and voxels. The scatter-add operation is efficient on GPU. The complexity is roughly $O(N_{cameras} \times N_{pixels} + N_{voxels})$ [G].
++- **Memory Complexity:** $O(N_{voxels})$ for storing the error and count grids [G].
++- **Performance:** The method leverages GPU parallelism for rendering and scatter operations, making it suitable for large-scale point clouds [G].
++- **Strengths:** Directly targets areas of high rendering error, leading to efficient point distribution. Avoids manual thresholding [S1, unofficial].
++- **Limitations:** Requires multiple camera views for accurate error estimation. The quality depends on the error metric used [G].
+ 
+ ## Background
+-This method is part of the TetWeave project, which focuses on tetrahedral grid refinement for volume rendering [S1, unofficial]. It was developed by Alexandre Binninger [S1, unofficial]. The method is designed to work in conjunction with blue noise sampling and neighbor masking strategies to produce high-quality volumetric data [S1, unofficial].
++The method is part of the TetWeave project, which focuses on tetrahedral grid refinement for neural rendering [S1, unofficial]. It addresses the challenge of efficiently distributing points in a point cloud to improve rendering quality without excessive memory usage [S1, unofficial].
+ 
+ ## Sources

@@ -1,0 +1,197 @@
+The tiled matmul_forward (MatMulRuntimeOp) is 2–4× slower than the naive matmul_rows_forward on most f32 shapes on CUDA. On large shapes it reaches only 340–450 GF/s. This came out of #143 / #265. We wanted to know whether ragged shapes,...
+
+CUDA: tiled matmul_forward is 2-4x slower than the naive row kernel · Issue #266 · teenygrad/teenygrad · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+CUDA: tiled matmul_forward is 2-4x slower than the naive row kernel #266
+New issue
+Copy linkOpen activity panel
+New issue
+Copy linkOpen activity panel
+Backlog
+Task
+Backlog
+CUDA: tiled matmul_forward is 2-4x slower than the naive row kernel#266
+Task
+Copy linkOpen activity panel
+Labels
+area/kernelsteeny-kernels / teeny-triton, incl. attentionbackend/cudaCUDA backend (teeny-cuda)priority/highHigh prioritytopic/perfPerformance
+Description
+arshadm
+opened on Dec 4, 2026
+Issue body actions
+The tiled matmul_forward (MatMulRuntimeOp) is 2–4× slower than the naive matmul_rows_forward on most f32 shapes on CUDA. On large shapes it reaches only 340–450 GF/s.
+This came out of #143 / #265. We wanted to know whether ragged shapes, which now take the row kernel, needed a faster path, for example padding their strides so they could take the tiled kernel. They don't: the tiled kernel is the slow one.
+Measured
+RTX 5070 (sm_120), f32, release build. The row kernel ran on the real shape. The tiled kernel ran on the same shape with k and n rounded up to a multiple of 4, using the lowering's tile sizes (pick_gemm_tile_sizes) and the lowering's launch config (launch_config_grid). Each figure is the median of up to 200 synchronized launches, so each includes roughly 5–10 µs of launch and sync overhead.
+m, n, k
+row kernel
+tiled
+tiled is
+64, 5, 64
+0.008 ms
+0.012 ms
+1.5× slower
+256, 9, 256
+0.017 ms
+0.391 ms
+23× slower
+1024, 1023, 1024
+2.24 ms (959 GF/s)
+6.32 ms (340 GF/s)
+2.8× slower
+1024, 1024, 1023
+2.20 ms
+6.32 ms
+2.9× slower
+4096, 9, 256
+0.139 ms
+0.404 ms
+2.9× slower
+4096, 129, 256
+0.408 ms
+1.69 ms
+4.1× slower
+4800, 257, 512
+1.60 ms
+4.96 ms
+3.1× slower
+512, 4097, 1023
+4.54 ms
+9.84 ms
+2.2× slower
+2048, 2047, 2047
+18.1 ms (946 GF/s)
+38.5 ms (446 GF/s)
+2.1× slower
+4800, 96, 49
+0.070 ms
+0.030 ms
+2.3× faster
+19200, 33, 64
+0.171 ms
+0.060 ms
+2.9× faster
+The tiled kernel wins only when K is small. Every aligned MatMul/Gemm takes it, so by these numbers an aligned 1024³ product is about 3× slower than it would be on the row kernel. Both kernels are far below the GPU's f32 peak of roughly 30 TFLOPS.
+To investigate
+These are hypotheses. None has been profiled yet.
+Profile with Nsight Compute. Check tensor-core use, memory throughput, occupancy and shared-memory use for the 1024³ and 256×9×256 cases.
+InputPrecision::IEEE. It was chosen so imported models match onnxruntime to about 1e-6. It probably keeps f32 dot off the tensor cores. Measure TF32, and 3×TF32 if Triton exposes it (tf32x3), and consider making precision a per-model choice.
+Tensor maps built inside the kernel. Each CTA builds three TMA descriptors (39 tensormap instructions on sm_120). The 0.39 ms for 256×9×256 suggests a large fixed cost. Compare against descriptors built on the host, or block pointers.
+Tile sizes and pipelining. pick_gemm_tile_sizes uses 128×128×32 at most, with no stage or warp tuning.
+The K-tail tile. One extra tile per CTA, always loaded.
+Kernel choice. Until the tiled kernel is fixed, consider choosing between the two kernels by measured cost, not by stride alignment alone.
+Reproduce
+A throwaway benchmark launches both kernels directly. It is not committed. The shapes go in SHAPES="m,n,k;...".
+```
+cargo test --release -p teeny-kernels --features hardware --test zz_bench_ragged -- --nocapture
+```
+Comments
+PreviewSort comments: Oldest
+arshadm
+added
+area/kernelsteeny-kernels / teeny-triton, incl. attention
+backend/cudaCUDA backend (teeny-cuda)
+topic/perfPerformance
+priority/highHigh priority
+on Dec 4, 2026
+arshadm commented on Dec 4, 2026
+arshadm
+on Dec 4, 2026
+MemberAuthor
+More actions
+The benchmark behind the table. Save it as kernels/teeny-kernels/tests/zz_bench_ragged.rs. Shapes from the table:
+```
+SHAPES="64,5,64;256,9,256;1024,1023,1024;1024,1024,1023;4096,9,256;4096,129,256;4800,257,512;4800,96,49;19200,33,64;512,4097,1023;2048,2047,2047" \
+  cargo test --release -p teeny-kernels --features hardware --test zz_bench_ragged -- --nocapture
+```
+zz_bench_ragged.rs
+```
+//! Throwaway: time matmul_rows_forward against the tiled matmul_forward on CUDA.
+#![cfg(all(feature = "hardware", feature = "cuda"))]
+use std::time::Instant;
+use teeny_core::device::Device;
+use teeny_core::device::buffer::Buffer;
+use teeny_core::graph::MatMulPlan;
+use teeny_kernels::math::gemm::{MatMulRuntimeOp, MatmulForward, MatmulRowsForward};
+
+fn tiles(m: usize, n: usize, k: usize) -> (i32, i32, i32) {
+    let bk = if k >= 128 { 32 } else if k >= 32 { 16 } else { 8 };
+    let (bm, bn) = match (m, n) {
+        (m, n) if m >= 128 && n >= 128 => (128, 128),
+        (m, _) if m >= 128 => (128, 64),
+        (_, n) if n >= 128 => (64, 128),
+        _ => (64, 64),
+    };
+    (bm, bn, bk)
+}
+
+fn median(mut v: Vec<f64>) -> f64 { v.sort_by(|a, b| a.partial_cmp(b).unwrap()); v[v.len() / 2] }
+
+#[test]
+fn test_bench() -> anyhow::Result<()> {
+    dotenv::dotenv().ok();
+    let device = teeny_runtime::open()?;
+    let target = teeny_runtime::default_target(&device)?;
+    let rows_k = MatmulRowsForward::<f32>::new(64);
+    let rows_p = teeny_runtime::compile_kernel(&rows_k, &target, true, false)?;
+    let rows = teeny_runtime::load_program::<MatmulRowsForward<f32>>(&rows_p)?;
+    let shapes: Vec<(usize, usize, usize)> = std::env::var("SHAPES").unwrap().split(';')
+        .map(|s| { let v: Vec<usize> = s.split(',').map(|x| x.parse().unwrap()).collect(); (v[0], v[1], v[2]) }).collect();
+    println!("RESULT m n k | rows ms GF/s | tiled(padded) ms GF/s | slowdown");
+    for (m, n, k) in shapes {
+        let (np, kp) = (n.next_multiple_of(4), k.next_multiple_of(4));
+        let mut a = device.buffer::<f32>(m * kp)?; let mut b = device.buffer::<f32>(kp * np)?;
+        let c = device.buffer::<f32>(m * np)?;
+        a.to_device(&(0..m * kp).map(|i| (i % 97) as f32 * 0.01).collect::<Vec<_>>())?;
+        b.to_device(&(0..kp * np).map(|i| (i % 89) as f32 * 0.01).collect::<Vec<_>>())?;
+        let iters = |flops: f64| ((2e10 / flops) as usize).clamp(3, 200);
+        let flops = 2.0 * (m * n * k) as f64;
+        // Row kernel on the real ragged shape.
+        let cfg = teeny_runtime::launch_config_grid([(m * n.div_ceil(64)) as u32, 1, 1], &rows);
+        let args = (a.as_device_ptr(), b.as_device_ptr(), c.as_device_ptr(), m as i32, n as i32, k as i32, m as i32, k as i32);
+        device.launch(&rows, &cfg, args)?;
+        let mut t = vec![];
+        for _ in 0..iters(flops) { let s = Instant::now(); device.launch(&rows, &cfg, args)?; t.push(s.elapsed().as_secs_f64()); }
+        let tr = median(t);
+        // Tiled kernel on the shape padded up to aligned strides: what padding would buy.
+        let (bm, bn, bk) = tiles(m, np, kp);
+        let plan = MatMulPlan { batch: 1, m, n: np, k: kp, a_batch_rows: m, b_batch_rows: kp };
+        let op = MatMulRuntimeOp::<f32>::new(bm, bn, bk, plan).expect("aligned");
+        let tp = teeny_runtime::compile_kernel(&op.fwd_kernel, &target, true, false)?;
+        let tiled = teeny_runtime::load_program::<MatmulForward<f32>>(&tp)?;
+        let tcfg = teeny_runtime::launch_config_grid([(m.div_ceil(bm as usize) * np.div_ceil(bn as usize)) as u32, 1, 1], &tiled);
+        let targs = (a.as_device_ptr(), b.as_device_ptr(), c.as_device_ptr(), m as i32, np as i32, kp as i32, m as i32, kp as i32, op.full_tiles, op.tail_off, op.tail_keep_from);
+        device.launch(&tiled, &tcfg, targs)?;
+        let mut t = vec![];
+        for _ in 0..iters(flops) { let s = Instant::now(); device.launch(&tiled, &tcfg, targs)?; t.push(s.elapsed().as_secs_f64()); }
+        let tt = median(t);
+        println!("RESULT {m} {n} {k} | {:.3} {:.0} | {:.3} {:.0} | {:.1}x",
+            tr * 1e3, flops / tr / 1e9, tt * 1e3, flops / tt / 1e9, tr / tt);
+    }
+    Ok(())
+}
+```
+Sign up for free to join this conversation on GitHub. Already have an account? Sign in to comment
+Metadata
+Metadata
+Assignees
+No one assigned
+Labels
+area/kernelsteeny-kernels / teeny-triton, incl. attentionbackend/cudaCUDA backend (teeny-cuda)priority/highHigh prioritytopic/perfPerformance
+Type
+Task
+Projects
+No projects
+Milestone
+No milestone
+Relationships
+None yet
+Development
+No branches or pull requests
+Issue actions
+Open in GitHub Copilot app
+You can’t perform that action at this time.

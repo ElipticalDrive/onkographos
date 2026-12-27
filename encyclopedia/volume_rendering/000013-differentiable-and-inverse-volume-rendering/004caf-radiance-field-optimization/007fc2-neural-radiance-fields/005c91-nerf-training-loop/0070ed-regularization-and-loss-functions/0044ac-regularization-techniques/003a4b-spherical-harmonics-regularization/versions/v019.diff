@@ -1,0 +1,148 @@
+--- v018.md
++++ v019.md
+@@ -4,68 +4,97 @@
+ 
+ ## Overview
+-Spherical Harmonics Regularization is a training strategy that restricts the maximum degree of Spherical Harmonics during early optimization to prevent high-frequency overfitting and improve coarse geometry reconstruction [S1, S2]. It stabilizes optimization in harsh input conditions by allowing the model to learn diffuse reflectance (low-frequency SH) before view-direction-sensitive components (high-frequency SH) [S1]. It differs from sibling techniques by explicitly controlling the frequency bandwidth of the radiance representation rather than enforcing spatial smoothness or appearance consistency [S2].
++Spherical Harmonics (SH) Regularization is a training strategy for voxel-based radiance field optimization that mitigates high-frequency overfitting and stabilizes geometry reconstruction by restricting the maximum degree of SH coefficients during early training stages [S1, S2]. Unlike standard NeRF approaches that optimize all frequencies simultaneously, this method employs a curriculum schedule that gradually unlocks higher-frequency SH components, preventing the ambiguity between view-independent diffuse reflectance and view-dependent specularities [S1]. It is distinct from [Bilateral Edge-Aware Constraint](16372-bilateral-edge-aware-constraint.md) by operating directly on the spectral representation of color rather than spatial gradients, and from [Appearance Regularization](21795-appearance-regularization.md) by focusing on frequency-domain constraints rather than perceptual or statistical priors.
+ 
+ ## How it works
+-**Inputs:**
+-*   Current training epoch $t$.
+-*   Maximum SH degree $D_{\text{max}}$ (typically 3) [S1, S2].
+-
+-**Outputs:**
+-*   Active degree limit $D_{\text{active}}(t)$ or masking factor applied to SH coefficients.
+-*   Updated SH coefficients used in the radiance computation.
++**Inputs and Outputs:**
++*   **Input:** A voxel grid representation where each active voxel stores opacity $\alpha$ and SH coefficients $c_{l,m}$ for color $C(\mathbf{r}) = \sum_{l=0}^{L} \sum_{m=-l}^{l} c_{l,m} Y_{l,m}(\mathbf{r})$, where $L$ is the maximum SH degree. Training images and camera poses.
++*   **Output:** Optimized voxel grid with stabilized geometry and reduced high-frequency artifacts (floaters).
+ 
+ **Data Structures:**
+-*   SH coefficients are stored per voxel and view direction, organized by degree $l$ and order $m$ [S1, S2].
+-*   Masking is implemented by zeroing out coefficients for restricted degrees or scaling their gradients [S1].
++*   **SH Coefficients:** Stored per voxel. For degree $l$, there are $2l+1$ coefficients. Total coefficients for max degree $L$ is $(L+1)^2$.
++*   **Mask/State:** A boolean flag or integer counter tracking the current maximum allowed SH degree $L_{curr}$ or the masking rate.
++
++**Parameters:**
++*   $L_{max}$: Maximum SH degree used in the final model (typically 2 or 3 for Plenoxels).
++*   $T_{early}$: Number of early epochs for regularization (typically 5 [S1]).
++*   $\Delta L$: Increment of SH degree per phase (typically 1 [S2]).
++*   $\lambda_{recon}$: Weight for reconstruction loss.
+ 
+ **Steps:**
+-1.  **Initialize Mask:** At the start of training ($t=0$), set the active SH degree $D_{\text{active}}(0) = 1$, effectively restricting the representation to view-invariant diffuse color [S1, S2].
+-2.  **Schedule Update:** During the early phase ($t < T_{\text{early}}$), decrease the SH masking rate by $1/5$ per epoch for gradual learning [S1]. The masking rate follows $r(t) = \max(0, 1 - t / T_{\text{early}})$, where $r(t)$ is the rate at epoch $t$ and $T_{\text{early}} = 5$ [S1]. This progressively unmask higher frequency coefficients [S2].
+-3.  **Apply Mask:** During the forward pass and gradient computation, zero out or ignore gradients for SH coefficients where $l > D_{\text{active}}(t)$ [S1].
+-4.  **Full Activation:** After $T_{\text{early}}$ epochs, set $D_{\text{active}}(t) = D_{\text{max}}$ and remove all masking, updating SH coefficients of all degrees with full rate [S1].
++1.  **Initialization:** Initialize SH coefficients $c_{l,m}$ for all $l \le L_{max}$. Set current maximum degree $L_{curr} = 0$ or a low initial value [S2].
++2.  **Masking/Restriction:** During the forward pass for rendering, compute radiance using only SH coefficients with degree $l \le L_{curr}$. Coefficients with $l > L_{curr}$ are either ignored in the gradient computation or set to zero [S1, S2].
++3.  **Curriculum Schedule:** Update $L_{curr}$ based on the training epoch $e$:
++    *   **HDR-Plenoxels Approach [S1]:** Uses a masking rate $r$. For the first 5 epochs, decrease the masking rate by $1/5$ per epoch. This effectively transitions from masking high degrees to full optimization. Specifically, if masking is applied to degrees 2 and 3, the "rate" likely refers to the probability or weight of allowing these coefficients to update, or simply a step-wise unlock. The text states: "decrease the rate of SH masking by 1/5 per epoch during the early five epochs... After the early five epochs, we update SH of all degrees with full rate, i.e., no SH masking."
++    *   **F2Plenoxels Approach [S2]:** Gradually increases the allowable SH degree. Start with $L_{curr}=0$ (or 1). Increase $L_{curr}$ by 1 at specific intervals or epochs until $L_{max}$ is reached.
++4.  **Loss Computation:** Compute the total loss:
++    $$ \mathcal{L}_{\text{total}} = \mathcal{L}_{\text{recon}} + \lambda_{\text{wb}} \mathcal{L}_{\text{wb}} + \dots $$
++    where $\mathcal{L}_{\text{recon}}$ is the pixel-wise reconstruction error (e.g., L1 or L2) between rendered and input images [S1]. The regularization is implicit in the restricted gradient flow to high-frequency coefficients.
++5.  **Optimization:** Perform gradient descent (e.g., Adam) on opacity, SH coefficients (restricted to $l \le L_{curr}$), and other parameters (e.g., white balance [S1]).
+ 
+ **Pseudocode:**
+ ```python
+-def compute_masking_rate(epoch, total_early_epochs=5):
+-    """Returns the masking rate for high-frequency SH coefficients."""
+-    if epoch < total_early_epochs:
+-        return max(0.0, 1.0 - epoch / total_early_epochs)
+-    return 0.0
++def train_step(voxel_grid, images, cameras, epoch, max_epochs_early=5, max_sh_degree=3):
++    # 1. Determine current SH degree limit based on curriculum
++    if epoch < max_epochs_early:
++        # HDR-Plenoxels style: Masking rate decreases. 
++        # Interpretation: Allow higher degrees as epoch increases.
++        # If masking rate starts at 1.0 (fully masked high freq) and decreases by 0.2 per epoch:
++        # epoch 0: rate 1.0 (mask degrees > 0?)
++        # epoch 4: rate 0.2
++        # epoch 5: rate 0.0 (no mask)
++        # However, F2Plenoxels explicitly increases degree.
++        # We implement the explicit degree increase for clarity, as it is more common in "curriculum" descriptions.
++        current_sh_degree = min(max_sh_degree, epoch // (max_epochs_early // max_sh_degree) + 1)
++        # Fallback to HDR-Plenoxels logic if specific rate is needed:
++        # masking_rate = max(0.0, 1.0 - epoch * 0.2)
++        # current_sh_degree = 0 if masking_rate > 0 else max_sh_degree # Simplified
++    else:
++        current_sh_degree = max_sh_degree
+ 
+-def apply_sh_masking(coefficients, active_degree, masking_rate):
+-    """
+-    Applies SH regularization mask.
+-    coefficients: list of lists, coefficients[degree][order]
+-    active_degree: maximum degree to fully retain (starts at 1)
+-    masking_rate: scalar from 1.0 (fully masked) to 0.0 (unmasked)
+-    """
+-    masked_coefficients = []
+-    for l in range(len(coefficients)):
+-        row = []
+-        for m in range(len(coefficients[l])):
+-            if l > active_degree:
+-                row.append(coefficients[l][m] * masking_rate)
+-            else:
+-                row.append(coefficients[l][m])
+-        masked_coefficients.append(row)
+-    return masked_coefficients
++    # 2. Forward pass with restricted SH
++    rendered_images = []
++    for camera in cameras:
++        # Render using only SH coefficients with degree <= current_sh_degree
++        # This involves zeroing out gradients for coefficients with l > current_sh_degree
++        # or explicitly masking them in the color calculation
++        color = render_voxel_grid(voxel_grid, camera, max_degree=current_sh_degree)
++        rendered_images.append(color)
++
++    # 3. Compute Loss
++    # L_recon is computed against input images
++    loss_recon = compute_reconstruction_loss(rendered_images, images)
++    
++    # Optional: White balance loss if applicable (HDR-Plenoxels)
++    # loss_wb = compute_white_balance_loss(voxel_grid)
++    
++    total_loss = loss_recon # + lambda_wb * loss_wb
++
++    # 4. Backward pass
++    # Gradients for SH coefficients with l > current_sh_degree are zeroed out
++    # or not computed if the forward pass explicitly masked them.
++    gradients = compute_gradients(total_loss, voxel_grid)
++    
++    # 5. Update
++    voxel_grid.update(gradients)
++    
++    return total_loss
+ ```
+ 
+-**Parameters:**
+-*   $T_{\text{early}}$: Number of epochs for the curriculum. Set to 5 in HDR-Plenoxels [S1].
+-*   $D_{\text{max}}$: Maximum SH degree. Typically 3 for Plenoxels [S1, S2].
+-
+-**Edge Cases:**
+-*   **Harsh Input Conditions:** The method is specifically designed to stabilize optimization when input images have high dynamic range or challenging lighting, where high-frequency SH might overfit to noise [S1].
+-*   **Near-Camera Overfitting:** While SH regularization helps coarse geometry, it is often combined with transmittance-based gradient scaling to address floaters near the camera [S2].
++**Edge Cases and Pitfalls:**
++*   **Precision:** SH coefficients can vary in magnitude. Ensuring stable optimization requires appropriate learning rates for SH vs. opacity [S1].
++*   **Boundaries:** The transition from low to high frequency must be smooth enough to avoid oscillations but fast enough to capture details.
++*   **Degenerate Input:** In harsh lighting conditions (e.g., strong specularities), skipping this regularization can lead to divergence or severe artifacts [S1].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Negligible additional computational cost during training, as masking is a simple element-wise operation [S2].
+-*   **Memory Complexity:** No additional memory overhead; it operates on existing SH coefficient tensors [S2].
+-*   **Strengths:** Improves coarse geometry accuracy by preventing high-frequency overfitting early in training [S2]. Stabilizes optimization for harsh input conditions [S1].
+-*   **When to Use:** When training voxel-based radiance fields (e.g., Plenoxels) with limited views or challenging lighting conditions [S1, S2].
++*   **Time Complexity:** Adds negligible computational overhead during the forward pass (simple masking). The primary benefit is reducing the number of iterations required for convergence by stabilizing early training [S2].
++*   **Memory Complexity:** No additional memory required beyond storing the SH coefficients.
++*   **Performance:** Significantly improves geometry accuracy and reduces floaters, especially in few-shot settings or with high-dynamic-range inputs [S1, S2].
++*   **Strengths:** Stabilizes optimization; prevents overfitting to high-frequency noise; improves coarse geometry.
++*   **Limitations:** Requires careful tuning of the curriculum schedule (epochs, degree increments). May slightly delay convergence to fine details if the schedule is too conservative.
++*   **When to use:** When training voxel-based radiance fields (e.g., Plenoxels) with limited views or challenging lighting conditions.
++*   **When not to use:** When using neural networks for color representation (where positional encoding regularization is used instead) or when training is already stable and high-frequency details are not being overfitted.
+ 
+ ## Background
+-Spherical Harmonics Regularization was introduced in HDR-Plenoxels to stabilize optimization for high dynamic range radiance fields [S1]. It was later adopted and adapted in F2Plenoxels to improve geometry accuracy in few-shot view synthesis [S2]. The approach is inspired by frequency regularization techniques used in FreeNeRF (positional encoding) and FourieRF (Fourier coefficients), but applied directly to SH coefficients in a voxel grid representation [S2].
++Spherical Harmonics Regularization was introduced in the context of voxel-based radiance fields, specifically in **HDR-Plenoxels** (2022) [S1] and **F2Plenoxels** (2026) [S2]. It was inspired by frequency regularization techniques used in neural radiance fields, such as those in **FreeNeRF** (positional encoding regularization) and **FourieRF** (Fourier coefficient regularization) [S2]. The method addresses the issue where high-frequency SH components cause inaccurate geometry reconstruction at the start of training due to the ambiguity between diffuse and specular reflectance [S1, S2].
+ 
+ ## Sources

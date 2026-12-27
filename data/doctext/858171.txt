@@ -1,0 +1,1051 @@
+# voxelize-cuda
+Implementatino of Voxelization using CUDA.
+
+### main.cpp
+```
+#include <sstream>
+#include <fstream>
+#include <stdio.h>
+#include <fstream>
+#include <memory>
+#include <chrono>
+#include <dirent.h>
+#include "common.h"
+#include "VoxelizerGPU.h"
+#include "VoxelizerCPU.hpp"
+#include <vector>
+
+// #ifdef USE_PCL
+#include "visualizer.hpp"
+#include <pcl/io/pcd_io.h>
+#include <pcl/io/ply_io.h>
+#include <pcl/point_types.h>
+#include <pcl/visualization/cloud_viewer.h>
+#include <cuda_fp16.h>
+// #endif 
+
+void GetDeviceInfo()
+{
+    cudaDeviceProp prop;
+
+    int count = 0;
+    cudaGetDeviceCount(&count);
+    printf("\nGPU has cuda devices: %d\n", count);
+    for (int i = 0; i < count; ++i) {
+        cudaGetDeviceProperties(&prop, i);
+        printf("----device id: %d info----\n", i);
+        printf("  GPU : %s \n", prop.name);
+        printf("  Capbility: %d.%d\n", prop.major, prop.minor);
+        printf("  Global memory: %luMB\n", prop.totalGlobalMem >> 20);
+        printf("  Const memory: %luKB\n", prop.totalConstMem  >> 10);
+        printf("  SM in a block: %luKB\n", prop.sharedMemPerBlock >> 10);
+        printf("  warp size: %d\n", prop.warpSize);
+        printf("  threads in a block: %d\n", prop.maxThreadsPerBlock);
+        printf("  block dim: (%d,%d,%d)\n", prop.maxThreadsDim[0], prop.maxThreadsDim[1], prop.maxThreadsDim[2]);
+        printf("  grid dim: (%d,%d,%d)\n", prop.maxGridSize[0], prop.maxGridSize[1], prop.maxGridSize[2]);
+        printf("----------------------\n");
+    }
+    printf("\n");
+}
+
+bool hasEnding(std::string const &fullString, std::string const &ending)
+{
+    if (fullString.length() >= ending.length()) {
+        return (0 == fullString.compare (fullString.length() - ending.length(), ending.length(), ending));
+    } else {
+        return false;
+    }
+}
+
+int getFolderFile(const char *path, std::vector<std::string>& files, const char *suffix = ".bin")
+{
+    DIR *dir;
+    struct dirent *ent;
+    if ((dir = opendir(path)) != NULL) {
+        while ((ent = readdir (dir)) != NULL) {
+            std::string file = ent->d_name;
+            if(hasEnding(file, suffix)){
+                files.push_back(file.substr(0, file.length()-4));
+            }
+        }
+        closedir(dir);
+    } else {
+        printf("No such folder: %s.", path);
+        exit(EXIT_FAILURE);
+    }
+    // Sort the file names in ascending order (small to large)
+    std::sort(files.begin(), files.end());
+
+    return EXIT_SUCCESS;
+}
+
+int loadData(const char *file, void **data, unsigned int *length)
+{
+    std::fstream dataFile(file, std::ifstream::in);
+
+    if (!dataFile.is_open()) {
+        std::cout << "Can't open files: "<< file<<std::endl;
+        return -1;
+    }
+
+    unsigned int len = 0;
+    dataFile.seekg (0, dataFile.end);
+    len = dataFile.tellg();
+    dataFile.seekg (0, dataFile.beg);
+
+    char *buffer = new char[len];
+    if (buffer==NULL) {
+        std::cout << "Can't malloc buffer."<<std::endl;
+        dataFile.close();
+        exit(EXIT_FAILURE);
+    }
+
+    dataFile.read(buffer, len);
+    dataFile.close();
+
+    *data = (void*)buffer;
+    *length = len;
+    return 0;  
+}
+
+
+static bool startswith(const char *s, const char *with, const char **last)
+{
+    while (*s++ == *with++)
+    {
+        if (*s == 0 || *with == 0)
+            break;
+    }
+    if (*with == 0)
+        *last = s + 1;
+    return *with == 0;
+}
+
+static void help()
+{
+    printf(
+        "Usage: \n"
+        "    ./centerpoint_infer ../data/test/\n"
+        "    Run centerpoint(voxelnet) inference with data under ../data/test/\n"
+        "    Optional: --verbose, enable verbose log level\n"
+    );
+    exit(EXIT_SUCCESS);
+}
+
+
+
+
+int main(int argc, const char **argv)
+{
+    if (argc < 2)
+        help();
+
+    const char *value = nullptr;
+    bool verbose = false;
+    bool visualize = false;
+    bool cpu=false;
+    for (int i = 2; i < argc; ++i) {
+        if (startswith(argv[i], "--verbose", &value)) {
+            verbose = true;
+        } else if(startswith(argv[i], "--visualize", &value)){
+            visualize = true;
+        }
+        else if(startswith(argv[i], "--cpu", &value)){
+            cpu = true;
+        }
+        else{
+            help();
+        }
+    }
+
+    const char *data_folder  = argv[1];
+
+    GetDeviceInfo();
+
+    std::vector<std::string> files;
+    getFolderFile(data_folder, files);
+
+    std::cout << "Total " << files.size() << std::endl;
+
+    Params params;
+    cudaStream_t stream = NULL;
+    checkCudaErrors(cudaStreamCreate(&stream));
+
+    std::shared_ptr<VoxelizerGPU> pre_;
+    pre_.reset(new VoxelizerGPU());
+    pre_->alloc_resource();
+
+    half* d_voxel_features;
+    unsigned int* d_voxel_indices;
+    std::vector<int> sparse_shape;
+
+    float *d_points = nullptr;   
+    // Create a PLY writer
+    pcl::PLYWriter writer;
+
+    // Create a single point cloud to store the combined data
+    pcl::PointCloud<pcl::PointXYZI>::Ptr combined_cloud(new pcl::PointCloud<pcl::PointXYZI>);
+    Visualizer point_cloud_visualizer("Point Cloud Viewer", params.feature_num);
+    Visualizer voxel_visualizer("Voxel Cloud Viewer", params.feature_num);
+    checkCudaErrors(cudaMalloc((void **)&d_points, MAX_POINTS_NUM * params.feature_num * sizeof(float)));
+    float total_cpu_time = 0.0f;
+    float total_gpu_time = 0.0f;
+    for (const auto & file : files)
+    {   
+      
+        std::string dataFile = data_folder + file + ".bin";
+
+
+        if(verbose){
+        std::cout << "\n<<<<<<<<<<<" <<std::endl;
+        std::cout << "load file: "<< dataFile <<std::endl;
+
+        }
+
+
+        unsigned int length = 0;
+        void *pc_data = NULL;
+
+        loadData(dataFile.c_str() , &pc_data, &length);
+        size_t points_num = length / (params.feature_num * sizeof(float)) ;
+        if(verbose){
+        std::cout << "find points num: " << points_num << std::endl;
+        }
+        float* point_data = static_cast<float*>(pc_data);
+        if (cpu) {
+            // Create the VoxelizerCPU object
+            VoxelizerCPU voxelizer;
+
+            // Measure CPU voxelization time
+            auto start_cpu_voxel = std::chrono::high_resolution_clock::now();
+            std::vector<Voxel> voxels = voxelizer.voxelization(point_data, points_num);
+            std::vector<std::array<float, 4>> voxel_features = voxelizer.calculateVoxelFeatures(voxels);
+            auto end_cpu_voxel = std::chrono::high_resolution_clock::now();
+            std::chrono::duration<double, std::milli> cpu_voxel_time = end_cpu_voxel - start_cpu_voxel;
+            if(verbose){
+            std::cout << "Voxelization (CPU) : " << cpu_voxel_time.count() << " ms" << std::endl;
+            }
+            total_cpu_time+= float(cpu_voxel_time.count()/files.size());
+        }
+        #ifdef USE_PCL
+        if (visualize){
+            point_cloud_visualizer.num_points = points_num;
+            point_cloud_visualizer.data = point_data;
+            point_cloud_visualizer.initialize();
+            point_cloud_visualizer.populate_cloud();
+            point_cloud_visualizer.show_cloud();
+        }
+        #endif
+
+        
+        checkCudaErrors(cudaMemcpy(d_points, pc_data, length, cudaMemcpyHostToDevice));
+        auto start_gpu_voxel = std::chrono::high_resolution_clock::now();
+        pre_->generateVoxels((float *)d_points, points_num, stream);
+        unsigned int valid_num = pre_->getOutput(&d_voxel_features, &d_voxel_indices, sparse_shape);
+        half* h_voxel_features = new half[valid_num * params.feature_num];
+        unsigned int* h_voxel_indices = new unsigned int[valid_num * 4];
+        checkCudaErrors(cudaMemcpy(h_voxel_features, d_voxel_features, valid_num * params.feature_num * sizeof(half), cudaMemcpyDeviceToHost));
+        checkCudaErrors(cudaMemcpy(h_voxel_indices, d_voxel_indices, valid_num * 4 * sizeof(unsigned int), cudaMemcpyDeviceToHost));
+        
+        auto end_gpu_voxel = std::chrono::high_resolution_clock::now();
+        std::chrono::duration<double, std::milli> gpu_voxel_time = end_gpu_voxel - start_gpu_voxel;
+        if(verbose){
+        std::cout << "Voxelization (GPU) : " << gpu_voxel_time.count() << " ms" << std::endl;  
+        }
+        total_gpu_time+= float(gpu_voxel_time.count()/files.size());
+
+        #ifdef USE_PCL
+        if (visualize){
+            float* h_float_array = new float[valid_num * params.feature_num];
+            // Convert the half array to float array element by element
+            for (size_t i = 0; i < valid_num; ++i) {
+                for(size_t f = 0; f < params.feature_num;f++){
+                    int offset = i*params.feature_num + f;
+                    h_float_array[offset] = __half2float(h_voxel_features[offset]);
+                }
+            }
+
+            voxel_visualizer.num_points = valid_num;
+            voxel_visualizer.data = h_float_array;
+            voxel_visualizer.initialize();
+            voxel_visualizer.populate_cloud();
+            voxel_visualizer.show_cloud();
+        }
+        #endif
+        if(verbose){
+        std::cout << ">>>>>>>>>>>" <<std::endl;
+        }
+    }
+
+    std::cout << "Average GPU Voxelization Time : " << total_gpu_time <<std::endl;
+    if(cpu){
+            std::cout << "Average CPU Voxelization Time : " << total_cpu_time <<std::endl;
+            std::cout << "Average GPU vs CPU Speedup : " << total_cpu_time/total_gpu_time << "x times " << std::endl;
+    }
+
+    // centerpoint.perf_report();
+    checkCudaErrors(cudaFree(d_points));
+    checkCudaErrors(cudaStreamDestroy(stream));
+    return 0;
+}
+```
+
+### include/VoxelizerCPU.hpp
+```
+#ifndef VOXELIZER_CPU_H
+#define VOXELIZER_CPU_H
+
+#include <vector>
+#include <array> // Added for std::array
+#include "common.h"
+
+// Define a structure to represent a point in the point cloud
+struct Point {
+    float x;
+    float y;
+    float z;
+    float intensity; // Assuming intensity is a feature of the point
+};
+
+// Define a structure to represent a voxel
+struct Voxel {
+    std::vector<Point> points;
+};
+
+class VoxelizerCPU {
+private:
+    Params params_;
+
+public:
+    VoxelizerCPU();
+    ~VoxelizerCPU();
+    std::vector<Voxel> voxelization(const float* points, size_t num_points);
+    std::vector<std::array<float, 4>> calculateVoxelFeatures(const std::vector<Voxel>& voxels);
+};
+
+#endif // VOXELIZER_CPU_H
+```
+
+### include/VoxelizerGPU.h
+```
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2023 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a
+ * copy of this software and associated documentation files (the "Software"),
+ * to deal in the Software without restriction, including without limitation
+ * the rights to use, copy, modify, merge, publish, distribute, sublicense,
+ * and/or sell copies of the Software, and to permit persons to whom the
+ * Software is furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+ * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+ * DEALINGS IN THE SOFTWARE.
+ */
+ 
+#include "kernel.h"
+
+class VoxelizerGPU {
+  private:
+    Params params_;
+    unsigned int *point2voxel_offset_;
+    unsigned int *hash_table_;
+    float *voxels_temp_;
+
+    unsigned int *d_real_num_voxels_;
+    unsigned int *h_real_num_voxels_;
+    half *d_voxel_features_;
+    unsigned int *d_voxel_num_;
+    unsigned int *d_voxel_indices_;
+
+    unsigned int hash_table_size_;
+    unsigned int voxels_temp_size_;
+    unsigned int voxel_features_size_;
+    unsigned int voxel_idxs_size_;
+    unsigned int voxel_num_size_;
+
+  public:
+    VoxelizerGPU();
+    ~VoxelizerGPU();
+
+    int alloc_resource();
+    int generateVoxels(const float *points, size_t points_size, cudaStream_t stream);
+    unsigned int getOutput(half** d_voxel_features, unsigned int** d_voxel_indices, std::vector<int>& sparse_shape);
+};
+```
+
+### include/common.h
+```
+#ifndef COMMON_H_
+#define COMMON_H_
+
+#include <iostream>
+#include <vector>
+#include <unordered_map>
+#include <algorithm>
+#include <string>
+#include <numeric>
+#include <cuda.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <cuda_runtime_api.h>
+#include <math.h>
+
+const unsigned int MAX_DET_NUM = 1000;           // nms_pre_max_size = 1000;
+const unsigned int DET_CHANNEL = 11;
+const unsigned int MAX_POINTS_NUM = 300000;
+const unsigned int NUM_TASKS = 6;
+
+#define checkCudaErrors(op)                                                                  \
+  {                                                                                          \
+    auto status = ((op));                                                                    \
+    if (status != 0) {                                                                       \
+      std::cout << "Cuda failure: " << cudaGetErrorString(status) << " in file " << __FILE__ \
+                << ":" << __LINE__ << " error status: " << status << std::endl;              \
+      abort();                                                                               \
+    }                                                                                        \
+  }
+
+
+class Params
+{
+  public:
+    const unsigned int task_num_stride[NUM_TASKS] = { 0, 1, 3, 5, 6, 8, };
+
+    const float out_size_factor = 8;
+    const float voxel_size[2] = { 0.2, 0.2, };
+    const float pc_range[2] = { -54, -54, };
+    const float score_threshold = 0.1;
+    const float post_center_range[6] = { -61.2, -61.2, -10.0, 61.2, 61.2, 10.0, };
+
+    const float min_x_range = -54;
+    const float max_x_range = 54;
+    const float min_y_range = -54;
+    const float max_y_range = 54;
+    const float min_z_range = -5.0;
+    const float max_z_range = 3.0;
+    
+    // the size of a pillar
+    const float pillar_x_size = 0.2;
+    const float pillar_y_size = 0.2;
+    const float pillar_z_size = 0.2;
+    const int max_points_per_voxel = 10;
+
+    const unsigned int max_voxels = 160000;
+    const unsigned int feature_num = 4;
+
+    Params() {};
+
+    int getGridXSize() {
+      return (int)std::round((max_x_range - min_x_range) / pillar_x_size);
+    }
+    int getGridYSize() {
+      return (int)std::round((max_y_range - min_y_range) / pillar_y_size);
+    }
+    int getGridZSize() {
+      return (int)std::round((max_z_range - min_z_range) / pillar_z_size);
+    }
+};
+
+#endif
+```
+
+### include/kernel.h
+```
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2023 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a
+ * copy of this software and associated documentation files (the "Software"),
+ * to deal in the Software without restriction, including without limitation
+ * the rights to use, copy, modify, merge, publish, distribute, sublicense,
+ * and/or sell copies of the Software, and to permit persons to whom the
+ * Software is furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+ * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+ * DEALINGS IN THE SOFTWARE.
+ */
+ 
+#ifndef _KERNEL_H_
+#define _KERNEL_H_
+
+#include "common.h"
+
+const int NMS_THREADS_PER_BLOCK = sizeof(uint64_t) * 8;
+const int THREADS_FOR_VOXEL = 28;
+
+#define DIVUP(x, y) (x + y - 1) / y
+
+cudaError_t voxelizationLaunch(const float *points, size_t points_size,
+        float min_x_range, float max_x_range,
+        float min_y_range, float max_y_range,
+        float min_z_range, float max_z_range,
+        float voxel_x_size, float voxel_y_size, float voxel_z_size,
+        int grid_y_size, int grid_x_size, int feature_num,
+	int max_voxels, int max_points_voxel,
+        unsigned int *hash_table,
+	unsigned int *num_points_per_voxel, float *voxel_features,
+	unsigned int *voxel_indices, unsigned int *real_voxel_num,
+        cudaStream_t stream = 0);
+
+cudaError_t featureExtractionLaunch(float *voxels_temp_,
+	unsigned int *num_points_per_voxel,
+        const unsigned int real_voxel_num, int max_points_per_voxel,
+	int feature_num, half *voxel_features, cudaStream_t stream_ = 0);
+
+
+#endif
+```
+
+### include/visualizer.hpp
+```
+#include <pcl/io/pcd_io.h>
+#include <pcl/point_types.h>
+#include <pcl/visualization/cloud_viewer.h>
+#include <boost/thread/thread.hpp>
+
+
+class Visualizer{
+    private :
+        pcl::visualization::PCLVisualizer::Ptr viewer;
+        std::string id="";
+        int dim=5;
+
+    public:
+        int num_points=0;
+        float* data;
+        Visualizer(const std::string& id, const int dim);
+        ~Visualizer();
+        pcl::PointCloud<pcl::PointXYZI>::Ptr cloud;
+        void initialize();
+        void populate_cloud();
+        void show_cloud();
+
+};
+```
+
+### src/VoxelizerCPU.cpp
+```
+#include "VoxelizerCPU.hpp"
+
+VoxelizerCPU::VoxelizerCPU() {}
+
+VoxelizerCPU::~VoxelizerCPU() {}
+
+std::vector<Voxel> VoxelizerCPU::voxelization(const float* points_data, size_t num_points) {
+    std::vector<Point> points;
+
+    // Convert the points_data to a vector of Point
+    for (size_t i = 0; i < num_points; ++i) {
+        Point point;
+        int offset = params_.feature_num * i;
+        point.x = points_data[offset];
+        point.y = points_data[offset + 1];
+        point.z = points_data[offset + 2];
+        point.intensity = points_data[offset + 3];
+        points.push_back(point);
+    }
+
+    // Calculate the number of voxels in each dimension
+    int num_voxels_x = params_.getGridXSize();
+    int num_voxels_y = params_.getGridYSize();
+    int num_voxels_z = params_.getGridZSize();
+
+    // Create a 3D grid of voxels
+    std::vector<std::vector<std::vector<Voxel>>> voxel_grid(num_voxels_x, std::vector<std::vector<Voxel>>(num_voxels_y, std::vector<Voxel>(num_voxels_z)));
+
+    // Loop through each point in the point cloud
+    for (const Point& point : points) {
+        // Calculate the voxel indices for this point
+        int voxel_x = (point.x - params_.min_x_range) / params_.pillar_x_size;
+        int voxel_y = (point.y - params_.min_y_range) / params_.pillar_y_size;
+        int voxel_z = (point.z - params_.min_z_range) / params_.pillar_z_size;
+
+        // Check if the voxel indices are within the grid bounds
+        if (voxel_x >= 0 && voxel_x < num_voxels_x &&
+            voxel_y >= 0 && voxel_y < num_voxels_y &&
+            voxel_z >= 0 && voxel_z < num_voxels_z) {
+            // Add the point to the corresponding voxel in the grid
+            voxel_grid[voxel_x][voxel_y][voxel_z].points.push_back(point);
+        }
+    }
+
+    // Flatten the voxel grid to get a 1D array of voxels
+    std::vector<Voxel> voxels;
+    for (int x = 0; x < num_voxels_x; ++x) {
+        for (int y = 0; y < num_voxels_y; ++y) {
+            for (int z = 0; z < num_voxels_z; ++z) {
+                // Check if the voxel is not empty and does not exceed the maximum number of points per voxel
+                if (!voxel_grid[x][y][z].points.empty() && voxel_grid[x][y][z].points.size() <= params_.max_points_per_voxel) {
+                    // Add the voxel to the list of voxels
+                    voxels.push_back(voxel_grid[x][y][z]);
+                }
+            }
+        }
+    }
+
+    // Return the list of voxels
+    return voxels;
+}
+
+
+
+std::vector<std::array<float, 4>> VoxelizerCPU::calculateVoxelFeatures(const std::vector<Voxel>& voxels) {
+    std::vector<std::array<float, 4>> voxel_features;
+    voxel_features.reserve(voxels.size());
+
+    for (const Voxel& voxel : voxels) {
+        float sum_x = 0.0f;
+        float sum_y = 0.0f;
+        float sum_z = 0.0f;
+        float sum_intensity = 0.0f;
+
+        size_t num_points_in_voxel = voxel.points.size();
+        for (const Point& point : voxel.points) {
+            sum_x += point.x;
+            sum_y += point.y;
+            sum_z += point.z;
+            sum_intensity += point.intensity;
+        }
+
+        if (num_points_in_voxel > 0) {
+            sum_x /= static_cast<float>(num_points_in_voxel);
+            sum_y /= static_cast<float>(num_points_in_voxel);
+            sum_z /= static_cast<float>(num_points_in_voxel);
+            sum_intensity /= static_cast<float>(num_points_in_voxel);
+        }
+
+        std::array<float, 4> feature_array = { sum_x, sum_y, sum_z, sum_intensity };
+        voxel_features.push_back(feature_array);
+    }
+
+    return voxel_features;
+}
+```
+
+### src/VoxelizerGPU.cpp
+```
+#include "VoxelizerGPU.h"
+#include <assert.h>
+#include <iostream>
+
+VoxelizerGPU::VoxelizerGPU()
+{}
+
+VoxelizerGPU::~VoxelizerGPU()
+{
+    checkCudaErrors(cudaFree(hash_table_));
+    checkCudaErrors(cudaFree(voxels_temp_));
+
+    checkCudaErrors(cudaFree(d_voxel_features_));
+    checkCudaErrors(cudaFree(d_voxel_num_));
+    checkCudaErrors(cudaFree(d_voxel_indices_));
+
+    checkCudaErrors(cudaFree(d_real_num_voxels_));
+    checkCudaErrors(cudaFreeHost(h_real_num_voxels_));
+}
+
+unsigned int VoxelizerGPU::getOutput(half** d_voxel_features, unsigned int** d_voxel_indices, std::vector<int>& sparse_shape){
+    *d_voxel_features = d_voxel_features_;
+    *d_voxel_indices = d_voxel_indices_;
+
+    sparse_shape.clear();
+    sparse_shape.push_back(params_.getGridZSize() + 1);
+    sparse_shape.push_back(params_.getGridYSize());
+    sparse_shape.push_back(params_.getGridXSize());
+
+    return *h_real_num_voxels_;
+}
+
+int VoxelizerGPU::alloc_resource(){
+    hash_table_size_ = MAX_POINTS_NUM * 2 * 2 * sizeof(unsigned int);
+
+    voxels_temp_size_ = params_.max_voxels * params_.max_points_per_voxel * params_.feature_num * sizeof(float);
+    voxel_features_size_ = params_.max_voxels * params_.max_points_per_voxel * params_.feature_num * sizeof(half);
+
+    checkCudaErrors(cudaMallocManaged((void **)&hash_table_, hash_table_size_));
+    checkCudaErrors(cudaMallocManaged((void **)&voxels_temp_, voxels_temp_size_));
+
+    voxel_num_size_ = params_.max_voxels * sizeof(unsigned int);
+    voxel_idxs_size_ = params_.max_voxels * 4 * sizeof(unsigned int);
+
+    checkCudaErrors(cudaMallocManaged((void **)&d_voxel_features_, voxel_features_size_));
+    checkCudaErrors(cudaMallocManaged((void **)&d_voxel_num_, voxel_num_size_));
+    checkCudaErrors(cudaMallocManaged((void **)&d_voxel_indices_, voxel_idxs_size_));
+    checkCudaErrors(cudaMalloc((void **)&d_real_num_voxels_, sizeof(unsigned int)));
+    checkCudaErrors(cudaMallocHost((void **)&h_real_num_voxels_, sizeof(unsigned int)));
+    
+    checkCudaErrors(cudaMemset(d_voxel_num_, 0, voxel_num_size_));
+    checkCudaErrors(cudaMemset(d_voxel_features_, 0, voxel_features_size_));
+    checkCudaErrors(cudaMemset(d_voxel_indices_, 0, voxel_idxs_size_));
+    checkCudaErrors(cudaMemset(d_real_num_voxels_, 0, sizeof(unsigned int)));
+
+    return 0;
+}
+
+int VoxelizerGPU::generateVoxels(const float *points, size_t points_size, cudaStream_t stream)
+{
+    // flash memory for every run 
+    checkCudaErrors(cudaMemsetAsync(hash_table_, 0xff, hash_table_size_, stream));
+    checkCudaErrors(cudaMemsetAsync(voxels_temp_, 0xff, voxels_temp_size_, stream));
+
+    checkCudaErrors(cudaMemsetAsync(d_voxel_num_, 0, voxel_num_size_, stream));
+    checkCudaErrors(cudaMemsetAsync(d_real_num_voxels_, 0, sizeof(unsigned int), stream));
+    checkCudaErrors(cudaStreamSynchronize(stream));
+
+    checkCudaErrors(voxelizationLaunch(points, points_size,
+          params_.min_x_range, params_.max_x_range,
+          params_.min_y_range, params_.max_y_range,
+          params_.min_z_range, params_.max_z_range,
+          params_.pillar_x_size, params_.pillar_y_size, params_.pillar_z_size,
+          params_.getGridYSize(), params_.getGridXSize(), params_.feature_num, params_.max_voxels,
+          params_.max_points_per_voxel, hash_table_,
+    d_voxel_num_, /*d_voxel_features_*/voxels_temp_, d_voxel_indices_,
+    d_real_num_voxels_, stream));
+    checkCudaErrors(cudaMemcpyAsync(h_real_num_voxels_, d_real_num_voxels_, sizeof(int), cudaMemcpyDeviceToHost, stream));
+    checkCudaErrors(cudaStreamSynchronize(stream));
+
+    checkCudaErrors(featureExtractionLaunch(voxels_temp_, d_voxel_num_,
+          *h_real_num_voxels_, params_.max_points_per_voxel, params_.feature_num,
+    d_voxel_features_, stream));
+
+    checkCudaErrors(cudaStreamSynchronize(stream));
+    return 0;
+}
+```
+
+### src/preprocess_kernel.cu
+```
+#include "kernel.h"
+
+__device__ inline uint64_t hash(uint64_t k) {
+  k ^= k >> 16;
+  k *= 0x85ebca6b;
+  k ^= k >> 13;
+  k *= 0xc2b2ae35;
+  k ^= k >> 16;
+  return k;
+}
+
+__device__ inline void insertHashTable(const uint32_t key, uint32_t *value,
+		const uint32_t hash_size, uint32_t *hash_table) {
+  
+  // The applies hash function on the key ( which is voxel_offset ).
+  // The hash table is an array with all keys stored first followed by values.
+  // For ex : [k1,k2,k3...,v1,v2,v3..]
+  // The hash value is used to find the slot in the hash_map using mod.
+  // Divide by 2 because it stores both keys and values.
+  // For slot, we apply atomic compare and swap function.
+  // It returns the current key in the slot. 3 possibilities :
+  // 1. If empty, that means the insertion was successfull. We then insert corresponding value
+  //    which is the unique voxel index.
+  // 2. If key matches current key, it means this voxel offset is already in hash table.
+  // 3. If key is another key, that is a collision, which means a different key with same hash value eixsts in table.
+  //    Apply linear probing to solve this problem. Check in the next slot.
+  uint64_t hash_value = hash(key);
+  uint32_t slot = hash_value % (hash_size / 2)/*key, value*/;
+  uint32_t empty_key = UINT32_MAX;
+  while (true) {
+     uint32_t pre_key = atomicCAS(hash_table + slot, empty_key, key);
+     if (pre_key == empty_key) {
+       hash_table[slot + hash_size / 2 /*offset*/] = atomicAdd(value, 1);
+       break;
+     } else if (pre_key == key) {
+       break;
+     }
+     slot = (slot + 1) % (hash_size / 2);
+  }
+}
+
+__device__ inline uint32_t lookupHashTable(const uint32_t key, const uint32_t hash_size, const uint32_t *hash_table) {
+  uint64_t hash_value = hash(key);
+  uint32_t slot = hash_value % (hash_size / 2)/*key, value*/;
+  uint32_t empty_key = UINT32_MAX;
+  int cnt = 0;
+  while (cnt < 100 /* need to be adjusted according to data*/) {
+    cnt++;
+    if (hash_table[slot] == key) {
+      return hash_table[slot + hash_size / 2];
+    } else if (hash_table[slot] == empty_key) {
+      return empty_key;
+    } else {
+      slot = (slot + 1) % (hash_size / 2);
+    }
+  }
+  return empty_key;
+}
+
+__global__ void buildHashKernel(const float *points, size_t points_size,
+        float min_x_range, float max_x_range,
+        float min_y_range, float max_y_range,
+        float min_z_range, float max_z_range,
+        float voxel_x_size, float voxel_y_size, float voxel_z_size,
+        int grid_y_size, int grid_x_size, int feature_num,
+	unsigned int *hash_table, unsigned int *real_voxel_num) {
+  int point_idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (point_idx >= points_size) {
+    return;
+  }
+  
+  float px = points[feature_num * point_idx];
+  float py = points[feature_num * point_idx + 1];
+  float pz = points[feature_num * point_idx + 2];
+
+  if( px < min_x_range || px >= max_x_range || py < min_y_range || py >= max_y_range
+    || pz < min_z_range || pz >= max_z_range) {
+    return;
+  }
+
+  unsigned int voxel_idx = floorf((px - min_x_range) / voxel_x_size);
+  unsigned int voxel_idy = floorf((py - min_y_range) / voxel_y_size);
+  unsigned int voxel_idz = floorf((pz - min_z_range) / voxel_z_size);
+  unsigned int voxel_offset = voxel_idz * grid_y_size * grid_x_size
+	                    + voxel_idy * grid_x_size
+                            + voxel_idx;
+  insertHashTable(voxel_offset, real_voxel_num, points_size * 2 * 2, hash_table);
+}
+
+__global__ void voxelizationKernel(const float *points, size_t points_size,
+        float min_x_range, float max_x_range,
+        float min_y_range, float max_y_range,
+        float min_z_range, float max_z_range,
+        float voxel_x_size, float voxel_y_size, float voxel_z_size,
+        int grid_y_size, int grid_x_size, int feature_num, int max_voxels,
+        int max_points_per_voxel,
+	unsigned int *hash_table, unsigned int *num_points_per_voxel,
+	float *voxels_temp, unsigned int *voxel_indices, unsigned int *real_voxel_num) {
+  
+  // give every point to a thread. Find the index of the current point within this kernel.
+  int point_idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (point_idx >= points_size) {
+    return;
+  }
+  
+  // points is the array of points in point cloud storing point features (x,y,z,intensity,t) 
+  // in a serialized formaat. We access px,py,pz of this point now.
+  // feature_num is 5
+  float px = points[feature_num * point_idx];
+  float py = points[feature_num * point_idx + 1];
+  float pz = points[feature_num * point_idx + 2];
+
+  // If the point is outside the range along (x,y,z) dim then just stop further 
+  // processing and return.
+  if( px < min_x_range || px >= max_x_range || py < min_y_range || py >= max_y_range
+    || pz < min_z_range || pz >= max_z_range) {
+    return;
+  }
+
+  // Now find the voxel id for this point using the usual voxel conversion logic.
+  unsigned int voxel_idx = floorf((px - min_x_range) / voxel_x_size);
+  unsigned int voxel_idy = floorf((py - min_y_range) / voxel_y_size);
+  unsigned int voxel_idz = floorf((pz - min_z_range) / voxel_z_size);
+  // Now find the voxel offset, which is the index of the voxel if all voxels are flattened.
+  unsigned int voxel_offset = voxel_idz * grid_y_size * grid_x_size
+	                    + voxel_idy * grid_x_size
+                            + voxel_idx;
+  
+  // The hash table we built earlier contains the mapping from each unique voxel_offset 
+  // to the corresponding voxel id. Lets say, in 2D space we have 100x100 voxels but only
+  // 200 voxels are occupied. Then instead of storing and searching information in 100x100 
+  // space, using hashmaps allows us to lookup only in the constrained 200 sized space. 
+  // This makes processing of voxel information faster, in cases when point cloud is sparse.
+  // This makes it efficient in both memory and time compexity.
+  // scatter to voxels
+  unsigned int voxel_id = lookupHashTable(voxel_offset, points_size * 2 * 2, hash_table);
+  // If the current voxel id is greater than max_voxels, simply return.
+  if (voxel_id >= max_voxels) {
+    return;
+  }
+  
+  // num_points_per_voxel is an array of size of total valid voxels,
+  // and stores count of how many points per voxel exist.
+  // here we increment the number of points in current voxel id by 1.
+  unsigned int current_num = atomicAdd(num_points_per_voxel + voxel_id, 1);
+
+  // Now we copy the current points features (x,y,z,i,t) to the voxel_temp array 
+  // in its correct position. voxel_temp array stores all points features of all voxels,
+  // in a serialized fashion in order of the voxel_id. For for example, for first voxel, ( if max points per voxel = 3),
+  // voxel_temp stores [x11,y11,z11,i11,t11,x12,y12,z12,i12,t12,x13,y13,z13,i13,t13]. where i featureij indicates voxelid and j indiciates pointid i
+  // in that voxel. We define src_offset and dst_offset using point_idx and voxel_id respectively.
+  // Here is where the assignment of points from point array to voxel_temp array happens. 
+  if (current_num < max_points_per_voxel) {
+    unsigned int dst_offset = voxel_id * (feature_num * max_points_per_voxel) + current_num * feature_num;
+    unsigned int src_offset = point_idx * feature_num;
+    for (int feature_idx = 0; feature_idx < feature_num; ++feature_idx) {
+      voxels_temp[dst_offset + feature_idx] = points[src_offset + feature_idx];
+    }
+    // 
+    // now only deal with batch_size = 1
+    // since not sure what the input format will be if batch size > 1
+    // voxel_indices stores 3D voxel poistions (b,x,y,z) where b is batch_size.
+    // The voxel_indices stores this information serially in order of the voxel_id.
+    uint4 idx = {0, voxel_idz, voxel_idy, voxel_idx};
+    ((uint4 *)voxel_indices)[voxel_id] = idx;
+
+  }
+}
+
+__global__ void featureExtractionKernel(float *voxels_temp,
+		unsigned int *num_points_per_voxel,
+		int max_points_per_voxel, int feature_num, half *voxel_features) {
+  // Apply feature extraction on voxels by using one thread for each voxel
+  // Get voxel_id using block and thread id.
+  int voxel_idx = blockIdx.x * blockDim.x + threadIdx.x;
+
+  // If number_points_per_voxel is greater than max_points_per_voxel, clip the value
+  num_points_per_voxel[voxel_idx] = num_points_per_voxel[voxel_idx] > max_points_per_voxel ?
+	                                          max_points_per_voxel :  num_points_per_voxel[voxel_idx];
+  // Get number of points for this particular voxel
+  int valid_points_num = num_points_per_voxel[voxel_idx];
+
+  // To extract points features for this voxel from voxel_temp,
+  // calculate offset (index offset from index 0 in voxel_temp)
+  int offset = voxel_idx * max_points_per_voxel * feature_num;
+  // Now the goal is to take average for each feature (x,y,z,i,t) of every point in this voxel.
+  // For each voxel in voxel_temp, the first point feature info is updated by summing up
+  // info for all other points. 
+  // offset is id of voxel, 
+  for (int feature_idx = 0; feature_idx< feature_num; ++feature_idx) {
+    for (int point_idx = 0; point_idx < valid_points_num - 1; ++point_idx) {
+      voxels_temp[offset + feature_idx] += voxels_temp[offset + (point_idx + 1) * feature_num + feature_idx];
+    }
+    voxels_temp[offset + feature_idx] /= valid_points_num;
+  }
+
+  // The voxel_features array stores the averaged out voxel features
+  // from voxel_temp in a contiguous manner. The features are converted to "half"
+  // for memory efficiency.
+  // move to be continuous
+  for (int feature_idx = 0; feature_idx < feature_num; ++feature_idx) {
+    int dst_offset = voxel_idx * feature_num;
+    int src_offset = voxel_idx * feature_num * max_points_per_voxel;
+    voxel_features[dst_offset + feature_idx] = __float2half(voxels_temp[src_offset + feature_idx]);
+  }
+}
+
+cudaError_t featureExtractionLaunch(float *voxels_temp, unsigned int *num_points_per_voxel,
+        const unsigned int real_voxel_num, int max_points_per_voxel, int feature_num,
+	half *voxel_features, cudaStream_t stream)
+{
+  int threadNum = THREADS_FOR_VOXEL;
+  dim3 blocks((real_voxel_num + threadNum - 1) / threadNum);
+  dim3 threads(threadNum);
+  featureExtractionKernel<<<blocks, threads, 0, stream>>>
+    (voxels_temp, num_points_per_voxel,
+        max_points_per_voxel, feature_num, voxel_features);
+  cudaError_t err = cudaGetLastError();
+  return err;
+}
+
+cudaError_t voxelizationLaunch(const float *points, size_t points_size,
+        float min_x_range, float max_x_range,
+        float min_y_range, float max_y_range,
+        float min_z_range, float max_z_range,
+        float voxel_x_size, float voxel_y_size, float voxel_z_size,
+        int grid_y_size, int grid_x_size, int feature_num, int max_voxels,
+	int max_points_per_voxel,
+	unsigned int *hash_table, unsigned int *num_points_per_voxel,
+	float *voxel_features, unsigned int *voxel_indices,
+	unsigned int *real_voxel_num, cudaStream_t stream)
+{
+  // how many threads in each block
+  int threadNum = THREADS_FOR_VOXEL;
+  // how many blocks needed if each point gets on thread.
+  dim3 blocks((points_size+threadNum-1)/threadNum);
+  // how many threads in each block
+  dim3 threads(threadNum);
+  // how many blocks needed to launch the kernel, how many threads in each block,
+  // how many bytes for dynamic shared memory  ( zero here), cuda stream
+  buildHashKernel<<<blocks, threads, 0, stream>>>
+    (points, points_size,
+        min_x_range, max_x_range,
+        min_y_range, max_y_range,
+        min_z_range, max_z_range,
+        voxel_x_size, voxel_y_size, voxel_z_size,
+        grid_y_size, grid_x_size, feature_num, hash_table,
+	real_voxel_num);
+  voxelizationKernel<<<blocks, threads, 0, stream>>>
+    (points, points_size,
+        min_x_range, max_x_range,
+        min_y_range, max_y_range,
+        min_z_range, max_z_range,
+        voxel_x_size, voxel_y_size, voxel_z_size,
+        grid_y_size, grid_x_size, feature_num, max_voxels,
+        max_points_per_voxel, hash_table,
+	num_points_per_voxel, voxel_features, voxel_indices, real_voxel_num);
+  cudaError_t err = cudaGetLastError();
+  return err;
+}
+```
+
+### src/visualizer.cpp
+```
+#include "visualizer.hpp"
+#include <chrono>
+#include <thread>
+
+
+
+Visualizer::Visualizer(const std::string& id, int dim)
+    : id(id), dim(dim) {
+            viewer.reset(new pcl::visualization::PCLVisualizer(id));
+
+    }
+
+Visualizer::~Visualizer(){
+
+}
+
+void Visualizer::initialize() {
+    cloud.reset(new pcl::PointCloud<pcl::PointXYZI>);
+
+}
+
+void Visualizer::populate_cloud() {
+    cloud->width = num_points;
+    cloud->height = 1;
+    cloud->is_dense = false;
+    cloud->points.resize(cloud->width * cloud->height);
+
+    for (size_t i = 0; i < num_points; ++i) {
+        int offset = dim * i;
+        cloud->points[i].x = data[offset];
+        cloud->points[i].y = data[offset + 1];
+        cloud->points[i].z = data[offset + 2];
+        cloud->points[i].intensity = data[offset + 3];
+    }
+}
+
+void Visualizer::show_cloud(){
+        // viewer->showCloud(cloud);
+        pcl::visualization::PointCloudColorHandlerGenericField<pcl::PointXYZI> intensity_color_handler(cloud, "intensity");
+
+        viewer->addPointCloud<pcl::PointXYZI>(cloud, intensity_color_handler, "cloud");
+
+        // Update the viewer
+        viewer->spinOnce(100); // Show the point cloud for 10 milliseconds
+
+        // Remove the point cloud from the viewer
+        viewer->removePointCloud("cloud");
+
+        // viewer->close();
+        
+}
+```

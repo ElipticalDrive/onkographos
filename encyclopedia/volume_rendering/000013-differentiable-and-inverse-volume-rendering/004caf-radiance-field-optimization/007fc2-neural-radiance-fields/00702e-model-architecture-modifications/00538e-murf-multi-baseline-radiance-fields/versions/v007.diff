@@ -1,0 +1,161 @@
+--- v006.md
++++ v007.md
+@@ -1,4 +1,3 @@
+ # MuRF (Multi-Baseline Radiance Fields)
+-Also called: Multi-Baseline Radiance Fields
+ 
+ ## Overview
+@@ -6,5 +5,5 @@
+ 
+ ## How it works
+-**Inputs:** A set of $K$ input images $\{I_k\}_{k=1}^K$ with known camera poses, and a target camera pose for the novel view [S1].
++**Inputs:** A set of $K$ input images $\{I_k\}_{k=1}^K$ and a target camera pose for the novel view [S1].
+ **Outputs:** A rendered target image of resolution $H \times W$ [S1].
+ 
+@@ -65,11 +64,13 @@
+         self.D = D
+         self.spatial_H, self.spatial_W = H // 8, W // 8
+-        # C = 3 (color) + K * C_feat (features) + K*(K-1)/2 (cosine similarities)
++        # C is the aggregated channel dimension: colors + features + cosine similarities
+         self.C = 3 + K * C_feat + K * (K - 1) // 2
+         
+         # (2+1)D CNN Decoder: 2D spatial conv (3x3x1) + 1D depth conv (1x1x3)
+         self.decoder_2d = nn.Conv3d(self.C, self.C, kernel_size=(1, 3, 3), padding=(0, 1, 1))
+-        self.decoder_1d = nn.Conv3d(self.C, 2, kernel_size=(3, 1, 1), padding=(1, 0, 0)) # Outputs density and color
++        self.decoder_1d = nn.Conv3d(self.C, 4, kernel_size=(3, 1, 1), padding=(1, 0, 0)) # Outputs 1 density + 3 color
+         self.upsampler = nn.Upsample(scale_factor=8, mode='bilinear', align_corners=False)
++        # Joint multi-view Transformer (extends 2-view cross-attention to K views)
++        self.transformer = nn.MultiheadAttention(embed_dim=C_feat, num_heads=4, batch_first=True)
+ 
+     def extract_features(self, images):
+@@ -82,17 +83,12 @@
+         cnn = nn.Sequential(
+             nn.Conv2d(3, 32, 3, padding=1), nn.ReLU(),
+-            nn.Conv2d(32, 32, 3, padding=1), nn.ReLU(), nn.MaxPool2d(2),
+-            nn.Conv2d(32, 64, 3, padding=1), nn.ReLU(),
+-            nn.Conv2d(64, 64, 3, padding=1), nn.ReLU(), nn.MaxPool2d(2),
+-            nn.Conv2d(64, 128, 3, padding=1), nn.ReLU(),
+-            nn.Conv2d(128, 128, 3, padding=1), nn.ReLU(), nn.MaxPool2d(2)
++            nn.Conv2d(32, 32, 3, padding=1), nn.ReLU(), nn.Conv2d(32, 64, 3, stride=2, padding=1), nn.ReLU(),
++            nn.Conv2d(64, 64, 3, padding=1), nn.ReLU(), nn.Conv2d(64, 128, 3, stride=2, padding=1), nn.ReLU(),
++            nn.Conv2d(128, 128, 3, padding=1), nn.ReLU(), nn.Conv2d(128, 128, 3, stride=2, padding=1), nn.ReLU()
+         )
+-        features_1_8 = [cnn(img.permute(2, 0, 1)).unsqueeze(0) for img in images]
+-        # Joint multi-view Transformer on 1/8 features (extends 2-view cross-attention to K views)
+-        return self.transformer(features_1_8)
+-
+-    def transformer(self, features):
+-        """Simplified multi-view transformer: cross-attention across K views."""
+-        return features
++        features_1_8 = [cnn(img.permute(2, 0, 1)).unsqueeze(0) for img in images] # (K, 128, H/8, W/8)
++        # Joint multi-view Transformer on 1/8 features
++        feats_tensor = torch.stack(features_1_8, dim=1) # (K, 1, 128, H/8, W/8)
++        return self.transformer(feats_tensor)
+ 
+     def construct_volume(self, target_cam, input_images, multi_view_features):
+@@ -104,7 +100,6 @@
+         :return: Volume z of shape (8, 8, D, C)
+         """
+-        volume = []
++        volume = torch.zeros(self.spatial_H, self.spatial_W, self.D, self.C)
+         for i in range(self.spatial_H):
+-            row = []
+             for j in range(self.spatial_W):
+                 # Cast ray from target camera through subsampled pixel (i*8, j*8)
+@@ -129,24 +124,31 @@
+                 # Concatenate sampled colors, features, and cosine similarities
+                 z_elem = torch.cat([torch.stack(colors), torch.stack(feats), torch.stack(sims)], dim=-1)
+-                row.append(z_elem)
+-            volume.append(torch.stack(row))
+-        return torch.stack(volume) # Shape: (8, 8, D, C)
++                volume[i, j] = z_elem
++        return volume # Shape: (8, 8, D, C)
+ 
+     def cast_ray(self, cam, u, v):
+         """Standard pinhole camera ray casting."""
+-        return cam.origin, cam.direction(u, v)
++        dx = (u - cam.cx) / cam.fx
++        dy = (v - cam.cy) / cam.fy
++        return cam.origin, torch.tensor([dx, dy, 1.0])
+ 
+     def sample_equidistant(self, origin, direction, D):
+         """Returns D points along direction from origin."""
+         t = torch.linspace(0, 1, D)
+-        return origin + t.unsqueeze(1) * direction
++        return origin.unsqueeze(0) + t.unsqueeze(1) * direction.unsqueeze(0)
+ 
+     def project_to_image(self, points_3d, cam):
+-        """Project 3D points to 2D image coordinates."""
+-        return cam.project(points_3d)
++        """Project 3D points to 2D image coordinates normalized to [-1, 1]."""
++        pts = points_3d - cam.origin
++        z = pts[:, 2]
++        x = pts[:, 0] / z * cam.fx + cam.cx
++        y = pts[:, 1] / z * cam.fy + cam.cy
++        u_norm = 2 * (x / cam.W) - 1
++        v_norm = 2 * (y / cam.H) - 1
++        return torch.stack([u_norm, v_norm], dim=-1).unsqueeze(0)
+ 
+     def bilinear_sample(self, tensor_2d, uv):
+         """Sample values from 2D tensor at uv coordinates."""
+-        return F.grid_sample(tensor_2d, uv.unsqueeze(0), align_corners=False).squeeze(0)
++        return F.grid_sample(tensor_2d.unsqueeze(0), uv, align_corners=False).squeeze(0)
+ 
+     def cosine_similarity(self, a, b):
+@@ -161,10 +163,10 @@
+         """
+         # Permute to (N, C, D, H, W) for Conv3d
+-        x = volume_z.permute(0, 3, 2, 1, 4) # (1, C, D, 8, 8)
++        x = volume_z.permute(3, 2, 0, 1).unsqueeze(0) # (1, C, D, 8, 8)
+         # 2D spatial convolution (3x3x1)
+         x = self.decoder_2d(x)
+         # 1D depth convolution (1x1x3)
+         x = self.decoder_1d(x)
+-        return x
++        return x.squeeze(0).permute(1, 2, 3, 0) # (D, 8, 8, 4)
+ 
+     def render(self, target_cam, input_images):
+@@ -173,5 +175,5 @@
+         volume_z = self.construct_volume(target_cam, input_images, features)
+         low_res_radiance = self.decode_radiance_field(volume_z)
+-        full_res_radiance = self.upsampler(low_res_radiance)
++        full_res_radiance = self.upsampler(low_res_radiance.permute(3, 0, 1, 2)).permute(0, 2, 3, 1)
+         # Standard volumetric rendering [G]
+         return self.volume_render(full_res_radiance, target_cam)
+@@ -179,5 +181,15 @@
+     def volume_render(self, radiance_field, cam):
+         """Integrates density and color along rays using standard volume rendering equation [G]."""
+-        pass
++        # radiance_field: (D, H, W, 4) -> density, color
++        T = torch.ones(radiance_field.shape[0], radiance_field.shape[2], radiance_field.shape[3])
++        out_color = torch.zeros(radiance_field.shape[2], radiance_field.shape[3], 3)
++        for d in range(radiance_field.shape[0]):
++            sigma = radiance_field[d, :, :, 0]
++            c = radiance_field[d, :, :, 1:]
++            alpha = 1 - torch.exp(-sigma)
++            weight = T * alpha
++            out_color += weight.unsqueeze(-1) * c
++            T *= (1 - alpha)
++        return out_color
+ ```
+ 
+@@ -189,6 +201,6 @@
+ 
+ **Edge Cases and Pitfalls:**
+-*   **Large Baselines:** Using a reference view volume (aligned with an input view) for large baselines causes failure because the overlap between the reference and target view is small, leading to missing information outside the epipolar lines of the reference view [S1]. MuRF avoids this by aligning the volume with the target view [S1].
+-*   **Information Loss:** The $8\times$ spatial subsampling risks losing information if only a single point is sampled per ray [S1]. The method addresses this by sampling features and colors from multiple input views and computing cosine similarities for consistency cues [S1].
++*   **Large Baselines:** Using a reference view volume (aligned with an input view) for large baselines causes failure because the overlap between the reference and target view is small, leading to missing information outside the epipolar lines of the reference view [S1]. MuRF constructs a target view frustum volume aligned with the target view to avoid this [S1].
++*   **Information Loss:** The $8\times$ spatial subsampling risks losing information if only a single point is sampled per ray; the method mitigates this by sampling $D$ equidistant points and aggregating multi-view cosine similarity cues [S1].
+ 
+ ## Operating characteristics
+@@ -196,8 +208,8 @@
+ *   **Measured Performance:** MuRF achieves state-of-the-art performance across multiple baseline settings on DTU, LLFF, RealEstate10K, and Mip-NeRF 360 datasets [S1]. It outperforms specialized small baseline methods (e.g., ENeRF) and large baseline methods (e.g., AttnRend) [S1].
+ *   **Strengths:** General applicability to both small and large baselines; zero-shot generalization ability; explicit 3D context modeling via CNN decoder [S1].
+-*   **Limitations:** Requires known camera poses for input and target views [S1]. Performance may degrade if the target view is outside the convex hull of input views (standard NeRF limitation, implied by frustum volume construction) [S1].
++*   **Limitations:** Not given in the sources.
+ 
+ ## Background
+-MuRF was proposed by Haofei Xu, Fisher Yu, et al. from ETH Zurich, University of Tübingen, Monash University, Shanghai Jiao Tong University, and Microsoft [S1]. The paper was published in CVPR 2024 [S1]. It addresses the limitations of previous feed-forward NeRF methods that were specialized for either small or large baselines, by introducing a target view frustum volume representation [S1].
++MuRF was introduced by Xu et al. and posted on arXiv in June 2024 [S1]. It addresses the limitations of previous feed-forward NeRF methods that were specialized for either small or large baselines, by introducing a target view frustum volume representation [S1].
+ 
+ ## Sources

@@ -1,0 +1,193 @@
+Problem B_3DS_eval_B_dB() evaluates the three field components with three independent calls to interp3Dcomp_eval_df() (src/Bfield/B_3DS.c:370-382; same pattern for eval_B at lines 321-323). B_r, B_phi and B_z live on the same grid, so ea...
+
+Fuse the three B-component spline evaluations in B_3DS (shared grid index/basis): −18% wall on a GPU guiding-center run, bit-identical · Issue #224 · ascot4fusion/ascot5 · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Fuse the three B-component spline evaluations in B_3DS (shared grid index/basis): −18% wall on a GPU guiding-center run, bit-identical #224
+New issue
+Copy link
+New issue
+Copy link
+Open
+Open
+Fuse the three B-component spline evaluations in B_3DS (shared grid index/basis): −18% wall on a GPU guiding-center run, bit-identical#224
+Copy link
+Description
+ZMYsamuel
+opened on Jul 19, 2026
+Issue body actions
+Problem
+B_3DS_eval_B_dB() evaluates the three field components with three independent calls to
+interp3Dcomp_eval_df() (src/Bfield/B_3DS.c:370-382; same pattern for eval_B at lines
+321-323). B_r, B_phi and B_z live on the same grid, so each call recomputes exactly the same
+work: the cell-index arithmetic and the full set of tricubic basis polynomials. Only the
+coefficient array differs between the three calls.
+On the GPU this triples a nontrivial amount of register-resident basis state and repeats the
+index computation inside the hottest kernels. step_gc_rk4 performs 4 B_field_eval_B_dB
+calls per marker per step (RK4 stages), i.e. 12 index/basis computations per step where 4
+would suffice.
+Evidence
+Measured on a 1M-marker, collisionless, fixed-step guiding-center case (B_3DS field,
+FIXEDSTEP_GYRODEFINED=20, SIM_MODE=2, ENABLE_ADAPTIVE=0), 4x NVIDIA H200 (sm_90), NVHPC 26.x.
+Base commit was 74d274d — the tip of the feature/gpu-adaptative-time-step branch we used at
+ISC26, not develop; we will re-measure on current develop before opening any PR:
+build
+wall (compute, s)
+vs previous
+endcond histogram
+baseline stack (see note)
+524.7
+—
+exact match
++ fused 3-component B eval
+431.2
+−17.8% (1.22x)
+exact match
+Note: the increment was measured on top of an already-optimized build (our SCC stack), not on
+the unmodified baseline, so the −18% is the isolated contribution of the fusion. End-condition
+histogram (785230 sim_time / 214770 wall_collision, 0 aborts) is exact, and the fusion is
+bit-identical by construction: it computes the same index and the same basis values once
+instead of three times, and the per-component dot products are evaluated in the same order.
+Provenance caveat: since our measurements, develop commit a9922c4 removed the second-order
+derivative evaluation from interp3Dcomp_eval_df (splitting it off into the new
+interp3Dcomp_eval_ddf), so each per-component call is now cheaper than the one we measured
+against. The three-fold redundancy itself is unchanged on develop @ d8c21ec — B_3DS.c still
+makes three independent calls on a shared grid — but the fusion's relative gain on current
+develop may well be smaller than the −18% above. We will re-measure on develop before any
+PR and report the numbers there.
+On a full-orbit (step_fo_vpa) case the same change gives a smaller but real −2.8% (only one
+full eval_B_dB per step there; same 74d274d base and caveat as above).
+Mechanism (from ncu on H200, same 74d274d build): both hot kernels sit at 255 registers/thread
+(the sm_90 cap) with 12.5% occupancy and ~56% long-scoreboard stalls — memory-latency bound.
+The fusion wins
+by removing redundant coefficient-pointer traffic and basis recomputation in a regime where
+occupancy cannot go up; it does not need extra registers because the three evaluations share
+the basis values that previously existed as three private copies.
+Proposal
+Add fused evaluators, e.g. interp3Dcomp_eval_f3() / interp3Dcomp_eval_df3(), taking three
+interp3D_data* that share a grid (assert/document the precondition), and use them from
+B_3DS_eval_B() / B_3DS_eval_B_dB(). B_STS and other multi-component consumers could adopt
+the same helpers later. No API breakage: the existing single-component functions stay.
+Prior art we want to acknowledge: PR #211 (@seanyeh77, NYCU's team) proposed the same fusion
+idea (a fused eval_f3, extended with a fused derivative wrapper); it targeted main and was
+closed. Our implementation was developed independently and measured on the GC path where the
+payoff is largest; we are happy to coordinate or cede to whichever version the maintainers
+prefer.
+Offer
+If the maintainers are interested, we would be glad to prepare a PR against develop: we have
+a working, macro-guarded implementation, and would rebase it onto current develop (branch
+feature/<this issue>-fused-beval, rebase-only, Doxygen'd) with the fused helpers made
+unconditional, plus fresh before/after numbers measured on develop itself on H200. Happy to
+also run A100/V100 checks if someone can point us at reference cases you trust.
+Disclosure: this comes out of NTHU's ISC26 Student Cluster Competition work on ASCOT5 (the
+same effort behind issue #221 / PR #222); correctness methodology was an end-condition
+histogram gate vs the unmodified binary plus bit-level comparison of the endstate fields
+(r, z, phi, time, mileage, B components).
+Activity
+ZMYsamuel commented on Jul 20, 2026
+ZMYsamuel
+on Jul 20, 2026
+ContributorAuthor
+More actions
+I said in the issue text that we would re-measure on current develop before proposing
+anything, so here are those numbers — plus a correction to one of my own claims.
+Correction first: "bit-identical by construction" is not safe to assert
+The issue says the fusion is bit-identical by construction, on the reasoning that it computes
+the same index and the same basis once instead of three times and evaluates the per-component
+sums in the same order. The reasoning about the source is right, but the conclusion about the
+results does not follow, and I have now measured a case where it fails.
+My first implementation expressed the three components as a short loop over the three spline
+structs. The arithmetic text was byte-identical to the original, but on a 1M-marker run
+21 markers out of 1 000 000 ended up with different endstate values — largest deviation
+9.6e-10 relative (prprt) and 2.0e-10 absolute (theta). End conditions, mileage and
+walltile were bit-identical for every marker and the end-condition census was unchanged, so
+it was physically harmless, but it was not bitwise reproducible.
+The controls matter here, so: the same binary run twice is bit-identical on every physics
+field (0 differences), for both the unmodified and the fused build, so those 21 markers are
+attributable to the change and not to run-to-run variation. The cause is visible in the SASS —
+nvc left the three-component loop rolled, with the array of spline pointers in local memory,
+so it contracted and scheduled that body differently from three separately inlined ones.
+Two things are worth passing on from this:
+A 5000-marker deck was bit-identical for that same build. Validating this kind of change on
+a small case alone would have confirmed the wrong answer.
+Writing the three evaluations out explicitly instead of looping restores exact
+reproducibility, at a cost in speed. That gives a genuine choice rather than one number, so
+I measured both.
+Re-measurement on develop
+Setup: develop @ d8c21ec, single H200 (cc90), 1 MPI rank, OMP_NUM_THREADS=1, NVHPC 26.3,
+-O2 without fastmath. Deck is B_3DS, SIM_MODE=2, ENABLE_ADAPTIVE=0
+(simulate_gc_fixed / step_gc_rk4), FIXEDSTEP_GYRODEFINED=20, 1M markers. Runs are
+interleaved ABBA within a single job on a single node; each run gets a fresh copy of the input
+file. Two runs per arm; same-arm spread is 0.02–0.17 % on the internal timer.
+build
+wall (s)
+internal (s)
+vs develop
+endstate vs develop
+develop
+243.83
+233.79
+—
+—
+refactor only, no fusion
+243.97
+233.70
+1.00x
+bit-identical
+fused, explicit (proposed)
+196.84
+187.25
+1.24x
+bit-identical
+fused, looped
+172.54
+162.88
+1.41x
+21 / 1e6 markers differ
+End-condition census identical on every run (792357 sim-time / 207640 wall-collision / 3 both
+/ 0 aborted). For the bit-identical rows: 0 of 1 000 000 markers differ in any physics field,
+established twice independently, with same-binary determinism controls passing for all three
+binaries.
+On the 5000-marker deck the same proposed build gives about 1.16x rather than 1.24x (one run
+per arm, indicative only). I have not profiled why, so I would rather not offer an explanation
+for it — but it does mean 1.24x should not be quoted as a universal figure.
+This is larger than the ~18 % I quoted from our competition-era measurements. I assume that is
+because a9922c4 made each interp3Dcomp_eval_df call cheaper by moving the second
+derivatives out, so the shared index and basis work is now a bigger fraction of what remains —
+but that is a hypothesis I have not verified with a profiler, so please treat it as such.
+Scope of the claim
+Only B_3DS, only the guiding-centre fixed-step path, only a single GPU. B_STS has the same
+three-call pattern and could use the same helpers, but it also interpolates psi with a 3D
+spline on a different grid, so it needs its own same-grid check at its call sites; I left it
+out rather than guess. Nothing in the full-orbit or adaptive paths was exercised.
+PR
+I have opened a pull request with the explicit (bit-identical) variant, since exact
+reproducibility against the current code seemed more valuable than the extra 0.17x. The looped
+variant is a two-line change away if you would rather have the speed — the numbers above are
+what I would base that decision on, and it is yours to make.
+Note the GPU flavour of develop does not link at all at the moment (#226), so the PR needs
+that fix present to be built and run in this configuration.
+Sign up for free to join this conversation on GitHub. Already have an account? Sign in to comment
+Metadata
+Metadata
+Assignees
+No one assigned
+Labels
+No labels
+No labels
+Type
+No type
+Projects
+No projects
+Milestone
+No milestone
+Relationships
+None yet
+Development
+No branches or pull requests
+Issue actions
+Open in GitHub Copilot app
+You can’t perform that action at this time.

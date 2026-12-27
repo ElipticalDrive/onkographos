@@ -1,0 +1,103 @@
+# decibels
+
+*Where the decibels go: an error budget for temporal super-resolution.*
+
+A research testbed for DLSS-style temporal upscaling — the family of TAAU / FSR 2 / DLSS / XeSS — built so that every loss can be **attributed to a cause and priced in dB**, instead of reported as one end-to-end number.
+
+The trick that makes it possible: the scene is analytic (a signed-distance-field raymarch), so the reference image is exact at any sample count and the motion vectors are exact by construction (a world-space hit point reprojected through the previous camera and the objects' rigid transforms). With an exact reference you can hold one thing still at a time — the camera, the objects, the lighting — and read off what each one costs. And you can run an **oracle**: rejection with access to the reference, which bounds what any history-rejection heuristic could ever achieve.
+
+The second half of the repo does the same thing on a real path tracer (Blender/Cycles, physically based materials, global illumination), where the answer changes.
+
+> **Status:** research code, one author, two days of work plus a paper track in progress. Everything here is measured, including the negative results. It is not a product and it is not faster or better than DLSS; on real path-traced content the upscalers here lose to Lanczos, and the repo explains why in numbers.
+
+**Full write-up with figures:** [`docs/report.html`](docs/report.html) — 30 numbered findings, each with its control.
+
+---
+
+## What was found
+
+Numbers are PSNR in dB against the exact reference unless stated; details and controls in the report.
+
+**On the analytic testbed**
+- A **half-pixel jitter convention bug** in the motion vectors cost 1.12 dB and passed the original smoke test, which only checked zero jitter. `test_mv_jitter.py` is the regression test that catches it.
+- A relative depth-rejection threshold threw out **two thirds of valid history** on a grazing floor; fixing the scale gave +0.31 dB. The "principled" gradient-scaled fix was measured and **did nothing** (kept as a negative result).
+- Recursive TAA history is resampled every frame and the low-pass compounds; the tuner drives history length down to ~3 frames. A **non-recursive resolve** (project every stored sample once) makes quality rise with history length instead of fall: +1.57 dB on a static scene.
+- That advantage **inverts as soon as objects move** — until the non-recursive resolve gets the colour test recursive TAA always had. Then it leads at every motion level (+0.6 to +1.5 dB).
+- **Oracle rejection bound:** on the animated scene a perfect rejection test would add 3.3 dB; a colour test recovers 39% of that, an **albedo-demodulated (irradiance) test 55%**. Reshaping thresholds (soft, age-aware, luma-only) and a more local reference statistic **did not transfer** between layouts — recorded as negatives.
+- Reflections are the shading motion no test can see; a **per-material short memory** for specular recovers +2 dB in mirror pixels. Glossy surfaces are where temporal methods lose to plain bilinear outright.
+- Results hold at double resolution (margins move by hundredths) and on a second layout without re-tuning.
+
+**On Cycles (path-traced, physically based)**
+- Every temporal method is **4–6 dB below Lanczos**. Four controls isolate the cause: not the pipeline (frozen scene accumulates correctly, 41.9 vs 40.6), not the sample values, not specular — it is **global illumination**: a large moving object re-lights the whole static floor by a few percent per frame (soft shadow ≈ 60%, bounce ≈ 40%), far below what any neighbourhood colour test can see. The analytic testbed, with one hard light, had made shading motion a 5% edge effect.
+- A **temporal-gradient test** — render the current frame under the previous frame's scene state and compare the same sample points — recovers 2.7 dB. Re-shading a quarter of the pixels keeps most of it. An FSR2-style luminance reset matches it on smooth content and **collapses on aliased content** (−3.4 dB); the gradient is stable on both.
+- On smooth content even the oracle gains only ~0.1 dB over Lanczos: history pays where the input is aliased, and nowhere else.
+- **Oracle-supervised rejection** (a small classifier trained on exact staleness labels) transfers between scenes *within* a renderer (+0.9 to +1.2 dB on Cycles) and **not** from the analytic testbed to the path tracer.
+- **PSNR under-values rejection**: on real assets adding the gradient test lowers PSNR by 0.3 dB and improves LPIPS from 0.178 to 0.115. Report both or draw the wrong conclusion.
+
+**Correcting history instead of rejecting it (Part V)**
+- The temporal gradient gives the exact ratio *shading now / shading a frame ago* at every re-shaded pixel. Multiplying stored samples by a per-object field estimated from sparse probes **beats gradient rejection on the analytic scene** (+0.32 vs +0.11 dB) and **loses to it by 1 dB on Cycles**; on the Poly Haven scene it is worse than nothing.
+- Not noise: a denoised gradient pair cuts the ratio's pixel noise five-fold and moves the result by 0.05 dB. The measured reason is that on a bump-mapped floor the lighting change is **pixel-rough**: above a 5% change, neighbouring pixels differ by as much as the change itself. A neighbour's ratio does not transfer at any probe density. (A first oracle for correction leaked the reference's texture and was discarded.)
+- The ceiling of the idea, measured where it can be: **re-shading every history sample at its own point** gains 1.1 dB on both analytic layouts, two thirds of oracle rejection, and stacks with it. History under moving light is worth a lot, but only by re-lighting samples, not by estimating the change from a few of them.
+
+## Quick start
+
+```bash
+pip install numpy pillow                 # core
+python run_tests.py                      # conventions, transforms, exact vectors (~1 min, 12 cores)
+python bench.py 24 1                     # render + cache the animated analytic sequence (~1 min)
+python exp_final.py                      # crossover curve + error budget, both methods
+python exp_oracle.py                     # the oracle rejection bound
+```
+
+Optional pieces:
+
+```bash
+pip install torch --index-url https://download.pytorch.org/whl/cu126   # GPU renderer port
+python test_torch.py                     # validates it against NumPy to 1e-6, prints speedups
+DLSS_TORCH=1 python exp_scale.py         # the 960x540 sequence on the GPU
+
+pip install lpips flip-evaluator OpenEXR matplotlib
+python blender/fetch_assets.py           # Poly Haven CC0 assets for the scene suite
+blender -b --factory-startup --python blender/scene_build.py -- blender/scene.blend
+blender -b --factory-startup blender/scene.blend --python blender/render_seq.py -- blender/seqA seq 20 24 960 540 128 128 64
+blender -b --factory-startup blender/scene.blend --python blender/render_seq.py -- blender/seqA graddn 20 24 960 540 128   # denoised gradient pair + g-buffer
+python exp_blender.py blender/seqA       # the transfer experiment
+python paper/figures.py                  # the figures
+```
+
+Blender 5.1 headless with a CUDA GPU was used; the Cycles pass conventions the loader relies on were **measured**, not assumed (`blender/validate_conventions.py`, `blender/validate_seq.py`).
+
+## Layout
+
+| file | what |
+|---|---|
+| `scene.py`, `render.py` | analytic SDF scene, rigid per-object animation, exact reference, exact motion vectors, temporal-gradient pass |
+| `render_torch.py` | validated GPU port of the renderer |
+| `bench.py` | renders and caches a test sequence (`dyn`, layouts A/B, mirror, glossy, resolution) |
+| `taa.py` | recursive TAAU with every stage switchable (clamp, history filter, depth test, gradient, luma reset) |
+| `mfsr.py` | non-recursive multi-frame scatter resolve: depth / colour / irradiance / oracle / learned rejection, specular memory |
+| `upscale.py`, `metrics.py` | spatial baselines and samplers; PSNR, SSIM, flicker, FLIP, LPIPS |
+| `exp_*.py` | one experiment each, named after the question (dynamics, budget, shading, retune, transfer, oracle, reject, demod, reflect, glossy, scale, grad, suite, …) |
+| `learn_reject.py` | oracle-supervised rejection classifier and its transfer test |
+| `correct.py`, `exp_correct*.py`, `exp_reshade.py` | history correction from a sparse temporal gradient, its diagnostics, and the re-lighting ceiling |
+| `blender/` | Cycles pipeline: scene generator, headless renderer with gradient and light-pass modes, EXR reader, convention validators, Poly Haven scene suite |
+| `bench_blender.py`, `exp_blender.py` | the same experiments on Cycles sequences |
+| `paper/figures.py`, `paper/tables.py` | figures and tables from the JSON results |
+| `docs/report.html`, `docs/img/` | the full report and its images |
+| `test_*.py`, `run_tests.py` | correctness tests |
+
+Rendered sequences (`*.npz`, EXR) and downloaded assets are not in the repo; every one is regenerated by a script above.
+
+## Prior art, honestly
+
+None of the mechanisms here are new. Non-recursive multi-frame reconstruction: Herzog et al. 2010, Xiao et al. 2020 (neural). Albedo demodulation before temporal accumulation: SVGF (Schied et al. 2017). Temporal gradients by re-shading forward-projected samples: A-SVGF (Schied et al. 2018), for denoising; their use for supersampling appears in patents. Variance clipping, luminance instability, locks: Karis 2014, Salvi 2016, FSR 2. The survey to start from is Yang, Liu and Salvi 2020.
+
+What this repo adds is the measurement: an exact error budget with controls, the oracle bound on rejection with "fraction of the oracle recovered" as the score for a heuristic, the finding that global illumination — not disocclusion, not specular — is the dominant loss on path-traced content, and the observation that PSNR alone gets the rejection question backwards.
+
+## Limitations
+
+Two analytic layouts, one Cycles scene with three controls, a six-scene Poly Haven suite (results in progress); 24 frames; 2× only; rigid motion; deterministic glossy lobe; NumPy upscalers on the CPU, so their timings say nothing about GPU cost; no user study. The Cycles reference is Monte-Carlo noisy at ~47 dB.
+
+## License
+
+MIT. Scene assets are Poly Haven, CC0, fetched at build time.

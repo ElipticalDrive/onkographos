@@ -1,0 +1,371 @@
+CueMol: Molecular Visualization Framework. Contribute to CueMol/cuemol3 development by creating an account on GitHub.
+
+refactor(xtal,gfx): unify marching cubes, parallelize with oneTBB, and add GpuPrim isosurf rendering with fast color updates by ishitani · Pull Request #477 · CueMol/cuemol3 · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+ishitani
+commented
+Aug 14, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+Summary
+Two phases of work on the isosurf renderer (MapSurfRenderer), plus shared-code cleanups:
+Phase 1 — MC unification + TBB parallelization (commits 1–5)
+Unify the duplicated marching-cubes table/cell logic between xtal isosurf and the surface module's DistMapMarchingCubes (dsurf2) into shared gfx code (MarchingCubesTables.hpp as the single inline constexpr table source, new gfx/MarchingCubes.hpp cell helpers), with no change in observable output.
+Parallelize the isosurf MC build with oneTBB (qlib::parallel_for) using a record/replay two-phase shape; output stays byte-identical to the serial build for any thread count.
+Remove the dead OpenMP/VBO/GLSL experimental code and the omp_thr/glrender_mode properties it was the sole reader of.
+dsurf (vendored EDTSurf) is intentionally out of scope.
+Phase 2 — MOLFANC coloring performance + GpuPrim migration (commits 6–14)
+Motivated by a Release benchmark (LRCC8 map, 851k verts, MOLFANC): a color change cost ~1.1 s, ~90% of it in the serial per-vertex coloring chain (CGAL nearest-atom query + double coloring-scheme evaluation incl. a global-map getParent() lookup + per-call color allocations per vertex).
+Equality guards on MapRenderer geometry setters (a pan mouse-up used to trigger a full rebuild with an unchanged center) + an invalidateGeomCache() seam.
+Fix a long-standing bug: the mol-side ColoringScheme was never start()/end()-bracketed in MOLFANC rendering (stateful schemes like rainbow were evaluated uninitialized).
+Fix a TrigGpuPrim::alloc leak (previous mesh + GL buffer leaked on re-alloc).
+Revive the in-place VBO update path (EcBufferRep::update) with its check-and-reset dirty flag; it had been commented out as "unrequired" when no renderer used it, which also left dsurf2's updateGpuColors silently inert on the Electron backend. Ordinary frames still upload nothing. History recorded in the coord-texture design doc §3.6.
+Cache AtomPosMap2 across renders (drop on target/sel change, atomsMoved/topologyChanged, resolve failure — never on color-only invalidations) + ensureBuilt() to force the lazy CGAL tree build at a defined point (+ gtests).
+Keep a persistent compact mesh cache shared by both display sinks (GpuPrim fill and the display-list render() path kept for umbreon/file exporters and line/point modes), with a three-level GEOM/AID/COLOR dirty model. generateSurfObj() keeps its transient double-precision path — pin gtests stay byte-identical.
+Parallel nearest-atom-id pass over the cache + per-atom color memoization (scheme evaluation collapses from per-vertex to per-atom).
+GpuPrim display() override (DirectSurfRenderer2 recipe): fill-mode GL rendering draws a TrigGpuPrim fed from the mesh cache; color-only changes rewrite the vertex colors in place and re-upload without touching geometry.
+Phase 3 — view-center follow fix for wheel/gesture pans (commits 15-16)
+The map renderers' autoupdate mode (the default: don't follow during the interaction, re-center once at the end) never fired for trackpad two-finger pans, on both contour and isosurf. Cause: autoupdate waits for the single non-drag VWE_PROPCHG("center") that mouse drags emit from View::mouseDragEnd, but wheel/gesture-driven center moves only ever call setViewCenterDrag — no end event exists for them (dragupdate worked because it rides the per-move DRG stream). UXP had an equivalent settle at the widget level (XPCNativeWidgetCocoa::checkScrollEndPending) that was lost when wheel/gesture input was rerouted through the generic drag handling.
+Add a settle to View: a wheel/gesture center drag arms a timestamp, and tickCenterSettle() — driven once per frame from Scene::checkAndUpdate, a pump every backend already runs — flushes it as a non-drag center change after 200 ms of idle. Mouse drags are excluded (never armed while a drag is active, and the tick refuses to fire then), so pausing mid-drag cannot trigger it; mouseDragEnd keeps flushing explicitly. A pending settle is also flushed at mouseDragStart, fixing a wheel pan being silently discarded by the drag-start state reset. This also heals the momentum-scroll and animated-center paths, which had the same missing flush.
+Fix MapMeshRenderer's constructor leaving m_bDragUpdate uninitialized (MapSurfRenderer already initialized it).
+qlib::EventManager::setTimer is deliberately not used: it adds its millisecond argument to a nanosecond clock, so any duration expires on the next tick (noted as a separate follow-up).
+Measured results (Release, LRCC8-ao-test1.qsc, 851k verts, 8 threads, automated Playwright benchmark)
+Operation
+Before
+After
+MOLFANC color change
+~1,100 ms (full rebuild)
+~43 ms (in-place recolor)
+Initial isosurf build
+~1,130 ms
+~187 ms (parallel MC 87 + aid 48 + fill 42)
+Pan mouse-up (unchanged center)
+full rebuild
+no rebuild
+Test plan
+task build_libcuemol2 (Debug and Release) — clean builds after every commit
+task run_gtest — 100% pass after every commit (1251 tests in Release, incl. new MapSurfPin.* output-pinning tests run in both default-parallel and forced-serial CUEMOL_TBB_THREADS=1 ctest processes, and new AtomPosMap2Test.*)
+task build_tritium — production bundle; regenerated wrappers verified
+Automated in-app benchmark asserts color changes are GPU-recolor only (no MC rebuild)
+User visual E2E in tritium (Release): isosurf display correctness across color modes, color-change speed, pan/rotate, drag-jank non-regression after the EcBufferRep::update revival
+New ViewCenterSettleTest gtests (settle after idle, no settle while a mouse drag is active, pending settle flushed at drag start)
+User visual E2E: trackpad two-finger pan re-centers contour/isosurf shortly after the fingers stop; mouse-drag pan still re-centers only at release; dragupdate realtime follow unchanged
+🤖 Generated with Claude Code
+ishitani
+added 14 commits
+August 14, 2026 20:05
+test(xtal): pin MapSurfRenderer generateSurfObj output before MC refa…
+…
+82a16e6
+```
+…ctor
+
+Add degrade-detection tests that pin vertex/face counts, geometry
+aggregates, and an order-sensitive checksum of generateSurfObj() on a
+fixed synthetic density map, covering the default path, binning,
+negative iso-level (normal flip), mol-boundary masking, and run-twice
+determinism. Also register a second ctest process with
+CUEMOL_TBB_THREADS=1 so the upcoming TBB-parallel path is checked
+against the same goldens in forced-serial mode.
+```
+refactor(xtal): remove dead OpenMP/VBO/GLSL experimental code from Ma…
+…
+6fc62f6
+```
+…pSurfRenderer
+
+Delete MapSurfRendImpl2.cpp and GLSLMapSurfRendImpl1.cpp (excluded from
+the build for years and no longer compilable), their mapsurf1 shaders,
+and the experimental declarations in MapSurfRenderer.hpp. Drop the
+omp_thr and glrender_mode properties, whose only reader was the deleted
+code; unknown properties in existing scene files are silently ignored
+on load. Also remove the OpenMP flags and stale file entries from the
+legacy VS project.
+```
+refactor(gfx): unify marching-cubes tables and cell helpers in gfx
+…
+83625dc
+```
+Promote gfx/MarchingCubesTables.hpp to the single source of the core MC
+tables (now inline constexpr to avoid per-TU copies) and add the edge
+direction table. Introduce gfx/MarchingCubes.hpp with the shared
+per-cell helpers (corner inside-mask, edge flags, edge interpolation
+offset, triangle iteration) templated so each caller keeps its exact
+floating-point comparison semantics.
+
+Switch both DistMapMarchingCubes (dsurf2) and MapSurfRenderer (isosurf)
+to the shared tables/helpers, and shrink MapSurfRenderer_consts.hpp to
+the xtal-only border-cap tables, dropping the duplicated core tables
+and the dead iedir/bdr_edges tables. Output is unchanged (pinned by
+MapSurfPin and the distfield surface tests).
+```
+refactor(xtal): restructure isosurf MC into a record/replay two-phase…
+…
+f0ea3d3
+```
+… build
+
+Split renderImpl into phase 1 (per-cell marching-cubes kernel recording
+position/normal emissions into per-slab buffers along the col axis) and
+phase 2 (serial replay in slab order that evaluates vertex colors and
+feeds the display list or the gen-surf vertex collector). marchCube
+becomes the const marchCubeCell kernel: the per-cell scratch
+(m_values/m_bary/m_norms) turns into locals/arguments, and the
+negative-level normal flip is applied at record time.
+
+The replay preserves the exact serial emission order, so the output is
+unchanged (pinned by MapSurfPin). Still runs serially; this isolates
+the structural change from the parallelization that follows.
+```
+feat(xtal): parallelize isosurf marching cubes with oneTBB
+…
+ca13482
+```
+Run phase 1 of the isosurf MC build (per-cell kernel over col-axis
+slabs) through qlib::parallel_for. Replaying the per-slab buffers in
+slab order keeps the output byte-identical to the serial build for any
+thread count (pinned by MapSurfPin in both the default and the
+CUEMOL_TBB_THREADS=1 ctest processes).
+
+Reimplement BSPTree::collChk statelessly (recursive early-exit without
+the shared mutable index buffer) so the mol-boundary test is safe to
+call concurrently from the workers; the boolean result is unchanged.
+findAround keeps the shared scratch and stays documented as not
+thread-safe. Also log the MC build time and parallel backend (debug
+builds) for serial-vs-parallel comparison.
+```
+chore(xtal): add release-visible timing logs for isosurf MC benchmark
+…
+886eeb6
+```
+Switch the phase-1 MC build timing to LOG_DPRINTLN and add timings for
+the phase-2 replay/coloring pass and the AtomPosMap2 build, so the
+MC vs coloring cost split can be measured on release builds (the
+AtomPosMap figure covers the atom scan only; the lazy CGAL tree build
+lands on the first nearest-atom query in phase 2). No behavior change.
+```
+perf(xtal): skip map rebuilds when geometry setters receive unchanged…
+…
+f65513d
+```
+… values
+
+Add equality guards to MapRenderer::setCenter/setSigLevel/setExtent/
+setUsePBC. The view fires a center prop change with an identical value
+on every pan mouse-up, which previously forced a full (and identical)
+marching-cubes + coloring rebuild. Also introduce the
+invalidateGeomCache() virtual seam (default = invalidateDisplayCache,
+so sibling renderers keep their behavior) and route the geometry
+setters incl. the mol-boundary ones through it, so a subclass keeping
+a persistent geometry cache can drop it in one place.
+```
+fix(xtal): bracket the mol-side coloring scheme in isosurf MOLFANC re…
+…
+76a7dfc
+```
+…ndering
+
+ColSchmHolder::getColor() evaluates the target mol's own coloring
+scheme as its second pass, but MapSurfRenderer only start()/end()ed the
+renderer-side scheme. Stateful mol-side schemes (e.g. rainbow, which
+precomputes its residue table in start()) were therefore evaluated
+uninitialized. Bracket both schemes like every other renderer does.
+Displayed colors may (correctly) change for scenes whose target mol
+carries such a scheme.
+```
+fix(gfx): release the previous mesh in TrigGpuPrim::alloc
+…
+0e78486
+```
+Calling alloc() on a still-valid prim leaked the old TrigMesh and its
+GPU buffer (reachable via DirectSurfRenderer2's rebuild fallback and
+any renderer that reallocates without invalidate()).
+```
+fix(tritium): revive the in-place VBO update path in EcBufferRep
+…
+1856636
+```
+Re-enable the EcBufferRep::update() body (the check-and-reset dirty
+flag implementation from fa3909c). The body had been commented out by
+3e10ee1 as 'unrequired' when createBuffer started uploading the
+initial data directly and no renderer used the update path; the
+upcoming isosurf color-only updates (and dsurf2's existing
+updateGpuColors, which was silently inert on this backend) need it.
+Ordinary frames still upload nothing: the flag stays false unless a
+renderer explicitly calls setUpdated(true), so the drag-rotation jank
+fixed by fa3909c cannot recur. Also record this history in the
+coord-texture design doc (section 3.6).
+```
+perf(xtal): cache the MOLFANC nearest-atom map across renders
+…
+f41ada9
+```
+Keep AtomPosMap2 alive between renders instead of rebuilding the CGAL
+Kd-tree on every display-cache invalidation (the long-standing TODO).
+NULL now means 'rebuild needed'; the cache is dropped when the target
+mol or the sel property changes, on atomsMoved/topologyChanged events
+from the target mol, and when target resolution fails -- but NOT on
+color-only invalidations, which is exactly the case the cache is for.
+
+Add AtomPosMap2::ensureBuilt() to force the lazy CGAL tree build at a
+defined point (the build is not thread-safe; queries after it are),
+called right after generate(). Covered by new AtomPosMap2Test gtests
+in the test_xtal suite (whose environment runs the required module
+class registration).
+```
+perf(xtal): keep a persistent isosurf mesh cache across color-only re…
+…
+485cbfe
+```
+…builds
+
+Split the display path of renderImpl into buildMeshCache() (parallel MC
++ flatten into a compact float32 per-vertex cache, slab buffers freed
+afterwards) and replayMeshCache() (serial coloring + DL emission from
+the cache). Introduce the three-level dirty model: geometry setters
+route through invalidateGeomCache()->invalidateMeshCache() (drops the
+cache), while the generic invalidateDisplayCache() is now color-level
+(keeps the cache, marks colors dirty, drops the DL). Map-object data/
+xform changes drop the cache via objectChanged; target-mol atomsMoved
+additionally clears the aid validity flag.
+
+The gen-surf path (generateSurfObj) keeps its transient double-precision
+records and does not touch the cache, so its output stays byte-identical
+(MapSurfPin pins green). Benchmark (851k verts, MOLFANC): color changes
+no longer run marching cubes (~92 ms) nor the AtomPosMap build; the
+remaining cost is the serial per-vertex coloring replay.
+```
+perf(xtal): parallel nearest-atom pass + per-atom color memo for MOLFANC
+…
+ca0c944
+```
+Move the per-vertex CGAL nearest-atom lookup out of the serial coloring
+loop into resolveAidCache(), a parallel pass over the mesh cache that
+fills the aid column (safe: the tree is force-built by ensureBuilt and
+queries return plain ints). The serial replay then memoizes the
+resolved color per atom id, so the two-pass coloring-scheme evaluation
+(incl. the per-vertex getParent() global map lookup and per-call color
+allocations of schemes like rainbow) runs once per atom instead of once
+per 851k vertices.
+
+Benchmark (Release, 851k verts, MOLFANC): color-change replay drops
+from ~800-1040 ms to ~80-100 ms (~11x); cpk vs rainbow no longer
+differ since scheme evaluation count collapsed to the atom count.
+```
+feat(xtal): GpuPrim buffer-based display path for isosurf
+…
+246429d
+```
+Add a display() override following the DirectSurfRenderer2 recipe: file
+export (umbreon/povray etc.) and line/point draw modes keep the legacy
+display-list path (render(), fed from the shared mesh cache), while
+fill-mode GL rendering fills a TrigGpuPrim directly from the cache --
+no per-frame display-list re-recording, and the map transform is pushed
+at draw time so the cached records stay in cell-grid coordinates.
+
+Color-only changes now rewrite the vertex colors in place
+(updateGpuColors: per-atom memoized devcodes + setUpdated) and re-upload
+via the revived EcBufferRep::update path; geometry stays untouched on
+the GPU. The coloring environment setup/cleanup is factored into
+setupColorEnv()/cleanupColorEnv(), shared by both sinks.
+
+Benchmark (Release, 851k verts, MOLFANC): color change ~1100 ms
+(baseline) -> ~39 ms in-place recolor; initial build ~1130 ms ->
+~184 ms (parallel MC 84 + aid 48 + gpu fill 41).
+```
+ishitani
+changed the title
+refactor(xtal,gfx): unify marching-cubes code and parallelize isosurf with oneTBB
+refactor(xtal,gfx): unify marching cubes, parallelize with oneTBB, and add GpuPrim isosurf rendering with fast color updates
+Aug 15, 2026
+ishitani
+added 3 commits
+August 15, 2026 13:20
+chore(xtal): comment out the benchmark timing logs in MapSurfRenderer
+…
+73fad8f
+```
+The per-phase LOG_DPRINTLN timing prints (MC build / mesh flatten /
+aid resolve / replay / gpu fill / gpu recolor / AtomPosMap build) were
+for benchmarking the optimization work; silence them for normal use.
+The call sites remain as comments so they can be re-enabled when
+profiling.
+```
+fix(xtal): initialize m_bDragUpdate in the MapMeshRenderer constructor
+…
+a710f41
+```
+The contour renderer left m_bDragUpdate uninitialized (MapSurfRenderer
+already initializes it). It is normally rescued by RendererFactory's
+resetAllProps(), but any construction path that skips that would read
+an indeterminate value and silently behave as drag-update.
+```
+fix(qsys): settle wheel/gesture-driven view-center drags
+…
+1a31db5
+```
+Map renderers follow the view center in one of two modes: dragupdate
+consumes the per-move VWE_PROPCHG_DRG stream, while autoupdate (the
+default) waits for the single non-drag VWE_PROPCHG("center") that ends
+the interaction. Mouse drags produce that final event in mouseDragEnd,
+but wheel/gesture-driven center moves (trackpad two-finger pan, and the
+momentum-scroll and animated-center paths) only ever call
+setViewCenterDrag -- no end event exists for them, so autoupdate
+renderers never updated after a trackpad pan.
+
+Add a settle to View: a wheel/gesture center drag arms a timestamp, and
+tickCenterSettle -- driven once per frame from Scene::checkAndUpdate,
+which every backend already pumps -- flushes it as a non-drag center
+change after 200 ms of idle. Mouse drags are excluded (the settle is
+never armed while a drag is active, and the tick refuses to fire then),
+so a pause in the middle of a drag cannot trigger it; mouseDragEnd
+keeps flushing explicitly. A pending settle is also flushed at
+mouseDragStart, which additionally fixes a wheel pan being silently
+discarded by the drag-start state reset.
+
+UXP had an equivalent settle at the widget level
+(XPCNativeWidgetCocoa::checkScrollEndPending); it was lost when the
+wheel/gesture input was rerouted through the generic drag handling, and
+Windows UXP mapped the wheel to zoom so the gap never showed there.
+
+qlib::EventManager::setTimer is deliberately not used here: it adds its
+millisecond argument to a nanosecond clock, so any duration expires on
+the next tick.
+```
+Hide details
+View details
+ishitani
+merged commit 9ee188c
+into
+develop
+Aug 15, 2026
+37 of 46 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+ishitani
+deleted the
+feat/mc-unify-tbb
+branch
+September 2, 2026 06:16
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

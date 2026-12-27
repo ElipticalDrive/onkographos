@@ -1,0 +1,812 @@
+A high-throughput and memory-efficient inference and serving engine for LLMs - [Core] Add --kv-cache-host-pinned: host-pinned KV cache on integrated GPUs (GB10, Thor) by aijanai · Pull Request #60843 · vllm-project/vllm
+
+[Core] Add --kv-cache-host-pinned: host-pinned KV cache on integrated GPUs (GB10, Thor) by aijanai · Pull Request #60843 · vllm-project/vllm · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+aijanai
+commented
+Oct 9, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+Overview
+Related: #60844.
+Add --kv-cache-host-pinned (CacheConfig.kv_cache_host_pinned):
+on integrated (unified-memory) GPUs such as GB10 / DGX Spark it is not possible to register buffers for zero-copy RDMA.
+The switch backs the KV cache with host memory registered for the GPU (THP-backed, cudaHostRegister), so the NIXL connector can register it for RDMA (ibv_reg_mr) and UCX moves it zero-copy, while the GPU still caches it in L2.
+On 2× DGX Spark (Qwen3.8-27B NVFP4, P/D over Dynamo + NIXL, aiperf on SPEED-Bench and InfiniteBench), the prefill→decode KV transfer gets 12-16× faster, and TTFT drops at every point measured: from −4% at 240K tokens to −93% at 2K tokens and concurrency 32, where output throughput rises 76%. Decode pays 9-11% inter-token latency at long contexts, which the shorter TTFT more than covers. Gated on current_platform.is_integrated_gpu(), refused everywhere else, and requires a KV connector.
+Claims
+On GB10 the KV cache in device memory cannot be registered for RDMA: no nvidia-peermem, cuMemGetHandleForAddressRange(DMA_BUF) returns CUDA_ERROR_INVALID_VALUE (DMA_BUF_SUPPORTED=0, GPU_DIRECT_RDMA_SUPPORTED=0), ibv_reg_mr fails with EFAULT, and ODP registers lazily but the first transfer hangs. UCX therefore stages every transfer through cuda_copy.
+Host memory registers with ibv_reg_mr and the NIC writes it at the link ceiling in a standalone probe (109 Gbit/s, same as stock ib_write_bw host-to-host).
+The GPU caches the KV cache in L2. The memory is THP-backed and registered with cudaHostRegister, which the iGPU caches in L2 on parts with sysmem full coherency (CUDA for Tegra application note, table 1 and section 3.2), so attention that re-reads KV blocks (prefill, decode over shared prefixes) runs close to device speed. The end-to-end numbers are in Validation.
+Where the flag does not pay off. The transfer saving comes once per request, while decode pays a higher inter-token latency on every token. With long outputs over a long shared prefix at high concurrency the two roughly cancel: with 2048 output tokens over a 128K shared prefix at concurrency 32, output throughput is 4% higher but request latency 7% higher than with device memory. The flag is meant for P/D deployments where the KV transfer is a significant share of request time.
+Why not cuMemCreate(HOST_NUMA). The first revision of this PR placed the KV cache with cuMemCreate on the host NUMA node through the cumem pool. It registers fine, but UCX (1.23, as vendored by NIXL) classifies any VMM allocation located on the host as CUDA memory (uct_cuda_copy_detect_vmm() marks HOST / HOST_NUMA locations as UCS_MEMORY_TYPE_CUDA, hardcoded), so transfers kept going through cuda_copy at ~2.6 GB/s (99 ms for the same 255.9 MB). Registered host memory is classified as host. NIXL also rejects any UCX_TLS without cuda_copy when GPUs are present, so there was no configuration-only way around it.
+Not supported with sleep mode (ValueError at startup): the host mapping cannot be released while keeping the virtual address that the KV views and the captured CUDA graphs point to, so wake_up could not restore it in place.
+A race specific to zero-copy, now covered by #69905
+On the consumer, the scheduler used to hand the blocks of a request that just finished to the next incoming request within the same step. With the KV cache in device memory the pull is staged by UCX cuda_copy in 8 KB chunks (~600 ms per 256 MB), so by the time the data lands in the blocks the kernels of the step that finished the previous request (the MTP drafter runs after sampling) are long done. With a host-pinned KV cache the NIC writes the blocks within milliseconds, while those kernels are still in flight. On a hybrid model (GDN/Mamba state + MTP, QSA indexer deriving indices from KV data) this crashed the decode with an illegal memory access at concurrency 4; on the 27B it only cost a wasted draft (outputs byte-identical to the device path, see below).
+Earlier revisions of this PR carried their own guard (a deferred release of finished requests, fenced by a CUDA event). #69905, now merged, closes the race for every NIXL consumer: with async scheduling the scheduler frees a request's blocks only after the output of its last scheduled step (has_unordered_loads), and that output fence now also waits for the drafter. The guard is therefore removed: finished and aborted requests take the upstream release path. Checked on two GB10 nodes with the hybrid model (MTP k=3, NIXL over RoCE, 30 requests 2048/256 at concurrency 4, KV pool small enough that pulls land in blocks freed less than a second earlier): without the guard, 3 runs out of 3 clean, one of them with --no-async-scheduling; with the guard and the #69905 drafter fence both disabled, the decode crashes with an illegal memory access at copy_event.synchronize().
+One deferral stays: a receive that queues post-processing kernels (block-size or heterogeneous-attention conversion) is reported done only once those kernels have completed (DeferredBlockRelease, an event polled with Event.query(), no waits), because those kernels are launched after the output fence and the report can free an aborted request's blocks. Unit tests: tests/v1/kv_connector/unit/test_nixl_deferred_release.py, tests/v1/kv_connector/unit/test_nixl_connector_hma.py.
+Validation
+End to end, 2× DGX Spark (GB10, ConnectX-7 RoCE, both nodes exclusive, same pair for both arms), nvidia/Qwen3.8-27B-NVFP4, FP8 KV cache, MTP k=3, P/D through Dynamo with NixlConnector (kv_producer / kv_consumer). aiperf 0.13 through BTK, chat endpoint with streaming, fixed output length, one warm-up request; prompts from SPEED-Bench throughput_2k and InfiniteBench longbook_qa_eng cut to 128K / 240K tokens, and for the shared-prefix rows one InfiniteBench book as a common 128K prefix followed by distinct SPEED-Bench questions (prefix caching on; off elsewhere). max_num_seqs equals the concurrency. Device memory (flag unset) vs this PR, means of 2 repetitions with the arm order alternated, except where marked n=1; bold is the better value:
+workload
+TTFT (s, ↓)
+inter-token latency (ms, ↓)
+output tok/s (↑)
+request latency (s, ↓)
+SPEED-Bench 2K / 256, concurrency 8 (this PR n=1)
+3.31 → 1.48 (−55%)
+59.6 → 63.0 (+6%)
+108.4 → 114.1 (+5%)
+18.5 → 17.5 (−5%)
+SPEED-Bench 2K / 256, concurrency 32
+44.3 → 3.26 (−93%)
+62.0 → 123.1 (+99%)
+130.6 → 229.4 (+76%)
+60.1 → 34.6 (−42%)
+InfiniteBench 128K / 256, concurrency 1
+119.1 → 107.7 (−10%)
+47.0 → 51.0 (+9%)
+1.95 → 2.12 (+9%)
+131.1 → 120.7 (−8%)
+InfiniteBench 240K / 256, concurrency 1 (device n=1)
+324.1 → 311.2 (−4%)
+47.3 → 52.8 (+11%)
+0.76 → 0.79 (+4%)
+336.2 → 324.6 (−3%)
+128K shared prefix / 256, concurrency 32 (n=1)
+65.8 → 31.6 (−52%)
+115.7 → 197.8 (+71%)
+76.7 → 90.9 (+19%)
+95.3 → 82.0 (−14%)
+128K shared prefix / 2048, concurrency 32 (device n=1)
+118.0 → 45.5 (−61%)
+132.2 → 181.6 (+37%)
+138.2 → 144.2 (+4%)
+388.6 → 417.3 (+7%)
+At concurrency 32 on 2K prompts the device-memory transfers queue behind the staging copy (44 s TTFT) and the decoder mostly idles; with this PR it runs the full batch, hence the higher inter-token latency and the 76% throughput gain. No request errors in any point. The KV budget is the same with and without the flag: on integrated GPUs gpu_memory_utilization already sizes from psutil (mem_utils.py), so host memory is counted.
+Unit-level, on GB10 inside the same image:
+tests/kernels/core/test_uva.py::test_alloc_registered_host_tensor: the backing tensor is on the current device, outside PyTorch's caching allocator, zeroed, and GPU writes read back correctly; test_registered_host_tensor_is_unregistered_on_free: views keep the registration alive, and freeing the last one drops it. tests/v1/worker/test_host_pinned_kv.py (current revision, run on an x86 workstation): the mapping is THP-eligible without THP_MEM_ALLOC_ENABLE, made of whole zeroed pages, and its release callback runs once while the mapping is still there. tests/v1/worker/test_host_pinned_kv_checks.py: the flag is rejected without a KV connector.
+Current revision (own host mapping), end to end on two GB10 nodes: the hybrid model with MTP (k=3), PD over NIXL on RoCE, 2 GiB KV pool. Both workers start with the flag, with no registration error; the KV mapping (2029 MiB per node) is fully resident right after cudaHostRegister (Rss 2029 MiB, no explicit populate) and THP-eligible. 12 real-text prompts (SPEED-Bench throughput_1k) at concurrency 1 give greedy outputs byte-identical to the same PD setup without the flag (12/12, 2576 tokens), and 30 requests 2048/256 at concurrency 4 complete with no errors.
+Correctness: greedy outputs are byte-identical to device memory at 2K and 32K with a KV pool small enough to recycle blocks on every request (12/12, 8/8), and in bidirectional multi-turn runs with [Core] kv-cache-host-pinned: allow bidirectional KV transfers #69959 (17/17), so NIC reads and writes stay coherent with the GPU's L2.
+vllm serve <model> --kv-cache-host-pinned behind the is_integrated_gpu() gate: is_integrated_gpu() is True on GB10 (cc 12.1); both PD workers above start with it.
+pre-commit (ruff, mypy, typos) passes.
+Thor: is_integrated_gpu() admits it (INTEGRATED=1, GPU_DIRECT_RDMA_SUPPORTED=0, DMA_BUF_SUPPORTED=0, same RDMA limitation as GB10). The earlier revision was validated at allocator level on two Thor nodes; this revision has not been run on Thor yet (no container runtime with the L4T GPU libraries there).
+Measurement details for the registration and bandwidth claims are in #60844.
+Details
+What changes. With the flag, the V2 model runner allocates the KV cache through alloc_registered_host_tensor (vllm/v1/worker/gpu/host_pinned_kv.py), which maps its own memory: an anonymous mapping of whole pages, THP-backed (MADV_HUGEPAGE) and kept out of fork children and core dumps, registered with pin_tensor (cudaHostRegister, which also faults in every page it pins), and exposed as a CUDA view from get_accelerator_view_from_cpu_tensor. No custom op, and no change to other modules' allocators. When the last view goes away, the mapping synchronizes and calls cudaHostUnregister right before it is unmapped. Without that, the KV cache vLLM allocates to profile CUDA graph memory stayed registered after being freed, and the real KV cache failed to register with cudaErrorHostMemoryAlreadyRegistered whenever its mapping overlapped (every start on one of our GB10 nodes). The worker rejects the flag without a KV connector (nothing to transfer, so only the decode cost remains) and with HiSparse (whose init_hisparse_kv_cache() allocates its own KV cache). Nothing else leaves device memory: only the KV cache crosses the NIC.
+NIXL. With the flag on and kv_buffer_device="cuda", the connector registers the KV regions as DRAM, which is what lets ibv_reg_mr succeed. kv_buffer_device="cpu" (host staging buffers) is a different mechanism and is left untouched.
+Scope. current_platform.is_integrated_gpu() gates the flag with a ValueError: on parts with their own GPU memory, moving the KV cache to host memory is a regression, not a generalization. GH200/GB200 are not integrated and stay excluded. ibv_reg_mr of a large KV cache needs ulimit -l unlimited in the container.
+Revision history
+cuMemCreate(HOST_NUMA) (first revision): registers for RDMA, but UCX classifies host-located VMM allocations as CUDA memory and kept staging transfers (~2.6 GB/s).
+cudaHostAlloc (approved on 2026-11-26): replaced because the iGPU does not cache that memory in L2, found by @kuroyukiasuna on [Feature]: Zero-copy RDMA for the KV cache on DGX Spark (GB10): device memory is not registrable, host-pinned is #60844.
+THP + cudaHostRegister: zero-copy transfers and L2-cached. Adds the unregister on free and the KV connector requirement, and drops the custom op.
+Release guard dropped: after [Core][MRV2] Make the step output wait for the drafter on KV producers and receivers #69905 the scheduler fence covers finished requests, so only the deferred report of post-processed receives remains (validated on GB10, see above).
+Own host mapping (current): host_pinned_kv.py maps its memory itself instead of extending simple_kv_offload's alloc_host_buffer, which this PR no longer touches. Same mapping and release behaviour; the unregister callback is now attached only after cudaHostRegister succeeds.
+Pull Request Checklist
+I used vLLM's /pr-checklist skill. (Mandatory for agents, optional for humans).
+AI assistance was used during the creation of this PR.
+Design Fit: Minimizes impact on core components, reuses existing functionality, and justifies added complexity.
+Testing and Validation: Validates the change and ensures any added tests are meaningful and reliable, with CI coverage or documented CI resource constraints and validation performed outside CI.
+Code Quality and Style: Keeps code and comments clear and concise, and updates relevant documentation and examples.
+Pull Request Contents: Includes a brief summary and relevant links, supports claims with evidence, explains root causes and implementation trade-offs, and follows the contributing guide.
+🤖 Generated with Claude Code
+mergify
+Bot
+added
+the
+kv-connector
+label
+Oct 9, 2026
+aijanai
+mentioned this pull request
+Oct 9, 2026
+[Feature]: Zero-copy RDMA for the KV cache on DGX Spark (GB10): device memory is not registrable, host-pinned is
+#60844
+Open
+1 task done
+gitbisector
+commented
+Oct 10, 2026
+Copy link
+Copy Markdown
+Contributor
+Thanks for this — the registration table and the P/D gain are real and reproduce on our pair. Validated on 2× DGX Spark (GB10 sm_121, driver 580.178.04, CUDA 13.0, ConnectX-7 RoCEv2 200G, nixl 1.4.1 / UCX 1.22), base ac68c30 + this PR's Python changes and a standalone build of the patched cumem_allocator extension.
+Confirms the registration table: ibv_reg_mr on cudaMalloc / cuMemCreate(DEVICE) / managed → EFAULT (ODP registers), cudaHostAlloc / cuMemCreate(HOST_NUMA) → OK with MEMORY_TYPE=HOST, GPU write → CPU read coherent; ib_write_bw host-to-host 109.25 Gb/s. Device attrs: INTEGRATED=1, GDR=0, DMA_BUF=0.
+Single node (Qwen3-0.6B): KV budget identical with and without the flag (33.32 GiB) — the UMA sizing in mem_utils.py is psutil-based, so host-pinned memory is already counted and the cudaMemGetInfo concern does not apply; greedy output identical; the engine RSS shows the KV cache host-resident.
+Two-node P/D (NixlConnector, kv_buffer_device=cuda, prefill → decode): with the flag NIXL registers the 34 GiB KV cache as DRAM (ibv_reg_mr succeeds, which it cannot on device memory) and transfers succeed: 329 MB for a 3004-token prompt over the RoCE port in 115 ms (2.86 GB/s); without the flag the same transfer is 177 ms (1.1 GB/s avg over 5). Outputs identical between the two modes.
+One thing the trace shows, though: UCX_PROTO_INFO=y on the decoder prints the same protocol with and without the flag — remote memory read by ucp_get*(multi) into cuda/GPU0 from cuda | 0..inf | software emulation | rc_mlx5/rocep1s0f0:1. So UCX 1.22 (bundled with nixl 1.4.1) still reports the buffer as cuda and takes the emulated/staged path even with the DRAM registration; I did not trace why (UCX memtype detection vs. what NIXL passes), and the speed-up is plausibly cheaper staging rather than zero-copy. Until that is resolved it would be worth describing the observed protocol in the PR text, since the zero-copy path is the stated goal.
+Issues:
+test_host_pinned_pool fails as written on my base (ac68c30 + the patched extension): mapped_usage(allocator) == x.untyped_storage().nbytes() gives 20971520 != 4194304. The caching allocator rounds the 4 MiB request to a 20 MiB segment, exactly as for a device pool; the neighbouring tests use ≥16 MiB tensors for that reason.
+Sleep/wake drops the placement: wake_up re-creates allocations through create_and_map, which reads g_host_numa_node (−1 outside the pool context), so a host-pinned KV cache comes back as device memory at the same address while NIXL still holds its DRAM registration. Record the placement per allocation (handle / AllocationData) and honour it in create_and_map, or reject the flag together with sleep mode. The docstring's "independent of sleep mode" could be read as sleep-compatible; it is not yet, for this reason.
+Gate: is_device_capability(121) names one part. The property that matters is "integrated GPU without GDR/dma-buf", which current_platform.is_integrated_gpu() already expresses and which also covers Thor-class parts; GH200 stays excluded because its GPU is not integrated. Suggest gating on that and naming GB10 in the error text as the known case.
+Not run: the pytest on a full PR-base build (the final mapped_usage == 0 assertion could not be adjudicated on my base), the ODP first-WRITE hang, and why UCX reports the HOST_NUMA allocation as cuda (not traced into UCX's memtype detection).
+aijanai
+force-pushed
+the
+amassidda/kv-cache-host-pinned-gb10
+branch
+4 times, most recently
+from
+3b8d884 to
+edec90a
+Compare
+October 18, 2026 17:11
+aijanai
+changed the title
+[Core] Add --kv-cache-host-pinned: host-pinned KV cache on GB10 (sm_121)
+[Core] Add --kv-cache-host-pinned: host-pinned KV cache on integrated GPUs (GB10, Thor)
+Oct 18, 2026
+aijanai
+commented
+Oct 18, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+Author
+@gitbisector thanks, this was a very useful review: independent reproduction on a second pair, and three real issues. All three are addressed in the latest push (9d8f7a8d77), and the PR text now reports what the transfer actually does.
+UCX protocol / zero-copy. You are right, and I have rewritten the claim. End to end on 2× Spark (Qwen3.8-27B-NVFP4, ISL 2048, NixlConnector, same image both arms, numbers in the PR description) the 255.9 MB KV transfer goes from 630 ms to 99 ms at batch 1 and TTFT from 1410 to 911 ms. But 99 ms is ~2.6 GB/s against a 13.6 GB/s link, consistent with your 2.86 GB/s and with UCX still taking the emulated path for a buffer it classifies as cuda. My first guess was UCX's memtype cache marking every cuMemMap range as cuda; I ran a third arm with UCX_MEMTYPE_CACHE=n and it is not that: same behaviour, slower (154 ms). So the PR now claims what is measured (a much cheaper transfer) and lists getting UCX to treat the region as host memory as the open follow-up, rather than claiming zero-copy.
+1. Test bookkeeping. Fixed: the assertion is now mapped_usage >= nbytes (the caching allocator maps a 20 MiB segment for the 4 MiB tensor, as you found), and the pools are released with allocator._trim before the final == 0, since empty_cache() does not release pluggable-allocator segments (pytorch/pytorch#145168). The test passes on GB10 inside a full build of this branch.
+2. Sleep/wake. Good catch, and a real bug. The placement is now recorded per allocation (AllocationData.host_pinned) and wake_up recreates the memory with it, so a host-pinned KV cache comes back as host memory at the same address. The test now does a sleep(offload_tags=("kv_cache",)) + wake_up() round trip and checks memory type and contents; it passes on GB10.
+3. Gate. Changed to current_platform.is_integrated_gpu(), as you suggested, with GB10 and Thor named in the error text. Verified on GB10 (is_integrated_gpu() True, vllm serve --kv-cache-host-pinned starts and generates correctly). I could not validate Thor: on the Thor nodes I have access to, CUDA does not initialise from user jobs at all (cuInit → CUDA_ERROR_NOT_SUPPORTED, a node-configuration issue on my side), so the PR says explicitly that Thor is covered by the gate but untested. If you have a Thor at hand, a run of test_host_pinned_pool there would close that.
+aijanai
+force-pushed
+the
+amassidda/kv-cache-host-pinned-gb10
+branch
+from
+edec90a to
+9d8f7a8
+Compare
+October 18, 2026 19:35
+aijanai
+marked this pull request as ready for review
+October 19, 2026 01:08
+aijanai
+requested review from
+ApostaC,
+NickLucche,
+ZJY0516,
+heheda12345,
+hmellor,
+ivanium,
+njhill,
+orozery,
+wzhao18 and
+xuechendi
+as code owners
+October 19, 2026 01:08
+claude
+Bot
+reviewed
+Oct 19, 2026
+View reviewed changes
+claude
+Bot
+left a comment
+Copy link
+Copy Markdown
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Claude Code Review
+This pull request is from a fork — automated review is disabled. A repository maintainer can comment @claude review to run a one-time review.
+aijanai
+requested review from
+AndreasKaratzas,
+WoosukKwon,
+mgoin,
+tlrmchlsmth,
+yewentao256 and
+zyongye
+as code owners
+October 20, 2026 18:06
+mergify
+Bot
+added
+nvidia
+mrv2
+Model Runner V2 specific
+labels
+Oct 20, 2026
+Alberto Massidda
+and others
+added 3 commits
+December 15, 2026 23:28
+[Core] kv-cache-host-pinned: follow vllm-project#67559 in the deferre…
+…
+9be8985
+```
+…d-report test
+
+vllm-project#67559 dropped ReqMeta.region_blocks_to_zero (clipped blocks are now zeroed from covered_sub_blocks, on the post-processing path) and renamed region_names to region_members. The test now reaches the post-processing through that path.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Alberto Massidda <amassidda@nvidia.com>
+```
+[Core] kv-cache-host-pinned: check the unregister-on-free without a f…
+…
+e3e0158
+```
+…ailing CUDA call
+
+The test called cudaHostUnregister on freed memory and expected cudaErrorHostMemoryNotRegistered. That error stays as the runtime's last error, and torch.cuda.cudart() has no cudaGetLastError to clear it, so the next CUDA check in the same process raised it (test_async_output_drafter_fence failed after test_uva). The test now records the cudaHostUnregister that on_release makes and checks it succeeded on the freed address.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Alberto Massidda <amassidda@nvidia.com>
+```
+[Core] kv-cache-host-pinned: drop the release guard, the scheduler fe…
+…
+f4e3fc6
+```
+…nce covers it
+
+Since vllm-project#69905 the scheduler frees a request's blocks only after the output of its last scheduled step whenever a NIXL consumer runs with async scheduling (has_unordered_loads), and the output fence now also waits for the MTP drafter. A zero-copy pull can therefore no longer land in blocks that the step which finished their request is still writing, so the deferred release of finished requests (reqs_to_release, the receiving set, the worker's deferred_release) is redundant and goes away: finished and aborted requests take the upstream release path again.
+
+deferred_recv_report stays: receive post-processing kernels are launched after the output fence, and their report can free an aborted request's blocks.
+
+Checked on two GB10 nodes (a hybrid MoE model with MTP k=3, NIXL over RoCE, 30 requests 2048/256 at concurrency 4, small KV pool so freed blocks are reused within a second): without the guard, 3 runs out of 3 clean (one with --no-async-scheduling); with the guard and the drafter fence both off, illegal memory access at copy_event.synchronize().
+
+Signed-off-by: Alberto Massidda <amassidda@nvidia.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+aijanai
+force-pushed
+the
+amassidda/kv-cache-host-pinned-gb10
+branch
+from
+96255ff to
+f4e3fc6
+Compare
+December 15, 2026 22:31
+mergify
+Bot
+removed
+the
+needs-rebase
+label
+Dec 15, 2026
+bojiang-li
+mentioned this pull request
+Dec 16, 2026
+[KV Connector][NIXL] Report host staging time separately from transfers
+#74833
+Open
+6 tasks done
+Merge branch 'main' into amassidda/kv-cache-host-pinned-gb10
+72d1d60
+wzhao18
+commented
+Dec 16, 2026
+Copy link
+Copy Markdown
+Contributor
+/ci run
+github-actions
+Bot
+commented
+Dec 16, 2026
+Copy link
+Copy Markdown
+✅ Triggered Buildkite CI #111363 for commit 72d1d60301b0.
+aijanai
+commented
+Dec 16, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+/ci retry
+github-actions
+Bot
+commented
+Dec 16, 2026
+Copy link
+Copy Markdown
+✅ Queued 1 failed job(s) for retry in Buildkite CI #111363.
+[Core] kv-cache-host-pinned: own the host mapping instead of extendin…
+…
+094eb6f
+```
+…g simple_kv_offload
+
+The host-pinned KV cache allocated its memory through simple_kv_offload's alloc_host_buffer, which this PR had extended with transparent_hugepages and on_release parameters. That made the GPU worker depend on an offload connector's internals, and widened that module's API for a caller unrelated to offloading.
+
+host_pinned_kv.py now maps its own memory: an anonymous mapping of whole pages with MADV_DONTFORK, excluded from core dumps and THP-backed via MADV_HUGEPAGE, whose release runs cudaHostUnregister while still mapped. It is not populated explicitly: cudaHostRegister faults in every page it pins (Rss of a 256 MiB mapping goes from 0 to 256 MiB). The unregister callback is attached only once registration succeeded, so a failed cudaHostRegister no longer leads to an unregister of memory that was never registered. simple_kv_offload/host_buffer.py and its tests are back to main; the THP and release tests moved to tests/v1/worker/test_host_pinned_kv.py.
+
+Signed-off-by: Alberto Massidda <amassidda@nvidia.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+wzhao18
+enabled auto-merge (squash)
+December 17, 2026 16:24
+github-actions
+Bot
+added
+the
+ready
+ONLY add when PR is ready to merge/full CI is needed
+label
+Dec 17, 2026
+Merge branch 'main' into amassidda/kv-cache-host-pinned-gb10
+0fd126d
+aijanai
+commented
+Dec 17, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+Following the suggestion not to change simple_kv_offload or import from it for the host-pinned allocation:
+Done in 094eb6f: host_pinned_kv.py now maps its memory itself (anonymous mapping, MADV_HUGEPAGE, MADV_DONTFORK, excluded from core dumps, unregistered on release), so simple_kv_offload is no longer imported or changed by this PR. No explicit populate either: cudaHostRegister faults in every page it pins. Re-validated end to end on two GB10s (PD over NIXL/RoCE): the KV mapping is fully resident and THP-eligible, greedy outputs are byte-identical to device memory (12/12), and a 30-request stress run completes with no errors.
+aijanai
+commented
+Dec 17, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+/ci run
+Merge branch 'main' into amassidda/kv-cache-host-pinned-gb10
+b7cf9d0
+github-actions
+Bot
+commented
+Dec 17, 2026
+Copy link
+Copy Markdown
+✅ Triggered Buildkite CI #111668 for commit b7cf9d076840.
+ℹ️ This PR is 18 commits behind upstream main. Merged upstream main into this branch as b7cf9d076840 before starting CI. Pull the branch before pushing more changes.
+Hide details
+View details
+wzhao18
+merged commit e501a19
+into
+vllm-project:main
+Dec 17, 2026
+303 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+github-project-automation
+Bot
+moved this from Ready
+to Done
+in NVIDIA
+Dec 17, 2026
+sawsa307
+added a commit
+to sawsa307/vllm
+that referenced
+this pull request
+Dec 19, 2026
+Merge branch 'main' of https://github.com/vllm-project/vllm into davi…
+…
+cda28da
+```
+…d/draft-kv-pool-rebase
+
+Resolve conflicts with upstream/main (cde8b75):
+- Adapt multi-pool planning to multi-stage plan_kv_cache (vllm-project#71176) and
+  finalize_extensible_kv_cache.
+- Populate KVCacheMemory base_tensors/registration_tensors per pool and
+  deduplicate shared-backing NIXL registration (vllm-project#73203).
+- Adopt KVCacheManager encapsulation APIs (vllm-project#74533): evict_blocks_by_group
+  in EngineCoreSentinel, get_request_remaining_blocks and
+  get_num_free_blocks_by_pool.
+- Adapt _TailBackedSlidingWindowManager.tail_blocks and
+  KVCacheCoordinator.get_num_blocks_to_allocate to SparseSlidingWindowManager (vllm-project#74292).
+- Reset all device block pools in KVCacheCoordinator.new_step_starts (vllm-project#69899).
+- Preserve kv_cache_host_pinned check and prefill-hold break fix (vllm-project#60843, vllm-project#72943).
+
+Signed-off-by: David Cheung <d7cheung@gmail.com>
+```
+zhao-stack
+added a commit
+to zhao-stack/vllm-ascend
+that referenced
+this pull request
+Dec 21, 2026
+fix: reject unsupported host-pinned KV cache on Ascend
+…
+4efb295
+```
+vllm-project/vllm#60843 (e501a199) adds a GPU allocator option that the NPU path would silently ignore. Reject explicit requests in platform validation before allocating KV cache and cover the error in platform tests.
+
+Signed-off-by: zhao-stack <80399320+zhao-stack@users.noreply.github.com>
+```
+zhao-stack
+mentioned this pull request
+Dec 21, 2026
+[Misc] Main2main 1221
+vllm-project/vllm-ascend#27326
+Merged
+4 of 5 tasks
+zhao-stack
+added a commit
+to zhao-stack/vllm-ascend
+that referenced
+this pull request
+Dec 21, 2026
+fix: reject unsupported host-pinned KV cache on Ascend
+…
+828c61f
+```
+vllm-project/vllm#60843 (e501a199) adds a GPU allocator option that the NPU path would silently ignore. Reject explicit requests in platform validation before allocating KV cache and cover the error in platform tests.
+
+Signed-off-by: zhao-stack <80399320+zhao-stack@users.noreply.github.com>
+```
+zhao-stack
+added a commit
+to zhao-stack/vllm-ascend
+that referenced
+this pull request
+Dec 22, 2026
+fix: reject unsupported host-pinned KV cache on Ascend
+…
+aa47884
+```
+vllm-project/vllm#60843 (e501a199) adds a GPU allocator option that the NPU path would silently ignore. Reject explicit requests in platform validation before allocating KV cache and cover the error in platform tests.
+
+Signed-off-by: zhao-stack <80399320+zhao-stack@users.noreply.github.com>
+```
+zhao-stack
+added a commit
+to zhao-stack/vllm-ascend
+that referenced
+this pull request
+Dec 22, 2026
+fix: reject unsupported host-pinned KV cache on Ascend
+…
+7237ce9
+```
+vllm-project/vllm#60843 (e501a199) adds a GPU allocator option that the NPU path would silently ignore. Reject explicit requests in platform validation before allocating KV cache and cover the error in platform tests.
+
+Signed-off-by: zhao-stack <80399320+zhao-stack@users.noreply.github.com>
+```
+zhao-stack
+added a commit
+to zhao-stack/vllm-ascend
+that referenced
+this pull request
+Dec 22, 2026
+fix: reject unsupported host-pinned KV cache on Ascend
+…
+f6e844f
+```
+vllm-project/vllm#60843 (e501a199) adds a GPU allocator option that the NPU path would silently ignore. Reject explicit requests in platform validation before allocating KV cache and cover the error in platform tests.
+
+Signed-off-by: zhao-stack <80399320+zhao-stack@users.noreply.github.com>
+```
+wangxiyuan
+pushed a commit
+to vllm-project/vllm-ascend
+that referenced
+this pull request
+Dec 22, 2026
+[Misc] Main2main 1221 (#27326)
+…
+8dda02e
+```
+### What this PR does / why we need it?
+
+Advance the verified vLLM main pin to
+[`f990bbe3`](vllm-project/vllm@f990bbe)
+for December 21. The release tag stays at `v0.35.0`. [Upstream main
+activity](https://github.com/vllm-project/vllm/activity?ref=main)
+records the merge at 00:52:49 Asia/Shanghai. The branch returned the
+same commit at 00:59:56, 01:00:00.268 and 01:00:02.
+
+- **Base and head** — Rebased onto Ascend main
+[e26b679](e26b679).
+Head
+[b010fcd](b010fcd)
+contains 11 signed-off commits. The full PR covers [99330f37 →
+f990bbe3](vllm-project/vllm@99330f3...f990bbe)
+(172 upstream commits).
+- **Inherited interval** — [99330f37 →
+cde8b75c](vllm-project/vllm@99330f3...cde8b75)
+(139 commits).
+[611c10b](611c10b)
+carries the remaining changes from [#27241 at
+983f33f](983f33f),
+including #27110. It excludes the already merged #26866 and omits the
+optional rejection sampler cleanup. This PR can land independently of
+#27241.
+- **December 21** — [cde8b75c →
+f990bbe3](vllm-project/vllm@cde8b75...f990bbe)
+(33 commits).
+[26c1b98](26c1b98)
+changes only the main marker. The Xlite fix belongs to this interval.
+The C8, Qwen4Exp and host-pinned KV fixes below address earlier upstream
+changes.
+- **[Review
+follow-up](#27326 (comment)
+— Kept `vllm_ascend/worker/v2/model_runner.py` and
+`tests/ut/worker/test_model_runner_v2_finegrained_tp.py` byte-identical
+to the new base. Ascend rejects draft early exit, so the original
+LM-head TP call matches
+[main](https://github.com/vllm-project/vllm/blob/f990bbe307ffeeecf9cdcde976cbbed038ed6cf1/vllm/v1/worker/gpu/model_runner.py#L1883-L1896)
+with explicit `num_drafts=None` and
+[v0.35.0](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/v1/worker/gpu/model_runner.py#L1792-L1800)
+with the argument omitted. The original test compares exact calls
+without signature inspection. The top-k/top-p import migration remains
+necessary.
+- **Conflict resolution** — Kept main's real KV cache group fixtures in
+`test_qsa_upstream_abi.py` and selected the correct `cp_utils` import on
+each version. No workflow edits remain.
+
+
+#### Daily change and follow-up fixes
+
+| Ascend change | Upstream | Behavior and coverage |
+| --- | --- | --- |
+| [Xlite DeepStack
+cleanup](25e86b7)
+| [vLLM #70083](vllm-project/vllm#70083) ·
+[3af0e73c](vllm-project/vllm@3af0e73)
+| Main clears scratch in `embed_input_ids`. Only release still passes a
+token count after forward. Removed the temporary version-specific test
+in
+[227004c](227004c).
+The wrapper fix remains. |
+| [HiSparse C8
+overlap](47e297c)
+| [vLLM #71629](vllm-project/vllm#71629) ·
+[d52acf28](vllm-project/vllm@d52acf2)
+and Ascend #23973 | Use per-microbatch token and request offsets, staged
+flags and events on main. Keep scalar state on release. CPU coverage
+checks consecutive steps with two followers. |
+| [Qwen4Exp auxiliary
+states](d5d3117)
+| [vLLM #72364](vllm-project/vllm#72364) ·
+[d49ef3b9](vllm-project/vllm@d49ef3b)
+| Main uses upstream capture, including DeepStack ordering. Keep the
+local loop and validation workaround on release only. DFlash2 tests
+check both HC sources at layer zero, intermediate and final layers. |
+| [Host-pinned KV
+cache](f6e844f)
+| [vLLM #60843](vllm-project/vllm#60843) ·
+[e501a199](vllm-project/vllm@e501a19)
+| Reject an explicit unsupported request during platform validation on
+main. The platform test checks the error. Release lacks this option. |
+
+#### Inherited changes
+
+| Area | Upstream | Why and where tested |
+| --- | --- | --- |
+| Balance, DyntraLB and Recompute | [vLLM
+#65923](vllm-project/vllm#65923) ·
+[d3014f5d](vllm-project/vllm@d3014f5)
+| Record per-group synchronous KV loads on main for failure recovery.
+Scheduler tests cover zero and one locally cached block. |
+| HiSparse PCP and host mirror | [vLLM
+#71629](vllm-project/vllm#71629) ·
+[d52acf28](vllm-project/vllm@d52acf2)
+| Read and update the active forward state on main. Retain release
+handle fields. Covered by PCP CPU and one-card fixtures. |
+| EC transfer | [vLLM
+#57333](vllm-project/vllm#57333) ·
+[bbeefbde](vllm-project/vllm@bbeefbd)
+| Initialize transfer metrics via the worker constructor and check
+completion metadata and resource recycling on both versions. |
+| Native KV offload | [vLLM
+#53073](vllm-project/vllm#53073) ·
+[8eae7003](vllm-project/vllm@8eae700)
+| Defer unlink until creator cleanup so peers can join. Main uses file
+identity checks. Shared mmap tests cover replacement files. |
+| Sampling and 310P CP checks | [vLLM
+#75728](vllm-project/vllm#75728) ·
+[28813522](vllm-project/vllm@2881352)
+| Update moved imports, the Triton override key and matching test
+references on main. Keep release module paths. |
+| KV cache release fixtures | [vLLM
+#63851](vllm-project/vllm#63851) ·
+[ca0459e0](vllm-project/vllm@ca0459e)
+| Use coordinator or page-pool release paths on both versions. Preserve
+tail-first ordering in circular buffer, GLM and prefix-cache tests. |
+| MTP loading fixtures | [vLLM
+#74799](vllm-project/vllm#74799) ·
+[955e8a33](vllm-project/vllm@955e8a3)
+| Supply the draft method, local argmax preference and sampling flags
+used by main's loader. |
+| Split KV cache views | [vLLM
+0f223f5b](vllm-project/vllm@0f223f5)
+| Extend the main allocator test to verify kernel block size, split
+memory behavior and repeated cleanup. |
+
+### Does this PR introduce _any_ user-facing change?
+
+On verified main, Ascend rejects `--kv-cache-host-pinned` when
+explicitly enabled. The default remains off. Qwen4Exp follows the
+draft's `aux_hidden_state` setting (`hc_mean` or `hc_mix`). Checkpoints
+missing that metadata need an explicit value consistent with training.
+
+No release note fragment is included. These adaptations target the
+unreleased verified main pin. The supported release tag and its
+user-facing behavior remain unchanged.
+
+### How was this patch tested?
+
+**Review updates on
+[b010fcd](b010fcdbc9279a02165a9b9d7dae36a818f567f4)**
+— Four test-only commits since
+[227004c](227004c).
+No production or workflow changes in these commits.
+
+| Feedback and commit | Change | Isolated CPU verification |
+| --- | --- | --- |
+|
+[Review](#27326 (comment))
+·
+[b791eed](b791eed)
+| After [vLLM #75728](vllm-project/vllm#75728)
+moved the lookup helper, remove the duplicate Ascend helper suite and
+check the selected K in `test_balance_schedule_pause_freeze_and_v2`. The
+[upstream
+suite](https://github.com/vllm-project/vllm-ascend/blob/b010fcdbc9279a02165a9b9d7dae36a818f567f4/.github/workflows/configs/upstream_config.yaml#L877)
+covers the lookup itself. | Nine upstream helper tests passed per pin
+([main](https://github.com/vllm-project/vllm/blob/f990bbe307ffeeecf9cdcde976cbbed038ed6cf1/tests/v1/spec_decode/test_dynamic_sd.py#L61-L132),
+[release](https://github.com/vllm-project/vllm/blob/v0.35.0/tests/v1/spec_decode/test_dynamic_sd.py#L61-L132)).
+The Ascend scheduler output block selected 2 for one request. Disabling
+the lookup returned 0 and tripped the new assertion. |
+|
+[Review](#27326 (comment))
+·
+[8cf817d](8cf817d)
+| Preserve the 48 layout combinations. On main, check the split memory
+error and repeated clear once for a full 128-token layout without PA or
+KV transfer. | Ran the changed assertion block across all 48 parameter
+combinations per pin using constructed views. Cleanup ran once on main
+and zero times on release. Incorrect kernel block sizes failed all 48
+main cases. This did not exercise the full allocator. |
+|
+[Review](#27326 (comment))
+·
+[8697560](8697560)
+| Read the current forward state through a test-local helper. Fetch it
+again after mirror cleanup. | Checked shared request IDs and cleanup for
+three handles over two steps per pin. Omitting cleanup tripped the
+assertion. |
+|
+[Review](#27326 (comment))
+·
+[b010fcd](b010fcd)
+| Collect follower events together and require a second wait to raise
+before the next prefetch. Keep distinct events and payload checks on
+consecutive steps. | The C8 test function passed with two followers over
+two steps per pin. Allowing a second wait made it fail. |
+
+The isolated checks used selected source definitions from both upstream
+pins, CPU PyTorch, mocks and the changed test code. Native pytest
+stopped during `tests/ut/conftest.py` import because the local
+environment lacks `vllm`. These local checks did not run the full suite
+or a benchmark.
+
+Ruff lint and format checks and in-memory Python compilation passed for
+all 42 added or modified Python files. Sign-offs and `git diff --check`
+passed.
+
+**December 22 rebase** — Kept both the host-pinned KV cache guard and
+the Mistral Large 4 hardware validation from
+[#21014](#21014). Five
+isolated configuration checks passed per pin using the rebased source
+and mocked hardware. The latest rebase preserved both the DiffusionGemma
+tests from
+[#26647](#26647) and the
+host-pinned KV cache regression test. The added and removed lines are
+unchanged across all 44 files. See the [dual-version CI
+request](#27326 (comment))
+and the [gate
+report](#27326 (comment))
+for the current head.
+
+**Earlier evidence**
+
+- [Full dual-version
+CI](https://github.com/vllm-project/vllm-ascend/actions/runs/50948572421)
+passed on `716dd07d`. The CPU suite and all 23 NPU shards passed on each
+pin. Only the status publication job needed a
+[retry](#27326 (comment))
+after runner setup failed.
+
+- On `dc38b641` before the December 22 rebase, [both CPU suites and all
+46 NPU
+shards](https://github.com/vllm-project/vllm-ascend/actions/runs/50816217142)
+passed after one A2 device setup retry. The subsequent gate notification
+timed out.
+
+- On
+[828c61f](828c61f),
+both reviewed LM-head files matched the base by Git blob ID. All four
+grammar/draft dispatch combinations passed on each pin with NumPy tensor
+substitutes and mocks. The inherited sampler cleanup with the original
+test reproduced the two draft-case failures on main. Local `bash
+format.sh ci` was unavailable because `pre-commit` was missing.
+- [Earlier dual-version
+CI](https://github.com/vllm-project/vllm-ascend/actions/runs/50709941947)
+on `4956ce40` passed 29,091 main and 28,987 release CPU tests. 42 of 44
+NPU/E2E jobs passed. Two A2 jobs timed out during installation before
+tests started. This run predates the Qwen4Exp and host-pinned changes
+and the rebase.
+- Before rebase, six isolated Qwen4Exp and platform regression cases
+failed on `4956ce40` and passed after those fixes with simulated layers.
+Earlier isolated probes also covered Xlite scratch contents and C8
+offsets and follower events.
+- **Scan** — Original clean Ascend snapshot
+`cd4a730faa88d8f3e778ac4c1a5b4d215174afea`, daily interval only. Ran
+validate and predict with main2main exact-contracts 2.34.1, schema 49,
+engine `9398ca5f084659fd78a0f71c07813733980d2b88`, package SHA-256
+`e484c2f7842b8e1477136a7f7d039b79eb6e29af00c3ef83cb25affce399cc41`. No
+external sources. The scanner reported 0 introduced breaks, 0 warnings,
+178 preexisting and 1,114 unresolved findings. Source review found the
+dynamic Xlite call missed by the scanner. HiSparse was checked
+separately against new Ascend callers. These counts apply only to the
+original snapshot. The upstream daily interval is unchanged and the scan
+was not rerun after rebase.
+
+### Checklist
+
+- [x] Boundary and edge cases
+- [x] Regression coverage
+- [x] Error and failure paths
+- [x] Meaningful test assertions
+- [ ] Performance benchmarks (no performance claim)
+
+- vLLM main:
+vllm-project/vllm@99330f3
+
+---------
+
+Signed-off-by: zhao-stack <80399320+zhao-stack@users.noreply.github.com>
+```
+tgolob
+pushed a commit
+to tgolob/vllm
+that referenced
+this pull request
+Dec 25, 2026
+[Core] Add --kv-cache-host-pinned: host-pinned KV cache on integrated…
+…
+ee3c1ab
+```
+… GPUs (GB10, Thor) (vllm-project#60843)
+
+Signed-off-by: Alberto Massidda <amassidda@nvidia.com>
+Co-authored-by: Alberto Massidda <amassidda@nvidia.com>
+Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
+Co-authored-by: Wei Zhao <51183510+wzhao18@users.noreply.github.com>
+```
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+kv-connector
+mrv2
+Model Runner V2 specific
+nixl
+NIXL KV connector / multi-tiered KV offloading (KVCR)
+nvidia
+ready
+ONLY add when PR is ready to merge/full CI is needed
+verified
+Run pre-commit for new contributors without triggering other tests
+7 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

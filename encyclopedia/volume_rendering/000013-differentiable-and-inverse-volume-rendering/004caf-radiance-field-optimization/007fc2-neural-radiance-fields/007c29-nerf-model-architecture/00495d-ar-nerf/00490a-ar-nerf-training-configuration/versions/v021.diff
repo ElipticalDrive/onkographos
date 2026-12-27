@@ -1,0 +1,169 @@
+--- v020.md
++++ v021.md
+@@ -7,5 +7,5 @@
+ 
+ ## How it works
+-The method trains a generative radiance field using a GAN framework. The core components are a mapping network, a foreground synthesis network, a background synthesis network, and a discriminator. The training minimizes a non-saturating GAN loss combined with R1 regularization and an identity regularizer [S1].
++The method trains a generative radiance field using a GAN framework [S1]. The core components are a mapping network, a foreground synthesis network, a background synthesis network, and a discriminator [S1]. The training minimizes a non-saturating GAN loss combined with R1 regularization and an identity regularizer [S1].
+ 
+ **Inputs:**
+@@ -51,62 +51,100 @@
+ 
+ ```python
+-# Initialization
+-mapping_network = MLP(layers=[256, 256, 256], activation=LReLU(negative_slope=0.2))
+-foreground_net = FiLM_SIREN_MLP(layers=[128]*8)
+-background_net = FiLM_SIREN_MLP(layers=[64]*8)
++# Standard math/vector operations: gradient, random_normal, mean, sum, mean_pool are assumed available.
+ 
+-# Discriminator selection based on dataset
++# 1. Network Definitions
++class MappingNetwork:
++    def __init__(self, latent_dim=256):
++        self.layers = [Linear(256, 256) for _ in range(3)]
++        self.activation = LeakyReLU(negative_slope=0.2)
++    def forward(self, z):
++        x = z
++        for layer in self.layers:
++            x = self.activation(layer(x))
++        return x
++
++class SynthesisNetwork:
++    def __init__(self, hidden_units, num_layers=8):
++        self.layers = [FiLMSIRENLayer(hidden_units, hidden_units, is_first=(i==0)) for i in range(num_layers)]
++    def forward(self, x):
++        for layer in self.layers:
++            x = layer(x)
++        return x
++
++class Discriminator:
++    def __init__(self, use_coordconv=True):
++        self.layers = []
++        if use_coordconv:
++            self.layers.append(CoordConv(3, 64, stride=2, padding=1))
++        else:
++            self.layers.append(Conv(3, 64, stride=2, padding=1))
++        self.layers.extend([ResBlock(64), ResBlock(128), ResBlock(256), Conv(256, 1, stride=1)])
++    def forward(self, x):
++        for layer in self.layers:
++            x = layer(x)
++        return mean_pool(x)
++
++# 2. Training Configuration
++LR = 0.00006
++TOTAL_ITERATIONS = 200000
++R1_WEIGHT = 0.2
++ID_WEIGHT = 15
++BATCH_SIZE = 16
++
++# 3. Helper Functions
++def sample_latent_code(batch_size, latent_dim=256):
++    return random_normal(batch_size, latent_dim)
++
++def sample_real_images(batch_size, dataset):
++    return dataset.get_batch(batch_size)
++
++def render_ar_nerf(z, foreground_net, background_net):
++    # Queries radiance and density along rays using the synthesis networks [S1]
++    # Composites color and alpha to produce a 2D image
++    return volumetric_rendering(z, foreground_net, background_net)
++
++def compute_r1_penalty(d_real, images):
++    # Computes R1 gradient penalty: E[||grad_d_real / grad_images||^2] [S1]
++    grads = gradient(d_real, images)
++    return mean(sum(grads ** 2, dim=(1, 2, 3)))
++
++def compute_identity_loss(z, images, mapping_net):
++    # Enforces identity preservation across viewpoints [S1]
++    return mean((images - mapping_net(z)) ** 2)
++
++# 4. Initialization
++mapping_net = MappingNetwork()
++foreground_net = SynthesisNetwork(hidden_units=128)
++background_net = SynthesisNetwork(hidden_units=64)
++
++# Discriminator selection based on dataset [S1]
+ if dataset in ["Oxford Flowers", "CUB-200-2011"]:
+-    discriminator = Discriminator(with_coordconv=False)
+-else: # e.g., FFHQ
+-    discriminator = Discriminator(with_coordconv=True)
++    discriminator = Discriminator(use_coordconv=False)
++else:  # e.g., FFHQ
++    discriminator = Discriminator(use_coordconv=True)
+ 
+-optimizer = Adam(params=[mapping_network, foreground_net, background_net, discriminator], lr=0.00006)
++optimizer = Adam(parameters=[mapping_net, foreground_net, background_net, discriminator], lr=LR)
+ 
+-# Training Loop
+-for iteration in range(200000):
+-    # 1. Sample batch
+-    z = sample_latent_code(batch_size)
+-    images = sample_real_images(batch_size)
+-    
+-    # 2. Generate fake images
+-    # Note: Specific ray sampling and rendering logic is handled by the AR-NeRF renderer
+-    # which uses the synthesis networks to predict radiance and density.
++# 5. Training Loop
++for iteration in range(TOTAL_ITERATIONS):
++    z = sample_latent_code(BATCH_SIZE)
++    images = sample_real_images(BATCH_SIZE, dataset)
++
++    # Generator update
+     fake_images = render_ar_nerf(z, foreground_net, background_net)
+-    
+-    # 3. Discriminator Update
++    d_fake = discriminator(fake_images)
++    loss_g = -mean(d_fake)
++
++    # Discriminator update
+     d_real = discriminator(images)
+-    d_fake = discriminator(fake_images.detach())
+-    
+-    # Non-saturating GAN loss
+-    loss_gan = -mean(d_fake) + mean(d_real) # Simplified non-saturating form
+-    
+-    # R1 Regularization on real images
+-    grad_real = compute_gradient(d_real, images)
+-    r1_reg = compute_r1_penalty(grad_real)
+-    
+-    # Identity Regularization
+-    # Enforces identity preservation across viewpoints
+-    id_reg = compute_identity_loss(z, images, mapping_network) 
+-    
+-    loss_d = loss_gan + 0.2 * r1_reg + 15 * id_reg
++    d_fake_det = discriminator(fake_images.detach())
++    loss_d_gan = -mean(d_fake_det) + mean(d_real)
++    r1_reg = compute_r1_penalty(d_real, images)
++    id_reg = compute_identity_loss(z, images, mapping_net)
++    loss_d = loss_d_gan + R1_WEIGHT * r1_reg + ID_WEIGHT * id_reg
++
+     optimizer.zero_grad()
+     loss_d.backward()
+-    optimizer.step() # Update discriminator
+-    
+-    # 4. Generator Update
+-    # Re-compute fake images (or use cached)
+-    fake_images = render_ar_nerf(z, foreground_net, background_net)
+-    d_fake_gen = discriminator(fake_images)
+-    
+-    loss_g = -mean(d_fake_gen)
+-    # R1 and Identity terms are typically applied to the generator path or 
+-    # shared in the combined optimization step as per pi-GAN adaptation.
+-    # Based on S1, R1 and Identity weights are specified in the context of 
+-    # the overall training settings for FFHQ/AR-NeRF.
+-    
+-    optimizer.zero_grad()
+-    loss_g.backward()
+-    optimizer.step() # Update generator components
++    optimizer.step()
+ ```
+ 
+@@ -142,6 +180,6 @@
+ -   **Performance:** AR-NeRF achieves lower FID and KID scores compared to baselines like AR-GAN, AR-GAN++, and RGBD-GAN on Oxford Flowers, CUB-200-2011, and FFHQ datasets [S1].
+ -   **Scaling:** Requires increased point density for higher-resolution image generation, which increases processing time and memory usage [S1].
+--   **Strengths:** Unsupervised learning of depth and defocus; continuous control of defocus via AR-NeRF-R; identity preservation across viewpoints.
+--   **Limitations:** CoordConv layers are ineffective for non-aligned objects; requires careful tuning of ray density for resolution scaling.
++-   **Strengths:** Unsupervised learning of depth and defocus; continuous control of defocus via AR-NeRF-R; identity preservation across viewpoints [S1].
++-   **Limitations:** CoordConv layers are ineffective for non-aligned objects; requires careful tuning of ray density for resolution scaling [S1].
+ 
+ ## Background

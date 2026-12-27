@@ -1,0 +1,244 @@
+--- v011.md
++++ v012.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-Hard Voxelization (Deterministic) converts a 3D point cloud into a fixed-size sparse voxel grid by mapping each point to a discrete cell based on a user-defined bounding box and voxel size, ensuring that the output is bit-identical across runs [S1][S7, unofficial]. Unlike non-deterministic variants that use atomic operations for aggregation, this method guarantees reproducibility by using stable sorting (e.g., `at::unique_dim`) to identify unique voxel coordinates and preserve the precedence of earlier points when capacity limits are exceeded [S7, unofficial]. It is primarily used in 3D object detection pipelines (e.g., mmdet3d, MapTR) where consistent feature aggregation is critical for training stability [S4, S7, unofficial].
++Hard Voxelization (Deterministic) converts a 3D point cloud into a fixed-size sparse voxel grid by mapping each point to a discrete cell based on a user-defined bounding box and voxel size, ensuring bit-identical output across runs [S1][S7, unofficial]. Unlike non-deterministic variants that use atomic operations for aggregation, this method guarantees reproducibility by using stable sorting (e.g., `at::unique_dim`) to identify unique voxel coordinates and preserve the precedence of earlier points when capacity limits are exceeded [S7, unofficial]. It is used in 3D object detection pipelines (e.g., mmdet3d, MapTR) where consistent feature aggregation is critical [S4, S7, unofficial].
+ 
+ ## How it works
+@@ -20,7 +20,8 @@
+ 
+ **Data Structures:**
+-*   **Hash Table:** A device buffer `hash_table` of size `max_points * 4` (or `max_points * 2 * 2`) initialized to `UINT32_MAX` (0xff) to track occupied voxel slots during collision resolution [S2, unofficial].
+-*   **Temporary Feature Buffer:** `voxels_temp` of size `max_voxels * max_num_points * num_feature` initialized to 0 or `0xff` [S2, unofficial].
++*   **Hash Table:** A device buffer `hash_table` of size `max_points * 4` initialized to `UINT32_MAX` (`0xff`) to track occupied voxel slots during collision resolution [S2, unofficial].
++*   **Temporary Feature Buffer:** `voxels_temp` of size `max_voxels * max_num_points * num_feature` initialized to `0xff` [S2, unofficial].
+ *   **Voxel Counters:** `d_voxel_num` (size `max_voxels`) and `d_real_num_voxels` (scalar) to track active voxels [S2, unofficial].
++*   **Visited Array:** `Voxels3l`, a 3D boolean array of size $[C_X, C_Y, C_Z]$ initialized to `false`, used to track generated voxel centers in CPU implementations [S1][S12].
+ 
+ **Algorithm Steps:**
+@@ -28,5 +29,5 @@
+ 1.  **Initialization:**
+     *   Allocate device memory for `hash_table`, `voxels_temp`, `d_voxel_num`, `d_voxel_indices`, `d_voxel_features`, `d_real_num_voxels`, and host buffer `h_real_num_voxels` [S2, unofficial].
+-    *   Initialize `hash_table` to `UINT32_MAX` and counters to 0 [S2, unofficial].
++    *   Initialize `hash_table` to `0xff` (`UINT32_MAX`) and counters (`d_voxel_num`, `d_real_num_voxels`) to 0 [S2, unofficial].
+     *   Compute grid dimensions:
+         $$
+@@ -35,5 +36,5 @@
+         D_z = \text{round}\left(\frac{z_{max} - z_{min}}{v_z}\right)
+         $$
+-        [S2, unofficial]. Ensure $D \ge 1$ [S5, unofficial].
++        [S2, unofficial]. Ensure $D \ge 1$ to prevent zero-size allocations [S5, unofficial].
+ 
+ 2.  **Coordinate Quantization & Hashing (Build Hash Table Kernel):**
+@@ -48,5 +49,5 @@
+         *   Check bounds: If $i < 0$ or $i \ge D_x$ (or similar for $j, k$), discard point [S2, unofficial].
+         *   Compute linear offset: $offset = (k \cdot D_y + j) \cdot D_x + i$ [S2, unofficial].
+-        *   Use atomic Compare-And-Swap (CAS) on `hash_table[offset]` to assign a unique voxel ID. If the slot is `UINT32_MAX`, claim it. If the assigned voxel ID $\ge max\_voxels$, discard point [S2, unofficial].
++        *   Use atomic Compare-And-Swap (CAS) on `hash_table[offset]` to assign a unique voxel ID. If the slot is `UINT32_MAX`, claim it. If the assigned voxel ID $\ge$ `max_voxels`, discard point [S2, unofficial].
+ 
+ 3.  **Point Assignment (Voxelization Kernel):**
+@@ -73,5 +74,5 @@
+ 5.  **Deterministic Ordering (CPU/GPU Unique):**
+     *   Use `at::unique_dim` on the computed voxel coordinates to find unique voxel indices and generate an inverse mapping from original point indices to unique voxel indices [S7, unofficial].
+-    *   This step ensures that the order of voxels in the output `coors` tensor is stable and reproducible, and that points are assigned to voxels in a deterministic order (first-come, first-served) when `max_voxels` is exceeded [S7, unofficial].
++    *   This step ensures that the order of voxels in the output `coors` tensor is stable and reproducible, preserving original point order within voxels [S7, unofficial].
+ 
+ 6.  **Output Assembly:**
+@@ -83,7 +84,9 @@
+ 
+ ```python
++import math
++
+ def hard_voxelize_deterministic(points, voxel_size, point_cloud_range, max_num_points, max_voxels):
+     """
+-    points: (N, C) tensor, C >= 3 (x, y, z, ...)
++    points: (N, C) array-like, C >= 3 (x, y, z, ...)
+     voxel_size: [vx, vy, vz]
+     point_cloud_range: [xmin, ymin, zmin, xmax, ymax, zmax]
+@@ -98,69 +101,67 @@
+     
+     # 2. Quantize Coordinates
+-    # Calculate voxel indices for all points
+-    coors_x = floor((points[:, 0] - xmin) / vx)
+-    coors_y = floor((points[:, 1] - ymin) / vy)
+-    coors_z = floor((points[:, 2] - zmin) / vz)
+-    
+-    # Stack coordinates
+-    coors = torch.stack([coors_x, coors_y, coors_z], dim=1)
++    coors_x = [math.floor((p[0] - xmin) / vx) for p in points]
++    coors_y = [math.floor((p[1] - ymin) / vy) for p in points]
++    coors_z = [math.floor((p[2] - zmin) / vz) for p in points]
+     
+     # 3. Filter Out-of-Bounds Points
+-    # Points outside range are mapped to -1 or invalid indices
+-    valid_mask = (
+-        (coors_x >= 0) & (coors_x < dim_x) &
+-        (coors_y >= 0) & (coors_y < dim_y) &
+-        (coors_z >= 0) & (coors_z < dim_z)
+-    )
+-    
+-    # 4. Identify Unique Voxels (Deterministic)
+-    # Use unique_dim to get unique voxel coordinates and inverse mapping
+-    # This ensures reproducible order and handles duplicate assignments
+-    unique_voxels, inverse_indices, counts = torch.unique(
+-        coors[valid_mask], 
+-        dim=0, 
+-        return_inverse=True, 
+-        return_counts=True
+-    )
+-    
+-    # 5. Enforce Capacity Limits
+-    # If number of unique voxels exceeds max_voxels, truncate
+-    num_valid_voxels = unique_voxels.shape[0]
+-    if num_valid_voxels > max_voxels:
++    valid_mask = [
++        0 <= cx < dim_x and 0 <= cy < dim_y and 0 <= cz < dim_z
++        for cx, cy, cz in zip(coors_x, coors_y, coors_z)
++    ]
++    valid_points = [p for p, m in zip(points, valid_mask) if m]
++    valid_coors = [(cx, cy, cz) for cx, cy, cz, m in zip(coors_x, coors_y, coors_z, valid_mask) if m]
++    
++    # 4. Identify Unique Voxels (Deterministic Stable Sort)
++    # Sort by coordinates to ensure deterministic order, then extract unique
++    indexed_coors = sorted(enumerate(valid_coors), key=lambda x: (x[1][0], x[1][1], x[1][2]))
++    unique_voxels = []
++    inverse_map = []
++    last_voxel = None
++    for orig_idx, voxel in indexed_coors:
++        if voxel != last_voxel:
++            unique_voxels.append(voxel)
++            last_voxel = voxel
++        inverse_map.append(len(unique_voxels) - 1)
++        
++    # 5. Enforce Capacity Limits (First-come, first-served)
++    if len(unique_voxels) > max_voxels:
+         unique_voxels = unique_voxels[:max_voxels]
+-        # Adjust inverse_indices to map to the truncated set
+-        # Note: In practice, this requires re-mapping or filtering points
+-        # The deterministic version typically keeps the first max_voxels unique voxels found
+-        # and discards points mapping to subsequent unique voxels.
+-        # For simplicity, we assume the caller handles the truncation logic 
+-        # or the kernel does it via atomic checks in step 3 of the GPU impl.
+-        # Here we simulate the result of a kernel that respects max_voxels.
+-        pass 
+-
++        # Filter inverse_map to only keep points mapping to kept voxels
++        valid_voxel_set = set(range(len(unique_voxels)))
++        filtered_indices = [i for i, inv in enumerate(inverse_map) if inv in valid_voxel_set]
++        filtered_inverse = [inv for inv in [inverse_map[i] for i in filtered_indices] if inv in valid_voxel_set]
++        valid_points = [valid_points[i] for i in filtered_indices]
++        inverse_map = filtered_inverse
++    else:
++        filtered_indices = list(range(len(valid_points)))
++        filtered_inverse = inverse_map
++        
++    num_valid_voxels = len(unique_voxels)
++    num_features = points[0].__len__() if valid_points else 0
++    
+     # 6. Aggregate Features
+-    # Initialize output tensors
+-    num_features = points.shape[1]
+-    voxels = torch.zeros((num_valid_voxels, max_num_points, num_features), dtype=points.dtype)
+-    num_points_per_voxel = torch.zeros(num_valid_voxels, dtype=torch.int32)
+-    
+-    # For each unique voxel, aggregate points
+-    for v_idx, v_coord in enumerate(unique_voxels):
+-        # Find points that map to this voxel
+-        # inverse_indices maps original point index to unique voxel index
+-        point_mask = (inverse_indices == v_idx)
+-        point_indices = torch.where(point_mask)[0]
+-        
+-        # Limit to max_num_points
+-        point_indices = point_indices[:max_num_points]
+-        num_pts = point_indices.shape[0]
+-        
+-        if num_pts > 0:
+-            # Gather features
+-            pts_features = points[point_indices]
+-            # Compute mean
+-            mean_feat = pts_features.mean(dim=0)
+-            voxels[v_idx, :num_pts, :] = pts_features
+-            num_points_per_voxel[v_idx] = num_pts
++    voxels = [[None] * max_num_points for _ in range(num_valid_voxels)]
++    num_points_per_voxel = [0] * num_valid_voxels
++    
++    for v_idx in range(num_valid_voxels):
++        # Gather points for this voxel
++        voxel_points = [valid_points[i] for i, inv in enumerate(filtered_inverse) if inv == v_idx]
++        num_pts = min(len(voxel_points), max_num_points)
++        if num_pts == 0:
++            continue
+             
++        # Compute mean features
++        feat_sum = [0.0] * num_features
++        for pt in voxel_points[:num_pts]:
++            for f in range(num_features):
++                feat_sum[f] += pt[f]
++        mean_feat = [s / num_pts for s in feat_sum]
++        
++        # Store features (padded with zeros if fewer than max_num_points)
++        for f in range(num_features):
++            voxels[v_idx][f] = mean_feat[f]
++        num_points_per_voxel[v_idx] = num_pts
++        
+     return voxels, unique_voxels, num_points_per_voxel
+ ```
+@@ -168,5 +169,5 @@
+ **Edge Cases and Pitfalls:**
+ *   **Out-of-Bounds Points:** Points outside `point_cloud_range` must be filtered or mapped to invalid indices (e.g., -1) before unique operations to avoid errors [S7, unofficial].
+-*   **Capacity Limits:** If `num_voxels > max_voxels`, points in excess voxels are dropped. Determinism requires that the "first" voxels (by some stable order) are kept [S3, S7, unofficial].
++*   **Capacity Limits:** If `num_voxels > max_voxels`, points in excess voxels are dropped. Determinism requires that the "first" voxels (by stable sort order) are kept [S3, S7, unofficial].
+ *   **Division by Zero:** Empty voxels (count = 0) must be skipped during mean aggregation [S2, unofficial].
+ *   **Coordinate Order:** In some implementations (e.g., mmdet3d), the output coordinate order $(x, y, z)$ vs $(z, y, x)$ depends on import order, which can cause silent data loss if mismatched with downstream network expectations [S4, unofficial].
+@@ -175,32 +176,32 @@
+ 
+ ### [Fast Deterministic GPU Voxelization (Sort-Scatter)](3806-fast-deterministic-gpu-voxelization-sort-scatter.md)
+-A PyTorch-based method that replaces the $O(N^2)$ sequential CUDA kernel with a parallel pipeline of filtering, coordinate computation, stable sorting, and scattering, achieving ~100× speedup while maintaining bit-identical output. It uses stable sorting to preserve original point order within voxels, ensuring reproducibility unlike atomic-based methods.
++A PyTorch-based method that replaces the $O(N^2)$ sequential CUDA kernel with a parallel pipeline of filtering, coordinate computation, stable sorting, and scattering, achieving ~100× speedup while maintaining bit-identical output. It uses stable sorting to preserve original point order within voxels, ensuring reproducibility unlike atomic-based methods. Choose when GPU throughput is critical but reproducibility is mandatory.
+ 
+ ### [Grid Pooling (Max Pooling over Points)](4327-grid-pooling-max-pooling-over-points.md)
+-Aggregates point features into a voxel grid using max-pooling instead of mean. It explicitly tracks the index of the point that achieved the maximum value to enable differentiable backpropagation, distinguishing it from the deterministic hard voxelization which typically uses mean aggregation.
++Aggregates point features into a voxel grid using max-pooling instead of mean. It explicitly tracks the index of the point that achieved the maximum value to enable differentiable backpropagation, distinguishing it from the deterministic hard voxelization which typically uses mean aggregation. Choose when gradient flow through the maximum feature is required.
+ 
+ ### [Grid-based Scene Cropping with KNN Precomputation](4462-grid-based-scene-cropping-with-knn-precomputation.md)
+-Generates cropped point cloud datasets by dividing a scene into a grid, applying padding, and precomputing KNN relationships for points and voxels. It differs by focusing on local feature grouping for deep learning models rather than global voxelization.
++Generates cropped point cloud datasets by dividing a scene into a grid, applying padding, and precomputing KNN relationships for points and voxels. It differs by focusing on local feature grouping for deep learning models rather than global voxelization. Choose when preparing fixed-size, spatially coherent data structures for local feature networks.
+ 
+ ### [Nearest Neighbour Interpolation for Voxelization](6290-nearest-neighbour-interpolation-for-voxelization.md)
+-Assigns attribute values to voxel centers by finding the single closest point in the cloud, rather than aggregating all points within the volume. It is used when a specific point's value is preferred over an average.
++Assigns attribute values to voxel centers by finding the single closest point in the cloud, rather than aggregating all points within the volume. It is used when a specific point's value is preferred over an average. Choose when preserving exact point attributes is more important than statistical aggregation.
+ 
+ ### [Point Cloud Voxelization via Discretization and Accumulation](6936-point-cloud-voxelization-via-discretization-and-accumulation.md)
+-Converts point clouds into a binary occupancy grid by marking voxels as occupied if they contain at least one point. It relies on direct coordinate binning and accumulation, serving as a foundational step for spatial analysis.
++Converts point clouds into a binary occupancy grid by marking voxels as occupied if they contain at least one point. It relies on direct coordinate binning and accumulation, serving as a foundational step for spatial analysis. Choose when only occupancy information is needed for volume calculation or spatial indexing.
+ 
+ ### [Uniform Point Cloud Voxelization and Simplification](12099-uniform-point-cloud-voxelization-and-simplification.md)
+-Simplifies point clouds by voxelizing and randomly sampling points within voxels to a target density, then projecting onto multi-planes. It introduces probabilistic downsampling, unlike the deterministic retention of hard voxelization.
++Simplifies point clouds by voxelizing and randomly sampling points within voxels to a target density, then projecting onto multi-planes. It introduces probabilistic downsampling, unlike the deterministic retention of hard voxelization. Choose when reducing point cloud density for neural rendering or multi-plane representations.
+ 
+ ### [Hard Voxelization with Capacity Limits](12214-hard-voxelization-with-capacity-limits.md)
+-Enforces strict limits on points per voxel and total voxels using rejection counters and chunk-based memory management. It is used for bounded memory usage or streaming data processing.
++Enforces strict limits on points per voxel and total voxels using rejection counters and chunk-based memory management. It is used for bounded memory usage or streaming data processing. Choose when hardware memory is constrained or data arrives in streams.
+ 
+ ### [Vectorized Voxelization](12528-vectorized-voxelization.md)
+-Uses a fully vectorized NumPy pipeline with cumulative-sum aggregation and row-major key flattening, avoiding explicit loops or GPU kernels. It returns voxel centers, averaged colors, and grid origin.
++Uses a fully vectorized NumPy pipeline with cumulative-sum aggregation and row-major key flattening, avoiding explicit loops or GPU kernels. It returns voxel centers, averaged colors, and grid origin. Choose for CPU-only environments or when leveraging SIMD vectorization is preferred over parallel GPU execution.
+ 
+ ### [Point Cloud Voxelization with Adjacency Cleanup](13267-point-cloud-voxelization-with-adjacency-cleanup.md)
+-Adds a topological cleanup phase to remove isolated, non-connected voxels to reduce noise after the initial hard voxelization.
++Adds a topological cleanup phase to remove isolated, non-connected voxels to reduce noise after the initial hard voxelization. Choose when the input point cloud contains significant noise or scattered outliers that would otherwise create spurious voxels.
+ 
+ ### [Voxel Hashing with Mean Aggregation](19673-voxel-hashing-with-mean-aggregation.md)
+-Uses open-addressing hash tables with linear probing for collision resolution and deduplication, followed by a two-pass feature reduction (scatter then mean). It handles collisions differently than the fixed-array approach of standard hard voxelization.
++Uses open-addressing hash tables with linear probing for collision resolution and deduplication, followed by a two-pass feature reduction (scatter then mean). It handles collisions differently than the fixed-array approach of standard hard voxelization. Choose when dynamic grid sizes or sparse hash-based memory allocation is preferred over fixed bounding boxes.
+ 
+ ## Operating characteristics
+@@ -212,5 +213,5 @@
+ 
+ ## Background
+-Hard Voxelization is a fundamental technique in 3D computer vision, particularly for LiDAR-based object detection. It was popularized by frameworks like mmdetection3d and PointPillars [S4, S7, unofficial]. The deterministic variant was developed to address the non-reproducibility of atomic-based voxelization, which caused training instability and debugging difficulties in large-scale datasets like nuScenes [S3, S4, unofficial]. The method is widely used in autonomous driving perception pipelines [S4, unofficial].
++Hard Voxelization is a fundamental technique in 3D computer vision, particularly for LiDAR-based object detection. It was popularized by frameworks like mmdetection3d and PointPillars [S4, S7, unofficial]. The deterministic variant was developed to address the non-reproducibility of atomic-based voxelization, which caused training instability and debugging difficulties in large-scale datasets like nuScenes [S3, S4, unofficial]. It is implemented in the mmdet3d ecosystem and referenced in projects like MapTR [S4, unofficial].
+ 
+ ## Sources

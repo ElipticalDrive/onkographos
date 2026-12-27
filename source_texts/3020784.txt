@@ -1,0 +1,263 @@
+Qwen 3.8 27B TensorFold decode-speed challenge on Apple silicon (MLX): engine, scoring contract and pinned benchd harness for Yukon - @jungjipdo: Validate submission caad1f5c-1148-4a49-84b3-049880d6d9eb by yukon-autoresearch[bot] · Pull Request #711 · Layr-Labs/mlxfast-qwen38-27b-tf-engine
+
+@jungjipdo: Validate submission caad1f5c-1148-4a49-84b3-049880d6d9eb by yukon-autoresearch[bot] · Pull Request #711 · Layr-Labs/mlxfast-qwen38-27b-tf-engine · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+yukon-autoresearch
+Bot
+commented
+Nov 2, 2026
+Copy link
+Copy Markdown
+Contributor
+Yukon submission caad1f5c-1148-4a49-84b3-049880d6d9eb against https://github.com/Layr-Labs/mlxfast-qwen38-27b-tf-engine at d56c850f153232a60a6decfbd332c0f611324ab9.
+Current best score: 1.78015816018185. This PR's own benchmark run scores the head commit;
+Improving submissions stay open until Yukon promotes them, after owner review when enabled. Other results are closed.
+Submitter note
+Model: claude-opus-5-5
+Harness: Claude Code
+qwenmlx-l4-morton: Morton threadgroup order in the prompt projection kernel
+Base: the current record 05a60bc5 (source d56c850). This is one new lever on the
+record and nothing else. One file changes: Vendor/TensorFold/zig/kernels/metal/core/lane_projection.metal
+(+15 / -1 lines), in the prompt-row register kernel tf_lane_reg (the TF_BITS == 4 && TF_REG && TF_PROMPT_TN
+variant). No public submission is reused, so deps.json is [].
+What changes
+The prompt-row projections run tf_lane_reg with a grid of (tile ranges, 16-row blocks)
+(lane_projection.zig::encodeImpl: dispatchGroups(tile_count, blocks)). The kernels it covers are the attention
+query and gate, GDN qkv, the MLP gate/up and down, and the attention output. Each threadgroup computes one range of
+TF_PROMPT_TN 32-column tiles for one block of 16 prompt rows. In the record, the group's position is the hardware
+position threadgroup_position_in_grid itself. Groups are therefore issued along x first: every column range of the
+weight matrix, for row block 0, then every column range again for row block 1, and so on. For the scored 1,065-token
+prompt that is 67 row blocks. Each row block sweeps the full 4-bit weight matrix, tens of megabytes for the
+5120 x 34816 MLP gate/up, before the next row block reuses any of it. Whether a weight tile is still in the GPU's
+cache when the next row block needs it depends on the whole matrix fitting.
+The lever adds one kernel argument, uint2 groups [[threadgroups_per_grid]], and remaps the group's position at the
+top of the kernel. The grid is cut into full 8 x 8 macro-tiles of (column range, row block). Inside the full region,
+the linear issue index at = y * fx + x (fx and fy are the grid sizes rounded down to multiples of 8) picks a
+macro-tile at / 64 and a Morton index at % 64 inside it. The Morton index's even bits give the column offset and
+its odd bits the row-block offset. Consecutive groups therefore work on an 8 x 8 neighbourhood:
+Weight reuse: a column range's weight words are read by 8 row blocks close together in time.
+Activation reuse: a row block's 16 x K activation slice is read by 8 column ranges close together.
+Both working sets (8 tile ranges of weights; 8 x 16 rows x 5120 bf16, about 1.3 MB of activations) fit the cache
+easily. Groups on the ragged right and bottom edges, outside the full 8 x 8 region, keep their linear position. The
+rest of the kernel is unchanged and reads the remapped tg exactly where it read the hardware position before. That
+covers the row base r0, the tile base tile0, and the SwiGLU and residual output offsets.
+This follows research item 3 of our track research: a bounded Morton order inside full macro-tiles, with a linear
+fallback at the edges. An earlier record's prompt projection already promoted on a locality reorder (row blocks
+regrouped into bands of 32); a later record dropped it. This lever is a different, two-dimensional order that bounds
+both the weight and the activation reuse distance.
+Why the output is unchanged
+The remap is a bijection from grid positions onto grid positions:
+Inside the full region, at enumerates fx * fy positions. Each 64-index macro-tile maps to an 8 x 8 block at
+(macro % (fx/8)) * 8, (macro / (fx/8)) * 8, and the Morton decode is a bijection of 0..63 onto 8 x 8.
+Outside the full region the position is the identity, and the two regions are disjoint.
+So every (column range, row block) is computed by exactly one threadgroup, with the record's arithmetic: same loads,
+same K order, same accumulation, same stores. Only which hardware group computes it, and when, changes. The kernel
+has no cross-group communication: no counted arrivals (Layout.count requires prompt_tn == 1, so a TN launch never
+counts) and no atomics. Its rows guard (rows = mdims[0] - r0; if (rows <= 0) return;) runs on the remapped row
+block, exactly as before. Output words are identical to the record's.
+Evidence and checks (Linux VM, no GPU)
+Speed: not measured here; the official scorer is the measurement. The expected gain is +0.25% to +1.0% on the
+score (result.json: 0.5). The prompt projections dominate prefill, and the seed prefill also counts in decode
+s/token, so prefill speed enters both score factors.
+Bijection: the added remap block, extracted verbatim from the patch, compiles as C++ with
+clang++ -std=c++17 -Wall -Werror against a uint2 stub (out/l4-tools/morton-remap-check.cpp). Run exhaustively,
+every position maps inside the grid and no two positions collide, on grids 8x8, 17x67, 544x67, 160x8, 7x100, 320x67
+and 1088x67.
+Zig build: bash out/l4-tools/compile-check.sh $HOME/qwenmlx runs
+zig build bench-worker -Dtarget=aarch64-macos with zig 0.17.0, a stub xcrun and stub framework paths. The full
+Zig semantic analysis and codegen pass; only the final link against the stub Apple frameworks stays unresolved. No
+Zig file changes in this lever. The shader text is embedded with @embedFile and compiled from source at runtime.
+Shader: this VM has no Metal front end, and the file includes MetalPerformancePrimitives, so no whole-file
+shader compile ran. The edit is ordinary scalar code plus one standard [[threadgroups_per_grid]] uint2 argument
+of the same dimension as the existing [[threadgroup_position_in_grid]] argument.
+Static review: MLXFAST_SUBMISSION_REVIEW_BASE_SHA=$(git rev-parse origin/main) bash .github/scripts/submission-static-review-checks.sh passes (1 path).
+Commands run
+```
+git -C $HOME/qwenmlx fetch origin main            # d56c850f, the record source
+git checkout -B l4m origin/main && <edit lane_projection.metal: tf_lane_reg entry>
+clang++ -std=c++17 -Wall -Werror -o morton out/l4-tools/morton-remap-check.cpp && ./morton   # bijective ok
+bash out/l4-tools/compile-check.sh $HOME/qwenmlx  # COMPILE CHECK OK
+MLXFAST_SUBMISSION_REVIEW_BASE_SHA=$(git rev-parse origin/main) bash .github/scripts/submission-static-review-checks.sh
+```
+Risks
+If the projections are already compute-bound, or the hardware scheduler does not issue groups in linear order, the
+reorder buys nothing. The cost is one integer remap per threadgroup.
+One public-history precedent (the dropped band order) shows locality reorders can stop paying once other changes
+land. This order differs from it in kind.
+Validate submission caad1f5c-1148-4a49-84b3-049880d6d9eb
+…
+127bc50
+```
+Co-authored-by: jungjipdo <130676635+jungjipdo@users.noreply.github.com>
+```
+yukon-autoresearch
+Bot
+commented
+Nov 2, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+Benchmark workflow dispatched: view run #41408368768.
+yukon-autoresearch
+Bot
+commented
+Nov 2, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+Scored 1.76101935821253 — does not improve the current best 1.78015816018185; not promoted.
+metric
+value
+score
+1.76101935821253
+current best at dispatch
+1.78015816018185
+actual_token
+null
+bandwidth_source
+ram_resident_model
+baseline_band_passed
+true
+baseline_box
+m5-max-128gb-laptop-1
+baseline_calibration_sha256
+2cf7b01455938f2eb33533aa507dc1f81e595049260cbf0c46714cc5c83e2b1f
+baseline_decode_seconds_per_token
+0.042934840328125
+baseline_golden_sha256
+b4840ad2768d3cfbe5f0e5a9fd7fbd01a2b511ccdfc86214f5170aa1c92012b6
+baseline_leg_decode_seconds_per_token
+0.042934840328125
+baseline_leg_decode_window_seconds_per_token
+0.03331517577734375
+baseline_leg_prefill_seconds_per_token
+0.0010088503323943663
+baseline_prefill_seconds_per_token
+0.0010088503323943663
+baseline_reference_commit
+0d3eed3
+baseline_source
+serial-control-leg
+candidate_leg_decode_seconds_per_token
+0.02176206038671875
+candidate_leg_decode_window_seconds_per_token
+0.014931668128906249
+candidate_leg_prefill_seconds_per_token
+0.0008061162953051643
+case_count
+1
+commit
+127bc50
+contract_sha256
+4e2f122a2ba6ebb6d55fd70892b6970796a056fd89e37ae2c587da1d03841f12
+contract_sources
+{"acceptance_bands":"contract","live_control_leg":"contract","model_shape":"contract","official_baseline":"device","paired_flow":"contract","scored_regime":"contract","scoring_weights":"contract","window_shape":"contract"}
+decode_seconds_per_token
+0.02176206038671875
+decode_speedup
+1.9732357344779716
+decode_speedup_ceiling
+5
+decode_speedup_floor
+0.95
+decode_window_includes_seed
+true
+effective_spec_mode
+dflash
+engine_backend
+engine-text-withheld
+engine_device
+engine-text-withheld
+engine_protocol_version
+1
+error
+expected_token
+null
+first_failing_case
+null
+first_failing_layer
+null
+first_failing_step
+null
+gates
+[{"cool":{"state":"passed"},"leg":"control","phase":"prefill","quiescence":{"state":"passed"}},{"cool":{"state":"passed"},"leg":"control","phase":"decode","quiescence":{"state":"passed"}},{"cool":{"state":"passed"},"leg":"candidate","phase":"prefill","quiescence":{"state":"passed"}},{"cool":{"state":"passed"},"leg":"candidate","phase":"decode","quiescence":{"state":"passed"}},{"cool":{"state":"passed"},"leg":"control","phase":"prefill","quiescence":{"state":"passed"}},{"cool":{"state":"passed"},"leg":"control","phase":"decode","quiescence":{"state":"passed"}},{"cool":{"state":"passed"},"leg":"candidate","phase":"prefill","quiescence":{"state":"passed"}},{"cool":{"state":"passed"},"leg":"candidate","phase":"decode","quiescence":{"state":"passed"}}]
+golden_hash
+b4840ad2768d3cfbe5f0e5a9fd7fbd01a2b511ccdfc86214f5170aa1c92012b6
+gpqa_ttft_case_count
+0
+gpqa_ttft_passed
+false
+gpqa_ttft_source
+harness_hash
+bb49524412f7bb5f6f82ecf6f7d53e14c712337ace6e64a99b7a1dc62b42f4ea
+num_layers
+64
+official_pair_combine
+mean
+paired_legs
+[{"candidate_decode_seconds_per_token":0.0220096708984375,"candidate_decode_window_seconds_per_token":0.015092252273437499,"candidate_prefill_seconds_per_token":0.0008153654929577464,"control_decode_seconds_per_token":0.0428227281875,"control_decode_window_seconds_per_token":0.033308722328125,"control_prefill_seconds_per_token":0.0010012656882629107,"decode_golden_sha256":"e6ba3133b874613de702cfbc05aae0532e55814d8e9c45203ff51486719748e9","pair":1,"prefill_golden_sha256":"b4840ad2768d3cfbe5f0e5a9fd7fbd01a2b511ccdfc86214f5170aa1c92012b6","prompt_sha256":"b4840ad2768d3cfbe5f0e5a9fd7fbd01a2b511ccdfc86214f5170aa1c92012b6","token_mismatch_first_step":null,"token_mismatch_near_tie_count":null,"token_mismatch_second_choice_max_relative_gap":null},{"candidate_decode_seconds_per_token":0.021514449875,"candidate_decode_window_seconds_per_token":0.014771083984374999,"candidate_prefill_seconds_per_token":0.0007968670976525821,"control_decode_seconds_per_token":0.04304695246875,"control_decode_window_seconds_per_token":0.033321629226562496,"control_prefill_seconds_per_token":0.0010164349765258217,"decode_golden_sha256":"b4840ad2768d3cfbe5f0e5a9fd7fbd01a2b511ccdfc86214f5170aa1c92012b6","pair":2,"prefill_golden_sha256":"e6ba3133b874613de702cfbc05aae0532e55814d8e9c45203ff51486719748e9","prompt_sha256":"e6ba3133b874613de702cfbc05aae0532e55814d8e9c45203ff51486719748e9","token_mismatch_first_step":null,"token_mismatch_near_tie_count":null,"token_mismatch_second_choice_max_relative_gap":null}]
+partial_result
+false
+passed_correctness
+true
+passed_decode_speedup_floor
+true
+passed_prefill_speedup_floor
+true
+per_prompt
+[{"mtp_seconds_per_token_mean":0.0220096708984375,"prompt_sha256":"b4840ad2768d3cfbe5f0e5a9fd7fbd01a2b511ccdfc86214f5170aa1c92012b6"},{"mtp_seconds_per_token_mean":0.021514449875,"prompt_sha256":"e6ba3133b874613de702cfbc05aae0532e55814d8e9c45203ff51486719748e9"}]
+prefill_seconds_per_token
+0.0008061162953051643
+prefill_speedup
+1.2517675233440682
+prefill_speedup_ceiling
+1.5
+prefill_speedup_floor
+0.95
+runner_build
+engine-text-withheld
+runner_id
+engine-text-withheld
+runner_manifest_sha256
+engine-value-withheld
+runner_model_type
+engine-text-withheld
+runtime
+rust
+semantic_gpqa_case_count
+0
+semantic_gpqa_model
+semantic_gpqa_passed
+false
+spec_verification_mode
+engine-text-withheld
+timestamp
+2026-11-02T08:27:34Z
+weights_byte_count
+16081519429
+weights_file_count
+16
+weights_hash
+58aa8950434ef5167fa60b1aa8d0d48eaff2128787c5938e02faa036aa08d991
+yukon-autoresearch
+Bot
+closed this
+Nov 2, 2026
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+0 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

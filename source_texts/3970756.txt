@@ -1,0 +1,167 @@
+How robots represent space: occupancy grids with log-odds and ray casting, resolution trade-offs, voxel and feature maps, semantic layers, and Nav2 costmap…
+
+Maps for Robots: Occupancy Grids, Costmaps and Feature Maps - kindatechnical()
+Skip to content
+Module 7 of 12 · Mapping and SLAM
+CourierBot has a parcel for room 4.12 and a planner that needs to know which parts of the office floor it can drive through. The LiDAR shows only what is visible right now, from where the robot stands: the corridor ahead, not the lift lobby around the corner. To plan a route, decide whether a doorway is wide enough, or notice that a box has appeared where the floor used to be clear, the robot needs a map: a memory of space that outlives a single scan.
+"Map" covers several different data structures, each answering a different question. This lesson covers the ones CourierBot uses: occupancy grids built from range data, the costmaps Nav2 plans on, and the sparse feature maps that localisation and visual SLAM rely on. Throughout this lesson we assume the robot's pose is known at every scan (in simulation, Gazebo can tell us). That assumption is called mapping with known poses. The next two lessons remove it.
+Three questions, three kinds of map
+QuestionMap typeWhat it storesTypical use
+Is this patch of floor free, occupied or unknown?Occupancy grid (2D) or voxel map (3D)A probability per cellPath planning, collision checking, localisation with AMCL
+Where are the distinctive things I can recognise?Feature or landmark mapSparse points, lines, visual descriptors, fiducial markersLocalisation, visual SLAM, loop closure
+What is this place and what am I allowed to do here?Semantic layerLabels: rooms, doors, docks, keep-out zones, speed zonesMission logic, rules, human-friendly goals
+How expensive is it to be here?CostmapA cost per cell derived from the above plus the robot's sizeWhat the planners actually search
+A planner never asks "is there a landmark here?" and a localiser does not care whether a cell is near a wall. Choosing the map is choosing which question you need answered quickly.
+Occupancy grids
+An occupancy grid divides the floor into square cells, typically 5 cm on a side for an indoor robot, and treats each cell as a binary random variable: occupied or free. The grid stores, for each cell i, the posterior probability p(mi | z1:t, x1:t) that the cell is occupied given all measurements z and all poses x so far. Two simplifying assumptions make this tractable: the world is static, and cells are independent of one another. Neither is true (walls are continuous, people walk), and practitioners compensate for both, but they turn mapping into millions of tiny independent filters.
+Why log-odds
+Each cell is a binary Bayes filter for a static state. Writing the belief in log-odds form, l = ln(p / (1 − p)), the update for a cell touched by measurement zt is
+lt = lt−1 + ln( p(m | zt, xt) / (1 − p(m | zt, xt)) ) − l0
+where p(m | zt, xt) is the inverse sensor model (how likely the cell is occupied given only this one reading) and l0 is the prior in log-odds. With the usual prior of 0.5, l0 = 0. Log-odds turns the Bayes update for each cell into a single addition, which is cheap and avoids the numerical trouble of multiplying probabilities that sit very close to 0 or 1. Converting back is p = 1 − 1 / (1 + el), and you only need to do it when publishing the map.
+The update assumes successive measurements are independent given the map. Fifty consecutive scans of the same wall from almost the same pose are not independent, so an unclamped grid becomes wildly overconfident. Clamping log-odds to a range such as ±4 keeps every cell able to change its mind, for example when a door that was closed during mapping opens. Without a clamp, a cell observed as free a thousand times needs hundreds of contrary readings to flip back.
+The inverse sensor model: casting rays
+A LiDAR return at range r along bearing a says three things. The cells the beam passed through are probably free. The cell where it stopped is probably occupied. The cells beyond the hit are unknown, because the beam never reached them. Implementations trace each beam through the grid with Bresenham's line algorithm, subtract a little log-odds from every cell on the ray and add more to the end cell.
+One case trips up almost everyone. A beam that returns the sensor's maximum range (or no return at all) hit nothing, so its endpoint is not an obstacle. Marking max-range endpoints as occupied paints a ring of phantom walls at the edge of the sensor's reach, typically across open atria and down long corridors. A max-range reading can still clear the cells along its ray, which is how Nav2's obstacle layer uses it (up to raytrace_max_range), but its endpoint must never be marked as a hit.
+Here is CourierBot's mapping-with-known-poses core in NumPy. It handles max-range readings correctly and stores the grid as log_odds[row, column], where the row is the y index and the column is the x index, the same row-major layout nav_msgs/OccupancyGrid uses (data index = x + y × width, with the grid origin at the bottom-left corner given by info.origin).
+```
+import numpy as np
+
+def logit(p):
+    return np.log(p / (1.0 - p))
+
+L_FREE = logit(0.4)    # evidence a cell a beam passed through is free  (-0.405)
+L_OCC = logit(0.7)     # evidence the cell a beam ended in is occupied (+0.847)
+L_MIN, L_MAX = -4.0, 4.0  # clamp so the map can still change later
+
+
+def bresenham(x0, y0, x1, y1):
+    """Integer cells on the line from (x0, y0) to (x1, y1), endpoints included."""
+    cells = []
+    dx, dy = abs(x1 - x0), -abs(y1 - y0)
+    sx = 1 if x0 < x1 else -1
+    sy = 1 if y0 < y1 else -1
+    err = dx + dy
+    while True:
+        cells.append((x0, y0))
+        if x0 == x1 and y0 == y1:
+            return cells
+        e2 = 2 * err
+        if e2 >= dy:
+            err += dy
+            x0 += sx
+        if e2 <= dx:
+            err += dx
+            y0 += sy
+
+
+class OccupancyGrid:
+    def __init__(self, width_m, height_m, resolution, origin_xy=(0.0, 0.0)):
+        self.res = resolution
+        self.origin = np.asarray(origin_xy, dtype=float)
+        self.nx = int(round(width_m / resolution))
+        self.ny = int(round(height_m / resolution))
+        self.log_odds = np.zeros((self.ny, self.nx))   # row = y, column = x; 0 = p 0.5
+
+    def to_cell(self, x, y):
+        c = np.floor((np.array([x, y]) - self.origin) / self.res).astype(int)
+        return int(c[0]), int(c[1])
+
+    def integrate_scan(self, pose, ranges, angles, max_range):
+        x, y, theta = pose
+        cx0, cy0 = self.to_cell(x, y)
+        for r, a in zip(ranges, angles):
+            hit = r < max_range                     # max-range return: nothing was hit
+            r_used = min(r, max_range)
+            ex = x + r_used * np.cos(theta + a)
+            ey = y + r_used * np.sin(theta + a)
+            cells = bresenham(cx0, cy0, *self.to_cell(ex, ey))
+            free_cells = cells[:-1] if hit else cells  # endpoint is free only if nothing was hit
+            for cx, cy in free_cells:
+                if 0 <= cx < self.nx and 0 <= cy < self.ny:
+                    self.log_odds[cy, cx] += L_FREE
+            if hit:
+                cx, cy = cells[-1]
+                if 0 <= cx < self.nx and 0 <= cy < self.ny:
+                    self.log_odds[cy, cx] += L_OCC
+        np.clip(self.log_odds, L_MIN, L_MAX, out=self.log_odds)
+
+    def probabilities(self):
+        return 1.0 - 1.0 / (1.0 + np.exp(self.log_odds))
+```
+Feeding it three simulated scans of an empty 6 m × 4 m room gives a grid in which wall cells reach p ≈ 0.85 and the interior falls below 0.02, while cells behind the walls stay at exactly 0.5: unknown, not free. Keep that distinction. A planner that treats unknown as free will happily route through a wall it has never seen the back of.
+Resolution is a trade-off, not a quality knob
+Halving the cell size quadruples the number of cells in 2D and multiplies it by eight in 3D. Going from 5 cm to 1 cm cells multiplies the cell count of a 2D grid by 25, because (5 / 1)² = 25. CourierBot's office floor is about 50 m × 30 m: 600,000 cells at 5 cm, 15 million at 1 cm. Memory is the smaller problem. Planning time grows with the number of cells, and finer cells do not make the map more accurate than the sensor and the pose estimate allow. A LiDAR with a few centimetres of range noise and a localiser with a few centimetres of pose error cannot place a wall to 1 cm. Fine grids also develop holes: at 1° angular resolution, beams 5 m away are about 8.7 cm apart, so a 1 cm grid gets gaps between the cells that beams actually hit. Five centimetres is the usual choice for indoor Nav2 robots for these reasons.
+Beyond 2D: voxels and learned occupancy
+A 2D grid is a slice through the world at the LiDAR's height. A table top above the scan plane, or a low box below it, is invisible to it. Module 8 deals with this overhang problem using the depth camera. When a robot needs full 3D occupancy, OctoMap stores log-odds in an octree so that large free or unknown regions cost almost nothing, and it keeps the free-versus-unknown distinction. Libraries in the Voxblox and nvblox family store signed distances to surfaces instead, which planners can query for clearance directly.
+Road vehicles have pushed this further with occupancy networks: neural networks that predict a 3D occupancy volume around the car from camera images. Their appeal is that "is this space occupied?" needs no object classes, so a fallen ladder is detected even though no one labelled ladders. For CourierBot, which measures geometry directly with a LiDAR and a depth camera indoors, a learned occupancy model adds cost and failure modes without solving a problem it has.
+Feature maps and semantic layers
+A feature map stores only distinctive, re-identifiable things: corners, line segments, visual keypoints with descriptors, or fiducial markers such as AprilTags on the charging dock. Feature maps are compact and excellent for answering "where am I?", which is why EKF-SLAM and visual SLAM (Lesson 4) use them. They say nothing about the space between features, so a planner cannot use them on their own.
+Semantic layers attach meaning: this polygon is room 4.12, this pose is the mailroom pickup point, this strip in front of the fire door is a keep-out zone, this lobby has a 0.5 m/s speed limit. CourierBot's missions in Module 10 refer to named places, not coordinates, and its safety layer in Module 12 depends on speed zones being part of the map rather than buried in code.
+Prior maps and the HD-map extreme
+Some road-vehicle programmes drive on HD maps: centimetre-accurate lane geometry, kerbs, signs and traffic-light positions, surveyed by dedicated vehicles and kept current as roads change. They make perception and planning easier but are expensive to build and maintain, which is why parts of the industry have moved towards relying on them less. An indoor robot sits at the opposite end of the trade-off: one floor, mapped by the robot itself with SLAM in under an hour, remapped when the furniture moves. CourierBot needs nothing more elaborate than its own occupancy grid plus a semantic layer.
+Costmaps: from "what is there" to "what does it cost to be here"
+A planner treats the robot as a point. To make that safe, the map has to be grown by the robot's size, and cells near obstacles should be discouraged even if they are technically reachable. Nav2's nav2_costmap_2d does this with a layered costmap whose cells hold an 8-bit cost:
+0: free space, no cost.
+1 to 252: graded cost; higher means closer to an obstacle.
+253 (inscribed): the robot's centre here means the footprint is certainly in collision.
+254 (lethal): an obstacle occupies this cell.
+255: no information.
+Two radii drive this. The inscribed radius is the radius of the largest circle that fits inside the footprint; the circumscribed radius is that of the smallest circle that contains it. If the centre is within the inscribed radius of an obstacle, a collision is certain whatever the orientation. Between the two radii, a collision depends on orientation, which matters for rectangular robots and not at all for round ones like CourierBot.
+The costmap is assembled from plugins, each writing into a shared master grid:
+Static layer: the saved occupancy grid served by the map server.
+Obstacle layer: live LiDAR data, marking hits and clearing along rays. A voxel layer does the same in 3D for depth cameras.
+Inflation layer: spreads cost outwards from lethal cells. Beyond the inscribed radius it decays as 252 · exp(−k (d − rinscribed)), where d is the distance to the nearest obstacle and k is cost_scaling_factor; cells beyond inflation_radius get no inflation cost.
+Costmap filters: keep-out and speed-limit masks drawn as separate images, so the semantic rules live beside the map instead of being painted into it.
+CourierBot's global costmap configuration in its Nav2 parameter file looks like this:
+```
+global_costmap:
+  global_costmap:
+    ros__parameters:
+      update_frequency: 1.0
+      publish_frequency: 1.0
+      global_frame: map
+      robot_base_frame: base_link
+      use_sim_time: true
+      robot_radius: 0.22            # CourierBot is round: 44 cm across
+      resolution: 0.05
+      track_unknown_space: true
+      plugins: ["static_layer", "obstacle_layer", "inflation_layer"]
+      static_layer:
+        plugin: "nav2_costmap_2d::StaticLayer"
+        map_subscribe_transient_local: true
+      obstacle_layer:
+        plugin: "nav2_costmap_2d::ObstacleLayer"
+        enabled: true
+        observation_sources: scan
+        scan:
+          topic: /scan
+          data_type: "LaserScan"
+          marking: true
+          clearing: true
+          obstacle_max_range: 2.5
+          raytrace_max_range: 3.0
+      inflation_layer:
+        plugin: "nav2_costmap_2d::InflationLayer"
+        inflation_radius: 0.55
+        cost_scaling_factor: 3.0
+```
+Open RViz, add a Map display for /global_costmap/costmap with the colour scheme set to costmap, and drive CourierBot past a wall: you should see the lethal line, a band of inscribed cost one robot radius wide, and a gradient fading out to 0.55 m. A smaller cost_scaling_factor makes the cost decay more slowly, so the planner prefers the middle of corridors; a larger one lets it skim walls. If inflation_radius is barely larger than the robot radius, the planner sees no reason to keep its distance and paths hug the walls.
+Gotchas practitioners hit
+People baked into the static map. Anyone standing still during mapping becomes a permanent obstacle. Map at quiet times and edit the saved image.
+Obstacles that never clear. If raytrace_max_range is shorter than obstacle_max_range, an obstacle marked at the far end is never cleared by later rays, and a person who walked away leaves a ghost.
+Glass, mirrors and black surfaces. LiDAR passes through or scatters off them, so the grid says free where there is a wall. Keep-out masks or the depth camera cover these spots.
+Two different value conventions. nav_msgs/OccupancyGrid uses −1 for unknown and 0 to 100 for occupancy; the costmap uses 0 to 255. The map YAML's occupied_thresh (default 0.65) and free_thresh (default 0.25) turn the image into one of those.
+What assistants get wrong here, and how to check
+Ask an assistant for occupancy-grid code and the usual errors are not exotic: indexing grid[x, y] when the array is laid out [row, column], forgetting the origin offset, marking max-range endpoints as hits, treating unknown as free, or mixing the occupancy and costmap value ranges. Each of them produces a map that looks plausible at a glance. The cheapest check is a synthetic test: build a grid from simulated scans of a room whose walls you know, then assert that cells on the walls are occupied, cells inside are free, and cells outside are still unknown. Render the result in RViz with a known asymmetric shape such as an L-shaped room, so a transposed or mirrored grid is obvious.
+When not to use a dense grid
+Dense grids scale with area. A campus or a warehouse many hectares in size is better served by a topological graph of places with small local grids, or by tiling. A robot that only needs to localise against known markers can skip the grid entirely. And a robot whose world is genuinely three-dimensional, such as a drone in a forest, needs voxels or distance fields, not a slice.
+Practice
+Key Takeaways
+Different maps answer different questions: occupancy grids for free space, feature maps for recognition, semantic layers for meaning, costmaps for planning.
+Occupancy grids store per-cell log-odds so that each Bayes update is an addition; clamp them so the map can still change.
+Beams clear the cells they cross and mark the cell they hit; a max-range reading must never mark its endpoint as an obstacle.
+Unknown is not free. Keep the distinction from the grid all the way to the planner.
+Resolution is bounded by sensor noise and pose error; going from 5 cm to 1 cm multiplies a 2D grid by 25.
+Nav2 costmaps combine static, obstacle and inflation layers, plus filter masks for keep-out and speed zones; inflation radius and cost scaling decide how far paths stay from walls.
+Verify mapping code with a synthetic room of known geometry and an asymmetric shape that reveals transposed or mirrored grids.
+Mark lesson complete

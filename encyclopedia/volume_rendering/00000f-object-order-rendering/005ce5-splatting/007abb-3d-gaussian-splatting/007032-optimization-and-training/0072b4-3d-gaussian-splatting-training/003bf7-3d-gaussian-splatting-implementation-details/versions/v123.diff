@@ -1,0 +1,625 @@
+--- v122.md
++++ v123.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-This article details the specific implementation parameters, data structures, and optimization routines required to train and render 3D Gaussian Splatting (3DGS) scenes, focusing on the CUDA-based rasterization pipeline and the densification/pruning schedule. It solves the problem of translating the theoretical differentiable rendering formulation into a high-performance, memory-efficient training loop that handles millions of primitives. It sets itself apart from general optimization strategies by specifying exact thresholds, iteration intervals, and numerical precision handling (e.g., half-precision rasterization) necessary for stable convergence and real-time rendering [S1, S2].
++This article details the specific implementation parameters, data structures, and optimization routines required to train and render 3D Gaussian Splatting (3DGS) scenes, focusing on the CUDA-based rasterization pipeline and the densification/pruning schedules. It solves the problem of translating the theoretical 3DGS formulation into a high-performance, numerically stable training loop that manages millions of primitives without out-of-memory errors. It sets itself apart from general training overviews by providing exact thresholds, iteration intervals, and memory management strategies (such as half-precision fetches and compactness checks) necessary for a working implementation.
+ 
+ ## How it works
+@@ -10,429 +10,364 @@
+ ### Inputs and Outputs
+ **Inputs:**
+-*   Sparse point cloud from Structure-from-Motion (SfM) [S1, S3].
+-*   Set of input images with known camera poses [S3].
+-*   Hyperparameters: Learning rate, densification thresholds, opacity cutoffs [S1, S3].
++- A set of $N$ 3D Gaussian primitives, each defined by position $\mu$, covariance $\Sigma$ (or scale $s$ and rotation $q$), opacity $\alpha$, and spherical harmonic (SH) coefficients for color $C$.
++- A set of $M$ training images with known camera poses and intrinsics.
++- Optimization hyperparameters (learning rates, thresholds, iteration counts).
+ 
+ **Outputs:**
+-*   A set of optimized 3D Gaussian primitives $\{G_i\}_{i=1}^N$, where each $G_i$ is defined by position $\mu_i$, covariance $\Sigma_i$ (or scale $s_i$ and rotation $R_i$), opacity $\alpha_i$, and spherical harmonic coefficients $c_{i,lm}$ [S3].
+-*   Rendered images for novel views [S2].
++- A trained set of 3D Gaussians representing the scene.
++- Rendered images for novel views.
+ 
+ ### Data Structures
+-The implementation relies on a flat array of Gaussian attributes stored in GPU memory for efficient coalesced access during rasterization [S2].
+-
+-**Gaussian Primitive Layout (per primitive):**
+-1.  **Position:** `float3` (32-bit float, 12 bytes) [S3].
+-2.  **Rotation:** `float4` (quaternion, 32-bit float, 16 bytes) [S3].
+-3.  **Scale:** `float3` (log-scale vector, 32-bit float, 12 bytes) [S3].
+-4.  **Opacity:** `float` (32-bit float, 4 bytes) [S3].
+-5.  **Spherical Harmonics (SH):** `float` array. For SH degree $L=1$, this is $3 \times (L+1)^2 = 12$ coefficients (36 bytes) [S3]. For $L=0$, it is 3 coefficients (12 bytes) [S14].
+-6.  **Gradient Accumulators:** Same layout as attributes, stored separately or interleaved depending on the optimizer state [S2].
+-
+-**Rasterization State:**
+-*   **Tile Grid:** The image is divided into tiles (e.g., $16 \times 16$ or $32 \times 32$ pixels) [S2].
+-*   **Gaussian-Tile Intersection List:** A compact list of Gaussians covering each tile, sorted by depth [S2].
+-*   **Alpha-Compositing Buffer:** Per-pixel accumulated color and opacity [S2].
+-
+-### Numbered Steps
+-
+-1.  **Initialization:**
+-    *   Initialize Gaussian positions from the SfM point cloud [S3].
+-    *   Initialize scales based on the average distance to nearest neighbors [S3].
+-    *   Initialize rotations to identity [S3].
+-    *   Initialize opacity to a small constant (e.g., 0.1) [S3].
+-    *   Initialize SH coefficients to zero (white color) [S3].
+-    *   *Note:* For weakly textured regions, use **3DGS Self-Initialization**: Train a lightweight first-pass 3DGS ($G^{(0)}$) on downsampled images with SH degree 0. Extract primitive centers $X_n = \mu_n$ and DC colors $C_n = c_n$ to form a supplementary point cloud $P_1$, merging it with SfM points $P_0$ to form $P_{init} = P_0 \cup P_1$ [S14].
+-
+-2.  **Forward Pass (Rasterization):**
+-    *   For each camera view, project 3D Gaussians to 2D screen space using the Jacobian of the projection matrix [S2].
+-    *   Compute 2D covariance matrix $\Sigma'$ from 3D covariance $\Sigma$ and view Jacobian $J$: $\Sigma' = J \Sigma J^T$ [S2].
+-    *   For each tile, identify covering Gaussians. Sort them by depth [S2].
+-    *   Perform alpha blending:
+-        $$ C = \sum_{i \in \text{sorted}} c_i \alpha_i \prod_{j < i} (1 - \alpha_j) $$
+-        where $c_i$ is the color (sampled from SH based on view direction) and $\alpha_i$ is the opacity [S2].
+-    *   *Half-Precision Optimization:* Use half-precision (FP16) memory fetches for feature vectors during rasterization to reduce register pressure and improve throughput [S2]. Apply an automatic scaling factor to loss values to stabilize FP16 training [S2].
+-
+-3.  **Loss Computation:**
+-    *   Compute photometric loss between rendered image and ground truth:
+-        $$ \mathcal{L} = (1 - \lambda) \mathcal{L}_1 + \lambda \mathcal{L}_{\text{SSIM}} $$
+-        where $\lambda = 0.2$ is a common weight [S6, S12].
+-    *   *Note:* In some implementations, randomly select a single image from a random scene as supervision for each iteration to handle multi-scene datasets [S3].
+-
+-4.  **Backward Pass:**
+-    *   Compute gradients of the loss with respect to Gaussian parameters (position, scale, rotation, opacity, SH coefficients) using the differentiable rasterizer [S2].
+-    *   *Gradient Handling:* For dynamic scenes with large displacements, use **TruncGradGS** logic: replace near-zero Gaussian derivative tails with a linear surrogate to prevent vanishing gradients for distant or rapidly moving Gaussians [S18675-truncgradgs.md].
+-
+-5.  **Optimization Step:**
+-    *   Update parameters using Adam optimizer with learning rate $1 \times 10^{-3}$ [S3].
+-    *   *Note:* For specific domains like underwater rendering, hold inherited object Gaussians, optimizer, loss, and direction-conditioned asymptotic-color head fixed, optimizing only spatial water representation and query [S13, unofficial].
+-
+-6.  **Densification and Pruning (Adaptive Density Control):**
+-    *   **Splitting:** Every 100 iterations, split Gaussians with large view-space position gradients.
+-        *   Condition: $\|\nabla_{\mu} \mathcal{L}\| > T_{pos}$ where $T_{pos} = 0.02$ [S1].
+-        *   Action: Clone the Gaussian, then split the clone along the principal axis of the covariance matrix into two smaller Gaussians [S1].
+-    *   **Cloning:** Every 100 iterations, clone Gaussians that are too small but have high opacity.
+-        *   Condition: $\alpha_i > \alpha_{threshold}$ and scale $< s_{min}$ [S1].
+-    *   **Pruning:** Every 200 iterations, remove Gaussians with low opacity or excessive size.
+-        *   Condition: $\alpha_i < \alpha_{min}$ where $\alpha_{min} = 0.05$ [S1].
+-        *   Condition: World-space or view-space radius exceeds a maximum threshold [S1].
+-    *   **Compactness-Based Densification:** Every 1000 iterations, perform densification based on compactness metrics to ensure uniform distribution [S1].
+-    *   **Multi-Scale Constraint:** For large scenes, apply position-aware adaptive control. Define $\gamma(\mu)$ based on distance from camera center $c$ and scene radius $r$:
+-        $$ \gamma(\mu) = \begin{cases} 1 & \text{if } \|\mu - c\|^2 < 2r \\ \|\mu - c\|^2 / r - 1 & \text{if } \|\mu - c\|^2 \ge 2r \end{cases} $$
+-        *   If $\max(s) < g \cdot \gamma(\mu)$, clone [S6].
+-        *   If $\max(s) \ge g \cdot \gamma(\mu)$, split [S6].
+-        *   If $\max(s) > b \cdot \gamma(\mu)$, eliminate, where $g$ and $b$ are scale threshold parameters [S6].
+-
+-7.  **Rendering:**
+-    *   After training, render novel views using the optimized Gaussian set [S2].
+-    *   *Note:* For sparse rendering in video sequences, use **LS-Gaussian** viewpoint transformation: transform the viewpoint between consecutive frames rather than rendering each frame separately, leveraging inter-frame continuity [S7]. Render only one frame in every 6 frames fully, transforming the result for intermediate frames [S7].
++The implementation typically uses a flat array of Gaussian attributes for cache efficiency. Each Gaussian $i$ stores:
++- **Position:** 3 floats ($x, y, z$).
++- **Rotation:** 4 floats (quaternion $w, x, y, z$).
++- **Scale:** 3 floats ($s_x, s_y, s_z$).
++- **Opacity:** 1 float.
++- **SH Coefficients:** $3 \times (D+1)^2$ floats, where $D$ is the SH degree. For $D=1$, this is 12 floats per color channel (RGB), totaling 36 floats.
++- **Additional:** View-dependent features or gradients may be stored in separate buffers.
++
++In the `gsplat` implementation, feature vectors are fetched in half-precision (FP16) during rasterization to reduce register pressure [S2].
++
++### Training Loop and Densification
++The training loop iterates over random camera views and optimizes Gaussian parameters using Adam [S3]. The core of the implementation is the adaptive density control, which modifies the number of Gaussians based on gradient magnitude.
++
++1. **Initialization:** Start with a point cloud from Structure-from-Motion (SfM).
++2. **Forward Pass:** Project 3D Gaussians to 2D screen space. Compute 2D covariance $\Sigma_{2D}$ using the Jacobian of the affine approximation of the projection [S2]. Rasterize by sorting Gaussians by depth and alpha-blending colors.
++3. **Loss Computation:** Compute photometric loss (L1 + SSIM) between rendered and ground-truth images [S3].
++4. **Backward Pass:** Compute gradients of the loss with respect to Gaussian parameters.
++5. **Densification (Every 100 iterations):**
++   - Identify Gaussians with high view-space position gradient magnitude.
++   - **Split:** If gradient > $T_{split}$, split the Gaussian into two. One copy retains the original position; the other is perturbed. The new scale is scaled by a factor (e.g., 1.6) [S1].
++   - **Clone:** If gradient > $T_{split}$ but the Gaussian is already large, clone it without splitting to increase density in complex regions.
++   - **Pruning:** Remove Gaussians with opacity $\alpha < \alpha_{min}$ (typically 0.05) [S1].
++   - **Compactness Check:** Every 1000 iterations, perform a compactness-based densification to remove redundant Gaussians [S1].
++6. **Iteration:** Repeat until convergence (e.g., 30,000 iterations).
++
++### Rendering Implementation
++The rendering kernel performs the following steps for each pixel:
++1. **Tile Assignment:** Assign Gaussians to screen-space tiles (e.g., 16x16 pixels).
++2. **Sorting:** Sort Gaussians within each tile by depth.
++3. **Rasterization:** For each pixel, iterate through sorted Gaussians. Compute the 2D Gaussian value at the pixel center. Accumulate color and opacity using alpha blending:
++   $$ C = \sum_{i \in \text{sorted}} c_i \alpha_i \prod_{j < i} (1 - \alpha_j) $$
++   where $c_i$ is the color and $\alpha_i$ is the opacity of the $i$-th Gaussian [S2].
++4. **Half-Precision Optimization:** Use FP16 memory fetches for feature vectors to reduce register pressure and improve throughput [S2].
++
++### Parameters and Thresholds
++- **Learning Rate:** Adam optimizer with $1 \times 10^{-3}$ for positions and scales, and $1 \times 10^{-4}$ for other parameters [S3].
++- **Split Threshold ($T_{pos}$):** 0.02 for view-space position gradient [S1].
++- **Opacity Threshold ($\alpha_{min}$):** 0.05 [S1].
++- **SH Degree:** Typically 1 for real-time rendering, 3 for high quality [S3].
++- **Guidance Scale:** 100 for StableDiffusion if used for initialization [S1].
++- **Checkpoint:** `runwayml/stable-diffusion-v1-5` for diffusion priors [S1].
++
++### Edge Cases and Pitfalls
++- **Numerical Precision:** At high resolutions, screen-space coordinates have a large dynamic range, causing precision issues in boundary computations [S17, unofficial]. Use mixed-precision or fixed-point representations for critical paths [S17, unofficial].
++- **Vanishing Gradients:** In dynamic scenes, large inter-frame displacements can cause gradients to vanish for distant Gaussians. Use linear surrogates for near-zero derivative tails [S18].
++- **Overfitting:** Excessive densification can lead to floating artifacts. Regularize scale to prevent needle-like Gaussians [S16].
+ 
+ ### Pseudocode
+ 
+ ```python
+-def train_3dgs(sfm_points, images, camera_poses, num_iterations=30000):
+-    # 1. Initialization
+-    gaussians = initialize_gaussians(sfm_points)
+-    # For weak textures, augment with 3DGS Self-Initialization
+-    if weak_textures_detected:
+-        g0 = train_lightweight_3dgs(images, sfm_points, sh_degree=0, iterations=1000)
+-        p1 = extract_centers_and_colors(g0)
+-        gaussians.points = merge(sfm_points, p1)
+-    
++def train_3dgs(gaussians, images, camera_poses, num_iterations=30000):
+     optimizer = Adam(gaussians.parameters(), lr=1e-3)
+     
+-    for iter in range(num_iterations):
+-        # 2. Forward Pass
+-        # Randomly select image for supervision (optional, for multi-scene)
+-        img_idx = random.choice(range(len(images)))
+-        image = images[img_idx]
+-        pose = camera_poses[img_idx]
+-        
+-        # Rasterize with half-precision optimization
+-        rendered_image = rasterize(gaussians, pose, precision='fp16')
+-        
+-        # 3. Loss Computation
++    for iteration in range(1, num_iterations + 1):
++        # 1. Sample a random image and camera pose
++        idx = random.randint(0, len(images) - 1)
++        image = images[idx]
++        camera = camera_poses[idx]
++        
++        # 2. Forward pass: Rasterize Gaussians
++        # Project 3D Gaussians to 2D screen space
++        # Use half-precision fetches for feature vectors [S2]
++        rendered_image = rasterize(gaussians, camera)
++        
++        # 3. Compute Loss
++        # L1 + SSIM loss [S3]
+         loss = compute_loss(rendered_image, image)
+         
+-        # 4. Backward Pass
++        # 4. Backward pass
+         optimizer.zero_grad()
+         loss.backward()
+         
+-        # 5. Optimization Step
++        # 5. Update parameters
+         optimizer.step()
+         
+         # 6. Densification and Pruning
+-        if iter % 100 == 0:
+-            # Splitting based on view-space gradient
+-            gradients = get_view_space_gradients(gaussians)
+-            split_mask = gradients > 0.02
+-            gaussians = split_gaussians(gaussians, split_mask)
++        if iteration % 100 == 0:
++            # Compute view-space position gradients
++            gradients = compute_view_space_gradients(gaussians, camera)
+             
+-            # Cloning based on opacity and size
+-            clone_mask = (gaussians.opacity > 0.1) & (gaussians.scale < min_scale)
+-            gaussians = clone_gaussians(gaussians, clone_mask)
++            # Split and Clone
++            for g in gaussians:
++                if gradients[g.id] > 0.02:  # T_pos = 0.02 [S1]
++                    if g.scale < threshold:
++                        split_gaussian(g)
++                    else:
++                        clone_gaussian(g)
+             
+-        if iter % 200 == 0:
+-            # Pruning based on opacity
+-            prune_mask = gaussians.opacity < 0.05
+-            gaussians = prune_gaussians(gaussians, prune_mask)
++            # Pruning
++            for g in gaussians:
++                if g.opacity < 0.05:  # alpha_min = 0.05 [S1]
++                    remove_gaussian(g)
++        
++        # Compactness check every 1000 iterations [S1]
++        if iteration % 1000 == 0:
++            compactify(gaussians)
+             
+-            # Pruning based on excessive size
+-            size_mask = gaussians.radius > max_radius
+-            gaussians = prune_gaussians(gaussians, size_mask)
+-            
+-        if iter % 1000 == 0:
+-            # Compactness-based densification
+-            gaussians = compactness_densify(gaussians)
+-            
+-    return gaussians
+-
+-def rasterize(gaussians, camera_pose, precision='fp32'):
+-    # Project 3D Gaussians to 2D
+-    projected_gaussians = project(gaussians, camera_pose)
+-    
+-    # Sort by depth
+-    sorted_gaussians = sort_by_depth(projected_gaussians)
+-    
+-    # Alpha blending
+-    color = zeros_like(image_shape)
+-    alpha = zeros_like(image_shape)
+-    
+-    for g in sorted_gaussians:
+-        # Compute 2D covariance
+-        cov2d = compute_2d_covariance(g.cov3d, camera_pose.jacobian)
+-        
+-        # Sample color from SH
+-        c = sample_sh(g.sh_coeffs, g.position, camera_pose.direction)
+-        
+-        # Blend
+-        a = g.opacity * gaussian_pdf(cov2d, pixel_coords)
+-        color = color * (1 - a) + c * a
+-        alpha = alpha * (1 - a) + a
+-        
+-        # Early exit if alpha is saturated
+-        if alpha > 0.99:
+-            break
+-            
+-    return color
++        # Automatic scaling for half-precision stability [S2]
++        scale_loss(loss)
+ ```
+ 
+-### Parameters with Typical Values
+-*   **Learning Rate:** $1 \times 10^{-3}$ for position, scale, rotation; $1.6 \times 10^{-6}$ for SH coefficients [S3].
+-*   **Opacity Cutoff ($\alpha_{min}$):** 0.05 [S1].
+-*   **Gradient Threshold ($T_{pos}$):** 0.02 [S1].
+-*   **SH Degree:** 1 (commonly), 0 for lightweight initialization [S3, S14].
+-*   **Densification Interval:** 100 iterations for split/clone, 200 for prune, 1000 for compactness [S1].
+-*   **Loss Weight ($\lambda$):** 0.2 for SSIM [S6, S12].
+-*   **Volume Dimensions (Urban):** Height 12.8m, Width 32m, Length 64m, Voxel size 0.1m ($128 \times 320 \times 640$) [S3].
+-
+-### Edge Cases and Pitfalls
+-*   **Numerical Precision:** At high resolutions, the dynamic range of screen-space coordinates can cause precision issues. Direct FP16 computation yields an average absolute alpha error of $6.75 \times 10^{-5}$ relative to FP32 for a $32 \times 32$ Gaussian. Use mixed-precision support on critical paths and fixed-point representation for large-magnitude intermediate values to preserve mathematical semantics [S17, unofficial].
+-*   **Vanishing Gradients:** In dynamic scenes, Gaussians with large displacements may have near-zero derivatives, stopping learning. Use linear surrogate gradients for tails [S18675-truncgradgs.md].
+-*   **Overfitting to Transients:** Standard 3DGS may overfit transient objects (pedestrians) into the 3D structure. Use methods like DeSplat to separate static and transient Gaussians [12925-desplat.md].
+-*   **Sparse View Artifacts:** In sparse-view scenarios, standard initialization fails. Use 3DGS Self-Initialization or Denoise-GS (Noise2Void UNet pre-processing) to improve robustness [S5, S14].
+-*   **Uniform Blur Degeneration:** In selective defocus blurring, if the predicted scale offset $\delta s_j$ is constant for all Gaussians, it degrades to a uniform Gaussian blur, failing to model spatially varying blurriness [S4].
+-
+ ## Subtopics
+ 
+ ### [DeSplat](12925-desplat.md)
+-DeSplat is a method for distractor-free novel view synthesis that decomposes the 3D Gaussian Splatting (3DGS) scene representation into two distinct sets of Gaussian primitives: static scene Gaussians ($G_s$) and per-view distractor Gaussians ($G_d$). It solves the problem of transient occluders (e.g., pedestrians, vehicles) corrupting the static 3D reconstruction by separating them from the permanent scene geometry without relying on external semantic segmentation models or pre-trained neural networks. Unlike sibling methods that use foundation models for detection or complex neural appearance encoders for separation, DeSplat relies solely on volume rendering and photometric loss, allowing independent rendering of static elements and transient components while maintaining the speed of standard Gaussian splatting.
++DeSplat decomposes the scene into static ($G_s$) and transient ($G_d$) Gaussians to remove distractors like pedestrians without semantic models.
+ 
+ ### [360 Gaussian Splatting](12929-360-gaussian-splatting.md)
+-360 Gaussian Splatting is a method for generating high-quality 3D spatial representations from 360-degree camera images by combining OpenSfM for sparse point cloud generation and Gaussian Splatting for dense Gaussian conversion. It solves the problem that standard Gaussian Splatting assumes perspective cameras and cannot directly process equirectangular images from 360-degree cameras, a limitation that previously forced users to crop or split images. It sets itself apart from standard implementations by modifying the differentiable rasterization module to support spherical rendering and using OpenSfM, which natively supports equirectangular inputs, unlike Colmap.
++Modifies rasterization for spherical rendering and uses OpenSfM for equirectangular inputs, bypassing Colmap's perspective limitation.
+ 
+ ### [Scene Representation and Geometry Constraints](15421-scene-representation-and-geometry-constraints.md)
+-This family of methods extends standard 3D Gaussian Splatting (3DGS) by integrating explicit geometric priors, surface constraints, or physical models into the scene representation and optimization process. While base 3DGS relies on volumetric alpha-blending of soft Gaussians, which can result in floating artifacts and ambiguous geometry, these methods enforce alignment with underlying structures such as meshes, CAD models, or Signed Distance Fields (SDFs) [G]. They differ from sibling methods like [Gaussian Representation and Truncation](12855-gaussian-representation-and-truncation.md) by focusing on spatial fidelity and structural regularization rather than density evaluation or color modulation, and from [Mesh Extraction and Representation](14095-mesh-extraction-and-representation.md) by integrating geometry directly into the differentiable training loop rather than post-processing [G].
++Integrates explicit geometric priors (meshes, SDFs) into the training loop to enforce spatial fidelity, unlike standard volumetric blending.
+ 
+ ### [Perceptual Wrapper](15438-perceptual-wrapper.md)
+-The Perceptual Wrapper (PW) is a plug-and-play 2D module that enhances the rendered outputs of existing 3D Gaussian Splatting (3DGS) representations by synthesizing high-frequency texture details in a content- and view-dependent manner. It addresses the limitation of standard 3DGS in rendering sharp textures, particularly under memory-constrained or rate-distortion-optimized (RDO) pipelines where blurriness is exacerbated. Unlike methods that modify the 3D primitive densification or loss functions directly (e.g., Perceptual-GS), PW operates as a post-processing synthesis network in the image domain, conditioned on pseudo-random Gaussian noise and Plücker embeddings, and is trained using Wasserstein Distortion (WD) loss.
++A post-processing 2D module that synthesizes high-frequency textures using a network conditioned on noise and Plücker embeddings, trained with Wasserstein Distortion loss.
+ 
+ ### [Inverse and Internal Rendering](15764-inverse-and-internal-rendering.md)
+-Inverse and Internal Rendering extends 3D Gaussian Splatting (3DGS) to handle scenarios where standard surface-based supervision is insufficient or unavailable, specifically targeting internal volumetric structures, unknown lighting conditions, and global illumination effects. It solves the problem that conventional 3DGS optimizes only camera-visible surfaces, leaving occluded interiors empty, and relies on known camera poses and direct lighting [G]. This family sets itself apart from standard 3DGS by introducing plane-based cross-sectional supervision for internal reconstruction, pose-free conditional splatting for sliced data [15745-inner-3d-gaussian-splatting.md], and analytical gradient propagation through global illumination solvers for material and lighting optimization [23297-gradient-calculation-for-global-illumination.md].
++Handles internal volumetric structures and global illumination using plane-based cross-sectional supervision and analytical gradients through illumination solvers.
+ 
+ ### [Gaussian Frosting](15863-gaussian-frosting.md)
+-Gaussian Frosting is a mesh-based radiance field representation that augments a base triangle mesh with an adaptive layer of 3D Gaussians, termed the "Frosting," to capture fine volumetric details such as hair or grass while maintaining the editability of a surface mesh. It solves the inefficiency of unconstrained densification in fuzzy areas and the loss of volumetric quality in surface-only methods by allowing users to specify a fixed Gaussian budget ($N$) and adapting the layer thickness locally to material properties. Unlike SuGaR, which flattens Gaussians onto the mesh surface, Frosting preserves rendering quality for complex materials by maintaining a variable-thickness layer.
++Augments a base mesh with an adaptive layer of Gaussians ("Frosting") to capture fine details like hair, preserving variable thickness.
+ 
+ ### [Semantic and Language Integration](15930-semantic-and-language-integration.md)
+-Semantic and Language Integration extends 3D Gaussian Splatting by associating high-dimensional semantic or language embeddings with Gaussian primitives, enabling open-vocabulary querying, zero-shot segmentation, and semantic-aware scene editing. It differs from standard 3DGS by optimizing a joint loss that includes a contrastive loss framework to align 2D semantic maps with 3D Gaussian primitives alongside photometric loss, and it differs from NeRF-based semantic methods by leveraging explicit point-based rasterization to achieve real-time rendering speeds (e.g., 115.0 fps) compared to the slow ray-marching of implicit fields.
++Associates semantic embeddings with Gaussians, using a contrastive loss to align 2D maps with 3D primitives for real-time open-vocabulary querying.
+ 
+ ### [3D Difference-of-Gaussians (3D-DoG)](16198-3d-difference-of-gaussians-3d-dog.md)
+-3D Difference-of-Gaussians (3D-DoG) is a volumetric primitive variant designed to enhance the representation of fine geometric details and edges in compact 3D Gaussian Splatting models. It solves the limitation of standard smooth Gaussian kernels, which struggle to capture high-frequency details when the number of primitives is aggressively reduced. Unlike standard 3D Gaussians that only contribute positive density, the 3D-DoG models both positive and negative spatial responses, allowing it to implement color subtraction in $\alpha$-blending to sharpen boundaries.
++Uses positive and negative spatial responses to sharpen boundaries and capture high-frequency details in compact models.
+ 
+ ### [Pruning and Density Control](16215-pruning-and-density-control.md)
+-Pruning and Density Control manages the population of 3D Gaussian primitives during training and inference to balance reconstruction fidelity, geometric stability, and computational efficiency [G]. It solves the problem of static initialization failing to capture high-frequency details or causing chaotic overfitting by dynamically adjusting the number and distribution of primitives [G]. It sets itself apart from sibling methods by defining the *when* and *how much* of primitive creation/deletion, whereas siblings like [Reconstruction-aware Pruning Scheduler](16199-reconstruction-aware-pruning-scheduler.md) or [Spatio-spectral Pruning Score](16202-spatio-spectral-pruning-score.md) define the *criteria* for selection, and [DropGaussian](16856-dropgaussian.md) or [MiniGS](19836-minigs.md) define specific pruning heuristics.
++Manages primitive population dynamically to balance fidelity and efficiency, defining the *when* and *how much* of creation/deletion [G].
+ 
+ ### QuantumGS
+-QuantumGS is a hybrid quantum-classical framework that integrates Variational Quantum Circuits (VQCs) into the 3D Gaussian Splatting pipeline to capture high-frequency view-dependent effects, such as sharp reflections and transparency, which classical Multi-Layer Perceptrons (MLPs) struggle to model efficiently in low-parameter regimes [S1]. It distinguishes itself from standard view-dependent splatting by mapping viewing directions directly onto the Bloch sphere, leveraging the natural geometry of qubits to represent 3D directional data and achieving higher expressivity through quantum entanglement [S1].
++Integrates Variational Quantum Circuits to model view-dependent effects via the Bloch sphere, leveraging quantum entanglement [S1].
+ 
+ ### [Dynamic and Spacetime Modeling](16342-dynamic-and-spacetime-modeling.md)
+-Dynamic and Spacetime Modeling extends static 3D Gaussian Splatting to handle temporal evolution, enabling the reconstruction and real-time rendering of dynamic scenes from multi-view video sequences. It solves the problem of modeling complex motion, emerging and vanishing content, and temporal consistency, which static representations cannot capture. The family parameterizes Gaussian attributes as functions of time to enable real-time novel view synthesis of dynamic scenes.
++Parameterizes Gaussian attributes as functions of time to render dynamic scenes from multi-view video.
+ 
+ ### [Closed-Form Triangle Splatting (CF-Splat)](16773-closed-form-triangle-splatting-cf-splat.md)
+-Closed-Form Triangle Splatting (CF-Splat) is a method for efficient scene appearance estimation over a known mesh geometry using calibrated camera views. It formulates rendered pixel colors as a linear function of per-vertex spherical harmonic (SH) coefficients, allowing the global appearance to be solved via a single linear least-squares (LLS) problem rather than iterative nonlinear optimization. Unlike [3D Gaussian Splatting Implementation Details](9128-3d-gaussian-splatting-implementation-details.md), which relies on gradient-based optimization of millions of coupled Gaussian parameters, CF-Splat eliminates iterative updates, thereby avoiding local minima, reducing computation time by 27.5×–378.0×, and lowering peak GPU memory usage.
++Solves appearance as a linear least-squares problem over mesh vertices, eliminating iterative optimization and reducing memory.
+ 
+ ### [Softmax-GS](16854-softmax-gs.md)
+-Softmax-GS is a unified rendering and optimization method for 3D Gaussian Splatting that resolves view-inconsistency (popping artifacts) and diffuse boundaries by enforcing a softmax-based competition among overlapping Gaussians. Unlike standard 3D Gaussian Splatting, which assumes non-overlapping primitives, Softmax-GS relaxes this assumption to allow a continuous spectrum of visual behaviors from smooth color blending to sharp, winner-take-all boundaries. It differs from [DeSplat](12925-desplat.md) and [360 Gaussian Splatting](12929-360-gaussian-splatting.md) by directly modeling overlap via softmax weights rather than re-sorting or stochastic mixing, and from [EVER](12925-desplat.md) by maintaining near-real-time rendering speeds while providing controllable boundary sharpness.
++Enforces softmax-based competition among overlapping Gaussians to resolve view-inconsistency and popping artifacts.
+ 
+ ### [Student’s t-Primitive Representation](17072-student-s-t-primitive-representation.md)
+-Student’s t-Primitive Representation replaces standard Gaussian kernels with heavy-tailed Student’s t-distribution primitives to improve robustness against outliers and sparse-view ambiguity in volumetric reconstruction. It differs from sibling methods like [DeSplat](12925-desplat.md) or [360 Gaussian Splatting](12929-360-gaussian-splatting.md) by explicitly modeling tail heaviness via the degrees of freedom parameter $\nu_i$, allowing the representation to handle sparse-view artifacts and outlier contamination more effectively than fixed-variance Gaussian splats.
++Replaces Gaussian kernels with Student’s t-distributions to handle outliers and sparse-view ambiguity via degrees of freedom $\nu_i$.
+ 
+ ### [Hierarchical, Graph-Based, and Adaptive Structures](17106-hierarchical-graph-based-and-adaptive-structures.md)
+-This family of methods extends standard 3D Gaussian Splatting (3DGS) by organizing the flat set of Gaussian primitives into structured representations—such as graphs, trees, grids, or multi-level hierarchies—to solve problems of scalability, memory efficiency, aliasing, and geometric coherence [G]. While standard 3DGS treats Gaussians as an unstructured list, these methods introduce connectivity or hierarchy to enable features like large-scale scene partitioning [TraGraph-GS](14454-tragraph-gs.md), dynamic compression [FlexGS](16110-flexgs.md), planar abstraction [Gaussian Mixture Tree Construction](16717-gaussian-mixture-tree-construction.md), scale-adaptive rendering [Mipmap-GS](16893-mipmap-gs.md), cross-level feature coupling [Hierarchical Anchor Coupling](17260-hierarchical-anchor-coupling.md), compact storage [Self-Organizing Gaussian Grids](19022-self-organizing-gaussian-grids.md), frequency-separated training [Laplacian Frequency Hierarchies](20304-laplacian-frequency-hierarchies.md), surface-aware connectivity [Surface-Aware Splat Graph Construction](22007-surface-aware-splat-graph-construction.md), and accelerated caching [Multi-Level Gaussian Caching Pipeline](23421-multi-level-gaussian-caching-pipeline.md) [G].
++Organizes Gaussians into graphs or trees for scalability, memory efficiency, and aliasing reduction [G].
+ 
+ ### [Variable Basis Mapping (VBM)](17312-variable-basis-mapping-vbm.md)
+-Variable Basis Mapping (VBM) is a framework that transforms volumetric fields into 3D Gaussian Splatting (3DGS) representations through wavelet-domain analysis, enabling real-time volumetric visualization by avoiding the prohibitively high computational costs of direct volume rendering. Unlike iVR-GS, which uses randomly initialized Gaussians, or VEG, which uses heuristic density-based spheres, VBM establishes a direct, mathematical bridge using wavelet analysis to exploit structural and statistical information.
++Transforms volumetric fields into 3DGS using wavelet-domain analysis for real-time visualization.
+ 
+ ### [Human Gaussian Splatting](17349-human-gaussian-splatting.md)
+-Human Gaussian Splats (HUGS) is a neural rendering framework that represents an animatable human avatar and a static scene using 3D Gaussians, trained on 50–100 frames of monocular video to enable novel view and novel pose synthesis at 60 FPS. It sets itself apart from implicit neural field methods by allowing test-time rendering without evaluating triplane/MLPs for new poses, and from static 3DGS by disentangling the human and scene to allow human transfer to other scenes.
++Represents animatable humans and static scenes separately, enabling novel pose synthesis at 60 FPS from monocular video.
+ 
+ ### [Uncertainty and Probabilistic Modeling](17380-uncertainty-and-probabilistic-modeling.md)
+-Uncertainty and Probabilistic Modeling in 3D Gaussian Splatting (3DGS) estimates the reliability of predicted colors, depths, and geometric parameters [G]. It differs from sibling methods like [DeSplat](12925-desplat.md) or [360 Gaussian Splatting](12929-360-gaussian-splatting.md) by explicitly modeling parameter distributions or post-hoc error statistics rather than just refining geometry or appearance [G]. It enables active view selection, robust reconstruction under sparse or asynchronous data, and detection of out-of-distribution regions.
++Models parameter distributions for reliability estimation, enabling active view selection and robust reconstruction [G].
+ 
+ ### SCION
+-SCION is a hierarchical compositional scene representation that replaces the millions of independent Gaussians used in standard 3D Gaussian Splatting (3DGS) with a compact vocabulary of reusable local primitives and lightweight world-space instances [S1]. It solves the redundancy and lack of structural manipulation handles in standard 3DGS by discovering and encoding repetitive structures end-to-end from multi-view captures [S1]. Unlike prior codebook methods that share parameters across distinct splats or require manual instance selection, SCION builds shared primitives and recovers structure automatically, enabling compact storage (e.g., 1.2 MB) and instance-level editing without retraining [S1].
++Replaces independent Gaussians with reusable local primitives and instances for compact storage and editing [S1].
+ 
+ ### [On-the-Fly GS](17509-on-the-fly-gs.md)
+-On-the-Fly GS is a progressive framework for near real-time 3D Gaussian Splatting (3DGS) field optimization that enables robust online training during discrete image acquisition. It addresses the limitation of standard 3DGS, which requires offline training after full Structure-from-Motion (SfM) processing. Unlike SLAM-based methods such as GS-SLAM or RTG-SLAM that require spatial and temporal continuity and often depth priors, On-the-Fly GS handles discrete images captured in an arbitrary manner without spatiotemporal continuity, relying only on a certain degree of overlap with previously registered images.
++Enables online training during discrete image acquisition without spatiotemporal continuity.
+ 
+ ### [View-Dependent and Appearance Modeling](17617-view-dependent-and-appearance-modeling.md)
+-View-Dependent and Appearance Modeling replaces the static or simple spherical harmonic (SH) color attributes of 3D Gaussian primitives with functions that predict color based on the viewing direction, surface geometry, and material properties [G]. This solves the problem of inaccurate rendering of specular highlights, anisotropic reflections, and complex lighting interactions that standard 3D Gaussian Splatting (3DGS) fails to capture due to its Lambertian or low-order SH approximations. It sets itself apart from standard 3DGS by explicitly modeling directional reflectance or using neural networks to predict view-dependent residuals.
++Replaces SH color with functions predicting view-dependent reflectance for specular highlights [G].
+ 
+ ### [Optimization and Training Loop](17791-optimization-and-training-loop.md)
+-The Optimization and Training Loop is the iterative process that converts a sparse, random initialization of 3D Gaussians into a high-fidelity radiance field representation by minimizing the difference between rendered images and ground-truth inputs. It differs from non-differentiable methods by using gradient descent to simultaneously update millions of parameters based on the differentiable rasterizer's output, rather than relying on blind search or Monte Carlo sampling. It distinguishes itself from implicit neural field methods (e.g., NeRF) and other explicit point-based methods by using differentiable rasterization of anisotropic Gaussians with view-dependent spherical harmonics, achieving state-of-the-art quality in minutes rather than hours.
++Iterative gradient-based procedure minimizing photometric difference, integrating density control and opacity management.
+ 
+ ### [BAD-Gaussians](18036-bad-gaussians.md)
+-BAD-Gaussians recovers a sharp 3D scene representation by jointly learning camera motion trajectories and 3D Gaussian parameters from a sequence of motion-blurred images, inaccurate poses, and sparse point clouds. It solves the problem of reconstructing high-quality geometry and appearance from blurry inputs where standard 3D Gaussian Splatting fails due to unmodeled motion blur. It sets itself apart from sibling methods like [DeSplat](12925-desplat.md) and [360 Gaussian Splatting](12929-360-gaussian-splatting.md) by explicitly modeling the physical motion blur formation process via virtual camera poses and optimizing the camera trajectory (start and end poses) alongside the Gaussians, rather than assuming static sharp inputs or using different blur kernels.
++Jointly learns camera trajectories and Gaussians from motion-blurred images, modeling blur via virtual camera poses.
+ 
+ ### [LiteTex-GS](18111-litetex-gs.md)
+-LiteTex-GS is a fast and lightweight texturing framework for 3D Gaussian Splatting that decouples geometry from appearance by assigning independent local RGB texture maps to each Gaussian primitive. It solves the computational overhead of high-resolution texturing by initializing compact low-resolution maps and progressively allocating higher resolution only to primitives with significant reconstruction errors, using a global-to-local capacity allocation strategy. Unlike prior methods that statically allocate texture resolution, LiteTex-GS uses a frequency-aware scheduler to coordinate image supervision, texture-cap release, and primitive densification, while employing a contribution- and area-aware pruning strategy to eliminate low-utility Gaussians.
++Decouples geometry and appearance using local RGB texture maps, progressively allocating resolution based on error.
+ 
+ ### [Virtual Camera Optimization for Mirror Reflections](18121-virtual-camera-optimization-for-mirror-reflections.md)
+-Virtual Camera Optimization for Mirror Reflections (GSIM) is a method for rendering physically accurate mirror reflections in 3D Gaussian Splatting (3D-GS) by modeling reflections as images captured by virtual cameras positioned symmetrically to the real camera across the mirror plane. It solves the problem of multi-view inconsistencies and blurriness caused by 3D-GS misinterpreting reflections as virtual 3D space behind the mirror. Unlike NeRF-based methods that use ray tracing, this method maintains real-time rendering speeds by using standard rasterization from the virtual camera pose.
++Models reflections as images from virtual cameras to maintain real-time rendering and physical accuracy.
+ 
+ ### TruncGradGS
+-TruncGradGS is a modification to the 3D Gaussian Splatting (3DGS) rasterization gradient computation that replaces near-zero Gaussian derivative tails with a linear surrogate to solve the vanishing gradient problem in dynamic scenes with large inter-frame displacements [S1]. It sets itself apart from standard 3DGS by ensuring that Gaussians discarded by the alpha-blending threshold still receive gradient updates, thereby maintaining gradient flow for primitives that are distant or rapidly moving [S1].
++Replaces near-zero derivative tails with linear surrogates to maintain gradient flow in dynamic scenes [S1].
+ 
+ ### EfficientGS
+-EfficientGS is an optimized adaptation of 3D Gaussian Splatting (3DGS) designed for efficient large-scale, high-resolution scene representation [S1]. It reduces redundancy in 3DGS to alleviate computational and storage demands without sacrificing quality [S1]. Unlike vanilla 3DGS, which suffers from redundancy and low FPS/high storage in large-scale high-resolution scenes, EfficientGS allows for more efficient scene representation with fewer Gaussians [S1].
++Reduces redundancy for large-scale, high-resolution scenes with fewer Gaussians and higher FPS [S1].
+ 
+ ### [Variational 3D Gaussians](18706-variational-3d-gaussians.md)
+-Variational 3D Gaussians encode a scene as a set of $N$ semantic 3D Gaussians where uncertainty is modeled by storing parameters for a normal distribution of spherical harmonic coefficients rather than explicit feature vectors. This approach allows the representation of a distribution of possible 3D reconstructions conditioned on reference views, enabling consistent multi-view rendering of specific samples while providing plausible details in regions outside the reference view frustums. It differs from standard Gaussian Splatting by replacing deterministic feature vectors with probabilistic distributions over spherical harmonic coefficients, facilitating gradient backpropagation through sampling operations.
++Models uncertainty by storing distributions over SH coefficients instead of deterministic vectors.
+ 
+ ### [EnvMap-GS](18915-envmap-gs.md)
+-EnvMap-GS is a two-stage Gaussian Splatting framework designed to reconstruct outdoor "inside-out" captures where a camera moves within a restricted navigation area while looking outward at a distant environment. It explicitly separates foreground and background regions to eliminate "floaters" (large, erroneous Gaussians in the far field) caused by incorrect initialization and limited view ranges. Unlike standard 3D Gaussian Splatting, which struggles with far-field reconstruction, EnvMap-GS constrains background primitives to a spherical shell and allows the background to be baked into an environment map for faster rendering.
++Separates foreground and background, baking the background into an environment map to eliminate floaters.
+ 
+ ### [Thermal-Physics-Informed 3D Gaussian Splatting](18935-thermal-physics-informed-3d-gaussian-splatting.md)
+-Thermal-Physics-Informed 3D Gaussian Splatting (TPI-GS) is a framework that embeds infrared radiative transfer modeling into the 3D Gaussian Splatting (3DGS) representation, transforming Gaussian primitives into thermophysical radiative elements to enable physically interpretable infrared scene representation and novel view synthesis. Unlike standard 3DGS, which relies on view-dependent color blending via spherical harmonics to approximate photometric appearance, TPI-GS replaces this with physics-driven radiance integration based on Planck’s law, explicitly modeling atmospheric attenuation and sensor response. This approach bridges classical infrared simulation theory with neural point-based rendering, allowing for joint optimization of geometric structure and thermal radiation fields under multi-view supervision.
++Embeds infrared radiative transfer modeling (Planck’s law) into Gaussians for physically interpretable thermal scenes.
+ 
+ ### [Environment Map Generation from Gaussian Background](18942-environment-map-generation-from-gaussian-background.md)
+-This method converts the distant background components of a 3D Gaussian Splatting scene into a static 2D equirectangular environment map, replacing explicit Gaussian primitives in those regions. It solves the rendering overhead and visual instability (floaters) associated with distant background Gaussians in interactive applications like VR. It is distinguished from sibling methods like [DeSplat](12925-desplat.md) or [360 Gaussian Splatting](12929-360-gaussian-splatting.md) by explicitly decoupling the scene into a dynamic foreground (Gaussians) and a static background (EnvMap), trading motion parallax for performance and stability.
++Converts distant background Gaussians into a static equirectangular environment map for VR stability.
+ 
+ ### [MAC-Splat](19210-mac-splat.md)
+-MAC-Splat is a training framework for sparse-view 3D Gaussian Splatting that resolves depth and correspondence ambiguities by enforcing direct 3D consistency supervision. Unlike methods relying on 2D photometric losses or proxy geometry, it uses semantically informed 2D correspondences to anchor and jointly regularize the position, shape, and appearance of matched Gaussians in a shared world coordinate frame.
++Enforces 3D consistency supervision using semantically informed 2D correspondences for sparse-view training.
+ 
+ ### [Heat Kernel Textures (HKTex)](19427-heat-kernel-textures-hktex.md)
+-Heat Kernel Textures (HKTex) is an intrinsic, UV-free texture representation that uses anisotropic heat kernels as geodesic equivalents to Gaussians, defined directly on any manifold surface discretized as a triangular mesh. It solves the problems of UV mapping—such as seams, distortions, wasted memory, and vertex duplication—by operating natively on the manifold rather than in ambient Euclidean space. Unlike standard 3D Gaussian Splatting, which detaches from geometry, HKTex kernels bend to conform to the surface, and unlike UV mapping, it eliminates artifacts by construction.
++Uses anisotropic heat kernels on manifolds for UV-free texturing, conforming to surface geometry.
+ 
+ ### [EOGS (Earth-observation Gaussian Splatting)](19449-eogs-earth-observation-gaussian-splatting.md)
+-EOGS is a method for digital elevation modeling and appearance recovery from remote sensing images, adapting the standard 3DGS framework for satellite photogrammetry to achieve state-of-the-art performance with significantly faster training times (minutes vs. days). It models remote sensing requirements such as shadow modeling and camera-specific corrections to achieve comparable accuracy to EO-NeRF while being over 300 times faster. Unlike its siblings which often focus on general scenes or specific artifacts, EOGS is specialized for earth observation, replacing complex RPC pipelines with affine approximations and introducing regularizations for sparsity, consistency, and opaqueness to handle semi-transparent shadows and low-visibility regions.
++Adapts 3DGS for satellite imagery with shadow modeling and affine approximations for fast training.
+ 
+ ### BoundedGS
+-BoundedGS is a memory-efficient training and rendering method for 3D Gaussian Splatting (3DGS) that bounds GPU memory usage during high-resolution training by separating rasterization and projection backward passes [S1]. It replaces full-frame projection with group-based candidate screening, leaf budget management, and compact gradient storage to limit the active working set [S1]. Unlike InfiniGS, which uses image blocks and asynchronous optimization, BoundedGS examines the lifetime of rasterization forward and backward caches within a complete view on one GPU [S1]. Unlike CLM, which reduces projection input via frustum candidates, BoundedGS combines view-level candidates with load-bounded local rasterization to control the simultaneous residency of Gaussian-tile intersections, pixels, projection state, and parameter gradients [S1].
++Bounds GPU memory by separating rasterization and projection backward passes, using group-based candidate screening [S1].
+ 
+ ### [Connectivity-based Visibility for 3D Gaussian Splatting](20071-connectivity-based-visibility-for-3d-gaussian-splatting.md)
+-This method replaces the standard depth-ordered blending of all overlapping points in 3D Gaussian Splatting (3DGS) with a visibility filtering step based on a connectivity relationship graph. By retrieving only visible points from the point cloud for blending, it reduces memory consumption and accelerates rendering, enabling the optimization of large-scale scenes (e.g., autonomous driving sequences with tens of millions of points) that would otherwise exceed GPU memory limits. It sets itself apart from standard 3DGS by explicitly discarding unseen points during the compositing phase, whereas standard 3DGS blends a set of depth-ordered points including many unseen ones.
++Replaces depth-ordered blending with connectivity graph filtering to reduce memory and accelerate large-scale rendering.
+ 
+ ### [Sketch and Patch](20108-sketch-and-patch.md)
+-Sketch and Patch is a hybrid 3D Gaussian representation method that categorizes Gaussians into two distinct roles: Sketch Gaussians, which define scene boundaries and high-frequency features, and Patch Gaussians, which cover smoother, broader regions. It solves the problem of storage inefficiency and redundancy in standard 3D Gaussian Splatting (3DGS), where adaptive density control overestimates densification needs in high-frequency areas, leading to redundant Gaussian clusters along edges. Unlike conventional 3D downsampling or tiling which degrade visual quality due to the tightly coupled, heterogeneous nature of 3DGS Gaussians, this method separates Gaussians by role to allow specialized encoding.
++Categorizes Gaussians into Sketch (boundaries) and Patch (smooth regions) for specialized encoding.
+ 
+ ### [Scene Extent and Camera Initialization](20164-scene-extent-and-camera-initialization.md)
++[Empty]
+ 
+ ### [Gradient-Aware Super Sampling (GASS)](20492-gradient-aware-super-sampling-gass.md)
+-Gradient-Aware Super Sampling (GASS) is a post-rendering module that leverages the continuous differentiability of 3D Gaussian Splatting (3DGS) to extract image gradients, which guide a refinement network to enable high-fidelity super sampling from low-resolution inputs. It addresses aliasing artifacts and detail loss inherent in standard 3DGS rendering by combining low-resolution frame intensities with their spatial gradients and historical features. Unlike UpscaleGS, which uses image-space gradients to fit a bicubic spline function, GASS employs a network to leverage geometric and historical priors for more robust interpolation.
++Uses image gradients to guide a refinement network for high-fidelity super sampling from low-resolution inputs.
+ 
+ ### [3D Gaussian Splatting for CT](20630-3d-gaussian-splatting-for-ct.md)
+-3D Gaussian Splatting for CT (3DGR-CT) is a sparse-view Computed Tomography (CT) reconstruction method that represents the volumetric density field as a set of learnable 3D Gaussians, optimized via a differentiable CT projector. It solves the artifacts and noise inherent in sparse-view acquisitions by replacing implicit neural representations (INRs) with an explicit Gaussian basis, enabling precise recovery of physical CT values required for clinical applications like dose calculation. Unlike standard 3D Gaussian Splatting which uses 2D splatting for novel view synthesis, this method employs NeRF-style volumetric rendering to align with X-ray physics, and unlike INRs, it avoids spectral bias to better reconstruct sharp boundaries.
++Represents volumetric density as 3D Gaussians optimized via a differentiable CT projector for sparse-view reconstruction.
+ 
+ ### [AquaMass-GS](20667-aquamass-gs.md)
+-AquaMass-GS is a per-scene underwater rendering method that decouples object appearance from water transport by coupling a standard object-Gaussian scene model to a separate field of normalized free-space water Gaussians. It solves the entanglement of attenuation and backscatter with object appearance, and the inability to query water transport independently of object sampling, by using cell-volume weighting for optical mass semantics and analytic finite-path integration with coverage normalization. Unlike global or direction-conditioned predictors, it keeps water transport spatially queryable in free space, evaluating only the traversed finite segment from camera to visible surface.
++Decouples object appearance from water transport using normalized free-space water Gaussians for underwater rendering.
+ 
+ ### [GS-Scale Host Offloading](20685-gs-scale-host-offloading.md)
+-**GS-Scale** is a training framework for 3D Gaussian Splatting that reduces GPU memory usage by storing all Gaussian parameters and optimizer states in host (CPU) memory, transferring only a necessary subset to the GPU on demand for each forward and backward pass. It sets itself apart from GPU-Only training by preventing Out-of-Memory (OOM) errors on large scenes, and from naive host offloading by achieving significantly faster training speeds through system-level optimizations.
++Stores Gaussian parameters in host memory, transferring only subsets to GPU to prevent OOM errors.
+ 
+ ### [DeltaSplat](20851-deltasplat.md)
+-DeltaSplat is a lightweight, iterative refinement module for pose-free feed-forward 3D Gaussian Splatting (3DGS) that corrects geometric and photometric errors introduced by single-pass prediction and camera estimation uncertainty. It distinguishes itself from prior residual refinement methods like [DeSplat](12925-desplat.md) by conditioning per-Gaussian updates on per-pixel Plücker rays and rendered depth, providing a soft geometric prior that disambiguates 2D rendering residuals into reliable 3D corrections under uncalibrated or predicted camera poses.
++Iteratively refines pose-free feed-forward 3DGS using per-pixel Plücker rays for geometric corrections.
+ 
+ ### [Rendering Implementation and Acceleration](21069-rendering-implementation-and-acceleration.md)
+-Rendering Implementation and Acceleration encompasses the computational mechanisms required to project a set of $N$ 3D Gaussian primitives $\{G_i\}_{i=1}^N$ to 2D screen space and perform alpha blending efficiently [G]. It addresses the problem of high computational cost and memory exhaustion in large-scale scenes by aligning software strategies with hardware characteristics, utilizing techniques like tiling, sorting, culling, and memory hierarchy management. It sets itself apart from generic optimization by explicitly targeting specific hardware constraints (e.g., Tensor Cores, CPU-GPU bandwidth) through architectural changes like roofline-based optimization, comparison-free sorting, distributed sharding, and lazy memory management.
++Aligns software strategies (tiling, sorting, culling) with hardware constraints like Tensor Cores and CPU-GPU bandwidth [G].
+ 
+ ### [ClunoGS Unified Optimization](21178-clunogs-unified-optimization.md)
+-ClunoGS is a training optimization method for Language 3D Gaussian Splatting that jointly optimizes Gaussian parameters, sparsity, and vector quantization to reduce storage and computational cost while preserving semantic fidelity. It solves the problem of sequential compression (pruning followed by quantization) which degrades semantic boundaries and increases storage overhead by decoupling non-differentiable sparsity and quantization constraints using an augmented Lagrangian formulation with auxiliary variables. Unlike sequential baselines or methods with fixed codebooks, ClunoGS updates the codebook jointly with scene parameters, ensuring better semantic preservation (e.g., 58.3 mIoU vs 54.4 mIoU) and lower storage (59.35 MB) on LERF datasets.
++Jointly optimizes Gaussian parameters, sparsity, and vector quantization using an augmented Lagrangian formulation.
+ 
+ ### [Splat and Replace](21189-splat-and-replace.md)
+-Splat and Replace is a method that improves novel view synthesis in scenes containing repetitive elements by segmenting repeated instances in a 3D Gaussian Splatting (3DGS) reconstruction, registering them into a common coordinate frame, and fusing them into a shared template representation. It addresses the problem of poor geometry and appearance in low-coverage or occluded regions by allowing information to flow from well-captured instances to partially-occluded ones. Unlike standard 3DGS which treats instances independently, this method exploits structural repetition to enhance reconstruction quality, using a Spherical Harmonics (SH) offset representation for appearance variations rather than complex MLPs.
++Segments and fuses repetitive instances into shared templates to improve low-coverage regions.
+ 
+ ### [Shared Representation for Repetitive Elements](21241-shared-representation-for-repetitive-elements.md)
+-This method improves the 3D reconstruction of repetitive objects by creating a single shared Gaussian representation for all instances of the same object type. It allows information propagation, such as geometry completion and detail propagation, across instances while handling appearance differences via per-instance offsets. Unlike standard 3D Gaussian Splatting where each instance is independent, this method shares geometry parameters across instances, improving reconstruction quality for occluded or low-quality regions by leveraging multi-view information from all instances.
++Shares geometry parameters across instances of the same object type, handling appearance via offsets.
+ 
+ ### [Parameter-level Geometry-Appearance Decoupling](21297-parameter-level-geometry-appearance-decoupling.md)
+-This method decouples the optimization of geometry and appearance in 3D Gaussian Splatting by restricting the parameter groups affected by specific loss terms, thereby preventing unreliable photometric residuals from contaminating geometric variables. Unlike vanilla 3DGS, which uses a single image-reconstruction objective to optimize geometry and appearance jointly, this approach isolates supervision attribution and update directions at the optimization level without altering the Gaussian representation or alpha-compositing equations.
++Restricts parameter groups affected by specific loss terms to prevent photometric residuals from contaminating geometry.
+ 
+ ### [Radiance Field-Informed Gaussian Splatting](21331-radiance-field-informed-gaussian-splatting.md)
+-Radiance Field-Informed Gaussian Splatting (RadSplat) is a training method that uses a trained neural radiance field (NeRF) to initialize and supervise a 3D Gaussian Splatting (3DGS) representation, improving robustness to lighting variations and geometry artifacts. Unlike standard 3DGS which assumes a pinhole camera model, this method leverages NeRF's flexible ray casting, allowing training from arbitrary camera lens types (e.g., fisheye) without modifying the 3DGS gradient formulation.
++Uses a trained NeRF to initialize and supervise 3DGS, improving robustness to lighting and lens types.
+ 
+ ### [Hybrid Gaussian Splatting](21999-hybrid-gaussian-splatting.md)
+-HybridGS is a method for novel view synthesis in scenes containing transient objects by decoupling the scene representation into static and transient components. It models static scene elements using multi-view consistent 3D Gaussians and transient elements using single-view independent 2D Gaussians. This approach addresses the limitation of standard 3D Gaussian Splatting (3DGS), which tends to overfit transient objects into the 3D Gaussian kernels due to RGB loss constraints, causing artifacts in novel views. By separating these components, HybridGS improves the quality of static scene reconstruction and transient handling compared to vanilla 3DGS.
++Decouples static (3D Gaussians) and transient (2D Gaussians) components to handle moving objects.
+ 
+ ### [Laplacian-Based Deformation for Gaussian Splatting](22006-laplacian-based-deformation-for-gaussian-splatting.md)
+-SpLap is a proxy-free deformation framework for Gaussian Splatting that enables high-quality, large-scale geometric editing without relying on external meshes or cages. It constructs a surface-aware splat graph based on kernel intersections to estimate local geometry, allowing Laplacian-based deformation techniques to be applied directly to the Gaussian primitives. Unlike proxy-based methods such as Gaussian Frosting or SuGaR, which depend on explicit geometric templates, SpLap avoids proxy defects and mesh generation overhead. Unlike LBO-GS, which uses Mahobanobis distance and is sensitive to anisotropic primitives, SpLap uses intersection-based connectivity for robust surface estimation.
++Uses a surface-aware splat graph for proxy-free geometric editing via Laplacian deformation.
+ 
+ ### [GS2Mesh](22457-gs2mesh.md)
+-GS2Mesh is a post-processing method that extracts a smooth, triangulated 3D mesh from a trained 3D Gaussian Splatting (3DGS) representation by leveraging a pre-trained stereo-matching model. Unlike methods that enforce geometric constraints during the Gaussian optimization phase (e.g., [SuGaR](12925-desplat.md), [2DGS](12929-360-gaussian-splatting.md), [GOF](15421-scene-representation-and-geometry-constraints.md)), which often yield noisy surfaces because Gaussian centers are optimized for photometric consistency rather than geometric accuracy, GS2Mesh bypasses the noisy Gaussian locations entirely. It generates artificial stereo-aligned image pairs from the 3DGS model, extracts depth via a shape-from-stereo algorithm, and fuses these depths into a mesh using a Truncated Signed Distance Function (TSDF).
++Extracts smooth meshes from 3DGS using a pre-trained stereo-matching model and TSDF fusion.
+ 
+ ### [Anchor-based and Coupled Primitives](22458-anchor-based-and-coupled-primitives.md)
+-This family replaces standard pixel-aligned or dense point-cloud initialization in 3D Gaussian Splatting with a compact set of anchors that predict or define final Gaussian primitives [Anchor3DGS](21327-anchor3dgs.md)[Coupled Gaussian Primitives Rendering](20018-coupled-gaussian-primitives-rendering.md). By decoupling the Gaussian count from input resolution and view count, these methods reduce memory footprint and enable feed-forward or sparse-view reconstruction [Anchor3DGS](21327-anchor3dgs.md)[Coupled Gaussian Primitives Rendering](20018-coupled-gaussian-primitives-rendering.md). They distinguish themselves from standard 3DGS by introducing hierarchical or statistical dependencies between a small anchor set and a larger primitive set, improving sparse-view generalization and reducing parameter counts [G].
++Uses a compact anchor set to predict final Gaussians, reducing memory and enabling sparse-view reconstruction [G].
+ 
+ ### [Hybrid Radiance Fields (HyRF)](22697-hybrid-radiance-fields-hyrf.md)
+-Hybrid Radiance Fields (HyRF) is a scene representation method that decomposes a scene into a compact set of explicit 3D Gaussians storing critical high-frequency parameters and grid-based neural fields that predict the remaining properties. It addresses the memory overhead and limited representational capacity of standard 3D Gaussian Splatting by decoupling geometry and appearance into separate neural fields, enabling a 20× reduction in model size while maintaining real-time rendering speeds and state-of-the-art quality.
++Decouples geometry and appearance into explicit Gaussians and neural fields for compact storage.
+ 
+ ### [Distractor Removal and Robust Masking](23014-distractor-removal-and-robust-masking.md)
+-Distractor removal and robust masking addresses the failure of standard 3D Gaussian Splatting (3DGS) in casual captures where transient objects violate the static scene assumption. These methods enable high-quality novel view synthesis by identifying and ignoring outlier pixels during optimization, either through semantic feature analysis or gradient-based attribute suppression.
++Identifies and ignores outlier pixels during optimization to handle transient objects in casual captures.
+ 
+ ### [Stochastic Solid Gaussian Rendering](23238-stochastic-solid-gaussian-rendering.md)
+-Stochastic Solid Gaussian Rendering (SSGR) treats 3D Gaussian primitives as stochastic solids to derive a principled, continuous attenuation coefficient, enabling volume rendering that is mathematically equivalent to standard Gaussian Splatting rasterization. This equivalence allows for the definition of a geometric field (occupancy) and the extraction of multi-view-consistent depth maps via a smooth transmittance curve, overcoming the jagged, heuristic depth estimation of prior methods that rely on discrete step-wise transmittance changes.
++Treats Gaussians as stochastic solids to derive continuous attenuation coefficients for smooth depth maps.
+ 
+ ### [UniqueSplat](23256-uniquesplat.md)
+-UniqueSplat is a feed-forward 3D Gaussian Splatting method that generates dynamic Gaussian parameters conditioned on the query view, addressing the limitation of prior feed-forward methods that produce fixed Gaussians across all views. It distinguishes itself by using a dual-branch hypernetwork to inject both view-agnostic scene knowledge and view-specific geometric priors into the primary network, enabling accurate reconstruction of scene structures and realistic novel view synthesis.
++Generates dynamic Gaussian parameters conditioned on the query view using a dual-branch hypernetwork.
+ 
+ ### [Camera and Projection Models](23322-camera-and-projection-models.md)
+-Camera and Projection Models define the geometric transformation from 3D scene coordinates to 2D image coordinates, serving as the foundation for differentiable rendering in Gaussian Splatting [G]. This family replaces or augments the standard perspective projection of 3D Gaussian Splatting to support specific optical characteristics, such as defocus blur or fisheye distortion, or to optimize computational efficiency for specific domains like satellite imagery [G]. It sets itself apart from standard 3DGS by modifying the projection function $\phi$ and its Jacobian, thereby altering how 2D covariances are derived and how depth-dependent effects (like Circle of Confusion) are modeled [G].
++Defines geometric transformations from 3D to 2D, supporting defocus blur and fisheye distortion [G].
+ 
+ ### [RaDe-GS Rasterized Depth and Normal Computation](23402-rade-gs-rasterized-depth-and-normal-computation.md)
+-RaDe-GS is a method for deriving rasterized depth and normal maps directly from 3D Gaussian splats by exploiting the planar property of intersection points in ray space, allowing direct integration into existing Gaussian Splatting pipelines. It differs from NeRF-based implicit methods that use Signed Distance Fields (SDF) to represent the scene and transform SDF to opacity for ray-tracing by utilizing explicit rasterized depth and normal maps from Gaussian splats.
++Derives depth and normal maps directly from Gaussian splats using planar intersection properties.
+ 
+ ### [Compression and Quantization](23646-compression-and-quantization.md)
+-Compression and Quantization methods reduce the memory footprint and transmission bitrate of 3D Gaussian Splatting (3DGS) models by exploiting redundancies in geometric and appearance attributes [G]. These methods solve the problem of excessive storage requirements caused by storing high-precision floating-point values for millions of primitives [G]. They set themselves apart from sibling methods like [DeSplat](12925-desplat.md) and [360 Gaussian Splatting](12929-360-gaussian-splatting.md) by focusing on post-training or joint optimization data reduction techniques (quantization, transform coding, entropy coding) rather than architectural changes to the rendering pipeline or primitive definition [G].
++Reduces memory footprint via quantization, transform coding, and entropy coding [G].
+ 
+ ### [PFGS (Point Cloud Rendering via Feature Splatting)](23998-pfgs-point-cloud-rendering-via-feature-splatting.md)
+-PFGS is a two-stage differentiable rendering method that synthesizes high-fidelity images from sparse or unstructured 3D point clouds by combining 3D Gaussian Splatting (3DGS) with a deep feature decoding network. Unlike standard 3DGS which optimizes Gaussian parameters directly for a specific scene, PFGS learns a generalizable mapping from point cloud geometry to Gaussian properties and features, enabling novel view synthesis on unseen scenes. It distinguishes itself by decoupling the geometric rasterization (Stage I) from the appearance refinement (Stage II), using a recurrent decoder to map a combined 12-dimensional feature map (3D RGB + 9D auxiliary features) to the final image.
++Synthesizes images from sparse point clouds using a deep feature decoding network.
+ 
+ ### [Point Feature Gaussian Splatting (PFGS)](23999-point-feature-gaussian-splatting-pfgs.md)
+-PFGS is a framework for rendering high-fidelity images from sparse 3D point clouds by bridging 3D Gaussian Splatting (3DGS) and point cloud rendering. It differs from conventional 3DGS by not requiring multiview images or fine-tuning procedures, operating directly on point modality inputs. Unlike previous learning-based point renderers that rely on 2D image restoration and lack 3D consistency, PFGS yields higher-quality, 3D-consistent results by rasterizing neural feature descriptors and fusing them via a multiscale decoder.
++Renders high-fidelity images from sparse 3D point clouds without multiview images or fine-tuning.
+ 
+ ### [Spectral-GS](24108-spectral-gs.md)
+-Spectral-GS is a modification to 3D Gaussian Splatting (3D-GS) that imposes shape constraints on 3D Gaussians using spectral analysis of the variance matrix to address needle-like artifacts and view inconsistency. It differs from standard 3D-GS and Mip-Splatting by introducing 3D scale-aware splitting and 2D view-consistent filtering strategies based on spectral entropy, achieving alias-free rendering at arbitrary close-up or zoomed-in views. Unlike methods using image super-resolution networks, Spectral-GS does not introduce additional priors, meaning the resolution of novel views depends on the input images.
++Imposes shape constraints using spectral analysis of the variance matrix to address needle-like artifacts.
+ 
+ ### [RaySplat Gradient Computation](24192-raysplat-gradient-computation.md)
+-RaySplat Gradient Computation provides the differentiable backward pass for 3D Gaussian Splatting when rendered via ray tracing instead of rasterization. It computes the gradients of a composite loss function with respect to the trainable Gaussian parameters (color, opacity logits, and geometric parameters) by analytically deriving the derivatives of the ray-marching alpha-compositing equation. It is distinguished from standard rasterized 3D Gaussian Splatting by its handling of the sorted intersection order along a ray and the specific recursive formulation for opacity gradients, which avoids the $O(N^2)$ complexity of naive differentiation while maintaining linear complexity $O(N)$ per ray.
++Provides differentiable backward pass for ray-traced 3DGS with linear complexity.
+ 
+ ### [Iterative Error Quantification](24232-iterative-error-quantification.md)
+-Iterative Error Quantification is a post-training pruning strategy for 3D Gaussian Splatting that removes primitives based on a visual error metric ($\Delta SE_k$) by dividing an absolute error budget $B$ across $C$ iterative cycles. It sets itself apart from naive one-shot pruning by recalculating the error contribution of remaining Gaussians in each cycle, thereby accounting for the cascading changes in $\alpha$-blending transmittance caused by previous removals. This approach significantly reduces the actual PSNR error compared to single-pass methods, aligning the pruned scene's visual quality more closely with the intended error budget.
++Prunes primitives based on visual error metrics, recalculating error in each cycle to account for blending changes.
+ 
+ ### [View-adaptive Group Initialization Strategy](24233-view-adaptive-group-initialization-strategy.md)
+-The View-adaptive Group Initialization Strategy is a method for constructing initial image pairs and estimating global camera poses and point clouds for dense-view scenes in 3D Gaussian Splatting. It addresses the memory overhead and scalability issues of complete-graph or Swin-based pairing methods (such as those in InstantSplat) by grouping images based on view similarity. It sets itself apart by using a difference-rate array to detect similarity breaks, creating local groups where one reference view is paired with others, thereby reducing the number of pairwise Deep Stereo (DUSt3R) inferences while maintaining high reconstruction quality.
++Groups images by view similarity to reduce memory overhead in dense-view scene initialization [G].
+ 
+ ### [Splaxel](24302-splaxel.md)
+-Splaxel is a distributed training framework for 3D Gaussian Splatting (3DGS) that replaces Gaussian-level communication with pixel-level communication to eliminate scalability bottlenecks in large-scale scene reconstruction. It sets itself apart from prior Gaussian-level approaches by ensuring that communication cost remains constant with respect to scene complexity and resolution, rather than growing with the number of Gaussians.
++Distributed training framework using pixel-level communication to eliminate scalability bottlenecks.
+ 
+ ### [GIFSplat](24306-gifsplat.md)
+-GIFSplat is a purely feed-forward iterative refinement framework for reconstructing 3D Gaussian Splatting (3DGS) from sparse, unposed multi-view images. It addresses the limitations of one-shot feed-forward methods by using forward-only residual updates to progressively refine the scene using rendering evidence and distilled generative priors, avoiding test-time gradient backpropagation. Unlike concurrent methods like iLRM which expand parameter counts with depth, or ReSplat which requires known camera poses, GIFSplat uses a single weight-shared refinement module to maintain constant parameter count and operates in a pose-free manner.
++Feed-forward iterative refinement framework for sparse, unposed multi-view images using residual updates.
+ 
+ ### [Shared Feature Anchor (SFA)](24340-shared-feature-anchor-sfa.md)
+-Shared Feature Anchor (SFA) is a representation technique that reduces redundancy in 3D Gaussian Splatting by extracting global shared priors into a shared hash-grid representation, thereby lowering the dimensionality of the entropy-coded individual features while maintaining the total aggregated feature dimensionality. It differs from standard hash-grid context models (e.g., HAC) by injecting the shared feature directly into the anchor representation for Gaussian generation, rather than using it solely to predict entropy distribution parameters.
++Reduces redundancy by extracting global shared priors into a shared hash-grid representation.
+ 
+ ## Operating characteristics
+ 
+-**Time and Memory Complexity:**
+-*   Training time is typically minutes to hours, depending on scene size and resolution, significantly faster than NeRF (hours to days) [S1].
+-*   Memory usage scales linearly with the number of Gaussians $N$. Large-scale scenes (tens of millions of points) can exceed GPU memory limits without optimization techniques like BoundedGS or GS-Scale [S1, S20068-boundedgs.md, S20685-gs-scale-host-offloading.md].
+-*   Rendering time is real-time (60+ FPS) for moderate scene sizes on modern GPUs [S1].
++**Time Complexity:**
++- Training: $O(N \cdot M \cdot I)$, where $N$ is the number of Gaussians, $M$ is the number of training images, and $I$ is the number of iterations. Densification adds overhead every 100 iterations.
++- Rendering: $O(N \cdot T)$, where $T$ is the number of tiles. Sorting dominates the cost.
++
++**Memory Complexity:**
++- Storage: $O(N \cdot D)$, where $D$ is the dimensionality of Gaussian attributes (position, rotation, scale, opacity, SH). For $D=1$ and $N=10^6$, this is approximately 100-200 MB.
++- GPU Memory: Depends on the number of active Gaussians per tile. Half-precision fetches reduce register pressure [S2].
+ 
+ **Measured Performance:**
+-*   On RTX 3090, DeGS achieves an average absolute gap of 0.225 dB in PSNR compared to GPU reference, with worst-case degradation of 0.478 dB [S17, unofficial].
+-*   CF-Splat reduces computation time by 27.5×–378.0× compared to iterative optimization [S1].
+-*   EOGS is over 300 times faster than EO-NeRF [S1].
++- On RTX 3090, 3DGS achieves real-time rendering (30-100+ FPS) for scenes with millions of Gaussians at 1080p [S17, unofficial].
++- Training time is typically 10-30 minutes for standard datasets (e.g., Mip-NeRF 360) [S3].
+ 
+ **Scaling:**
+-*   Scaling to large scenes requires hierarchical structures (e.g., TraGraph-GS, FlexGS) or host offloading (GS-Scale) [S1, S20685-gs-scale-host-offloading.md].
+-*   High-resolution rendering benefits from gradient-aware super-sampling (GASS) or spectral constraints (Spectral-GS) to mitigate aliasing [S1, S24108-spectral-gs.md].
+-
+-**Strengths and Limitations:**
+-*   **Strengths:** Real-time rendering, high visual quality, explicit representation allows easy editing and compression [S1].
+-*   **Limitations:** Sensitive to initialization, struggles with transparent/refractive objects without modifications, prone to floaters in sparse views [S1, S14].
++- Scales to large scenes with hierarchical structures or host offloading [S1][S17, unofficial].
++- High-resolution rendering requires careful memory management to avoid OOM errors [S17, unofficial].
++
++**Strengths:**
++- Real-time rendering speeds.
++- High visual quality with explicit representation.
++- Easy to integrate with differentiable optimizers.
++
++**Limitations:**
++- High memory usage for large scenes.
++- Sensitive to initialization quality.
++- Artifacts in dynamic scenes or with transient objects.
+ 
+ **When to Use:**
+-*   Use for real-time novel view synthesis, interactive applications, and scenes with complex geometry and appearance [S1].
+-*   Avoid for scenes with extreme transparency or when computational resources are severely limited without optimization [S1].
++- Real-time novel view synthesis.
++- High-quality static scene reconstruction.
++- Applications requiring explicit scene manipulation.
++
++**When Not to Use:**
++- Scenes with extreme dynamic content without temporal modeling.
++- Applications with strict memory constraints on edge devices without optimization.
++- Sparse-view scenarios without advanced initialization.
+ 
+ ## Background
+ 
+-**Origin:**
+-3D Gaussian Splatting was introduced by Kerbl et al. in 2023 [S1]. It builds on the concept of Gaussian splatting for radiance fields, adapting it for differentiable rendering with explicit 3D Gaussians.
+-
+-**History and Development:**
+-Since its introduction, numerous variants have been developed to address limitations such as sparse-view reconstruction, dynamic scenes, compression, and specific domain applications (e.g., underwater, CT, earth observation) [S1, S3, S18935-thermal-physics-informed-3d-gaussian-splatting.md, S19449-eogs-earth-observation-gaussian-splatting.md][S13, unofficial].
+-
+-**Usage:**
+-Used in computer vision, graphics, and robotics for novel view synthesis, 3D reconstruction, and augmented reality [S1, S3, S12].
++3D Gaussian Splatting was introduced by Kerbl et al. in 2023 [S1]. It builds on the idea of splatting 2D Gaussians to render 3D points, but extends it to differentiable 3D Gaussians with anisotropic covariances. The method was developed to address the slow rendering speeds of NeRFs and the lack of explicit representation in neural fields. It has since become a standard for real-time neural rendering.
+ 
+ ## Sources

@@ -1,0 +1,579 @@
+Open-source Swift/Metal 3D engine for macOS, iOS, and Vision Pro, with full control over rendering, shaders, and the engine pipeline. - [Feature] Gaussian splat render fidelity: match the reference rasterizer by miogds · Pull Request #1207 · untoldengine/UntoldEngine
+
+[Feature] Gaussian splat render fidelity: match the reference rasterizer by miogds · Pull Request #1207 · untoldengine/UntoldEngine · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+miogds
+commented
+Sep 15, 2026
+Copy link
+Copy Markdown
+Collaborator
+Summary
+Gaussian splat captures rendered softer, brighter and slightly translucent next to the same file in the SuperSplat viewer. This branch takes the splat path back to what the trainer's rasterizer does, measured against a reference rasterizer that reproduces the engine's camera, and fixes the defects found along the way. Eighteen commits, each self-contained and building on its own; the Metal kernels are rebuilt in every commit that touches a shader.
+Projection and quad
+0.3 px covariance dilation (was 0.1): the reference rasterizer's low-pass, which captures are trained against. Splats came out thinner than fitted, reading as streaks and gaps.
+Quad orientation: the quad axes live in the pixel frame (y down) but were added to the clip position (NDC, y up) unflipped, so every tilted splat was drawn inside the mirror image of its quad and clipped to the overlap. Thin diagonal splats — seams, rails, window frames — were hollowed out. GaussianQuadOrientationTest renders one thin ellipse flat and at 45° and requires equal deposited alpha.
+Screen-radius ceiling as a runtime limit: GaussianRuntimeLimits.maxScreenRadius (1024 px on a Mac, 512 on mobile, capped at the viewport's shorter side, with an override) replaces the 128 px constant, which shrank the splats of a surface the camera stood next to and let the scene behind blend through the holes.
+Colour
+Blend in the capture's own display-referred space, as the trainer did; the pre-composite decodes the finished layer to linear once. The coarsener averages colours in the same space.
+Colour gain in linear light: GaussianComponent.colorGain (capture exposure, editor EV offset, XR tint) is applied to the decoded colour and re-encoded per splat instead of scaling the encoded value.
+Per-pixel blend cap per platform: GaussianRuntimeLimits.maxBlendedSplatsPerPixel, 64 on mobile and 128 on a Mac, with an override; a capture whose splats are mostly faint needs more than 64 to saturate a pixel.
+Post pipeline
+FXAA and SMAA leave splat pixels alone in proportion to the splat pass's coverage (a splat image has no geometric edges to smooth, only fine structure the filters blur).
+The look pass grades only the scene behind a partly covered splat pixel and leaves a covered pixel untouched: a capture is a finished photograph and was being lifted and flattened by ACES on its way to the screen. The editor's gizmo pixels are graded whole. renderInfo.gaussianCoverageWritten gates both masks so a frame the Gaussian pass skipped is unaffected.
+Cook
+Spherical harmonics turn with the splats: the cook's similarity rotated centre, scale and orientation but left the SH coefficients in the capture frame, so every view-dependent term was read off a rotated direction under the −Y-up fix. UntoldGSHarmonicRotation fits the per-band rotation from the renderer's own basis; both cook paths use it. Files cooked with a non-identity transform before this need a re-cook.
+Switches for A/Bs (all off by default)
+GaussianDebugOptions.antiAliasSplatPixels, toneMapSplatPixels (the previous behaviours) and crispSplatKernel (the 2√2 σ cut with a renormalised falloff that some viewers draw: crisper on fine texture, about 4 dB further from the reference).
+Measurements
+Against the reference rasterizer (Mazda capture, 1920×1080, car crop):
+before
+after
+mid pose, car
+15.5 dB
+47.2 dB against the reference emulating the file's 8-bit colour clamp; 27.6 dB against the plain reference (the rest is the clamp: 28 % of this capture's splats have an overbright DC colour)
+close-up 0.8 m from the body
+25.8 dB, translucent panel
+29.9 dB, solid
+remaster (SH degree 3), front and roof views
+28.5 / 31.1 dB
+36.9 / 41.0 dB
+Streaming, paging and the coarse levels cost nothing at these poses (default path vs fine-only whole-resident: 72–74 dB). Frame time at the 0.8 m close-up rises from 68.6 to 73.0 ms mean with the larger radius ceiling (2.2 M visible splats).
+Test asset
+The comparisons were made against the SuperSplat viewer with Mazda MX5 remastered by gorank (CC BY 4.0), https://superspl.at/scene/4271aa24, cooked with the −Y-up fix (an iPhone capture), and its original at https://superspl.at/scene/712a5650 for the SH-degree-0 reference numbers. SuperSplat's conventions were checked from its source: the same 0.3 px dilation, blending in gamma space, no per-pixel cap, no anti-aliasing, and the viewport-sized radius cap adopted here.
+Verification
+swift build, the strict-concurrency build and swiftformat --lint are clean. The Gaussian, format, cooker and render suites pass; the render suite's PSNR tests need cv2 (CI has it). GaussianTargetReference.png was regenerated once for the colour-space change; the later commits move it by less than 70 dB. New tests: GaussianRuntimeLimitsTests, GaussianQuadOrientationTest, UntoldGSHarmonicRotationTests, GaussianRenderingTest.testAntiAliasingLeavesSplatPixelsUntouched, testToneMapLeavesSplatPixelsUntouched, testBlendCapReachesTheShader, testCrispKernelTightensEverySplat; GaussianEntityBlendTest pins the linear-light gain; the cooker equivalence pins moved for the coarsener and the harmonics.
+Docs: docs/API/UsingGaussianSystem.md (rendering notes, runtime limits, calibration, the cook transform), docs/Architecture/renderingSystem.md (pre-composite, look pass, anti-aliasing), docs/Architecture/untoldgsFormat.md (coarse colours).
+Javier Segura
+added 18 commits
+September 15, 2026 12:35
+Project splats with the reference rasterizer's 0.3 px dilation
+…
+cffc277
+```
+The 2D covariance of every splat was dilated by 0.1 px; the reference rasterizer and the
+trainers built on it (the captures are fitted against it) dilate by 0.3 px, so every splat
+drew thinner than it was trained, which reads as streaks and gaps on a dense surface. On the
+Mazda capture at three metres the change moves about 13 % of the pixels; on the render test's
+fixture of large splats it moves none (70.8 dB against the previous kernels).
+```
+Cap the splats blended per pixel per platform: 128 on a Mac
+…
+aca4f80
+```
+The TBDR fragment shader stops blending a pixel after a fixed number of splats, a bound on
+the serial chain behind it. The bound was 64 everywhere; a capture whose splats are mostly
+faint needs more than that to saturate a pixel (about 65 at a median opacity of 0.1, the
+Mazda), so the cap clipped it, visible on 5-10 % of the pixels. The figure now comes from
+GaussianRuntimeLimits.maxBlendedSplatsPerPixel: 64 on mobile, 128 on a Mac, with an
+override clamped to the shader counter's range; the debug switch still lifts it to 255. A
+capture that saturates early pays nothing: the shader stops at an opaque pixel as before.
+```
+Keep splat pixels out of FXAA and SMAA
+…
+7e03855
+```
+A Gaussian splat image has no geometric edge to smooth, only fine structure the screen-space
+filters blur: FXAA took 13-15 % of the edge energy from the Mazda capture at three metres
+and smeared its panel lines. FXAA and the SMAA neighbourhood blend now read the Gaussian
+pass's coverage (the alpha of its colour map, cleared and drawn every frame) and keep a
+pixel's colour in proportion to it: a fully covered pixel returns the source unchanged, a
+partly covered one mixes, and everything around the splats is filtered as before.
+GaussianDebugOptions.antiAliasSplatPixels restores the old behaviour for an A/B; the render
+test draws the fixture both ways and checks the mask's arithmetic pixel by pixel.
+```
+Rebuild the Metal kernels for the dilation and the anti-aliasing mask
+…
+d7d599c
+```
+Every platform's library, at the package's deployment targets (buildkernels.sh).
+```
+Review follow-ups: the mask follows the Gaussian pass, and the tests …
+…
+0c29559
+```
+…say more
+
+The anti-aliasing mask is keyed on the Gaussian pass having encoded this frame
+(renderInfo.gaussianCoverageWritten), not on its texture existing, so the simulator and a
+frame without a camera never read a coverage nobody wrote. The render test covers SMAA as
+well as FXAA and now also requires the mask to hold a covered pixel back, so a mask that
+is not bound cannot pass; a second render test drives the blend cap to the shader (a cap
+of one drops every overlap; the Mac figure and no cap draw the fixture the same). Comments
+and docs name GaussianRuntimeLimits.maxBlendedSplatsPerPixel and the antiAliasSplatPixels
+switch; a hoisted try keeps the lint clean.
+```
+Blend the splat layer in the capture's own colour space
+…
+84e1d2a
+```
+A 3DGS model is fitted by alpha-blending sRGB-encoded pixel values straight from the
+training photos, so its colours and opacities describe a blend in that space. The splat
+passes decoded every colour to linear first and blended there, which lifts and flattens
+every stack of faint splats (a white splat at half opacity over black: 128 as trained, 188
+here; a Mazda capture with a median opacity of 0.1 is such stacks everywhere — its darkest
+5 % of pixels sat at 76 where the trained blend puts them at 25). The colour now stays in
+the capture's space through both splat passes, and the pre-composite decodes the finished
+layer to linear once, un-premultiplied for the decode, where it meets the scene. Kernels
+rebuilt for every platform; the render test's Gaussian reference regenerated.
+```
+Coarsen colours in the blend space
+…
+ad5e145
+```
+The coarsener averaged a merged record's colour in linear light and encoded the mean once,
+the right average for a layer blended in linear light. The layer now blends in the capture's
+own display-referred space, so the mean is taken there: a merged record then covers its
+members with the tone their blend would have had, and the far-camera level test keeps its
+margin over the fine prefix. The cooker's byte pins move with it; the render tests'
+synthetic asset re-cooks under a new cache name.
+```
+Keep splat pixels out of the look pass's grade and tone map
+…
+10f3237
+```
+The look pass tone-maps the whole composite after the splats are laid over the scene, so a
+capture — a finished photograph, blended in its own display-referred space and decoded to
+linear once — was lifted and flattened by ACES on its way to the screen: against a
+reference rasterization of the Mazda capture the presented frame sat a uniform sixteen
+levels above ground truth on every channel. The pass now reads the Gaussian pass's
+coverage, as FXAA and SMAA do, and leaves a pixel's colour alone in proportion to it; the
+grade and the tone map still apply to the scene around the splats.
+GaussianDebugOptions.toneMapSplatPixels restores the old behaviour for an A/B; a render
+test draws the fixture both ways and checks the arithmetic per pixel. Kernels rebuilt.
+
+The anti-aliasing test's positive assertion compared the best reduction with the largest
+move over all covered pixels, which SMAA cannot meet on the fixture's soft blobs (it moves
+them by a quarter of a thousandth). It now takes, over the covered pixels the filter
+changed, the best share of coverage × move that the mask held back, and asks for three
+quarters: a mask that is not bound holds back nothing.
+```
+Ignore local SwiftPM scratch directories
+b9cc47f
+Draw a tilted splat's quad on its ellipse, not its mirror image
+…
+6406859
+```
+The splat vertex shader builds each quad from the principal axes of the
+projected ellipse, which computeInverseCovarianceConic returns in the
+pixel frame of the conic (y down, the frame coordxy and the fragment
+position use), and added them to the clip-space position as NDC offsets
+without flipping y (NDC y points up). A tilted ellipse therefore got the
+mirror image of its quad, and the fragment falloff, evaluated with the
+right conic, was clipped to the overlap of the two: for a thin splat a
+small square at the centre. Flat and near-circular splats were unaffected,
+so surfaces looked right while the thin, tilted splats that model seams,
+rails and frames were hollowed out.
+
+Measured on the Mazda capture (mid pose, car crop) against a reference
+rasterizer that reproduces the engine's camera and the file's clamps: the
+engine matched the reference with the mirrored quad at 41.5 dB and the
+true quad at 32.3 dB before the fix, and the true quad at 47.2 dB after;
+19% of the car's pixels change, along the roof rail, panel gaps and the
+window frame.
+
+GaussianQuadOrientationTest renders one thin ellipse flat and at 45
+degrees and requires the same deposited alpha (the mirrored quad clips
+the tilted one to about a quarter). The synthetic GaussianTarget moves by
+less than 70 dB, so its reference image stands. Kernels rebuilt.
+```
+Apply the colour gain in linear light
+…
+f0657a2
+```
+Since the splats blend in the capture's own display-referred space, a
+record's colour reaches the preprocess sRGB-encoded, but the kernels still
+multiplied it by GaussianComponent.colorGain, a gain defined in linear
+light (the capture white balance times 2^(offset − capture exposure), the
+XR tint on top). A +1 EV offset therefore brightened a mid-tone by about
++2.2 EV, a capture whose header carried +1 EV came back darkened by two
+stops instead of neutral, and the real-world tint landed as roughly its
+2.4th power.
+
+gaussianApplyLinearGain decodes the colour, applies the gain and re-encodes
+it, skipping both transfer curves for the neutral gain; both preprocess
+kernels use it. GaussianEntityBlendTest now pins the domain: the gained
+record equals encode(decode(neutral) × gain) and differs from neutral ×
+gain. Doc comment and calibration notes updated. Kernels rebuilt.
+```
+Look pass: grade only the scene behind a partly covered splat pixel
+…
+8bfb8af
+```
+The look pass kept a splat pixel out of the grade and the tone map by
+lerping between the graded and the raw composite by coverage. The raw
+composite of a partly covered pixel already holds (1 − a) of the scene
+behind the splats, so the lerp passed a · (1 − a) of that scene through
+un-tone-mapped: a bright fringe along every splat silhouette over an HDR
+background, and a splat not quite opaque let the raw scene bleed through.
+
+The pass now reads the splat layer itself (premultiplied, in the capture's
+space), decodes it as the pre-composite does, takes it out of the
+composite to recover the scene behind, grades and tone-maps that alone,
+and lays the layer back on top. The decode moves to ShadersUtils.h so both
+passes share it. The editor's gizmo overrides pixels in the pre-composite;
+the look pass gets the same layer and grades those pixels whole instead of
+treating them as splats.
+
+testToneMapLeavesSplatPixelsUntouched now checks the model itself: a
+third frame with the splats hidden gives the graded scene behind them,
+and every partly covered pixel must equal the decoded layer plus
+(1 − coverage) of it. Docs moved to the pre-composite and look pass
+sections. Kernels rebuilt.
+```
+Coarsener: drop the unused linear-colour parameter, fix stale notes
+…
+483398c
+```
+UntoldGSCoarsener.merge kept a linearColours parameter its one caller
+computed and it ignored since the colours moved to the blend space; the
+format document, the UntoldGSColor note and the coarsener's header still
+described the merged colour as a linear-space mean, and LODConfig's
+overdraw note named the old 64-splat shader constant for the blend cap.
+The format note also says what a coarse section baked before the change
+holds and that a re-cook refreshes it.
+```
+Raise the splat screen-radius ceiling to the viewport, as a runtime l…
+…
+fa49d77
+```
+…imit
+
+The preprocess capped a splat's screen-space half-extent at 128 px and
+scaled the splat's footprint down to fit, so a surface the camera stood
+next to was drawn as shrunken splats with holes between them: a metre
+from the Mazda's body the splats behind the car blended through the
+panel before its own splats could saturate the pixel, and the panel read
+as translucent while the layer's alpha was still 1. The reference viewers
+cap at the viewport's shorter side (1024 px at most).
+
+GaussianRuntimeLimits.maxScreenRadius (512 px on mobile, 1024 on a Mac,
+maxScreenRadiusOverride for an exact figure) travels to both preprocess
+kernels in GaussianPreprocessEntityConstants, where it is also capped at
+the viewport's shorter side. On the close-up the engine moves from 25.8
+to 29.9 dB against the reference rasterizer and the panel is solid; the
+frame costs about five milliseconds more at that pose (68.6 to 73.0 ms
+mean at 1080p for 2.2 M visible splats). Kernels rebuilt.
+```
+Cook: turn the spherical harmonics with the splats
+…
+efbd7a7
+```
+The cook's similarity rotated every splat's centre, scale and orientation
+but left its higher-order spherical-harmonic coefficients in the capture
+frame, while the renderer evaluates them with the camera-to-splat
+direction in the cooked frame. Under the −Y-up fix (a half turn about X)
+every view-dependent term was therefore read off a mirrored direction: a
+car body's sky-facing highlight landed underneath it and the body read
+differently from the same capture in a viewer that leaves the file in its
+own frame.
+
+UntoldGSHarmonicRotation fits, per band, the matrix that carries the
+renderer's own basis (the constants and signs of Gaussians.metal) across
+the rotation and applies it to the coefficients, so any rotation the cook
+accepts — up-axis fix, yaw, or both — is covered up to degree 3. Both cook
+paths use it before quantising; the streamed and whole-array bytes still
+agree and the transformed fixture's pin moves accordingly. Measured on the
+Mazda remaster against a reference rasterizer that keeps the file in its
+own frame: a fresh −Y-up cook matches it at 37–41 dB where the old cook
+matched the mirrored evaluation instead. Files cooked before this with a
+non-identity transform need a re-cook.
+```
+A crisp splat kernel switch for A/Bs against other viewers
+…
+c27e063
+```
+Some viewers draw every splat cut at 2√2 σ with the falloff renormalised
+to reach zero at the cut, (exp(−r²/2σ²) − e⁻⁴) / (1 − e⁻⁴): about a fifth
+tighter than the Gaussian a capture was trained with, which reads crisper
+on fine texture such as asphalt at the cost of the tails the reference
+rasterizer blends. GaussianDebugOptions.crispSplatKernel draws that kernel
+— the fragment shader discards beyond the cut and renormalises the
+falloff, both preprocess kernels stop the quad at 2√2 σ — so a capture can
+be compared with such a viewer side by side. Off by default; the default
+path is unchanged. A render test checks the switch only takes alpha away.
+Kernels rebuilt.
+```
+Review follow-ups: a zero radius ceiling means the viewport, basis pi…
+…
+f21ea68
+```
+…nned
+
+The chunk-cull tests build GaussianPreprocessEntityConstants by hand and
+never set the new screen-radius ceiling, so the kernels read 0, scaled
+every quad to nothing and the fused pass kept no splat: five tests that
+compare it with the production path failed. The tests now bind the same
+ceiling the preprocess binds, and both kernels treat a non-positive
+ceiling as the viewport cap rather than a collapsed quad. The harmonic
+rotation's basis is pinned to the renderer's CPU evaluator, channel by
+channel, so a transcription error in either shows. Kernels rebuilt.
+```
+Harmonic rotation test: the CPU evaluator clamps a negative colour at…
+…
+afb590b
+```
+… zero
+
+test_basisMatchesTheRendererCPUEvaluator compared raw sums with an
+evaluator that returns max(colour, 0), so trials whose coefficients drove
+a channel negative failed; the comparison now clamps the same way. The
+basis itself agrees with the evaluator.
+```
+miogds
+requested a review
+from untoldengine
+as a code owner
+September 15, 2026 10:44
+miogds
+mentioned this pull request
+Sep 15, 2026
+[Feature] Gaussian capture testing and render-fidelity switches in the editor
+untoldengine/UntoldEditor#118
+Merged
+untoldengine
+commented
+Sep 16, 2026
+Copy link
+Copy Markdown
+Owner
+Hi Javier, Really solid work tracking this down to the reference rasterizer, and the test coverage is great, especially the quad-orientation invariant test.
+I noticed two small things, neither blocking:
+Epsilon inconsistency between the two un-premultiply divides
+preCompShader.metal:45 guards the divide with:
+gaussianColor.a > 1e-4f
+but the equivalent divide in LookShader.metal:133 uses:
+splat > 0.0
+Since you've already chosen 1e-4 as the safe floor for that operation in preComp, it might be worth using the same threshold in the look pass as well. Otherwise, very-low-coverage edge fragments could amplify floating-point noise before getting scaled back down.
+It's probably invisible in practice given the upstream alpha-discard threshold, but it would be easy to keep the two paths consistent.
+Bare texture index in the FXAA binding
+In RenderingSystem.swift:1246, fxaaCustomization binds gaussianColorMap using a bare index: 1, while the SMAA and look-pass bindings you added use the named ...Index.rawValue constants from ShaderTypes.h.
+This is minor, but if the FXAA buffer/texture layout ever gets reshuffled, the literal won't be caught by the compiler the way the named constants would.
+Review follow-ups: one alpha floor for both un-premultiply divides, n…
+…
+71e5671
+```
+…amed coverage texture indices
+
+The pre-composite guarded its un-premultiply divide with 1e-4 while the
+look pass divided for any positive coverage; both now use
+kSplatLayerAlphaFloor from ShadersUtils.h, so a near-empty edge fragment
+is treated the same on both paths. The FXAA and SMAA neighbourhood passes
+bind the Gaussian coverage through named texture indices
+(fxaaPassSplatCoverageTextureIndex, smaaNeighborhoodSplatCoverageTextureIndex)
+in ShaderTypes.h instead of bare literals, so a reshuffle of either
+pass's layout is caught at compile time. Kernels rebuilt.
+```
+miogds
+commented
+Sep 16, 2026
+Copy link
+Copy Markdown
+Collaborator
+Author
+Thanks Harold — both addressed in 71e5671:
+Both un-premultiply divides now use one floor, kSplatLayerAlphaFloor = 1e-4 in ShadersUtils.h, so the pre-composite and the look pass treat a near-empty edge fragment the same way.
+The FXAA and SMAA neighbourhood passes bind the coverage through named texture indices (fxaaPassSplatCoverageTextureIndex, smaaNeighborhoodSplatCoverageTextureIndex in ShaderTypes.h), used by the shaders and the Swift bindings alike, so a layout change is caught at compile time.
+Kernels rebuilt; the anti-aliasing, look-pass and crisp-kernel render tests pass.
+Blend test: compare the untinted red channel with the shared tolerance
+…
+386fd09
+```
+With the tint (1, 0.5, 0.25) the red channel keeps a gain of 1 but goes
+through the decode and re-encode with the other channels, so an exact
+comparison of values rounded to three decimals can flip at a rounding
+boundary on another GPU, as it did in CI. It now uses the same tolerance
+as the tinted channels.
+```
+Hide details
+View details
+untoldengine
+merged commit 5a32ba4
+into
+untoldengine:develop
+Sep 16, 2026
+3 of 4 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+miogds
+pushed a commit
+to miolabs/UntoldEditor
+that referenced
+this pull request
+Sep 16, 2026
+Pin the engine back to develop: untoldengine/UntoldEngine#1207 has me…
+…
+801875b
+```
+…rged
+```
+miogds
+deleted the
+feature/gaussian_render_fidelity_upstream
+branch
+September 16, 2026 12:53
+miogds
+mentioned this pull request
+Sep 16, 2026
+Sync fork develop with upstream: Gaussian render fidelity (#1207)
+miolabs/UntoldEngine#50
+Merged
+miogds
+added a commit
+to miolabs/UntoldEngine
+that referenced
+this pull request
+Sep 16, 2026
+Merge pull request #50 from miolabs/sync/upstream_develop_0916
+…
+268d8e8
+```
+Sync fork develop with upstream: Gaussian render fidelity (untoldengine#1207)
+```
+miogds
+pushed a commit
+to miolabs/UntoldEditor
+that referenced
+this pull request
+Sep 16, 2026
+Pin the engine and the twins package back to develop and fork-engine
+…
+171e3f8
+```
+The render-fidelity series is on the fork's develop (miolabs/UntoldEngine#50
+after untoldengine/UntoldEngine#1207), so the temporary pins to the
+fidelity branches go back to the branches the editor normally follows.
+```
+miogds
+pushed a commit
+to miolabs/UntoldEditor
+that referenced
+this pull request
+Sep 18, 2026
+[Feature] Gaussian capture testing and render-fidelity switches in th…
+…
+71d9ef6
+```
+…e editor
+
+The editor side of the Gaussian capture work: cooking, placing, watching
+and comparing a large capture from the editor, without the Splat Twin
+entity.
+
+Cook sheet: the coarse-level tiers, what a large capture costs before and
+while it cooks (the memory caption from the engine's compact store, a
+recentred cook's source bounds measured in one streamed pass),
+cancellation from the sheet and the Tasks panel, source info read off the
+main actor, a format-neutral cancel status. Tasks panel: a running cook
+and a Gaussian placement are tracked, with the path the placement takes.
+Inspector: what a Gaussian entity costs the engine. Splat Debug menu: the
+paging, level and budget switches, a Working Set submenu sized for the
+frame, Force Splat Paging, a Splat Blend Cap submenu (64 / 128 /
+unlimited) and the engine's A/B switches — Anti-alias Splat Pixels,
+Tone-map Splat Pixels, Crisp Splat Kernel; EditorGaussianRuntimeSettings
+installs the editor's working-set policy as EditorView starts.
+
+GaussianLargeCaptureTests imports a .ply into a temporary project, cooks
+it through the sheet's defaults, places it through the drop path and
+renders 1920×1080 from three poses and an orbit, checking per-frame
+invariants; a real capture runs from the environment with frame dumps,
+a focus sphere, forced paging, the cook's up axis, the anti-aliasing mode
+and the engine's debug switches. This is the harness the render-fidelity
+measurements in untoldengine/UntoldEngine#1207 were made with.
+```
+miogds
+pushed a commit
+to miolabs/UntoldEditor
+that referenced
+this pull request
+Sep 19, 2026
+[Feature] Gaussian capture testing and render-fidelity switches in th…
+…
+632482d
+```
+…e editor
+
+The editor side of the Gaussian capture work: cooking, placing, watching
+and comparing a large capture from the editor, without the Splat Twin
+entity.
+
+Cook sheet: the coarse-level tiers, what a large capture costs before and
+while it cooks (the memory caption from the engine's compact store, a
+recentred cook's source bounds measured in one streamed pass),
+cancellation from the sheet and the Tasks panel, source info read off the
+main actor, a format-neutral cancel status. Tasks panel: a running cook
+and a Gaussian placement are tracked, with the path the placement takes.
+Inspector: what a Gaussian entity costs the engine. Splat Debug menu: the
+paging, level and budget switches, a Working Set submenu sized for the
+frame, Force Splat Paging, a Splat Blend Cap submenu (64 / 128 /
+unlimited) and the engine's A/B switches — Anti-alias Splat Pixels,
+Tone-map Splat Pixels, Crisp Splat Kernel; EditorGaussianRuntimeSettings
+installs the editor's working-set policy as EditorView starts.
+
+GaussianLargeCaptureTests imports a .ply into a temporary project, cooks
+it through the sheet's defaults, places it through the drop path and
+renders 1920×1080 from three poses and an orbit, checking per-frame
+invariants; a real capture runs from the environment with frame dumps,
+a focus sphere, forced paging, the cook's up axis, the anti-aliasing mode
+and the engine's debug switches. This is the harness the render-fidelity
+measurements in untoldengine/UntoldEngine#1207 were made with.
+```
+untoldengine
+pushed a commit
+to untoldengine/UntoldEditor
+that referenced
+this pull request
+Sep 20, 2026
+[Feature] Gaussian capture testing and render-fidelity switches in th…
+…
+1e85e08
+```
+…e editor
+
+The editor side of the Gaussian capture work: cooking, placing, watching
+and comparing a large capture from the editor, without the Splat Twin
+entity.
+
+Cook sheet: the coarse-level tiers, what a large capture costs before and
+while it cooks (the memory caption from the engine's compact store, a
+recentred cook's source bounds measured in one streamed pass),
+cancellation from the sheet and the Tasks panel, source info read off the
+main actor, a format-neutral cancel status. Tasks panel: a running cook
+and a Gaussian placement are tracked, with the path the placement takes.
+Inspector: what a Gaussian entity costs the engine. Splat Debug menu: the
+paging, level and budget switches, a Working Set submenu sized for the
+frame, Force Splat Paging, a Splat Blend Cap submenu (64 / 128 /
+unlimited) and the engine's A/B switches — Anti-alias Splat Pixels,
+Tone-map Splat Pixels, Crisp Splat Kernel; EditorGaussianRuntimeSettings
+installs the editor's working-set policy as EditorView starts.
+
+GaussianLargeCaptureTests imports a .ply into a temporary project, cooks
+it through the sheet's defaults, places it through the drop path and
+renders 1920×1080 from three poses and an orbit, checking per-frame
+invariants; a real capture runs from the environment with frame dumps,
+a focus sphere, forced paging, the cook's up axis, the anti-aliasing mode
+and the engine's debug switches. This is the harness the render-fidelity
+measurements in untoldengine/UntoldEngine#1207 were made with.
+```
+miogds
+mentioned this pull request
+Sep 21, 2026
+[Feature] Gaussian splats: the world through a window and the streamed environment
+#1230
+Open
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+2 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

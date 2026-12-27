@@ -1,0 +1,212 @@
+Depth reconstruction, cone and SDF shapes, shadow maps, scattering and blue-noise dithering, with the maths, pitfalls, reduced motion and a TSL port.
+
+Volumetric Lighting with WebGL Raymarching
+Main navigation
+01Light you can see in the air
+I render a light beam by integrating its contribution through space. I build the march around density, visibility and transmittance, then examine step size and the cost of shadows.
+I give every sample a distance and a reason to contribute.
+Med D. Bouthouri
+In most real-time scenes, light is only visible where it lands. A spotlight brightens a floor, but the air above it stays empty, so a room that should feel dusty or vast reads as flat. Visible beams are light scattered by the medium itself. Drawing them means asking, for every pixel, how much lit air the eye looks through before it reaches a surface, and how much of that air the light can actually reach.
+A post-processing pass runs once per pixel of the final image, whatever the scene contains, so its cost depends on resolution and on the work done per pixel, not on how many meshes came before. The effect is therefore a fragment shader that receives the rendered image and the depth buffer, and decides what to add on top.
+The result is a pass that only ever sees a flat image but reasons about the 3D space behind it. The first problem is getting from the image to that space.
+02From a pixel back to the world
+A vertex travels through a chain of spaces before it becomes a pixel. The model matrix places it in the world, the view matrix moves the world so the camera sits at the origin, and the projection matrix maps the view frustum into clip space. The perspective divide by w gives normalised device coordinates, a cube from −1 to 1 on each axis in WebGL, and the depth buffer stores z remapped to 0..1.
+Everything needed is at hand: the fragment’s uv, the depth stored at that uv, and two camera matrices, projectionMatrixInverse to go from clip space back to view space and matrixWorld, the inverse of the view matrix, to go on to world space.
+```
+uniform mat4 uProjectionInverse; // camera.projectionMatrixInverse
+uniform mat4 uCameraWorld;       // camera.matrixWorld, the inverse view matrix
+
+// A screen uv and the depth stored there -> the world point that pixel shows.
+vec3 worldFromDepth(vec2 uv, float depth) {
+  // WebGL's default depth range: NDC runs from -1 to 1 on every axis.
+  vec4 ndc = vec4(vec3(uv, depth) * 2.0 - 1.0, 1.0);
+
+  vec4 view = uProjectionInverse * ndc;
+  view /= view.w;                   // undo the perspective divide
+
+  return (uCameraWorld * view).xyz; // affine, so w stays 1
+}
+```
+This version divides straight after the inverse projection instead. That is equivalent, because the camera’s world matrix is affine, with a last row of (0, 0, 0, 1), and leaves w unchanged; dividing early simply yields a view-space position to inspect while debugging.
+Fig. 01Pause animation
+DepthCameraPixelWorldScreenViewWorld
+A pixel on the screen plane and the depth stored for it fix one point on the camera’s ray. The boxes follow the shader from screen to view to world space; the gold dot is the reconstructed position on the sphere.
+Two properties of the stored depth deserve care. It is not linear: a perspective projection spends most of its precision near the camera, so the reconstruction must go through the inverse projection rather than scale depth by the far plane. And depth * 2.0 - 1.0 assumes WebGL’s defaults. A renderer created with logarithmicDepthBuffer writes a different value, a reversed depth buffer stores 1 at the near plane and 0 at the far one, and WebGPU keeps NDC depth in 0..1; in each case the same line quietly returns wrong positions.
+03A first beam, and where it must stop
+With a world position per pixel, the effect can cast rays. Each ray starts at the camera and points at its pixel’s world position.
+The loop steps along the ray at a fixed STEP_SIZE. At each sample it compares the light’s axis with the direction from the light to the sample; if the cosine between them falls below the cosine of half the cone angle, the sample lies outside the beam and is skipped. Inside, it adds a contribution that fades exponentially with the distance to the light, and the total is added to the input colour.
+That first version draws the beam over objects that should hide it, since the loop only stops at the far plane. The fix reuses the reconstructed position: its distance from the camera is how far the eye sees through this pixel, so the loop breaks once the marched distance passes it. Comparing cosines rather than angles also avoids an acos per sample, provided both vectors are normalised.
+```
+uniform vec3 uCameraPosition;
+uniform vec3 uLightPosition;
+uniform vec3 uLightDirection; // normalised once, on the CPU
+uniform float uConeAngle;     // full aperture, in degrees
+uniform float uFalloff;
+uniform float uFar;
+
+const int STEPS = 50;
+const float STEP = 0.5;
+
+float marchBeam(vec3 surface) {
+  vec3 dir = normalize(surface - uCameraPosition);
+  // How far the eye sees through this pixel: never march past it.
+  float limit = min(length(surface - uCameraPosition), uFar);
+  float cosHalfCone = cos(radians(uConeAngle) * 0.5);
+  float fog = 0.0;
+
+  for (int i = 1; i <= STEPS; i++) {
+    float t = STEP * float(i);
+    if (t > limit) break;
+
+    vec3 fromLight = uCameraPosition + dir * t - uLightPosition;
+    float d = length(fromLight);
+
+    // Outside the cone: nothing to add, keep walking.
+    if (dot(fromLight / d, uLightDirection) < cosHalfCone) continue;
+
+    fog += exp(-uFalloff * d);
+  }
+  return fog;
+}
+```
+Fig. 02Pause animation
+SumLightConeSkipStopCamera
+A view ray from the camera on the left samples the air at fixed steps. Hollow samples outside the cone are skipped, filled ones inside it feed the gold sum, and the march stops at the box, the depth the camera sees for this pixel.
+The beam can use any suitable signed distance bound, including boxes, cones and combinations of primitives. I keep the bound inexpensive because the ray evaluates it repeatedly.
+04Shadows from the light’s point of view
+Depth-based stopping hides the beam behind what the camera sees, but not behind what the light sees. A column standing in a beam should carve a dark shaft through the fog behind it.
+A PerspectiveCamera sits at the light’s position, looks at that position plus the light’s direction, and gets a field of view equal to the cone angle. Its target carries a float DepthTexture, 256 by 256 by default, and every frame the scene is drawn into it with gl.setRenderTarget before the main render.
+The shader then runs the earlier chain forwards for the light. A sample’s world position is multiplied by the light camera’s view and projection matrices, divided by w, and remapped from −1..1 to 0..1. The new x and y pick a texel of the shadow map; the new z is the sample’s own depth as the light sees it. If the stored depth is smaller, something closer to the light covers the sample.
+```
+uniform sampler2D uShadowDepth;    // the light target's depth texture
+uniform mat4 uLightViewProjection; // projectionMatrix * matrixWorldInverse
+uniform float uShadowBias;
+
+// 1.0 when the light reaches p, 0.0 when something stands in front of it.
+float lightVisibility(vec3 p) {
+  vec4 clip = uLightViewProjection * vec4(p, 1.0);
+  vec3 coord = clip.xyz / clip.w * 0.5 + 0.5; // xy: shadow-map uv, z: depth
+
+  // Outside the light's frustum counts as lit. coord.z > 1.0 also
+  // catches points behind the light, where clip.w is negative.
+  if (any(lessThan(coord.xy, vec2(0.0))) ||
+      any(greaterThan(coord.xy, vec2(1.0))) ||
+      coord.z > 1.0) {
+    return 1.0;
+  }
+
+  float nearest = texture(uShadowDepth, coord.xy).r;
+  return coord.z > nearest + uShadowBias ? 0.0 : 1.0;
+}
+```
+One uniform holding both light matrices, multiplied on the CPU, saves a product per sample. The early return treats anything outside the light camera’s view as lit, and one case is subtle: a point behind the light has a negative clip w, and the divide flips it somewhere strange. With three.js’s projection, a point at view depth z lands at an NDC depth of (f + n)/(f − n) + 2fn/((f − n)z). Behind the light z is positive, the result exceeds 1, and the far-plane test catches it.
+Fig. 03Pause animation
+LightOccluderSkipShadowLit againCamera
+A ray from the camera crosses a beam with a column in it. Samples in the column’s shadow are hollow and skipped, and the march carries on: the gold samples beyond the shadow are lit again and still count.
+The bias exists because the shadow map is a coarse grid of depths: without it, lit surfaces show shadow acne; with too much, thin occluders stop casting. Resolution is the other dial. The fetches per sample stay the same, so that cost comes from rendering the larger map and from reads that miss the cache more often.
+In the loop, a shadowed sample is skipped with continue, never break, and that distinction is the effect. A ray can cross a column’s shadow and come out into lit fog on the far side, and those later samples must still add light; that is how one cone becomes several beams separated by dark bands. A comparison sampler, sampler2DShadow in WebGL 2, can return a filtered value between 0 and 1; multiplying each sample’s light by it, instead of skipping, softens the shafts.
+05Scattering, absorption and a little fog
+So far a sample’s brightness depends only on its distance from the light, so the beam looks the same from any angle. Real haze does not: looking towards a lamp through fog is far brighter than looking across its beam, because particles scatter light mostly forwards.
+The textbook form is p(θ) = (1 − g²) / (4π (1 + g² − 2g cos θ)^1.5).
+The second change is absorption. The loop keeps a running transmittance, multiplies it by each step’s survival factor, and weights each step’s in-scattered light by it, so samples deep in thick fog contribute less.
+Put together, the loop is a Riemann sum of the single-scattering equation: the scene’s colour times the transmittance up to the surface, plus the integral along the ray of transmittance, density, phase, incoming light and shadow visibility. The sketch below shows the tidier variant, with transmittance starting at 1.
+```
+// PI is already a macro in three's shader chunks, so this one gets its own name.
+const float HG_PI = 3.14159265;
+
+// Henyey-Greenstein, normalised over the sphere. mu is the cosine between
+// the view ray and the direction towards the light.
+float phaseHG(float mu, float g) {
+  float gg = g * g;
+  float denom = max(1.0 + gg - 2.0 * g * mu, 1e-4);
+  return (1.0 - gg) / (4.0 * HG_PI * pow(denom, 1.5));
+}
+
+// One step of the march at sample p, called from inside the loop.
+void scatterStep(vec3 p, vec3 dir, float density,
+                 inout float transmittance, inout vec3 light) {
+  vec3 toLight = uLightPosition - p;
+  float d = length(toLight);
+
+  vec3 incoming = uLightColor * uLightIntensity * exp(-uFalloff * d)
+                * lightVisibility(p);          // shadow scales, never skips
+  vec3 inScatter = incoming * phaseHG(dot(dir, toLight / d), uAnisotropy);
+
+  transmittance *= exp(-density * STEP);       // Beer-Lambert over one step
+  light += inScatter * transmittance * density * STEP;
+}
+
+// After the loop, the fog in front of the surface also dims it:
+// outputColor = vec4(inputColor.rgb * transmittance + light, 1.0);
+```
+I apply absorption even where the light is shadowed. The shadow scales incoming light rather than removing the density step, so dense fog still dims the background. For a constant-density step, analytic integration improves stability as density or step length grows.
+The last ingredient is texture. Wisps spill over the edge and thin out inside, and the shafts read as light moving through air.
+06Fewer, longer steps
+The cost is easy to estimate. Every pixel runs the loop, and every step does a few dot products, an exp, some noise and a shadow-map fetch. At 1920 by 1080 with 50 steps that is about 104 million iterations a frame before any early exit, so the step count is the first thing to tune.
+Fewer steps of the same size cut the ray short. Longer steps keep the reach but sample coarsely, and since every pixel starts at the same distances, the fog shows bands.
+Blue noise suits the job because its energy sits in high frequencies: neighbouring texels differ and nothing clumps. Because √2 is irrational, those 32 shifts land at well-spread positions, and the eye averages them over a few frames.
+Fig. 04Pause animation
+Even startBandsBlue noiseGrain
+Eight rays per panel with the same step length. On the left every ray starts at the same offset and the samples line up into bands; on the right each starts at its own blue-noise offset, marked in gold, and the columns dissolve into grain.
+```
+uniform sampler2D uBlueNoise; // a tiling blue-noise texture
+uniform float uNoiseSize;     // its width in pixels
+uniform int uFrame;
+uniform float uAnimate;       // 0.0 when the reader prefers reduced motion
+
+// Where this pixel's march begins, as a fraction of one step.
+float startOffset() {
+  float blue = texture(uBlueNoise, gl_FragCoord.xy / uNoiseSize).r;
+  // An irrational stride moves the pattern somewhere new each frame.
+  float drift = uAnimate * float(uFrame % 32) * 1.41421356;
+  return fract(blue + drift);
+}
+
+// Before the loop: float offset = startOffset();
+// Inside it:       float t = STEP * (float(i) + offset);
+```
+Beyond that, march at half resolution and upsample with a depth-aware filter, or reproject the previous frame so the jitter averages out over time.
+The per-frame shift is also the part that moves on its own, a faint shimmer on a still scene, while the noise drift churns the fog. Neither carries information, so a reader who has asked for reduced motion should get a frozen pattern: read prefers-reduced-motion with matchMedia, listen for changes, and zero the drift and the noise speed, as uAnimate does above. The static blue noise still breaks up the bands.
+07Arches, asteroids and more than one light
+The first is a row of tall arched doorways with light pouring through from beyond, cut into separate shafts by the columns.
+The light’s direction always points from the star towards the camera, and a light camera with a 90 degree field of view, aimed at the viewer, covers what lies between star and eye.
+More lights are mostly plumbing: each gets its own camera, target and shadow test, and the results are summed. One shared loop is cheaper, because the step, the density and the transmittance belong to the medium; only the phase, the fall-off and the shadow fetch repeat per light.
+Three details make that route sturdier. scene.overrideMaterial swaps every material for one render, and setting it back to null undoes the swap. A hand-written distance material must apply instanceMatrix itself for InstancedMesh, as in the asteroid belts, or every instance collapses onto its mesh’s origin.
+08The same pass with TSL and WebGPU
+three.js’s node system is the other route, and it absorbs some of the pitfalls above. In r180, the release this site builds with, pass() renders a scene into a node with colour and depth outputs, and getViewPosition performs the reconstruction: it flips y to match screenUV and handles each backend’s depth range.
+```
+import * as THREE from "three/webgpu";
+import { getViewPosition, pass, screenUV, uniform, vec4 } from "three/tsl";
+
+// Depth reconstruction as nodes: getViewPosition handles the y flip
+// and each backend's depth range.
+const scenePass = pass(scene, camera);
+const depth = scenePass.getTextureNode("depth").sample(screenUV).r;
+
+// Uniforms that hold the scene camera's own matrices, so they follow it.
+const projectionInverse = uniform(camera.projectionMatrixInverse);
+const cameraWorld = uniform(camera.matrixWorld);
+
+const viewPosition = getViewPosition(screenUV, depth, projectionInverse);
+const worldPosition = cameraWorld.mul(vec4(viewPosition, 1)).xyz;
+
+// marchBeam is the loop from earlier, rewritten with Fn() and Loop().
+const beam = marchBeam(worldPosition);
+
+const postProcessing = new THREE.PostProcessing(renderer);
+postProcessing.outputNode = vec4(scenePass.rgb.add(beam), 1);
+```
+The matrices come in as uniforms holding the scene camera’s own objects, because inside a post-processing pass the built-in camera nodes describe the full-screen quad’s camera. The march itself would use Fn and Loop. The same release also ships VolumeNodeMaterial, a different route to a similar picture: the volume is a mesh, marched from the camera to its far side in 25 steps by default.
+It applies Beer’s law and each light’s own shadow node, so a shadow-casting point light shadows the fog in every direction. It can ignore samples behind the scene’s depth through a depthNode, and offers an offsetNode that its documentation suggests for dithering. It skips lights without a range, such as directional ones, and has no phase function.
+I can also approximate beams with a radial blur of a bright screen-space source, as GodRaysEffect does. It is economical while the source stays visible but cannot reconstruct a beam seen from the side. A frustum-aligned 3D grid, or froxel volume, supports a broader lighting model by storing scattering per cell.
+09Light as an asset
+The pass climbs from a flat image back to world space to march, drops into the light’s clip space to ask whether a sample can see the lamp, and returns to the screen as a colour. Most bugs in this kind of effect come from a missing divide, matrices in the wrong order or a mismatched depth convention.
+I use volumetric lighting to describe the space between surfaces. Surface lighting controls how the floor looks; scattering and absorption control the air above it, which changes the scene’s sense of depth and atmosphere.
+Interactive Website Development
+Keep reading
+Graphics
+Post-processing shaders: remap the coordinates, then shape each cell
+How pixelation, cell patterns, LED panels, fluted glass and mouse trails grow from two shader moves, with the maths, the pitfalls and the move to WebGPU.
+Graphics
+Painting as filtering: give every pixel its calmest neighbourhood
+How the Kuwahara filter paints a WebGL scene, from four quadrants to tensor-shaped ellipses, with the maths, costs and traps in each step.

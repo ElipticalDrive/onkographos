@@ -1,0 +1,364 @@
+webassembly - AssemblyScript Wasm radixSort 4× slower than pure JS baseline even with SIMD - Stack Overflow
+Collectives™ on Stack Overflow
+Find centralized, trusted content and collaborate around the technologies you use most.
+Learn more about Collectives
+Stack Internal
+Knowledge at work
+Bring the best of human thought and AI automation together at your work.
+Explore Stack Internal
+AssemblyScript Wasm radixSort 4× slower than pure JS baseline even with SIMD
+Ask Question
+Asked
+7 months ago
+Modified
+7 months ago
+Viewed
+71 times
+1
+I’ve ported a JS radix sort vertex transform benchmark into AssemblyScript Wasm and gone through all the usual optimizations (noAssert, runtime stub, optimizeLevel 3, enable simd, reuse globals, ping-pong buffers, bulk copy reduction, explicit StaticArray counts, etc.). Yet my Wasm build still runs much slower than the original JS version. I’m completely stuck am I missing something?
+```
+// assembly/radix.ts
+
+// 8-bit radix parameters
+const BUCKETS = 256;
+
+// Temp buffers used by the sort. Stored globally to avoid any allocations in the hot path.
+let b_keys: Uint32Array | null = null;
+let b_indices: Uint32Array | null = null;
+
+// One single StaticArray for bucket counts — no GC, no reallocations ever.
+const b_counts = new StaticArray<i32>(BUCKETS);
+
+/**
+ * Sorts two parallel Uint32Array buffers in place by their keys.
+ */
+export function radixSort(keys: Uint32Array, indices: Uint32Array): void {
+    const n = keys.length;
+
+    // Allocate scratch buffers once, or grow them if needed
+    if (b_keys === null || b_keys!.length < n) {
+        b_keys = new Uint32Array(n);
+        b_indices = new Uint32Array(n);
+    }
+    const tempKeys = b_keys!;
+    const tempIndices = b_indices!;
+
+    // Do one pass per byte
+    for (let shift = 0; shift < 32; shift += 8) {
+        // 1) Zero the counts
+        for (let b = 0; b < BUCKETS; ++b) {
+            b_counts[b] = 0;
+        }
+
+        // 2) Counting pass
+        for (let i = 0; i < n; ++i) {
+            const k = keys[i];
+            b_counts[(k >>> shift) & (BUCKETS - 1)]++;
+        }
+
+        // 3) Prefix sum → bucket starting indices
+        for (let b = 1; b < BUCKETS; ++b) {
+            b_counts[b] += b_counts[b - 1];
+        }
+
+        // 4) Placement pass (in reverse) to keep stability
+        for (let i = n - 1; i >= 0; --i) {
+            const k = keys[i];
+            const bucket = (k >>> shift) & (BUCKETS - 1);
+            const dst = --b_counts[bucket];
+            tempKeys[dst] = k;
+            tempIndices[dst] = indices[i];
+        }
+
+        // 5) Bulk-copy back into the original arrays
+        memory.copy(
+            keys.dataStart,       // dest ptr
+            tempKeys.dataStart,   // src ptr
+            <usize>n << 2         // n * 4 bytes
+        );
+        memory.copy(
+            indices.dataStart,
+            tempIndices.dataStart,
+            <usize>n << 2
+        );
+    }
+}
+
+/**
+ * Float→sortable-u32 conversion (unchanged).
+ */
+@inline
+export function f32ToSortable(val: f32): u32 {
+    const iv = reinterpret<u32>(val);
+    // flip bits so negatives sort before positives
+    return ((iv >> 31) & 1) ? ~iv : (iv | 0x8000_0000);
+}
+```
+Simd file
+```
+// assembly/simd.ts
+
+// This file now contains both SIMD and Scalar versions of the transform function,
+// selected at compile-time by the ASC_SIMD flag in your package.json.
+
+@inline
+export function transform_vertex_simd(vertexPtr: usize, matrixPtr: usize): f32 {
+
+    // --- The 'if (ASC_SIMD)' block is evaluated at COMPILE TIME ---
+    if (ASC_SIMD) {
+        // --- SIMD PATH ---
+        // This code will only be included in your 'release-simd.wasm' build.
+        // It requires the matrix to be transposed in JavaScript.
+
+        const vert_x = load<f32>(vertexPtr, 0);
+        const vert_y = load<f32>(vertexPtr, 4);
+        const vert_z = load<f32>(vertexPtr, 8);
+        const v_vertex = f32x4(vert_x, vert_y, vert_z, 1.0);
+
+        const v_row2 = v128.load(matrixPtr, 32);
+
+        const products = f32x4.mul(v_vertex, v_row2);
+
+        const sum_xy = f32x4.extract_lane(products, 0) + f32x4.extract_lane(products, 1);
+        const sum_zw = f32x4.extract_lane(products, 2) + f32x4.extract_lane(products, 3);
+        const res_z = sum_xy + sum_zw;
+
+        return res_z;
+
+    } else {
+        // --- SCALAR PATH ---
+        // This code will only be included in your 'release-scalar.wasm' build.
+        // It uses the original, non-transposed matrix.
+
+        const x = load<f32>(vertexPtr, 0);
+        const y = load<f32>(vertexPtr, 4);
+        const z = load<f32>(vertexPtr, 8);
+        const w: f32 = 1.0; // w is implicitly 1
+
+        // Direct calculation of Z_out = m[8]*x + m[9]*y + m[10]*z + m[11]*w
+        // using the original column-major matrix layout.
+        const m8 = load<f32>(matrixPtr, 32);
+        const m9 = load<f32>(matrixPtr, 36);
+        const m10 = load<f32>(matrixPtr, 40);
+        const m11 = load<f32>(matrixPtr, 44);
+
+        // This scalar version is simplified to match the SIMD version's logic exactly.
+        // It calculates only the Z-depth from the original (non-transposed) matrix.
+        const res_z = m8 * x + m9 * y + m10 * z + m11 * w;
+
+        return res_z;
+    }
+}
+```
+index.ts
+```
+// assembly/index.ts (Corrected Benchmarking Logic)
+
+import { transform_vertex_simd } from "./simd"; // We now only import the SIMD version
+import { radixSort, f32ToSortable } from "./radix";
+import { lastProfile, ProfileData } from "./profiler";
+
+let inputVerticesPtr: usize = 0;
+let inputMatrixPtr: usize = 0;
+let outputVerticesPtr: usize = 0;
+
+const F32_SIZE: u32 = 4;
+const VERTEX_SZ: u32 = 3 * F32_SIZE;
+
+export function getProfileReport(): ProfileData {
+    return lastProfile;
+}
+
+export function alloc(numVertices: i32): StaticArray<u32> {
+    const vc = <u32>numVertices;
+    inputVerticesPtr = heap.alloc(vc * VERTEX_SZ);
+    inputMatrixPtr = heap.alloc(16 * F32_SIZE);
+    outputVerticesPtr = heap.alloc(vc * VERTEX_SZ);
+    const out = new StaticArray<u32>(2);
+    out[0] = <u32>inputVerticesPtr;
+    out[1] = <u32>inputMatrixPtr;
+    return out;
+}
+
+// The sort function now runs ONLY ONCE. The repetition is handled in JavaScript.
+export function sort(numVertices: i32): u32 {
+    const vc = <u32>numVertices;
+    const keys = new Uint32Array(vc);
+    const indices = new Uint32Array(vc);
+
+    // Stage 1: Key Calculation
+    const t1 = Date.now();
+    for (let i: u32 = 0; i < vc; ++i) {
+        const ptr = inputVerticesPtr + i * VERTEX_SZ;
+        // The matrix pointer is now passed directly to the transform function
+        const depth = transform_vertex_simd(ptr, inputMatrixPtr);
+        keys[i] = f32ToSortable(depth);
+        indices[i] = i;
+    }
+    lastProfile.keyCalculation = Date.now() - t1;
+
+    // Stage 2: Radix Sort
+    const t2 = Date.now();
+    radixSort(keys, indices);
+    lastProfile.radixSort = Date.now() - t2;
+
+    // Stage 3: Reordering
+    const t3 = Date.now();
+    for (let i: u32 = 0; i < vc; ++i) {
+        const orig = indices[i];
+        const src = inputVerticesPtr + orig * VERTEX_SZ;
+        const dst = outputVerticesPtr + i * VERTEX_SZ;
+        memory.copy(dst, src, VERTEX_SZ);
+    }
+    lastProfile.reordering = Date.now() - t3;
+
+    lastProfile.total = lastProfile.keyCalculation + lastProfile.radixSort + lastProfile.reordering;
+    return <u32>outputVerticesPtr;
+}
+```
+```
+// assembly/profiler.ts
+
+// This class will hold our detailed performance report.
+// The ESM bindings will automatically convert this to a JS object.
+export class ProfileData {
+  keyCalculation: i64 = 0;
+  radixSort: i64 = 0;
+  reordering: i64 = 0;
+  total: i64 = 0;
+}
+
+// A global instance to store the data from the last run.
+export const lastProfile = new ProfileData();
+```
+webassembly
+simd
+radix-sort
+Share
+Improve this question
+Follow
+asked Jul 12, 2025 at 16:10
+Sidhant Kumar
+2922 bronze badges
+7
+1
+On what browser / runtime, on what CPU? On what size of data set?
+Peter Cordes
+–
+Peter Cordes
+2025-07-12 16:43:55 +00:00
+Commented
+Jul 12, 2025 at 16:43
+Edge and chrome its 5 to 6 times slower, and in firefox 1 times, 1 million vertices
+Sidhant Kumar
+–
+Sidhant Kumar
+2025-07-12 17:38:39 +00:00
+Commented
+Jul 12, 2025 at 17:38
+1
+Where is the original JS version? Do you mean the built-in .sort() function?
+Ovinus Real
+–
+Ovinus Real
+2025-07-12 18:04:50 +00:00
+Commented
+Jul 12, 2025 at 18:04
+1
+You still haven't said what CPU. Like Apple M1 with NEON? i7-6700k with AVX2? AMD 9600X with AVX-512?
+Peter Cordes
+–
+Peter Cordes
+2025-07-12 18:30:47 +00:00
+Commented
+Jul 12, 2025 at 18:30
+1
+sorry about that, Lenovo Legion 5 Pro, 13th Gen Intel® Core™ i7-13700HX (2.10 GHz base, up to 4.6 GHz boost), Windows 11.
+Sidhant Kumar
+–
+Sidhant Kumar
+2025-07-12 18:48:36 +00:00
+Commented
+Jul 12, 2025 at 18:48
+|
+Show 2 more comments
+Related questions
+1
+SIMD in AssemblyScript
+7
+Bitwise-AND Slower with SIMD than Scalar
+0
+Cortex-M4 SIMD slower than Scalar
+Related questions
+1
+SIMD in AssemblyScript
+7
+Bitwise-AND Slower with SIMD than Scalar
+0
+Cortex-M4 SIMD slower than Scalar
+0
+C# .Net SIMD System.Numerics.Vector4 slower than loop
+4
+Why is SIMD slower than scalar counterpart
+6
+SIMD Linear Search Slower than Unrolled Loop
+5
+SIMD code runs slower than scalar code
+5
+Why Java SIMD (Panama) is slower than scalar?
+0
+Why SIMD is slower than brute force
+Load 6 more related questions
+Show fewer related questions
+0
+Sorted by:
+Reset to default
+Highest score (default)
+Trending (recent votes count more)
+Date modified (newest first)
+Date created (oldest first)
+Know someone who can answer? Share a link to this question via email, Twitter, or Facebook.
+Start asking to get answers
+Find the answer to your question by asking.
+Ask question
+Explore related questions
+webassembly
+simd
+radix-sort
+See similar questions with these tags.
+The Overflow Blog
+Your sneak peek at the redesigned Stack Overflow
+To live in an AI world, knowing is half the battle
+Featured on Meta
+Logo updates to Stack Overflow's visual identity
+Policy: Generative AI (e.g., ChatGPT) is banned
+New site design and philosophy for Stack Overflow: Starting February 24, 2026...
+I’m Jody, the Chief Product and Technology Officer at Stack Overflow. Let’s...
+What’s Next for Curation
+Hot Network Questions
+How to deal with a collaborator writing a note that makes no sense?
+Finding Chord Segments with Integer Length
+How do I modify automotive jumper cables to safely jump an 8 volt system with a 12 volt car battery?
+Risk of traveling from Croatia to Cuba given flight cancellations and embargo-related issues?
+What's the origin of the term 'seed'?
+All United States Circled
+The meaning of this symbol
+Reset counter in \newtheorem
+Mysterious Algebraic Number
+Can mobs be "glued" together in Minecraft?
+Supporting the wellbeing of students from countries at war with each other
+Why is the point at infinity so natural in complex analysis but not in real analysis?
+Why does the frequency spectrum "fill in" under an existing envelope when you increase the period to go from Fourier Series to Fourier Transform?
+which normalization strategy is preferable when clustering territorial units according to hazard exposure?
+Theorem regarding finite sequences of real numbers
+How did Haman escape being killed post-Vashti's execution?
+How do I skip cloud syncing on Balatro for iOS?
+Help with optimism-correction in bootstrapping on bivariate linear mixed effects model (conditional and marginal R2/calibration slope)
+The strength of weak weak Koenig's lemma for certain formula classes
+Histogram of numeric data
+Who controls which summons?
+What is the difference between 「交番」 and 「警察署」?
+Complexity of the intersection nonemptiness problem for regular expressions with squaring
+The ruling body has decided to combine the yearly census with a head-tax, how can i avoid rampant tax avoidance and wrong data?
+more hot questions
+Question feed

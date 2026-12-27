@@ -1,0 +1,214 @@
+The repository for the Procedural Engine v2. Contribute to WCNegentropy/Procedural-Engine-v2 development by creating an account on GitHub.
+
+Fix terrain discontinuities at chunk boundaries by Copilot · Pull Request #59 · WCNegentropy/Procedural-Engine-v2 · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+Copilot
+AI
+commented
+Feb 5, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+Three mathematical implementations caused visible seams at chunk boundaries: white noise rivers, edge-case slope gradients, and local Voronoi plates.
+Changes
+Seamless Rivers (Python & C++)
+Replace white noise (random < 0.05) with coherent FBM noise
+Threshold narrow band around midpoint: abs(noise - 0.5) < 0.025
+Creates contour-like paths that cross boundaries naturally
+Ghost Buffer Slope (Python)
+Generate padded heightmap (size+2) for slope calculation
+Crop result back to original size
+Edge pixels now have real neighbor data for gradient computation
+Global Voronoi (C++)
+Replace local random seed points with global Worley/Cellular noise
+Deterministic hash_coords() generates consistent feature points across all chunks
+Plate boundaries align correctly instead of terminating at chunk edges
+```
+# Before: white noise rivers (scattered dots, stops at borders)
+river = (rng.random((size, size)) < 0.05).astype(np.uint8)
+
+# After: coherent noise rivers (continuous winding paths)
+river_noise = _fbm_noise(rng, size, octaves=4, offset_x=offset_x, ...)
+river = (np.abs(river_noise - 0.5) < 0.025).astype(np.uint8)
+```
+Tests
+Added 6 tests validating seamless river continuity, slope edge alignment, and determinism
+Original prompt
+Based on the codebase analysis, despite improvements, the terrain generation cannot be fully seamless yet because of three specific mathematical implementations that force discontinuities at chunk boundaries.
+These issues exist in both the Python prototype (terrain.py) and the C++ engine (terrain.cpp).
+Findings Report: Sources of Terrain Discontinuities
+1. The River "Cutoff" (White Noise vs. Coherent Noise)
+Currently, rivers are generated using "White Noise" (random static). Every pixel has a 5% chance of being a river, completely independent of its neighbors.
+The Symptom: Rivers look like scattered dots that stop abruptly at chunk borders. A river pixel at x=63 in Chunk A has no relationship to x=0 in Chunk B.
+The Fix: Rivers must use Coherent Noise (like Simplex or Perlin). You generate a continuous noise map and apply a threshold (e.g., values between 0.48 and 0.52 become rivers). This creates long, winding "worms" that naturally cross chunk boundaries.
+2. The Slope "Edge Artifact" (Gradient Calculation)
+The _slope_map function calculates the steepness of the terrain by comparing a pixel to its neighbors.
+The Symptom: Lighting or texture seams appear at chunk edges even if the height aligns.
+The Cause: At the edge of a chunk (e.g., x=0), the math cannot see the neighbor's pixel (x=-1). It assumes the slope is flat or duplicates the edge value.
+The Fix: You must generate a Ghost Buffer. If you need a 64x64 chunk, you must generate a 66x66 heightmap (padding 1 pixel on all sides), calculate the slope, and then crop back to 64x64. This allows the edge pixels to calculate their slope using the "real" terrain of the neighbor.
+3. The "Plates" Discontinuity (Naive Voronoi)
+(As suspected previously, but also confirmed in the C++ code). The Voronoi algorithm places random points inside the current chunk box.
+The Symptom: Tectonic plates or macro biomes end in straight lines at chunk borders.
+The Fix: Switch to Worley Noise (Cellular Noise) which aligns feature points on a global virtual grid.
+Actionable Implementation Plan
+Here are the exact code corrections needed to resolve these specific seams.
+Fix 1: Seamless Rivers (Python & C++)
+File: procengine/world/terrain.py (Lines 237-238)
+Change: Replace the random probability check with thresholded noise.
+```
+    # OLD (Seams):
+    # rng_river = registry.get_rng("terrain_river")
+    # river = (rng_river.random((size, size)) < 0.05).astype(np.uint8)
+
+    # NEW (Seamless):
+    rng_river = registry.get_rng("terrain_river")
+    # Use a distinct frequency for rivers (usually higher than terrain)
+    river_noise = _fbm_noise(
+        rng_river, size=size, octaves=4,
+        offset_x=offset_x, offset_z=offset_z, base_frequency=base_frequency * 2.0
+    )
+    # Create distinct river paths by taking a slice of the noise (e.g. 0.45 to 0.50)
+    # The 'abs(noise - 0.5)' trick creates distinct winding paths
+    river = (np.abs(river_noise - 0.5) < 0.025).astype(np.uint8)
+```
+File: cpp/terrain.cpp (Lines 294-301)
+Change: Implement the same logic in C++.
+```
+// Replace generate_river_mask implementation with:
+std::vector<uint8_t> generate_river_mask(SeedRegistry& registry, uint32_t size, 
+                                         float offset_x, float offset_z, float frequency) {
+    SeedRegistry river_reg(registry.get_subseed("river_noise"));
+    // Generate noise map
+    auto noise = generate_fbm(river_reg, size, 4, offset_x, offset_z, frequency * 2.0f);
+    
+    std::vector<uint8_t> river(size * size);
+    for (size_t i = 0; i < noise.size(); ++i) {
+        // Threshold for winding paths
+        river[i] = (std::abs(noise[i] - 0.5f) < 0.025f) ? 1 : 0;
+    }
+    return river;
+}
+```
+Fix 2: Ghost Buffers for Slope (Python)
+File: procengine/world/terrain.py
+Change: Modify generate_terrain_maps to generate extra data and crop it.
+```
+def generate_terrain_maps(
+    # ... args ...
+) -> Tuple[np.ndarray, ...]:
+    
+    # 1. GENERATE EXTRA PADDING (The Ghost Buffer)
+    padded_size = size + 2
+    padded_offset_x = offset_x - 1.0
+    padded_offset_z = offset_z - 1.0
+
+    # 2. Generate height using PADDED size
+    rng_height = registry.get_rng("terrain_height")
+    height_padded = _fbm_noise(
+        rng_height, size=padded_size, octaves=octaves,
+        offset_x=padded_offset_x, offset_z=padded_offset_z, base_frequency=base_frequency
+    )
+
+    # (Apply macro/erosion to height_padded here...)
+
+    # 3. Compute Slope on PADDED data (Edges now have neighbors!)
+    if return_slope:
+        slope_padded = _slope_map(height_padded)
+        # Crop back to original size
+        slope = slope_padded[1:-1, 1:-1].copy()
+
+    # 4. Crop Heightmap back to original size for return
+    height = height_padded[1:-1, 1:-1].copy()
+
+    # (Generate Biome/River using original 'size' and offsets is fin...
+
+</details>
+
+
+
+<!-- START COPILOT CODING AGENT TIPS -->
+---
+
+✨ Let Copilot coding agent [set things up for you](https://github.com/WCNegentropy/Procedural-Engine-v2/issues/new?title=✨+Set+up+Copilot+instructions&body=Configure%20instructions%20for%20this%20repository%20as%20documented%20in%20%5BBest%20practices%20for%20Copilot%20coding%20agent%20in%20your%20repository%5D%28https://gh.io/copilot-coding-agent-tips%29%2E%0A%0A%3COnboard%20this%20repo%3E&assignees=copilot) — coding agent works faster and does higher quality work when set up for your repo.
+```
+Initial plan
+ae420c3
+Copilot
+AI
+assigned
+Copilot and
+WCNegentropy
+Feb 5, 2026
+Copilot started work on behalf of
+WCNegentropy
+February 5, 2026 05:25
+View session
+Copilot
+AI
+and others
+added 2 commits
+February 5, 2026 05:32
+Implement seamless terrain discontinuity fixes for rivers, slope, and…
+…
+59a3395
+```
+… Voronoi
+
+Co-authored-by: WCNegentropy <217131625+WCNegentropy@users.noreply.github.com>
+```
+Address code review feedback: improve documentation for river thresho…
+…
+10356ab
+```
+…lding and Voronoi hash
+
+Co-authored-by: WCNegentropy <217131625+WCNegentropy@users.noreply.github.com>
+```
+Copilot
+AI
+changed the title
+[WIP] Fix terrain generation discontinuities in river implementation
+Fix terrain discontinuities at chunk boundaries
+Feb 5, 2026
+Copilot
+AI
+requested a review
+from WCNegentropy
+February 5, 2026 05:36
+Copilot finished work on behalf of
+WCNegentropy
+February 5, 2026 05:36
+WCNegentropy
+marked this pull request as ready for review
+February 5, 2026 05:36
+WCNegentropy
+merged commit dee4f58
+into
+main
+Feb 5, 2026
+WCNegentropy
+deleted the
+copilot/fix-terrain-discontinuities
+branch
+February 5, 2026 05:36
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+2 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

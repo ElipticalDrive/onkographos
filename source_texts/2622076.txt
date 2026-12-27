@@ -1,0 +1,158 @@
+<div align="center">
+
+# WarpCore
+
+**A CUDA C++ matrix multiplication project built to demonstrate genuine GPU performance engineering. Every optimization is measured against a real baseline and profiled with NVIDIA Nsight, not asserted.**
+
+[![C++](https://img.shields.io/badge/C%2B%2B-17-00599C?logo=cplusplus&logoColor=white)](CMakeLists.txt)
+[![CUDA](https://img.shields.io/badge/CUDA-12.4-76B900?logo=nvidia&logoColor=white)](CMakeLists.txt)
+[![CMake](https://img.shields.io/badge/CMake-3.18%2B-064F8C?logo=cmake&logoColor=white)](CMakeLists.txt)
+[![Status](https://img.shields.io/badge/status-v1%20complete-brightgreen)](#roadmap)
+
+</div>
+
+---
+
+Naive CUDA tutorials show a matmul kernel beating a CPU loop by some large factor and stop there. WarpCore treats that comparison as the actual engineering problem: is the CPU baseline fair, is the GPU kernel correct, and what specifically inside the GPU is the bottleneck? Every number in this repository comes from a real, reproducible run, recorded in [`results/`](results/), and every optimization decision is driven by profiling data captured with NVIDIA Nsight Compute, not assumed.
+
+## Why this project exists
+
+Real GPU performance engineering isn't "copy a tutorial kernel and report a big speedup." It's baseline, measure, profile, form a hypothesis, and verify it actually changed what you think it changed. WarpCore is built incrementally through exactly that loop: a fairly-optimized sequential CPU baseline, a naive one-thread-per-element CUDA kernel, a benchmark harness that separates kernel-only from end-to-end timing, and Nsight Compute profiling used to decide what to optimize next, rather than following a fixed list of textbook techniques regardless of what the hardware is actually doing.
+
+## Engineering approach
+
+- **No invented benchmark numbers.** Every timing, GFLOPS, and speedup figure in this README comes from an actual run of `benchmark_matmul`, recorded in [`results/benchmark_results.csv`](results/benchmark_results.csv) and reproducible via the commands in [Local setup](#local-setup).
+- **Profiling-driven, not checklist-driven.** A planned "coalesced global-memory access" kernel was skipped after Nsight Compute profiling showed the naive kernel's existing indexing was already reasonably coalesced (about 87% L1 hit rate). The actual bottleneck was L1/TEX cache pipe saturation from redundant loads, which shared-memory tiling addresses directly. The project went where the profiling data pointed, not where the original plan said to go next.
+- **A fair CPU baseline, deliberately.** The sequential CPU implementation uses cache-friendly `ikj` loop ordering and an optimized (Release) build. An artificially weak baseline would inflate every GPU speedup number reported here.
+- **Caught and documented, not hidden.** The CPU baseline's hot loop does not auto-vectorize under MSVC, confirmed via compiler vectorization diagnostics. Two evidence-based fix attempts (`__restrict` parameters, then local restrict-qualified pointers) were tried and both disproven by direct measurement, documented as an accepted, known limitation rather than papered over.
+- **Reproducibility checked, not assumed.** A large, unexplained regression between two consecutive benchmark runs was traced to GPU thermal throttling (confirmed via `nvidia-smi` clock and temperature readings) rather than accepted as "the result." It was resolved by letting the hardware cool and re-measuring.
+
+## What's actually working right now
+
+- A sequential CPU baseline (`matmul_cpu`), `ikj`-ordered for cache locality, verified correct against hand-computed test cases
+- A naive CUDA kernel (`matmul_naive_gpu`), one thread per output element, verified correct against the CPU baseline on both a hand-computed case and a randomized 64x48x80 cross-check
+- A shared-memory tiled CUDA kernel (`matmul_tiled_gpu`) using 16x16 tiles staged through shared memory to cut redundant global-memory loads, verified correct including the zero-padded partial-tile path (a 70x50x90 cross-check, with dimensions deliberately not divisible by the tile size)
+- A cuBLAS reference wrapper (`matmul_cublas_gpu`) that handles the row-major/column-major mismatch via a transpose-identity trick (no data reordering), verified correct with a hand-computed case specifically because a layout mixup here would produce plausible-looking wrong output rather than an obvious crash
+- A benchmark harness (`benchmark_matmul`) measuring both kernel-only (CUDA events) and end-to-end (allocation plus host/device transfer plus kernel) timing for all four implementations, across matrix sizes 256 through 4096, with a warm-up iteration and median-of-5 reporting
+- A dedicated Nsight Compute profiling target (`profile_kernel`) and profiling passes on both custom kernels that identified the naive kernel's actual bottleneck (L1/TEX cache pipe saturation, not DRAM bandwidth) and confirmed why tiling helped (instruction-level efficiency, not less data moved)
+- A formal edge-case test suite (`test_edge_cases`), covering zero matrices, identity matrices on both sides (at a tolerance tight enough to actually test something, since identity multiplication has no floating-point accumulation to hide behind), and an explicit correctness check at 1024x1024x1024, run against all four implementations: 16 of 16 checks passing
+- A Nsight Systems timeline trace of the tiled kernel, confirming why the benchmark harness's warm-up iteration matters (CUDA context initialization alone cost about 472ms, silently attributed to the first CUDA API call in the process) and quantifying transfer cost relative to compute (host-to-device and device-to-host transfer together were about 28% the size of kernel time at 2048, not negligible)
+
+**V1 is complete.** Every planned milestone, from the CPU baseline through the Nsight Systems analysis, is implemented, correctness-verified, benchmarked, and/or profiled. See [Roadmap](#roadmap) for the full list, or the stretch goals below for what's deliberately out of scope.
+
+## Measured results
+
+From [`results/benchmark_results.csv`](results/benchmark_results.csv): CPU baseline, naive, tiled, and cuBLAS, kernel-only GFLOPS.
+
+| Size | CPU GFLOPS | Naive GFLOPS | Tiled GFLOPS | cuBLAS GFLOPS | Tiled vs CPU | cuBLAS vs CPU | Tiled vs cuBLAS | Tiled vs Naive |
+|---|---|---|---|---|---|---|---|---|
+| 256 | 2.15 | 186.3 | 267.0 | 433.5 | 124.5x | 202.0x | 61.6% | 1.43x |
+| 512 | 2.07 | 201.3 | 317.0 | 1104.9 | 152.8x | 532.6x | 28.7% | 1.57x |
+| 1024 | 1.48 | 213.9 | 442.3 | 1748.6 | 298.0x | 1178.2x | 25.3% | 2.07x |
+| 2048 | 1.67 | 226.0 | 316.8 | 2283.8 | 189.9x | 1369.3x | 13.9% | 1.40x |
+| 4096 | 1.80 | 108.0 | 179.8 | 759.3 | 99.8x | 421.7x | 23.7% | 1.67x |
+
+The CPU baseline's own throughput is honestly modest (roughly 1.5 to 2.2 GFLOPS; see Engineering approach on the unresolved auto-vectorization limitation), so the "vs CPU" columns reflect a real but not maximally-optimized comparison point. **Tiled vs. naive: the tiled kernel is faster at every size tested (1.31x to 2.35x across repeated runs)**, confirming the shared-memory optimization genuinely helped.
+
+**The number that actually answers this project's core question is Tiled vs. cuBLAS.** The custom kernel gets closest to cuBLAS at the smallest size (61.6% at 256), and the gap widens sharply at mid-range sizes (13.9% to 28.7% across 512 to 2048). That's expected, not disappointing: cuBLAS applies substantially more sophisticated techniques than a single fixed 16x16 tiling scheme, including register-level blocking, vectorized memory instructions, and likely different internal kernels selected per size and per architecture, all of which increasingly pay off as problems get larger. This project was never aiming to be competitive with cuBLAS; the goal was to measure and explain the gap honestly, which this comparison does. (The partial recovery to 23.7% at 4096 is real in this data but not fully explained, and given this GPU's demonstrated thermal variance at that size, it isn't treated as a clean trend.)
+
+Profiling both custom kernels with Nsight Compute told a more precise, and initially counterintuitive, story than "tiling moves less data." Compute (SM) Throughput rose from about 60% (naive) to about 74% (tiled), but back-calculated total DRAM bytes moved was roughly unchanged between the two: the naive kernel's L1 cache was already catching most of the redundant traffic on its own (87% hit rate). The real win is instruction-level efficiency. On this GPU, shared memory and L1 cache are the same physical hardware unit, so the tiled kernel's many cheap shared-memory reads show up as *higher* L1/TEX pipe utilization than the naive kernel, not lower. Replacing repeated, bookkeeping-heavy global-memory accesses with fast shared-memory references is what actually sped things up, not a reduction in bytes moved from DRAM.
+
+Reproducibility note: the four-way benchmark run was re-measured after an initial attempt showed every implementation's throughput well below prior runs, caused by thermal throttling from the longer, four-implementation sweep and confirmed by a cooldown-and-reproduce cycle, the same check applied twice earlier in this project. The table above is the post-cooldown, reproduced result.
+
+A Nsight Systems timeline trace of a single tiled-kernel run at size 2048 added a layer neither the benchmark nor Nsight Compute captured. `cudaMalloc` consumed 85.9% of total traced time, almost entirely from one outlier call (472ms out of a range from 736 microseconds to 472 milliseconds across three calls): CUDA's context-initialization cost, silently attributed to whichever CUDA API call runs first in a process. That's direct, measured confirmation of why the benchmark harness discards a warm-up iteration before recording anything (designed in from Milestone 3, never directly proven until this trace). The real, repeatable per-call costs were the kernel itself (50.3ms) and host-to-device plus device-to-host transfer (14.9ms plus 4.9ms, about 19.8ms total, roughly 28% the size of the kernel time): a concrete answer to why PCIe transfer time isn't safe to always exclude from a GPU benchmark.
+
+## Architecture
+
+The full V1 system, as actually built and measured:
+
+```mermaid
+flowchart LR
+    CPU["CPU baseline, ikj loop, Release build"] --> Bench["Benchmark harness, CUDA events plus std::chrono"]
+    Naive["Naive CUDA kernel, one thread per output element"] --> Bench
+    Tiled["Tiled CUDA kernel, shared memory staged"] --> Bench
+    CuBLAS["cuBLAS reference, cublasSgemm"] --> Bench
+    Naive --> Compute["Nsight Compute, Speed of Light and Memory Workload"]
+    Tiled --> Compute
+    Compute -.-> Tiled
+    Tiled --> Systems["Nsight Systems, timeline and transfer vs compute"]
+    Bench --> Results["benchmark_results.csv"]
+    Tests["test_edge_cases, zero, identity, large, all four implementations"] -.-> CPU
+    Tests -.-> Naive
+    Tests -.-> Tiled
+    Tests -.-> CuBLAS
+```
+
+Nsight Compute's findings directly drove the decision to build the tiled kernel instead of a separate coalescing kernel (the dotted line above).
+
+## Tech stack
+
+| Layer | In use today | Why |
+|---|---|---|
+| Language | C++17 | Standard for CUDA host code, matches `nvcc`'s supported C++ dialect |
+| GPU compute | CUDA 12.4 (`nvcc`), targeting compute capability 7.5 | Pinned to exactly match this machine's driver-supported CUDA runtime version, avoiding a toolkit/driver mismatch |
+| Build system | CMake 3.18+, Visual Studio 2022 generator | Compiles mixed C++/CUDA sources through one build; CUDA language support integrated directly rather than hand-invoking `nvcc` |
+| Profiling | NVIDIA Nsight Compute and Nsight Systems | Nsight Compute for kernel-level metrics (Speed of Light, Memory Workload Analysis) driving which optimization gets built next; Nsight Systems for whole-process timeline analysis (context init cost, transfer vs. compute breakdown) |
+| Testing | Hand-verified and randomized cross-checks, plus a shared edge-case suite (zero, identity, large; no framework yet) | The edge-case suite shares one case matrix across all four implementations via function pointers; a framework gets adopted once the case matrix actually grows beyond that |
+| Shared-memory tiled kernel | Custom CUDA, 16x16 tiles | 1.31x to 2.35x faster than the naive kernel at every benchmarked size (see Measured results) |
+| Reference library | NVIDIA cuBLAS (`cublasSgemm`) | The ceiling a hand-written kernel is measured against: 13.9% to 61.6% of its throughput depending on size (see Measured results) |
+
+## Roadmap
+
+- [x] Development environment verified (CUDA Toolkit, MSVC, CMake; a real kernel compiled and run, not just installers reporting success)
+- [x] Sequential CPU baseline, `ikj`-ordered, correctness-verified
+- [x] Naive CUDA kernel, correctness-verified against the CPU baseline
+- [x] Benchmark harness (kernel-only and end-to-end timing, GFLOPS, median-of-5)
+- [x] Nsight Compute profiling of the naive kernel *(identified L1/TEX pipe saturation as the real bottleneck; a planned coalesced-access kernel was skipped as a result. See Engineering approach.)*
+- [x] Shared-memory tiled kernel, correctness-verified (including partial-tile boundary handling), benchmarked at 1.31x to 2.35x over the naive kernel
+- [x] Nsight Compute profiling of the tiled kernel *(found the speedup comes from instruction-level efficiency, not reduced DRAM traffic. See Measured results.)*
+- [x] cuBLAS reference comparison, benchmarked and correctness-verified *(tiled kernel reaches 13.9% to 61.6% of cuBLAS throughput depending on size. See Measured results.)*
+- [x] Formal correctness test suite: zero matrices, identity matrices (both sides), and an explicit 1024x1024x1024 correctness check across all four implementations, 16 of 16 passing
+- [x] Nsight Systems timeline analysis *(confirmed why the benchmark's warm-up iteration matters, and quantified transfer-vs-compute cost. See Measured results.)*
+
+**V1 complete.** Everything above is implemented, correctness-verified, and either benchmarked or profiled, not aspirational. Possible stretch goals beyond V1 (FP16/mixed precision, Tensor Cores/WMMA, batched matmul, multi-GPU) are explicitly out of scope for now. Tensor Cores specifically aren't available on this project's development GPU (GTX 1650, no Tensor Core hardware), so that particular stretch goal would need different hardware to pursue honestly.
+
+## Repository structure
+
+```
+warpcore/
+  include/warpcore/     Shared headers (matmul interface, CUDA/cuBLAS error-checking, benchmark stats)
+  src/
+    cpu/                Sequential CPU baseline
+    cuda/               Naive, shared-memory tiled, and cuBLAS-wrapping kernels
+    benchmark/          Benchmark harness and Nsight Compute profiling target
+  tests/                Per-implementation smoke tests plus a shared edge-case suite (zero, identity, large; all four implementations)
+  results/              Benchmark output (CSV), the evidence behind every number in this README
+  CMakeLists.txt
+```
+
+## Local setup
+
+```powershell
+git clone https://github.com/KayBee1880/WarpCore.git
+cd WarpCore
+```
+
+Configure and build (Windows, Visual Studio 2022 plus CUDA 12.4):
+```powershell
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+cmake --build build --config Release
+```
+
+Run the correctness tests:
+```powershell
+.\build\Release\smoke_test_cpu.exe
+.\build\Release\smoke_test_naive_gpu.exe
+.\build\Release\smoke_test_tiled_gpu.exe
+.\build\Release\smoke_test_cublas_gpu.exe
+.\build\Release\test_edge_cases.exe
+```
+
+Run the benchmark (reproduces every number in [`results/benchmark_results.csv`](results/benchmark_results.csv)):
+```powershell
+.\build\Release\benchmark_matmul.exe
+```
+
+## License
+
+MIT, see [LICENSE](LICENSE).

@@ -1,0 +1,179 @@
+はじめに multi GPUで学習するためにpytorchのDistributedDataParallel(DDP)を使ってみたいと思います。 kaggleの自然言語コンペではhuggingfaceのtransformersを使い自然言語モデルをfine-tuningする...
+
+huggingface tutorial「Fine-tune a pretrained model」をpytorch DDPでやってみた #Python - Qiita
+1
+Go to list of users who liked
+0
+Share on X(Twitter)
+Share on Facebook
+Add to Hatena Bookmark
+more_horiz
+Delete article
+close
+Deleted articles cannot be recovered.
+Draft of this article would be also deleted.
+Are you sure you want to delete this article?
+CancelDeletedelete
+info
+More than 3 years have passed since last update.
+@oriki101
+huggingface tutorial「Fine-tune a pretrained model」をpytorch DDPでやってみた
+Python
+DeepLearning
+multiprocessing
+PyTorch
+1
+Last updated at 2023-02-06Posted at 2023-02-05
+はじめに
+multi GPUで学習するためにpytorchのDistributedDataParallel(DDP)を使ってみたいと思います。
+kaggleの自然言語コンペではhuggingfaceのtransformersを使い自然言語モデルをfine-tuningすることがよくあります。
+そこで、kaggleで使っていくことを考えて、huggingfaceのtutorialであるFine-tune a pretrained modelをmulti GPUでやっていきたいと思います。
+今回実行するプログラムはddp_trainingに保存しています。
+今回使ったdocker imageも公開しているのでオンプレで実行したい方は利用してください(kaggle_pytorch_docker)。
+1.データの準備
+データのダウンロード
+fine-tuning用のデータをロードします。
+利用するデータはYelp Revierwsです。
+```
+from datasets import load_dataset
+
+dataset = load_dataset("yelp_review_full")
+dataset['train'][0]
+```
+Pytorchで扱えるように変換
+テキスト情報をtokenizerを利用してトークン化します。
+また、学習時間短縮のためデータを一部のみを取り出します。
+```
+from transformers import AutoTokenizer
+tokenizer = AutoTokenizer.from_pretrained("bert-base-cased")
+
+def tokenize_function(examples):
+    return tokenizer(examples['text'], padding='max_length', truncation=True)
+
+tokenized_datasets = dataset.map(tokenize_function, batched=True)
+
+# text情報はモデルに入力しないため削除
+tokenized_datasets = tokenized_datasets.remove_columns(['text'])
+# モデルでは引数がlabelsであると仮定されているので、labelカラムの名前をlabelsに変更
+tokenized_datasets = tokenized_datasets.rename_column("label", "labels")
+# Pytorchに入力できるようにlistからtorchに変更
+tokenized_datasets.set_format('torch')
+# データ量が多いため一部のみ利用
+small_train_dataset = tokenized_datasets["train"].shuffle(seed=42).select(range(5000))
+```
+2.DDPを利用して学習
+本題のDDPを利用したmulti GPUでの学習に取り掛かります。
+DDPでの学習は公式のドキュメントやチュートリアルが公開されています。
+これらを参考にhuggingface tutorialであるFine-tune a pretrained modelを学習するための関数を作成しました。
+学習用の関数全体は以下のようになります(要素の詳細はさらに下に記載していきます)。
+```
+from torch.nn.parallel import DistributedDataParallel as DDP
+import torch.multiprocessing as mp
+import torch.distributed as dist
+from torch.utils.data.distributed import DistributedSampler
+
+def train(rank, world_size, small_train_dataset):
+    # refer to https://pytorch.org/docs/master/notes/ddp.html
+    # DDPの利用にはdist.init_process_groupで初期化する必要あり
+    dist.init_process_group("nccl", rank=rank, world_size=world_size)
+    # モデルの作成
+    model = AutoModelForSequenceClassification.from_pretrained("bert-base-cased", num_labels=5)
+    model = model.to(rank)
+    # DDP用のモデルの作成
+    model = DDP(model, device_ids=[rank])
+
+    #DDP用のサンプラーの作成
+    ## これを使うっことによりサンプルをプロセスごとにうまく配分してくれるらしい
+    train_sampler = DistributedSampler(small_train_dataset,num_replicas=world_size,rank=rank,shuffle=True)
+    train_loader = DataLoader(small_train_dataset,batch_size=32,shuffle=train_sampler is None,pin_memory=True,sampler=train_sampler)
+
+    ## optizerとschedulerの定義
+    optimizer = AdamW(model.parameters(), lr=5e-5)
+    num_epochs = 3
+    num_training_steps = num_epochs * len(train_loader) / world_size
+    lr_scheduler = get_scheduler(name='linear', optimizer=optimizer, num_warmup_steps=0, num_training_steps=num_training_steps)
+
+    #学習
+    progress_bar = tqdm(range(int(num_training_steps + 1)))
+    model.train()
+    for epoch in range(num_epochs):
+        # データの順序を帰るためにepochごとにset_epochをする必要あり
+        train_sampler.set_epoch(epoch)
+        for batch in train_loader:
+            batch = {k: v.to(rank) for k, v in batch.items()}
+            outputs = model(**batch)
+            loss = outputs.loss
+            loss.backward()
+
+            optimizer.step()
+            lr_scheduler.step()
+            optimizer.zero_grad()
+            progress_bar.update(1)
+```
+ここからはtrain関数内でDDPに関わる部分に関して見ていきます。
+```
+dist.init_process_group("nccl", rank=rank, world_size=world_size)
+```
+DDPの利用にはtorch.distributed(as dist)を初期化する必要あります。
+なぜDDPを利用するためにtorch.distributedの初期化が必要なのかを少し調べてみました。
+torch.distributedは公式ドキュメントによると、複数ノードでの並列処理のための機能を提供します。
+DDPはこの機能に基づきmulti GPUでの分線学習を提供しているため、初期化が必要となるみたいです
+```
+model = DDP(model, device_ids=[rank])
+```
+この処理でDDP用のモデルを作成します。
+rankは並列されたプロセスの番号(0~world_size-1まである)です。
+今回はrankと同じ番号のGPUにモデルを乗せるようにしています。
+```
+train_sampler = DistributedSampler(small_train_dataset,num_replicas=world_size,rank=rank,shuffle=True)
+train_loader = DataLoader(small_train_dataset,batch_size=32,shuffle=train_sampler is None,pin_memory=True,sampler=train_sampler)
+```
+データの読み込みをデータセットのサブセットに制限するサンプラーを作成します。
+このサンプラーによってプロセスごとにデータをうまく配分してくれます。
+作成したサンプラーをDataLoaderのサンプラーとして渡すことで元のデータセットのサブセットだけを読み出すことができるようになります。
+```
+train_sampler.set_epoch(epoch)
+```
+DataLoaderのイテレータを作成する前に、各エポックの先頭で set_epoch() メソッドを呼び出すことが、複数のエポックにわたってシャッフリングを適切に動作させるために必要です。
+これをしないと、常に同じ順序が使用されることになります。
+学習の実行
+```
+# DDPを利用するには環境変数MASTER_ADDRとMASTER_ADDRを設定する必要がある
+os.environ["MASTER_ADDR"] = "localhost"
+os.environ["MASTER_PORT"] = "29500"
+
+n_gpus = 4
+world_size = n_gpus
+mp.spawn(train,
+    args=(world_size,small_train_dataset,),
+    nprocs=world_size,
+    join=True)
+```
+mp.spawnは関数を実行する複数のプロセスを起動します。
+第一引数に実行する関数、argsに関数の引数、nprocsに並列で実行する数を指定します。
+参考
+公式ドキュメント以外に参考にしたものは下記のものです。
+とても参考になりました。
+pytorch DistributedDataPartallel事始め
+PyTorchでの分散学習時にはDistributedSamplerを指定することを忘れない！
+1
+Go to list of users who liked
+0
+comment0
+Go to list of comments
+Register as a new user and use Qiita more conveniently
+You get articles that match your needs
+You can efficiently read back useful information
+You can use dark theme
+What you can do with signing up
+Sign upLogin
+1
+Go to list of users who liked
+0
+more_horiz
+Delete article
+close
+Deleted articles cannot be recovered.
+Draft of this article would be also deleted.
+Are you sure you want to delete this article?
+CancelDeletedelete

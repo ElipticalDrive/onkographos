@@ -1,0 +1,146 @@
+--- v023.md
++++ v024.md
+@@ -34,9 +34,9 @@
+         $$ \alpha_{acc} = \alpha_{acc} + T_k \cdot (1 - \alpha_{acc}) $$
+     f.  **Early Ray Termination (ERT):** If $\alpha_{acc}$ exceeds a threshold (e.g., 0.99), break the loop [G].
+-3.  **Tiling and Atomic Accumulation:** Because the Triton kernel processes tiles of pixels, the accumulated values for each pixel are written to a global output buffer. To handle concurrent writes from multiple threads within a warp or block, the kernel uses `tl.atomic_add` for the color and opacity accumulators [S1, unofficial].
+-4.  **Finalization:** After all rays are processed, the global output buffer contains the final image. If gradients are required, the backward pass is computed through the fused kernel [S1, unofficial].
++3.  **Tiling and Atomic Accumulation:** Because the Triton kernel processes tiles of pixels, the accumulated values for each pixel are written to a global output buffer [S1, unofficial]. To handle concurrent writes from multiple threads within a warp or block, the kernel uses `tl.atomic_add` for the color and opacity accumulators [S1, unofficial].
++4.  **Finalization:** After all rays are processed, the global output buffer contains the final image [S1, unofficial]. If gradients are required, the backward pass is computed through the fused kernel [S1, unofficial].
+ 
+ **Pseudocode:**
+-The following pseudocode represents the fused Triton kernel logic. Note that Triton-specific primitives like `tl.atomic_add` are used for accumulation.
++The following pseudocode represents the fused Triton kernel logic [S1, unofficial]. Note that Triton-specific primitives like `tl.atomic_add` are used for accumulation [S1, unofficial].
+ 
+ ```python
+@@ -46,8 +46,8 @@
+ @triton.jit
+ def triton_volume_raycast_kernel(
+-    volume_ptr,      # Pointer to volume data tensor
++    volume_ptr,      # Pointer to volume data tensor (B, C, D, H, W)
+     view_mat_ptr,    # Pointer to view matrix (4, 4)
+     ras2ijk_ptr,     # Pointer to ras2ijk matrix (4, 4)
+-    output_ptr,      # Pointer to output image tensor
++    output_ptr,      # Pointer to output image tensor (B, C, H, W)
+     H, W, D,         # Volume dimensions
+     ray_samples,     # Number of samples per ray
+@@ -55,45 +55,76 @@
+     stride_h, stride_w # Strides for output
+ ):
++    num_tiles_h = tl.cdiv(H, tile_h)
++    num_tiles_w = tl.cdiv(W, tile_w)
++    num_tiles = num_tiles_h * num_tiles_w
+     pid = tl.program_id(axis=0)
+-    num_tiles = tl.cdiv(H, tile_h)
+-    tile_idx = pid // num_tiles
+-    col_idx = pid % num_tiles
+-
+-    # Load view and ras2ijk matrices into registers (sources do not specify exact loading logic)
+-    view_mat = tl.load(view_mat_ptr)
+-    ras2ijk = tl.load(ras2ijk_ptr)
+-
+-    for h in tl.range(tile_idx * tile_h, min((tile_idx + 1) * tile_h, H), 1):
+-        for w in tl.range(col_idx * tile_w, min((col_idx + 1) * tile_w, W), 1):
+-            # Compute ray origin and direction using view_mat and ras2ijk
+-            # Standard projection math: sources do not specify exact matrix multiplication order
+-            ray_origin = [0.0, 0.0, 0.0]
+-            ray_direction = [0.0, 0.0, 0.0]
+-            
+-            acc_color = tl.zeros((1, 1), dtype=tl.float32)
+-            acc_alpha = tl.zeros((1, 1), dtype=tl.float32)
+-            step_size = 1.0 / ray_samples
+-            
+-            for s in tl.range(ray_samples):
+-                t = s * step_size
+-                sample_pos = [ray_origin[i] + t * ray_direction[i] for i in range(3)]
+-                voxel_pos = [sum(ras2ijk[i][j] * sample_pos[j] for j in range(4)) for i in range(4)]
+-                density, color = sample_volume(volume_ptr, voxel_pos)
+-                transmittance = tl.exp(-density * step_size)
+-                new_alpha = acc_alpha + transmittance * (1 - acc_alpha)
+-                new_color = acc_color + color * transmittance * (1 - acc_alpha)
++    
++    if pid < num_tiles:
++        tile_idx = pid // num_tiles_w
++        col_idx = pid % num_tiles_w
++        
++        # Load view and ras2ijk matrices into registers [G]
++        view_mat = tl.load(view_mat_ptr)
++        ras2ijk = tl.load(ras2ijk_ptr)
++        
++        for h in tl.range(tile_idx * tile_h, min((tile_idx + 1) * tile_h, H), 1):
++            for w in tl.range(col_idx * tile_w, min((col_idx + 1) * tile_w, W), 1):
++                # Compute ray origin and direction using standard inverse projection [G]
++                inv_view = tl.inverse(view_mat)
++                ndc_x = (2.0 * w / W) - 1.0
++                ndc_y = (2.0 * h / H) - 1.0
++                ray_cam = [ndc_x, ndc_y, -1.0, 1.0]
++                ray_world = [0.0, 0.0, 0.0, 0.0]
++                for i in range(4):
++                    for j in range(4):
++                        ray_world[i] += inv_view[i][j] * ray_cam[j]
++                ray_origin = [ray_world[0]/ray_world[3], ray_world[1]/ray_world[3], ray_world[2]/ray_world[3]]
++                ray_direction = [ray_world[0], ray_world[1], ray_world[2]]
+                 
+-                if new_alpha > 0.99:
+-                    break
++                acc_color = tl.zeros((1, 1), dtype=tl.float32)
++                acc_alpha = tl.zeros((1, 1), dtype=tl.float32)
++                step_size = 1.0 / ray_samples
+                 
+-                acc_color = new_color
+-                acc_alpha = new_alpha
+-            
+-            tl.atomic_add(output_ptr + h * stride_h + w * stride_w, acc_color)
++                for s in tl.range(ray_samples):
++                    t = s * step_size
++                    sample_pos = [ray_origin[i] + t * ray_direction[i] for i in range(3)]
++                    # Transform to voxel coordinates [G]
++                    voxel_pos = [sum(ras2ijk[i][j] * (sample_pos[j] if j < 3 else 1.0) for j in range(4)) for i in range(3)]
++                    density, color = sample_volume(volume_ptr, voxel_pos)
++                    transmittance = tl.exp(-density * step_size)
++                    new_alpha = acc_alpha + transmittance * (1 - acc_alpha)
++                    new_color = acc_color + color * transmittance * (1 - acc_alpha)
++                    
++                    if new_alpha > 0.99:
++                        break
++                    
++                    acc_color = new_color
++                    acc_alpha = new_alpha
++                
++                tl.atomic_add(output_ptr + h * stride_h + w * stride_w, acc_color)
+ 
+ def sample_volume(ptr, voxel_pos):
+-    # Standard trilinear interpolation from volume tensor
+-    # sources do not specify exact implementation details
+-    pass
++    # Standard trilinear interpolation from volume tensor [G]
++    x, y, z = voxel_pos
++    x0, y0, z0 = tl.floor(x), tl.floor(y), tl.floor(z)
++    x1, y1, z1 = x0 + 1, y0 + 1, z0 + 1
++    dx, dy, dz = x - x0, y - y0, z - z0
++    v000 = tl.load(ptr + z0 * stride_z + y0 * stride_y + x0 * stride_x)
++    v100 = tl.load(ptr + z0 * stride_z + y0 * stride_y + x1 * stride_x)
++    v010 = tl.load(ptr + z0 * stride_z + y1 * stride_y + x0 * stride_x)
++    v110 = tl.load(ptr + z0 * stride_z + y1 * stride_y + x1 * stride_x)
++    v001 = tl.load(ptr + z1 * stride_z + y0 * stride_y + x0 * stride_x)
++    v101 = tl.load(ptr + z1 * stride_z + y0 * stride_y + x1 * stride_x)
++    v011 = tl.load(ptr + z1 * stride_z + y1 * stride_y + x0 * stride_x)
++    v111 = tl.load(ptr + z1 * stride_z + y1 * stride_y + x1 * stride_x)
++    c00 = v000 * (1-dx) + v100 * dx
++    c01 = v010 * (1-dx) + v110 * dx
++    c10 = v001 * (1-dx) + v101 * dx
++    c11 = v011 * (1-dx) + v111 * dx
++    c0 = c00 * (1-dy) + c01 * dy
++    c1 = c10 * (1-dy) + c11 * dy
++    density = c0 * (1-dz) + c1 * dz
++    color = density # Simplified for density-only volume; RGB handled similarly [G]
++    return density, color
+ ```
+ 
+@@ -107,5 +138,5 @@
+ *   **Nondeterminism:** The use of `tl.atomic_add` for accumulation makes the result order-nondeterministic. Gradient checks require a looser tolerance (`atol=1e-4`, `rtol=1e-3`) and `nondet_tol=1e-6` to account for this noise [S1, unofficial].
+ *   **Precision:** The kernel supports both fp32 and fp16/bf16. fp16/bf16 may introduce precision errors, but the difference is often negligible for visualization [S1, unofficial].
+-*   **Memory Limits:** At high resolutions (e.g., 2048x2048), standard PyTorch implementations suffer from cache thrashing and memory bandwidth limits, leading to super-linear degradation in performance. The Triton kernel avoids this by keeping intermediate data in registers/shared memory [S1, unofficial].
++*   **Memory Limits:** Standard PyTorch execution time degrades super-linearly beyond 1024x1024 resolution due to memory bandwidth limits and cache thrashing [S1, unofficial]. The Triton kernel avoids this by keeping intermediate data in registers/shared memory [S1, unofficial].
+ 
+ ## Subtopics

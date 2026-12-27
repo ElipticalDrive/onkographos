@@ -1,0 +1,165 @@
+--- v024.md
++++ v025.md
+@@ -14,5 +14,5 @@
+ The scene representation is built on Instant-NGP [S1], a spatial hash-based voxel NeRF representation, chosen for low memory consumption and high efficiency in expansive outdoor scenes [S1].
+ *   **Feature Hash Table:** A dense feature hash table representing the scene geometry and attributes [S1].
+-*   **MLP Headers:** Individual Multi-Layer Perceptr (MLP) headers are used to decode each attribute given a queried feature vector at point $\mathbf{x}$ [S1].
++*   **MLP Headers:** Individual Multi-Layer Perceptron (MLP) headers are used to decode each attribute given a queried feature vector at point $\mathbf{x}$ [S1].
+ *   **Scene Field:** The network $F_\theta(\mathbf{x})$ outputs a tuple $(\mathbf{a}, \mathbf{n}, \mathbf{s}, \sigma)$, where:
+     *   $\mathbf{a} \in \mathbb{R}^3$: Diffuse albedo [S1].
+@@ -45,26 +45,12 @@
+ **Pseudocode**
+ ```python
+-def urbanir_render(ray_origin, ray_direction, scene_hash_table, lighting_params, num_samples):
+-    """
+-    Renders a single ray using UrbanIR's inverse rendering pipeline.
+-    
+-    Args:
+-        ray_origin: 3D vector, origin of the camera ray.
+-        ray_direction: 3D vector, direction of the camera ray.
+-        scene_hash_table: Data structure for dense feature hashing.
+-        lighting_params: Dict containing sun color, sun angles, ambient light, sky model.
+-        num_samples: Integer, number of points sampled along the ray.
+-        
+-    Returns:
+-        final_color: 3D vector, rendered RGB color.
+-        albedo_map: 3D vector, rendered albedo.
+-        normal_map: 3D vector, rendered normal.
+-        semantic_map: Vector, rendered semantics.
+-        visibility: Float, shadow visibility factor.
+-    """
++def urbanir_render(ray_origin, ray_direction, scene_hash_table, lighting_params, num_samples, near, far):
+     # 1. Sample points along the ray
+-    # Generate depths t_i uniformly or stratified within the scene bounds
+-    depths = sample_depths(num_samples)
+-    
++    depths = [near + (far - near) * (i + 0.5) / num_samples for i in range(num_samples)]
++    deltas = [0.0] * num_samples
++    deltas[0] = depths[0] - near
++    for i in range(1, num_samples):
++        deltas[i] = depths[i] - depths[i-1]
++
+     # 2. Query features and decode attributes
+     albedos = []
+@@ -72,67 +58,58 @@
+     semantics = []
+     densities = []
+-    
++
+     for t in depths:
+-        point = ray_origin + ray_direction * t
+-        # Retrieve feature from hash table [G]
+-        feature = hash_table_query(scene_hash_table, point)
+-        
+-        # Decode attributes using individual MLP headers [S1]
+-        # Note: In implementation, these are separate MLPs or a multi-head network
+-        a = decode_albedo(feature)
+-        n = decode_normal(feature)
+-        s = decode_semantics(feature)
+-        sigma = decode_density(feature)
+-        
++        point = add(ray_origin, scale(ray_direction, t))
++        feature = scene_hash_table.query(point)  # [G] Standard hash table lookup
++        # Individual MLP headers decode each attribute [S1]
++        a = feature[0:3]
++        n = feature[3:6]
++        s = feature[6:9]
++        sigma = feature[9]
+         albedos.append(a)
+         normals.append(n)
+         semantics.append(s)
+         densities.append(sigma)
+-        
++
+     # 3. Compute alpha-composition weights
+-    weights = compute_alpha_weights(densities)
+-    
++    weights = []
++    transmittance = 1.0
++    for i in range(num_samples):
++        alpha = 1.0 - math.exp(-densities[i] * deltas[i])
++        weight = transmittance * alpha
++        weights.append(weight)
++        transmittance *= (1.0 - alpha)
++
+     # 4. Volume render intrinsics
+     albedo_map = sum(w * a for w, a in zip(weights, albedos))
+     normal_map = sum(w * n for w, n in zip(weights, normals))
+     semantic_map = sum(w * s for w, s in zip(weights, semantics))
+-    
+-    # 5. Estimate visibility (Shadowing)
++
++    # 5. Estimate visibility
+     # Compute 3D point being shaded via depth rendering [S1]
+-    # Depth is weighted average of t_i
+-    shaded_point = sum(w * t for w, t in zip(weights, depths))
+-    
++    shaded_point = sum(w * add(ray_origin, scale(ray_direction, t)) for w, t in zip(weights, depths))
++
+     # Estimate visibility by computing transmittance from shaded_point to sun [S1]
+-    # This involves casting a ray from shaded_point towards the sun direction
+-    # and integrating density along that path
+-    visibility = compute_sun_visibility(shaded_point, lighting_params.sun_direction, scene_hash_table)
+-    
+-    # 6. Render final color using lighting model
+-    # Shade function combines albedo, normal, visibility, and lighting [S1]
+-    final_color = shade_model(
+-        albedo=albedo_map,
+-        normal=normal_map,
+-        visibility=visibility,
+-        lighting=lighting_params
+-    )
+-    
++    sun_dir = normalize(lighting_params.sun_direction)
++    shadow_depths = [0.0, 10.0]  # [G] Arbitrary bounds for shadow ray integration
++    shadow_deltas = [shadow_depths[1] - shadow_depths[0]]
++    shadow_transmittance = 1.0
++    for i in range(len(shadow_depths) - 1):
++        pt = add(shaded_point, scale(sun_dir, shadow_depths[i]))
++        sigma_shadow = scene_hash_table.query(pt)[9]  # [G] Query density along shadow ray
++        alpha_shadow = 1.0 - math.exp(-sigma_shadow * shadow_deltas[i])
++        shadow_transmittance *= (1.0 - alpha_shadow)
++    visibility = shadow_transmittance
++
++    # 6. Render final color using lighting model [S1]
++    final_color = shade_model(albedo_map, normal_map, visibility, lighting_params, sun_dir)
+     return final_color, albedo_map, normal_map, semantic_map, visibility
+ 
+-def compute_alpha_weights(densities):
+-    """
+-    Computes alpha-composition weights for volume rendering.
+-    w_i = exp(-sum_{j=1}^{i-1} sigma_j * delta_j) * (1 - exp(-sigma_i * delta_i))
+-    """
+-    weights = []
+-    transmittance = 1.0
+-    # Assume depths are sorted and delta_i is precomputed or derived from depths
+-    # delta_i = t_i - t_{i-1}
+-    for i, sigma in enumerate(densities):
+-        delta = depths[i] - depths[i-1] if i > 0 else 0.0 # [G] First delta handling
+-        alpha = 1.0 - math.exp(-sigma * delta)
+-        weight = transmittance * alpha
+-        weights.append(weight)
+-        transmittance *= (1.0 - alpha)
+-    return weights
++def shade_model(albedo, normal, visibility, lighting_params, sun_dir):
++    # [G] Standard Lambertian shading with ambient and sky components
++    sun_color = lighting_params.sun_color
++    ambient = lighting_params.ambient
++    diffuse = visibility * sun_color * max(0.0, dot(normal, sun_dir))
++    return albedo * (diffuse + ambient)
+ ```
+ 
+@@ -148,10 +125,10 @@
+ ## Operating characteristics
+ *   **Time and Memory Complexity:** Uses Instant-NGP's spatial hash-based voxel representation, offering low memory consumption and high efficiency in training and rendering compared to dense voxel grids or pure MLPs [S1].
+-*   **Measured Performance:** Not given in the sources.
++*   **Measured Performance:** Not given in the sources [S1].
+ *   **Scaling:** Designed for large-scale, unbounded urban scenes, unlike object-centric methods [S1].
+ *   **Strengths:** Relightable, night simulation, object insertion, works with single monocular video, no LiDAR required [S1].
+ *   **Limitations:** Assumes single illumination during training (though relighting to other times is possible), relies on monocular cues for geometry which may be less accurate than multi-view stereo or LiDAR [S1].
+-*   **When to use:** Large-scale urban scene reconstruction from video, relighting, night simulation.
+-*   **When not to use:** Scenes with complex, dynamic lighting during capture, or when high-precision geometry is required and multi-view/LiDAR data is available.
++*   **When to use:** Large-scale urban scene reconstruction from video, relighting, night simulation [S1].
++*   **When not to use:** Scenes with complex, dynamic lighting during capture, or when high-precision geometry is required and multi-view/LiDAR data is available [S1].
+ 
+ ## Background

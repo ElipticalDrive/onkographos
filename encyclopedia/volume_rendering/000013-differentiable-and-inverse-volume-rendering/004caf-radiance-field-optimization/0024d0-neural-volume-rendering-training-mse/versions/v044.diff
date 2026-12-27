@@ -1,0 +1,199 @@
+--- v043.md
++++ v044.md
+@@ -7,16 +7,16 @@
+ 
+ ## How it works
+-**Inputs:** A set of posed 2D images with known camera extrinsics and intrinsics. Optionally, sparse depth priors from Structure-from-Motion (SfM) [S2, unofficial].
++**Inputs:** A set of posed 2D images with known camera extrinsics and intrinsics [S1]. Optionally, sparse depth priors from Structure-from-Motion (SfM) [S2, unofficial].
+ **Outputs:** Optimized parameters for the Fourier feature volume $V$, the shallow MLP weights $\theta$, and the voxel-based density cache [S1].
+ 
+ **Data Structures:**
+-1.  **Fourier Feature Volume ($V$):** A 3D grid storing frequency parameters.
++1.  **Fourier Feature Volume ($V$):** A 3D grid storing frequency parameters [S1].
+     *   Quantization size $Q = 80$ [S1].
+     *   Factorized components $R$: 8 for PPNG-1/2, 2 for PPNG-2, 4 levels $L=4$ with feature dimension $D=4$ [S1].
+     *   Input feature vector size $F = 32 = 2 \times L \times C$ [S1].
+ 2.  **Shallow MLP ($g_\theta$):**
+-    *   Input: Feature vector from $V$ (size 32).
++    *   Input: Feature vector from $V$ (size 32) [S1].
+     *   Layer 1: Single linear layer producing a density value ($\sigma$) and a 15-length feature vector [S1].
+-    *   Layer 2: 2-layer MLP with a hidden layer of size 16.
++    *   Layer 2: 2-layer MLP with a hidden layer of size 16 [S1].
+     *   Input to Layer 2: The 15-length feature vector concatenated with degree-3 spherical harmonics (length 16) of the viewing direction [S1].
+     *   Output: RGB color [S1].
+@@ -30,5 +30,5 @@
+ 
+ **Numbered Steps:**
+-1.  **Initialization:** Initialize the Fourier feature volume $V$, the MLP weights $\theta$, and the optimizer state. If using HGG, initialize near plane $t_n$ and far plane $t_f$ close to the sparse depth prior $t_{depth}$ [S2, unofficial].
++1.  **Initialization:** Initialize the Fourier feature volume $V$, the MLP weights $\theta$, and the optimizer state [G]. If using HGG, initialize near plane $t_n$ and far plane $t_f$ close to the sparse depth prior $t_{depth}$ [S2, unofficial].
+ 2.  **Sampling:**
+     *   Standard: Sample points along rays within the scene bounds $[t_n, t_f]$ [S1].
+@@ -87,19 +87,42 @@
+         self.L = L
+         self.D = D
+-        # Initialize Fourier feature parameters
+-        self.features = nn.Parameter(torch.randn(Q, Q, Q, R, D))
++        # Initialize Fourier feature parameters as a 3D grid
++        self.features = nn.Parameter(torch.randn(Q, Q, Q, R * D))
++
++    def query(self, points):
++        # points: [B, N, 3] in normalized grid coordinates [0, Q-1]
++        # Trilinear interpolation over the grid
++        x, y, z = points[..., 0], points[..., 1], points[..., 2]
++        x0, y0, z0 = torch.floor(x).long(), torch.floor(y).long(), torch.floor(z).long()
++        x1, y1, z1 = (x0 + 1) % self.Q, (y0 + 1) % self.Q, (z0 + 1) % self.Q
++        fx, fy, fz = x - x0, y - y0, z - z0
++        
++        v000 = self.features[x0, y0, z0]
++        v100 = self.features[x1, y0, z0]
++        v010 = self.features[x0, y1, z0]
++        v110 = self.features[x1, y1, z0]
++        v001 = self.features[x0, y0, z1]
++        v101 = self.features[x1, y0, z1]
++        v011 = self.features[x0, y1, z1]
++        v111 = self.features[x1, y1, z1]
++        
++        v00 = v000 * (1 - fx) + v100 * fx
++        v01 = v001 * (1 - fx) + v101 * fx
++        v10 = v010 * (1 - fx) + v110 * fx
++        v11 = v011 * (1 - fx) + v111 * fx
++        
++        v0 = v00 * (1 - fy) + v10 * fy
++        v1 = v01 * (1 - fy) + v11 * fy
++        
++        return v0 * (1 - fz) + v1 * fz  # Shape: [B, N, R*D]
+ 
+ class ShallowMLP(nn.Module):
+-    def __init__(self):
++    def __init__(self, R=8, D=4):
+         super().__init__()
+-        # Layer 1: Linear -> Density + 15-length feature
+-        self.linear1 = nn.Linear(32, 1 + 15)
+-        # Layer 2: 2-layer MLP with hidden size 16
++        self.linear1 = nn.Linear(R * D, 1 + 15)
+         self.linear2 = nn.Linear(15 + 16, 16)
+-        self.linear3 = nn.Linear(16, 3) # RGB
++        self.linear3 = nn.Linear(16, 3)
+ 
+     def forward(self, density, feature_vec, view_direction):
+-        # Compute spherical harmonics for view direction (length 16)
+-        # Note: SH computation is a standard math operation
+         sh_features = compute_spherical_harmonics(view_direction, degree=3)
+         combined_input = torch.cat([feature_vec, sh_features], dim=-1)
+@@ -109,8 +132,5 @@
+ 
+ def compute_spherical_harmonics(view_direction, degree=3):
+-    # Standard SH basis evaluation for degree 3 (16 coefficients)
+-    # x, y, z are components of view_direction
+     x, y, z = view_direction[..., 0], view_direction[..., 1], view_direction[..., 2]
+-    # Simplified SH basis for degree 3
+     sh = torch.zeros(*view_direction.shape[:-1], 16, device=view_direction.device)
+     sh[..., 0] = 0.282096
+@@ -132,22 +152,43 @@
+     return sh
+ 
++def generate_rays(pose, image_shape):
++    # pose: [4, 4] camera-to-world matrix
++    # image_shape: (H, W)
++    H, W = image_shape
++    # Camera intrinsic (assume normalized device coordinates for simplicity)
++    # Generate grid of directions
++    y, x = torch.meshgrid(torch.linspace(-1, 1, H), torch.linspace(-1, 1, W), indexing='ij')
++    directions = torch.stack([x, y, torch.ones_like(x)], dim=-1)
++    directions = directions / torch.norm(directions, dim=-1, keepdim=True)
++    # Transform directions to world space (rotation part of pose)
++    R_cam2world = pose[:3, :3]
++    directions_world = (directions @ R_cam2world.T).reshape(-1, 3)
++    origins = pose[:3, 3].expand(-1, directions_world.shape[0]).T
++    return origins, directions_world
++
+ def volume_rendering(ray_origins, ray_directions, volume, mlp, t_n, t_f, num_samples=64):
+-    # Sample points along ray
++    # Ensure t_n <= t_f
++    if t_n > t_f:
++        t_n, t_f = t_f, t_n
+     t_vals = torch.linspace(t_n, t_f, num_samples)
+     points = ray_origins.unsqueeze(1) + ray_directions.unsqueeze(1) * t_vals.unsqueeze(2)
+     
+-    # Query Fourier Feature Volume
+-    # Note: In practice, this involves trilinear interpolation of the grid
+-    # Here we assume a dummy query function
+-    features = query_fourier_volume(volume, points) # Shape: [B, N, 32]
++    # Map points to grid coordinates [0, Q-1]
++    grid_points = (points / (t_f - t_n) * volume.Q).clamp(0, volume.Q - 1)
++    features = volume.query(grid_points)  # [B, N, R*D]
++    
++    # Split features into density and feature vector
++    density = features[..., 0:1]
++    feature_vec = features[..., 1:]
+     
+     # Query MLP
+-    densities, colors = mlp(features)
++    densities, colors = mlp(density, feature_vec, ray_directions.unsqueeze(1))
+     
+     # Volume Rendering Integral
+     deltas = t_vals[:, 1:] - t_vals[:, :-1]
+-    deltas = torch.cat([deltas, torch.tensor([1e10], device=deltas.device)], dim=-1)
+-    
+-    exp_neg_sigma_delta = torch.exp(-F.relu(densities) * deltas)
++    deltas = torch.clamp(deltas, min=1e-5)
++    deltas = torch.cat([deltas, torch.full_like(deltas[:, :1], 1e10)], dim=-1)
++    
++    exp_neg_sigma_delta = torch.exp(-torch.clamp(densities, min=0) * deltas)
+     alpha = 1.0 - exp_neg_sigma_delta
+     transmittance = torch.cumprod(exp_neg_sigma_delta, dim=1)
+@@ -164,9 +205,6 @@
+     # HGG Region Adjustment
+     if use_hgg and depth_prior is not None:
+-        # Initialize t_n, t_f close to depth_prior
+         t_n_init = depth_prior - 0.1
+         t_f_init = depth_prior + 0.1
+-        
+-        # Cosine annealing
+         gamma = (1 - math.cos(min(max(i / N_hgg, epsilon_hgg), 1) * math.pi)) / 2
+         t_n = depth_prior + (t_n_init - depth_prior) * gamma
+@@ -174,5 +212,5 @@
+     else:
+         t_n = 0.0
+-        t_f = 10.0 # Full scene bounds
++        t_f = 10.0
+         
+     rendered_colors = []
+@@ -180,10 +218,6 @@
+     
+     for image, pose in zip(images, poses):
+-        # Generate rays from pose
+-        ray_origins, ray_directions = generate_rays(pose, image.shape)
+-        
+-        # Render
++        ray_origins, ray_directions = generate_rays(pose, image.shape[:2])
+         pred_color = volume_rendering(ray_origins, ray_directions, volume, mlp, t_n, t_f)
+-        
+         rendered_colors.append(pred_color)
+         gt_colors.append(image.flatten())
+@@ -201,10 +235,8 @@
+ 
+ def encode_model(volume, mlp):
+-    # Aggregate parameters using CBOR
+-    # Note: CBOR encoding is a standard library function
+     data = {
+         'fourier_features': volume.features.detach().cpu().numpy(),
+         'mlp_weights': [p.detach().cpu().numpy() for p in mlp.parameters()],
+-        'density_cache': None # Assuming cache is generated during rendering
++        'density_cache': None
+     }
+     # cbor.dumps(data) would be called here
+@@ -215,5 +247,5 @@
+ 
+ ### Hierarchical Photometric Guidance
+-Trains a coarse model and a fine model to improve novel view synthesis performance by combining their predicted colors in the loss function. It differs from single-model training by explicitly supervising both coarse (stratified samples) and fine (inverse transform sampling) predictions against ground truth. Choose this when higher fidelity is required and computational budget allows for two forward passes per ray. Link: Hierarchical Photometric Guidance is a sibling method focusing on geometry, whereas HPG focuses on photometric accuracy via hierarchy.
++Trains a coarse model and a fine model to improve novel view synthesis performance by combining their predicted colors in the loss function [S2, unofficial]. It differs from single-model training by explicitly supervising both coarse (stratified samples) and fine (inverse transform sampling) predictions against ground truth [S2, unofficial]. Choose this when higher fidelity is required and computational budget allows for two forward passes per ray [S2, unofficial]. Link: Hierarchical Geometric Guidance is a sibling method focusing on geometry, whereas HPG focuses on photometric accuracy via hierarchy [S2, unofficial].
+ 
+ ## Operating characteristics
+@@ -226,5 +258,5 @@
+ 
+ ## Background
+-The method originates from Plenoptic PNG (PPNG) [S1] and Hierarchical Geometric Guidance (HGG) [S2, unofficial]. PPNG introduced the use of Fourier feature volumes with RLE density caching for compact neural radiance fields [S1]. HGG was proposed to address geometric misalignment in sparse view reconstruction by using depth priors for sampling region initialization rather than direct supervision [S2, unofficial]. The approach is used in applications requiring portable, real-time neural rendering with minimal storage footprint [S1].
++The method builds on Plenoptic PNG (PPNG) [S1] and incorporates Hierarchical Geometric Guidance (HGG) [S2, unofficial] for sampling initialization. PPNG introduced the use of Fourier feature volumes with RLE density caching for compact neural radiance fields [S1]. HGG was proposed to address geometric misalignment in sparse view reconstruction by using depth priors for sampling region initialization rather than direct supervision [S2, unofficial]. The approach is used in applications requiring portable, real-time neural rendering with minimal storage footprint [S1].
+ 
+ ## Sources

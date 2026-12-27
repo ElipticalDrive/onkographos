@@ -1,0 +1,150 @@
+--- v013.md
++++ v014.md
+@@ -4,21 +4,13 @@
+ 
+ ## Overview
+-Hard Voxelization (Deterministic) converts a 3D point cloud into a fixed-size sparse voxel grid by mapping each point to a discrete cell based on a user-defined bounding box and voxel size, ensuring bit-identical output across runs [S1][S7, unofficial]. Unlike non-deterministic variants that use atomic operations for aggregation, this method guarantees reproducibility by using stable sorting or `at::unique_dim` to identify unique voxel coordinates and preserve the precedence of earlier points when capacity limits are exceeded [S7, unofficial]. It is used in 3D object detection pipelines (e.g., mmdet3d, MapTR) where consistent feature aggregation is critical [S4, S7, unofficial].
++Hard Voxelization (Deterministic) converts a 3D point cloud into a fixed-size sparse voxel grid by mapping each point to a discrete cell based on a user-defined bounding box and voxel size, ensuring bit-identical output across runs [S1][S7, unofficial]. It differs from non-deterministic variants by using stable sorting or `at::unique_dim` to identify unique voxel coordinates and preserve point precedence when capacity limits are exceeded, rather than relying on atomic operations [S7, unofficial]. It is widely used in 3D object detection pipelines where reproducible feature aggregation is critical [S4, S7, unofficial].
+ 
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Input:** A point cloud tensor `points` of shape $(N, C)$, where $N$ is the number of points and $C$ includes coordinates $(x, y, z)$ and optional features (e.g., intensity, ring index) [S2, S4, unofficial].
+-*   **Parameters:**
+-    *   `voxel_size`: $[v_x, v_y, v_z]$, physical size of each voxel [S4, unofficial].
+-    *   `point_cloud_range`: $[x_{min}, y_{min}, z_{min}, x_{max}, y_{max}, z_{max}]$, bounding box of the grid [S4, unofficial].
+-    *   `max_num_points`: Maximum points allowed per voxel (e.g., 10) [S4, unofficial].
+-    *   `max_voxels`: Maximum number of non-empty voxels in the output (e.g., 120,000) [S4, unofficial].
+-*   **Outputs:**
+-    *   `voxels`: Tensor of shape $(M, \text{max\_num\_points}, C)$, containing aggregated features for $M$ valid voxels [S7, unofficial].
+-    *   `coors`: Tensor of shape $(M, 3)$ or $(M, 4)$, containing voxel indices $(i, j, k)$ and optionally batch index [S7, unofficial].
+-    *   `num_points_per_voxel`: Tensor of shape $(M)$, count of points in each voxel [S7, unofficial].
++*   **Input:** A point cloud tensor `points` of shape $(N, C)$, where $N$ is the number of points and $C \ge 3$ includes coordinates $(x, y, z)$ and optional features (e.g., intensity, ring index) [S2, S4, unofficial].
++*   **Outputs:** `voxels` tensor of shape $(M, \text{max\_num\_points}, C)$ containing aggregated features for $M$ valid voxels [S7, unofficial]; `coors` tensor of shape $(M, 3)$ or $(M, 4)$ storing voxel indices $(i, j, k)$ and optionally a batch index [S7, unofficial]; `num_points_per_voxel` tensor of shape $(M)$ storing the point count per voxel [S7, unofficial].
+ 
+ **Data Structures:**
+-*   **Hash Table:** A device buffer `hash_table` of size `max_points * 4` initialized to `UINT32_MAX` (`0xff`) to track occupied voxel slots during collision resolution [S2, unofficial].
++*   **Hash Table:** A device buffer `hash_table` of size `param.max_points * 2 * 2 * sizeof(unsigned int)` initialized to `UINT32_MAX` (`0xff`) to track occupied voxel slots during collision resolution [S2, unofficial].
+ *   **Temporary Feature Buffer:** `voxels_temp` of size `max_voxels * max_num_points * num_feature` initialized to `0xff` [S2, unofficial].
+ *   **Voxel Counters:** `d_voxel_num` (size `max_voxels`) and `d_real_num_voxels` (scalar) to track active voxels [S2, unofficial].
+@@ -26,43 +18,28 @@
+ 
+ **Algorithm Steps:**
++1.  **Initialization & Bounding Box Alignment:** Allocate device memory for `hash_table`, `voxels_temp`, `d_voxel_num`, `d_voxel_indices`, `d_voxel_features`, `d_real_num_voxels`, and host buffer `h_real_num_voxels` [S2, unofficial]. Initialize `hash_table` to `0xff` and counters (`d_voxel_num`, `d_real_num_voxels`) to 0 [S2, unofficial]. Adjust the bounding box to align with voxel grid boundaries while ensuring it fully covers the point cloud (ZBBox adjustment) [S1][S12].
++2.  **Coordinate Quantization:** For each point $p$ with coordinates $(x, y, z)$, compute voxel indices using floor division relative to the bounding box origin [S1]. Filter out-of-bounds points by mapping them to invalid coordinates (e.g., $(-1, -1, -1)$) before unique operations [S7, unofficial].
++3.  **Deterministic Unique Identification & Mapping:** Use stable sorting or `at::unique_dim` on the computed voxel coordinates to find unique voxel indices [S7, unofficial]. Generate an inverse mapping array that maps each original point index to its corresponding unique voxel index [S7, unofficial]. This ensures the order of voxels in the output `coors` tensor is stable and reproducible [S7, unofficial].
++4.  **Feature Aggregation:** Aggregate features for all points assigned to each unique voxel [G]. Apply scaled-mean reduction for numerical stability: find the maximum absolute feature value `maxima`, normalize features by dividing by `maxima`, accumulate, divide by the point count, and rescale by multiplying by `maxima` [G]. Skip empty voxels (`valid_points_num <= 0`) to avoid division by zero [S2, unofficial].
++5.  **Capacity Limits Enforcement:** Enforce `max_num_points` per voxel and `max_voxels` total [S3, S7, unofficial]. Determinism requires retaining the "first" voxels and points according to the stable sort order when limits are exceeded [S3, S7, unofficial].
+ 
+-1.  **Initialization & Bounding Box Alignment:**
+-    *   Allocate device memory for `hash_table`, `voxels_temp`, `d_voxel_num`, `d_voxel_indices`, `d_voxel_features`, `d_real_num_voxels`, and host buffer `h_real_num_voxels` [S2, unofficial].
+-    *   Initialize `hash_table` to `0xff` (`UINT32_MAX`) and counters (`d_voxel_num`, `d_real_num_voxels`) to 0 [S2, unofficial].
+-    *   Adjust the bounding box to align with voxel grid boundaries while ensuring it fully covers the point cloud (ZBBox adjustment) [S1][S12].
+-    *   Compute grid dimensions:
+-        $$
+-        D_x = \text{round}\left(\frac{x_{max} - x_{min}}{v_x}\right), \quad
+-        D_y = \text{round}\left(\frac{y_{max} - y_{min}}{v_y}\right), \quad
+-        D_z = \text{round}\left(\frac{z_{max} - z_{min}}{v_z}\right)
+-        $$
+-        [S2, unofficial]. Ensure $D \ge 1$ to prevent zero-size allocations [S5, unofficial].
++**Formulas:**
++*   **Voxel Indices:** $i = \lfloor (x - x_{min}) / v_x \rfloor$, $j = \lfloor (y - y_{min}) / v_y \rfloor$, $k = \lfloor (z - z_{min}) / v_z \rfloor$ [S1].
++*   **Grid Dimensions:** Implementations vary between ceiling and rounding: $D_x = \max(1, \lceil (x_{max} - x_{min}) / v_x \rceil)$ or $D_x = \text{round}((x_{max} - x_{min}) / v_x)$ [S1].
++*   **Voxel Center:** $VoxelOut = (i \cdot S_x, j \cdot S_y, k \cdot S_z) + VSize / 2 + ZBBox.Min$ [S1][S12].
+ 
+-2.  **Coordinate Quantization:**
+-    *   For each point $p$ with coordinates $(x, y, z)$, compute voxel indices:
+-        $$
+-        i = \left\lfloor \frac{x - x_{min}}{v_x} \right\rfloor, \quad
+-        j = \left\lfloor \frac{y - y_{min}}{v_y} \right\rfloor, \quad
+-        k = \left\lfloor \frac{z - z_{min}}{v_z} \right\rfloor
+-        $$
+-        [S1][S7, unofficial].
+-    *   Filter out-of-bounds points by mapping them to invalid coordinates (e.g., $(-1, -1, -1)$) or discarding them before unique operations [S7, unofficial].
++**Parameters:**
++*   `voxel_size`: $[v_x, v_y, v_z]$, physical size of each voxel in meters [S4, unofficial].
++*   `point_cloud_range`: $[x_{min}, y_{min}, z_{min}, x_{max}, y_{max}, z_{max}]$, bounding box of the grid [S4, unofficial].
++*   `max_num_points`: Maximum points allowed per voxel (e.g., 10) [S4, unofficial].
++*   `max_voxels`: Maximum number of non-empty voxels in the output (e.g., 120,000) [S4, unofficial].
+ 
+-3.  **Deterministic Unique Identification & Mapping:**
+-    *   Use stable sorting or `at::unique_dim` on the computed voxel coordinates to find unique voxel indices [S7, unofficial].
+-    *   Generate an inverse mapping array that maps each original point index to its corresponding unique voxel index [S7, unofficial].
+-    *   This step ensures that the order of voxels in the output `coors` tensor is stable and reproducible, mapping each original point to its unique voxel index deterministically [S7, unofficial].
+-
+-4.  **Feature Aggregation:**
+-    *   For each unique voxel, aggregate features of all assigned points [G].
+-    *   Apply scaled-mean reduction for numerical stability: find the maximum absolute feature value `maxima`, normalize features by dividing by `maxima`, accumulate, divide by the point count, and rescale by multiplying by `maxima` [G].
+-    *   Skip empty voxels (where `valid_points_num <= 0`) to avoid division by zero [S2, unofficial].
+-
+-5.  **Capacity Limits Enforcement:**
+-    *   Enforce `max_num_points` per voxel and `max_voxels` total [S3, S7, unofficial].
+-    *   Determinism requires that the "first" voxels and points (according to the stable sort order) are retained when limits are exceeded [S3, S7, unofficial].
++**Edge Cases and Pitfalls:**
++*   **Out-of-Bounds Points:** Points outside `point_cloud_range` must be filtered or mapped to invalid indices before unique operations to avoid errors [S7, unofficial].
++*   **Capacity Limits:** If `num_voxels > max_voxels`, points in excess voxels are dropped [S7, unofficial]. Determinism requires keeping the "first" voxels by stable sort order [S3, S7, unofficial].
++*   **Division by Zero:** Empty voxels (count = 0) must be skipped during mean aggregation [S2, unofficial].
++*   **Coordinate Order:** In some implementations (e.g., mmdet3d), the output coordinate order $(x, y, z)$ vs $(z, y, x)$ depends on import order, which can cause silent data loss if mismatched with downstream network expectations [S4, unofficial].
+ 
+ **Pseudocode (Python-like):**
+-
+ ```python
+ import numpy as np
+@@ -83,5 +60,4 @@
+     
+     # 2. Quantize Coordinates
+-    # Shift by min, divide by size, floor to int
+     coors = np.floor((points[:, :3] - np.array([xmin, ymin, zmin])) / np.array([vx, vy, vz])).astype(np.int64)
+     
+@@ -96,10 +72,8 @@
+     
+     # 4. Deterministic Unique Identification & Inverse Mapping
+-    # Sort by coordinates to guarantee deterministic order, then find unique
+     sort_idx = np.lexsort((valid_coors[:, 2], valid_coors[:, 1], valid_coors[:, 0]))
+     sorted_coors = valid_coors[sort_idx]
+     sorted_points = valid_points[sort_idx]
+     
+-    # Find unique voxels and their inverse indices (mapping sorted point index -> unique voxel index)
+     unique_voxels, inverse_indices = np.unique(sorted_coors, axis=0, return_inverse=True)
+     
+@@ -107,8 +81,5 @@
+     num_unique = len(unique_voxels)
+     if num_unique > max_voxels:
+-        # Keep first max_voxels unique voxels (deterministic precedence)
+         keep_voxel_indices = np.arange(max_voxels)
+-        valid_voxel_set = set(keep_voxel_indices)
+-        # Filter points that map to kept voxels
+         point_to_voxel = inverse_indices
+         keep_point_mask = np.isin(point_to_voxel, keep_voxel_indices)
+@@ -116,5 +87,4 @@
+         final_points = sorted_points[keep_point_mask]
+         final_inverse = point_to_voxel[keep_point_mask]
+-        # Remap inverse indices to 0..max_voxels-1
+         remap = {old: new for new, old in enumerate(keep_voxel_indices)}
+         final_inverse = np.array([remap[i] for i in final_inverse])
+@@ -132,5 +102,4 @@
+     
+     for v_idx in range(num_valid_voxels):
+-        # Gather points for this voxel
+         mask = final_inverse == v_idx
+         voxel_pts = final_points[mask]
+@@ -140,8 +109,6 @@
+             
+         pts_to_use = voxel_pts[:n_pts]
+-        
+-        # Scaled-mean reduction for stability
+         maxima = np.max(np.abs(pts_to_use), axis=0)
+-        maxima = np.where(maxima == 0, 1.0, maxima) # avoid div by zero
++        maxima = np.where(maxima == 0, 1.0, maxima)
+         normalized = pts_to_use / maxima
+         feat_sum = np.sum(normalized, axis=0)
+@@ -153,10 +120,4 @@
+     return voxels, final_coors, num_points_per_voxel
+ ```
+-
+-**Edge Cases and Pitfalls:**
+-*   **Out-of-Bounds Points:** Points outside `point_cloud_range` must be filtered or mapped to invalid indices (e.g., -1) before unique operations to avoid errors [S7, unofficial].
+-*   **Capacity Limits:** If `num_voxels > max_voxels`, points in excess voxels are dropped [S7, unofficial]. Determinism requires that the "first" voxels (by stable sort order) are kept [S3, S7, unofficial].
+-*   **Division by Zero:** Empty voxels (count = 0) must be skipped during mean aggregation [S2, unofficial].
+-*   **Coordinate Order:** In some implementations (e.g., mmdet3d), the output coordinate order $(x, y, z)$ vs $(z, y, x)$ depends on import order, which can cause silent data loss if mismatched with downstream network expectations [S4, unofficial].
+ 
+ ## Subtopics

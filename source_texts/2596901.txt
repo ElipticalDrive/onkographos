@@ -1,0 +1,1601 @@
+oneAPI Data Analytics Library (oneDAL). Contribute to uxlfoundation/oneDAL development by creating an account on GitHub.
+
+Feature: HDBSCAN algorithm by Alexandr-Solovev · Pull Request #3593 · uxlfoundation/oneDAL · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+Alexandr-Solovev
+commented
+Apr 8, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+Description
+Adds HDBSCAN (Hierarchical Density-Based Spatial Clustering of Applications with Noise) — a new clustering algorithm shipped through the oneAPI (oneapi::dal) interface only. The algorithm builds a single-linkage hierarchy under Mutual Reachability Distance (MRD), condenses it, and selects flat clusters via Excess of Mass or Leaf strategies, matching the canonical Campello / McInnes definition.
+Three neighbor-search methods are implemented for both CPU and GPU (SYCL):
+Method
+Best fit
+Complexity (typical)
+brute_force
+small N, small/medium D, dense distances
+O(N²·D)
+kd_tree
+low-to-moderate D (≲ 20)
+O(N·log N · D)
+ball_tree
+moderate-to-high D, non-Euclidean metrics
+O(N·log N · D)
+Supported distance metrics: euclidean, manhattan, chebyshev, minkowski (parameterized by exponent p); cosine for the dense brute-force path.
+Public API
+oneapi::dal::hdbscan follows the existing oneAPI clustering layout (mirroring DBSCAN / k-means):
+```
+#include "oneapi/dal/algo/hdbscan.hpp"
+
+namespace dal = oneapi::dal;
+
+const auto desc = dal::hdbscan::descriptor<float, dal::hdbscan::method::ball_tree>{}
+                      .set_min_cluster_size(15)
+                      .set_min_samples(5)
+                      .set_metric(dal::hdbscan::metric::euclidean)
+                      .set_alpha(1.0)
+                      .set_cluster_selection_method(dal::hdbscan::cluster_selection_method::eom)
+                      .set_allow_single_cluster(false)
+                      .set_cluster_selection_epsilon(0.0)
+                      .set_max_cluster_size(0)
+                      .set_leaf_size(40);
+
+const auto result = dal::compute(queue, desc, x_train);
+const auto labels = result.get_responses();         // N x 1 int32, -1 = noise
+const auto k      = result.get_cluster_count();
+```
+Descriptor parameters: min_cluster_size, min_samples, metric (+ minkowski_degree), alpha, cluster_selection_method ∈ {eom, leaf}, allow_single_cluster, cluster_selection_epsilon, max_cluster_size, leaf_size. Behavior matches the well-known reference implementation (scikit-learn-contrib/hdbscan) on identical inputs (validated up to ARI = 1.0 on make_blobs).
+Algorithm pipeline (shared by all three methods)
+Core distances — min_samples-NN per point. The query point is included in the heap, so heap size is min_samples + 1 and the core distance is the top of a heap of min_samples + 1 neighbors. Brute-force uses a full distance matrix; kd-tree and ball-tree use bounded max-heap k-NN with bbox / hypersphere lower-bound pruning.
+MST under MRD via Borůvka — MRD(a, b) = max(core(a), core(b), dist(a, b) / α). Each round computes per-point nearest-different-component edges, reduces them per component, merges via union-find, refreshes per-node component tags, and repeats until a single component remains. Yields exactly N − 1 edges.
+Sort the MST by ascending weight.
+Single-linkage dendrogram built directly from the sorted edges (buildDendrogramFromSortedMst) — no intermediate Kruskal pass.
+Condensed tree (Campello "stability tree"): walk the dendrogram top-down, demoting subtrees of size < min_cluster_size to noise points falling out at their parent.
+Cluster selection — Excess of Mass (default) or Leaf, optionally followed by cluster_selection_epsilon promotion. allow_single_cluster=false is a gate on both passes (root excluded from the EOM sweep, root rejected as a promotion target) — never a post-hoc rescue.
+Label propagation — assign each point the label of the deepest selected ancestor in the condensed tree, or -1 (noise) if none.
+CPU implementation (cpp/daal/src/algorithms/hdbscan/)
+Hot kernels are CPU-templated (bruteForceDense / kdTree / ballTree × {sse2, avx2, avx512, sve, rv64} × {float, double}) and dispatched via the existing oneDAL CPU-feature runtime.
+The Method enum lives in daal::algorithms::hdbscan::internal (in src/) — HDBSCAN is not exposed through the legacy DAAL public C++ API. daal.h / daal_win.h are untouched. No public types header.
+Distance metrics are functors in hdbscan_distance_utils.h exposing pointDist (scalar), bboxLowerBound (kd-tree pruning), planeDist (kd-tree split), and blockDist<cpu> (pivot-to-block). Euclidean's blockDist routes through BLAS xxgemv on a contiguous gathered scratch buffer using ‖x − p‖² = ‖x‖² + ‖p‖² − 2·⟨x, p⟩ with ‖x‖² cached once per node; non-Euclidean metrics fall back to a vectorized scalar loop. One entry point per call site, no traits or if constexpr dispatch.
+Brute-force routes through the project-shared pairwise primitives (algorithms::internal::EuclideanDistances, CosineDistances) and a single fillFullDistMatrix helper for L1/L∞/Minkowski.
+Ball-tree node construction gathers pointIndices[begin..end) rows into a contiguous buffer once; pivot1/pivot2/pivot3 sweeps and the partition all read from it. The three pivot sweeps share one helper (blockDistsAndArgmax) — no copy-paste. Build is sequential by design (left then right), so the node array is bit-reproducible across runs.
+KnnHeap<FPType, cpu> is RAII: it owns its dists/indices storage via TArrayScalable and is constructed inline inside daal::threader_for bodies — no daal::TlsMem scaffolding for callers, no init(...) two-phase setup. Heap invariant (max-heap, root is current k-th NN distance, +∞ while not full) is documented at the type.
+Per-point label resolution is parallelized via daal::threader_for and uses a single forward sweep over the condensed tree (resolveClusterLabels) exploiting the parent-id-< child-id invariant.
+GPU implementation (cpp/oneapi/dal/algo/hdbscan/backend/gpu/)
+Three TUs (compute_kernel_{brute_force,ball_tree,kd_tree}_dpc.cpp) each include a single header kernel_impl.hpp containing the kernel pipeline as free-function templates. Each TU implicitly instantiates only the functions it calls. There is intentionally no kernels_fp<Float> aggregate struct + force-instantiation TU: that pattern force-compiles every SYCL kernel × every type in one TU and OOMs icx under -g / low-memory CI runners (mirrors the pattern used by oneapi::dal::knn for the same reason).
+Borůvka MRD is implemented in two flavors: build_mst (uses a precomputed nRows × nRows MRD matrix; brute-force only) and build_mst_otf (computes MRD on the fly inside the SYCL kernel; kd-tree / ball-tree). The two share boruvka_merge_components and boruvka_compress_components.
+Condensed-tree extraction allocates 3·N worst-case slots (the tight bound; the previous 2·N allocation could overrun).
+α (alpha / robust single linkage)
+α scales only the dist(a, b) term inside MRD — never the metric used for tree queries, never k-NN core distances. CPU kd-tree / ball-tree pass invAlpha as a separate scalar through nearestMrdBoruvkaQuery* and apply it to dist(q, p) and the bbox / ball lower bound only. CPU dense applies it inside the Borůvka phase-1 inner loop. GPU brute-force applies invAlpha inside compute_mrd_matrix per entry; GPU kd-tree / ball-tree apply it inside boruvka_find_nearest_otf. Earlier iterations applied α uniformly (whole MRD matrix scale, post-MST weight scale, or via an AlphaScaledDist metric wrapper) — those produce a uniform 1/α factor that leaves MST topology invariant, so α ≠ 1 was effectively a no-op.
+Files added
+Public API: cpp/oneapi/dal/algo/hdbscan/{common,compute,compute_types}.{hpp,cpp}, detail/compute_ops*.{hpp,cpp}.
+CPU backend: cpp/oneapi/dal/algo/hdbscan/backend/cpu/{compute_kernel,compute_kernel_common}.hpp, compute_kernel_{brute_force,kd_tree,ball_tree}.cpp.
+GPU backend: cpp/oneapi/dal/algo/hdbscan/backend/gpu/{compute_kernel.hpp,kernel_impl.hpp,results.hpp}, compute_kernel_{brute_force,kd_tree,ball_tree}_dpc.cpp.
+DAAL CPU kernels: cpp/daal/src/algorithms/hdbscan/{hdbscan_kernel.h,hdbscan_cluster_utils.h,hdbscan_distance_utils.h}, hdbscan_{dense,kd_tree,ball_tree}_batch_{impl.i,fpt_cpu.cpp}.
+Tests: cpp/oneapi/dal/algo/hdbscan/test/{badarg,batch}.cpp, data.hpp, fixture.hpp.
+Examples: examples/oneapi/{cpp,dpc}/source/hdbscan/hdbscan_{brute_force,kd_tree,ball_tree,playground}_batch.cpp.
+Datasets: data/{hdbscan_dense,moons_noise_2200,overlap_blobs_3k,simple_blobs_1k,tiny_10,varied_7500}.csv.
+Build wiring: makefile, makefile.lst, cpp/daal/BUILD, cpp/oneapi/dal/algo/BUILD, cpp/oneapi/dal.hpp, cpp/oneapi/dal/algo/hdbscan.hpp, BUILD files in the new directories.
+Docs: docs/source/{api,onedal}/algorithms/clustering/hdbscan.rst, docs/source/includes/clustering/hdbscan-{introduction,examples}.rst, index entries.
+Error messages: two new entries in cpp/oneapi/dal/detail/error_messages.{hpp,cpp}.
+What is not changed
+cpp/daal/include/daal.h and cpp/daal/include/daal_win.h are untouched — HDBSCAN is shipped only through the oneAPI surface, so no public DAAL aggregate header entry is needed.
+No public DAAL types header (algorithms/hdbscan/hdbscan_types.h does not exist).
+Existing algorithms / public APIs are not modified except for the small additions to the shared error-message tables.
+Validation
+make onedal_dpc -j112 clean.
+All 6 examples ({cpu, gpu} × {brute_force, kd_tree, ball_tree}) produce the expected 7 clusters on the bundled hdbscan_dense.csv (10 500 × 2) test dataset.
+Per-method numerical agreement between CPU and GPU paths and between brute-force / kd-tree / ball-tree on identical inputs.
+Parity bench against sklearn.cluster.HDBSCAN and scikit-learn-contrib/hdbscan on make_blobs and make_moons reaches ARI = AMI = 1.0 (hdbscan_bench_simple/bench_hdbscan.py).
+New Catch2 suites: bad-argument coverage (badarg.cpp) plus a comprehensive batch.cpp covering all three methods × all metrics × float/double × CPU/GPU.
+clang-format clean on all changed/added files (CI script .ci/scripts/clang-format.sh).
+Checklist:
+Completeness and readability
+I have commented my code, particularly in hard-to-understand areas.
+I have updated the documentation to reflect the changes or created a separate PR with updates and provided its number in the description, if necessary.
+Git commit message contains an appropriate signed-off-by string (see CONTRIBUTING.md for details).
+I have resolved any merge conflicts that might occur with the base branch.
+Testing
+I have run it locally and tested the changes extensively.
+All CI jobs are green or I have provided justification why they aren't.
+I have extended testing suite if new functionality was introduced in this PR.
+Performance
+I have measured performance for affected algorithms using scikit-learn_bench and provided at least a summary table with measured data, if performance change is expected.
+I have provided justification why performance and/or quality metrics have changed or why changes are not expected.
+I have extended the benchmarking suite and provided a corresponding scikit-learn_bench PR if new measurable functionality was introduced in this PR.
+fixes
+977b59e
+Alexandr-Solovev
+added
+dpc++
+Issue/PR related to DPC++ functionality
+new algorithm
+New algorithm or method in oneDAL
+labels
+Apr 8, 2026
+Alexandr-Solovev
+added 4 commits
+April 13, 2026 10:31
+Merge branch 'main' into dev/asolovev_hdbscan_ai
+4417535
+gpu migration claude
+2c9be5b
+upd for hdbscan
+e67b8e6
+fixes
+f5880a5
+Alexandr-Solovev
+force-pushed
+the
+dev/asolovev_hdbscan_ai
+branch
+from
+e008486 to
+f5880a5
+Compare
+April 20, 2026 17:29
+Merge branch 'main' into dev/asolovev_hdbscan_ai
+8545aab
+Alexandr-Solovev
+changed the title
+SYCL: hdbscan implementation
+Feature: HDBSCAN algorithm
+Apr 21, 2026
+Alexandr-Solovev
+and others
+added 11 commits
+April 21, 2026 02:05
+fixes
+3f2a369
+Finalize HDBSCAN: split GPU kernels, add Method template, add CPU vs …
+…
+1ea4ca9
+```
+…GPU tests
+
+- Split monolithic single_task extract_clusters into 5 GPU kernels:
+  K1 (single_task): Kruskal dendrogram via union-find
+  K2 (parallel_for): Init node arrays from dendrogram
+  K3 (single_task): Condensed tree + EOM stability selection
+  K4 (parallel_for): Build dendro_parent from edges
+  K5 (parallel_for): Label each point independently
+- Add Method template parameter to DAAL kernel (follows standard pattern)
+- Add hdbscan_types.h with Method enum (defaultDense)
+- Add CPU vs GPU comparison tests (permutation-invariant partition check)
+- Remove unused engines dependency from DAAL BUILD
+- Add scripts/ to .gitignore
+
+Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>
+```
+fixes
+5abcf31
+fixes
+eb69333
+Merge branch 'main' into dev/asolovev_hdbscan_ai
+963f943
+polishing hdbscan
+44f01ce
+fixes
+4a8b1a3
+fixes
+53f96b8
+fixes
+253bbd4
+fixes
+06dc552
+fixes
+2673451
+Alexandr-Solovev
+commented
+Apr 24, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+reference intelex pr uxlfoundation/scikit-learn-intelex#3124
+Alexandr-Solovev
+and others
+added 6 commits
+April 23, 2026 23:28
+Enable nightly build on every push for fork testing
+…
+b4423ed
+```
+Add push trigger and remove repository == 'uxlfoundation/oneDAL'
+guards from both Linux and Windows jobs so the workflow runs on
+every commit in fork branches.
+
+Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>
+```
+fixes
+a1c6c57
+fixes for toolkit
+9c1109b
+fixes
+88a6ea2
+fixes
+7a81e29
+fixes
+1ce1be2
+Alexandr-Solovev
+force-pushed
+the
+dev/asolovev_hdbscan_ai
+branch
+from
+3e76bac to
+1ce1be2
+Compare
+April 28, 2026 08:17
+Merge branch 'main' into dev/asolovev_hdbscan_ai
+80203aa
+david-cortes-intel
+commented
+Aug 10, 2026
+Copy link
+Copy Markdown
+Contributor
+@Alexandr-Solovev Then this could be a good opportunity to improve those examples. For instance, it could print the number of observations that fall under each cluster and number of non-clustered observations instead.
+Alexandr-Solovev
+commented
+Aug 10, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+@Alexandr-Solovev Then this could be a good opportunity to improve those examples. For instance, it could print the number of observations that fall under each cluster and number of non-clustered observations instead.
+I don't think that its the right time to change all of the examples, especially in case that for most of the algos, not only clustering we have the same outputs, like Forest
+```
+Running on Intel(R) oneAPI Unified Runtime over Level-Zero, Intel(R) Data Center GPU Max 1550
+
+Variable importance results:
+    34.322    32.441     0.236
+
+OOB error:      0.067
+
+Prediction results:
+     4.000
+     2.000
+     2.000
+     2.000
+     3.000
+...990 lines skipped...
+     2.000
+     2.000
+     1.000
+     4.000
+     2.000
+
+Probabilities results:
+     0.000     0.000     0.000     0.045     0.955
+     0.000     0.154     0.846     0.000     0.000
+     0.000     0.000     1.000     0.000     0.000
+     0.000     0.000     1.000     0.000     0.000
+     0.000     0.000     0.000     0.993     0.007
+...990 lines skipped...
+     0.000     0.031     0.969     0.000     0.000
+     0.000     0.000     1.000     0.000     0.000
+     0.000     1.000     0.000     0.000     0.000
+     0.000     0.000     0.000     0.000     1.000
+     0.000     0.000     1.000     0.000     0.000
+
+Ground truth:
+     4.000
+     2.000
+     2.000
+     2.000
+     3.000
+...990 lines skipped...
+     2.000
+     2.000
+     1.000
+     4.000
+     2.000
+```
+Make sense to do it in follow-up pr with examples improvements in my understanding.
+Alexandr-Solovev
+added 2 commits
+August 10, 2026 15:30
+Merge branch 'main' into dev/asolovev_hdbscan_ai
+a672c20
+Merge branch 'main' into dev/asolovev_hdbscan_ai
+307e37e
+david-cortes-intel
+mentioned this pull request
+Aug 11, 2026
+fix(kmeans): relocate empty clusters by distance only, matching sklearn
+#3742
+Merged
+10 tasks done
+david-cortes-intel
+reviewed
+Aug 11, 2026
+View reviewed changes
+Comment thread
+cpp/daal/src/algorithms/hdbscan/hdbscan_ball_tree_batch_impl.i
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+david-cortes-intel
+reviewed
+Aug 11, 2026
+View reviewed changes
+Comment thread
+cpp/oneapi/dal/algo/hdbscan/test/batch.cpp
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+david-cortes-intel
+reviewed
+Aug 11, 2026
+View reviewed changes
+Comment thread
+cpp/oneapi/dal/algo/hdbscan/backend/cluster_utils.hpp
+Outdated
+for (std::int64_t k = 0; k < cluster_count; k++) {
+Float* row = medoids + k * col_count;
+if (best_idx[k] >= 0) {
+std::memcpy(row, data + best_idx[k] * col_count, col_count * sizeof(Float));
+david-cortes-intel
+Aug 11, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Considering that this might emit AVX instructions that don't work in every machine, is it a problem to have this std::memcpy call in a header? Is it included in any .cpp file, or just .i?
+david-cortes-intel
+Aug 12, 2026
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+@Alexandr-Solovev Regardless of whether this is triggered by std::memcpy or a loop with pragma, question remains: does it get included in any file that doesn't undergo multiple compilation? It doesn't have CPU enum as a template parameter.
+Alexandr-Solovev
+Aug 12, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+The code has been updated and split for cpu and gpu(in cluster utils) with addition of CPU enum as a template parameter in the same style as apply weights from basic statistics
+Alexandr-Solovev
+and others
+added 4 commits
+August 11, 2026 08:25
+first portion of fixes
+bf0181f
+add cpu dispatch for cpu cluster utils
+538e77a
+fixes for clang
+b165f7b
+Merge branch 'main' into dev/asolovev_hdbscan_ai
+7304e0d
+Alexandr-Solovev
+commented
+Aug 12, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+/intelci: run
+Merge branch 'main' into dev/asolovev_hdbscan_ai
+dee4b60
+Alexandr-Solovev
+requested a review
+from david-cortes-intel
+August 13, 2026 08:33
+Alexandr-Solovev
+commented
+Aug 13, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+/intelci: run
+1 similar comment
+Alexandr-Solovev
+commented
+Aug 13, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+/intelci: run
+david-cortes-intel
+approved these changes
+Aug 13, 2026
+View reviewed changes
+david-cortes-intel
+left a comment
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+LGTM with some minor comments, although I haven't checked the logic in detail.
+Comment thread
+cpp/oneapi/dal/detail/error_messages.cpp
+"HDBSCAN k-d tree method is not implemented for GPU")
+MSG(hdbscan_cluster_selection_epsilon_lt_zero,
+"HDBSCAN cluster_selection_epsilon must be non-negative")
+MSG(hdbscan_max_cluster_size_lt_zero, "HDBSCAN max_cluster_size must be non-negative")
+david-cortes-intel
+Aug 13, 2026
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Shouldn't it also be at least 2? Does zero have a special interpretation?
+Alexandr-Solovev
+Aug 13, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+0 has a special meaning here — it means that the maximum cluster size is not limited. So it should remain a valid value.
+Comment thread
+cpp/oneapi/dal/detail/error_messages.cpp
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+fix for comments
+c1a820b
+david-cortes-intel
+commented
+Aug 13, 2026
+Copy link
+Copy Markdown
+Contributor
+/intelci: run
+Hide details
+View details
+Alexandr-Solovev
+merged commit 51f8071
+into
+uxlfoundation:main
+Aug 13, 2026
+27 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+napetrov
+mentioned this pull request
+Aug 19, 2026
+fix: restore the clang build broken by HDBSCAN's min/max simd pragmas
+#3753
+Closed
+5 tasks done
+Alexandr-Solovev
+mentioned this pull request
+Aug 25, 2026
+feat: restore debug build for c part of oneDAL
+#3725
+Open
+8 tasks done
+Alexandr-Solovev
+added a commit
+to Alexandr-Solovev/oneDAL
+that referenced
+this pull request
+Oct 6, 2026
+fix(hdbscan): keep the k-NN pruning radius infinite until the heap is…
+…
+24182c9
+```
+… full
+
+KnnHeap::maxDist() returned the current top as soon as the heap held one
+point, though its contract is +inf until min_samples points are in. The
+kd_tree and ball_tree queries prune with it, so a query could skip the
+subtrees holding its true neighbours and finish with fewer than k points,
+reporting a core distance that was too small. Leaves smaller than
+min_samples, or isolated points, exposed it: 20 points on a line with
+leaf_size=1 gave a dendrogram whose merge distances summed to 19 instead
+of 44, and the default leaf_size reproduced it on a scikit-learn parity
+sweep with metric=manhattan.
+
+Present since the HDBSCAN feature landed (uxlfoundation#3593). The new test compares
+both tree methods against brute_force with leaf sizes 1 to 3.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Alexandr-Solovev
+mentioned this pull request
+Oct 6, 2026
+fix/feat(hdbscan): five correctness fixes, the GPU size ceiling, and the probabilities and single_linkage_tree options
+#3852
+Merged
+10 tasks done
+Alexandr-Solovev
+added a commit
+to Alexandr-Solovev/oneDAL
+that referenced
+this pull request
+Oct 6, 2026
+fix(hdbscan): keep the k-NN pruning radius infinite until the heap is…
+…
+c184771
+```
+… full
+
+KnnHeap::maxDist() returned the current top as soon as the heap held one
+point, though its contract is +inf until min_samples points are in. The
+kd_tree and ball_tree queries prune with it, so a query could skip the
+subtrees holding its true neighbours and finish with fewer than k points,
+reporting a core distance that was too small. Leaves smaller than
+min_samples, or isolated points, exposed it: 20 points on a line with
+leaf_size=1 gave a dendrogram whose merge distances summed to 19 instead
+of 44, and the default leaf_size reproduced it on a scikit-learn parity
+sweep with metric=manhattan.
+
+Present since the HDBSCAN feature landed (uxlfoundation#3593). The new test compares
+both tree methods against brute_force with leaf sizes 1 to 3.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Alexandr-Solovev
+added a commit
+to Alexandr-Solovev/oneDAL
+that referenced
+this pull request
+Oct 12, 2026
+fix(hdbscan): keep the k-NN pruning radius infinite until the heap is…
+…
+187e923
+```
+… full
+
+KnnHeap::maxDist() returned the current top as soon as the heap held one
+point, though its contract is +inf until min_samples points are in. The
+kd_tree and ball_tree queries prune with it, so a query could skip the
+subtrees holding its true neighbours and finish with fewer than k points,
+reporting a core distance that was too small. Leaves smaller than
+min_samples, or isolated points, exposed it: 20 points on a line with
+leaf_size=1 gave a dendrogram whose merge distances summed to 19 instead
+of 44, and the default leaf_size reproduced it on a scikit-learn parity
+sweep with metric=manhattan.
+
+Present since the HDBSCAN feature landed (uxlfoundation#3593). The new test compares
+both tree methods against brute_force with leaf sizes 1 to 3.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Alexandr-Solovev
+added a commit
+to Alexandr-Solovev/oneDAL
+that referenced
+this pull request
+Oct 12, 2026
+fix(hdbscan): keep the k-NN pruning radius infinite until the heap is…
+…
+265b99c
+```
+… full
+
+KnnHeap::maxDist() returned the current top as soon as the heap held one
+point, though its contract is +inf until min_samples points are in. The
+kd_tree and ball_tree queries prune with it, so a query could skip the
+subtrees holding its true neighbours and finish with fewer than k points,
+reporting a core distance that was too small. Leaves smaller than
+min_samples, or isolated points, exposed it: 20 points on a line with
+leaf_size=1 gave a dendrogram whose merge distances summed to 19 instead
+of 44, and the default leaf_size reproduced it on a scikit-learn parity
+sweep with metric=manhattan.
+
+Present since the HDBSCAN feature landed (uxlfoundation#3593). The new test compares
+both tree methods against brute_force with leaf sizes 1 to 3.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Alexandr-Solovev
+added a commit
+that referenced
+this pull request
+Oct 14, 2026
+fix/feat(hdbscan): five correctness fixes, the GPU size ceiling, and …
+…
+920e3fc
+```
+…the probabilities and single_linkage_tree options (#3852)
+
+* fix(hdbscan): remove the union-find data race in the Boruvka component refresh
+
+`UnionFind::find()` was declared `const` but path-halved into `parent[]`, and
+phase 4 of every Boruvka round (`refreshComponentIds`) calls it from every
+thread of a `threader_for` over one shared instance. Concurrent unsynchronized
+writes to the same `parent` entries are a data race: every value a racing write
+can store is still a valid ancestor, so the component ids came out correct, but
+the write itself is undefined behaviour.
+
+Split the two finds: `find()` is now a pure read-only walk, and the compressing
+variant is `findCompress()`, used only by phase 3, which holds the forest
+exclusively. `refreshComponentIds` now runs two parallel passes -- read the
+roots into `componentOf`, then flatten `parent` from that result with every
+thread writing only its own index -- so the next round still resolves every
+root in a single indirection, which is what the discarded path halving bought.
+
+The GPU backend's equivalent walk is already a non-compressing const walk for
+the same reason.
+
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+
+* fix(hdbscan): apply the max_cluster_size cap to leaf clusters in EOM selection
+
+`runEomSelection` skipped every leaf cluster outright, on the grounds that a
+leaf has no children and so can never lose the stability comparison. That is
+true of the comparison but not of the size cap: an oversized leaf stayed
+selected, and `max_cluster_size` was silently ignored whenever the offending
+cluster happened to be a leaf.
+
+A leaf now takes the same children-win outcome as an oversized internal
+cluster -- unselected, with its propagated stability set to the empty child
+sum of zero -- so the cap holds regardless of where in the condensed tree the
+cluster sits. The GPU kernel gets the same treatment, keeping the two
+implementations in agreement.
+
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+
+* perf(hdbscan): thread the Euclidean finalize sweep; stabilize the MST sort
+
+EuclideanDistances::finalize() applied its max(0, .) clamp and batched vSqrt
+in a plain serial loop. That is fine for bf_knn, which finalizes one
+`nTest * k` result block from inside a threader_for, but hdbscan's dense path
+finalizes the whole N x N matrix: 6.25e8 entries at 25k rows, roughly 40% of
+the Euclidean fit spent on a single thread. Thread it in 32k-entry tasks, gated
+on there being more than one task so the small nested callers keep their current
+behaviour. Measured on the brute-force benchmark set: 1.94x on make_blobs
+25000x64, 1.99x on skin_segmentation 30000x3, 1.90x on sensit 25000x100, 1.39x
+on cifar 15000x3072, and unchanged on manhattan / chebyshev / cosine, which
+never call finalize. Cluster counts and Davies-Bouldin scores are identical in
+all 10 cases.
+
+Also on the dense path:
+
+* Core distances now use a bounded max-heap select-k instead of nth_element on
+  a full copy of the row, dropping the per-thread scratch from nRows to
+  minSamples + 1 entries.
+* sortMstEdges sorts an index permutation with std::sort under an explicit
+  NaN-last total order on (weight, index) and gathers, instead of the unstable
+  introsort in qSort. Every mutual-reachability edge shorter than both of its
+  endpoints' core distances collapses onto max(core_i, core_j), so ties are
+  dense and their order decides tie-degenerate splits: an unstable sort made
+  the labels depend on the thread schedule. This also matches the GPU backend,
+  which already uses a stable radix sort. qSort stays as the fallback if any of
+  the four scratch allocations fails.
+* Boruvka bails out with an error instead of handing sortMstAndExtractClusters
+  a truncated MST. The MRD graph over a dense matrix is complete, so a round
+  can only fail to find a candidate on non-finite input, in which case the tail
+  of mstFrom / mstTo / mstWeights was never written and got read as tree nodes.
+
+Documented two measured negative results in place, so they are not retried:
+Prim's over the materialized matrix (20-25% slower than Boruvka despite doing
+strictly less work -- Boruvka's per-round query is one threader_for over
+independent rows, Prim's is N barriers over N candidate slots), and a per-point
+cache of the k smallest MRD neighbours (exactly label-preserving, but only
+1.03x because Boruvka converges in few rounds and building the cache costs one
+of them).
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+
+* fix(hdbscan): reject an empty input before the MST size arithmetic wraps
+
+`sortMstAndExtractClusters` derives `edgeCount = nRows - 1` and
+`totalNodes = 2 * nRows - 1` from an unsigned `nRows`. For `nRows == 0`
+both wrap to near-SIZE_MAX, and those values are then used as `TArray`
+lengths and as the `service_memset_seq` counts that initialize the
+dendrogram tail in `buildDendrogramFromSortedMst`.
+
+The underflow predates this branch, but the truncated-MST guard added
+here (`edgesAdded != edgeCount`) correlates `edgeCount` with `nRows`
+closely enough that GCC 16 now proves the `nRows == 0` path and rejects
+the memset under `-Werror=stringop-overflow=`:
+
+    service_memory.h:76:20: error: 'void* __builtin_memset(void*, int,
+    long unsigned int)' specified bound 18446744073709551608 exceeds
+    maximum object size 9223372036854775807
+
+18446744073709551608 is `8 * (size_t)(2*0 - 1 - 0)`, i.e. exactly the
+empty-input case. There is nothing to cluster in an empty input, so
+return 0 up front instead of asking every caller to check.
+
+Verified with the same compiler the conda CI job uses (conda-forge gcc
+16.2.0): the three hdbscan batch translation units fail without this
+change and build clean with it, across {sse2, avx2, avx512} x {float,
+double}. The bf_knn / dbscan / implicit_als / linear_regression units
+that share `service_kernel_math.h` also build clean.
+
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+
+* style(hdbscan): shorten the explanatory comments
+
+Review feedback: keep the notes to the point the code does not already make,
+one or two lines each, and drop the rest.
+
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+
+* fix(hdbscan): lift the brute_force GPU ceiling off the int32 range limit
+
+`brute_force` on GPU could not run past n = 46340. Three launches size
+themselves off the n x n matrix, and once n^2 leaves int32 the runtime
+rejects the range outright:
+
+  Provided range and/or offset does not fit in int.
+
+`ndarray::zeros` filled the matrix through a `cgh.fill` of n^2 elements,
+`scatter_2d` scattered the norms over a single `range<2>(n1, n2)`, and
+`compute_mrd_matrix` walked the matrix as one `range<2>(n, n)`. The zero
+fill was dead work to begin with -- `compute_distance_matrix` writes
+every entry -- so it becomes an `empty()`. The other two walk the matrix
+in row blocks sized by a new shared `max_range_2d_rows` helper, which
+keeps the 2D shape and its coalescing while staying under the limit.
+The blocks touch disjoint rows and depend only on `deps`, so they stay
+free to overlap.
+
+Past the limit the next failure was `std::bad_alloc` from inside the
+allocator, which says neither what was too large nor that `kd_tree` and
+`ball_tree` would have worked. `check_mrd_matrix_fits_on_device` now
+rejects those row counts up front with an actionable `domain_error`. The
+budget stops at half of global memory rather than all of it, because a
+`malloc_device` past the physically available memory succeeds and then
+faults on first access, aborting the process instead of raising -- on a
+48 GiB card the matrix still ran at 28.6 GiB and faulted at 32.5 GiB.
+`kmeans` guards its own device buffers the same way.
+
+The sizing arithmetic is split into a pure `mrd_matrix_fits_on_device`
+so the boundaries can be tested against synthetic limits instead of
+whatever GPU is attached; the blocking helper gets a test that pins the
+46341 crossover.
+
+Validated on 2 Intel GPUs: n = 46341 float32 and n = 50000 / 56000
+float64 now complete, matching `kd_tree` at ARI 1.0000, while 66000+
+float64 and 100000 float32 raise the clean error. `brute_force`,
+`kd_tree` and `ball_tree` all still match sklearn at ARI 1.0000 in both
+dtypes, and the distance, knn, dbscan and hdbscan suites pass.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+
+* fix(hdbscan): match scikit-learn on root-only condensed trees
+
+A 110-case parity matrix against `sklearn.cluster.HDBSCAN` (three datasets
+crossed with min_cluster_size, min_samples, cluster_selection_epsilon,
+allow_single_cluster and cluster_selection_method) showed 40 label
+mismatches, 36 of which trace back to two gaps in how the root cluster is
+handled. Both are fixed here, on the CPU and the GPU path.
+
+Leaf selection offered the root as a candidate. In scikit-learn the leaves
+come from the *cluster* tree, whose nodes are the child clusters only, so
+the root is never among them -- not even when `allow_single_cluster` is
+set, which in leaf mode only relaxes the labeling threshold. A condensed
+tree that never splits into two clusters of `min_cluster_size` points
+therefore has no candidate at all and the whole dataset is noise, where
+oneDAL returned one cluster holding every point.
+
+A root-only clustering kept every point. With no sibling cluster to
+separate noise from signal, `_do_labelling` keeps a point only if the
+lambda at which it fell out of the tree reaches a threshold:
+`1 / cluster_selection_epsilon` when an epsilon is set, the root's own
+death lambda otherwise. Adds `applySingleClusterThreshold` and its device
+twin `single_cluster_threshold_kernel`, both running only when the
+selection really did collapse to the root; the per-point lambda buffer is
+allocated only in that case. If the threshold demotes every point the CPU
+resets `labelCounter` to 0 -- the GPU derives the cluster count from the
+maximum label, so it follows automatically.
+
+The remaining 4 divergences are an exact mutual-reachability-distance tie
+on one dataset, where two different merge orders are equally valid; they
+are an artifact of the input, not a logic gap.
+
+There were no tests for `allow_single_cluster` or
+`cluster_selection_method::leaf` at all. Adds seven, with labels pinned
+against scikit-learn, including one that checks leaf selection still
+returns both leaves once the tree does split.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+
+* feat(hdbscan): add the probabilities result option
+
+HDBSCAN produces a membership strength per observation as a by-product of
+the condensed tree, but oneDAL dropped it: only the labels and the cluster
+count came out. That is the last piece of the flat-clustering output that
+scikit-learn's HDBSCAN exposes (`probabilities_`) and it is what the
+sklearn-intelex estimator needs to be complete.
+
+Add `result_options::probabilities`, an n x 1 table with
+
+    p_i = min(lambda_i, lambda_C_max) / lambda_C_max
+
+where lambda_i is the lambda at which observation i fell out of the
+condensed tree and lambda_C_max the largest lambda over the outgoing edges
+of the selected cluster it was assigned to. Noise gets 0; a cluster that
+never loses an observation gets 1 throughout, matching scikit-learn's
+`max_lambda == 0` and non-finite-lambda branches.
+
+The option is off by default and every layer skips the work when it is not
+requested, so nothing changes for existing callers: the CPU kernels take a
+nullable output table and the GPU orchestrator skips three kernels.
+
+CPU: two new helpers in hdbscan_cluster_utils.h. `resolveSelectedAncestors`
+reuses the parent-before-child forward sweep of `resolveClusterLabels` but
+resolves to the cluster id, because the strength has to index per-cluster
+data that the dense label cannot. `labelPoints` additionally records, per
+point, the cluster it was resolved through and the lambda it dropped out at
+(-1 when it never did).
+
+GPU: three kernels in kernel_impl.hpp. `fetch_max` the edge lambda into the
+parent's death lambda, re-key that by dense label so the last kernel can
+index it with the response it already holds, then divide. Re-keying by
+label is what keeps `assign_label_kernels` untouched.
+
+Tests: the compute-mode check covers the new option, a positive check now
+verifies a requested table is populated and in range, and the values are
+pinned against `sklearn.cluster.HDBSCAN.probabilities_` on a two-blob
+dataset. CPU and GPU are also compared entry by entry, which the labels
+cannot be since they are only equal up to a permutation.
+
+* feat(hdbscan): export the single linkage tree
+
+The dendrogram the flat clustering is cut out of is already built on both
+backends and then thrown away as scratch. Report it under a new
+`single_linkage_tree` result option, as an `(n - 1) x 4` table of
+`[left, right, distance, size]` rows in merge order, so a caller can re-cut the
+hierarchy at any distance -- the DBSCAN clustering at that epsilon -- without
+running the algorithm again. This is what scikit-learn's
+`HDBSCAN.dbscan_clustering` needs, and the only piece of it oneDAL was missing.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+
+* docs(hdbscan): note when the dendrogram ids stay exact
+
+The ids share the table's floating-point type, so a caller needs to know
+the point at which single precision stops representing them exactly.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+
+* test(hdbscan): pin the single-cluster epsilon labels on unstructured data
+
+Adds scikit-learn's `test_hdbscan_allow_single_cluster_with_epsilon`
+dataset as a regression test for brute_force, kd_tree and ball_tree.
+Unlike the existing `[single-cluster]` dataset, the condensed tree of
+this 150-point cloud has a root with 16 child clusters, so it covers the
+case where excess-of-mass has to prefer the root over them and the
+labeling threshold then decides which samples stay in it.
+
+Both scikit-learn thresholds are pinned: the root's largest outgoing
+lambda when there is no epsilon, and `1 / epsilon` when there is one.
+The nearest sample on either side of either threshold is at least 0.6%
+away in lambda, so the exact label vectors hold in float32 too.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+
+* fix(distance): block the square launches in the non-Euclidean GPU metrics
+
+squared_l2 already walks its output in row blocks, so brute_force hdbscan
+clears the int32 range limit for euclidean but not for manhattan,
+minkowski, chebyshev or cosine: those still reach a single n x n
+parallel_for and throw above 46340 rows. Apply the same blocking to the
+default metric kernel and to finalize_cosine.
+
+* fix(hdbscan): keep the GPU max_cluster_size cap 64-bit
+
+The descriptor takes the cap as int64_t. Narrowing it to int32_t turns a
+large, non-restrictive cap negative, which unselects every cluster. The
+CPU path already uses the 64-bit DAAL_INT.
+
+* fix(hdbscan): count the k-selection buffers in the GPU memory guard
+
+The peak estimate covered the MRD matrix, the input table, the core
+distances and the MST edge arrays, but not the `n x min_samples`
+selection output nor the two `n x n` matrices quick select allocates for
+itself, so a run could clear the guard and still fail to allocate.
+
+`kselect_by_rows_scratch_size` reports that footprint. It shares the
+dispatch thresholds with the `kselect_by_rows` constructor through
+`get_kselect_by_rows_kind`, so the two cannot drift apart.
+
+The byte arithmetic now saturates instead of multiplying first: for
+`1 << 30` float64 rows the old product was exactly 2^63, which wrapped
+negative and compared as fitting.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+
+* fix(hdbscan): keep a zero-distance merge above every epsilon threshold
+
+A merge at distance zero has an infinite lambda in scikit-learn. The GPU
+backend stood in a finite 1e30 for it, so for coincident points plus one
+outlier at 1e-31 the outlier's lambda of 1e31 outranked them and the
+three coincident points were reported as noise with the probabilities
+inverted. The largest finite value of the type stands in for infinity
+now, matching the CPU backend; a real infinity is not available under
+-ffinite-math-only.
+
+The single-cluster epsilon threshold is the other half: `1 /
+cluster_selection_epsilon` overflows for a tiny epsilon and lands above
+the zero-distance lambda, demoting the very points it is meant to keep.
+Both backends clamp the reciprocal at that sentinel.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+
+* fix(hdbscan): parenthesize the SKIP_IF condition in the coincident-points test
+
+SKIP_IF is function-like, so the comma in `std::is_same_v<Float, double>`
+split the condition into two macro arguments and the host and dpc test
+targets both failed to build.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+
+* fix(hdbscan): give the threaded finalize sweep a grain size of 1
+
+threader_for's second argument became a real grain size in #3471. Passing
+nTasks there made the whole range one TBB chunk, so the sweep ran on a
+single thread again.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+* fix(hdbscan): reject an incomplete MST in every backend; await the core-distance scratch
+
+kd_tree and ball_tree broke out of Boruvka with fewer than n - 1 edges on
+non-finite input and built the dendrogram, and now the exported single
+linkage tree, from uninitialized MST entries. Their early returns on a
+failed allocation did the same. Both now return the edge count and the
+kernel fails with ErrorIncorrectInputNumericTable, as brute_force does. The
+GPU loops throw domain_error when the graph stays disconnected, instead of
+handing zero-filled edges to the dendrogram.
+
+compute_core_distances returned the extraction event while the k-selection
+values it reads were freed on return; sycl::free does not wait, so that was
+a device-side use-after-free. Its only caller waits right away, so wait
+inside.
+
+Also correct the kd-tree header, which described brute_force as Prim's.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+* fix(selection): 64-bit row offsets in k-selection over more than 2^31 elements
+
+The data providers and the quick-select kernel computed row * stride in
+int32, and quick-select copied its input as one n x n range<2>. Either
+breaks past 46340 rows of a square input, which the HDBSCAN GPU ceiling
+fix now allows. Row-block the copy as the distance primitives do and widen
+the offsets. The new [weekly] case covers the simd, heap and quick paths on
+a 65538 x 32768 input.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+* docs(hdbscan): labelPoints uses its floating-point type now
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+* perf(hdbscan): share the GPU blocked core distances and parallelize the Boruvka reduction
+
+The kd_tree and ball_tree GPU backends carried the same blocked
+core-distance loop. It now lives once in compute_core_distances_blocked,
+which sets up the block buffers, the selectors and the squared-L2 norms
+once instead of per block, and chains the blocks by events with a single
+host wait.
+
+boruvka_merge_components ran its O(n) reset and per-component reduction on
+a single work-item every round. Both are parallel kernels now; two atomic
+min passes (the MRD, then the point index among the ties) pick exactly the
+edge the serial loop picked. Only the union-find step stays serial, and it
+reads the target from pt_best_idx, so comp_best_to is gone.
+
+Add a test that the blocked core distances give the same partition for any
+block size, including a one-row tail block.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+* fix(hdbscan): keep the k-NN pruning radius infinite until the heap is full
+
+KnnHeap::maxDist() returned the current top as soon as the heap held one
+point, though its contract is +inf until min_samples points are in. The
+kd_tree and ball_tree queries prune with it, so a query could skip the
+subtrees holding its true neighbours and finish with fewer than k points,
+reporting a core distance that was too small. Leaves smaller than
+min_samples, or isolated points, exposed it: 20 points on a line with
+leaf_size=1 gave a dendrogram whose merge distances summed to 19 instead
+of 44, and the default leaf_size reproduced it on a scikit-learn parity
+sweep with metric=manhattan.
+
+Present since the HDBSCAN feature landed (#3593). The new test compares
+both tree methods against brute_force with leaf sizes 1 to 3.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+* fix(hdbscan): put a zero-norm row at cosine distance 1, as scikit-learn does
+
+The cosine distance divides by the row norms, so an all-zero row produced
+NaN distances. The CPU brute_force kernel then failed with an incomplete
+MST, and the GPU one, before its MST check, labelled from NaN. scikit-learn
+normalizes a zero row to the zero vector, which puts it at distance 1 from
+every other row. Both backends now do the same; the GPU fix-up stays in the
+HDBSCAN layer, so the shared cosine primitive is unchanged.
+
+Found by a parity sweep against scikit-learn on integer-grid data.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+* fix(hdbscan): match scikit-learn's centers, brute-force alpha, epsilon search and root cap
+
+Four places where the result differed from sklearn.cluster.HDBSCAN on the
+same dendrogram:
+
+- Centers. centroids_ were a plain mean and medoids_ the point nearest to
+  it in squared L2, whatever the metric. scikit-learn weights both by the
+  membership probability, and its medoid minimizes the weighted distance
+  sum in the fitted metric. All six backends now share one host helper,
+  set_cluster_centers, so CPU and GPU give identical centers; the GPU
+  atomics kernels are gone. Probabilities are computed whenever centers
+  are requested.
+- alpha with brute_force. scikit-learn's brute path divides the whole
+  distance matrix by alpha before taking core distances, so its MRD is
+  max(core_i, core_j, d) / alpha. kd_tree and ball_tree keep the tree
+  form, max(core_i, core_j, d / alpha), as scikit-learn's trees do.
+- cluster_selection_epsilon. The search is now a literal port of
+  epsilon_search / traverse_upwards: a cluster keeps climbing past a parent
+  born exactly at epsilon, and clusters under an earlier target are
+  skipped instead of climbing on their own.
+- max_cluster_size with allow_single_cluster. scikit-learn sizes the root
+  by the points its child clusters hold, not by every point.
+
+Checked against scikit-learn 1.9.1 on CPU and GPU: on 2453 random
+epsilon / leaf / root-cap cases, scikit-learn's own selection run on
+oneDAL's dendrogram reproduces oneDAL's labels in all of them. New tests
+pin the centers (euclidean and manhattan), the alpha merge distances and
+the root cap against scikit-learn references.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+* fix(hdbscan): number clusters breadth-first, as scikit-learn's _condense_tree does
+
+The condensed tree was built depth-first, popping the right child first,
+so on the same dendrogram the cluster ids, and with them labels_ and the
+row order of centroids_ / medoids_, came out permuted relative to
+scikit-learn, which walks the dendrogram breadth-first, left before right.
+Both backends now use a FIFO queue. Children still get larger ids than
+their parent, which the EOM sweep relies on.
+
+On 40 make_blobs fits, scikit-learn's tree_to_labels run on oneDAL's
+dendrogram now reproduces oneDAL's labels id for id on CPU and GPU
+(before: 18/40 and 16/40).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+* refactor(hdbscan): score the medoids with DAAL's pairwise distances
+
+Address review on #3852: compute_medoids carried its own per-pair distance
+function. It now uses the PairwiseDistances primitives in
+service_kernel_math.h (Euclidean and cosine through GEMM, manhattan as
+minkowski with degree 1), instantiated for the dispatched CPU through
+to_daal_cpu_type. Members are gathered once in cluster order, and each
+cluster is scored in 128 x 256 tiles in parallel over (cluster, row block).
+
+The Minkowski and Chebyshev classes did not compile under the oneAPI
+warning flags (constructor init order, two unused locals); fixed in place.
+
+New tests pin scikit-learn's medoids for chebyshev, minkowski and cosine,
+and the medoids of 441-row clusters that span several tiles.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+
+* fix(hdbscan): export the DAAL helpers the medoid distances pull into libonedal
+
+Address review on #3852. Scoring the medoids with DAAL's PairwiseDistances
+instantiates those templates inside libonedal, which then references
+daal::SafeStatus and daal::Mutex (EuclideanDistances::computeNorm) and,
+in the avx512 variant, daal_has_amx_bf16 and
+daal_get_float32_matmul_precision (BF16GemmDispatcher). libonedal_core is
+built with hidden visibility and exported none of them, so every shared
+release link failed. They now carry DAAL_EXPORT, as the neighbouring CPU
+detection functions and threading's task class already do.
+
+Also capture the tile size in the TLS allocator lambda explicitly; MSVC
+rejects the implicit use of the local constexpr values (C3493).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+
+* fix(hdbscan): keep the finalize sweep out of nested regions; no STL sort in cpu code
+
+- EuclideanDistances::finalize threads through threader_for_optional, so a
+  caller already inside a parallel loop (bf_knn finalizes each query block
+  from inside its outer threader_for) runs it serially and keeps its TLS
+  k-NN buffers. A new KNN test covers a large k over many query blocks.
+- sortMstEdges uses DAAL's introSort instead of std::sort: STL code
+  instantiated in cpu-templated functions can be shared across ISA
+  variants and run AVX-512 code on older CPUs. The comparator is a strict
+  total order, so the edge order is unchanged.
+- Fill loops in the HDBSCAN kernels go through service_memset.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+
+* perf(hdbscan): sort the MST with parallel_sort; check weight finiteness once
+
+The MST edge sort compared through a NaN-aware comparator on every
+comparison. The three batch kernels now reject non-finite MST weights once,
+next to the incomplete-MST check, and sortMstEdges sorts (weight, position)
+pairs with daal::parallel_sort, whose IdxValType order is exactly that key,
+so the edge order is unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+
+* test(hdbscan): generate the blob data with std::mt19937
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+
+* test: move the dense blobs generator to the test engine
+
+te::make_blobs in test/engine/blobs.hpp, next to csr_make_blobs, so the
+other clustering tests can use it; HDBSCAN's tests call it from there.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+
+* test: draw the blob offsets with uniform_real_distribution
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+
+* refactor(hdbscan): reuse DAAL's heap, memset and swap helpers
+
+- kthSmallestBounded builds and maintains its bounded heap with
+  makeMaxHeap / internalAdjustMaxHeap from service_heap.h instead of a
+  local sift-down.
+- Constant fills of cpu-templated scratch arrays use service_memset.
+- std::swap in cpu-templated code becomes services::internal::swap<cpu>,
+  and the unused <cmath> / <utility> includes are dropped.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+
+* refactor(hdbscan): compute the centers in a DAAL kernel; drop the new exports
+
+The centroid and medoid computation instantiated DAAL's PairwiseDistances
+inside libonedal, which forced DAAL_EXPORT onto daal::SafeStatus,
+daal::Mutex, daal_has_amx_bf16 and daal_get_float32_matmul_precision.
+Those exports are reverted. The centers now come from a new internal
+kernel, hdbscan::internal::HDBSCANCentersKernel, exported like every other
+DAAL kernel; the oneAPI CPU backends and the GPU backend (on host) call it
+through interop::call_daal_kernel.
+
+The three oneAPI CPU compute kernels differed only in the DAAL method tag
+and are now one compute_kernel.cpp with a to_daal_method trait, as in
+kmeans. The DAAL kernel writes the labels and the cluster count straight
+into oneAPI arrays, which removes the int copy and the block reads.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+
+* refactor(hdbscan): reuse the GPU search, arange and row-blocking primitives
+
+- Core distances for kd_tree / ball_tree come from pr::search_engine with
+  a distances-only copy_callback instead of a hand-written query-block
+  loop over pr::distance and kselect_by_rows.
+- The kd_tree and ball_tree GPU kernels ran the same pipeline and are now
+  one compute_kernel_tree_dpc.cpp.
+- sort_mst_by_weight uses ndarray::arange and queue.memcpy.
+- The row-blocked range<2> launch, copied into the three distance
+  primitives, kselect_by_rows_quick and two HDBSCAN kernels, is now
+  bk::parallel_for_2d_by_row_blocks, built on uniform_blocking.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+
+* docs(hdbscan): shorten the oneAPI backend comments
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+
+* docs(hdbscan): shorten the DAAL kernel comments
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+
+* docs(hdbscan): shorten the convert_metric comment
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+
+* test(hdbscan): fold the batch tests onto fixture helpers and type lists
+
+- Every test computes through the fixture policy (this->compute), so the
+  CPU-only dal::compute calls also run on GPU; only the host-vs-device
+  comparisons call both, through compare_host_and_device.
+- Per-method copies of the same body (brute_force / kd_tree / ball_tree)
+  are one test over a COMBINE_TYPES list; cross-method checks go through
+  check_methods_agree and check_descriptors_agree.
+- Shared datasets and one make_table helper live in data.hpp; label,
+  noise and tolerance checks reuse check_responses_against_ref and new
+  fixture helpers instead of local loops.
+- The kselect overflow test uses device_global_mem_size and
+  parallel_for_2d_by_row_blocks.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+
+* refactor(hdbscan): share the remaining duplicated pieces
+
+- KnnHeap keeps the k-NN Heap from knn_heap.h instead of its own sift-up
+  and sift-down.
+- The kd_tree and ball_tree kernels pick the L_p functor through one
+  callWithLpDistance helper, and all three CPU kernels check the MST with
+  one checkMst.
+- The GPU brute_force and tree kernels finish through one
+  make_results_from_sorted_mst, and centers_requested replaces five copies
+  of the store_centers check.
+- Drop an unused <algorithm> include.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+
+* fix(hdbscan): use static_cast for DAAL_INT fill values
+
+DAAL_INT expands to `long long int` under GCC, so the functional cast
+DAAL_INT(-1) does not parse there and the GNU release build failed.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+
+* perf(hdbscan): extract the GPU clusters on host with the CPU code
+
+The dendrogram, condensed tree and cluster selection are sequential walks
+over O(n) nodes. On the GPU they ran as single_task kernels, one work-item
+for the whole tree, and took about as long as the MST at 50k rows. The GPU
+backend now copies the MST to host and runs it through a new internal
+kernel, HDBSCANExtractClustersKernel, which wraps the same
+sortMstAndExtractClusters the CPU kernels use. The GPU labels,
+probabilities and single linkage tree therefore come from the CPU
+implementation itself, and the device copy of that logic, the device MST
+sort and the max-label reduction are removed. The outputs are copied back
+to the device, so the result tables stay where they were.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+
+* perf(hdbscan): exact pruned GPU search over a kd-ordered block tree
+
+The GPU kd_tree and ball_tree methods built no tree: every Boruvka round
+scanned all n points per point, so they ran many times slower than the CPU
+kd_tree on low-dimensional data. brute_force held the n x n MRD matrix.
+
+All metrics but cosine now share one pipeline:
+- kd_order sorts the rows like a balanced kd-tree (median split along the
+  widest column per level, one radix sort per level), and block_tree groups
+  them into 32-point leaves under 8-way bounding boxes.
+- The core distances come from a sub-group-cooperative k-NN over the tree,
+  pruned by box distance; above 64 neighbors it falls back to the search
+  engine.
+- Each Boruvka round runs the same traversal, pruned by
+  max(core_i, min core under a node, box distance), by nodes whose points all
+  share the query's component, and by the component's best MRD so far, which a
+  cheap pass over the sibling leaves seeds first. Ties go to the lowest row,
+  so the per-point bests are those of a full scan.
+- The per-round component reduction, union-find merge and relabeling run on
+  host with the same rules as before (they were a single_task over n per
+  round), and the MST stays on host for the extraction.
+
+brute_force keeps its alpha semantics (the core distances are divided by alpha
+too) and keeps the matrix only for cosine, which has no box bound; the cosine
+matrix is computed in row blocks, so the shared distance primitives no longer
+need the row blocking.
+
+The GPU now subtracts coordinates instead of forming squared L2 from norms and
+a dot product, which is more accurate than the CPU brute force in float32; the
+cross-backend single linkage tree test allows for that.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+
+* test(hdbscan): check the GPU block tree against a float64 CPU reference
+
+- Thousands of rows (a three-level tree with a partial last leaf) for every
+  Lp metric, brute_force and kd_tree, alpha 1 and 2: same partition and the
+  same merge distances as the float64 CPU run to 1e-4 in float32.
+- An integer grid with duplicated points, where most MRD values tie: the GPU
+  breaks the ties like the CPU brute force, so the labels and every merge
+  agree exactly.
+- min_samples on both sides of each k-NN capacity, up to the blocked search
+  fallback past 256.
+- check_same_hierarchy cuts at most 256 levels and asserts once per level, so
+  a 6000-row tree takes milliseconds instead of a minute.
+
+The kd ordering takes each segment box from a work-group reduction instead
+of atomics, which serialized on the few top-level boxes, and the tree k-NN
+holds up to 256 neighbors.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+
+* perf(hdbscan): take the GPU matrix path from 16 columns up when it fits
+
+On wide data the box bounds prune little, and the block tree search fell
+behind the n x n matrix: at 50000 rows it was 0.94x the CPU kd_tree at 64
+columns. compute_gpu now picks the matrix path for cosine, and for every
+other metric from 16 columns up whenever the matrix fits on the device;
+otherwise the block tree. Both give the exact MST.
+
+On that path:
+- The Lp distances come from a tiled kernel that subtracts coordinates
+  (64 x 64 entries per work-group, 4 x 4 per lane, columns staged in local
+  memory), with the same lp_ops as the tree, instead of squared L2 from norms
+  and a dot product, which was 1% off in float32 on data away from the origin.
+- Each Boruvka row is scanned by one work-group with coalesced reads instead
+  of one work-item per row.
+- kd_tree and ball_tree keep their alpha semantics on the matrix too.
+
+A test runs the matrix path for every Lp metric and alpha against the float64
+CPU result.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+
+* fix(hdbscan): order each merge's children as scikit-learn does
+
+scikit-learn numbers the clusters in the order its Prim's traversal from
+point 0 reaches them; oneDAL kept the union-find order of each merge. The
+partition was the same, but the labels came out permuted, which is what
+scikit-learn's test_hdbscan_sparse caught on CPU (the GPU passed by chance).
+
+sortMstAndExtractClusters, the extraction every backend shares, now walks the
+dendrogram from the root once, puts first the child that holds the point the
+traversal entered the merge at, and enters the other child at its endpoint of
+the merge's MST edge. The single linkage tree is written after that, so
+re-cutting it with scikit-learn's tree_to_labels still gives oneDAL's labels.
+
+With this, scikit-learn 1.9.1's test_hdbscan.py passes in full through
+sklearnex on CPU and GPU, without HDBSCAN deselections.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+
+* docs(hdbscan): describe the GPU paths and what distance_block_size controls
+
+On GPU every method picks between the n x n matrix and the block tree, and
+distance_block_size only sizes the blocked k-NN search used above 256
+neighbors.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+
+* test(hdbscan): drive the block-size test through the blocked k-NN search
+
+With min_samples = 4 the GPU took the tree k-NN, which ignores
+distance_block_size, so the test compared identical runs. min_samples = 257
+on 900 rows takes the blocked search, with tail blocks of 4 and 1 rows.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+
+* style(hdbscan): trim the test helper comments and fix stale backend docs
+
+The kernel functor docs still named the per-method files the GPU rework
+merged, and the MST sort still pointed at a GPU radix sort that the host
+extraction replaced. Also drops an unused include each from the GPU
+headers, a redundant alias and a duplicate edge count.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+
+* docs(hdbscan): write domain_error as a literal
+
+The docs build treats warnings as errors, and domain_error has no API
+reference entry for :expr: to resolve, so the new GPU section failed it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+
+* test(hdbscan): move the GPU backend unit tests into a private suite
+
+test/batch.cpp included backend/gpu/kernel_impl.hpp, which is not in the
+release headers, so the interface tests did not compile with
+test_link_mode=release_*. The three tests of backend helpers now live in
+backend/gpu/test and run in a private gpu_tests suite, as in kmeans.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+
+* fix(hdbscan): clamp min_samples to the row count in the CPU kernels
+
+The kd_tree and ball_tree k-NN heaps never fill when min_samples exceeds
+the row count, which left every core distance infinite and the MST empty.
+Clamp as the GPU and brute_force paths already do.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+
+* fix(hdbscan): reject a float32 single_linkage_tree above 2^23 rows
+
+The tree stores node ids up to 2n - 2 as the result type, which float32
+holds exactly only up to 2^24. Raise domain_error in the shared compute
+preconditions so both backends refuse it instead of returning wrong ids.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+
+* fix(hdbscan): pass the host MST and labels to DAAL read-only
+
+extract_clusters_from_mst and set_cluster_centers take const arrays but
+converted them with convert_to_daal_homogen_table, which needs mutable
+data and throws for an immutable array. Wrap them in a homogen_table and
+use the read-only adapter instead.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+
+* fix(hdbscan): report allocation failures in the cluster extraction
+
+sortMstAndExtractClusters returned only the label count, so its helpers
+either used unchecked scratch arrays or degraded silently: an unstable
+qSort instead of the stable edge sort, no Prim-order reorientation, and no
+cluster_selection_epsilon step. Return services::Status from it and from
+every helper that allocates, and DAAL_CHECK_MALLOC each allocation.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+
+* fix(hdbscan): report out-of-memory in the tree MST as an allocation failure
+
+computeCoreDistAndMst and its ball-tree twin returned 0 edges when a
+scratch allocation failed, which checkMst then reported as an incorrect
+input table. Return services::Status with ErrorMemoryAllocationFailed
+instead, including a failed k-NN heap inside the core-distance loop.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+
+* fix(hdbscan): validate the MST passed to HDBSCANExtractClustersKernel
+
+The kernel takes an MST built elsewhere but did not check it as the batch
+kernels do. Reject an endpoint outside [0, nRows), a non-finite weight
+(checkMst), and a label count above INT32_MAX.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+
+* fix(hdbscan): raise non-finite input on CPU as the GPU does
+
+The CPU raised a generic incorrect-input domain_error, or nothing at all
+for brute_force, whose distance step clamps a non-finite value to a finite
+one. Check the brute_force input up front and map the DAAL status to the
+GPU's hdbscan_input_data_is_not_finite message.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+
+* fix(hdbscan): launch the kd_order box kernel in int32-sized blocks
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+
+* fix(hdbscan): do not zero-fill the k-selection output
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+
+* test(selection): skip the kselect overflow test when one matrix exceeds max_mem_alloc_size
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+
+* test(hdbscan): fail on a malformed tree in the dendrogram test helpers
+
+labelling_at_cut and check_same_hierarchy now require a (n - 1) x 4 tree and
+child ids below the merge they belong to, so a bad tree is a test failure
+rather than an out-of-bounds read.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+
+* test(hdbscan): pin breadth-first numbering of clusters at different depths
+
+Five selected clusters at depths 2 and 3, compared id for id with
+scikit-learn 1.9.1 labels_. Either depth-first order numbers them
+differently; reverting buildCondensedTree to the old stack fails the test.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+
+* test(hdbscan): check the child order of the reference dendrogram
+
+check_same_children compares the left and right child of every merge away
+from a tie, each named after its smallest point, so tied merges below it
+cannot renumber it. Skipping orientDendrogramLikePrim fails the reference
+tree test, which check_same_hierarchy alone did not catch.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+
+* test(hdbscan): pin the epsilon search against scikit-learn
+
+The epsilon test now checks the exact cluster counts and labels. A new case
+puts leaves and parents born exactly at epsilon: with <= for the leaf test
+or >= for the parent stop the counts change, and the test fails.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+
+* test(backend): run parallel_for_2d_by_row_blocks with more than one block
+
+An overload takes the block size, so a small grid can be split into several
+launches. The new private suite checks that every cell is visited exactly
+once for block sizes that do and do not divide the row count.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+
+* test(hdbscan): move the host extraction tests into a private suite
+
+They call backend::extract_clusters_from_mst, which is not in the release
+headers. The GPU test that restated max_range_2d_rows is dropped: the
+parallel_for_2d_by_row_blocks primitive test covers the blocking.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+
+* fix(hdbscan): keep the cluster size cap and the memory estimate from overflowing
+
+A max_cluster_size above the DAAL_INT range now means no cap instead of
+turning negative where DAAL_INT is 32-bit. The GPU memory estimate adds
+the core-distance column with the saturating helper, as the rest of it
+does.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+
+---------
+
+Signed-off-by: Alexandr-Solovev <aleksandr.solovev@intel.com>
+Co-authored-by: Claude Opus 5 <noreply@anthropic.com>
+```
+Alexandr-Solovev
+mentioned this pull request
+Nov 7, 2026
+HDBSCAN: merge order of the open PRs and remaining gaps
+#3918
+Open
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+dpc++
+Issue/PR related to DPC++ functionality
+new algorithm
+New algorithm or method in oneDAL
+5 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

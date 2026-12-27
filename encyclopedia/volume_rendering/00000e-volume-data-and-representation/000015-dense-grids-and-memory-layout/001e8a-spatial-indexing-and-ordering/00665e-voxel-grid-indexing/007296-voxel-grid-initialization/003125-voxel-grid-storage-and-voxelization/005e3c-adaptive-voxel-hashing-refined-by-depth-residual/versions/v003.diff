@@ -1,0 +1,172 @@
+--- v002.md
++++ v003.md
+@@ -9,9 +9,9 @@
+ **Inputs and Outputs:**
+ *   **Input:** A sequence of `FrameInput` sets, each containing host or device depth maps and optional color data [S1, unofficial].
+-*   **Output:** A stack of `VoxelBlockGrid` instances, one per level, containing TSDF values and color [S1, unofficial]. The grid exposes `owned_blocks(level)` for meshing [S1, unofficial].
++*   **Output:** A stack of uniform voxel grids, one per level, containing TSDF values and color [S1, unofficial]. The grid exposes `owned_blocks(level)` for meshing [S1, unofficial].
+ 
+ **Data Structures:**
+ The core structure is `tsdf::AdaptiveGrid`, a Pimpl, move-only class [S1, unofficial].
+-*   **Level Stack:** A vector of `VoxelBlockGrid` objects [S1, unofficial]. Default voxel sizes are 2 cm, 1 cm, and 5 mm [S1, unofficial].
++*   **Level Stack:** A vector of uniform voxel grids [S1, unofficial]. Default voxel sizes are 2 cm, 1 cm, and 5 mm [S1, unofficial].
+ *   **Block Hashing:** Each level uses a hash map to store active blocks [S1, unofficial]. A block's parent in a coarser level is identified by halving its coordinate key (`key / 2`) in the coarser hash; no explicit parent pointers are stored [S1, unofficial].
+ *   **Residual Grid Attribute:** Each coarse level maintains a `residual` grid attribute associated with its blocks [S1, unofficial]. This attribute stores the sum of residuals and the count of samples per 2×2×2-voxel cell to track systematic offsets [S1, unofficial].
+@@ -37,5 +37,5 @@
+     *   Update cell statistics:
+         *   Let $n$ be the sample count, $S_1$ be the sum of residuals, and $S_2$ be the sum of squared residuals [S1, unofficial].
+-        *   If $n > 8192$, do not update [S1, unofficial].
++        *   If $n \ge 8192$, stop updating the cell to keep the sum of squares inside an integer range [S1, unofficial].
+         *   To maintain mean accuracy when halving counts (e.g., during GC or growth), halve the count and scale sums by the same ratio [S1, unofficial].
+ 4.  **Systematic Offset Check:**
+@@ -57,13 +57,48 @@
+ 
+ ```python
+-def mean(values):
+-    return sum(values) / len(values) if values else 0.0
+-
+-def median(values):
+-    s = sorted(values)
+-    n = len(s)
+-    if n == 0: return 0.0
+-    mid = n // 2
+-    return s[mid] if n % 2 else (s[mid-1] + s[mid]) / 2.0
++class VoxelBlockGrid:
++    def __init__(self, voxel_size, device, allocator):
++        self.voxel_size = voxel_size
++        self.blocks = {}  # key -> BlockData
++        self.device = device
++        self.allocator = allocator
++
++    def integrate(self, depth, color):
++        # Integrates full depth map, carving free space
++        pass
++
++    def get_owned_blocks(self):
++        return list(self.blocks.keys())
++
++    def allocate_block(self, key):
++        self.blocks[key] = BlockData()
++
++    def remove_block(self, key):
++        self.blocks.pop(key, None)
++
++    def has_block(self, key):
++        return key in self.blocks
++
++    def get_block(self, key):
++        return self.blocks.get(key)
++
++    def blocks(self):
++        return self.blocks.values()
++
++    def refined_blocks(self):
++        return [b for b in self.blocks.values() if b.refine]
++
++class BlockData:
++    def __init__(self):
++        self.refine = False
++        self.coarsen = False
++        self.calm_count = 0
++        self.residual_cells = {}  # 2x2x2 cell key -> CellStats
++
++class CellStats:
++    def __init__(self):
++        self.n = 0
++        self.sum_r = 0.0
++        self.sum_r2 = 0.0
+ 
+ class AdaptiveGrid:
+@@ -80,4 +115,5 @@
+         for frame_set in frame_inputs:
+             self._fuse_coarsest(frame_set)
++            self._accumulate_residual(frame_set)
+             self._check_residuals()
+             self._decide_refinement_coarsening()
+@@ -86,4 +122,26 @@
+     def _fuse_coarsest(self, frame_set):
+         self.levels[0].integrate(frame_set.depth, frame_set.color)
++
++    def _accumulate_residual(self, frame_set):
++        coarsest = self.levels[0]
++        for block in coarsest.blocks():
++            for cell_key, cell in block.residual_cells.items():
++                if cell.n >= 8192:
++                    continue  # Stop updating to keep sum of squares inside an int
++                # Compute residual R = TSDF_coarse / ||grad||
++                R = self._compute_residual(frame_set, cell_key)
++                cell.sum_r += R
++                cell.sum_r2 += R * R
++                cell.n += 1
++                # Halve if needed to preserve mean during GC/growth
++                if cell.n % 2 == 0 and cell.n > 0:
++                    cell.n //= 2
++                    cell.sum_r /= 2.0
++                    cell.sum_r2 /= 2.0
++
++    def _compute_residual(self, frame_set, cell_key):
++        # Placeholder for depth-to-TSDF lookup and gradient computation
++        # Returns TSDF_coarse(p) / ||grad TSDF_coarse(p)||
++        pass
+ 
+     def _check_residuals(self):
+@@ -92,5 +150,5 @@
+         for block in coarsest.blocks():
+             cell_offsets = []
+-            for cell in block.residual_cells():
++            for cell in block.residual_cells.values():
+                 if cell.n > 0:
+                     mean_r = cell.sum_r / cell.n
+@@ -99,8 +157,16 @@
+                     cell_offsets.append(offset)
+             if cell_offsets:
+-                offsets.append(mean(cell_offsets))
+-        self.sensor_floor = median(offsets)
++                offsets.append(sum(cell_offsets) / len(cell_offsets))
++        self.sensor_floor = self._median(offsets)
+         for block in coarsest.blocks():
+-            block_offset = mean([cell.offset for cell in block.residual_cells()])
++            block_offsets = []
++            for cell in block.residual_cells.values():
++                if cell.n > 0:
++                    mean_r = cell.sum_r / cell.n
++                    var_r = (cell.sum_r2 / cell.n) - (mean_r ** 2)
++                    block_offsets.append((mean_r ** 2) - (var_r / cell.n))
++            if not block_offsets:
++                continue
++            block_offset = sum(block_offsets) / len(block_offsets)
+             if block_offset > self.sensor_floor + self.refine_offset:
+                 block.refine = True
+@@ -140,8 +206,15 @@
+     def set_refine_offset(self, offset):
+         self.refine_offset = offset
++
++    def _median(self, values):
++        s = sorted(values)
++        n = len(s)
++        if n == 0: return 0.0
++        mid = n // 2
++        return s[mid] if n % 2 else (s[mid-1] + s[mid]) / 2.0
+ ```
+ 
+ **Edge Cases and Pitfalls:**
+-*   **Calibration Error:** Refinement cannot distinguish between calibration errors (e.g., stale camera calibration) and actual shape changes. This can cause overlapping floors to refine incorrectly [S1, unofficial].
++*   **Calibration Error:** Refinement cannot distinguish between calibration errors (e.g., stale camera calibration) and actual shape changes, causing overlapping floors to refine incorrectly [S1, unofficial].
+ *   **Block Boundaries:** Small objects cut by block boundaries split their evidence, as a block is judged from only two sampled cells [S1, unofficial].
+ *   **Seams:** Seams between levels are not stitched; the viewer textures from the set's first camera only [S1, unofficial].
+@@ -152,11 +225,11 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Per-frame host time is dominated by fusion and remeshing. On an Apple M5 Max, 7.2 ms per fused frame with 171 remeshes for 400 preloaded frames across three levels [S1, unofficial]. On a four-camera rig, ~24–29 sets/s, with ~16 ms per set at 1280×720 color and ~23 ms at 4K [S1, unofficial].
+-*   **Memory Complexity:** Reduces voxel count compared to uniform grids. In an offline prototype, it used 0.86× the voxels of a uniform 1 cm grid [S1, unofficial].
++*   **Time Complexity:** Per-frame host time is dominated by fusion and remeshing [S1, unofficial]. On an Apple M5 Max, 7.2 ms per fused frame with 171 remeshes for 400 preloaded frames across three levels [S1, unofficial]. On a four-camera rig, ~24–29 sets/s, with ~16 ms per set at 1280×720 color and ~23 ms at 4K [S1, unofficial].
++*   **Memory Complexity:** Reduces voxel count compared to uniform grids [S1, unofficial]. In an offline prototype, it used 0.86× the voxels of a uniform 1 cm grid [S1, unofficial].
+ *   **Accuracy:** Mesh accuracy is within 0.26 mm (accuracy) and 0.46 mm (coverage p95) of a uniform 5 mm grid, compared to 0.79 mm and 0.86 mm for a uniform 1 cm grid [S1, unofficial].
+ *   **Strengths:** Dynamic resolution adapts to scene complexity; leverages existing uniform grid infrastructure; reduces memory and meshing overhead [S1, unofficial].
+ *   **Limitations:** Seams between levels; sensitivity to calibration errors; small objects at block boundaries; host-side compaction latency [S1, unofficial].
+-*   **When to Use:** When memory and meshing performance are critical, and the scene has varying detail levels [S1, unofficial].
+-*   **When Not to Use:** When high precision is required across all levels without seams, or when calibration is unstable [S1, unofficial].
++*   **When to Use:** Not given in the sources.
++*   **When Not to Use:** Not given in the sources.
+ 
+ ## Background

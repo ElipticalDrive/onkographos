@@ -1,0 +1,259 @@
+Priority: P2. This adds no bandwidth of its own, but callers cannot keep more than one cross-GPU input transfer in flight without it. It also defines the lifetime contract that any asynchronous staged copy needs. Summary convert_gpu_to_g...
+
+Asynchronous GPU→GPU conversion: return a transfer handle with a ready event and a source read lease · Issue #14 · kevkrist/cuCascade · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Asynchronous GPU→GPU conversion: return a transfer handle with a ready event and a source read lease #14
+New issue
+Copy link
+New issue
+Copy link
+Open
+Open
+Asynchronous GPU→GPU conversion: return a transfer handle with a ready event and a source read lease#14
+Copy link
+Description
+kevkrist
+opened on Nov 6, 2026
+Issue body actions
+Priority: P2. This adds no bandwidth of its own, but callers cannot keep more than one cross-GPU input transfer in flight without it. It also defines the lifetime contract that any asynchronous staged copy needs.
+Summary
+convert_gpu_to_gpu blocks the calling thread until the copy finishes. It host-syncs the caller's stream on entry and the copy stream on exit. In between it syncs several more times per column, and when the source has no writer event it syncs the whole source device. Sirius depends on this blocking behavior: it releases the source batch's read lock as soon as the clone returns, and it prepares a task's inputs one at a time. A task with many remote inputs, such as a merge fan-in, therefore waits for each transfer before it starts the next.
+This issue proposes an asynchronous conversion that returns quickly with three things: the destination representation, an event that fires when the destination is ready, and a lease that keeps the source readable until the copy has finished reading it. Writer events on GPU sources become mandatory. Consumers wait on events instead of the host. The existing synchronous API stays as a thin wrapper.
+Evidence
+All numbers are from Sirius bb557b1a with cuCascade 1a92810 on 4× RTX PRO 6000 Blackwell. GPU0+GPU1 sit behind one PCIe switch and GPU2+GPU3 behind another; P2P works only within a switch. The converter file is identical on cuCascade main (5489112). Measurements are the warm mean of TPC-H iterations 2-4; nsys figures come from warm iteration 2.
+Regime (4 GPUs)
+Measurement
+Value
+How measured
+Host-pinned SF1000
+Host syncs per staged GPU→GPU copy
+~6
+nsys, cuStreamSynchronize/cudaStreamSynchronize inside convert:gpu_to_gpu:host_staging ranges, 10 exchange-heavy queries
+Host-pinned SF1000
+Share of exchange-only time with a host-staged copy in flight
+66% (exchange-only excess over 1 GPU: +3.15 s)
+nsys plus Quent task telemetry
+Host-pinned SF1000
+Serial merge fan-in: Q1 consumer preparation
+470 clones, 148 ms
+Quent preparation intervals; nsys clone ranges
+GPU-resident SF500
+Host syncs per staged copy
+7.4 (866 copies, mean 65 MB)
+nsys as above, all 22 queries
+GPU-resident SF500
+Exchange-only windows
+2.67 s profiled (2.08 s un-profiled). Staged copy in flight 1705 ms (64%), partition 243 ms, join 243 ms, other operators 179 ms, merge 107 ms, concat 76 ms, idle 97 ms
+nsys plus Quent
+GPU-resident SF200
+Exchange share of the 4-GPU gap
++0.76 s of 1.33 s
+Quent; sync counts not profiled at SF200
+Two observations matter here:
+Syncs per conversion scale with the schema, not the bytes. Code inspection gives this count per staged table: 1 on entry, 2 per leaf buffer, 1 more per nullable column, 2 more per string column, and 1 on exit (see Root cause). A three-column fixed-width table with no nulls already costs 1 + 3×2 + 1 = 8 syncs.
+Fan-in is serial by construction. Q1's merge consumer clones 470 partials one after another. Each clone_to returns only after its copy completes.
+Root cause
+cuCascade (main at 5489112), src/cudf/representation_converter_builtins.cpp:
+Line(s)
+What happens
+Host wait
+902
+stream.sync() on the caller's stream. In Sirius this is the consumer task's stream, not the producer's, so it neither replaces nor substitutes for the source writer event.
+always
+926
+target_stream is taken from the destination memory_space::acquire_stream() pool
+no
+933
+gpu_source.wait_for_writer(target_stream)
+cudaDeviceSynchronize() on the source device when the writer is unknown (src/cudf/gpu_data_representation.cpp:245-253)
+665, 694
+peer_copy_into staged branch: target_stream.sync() after the D2H leg and again after the H2D leg, per leaf buffer
+2 per leaf buffer
+738
+alloc_and_peer_copy_sync: null masks are synced so cudf factories may read them
+1 per nullable column
+796, 804/813
+String columns: sync, 4- or 8-byte readback of the last offset, sync
+2 per string column
+947
+target_stream.sync() before returning
+always
+The header include/cucascade/cudf/gpu_data_representation.hpp:43-55 already documents the danger of the unknown-writer branch. A device-wide sync waits for unrelated work, including work that is itself waiting on the calling thread, so it can deadlock.
+Sirius builds on this blocking contract:
+src/pipeline/batch_lock_utils.hpp:127-143: the cross-GPU branch calls read_accessor.clone_to<gpu_table_representation>(...) and then drops read_accessor. The comment at lines 129-132 states the assumption: the copy is complete when clone_to returns, so holding the read lock across the call is enough.
+src/op/sirius_physical_operator.cpp:132-170: pipelineable_operator_data::prepare_for_processing loops over the task's input batches and calls lock_and_prepare_batch for each in turn. Every remote input therefore costs a full blocking transfer before the next one is issued.
+src/pipeline/gpu_pipeline_task.cpp:735-738: after preparation, stream.sync() runs only so that Quent preparation timing is accurate.
+Simply deleting sync() calls would be unsafe. The source read lock, the host staging blocks, and the destination table's readiness all depend on these waits today.
+Proposed fix
+API (cuCascade)
+Add an asynchronous conversion alongside the synchronous one:
+```
+namespace cucascade {
+
+/// Owns everything an in-flight conversion needs until the device finishes it.
+class transfer_handle {
+ public:
+  /// Event recorded on the destination device after the last write to the target; equals the
+  /// target representation's writer event.
+  [[nodiscard]] cudaEvent_t ready_event() const noexcept;
+  /// Makes `consumer` wait for the target (cudaStreamWaitEvent; no host wait).
+  void wait(::cuda::stream_ref consumer) const;
+  /// Non-blocking completion check (cudaEventQuery); rethrows a recorded CUDA error.
+  [[nodiscard]] bool is_complete() const;
+  /// Host wait; releases the leases. The synchronous API is convert_async + synchronize().
+  void synchronize();
+  /// Destruction before completion never frees in-flight resources: it either hands the leases
+  /// to a retire lane (below) or, if none is configured, waits on the host.
+  ~transfer_handle();
+ private:
+  // source read lease, host staging allocation, events, error slot
+};
+
+struct async_conversion {
+  std::unique_ptr<idata_representation> target;  // writer event = ready event
+  transfer_handle handle;
+};
+
+}  // namespace cucascade
+```
+Entry points:
+representation_converter_registry::convert_async<Target>(source_lease, target_space | reservation, stream).
+read_only_data_batch::clone_to_async<Target>(...), which returns {std::shared_ptr<data_batch> clone, transfer_handle}. The handle holds its own read_only_data_batch on the source, taken with to_read_only(). While that lease exists the source cannot be made mutable, so it cannot be spilled, downgraded, or destroyed under the copy.
+The existing representation_converter_fn signature and clone_to overloads remain. They become convert_async(...) followed by handle.synchronize().
+Semantics
+Writer events are required. A GPU source without a writer event is a contract violation for convert_async: it throws cucascade::logic_error before enqueuing anything. The synchronous wrapper keeps today's device-sync fallback for one release, counts each use (see Per-conversion transfer records: route actually used, bytes, legs, syncs and pool identity #15), and logs the first occurrence per process. After that the fallback is removed.
+No entry sync. Line 902 goes away. Source readiness comes from wait_for_writer(<source-device stream>).
+Each leg runs on its owning device's stream. D2H runs on a source-device stream with the source device current. H2D runs on the destination stream, gated by per-chunk events. This is the Pipelined host-staged GPU→GPU copies for non-P2P device pairs (convert_gpu_to_gpu / peer_copy_into) #12 design, and it also fixes audit F2. P2P copies stay on the destination stream.
+The host never reads device data during assembly. This builds on the plan/allocate/transfer/assemble split from Pipelined host-staged GPU→GPU copies for non-P2P device pairs (convert_gpu_to_gpu / peer_copy_into) #12:
+Null counts come from the source.
+Columns are built with constructors that take an explicit null_count, so no mask is read on the host. That removes the sync at line 738.
+String chars sizes are known before the transfer: read in one batched source-side readback per table, or carried as producer metadata. That removes the syncs at lines 796-814.
+Any cudf factory that launches kernels does so on the destination stream, which already orders them after the copies.
+Leases end at completion, not at return:
+The source lease is released after the last D2H (or peer) copy completes, using an event recorded on the source-device stream.
+Host staging blocks return to the pool after the last H2D completes.
+Release goes through a per-device retire lane. The existing cucascade::exec::retire_lane / cuda_event_completion_poll (include/cucascade/exec/cuda_event_completion_poll.hpp:147, :456) runs ownership-bearing captures after stream completion without a worker thread, and it is already used by fs_cache.
+Errors:
+Allocation failures (including cucascade_out_of_memory) are still thrown synchronously from convert_async. Sirius's OOM retry path keeps working unchanged.
+CUDA errors raised after enqueue are recorded in the handle and rethrown by is_complete(), synchronize(), or the next wait().
+Resources are never returned while device work that uses them may still be running.
+Phasing
+Phase
+Content
+Depends on
+0
+#12 PR 2 lands: plan/allocate/transfer/assemble, one sync per conversion, legs on their owning devices' streams
+—
+1
+transfer_handle, convert_async, clone_to_async; synchronous API rewritten on top of them; tests below. Move PR 3 of #12 (remove the final sync) here.
+0
+2
+Writer events mandatory for convert_async; telemetry counter for the synchronous fallback; batched string-size readback
+1
+3
+Sirius adoption (kevkrist/sirius#17). prepare_for_processing first enqueues every remote input, then makes the task stream wait on each ready event. The source leases are kept in the task's prepared state. The timing-only sync at gpu_pipeline_task.cpp:738 is replaced by GPU-event timing.
+1, 2
+Proposed knobs:
+Knob
+Where
+Default
+Meaning
+gpu_to_gpu_completion
+converter registry option
+sync until phase 3 validates, then async
+sync makes clone_to call synchronize() before returning; async returns the handle
+operator_params.async_input_preparation (proposed name)
+Sirius
+false → true after validation
+Enqueue all of a task's input clones before waiting
+Expected impact
+All figures below are estimates. The gain is incremental to #12, which removes most of the byte-bound staging time. This issue removes the host waits that remain and lets transfers overlap each other and the compute in the same phase.
+Regime (4 GPUs)
+Basis
+Estimate
+Confidence
+GPU-resident SF500
+After pipelined staging at ~90 GB/s, the staged time left is 55.9 GB ÷ 90 GB/s ≈ 0.62 s profiled, or ≈ 0.48 s un-profiled (× 2.08/2.67). The compute that can overlap it in the same windows is 243 + 243 + 179 + 107 + 76 = 848 ms profiled.
+Upper bound ≈ 0.48 s of the 2.71 s gap. Expect a fraction of that, because many consumers need all inputs before they compute.
+low
+Host-pinned SF1000
+Q1 merge fan-in is 470 serial clones in 148 ms. Queuing them removes the per-clone host waits but not the bytes.
+Up to ~0.15 s on Q1. Other fan-in consumers gain in proportion to their clone counts.
+medium for the bound, low for the realized share
+GPU-resident SF200
+Exchange is +0.76 s of the 1.33 s gap, and queries run 24-270 ms, so fixed per-transfer latency weighs more. Sync counts were not profiled at SF200.
+Small; not quantified
+low
+All
+No device-wide sync on unknown writers, so the deadlock hazard documented in gpu_data_representation.hpp:43-55 goes away
+correctness/robustness
+high
+Validation and acceptance criteria
+cuCascade tests (new test/data/test_gpu_to_gpu_async.cpp):
+Returns before completion.
+Inject a delay in the H2D leg using the slow-copy hook planned for Pipelined host-staged GPU→GPU copies for non-P2P device pairs (convert_gpu_to_gpu / peer_copy_into) #12 tests.
+Assert that convert_async returns while is_complete() is false.
+Then wait(consumer) followed by a consumer kernel must see exact bytes, for every supported type: fixed-width, decimal, STRING with INT32 and INT64 offsets, LIST, STRUCT with nested masks, DICTIONARY32, zero rows, and zero columns.
+Source lease. While a conversion is in flight, try_to_mutable() on the source batch fails. Spill or downgrade of the source cannot proceed. Once the D2H completion event has fired, it succeeds.
+Staging lifetime.
+Destroy the handle before completion: no host-pool block is reused while it is still in flight.
+Check this with a canary pattern, plus compute-sanitizer memcheck and racecheck.
+Writer contract.
+A source without a writer event makes convert_async throw before any work is enqueued.
+The synchronous wrapper increments the fallback counter.
+Errors. An injected CUDA error after enqueue surfaces from synchronize() and is_complete(). No leases leak.
+Concurrency.
+16 threads × 4 GPUs, all 12 directed pairs, many conversions per thread in flight before any wait.
+Shared destination stream pools.
+Results must be byte-exact and synccheck must be clean.
+Parity. gpu_to_gpu_completion = sync and async produce identical bytes.
+Sirius acceptance (after phase 3, reference machine):
+Check
+Target
+Results
+22/22 TPC-H queries identical to DuckDB CPU at 1, 2 ({0,1} and {0,2}) and 4 GPUs; host-pinned SF1000 88/88 per run
+Host waits during input preparation
+0 per remote input on the preparing thread (a CUPTI or counter hook shows no cuStreamSynchronize inside convert:gpu_to_gpu)
+Overlap
+nsys shows ≥ 2 conversions in flight at once within one multi-input task (Q1 merge, Q18 concat)
+Q1 merge fan-in preparation, host-pinned SF1000, 4 GPUs
+≥ 50% below the 148 ms baseline
+Suites
+No regression (> 1%) vs the same build with gpu_to_gpu_completion = sync: host-pinned SF1000 (16.51 s config), GPU-resident SF200 and SF500, 1 and 4 GPUs. Report the SF500 4-GPU delta against the estimate above.
+Stress
+Concurrent spill, query cancellation and OOM retry during exchange-heavy queries (Q3, Q9, Q18, Q21) with compute-sanitizer clean on a reduced scale factor
+Related
+Pipelined host-staged GPU→GPU copies for non-P2P device pairs (convert_gpu_to_gpu / peer_copy_into) #12: prerequisite. It provides plan/allocate/transfer/assemble, legs on their owning devices' streams, and one sync per conversion. Its PR 3 (final-sync removal) moves into this issue's phase 1.
+Exchange: drop forced P>=N partitioning, replace per-partition deep copies with slices, coalesce fragments, and prepare inputs concurrently sirius#17: the Sirius consumer. It needs queued input clones and slice transport.
+Per-conversion transfer records: route actually used, bytes, legs, syncs and pool identity #15: counts synchronous-fallback uses, host waits, and enqueue/ready timestamps per conversion.
+Record route, bytes, legs and host syncs for every cross-GPU transfer in Quent and NVTX sirius#26: the Sirius side of the same records.
+fix: verify pool peer access before granting it NVIDIA/cuCascade#203: pool peer-access grants. This is why same-switch pairs take the direct path today.
+Activity
+kevkrist
+added a parent issue on Nov 6, 2026
+Umbrella: cross-GPU data movement fixes for multi-GPU Sirius scaling #13
+Sign up for free to join this conversation on GitHub. Already have an account? Sign in to comment
+Metadata
+Metadata
+Assignees
+No one assigned
+Labels
+No labels
+No labels
+Type
+No type
+Projects
+No projects
+Milestone
+No milestone
+Relationships
+None yet
+Development
+No branches or pull requests
+Issue actions
+Open in GitHub Copilot app
+You can’t perform that action at this time.

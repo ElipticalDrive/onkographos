@@ -1,0 +1,251 @@
+--- v011.md
++++ v012.md
+@@ -4,127 +4,149 @@
+ 
+ ## Overview
+-CUDA Volume Ray Casting is a direct volume rendering method that parallelizes the ray casting algorithm on the NVIDIA GPU using the CUDA architecture, avoiding intermediate geometric entities and directly generating 2D images from 3D datasets [S1, S2][S6, unofficial]. It differs from standard OpenGL shader-based ray casting by providing explicit control over memory management (textures vs. global memory vs. surfaces) and kernel launch parameters, allowing for optimized data access patterns and interoperability with OpenGL resources [S2, S4]. Unlike object-order techniques like texture slicing, it places the full computational load on the fragment/pixel equivalent (threads) but offers greater flexibility in ray traversal logic [S8, unofficial].
++CUDA Volume Ray Casting is a direct volume rendering method that parallelizes the ray casting algorithm on the NVIDIA GPU using the CUDA architecture, avoiding intermediate geometric entities and directly generating 2D images from 3D data sets [S1, S2, S3][S6, unofficial]. It differs from standard OpenGL shader-based ray casting by providing explicit control over memory management (textures vs. global memory) and kernel launch parameters, allowing for optimized data access patterns such as using global memory for ray endpoints to ensure coalesced reads while using texture memory for filtered volume sampling [S2]. It differs from its sibling [GPU Raycasting](6192-gpu-raycasting.md) by leveraging the specific CUDA programming model (blocks, grids, shared memory) rather than the generic compute shader model, and from [GPU-based Ray-casting for Unstructured Grids](1118-gpu-based-ray-casting-for-unstructured-grids.md) by typically assuming structured 3D grid data mapped to 3D textures [S1, S2].
+ 
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Input:** 3D volume data (scalar field), transfer function (1D mapping from scalar to RGBA), camera parameters (eye position, view direction, near/far planes), and optionally pre-computed ray entry/exit points [S1, S2][S6, unofficial].
+-*   **Output:** 2D image buffer (color and opacity) stored in a Pixel Buffer Object (PBO) or surface object [S1, S4][S6, unofficial].
++- **Input:** A 3D volume dataset (scalar field), a 1D transfer function (mapping scalar values to RGBA), camera parameters (eye position, view direction, near/far planes), and image dimensions (width, height) [S6, unofficial].
++- **Output:** A 2D image buffer (color and opacity) stored in a Pixel Buffer Object (PBO) or surface object, which is then displayed via OpenGL [S1, S4][S6, unofficial].
+ 
+ **Data Structures:**
+-*   **Volume Data:** Stored in device memory as a 1D unsigned char array, mapped to a CUDA 3D Array (`cudaArray`) and bound to a 3D texture object (`texture<VolType, 3, cudaReadModeNormalizedFloat>`) [S1][S6, unofficial]. Linear filtering is enabled for trilinear interpolation [S2, S3].
+-*   **Transfer Function:** Stored in a 2D texture object (`texture<float4, 2, cudaReadModeElementType>`) [S6, unofficial]. The file format specifies points as `<scalar_value> <r> <g> <b> <a>`, where scalar is in [0, 255] and RGBA are normalized floats in [0.0, 1.0] [S6, unofficial].
+-*   **Ray Parameters:** Ray start/end points can be stored in global memory buffers (if computed dynamically) or in 2D textures (`texFirst`, `texLast`) if pre-computed via OpenGL proxy geometry [S2, S4][S6, unofficial].
+-*   **Output Buffer:** An OpenGL texture mapped to a CUDA surface object (`surface<void, cudaSurfaceType2D>`) to allow writing from the kernel, as CUDA cannot write directly to textures [S4][S6, unofficial].
++- **Volume Data:** Stored in device memory as a 1D unsigned char array, mapped to a CUDA 3D Array and bound to a 3D texture object for trilinear interpolation [S1, S4][S6, unofficial].
++- **Transfer Function:** Stored in a 2D texture object or global memory. The format typically consists of control points (scalar value, R, G, B, A) in ascending scalar order, with linear interpolation between points [S6, unofficial][S1].
++- **Ray Endpoints:** Pre-computed entry and exit points for each pixel, stored in 2D textures or global memory buffers. Using global memory is preferred for these unfiltered values to allow coalesced access [S2, S4][S6, unofficial].
++- **Output Buffer:** A 2D surface object mapped from an OpenGL PBO or CUDA array to allow writing from the kernel, as CUDA cannot write directly to textures [S4][S6, unofficial].
++
++**Parameters:**
++- `constantH`: Step size along the ray, typically calculated as $1.0 / \text{diagonal of the volume bounding box}$ [S6, unofficial].
++- `opacityThreshold`: Threshold for early ray termination, typically 0.99 [S4][S6, unofficial].
++- `boxMin`, `boxMax`: Bounding box of the volume, typically $(0,0,0)$ to $(1,1,1)$ in texture space or $(-1,-1,-1)$ to $(1,1,1)$ in world space depending on the intersection method [S1][S8, unofficial].
++- `c_invViewMatrix`: Inverse view matrix used to transform ray directions from screen space to world space [S6, unofficial].
+ 
+ **Numbered Steps:**
++1.  **Thread Indexing:** Calculate the unique linear index for each thread/ray using `index = blockIdx.x * blockDim.x + threadIdx.x` and `y = blockIdx.y * blockDim.y + threadIdx.y` [S1, S4][S8, unofficial].
++2.  **Bounds Check:** Verify that `x < width` and `y < height` [S4].
++3.  **Ray Setup:**
++    -   **Option A (Pre-computed):** Fetch ray start (`first`) and end (`last`) points from `texFirst` and `texLast` textures [S4][S6, unofficial].
++    -   **Option B (Dynamic):** Calculate ray origin and direction from screen coordinates $(u, v)$ using the inverse view matrix and camera parameters. Compute intersection with the volume bounding box to find entry (`lin`) and exit (`lout`) distances [S1][S6, S8, unofficial].
++4.  **Ray Initialization:** Compute ray direction `direction = normalize(last - first)` (or normalized eye ray), length `D = length(last - first)`, and step vector `rayStep = direction * constantH`. Initialize position `tr = first` and accumulator `color = float4(0.0f, 0.0f, 0.0f, 1.0f)` [S4][S6, unofficial].
++5.  **Ray Marching Loop:** Iterate `t` from 0 to `D` with increment `constantH`:
++    a.  **Sample Volume:** Fetch scalar value `scalar = tex3D(volume, tr.x, tr.y, tr.z)` [S4][S6, unofficial].
++    b.  **Transfer Function:** Fetch RGBA `samp = tex2D(transFunc, scalar, 0.5f)` [S4][S6, unofficial].
++    c.  **Opacity Conversion:** Convert transfer function alpha to optical depth opacity: `samp.w = 1.0f - expf(-0.5f * samp.w)` [S4][S6, unofficial].
++    d.  **Pre-multiply Color:** `samp.x *= samp.w; samp.y *= samp.w; samp.z *= samp.w;` [S4].
++    e.  **Composite (Under Operator):**
++        -   `color.x += samp.x * color.w;`
++        -   `color.y += samp.y * color.w;`
++        -   `color.z += samp.z * color.w;`
++        -   `color.w *= (1.0f - samp.w);` [S4][S6, unofficial].
++    f.  **Early Termination:** If `1.0f - color.w > opacityThreshold`, break loop [S4][S6, unofficial].
++    g.  **Advance Ray:** `tr += rayStep` [S4][S6, unofficial].
++6.  **Finalize:** Calculate final alpha `color.w = 1.0f - color.w` [S4][S6, unofficial].
++7.  **Write Output:** Convert `color` to `uchar4` (multiply by 255) and write to the surface using `surf2Dwrite` [S4][S6, unofficial].
+ 
+-1.  **Initialization:**
+-    *   Load volume data into a 1D device array.
+-    *   Create a CUDA 3D Array and copy data from the 1D array to the 3D Array [S1].
+-    *   Bind the 3D Array to a 3D texture object with linear filtering and clamp addressing [S6, unofficial].
+-    *   Load transfer function into a 2D texture object [S6, unofficial].
+-    *   If using pre-computed ray hits, render proxy geometry into OpenGL textures and register them with CUDA via `cudaGraphicsGLRegisterImage` and map to CUDA arrays/textures [S2, S4].
+-    *   Create an output PBO, register it with CUDA, and bind it to a CUDA surface for writing [S4][S6, unofficial].
++**Pseudocode:**
++```python
++import math
+ 
+-2.  **Kernel Launch Setup:**
+-    *   Calculate grid and block dimensions. A common configuration is a block size of `dim3(8, 16)` or `dim3(16, 16)` and a grid size calculated to cover the image width and height: `dim3(iDivUp(width, blockSize.x), iDivUp(height, blockSize.y))` [S8, unofficial].
+-    *   Pass constants (image dimensions, step size, light direction, inverse view matrix) to the kernel via `cudaMemcpyToSymbol` or kernel arguments [S6, S8, unofficial].
++def volume_rendering_kernel(width, height, volume_data, trans_func, first_tex, last_tex, step_size, opacity_threshold):
++    # Runtime provides x, y based on blockIdx and threadIdx
++    x = ... 
++    y = ...
+ 
+-3.  **Ray Casting Kernel Execution (Per Thread):**
+-    Each thread corresponds to one pixel (one ray).
++    if x < width and y < height:
++        # 1. Get ray endpoints
++        first = first_tex[x, y]
++        last = last_tex[x, y]
++        
++        # 2. Compute ray direction and length
++        dir_x = last.x - first.x
++        dir_y = last.y - first.y
++        dir_z = last.z - first.z
++        dist = math.sqrt(dir_x**2 + dir_y**2 + dir_z**2)
++        
++        if dist > 0:
++            dir_x /= dist
++            dir_y /= dist
++            dir_z /= dist
++        else:
++            dir_x, dir_y, dir_z = 0.0, 0.0, 0.0
++            
++        # 3. Initialize accumulation
++        tr_x, tr_y, tr_z = first.x, first.y, first.z
++        color_r, color_g, color_b, color_a = 0.0, 0.0, 0.0, 1.0
++        step_x = dir_x * step_size
++        step_y = dir_y * step_size
++        step_z = dir_z * step_size
+ 
+-    1.  **Thread Indexing:** Calculate pixel coordinates $(x, y)$:
+-        $$x = \text{blockIdx.x} \times \text{blockDim.x} + \text{threadIdx.x}$$
+-        $$y = \text{blockIdx.y} \times \text{blockDim.y} + \text{threadIdx.y}$$
+-        Check bounds: `if (x >= width || y >= height) return;` [S4][S8, unofficial].
+-
+-    2.  **Ray Setup:**
+-        *   **Option A (Pre-computed Hits):** Fetch ray start (`first`) and end (`last`) points from `tex2D(texFirst, x, y)` and `tex2D(texLast, x, y)` [S4][S6, unofficial].
+-        *   **Option B (Dynamic Intersection):**
+-            *   Calculate normalized screen coordinates $u, v \in [-1, 1]$:
+-                $$u = \frac{x}{\text{width}} \times 2 - 1$$
+-                $$v = \frac{y}{\text{height}} \times 2 - 1$$
+-            *   Compute eye ray direction in world space using the inverse view matrix and camera parameters, then normalize [S6, S7, unofficial].
+-            *   Intersect the ray with the volume bounding box (e.g., $[-1, 1]^3$ or $[0, 1]^3$) to find entry ($t_{near}$) and exit ($t_{far}$) distances [S1][S8, unofficial].
+-            *   Clamp $t_{near}$ to the near clip plane distance if necessary [S6, S8, unofficial].
+-            *   Set ray origin `tr` to the entry point and direction `direction` to the normalized eye ray direction [S4][S6, unofficial].
+-
+-    3.  **Initialization of Accumulators:**
+-        *   Initialize accumulated color `color = float4(0.0f, 0.0f, 0.0f, 0.0f)` (or `color.w = 1.0f` for the "over" operator variant where `w` represents the remaining background transmission) [S4][S6, unofficial].
+-        *   Calculate step size `constantH` (e.g., $1.0 / \text{diagonal of bounding box}$) [S6, unofficial].
+-        *   Calculate ray step vector: `rayStep = direction * constantH` [S4][S6, unofficial].
+-
+-    4.  **Ray Marching Loop:**
+-        Iterate along the ray from $t=0$ to $t=D$ (where $D$ is the ray length inside the volume) with increment `constantH`.
++        # 4. Ray marching loop
++        t = 0.0
++        while t <= dist:
++            # Sample volume
++            scalar = volume_data[tr_x, tr_y, tr_z]
++            
++            # Lookup transfer function
++            samp_r, samp_g, samp_b, samp_a = trans_func[scalar, 0.5]
++            
++            # Convert alpha to optical depth
++            samp_a = 1.0 - math.exp(-0.5 * samp_a)
++            
++            # Pre-multiply color
++            samp_r *= samp_a
++            samp_g *= samp_a
++            samp_b *= samp_a
++            
++            # Composite using under operator
++            color_r += samp_r * color_a
++            color_g += samp_g * color_a
++            color_b += samp_b * color_a
++            color_a *= (1.0 - samp_a)
++            
++            # Early termination
++            if 1.0 - color_a > opacity_threshold:
++                break
++                
++            # Advance
++            tr_x += step_x
++            tr_y += step_y
++            tr_z += step_z
++            t += step_size
++            
++        # Finalize alpha
++        color_a = 1.0 - color_a
+         
+-        1.  **Sample Volume:** Get scalar value at current position `tr`:
+-            $$scalar = \text{tex3D}(volume, tr.x, tr.y, tr.z)$$
+-            Note: If the volume is centered at $(0,0,0)$ with extent $[-0.5, 0.5]$, texture coordinates require shifting: $x_{tex} = x + 0.5$, $y_{tex} = y + 0.5$, $z_{tex} = 1.0 - (z + 0.5)$ to map to $[0, 1]$ [S6, unofficial].
+-        
+-        2.  **Lookup Transfer Function:**
+-            $$samp = \text{tex2D}(transFunc, scalar, 0.5f)$$
+-            This returns RGBA. The alpha component `samp.w` is often an optical depth or density value.
+-        
+-        3.  **Convert Alpha:**
+-            Convert the transfer function alpha to opacity $\alpha_{now}$:
+-            $$\alpha_{now} = 1.0 - \exp(-0.5 \times samp.w)$$
+-            [S4][S6, unofficial].
+-        
+-        4.  **Pre-multiply Color:**
+-            $$samp.rgb = samp.rgb \times \alpha_{now}$$
+-            [S4][S6, unofficial].
+-        
+-        5.  **Composite (Front-to-Back):**
+-            Using the "under" operator (where `color.w` is the accumulated background transmission):
+-            $$color.rgb += samp.rgb \times color.w$$
+-            $$color.w = color.w \times (1.0 - \alpha_{now})$$
+-            [S4][S6, unofficial].
+-            *Note: Some implementations use the standard "over" operator where `color.a` accumulates opacity. The logic above corresponds to the code snippets in [S4][S6, unofficial].*
+-        
+-        6.  **Early Ray Termination (ERT):**
+-            If the accumulated opacity exceeds a threshold (e.g., $1.0 - color.w > 0.99$), break the loop [S4][S6, unofficial].
+-        
+-        7.  **Advance Ray:**
+-            $$tr = tr + rayStep$$
+-            [S4][S6, unofficial].
+-
+-    5.  **Finalize and Write:**
+-        *   Calculate final alpha: $\alpha_{final} = 1.0 - color.w$ [S4][S6, unofficial].
+-        *   Convert `color` to `uchar4` by multiplying RGB and A by 255 [S4][S6, unofficial].
+-        *   Write to the output surface:
+-            ```python
+-            surf2Dwrite(uchar4(color.x*255, color.y*255, color.z*255, color.w*255), surf, x*sizeof(uchar4), y, cudaBoundaryModeClamp)
+-            ```
+-            [S4][S6, unofficial].
+-
+-**Parameters:**
+-*   **Ray Step Size (`constantH`):** Typically $1.0 / \text{diagonal}$ of the volume bounding box [S6, unofficial]. In some experiments, 0.01 AU for a 1x1x1 AU volume [S3].
+-*   **Opacity Threshold:** 0.99 for early termination [S4][S6, unofficial].
+-*   **Eye Position:** Often fixed at $(0, 0, 6)$ with view plane at $z=3$ in simplified models [S1].
+-*   **Bounding Box:** Commonly $[-1, 1]^3$ or $[0, 1]^3$ [S1][S8, unofficial].
++        # Write to output surface
++        out_r = min(255, int(color_r * 255.0))
++        out_g = min(255, int(color_g * 255.0))
++        out_b = min(255, int(color_b * 255.0))
++        out_a = min(255, int(color_a * 255.0))
++        output_surface[x * 4, y] = (out_r, out_g, out_b, out_a)
++```
+ 
+ **Edge Cases and Pitfalls:**
+-*   **Texture Writing:** CUDA cannot write to textures. The output must be a surface bound to a CUDA array [S4].
+-*   **Coordinate Systems:** Volume data centered at $(0,0,0)$ requires specific coordinate transformations to map to texture space $[0,1]$ [S6, unofficial].
+-*   **Warp Divergence:** Early ray termination causes warp divergence because threads in a warp wait for the slowest thread to finish [S2].
+-*   **Interoperability:** OpenGL and CUDA resource sharing requires explicit registration and mapping, which must be done once and persists [S4].
++-   **Coordinate Transformation:** Volume data is often centered at $(0,0,0)$ with extent $[-0.5, 0.5]$, but texture coordinates are $[0, 1]$. Correct mapping requires shifting x/y by $+0.5$ and z by $1.0 - (z + 0.5)$ [S6, unofficial].
++-   **Near Plane Clipping:** Rays must be clamped to the near plane distance to prevent sampling outside the volume or causing artifacts [S6, unofficial].
++-   **Warp Divergence:** Early ray termination causes warp divergence because threads in a warp operate in lock-step; threads must wait for the slowest thread to finish [S2].
++-   **Texture vs. Global Memory:** Do not use textures for ray endpoints if filtering is not required, as global memory allows for coalesced access which is faster [S2].
++-   **Writing to Output:** CUDA cannot write to textures; the output must be mapped to a surface object [S4].
+ 
+ ## Subtopics
+ 
+ ### [GPU Volume Rendering with Shared Memory Caching and Phong Shading](21421-gpu-volume-rendering-with-shared-memory-caching-and-phong-sh.md)
+-An interactive CUDA-based method using shared memory to cache voxel samples for neighbor access during gradient-based Phong shading, reducing global memory bandwidth pressure compared to standard per-pixel marching.
++An interactive CUDA-based method that batches sample fetches into shared memory to reduce global memory bandwidth pressure when computing gradients for Phong shading. Choose this when lighting calculations are required and memory bandwidth is a bottleneck.
+ 
+ ### [1D Volume Ray Casting with Z-Buffer Clipping](22426-1d-volume-ray-casting-with-z-buffer-clipping.md)
+-A technique using a pre-computed Z-buffer to determine exact ray entry/exit points, differing from standard CUDA raycasting by relying on depth buffer information rather than geometric intersection or pre-rendered hit textures.
++A technique using a pre-computed Z-buffer to determine exact ray segment bounds. Choose this when precise ray clipping is needed without dynamic ray-box intersection calculations.
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** $O(N \cdot M)$ where $N$ is the number of pixels and $M$ is the number of samples per ray. Early ray termination reduces the average $M$.
+-*   **Memory Complexity:** $O(V)$ for the volume data, where $V$ is the number of voxels. Additional memory for transfer functions and ray buffers is minimal.
+-*   **Performance:** On an NVIDIA GeForce 8400M GS, CUDA-based ray casting achieved 0.703s for a 64x64x64 dataset and 0.735s for a 256x256x256 dataset, showing a 1.15-1.16x speedup over a standard GPU-based (OpenGL shader) implementation [S1]. It achieved a 15x speedup over an Intel Xeon processor implementation [S5, unofficial].
+-*   **Strengths:** High parallelism, direct control over memory access patterns (textures for filtering, global memory for coalesced reads), and seamless OpenGL interoperability [S2, S4].
+-*   **Limitations:** Warp divergence due to early ray termination [S2]. Performance is heavily dependent on memory bandwidth and the efficiency of texture fetches [S2].
++-   **Time Complexity:** $O(W \times H \times N)$, where $W, H$ are image dimensions and $N$ is the number of samples per ray [G]. Early termination reduces the average $N$ [G].
++-   **Memory Complexity:** $O(V)$ for the volume data, where $V$ is the number of voxels [G].
++-   **Performance:** On an NVIDIA GeForce 8400M GS, CUDA-based ray casting achieved 0.703s for a 64x64x64 volume and 0.735s for a 256x256x256 volume, showing a 1.15-1.16x speedup over standard GPU-based (OpenGL shader) implementations [S1]. A 15x speedup over Intel Xeon was reported on an 8800GTX [S5, unofficial].
++-   **Strengths:** High parallelism, direct memory access control, interoperability with OpenGL via PBOs, and efficient use of texture hardware for filtering [S1, S2, S4].
++-   **Limitations:** Warp divergence due to early termination, high memory bandwidth requirements for large volumes, and complexity in managing CUDA-OpenGL interoperability [S2, S4].
++-   **When to use:** Real-time or interactive volume rendering on NVIDIA hardware where fine-grained control over memory access and kernel execution is needed [G].
++-   **When not to use:** When cross-platform compatibility is required (use OpenGL Compute Shaders or OpenCL), or when rendering unstructured grids without structured texture mapping [G].
+ 
+ ## Background
+-CUDA Volume Ray Casting was developed to leverage the parallel computing capabilities of NVIDIA GPUs for direct volume rendering, which is computationally intensive due to the large amount of calculation required for ray traversal and compositing [S1]. It emerged as an optimization over standard OpenGL fragment shader implementations, offering better memory management and performance [S1, S2]. Early implementations demonstrated significant speedups over CPU-based and standard GPU-based approaches [S1][S5, unofficial].
++CUDA Volume Ray Casting was developed as part of the broader adoption of General-Purpose computing on GPUs (GPGPU) in the mid-2000s [G]. The method leverages the CUDA programming model introduced by NVIDIA to parallelize the inherently parallel ray casting algorithm [S5, unofficial]. Early implementations demonstrated significant performance gains over CPU-based and CELL processor implementations [S5, unofficial] and standard OpenGL shader-based approaches by optimizing memory access patterns and utilizing the specific features of the CUDA architecture, such as texture caching and surface writes [S1, S2].
+ 
+ ## Sources

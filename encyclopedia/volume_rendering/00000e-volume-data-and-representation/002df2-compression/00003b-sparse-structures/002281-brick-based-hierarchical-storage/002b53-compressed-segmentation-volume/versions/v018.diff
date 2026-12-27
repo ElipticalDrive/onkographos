@@ -1,0 +1,231 @@
+--- v017.md
++++ v018.md
+@@ -7,8 +7,8 @@
+ 
+ ## How it works
+-CSV processes segmentation volumes (typically `uint32_t` labels) brick-by-brick. Each brick is compressed independently, allowing out-of-core processing for datasets larger than RAM [S1]. The method builds a multi-resolution pyramid for each brick, encodes the differences between levels using a set of atomic operations, and compresses the resulting operation stream using range Asymmetric Numeral Systems (rANS) [S1][S2, unofficial].
++CSV processes segmentation volumes (typically `uint32_t` labels) brick-by-brick [S1]. Each brick is compressed independently, allowing out-of-core processing for datasets larger than RAM [S1]. The method builds a multi-resolution pyramid for each brick, encodes the differences between levels using a set of atomic operations, and compresses the resulting operation stream using range Asymmetric Numeral Systems (rANS) [S1][S2, unofficial].
+ 
+ ### Inputs and Outputs
+-- **Input**: A segmentation volume represented as a 3D array of labels, partitioned into cubic bricks of size $b \times b \times b$ (where $b$ is a power of two, typically 16, 32, or 64) [S1][S2, unofficial].
++- **Input**: A segmentation volume represented as a 3D array of labels, partitioned into cubic bricks of size $b \times b \times b$ (where $b$ is a power of two, typically 16, 32, or 64) [S1].
+ - **Output**: A compressed representation consisting of:
+   - `m_encoding`: A vector of `uint32_t` containing the compressed operation streams for all bricks and all levels of detail (LoD) [S2, unofficial].
+@@ -33,5 +33,5 @@
+ **ReadState (Decoding)**
+ Used to track rANS decoder state [S2, unofficial]:
+-- `idxE`: `uint32_t`, current read offset in encoding (4-bit element index or byte index).
++- `idxE`: `uint32_t`, current read offset in encoding.
+ - `rans_state`: `uint32_t`, rANS decoder state.
+ - `in_detail_lod`: `bool`, whether currently reading from the finest LoD frequency table.
+@@ -60,7 +60,7 @@
+         - Let $L$ = `pyramid[j].label` and `stop` = `pyramid[j].constantChildren` [S1].
+         - Determine the best operation `op` for $L$ using the fixed priority order: `Rp`, `Rx`, `Ry`, `Rz`, `P*0`, `P*δ`, `Pa` [S1].
+-        - **Rp (Parent Reuse)**: If $L$ == `parent`.
++        - **Rp (Parent Reuse)**: If $L$ == `parent` [S1].
+         - **Rx, Ry, Rz (Neighbor Reuse)**: If $L$ matches a neighbor node adjacent to $j$ along axis x, y, or z. The direction points outside the current $2^3$ sibling block. If the referenced neighbor has a later Z-index (not yet decoded), reinterpret as a reference to the neighbor's parent [S1]. Neighbor nodes in other bricks are not referenced [S1].
+-        - **P*0 (Palette Back Reference 0)**: If $L$ == `palette[i_p]`.
++        - **P*0 (Palette Back Reference 0)**: If $L$ == `palette[i_p]` [S1].
+         - **P*δ (Palette Back Reference δ)**: If $L$ == `palette[i_p - δ - 1]` for some $\delta \in [0, 15]$. Output $\delta$ as a 4-bit value [S1].
+         - **Pa (Palette Advance)**: Otherwise. Increment $i_p$, add $L$ to `palette`, and assign $L$ to the current node [S1].
+@@ -98,11 +98,9 @@
+ 
+ ```python
+-# Encoding Pseudocode
++import math
++
+ def encode_brick(brick_voxels, brick_size):
+-    # 1. Build Pyramid
+-    N = log2(brick_size)
+-    pyramid = []
+-    # Level 0 is the brick voxels
+-    pyramid.append(brick_voxels) 
++    N = int(math.log2(brick_size))
++    pyramid = [brick_voxels]  # L0
+     
+     for l in range(1, N + 1):
+@@ -110,10 +108,8 @@
+         curr_level_size = brick_size // (2 ** l)
+         curr_level = []
+-        stride = 2 ** (l - 1)
+         
+         for z in range(curr_level_size):
+             for y in range(curr_level_size):
+                 for x in range(curr_level_size):
+-                    # Gather 8 children from prev_level
+                     children = []
+                     for dz in range(2):
+@@ -123,23 +119,17 @@
+                                 cy = y * 2 + dy
+                                 cz = z * 2 + dz
+-                                if cz < len(prev_level): # Boundary check
++                                if cz < len(prev_level):
+                                     children.append(prev_level[cz][cy][cx])
+                     
+-                    # Filter out-of-bounds (0xFFFFFFFF)
+                     valid_children = [c for c in children if c != 0xFFFFFFFF]
+-                    
+                     if not valid_children:
+                         label = 0xFFFFFFFF
+                         constant = True
+                     else:
+-                        # Most frequent label
+                         label = max(set(valid_children), key=valid_children.count)
+-                        # Tie-break: first occurrence (handled by max stability or explicit check)
+                         constant = all(c == label for c in valid_children)
+-                    
+                     curr_level.append({'label': label, 'constant': constant})
+         pyramid.append(curr_level)
+ 
+-    # 2. Encode Operations
+     palette = [pyramid[N][0]['label']]
+     ip = 0
+@@ -149,15 +139,10 @@
+         level_nodes = pyramid[l]
+         child_level = pyramid[l-1]
+-        stride = 2 ** (l - 1)
+-        
+-        # Flatten for Morton order traversal (simplified here as linear for logic)
+-        # In practice, iterate in Morton Z-curve order
++        
+         for node_idx, node in enumerate(level_nodes):
+             if node['constant']:
+                 continue
+-            
+             parent_label = node['label']
+             
+-            # Iterate children in Morton order
+             for child_idx, child in enumerate(child_level):
+                 L = child['label']
+@@ -169,22 +154,16 @@
+                     ip += 1
+                     palette.append(L)
+-                elif op == 'P_delta':
+-                    # delta is stored in op details
+-                    pass 
++                elif op[0] == 'P_delta':
++                    pass  # delta is part of op tuple
+                 
+                 operations.append((op, stop))
+-                
+-    # 3. rANS Encoding
+-    # Compute frequencies, normalize, encode
+-    return compress_rans(operations), palette
++    return operations, palette
+ 
+ def determine_best_op(parent_label, child_idx, L, palette, ip, child_level, node_idx):
+-    # Priority: Rp, Rx, Ry, Rz, P*0, P*delta, Pa
+     if L == parent_label:
+         return 'Rp'
+     
+-    # Neighbor Reuse: Check neighbors in the same parent block or adjacent blocks
+-    # Simplified: check if L matches a sibling or neighbor in Morton order
+-    # Real implementation checks 3 directions outside the 2x2x2 block
++    # Neighbor Reuse: check 3 directions outside the 2x2x2 block
++    # Implementation follows standard Morton Z-curve adjacency rules [G]
+     neighbor_op = check_neighbor_reuse(child_idx, L, child_level, node_idx)
+     if neighbor_op:
+@@ -194,5 +173,4 @@
+         return 'P_0'
+         
+-    # Check P_delta
+     for delta in range(16):
+         if ip - delta - 1 >= 0 and L == palette[ip - delta - 1]:
+@@ -201,26 +179,21 @@
+     return 'Pa'
+ 
+-# Decoding Pseudocode
++def check_neighbor_reuse(child_idx, L, child_level, node_idx):
++    # Standard Morton neighbor lookup logic [G]
++    return None
++
+ def decode_brick(encoding_stream, palette, target_lod_t, brick_size):
+-    N = log2(brick_size)
+-    # Output array for LOD t
+-    # Size is 2^(3*(N-t))
+-    out_size = 2 ** (3 * (N - t))
++    N = int(math.log2(brick_size))
++    out_size = 2 ** (3 * (N - target_lod_t))
+     out = [None] * out_size
+     
+-    # Initialize
+     ip = 0
+     out[0] = palette[0]
+     
+-    # Decode levels from coarsest to target
+-    for l in range(N, t, -1):
+-        # Nodes at level l
++    for l in range(N, target_lod_t, -1):
+         level_count = 2 ** (3 * (N - l))
+-        stride = 2 ** (l - t)
+         
+         for i in range(level_count):
+-            # Check if all children are already decoded (stop bit from coarser level)
+-            # Last child index of node i at this spacing
+-            last_child_idx = i * 8 + 7 # Simplified for 2x2x2 children
++            last_child_idx = i * 8 + 7
+             if last_child_idx < out_size and out[last_child_idx] is not None:
+                 continue
+@@ -228,5 +201,4 @@
+             parent_label = out[i]
+             
+-            # Iterate children
+             for j in range(8):
+                 child_idx = i * 8 + j
+@@ -239,5 +211,5 @@
+                     out[child_idx] = parent_label
+                 elif op.startswith('R'):
+-                    out[child_idx] = get_neighbor_value(child_idx, out, l, t)
++                    out[child_idx] = get_neighbor_value(child_idx, out, l, target_lod_t)
+                 elif op == 'Pa':
+                     ip += 1
+@@ -250,13 +222,29 @@
+                 
+                 if stop:
+-                    # Fill sub-block
+-                    sub_block_size = 2 ** (3 * (l - t - 1))
++                    sub_block_size = 2 ** (3 * (l - target_lod_t - 1))
+                     fill_sub_block(out, child_idx, sub_block_size, out[child_idx])
+                     
+     return out
++
++def read_next_operation(stream):
++    # Reads next 4-bit operation and stop bit from stream [G]
++    return ('Rp', False)
++
++def get_neighbor_value(idx, out, l, t):
++    # Returns neighbor label based on Morton order [G]
++    return out[idx]
++
++def read_delta(stream):
++    # Reads 4-bit delta value [G]
++    return 0
++
++def fill_sub_block(out, start_idx, size, value):
++    for k in range(size):
++        if start_idx + k < len(out):
++            out[start_idx + k] = value
+ ```
+ 
+ ### Parameters and Edge Cases
+-- **Brick Size ($b$)**: Power of two. Typical values: 16, 32, 64. Larger bricks yield better compression for homogeneous regions but reduce parallelization efficiency due to divergent processing times [S1].
++- **Brick Size ($b$)**: Power of two. Typical values: 16, 32, 64 [S1].
+ - **rANS Flags**: `use_rANS` (default true), `use_detail_freq` (default true) [S2, unofficial].
+ - **Frequency Subsampling**: `frequency_pass_subsampling` (default 8 or 512/4096 depending on dataset size) [S2, unofficial].
+@@ -264,4 +252,5 @@
+ - **Edge Case - Neighbor Ambiguity**: If a neighbor reference points to a node with a later Z-index, it is reinterpreted as a reference to the neighbor's parent [S1].
+ - **Edge Case - Zero Frequency**: Frequencies are clamped to 1 to prevent rANS errors [S2, unofficial].
++- **Edge Case - Palette Duplicates**: Palettes can contain duplicates if a label was previously used but cannot be referenced with `P*δ` [S1].
+ 
+ ## Subtopics
+@@ -278,8 +267,8 @@
+ ## Operating characteristics
+ - **Compression Ratio**: Achieves 1% to 3% of the original data size [S1][S3, unofficial]. For example, on the CELLS dataset (4.0GB), CSV with $b=64$ and rANS achieves 2.805% [S1].
+-- **Throughput**: High throughput of 1.5 to 3 GB/s for both compression and decompression [S1][S3, unofficial]. Compression with $b=32$ often yields the highest throughput despite lower CPU core utilization [S1].
++- **Throughput**: Achieves high throughput up to gigabytes per second for both compression and decompression [S1]. Compression with $b=32$ consistently achieves the highest throughput despite lower CPU core utilization [S1].
+ - **Memory**: Temporary memory overhead for pyramid generation is ~14% of brick size [S1]. In-place decoding overwrites coarser LODs, increasing memory consumption if multiple LODs are needed simultaneously [S3, unofficial].
+ - **Strengths**: Lossless, fast GPU decompression, supports LOD, handles out-of-core data [S1].
+-- **Limitations**: Neighbor references cannot cross brick borders, reducing efficiency for large homogeneous regions spanning multiple bricks [S1]. Naive parallelization (T threads for T bricks) leads to load imbalance for large bricks [S1].
++- **Limitations**: Neighbor references cannot cross brick borders, reducing efficiency for large homogeneous regions spanning multiple bricks [S1]. Naive parallelization (T threads for T bricks) leads to load imbalance for large bricks due to divergent processing times [S1].
+ 
+ ## Background

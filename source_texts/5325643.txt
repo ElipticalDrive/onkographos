@@ -1,0 +1,335 @@
+# decimate
+
+Reduce a mesh to a few hundred vertices, keep its look with a baked normal map.
+
+![250 and 1 000 vertices, with and without the baked normal map](docs/images/hero.jpg)
+
+My diploma thesis from 2003, ported to C++20. Maybe it's useful to someone.
+The core also compiles to WebAssembly: **[try it in the browser](https://decimate.appdoo.de)** — the [web tool](#web-tool) runs the whole pipeline locally, nothing is uploaded.
+
+![version](https://img.shields.io/badge/version-0.12-blue)
+![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&logoColor=white)
+![license](https://img.shields.io/badge/license-MIT-green)
+
+## How it works
+
+![charts, packed atlas, baked normal map, normals on the model](docs/images/pipeline.jpg)
+
+```
+load        OBJ / Open Inventor / glTF (with its base-colour texture)
+reduce      QEM edge collapse, quadrics rebuilt along the way
+chartify    curvature-driven region growing
+flatten     bijective, free boundary (Smith & Schaefer 2015); LSCM optional
+pack        rotated-horizon packing, mitered gutter
+bake        raytraced normals and colour in one pass, seamless gutter (seam erasure, Liu et al. 2017)
+```
+
+Every level of detail is reduced from the input and gets its own atlas; nothing is inherited from the
+level above, so the coarse levels are as good as a direct reduction.
+
+## Seams in the valleys
+
+![charts and seams: 2003 cost (b = 0) vs concavity bias (b = 0.9), front and back](docs/images/seams.png)
+
+The region grow's edge cost `(1 − cos∠) × distance` has no sign: a valley and a ridge cost the same
+to cross, and the seams end up on the visible ridges (the spine of the horse). `ChartOptions::concavityBias`
+scales the cost by `1 + b` on concave edges and `1 − b` on convex ones, so the fronts stop in the valleys
+and the seams form where a tailor would put them: at the neck, the ears, where the legs meet the body
+(the minima rule; Seamster, Sheffer & Hart 2002). Reduced to 2 000 vertices, 16 charts:
+
+| concave share of seam length | b = 0 | b = 0.9 | all edges |
+|---|---|---|---|
+| Spot | 15 % | **61 %** | 28 % |
+| bunny | 13 % | **69 %** | 35 % |
+| horse | 12 % | **70 %** | 30 % |
+
+The charts get more compact too (isoperimetric ratio down on every model), but stretch rises with `b`:
+charts that flow over ridges wrap around limbs. The default is `0`, the 2003 cutter unchanged.
+
+**Straighten 2.0** (`ChartOptions::refineSeams`, off by default) straightens the seams: for every pair of
+neighbouring charts a min-cut finds the shortest boundary that keeps both charts' area, optionally letting the
+junctions move. On Spot it shortens the seams by 20 % and packs 63 % instead of 50 % of the atlas; on smooth
+meshes the seams end up within 2–8 % of the shortest path along triangle edges.
+
+## Flattening
+
+![Spot's atlas, flattened bijectively](docs/images/atlas.png)
+
+Every chart is flattened with Smith & Schaefer's free-boundary method: it minimises the
+symmetric Dirichlet energy with a barrier that keeps the map bijective at every step — no
+flipped triangle, no boundary crossing itself, and the outline is free to take whatever
+shape distorts least. LSCM (`Flattener::Lscm`) is kept as the fast alternative.
+
+| Spot, 16 charts | max chart stretch L2 | L∞ |
+|---|---|---|
+| LSCM | 1.114 | 6.79 |
+| bijective | **1.011** | **1.79** |
+
+(Sander et al. 2001 stretch; 1 = isometric.)
+
+## Chart borders
+
+**Mitered gutter.** Each chart outline is offset outward along its averaged edge
+normals, clamped at sharp corners.
+
+![chart outlines with their mitered gutter](docs/images/gutter.png)
+
+**Seam-correct fill.** The gutter gets the real neighbour triangle across the seam
+(half-edge `sym`), not dilated edge texels. Bilinear filtering at a seam samples
+matching texels.
+
+![seam-correct fill vs plain dilation](docs/images/seamfill.png)
+
+**Seam erasure.** In object space the texels along every seam are solved so both sides of
+the seam interpolate to the same value (Liu et al. 2017, section 4): the seam mismatch drops
+from ~2.5e-3 to ~1e-10 per channel on Spot. Tangent space is erased too, frame-aware: the
+MikkTSpace bases differ across a seam, so the solve matches the decoded normals, not the
+raw texel values (bunny: seam mismatch 3.3e-3 → 8.4e-6). The system is solved by multigrid on the
+texel grid (structure after Prada et al. 2018): the seam texels, where the penalty and the frame coupling
+live, get an exact sparse block-LDLᵀ solve, and the interior gets Gauss-Seidel on a Galerkin hierarchy.
+Spot 1024 in tangent space takes 1.0 s instead of 23 s for the direct solve, with 18 % of its memory, and
+matches it within one 8-bit level (`EraseSolver::Direct` keeps it as the reference).
+`Gutter::Seamless`, the default, is erasure in both spaces.
+
+![plain dilation vs seam erased](docs/images/seamless.png)
+
+## Simplification
+
+![dragon at 10 000, 5 000 and 1 000 vertices](docs/images/reduction.png)
+
+Garland–Heckbert quadrics, guarded against fold-overs and slivers. A summed quadric keeps the shape of the
+original facets around a vertex long after the triangles it prices have changed, so the quadrics are rebuilt
+from the current faces each time the vertex count has fallen by a factor `ReduceOptions::rebuildFactor`
+(CLI `--rebuild-quadrics`, default 1.2 in the tool, about +7–19 % time). The rebuild points depend only on
+the input, so a smaller target still passes through the larger target's mesh.
+
+Against Blender's Collapse decimate at 10 000 / 4 500 triangles on four field meshes (99th percentile of
+the symmetric surface distance, % of height; Blender's lod1 measured both ways):
+
+| lod1, p99 | decimate | Blender, from lod0 | Blender, from the input |
+|---|---|---|---|
+| mesh A | **0.161** | 0.195 | 0.209 |
+| mesh B | **0.076** | 0.086 | 0.097 |
+| mesh C | **0.278** | 0.374 | 0.506 |
+| mesh D | **0.277** | 0.381 | 0.514 |
+
+Mean, p99 and silhouette are lower on every mesh and level, at about half Blender's GPU vertex count. The
+single worst point (max) is still higher than Blender's at lod0.
+
+## Colour
+
+![textured Spot: original (2 930 vertices), lod0 (1 000) and lod1 (300), each on its own new atlas](docs/images/colour.jpg)
+
+A glTF input's base-colour texture is re-baked onto every level's new atlas, from the same rays as the normal
+map: at the ray's hit on the input the input's own UVs are interpolated and its texture is sampled. The model
+can be reduced as plain geometry and keep its colour. The colour gets the bake's dilate / seam-correct gutter;
+seam erasure is for normals only (on colour it smears across charts).
+
+**One texture for all levels** (`--shared-atlas`): every level is baked in its own tile, lod0 at full size on
+the left, the LODs in squares down the right column, and the tiles are copied texel for texel into one image.
+Each level keeps its own UVs into its tile. `--shared-atlas=square` keeps the image S × S (lod0 at 2S/3 top-left,
+the LODs down the right third) for renderers that need a fixed square texture.
+
+![Spot's lod0 and lod1 in one atlas](docs/images/shared-atlas.png)
+
+## Components
+
+No OpenGL, no OS, no globals in the core. Link only what you need:
+
+| Target | |
+|---|---|
+| `decimate::math` | vectors, matrices, CG / sparse solvers |
+| `decimate::types` | `MeshData`, `Face` |
+| `decimate::mesh` | half-edge mesh |
+| `decimate::io` | OBJ, Open Inventor, glTF / GLB |
+| `decimate::reduce` | `MeshData → MeshData` |
+| `decimate::chart` | segmentation, bijective / LSCM flattening, packing |
+| `decimate::bake` | normal-map bake, object / tangent space |
+| `decimate::seam` | seam erasure, seam straightening, seam metric |
+| `decimate::pipeline` | `chartify` + `bakeAtlas`: the whole pipeline in two calls |
+| `decimate::raytracing` | ray / triangle |
+| `decimate::all` | everything |
+
+## Build
+
+CMake ≥ 3.21, C++20. Tested on macOS; Linux should work; Windows untested.
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+ctest --test-dir build
+build/ui/mesh-viewer                 # opens model/spot.obj
+build/ui/mesh-viewer --shot out/     # writes each panel as an image
+```
+
+Libraries only: `-DMESH_BUILD_UI=OFF -DDECIMATE_BUILD_TESTS=OFF` (no downloads, no
+OpenGL). The viewer needs OpenGL and fetches GLFW; tests fetch Catch2. Without a
+build type CMake builds unoptimized.
+
+## Use
+
+```cmake
+find_package(decimate 0.12 REQUIRED COMPONENTS reduce)
+target_link_libraries(myapp PRIVATE decimate::reduce)
+```
+
+```cpp
+#include <decimate/reduce/reducer.h>
+
+decimate::MeshData low = decimate::reduce(high, 2000);   // target vertex count
+
+decimate::ReduceOptions o;
+o.rebuildFactor = 1.2;                                   // rebuild the quadrics (the CLI's default)
+decimate::MeshData better = decimate::reduce(high, 2000, o);
+```
+
+The whole pipeline (`decimate::pipeline`):
+
+```cpp
+#include <decimate/pipeline.h>
+
+auto atlas = decimate::chartify(low);                    // charts, flattened and packed, UV per corner
+auto baked = decimate::bakeAtlas(atlas, high);           // normal map, seamless gutter
+// baked.map.pixels: RGB8, baked.map.width × baked.map.height; atlas.uv: 3 per face
+```
+
+## Command line
+
+`decimate` runs the whole pipeline on a file (OBJ, Open Inventor, glTF, GLB) and writes GLB and/or OBJ+MTL+PNG, one
+file per level of detail, each with its own atlas and normal map (and colour map for a textured glTF), or all in
+one image with `--shared-atlas`. It is built by default in a top-level build (`DECIMATE_BUILD_CLI`, native only;
+`cmake --install build` puts it in `bin/`).
+
+```sh
+# game LODs from a textured character: normal + colour map, one texture for all levels
+decimate run character.glb --target-verts 15000 --lods 6000,2000 --shared-atlas \
+         --charts 24 --resolution 1024 --space tangent --concavity 0.9 \
+         --format glb --out work/character/ --json work/character/stats.json
+
+# quick look: ratio 0.25, 16 charts, 512, tangent space, GLB
+decimate run model/spot.obj --out /tmp/spot/
+
+# the web tool's exact settings (object space has no glTF slot, so OBJ)
+decimate run model/spot.obj --space object --format obj --out /tmp/spot-web/
+```
+
+`--target-verts N`, `--target-tris N` or `--ratio R` set lod0 (exclusive; default `--ratio 0.25`); `--lods` lists
+further levels in the same unit, each reduced from the input. A level that cannot reach its target is reported with
+`targetMissed: 1` and its `vertices` is the floor reached (exit stays 0). Files in `--out` (`<name>` = input stem, or
+`--name STEM`): `<name>_lod0.glb`, `<name>_lod1.glb`, ... and/or `<name>_lod0.obj`, ... each with its own
+`<name>_lodN.mtl`, `<name>_lodN_normal.png` and, for a textured glTF, `<name>_lodN_albedo.png`; with
+`--shared-atlas` one `<name>_normal.png` / `<name>_albedo.png` for all levels (1.5 S × S for `--resolution S`).
+Reduction: `--rebuild-quadrics R` (default 1.2, `0` = classic summed quadrics), `--price-increase` (price a collapse
+by the error it adds; off). No output path may equal the input (usage error, exit 2). The OBJ is welded by
+topology: one `v` and `vn` per surface vertex, one `vt` per UV vertex, faces `v/vt/vn`; the GLB keeps one vertex per
+UV vertex, as glTF requires. `--bake none` skips the normal-map bake (no PNG, no map in the GLB or MTL, no `bake`
+block in the stats; `--resolution` still sets the atlas).
+
+```sh
+# look before choosing targets: counts, bounding box, topology; writes nothing but the JSON
+decimate inspect character.glb
+
+# the mascot pipeline: no normal map, OBJ + GLB per level, stats on stdout
+decimate run high.obj --target-verts 5002 --lods 2252 --bake none --format glb,obj --name hog --out work/ --json -
+```
+
+`--json FILE` (or `-` for stdout) writes counts, chart and bake numbers and timings under stable keys;
+`lods[].file` is relative to `--out`. `input` and every `lods[i]` carry `topology` (`components`, `boundaryEdges`,
+`boundaryLoops`, `nonManifoldEdges`, `nonManifoldVertices`, `euler`, `genus` per component), every level also
+`topologyChanged`; `charts.foldedCharts` counts lod0 charts whose flattening folds where it covers texels; `bake.gutter` is
+`seamless` or `dilate` (`gutterFallback: true` when seamless was asked and dilate was built). `inspect` prints the
+same `input` object. A failure with a JSON target (always for `inspect`) writes
+`{"version","error":{"kind":"usage"|"io"|"runtime","message"}}` there as well as the message on stderr.
+Same arguments, same bytes. Exit codes: 0 ok, 1 runtime or I/O failure, 2 usage error.
+`decimate --help` lists every option. Not supported: Draco/meshopt-compressed or quantized glTF (reported by name),
+skin weights and animation (dropped).
+
+## Models
+
+Only `model/spot.obj` (CC0) is bundled. The rest has its own license:
+
+```sh
+tools/fetch_models.sh            # bunny, horse
+tools/fetch_models.sh --bench    # + Armadillo, dragon
+```
+
+Tests without their model are skipped. Details: `model/README.md`.
+
+## Web tool
+
+![the web tool: Spot, original and reduced to 25 % with its tangent-space normal map](docs/images/webtool.png)
+
+Live at **https://decimate.appdoo.de**. The core compiled to WebAssembly plus a static page (`web/`, no build step, no framework): drop an OBJ or
+Inventor file, get the reduced, unwrapped mesh with its baked normal map, and download it as GLB or
+OBJ + MTL + PNG (one zip). Everything runs in the browser; three.js is vendored (`web/vendor/`, MIT,
+pinned 0.170.0), nothing is fetched from a CDN, no SharedArrayBuffer is needed, so any static host works.
+
+```sh
+# needs Emscripten (brew install emscripten)
+emcmake cmake -S . -B build-wasm -DCMAKE_BUILD_TYPE=Release
+cmake --build build-wasm -j
+cmake --build build-wasm --target web      # copies decimate.js / decimate.wasm into web/
+python3 -m http.server -d web 8000         # open http://localhost:8000
+```
+
+GLB needs a tangent-space map (glTF has no object-space slot). The normal map is exported in the glTF/OpenGL
+green-up convention; the viewer shows the core's own data. A `.glb` dropped on the page is displayed in the
+result pane (round-trip check). Both panes read the input through the core loader (OBJ and Inventor alike).
+Tests: `ctest --test-dir build-wasm` runs W1/W2 and W3/W4 (`npm ci` in `web/test` first, else skipped).
+
+The Wasm module (`wasm/`, an ES6 module factory, ~600 KB) can be used without the page:
+
+```js
+import createDecimate from "./decimate.js";
+const mod = await createDecimate();
+const r = mod.process("spot.obj", bytes, { targetRatio: 0.25, maxCharts: 16, resolution: 512, tangentSpace: true });
+// r.positions, r.indices, per-corner r.uv / r.normals / r.tangents, r.map {width, height, rgb}, r.stats
+const m = mod.loadMesh("bunny.iv", bytes);          // the input as the core reads it: {positions, indices}
+```
+
+Errors (malformed file, bad options) are thrown as JS `Error` with the C++ message. Single-threaded, so
+roughly 2-3x slower than native (Spot at 1024 in tangent space: about 2.6 s for the whole pipeline).
+
+## Preconditions
+
+- Faces: 3 ints per triangle, CCW, 0-based.
+- reduce: manifold triangle mesh; open boundaries are fine.
+- flatten: charts are disks — chartify makes them so.
+- UVs: per corner (`3 × faceCount`), so seams keep both sides.
+- Loaders throw `std::runtime_error` on out-of-range indices.
+
+`chart` and `bakeSeamFill` take a `HalfEdgeMesh`; `decimate::pipeline` takes `MeshData`.
+
+## Known limitations
+
+- Thin two-sided parts (bunny ears) scramble at very low targets.
+- OBJ: positions and faces only (`vt`/`vn` are skipped, `f a/b/c` keeps `a`), one object per file.
+- glTF colour: one base-colour image per model (mixed images are not re-baked yet); no skin, no animation.
+- Non-manifold input can leave a folded chart (`charts.foldedCharts`); the run completes.
+- Windows not built yet.
+
+## References
+
+- J. Smith, S. Schaefer. *Bijective Parameterization with Free Boundaries.* ACM Trans.
+  Graph. 34(4), SIGGRAPH 2015.
+- S. Liu, Z. Ferguson, A. Jacobson, Y. Gingold. *Seamless: Seam erasure and seam-aware
+  decoupling of shape from mesh resolution.* ACM Trans. Graph. 36(6), Article 216, 2017.
+- P. Sander, J. Snyder, S. Gortler, H. Hoppe. *Texture Mapping Progressive Meshes.*
+  SIGGRAPH 2001 (stretch metric).
+- M. Mikkelsen. *Simulation of Wrinkled Surfaces Revisited.* Master's thesis, University of
+  Copenhagen, 2008 (MikkTSpace; `mikktspace.c`, zlib licence, fetched at configure time).
+- J. R. Shewchuk. *Adaptive Precision Floating-Point Arithmetic and Fast Robust Geometric
+  Predicates.* Discrete & Computational Geometry 18(3), 1997 (public domain).
+- N. Prada, M. Kazhdan, M. Chuang, H. Hoppe. *Gradient-Domain Processing within a Texture Atlas.*
+  ACM Trans. Graph. 37(4), SIGGRAPH 2018 (multigrid with a direct solve on the chart boundary).
+- M. Garland, P. Heckbert. *Surface Simplification Using Quadric Error Metrics.* SIGGRAPH 1997.
+- B. Lévy, S. Petitjean, N. Ray, J. Maillot. *Least Squares Conformal Maps for Automatic
+  Texture Atlas Generation.* SIGGRAPH 2002.
+
+## License
+
+MIT. The 2003 source is kept in `legacy2003/`.
+
+Thesis renders of the Stanford bunny, dragon and armadillo — models from the
+[Stanford 3D Scanning Repository](https://graphics.stanford.edu/data/3Dscanrep/).
+Spot by Keenan Crane (CC0).

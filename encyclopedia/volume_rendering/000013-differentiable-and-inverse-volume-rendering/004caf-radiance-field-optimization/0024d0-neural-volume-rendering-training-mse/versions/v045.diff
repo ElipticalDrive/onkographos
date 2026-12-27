@@ -1,0 +1,457 @@
+--- v044.md
++++ v045.md
+@@ -4,259 +4,228 @@
+ 
+ ## Overview
+-Neural Volume Rendering Training (MSE) refers to the optimization procedure for training Implicit Neural Representations (INRs) of radiance fields, specifically focusing on the joint training of a Fourier feature volume and a shallow Multi-Layer Perceptron (MLP) to minimize photometric error [S1][S2, unofficial]. It solves the problem of reconstructing high-fidelity 3D scenes from 2D images by learning a continuous function that maps 3D coordinates and viewing directions to color and density [S1]. What sets this specific implementation apart from standard NeRF training is the use of a voxel-based Fourier feature volume with run-length encoded density caching for accelerated ray integration, and the optional use of Hierarchical Geometric Guidance (HGG) to initialize sampling regions using sparse depth priors without direct depth supervision bias [S1][S2, unofficial].
++This method defines the core optimization loop for training neural radiance fields (NeRF) and related implicit neural representations by minimizing the photometric error between rendered and observed images. It solves the fundamental problem of learning a continuous volumetric scene representation from sparse 2D observations. What sets it apart from direct depth-supervised methods is its use of sparse depth priors solely to guide the sampling region initialization (Hierarchical Geometric Guidance), thereby avoiding the geometric misalignment bias introduced by direct depth supervision [S2, unofficial]. It builds on [Optimization Loops and Training Procedures](5622-optimization-loops-and-training-procedures.md) by implementing specific interval-based strategies for sampling region expansion.
+ 
+ ## How it works
+-**Inputs:** A set of posed 2D images with known camera extrinsics and intrinsics [S1]. Optionally, sparse depth priors from Structure-from-Motion (SfM) [S2, unofficial].
+-**Outputs:** Optimized parameters for the Fourier feature volume $V$, the shallow MLP weights $\theta$, and the voxel-based density cache [S1].
++**Inputs:**
++*   Set of posed images $\{I_r\}$ with known camera poses.
++*   Sparse depth priors $\{D_{prior}\}$ derived from Structure-from-Motion (SfM) [S2, unofficial].
++*   Scene bounds (initially undefined, determined by depth priors) [S2, unofficial].
++
++**Outputs:**
++*   Optimized Fourier feature volume $V$ [S1].
++*   Optimized shallow MLP weights $\theta$ [S1].
++*   Voxel-based density cache (encoded) [S1].
+ 
+ **Data Structures:**
+-1.  **Fourier Feature Volume ($V$):** A 3D grid storing frequency parameters [S1].
++1.  **Fourier Feature Volume ($V$):** A 3D grid storing frequency-encoded features.
+     *   Quantization size $Q = 80$ [S1].
+-    *   Factorized components $R$: 8 for PPNG-1/2, 2 for PPNG-2, 4 levels $L=4$ with feature dimension $D=4$ [S1].
++    *   Factorized components $R$: 8 for PPNG-1/2, 2 for PPNG-2, 4 levels $L=4$ [S1].
++    *   Feature dimension $D=4$ [S1].
+     *   Input feature vector size $F = 32 = 2 \times L \times C$ [S1].
+ 2.  **Shallow MLP ($g_\theta$):**
+-    *   Input: Feature vector from $V$ (size 32) [S1].
+-    *   Layer 1: Single linear layer producing a density value ($\sigma$) and a 15-length feature vector [S1].
+-    *   Layer 2: 2-layer MLP with a hidden layer of size 16 [S1].
+-    *   Input to Layer 2: The 15-length feature vector concatenated with degree-3 spherical harmonics (length 16) of the viewing direction [S1].
+-    *   Output: RGB color [S1].
++    *   Input: Feature vector of size $F=32$.
++    *   Layer 1: Single linear layer producing density ($\sigma$) and a 15-length feature vector [S1].
++    *   Layer 2: 2-layer MLP with size 16 hidden layer, taking density, 15-length feature, and degree-3 spherical harmonics (length 16) of viewing direction to output RGB [S1].
+     *   Total parameters: 1,072 [S1].
+-3.  **Voxel-based Density Cache:**
+-    *   Stores pre-computed density values for accelerated ray integration [S1].
++3.  **Density Cache:**
++    *   Voxel-based cache for accelerated ray integration [S1].
+     *   Encoded using Run-Length Encoding (RLE) [S1].
+     *   Size: Typically 50KB to 150KB depending on scene complexity [S1].
+ 4.  **Binary File:**
+-    *   Aggregates Fourier feature parameters, MLP weights, and density caches using CBOR [S1].
++    *   Aggregates Fourier feature parameters, MLP weights, and density cache using CBOR [S1].
+ 
+ **Numbered Steps:**
+-1.  **Initialization:** Initialize the Fourier feature volume $V$, the MLP weights $\theta$, and the optimizer state [G]. If using HGG, initialize near plane $t_n$ and far plane $t_f$ close to the sparse depth prior $t_{depth}$ [S2, unofficial].
+-2.  **Sampling:**
+-    *   Standard: Sample points along rays within the scene bounds $[t_n, t_f]$ [S1].
+-    *   HGG Variant: Gradually extend $t_n$ and $t_f$ to full scene bounds over $N_{hgg}$ iterations using a cosine annealing schedule [S2, unofficial].
+-3.  **Forward Pass (Rendering):**
+-    *   Query $V$ and $g_\theta$ at sampled points to obtain density $\sigma_i$ and color $c_i$ [S1].
+-    *   Compute volume rendering integral for each ray $r$:
+-        $$ \hat{C}_{recon}(r) = \sum_{i=1}^{N} T_i (1 - \exp(-\sigma_i \delta_i)) c_i $$
+-        where $T_i = \exp\left(-\sum_{j=1}^{i-1} \sigma_j \delta_j\right)$, $\delta_i = t_{i+1} - t_i$, and $N$ is the number of samples [S2, unofficial].
+-    *   For HPG variant (see Subtopics), compute coarse $\hat{C}_{crecon}$ and fine $\hat{C}_{frecon}$ predictions [S2, unofficial].
++
++1.  **Initialization:**
++    *   Initialize near plane $t_n$ and far plane $t_f$ close to the sparse depth prior $t_{depth}$ [S2, unofficial].
++    *   Set iteration counter $i = 0$.
++    *   Set total hierarchical geometric guidance iterations $N_{hgg}$ (typically 10% of total training iterations) [S2, unofficial].
++    *   Set minimum adjusting rate $\epsilon_{hgg} = 0.2$ [S2, unofficial].
++
++2.  **Sampling Region Adjustment (Interval-Based):**
++    *   Compute region adjustment rate $\gamma(i)$:
++        $$ \gamma(i) = \frac{1 - \cos \left( \left( \min \left( \max \left( \frac{i}{N_{hgg}}, \epsilon_{hgg} \right), 1 \right) \right) \pi \right)}{2} $$
++    *   Update near and far planes for current iteration $i$:
++        $$ t_n(i) = t_{depth} + (t_n - t_{depth}) \gamma(i) $$
++        $$ t_f(i) = t_{depth} + (t_f - t_{depth}) \gamma(i) $$
++    *   This gradually extends the sampling region from local (around depth prior) to global (full scene bounds) [S2, unofficial].
++
++3.  **Volume Rendering:**
++    *   For each ray $r$ in the posed images:
++        *   Sample $N$ points $t_i$ within $[t_n(i), t_f(i)]$.
++        *   Query Fourier feature volume $V$ and MLP $g_\theta$ to get density $\sigma_i$ and color $c_i$ [S1].
++        *   Compute transmittance $T_i = \exp \left( -\sum_{j=1}^{i-1} \sigma_j \delta_j \right)$ where $\delta_i = t_{i+1} - t_i$ [S2, unofficial].
++        *   Compute rendered color:
++            $$ \hat{C}_{recon}(r) = \sum_{i=1}^{N} T_i (1 - \exp(-\sigma_i \delta_i)) c_i $$
++        *   Use voxel-based density caching for accelerated integration [S1].
++
+ 4.  **Loss Computation:**
+-    *   Minimize Huber loss between rendered color $\hat{C}_{recon}$ and ground truth $C_{gt}$ [S1].
+-    *   For HPG variant, minimize the sum of MSE losses for coarse and fine predictions [S2, unofficial].
+-5.  **Backward Pass:** Compute gradients $\nabla_\theta \mathcal{L}$ via automatic differentiation [G].
+-6.  **Parameter Update:** Update $V$ and $\theta$ using the Adam optimizer [S1][S2, unofficial].
+-7.  **Encoding (Post-Training):** Aggregate optimized parameters into a single binary file using CBOR [S1].
+-
+-**Formulas:**
+-*   **HGG Region Adjustment:**
+-    $$ t_n(i) = t_{depth} + (t_n - t_{depth}) \gamma(i) $$
+-    $$ t_f(i) = t_{depth} + (t_f - t_{depth}) \gamma(i) $$
+-    where $t_n, t_f$ are initial near/far planes, $t_{depth}$ is the depth prior, and $\gamma(i)$ is the region adjustment rate [S2, unofficial].
+-*   **Cosine Annealing Rate:**
+-    $$ \gamma(i) = \frac{1 - \cos\left(\left(\min\left(\max\left(\frac{i}{N_{hgg}}, \epsilon_{hgg}\right), 1\right)\right) \pi\right)}{2} $$
+-    where $i$ is the current iteration, $N_{hgg}$ is the number of iterations until full bounds are reached, and $\epsilon_{hgg}$ is the minimum adjusting rate [S2, unofficial].
+-*   **Hierarchical Photometric Guidance Loss (HPG):**
+-    $$ L_{hpg} = \frac{1}{2} \sum_{r \in R} \left( C_{gt}(r) - \hat{C}_{crecon}(r; t_c) \right)^2 + \left( C_{gt}(r) - \hat{C}_{frecon}(r; t_c \cup t_f) \right)^2 $$
+-    where $R$ is the set of all rays, $t_c$ are coarse stratified samples, and $t_f$ are fine samples produced by inverse transform sampling [S2, unofficial].
++    *   Compute Huber loss between rendered color $\hat{C}_{recon}$ and observed color $C_{gt}$ [S1]:
++        $$ L = \sum_{r \in R} \text{Huber}(\hat{C}_{recon}(r), C_{gt}(r)) $$
++    *   Huber loss is used for robustness to outliers [S1].
++
++5.  **Optimization Step:**
++    *   Update parameters $\theta$ (MLP weights) and $V$ (Fourier features) using Adam optimizer [S1][S2, unofficial].
++    *   Learning rate: $1 \times 10^{-3}$ exponentially decaying to $1 \times 10^{-5}$ [S2, unofficial].
++    *   Increment $i$.
++
++6.  **Termination:**
++    *   Stop when total training iterations are complete.
++
++**Pseudocode:**
++
++```python
++import numpy as np
++
++def huber_loss(pred, target, delta=1.0):
++    """Standard Huber loss implementation."""
++    diff = pred - target
++    abs_diff = np.abs(diff)
++    quadratic = np.minimum(abs_diff, delta)
++    linear = abs_diff - quadratic
++    return np.sum(quadratic + 0.5 * linear * (abs_diff > delta))
++
++def compute_gamma(i, N_hgg, epsilon_hgg):
++    """Compute region adjustment rate gamma(i)."""
++    ratio = i / N_hgg
++    clamped_ratio = np.clip(ratio, epsilon_hgg, 1.0)
++    return (1 - np.cos(clamped_ratio * np.pi)) / 2
++
++def sample_points(t_n, t_f, num_samples):
++    """Sample points uniformly between t_n and t_f."""
++    return np.linspace(t_n, t_f, num_samples)
++
++def query_volume_and_mlp(V, theta, points, view_directions):
++    """
++    Query Fourier feature volume V and MLP g_theta.
++    Returns densities (sigma) and colors (c).
++    """
++    # 1. Encode points with Fourier features
++    # Assuming V stores frequency parameters and MLP processes them
++    # This is a simplified representation of the tiny-cuda-nn integration
++    features = encode_fourier_features(points, V)
++    
++    # 2. Pass through shallow MLP
++    # Layer 1: Linear -> (density, 15-length feature)
++    density, feature_vec = mlp_layer_1(features, theta)
++    
++    # 3. Compute spherical harmonics for view direction
++    sh_coeffs = compute_spherical_harmonics(view_directions, degree=3)
++    
++    # 4. Layer 2: MLP -> RGB
++    color = mlp_layer_2(density, feature_vec, sh_coeffs, theta)
++    
++    return density, color
++
++def volume_rendering(ray_origin, ray_direction, t_n, t_f, num_samples, V, theta):
++    """Render a single ray using volume rendering theorem."""
++    points = sample_points(t_n, t_f, num_samples)
++    deltas = np.diff(points)
++    deltas = np.append(deltas, 1e-10) # Avoid division by zero
++    
++    densities, colors = query_volume_and_mlp(V, theta, points, ray_direction)
++    
++    # Compute transmittance
++    alphas = 1 - np.exp(-densities * deltas)
++    transmittance = np.cumprod(1 - alphas)
++    transmittance = np.insert(transmittance, 0, 1.0)
++    
++    # Compute final color
++    weights = alphas * transmittance
++    rendered_color = np.sum(weights * colors, axis=0)
++    
++    return rendered_color
++
++def train_neural_volume_rendering(images, poses, depth_priors, total_iterations, N_hgg, epsilon_hgg, num_samples_coarse, num_samples_fine):
++    """
++    Main training loop for Neural Volume Rendering with Hierarchical Geometric Guidance.
++    """
++    # Initialize parameters
++    V = initialize_fourier_feature_volume()
++    theta = initialize_mlp_weights()
++    
++    # Initialize near and far planes based on depth prior
++    t_depth = np.mean(depth_priors) # Simplified: use mean depth prior
++    t_n = t_depth - 0.1 # Initial near plane close to depth
++    t_f = t_depth + 0.1 # Initial far plane close to depth
++    
++    optimizer = Adam(learning_rate=1e-3, decay=1e-5)
++    
++    for i in range(total_iterations):
++        # Step 2: Adjust sampling region
++        gamma = compute_gamma(i, N_hgg, epsilon_hgg)
++        t_n_current = t_depth + (t_n - t_depth) * gamma
++        t_f_current = t_depth + (t_f - t_depth) * gamma
++        
++        # Step 3 & 4: Render and Compute Loss
++        total_loss = 0
++        for img, pose, depth_prior in zip(images, poses, depth_priors):
++            # Generate rays from pose
++            rays = generate_rays(pose, img.shape)
++            
++            rendered_colors = []
++            for ray in rays:
++                rendered_color = volume_rendering(
++                    ray.origin, ray.direction, 
++                    t_n_current, t_f_current, 
++                    num_samples_coarse, V, theta
++                )
++                rendered_colors.append(rendered_color)
++            
++            rendered_colors = np.array(rendered_colors)
++            gt_colors = img.reshape(-1, 3)
++            
++            # Step 4: Huber Loss
++            loss = huber_loss(rendered_colors, gt_colors)
++            total_loss += loss
++        
++        # Step 5: Optimization
++        gradients = compute_gradients(total_loss, V, theta)
++        update_parameters(V, theta, gradients, optimizer)
++        
++        if i % 1000 == 0:
++            print(f"Iteration {i}, Loss: {total_loss}")
++    
++    # Step 6: Encoding
++    density_cache = encode_density_cache(V)
++    rle_cache = run_length_encode(density_cache)
++    binary_file = cbor_encode(V, theta, rle_cache)
++    
++    return V, theta, binary_file
++```
+ 
+ **Parameters:**
+-*   $Q = 80$: Volume quantization size [S1].
+-*   $R = 8$ (PPNG-1/2), $R = 2$ (PPNG-2): Number of factorized components [S1].
+-*   $L = 4$: Frequency levels [S1].
+-*   $D = 4$: Feature dimension [S1].
+-*   $N_{hgg}$: Iterations until full bounds reached. Typical value: 10% of total training iterations [S2, unofficial].
++*   $N_{hgg}$: Number of iterations until full bounds are reached. Typical value: 10% of total training iterations [S2, unofficial].
+ *   $\epsilon_{hgg}$: Minimum adjusting rate. Typical value: 0.2 [S2, unofficial].
+ *   Learning Rate: $1 \times 10^{-3}$ exponentially decaying to $1 \times 10^{-5}$ [S2, unofficial].
+-*   Samples: 64 for coarse model, 128 for fine model [S2, unofficial].
++*   Volume Quantization Size $Q$: 80 [S1].
++*   Factorized Components $R$: 8 (PPNG-1/2), 2 (PPNG-2), 4 levels $L=4$ [S1].
++*   Feature Dimension $D$: 4 [S1].
++*   Coarse Samples: 64 [S2, unofficial].
++*   Fine Samples: 128 [S2, unofficial].
+ 
+ **Edge Cases and Pitfalls:**
+-*   **Depth Bias:** Direct supervision of sparse depth priors introduces bias $\Delta P$ due to keypoint mismatching ($\Delta d$) and small translations between frames, causing geometric misalignment [S2, unofficial]. HGG avoids this by using depth only for sampling region initialization [S2, unofficial].
+-*   **Precision:** Half-precision floating points are used for storage, resulting in parameter sizes of 125KB (PPNG-1/2), 2.45MB (PPNG-2), and 32.7MB (PPNG-3) including MLP weights [S1].
++*   **Depth Bias:** Direct supervision of sparse depth prior introduces bias $\Delta P$ due to keypoint mismatching ($\Delta d$) and small translation between frames, causing geometric misalignment [S2, unofficial]. HGG avoids this by using depth only for sampling region initialization [S2, unofficial].
++*   **Precision:** Use half-precision floating points for storage to reduce size (125KB for PPNG-1/2, 2.45MB for PPNG-2, 32.7MB for PPNG-3) [S1].
+ *   **Decoding Time:** RLE and CBOR decoding combined takes less than 20 ms [S1].
+ 
+-**Pseudocode:**
+-```python
+-import math
+-import torch
+-import torch.nn as nn
+-import torch.nn.functional as F
+-
+-class FourierFeatureVolume:
+-    def __init__(self, Q=80, R=8, L=4, D=4):
+-        self.Q = Q
+-        self.R = R
+-        self.L = L
+-        self.D = D
+-        # Initialize Fourier feature parameters as a 3D grid
+-        self.features = nn.Parameter(torch.randn(Q, Q, Q, R * D))
+-
+-    def query(self, points):
+-        # points: [B, N, 3] in normalized grid coordinates [0, Q-1]
+-        # Trilinear interpolation over the grid
+-        x, y, z = points[..., 0], points[..., 1], points[..., 2]
+-        x0, y0, z0 = torch.floor(x).long(), torch.floor(y).long(), torch.floor(z).long()
+-        x1, y1, z1 = (x0 + 1) % self.Q, (y0 + 1) % self.Q, (z0 + 1) % self.Q
+-        fx, fy, fz = x - x0, y - y0, z - z0
+-        
+-        v000 = self.features[x0, y0, z0]
+-        v100 = self.features[x1, y0, z0]
+-        v010 = self.features[x0, y1, z0]
+-        v110 = self.features[x1, y1, z0]
+-        v001 = self.features[x0, y0, z1]
+-        v101 = self.features[x1, y0, z1]
+-        v011 = self.features[x0, y1, z1]
+-        v111 = self.features[x1, y1, z1]
+-        
+-        v00 = v000 * (1 - fx) + v100 * fx
+-        v01 = v001 * (1 - fx) + v101 * fx
+-        v10 = v010 * (1 - fx) + v110 * fx
+-        v11 = v011 * (1 - fx) + v111 * fx
+-        
+-        v0 = v00 * (1 - fy) + v10 * fy
+-        v1 = v01 * (1 - fy) + v11 * fy
+-        
+-        return v0 * (1 - fz) + v1 * fz  # Shape: [B, N, R*D]
+-
+-class ShallowMLP(nn.Module):
+-    def __init__(self, R=8, D=4):
+-        super().__init__()
+-        self.linear1 = nn.Linear(R * D, 1 + 15)
+-        self.linear2 = nn.Linear(15 + 16, 16)
+-        self.linear3 = nn.Linear(16, 3)
+-
+-    def forward(self, density, feature_vec, view_direction):
+-        sh_features = compute_spherical_harmonics(view_direction, degree=3)
+-        combined_input = torch.cat([feature_vec, sh_features], dim=-1)
+-        hidden = F.relu(self.linear2(combined_input))
+-        rgb = self.linear3(hidden)
+-        return density, rgb
+-
+-def compute_spherical_harmonics(view_direction, degree=3):
+-    x, y, z = view_direction[..., 0], view_direction[..., 1], view_direction[..., 2]
+-    sh = torch.zeros(*view_direction.shape[:-1], 16, device=view_direction.device)
+-    sh[..., 0] = 0.282096
+-    sh[..., 1] = 0.488603 * y
+-    sh[..., 2] = 0.488603 * z
+-    sh[..., 3] = 0.488603 * x
+-    sh[..., 4] = 1.092548 * x * y
+-    sh[..., 5] = -1.092548 * y * z
+-    sh[..., 6] = 0.315392 * (3 * z**2 - 1)
+-    sh[..., 7] = -1.092548 * x * z
+-    sh[..., 8] = 0.546274 * (x**2 - y**2)
+-    sh[..., 9] = 1.092548 * x * y * z
+-    sh[..., 10] = -0.590044 * y * (3 * x**2 - y**2)
+-    sh[..., 11] = 2.890611 * x * y * z
+-    sh[..., 12] = -0.590044 * z * (x**2 - y**2)
+-    sh[..., 13] = 0.457046 * y * (5 * z**2 - 1)
+-    sh[..., 14] = 0.373177 * z * (5 * z**2 - 3)
+-    sh[..., 15] = 0.457046 * x * (5 * z**2 - 1)
+-    return sh
+-
+-def generate_rays(pose, image_shape):
+-    # pose: [4, 4] camera-to-world matrix
+-    # image_shape: (H, W)
+-    H, W = image_shape
+-    # Camera intrinsic (assume normalized device coordinates for simplicity)
+-    # Generate grid of directions
+-    y, x = torch.meshgrid(torch.linspace(-1, 1, H), torch.linspace(-1, 1, W), indexing='ij')
+-    directions = torch.stack([x, y, torch.ones_like(x)], dim=-1)
+-    directions = directions / torch.norm(directions, dim=-1, keepdim=True)
+-    # Transform directions to world space (rotation part of pose)
+-    R_cam2world = pose[:3, :3]
+-    directions_world = (directions @ R_cam2world.T).reshape(-1, 3)
+-    origins = pose[:3, 3].expand(-1, directions_world.shape[0]).T
+-    return origins, directions_world
+-
+-def volume_rendering(ray_origins, ray_directions, volume, mlp, t_n, t_f, num_samples=64):
+-    # Ensure t_n <= t_f
+-    if t_n > t_f:
+-        t_n, t_f = t_f, t_n
+-    t_vals = torch.linspace(t_n, t_f, num_samples)
+-    points = ray_origins.unsqueeze(1) + ray_directions.unsqueeze(1) * t_vals.unsqueeze(2)
+-    
+-    # Map points to grid coordinates [0, Q-1]
+-    grid_points = (points / (t_f - t_n) * volume.Q).clamp(0, volume.Q - 1)
+-    features = volume.query(grid_points)  # [B, N, R*D]
+-    
+-    # Split features into density and feature vector
+-    density = features[..., 0:1]
+-    feature_vec = features[..., 1:]
+-    
+-    # Query MLP
+-    densities, colors = mlp(density, feature_vec, ray_directions.unsqueeze(1))
+-    
+-    # Volume Rendering Integral
+-    deltas = t_vals[:, 1:] - t_vals[:, :-1]
+-    deltas = torch.clamp(deltas, min=1e-5)
+-    deltas = torch.cat([deltas, torch.full_like(deltas[:, :1], 1e10)], dim=-1)
+-    
+-    exp_neg_sigma_delta = torch.exp(-torch.clamp(densities, min=0) * deltas)
+-    alpha = 1.0 - exp_neg_sigma_delta
+-    transmittance = torch.cumprod(exp_neg_sigma_delta, dim=1)
+-    transmittance = torch.cat([torch.ones_like(transmittance[:, :1]), transmittance[:, :-1]], dim=1)
+-    
+-    weights = alpha * transmittance
+-    rendered_color = torch.sum(weights.unsqueeze(-1) * colors, dim=1)
+-    
+-    return rendered_color
+-
+-def train_step(images, poses, volume, mlp, optimizer, use_hgg=False, depth_prior=None, i=0, N_hgg=1000, epsilon_hgg=0.2):
+-    optimizer.zero_grad()
+-    
+-    # HGG Region Adjustment
+-    if use_hgg and depth_prior is not None:
+-        t_n_init = depth_prior - 0.1
+-        t_f_init = depth_prior + 0.1
+-        gamma = (1 - math.cos(min(max(i / N_hgg, epsilon_hgg), 1) * math.pi)) / 2
+-        t_n = depth_prior + (t_n_init - depth_prior) * gamma
+-        t_f = depth_prior + (t_f_init - depth_prior) * gamma
+-    else:
+-        t_n = 0.0
+-        t_f = 10.0
+-        
+-    rendered_colors = []
+-    gt_colors = []
+-    
+-    for image, pose in zip(images, poses):
+-        ray_origins, ray_directions = generate_rays(pose, image.shape[:2])
+-        pred_color = volume_rendering(ray_origins, ray_directions, volume, mlp, t_n, t_f)
+-        rendered_colors.append(pred_color)
+-        gt_colors.append(image.flatten())
+-        
+-    rendered_colors = torch.cat(rendered_colors)
+-    gt_colors = torch.cat(gt_colors)
+-    
+-    # Huber Loss
+-    loss = F.huber_loss(rendered_colors, gt_colors)
+-    
+-    loss.backward()
+-    optimizer.step()
+-    
+-    return loss
+-
+-def encode_model(volume, mlp):
+-    data = {
+-        'fourier_features': volume.features.detach().cpu().numpy(),
+-        'mlp_weights': [p.detach().cpu().numpy() for p in mlp.parameters()],
+-        'density_cache': None
+-    }
+-    # cbor.dumps(data) would be called here
+-    return data
+-```
+-
+ ## Subtopics
+ 
+ ### Hierarchical Photometric Guidance
+-Trains a coarse model and a fine model to improve novel view synthesis performance by combining their predicted colors in the loss function [S2, unofficial]. It differs from single-model training by explicitly supervising both coarse (stratified samples) and fine (inverse transform sampling) predictions against ground truth [S2, unofficial]. Choose this when higher fidelity is required and computational budget allows for two forward passes per ray [S2, unofficial]. Link: Hierarchical Geometric Guidance is a sibling method focusing on geometry, whereas HPG focuses on photometric accuracy via hierarchy [S2, unofficial].
++Trains a coarse model and a fine model to improve novel view synthesis performance by combining their predicted colors in the loss function [S2, unofficial]. It differs from standard MSE training by using a hierarchical loss that supervises both coarse and fine predictions simultaneously. Choose this when higher fidelity is needed at the cost of increased memory and compute for two models.
++$$ L_{hpg} = \frac{1}{2} \sum_{r \in R} \left( C_{gt}(r) - \hat{C}_{crecon}(r; t_c) \right)^2 + \left( C_{gt}(r) - \hat{C}_{frecon}(r; t_c \cup t_f) \right)^2 $$
++where $R$ is the set of all rays, $t_c$ are coarse stratified samples, and $t_f$ are fine samples produced by inverse transform sampling [S2, unofficial].
+ 
+ ## Operating characteristics
+-**Time Complexity:** The voxel-based density caching and RLE encoding accelerate ray integration, making decoding efficient [S1]. The training time is dominated by the MLP queries and volume rendering integral [S1].
+-**Memory Complexity:** The Fourier feature volume and MLP are compact. PPNG-1/2 use 125KB, PPNG-2 uses 2.45MB, and PPNG-3 uses 32.7MB (half-precision) including MLP weights [S1]. The density cache adds 50KB to 150KB [S1].
+-**Measured Performance:** On NVIDIA V100 GPUs, the method achieves real-time rendering capabilities with small file sizes [S1]. HGG reduces geometric misalignment compared to direct depth supervision [S2, unofficial].
+-**Strengths:** Compact representation, fast decoding (<20 ms), robust to outliers via Huber loss, avoids depth bias with HGG [S1][S2, unofficial].
+-**Limitations:** Requires posed images [S1]. HGG requires sparse depth priors [S2, unofficial].
+-**When to use:** When storage and bandwidth are constrained, and real-time viewing is required [S1]. When sparse depth priors are available but direct supervision is undesirable [S2, unofficial].
++*   **Time Complexity:** Per-iteration complexity is dominated by volume rendering, which is $O(N \cdot M)$ where $N$ is the number of rays and $M$ is the number of samples per ray. With voxel-based density caching, integration is accelerated [S1].
++*   **Memory Complexity:** Storage size is highly compact: 125KB for PPNG-1/2, 2.45MB for PPNG-2, 32.7MB for PPNG-3 (including MLP weights) using half-precision [S1]. Additional 50KB to 150KB for RLE density cache [S1].
++*   **Performance:** On NVIDIA V100 GPUs, training is efficient with decoding times < 20 ms [S1][S2, unofficial].
++*   **Strengths:** Robust to outliers (Huber loss), compact representation, avoids depth bias (HGG), real-time viewing possible [S1].
++*   **Limitations:** Requires posed images and sparse depth priors for HGG [S2, unofficial]. Performance may degrade with complex real-world scenes if semantic consistency supervision is limited [S2, unofficial].
++*   **When to Use:** When memory footprint is critical, real-time rendering is needed, and sparse depth priors are available.
++*   **When Not to Use:** When no depth priors are available and direct depth supervision is preferred (though this risks bias) [S2, unofficial].
+ 
+ ## Background
+-The method builds on Plenoptic PNG (PPNG) [S1] and incorporates Hierarchical Geometric Guidance (HGG) [S2, unofficial] for sampling initialization. PPNG introduced the use of Fourier feature volumes with RLE density caching for compact neural radiance fields [S1]. HGG was proposed to address geometric misalignment in sparse view reconstruction by using depth priors for sampling region initialization rather than direct supervision [S2, unofficial]. The approach is used in applications requiring portable, real-time neural rendering with minimal storage footprint [S1].
++The method originates from Plenoptic PNG (PPNG) [S1] and Hierarchical Geometric Guidance (HGG) in HG3-NeRF [S2, unofficial]. PPNG introduced compact Fourier feature volumes and efficient encoding (RLE, CBOR) for real-time neural radiance fields. HGG extended this by introducing hierarchical geometric guidance to leverage sparse depth priors without direct supervision bias. The approach is used in applications requiring compact, real-time neural rendering, such as mobile AR/VR and web-based 3D visualization [S1][S2, unofficial].
+ 
+ ## Sources

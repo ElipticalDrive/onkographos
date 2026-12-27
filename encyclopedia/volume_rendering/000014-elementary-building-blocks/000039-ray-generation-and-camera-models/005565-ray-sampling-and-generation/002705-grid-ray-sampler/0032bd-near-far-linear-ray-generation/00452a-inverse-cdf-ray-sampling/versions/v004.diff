@@ -1,0 +1,224 @@
+--- v003.md
++++ v004.md
+@@ -1,3 +1,4 @@
+ # Inverse CDF Ray Sampling
++
+ 
+ ## Overview
+@@ -7,15 +8,15 @@
+ ### Inputs and Outputs
+ **Inputs:**
+-* `probs`: Probability distribution for each hit along the ray. Shape: `[batch_size, num_rays, max_hits]` [S1, unofficial].
+-* `steps`: Target number of samples per ray. Shape: `[batch_size, num_rays]` [S1, unofficial].
+-* `min_depth`: Minimum depth of the current hit interval. Shape: `[batch_size, num_rays, max_hits]` [S1, unofficial].
+-* `max_depth`: Maximum depth of the current hit interval. Shape: `[batch_size, num_rays, max_hits]` [S1, unofficial].
+-* `pts_idx`: Index of the primitive/vertex associated with each hit. Shape: `[batch_size, num_rays, max_hits]` [S1, unofficial].
+-* `fixed_step_size`: Optional scalar. If $> 0$, overrides dynamic step calculation for uniform spacing within bins. If $-1$, uses dynamic calculation [S1, unofficial].
++* `probs`: Input array of probabilities for each hit. Shape: `[b, num_rays, max_hits]` [S1, unofficial].
++* `steps`: Input array of target number of steps per ray. Shape: `[b, num_rays]` [S1, unofficial].
++* `min_depth`: Minimum depth of the current hit interval. Shape matches `probs` [S1, unofficial].
++* `max_depth`: Maximum depth of the current hit interval. Shape matches `probs` [S1, unofficial].
++* `pts_idx`: Index of the primitive/vertex associated with each hit. Shape matches `probs` [S1, unofficial].
++* `fixed_step_size`: If not -1, overrides dynamic step calculation with a fixed size [S1, unofficial]. If $> 0.0$, overrides the calculated step size for uniform spacing within bins [S1, unofficial].
+ 
+ **Outputs:**
+-* `sampled_idx`: Primitive indices for each sample. Shape: `[batch_size, num_rays, max_samples_per_ray]` [S1, unofficial].
+-* `sampled_dists`: Distance from the start of the current bin to the sample. Shape: `[batch_size, num_rays, max_samples_per_ray]` [S1, unofficial].
+-* `sampled_depth`: Absolute depth of the sample. Shape: `[batch_size, num_rays, max_samples_per_ray]` [S1, unofficial].
++* `sampled_idx`: Primitive indices for each sample. Reshaped to `(H, -1)` after processing, then truncated to `N` rays and trimmed to `max_len` (max valid samples per ray) [S1, unofficial].
++* `sampled_dists`: Distance from the start of the current bin to the sample. Output shape follows `sampled_idx` [S1, unofficial].
++* `sampled_depth`: Absolute depth of the sample. Output shape follows `sampled_idx` [S1, unofficial].
+ 
+ ### Data Structures
+@@ -23,15 +24,15 @@
+ * **Chunk Size ($G$):** 200 [S1, unofficial].
+ * **Batch Chunk Size:** $4 \times G = 800$ rays processed per CUDA kernel launch to avoid Out-Of-Memory (OOM) errors [S1, unofficial].
+-* **Padding:** Inputs are padded to multiples of $G$. Let $H$ be the padded ray count [S1, unofficial].
+-* **Reshaping:** Data is viewed as `(G, -1, P)` for 3D tensors and `(G, -1)` for 2D tensors, where $P$ is the point dimension (e.g., 3 for depth/idx) [S1, unofficial].
++* **Padding:** Inputs are padded to size $H$ (multiple of $G$) [S1, unofficial].
++* **Reshaping:** Data is viewed as `(G, -1, P)` for 3D tensors and `(G, -1)` for 2D tensors, where $P$ is the point dimension [S1, unofficial].
+ 
+ ### Algorithm Steps
+ 1. Set batch chunk size $G = 200$ [S1, unofficial].
+-2. Determine ray count $N$ and point dimension $P$ [S1, unofficial].
++2. Get ray count $N$ and point dimension $P$ [S1, unofficial].
+ 3. Pad inputs to size $H$ (multiple of $G$) [S1, unofficial].
+ 4. Reshape inputs to `(G, -1, P)` for data and `(G, -1)` for steps [S1, unofficial].
+ 5. Calculate `max_steps = steps.ceil().long().max() + P` [S1, unofficial].
+-6. Generate noise tensor of shape `[H, max_steps]` [S1, unofficial].
+-7. If `deterministic`, set noise to $0.5$; else, sample uniform $u \in [0, 1)$ and clamp to $[0.001, 0.999]$ [S1, unofficial].
++6. Generate noise tensor [S1, unofficial].
++7. If `deterministic`, set noise to $0.5$; else, sample uniform $[0, 1)$ and clamp to $[0.001, 0.999]$ [S1, unofficial].
+ 8. Process in chunks of $4 \times G$ to avoid OOM [S1, unofficial].
+ 9. Call CUDA extension `_ext.inverse_cdf_sampling` with `pts_idx`, `min_depth`, `max_depth`, `noise`, `probs`, `steps`, and `fixed_step_size` [S1, unofficial].
+@@ -44,109 +45,79 @@
+ ### Pseudocode
+ ```python
+-import math
+-import random
++def inverse_cdf_sampling_kernel(pts_idx, min_depth, max_depth, noise, probs, steps, fixed_step_size=-1):
++    # K: current ray index, s: sample index within ray
++    # curr_bin: current hit/bin index, z_low: lower depth bound of current bin
++    # curr_min_cdf, curr_max_cdf: CDF bounds of current bin
++    # curr_min_depth, curr_max_depth: depth bounds of current bin
++    # done: stop flag, step_size: uniform spacing size
++    total_steps = int(steps.ceil().max())
++    step_size = fixed_step_size if fixed_step_size > 0 else 1.0 / steps  # Dynamic calculation [G]
+ 
+-def inverse_cdf_sampling(probs, steps, min_depth, max_depth, pts_idx, fixed_step_size=-1, deterministic=False):
+-    batch_size, num_rays, max_hits = len(probs), len(probs[0]), len(probs[0][0])
+-    G = 200
+-    H = ((num_rays + G - 1) // G) * G
+-    P = 3
++    for K in range(len(steps)):
++        s = 0
++        z_low = min_depth[K][0]
++        curr_bin = 0
++        curr_min_cdf = 0.0
++        curr_max_cdf = probs[K][0]
++        curr_min_depth = min_depth[K][0]
++        curr_max_depth = max_depth[K][0]
++        done = False
+ 
+-    # Pad inputs to multiple of G
+-    probs_pad = [row + [0.0] * (H - num_rays) for row in probs]
+-    steps_pad = steps + [0] * (H - num_rays)
+-    min_depth_pad = [row + [0.0] * (H - num_rays) for row in min_depth]
+-    max_depth_pad = [row + [0.0] * (H - num_rays) for row in max_depth]
+-    pts_idx_pad = [row + [-1] * (H - num_rays) for row in pts_idx]
++        for curr_step in range(total_steps):
++            if done:
++                break
++            curr_cdf = (float(curr_step) + noise[K][curr_step]) * step_size
+ 
+-    max_steps_val = math.ceil(max(steps_pad)) + P
+-    noise = []
+-    for _ in range(H):
+-        row = []
+-        for _ in range(max_steps_val):
+-            u = 0.5 if deterministic else random.random()
+-            row.append(max(0.001, min(0.999, u)))
+-        noise.append(row)
++            while curr_cdf > curr_max_cdf:
++                pts_idx[K][s] = pts_idx[K][curr_bin]
++                sampled_dists[K][s] = curr_max_depth - z_low
++                sampled_depth[K][s] = (curr_max_depth + z_low) * 0.5
++                curr_bin += 1
++                s += 1
++                if curr_bin >= len(probs[K]) or pts_idx[K][curr_bin] == -1:
++                    done = True
++                    break
++                curr_min_depth = min_depth[K][curr_bin]
++                curr_max_depth = max_depth[K][curr_bin]
++                curr_min_cdf = curr_max_cdf
++                curr_max_cdf += probs[K][curr_bin]
++                z_low = curr_min_depth
++            if done:
++                break
+ 
+-    results = []
+-    chunk_size = 4 * G
++            u = (curr_cdf - curr_min_cdf) / (curr_max_cdf - curr_min_cdf)
++            z = curr_min_depth + u * (curr_max_depth - curr_min_depth)
++            pts_idx[K][s] = pts_idx[K][curr_bin]
++            sampled_dists[K][s] = z - z_low
++            sampled_depth[K][s] = (z + z_low) * 0.5
++            z_low = z
++            s += 1
+ 
+-    for start in range(0, H, chunk_size):
+-        end = min(start + chunk_size, H)
+-        chunk_len = end - start
+-        # The actual implementation calls a CUDA extension _ext.inverse_cdf_sampling [S1, unofficial]
+-        # Below is the Python-equivalent logic for the kernel:
+-        chunk_samples = []
+-        for k in range(start, end):
+-            ray_samples = []
+-            s = 0
+-            z_low = min_depth_pad[k][0]
+-            curr_bin = 0
+-            curr_min_cdf = 0.0
+-            curr_max_cdf = probs_pad[k][0]
+-            curr_min_depth = min_depth_pad[k][0]
+-            curr_max_depth = max_depth_pad[k][0]
+-            done = False
+-            step_size = fixed_step_size if fixed_step_size > 0 else 1.0 / steps_pad[k]
+-
+-            for curr_step in range(int(steps_pad[k])):
+-                if done:
++            while z_low < curr_max_depth and not done:
++                pts_idx[K][s] = pts_idx[K][curr_bin]
++                sampled_dists[K][s] = curr_max_depth - z_low
++                sampled_depth[K][s] = (curr_max_depth + z_low) * 0.5
++                curr_bin += 1
++                s += 1
++                if curr_bin >= len(probs[K]) or pts_idx[K][curr_bin] == -1:
+                     break
+-                curr_cdf = (float(curr_step) + noise[k][curr_step]) * step_size
+-
+-                while curr_cdf > curr_max_cdf:
+-                    ray_samples.append((pts_idx_pad[k][curr_bin], curr_max_depth - z_low, (curr_max_depth + z_low) * 0.5))
+-                    curr_bin += 1
+-                    s += 1
+-                    if curr_bin >= max_hits or pts_idx_pad[k][curr_bin] == -1:
+-                        done = True
+-                        break
+-                    curr_min_depth = min_depth_pad[k][curr_bin]
+-                    curr_max_depth = max_depth_pad[k][curr_bin]
+-                    curr_min_cdf = curr_max_cdf
+-                    curr_max_cdf += probs_pad[k][curr_bin]
+-                    z_low = curr_min_depth
+-                if done:
+-                    break
+-
+-                u = (curr_cdf - curr_min_cdf) / (curr_max_cdf - curr_min_cdf)
+-                z = curr_min_depth + u * (curr_max_depth - curr_min_depth)
+-                ray_samples.append((pts_idx_pad[k][curr_bin], z - z_low, (z + z_low) * 0.5))
+-                z_low = z
+-                s += 1
+-
+-                while z_low < curr_max_depth and not done:
+-                    ray_samples.append((pts_idx_pad[k][curr_bin], curr_max_depth - z_low, (curr_max_depth + z_low) * 0.5))
+-                    curr_bin += 1
+-                    s += 1
+-                    if curr_bin >= max_hits or pts_idx_pad[k][curr_bin] == -1:
+-                        break
+-                    curr_min_depth = min_depth_pad[k][curr_bin]
+-                    curr_max_depth = max_depth_pad[k][curr_bin]
+-                    z_low = curr_min_depth
+-
+-            chunk_samples.append(ray_samples)
+-        results.extend(chunk_samples)
+-
+-    all_samples = results[:num_rays]
+-    final_samples = [ray[:max(steps[i])] for i, ray in enumerate(all_samples)]
+-    return final_samples
++                curr_min_depth = min_depth[K][curr_bin]
++                curr_max_depth = max_depth[K][curr_bin]
++                z_low = curr_min_depth
+ ```
+ 
+ ### Parameters
+-* `fixed_step_size`: If $> 0$, overrides dynamic step calculation. If $-1$, uses dynamic calculation [S1, unofficial].
+-* `probs`: Shape `[b, num_rays, max_hits]` [S1, unofficial].
+-* `steps`: Shape `[b, num_rays]` [S1, unofficial].
++* `fixed_step_size`: If not -1, overrides dynamic step calculation with a fixed size [S1, unofficial]. If $> 0.0$, overrides the calculated step size for uniform spacing within bins [S1, unofficial].
++* `probs`: Input array of probabilities for each hit, shape `[b, num_rays, max_hits]` [S1, unofficial].
++* `steps`: Input array of target number of steps per ray, shape `[b, num_rays]` [S1, unofficial].
+ 
+ ### Pitfalls
+-* **Noise Clamping:** Noise must be clamped to $[0.001, 0.999]$ to prevent division by zero or invalid CDF lookups at the exact boundaries [S1, unofficial].
+-* **Padding:** Inputs must be padded to multiples of $G=200$ to align with the kernel's block structure [S1, unofficial].
+-* **Invalid Hits:** Check for `pts_idx == -1` to handle rays with fewer hits than `max_hits` [S1, unofficial].
++* **Noise Clamping:** Noise is clamped to $[0.001, 0.999]$ to prevent edge cases in inverse CDF calculation [S1, unofficial].
+ 
+ ## Operating characteristics
+-* **Time Complexity:** $O(N \cdot S)$, where $N$ is the number of rays and $S$ is the number of samples per ray. The bin-skipping loop adds overhead proportional to the number of hits, but typically $S \ll \text{max\_hits}$ [G].
++* **Time Complexity:** $O(N \cdot S)$, where $N$ is the number of rays and $S$ is the number of samples per ray. The bin-skipping loop adds overhead proportional to the number of hits traversed [G].
+ * **Memory Complexity:** $O(N \cdot S)$ for outputs. Intermediate padding adds $O(G \cdot S)$ overhead [G].
+-* **Performance:** Chunking by $4 \times G$ (800 rays) balances GPU occupancy and memory usage. The method is efficient on CUDA hardware due to parallel ray processing [S1, unofficial].
+-* **Strengths:** Provides stratified sampling with arbitrary probability distributions, reducing variance compared to uniform sampling [G].
++* **Performance:** Chunking by $4 \times G$ (800 rays) balances GPU occupancy and memory usage [S1, unofficial].
++* **Strengths:** Provides importance sampling on ray segments using cumulative distribution functions (CDFs), reducing variance compared to uniform sampling [S2, unofficial].
+ * **Limitations:** Requires pre-computed probabilities and hit intervals. Less flexible than pure random sampling for highly dynamic scenes where probabilities change rapidly [G].
+ 

@@ -1,0 +1,267 @@
+本指南以 DirectX-Graphics-Samples 仓库中的 D3D12HeterogeneousMultiadapter 示例 为蓝本，讲解如何利用 Direct3D 12 的跨适配器共享堆（Shared Heaps）与共享栅栏（Shared Fences），在一台机器上的多块异构 GPU
+
+Direct3D 12 异构多 GPU 协同渲染示例：基于共享堆（Shared Heaps）的工作负载分配 - AtomGit | GitCode博客
+工作台
+登录
+注册
+成长中心
+邀请
+在线客服
+收起
+博客首页开源平台
+Direct3D 12 异构多 GPU 协同渲染示例：基于共享堆（Shared Heaps）的工作负载分配
+原创2026-10-05 18:13:001,838 阅读
+文章标签：示例工程
+免费下载地址DirectX-Graphics-Samples
+This repo contains the DirectX Graphics samples that demonstrate how to build graphics intensive applications on Windows.
+项目地址：https://gitcode.com/gh_mirrors/di/DirectX-Graphics-Samples
+立即免费下载
+本指南以 DirectX-Graphics-Samples 仓库中的 D3D12HeterogeneousMultiadapter 示例 为蓝本，讲解如何利用 Direct3D 12 的跨适配器共享堆（Shared Heaps）与共享栅栏（Shared Fences），在一台机器上的多块异构 GPU 之间分配渲染流水线。读完本文，你将掌握共享堆资源的创建与跨设备打开、跨适配器资源同步、以及基于 GPU 时间戳的动态负载均衡这三项关键技术，并能直接运行本示例观察其效果。
+示例概述：一块 GPU 渲染，另一块 GPU 模糊并呈现
+该示例展示了如何把大量三角形的绘制任务放在一块 GPU 上，将绘制结果通过共享堆传递给第二块 GPU，由第二块 GPU 执行模糊（Blur）后呈现到屏幕。核心思路是让两块异构 GPU 各自负责流水线的不同阶段，实现真正的并行协同，而不是把整条流水线串行地放在同一块 GPU 上。
+示例使用两块 GPU 各司其职：
+角色
+承担的工作
+Primary（主适配器）
+渲染大量三角形到中间渲染目标，并通过 Copy 队列把结果拷贝到跨适配器共享堆
+Secondary（次适配器）
+从共享堆读取画面，先做一次横向模糊 + 一次纵向模糊，然后 Present 到屏幕
+从 Main.cpp 可以看到入口创建的是 1280×720 窗口，窗口标题为 "D3D12 Heterogeneous multiadapter with shared heaps"。示例运行后，窗口标题会实时显示两块 GPU 各自的耗时与当前三角形数量（见 UpdateWindowTitle），例如：
+```
+[7500 triangles] [Render, NVIDIA GeForce RTX 2060: 3200us (PS loop count : 0)] [Blur, Intel(R) UHD Graphics: 5800us (PS loop count : 3)]
+```
+运行要求与双 GPU 环境
+本示例要求系统拥有不止一块 GPU，尤其针对混合架构笔记本（Hybrid Laptop）：一块高性能独立显卡（Discrete GPU）加一块低功耗集成显卡（Integrated GPU）。由于示例把"渲染大量三角形"这一主要负载放在不连接显示器的那块 GPU 上，这种分工正好能发挥两块 GPU 各自的优势。
+```
+渲染（高负载） → 不接显示器的独立显卡（Primary）
+模糊 + Present（低负载） → 接显示器的集成显卡（Secondary）
+```
+单 GPU 系统：用 WARP 充当第二块 GPU
+为了便于演示，示例也支持在只有一块 GPU 的机器上运行，此时会把软件光栅化适配器 WARP 作为第二块 GPU。但需要注意：readme 明确指出，在这种配置下主要负载落在了 WARP（不连接显示器的那块"适配器"）上，因此实际运行会比不使用第二块适配器时更慢——这是演示目的使然，而非性能展示。
+要使用 WARP，需要安装 Graphics tools（图形工具） 可选功能以提供 DirectX 12 的 WARP 光栅化器。安装方式有两种：
+在 Visual Studio 中按下 ALT+F5 启动图形调试器（Graphics Debugger），该操作会自动安装缺失的该功能；
+打开 Windows 设置 → 应用 → 可选功能（Manage optional features），手动添加"图形工具"。
+此外，示例还支持在命令行传入 /warp 参数（解析逻辑见 DXSample.cpp），此时主、次两块适配器都会使用 WARP 枚举得到。
+从源码看适配器选择策略
+在 GetHardwareAdapters 中，示例对主、次适配器的选择逻辑如下：
+Adapter 0 是负责 Present 到显示器的适配器，被指定为 Secondary（因为它执行流水线后半段的模糊操作）；
+Adapter 1（或通过 EnumAdapterByGpuPreference(..., DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, ...) 枚举到的另一块非显示器适配器）被指定为 Primary（负责渲染三角形）。
+代码先用 EnumAdapters1(0, &secondaryAdapter) 固定次适配器，再通过 IDXGIFactory6::EnumAdapterByGpuPreference 以"高性能 GPU"偏好枚举主适配器，并比较 DXGI_ADAPTER_DESC1.AdapterLuid 确保与次适配器不是同一块；若旧系统不支持 IDXGIFactory6，则回退为 EnumAdapters1(1) 直接取 1 号适配器。
+一个值得注意的细节：在 LoadPipeline 中，如果检测到主适配器带有 DXGI_ADAPTER_FLAG_SOFTWARE（即系统其实只有一块物理 GPU，第二块是软件适配器），会把初始三角形数量从 MaxTriangleCount / 2（7500）进一步下调到 MaxTriangleCount / 50（300），让示例在 WARP 上跑得更流畅。
+核心架构：跨适配器共享堆 + 共享栅栏
+整个示例的同步与数据流建立在两组关键 D3D12 对象上：跨适配器共享堆（Shared Heap） 和 跨适配器共享栅栏（Shared Fence）。它们都遵循同一套流程：在 Primary 设备上创建 → CreateSharedHandle 导出 NT 句柄 → Secondary 设备上 OpenSharedHandle 打开 → 关闭句柄。
+1. 共享堆的创建与打开
+在 LoadPipeline 中，示例先在 Primary 设备上创建一块带共享标志的堆：
+```
+CD3DX12_HEAP_DESC heapDesc(
+    textureSize * FrameCount,                     // 3 帧各自的跨适配器资源
+    D3D12_HEAP_TYPE_DEFAULT,
+    0,
+    D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER);
+
+ThrowIfFailed(m_devices[Primary]->CreateHeap(&heapDesc, IID_PPV_ARGS(&m_crossAdapterResourceHeaps[Primary])));
+
+HANDLE heapHandle = nullptr;
+ThrowIfFailed(m_devices[Primary]->CreateSharedHandle(
+    m_crossAdapterResourceHeaps[Primary].Get(),
+    nullptr, GENERIC_ALL, nullptr, &heapHandle));
+
+HRESULT openSharedHandleResult =
+    m_devices[Secondary]->OpenSharedHandle(heapHandle, IID_PPV_ARGS(&m_crossAdapterResourceHeaps[Secondary]));
+CloseHandle(heapHandle);    // 打开后可立即关闭句柄
+```
+两块设备随后各自通过 CreatePlacedResource 在这块共享堆的相同偏移处放置资源（每帧一个），从而实现"同一块显存、两套资源视图"的效果：
+Primary 端：D3D12_RESOURCE_STATE_COPY_DEST（拷贝目标）；
+Secondary 端：若支持跨适配器纹理则初始为 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE，否则为 D3D12_RESOURCE_STATE_COPY_SOURCE。
+2. 跨适配器共享栅栏
+同样地，栅栏也在 Primary 创建后导出、在 Secondary 打开（D3D12HeterogeneousMultiadapter.cpp#L791-L810）：
+```
+// 跨适配器共享栅栏：Primary 的拷贝队列 Signal，Secondary 的 Direct 队列 Wait
+ThrowIfFailed(m_devices[Primary]->CreateFence(
+    0, D3D12_FENCE_FLAG_SHARED | D3D12_FENCE_FLAG_SHARED_CROSS_ADAPTER,
+    IID_PPV_ARGS(&m_crossAdapterFences[Primary])));
+
+HANDLE fenceHandle = nullptr;
+ThrowIfFailed(m_devices[Primary]->CreateSharedHandle(
+    m_crossAdapterFences[Primary].Get(), nullptr, GENERIC_ALL, nullptr, &fenceHandle));
+HRESULT openSharedHandleResult =
+    m_devices[Secondary]->OpenSharedHandle(fenceHandle, IID_PPV_ARGS(&m_crossAdapterFences[Secondary]));
+CloseHandle(fenceHandle);
+```
+3. 三根栅栏的分工
+示例在 LoadAssets 中创建了三根用途不同的栅栏：
+栅栏
+所在设备
+用途
+m_frameFence
+Secondary
+控制 CPU 与 Present 的帧节奏（每帧索引的推进）
+m_renderFence
+Primary
+Primary 渲染队列完成绘制后 Signal，拷贝队列 Wait，串起"渲染 → 拷贝"
+m_crossAdapterFences
+跨适配器共享
+Primary 拷贝队列完成后 Signal，Secondary 模糊队列 Wait，串起"拷贝 → 模糊"
+4. 每帧的完整流水线
+从 OnRender 可以看到每帧的执行序列，它是理解整个示例的关键：
+```
+┌─────────────┐      Signal renderFence      ┌──────────────┐      Signal crossAdapterFence
+│ Primary     │ ──────────────────────────►  │ Primary      │ ──────────────────────────►
+│ 渲染三角形  │       （渲染完成）            │ Copy 队列    │      （拷贝完成）
+└─────────────┘                              │ 拷贝到共享堆  │
+                                             └──────────────┘
+                                                                   Wait crossAdapterFence
+        ┌──────────────┐  Present + Signal frameFence  ┌──────────────┐
+        │ Secondary    │ ◄──────────────────────────── │ Secondary    │ ◄───────────────
+        │ 模糊并呈现    │                               │ 模糊队列 Wait │
+        └──────────────┘                               └──────────────┘
+```
+具体到代码：
+Primary 的 Direct 队列执行"渲染三角形"命令列表，然后 Signal(m_renderFence, ...)；
+Primary 的 Copy 队列 Wait(m_renderFence, ...) 后执行"拷贝渲染目标到共享堆"的命令列表，再 Signal(m_crossAdapterFences[Primary], ...)；
+Secondary 的 Direct 队列 Wait(m_crossAdapterFences[Secondary], ...) 后执行"模糊 + Present"的命令列表；
+Present 后 Signal(m_frameFence, ...)，并通过 MoveToNextFrame 等待下一帧的帧栅栏，控制 CPU 不被 GPU 甩开。
+5. 两种跨适配器资源策略
+共享堆中放置什么类型的资源，取决于 Secondary 适配器是否支持跨适配器行主序纹理（CrossAdapterRowMajorTextureSupported）。示例通过 CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, ...) 查询该能力（D3D12HeterogeneousMultiadapter.cpp#L308-L310），然后兵分两路：
+支持时：直接把中间渲染目标描述符加上 D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER 与 D3D12_TEXTURE_LAYOUT_ROW_MAJOR 作为共享资源，Primary 拷贝时用 CopyResource，Secondary 可以直接对共享纹理采样（见 PopulateCommandLists）；
+不支持时：把渲染目标按 GetCopyableFootprints 得到的行布局拷入共享 Buffer（CD3DX12_RESOURCE_DESC::Buffer(textureSize, D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER)），Secondary 端先 CopyTextureRegion 把共享 Buffer 内容拷入自己设备上的本地纹理，再对该纹理采样（D3D12HeterogeneousMultiadapter.cpp#L1196-L1222）。
+缓冲策略中 textureSize 使用 Align(layout.Footprint.RowPitch * layout.Footprint.Height) 对齐到 D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT（见头文件中的 Align 辅助函数），以保证每帧在共享堆中按固定步长放置。
+双适配器根签名（Root Signature 1.1）
+readme 的 Optional Features 一节专门说明：该示例已针对 Windows 10 周年更新 SDK 构建，利用了新的 Root Signature 1.1。Root Signature 1.1 允许应用向驱动声明"描述符堆中的描述符不会改变"或"描述符指向的数据不会改变"，从而为驱动提供优化空间（例如把静态数据缓存起来）。
+代码在 LoadAssets 中体现得非常具体：
+```
+D3D12_FEATURE_DATA_ROOT_SIGNATURE featureData = {};
+featureData.HighestVersion = D3D_ROOT_SIGNATURE_VERSION_1_1;
+
+// 通过 CheckFeatureSupport 探测支持的最高版本，失败则回退到 1.0
+if (FAILED(m_devices[Primary]->CheckFeatureSupport(
+        D3D12_FEATURE_ROOT_SIGNATURE, &featureData, sizeof(featureData))))
+{
+    featureData.HighestVersion = D3D_ROOT_SIGNATURE_VERSION_1_0;
+}
+
+// 常量缓冲区视图：声明 DATA_STATIC，表示缓冲区内容在命令执行期间不变
+rootParameters[0].InitAsConstantBufferView(0, 0, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC, D3D12_SHADER_VISIBILITY_VERTEX);
+rootParameters[1].InitAsConstantBufferView(1, 0, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC, D3D12_SHADER_VISIBILITY_PIXEL);
+
+CD3DX12_VERSIONED_ROOT_SIGNATURE_DESC rootSignatureDesc;
+rootSignatureDesc.Init_1_1(_countof(rootParameters), rootParameters, 0, nullptr,
+    D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT);
+```
+要点：
+渲染管线（Primary）的两个常量缓冲区视图均使用 D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC；
+模糊管线（Secondary）的 SRV 描述符表使用默认的范围行为 D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE——因为描述符表在 SetGraphicsRootDescriptorTable 执行后不再被修改（代码注释明确说明这一点），驱动可以据此优化；
+每块设备独立创建各自的根签名：Primary 用 m_rootSignature，Secondary 用 m_blurRootSignature（后者还带两个静态采样器：MIN_MAG_MIP_POINT 与 MIN_MAG_MIP_LINEAR）。
+着色器与双 Pass 高斯模糊
+示例包含两份 HLSL 着色器，均由 dxc 在构建期编译为 CSO：
+shaders.hlsl：Primary 的三角形顶点着色器与像素着色器。像素着色器通过 WorkloadConstantBuffer.loopCount 做一个空转累加循环来人为加大 GPU 负载，用于演示负载均衡；
+blurShaders.hlsl：Secondary 的全屏四边模糊着色器，包含入口点 VSSimpleBlur、PSSimpleBlurU（横向）和 PSSimpleBlurV（纵向）。
+模糊采用标准的三抽头高斯核：
+```
+static const float KernelOffsets[3] = { 0.0f, 1.3846153846f, 3.2307692308f };
+static const float BlurWeights[3]   = { 0.2270270270f, 0.3162162162f, 0.0702702703f };
+```
+模糊范围由常量缓冲区中的 blurXOffset 控制：像素 uv.x 落在 blurXOffset + 0.005 之外做高斯模糊，落在 blurXOffset - 0.005 之内用点采样保持原样（实现"画面右侧清晰、左侧模糊"的对比效果，方便肉眼观察两块 GPU 的接力）。PSSimpleBlurU / PSSimpleBlurV 同样带有 loopCount 空转循环，供负载均衡调节。
+在 PopulateCommandLists 中，模糊被拆成两个 Pass：
+Pass #1（PSSimpleBlurU）：以共享资源 SRV 为输入，把结果写入 m_intermediateBlurRenderTarget；
+Pass #2（PSSimpleBlurV）：把 m_intermediateBlurRenderTarget 作为 SRV，向交换链后台缓冲写入最终画面，随后将后台缓冲转回 D3D12_RESOURCE_STATE_PRESENT 交给 Present。
+这也是为什么 Secondary 的 RTV 堆要比帧数多出一个描述符（见 LoadPipeline），SRV 堆则预留 FrameCount + 1 个描述符用于共享资源与中间渲染目标。
+动态负载均衡：基于 GPU 时间戳的自适应调节
+示例最精彩的部分是 OnUpdate 中的动态负载均衡。它通过 GPU 时间戳查询测量两块 GPU 每帧的实际执行耗时，然后反向调节两侧负载，目标是让两块 GPU 的利用率都接近 100%。
+时间戳测量
+每帧在两块适配器的命令列表中分别写入一对 EndQuery(D3D12_QUERY_TYPE_TIMESTAMP)（命令列表开头与结尾），随后 ResolveQueryData 解析到 readback 缓冲区。CPU 端在 OnUpdate 用 m_directCommandQueueTimestampFrequencies[i] 把时间戳差值换算为微秒：
+```
+const UINT64 gpuTimeUS = (timeStampDelta * 1000000) / m_directCommandQueueTimestampFrequencies[i];
+ppMovingAverage[i][m_currentTimesIndex] = gpuTimeUS;
+```
+示例保留最近 MovingAverageFrameCount（20 帧）的耗时数据，滚动更新移动平均值。
+调节策略
+以移动平均为基础，示例做了两件调整（均为"非常朴素的实现"，代码注释明确提示应用完全可以按自己的策略分配富余周期）：
+让模糊耗时稳定在 20ms：desiredBlurPSTimeUS = 20000，根据偏差成比例地增减模糊像素着色器的 loopCount；
+让渲染耗时略高于模糊耗时（+10%）：优先调节三角形数量，若关闭了绘制负载调节（AllowDrawDynamicWorkload，头文件中默认为 false），则改为调节渲染像素着色器的 loopCount；AllowShaderDynamicWorkload 默认开启（见 D3D12HeterogeneousMultiadapter.h#L36-L37）。
+三角形数量被限制在 MaxTriangleCount（15000）以内；负载参数通过每帧映射的常量缓冲区（m_workloadConstantBuffer / m_blurWorkloadConstantBuffer，按 m_frameIndex 偏移索引）下发给着色器。窗口标题每 20 帧刷新一次，直接展示三角形数、两块 GPU 的名称、各自耗时与 PS loop count，便于实时观察均衡效果。
+设备移除（Device Removed）处理
+示例在 OnRender 中捕获 HrException：若错误码是 DXGI_ERROR_DEVICE_REMOVED 或 DXGI_ERROR_DEVICE_RESET，则调用 RestoreD3DResources —— 先 WaitForGpu 等待两块 GPU 完成在途工作，再 ReleaseD3DResources 释放设备相关对象，最后重新走一遍 OnInit（即 LoadPipeline + LoadAssets）。构造函数中调用的 DXGIDeclareAdapterRemovalSupport() 则是通知系统该应用支持适配器移除，便于系统在 GPU 热插拔时采取合适策略。
+构建与运行
+该示例以 VS 工程形式提供（D3D12HeterogeneousMultiadapter.vcxproj），可从仓库中的 Samples 目录 进入 Samples/Desktop/D3D12HeterogeneousMultiadapter 打开 src/D3D12HeterogeneousMultiadapter.slnx 构建。构建要点（从 vcxproj 与源码可见）：
+支持 Debug/Release × x64/ARM64 四种配置，字符集为 Unicode；
+依赖 NuGet 包 Microsoft.Direct3D.D3D12.1.618.3 与 Microsoft.Direct3D.DXC.1.8.2505.32（缺失时需先还原 NuGet 包）；
+链接 dxgi.lib; d3d12.lib; d3dcompiler.lib; dxguid.lib，并对 d3d12.dll 使用延迟加载（DelayLoadDLLs），D3D12SDKVersion 声明为 618 并携带 D3D12 目录（见 D3D12HeterogeneousMultiadapter.cpp#L19-L20）；
+着色器通过自定义构建步骤调用 dxc 编译：dxc.exe -nologo -Tvs_6_0 -E"VShader" -Zi -Qembed_debug -Fo"$(OutDir)shaders_VShader.cso"，模糊着色器同理生成 VSSimpleBlur、PSSimpleBlurU、PSSimpleBlurV 三个 CSO；
+运行参数：/warp 可强制双适配器都使用 WARP（仅建议在没有第二块 GPU 的机器上验证流程）。
+总结
+D3D12HeterogeneousMultiadapter 示例提供了一个完整的"异构多 GPU 协作"参考实现：通过 D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER 共享堆传递渲染结果，通过跨适配器共享栅栏做 GPU 间同步，通过 Root Signature 1.1 的静态声明帮助驱动优化，并用 GPU 时间戳驱动的移动平均反馈环动态均衡两块 GPU 的负载。对于想要在混合笔记本或多 GPU 工作站上实现跨适配器工作分流的开发者，这份示例（结合 D3DX12AffinityLayer 等库）是最直接的起点。
+登录后查看全文
+赞0分享
+示例工程
+版权声明：本文由 AtomGit 博客平台 AIGC 生成并经审核发布，遵循 CC 4.0 BY-SA 版权协议，转载请注明出处。
+免费下载地址DirectX-Graphics-Samples
+This repo contains the DirectX Graphics samples that demonstrate how to build graphics intensive applications on Windows.
+项目地址：https://gitcode.com/gh_mirrors/di/DirectX-Graphics-Samples
+立即免费下载
+DirectX-Graphics-Samples
+立即免费下载
+相关推荐
+换一批
+Direct3D 12 Linked GPU 示例全解：用 NodeMask 与 Affinity Layer 实现双卡交替帧渲染（AFR）
+本篇技术指南围绕微软 DirectX-Graphics-Samples 仓库中的 D3D12LinkedGpus 示例 展开，深入讲解在 Windows 平台上利用两块**同构链接 GPU（CrossFire/SLI）**构建显式 MultiGPU 应用的核心思路：从 Alternate Frame
+示例工程 2322
+Serverless 共享 API Gateway 实战：基于 aws-node-shared-gateway 示例让多个 Node.js Lambda 挂接同一个网关
+在真实的生产项目中，多个业务模块往往需要共用同一个 API Gateway，以统一域名、鉴权、限流与监控策略，而不是为每个 Lambda 各自创建一个独立网关。本篇文章以本仓库中的 aws-node-shared-gateway 示例为骨架，完整讲解"一个共享 API Gateway + 多个 No
+示例工程 1433
+深入解析 WAMR 共享堆（Shared Heap）：多 WASM 实例零拷贝数据共享实战
+共享堆（Shared Heap）是 WebAssembly Micro Runtime（WAMR，即 lib/wasm-micro-runtime-WAMR-2.4.1 目录下的 wasm-micro-runtime）提供的一项实验性高级特性，它允许**多个 WASM 实例共享同一块内存地址空间**
+可观测性 1946
+上一篇：Android 网络连接与云服务：从 NSD 到 Volley 的完整联网指南（android-training-course-in-chinese）下一篇：服务端请求级去重实战：在 Next.js 16 + shadcn/ui 后台模板中用 React.cache() 消除重复数据库查询
+目录
+示例概述：一块 GPU 渲染，另一块 GPU 模糊并呈现运行要求与双 GPU 环境单 GPU 系统：用 WARP 充当第二块 GPU从源码看适配器选择策略核心架构：跨适配器共享堆 + 共享栅栏1. 共享堆的创建与打开2. 跨适配器共享栅栏3. 三根栅栏的分工4. 每帧的完整流水线5. 两种跨适配器资源策略双适配器根签名（Root Signature 1.1）着色器与双 Pass 高斯模糊动态负载均衡：基于 GPU 时间戳的自适应调节时间戳测量调节策略设备移除（Device Removed）处理构建与运行总结
+GitHub 下载榜
+累计下载
+累计下载 近 7 天
+1
+mozilla/geckodriver
+驱动 Firefox 浏览器的 WebDriver 代理，供自动化测试框架调用
+v0.37.15.12 亿
+2
+github/codeql-action
+GitHub Actions 上的 CodeQL 代码分析动作，自动排查安全漏洞
+v4.39.74.76 亿
+3
+stedolan/jq
+命令行 JSON 处理工具，用简洁表达式筛选、转换与格式化数据
+jq-1.8.13.26 亿
+4
+pbatard/rufus
+Windows 下制作可启动 U 盘的开源工具，快速写入系统镜像
+v4.152.60 亿
+5
+Obvious/phantomjs
+无头浏览器 PhantomJS 的 npm 安装包装器，方便前端自动化测试
+v1.9.142.01 亿
+6
+yarnpkg/yarn
+经典 JavaScript 包管理工具，快速安装依赖并锁定版本一致性
+v1.17.31.44 亿
+7
+bazelbuild/bazel-skylib
+Bazel 构建系统的通用规则与工具函数库，简化构建脚本编写
+1.9.21.31 亿
+8
+mapbox/node-sqlite3
+Node.js 的 SQLite3 数据库绑定库，让 JS 轻松读写本地数据库
+v6.0.11.29 亿
+9
+facebook/facebook-ios-sdk
+Facebook 官方 iOS 与 tvOS SDK，快速集成登录、分享与统计
+v19.0.01.26 亿
+10
+audacity/audacity
+开源跨平台音频编辑软件，支持录音、剪辑、降噪与多轨混音
+Audacity-4.0.11.08 亿
+热门文章
+从零复刻一切技术：build-your-own-x 教程清单全解析与分类学习路线 HOT
+教程 6865
+【零门槛免费】Flutter 桌面多窗口怎么实现？一套 Windows 与 macOS 可用的示例方案
+6428
+Awesome 列表贡献指南：从首次提交到 Pull Request 合并的完整实战流程
+知识库 6553

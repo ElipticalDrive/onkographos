@@ -1,0 +1,216 @@
+# ProGS
+
+Official PyTorch implementation of **ProGS: Towards Progressive Coding for 3D Gaussian Splatting**.
+
+## One bitstream, five directly renderable LoDs
+
+Zhiye Tang, Lingzhuo Liu, Shengjie Jiao, Qiudan Zhang, Junhui Hou, You Yang, Xu Wang
+
+[[`Paper`](https://arxiv.org/pdf/2603.09703)] [[`arXiv`](https://arxiv.org/abs/2603.09703)] [[`Code`](https://github.com/ZhiyeTang/ProGS-Official)]
+
+## Overview
+
+![Overview of the ProGS framework](assets/overview.webp)
+
+ProGS is a streaming-friendly codec for 3D Gaussian Splatting. A scene is encoded as one ordered stream with five cumulative prefixes, `lv0` through `lv4`. Every completed prefix is parent-closed, independently decodable, and immediately renderable; receiving more level chunks progressively improves quality without replacing the previously decoded model.
+
+Stage 1 builds a strict octree hierarchy with level-balanced growth and multi-LoD supervision. A parent-causal entropy model predicts attribute priors and adaptive quantization steps using only the decoded parent prefix, the current-level octree structure, and a shared hash grid. Stage 2 freezes the base codec and adds compact token-driven residuals for selected low-LoD anchors while leaving positions and topology unchanged.
+
+The main ingredients are:
+
+- strict parent closure throughout initialization, growth, pruning, and coding;
+- cumulative, directly renderable octree prefixes;
+- parent-causal context-based entropy coding;
+- level-balanced multi-prefix optimization; and
+- frozen-base low-LoD refinement with a compact side stream.
+
+## Performance
+
+![Dataset-average rate-distortion results for ProGS and competing methods](assets/rate_distortion.webp)
+
+Dataset-average SSIM-rate (top) and PSNR-rate (bottom) on Mip-NeRF360, BungeeNeRF, and Tanks and Temples. Connected ProGS points are successive cumulative prefixes from the same encoded stream.
+
+![Progressive rendering quality versus cumulative received size](assets/progressive_quality_vs_size.webp)
+
+Progressive PSNR versus cumulative received size on representative scenes. ProGS and PCGS use native prefixes, Octree-GS-EC uses decoded cumulative LoD groups, and HAC/HAC++ show randomized packetization baselines.
+
+## Installation
+
+The reference setup is Ubuntu 22.04, Python 3.9, PyTorch 2.1.2, CUDA 12.1, and an NVIDIA RTX 4090. The five CUDA extensions are compiled locally from the vendored sources.
+
+1. Clone the repository:
+
+```bash
+git clone https://github.com/ZhiyeTang/ProGS-Official.git
+cd ProGS-Official
+```
+
+2. Create the environment:
+
+```bash
+export CUDA_HOME=/usr/local/cuda-12.1
+export PATH="$CUDA_HOME/bin:$PATH"
+conda env create -f environment.yml
+conda activate progs
+```
+
+If CUDA 12.1 is installed elsewhere, set `CUDA_HOME` to that toolkit before creating the environment so every native extension uses the matching compiler.
+
+## Data
+
+Each scene must contain input images and a COLMAP reconstruction:
+
+```text
+data/
+└── <dataset>/
+    └── <scene>/
+        ├── images/
+        └── sparse/
+            └── 0/
+```
+
+After reviewing the upstream dataset terms, the provided helper can download the evaluated datasets:
+
+```bash
+python scripts/download_data.py mipnerf360 --destination data/mipnerf360 --accept-license
+python scripts/download_data.py tanks-and-temples --destination data/tandt --accept-license
+python scripts/download_data.py bungeenerf --destination data/bungeenerf --accept-license
+```
+
+For custom scenes, use COLMAP to recover camera poses and sparse points, then arrange the output as shown above. Dataset provenance, evaluated scene lists, and license notes are documented in [docs/DATASETS.md](docs/DATASETS.md).
+
+A small license-free loader fixture can be generated entirely from code:
+
+```bash
+python scripts/create_synthetic_fixture.py data/progs_fixture
+```
+
+## Training
+
+Train a scene with the paper configuration using the public launcher:
+
+```bash
+python scripts/train_scene.py \
+  --source data/tandt/train \
+  --output outputs/tandt/train/progs_lr \
+  --gpu 0
+```
+
+The launcher runs the complete pipeline: Stage 1 optimization, entropy coding, progressive rendering, optional Stage 2 refinement, and evaluation. Outputs include:
+
+- checkpoints in `point_cloud/iteration_*/`;
+- encoded streams in `bitstreams/`;
+- rendered test views in `test/`;
+- metrics in `results.json`; and
+- training and evaluation logs in `outputs.log`.
+
+Use `--lambda-entropy` to select one of the five paper rate settings: `0.004`, `0.003`, `0.002`, `0.001`, or `0.0005`. The documented ablations are available through `--ablation`:
+
+```text
+loose_hierarchy
+strict_hierarchy
+no_entropy_context
+no_level_balance
+no_refinement
+no_prefix_supervision
+```
+
+The authoritative settings are in [configs/progs.yaml](configs/progs.yaml).
+
+If optimization completed but final encoding or evaluation was interrupted, reuse the saved iteration without repeating Stage 1:
+
+```bash
+python scripts/train_scene.py \
+  --source data/tandt/train \
+  --output outputs/tandt/train/progs_lr \
+  --gpu 0 \
+  --finalize-existing-iteration 40000
+```
+
+**Model size must be measured from the encoded artifact, not from `point_cloud.ply` or the training checkpoint.** Reported ProGS prefix sizes include the manifest, header, every completed level chunk required by the prefix, and the optional refinement side stream.
+
+## Encode, decode, render, and evaluate
+
+The standalone CLI turns a trained checkpoint into a self-contained, versioned artifact. Decoding requires only this artifact; it does not read the source PLY, training checkpoint, or an in-memory side object.
+
+```bash
+# Encode a trained checkpoint.
+python -m progs encode \
+  --checkpoint outputs/tandt/train/progs_lr/point_cloud/iteration_40000 \
+  --output artifacts/tandt_train_lr
+
+# Decode one cumulative prefix (lod: 0-4).
+python -m progs decode \
+  --artifact artifacts/tandt_train_lr \
+  --lod 2 \
+  --output decoded/tandt_train_lr_lv2
+
+# Render the decoded prefix.
+python -m progs render \
+  --artifact artifacts/tandt_train_lr \
+  --config outputs/tandt/train/progs_lr/cfg_args \
+  --source data/tandt/train \
+  --lod 2 \
+  --output renders/tandt_train_lr
+
+# Evaluate PSNR, SSIM, and LPIPS.
+python -m progs evaluate \
+  --render-dir renders/tandt_train_lr/test/lv2 \
+  --artifact artifacts/tandt_train_lr \
+  --lod 2
+```
+
+To package an artifact deterministically with its checksum:
+
+```bash
+python scripts/package_artifact.py artifacts/tandt_train_lr \
+  --output releases/progs_tandt_train_lr.tar.gz
+```
+
+The on-disk format and exact prefix byte accounting are described in [docs/ARTIFACT_FORMAT.md](docs/ARTIFACT_FORMAT.md).
+
+## Validation
+
+Run the release checks after installation:
+
+```bash
+# Python/native build checks and synthetic scene loading.
+scripts/validate_release.sh
+
+# Also decode lv0-lv4 in fresh processes and validate every prefix.
+scripts/validate_release.sh artifacts/tandt_train_lr
+
+# Additionally render and evaluate all five LoDs of a full scene.
+scripts/validate_release.sh \
+  artifacts/tandt_train_lr \
+  outputs/tandt/train/progs_lr/cfg_args \
+  data/tandt/train \
+  validation/tandt_train_lr
+```
+
+For faster local iteration, set `PROGS_SKIP_CLEAN_BUILD=1` to retain extension import checks while skipping the temporary clean rebuild. See [docs/REPRODUCIBILITY.md](docs/REPRODUCIBILITY.md) for the full protocol and release gates.
+
+## Contact
+
+For questions, contact Zhiye Tang at [tangzhiye2022@foxmail.com](mailto:tangzhiye2022@foxmail.com).
+
+## Citation
+
+If you find this work useful, please consider citing:
+
+```bibtex
+@article{tang2026progs,
+  title={ProGS: Towards Progressive Coding for 3D Gaussian Splatting},
+  author={Tang, Zhiye and Liu, Lingzhuo and Jiao, Shengjie and Zhang, Qiudan and Hou, Junhui and Yang, You and Wang, Xu},
+  journal={arXiv preprint arXiv:2603.09703},
+  year={2026}
+}
+```
+
+## License
+
+This repository is released for non-commercial research and evaluation under the [Gaussian-Splatting License](LICENSE.md). Redistribution must also comply with the terms of the included third-party components and datasets.
+
+## Acknowledgements
+
+We thank the authors of [3D Gaussian Splatting](https://github.com/graphdeco-inria/gaussian-splatting), [HAC](https://github.com/YihangChen-ee/HAC), and [Octree-GS](https://github.com/city-super/Octree-GS) for their excellent work and open-source implementations, which provided important foundations for this project.

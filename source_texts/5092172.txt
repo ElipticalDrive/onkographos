@@ -1,0 +1,122 @@
+# Finer-detail RGB mesh via TSDF fusion
+
+![Mesh in a 3D viewer](docs/images/EurekaMeshFinal_screenshot.png)
+
+This is a second, independent reconstruction of the same environment as
+[`../coverage1_edited/`](../coverage1_edited/), built to get past that
+pipeline's main limitation: GLIM's saved map only keeps a downsampled point
+cloud (149,813 points, ~6.35 cm median spacing), so no meshing algorithm run
+on it can recover detail finer than that spacing.
+
+Instead of reading GLIM's saved map, this pipeline goes back to the original
+ROS 2 bag and re-derives everything from the **raw sensor stream**: every
+`/ouster/points` scan (full ~60k points/revolution instead of GLIM's
+decimated keyframe map) plus the `/rgb/image_raw` camera feed, fused with
+GLIM's own solved trajectory. It also switches reconstruction algorithm, from
+screened Poisson (which fits an implicit function to oriented points and can
+extrapolate across gaps) to **TSDF volumetric fusion** (which only ever
+records what was actually observed along real sensor rays), and adds
+photographic RGB colour where the camera saw a point, instead of grayscale
+LiDAR intensity only. The one deliberate exception is the floor: since the
+map is meant for simulation, the measured floor is not fused but replaced by
+a smooth synthetic floor surface lying exactly on the fitted floor model,
+coloured from the floor points (step 4).
+
+`build_finer_map.py <name>` fuses the raw bag into
+`outputs/<name>/<name>_finer_mesh.ply` (binary PLY with per-vertex RGB),
+estimating the floor on the way, discarding below-floor returns and
+replacing the measured floor with a smooth, coloured synthetic floor.
+
+See the `finer_map_report.json` next to the mesh for the exact figures
+behind it. The build writes a single PLY (fused objects + synthetic floor).
+See "Visualizing the output" below for how to view it.
+
+`map_refinement.py <name>` then turns that PLY into a simulation map, in
+about a minute and without the bag or the TSDF. It runs a chain of steps:
+1. Remove broken triangles, everything close to the ceiling, and small
+   floating fragments.
+2. Enclose the map in walls and a roof fitted to the floor's outline.
+3. Complete the floor up to the walls.
+4. Clip everything outside the walls.
+
+The result is exported as a ready-to-load Gazebo Harmonic model with a
+detailed textured visual mesh and a very coarse collision mesh. See
+"Map refinement" below.
+
+## Why this needed raw data, not GLIM's saved map
+
+| | `coverage1_edited` (Poisson) | `finer_mapping` (TSDF, this pipeline) |
+|---|---|---|
+| Point source | GLIM's saved, decimated submap points | Raw `/ouster/points` from the bag |
+| Points used | 149,813 | tens of millions (every valid raw return) |
+| Median point spacing | ~6.35 cm | limited by the sensor's own angular resolution, well under 6.35 cm at typical room range |
+| Colour | LiDAR intensity (grayscale) only | Camera RGB where visible, intensity grayscale fallback |
+| Reconstruction | Screened Poisson (PCL) | TSDF volumetric fusion (custom, this pipeline) |
+| Extrapolation behaviour | Can bridge gaps with a plausible-looking but unmeasured surface (trimmed afterwards to 20 cm of source data) | Only ever produces surface within one voxel of somewhere a ray actually terminated, except the floor, which is a modelled plane filling the whole floor outline |
+
+GLIM's own map storage is intentionally decimated for real-time SLAM, so
+`coverage1_edited`'s 6.35 cm spacing is a hard ceiling on Poisson's output no
+matter how the mesh is post-processed. Rebuilding from the raw bag removes
+that ceiling; the sensor's own angular resolution becomes the limit instead.
+
+## Source data
+
+- **Bag:** `/home/autosweep/autosweep/dataset22jul/coverage1_lipede/` (the pipeline
+  always plays the `_lipede` recording; it has the same start time and message
+  count as the plain `coverage1/coverage1.db3`)
+  (identified as the source for `coverage1_edited` by matching epoch
+  timestamps: the bag starts at 1784717473.91s and `traj_lidar.txt`'s samples
+  fall inside the bag's [start, start+311s] window).
+- **Trajectory:** `coverage1_edited/traj_lidar.txt` — GLIM's global-mapping
+  (loop-closure-corrected) LiDAR trajectory, TUM format (`t x y z qx qy qz
+  qw`), 2,466 poses at ~100 ms spacing covering a continuous 300.5 s span
+  with no gap over 0.5 s.
+- **Calibration:** `coverage1_edited/config/config_sensors.json` —
+  `T_lidar_camera` extrinsic, camera intrinsics/distortion
+  (`rational_polynomial`, 8 coefficients, OpenCV-compatible order). Verified
+  against the bag's own `/tf_static` (`T_lidar_imu` matches the recorded
+  `os_sensor -> os_imu` transform exactly) and against GLIM's own
+  `image_frame: rgb_camera_link` convention.
+- **Sensor:** Ouster LiDAR at `/ouster/points` (organized `PointCloud2`,
+  64 rings x 1024 columns/revolution, ~10 Hz, fields include `x y z
+  intensity t ring range`) and an RGB camera at `/rgb/image_raw`
+  (2048x1536, `bgra8`, ~9.3 Hz).
+
+Only points whose timestamp falls inside the trajectory's covered time range
+are used — the raw bag starts about 10.6 s before GLIM's first solved pose
+(before enough data had accumulated to initialize global mapping), and those
+early scans are skipped rather than extrapolated.
+
+## Sensor time offsets (LiDAR and camera)
+
+Both sensors' timestamps need a correction before scans, images and GLIM's
+trajectory line up in time.
+
+| Sensor | Problem | Correction | Value (coverage1) | Set by |
+|---|---|---|---|---|
+| LiDAR (`/ouster/points`) | The driver stamps each scan with the *previous* scan's time | capture time = header stamp **+ 0.09 s** | +0.09 s | `--points-time-offset`, default read from the GLIM map's `config/config_ros.json` (`points_time_offset`) |
+| Camera (`/rgb/image_raw`) | Frames are stamped ~60 ms *after* capture | capture time = header stamp **− 0.06 s** | −0.06 s | `--image-time-offset` (default −0.06), measured with `measure_camera_time_offset.py` |
+
+- **LiDAR offset:** it has to match the one GLIM was run with. GLIM adds
+  it to every scan's stamp, so its trajectory is in that corrected clock.
+  This is checked against the data: GLIM map `coverage1_off009` (run with
+  0.09 s) has every trajectory keyframe stamped exactly at a scan's header
+  stamp + 0.09 s. With that offset, turning scans line up best
+  (2.4 cm median scan-to-scan distance, against 4.1 cm with no offset).
+- **Camera offset:** it is measured against that same corrected
+  trajectory, by projecting the LiDAR's object outlines into frames taken
+  while turning and finding the time shift that lands them on the image
+  edges. The −0.06 s is specific to this camera and driver; for another
+  setup, re-run `measure_camera_time_offset.py`.
+- **Where they're used:** both are logged at the start of a build and
+  recorded in `finer_map_report.json` (`points_time_offset_s`,
+  `image_time_offset_s`). Details are in pipeline steps 2 (LiDAR) and 5
+  (camera) below, and in "Measuring the camera time offset".
+- **Earlier builds:** a GLIM map built without the LiDAR offset (such as
+  `glim_maps/coverage1`) gets 0 from its config, so the build behaves as
+  before for that map.
+
+## Pipeline (`build_finer_map.py`)
+
+Passes over the bag: (1) cache camera frames, (2) estimate an intensity
+normalisation range, (3) estimate the floor, (4) fuse every scan.

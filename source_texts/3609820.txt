@@ -1,0 +1,333 @@
+Rust based Switch 1 + 2 Emulator. Contribute to zortos293/Lichii-rust development by creating an account on GitHub.
+
+vulkan: decode ASTC and re-encode BC1/BC3 on the GPU by zortos293 · Pull Request #398 · zortos293/Lichii-rust · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+zortos293
+commented
+Nov 16, 2026
+•
+edited by capy-ai
+Bot
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Owner
+ASTC textures now decode on the GPU when astc_decode = Gpu (the default, which the renderer never read before), and BC1/BC3 recompression encodes on the GPU too. On Mario Kart World this removes the ~9 s course-load stall, which was the CPU decoding ordinary ASTC textures. With astc_recompression = "Bc3" it also removes the VRAM thrash that #397's arrays tipped the course load into. Stacked on #397; retarget after it merges.
+Decode and encode passes
+astc_decode.comp decodes one ASTC block per invocation into RGBA8 in a persistent device-local scratch buffer. It is a GLSL port of the CPU decoder (lichii_texture::astc), so the two agree bit for bit, error colour for HDR and illegal blocks included.
+bc_encode.comp re-encodes BC1/BC3 from that RGBA8. It is a port of the CPU encoder (principal axis, one least-squares refinement, exact single-colour tables) rather than the C++ shader, whose BC3 error measured ~20% worse.
+Uploads still unswizzle on the CPU, but stage the raw ASTC blocks: a quarter of the RGBA8 staging. Unmapped sparse pages are filled with the transparent-black void-extent block first.
+Subresources are cut into bands of block rows that fit a 32 MiB scratch budget. Batches of bands record decode, encode and one buffer-to-image copy on the current command buffer. Scratch, band lists and descriptor sets are reused, so steady-state uploads allocate nothing.
+Huge arrays (an RGBA8 chain over 1 GiB) stay RGBA8 in GPU mode even with recompression on, and trim on that size, as the C++ IsHugeAstcArray does.
+Cpu and CpuAsync keep the existing CPU path byte for byte.
+Verification
+Lavapipe tests:
+GPU decode matches the CPU decoder bit for bit for 4x4, 6x6, 8x8, 10x10 and 12x12 blocks, unorm and sRGB, over levels and layers, with tight and default scratch budgets. The blocks cover single-plane, dual-plane, 2–4 partitions, LDR and HDR void-extent, and illegal blocks.
+A trimmed sparse array decodes its kept levels; its unmapped layer reads zero.
+BC1/BC3 blocks equal the CPU encoder's on every block tested. The stated bound is RMSE ≤ 1.1 × the CPU encoder's + 1.
+compile.sh --check, cargo fmt, cargo clippy --workspace --all-targets -D warnings and cargo test -p lichii-vulkan -p lichii-texture pass (289 vulkan tests).
+PC (RTX 3080, NVIDIA 610.88, MKW keys-rec, scratch profile, this branch with main e550fc2 merged in):
+build
+race 285–345 s fps
+ms/present
+race worst frame
+course-load worst frame
+OOM / dropped draws
+main
+11.8
+84.9
+640 ms
+8.8 s
+0 / 0
+this branch, ASTC uncompressed
+16.4
+60.8
+818 ms
+242 ms
+269 / 219
+this branch, astc_recompression = "Bc3"
+16.2
+61.9
+561 ms
+459 ms
+0 / 0
+main 326.4 s
+this branch, Bc3, 325.6 s
+Default recompression: BC3
+Captain-cleared: lichii_common::settings astc_recompression default Bc3, matches C++.
+With ASTC uncompressed, the VRAM thrash from #397 remains, so astc_recompression now defaults to Bc3. This is safe only now that BC3 encodes on the GPU; the CPU encoder stalled up to 20 s.
+Existing configs keep their value. Settings::save writes every field, so any config.toml the frontend has saved holds an explicit astc_recompression, and a saved "Uncompressed" (the old default) still overrides the new one on load. The person's own config holds astc_recompression = "Uncompressed". Switch it to BC3 under Advanced Graphics → ASTC recompression, or delete that line, to get the new default.
+DKB cave µs/draw, alternating runs (PC, profile defaults): main 8.57 / 8.54, this branch 8.37 / 8.30.
+Not verified: 3D ASTC images (no test), the staging-window split past maxStorageBufferRange (never reached on lavapipe), and AMD/RADV hardware.
+zortos293
+and others
+added 11 commits
+November 15, 2026 21:27
+vulkan: 2D render targets at volume slice offsets resolve into the vo…
+…
+ce98355
+```
+…lume's slices
+
+MKW renders its 32^3 tonemap LUTs through 2D targets at base + z*0x200. Each one
+got its own image, and when the volume was sampled, the join dropped every slice
+that a newer sibling slice overlapped by address, which left only the last slice
+of each block depth. Targets now resolve into the volume at their slice, and the
+join only counts overlaps outside its own subresources as making an image stale.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+```
+vulkan: a single level's footprint ends at its last slice's GOBs
+…
+6ef26e8
+```
+MKW's LUT slice targets are depth-1 images with a 16-deep block, so their footprint
+counted a whole 0x20000 slab. Targets in the LUT's second slab ran past its mapping,
+failed the contiguity check and never resolved into the volume. A single level now
+ends where its last slice's GOBs do; the planes after it belong to other slices.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+```
+vulkan: blits prepare their destination without resolving volume slices
+…
+8e6917c
+```
+Blit and gather address the found layer as an array layer, so a destination that
+resolved to a volume slice made invalid transfer regions.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+```
+vulkan: test that a joined slice keeps its alias's newer texels
+…
+a48113c
+```
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+```
+vulkan: sample huge arrays from their smaller levels and tolerate spa…
+…
+da33a43
+```
+…rse pages
+
+Mario Kart World's road materials are 8192x8192x68 ASTC and BC6H arrays (1.4-5.8 GB guest,
+~23 GB as decoded RGBA8) whose leading GPU pages are sparse: the cache refused them, so the
+road sampled null descriptors. A sampled mip chain over 1 GiB on the host now keeps only the
+levels from the first one whose chain fits 512 MiB, with views offset by the trim. Lookups
+accept a range that starts sparse; unmapped pages read as zero (an ASTC void-extent block
+for ASTC), and a later mapping at the same address moves the image onto its new pages.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+```
+vulkan: size trimmed arrays from device memory and re-upload only rem…
+…
+5d1982e
+```
+…apped bytes
+
+On the RTX 3080 (10 GB) the three trimmed Mario Kart World arrays took 1088 MiB at the 512 MiB
+limit, which with ASTC decoded to RGBA8 elsewhere ran the device out of memory. The kept chain
+now fits a 32nd of device-local memory (128-512 MiB): levels from 4 for ASTC and 3 for BC6H
+there, 95 MiB each. A remap marks dirty only the bytes whose device mapping changed, not every
+segment that grew.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+```
+vulkan: evict unused images and retry when an image allocation runs o…
+…
+3a65337
+```
+…ut of memory
+
+A Mario Kart World course load creates ~1800 textures in a few frames, faster than the
+per-frame collector evicts: on the RTX 3080 the guest image allocations failed past the
+budget and thousands of draws were dropped. A failed lookup now evicts up to 512 MiB of clean
+images no work of this frame used, waits for the GPU to release them, and retries once.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+```
+vulkan: scope the eviction test's second transfer instead of dropping it
+…
+da13d62
+```
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+```
+vulkan: keep storage images whole and reconcile overlaps when a spars…
+…
+14c390d
+```
+…e image moves
+
+Storage bindings look up with Usage::Storage, which never trims and never takes a trimmed
+image: stores address texels of a level. A sparse image moves onto new pages only when the
+lookup describes the whole image, so a lookup of one of its layers no longer cuts its
+segments. A move links the images over its new pages as overlaps and re-checks them, so their
+newer GPU writes reach it on its next refresh.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+```
+vulkan: decode ASTC and re-encode BC1/BC3 on the GPU
+…
+a970827
+```
+Uploads of ASTC images in astc_decode = Gpu stage the raw blocks; astc_decode.comp decodes
+them into RGBA8 in a reused scratch buffer and bc_encode.comp re-encodes BC1/BC3 from it,
+both bit-exact with the CPU path on lavapipe. Huge arrays stay RGBA8 and trim on that size.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+```
+Merge remote-tracking branch 'origin/liru8/huge-arrays' into liru8/gp…
+…
+1c3b84d
+```
+…u-astc
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+
+# Conflicts:
+#	crates/vulkan/src/texture_cache/tests.rs
+```
+coderabbitai
+Bot
+commented
+Nov 16, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Warning
+Review limit reached
+You've used all free OSS reviews for now. Wait for the free limit to reset to keep reviewing this public repository.
+Next included review available in 46 minutes.
+Check out review usage here.
+View limit details
+Limit details: You’ve used the included review currently available.
+Learn how review limits work.
+Review configuration:
+Run configuration
+Source mode: Auto
+Repository: Unavailable
+Branch: Unavailable
+File: No configuration file from this repository applied
+Commit: Unavailable
+Layers: defaults
+Review profile: CHILL
+Plan: Advanced
+Run ID: 3cdde56c-aaf9-45b5-925e-2477e31811e5
+Commits
+Reviewing files that changed from the base of the PR and between 0086c57 and 0e93e32.
+Files selected for processing: 12
+crates/common/src/settings.rs
+crates/vulkan/shaders/astc_decode.comp
+crates/vulkan/shaders/bc_encode.comp
+crates/vulkan/shaders/spv/astc_decode.comp.spv
+crates/vulkan/shaders/spv/bc_encode.comp.spv
+crates/vulkan/src/host_compute.rs
+crates/vulkan/src/rasterizer.rs
+crates/vulkan/src/shaders.rs
+crates/vulkan/src/staging.rs
+crates/vulkan/src/texture_cache/astc.rs
+crates/vulkan/src/texture_cache/mod.rs
+crates/vulkan/src/texture_cache/tests.rs
+Autofix · Keep fixing CodeRabbit findings and required CI, and resolving merge conflicts
+Thanks for using CodeRabbit! It's free for OSS, and your support helps us grow. If you like it, consider giving us a shout-out.
+Share
+X
+Mastodon
+Reddit
+LinkedIn
+capy-ai
+Bot
+reviewed
+Nov 16, 2026
+View reviewed changes
+capy-ai
+Bot
+left a comment
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Capy found no issues.
+View 1 other finding in Capy.
+zortos293
+and others
+added 3 commits
+November 16, 2026 04:23
+common: recompress ASTC to BC3 by default
+…
+944beb4
+```
+The GPU decoder now encodes BC3 on the GPU, so the default matches the C++ one
+(AstcRecompression::Bc3): Mario Kart World's course load fits the 3080's budget instead of
+thrashing with ASTC decoded to RGBA8.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+```
+Merge remote-tracking branch 'origin/main' into liru8/huge-arrays
+…
+004b3d7
+```
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+
+# Conflicts:
+#	crates/vulkan/src/texture_cache/blit.rs
+#	crates/vulkan/src/texture_cache/mod.rs
+#	crates/vulkan/src/texture_cache/tests.rs
+```
+Merge remote-tracking branch 'origin/liru8/huge-arrays' into liru8/gp…
+…
+6d7f779
+```
+…u-astc
+```
+capy-ai
+Bot
+changed the base branch from
+liru8/huge-arrays
+to
+main
+November 16, 2026 06:36
+Merge remote-tracking branch 'origin/main' into liru8/gpu-astc
+…
+0e93e32
+```
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+
+# Conflicts:
+#	crates/vulkan/src/texture_cache/mod.rs
+#	crates/vulkan/src/texture_cache/tests.rs
+```
+Hide details
+View details
+capy-ai
+Bot
+merged commit 5651dcb
+into
+main
+Nov 16, 2026
+4 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

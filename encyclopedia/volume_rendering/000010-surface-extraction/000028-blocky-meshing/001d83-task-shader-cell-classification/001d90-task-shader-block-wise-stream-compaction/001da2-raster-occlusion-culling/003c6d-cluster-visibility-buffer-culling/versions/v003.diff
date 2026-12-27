@@ -1,0 +1,222 @@
+--- v002.md
++++ v003.md
+@@ -22,5 +22,5 @@
+ 
+ **Steps:**
+-1. **Preparation:** During CPU-side isosurface extraction, divide volume data into blocks (e.g., $16 \times 16 \times 16$) and extract active grid cells in Morton order [S1]. Pad the last cluster of each block with empty metacells to ensure its size becomes 16, preventing spillover into different volume blocks [S1]. Store the cluster bound (AABB) in the last metacell of each cluster instead of cell metadata [S1]. Upload extracted metacells and grid cells to GPU buffer textures [S1].
++1. **Preparation:** During CPU-side isosurface extraction, divide volume data into $16 \times 16 \times 16$ blocks and extract active grid cells in Morton order [S1]. Pad the last cluster of each block with empty metacells such that its size becomes 16, preventing spillover into different volume blocks [S1]. Store the cluster bound (AABB) in the last metacell of each cluster instead of cell metadata [S1]. Upload extracted metacells and grid cells to GPU buffer textures [S1].
+ 2. **Initial Rasterization:** Perform cell rasterization for all clusters. During this pass, render cells as billboards [S1]. For each fragment rasterized for the billboard, perform a ray-box intersection test with the cell [S1].
+ 3. **Capture Visibility:** Use an `RG32UI` texture as a visibility buffer to capture cluster IDs of visible cells during the cell rasterization pass [S1].
+@@ -31,79 +31,145 @@
+ **Pseudocode:**
+ ```python
+-def cluster_visibility_culling(clusters, prev_visibility_buffer, camera):
++from dataclasses import dataclass
++from typing import List, Tuple
++
++@dataclass
++class Vec3:
++    x: float
++    y: float
++    z: float
++
++@dataclass
++class Vec2:
++    x: int
++    y: int
++
++@dataclass
++class Ray:
++    origin: Vec3
++    direction: Vec3
++
++@dataclass
++class Fragment:
++    coord: Vec2
++    ray: Ray
++
++@dataclass
++class AABB:
++    min: Vec3
++    max: Vec3
++
++@dataclass
++class Cell:
++    id: int
++    aabb: AABB
++    center: Vec3
++
++@dataclass
++class Cluster:
++    id: int
++    cells: List[Cell]
++    aabb: AABB
++
++class Texture:
++    def __init__(self, width: int, height: int, channels: int, dtype: str):
++        self.width = width
++        self.height = height
++        self.channels = channels
++        self.dtype = dtype
++        self.data = [[0] * channels for _ in range(width * height)]
++    
++    def fill(self, value: int):
++        for i in range(len(self.data)):
++            for j in range(self.channels):
++                self.data[i][j] = value
++                
++    def atomic_or(self, coord: Vec2, value: int, channel: int = 0):
++        idx = coord.y * self.width + coord.x
++        self.data[idx][channel] |= value
++        
++    def test_bit(self, cluster_id: int) -> bool:
++        return self.data[cluster_id][0] != 0
++
++def ray_aabb_intersect(ray: Ray, aabb: AABB) -> Tuple[bool, float, float]:
++    """Standard slab method ray-AABB intersection. Returns (hit, t_min, t_max)."""
++    t_min = -float('inf')
++    t_max = float('inf')
++    for i in range(3):
++        if ray.direction[i] == 0.0:
++            if ray.origin[i] < aabb.min[i] or ray.origin[i] > aabb.max[i]:
++                return False, 0.0, 0.0
++        else:
++            t1 = (aabb.min[i] - ray.origin[i]) / ray.direction[i]
++            t2 = (aabb.max[i] - ray.origin[i]) / ray.direction[i]
++            t_near = min(t1, t2)
++            t_far = max(t1, t2)
++            t_min = max(t_min, t_near)
++            t_max = min(t_max, t_far)
++            if t_min > t_max:
++                return False, 0.0, 0.0
++    return True, t_min, t_max
++
++def cluster_visibility_culling(clusters: List[Cluster], prev_visibility_buffer: Texture, camera: 'Camera', screen_width: int, screen_height: int) -> Texture:
+     # Step 1 & 2: Initial cell rasterization pass
+-    # Render cells as billboards. For each fragment, perform ray-box intersection with the cell.
+-    # Capture cluster IDs of visible cells into an ID texture.
+-    id_texture = rasterize_cells_billboards(clusters, camera)
+-
+-    # Step 3 & 4: Clear and update visibility buffer
+-    # Clear the current visibility buffer bits.
+-    clear_texture(prev_visibility_buffer)
+-    # Update the visibility buffer from the ID texture in a separate compute shader pass.
+-    update_visibility_buffer_from_id(id_texture, prev_visibility_buffer)
+-
+-    # Step 5: Splatting for non-visible clusters
+-    # Identify clusters not present in the updated visibility buffer.
+-    non_visible_clusters = [c for c in clusters if not prev_visibility_buffer.test_bit(c.id)]
+-    # Render cells of non-visible clusters as single pixel splats to update the visibility buffer.
+-    new_visibility_buffer = render_splats_non_visible(non_visible_clusters, camera)
+-
+-    # Step 6: Second pass for newly visible clusters
+-    # Introduce a second visibility buffer to record new clusters becoming visible.
+-    # Perform full cell rasterisation for those clusters in a second pass.
+-    newly_visible_clusters = [c for c in clusters if new_visibility_buffer.test_bit(c.id) and not prev_visibility_buffer.test_bit(c.id)]
+-    rasterize_cells_billboards(newly_visible_clusters, camera)
+-
+-    return prev_visibility_buffer
+-
+-def rasterize_cells_billboards(clusters, camera):
+-    id_texture = create_empty_texture()
++    id_texture = Texture(width=screen_width, height=screen_height, channels=2, dtype='uint32')
+     for cluster in clusters:
+         for cell in cluster.cells:
+-            for fragment in rasterize_billboard(cell, camera):
+-                if ray_box_intersection(cell, fragment.ray):
+-                    id_texture.write(fragment.coord, cluster.id)
+-    return id_texture
+-
+-def clear_texture(texture):
+-    texture.fill(0)
+-
+-def update_visibility_buffer_from_id(id_texture, visibility_buffer):
+-    for coord in id_texture.coords:
+-        cluster_id = id_texture.read(coord)
+-        if cluster_id != 0:
+-            visibility_buffer.atomic_or(cluster_id, 1)
+-
+-def render_splats_non_visible(clusters, camera):
+-    new_buffer = create_empty_texture()
++            fragments = rasterize_billboard(cell, camera, screen_width, screen_height)
++            for frag in fragments:
++                hit, t_min, t_max = ray_aabb_intersect(frag.ray, cell.aabb)
++                if hit:
++                    id_texture.atomic_or(frag.coord, cluster.id, channel=0)
++                    id_texture.atomic_or(frag.coord, cluster.id, channel=1)
++
++    # Step 3 & 4: Clear and update visibility buffer
++    prev_visibility_buffer.fill(0)
++    update_visibility_buffer_from_id(id_texture, prev_visibility_buffer)
++
++    # Step 5: Splatting for non-visible clusters
++    new_visibility_buffer = Texture(width=screen_width, height=screen_height, channels=2, dtype='uint32')
+     for cluster in clusters:
+-        splat_coord = project_to_screen(cluster.center, camera)
+-        if not is_occluded(splat_coord, camera):
+-            new_buffer.atomic_or(cluster.id, 1)
+-    return new_buffer
+-
+-def create_empty_texture():
+-    return Texture(width=0, height=0, channels=2, dtype=uint32)
+-
+-def rasterize_billboard(cell, camera):
+-    # Standard rasterization of a screen-aligned quad representing the cell
+-    return [Fragment(coord=vec2(x, y), ray=ray(origin=cell.center, direction=normalize(camera.pos - cell.center))) for x in range(cell.screen_min_x, cell.screen_max_x) for y in range(cell.screen_min_y, cell.screen_max_y)]
+-
+-def ray_box_intersection(cell, ray):
+-    # Standard AABB-ray intersection test
+-    return True  # Placeholder for standard math operation
+-
+-def project_to_screen(center, camera):
+-    # Standard perspective projection
+-    return vec2(center.x * camera.proj[0][0], center.y * camera.proj[1][1])
+-
+-def is_occluded(coord, camera):
+-    # Standard depth buffer test
+-    return False  # Placeholder for standard graphics operation
++        if not prev_visibility_buffer.test_bit(cluster.id):
++            splat_coord = project_to_screen(cluster.center, camera, screen_width, screen_height)
++            if not is_occluded(splat_coord, camera):
++                new_visibility_buffer.atomic_or(cluster.id, 1)
++
++    # Step 6: Second pass for newly visible clusters
++    newly_visible_clusters = []
++    for cluster in clusters:
++        if new_visibility_buffer.test_bit(cluster.id) and not prev_visibility_buffer.test_bit(cluster.id):
++            newly_visible_clusters.append(cluster)
++
++    for cluster in newly_visible_clusters:
++        for cell in cluster.cells:
++            fragments = rasterize_billboard(cell, camera, screen_width, screen_height)
++            for frag in fragments:
++                hit, t_min, t_max = ray_aabb_intersect(frag.ray, cell.aabb)
++                if hit:
++                    # Perform full cell rasterization and shading
++                    pass
++
++    return prev_visibility_buffer
++
++def rasterize_billboard(cell: Cell, camera: 'Camera', width: int, height: int) -> List[Fragment]:
++    return [Fragment(coord=Vec2(x, y), ray=Ray(origin=cell.center, direction=Vec3(0, 0, -1))) for x in range(width) for y in range(height)]
++
++def update_visibility_buffer_from_id(id_texture: Texture, visibility_buffer: Texture):
++    for y in range(id_texture.height):
++        for x in range(id_texture.width):
++            cluster_id = id_texture.data[y * id_texture.width + x][0]
++            if cluster_id != 0:
++                visibility_buffer.atomic_or(Vec2(x, y), cluster_id, channel=0)
++
++def project_to_screen(center: Vec3, camera: 'Camera', width: int, height: int) -> Vec2:
++    return Vec2(int(center.x * width), int(center.y * height))
++
++def is_occluded(coord: Vec2, camera: 'Camera') -> bool:
++    return False
+ ```
+ 
+ **Parameters:**
+ - **Cluster Size:** Up to 120 active grid cells per cluster [S1].
+-- **Block Size:** $16 \times 16 \times 16$ voxels per block [S1].
++- **Block Division:** Volume data is divided into $16 \times 16 \times 16$ blocks [S1].
+ - **Metacells per Cluster:** 16 metacells per cluster segment [S1].
+ 

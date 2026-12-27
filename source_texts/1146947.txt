@@ -1,0 +1,513 @@
+Sparse voxel grid on the GPU for volumetric_kit: voxel hashing, marching cubes, mesh voxelization, the geometry codec and its .vrst stream - perf(voxelize)!: convert a mesh in one call (grid 0.13.0) by taojin-6 · Pull Request #21 · taojin-6/volumetric_kit_grid
+
+perf(voxelize)!: convert a mesh in one call (grid 0.13.0) by taojin-6 · Pull Request #21 · taojin-6/volumetric_kit_grid · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+taojin-6
+commented
+Nov 4, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Owner
+Stacked on #20 (grid 0.12.1, the examples' mesh codec setup): this PR's base is #20's branch, so its diff shows only this PR's commits. Merge #20 first.
+What and why
+A mesh sequence converted each frame in three calls: clear, then VoxelHashMap::allocate_from_triangles in a loop that grew the grid and retried lost bucket-lock races, then MeshIntegrator::integrate. The host counted every triangle's candidate blocks twice a frame, the allocation ran its band test per pair under bucket locks, and a frame took ten blocking waits. Every caller repeated that loop.
+This PR replaces the three calls with one, MeshIntegrator::convert, and makes the write cheaper:
+feat(volume): VoxelBlockGrid::record_clear records the clear into a caller's batch; clear() is it and one submit.
+feat(volume): an internal lock-free insert of a list of distinct blocks (VoxelHashMap::Internal::record_allocate_distinct, hash_insert_distinct.comp), one round. A push counts the chain under the head it swaps against, so concurrent pushes cannot pass max_chain.
+perf(voxelize): the mesh's candidate pairs are counted on the device (detail::MeshBand), with one upload into retained buffers. The host keeps only the index check.
+feat(voxelize)!: MeshIntegrator::convert. One first batch holds the count, the clear, the band index, the distinct insert and the write's plan; the write's ranges then queue without host waits. A warm call makes 2 blocking waits. The grid grows only when the insert meets a capacity limit. Removes integrate, allocate_from_triangles and volume/triangle_candidates.hpp.
+The fold (the write's bins taken from the band index) was built and measured on the M5 Max at -0.255 ms / -2.9% p50, under the 0.5 ms / 5% bar, so it is not in this PR.
+perf(voxelize): the write takes an 8^3 block in one round, from per-triangle records written once a call; the support plane is tested before the cylinder; and where compute subgroups are 32 wide, a culling group is one subgroup. The layout is a device fact: 256 invocations of two voxels on Apple GPUs, 512 of one elsewhere where the limits take it. No voxel's bytes change.
+feat(voxelize): MeshSdfParams::full_band_m writes the band whole only within that distance of the field's zero level, plus a one-voxel apron, each written voxel with the whole band's bytes. codec::true_sdf_keep_distance gives the distance a true-SDF frame reads, and the examples' mesh_codec_config sets it, so codec_mesh writes about 0.9 of the band's blocks and codes the bytes it coded before.
+docs: DESIGN.md, DECISIONS.md (the 2026-11-03 entry), CHANGELOG.md, version 0.13.0.
+style: clang-format 22 on the earlier commits' files, and a docs(design) fix.
+Review fixes: the mesh kernels' shared constants in one include, mesh_common.glsl (no shader's instructions change); the growth docs corrected (below); the subgroup builds held at SPIR-V 1.5 by a static_assert; a growth test that proves one grow; the exact test's brute force run once a fixture; the measured timings in DECISIONS.
+API change
+Removed: VoxelHashMap::allocate_from_triangles, MeshIntegrator::integrate, volume/triangle_candidates.hpp (triangle_candidate_offsets).
+Added: MeshIntegrator::convert, VoxelBlockGrid::record_clear, MeshSdfParams::full_band_m, MeshIntegrateStats::full_blocks, codec::true_sdf_keep_distance.
+Changed: clear() is one submit; the conversion's rows are mesh convert / ..allocate / ..write; a conversion is one tick, so requested and changed carry the same value; MeshIntegrateStats::blocks counts the blocks written.
+codec_mesh, before (mesh_sequence.cpp):
+```
+VKC_TRY(grid.clear());                                   // 2 submits
+for (int contended = 0;;) {                              // host offsets, locked rounds
+  vgrid::volume::AllocFailures failures;
+  VKC_ASSIGN(const auto failed,
+             grid.map().allocate_from_triangles(
+                 mesh.positions.data(), vertices, mesh.indices.data(),
+                 triangles, &failures, metrics));
+  if (failed == 0) break;
+  if (!failures.capacity_limited()) {
+    if (++contended == 5) return vkc::Status::io_error("...");
+    continue;
+  }
+  VKC_TRY(vgrid::volume::grow_grid(grid));
+}
+return integrator.integrate(grid, mesh.positions.data(), vertices,
+                            mesh.indices.data(), triangles, params, metrics);
+```
+After (convert_frame is gone; code_frame calls the integrator):
+```
+vkc::Result<vgrid::voxelize::MeshIntegrateStats> stats = integrator.convert(
+    grid, mesh.positions.data(), std::uint32_t(mesh.positions.size()),
+    mesh.indices.data(), std::uint32_t(mesh.indices.size() / 3), params,
+    conversion);
+```
+Migration (0.13.0)
+Replace "clear, allocate with retries and growth, integrate" with one convert. It zeroes every attribute the grid declares, and grows the grid itself when the insert meets a capacity limit: more band blocks than the grid holds, a full collision chain, or a chain push with under an eighth of the blocks free (so a band past about 7/8 of the grid). The first grow goes to twice the buckets or the band's need at kGrowThreshold, whichever is more. Refusals the host can make leave the grid untouched; a refusal only the device finds (a candidate total past 2^32, a bin past kMaxBinTriangles, the band index's own, a band past the largest grid) leaves the grid with no observed voxel.
+Tests
+All Release, VKC_TEST_VALIDATION=1, VKC_REQUIRE_VULKAN_DEVICE=1.
+New: grid_voxelize_mesh_candidates (the device count equals a host oracle word for word), grid_voxelize_mesh_band (the band's blocks against a double-precision oracle, the index bound, growth: a 27-block band on a 2-bucket grid ends at 5 buckets, which only one grow reaches), grid_voxelize_mesh_full_band (the full band against a host oracle of the full blocks and the apron on every write layout the device takes; shell mode; a sign flip along an apron face whose true-SDF frame equals the whole band's byte for byte; refusals).
+Extended: grid_volume_block_grid (record_clear), grid_volume_hash_map (the distinct insert, chains under concurrent pushes), grid_voxelize_mesh_integrate (migrated to convert; submits and waits from the core's DeviceCounters, the first call's redo, a write in several ranges equal to one, refusals), grid_voxelize_mesh_integrate_exact (every voxel bit-identical to a brute force on the device's own write layout, and every other layout it takes against those bytes; the triangle records), grid_example_config (the setup's full band).
+Planted mutants, each restored with cp + cmp, each failing a test or the build: 10 on commits 1-4 (the clear, the index check's place, the clear's submit, zero-area counting, the scan carry, a refused total, the classify's overflow gate, the chain recount, stamps, growth that only doubles), 3 on the one-round write (the records' R without one vertex, the subgroup ballot's upper half dropped, a 256 x 2 lane writing one voxel twice), 4 on the full band (no apron pass, an apron of face neighbours only, a grading without the half-diagonal, a prune that keeps dropped blocks' counts), and 3 on the review fixes (growth that doubles before it meets the need; a 512 x 1 voxel map that writes one z layer of each brick twice, caught on the M5 Max against its own layout's verified bytes; the SPIR-V version check, which fails the build).
+Full suite: 80/80 at ef944dc on an RTX 5090, an RTX 4090, an M5 Max and an M4 (MoltenVK on the Macs); 80/80 at this head on the RTX 4090 and the M5 Max.
+recon main (56 tests) passes with grid at ef944dc under the validation layer on the RTX 5090.
+Exactness
+codec_mesh on a 150-frame mesh sequence (5 mm voxels, 0.08 m truncation, K 56, period 30, true SDF) writes each machine's baseline .vrst with the full band on, at ef944dc. The review fixes leave convert's code and every shader's instructions unchanged: glslc writes the same SPIR-V byte for byte, and glslangValidator adds two source-extension debug lines to one module. At this head the RTX 4090 writes its baseline again.
+Machine
+md5
+Same as before this PR
+RTX 5090
+12cfcd945840aa20ab964ff5446a4442
+yes
+RTX 4090
+48715851488dfdece74b17d6b38a505c
+yes
+M5 Max
+cb37b9ac83c55f2692333bf4ec0e3898
+yes
+M4
+cb37b9ac83c55f2692333bf4ec0e3898
+yes
+Timings
+codec_mesh, the same sequence, Release, ms p50 / p95 over frames 11-150, from a local per-frame print that is not in this PR. Before is the base of this PR (three calls), after is this PR. The arms alternated on each box: two runs an arm on the RTX 5090 and the M5 Max, one on the RTX 4090 and the M4. With less GPU work the NVIDIA clocks step down, so the NVIDIA rows count only frames run at full clocks.
+Conversion
+RTX 5090
+RTX 4090
+M5 Max
+M4
+Before
+14.29 / 15.03
+18.96 / 19.92
+17.45 / 19.98
+44.76 / 45.64
+After
+2.46 / 2.56
+3.21 / 3.61
+8.48 / 10.35
+22.94 / 23.33
+Conversion + stream.code
+RTX 5090
+RTX 4090
+M5 Max
+M4
+Before
+16.56 / 17.47
+21.24 / 22.54
+20.34 / 23.42
+49.99 / 51.00
+After
+4.55 / 5.02
+5.29 / 6.50
+12.57 / 14.69
+27.87 / 28.54
+Over every frame, clocks as they fell, the conversion after is 2.56 / 4.00 on the RTX 5090 and 3.43 / 9.13 on the RTX 4090.
+The full band, against full_band_m = 0, two runs an arm alternated: 22.92 / 23.30 against 26.55 / 26.88 on the M4, and 8.59 / 11.45 against 8.85 / 12.46 on the M5 Max. Both write the same .vrst.
+Memory: the integrator retains 76.3 MB, against 71.4 MB before (41.5 the per-pair scratch, 27.7 the bins, 4.8 the triangle records, 1.6 the mesh, 0.3 the band index), all from frame 1. The grid keeps its 1,024 buckets (8,192 blocks) through the 150 frames.
+🤖 Generated with Claude Code
+taojin-6
+and others
+added 16 commits
+November 3, 2026 21:10
+feat(volume): record a grid's clear into a caller's batch
+…
+6e40d91
+```
+VoxelBlockGrid::record_clear records clear() into a batch the caller
+submits: every attribute zeroed, then the block index emptied, in that
+order. The host's view moves at the recording (a new topology epoch, a
+full heap). The map's half is VoxelHashMap::Internal::record_clear, kept
+internal because clearing the map alone frees indices over attribute
+data. clear() is now record_clear and one submit, where it was two.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+feat(volume): insert a list of distinct blocks without bucket locks
+…
+056884e
+```
+VoxelHashMap::Internal::record_allocate_distinct records one round of
+hash_insert_distinct.comp, settled as record_allocate is. With every
+coordinate distinct, a lane claims a free slot by compare-and-swap and
+publishes its pointer after the coordinate, or pushes a claimed slot onto
+its bucket's chain; every failed swap means another lane progressed, so
+no race is lost and the only failures are capacity ones. A push counts the
+chain under the head it swaps against, and a lost swap adds the nodes
+pushed since, so concurrent pushes never take a chain past max_chain.
+
+It is internal: a list with a repeated coordinate would insert it twice.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+perf(voxelize): count a mesh's candidate blocks on the device
+…
+64ac556
+```
+voxelize::detail::MeshBand holds the mesh on the device in retained
+buffers, uploaded once a call, and counts each triangle's candidate blocks
+there: triangle_counts.comp applies the host rules op for op (a non-finite
+or zero-area triangle counts zero, the box is triangle_box.glsl's, which
+the decode now shares), voxelize's scan sums them, and
+triangle_offsets.comp finishes the offsets and refuses a total past 2^32
+by writing 0. MeshIntegrator::integrate drops its host pass and its
+upload of the offsets; the host still checks every index. The scan is one
+helper, MeshScan, for the offsets and the bins.
+
+The host count rounds each product of its zero-area test on its own, as
+the device does: arm64 compilers fused them, so a triangle with two equal
+vertices read as having area on the host only.
+
+Until allocation counts on the device too, it keeps the host's offsets;
+a coordinate the two round apart can leave integrate a band block the
+allocation did not make, which integrate refuses.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+feat(voxelize)!: convert a mesh into a grid's distance field in one call
+…
+b5e2eb0
+```
+MeshIntegrator::convert makes a grid hold a mesh's truncated distance
+field and nothing else: it empties the grid, allocates the mesh's band and
+writes it. One first batch holds the mesh's count, the clear, the band
+index -- the band test once a candidate pair, into a bounded set of the
+band's distinct blocks -- the distinct insert of its list, and the write's
+plan; the write's ranges then go to the queue back to back, and the call
+waits once, for the last. A warm call is two blocking waits.
+
+The first batch sizes its pair passes on the device, at the per-pair
+scratch the integrator retains; a mesh past it (always on a fresh
+integrator), an index past its bound and a mesh past one key window run
+the batch again, sized on the host, without the count and the clear. A
+band the grid does not fit grows the grid once, to twice its buckets or
+the band's need at kGrowThreshold, whichever is more; a grid the band
+fits is never grown. The call is one tick: every band block is requested
+and changed at it.
+
+Refusals the host can find (moved-from integrator, attributes, params,
+null arrays, an index past the vertices, a binding past its range) leave
+the grid as it was. Those only the device finds (a total past 2^32, a bin
+past kMaxBinTriangles, the index's own) come after the clear and leave no
+observed voxel.
+
+BREAKING CHANGE: VoxelHashMap::allocate_from_triangles,
+MeshIntegrator::integrate and volume/triangle_candidates.hpp
+(triangle_candidate_offsets) are removed. Replace "clear, allocate with
+retries and growth, integrate" with one convert. The conversion's metrics
+rows are "mesh convert" with "  ..allocate" and "  ..write".
+
+The host candidate count moves to grid_test_support (triangle_oracle.hpp)
+as the tests' oracle. codec_mesh's code_frame calls convert.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+perf(voxelize): write a block in one round, from per-triangle records
+…
+22054eb
+```
+The write kernel measured an 8^3 block in two rounds of 256 voxels, so it
+staged every bin chunk twice and recomputed each staged triangle's constants
+through the index buffer in every block whose bin held it. Now:
+
+- One round a block (mesh_integrate_body.glsl): 512 invocations of one voxel,
+  or 256 of two (a z pair), so each chunk is staged once.
+- Per-triangle records (mesh_tri_records.comp), written once a call by
+  detail::MeshBand::record_count: the vertices, s_T, R, H and the unit
+  normal, which the sort and the staging read.
+- The support plane is tested before the cylinder; it alone rules out about
+  three checks in four.
+- Where compute subgroups are always 32 wide, a culling group is one
+  subgroup: its box, limit and kept entries are subgroup min / max / ballot,
+  two barriers a chunk instead of five.
+
+The layout is a device fact (detail::default_write_layout): the subgroup cull
+where subgroups are 32 wide with basic, vote, ballot and arithmetic; 512 x 1
+where the limits take it (512 invocations, and 18,436 bytes of shared memory
+without the subgroup cull), except on Apple GPUs (vendor 0x106B), which take
+256 x 2. On Rafa2's write, against the two rounds, 512 x 1 measured -10 to
+-20% on NVIDIA where 256 x 2 was +2-3%; on an M5 Max 256 x 2 measured -5 to
+-11% where 512 x 1 was 0 to -3%. No capability separated the two, so the
+vendor does. Every other device takes 256 x 2 with the shared cull, which
+fits the 16,384 bytes every Vulkan device offers.
+
+The per-voxel arithmetic is unchanged: the closest point, the minimum over
+(d^2, triangle index) and the sign are the same floats through the same
+routine. The records feed only the sort's keys and the bounds, which hold
+for any centroid and unit normal. The cylinder's bound is now compared
+squared; the margin proof gains that step, a few s*2^-24 and band*2^-24
+inside m_T = 2^-14 (s + band).
+
+The two-round kernel (mesh_integrate.comp) goes. kMaxVoxelsPerBlock's doc
+now says 512 voxels a round, 8 rounds at 16^3.
+
+Tests: grid_voxelize_mesh_integrate_exact runs every fixture on the device's
+own layout and 7 of them (ties, duplicates, sheets inside the margin, 2- and
+16-voxel blocks, a bin past the sort, shell) on every other layout the device
+takes, through an internal seam (detail::set_test_write_layout); it checks
+the records against the vertices bit for bit and R, H and n against a double
+reference; a layout the device does not take is refused. Mutants, each
+failing that test: the records' R ignoring vertex c, the subgroup ballot
+dropping its upper half, and the 256 x 2 layout giving both of a lane's
+voxels one position.
+
+clang-format 22 also reflows a few lines of commits 1-4 in the files this
+touches.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+feat(voxelize): write the band whole only near the zero level
+…
+599ee62
+```
+A true-SDF frame reads the field only near its zero level, yet convert
+wrote every voxel of every band block. MeshSdfParams::full_band_m (0, the
+default, keeps the whole band) bounds the part written whole:
+
+- The bin count grades each block it bins: one whose centre lies within
+  full_band_m, plus its voxels' half-diagonal and a 2^-14 (s + reach)
+  rounding margin, of some triangle -- plus the shell's half-thickness in
+  shell mode, which convert adds -- is full. The grading measures its own
+  distance after the shared band test, whose text it leaves alone.
+- mesh_full_band.comp, between the count and the scan: every full block
+  sets, in each allocated neighbour's 27-bit mask, the bit of the direction
+  back to it; then a binned block whose mask stays 0 gets count 0, so it
+  takes no bin and no workgroup, and the fill skips its pairs.
+- The write writes a full block whole, and of another kept block only its
+  apron -- the voxels one step, across a face, an edge or a corner, from a
+  full neighbour -- each over its whole bin, as before, so every voxel
+  written holds the whole band's bytes; the block's other voxels get 0/0.
+  Band blocks with no apron voxel stay as the clear left them. Apron blocks
+  keep a workgroup of their own (B as built, the one-pass apron).
+
+MeshIntegrateStats::blocks now counts the blocks written, whole or in part,
+and the new full_blocks those written whole. MeshSdfParams::validate refuses
+a negative or non-finite full_band_m.
+
+codec::true_sdf_keep_distance(voxel) is the distance from zero within which
+every corner of every cell a true-SDF frame keeps lies: one voxel plus the
+cut distance, sqrt(3) voxels + 1e-6 m. The cut and near distances stay in
+the codec's source (dct_transform), which reads them; the keep distance is
+their one public sum. The examples' mesh_codec_config sets full_band_m to
+it in both modes, so codec_mesh writes about 0.9 of the band's blocks
+(Rafa2 frame 150: 5,165 of 5,661) and codes the bytes it coded before.
+
+Tests: grid_voxelize_mesh_full_band (new) checks, against a host oracle of
+the full blocks and their apron, every voxel's bytes and both counts on
+every write layout the device takes; in shell mode, every voxel within
+full_band_m of zero and every neighbour one step from it against the whole
+band; a sign flip along an apron face, whose true-SDF frame equals the
+whole band's byte for byte; and the refusals, which leave the grid
+untouched. grid_example_config checks the setup's full band. Mutants, each
+failing the new test: no apron pass (the no-apron condition), an apron of
+face neighbours only, a grading without the half-diagonal, and a prune that
+keeps the dropped blocks' counts.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+docs: a mesh converts in one call (grid 0.13.0)
+…
+26cf74b
+```
+DESIGN.md: volume's triangle paragraph names the shared GLSL and the
+internal distinct insert (its chain bound under concurrent pushes, and the
+heap block a refused push keeps) in place of allocate_from_triangles and
+triangle_candidate_offsets, and record_clear joins clear. voxelize's
+section is rewritten for convert: the band on the device, the one batch and
+what runs it again, growth, refusals after the clear, the bin count kept
+(the fold measured under the bar), the write in one round from records in a
+layout by device fact, and the full band. The codec's true-SDF paragraph
+gives true_sdf_keep_distance; codec_mesh's converts through convert with
+the full band; Next work drops what landed.
+
+DECISIONS.md: the 2026-11-03 entry (the rule, why, the fold left out, the
+layouts' measurements, the full band's exactness and the aprons dropped,
+the prototypes' and this PR's timings, md5 on four boxes, tests and
+mutants), its index line, and amendment notes on the 2026-08-31 triangle,
+2026-10-02 binning, and both 2026-10-21 entries.
+
+CHANGELOG.md 0.13.0 and the version: removed the two-step path; added
+convert, record_clear, full_band_m with full_blocks, and
+true_sdf_keep_distance; changed clear to one submit, the conversion's rows,
+one tick a conversion, blocks as written blocks, and the write's layout;
+and the migration recipe.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+style: clang-format 22 on the branch's earlier sources
+…
+77a98dc
+```
+The lint gate's clang-format 22.1.8 reflows lines of commits 1-4 in volume's
+hash map, voxelize's scan, and the tests and test support they added or
+changed. Formatting only.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+docs(design): which voxelize passes run per pair, and when on the device
+…
+ef944dc
+```
+The band index, the bin count and the fill run one item per (triangle,
+candidate block) pair; the count and the records run one a triangle. The
+first batch's pair passes take device-sized slices on its first run only.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+refactor(voxelize): one home for the mesh kernels' shared constants
+…
+f05008a
+```
+The full-block mask bit, the apron's direction bit, the 2^-14 margin rate
+and sizeOf were each written out in two or three of mesh_bin.comp,
+mesh_full_band.comp, mesh_tri_records.comp and mesh_integrate_body.glsl, so a
+drift in one copy would compile clean. They move into mesh_common.glsl, the
+constants as macros so a kernel that does not use one does not carry it.
+Every grid shader compiles to the same SPIR-V, byte for byte, as before.
+
+Also stale comments: hash_allocate_common.glsl named the deleted triangle
+kernel, and mesh_bin.comp's missing count is read after the first batch,
+not before anything is written.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+docs(voxelize): convert grows the grid at a capacity limit, not only …
+…
+4dbe43e
+```
+…past its blocks
+
+The distinct insert refuses a chain push when the chain is full or under an
+eighth of the grid's blocks are free, and convert grows the grid on either,
+so a band that fits by count but fills more than about 7/8 of the grid
+grows it. The header, DESIGN.md, the 2026-11-03 entry, CHANGELOG and
+codec_mesh's comment said a grid the band fits is never grown; they now
+give the three limits. The integrator's missing-count comment is updated
+too.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+fix(voxelize): hold the subgroup cull's write builds at SPIR-V 1.5
+…
+bf62b91
+```
+The subgroup builds map each invocation's voxels by gl_SubgroupID and
+gl_SubgroupInvocationID, correct only while every subgroup is 32 wide.
+They get that from Vulkan's rule for SPIR-V 1.5 and older: without a
+required or varying size, SubgroupSize is the device's subgroupSize, which
+create checks is 32. SPIR-V 1.6 lets a device run any size from
+minSubgroupSize up (4 under MoltenVK), so a move of the core's default
+target to vulkan1.3 would write wrong voxels silently. A static_assert on
+the embedded modules' version word now fails that build instead, and the
+TODO and DESIGN.md say what the builds rely on. No SPIR-V changes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+test(voxelize): growth takes one grow; the exact test's brute force o…
+…
+a37dfbf
+```
+…nce a fixture
+
+grid_voxelize_mesh_band asserted the grown bucket count, which a policy
+that doubled first and then met the need also reaches. A 27-block band on a
+2-bucket grid needs 5 buckets at kGrowThreshold, and since every grow at
+least doubles, two grows reach 8 or more: ending at 5 buckets means one.
+Planted, the double-first mutant fails it.
+
+grid_voxelize_mesh_integrate_exact reran its brute force on every write
+layout the device takes. The brute force now runs once a fixture, on the
+device's own layout; every other layout is compared, block by block by
+coordinate, with the bytes it verified there. A mutant that breaks only the
+512 x 1 layouts fails it on the M5 Max, whose own layout is 256 x 2.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+docs(decisions): the 2026-11-03 entry's timings, memory and checks, m…
+…
+c182d8f
+```
+…easured at its code
+
+The entry's numbers came from prototype runs and single sanity runs on busy
+machines. They are now one method: codec_mesh on Rafa2 frames 1-150, ms
+p50 / p95 over frames 11-150, against the three calls before, the arms
+alternated, two runs an arm on the RTX 5090 and the M5 Max and one on the
+RTX 4090 and the M4, the NVIDIA rows at full clocks; the full band against
+full_band_m = 0 on the M4; the integrator's retained bytes and the grid's
+final capacity; and recon's suite with this grid. The note on a dropped
+variant loses its speculation, and Verification lists the review round's
+new mutants and the SPIR-V 1.5 hold.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+docs(decisions): the full band against full_band_m = 0 on the M5 Max
+…
+df5d97a
+```
+Two runs an arm alternated on the M5 Max, at this entry's code: the
+conversion is 8.59 / 11.45 ms p50 / p95 with the setup's full band and
+8.85 / 12.46 without it, so the full band is level to a small saving there,
+as against 3.6 ms on the M4. Both arms write the baseline .vrst.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+docs(decisions): the M5 Max writes the baseline with the full band of…
+…
+9390b08
+```
+…f too
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Hide details
+View details
+taojin-6
+merged commit 486587f
+into
+port/codec-mesh-setup
+Nov 4, 2026
+7 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+taojin-6
+deleted the
+perf/mesh-convert
+branch
+November 4, 2026 06:06
+This was referenced Nov 4, 2026
+perf(voxelize)!: a mesh source's codec setup in the examples, and convert a mesh in one call (grid 0.13.0)
+#20
+Merged
+test: codec_inter and the server test within budget; the client's progress check waits for its bytes
+#22
+Merged
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

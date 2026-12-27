@@ -1,0 +1,595 @@
+From Theory to Throughput: CUDA-Optimized
+APML for Large-Batch 3D Learning
+Sasan Sharifipour* , Constantino Álvarez Casado* , Manuel Lage Cañellas, Miguel Bordallo López
+arXiv:2512.19743v1 [cs.LG] 17 Dec 2025
+Center for Machine Vision and Signal Analysis (CMVS), University of Oulu, Finland
+Abstract—Loss functions are fundamental to learning accurate
+3D point cloud models, yet common choices trade geometric
+fidelity for computational cost. Chamfer Distance is efficient
+but permits many-to-one correspondences, while Earth Mover
+Distance better reflects one-to-one transport at high computational cost. APML approximates transport with differentiable
+Sinkhorn iterations and an analytically derived temperature, but
+its dense formulation scales quadratically in memory. We present
+CUDA-APML, a sparse GPU implementation that thresholds
+negligible assignments and runs adaptive softmax, bidirectional
+symmetrization, and Sinkhorn normalization directly in COO
+form. This yields near-linear memory scaling and preserves gradients on the stored support, while pairwise distance evaluation
+remains quadratic in the current implementation. On ShapeNet
+and MM-Fi, CUDA-APML matches dense APML within a small
+tolerance while reducing peak GPU memory by 99.9%. Code
+available at: https://github.com/Multimodal-Sensing-Lab/apml
+Index Terms—Point cloud learning, optimal transport, adaptive probabilistic matching loss, CUDA optimization, sparse
+Sinkhorn, 3D reconstruction
+I. I NTRODUCTION
+Three-dimensional point clouds represent geometry from
+LiDAR, depth cameras, and structured-light scanners, and they
+also appear in cross-modal pipelines that infer 3D structure
+from non-visual measurements. Point cloud learning supports
+robotics, AR and VR, wireless human sensing, and digital
+twin pipelines [1]–[4]. In supervised settings, models output
+unordered point sets, so training requires permutation-invariant
+losses that remain stable at large point counts.
+Matching quality and scalability are often in tension.
+Nearest-neighbor objectives are efficient but allow many-toone assignments that can degrade geometric coverage, whereas
+optimal transport losses better reflect one-to-one matching but
+are costly at training scale. This cost constrains batch size and
+point count, reduces the number of feasible training runs under
+fixed compute budgets, and increases energy and monetary
+cost during GPU training and tuning. APML [5] narrows
+this gap by constructing a differentiable transport plan with
+temperature-scaled similarities and Sinkhorn normalization,
+using an analytically derived temperature. However, its dense
+formulation stores pairwise matrices with quadratic memory
+growth, which can dominate training resources. For example,
+[5] reported close to 300 GB of GPU memory when training
+This research was supported by the Research Council of Finland 6G
+Flagship Programme (Grant 346208), Horizon Europe CONVERGE (Grant
+101094831), and Business Finland WISECOM (Grant 3630/31/2024).
+* These authors contributed equally to this work.
+FoldingNet [6] on ShapeNet-55 [7]. Such requirements restrict
+use in higher-resolution regimes that arise in large scenes and
+repeated updates, including mapping and digital twin pipelines
+[8]–[13].
+We present CUDA-APML, a sparse GPU implementation of
+APML that exploits the empirical sparsity of the transport plan
+after adaptive softmax thresholding. CUDA-APML constructs
+bidirectional assignments directly in COO form, performs ondevice symmetrization and Sinkhorn normalization on the
+sparse support, and computes the loss and gradients without materializing dense matrices. On ShapeNet and MM-Fi,
+CUDA-APML matches dense APML within a small tolerance
+while reducing peak GPU memory by up to 99.9%, improving
+the practical cost profile of transport-based supervision for
+point cloud and cross-modal 3D learning.
+II. R ELATED W ORK
+Point cloud learning requires permutation-invariant losses
+that compare unordered predicted point sets with reference
+point sets. Chamfer Distance (CD) is widely used because
+it reduces the comparison to nearest-neighbor distances computed in both directions [2], [14]. However, its many-to-one
+assignments can cause point clustering in dense regions and
+weak coverage in sparse regions [15]. Extensions such as
+density-aware CD (DCD) [16], HyperCD [15], and InfoCD
+[17] mitigate some of these effects but still rely on nearestneighbor matching and remain sensitive to sampling density
+and local ambiguities. By contrast, Earth Mover Distance
+(EMD) enforces one-to-one transport and better reflects structural alignment [18], but its computational cost and common
+equal-cardinality constraints limit its use in training. Alternatives include projected distances such as sliced Wasserstein
+and approximate transport solvers [19], [20], which often
+introduce additional design choices and may not match full
+transport behavior on heterogeneous point distributions.
+Entropy-regularized optimal transport provides a differentiable approximation of EMD that can be computed by
+Sinkhorn normalization [21], [22]. Sinkhorn-based losses have
+been used for soft correspondence problems such as registration and feature matching [23], [24], but typically require
+tuning the regularization strength to balance sharpness and
+stability. APML [5] builds a temperature-scaled similarity
+matrix from pairwise distances and applies Sinkhorn normalization to obtain soft correspondences with approximately
+one-to-one marginals. Its temperature is derived from local
+distance gaps to enforce a minimum assignment probability,
+reducing manual tuning, but its dense formulation stores and
+updates pairwise matrices with quadratic memory growth,
+which restricts batch size and point count in practice [5].
+Scaling optimal transport has been studied through sparse
+or structured support restriction and low-rank approximations
+[25]–[27]. In parallel, kernel-level designs show that removing
+dense intermediates can shift practical limits for quadratic
+operators, as in FlashAttention [28] and KeOps [29]. In 3D
+perception, sparse tensor engines and point-based libraries
+provide GPU support for irregular sparsity patterns to improve
+memory behavior and throughput [30], [31]. These directions
+motivate a sparse and GPU-oriented implementation of APML.
+In this work, we exploit the empirical sparsity of the APML
+transport plan after adaptive softmax thresholding and run
+symmetrization and Sinkhorn normalization on the sparse
+support to reduce the dense matrix footprint while keeping
+the objective within a controlled approximation.
+III. P ROPOSED M ETHODOLOGY
+This section presents CUDA-APML, a sparse GPU implementation of APML [5]. The objective is to avoid dense N ×M
+tensors during forward and backward passes while keeping
+the APML formulation and its differentiability in the sparse
+support. CUDA-APML constructs row-wise and column-wise
+adaptive-softmax assignments directly in sparse coordinate
+(COO) form, symmetrizes them on device, applies Sinkhorn
+normalization on the sparse support, and evaluates the loss
+using only stored nonzero entries.
+A. Background: dense APML
+M
+Let X = {xi }N
+i=1 be the predicted points and Y = {yj }j=1
+d
+be the reference points with xi , yj ∈ R . APML starts from
+the pairwise cost matrix C ∈ RN ×M with Cij = ∥xi − yj ∥2 .
+For a generic cost vector c ∈ RK , APML shifts it as c̃k =
+ck − minℓ cℓ so that mink c̃k = 0. Let c̃(2) denote the second
+smallest value in c̃. The local gap is defined as g = c̃(2) + δ
+with δ > 0. APML computes a temperature T that enforces a
+minimum probability mass pmin on the smallest entry, under
+the approximation in [5], given by:
+
+
+1−pmin
+− log (K−1)p
+min
+,
+0 < pmin < 1, K > 1. (1)
+T =
+g
+When c̃(2) < ϵg , APML applies a uniform fallback distribution
+for numerical stability.
+APML applies the adaptive-temperature softmax row-wise
+and column-wise on C, producing Prow and Pcol , and initializes
+P (0) = 21 (Prow + Pcol ). Sinkhorn normalization then alternates
+column and row scaling for Liter iterations with stability
+constant ϵstab [5]. The APML objective
+is the Frobenius
+PN P
+M
+inner product LAPML = ⟨P, C⟩F = i=1 j=1 Pij Cij . The
+dense formulation stores and updates C and P , which yields
+O(N M ) memory.
+B. Sparsity of the APML initialization
+CUDA-APML is based on an empirical property reported
+in [5] and confirmed in our measurements. After the adaptive
+softmax stage, most entries in the unnormalized similarity
+matrix are close to zero. For a fixed row i, the unnormalized
+similarity can be written as srow
+ij = exp(−Ti (Cij − Ci min )) ,
+with Ci min = minj Cij , where Ti is computed from the
+row-wise gap through Eq. (1). The corresponding normalized
+probabilities are defined as:
+srow
+ij
+.
+(2)
+prow
+ij = PM
+row
+k=1 sik
+Analogous definitions hold for the column-wise direction,
+producing pcol
+ij .
+CUDA-APML introduces a pruning threshold τ applied to
+the unnormalized similarities and keeps
+index pairs in
+ only therow
+row
+the support
+sets,
+defined
+as
+Ω
+=
+(i,
+j)
+:
+s
+≥ τ , and
+τ
+ij
+
+col
+Ωcol
+=
+(i,
+j)
+:
+s
+≥
+τ
+.
+The
+sparse
+initialization
+keeps the
+τ
+ij
+col
+union support Ωτ = Ωrow
+∪
+Ω
+and
+stores
+only
+those
+entries
+τ
+τ
+in COO format. The objective is to reduce memory traffic and
+storage while preserving the probability mass that dominates
+the transport plan.
+C. Sparse COO adaptive softmax and Sinkhorn on GPU
+The number of kept entries per row and per column is
+data-dependent, so CUDA-APML constructs COO buffers in
+two GPU passes per direction. In the first pass, each thread
+block scans one row or column, computes costs Cij on the fly,
+tracks the minimum and second minimum to obtain the local
+temperature, and counts entries that satisfy the pruning rule in
+Ωrow
+or Ωcol
+τ
+τ . An exclusive prefix sum converts these counts
+into write offsets and yields the total number of nonzeros. In
+the second pass, the kernel rescans, recomputes unnormalized
+similarities (with Ci min subtracted before the exponential),
+writes the kept COO triples (i, j, v), and normalizes within
+each row or column by the sum of kept similarities on that
+support. If the uniform fallback is triggered, the kernel writes
+a uniform distribution over the corresponding row or column.
+and Pcol on Ωcol
+This produces Prow on Ωrow
+τ .
+τ
+To symmetrize without dense materialization, CUDAAPML concatenates the COO streams, maps each (i, j) to
+a 64-bit key (for example key = i · M + j), sorts by key on
+device, and reduces duplicates by averaging values, yielding a
+single COO plan P (0) on Ωτ . Sinkhorn normalization then
+operates on this sparse support. Let P be stored in COO
+with entries {(it , jt , vt )}nnz
+t=1 . One iteration alternates column
+scaling,
+(ℓ)
+vt
+(ℓ+ 1 )
+vt 2 = P
+,
+(3)
+(ℓ)
+t′ : jt′ =jt vt′ + ϵstab
+and row scaling,
+(ℓ+1)
+vt
+(ℓ+ 12 )
+=P
+vt
+t′ : it′ =it
+(ℓ+ 12 )
+vt′
+,
+(4)
++ ϵstab
+implemented by an accumulation kernel (atomic adds into
+dense length-M or length-N buffers) followed by a scaling
+kernel that updates all COO values. This keeps the plan sparse
+and avoids any N × M tensor. We use Liter as in dense APML
+[5].
+D. Loss, gradients, and stability
+After Sinkhorn normalization, CUDA-APML evaluates
+the
+Pnnzobjective on the COO support as LCUDA-APML =
+t=1 vt ∥xit − yjt ∥2 . No dense cost matrix C is formed,
+and the forward pass computes distances only for the stored
+index pairs. The backward pass differentiates through the same
+sparse computation graph. In particular, the distance term
+contributes the standard pairwise gradient on the stored pairs:
+x it − y j t
+∂
+∥xit − yjt ∥2 =
+,
+∂xit
+∥xit − yjt ∥2 + ϵdist
+(5)
+where ϵdist > 0 avoids division by zero when two points
+coincide. Gradients of the transport weights vt with respect
+to X and Y are computed through the fused kernels for the
+adaptive softmax and Sinkhorn updates on the sparse support.
+Pruned entries are treated as zero and do not contribute to forward or backward passes, which suppresses weak competing
+correspondences and sharpens the dominant gradient signal.
+CUDA-APML follows the stability conditions of APML [5].
+Stability is ensured by clamping the local gap as max(gap, ϵg )
+instead of uniform fallback. Sinkhorn normalization uses ϵstab ,
+and sparsity is controlled by the pruning threshold τ .
+E. Complexity, memory, and implementation details
+Algorithm 1 summarizes the CUDA-APML pipeline for one
+batch and highlights where dense tensors are avoided.
+Algorithm 1 CUDA-APML for one batch
+Require: Predicted X ∈ RB×N ×d , reference Y ∈ RB×M ×d ,
+pmin , τ , Liter
+1: Row direction: scan each row, compute minima and
+temperature, count pairs with similarity ≥ τ , exclusive
+scan to obtain offsets, rescan to write and normalize COO
+2: Column direction: repeat with swapped roles to obtain
+Pcol
+3: Symmetrize: concatenate COO, sort by 64-bit key (i, j),
+reduce duplicates by averaging to obtain P (0)
+4: for ℓ = 1 to Liter do
+5:
+Column scaling in COO using dense column-sum buffer
+and ϵstab
+6:
+Row scaling in COO using dense row-sum buffer and
+ϵstab
+7: end for
+8: Loss and backward: evaluate loss on COO pairs and
+backpropagate through sparse operators
+Let B be the batch size, let d be the point dimension,
+and let nnz = |Ωτ | be the number of stored COO entries
+after symmetrization. Dense APML stores the cost matrix
+C and transport plan P as B × N × M tensors, which
+yields O(BN M ) memory. With single precision, storing both
+requires at least 2 · 4 · BN M bytes, excluding intermediate
+buffers from the row-wise and column-wise stages. The arithmetic cost is dominated by pairwise distance evaluation and
+dense Sinkhorn updates, scaling as O(BN M d + BN M Liter ).
+CUDA-APML avoids materializing C and P as dense tensors
+and stores the plan in COO. With 32-bit indices (i, j) and
+32-bit values v, the plan storage is 12 nnz bytes, plus temporary buffers for symmetrization and Sinkhorn. Symmetrization
+adds a 64-bit key per entry and sorting workspace. Sinkhorn
+uses two dense 1D accumulation buffers of lengths N and
+M for row and column sums. Overall, memory scales as
+O(B(nnz + N + M )) up to constant factors from sorting and
+scan workspaces.
+In the current implementation, the adaptive softmax stage
+still scans all pairs to identify minima and apply thresholding, so distance evaluation remains O(BN M d). The runtime reduction comes from lower memory traffic and from
+restricting Sinkhorn updates and loss evaluation to nnz entries.
+Sinkhorn iterations cost O(B nnz Liter ), and symmetrization is
+dominated by sorting, with O(nnz log nnz) in the comparison
+model. Unless stated otherwise, we use τ = 10−8 , Liter = 10,
+and ϵstab = 10−8 , and we set pmin as in [5].
+IV. E VALUATION M ETHODOLOGY
+A. Datasets, models, and baselines
+We evaluate CUDA-APML on point cloud completion and
+cross-modal generation. For completion, we use ShapeNet34 and ShapeNet-55 [7] with the standard partial-to-complete
+pairs and official splits, and PCN [32] (2,048-point partial
+input and 16,384-point reference). For cross-modal generation,
+we use MM-Fi [3], [33], which pairs WiFi CSI with LiDARbased 3D human point clouds, and we follow the CSI2PC
+manual_split protocol that tests generalization to unseen
+subjects and environments [3]. We integrate losses into FoldingNet [6], PCN [32], and PoinTr [34] for completion, and into
+CSI2PC [3] for MM-Fi. We compare CUDA-APML against
+CD [14], DCD [16], HyperCD [15], InfoCD [17], and dense
+APML [5].
+B. Metrics and protocol
+We report CD in ℓ1 and ℓ2 variants [14], EMD×100 [18],
+and F1-score at threshold 0.01 [32]. Efficiency is measured
+by wall-clock time per epoch and peak GPU memory. Each
+configuration is trained three times with different seeds and
+we report the mean. ShapeNet results use the standard test
+split [7] and the default training protocols of each backbone,
+while MM-Fi uses manual_split [3]. To support the sparse
+formulation in Sec. III, we also report (i) the number of
+nonzero COO entries after symmetrization as a function of
+point count on synthetic random point sets using 500 trials
+per point count, and (ii) peak memory per sample for dense
+APML and CUDA-APML in the same synthetic setup.
+C. Implementation details and measurement
+All experiments use PyTorch 2.5 with CUDA 12.8 and are
+run on NVIDIA V100 (32 GB) and RTX 4070 GPUs. Unless
+Fig. 1. Qualitative comparison on an MM-Fi sample. From left to right: ground truth and predictions obtained with CD, InfoCD, HyperCD, APML, and
+CUDA-APML.
+stated otherwise, we use Adam with learning rate 10−4 and
+batch size 32, and we follow the official training schedules
+and preprocessing of each backbone. For CUDA-APML, COO
+construction runs on device, Sinkhorn uses Liter = 10 and
+ϵstab = 10−8 , and the pruning threshold is τ = 10−8 unless
+stated otherwise. Runtime per epoch is measured with the
+PyTorch profiler, and peak GPU memory is measured using
+PyTorch CUDA memory statistics and NVIDIA tools, including nvidia-smi and CUDA profiler interfaces, reporting the
+maximum observed value per run.
+V. E XPERIMENTAL R ESULTS
+A. Quantitative results on ShapeNet and MM-Fi
+Table I reports the main benchmarks (mean of three runs).
+On ShapeNet-34 with FoldingNet, the similar results for both
+Dense-APML and CUDA-APML improve EMD over CD,
+HyperCD, and InfoCD and achieve the highest F1-score. On
+MM-Fi with CSI2PC, CUDA-APML improves EMD over
+DCD with slightly better results than Dense-APML.
+TABLE I
+C OMPARISON OF LOSS FUNCTIONS ON S HAPE N ET-34 ( COMPLETION ) AND
+MM-F I ( GENERATION ). M ETRICS : F1- SCORE (↑) AND EMD×100 (↓).
+Dataset / Model
+ShapeNet-34 / FoldingNet
+MM-Fi / CSI2PC
+Loss
+F1-score ↑
+EMD×100 ↓
+CD
+HyperCD
+InfoCD
+Dense-APML
+CUDA-APML
+0.11
+0.19
+0.18
+0.20
+0.20
+27.7
+16.5
+22.3
+9.5
+9.5
+DCD
+Dense APML
+CUDA-APML
+–
+–
+–
+25.7
+16.3
+16.1
+B. Efficiency and scaling behavior
+Table II shows peak GPU memory for FoldingNet on
+ShapeNet-55 (batch size 32). CUDA-APML reduces memory
+across all tested point counts. Figure 2 reports synthetic
+scaling: the left panel shows the number of COO nonzeros
+after symmetrization (500 trials per N up to 262,144), and
+the right panel shows peak loss-side memory per sample for
+dense APML and CUDA-APML in the same setup. Runtime
+per epoch and peak GPU memory are measured as described
+in Sec. IV-C.
+C. Qualitative results
+Figure 1 compares ground truth point clouds with predictions from CD, InfoCD, HyperCD, APML, and CUDAAPML. In the shown MM-Fi sample, Chamfer-based losses
+TABLE II
+P EAK GPU MEMORY FOR F OLDING N ET ON S HAPE N ET-55.
+Point count
+1k
+8k
+32k
+65k
+Dense APML
+CUDA-APML
+50 MB
+1.6 GB
+18.5 GB
+68 GB
+0.39 MB
+2.6 MB
+8.6 MB
+17.1 MB
+Fig. 2. Scaling measurements for CUDA-APML on synthetic point sets. Left:
+number of nonzero COO entries after symmetrization as a function of point
+count (500 trials per N ). Right: peak memory per sample for dense APML
+and CUDA-APML in the same setup.
+yield more isolated points and gaps in the human silhouette.
+APML and CUDA-APML produce more coherent coverage
+with fewer missing regions.
+VI. C ONCLUSION
+We presented CUDA-APML, a sparse CUDA implementation of APML that removes the quadratic memory bottleneck
+of dense transport plan construction for point cloud supervision. CUDA-APML constructs row-wise and column-wise
+adaptive-softmax assignments in COO form, performs ondevice symmetrization, and applies Sinkhorn normalization on
+the sparse support without materializing dense N ×M tensors.
+Across ShapeNet and MM-Fi, CUDA-APML preserves the
+accuracy trends of dense APML while reducing peak GPU
+memory by more than 99.9% and showing near-linear scaling
+of the stored support and loss-side memory in synthetic tests,
+which makes APML practical when dense transport losses are
+memory limited.
+A limitation is that the adaptive-softmax stage still scans all
+pairwise distances, so distance evaluation remains quadratic in
+the number of points. Future work will restrict the candidate
+support, for example via neighborhood pruning or approximate
+nearest neighbors, and will evaluate the method on larger
+scene-level and digital twin update settings.
+ACKNOWLEDGMENT
+The research was supported by the Research Council of
+Finland (6G Flagship, Grant 346208), Horizon Europe CONVERGE (Grant 101094831), and Business Finland WISECOM
+(Grant 3630/31/2024). Sasan Sharifipour acknowledges the
+funding from the Finnish Doctoral Program Network on Artificial Intelligence, AI-DOC (decision number VN/3137/2024OKM-6), supported by Finland’s Ministry of Education and
+Culture and hosted by the Finnish Center for Artificial Intelligence (FCAI).The authors acknowledge CSC–IT Center for
+Science, Finland, for computational resources.
+R EFERENCES
+[1] Y. Guo, H. Wang, Q. Hu, H. Liu, L. Liu, and M. Bennamoun, “Deep
+learning for 3d point clouds: A survey,” IEEE Transactions on Pattern
+Analysis and Machine Intelligence, vol. 43, no. 12, pp. 4338–4364, 2020.
+[2] C. R. Qi, H. Su, K. Mo, and L. J. Guibas, “Pointnet: Deep learning
+on point sets for 3d classification and segmentation,” arXiv preprint
+arXiv:1612.00720, 2017.
+[3] T. Määttä, S. Sharifipour, M. Bordallo López, and C. Álvarez Casado,
+“Spatio-temporal 3d point clouds from wifi-csi data via transformer networks,” in IEEE 5th International Symposium on Joint Communications
+& Sensing (JC&S), 2025, pp. 1–6.
+[4] F. Xue, W. Lu, Z. Chen, and C. J. Webster, “From lidar point cloud
+towards digital twin city: Clustering city objects based on gestalt
+principles,” ISPRS Journal of Photogrammetry and Remote Sensing, vol.
+167, pp. 418–431, 2020.
+[5] S. Sharifipour, C. Álvarez Casado, M. Sabokrou, and M. Bordallo López,
+“Apml: Adaptive probabilistic matching loss for robust 3d point cloud
+reconstruction,” arXiv preprint arXiv:2509.08104, 2025.
+[6] Y. Yang, C. Feng, Y. Shen, and D. Tian, “Foldingnet: Point cloud
+auto-encoder via deep grid deformation,” in Proceedings of the IEEE
+Conference on Computer Vision and Pattern Recognition (CVPR), 2018,
+pp. 206–215.
+[7] A. X. Chang, T. Funkhouser, L. J. Guibas, P. Hanrahan, Q. Huang, Z. Li,
+S. Savarese, M. Savva, S. Song, H. Su et al., “Shapenet: An informationrich 3d model repository,” arXiv preprint arXiv:1512.03012, 2015.
+[8] A. Dai, A. X. Chang, M. Savva, M. Halber, T. Funkhouser, and
+M. Nießner, “Scannet: Richly-annotated 3d reconstructions of indoor
+scenes,” in Proceedings of the IEEE conference on computer vision and
+pattern recognition, 2017, pp. 5828–5839.
+[9] J. Behley, M. Garbade, A. Milioto, J. Quenzel, S. Behnke, C. Stachniss,
+and J. Gall, “Semantickitti: A dataset for semantic scene understanding
+of lidar sequences,” in Proceedings of the IEEE/CVF international
+conference on computer vision, 2019, pp. 9297–9307.
+[10] H. Caesar, V. Bankiti, A. H. Lang, S. Vora, V. E. Liong, Q. Xu,
+A. Krishnan, Y. Pan, G. Baldan, and O. Beijbom, “nuscenes: A
+multimodal dataset for autonomous driving,” in Proceedings of the
+IEEE/CVF conference on computer vision and pattern recognition, 2020,
+pp. 11 621–11 631.
+[11] T. Hackel, N. Savinov, L. Ladicky, J. D. Wegner, K. Schindler, and
+M. Pollefeys, “Semantic3d. net: A new large-scale point cloud classification benchmark,” arXiv preprint arXiv:1704.03847, 2017.
+[12] L. Landrieu and M. Simonovsky, “Large-scale point cloud semantic
+segmentation with superpoint graphs,” in Proceedings of the IEEE
+conference on computer vision and pattern recognition, 2018, pp. 4558–
+4567.
+[13] O. Wysocki, B. Schwab, M. K. Biswanath, M. Greza, Q. Zhang, J. Zhu,
+T. Froech, M. Heeramaglore, I. Hijazi, K. Kanna et al., “Tum2twin:
+Introducing the large-scale multimodal urban digital twin benchmark
+dataset,” arXiv preprint arXiv:2505.07396, 2025.
+[14] H. Fan, H. Su, and L. J. Guibas, “A point set generation network for 3d
+object reconstruction from a single image,” in Proceedings of the IEEE
+Conference on Computer Vision and Pattern Recognition (CVPR), 2017,
+pp. 605–613.
+[15] M. Lin, Y. Xu, Z. Wang, and Y. Liu, “Hyperbolic chamfer distance for
+point cloud completion,” in Proceedings of the IEEE/CVF Conference
+on Computer Vision and Pattern Recognition (CVPR), 2023, pp. 19 176–
+19 185.
+[16] M. Wang, X. Luo, and Y. Li, “Density-aware chamfer distance as a
+comprehensive metric for point cloud completion,” in Proceedings of
+the IEEE/CVF International Conference on Computer Vision (ICCV),
+2021, pp. 13 014–13 023.
+[17] F. Lin, Y. Yue, Z. Zhang, S. Hou, K. Yamada, V. Kolachalama,
+and V. Saligrama, “Infocd: A contrastive chamfer distance loss for
+point cloud completion,” in Advances in Neural Information Processing
+Systems (NeurIPS), vol. 36, 2023, pp. 76 960–76 973.
+[18] Y. Rubner, C. Tomasi, and L. J. Guibas, “The earth mover’s distance as
+a metric for image retrieval,” International Journal of Computer Vision,
+vol. 40, no. 2, pp. 99–121, 2000.
+[19] W. Wu, Z. Qi, and L. Fuxin, “Pointconv: Deep convolutional networks
+on 3d point clouds,” in Proceedings of the IEEE Conference on Computer Vision and Pattern Recognition (CVPR), 2019, includes Sliced
+Wasserstein Distance variant for supervision.
+[20] A. Genevay, G. Peyré, and M. Cuturi, “Learning generative models with
+sinkhorn divergences,” in Proceedings of the International Conference
+on Artificial Intelligence and Statistics (AISTATS), 2018, pp. 1608–1617.
+[21] M. Cuturi, “Sinkhorn distances: Lightspeed computation of optimal
+transport,” in Advances in Neural Information Processing Systems
+(NeurIPS), vol. 26, 2013.
+[22] G. Peyré and M. Cuturi, Computational Optimal Transport: With Applications to Data Science. Foundations and Trends in Machine Learning,
+2019.
+[23] P. E. Sarlin, D. DeTone, T. Malisiewicz, and A. Rabinovich, “Superglue:
+Learning feature matching with graph neural networks,” in Proceedings
+of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR), 2020, pp. 4938–4947.
+[24] Z. Shen, J. Feydy, P. Liu, A. H. Curiale, and M. Niethammer, “Accurate
+point cloud registration with robust optimal transport,” in Advances in
+Neural Information Processing Systems (NeurIPS), 2021.
+[25] M. Blondel, V. Seguy, and A. Rolet, “Smooth and sparse optimal
+transport,” in International Conference on Artificial Intelligence and
+Statistics (AISTATS), 2018, pp. 880–889.
+[26] M. Li, J. Yu, T. Li, and C. Meng, “Importance sparsification for sinkhorn
+algorithm,” Journal of Machine Learning Research, vol. 24, no. 247, pp.
+1–44, 2023.
+[27] X. Tang, M. Shavlovsky, H. Rahmanian, E. Tardini, K. K. Thekumparampil, T. Xiao, and L. Ying, “Accelerating sinkhorn algorithm with sparse
+newton iterations,” arXiv preprint arXiv:2401.12253, 2024.
+[28] T. Dao, D. Fu, S. Ermon, A. Rudra, and C. Ré, “Flashattention: Fast and
+memory-efficient exact attention with io-awareness,” Advances in neural
+information processing systems, vol. 35, pp. 16 344–16 359, 2022.
+[29] B. Charlier, J. Feydy, J. A. Glaunes, F.-D. Collin, and G. Durif, “Kernel
+operations on the gpu, with autodiff, without memory overflows,”
+Journal of Machine Learning Research, vol. 22, no. 74, pp. 1–6, 2021.
+[30] C. Choy, J. Gwak, and S. Savarese, “4d spatio-temporal convnets:
+Minkowski convolutional neural networks,” in Proceedings of the
+IEEE/CVF conference on computer vision and pattern recognition, 2019,
+pp. 3075–3084.
+[31] H. Tang, Z. Liu, X. Li, Y. Lin, and S. Han, “Torchsparse: Efficient point
+cloud inference engine,” Proceedings of Machine Learning and Systems,
+vol. 4, pp. 302–315, 2022.
+[32] W. Yuan, T. Khot, D. Held, C. Mertz, and M. Hebert, “Pcn: Point completion network,” in Proceedings of the IEEE Conference on Computer
+Vision and Pattern Recognition (CVPR), 2018, pp. 774–783.
+[33] J. Yang, H. Huang, Y. Zhou, X. Chen, Y. Xu, S. Yuan, H. Zou, C. X.
+Lu, and L. Xie, “Mm-fi: Multi-modal non-intrusive 4d human dataset
+for versatile wireless sensing,” in Advances in Neural Information
+Processing Systems (NeurIPS), 2024.
+[34] X. Yu, Y. Rao, Z. Wang, Z. Liu, J. Lu, and J. Zhou, “Pointr: Diverse point
+cloud completion with geometry-aware transformers,” in Proceedings of
+the IEEE/CVF International Conference on Computer Vision (ICCV),
+2021, pp. 12 498–12 507.

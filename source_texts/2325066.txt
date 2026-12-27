@@ -1,0 +1,750 @@
+Community maintained hardware plugin for vLLM on Huawei Ascend - [Performance][MRV2] Remove atomic_or from the bincount prompt bitmask by zihanlin-ai · Pull Request #15270 · vllm-project/vllm-ascend
+
+[Performance][MRV2] Remove atomic_or from the bincount prompt bitmask by zihanlin-ai · Pull Request #15270 · vllm-project/vllm-ascend · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+zihanlin-ai
+commented
+Aug 29, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+What this PR does / why we need it?
+Closes #14158 (MRV2 task of #9079).
+Ascend _bincount_kernel uses tl.atomic_or to build prompt_bin_mask. On A2/A3,
+this operation serializes and dominates the kernel; replacing it with a plain store in a
+measurement-only kernel makes the prompt path 6.5x-33.2x faster, while removing
+atomic_add improves the output-count path by only 1.24x-1.50x.
+This PR removes atomic_or with two passes:
+Write one byte per prompt vocabulary entry to a zero-initialized scratch row. Duplicate
+tokens safely write the same value.
+Pack the byte flags into the existing int32 bitmask without atomics.
+output_bin_counts keeps tl.atomic_add. The pack pass overwrites every target word, so
+the old prompt_bin_mask row zeroing is removed. Scratch usage is
+new_penalty_requests x padded_vocab bytes: about 0.1 MiB for one request and 9.3 MiB for
+64 requests at vocab size 151936.
+Does this PR introduce any user-facing change?
+No. prompt_bin_mask, output_bin_counts, and penalty-adjusted logits remain numerically
+equivalent to the current implementation and the vLLM-core GPU baseline.
+How was this patch tested?
+Correctness tests
+```
+pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_bincount.py
+# 14 passed on A3
+
+ruff check vllm_ascend/worker/v2/sample/penalties.py \
+  tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_bincount.py
+ruff format --check vllm_ascend/worker/v2/sample/penalties.py \
+  tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_bincount.py
+```
+The test now exercises the public bincount() path and covers:
+scrambled, non-contiguous request mappings: [63], [63, 7, 31, 2], [17],
+and [40, 9];
+vocab sizes 151936, 151000, and 5121, including non-32-multiple tail words;
+short, multi-block, multi-request, and zero-output-token inputs;
+poisoned outputs and verification that unmapped rows remain untouched;
+bincount -> apply_penalties logits against a PyTorch reference.
+The same inputs were run through vLLM-core bincount on an NVIDIA H20 with vLLM 0.27.1.
+All three comparison cases matched byte for byte:
+case
+vocab
+request rows
+prompt mask
+output counts
+scrambled mapping
+5121
+[63, 7, 31, 2]
+MATCH
+MATCH
+tail word
+151000
+[63]
+MATCH
+MATCH
+full vocab, multi-block
+151936
+[17, 40]
+MATCH
+MATCH
+Single-operator performance
+vocab_size=151936; times are per bincount() call.
+new requests
+prompt
+output
+A2 current / PR
+A2 speedup
+A3 current / PR
+A3 speedup
+1
+8
+4
+0.621 / 0.662 ms
+0.94x
+0.310 / 0.368 ms
+0.84x
+1
+1024
+256
+0.867 / 0.662 ms
+1.31x
+0.572 / 0.438 ms
+1.30x
+1
+65280
+256
+21.730 / 0.841 ms
+25.8x
+20.387 / 0.587 ms
+34.8x
+16
+16384
+256
+86.532 / 2.461 ms
+35.2x
+82.021 / 2.223 ms
+36.9x
+64
+4096
+256
+87.231 / 5.915 ms
+14.8x
+82.590 / 5.689 ms
+14.5x
+The extra pack launch costs at most 0.06 ms for very short prompts. Break-even is about 200
+prompt tokens on both A2 and A3. bincount() runs only when a penalty-using request is
+admitted, not on every decode step. WORDS_PER_BLOCK=128 was retained after a sweep: 64
+and 128 tie, 256 is slower, and 512 or above exceeds UB capacity.
+NPU profiler
+torch_npu.profiler on A3, 4 new requests x 16384 prompt tokens, 5 iterations:
+device-side total
+current
+this PR
+_bincount_kernel
+92059.8 us
+1363.3 us
+_pack_prompt_bin_mask_kernel
+-
+1897.9 us
+row zeroing
+335.0 us
+291.8 us
+all measured work
+92444.9 us
+3601.3 us (25.7x)
+End-to-end, penalties enabled
+Qwen3-0.6B on one A3, MRV2 with VLLM_USE_V2_MODEL_RUNNER=1 and --enforce-eager;
+32 requests, concurrency 8, 23230 prompt tokens, max_tokens=16. Requests use
+top_p=1.0, top_k=-1 to avoid an unrelated top-k/top-p Triton compile failure in the test
+image. All 32 requests succeeded in every configuration.
+build
+penalties
+mean TTFT run 1
+mean TTFT run 2
+baseline
+on
+1656.7 ms
+1689.9 ms
+baseline
+off
+1510.8 ms
+1569.4 ms
+this PR
+on
+1505.1 ms
+1522.1 ms
+this PR
+off
+1508.4 ms
+1519.1 ms
+The cost of enabling penalties changes from +145.9/+120.5 ms on baseline to
+-3.3/+3.0 ms with this PR. Penalties-on TTFT improves by 9.2% and 9.9%; penalties-off is
+the control for changes outside the optimized path.
+CI and environments
+CI: pre-commit, mypy, coverage recommendation, test selection, main, and DCO pass.
+Selected NPU CI is pending a ready-precise or ready-all label.
+NPU: Atlas A2 910B1, CANN 9.0.0/9.1.0; Atlas A3 Ascend910_9392, CANN 9.0.1;
+triton_ascend 3.2.1; torch 2.10.0.
+GPU baseline: NVIDIA H20; torch 2.13.0+cu130; vLLM 0.27.1.
+AI assistance was used during implementation and test drafting. The author reviewed every
+changed line and ran the reported hardware tests.
+vLLM version: v0.27.1
+vLLM main: vllm-project/vllm@ba07e4a
+[Perf][MRV2] Remove atomic_or from the bincount prompt bitmask
+…
+66e266e
+```
+`_bincount_kernel` built `prompt_bin_mask` with `tl.atomic_or`, one packed bit
+per prompt token. On Ascend that atomic does not just contend, it serializes:
+swapping it for a plain `tl.store` in an otherwise identical kernel makes a
+65280-token prompt go from 16.99 ms to 0.91 ms. `tl.atomic_add` on
+`output_bin_counts` is nearly free by comparison (1.24x). The same atomic is
+why tests/e2e/.../triton/test_bincount.py is currently skipped with
+"atomic_or operator hangs in current npu_ir version".
+
+No atomic is needed here: every write stores the same value, so duplicate
+tokens are idempotent. Write one byte per vocabulary entry into a scratch row
+with a plain store, then pack those bytes into the int32 bitmask in a second
+pass that has no atomics at all. `output_bin_counts` keeps `tl.atomic_add`.
+
+The scratch is `num_tokens x padded_vocab` bytes, freed on return; num_tokens
+is the number of newly added penalty requests, 9.3 MiB at 64 of them.
+`prompt_bin_mask` no longer needs pre-zeroing because the pack pass writes
+every word of each row.
+
+Outputs are bit-identical to the current kernel on every shape measured.
+
+Signed-off-by: Zihan Lin <linzihan.ai@gmail.com>
+```
+gemini-code-assist
+Bot
+commented
+Aug 29, 2026
+Copy link
+Copy Markdown
+Contributor
+Summary of Changes
+Hello, I'm Gemini Code Assist1! I'm currently reviewing this pull request and will post my feedback shortly. In the meantime, here's a summary to help you and other reviewers quickly get up to speed!
+This pull request optimizes the _bincount_kernel used for prompt bitmask generation by removing atomic operations that caused performance degradation due to serialization on Ascend NPUs. By switching to a non-atomic flag-based approach followed by a packing pass, the implementation achieves substantial performance gains—up to 35x in specific scenarios—while maintaining bit-exact output parity.
+Highlights
+Performance Optimization: Replaced the tl.atomic_or operation in the _bincount_kernel with a tl.store operation to avoid serialization bottlenecks on Ascend hardware, resulting in significant speedups for large prompts.
+Kernel Refactoring: Introduced a two-pass approach: a first pass uses tl.store to write flags into a scratch buffer, and a second pass (_pack_prompt_bin_mask_kernel) packs these flags into the final bitmask without atomics.
+Test Suite Update: Un-skipped and refactored test_bincount.py to use the public bincount() interface and added comprehensive parameterization to cover various request shapes.
+New Features
+🧠 You can now enable Memory (public preview) to help Gemini Code Assist learn from your team's feedback. This makes future code reviews more consistent and personalized to your project's style. Click here to enable Memory in your admin console.
+Using Gemini Code Assist
+The full guide for Gemini Code Assist can be found on our documentation page, here are some quick tips.
+Invoking Gemini
+You can request assistance from Gemini at any point by creating a comment using either /gemini <command> or @gemini-code-assist <command>. Below is a summary of the supported commands on the current page.
+Feature
+Command
+Description
+Code Review
+/gemini review
+Performs a code review for the current pull request in its current state.
+Pull Request Summary
+/gemini summary
+Provides a summary of the current pull request in its current state.
+Comment
+@gemini-code-assist
+Responds in comments when explicitly tagged, both in pull request comments and review comments.
+Help
+/gemini help
+Displays a list of available commands.
+Customization
+To customize the Gemini Code Assist for GitHub experience, repository maintainers can create a configuration file and/or provide a custom code review style guide (such as PEP-8 for Python) by creating and adding files to a .gemini/ folder in the base of the repository. Detailed instructions can be found here.
+Limitations & Feedback
+Gemini Code Assist may make mistakes. Please leave feedback on any instances where its feedback is incorrect or counterproductive. You can react with 👍 and 👎 on @gemini-code-assist comments. If you're interested in giving your feedback about your experience with Gemini Code Assist for GitHub and other Google products, sign up here.
+Footnotes
+Review the Privacy Notices, Generative AI Prohibited Use Policy, Terms of Service, and learn how to configure Gemini Code Assist in GitHub here. Gemini can make mistakes, so double check it and use code with caution. ↩
+github-actions
+Bot
+added
+the
+module:tests
+label
+Aug 29, 2026
+github-actions
+Bot
+commented
+Aug 29, 2026
+Copy link
+Copy Markdown
+Contributor
+👋 Hi! Thank you for contributing to the vLLM Ascend project. The following points will speed up your PR merge:‌‌
+A PR should do only one thing, smaller PRs enable faster reviews.
+Every PR should include unit tests and end-to-end tests ‌to ensure it works and is not broken by other future PRs.
+Write the commit message by fulfilling the PR description to help reviewer and future developers understand.
+If CI fails, you can run linting and testing checks locally according Contributing and Testing.
+gemini-code-assist
+Bot
+reviewed
+Aug 29, 2026
+View reviewed changes
+gemini-code-assist
+Bot
+left a comment
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Code Review
+Suggested PR Title:
+```
+[Ops][BugFix] Avoid atomic_or in bincount kernel using byte-based scratchpad
+```
+Suggested PR Summary:
+```
+### What this PR does / why we need it?
+This PR refactors the `bincount` implementation in `vllm_ascend` to avoid using the `atomic_or` operator, which was causing hangs in the current NPU IR version. Instead of performing an atomic OR directly on the bitmask, the `_bincount_kernel` now writes to a byte-based scratchpad (`prompt_flag`). A new kernel, `_pack_prompt_bin_mask_kernel`, is introduced to pack these byte flags into the final `prompt_bin_mask`.
+
+Additionally, the `test_bincount` test has been unskipped, parameterized, and updated to verify the new implementation against a PyTorch reference.
+
+Feedback:
+An issue was identified in `bincount` where launching the kernels with `num_tokens == 0` (when `expanded_idx_mapping` is empty) could cause a runtime crash. An early return should be added to handle this case safely.
+
+### Does this PR introduce _any_ user-facing change?
+No.
+
+### How was this patch tested?
+The previously skipped `test_bincount` has been unskipped, parameterized with various request sizes and token lengths, and successfully executed to verify correctness against PyTorch.
+```
+Comment thread
+vllm_ascend/worker/v2/sample/penalties.py
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+zihanlin-ai
+changed the title
+[Perf][MRV2] Remove atomic_or from the bincount prompt bitmask
+[Performance][MRV2] Remove atomic_or from the bincount prompt bitmask
+Aug 29, 2026
+[Test] Cover non-contiguous request mappings and non-32-multiple voca…
+…
+ef79253
+```
+…bularies
+
+The bincount regression test used torch.arange for expanded_idx_mapping, so
+token_idx and req_state_idx were always equal and a kernel confusing the two
+would still pass. The new kernels index the scratch by token_idx and write the
+packed mask by req_state_idx, exactly the pair that needs distinguishing.
+
+Use scrambled, non-contiguous mappings such as [63] and [63, 7, 31, 2],
+parametrize over vocabularies that are and are not multiples of 32, poison both
+outputs with -1 so an unwritten row or word is caught, and assert rows outside
+expanded_idx_mapping are left untouched. Add a chained test that runs bincount
+followed by apply_penalties and compares the resulting logits against a torch
+reference, since bincount only matters through what apply_penalties does with
+it.
+
+Signed-off-by: Zihan Lin <linzihan.ai@gmail.com>
+```
+zihanlin-ai
+force-pushed
+the
+pr/mrv2-bincount-atomic-free
+branch
+from
+427e41b to
+ef79253
+Compare
+August 29, 2026 04:39
+zihanlin-ai
+mentioned this pull request
+Aug 29, 2026
+[Contribution] [Perf][MRV2] bincount 算子性能优化
+#14158
+Open
+zihanlin-ai
+marked this pull request as ready for review
+August 29, 2026 06:42
+chatgpt-codex-connector
+Bot
+commented
+Aug 29, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Codex Review Summary
+This comment shows the latest Codex review activity on this pull request.
+Review
+Status
+Commit
+Review trigger
+📝 Code Review
+✅ Completed 2026-08-29T06:46:35.839865Z
+ef79253
+Draft marked ready
+ℹ️ About Codex in GitHub
+Your team has set up Codex to review pull requests in this repo. Reviews are triggered when you
+Open a pull request for review
+Mark a draft as ready
+Comment "@codex review" or "@codex security review".
+Codex reacts with 👀 while any review is running, comments if it has suggestions, and reacts with 👍 once all reviews finish with no findings.
+chatgpt-codex-connector
+Bot
+reviewed
+Aug 29, 2026
+View reviewed changes
+chatgpt-codex-connector
+Bot
+left a comment
+Copy link
+Copy Markdown
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+💡 Codex Review
+Here are some automated review suggestions for this pull request.
+Reviewed commit: ef792533de
+ℹ️ About Codex in GitHub
+Your team has set up Codex to review pull requests in this repo. Reviews are triggered when you
+Open a pull request for review
+Mark a draft as ready
+Comment "@codex review".
+If Codex has suggestions, it will comment; otherwise it will react with 👍.
+Codex can also answer questions or update the PR. Try commenting "@codex address that feedback".
+Comment thread
+vllm_ascend/worker/v2/sample/penalties.py
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+chengduxiaowu
+commented
+Oct 20, 2026
+Copy link
+Copy Markdown
+Contributor
+hi, zihanlin-ai Please sign up at the Community Square.
+github-actions
+Bot
+added
+the
+merge-conflicts
+label
+Oct 26, 2026
+github-actions
+Bot
+commented
+Oct 26, 2026
+Copy link
+Copy Markdown
+Contributor
+This pull request has conflicts, please resolve those before we can evaluate the pull request.
+ShyRa1n
+commented
+Oct 26, 2026
+Copy link
+Copy Markdown
+Collaborator
+If you want to merge , pls contact us through the square code from the certain issue.
+linnea-lin-00638949
+mentioned this pull request
+Oct 27, 2026
+[Bug]: _bincount_kernel has 10.7x atomic serialization and exceeds Ascend coreDim at 65,536 programs
+#19958
+Closed
+ShyRa1n
+mentioned this pull request
+Oct 28, 2026
+[Performance][Triton] Use prompt flags for V2 penalty bincount
+#20085
+Closed
+ShyRa1n
+added a commit
+to ShyRa1n/vllm-ascend
+that referenced
+this pull request
+Oct 29, 2026
+refactor: base V2 bincount on PR 15270
+…
+91912bd
+```
+Use Torch initialization and the prompt-flag/bitmap-packing approach from zihanlin-ai's PR vllm-project#15270 at ef79253. Retain the Vector-sized statistics grid and public ABI. Add CPU wrapper UTs, chained penalty NPU coverage and design documentation.
+
+Signed-off-by: AuroraEmiya <Sakura.iostream@gmail.com>
+```
+ShyRa1n
+mentioned this pull request
+Oct 29, 2026
+[Performance][Triton] Bound V2 bincount grids and optimize mask packing
+#20258
+Merged
+6 tasks done
+ShyRa1n
+added a commit
+to ShyRa1n/vllm-ascend
+that referenced
+this pull request
+Oct 29, 2026
+perf(triton): bound bincount grids and compact prompt mask packing
+…
+c0e0e05
+```
+Flatten both statistics and packing work into one-dimensional grids bounded by the detected Vector-core count. Balance fixed tiles with quotient/remainder assignment and process them in kernel loops, covering the 64-request 1M boundaries in issue vllm-project#19958. Pack four prompt flag bytes per uint32 load through an aliasing typed view, retaining the original scratch footprint and output atomic counts. Preserve attribution to zihanlin-ai PR vllm-project#15270 in the preceding verbatim migration commit. Add CPU wrapper UTs, NPU boundary/stride/byte-pattern tests, a reproducible benchmark and operator documentation. Validation: 11 CPU UTs and 38 NPU cases passed; final-source msprof comparisons and the output-only regression are documented.
+
+Signed-off-by: AuroraEmiya <Sakura.iostream@gmail.com>
+```
+ZT-AIA
+pushed a commit
+that referenced
+this pull request
+Oct 31, 2026
+[Performance][Triton] Bound V2 bincount grids and optimize mask packi…
+…
+b9406dc
+```
+…ng (#20258)
+
+### What this PR does / why we need it?
+
+Thanks to [zihanlin-ai](https://github.com/zihanlin-ai) for [PR
+#15270](#15270), its
+implementation and optimization ideas. We agree with its two-pass
+approach: scatter prompt-presence flags, retain atomic output counts,
+then pack flags into the existing bitmap.
+
+The original operator and tests were migrated unchanged in `129aa5395`
+before the following optimizations:
+
+- Flatten both kernels to `min(actual Vector cores, total tiles)`
+programs, distributing tiles evenly through internal loops.
+- Cover
+[#19958](#19958): 64
+requests at 1,048,576 tokens previously launched 65,536 programs; the
+tested A3 now uses at most 40 per stage.
+- Pack four flag bytes through a zero-copy int32 view, reducing the
+per-word reduction width from 32 to 8.
+- Preserve the API, persistent layouts, atomic output counts and
+1024-token/128-word tiles.
+- Fix the reported Triton-Ascend 3.6 `NameError` by constructing the
+format constants with `tl.constexpr(value)`; the algorithm, grid and
+tiles are unchanged by that compatibility fix.
+
+Includes the A2/A3 NPU regressions, a release-note fragment and
+[operator/test
+documentation](https://github.com/AuroraEmiya/vllm-ascend/blob/1cfbe3680bc64471973bd4b57126422694f35ba8/vllm_ascend/ops/triton/v2/docs/bincount.md).
+
+### Does this PR introduce _any_ user-facing change?
+
+Faster initialization of penalty state for the measured long histories,
+with bounded launches at the 1M-token boundary. Short histories with
+multiple newly admitted requests can incur more initialization work, as
+reported below. APIs and persistent layouts are unchanged.
+
+### How was this patch tested?
+
+Performance and earlier Qwen3-8B measurements use operator SHA256
+`83b871bc…`. The current constants-only compatibility revision is
+`f07e939b…`; its compatibility checks and project-nightly results are
+reported separately.
+
+#### Correctness
+
+- **50 NPU tests passed on A3** through normal repository conftests and
+framework imports. Coverage includes int32/int64, strides, inactive-row
+preservation, same-word bits across programs, request-row reuse, bit 31
+and exact masks/counts.
+- Exact #19958 boundaries: 64 requests with 1,047,552 / 1,048,576 /
+1,049,600 tokens, vocabulary 151936 and zero output history.
+- The compatibility revision passed **27 standalone cases on each of
+Triton-Ascend 3.2.2 and 3.6.0**, on A3 with fresh caches and the bypass
+flag unset.
+- The A2/A3 nightly guard is retained. Fresh device-test evidence here
+is A3; the separate A5 follow-up is linked in the checklist.
+
+```bash
+pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_bincount.py
+```
+
+Prompt flags retain overlapping non-atomic byte stores of the same
+value; output counts use atomic additions. Exact test results do not
+establish a general backend memory-ordering guarantee.
+
+#### Single-operator performance
+
+Main: `5bd7714b5ef39315cc26867bc67826d42ac0760a`; PR15270:
+`ef792533de1d4fcd25e458eda701fa105ffafeb4`.
+
+Matched A3 Ascend910_9362, CANN 9.2.0, Torch 2.10.0 / torch_npu
+2.10.0.post4, Triton-Ascend 3.2.2. These values sum **device-task work
+including initialization**, rather than model latency. Ordinary cases
+retain ten calls after three warmups.
+
+| Requests / prompt / output | Main ms | PR15270 ms | This PR ms |
+| --- | ---: | ---: | ---: |
+| 1 / 32 / 32 | 0.096 | 0.151 | 0.076 |
+| 1 / 4096 / 32 | 1.104 | 0.273 | 0.199 |
+| 8 / 4096 / 32 | 9.592 | 1.125 | 0.524 |
+| 64 / 4096 / 256 | 83.427 | 7.600 | 3.002 |
+| 64 / 1047552 / 0 | 25859.443 | 2866.678 | 245.206 |
+| 64 / 1048576 / 0 | coreDim=65536 failure | coreDim=65536 failure |
+246.632 |
+| 64 / 1049600 / 0 | Not rerun | Not rerun | 251.149 |
+
+Large candidate/PR cases retain three calls after one warmup; serialized
+main retains two. Failed launches are not timing samples.
+
+Across 37 legal nonempty histories, exact three-way checks passed; this
+PR reduces device work versus PR15270 on 37/37 and main on 31/37. The
+six regressions versus main are:
+
+| Requests / prompt / output | Main us | PR15270 us | This PR us |
+Increase vs main us |
+| --- | ---: | ---: | ---: | ---: |
+| 8 / 1 / 0 | 193.99 | 977.55 | 373.32 | 179.33 |
+| 8 / 8 / 4 | 208.78 | 980.49 | 374.80 | 166.02 |
+| 8 / 32 / 32 | 261.99 | 987.71 | 383.39 | 121.40 |
+| 64 / 1 / 0 | 490.72 | 6607.16 | 2015.25 | 1524.53 |
+| 64 / 8 / 4 | 622.77 | 6612.63 | 2014.21 | 1391.44 |
+| 64 / 32 / 32 | 1100.46 | 6626.33 | 2030.82 | 930.36 |
+
+**These are request-initialization regressions; the steady-state decode
+path is unchanged.** `bincount` runs when penalty-using requests are
+admitted or resumed. It scans the prompt and any output history already
+present, builds the prompt bitmap and initializes output counts.
+“Output” in these tables means that existing history; it is normally
+zero for a fresh request.
+
+Normal decode incrementally updates counts for newly committed tokens
+and uses the unchanged `apply_penalties` kernel, without rerunning
+either `bincount` kernel per token. Vocabulary-sized clearing and
+packing add fixed initialization work, which can outweigh token-scan
+savings for short histories. The full legal-shape table is in the linked
+MD.
+
+#### GPQA accuracy
+
+**Project nightly configuration — current compatibility revision.** Used
+[Qwen3.8-27B-w8a8-A3.yaml](https://github.com/AuroraEmiya/vllm-ascend/blob/1cfbe3680bc64471973bd4b57126422694f35ba8/tests/e2e/cases/models/configs/Qwen/Qwen3.8-27B-w8a8-A3.yaml):
+MRV2, TP2/DP1, MTP3, FULL_DECODE_ONLY, prefix caching and async
+scheduling; all 198 questions, official chat-CoT, concurrency 32, max
+output 32768, temperature 1, `presence_penalty=1.5` /
+`repetition_penalty=1.0`, with no request seed or thinking override.
+Other settings follow the linked configuration.
+
+Both sources used the same A3 devices, weights and cached Triton-Ascend
+3.6 compatibility image, with CANN 9.2.0 / torch_npu 2.10.0.post7. This
+used the project configuration, not the actual nightly image or A5
+hardware. Official AISBench source:
+`0da56eadb2ac85c31c2540f4f5b69af3ec5717a5`.
+
+| Implementation | Correct /198 in rounds 1,2,3 | Mean accuracy | Sample
+SD |
+| --- | --- | ---: | ---: |
+| Main | 171,168,169 | 85.5219% | 0.7715 percentage points |
+| Current compatibility revision (f07) | 171,169,168 | 85.5219% | 0.7715
+percentage points |
+
+All six runs passed the original 85.1±5 percentage-point range, with 198
+unique successful predictions per run. Equal means do not imply
+identical responses under temperature 1 without a request-level seed.
+This presence-only configuration does not consume the prompt repetition
+bitmap.
+
+#### GSM8K serving performance
+
+| Setting | Value |
+| --- | --- |
+| Model / runner | Qwen3-8B BF16, MRV2, TP1 on one A3 device |
+| Server | FULL_AND_PIECEWISE graphs; max model length 40960, max
+sequences 32, max batched tokens 4096, memory utilization 0.85; prefix
+caching disabled |
+| Dataset | All 1,319 GSM8K test questions; official
+`gsm8k_gen_0_shot_cot_str_perf` template |
+| Input lengths | Dataset-dependent; benchmark reports 96,693 input
+tokens per run, averaging 73.31 tokens/request |
+| Client | AISBench streaming chat, concurrency 32, `request_rate=0`, 32
+warmups |
+| Generation | `temperature=0`, `top_p=1`, `top_k=-1`, `seed=42`,
+`repetition_penalty=1.03`, `enable_thinking=False` |
+| Output | Fixed 128 tokens/request: `max_out_len=128`,
+`ignore_eos=True` |
+| Repeats | Two sequential repeats per source, in main / PR15270 / this
+PR order, on the same device |
+
+All sources use the same weights, runtime and Python tree except the
+penalty module. Upstream vLLM is
+`544f182d9f0c9bfe8bd7645525951d5e3692a542`; the common plugin Python
+base is `c0e0e05b94830034e40270384002d5ba5a416821`. The runtime is CANN
+9.2.0, Torch 2.10.0 / torch_npu 2.10.0.post4 and Triton-Ascend 3.2.2.
+
+This is an **unprofiled serving-performance test**, using GSM8K as the
+workload rather than reporting a GSM8K accuracy score. Each run
+completed 1,319 requests, with zero failures and 168,832 generated
+tokens.
+
+| Implementation | Mean output token/s | Mean TTFT ms | Mean TPOT ms |
+Mean E2EL ms |
+| --- | ---: | ---: | ---: | ---: |
+| Main | 1448.24 | 156.75 | 20.70 | 2784.70 |
+| PR15270 | 1470.24 | 162.50 | 20.30 | 2742.10 |
+| This PR | 1467.56 | 169.90 | 20.30 | 2746.00 |
+
+Mean throughput is +1.33% versus main and −0.18% versus PR15270; TTFT is
+worse in these runs. Two sequential repeats without reverse-order
+confirmation do not establish a stable whole-model speedup. Full per-run
+results are in the linked MD.
+
+Captured bincount device-work shares were **0.00836%** for one request
+generating 64 tokens and **0.03652%** for eight GSM8K requests
+generating 512 tokens in total. These divide inclusive bincount
+device-task time by all captured device-task time; they are not
+end-to-end wall-clock or critical-path shares.
+
+#### Compilation
+
+Changing only grid or tensor contents reuses binaries. Scalar
+exact-one/divisibility classes, dtype and pointer alignment can create
+variants; the audited 32-request/40960-context profile has a scoped
+estimate of at most nine statistics and three packing variants. No
+startup warmup integration is added.
+
+### Checklist
+
+- [x] **Correctness:** 50 A3 NPU tests, including #19958 boundaries,
+same-word bits and request-row reuse.
+- [x] **Performance:** main/PR15270 comparisons, legal short-history
+regressions and GSM8K serving results recorded.
+- [x] **GPQA project-nightly accuracy:** Qwen3.8-27B main 171/168/169
+and current 171/169/168; both mean 85.5219%, all six within 85.1±5pp on
+the A3 compatibility runtime.
+- [x] **A5 compatibility:** [reported working on
+A5](#20258 (comment));
+the constexpr fix also passed the A3 Triton-Ascend 3.6 checks above.
+- [x] **Specialization:** scalar/type/alignment classes reviewed; no
+warmup integration.
+- [x] **CI:** required checks passed for unchanged head `1cfbe3680`.
+[Workflow](https://github.com/vllm-project/vllm-ascend/actions/runs/41043089875);
+A5 was skipped.
+
+- vLLM main:
+vllm-project/vllm@544f182
+
+---------
+
+Signed-off-by: AuroraEmiya <Sakura.iostream@gmail.com>
+```
+stormchasingg
+pushed a commit
+to stormchasingg/vllm-ascend
+that referenced
+this pull request
+Nov 3, 2026
+fix(sampler): remove atomic_or from bincount prompt bitmask
+…
+a241f92
+```
+Apply upstream vllm-project/vllm-ascend PR vllm-project#15270. Build prompt flags in byte scratch space and pack the bitmask in a separate kernel to avoid atomic_or hangs. Update bincount regression coverage.
+
+Signed-off-by: 从云 <dingshihao.dsh@antgroup.com>
+```
+zihanlin-ai
+closed this
+Dec 12, 2026
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+merge-conflicts
+module:tests
+3 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

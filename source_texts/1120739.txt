@@ -1,0 +1,325 @@
+Contribute to VEGAMETA/ofeliaengine development by creating an account on GitHub.
+
+Local reflections: reflection probes and screen-space reflections (ADR 0073) by VEGAMETA · Pull Request #105 · VEGAMETA/ofeliaengine · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+VEGAMETA
+commented
+Oct 1, 2026
+Copy link
+Copy Markdown
+Owner
+Local reflections (ADR 0073): reflection probes first, then screen-space reflections. Interiors no longer reflect the sky.
+Done
+Reflection probes (engine_render::reflections::ReflectionProbes).
+Placement: box probes with an influence box (with a blend distance) and a parallax box, both rotatable. ReflectionProbe::room fits a room.
+Capture: the forward renderer draws the six faces itself. All faces drawn in the same frame share one shadow cascade fit to the probe's sphere. The faces are copied into a capture cube, its mips are built, then a GGX prefilter (filtered importance sampling, as the sky's) writes the probe's layers of one RGBA16F cube array.
+Caching: a capture is kept until the probe is edited, refresh/refresh_all/invalidate_region is called, the sky or sun changes, or (on the GPU-scene path, through SceneFrame::changed_boxes) an instance changes inside the probe's boxes. A per-frame face budget applies, and the nearest waiting probe goes first.
+Selection: bit masks per 16 × 16 screen cell and per 64 view-depth z-bins live in the view's constants. Probes are taken smallest first, and the first two that reach a pixel are blended. The reflected ray is corrected for parallax against the box (Lagarde & Zanuttini 2012), and the sky fills whatever is left.
+Screen-space reflections (ScreenSpaceReflections, one per view, holding its own history).
+Trace: a nearest-depth pyramid of their own (the occlusion pyramid keeps the farthest depth) and the hierarchical traversal adapted from FidelityFX SSSR (MIT), including its low-occupancy exit. Rays are VNDF-sampled above roughness 0.1 and fade out towards a roughness cutoff of 0.6.
+Filters: a spatial filter at the trace's resolution from group shared memory, then a temporal filter that upsamples, reprojects through the reflected point and clips to mean ± 1.25 σ.
+Half resolution by default.
+One composite after the opaque and subsurface passes, before the atmosphere and transparent surfaces: weight × (reflection − sky), with the reflection being the SSR hit over the probes over the sky.
+The reflection shading entry points (fragmentReflect*) also write normal + roughness and the split-sum × specular-occlusion weight. Specular occlusion from GTAO is already in that weight.
+There are three composite entry points (probes, SSR, both); the SSR-only one skips pixels without hits.
+API:
+ForwardRenderer::set_reflections creates the pipelines lazily.
+ForwardView::reflections (Reflections::NONE elsewhere).
+ForwardPasses::reflections exposes the inputs and the SSR result to effects after the scene passes.
+Frame renderer: ViewSettings::screen_space_reflections (the View owns the history, reset on cuts, retired on size changes) and SceneInput::reflection_probes.
+Tests (both GPUs, sync validation):
+Reflections keep local and contact shadows.
+Parallax against an analytic ray–box intersection.
+Prefilter energy at every mip.
+Capture caching and budget, on draw lists and on the GPU scene.
+SSR against an analytic mirror, at full and half resolution.
+Zero allocations per frame, both while capturing every frame and with cached probes.
+Golden images: procedural_reflections and sponza_probes, written on both GPUs.
+Perf gate: new scene sponza_reflections.
+Tools: scene_bench --probes x,y,z --probe-faces n --probes-every-frame --ssr half|full, and a reflection_registers example that prints shading registers without loading a scene.
+Numbers
+ref-1, release, Sponza 1920 × 1080 with the sky, 6 probes at 128², GPU µs (frame = GPU frame end to end; the machine was shared with other agents).
+RTX 4060 Ti
+Radeon iGPU
+frame without reflections (prepass)
+576
+12,030
+6 cached probes: frame / composite
+694 / 138
+16,750 / 4,500
+capture of a whole probe (views + copy / mips + prefilter)
+183 / 47
+2,430 / 660
+one face per frame
+70–86
+950–1,070
+SSR half: frame
+838
+19,510
+SSR half: depth / trace / spatial / temporal / composite
+29 / 119 / 55 / 57 / 36
+367 / 2,541 / 1,489 / 1,671 / 939
+SSR full: frame
+1,227
+29,870
+probes + SSR half: frame (composite)
+947 (141)
+23,590 (5,047)
+Registers (Radeon):
+Opaque shading is unchanged at 48/64/64/80.
+Reflection shading: 72, or 88 with local lights.
+Composites: 55 (probes), 40 (SSR), 57 (both).
+Measured alternatives:
+Probes looked up inside the forward shading instead of a composite: 87 VGPRs, forward 8.7 → 16.8 ms on the Radeon.
+Reading probe data through a Probe* loaded the whole 144-byte struct; reading it float4 by float4 took the composite from 77 to 43 VGPRs.
+Each probe face rendering its own full set of shadow cascades: 1.1 ms (RTX) / 8.3 ms (Radeon) per probe, against 0.18 / 2.4 ms with one shared cascade.
+Decisions
+See ADR 0073 and docs/research/reflections.md.
+The composite runs inside the scene passes, not in the frame renderer's hook.
+The hook comes after the atmosphere pass and the transparent surfaces.
+I measured it on the procedural scene with dense height fog and a mirror floor, with the composite moved to the hook's position: the reflections punched through the fog at full brightness and landed on the glass cube. Inside the scene passes they are fogged like everything else.
+SSR traces the current frame's lit opaque image, so there is no reprojection lag and no need for the previous color.
+It is still wired through the frame renderer: ViewSettings and SceneInput carry it, the View owns the SSR history, and the hook receives passes.reflections.
+Probes go through a composite rather than the forward shading: the forward-shading version raised registers for the whole forward pass (numbers above).
+Probes are re-rendered rather than relit from stored G-buffers: the same shading path, at no memory cost. Relighting is the follow-up if time of day makes captures continuous.
+Patents: none found on parallax-corrected probes or on stochastic SSR. The EA (US 10,621,774 / 10,818,079 / 10,796,474) and Microsoft (US 10,360,720 / 10,586,375) patents cover SSR with a world-space ray-traced fallback, which this work does not do.
+Not done
+Probe shadow maps are not cached across frames: with a budget of one face per frame, each face draws its own cascade.
+Probes are not relit from stored G-buffers.
+Transparent surfaces do not get probes or SSR.
+SSR ray reuse across neighbours, and use of last frame's color for multiple bounces.
+GTSO specular occlusion (needs bent normals from GTAO).
+The render graph frees transient images a frame does not use, so a capture every few frames allocates when it recreates them. Steady states allocate nothing: capturing every frame and fully cached are both covered by tests.
+Next
+Lower the Radeon cost:
+an R11G11B10 probe format;
+running at render size under TAAU;
+a cheaper temporal neighbourhood.
+Cache the probes' shadow maps.
+SSR ray reuse.
+Questions for the team
+Is the composite in the scene passes (argued above) acceptable instead of the frame renderer's hook?
+On integrated GPUs reflections cost 4.5 ms (probes) and 7.5 ms (SSR at half resolution) at 1080p. Should RenderDefaults keep them off there? It does now.
+Please confirm the patent assessment above.
+Verification
+tools/check.ps1 -Gpu -Perf green on the merged head (origin/main with Shadows of point and spot lights (cached atlas) and contact shadows of the sun (ADR 0071) #102, Net transport: the first connection request leaves at once, also right after boot #103, Radeon iGPU flake root-caused: groupshared-memory hardware fault under CPU load; GPU self-check #104): adr index, rustfmt, clippy, test, tracy, docs, gpu (both GPUs), slang, perf. The perf gate reports no regression on existing scenes. sponza_reflections sits at its new baseline: GPU frame 1,102 µs on the RTX and 24,948 µs on the Radeon.
+Every existing golden image is byte-identical on both GPUs.
+Radeon registers: opaque shading 48/64/64/80, unchanged.
+Pre-existing flake: cargo test -p engine_golden --test golden run with parallel threads (the test step) sometimes exits with STATUS_ACCESS_VIOLATION. It happens on main too: 2 of 10 runs on origin/main against 1 of 10 on this branch with my two shots skipped. The gpu step runs these single-threaded and passes on both GPUs. One earlier check run failed on it; the final run passed.
+Local and contact shadows (Shadows of point and spot lights (cached atlas) and contact shadows of the sun (ADR 0071) #102): views with reflections keep both. Reflection shading has variants for them, and the test reflections_keep_local_and_contact_shadows checks that images are identical with SSR on and off. Probe captures draw without them.
+🤖 Generated with Claude Code
+https://claude.ai/code/session_01QCm42AkZvxQc99y65ET4PR
+VEGAMETA
+and others
+added 17 commits
+October 1, 2026 12:30
+WIP: reflection probes and screen-space reflections (ADR 0073)
+…
+6f43a54
+```
+Reflection shading entry points that also write normal, roughness and
+specular weight; a composite that swaps the sky's specular light for
+SSR hit -> probes -> sky; probes captured by the forward renderer,
+prefiltered into a cube array, selected per tile; Hi-Z SSR with spatial
+and temporal filters. Not yet validated visually; tests, measurements and
+docs to follow (see docs/research/reflections.md, Work status).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01QCm42AkZvxQc99y65ET4PR
+```
+Reflections: tests against analytic answers; parallax from points on …
+…
+e8979bb
+```
+…the box's faces
+
+Parallax correction clamps the reflecting point into the parallax box (a
+room's floor lies on its face and fell outside by rounding, reading the
+uncorrected direction). New tests on both GPUs: a mirror floor in a room
+of colored walls with an off-centre probe (99.9 % of floor pixels reflect
+the analytically right wall), energy kept at every probe mip, captures
+cached and budgeted (draw lists and the GPU scene's change tracking), SSR
+on an analytic mirror at full and half resolution.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01QCm42AkZvxQc99y65ET4PR
+```
+Reflections: probes listed by screen cells and z-bins, float4 reads, …
+…
+f720c88
+```
+…SSR filters at trace resolution
+
+Measured on the Radeon (Sponza 1080p, 6 probes): reading a probe through a
+struct pointer loaded the whole 144-byte struct (composite 77 -> 43 VGPRs
+read field by field); the probe lookup inside the forward shading took it
+from 72 to 87 VGPRs and the forward pass from 8.7 to 16.8 ms, so probes
+stay in the full-screen composite (4.7 ms there, of which 2.0 ms is the
+pass's own traffic). Probes are found through 16x16 screen cells and 64
+view-depth bins kept in the view's constants (no tile pass); the SSR
+spatial filter runs at the trace's resolution from group shared memory and
+the temporal filter upsamples (RTX: spatial 143 -> 54 us, temporal 100 -> 56
+us). The probe images keep their state when a frame does not use them.
+reflection_registers example prints the shading's registers without a scene.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01QCm42AkZvxQc99y65ET4PR
+```
+Merge origin/main (frame renderer, ADR 0072): reflections through the…
+…
+0166c4c
+```
+… frame renderer
+
+ViewSettings::screen_space_reflections (the View keeps their history at the
+render size, retired on size changes, reset on cuts) and
+SceneInput::reflection_probes; the golden test bed's shots with probes and
+SSR go through the frame renderer.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01QCm42AkZvxQc99y65ET4PR
+```
+Probe captures share one shadow cascade around the probe
+…
+448726b
+```
+A probe's faces drawn in a frame share one shadow map: one cascade fit to
+the sphere the capture sees (shadow::fit_sphere), drawn by the first face.
+A whole probe (6 faces, Sponza) went from 1136 to 182 us of capture passes
+on the RTX 4060 Ti and from 8.3 to 2.4 ms on the Radeon iGPU (+47 / 660 us
+prefilter). The SSR golden shot accumulates 8 frames of SSR history.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01QCm42AkZvxQc99y65ET4PR
+```
+Reflections: zero heap allocations per frame (capturing every frame, …
+…
+9d34a59
+```
+…and cached)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01QCm42AkZvxQc99y65ET4PR
+```
+Golden images: procedural_reflections and sponza_probes on both GPUs
+…
+32442e9
+```
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01QCm42AkZvxQc99y65ET4PR
+```
+WIP: SSR low-occupancy exit, perf-gate scene, research note, work status
+…
+0cdd1ec
+```
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01QCm42AkZvxQc99y65ET4PR
+```
+Merge remote-tracking branch 'origin/main' into feat/reflections
+5479bc5
+Merge origin/main; ForwardPasses::reflections exposes the reflection …
+…
+90722a9
+```
+…inputs and SSR result
+
+The frame renderer's hook (and any effect after the scene passes) gets the
+view's normal/roughness, specular weight and screen-space reflections.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01QCm42AkZvxQc99y65ET4PR
+```
+SSR spatial filter in one exponential; dev guide, ADR index, Fidelity…
+…
+25cd41e
+```
+…FX SSSR notice
+
+The spatial filter's weights in one exp2 (Radeon 1.72 -> 1.49 ms at half
+resolution, 1080p Sponza). procedural_reflections golden images updated on
+both GPUs (the low-occupancy exit changes which glossy rays count as hits;
+same picture, different noise).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01QCm42AkZvxQc99y65ET4PR
+```
+ADR 0073, research note, dev guide costs, perf history
+…
+4be8075
+```
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01QCm42AkZvxQc99y65ET4PR
+```
+Perf gate: sponza_reflections baselines on both GPUs; timed frames sk…
+…
+2908fd0
+```
+…ip probe captures
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01QCm42AkZvxQc99y65ET4PR
+```
+Merge origin/main (local-light and contact shadows, ADR 0071)
+…
+ec1441c
+```
+Reflection shading gets local-shadow and contact-shadow variants (16 entry
+points, 24 pipelines made with set_reflections), so views with reflections
+keep those shadows; probe captures draw without local or contact shadows.
+Probes take the GPU scene's change list (SceneFrame::changes) that local
+shadows introduced, instead of a second one.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01QCm42AkZvxQc99y65ET4PR
+```
+Reflections keep local and contact shadows: test, ADR
+…
+464d3d1
+```
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01QCm42AkZvxQc99y65ET4PR
+```
+Box the reflection shading: the renderer stays small on the stack
+…
+08d46df
+```
+engine_frame's tests overflowed the stack with 24 pipelines inline in
+every ForwardRenderer.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01QCm42AkZvxQc99y65ET4PR
+```
+Merge remote-tracking branch 'origin/main' into feat/reflections
+301213a
+Hide details
+View details
+VEGAMETA
+merged commit e899708
+into
+main
+Oct 2, 2026
+2 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+VEGAMETA
+mentioned this pull request
+Oct 2, 2026
+Replication, prediction and lag compensation (engine_net, ADR 0074)
+#107
+Merged
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

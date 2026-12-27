@@ -1,0 +1,222 @@
+xDiT: A Scalable Inference Engine for Diffusion Transformers (DiTs) with Massive Parallelism - fix(scheduler): step DDPM on the whole latent under sequence parallelism by fusheng-ji · Pull Request #865 · xdit-project/xDiT
+
+fix(scheduler): step DDPM on the whole latent under sequence parallelism by fusheng-ji · Pull Request #865 · xdit-project/xDiT · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+fusheng-ji
+commented
+Oct 4, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+Depends on #855: until it merges, the diff also shows its commits, and this PR's own commits are the last two.
+Summary
+HunyuanDiT with Ulysses or ring attention produced a different image from single-device diffusers (13.75 dB at 1024x1024), while CFG parallelism matched exactly. The transformer was not the cause; the DDPM scheduler step was. With this PR, Ulysses 2 is bit-identical to single-device diffusers at no measurable cost.
+Cause. DDPMScheduler.step adds fresh generator noise of model_output.shape at every step. Under sequence parallelism each rank stepped only its rows with an identically seeded generator, so every rank added the same small noise patch instead of its slice of one full-size draw, and the image drifted to another composition.
+Fix. xFuserDDPMSchedulerWrapper.step now all-gathers model_output and sample across the sequence-parallel group (using the runtime state's row layout), runs the stock step on the whole latent, keeps this rank's rows and returns an explicit DDPMSchedulerOutput. The generator advances exactly as on one device.
+Without sequence parallelism, and in PipeFusion patch mode, the call passes through unchanged.
+Validation
+Automated lint, formatting, CPU unit, and CPU integration checks run in PR CI. They do not cover accelerator behavior.
+python -m pytest tests/unit -m "not accelerator": 889 passed, 10 skipped, 18 deselected.
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 GLOO_SOCKET_IFNAME=lo python -m pytest tests/integration/cpu -m "not accelerator": 4 passed, 5 failed, 1 skipped, 3 deselected. The 5 failures are the test_multirank.py Gloo spawn timeouts ([Bug] distributed tests: spawn harnesses count interpreter start-up against the hang budget #817), which fail the same way on main; the extra pass is fix(hunyuandit): build rotary embeddings as tensors #855's new CPU test.
+ruff check and ruff format --check (ruff 0.11.13) on changed Python files: passed.
+python .github/scripts/check_test_layout.py: passed.
+Regression test: new multi_gpu test tests/integration/accelerator/model_executor/schedulers/test_scheduling_ddpm.py runs four DDPM steps with HunyuanDiT-v1.2's scheduler config, the wrapper on each rank's rows vs stock DDPM on the whole latent. On fix(hunyuandit): build rotary embeddings as tensors #855's head both cases fail on both ranks:
+case
+#855 head
+this PR
+Ulysses 2
+failed: rank 0 Mismatched elements: 1536 / 1536 (100.0%), greatest absolute difference 4.08; rank 1 Mismatched elements: 1152 / 1536 (75.0%), greatest absolute difference 3.96
+passed
+ring 2
+failed (same)
+passed
+Accelerator tests
+NVIDIA tests passed
+AMD/ROCm tests passed
+Multi-GPU tests passed
+Not applicable (explain below)
+Hardware, environment, command, and result:
+8x NVIDIA B200, torch 2.12.0 (CUDA 13.0), diffusers 0.40.0, Python 3.12.14. The selectors ran on this branch before its rebase onto main after style: apply ruff to the files that open fixes touch #881 merged; the rebase did not change the tree.
+One visible device: python -m pytest -m "accelerator and not rocm and not multi_gpu": 21 passed, 5 failed, 8 skipped, 988 deselected.
+Eight visible devices: python -m pytest -m "accelerator and multi_gpu and not rocm": 7 passed, 5 skipped, 1010 deselected; the two extra passes are the new DDPM tests.
+Every failure also fails on main and comes from the environment: the three test_fp8_zero_activation.py tests (torchao not installed, [Bug] fp8 tests: test_fp8_zero_activation fails instead of skipping without torchao #819) and the two TestUSPHybridParallel tests (fix(ring): import the ring package with released yunchang and without accelerators #812).
+Three earlier runs of the new test (one after the rebase onto fix(hunyuandit): build rotary embeddings as tensors #855's current head) each lost one case to the SemLock FileNotFoundError spawn flake; the reruns passed.
+End-to-end tests
+Appropriate model/pipeline E2E tests passed, including output-quality review
+Performance and memory were checked for kernel, distributed, or inference-path changes
+Not applicable (explain below)
+Model, command, result, and any relevant performance or quality comparison:
+Tencent-Hunyuan/HunyuanDiT-v1.2-Diffusers through examples/hunyuandit_example.py under torchrun (--ulysses_degree 2, --ring_degree 2, --use_cfg_parallel), 1024x1024, 20 steps, guidance 5.0, seed 42, NVIDIA B200 GPUs. PSNR vs stock HunyuanDiTPipeline on one GPU; time is one 20-step pipeline call, mean of two runs:
+config
+#855 head
+this PR
+1 GPU
+bit-identical, 2.12 s
+bit-identical, 2.12 s
+Ulysses 2
+13.75 dB, 1.58 s
+bit-identical, 1.58 s
+ring 2
+13.76 dB, 1.47 s
+24.32 dB, 1.48 s
+CFG 2 (control)
+bit-identical, 1.25 s
+bit-identical, 1.25 s
+Ulysses 2 x CFG 2
+13.76 dB, 1.55 s
+29.40 dB, 1.57 s
+The example's reported peak memory is the same on both trees in every configuration: 9.83 GB on 1 GPU, 10.75 GB for Ulysses 2, ring 2 and CFG 2, and 10.29 GB for Ulysses 2 x CFG 2. These runs used this PR's code before the rebase onto #855's current head, which only adds #855's CPU test.
+HunyuanDiT at 1024x1024: the base changes the composition under Ulysses 2 and ring 2. With this PR Ulysses 2 is bit-identical, and ring 2 keeps the reference composition with visible detail differences.
+Ring and Ulysses x CFG now keep the reference composition but do not match it exactly. Ulysses x CFG (29.40 dB) sits at the floor that kernel rounding alone reaches over 20 stochastic steps: the single-device reference rerun with only the SDPA kernel changed gives 29.10 dB. Ring keeps a larger gap (24.32 dB), so it is not explained by that floor alone and is left open here.
+Notes
+AMD/ROCm is unticked because no ROCm hardware was available.
+PipeFusion patch mode steps once per patch and is unchanged here; fix(scheduler): give PipeFusion patches their rows of one full-size DDPM draw #877 handles its noise.
+DDPMScheduler is the only scheduler xDiT wraps that draws step noise by default.
+fusheng-ji
+requested a review
+from avjves
+as a code owner
+October 4, 2026 17:30
+fusheng-ji
+mentioned this pull request
+Oct 4, 2026
+fix(scheduler): give PipeFusion patches their rows of one full-size DDPM draw
+#877
+Merged
+fusheng-ji
+force-pushed
+the
+fix/hunyuandit-ulysses-parity
+branch
+from
+a78c04b to
+b592d95
+Compare
+October 4, 2026 22:35
+fusheng-ji
+mentioned this pull request
+Oct 5, 2026
+fix(hunyuandit): build rotary embeddings as tensors
+#855
+Merged
+3 of 7 tasks
+fusheng-ji
+force-pushed
+the
+fix/hunyuandit-ulysses-parity
+branch
+from
+b7fa50f to
+e374b04
+Compare
+October 5, 2026 03:15
+fusheng-ji
+added 4 commits
+October 5, 2026 13:07
+fix(hunyuandit): build rotary embeddings as tensors
+…
+e38bcfb
+```
+xFuserHunyuanDiTPipeline called get_2d_rotary_pos_embed without an
+output_type, so it took the default "np". diffusers enforces the removal
+of that path from 0.33.0, the oldest release xDiT supports, and raises:
+
+  ValueError: The deprecation tuple ("output_type=='np'", '0.33.0', ...)
+  should be removed since diffusers' version ... is >= 0.33.0
+
+so every parallel HunyuanDiT run (CFG, Ulysses, ring, PipeFusion) failed
+before its first denoising step. A single-device run was unaffected
+only because it falls through to the stock diffusers pipeline.
+
+Build the embedding the way the stock diffusers pipeline does, with
+output_type="pt" on the pipeline's device. The construction moves into a
+small module-level helper so it can be tested without a full pipeline.
+```
+test(hunyuandit): run the parallel pipeline path against diffusers on…
+…
+6d83d93
+```
+… CPU
+
+The existing tests call the rotary-embedding helper directly. This one runs
+xFuserHunyuanDiTPipeline down its parallel path on one Gloo rank with a tiny
+transformer and compares the latents with the diffusers pipeline it wraps.
+Before the fix the call raised diffusers' output_type=='np' deprecation
+ValueError while building the image RoPE.
+```
+fix(scheduler): step DDPM on the whole latent under sequence parallelism
+…
+0504858
+```
+DDPMScheduler.step adds generator noise of model_output.shape at every
+step. With Ulysses or ring attention each rank stepped only its rows, and
+every rank drew from an identically seeded generator, so all shares got
+copies of the same small noise patch instead of slices of one full-size
+draw. HunyuanDiT, the pipeline that uses DDPM, therefore drifted to a
+different image than the single-device run (about 13.7 dB PSNR at
+1024x1024 with Ulysses 2), while CFG parallelism, which keeps the whole
+latent per rank, matched exactly.
+
+Gather the model output and sample across the sequence-parallel group,
+step the whole latent, and keep this rank's rows. The generator now
+advances as it does on one device. PipeFusion's patch mode is unchanged.
+```
+refactor(scheduler): build the DDPM step output explicitly
+…
+0a0a0a2
+```
+Return DDPMSchedulerOutput(prev_sample=..., pred_original_sample=...)
+rather than rebuilding whatever type the wrapped step returned, and drop
+an unused import.
+```
+fusheng-ji
+force-pushed
+the
+fix/hunyuandit-ulysses-parity
+branch
+from
+e374b04 to
+0a0a0a2
+Compare
+October 5, 2026 13:11
+avjves
+approved these changes
+Oct 6, 2026
+View reviewed changes
+Hide details
+View details
+avjves
+merged commit 45f648b
+into
+xdit-project:main
+Oct 6, 2026
+3 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+Anai-Guo
+mentioned this pull request
+Dec 26, 2026
+SDE DPM-Solver steps add the same noise on every sequence-parallel rank
+#1210
+Open
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+2 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

@@ -1,0 +1,102 @@
+--- v004.md
++++ v005.md
+@@ -13,19 +13,19 @@
+ **Data Structures:**
+ The implementation relies on shared memory arrays for warp-level reduction, specifically sized for the number of rays per block and the SH basis dimension (`grid.basis_dim`, typically 9 for degree 1) [S1, unofficial]:
+-*   `sphfunc_val[RAY_PER_BLOCK][9]`: Stores SH function values for each ray in the warp.
+-*   `grad_sphfunc_val[RAY_PER_BLOCK][9]`: Accumulates gradients for SH coefficients.
+-*   `ray_spec[RAY_PER_BLOCK]`: Ray-specific temporary storage.
+-*   `temp_storage[RAY_PER_BLOCK]`: Temporary storage for reductions.
++*   `sphfunc_val[RAY_PER_BLOCK][9]`: Stores SH function values for each ray in the warp [S1, unofficial].
++*   `grad_sphfunc_val[RAY_PER_BLOCK][9]`: Accumulates gradients for SH coefficients [S1, unofficial].
++*   `ray_spec[RAY_PER_BLOCK]`: Ray-specific temporary storage [S1, unofficial].
++*   `temp_storage[RAY_PER_BLOCK]`: Temporary storage for reductions [S1, unofficial].
+ 
+ **Algorithm Steps:**
+-1.  **Initialization:** Initialize `log_transmit` to 0.0 or an input value. Initialize `accum` (accumulated color) to 0.0. Initialize `grad_common` and gradient accumulators to 0.0 [S1, unofficial].
++1.  **Initialization:** Initialize `log_transmit` to 0.0 or an input value [S1, unofficial]. Initialize `accum` (accumulated color) to 0.0 [S1, unofficial]. Initialize `grad_common` and gradient accumulators to 0.0 [S1, unofficial].
+ 2.  **Marching Loop:** Iterate over ray steps $t$ with increment `opt.step_size` [S1, unofficial].
+     *   **Sample:** Evaluate the scene at the current ray position to obtain density $\sigma$ and SH radiance coefficients [S1, unofficial].
+-    *   **Compute Transmittance Weight:** Calculate `pcnt = ray.world_step * sigma` [S1, unofficial]. Compute the weight for the current segment:
++    *   **Compute Transmittance Weight:** Calculate `pcnt = step_size * sigma` [S1, unofficial]. Compute the weight for the current segment:
+         $$ \text{weight} = \exp(\text{log\_transmit}) \times (1 - \exp(-\text{pcnt})) $$
+     *   **Update Transmission:** Update the log-transmittance for the next step:
+         $$ \text{log\_transmit} \leftarrow \text{log\_transmit} - \text{pcnt} $$
+     *   **Termination:** If $\exp(\text{log\_transmit}) < \text{opt.stop\_thresh}$, terminate the ray march [S1, unofficial].
+-    *   **Accumulate Color:** Compute the weighted color contribution. In a GPU warp, this is done via segmented sum:
++    *   **Accumulate Color:** Compute the weighted color contribution [S1, unofficial]. In a GPU warp, this is done via segmented sum:
+         $$ \text{lane\_color\_total} = \text{WarpReducef}(\text{temp\_storage}).\text{HeadSegmentedSum}(\text{weighted\_lane\_color}, \text{lane\_colorgrp\_id} == 0) + 0.5f $$
+         Clamp to non-negative:
+@@ -42,10 +42,10 @@
+         *   If `grid.basis_type != BASIS_TYPE_SH`, compute SH function gradients:
+             $$ \text{curr\_grad\_sphfunc} = \text{lane\_color} \times \text{grad\_common} $$
+-            Perform warp shuffle down/add reductions for `curr_grad_sphfunc` with offsets `2 * grid.basis_dim` and `grid.basis_dim`. Accumulate into `grad_sphfunc_val[lane_id]` if `lane_id < grid.basis_dim` [S1, unofficial].
++            Perform warp shuffle down/add reductions for `curr_grad_sphfunc` with offsets `2 * grid.basis_dim` and `grid.basis_dim` [S1, unofficial]. Accumulate into `grad_sphfunc_val[lane_id]` if `lane_id < grid.basis_dim` [S1, unofficial].
+     *   **Density Gradient:**
+         *   Update accumulation variable:
+             $$ \text{accum} \leftarrow \text{accum} - \text{weight} \times \text{total\_color} $$
+         *   Compute density gradient:
+-            $$ \text{curr\_grad\_sigma} = \text{ray.world\_step} \times (\text{total\_color} \times \exp(\text{log\_transmit}) - \text{accum}) $$
++            $$ \text{curr\_grad\_sigma} = \text{step\_size} \times (\text{total\_color} \times \exp(\text{log\_transmit}) - \text{accum}) $$
+         *   If `sparsity_loss > 0.f`, add sparsity gradient (Cauchy version):
+             $$ \text{curr\_grad\_sigma} \leftarrow \text{curr\_grad\_sigma} + \text{sparsity\_loss} \times \frac{4 \sigma}{1 + 2 (\sigma \sigma)} $$
+@@ -67,4 +67,6 @@
+ 
+ ```python
++import math
++
+ def trace_ray_backward(ray_origin, ray_direction, grid, opt, grads):
+     """
+@@ -91,5 +93,5 @@
+         pos = ray_origin + t * ray_direction
+         sigma, sphfunc_val = sample_grid(pos, grid)
+-        pcnt = ray.world_step * sigma
++        pcnt = opt.step_size * sigma
+         weight = math.exp(log_transmit) * (1.0 - math.exp(-pcnt))
+         log_transmit -= pcnt
+@@ -97,5 +99,5 @@
+         # Color accumulation (warp-level segmented sum abstracted)
+         weighted_lane_color = compute_color(sphfunc_val, weight)
+-        lane_color_total = segmented_sum(weighted_lane_color) + 0.5
++        lane_color_total = sum(weighted_lane_color) + 0.5
+         total_color = max(lane_color_total, 0.0)
+         color_in_01 = (total_color == lane_color_total)
+@@ -111,5 +113,5 @@
+             
+         accum -= weight * total_color
+-        curr_grad_sigma = ray.world_step * (total_color * math.exp(log_transmit) - accum)
++        curr_grad_sigma = opt.step_size * (total_color * math.exp(log_transmit) - accum)
+         
+         if opt.sparsity_loss > 0.0:
+@@ -122,4 +124,24 @@
+             
+     return total_color, accum
++
++def compute_color(sphfunc_val, weight):
++    """Compute weighted color from SH coefficients."""
++    return [c * weight for c in sphfunc_val]
++
++def shuffle_reduce_add(new_grads, acc_grads, basis_dim):
++    """Perform warp shuffle down/add reductions."""
++    for i in range(basis_dim):
++        acc_grads[i] += new_grads[i]
++    return acc_grads
++
++def trilerp_backward_cuvol_one(grid, grad_sh_out, curr_grad_color):
++    """Propagate color gradients to SH coefficients via trilinear interpolation backward pass [G]."""
++    # Standard trilinear gradient distribution to grid cells [G]
++    pass
++
++def trilerp_backward_cuvol_one_density(grid, grads, curr_grad_sigma):
++    """Propagate density gradients to grid cells and mask [G]."""
++    # Standard density gradient distribution [G]
++    pass
+ ```
+ 
+@@ -138,6 +160,4 @@
+ *   **Strengths:** Enables differentiable rendering with view-dependent effects via SH [S1, unofficial]. Provides explicit gradients for training neural radiance fields [S1, unofficial].
+ *   **Limitations:** Requires careful handling of warp reductions and gradient clamping [S1, unofficial]. The choice of SH basis dimension affects both accuracy and computational cost [S1, unofficial].
+-*   **When to use:** Not given in the sources.
+-*   **When not to use:** Not given in the sources.
+ 
+ ## Background

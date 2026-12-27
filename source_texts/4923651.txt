@@ -1,0 +1,130 @@
+# dlss_wgpu_dx12
+
+NVIDIA DLSS for the [`wgpu`](https://github.com/gfx-rs/wgpu) **DX12** backend.
+
+This crate integrates NVIDIA's NGX SDK with wgpu by reaching through wgpu's HAL to feed
+raw `ID3D12*` handles to NGX. It is the DX12 sibling of
+[`dlss_wgpu`](https://github.com/JMS55/dlss_wgpu) (Vulkan), and is intended for applications
+that render with the wgpu DX12 backend and compile their own shaders with DXC.
+
+It currently provides:
+
+- **DLSS Super Resolution (SR)** — temporal upscaling of a render-resolution color buffer.
+- **DLSS Ray Reconstruction (RR / DLSS-D)** — combined denoising + upscaling for path-traced
+  input, behind the `ray-reconstruction` feature.
+- **DLSS Frame Generation (FG / DLSS-G)** — *experimental*, behind the `frame-generation`
+  feature. Generates interpolated frames inside wgpu's own swapchain `Present` via NVIDIA
+  Streamline. Hardware-validated on an RTX 4090; has strict ordering and runtime requirements.
+  See the [Frame Generation (experimental)](#frame-generation-experimental) section below.
+
+> **What's tested where.** CI proves the crate builds, lints, and that the mocked Frame-Generation
+> call-order state machine + pure logic behave. The real NGX **Super Resolution / Ray Reconstruction
+> evaluate** and the FG plumbing are exercised by automated but `#[ignore]`d **hardware** tests
+> (output-asserted, validated on one RTX 4090 — n=1). FG *generation* (`numFramesActuallyPresented`
+> 1 → 2) is manual. See **[docs/TESTING.md](docs/TESTING.md)** for the full validation matrix and how
+> to widen it.
+
+> **Windows only.** This crate targets the wgpu Dx12 backend and the NVIDIA NGX SDK, both of
+> which are Windows-only. Building on any other platform fails with a `compile_error!`. Use
+> [`dlss_wgpu`](https://github.com/JMS55/dlss_wgpu) (Vulkan) on other platforms.
+
+## Features
+
+- Super Resolution upscaling with the standard quality presets (Auto, DLAA, Quality, Balanced,
+  Performance, Ultra Performance) and dynamic-resolution support.
+- Ray Reconstruction for path-traced renderers, with selectable roughness packing and depth type.
+- Suggested camera jitter (Halton sequence) and texture mip bias helpers per frame.
+- Manual or automatic exposure, HDR color, inverted depth, jittered / low-resolution motion
+  vectors, alpha upscaling, and output-subrect rendering via feature flags.
+- Resource state transitions routed through wgpu's tracker so they stay consistent with NGX.
+
+## Requirements
+
+- **OS:** Windows.
+- **GPU:** an NVIDIA RTX GPU.
+  - **Super Resolution / Ray Reconstruction:** RTX 20-series (Turing) or newer.
+  - **Frame Generation:** Ada Lovelace / RTX 40-series or newer.
+- A reasonably recent NVIDIA Display Driver. On unsupported hardware or drivers, DLSS
+  initialization returns `DlssError::FeatureNotSupported` so you can fall back to a plain device.
+- The wgpu **Dx12** backend. A non-Dx12 device/adapter also yields `DlssError::FeatureNotSupported`.
+
+## Setup
+
+Building and shipping this crate requires the NVIDIA DLSS SDK, `libclang` (for bindgen), and a
+patched copy of wgpu. See **[docs/SETUP.md](docs/SETUP.md)** for full, step-by-step instructions,
+including which DLLs to ship at runtime.
+
+In short, before any `cargo` command, set the `DLSS_SDK` environment variable to a clone of
+<https://github.com/NVIDIA/DLSS>, and make `libclang` discoverable (via `LIBCLANG_PATH`).
+
+## Usage
+
+Create one `DlssSdk` per application, then a `DlssContext` per camera, and call `render` each
+frame (after you have submitted the scene rendering that produced the inputs).
+
+```rust
+use std::sync::{Arc, Mutex};
+use dlss_wgpu_dx12::{
+    DlssContext, DlssExposure, DlssFeatureFlags, DlssPerfQualityMode, DlssRenderParameters,
+    DlssSdk, DlssTexture,
+};
+use glam::{UVec2, Vec2};
+
+// Once per application. Returns Err(DlssError::FeatureNotSupported) on non-RTX / non-Dx12 devices.
+let project_id = uuid::Uuid::new_v4();
+let sdk: Arc<Mutex<DlssSdk>> = DlssSdk::new(project_id, device.clone())?;
+
+// Once per camera (recreate only when output resolution, quality mode, or flags change).
+let mut context = DlssContext::new(
+    UVec2::new(2560, 1440),          // upscaled (output) resolution
+    DlssPerfQualityMode::Auto,
+    DlssFeatureFlags::empty(),
+    Arc::clone(&sdk),
+    &device,
+    &queue,
+)?;
+
+// Render your scene at `context.render_resolution()`, applying the suggested camera jitter:
+let render_resolution = context.render_resolution();
+let jitter = context.suggested_jitter(frame_number, render_resolution);
+let mip_bias = context.suggested_mip_bias(render_resolution);
+
+// Each frame: render your scene into the input textures and submit that work, THEN evaluate DLSS.
+// `render` records the resource transitions and the NGX evaluate on its own command encoders and
+// submits them on `queue`, so submit your scene rendering before calling it.
+context.render(
+    DlssRenderParameters {
+        color: DlssTexture { texture: &color },
+        depth: DlssTexture { texture: &depth },
+        motion_vectors: DlssTexture { texture: &motion_vectors },
+        exposure: DlssExposure::Automatic,
+        bias: None,
+        dlss_output: DlssTexture { texture: &upscaled_output },
+        reset: false,
+        jitter_offset: jitter,
+        // Pin the eval subrect to the size you actually rendered (here, render_resolution()).
+        // Leaving this None defaults to the max render resolution, which mismatches smaller inputs.
+        partial_texture_size: Some(render_resolution),
+        motion_vector_scale: None,
+    },
+    &queue,
+)?;
+```
+
+For Ray Reconstruction, enable the `ray-reconstruction` feature and use
+`DlssRayReconstructionContext` / `DlssRayReconstructionParameters` instead. RR is mutually
+exclusive with SR for a given upscale pass — create *either* a `DlssContext` *or* a
+`DlssRayReconstructionContext`, never both.
+
+## Frame Generation (experimental)
+
+> **Experimental, behind the `frame-generation` cargo feature** (`--features frame-generation`,
+> off by default). DLSS Frame Generation (DLSS-G) interpolates frames *inside* the swapchain
+> `Present` call. Unlike SR/RR — which call NGX directly on a command list — FG is driven by
+> NVIDIA **Streamline**: the patched wgpu fork upgrades its DXGI factory to a Streamline proxy in
+> `Instance::init` (only when `sl.interposer.dll` is already loaded), so wgpu's own swapchain
+> becomes the SL proxy that drives DLSS-G. This feature has strict ordering and runtime
+> requirements; read all of them before integrating. Validated on an RTX 4090
+> (`numFramesActuallyPresented == 2`). The wgpu fork is **transitional** — see
+> [`docs/upstreaming.md`](docs/upstreaming.md) for the upstreaming status (PR gfx-rs/wgpu#9613 for
+> SR/RR; the FG factory hook #9614) and the path to a fork-free dependency.

@@ -1,0 +1,198 @@
+--- v005.md
++++ v006.md
+@@ -4,9 +4,9 @@
+ 
+ ## Overview
+-Bitonic Sort is a network sorting algorithm implemented on the GPU to sort volumetric primitives (such as voxels or particles) by depth, ensuring correct rendering order for splatting [S1, unofficial][S2]. Unlike data-driven algorithms like Quicksort, which are unsuitable for GPU architectures, Bitonic Sort uses a data-independent strategy that provides exact ordering at each frame, distinguishing it from Odd-Even Merge Sort which only offers partial ordering [S1, unofficial]. It is chosen when strict per-frame ordering is required for correct alpha blending or occlusion culling, avoiding the CPU-GPU data exchange bottlenecks associated with CPU-based sorting [S1, unofficial][S2].
++Bitonic Sort is a network sorting algorithm implemented on the GPU to sort primitives by depth, ensuring correct rendering order for splatting [S1, unofficial]. It avoids CPU-GPU data exchange bottlenecks by performing sorting entirely on the GPU [S2]. Unlike data-driven algorithms like Quicksort, which are unsuitable for GPU architectures, Bitonic Sort uses a data-independent strategy that provides exact ordering at each frame, distinguishing it from Odd-Even Merge Sort which only offers partial ordering [S1, unofficial]. It is chosen when strict per-frame ordering is required for correct alpha blending or occlusion culling [S1, unofficial].
+ 
+ ## How it works
+ **Inputs and Outputs**
+-*   **Input:** An array of primitives (e.g., view-transformed voxels or particles) already resident in GPU memory. Each primitive has a sorting key (depth value $b$) and a value (primitive index or full data) [S1, unofficial][S2].
++*   **Input:** An array of primitives (e.g., view-transformed voxels or particles) with a sorting key (depth value $b$) and a value (primitive index or full data) [S1, unofficial][S2].
+ *   **Output:** The same array sorted by depth $b$, stored in a texture ready for splatting [S1, unofficial].
+ 
+@@ -20,17 +20,11 @@
+ The implementation follows the Govindaraju et al. approach [S1, unofficial], which improves upon earlier versions by using cache-efficient memory accesses [S1, unofficial]. The sort is performed entirely on the GPU using fragment shaders in a ping-pong buffer strategy [S1, unofficial].
+ 
+-1.  **Initialization:** If the input is on the CPU, a fragment shader fills the render targets with the depth values as keys and voxel indices as values. In the optimized GPU-only case, the view-transformed voxels are already in GPU memory, so this step is skipped or adapted to map existing textures to the sort format [S1, unofficial].
+-2.  **Bitonic Sort Network Execution:** The algorithm sorts the depth values of all rows of the texture simultaneously, then merges the rows recursively [S2]. The sort consists of $\log_2 N$ passes, where $N$ is the number of elements (assuming $N$ is a power of 2). Each pass contains $\log_2 N$ stages [S3, unofficial].
+-3.  **Comparison and Swap:** In each stage, elements are compared with a "partner" element. The direction of comparison (ascending or descending) is determined by the current pass, stage, and element index [S3, unofficial].
+-    *   Let $i$ be the element index.
+-    *   Let $uPass$ be the current pass number.
+-    *   Let $uStage$ be the current stage number.
+-    *   Let $uHalfVector$ be the half-angle vector used for depth projection (if applicable) [S3, unofficial].
+-    *   Calculate the comparison direction `compare` based on $i$, $uPass$, and $uStage$ [S3, unofficial].
+-    *   Calculate the partner address: $adr = i + compare \times uPass$ [S3, unofficial].
+-    *   Fetch the partner data from the texture [S3, unofficial].
+-    *   Perform the swap: Output `self` if $selfProjectedLength \times compare < partnerProjectedLength \times compare$, else output `partner` [S3, unofficial]. Note: $selfProjectedLength$ and $partnerProjectedLength$ refer to the depth values being sorted [S3, unofficial].
+-4.  **Ping-Pong:** Results are written to a secondary render target (texture) to allow parallel reads from the previous stage's output. The buffers are swapped after each pass [S1, unofficial].
+-5.  **Finalization:** After all passes and stages are complete, another fragment shader fills the final Depth-Sorted Voxels Texture from the sorted render targets [S1, unofficial].
++1.  **Initialization:** A fragment shader on the View Transformed Voxels Texture fills the render targets with the depth value $b$ as the key and a voxel index as the value [S1, unofficial].
++2.  **Row Sorting:** The algorithm sorts the depth values of all rows of the texture simultaneously [S2].
++3.  **Recursive Merge:** The rows are merged recursively by dividing sequences into two equal subsequences, sorting one ascending and one descending, then merging by comparing and possibly swapping the $i$-th value of the first subsequence with the $i$-th value of the second subsequence [S2].
++4.  **Passes and Stages:** The sort consists of $\log_2 N$ passes, where $N$ is the number of elements (assuming $N$ is a power of 2) [G]. Each pass contains $\log_2 N$ stages [G].
++5.  **Comparison and Swap:** In each stage, elements are compared with a partner element. The comparison direction `compare` is determined based on `pass`, `stage`, and index `j` [S3, unofficial]. The partner address is calculated as `adr = i + compare * distance`, where `distance` is the stride for the current pass [G]. Data is fetched from the texture [S3, unofficial]. The pair is sorted based on the dot product with the half vector: output `self` if `selfProjectedLength * compare < partnerProjectedLength * compare`, else output `partner` [S3, unofficial].
++6.  **Ping-Pong:** Results are written to a secondary render target (texture) to allow parallel reads from the previous stage's output, and buffers are swapped after each pass [S1, unofficial].
++7.  **Finalization:** After all passes and stages complete, another fragment shader fills the Depth-Sorted Voxels Texture from the sorted render targets [S1, unofficial].
+ 
+ **Pseudocode**
+@@ -38,51 +32,43 @@
+ 
+ ```python
+-# Constants passed from CPU
+-# uPass: Current pass number (0 to log2(N)-1)
+-# uStage: Current stage number (0 to log2(N)-1)
+-# uResolution: Dimensions of the 2D texture (N x N)
+-# uHalfVector: Vector used for depth projection if sorting by projected depth
+-
+-def bitonic_sort_step(self_index, self_key, self_value, partner_index, partner_key, partner_value):
++def bitonic_sort_step(keys, values, uPass, uStage, uHalfVector):
+     """
+-    Determines if self and partner should be swapped based on Bitonic Sort rules.
++    Simulates a single GPU fragment shader invocation for a Bitonic Sort stage.
++    uPass: Current pass number (1-based, 1 to log2(N))
++    uStage: Current stage number (0-based, 0 to uPass-1)
++    uHalfVector: Vector used for depth projection [G]
+     """
+-    # Determine comparison direction
+-    # In Bitonic Sort, the direction (ascending/descending) depends on the pass and stage.
+-    # A common implementation uses the bit representation of the index.
+-    # For a standard bitonic sort network:
+-    # compare = 1 if (self_index >> uStage) & 1 else -1
+-    # However, Govindaraju's implementation often uses a specific pattern.
+-    # Based on [S3, unofficial], compare is determined by pass, stage, and index.
++    N = len(keys)
++    new_keys = [0] * N
++    new_values = [0] * N
+     
+-    # Calculate partner offset
+-    # uPass typically corresponds to the distance between elements being compared
+-    partner_offset = 1 << uPass 
++    # Standard bitonic stride for the current pass [G]
++    distance = 1 << (uPass - 1)
+     
+-    # Determine direction bit
+-    # If the bit at position uPass is set, we compare in one direction, else the other
+-    # This creates the ascending/descending bitonic sequence property
+-    direction_bit = (self_index >> uPass) & 1
+-    
+-    if direction_bit == 0:
+-        compare = 1  # Ascending order for this pair
+-    else:
+-        compare = -1 # Descending order for this pair
++    for i in range(N):
++        # Determine comparison direction based on pass, stage, and index j [S3, unofficial]
++        compare = 1 if ((i // distance) % 2 == 0) else -1
+         
+-    # Partner index calculation
+-    # The partner is at distance uPass away
+-    partner_index_calc = self_index ^ partner_offset
+-    
+-    # Fetch partner data (simulated)
+-    # In reality, this is a texture lookup using partner_index_calc
+-    # partner_key, partner_value = texture_lookup(partner_index_calc)
+-    
+-    # Comparison logic
+-    # [S3, unofficial] states: output self if selfProjectedLength * compare < partnerProjectedLength * compare
+-    # Assuming self_key and partner_key are the projected depths
+-    if self_key * compare < partner_key * compare:
+-        return self_key, self_value
+-    else:
+-        return partner_key, partner_value
++        # Calculate partner address [S3, unofficial]
++        adr = i + compare * distance
++        
++        # Fetch partner data
++        partner_key = keys[adr]
++        partner_value = values[adr]
++        
++        # Sort based on dot product with half vector [S3, unofficial]
++        # Assuming keys store the projected depths
++        if keys[i] * compare < partner_key * compare:
++            new_keys[i] = keys[i]
++            new_values[i] = values[i]
++            new_keys[adr] = partner_key
++            new_values[adr] = partner_value
++        else:
++            new_keys[i] = partner_key
++            new_values[i] = partner_value
++            new_keys[adr] = keys[i]
++            new_values[adr] = values[i]
++            
++    return new_keys, new_values
+ 
+ def run_bitonic_sort(num_elements):
+@@ -90,41 +76,13 @@
+     Simulates the CPU-side loop launching fragment shaders for each pass and stage.
+     """
+-    num_passes = int(log2(num_elements))
++    num_passes = int(num_elements.bit_length() - 1)
++    keys = list(range(num_elements))  # Placeholder for initialized depth values [G]
++    values = list(range(num_elements)) # Placeholder for initialized indices [G]
+     
+-    # Initialize data in texture
+-    texture = initialize_texture(num_elements)
+-    
+-    for pass_num in range(num_passes):
+-        for stage_num in range(num_passes - pass_num):
+-            # Launch fragment shader for all elements
+-            # The shader reads from the current texture and writes to the ping-pong texture
+-            for i in range(num_elements):
+-                self_key, self_value = texture[i]
+-                partner_offset = 1 << pass_num
+-                partner_index = i ^ partner_offset
+-                partner_key, partner_value = texture[partner_index]
+-                
+-                # Determine direction
+-                direction_bit = (i >> pass_num) & 1
+-                compare = 1 if direction_bit == 0 else -1
+-                
+-                # Compare and swap
+-                if self_key * compare < partner_key * compare:
+-                    new_self_key, new_self_value = self_key, self_value
+-                    new_partner_key, new_partner_value = partner_key, partner_value
+-                else:
+-                    new_self_key, new_self_value = partner_key, partner_value
+-                    new_partner_key, new_partner_value = self_key, self_value
+-                
+-                # Write to ping-pong texture
+-                # Note: In GPU implementation, this is done in parallel by fragment shaders
+-                ping_pong_texture[i] = (new_self_key, new_self_value)
+-                ping_pong_texture[partner_index] = (new_partner_key, new_partner_value)
++    for pass_num in range(1, num_passes + 1):
++        for stage_num in range(pass_num):
++            keys, values = bitonic_sort_step(keys, values, pass_num, stage_num, None)
+             
+-            # Swap textures
+-            texture = ping_pong_texture
+-            ping_pong_texture = initialize_texture(num_elements) # Or reuse buffer
+-            
+-    return texture
++    return keys, values
+ ```
+ 
+@@ -139,16 +97,18 @@
+ *   **Precision:** Floating-point depth comparisons may suffer from precision issues, especially with large depth ranges. Using normalized device coordinates or fixed-point representations can mitigate this [G].
+ *   **Memory Coalescing:** Cache-efficient memory accesses are crucial for performance on GPUs. The Govindaraju implementation optimizes this by ensuring that threads in a warp access contiguous memory locations [S1, unofficial].
++*   **When to Use:** When exact per-frame sorting is required and the number of primitives is moderate to large, and GPU resources are available [G].
++*   **When Not to Use:** When partial ordering is sufficient (use [Half-Angle Slicing with Odd-Even Merge Sort](14210-half-angle-slicing-with-odd-even-merge-sort.md)) or when the dataset size is very large and ABisort is available [S1, unofficial].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** $O(N \log^2 N)$ comparisons, where $N$ is the number of elements [S1, unofficial].
+-*   **Space Complexity:** $O(N)$ for storing the keys and values in textures [S1, unofficial].
++*   **Time Complexity:** $O(N \log^2 N)$ comparisons [G].
++*   **Space Complexity:** $O(N)$ for storing the keys and values in textures [G].
+ *   **Performance:** On an NVIDIA GeForce 7800, Govindaraju's Bitonic Sort is approximately twice as fast as the best CPU quicksort implementation [S1, unofficial].
+ *   **Strengths:** Provides exact ordering at each frame, which is necessary for correct splatting composition. It is fully parallelizable and avoids CPU-GPU data transfer bottlenecks [S1, unofficial][S2].
+ *   **Limitations:** It is slower than Adaptive Bitonic Sort (ABisort) for large datasets, which has an optimal complexity of $O((N \log N)/P)$ where $P$ is the number of stream processors [S1, unofficial]. It requires $N$ to be a power of 2, which may lead to wasted memory for non-power-of-2 particle counts [G].
+-*   **When to Use:** When exact per-frame sorting is required and the number of primitives is moderate to large, and GPU resources are available.
+-*   **When Not to Use:** When partial ordering is sufficient (use Odd-Even Merge Sort) or when the dataset size is very large and ABisort is available [S1, unofficial].
++*   **When to Use:** When exact per-frame sorting is required and the number of primitives is moderate to large, and GPU resources are available [G].
++*   **When Not to Use:** When partial ordering is sufficient (use [Half-Angle Slicing with Odd-Even Merge Sort](14210-half-angle-slicing-with-odd-even-merge-sort.md)) or when the dataset size is very large and ABisort is available [S1, unofficial].
+ 
+ ## Background
+-Bitonic Sort was originally developed as a parallel sorting algorithm suitable for SIMD architectures [S2]. Its implementation on GPUs was pioneered by researchers such as Govindaraju et al. [GRHM05], who improved cache efficiency [S1, unofficial]. It has been adapted for various graphics applications, including particle systems and volume rendering, where depth sorting is critical for correct visual output [S1, unofficial][S2]. The method is part of the broader family of network sorting algorithms, which are data-independent and thus well-suited for the fixed-function or shader-based parallelism of GPUs [S1, unofficial].
++Bitonic Sort was originally developed as a parallel sorting algorithm suitable for SIMD architectures [S2]. Its implementation on GPUs was pioneered by researchers such as Govindaraju et al. [GRHM05], who improved cache efficiency [S1, unofficial]. Gress and Zachmann [GZ06] later designed Adaptive Bitonic Sort (ABisort) with optimal complexity [S1, unofficial]. The method is part of the broader family of network sorting algorithms, which are data-independent and thus well-suited for the fixed-function or shader-based parallelism of GPUs [S1, unofficial]. It is used in graphics applications including particle systems and volume rendering, where depth sorting is critical for correct visual output [S1, unofficial][S2].
+ 
+ ## Sources

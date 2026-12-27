@@ -1,0 +1,153 @@
+--- v013.md
++++ v014.md
+@@ -4,96 +4,79 @@
+ 
+ ## Overview
+-Calculates the self-shadowing transmittance $T_{light}$ for each 3D Gaussian primitive along the sun direction, representing the 'front occlusion transmittance' to model self-shadowing effects in volume rendering [S1, unofficial]. It differs from sibling methods by computing this transmittance via a dedicated narrow FOV perspective camera rasterization pass that traverses Gaussians in depth order, recording accumulated front transmittance weighted by energy, rather than using voxel caches or deferred surfel techniques [S1, unofficial].
++Calculates the self-shadowing transmittance $T_{light}$ for each Gaussian along the sun direction to model self-shadowing effects in volume rendering [S1, unofficial]. It represents the 'front occlusion transmittance' to model self-shadowing effects in volume rendering [S1, unofficial]. It sets itself apart from sibling methods by computing this transmittance during a dedicated CUDA rasterization pass using a narrow FOV perspective camera to simulate directional sunlight, avoiding the parallax errors and EWA Jacobian modifications associated with simpler approximations [S1, unofficial].
+ 
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Input:** 3D Gaussian primitives (mean $\boldsymbol{\mu}$, covariance $\boldsymbol{\Sigma}$, opacity $o$, color/material attributes); Sun direction (simulated via camera); Main camera projection parameters [S1, unofficial].
+-*   **Output:** Per-pixel or per-Gaussian self-shadowing transmittance $T_{light}$ (stored in `record_front_tau` channel); Updated Gaussian attributes with gradients [S1, unofficial].
++*   **Input:** 3D Gaussian primitives (position, covariance/scale/rotation, opacity, color), sun direction (simulated via camera), and training configuration (`cfg_args`).
++*   **Output:** A `record_front_tau` channel storing the accumulated front transmittance $	au$ for each pixel/fragment, weighted by the Gaussian's contribution.
+ 
+ **Data Structures:**
+-*   `record_front_tau`: A channel storing the accumulated front transmittance $\tau$ for each Gaussian, weighted by energy [S1, unofficial].
+-*   `cfg_args`: Configuration arguments stored in the model directory, containing fields for gradient settings, expansion factors, and compensation flags [S1, unofficial].
++*   **`record_front_tau` channel:** Stores the energy-weighted mean of the accumulated front transmittance $	au$ over the entire sun-facing footprint of the Gaussian [S1, unofficial].
++*   **`cfg_args`:** Configuration dictionary containing flags like `--tlight_voxel` and parameters for gradient handling and covariance expansion [S1, unofficial].
+ 
+ **Steps:**
+-1.  **Camera Setup:** Setup a distant narrow FOV perspective camera to simulate a directional sun light source. This setup ensures parallax error is less than 2% and avoids modifying the Extended WARP (EWA) Jacobian [S1, unofficial].
+-2.  **Rasterization Pass:** Perform a CUDA rasterization pass using the sun camera. Traverse Gaussians in depth order (back-to-front relative to the sun) [S1, unofficial].
+-3.  **Transmittance Accumulation:** For each Gaussian, calculate its contribution to the front transmittance. Record the accumulated front transmittance $\tau$ weighted by $\tau \times \text{weight}$ (energy-weighted mean over the entire sun-facing footprint, not just a center point sample) into the `record_front_tau` channel [S1, unofficial].
+-4.  **Gradient Handling:** Enable full continuous gradients by default. This includes gradients for $\tau$, weights, normalization, weak density backup transmittance, and projection position/scale/rotation. Treat sun camera framing, sorting, coverage, and threshold branches as constants (no gradients) [S1, unofficial].
+-5.  **Covariance Handling:** Do not expand the projection covariance by $0.3I$ during this light pass, and do not apply amplitude compensation. Keep the sampling expansion from the main camera pass as is [S1, unofficial].
++1.  **Camera Setup:** Setup a distant narrow FOV perspective camera to simulate a directional sun light source [S1, unofficial]. This setup ensures parallax error is less than 2% and avoids modifying the EWA Jacobian [S1, unofficial].
++2.  **Rasterization Pass:** During the CUDA rasterization pass, traverse Gaussians in depth order [S1, unofficial].
++3.  **Transmittance Accumulation:** For each Gaussian, calculate its front transmittance. Record the accumulated front transmittance $	au$ weighted by $	au \times \text{weight}$ into the `record_front_tau` channel [S1, unofficial]. This represents the energy-weighted mean over the entire sun-facing footprint, not just a center point sample [S1, unofficial].
++4.  **Gradient Handling:** Enable full continuous gradients by default [S1, unofficial]. This includes gradients for $	au$, weights, normalization, weak density backup transmittance, and projection position/scale/rotation [S1, unofficial]. Treat sun camera framing, sorting, coverage, and threshold branches as constants (no gradients) [S1, unofficial].
++5.  **Covariance Handling:** Do not expand the projection covariance by $0.3I$ during this light pass, and do not apply amplitude compensation [S1, unofficial]. Keep the sampling expansion from the main camera pass as is [S1, unofficial].
+ 6.  **Deeply Buried Gaussians:** Handle deeply buried Gaussians (where early termination causes $wsum=0$) by explicitly mapping them to full shadow to prevent inversion artifacts [S1, unofficial].
+-7.  **Fallback Mode:** If the `--tlight_voxel` flag is passed, use the old $128^3$ voxel cache path. This is compatible with models trained before rasterization. The viewer's `--tlight auto` reads `cfg_args` to automatically match the mode [S1, unofficial].
++7.  **Fallback Mode:** If the `--tlight_voxel` flag is passed, use the old $128^3$ voxel cache path [S1, unofficial]. This is compatible with models trained before rasterization [S1, unofficial]. The viewer's `--tlight auto` reads `cfg_args` to automatically match the mode [S1, unofficial].
+ 
+ **Pseudocode:**
+ ```python
+-import numpy as np
+-
+-def compute_tlight(gaussians, sun_view_matrix, image_shape):
+-    # 1. Setup sun camera: narrow FOV perspective to simulate directional light
+-    # Ensures parallax error < 2% and avoids modifying EWA Jacobian [S1, unofficial]
+-    # [G] Standard perspective matrix construction for distant camera
+-    sun_proj_matrix = np.eye(4)
+-
+-    # 2. Initialize record_front_tau channel to zeros matching image resolution
+-    record_front_tau = np.zeros(image_shape, dtype=np.float32)
+-
+-    # 3. Sort Gaussians back-to-front relative to sun direction
+-    # [G] Standard depth sorting along view vector
+-    depths = np.array([np.dot(g['mean'], sun_view_matrix[2, :3]) for g in gaussians])
+-    sorted_indices = np.argsort(-depths)
+-    sorted_gaussians = [gaussians[i] for i in sorted_indices]
+-
+-    for g in sorted_gaussians:
+-        # Project 3D covariance to 2D using view Jacobian
+-        # Do NOT expand covariance by 0.3I or apply amplitude compensation [S1, unofficial]
+-        J = sun_view_matrix[:2, :3]
+-        sigma_2d = J @ g['covariance'] @ J.T
+-
+-        # Compute alpha over footprint: alpha(x,y) = o * exp(-0.5 * d^T * sigma_2d^-1 * d) [G]
+-        # Accumulate energy-weighted mean over sun-facing footprint
+-        # record_front_tau += tau * weight [S1, unofficial]
+-        # [G] Bounding box approximation for footprint
+-        h, w = g['height'], g['width']
+-        y, x = np.meshgrid(np.arange(h), np.arange(w), indexing='ij')
+-        d = np.stack([x - g['mean'][0], y - g['mean'][1]], axis=-1)
+-        tau = g['opacity'] * np.exp(-0.5 * np.sum(d @ np.linalg.inv(sigma_2d) * d, axis=-1))
+-
+-        # Accumulate weighted transmittance
+-        record_front_tau[:h, :w] += tau * g['weight']
+-
+-        # Handle deeply buried Gaussians: early termination causes wsum=0
+-        # Explicitly map to full shadow to prevent inversion artifacts [S1, unofficial]
+-        if g.get('wsum', 1.0) == 0:
+-            record_front_tau[:h, :w] = 0.0
+-
+-    # 4. Gradient handling: enable full continuous gradients for tau, weights, normalization,
+-    # weak density backup transmittance, and projection position/scale/rotation [S1, unofficial]
+-    # Treat sun camera framing, sorting, coverage, and threshold branches as constants [S1, unofficial]
+-    # Fallback mode: If --tlight_voxel flag is passed, use old 128^3 voxel cache path [S1, unofficial]
++def compute_tlight(gaussians, sun_direction, cfg_args):
++    # Setup narrow FOV perspective camera for sun direction
++    sun_camera = setup_narrow_fov_camera(sun_direction)
++    
++    # Check for fallback voxel mode
++    if cfg_args.get('tlight_voxel', False):
++        return compute_voxel_cache_shadow(gaussians, sun_direction)
++    
++    # Initialize record_front_tau channel
++    record_front_tau = initialize_zero_channel()
++    
++    # Sort Gaussians by depth relative to sun camera
++    sorted_gaussians = sort_by_depth(gaussians, sun_camera)
++    
++    for gaussian in sorted_gaussians:
++        # Calculate front transmittance tau for this Gaussian
++        # Note: No covariance expansion (0.3I) or amplitude compensation
++        tau = calculate_front_transmittance(gaussian, sun_camera)
++        
++        # Calculate weight for this Gaussian
++        weight = calculate_gaussian_weight(gaussian)
++        
++        # Accumulate weighted transmittance into record_front_tau
++        # Energy-weighted mean over the entire sun-facing footprint
++        accumulated_value = tau * weight
++        record_front_tau.accumulate(gaussian.footprint, accumulated_value)
++        
++        # Handle deeply buried Gaussians
++        if gaussian.wsum == 0:
++            record_front_tau.set_full_shadow(gaussian.footprint)
++            
++    # Enable gradients for tau, weights, normalization, etc.
++    # Treat framing, sorting, coverage, threshold as constants
+     return record_front_tau
+ ```
+ 
+ **Parameters:**
+-*   `--tlight_voxel`: Flag to use old $128^3$ voxel cache path [S1, unofficial].
+-*   `--tlight auto|voxel|raster`: Viewer control for shadow source [S1, unofficial].
+-*   Covariance expansion: Disabled ($0.3I$ expansion not applied) [S1, unofficial].
+-*   Amplitude compensation: Disabled [S1, unofficial].
++*   `--tlight_voxel`: Boolean flag. If true, use the old $128^3$ voxel cache path [S1, unofficial].
++*   `--tlight`: Viewer flag (`auto|voxel|raster`). `auto` reads `cfg_args` to match the training mode [S1, unofficial].
++*   Covariance Expansion: Disabled ($0.3I$ expansion is not applied) [S1, unofficial].
++*   Amplitude Compensation: Disabled [S1, unofficial].
+ 
+ **Edge Cases and Pitfalls:**
+-*   **Deeply Buried Gaussians:** Early termination can cause $wsum=0$, leading to inversion artifacts. Must be explicitly mapped to full shadow [S1, unofficial].
+-*   **Covariance Expansion:** Do not apply the $0.3I$ expansion used in some other passes; keep main camera pass expansion [S1, unofficial].
+-*   **Gradient Branches:** Sun camera framing, sorting, coverage, and threshold branches must be treated as constants to avoid gradient issues [S1, unofficial].
+-*   **Model Compatibility:** Older models may lack `cfg_args` fields. Viewer falls back to old defaults (0.3 expansion, no compensation) if fields are missing [S1, unofficial].
++*   **Deeply Buried Gaussians:** If early termination causes $wsum=0$, Gaussians must be explicitly mapped to full shadow to prevent inversion artifacts [S1, unofficial].
++*   **Gradient Handling:** Sun camera framing, sorting, coverage, and threshold branches must be treated as constants to avoid incorrect gradients [S1, unofficial].
++*   **Covariance Expansion:** Do not apply the $0.3I$ expansion or amplitude compensation during this pass, as these are specific to the main camera pass [S1, unofficial].
++*   **Configuration Mismatch:** Historical models lacking `cfg_args` fields default to old behavior (0.3 expansion, no compensation), while experimental models use saved settings [S1, unofficial].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Not given in the sources.
+-*   **Memory Complexity:** Not given in the sources.
+-*   **Performance:** Parallax error is kept below 2% by the narrow FOV setup [S1, unofficial].
+-*   **Strengths:** Not given in the sources.
+-*   **Limitations:** Not given in the sources.
+-*   **When to Use:** Not given in the sources.
+-*   **When Not to Use:** Not given in the sources.
++Not given in the sources.
+ 
+ ## Background
+-Originated in the context of 4D Gaussian Splatting for Volume Clouds, specifically for rendering realistic atmospheric effects with self-shadowing [S1, unofficial]. The method was developed to address the lack of self-shadowing in standard 3D Gaussian Splatting rendering pipelines for volumetric data [S1, unofficial]. It integrates with the `4DGS-Volume-Cloud` project, providing a viewer and training pipeline that supports real-time relighting and self-shadow visualization [S1, unofficial].
++This method is part of the 4DGS-Volume-Cloud project, which focuses on volume cloud rendering using 3D Gaussian Splatting [S1, unofficial]. It was developed to improve the realism of self-shadowing effects in volumetric scenes by accurately calculating front occlusion transmittance [S1, unofficial].
+ 
+ ## Sources

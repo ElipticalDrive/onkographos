@@ -1,0 +1,156 @@
+--- v001.md
++++ v002.md
+@@ -8,6 +8,6 @@
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Input:** 3D volume data $V$, viewing transformation matrices (Model $M$, View $V$, Projection $P$, Viewport $VP$), Correction transformation $C$ (for anisotropy/shear), sample spacing $\Delta t$, and depth of the near plane $\text{depth}0$.
+-*   **Output:** Final image color $\mathbf{C}_{out}$ and accumulated opacity $\alpha_{out}$ for each pixel.
++*   **Input:** 3D volume data, viewing transformation matrices (Model $M$, View $V$, Projection $P$, Viewport $VP$), Correction transformation $C$ (for anisotropy/shear), sample spacing, and depth of the near plane $\text{depth}0$ [S1].
++*   **Output:** Final image color and accumulated opacity for each pixel.
+ 
+ **Data Structures:**
+@@ -20,5 +20,5 @@
+ 
+ **Transformation Factorization:**
+-The method decomposes the viewing transformation into three matrices: Permutation ($PM$), Resampling ($R$), and Depth ($DW$) [S1]. The relationship is defined by:
++The method explicitly decomposes the 3D viewing transformation into a transformation from voxel coordinates to an intermediate coordinate system called sample space, and a transformation to adjust depth values [S1]. The relationship is defined by:
+ $$ VP \times P \times V \times M \times C \times (PM)^T = DW \times R $$
+ Let $M_p = VP \times P \times V \times M \times C \times (PM)^T$. $M_p$ maps permuted voxel space to image space:
+@@ -37,10 +37,9 @@
+ **Algorithm Steps:**
+ The algorithm operates using two co-routines: `voxelStepper` and `sampleStepper` [S1].
+-
+ 1.  **Permutation:** Rearrange volume axes so $z_v$ is parallel to rays to avoid singularities [S1].
+ 2.  **Gradient Estimation:** Estimate gradients at voxel points using central difference or convolution [S1].
+ 3.  **Voxel Stepping (`voxelStepper`):**
+     *   Pre-load cache with $k$ voxel slices ahead of the current position [S1].
+-    *   Iterate through permuted voxel space in slice-major order ($z_v$).
++    *   Iterate through permuted voxel space in slice-major order ($z_v$) [S1].
+     *   For each slice, perform z-interpolation of voxel values and gradients to create $B_{zs}$ [S1].
+     *   Send $B_{zs}$ to `sampleStepper` [S1].
+@@ -50,9 +49,9 @@
+     *   Perform visibility test: if the sample depth is occluded by previously rendered geometry or volume, skip [S1].
+     *   Derive sample value and gradient from $B_{zs}$ using 2D interpolation (bi-linear in $x_s, y_s$) [S1].
+-    *   Apply classification (transfer function) and shading (e.g., Phong) using the gradient [S1].
++    *   Apply illumination using a reflectance map implementation of Phong lighting (emissive, diffuse, specular) and gradient magnitude modulation [S1].
+     *   Composite the sample into the pixel buffer using front-to-back compositing [S1].
+-    *   **Early Ray Termination (ERT):** If all rays in a group reach a opacity threshold, stop processing that group and notify `voxelStepper` to skip remaining voxels [S1].
++    *   **Early Ray Termination (ERT):** If all rays in a group reach an opacity threshold, stop processing that group and notify `voxelStepper` to skip remaining voxels [S1].
+ 5.  **Polygon Embedding (Optional):**
+-    *   Render polygons using standard graphics pipeline to capture depth and color buffers [S1].
++    *   Polygons are rendered in the graphics environment using the same Model, View, Projection, and Viewport transformations, and depth and color buffers are captured [S1].
+     *   **Pass 1:** Cast rays from foreground to captured depth buffer, rendering volume in front of polygons [S1].
+     *   **Blend:** Blend captured polygon color behind the Pass 1 result [S1].
+@@ -61,56 +60,61 @@
+ **Pseudocode:**
+ ```python
+-# Pre-compute transformation matrices and increments
+-M_p = VP @ P @ V @ M @ C @ PM.T
+-# Solve for DW and R unknowns as per formulas above
++# Pre-compute transformation matrices and increments from M_p, DW, R
++# M_p = VP @ P @ V @ M @ C @ PM.T
++# Solve for dDx_s, dDy_s, dz_s_z_v, Z^0_{s,v} using formulas above
+ # Compute R_inv entries: dxv_xs, dxv_ys, dxv_zs, originXv, etc.
+ 
+ # Co-routine: voxelStepper
+ def voxel_stepper(last_slice, k, origin_zv, dzv_zs, min_xv, max_xv, min_yv, max_yv):
+-    # Pre-load cache with k slices
+-    cache = load_slices(origin_zv - k, origin_zv + k)
+-    
++    # Pre-load cache with k slices: originZv-k to originZv+k-1
++    cache = [read_slice(origin_zv - k + i) for i in range(2 * k)]
++    for i in range(2 * k):
++        estimate_gradients(cache[i])
++
+     zv = origin_zv
+     for zs in range(last_slice):
+         # Read new slice if needed
+         if zv + k not in cache:
+-            cache.add(load_slice(zv + k))
+-            estimate_gradients_in_slice(cache[zv + k])
+-        
++            new_slice = read_slice(zv + k)
++            estimate_gradients(new_slice)
++            cache.append(new_slice)
++            if len(cache) > 2 * k:
++                cache.pop(0)
++
+         # Create z-interpolated buffer Bzs
+-        Bzs = empty_buffer(min_xv, max_xv, min_yv, max_yv)
++        Bzs = [[None for _ in range(max_xv - min_xv)] for _ in range(max_yv - min_yv)]
+         for yv in range(min_yv, max_yv):
+             for xv in range(min_xv, max_xv):
+-                # Interpolate in z using k+1 slices
++                # Interpolate in z using k+1 slices from cache
+                 sample_val = interpolate_z(xv, yv, zv, cache)
+                 sample_grad = interpolate_z_gradient(xv, yv, zv, cache)
+-                Bzs[xv, yv] = (sample_val, sample_grad)
+-        
++                Bzs[yv - min_yv][xv - min_xv] = (sample_val, sample_grad)
++
+         yield Bzs
+         zv += dzv_zs
+ 
+ # Co-routine: sampleStepper
+-def sample_stepper(last_slice, last_row, last_column, origin_xv, origin_yv, origin_zv, 
++def sample_stepper(last_slice, last_row, last_column, origin_xv, origin_yv, origin_zv,
+                    dxv_xs, dyv_xs, dD_xs, dxv_ys, dyv_ys, dD_ys, dzv_zs, dD_zs):
+     xv = origin_xv
+     yv = origin_yv
+     Dv = depth0
+-    
++
+     for zs in range(last_slice):
+-        Bzs = next(voxel_stepper) # Receive buffer
+-        
++        Bzs = next(voxel_stepper)  # Receive buffer
++
+         xvv = xv
+         yvv = yv
+         Dvv = Dv
+-        
++
+         for ys in range(last_row):
+             xvvv = xvv
+             yvvv = yvv
+             Dvvv = Dvv
+-            
++
+             for xs in range(last_column):
+                 # Visibility test using depth Dvvv
+                 if is_visible(xs, ys, Dvvv):
+-                    val, grad = Bzs[xvvv, yvvv]
++                    val, grad = Bzs[yvvv - min_yv][xvvv - min_xv]
+                     # 2D interpolation in x,y if necessary (Bzs is already z-interpolated)
+                     # Apply transfer function and shading
+@@ -118,13 +122,13 @@
+                     # Front-to-back compositing
+                     composite_pixel(xs, ys, color, alpha)
+-                
++
+                 xvvv += dxv_xs
+                 yvvv += dyv_xs
+                 Dvvv += dD_xs
+-            
++
+             xvv += dxv_ys
+             yvv += dyv_ys
+             Dvv += dD_ys
+-        
++
+         xv += dxv_zs
+         yv += dyv_zs
+@@ -145,10 +149,10 @@
+ ## Operating characteristics
+ *   **Time Complexity:** Comparable to shear-warp, significantly faster than full image-order for large volumes due to memory coherence. Interpolation cost is 4 multiplications per sample, vs. 3 for shear-warp and 7 for full image-order [S1].
+-*   **Memory Complexity:** Requires storage for volume data and a small slice buffer. Does not require storing volume data three times like 2D texture methods [S1].
++*   **Memory Complexity:** Requires storage for volume data and a small slice buffer [S1].
+ *   **Performance:** VolumePro 1000 ASIC processes $10^9$ samples/sec at 250 MHz [S1]. Memory bandwidth was 4.2-5.3 GB/s [S1].
+ *   **Strengths:** High image quality (ray-per-pixel), no post-warp distortion, efficient memory access, supports embedded polygons, true tri-linear interpolation [S1].
+-*   **Limitations:** Complex implementation, difficult MPR at arbitrary angles, requires view-dependent alpha correction, high memory bandwidth demand [S1].
++*   **Limitations:** Difficult to create accurate Multi-Planar Reconstructions (MPRs) at arbitrary angles, requires view-dependent alpha correction for constant sampling distance [S1].
+ *   **When to use:** Real-time volume rendering requiring high image quality and polygon embedding, especially on hardware optimized for shear-warp-like coherence [S1].
+-*   **When not to use:** When arbitrary MPR is a primary requirement, or when memory bandwidth is severely constrained [S1].
++*   **When not to use:** When accurate MPRs at arbitrary angles are required, or when the rendering pipeline cannot sustain the necessary memory bandwidth [S1].
+ 
+ ## Background

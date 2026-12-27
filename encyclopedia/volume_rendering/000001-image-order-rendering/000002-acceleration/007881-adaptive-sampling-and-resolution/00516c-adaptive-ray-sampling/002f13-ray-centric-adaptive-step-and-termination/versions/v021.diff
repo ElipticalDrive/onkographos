@@ -1,0 +1,166 @@
+--- v020.md
++++ v021.md
+@@ -1,86 +1,117 @@
+ # Ray-Centric Adaptive Step and Termination
+ 
+-Also called: Adaptive Ray Marching, Variable Step Size Ray Casting
++Also called: Adaptive Ray Marching, Dynamic Step Size Control
+ 
+ ## Overview
+-Ray-Centric Adaptive Step and Termination is a family of volume rendering optimization techniques that dynamically adjust the sampling density along a ray based on local data characteristics or global constraints, rather than using a fixed uniform step size [G]. It solves the problem of computational inefficiency in homogeneous regions and visual artifacts in high-frequency areas by allocating samples where they are most needed [G]. This family sets itself apart from sibling methods like [Mip-NeRF 360 Sampling and Training](3393-mip-nerf-360-sampling-and-training.md) (which adapts resolution in space) and [Adaptive Sparse Ray Sampling](8313-adaptive-sparse-ray-sampling.md) (which selects which rays to cast) by focusing specifically on the *step size* and *termination* logic within the ray-marching loop itself [G].
++Ray-Centric Adaptive Step and Termination is a family of volume rendering optimization techniques that dynamically adjust the sampling interval $\Delta t$ along a ray based on local data properties or rendering context, rather than using a fixed uniform step size. It solves the problem of computational inefficiency in homogeneous regions and aliasing in high-frequency regions by allocating samples where they are most needed. It sets itself apart from its siblings by focusing on the per-ray geometric adaptation of the marching loop, distinct from image-order methods like [Mip-NeRF 360 Sampling and Training](3393-mip-nerf-360-sampling-and-training.md) or grid-based methods like [Adaptive Sparse Ray Sampling](8313-adaptive-sparse-ray-sampling.md).
+ 
+ ## Shared principles
+-This family builds on the shared principles of [Adaptive Ray Sampling](14469-adaptive-ray-sampling.md) [G].
+-All methods in this family share the core mechanism of varying the step size $\Delta t$ along a ray $R(t) = O + tD$ [G]. The general loop structure is:
+-1. **Sample:** Evaluate the scalar field $s$ at the current position [G].
+-2. **Transfer:** Compute opacity $\alpha$ and color contribution $c$ using a transfer function $T(s, \Delta t)$ [G]. Note that $T$ must often depend on $\Delta t$ to maintain brightness consistency [G].
+-3. **Composite:** Update accumulated color $C$ and opacity $A$ using front-to-back compositing:
+-   $$ C_{new} = C_{old} + (1 - A_{old}) c $$
+-   $$ A_{new} = A_{old} + (1 - A_{old}) \alpha $$
+-4. **Adapt:** Calculate a metric $M$ (e.g., gradient magnitude, variance, distance) and update $\Delta t$ using a function $f(M)$, bounded by $\Delta t_{min}$ and $\Delta t_{max}$ [G].
+-5. **Terminate:** Stop if $A \ge 1 - \epsilon$ (Early Ray Termination) or the ray exits the volume [G].
++This family builds on the shared principles of [Adaptive Sampling and Resolution](1412-adaptive-sampling-and-resolution.md) [G].
+ 
+-Key shared constraints include:
+-* **Brightness Consistency:** Variable step sizes require pre-integrated transfer functions or $\Delta t$-aware transfer functions to prevent brightness artifacts [G].
+-* **GPU Divergence:** Fully continuous adaptive step sizes cause thread divergence in SIMD GPU architectures. Siblings often mitigate this by using discrete step sizes or checking termination at coarse boundaries (e.g., brick level) [G].
+-* **Missed Intersections:** Large steps may skip thin structures. Methods must ensure $\Delta t$ is small enough relative to the local gradient or use bounding techniques [G].
++All methods in this family modify the standard ray marching loop defined in [Ray-Centric Adaptive Step and Termination](5938-ray-centric-adaptive-step-and-termination.md). The core mechanism involves evaluating a metric $M$ at or between samples to determine the next step size $\Delta t$ or whether to terminate the ray.
+ 
++**Inputs and Outputs:**
++*   **Inputs:** Scalar field $V$, transfer function $T(s, \Delta t)$, ray origin $O$, ray direction $D$, volume bounds, and adaptive parameters (min/max step sizes, thresholds).
++*   **Outputs:** Final pixel color $C$ and accumulated opacity $A$.
++
++**Data Structures:**
++*   **Ray State:** Current position $t$, accumulated color $C$, accumulated opacity $A$, current step size $\Delta t$.
++*   **Metrics:** Local gradient magnitude $|\nabla s|$, local opacity $\alpha$, variance $\sigma^2$, or loss estimates.
++
++**Algorithm Steps:**
++1.  **Initialize:** Set $C = (0,0,0)$, $A = 0$, $t = t_{start}$. Initialize $\Delta t$ to a base value $\Delta t_0$.
++2.  **Sample:** Evaluate scalar value $s = V(O + tD)$.
++3.  **Transfer:** Compute opacity $\alpha$ and color contribution $c$ using $T(s, \Delta t)$. Note that $T$ must depend on $\Delta t$ to maintain brightness consistency .
++4.  **Composite:** Update $C$ and $A$:
++    $$ C_{new} = C_{old} + (1 - A_{old}) c $$
++    $$ A_{new} = A_{old} + (1 - A_{old}) \alpha $$
++5.  **Adapt:** Calculate metric $M$ (e.g., $|\nabla s|$ or accumulated opacity change). Update $\Delta t$:
++    *   If $M$ indicates low detail/opacity (e.g., $|\nabla s| < \epsilon_{grad}$ or $\alpha < \epsilon_{op}$), increase $\Delta t$ (coarsen).
++    *   If $M$ indicates high detail (e.g., $|\nabla s| > \epsilon_{grad}$), decrease $\Delta t$ (refine).
++    *   Bound $\Delta t$ such that $\Delta t_{min} \le \Delta t \le \Delta t_{max}$ .
++6.  **Terminate:** If $A \ge 1 - \epsilon$ (Early Ray Termination) or $t > t_{exit}$, stop.
++7.  **Advance:** $t \leftarrow t + \Delta t$. Repeat from Step 2.
++
++**Pseudocode:**
+ ```python
+-def ray_march_loop(ray_origin, ray_direction, volume, transfer_function, params):
+-    t = params.t_start
+-    color = vec3(0.0)
+-    alpha_accum = 0.0
+-    step_size = params.initial_step_size
++def adaptive_sampling(ray_origin, ray_direction, volume, transfer_function, params):
++    # Initialization
++    t = ray_origin
++    accumulated_color = vec3(0.0)
++    accumulated_opacity = 0.0
++    step_size = params.base_step_size
+     
+-    while t < params.t_end and alpha_accum < 1.0 - params.epsilon:
++    # Bounds
++    t_min, t_max = compute_ray_volume_intersection(ray_origin, ray_direction, volume.bounds)
++    
++    while t < t_max and accumulated_opacity < 1.0 - params.epsilon_ert:
+         # 1. Sample
+-        pos = ray_origin + t * ray_direction
+-        s = volume.sample(pos)
++        scalar_value = volume.sample(t)
+         
+-        # 2. Transfer
+-        kappa = transfer_function.opacity(s)
+-        q = transfer_function.color(s)
+-        alpha = 1.0 - exp(-kappa * step_size)
+-        contribution = q * step_size
++        # 2. Transfer (must be delta-t aware)
++        alpha, color_contrib = transfer_function(scalar_value, step_size)
+         
+         # 3. Composite
+-        color += (1.0 - alpha_accum) * contribution
+-        alpha_accum += (1.0 - alpha_accum) * alpha
++        weight = (1.0 - accumulated_opacity) * alpha
++        accumulated_color += weight * color_contrib
++        accumulated_opacity += weight
+         
+-        # 4. Adapt
+-        # Child-specific metric computation (e.g., gradient, variance, distance)
+-        metric = volume.compute_adaptation_metric(pos, s) 
+-        # Child-specific adaptation function bounded by min/max
+-        target_step = params.adapt_function(metric)
+-        step_size = max(params.min_step, min(params.max_step, target_step))
++        # 4. Adapt Step Size
++        # Example: Gradient-driven adaptation
++        # Compute gradient magnitude at current position
++        grad_mag = volume.compute_gradient_magnitude(t)
+         
++        # Adjust step size inversely proportional to gradient magnitude
++        # Clamp to min/max bounds
++        if grad_mag > params.gradient_threshold:
++            step_size = max(params.min_step_size, step_size * params.refine_factor)
++        else:
++            step_size = min(params.max_step_size, step_size * params.coarsen_factor)
++            
+         # 5. Advance
+         t += step_size
+         
+-    return color, alpha_accum
++    return accumulated_color
+ ```
++
++**Parameters:**
++*   **Base Step Size ($\Delta t_0$):** Initial sampling interval. Often related to voxel size .
++*   **Min/Max Step Size ($\Delta t_{min}, \Delta t_{max}$):** Bounds to prevent aliasing or excessive skipping .
++*   **Gradient Threshold:** Value distinguishing high-detail from low-detail regions .
++*   **Epsilon ($\epsilon$):** Threshold for Early Ray Termination, typically $0.01$ to $0.05$ .
++
++**Edge Cases and Pitfalls:**
++*   **Brightness Consistency:** Variable step sizes change the integration interval. Transfer functions must account for $\Delta t$ (e.g., using pre-integrated tables or $\Delta t$-aware functions) to avoid brightness artifacts .
++*   **GPU Divergence:** Fully continuous adaptive step sizes cause thread divergence in SIMD architectures. Mitigation strategies include using discrete step sizes (e.g., two rates) or checking termination at coarse boundaries (e.g., brick level) .
++*   **Missed Intersections:** Large steps may skip thin structures. Ensure $\Delta t$ is small enough relative to the local gradient or use bounding techniques .
+ 
+ ## Subtopics
+ 
+ ### [Adaptive Sampling](1385-adaptive-sampling.md)
+-Dynamically adjusts $\Delta t$ based on local metrics like gradient magnitude or opacity variance. Sets itself apart by using continuous or semi-continuous adaptation per sample. Choose when data has high-frequency details requiring precise sampling.
++The foundational strategy for varying sampling rates based on local metrics like gradient or opacity. It sets itself apart by providing the general framework upon which specific implementations like sparse grids or error-based stopping are built.
+ 
+ ### [Adaptive Sampling Step with Early Ray Termination](4573-adaptive-sampling-step-with-early-ray-termination.md)
+-Decreases sampling frequency based on eye-distance for distant data and checks termination at brick boundaries. Sets itself apart by optimizing for distant viewing and reducing GPU branching overhead. Choose for large, distant volumetric datasets.
++Optimizes distant data rendering by linking step size to eye-distance and performing opacity checks at the brick level to mitigate GPU branching overhead.
+ 
+ ### [Adaptive Sampling with Uniform Fallback](4816-adaptive-sampling-with-uniform-fallback.md)
+-Combines adaptive sampling with a deterministic uniform sampling backup for rays with insufficient samples. Sets itself apart by guaranteeing minimum coverage to prevent noise in sparse regions. Choose when adaptive estimators are unreliable.
++Combines adaptive estimation with a uniform fallback for rays that receive too few samples, ensuring robustness at the cost of potential redundancy in empty space.
+ 
+ ### [Adaptive Sampling for Interaction](5643-adaptive-sampling-for-interaction.md)
+-Adjusts step size based on user interaction state (interacting vs. idle) rather than data features. Sets itself apart by prioritizing framerate during interaction and quality after. Choose for interactive visualization applications.
++Optimizes for temporal interactivity by lowering sampling rates during camera manipulation and restoring high quality after interaction ceases.
+ 
+ ### [Loss-based Adaptive Sampling](6928-loss-based-adaptive-sampling.md)
+-Allocates samples to image regions with higher rendering loss (gradient/pixel loss) using an 8x8 grid. Sets itself apart by using coarse spatial loss estimation for training optimization. Choose for NeRF training or optimization pipelines.
++Allocates samples to image regions with higher training loss, operating on a static grid partition rather than per-ray metrics.
+ 
+ ### [Adaptive Sampling Rate Control](8896-adaptive-sampling-rate-control.md)
+-Controls global or viewport-relative sampling density via a `dt_scale` parameter or per-axis rates. Sets itself apart by providing coarse, user-controllable quality levels rather than fine-grained data-driven adaptation. Choose for performance tuning and anisotropic data.
++Manages sampling density via a global or viewport-based multiplier to balance performance and quality, particularly for anisotropic data.
+ 
+ ### [Adaptive Preintegration Termination Criteria](9804-adaptive-preintegration-termination-criteria.md)
+-Recursively subdivides ray segments based on the error between coarse and fine preintegration approximations. Sets itself apart by using error estimation for termination rather than opacity thresholds. Choose for high-quality rendering with preintegration.
++Uses recursive subdivision and preintegration tables to stop refinement when the error in the volume integral approximation is below a threshold.
+ 
+ ### [Ray-Adaptive Supersegment Generation](22985-ray-adaptive-supersegment-generation.md)
+-Automatically determines a sensitivity parameter $\gamma$ per ray to limit the number of supersegments $N_S$. Sets itself apart by using a bisection search to guarantee a maximum segment count. Choose for rendering with supersegment-based acceleration structures.
++Automatically determines the sensitivity parameter $\gamma$ for supersegment termination per ray, ensuring a maximum number of supersegments without manual tuning.
+ 
+ ## Background
+-The concept of adaptive ray marching originated in the early days of volume rendering to address the high computational cost of uniform sampling [G]. Early works highlighted that uniform sampling was inefficient for homogeneous regions and insufficient for sharp boundaries [G]. The introduction of pre-integrated transfer functions allowed for brightness-consistent variable step sizes [G]. Subsequent developments focused on mitigating GPU divergence through discrete step sizes and brick-level termination checks [G]. The family has expanded to include interaction-aware strategies and loss-based methods for neural rendering [G].
++Not given in the sources.
++
++## Sources

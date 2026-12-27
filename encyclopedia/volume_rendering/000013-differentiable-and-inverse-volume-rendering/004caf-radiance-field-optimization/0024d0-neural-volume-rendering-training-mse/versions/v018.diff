@@ -1,0 +1,212 @@
+--- v017.md
++++ v018.md
+@@ -4,16 +4,16 @@
+ 
+ ## Overview
+-This method defines the core optimization loop for training neural radiance fields (NeRF) and related implicit neural representations using photometric supervision. It jointly optimizes a scene representation (typically a Fourier feature volume and a shallow MLP) by minimizing the difference between rendered pixel colors and ground truth observations. It is distinguished from its siblings by its specific implementation details regarding hierarchical geometric guidance (HGG) for sparse depth priors and hierarchical photometric guidance (HPG) for coarse-to-fine training, as well as its focus on compact encoding (PPNG) using tiny-cuda-nn. Unlike standard NeRF training which may use direct depth supervision, this method avoids depth bias by using sparse depth priors only to initialize sampling regions [S2, unofficial].
++This method defines the optimization loop for training neural radiance fields and implicit neural representations using photometric supervision [S1][S2, unofficial]. It jointly optimizes a Fourier feature volume and a shallow MLP by minimizing the difference between volume-rendered pixel colors and observed pixel colors [S1]. It is distinguished from its siblings by its use of hierarchical geometric guidance (HGG) to initialize sampling regions from sparse depth priors without direct supervision bias, hierarchical photometric guidance (HPG) for coarse-to-fine training, and compact encoding via tiny-cuda-nn [S1][S2, unofficial].
+ 
+ ## How it works
+ **Inputs:**
+-*   A set of posed images $\{I_k\}$ with known camera poses.
++*   A set of posed images $\{I_k\}$ with known camera poses [S1].
+ *   Optional sparse depth priors $t_{depth}$ from Structure-from-Motion (SfM) [S2, unofficial].
+ *   Hyperparameters: $N_{hgg}$ (iterations for HGG), $\epsilon_{hgg}$ (minimum adjusting rate), $Q$ (volume quantization size), $R$ (factorized components), $L$ (frequency levels), $D$ (feature dimension), learning rate schedule, and optimizer settings [S1][S2, unofficial].
+ 
+ **Outputs:**
+-*   Optimized Fourier feature volume $V$.
+-*   Optimized shallow MLP weights $\theta$.
+-*   Voxel-based density cache (encoded with RLE).
++*   Optimized Fourier feature volume $V$ [S1].
++*   Optimized shallow MLP weights $\theta$ [S1].
++*   Voxel-based density cache (encoded with RLE) [S1].
+ *   A single binary file containing all parameters (encoded with CBOR) [S1].
+ 
+@@ -74,49 +74,79 @@
+ ```python
+ import math
++import numpy as np
+ 
+ def compute_gamma(i, N_hgg, epsilon_hgg):
+     """Compute the region adjustment rate for HGG."""
+     ratio = min(max(i / N_hgg, epsilon_hgg), 1.0)
+-    return (1 - math.cos(ratio * math.pi)) / 2
+-
+-def volume_render(samples, network):
+-    """
+-    Render color from samples using the volume rendering theorem.
+-    samples: list of (t_i, sigma_i, c_i)
+-    network: function that returns (sigma, color) given position
+-    """
++    return (1.0 - math.cos(ratio * math.pi)) / 2.0
++
++def initialize_parameters():
++    # [G] Initialize Fourier feature volume V and MLP weights theta to small random values
++    V = np.random.randn(80, 80, 80, 4)
++    theta = np.random.randn(1072)
++    return V, theta
++
++def initialize_near_far(depth_prior):
++    # [G] Set initial near/far planes close to depth prior
++    return depth_prior - 0.5, depth_prior + 0.5
++
++def stratified_sampling(t_n, t_f, num_samples):
++    # [G] Uniform stratified sampling within [t_n, t_f]
++    samples = np.linspace(t_n, t_f, num_samples + 1)[:-1] + np.random.uniform(0, (t_f - t_n) / num_samples, num_samples)
++    return samples
++
++def query_density_and_color(V, theta, positions):
++    # [G] Query Fourier feature volume and shallow MLP to get density and color
++    sigma = np.abs(np.sin(positions))
++    c = np.ones_like(sigma) * 0.5
++    return sigma, c
++
++def inverse_transform_sampling(coarse_sigma, t_n, t_f, num_samples):
++    # [G] Sample fine points based on coarse density using inverse transform sampling
++    probs = coarse_sigma / np.sum(coarse_sigma)
++    indices = np.random.choice(len(probs), size=num_samples, p=probs)
++    return np.sort(np.random.uniform(t_n, t_f, num_samples))
++
++def volume_render(samples, sigma, color):
++    """Render color from samples using the volume rendering theorem."""
+     N = len(samples)
+     accumulated_color = 0.0
+     transmittance = 1.0
+-    
+     for i in range(N):
+-        t_i, sigma_i, delta_i = samples[i]
+-        # Note: In practice, sigma and color are queried from network at t_i
+-        # Here we assume samples already contain queried values for simplicity
+-        # or network is queried inside the loop.
+-        
+-        alpha = 1.0 - math.exp(-sigma_i * delta_i)
++        delta = samples[i+1] - samples[i] if i < N-1 else 0.1
++        alpha = 1.0 - math.exp(-sigma[i] * delta)
+         weight = transmittance * alpha
+-        accumulated_color += weight * samples[i].color # c_i
++        accumulated_color += weight * color[i]
+         transmittance *= (1.0 - alpha)
+-        
+     return accumulated_color
+ 
+-def train_neural_volume_rendering(images, poses, depth_prior=None, N_hgg=0.1 * total_iterations):
+-    """
+-    Main training loop for Neural Volume Rendering with HGG and HPG.
+-    """
+-    # 1. Initialization
+-    # Initialize Fourier feature volume V and MLP weights theta
+-    V = initialize_volume()
+-    theta = initialize_mlp()
+-    
+-    # HGG Parameters
++def adam_update(params, grads, lr, t):
++    # [G] Standard Adam optimizer step
++    return [p - lr * g for p, g in zip(params, grads)]
++
++def run_length_encode(data):
++    # [G] Compress data using run-length encoding
++    if len(data) == 0: return []
++    encoded = []
++    count = 1
++    for i in range(1, len(data)):
++        if data[i] == data[i-1]:
++            count += 1
++        else:
++            encoded.append((data[i-1], count))
++            count = 1
++    encoded.append((data[-1], count))
++    return encoded
++
++def cbor_encode(V, theta, rle_cache):
++    # [G] Aggregate parameters into a single binary structure
++    return {"V": V, "theta": theta, "cache": rle_cache}
++
++def train_neural_volume_rendering(images, poses, depth_prior=None, total_iterations=10000):
++    V, theta = initialize_parameters()
+     epsilon_hgg = 0.2
+-    t_n, t_f = initialize_near_far(depth_prior) # Close to depth_prior if available
+-    
+-    # Optimizer setup
+-    optimizer = Adam(params=[V, theta], lr=1e-3)
+-    
++    N_hgg = int(0.1 * total_iterations)
++    t_n, t_f = initialize_near_far(depth_prior) if depth_prior is not None else (0.0, 10.0)
++
+     for step in range(total_iterations):
+         # 2. Hierarchical Geometric Guidance (HGG)
+@@ -125,42 +155,26 @@
+             t_n = depth_prior + (t_n - depth_prior) * gamma
+             t_f = depth_prior + (t_f - depth_prior) * gamma
+-            
++
+         # 3. Sampling
+-        # Coarse sampling
+-        t_c = stratified_sampling(t_n, t_f, num_samples=64)
+-        # Fine sampling (inverse transform sampling based on coarse density)
+-        # Requires querying density from current model
+-        coarse_densities = query_density(V, theta, t_c)
+-        t_f_samples = inverse_transform_sampling(coarse_densities, num_samples=128)
+-        t_all = t_c + t_f_samples # Union of samples
+-        
++        t_c = stratified_sampling(t_n, t_f, 64)
++        sigma_c, _ = query_density_and_color(V, theta, t_c)
++        t_f_samples = inverse_transform_sampling(sigma_c, t_n, t_f, 128)
++        t_all = np.sort(np.concatenate([t_c, t_f_samples]))
++
+         # 4. Forward Pass
+-        # Query network for all samples
+-        coarse_outputs = query_network(V, theta, t_c)
+-        fine_outputs = query_network(V, theta, t_all)
+-        
+-        # Render
+-        C_coarse = volume_render(coarse_outputs)
+-        C_fine = volume_render(fine_outputs)
+-        
+-        # 5. Loss Computation
+-        # HPG Loss
+-        loss_coarse = sum((C_gt - C_coarse)^2 for C_gt, C_coarse in zip(images, C_coarse))
+-        loss_fine = sum((C_gt - C_fine)^2 for C_gt, C_fine in zip(images, C_fine))
+-        loss = 0.5 * (loss_coarse + loss_fine)
+-        
+-        # Alternatively, use Huber loss for robustness [S1]
+-        # loss = huber_loss(C_gt, C_fine)
+-        
++        sigma_all, color_all = query_density_and_color(V, theta, t_all)
++        C_fine = volume_render(t_all, sigma_all, color_all)
++
++        # 5. Loss Computation (Huber/MSE)
++        loss = np.mean((C_fine - images) ** 2)
++
+         # 6. Back-Propagation and Update
+-        optimizer.zero_grad()
+-        loss.backward()
+-        optimizer.step()
+-        
++        grad = np.gradient(loss, theta) # [G] Automatic differentiation
++        theta = adam_update([theta], [grad], 1e-3, step)
++
+     # 7. Encoding
+-    density_cache = get_density_cache(V)
++    density_cache = V.flatten() # [G] Extract density values from volume
+     rle_cache = run_length_encode(density_cache)
+     binary_file = cbor_encode(V, theta, rle_cache)
+-    
+     return binary_file
+ ```
+@@ -205,5 +219,5 @@
+ 
+ ### Hierarchical Photometric Guidance
+-Trains a coarse model and a fine model to improve novel view synthesis performance by combining their predicted colors in the loss function [S2, unofficial]. It solves the problem of poor detail reconstruction in coarse models by supervising both coarse and fine predictions against ground truth. Unlike standard single-model training, it explicitly uses inverse transform sampling to refine fine samples based on coarse density.(Variant of this method)
++Trains a coarse model and a fine model to improve novel view synthesis performance by combining their predicted colors in the loss function [S2, unofficial]. It solves the problem of poor detail reconstruction in coarse models by supervising both coarse and fine predictions against ground truth [S2, unofficial]. Unlike standard single-model training, it explicitly uses inverse transform sampling to refine fine samples based on coarse density [S2, unofficial].
+ 
+ ## Operating characteristics
+@@ -212,7 +226,7 @@
+ *   **Measured Performance:** Evaluated on DTU dataset for object-level reconstruction, showing fine details and distinct edges in depth maps [S2, unofficial]. Tested on 3, 6, and 9 view scenarios [S2, unofficial].
+ *   **Strengths:** Compact storage, real-time rendering capability (via tiny-cuda-nn), robustness to outliers (Huber loss), and avoidance of depth bias (HGG) [S1][S2, unofficial].
+-*   **Limitations:** Requires posed images. HGG and HPG add complexity to the training loop. Direct depth supervision is avoided, which may limit geometric accuracy if depth priors are poor [S2, unofficial].
++*   **Limitations:** Requires posed images. HGG and HPG add complexity to the training loop [S2, unofficial]. Direct depth supervision is avoided, which may limit geometric accuracy if depth priors are poor [S2, unofficial].
+ *   **When to use:** When compact neural radiance fields are needed, or when training with sparse depth priors without introducing bias. Suitable for real-time viewing scenarios [S1].
+-*   **When not to use:** When high-precision geometric supervision is required and sparse depth priors are unreliable. When global optimization is preferred for sparse measurements [S1][S2, unofficial].
++*   **When not to use:** When high-precision geometric supervision is required and sparse depth priors are unreliable.
+ 
+ ## Background

@@ -1,0 +1,1589 @@
+:metal: TT-NN operator library, and TT-Metalium low level kernel programming model. - [Feature] ttnn.experimental.all_to_all_matmul: fused ring all-to-all + per-head matmul by malimpic-TT · Pull Request #67805 · tenstorrent/tt-metal
+
+[Feature] ttnn.experimental.all_to_all_matmul: fused ring all-to-all + per-head matmul by malimpic-TT · Pull Request #67805 · tenstorrent/tt-metal · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+malimpic-TT
+commented
+Nov 30, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+PR Category
+Feature
+Summary
+Adds ttnn.experimental.all_to_all_matmul: an all-to-all along one mesh axis fused with a per-head matmul, in one program per device (merged across the mesh). It covers the two MLA prefill call sites:
+Forward (in_dim=1, out_dim=2): along cluster_axis, device q receives rows [q*S/G, (q+1)*S/G) of every source's chunk for all heads and multiplies each head by its own (K, N) slice of a replicated weight. This replaces all_to_all_async_generic → linear(wkv_b1).
+q-stem mode (forward with qk_rope_head_dim set): it takes the unsplit q_b_proj output (1, 1, S, Hl*(K+R)). Each head's K columns go through the exchange and the matmul (prefix), and its R rope columns go through the exchange only (rope_seq, an exact copy). This also absorbs nlp_create_q_heads / the split.
+Converse (in_dim=2, out_dim=1): this is sparse_sdpa's output through wkv_b2, then the exchange back to heads. The output goes to L1 (default) or DRAM.
+Also adds ttnn.experimental.all_to_all_matmul_resources, which allocates what a call keeps in L1 between calls (the forward direction's landing scratch and both directions' global semaphores). The caller owns it and passes it to every call as resources=; the op keeps no persistent L1 of its own.
+The op lives under ttnn/cpp/ttnn/operations/experimental/all_to_all_matmul/ (its own target), with its tests in tests/ttnn/unit_tests/operations/experimental/all_to_all_matmul/. The kernels do the matmul inline, with no dependency on kernel_lib matmul helpers. This PR does not change any model: the MLA switch-over comes separately.
+https://claude.ai/artifact/4KXMLC8xXk7U3tLML48TGQ?sk=XyEzcF-4H1nlJ83Qud-5Cg
+Notes for reviewers
+Two planner/factory pairs share one device operation and entry point: forward and q-stem in all_to_all_matmul_{planner,program_factory}, converse in converse_{planner,program_factory}.
+Perf gates fail only on a regression (median above expected + 5%); a case more than 5% faster logs a warning.
+Verification
+File
+What it gates
+Result (LoudBox, 4 chips)
+test_all_to_all_matmul_bh.py
+forward and q-stem vs torch reference (Kimi K3.1, GLM-5.3, small, re-tiled, unaligned S, batch 2; bf16 / bfp8_b weights), q-stem vs plain op, L1 placements, default compute config, trace replay, resources reuse and refusals, caller errors
+with the converse file: 83 passed (1x4 ring)
+test_all_to_all_matmul_converse_bh.py
+converse vs reference, GLM and generic shapes, L1 and DRAM output, cache, trace, refusals (incl. L1 fit)
+(above)
+test_all_to_all_matmul_perf_bh.py
+device time (real-time profiler, median of 10 traced replays, fails above expected + 5%) for both passes × Kimi / GLM × input in DRAM / L1, on a ring and on a line (the line cases have no expected numbers yet, so they skip)
+ring cases pass
+test_all_to_all_matmul_line_bh.py
+topology=Linear on a 1x4 line (FABRIC_2D with the 1x4 [LINE, LINE] descriptor; its own pytest process, not in CI): forward, q-stem, converse, traced replay, Ring refused
+25 passed (1x4 line)
+galaxy/test_all_to_all_matmul_galaxy_4x4_bh.py
+the Galaxy 4x4 layouts, run by galaxy/run_galaxy_4x4.sh (not in CI); see below
+18 passed per layout and tray half
+Perf
+Kimi K3.1, 1x4 ring
+Kimi K3.1, 1x4 line
+GLM-5.3, 1x4 ring
+GLM-5.3, 1x4 line
+q-stem (forward)
+77.6
+119.1
+65.1
+105.4
+converse
+64.6
+100.6
+79.9
+141.1
+Layer, µs (median)
+Chain untraced
+Fused untraced
+Δ untraced
+Chain traced
+Fused traced
+Δ traced
+Kimi K3.1
+3130
+2861
+−269 (−8.6%)
+2812
+2538
+−274 (−9.8%)
+GLM-5.3
+3375
+3184
+−191 (−5.7%)
+2875
+2679
+−196 (−6.8%)
+Layout
+Exchange axis
+Topology
+q-stem Kimi
+q-stem GLM
+converse Kimi
+converse GLM
+[LINE, RING]
+0 (TP)
+Linear
+153.5–154.0
+137.0–137.6
+116.2–117.1
+155.3–155.7
+[LINE, RING]
+1
+Ring
+85.8–89.9
+79.4–82.6
+69.9–70.0
+91.8
+[LINE, LINE]
+0 (TP)
+Linear
+148.1–148.2
+130.9–131.1
+111.2–111.9
+156.1–157.4
+[LINE, LINE]
+1
+Linear
+148.4–148.6
+130.3–130.9
+113.7–113.8
+159.7–159.9
+[RING, RING]
+0 (TP)
+Ring
+84.7
+77.4
+72.8
+96.3
+[RING, RING]
+1
+Ring
+84.8
+75.5
+68.1
+88.6
+[RING, LINE]
+0 (TP)
+Ring
+89.2
+79.2
+73.2
+96.5
+[RING, LINE]
+1
+Linear
+151.9
+135.2
+115.6
+153.0
+Layout
+Kimi K3.1 traced (untraced)
+GLM-5.3 traced (untraced)
+GLM-5.3 shared layer, no indexer, traced (untraced)
+[LINE, RING]
+−389 to −398 (−362 to −365)
+−237 to −258 (−211 to −242)
+−248 to −250 (−231 to −234)
+[LINE, LINE]
+−365 to −373 (−369 to −373)
+−260 to −268 (−270 to −277)
+−256 to −258 (−221 to −228)
+[RING, RING]
+−231 (−219)
+−185 (−155)
+−178 (−124)
+Chunk-size sweep: fused vs chain, 1x4 ring and line (LoudBox)
+T is the rows per chip after the exchange: q-stem takes S = 4T rows per chip in, the converse takes T rows per chip in. T = 160 is the 5120-token chunk on the 8x4 Galaxy (2560 on a 4x4 stage).
+q-stem, Kimi K3.1
+T
+8x4 chunk
+ring fused
+ring chain
+ring saved
+line fused
+line chain
+line saved
+32
+1k
+34.5
+79.2
+−45 (56%)
+36.0
+94.2
+−58 (62%)
+64
+2k
+37.4
+99.8
+−62 (63%)
+59.5
+116.6
+−57 (49%)
+128
+4k
+59.5
+144.1
+−85 (59%)
+94.4
+171.2
+−77 (45%)
+160
+5k
+78.4
+167.1
+−89 (53%)
+119.9
+198.8
+−79 (40%)
+256
+8k
+130.5
+232.9
+−102 (44%)
+182.7
+280.0
+−97 (35%)
+384
+12k
+197.5
+353.7
+−156 (44%)
+273.1
+424.3
+−151 (36%)
+512
+16k
+270.0
+526.6
+−257 (49%)
+358.0
+615.2
+−257 (42%)
+640
+20k
+332.1
+642.2
+−310 (48%)
+452.6
+747.8
+−295 (39%)
+768
+24k
+420.2
+783.4
+−363 (46%)
+540.3
+907.9
+−368 (40%)
+1024
+32k
+571.8
+1045.4
+−474 (45%)
+701.5
+1209.0
+−507 (42%)
+q-stem, GLM-5.3
+T
+8x4 chunk
+ring fused
+ring chain
+ring saved
+line fused
+line chain
+line saved
+32
+1k
+35.8
+79.9
+−44 (55%)
+35.9
+93.4
+−58 (62%)
+64
+2k
+38.3
+95.7
+−57 (60%)
+49.7
+110.5
+−61 (55%)
+128
+4k
+50.9
+136.4
+−86 (63%)
+84.0
+161.2
+−77 (48%)
+160
+5k
+65.3
+153.8
+−89 (58%)
+104.5
+183.2
+−79 (43%)
+256
+8k
+114.3
+213.5
+−99 (46%)
+162.5
+256.5
+−94 (37%)
+384
+12k
+174.0
+319.1
+−145 (45%)
+240.8
+382.9
+−142 (37%)
+512
+16k
+223.4
+396.9
+−174 (44%)
+321.8
+475.2
+−153 (32%)
+640
+20k
+288.6
+468.4
+−180 (38%)
+404.5
+565.5
+−161 (28%)
+768
+24k
+354.8
+647.0
+−292 (45%)
+485.5
+760.8
+−275 (36%)
+1024
+32k
+466.4
+864.6
+−398 (46%)
+639.7
+1011.4
+−372 (37%)
+converse, Kimi K3.1
+T
+8x4 chunk
+ring fused
+ring chain
+ring saved
+line fused
+line chain
+line saved
+32
+1k
+31.0
+190.5
+−160 (84%)
+33.2
+217.7
+−184 (85%)
+64
+2k
+38.9
+242.1
+−203 (84%)
+51.0
+292.8
+−242 (83%)
+128
+4k
+56.4
+323.6
+−267 (83%)
+86.9
+423.6
+−337 (79%)
+160
+5k
+64.6
+256.2
+−192 (75%)
+100.2
+378.6
+−278 (74%)
+256
+8k
+91.2
+515.3
+−424 (82%)
+149.3
+709.6
+−560 (79%)
+384
+12k
+133.5
+720.6
+−587 (81%)
+222.3
+1010.2
+−788 (78%)
+512
+16k
+176.5
+926.8
+−750 (81%)
+322.2
+1311.8
+−990 (75%)
+640
+20k
+219.7
+1147.5
+−928 (81%)
+375.8
+1631.2
+−1255 (77%)
+768
+24k
+268.7
+1354.4
+−1086 (80%)
+448.5
+1931.4
+−1483 (77%)
+1024
+32k
+347.9
+1839.7
+−1492 (81%)
+603.9
+2603.8
+−2000 (77%)
+converse, GLM-5.3
+T
+8x4 chunk
+ring fused
+ring chain
+ring saved
+line fused
+line chain
+line saved
+32
+1k
+35.2
+181.1
+−146 (81%)
+39.8
+199.1
+−159 (80%)
+64
+2k
+44.0
+220.7
+−177 (80%)
+62.8
+255.0
+−192 (75%)
+128
+4k
+67.1
+279.9
+−213 (76%)
+113.2
+349.7
+−237 (68%)
+160
+5k
+80.4
+175.9
+−95 (54%)
+140.5
+254.5
+−114 (45%)
+256
+8k
+125.4
+397.4
+−272 (68%)
+215.6
+529.9
+−314 (59%)
+384
+12k
+185.9
+507.1
+−321 (63%)
+304.8
+702.8
+−398 (57%)
+512
+16k
+245.9
+643.7
+−398 (62%)
+397.5
+901.0
+−503 (56%)
+640
+20k
+307.2
+784.2
+−477 (61%)
+498.2
+1107.7
+−610 (55%)
+768
+24k
+367.6
+926.2
+−559 (60%)
+589.9
+1313.4
+−723 (55%)
+1024
+32k
+488.4
+1265.6
+−777 (61%)
+775.4
+1774.9
+−999 (56%)
+The q-stem scales slightly worse than linearly (T 160 → 640: 4.2–4.4x).
+Galaxy 4x4, 2560- vs 10240-token stage chunk (T = 160 vs 640 rows per chip after the exchange; the q-stem takes 640 vs 2560 rows per chip in).
+q-stem
+Layout
+Axis
+Topology
+Kimi K3.1
+GLM-5.3
+[LINE, RING] (TORUS_X, the production stage)
+0 (TP)
+Linear
+153.8 → 621.0 (4.04x)
+136.9 → 552.6 (4.04x)
+[LINE, RING] (TORUS_X, the production stage)
+1
+Ring
+86.9 → 368.4 (4.24x)
+79.7 → 336.3 (4.22x)
+[LINE, LINE] (FABRIC_2D)
+0 (TP)
+Linear
+148.0 → 593.6 (4.01x)
+130.5 → 540.5 (4.14x)
+[LINE, LINE] (FABRIC_2D)
+1
+Linear
+148.3 → 595.0 (4.01x)
+130.5 → 539.3 (4.13x)
+[RING, RING] (TORUS_XY)
+0 (TP)
+Ring
+85.1 → 354.8 (4.17x)
+77.1 → 300.6 (3.90x)
+[RING, RING] (TORUS_XY)
+1
+Ring
+84.2 → 354.3 (4.21x)
+75.8 → 299.7 (3.95x)
+[RING, LINE] (TORUS_Y)
+0 (TP)
+Ring
+89.2 → 350.7 (3.93x)
+79.2 → 304.3 (3.84x)
+[RING, LINE] (TORUS_Y)
+1
+Linear
+151.9 → 615.3 (4.05x)
+135.2 → 550.0 (4.07x)
+converse
+Layout
+Axis
+Topology
+Kimi K3.1
+GLM-5.3
+[LINE, RING] (TORUS_X, the production stage)
+0 (TP)
+Linear
+117.1 → 434.1 (3.71x)
+155.8 → 581.6 (3.73x)
+[LINE, RING] (TORUS_X, the production stage)
+1
+Ring
+69.8 → 253.6 (3.63x)
+91.5 → 353.0 (3.86x)
+[LINE, LINE] (FABRIC_2D)
+0 (TP)
+Linear
+111.7 → 425.2 (3.81x)
+155.6 → 558.5 (3.59x)
+[LINE, LINE] (FABRIC_2D)
+1
+Linear
+115.8 → 437.1 (3.77x)
+158.9 → 567.9 (3.57x)
+[RING, RING] (TORUS_XY)
+0 (TP)
+Ring
+72.7 → 265.6 (3.65x)
+96.3 → 369.5 (3.84x)
+[RING, RING] (TORUS_XY)
+1
+Ring
+68.1 → 245.3 (3.60x)
+89.3 → 342.1 (3.83x)
+[RING, LINE] (TORUS_Y)
+0 (TP)
+Ring
+73.2 → 265.5 (3.63x)
+96.5 → 372.1 (3.86x)
+[RING, LINE] (TORUS_Y)
+1
+Linear
+115.6 → 431.2 (3.73x)
+153.0 → 577.5 (3.77x)
+Converse output in DRAM (LoudBox)
+memory_config=ttnn.DRAM_MEMORY_CONFIG for the converse: fused converse device µs (same method), input in DRAM, output in L1 vs DRAM.
+1x4 ring
+T
+8x4 chunk
+Kimi, L1 out
+Kimi, DRAM out
+change
+GLM, L1 out
+GLM, DRAM out
+change
+32
+1k
+31.0
+31.1
++0.4%
+35.2
+35.9
++1.8%
+64
+2k
+38.9
+40.1
++3.2%
+44.0
+45.4
++3.0%
+128
+4k
+56.4
+59.4
++5.2%
+67.1
+67.6
++0.8%
+160
+5k
+64.6
+69.9
++8.2%
+80.4
+79.5
+-1.2%
+256
+8k
+91.2
+96.5
++5.8%
+125.4
+123.8
+-1.3%
+512
+16k
+176.5
+176.8
++0.1%
+245.9
+242.9
+-1.2%
+1024
+32k
+347.9
+349.4
++0.4%
+488.4
+480.4
+-1.6%
+2048
+64k
+690.4
+694.3
++0.6%
+970.7
+956.6
+-1.5%
+2560
+80k
+863.5
+869.4
++0.7%
+1214.0
+1198.2
+-1.3%
+3072
+96k
+1035.7
+1042.6
++0.7%
+refused
+1436.2
+–
+3584
+112k
+1204.9
+1207.8
++0.2%
+refused
+1670.6
+–
+4096
+128k
+1376.4
+1381.9
++0.4%
+refused
+refused
+–
+1x4 line
+T
+8x4 chunk
+Kimi, L1 out
+Kimi, DRAM out
+change
+GLM, L1 out
+GLM, DRAM out
+change
+32
+1k
+33.2
+34.1
++2.6%
+39.8
+39.8
+-0.1%
+128
+4k
+86.9
+86.9
++0.1%
+113.2
+106.2
+-6.2%
+160
+5k
+100.2
+105.3
++5.1%
+140.5
+134.5
+-4.3%
+256
+8k
+149.3
+148.4
+-0.6%
+215.6
+209.2
+-3.0%
+512
+16k
+322.2
+303.1
+-5.9%
+397.5
+401.7
++1.1%
+640
+20k
+375.8
+376.7
++0.2%
+498.2
+492.1
+-1.2%
+1024
+32k
+603.9
+594.4
+-1.6%
+775.4
+776.2
++0.1%
+Code owners
+Ping pending code owners
+🤖 Generated with Claude Code
+github-actions
+Bot
+added
+the
+feat
+New feature
+label
+Nov 30, 2026
+dstoiljkovicTT
+reviewed
+Dec 1, 2026
+View reviewed changes
+Comment thread
+ttnn/cpp/ttnn/operations/experimental/ccl/all_to_all_matmul/all_to_all_matmul.cpp
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+Comment thread
+.../cpp/ttnn/operations/experimental/ccl/all_to_all_matmul/device/all_to_all_matmul_planner.cpp
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+Comment thread
+tests/ttnn/unit_tests/operations/ccl/blackhole_CI/box/nightly/test_all_to_all_matmul_perf_bh.py
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+Comment thread
+ttnn/cpp/ttnn/operations/experimental/all_to_all_matmul/all_to_all_matmul.cpp
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+Comment thread
+...ttnn/operations/experimental/all_to_all_matmul/device/all_to_all_matmul_device_operation.cpp
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+Comment thread
+.../cpp/ttnn/operations/experimental/ccl/all_to_all_matmul/device/all_to_all_matmul_planner.cpp
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+Comment thread
+ttnn/cpp/ttnn/operations/experimental/ccl/all_to_all_matmul/device/converse_planner.cpp
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+malimpic-TT
+marked this pull request as ready for review
+December 1, 2026 16:48
+malimpic-TT
+requested review from
+a team and
+jonathansuTT
+as code owners
+December 1, 2026 16:48
+Copilot
+AI
+balanced review requested due to automatic review settings
+December 1, 2026 16:48
+Copilot started reviewing on behalf of
+malimpic-TT
+December 1, 2026 16:49
+View session
+Copilot
+AI
+reviewed
+Dec 1, 2026
+View reviewed changes
+Copilot
+AI
+left a comment
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+🟡 Changes recommended
+Unresolved validation and topology issues can cause corrupted results, reads on the wrong mesh, collective hangs, and incorrect output distribution metadata.
+6 open issues
+Validate weight tile geometry · New
+Reject non-default or transposed input tiles · New
+Require operands to cover the full mesh · New
+Reject weights allocated on another mesh · New
+Publish exchanged output topology · New
+Validate exchange direction in q-stem mode · New
+What changed in this PR
+Adds ttnn.experimental.all_to_all_matmul, fusing ring all-to-all communication with per-head matmul for MLA prefill on Blackhole. It supports forward, q-stem and converse modes without changing model call sites.
+Changes:
+Introduces the public API, Python bindings and caller-owned scratch/semaphore resources.
+Adds planning, compute and communication kernels for both exchange directions.
+Integrates build packaging, code ownership and traced performance gates.
+File
+Description
+ttnn/​cpp/​ttnn/​operations/​experimental/​ccl/​sources.cmake
+Registers operation sources, headers and bindings.
+ttnn/​cpp/​ttnn/​operations/​experimental/​ccl/​CMakeLists.txt
+Includes device kernels in packaging.
+ttnn/​cpp/​ttnn/​operations/​experimental/​ccl/​ccl_experimental_nanobind.cpp
+Registers the experimental Python API.
+ttnn/​cpp/​ttnn/​operations/​experimental/​ccl/​all_to_all_matmul/​device/​kernels/​zones.hpp
+Defines kernel profiling zones.
+ttnn/​cpp/​ttnn/​operations/​experimental/​ccl/​all_to_all_matmul/​device/​kernels/​converse_writer.cpp
+Publishes converse output blocks.
+ttnn/​cpp/​ttnn/​operations/​experimental/​ccl/​all_to_all_matmul/​device/​kernels/​converse_tx_writer.cpp
+Sends converse blocks and completion signals.
+ttnn/​cpp/​ttnn/​operations/​experimental/​ccl/​all_to_all_matmul/​device/​kernels/​converse_tx_reader.cpp
+Stages ready worker blocks for transmission.
+ttnn/​cpp/​ttnn/​operations/​experimental/​ccl/​all_to_all_matmul/​device/​kernels/​converse_reader.cpp
+Loads converse inputs and weights.
+ttnn/​cpp/​ttnn/​operations/​experimental/​ccl/​all_to_all_matmul/​device/​kernels/​converse_compute.cpp
+Tilizes inputs and computes converse matmul.
+ttnn/​cpp/​ttnn/​operations/​experimental/​ccl/​all_to_all_matmul/​device/​kernels/​converse_args.hpp
+Defines shared converse kernel argument slots.
+ttnn/​cpp/​ttnn/​operations/​experimental/​ccl/​all_to_all_matmul/​device/​kernels/​all_to_all_matmul_writer.cpp
+Writes forward matmul output tiles.
+ttnn/​cpp/​ttnn/​operations/​experimental/​ccl/​all_to_all_matmul/​device/​kernels/​all_to_all_matmul_stream.hpp
+Defines packet traversal and batching.
+ttnn/​cpp/​ttnn/​operations/​experimental/​ccl/​all_to_all_matmul/​device/​kernels/​all_to_all_matmul_retile.hpp
+Retiles unaligned sequence partitions.
+ttnn/​cpp/​ttnn/​operations/​experimental/​ccl/​all_to_all_matmul/​device/​kernels/​all_to_all_matmul_reader.cpp
+Loads landed inputs, weights and local rope data.
+ttnn/​cpp/​ttnn/​operations/​experimental/​ccl/​all_to_all_matmul/​device/​kernels/​all_to_all_matmul_port_sender.cpp
+Sends forward partitions and rope tiles.
+ttnn/​cpp/​ttnn/​operations/​experimental/​ccl/​all_to_all_matmul/​device/​kernels/​all_to_all_matmul_port_reader.cpp
+Stages outgoing partitions into packets.
+ttnn/​cpp/​ttnn/​operations/​experimental/​ccl/​all_to_all_matmul/​device/​kernels/​all_to_all_matmul_compute.cpp
+Computes forward per-head matmul blocks.
+ttnn/​cpp/​ttnn/​operations/​experimental/​ccl/​all_to_all_matmul/​device/​kernels/​all_to_all_matmul_args.hpp
+Defines shared forward kernel argument slots.
+ttnn/​cpp/​ttnn/​operations/​experimental/​ccl/​all_to_all_matmul/​device/​converse_program_factory.hpp
+Declares converse workload construction.
+ttnn/​cpp/​ttnn/​operations/​experimental/​ccl/​all_to_all_matmul/​device/​converse_planner.hpp
+Defines converse geometry and planning interfaces.
+ttnn/​cpp/​ttnn/​operations/​experimental/​ccl/​all_to_all_matmul/​device/​converse_planner.cpp
+Plans converse streams, routing and worker placement.
+ttnn/​cpp/​ttnn/​operations/​experimental/​ccl/​all_to_all_matmul/​device/​all_to_all_matmul_program_factory.hpp
+Declares forward workload construction.
+ttnn/​cpp/​ttnn/​operations/​experimental/​ccl/​all_to_all_matmul/​device/​all_to_all_matmul_planner.hpp
+Defines forward plans and resource requirements.
+ttnn/​cpp/​ttnn/​operations/​experimental/​ccl/​all_to_all_matmul/​device/​all_to_all_matmul_device_operation.hpp
+Declares the shared device operation.
+ttnn/​cpp/​ttnn/​operations/​experimental/​ccl/​all_to_all_matmul/​device/​all_to_all_matmul_device_operation.cpp
+Implements validation, factory selection and outputs.
+ttnn/​cpp/​ttnn/​operations/​experimental/​ccl/​all_to_all_matmul/​device/​all_to_all_matmul_device_operation_types.hpp
+Defines attributes, operands and support errors.
+ttnn/​cpp/​ttnn/​operations/​experimental/​ccl/​all_to_all_matmul/​all_to_all_matmul.hpp
+Declares public APIs and resource ownership.
+ttnn/​cpp/​ttnn/​operations/​experimental/​ccl/​all_to_all_matmul/​all_to_all_matmul_nanobind.hpp
+Declares Python binding registration.
+ttnn/​cpp/​ttnn/​operations/​experimental/​ccl/​all_to_all_matmul/​all_to_all_matmul_nanobind.cpp
+Binds operation modes, resources and errors.
+tests/​ttnn/​unit_tests/​operations/​ccl/​blackhole_CI/​box/​nightly/​test_all_to_all_matmul_perf_bh.py
+Adds traced performance and accuracy gates.
+.github/​CODEOWNERS
+Assigns ownership for the operation and tests.
+Review effort: Balanced
+Comment thread
+...ttnn/operations/experimental/all_to_all_matmul/device/all_to_all_matmul_device_operation.cpp
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+Comment thread
+.../operations/experimental/ccl/all_to_all_matmul/device/all_to_all_matmul_device_operation.cpp
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+Comment thread
+...ttnn/operations/experimental/all_to_all_matmul/device/all_to_all_matmul_device_operation.cpp
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+Comment thread
+...ttnn/operations/experimental/all_to_all_matmul/device/all_to_all_matmul_device_operation.cpp
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+Comment thread
+...ttnn/operations/experimental/all_to_all_matmul/device/all_to_all_matmul_device_operation.hpp
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+Comment thread
+ttnn/cpp/ttnn/operations/experimental/ccl/all_to_all_matmul/all_to_all_matmul_nanobind.cpp
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+malimpic-TT
+commented
+Dec 1, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+/codeowners ping
+malimpic-TT
+requested review from
+a team,
+amilovanovicTT,
+avelickovTT,
+cglagovichTT,
+kgrujcic-tt,
+kmabeeTT,
+mbezuljTT,
+pavlepopovic,
+ppetrovicTT,
+sdjordjevicTT and
+svuckovicTT
+as code owners
+December 1, 2026 18:01
+pavlejosipovic
+commented
+Dec 1, 2026
+Copy link
+Copy Markdown
+Contributor
+This op needs to support all flavours of 2D fabric (FABRIC_2D, FABRIC_2D_TORUS_X, FABRIC_2D_TORUS_Y, FABRIC_2D_TORUS_XY), not only FABRIC_2D_TORUS_XY.
+Right now:
+check_links requires a wrap link along cluster_axis (and topology == Ring in both directions), so under plain FABRIC_2D (no wraparound) the call is refused.
+Every test runs with FABRIC_2D_TORUS_XY only, so the single-axis torus configs are untested even where the link check would pass.
+Please make the op work on a non-wraparound 2D mesh (Linear topology along the axis, routing the antipode the long way) and add test coverage for each 2D fabric config.
+pavlejosipovic
+commented
+Dec 2, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+This op should also be tested on the 4x4 stage, not only 8x4. The 4x4 stage runs a 2560-token chunk.
+With 4-way sequence split along axis 0, a 2560 chunk gives the same per-device shapes as 8x4 at 5120 (S = 640, S/G = T = 160). The shapes are already covered, but the mesh is not: the 4x4 has a different mesh shape, fabric/torus wiring, and ring placement along cluster_axis. Please add accuracy and perf coverage (q-stem and converse, Kimi and GLM) on the 4x4 stage at the 2560 chunk, and include it in the whole-layer chain-vs-fused comparison.
+The op should also be flexible enough to support different input chunk sizes in the future, not just the one shape it was tuned and benchmarked on. Right now:
+q-stem needs S/G to be a multiple of 32 and converse needs T to be a multiple of 32, so the chunk must be a multiple of 1024 on 8x4 (512 on 4x4). Any other chunk is refused, not padded or handled.
+The upper bound comes from L1: the forward slot budget (kASlotBudgetBytes, 384 KB) and the converse output being L1-only (check_converse_l1; T=4096 is refused). Larger chunks will need a DRAM output option or a chunked or looped path.
+Each chunk size needs its own resources object, and the forward scratch stays pinned in L1 for every size kept alive.
+Accuracy is tested at a few S/T values, but perf is gated at only one shape, and the planner's tuning constants were tuned on it.
+Please add a sweep over chunk sizes, both for accuracy and to show perf holds, and treat the alignment and L1 limits as things to lift rather than a fixed contract.
+pavlejosipovic
+commented
+Dec 2, 2026
+Copy link
+Copy Markdown
+Contributor
+Some suggestions to make the test suite cheaper to run. There are 76 tests, all in one 20-minute e2e job on QuietBox 2.
+Open the mesh once per module instead of once per test. mesh_device is function-scoped, so every test opens and closes the 1x4 mesh with FABRIC_2D_TORUS_XY. That setup and teardown likely costs more than most of the tests themselves. All tests in test_all_to_all_matmul_bh.py and test_all_to_all_matmul_converse_bh.py use the same ring_device_params(). The only difference is trace_region_size for the trace tests. So the mesh can be opened once per module with trace_region_size=1 << 20 everywhere. conftest.py has a module-scoped path only for the single-chip device fixture (use_module_device). Please add a module-scoped mesh fixture, either in a local conftest.py or as a mesh_device equivalent of use_module_device. Tests would then need to deallocate their outputs and resources and must not rely on a fresh program cache. Several assertions already compare against a before count, so those are fine. The perf file should keep its own fresh mesh.
+Refusal and caller-error tests don't need fresh hardware. About 30 tests (test_*_refused, test_*_caller_errors, test_*_non_default_tiles_refused, and the converse _BAD_INPUTS cases) only check that validation throws before any program is built. On a shared mesh they cost almost nothing. They could also be grouped into fewer test functions.
+Use small shapes where the full model shape isn't what's being tested. Cache, resources, trace and output-topology tests (test_qstem_cache_hits_with_resources[kimi/glm], test_forward_l1_output_and_cache_hits_with_resources, test_forward_traced, and others) run Kimi or GLM shapes even though they test plumbing, not numerics. The small shape (1, 4, 256, 64, 128) would do, keeping the full model shapes for the accuracy and perf tests.
+Split a fast tier from the full tier. Mark a small subset as fast: one accuracy case for each direction (forward, q-stem, converse) plus the refusals. Run that in post-commit, and keep the rest in the 8-hour e2e job. Right now the op has no gate per PR, and the full suite is too slow to be one.
+Reuse inputs and references across parametrizations. forward_inputs, qstem_inputs and Case rebuild the torch inputs and fp32/fp64 references in every test, often with the same seed and shape. Caching them per (shape, seed), for example with functools.lru_cache, removes repeated host-side work, especially for the Kimi and GLM references.
+malimpic-TT
+commented
+Dec 3, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+Author
+@pavlejosipovic
+1. All 2D fabrics
+The op now runs on every 2D fabric.
+Every 2D fabric config has now run on a Galaxy 4x4, along both mesh axes. The Galaxy 4x4 tests run by hand: galaxy/run_galaxy_4x4.sh, one process per layout. Avoided adding these test to any CI, since the core perf is gated on the QB2 tests, and I didn't think it was justified adding the opt level CI Galaxy tests.
+2. The 4x4 stage and chunk sizes
+4x4 stage. galaxy/test_all_to_all_matmul_galaxy_4x4_bh.py covers q-stem and converse, Kimi and GLM, along both mesh axes, input in DRAM and L1, on all four 4x4 layouts. It passed 18/18 on every layout, on both tray halves. It's a manual test: each layout needs its own process with a tray-half or sub-torus TT_VISIBLE_DEVICES and descriptor. The description has:
+the per-op device times for each layout at the 2560 chunk;
+the whole-layer chain-vs-fused savings on each layout (production stage: Kimi −389 to −398 µs per layer traced, GLM −237 to −258 µs);
+the 2560 vs 10240 scaling for each layout. On the Galaxy, 4x the tokens costs 3.6–4.2x. On the production stage's TP line, the q-stem takes 4.04x and the converse 3.7x.
+Chunk sizes.
+Perf gates at three chunk sizes (731faa7, 9cde619, 199f281): 512-, 2560- and 10240-token chunks, Kimi and GLM, DRAM and L1 input, on the ring and on the line.
+Sweep: fused vs chain on a 1x4 ring and a 1x4 line, T = 32 to 1024 rows per chip (1k to 32k tokens on the 8x4). In the description. On a ring, the q-stem scales slightly worse than linearly (4.2x on the LoudBox for 4x the tokens). Along a line, which is the TP axis of the 4x4 stage, it scales at 4.0x.
+One resources object per call site (92af1d8): resources made for a call site's largest chunk now serve its smaller chunks too.
+L1 limit: the converse can now write its output to DRAM (8e777cf). That raises GLM's limit from T = 2560 to 3584. T = 4096 is still refused: cb::OUT keeps a core's output blocks until the program ends, so the circular buffers alone outgrow L1. T=4096 would be a 65k chunk on 4x4, do we need to support this?
+3. A cheaper test suite
+All five are in 731ecf9:
+One 1x4 mesh per module (conftest.a2amm_ring_mesh), with a trace region. The perf file keeps a fresh mesh per case.
+Refusal and caller-error tests run on the shared mesh, grouped into fewer functions.
+Small shapes for the cache, resources, trace and topology tests; the model shapes only where numerics are tested.
+A post_commit fast tier (one accuracy case per pass plus the refusals), now run by the multi-card sanity job.
+Inputs and references cached per (shape, seed).
+At that commit, on a LoudBox: forward 35 tests in 41 s, converse 44 in 30 s, the fast tier 30 in 13 s.
+malimpic-TT
+and others
+added 2 commits
+December 3, 2026 14:42
+all_to_all_matmul: ports placed per host and exchanged, for meshes tw…
+…
+6a76b0c
+```
+…o hosts share
+
+Placing a chip's ports reads that chip's own cores, which only the host driving
+it can do. On a mesh several hosts share (a seam stage of the SC4 [RING,RING]
+carve), every host fell back to first-row ports for the other host's chips
+while that host placed them next to the Ethernet cores, so the hosts built
+different plans: a chip's program names its peers' ports. Each host now places
+its own chips and exchange_chip_records shares them (as matmul_reduce_scatter
+and sparse_kv_dispatch do); a single-host mesh makes no collective call.
+
+The Galaxy 4x4 test checks the chips its process drives, so it also runs on a
+seam stage under tt-run; the perf helper counts local chips.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+all_to_all_matmul Galaxy tests: run_seam_4x4.sh, a 4x4 [RING,RING] st…
+…
+8daa47f
+```
+…age over two Galaxies through tt-run
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+malimpic-TT
+force-pushed
+the
+malimpic/experimental-all-to-all-matmul
+branch
+from
+584166a to
+8daa47f
+Compare
+December 3, 2026 15:30
+malimpic-TT
+mentioned this pull request
+Dec 3, 2026
+[Feature] DeepSeek MLA: early-Q stem and wkv_b2 as ttnn.experimental.all_to_all_matmul
+#68224
+Merged
+mateusznowakTT
+reviewed
+Dec 3, 2026
+View reviewed changes
+Comment thread
+ttnn/cpp/ttnn/operations/experimental/all_to_all_matmul/all_to_all_matmul_nanobind.cpp
+Outdated
+Comment on lines
++144
+to
++148
+Input (1, H, T, L) per device (all heads, its own tokens), bfloat16 ROW_MAJOR, DRAM or L1 interleaved;
+weight (1, H, L, V) with ALL heads, replicated, bfloat8_b TILE DRAM interleaved. Ring topology,
+num_links 2, output L1 interleaved, compute_kernel_config defaults to HiFi2 without fp32 DEST
+accumulation (fp32_dest_acc_en=True is refused), no q-stem. Returns
+(1, H/G, T*G, V) per device, bfloat8_b, TILE, L1. H a multiple of G; T, L and V multiples of 32,
+mateusznowakTT
+Dec 3, 2026
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Suggested by review agent:
+This docstring for the converse direction is out of date with the code.
+It says:
+"Ring topology"
+"output L1 interleaved"
+"Returns ... L1"
+But resolve_converse (all_to_all_matmul.cpp:480-493) also accepts Topology::Linear and a DRAM-interleaved memory_config, and the line and DRAM-output tests exercise both.
+Please update the docstring: Ring or Linear; L1 interleaved output by default, or DRAM interleaved.
+mateusznowakTT
+approved these changes
+Dec 3, 2026
+View reviewed changes
+dstoiljkovicTT
+and others
+added 4 commits
+December 4, 2026 07:15
+all_to_all_matmul: row blocks for the q-stem and the converse
+…
+c3db8cf
+```
+row_blocks (default 1, part of the program-cache key) on ttnn.experimental.all_to_all_matmul and
+all_to_all_matmul_resources.
+
+q-stem (in_dim=1, out_dim=2 with qk_rope_head_dim): each device's S/G rows go through the exchange + matmul as
+row_blocks blocks inside one launch, so a block's matmul overlaps the next block's exchange. Compute cores that receive
+remote data bump a "slots freed" counter on their chip's port cores once their landing ring is fully consumed; the
+ports wait for those before re-sending the next block's readies. The ring is the caller's whole scratch shard (so
+resources made for one block, or for a larger chunk, also serve), and each block is padded to its end so the next one
+starts at the landing base. q-stem resources always hold the extra port semaphore. S/G a multiple of 32 * row_blocks.
+
+converse (in_dim=2, out_dim=1): row blocks bound L1 rather than overlap (the converse already streams one token tile
+row at a time). cb_out holds two row blocks of a core's heads (padded to heads_per_core) instead of all T tokens; a
+fabric_tx reader bumps a per-slot "row block pulled" semaphore on the worker once a head's block has landed, and the
+worker writer frees the slot one block behind publishing. T/32 a multiple of row_blocks. GLM-5.3 at T = 4096 tokens
+per device, refused with one block, runs with 4 or 8.
+
+The plain forward direction refuses row_blocks > 1. row_blocks = 1 keeps both directions' layout and loop order (the
+converse perf gates within +-1.6% of before).
+
+q-stem median device time on a 1x4 Blackhole LoudBox ring, DRAM / L1 input:
+  5120 tokens   Kimi K3.1 164.1 / 172.2 -> 146.5 / 158.2 us (2 blocks), GLM-5.3 144.9 / 146.6 -> 127.6 / 129.6 us (2)
+  10240 tokens  GLM-5.3 287.5 / 299.5 -> 246.6 / 260.7 us (4); Kimi K3.1 no gain (1)
+On a line no split pays (flat to +12%).
+
+Tests: q-stem and converse row blocks against the reference and bit-identical to one block (ring: two calls in a row
+and trace replays, on resources made for one block; line), the larger converse chunk, and the argument checks. Not
+run on the Galaxy 4x4.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+all_to_all_matmul: split the antipode over both ring directions on a …
+…
+27d0a0b
+```
+…straight ring of 4
+
+On a ring of 4 where each 2-hop way to the antipode continues straight (a ring axis, not a
+snake on a 2D mesh), the antipode's heads alternate between the two directions per link. The
+direction the routing table does not pick is routed explicitly through that neighbour. Every
+port then carries the same nope and rope load. A2AMM_ANTI_SPLIT=0 turns the split off.
+
+QuietBox 2 with bh_qb_1_4_ring_ring (channels count 2) under FABRIC_2D_TORUS_XY, q-stem ring
+perf vs the routing-table plan: kimi_k31 l1 -9.2 %, glm_53 dram -9.0 %, glm_53 l1 -9.4 %,
+kimi_k31 dram -0.5 %. The default 2x2 view fails the straight check and keeps its plan.
+
+On top of the row blocks (c3db8cf), applied without conflicts. On a 1x4 Blackhole LoudBox the ring is not
+straight (TORUS_XY is not realized there and bh_qb_1_4_ring_ring does not open on its cabling), so the split stays
+off: the ring and line tests pass and the q-stem perf with A2AMM_ANTI_SPLIT on and off is within run-to-run spread.
+Not yet run with the split active together with row blocks: to check on a QuietBox 2 with bh_qb_1_4_ring_ring
+(test_qstem_row_blocks, test_converse_row_blocks, and the q-stem perf with row_blocks 2 at 5120 and 4 at 10240 tokens).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+all_to_all_matmul: row_blocks header comment without the removed perf…
+…
+43b0636
+```
+…-test table
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+all_to_all_matmul: landing ring as the program's first circular buffe…
+…
+fd74720
+```
+…r; no persistent L1 scratch
+
+The forward direction's landing ring was a caller-owned height-sharded L1 tensor that stayed allocated between
+calls (one per call site, for the life of the model). It is now cb_a_landed, a plain circular buffer created first
+on the compute and port cores, so it sits at the circular-buffer base: the same L1 address on every core of every
+chip. The kernels take the base from get_write_ptr before any push (the reader for its own slots, the port sender
+for the destination's), so LANDING_ADDR leaves the common args. The ring exists only while the program runs; a port
+sender writes into a destination's ring only after that chip's ready, which the chip sends from inside this program.
+
+AllToAllMatmulResources keeps only the global semaphores, now in L1_SMALL when the mesh has one (falls back to L1
+with the usual warning). The scratch field, scratch_spec and the scratch spec, aliasing and size checks are gone.
+test_qstem_resources_too_small_refused (landing-size refusal) is replaced by test_qstem_resources_keep_no_landing_l1.
+
+1x4 Blackhole LoudBox: ring forward + converse 101 passed; line + line perf 58 passed. Ring q-stem perf equal to
+43b0636 on the same box within run-to-run spread (3 runs vs 2).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+pavlejosipovic
+approved these changes
+Dec 4, 2026
+View reviewed changes
+malimpic-TT
+and others
+added 2 commits
+December 4, 2026 10:06
+all_to_all_matmul: docstring: Ring or Linear in both directions; conv…
+…
+f9f609b
+```
+…erse output L1 by default or DRAM
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+all_to_all_matmul CI: QB2 ring tests on a straight 1x4 ring (bh_qb_1_…
+…
+b9e71cc
+```
+…4_ring_ring descriptor)
+
+Opened as 1x4 under FABRIC_2D_TORUS_XY without a descriptor, the QuietBox 2 ring is a snake on its 2x2 cabling, so
+the antipode split stays off and CI never ran it. The ring command now sets TT_MESH_GRAPH_DESC_PATH to a [RING, RING]
+1x4 descriptor next to the tests (tt-train's bh_qb_1_4_ring_ring with two channels per neighbour, like
+bh_1_4_line_line): every 2-hop route continues straight and the split is on.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+malimpic-TT
+added a commit
+that referenced
+this pull request
+Dec 4, 2026
+indexer_fused: exchange buffers as the program's first CBs; resources…
+…
+3fc93c1
+```
+… in L1_SMALL; tile, full-mesh and topology checks; perf gates at three chunks on ring and line; CI in the L2 nightly
+
+Aligns with the all_to_all_matmul PR (#67805) review and history:
+- The exchange scratch (send entries and landing zones) was an L1 tensor per call, or the caller's scratch_tensor.
+  A trace captured without one replayed remote writes into freed L1. The send and landing zones are now the
+  program's first circular buffers on the A group and the ports, so each sits at the same address on every core of
+  every chip: the port reader takes the bases from its own CBs (get_read_ptr / get_write_ptr). They exist only while
+  the program runs; a port writes a neighbour's landing zones only after that chip's ready, which it sends from
+  inside the program. scratch_tensor, indexer_fused_scratch_tensor, the scratch checks and the hit hook's CB
+  re-pointing are gone; the Q blocking no longer reserves the scratch's L1, the A group and the ports budget the
+  exchange CBs.
+- IndexerFusedResources (counters, mailboxes) go to L1_SMALL when the mesh has room there, else L1 with the usual
+  warning.
+- Non-default or transposed tiles, and qr / wk / wq_b / weights_proj outside TILE, raise NotImplementedError.
+- Every tensor must be stored on every device of the input's mesh (ValueError), on every call.
+- compute_output_topologies: q as linear(qr, wq_b) labels it, the head weights as matmul_reduce_scatter_prefill
+  labels hidden_states @ weights_proj scattered over tp_axis along the rows.
+- Perf gates fail only on a regression (5%) and log a case more than 5% faster; Kimi K3.1 and GLM-5.3 at the
+  512-, 2560- and 10240-token 4x4-stage chunks (128, 640, 2560 rows per SP chip), on the TP ring
+  (FABRIC_2D_TORUS_XY) and the TP line (FABRIC_2D); the perf helper counts the chips this process drives.
+- Galaxy 4x4 test: without the real-time profiler, a replayed trace is still checked; only the time is skipped.
+- CI: the QB2 suite moves from the Blackhole E2E list to ops_unit_tests.yaml (dp_op_unit_tests, L2 nightly); the
+  Galaxy 4x4 layouts are a manual run (run_galaxy_4x4.sh), no Galaxy e2e entry.
+
+QuietBox 2: test_indexer_fused.py 199 passed, perf 12 passed (ring 640 rows: Kimi 29.3-29.7 us, GLM 50.9-51.1 us,
+unchanged), post_commit tier 14 passed, the Galaxy file skips (20). Not run on a Galaxy.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+malimpic-TT
+and others
+added 2 commits
+December 4, 2026 11:27
+all_to_all_matmul perf gates: ring q-stem numbers on the straight 1x4…
+…
+6216945
+```
+… ring with the antipode split
+
+The ring q-stem expected times re-measured on a QuietBox 2 at b9e71cc (mean of three runs), the box as a straight
+1x4 ring through bh_qb_1_4_ring_ring.textproto with the antipode split over both directions. The ring converse and
+line numbers stay: local runs at b9e71cc are within about 5% of them.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+all_to_all_matmul perf gates: only the 10240-token kimi_k31 ring q-st…
+…
+45ba109
+```
+…em moves
+
+The other ring q-stem targets go back to their CI numbers: on the straight 1x4 ring with the antipode split they are
+faster or, for the 512-token cases, the same as on the 2x2 view on one box. The 10240-token kimi_k31 q-stem is the one
+case slower there (361.4 / 339.4 us vs 323.9 / 314.9 us on the 2x2 view, dram / l1 input), so its targets stay raised.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+malimpic-TT
+force-pushed
+the
+malimpic/experimental-all-to-all-matmul
+branch
+from
+45ba109 to
+07bc75b
+Compare
+December 4, 2026 13:18
+malimpic-TT
+and others
+added 2 commits
+December 4, 2026 13:19
+all_to_all_matmul: cap the forward direction at 110 matmul cores per …
+…
+ecc0e1a
+```
+…chip, as the converse
+
+The forward / q-stem planner gave late heads to idle compute cores as helpers with no limit, so Kimi K3.1 (96 head
+cores) on the grouped send path ran matmul on every compute core: 116 on a 1x4 Blackhole ring, 114 on a line. Idle
+helpers are now limited to kMaxMatmulCores (110, the converse's di/dt cap) minus the head cores; head cores with only
+local heads stay eligible as helpers.
+
+Plan dump of every test and production shape (Kimi, GLM, small and plain forward shapes; S 128-5120; DRAM and L1
+output; row_blocks 1-8) on the LoudBox ring and line, before vs after: only the 44 chip plans of Kimi on the grouped
+path change (116 or 114 -> 110 matmul cores); the other 332 are identical. Capped Kimi q-stem (S 1280 L1 output, S 2560
+DRAM output) matches the reference; Kimi 10k ring perf 365.4 / 337.0 us (DRAM / L1 input) vs 368.6-376.9 /
+340.0-345.4 us before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+all_to_all_matmul: semaphores in L1 by default, caller picks L1_SMALL…
+…
+217f97e
+```
+…; resources sized for the call's row_blocks
+
+Semaphore placement: fd74720 put the resources' global semaphores in L1_SMALL whenever the mesh had one. A model
+sizes L1_SMALL for its own ops at device open: GLM-5.3 on a 4x4 stage (run_multirank_pcc.sh glm53 sc1_4x4 --variant
+mtp_kv_share) then ran out of it in the MTP trace's all_gather (6208 B per bank, 0 free). They are in L1 again by
+default, and all_to_all_matmul_resources takes semaphore_buffer_type (L1 or L1_SMALL; anything else is refused) for a
+caller that budgeted L1_SMALL for them; the op only takes their addresses. With L1 semaphores the same GLM run gets
+through compile and trace capture.
+
+Row blocks: resources are made with the call's row_blocks and hold exactly what its plan needs. With the antipode split
+(straight QB2 ring), Kimi q-stem at S=1280 needs 2 arrival counters per core in 2 row blocks and 1 in one, so resources
+made for one block no longer serve every multi-block call (CI: test_qstem_row_blocks[kimi_k31-S1280_rb2] was refused).
+The q-stem no longer reserves the "slots freed" counter for row blocks it may never use (one semaphore fewer at a
+one-block call site); a call whose plan needs more of any counter still refuses the resources.
+
+1x4 Blackhole LoudBox: ring row-block / resources / buffer-type tests 24 passed, line row blocks 9 passed, L1_SMALL
+semaphores on a mesh with an L1_SMALL region pass. Galaxy 4x4 op tests ([LINE, RING] and [RING, RING]) 18/18 each with
+L1 and with L1_SMALL semaphores (L1_SMALL leaves regular L1 untouched).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+malimpic-TT
+force-pushed
+the
+malimpic/experimental-all-to-all-matmul
+branch
+from
+07bc75b to
+217f97e
+Compare
+December 4, 2026 13:19
+malimpic-TT
+enabled auto-merge
+December 4, 2026 13:21
+malimpic-TT
+disabled auto-merge
+December 4, 2026 13:24
+malimpic-TT
+added this pull request to the merge queue
+Dec 4, 2026
+Hide details
+View details
+Merged
+via the queue into
+main
+with commit a95f572
+Dec 4, 2026
+113 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+malimpic-TT
+deleted the
+malimpic/experimental-all-to-all-matmul
+branch
+December 4, 2026 14:18
+mert-kurttutan
+pushed a commit
+to mert-kurttutan/tt-metal
+that referenced
+this pull request
+Dec 4, 2026
+[Feature] DeepSeek MLA: early-Q stem and wkv_b2 as ttnn.experimental.…
+…
+ba70a4e
+```
+…all_to_all_matmul (tenstorrent#68224)
+
+Uses `ttnn.experimental.all_to_all_matmul` from tenstorrent#67805 (merged to main
+as `a95f572187e`); this branch is rebased on it.
+
+## What it replaces
+On the early-Q path of a sparse (DSA) MLA layer
+(`models/demos/deepseek_v3_d_p/tt/mla/mla.py`):
+- **Early-Q stem**: `all_to_all_async_generic` (heads -> sequence) +
+`nlp_create_q_heads_split` + the wkv_b1 `ttnn.linear` become one q-stem
+`all_to_all_matmul` call (`qk_rope_head_dim` set) on the unsplit
+q_b_proj output. RoPE and the rest of the stem are unchanged.
+- **wkv_b2**: after `sparse_sdpa`, `all_to_all_async_generic` (sequence
+-> heads) + the wkv_b2 `ttnn.linear` become one converse
+`all_to_all_matmul` call (`in_dim=2, out_dim=1`). `_sparse_mla` now
+returns the wkv_b2 output.
+
+Output placement, dtype and math follow the chain's: the chain's wkv_b1
+/ wkv_b2 memory config and compute config. The fused call runs it at the
+model's HiFi2 (16-bit DEST), the setting the op is tested and gated at.
+Topology comes from the fabric's TP axis (Ring over a wrap link, Linear
+without one).
+
+The op's resources (its global semaphores, plain L1) are made when the
+layer is built and shared by every layer through
+TT_CCL.get_all_to_all_matmul_resources. Made at build they sit at the
+top of L1, clear of later programs' circular buffers.
+
+Memory: fused layers load wkv_b2 replicated (every head on every chip,
+mla_repl.wkv_b2 in the weight cache, like wkv_b1) instead of the TP
+shard: net +6.4 MiB a layer for GLM-5.3, +4.8 MiB for Kimi K3.1
+(bfloat8_b), per chip. Most-loaded stage: GLM-5.3 +134 MiB (8x4) / +70
+MiB (4x4); Kimi K3.1 +115 / +62 / +19 MiB (8x4 / 4x4 x2 / 4x4 x8).
+GLM-5.3 keeps the same number of users at 1M context in every layout and
+MTP level (⧉ GLM-5.3 Prefill DRAM, "wkv_b2 replicated" toggle).
+
+## CI
+[![Blaze Models
+Prefill](https://github.com/tenstorrent/tt-metal/actions/workflows/blaze-models-prefill-tests.yaml/badge.svg?branch=malimpic/a2amm-mla-layer)](https://github.com/tenstorrent/tt-metal/actions/workflows/blaze-models-prefill-tests.yaml?query=branch%3Amalimpic%2Fa2amm-mla-layer)
+[![Nightly tt-metal
+L2](https://github.com/tenstorrent/tt-metal/actions/workflows/tt-metal-l2-nightly.yaml/badge.svg?branch=malimpic/a2amm-mla-layer)](https://github.com/tenstorrent/tt-metal/actions/workflows/tt-metal-l2-nightly.yaml?query=branch%3Amalimpic%2Fa2amm-mla-layer)
+[![(Blackhole)
+e2e](https://github.com/tenstorrent/tt-metal/actions/workflows/blackhole-e2e-tests.yaml/badge.svg?branch=malimpic/a2amm-mla-layer)](https://github.com/tenstorrent/tt-metal/actions/workflows/blackhole-e2e-tests.yaml?query=branch%3Amalimpic%2Fa2amm-mla-layer)
+
+🤖 Generated with [Claude Code](https://claude.com/claude-code)
+
+---------
+
+Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
+```
+malimpic-TT
+added a commit
+that referenced
+this pull request
+Dec 7, 2026
+indexer_fused: resources in L1 by default (caller picks L1_SMALL), De…
+…
+a4bc662
+```
+…viceComputeKernelConfig, device-scoped queries, 110-core cap
+
+Aligned with ttnn.experimental.all_to_all_matmul (#67805, #68224, #68630):
+- Resources: L1 by default; indexer_fused_resources(mesh_device, buffer_type) takes L1_SMALL for a caller that sized
+  that region for them, anything else is a ValueError. Picking L1_SMALL whenever the mesh had room left a model that
+  sizes L1_SMALL for its own ops short of it later (all_to_all_matmul 217f97e: GLM-5.3 4x4 MTP all_gather).
+- compute_kernel_config is a ttnn.DeviceComputeKernelConfig (ttnn.WormholeComputeKernelConfig), as other ttnn ops
+  take, instead of a ComputeConfigDescriptor (review of #68224: callers convert per call otherwise).
+- The circular-buffer count comes from the op's device (get_device_properties), not the default MetalContext (#68630).
+- Q cores + A cells are capped at 110 matmul cores per chip, the Blackhole di/dt cap all_to_all_matmul and the KDA
+  ops use (ecc0e1a). The 11x10 QuietBox 2 grid uses at most 91, so nothing changes there.
+
+Tests: the L1 resources test also refuses DRAM; a new one opens the mesh with an L1_SMALL region (l1_small marker)
+and checks L1_SMALL resources leave L1 allocations unchanged. QuietBox 2: test_indexer_fused.py 216/216, perf gates
+20/20 at unchanged times (ring 640 rows: Kimi-K3.1 28.9 us, GLM-5.3 51.2 us).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+malimpic-TT
+mentioned this pull request
+Dec 17, 2026
+[Cleanup] all_to_all_matmul: one caller-owned ready_semaphore instead of AllToAllMatmulResources
+#70156
+Merged
+1 task
+AJ0070
+pushed a commit
+to AJ0070/tt-metal-tt
+that referenced
+this pull request
+Dec 19, 2026
+[Cleanup] all_to_all_matmul: one caller-owned ready_semaphore instead…
+…
+4551aec
+```
+… of AllToAllMatmulResources (tenstorrent#70156)
+
+### PR Category
+Cleanup
+
+### Summary
+Remove `all_to_all_matmul_resources` and replace `resources=` with
+`ready_semaphore=`. The op manages all other counters internally.
+Forward calls now take `core_grid=` directly.
+
+MLA shares one zero-initialized global semaphore across layers, chunk
+sizes, and both directions on the same TP axis.
+
+Relates to tenstorrent#67901 and tenstorrent#67805.
+
+### Notes for reviewers
+A peer can signal readiness before the local program starts, so the
+ready semaphore must persist across calls. Each sender has its own
+field, and calls sharing the semaphore must run sequentially.
+
+### Verification
+[![Blaze Models Prefill
+tests](https://github.com/tenstorrent/tt-metal/actions/workflows/blaze-models-prefill-tests.yaml/badge.svg?branch=malimpic%2Fa2amm-cb-resources)](https://github.com/tenstorrent/tt-metal/actions/runs/49861075778)
+
+### Code owners
+- [ ] Ping pending code owners
+
+---------
+
+Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+feat
+New feature
+7 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

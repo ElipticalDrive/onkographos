@@ -1,0 +1,384 @@
+An open-source, GPU-accelerated physics simulation engine built upon NVIDIA Warp, specifically targeting roboticists and simulation researchers. - Use the hull volume centroid to cull mesh triangles by AntoineRichard · Pull Request #4766 · newton-physics/newton
+
+Use the hull volume centroid to cull mesh triangles by AntoineRichard · Pull Request #4766 · newton-physics/newton · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+AntoineRichard
+commented
+Oct 16, 2026
+•
+edited by coderabbitai
+Bot
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Member
+Description
+The mesh-vs-convex midphase back-face culls a triangle when the convex shape's interior point lies behind it. #4673 changed that point (also used to seed triangle contacts) from the AABB center to the vertex mean.
+The vertex mean follows the tessellation. A hull with more vertices near one face, such as a sole with rounded bottom edges, gets an interior point close to that face. Once the hull sinks below that point, every floor triangle is culled, the hull gets zero contacts and it falls through the mesh.
+This PR uses the hull's volume centroid instead, both in ModelBuilder.finalize and in the narrow-phase fallback (convex_mesh_interior_point). Like the vertex mean, it lies inside the hull, so #4673's tetrahedron and wedge cases keep their contacts. Unlike the vertex mean, it does not depend on how the hull is tessellated. Degenerate hulls fall back to the vertex mean.
+Back-face culling against any single interior point still drops every contact once a thin hull sinks past that point. This PR only restores a tessellation-independent margin. A depth-aware cull could be a follow-up.
+Closes #4764.
+Checklist
+New or existing tests cover these changes
+The documentation is up to date with these changes
+For user-facing changes, a fragment has been added by following the changelog fragment instructions
+Test plan
+New test_triangle_contact_independent_of_hull_tessellation in test_collision_pipeline.py, next to test_triangle_contact_with_hull_aabb_center_outside. A 41 × 54 × 13 mm sole with 5 mm bottom fillets (vertex mean 3.0 mm above its bottom, centroid 6.6 mm) is sunk 5 mm into a two-triangle floor. It runs with and without contact reduction, and with precomputed and fallback interior points. It fails on main (0 contacts) and passes with this change.
+Ran 38 collision, contact and solver modules with uv run --extra dev -m newton.tests -p <module>.py on CPU and CUDA (RTX 5090, Warp 1.18.0): 1628 tests pass, including test_collision_pipeline, test_narrow_phase, test_convex_contact_witness, test_convex_refinement_regressions, test_mpr, the GJK modules, test_box_contact_normal, test_contact_reduction_global, test_heightfield*, test_mesh_backface, test_rigid_contact, test_speculative_contacts, test_mujoco_solver, test_sensor_contact, test_solver_xpbd, test_hydroelastic and the Kamino geometry tests.
+In Isaac Lab's MicroDuck rough task (soft terrain contact, so soles sink 4–6 mm), against main: falls go from 23.4% to 6.0% of envs (4096 envs × 1000 steps). Over 300 steps, sole fall-through events (sole more than 5 mm below the terrain with zero contacts) go from 1237 to 4 together with the vertex-face fix, against 169 with the pre-Fix finite mesh contact boundaries and culling #4673-review AABB center. The real right sole's interior point moves from 5.4 mm (vertex mean) to 7.2 mm (centroid) above its bottom; its AABB center is at 6.2 mm.
+uvx pre-commit run passed on the changed files.
+Bug fix
+Steps to reproduce:
+Build a thin convex hull whose vertices cluster near its bottom (here, rounded bottom edges).
+Sink it into a triangle-mesh floor deeper than its vertex mean but less than half its thickness.
+Run the collision pipeline and observe zero contacts.
+Minimal reproduction:
+```
+# Newton #4673 (9ff7d478) repro: a thin convex hull sinking into a flat triangle-mesh floor.
+# Mesh triangles are back-face culled when the hull's interior point is behind them, so once the hull sinks
+# deeper than that point's height above its bottom it gets zero contacts and falls through. 9ff7d478 moved
+# the interior point from the AABB center to the vertex mean; for a hull with more vertices near its
+# bottom (a rounded sole), that lowers the fall-through depth (here from 6.5 mm to about 3 mm).
+import numpy as np
+import warp as wp
+
+import newton
+
+HX, HY, HZ, R = 0.0205, 0.027, 0.0065, 0.005  # 41 x 54 x 13 mm sole with 5 mm bottom fillets
+
+
+def rounded_sole():
+    # x-z profile: two top corners plus two 9-point bottom fillets; extruded along y.
+    prof = [(-HX, HZ), (HX, HZ)]
+    for cx, a0 in ((HX - R, 0.0), (-HX + R, -0.5 * np.pi)):
+        for a in np.linspace(a0, a0 - 0.5 * np.pi, 9):
+            prof.append((cx + R * np.cos(a), -HZ + R + R * np.sin(a)))
+    prof = np.array(prof)
+    v = np.array([[x, y, z] for y in (-HY, HY) for x, z in prof], np.float32)
+    # Triangulate the convex polytope: two profile caps (fans) plus the side quads.
+    order = np.argsort(np.arctan2(prof[:, 1], prof[:, 0]))
+    m = len(prof)
+    tris = []
+    for k in range(1, m - 1):
+        tris += [order[0], order[k + 1], order[k]]  # y = -HY cap
+        tris += [m + order[0], m + order[k], m + order[k + 1]]  # y = +HY cap
+    for k in range(m):
+        a, b = order[k], order[(k + 1) % m]
+        tris += [a, b, m + b, a, m + b, m + a]
+    return newton.Mesh(v, np.array(tris, np.int32))
+
+
+mesh = rounded_sole()
+v = mesh.vertices
+print(f"vertex mean {v.mean(0)[2] * 1e3 + HZ * 1e3:.2f} mm above the bottom, AABB center {HZ * 1e3:.2f} mm")
+depths_mm = np.arange(0.0, 9.01, 0.5)
+builder = newton.ModelBuilder()
+floor = newton.Mesh(np.array([[-1, -1, 0], [1, -1, 0], [1, 1, 0], [-1, 1, 0]], np.float32), np.array([0, 1, 2, 0, 2, 3], np.int32))
+builder.add_shape_mesh(-1, mesh=floor, cfg=newton.ModelBuilder.ShapeConfig(margin=0.0, gap=0.01))
+for d in depths_mm:
+    builder.begin_world()
+    body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, HZ - d * 1e-3), wp.quat_identity()))
+    builder.add_shape_convex_hull(body, mesh=mesh, cfg=newton.ModelBuilder.ShapeConfig(margin=0.0, gap=0.0))
+    builder.end_world()
+model = builder.finalize()
+state = model.state()
+pipeline = newton.CollisionPipeline(model)
+contacts = pipeline.contacts()
+pipeline.collide(state, contacts)
+n = contacts.rigid_contact_count.numpy()[0]
+shape_body = model.shape_body.numpy()
+bodies = np.maximum(shape_body[contacts.rigid_contact_shape0.numpy()[:n]], shape_body[contacts.rigid_contact_shape1.numpy()[:n]])
+counts = np.bincount(bodies, minlength=len(depths_mm))
+print("depth below floor [mm]: " + " ".join(f"{d:4.1f}" for d in depths_mm))
+print("contacts:               " + " ".join(f"{c:4d}" for c in counts))
+```
+Summary by CodeRabbit
+Bug Fixes
+Improved triangle-mesh collision detection for thin convex hulls with unevenly spaced vertices. Contacts are now more reliably retained as the hull sinks into a surface, including when contact reduction is enabled.
+Collision behavior is less sensitive to how a hull’s surface is divided into triangles, helping maintain consistent contact results across different hull tessellations.
+Use hull volume centroid as interior point
+…
+6393dee
+```
+newton-physics#4673 moved the convex-mesh interior point used to back-face cull mesh
+triangles and seed triangle contacts from the AABB center to the vertex
+mean. The vertex mean follows the tessellation: a hull with more
+vertices near one face, such as a sole with rounded bottom edges, gets
+an interior point close to that face. Once the hull sinks past it,
+every floor triangle is culled and the hull falls through.
+
+Use the hull volume centroid instead. Like the vertex mean, it lies
+inside the hull, but it does not depend on how densely each region is
+tessellated. Compute it in ModelBuilder.finalize and in the
+narrow-phase fallback.
+```
+coderabbitai
+Bot
+commented
+Oct 16, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+No actionable comments were generated in the recent review. 🎉
+ℹ️ Recent review info
+⚙️ Run configuration
+Configuration used: Repository: newton-physics/newton/.coderabbit.yml
+Review profile: CHILL
+Plan: Advanced
+Run ID: d822d659-b222-4d02-a7d6-50d4b2906db3
+📥 Commits
+Reviewing files that changed from the base of the PR and between 2f6f67b and 6393dee.
+📒 Files selected for processing: 6
+changelog/4764.fixed.md
+newton/_src/geometry/collision_core.py
+newton/_src/geometry/narrow_phase.py
+newton/_src/sim/builder.py
+newton/_src/sim/model.py
+newton/tests/test_collision_pipeline.py
+Included review availability: This review used your included allowance. Your plan provides up to 8 included reviews per hour; 6 remain after this review.
+📝 Walkthrough
+Convex-mesh interior points now use volume-weighted centroids instead of vertex means. The change updates centroid calculation in the builder and collision geometry code, revises related documentation, and adds regression coverage for triangle contacts.
+Changes: Mesh–Convex Contact Culling
+Layer / File(s)
+Summary
+Volume centroid calculation and contact validation
+newton/_src/sim/builder.py, newton/_src/geometry/collision_core.py, newton/_src/geometry/narrow_phase.py, newton/_src/sim/model.py, newton/tests/test_collision_pipeline.py, changelog/4764.fixed.md
+Builder and collision geometry code calculate volume-weighted centroids for convex-mesh interior points, with vertex-mean fallbacks for specified invalid or missing data. Documentation describes the volume-centroid fallback. The regression test checks contacts across contact-reduction settings and precomputed or fallback interior-point paths.
+Priority: ➖ Normal
+Estimated code review effort: 2 (Simple) | ~15 minutes
+Change: Bug fix · Severity of issue fixed: Medium
+Suggested reviewers: adenzler-nvidia
+Merge Risk: ⚪ Minimal · up to 6393d
+The change replaces the vertex mean with the hull's volume centroid when culling mesh triangles. Thin hulls with uneven tessellation should keep their triangle contacts. No merge-blocking risk was found.
+Pre-merge checks: 5
+Check name
+Status
+Explanation
+Linked Issues check
+Issue #4764 requires a tessellation-independent interior point for convex-mesh back-face culling and triangle-contact seeding. The PR computes a volume centroid in ModelBuilder.finalize and in `conv…
+Out of Scope Changes check
+The changed implementation files update only convex-mesh interior-point computation and its documentation. The new collision regression test verifies the requested behavior. The changelog fragment doc…
+Docstring Coverage
+Docstring coverage is 85.71% which is sufficient. The required threshold is 80.00%. Docstring coverage is scoped to functions touched by this diff. Analyzed 7 functions across 4 files. (2 skipped: 1 u…
+Description Check
+Check skipped - CodeRabbit’s high-level summary is enabled.
+Title check
+The title clearly and concisely describes the main change: using the hull volume centroid for mesh-triangle culling.
+Full details: Linked Issues check
+Explanation
+Issue #4764 requires a tessellation-independent interior point for convex-mesh back-face culling and triangle-contact seeding. The PR computes a volume centroid in ModelBuilder.finalize and in convex_mesh_interior_point, with a vertex-mean fallback for degenerate hulls. The added test_triangle_contact_independent_of_hull_tessellation covers contact reduction and both precomputed and fallback interior-point paths. The PR does not claim to implement the issue's optional depth-aware culling approach.
+Full details: Out of Scope Changes check
+Explanation
+The changed implementation files update only convex-mesh interior-point computation and its documentation. The new collision regression test verifies the requested behavior. The changelog fragment documents the fix. These changes support Issue #4764 and do not show an unrelated functional change.
+Full details: Docstring Coverage
+Explanation
+Docstring coverage is 85.71% which is sufficient. The required threshold is 80.00%. Docstring coverage is scoped to functions touched by this diff. Analyzed 7 functions across 4 files. (2 skipped: 1 unsupported, 1 too large.)
+✨ Finishing Touches
+🧪 Generate unit tests (beta)
+Create a new PR
+Autofix · Keep fixing CodeRabbit findings and required CI, and resolving merge conflicts
+Thanks for using CodeRabbit! It's free for OSS, and your support helps us grow. If you like it, consider giving us a shout-out.
+❤️ Share
+X
+Mastodon
+Reddit
+LinkedIn
+Comment @coderabbitai help to get the list of available commands.
+AntoineRichard
+requested a review
+from nvtw
+October 16, 2026 12:35
+codecov
+Bot
+commented
+Oct 16, 2026
+Copy link
+Copy Markdown
+Codecov Report
+❌ Patch coverage is 92.30769% with 1 line in your changes missing coverage. Please review.
+✅ All tests successful. No failed tests found.
+Files with missing lines
+Patch %
+Lines
+newton/_src/sim/builder.py
+92.30%
+1 Missing ⚠️
+📢 Thoughts on this report? Let us know!
+nvtw
+marked this pull request as ready for review
+October 20, 2026 12:59
+github-actions
+Bot
+assigned
+AntoineRichard
+Oct 20, 2026
+nvtw
+approved these changes
+Oct 20, 2026
+View reviewed changes
+nvtw
+left a comment
+Copy link
+Copy Markdown
+Member
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Looks like a good solution, thanks
+nvtw
+added this pull request to the merge queue
+Oct 20, 2026
+Hide details
+View details
+Merged
+via the queue into
+newton-physics:main
+with commit c218383
+Oct 20, 2026
+41 of 42 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+NeoZng
+mentioned this pull request
+Nov 6, 2026
+[BUG] Thin convex hull on a triangle mesh: downward normals at a seam between coplanar triangles, and no contacts past the volume centroid (#4766 follow-up)
+#5186
+Open
+sjauhri
+mentioned this pull request
+Dec 3, 2026
+[BUG] Convex-vs-convex MPR seeds at the hull's AABB centre, which can lie outside a thin slanted hull: deep contacts between separated hulls
+#5803
+Closed
+sohailshk
+mentioned this pull request
+Dec 3, 2026
+Seed convex-hull MPR from the hull interior point
+#5810
+Closed
+4 tasks
+cola1917
+mentioned this pull request
+Dec 5, 2026
+Fix convex-convex MPR seed to use the hull interior point
+#5839
+Merged
+cola1917
+added a commit
+to cola1917/newton
+that referenced
+this pull request
+Dec 5, 2026
+Fix convex-convex MPR seed to use the hull interior point
+…
+fc09b07
+```
+The convex-vs-convex GJK/MPR path seeded the MPR query at the shape's local AABB centre, which can lie outside a thin, slanted convex hull. MPR then reported deep phantom contacts between clearly separated hulls (two hulls 5.06 mm apart reported a -166 mm contact), jamming decomposed (CoACD-style) collision meshes.
+
+Seed from the precomputed interior point (volume centroid) instead, matching the convex-vs-triangle-mesh path already fixed in newton-physics#4766. The interior-point array is now computed before the generic-convex launch so it is available whether or not the scene has meshes.
+
+Fixes newton-physics#5803.
+```
+cola1917
+added a commit
+to cola1917/newton
+that referenced
+this pull request
+Dec 5, 2026
+Fix convex-convex MPR seed to use the hull interior point
+…
+eb94a1c
+```
+The convex-vs-convex GJK/MPR path seeded the MPR query at the shape's local AABB centre, which can lie outside a thin, slanted convex hull. MPR then reported deep phantom contacts between clearly separated hulls (two hulls 5.06 mm apart reported a -166 mm contact), jamming decomposed (CoACD-style) collision meshes.
+
+Seed from the precomputed interior point (volume centroid) instead, matching the convex-vs-triangle-mesh path already fixed in newton-physics#4766. The interior-point array is now computed before the generic-convex launch so it is available whether or not the scene has meshes.
+
+Fixes newton-physics#5803.
+```
+cola1917
+added a commit
+to cola1917/newton
+that referenced
+this pull request
+Dec 5, 2026
+Fix convex-convex MPR seed to use the hull interior point
+…
+029a20d
+```
+The convex-vs-convex GJK/MPR path seeded the MPR query at the shape's local AABB centre, which can lie outside a thin, slanted convex hull. MPR then reported deep phantom contacts between clearly separated hulls (two hulls 5.06 mm apart reported a -166 mm contact), jamming decomposed (CoACD-style) collision meshes.
+
+Seed from the precomputed interior point (volume centroid) instead, matching the convex-vs-triangle-mesh path already fixed in newton-physics#4766. The interior-point array is now computed before the generic-convex launch so it is available whether or not the scene has meshes.
+
+Fixes newton-physics#5803.
+```
+cola1917
+added a commit
+to cola1917/newton
+that referenced
+this pull request
+Dec 5, 2026
+Fix convex-convex MPR seed to use the hull interior point
+…
+18a9e8d
+```
+The convex-vs-convex GJK/MPR path seeded the MPR query at the shape's local AABB centre, which can lie outside a thin, slanted convex hull. MPR then reported deep phantom contacts between clearly separated hulls (two hulls 5.06 mm apart reported a -166 mm contact), jamming decomposed (CoACD-style) collision meshes.
+
+Seed from the precomputed interior point (volume centroid) instead, matching the convex-vs-triangle-mesh path already fixed in newton-physics#4766. The interior-point array is now computed before the generic-convex launch so it is available whether or not the scene has meshes.
+
+Fixes newton-physics#5803.
+```
+cola1917
+added a commit
+to cola1917/newton
+that referenced
+this pull request
+Dec 5, 2026
+Fix convex-convex MPR seed to use the hull interior point
+…
+8d1e803
+```
+The convex-vs-convex GJK/MPR path seeded the MPR query at the shape's local AABB centre, which can lie outside a thin, slanted convex hull. MPR then reported deep phantom contacts between clearly separated hulls (two hulls 5.06 mm apart reported a -166 mm contact), jamming decomposed (CoACD-style) collision meshes.
+
+Seed from the precomputed interior point (volume centroid) instead, matching the convex-vs-triangle-mesh path already fixed in newton-physics#4766. The interior-point array is now computed before the generic-convex launch so it is available whether or not the scene has meshes.
+
+Fixes newton-physics#5803.
+```
+cola1917
+added a commit
+to cola1917/newton
+that referenced
+this pull request
+Dec 6, 2026
+Fix convex-convex MPR seed to use the hull interior point
+…
+68031ac
+```
+The convex-vs-convex GJK/MPR path seeded the MPR query at the shape's local AABB centre, which can lie outside a thin, slanted convex hull. MPR then reported deep phantom contacts between clearly separated hulls (two hulls 5.06 mm apart reported a -166 mm contact), jamming decomposed (CoACD-style) collision meshes.
+
+Seed from the precomputed interior point (volume centroid) instead, matching the convex-vs-triangle-mesh path already fixed in newton-physics#4766. The interior-point array is now computed before the generic-convex launch so it is available whether or not the scene has meshes.
+
+Fixes newton-physics#5803.
+```
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+2 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

@@ -1,0 +1,213 @@
+--- v022.md
++++ v023.md
+@@ -8,15 +8,15 @@
+ ## How it works
+ **Inputs:**
+-*   Camera pose and intrinsics defining rays $\mathbf{r}$.
+-*   Coarse MLP $\Theta_{\text{coarse}}$ and Fine MLP $\Theta_{\text{fine}}$.
+-*   Number of coarse samples $N_c$ and fine samples $N_f$.
+-*   Layer index $\ell$ for activation analysis.
++*   Camera pose and intrinsics defining rays $\mathbf{r}$ [G].
++*   Coarse MLP $\Theta_{\text{coarse}}$ and Fine MLP $\Theta_{\text{fine}}$ [S1].
++*   Number of coarse samples $N_c$ and fine samples $N_f$ [S1].
++*   Layer index $\ell$ for activation analysis [S1].
+ 
+ **Outputs:**
+-*   Final rendered image $\hat{C}$.
++*   Final rendered image $\hat{C}$ [S1].
+ 
+ **Data Structures:**
+-*   **Activation Tensor $A^{(\ell)}$:** Shape $(N_s, N_h)$, where $N_s$ is the number of samples along the ray and $N_h$ is the number of hidden units in layer $\ell$. Values are floats.
+-*   **Activation Image $V_\ell$:** A 2D image (or tensor) where each pixel $(x,y)$ stores the scalar activation $v_\ell$ for the corresponding ray.
++*   **Activation Tensor $A^{(\ell)}$:** Shape $(N_s, N_h)$, where $N_s$ is the number of samples along the ray and $N_h$ is the number of hidden units in layer $\ell$ [S1].
++*   **Activation Image $V_\ell$:** A 2D image (or tensor) where each pixel $(x,y)$ stores the scalar activation $v_\ell$ for the corresponding ray [S1].
+ 
+ **Parameters:**
+@@ -27,5 +27,5 @@
+ 1.  **Ray Generation:** For each pixel $(x, y)$, generate a ray $\mathbf{r}$ and apply positional encoding $\gamma(\cdot)$ to the sample positions [S1].
+ 2.  **Coarse Pass:** Pass the $N_c$ samples along ray $\mathbf{r}$ through $\Theta_{\text{coarse}}$ to obtain predicted densities $\sigma$ and intermediate activations $A^{(\ell)}$ at layer $\ell$ [S1].
+-3.  **Scalar Activation Computation:** Compute the scalar activation $v_\ell$ for the ray by summing all elements of the activation tensor $A^{(\ell)}$ and dividing by the number of samples $N_s$ and hidden units $N_h$ [S1]:
++3.  **Scalar Activation Computation:** Compute the scalar activation $v_\ell$ for the ray by summing all elements of the activation tensor $A^{(\ell)}$ and dividing by the number of samples $N_s$ [S1]:
+     $$ v_\ell = \frac{1}{N_s} \sum_{i=1}^{N_s} \sum_{j=1}^{N_h} A^{(\ell)}_{i,j} $$
+     Note: Activations are taken after the ReLU function has been applied [S1].
+@@ -33,98 +33,108 @@
+ 5.  **Mask Identification:** Identify the set of rays $P$ where $v_\ell < \tau$. These rays are treated as having no significant scene content (background/empty space) [S1].
+ 6.  **Conditional Fine Pass:**
+-    *   If ray $\mathbf{r} \in P$: Evaluate the fine MLP $\Theta_{\text{fine}}$ using the remaining $N_f$ samples to compute the final radiance contribution.
++    *   If ray $\mathbf{r} \in P$: Evaluate the fine MLP $\Theta_{\text{fine}}$ using the remaining $N_f$ samples to compute the final radiance contribution [S1].
+     *   If ray $\mathbf{r} \notin P$: Use the coarse radiance $\hat{C}_c$ as the final output for this ray, skipping the fine pass [S1].
+ 
+ **Pseudocode:**
+ ```python
+-def activation_informed_render(rays, theta_coarse, theta_fine, N_c, N_f, layer_idx):
++import math
++
++def positional_encoding(p, freq_bands=6):
++    """Standard NeRF positional encoding [G]."""
++    scales = [2**i for i in range(freq_bands)]
++    pe = []
++    for scale in scales:
++        pe.extend([math.sin(p * scale), math.cos(p * scale)])
++    return pe
++
++def mlp_forward(x, weights, biases, layer_idx):
++    """Simplified MLP forward pass returning density, color, and activations at layer_idx [G]."""
++    h = x
++    activations = []
++    for i, (W, b) in enumerate(zip(weights, biases)):
++        h = [sum(h[j] * W[j][k] for j in range(len(h))) + b[k] for k in range(len(b))]
++        if i == layer_idx:
++            activations = h[:]
++        h = [max(0.0, val) for val in h]
++    return h[0], h[1:], activations
++
++def volume_render(ray_origin, ray_dir, points, sigmas, colors, t_values):
++    """Standard differentiable volume rendering equation [G]."""
++    deltas = [t_values[i+1] - t_values[i] for i in range(len(t_values)-1)] + [1e10]
++    T = 1.0
++    C = [0.0, 0.0, 0.0]
++    for i in range(len(sigmas)):
++        alpha = 1.0 - math.exp(-sigmas[i] * deltas[i])
++        T_next = T * (1.0 - alpha)
++        C = [C[c] + T * alpha * colors[i][c] for c in range(3)]
++        T = T_next
++    return C
++
++def activation_informed_render(rays, coarse_mlp, fine_mlp, N_c, N_f, layer_idx):
+     """
+     Renders an image using activation-informed coarse-to-fine optimization.
+-    
+-    Args:
+-        rays: List of ray objects, each containing origin, direction, and sample points.
+-        theta_coarse: Coarse MLP model.
+-        theta_fine: Fine MLP model.
+-        N_c: Number of coarse samples.
+-        N_f: Number of fine samples.
+-        layer_idx: Index of the hidden layer to analyze activations from.
+-        
+-    Returns:
+-        rendered_image: Tensor of shape (H, W, 3).
++    rays: 2D list of ray objects with attributes: origin, direction, coarse_t, fine_t
++    coarse_mlp, fine_mlp: Models with attributes: weights, biases
+     """
+-    H, W = rays[0].height, rays[0].width
+-    rendered_image = torch.zeros((H, W, 3))
+-    all_activations = [] # To compute mean threshold tau
+-    
+-    # Step 1-3: Coarse pass and activation computation for all rays
++    H, W = len(rays), len(rays[0])
++    image = [[0.0, 0.0, 0.0] for _ in range(H)]
++    v_l_grid = [[0.0] * W for _ in range(H)]
++    coarse_radiance_grid = [[None] * W for _ in range(H)]
++
++    # Pass 1: Coarse pass and scalar activation computation for all rays
+     for y in range(H):
+         for x in range(W):
+-            ray = rays[y, x]
++            ray = rays[y][x]
++            points = [ray.origin + ray.direction * t for t in ray.coarse_t]
++            encoded = [positional_encoding(p) for p in points]
+             
+-            # Apply positional encoding and pass through coarse MLP
+-            # Assume get_coarse_output returns (sigma, activations)
+-            # activations shape: (N_c, N_h)
+-            sigma_coarse, activations = theta_coarse(ray.sample_points_coarse)
++            sigmas = []
++            colors = []
++            activations = []
++            for ep in encoded:
++                sigma, color, act = mlp_forward(ep, coarse_mlp.weights, coarse_mlp.biases, layer_idx)
++                sigmas.append(sigma)
++                colors.append(color)
++                activations.append(act)
+             
+-            # Compute scalar activation v_l
+-            # Sum over samples (dim 0) and hidden units (dim 1)
+-            # Then divide by N_c * N_h
+-            v_l = activations.sum() / (N_c * activations.shape[1])
++            # Compute scalar activation v_l: sum over all samples and hidden units, divide by N_s
++            v_l = sum(sum(a) for a in activations) / N_c
++            v_l_grid[y][x] = v_l
+             
+-            all_activations.append(v_l)
+-            
+-            # Store coarse radiance for potential use
+-            # Assume compute_radiance uses standard volume rendering equation
+-            C_c = compute_volume_rendering(ray, sigma_coarse, theta_coarse)
+-            
+-            # Store v_l for this pixel
+-            # We will compute tau after processing all rays in the batch/frame
+-            # For simplicity, we store in a list and compute mean later
+-            # In practice, this might be done in two passes or using a running mean
+-            ray.v_l = v_l
+-            ray.C_c = C_c
++            # Compute coarse radiance using standard volume rendering
++            coarse_radiance_grid[y][x] = volume_render(ray.origin, ray.direction, points, sigmas, colors, ray.coarse_t)
+ 
+-    # Step 4: Calculate threshold tau
+-    # tau is the mean of the activation image V_l across all rays
+-    all_activations_tensor = torch.tensor(all_activations)
+-    tau = all_activations_tensor.mean()
+-    
+-    # Step 5-6: Conditional fine pass
++    # Pass 2: Threshold calculation and conditional fine pass
++    all_v_l = [v_l_grid[y][x] for y in range(H) for x in range(W)]
++    tau = sum(all_v_l) / len(all_v_l)
++
+     for y in range(H):
+         for x in range(W):
+-            ray = rays[y, x]
+-            
+-            # Identify set of rays P where v_l < tau
+-            if ray.v_l < tau:
+-                # Ray is in P: evaluate fine MLP
+-                sigma_fine, _ = theta_fine(ray.sample_points_fine)
+-                C_f = compute_volume_rendering(ray, sigma_fine, theta_fine)
+-                rendered_image[y, x] = C_f
++            ray = rays[y][x]
++            if v_l_grid[y][x] < tau:
++                # Ray is in set P: evaluate fine MLP
++                fine_points = [ray.origin + ray.direction * t for t in ray.fine_t]
++                fine_encoded = [positional_encoding(p) for p in fine_points]
++                fine_sigmas = []
++                fine_colors = []
++                for ep in fine_encoded:
++                    sigma, color, _ = mlp_forward(ep, fine_mlp.weights, fine_mlp.biases, layer_idx)
++                    fine_sigmas.append(sigma)
++                    fine_colors.append(color)
++                image[y][x] = volume_render(ray.origin, ray.direction, fine_points, fine_sigmas, fine_colors, ray.fine_t)
+             else:
+-                # Ray is not in P: use coarse radiance
+-                rendered_image[y, x] = ray.C_c
+-                
+-    return rendered_image
+-
+-def compute_volume_rendering(ray, sigma, model):
+-    """
+-    Standard volume rendering equation.
+-    w_i = T_i * (1 - exp(-sigma_i * delta_i))
+-    C = sum(w_i * c_i)
+-    T_i = exp(-sum_{j=1}^{i-1} sigma_j * delta_j)
+-    """
+-    # Implementation details of volume rendering are assumed to be available
+-    # This is a placeholder for the standard differentiable volume rendering step
+-    pass
++                # Ray is not in set P: use coarse radiance
++                image[y][x] = coarse_radiance_grid[y][x]
++    return image
+ ```
+ 
+ **Edge Cases and Pitfalls:**
+-*   **Real-world Scenes:** The method relies on transparent backgrounds found in synthetic scenes (e.g., Blender dataset). It fails on real-world scenes with detailed backgrounds, as the activation threshold may not correctly distinguish background from foreground [S1]. In such cases, a density approximation method using activation features is required [S1].
+-*   **Activation Function:** The method uses activations after the ReLU function. While this causes information loss, early experiments showed it resulted in more consistent histograms for feature representations [S1].
++*   **Real-world Scenes:** The method relies on transparent backgrounds found in synthetic scenes (e.g., Blender dataset) [S1]. It fails on real-world scenes with detailed backgrounds, as the activation threshold may not correctly distinguish background from foreground [S1]. In such cases, a density approximation method using activation features is required [S1].
++*   **Activation Function:** The method uses activations after the ReLU function [S1]. While this causes information loss, early experiments showed it resulted in more consistent histograms for feature representations [S1].
+ *   **Layer Selection:** Applying the method to earlier layers (e.g., layer 1) accelerates inference more substantially but may result in lower quality compared to later layers (e.g., layer 3) [S1].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Reduces the number of fine MLP evaluations. On the Blender 'lego' scene (800x800), using layer 1 achieved a 34.69% speedup with 40% of rays processed by the fine pass. Using layer 3 achieved a 55% speedup with 47% of rays processed by the fine pass [S1].
+-*   **Memory Complexity:** Requires storing intermediate activations for all rays during the coarse pass to compute the threshold $\tau$. This adds memory overhead proportional to $N_s \times N_h \times N_{rays}$ [S1].
++*   **Time Complexity:** Reduces the number of fine MLP evaluations [S1]. On the Blender 'lego' scene (800x800), using layer 1 achieved a 34.69% speedup with 40% of rays processed by the fine pass [S1]. Using layer 3 achieved a 55% speedup with 47% of rays processed by the fine pass [S1].
++*   **Memory Complexity:** Requires storing intermediate activations for all rays during the coarse pass to compute the threshold $\tau$ [G]. Not given in the sources.
+ *   **Quality Trade-offs:**
+     *   Layer 1: PSNR 29.66, SSIM 0.93, LPIPS 0.04 [S1].

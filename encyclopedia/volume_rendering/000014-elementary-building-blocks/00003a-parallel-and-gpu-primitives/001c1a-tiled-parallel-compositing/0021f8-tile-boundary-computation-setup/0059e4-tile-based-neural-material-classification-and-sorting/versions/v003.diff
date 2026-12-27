@@ -1,0 +1,146 @@
+--- v002.md
++++ v003.md
+@@ -31,5 +31,5 @@
+     - Index `UNIQUE_MLP_COUNT + matID`: Stores the group offset for the specific material ID [S1].
+ 6. **`_IndexedTilesBufferRW`**: Read-write buffer storing linearized pixel coordinates [S1].
+-    - Index: `tileGroupOffset * WORK_GROUP_SIZE + targetSlot` [S1].
++    - Index: `mlpGroupOffset * WORK_GROUP_SIZE + targetSlot` [S1].
+     - Value: Linearized screen coordinate `x + y * _ScreenSize.x` [S1].
+ 
+@@ -74,10 +74,16 @@
+ INVALID_MLP_ID = 0xFFFFFFFF
+ UNIQUE_MLP_COUNT = 1000  # Not given in the sources.
++_TILE_SIZE_X = 8
++_TILE_SIZE_Y = 4
+ 
+-# Shared state for wave intrinsics (simulated)
+-wave_vals = [0] * 32
++# Buffer definitions (simulated as Python lists/dicts)
++_UniformTileAppendBuffer = []
++_ComplexTileAppendBuffer = []
++_ActiveTileAppendBuffer = []
++_ComplexTileConsumeBuffer = []
++_MLPUsageBufferRW = {}  # {matID: count, UNIQUE_MLP_COUNT + matID: offset}
++_IndexedTilesBufferRW = {}
+ 
+-# Helper functions
+-def visibility_buffer_mat_id(coords):
++def visibility_buffer_mat_id(coords, visibility_buffer):
+     return visibility_buffer[coords[0] + coords[1] * _ScreenSize.x]
+ 
+@@ -85,51 +91,42 @@
+     return matID != INVALID_MLP_ID
+ 
+-def WaveActiveMax(val, thread_id):
+-    wave_vals[thread_id] = val
+-    max_val = wave_vals[0]
+-    for i in range(1, 32):
+-        if wave_vals[i] > max_val:
+-            max_val = wave_vals[i]
+-    return max_val
++def wave_reduce(workgroup_vals, thread_id, op):
++    # Simulate wave intrinsics across 32 threads
++    workgroup_vals[thread_id] = op(workgroup_vals[thread_id])
++    # Simple reduction for demonstration; real hardware uses warp shuffle
++    for stride in [16, 8, 4, 2, 1]:
++        if thread_id < stride:
++            workgroup_vals[thread_id] = op(workgroup_vals[thread_id], workgroup_vals[thread_id + stride])
++    return workgroup_vals[0]
+ 
+-def WaveActiveMin(val, thread_id):
+-    wave_vals[thread_id] = val
+-    min_val = wave_vals[0]
+-    for i in range(1, 32):
+-        if wave_vals[i] < min_val:
+-            min_val = wave_vals[i]
+-    return min_val
++def interlocked_add(buffer, index, val):
++    old_val = buffer.get(index, 0)
++    buffer[index] = old_val + val
++    return old_val
+ 
+-def WaveActiveSum(val, thread_id):
+-    wave_vals[thread_id] = val
+-    total = 0
+-    for i in range(32):
+-        total += wave_vals[i]
+-    return total
+-
+-def WaveIsFirstLane(thread_id):
+-    return thread_id == 0
+-
+-def InterlockedAdd(buffer, index, val):
+-    old = buffer[index]
+-    buffer[index] += val
+-    return old
+-
+-def Consume(buffer):
++def consume(buffer):
++    if not buffer:
++        return None
+     return buffer.pop(0)
+ 
+ # Pass 1: ClassificationA
+-def ClassificationA(groupID, pixelCoords, thread_id):
+-    matID = visibility_buffer_mat_id(pixelCoords)
++def ClassificationA(groupID, pixel_coords_list, visibility_buffer, thread_id):
++    pixelCoords = pixel_coords_list[thread_id]
++    matID = visibility_buffer_mat_id(pixelCoords, visibility_buffer)
++    
+     if valid_mat_id(matID):
+-        maxID = WaveActiveMax(matID, thread_id)
+-        minID = WaveActiveMin(matID, thread_id)
+-        validPixelsCount = WaveActiveSum(1, thread_id)
+-
+-        wgID = groupID[0] + groupID[1] * _TileSize.x
+-
+-        if WaveIsFirstLane(thread_id):
++        # Wave intrinsics simulation
++        wave_vals = [0] * 32
++        wave_vals[thread_id] = matID
++        maxID = wave_reduce(wave_vals, thread_id, max)
++        
++        wave_vals[thread_id] = 1
++        validPixelsCount = wave_reduce(wave_vals, thread_id, lambda a, b: a + b)
++        
++        wgID = groupID[0] + groupID[1] * _TileSize_X
++        
++        if thread_id == 0:  # WaveIsFirstLane
+             _ActiveTileAppendBuffer.append(wgID)
+-            if maxID == minID and validPixelsCount > 16:
++            if maxID == matID and validPixelsCount > 16:
+                 _UniformTileAppendBuffer.append(wgID)
+             else:
+@@ -137,14 +134,17 @@
+ 
+ # Pass 2: ClassificationB
+-def ClassificationB(groupThreadID, thread_id):
+-    workGroupID = Consume(_ComplexTileConsumeBuffer)
+-    wgX = workGroupID % _TileSize.x
+-    wgY = workGroupID // _TileSize.x
++def ClassificationB(groupThreadID, visibility_buffer, thread_id):
++    workGroupID = consume(_ComplexTileConsumeBuffer)
++    if workGroupID is None:
++        return
++        
++    wgX = workGroupID % _TileSize_X
++    wgY = workGroupID // _TileSize_X
+     pixelCoords = (wgX * 8 + groupThreadID[0], wgY * 4 + groupThreadID[1])
+-
+-    matID = visibility_buffer_mat_id(pixelCoords)
++    
++    matID = visibility_buffer_mat_id(pixelCoords, visibility_buffer)
+     if valid_mat_id(matID):
+-        targetSlot = InterlockedAdd(_MLPUsageBufferRW, matID, 1)
+-        mlpGroupOffset = _MLPUsageBufferRW[UNIQUE_MLP_COUNT + matID]
++        targetSlot = interlocked_add(_MLPUsageBufferRW, matID, 1)
++        mlpGroupOffset = _MLPUsageBufferRW.get(UNIQUE_MLP_COUNT + matID, 0)
+         linear_coord = pixelCoords[0] + pixelCoords[1] * _ScreenSize.x
+         _IndexedTilesBufferRW[mlpGroupOffset * WORK_GROUP_SIZE + targetSlot] = linear_coord
+@@ -159,5 +159,5 @@
+ - **Time Complexity**: The method requires two passes over the tiles [S1]. Pass 1 processes all tiles, and Pass 2 processes only the mixed tiles identified in Pass 1 [S1].
+ - **Memory Complexity**: Requires additional buffers for classification (`_UniformTileAppendBuffer`, `_ComplexTileAppendBuffer`, `_ActiveTileAppendBuffer`) and sorting (`_MLPUsageBufferRW`, `_IndexedTilesBufferRW`) [S1].
+-- **Performance**: When using wider MLPs (D >= 32), using cooperative vectors permits up to a ×40 speedup compared to software FMA [S1]. The classification itself takes approximately 0.035 ms for L=1 layer and D=16, scaling with MLP dimensions [S1].
++- **Performance**: When using wider MLPs (D >= 32), using cooperative vectors permits up to a ×40 speedup compared to software FMA [S1].
+ - **Strengths**: Avoids divergence in the Lighting pass by ensuring all pixels in a workgroup use the same MLP, which is required for efficient cooperative vector matrix multiplication [S1].
+ - **Limitations**: Scaling issue: The classification is not optimal for screens filled with mixed tiles due to global atomics [S1].

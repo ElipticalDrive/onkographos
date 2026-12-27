@@ -1,0 +1,112 @@
+Problem and intended result Independent GPU execution slots should preserve concurrency throughout read admission, input preparation, task submission and completion handling. Today the BD controller serializes successive subbatch read wi...
+
+psana2-gpu: Enforce and implement concurrency across CUDA streams and GPU slots · Issue #308 · slac-lcls/lcls2 · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+psana2-gpu: Enforce and implement concurrency across CUDA streams and GPU slots #308
+New issue
+Copy link
+New issue
+Copy link
+Todo
+Bug
+Todo
+psana2-gpu: Enforce and implement concurrency across CUDA streams and GPU slots#308
+Bug
+Copy link
+Assignees
+Labels
+psana2-gpupsana2 GPU processing, device placement, memory, and related follow-ups
+Description
+monarin
+opened on Nov 13, 2026
+Issue body actions
+Problem and intended result
+Independent GPU execution slots should preserve concurrency throughout read admission, input preparation, task submission and completion handling. Today the BD controller serializes successive subbatch read windows even when another execution slot and sufficient memory are available. Multiple nonblocking CUDA streams cannot overcome a host scheduler that waits before issuing the next independent subbatch.
+This issue requires both a stricter, explicit design contract and the implementation that satisfies it. With two eligible subbatches A0 and A1, the controller must be able to issue A1's independent reads while A0's reads remain pending, then submit each subbatch's GPU work when its own inputs are ready. Preserve correctness dependencies, bounded memory and ordered public delivery.
+Implementation base and related work
+Build on top of PR Deliver transitions in order and make run.steps() work on GPU ranks #299 (features/psana2-gpu-steps; inspected head acfd029a8d27898b5f165e02facd3c3bbc9c4ad2). Once merged, use the updated features/psana2-gpu containing it. This is a follow-up, not an additional merge gate for Deliver transitions in order and make run.steps() work on GPU ranks #299.
+Preserve Deliver transitions in order and make run.steps() work on GPU ranks #299's immutable StepScope, ordered transition/event delivery, serial/MPI step iteration and removal of the BeginStep pool drain. Stay within its supported packet/step contract.
+Preserve/incorporate PR Reduce repeated GPU input-pool scans during batch submission #298's input-group bookkeeping optimization. The inspected Deliver transitions in order and make run.steps() work on GPU ranks #299 head does not contain it; comparing that head directly with our Reduce repeated GPU input-pool scans during batch submission #298 benchmark baseline would confound the scheduling comparison.
+Design context: Design 1: GPU step scopes and run-scoped shared constants #172 and the original byte-bounded subbatch/slot proposal. Coordinate persistent task state and accumulator dependencies with Design: stateful GPU user tasks and run-persistent accumulators #270.
+Related: psana2-gpu: [P2] Handle slot and input-credit backpressure without memory-pressure recovery #167 (controller progress and slot/credit backpressure), psana2-gpu: Defer unaligned field-copy retirement waits and bound slot-wide retention #256 (field-copy retirement waits), and psana2-gpu: Implementation and follow-ups #291 (GPU implementation tracker). Reuse the controller progress approach where appropriate. This issue owns concurrency preservation and multiple pending subbatch reads; it does not absorb all scope from those issues.
+Evidence at the inspected PR #299 head
+Our 512 MiB, two-slot, batch-size-100 pilot split one EB batch into 70 + 30 events. Source inspection establishes this sequence:
+```
+issue A0 reads -> CPU event preparation
+wait for A0 reads -> submit A0 GPU work
+retire the next slot's previous occupant, if any
+issue A1 reads -> wait for A1 reads -> submit A1 GPU work
+```
+_issue_gpu_read() owns a single pending controller read and rejects another outstanding read. A controller read may contain many KvikIO requests; overlap among those requests does not prove overlap between A0 and A1.
+The subbatch loop waits and submits A0 before reaching A1's issue call. Grouped inputs also collect completion through InputGroupPool.read() / reader.wait_batch().
+EventPool.submit() retains a null-stream synchronization on submission.
+Deliver transitions in order and make run.steps() work on GPU ranks #299 removes the transition-driven BeginStep drain but retains these scheduling waits and explicitly defers a cross-slot overlap test.
+A0 GPU computation may already overlap A1 I/O. This evidence does not establish that serialization is the sole cause of the two-slot slowdown, or that more concurrency always improves throughput. The budget-split measurements were 1,000-event pilots; the planned full 100,000-event cases did not run in that attempt.
+Required design contract
+Update the maintained pipeline design and reconcile the relevant proposal text so concurrency is a scheduling invariant with explicit exceptions, rather than merely saying different streams may overlap:
+MUST admit and issue independent eligible subbatches into available slots before blocking for unrelated work, subject to input credits, slot availability and complete byte-budget reservation. One EB batch must be able to populate multiple slots. Pending work must remain bounded; unbounded EB prefetch is not required.
+MUST preserve per-slot stream ordering without unrelated cross-slot host barriers. Read completion gates that subbatch's GPU consumers. Represent setup, shared buffers, task state and publication dependencies explicitly. Use stream/event dependencies where correct; do not delete synchronization without replacing the dependency it protects.
+MUST separate scheduling progress from ordered public delivery. Waiting to deliver an earlier result must not prevent admission of other eligible work. Preserve Deliver transitions in order and make run.steps() work on GPU ranks #299's scope identity and step behavior.
+MUST retain inputs, file handles, reservations, execution buffers, publications and registered consumers until actual completion permits release/reuse. Generator advancement and callback return are not completion signals.
+Legitimate blocking includes exhausted capacity/credits, occupied-slot reuse, actual shared-state dependencies, CPU consumption of a required result and terminal cleanup. Record the reason and wait for the dependency needed for progress; avoid blanket drains for ordinary ownership backpressure. Detect impossible plans/no-progress conditions without busy spinning.
+The guarantee is independent admission/submission when eligible. Hardware scheduling, saturated I/O, long host callbacks and resource-heavy kernels can still limit physical overlap or throughput. No universal speedup is promised.
+Implementation scope
+Replace the single pending-read/reservation state with bounded per-submission ownership and a controller progress loop. Support bulk/grouped and per-dgram paths, including shared retained input groups, without duplicate reads or ownership charges.
+Fill eligible slots, collect completion for the appropriate read owner, and enqueue ready GPU work without first completing an unrelated subbatch. Avoid head-of-line blocking when independent inputs are ready.
+Audit hot-path host waits, including null-stream synchronization and execution/consumer retirement. Replace avoidable global waits with explicit readiness dependencies or deferred retirement while preserving safe slot reuse.
+Keep partial submission/read failures, cancellation, early generator close, max-events, EndRun and final cleanup correct with multiple pending reads. Drain/reconcile successful partial submissions and release resources exactly once.
+Preserve single-slot behavior, event counts/order, task invocation semantics, step/bin correctness, retained results and shared-budget accounting.
+Acceptance and performance evidence
+Document concurrency invariants, allowed blocking conditions, ownership and guarantee boundaries.
+Deterministic regression: with two available slots and sufficient credits/bytes, hold A0's read completion pending and assert A1's independent reads are issued before A0 is released. The existing serial implementation must fail this assertion. Cover grouped and per-dgram reads.
+Hold A0 GPU work pending and show independent A1 submission does not wait for A0 completion. Verify separate streams and readiness events. Cover same-step subbatches and supported successive-step packets from Deliver transitions in order and make run.steps() work on GPU ranks #299.
+Exercise delayed reads, GPU consumers and D2H; occupied slots; genuine byte pressure; input-credit contention; retained results; partial failures and early/terminal cleanup. Assert bounded memory, exact event/step/bin results and no premature reuse, duplicate reads, leaks or deadlock. Include serial/MPI paths and applicable GPU/CPU regression suites.
+Capture per-subbatch read issue/completion, GPU enqueue/completion, slot occupancy and host wait reasons. Peak outstanding request count alone is insufficient: identify which subbatches overlap. Demonstrate physical overlap with a suitable device workload where resources allow it.
+Compare baseline and candidate with Deliver transitions in order and make run.steps() work on GPU ranks #299 and Reduce repeated GPU input-pool scans during batch submission #298 present on both sides. Run single-node 1-vs-2-slot screens with empty, small and longer GPU tasks; include publication/D2H and budgets that do and do not split an EB batch. After correctness pilots, include 100,000-event cases and repeated runs. Report throughput, phase timings, memory high water and neutral/negative results without attributing them to concurrency alone.
+Qualify comparisons with pinned source/environment, node/GPU/BD placement, CPU allocation appropriate to BDs and KvikIO workers, KvikIO/GDS-or-fallback settings, filesystem/backend, and hardware inventory including NIC, NVMe model/capacity/firmware and PCIe topology/link characteristics. For cold remote-storage runs, verify initial page residency and idle-adjusted NIC RX against expected payload so cache-resident trials are not reported as storage throughput. Qualify local-NVMe trials separately.
+The separate 128 MiB admission/reservation sizing mismatch observed in the budget sweep is not resolved by removing scheduler waits and is outside this concurrency issue.
+Step acceptance transferred from #153 — 2026-12-22
+The #153 acceptance audit credits merged #299/#331/#344 for ordinary step iteration, ordered delivery, lifecycle repairs and stateful step reductions. This issue owns the remaining stronger-concurrency obligations from #153 checklist items 2–4:
+Demonstrate delayed old-scope work coexisting with eligible later-scope work across slots of one BD and independent BDs sharing one GPU; preserve immutable scope/event/result identity and one scope per execution subbatch. An active pool entry or two-stream correctness result alone is not proof of physical overlap.
+Preserve exact per-step/bin sums, short/empty-step behavior, retained partial ownership and bounded accumulator/scratch/output storage under the concurrent schedule.
+Include step-boundary fragmentation, CPU scheduling/completion-registration cost and accumulator high-water memory in the existing representative measurements; keep registration at subbatch granularity and preserve separate read-group planning. Record neutral/negative outcomes as well as improvements.
+This consolidates existing acceptance obligations; it does not create a second performance campaign or claim those measurements are complete. GPU child-Step contract and non-bulk chunk-rollover acceptance remain in #153; cross-run resource verification remains in #209.
+Activity
+monarin
+added
+psana2-gpupsana2 GPU processing, device placement, memory, and related follow-ups
+on Nov 13, 2026
+monarin
+added the
+Bug
+issue type on Nov 13, 2026
+monarin
+added a parent issue on Nov 13, 2026
+psana2-gpu: Implementation and follow-ups #291
+monarin
+self-assigned this
+on Dec 11, 2026
+Sign up for free to join this conversation on GitHub. Already have an account? Sign in to comment
+Metadata
+Metadata
+Assignees
+monarin
+Labels
+psana2-gpupsana2 GPU processing, device placement, memory, and related follow-ups
+Type
+Bug
+Projects
+No projects
+Milestone
+No milestone
+Relationships
+None yet
+Development
+No branches or pull requests
+Issue actions
+Open in GitHub Copilot app
+You can’t perform that action at this time.

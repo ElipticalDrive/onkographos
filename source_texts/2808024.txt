@@ -1,0 +1,1230 @@
+GTSAM is a library of C++ classes that implement smoothing and mapping (SAM) in robotics and vision, using factor graphs and Bayes networks as the underlying computing paradigm rather than sparse matrices. - Add CUDA nonlinear optimization with cuDSS and PCG backends by leolrg · Pull Request #2706 · borglab/gtsam
+
+Add CUDA nonlinear optimization with cuDSS and PCG backends by leolrg · Pull Request #2706 · borglab/gtsam · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+leolrg
+commented
+Aug 18, 2026
+Copy link
+Copy Markdown
+Contributor
+Summary
+This PR adds opt-in CUDA acceleration for nonlinear factor-graph optimization.
+It introduces two complementary paths:
+A general sparse Levenberg-Marquardt optimizer for factor graphs whose
+factors linearize to unconstrained Jacobian factors.
+A fully GPU-resident SFM optimizer specialized for BAL-style bundle
+adjustment.
+Both paths use a shared CUDA linear-solver layer supporting:
+cuDSS sparse direct solves
+matrix-free preconditioned conjugate gradient (PCG)
+dense Schur Cholesky for the specialized SFM path
+CUDA remains experimental and disabled by default, so existing CPU builds and
+APIs are unchanged.
+What is included
+Shared CUDA infrastructure
+RAII wrappers for device arrays, pinned host memory, streams, and events
+reusable dense, sparse, and operator-based linear-system interfaces
+a shared LinearSolverSession lifecycle
+cuDSS symbolic-analysis reuse
+device-resident PCG with warm starts
+Jacobi and block-Jacobi preconditioners
+backend-independent solver statistics and profiling
+consistent naming under the gtsam::cuda namespace
+General sparse CUDA LM
+gtsam::cuda::SparseLevenbergMarquardtOptimizer accepts a normal
+NonlinearFactorGraph and Values.
+The graph topology is compiled once into a reusable sparse-Jacobian plan.
+During optimization:
+factor linearization and sparse-Jacobian packing run in parallel on the CPU;
+Jacobian numerics are transferred into a persistent GPU allocation;
+CUDA updates the transpose and applies the normal-equation operator;
+cuDSS forms and solves the sparse normal matrix, or PCG applies the
+matrix-free (J^T J + lambda D) operator;
+retraction and nonlinear trial-error evaluation remain on the CPU;
+final Values are exposed through the normal optimizer interface.
+Unsupported graphs fall back to the standard CPU LM optimizer by default.
+Applications that require CUDA execution can set fallbackOnUnsupported to
+false.
+GPU-resident SFM LM
+gtsam::cuda::SfmLevenbergMarquardtOptimizer provides a specialized path for
+BAL-style bundle adjustment.
+Projection linearization, Schur/full-normal system construction, damping,
+linear solve, retraction, and trial-error evaluation remain on the GPU. The
+host only drives the LM lambda search, and final values are downloaded once.
+Supported graph factors are GeneralSFMFactor<PinholeCamera,
+Point3>. The converter also accepts the corresponding point-oriented
+BatchFactor representation. Unit, diagonal, isotropic, Huber, and Tukey
+projection noise models are supported.
+Formulation
+Available backends
+Schur complement
+Dense Cholesky, cuDSS, PCG
+Full normal equations
+cuDSS, PCG
+The lower-level optimizeSfm() and optimizeSfmWithoutValueDownload() entry
+points operate directly on SfmData.
+BatchFactor integration
+BatchFactor groups identical factors into one contiguous nonlinear factor and
+linearizes them into a BatchJacobianFactor.
+For BAL, point batching enables the faster CPU path discussed in
+#2299 and is also accepted by
+the specialized CUDA graph adapter.
+Point batching should not be interpreted as an additional GPU speedup. On the
+specialized CUDA SFM path, raw and point-batched representations have nearly
+identical performance:
+Dataset
+Raw factors
+Point BatchFactor
+Raw/batched
+BAL-16
+0.111 s
+0.112 s
+0.993x
+BAL-88
+0.386 s
+0.390 s
+0.991x
+BAL-135
+0.546 s
+0.558 s
+0.978x
+Its value on the CUDA side is API compatibility and compact graph conversion.
+Building
+PCG only requires the CUDA Toolkit:
+```
+cmake -S . -B build-cuda \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DGTSAM_ENABLE_CUDA=ON \
+  -DGTSAM_ENABLE_CUDSS=OFF
+cmake --build build-cuda -j
+```
+To also enable cuDSS:
+```
+cmake -S . -B build-cuda-cudss \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DGTSAM_ENABLE_CUDA=ON \
+  -DGTSAM_ENABLE_CUDSS=ON
+cmake --build build-cuda-cudss -j
+```
+If cuDSS is outside the CUDA or Conda search paths, provide
+CUDSS_INCLUDE_DIR and CUDSS_LIBRARY explicitly.
+General optimizer usage
+cuDSS
+```
+#include <gtsam/nonlinear/cuda/SparseLevenbergMarquardt.h>
+
+using namespace gtsam;
+using namespace gtsam::cuda;
+
+NonlinearFactorGraph graph = /* ... */;
+Values initial = /* ... */;
+
+SparseLevenbergMarquardtParams params;
+LevenbergMarquardtParams::SetCeresDefaults(&params);
+params.linear.backend = LinearSolverType::Cudss;
+params.fallbackOnUnsupported = false;
+params.collectTiming = true;
+
+// Optional: params.setOrdering(ordering);
+
+SparseLevenbergMarquardtOptimizer optimizer(graph, initial, params);
+const Values& result = optimizer.optimize();
+const auto& diagnostics = optimizer.result();
+```
+CUDA PCG
+```
+SparseLevenbergMarquardtParams params;
+LevenbergMarquardtParams::SetCeresDefaults(&params);
+
+params.linear.backend = LinearSolverType::Pcg;
+params.pcg.relativeTolerance = 1e-6;
+params.pcg.maxIterations = 5000;
+params.pcg.warmStart = true;
+params.pcg.convergenceCheckInterval = 10;
+params.pcgPreconditioner = DevicePcgPreconditioner::BlockJacobi;
+params.fallbackOnUnsupported = false;
+
+SparseLevenbergMarquardtOptimizer optimizer(graph, initial, params);
+const Values& result = optimizer.optimize();
+```
+PCG does not use a variable ordering because it does not factor the matrix. Its
+runtime depends strongly on graph topology and preconditioner quality.
+Specialized SFM usage
+```
+#include <gtsam/slam/cuda/SfmLevenbergMarquardt.h>
+
+using namespace gtsam;
+using namespace gtsam::cuda;
+
+SfmLevenbergMarquardtParams params =
+    SfmLevenbergMarquardtParams::ceresDefaults();
+params.formulation = SfmSystemFormulation::Schur;
+params.linear.backend = LinearSolverType::DenseCholesky;
+
+SfmLevenbergMarquardtOptimizer optimizer(graph, initial, params);
+const Values& result = optimizer.optimize();
+const auto& diagnostics = optimizer.result();
+```
+Selecting Schur-PCG instead:
+```
+params.formulation = SfmSystemFormulation::Schur;
+params.linear.backend = LinearSolverType::Pcg;
+params.pcg.relativeTolerance = 1e-6;
+params.pcg.maxIterations = 1000;
+params.pcg.warmStart = true;
+```
+For direct SfmData use:
+```
+SfmLevenbergMarquardtResult result = optimizeSfm(data, params);
+Values optimized = result.optimizedValues;
+```
+optimizeSfmWithoutValueDownload() is available when final host Values are not
+required.
+Solver and ordering guidance
+Specialized BAL/SFM: dense Schur Cholesky was fastest in the current
+benchmark.
+General factor graphs: cuDSS automatic ordering was the most consistent
+backend across Pose2, Pose3, and Stereo VO.
+CUDA PCG: competitive on BAL, Stereo VO, and selected dense pose graphs,
+but not a universal replacement for cuDSS.
+User-provided Ordering objects are supported only for cuDSS.
+cuDSS automatic ordering beat every tested manual CUDA ordering on the Pose
+and Stereo workloads.
+CPU ordering was benchmarked with COLAMD, METIS, natural, landmark-first, and
+pose-first variants.
+Performance methodology
+Measurements were collected with:
+Release build (-O3 -DNDEBUG)
+CUDA 13.0
+NVIDIA A100 80 GB PCIe
+32-vCPU AMD EPYC Milan host
+TBB enabled
+one warm-up followed by five measured repetitions
+alternating CPU/GPU execution order
+medians of full optimizer external-wall time
+dataset parsing excluded
+optimizer construction, device setup, and all LM iterations included
+The specialized BAL comparison used a fresh process for every sample. Every
+process first solved the same unrelated tiny BAL problem, and that warm-up was
+discarded.
+Direct-solver results matched CPU objectives to near machine precision. PCG
+used a 1e-6 relative residual tolerance and was checked against a 1e-3 relative
+objective tolerance.
+General cuDSS: Pose2
+Dataset
+Poses
+Constraints
+CPU
+CUDA cuDSS
+Speedup
+Ring
+434
+459
+0.050 s
+0.035 s
+1.43x
+Intel
+943
+1,837
+0.080 s
+0.045 s
+1.78x
+Manhattan Olson
+3,500
+5,598
+0.536 s
+0.177 s
+3.02x
+City10000
+10,000
+20,687
+1.070 s
+0.374 s
+2.86x
+GTSAM w10000
+10,000
+64,311
+4.138 s
+1.136 s
+3.64x
+General cuDSS: Pose3
+Dataset
+Poses
+Constraints
+LM iterations
+CPU
+CUDA cuDSS
+Speedup
+Vertigo Sphere2500
+2,500
+4,949
+14
+0.679 s
+0.218 s
+3.11x
+Slambook2 Sphere2500
+2,500
+9,799
+13
+0.799 s
+0.258 s
+3.10x
+GTSAM sphere_smallnoise
+2,200
+8,647
+50 (cap)
+2.707 s
+0.745 s
+3.64x
+General cuDSS: Stereo VO
+Dataset
+Factors
+Values
+CPU
+CUDA cuDSS
+Speedup
+Stereo26
+8,190
+2,660
+0.217 s
+0.092 s
+2.35x
+Stereo77
+52,545
+15,715
+2.175 s
+0.629 s
+3.46x
+Stereo135
+88,782
+26,271
+3.898 s
+1.088 s
+3.58x
+General CUDA PCG
+The general PCG campaign used matrix-free normal equations, block-Jacobi
+preconditioning, warm starts, a 1e-6 relative tolerance, and a 5,000-iteration
+cap. Each result is the median of five paired measurements. Speedup uses the
+CPU run paired with that solver campaign.
+BAL
+Dataset
+CUDA cuDSS
+CUDA PCG
+Tiny BAL 3/7
+0.022 s (0.22x)
+0.097 s (0.07x)
+BAL-16
+0.676 s (3.42x)
+0.391 s (6.08x)
+BAL-88
+2.484 s (2.93x)
+1.378 s (5.20x)
+BAL-135
+3.298 s (2.09x)
+1.537 s (4.75x)
+Tiny problems are dominated by CUDA initialization and launch overhead.
+Pose2
+Dataset
+CUDA PCG
+Paired CPU/PCG
+Ring
+1.071 s
+0.04x
+Intel
+0.489 s
+0.15x
+Manhattan Olson
+1.791 s
+0.25x
+City10000
+1.156 s
+0.87x
+GTSAM w10000
+2.208 s
+1.83x
+PCG is therefore not recommended as the default Pose2 backend. The sparse
+direct cuDSS backend is substantially faster and more predictable for these
+graphs.
+Pose3 and Stereo VO
+Dataset
+CUDA PCG
+Paired CPU/PCG
+Vertigo Sphere2500
+0.897 s
+0.80x
+Slambook2 Sphere2500
+1.002 s
+0.94x
+GTSAM sphere_smallnoise
+0.714 s
+4.70x
+Stereo26
+0.128 s
+1.68x
+Stereo77
+0.861 s
+2.68x
+Stereo135
+1.588 s
+2.39x
+The GTSAM Pose3 case reaches the configured 50-iteration nonlinear limit on
+both CPU and CUDA paths; it does not hit the PCG iteration cap.
+Specialized BAL: best CPU versus CUDA solvers
+The CPU baseline is the current point-BatchFactor multifrontal path from
+#2299. All CUDA columns use the
+specialized resident SFM implementation with the point-batched graph
+representation.
+Dataset
+Best CPU
+Dense Schur CUDA
+Schur-PCG CUDA
+Full-normal PCG CUDA
+BAL-16
+1.069 s
+0.112 s (9.56x)
+0.321 s (3.33x)
+0.422 s (2.53x)
+BAL-88
+3.398 s
+0.390 s (8.72x)
+1.052 s (3.23x)
+1.731 s (1.96x)
+BAL-135
+4.438 s
+0.558 s (7.95x)
+1.207 s (3.68x)
+2.018 s (2.20x)
+The specialized PCG results are five-sample medians. Across all 30 specialized
+PCG measurements, every solve converged with no iteration-cap hit or numerical
+breakdown.
+Dataset
+Schur PCG iterations
+Full-normal PCG iterations
+BAL-16
+410
+920
+BAL-88
+670
+1,570
+BAL-135
+530
+1,220
+Schur-PCG consistently outperformed full-normal PCG, but dense Schur remained
+the fastest specialized BAL backend on this GPU.
+Reproducing the benchmarks
+The general benchmark runner supports cuDSS automatic ordering, supplied GTSAM
+ordering, and PCG:
+```
+./build-cuda-cudss/timing/cuda_sparse/timeCudaSparseLM \
+  --warmups 1 \
+  --repeats 5 \
+  --all-cuda-configurations \
+  --datasets bal16,bal135,pose2,pose3,stereo26,stereo77,stereo135 \
+  --data-dir /path/to/datasets
+```
+The specialized SFM runner exposes all formulation/backend combinations:
+```
+./build-cuda-cudss/timing/sfm_ba/timeCudaSFMBAL \
+  --cuda-lm-graph \
+  --configuration schur-pcg \
+  --cuda-lm-graph-kind point-batch \
+  --cuda-warmup-file /path/to/unrelated-small-bal.txt \
+  --output-format json \
+  /path/to/problem.txt
+```
+Available configurations are schur-dense, schur-cudss-auto,
+schur-cudss-gtsam, schur-pcg, full-normal-cudss-auto,
+full-normal-cudss-gtsam, and full-normal-pcg.
+Diagnostics
+Both optimizers expose backend-independent diagnostics including:
+selected backend and linear-system representation
+final objective and termination reason
+accepted iterations and lambda attempts
+symbolic analysis, factorization, and solve counts
+total PCG iterations, cap hits, and breakdowns
+applied scalar permutation
+host-to-device and device-to-host transfer counts
+optional per-stage and per-attempt timing
+The timing fields document which measurements overlap and must not be summed as
+an exclusive wall-time partition.
+Limitations
+CUDA support is experimental and opt-in.
+Both optimizers are batch optimizers with fixed graph topology.
+The general path requires factors that linearize to finite, unconstrained
+JacobianFactor objects.
+Generic factor linearization, retraction, and nonlinear error evaluation
+remain on the CPU.
+The specialized SFM path supports the BAL camera/point model described above,
+not arbitrary projection-factor types.
+Dense Cholesky is available only for the reduced Schur system.
+User-provided ordering applies only to cuDSS.
+PCG performance is topology- and conditioning-dependent.
+Small graphs may be faster on the CPU because they cannot amortize CUDA setup.
+Performance numbers describe one machine and are not universal guarantees.
+Documentation
+gtsam/nonlinear/doc/SparseLevenbergMarquardtOptimizer.md
+gtsam/slam/doc/SfmLevenbergMarquardtOptimizer.md
+gtsam/slam/doc/SfmGncOptimizer.md
+Verification
+The CUDA/cuDSS benchmark targets rebuilt successfully after measurement.
+The following test executables pass in the CUDA + cuDSS Release build:
+testCudaBase
+testCudaNames
+testCudaLinearSolver
+testBatchFactor
+testCudaDeviceValues
+testCudaSparseJacobian
+testCudaSparseLevenbergMarquardt
+testCudaSfm
+testSfmBalBenchmark
+testSfmPointBatchSchur
+git diff --check also reports no whitespace errors.
+leolrg
+added 30 commits
+July 10, 2026 07:18
+docs: design direct sparse Jacobian GPU prototype
+447b893
+docs: design CUDA SFM progress presentation
+2ee80e6
+bench: measure SFM linearization feasibility
+9889573
+docs: track CUDA LM timing deck source
+08c349d
+bench: time CPU retract and trial error
+d21004c
+benchmark: record SFM hybrid baseline feasibility
+6549622
+docs: clarify SFM hybrid benchmark scope
+f844055
+docs: add CUDA SFM progress deck
+de21b76
+docs: fix CUDA SFM deck scope labels
+0f639b4
+docs: correct CUDA backend slide title
+5df4c08
+docs: refine CUDA SFM progress deck
+87ec4c9
+docs: clarify hybrid transfer rounding
+70e78c2
+docs: finalize CUDA SFM progress deck QA
+893ff4d
+docs: refine CUDA SFM deck visual hierarchy
+f990a2a
+docs: clarify graph representation boundaries
+d742aaf
+docs: simplify current implementation slide
+a35e60a
+docs: label optimize timing segments
+b7563b3
+docs: simplify general solver baseline slide
+8416ef8
+feat: add sparse Jacobian assembly plan
+66362b2
+feat: add pinned sparse Jacobian host buffers
+a6b84c6
+fix: value-initialize pinned host arrays
+10a2665
+feat: stream Jacobian factors into cached CSR
+a92900f
+docs: clarify sparse Jacobian streaming contract
+ca066c0
+feat: parallelize sparse Jacobian streaming
+2aeaf82
+docs: clarify parallel streaming failure contract
+0c43905
+docs: correct sparse GPU solver lifecycle plan
+68e8b4b
+docs: make sparse GPU tests precede implementation
+8de0b07
+feat: form sparse normal equations with cuSPARSE
+a38c2a6
+fix: reject mismatched sparse Jacobian plans
+b0b3b88
+fix: surface cuDSS factorization failures
+a9db4d0
+leolrg
+commented
+Aug 19, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+Correction to "left on the table" above (8d3b148, 952120f)
+Both items in the previous comment have moved, and one of my recommendations was wrong. Updating rather than editing that comment, since it may already have been read.
+The projection-batch host build is done, and it was not what I said it was
+I attributed the ~39 ms to the traversal being single-threaded. Most of it was simpler than that: observations, sqrtInfos, and robustModels grew by push_back from empty while only pointObservationOffsets was reserved. observations alone reaches 24 B x 553336 = 13.3 MB, so that is roughly twenty reallocate-and-copy rounds.
+8d3b148 sums the track measurement counts in a first pass and reserves all three. Reading only the counts stays inside the contiguous track array, so the sizing pass does not touch the scattered per-track measurement storage.
+Projection batch construction 39 -> 25 ms. Cumulative effect of the four commits, 5 reps, medians:
+dataset
+backend
+setup
+total
+dubrovnik-135-90642
+dense-cholesky
+-42.9%
+-18.1%
+ladybug-16-22106
+dense-cholesky
+-45.6%
+-19.5%
+dubrovnik-135-90642
+pcg
+-46.8%
++1.0%
+problem-257-65132
+pcg
+-38.6%
++4.7%
+ladybug-16-22106
+cudss
+-9.4%
+-1.1%
+dubrovnik-135-90642
+cudss
++0.4%
++0.4%
+The PCG and cuDSS totals are unchanged because the linear solve dominates them; cuDSS setup on dubrovnik-135-90642 is symbolic analysis, which none of this touches. testCudaSfm and testCudaDeviceValues pass.
+The remaining ~25 ms is the traversal proper: 90642 tracks each holding a separately heap-allocated measurement vector, so one cache miss per track. It parallelizes cleanly once the counts exist (prefix-sum the offsets, then fill disjoint ranges), but that introduces threading into a header-only host build for ~15% of setup, which does not look like the right trade here.
+My suggested index fix was wrong
+I proposed making DeviceValues::index() lazy on the grounds that the residual ~13 ms is index construction. The premise holds; the diagnosis did not.
+Before recommending a contract change I tested the fully contract-preserving version: the trial buffer's index is entry for entry identical to the current buffer's, so it can be copied instead of rebuilt key by key. Implemented as a uninitializedLike() on DeviceValues with a virtual clone on the block storage. Measured: no change, allocate trial values 7.2 -> 6.9-8.1 ms. The cost is not rehashing, which d2a672d already removed with the reserve; it is 90777 individual node allocations and bucket links, and copying an unordered_map pays exactly those. Reverted rather than carried.
+That leaves the storage itself as the only real lever. Options, for whoever wants to take it:
+Option
+Recovers
+Cost
+Sorted vector<DeviceVariableSlot> instead of unordered_map
+most of ~13 ms
+lookup O(1) -> O(log n), add() needs a bulk form
+Lazy build on first index()
+~13 ms
+duplicate-key rejection leaves addBlock
+Share one index between current and trial
+~7 ms
+lifetime coupling between two DeviceValues
+The sorted vector looks best: DeviceVariableIndex is new in this PR with no external users, its public surface stays the same apart from a bulk insert, and nothing in the hot path looks variables up by key at all -- the solver addresses them by slot, and index() is read only by testCudaSfm and testCudaDeviceValues. I would not take the lazy option even though I suggested it: it moves duplicate-key rejection out of addBlock, so bad input stops failing at the point of the mistake for the same gain.
+Not doing either in this PR unless you would like it here.
+On the TODO
+952120f removes the setup perf TODO I added. The reserve above invalidated half of it one commit later, which is the same way the TODO it replaced came to claim a duplicate upload that never existed. Only the fact a reader cannot get from the code is kept: the two uploads carry disjoint data. Measurements stay in commit messages and this thread, which are dated.
+leolrg
+and others
+added 4 commits
+August 20, 2026 01:15
+docs: link the CUDA solver documentation from the README
+…
+d06e5b0
+```
+docs/CUDA_LINEAR_SOLVERS.md was not reachable from the README, and it named
+the three optimizer walkthroughs without linking them, so nothing led a
+reader from the front page to the CUDA docs.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+```
+style: use /// for single-line doxygen comments in CUDA headers
+…
+95b2b43
+```
+Repo guidance asks for /// rather than /** */ on one-line documentation
+comments. This covers the headers where that is the only change; the
+remaining conversions ride along with the reordering and relocation commits
+that follow, for 183 conversions across gtsam/*/cuda in total.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+```
+refactor: put the CUDA LM optimizer classes ahead of their diagnostics
+…
+a9589e8
+```
+Both headers made a reader pass every timing, transfer, and profile struct
+before reaching the class those structs describe: 204 lines in
+SparseLevenbergMarquardt.h and 207 in SfmLevenbergMarquardt.h. Only the
+params type is needed for ordinary use, so the classes now follow it
+directly and the diagnostics types are defined below them.
+
+SparseLevenbergMarquardtOptimizer is already pimpl'd and reaches its result
+only by reference, so a forward declaration was enough.
+SfmLevenbergMarquardtOptimizer held its result by value, which forced the
+whole profile chain to be complete ahead of the class; it now holds a
+unique_ptr, with the destructor, iterations(), and result() defined in the
+.cu. The prvalue assignment in optimize() still moves.
+
+Also expands the SFM class comment to cover the device-resident contrast
+with SparseLevenbergMarquardtOptimizer, the accepted factor and value types,
+Schur elimination and backend selection, and that the params type is what
+routes a problem here.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+```
+refactor: move non-installed CUDA headers under cuda/internal/
+…
+9770ff7
+```
+The public CUDA surface was already only six headers -- base/cuda plus
+DeviceSparseSpdSystem.h, LinearSolver.h, LinearSystem.h,
+SparseLevenbergMarquardt.h, SfmLevenbergMarquardt.h, and SfmTypes.h -- but
+that was visible only by reading the install lists in CMakeLists.txt, and
+gtsam/nonlinear/cuda/internal/PcgLmPolicy.h was the sole file placed
+accordingly. Assembly plans, kernels, Schur operators, and concrete solvers
+now live under cuda/internal/ in their package, so the tree states the split
+the install lists already made.
+
+No install list changes were needed, and none of the six public headers
+includes anything under internal/. GLOB_RECURSE picks up the new
+subdirectories, and a GTSAM_ENABLE_CUDA=OFF configure still excludes the
+whole cuda/ tree.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+```
+dellaert
+commented
+Aug 20, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Member
+@leolrg I tried on my machine, but
+```
+[ 21%] Building CXX object gtsam/CMakeFiles/gtsam.dir/nonlinear/FixedLagSmoother.cpp.o
+/home/dellaert/git/gtsam/gtsam/linear/cuda/internal/PcgSolver.cu(62): error: no instance of overloaded function "atomicAdd" matches the argument list
+            argument types are: (double *, const double)
+```
+codex says: "Immediate failure: the build cached CMAKE_CUDA_ARCHITECTURES=52. Five atomicAdd(double*, double) calls in PcgSolver.cu (line 62) fail because double-precision atomicAdd requires compute capability 6.0+. NVIDIA confirms this requirement."
+So maybe it works for your beefy machine but not for regular CUDA cards? I have a GeForce RTX 5060 Ti in this machine. My nvidia-smi:
+```
+Wed Aug 19 21:49:24 2026
++-----------------------------------------------------------------------------------------+
+| NVIDIA-SMI 580.173.02             Driver Version: 580.173.02     CUDA Version: 13.0     |
++-----------------------------------------+------------------------+----------------------+
+| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |
+| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
+|                                         |                        |               MIG M. |
+|=========================================+========================+======================|
+|   0  NVIDIA GeForce RTX 5060 Ti     Off |   00000000:01:00.0  On |                  N/A |
+|  0%   41C    P5             10W /  180W |     585MiB /  16311MiB |     23%      Default |
+|                                         |                        |                  N/A |
++-----------------------------------------+------------------------+----------------------+
+
++-----------------------------------------------------------------------------------------+
+| Processes:                                                                              |
+|  GPU   GI   CI              PID   Type   Process name                        GPU Memory |
+|        ID   ID                                                               Usage      |
+|=========================================================================================|
+|    0   N/A  N/A            5395      G   /usr/lib/xorg/Xorg                      392MiB |
+|    0   N/A  N/A            5571      G   /usr/bin/gnome-shell                     51MiB |
+|    0   N/A  N/A           13138      G   ...rack-uuid=3190708988185955192         89MiB |
++-----------------------------------------------------------------------------------------+
+```
+docs: add file-level doxygen blocks to the CUDA sources
+…
+dae8e7b
+```
+Every CUDA source file was missing both the GTSAM license preamble and the
+@file/@brief/@author/@Date block that ~94% of the rest of the library carries.
+Add both to all 61 files under gtsam/*/cuda/, the testCuda* tests, and the CUDA
+timing tools, matching the shape used by gtsam/nonlinear/BatchFactor.h.
+
+Each @brief is condensed from the file's existing class-level comment; .cu/.cpp
+files share their header's brief. @Date is each file's own first-commit date,
+so the files renamed out of the earlier Cuda*-prefixed batch keep their
+original dates.
+
+Purely additive: every file is +18/-0, no existing line moved.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+```
+leolrg
+commented
+Aug 20, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+@leolrg I tried on my machine, but
+```
+[ 21%] Building CXX object gtsam/CMakeFiles/gtsam.dir/nonlinear/FixedLagSmoother.cpp.o
+/home/dellaert/git/gtsam/gtsam/linear/cuda/internal/PcgSolver.cu(62): error: no instance of overloaded function "atomicAdd" matches the argument list
+            argument types are: (double *, const double)
+```
+codex says: "Immediate failure: the build cached CMAKE_CUDA_ARCHITECTURES=52. Five atomicAdd(double*, double) calls in PcgSolver.cu (line 62) fail because double-precision atomicAdd requires compute capability 6.0+. NVIDIA confirms this requirement."
+So maybe it works for your beefy machine but not for regular CUDA cards? I have a GeForce RTX 5060 Ti in this machine. My nvidia-smi:
+```
+Wed Aug 19 21:49:24 2026
++-----------------------------------------------------------------------------------------+
+| NVIDIA-SMI 580.173.02             Driver Version: 580.173.02     CUDA Version: 13.0     |
++-----------------------------------------+------------------------+----------------------+
+| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |
+| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
+|                                         |                        |               MIG M. |
+|=========================================+========================+======================|
+|   0  NVIDIA GeForce RTX 5060 Ti     Off |   00000000:01:00.0  On |                  N/A |
+|  0%   41C    P5             10W /  180W |     585MiB /  16311MiB |     23%      Default |
+|                                         |                        |                  N/A |
++-----------------------------------------+------------------------+----------------------+
+
++-----------------------------------------------------------------------------------------+
+| Processes:                                                                              |
+|  GPU   GI   CI              PID   Type   Process name                        GPU Memory |
+|        ID   ID                                                               Usage      |
+|=========================================================================================|
+|    0   N/A  N/A            5395      G   /usr/lib/xorg/Xorg                      392MiB |
+|    0   N/A  N/A            5571      G   /usr/bin/gnome-shell                     51MiB |
+|    0   N/A  N/A           13138      G   ...rack-uuid=3190708988185955192         89MiB |
++-----------------------------------------------------------------------------------------+
+```
+It's most likely just a Cmake issue. I'm looking into it right now.
+fix: pin CUDA architectures so the kernels compile on any supported GPU
+…
+92bc2f3
+```
+HandleCuda.cmake never set CMAKE_CUDA_ARCHITECTURES. Because the top-level
+cmake_minimum_required(VERSION 3.16...3.29) makes CMP0104 NEW, CMake filled it
+in with nvcc's own default, which is 52 through CUDA 12. The kernels accumulate
+into double-precision buffers with atomicAdd, which requires compute capability
+6.0, so on those toolkits the build failed with five "no instance of overloaded
+function atomicAdd" errors regardless of the GPU installed.
+
+Default CMAKE_CUDA_ARCHITECTURES to native before enable_language(CUDA), reject
+anything below 6.0 with an actionable message (which also catches a value
+inherited from an older build directory), and report the chosen architectures.
+Guard base/cuda/Errors.h with #error for builds that bypass this CMake, and
+document the requirement.
+
+Verified by compiling every CUDA translation unit for 75, 80, 86, 89, 90, and
+120.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+```
+leolrg
+commented
+Aug 20, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+@dellaert I fixed the cmake issue.
+Your 5060 Ti is compute capability 12.0, and double-precision atomicAdd needs 6.0+, so anything Pascal (2016) or newer is fine. The build was compiling for sm_52, which not only lacks that atomic but isn't your GPU either.
+The cause: cmake/HandleCuda.cmake never set CMAKE_CUDA_ARCHITECTURES. Our top-level cmake_minimum_required(VERSION 3.16...3.29) makes CMP0104 NEW, so CMake fills that variable in from nvcc's own default — 52 through CUDA 12. It built on my machine only because that build directory had been configured with an explicit -DCMAKE_CUDA_ARCHITECTURES=80, so the PR never actually declared a minimum architecture and whether it compiled depended on which nvcc you had.
+The fix defaults CMAKE_CUDA_ARCHITECTURES to native (set before enable_language(CUDA) so CMake doesn't overwrite it), hard-errors below 6.0 with a message saying why and what to pass, prints the chosen architectures at configure time, and guards gtsam/base/cuda/Errors.h with #error for builds that bypass our CMake — one clear message instead of five atomicAdd overload errors. Requirement documented in docs/CUDA_LINEAR_SOLVERS.md. I compiled every CUDA translation unit for 75, 80, 86, 89, 90, and 120, so Blackwell is fine once the architecture is right.
+Could you try to delete the existing build directory (since the cached 52 survives a reconfigure) and rebuild?
+dellaert
+commented
+Aug 20, 2026
+Copy link
+Copy Markdown
+Member
+Following a Codex suggestion, I tested the architecture fix on an RTX 5060 Ti (sm_120) with both CUDA 12.0 and CUDA 13 installed. Even from a fresh build directory, CMake selected /usr/bin/nvcc (CUDA 12.0.140). The new native default correctly resolved the architecture to 120, but configuration still succeeded and compilation later failed with:
+```
+nvcc fatal: Unsupported gpu architecture 'compute_120'
+```
+Codex suggested selecting CUDA 13 manually:
+```
+cmake -S . -B build \
+  -DGTSAM_ENABLE_CUDA=ON \
+  -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.0/bin/nvcc \
+  -DCUDAToolkit_ROOT=/usr/local/cuda-13.0 \
+  -DCMAKE_CUDA_ARCHITECTURES=120
+```
+That fixes the local build, but I would prefer a more automatic solution for users with multiple CUDA installations. Could HandleCuda.cmake, before enable_language(CUDA), prefer a compiler under CUDAToolkit_ROOT, CUDA_HOME, or the standard /usr/local/cuda symlink when the user has not explicitly set CMAKE_CUDA_COMPILER/CUDACXX? Ideally it would select an nvcc capable of targeting the native architecture.
+As a fallback, I suggest adding a configure-time try_compile after enable_language(CUDA) to verify that the selected compiler accepts CMAKE_CUDA_ARCHITECTURES. If automatic selection is not possible, it could at least fail during configuration with an actionable message such as:
+```
+CUDA compiler /usr/bin/nvcc (12.0.140) cannot target architecture 120.
+Select a compatible compiler using CUDACXX or
+-DCMAKE_CUDA_COMPILER=/path/to/nvcc.
+```
+This would avoid discovering the mismatch only after starting the full build.
+dellaert
+commented
+Aug 20, 2026
+Copy link
+Copy Markdown
+Member
+I also encountered a bunch of warnings (which are treated by as errors by gtsam default settings) and some actual errors. I asked codex to post them in the next comment.
+dellaert
+commented
+Aug 20, 2026
+Copy link
+Copy Markdown
+Member
+Follow-up from a local make -j10 check run after manually selecting CUDA 13 (/usr/local/cuda-13.0/bin/nvcc) with CMAKE_CUDA_ARCHITECTURES=120. This got past the original compute_120 rejection, but the normal build (GTSAM_BUILD_WITH_WERROR=ON, Clang 18.1.3) stopped at 7% on:
+gtsam/nonlinear/cuda/SparseLevenbergMarquardt.cpp:92: typeid(*graph[status.factorIndex]) triggers -Wpotentially-evaluated-expression, promoted to an error by -Werror.
+I then did a diagnostic continuation by demoting only that warning. It exposed two additional warning-as-error failures in the CUDA tests:
+gtsam/nonlinear/tests/testCudaDeviceValues.cpp:48: unused kProfileKey (-Wunused-const-variable).
+gtsam/nonlinear/tests/testCudaSparseLevenbergMarquardt.cpp:1183: unnecessary target lambda capture (-Wunused-lambda-capture).
+That test file also has the same potentially-evaluated typeid(*graph[...]) warning at lines 694, 718, 918, 978, and 1170.
+There is also a large volume of repeated NVCC warnings across the CUDA translation units:
+warning #20015-D from bundled Eigen CUDA Complex.h: a __host__ __device__ function calls a constexpr host function; NVCC suggests --expt-relaxed-constexpr.
+warning Added test for subgraph preconditioner in shonan and refined error message #611-D in NoiseModel.h: Isotropic::whitenInPlace and Robust::whitenInPlace only partially override the base virtual overload set.
+warning Force nonnegative scale for Sim(3) #997-D in BatchJacobianFactor.h / BatchFactor.h: base Factor::error(HybridValues) is hidden by derived error declarations.
+After demoting those three Clang warnings for diagnostics only, compilation reached 60% without another error category. I stopped there rather than spending another full build cycle, so this is a compile summary, not a completed test-result report. The temporary warning demotions have been removed from the CMake cache; GTSAM_BUILD_WITH_WERROR=ON is restored.
+The CUDA 13 compiler selection and warning demotions here were Codex-assisted diagnostics. I would still prefer the CMake logic to select a toolkit/compiler that supports the requested architecture automatically, rather than requiring users to set CMAKE_CUDA_COMPILER manually.
+leolrg
+and others
+added 4 commits
+August 20, 2026 06:51
+fix: select a CUDA toolkit that can target the requested architectures
+…
+9f6dde7
+```
+CMake searches PATH for nvcc, so a machine with several toolkits installed
+can pick one too old for the GPU it has: CUDA 12.0 rejects compute_120 even
+where the driver supports Blackwell, and the mismatch only surfaces partway
+through the build.
+
+Choose the compiler before enable_language(CUDA) when the user has not: try
+CUDAToolkit_ROOT, CUDA_HOME, CUDA_PATH, /usr/local/cuda, PATH, then the newest
+/usr/local/cuda-*, and take the first nvcc that compiles for the requested
+architectures. "native" is resolved from nvidia-smi so it can be tested, and
+the chosen toolkit becomes CUDAToolkit_ROOT so its libraries cannot come from
+a different install. A compiler that cannot target the architectures fails
+during configuration, naming the alternatives that were tried, rather than
+after a long build.
+
+Also quiet the nvcc diagnostics that repeat in every CUDA translation unit:
+--expt-relaxed-constexpr for Eigen's device code, and borglab#611-D and borglab#997-D, which
+report long-standing overload sets in NoiseModel.h and BatchFactor.h that
+neither GCC nor Clang report.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+```
+fix: clear the Clang -Werror failures in the CUDA sources
+…
+3cb610a
+```
+Clang reports typeid over an operand with side effects under
+-Wpotentially-evaluated-expression, which -Werror promotes to an error, so
+bind the factor to a reference first. Move kProfileKey inside the
+GTSAM_ENABLE_CUDSS block that holds its only uses, where it is otherwise
+unused, and drop the redundant capture of a constexpr.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+```
+fix: refuse 'native' when no GPU can be read
+…
+6a61168
+```
+nvcc treats -arch=native without a GPU as a warning, not an error, and falls
+back to its own default architecture -- 52 through CUDA 12 -- so the kernels
+fail on double-precision atomicAdd well into the build. A GPU-less build host
+hit this despite the architecture checks, because the requested value is the
+string "native" and no capability could be resolved to check. Ask for explicit
+architectures in that case.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+```
+fix: default to the detected architectures below CMake 3.24, and name…
+…
+054a987
+```
+… the
+
+architecture nvcc refused
+
+There is no "native" before CMake 3.24, and the fixed fallback of 60 cannot
+work: 6.0 is the oldest capability the kernels support and is also one that
+CUDA 13 has dropped, so cmake 3.22 with a current toolkit failed to configure
+on GTSAM's own default. Detect the capabilities once and use them for both the
+pre-3.24 default and the "native" checks.
+
+The rejection message also named the whole requested list rather than the
+member that was refused, which left the reader to work out which one to drop.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+```
+leolrg
+commented
+Aug 20, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+@dellaert
+Fixed in 9f6dde7, 3cb610a, 6a61168, and 054a987 (head is now 054a987) and verified independently on a 5090 machine.
+Toolkit selection. CMake searches only PATH for nvcc, so with CUDA 12.0 and 13 both
+installed it took 12.0 — which predates Blackwell — while the architecture correctly resolved
+to 120. Configuration succeeded and the build failed much later.
+HandleCuda.cmake now picks the compiler before enable_language(CUDA), and only when you
+haven't chosen one yourself. It reads the installed GPUs' compute capabilities from
+nvidia-smi, then compiles an empty kernel with each candidate nvcc and takes the first that
+succeeds: CUDAToolkit_ROOT/CUDA_HOME/CUDA_PATH, then /usr/local/cuda, then PATH, then
+the newest /usr/local/cuda-*. On your machine that resolves to CUDA 13 with no flags, and
+configuring reports the choice:
+```
+-- GTSAM CUDA compiler: /usr/local/cuda/bin/nvcc
+-- GTSAM CUDA architectures: 120
+```
+If no candidate can build for the requested architectures, configuration now fails with the
+offending architecture named and the alternatives listed, instead of the build failing later.
+Two bugs of my own turned up while testing, both fixed above: nvcc -arch=native on a host
+with no readable GPU only warns and compiles for nvcc's default of 52, silently
+reintroducing your original atomicAdd failure on GPU-less build hosts (6a61168); and my
+pre-3.24 fallback for native hardcoded 60, which CUDA 13 has dropped, so Ubuntu 22.04's
+CMake 3.22 plus a current toolkit would have failed on GTSAM's own default (054a987).
+Clang -Werror. Three diagnostics: typeid over an expression with side effects
+(-Wpotentially-evaluated-expression, in SparseLevenbergMarquardt.cpp and 5 test cases, now
+sharing one helper), an unused kProfileKey outside the GTSAM_ENABLE_CUDSS block it belongs
+in, and an unused lambda capture. Separately, nvcc emitted 28 warnings per build that neither
+GCC nor Clang produce, drowning out anything about the kernels — now zero, via
+--expt-relaxed-constexpr (NVIDIA's documented remedy for Eigen device code) plus
+-diag-suppress=611,997. I checked those two against the merge base: #611-D is the partially
+overridden whitenInPlace overload set in NoiseModel.h, #997-D the hidden Factor::error
+overload in BatchFactor.h — both pre-existing and unrelated to CUDA. Fixing those overload
+sets belongs with those classes, so they're suppressed rather than touched here; happy to file
+a separate issue if you'd rather they were addressed properly.
+Verification. Independent machine with an RTX 5090 (sm_120, same architecture as your
+5060 Ti), CMake 3.22.1 so the pre-3.24 path is exercised, CUDA 12.8.93, GCC 11.4.0:
+configure resolved to 120 with no flag, zero warnings under -Werror, 7/7 CUDA tests pass.
+On the A100 here: fresh clone, clang-18, fat binary for 75;80;120, unstable on, -Werror —
+zero warnings, 7/7; and ninja install followed by a separate consumer project that includes
+SparseLevenbergMarquardt.h and links gtsam builds and runs.
+fix: reject a cuDSS older than the API the solver uses
+…
+47af374
+```
+CudssSpdSolver.cpp needs cuDSS 0.8.0 for CUDSS_R_64F, CUDSS_R_32I,
+cudssReorderingAlg_t, CUDSS_REORDERING_ALG_NONE, and CUDSS_STATUS_IR_FAILED,
+but the search only checked that some cuDSS was present. Building against an
+older one produced seven errors inside CudssSpdSolver.cpp rather than a message
+about the version, and the search already reaches into $ENV{CONDA_PREFIX}, so an
+environment carrying cuDSS 0.4.0 was enough to trigger it.
+
+Read CUDSS_VERSION_MAJOR/MINOR/PATCH from the header that was found and fail
+configuration below 0.8.0, naming the version and where it came from. The
+version comes from the header rather than from the CMake config package cuDSS
+ships because the Debian packages install headers outside the prefix that config
+derives from its own location, so find_package(cudss CONFIG) hard-errors on
+them; the header is the one file every packaging puts in the same place.
+
+Also:
+
+- Honor CUDSS_ROOT, and search $ENV{CUDA_PATH}, so an install outside the
+  searched locations can be selected without editing the search.
+- Report the version and library that were chosen at configure time, since
+  which cuDSS is picked up depends on the active environment.
+- Add the found library directory to gtsam's INSTALL_RPATH, as GTSAM already
+  does for MOSEK. Debian and the tarballs keep libcudss outside the loader's
+  default directories, so an installed libgtsam linked but could not resolve
+  libcudss.so.0.
+- Mirror all of this in Config.cmake.in, which is what downstream projects run,
+  so consuming an installed GTSAM cannot silently bind to an older cuDSS.
+- Document cuDSS as a separate NVIDIA download with a 0.8.0 minimum in
+  docs/CUDA_LINEAR_SOLVERS.md, and reference it from INSTALL.md.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+```
+leolrg
+commented
+Aug 20, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+@dellaert
+One question on cuDSS: it's a separate NVIDIA download, not part of the CUDA toolkit, and its
+license forbids us bundling it — so users have to install it themselves. The PR never said so.
+47af374 documents it in docs/CUDA_LINEAR_SOLVERS.md and INSTALL.md, and makes configure fail
+with a clear message (wrong version, missing, or not loadable at runtime) instead of erroring
+deep in the build.
+Is requiring a manual install acceptable to you, or do you want something more automated? Note
+it's optional either way — GTSAM_ENABLE_CUDSS is OFF by default, which is why your builds
+never hit this.
+dellaert
+commented
+Aug 20, 2026
+Copy link
+Copy Markdown
+Member
+@dellaert One question on cuDSS: it's a separate NVIDIA download, not part of the CUDA toolkit, and its license forbids us bundling it — so users have to install it themselves. The PR never said so.
+Is requiring a manual install acceptable to you, or do you want something more automated? Note it's optional either way — GTSAM_ENABLE_CUDSS is OFF by default, which is why your builds never hit this.
+Perfectly acceptable. Preferable even.
+dellaert
+reviewed
+Aug 20, 2026
+View reviewed changes
+dellaert
+left a comment
+Copy link
+Copy Markdown
+Member
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Success ! I was able to compile and run timings on my machine.
+if you have any Python scripts or otherwise that formats the CSV into nice tables, that might be nice to check in as well, next to the timing scripts.
+I still haven't gotten through all the files in this PR and I have to run. One thing I noticed is that your AI promises a lot but hasn't executed on a lot of the promises, :-).
+Comment thread
+gtsam/base/cuda/Context.h
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+Comment thread
+gtsam/base/cuda/PinnedHostArray.h
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+Comment thread
+gtsam/base/cuda/PinnedHostArray.h
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+Comment thread
+gtsam/linear/cuda/internal/BlockOrdering.h
+namespace gtsam::cuda {
+struct VariableBlock {
+dellaert
+Aug 20, 2026
+Copy link
+Copy Markdown
+Member
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+One of my main comments !
+Comment thread
+gtsam/linear/cuda/internal/CudssSpdSolver.cpp
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+Comment thread
+gtsam/linear/cuda/internal/DenseCholeskySolver.h
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+Comment thread
+gtsam/linear/cuda/internal/PcgSolver.h
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+Comment thread
+gtsam/linear/cuda/DeviceSparseSpdSystem.h
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+leolrg
+and others
+added 2 commits
+August 20, 2026 21:10
+refactor: address CUDA review comments on naming, layout, and docs
+…
+7ae26b2
+```
+Renames the two .cu files with no device code to .cpp and writes the
+rule down in docs/CUDA_LINEAR_SOLVERS.md: .cu iff the translation unit
+has a __global__/__device__ function or a <<<>>> launch.
+
+Renames DevicePcgSolver to PcgOperatorBuilder. It runs no CG iterations
+and has no solve(); it builds the operator and preconditioner that
+gtsam::cuda::PcgSolver consumes, and the old name suggested otherwise.
+
+Consolidates SparseJacobianColumnBlock into VariableBlock. The two were
+the same {key, offset, dimension} triple, and SparseLevenbergMarquardt
+was repacking one into the other field by field. VariableBlock now lives
+in the linear layer that both users can include, and its doxygen records
+why gtsam::KeyInfo and gtsam::Scatter are not reused: KeyInfo can only be
+built from a GaussianFactorGraph, which this path never forms, and
+Scatter leaves the scalar offsets that kernels index with implicit.
+
+Moves DeviceSparseSpdSystem::uploadPattern out of the header into the
+existing .cu, leaving the declaration and its documented contract, and
+forward declares LinearSolveStats so it can be defined after the class.
+
+Adds doxygen to Context, PinnedHostArray, DeviceGeometryKernels,
+HostSparseJacobian, DenseCholeskySolver, PcgSolver, and PcgOperatorBuilder,
+with /// on the public members. PcgSolver.cu now names the algorithm it
+implements, cites it, and explains its three departures from the textbook
+form; HostSparseJacobian explains why it exists rather than uploading
+GTSAM's own linearization output; DeviceSparseSpdSystem explains why the
+pattern accessors are const-only while the numerics are not.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+```
+docs: doxygen for every remaining public CUDA class
+…
+6c879ed
+```
+Frank's review asked for doxygen on every public API class, not only the
+files he pinned comments to. An audit over all 33 CUDA headers found 19
+classes and structs, plus one enum, with no comment at all; this covers
+them.
+
+Nothing here is a claim I could not check in the code: the sendable
+split, the long-track threshold, which result fields detailed profiling
+actually gates, and what each backend leaves at zero were all read out of
+the implementations rather than inferred from names.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+```
+dellaert
+commented
+Aug 21, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Member
+PS Ruogu this is AWESOME - it’s just a large PR with lots of AI, so we have to iterate a bit longer than usual.
+dellaert
+commented
+Aug 21, 2026
+Copy link
+Copy Markdown
+Member
+If you prefer, we could do the KeyInfo as a follow-up PR, make sure it does not affect performance. Why don;t we do that?
+dellaert
+approved these changes
+Aug 21, 2026
+View reviewed changes
+dellaert
+left a comment
+Copy link
+Copy Markdown
+Member
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+AWESOME!!! Let's do KeyInfo asa follow-up PR.
+Hide details
+View details
+dellaert
+merged commit aa41693
+into
+borglab:develop
+Aug 21, 2026
+7 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+dellaert
+mentioned this pull request
+Aug 21, 2026
+Add CUDA backend blog post
+borglab/gtsam.org#99
+Merged
+leolrg
+mentioned this pull request
+Aug 23, 2026
+Deduplicate variable layout metadata around KeyInfo
+#2730
+Merged
+4 tasks done
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+2 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

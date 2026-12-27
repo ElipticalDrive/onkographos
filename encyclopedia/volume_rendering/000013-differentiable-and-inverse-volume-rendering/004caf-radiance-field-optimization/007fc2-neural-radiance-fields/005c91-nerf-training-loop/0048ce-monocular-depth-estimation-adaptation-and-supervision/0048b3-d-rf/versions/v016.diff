@@ -1,0 +1,103 @@
+--- v015.md
++++ v016.md
+@@ -17,6 +17,6 @@
+ 
+ **Numbered Steps:**
+-1.  **Ray Casting and Rendering:** For each input image $I_i$ and novel viewpoint, cast rays [S1, unofficial]. Sample points $x_t$ along rays [S1, unofficial]. Query $F_\theta$ to get density $\sigma_t$ and color $\mathbf{c}_t$ [S1, unofficial]. Render color $C$ and depth $D$ using volume rendering [S1, unofficial].
+-2.  **Monocular Depth Extraction:** Pass input image $I_i$ through $G_\phi$ to get relative depth $D^*$ [S1, unofficial]. For novel views, pass rendered color image through $G_\phi$ to get $D^*$ [S1, unofficial].
++1.  **Ray Casting and Rendering:** For each input image $I_i$ and novel viewpoint, cast rays [S1, unofficial]. Sample points $x_t$ along rays [S1, unofficial]. Query $F_\theta$ for density $\sigma$ and color $\mathbf{c}$ [S1, unofficial]. Render color $C$ and depth $D$ using volume rendering [S1, unofficial].
++2.  **Monocular Depth Extraction:** Pass input image $I_i$ through $G_\phi$ to get relative depth $D^*$ [S1, unofficial].
+ 3.  **Patch-wise Scale-Shift Fitting:** To align relative depth $D^*$ with rendered metric depth $D$, compute local scale $w$ and shift $q$ for each image patch [S1, unofficial]. Global fitting fails due to depth differences between objects; patch-wise fitting handles local consistency [S1, unofficial].
+     *   For a patch $p$, solve for $w_p, q_p$ minimizing:
+@@ -24,38 +24,72 @@
+     *   Apply stop-gradient $\text{sg}(\cdot)$ to $D$ or $D^*$ during this optimization to prevent gradient flow from NeRF loss to MDE during alignment calculation [G].
+ 4.  **Confidence Modeling:** Verify accurate depth information to handle ambiguity (e.g., relative depths not being multiview-consistent, convexity problems) [S1, unofficial]. [G] Typically involves computing a confidence mask based on the residual error between aligned depth and rendered depth, or geometric consistency checks across views.
+-5.  **Depth Consistency Loss:** Compute loss between aligned MDE depth and rendered depth [S1, unofficial].
++5.  **Geometry Distillation Loss:** Compute loss between aligned MDE depth and rendered depth to inject MDE's geometric prior into NeRF [S1, unofficial].
+     $$ L_{depth} = \sum_{p} \sum_{j \in p} \text{Confidence}_{j} \| (w_p D^*_j + q_p) - D_j \|_1 $$
+     where $\text{Confidence}_{j}$ is derived from the confidence modeling step [S1, unofficial].
+-6.  **Joint Optimization:** Update both $\theta$ and $\phi$ using the combined loss (color loss + depth loss) [S1, unofficial]. This adapts MDE to produce multiview-consistent geometry aligned with NeRF [S1, unofficial].
++6.  **Complementary Training:** Jointly optimize NeRF parameters $\theta$ and MDE parameters $\phi$ using the combined loss to adapt MDE toward multiview-consistent geometry and regularize NeRF [S1, unofficial].
+ 
+ **Pseudocode:**
+ ```python
+-def train_darf(input_images, camera_poses, nerf_model, mde_network, num_epochs):
++import torch
++import torch.nn as nn
++
++def volume_render(color, density, near=0.0, far=1.0):
++    N = color.shape[0]
++    t = torch.linspace(near, far, N)
++    dt = t[1] - t[0]
++    alpha = 1.0 - torch.exp(-density * dt)
++    T = torch.cumprod(1.0 - alpha + 1e-10, dim=0)
++    weights = alpha * T
++    rendered_color = torch.sum(weights.unsqueeze(-1) * color, dim=0)
++    rendered_depth = torch.sum(weights * t, dim=0)
++    return rendered_color, rendered_depth
++
++def update_parameters(model, optimizer, loss):
++    optimizer.zero_grad()
++    loss.backward()
++    optimizer.step()
++
++def train_darf(input_images, camera_poses, nerf_model, mde_network, num_epochs, patch_size=16):
++    nerf_opt = torch.optim.Adam(nerf_model.parameters())
++    mde_opt = torch.optim.Adam(mde_network.parameters())
+     for epoch in range(num_epochs):
+         for image, pose in zip(input_images, camera_poses):
+             # 1. Ray casting and rendering
+-            rays = cast_rays(pose)
+-            points = sample_points_along_rays(rays)
++            rays = generate_rays(pose)
++            points = sample_along_rays(rays)
+             density, color = nerf_model(points, rays.directions)
+             rendered_color, rendered_depth = volume_render(color, density)
+-            
++
+             # 2. Monocular depth extraction
+             mde_depth = mde_network(image)
+-            rendered_mde_depth = mde_network(rendered_color)
+-            
++
+             # 3. Patch-wise scale-shift fitting
+-            aligned_mde_depth = apply_patchwise_scale_shift(mde_depth, rendered_depth)
+-            aligned_mde_depth = stop_gradient(aligned_mde_depth)
+-            
++            aligned_mde_depth = torch.zeros_like(mde_depth)
++            H, W = mde_depth.shape
++            for y in range(0, H, patch_size):
++                for x in range(0, W, patch_size):
++                    y_end, x_end = min(y + patch_size, H), min(x + patch_size, W)
++                    patch_mde = mde_depth[y:y_end, x:x_end].flatten()
++                    patch_nerf = rendered_depth[y:y_end, x:x_end].flatten()
++                    A = torch.stack([patch_mde, torch.ones_like(patch_mde)], dim=1)
++                    wq, _, _, _ = torch.linalg.lstsq(A, patch_nerf)
++                    w, q = wq[0], wq[1]
++                    aligned_mde_depth[y:y_end, x:x_end] = w * mde_depth[y:y_end, x:x_end] + q
++
++            # Stop-gradient to prevent gradient flow into MDE during alignment
++            aligned_mde_depth = aligned_mde_depth.detach()
++
+             # 4. Confidence modeling
+-            confidence_mask = compute_confidence(aligned_mde_depth, rendered_depth)
+-            
+-            # 5. Depth consistency loss
+-            depth_loss = compute_l1_loss(aligned_mde_depth, rendered_depth, confidence_mask)
+-            color_loss = compute_color_loss(rendered_color, ground_truth_color)
++            residual = torch.abs(aligned_mde_depth - rendered_depth)
++            confidence_mask = torch.exp(-residual)
++
++            # 5. Geometry distillation loss
++            depth_loss = torch.mean(confidence_mask * torch.abs(aligned_mde_depth - rendered_depth))
++            color_loss = torch.mean((rendered_color - image) ** 2)
+             total_loss = color_loss + depth_loss
+-            
+-            # 6. Joint optimization
+-            update_parameters(nerf_model, mde_network, total_loss)
++
++            # 6. Complementary training
++            update_parameters(nerf_model, nerf_opt, total_loss)
++            update_parameters(mde_network, mde_opt, total_loss)
+ ```
+ 

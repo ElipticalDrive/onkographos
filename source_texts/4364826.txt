@@ -1,0 +1,271 @@
+Unstructured, GPU accelerated, high-order finite volume CFD solver - Polynomial viscous gradients evaluated in TENO's smooth pass (reconstruction path 1.3x faster on A100) by MatthewBonanni · Pull Request #1535 · MatthewBonanni/mallard
+
+Polynomial viscous gradients evaluated in TENO's smooth pass (reconstruction path 1.3x faster on A100) by MatthewBonanni · Pull Request #1535 · MatthewBonanni/mallard · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+MatthewBonanni
+commented
+Nov 24, 2026
+Copy link
+Copy Markdown
+Owner
+Fixes #1181.
+The polynomial viscous gradients (viscous_gradients = "reconstruction") are now computed inside TENO's smooth pass. It evaluates the gradients of each smooth cell's central polynomial at its face points while the coefficients are still in registers (one thread per cell) or team scratch (SmoothTeamPass). It then stores only what the viscous flux reads: the gradients of u and T per face side and point (FacePointGradients, new src/numerics/face_point_gradients.h). A NaN marks troubled or inadmissible sides.
+ViscousFluxFunctor loads these values in place of the old per-face pass that re-read every coefficient and point. The CellPolynomials/FacePoints code is gone.
+Halo sides arrive through a FaceExchange on the existing face plan, packed into N_CONSERVATIVE slots, which replaces the per-cell polynomial exchange. There are no new host syncs, and it runs in the step graph and the block (structured) path.
+On GPUs in 3D, the gradients always run in the team pass, also for TENO4. The SmoothTeamPass threads share the face points out.
+The variants that write gradients are kernels of their own (SmoothGradientPass, SmoothTeamGradientPass), so the least-squares kernels are unchanged.
+Measured alternatives, nsys on an A100, hex TENO5, smooth pass + viscous flux per stage, base 28.8 + 43.8 ms:
+Gradients fused into the face-value loop of the team pass: 136 + 4.9 ms (register pressure). Rejected.
+Separate point loop after the admissibility barrier: 49.3 + 4.9 ms. Kept.
+Two points per thread: worse. Rejected.
+Results
+Arithmetic is the old path's, operation for operation; teno.cpp is compiled without contraction.
+CPU: bitwise identical to main. 3D hex and tet TENO4/5/6, plus TENO5 jump cases with 31% and 42% troubled cells: mallard diff reports "identical". 2D quads TENO4/5/6, triangles TENO5, and quad/tri TENO5 jump cases (29% / 21% troubled): identical.
+GPU: least squares is identical bit for bit to main, hex and tet TENO4/5/6. Reconstruction differs at round-off: max |B-A|/max|A| ≤ 3.5e-16 per field after 10 steps (worst entries ≤ 2.8e-15 relative). The old viscous kernel sat in solver_rhs.cpp, which nvcc compiled with FMA contraction; the new evaluation is in teno.cpp, which nvcc compiles without it. These GPU numbers were measured before the kernel split, which changes no arithmetic.
+Convergence orders are unchanged: the CPU results are bitwise those of main, so tools/docs/viscous_gradients.py would draw the same figures.
+A100 timings
+A100-SXM4-80GB, CUDA build, Taylor-Green vortex Re 1600, HLLC + SSPRK3, 40 steps, ms/step (wall time per step). Hex is 96³ (884,736 cells); tet is 48³ × 6 (663,552 cells). Base is origin/main at e00a642. Base and branch runs alternated.
+case
+LS main
+LS branch
+recon main
+recon branch
+hex TENO4
+58.8
+53.5
+90.6
+79.7
+hex TENO5
+107 / 119
+110 / 111
+240 / 241
+184
+hex TENO6
+205
+216
+408
+301
+tet TENO4
+45.6
+43.2
+71.0
+67.7
+tet TENO5
+92.0
+93.0
+149
+125
+tet TENO6
+130
+131
+222
+174
+Values after a slash are a second repeat.
+Extra cost of reconstruction over least squares:
+hex TENO5: 133 → 74 ms.
+hex TENO6: 203 → 85 ms.
+tet TENO5: 57 → 32 ms.
+tet TENO6: 92 → 43 ms.
+Least squares runs the same kernels as main. The LS columns vary by run-to-run noise: main hex TENO5 measured 107 and 119.
+I had to release the GPU to GPU CI before the second repeat finished, so most cells have one sample.
+CPU, 2 threads on a shared machine, 24³ hex and 14³×6 tet, TENO5, 4 steps. These numbers are noisy:
+hex reconstruction: 411 / 487 → 331 / 411 ms.
+tet reconstruction: 346 / 353 → 475 / 359 ms; the 475 is an outlier.
+LS is unchanged.
+Memory: the gradients take 5.3 KB per cell for TENO5 on hexahedra (9 points per face), 2.7 KB on tetrahedra (7) and 0.64 KB on quadrilaterals (3). The old coefficients took 1.4 KB per cell in 3D. docs/guide/numerics.md has the new cost notes.
+Validation
+```
+cmake -S . -B build3d -DCMAKE_BUILD_TYPE=Release -DUSE_SYSTEM_KOKKOS=OFF -DKokkos_ENABLE_THREADS=ON -DMallard_DIM=3 -DMallard_WARNINGS_AS_ERRORS=ON
+cmake --build build3d -j3
+./build3d/test/mallard-test3d --kokkos-num-threads=2                       # 1276 passed (commit before the kernel split)
+./build3d/test/mallard-test3d --kokkos-num-threads=2 --gtest_filter='*ViscousReconstruction*:*ViscousOrder*:TENO3DSetup.BlockCells*:*TENO*Polynomial*:*TENO*'   # 77 passed (head)
+# 2D with -DMallard_ENABLE_MPI=ON
+./build2d/test/mallard-test2d --kokkos-num-threads=2                       # 1565 passed (head)
+mpirun -n 2 ./build2d/test/mallard-test2d --kokkos-num-threads=1 --gtest_filter='CommTest.*:MeshBlockTest.*:DistributedMeshTest.*:MPITest.*:ProbesTest.*:ViscousReconstruction*'   # 137 passed
+mpirun -n 3 ... (same filter)                                              # 137 passed
+tools/dev/precheck.sh                                                      # passed
+mallard diff base/<case>/r/run_000005.restart branch/<case>/r/run_000005.restart   # CPU bitwise checks above
+```
+Tests: the existing tests cover the change, so none were added. They were adapted to the new storage:
+block vs unstructured bitwise, now comparing point_gradients;
+the inadmissible-cell marks, now per face side;
+the jump-damping flux;
+MPI equality with and without step graphs (ViscousReconstructionGradients.MatchSerialWithAndWithoutStepGraphs).
+🤖 Generated with Claude Code
+MatthewBonanni
+and others
+added 3 commits
+November 23, 2026 21:38
+Polynomial viscous gradients evaluated in TENO's smooth passes at the…
+…
+c05ffef
+```
+… face points
+
+TENO's smooth passes evaluate the gradients of u and T of each smooth cell's
+central polynomial at its face quadrature points while the coefficients are
+in registers or team scratch, and store them per face side. The viscous flux
+reads them instead of re-reading every coefficient in a separate per-face
+pass. The halo sides travel in a FaceExchange like the face states (#1181).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+TENO: the smooth passes that write point gradients are kernels of the…
+…
+f1ccbca
+```
+…ir own
+
+So that the least-squares path's smooth-pass kernels keep their registers.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Docs: cost of viscous_gradients = "reconstruction" with the gradients…
+…
+fb51cf8
+```
+… evaluated in the smooth pass
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+MatthewBonanni
+mentioned this pull request
+Nov 24, 2026
+Polynomial viscous gradients at walls and symmetry planes (#1147)
+#1537
+Merged
+MatthewBonanni
+added this pull request to stack #1538
+November 24, 2026 04:38
+Merge origin/main into fix-1181
+…
+ba6d818
+```
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+This was referenced Nov 24, 2026
+Polynomial viscous gradients in axisymmetric runs (#1146)
+#1540
+Merged
+LES models take the polynomial gradients with viscous_gradients = "reconstruction"
+#1548
+Merged
+Merge origin/main into fix-1181
+…
+5993c84
+```
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+This was referenced Nov 24, 2026
+Reconstruction viscous gradients: wall-model exchange points from the polynomials
+#1551
+Open
+Reconstruction viscous gradients at walls of gas mixtures: primitive-variable wall fits
+#1552
+Open
+Reconstruction viscous gradients for flamelet gases: variance and scalar dissipation from the polynomials
+#1553
+Open
+Decide where reconstruction viscous gradients should be the default (TGV, flames, presets)
+#1149
+Open
+Split solver.cpp into 13 files by concern (pure move)
+#1559
+Merged
+MatthewBonanni
+and others
+added 12 commits
+November 30, 2026 12:23
+Merge origin/main into fix-1181
+…
+debabc7
+```
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Merge dca2201 into fix-1181
+084282a
+Rename TENO's face point gradients member to face_point_gradients
+…
+3bc7a5e
+```
+main's #1513 added the TENO::point_gradients method, which collides with the
+member of the same name.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Merge cc7877c into fix-1181
+1a19bb9
+Merge origin/main (#1308) into fix-1181
+…
+0561bb8
+```
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Merge 464645a into fix-1181
+2561c22
+Merge origin/main into fix-1181
+…
+a5a8be7
+```
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+# Conflicts:
+#	src/numerics/teno.cpp
+#	src/solver/solver.cpp
+```
+Merge origin/main into fix-1181
+…
+f11f2e6
+```
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+# Conflicts:
+#	src/numerics/teno.cpp
+```
+Merge main (with origin/main) into fix-1181
+…
+474e270
+```
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Merge main (with origin/main) into fix-1181
+…
+14e7ccb
+```
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Merge 7c6ec01 into fix-1181
+c8b4d57
+Merge c098b66 into fix-1181
+a96e6ce
+Hide details
+View details
+MatthewBonanni
+merged commit d9da7f6
+into
+main
+Dec 6, 2026
+1 check passed
+Uh oh!
+There was an error while loading. Please reload this page.
+MatthewBonanni
+deleted the
+fix-1181
+branch
+December 6, 2026 22:19
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

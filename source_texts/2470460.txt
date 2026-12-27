@@ -1,0 +1,152 @@
+P0-2 — Async transfer tokens The single common denominator across TPU, B200, and Rubin. transfer is a blocking move today, so DMA double-buffering / TMA / tcgen05.mma pipelines are inexpressible. On a TPU this is correct-but-slow; on Bla...
+
+Heterogeneous targets · P0-2: async transfer tokens (transfer_async / wait) · Issue #244 · vx-lang/Vx · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Heterogeneous targets · P0-2: async transfer tokens (transfer_async / wait) #244
+New issue
+Copy linkOpen activity panel
+New issue
+Copy linkOpen activity panel
+Closed
+Closed
+Heterogeneous targets · P0-2: async transfer tokens (transfer_async / wait)#244
+Copy linkOpen activity panel
+Labels
+concurrencyParallel Vx programs: spawn, across, lanes, atomics, races, memory model, barriers, multi-GPUcore-langThe language: syntax, parser, types, borrow checking, generics, macros, comptime, modulesenhancementNew feature or request
+Description
+hiraditya
+opened on Jul 29, 2026
+Issue body actions
+P0-2 — Async transfer tokens
+The single common denominator across TPU, B200, and Rubin. transfer is a blocking move today, so DMA double-buffering / TMA / tcgen05.mma pipelines are inexpressible. On a TPU this is correct-but-slow; on Blackwell you cannot express the machine at all. This is the precondition for any credible performance claim.
+Today
+```
+let va = transfer(a, Memory::VMEM);
+compute(va);                          // no way to overlap the next DMA
+```
+Proposed
+transfer_async returns a linear Token<T, Memory::X>; wait consumes it and yields the placed tensor.
+```
+fn stream(tiles : &Vec<Tensor<f32, [128, 128]>>) -> void on Topology::TensorCore {
+  let mut inflight = transfer_async(tiles[0], Memory::VMEM);
+  for i in 1..tiles.len() {
+    let next = transfer_async(tiles[i], Memory::VMEM);   // issue before consuming
+    let cur  = wait(inflight);                           // token consumed here
+    matmul_acc(cur);
+    inflight = next;
+  }
+  matmul_acc(wait(inflight));
+}
+```
+Diagnostics (both reuse machinery that exists)
+Dropped token — pure linearity. Type::is_linear() already returns true for Tensor/Pinned/Ref, so Token joins that list and the borrow checker raises it:
+```
+E60xx: transfer token for 'inflight' is dropped without `wait`; the DMA may not have completed
+```
+Read before wait — the existing seam obligation, with Transfer::Relaxed selected by "token not yet waited" instead of by the _relaxed method name (reuses the P0-3 path):
+```
+E6004: 'cur' is read before its transfer token is waited — a consumer may read stale data
+  note: z3 counterexample: ((tag_cur #b11) (val_cur #x00))
+```
+Lowering
+Target
+vx.transfer_async
+vx.wait
+TPU
+enqueue_dma + semaphore
+semaphore wait
+B200
+cp.async.bulk.tensor
+mbarrier.try_wait
+CPU
+memcpy
+no-op
+Where it lands
+src/lexer.rs (2 keywords), src/parser/expr.rs, src/syntax/types.rs (Type::Token), src/hir/expr.rs (typecheck, linearity, seam selection), src/dialect/VxDialect.cpp + VxLowering.cpp (2 ops), src/codegen/.
+Note: deliberately deferred from the recent P0 push as the pivotal mid-size item that deserves its own focused session; it shares the QF_LIA/QF_BV solver with P1-1.
+From the Heterogeneous Target Gap Analysis (§9). Status tracked there and in the P0 decision log. Sibling to the landed P0 work (P0-1 fa056b4e, P0-3 33ce0b64, P0-4 5e10637a, P1-4a-core 34b31902).
+Comments
+PreviewSort comments: Oldest
+hiraditya
+added
+enhancementNew feature or request
+core-langThe language: syntax, parser, types, borrow checking, generics, macros, comptime, modules
+on Jul 29, 2026
+hiraditya
+added
+enhancementNew feature or request
+core-langThe language: syntax, parser, types, borrow checking, generics, macros, comptime, modules
+on Sep 9, 2026
+hiraditya
+added
+concurrencyParallel Vx programs: spawn, across, lanes, atomics, races, memory model, barriers, multi-GPU
+on Oct 31, 2026
+hiraditya
+referenced this issue on Nov 5, 2026·5 commits
+transfer_async gives a token, and .wait() gives the placed tensor (#2623 64c0e90
+, added by hiraditya on Nov 4, 2026
+lanes: `lanes::copy_async`, a copy of a tile into shared memory in th… bd5820c
+, added by hiraditya on Nov 4, 2026
+lanes: `lanes::copy_async` in the code of a subgroup, and 16 bytes at… 42a11f7
+, added by hiraditya on Nov 4, 2026
+hiraditya commented on Nov 15, 2026
+hiraditya
+on Nov 15, 2026
+CollaboratorAuthor
+More actions
+First runs on a real GPU, an H200 (sm_90), on 2026-11-15.
+lanes::copy_async (#2666, #2685, #2705, #2762). I took each test whose RUN lines hide the GPU with CUDA_VISIBLE_DEVICES=, and ran those lines with the GPU visible. The compiler was 243ea31, built on the H200. The outputs were checked with the tests' own FileCheck lines. The copy tests all passed: lane_copies_on_the_cpu.vx, lane_copies_with_tma.vx, lane_copy_into_and_out_of_a_tile.vx and lane_fill_of_a_tile.vx. The kernel of lane_copies_with_tma.vx ran on GPU 0 from its PTX image. I did not check which copy instruction ran.
+In all, 36 of 40 test files passed. The other four:
+lane_sorts_on_the_cpu.vx: a real bug, lanes: a block sort on the GPU changes the keys after its count #3482. A block lanes::sort changes the keys after its count.
+lane_reductions_on_the_cpu.vx: sum_unordered differs in the last digit. It may add in any order, so this is expected.
+matmul_operand_reuse.vx: the program launches on GPU 1, and the H200 machine has one GPU.
+collectives_in_a_job_of_one_rank.vx: with a GPU present, the collective refuses tensors in host memory. The test is for a job with no GPU.
+transfer_async of a whole tensor. #3483 makes the copy run in the background on a GPU. On the H200, an 8192x8192 matmul took 39.5 ms together with a 256 MB transfer_async, against 61.2 ms with transfer. The details are in the PR.
+hiraditya
+added 2 commits that reference this issue on Nov 16, 2026
+transfer: copy in the background for transfer_async to a GPU (#3483) a046cfc
+, added by hiraditya on Nov 15, 2026
+transfer: copy large transfer_async data through pinned memory (#3500) 2738025
+, added by hiraditya on Nov 16, 2026
+hiraditya commented on Nov 23, 2026
+hiraditya
+on Nov 23, 2026
+CollaboratorAuthor
+More actions
+I split the rest of this issue into smaller issues. Status of each part:
+transfer_async gives a linear token, and .wait() takes it and gives the placed tensor: transfer_async gives a token, and .wait() gives the placed tensor #2623.
+A dropped token is E6036. A read of the tensor before .wait() is a type error, because the value is still a token.
+CPU: the copy ends before transfer_async returns, so .wait() does nothing.
+NVIDIA GPU: the copy runs in the background on a copy stream (transfer: copy in the background for transfer_async to a GPU #3483). A kernel waits only for the copies into its own arguments. A large copy goes through pinned memory (transfer: copy large transfer_async data through pinned memory #3500). An H200 run is in the comment above.
+B200: a kernel copies a tile into shared memory with lanes::copy_async (lanes: lanes::copy_async, a copy of a tile into shared memory in the background #2666, lanes: lanes::copy_async in the code of a subgroup, and 16 bytes at a time #2685, lanes: lanes::copy_async with TMA on sm_90a and later #2705, lanes: a copy token can get the next copy, so a pipeline of tiles compiles #2762). It uses TMA on sm_90a and later. A whole-tensor transfer_async inside a kernel is not the way to write it.
+A select waits for the end of a copy with t.copy_end(): sync: a select waits for the end of the copy of a transfer_async #3828.
+Still open:
+transfer_async on a TPU: start a DMA, and wait on a semaphore #3831: the TPU lowering (a DMA and a semaphore). It waits for a TPU backend.
+select: check on an NVIDIA GPU that the end of a copy wakes copy_end #3832: run the copy wake of sync: a select waits for the end of the copy of a transfer_async #3828 on an NVIDIA GPU.
+Generated With Claude Code
+hiraditya
+closed this as completedon Nov 23, 2026
+Sign up for free to join this conversation on GitHub. Already have an account? Sign in to comment
+Metadata
+Metadata
+Assignees
+No one assigned
+Labels
+concurrencyParallel Vx programs: spawn, across, lanes, atomics, races, memory model, barriers, multi-GPUcore-langThe language: syntax, parser, types, borrow checking, generics, macros, comptime, modulesenhancementNew feature or request
+Type
+No type
+Projects
+No projects
+Milestone
+No milestone
+Relationships
+None yet
+Development
+No branches or pull requests
+Issue actions
+Open in GitHub Copilot app
+You can’t perform that action at this time.

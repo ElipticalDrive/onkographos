@@ -1,0 +1,1195 @@
+Pacific Graphics 2026
+Y. He, N. Thürey, and L. Liu
+Conference Paper
+Locality-Aware Block-Parallel GPU Subdivision for Large
+Hexahedral Meshes
+Xiaoying Ding1
+, Zhumin Yuan1
+, Siyuan Zhang1
+, Junke Zhu1
+, Weihua Tong1
+, Zhangjin Huang†1
+,
+1 University of Science and Technology of China, Hefei, China
+Abstract
+Catmull–Clark volumetric subdivision generates smooth and conforming refined hexahedral meshes for geometric modeling,
+computer-aided design and isogeometric analysis. However, repeated uniform refinement rapidly turns moderate inputs into
+multi-million-cell meshes. Global CSR/TCSR formulations compactly encode mesh topology, yet they still perform subdivision
+in a monolithic global index space, where computation stages remain globally synchronized. This leads to scattered memory
+accesses, weak cache reuse, latency-bound GPU execution, and limited opportunity for pipeline scheduling and overlapping. We
+present a locality-aware block-based pipeline that converts monolithic global subdivision into block-local subdivision, which
+targets subdivision throughput by using a lightweight AABB-based partitioning method and moderately sized volumetric blocks
+that bound the active topology working set. To fully exploit the parallelism potential exposed by this block-local formulation, we
+further introduce a block-parallel asynchronous streaming pipeline, together with deterministic remapping, to overlap CPUside block preparation and assembly with GPU-side local subdivision. This design improves memory locality, reduces peak
+GPU memory pressure, and exposes practical inter-block parallelism for large-scale hexahedral subdivision. Experiments on
+hexahedral meshes with millions of cells show that the proposed method achieves up to 7.81× speedup over a global TCSRstyle subdivision baseline, reduces peak GPU memory usage by up to 2.67×, and completes a 14M-cell case where the global
+baseline runs out of memory, achieving scalable subdivision beyond the memory limit of monolithic global processing.
+CCS Concepts
+• Computing methodologies → Mesh geometry models; Shape modeling; Massively parallel algorithms;
+1. Introduction
+Catmull–Clark volumetric subdivision generates hexahedral refinement hierarchies from coarse volumetric control meshes. These hierarchies can serve as flexible deformation domains: embedded objects are controlled independently of their surface representation,
+while successive refinement levels provide coarse-to-fine bases for
+global and local deformations [CGC∗ 02]. Compared with regular
+free-form deformation lattices [SP86], they support more flexible
+topology and closer shape fitting [JM96], while retaining an explicit
+volumetric hierarchy unlike many surface-cage methods [JSW05,
+LLCO08]. Catmull–Clark volumetric subdivision can also support
+applications in geometric modeling [XXD∗ 20], computer-aided design, isogeometric analysis [PXXZ16], and 3D printing [LAE∗ 19].
+However, each subdivision level increases the number of hexahedral cells by a factor of eight, so even moderate inputs can quickly
+grow to meshes with millions or tens of millions of cells.
+† Corresponding author: zhuang@ustc.edu.cn
+Code: https://github.com/user8512/Locality-aware-Block-Parallel-GPUSubdivision
+GPU-based parallel computing is a natural choice for this setting.
+Sparse topology representations, such as CSR-based boundary operators and related sparse matrix formulations, provide compact encodings for topology-driven mesh computations [DPS14, ZSS17].
+For volumetric meshes, the Ternary Compressed Sparse Row
+(TCSR) representation further supports compact incidence encoding and efficient GPU implementation of Catmull–Clark volumetric subdivision [MRAS17]. However, a global TCSR-style subdivision pipeline still organizes each refinement level as a single global
+topological domain. As refinement grows, boundary and coboundary operators must be constructed and traversed over an increasingly large global index space. This increases memory pressure
+and results in irregular, indirect memory accesses. Since locality
+strongly affects cache reuse, memory coalescing, and latency hiding on GPUs [BB09, SBRM19], repeated traversal of large global
+incidence structures can weaken locality and reduce throughput.
+Patch-based GPU mesh processing methods provide an alternative to monolithic global traversal. RxMesh [MPO21], for example, partitions surface meshes into small patches, augments patch
+boundaries with support elements, and keeps patch-local data in
+shared memory for fast local queries and attribute computations.
+© 2026 The Author(s).
+Proceedings published by Eurographics - The European Association for Computer Graphics.
+This is an open access article under the terms of the Creative Commons Attribution License, which
+permits use, distribution and reproduction in any medium, provided the original work is properly
+cited.
+DOI: 10.2312/pg.20261041
+https://www.eg.org
+https://diglib.eg.org
+2 of 12
+X. Ding et al. / Locality-Aware Block-Parallel GPU Subdivision for Large Hexahedral Meshes
+Directly applying this shared-memory-resident strategy to volumetric subdivision is difficult because the richer per-block topology restricts shared-memory-resident worksets to very small core
+blocks, which cannot amortize ribbon construction and other fixed
+per-block costs.
+To address these locality, memory, and scheduling limitations, we propose a locality-aware block-parallel GPU subdivision method for large hexahedral volume meshes. The key observation is that a ribbon-supported block with deterministic output
+ownership can be treated as an independent subdivision workset.
+We therefore replace global sparse traversal with moderately sized
+volumetric blocks generated by recursive spatial bisection, augment each core block with vertex-incident ribbon cells, and construct temporary block-local TCSR/TCSC operators for subdivision queries. The block-local results are assembled by deterministic direct addressing: subdivision vertices and child hexahedra
+are written directly into M′ = (V ′ , H ′ ) without refined sparsetopology merging or a separate topology reconstruction pass. Since
+the resulting worksets are independent, CPU-side preparation,
+remapping, host-device transfers, GPU-side local subdivision, and
+deterministic assembly can be streamed across blocks, improving
+locality, bounding the active topology working set, and enabling
+practical CPU–GPU overlap. Our contributions are as follows:
+• A locality-aware block-local subdivision domain for hexahedral meshes, replacing monolithic global traversal with moderately sized blocks, vertex-incident ribbon support, and temporary
+block-local TCSR/TCSC operators.
+• A deterministic direct assembly scheme for topologychanging refinement, which assigns global output slots to subdivision results, directly producing M′ = (V ′ , H ′ ) without sparsecomplex merging or additional topology reconstruction steps.
+• A block-parallel asynchronous GPU subdivision pipeline that
+exploits the parallelism and scheduling potential exposed by
+independent block-local worksets. With complete stencil support and deterministic output ownership, these worksets can be
+streamed across CPU-side preparation, local topology construction, subdivision, data transfer, and assembly to achieve blocklevel parallelism and CPU–GPU overlap.
+Experiments show up to 7.81× speedup over a global baseline,
+up to 2.67× lower peak GPU memory usage, and completion of a
+14M-cell case where the global baseline runs out of memory.
+2. Related Work
+2.1. Catmull–Clark Volumetric Mesh Subdivision
+Catmull–Clark volumetric subdivision, introduced as Catmull–
+Clark solids [JM96], extends classical surface subdivision [CC78]
+to volumetric control meshes, producing smooth and conforming
+hexahedral refinement hierarchies. Earlier free-form deformation
+methods embedded geometry in regular volumetric lattices [SP86],
+whereas Catmull–Clark solids allow more flexible control-lattice
+topology. Capell et al. [CGC∗ 02] used this structure to construct
+a hierarchical deformation basis, with coarse basis functions representing large-scale motion and finer functions adding localized detail. Later cage-based methods instead control embedded
+geometry through coordinates defined by a surrounding surface
+cage [JSW05, LLCO08]. Volumetric Catmull–Clark lattices can be
+viewed as an intermediate representation that combines flexible deformation control with an explicit volumetric hierarchy.
+Beyond deformation, Catmull–Clark volumetric subdivision has
+also been explored in isogeometric analysis [PXXZ16, XXD∗ 20]
+and additive manufacturing [LAE∗ 19]. Complete global refinement remains useful in settings that require conforming refined
+hexahedral levels without hanging nodes or transition elements.
+Examples include mesh processing, controlled convergence studies, aerospace and automotive simulation, and offline generation of
+high-resolution volumetric discretizations.
+The computational challenge of uniform volumetric subdivision
+is the rapid growth of topology. Each subdivision level increases
+the number of hexahedral cells by a factor of eight, leading to
+high memory consumption, expensive topology construction, and
+increasingly irregular neighborhood traversal.
+2.2. Patch-Based GPU Parallel Mesh Processing Frameworks
+Early mesh processing algorithms were commonly implemented
+on CPUs using pointer-based structures such as half-edge and
+DCEL [MP78]. These structures provide flexible adjacency
+queries, but their pointer chasing and irregular memory access patterns are not well matched to high-throughput GPU execution. With
+increasing GPU programmability, Shiue et al. [SJP05] proposed a
+real-time GPU subdivision kernel that partitions meshes into small
+independent fragments to expose parallelism.
+Patch-based decomposition improves GPU locality by processing compact local regions instead of traversing pointer-based global
+mesh structures. Shiue et al. [SJP05] partition subdivision into independent fragments, while Mahmoud et al. [MPO21] introduced
+RxMesh, a high-performance static triangle mesh data structure
+that partitions surface meshes into patches and augments them with
+ribbon elements. Related systems employ patch decomposition for
+mesh processing [SSC∗ 18, YXK∗ 22] or block-structured scheduling for adaptive refinement [ZMG∗ 21].
+RxMesh is particularly relevant to our work because it combines
+patch-level computation with ribbon support. Its patches are designed to keep patch-local data in shared memory, which is well
+suited to high-throughput queries and static attribute computations.
+Our work adopts the same core/ribbon principle, but applies it to
+topology-changing volumetric Catmull–Clark subdivision. We use
+moderately sized volumetric blocks, which bound the active topology working set and provide work units for asynchronous CPU–
+GPU streaming.
+2.3. Mesh Adjacency Representation and Sparse Matrix
+Formulation
+Representing mesh adjacency in a GPU-friendly format is central
+to parallel geometric algorithms. A common approach is to encode
+mesh topology as sparse matrices and formulate neighborhood operations as sparse linear algebra. DiCarlo et al. [DPS14] introduced
+Linear Algebraic Representation (LAR), which encodes boundary
+operators with CSR-style sparse matrices. Zayer et al. [ZSS17] proposed GPU-adapted Mesh Matrix structure for unstructured grids.
+© 2026 The Author(s).
+Proceedings published by Eurographics - The European Association for Computer Graphics.
+3 of 12
+X. Ding et al. / Locality-Aware Block-Parallel GPU Subdivision for Large Hexahedral Meshes
+For subdivision, Mlakar et al. [MWS∗ 20] designed subdivisionspecialized sparse matrices to accelerate Catmull–Clark surface
+subdivision on GPUs. As an alternative to sparse-matrix formulations, Dupuy et al. [DV21] derived a parallel halfedge refinement
+rule for GPU Catmull–Clark surface subdivision.
+For volumetric meshes, Mueller-Roemer et al. [MRAS17] developed the Ternary Compressed Sparse Row (TCSR) representation, which compactly encodes boundary operators using offsets
+and signed index pairs. TCSR stores adjacency and orientation information in a compact sparse format, enabling efficient GPU implementation of volumetric mesh operations including Laplacian
+smoothing and Catmull–Clark volumetric subdivision.
+Sparse-incidence formulations provide a natural foundation for
+topology-driven subdivision. In global CSR/TCSR-style pipelines,
+these operators are constructed over the entire active mesh level,
+which may increase memory pressure, reduce cache reuse and
+weaken locality at large mesh scale. Our method therefore retains
+the same sparse-incidence viewpoint but changes the computation
+granularity.
+3. Method
+Given a conforming hexahedral mesh M = (V, H), where V stores
+vertex positions and H stores hexahedral cells as 8-tuples of vertex
+indices, our goal is to compute one Catmull–Clark subdivision level
+and output an explicit refined hexahedral mesh M′ = (V ′ , H ′ ).
+Here, V ′ stores the positions of subdivision vertices, and H ′ directly stores the eight vertex indices of every child hexahedron.
+The output is therefore not a new global sparse incidence representation, but a complete hexahedral mesh suitable for downstream
+volumetric processing, including use as a refined control lattice in
+geometric modeling and deformation workflows.
+The computation should reproduce the result of global Catmull–
+Clark volume subdivision while avoiding the construction and
+traversal of one monolithic global topology domain. To this end, we
+decompose global subdivision into moderately sized block-local
+worksets, evaluate subdivision stencils with temporary block-local
+TCSR/TCSC operators, and assemble the refined mesh through
+deterministic output slots. The following sections describe the
+block-local subdivision domains, deterministic direct assembly,
+and block-parallel asynchronous streaming pipeline.
+3.1. Block-Local Subdivision Domains
+Recursive Axis-Aligned Core Partitioning for Low-Overhead
+Locality. The first step in constructing a block-local subdivision
+domain is to partition the cell set into spatially compact core blocks.
+This partitioning stage is not an isolated preprocessing step; it is
+part of the subdivision pipeline and may be applied at each refinement level. Therefore, it must create locality-friendly worksets
+without introducing a preprocessing cost comparable to the subdivision computation itself. This requirement differs from static
+surface patch-based data structures, where a more expensive patch
+construction stage can be amortized over many subsequent local
+queries.
+Iterative clustering methods, such as k-means, are commonly
+used in patch-based mesh processing to obtain spatially coherent
+local regions; RxMesh, for example, adopts a k-means-style patch
+construction strategy for its surface mesh data structure [MPO21].
+However, this choice is not well suited to our large-scale volumetric subdivision pipeline. For a mesh with N cells, K clusters, and I
+iterations, a flat k-means partition [Llo82] requires repeated global
+reassignment with cost proportional to O(INK). In large-scale volumetric subdivision, this repeated reassignment can become a substantial cost before local subdivision begins. Graph partitioning,
+such as METIS [KK98], can produce high-quality cuts, but it requires a global cell adjacency graph, whose construction introduces
+additional topology processing and memory overhead. These alternatives are therefore less suitable when blocking must be inexpensive enough to remain inside the full subdivision pipeline.
+We therefore construct core cell blocks using a simple CPU
+kd-tree-style partition that recursively bisects cell centroids along
+coordinate axes. Morton-code sorting and parallel radix-tree construction offer a compatible GPU alternative for building the underlying spatial hierarchy [Kar12]. The goal is not to optimize cut
+quality or spatial compactness as aggressively as iterative clustering or graph partitioning, but to obtain sufficiently localized and
+approximately balanced blocks at low cost. This level of locality is
+adequate for reducing the range of topology accessed during blocklocal stencil evaluation, while the low construction overhead keeps
+blocking practical inside the full subdivision pipeline.
+For each hexahedral cell h = (v0 , . . . , v7 ), we compute its centroid as ch . For a cell subset S ⊆ H, we compute the axis-aligned
+bounding box of its cell centroids and select its longest axis as the
+split direction:
+
+
+a∗ = arg max
+max ch,a − min ch,a .
+(1)
+a∈{x,y,z}
+Global CSR/TCSR-style subdivision compactly represents volumetric topology, but it still treats each refinement level as one global
+computation domain. Patch-based GPU surface processing such as
+RxMesh [MPO21] provides a locality reference, but its sharedmemory-resident patch design is not directly applicable to volumetric Catmull–Clark subdivision.
+Our method constructs independent block-local domains that
+preserve complete subdivision stencils and deterministic output
+ownership. We first partition cells into spatially compact core
+blocks, augment each core with vertex-incident ribbon cells, and
+then build a dense local TCSR/TCSC complex. These local domains contain all information required for core-owned subdivision
+while bounding the active topology working set.
+© 2026 The Author(s).
+Proceedings published by Eurographics - The European Association for Computer Graphics.
+h∈S
+h∈S
+For a subset S assigned KS target leaf blocks, we split both the
+target block count and the cell set proportionally:
+ 
+
+
+KS
+K
+KL =
+,
+KR = KS − KL ,
+m = |S| L . (2)
+2
+KS
+Using linear-time nth_element selection along a∗ , the m cells
+with smaller centroid coordinates form SL , and the remaining cells
+form SR . The recursion terminates when KS = 1.
+The resulting leaf subsets define disjoint core cell blocks
+C1 , . . . ,CK ,
+Ci ∩C j = ∅ (i ̸= j),
+K
+[
+k=1
+Ck = H.
+(3)
+4 of 12
+X. Ding et al. / Locality-Aware Block-Parallel GPU Subdivision for Large Hexahedral Meshes
+Figure 1: Block-partitioning over large-scale meshes: wrench, dragon, bunny, CAD part, bracket, rocker arm, portrait, and cow.
+After centroid computation, the expected construction cost is
+O(N log K) under balanced recursive splitting. This construction
+avoids both the repeated global reassignment required by iterative
+clustering and the global cell-adjacency construction required by
+graph partitioning. The resulting core blocks do not claim optimal cut quality, but they provide bounded ownership regions with
+enough spatial coherence to make local topology construction and
+subdivision effective.
+Each original cell belongs to exactly one core block, and this disjoint ownership later determines which block emits its child hexahedra. However, a core block alone does not contain all stencil
+information required by Catmull–Clark volume subdivision near
+artificial block boundaries. We therefore augment each core block
+with ribbon cells and build a block-local TCSR/TCSC domain, as
+described next.
+Ribbon-Supported Local TCSR/TCSC Domains. The recursive
+centroid partition defines disjoint core blocks, but a core block
+alone is not an independent subdivision domain. Catmull–Clark
+volume stencils near an artificial block boundary may depend on
+cells outside the core block [JM96]. We therefore augment each
+core block with ribbon cells. The purpose of the ribbon is to make
+each block self-contained for stencil evaluation and thus independent for later block-parallel optimization.
+For a cell h, let V(h) denote its vertices, and let
+N (v) = { h ∈ H | v ∈ V(h) }
+(4)
+be the set of cells incident to vertex v. For a core block Ck , we collect boundary vertices whose incident-cell sets are not fully contained in Ck , and define the ribbon as the external cells incident to
+these vertices:
+Figure 2: A block of the CAD part model with its core cells (red)
+and ribbon cells (white).
+division on core cells. The reason is that all block-boundary stencils
+can be traced to cells incident to vertices on or near the core boundary. Cell points are already covered by their parent core cells. For
+face and edge points, any external cell needed by the corresponding face or edge stencil must be incident to at least one vertex of
+that face or edge, and is therefore included by the vertex-incident
+ribbon. Updated old vertices are covered directly. Hence, all stencil
+information required to subdivide core cells is contained in Bk .
+After the support domain Bk is determined, we convert it into a
+compact local cell complex
+Bk = (Vk , Ek , Fk , Hk ),
+(6)
+(5)
+where Vk , Ek , Fk , and Hk are the local vertices, edges, faces, and
+cells induced by Bk . Edges and faces are constructed on the GPU
+from the block connectivity using canonical entity keys. All local
+entities are then assigned dense local indices, and maps between
+global entity identifiers and local indices are recorded.
+This vertex-incident ribbon is sufficient for Catmull–Clark sub-
+This local reindexing is the part of the block construction that directly targets locality. Since the input cells of a block are spatially
+grouped and packed together, the derived faces, edges, vertices, and
+V∂Ck = { v | ∃h ∈ Ck , v ∈ V(h), N (v) ⊈ Ck },
+
+
+Rk = 
+[
+N (v) \Ck ,
+Bk = Ck ∪ Rk .
+v∈V∂Ck
+© 2026 The Author(s).
+Proceedings published by Eurographics - The European Association for Computer Graphics.
+X. Ding et al. / Locality-Aware Block-Parallel GPU Subdivision for Large Hexahedral Meshes
+5 of 12
+their incidence records are also confined to a compact local memory range. During local entity construction, dense indices are assigned inside this bounded domain, so subdivision kernels traverse
+local arrays rather than scattered global entity ranges. This makes
+spatially related entities more likely to be accessed through nearby
+local indices and improves cache reuse during stencil evaluation.
+inside the block. The remaining problem is to assemble the local
+results into a single refined hexahedral mesh. Subdivision vertices
+associated with parent vertices, edges, or faces on artificial block
+boundaries may be computed in multiple local domains, but they
+must correspond to unique global vertices to maintain topological
+consistency and prevent cracks along block interfaces.
+On Bk , we build temporary block-local TCSR/TCSC-style
+boundary and coboundary operators [MRAS17]. This does not
+replace the TCSR formulation; it localizes it. Top-down operators encode cell–face, face–edge, and edge–vertex relations, while
+bottom-up operators support the incident-cell, incident-face, and
+incident-edge queries required by Catmull–Clark subdivision. Unlike a global pipeline, these operators are constructed only for the
+active block and use dense local indices.
+Existing local or sparse-topology assembly strategies are not directly suitable for this setting. A standard local-to-global mapping,
+as used in patch-based systems such as RxMesh [MPO21], is sufficient for updating attributes of existing global entities, but volumetric Catmull–Clark subdivision creates new subdivision vertices and
+child hexahedra. Directly extending this strategy would still require
+duplicate resolution for locally generated subdivision points and an
+additional topology construction step to recover the eight child hexahedra of each parent cell. Alternatively, following a global subdivision would represent the next refinement level through a sparse
+topological complex. In a block-local setting, this would require
+either merging refined sparse complexes from multiple blocks or
+querying each local refined complex to recover child-cell vertex
+connectivity, introducing duplicate handling or an additional topdown traversal after subdivision.
+Our blocked method does not modify the Joy–MacCracken subdivision rules: both the blocked method and the global baseline
+use the TCSR-based formulation of Mueller-Roemer et al. [JM96,
+MRAS17], and differ only in their active domains and execution schedules. Although Fig. 3 illustrates a regular configuration,
+TCSR/TCSC rows are variable in length: consecutive offsets delimit all incident entries of each vertex or edge, independently of
+its valence. Extraordinary configurations therefore use the same
+representation and subdivision stencils, with all adjacent edges,
+faces, and cells enumerated by the corresponding rows. The vertexincident ribbon makes these incident sets available locally for coreowned stencil evaluation.
+We instead assemble the final result directly as M′ = (V ′ , H ′ ),
+where V ′ stores subdivision vertex positions and H ′ stores the eight
+vertex indices of each child hexahedron. Block-local TCSR/TCSC
+operators are used only as temporary structures for stencil evaluation and orientation; they are not assembled into a new global
+sparse representation. Each subdivision vertex and child hexahedron is assigned a deterministic global output slot before assembly.
+Global Identifiers for Subdivision Vertices. Catmull–Clark volume subdivision generates four classes of subdivision vertices: updated vertices, edge points, face points, and cell points [JM96].
+Each subdivision vertex is associated with a parent entity of the
+original mesh. We therefore assign deterministic global identifiers
+to parent vertices, edges, faces, and cells, and use these identifiers
+to compute the output slot of subdivision vertices in V ′ .
+Figure 3: Example of TCSR-style boundary operators. Signed indices encode both incidence and relative orientation.
+Once a block has been subdivided, its local complex and blocklocal operators can be discarded, which keeps only a bounded
+amount of topology data active on the GPU and reduces peak memory pressure. Ribbon cells participate in local topology construction
+and stencil evaluation, but they do not output child cells. Output
+ownership remains assigned to the disjoint core blocks C1 , . . . ,CK ,
+so each original cell is refined exactly once. The next section describes how deterministic output slots assemble these core-owned
+results into the global refined mesh M′ = (V ′ , H ′ ).
+3.2. Deterministic Ownership and Direct Assembly
+After each block has been converted into a ribbon-supported local
+subdivision domain, subdivision can be evaluated independently
+© 2026 The Author(s).
+Proceedings published by Eurographics - The European Association for Computer Graphics.
+Original vertices and cells inherit their input indices. Global edge
+and face IDs are assigned by lexicographically ranking the unique
+canonical keys of their incident global vertex IDs: a sorted pair
+for an edge and a sorted 4-tuple for a face. Local edge and face
+indices are defined analogously within each block using incident
+local vertex IDs. To recover a global ID, these local vertex IDs are
+mapped to global IDs, and the resulting key is looked up among
+the globally ranked keys. These are the deterministic identifiers,
+denoted by I V (v), I E (e), I F ( f ), I H (h).
+For a local block Bk , let q be a locally computed subdivision
+vertex. Its global output slot is determined only by the class of q
+and the global identifier of its parent entity:
+ V
+I (v),
+q is the updated vertex of v,
+
+
+
+|V | + I E (e),
+q is the edge point of e,
+Γk (q) =
+F
+
+|V
+|
++
+|E|
++
+I
+(
+f
+),
+q is the face point of f ,
+
+
+
+|V | + |E| + |F| + I H (h), q is the cell point of h.
+(7)
+Accordingly, the total number of subdivision vertices is
+|V ′ | = |V | + |E| + |F| + |H|.
+(8)
+6 of 12
+X. Ding et al. / Locality-Aware Block-Parallel GPU Subdivision for Large Hexahedral Meshes
+This mapping depends only on the subdivision-vertex class and
+the global identifier of its parent entity, not on the block in which
+the vertex is computed. Therefore, a block-shared parent vertex,
+edge, or face receives the same global slot in all local domains
+through Γk .
+Core-Owned Child-Cell Assembly. The mapping Γk fixes the
+global placement of subdivision vertices in V ′ . The remaining assembly task is to determine the global placement and vertex connectivity of child hexahedra. Each parent hexahedron produces exactly eight children, and child-cell locations can be addressed deterministically. Thus, for the i-th child of parent cell h, we define
+Λ(h, i) = 8 I H (h) + i,
+i ∈ {0, . . . , 7}.
+(9)
+Output ownership follows the core partition. For a block Bk =
+Ck ∪ Rk , each parent cell h ∈ Ck emits its eight child hexahedra,
+whereas cells in Rk are used only for stencil support. The core
+blocks form a disjoint partition of H; therefore every original cell
+is subdivided exactly once.
+Let (q0 , . . . , q7 ) denote the local subdivision vertices of the ith child hexahedron generated from a core cell h ∈ Ck . Its global
+connectivity is written directly as
+H ′ [Λ(h, i)] = (Γk (q0 ), . . . , Γk (q7 )) .
+(10)
+The corresponding subdivision vertex positions are written to their
+deterministic global slots:
+V ′ [Γk (q j )] ← xq j ,
+j = 0, . . . , 7.
+(11)
+This assembly rule avoids exporting local edges, local faces, or
+a refined local sparse complex for global merging. Once the local
+subdivision points are computed, the eight child hexahedra of a parent cell are fixed by the Catmull–Clark hexahedral split pattern. The
+local adjacency information is only used to evaluate stencils and order child vertices consistently; it does not need to be materialized
+as a next-level global TCSR.
+Overlapping blocks may still compute the same subdivision vertex when its parent entity lies on an artificial block boundary. The
+mapping Γk ensures that all such copies target the same global
+slot in V ′ . Since the ribbon support makes these copies evaluate
+the same global subdivision stencil, duplicate vertex-position results are consistent and can be written to the unified deterministic
+slot during assembly. Child-cell writes are unique because they are
+owned by the disjoint core cells.
+The result is a globally consistent refined hexahedral mesh without an additional topology reconstruction step. The mapping Γk assigns subdivision vertices to deterministic global positions, while
+Λ assigns each core-owned child hexahedron to a deterministic entry of H ′ . This direct addressing avoids the extra remapping, duplicate resolution, or sparse-topology reconstruction that would be
+required by more general local-to-global or TCSR-style assembly
+strategies. Consequently, subdivision remains local during computation while assembly directly produces a single explicit mesh
+(V ′ , H ′ ). This produces the same refined topology as the global
+baseline, with identical numbers of subdivision vertices and child
+hexahedra and without topological cracks across block interfaces.
+3.3. Block-Parallel Asynchronous Streaming Pipeline
+Global subdivision is typically organized as level-wide stages over
+a single active mesh. Topology construction, subdivision, and output generation impose strict data dependencies: subdivision relies
+on the required monolithic topology, and output generation cannot proceed before subdivision results are completely available.
+These dependencies limit stage-level overlap. Work-level overlap
+is also limited, because the global formulation does not expose independent worksets with both complete stencil support and predetermined output ownership.
+The block-local formulation changes this scheduling structure.
+With the core/ribbon expansion and deterministic ownership assignment, each block becomes an independently executable subdivision work unit. The pipeline first turns its packed core/ribbon
+connectivity into a compact local topology, then evaluates subdivision using block-local TCSR/TCSC operators, and finally writes
+the core-owned results to predetermined global slots. We therefore
+organize subdivision as a block-parallel asynchronous streaming
+pipeline rather than as a sequence of monolithic global passes.
+Our pipeline has two levels of scheduling. Within a block, the
+computation is split into dependent CPU and GPU stages, exposing an asynchronous branch between CPU-side local-to-global
+remapping and GPU-side local subdivision. Across blocks, ready
+stages are streamed over CPU threads, GPU kernels and hostdevice transfers, reducing waiting time while keeping the active
+topology bounded by the blocks currently in flight. An overview of
+the pipeline is shown in Fig. 4.
+Per-Block Asynchronous Branching. For a block Bk , the subdivision pipeline is decomposed into dependent CPU and GPU
+stages:
+Pk → Lk → (Mk ∥ (Ok → Sk )) → Ak .
+(12)
+Here, Pk denotes CPU-side block preparation, including collecting
+core cells, collecting vertex-incident ribbon cells, and packing the
+temporary block. The stage Lk builds the compact local cell complex from the packed block. It enumerates local edges and faces,
+assigns dense local indices, and generates the local entity tables
+and canonical keys needed for both remapping and local operator
+construction.
+Once this information is available, the pipeline splits into two
+asynchronous branches. On the CPU, Mk constructs the local-toglobal maps for subdivision vertices and child cells, including Γk
+and Λ. On the GPU, Ok constructs the block-local TCSR/TCSC
+boundary and coboundary operators, and Sk performs Catmull–
+Clark subdivision with these operators. The final stage Ak starts
+only after both branches have completed. It uses the maps produced
+by Mk to assemble the subdivision results from Sk into the predetermined global entries of V ′ and H ′ .
+This dependency structure exposes the asynchronous branch
+Mk ∥ (Ok → Sk ), reducing idle time between CPU-side remapping
+and GPU-side subdivision while preserving the deterministic assembly rules from Sec. 3.2.
+Streaming Schedule and Block Granularity. The per-block dependency in Eq. (12) defines the valid execution order for one
+© 2026 The Author(s).
+Proceedings published by Eurographics - The European Association for Computer Graphics.
+X. Ding et al. / Locality-Aware Block-Parallel GPU Subdivision for Large Hexahedral Meshes
+7 of 12
+Figure 4: Overview of the asynchronous block-streaming subdivision pipeline. Each block is prepared from core and ribbon cells, processed
+in a compact local index space on the GPU, remapped to deterministic global identifiers, and assembled into the refined mesh.
+block, but the pipeline does not process blocks one by one. Instead, multiple blocks are kept in flight. CPU-side preparation and
+remapping stages (Pi , Mi ) are executed by a multithreaded host
+scheduler, while completed block results are scattered by a single
+host-side assembly thread. GPU-side stages (L j , O j , S j ) are issued
+for independent blocks once their own dependencies are satisfied.
+Since there are no cross-block dependencies during subdivision,
+different blocks can occupy different pipeline stages at the same
+time. This block-streaming schedule allows CPU-side preparation,
+remapping, assembly, and GPU-local subdivision from different
+blocks to overlap, reducing otherwise idle CPU or GPU time.
+Host-device transfers are scheduled as part of the same stream.
+Packed block data can be transferred to the GPU while the CPU
+prepares or assembles other blocks. After Lk , local entity information can be transferred back for Mk while the GPU continues with
+Ok → Sk for the same block. Completed subdivision results are similarly transferred back for Ak while other CPU-side or GPU-side
+stages proceed. Thus, transfer latency is partially hidden by useful
+computation rather than appearing as a separate global synchronization point.
+This streaming schedule relies on the independence established
+by the previous sections. Ribbon cells provide the stencil support
+required for local subdivision near artificial block boundaries. Core
+ownership ensures that no two blocks emit the same child hexahedron. Deterministic subdivision-vertex identifiers ensure that
+block-shared subdivision points are mapped to the same global output positions. Together, these properties remove inter-block dependencies from the main subdivision computation and make blocklevel streaming feasible.
+© 2026 The Author(s).
+Proceedings published by Eurographics - The European Association for Computer Graphics.
+The effectiveness of this schedule also depends on block
+granularity. Shared-memory-resident patch systems such as
+RxMesh [MPO21] use small surface patches for a different target: accelerating static surface-mesh queries and attribute computations by serving patch-local data from fast on-chip memory. Its
+patches contain 512 to 768 faces, which is appropriate for surfacelocal queries and computations on an existing topology. If the
+same shared-memory-resident objective were imposed on volumetric Catmull–Clark subdivision, however, the resulting volumetric
+worksets would become very small.
+This difficulty comes from both the data stored per block and the
+support required around block interfaces. A volumetric subdivision
+block must include the additional cell dimension, local cell–face–
+edge–vertex incidence, and physical-boundary flags for each entity,
+since physical-boundary and interior entities follow different subdivision rules. Moreover, when blocks are forced to be small, the
+vertex-incident ribbon induced by artificial block interfaces can become a large fraction of the local workset. In our implementation
+tests, even with compact TCSR storage, 16-bit local indices, and
+bit-packed boundary flags, a 99 KB shared-memory budget can accommodate only about 120 core cells per block. Enforcing such
+a limit would produce a large number of small volumetric blocks.
+For these blocks, the relative cost of ribbon duplication, local topology construction, kernel launches, host-device transfers, CPU task
+scheduling across many blocks, and remapping for deterministic
+assembly would become large compared with the actual subdivision work.
+We therefore target moderately sized volumetric worksets—
+empirically, about 0.4–0.8 million core cells per block—rather than
+8 of 12
+X. Ding et al. / Locality-Aware Block-Parallel GPU Subdivision for Large Hexahedral Meshes
+fixing an absolute block count or enforcing shared-memory residency. As the mesh grows, K should increase to keep the perblock workload near this range, balancing a bounded active topology against the amortization of ribbon construction and other fixed
+per-block costs.
+Compared with a global TCSR-style subdivision pipeline, the
+proposed schedule avoids advancing subdivision as a sequence of
+monolithic global stages. Local topology construction and subdivision operate on bounded block-local data, while CPU-side preparation, local-to-global mapping, host-device transfers, and deterministic assembly are interleaved with GPU computation across
+ready blocks. The resulting execution model combines localityaware block computation with block-level parallelism and practical
+CPU–GPU overlap in a streaming subdivision pipeline.
+4. Experiments
+4.1. Experimental Setup and Datasets
+All experiments reported were conducted on a 64-bit Windows 11
+system using MSVC 2019 and NVIDIA CUDA 12.2. The platform
+contains an Intel i7-10700K CPU with 16 GB of memory and an
+NVIDIA GeForce RTX 3080 GPU with 10 GB of memory. All
+timing results are averaged over three runs after one warm-up run.
+We evaluate the proposed method on eight large-scale hexahedral meshes obtained by uniformly pre-subdividing original meshes
+from the HexaLab dataset [BTP∗ 19]: wrench, dragon, bunny, CAD
+part, bracket, rocker arm, portrait, and cow, as shown in Fig. 1. Table 1 lists the mesh statistics after pre-subdivision. The reported
+edge and face counts are derived from the global entity identifiers
+constructed from the input vertex and hexahedral-cell arrays.
+Table 1: Statistics of the test meshes. (M = 106 .)
+Mesh
+wrench
+dragon
+bunny
+CAD part
+bracket
+rocker arm
+portrait
+cow
+Vertices
+6.98M
+7.51M
+8.67M
+9.39M
+10.57M
+11.69M
+12.59M
+14.21M
+Edges
+20.74M
+22.33M
+25.89M
+28.02M
+31.50M
+34.88M
+37.58M
+42.46M
+Faces
+20.53M
+22.12M
+25.77M
+27.85M
+31.27M
+34.67M
+37.38M
+42.26M
+Cells
+6.77M
+7.30M
+8.55M
+9.23M
+10.35M
+11.48M
+12.39M
+14.02M
+The input mesh is represented by vertex positions and hexahedral cells. Before subdivision, both the blocked method and the
+non-blocked global TCSR-style baseline must identify the edges
+and faces induced by the cells, because edge points and face points
+are defined on these global parent entities. We therefore construct
+the global edges and faces once before timing. This shared preprocessing step is independent of the subsequent blocking strategy and
+is excluded from all timing comparisons.
+For timing experiments, we report elapsed wall-clock time in
+milliseconds (ms). For memory experiments, we report peak CPU
+and GPU memory consumption in megabytes (MB). Since stages
+can overlap in the block-streaming schedule, we measure end-toend wall-clock time rather than summing per-stage timings. The
+reported time of the proposed method includes the full path until the final refined mesh M′ = (V ′ , H ′ ) is available, covering recursive centroid bisection, block construction, block-local boundary/coboundary operator construction, CUDA subdivision, localto-global remapping, and deterministic assembly.
+4.2. Partitioning Time: Recursive Axis-Aligned Bisection vs.
+Iterative and Graph-Based Clustering
+We first evaluate the cost of the proposed recursive-bisection block
+construction and compare it with two alternatives commonly used
+for spatially coherent partitioning: iterative centroid clustering and
+graph-based partitioning. For centroid clustering, we use Lloydstyle k-means on cell centroids and run 10 iterations for each mesh
+and block count [Llo82]. For graph-based partitioning, we use
+METIS-style cell graph partitioning [KK98], where cells are graph
+nodes and face-adjacent cells define graph edges. For each mesh,
+we partition the cells into 8, 16, 32, and 64 blocks.
+Table 2 reports the partitioning time of all three methods. For
+recursive bisection and k-means, the reported time includes cellcentroid computation. For METIS-based partitioning, the reported
+time includes cell-adjacency graph construction and partitioning.
+The proposed recursive-bisection strategy partitions cell centroids along the longest axis of the current centroid bounding box,
+avoiding iterative centroid updates and repeated global reassignment. By contrast, k-means repeatedly assigns all cells to cluster
+centers and updates those centers; even with the fixed 10-iteration
+setting that may still be insufficient for full convergence on large
+meshes, its cost is already substantially higher than recursive bisection. We also include METIS-based partitioning as a graph-based
+reference, which can produce higher-quality cuts but requires constructing a global cell adjacency graph. As shown in Table 2, this
+additional topology-processing cost makes METIS take tens of seconds on the tested meshes, whereas recursive bisection remains
+within roughly one to two seconds for all tested block counts.
+These results support the design choice made in Sec. 3.1: recursive bisection provides sufficiently localized and approximately
+balanced blocks at a much lower construction cost than iterative
+clustering or graph partitioning. Since block construction is an integral part of a practical block-local subdivision pipeline and may
+need to be repeated at each refinement level, its cost directly affects
+end-to-end performance rather than being an offline preprocessing
+detail. In Table 2, the partitioning time of k-means and METIS is
+already comparable to, or substantially larger than, the full end-toend subdivision time achieved by the recursive-bisection pipeline
+in Table 3. We therefore use recursive bisection for the complete
+pipeline comparisons below, and do not further evaluate k-means
+or METIS in end-to-end subdivision experiments.
+4.3. Effect of Block Granularity
+We next evaluate how block granularity affects end-to-end subdivision time. For each mesh, we partition the cells into 8, 16, 32, and
+64 blocks using the proposed recursive-bisection strategy.
+The results in Table 3 indicate a trade-off between locality
+and block-management overhead. With only 8 blocks, each block
+© 2026 The Author(s).
+Proceedings published by Eurographics - The European Association for Computer Graphics.
+9 of 12
+X. Ding et al. / Locality-Aware Block-Parallel GPU Subdivision for Large Hexahedral Meshes
+Table 2: Time comparison among the proposed recursive axis-aligned bisection, k-means clustering, and METIS graph partitioning.
+Recursive bisection (ms)
+k-means (ms)
+8 blocks 16 blocks 32 blocks 64 blocks 8 blocks 16 blocks 32 blocks
+wrench
+729.61
+801.11
+865.32
+930.20 2174.95 2723.48 3931.91
+dragon
+793.88
+889.33
+910.50 1012.61 2363.93 3030.01 4348.78
+bunny
+849.83
+879.42
+966.63 1058.96 2647.70 3400.32 4946.23
+CAD part 1088.05 1119.71 1164.47 1248.38 3353.14 4159.28 5853.66
+bracket
+1224.12 1281.37 1364.32 1471.46 3386.98 4274.20 6134.59
+rocker arm 1127.35 1148.90 1295.96 1431.50 3532.48 4506.12 6533.13
+portrait
+1788.21 2007.66 2304.62 2435.52 4528.21 5626.50 8008.93
+cow
+1223.64 1356.33 1503.42 1675.59 4361.80 5591.88 8120.79
+Mesh
+Table 3: Total subdivision time under different block counts. All
+values are measured in ms.
+Mesh
+wrench
+dragon
+bunny
+CAD part
+bracket
+rocker arm
+portrait
+cow
+8 blocks
+4937.89
+5826.30
+9856.71
+13875.96
+15441.56
+16346.57
+16434.58
+29945.93
+16 blocks
+4702.13
+5286.79
+5890.52
+7637.14
+8128.90
+9144.41
+12347.59
+13219.08
+32 blocks
+4735.68
+5414.35
+6169.83
+7670.94
+8681.36
+8940.74
+11750.89
+13098.16
+64 blocks
+5067.21
+5770.41
+6405.03
+7842.95
+8874.26
+9332.42
+12842.55
+13801.65
+still contains a large local topology, so the temporary boundary/coboundary operators and subdivision buffers remain large. Increasing the block count reduces the active working set of each
+block and improves locality, which explains the substantial improvement from 8 to 16 blocks on most meshes.
+Further increasing the block count does not always improve performance. Smaller blocks reduce the local topology size, but they
+also introduce more ribbon duplication, local-to-global remapping,
+CPU task scheduling, and deterministic assembly overhead. In our
+experiments, the best performance is typically obtained with 16 or
+32 blocks. Smaller meshes such as wrench and dragon favor 16
+blocks, while larger meshes such as rocker arm, portrait, and cow
+benefit from 32 blocks. Using 64 blocks tends to increase total time
+again, indicating that the overhead of finer decomposition begins
+to outweigh the locality benefit. In practice, the relevant parameter
+is the average number of core cells per block rather than the absolute block count. We choose K as a nearby power of two so that
+|H|/K targets roughly 4 × 105 –8 × 105 cells, increasing K as the
+mesh grows. Performance is not highly sensitive near this range,
+provided blocks remain large enough to amortize per-block overhead while remaining small enough to recover locality.
+Shared-Memory-Resident Tiny Blocks. A natural question is
+whether the blocks should be made even smaller so that each local
+workset can reside in GPU shared memory, following the sharedmemory objective of patch-based GPU mesh processing systems
+such as RxMesh [MPO21]. To evaluate this direction, we implement a shared-memory-resident tiny-block baseline inspired by this
+design. Each volumetric block targets 120 core cells.
+We evaluate two variants. The first keeps the rest of our pipeline
+unchanged, with only the block granularity changed and the shared© 2026 The Author(s).
+Proceedings published by Eurographics - The European Association for Computer Graphics.
+64 blocks
+6303.23
+6980.11
+7983.05
+8270.22
+9815.71
+10703.50
+12606.74
+13034.05
+8 blocks
+19205.15
+22680.58
+32882.03
+31921.72
+35482.18
+35655.52
+48115.43
+45087.54
+METIS (ms)
+16 blocks 32 blocks
+20106.59 22829.31
+27617.70 27808.44
+33911.42 39243.38
+32538.20 36408.57
+37322.76 40803.53
+39890.08 43040.26
+49585.27 53958.40
+46290.13 52659.91
+64 blocks
+33169.80
+38664.23
+53911.89
+50379.21
+56936.45
+61264.09
+73686.37
+74364.99
+Table 4: Shared-memory-resident tiny-block baseline, before and
+after specific optimizations. All values are measured in ms.
+Mesh
+wrench
+dragon
+bunny
+CAD part
+bracket
+rocker arm
+portrait
+cow
+Block Count
+56,448
+60,895
+71,271
+76,920
+86,251
+95,740
+103,288
+116,873
+Same pipeline
+211,216
+227,461
+263,149
+344,342
+367,726
+360,972
+400,822
+414,007
+Optimized
+196,385
+203,582
+238,631
+269,878
+293,472
+305,128
+350,024
+359,258
+memory point-computation path enabled. The second variant applies additional optimizations tailored to the tiny-block setting, including an aggressively compressed shared-memory representation
+and a bounded worker pipeline to reduce host-side scheduling overhead. These optimizations are specific to the tiny-block regime: the
+standard pipeline uses only tens of moderately sized blocks, where
+host-side task management is not the bottleneck and such scheduling changes have negligible effect. We include them only to avoid
+overstating the cost of the shared-memory-resident direction due to
+avoidable tiny-task overhead.
+Table 4 shows that this shared-memory-resident tiny-block strategy is not suitable for our volumetric subdivision pipeline. The
+same-pipeline variant isolates the effect of directly transferring the
+shared-memory-resident objective to our setting, without changing
+the rest of the implementation. The optimized variant further reduces avoidable overheads in the tiny-block regime. Nevertheless,
+both variants remain significantly slower than the moderate-block
+results in Table 3.
+The reason is that forcing local volumetric worksets toward the
+shared-memory capacity limit increases the number of blocks from
+tens to tens of thousands. For example, bunny uses 16 blocks in
+Table 3, whereas the tiny-block setting creates 71,271 blocks. Even
+after additional tiny-block optimizations, the subdivision time is
+238,631 ms, compared with 5,890 ms for the moderate-block configuration.
+The slowdown is not caused only by ribbon duplication. The
+main issue is the loss of amortization. In a volumetric setting, each
+small block must carry core cells, ribbon cells, and a rich local incidence structure, including vertex–edge, edge–face, face–cell, face–
+edge, and cell–face relations. These local TCSR/TCSC structures
+10 of 12
+X. Ding et al. / Locality-Aware Block-Parallel GPU Subdivision for Large Hexahedral Meshes
+must be rebuilt for every block. When the block count grows to
+tens of thousands, local topology construction, small-buffer allocation, CUDA task submission and kernel launch, local-to-global
+remapping, and deterministic assembly are repeated many times.
+The shared-memory point computation becomes only one component of the full pipeline, and its benefit is overwhelmed by the repeated per-block work.
+This experiment does not evaluate RxMesh itself, which is designed for static surface mesh queries and computations, with
+lighter topology and a more favorable ratio between patch interior
+and boundary support. It instead tests whether the same sharedmemory-resident objective transfers directly to large-scale hexahedral Catmull–Clark subdivision. The results indicate that such
+a direct transfer is impractical: making complete volumetric worksets shared-memory resident requires blocks so small that blockmanagement overhead overwhelms the computation. For our subdivision pipeline, moderately sized volumetric blocks provide a better balance between locality and amortized overhead.
+For the remaining experiments, we use the best block count from
+Table 3 for block-based subdivision.
+4.4. Comparison with the Global Baseline
+Based on the results in Table 3, we select the best block count for
+each mesh and compare the proposed method with a global baseline. This comparison isolates the effect of computation granularity.
+The baseline uses the same Catmull–Clark subdivision rules, the
+same TCSR/TCSC boundary and coboundary construction procedure, and the same CUDA subdivision kernels as our method. The
+essential difference is the active topological domain: the baseline
+constructs and processes one global domain, whereas our method
+applies the same subdivision computation to compact block-local
+domains and assembles the core-owned outputs deterministically.
+The global baseline does not require recursive centroid partitioning, ribbon augmentation, local-to-global remapping, or multiblock assembly. It therefore avoids the block-related overheads introduced by our method. However, it must construct and traverse
+global boundary and coboundary operators over the full mesh, leading to a large active working set and indirect memory accesses over
+a broad global index space. The proposed method introduces additional block construction and assembly work, but reduces the active
+topology size of each GPU subdivision task and improves memory
+locality. For all cases completed by the global baseline, the blocked
+output matches the global baseline in topology: the numbers of vertices and hexahedra are identical, and no duplicated or disconnected
+vertices are introduced along artificial block interfaces.
+Table 5 reports the end-to-end runtime. The blocked method is
+faster on all meshes that complete in both modes, with speedup increasing as the mesh size grows. The speedup ranges from 1.23×
+on the smallest case to 7.81× on the portrait model; for the larger
+cases from CAD part to portrait, the speedup is 3.13×–7.81×. For
+cases where the global baseline exceeds the available GPU memory, we report OOM and omit the speedup.
+For the cow model, the global baseline runs out of GPU memory,
+so no runtime or speedup is reported. This case is discussed further
+in the memory analysis below.
+Table 5: Total runtime comparison between the proposed blocked
+method and the global baseline. All values are measured in ms.
+Mesh
+wrench
+dragon
+bunny
+CAD part
+bracket
+rocker arm
+portrait
+cow
+Block count
+16
+16
+16
+16
+16
+32
+32
+32
+Blocked
+4702.13
+5286.79
+5890.52
+7637.14
+8128.90
+8940.74
+11750.89
+13098.16
+Non-blocked
+5799.15
+8991.52
+13581.09
+23907.85
+36737.92
+60144.03
+91755.47
+OOM
+Speedup
+1.23×
+1.70×
+2.31×
+3.13×
+4.52×
+6.73×
+7.81×
+–
+Additional end-to-end comparison on an NVIDIA GeForce RTX
+3060 Laptop GPU is provided in the supplementary material to
+assess hardware-dependent performance variation. The results together show that the proposed method consistently accelerates subdivision across different hardware platforms, although the magnitude of the speedup varies with hardware characteristics.
+Component timing breakdown. We additionally measure component timings for recursive centroid partitioning and CPU block
+preparation, GPU-side local-entity and TCSR/TCSC operator construction, GPU subdivision point computation and child-cell generation, input uploads and subdivision-result downloads, CPU localto-global remapping, and deterministic assembly.
+Across all tested cases, block-local execution reduces the active GPU point-computation wall time; for portrait, bounding the
+active topology also substantially reduces topology-construction
+time. These gains offset the additional packing, transfer, remapping, and assembly costs, although these overheads limit the endto-end speedup observed for the smaller model wrench. This breakdown supports the use of moderately sized blocks and an overlapping CPU–GPU schedule. Detailed per-component measurements
+are provided in the supplementary material.
+GPU locality analysis. The end-to-end results above demonstrate
+the overall acceleration of our method. To investigate whether improved locality is a contributing factor, we use NVIDIA Nsight
+Compute to profile the three principal point-evaluation kernels of
+volumetric Catmull–Clark subdivision: edge-point, face-point, and
+vertex-point computation. We compare the global baseline with
+representative block counts from the block-granularity study.
+On large meshes, the L1/TEX cache hit rates remain comparable between the two methods, whereas the global baseline exhibits
+markedly lower L2 cache hit rates and substantially lower compute throughputs, which suggests that the locality benefit of blocking is primarily reflected in improved reuse within the shared L2
+cache. Together, the low L2 hit rate and low achieved throughputs of the global baseline are consistent with irregular, latencydominated memory access. Block-local execution substantially improves the L2 hit rate and raises these throughput measures, providing hardware-level evidence that improved locality is a major
+contributor to the observed acceleration. Detailed per-kernel measurements are reported in the supplementary material.
+© 2026 The Author(s).
+Proceedings published by Eurographics - The European Association for Computer Graphics.
+11 of 12
+X. Ding et al. / Locality-Aware Block-Parallel GPU Subdivision for Large Hexahedral Meshes
+Table 6: Peak memory comparison between the proposed blocked
+method and the global baseline. OOM indicates out of memory.
+Mesh
+wrench
+dragon
+bunny
+CAD part
+bracket
+rocker arm
+portrait
+cow
+Blocked
+CPU (MB)
+GPU (MB)
+9617.48
+4698
+9930.20
+5706
+11489.08
+5677
+12345.19
+6785
+12609.77
+6413
+12766.65
+3542
+12931.06
+3799
+12377.50
+4191
+Non-blocked
+CPU (MB)
+GPU (MB)
+8371.08
+7784
+9148.70
+8475
+10544.96
+8532
+11824.30
+8854
+11468.39
+9465
+12804.78
+9470
+12023.19
+9502
+OOM
+OOM
+Peak Memory Consumption. We further compare peak memory
+consumption between the proposed blocked method and the nonblocked global baseline. CPU memory is reported as the peak process working set measured by the profiling script, and GPU memory is reported as the peak NVIDIA memory usage. The block
+count is set to the best-performing value from Table 3.
+The global baseline processes the entire mesh in one global index space, which requires global boundary/coboundary operators
+and subdivision buffers to be resident at the same time. In contrast, the proposed method constructs boundary/coboundary operators and subdivision buffers only for active block-local domains,
+reducing peak GPU memory pressure.
+Table 6 shows that the proposed blocked method consistently
+reduces peak GPU memory consumption on all meshes that complete in both modes. The global baseline requires approximately
+7.8–9.5 GB of GPU memory, while the blocked method uses 3.5–
+6.8 GB. The largest reduction is observed on the rocker arm model,
+where peak GPU memory decreases from 9470 MB to 3542 MB,
+corresponding to a 2.67× reduction. This reduction comes from
+replacing monolithic global boundary/coboundary operators with
+temporary block-local operators and buffers.
+The GPU memory usage of the blocked method still depends
+on block granularity. For CAD part and bracket, the best runtime
+is obtained with K = 16, which creates larger active blocks than
+K = 32 and therefore larger temporary local operators and subdivision buffers. If a stricter GPU memory budget is required, the block
+count can be increased to reduce the per-block working set, at the
+cost of higher end-to-end runtime. Thus, block granularity provides
+a practical knob for trading runtime against peak GPU memory.
+The cow model further illustrates the memory limitation of
+monolithic global processing. The global baseline exceeds the
+available GPU memory because global boundary/coboundary operators and subdivision buffers must be resident for the entire mesh.
+The blocked pipeline completes by keeping only active block-local
+topology and temporary buffers resident during subdivision.
+The proposed method may increase CPU memory usage in some
+cases. This is expected because the CPU side maintains ribbonexpanded local blocks, block metadata, local-to-global maps, and
+intermediate results for asynchronous assembly; CPU-side multithreading can also keep data for multiple in-flight blocks resident at
+the same time. The increase remains moderate in our experiments,
+© 2026 The Author(s).
+Proceedings published by Eurographics - The European Association for Computer Graphics.
+Table 7: Effect of block-parallel asynchronous streaming. All values are measured in ms.
+Mesh
+wrench
+dragon
+bunny
+CAD part
+bracket
+rocker arm
+portrait
+cow
+Serialized
+8376.23
+10925.11
+11232.70
+16532.69
+15055.42
+16537.34
+23126.93
+28901.48
+Block-Parallel
+4702.13
+5286.79
+5890.52
+7637.14
+8128.90
+8940.74
+11750.89
+13098.16
+Speedup
+1.78×
+2.07×
+1.90×
+2.16×
+1.85×
+1.85×
+1.97×
+2.20×
+while GPU memory is the limiting resource on the test platform.
+The reduction in peak GPU memory therefore enables larger subdivisions to complete.
+4.5. Effect of the Block-Parallel Asynchronous Pipeline
+Finally, we evaluate the contribution of the block-parallel asynchronous execution model. Both variants in this experiment use the
+same recursively bisected core blocks, ribbon-supported local domains, block-local TCSR/TCSC operators, CUDA subdivision kernels, local-to-global remapping, and deterministic assembly. The
+difference is the execution model: the serialized variant processes
+one block at a time without block-parallel scheduling or CPU–GPU
+overlap, whereas the proposed variant keeps multiple independent
+blocks in flight and streams their ready stages across CPU threads,
+GPU kernels, and host-device transfers.
+In the serialized mode, each block completes preparation, local
+topology construction, subdivision, remapping, and assembly before the next block is processed. In the proposed mode, CPU-side
+preparation, remapping, and assembly can proceed for some blocks
+while the GPU performs local topology construction and subdivision for other ready blocks. Host-device transfers are also issued as
+part of the same stream, so transfer latency can be partially hidden
+by useful CPU-side or GPU-side work.
+Table 7 shows that block-parallel asynchronous streaming consistently reduces end-to-end subdivision time. Compared with serialized block execution, the proposed schedule achieves 1.78×–
+2.20× speedup across the tested meshes. Since both variants use
+the same block construction, local operators, subdivision kernels,
+remapping, and assembly rules, this improvement mainly reflects
+the benefit of allowing multiple independent blocks to be in flight
+while overlapping CPU-side work, GPU-side local subdivision, and
+host-device transfers.
+These results support the scheduling design in Sec. 3.3: independent block-local domains with deterministic output ownership
+expose block-level parallelism and asynchronous CPU–GPU execution, further accelerating subdivision without changing the numerical computation.
+5. Conclusion
+We presented a locality-aware block-parallel GPU subdivision framework for large hexahedral meshes. The method re-
+12 of 12
+X. Ding et al. / Locality-Aware Block-Parallel GPU Subdivision for Large Hexahedral Meshes
+places monolithic global topology with moderately sized, ribbonsupported block-local domains, evaluates the same Catmull–Clark
+stencils using temporary local TCSR/TCSC operators, and deterministically assembles the results into an explicit refined mesh.
+Independent blocks are streamed across CPU and GPU stages to
+bound the active topology working set and enable practical CPU–
+GPU overlap.
+Experiments on million-cell meshes show 3.13×–7.81×
+speedup over the global baseline on larger cases, up to 2.67× lower
+peak GPU memory usage, and successful completion of a 14.02Mcell case for which the global baseline runs out of memory. Further
+study demonstrates the trade-off between locality and per-block
+overhead, while asynchronous block streaming provides an additional 1.78×–2.20× speedup over serialized block execution.
+[JSW05] J U T., S CHAEFER S., WARREN J.: Mean value coordinates
+for closed triangular meshes. ACM TOG 24, 3 (2005), 561–566. doi:
+10.1145/1073204.1073229. 1, 2
+[Kar12] K ARRAS T.: Maximizing parallelism in the construction of
+BVHs, octrees, and k-d trees. In Proceedings of the Fourth ACM
+SIGGRAPH/Eurographics Conference on High-Performance Graphics
+(2012), pp. 33–37. doi:10.2312/EGGH/HPG12/033-037. 3
+[KK98] K ARYPIS G., K UMAR V.: Multilevel k-way partitioning scheme
+for irregular graphs. Journal of Parallel and Distributed Computing 48,
+1 (1998), 96–129. doi:10.1006/jpdc.1997.1404. 3, 8
+[LAE∗ 19] L UU T. H., A LTENHOFEN C., E WALD T., S TORK A., F ELL NER D.: Efficient slicing of Catmull–Clark solids for 3d printed objects
+with functionally graded material. Computers & Graphics 82 (2019),
+295–303. 1, 2
+[LLCO08] L IPMAN Y., L EVIN D., C OHEN -O R D.: Green coordinates.
+ACM TOG 27, 3 (2008). doi:10.1145/1360612.1360677. 1, 2
+The lightweight recursive-bisection partitioner does not explicitly optimize graph cuts or ribbon size, and the current implementation rebuilds blocks between subdivision levels. Future work includes adaptive or feature-directed refinement, improved block scheduling and partitioning, and multi-GPU execution, which would broaden the framework’s applicability to
+large-scale modeling, deformation, and simulation workflows. The
+same decomposition-and-assembly pattern may extend to other
+topology-local volumetric computations with deterministic output
+identifiers and operation-specific stencil support.
+[Llo82] L LOYD S.: Least squares quantization in PCM. IEEE Transactions on Information Theory 28, 2 (1982), 129–137. doi:10.1109/
+TIT.1982.1056489. 3, 8
+Acknowledgments
+[MWS∗ 20] M LAKAR D., W INTER M., S TADLBAUER P., S EIDEL H.-P.,
+S TEINBERGER M., Z AYER R.: Subdivision-specialized linear algebra
+kernels for static and dynamic mesh connectivity on the GPU. Computer
+Graphics Forum 39, 2 (2020), 335–349. 3
+We thank the reviewers for the valuable comments. This work was
+supported in part by the National Key R&D Program of China
+(No.2022YFB3303400).
+References
+[BB09] BASKARAN M., B ORDAWEKAR R.: Optimizing sparse matrix–
+vector multiplications on GPUs. Computer Science–Research and Development 8 (2009), 812–847. 1
+[BTP∗ 19]
+B RACCI M., TARINI M., P IETRONI N., L IVESU M.,
+C IGNONI P.: Hexalab.net: An online viewer for hexahedral meshes.
+Computer-Aided Design 110 (2019), 24–36. doi:10.1016/j.cad.
+2018.12.003. 8
+[CC78] C ATMULL E., C LARK J.: Recursively generated b-spline surfaces on arbitrary topological meshes. Computer-Aided Design 10, 6
+(1978), 350–355. 2
+[CGC∗ 02] C APELL S., G REEN S., C URLESS B., D UCHAMP T.,
+P OPOVI Ć Z.: A multiresolution framework for dynamic deformations.
+In Proceedings of the 2002 ACM SIGGRAPH/Eurographics Symposium
+on Computer Animation (2002), pp. 41–47. doi:10.1145/545261.
+545268. 1, 2
+[DPS14] D I C ARLO A., PAOLUZZI A., S HAPIRO V.: Linear algebraic
+representation for topological structures. Computer-Aided Design 46
+(2014), 269–274. 1, 2
+[DV21] D UPUY J., VANHOEY K.: A halfedge refinement rule for parallel
+catmull–clark subdivision. Computer Graphics Forum 40, 8 (2021), 57–
+70. doi:10.1111/cgf.14381. 3
+[JM96] J OY K. I., M AC C RACKEN R.: The Refinement Rules for
+Catmull–Clark Solids. Tech. Rep. CSE-96-1, Institute for Data Analysis and Visualization, University of California, Davis, 1996. URL:
+https://escholarship.org/uc/item/7359218z. 1, 2, 4, 5
+[MP78] M ULLER D. E., P REPARATA F. P.: Finding the intersection of
+two convex polyhedra. Theoretical Computer Science 7, 2 (1978), 217–
+236. 2
+[MPO21] M AHMOUD A. H., P ORUMBESCU S. D., OWENS J. D.:
+Rxmesh: A GPU mesh data structure. ACM TOG 40, 4 (2021). doi:
+10.1145/3450626.3459748. 1, 2, 3, 5, 7, 9
+[MRAS17] M UELLER -ROEMER J. S., A LTENHOFEN C., S TORK A.:
+Ternary sparse matrix representation for volumetric mesh subdivision
+and processing on GPUs. Computer Graphics Forum 36, 5 (2017), 59–
+69. doi:10.1111/cgf.13245. 1, 3, 5
+[PXXZ16] PAN Q., X U G., X U G., Z HANG Y.: Isogeometric analysis
+based on extended Catmull–Clark subdivision. Computers & Mathematics with Applications 71, 1 (2016), 105–119. 1, 2
+[SBRM19] S ULYOK A. A., BALOGH G. D., R EGULY I. Z., M UDALIGE
+G. R.: Locality optimized unstructured mesh algorithms on GPUs. Journal of Parallel and Distributed Computing 134 (2019), 50–64. 1
+[SJP05] S HIUE L.-J., J ONES I., P ETERS J.: A realtime GPU subdivision
+kernel. In ACM SIGGRAPH 2005 Papers (2005), pp. 1010–1015. 2
+[SP86] S EDERBERG T. W., PARRY S. R.: Free-form deformation of solid
+geometric models. ACM SIGGRAPH Computer Graphics 20, 4 (1986),
+151–160. doi:10.1145/15886.15903. 1, 2
+[SSC∗ 18] S HEN Q., S HENG Y., C HEN C., ET AL .: A pde patch-based
+spectral method for progressive mesh compression and mesh denoising.
+The Visual Computer 34 (2018), 1563–1577. 2
+[XXD∗ 20] X IE J., X U J., D ONG Z., X U G., D ENG C., M OURRAIN B.,
+Z HANG Y. J.: Interpolatory Catmull–Clark volumetric subdivision over
+unstructured hexahedral meshes for modeling and simulation applications. Computer Aided Geometric Design 80 (2020). 1, 2
+[YXK∗ 22] Y U C., X U Y., K UANG Y., H U Y., L IU T.: Meshtaichi: A
+compiler for efficient mesh-based operations. ACM TOG 41, 6 (2022). 2
+[ZMG∗ 21] Z HANG W., M YERS A., G OTT K., A LMGREN A., B ELL J.:
+AMReX: Block-structured adaptive mesh refinement for multiphysics
+applications. The International Journal of High Performance Computing
+Applications 35, 6 (2021), 508–526. 2
+[ZSS17] Z AYER R., S TEINBERGER M., S EIDEL H.-P.: A GPU-adapted
+structure for unstructured grids. Computer Graphics Forum 36, 2 (2017),
+495–507. 1, 2
+© 2026 The Author(s).
+Proceedings published by Eurographics - The European Association for Computer Graphics.

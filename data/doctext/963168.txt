@@ -1,0 +1,1978 @@
+# D-NeuS
+**Recovering Fine Details for Neural Implicit Surface Reconstruction (WACV2023)**
+
+![scan37](gifs/scan37.gif)
+
+![scan110](gifs/scan110.gif)
+
+## Code
+D-NeuS is built on [NeuS](https://github.com/Totoro97/NeuS). It improves the surface reconstruction quality with fine details recovered.
+
+### Training
+```shell
+python exp_runner.py --mode train --case <e.g., scan24>
+```
+### Extract surface from trained model
+
+```shell
+python exp_runner.py --mode validate_mesh --case <e.g., scan24> --is_continue
+```
+### View interpolation
+
+```shell
+python exp_runner.py --mode interpolate_<img_idx_0>_<img_idx_1> --case <e.g., scan24> --is_continue 
+```
+
+
+## Data 
+Download the pre-processed DTU data from this [link](https://drive.google.com/drive/folders/16aL9nbFss4Jw5tBw5B1FLnTjgRQJltCl?usp=sharing), and put it under ./data folder.
+
+
+## Acknowledgement
+The code is based on [NeuS](https://github.com/Totoro97/NeuS). Some code snippets and data pre-processing are borrowed from [MVSDF](https://github.com/jzhangbs/MVSDF). Thanks for these great works.
+
+### exp_runner.py
+```
+import os
+import logging
+import argparse
+import numpy as np
+import cv2 as cv
+import trimesh
+import torch
+import torch.nn.functional as F
+from torch.utils.tensorboard import SummaryWriter
+from shutil import copyfile
+from tqdm import tqdm
+from pyhocon import ConfigFactory
+from models.dataset import Dataset
+from models.fields import RenderingNetwork, SDFNetwork, SingleVarianceNetwork, NeRF
+from models.renderer import NeuSRenderer
+
+
+class Runner:
+    def __init__(self, conf_path, mode='train', case='CASE_NAME', is_continue=False):
+        self.device = torch.device('cuda')
+
+        # Configuration
+        self.conf_path = conf_path
+        f = open(self.conf_path)
+        conf_text = f.read()
+        conf_text = conf_text.replace('CASE_NAME', case)
+        f.close()
+
+        self.conf = ConfigFactory.parse_string(conf_text)
+        self.conf['dataset.data_dir'] = self.conf['dataset.data_dir'].replace('CASE_NAME', case)
+        self.base_exp_dir = self.conf['general.base_exp_dir']
+        os.makedirs(self.base_exp_dir, exist_ok=True)
+        self.dataset = Dataset(self.conf['dataset'])
+        self.iter_step = 0
+
+        # Training parameters
+        self.end_iter = self.conf.get_int('train.end_iter')
+        self.save_freq = self.conf.get_int('train.save_freq')
+        self.report_freq = self.conf.get_int('train.report_freq')
+        self.val_freq = self.conf.get_int('train.val_freq')
+        self.val_mesh_freq = self.conf.get_int('train.val_mesh_freq')
+        self.batch_size = self.conf.get_int('train.batch_size')
+        self.validate_resolution_level = self.conf.get_int('train.validate_resolution_level')
+        self.learning_rate = self.conf.get_float('train.learning_rate')
+        self.learning_rate_alpha = self.conf.get_float('train.learning_rate_alpha')
+        self.use_white_bkgd = self.conf.get_bool('train.use_white_bkgd')
+        self.warm_up_end = self.conf.get_float('train.warm_up_end', default=0.0)
+        self.anneal_end = self.conf.get_float('train.anneal_end', default=0.0)
+
+        # Weights
+        self.igr_weight = self.conf.get_float('train.igr_weight')
+        self.mask_weight = self.conf.get_float('train.mask_weight')
+        self.is_continue = is_continue
+        self.mode = mode
+        self.model_list = []
+        self.writer = None        
+        
+        self.phase_delims = self.conf.get_list('train.phase_delim')
+        self.bias_weights = self.conf.get_list('train.bias_weight')
+        self.feat_weights = self.conf.get_list('train.feat_weight')
+        self.depth_from_inside_only_s = self.conf.get_list('train.depth_from_inside_only')  
+        self.object_mask_type = self.conf.get_string('train.object_mask_type')
+        
+        def get_param_in_phase(param_list, phase):
+            if phase < self.phase_delims[0]: 
+                return param_list[0]
+            elif phase < self.phase_delims[1]:
+                return param_list[1]
+            else:
+                return param_list[2]
+        self.get_param_in_phase = get_param_in_phase
+
+        # Networks
+        params_to_train = []
+        self.nerf_outside = NeRF(**self.conf['model.nerf']).to(self.device)
+        self.sdf_network = SDFNetwork(**self.conf['model.sdf_network']).to(self.device)
+        self.deviation_network = SingleVarianceNetwork(**self.conf['model.variance_network']).to(self.device)
+        self.color_network = RenderingNetwork(**self.conf['model.rendering_network']).to(self.device)
+        params_to_train += list(self.nerf_outside.parameters())
+        params_to_train += list(self.sdf_network.parameters())
+        params_to_train += list(self.deviation_network.parameters())
+        params_to_train += list(self.color_network.parameters())
+
+        self.optimizer = torch.optim.Adam(params_to_train, lr=self.learning_rate)
+
+        self.renderer = NeuSRenderer(self.nerf_outside,
+                                     self.sdf_network,
+                                     self.deviation_network,
+                                     self.color_network,
+                                     **self.conf['model.neus_renderer'])
+
+        # Load checkpoint
+        latest_model_name = None
+        if is_continue:
+            model_list_raw = os.listdir(os.path.join(self.base_exp_dir, 'checkpoints'))
+            model_list = []
+            for model_name in model_list_raw:
+                if model_name[-3:] == 'pth' and int(model_name[5:-4]) <= self.end_iter:
+                    model_list.append(model_name)
+            model_list.sort()
+            latest_model_name = model_list[-1]
+
+        if latest_model_name is not None:
+            logging.info('Find checkpoint: {}'.format(latest_model_name))
+            self.load_checkpoint(latest_model_name)
+
+        # Backup codes and configs for debug
+        if self.mode[:5] == 'train':
+            self.file_backup()
+
+    def train(self):
+        self.writer = SummaryWriter(log_dir=os.path.join(self.base_exp_dir, 'logs'))
+        self.update_learning_rate()
+        res_step = self.end_iter - self.iter_step
+        image_perm = self.get_image_perm()
+
+        for iter_i in tqdm(range(res_step)):
+            data ,sample = self.dataset.gen_random_rays_at(image_perm[self.iter_step % len(image_perm)], self.batch_size)
+
+            rays_o, rays_d, true_rgb = data[:, :3], data[:, 3: 6], data[:, 6: 9]
+            near, far = self.dataset.near_far_from_sphere(rays_o, rays_d)
+            model_input = {}
+            for attr in ['depth_cams','size', 'center', 'feat', 'feat_src','cam', 'src_cams', 'rays_d_norm']:
+                model_input[attr] = sample[attr].cuda()
+            for attr in ['H','W']:
+                model_input[attr] = sample[attr]
+
+            background_rgb = None
+            if self.use_white_bkgd:
+                background_rgb = torch.ones([1, 3])
+
+            mask = torch.ones_like(true_rgb[...,0:1])
+            mask_sum = mask.sum() + 1e-5
+            train_phase = self.iter_step/self.end_iter
+            render_out = self.renderer.render( rays_o,rays_d, near, far,
+                                              background_rgb=background_rgb,
+                                              cos_anneal_ratio=self.get_cos_anneal_ratio(),
+                                              model_input = model_input,
+                                              depth_from_inside_only = self.get_param_in_phase(self.depth_from_inside_only_s, train_phase),
+                                              object_mask_type=self.object_mask_type)
+
+            color_fine = render_out['color_fine']
+            s_val = render_out['s_val']
+            cdf_fine = render_out['cdf_fine']
+            gradient_error = render_out['gradient_error']
+            weight_max = render_out['weight_max']
+            weight_sum = render_out['weight_sum']
+            bias_loss = render_out['bias_loss']
+            feat_loss = render_out['feat_loss']
+
+            # Loss
+            color_error = (color_fine - true_rgb) * mask
+            color_fine_loss = F.l1_loss(color_error, torch.zeros_like(color_error), reduction='sum') / mask_sum
+            psnr = 20.0 * torch.log10(1.0 / (((color_fine - true_rgb)**2 * mask).sum() / (mask_sum * 3.0)).sqrt())
+
+            eikonal_loss = gradient_error
+
+            mask_loss = F.binary_cross_entropy(weight_sum.clip(1e-3, 1.0 - 1e-3), mask)
+            
+            bias_loss = self.get_param_in_phase(self.bias_weights, train_phase) * bias_loss
+            feat_loss = self.get_param_in_phase(self.feat_weights, train_phase) * feat_loss
+            
+            
+            loss = color_fine_loss +\
+                   eikonal_loss * self.igr_weight +\
+                   mask_loss * self.mask_weight+\
+                    bias_loss+\
+                    feat_loss
+            self.optimizer.zero_grad()
+            loss.backward()
+            self.optimizer.step()
+
+            self.iter_step += 1
+
+            self.writer.add_scalar('Loss/loss', loss, self.iter_step)
+            self.writer.add_scalar('Loss/color_loss', color_fine_loss, self.iter_step)
+            self.writer.add_scalar('Loss/eikonal_loss', eikonal_loss, self.iter_step)
+            self.writer.add_scalar('Loss/bias_loss', bias_loss, self.iter_step)
+            self.writer.add_scalar('Loss/feat_loss', feat_loss, self.iter_step)
+            self.writer.add_scalar('Statistics/s_val', s_val.mean(), self.iter_step)
+            self.writer.add_scalar('Statistics/cdf', (cdf_fine[:, :1] * mask).sum() / mask_sum, self.iter_step)
+            self.writer.add_scalar('Statistics/weight_max', (weight_max * mask).sum() / mask_sum, self.iter_step)
+            self.writer.add_scalar('Statistics/psnr', psnr, self.iter_step)
+
+            if self.iter_step % self.report_freq == 0:
+                print(self.base_exp_dir)
+                print('iter:{:8>d} loss = {} lr={}'.format(self.iter_step, loss, self.optimizer.param_groups[0]['lr']))
+
+            if self.iter_step % self.save_freq == 0:
+                self.save_checkpoint()
+
+            if self.iter_step % self.val_freq == 0:
+                self.validate_image()
+
+            if self.iter_step % self.val_mesh_freq == 0:
+                self.validate_mesh()
+
+            self.update_learning_rate()
+
+            if self.iter_step % len(image_perm) == 0:
+                image_perm = self.get_image_perm()
+
+    def get_image_perm(self):
+        return torch.randperm(self.dataset.n_images)
+
+    def get_cos_anneal_ratio(self):
+        if self.anneal_end == 0.0:
+            return 1.0
+        else:
+            return np.min([1.0, self.iter_step / self.anneal_end])
+
+    def update_learning_rate(self):
+        if self.iter_step < self.warm_up_end:
+            learning_factor = self.iter_step / self.warm_up_end
+        else:
+            alpha = self.learning_rate_alpha
+            progress = (self.iter_step - self.warm_up_end) / (self.end_iter - self.warm_up_end)
+            learning_factor = (np.cos(np.pi * progress) + 1.0) * 0.5 * (1 - alpha) + alpha
+
+        for g in self.optimizer.param_groups:
+            g['lr'] = self.learning_rate * learning_factor
+
+    def file_backup(self):
+        dir_lis = self.conf['general.recording']
+        os.makedirs(os.path.join(self.base_exp_dir, 'recording'), exist_ok=True)
+        for dir_name in dir_lis:
+            cur_dir = os.path.join(self.base_exp_dir, 'recording', dir_name)
+            os.makedirs(cur_dir, exist_ok=True)
+            files = os.listdir(dir_name)
+            for f_name in files:
+                if f_name[-3:] == '.py':
+                    copyfile(os.path.join(dir_name, f_name), os.path.join(cur_dir, f_name))
+
+        copyfile(self.conf_path, os.path.join(self.base_exp_dir, 'recording', 'config.conf'))
+
+    def load_checkpoint(self, checkpoint_name):
+        checkpoint = torch.load(os.path.join(self.base_exp_dir, 'checkpoints', checkpoint_name), map_location=self.device)
+        self.nerf_outside.load_state_dict(checkpoint['nerf'])
+        self.sdf_network.load_state_dict(checkpoint['sdf_network_fine'])
+        self.deviation_network.load_state_dict(checkpoint['variance_network_fine'])
+        self.color_network.load_state_dict(checkpoint['color_network_fine'])
+        self.optimizer.load_state_dict(checkpoint['optimizer'])
+        self.iter_step = checkpoint['iter_step']
+
+        logging.info('End')
+
+    def save_checkpoint(self):
+        checkpoint = {
+            'nerf': self.nerf_outside.state_dict(),
+            'sdf_network_fine': self.sdf_network.state_dict(),
+            'variance_network_fine': self.deviation_network.state_dict(),
+            'color_network_fine': self.color_network.state_dict(),
+            'optimizer': self.optimizer.state_dict(),
+            'iter_step': self.iter_step,
+        }
+
+        os.makedirs(os.path.join(self.base_exp_dir, 'checkpoints'), exist_ok=True)
+        torch.save(checkpoint, os.path.join(self.base_exp_dir, 'checkpoints', 'ckpt_{:0>6d}.pth'.format(self.iter_step)))
+
+    def validate_image(self, idx=-1, resolution_level=-1):
+        if idx < 0:
+            idx = np.random.randint(self.dataset.n_images)
+
+        print('Validate: iter: {}, camera: {}'.format(self.iter_step, idx))
+
+        if resolution_level < 0:
+            resolution_level = self.validate_resolution_level
+        rays_o, rays_d = self.dataset.gen_rays_at(idx, resolution_level=resolution_level)
+        H, W, _ = rays_o.shape
+        rays_o = rays_o.reshape(-1, 3).split(self.batch_size)
+        rays_d = rays_d.reshape(-1, 3).split(self.batch_size)
+
+        out_rgb_fine = []
+        out_normal_fine = []
+
+        for rays_o_batch, rays_d_batch in zip(rays_o, rays_d):
+            near, far = self.dataset.near_far_from_sphere(rays_o_batch, rays_d_batch)
+            background_rgb = torch.ones([1, 3]) if self.use_white_bkgd else None
+
+            render_out = self.renderer.render(rays_o_batch,
+                                              rays_d_batch,
+                                              near,
+                                              far,
+                                              cos_anneal_ratio=self.get_cos_anneal_ratio(),
+                                              background_rgb=background_rgb)
+
+            def feasible(key): return (key in render_out) and (render_out[key] is not None)
+
+            if feasible('color_fine'):
+                out_rgb_fine.append(render_out['color_fine'].detach().cpu().numpy())
+            if feasible('gradients') and feasible('weights'):
+                n_samples = self.renderer.n_samples + self.renderer.n_importance
+                normals = render_out['gradients'] * render_out['weights'][:, :n_samples, None]
+                if feasible('inside_sphere'):
+                    normals = normals * render_out['inside_sphere'][..., None]
+                normals = normals.sum(dim=1).detach().cpu().numpy()
+                out_normal_fine.append(normals)
+            del render_out
+
+        img_fine = None
+        if len(out_rgb_fine) > 0:
+            img_fine = (np.concatenate(out_rgb_fine, axis=0).reshape([H, W, 3, -1]) * 256).clip(0, 255)
+
+        normal_img = None
+        if len(out_normal_fine) > 0:
+            normal_img = np.concatenate(out_normal_fine, axis=0)
+            rot = np.linalg.inv(self.dataset.pose_all[idx, :3, :3].detach().cpu().numpy())
+            normal_img = (np.matmul(rot[None, :, :], normal_img[:, :, None])
+                          .reshape([H, W, 3, -1]) * 128 + 128).clip(0, 255)
+
+        os.makedirs(os.path.join(self.base_exp_dir, 'validations_fine'), exist_ok=True)
+        os.makedirs(os.path.join(self.base_exp_dir, 'normals'), exist_ok=True)
+
+        for i in range(img_fine.shape[-1]):
+            if len(out_rgb_fine) > 0:
+                cv.imwrite(os.path.join(self.base_exp_dir,
+                                        'validations_fine',
+                                        '{:0>8d}_{}_{}.png'.format(self.iter_step, i, idx)),
+                           np.concatenate([img_fine[..., i],
+                                           self.dataset.image_at(idx, resolution_level=resolution_level)]))
+            if len(out_normal_fine) > 0:
+                cv.imwrite(os.path.join(self.base_exp_dir,
+                                        'normals',
+                                        '{:0>8d}_{}_{}.png'.format(self.iter_step, i, idx)),
+                           normal_img[..., i])
+
+    def rendering_image(self, idx=-1, resolution_level=-1):
+        if idx < 0:
+            idx = np.random.randint(self.dataset.n_images)
+
+        if resolution_level < 0:
+            resolution_level = self.validate_resolution_level
+        rays_o, rays_d = self.dataset.gen_rays_at(idx, resolution_level=resolution_level)
+        H, W, _ = rays_o.shape
+        rays_o = rays_o.reshape(-1, 3).split(self.batch_size)
+        rays_d = rays_d.reshape(-1, 3).split(self.batch_size)
+
+        out_rgb_fine = []
+
+        for rays_o_batch, rays_d_batch in zip(rays_o, rays_d):
+            near, far = self.dataset.near_far_from_sphere(rays_o_batch, rays_d_batch)
+            background_rgb = torch.ones([1, 3]) if self.use_white_bkgd else None
+
+            render_out = self.renderer.render(rays_o_batch,
+                                              rays_d_batch,
+                                              near,
+                                              far,
+                                              cos_anneal_ratio=self.get_cos_anneal_ratio(),
+                                              background_rgb=background_rgb)
+
+            def feasible(key): return (key in render_out) and (render_out[key] is not None)
+
+            if feasible('color_fine'):
+                out_rgb_fine.append(render_out['color_fine'].detach().cpu().numpy())
+
+        img_fine = None
+        if len(out_rgb_fine) > 0:
+            img_fine = (np.concatenate(out_rgb_fine, axis=0).reshape([H, W, 3, -1]) * 256).clip(0, 255)
+
+
+        os.makedirs(os.path.join(self.base_exp_dir, 'rendering_image'), exist_ok=True)
+
+
+        for i in range(img_fine.shape[-1]):
+            if len(out_rgb_fine) > 0:
+                cv.imwrite(os.path.join(self.base_exp_dir,
+                                        'rendering_image',
+                                        '{}.png'.format(idx)),
+                                        img_fine[..., i]
+                                           )
+                
+    def output_rendering_image (self, resolution = -1 ):
+        for i in range (self.dataset.n_images):
+            self.rendering_image(idx= i , resolution_level=resolution)
+
+
+    def render_novel_image(self, idx_0, idx_1, ratio, resolution_level):
+        """
+        Interpolate view between two cameras.
+        """
+        rays_o, rays_d = self.dataset.gen_rays_between(idx_0, idx_1, ratio, resolution_level=resolution_level)
+        H, W, _ = rays_o.shape
+        rays_o = rays_o.reshape(-1, 3).split(self.batch_size)
+        rays_d = rays_d.reshape(-1, 3).split(self.batch_size)
+
+        out_rgb_fine = []
+        for rays_o_batch, rays_d_batch in zip(rays_o, rays_d):
+            near, far = self.dataset.near_far_from_sphere(rays_o_batch, rays_d_batch)
+            background_rgb = torch.ones([1, 3]) if self.use_white_bkgd else None
+
+            render_out = self.renderer.render(rays_o_batch,
+                                              rays_d_batch,
+                                              near,
+                                              far,
+                                              cos_anneal_ratio=self.get_cos_anneal_ratio(),
+                                              background_rgb=background_rgb)
+
+            out_rgb_fine.append(render_out['color_fine'].detach().cpu().numpy())
+
+            del render_out
+
+        img_fine = (np.concatenate(out_rgb_fine, axis=0).reshape([H, W, 3]) * 256).clip(0, 255).astype(np.uint8)
+        return img_fine
+
+    def validate_mesh(self, world_space=False, resolution=64, threshold=0.0):
+        bound_min = torch.tensor(self.dataset.object_bbox_min, dtype=torch.float32)
+        bound_max = torch.tensor(self.dataset.object_bbox_max, dtype=torch.float32)
+
+        vertices, triangles =\
+            self.renderer.extract_geometry(bound_min, bound_max, resolution=resolution, threshold=threshold)
+        os.makedirs(os.path.join(self.base_exp_dir, 'meshes'), exist_ok=True)
+
+        if world_space:
+            vertices = vertices * self.dataset.scale_mats_np[0][0, 0] + self.dataset.scale_mats_np[0][:3, 3][None]
+
+        mesh = trimesh.Trimesh(vertices, triangles)
+        mesh.export(os.path.join(self.base_exp_dir, 'meshes', '{:0>8d}.ply'.format(self.iter_step)))
+
+        logging.info('End')
+
+    def interpolate_view(self, img_idx_0, img_idx_1):
+        images = []
+        n_frames = 60
+        for i in range(n_frames):
+            print(i)
+            images.append(self.render_novel_image(img_idx_0,
+                                                  img_idx_1,
+                                                  np.sin(((i / n_frames) - 0.5) * np.pi) * 0.5 + 0.5,
+                          resolution_level=4))
+        for i in range(n_frames):
+            images.append(images[n_frames - i - 1])
+
+        fourcc = cv.VideoWriter_fourcc(*'mp4v')
+        video_dir = os.path.join(self.base_exp_dir, 'render')
+        os.makedirs(video_dir, exist_ok=True)
+        h, w, _ = images[0].shape
+        writer = cv.VideoWriter(os.path.join(video_dir,
+                                             '{:0>8d}_{}_{}.mp4'.format(self.iter_step, img_idx_0, img_idx_1)),
+                                fourcc, 30, (w, h))
+
+        for image in images:
+            writer.write(image)
+
+        writer.release()
+
+
+if __name__ == '__main__':
+    torch.set_default_tensor_type('torch.cuda.FloatTensor')
+
+    FORMAT = "[%(filename)s:%(lineno)s - %(funcName)20s() ] %(message)s"
+    logging.basicConfig(level=logging.DEBUG, format=FORMAT)
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--conf', type=str, default='./conf')
+    parser.add_argument('--mode', type=str, default='train')
+    parser.add_argument('--mcube_threshold', type=float, default=0.0)
+    parser.add_argument('--volume_resolution', type=int, default=512)
+    parser.add_argument('--is_continue', default=False, action="store_true")
+    parser.add_argument('--gpu', type=int, default=0)
+    parser.add_argument('--case', type=str, default='')
+    parser.add_argument('--world_space', default=False, action="store_true")    
+
+    args = parser.parse_args()
+
+    torch.cuda.set_device(args.gpu)
+    runner = Runner(args.conf, args.mode, args.case, args.is_continue)
+
+    if args.mode == 'train':
+        runner.train()
+        runner.validate_mesh(world_space=False, resolution=args.volume_resolution, threshold=args.mcube_threshold)
+    elif args.mode == 'validate_mesh':
+        runner.validate_mesh(world_space=args.world_space, resolution=args.volume_resolution, threshold=args.mcube_threshold)
+    elif args.mode == 'render_image':
+        runner.output_rendering_image(resolution=1)
+    elif args.mode.startswith('interpolate'):  # Interpolate views given two image indices
+        _, img_idx_0, img_idx_1 = args.mode.split('_')
+        img_idx_0 = int(img_idx_0)
+        img_idx_1 = int(img_idx_1)
+        runner.interpolate_view(img_idx_0, img_idx_1)
+```
+
+### models/dataset.py
+```
+import torch
+import torch.nn.functional as F
+import cv2 as cv
+import numpy as np
+import os
+from glob import glob
+from scipy.spatial.transform import Rotation as Rot
+from scipy.spatial.transform import Slerp
+from models.feat_utils import load_pair, load_cam, scale_camera, FeatExt
+
+# This function is borrowed from IDR: https://github.com/lioryariv/idr
+def load_K_Rt_from_P(filename, P=None):
+    if P is None:
+        lines = open(filename).read().splitlines()
+        if len(lines) == 4:
+            lines = lines[1:]
+        lines = [[x[0], x[1], x[2], x[3]] for x in (x.split(" ") for x in lines)]
+        P = np.asarray(lines).astype(np.float32).squeeze()
+
+    out = cv.decomposeProjectionMatrix(P)
+    K = out[0]
+    R = out[1]
+    t = out[2]
+
+    K = K / K[2, 2]
+    intrinsics = np.eye(4)
+    intrinsics[:3, :3] = K
+
+    pose = np.eye(4, dtype=np.float32)
+    pose[:3, :3] = R.transpose()
+    pose[:3, 3] = (t[:3] / t[3])[:, 0]
+
+    return intrinsics, pose
+
+
+class Dataset:
+    def __init__(self, conf):
+        super(Dataset, self).__init__()
+        print('Load data: Begin')
+        self.device = torch.device('cuda')
+        self.conf = conf
+
+        self.data_dir = conf.get_string('data_dir')
+        self.render_cameras_name = conf.get_string('render_cameras_name')
+        self.object_cameras_name = conf.get_string('object_cameras_name')
+
+        self.camera_outside_sphere = conf.get_bool('camera_outside_sphere', default=True)
+        self.scale_mat_scale = conf.get_float('scale_mat_scale', default=1.1)
+
+        camera_dict = np.load(os.path.join(self.data_dir, self.render_cameras_name))
+        self.camera_dict = camera_dict
+        self.images_lis = sorted(glob(os.path.join(self.data_dir, 'image/*.png')))
+        self.n_images = len(self.images_lis)
+        self.images_np = np.stack([cv.imread(im_name) for im_name in self.images_lis]) / 256.0
+        # world_mat is a projection matrix from world to image
+        self.world_mats_np = [camera_dict['world_mat_%d' % idx].astype(np.float32) for idx in range(self.n_images)]
+
+        self.scale_mats_np = []
+
+        # scale_mat: used for coordinate normalization, we assume the scene to render is inside a unit sphere at origin.
+        self.scale_mats_np = [camera_dict['scale_mat_%d' % idx].astype(np.float32) for idx in range(self.n_images)]
+
+        self.intrinsics_all = []
+        self.pose_all = []
+
+        for scale_mat, world_mat in zip(self.scale_mats_np, self.world_mats_np):
+            P = world_mat @ scale_mat
+            P = P[:3, :4]
+            intrinsics, pose = load_K_Rt_from_P(None, P)
+            self.intrinsics_all.append(torch.from_numpy(intrinsics).float())
+            self.pose_all.append(torch.from_numpy(pose).float())
+
+        self.images = torch.from_numpy(self.images_np.astype(np.float32)).cpu()  # [n_images, H, W, 3]
+        self.intrinsics_all = torch.stack(self.intrinsics_all).to(self.device)   # [n_images, 4, 4]
+        self.intrinsics_all_inv = torch.inverse(self.intrinsics_all)  # [n_images, 4, 4]
+        self.focal = self.intrinsics_all[0][0, 0]
+        self.pose_all = torch.stack(self.pose_all).to(self.device)  # [n_images, 4, 4]
+        self.H, self.W = self.images.shape[1], self.images.shape[2]
+        self.image_pixels = self.H * self.W
+        self.pair = load_pair(f'{self.data_dir}/cam4feat/pair.txt')
+        self.num_src = 2 
+        self.depth_cams = torch.stack(
+            [torch.from_numpy(
+                load_cam(f'{self.data_dir}/cam4feat/cam_{self.pair["id_list"][i].zfill(8)}_flow3.txt', 256, 1)).to(torch.float32)
+             for i in range(self.n_images)], dim=0)
+        self.feat_img_scale = 2
+        self.cams_hd = torch.stack( # upsample of 2 from depth_cams, not 1200 * 1600
+            [scale_camera(self.depth_cams[i], self.feat_img_scale) for i in range(self.n_images)]  # NOTE: hard code
+        )
+        self.img_res = self.images.shape[-3:-1]
+        # [49, 3, 768, 1024]
+        self.rgb_2xd = torch.stack([
+            F.interpolate(
+                self.images[idx].reshape(-1,3).permute(1, 0).view(1, 3, *self.img_res),
+                size=(self.conf.feat_map_h * self.feat_img_scale, self.conf.feat_map_w * self.feat_img_scale),
+                mode='bilinear', align_corners=False)[0]
+            for idx in range(self.n_images)
+        ], dim=0)  # v3hw
+        mean = torch.tensor([0.485, 0.456, 0.406]).float().cpu()
+        std = torch.tensor([0.229, 0.224, 0.225]).float().cpu()
+        self.rgb_2xd = (self.rgb_2xd / 2 + 0.5 - mean.view(1, 3, 1, 1)) / std.view(1, 3, 1, 1)
+        self.size = torch.from_numpy(self.scale_mats_np[0]).float()[0, 0] * 2
+        self.center = torch.from_numpy(self.scale_mats_np[0]).float()[:3, 3]
+
+        feat_ext = FeatExt().cuda()
+        feat_ext.eval()
+        for p in feat_ext.parameters():
+            p.requires_grad = False
+        feats = []
+        feat_eval_bs = 20
+        for start_i in range(0, self.n_images, feat_eval_bs):
+            eval_batch = self.rgb_2xd[start_i:start_i + feat_eval_bs]
+            feat2 = feat_ext(eval_batch.cuda())[2].detach().cpu()
+            feats.append(feat2)
+        self.feats = torch.cat(feats, dim=0)       
+        
+        object_bbox_min = np.array([-1.01, -1.01, -1.01, 1.0])
+        object_bbox_max = np.array([ 1.01,  1.01,  1.01, 1.0])
+        # Object scale mat: region of interest to **extract mesh**
+        object_scale_mat = np.load(os.path.join(self.data_dir, self.object_cameras_name))['scale_mat_0']
+        object_bbox_min = np.linalg.inv(self.scale_mats_np[0]) @ object_scale_mat @ object_bbox_min[:, None]
+        object_bbox_max = np.linalg.inv(self.scale_mats_np[0]) @ object_scale_mat @ object_bbox_max[:, None]
+        self.object_bbox_min = object_bbox_min[:3, 0]
+        self.object_bbox_max = object_bbox_max[:3, 0]
+
+        print('Load data: End')
+
+    def gen_rays_at(self, img_idx, resolution_level=1):
+        """
+        Generate rays at world space from one camera.
+        """
+        l = resolution_level
+        tx = torch.linspace(0, self.W - 1, self.W // l)
+        ty = torch.linspace(0, self.H - 1, self.H // l)
+        pixels_x, pixels_y = torch.meshgrid(tx, ty)
+        p = torch.stack([pixels_x, pixels_y, torch.ones_like(pixels_y)], dim=-1) # W, H, 3
+        p = torch.matmul(self.intrinsics_all_inv[img_idx, None, None, :3, :3], p[:, :, :, None]).squeeze()  # W, H, 3
+        rays_d = p / torch.linalg.norm(p, ord=2, dim=-1, keepdim=True)  # W, H, 3
+        rays_d = torch.matmul(self.pose_all[img_idx, None, None, :3, :3], rays_d[:, :, :, None]).squeeze()  # W, H, 3
+        rays_o = self.pose_all[img_idx, None, None, :3, 3].expand(rays_d.shape)  # W, H, 3
+        return rays_o.transpose(0, 1), rays_d.transpose(0, 1)
+
+    def gen_random_rays_at(self, img_idx, batch_size):
+        """
+        Generate random rays at world space from one camera.
+        """
+        pixels_x = torch.randint(low=0, high=self.W, size=[batch_size])
+        pixels_y = torch.randint(low=0, high=self.H, size=[batch_size])
+        color = self.images[img_idx][(pixels_y, pixels_x)]    # batch_size, 3
+        p = torch.stack([pixels_x, pixels_y, torch.ones_like(pixels_y)], dim=-1).float()  # batch_size, 3
+        p = torch.matmul(self.intrinsics_all_inv[img_idx, None, :3, :3], p[:, :, None]).squeeze() # batch_size, 3
+        rays_d_norm = torch.linalg.norm(p, ord=2, dim=-1, keepdim=True)
+        rays_d = p / torch.linalg.norm(p, ord=2, dim=-1, keepdim=True)    # batch_size, 3
+        rays_d = torch.matmul(self.pose_all[img_idx, None, :3, :3], rays_d[:, :, None]).squeeze()  # batch_size, 3
+        rays_o = self.pose_all[img_idx, None, :3, 3].expand(rays_d.shape) # batch_size, 3
+        
+        id = self.pair['id_list'][img_idx]
+        src_ids = self.pair[id]['pair']
+        src_idxs = [self.pair[src_id]['index'] for src_id in src_ids][:self.num_src]
+
+        sample = {}
+        sample['depth_cams'] = self.depth_cams[[img_idx]]
+        sample['size'] = self.size
+        sample['center'] = self.center
+        sample["feat"] = self.feats[img_idx]
+        sample["feat_src"] = self.feats[src_idxs]
+        sample["cam"] = self.cams_hd[img_idx]
+        sample["src_cams"] = self.cams_hd[src_idxs]
+        sample['rays_d_norm'] = rays_d_norm
+        sample['H'] = self.H
+        sample['W'] = self.W    
+        
+        return torch.cat([rays_o.cpu(), rays_d.cpu(), color], dim=-1).cuda() ,sample   # batch_size, 9
+
+    def gen_rays_between(self, idx_0, idx_1, ratio, resolution_level=1):
+        """
+        Interpolate pose between two cameras.
+        """
+        l = resolution_level
+        tx = torch.linspace(0, self.W - 1, self.W // l)
+        ty = torch.linspace(0, self.H - 1, self.H // l)
+        pixels_x, pixels_y = torch.meshgrid(tx, ty)
+        p = torch.stack([pixels_x, pixels_y, torch.ones_like(pixels_y)], dim=-1)  # W, H, 3
+        p = torch.matmul(self.intrinsics_all_inv[0, None, None, :3, :3], p[:, :, :, None]).squeeze()  # W, H, 3
+        rays_d = p / torch.linalg.norm(p, ord=2, dim=-1, keepdim=True)  # W, H, 3
+        trans = self.pose_all[idx_0, :3, 3] * (1.0 - ratio) + self.pose_all[idx_1, :3, 3] * ratio
+        pose_0 = self.pose_all[idx_0].detach().cpu().numpy()
+        pose_1 = self.pose_all[idx_1].detach().cpu().numpy()
+        pose_0 = np.linalg.inv(pose_0)
+        pose_1 = np.linalg.inv(pose_1)
+        rot_0 = pose_0[:3, :3]
+        rot_1 = pose_1[:3, :3]
+        rots = Rot.from_matrix(np.stack([rot_0, rot_1]))
+        key_times = [0, 1]
+        slerp = Slerp(key_times, rots)
+        rot = slerp(ratio)
+        pose = np.diag([1.0, 1.0, 1.0, 1.0])
+        pose = pose.astype(np.float32)
+        pose[:3, :3] = rot.as_matrix()
+        pose[:3, 3] = ((1.0 - ratio) * pose_0 + ratio * pose_1)[:3, 3]
+        pose = np.linalg.inv(pose)
+        rot = torch.from_numpy(pose[:3, :3]).cuda()
+        trans = torch.from_numpy(pose[:3, 3]).cuda()
+        rays_d = torch.matmul(rot[None, None, :3, :3], rays_d[:, :, :, None]).squeeze()  # W, H, 3
+        rays_o = trans[None, None, :3].expand(rays_d.shape)  # W, H, 3
+        return rays_o.transpose(0, 1), rays_d.transpose(0, 1)
+
+    def near_far_from_sphere(self, rays_o, rays_d):
+        a = torch.sum(rays_d**2, dim=-1, keepdim=True)
+        b = 2.0 * torch.sum(rays_o * rays_d, dim=-1, keepdim=True)
+        mid = 0.5 * (-b) / a
+        near = mid - 1.0
+        far = mid + 1.0
+        return near, far
+
+    def image_at(self, idx, resolution_level):
+        img = cv.imread(self.images_lis[idx])
+        return (cv.resize(img, (self.W // resolution_level, self.H // resolution_level))).clip(0, 255)
+```
+
+### models/embedder.py
+```
+import torch
+import torch.nn as nn
+
+
+# Positional encoding embedding. Code was taken from https://github.com/bmild/nerf.
+class Embedder:
+    def __init__(self, **kwargs):
+        self.kwargs = kwargs
+        self.create_embedding_fn()
+
+    def create_embedding_fn(self):
+        embed_fns = []
+        d = self.kwargs['input_dims']
+        out_dim = 0
+        if self.kwargs['include_input']:
+            embed_fns.append(lambda x: x)
+            out_dim += d
+
+        max_freq = self.kwargs['max_freq_log2']
+        N_freqs = self.kwargs['num_freqs']
+
+        if self.kwargs['log_sampling']:
+            freq_bands = 2. ** torch.linspace(0., max_freq, N_freqs)
+        else:
+            freq_bands = torch.linspace(2.**0., 2.**max_freq, N_freqs)
+
+        for freq in freq_bands:
+            for p_fn in self.kwargs['periodic_fns']:
+                embed_fns.append(lambda x, p_fn=p_fn, freq=freq: p_fn(x * freq))
+                out_dim += d
+
+        self.embed_fns = embed_fns
+        self.out_dim = out_dim
+
+    def embed(self, inputs):
+        return torch.cat([fn(inputs) for fn in self.embed_fns], -1)
+
+
+def get_embedder(multires, input_dims=3):
+    embed_kwargs = {
+        'include_input': True,
+        'input_dims': input_dims,
+        'max_freq_log2': multires-1,
+        'num_freqs': multires,
+        'log_sampling': True,
+        'periodic_fns': [torch.sin, torch.cos],
+    }
+
+    embedder_obj = Embedder(**embed_kwargs)
+    def embed(x, eo=embedder_obj): return eo.embed(x)
+    return embed, embedder_obj.out_dim
+```
+
+### models/feat_utils.py
+```
+# These functions are borrowed from MVSDF: https://github.com/jzhangbs/MVSDF
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from typing import List, Union, Tuple
+from collections import OrderedDict
+
+def scale_camera(cam: Union[np.ndarray, torch.Tensor], scale: Union[Tuple, float]=1):
+    """ resize input in order to produce sampled depth map """
+    if type(scale) != tuple:
+        scale = (scale, scale)
+    if type(cam) == np.ndarray:
+        new_cam = np.copy(cam)
+        # focal:
+        new_cam[1, 0, 0] = cam[1, 0, 0] * scale[0]
+        new_cam[1, 1, 1] = cam[1, 1, 1] * scale[1]
+        # principle point:
+        new_cam[1, 0, 2] = cam[1, 0, 2] * scale[0]
+        new_cam[1, 1, 2] = cam[1, 1, 2] * scale[1]
+    elif type(cam) == torch.Tensor:
+        new_cam = cam.clone()
+        # focal:
+        new_cam[..., 1, 0, 0] = cam[..., 1, 0, 0] * scale[0]
+        new_cam[..., 1, 1, 1] = cam[..., 1, 1, 1] * scale[1]
+        # principle point:
+        new_cam[..., 1, 0, 2] = cam[..., 1, 0, 2] * scale[0]
+        new_cam[..., 1, 1, 2] = cam[..., 1, 1, 2] * scale[1]
+    # elif type(cam) == tf.Tensor:
+    #     scale_tensor = np.ones((1, 2, 4, 4))
+    #     scale_tensor[0, 1, 0, 0] = scale[0]
+    #     scale_tensor[0, 1, 1, 1] = scale[1]
+    #     scale_tensor[0, 1, 0, 2] = scale[0]
+    #     scale_tensor[0, 1, 1, 2] = scale[1]
+    #     new_cam = cam * scale_tensor
+    else:
+        raise TypeError
+    return new_cam
+
+
+def bin_op_reduce(lst, func):
+    result = lst[0]
+    for i in range(1, len(lst)):
+        result = func(result, lst[i])
+    return result
+
+
+def idx_world2cam(idx_world_homo, cam):  
+    """nhw41 -> nhw41"""
+    idx_cam_homo = cam[:,0:1,...].unsqueeze(1) @ idx_world_homo  # nhw41
+    idx_cam_homo = idx_cam_homo / (idx_cam_homo[...,-1:,:]+1e-9)   # nhw41
+    return idx_cam_homo
+
+
+def idx_cam2img(idx_cam_homo, cam):  
+    """nhw41 -> nhw31"""
+    idx_cam = idx_cam_homo[...,:3,:] / (idx_cam_homo[...,3:4,:]+1e-9)  # nhw31
+    idx_img_homo = cam[:,1:2,:3,:3].unsqueeze(1) @ idx_cam  # nhw31
+    idx_img_homo = idx_img_homo / (idx_img_homo[...,-1:,:]+1e-9)
+    return idx_img_homo
+
+
+
+def normalize_for_grid_sample(input_, grid):
+    size = torch.tensor(input_.size())[2:].flip(0).to(grid.dtype).to(grid.device).view(1,1,1,-1)  # [[[w, h]]]
+    grid_n = grid / size
+    grid_n = (grid_n * 2 - 1).clamp(-1.1, 1.1)
+    return grid_n
+
+
+def get_in_range(grid):  
+    """after normalization, keepdim=False"""
+    masks = []
+    for dim in range(grid.size()[-1]):
+        masks += [grid[..., dim]<=1, grid[..., dim]>=-1]
+    in_range = bin_op_reduce(masks, torch.min).to(grid.dtype)
+    return in_range
+
+
+def load_pair(file: str):
+    with open(file) as f:
+        lines = f.readlines()
+    n_cam = int(lines[0])
+    pairs = {}
+    img_ids = []
+    for i in range(1, 1+2*n_cam, 2):
+        pair = []
+        score = []
+        img_id = lines[i].strip()
+        pair_str = lines[i+1].strip().split(' ')
+        n_pair = int(pair_str[0])
+        for j in range(1, 1+2*n_pair, 2):
+            pair.append(pair_str[j])
+            score.append(float(pair_str[j+1]))
+        img_ids.append(img_id)
+        pairs[img_id] = {'id': img_id, 'index': i//2, 'pair': pair, 'score': score}
+    pairs['id_list'] = img_ids
+    return pairs
+
+
+def load_cam(file: str, max_d, interval_scale=1, override=False):
+    """ read camera txt file """
+    cam = np.zeros((2, 4, 4))
+    with open(file) as f:
+        words = f.read().split()
+    # read extrinsic
+    for i in range(0, 4):
+        for j in range(0, 4):
+            extrinsic_index = 4 * i + j + 1
+            cam[0][i][j] = words[extrinsic_index]
+
+    # read intrinsic
+    for i in range(0, 3):
+        for j in range(0, 3):
+            intrinsic_index = 3 * i + j + 18
+            cam[1][i][j] = words[intrinsic_index]
+
+    if len(words) == 29:
+        cam[1][3][0] = words[27]
+        cam[1][3][1] = float(words[28]) * interval_scale
+        cam[1][3][2] = max_d
+        cam[1][3][3] = cam[1][3][0] + cam[1][3][1] * (cam[1][3][2] - 1)
+    elif len(words) == 30:
+        cam[1][3][0] = words[27]
+        cam[1][3][1] = float(words[28]) * interval_scale
+        cam[1][3][2] = words[29]
+        cam[1][3][3] = cam[1][3][0] + cam[1][3][1] * (cam[1][3][2] - 1)
+    elif len(words) == 31:
+        if override:
+            cam[1][3][0] = words[27]
+            cam[1][3][1] = (float(words[30]) - float(words[27])) / (max_d - 1)
+            cam[1][3][2] = max_d
+            cam[1][3][3] = words[30]
+        else:
+            cam[1][3][0] = words[27]
+            cam[1][3][1] = float(words[28]) * interval_scale
+            cam[1][3][2] = words[29]
+            cam[1][3][3] = words[30]
+    else:
+        cam[1][3][0] = 0
+        cam[1][3][1] = 0
+        cam[1][3][2] = 0
+        cam[1][3][3] = 0
+
+    return cam
+
+class ListModule(nn.Module):
+    def __init__(self, modules: Union[List, OrderedDict]):
+        super(ListModule, self).__init__()
+        if isinstance(modules, OrderedDict):
+            iterable = modules.items()
+        elif isinstance(modules, list):
+            iterable = enumerate(modules)
+        else:
+            raise TypeError('modules should be OrderedDict or List.')
+        for name, module in iterable:
+            if not isinstance(module, nn.Module):
+                module = ListModule(module)
+            if not isinstance(name, str):
+                name = str(name)
+            self.add_module(name, module)
+
+    def __getitem__(self, idx):
+        if idx < 0 or idx >= len(self._modules):
+            raise IndexError('index {} is out of range'.format(idx))
+        it = iter(self._modules.values())
+        for i in range(idx):
+            next(it)
+        return next(it)
+
+    def __iter__(self):
+        return iter(self._modules.values())
+
+    def __len__(self):
+        return len(self._modules)
+
+
+class BasicBlock(nn.Module):
+    expansion = 1
+
+    def __init__(self, inplanes, planes, stride=1, downsample=None, dim=2):
+        super(BasicBlock, self).__init__()
+
+        self.conv_fn = nn.Conv2d if dim == 2 else nn.Conv3d
+        self.bn_fn = nn.BatchNorm2d if dim == 2 else nn.BatchNorm3d
+        # self.bn_fn = nn.GroupNorm
+
+        self.conv1 = self.conv3x3(inplanes, planes, stride)
+        # nn.init.xavier_uniform_(self.conv1.weight)
+        self.bn1 = self.bn_fn(planes)
+        # nn.init.constant_(self.bn1.weight, 1)
+        # nn.init.constant_(self.bn1.bias, 0)
+        self.relu = nn.ReLU(inplace=True)
+        self.conv2 = self.conv3x3(planes, planes)
+        # nn.init.xavier_uniform_(self.conv2.weight)
+        self.bn2 = self.bn_fn(planes)
+        # nn.init.constant_(self.bn2.weight, 0)
+        # nn.init.constant_(self.bn2.bias, 0)
+        self.downsample = downsample
+        self.stride = stride
+
+    def conv1x1(self, in_planes, out_planes, stride=1):
+        """1x1 convolution"""
+        return self.conv_fn(in_planes, out_planes, kernel_size=1, stride=stride, bias=False)
+
+    def conv3x3(self, in_planes, out_planes, stride=1):
+        """3x3 convolution with padding"""
+        return self.conv_fn(in_planes, out_planes, kernel_size=3, stride=stride, padding=1, bias=False)
+
+    def forward(self, x):
+        residual = x
+
+        out = self.conv1(x)
+        out = self.bn1(out)
+        out = self.relu(out)
+
+        out = self.conv2(out)
+        out = self.bn2(out)
+
+        if self.downsample is not None:
+            residual = self.downsample(x)
+
+        out += residual
+        out = self.relu(out)
+
+        return out
+
+
+def _make_layer(inplanes, block, planes, blocks, stride=1, dim=2):
+    downsample = None
+    conv_fn = nn.Conv2d if dim==2 else nn.Conv3d
+    bn_fn = nn.BatchNorm2d if dim==2 else nn.BatchNorm3d
+    # bn_fn = nn.GroupNorm
+    if stride != 1 or inplanes != planes * block.expansion:
+        downsample = nn.Sequential(
+            conv_fn(inplanes, planes * block.expansion, kernel_size=1, stride=stride, bias=False),
+            bn_fn(planes * block.expansion)
+        )
+
+    layers = []
+    layers.append(block(inplanes, planes, stride, downsample, dim=dim))
+    inplanes = planes * block.expansion
+    for _ in range(1, blocks):
+        layers.append(block(inplanes, planes, dim=dim))
+
+    return nn.Sequential(*layers)
+
+
+class UNet(nn.Module):
+
+    def __init__(self, inplanes: int, enc: int, dec: int, initial_scale: int,
+                 bottom_filters: List[int], filters: List[int], head_filters: List[int],
+                 prefix: str, dim: int=2):
+        super(UNet, self).__init__()
+
+        conv_fn = nn.Conv2d if dim==2 else nn.Conv3d
+        bn_fn = nn.BatchNorm2d if dim==2 else nn.BatchNorm3d
+        # bn_fn = nn.GroupNorm
+        deconv_fn = nn.ConvTranspose2d if dim==2 else nn.ConvTranspose3d
+        current_scale = initial_scale
+        idx = 0
+        prev_f = inplanes
+
+        self.bottom_blocks = OrderedDict()
+        for f in bottom_filters:
+            block = _make_layer(prev_f, BasicBlock, f, enc, 1 if idx==0 else 2, dim=dim)
+            self.bottom_blocks[f'{prefix}{current_scale}_{idx}'] = block
+            idx += 1
+            current_scale *= 2
+            prev_f = f
+        self.bottom_blocks = ListModule(self.bottom_blocks)
+
+        self.enc_blocks = OrderedDict()
+        for f in filters:
+            block = _make_layer(prev_f, BasicBlock, f, enc, 1 if idx == 0 else 2, dim=dim)
+            self.enc_blocks[f'{prefix}{current_scale}_{idx}'] = block
+            idx += 1
+            current_scale *= 2
+            prev_f = f
+        self.enc_blocks = ListModule(self.enc_blocks)
+
+        self.dec_blocks = OrderedDict()
+        for f in filters[-2::-1]:
+            block = [
+                deconv_fn(prev_f, f, 3, 2, 1, 1, bias=False),
+                conv_fn(2*f, f, 3, 1, 1, bias=False),
+            ]
+            if dec > 0:
+                block.append(_make_layer(f, BasicBlock, f, dec, 1, dim=dim))
+            # nn.init.xavier_uniform_(block[0].weight)
+            # nn.init.xavier_uniform_(block[1].weight)
+            self.dec_blocks[f'{prefix}{current_scale}_{idx}'] = block
+            idx += 1
+            current_scale //= 2
+            prev_f = f
+        self.dec_blocks = ListModule(self.dec_blocks)
+
+        self.head_blocks = OrderedDict()
+        for f in head_filters:
+            block = [
+                deconv_fn(prev_f, f, 3, 2, 1, 1, bias=False)
+            ]
+            if dec > 0:
+                block.append(_make_layer(f, BasicBlock, f, dec, 1, dim=dim))
+            block = nn.Sequential(*block)
+            # nn.init.xavier_uniform_(block[0])
+            self.head_blocks[f'{prefix}{current_scale}_{idx}'] = block
+            idx += 1
+            current_scale //= 2
+            prev_f = f
+        self.head_blocks = ListModule(self.head_blocks)
+
+    def forward(self, x, multi_scale=1):
+        for b in self.bottom_blocks:
+            x = b(x)
+        enc_out = []
+        for b in self.enc_blocks:
+            x = b(x)
+            enc_out.append(x)
+        dec_out = [x]
+        for i, b in enumerate(self.dec_blocks):
+            if len(b) == 3: deconv, post_concat, res = b
+            elif len(b) == 2: deconv, post_concat = b
+            x = deconv(x)
+            x = torch.cat([x, enc_out[-2-i]], 1)
+            x = post_concat(x)
+            if len(b) == 3: x = res(x)
+            dec_out.append(x)
+        for b in self.head_blocks:
+            x = b(x)
+            dec_out.append(x)
+        if multi_scale == 1: return x
+        else: return dec_out[-multi_scale:]
+
+
+class FeatExt(nn.Module):
+
+    def __init__(self):
+        super(FeatExt, self).__init__()
+        self.init_conv = nn.Sequential(
+            nn.Conv2d(3, 16, 5, 2, 2, bias=False),
+            nn.BatchNorm2d(16),
+            nn.ReLU()
+        )
+        self.unet = UNet(16, 2, 1, 2, [], [32, 64, 128], [], '2d', 2)
+        self.final_conv_1 = nn.Conv2d(128, 32, 3, 1, 1, bias=False)
+        self.final_conv_2 = nn.Conv2d(64, 32, 3, 1, 1, bias=False)
+        self.final_conv_3 = nn.Conv2d(32, 32, 3, 1, 1, bias=False)
+
+        feat_ext_dict = {k[16:]:v for k,v in torch.load('models/vismvsnet.pt')['state_dict'].items() if k.startswith('module.feat_ext')}
+        self.load_state_dict(feat_ext_dict)
+
+    def forward(self, x):
+        out = self.init_conv(x)
+        out1, out2, out3 = self.unet(out, multi_scale=3)
+        return self.final_conv_1(out1), self.final_conv_2(out2), self.final_conv_3(out3)
+
+
+def get_feat_loss(diff_surf_pts, uncerts, feat, cam, feat_src, src_cams, size, center, network_object_mask,
+                       object_mask):
+    mask = network_object_mask & object_mask # [B * N_rays]
+    size=size[:1]
+    center = center[:1]
+    if (mask).sum() == 0:
+        return torch.tensor(0.0).float().cuda()
+
+    # feat.size(): [B, n_channel, h, w], where h, w are down scaled: 384, 512
+    sample_mask = mask.view(feat.size()[0], -1) # [B, N_rays]
+    hit_nums = sample_mask.sum(-1) # [B]
+    accu_nums = [0] + hit_nums.cumsum(0).tolist()
+    slices = [slice(accu_nums[i], accu_nums[i + 1]) for i in range(len(accu_nums) - 1)]
+
+    loss = []
+    ## for each image in minibatch
+    for view_i, slice_ in enumerate(slices):
+        if slice_.start < slice_.stop:
+            
+            ## projection
+            diff_surf_pts_slice = diff_surf_pts[slice_]
+            pts_world = (diff_surf_pts_slice / 2 * size.view(1, 1) + center.view(1, 3)).view(1, -1, 1, 3, 1)  # 1m131, where m == n_masked_rays
+            pts_world = torch.cat([pts_world, torch.ones_like(pts_world[..., -1:, :])], dim=-2)  # 1m141
+            # rgb_pack = torch.cat([rgb[view_i:view_i+1], rgb_src[view_i]], dim=0)  # v3hw
+            cam_pack = torch.cat([cam[view_i:view_i + 1], src_cams[view_i]], dim=0)  # v244, v == 1 + n_src; here cam is depth/feature cam upscaled by 2
+            pts_img = idx_cam2img(idx_world2cam(pts_world, cam_pack), cam_pack)  # vm131
+
+            ## gathering
+            grid = pts_img[..., :2, 0]  # vm12
+            # feat2_pack = self.feat_ext(rgb_pack)[2]  # vchw 
+            feat2_pack = torch.cat([feat[view_i:view_i + 1], feat_src[view_i]], dim=0) # [v, n_channel, h, w]
+            grid_n = normalize_for_grid_sample(feat2_pack, grid / 2) # [v, m, 1, 2]
+            grid_in_range = get_in_range(grid_n) # [v, m, 1]
+            valid_mask = (grid_in_range[:1, ...] * grid_in_range[1:, ...]).unsqueeze(1) > 0.5  # [n_src, 1, m, 1]
+            gathered_feat = F.grid_sample(feat2_pack, grid_n, mode='bilinear', padding_mode='zeros',
+                                          align_corners=False)  # vcm1
+
+            ## calculation
+            gathered_norm = gathered_feat.norm(dim=1, keepdim=True)  # v1m1
+            corr = (gathered_feat[:1] * gathered_feat[1:]).sum(dim=1, keepdim=True) \
+                   / gathered_norm[:1].clamp(min=1e-9) / gathered_norm[1:].clamp(min=1e-9)  # (v-1)1m1
+            corr_loss = (1 - corr).abs()
+            if uncerts is None:
+                diff_mask = corr_loss < 0.5
+                #print('feat loss mask', (valid_mask & diff_mask).sum().item(), '/',
+                      #valid_mask.size()[0] * valid_mask.size()[2])
+                sample_loss = (corr_loss * valid_mask * diff_mask).mean()
+            else:
+                uncert = uncerts[view_i].unsqueeze(1).unsqueeze(3)  # (v-1)1m1
+                #print(f'uncert: {uncert.min():.4f}, {uncert.median():.4f}, {uncert.max():.4f}')
+                sample_loss = ((corr_loss * (-uncert).exp() + uncert) * valid_mask).mean()
+        else:
+            sample_loss = torch.zeros(1).float().cuda()
+        loss.append(sample_loss)
+    loss = sum(loss) / len(loss)
+    return loss
+```
+
+### models/fields.py
+```
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import numpy as np
+from models.embedder import get_embedder
+
+
+# This implementation is borrowed from IDR: https://github.com/lioryariv/idr
+class SDFNetwork(nn.Module):
+    def __init__(self,
+                 d_in,
+                 d_out,
+                 d_hidden,
+                 n_layers,
+                 skip_in=(4,),
+                 multires=0,
+                 bias=0.5,
+                 scale=1,
+                 geometric_init=True,
+                 weight_norm=True,
+                 inside_outside=False):
+        super(SDFNetwork, self).__init__()
+
+        dims = [d_in] + [d_hidden for _ in range(n_layers)] + [d_out]
+
+        self.embed_fn_fine = None
+
+        if multires > 0:
+            embed_fn, input_ch = get_embedder(multires, input_dims=d_in)
+            self.embed_fn_fine = embed_fn
+            dims[0] = input_ch
+
+        self.num_layers = len(dims)
+        self.skip_in = skip_in
+        self.scale = scale
+
+        for l in range(0, self.num_layers - 1):
+            if l + 1 in self.skip_in:
+                out_dim = dims[l + 1] - dims[0]
+            else:
+                out_dim = dims[l + 1]
+
+            lin = nn.Linear(dims[l], out_dim)
+
+            if geometric_init:
+                if l == self.num_layers - 2:
+                    if not inside_outside:
+                        torch.nn.init.normal_(lin.weight, mean=np.sqrt(np.pi) / np.sqrt(dims[l]), std=0.0001)
+                        torch.nn.init.constant_(lin.bias, -bias)
+                    else:
+                        torch.nn.init.normal_(lin.weight, mean=-np.sqrt(np.pi) / np.sqrt(dims[l]), std=0.0001)
+                        torch.nn.init.constant_(lin.bias, bias)
+                elif multires > 0 and l == 0:
+                    torch.nn.init.constant_(lin.bias, 0.0)
+                    torch.nn.init.constant_(lin.weight[:, 3:], 0.0)
+                    torch.nn.init.normal_(lin.weight[:, :3], 0.0, np.sqrt(2) / np.sqrt(out_dim))
+                elif multires > 0 and l in self.skip_in:
+                    torch.nn.init.constant_(lin.bias, 0.0)
+                    torch.nn.init.normal_(lin.weight, 0.0, np.sqrt(2) / np.sqrt(out_dim))
+                    torch.nn.init.constant_(lin.weight[:, -(dims[0] - 3):], 0.0)
+                else:
+                    torch.nn.init.constant_(lin.bias, 0.0)
+                    torch.nn.init.normal_(lin.weight, 0.0, np.sqrt(2) / np.sqrt(out_dim))
+
+            if weight_norm:
+                lin = nn.utils.weight_norm(lin)
+
+            setattr(self, "lin" + str(l), lin)
+
+        self.activation = nn.Softplus(beta=100)
+
+    def forward(self, inputs):
+        inputs = inputs * self.scale
+        if self.embed_fn_fine is not None:
+            inputs = self.embed_fn_fine(inputs)
+
+        x = inputs
+        for l in range(0, self.num_layers - 1):
+            lin = getattr(self, "lin" + str(l))
+
+            if l in self.skip_in:
+                x = torch.cat([x, inputs], 1) / np.sqrt(2)
+
+            x = lin(x)
+
+            if l < self.num_layers - 2:
+                x = self.activation(x)
+        return torch.cat([x[:, :1] / self.scale, x[:, 1:]], dim=-1)
+
+    def sdf(self, x):
+        return self.forward(x)[:, :1]
+
+    def sdf_hidden_appearance(self, x):
+        return self.forward(x)
+
+    def gradient(self, x):
+        x.requires_grad_(True)
+        y = self.sdf(x)
+        d_output = torch.ones_like(y, requires_grad=False, device=y.device)
+        gradients = torch.autograd.grad(
+            outputs=y,
+            inputs=x,
+            grad_outputs=d_output,
+            create_graph=True,
+            retain_graph=True,
+            only_inputs=True)[0]
+        return gradients.unsqueeze(1)
+
+
+# This implementation is borrowed from IDR: https://github.com/lioryariv/idr
+class RenderingNetwork(nn.Module):
+    def __init__(self,
+                 d_feature,
+                 mode,
+                 d_in,
+                 d_out,
+                 d_hidden,
+                 n_layers,
+                 weight_norm=True,
+                 multires_view=0,
+                 squeeze_out=True):
+        super().__init__()
+
+        self.mode = mode
+        self.squeeze_out = squeeze_out
+        dims = [d_in + d_feature] + [d_hidden for _ in range(n_layers)] + [d_out]
+
+        self.embedview_fn = None
+        if multires_view > 0:
+            embedview_fn, input_ch = get_embedder(multires_view)
+            self.embedview_fn = embedview_fn
+            dims[0] += (input_ch - 3)
+
+        self.num_layers = len(dims)
+
+        for l in range(0, self.num_layers - 1):
+            out_dim = dims[l + 1]
+            lin = nn.Linear(dims[l], out_dim)
+
+            if weight_norm:
+                lin = nn.utils.weight_norm(lin)
+
+            setattr(self, "lin" + str(l), lin)
+
+        self.relu = nn.ReLU()
+
+    def forward(self, points, normals, view_dirs, feature_vectors):
+        if self.embedview_fn is not None:
+            view_dirs = self.embedview_fn(view_dirs)
+
+        rendering_input = None
+
+        if self.mode == 'idr':
+            rendering_input = torch.cat([points, view_dirs, normals, feature_vectors], dim=-1)
+        elif self.mode == 'no_view_dir':
+            rendering_input = torch.cat([points, normals, feature_vectors], dim=-1)
+        elif self.mode == 'no_normal':
+            rendering_input = torch.cat([points, view_dirs, feature_vectors], dim=-1)
+
+        x = rendering_input
+
+        for l in range(0, self.num_layers - 1):
+            lin = getattr(self, "lin" + str(l))
+
+            x = lin(x)
+
+            if l < self.num_layers - 2:
+                x = self.relu(x)
+
+        if self.squeeze_out:
+            x = torch.sigmoid(x)
+        return x
+
+
+# This implementation is borrowed from nerf-pytorch: https://github.com/yenchenlin/nerf-pytorch
+class NeRF(nn.Module):
+    def __init__(self,
+                 D=8,
+                 W=256,
+                 d_in=3,
+                 d_in_view=3,
+                 multires=0,
+                 multires_view=0,
+                 output_ch=4,
+                 skips=[4],
+                 use_viewdirs=False):
+        super(NeRF, self).__init__()
+        self.D = D
+        self.W = W
+        self.d_in = d_in
+        self.d_in_view = d_in_view
+        self.input_ch = 3
+        self.input_ch_view = 3
+        self.embed_fn = None
+        self.embed_fn_view = None
+
+        if multires > 0:
+            embed_fn, input_ch = get_embedder(multires, input_dims=d_in)
+            self.embed_fn = embed_fn
+            self.input_ch = input_ch
+
+        if multires_view > 0:
+            embed_fn_view, input_ch_view = get_embedder(multires_view, input_dims=d_in_view)
+            self.embed_fn_view = embed_fn_view
+            self.input_ch_view = input_ch_view
+
+        self.skips = skips
+        self.use_viewdirs = use_viewdirs
+
+        self.pts_linears = nn.ModuleList(
+            [nn.Linear(self.input_ch, W)] +
+            [nn.Linear(W, W) if i not in self.skips else nn.Linear(W + self.input_ch, W) for i in range(D - 1)])
+
+        ### Implementation according to the official code release
+        ### (https://github.com/bmild/nerf/blob/master/run_nerf_helpers.py#L104-L105)
+        self.views_linears = nn.ModuleList([nn.Linear(self.input_ch_view + W, W // 2)])
+
+        ### Implementation according to the paper
+        # self.views_linears = nn.ModuleList(
+        #     [nn.Linear(input_ch_views + W, W//2)] + [nn.Linear(W//2, W//2) for i in range(D//2)])
+
+        if use_viewdirs:
+            self.feature_linear = nn.Linear(W, W)
+            self.alpha_linear = nn.Linear(W, 1)
+            self.rgb_linear = nn.Linear(W // 2, 3)
+        else:
+            self.output_linear = nn.Linear(W, output_ch)
+
+    def forward(self, input_pts, input_views):
+        if self.embed_fn is not None:
+            input_pts = self.embed_fn(input_pts)
+        if self.embed_fn_view is not None:
+            input_views = self.embed_fn_view(input_views)
+
+        h = input_pts
+        for i, l in enumerate(self.pts_linears):
+            h = self.pts_linears[i](h)
+            h = F.relu(h)
+            if i in self.skips:
+                h = torch.cat([input_pts, h], -1)
+
+        if self.use_viewdirs:
+            alpha = self.alpha_linear(h)
+            feature = self.feature_linear(h)
+            h = torch.cat([feature, input_views], -1)
+
+            for i, l in enumerate(self.views_linears):
+                h = self.views_linears[i](h)
+                h = F.relu(h)
+
+            rgb = self.rgb_linear(h)
+            return alpha, rgb
+        else:
+            assert False
+
+
+class SingleVarianceNetwork(nn.Module):
+    def __init__(self, init_val):
+        super(SingleVarianceNetwork, self).__init__()
+        self.register_parameter('variance', nn.Parameter(torch.tensor(init_val)))
+
+    def forward(self, x):
+        return torch.ones([len(x), 1]) * torch.exp(self.variance * 10.0)
+```
+
+### models/renderer.py
+```
+import torch
+import torch.nn.functional as F
+import numpy as np
+import mcubes
+from models.feat_utils import get_feat_loss
+
+# interpolate SDF zero-crossing points
+def find_surface_points(sdf, d_all, device='cuda'):
+    # shape of sdf and d_all: only inside  [B, N_rays, N_samples+N_importance]    
+    sdf_bool_1 = sdf[...,1:] * sdf[...,:-1] < 0  # [B, N_rays, N_samples+N_importance-1]
+    # only find backward facing surface points, not forward facing
+    sdf_bool_2 = sdf[...,1:] < sdf[...,:-1]
+    sdf_bool = torch.logical_and(sdf_bool_1, sdf_bool_2) # [B, N_rays, N_samples+N_importance-1]
+    
+    # [B, N_rays]
+    max, max_indices = torch.max(sdf_bool, dim=2)
+    network_mask = max > 0
+    d_surface = torch.zeros_like(network_mask, device=device).float() # [B, N_rays]
+    
+    sdf_0 = torch.gather(sdf[network_mask], 1, max_indices[network_mask][..., None]).squeeze() # [N_masked_rays]
+    sdf_1 = torch.gather(sdf[network_mask], 1, max_indices[network_mask][..., None]+1).squeeze() # [N_masked_rays]
+    d_0 = torch.gather(d_all[network_mask], 1, max_indices[network_mask][..., None]).squeeze() # [N_masked_rays]
+    d_1 = torch.gather(d_all[network_mask], 1, max_indices[network_mask][..., None]+1).squeeze() # [N_masked_rays]
+    d_surface[network_mask] = (sdf_0 * d_1 - sdf_1 * d_0) / (sdf_0-sdf_1) # [N_masked_rays]
+    
+    return d_surface, network_mask # [B, N_rays]
+
+def extract_fields(bound_min, bound_max, resolution, query_func):
+    N = 64
+    X = torch.linspace(bound_min[0], bound_max[0], resolution).split(N)
+    Y = torch.linspace(bound_min[1], bound_max[1], resolution).split(N)
+    Z = torch.linspace(bound_min[2], bound_max[2], resolution).split(N)
+
+    u = np.zeros([resolution, resolution, resolution], dtype=np.float32)
+    with torch.no_grad():
+        for xi, xs in enumerate(X):
+            for yi, ys in enumerate(Y):
+                for zi, zs in enumerate(Z):
+                    xx, yy, zz = torch.meshgrid(xs, ys, zs)
+                    pts = torch.cat([xx.reshape(-1, 1), yy.reshape(-1, 1), zz.reshape(-1, 1)], dim=-1)
+                    val = query_func(pts).reshape(len(xs), len(ys), len(zs)).detach().cpu().numpy()
+                    u[xi * N: xi * N + len(xs), yi * N: yi * N + len(ys), zi * N: zi * N + len(zs)] = val
+    return u
+
+
+def extract_geometry(bound_min, bound_max, resolution, threshold, query_func):
+    print('threshold: {}'.format(threshold))
+    u = extract_fields(bound_min, bound_max, resolution, query_func)
+    vertices, triangles = mcubes.marching_cubes(u, threshold)
+    b_max_np = bound_max.detach().cpu().numpy()
+    b_min_np = bound_min.detach().cpu().numpy()
+
+    vertices = vertices / (resolution - 1.0) * (b_max_np - b_min_np)[None, :] + b_min_np[None, :]
+    return vertices, triangles
+
+
+def sample_pdf(bins, weights, n_samples, det=False):
+    # This implementation is from NeRF
+    # Get pdf
+    weights = weights + 1e-5  # prevent nans
+    pdf = weights / torch.sum(weights, -1, keepdim=True)
+    cdf = torch.cumsum(pdf, -1)
+    cdf = torch.cat([torch.zeros_like(cdf[..., :1]), cdf], -1)
+    # Take uniform samples
+    if det:
+        u = torch.linspace(0. + 0.5 / n_samples, 1. - 0.5 / n_samples, steps=n_samples)
+        u = u.expand(list(cdf.shape[:-1]) + [n_samples])
+    else:
+        u = torch.rand(list(cdf.shape[:-1]) + [n_samples])
+
+    # Invert CDF
+    u = u.contiguous()
+    inds = torch.searchsorted(cdf, u, right=True)
+    below = torch.max(torch.zeros_like(inds - 1), inds - 1)
+    above = torch.min((cdf.shape[-1] - 1) * torch.ones_like(inds), inds)
+    inds_g = torch.stack([below, above], -1)  # (batch, N_samples, 2)
+
+    matched_shape = [inds_g.shape[0], inds_g.shape[1], cdf.shape[-1]]
+    cdf_g = torch.gather(cdf.unsqueeze(1).expand(matched_shape), 2, inds_g)
+    bins_g = torch.gather(bins.unsqueeze(1).expand(matched_shape), 2, inds_g)
+
+    denom = (cdf_g[..., 1] - cdf_g[..., 0])
+    denom = torch.where(denom < 1e-5, torch.ones_like(denom), denom)
+    t = (u - cdf_g[..., 0]) / denom
+    samples = bins_g[..., 0] + t * (bins_g[..., 1] - bins_g[..., 0])
+
+    return samples
+
+
+class NeuSRenderer:
+    def __init__(self,
+                 nerf,
+                 sdf_network,
+                 deviation_network,
+                 color_network,
+                 n_samples,
+                 n_importance,
+                 n_outside,
+                 up_sample_steps,
+                 perturb):
+        self.nerf = nerf
+        self.sdf_network = sdf_network
+        self.deviation_network = deviation_network
+        self.color_network = color_network
+        self.n_samples = n_samples
+        self.n_importance = n_importance
+        self.n_outside = n_outside
+        self.up_sample_steps = up_sample_steps
+        self.perturb = perturb
+
+    def render_core_outside(self, rays_o, rays_d, z_vals, sample_dist, nerf, background_rgb=None):
+        """
+        Render background
+        """
+        batch_size, n_samples = z_vals.shape
+
+        # Section length
+        dists = z_vals[..., 1:] - z_vals[..., :-1]
+        dists = torch.cat([dists, torch.Tensor([sample_dist]).expand(dists[..., :1].shape)], -1)
+        mid_z_vals = z_vals + dists * 0.5
+       
+
+        # Section midpoints
+        pts = rays_o[:, None, :] + rays_d[:, None, :] * mid_z_vals[..., :, None]  # batch_size, n_samples, 3
+
+        dis_to_center = torch.linalg.norm(pts, ord=2, dim=-1, keepdim=True).clip(1.0, 1e10)
+        pts = torch.cat([pts / dis_to_center, 1.0 / dis_to_center], dim=-1)       # batch_size, n_samples, 4
+
+        dirs = rays_d[:, None, :].expand(batch_size, n_samples, 3)
+
+        pts = pts.reshape(-1, 3 + int(self.n_outside > 0))
+        dirs = dirs.reshape(-1, 3)
+
+        density, sampled_color = nerf(pts, dirs)
+        sampled_color = torch.sigmoid(sampled_color)
+        alpha = 1.0 - torch.exp(-F.softplus(density.reshape(batch_size, n_samples)) * dists)
+        alpha = alpha.reshape(batch_size, n_samples)
+        weights = alpha * torch.cumprod(torch.cat([torch.ones([batch_size, 1]), 1. - alpha + 1e-7], -1), -1)[:, :-1]
+        sampled_color = sampled_color.reshape(batch_size, n_samples, 3)
+        color = (weights[:, :, None] * sampled_color).sum(dim=1)
+        if background_rgb is not None:
+            color = color + background_rgb * (1.0 - weights.sum(dim=-1, keepdim=True))
+
+        return {
+            'color': color,
+            'sampled_color': sampled_color,
+            'alpha': alpha,
+            'weights': weights,
+            'mid_z_vals_out' : mid_z_vals
+        }
+
+    def up_sample(self, rays_o, rays_d, z_vals, sdf, n_importance, inv_s):
+        """
+        Up sampling give a fixed inv_s
+        """
+        batch_size, n_samples = z_vals.shape
+        pts = rays_o[:, None, :] + rays_d[:, None, :] * z_vals[..., :, None]  # n_rays, n_samples, 3
+        radius = torch.linalg.norm(pts, ord=2, dim=-1, keepdim=False)
+        inside_sphere = (radius[:, :-1] < 1.0) | (radius[:, 1:] < 1.0)
+        sdf = sdf.reshape(batch_size, n_samples)
+        prev_sdf, next_sdf = sdf[:, :-1], sdf[:, 1:]
+        prev_z_vals, next_z_vals = z_vals[:, :-1], z_vals[:, 1:]
+        mid_sdf = (prev_sdf + next_sdf) * 0.5
+        cos_val = (next_sdf - prev_sdf) / (next_z_vals - prev_z_vals + 1e-5)
+
+        # ----------------------------------------------------------------------------------------------------------
+        # Use min value of [ cos, prev_cos ]
+        # Though it makes the sampling (not rendering) a little bit biased, this strategy can make the sampling more
+        # robust when meeting situations like below:
+        #
+        # SDF
+        # ^
+        # |\          -----x----...
+        # | \        /
+        # |  x      x
+        # |---\----/-------------> 0 level
+        # |    \  /
+        # |     \/
+        # |
+        # ----------------------------------------------------------------------------------------------------------
+        prev_cos_val = torch.cat([torch.zeros([batch_size, 1]), cos_val[:, :-1]], dim=-1)
+        cos_val = torch.stack([prev_cos_val, cos_val], dim=-1)
+        cos_val, _ = torch.min(cos_val, dim=-1, keepdim=False)
+        cos_val = cos_val.clip(-1e3, 0.0) * inside_sphere
+
+        dist = (next_z_vals - prev_z_vals)
+        prev_esti_sdf = mid_sdf - cos_val * dist * 0.5
+        next_esti_sdf = mid_sdf + cos_val * dist * 0.5
+        prev_cdf = torch.sigmoid(prev_esti_sdf * inv_s)
+        next_cdf = torch.sigmoid(next_esti_sdf * inv_s)
+        alpha = (prev_cdf - next_cdf + 1e-5) / (prev_cdf + 1e-5)
+        weights = alpha * torch.cumprod(
+            torch.cat([torch.ones([batch_size, 1]), 1. - alpha + 1e-7], -1), -1)[:, :-1]
+
+        z_samples = sample_pdf(z_vals, weights, n_importance, det=True).detach()
+        return z_samples
+
+    def cat_z_vals(self, rays_o, rays_d, z_vals, new_z_vals, sdf, last=False):
+        batch_size, n_samples = z_vals.shape
+        _, n_importance = new_z_vals.shape
+        pts = rays_o[:, None, :] + rays_d[:, None, :] * new_z_vals[..., :, None]
+        z_vals = torch.cat([z_vals, new_z_vals], dim=-1)
+        z_vals, index = torch.sort(z_vals, dim=-1)
+
+        if not last:
+            new_sdf = self.sdf_network.sdf(pts.reshape(-1, 3)).reshape(batch_size, n_importance)
+            sdf = torch.cat([sdf, new_sdf], dim=-1)
+            xx = torch.arange(batch_size)[:, None].expand(batch_size, n_samples + n_importance).reshape(-1)
+            index = index.reshape(-1)
+            sdf = sdf[(xx, index)].reshape(batch_size, n_samples + n_importance)
+
+        return z_vals, sdf
+
+    def render_core(self,
+                    rays_o,
+                    rays_d,
+                    z_vals,
+                    sample_dist,
+                    sdf_network,
+                    deviation_network,
+                    color_network,
+                    model_input = None,
+                    background_alpha=None,
+                    background_sampled_color=None,
+                    background_rgb=None,
+                    mid_z_vals_out=None,
+                    cos_anneal_ratio=0.0,
+                    depth_from_inside_only=None,
+                    object_mask_type=None
+                    ):
+                
+        # [N_rays, N_inside], where N_inside == n_sample+n_importance
+        batch_size, n_samples = z_vals.shape
+
+        # Section length
+        dists = z_vals[..., 1:] - z_vals[..., :-1]
+        # [N_rays, N_inside]
+        dists = torch.cat([dists, torch.Tensor([sample_dist]).expand(dists[..., :1].shape)], -1)
+        # [N_rays, N_inside]
+        mid_z_vals = z_vals + dists * 0.5
+
+        # Section midpoints
+        pts = rays_o[:, None, :] + rays_d[:, None, :] * mid_z_vals[..., :, None]  # n_rays, n_samples, 3
+        dirs = rays_d[:, None, :].expand(pts.shape)
+        # [N_rays * (N_inside) , 3]
+        pts = pts.reshape(-1, 3)
+        # [N_rays * (N_inside) , 3]
+        dirs = dirs.reshape(-1, 3)
+
+        sdf_nn_output = sdf_network(pts)
+        # [N_rays * (N_inside) , 1]
+        sdf = sdf_nn_output[:, :1]
+        feature_vector = sdf_nn_output[:, 1:]
+
+        gradients = sdf_network.gradient(pts).squeeze()
+        sampled_color = color_network(pts, gradients, dirs, feature_vector).reshape(batch_size, n_samples, 3)
+
+        # inv_s in the code == s in the paper == 1 / standard deviation
+        inv_s = deviation_network(torch.zeros([1, 3]))[:, :1].clip(1e-6, 1e6)           # Single parameter
+        inv_s = inv_s.expand(batch_size * n_samples, 1)
+
+        true_cos = (dirs * gradients).sum(-1, keepdim=True)
+
+        # "cos_anneal_ratio" grows from 0 to 1 in the beginning training iterations. The anneal strategy below makes
+        # the cos value "not dead" at the beginning training iterations, for better convergence.
+        iter_cos = -(F.relu(-true_cos * 0.5 + 0.5) * (1.0 - cos_anneal_ratio) +
+                     F.relu(-true_cos) * cos_anneal_ratio)  # always non-positive
+
+        # Estimate signed distances at section points
+        estimated_next_sdf = sdf + iter_cos * dists.reshape(-1, 1) * 0.5
+        estimated_prev_sdf = sdf - iter_cos * dists.reshape(-1, 1) * 0.5
+
+        prev_cdf = torch.sigmoid(estimated_prev_sdf * inv_s)
+        next_cdf = torch.sigmoid(estimated_next_sdf * inv_s)
+
+        p = prev_cdf - next_cdf
+        c = prev_cdf
+
+        alpha = ((p + 1e-5) / (c + 1e-5)).reshape(batch_size, n_samples).clip(0.0, 1.0)
+        alpha_in = alpha
+
+        pts_norm = torch.linalg.norm(pts, ord=2, dim=-1, keepdim=True).reshape(batch_size, n_samples)
+        inside_sphere = (pts_norm < 1.0).float().detach()
+        relax_inside_sphere = (pts_norm < 1.2).float().detach()
+
+        # Render with background
+        if background_alpha is not None:
+            alpha = alpha * inside_sphere + background_alpha[:, :n_samples] * (1.0 - inside_sphere)
+            # [N_rays, N_inside+N_outside]
+            alpha = torch.cat([alpha, background_alpha[:, n_samples:]], dim=-1)
+            sampled_color = sampled_color * inside_sphere[:, :, None] +\
+                            background_sampled_color[:, :n_samples] * (1.0 - inside_sphere)[:, :, None]
+            sampled_color = torch.cat([sampled_color, background_sampled_color[:, n_samples:]], dim=1)
+
+        # [N_rays, N_inside+N_outside]
+        weights = alpha * torch.cumprod(torch.cat([torch.ones([batch_size, 1]), 1. - alpha + 1e-7], -1), -1)[:, :-1]
+        weights_sum = weights.sum(dim=-1, keepdim=True)
+        if depth_from_inside_only or object_mask_type == "rendering_foreground_network_mask":
+            # [N_rays, N_inside]
+            weights_in = alpha_in * torch.cumprod(torch.cat([torch.ones([batch_size, 1]), 1. - alpha_in + 1e-7], -1), -1)[:, :-1]
+            weights_in_sum = weights_in.sum(dim=-1, keepdim=True)
+
+        color = (sampled_color * weights[:, :, None]).sum(dim=1)
+        if background_rgb is not None:    # Fixed background, usually black
+            color = color + background_rgb * (1.0 - weights_sum)
+
+        # Eikonal loss
+        gradient_error = (torch.linalg.norm(gradients.reshape(batch_size, n_samples, 3), ord=2,
+                                            dim=-1) - 1.0) ** 2
+        gradient_error = (relax_inside_sphere * gradient_error).sum() / (relax_inside_sphere.sum() + 1e-5)
+
+        if model_input is not None:      
+            if background_alpha is not None:
+                # [N_rays, N_inside + N_outside]
+                z_final = mid_z_vals_out
+            else:
+                # [N_rays, N_inside]
+                z_final = mid_z_vals
+            if depth_from_inside_only:
+                z_final = mid_z_vals
+                
+            #[N_rays]
+            if depth_from_inside_only:
+                dist_map = torch.sum(weights_in / (weights_in.sum(-1, keepdim=True)+1e-10) * z_final, -1)
+            else:
+                dist_map = torch.sum(weights / (weights.sum(-1, keepdim=True)+1e-10) * z_final, -1)
+            
+            # [1, N_rays, N_inside]
+            sdf_all =  sdf.reshape(batch_size,n_samples).unsqueeze(0)
+            # [1, N_rays, N_samples]
+            d_all = mid_z_vals.unsqueeze(0)
+            # [1, N_rays]
+            d_surface, network_mask = find_surface_points(sdf_all, d_all)
+            #[N_rays]
+            d_surface = d_surface.squeeze(0)
+            network_mask = network_mask.squeeze(0)
+            
+            # [N_rays]
+            if object_mask_type == "zero_sdf_mask":
+                object_mask = network_mask
+            elif object_mask_type == "rendering_foreground_network_mask":
+                rendering_foreground_network_mask = weights_in_sum > 0.9 
+                object_mask = rendering_foreground_network_mask.squeeze(-1)
+            elif object_mask_type == "ones":
+                object_mask = torch.ones_like(network_mask)
+            else: 
+                raise NotImplementedError
+        
+            #[N_rays, 3] = [N_rays,3] +[N_rays, 3] * [N_rays, 1]
+            point_surface = rays_o + rays_d * d_surface[:,None]
+            #[N_masked_rays, 3]
+            point_surface_wmask = point_surface[network_mask & object_mask]
+
+            # bias_loss
+            #[N_rays, 3]
+            points_rendered = rays_o + rays_d * dist_map[:,None]
+            #[N_rays, 1]
+            sdf_rendered_points = sdf_network(points_rendered)[:, :1]
+            #[N_maskes_rays,1]
+            sdf_rendered_points_wmask = sdf_rendered_points[object_mask]
+            sdf_rendered_points_0 = torch.zeros_like(sdf_rendered_points_wmask)
+            bias_loss = F.l1_loss(sdf_rendered_points_wmask, sdf_rendered_points_0, reduction='mean')
+                
+            # feat_loss
+            feat_loss = get_feat_loss(point_surface_wmask, None, model_input['feat'].unsqueeze(0),
+                                        model_input['cam'].unsqueeze(0), model_input['feat_src'].unsqueeze(0), model_input['src_cams'].unsqueeze(0),
+                                        model_input['size'].unsqueeze(0), model_input['center'].unsqueeze(0), network_mask.reshape(-1),
+                                        object_mask.reshape(-1))
+        else:
+            bias_loss =torch.tensor(0)
+            feat_loss=torch.tensor(0)
+            
+        return {
+            'color': color,
+            'sdf': sdf,
+            'dists': dists,
+            'gradients': gradients.reshape(batch_size, n_samples, 3),
+            's_val': 1.0 / inv_s,
+            'mid_z_vals': mid_z_vals,
+            'weights': weights,
+            'cdf': c.reshape(batch_size, n_samples),
+            'gradient_error': gradient_error,
+            'inside_sphere': inside_sphere,
+            'bias_loss': bias_loss,
+            'feat_loss': feat_loss
+        }
+
+    def render(self, rays_o, rays_d , near, far, perturb_overwrite=-1, background_rgb=None, cos_anneal_ratio=0.0, model_input = None, depth_from_inside_only=False, object_mask_type="zero_sdf_mask"):
+        batch_size = len(rays_o)
+        sample_dist = 2.0 / self.n_samples   # Assuming the region of interest is a unit sphere
+        z_vals = torch.linspace(0.0, 1.0, self.n_samples)
+        z_vals = near + (far - near) * z_vals[None, :]
+
+        z_vals_outside = None
+        if self.n_outside > 0:
+            z_vals_outside = torch.linspace(1e-3, 1.0 - 1.0 / (self.n_outside + 1.0), self.n_outside)
+
+        n_samples = self.n_samples
+        perturb = self.perturb
+
+        if perturb_overwrite >= 0:
+            perturb = perturb_overwrite
+        if perturb > 0:
+            t_rand = (torch.rand([batch_size, 1]) - 0.5)
+            z_vals = z_vals + t_rand * 2.0 / self.n_samples
+
+            if self.n_outside > 0:
+                mids = .5 * (z_vals_outside[..., 1:] + z_vals_outside[..., :-1])
+                upper = torch.cat([mids, z_vals_outside[..., -1:]], -1)
+                lower = torch.cat([z_vals_outside[..., :1], mids], -1)
+                t_rand = torch.rand([batch_size, z_vals_outside.shape[-1]])
+                z_vals_outside = lower[None, :] + (upper - lower)[None, :] * t_rand
+
+        if self.n_outside > 0:
+            z_vals_outside = far / torch.flip(z_vals_outside, dims=[-1]) + 1.0 / self.n_samples
+
+        background_alpha = None
+        background_sampled_color = None
+        mid_z_vals_out = None
+
+        # Up sample
+        if self.n_importance > 0:
+            with torch.no_grad():
+                pts = rays_o[:, None, :] + rays_d[:, None, :] * z_vals[..., :, None]
+                sdf = self.sdf_network.sdf(pts.reshape(-1, 3)).reshape(batch_size, self.n_samples)
+
+                for i in range(self.up_sample_steps):
+                    new_z_vals = self.up_sample(rays_o,
+                                                rays_d,
+                                                z_vals,
+                                                sdf,
+                                                self.n_importance // self.up_sample_steps,
+                                                64 * 2**i)
+                    z_vals, sdf = self.cat_z_vals(rays_o,
+                                                  rays_d,
+                                                  z_vals,
+                                                  new_z_vals,
+                                                  sdf,
+                                                  last=(i + 1 == self.up_sample_steps))
+
+            n_samples = self.n_samples + self.n_importance
+
+        # Background model
+        if self.n_outside > 0:
+            z_vals_feed = torch.cat([z_vals, z_vals_outside], dim=-1)
+            z_vals_feed, _ = torch.sort(z_vals_feed, dim=-1)
+
+            ret_outside = self.render_core_outside(rays_o, rays_d, z_vals_feed, sample_dist, self.nerf)
+
+            background_sampled_color = ret_outside['sampled_color']
+            background_alpha = ret_outside['alpha']
+            mid_z_vals_out= ret_outside['mid_z_vals_out']
+
+        # Render core
+        ret_fine = self.render_core(rays_o,
+                                    rays_d,
+                                    z_vals,
+                                    sample_dist,
+                                    self.sdf_network,
+                                    self.deviation_network,
+                                    self.color_network,
+                                    model_input = model_input,
+                                    background_rgb=background_rgb,
+                                    background_alpha=background_alpha,
+                                    background_sampled_color=background_sampled_color,
+                                    mid_z_vals_out= mid_z_vals_out,
+                                    cos_anneal_ratio=cos_anneal_ratio,
+                                    object_mask_type=object_mask_type,
+                                    depth_from_inside_only=depth_from_inside_only)
+
+        color_fine = ret_fine['color']
+        weights = ret_fine['weights']
+        weights_sum = weights.sum(dim=-1, keepdim=True)
+        gradients = ret_fine['gradients']
+        s_val = ret_fine['s_val'].reshape(batch_size, n_samples).mean(dim=-1, keepdim=True)
+
+        return {
+            'color_fine': color_fine,
+            's_val': s_val,
+            'cdf_fine': ret_fine['cdf'],
+            'weight_sum': weights_sum,
+            'weight_max': torch.max(weights, dim=-1, keepdim=True)[0],
+            'gradients': gradients,
+            'weights': weights,
+            'gradient_error': ret_fine['gradient_error'],
+            'inside_sphere': ret_fine['inside_sphere'],
+            'bias_loss': ret_fine['bias_loss'],
+            'feat_loss': ret_fine['feat_loss']
+        }
+
+    def extract_geometry(self, bound_min, bound_max, resolution, threshold=0.0):
+        return extract_geometry(bound_min,
+                                bound_max,
+                                resolution=resolution,
+                                threshold=threshold,
+                                query_func=lambda pts: -self.sdf_network.sdf(pts))
+```

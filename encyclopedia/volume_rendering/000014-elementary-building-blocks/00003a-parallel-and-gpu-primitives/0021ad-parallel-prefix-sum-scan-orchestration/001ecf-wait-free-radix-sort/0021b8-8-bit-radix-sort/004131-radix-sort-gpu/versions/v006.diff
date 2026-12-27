@@ -1,0 +1,80 @@
+--- v005.md
++++ v006.md
+@@ -15,23 +15,22 @@
+ *   **Output Values:** `DstVals` (`UAV RWStructuredBuffer<uint>`) [S1, unofficial].
+ *   **Parameters:** `SortParams` (`SRV StructuredBuffer<uint>`) containing `RadixShift`, `Count`, `NumTiles`, and `UseIndirectSort` [S1, unofficial].
++*   **Coordination Buffers:** `HistogramBuffer` and `DigitOffsetBuffer` (`UAV RWStructuredBuffer<uint>`) coordinate data between passes [S1, unofficial].
+ 
+ ### Data Structures
+-The implementation relies on two primary `RWStructuredBuffer<uint>` arrays for coordination between passes [S1, unofficial]:
+-1.  **HistogramBuffer**: Stores the count of keys falling into each digit bin for each tile [S1, unofficial].
+-2.  **DigitOffsetBuffer**: Stores the starting offset for each digit bin within each tile after the prefix sum is computed [S1, unofficial].
++The implementation uses `RWStructuredBuffer<uint>` arrays for histogram accumulation and offset storage across the four passes [S1, unofficial]. `HistogramBuffer` stores per-tile digit counts, while `DigitOffsetBuffer` stores computed bin offsets after the prefix sum stage [G].
+ 
+ ### Numbered Steps
+ 1.  **Histogram Counting Pass (`RadixSortCountCS`)**
+-    *   **Goal:** Count occurrences of each digit value in the current radix position for each tile [S1, unofficial].
+-    *   **Logic:** Each thread block processes a subset of the `Count` elements [G]. For each element, extract the current radix digit and atomically increment the corresponding bin in `HistogramBuffer` [S1, unofficial].
++    *   **Goal:** Populate `HistogramBuffer` with digit frequencies for each tile [S1, unofficial].
++    *   **Logic:** Threads iterate over their assigned tile's elements, extract the current radix digit, and atomically increment the corresponding bin in `HistogramBuffer` [G].
+ 2.  **Prefix Sum Pass (`RadixSortPrefixSumCS`)**
+-    *   **Goal:** Compute the exclusive prefix sum of the histogram counts to determine starting offsets for each bin [S1, unofficial].
+-    *   **Logic:** Flatten the `HistogramBuffer` into a 1D array of size $256 \times \text{NumTiles}$ [G]. Perform a parallel prefix sum (scan) on this array [S2]. Store results in `DigitOffsetBuffer` [S1, unofficial].
++    *   **Goal:** Compute starting offsets for each digit bin across all tiles [S1, unofficial].
++    *   **Logic:** Flatten the `HistogramBuffer` into a 1D array of size $\text{NumTiles} \times 256$, perform an exclusive parallel prefix sum, and store the results in `DigitOffsetBuffer` [G].
+ 3.  **Digit Prefix Sum Pass (`RadixSortDigitPrefixSumCS`)**
+-    *   **Goal:** Adjust offsets to ensure stable sorting and correct bin boundaries across tiles [S1, unofficial].
+-    *   **Logic:** Apply additional adjustments to `DigitOffsetBuffer` based on specific binning requirements or inter-tile dependencies [S1, unofficial].
++    *   **Goal:** Finalize bin boundaries for the scatter stage [S1, unofficial].
++    *   **Logic:** Process `DigitOffsetBuffer` to adjust offsets for inter-tile dependencies or specific binning requirements [G].
+ 4.  **Scatter Pass (`RadixSortScatterCS`)**
+-    *   **Goal:** Distribute elements into their sorted positions based on the computed offsets [S1, unofficial].
+-    *   **Logic:** Each thread block processes its subset of elements [G]. For each element, extract the digit, compute the bin offset from `DigitOffsetBuffer`, atomically increment the offset to get the write position, and write the key and value to `DstKeys` and `DstVals` [S1, unofficial].
++    *   **Goal:** Write elements to their sorted positions in `DstKeys` and `DstVals` [S1, unofficial].
++    *   **Logic:** Threads iterate over their tile, extract the digit, compute the write position using `DigitOffsetBuffer`, atomically increment the offset, and store the key and value [G].
+ 
+ ### Pseudocode
+@@ -57,17 +56,11 @@
+     tile_start = tile_id * tile_size
+     tile_end = min(tile_start + tile_size, Count)
+-    local_hist = [0] * 256
+     for i in range(thread_id, tile_end - tile_start, block_dim):
+         key = SrcKeys[tile_start + i]
+         digit = (key >> RadixShift) & 0xFF
+-        local_hist[digit] += 1
+-    for b in range(256):
+-        HistogramBuffer[tile_id * 256 + b] = local_hist[b]
++        atomic_add(HistogramBuffer, tile_id * 256 + digit, 1)
+ 
+ def RadixSortPrefixSumCS(HistogramBuffer, DigitOffsetBuffer, NumTiles):
+-    flat_hist = []
+-    for t in range(NumTiles):
+-        for b in range(256):
+-            flat_hist.append(HistogramBuffer[t * 256 + b])
++    flat_hist = [HistogramBuffer[t * 256 + b] for t in range(NumTiles) for b in range(256)]
+     flat_scan = exclusive_scan(flat_hist)
+     for t in range(NumTiles):
+@@ -104,4 +97,5 @@
+ *   **Key Width**: For keys wider than 8 bits, multiple passes are required, each with an incremented `RadixShift` [G].
+ *   **Buffer Management**: Care must be taken to reuse buffers or unbind them between passes to stay within GPU UAV limits [G].
++*   **DX11 Limits**: DX11 cannot run the full pipeline due to UAV limits [S1, unofficial].
+ *   **Precision**: Ensure that the `RadixShift` and digit extraction logic correctly handle the full range of integer keys without overflow [G].
+ 
+@@ -112,13 +106,13 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity**: $O(N \cdot \frac{B}{R})$, where $N$ is the number of elements, $B$ is the total number of bits in the key, and $R$ is the radix (typically 8) [G]. Each pass is $O(N)$ or $O(\text{NumTiles} \cdot 256)$ for the scan [S2].
++*   **Time Complexity**: $O(N \cdot \lceil B/R \rceil)$, where $N$ is the number of elements, $B$ is the total number of bits in the key, and $R$ is the radix (typically 8) [G].
+ *   **Memory Complexity**: $O(N)$ for input/output buffers, plus $O(\text{NumTiles} \cdot 256)$ for histogram and offset buffers [G].
+-*   **Strengths**: Efficient for large datasets on GPU; leverages parallel histogramming and scan primitives [S2].
+-*   **Limitations**: Requires multiple passes (4 in this implementation); overhead for small datasets; sensitive to memory bandwidth for large histograms [G].
++*   **Strengths**: Leverages parallel histogramming and scan primitives for throughput [S2].
++*   **Limitations**: Requires four passes; overhead for small datasets; sensitive to UAV limits on older APIs [S1, unofficial].
+ *   **When to Use**: Large-scale point cloud sorting where stability and parallelism are critical [G].
+ *   **When Not to Use**: Small datasets where CPU-based sorts might be faster due to lower overhead [G].
+ 
+ ## Background
+-The method is part of the OpenSplat4D project [S1, unofficial]. It is designed to handle large-scale data efficiently by decomposing the sort into histogram, scan, and scatter stages [S1, unofficial]. The implementation relies on a parallel prefix sum subroutine [S2].
++The method originates from the OpenSplat4D project [S1, unofficial]. It decomposes the sort into histogram, scan, and scatter stages [S1, unofficial]. The implementation relies on a parallel prefix sum (scan) subroutine [S2].
+ 
+ ## Sources

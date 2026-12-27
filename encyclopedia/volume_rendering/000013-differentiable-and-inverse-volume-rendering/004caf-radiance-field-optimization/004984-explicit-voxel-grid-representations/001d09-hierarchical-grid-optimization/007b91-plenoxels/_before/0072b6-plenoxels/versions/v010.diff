@@ -1,0 +1,297 @@
+--- v009.md
++++ v010.md
+@@ -13,7 +13,7 @@
+ **Data Structures:**
+ The scene is represented by two sparse voxel grids: $V^D$ for density and $V^{SH}$ for color [S3].
+-*   **Grid Layout:** A 3D array of voxels. Each occupied voxel stores:
++*   **Grid Layout:** A 3D array of voxels [S8][S15, unofficial]. Each occupied voxel stores:
+     *   One scalar density value $\sigma$ [S2][S15, unofficial].
+-    *   Spherical Harmonic coefficients for RGB. For degree $L=2$, there are 9 coefficients per channel (R, G, B), totaling 27 coefficients per voxel [S17, unofficial].
++    *   Spherical Harmonic coefficients for RGB [S1]. For degree $L=2$, there are 9 coefficients per channel (R, G, B), totaling 27 coefficients per voxel [S17, unofficial].
+     *   Total storage per voxel: 28 floats (1 density + 27 SH) [S2][S15, unofficial].
+ *   **Sparsity:** The grid is sparse; only occupied voxels are stored in a data array, indexed by a dense 3D index array or hash map [S17, unofficial].
+@@ -24,13 +24,12 @@
+ 1.  **Initialization:** Initialize the voxel grid $V^D$ and $V^{SH}$ at a base resolution (e.g., $128^3$ for synthetic scenes, $512 \times 512 \times 128$ for LLFF) [S8]. If a depth prior is available, use it to prune empty voxels before training [S3].
+ 2.  **Ray Generation:** For each pixel in the target image, generate a camera ray $\mathbf{r}(t) = \mathbf{o} + t\mathbf{d}$, where $\mathbf{o}$ is the camera origin and $\mathbf{d}$ is the normalized direction vector [S15, unofficial].
+-3.  **Ray Marching:** Sample points along the ray within the grid bounds. For each sample point $\mathbf{x}_i$:
++3.  **Ray Marching:** Sample points along the ray within the grid bounds [S15, unofficial]. For each sample point $\mathbf{x}_i$:
+     *   **Density Sampling:** Retrieve density $\sigma(\mathbf{x}_i)$ by trilinearly interpolating the 8 neighboring voxels in $V^D$, followed by a ReLU activation to ensure non-negativity [S3]:
+         $$ \sigma(\mathbf{x}) = \text{ReLU}(\text{interp}(\mathbf{x}, V^D)) $$
+-    *   **Color Sampling:** Retrieve SH coefficients $\mathbf{k}(\mathbf{x}_i)$ by trilinearly interpolating the 8 neighboring voxels in $V^{SH}$ [S3]. Compute the color $\mathbf{c}_i$ by evaluating the SH basis functions $\mathbf{Y}$ at the view direction $\mathbf{d}$ and applying a sigmoid activation [S8, S12]:
+-        $$ \mathbf{c}(\mathbf{d}; \mathbf{k}(\mathbf{x})) = \text{Sigmoid}\left( \sum_{\ell=0}^{\ell_{\max}} \sum_{m=-\ell}^{\ell} k_{\ell}^m(\mathbf{x}) Y_{\ell}^m(\mathbf{d}) \right) $$
+-        where $\text{Sigmoid}(x) = (1 + \exp(-x))^{-1}$ [S8].
++    *   **Color Sampling:** Retrieve SH coefficients $\mathbf{k}(\mathbf{x}_i)$ by trilinearly interpolating the 8 neighboring voxels in $V^{SH}$ [S3]. Compute the color $\mathbf{c}_i$ by evaluating the SH basis functions $\mathbf{Y}$ at the view direction $\mathbf{d}$ and applying a ReLU activation [S3]:
++        $$ \mathbf{c}(\mathbf{d}; \mathbf{k}(\mathbf{x})) = \text{ReLU}\left( \sum_{\ell=0}^{\ell_{\max}} \sum_{m=-\ell}^{\ell} k_{\ell}^m(\mathbf{x}) Y_{\ell}^m(\mathbf{d}) \right) $$
+ 4.  **Volume Rendering:** Accumulate color using the standard volume rendering equation [S4][S17, unofficial]:
+     $$ \hat{C}(\mathbf{r}) = \sum_{i=1}^{N} T_i (1 - \exp(-\sigma_i \delta_i)) \mathbf{c}_i $$
+-    where $T_i = \exp\left(-\sum_{j=1}^{i-1} \sigma_j \delta_j\right)$ is the transmittance, $\delta_i$ is the distance between samples, $\sigma_i$ is the density, and $\mathbf{c}_i$ is the color at sample $i$.
++    where $T_i = \exp\left(-\sum_{j=1}^{i-1} \sigma_j \delta_j\right)$ is the transmittance, $\delta_i$ is the distance between samples, $\sigma_i$ is the density, and $\mathbf{c}_i$ is the color at sample $i$ [S4].
+ 5.  **Loss Computation:** Compute the Mean Squared Error (MSE) loss between the rendered color $\hat{C}(\mathbf{r})$ and the ground truth image color $C(\mathbf{r})$ [S3]:
+     $$ \mathcal{L}_{\text{MSE}} = \frac{1}{|\mathcal{R}|} \sum_{\mathbf{r} \in \mathcal{R}} \| C(\mathbf{r}) - \hat{C}(\mathbf{r}) \|_2^2 $$
+@@ -46,21 +45,47 @@
+ import numpy as np
+ 
++def ray_box_intersection(origin, direction, bounds_min, bounds_max):
++    """Compute tmin and tmax for ray-box intersection using the slab method."""
++    inv_dir = 1.0 / direction
++    t1 = (bounds_min - origin) * inv_dir
++    t2 = (bounds_max - origin) * inv_dir
++    tmin = np.maximum(t1, t2).max()
++    tmax = np.minimum(t1, t2).min()
++    return tmin, tmax
++
++def grid_get(grid, x, y, z, grid_size):
++    """Dense grid lookup with boundary clamping."""
++    x = int(np.clip(x, 0, grid_size[0] - 1))
++    y = int(np.clip(y, 0, grid_size[1] - 1))
++    z = int(np.clip(z, 0, grid_size[2] - 1))
++    # Assuming row-major layout: index = x + y * W + z * W * H
++    idx = x + y * grid_size[0] + z * grid_size[0] * grid_size[1]
++    return grid[idx]
++
++def generate_rays(image_shape, camera_pose):
++    """Generate rays for a batch of pixels given camera pose."""
++    H, W = image_shape[:2]
++    R = camera_pose[:3, :3]
++    t = camera_pose[:3, 3]
++    rays = []
++    for y in range(H):
++        for x in range(W):
++            u = (x + 0.5) / W - 0.5
++            v = (y + 0.5) / H - 0.5
++            cam_dir = np.array([u, -v, -1.0])
++            cam_dir = cam_dir / np.linalg.norm(cam_dir)
++            world_dir = R @ cam_dir
++            world_origin = t
++            rays.append((world_origin, world_dir))
++    return rays
++
+ def evaluate_sh(direction, coeffs):
+-    """
+-    Evaluate Spherical Harmonics of degree 2 for a given direction.
+-    direction: (3,) array [x, y, z]
+-    coeffs: (27,) array [k_r0, k_r1, ..., k_b2]
+-    Returns: (3,) array [R, G, B]
+-    """
++    """Evaluate Spherical Harmonics of degree 2 for a given direction."""
+     x, y, z = direction
+-    # Pre-compute SH basis functions for degree 2
+-    # Y0
+     y0 = 0.28209479177387814
+-    # Y1
+     y1z = z * 0.488602511902919923
+-    # Y2
+-    y2z2 = z**2 * 0.94617469575756008 - 0.315391565252520045
+     y2x = -0.488602511902919978 * x
+     y2y = -0.488602511902919978 * y
++    y2z2 = z**2 * 0.94617469575756008 - 0.315391565252520045
+     y2xz = -1.09254843059207896 * z * x
+     y2yz = -1.09254843059207896 * z * y
+@@ -68,69 +93,32 @@
+     y2xy = 0.546274215296039478 * (2 * x * y)
+     
+-    basis = np.array([
+-        y0, y1z, y2x, y2y, y2z2, y2xz, y2yz, y2x2y2, y2xy
+-    ])
+-    
+-    # Reshape coeffs to (3 channels, 9 coefficients)
++    basis = np.array([y0, y1z, y2x, y2y, y2z2, y2xz, y2yz, y2x2y2, y2xy])
+     coeffs_ch = coeffs.reshape(3, 9)
+-    
+-    # Dot product for each channel
+     rgb = np.dot(coeffs_ch, basis)
+-    
+-    # Apply Sigmoid
+-    rgb = 1.0 / (1.0 + np.exp(-rgb))
++    rgb = np.maximum(rgb, 0.0)
+     return rgb
+ 
+ def trilinear_interpolate(grid, pos, grid_size, bounds_min, bounds_max):
+-    """
+-    Trilinear interpolation of a 3D grid.
+-    grid: flattened array of voxel values
+-    pos: (3,) continuous position in world space
+-    grid_size: (3,) integer dimensions of the grid
+-    bounds_min: (3,) min world coordinate
+-    bounds_max: (3,) max world coordinate
+-    """
+-    # Map world pos to grid coordinates [0, grid_size-1]
+-    # Assuming bounds map to [0, grid_size-1]
++    """Trilinear interpolation of a 3D grid."""
+     norm_pos = (pos - bounds_min) / (bounds_max - bounds_min) * (grid_size - 1)
+-    
+-    # Clamp to valid range
+     norm_pos = np.clip(norm_pos, 0, grid_size - 1 - 1e-6)
+     
+-    # Get integer coordinates
+     ix = np.floor(norm_pos[0]).astype(int)
+     iy = np.floor(norm_pos[1]).astype(int)
+     iz = np.floor(norm_pos[2]).astype(int)
+     
+-    # Fractional offsets
+     fx = norm_pos[0] - ix
+     fy = norm_pos[1] - iy
+     fz = norm_pos[2] - iz
+     
+-    # Indices of 8 neighbors
+-    # c000 is (ix, iy, iz), c111 is (ix+1, iy+1, iz+1)
+-    # Assuming grid is flattened in Z, Y, X order or similar standard layout
+-    # Here we assume a helper to get value at (x,y,z)
+-    def get_val(x, y, z):
+-        # Handle boundary checks if necessary, assuming padding or clamping
+-        x = np.clip(x, 0, grid_size[0]-1)
+-        y = np.clip(y, 0, grid_size[1]-1)
+-        z = np.clip(z, 0, grid_size[2]-1)
+-        # Index calculation depends on memory layout. 
+-        # Standard row-major: idx = x + y*W + z*W*H
+-        # Note: The prompt notes imply a specific layout, but standard trilinear is generic.
+-        # We assume a function `grid_get` handles the sparse lookup or dense indexing.
+-        return grid_get(x, y, z)
+-
+-    v000 = get_val(ix, iy, iz)
+-    v100 = get_val(ix+1, iy, iz)
+-    v010 = get_val(ix, iy+1, iz)
+-    v110 = get_val(ix+1, iy+1, iz)
+-    v001 = get_val(ix, iy, iz+1)
+-    v101 = get_val(ix+1, iy, iz+1)
+-    v011 = get_val(ix, iy+1, iz+1)
+-    v111 = get_val(ix+1, iy+1, iz+1)
+-    
+-    # Interpolate X
++    v000 = grid_get(grid, ix, iy, iz, grid_size)
++    v100 = grid_get(grid, ix+1, iy, iz, grid_size)
++    v010 = grid_get(grid, ix, iy+1, iz, grid_size)
++    v110 = grid_get(grid, ix+1, iy+1, iz, grid_size)
++    v001 = grid_get(grid, ix, iy, iz+1, grid_size)
++    v101 = grid_get(grid, ix+1, iy, iz+1, grid_size)
++    v011 = grid_get(grid, ix, iy+1, iz+1, grid_size)
++    v111 = grid_get(grid, ix+1, iy+1, iz+1, grid_size)
++    
+     c00 = v000 * (1-fx) + v100 * fx
+     c10 = v010 * (1-fx) + v110 * fx
+@@ -138,30 +126,18 @@
+     c11 = v011 * (1-fx) + v111 * fx
+     
+-    # Interpolate Y
+     c0 = c00 * (1-fy) + c10 * fy
+     c1 = c01 * (1-fy) + c11 * fy
+     
+-    # Interpolate Z
+     return c0 * (1-fz) + c1 * fz
+ 
+ def render_ray(ray_origin, ray_direction, grid_density, grid_sh, grid_size, bounds, num_samples):
+-    """
+-    Render a single ray using Plenoxels.
+-    """
+-    # Calculate tmin, tmax for ray-box intersection
+-    # ... (standard slab method) ...
+-    t_min, t_max = ray_box_intersection(ray_origin, ray_direction, bounds)
+-    
++    """Render a single ray using Plenoxels."""
++    t_min, t_max = ray_box_intersection(ray_origin, ray_direction, bounds[0], bounds[1])
+     if t_max < t_min:
+         return np.array([0.0, 0.0, 0.0]), 0.0
+         
+-    t_vals = np.linspace(t_min, t_max, num_samples + 1)
+-    # Add a small epsilon to avoid sampling exactly at boundaries if needed
+-    t_vals = t_vals[:-1] # Sample points
+-    
+-    # Sample positions
++    t_vals = np.linspace(t_min, t_max, num_samples + 1)[:-1]
+     positions = ray_origin + ray_direction * t_vals.reshape(-1, 1)
+     
+-    # Sample densities and colors
+     densities = np.zeros(num_samples)
+     colors = np.zeros((num_samples, 3))
+@@ -169,34 +145,18 @@
+     for i in range(num_samples):
+         pos = positions[i]
+-        # Interpolate density
+-        densities[i] = np.maximum(0, trilinear_interpolate(grid_density, pos, grid_size, bounds, bounds))
+-        
+-        # Interpolate SH coefficients
+-        sh_coeffs = trilinear_interpolate(grid_sh, pos, grid_size, bounds, bounds)
+-        # Evaluate SH
++        densities[i] = np.maximum(0, trilinear_interpolate(grid_density, pos, grid_size, bounds[0], bounds[1]))
++        sh_coeffs = trilinear_interpolate(grid_sh, pos, grid_size, bounds[0], bounds[1])
+         colors[i] = evaluate_sh(ray_direction, sh_coeffs)
+         
+-    # Volume Rendering
+-    # Compute delta distances
+     deltas = np.diff(t_vals)
+-    deltas = np.append(deltas, 1e10) # Last sample extends to infinity
+-    
+-    # Compute transmittance
+-    # alpha = 1 - exp(-sigma * delta)
++    deltas = np.append(deltas, 1e10)
+     alphas = 1 - np.exp(-densities * deltas)
+     
+-    # T_i = exp(-sum_{j=1}^{i-1} sigma_j * delta_j)
+-    # Cumulative product of (1 - alpha)
+     transmittances = np.ones(num_samples)
+     for i in range(1, num_samples):
+         transmittances[i] = transmittances[i-1] * (1 - alphas[i-1])
+         
+-    # Weight = T_i * alpha_i
+     weights = transmittances * alphas
+-    
+-    # Color = sum(Weight_i * Color_i)
+     final_color = np.sum(weights[:, np.newaxis] * colors, axis=0)
+-    
+-    # Alpha = sum(Weight_i)
+     final_alpha = np.sum(weights)
+     
+@@ -204,35 +164,20 @@
+ 
+ def train_plenoxels(images, poses, grid_size, bounds, num_epochs, lr):
+-    """
+-    Main training loop.
+-    """
+-    # Initialize grids
++    """Main training loop."""
+     grid_density = np.zeros(np.prod(grid_size))
+-    grid_sh = np.zeros(np.prod(grid_size) * 27) # 27 coeffs per voxel
+-    
+-    # Optional: Pre-pruning with depth prior
+-    # ...
++    grid_sh = np.zeros(np.prod(grid_size) * 27)
+     
+     for epoch in range(num_epochs):
+         total_loss = 0
+         for img, pose in zip(images, poses):
+-            # Generate rays for this image
+             rays = generate_rays(img.shape, pose)
+-            
+             rendered_colors = []
+             for ray in rays:
+-                color, _ = render_ray(ray.origin, ray.direction, grid_density, grid_sh, grid_size, bounds, 100)
++                color, _ = render_ray(ray[0], ray[1], grid_density, grid_sh, grid_size, bounds, 100)
+                 rendered_colors.append(color)
+-            
+             rendered_image = np.array(rendered_colors).reshape(img.shape)
+-            
+-            # Compute Loss
+             loss = np.mean((rendered_image - img)**2)
+-            
+-            # Compute gradients and update grids
+-            # ... (Backpropagation through trilinear interpolation and SH evaluation) ...
+-            
++            # Gradients would be computed here via autograd
+             total_loss += loss
+-            
+         print(f"Epoch {epoch}, Loss: {total_loss}")
+ ```
+@@ -245,5 +190,5 @@
+ 
+ **Edge Cases and Pitfalls:**
+-*   **Memory Usage:** Memory scales cubically with resolution. High-resolution details require dense grids, leading to large memory footprints, making it unworkable for very large-scale or unbounded scenes without sparsity optimizations [S6, S8, S10].
++*   **Memory Usage:** Memory scales cubically with resolution [S6]. High-resolution details require dense grids, leading to large memory footprints, making it unworkable for very large-scale or unbounded scenes without sparsity optimizations [S6, S8, S10].
+ *   **Overfitting:** Can suffer from overfitting to training views, especially with sparse inputs. Near-camera floaters can occur due to gradient imbalance [S3, S9].
+ *   **Clamping:** Color accumulation uses clamping (e.g., `fmaxf(color + 0.5, 0)`) which affects gradient computation [S13, unofficial].
+@@ -266,5 +211,5 @@
+ ## Operating characteristics
+ *   **Time Complexity:** Training is significantly faster than NeRF, typically taking minutes (e.g., 10-11 minutes) compared to hours or days [S9][S17, S19, unofficial]. Rendering speed is also high, achieving real-time or near real-time performance (e.g., 15 fps) on unoptimized implementations [S17, unofficial].
+-*   **Memory Complexity:** Memory usage scales with the volume of the grid ($O(N^3)$). For a $128^3$ grid, memory usage is manageable (~2.85 GB for some configurations [S10]), but for higher resolutions or larger scenes, it becomes prohibitive [S6, S8].
++*   **Memory Complexity:** Memory usage scales with the volume of the grid ($O(N^3)$) [S6]. For a $128^3$ grid, memory usage is manageable (~2.85 GB for some configurations [S10]), but for higher resolutions or larger scenes, it becomes prohibitive [S6, S8].
+ *   **Performance:** On Intel Core i7-7700HQ and GTX 1060 at 1024x768 resolution, single-threaded CPU rendering took ~7.8s, while OpenMP (4 threads) took ~1.4s [S15, unofficial].
+ *   **Strengths:** Extremely fast training and rendering; no neural network inference overhead; simple data structure; good quality for bounded scenes [S1, S2][S16, unofficial].

@@ -1,0 +1,243 @@
+# CUDA-Optimized LLM Decode GEMV Kernel
+
+[![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/arun-reddy-a/cuda-gemv-decode-kernel/blob/main/notebooks/benchmark_colab.ipynb)
+
+Hand-written CUDA kernels for the matrix-vector multiply used at every step
+of LLM text generation. Five versions, each faster than the last,
+benchmarked against cuBLAS on real GPU hardware.
+
+```
+y[M] = A[M, K] · x[K]     A: fp16 weight matrix, x: fp16 input vector, y: fp32 output
+```
+
+## Why this problem
+
+An LLM generates text one token at a time. Each step multiplies every
+layer's weight matrix by a single input vector — not a batch of vectors,
+like during training. The GPU has to read the whole weight matrix from
+memory to do a small amount of math with it, so the operation is limited
+by how fast it can read memory, not by how fast it can compute. That makes
+it a good example for practicing memory optimization instead of compute
+optimization.
+
+**Why it's memory-bound:** each element of `A` is read once and used in
+one multiply-add (2 FLOPs). So this kernel does about 1 FLOP per byte
+read — far below what any modern GPU needs to keep its compute units busy.
+It's always waiting on memory. That's why every version below is judged on
+bandwidth (GB/s), not FLOPs/s.
+
+## Kernel versions
+
+All five versions live in [`src/gemv_kernels.cu`](src/gemv_kernels.cu) and
+produce the same result — each just moves memory more efficiently than the
+one before it.
+
+| Version | Change | Why it's faster |
+|---|---|---|
+| **v0 naive** | One thread per row, plain loop. | Baseline. Threads in the same warp read memory far apart — no coalescing. |
+| **v1 coalesced** | One warp per row; each thread reads a neighboring column. | Threads now read neighboring memory, so their loads combine into one transaction instead of 32. |
+| **v2 vectorized** | Same layout as v1, but loads 8 fp16 values (128 bits) per instruction. | Fewer, wider loads use the memory bus better. The single biggest win here. |
+| **v3 shared-memory tiling** | A block of 8 warps shares one copy of `x` in shared memory. | v2 re-reads `x` once per row; sharing it cuts that down to once per 8 rows. |
+| **v4 cp.async pipeline** | Loads the next chunk of `x` while still computing on the current one. | Hides memory latency instead of stalling for it. Needs an Ampere+ GPU (`sm_80` or newer). |
+
+v4 doesn't move more bytes per second — it just avoids waiting on memory
+when there's compute to overlap with. It helps most when there aren't
+already enough warps running to hide that latency on their own. On a big
+problem, or a GPU with many SMs, it may not beat v3.
+`scripts/profile_ncu.sh` shows which case you're in.
+
+**Why compare against cuBLAS's `GemmEx`, not its GEMV functions?** cuBLAS's
+dedicated GEMV routines (`cublasHgemv`, `cublasSgemv`) don't use tensor
+cores. Real inference engines don't use them either — they run this
+multiply as a matrix-matrix multiply with one column (`GemmEx`, `N=1`),
+which lets cuBLAS route it through tensor cores. That's the realistic
+comparison, so it's the one this repo uses (see
+[`src/cublas_reference.cu`](src/cublas_reference.cu)).
+
+## Repository layout
+
+```
+include/gemv_kernels.cuh     kernel declarations (read this first)
+include/cublas_reference.cuh cuBLAS baseline wrapper
+src/gemv_kernels.cu          the five kernel implementations
+src/cublas_reference.cu      cuBLAS GemmEx(N=1) baseline
+src/main.cu                  benchmark CLI: timing, correctness, CSV export
+tests/test_correctness.cu    correctness tests, no external dependencies
+scripts/run_benchmarks.sh    runs the built-in shape sweep -> CSV
+scripts/profile_ncu.sh       Nsight Compute profiling for one kernel/shape
+python/plot_results.py       CSV -> bar chart (GB/s per kernel per shape)
+notebooks/benchmark_colab.ipynb  build + test + benchmark on a free Colab GPU
+docs/benchmarks/<gpu>/       a checked-in reference run (CSV + plot) per GPU
+.github/workflows/build.yml  CI: compile-only check (hosted runners have no GPU)
+```
+
+## Build
+
+Requires CUDA Toolkit 11.8+ (12.x recommended) and CMake 3.20+. The
+`cp.async` kernel needs an Ampere+ GPU (`sm_80` or newer).
+
+```bash
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+```
+
+`CMAKE_CUDA_ARCHITECTURES` defaults to `80;86;89;90`. For older hardware
+(e.g. Turing, no `cp.async` support — every other kernel still works):
+
+```bash
+cmake -B build -DCMAKE_CUDA_ARCHITECTURES=75
+```
+
+## Usage
+
+**Correctness tests** (no dependencies beyond the CUDA toolkit):
+
+```bash
+./build/test_correctness
+```
+
+Checks every kernel against a CPU reference on shapes chosen to hit edge
+cases: `K` not a multiple of 8, `K` smaller than one warp's step, `M` not a
+multiple of 8, and `M = 1`.
+
+**Benchmark** — with no arguments, sweeps a few realistic shapes (drawn
+from public Llama-2 configs) across all five kernels plus cuBLAS:
+
+```bash
+./build/gemv_bench --check                 # add correctness verification
+./build/gemv_bench --M=4096 --K=11008       # one custom shape
+./build/gemv_bench --kernel=cp_async        # isolate one kernel
+./build/gemv_bench --check --csv=results/run1.csv
+```
+
+or via the wrapper script, which timestamps the CSV:
+
+```bash
+scripts/run_benchmarks.sh build/gemv_bench
+python3 python/plot_results.py results/benchmark_<timestamp>.csv
+```
+
+**Profiling** (needs `ncu` / Nsight Compute and a real GPU):
+
+```bash
+scripts/profile_ncu.sh vectorized 4096 4096
+scripts/profile_ncu.sh cp_async   4096 11008
+```
+
+Collects achieved HBM bandwidth (% of peak), occupancy, and load
+throughput — the metrics referenced in the kernel table above.
+
+## Results
+
+Numbers below are updated automatically by
+[`notebooks/benchmark_colab.ipynb`](notebooks/benchmark_colab.ipynb) — open
+it in Colab, connect a GPU, Run All. It builds, tests, benchmarks, and (if
+you provide a GitHub token) commits the updated table and chart back to
+this README.
+
+<!-- BEGIN_GPU_INFO -->
+**GPU:** NVIDIA L4 (sm_89)  
+**Theoretical peak HBM bandwidth:** 300.0 GB/s  
+**Measured:** 2026-09-14 16:44 UTC, on a GCP VM (raw numbers: `docs/benchmarks/l4/results.csv`)
+<!-- END_GPU_INFO -->
+
+<!-- BEGIN_RESULTS_TABLE -->
+Achieved HBM bandwidth, GB/s (higher is better):
+
+```
+| Shape (M x K)         | naive | coalesced | vectorized | smem_tiled | cp_async | cuBLAS (GemmEx) | best/cuBLAS |
+|------------------------|-------|-----------|------------|------------|----------|------------------|-------------|
+| 11008 x 4096          | 97    | 248       | 262        | 254        | 253      | 260              | 101%        |
+| 4096 x 11008          | 62    | 246       | 256        | 251        | 249      | 256              | 100%        |
+| 13824 x 5120          | 99    | 248       | 262        | 252        | 251      | 259              | 101%        |
+| 8192 x 8192           | 94    | 247       | 263        | 254        | 253      | 260              | 101%        |
+```
+<!-- END_RESULTS_TABLE -->
+
+<!-- BEGIN_RESULTS_IMG -->
+![Achieved bandwidth by kernel and shape](docs/benchmarks/l4/bandwidth.png)
+<!-- END_RESULTS_IMG -->
+
+**Reading this run:** all four shapes are large enough to exceed L4's 48
+MiB L2 cache, so these numbers reflect real memory bandwidth (see
+Learnings below for why only large shapes are benchmarked). `vectorized`
+(v2) is the best custom kernel on every shape, at 85–88% of L4's peak
+bandwidth and about 100% of cuBLAS's. `smem_tiled` and `cp_async` trail it
+slightly — L4 has enough SMs that memory latency is already mostly hidden,
+so their extra work doesn't pay off here. On the older T4 GPU
+(`docs/benchmarks/t4/`), `cp_async` was the *worst* kernel instead, because
+Turing doesn't support real `cp.async` and falls back to a synchronous
+copy.
+
+**Manual reproduction** (any CUDA machine, not just Colab):
+
+1. `cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j`
+2. `./build/test_correctness` — confirm every kernel passes first.
+3. `scripts/run_benchmarks.sh build/gemv_bench` — produces a timestamped CSV.
+4. `python3 python/plot_results.py results/benchmark_<ts>.csv` — produces
+   a chart.
+5. Report achieved GB/s as a percentage of your GPU's peak (`gemv_bench`
+   prints this at startup), for both the best custom kernel and cuBLAS.
+
+## Learnings
+
+Three things worth knowing if you're re-running this on your own GPU.
+
+**Small shapes give misleadingly high numbers on GPUs with a big L2
+cache.** The benchmark reuses the same weight matrix across 200 timed
+iterations, to match how decoding actually works. If the matrix is small
+enough to fit in the GPU's L2 cache (48 MiB on L4), it gets cached after
+the first iteration, and every iteration after that reads from L2, not
+memory — reporting bandwidth 5x higher than what the GPU can actually
+deliver from memory. We hit this directly: two of the original shapes
+reported over 1,600 GB/s, on a GPU with a 300 GB/s memory limit. Confirmed
+with Nsight Compute (100% cache hit rate, near-zero memory traffic once
+the profiler was told not to flush the cache between runs). Fix: only
+benchmark shapes bigger than the GPU's L2 cache. That's why `src/main.cu`'s
+shape list only has large matrices now.
+
+**`cp.async` only helps when there's memory latency left to hide.** It
+doesn't remove any synchronization — it just makes the copy itself run in
+the background while other work happens. If the GPU already has enough
+warps running to hide that latency on its own (true on L4, which has 58
+SMs), `cp.async` adds overhead without saving anything, and ties or
+slightly trails the simpler `smem_tiled` version. On the older T4 GPU, it
+was the slowest kernel of all, because Turing doesn't support it and falls
+back to a synchronous copy. Same optimization, different GPU, opposite
+result — it depends entirely on whether the GPU already has spare
+parallelism to hide latency with.
+
+**The small edge over cuBLAS isn't really about tensor cores.** cuBLAS
+also has a real (non-tensor-core) matrix-vector multiply for this exact
+case — `cublasHSSgemvBatched`. Tested directly, it performs the same as
+both `vectorized` and `GemmEx` on every large shape (all land within 1–2%
+of each other). So the ~1% lead `vectorized` has over `GemmEx` isn't
+really about avoiding tensor-core overhead — all three are simply capped
+by the same memory bandwidth limit. The honest conclusion is that cuBLAS
+isn't leaving performance on the table here, not that the custom kernel
+found a real trick.
+
+## Design assumptions / scope
+
+- **Precision**: `A` and `x` are fp16, matching how real inference engines
+  store weights and activations. Accumulation is fp32 throughout — a
+  reduction over thousands of elements would lose real precision in fp16.
+- **Batch size**: fixed at 1 (one decode step). Larger batches turn this
+  into a regular matrix-matrix multiply, a different (compute-bound)
+  problem, out of scope here.
+- **Layout**: `A` is row-major, matching how weight matrices are normally
+  stored. `cublas_reference.cu` handles the row-major/cuBLAS column-major
+  conversion with a transpose flag, not a physical copy.
+- **cp.async / v4**: requires `sm_80+`. Both `test_correctness` and
+  `gemv_bench` check the GPU's compute capability at runtime and skip or
+  warn instead of silently producing wrong output.
+- **128-bit load alignment**: the vectorized kernels (v2/v3/v4) need
+  `K % 8 == 0` so every row of `A` is 16-byte aligned. Real LLM hidden
+  sizes always satisfy this. If `K` doesn't, those kernels fall back to
+  the v1 coalesced kernel at runtime instead of risking a crash — see
+  `row_stride_vec_aligned()` in `src/gemv_kernels.cu`, and the fallback
+  tests in `tests/test_correctness.cu` (`K = 4097, 37, 513`).
+
+## License
+
+[MIT](LICENSE)

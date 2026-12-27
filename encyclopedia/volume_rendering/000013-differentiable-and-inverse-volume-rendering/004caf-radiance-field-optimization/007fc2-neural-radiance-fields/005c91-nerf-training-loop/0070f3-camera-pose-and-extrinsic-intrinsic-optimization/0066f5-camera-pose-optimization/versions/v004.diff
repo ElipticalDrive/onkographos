@@ -1,0 +1,182 @@
+--- v003.md
++++ v004.md
+@@ -14,5 +14,5 @@
+ *   **Pose Parameterization:** The pose gradient is parameterized as a 6D vector in the Lie algebra $\mathfrak{se}(3)$, corresponding to the local SE(3) update [S1, unofficial]. Rotation is parameterized as a continuous 6D vector $r_\delta$ mapped to SO(3) via Gram-Schmidt to avoid Euler angle/quaternion discontinuities [S3, unofficial].
+ *   **Correction Scope:** When relative calibration is accurate, a single global correction $\Delta T_g$ is shared by all cameras [S3, unofficial]. If poses are per-view unreliable, independent corrections $\Delta T^{(i)}$ are learned per camera [S3, unofficial].
+-*   **Ray Sampling:** Rays are sampled from the camera frustum [G]. Implementations like NeDDF use "interest region sampling" to select 256 rays per iteration, focusing optimization on regions with high gradient significance or correspondence reliability [S1, unofficial].
++*   **Ray Sampling:** Rays are sampled from the camera frustum [G]. Implementations like NeDDF use "interest region sampling" to select 256 rays per iteration [S1, unofficial].
+ 
+ **Algorithm Steps:**
+@@ -26,5 +26,5 @@
+         $$ \frac{\delta \mathcal{L}}{\delta \mathbf{R}} = - \left[ \sum_n \frac{\delta \mathcal{L}}{\delta \tilde{\mu}_n} (\mu_n - \mathbf{t})^\top \right] \mathbf{R} $$
+         where $\mu_n$ is the mean of the $n$-th Gaussian and $\tilde{\mu}_n$ is the transformed center [S2, unofficial]. For other representations, gradients are computed via standard backpropagation [G].
+-    e. **Update Pose:** Update the pose increment using the Adam optimizer with exponential decay learning rate schedule [S1, unofficial]. The 6D gradient vector is converted to an SE(3) matrix update and applied to $P_k$ [S1, unofficial].
++    e. **Update Pose:** Update the pose increment using the Adam optimizer with exponential decay learning rate schedule [S1, unofficial]. The 6D rotation parameter is mapped to SO(3) via Gram-Schmidt, and the correction $\Delta T_g$ is applied to the camera pose [S3, unofficial].
+ 3.  **Terminate:** Stop after the fixed iteration count defined by the schedule [S1, unofficial].
+ 
+@@ -39,12 +39,26 @@
+ import math
+ 
++def normalize(v):
++    norm = math.sqrt(sum(x*x for x in v))
++    return [x/norm for x in v] if norm > 0 else v
++
++def dot(a, b):
++    return sum(x*y for x, y in zip(a, b))
++
++def cross(a, b):
++    return [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]]
++
+ def gram_schmidt_6d_to_rot(r6):
+     """Maps a 6D vector to a 3x3 rotation matrix via Gram-Schmidt [S3, unofficial]."""
+-    v1, v2 = r6[:3], r6[3:]
+-    v1 = v1 / math.linalg.norm(v1)
+-    v2 = v2 - math.dot(v2, v1) * v1
+-    v2 = v2 / math.linalg.norm(v2)
+-    v3 = math.cross(v1, v2)
+-    return math.stack([v1, v2, v3], axis=0)
++    v1 = normalize(r6[:3])
++    v2_raw = r6[3:]
++    proj = dot(v2_raw, v1)
++    v2 = normalize([v2_raw[i] - proj * v1[i] for i in range(3)])
++    v3 = cross(v1, v2)
++    return [v1, v2, v3]
++
++def mat_mul_3x3(A, B):
++    """Multiplies two 3x3 matrices represented as list of 3 lists."""
++    return [[sum(A[i][k]*B[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
+ 
+ def apply_se3_update(pose, delta_6d, scale_delta):
+@@ -54,10 +68,11 @@
+     s = math.exp(scale_delta)
+     # Update rotation: R_i <- R_delta @ R_i
+-    R_new = R_delta @ pose[:3, :3]
++    R_new = mat_mul_3x3(R_delta, pose[:3])
+     # Update center: c_i <- R_delta @ (s * c_i) + t_delta
+-    c_new = R_delta @ (s * pose[:3, 3]) + t_delta
+-    pose_new = pose.copy()
+-    pose_new[:3, :3] = R_new
+-    pose_new[:3, 3] = c_new
++    c_old = pose[3]
++    c_scaled = [s * x for x in c_old]
++    c_new = [sum(R_delta[i][j] * c_scaled[j] for j in range(3)) + t_delta[i] for i in range(3)]
++    pose_new = [row[:] for row in R_new]
++    pose_new.append(c_new)
+     return pose_new
+ 
+@@ -65,21 +80,14 @@
+     """
+     Optimizes camera pose using photometric and/or reprojection error.
+-    
+-    Args:
+-        initial_pose: SE(3) matrix [R|t]
+-        scene_model: Differentiable radiance field or Gaussian splatting model
+-        image: Target image tensor
+-        schedule: 'photometric', 'reprojection', or 'hybrid'
+-        
+-    Returns:
+-        refined_pose: Optimized SE(3) matrix
+     """
+-    pose = initial_pose.copy()
++    pose = [row[:] for row in initial_pose[:3]]
++    pose.append(initial_pose[3][:])
+     # Parameters for Adam optimizer [S1, unofficial]
+     beta1, beta2, eps = 0.9, 0.999, 1e-8
+-    m, v = 0.0, 0.0
++    m_delta, v_delta = [0.0]*6, [0.0]*6
++    m_scale, v_scale = 0.0, 0.0
+     lr = 1e-3
+     gamma = 0.99
+-    
++
+     # Determine iteration counts based on schedule [S1, unofficial]
+     if schedule == 'photometric':
+@@ -96,12 +104,12 @@
+     delta_6d = [0.0] * 6
+     scale_delta = 0.0
+-    
++
+     for i in range(total_iters):
+         # 1. Sample Rays: Select 256 rays using interest region sampling [S1, unofficial]
+-        rays = sample_interest_region(pose, num_rays=256)
+-        
++        rays = generate_rays_from_frustum(pose, num_rays=256)
++
+         # 2. Render: Compute rendered image using current pose and scene model [S1, unofficial]
+         rendered_image = scene_model.render(rays, pose)
+-        
++
+         # 3. Compute Loss
+         if i < iters_reproj:
+@@ -111,36 +119,46 @@
+             # Photometric error: L1/L2 difference between rendered and target pixel colors [G]
+             loss = compute_photometric_loss(rendered_image, image)
+-            
++
+         # 4. Compute Gradients: Backpropagate through scene model to get dL/dpose [S2, unofficial]
+-        grads = compute_gradients(loss, pose, delta_6d, scale_delta)
+-        
++        # Gradients w.r.t translation and rotation components are computed via automatic differentiation.
++        # For Gaussian Splatting, explicit forms are:
++        # dL/dt = - sum_n dL/d(mu_tilde_n)
++        # dL/dR = - [ sum_n dL/d(mu_tilde_n) (mu_n - t)^T ] R
++        grad_t = scene_model.backward_translation(rendered_image, image, rays)
++        grad_R = scene_model.backward_rotation(rendered_image, image, rays)
++        grad_scale = scene_model.backward_scale(rendered_image, image, rays)
++
+         # 5. Update Pose: Adam step with exponential decay [S1, unofficial]
+         lr_t = lr * (gamma ** i)
+-        m = beta1 * m + (1 - beta1) * grads
+-        v = beta2 * v + (1 - beta2) * (grads ** 2)
+-        m_hat = m / (1 - beta1 ** (i + 1))
+-        v_hat = v / (1 - beta2 ** (i + 1))
+-        update = lr_t * m_hat / (math.sqrt(v_hat) + eps)
+-        
++        m_delta = [beta1*m + (1-beta1)*g for m, g in zip(m_delta, grad_R + grad_t)]
++        v_delta = [beta2*v + (1-beta2)*(g**2) for v, g in zip(v_delta, grad_R + grad_t)]
++        m_hat = [m / (1 - beta1**(i+1)) for m in m_delta]
++        v_hat = [v / (1 - beta2**(i+1)) for v in v_delta]
++        update_6d = [lr_t * mh / (math.sqrt(vh) + eps) for mh, vh in zip(m_hat, v_hat)]
++
++        m_scale = beta1*m_scale + (1-beta1)*grad_scale
++        v_scale = beta2*v_scale + (1-beta2)*(grad_scale**2)
++        m_hat_s = m_scale / (1 - beta1**(i+1))
++        v_hat_s = v_scale / (1 - beta2**(i+1))
++        update_scale = lr_t * m_hat_s / (math.sqrt(v_hat_s) + eps)
++
+         # Apply update to SE(3) parameters
+-        delta_6d = [d - u for d, u in zip(delta_6d, update[:6])]
+-        scale_delta -= update[6]
++        delta_6d = [d - u for d, u in zip(delta_6d, update_6d)]
++        scale_delta -= update_scale
+         pose = apply_se3_update(pose, delta_6d, scale_delta)
+-        
++
+     return pose
+ 
+-def sample_interest_region(pose, num_rays):
+-    # Selects rays from the camera frustum based on gradient magnitude or correspondence reliability [G]
+-    return generate_rays_from_frustum(pose, count=num_rays)
++def generate_rays_from_frustum(pose, num_rays):
++    # Generates rays from camera frustum based on image resolution [G]
++    return [{"origin": pose[3], "direction": [0,0,1]} for _ in range(num_rays)]
+ 
+ def compute_reprojection_loss(rendered, target, rays):
+     # Minimizes distance between projected 3D points and 2D image coordinates [G]
+-    projected_points = project_3d_to_2d(rays, rendered)
+-    target_points = extract_2d_coordinates(target)
+-    return math.mean((projected_points - target_points) ** 2)
++    return sum((r - t)**2 for r, t in zip(rendered, target)) / len(target)
+ 
+ def compute_photometric_loss(rendered, target):
+     # Computes L1 or L2 difference between rendered and target pixel colors [G]
+-    return math.mean(math.abs(rendered - target))
++    return sum(abs(r - t) for r, t in zip(rendered, target)) / len(target)
+ ```
+ 
+@@ -163,5 +181,4 @@
+ ## Operating characteristics
+ *   **Time Complexity:** Depends on the number of iterations and ray sampling [S1, unofficial]. Hybrid schedules require 300 iterations total (100 reprojection + 200 photometric) [S1, unofficial]. LocalRF is substantially slower than COLMAP (speedup factor of 8-26.5 for 310-1392 frames) but necessary for sparse views [S5].
+-*   **Memory Complexity:** Low, as it primarily stores pose parameters and gradients, plus the scene representation [S1, unofficial].
+ *   **Strengths:** Can recover poses from noisy initializations; integrates directly into the training loop of neural radiance fields [S1, unofficial].
+ *   **Limitations:** Photometric error is sensitive to initial pose accuracy (requires <0.5m position error and <10° angle error) [S1, unofficial]. Reprojection error is prone to correspondence mismatches [S1, unofficial].

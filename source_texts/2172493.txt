@@ -1,0 +1,706 @@
+super repo for rocm libraries. Contribute to ROCm/rocm-libraries development by creating an account on GitHub.
+
+fix(hipblaslt): keep CHECK_NUMERICS atomics in device memory by jinchen62 · Pull Request #16099 · ROCm/rocm-libraries · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+jinchen62
+commented
+Nov 17, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+JIRA ID : ROCM-30523
+Motivation
+When HIPBLASLT_CHECK_NUMERICS is set, a small GPU kernel scans each matmul's output for NaN values, and the first thread to find one records that matmul's call number in a 4-byte flag with an atomic compare-and-swap. With HIPBLASLT_CHECK_NUMERICS_STOP_ON_FIRST=1, the flag lived in host memory mapped into the GPU (hipHostMallocMapped), so the compare-and-swap crossed PCIe as an atomic operation (AtomicOp), which completes only if the root port above the GPU supports it.
+On the workstation where this was found, which has 2× Radeon Pro W7900, GPU 1 sits in an Intel chipset (PCH) x4 slot whose root port does not (lspci on 00:1c.4: AtomicOpsCap: Routing- 32bit- 64bit- 128bitCAS-). There the flag still reads 0 after a device synchronize, hipblasLtCheckNumericsDrain() returns 0 instead of the first NaN's call number, and the two STOP_ON_FIRST sub-cases of pre_checkin_aux_check_numerics_gemm_f16_r fail on that GPU only. Matmul results are not affected.
+Technical Details
+The branch carries Brad Nemanich's commit 3a8da8a from users/bnemanic/rocm-30523-check-numerics-host-flag unchanged, with current develop merged in. Two of the merges had a conflict. In handle.cpp, develop added the adaptive-SM controller setup next to a comment this change rewrites; the resolution keeps both. In check_numerics_matrix.hpp, #16324 changed how the scan kernel is launched; see the last item below. Three commits follow up on review: 10b53f0 removes the ticket number from four code comments, 0865d14 adds a regression test that fails without the fix on any GPU, and 8715a76 restores the end-to-end test's original checks.
+The flag that the scan kernel claims with the compare-and-swap is now always GPU memory (hipMalloc), so the atomic never leaves the GPU.
+Under STOP_ON_FIRST, the thread that wins the compare-and-swap also writes the call number to a separate host buffer (hipHostMallocMapped | hipHostMallocCoherent) with an ordinary store followed by __threadfence_system(). An ordinary write needs no AtomicOp support. The host's mid-run check in hipblaslt_check_numerics_scan_D, which logs "auto-drain on host peek", reads this copy.
+hipblasLtCheckNumericsDrain() and handle teardown synchronize and then read the GPU flag, so they report the first NaN in any slot. If the host copy cannot be allocated, only the mid-run check is lost, and the handle logs a warning.
+Regression test: CheckNumerics.smoke_FlagIsDeviceMemory, in the new clients/tests/src/check_numerics_flag_gtest.cpp, creates a handle with HIPBLASLT_CHECK_NUMERICS=1, with STOP_ON_FIRST off and then on. It reads the scan kernel's flag through a new test hook, hipblaslt_check_numerics_flag_for_test, added next to the other _for_test hooks in rocblaslt_auxiliary.cpp, and requires hipPointerGetAttributes to report hipMemoryTypeDevice. On develop, the STOP_ON_FIRST flag is the GPU address of the mapped host buffer, which reports host memory, so the test fails on any GPU, not only on one without AtomicOp support.
+testing_aux_check_numerics_gemm.hpp keeps develop's checks on every GPU, including exactly one "auto-drain on host peek" line under STOP_ON_FIRST. Only a comment changes: the host's mid-run check now sees the ordinary store to the host copy, not the compare-and-swap.
+docs/how-to/how-to-detect-nan.md describes the new behavior.
+Nothing changes when HIPBLASLT_CHECK_NUMERICS is unset. The exported hipblasLt* functions are unchanged; the internal scan kernel and its launch helpers take one more argument, and the library exports one more test-only function, like the existing _for_test hooks.
+fix(hipblaslt): don't fail a matmul over an error the caller left unread #16324, now in develop, launches the scan kernel through rocblaslt_launch_kernel, which returns the launch's own status. The merge d2346ce adds host_flag to that call, between d_flag and call_id, and rocblaslt_launch_kernel checks the argument list against the kernel's parameters at compile time.
+Test Plan
+The regression test is CheckNumerics.smoke_FlagIsDeviceMemory. It checks where the flag lives rather than whether a NaN report gets through, so it fails on develop on any GPU. Its name puts it in the quick tier (--gtest_filter=*smoke*), so TheRock's Multi-Arch CI, hipBLASLt's ASAN CI and Math CI's unfiltered precheckin all run it.
+The end-to-end test is pre_checkin_aux_check_numerics_gemm_f16_r, in the standard tier. TheRock's Multi-Arch CI ran only quick on this pull request's first runs but has run standard since 8715a76, so it runs this test too, as does Math CI's precheckin. It fails without the fix only on a GPU behind a root port without AtomicOp support, which no CI runner has.
+CI labels: none (default CI). The change is hipBLASLt library and GPU-kernel code that its consumers link, so no narrowing label applies. Default CI runs the standard tier, including the new smoke test and the end-to-end test, on gfx94X, gfx950 and Windows gfx110X, and hipBLASLt's ASAN CI runs the new test under host ASAN.
+Local, current branch: this branch built for gfx942, once with the fix and once with develop's flag allocation (handle.cpp, handle.h and check_numerics_matrix.hpp from develop, with this branch's hook and tests). Each runs the new test, the end-to-end test and TheRock's quick filter, compared case by case.
+Local, earlier: a library-only build of the fix, installed over the CI build of its base and run with that build's hipblaslt-test and GEMM kernels: the ticket's repro command, all aux_test cases, smoke with and without HIPBLASLT_CHECK_NUMERICS=1 and HIPBLASLT_CHECK_NUMERICS_STOP_ON_FIRST=1, and pre_checkin, compared case by case with the unmodified library.
+Failing hardware: the ticket's repro with and without the fix on both GPUs of the W7900 workstation, and a probe that repeats the old and new flag writes 20 times on each GPU.
+Test Result
+Regression test: Instinct MI300X (gfx942)
+This branch at d2346ce, built for gfx942 and run on one GPU of an 8× MI300X host (ROCm 7.2.4) with a full gfx942 kernel library from an earlier develop build. "Develop" is the same build with develop's handle.cpp, handle.h and check_numerics_matrix.hpp, so it allocates the flag as develop does but has this branch's hook and tests.
+Test
+Develop
+Fix
+CheckNumerics.smoke_FlagIsDeviceMemory
+fails: with STOP_ON_FIRST=1, attr.type is 1 (hipMemoryTypeHost); passes with it off
+passes
+pre_checkin_aux_check_numerics_gemm_f16_r
+passes
+passes
+TheRock's quick filter (3,635 cases)
+3,576 pass, 57 skipped, 2 fail
+3,577 pass, 57 skipped, 1 fails
+The new test fails on develop as expected, because the STOP_ON_FIRST flag is host memory there. The end-to-end test passes on develop on this host because MI300X supports PCIe AtomicOps, which is why it cannot serve as the regression test. In the quick filter, the new test is the only case whose result differs. The other failure, HandwrittenGroupedAlgoReuse_smoke.HostArgsInitializeRefusesAlgoForAnotherProblem, fails the same way with both libraries and with either kernel library on this host, and it passed in this pull request's earlier TheRock CI run.
+Earlier runs
+Base: TheRock CI run 44036550333, rocm-libraries 089eb15 (300 commits behind the develop merged here; of those, only #16012, #15352 and #16324 touch files this change edits: #16012 changes a gfx942-only default in handle.cpp, #15352 changes the fused all-to-all fields of the matmul descriptor in handle.h, and #16324 changes how the scan kernel is launched and adds a pending-error case to the end-to-end test). Fix: the same install with only libhipblaslt.so rebuilt from 089eb15 plus this PR's library change, before the test hook was added. Both use CI's hipblaslt-test and GEMM kernels, and that build's end-to-end test has the same checks as this branch's.
+Failing hardware: 2× Radeon Pro W7900 (gfx1100)
+The fix is confirmed on the failing workstation: without it, GPU 1 fails the ticket's repro in every run; with it, every run passes. GPU 0 passes both ways.
+GPU 0 is behind the CPU root port 00:01.0 (AtomicOpsCap: Routing+ 32bit+ 64bit+ 128bitCAS+). GPU 1 is behind the PCH root port 00:1c.4 (AtomicOpsCap: Routing- 32bit- 64bit- 128bitCAS-), and HIP reports hipDeviceAttributeHostNativeAtomicSupported = 0 for it.
+Ticket's repro, 5 runs
+Base
+Fix
+GPU 0
+5/5 pass
+5/5 pass
+GPU 1
+0/5 pass (reported = 0 instead of 3 and 4)
+5/5 pass
+The probe shows the cause directly. An atomicCAS on hipHostMalloc(Mapped) memory, as in the base, landed in 0 of 20 rounds on GPU 1 and 20 of 20 on GPU 0. This PR's pattern, an atomicCAS on hipMalloc memory followed by a plain store to the coherent host copy, landed in 20 of 20 on both. With the fix, GPU 1 also passed CI's end-to-end test, including exactly one "auto-drain on host peek" line, so the mid-run check works through the PCH root port too. Full results and lspci output: ROCM-30523.
+Hardware without the bug: 2× Radeon RX 7900 XTX (gfx1100)
+Both GPUs are on CPU root ports with PCIe atomics enabled.
+Test
+Base
+Fix
+Ticket's repro (2 gtest shards), 10 runs on each GPU
+10/10 on each GPU
+10/10 on each GPU
+All aux_test cases (40)
+40 pass
+40 pass
+smoke (1,310)
+1,243 pass, 67 skipped
+identical
+smoke with CHECK_NUMERICS and STOP_ON_FIRST, 3 runs
+1,243 pass, 67 skipped
+identical
+pre_checkin (8,532)
+8,491 pass, 41 skipped
+identical
+Per-case results are identical between base and fix. In the numerics smoke runs, both builds also reported the NaNs that two smoke tests sometimes produce from uninitialized input buffers, through both the mid-run check and handle teardown. The same commit on its original base (db2d71e) passed the same suites on 2× Radeon Pro W7900, and its compiled gfx1100 scan kernel contains one atomic, the compare-and-swap on GPU memory, plus an ordinary store to the host copy.
+Not run: the new test on gfx1100 or on a GPU without AtomicOp support. It checks the memory type of an allocation, which does not depend on the GPU or its slot.
+Submission Checklist
+Look over the contributing guidelines at https://github.com/ROCm/TheRock/blob/main/GOVERNANCE.md#pull-requests.
+Risk level
+Low (2/5): only the HIPBLASLT_CHECK_NUMERICS diagnostic path changes: where handle.cpp allocates the flag, the NaN scan kernel, its tests, and a test-only hook. Matmul kernels and results are unchanged, and nothing runs differently when the variable is unset. With checking on, each handle now allocates its 4-byte flag in GPU memory, plus a 4-byte host buffer under STOP_ON_FIRST.
+fix(hipblaslt): keep CHECK_NUMERICS atomics in device memory
+…
+3a8da8a
+```
+STOP_ON_FIRST claimed the NaN flag with atomicCAS on mapped host memory.
+That is a PCIe AtomicOp, so a GPU behind a root port without an AtomicOp
+completer never recorded the call id (ROCM-30523). Claim the flag in
+device memory and publish it to the host with a plain store.
+
+Co-authored-by: Cursor <cursoragent@cursor.com>
+```
+github-actions
+Bot
+added
+documentation
+project: hipblaslt
+labels
+Nov 17, 2026
+therock-pr-bot
+Bot
+commented
+Nov 17, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+✅ All Checks Passed — Ready for Review
+Check
+Status
+Details
+📝 PR Description
+✅ Pass
+—
+⛔ Forbidden Files
+✅ Pass
+—
+🧪 Unit Test
+✅ Pass
+—
+🔎 pre-commit
+✅ Pass
+—
+🚫 Draft PR
+🔜 To Be Enabled
+—
+🚩 Feature Flag
+🔜 To Be Enabled
+—
+📊 Code Coverage
+🔜 To Be Enabled
+—
+🤖 therock-pr-bot
+✅ Pass
+—
+🎉 All checks passed! This PR is ready for review.
+📖 Need help? See the Policy FAQ for details on every check and how to fix failures.
+🙋 Wish to Override Policy?
+therock-pr-bot
+Bot
+commented
+Nov 17, 2026
+Copy link
+Copy Markdown
+🎉 All checks passed! This PR is ready for review.
+assistant-librarian
+Bot
+added
+the
+organization: ROCm
+label
+Nov 17, 2026
+Merge remote-tracking branch 'upstream/develop' into users/jinchen62/…
+…
+fed6109
+```
+…ROCM-30523-check-numerics-host-flag
+
+handle.cpp: develop added the adaptive-SM controller setup
+(rocblaslt::adaptive_sm::Controller::create) just above the comment this
+branch rewrites for the CHECK_NUMERICS flag allocation. The resolution keeps
+develop's two lines followed by this branch's comment.
+
+Co-authored-by: Cursor <cursoragent@cursor.com>
+```
+jinchen62
+force-pushed
+the
+users/jinchen62/ROCM-30523-check-numerics-host-flag
+branch
+from
+5ab0469 to
+fed6109
+Compare
+November 17, 2026 10:18
+jinchen62
+marked this pull request as ready for review
+November 17, 2026 10:21
+jinchen62
+requested review from
+a team
+as code owners
+November 17, 2026 10:21
+codecov
+Bot
+commented
+Nov 17, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Codecov Report
+❌ Patch coverage is 60.60606% with 26 lines in your changes missing coverage. Please review.
+Files with missing lines
+Patch %
+Lines
+...lt/library/src/amd_detail/rocblaslt/src/handle.cpp
+43.18%
+21 Missing and 4 partials ⚠️
+...c/amd_detail/rocblaslt/src/rocblaslt_auxiliary.cpp
+66.67%
+0 Missing and 1 partial ⚠️
+Additional details and impacted files
+```
+@@             Coverage Diff             @@
+##           develop   #16099      +/-   ##
+===========================================
+- Coverage    78.44%   77.85%   -0.59%     
+===========================================
+  Files         2787     3110     +323     
+  Lines       553198   564747   +11549     
+  Branches     90354    90189     -165     
+===========================================
++ Hits        433923   439657    +5734     
+- Misses       86341    92241    +5900     
++ Partials     32934    32849      -85     
+```
+Flag
+Coverage Δ
+*Carryforward flag
+TensileLite-CPP
+53.43% <ø> (-2.85%)
+⬇️
+Carriedforward from 8715a76
+TensileLite-Unit
+84.19% <ø> (-0.28%)
+⬇️
+Carriedforward from 8715a76
+hipBLAS
+90.62% <ø> (ø)
+Carriedforward from 8715a76
+hipBLASLt
+70.04% <60.61%> (-0.06%)
+⬇️
+hipCUB
+80.21% <ø> (+0.12%)
+⬆️
+Carriedforward from 8715a76
+hipDNN
+87.57% <ø> (-0.42%)
+⬇️
+Carriedforward from 8715a76
+hipFFT
+42.73% <ø> (-0.08%)
+⬇️
+Carriedforward from 8715a76
+hipRAND
+76.12% <ø> (ø)
+Carriedforward from 8715a76
+hipSOLVER
+69.67% <ø> (+<0.01%)
+⬆️
+Carriedforward from 8715a76
+hipSPARSE
+87.03% <ø> (-<0.01%)
+⬇️
+Carriedforward from 8715a76
+rocALUTION
+83.02% <ø> (-0.48%)
+⬇️
+Carriedforward from 8715a76
+rocBLAS
+73.46% <ø> (+0.10%)
+⬆️
+Carriedforward from 8715a76
+rocFFT
+47.87% <ø> (-0.95%)
+⬇️
+Carriedforward from 8715a76
+rocRAND
+57.44% <ø> (-0.10%)
+⬇️
+Carriedforward from 8715a76
+rocSOLVER
+77.36% <ø> (+0.36%)
+⬆️
+Carriedforward from 8715a76
+rocSPARSE
+81.38% <ø> (-4.43%)
+⬇️
+Carriedforward from 8715a76
+rocSPARSE-unit
+78.40% <ø> (-4.24%)
+⬇️
+Carriedforward from 8715a76
+rocThrust
+93.15% <ø> (-1.99%)
+⬇️
+Carriedforward from 8715a76
+*This pull request uses carry forward flags. Click here to find out more.
+Files with missing lines
+Coverage Δ
+...il/rocblaslt/src/include/check_numerics_matrix.hpp
+89.96% <100.00%> (+<0.01%)
+⬆️
+...rary/src/amd_detail/rocblaslt/src/include/handle.h
+86.21% <ø> (-1.72%)
+⬇️
+...c/amd_detail/rocblaslt/src/rocblaslt_auxiliary.cpp
+85.39% <66.67%> (-0.11%)
+⬇️
+...lt/library/src/amd_detail/rocblaslt/src/handle.cpp
+58.89% <43.18%> (-1.26%)
+⬇️
+... and 2022 files with indirect coverage changes
+🚀 New features to boost your workflow:
+📦 JS Bundle Analysis: Save yourself from yourself by tracking and limiting bundle sizes in JS merges.
+Merge branch 'develop' into users/jinchen62/ROCM-30523-check-numerics…
+…
+3e8e6c6
+```
+…-host-flag
+```
+jinchen62
+requested review from
+bnemanich,
+talumbau and
+tony-davis
+November 19, 2026 08:01
+bnemanich
+reviewed
+Nov 19, 2026
+View reviewed changes
+Comment thread
+projects/hipblaslt/library/src/amd_detail/rocblaslt/src/include/check_numerics_matrix.hpp
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+bnemanich
+reviewed
+Nov 19, 2026
+View reviewed changes
+Comment thread
+projects/hipblaslt/library/src/amd_detail/rocblaslt/src/handle.cpp
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+bnemanich
+approved these changes
+Nov 19, 2026
+View reviewed changes
+docs(hipblaslt): drop the ticket number from CHECK_NUMERICS comments
+…
+10b53f0
+```
+Review asked to keep the issue number out of code comments. Remove it
+from the four comments that cited it, in check_numerics_matrix.hpp,
+handle.cpp, handle.h and the check-numerics test, and rewrap the
+paragraphs it sat in. The comments otherwise read the same, and no code
+changes.
+
+Co-authored-by: Cursor <cursoragent@cursor.com>
+```
+jinchen62
+enabled auto-merge (squash)
+November 19, 2026 15:14
+tony-davis
+requested changes
+Nov 19, 2026
+View reviewed changes
+tony-davis
+left a comment
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Hi Jin! This is a really well-run investigation. The lspci AtomicOps output, the probe (0 of 20 compare-and-swaps landing on the PCH-attached GPU, 20 of 20 with the new pattern) and the 0/5 to 5/5 repro make both the cause and the fix easy to believe. The design is right too. The compare-and-swap stays in device memory, which works on every GPU, and only a plain store plus __threadfence_system() crosses PCIe, which needs no AtomicOp support. I walked the drain and teardown paths: the flag never resets once STOP_ON_FIRST fires, so the host mirror can't go stale. And freeing before the device restore in the destructor is a nice fix.
+I'm requesting changes for one thing: nothing in CI fails without this fix. Every CI GPU has host atomics, so the old code passes there, and hipBLASLt's bar for a defect fix is a regression test that can catch it in shared CI. The good news is that the property that matters is visible on any GPU. A small _for_test hook returning the handle's flag, plus hipPointerGetAttributes checking it's device memory under STOP_ON_FIRST, should fail on develop on every runner. Details inline.
+I'd also like the relaxed branch in the test reconsidered (inline). Your own run shows the fix passing the strict checks on the GPU without host atomics.
+Smaller notes:
+TheRock ran the quick tier on this PR, so pre_checkin_aux_check_numerics_gemm_f16_r only runs in Math CI's precheckin. The Test Plan says otherwise.
+#16324 rewrites this same scan launch and the two conflict. Whichever lands second needs host_flag in its argument list.
+I'd describe the two hosts by hardware rather than hostname, since this is a public repo, and tick the Submission Checklist box.
+Comment thread
+projects/hipblaslt/library/src/amd_detail/rocblaslt/src/handle.cpp
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+Comment thread
+projects/hipblaslt/clients/common/include/testing_aux_check_numerics_gemm.hpp
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+tony-davis
+mentioned this pull request
+Nov 19, 2026
+fix(hipblaslt): don't fail a matmul over an error the caller left unread
+#16324
+Merged
+1 task done
+Merge remote-tracking branch 'upstream/develop' into users/jinchen62/…
+…
+a51045f
+```
+…ROCM-30523-check-numerics-host-flag
+```
+jinchen62
+added a commit
+that referenced
+this pull request
+Nov 23, 2026
+refactor(hipblaslt): check launch arguments against the kernel at com…
+…
+ff3b8cf
+```
+…pile time
+
+hipLaunchKernel takes its arguments as an untyped list of addresses, so a
+merge that dropped one, as a conflict with #16099's new host_flag parameter
+could, would still compile and hand the kernel a wrong address.
+rocblaslt_launch_kernel, in utility.hpp, converts the arguments to the
+kernel's parameter types and passes their addresses, so a missing or extra
+argument, or one that does not convert, fails to compile. It replaces the
+argument array in the numerics scan and launchPackGroupedRecords.
+
+The new grouped test now uses T/N, which has grouped solutions on gfx950 as
+well as gfx942; N/N skipped on gfx950.
+
+JIRA ID: ROCM-34628
+
+Co-authored-by: Cursor <cursoragent@cursor.com>
+```
+jinchen62
+and others
+added 2 commits
+November 23, 2026 15:27
+test(hipblaslt): check that the CHECK_NUMERICS flag is device memory
+…
+0865d14
+```
+Review asked for a test that fails without the fix in shared CI. Every CI
+GPU supports PCIe AtomicOps, so the end-to-end check-numerics test passes
+on develop wherever CI runs it. Add hipblaslt_check_numerics_flag_for_test
+next to the other test hooks in rocblaslt_auxiliary.cpp, and
+CheckNumerics.smoke_FlagIsDeviceMemory, which creates a handle with
+HIPBLASLT_CHECK_NUMERICS=1, with STOP_ON_FIRST off and on, and requires
+hipPointerGetAttributes to report the flag as device memory. Under
+STOP_ON_FIRST, develop's flag is the GPU address of a mapped host buffer
+and reports host memory, so the test fails there on any GPU. The smoke
+token puts it in the quick tier that PR CI runs.
+
+Co-authored-by: Cursor <cursoragent@cursor.com>
+```
+test(hipblaslt): keep the STOP_ON_FIRST checks strict on every GPU
+…
+8715a76
+```
+Review pointed out that the branch for GPUs without host atomics loosened
+the test where the bug was: if the store to the host copy stopped
+landing, the drain would still make the single report and the test would
+pass. That store is a plain write, which needs no PCIe AtomicOp support,
+and the fix passed develop's checks on the GPU that lacks it. Go back to
+develop's checks on every GPU, including exactly one "auto-drain on host
+peek" line. Only the comment that credited the atomicCAS for what the
+peek sees changes.
+
+Co-authored-by: Cursor <cursoragent@cursor.com>
+```
+jinchen62
+requested a review
+from a team
+as a code owner
+November 23, 2026 15:30
+jinchen62
+commented
+Nov 23, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+Thanks, Tony. Both inline points are addressed (replies in the threads): 0865d14 adds the regression test and 8715a76 restores the strict checks. On the smaller notes:
+The Test Plan now says TheRock ran the quick tier here, so pre_checkin_aux_check_numerics_gemm_f16_r runs only in Math CI's precheckin. The new test is in the quick tier, so both lanes run it.
+fix(hipblaslt): don't fail a matmul over an error the caller left unread #16324 is noted under Technical Details: whichever lands second needs &host_flag in the hipLaunchKernel argument array, between &d_flag and &call_id.
+The two hosts are described by hardware now, and the checklist box is ticked.
+I also merged current develop, which went in without conflicts.
+jinchen62
+requested a review
+from tony-davis
+November 23, 2026 15:35
+jinchen62
+added a commit
+that referenced
+this pull request
+Nov 23, 2026
+fix(hipblaslt): don't fail a matmul over an error the caller left unr…
+…
+601083f
+```
+…ead (#16324)
+
+JIRA ID : ROCM-34628
+
+## Motivation
+
+Two places in hipBLASLt checked their own kernel launch with
+`hipGetLastError()` after `hipLaunchKernelGGL`: the
+`HIPBLASLT_CHECK_NUMERICS` scan (`hipblaslt_launch_nan_kernel`) and the
+grouped-GEMM record pack in `rocblaslt_grouped_matmul`. An error stays
+in HIP's per-thread last error until something reads it, so
+`hipGetLastError()` also returns any error the caller left unread before
+calling hipBLASLt. Both sites reported that error as their own launch
+failure: the matmul returned `HIPBLAS_STATUS_INTERNAL_ERROR` although it
+ran correctly, and the caller's error was consumed.
+
+The record pack runs on every `hipblasLtMatmul` call in grouped batch
+mode (`HIPBLASLT_BATCH_MODE_GROUPED`), so that path failed with no
+environment variable involved. The numerics scan needs
+`HIPBLASLT_CHECK_NUMERICS`. This came up in the review of #16319
+(ROCM-34602), which stops tune mode from leaving such an error behind;
+this change fixes the checks that misread one.
+
+## Technical Details
+
+- Both kernels are launched through a new `rocblaslt_launch_kernel` in
+`utility.hpp`, which returns the launch's own status, instead of
+`hipLaunchKernelGGL` followed by `hipGetLastError()`. It converts the
+arguments to the kernel's parameter types and hands their addresses to
+`hipLaunchKernel`. `hipLaunchKernel` itself takes an untyped list of
+addresses, so deducing the parameters from the kernel is what keeps a
+missing or extra argument, or one that does not convert, a compile
+error.
+- That matters for #16099, which adds a `host_flag` parameter to the
+scan kernel and conflicts with this change in that call. Whichever of
+the two merges second has to pass `host_flag` between `d_flag` and
+`call_id`, and the build stops until it does.
+- The record pack goes through the same helper for both record types,
+standard and MX.
+- A launch that fails still returns `HIPBLAS_STATUS_INTERNAL_ERROR`, as
+before.
+- Tests:
+- `aux_check_numerics_gemm` (`pre_checkin`): `run_scenario` takes an
+optional `caller_error_pending`, which leaves an error the caller has
+not read (a failed `hipMalloc(SIZE_MAX)`) before each matmul and, from
+the second call on, checks that it is still there afterwards. The first
+call is not checked because looking up a kernel for its first launch
+clears the last error by itself (TensileLite's
+`SolutionAdapter::getKernel`). A new clean-run scenario uses it with
+`HIPBLASLT_CHECK_NUMERICS=2`.
+- `GroupedMatmul.smoke_CallerErrorPendingIsNotALaunchFailure`: a new
+`Case::callerErrorPending` leaves the same error before each further
+call, which reuses the launch setup, and expects the call to succeed and
+the error to remain. The case is T/N, which has grouped solutions on
+gfx950 as well as gfx942.
+
+## Test Plan
+
+On MI300X (gfx942) with ROCm 7.2.4 and the gfx942 kernel library, with
+this branch merged with develop at `8b6dd4d7e43`, built as it is and
+with develop's versions of the two library files:
+
+- The two new tests.
+- `GroupedMatmul.*` and the check-numerics tests (`*check_numerics*`,
+`*CheckNumerics*`).
+- A standalone `hipblasLtMatmul` program (f16 N/T, 2048×2048×2048, three
+calls, tuning off, `HIPBLASLT_CHECK_NUMERICS=2`) that leaves a failed
+`hipMalloc` unread before each call.
+- A build with `call_id` removed from the scan launch.
+
+## Test Result
+
+| Case | Develop | This PR |
+|---|---|---|
+| `GroupedMatmul.smoke_CallerErrorPendingIsNotALaunchFailure` | fails:
+both further calls return `HIPBLAS_STATUS_INTERNAL_ERROR` and consume
+the caller's error | passes |
+| `aux_check_numerics_gemm` | fails: the new scenario's matmul returns
+`HIPBLAS_STATUS_INTERNAL_ERROR` | passes |
+| `GroupedMatmul.*` and the check-numerics tests (33) | 19 pass, 2 fail
+(the two cases above), 12 skipped | 21 pass, 12 skipped |
+| Standalone program | calls 2 and 3 return
+`HIPBLAS_STATUS_INTERNAL_ERROR`, and the caller's error is gone | all
+calls succeed, and the caller's error is still pending after calls 2 and
+3 |
+
+- The 12 skipped cases are the bf16 N/N case and the MX cases: this
+gfx942 library has no grouped solution for them, or they are defined for
+gfx950 only. So the MX record type goes through the helper only in CI on
+gfx950.
+- With `call_id` removed from the scan launch, the build stops at the
+helper's `static_assert` ("the arguments must match the kernel's
+parameters").
+- In the standalone program, call 1 leaves no error in either build,
+because the kernel lookup for the first launch clears the last error.
+That is separate from this change.
+
+## Submission Checklist
+
+- [x] Look over the contributing guidelines at
+https://github.com/ROCm/TheRock/blob/main/GOVERNANCE.md#pull-requests.
+
+## Risk level
+
+Low (2/5): two kernel launches change how they are made and checked: the
+`HIPBLASLT_CHECK_NUMERICS` scan, and the grouped record pack that every
+`hipblasLtMatmul` in grouped batch mode runs. Their arguments are
+checked against the kernel's parameters at compile time, and the MX
+record type runs only in gfx950 CI. A launch that fails still returns
+`HIPBLAS_STATUS_INTERNAL_ERROR`.
+
+---------
+
+Co-authored-by: Cursor <cursoragent@cursor.com>
+```
+Merge remote-tracking branch 'upstream/develop' into users/jinchen62/…
+…
+d2346ce
+```
+…ROCM-30523-check-numerics-host-flag
+
+check_numerics_matrix.hpp: #16324 replaced the scan kernel's
+hipLaunchKernelGGL call with rocblaslt_launch_kernel, which returns the
+launch's own status. The resolution keeps develop's call and adds this
+branch's host_flag argument between d_flag and call_id, the kernel's
+parameter order. rocblaslt_launch_kernel checks the argument count at
+compile time.
+
+Co-authored-by: Cursor <cursoragent@cursor.com>
+```
+tony-davis
+approved these changes
+Nov 24, 2026
+View reviewed changes
+tony-davis
+left a comment
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Hi Jin! Thanks for turning this around so thoroughly. Everything from my last review is addressed, and my agent checked each item in the code at d2346ce:
+CheckNumerics.smoke_FlagIsDeviceMemory is exactly the test I was hoping for. It checks the one property the fix depends on, and your MI300X run shows it failing on develop with hipMemoryTypeHost. It also ran and passed in TheRock on gfx942, gfx950 and Windows gfx110X, and in both ASAN lanes. So the fix now has a regression test in shared CI.
+The end-to-end test is back to develop's strict checks, and the device-0 query went with the relaxed branch. TheRock now runs the standard tier here, so pre_checkin_aux_check_numerics_gemm_f16_r ran on all three archs too.
+#16324 landed with rocblaslt_launch_kernel, and your merge puts host_flag between d_flag and call_id, matching the kernel. Since that helper checks the argument list at compile time, a missed host_flag would fail to build now. I'm glad that hazard is gone for good.
+It also diffed the layer against what I reviewed on 11-19. The product code is unchanged apart from that re-indent, so my earlier read of the allocation, the mirror store and the teardown order still holds.
+Approving. Nice work on this one; I think the probe plus the memory-type test makes it a model defect fix.
+Reviewed with the ROCm PR-quality skill.
+Skill: rocm-pr-quality (base) - overlays: hipblaslt-pr-quality
+Action: review - Result: APPROVED (0 BLOCKING; 0 IMPORTANT)
+Risk: 2
+Reviewed commit: d2346cee9559c2a57abe1235beaabf60828d9998
+Attestation: c78d1bed
+Machine-checkable attestation. The digest ties this review to this PR; later commits are allowed. The reviewed commit is informational (what the review looked at).
+Hide details
+View details
+jinchen62
+merged commit a28c97c
+into
+develop
+Nov 25, 2026
+257 of 265 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+jinchen62
+deleted the
+users/jinchen62/ROCM-30523-check-numerics-host-flag
+branch
+November 25, 2026 04:48
+assistant-librarian
+Bot
+commented
+Nov 26, 2026
+Copy link
+Copy Markdown
+Contributor
+TheRock Submodule Bump Activity
+Newest first
+2026-11-26 — Included in TheRock via ROCm/TheRock#10276.
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+documentation
+organization: ROCm
+project: hipblaslt
+3 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

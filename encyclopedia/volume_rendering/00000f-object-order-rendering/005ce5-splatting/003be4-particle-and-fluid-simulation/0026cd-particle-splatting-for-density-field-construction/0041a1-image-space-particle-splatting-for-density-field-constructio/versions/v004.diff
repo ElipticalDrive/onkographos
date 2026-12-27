@@ -1,0 +1,163 @@
+--- v003.md
++++ v004.md
+@@ -10,5 +10,5 @@
+ **Inputs:**
+ - Particle positions $p_j$ and masses $m_j$ stored in a GPU vertex buffer [S1, unofficial].
+-- Camera parameters (eye position $e$, viewing direction $v$) and bounding box of the particle system [S1, unofficial].
++- Camera parameters (eye position $e$, viewing direction $v$) and the bounding box of the particle system [S1, unofficial].
+ - Kernel support radius $h$ [S1, unofficial].
+ 
+@@ -35,5 +35,5 @@
+ 1. **Initialization (Frame $f=0$):**
+    Calculate the maximum required sub-passes to sample the entire bounding box:
+-   $$ s_{max}(0) = \max_{\forall \text{rays}} \left\lceil \frac{-\lambda_{min}}{\lambda_{max} \Delta \lambda} \right\rceil $$
++   $$ s_{max}(0) = \max_{\forall \text{rays}} \frac{-\lambda_{min}}{\lambda_{max} \Delta \lambda} $$
+    [S1, unofficial].
+ 
+@@ -61,4 +61,5 @@
+      $$ \bar{\rho}(p) = \sum_{j} m_j W(|p - p_j|, h) $$
+      where $W$ is a symmetric polynomial density kernel (e.g., smooth step function) with support radius $h$ [S1, unofficial].
++   - Compute gradients for illumination: for a single particle, the gradient is the vector from $p_j$ to $p$ [S1, unofficial]. The overall gradient is the summation of weighted gradients via additive blending [S1, unofficial].
+    - The first slice is placed at $\lambda$, and subsequent slices are $\Delta\lambda$ apart [S1, unofficial].
+ 
+@@ -71,5 +72,4 @@
+    Perform direct volume rendering using ray casting on the reconstructed density slices [S1, unofficial].
+    - **Interpolation:** Interpolate between density slices within a stack for a continuous iso-surface [S1, unofficial]. Reuse one slice from the previous sub-pass to interpolate between stacks [S1, unofficial].
+-   - **Gradient Computation:** Compute gradients for illumination [S1, unofficial]. For a single particle, the gradient is the vector from $p_j$ to $p$ [S1, unofficial]. The overall gradient is the summation of weighted gradients via additive blending [S1, unofficial].
+    - **Termination:** Accumulate opacity along active rays [S1, unofficial]. Terminate rays if accumulated opacity exceeds a threshold or if the depth buffer indicates the ray is behind the bounding box [S1, unofficial].
+    - Composite the result with previous sub-passes to generate the final image [S1, unofficial].
+@@ -88,5 +88,5 @@
+ import math
+ 
+-class Texture:
++class Texture2D:
+     """Simple 2D texture container mapping pixel coordinates to values."""
+     def __init__(self, width, height):
+@@ -101,53 +101,42 @@
+         return self.data.get(coord, 0.0)
+ 
+-def initialize_frame(f, lambda_min, delta_lambda):
+-    """Calculate max sub-passes for frame f."""
+-    if f == 0:
+-        return math.ceil(-lambda_min / delta_lambda)
+-    return None
+-
+-def update_ray_positions(rays, s, lambda_min, delta_lambda, min_bound, max_bound):
+-    """Update sampling positions and check bounding box."""
+-    lambda_val = lambda_min + s * delta_lambda
+-    for ray in rays:
+-        ray.p = [ray.e[k] + lambda_val * ray.v[k] for k in range(3)]
+-        if all(min_bound[k] <= ray.p[k] <= max_bound[k] for k in range(3)):
+-            ray.active = True
+-        else:
+-            ray.active = False
+-    return rays
+-
+-def splat_particles(particles, rays, density_textures, h, kernel_func, lambda_min, delta_lambda):
+-    """Splat particle kernels into density slice textures (MRT)."""
+-    for slice_idx, texture in enumerate(density_textures):
+-        texture.clear()
+-        lambda_val = lambda_min + slice_idx * delta_lambda
+-        active_rays = [r for r in rays if r.active]
+-        for ray in active_rays:
+-            density = 0.0
+-            for particle in particles:
+-                dist = math.sqrt(sum((ray.p[k] - particle.p[k])**2 for k in range(3)))
+-                if dist < h:
+-                    density += particle.mass * kernel_func(dist, h)
+-            texture.write(ray.pixel_coord, density)
+-    return density_textures
+-
+-def compute_gradients(particles, rays, gradient_textures, h):
+-    """Compute gradients for illumination via additive blending."""
+-    for slice_idx, texture in enumerate(gradient_textures):
+-        texture.clear()
++def smooth_step_kernel(dist, h):
++    """Symmetric polynomial density kernel (smooth step) with support radius h."""
++    if dist >= h:
++        return 0.0
++    t = dist / h
++    return 1.0 - 3.0 * t * t + 2.0 * t * t * t
++
++def compute_density_and_gradient(particles, ray_pos, h):
++    """Compute density and gradient for a single sample point via additive blending."""
++    density = 0.0
++    grad = [0.0, 0.0, 0.0]
++    for p in particles:
++        diff = [ray_pos[k] - p.pos[k] for k in range(3)]
++        dist = math.sqrt(sum(d * d for d in diff))
++        if dist < h:
++            w = smooth_step_kernel(dist, h)
++            density += p.mass * w
++            grad = [grad[k] + diff[k] * p.mass for k in range(3)]
++    return density, grad
++
++def splat_and_compute_slices(particles, rays, density_tex, grad_tex, h, lambda_min, delta_lambda, s_max, min_bound, max_bound):
++    """Update ray positions, check bounds, and splat density/gradient into MRTs."""
++    for s in range(s_max):
++        lambda_val = lambda_min + s * delta_lambda
++        for ray in rays:
++            ray.pos = [ray.eye[k] + lambda_val * ray.dir[k] for k in range(3)]
++            ray.active = all(min_bound[k] <= ray.pos[k] <= max_bound[k] for k in range(3))
++        if not any(r.active for r in rays):
++            break
+         for ray in rays:
+             if ray.active:
+-                grad = [0.0, 0.0, 0.0]
+-                for particle in particles:
+-                    dist = math.sqrt(sum((ray.p[k] - particle.p[k])**2 for k in range(3)))
+-                    if dist < h:
+-                        vec = [ray.p[k] - particle.p[k] for k in range(3)]
+-                        grad = [grad[k] + vec[k] * particle.mass for k in range(3)]
+-                texture.write(ray.pixel_coord, grad)
+-    return gradient_textures
+-
+-def ray_cast_and_composite(density_textures, gradient_textures, rays, threshold):
+-    """Direct volume rendering and compositing across slices."""
++                d, g = compute_density_and_gradient(particles, ray.pos, h)
++                density_tex[s].write(ray.coord, d)
++                grad_tex[s].write(ray.coord, g)
++    return density_tex, grad_tex
++
++def ray_cast_and_composite(density_tex, grad_tex, rays, threshold):
++    """Direct volume rendering with interpolation between slices."""
+     final_image = {}
+     for ray in rays:
+@@ -156,9 +145,12 @@
+         accumulated_opacity = 0.0
+         color = [0.0, 0.0, 0.0]
+-        for slice_idx, density_texture in enumerate(density_textures):
+-            density = density_texture.read(ray.pixel_coord)
+-            gradient = gradient_textures[slice_idx].read(ray.pixel_coord)
+-            opacity_contribution = 1.0 - math.exp(-density)
+-            # [G] Standard lighting model (e.g., Phong) applied to gradient and opacity
++        for s in range(len(density_tex) - 1):
++            d0 = density_tex[s].read(ray.coord)
++            d1 = density_tex[s + 1].read(ray.coord)
++            # Linear interpolation between consecutive slices
++            density_interp = d0 + (d1 - d0) * 0.5
++            opacity_contribution = 1.0 - math.exp(-density_interp)
++            # [G] Standard diffuse lighting approximation using interpolated gradient magnitude
++            grad_mag = math.sqrt(sum(g * g for g in grad_tex[s].read(ray.coord)))
+             color_contribution = [opacity_contribution * 0.8, opacity_contribution * 0.8, opacity_contribution * 0.8]
+             color = [color[k] + color_contribution[k] * (1.0 - accumulated_opacity) for k in range(3)]
+@@ -166,10 +158,10 @@
+             if accumulated_opacity > threshold:
+                 break
+-        final_image[ray.pixel_coord] = color
++        final_image[ray.coord] = color
+     return final_image
+ 
+ def adjust_sub_passes(query_results, current_max_sub_passes, initial_max_sub_passes):
+     """Adaptive adjustment of sub-pass count for next frame."""
+-    threshold = 10 # [G] Source does not specify exact threshold value
++    threshold = 10  # [G] Source does not specify exact threshold value
+     for sub_pass_idx, count in query_results:
+         if count < threshold:
+@@ -189,5 +181,5 @@
+ - **Time Complexity:**
+   - Sorting particles: $O(n)$ with Radix Sort on GPU (CUDA) for all slices, or $O(m \log(n))$ for $m$ slices using parallel reduction [S1, unofficial].
+-  - Splatting: Proportional to the number of active particles and pixels [S1, unofficial].
++  - Splatting: Evaluates density by projecting particle kernel footprints into the image buffer per active pixel [S1, unofficial].
+   - Ray Casting: Proportional to the number of active rays and slices [S1, unofficial].
+ - **Memory Complexity:**

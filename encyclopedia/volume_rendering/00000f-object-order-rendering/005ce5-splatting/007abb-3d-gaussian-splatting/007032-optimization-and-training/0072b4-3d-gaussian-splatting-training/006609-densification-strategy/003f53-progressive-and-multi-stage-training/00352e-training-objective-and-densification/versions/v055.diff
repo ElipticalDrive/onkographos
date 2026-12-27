@@ -1,0 +1,434 @@
+--- v054.md
++++ v055.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-This method defines the optimization objective and densification strategy for **MeshGS** [S1], a variant of 3D Gaussian Splatting that aligns primitives with an explicit mesh surface. It solves the problem of Gaussian splats drifting away from geometry or expanding excessively in unconstrained regions by introducing a projection loss and scale regularization for "tightly-bound" splats. It differs from standard 3DGS [22] by partitioning splats into tightly-bound ($G^t$) and loosely-bound ($G^l$) sets, applying mesh-aware constraints only to $G^t$, while retaining the original gradient-based densification for $G^l$.
++This method defines the loss function and densification strategy for **MeshGS** (Adaptive Mesh-Aligned Gaussian Splatting), a technique that integrates explicit mesh geometry into the 3D Gaussian Splatting optimization pipeline [S1]. It solves the problem of Gaussian primitives drifting away from the underlying surface geometry during standard differentiable rendering training [S1]. Unlike standard 3D Gaussian Splatting which relies solely on image reconstruction loss, this method introduces mesh-aligned constraints (normal consistency, scale regularization, and projection loss) to keep a subset of "tightly-bound" Gaussians anchored to the mesh, while allowing "loosely-bound" Gaussians to follow standard densification rules [S1].
+ 
+ ## How it works
+@@ -10,259 +10,206 @@
+ ### Inputs and Outputs
+ **Inputs:**
+-*   A set of Gaussian splats $G$, partitioned into tightly-bound splats $G^t$ and loosely-bound splats $G^l$.
+-*   A mesh $M$ consisting of faces $F$, where each face $f_j$ has vertices $v_i$ and a normal $n_f$.
+-*   Camera poses and intrinsics for the input views.
+-*   Ground truth images $I_i$ and rendered images $\hat{I}_i$.
++*   Current set of Gaussian primitives $G$, partitioned into tightly-bound splats $G^t$ and loosely-bound splats $G^l$ [S1].
++*   A mesh representation $M$ consisting of faces $F$ and vertices $V$ [S1].
++*   Camera parameters and ground truth images $I_i$ [S1].
++*   Hyperparameters: $\lambda_{img}=0.001$, $\lambda_{nc}=0.1$, $\lambda_{min}=0.1$, $\lambda_{max}=10$, $\lambda_{proj}=50$, threshold $\rho=0.1$, distance threshold $d_{th}=0.01$ [S1].
+ 
+ **Outputs:**
+-*   Updated Gaussian parameters (position $P$, covariance/scale $S$, rotation $R$, opacity $\alpha$, spherical harmonics coefficients).
+-*   Updated partition of $G^t$ and $G^l$ based on distance to the mesh.
++*   Updated Gaussian attributes (position, scale, rotation, opacity, SH coefficients) after gradient descent [S1].
++*   Updated partition of $G$ into $G^t$ and $G^l$ based on distance to mesh [S1].
+ 
+ ### Data Structures
+-*   **Gaussian Splat $i$**:
++*   **Gaussian Primitive $i$**:
+     *   $P_i \in \mathbb{R}^3$: Center position.
+-    *   $S_i \in \mathbb{R}^3$: Scale parameters (log-space or linear, applied as diagonal scaling in local frame).
+-    *   $R_i \in \mathbb{R}^{3 \times 3}$: Rotation matrix (from quaternion).
+-    *   $\alpha_i \in [0, 1]$: Opacity.
+-    *   $c_i$: Spherical Harmonics coefficients.
+-*   **Mesh Face $f_j$**:
+-    *   Vertices $v_{j,0}, v_{j,1}, v_{j,2} \in \mathbb{R}^3$.
+-    *   Normal $n_f \in \mathbb{R}^3$ (unit vector).
+-
+-### Parameters
+-*   $\lambda_{img} = 0.001$: Weight for SSIM component in image loss [S1].
+-*   $\lambda_{nc} = 0.1$: Weight for normal consistency loss [S1].
+-*   $\lambda_{min} = 0.1$: Weight for minimum scale regularization [S1].
+-*   $\lambda_{max} = 10$: Weight for maximum scale regularization [S1].
+-*   $\lambda_{proj} = 50$: Weight for projection loss [S1].
+-*   $\rho = 0.1$: Threshold for maximum scale regularization [S1].
+-*   $d_{th} = 0.01$: Distance threshold to classify splats as tightly-bound vs. loosely-bound [S1].
+-*   Split scale factor: $1.6$ [S1].
+-*   Total iterations: $30,000$ [S1].
++    *   $S_i = (s_1, s_2, s_3) \in \mathbb{R}^3$: Scale parameters (log-space or linear, source implies linear for min/max operations) [S1].
++    *   $R_i \in \mathbb{R}^{3 \times 3}$: Rotation matrix (or quaternion) [S1].
++    *   $n_i \in \mathbb{R}^3$: Estimated normal vector [S1].
++*   **Mesh Face $j$**:
++    *   $v_j \in \mathbb{R}^3$: Vertex (or centroid, source uses $v_i$ in formula but context implies face reference) [S1].
++    *   $f_j \in \mathbb{R}^3$: Face normal vector [S1].
+ 
+ ### Method Steps
+ 
+-1.  **Classification**: For each Gaussian $i$, calculate the distance to the nearest point on the mesh surface. If distance $\le d_{th}$, classify as tightly-bound ($i \in G^t$); otherwise, classify as loosely-bound ($i \in G^l$) [S1].
+-
+-2.  **Loss Calculation**: Compute the total loss $L$ as the sum of image, normal consistency, scale regularization, and projection losses [S1].
+-
+-    *   **Image Loss** $L_{img}$:
+-        $$L_{img} = (1-\lambda_{img})L_{1}(\hat{I}_{i},I_{i}) + \lambda_{img}SSIM(\hat{I}_{i}, I_{i})$$
+-        Where $L_1$ is the L1 loss and $SSIM$ is the Structural Similarity Index [S1].
+-
+-    *   **Normal Consistency Loss** $L_{nc}$:
+-        First, estimate the normal $n_i$ for each tightly-bound Gaussian $i$. Identify the axis corresponding to the minimum scale parameter in $S_i$. Apply the rotation matrix $R_i$ to this axis vector to obtain the world-space normal $n_i$. Then:
+-        $$L_{nc} = \sum_{i \in G^t, f \in F} (1 - n_{i} \cdot n_{f})$$
+-        Where the sum is over tightly-bound splats and their corresponding mesh faces $f$ (typically the closest face) [S1].
+-
+-    *   **Scale Regularization Loss** $L_{scale}$:
+-        For each tightly-bound Gaussian $i$ with scale parameters $S_i = (s_1, s_2, s_3)$:
+-        $$L_{scale} = \sum_{i \in G^t} \left( \lambda_{min}|\min(s_{1}, s_{2}, s_{3})| + \lambda_{max}|\max(s_{1}, s_{2}, s_{3}) - \rho | \right)$$
+-        This suppresses excessive expansion in the direction perpendicular to the mesh (min scale) and caps the in-plane scale (max scale) at $\rho$ [S1].
+-
+-    *   **Projection Loss** $L_{proj}$:
+-        Project the Gaussian center $P_i$ to the closest point $s_i$ on the mesh surface. For a face $f_j$ with normal $n_f$ and a vertex $v_i$ on that face:
+-        $$s_{i} = P_{i} + ((P_{i} - v_{i}) \cdot n_{f}) \cdot n_{f}$$
+-        $$L_{proj} = \sum_{i \in G^t} \| s_{i} - P_{i} \| _{2}$$
+-        This ensures tightly-bound splats remain close to the mesh surface [S1].
+-
+-    *   **Total Loss**:
+-        $$L = L_{img} + \lambda_{nc} L_{nc} + L_{scale} + \lambda_{proj} L_{proj}$$
+-        Note: $L_{img}$ is computed for all splats, while $L_{nc}, L_{scale}, L_{proj}$ are computed only for $G^t$ [S1].
+-
+-3.  **Optimization**: Perform gradient descent on $L$ to update Gaussian parameters [S1].
+-
+-4.  **Densification**:
+-    *   **Loosely-bound splats ($G^l$)**: Apply the original 3DGS densification strategy (clone/split based on gradient magnitude and opacity) [S1].
+-    *   **Tightly-bound splats ($G^t$)**:
+-        *   Identify the mesh triangle closest to the splat.
+-        *   **Cloning**: Sample a new point from the triangle surface. Copy the position, rotation, opacity, and SH coefficients from the parent splat to the new splat. Initialize the new splat at the sampled point [S1].
+-        *   **Splitting**: Sample a new point from the triangle surface. Create two new splats. Initialize their positions at the sampled point. Divide the parent's scale parameters by $1.6$ for the new splats. Copy other attributes (rotation, opacity, SH) from the parent [S1].
++1.  **Partitioning**: Classify each Gaussian $i$ into $G^t$ or $G^l$ based on its distance to the mesh surface. If the distance is less than $d_{th}=0.01$, it is tightly-bound ($G^t$); otherwise, it is loosely-bound ($G^l$) [S1].
++2.  **Rendering**: Render the image $\hat{I}_i$ from the current Gaussian set using standard differentiable splatting [S1].
++3.  **Loss Computation**: Calculate the total loss $L$ as the sum of image loss, normal consistency loss, scale regularization loss, and projection loss [S1]:
++    $$ L = L_{img} + \lambda_{nc} L_{nc} + L_{scale} + \lambda_{proj} L_{proj} $$
++4.  **Gradient Update**: Perform gradient descent on the Gaussian parameters using $L$ [S1].
++5.  **Densification**:
++    *   For $G^l$: Apply the standard 3DGS densification strategy (clone/split based on position gradients) [S1].
++    *   For $G^t$: Apply mesh-aligned densification. Identify the closest mesh triangle to the Gaussian. Perform cloning or splitting by sampling new points from that triangle to initialize new Gaussians [S1].
++        *   **Cloning**: Copy additional attributes (opacity, SH coefficients, etc.) from the parent to the child [S1].
++        *   **Splitting**: Divide the scale of the parent by a factor of 1.6 to initialize the children [S1].
++
++### Formulas
++
++**Image Loss** [S1]:
++$$ L_{img} = (1-\lambda_{img})L_{1}(\hat{I}_{i},I_{i}) + \lambda_{img}SSIM(\hat{I}_{i}, I_{i}) $$
++Where $\hat{I}_i$ is the rendered image, $I_i$ is the ground truth image, and $\lambda_{img}$ is the SSIM weight.
++
++**Normal Consistency Loss** [S1]:
++$$ L_{nc} = \sum_{i \in G^{t},f \in F} (1 - n_{i} \cdot n_{f}) $$
++Where $n_i$ is the estimated normal of the tightly-bound Gaussian and $n_f$ is the normal of the corresponding mesh face.
++
++**Scale Regularization Loss** [S1]:
++$$ L_{scale} = \sum_{i \in G^{t}}(\lambda_{min}|\text{min}(s_{1}, s_{2}, s_{3})| + \lambda_{max}|\text{max}(s_{1}, s_{2}, s_{3}) - \rho|) $$
++Where $S_i = (s_1, s_2, s_3)$ are the scale parameters, $\lambda_{min}$ and $\lambda_{max}$ are weights, and $\rho$ is the target maximum scale threshold.
++
++**Projection Loss** [S1]:
++$$ s_{i} = P_{i} + ((P_{i} - v_{i}) \cdot f_{j}) \cdot f_{j} $$
++$$ L_{proj} = \sum_{i \in G^{t}}\parallel s_{i} - P_{i} \parallel _{2} $$
++Where $s_i$ is the projection of the Gaussian center $P_i$ onto the mesh surface defined by vertex $v_i$ and face normal $f_j$. Note: The source formula for $s_i$ appears to project onto the plane of the face rather than the closest point on the triangle surface, but the loss minimizes the distance to this projection [S1].
++
++**Normal Estimation** [S1]:
++To estimate $n_i$ for a tightly-bound Gaussian:
++1.  Identify the axis corresponding to the minimum scale value in $S_i$.
++2.  Apply the rotation matrix $R_i$ to this axis vector to transform it into world coordinates.
+ 
+ ### Pseudocode
+ 
+ ```python
+-def compute_loss_and_densify(Gaussians, Mesh, Images, Cameras, Iteration):
+-    """
+-    Computes the total loss and performs densification for MeshGS.
+-    
+-    Args:
+-        Gaussians: List of Gaussian objects with attributes P, S, R, alpha, SH.
+-        Mesh: Mesh object with faces (vertices, normals).
+-        Images: List of ground truth images.
+-        Cameras: List of camera parameters.
+-        Iteration: Current training iteration.
+-        
+-    Returns:
+-        Loss value, updated Gaussians.
+-    """
+-    
+-    # 1. Classify Splats
++def meshgs_training_step(gaussians, mesh, images, cameras, hyperparams):
++    """
++    One step of MeshGS training.
++    gaussians: List of Gaussian primitives with attributes P, S, R, opacity, SH.
++    mesh: Mesh object with faces F (normals, vertices).
++    images: Ground truth images.
++    cameras: Camera parameters.
++    hyperparams: Dict containing lambda_img, lambda_nc, lambda_min, lambda_max, 
++                 lambda_proj, rho, d_th.
++    """
++    
++    # 1. Partition Gaussians
+     G_tight = []
+     G_loose = []
+-    for g in Gaussians:
+-        dist = distance_to_mesh(g.P, Mesh)
+-        if dist <= 0.01: # d_th
++    
++    for g in gaussians:
++        # Calculate distance to mesh surface
++        dist = distance_to_mesh(g.P, mesh)
++        if dist < hyperparams['d_th']:
+             G_tight.append(g)
+         else:
+             G_loose.append(g)
+             
+-    # 2. Render Images
+-    Rendered_Images = []
+-    for cam in Cameras:
+-        rendered = render_gaussians(Gaussians, cam)
+-        Rendered_Images.append(rendered)
+-        
++    # 2. Render
++    rendered_images = render(gaussians, cameras)
++    
+     # 3. Compute Losses
+-    L_img = 0.0
+-    L_nc = 0.0
+-    L_scale = 0.0
+-    L_proj = 0.0
+-    
+-    # Image Loss (all splats)
+-    for rendered, gt in zip(Rendered_Images, Images):
+-        l1 = L1_loss(rendered, gt)
+-        ssim = SSIM_loss(rendered, gt)
+-        L_img += (1 - 0.001) * l1 + 0.001 * ssim # lambda_img = 0.001
+-        
+-    # Normal Consistency, Scale, Projection Loss (tight splats only)
+-    for g in G_tight:
+-        # Estimate normal: min scale axis rotated to world space
+-        min_scale_idx = argmin(g.S) # Index of min(s1, s2, s3)
+-        local_axis = unit_vector([0,0,0])
+-        local_axis[min_scale_idx] = 1.0
+-        world_normal = g.R @ local_axis
+-        
+-        # Find closest face f for this Gaussian
+-        f = get_closest_face(g.P, Mesh)
+-        n_f = f.normal
+-        
+-        # Normal Consistency
+-        L_nc += (1.0 - dot(world_normal, n_f))
+-        
+-        # Scale Regularization
++    loss_img = compute_image_loss(rendered_images, images, hyperparams['lambda_img'])
++    
++    loss_nc = 0.0
++    for g in G_tight:
++        # Estimate normal from min scale axis
++        min_axis_idx = argmin(g.S)
++        local_normal = identity_matrix[:, min_axis_idx]
++        world_normal = g.R @ local_normal
++        
++        # Find closest mesh face normal
++        closest_face_normal = get_closest_face_normal(g.P, mesh)
++        
++        # Cosine similarity loss
++        loss_nc += (1.0 - dot(world_normal, closest_face_normal))
++        
++    loss_scale = 0.0
++    for g in G_tight:
+         s_min = min(g.S)
+         s_max = max(g.S)
+-        L_scale += 0.1 * abs(s_min) + 10.0 * abs(s_max - 0.1) # lambda_min=0.1, lambda_max=10, rho=0.1
+-        
+-        # Projection Loss
+-        # Project P to plane defined by face
+-        # s_i = P_i + ((P_i - v_i) . n_f) * n_f
+-        v_i = f.vertices[0] # Any vertex on the face
+-        proj_vec = dot(g.P - v_i, n_f)
+-        s_i = g.P + proj_vec * n_f
+-        L_proj += norm(s_i - g.P)
+-        
+-    L_total = L_img + 0.1 * L_nc + L_scale + 50.0 * L_proj # lambda_nc=0.1, lambda_proj=50
+-    
+-    # 4. Backpropagate and Update Parameters
+-    L_total.backward()
+-    Gaussians.update_parameters()
+-    
+-    # 5. Densification (every N iterations, e.g., 100)
+-    if Iteration % 100 == 0:
+-        new_gaussians = []
+-        
+-        # Process Loose Splats with standard 3DGS strategy
+-        for g in G_loose:
+-            if should_clone(g):
+-                new_g = clone_gaussian(g)
+-                new_gaussians.append(new_g)
+-            elif should_split(g):
+-                new_g1, new_g2 = split_gaussian(g, factor=1.6)
+-                new_gaussians.append(new_g1)
+-                new_gaussians.append(new_g2)
+-            else:
+-                new_gaussians.append(g)
++        loss_scale += hyperparams['lambda_min'] * abs(s_min) + \
++                      hyperparams['lambda_max'] * abs(s_max - hyperparams['rho'])
++                      
++    loss_proj = 0.0
++    for g in G_tight:
++        # Project center to mesh face plane
++        closest_face = get_closest_face(g.P, mesh)
++        v = closest_face.vertex # Or centroid, depending on mesh representation
++        n_f = closest_face.normal
++        
++        # Formula: s_i = P_i + ((P_i - v_i) . f_j) * f_j
++        # Note: This projects onto the infinite plane of the face.
++        projection = g.P + dot(g.P - v, n_f) * n_f
++        loss_proj += norm(projection - g.P)
++        
++    total_loss = loss_img + hyperparams['lambda_nc'] * loss_nc + loss_scale + hyperparams['lambda_proj'] * loss_proj
++    
++    # 4. Backpropagate and Update
++    gradients = compute_gradients(total_loss, gaussians)
++    update_gaussians(gaussians, gradients)
++    
++    # 5. Densification
++    # Loosely-bound: Standard 3DGS densification
++    G_loose = densify_loose(G_loose, gradients)
++    
++    # Tightly-bound: Mesh-aligned densification
++    G_tight = densify_tight(G_tight, mesh, hyperparams)
++    
++    # Merge back
++    gaussians = G_tight + G_loose
++    
++    return gaussians, total_loss
++
++def densify_tight(G_tight, mesh, hyperparams):
++    """
++    Clone or split tightly-bound Gaussians using mesh sampling.
++    """
++    new_gaussians = []
++    for g in G_tight:
++        # Check if densification criteria met (e.g., gradient magnitude)
++        if should_densify(g):
++            # Find closest triangle
++            triangle = get_closest_triangle(g.P, mesh)
++            
++            # Sample new position from triangle
++            new_pos = sample_point_from_triangle(triangle)
++            
++            # Create new Gaussian
++            new_g = Gaussian()
++            new_g.P = new_pos
++            
++            # Cloning: Copy attributes
++            # Splitting: Scale divided by 1.6
++            # Note: Source distinguishes cloning vs splitting but uses same sampling init.
++            # Assuming standard 3DGS logic for clone/split decision based on gradient.
++            if is_clone(g):
++                new_g.S = g.S
++                new_g.R = g.R
++                new_g.opacity = g.opacity
++                new_g.SH = g.SH
++            else: # Split
++                new_g.S = g.S / 1.6
++                new_g.R = g.R
++                new_g.opacity = g.opacity
++                new_g.SH = g.SH
+                 
+-        # Process Tight Splats with Mesh-Aligned strategy
+-        for g in G_tight:
+-            if should_clone(g):
+-                # Sample point from closest triangle
+-                p_sample = sample_point_from_triangle(get_closest_face(g.P, Mesh))
+-                new_g = clone_gaussian(g)
+-                new_g.P = p_sample
+-                new_gaussians.append(new_g)
+-            elif should_split(g):
+-                # Sample point from closest triangle
+-                p_sample = sample_point_from_triangle(get_closest_face(g.P, Mesh))
+-                # Split creates two splats with scale divided by 1.6
+-                new_g1 = split_gaussian(g, factor=1.6)
+-                new_g1.P = p_sample
+-                new_g2 = split_gaussian(g, factor=1.6)
+-                new_g2.P = p_sample
+-                new_gaussians.append(new_g1)
+-                new_gaussians.append(new_g2)
+-            else:
+-                new_gaussians.append(g)
+-                
+-        Gaussians = new_gaussians
+-        
+-    return L_total, Gaussians
+-
+-def distance_to_mesh(P, Mesh):
+-    """Returns minimum distance from point P to mesh surface."""
+-    min_dist = infinity
+-    for face in Mesh.faces:
+-        dist = point_to_triangle_distance(P, face.vertices)
+-        if dist < min_dist:
+-            min_dist = dist
+-    return min_dist
+-
+-def get_closest_face(P, Mesh):
+-    """Returns the mesh face closest to point P."""
+-    min_dist = infinity
+-    closest_face = None
+-    for face in Mesh.faces:
+-        dist = point_to_triangle_distance(P, face.vertices)
+-        if dist < min_dist:
+-            min_dist = dist
+-            closest_face = face
+-    return closest_face
+-
+-def point_to_triangle_distance(P, vertices):
+-    """Computes distance from point P to triangle defined by vertices."""
+-    # Implementation of point-triangle distance (e.g., using barycentric coordinates)
+-    # Returns distance and closest point on triangle
+-    pass
+-
+-def sample_point_from_triangle(face):
+-    """Samples a random point uniformly from the triangle."""
+-    r1 = random()
+-    r2 = random()
+-    if r1 + r2 > 1:
+-        r1 = 1 - r1
+-        r2 = 1 - r2
+-    v0, v1, v2 = face.vertices
+-    return v0 + r1 * (v1 - v0) + r2 * (v2 - v0)
++            new_gaussians.append(new_g)
++            
++    return G_tight + new_gaussians
+ ```
+ 
+ ### Edge Cases and Pitfalls
+-*   **Precision in Projection**: The projection formula assumes the face normal is correctly oriented. If the mesh normals are inconsistent, the projection direction may be inverted, pushing splats away from the surface.
+-*   **Scale Regularization**: The term $|\max(s_1, s_2, s_3) - \rho|$ can cause instability if the scale oscillates around $\rho$. The weight $\lambda_{max}=10$ is high, so care must be taken with learning rates.
+-*   **Densification Frequency**: The original 3DGS densification frequency (every 100 iterations) is assumed, but the source does not explicitly state the frequency for MeshGS. It is noted that densification happens "at every 500 training iterations" in one part of the text, but this might refer to mesh update or a specific variant. The pseudocode uses a generic `100` as a placeholder for the densification interval, which should be tuned [S1].
+-*   **Tightly-bound Classification**: The threshold $d_{th}=0.01$ is small. If the mesh is noisy or the initial Gaussians are far from the surface, few splats may be classified as tightly-bound, reducing the effect of the mesh constraints.
++*   **Projection Ambiguity**: The projection formula $s_i = P_i + ((P_i - v_i) \cdot f_j) \cdot f_j$ projects the point onto the infinite plane of the face, not necessarily the triangle surface itself. If the Gaussian is far from the triangle bounds, this may not represent the true closest point [S1].
++*   **Normal Estimation**: Estimating normals from the minimum scale axis assumes the Gaussian is flattened against the surface. If the Gaussian is not yet tightly bound or is oriented incorrectly, this normal estimate may be noisy [S1].
++*   **Scale Regularization**: The term $|\text{min}(s_1, s_2, s_3)|$ penalizes small scales, potentially preventing the Gaussians from becoming thin enough to capture fine details if $\lambda_{min}$ is too high [S1].
+ 
+ ## Subtopics
+ 
+ ### [Budget-Centered Training](9682-budget-centered-training.md)
+-Budget-Centered Training (BCT) is a training strategy for 3D Gaussian Splatting that initializes and constrains the primitive count to the "knee" of the scene's capacity floor curve ($N^*$), ensuring the model is born at the optimal size for a target quality rather than growing large and being pruned later. It differs from standard densification pipelines by replacing gradient-based pruning signals with a redundancy map ($\theta$) and by treating the primitive budget as a hard constraint during the optimization phase, thereby eliminating wasted computation on primitives that will eventually be removed.
++Budget-Centered Training (BCT) is a training strategy for 3D Gaussian Splatting that initializes and constrains the primitive count to the "knee" of the scene's capacity floor curve ($N^*$), ensuring the model is born at the optimal size for a target quality rather than growing large and being pruned later.
+ 
+ ### [Coarse-to-fine multi-resolution densification](15569-coarse-to-fine-multi-resolution-densification.md)
+-Coarse-to-fine multi-resolution densification is a training strategy for 3D Gaussian Splatting that dynamically allocates optimization iterations across different image resolutions based on the image's frequency energy density. It solves the problem of premature convergence to local optima and inefficient spatial diffusion caused by applying full-resolution supervision during the early global spread phase. Unlike [Budget-Centered Training](9682-budget-centered-training.md), which manages Gaussian count via budget constraints, this method manages the resolution of supervision to decouple global coverage (split operations) from local refinement (clone operations).
++Coarse-to-fine multi-resolution densification is a training strategy for 3D Gaussian Splatting that dynamically allocates optimization iterations across different image resolutions based on the image's frequency energy density.
+ 
+ ## Operating characteristics
+ 
+-*   **Time Complexity**: The additional losses (normal consistency, projection) require finding the closest mesh face for each tightly-bound Gaussian. This is $O(N \cdot F)$ if brute-force, but can be optimized with spatial hashing or BVH to $O(N \log F)$. The densification step for tightly-bound splats involves triangle sampling, which is $O(1)$ per operation.
+-*   **Memory Complexity**: No significant additional memory overhead compared to standard 3DGS, except for storing the mesh structure.
+-*   **Performance**: The method is evaluated on Mip-NeRF360 and Deep Blending datasets. Training runs for 30,000 iterations [S1]. The high weight on projection loss ($\lambda_{proj}=50$) ensures tight alignment but may require careful tuning of the learning rate to avoid divergence.
+-*   **Strengths**: Produces high-quality rendering by enforcing geometric consistency with the mesh. Prevents "floating" artifacts common in unconstrained 3DGS.
+-*   **Limitations**: Dependent on the quality of the input mesh. If the mesh is inaccurate or incomplete, the tightly-bound splats will be constrained to incorrect geometry. The method does not handle dynamic scenes or non-rigid deformation natively.
++*   **Time Complexity**: The addition of mesh proximity queries for every Gaussian in $G^t$ at every step increases computational overhead compared to standard 3DGS. The projection and normal consistency losses require additional per-Gaussian operations [S1].
++*   **Memory Complexity**: No significant additional memory overhead beyond storing the mesh and the partition flags for $G^t$ and $G^l$ [S1].
++*   **Performance**: The method is trained for 30,000 iterations [S1]. It is designed for high-quality rendering on large-scale scenes (Mip-NeRF360, Deep Blending) where explicit mesh geometry is available or extracted [S1].
++*   **Strengths**: Prevents Gaussian drift from the surface, ensuring better geometry alignment and potentially higher fidelity in texture and shape reconstruction compared to unconstrained 3DGS [S1].
++*   **Limitations**: Relies on the quality of the input mesh. If the mesh is noisy or incomplete, the tightly-bound constraints may force Gaussians into incorrect positions [S1].
+ 
+ ## Background
+ 
+-*   **Origin**: MeshGS (Adaptive Mesh-Aligned Gaussian Splatting for High-Quality Rendering) was proposed in 2024 [S1]. It builds upon the original 3D Gaussian Splatting [22] and SuGaR [13], which also bind Gaussians to meshes.
+-*   **History**: The method addresses the limitation of standard 3DGS where Gaussians can drift away from the surface, and SuGaR which may not fully exploit the mesh geometry for densification. MeshGS introduces a hybrid approach, treating tightly-bound and loosely-bound splats differently.
+-*   **Usage**: Used for high-quality static scene reconstruction from images, particularly when an explicit mesh representation is available or can be extracted (e.g., using LTM [7]).
++*   **Origin**: This method is described in "MeshGS: Adaptive Mesh-Aligned Gaussian Splatting for High-Quality Rendering" [S1].
++*   **History**: It builds upon the original 3D Gaussian Splatting [22] and integrates concepts from mesh-based representations like SuGaR [13] and LTM [7], but introduces a specific hybrid densification strategy that distinguishes between tightly-bound and loosely-bound primitives [S1].
++*   **Usage**: Used for high-quality rendering of large-scale real-world scenes where both photorealistic appearance and geometric accuracy are required [S1].
+ 
+ ## Sources

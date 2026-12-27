@@ -1,0 +1,217 @@
+x = torch.zeros(100, device="tpu") torch.tpu.synchronize() y = torch.ones(50, device="cpu") x[0:50].copy_(y, nonblocking=True) z = kernel_that_reads_only_last_50_elements(x) In the above example, I want to overlap the copy_ with kernel_t...
+
+[feature] Some cuda-stream like API to control D2H/H2D · Issue #6216 · google-pytorch/torch_tpu · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+[feature] Some cuda-stream like API to control D2H/H2D #6216
+New issue
+Copy linkOpen activity panel
+New issue
+Copy linkOpen activity panel
+Not planned
+Not planned
+[feature] Some cuda-stream like API to control D2H/H2D#6216
+Copy linkOpen activity panel
+Assignees
+Labels
+staleThis issue or pull request has been inactive for 30 daysstat:awaiting-requesterstat:awaiting-reviewers
+Description
+zou3519
+opened on Nov 4, 2026
+Issue body actions
+```
+x = torch.zeros(100, device="tpu")
+torch.tpu.synchronize()
+y = torch.ones(50, device="cpu")
+x[0:50].copy_(y, nonblocking=True)
+z = kernel_that_reads_only_last_50_elements(x)
+```
+In the above example, I want to overlap the copy_ with kernel_that_reads_only_last_50_elements. My understanding is that PJRT does not let us do this due to the data dependence, and this is why Raiden/tpu-sync was invented (to use some raw PJRT APIs to work around this).
+I think I have two asks:
+Ask 1: Can we use a cuda-stream-like API to control this behavior?
+Maybe a question for the raiden folks. But I essentially want something like:
+```
+x = torch.zeros(100, device="tpu")
+torch.tpu.synchronize()
+y = torch.ones(50, device="cpu")
+
+# allow overlap of the copy and kernel_that_reads_only_last_50_elements
+with copy_stream() as s:
+   x[0:50].unsafe_copy_(y, nonblocking=True)
+   event = s.record()
+z = kernel_that_reads_only_last_50_elements(x)
+
+# for a future kernel that needs the first 50 elements, wait on the event
+with tensorcore_stream as s2:
+    tensorcore_stream.wait(event)
+    w = kernel_that_reads_only_first_50_elements(x)
+```
+This would probably make it easier to do things in sglang-torchtpu. The main activity there is we're using raiden to read/write into pages of the kv cache and kernels are read/write from it. Instead of reusing the GPU safety code (which uses streams and events to make sure these things don't collide), we instead implement some tpu-specific fencing (keeping track of the pages we're reading/writing to on CPU) and trying to avoid reading/writing based on this list of pages.
+Ask 2: Can we just bring the unsafe copy behavior to torchtpu by default?
+It's a little surprising to me, coming from cuda, that the pjrt behavior would serialize the copy_ and kernel_that_reads_only_last_50_elements.
+👍React with 👍1Reacted by albanD
+Comments
+PreviewSort comments: Oldest
+github-actions
+added
+stat:awaiting-assignee
+on Nov 4, 2026
+ghpvnist
+assigned
+benawilson
+on Nov 4, 2026
+ghpvnist
+added
+stat:awaiting-reviewers
+and removed
+stat:awaiting-assignee
+on Nov 4, 2026
+benawilson commented on Nov 5, 2026
+benawilson
+on Nov 5, 2026
+Contributor
+More actions
+This is unlikely to be possible for two reasons: 1) The fact that TorchTPU "inplace writes" are actually donated out-of-place updates, and 2) the physical strucuture of TPU registers
+When you do tensor[slice_bounds].copy_(values), the computation actually is computed using a StableHLO mechanism called dynamic_update_slice. This computes an entirely new buffer for the entirety of tensor, where the bounds of the slice are updated by values and anything out of bounds is a passthrough. We (usually) are able to donate the input into the copy_ computation to avoid memory increase, with (usually) results in the functional code being written in-place, but from the PjRt side the result is a new buffer each time and concurrent reads and writes are not permitted.
+So in your code, what's going to happen here is:
+We start a nonblocking copy of y to TPU into a new, 50-element TPU buffer; call it y_tpu
+We mark the old value of x = torch.zeros(100, device="tpu") as donated
+We schedule the construction of a new value of x, essentially the same as x = torch.cat(y_tpu, x[50:]), to begin as soon as y_tpu is available
+z = kernel_that_reads_only_last_50_elements(x) will then try to read the new value of x at indexes 50:; this will have the same values as the pre-copy x but will not in fact be the same x.
+Depending on the order that streams are scheduled, which is not guaranteed, one of two things would happen:
+If copy_stream is scheduled before the outer-scoped stream, then z = kernel_that_reads_only_last_50_elements(x) will be enqueued after it, but the TPU execution will pause until the copy_ fully completes so that it knows the new x is safe to read. This is valid but does not give you the overlap you're looking for.
+If the outer-scope stream is scheduled before copy_stream, then we would error; z was created after the copy_ and therefore expects to read the post-copy value of x, but that will not be constructed until later.
+This is also probably never going to work with the physical reality of the TPU architecture. Unlike a CPU or CUDA buffer, which supports random-access read-write through pointer offsets, TPU memory is laid out in large, two-dimensional tiles.
+In your example, an f32[100] buffer would not be enough to fill an entire VMEM register; the size varies by generation but is at least going to be f32[8, 128], so it wouldn't even fill up the first row. Because the register is loaded and unloaded into the MXU as a unit, that means it is physically impossible to read half of it while the other half is being written to.
+The recommendation for performance here would be; if the lower and upper halves of x are being read and written to separately, then treat them as separate tensors. Achieving overlap then becomes trivial:
+```
+x_high = torch.zeros(50, device="tpu")
+torch.tpu.synchronize()
+y = torch.ones(50, device="cpu")
+
+with copy_stream() as s:
+   x_low = y.to("tpu", non_blocking=True)
+   event = s.record()
+z = kernel_that_reads_only_last_50_elements(x_high)
+
+with tensorcore_stream as s2:
+    tensorcore_stream.wait(event)
+    w = kernel_that_reads_only_first_50_elements(x_low)
+```
+github-actions
+added
+stat:awaiting-requester
+on Nov 5, 2026
+zou3519 commented on Nov 5, 2026
+zou3519
+on Nov 5, 2026
+Author
+More actions
+@benawilson in reality the example is more complicated, there is a set of indices that we're writing to and reading to (not necessarily the first/last 50 elements).
+So something like the following:
+```
+x = torch.zeros(100, device="tpu")
+y = torch.ones(50, device="cpu")
+# we guarantee that indices don't overlap somewhere else
+read_idx = torch.tensor([0, 1, 3, 4, 10, 11, ...])
+write_idx = torch.tensor([2, 5, 6, 7, 8, 9, 20, ...])
+
+# I want these two to run at the same time
+x.index_put_(write_idx, y)
+z = kernel(x, read_idx)
+```
+github-actions
+added
+stat:awaiting-assignee
+and removed
+stat:awaiting-requester
+on Nov 5, 2026
+benawilson commented on Nov 5, 2026
+benawilson
+on Nov 5, 2026
+Contributor
+More actions
+@zou3519 Yeah that looks like a nearly-impossible ask for a TPU; trying to read indexes 1, 3 while writing to index 2 when all of 1, 2, 3 live within the same VMEM tile seems intractable on TPU hardware.
+Your best bet there is to use something like torch.gather to produce a disjoint copy of only the values you need to read, so that the write can then overwrite the entire original buffer at once at the same time that you apply compute logic to the gathered read.
+github-actions
+added
+stat:awaiting-requester
+and removed
+stat:awaiting-assignee
+on Nov 5, 2026
+albanD commented on Nov 5, 2026
+albanD
+on Nov 5, 2026
+More actions
+I'm not sure I follow the VMEM argument here.
+In particular, my read is that VMEM here is just the staging used by the reader. While the writer would be writing to HBM. The VMEM would indeed contain stale data, but since we guarantee that we don't read them, that's fine.
+Right?
+benawilson commented on Nov 5, 2026
+benawilson
+on Nov 5, 2026
+Contributor
+More actions
+While the writer would be writing to HBM
+The writer would be executing a computation; stablehlo.dynamic_update_slice (which is the merge-into operation we currently use) produces a new handle object (PjRtBuffer) which may, internally, alias the original HBM; but even that is a level of abstraction that PjRt does not generally want users to pierce. Each computation reads zero or more PjRtBuffers and returns one or more new PjRtBuffers; that's as far as the system generally wants callers to reason about. This means that if a kernel is reading a buffer, it's assumed to be reading the entire buffer, and nothing else can modify it until it's done.
+The idea of using VMEM as an intentionally stale cache would require exercising a level of timing control that StableHLO doesn't do. There's also much less VMEM than HBM available, so you would somehow need to manage the timing of when each tile is read to VMEM for staging, otherwise you might try to read a tile that is being fully overwritten. At that point, doing that level of memory-aware timing control requires something like a Pallas kernel which does expose these lower-level tools and control.
+albanD commented on Nov 5, 2026
+albanD
+on Nov 5, 2026
+More actions
+Each computation reads zero or more PjRtBuffers and returns one or more new PjRtBuffers; that's as far as the system generally wants callers to reason about. This means that if a kernel is reading a buffer, it's assumed to be reading the entire buffer, and nothing else can modify it until it's done.
+Thanks for the clarification on this. That makes sense. My question is going a bit beyond that programming model :D Or torturing it because we can do safe things without it knowing.
+The idea of using VMEM as an intentionally stale cache would require exercising a level of timing control that StableHLO doesn't do.
+What timing control are you thinking about here? Can't we just run both independently without any sync? It doesn't matter to the reader if it does the HBM->VMEM before or after the writer wrote that particular chunk?
+benawilson commented on Nov 5, 2026
+benawilson
+on Nov 5, 2026
+Contributor
+More actions
+Right now, the most unsafe things that PjRt offers are the RawBuffer API, which we have some (experimental) support for in the form of the c10d::Window interface's put() method.
+But even then, that's just doing a DMA into a preexisting PjRtBuffer as a linear write; it wouldn't give you the random-access indexing that you're looking for. It's also extremely poorly documented what the safety guarantees are. My guess is that it's not safe to try to run PjRtExecutables that rely on the PjRtBuffer at the same time that the DMA is happening, so even in the more limited x[:50].copy_ case it still might not be valid to read x, even if you're only reading x[50:].
+Basically, TorchTPU normally operates by translating lower-level, unsafe PyTorch/CUDA instructions into higher-level, safe, PjRt-friendly instructions which have the same logical output. To preserve not just the logical result, but the identical performance characteristics, requires relying on PjRt interfaces that I'm not sure exist, and may or may not ever exist given the differences in the targeted hardware.
+github-actions commented on Dec 6, 2026
+github-actionsBot
+on Dec 6, 2026 – with GitHub Actions
+More actions
+This issue has had no activity for 30 days, so it is labeled stale. If nothing changes, it will be closed in 14 days.
+Cleaning up stale issues helps us stay focused on active work. If this issue should stay open, please update it regularly with comments or pull requests.
+Commenting removes the stale label right away. Other updates clear it on the next daily run.
+github-actions
+added
+staleThis issue or pull request has been inactive for 30 days
+on Dec 6, 2026
+github-actions commented on Dec 20, 2026
+github-actionsBot
+on Dec 20, 2026 – with GitHub Actions
+More actions
+This issue is being closed because it received no activity in the past 14 days after it was labeled stale.
+It is an automated cleanup, not a rejection. If the problem persists, make a comment here and reopen the issue, or open a new issue with up-to-date details following the guidance.
+github-actions
+closed this as not plannedon Dec 20, 2026
+Sign up for free to join this conversation on GitHub. Already have an account? Sign in to comment
+Metadata
+Metadata
+Assignees
+benawilson
+Labels
+staleThis issue or pull request has been inactive for 30 daysstat:awaiting-requesterstat:awaiting-reviewers
+Type
+No type
+Fields
+Priority
+None yet
+Projects
+No projects
+Milestone
+No milestone
+Relationships
+None yet
+Development
+No branches or pull requests
+Issue actions
+Open in GitHub Copilot app
+You can’t perform that action at this time.

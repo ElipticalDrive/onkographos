@@ -1,0 +1,130 @@
+--- v002.md
++++ v003.md
+@@ -27,5 +27,5 @@
+ 
+ 1.  **Generate Camera Poses:**
+-    Calculate spherical camera poses for $N_{\text{frames}}$. The number of poses in theta ($N_\theta$) and phi ($N_\phi$) directions is determined by the angular ranges and a constraint of at least 1 frame per degree [S1, unofficial]:
++    Calculate spherical camera poses for $N_{\text{frames}}$ [S2, unofficial]. The number of poses in theta ($N_\theta$) and phi ($N_\phi$) directions is determined by the angular ranges and a constraint of at least 1 frame per degree [S1, unofficial]:
+     $$ N_\theta = \min(\lfloor \theta_{\max} - \theta_{\min} \rfloor, N_{\text{poses}}) $$
+     $$ N_\phi = \min(\lfloor \phi_{\max} - \phi_{\min} \rfloor, N_{\text{poses}}) $$
+@@ -44,5 +44,5 @@
+ 
+ 5.  **Render in Chunks:**
+-    Loop through frames in chunks of size `chunk` (batch_size). For each chunk:
++    Loop through frames in chunks of size `chunk` (batch_size) [S2, unofficial]. For each chunk:
+     a.  Sample coordinates for the current image width/height [S2, unofficial].
+     b.  Query the generator with coordinates and current poses to render RGB and Depth [S1, S2, unofficial].
+@@ -60,4 +60,5 @@
+ import numpy as np
+ import torch
++import imageio
+ 
+ def generate_video(generator, config, N_samples, N_frames, output_basename, batch_size):
+@@ -70,11 +71,13 @@
+     N_phi = min(int(phi_range[1] - phi_range[0]), N_frames)
+     
+-    render_poses = generate_spherical_poses(config['render_radius'], phi_range, theta_mean, N_phi)
+-    render_poses = render_poses + generate_spherical_poses(config['render_radius'], theta_range, phi_mean, N_theta, swap_angles=True)
+-    # Poses shape: (N_frames, 3, 4)
++    render_poses_rotation = generate_spherical_poses(config['render_radius'], phi_range, theta_mean, N_phi)
++    render_poses_elevation = generate_spherical_poses(config['render_radius'], theta_range, phi_mean, N_theta, swap_angles=True)
++    # Combine rotation and elevation poses to form the full trajectory [S1, unofficial]
++    render_poses = torch.cat([render_poses_rotation, render_poses_elevation], dim=0)
+ 
+     # 2. Expand Inputs
+-    z = torch.repeat_interleave(config['z'], N_frames, dim=0)
+-    poses = torch.repeat_interleave(render_poses, N_samples, dim=0)
++    # Expand latent codes z and poses to cover all sample-pose combinations [S1, unofficial]
++    z_expanded = torch.cat([z.unsqueeze(0).repeat(N_frames, 1, 1) for z in config['z']], dim=0)
++    poses_expanded = torch.cat([render_poses for _ in range(N_samples)], dim=0)
+ 
+     # 3. Initialize Storage
+@@ -83,13 +86,13 @@
+ 
+     # 4. Calculate FPS
+-    fps = min(int(N_frames / 2), 25)
++    fps = min(int(N_frames / 2), 25) # Aims for at least a 2-second video [S1, unofficial]
+ 
+     # 5. Render in Chunks
+     chunk_size = batch_size
+     for i in range(0, N_samples * N_frames, chunk_size):
+-        z_chunk = z[i:i+chunk_size]
+-        poses_chunk = poses[i:i+chunk_size]
++        z_chunk = z_expanded[i:i+chunk_size]
++        poses_chunk = poses_expanded[i:i+chunk_size]
+ 
+-        # Sample coordinates for current H, W
++        # Sample coordinates for the current image width/height [S2, unofficial]
+         H, W = config['data']['hwfr'][1], config['data']['hwfr'][2]
+         h = torch.arange(H).unsqueeze(1).expand(H, W).float()
+@@ -97,23 +100,23 @@
+         coords = torch.cat([h, w], dim=-1).unsqueeze(0).expand(chunk_size, -1, -1, -1)
+ 
+-        # Query generator
++        # Query the generator with coordinates and current poses [S2, unofficial]
+         rays = coords.permute(1, 0, 2, 3).flatten(1, 2)
+-        rays = torch.cat([rays, torch.ones_like(rays[:, :1, :])], dim=1)
+         rgb_chunk, depth_chunk, _, _ = generator(z_chunk, rays=rays)
+ 
+-        # Reshape results to (chunk_size, C, H, W)
++        # Reshape results to (chunk_size, C, H, W) [S1, unofficial]
+         C = rgb_chunk.shape[1]
+         rgb_chunk = rgb_chunk.view(chunk_size, H, W, C).permute(0, 3, 1, 2)
+         depth_chunk = depth_chunk.view(chunk_size, H, W, 1).permute(0, 3, 1, 2)
+ 
+-        # Resize if target dimensions are larger
+-        if config['data']['hwfr_end'] > config['data']['hwfr_curr']:
+-            rgb_chunk = torch.nn.functional.interpolate(rgb_chunk, size=(config['data']['hwfr_end'][1], config['data']['hwfr_end'][2]), mode='bilinear')
+-            depth_chunk = torch.nn.functional.interpolate(depth_chunk, size=(config['data']['hwfr_end'][1], config['data']['hwfr_end'][2]), mode='bilinear')
++        # If the target image dimensions are larger than current dimensions, resize the results [S2, unofficial]
++        if config['data']['img_wh_end'] > config['data']['img_wh_curr']:
++            rgb_chunk = torch.nn.functional.interpolate(rgb_chunk, size=(config['data']['img_wh_end'][1], config['data']['img_wh_end'][2]), mode='bilinear')
++            depth_chunk = torch.nn.functional.interpolate(depth_chunk, size=(config['data']['img_wh_end'][1], config['data']['img_wh_end'][2]), mode='bilinear')
+ 
++        # Append RGB and depth results to their respective lists [S2, unofficial]
+         rgb_list.append(rgb_chunk)
+         depth_list.append(depth_chunk)
+ 
+-    # Concatenate and Reshape to (N_samples, N_frames, C, H, W)
++    # Concatenate and Reshape to (N_samples, N_frames, C, H, W) [S1, unofficial]
+     all_rgb = torch.cat(rgb_list)
+     all_depth = torch.cat(depth_list)
+@@ -123,13 +126,17 @@
+     # 6. Save Videos
+     for i in range(N_samples):
++        # Convert RGB tensors to numpy: permute to [N, H, W, 3], divide by 2, add 0.5, clip to [0, 1], multiply by 255, cast to uint8 [S2, unofficial]
+         rgb_np = all_rgb[i].permute(1, 2, 0).numpy() / 2.0 + 0.5
+         rgb_np = np.clip(rgb_np, 0, 1) * 255
+         rgb_np = rgb_np.astype(np.uint8)
+-        save_video(rgb_np, f"{output_basename}_{i:04d}_rgb.mp4", fps=fps)
++        # Write RGB frames to a GIF file named 'rgb_{it:04}.gif' with fps 24 [S2, unofficial]
++        save_video(rgb_np, f"{output_basename}_{i:04d}_rgb.gif", fps=24)
+ 
++        # Convert Depth tensors to numpy: permute to [N, H, W, 1], clip to [0, 1], multiply by 255, cast to uint8 [S2, unofficial]
+         depth_np = all_depth[i].permute(1, 2, 0).numpy()
+         depth_np = np.clip(depth_np, 0, 1) * 255
+         depth_np = depth_np.astype(np.uint8)
+-        save_video(depth_np, f"{output_basename}_{i:04d}_depth.mp4", fps=fps)
++        # Write Depth frames to a GIF file named 'depth_{it:04}.gif' with fps 24 [S2, unofficial]
++        save_video(depth_np, f"{output_basename}_{i:04d}_depth.gif", fps=24)
+ 
+ def generate_spherical_poses(radius, angle_range, theta, N, swap_angles=False):
+@@ -156,5 +163,4 @@
+ 
+ def save_video(frames, filename, fps):
+-    import imageio
+     with imageio.get_writer(filename, fps=fps) as writer:
+         for frame in frames:
+@@ -167,8 +173,8 @@
+ 
+ ## Operating characteristics
+-- **Time Complexity:** Not given in the sources.
+-- **Memory Complexity:** Not given in the sources.
+-- **Strengths:** Produces smooth, temporally consistent video from static 3D representations.
+-- **Limitations:** Quality depends on the NeRF training data and camera path smoothness.
++- **Time Complexity:** Not given in the sources. [G]
++- **Memory Complexity:** Not given in the sources. [G]
++- **Strengths:** Produces smooth, temporally consistent video from static 3D representations. [G]
++- **Limitations:** Quality depends on the NeRF training data and camera path smoothness. [G]
+ 
+ ## Background

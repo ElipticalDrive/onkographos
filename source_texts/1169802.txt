@@ -1,0 +1,219 @@
+# ntc
+
+NTC1 stores one PBR material as quantized latent grids plus an MLP of integer weights, and decodes each texel with portable fp32 dots in Vulkan 1.3 and OpenGL 4.5.
+
+The container is not NVIDIA NTEX. RTXNTC is not vendored. Official `ntc-cli` numbers are pending a machine that can run it.
+
+## Features
+
+- One file holds the latent grids, the integer MLP, and the mip chain descriptor. The CPU reference in `src/ntc/decode_ref.py` and `cpp/src/ntc.cpp` is the bit-exact fp32 decode.
+- Vulkan 1.3 and OpenGL 4.5 hosts. On macOS the Vulkan hosts run through MoltenVK: the instance sets `VK_KHR_portability_enumeration` and the device enables `VK_KHR_portability_subset`. `ntc_gl` is not built on macOS. The exact decoder must be 0 diff on native Vulkan. On a portability device it passes at max abs `<= 1e-6` (measured 7.45e-9 on `tiny.ntc`).
+- Fast shader variants: `exact`, `fma`, `fp16`, `i8`, `i16`. `coopmat_i8` is skipped when `VK_KHR_cooperative_matrix` is absent, which includes MoltenVK and lavapipe, and that skip does not fail ctest.
+- Host checks in `ntc_decbench` for sparsity, integer layer 0, Matryoshka widths, wave dedupe, channel masks, octahedral outputs, int8 dots, BC7 tile-cache size, and coarse-grid streaming. They do not dispatch a new pipeline.
+- Training is `bench/train_max_v2.py`. Run 3 is `sh bench/launch_run3.sh`. The step profile is `python bench/profile_train_step.py`.
+
+The training flags and the decoder variants are written out in [docs/training.md](docs/training.md) and [docs/decoder.md](docs/decoder.md).
+
+## Format
+
+Little-endian. Magic `0x3143544E` (`NTC1`). Version 1. Header 96 bytes. `crc32` is zlib CRC-32 of every byte after the header.
+
+| offset | type | field |
+| --- | --- | --- |
+| 0 | u32 | magic |
+| 4 | u16 | version |
+| 6 | u16 | header_bytes = 96 |
+| 8 | u32 | flags |
+| 12 | u32 | width |
+| 16 | u32 | height |
+| 20 | u16 | channels |
+| 22 | u16 | num_mips |
+| 24 | u16 | grids |
+| 26 | u16 | layers |
+| 28 | u16 | activation |
+| 30 | u16 | pe_mode |
+| 32 | u16 | pe_octaves |
+| 34 | u16 | weight_bits |
+| 36 | u16 | group_size |
+| 38 | u16 | tile_size. 0 is one fp16 scale per latent channel. Nonzero is a Python-only per-tile endpoint map. The C++ reader throws if it is not 0. |
+| 40 | u32 | channel_off |
+| 44 | u32 | grid_off |
+| 48 | u32 | layer_off |
+| 52 | u32 | latent_off |
+| 56 | u32 | latent_bytes |
+| 60 | u32 | weight_off |
+| 64 | u32 | weight_bytes |
+| 68 | u32 | scale_off |
+| 72 | u32 | scale_bytes |
+| 76 | u32 | crc32 |
+| 80 | u32 | file_bytes |
+| 84 | u32 | plain latent bytes when flag bit 2, 3, or 5 is set, otherwise 0 |
+| 88 | u64 | reserved |
+
+Flag bit 0: derived mips (set on every file this encoder writes). Flag bit 1: activation requant. It is off in shipped files. Flag bit 2: the latent region is a raw deflate stream (`wbits = -15`, no zlib wrapper). Flag bit 3: the same plain bytes coded with an order-1 adaptive range coder over nibbles (low nibble first, 16 contexts, counts start at 1, rescale at 4096). Flag bit 5: the same plain bytes coded with a 256-context range coder. The context is the previous nibble, the top two bits of the previous byte, and one of four bands along the concatenated latent (`min(3, index * 4 / length)`). At most one of bits 2, 3, and 5 is set. Grid `data_off` values are then relative to the inflated bytes. `total_bpp` counts the compressed length. The GPU upload inflates first and appends derived mips, so the shader never reads the compressed stream. The inflated size is the inference working set. `latent_coder = best` writes whichever of deflate and the order-1 range coder is smaller. It does not set bit 5, so a `train_max` file stays on those two coders. `latent_coder = context` sets bit 5. `latent_coder = best_all` writes the smallest of the three streams.
+
+Flag bit 4: `FLAG_ACT_INT8`. Each MLP layer input is int8 with one fp16 scale per layer, stored after the weights. Default files leave it clear. Flag bit 6: `FLAG_INT_DECODE`. The integer MLP reference uses it. The fp32 decoder ignores it. Flag bit 7: `FLAG_BC_LATENTS`. Reserved for a BC copy of the latent planes. The plain codes stay in the latent region, so a reader that ignores the bit still decodes the reference. `train_max` does not set bit 7.
+
+Channel record, 8 bytes: `u8 semantic, u8 color_space, u16 reserved, u32 reserved`.
+
+| semantic | name |
+| --- | --- |
+| 0..2 | albedo r, g, b |
+| 3..5 | normal x, y, z |
+| 6 | roughness |
+| 7 | metalness |
+| 8 | ao |
+| 9 | height |
+| 10 | opacity |
+| 11 | extra |
+
+Grid record, 24 bytes: `u16 width, u16 height, u8 channels, u8 bits, u16 row_stride, u32 data_off, u32 data_bytes, u32 scale_off, u32 plane_bytes`.
+
+Layer record, 32 bytes: `u16 in, u16 out, u32 weight_off, u32 weight_bytes, u32 bias_off, u32 scale_off, u16 group_size, u16 num_groups, u32 weight_bits, u32 reserved`. `weight_bits == 0` means the header value. A mixed int8/int4 file stores 8 or 4 per matrix. Old files have 0 there and still decode.
+
+Limits: 8 grids, 4 layers, 16 channels, hidden width 64, 160 input features, 8 mips.
+
+Four rates are reported on every encode. `total_bpp` is the historical one and is unchanged: `8 * payload / (width * height)`, where payload is packed latent codes + fp16 latent scales + integer weights + fp16 bias + fp16 weight scales. The header and the descriptor tables are not in it. The denominator is mip 0 only, and the count is not divided by the channel count. Do not put `total_bpp` next to an RTXNTC `--bitsPerPixel` number or a paper bppc number.
+
+`latent_bpp_mip0` is the SDK rate. It is `8 * (stored latent codes + fp16 latent scales) / (width * height)`. Weights, bias, weight scales, the header, and the descriptor tables are excluded. `ntc-cli --bitsPerPixel` selects a latent grid at this kind of rate. `rate="latent"` in `TrainConfig` selects our grids against this number. The default `rate="payload"` still selects against `total_bpp`.
+
+`file_bpp_chain` is `8 * file_bytes / mip_chain_texels`. The numerator is the whole file. The denominator is every mip the header declares (`num_mips`, a full chain is `floor(log2(max(width, height))) + 1` levels down to 1x1). Derived color mips are not stored a second time.
+
+`bppc` is the paper rate: `8 * payload / (mip_chain_texels * channels)`. Payload is the same numerator as `total_bpp`. Vaidyanathan et al. 2023 Table 3 reports bits/pixel/channel including mips and weights, as a 20-material average: 0.23 -> 32.71 dB, 0.56 -> 36.12, 1.13 -> 39.92, 2.51 -> 45.30. Those points are a different material set, not a matched comparison.
+
+`header_bytes` is 96. One header covers the material and every mip in the chain. `network_bytes` is the integer MLP weights plus the fp16 bias and the fp16 weight scales. It is inside `total_bpp` and `bppc`, and it is outside `latent_bpp_mip0`. The header layout is unchanged.
+
+## Network
+
+Input features are the concatenated bilinear latent samples, then optional positional features. `pe_mode` 0 produces none. Mode 1 (Fourier) produces `4 * octaves` values, `sin/cos(2π * uv * 2^o)` on each axis, with `uv` not doubled. Mode 2 (triangle) produces `4 * octaves + 2` values, the second pair being `lod = mip / (num_mips - 1)` duplicated. Shipped files use mode 0.
+
+The MLP is a stack of affine layers. Hidden activation 0 is identity, 1 is ReLU, 2 is the hard GELU `min(x, 3) * saturate(x / 3 + 0.5)`. Shipped files use ReLU. The last layer has no activation. Output channels follow the channel table order.
+
+A shipped high-rate network for a 9-channel material is:
+
+| item | value |
+| --- | --- |
+| grids | 256x256x4 at 4 bits, then 8x8x2 at 2 bits |
+| MLP | 6 to 32 ReLU, 32 to 9 |
+| weights | int8, one fp16 scale per output row |
+| MACs, one MLP | 480 |
+| position features | 0 |
+
+The low-rate search may pick other grids. The decoder does not assume this shape.
+
+## Latent grids and addressing
+
+Codes are planar, channel-major, row-major. Row stride is `(width * bits + 7) / 8` bytes.
+
+| bits | packing |
+| --- | --- |
+| 8 | one code per byte |
+| 4 | even x in bits 3:0, odd x in bits 7:4. Width even. |
+| 2 | `x % 4 == k` in bits `2k+1:2k`. Width multiple of 4. |
+
+Only mip 0 is stored. Mip `k+1` is a 2x2 integer box of mip `k`: `(a + b + c + d + 2) / 4`. A size-1 axis uses `(sum + 1) / 2`. Odd trailing rows and columns are dropped. `num_mips` is `min(8, floor(log2(max(width, height))) + 1)`. The GPU upload appends the packed derived mips after the file bytes and 4-byte-pads the blob. Descriptor mip offsets point into that blob.
+
+For the 16.084 bpp metal_plate network the stored latent payload is 131104 bytes and the derived chain is 43702 bytes. Those 43702 bytes are computed at upload and are not in the file. A stored chain would add that many bytes, about one third of the stored latent payload (`43702 / 131104`).
+
+Bilinear sample of one grid at `uv` in `[0, 1]`:
+
+```
+x = u * W - 0.5
+y = v * H - 0.5
+x0 = floor(x), y0 = floor(y)
+tx = x - x0, ty = y - y0
+```
+
+Corners wrap with floor-mod. The four codes are lerped in x, then in y. The affine dequant runs once on the lerped code, which is exact because dequant is affine:
+
+```
+value = (lerped - mid) * scale
+mid = (2^bits - 1) / 2
+```
+
+`scale` is one fp16 value per latent channel, for the whole grid.
+
+## Quantization
+
+Latent parameters are trained in code units. With straight-through estimation:
+
+```
+q = round(z) clamped to [0, 2^bits - 1]
+q_ste = z + (q - z).detach()
+deq = (q_ste - mid) * scale
+```
+
+Weight codes are signed and symmetric. int8 uses `[-127, 127]`. int4 uses `[-7, 7]`. The extreme negative bin is unused. A group is a contiguous span of the input axis of one output row. `group_size == 0` is one scale for the whole row. Scales and biases are stored as fp16 and the training quantizer rounds them to fp16 before the forward pass.
+
+```
+acc = sum_i float(w[i]) * x[i]
+y = bias + scale * acc
+```
+
+This is the per-group scale, round-to-nearest, clamp scheme described by cvs0/weight-quantizer. That repository documents the method. The implementation here is `src/ntc/quant.py` and `cpp/include/ntc/group_quant.hpp`.
+
+`third_party/expcode` is the bf16 exponent codec from cvs0/bf16-exponent-gemv (MIT). It is not on the decode path. On three random normal matrices it was larger than int8: 32x8 was 596 bytes vs 256, 9x32 was 552 vs 288, 64x48 was 4948 vs 3072. It beat raw bf16 only on the 64x48 matrix (4948 vs 6144).
+
+## Shader decode and cost
+
+`shaders/ntc_decode.glsl` is the library. Vulkan bindings use `set = 0`. OpenGL bindings omit the set. `NTC_FP16` accumulates the dot in float16 and is not bit-exact. `NTC_NO_OUT` skips the output buffer.
+
+Descriptor, 84 `uvec4`s, written by `ntc::make_gpu_upload`:
+
+| index | contents |
+| --- | --- |
+| 0 | width, height, channels, grids |
+| 1 | layers, activation, pe_mode, pe_octaves |
+| 2 | flags, weight_bits, num_mips, frame |
+| 3 | filter_mode, max_aniso, 8, 0 |
+| 4..11 | grid channels, bits, scale_offset, nmips |
+| 12..15 | layer in, out, weight_offset, bias_offset |
+| 16..19 | layer scale_offset, group_size, num_groups, weight_bits |
+| 20..83 | mip `g * 8 + k`: data_offset, row_stride, width, height |
+
+Required arithmetic is fp32 dots of the integer weights. The packed int8 intrinsic is `dotPacked4x8EXT` from `GL_EXT_integer_dot_product`. glslang 15.1 does not provide that extension, so the int8 shader keeps four multiplies there. glslang 16 does, and the signed overload is required: `dotPacked4x8EXT(uint, uint)` is the unsigned dot (see Decoder fast path). `VK_KHR_cooperative_matrix` is queried and not used, because one texel's GEMV does not fill a tile. Subgroup size is read from the device. The shader does not assume 32 or 64.
+
+Filter modes:
+
+| mode | name | MLP evals |
+| --- | --- | --- |
+| 0 | point | 1 |
+| 1 | feature bilinear | 1 |
+| 2 | color bilinear | 4 |
+| 3 | stochastic | 1 |
+| 4 | feature trilinear | 2 |
+| 5 | stochastic anisotropic | N |
+
+Mode 1 is the latent lerp above, then one MLP. Mode 2 evaluates the MLP at the four texel centers and lerps the colors. Mode 4 lerps two feature-bilinear colors by `fract(lod)`. Mode 3 picks one of the four corners. The hash is `uint(x) * 1664525 + uint(y) * 1013904223 + frame * 22695477`, then the low 24 bits over `2^24`. Corner probabilities are the bilinear weights, in order `(x0,y0), (x1,y0), (x0,y1), (x1,y1)`. Mode 5 takes `N = clamp(ceil(major/minor), 1, max_aniso)` samples along the major screen-space derivative and averages stochastic corners. Tap `i` mixes `frame + i * 747796405`.
+
+Flops for one feature-bilinear sample, counted as scalar adds and multiplies:
+
+| term | count |
+| --- | --- |
+| code lerp | 6 per latent channel |
+| dequant | 2 per latent channel |
+| weight dot | 2 per MAC |
+| bias and scale | 2 per layer output |
+| ReLU | 1 per hidden unit |
+| hard GELU | 4 per hidden unit |
+
+Latent bytes are an upper bound of 4 taps times channels, one packed byte per tap per channel. A 4-bit or 2-bit pair that shares a byte is also reported as `latent_bytes_shared_x`. Weight bytes are the cold MLP working set. A workgroup that holds the weights once divides that by the number of invocations.
+
+Shipped 16.084 bpp network, one feature-bilinear texel:
+
+| quantity | value |
+| --- | --- |
+| MACs | 480 |
+| flops | 1122 |
+| latent bytes, upper | 24 |
+| latent bytes, shared-x bound | 12 |
+| weight bytes, cold | 644 |
+| weight bytes if shared by 64 invocations | 10.0625 |
+| unique latent bytes in an 8x8 tile | 2.9375 per texel |
+| same tile, no reuse | 24 per texel |
+
+Color bilinear multiplies the MLP term by 4 (1920 MACs, 4488 flops). Feature trilinear multiplies it by 2. The sample pass used by `run_all` is one thread per output pixel and does not stage the tile. `load_fp32_stage` and `load_fp16_stage` are the staged load dispatches. The RX 9070 report below is from c33648b, before those two rows existed.
+
+Baking the per-channel latent scale into the first int8 matrix is not exact: the scale is fp16 and the stored weights are integer. The dequant is 12 flops and 12 scale bytes on this network, next to 960 dot flops. It was not implemented.
+
+## Decoder fast path

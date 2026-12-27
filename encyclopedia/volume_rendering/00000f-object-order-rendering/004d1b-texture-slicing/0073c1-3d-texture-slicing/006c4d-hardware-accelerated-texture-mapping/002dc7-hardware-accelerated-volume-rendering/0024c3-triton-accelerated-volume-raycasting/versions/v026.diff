@@ -1,0 +1,232 @@
+--- v025.md
++++ v026.md
+@@ -4,35 +4,37 @@
+ 
+ ## Overview
+-Triton-accelerated Volume Raycasting is a fused GPU rendering technique that uses the Triton compiler to perform volume raycasting, avoiding the materialization of intermediate ray-sample tensors in High Bandwidth Memory (HBM) to reduce memory footprint and increase speed [S1, unofficial]. It sets itself apart from standard PyTorch implementations by fusing CUDA kernels, which significantly reduces iteration time and memory overhead, particularly at high resolutions [S1, unofficial]. Unlike sibling methods that may rely on explicit intermediate buffer allocation or complex multi-pass pipelines, this method achieves near-constant memory usage regardless of the number of samples per ray [S1, unofficial].
++Triton-accelerated Volume Raycasting is a fused GPU rendering technique that uses the Triton compiler to perform volume raycasting, avoiding the materialization of intermediate ray-sample tensors in High Bandwidth Memory (HBM) to reduce memory footprint and increase speed [S1, unofficial]. It differs from standard PyTorch implementations by fusing CUDA kernels, which reduces iteration time and memory overhead, particularly at high resolutions where standard execution suffers from super-linear degradation due to memory bandwidth limits and cache thrashing [S1, unofficial].
+ 
+ ## How it works
+-The method implements a direct volume raycasting algorithm where the ray marching loop is compiled into a single fused Triton kernel. This eliminates the need to store per-sample intermediate values (such as accumulated color and opacity) in global memory during the march, instead keeping them in registers or shared memory within the thread block.
+-
+ **Inputs and Outputs:**
+-*   **Input:** Volume data tensor (typically 5D: batch, channels, depth, height, width), view matrix, and transformation matrix (RAS to IJK).
+-*   **Output:** Rendered image tensor (batch, channels, height, width).
+-*   **Parameters:** `triton` (boolean flag to enable/disable the kernel), `ray_samples` (number of samples per ray, e.g., 384 or 512), `resolution` (output image dimensions, e.g., 1024x1024).
++- **Inputs:**
++  - `volume`: A 5D tensor of shape `(B, C, D, H, W)` representing the volume data, where `B` is batch size, `C` is channels (e.g., density/opacity), and `D, H, W` are spatial dimensions [S1, unofficial].
++  - `view_mat`: A 4x4 transformation matrix mapping world coordinates to view coordinates [S1, unofficial].
++  - `ras2ijk`: A 4x4 transformation matrix mapping world coordinates to voxel indices [S1, unofficial].
++  - `triton`: A boolean flag. If `True`, uses the Triton kernel; if `False`, uses the standard PyTorch implementation [S1, unofficial].
++  - `ray_samples`: Number of samples per ray (e.g., 384 or 512) [S1, unofficial].
++  - `resolution`: Output image resolution (e.g., 1024x1024) [S1, unofficial].
++- **Outputs:**
++  - `rendered_image`: A tensor of shape `(B, C, H_out, W_out)` containing the composited volume rendering [S1, unofficial].
+ 
+ **Data Structures:**
+-*   **Volume Tensor:** Stored in GPU global memory. Components represent intensity or RGBA values.
+-*   **Ray Parameters:** For each pixel, the ray origin and direction are computed from the view matrix and pixel coordinates.
+-*   **Accumulators:** Per-thread registers hold the accumulated color ($C$) and opacity ($A$) for the current ray.
++- The method relies on Triton's block-based execution model. Intermediate values (RGB color, accumulated opacity, depth) are stored in per-thread registers or shared memory within a Triton block, rather than being written to global memory after every sample [S1, unofficial].
++- Global memory is used only for the final output image and the input volume texture.
+ 
+ **Algorithm Steps:**
+-1.  **Initialization:** For each pixel $(u, v)$ in the output image, compute the ray origin $\mathbf{o}$ and direction $\mathbf{d}$ using the view matrix. Initialize accumulated color $C = 0$ and accumulated opacity $A = 0$.
+-2.  **Ray Marching Loop:** Iterate $N$ times (where $N$ is `ray_samples`).
+-    *   Compute the current sample position $\mathbf{p}$ along the ray: $\mathbf{p} = \mathbf{o} + t \cdot \mathbf{d}$, where $t$ is the step distance.
+-    *   Transform $\mathbf{p}$ to voxel coordinates using the RAS-to-IJK transformation.
+-    *   Sample the volume data at $\mathbf{p}$ using trilinear interpolation to get density $\sigma$ and color $\mathbf{c}$ [G].
+-    *   Compute the transmittance factor $\alpha = 1 - e^{-\sigma \Delta t}$, where $\Delta t$ is the step size [G].
+-    *   Update accumulators:
+-        $$ C_{new} = C_{old} + \mathbf{c} \cdot \alpha \cdot (1 - A_{old}) $$
+-        $$ A_{new} = A_{old} + \alpha \cdot (1 - A_{old}) $$
+-    *   **Early Ray Termination (ERT):** If $A_{new}$ exceeds a threshold (e.g., 0.99), break the loop [G].
+-3.  **Finalization:** Write the final accumulated color $C_{new}$ to the output image buffer for pixel $(u, v)$.
++1. **Initialization:** For each pixel `(y, x)` in the output image, compute the ray origin and direction using `view_mat` and `ras2ijk` [S1, unofficial].
++2. **Ray Marching Loop:** Iterate `ray_samples` times along the ray.
++   - Calculate the 3D world position for the current sample.
++   - Transform the world position to voxel indices using `ras2ijk`.
++   - Sample the volume data at the voxel indices using trilinear interpolation (hardware-accelerated texture sampling) [G].
++   - Update the accumulated color and opacity using front-to-back compositing:
++     $$ C_{out} = C_{in} + \alpha \cdot c \cdot (1 - A_{in}) $$
++     $$ A_{out} = A_{in} + \alpha \cdot (1 - A_{in}) $$
++     where $C_{in}, A_{in}$ are the accumulated color and opacity, $c$ is the sampled color, and $\alpha$ is the sampled opacity [G].
++   - **Optimization:** Use Early Ray Termination (ERT) if $A_{out}$ exceeds a threshold (e.g., 0.99) to skip remaining samples [G].
++3. **Atomic Write:** After the loop, write the final accumulated color and opacity for the pixel to the output buffer using `tl.atomic_add` [S1, unofficial].
++4. **Gradient Computation:** During training, compute gradients with respect to the volume data and transformation matrices. Due to the use of `tl.atomic_add`, gradient checks require looser tolerances [S1, unofficial].
+ 
+ **Pseudocode:**
+-The following pseudocode represents the fused Triton kernel logic. Note that Triton specific primitives like `tl.atomic_add` are used for accumulation if shared memory is employed, but the core optimization is avoiding global memory writes for intermediate samples.
+-
+ ```python
+ import triton
+@@ -40,99 +42,93 @@
+ 
+ @triton.jit
+-def volume_raycast_kernel(
+-    volume_ptr,      # Pointer to volume data [D, H, W, C]
+-    view_mat_ptr,    # Pointer to view matrix [4, 4]
+-    ras2ijk_ptr,     # Pointer to RAS-to-IJK transform [4, 4]
+-    output_ptr,      # Pointer to output image [H, W, C]
+-    H, W, D,         # Dimensions
++def triton_volume_kernel(
++    volume_ptr,      # Pointer to volume data (flattened)
++    view_mat_ptr,    # Pointer to view matrix
++    ras2ijk_ptr,     # Pointer to ras2ijk matrix
++    output_ptr,      # Pointer to output image
+     ray_samples,     # Number of samples per ray
+-    dt,              # Step size
+-    BLOCK_SIZE: tl.constexpr,
++    width,           # Image width
++    height,          # Image height
++    stride_volume,   # Stride for volume data
++    stride_output,   # Stride for output data
+ ):
+-    # Tile coordinates
++    # Block indices
+     pid = tl.program_id(axis=0)
+-    num_tiles = tl.cdiv(H * W, BLOCK_SIZE)
++    num_blocks = tl.num_programs(axis=0)
+     
+-    # Calculate pixel coordinates
+-    y = pid // (num_tiles // H) # Approximation, actual mapping depends on tiling strategy
+-    x = pid % W
+-    # More precise mapping for 2D grid:
+-    # y = pid // W
+-    # x = pid % W
+-    # However, Triton often uses 1D grid for simplicity in examples.
+-    # Let's assume a 1D grid of size H*W for simplicity in this abstract.
++    # Each block handles a tile of pixels
++    # Assuming tile size of 16x16 for demonstration
++    tile_size = 16
++    y_start = pid * tile_size
++    x_start = (pid // (height // tile_size)) * tile_size # Simplified mapping
+     
+-    # Load view matrix and transform (broadcasted or loaded into registers)
+-    # ... (implementation details for matrix loading) ...
++    # Load view and ras2ijk matrices (constant memory or cached)
++    # ... (matrix loading logic) ...
+     
+-    # Compute ray origin and direction for pixel (x, y)
+-    # o, d = compute_ray_origin_direction(x, y, view_mat, ras2ijk)
+-    
+-    # Initialize accumulators
+-    acc_color = tl.zeros((3,), dtype=tl.float32)
+-    acc_alpha = tl.float32(0.0)
+-    
+-    # Ray marching loop
+-    for i in tl.range(ray_samples):
+-        # Compute sample position
+-        t = i * dt
+-        p = o + t * d
+-        
+-        # Transform to voxel coordinates
+-        voxel_coords = transform_to_voxel(p, ras2ijk)
+-        
+-        # Check bounds
+-        if not tl.all(voxel_coords >= 0) or not tl.all(voxel_coords < [D, H, W]):
+-            break
++    for y in range(y_start, min(y_start + tile_size, height)):
++        for x in range(x_start, min(x_start + tile_size, width)):
++            # Compute ray origin and direction
++            # ... (ray generation logic using view_mat) ...
+             
+-        # Sample volume (trilinear interpolation)
+-        sigma, color = sample_volume(volume_ptr, voxel_coords)
+-        
+-        # Compute opacity for this step
+-        alpha = 1.0 - tl.exp(-sigma * dt)
+-        
+-        # Update accumulators
+-        # C_new = C_old + color * alpha * (1 - A_old)
+-        # A_new = A_old + alpha * (1 - A_old)
+-        
+-        weight = alpha * (1.0 - acc_alpha)
+-        acc_color = acc_color + color * weight
+-        acc_alpha = acc_alpha + alpha
+-        
+-        # Early Ray Termination
+-        if acc_alpha > 0.99:
+-            break
++            # Initialize accumulation variables
++            acc_color = 0.0
++            acc_opacity = 0.0
+             
+-    # Write final result to global memory
+-    # output_ptr[y * W + x] = acc_color
+-    # Using atomic_add if multiple threads write to same location (not applicable here for direct pixel mapping)
+-    # Direct store is sufficient if each thread handles one pixel.
+-    tl.store(output_ptr + y * W + x, acc_color)
++            for s in range(ray_samples):
++                # Compute sample position along ray
++                t = s * step_size
++                pos = origin + t * direction
++                
++                # Transform to voxel indices
++                voxel_pos = transform_world_to_voxel(pos, ras2ijk)
++                
++                # Sample volume (trilinear interpolation)
++                # ... (texture sampling logic) ...
++                alpha = sampled_opacity
++                color = sampled_color
++                
++                # Front-to-back compositing
++                weight = alpha * (1.0 - acc_opacity)
++                acc_color += weight * color
++                acc_opacity += weight
++                
++                # Early Ray Termination
++                if acc_opacity > 0.99:
++                    break
++            
++            # Write to output using atomic add
++            # Note: tl.atomic_add is order-nondeterministic
++            tl.atomic_add(output_ptr + y * stride_output + x * stride_output, acc_color)
+ ```
+ 
++**Parameters:**
++- `triton`: Boolean flag. Default `False` [S1, unofficial].
++- `ray_samples`: Typically 384 or 512 [S1, unofficial].
++- `resolution`: Typically 1024x1024 or 2048x2048 [S1, unofficial].
++
+ **Edge Cases and Pitfalls:**
+-*   **Nondeterminism:** The Triton kernel may use `tl.atomic_add` in certain implementations or shared memory patterns, leading to order-nondeterministic results. Gradient checks require looser tolerances (`atol=1e-4`, `rtol=1e-3`) and `nondet_tol=1e-6` [S1, unofficial].
+-*   **Precision:** Performance and memory benefits are observed in both fp32 and fp16/bf16, but fp16 may introduce quantization noise [S1, unofficial].
+-*   **Resolution Scaling:** Standard PyTorch implementations degrade super-linearly beyond 1024x1024 resolution due to memory bandwidth limits and cache thrashing. The Triton kernel maintains predictable linear scaling [S1, unofficial].
++- **Nondeterminism:** The use of `tl.atomic_add` makes the kernel order-nondeterministic. Gradient checks require a looser tolerance (`atol=1e-4`, `rtol=1e-3`) and `nondet_tol=1e-6` [S1, unofficial].
++- **Precision:** FP16/BF16 can be used for speed, but FP32 may be needed for accuracy. Differences between FP16 and FP32 should be checked [S1, unofficial].
++- **Resolution Scaling:** Standard PyTorch execution degrades super-linearly beyond 1024x1024 resolution due to memory bandwidth limits and cache thrashing. Triton maintains predictable linear scaling [S1, unofficial].
+ 
+ ## Subtopics
+ 
+ ### [Per-ray register accumulation for volume rendering](3044-per-ray-register-accumulation-for-volume-rendering.md)
+-A forward-pass optimization that eliminates per-sample global-memory read-modify-write operations by accumulating values in per-thread registers. It differs from the baseline Triton implementation by writing each per-ray output exactly once to global memory after the loop, significantly reducing global memory traffic.
++Per-ray register accumulation is a forward-pass optimization for direct volume ray casting that eliminates per-sample global-memory read-modify-write operations by accumulating RGB, depth, and opacity values in per-thread stack-allocated registers. It differs from the baseline implementation by writing each per-ray output exactly once to global memory after the ray marching loop completes, thereby significantly reducing global memory traffic.
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Linear with respect to the total number of rays rendered ($H \times W \times N$). The Triton kernel maintains predictable linear scaling, whereas standard PyTorch implementations suffer from non-linear degradation at high resolutions [S1, unofficial].
+-*   **Memory Complexity:** Near-constant memory footprint, independent of the number of samples per ray. Standard PyTorch scales linearly with total samples (Rays $\times$ Samples/Ray) [S1, unofficial].
+-*   **Measured Performance:**
+-    *   At 2048x2048 resolution with 256 samples, the Triton kernel reduces iteration time from 1,804.32 ms to 9.16 ms, a ~197x speedup [S1, unofficial].
+-    *   At 1024x1024 resolution with 512 samples, standard PyTorch evaluation memory is ~12.4 GB, while Triton evaluation memory is 110.7 MiB [S1, unofficial].
+-    *   At 1024x1024 resolution with 512 samples, Triton training memory is 121.6 MiB, and training step time is 15.4 ms [S1, unofficial].
+-*   **Strengths:** Drastic reduction in VRAM usage (up to 99.5% reduction at high workloads) and significant speedups at high resolutions.
+-*   **Limitations:** Nondeterministic gradients due to atomic operations or shared memory usage, requiring relaxed tolerance for training. Requires Triton compiler support.
+-*   **When to use:** High-resolution volume rendering (e.g., 2048x2048 or higher) where memory bandwidth is a bottleneck.
+-*   **When not to use:** Low-resolution rendering where the overhead of kernel fusion may not justify the complexity, or when strict deterministic gradients are required without tolerance adjustments.
++- **Time Complexity:** Linear with respect to the total number of rays rendered ($O(R \cdot S)$, where $R$ is rays and $S$ is samples) [S1, unofficial].
++- **Memory Complexity:** Near-constant footprint below 430 MiB, regardless of resolution or number of samples, compared to linear scaling in standard PyTorch [S1, unofficial].
++- **Performance:**
++  - At 2048x2048 resolution with 256 ray samples, Triton reduces iteration time from 1,804.32 ms to 9.16 ms, a 197x speedup [S1, unofficial].
++  - At 1024x1024 resolution with 512 samples, Triton evaluation memory is 110.7 MiB vs. 12.4 GB for standard PyTorch [S1, unofficial].
++  - At 1024x1024 resolution with 512 samples, Triton training step time is 15.4 ms, while non-Triton evaluation time is 82.0 ms [S1, unofficial].
++- **Strengths:** Significant memory reduction (99.5% at high workloads), predictable linear scaling, high speedup at high resolutions [S1, unofficial].
++- **Limitations:** Nondeterministic gradients due to atomic operations, requires Triton compiler support [S1, unofficial].
++- **When to Use:** High-resolution volume rendering, training scenarios with large batch sizes or resolutions, memory-constrained environments [S1, unofficial].
++- **When Not to Use:** Low-resolution rendering where overhead may not be justified, scenarios requiring strict deterministic gradients [S1, unofficial].
+ 
+ ## Background
+-Triton-accelerated Volume Raycasting is part of the FlashDRR project, which aims to provide fast differentiable volume rendering for medical imaging applications [S1, unofficial]. The method leverages the Triton programming language to fuse operations that are typically scattered across multiple PyTorch kernels, thereby reducing kernel launch overhead and memory traffic [S1, unofficial]. It builds on the principles of [Hardware-Accelerated Volume Rendering](5616-hardware-accelerated-volume-rendering.md) by utilizing GPU texture sampling and compositing, but optimizes the ray marching loop itself for modern GPU architectures [S1, unofficial].
++Triton-accelerated Volume Raycasting is part of the FlashDRR project, which aims to provide fast differentiable volume rendering for medical imaging applications [S1, unofficial]. It leverages the Triton compiler to fuse CUDA kernels, optimizing memory access patterns and reducing overhead compared to standard PyTorch implementations [S1, unofficial]. The method was developed to address the scalability issues of traditional volume rendering techniques in deep learning pipelines [S1, unofficial].
+ 
+ ## Sources

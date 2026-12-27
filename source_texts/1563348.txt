@@ -1,0 +1,283 @@
+I was trying to write a minimal training code (see #503 ) - especially when the camera parameters are known (now that we have models like Mast3r, VGGT to estimate the camera parameters). Task Given the images, the extrinsics and intrinsi...
+
+Training Error: Trying to backward through the graph a second time · Issue #710 · nerfstudio-project/gsplat · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Training Error: Trying to backward through the graph a second time #710
+New issue
+Copy linkOpen activity panel
+New issue
+Copy linkOpen activity panel
+Open
+Open
+Training Error: Trying to backward through the graph a second time#710
+Copy linkOpen activity panel
+Description
+Anand-EB
+opened on May 27, 2025
+Issue body actions
+I was trying to write a minimal training code (see #503 ) - especially when the camera parameters are known (now that we have models like Mast3r, VGGT to estimate the camera parameters).
+Task
+Given the images, the extrinsics and intrinsics, 3D point cloud consolidated from the images, and respective RGB colors of each point in the point cloud, train a Gaussian splat.
+Code
+```
+@dataclass
+class GsplatScene:
+    gaussians: dict
+    optimizers: dict
+    strategy: gsplat.MCMCStrategy
+    strategy_state: dict
+    imgs: list
+    w2c: torch.Tensor
+    intrinsics: torch.Tensor
+
+DEVICE: str = "cuda"
+
+def init_3dgs(points: torch.Tensor, 
+              colors: torch.Tensor, 
+              image_list:list, 
+              cams2world: torch.Tensor, 
+              intrinsics: torch.Tensor, 
+              init_scale=3e-4, 
+              lr=1e-3) -> GsplatScene:
+
+    pts = points.clone()
+    colors = colors.clone()
+
+    gaussians = {
+        "means": pts,
+        "scales": torch.full_like(pts, init_scale),
+        "quats": torch.zeros(pts.shape[0], 4),
+        "opacities": torch.ones(pts.shape[0]),
+        "sh0": torch.zeros(pts.shape[0], 1, 3),
+        "shN": torch.zeros(pts.shape[0], 24, 3),
+    }
+    gaussians["quats"][:, 0] = 1.0
+    gaussians["sh0"][:, 0] = 1 - colors
+    for i in range(24):
+        gaussians["shN"][:, i] = 1 - colors
+
+    for k, v in gaussians.items():
+        gaussians[k] = torch.nn.Parameter(v.to(DEVICE))
+
+    # Create optimizers
+    optimizers = {k: torch.optim.Adam([v], lr=lr) for k, v in gaussians.items()}
+
+    strategy = gsplat.DefaultStrategy()
+    strategy.check_sanity(gaussians, optimizers)
+    strategy_state = strategy.initialize_state()
+
+    scene = GsplatScene(gaussians, 
+                        optimizers, 
+                        strategy, 
+                        strategy_state, 
+                        image_list,
+                        torch.linalg.inv(cams2world).to(DEVICE),
+                        intrinsics.to(DEVICE))
+    return scene
+def compute_loss(truth_img: torch.Tensor, 
+                 render_img: torch.Tensor, 
+                 render_alpha: torch.Tensor,
+                 opacities:torch.Tensor,
+                 scales:torch.Tensor,
+                 loss_ssim_fac:float,
+                 loss_opacity_fac:float,
+                 loss_scale_fac:float,
+                 ):
+    l1 = F.l1_loss(truth_img, render_img, reduction="mean")
+
+    ssim = 1.0 - fused_ssim(truth_img.permute(0, 3, 1, 2), 
+                            render_img.permute(0, 3, 1, 2), 
+                            padding="valid")
+    loss = l1 * (1 - loss_ssim_fac) + ssim * loss_ssim_fac
+    loss += loss_opacity_fac * torch.abs(torch.sigmoid(opacities)).mean()
+    loss += loss_scale_fac * torch.abs(torch.exp(scales)).mean()
+
+    return loss
+
+
+def render_3dgs(scene: GsplatScene, width: int, height: int) -> tuple[torch.Tensor, torch.Tensor, dict]:
+
+    means = scene.gaussians["means"]  # [N, 3]
+    quats = scene.gaussians["quats"]  # [N, 4]
+    # scales = torch.exp(scene.gaussians["scales"])  # [N, 3]
+    # opacities = torch.sigmoid(scene.gaussians["opacities"])  # [N,]
+
+    scales = scene.gaussians["scales"]  # [N, 3]
+    opacities = scene.gaussians["opacities"]  # [N,]
+
+    colors = torch.cat([scene.gaussians["sh0"], scene.gaussians["shN"]], 1)  # [N, K, 3]
+
+    render = rasterization(
+        means=means,
+        quats=quats,
+        scales=scales,
+        opacities=opacities,
+        colors=colors,
+        viewmats=scene.w2c,
+        Ks=scene.intrinsics,
+        width=width,
+        height=height,
+        sh_degree=1,
+        packed=True,
+        sparse_grad=False,
+        camera_model="pinhole",
+        radius_clip = 3.0,
+        render_mode="RGB",
+        distributed=False,
+
+    )
+    return render
+
+
+def run_3dgs_optim(
+        scene: GsplatScene,
+        iters: int,
+        enable_pruning: bool = False,
+        loss_ssim_fac=0.2,
+        loss_opacity_fac=0.01,
+        loss_scale_fac=0.01,
+        verbose: bool = False,
+    ) -> list[float]:
+
+
+    height, width = scene.imgs[0].shape[:2]
+
+    losses = []
+
+    true_imgs = torch.from_numpy(np.stack(scene.imgs)).clone().to(DEVICE)
+    true_imgs.requires_grad = False
+
+    logger.info(f"True images shape: {true_imgs.shape}")
+
+    pbar = tqdm(range(iters), dynamic_ncols=True, leave=False, desc="Gsplat optimization")
+    loss = 0
+    for step in pbar:
+        render_imgs, render_alphas, info = render_3dgs(scene, width, height)
+
+        scene.strategy.step_pre_backward(
+                params=scene.gaussians,
+                optimizers=scene.optimizers,
+                state=scene.strategy_state,
+                step=step,
+                info=info,)
+            
+        loss = compute_loss(true_imgs, 
+                            render_imgs, 
+                            render_alphas,
+                            scene.gaussians["opacities"],
+                            scene.gaussians["scales"],
+                            loss_ssim_fac,
+                            loss_opacity_fac,
+                            loss_scale_fac)
+
+        loss.backward()
+
+        pbar.set_postfix({"Loss":f"{loss.item():.3f}"})
+        losses.append(loss.item())
+
+        for k, optimizer in scene.optimizers.items():
+            logger.info(f"Optimizing: {k}")
+            optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+
+        scene.strategy.step_post_backward(scene.gaussians, 
+                                          scene.optimizers, 
+                                          scene.strategy_state, 
+                                          step, 
+                                          info, 
+                                          1e-3)
+
+    return losses
+
+# Train the GSplats
+gs_scene = init_3dgs(points=all_pts, # (M, 3)
+                     colors=all_colors, # (M, 3)
+                     image_list=images,  # (N, H, W, 3) 
+                     cams2world=poses,  # (N, 4, 4)
+                     intrinsics=intrinsics)  # (N, 3, 3)
+
+run_3dgs_optim(
+    scene=gs_scene,
+    iters=500, 
+    enable_pruning=True,
+    verbose=True,
+)
+```
+Error
+```
+Cell In[5], line 164, in run_3dgs_optim(scene, iters, enable_pruning, loss_ssim_fac, loss_opacity_fac, loss_scale_fac, verbose)
+    161 loss += loss_opacity_fac * torch.abs(torch.sigmoid(scene.gaussians["opacities"])).mean()
+    162 loss += loss_scale_fac * torch.abs(torch.exp(scene.gaussians["scales"])).mean()
+--> 164 loss.backward()
+    166 pbar.set_postfix({"Loss":f"{loss.item():.3f}"})
+    167 losses.append(loss.item())
+
+File ~/.../_tensor.py:648, in Tensor.backward(self, gradient, retain_graph, create_graph, inputs)
+    638 if has_torch_function_unary(self):
+    639     return handle_torch_function(
+    640         Tensor.backward,
+    641         (self,),
+   (...)    646         inputs=inputs,
+    647     )
+--> 648 torch.autograd.backward(
+    649     self, gradient, retain_graph, create_graph, inputs=inputs
+    650 )
+
+File ~/.../autograd/__init__.py:353, in backward(tensors, grad_tensors, retain_graph, create_graph, grad_variables, inputs)
+    348     retain_graph = create_graph
+    350 # The reason we repeat the same comment below is that
+    351 # some Python versions print out the first line of a multi-line function
+    352 # calls in the traceback and some print out the last line
+--> 353 _engine_run_backward(
+    354     tensors,
+    355     grad_tensors_,
+    356     retain_graph,
+    357     create_graph,
+    358     inputs,
+    359     allow_unreachable=True,
+    360     accumulate_grad=True,
+    361 )
+
+File ~/.../autograd/graph.py:824, in _engine_run_backward(t_outputs, *args, **kwargs)
+    822     unregister_hooks = _register_logging_hooks_on_whole_graph(t_outputs)
+    823 try:
+--> 824     return Variable._execution_engine.run_backward(  # Calls into the C++ engine to run the backward pass
+    825         t_outputs, *args, **kwargs
+    826     )  # Calls into the C++ engine to run the backward pass
+    827 finally:
+    828     if attach_logging_hooks:
+
+RuntimeError: Trying to backward through the graph a second time (or directly access saved tensors after they have already been 
+freed). Saved intermediate values of the graph are freed when you call .backward() or autograd.grad(). Specify 
+retain_graph=True if you need to backward through the graph a second time or if you need to access saved tensors 
+after calling backward.
+```
+I have narrowed down the error to be in the L1 & SSIM loss calculations, where render_imgs is used. But, I could not figure out which variable is being accessed the second time after being freed.
+Any help is appreciated. Thanks!
+Comments
+PreviewSort comments: Oldest
+Sign up for free to join this conversation on GitHub. Already have an account? Sign in to comment
+Metadata
+Metadata
+Assignees
+No one assigned
+Labels
+No labels
+No labels
+Type
+No type
+Projects
+No projects
+Milestone
+No milestone
+Relationships
+None yet
+Development
+No branches or pull requests
+Issue actions
+Open in GitHub Copilot app
+You can’t perform that action at this time.

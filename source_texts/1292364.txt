@@ -1,0 +1,242 @@
+A Unity package for rendering 3D Gaussian Splatting. - Global depth-sorted draw across multiple GsplatRenderers by KeirRice · Pull Request #28 · wuyize25/gsplat-unity
+
+Global depth-sorted draw across multiple GsplatRenderers by KeirRice · Pull Request #28 · wuyize25/gsplat-unity · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+KeirRice
+commented
+May 19, 2026
+Copy link
+Copy Markdown
+Contributor
+What and why
+Having multiple splats in the scene works, but I often run into issues with the sorting order. Objects that should be behind render in front, and vice versa, especially where two splat objects overlap. Global sort fixes this.
+Per-renderer sorting still produces correct depth ordering within each splat object. What's missing is the ability to interleave gaussians across renderers. This PR adds an optional GPU K-way merge that collapses all per-renderer sorted order buffers into a single globally depth-sorted draw call. All local transforms still get applied just like normal. All the SH lookups are correct. The render looks identical to the default code paths. The package falls back to the existing per-renderer pipeline when:
+When disabled
+When only one renderer is active
+When any active renderer is uncompressed
+Approach
+Per-frame data flow:
+Per-renderer depth - unchanged.
+Per-renderer radix sort - unchanged. Each renderer's local OrderBuffer is sorted by depth.
+K-way merge (new, entirely GPU-side) - cascaded 2-way merges along the merge-path algorithm. Renderer ID is packed into the high 8 bits of the order entry; local splat ID into the low 24 bits.
+Unified draw (new) - one Graphics.RenderMeshPrimitives call binding a concatenated packed-splats buffer.
+The per-renderer packed splat upload is unchanged. The one-time GPU upload still only happens when an asset loads.
+What's new is a GPU-side concatenation step: when the active renderer set changes, a small GsplatCopyBuffer.compute copies each renderer's existing packed buffer into the matching sub-range of a shared global buffer. GPU→GPU, no CPU round-trip, and only runs when the set changes, not per frame.
+Integration with existing systems
+A few new IGsplat members expose the per-renderer GPU buffers the sorter needs (PackedSplatsBuffer, SH1..SH4Buffer, SHBands, SplatCount). Existing members are unchanged.
+GsplatGlobalMaterial is a new ScriptableObject that bundles the merge/copy compute shaders with the global draw material and a SH-band keyword variant cache. Auto-discovered from the package path, mirroring how Materials[] works.
+GsplatGlobal.shader and GsplatSparkGlobal.hlsl mirror the structure of Gsplat.shader and GsplatSpark.hlsl, with the same SH_BANDS_0..4 multi-compile and the same SH unpacking.
+All four phases (depth, sort, merge, draw) are wrapped in ProfilingSamplers so they show up cleanly in the Profiler.
+Trade-offs
+Per-frame cost: one extra merge pass (O(N log K) for N total splats across K renderers), offset by collapsing K per-renderer draws into one.
+Memory cost: roughly 2× the packed splat data on GPU. The per-renderer buffers stay resident (still used by depth, sort, and the fallback path), and the new global concatenated buffer is a GPU-side duplicate.
+Limitations
+Spark compression only. The merged buffer requires a uniform splat layout. Mixing uncompressed and spark is not going to work. Uncompressed uses 5 separate buffers while Spark uses 1 packed uint4. When any active renderer is uncompressed, global sort disables for the scene and everyone falls back to per-renderer rendering. A clear warning fires once per offending renderer.
+≤ 255 active renderers (renderer ID is packed into 8 bits).
+Opt-in. EnableGlobalSort defaults to false. Users with single-renderer scenes or uncompressed assets see no change unless they turn it on.
+Testing
+New scene with 2+ Spark renderers positioned so they should depth-interleave. Enable global sort, verify correct compositing; disable, verify the previous artefact returns.
+Single-renderer scene with global sort on. Confirms the count >= 2 short-circuit, no extra GPU work.
+Mix one uncompressed renderer into a multi-renderer scene. One warning, scene falls back to per-renderer rendering, no crash, no per-frame noise.
+Built-in RP and URP exercised. HDRP not tested; it likely needs a parallel feature similar to GsplatURPFeature for DrawAllIfEnabled to fire.
+Profiler shows Gsplat.DepthPerRenderer, Gsplat.SortPerRenderer, Gsplat.MergeKWay, Gsplat.DrawAll for the four phases.
+Conclusion
+For my use case the performance trade offs were worth it. Maybe it will be useful to other people as well. I don't know if the design I have chosen would be right to merge in, but I'm happy to iterate on this.
+This PR would also need a more testing. I've been focused on Unity 6000.3.9f1 running URP. I'm sure there will be more bugs to find on other Unity versions and configurations.
+Thanks,
+Keir Rice
+Keir Rice
+added 6 commits
+May 19, 2026 15:45
+Feature: Global depth-sorted draw across multiple GsplatRenderers
+…
+dc4f294
+```
+Adds an optional GPU K-way merge pass that combines per-renderer depth-sorted order buffers into a single globally sorted draw call. This fixes z-ordering when splats from different renderers need to interleave through one another. Falls back to the existing per-renderer path when disabled, when only one renderer is active, or when any renderer's asset is uncompressed.
+Cost is one extra merge pass per frame (O(N log K) for N total splats across K renderers) plus a one-time GPU copy of packed splat data into shared buffers when the active set changes; K per-renderer draws collapse into a single unified draw.
+
+- New compute shaders (GsplatMergeOrderBuffers, GsplatCopyBuffer) and draw shader (GsplatGlobal + GsplatSparkGlobal.hlsl) implementing the cascaded merge and unified draw.
+- GsplatGlobalMaterial ScriptableObject bundles the merge/copy compute shaders with the global draw material; auto-discovered from package.
+- GsplatSorter sub-allocates a shared packed-splats buffer plus SH 1–4 buffers at registration, then per-frame depth → per-renderer sort → K-way merge → DrawAll.
+- Spark-compression-only and ≤255 renderers.
+
+Settings & feedback:
+- EnableGlobalSort and GlobalMaterial now exposed in Project Settings → Gsplat, under a Global Sort section with an info HelpBox.
+```
+Fix: opt-in default for EnableGlobalSort; refresh global material cac…
+…
+88c6a5b
+```
+…he on validate
+
+Default EnableGlobalSort to false so new projects don't surprise users with the warning when their assets are uncompressed. Also call GlobalMaterial.Reset() from OnValidate so that changing DefaultMaterial on the GsplatGlobalMaterial asset invalidates the cached per-SH-band material array immediately, without a domain reload.
+```
+Fix: clarify scene-wide fallback in global-sort warnings
+…
+8754ebb
+```
+Reword the renderer inspector HelpBox and project settings HelpBox to make it explicit that global sort is all-or-nothing: a single uncompressed asset disables global sort for the entire scene, not just the offending renderer.
+```
+Fix: gate global sort decision in Gather so URP draws don't crash
+…
+7987d50
+```
+The URP feature calls DrawAllIfEnabled from OnCameraPreCull, which runs before the render pass dispatches DispatchSort. The uncompressed-asset / >255-renderer check previously lived inside EnsureGlobalBuffers (called from DispatchSort), so on a frame where global sort had to fall back, DrawAllIfEnabled would already have issued the draw and Metal would complain that a ComputeBuffer slot was unbound.
+
+Move the check to GatherGsplatsForCamera (via new CanRenderGlobally helper) so GlobalRenderEnabled is correctly false before any draw runs. Also bail out of DrawAll while m_globalBuffersDirty is true to avoid binding stale buffers from a previous renderer set under URP, where DrawAllIfEnabled precedes the rebuild.
+```
+Fix: clear CustomRenderQueue on GsplatGlobal.mat
+…
+9140d85
+```
+Let the material inherit its render queue from the shader's Queue tag (Transparent = 3000) rather than overriding to 3000 explicitly. Functionally equivalent today but avoids drift if the shader's queue ever changes.
+```
+Fix: bind global-sort draw state via MaterialPropertyBlock
+…
+4378f53
+```
+DrawAll was mutating the shared GsplatGlobalMaterial Materials[SH band] entry directly via mat.SetBuffer/SetInt/SetFloat. With multiple cameras (Game + SceneView in the editor, or any multi-camera runtime setup), the second camera's binding would overwrite the first's before the queued draws executed on the GPU. Switch to a cached MaterialPropertyBlock passed via RenderParams.matProps so each queued draw captures its own bindings, matching the pattern used by GsplatRendererImpl.Render.
+```
+wuyize25
+commented
+May 24, 2026
+Copy link
+Copy Markdown
+Owner
+Thanks for the PR! Global sorting is a really great feature. It does work in my tests, but since this is a fairly large change, I still need some time to review the code.
+One issue I’ve noticed so far is that when global sorting is enabled, parameters like SH degree and brightness only use the values from the first GsplatRenderer, so they can’t be adjusted per object anymore. But there isn’t currently any indication to the user about which renderer’s parameters are actually being used. Maybe we could store these parameters in the per-renderer metadata StructuredBuffer as well, and then look them up during rendering?
+KeirRice
+commented
+May 26, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+Author
+Yeah, it's a pretty big change set.
+For SH degree, part of the design that makes this work is being able to have the gaussians share one big buffer.
+Each element is the buffer being the same size. I think for SH degree would could make it work by sizing to the largest SH degree, then having extra data to let the shader know how much of SH section is valid. We would waste some memory, but it could be worth the trade off.
+For the other parameters, it should be possible to pack them into an array of structs. Then key off the renderer id to look it up. It should be pretty cheep to add.
+I'll work on this.
+Keir Rice
+and others
+added 2 commits
+May 27, 2026 10:55
+Feature: per-renderer visual settings in global-sort merged draw
+…
+4d5d55c
+```
+Brightness, SplatDownscaleFactor, GammaToLinear, and SHDegree are now
+looked up per renderer via a RendererParams structured buffer instead of
+using the first renderer's values for the whole merged draw.
+
+Global SH buffers are sized to the max bands across the active set (was
+min); each renderer's SHDegree is clamped to its own asset bands so
+EvalSH never reads the higher-band slots that lower-band renderers leave
+uninitialized.
+```
+Merge branch 'main' into feature/global-sort
+b8500f2
+wuyize25
+commented
+May 31, 2026
+Copy link
+Copy Markdown
+Owner
+Thanks for the update.
+This looks mostly fine overall, but I noticed a bug when AsyncUpload and RenderBeforeUploadComplete are both enabled on a GsplatRenderer. This is most likely because the Global Buffers were not updated correctly during the asynchronous upload of data to the GraphicsBuffers. Could you take a look and fix it if possible? If it turns out to be a bit complicated, I think it would also be acceptable to make RenderBeforeUploadComplete unavailable in global sort mode.
+Keir Rice
+added 2 commits
+June 2, 2026 10:52
+Fix: global buffers not refreshed during async upload
+…
+530a06a
+```
+When AsyncUpload and RenderBeforeUploadComplete were both enabled, the
+global-merge buffers were built once from a partial-upload snapshot and
+never refreshed. EnsureGlobalBuffers only ran when m_globalBuffersDirty
+was set (register/unregister/asset-change), so as later async batches
+grew each renderer's UploadedCount the global sub-ranges kept only the
+first batch's data while the merge packed the larger RemainingCount into
+under-sized buffers.
+
+Capture per-renderer SplatCount at build time (m_builtSplatCounts) and
+rebuild whenever an active renderer's count diverges, so streamed-in
+splats are copied into the global buffers as they arrive.
+```
+Merge branch 'feature/global-sort' of ssh://ssh.github.com:443/KeirRi…
+…
+ee729bd
+```
+…ce/gsplat-unity into feature/global-sort
+```
+KeirRice
+commented
+Jun 1, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+I think I found the issue. I added a fix I think should work. But I don't have a good test case for async uploading.
+wuyize25
+added 4 commits
+June 6, 2026 23:16
+Chore: Refactor the global sorting logic out of GsplatSorter and into…
+…
+e097149
+```
+… the new GsplatGlobalRenderer class.
+```
+Fix: Fixed the "Attempting to draw with missing bindings" warning dur…
+…
+ba912c7
+```
+…ing async uploading.
+
+Chore: Some per frame operations do not need to be executed once for each camera; they have been moved to be invoked through GsplatPlayerLoopHook.
+```
+Chore: Update the hardcoded version and the upgrading logic of Gsplat…
+…
+150fe37
+```
+…Settings
+```
+Chore: update CHANGELOG.md
+b4adac4
+wuyize25
+merged commit 1b57852
+into
+wuyize25:main
+Jun 7, 2026
+wuyize25
+mentioned this pull request
+Jun 13, 2026
+mutiple assets in one GsplatRender
+#3
+Closed
+wuyize25
+mentioned this pull request
+Aug 2, 2026
+sort splats across multiple assets in one scene
+#2
+Closed
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+2 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

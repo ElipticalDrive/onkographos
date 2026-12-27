@@ -1,0 +1,543 @@
+Godot Engine – Multi-platform 2D and 3D game engine - Optimize navigation initial and end poly searches with BVHs by shaobin1991 · Pull Request #125543 · godotengine/godot
+
+Optimize navigation initial and end poly searches with BVHs by shaobin1991 · Pull Request #125543 · godotengine/godot · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+shaobin1991
+commented
+Nov 17, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+What problem(s) does this PR solve?
+Pathfinding currently scans all polygons in the candidate regions to find the polygons closest to the start and target positions. This can become expensive when there are many polygons and frequent queries.
+This PR adds a BVH to region iterations in both 2D and 3D, using bounding boxes to prune the search and reduce the number of polygons checked. The changes only affect endpoint lookup. A* search and path post-processing are unchanged. Benchmarks for endpoint lookup and complete path queries are included below.
+Related to #105648. This reduces the endpoint lookup cost, but does not address all pathfinding performance issues.
+Additional information
+LEAF_SIZE is currently 8, so each leaf contains at most 8 polygons. This balances query speed, construction cost, and memory usage, but it is not the fastest value for every scene. The fallback threshold for small regions is also 8: regions with 8 or fewer polygons continue to use the original linear scan.
+The current implementation provides a significant speedup with larger polygon counts, but building the tree takes extra time and memory. Should BVH be an optional experimental feature so developers can choose whether to use it?
+AI disclosure: The benchmark details and benchmark code below were generated with AI assistance and are not intended to be merged upstream.
+Benchmark
+Upstream baseline 4d0d43b77d compared with this PR. Windows 11 / i5-12500 / MSVC 14.50, optimized builds, single-threaded queries. Results are medians of 7 measured rounds after 3 warm-up rounds. The 2D mesh is synthetic. The large 3D mesh comes from the MRP in #105648.
+Endpoint lookup: start and target combined
+Baseline μs
+PR μs
+Speedup
+2D, 512 polygons
+29.997
+1.512
+19.84×
+2D, 31,260 polygons
+1915.836
+4.156
+460.95×
+3D, 512 polygons
+37.474
+1.169
+32.04×
+3D, 31,260 polygons
+1735.375
+5.094
+340.69×
+Complete path queries: batches of 50
+Baseline ms
+PR ms
+Speedup
+2D, near target
+99.121
+3.290
+30.13×
+2D, far target
+593.111
+483.194
+1.23×
+3D, near target
+80.445
+3.440
+23.39×
+3D, far target
+260.888
+150.565
+1.73×
+For 31,260 polygons, BVH construction takes 10.41 ms / 406.6 KiB in 2D and 11.75 ms / 501.4 KiB in 3D. Memory figures include only node and index capacity. Query timings exclude construction. Gains depend on pruning effectiveness, and fully overlapping polygons can be slower.
+Benchmark code
+The benchmark code is not included in the engine patch. Start from a clean worktree for each version and use the same inputs, build options, and test code below.
+Temporarily place the two C++ files in tests/servers/, named test_navigation_endpoint_benchmark_2d.cpp and test_navigation_endpoint_benchmark_3d.cpp. To time the internal endpoint lookup functions directly, temporarily add the following friend declarations inside the corresponding classes in nav_mesh_queries_2d.h and nav_mesh_queries_3d.h in both versions:
+```
+// Inside class NavMeshQueries2D.
+friend struct NavigationEndpointBenchmarkAccess2D;
+// Inside class NavMeshQueries3D.
+friend struct NavigationEndpointBenchmarkAccess3D;
+```
+These friend declarations only provide test access. They do not change the query functions, conditions, or optimization settings. The C++ benchmark calls each version's actual endpoint lookup function, including region filtering but excluding tree construction and A* search.
+Place the GDScript, JSON, and project.godot files below in the same directory, and save the navigation mesh resource from the MRP in #105648 as original_navmesh.tres. Build each version from the engine repository root:
+```
+python -m SCons platform=windows target=editor dev_build=no optimize=speed debug_symbols=no tests=yes module_mono_enabled=yes d3d12=no accesskit=no -j4
+```
+Replace <benchmark> with the absolute path to the benchmark project and <variant> with base or pr:
+```
+set "NAV_BVH_BENCH_MESH=<benchmark>\original_navmesh.tres"
+bin\godot.windows.editor.x86_64.mono.console.exe --headless --test --test-case=*EndpointBenchmark*
+bin\godot.windows.editor.x86_64.mono.console.exe --headless --path "<benchmark>" --script res://full_path_benchmark.gd -- "<benchmark>\3d-<variant>.json"
+bin\godot.windows.editor.x86_64.mono.console.exe --headless --path "<benchmark>" --script res://full_path_2d.gd -- "<benchmark>\2d-<variant>.json"
+```
+After running the benchmarks, remove the temporary C++ files and friend declarations, then rebuild.
+test_navigation_endpoint_benchmark_2d.cpp
+```
+#include "tests/test_macros.h"
+TEST_FORCE_LINK(test_navigation_endpoint_benchmark_2d)
+#include "modules/modules_enabled.gen.h"
+
+#ifdef MODULE_NAVIGATION_2D_ENABLED
+#include "core/io/json.h"
+#include "core/io/resource_loader.h"
+#include "core/os/os.h"
+#include "modules/navigation_2d/2d/nav_mesh_queries_2d.h"
+#include "modules/navigation_2d/2d/nav_map_iteration_2d.h"
+#include "modules/navigation_2d/2d/nav_region_iteration_2d.h"
+#include "scene/resources/2d/navigation_polygon.h"
+#if __has_include("modules/navigation_2d/2d/nav_polygon_bvh_2d.h")
+#define BENCHMARK_HAS_BVH_2D
+#endif
+
+// The same temporary friend declaration is added in both revisions.
+struct NavigationEndpointBenchmarkAccess2D {
+    static void query(NavMeshQueries2D::NavMeshPathQueryTask2D &p_task, const NavMapIteration2D &p_map) {
+        NavMeshQueries2D::_query_task_find_start_end_positions(p_task, p_map);
+    }
+};
+
+TEST_CASE("[EndpointBenchmark] 2D actual endpoint lookup") {
+    Array rows;
+    Array checks;
+    for (int count : { 8, 512, 31260 }) {
+        Ref<NavRegionIteration2D> region;
+        region.instantiate();
+        region->owner_type = NavigationEnums2D::PathSegmentType::PATH_SEGMENT_TYPE_REGION;
+        NavMapIteration2D map;
+        map.region_iterations.push_back(region);
+        LocalVector<Nav2D::Polygon> &polygons = region->navmesh_polygons;
+		polygons.resize(count);
+		for (int i = 0; i < count; i++) {
+            const Vector2 corner = count == 1024 ? Vector2() : Vector2((i % 180) * 4, (i / 180) * 4);
+            polygons[i].vertices = LocalVector<Vector2>{ corner, corner + Vector2(2, 0), corner + Vector2(2, 2), corner + Vector2(0, 2) };
+        }
+
+        for (Nav2D::Polygon &polygon : polygons) {
+            polygon.owner = region.ptr();
+        }
+        LocalVector<Vector2> points;
+        for (int i = 0; i < 128; i++) {
+            const Nav2D::Polygon &polygon = polygons[(i * 7919 + 17) % count];
+            points.push_back((polygon.vertices[0] + polygon.vertices[1] + polygon.vertices[2]) / 3 + Vector2(real_t(i % 3) * real_t(0.1), 0));
+        }
+        const int queries = count == 31260 ? 128 : 2048;
+        NavMeshQueries2D::NavMeshPathQueryTask2D task;
+        task.navigation_layers = 1;
+        for (int round = 0; round < 10; round++) {
+            uint64_t build_us = 0;
+            uint64_t capacity_bytes = 0;
+#ifdef BENCHMARK_HAS_BVH_2D
+            const uint64_t build_begin = OS::get_singleton()->get_ticks_usec();
+            region->polygon_bvh.build(polygons);
+            build_us = OS::get_singleton()->get_ticks_usec() - build_begin;
+            capacity_bytes = region->polygon_bvh.get_size_bytes();
+#endif
+            if (round == 0) {
+                for (int i = 0; i < 128; i++) {
+                    task.start_position = points[i];
+                    task.target_position = points[(i + 37) % 128];
+                    task.begin_polygon = nullptr;
+                    task.end_polygon = nullptr;
+                    NavigationEndpointBenchmarkAccess2D::query(task, map);
+                    REQUIRE(task.begin_polygon != nullptr);
+                    REQUIRE(task.end_polygon != nullptr);
+                    Array check;
+                    check.push_back(count);
+                    check.push_back(i);
+                    check.push_back(int64_t(task.begin_polygon - polygons.ptr()));
+                    check.push_back(int64_t(task.end_polygon - polygons.ptr()));
+                    for (int axis = 0; axis < 2; axis++) {
+                        check.push_back(task.begin_position[axis]);
+                        check.push_back(task.end_position[axis]);
+                    }
+                    checks.push_back(check);
+                }
+            }
+            real_t checksum = 0;
+            const uint64_t begin = OS::get_singleton()->get_ticks_usec();
+            for (int i = 0; i < queries; i++) {
+                task.start_position = points[i % 128];
+                task.target_position = points[(i + 37) % 128];
+                task.begin_polygon = nullptr;
+                task.end_polygon = nullptr;
+                NavigationEndpointBenchmarkAccess2D::query(task, map);
+                checksum += task.begin_position.x + task.end_position[1];
+            }
+            const uint64_t elapsed = OS::get_singleton()->get_ticks_usec() - begin;
+            CHECK(Math::is_finite(checksum));
+            if (round >= 3) {
+                Dictionary row;
+                row["polygons"] = count;
+                row["round"] = round;
+                row["pairs"] = queries;
+                row["query_us"] = int64_t(elapsed);
+                row["build_us"] = int64_t(build_us);
+                row["capacity_bytes"] = int64_t(capacity_bytes);
+                row["checksum"] = checksum;
+                rows.push_back(row);
+            }
+        }
+    }
+    Dictionary report;
+    report["rows"] = rows;
+    report["cases"] = checks;
+    print_line("ENDPOINT_BENCHMARK_2D_JSON=" + JSON::stringify(report));
+}
+#endif
+```
+test_navigation_endpoint_benchmark_3d.cpp
+```
+#include "tests/test_macros.h"
+TEST_FORCE_LINK(test_navigation_endpoint_benchmark_3d)
+#include "modules/modules_enabled.gen.h"
+
+#ifdef MODULE_NAVIGATION_3D_ENABLED
+#include "core/io/json.h"
+#include "core/io/resource_loader.h"
+#include "core/os/os.h"
+#include "modules/navigation_3d/3d/nav_mesh_queries_3d.h"
+#include "modules/navigation_3d/3d/nav_map_iteration_3d.h"
+#include "modules/navigation_3d/3d/nav_region_iteration_3d.h"
+#include "scene/resources/navigation_mesh.h"
+#if __has_include("modules/navigation_3d/3d/nav_polygon_bvh_3d.h")
+#define BENCHMARK_HAS_BVH_3D
+#endif
+
+// The same temporary friend declaration is added in both revisions.
+struct NavigationEndpointBenchmarkAccess3D {
+    static void query(NavMeshQueries3D::NavMeshPathQueryTask3D &p_task, const NavMapIteration3D &p_map) {
+        NavMeshQueries3D::_query_task_find_start_end_positions(p_task, p_map);
+    }
+};
+
+TEST_CASE("[EndpointBenchmark] 3D actual endpoint lookup") {
+    Array rows;
+    Array checks;
+    for (int count : { 8, 512, 31260 }) {
+        Ref<NavRegionIteration3D> region;
+        region.instantiate();
+        region->owner_type = NavigationEnums3D::PathSegmentType::PATH_SEGMENT_TYPE_REGION;
+        NavMapIteration3D map;
+        map.region_iterations.push_back(region);
+        LocalVector<Nav3D::Polygon> &polygons = region->navmesh_polygons;
+		polygons.resize(count);
+		if (count == 31260) {
+			Ref<NavigationMesh> mesh = ResourceLoader::load(OS::get_singleton()->get_environment("NAV_BVH_BENCH_MESH"));
+			REQUIRE(mesh.is_valid());
+			REQUIRE_EQ(mesh->get_polygon_count(), count);
+			const Vector<Vector3> vertices = mesh->get_vertices();
+			for (int i = 0; i < count; i++) {
+				for (int vertex : mesh->get_polygon(i)) {
+					polygons[i].vertices.push_back(vertices[vertex]);
+				}
+			}
+		} else {
+			for (int i = 0; i < count; i++) {
+				const Vector3 corner = count == 1024 ? Vector3() : Vector3((i % 32) * 4, 0, (i / 32) * 4);
+				polygons[i].vertices = LocalVector<Vector3>{ corner, corner + Vector3(2, 0, 0), corner + Vector3(2, 0, 2), corner + Vector3(0, 0, 2) };
+			}
+		}
+
+        for (Nav3D::Polygon &polygon : polygons) {
+            polygon.owner = region.ptr();
+        }
+        LocalVector<Vector3> points;
+        for (int i = 0; i < 128; i++) {
+            const Nav3D::Polygon &polygon = polygons[(i * 7919 + 17) % count];
+            points.push_back((polygon.vertices[0] + polygon.vertices[1] + polygon.vertices[2]) / 3 + Vector3(0, real_t(i % 3) * real_t(0.1), 0));
+        }
+        const int queries = count == 31260 ? 128 : 2048;
+        NavMeshQueries3D::NavMeshPathQueryTask3D task;
+        task.navigation_layers = 1;
+        for (int round = 0; round < 10; round++) {
+            uint64_t build_us = 0;
+            uint64_t capacity_bytes = 0;
+#ifdef BENCHMARK_HAS_BVH_3D
+            const uint64_t build_begin = OS::get_singleton()->get_ticks_usec();
+            region->polygon_bvh.build(polygons);
+            build_us = OS::get_singleton()->get_ticks_usec() - build_begin;
+            capacity_bytes = region->polygon_bvh.get_size_bytes();
+#endif
+            if (round == 0) {
+                for (int i = 0; i < 128; i++) {
+                    task.start_position = points[i];
+                    task.target_position = points[(i + 37) % 128];
+                    task.begin_polygon = nullptr;
+                    task.end_polygon = nullptr;
+                    NavigationEndpointBenchmarkAccess3D::query(task, map);
+                    REQUIRE(task.begin_polygon != nullptr);
+                    REQUIRE(task.end_polygon != nullptr);
+                    Array check;
+                    check.push_back(count);
+                    check.push_back(i);
+                    check.push_back(int64_t(task.begin_polygon - polygons.ptr()));
+                    check.push_back(int64_t(task.end_polygon - polygons.ptr()));
+                    for (int axis = 0; axis < 3; axis++) {
+                        check.push_back(task.begin_position[axis]);
+                        check.push_back(task.end_position[axis]);
+                    }
+                    checks.push_back(check);
+                }
+            }
+            real_t checksum = 0;
+            const uint64_t begin = OS::get_singleton()->get_ticks_usec();
+            for (int i = 0; i < queries; i++) {
+                task.start_position = points[i % 128];
+                task.target_position = points[(i + 37) % 128];
+                task.begin_polygon = nullptr;
+                task.end_polygon = nullptr;
+                NavigationEndpointBenchmarkAccess3D::query(task, map);
+                checksum += task.begin_position.x + task.end_position[2];
+            }
+            const uint64_t elapsed = OS::get_singleton()->get_ticks_usec() - begin;
+            CHECK(Math::is_finite(checksum));
+            if (round >= 3) {
+                Dictionary row;
+                row["polygons"] = count;
+                row["round"] = round;
+                row["pairs"] = queries;
+                row["query_us"] = int64_t(elapsed);
+                row["build_us"] = int64_t(build_us);
+                row["capacity_bytes"] = int64_t(capacity_bytes);
+                row["checksum"] = checksum;
+                rows.push_back(row);
+            }
+        }
+    }
+    Dictionary report;
+    report["rows"] = rows;
+    report["cases"] = checks;
+    print_line("ENDPOINT_BENCHMARK_3D_JSON=" + JSON::stringify(report));
+}
+#endif
+```
+full_path_benchmark.gd (3D)
+```
+extends SceneTree
+
+var output_path: String
+
+func _initialize() -> void:
+	output_path = OS.get_cmdline_user_args()[0]
+	_run.call_deferred()
+
+func _run() -> void:
+	var mesh: NavigationMesh = load("res://original_navmesh.tres")
+	var vertices := mesh.get_vertices()
+	var starts := PackedVector3Array()
+	var positions: Array = JSON.parse_string(FileAccess.get_file_as_string("res://original_starts.json"))
+	for p: Array in positions:
+		starts.append(Vector3(p[0], p[1], p[2]))
+	var map := NavigationServer3D.map_create()
+	NavigationServer3D.map_set_active(map, true)
+	NavigationServer3D.map_set_use_async_iterations(map, false)
+	NavigationServer3D.map_set_cell_size(map, 1.0)
+	NavigationServer3D.map_set_cell_height(map, 1.0)
+	var region := NavigationServer3D.region_create()
+	NavigationServer3D.region_set_use_async_iterations(region, false)
+	NavigationServer3D.region_set_navigation_mesh(region, mesh)
+	NavigationServer3D.region_set_map(region, map)
+	for i in 4:
+		await physics_frame
+		await process_frame
+	assert(NavigationServer3D.map_get_iteration_id(map) > 0)
+	var far := Vector3.ZERO
+	var far_distance := -1.0
+	for i in mesh.get_polygon_count():
+		var center := Vector3.ZERO
+		var polygon := mesh.get_polygon(i)
+		for vertex in polygon:
+			center += vertices[vertex]
+		center /= polygon.size()
+		var distance := center.distance_squared_to(starts[0])
+		if distance > far_distance:
+			far_distance = distance
+			far = center
+	var parameters := NavigationPathQueryParameters3D.new()
+	parameters.map = map
+	parameters.path_search_max_polygons = 0
+	var result := NavigationPathQueryResult3D.new()
+	var report := {"engine": Engine.get_version_info(), "polygons": mesh.get_polygon_count(),
+		"query_count": 50, "workers": 1, "search_max_polygons": 0, "rows": [], "workloads": {}}
+	var near := NavigationServer3D.map_get_closest_point(map, Vector3(-91.9280014, 4.0940552, 683.8029785))
+	var targets := {"near": near, "far": far}
+	for name: String in targets:
+		var paths: Array[String] = []
+		var distances: Array[float] = []
+		var reached := 0
+		for round_index in 10:
+			var begin := Time.get_ticks_usec()
+			for i in 50:
+				parameters.start_position = starts[i % starts.size()]
+				parameters.target_position = targets[name]
+				NavigationServer3D.query_path(parameters, result)
+			var elapsed := Time.get_ticks_usec() - begin
+			if round_index >= 3:
+				report.rows.append({"workload": name, "round": round_index, "batch_us": elapsed})
+		for i in 50:
+			parameters.start_position = starts[i % starts.size()]
+			parameters.target_position = targets[name]
+			NavigationServer3D.query_path(parameters, result)
+			var path := result.get_path()
+			paths.append(Marshalls.raw_to_base64(var_to_bytes(path)))
+			distances.append(parameters.start_position.distance_to(parameters.target_position))
+			if not path.is_empty() and path[-1].distance_to(parameters.target_position) < 0.1:
+				reached += 1
+		report.workloads[name] = {"distances": distances, "paths": paths, "reached": reached,
+			"target": [targets[name].x, targets[name].y, targets[name].z]}
+		assert(reached == 50)
+		print("FULL_PATH_PROGRESS ", name, " reached=", reached)
+	NavigationServer3D.free_rid(region)
+	NavigationServer3D.free_rid(map)
+	var file := FileAccess.open(output_path, FileAccess.WRITE)
+	file.store_string(JSON.stringify(report))
+	file.close()
+	quit()
+```
+full_path_2d.gd
+```
+extends SceneTree
+
+func _initialize() -> void:
+	_run.call_deferred()
+
+func _run() -> void:
+	var mesh := NavigationPolygon.new()
+	var vertices := PackedVector2Array()
+	const COUNT := 31260
+	const WIDTH := 180
+	for i in COUNT:
+		var corner := Vector2((i % WIDTH) * 4, (i / WIDTH) * 4)
+		vertices.append_array(PackedVector2Array([corner, corner + Vector2(4, 0), corner + Vector2(4, 4), corner + Vector2(0, 4)]))
+	mesh.vertices = vertices
+	for i in COUNT:
+		mesh.add_polygon(PackedInt32Array([i * 4, i * 4 + 1, i * 4 + 2, i * 4 + 3]))
+	var map := NavigationServer2D.map_create()
+	NavigationServer2D.map_set_active(map, true)
+	NavigationServer2D.map_set_use_async_iterations(map, false)
+	NavigationServer2D.map_set_cell_size(map, 1.0)
+	var region := NavigationServer2D.region_create()
+	NavigationServer2D.region_set_use_async_iterations(region, false)
+	NavigationServer2D.region_set_navigation_polygon(region, mesh)
+	NavigationServer2D.region_set_map(region, map)
+	NavigationServer2D.map_force_update(map)
+	var starts := PackedVector2Array()
+	for i in 50:
+		starts.append(Vector2((i % 10 + 0.5) * 4, (i / 10 + 0.5) * 4))
+	var parameters := NavigationPathQueryParameters2D.new()
+	parameters.map = map
+	parameters.path_search_max_polygons = 0
+	var result := NavigationPathQueryResult2D.new()
+	var targets := {"near": Vector2(50, 34), "far": Vector2(702, 662)}
+	var report := {"dimension": 2, "engine": Engine.get_version_info(), "polygons": COUNT,
+		"query_count": 50, "workers": 1, "search_max_polygons": 0, "rows": [], "workloads": {}}
+	for name: String in targets:
+		for round_index in 10:
+			var begin := Time.get_ticks_usec()
+			for start in starts:
+				parameters.start_position = start
+				parameters.target_position = targets[name]
+				NavigationServer2D.query_path(parameters, result)
+			var elapsed := Time.get_ticks_usec() - begin
+			if round_index >= 3:
+				report.rows.append({"workload": name, "round": round_index, "batch_us": elapsed})
+		var paths: Array[String] = []
+		var distances: Array[float] = []
+		var reached := 0
+		for start in starts:
+			parameters.start_position = start
+			parameters.target_position = targets[name]
+			NavigationServer2D.query_path(parameters, result)
+			var path := result.get_path()
+			paths.append(Marshalls.raw_to_base64(var_to_bytes(path)))
+			distances.append(start.distance_to(targets[name]))
+			if not path.is_empty() and path[-1].distance_to(targets[name]) < 0.01:
+				reached += 1
+		report.workloads[name] = {"paths": paths, "distances": distances, "reached": reached, "target": [targets[name].x, targets[name].y]}
+		assert(reached == 50)
+		print("2D_FULL_PATH_PROGRESS ", name, " reached=", reached)
+	NavigationServer2D.free_rid(region)
+	NavigationServer2D.free_rid(map)
+	var file := FileAccess.open(OS.get_cmdline_user_args()[0], FileAccess.WRITE)
+	file.store_string(JSON.stringify(report))
+	file.close()
+	quit()
+```
+project.godot
+```
+config_version=5
+
+[application]
+config/name="Navigation data layout and batch query experiment"
+
+[navigation]
+pathfinding/max_threads=8
+
+[threading]
+worker_pool/max_threads=8
+
+[rendering]
+renderer/rendering_method="gl_compatibility"
+```
+original_starts.json
+```
+[[-75.377,-2.06577,508.285],[-75.377,4.29424,522.101],[-58.1452,-2.06577,522.101],[-58.1452,-2.06577,537.312],[-39.7063,-2.06577,537.312],[-75.377,-2.06577,533.426],[-75.377,-2.06577,547.242],[-58.1452,-2.06577,547.242],[-58.1452,-2.06577,562.453],[-39.7063,-2.06577,562.453],[-75.377,-2.06577,560.086],[-75.377,-2.06577,573.903],[-58.1452,-2.06577,573.903],[-58.1452,-2.06577,589.114],[-39.7063,-2.06577,589.114],[-75.377,1.27252,585.752],[-75.377,1.27252,599.568],[-58.1452,1.27252,599.568],[-58.1452,1.27252,614.779],[-39.7063,1.27252,614.779],[-126.435,-2.06577,508.285],[-126.435,4.29424,522.101],[-109.204,-2.06577,522.101],[-109.204,-2.06577,537.312],[-90.7646,-2.06577,537.312],[-126.435,-2.06577,533.426],[-126.435,-2.06577,547.242],[-109.204,-2.06577,547.242],[-109.204,-2.06577,562.453],[-90.7646,-2.06577,562.453],[-126.435,-2.06577,560.086],[-126.435,-2.06577,573.903],[-109.204,-2.06577,573.903],[-109.204,-2.06577,589.114],[-90.7646,-2.06577,589.114],[-126.435,1.27252,585.752],[-126.435,1.27252,599.568],[-109.204,1.27252,599.568],[-109.204,1.27252,614.779],[-90.7646,1.27252,614.779],[-184.024,-2.06577,508.285],[-184.024,4.29424,522.101],[-166.792,-2.06577,522.101],[-166.792,-2.06577,537.312],[-148.353,-2.06577,537.312],[-184.024,-2.06577,533.426],[-184.024,-2.06577,547.242],[-166.792,-2.06577,547.242],[-166.792,-2.06577,562.453],[-148.353,-2.06577,562.453],[-184.024,-2.06577,560.086],[-184.024,-2.06577,573.903],[-166.792,-2.06577,573.903],[-166.792,-2.06577,589.114],[-148.353,-2.06577,589.114],[-184.024,1.27252,585.752],[-184.024,1.27252,599.568],[-166.792,1.27252,599.568],[-166.792,1.27252,614.779],[-148.353,1.27252,614.779],[-184.024,-2.06577,629.737],[-184.024,4.29424,643.553],[-166.792,-2.06577,643.553],[-166.792,-2.06577,658.764],[-148.353,-2.06577,658.764],[-184.024,-2.06577,654.878],[-184.024,-2.06577,668.694],[-166.792,-2.06577,668.694],[-166.792,-2.06577,683.905],[-148.353,33.1427,683.905],[-184.024,-2.06577,681.539],[-184.024,-2.06577,695.355],[-166.792,-2.06577,695.355],[-166.792,-2.06577,710.566],[-148.353,-2.06577,710.566],[-184.024,1.27252,707.204],[-184.024,1.27252,721.02],[-166.792,1.27252,721.02],[-166.792,1.27252,736.231],[-148.353,1.27252,736.231],[-184.024,-2.06577,629.737],[-184.024,4.29424,643.553],[-166.792,-2.06577,643.553],[-166.792,-2.06577,658.764],[-148.353,-2.06577,658.764],[-184.024,-2.06577,654.878],[-184.024,-2.06577,668.694],[-166.792,-2.06577,668.694],[-166.792,-2.06577,683.905],[-148.353,-2.06577,683.905],[-184.024,-2.06577,681.539],[-184.024,-2.06577,695.355],[-166.792,-2.06577,695.355],[-166.792,-2.06577,710.566],[-148.353,-2.06577,710.566],[-184.024,1.27252,707.204],[-184.024,1.27252,721.02],[-166.792,1.27252,721.02],[-166.792,1.27252,736.231],[-148.353,1.27252,736.231],[-228.298,10.2613,508.285],[-228.298,16.6213,522.101],[-211.066,10.2613,522.101],[-211.066,10.2613,537.312],[-192.627,10.2613,537.312],[-228.298,10.2613,533.426],[-228.298,10.2613,547.242],[-211.066,10.2613,547.242],[-211.066,10.2613,562.453],[-192.627,10.2613,562.453],[-228.298,10.2613,560.086],[-228.298,10.2613,573.903],[-211.066,10.2613,573.903],[-211.066,10.2613,589.114],[-192.627,10.2613,589.114],[-228.298,13.5996,585.752],[-228.298,13.5996,599.568],[-211.066,13.5996,599.568],[-211.066,13.5996,614.779],[-192.627,13.5996,614.779],[-279.356,10.2613,508.285],[-279.356,16.6213,522.101],[-262.125,10.2613,522.101],[-262.125,10.2613,537.312],[-243.686,10.2613,537.312],[-279.356,10.2613,533.426],[-279.356,10.2613,547.242],[-262.125,10.2613,547.242],[-262.125,10.2613,562.453],[-243.686,10.2613,562.453],[-279.356,10.2613,560.086],[-279.356,10.2613,573.903],[-262.125,10.2613,573.903],[-262.125,10.2613,589.114],[-243.686,10.2613,589.114],[-279.356,13.5996,585.752],[-279.356,13.5996,599.568],[-262.125,13.5996,599.568],[-262.125,13.5996,614.779],[-243.686,13.5996,614.779],[-336.945,10.2613,508.285],[-336.945,16.6213,522.101],[-319.713,10.2613,522.101],[-319.713,10.2613,537.312],[-301.274,10.2613,537.312],[-336.945,10.2613,533.426],[-336.945,10.2613,547.242],[-319.713,10.2613,547.242],[-319.713,10.2613,562.453],[-301.274,10.2613,562.453],[-336.945,10.2613,560.086],[-336.945,10.2613,573.903],[-319.713,10.2613,573.903],[-319.713,10.2613,589.114],[-301.274,10.2613,589.114],[-336.945,13.5996,585.752],[-336.945,13.5996,599.568],[-319.713,13.5996,599.568],[-319.713,13.5996,614.779],[-301.274,13.5996,614.779],[-336.945,10.2613,629.737],[-336.945,16.6213,643.553],[-319.713,10.2613,643.553],[-319.713,10.2613,658.764],[-301.274,10.2613,658.764],[-336.945,10.2613,654.878],[-336.945,10.2613,668.694],[-319.713,10.2613,668.694],[-319.713,10.2613,683.905],[-301.274,45.4698,683.905],[-336.945,10.2613,681.539],[-336.945,10.2613,695.355],[-319.713,10.2613,695.355],[-319.713,10.2613,710.566],[-301.274,10.2613,710.566],[-336.945,13.5996,707.204],[-336.945,13.5996,721.02],[-319.713,13.5996,721.02],[-319.713,13.5996,736.231],[-301.274,13.5996,736.231],[-336.945,10.2613,629.737],[-336.945,16.6213,643.553],[-319.713,10.2613,643.553],[-319.713,10.2613,658.764],[-301.274,10.2613,658.764],[-336.945,10.2613,654.878],[-336.945,10.2613,668.694],[-319.713,10.2613,668.694],[-319.713,10.2613,683.905],[-301.274,10.2613,683.905],[-336.945,10.2613,681.539],[-336.945,10.2613,695.355],[-319.713,10.2613,695.355],[-319.713,10.2613,710.566],[-301.274,10.2613,710.566],[-336.945,13.5996,707.204],[-336.945,13.5996,721.02],[-319.713,13.5996,721.02],[-319.713,13.5996,736.231],[-301.274,13.5996,736.231]]
+```
+Testing
+No new unit tests are included in this PR. The existing navigation tests and the full unit test suite pass locally. Endpoint consistency was also checked.
+Optimize navigation initial and end poly searches with BVHs
+…
+390d527
+```
+Use per-region BVHs to find the initial and end polys in 2D and 3D.
+Keep linear scans for small regions.
+```
+shaobin1991
+requested a review
+from a team
+as a code owner
+November 17, 2026 05:43
+matheusmdx
+added
+enhancement
+topic:navigation
+performance
+labels
+Nov 23, 2026
+matheusmdx
+added this to the
+4.x milestone
+Nov 23, 2026
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+enhancement
+performance
+topic:navigation
+2 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

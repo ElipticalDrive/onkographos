@@ -1,0 +1,168 @@
+--- v009.md
++++ v010.md
+@@ -9,5 +9,5 @@
+ **Inputs and Outputs:**
+ *   **Input:** A 3D tensor representing the scene parameter (e.g., density $\sigma$, opacity $\alpha$, or log-opacity $\log \alpha$) with shape $[D_x, D_y, D_z]$ or $[D_x, D_y, D_z, C]$ where $C$ is the channel count (e.g., 4 for RGBA) [S1, S4, unofficial][S5].
+-*   **Output:** A scalar loss value $L_{TV}$ and gradients with respect to the input tensor [S1, S4, unofficial].
++*   **Output:** Gradients with respect to the input tensor, injected directly into the optimizer's gradient buffer (skipping the standard forward pass) [S1, unofficial].
+ 
+ **Data Structures:**
+@@ -24,5 +24,5 @@
+     where $\Delta^2_x(\sigma) = (\sigma_{i,j,k} - \sigma_{i+1,j,k})^2$ and analogously for $y$ and $z$ [S2].
+ 
+-2.  **Anisotropic Total Variation (L1 Norm):** Sums the absolute differences along principal axes [S1, unofficial][S2].
++2.  **Anisotropic Total Variation (L1 Norm):** Sums the absolute differences along principal axes [S1, unofficial].
+     $$ L_{TV} = \frac{1}{|V|} \sum_{v \in V} \left( |\Delta_x(\sigma)| + |\Delta_y(\sigma)| + |\Delta_z(\sigma)| \right) $$
+ 
+@@ -45,5 +45,5 @@
+ 2.  **Compute Norm:**
+     *   For Isotropic TV: Square the gradients, sum them across axes, and take the square root [S4, unofficial].
+-    *   For Anisotropic TV: Take the absolute value of each gradient component and sum them [S1, unofficial][S2].
++    *   For Anisotropic TV: Take the absolute value of each gradient component and sum them [S1, unofficial].
+     *   For Log-Opacity TV: Compute the derivative of $\log(\alpha)$ using backward differences or rectangle rule [S5].
+ 3.  **Aggregate:** Average the per-voxel loss over the set of voxels $V$ (or $N$) [S2, S5].
+@@ -52,5 +52,5 @@
+     *   **Gradient Injection:** Skip the forward pass of the TV loss during backpropagation and directly add the pre-computed gradient values into the PyTorch tensor before the optimizer step [S1, unofficial].
+     *   **Dense vs. Sparse:** Compute TV densely for all grid points only in early iterations (e.g., first 10,000) to manage time; switch to sparse computation (only for voxels with non-zero gradients) later [S1, unofficial].
+-    *   **Stochastic Evaluation:** For large volumes, evaluate the loss stochastically on random contiguous segments of voxels [S2, S6].
++    *   **Stochastic Evaluation:** For large volumes, evaluate the loss stochastically on random contiguous segments of voxels for efficiency [S2, S6].
+ 
+ **Pseudocode:**
+@@ -59,5 +59,5 @@
+     """
+     Computes Total Variation loss for a 3D tensor.
+-    input_tensor: torch.Tensor of shape [Dx, Dy, Dz] or [Dx, Dy, Dz, C]
++    input_tensor: array-like of shape [Dx, Dy, Dz] or [Dx, Dy, Dz, C]
+     mode: 'isotropic' (L2) or 'anisotropic' (L1)
+     log_space: if True, apply TV to log(input_tensor)
+@@ -65,10 +65,10 @@
+     if log_space:
+         # Avoid log(0) by clamping
+-        safe_tensor = torch.clamp(input_tensor, min=1e-7)
+-        tensor = torch.log(safe_tensor)
++        tensor = clamp(input_tensor, min=1e-7)
++        tensor = log(tensor)
+     else:
+         tensor = input_tensor
+ 
+-    # Compute gradients along x, y, z
++    # Compute gradients along x, y, z using forward differences
+     # Shape remains [Dx-1, Dy, Dz], etc.
+     grad_x = tensor[:, :-1, :, :] - tensor[:, 1:, :, :]
+@@ -78,64 +78,53 @@
+     if mode == 'isotropic':
+         # L2 norm: sqrt(sum of squares)
+-        # Handle channel dimension if present
+-        if tensor.dim() == 4:
+-            # Sum over channels before sqrt? Or per channel?
+-            # Standard TV usually applies to scalar density. 
+-            # If multi-channel, sum squares across channels too.
+-            sq_sum = grad_x**2 + grad_y**2 + grad_z**2
+-            # If C > 1, sum over C
+-            if sq_sum.shape[1] > 1:
+-                sq_sum = sq_sum.sum(dim=1, keepdim=True)
+-            tv_per_voxel = torch.sqrt(sq_sum + 1e-8)
+-        else:
+-            tv_per_voxel = torch.sqrt(grad_x**2 + grad_y**2 + grad_z**2 + 1e-8)
++        sq_sum = grad_x**2 + grad_y**2 + grad_z**2
++        # If multi-channel, sum over channels
++        if len(sq_sum.shape) > 3:
++            sq_sum = sum_over_channels(sq_sum)
++        tv_per_voxel = sqrt(sq_sum + 1e-8)
+     elif mode == 'anisotropic':
+         # L1 norm: sum of absolute values
+-        tv_per_voxel = torch.abs(grad_x) + torch.abs(grad_y) + torch.abs(grad_z)
++        tv_per_voxel = abs(grad_x) + abs(grad_y) + abs(grad_z)
+     else:
+         raise ValueError("Unknown mode")
+ 
+-    # Average over all voxels
+-    # Note: The number of voxels in the gradient tensor is slightly less than input
+-    # but for large grids, this difference is negligible. 
+-    # We divide by the number of elements in the gradient tensor.
+-    loss = tv_per_voxel.mean()
++    # Average over all voxels in the gradient tensor
++    loss = mean(tv_per_voxel)
+     return loss
+ 
+ def efficient_tv_backward(input_tensor, tv_weight, dense_mode=True):
+     """
+-    Injects TV gradients directly into the input tensor's gradient buffer.
+-    This mimics the behavior of dvgo_model.total_variation_add_grad [S1, unofficial].
++    Computes TV gradients and scatters them directly into the input tensor's gradient buffer.
++    Mimics the custom CUDA kernel behavior [S1, unofficial].
+     """
+-    # 1. Compute gradients (same as above)
++    # 1. Compute gradients
+     grad_x = input_tensor[:, :-1, :, :] - input_tensor[:, 1:, :, :]
+     grad_y = input_tensor[:, :, :-1, :] - input_tensor[:, :, 1:, :]
+     grad_z = input_tensor[:, :, :, :-1] - input_tensor[:, :, :, 1:]
+ 
+-    # 2. Compute TV gradient w.r.t input
+-    # For isotropic L2: d/dx sqrt(x^2) = x / sqrt(x^2)
+-    # We need to scatter these gradients back to the original tensor positions
++    # 2. Compute magnitude for isotropic L2 normalization
++    mag = sqrt(grad_x**2 + grad_y**2 + grad_z**2 + 1e-8)
+     
+-    # Calculate magnitude for isotropic
+-    mag = torch.sqrt(grad_x**2 + grad_y**2 + grad_z**2 + 1e-8)
++    # 3. Compute normalized gradients (direction of steepest ascent)
++    grad_x_norm = grad_x / mag
++    grad_y_norm = grad_y / mag
++    grad_z_norm = grad_z / mag
++
++    # 4. Scatter gradients back to original tensor positions
++    # Initialize gradient buffer with zeros
++    grad_buffer = zeros_like(input_tensor)
+     
+-    # Normalize gradients
+-    # grad_x_norm = grad_x / mag
+-    # grad_y_norm = grad_y / mag
+-    # grad_z_norm = grad_z / mag
++    # Add contributions from forward differences
++    # grad_x_norm[i,j,k] affects input[i,j,k] and input[i+1,j,k]
++    grad_buffer[:, :-1, :, :] += grad_x_norm
++    grad_buffer[:, 1:, :, :] -= grad_x_norm
++    grad_buffer[:, :, :-1, :] += grad_y_norm
++    grad_buffer[:, :, 1:, :] -= grad_y_norm
++    grad_buffer[:, :, :, :-1] += grad_z_norm
++    grad_buffer[:, :, :, 1:] -= grad_z_norm
+     
+-    # For anisotropic L1: sign(x)
+-    # grad_x_sign = torch.sign(grad_x)
+-    
+-    # 3. Scatter gradients back to input tensor
+-    # This is complex to implement purely in Python without scatter_add
+-    # The source [S1, unofficial] uses a custom CUDA kernel for this.
+-    # Here we describe the logic:
+-    # For each voxel (i,j,k), the gradient comes from differences with neighbors.
+-    # dL/d_sigma_i = sum of normalized gradients from edges connected to i.
+-    
+-    # Simplified placeholder for the complex scatter operation required for exact gradient injection
+-    # In practice, this is done via a custom CUDA kernel [S1, unofficial].
+-    pass
++    # Scale by weight and add to optimizer's gradient buffer
++    # optimizer.grad += tv_weight * grad_buffer
++    return grad_buffer
+ 
+ # Usage in training loop [S1, unofficial]
+@@ -151,5 +140,4 @@
+ *   **Precision:** Computing TV densely for all grid points is time-consuming; restrict to early iterations or sparse voxels [S1, unofficial].
+ *   **Transparency Artifacts:** Standard TV on opacity may not sufficiently penalize transparent floaters. Using log-opacity increases sensitivity to small $\alpha$ values [S5].
+-*   **Boundary Conditions:** Finite difference schemes create tensors of size $D-1$. Ensure consistent handling of boundaries or padding [S4, unofficial].
+ *   **Degenerate Input:** Avoid $\log(0)$ by clamping opacity values before taking the logarithm [S5].
+ 
+@@ -181,10 +169,10 @@
+ 
+ ### SART with TV Regularisation
+-SART (Simultaneous Algebraic Reconstruction Technique) combined with TV regularization [S9, unofficial]. Typical parameters are 500 iterations and a TV weight $\lambda_{TV} = 0.01$ [S9, unofficial]. In sparse-view scenarios (e.g., 3 views), it achieves $\approx 85\%$ volumetric error on LIDC-IDRI-0001, compared to 0.2% for AReT [S9, unofficial].
++SART (Simultaneous Algebraic Reconstruction Technique) combined with TV regularization [S9, unofficial]. Typical parameters are 500 iterations and a TV weight $\lambda_{TV} = 0.01$ [S9, unofficial]. In sparse-view scenarios (e.g., 3 views), SART with TV regularization achieves $\approx 85\%$ volumetric error on LIDC-IDRI-0001, compared to $0.2\%$ for AReT [S9, unofficial].
+ 
+ ## Operating characteristics
+ *   **Time Complexity:** Computing TV loss is $O(N)$ where $N$ is the number of voxels, but the constant factor is high due to multiple memory accesses and kernel launches if not optimized [S1, unofficial]. Fusing into a single CUDA kernel reduces overhead [S1, unofficial].
+-*   **Memory Complexity:** Requires storing the input tensor and potentially intermediate gradient tensors. Sparse evaluation reduces memory bandwidth pressure [S1, unofficial][S2].
+-*   **Performance:** Efficient TV loss (CUDA fused) is significantly faster than naive PyTorch implementations [S1, unofficial]. Stochastic evaluation on random segments further reduces training time [S2, S6].
++*   **Memory Complexity:** Requires storing the input tensor and potentially intermediate gradient tensors [S1, unofficial][S2]. Sparse evaluation reduces memory bandwidth pressure [S1, unofficial][S2].
++*   **Performance:** Efficient TV loss (CUDA fused) is significantly faster than naive PyTorch implementations [S1, unofficial]. Stochastic evaluation on random segments is used for efficiency [S2, S6].
+ *   **Strengths:** Effective at removing floaters and holes in explicit representations [S1, unofficial]. Enforces compact, smooth geometry [S2]. Works well with sparse-view tomography [S9, unofficial].
+ *   **Limitations:** Computationally expensive for dense grids if applied throughout training [S1, unofficial]. Anisotropic TV may introduce grid-aligned artifacts [S1, unofficial][S2]. Log-opacity TV is sensitive to small opacity values [S5].

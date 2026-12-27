@@ -1,0 +1,238 @@
+# GPU Frustum Culling and Indirect Draw in Vulkan
+
+A C++20 / Vulkan project for GPU frustum culling and indirect drawing.
+The current version renders a checkerboard floor and a configurable sphere grid (400 spheres by default) with individual or grouped GPU frustum culling and the same fixed-slot indexed indirect drawing.
+
+Research scope: [Gaussian Point Splatting](https://jorisar.nl/gaussian_point_splatting/) studies a full stochastic Gaussian renderer. This project adapts only its supporting grouped-culling mechanism (§3.5) to mesh instances; it does not reproduce the paper's atomic point splatting, workload distribution or opacity correction.
+
+[Project page, report and presentation](https://chanasuek.me/GPU-Frustum-Culling-and-Indirect-Draw-in-Vulkan/) · [Demo videos](#demo-videos) · [Experiment protocols and archived results](experiments/README.md).
+
+## Build
+
+From the repository root, with the [dependencies](#dependencies) installed:
+
+```sh
+./build.sh
+```
+
+The build compiles the floor/sphere vertex/fragment shaders and all culling compute shaders into SPIR-V files in `build/shaders/`.
+The executable loads shaders from the absolute build path recorded by CMake, so it can be launched from another working directory. Reconfigure and rebuild if relocating the build tree.
+
+On Windows, run `cmake -S . -B build` and then `cmake --build build --config Release --parallel 4`.
+
+## Run the experiments with one command
+
+On a Linux Vulkan desktop with IMMEDIATE presentation, the Vulkan validation layer, Python 3 and a readable GPU frequency sensor in Hz:
+
+```sh
+python3 experiments/run.py
+```
+
+This builds Release, runs CTest, checks the historical archive and runs 18 GPU correctness cases. It then prints a fresh baseline and six grouped measurements at 102,400 spheres (L1 and L3, single-pass grid, two-pass grid and two-pass Morton). Each row averages 180 angles after warm-up. The quick run reads the current clock without changing it. If automatic sensor discovery is ambiguous, set `CG_GPU_CLOCK_PATH` to the sensor for the selected Vulkan GPU.
+
+For the complete report protocols on the original AC-powered Radeon 860M workstation:
+
+```sh
+python3 experiments/run.py --full
+```
+
+This runs the no-vsync group-level search, independent tuning confirmation, 409,600-sphere retest, matched two-pass Grid/Morton comparison, and separate automatic-clock pass profile in order. The fixed-clock stages need local PolicyKit authorisation. A fresh run may select different levels. Each launch prints a new `build/runs/<timestamp>/` directory. Quick runs produce per-run logs, clock traces, `runs.csv` and `summary.csv`. The full study writes the confirmed culling and total rows to `summary.csv`, plus per-study tables, JSON and raw logs. The [evidence index](experiments/README.md) includes the separate original FIFO studies and RenderDoc captures.
+
+## Run
+
+Linux:
+
+```sh
+./build/gpu_culling
+```
+
+To select grouped culling with the same scene and drawing path:
+
+```sh
+./build/gpu_culling --grouped
+```
+
+To keep the same grid groups but separate coarse and fine culling into two GPU dispatches:
+
+```sh
+./build/gpu_culling --grouped-two-pass --grid-side 1280 --group-level 3 --no-vsync
+```
+
+`--grouped-two-pass` enables grouped mode by itself. The first dispatch uses one invocation per
+group (64 invocations per workgroup) to write an AABB visibility flag. After a compute-to-compute
+buffer barrier, the second dispatch uses one invocation per sphere (64 per workgroup), reading its
+group flag before the sphere test. The original `--grouped` still uses one 16-invocation workgroup
+per group, with strided member loops. All three modes retain the same fixed-slot indirect draw path.
+
+The two-pass buffers are allocated once: 4 bytes per group for visibility and 4 bytes per sphere
+for the original-object-to-group lookup. CPU grouping also prepares that lookup. Both grouped
+schedules support the default grid blocks or the optional Morton grouping below.
+The existing `cull` timestamp interval covers both dispatches and the intervening barrier together.
+Two-pass mode additionally prints `GPU culling passes`: `group` measures the coarse dispatch,
+and `object` measures group-flag lookup, surviving sphere tests and indirect command writes.
+The [two-pass study](experiments/two-pass/recorded/result.md) compares Grid and Morton under the same dispatch schedule.
+
+To group spatially sorted object IDs instead of grid blocks, add `--morton`:
+
+```sh
+./build/gpu_culling --morton --grid-side 1280 --group-level 3 --no-vsync
+./build/gpu_culling --grouped-two-pass --morton --grid-side 1280 --group-level 3 --no-vsync
+```
+
+`--morton` enables grouped culling by itself and combines with either schedule. During CPU scene
+preparation, each coordinate is normalized to its axis's scene bounds and quantized to 21 bits.
+Interleaving those bits produces a 63-bit Morton key stored in `uint64_t`; original object ID breaks
+equal-key ties. Constant axes contribute zero bits. Consecutive sorted IDs form groups whose AABBs
+include complete sphere radii. Positions, mesh data, original IDs and indirect slots stay unchanged.
+This is a CPU `std::sort` performed once for the static scene, outside GPU timestamp intervals.
+It requires temporary key/ID storage and adds startup time; it is not a per-frame GPU sorting pass.
+
+For Morton grouping, level L sets a maximum of `(4 × 2^(L-1))²` members per group, capped by the
+scene count: L1 = 16, L2 = 64, L3 = 256. The last group can be partial. This matches grid blocks'
+nominal capacity; partial grid edges may give the two strategies different group counts. Logs show
+actual group counts, and timestamp mode names gain a `-morton` suffix. Group size remains an
+experiment parameter, rather than the paper's fixed target of roughly one million groups.
+This adapts the paper's spatial ordering and group-then-member frustum tests to sphere meshes;
+Gaussian bounds, packed culling masks, occlusion culling and the complete renderer are outside scope.
+
+To draw a 40 × 40 grid (1,600 spheres) without rebuilding:
+
+```sh
+./build/gpu_culling --grid-side 40
+./build/gpu_culling --grid-side 40 --grouped
+```
+
+`--grid-side` accepts an integer from 1 to 65535; the actual maximum depends on GPU limits and available memory. Omitting it keeps 20 × 20. Spacing, radius, camera and the 20-metre floor stay fixed, so larger grids extend beyond the floor and can extend beyond the camera's 100-metre far plane.
+
+To use larger groups while keeping the same spheres:
+
+```sh
+./build/gpu_culling --grid-side 40 --grouped --group-level 2
+```
+
+`--group-level` defaults to 1 and accepts 1–15. Each group spans up to `4 × 2^(L-1)` rows and columns: level 1 = 4 × 4, level 2 = 8 × 8, level 3 = 16 × 16, and level 7 = 256 × 256. Level 15 spans every supported grid. A block larger than the grid produces one group. Bounds are recomputed from the actual members, including sphere radii; the spheres stay in place. Use `--grouped` to enable group tests; per-object mode ignores group bounds.
+
+Larger groups can reduce parallelism and require more member tests when a coarse box survives, so increasing the level does not guarantee a speedup.
+
+To select X11/XWayland when available:
+
+```sh
+XDG_SESSION_TYPE=x11 ./build/gpu_culling
+```
+
+For measurements without application-requested vsync:
+
+```sh
+./build/gpu_culling --grid-side 1280 --no-vsync
+./build/gpu_culling --grid-side 1280 --grouped --group-level 3 --no-vsync
+```
+
+`--no-vsync` requires surface support for `VK_PRESENT_MODE_IMMEDIATE_KHR`; it fails explicitly if unavailable. Preview still defaults to FIFO. The chosen mode is logged and preserved during resize. IMMEDIATE does not request a vertical-blank wait, but compositor/driver scheduling and GPU dependencies can still affect elapsed intervals.
+
+Windows with a Visual Studio multi-configuration build:
+
+```powershell
+.\build\Release\gpu_culling.exe
+```
+
+Append `--smoke-test` for a short rendering and shutdown check. After GPU work finishes, it reads the final indirect commands and checks every object's visibility and draw parameters against a CPU reference. Normal rendering does not read visibility back to the CPU. This is a correctness check, not a benchmark.
+
+Flags combine in either order, for example `./build/gpu_culling --grouped --smoke-test`. Both modes check against the same individual-sphere CPU reference, so a coarse group rejection must not remove a sphere the individual method would keep.
+
+Run the window-free CPU checks with:
+
+```sh
+ctest --test-dir build --output-on-failure
+```
+
+GPU/desktop checks for grid/Morton grouping and both grouped schedules (Khronos validation layer and
+IMMEDIATE support required; logs go to the selected directory):
+
+```sh
+python3 tests/two_pass_smoke.py build/gpu_culling build/two-pass-checks
+```
+
+## Demo videos
+
+- [Full demo (90 seconds)](demo-90sec.mp4)
+- [Short demo (30 seconds)](demo-30sec.mp4)
+
+Both videos are recorded at 1920 × 1080 with audio, before the IMMEDIATE update. Their original FIFO study and the new no-vsync study are separate sessions. For controlled measurements and limitations, see [Recorded experiments](#recorded-experiments); screen-recording timings are not benchmark results.
+
+## Dependencies
+
+- CMake 3.24+ and a C++20 compiler.
+- Vulkan 1.3+ headers and loader (development package or Vulkan SDK), plus a compatible GPU driver.
+- `glslc` shader compiler (from the Vulkan SDK or the platform's shaderc package).
+- A non-CPU Vulkan device supporting dynamic rendering, synchronization2, `VK_KHR_swapchain`, `multiDrawIndirect`, `drawIndirectFirstInstance`, and the requested number of indirect draws per call (400 by default). The selected shared queue must support timestamps (`timestampValidBits > 0`) with positive `timestampPeriod`. The grid must also fit compute dispatch and storage-buffer limits; two-pass mode requires at least six storage-buffer descriptors per compute stage/set. Unsupported sizes/modes are rejected before allocating the CPU scene.
+- GLFW 3.4: CMake uses installed 3.4.0 or fetches the upstream 3.4 tag. Fetching requires Git/network access; building GLFW also needs the platform's window-system development packages.
+- GLM 1.0.1+: CMake uses an installed package or fetches the upstream 1.0.1 tag, which requires Git/network access.
+- A graphical desktop session to run.
+
+## Current behavior
+
+- Inspects physical devices and queue families, then selects a GPU with graphics, compute, and presentation support in one queue family.
+- Creates a window surface, logical device, swapchain, and image views.
+- Draws a 20 × 20 metre floor with 1-metre gray checker cells over a dark-blue background using dynamic rendering and an indexed graphics pipeline.
+- Prepares sphere positions on the CPU in a centered square grid (20 × 20 by default), with 1-metre center spacing and radius 0.25 metres. `--grid-side N` selects N × N spheres. Centers sit 0.25 metres above the floor plane.
+- Generates one shared sphere mesh: 16 slices and 8 stacks, giving 114 local-space vertices and 224 triangles with outward winding. Uses a second vertex binding for per-instance positions and simple fixed directional lighting.
+- Extracts six normalized frustum planes from the camera's Vulkan zero-to-one-depth view-projection matrix. A compute shader tests each sphere and rewrites one fixed indirect slot per object, setting `instanceCount` to 0 or 1 and preserving the object ID in `firstInstance`.
+- `--grouped` selects a second compute shader: one workgroup tests each group AABB, then its lanes fine-test members only if the group survives. Rejected groups still clear every member's command slot. The default remains per-object testing.
+- Builds static groups from spatial grid blocks (4 × 4 by default, giving 25 groups in the default scene), including partial edge blocks and full sphere radii in each AABB. `--group-level L` doubles the block side with each level. `--morton` instead groups consecutive spatially sorted IDs, with the same nominal member capacity. Both strategies retain original object IDs and position data; the default group size is not a measured optimum.
+- Synchronizes compute writes before `vkCmdDrawIndexedIndirect` consumes one slot per sphere. Both modes keep the same draw path and scene; there is no compaction or occlusion culling. The floor is drawn directly.
+- Uploads floor/sphere vertices, indices and sphere positions into host-visible buffer memory through a shared create/allocate/upload helper. Sends the camera's view-projection matrix through push constants.
+- Uses a depth attachment for correct opaque visibility, clears it every frame and recreates it with the swapchain size. Selects a supported depth-only format (D32 float preferred, D16 fallback).
+- Rotates the camera in place once every ten seconds of active preview time, keeping its position at (0, 2, 0) and downward pitch at 20 degrees.
+- Updates perspective for the current drawable size; minimize/zero-size pauses rendering and rotation, and restore resumes the same rotation phase.
+- Handles resize and minimize/restore, and releases resources on exit. Press Escape or close the window to quit.
+- Records GPU timestamp pairs around culling and drawing, and the interval spanning both. Prints mean `cull`, `draw` and `total` milliseconds every 120 presented frames, before resize, and at shutdown. Reads completed results after the existing frame fence; no extra per-frame wait is added.
+- Reports include the mode, drawable dimensions and completed query sample count. Resize flushes the old segment and starts new statistics, so results from different resolutions are not averaged together.
+
+## GPU timing boundaries
+
+Four `vkCmdWriteTimestamp2` queries use TOP/BOTTOM stages: cull start, cull end, draw start and draw end. Two-pass mode writes four additional queries immediately around the group and object dispatches. The query pool has eight slots; single-pass modes read only the four queries they write. `cull` includes compute command generation and its barriers; `draw` includes attachment transitions/clears, floor and sphere rendering, and the final colour transition. `total` spans cull start through draw end. CPU fence/acquisition/presentation call time is not measured, but GPU dependencies or idle time inside an interval can be included.
+
+These are approximate GPU elapsed intervals, not isolated shader execution costs. Pipeline work can overlap, so **do not add cull + draw to obtain total**. Results are converted using the device's nanoseconds-per-tick and the queue's valid timestamp bits, including one counter wrap. The final submitted sample is collected before resize/shutdown releases its query pool.
+Likewise, `group + object` is not defined to equal `cull`: the intervals have different boundaries
+and can include dependency waits. Extra timestamp writes can affect short workloads; instrumented
+runs form a new result set and are not pooled with earlier measurements.
+
+Normal preview logging does not discard warm-up or export CSV. The separate [experiment package](experiments/README.md) contains the controlled protocol, frozen results, raw clock/log evidence and opt-in reproduction tools.
+
+## Recorded experiments
+
+The latest [IMMEDIATE study](experiments/no-vsync/recorded/result.md) contains 42 screening runs and 56 independent confirmation runs. A separate [performance-engineering follow-up](experiments/no-vsync-tuning/recorded/performance-engineering.md) compares default L1, profile-selected L3 and per-object culling at 1,638,400 spheres in 12 new runs. L1→L3 reduces median culling 19.9% (1.817→1.456 ms), but total increases 0.5% (19.416→19.512 ms); this does not establish a whole-renderer improvement.
+
+The author selected a [fresh 409,600-sphere retest](experiments/retest-640/recorded/result.md) to replace that count's main-table row: 40 discovery runs across per-object/L1–L9, then 16 independent confirmation runs. L2 has the lowest culling median (17.8% lower than its fresh reference), nearly tied with L3; L3 has the lowest total median (3.6% lower). Other counts still use the original IMMEDIATE confirmation study. The earlier 409,600-sphere data remain unchanged for the within-study fixed-L3 count ablation and between-session comparison; results are not pooled.
+
+The previously selected [FIFO results](experiments/level-search/recorded/result.md), fixed-L3 studies and two verified RenderDoc captures remain unchanged. Sessions are not pooled. CPU workload predictions explain the work partition but are not GPU hardware counters.
+
+Run `python3 experiments/verify_evidence.py` to check the archived files, clock/oracle records and statistics without a GPU. See [experiments/README.md](experiments/README.md) for the folder inventory, measured machine, limitations and commands for rebuilding/rerunning the tools. New runs go under `build/` and do not overwrite the recorded data.
+
+## License and AI assistance
+
+Original project code and documentation use the [MIT License](LICENSE). Upstream material retains its own terms; see [third-party notices and research credits](THIRD_PARTY_NOTICES.md). The [AI-use log](AI_USE.md) records contribution roles, assistance and verification, with design decisions and analysis attributed to the project author.
+
+## Source layout
+
+| File | Responsibility |
+|---|---|
+| `src/main.cpp` | Floor/sphere scene data and uploads, shader loading, graphics pipelines, window/instance/surface setup, event loop, resize coordination, and shutdown. |
+| `src/device.hpp / .cpp` | Device inspection, GPU selection, and logical-device/queue creation. |
+| `src/swapchain.hpp / .cpp` | Swapchain state, images, image views, and cleanup. |
+| `src/frame.hpp / .cpp` | Frame/query resources, command recording, completed GPU timing collection, synchronization, and presentation. |
+| `src/depth.hpp / .cpp` | Depth attachment format, image, memory, view, and cleanup. |
+| `src/culling.hpp / .cpp` | Spatial group/member generation, AABBs, frustum planes, CPU reference, compute resources, synchronization and smoke-test verification. |
+| `src/timing.hpp` | GPU interval totals and timestamp-counter-to-millisecond conversion. |
+| `src/vulkan_utils.hpp` | Shared Vulkan result-checking helper. |
+| `shaders/floor.vert / .frag` | Camera transformation and procedural checkerboard color. |
+| `shaders/sphere.vert / .frag` | Per-instance translation and simple sphere lighting. |
+| `shaders/cull.comp` | Per-sphere GPU frustum tests and fixed-slot indirect commands. |
+| `shaders/cull_grouped.comp` | Shared group-AABB rejection followed by per-member sphere tests and fixed-slot commands. |
+| `shaders/cull_groups.comp / cull_grouped_objects.comp` | Separate coarse and fine dispatches, sharing group-visibility flags and an original-object-to-group lookup. |
+| `tests/culling_test.cpp` | Six-plane boundaries, tangent spheres/AABBs, camera transforms, group coverage and partial-block checks. |
+| `tests/morton_test.cpp` | Spatial key order, equal-key determinism, degenerate axes, complete bounds, inverse mapping and invalid inputs. |
+| `tests/two_pass_smoke.py` | GPU command-oracle and synchronization checks for grid/Morton grouping, both schedules and padded/partial groups. |
+| `tests/timing_test.cpp` | Timestamp period conversion, valid-bit masks, wraparound, overlapping intervals and two-pass query decoding. |
+| `tests/grid_arguments_test.cmake` | Reject invalid or missing grid dimensions and group levels before window creation. |
+| `CMakeLists.txt` | Executable sources, dependencies, shader compilation, and compiler options. |

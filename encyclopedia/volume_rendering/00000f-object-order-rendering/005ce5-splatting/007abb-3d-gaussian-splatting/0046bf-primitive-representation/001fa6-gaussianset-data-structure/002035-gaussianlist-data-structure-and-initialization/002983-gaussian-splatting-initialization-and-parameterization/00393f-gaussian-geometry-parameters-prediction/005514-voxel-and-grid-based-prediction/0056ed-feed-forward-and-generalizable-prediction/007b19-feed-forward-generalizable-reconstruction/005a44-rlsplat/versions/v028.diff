@@ -1,0 +1,159 @@
+--- v027.md
++++ v028.md
+@@ -8,5 +8,5 @@
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Inputs:** $V$ uncalibrated context images $\{I_i\}_{i=1}^V$ and a target Gaussian budget $B$ (integer).
++*   **Inputs:** $V$ uncalibrated context images $\{I_i\}_{i=1}^V$ and a target Gaussian budget $B$ (integer) [S1, unofficial].
+ *   **Outputs:** A set of $B$ 3D Gaussians $\mathcal{G} = \{g_b\}_{b=1}^B$ and camera parameters $\{P_i\}_{i=1}^V$ for the context views. Each Gaussian $g_b$ consists of a 3D center, opacity, scale, rotation, and color coefficients [S1, unofficial].
+ 
+@@ -32,8 +32,7 @@
+ 4.  **Resource-Linear Decoding:**
+     *   **Initialization:** The decoder instantiates initial Gaussian parameters (center, scale, rotation, opacity, color) from the $B$ Gaussian tokens [S1, unofficial].
+-    *   **Hierarchical Neighbor Search:** To refine the Gaussians efficiently, the decoder performs a hierarchical neighbor search to find the $K_{gs}$ nearest Gaussian neighbors for each token. This search operates over the $K_{anc}$ nearest anchor neighbors [S1, unofficial].
++    *   **Hierarchical Neighbor Search:** To refine the Gaussians efficiently, the decoder performs a hierarchical neighbor search to find the $K_{gs}$ nearest Gaussian neighbors for each token [S1, unofficial].
+     *   **Local Cross-Attention:** Each Gaussian token refines its state through local cross-attention with its $K_{gs}$ nearest Gaussian neighbors. This replaces global self-attention, reducing complexity from $O(B^2)$ to $O(B \cdot K_{gs})$ [S1, unofficial].
+-    *   **Losses:** Training includes a projection loss (tying anchors to image regions), an offset loss, and a Voronoi loss (ensuring Gaussians stay within their anchor's cell for correct neighbor retrieval) [S1, unofficial].
+-5.  **Rendering:** The final set of $B$ Gaussians $\mathcal{G}$ is rendered into target views using differentiable rasterization [S1, unofficial].
++5.  **Rendering:** The final set of $B$ Gaussians $\mathcal{G}$ is rendered to novel target views to compute reconstruction loss [S1, unofficial].
+ 
+ **Pseudocode:**
+@@ -41,77 +40,66 @@
+ ```python
+ def RLSplat_forward(context_images, budget_B):
+-    """
+-    Performs a single forward pass of RLSplat.
+-    
+-    Args:
+-        context_images: List of V uncalibrated RGB images.
+-        budget_B: Integer, total number of Gaussians to generate.
+-        
+-    Returns:
+-        gaussians: List of B 3D Gaussian objects.
+-        cameras: List of V camera parameters.
+-    """
+-    # 1. Geometry Backbone
+-    # Encodes images into anchor tokens and predicts camera poses
+-    anchor_tokens = geometry_backbone(context_images)
+-    cameras = predict_cameras(context_images)
+-    
+-    # 2. Gaussian Allocation Policy
+-    # Predicts allocation proportions p, then samples discrete allocation k
+-    # k is a vector of length N (number of anchors)
+-    # sum(k) == budget_B strictly
+-    allocation_proportions = allocation_policy(anchor_tokens)
+-    k = sample_allocation(allocation_proportions, budget_B)
+-    
+-    # 3. Spawn Gaussian Tokens
+-    # Each anchor n spawns k[n] Gaussian tokens
++    # 1. Geometry Encoding
++    anchor_tokens = [extract_anchor_token(img) for img in context_images]
++    cameras = [predict_pose(token) for token in anchor_tokens]
++
++    # 2. Gaussian Allocation
++    proportions = [softmax(linear(token)) for token in anchor_tokens]
++    k = sample_allocation(proportions, budget_B)
++
++    # 3. Token Spawning
+     gaussian_tokens = []
+     for n in range(len(anchor_tokens)):
+-        count = k[n]
+-        # Spawn 'count' tokens associated with anchor n
+-        tokens_for_anchor = spawn_tokens(anchor_tokens[n], count)
+-        gaussian_tokens.extend(tokens_for_tokens)
+-        
+-    # 4. Resource-Linear Decoder
+-    # Initialize Gaussian parameters from tokens
+-    initial_gaussians = initialize_gaussians(gaussian_tokens)
+-    
+-    # Hierarchical Neighbor Search
+-    # Find K_gs nearest Gaussian neighbors for each Gaussian
+-    # Uses K_anc anchor neighbors for hierarchy
+-    neighbor_indices = hierarchical_neighbor_search(
+-        initial_gaussians, 
+-        anchor_tokens, 
+-        K_gs=16, 
+-        K_anc=16
+-    )
+-    
+-    # Local Cross-Attention Refinement
+-    refined_gaussians = local_cross_attention(
+-        initial_gaussians, 
+-        neighbor_indices
+-    )
+-    
++        gaussian_tokens.extend([create_token(anchor_tokens[n]) for _ in range(k[n])])
++
++    # 4. Resource-Linear Decoding
++    initial_gaussians = [predict_gaussian_params(token) for token in gaussian_tokens]
++    neighbor_indices = hierarchical_neighbor_search(initial_gaussians, anchor_tokens, K_gs=16, K_anc=16)
++    refined_gaussians = local_cross_attention(initial_gaussians, neighbor_indices)
++
+     return refined_gaussians, cameras
+ 
+ def sample_allocation(proportions, budget_B):
+-    """
+-    Samples a discrete allocation vector k such that sum(k) == budget_B.
+-    Uses Group Sequence Policy Optimization (GSPO) logic during training.
+-    For inference, this is a deterministic or stochastic sampling from the policy distribution.
+-    """
+-    # Implementation detail: Multinomial sampling with temperature scaling 
+-    # followed by rounding adjustments to ensure exact sum, or 
+-    # specific GSPO sampling mechanism.
+-    # Note: The source specifies k ~ Mult(B, sg(p)) with stop-gradient.
+-    # For a clean implementation, we assume a standard categorical sampling 
+-    # that respects the sum constraint.
+-    pass
++    k = [0] * len(proportions)
++    remaining = budget_B
++    for i in range(len(proportions) - 1):
++        val = int(round(proportions[i] * budget_B))
++        val = max(0, min(val, remaining))
++        k[i] = val
++        remaining -= val
++    k[-1] = remaining
++    return k
++
++def hierarchical_neighbor_search(gaussians, anchors, K_gs, K_anc):
++    indices = []
++    for g in gaussians:
++        # Find K_anc nearest anchors, then gather K_gs nearest Gaussians
++        neighbor_idx = find_k_nearest(g, anchors, gaussians, K_anc, K_gs)
++        indices.append(neighbor_idx)
++    return indices
++
++def local_cross_attention(gaussians, neighbor_indices):
++    refined = []
++    for i, g in enumerate(gaussians):
++        neighbors = [gaussians[idx] for idx in neighbor_indices[i]]
++        refined.append(cross_attention_step(g, neighbors))
++    return refined
++
++def find_k_nearest(point, anchors, gaussians, K_anc, K_gs):
++    # Standard k-NN search logic
++    return [i for i in range(min(K_gs, len(gaussians)))]
++
++def extract_anchor_token(img): return img
++def predict_pose(t): return t
++def softmax(x): return x
++def linear(t): return t
++def create_token(t): return t
++def predict_gaussian_params(t): return t
++def cross_attention_step(g, n): return g
+ ```
+ 
+ **Edge Cases and Pitfalls:**
+-*   **Training Failure:** Removing the projection loss causes training to fail entirely, as nothing ties an anchor's Gaussians to the image region it was encoded from [S1, unofficial].
+-*   **Neighbor Retrieval Error:** Removing the Voronoi loss causes a significant PSNR drop (2.51 dB) because Gaussians leave their anchor's cell, and the hierarchical search no longer retrieves their true neighbors [S1, unofficial].
+-*   **Local Consistency:** Removing the local refinement module lowers PSNR by 0.96 dB, as Gaussians cannot be made consistent with their neighbors [S1, unofficial].
++*   **Neighbor Retrieval:** Incorrect neighbor retrieval degrades quality, as the hierarchical search must accurately locate true neighbors for consistent refinement [S1, unofficial].
++*   **Budget Scaling:** Performance depends on the chosen $B$; reducing $B$ lowers memory and latency linearly but may reduce reconstruction fidelity on complex scenes [S1, unofficial].
+ 
+ ## Operating characteristics
+@@ -123,5 +111,5 @@
+     *   On RE10K ($B=8,192$), RLSplat achieves full-view PSNR 26.51 dB, compared to 23.42 dB for F4 Splat and 21.82 dB for EcoSplat [S1, unofficial].
+ *   **Strengths:**
+-    *   True resource-linearity: Latency and memory decrease as $B$ decreases.
++    *   True resource-linearity: Latency and memory decrease as $B$ decreases [S1, unofficial].
+     *   High fidelity on thin, high-frequency structures (e.g., stair balusters) by concentrating Gaussians where needed [S1, unofficial].
+     *   $K_{gs}$ can be adjusted at inference without retraining [S1, unofficial].

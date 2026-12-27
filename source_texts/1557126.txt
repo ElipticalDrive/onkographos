@@ -1,0 +1,123 @@
+Open 3D Engine (O3DE) is an Apache 2.0-licensed multi-platform 3D engine that enables developers and content creators to build AAA games, cinema-quality 3D worlds, and high-fidelity simulations without any fees or commercial obligations. - F-2: SoA+SIMD batched frustum-sphere culling (AZ::FrustumClassifySpheres) + gated RPI::Culling integration by devin-ai-integration[bot] · Pull Request #4 · ignaciosgithub/aio3de
+
+F-2: SoA+SIMD batched frustum-sphere culling (AZ::FrustumClassifySpheres) + gated RPI::Culling integration by devin-ai-integration[bot] · Pull Request #4 · ignaciosgithub/aio3de · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+devin-ai-integration
+Bot
+commented
+Jun 29, 2026
+Copy link
+Copy Markdown
+What does this PR do?
+First concrete F-2 ("honest performance") increment, on the CPU side where it can actually be measured in a headless sandbox: the per-frame frustum-sphere broad-phase in the culling hot path.
+O3DE's RPI::Culling::ProcessEntrylist tests each visible entry's bounding sphere against the view frustum one sphere at a time over AoS data (ShapeIntersection::Classify(frustum, sphere) per entry). Each test is 6 plane-distance evaluations. This PR adds a Structure-of-Arrays + SIMD primitive that classifies four spheres per register, amortizing the plane math across lanes and reading sphere data from cache-friendly contiguous arrays.
+New primitive (AzCore, additive, header-only)
+Code/Framework/AzCore/AzCore/Math/FrustumCull.{h,inl}:
+struct SphereBatchSoA — SoA view over {centerX[], centerY[], centerZ[], radius[]} + count.
+void FrustumClassifySpheres(frustum, spheres, IntersectResult* out) — classifies every sphere, writing one IntersectResult per sphere. Output is bit-for-bit identical to Frustum::IntersectSphere:
+pre-broadcasts the 6 normalized plane equations (nx, ny, nz, d),
+per group of 4: distance = nx*cx + ny*cy + nz*cz + d (FMA), then accumulates two masks mirroring the scalar test — exterior |= (distance < -radius) and straddle |= (|distance| < radius),
+decodes to Exterior (any plane behind) → else Overlaps (straddles) → else Interior,
+the trailing 0–3 spheres use the canonical scalar path so results match exactly.
+void FrustumClassifySpheresParallel(...) — same work spread across cores via AZ::ParallelForEachChunk (the primitive added in B-4: Add TaskGraph-based AZ::ParallelFor primitive (data-oriented parallel hot paths) #2). SIMD within a chunk, chunks across threads; falls back to serial below minSpheresPerChunk. Must not be called from inside a running TaskExecutor task (blocks on a TaskGraphEvent).
+Renderer integration (off by default)
+Gems/Atom/RPI/Code/Source/RPI.Public/Culling.cpp:
+Two new cvars: r_useBatchedSphereCulling (bool, default false) and r_batchedSphereCullingMinEntries (default 256).
+When enabled and a node work list is large enough, ProcessEntrylist gathers the entries' bounding spheres into a per-thread SoA scratch buffer, runs FrustumClassifySpheres once, then the existing per-entry loop consumes the precomputed IntersectResult instead of calling Classify(). The OBB refinement, exclude-frustum and occlusion tests are untouched.
+Pseudocode of the swap inside the loop:
+```
+IntersectResult res = batchedSphereResults
+    ? batchedSphereResults[i - startIdx]                                  // SIMD pre-pass
+    : ShapeIntersection::Classify(frustum, c->m_cullData.m_boundingSphere); // original scalar
+bool entryInFrustum = (res != Exterior) &&
+    (res == Interior || ShapeIntersection::Overlaps(frustum, obb));        // unchanged
+```
+Scratch buffers are static thread_local std::vector (std, not AZStd) so they free against global new/delete at thread exit regardless of AZ allocator teardown order, and are reused across calls on each worker.
+Because the cvar defaults off, observable engine behavior is unchanged by this PR; the batched path is opt-in for profiling on real hardware. The GPU-side F-2 work (forward+/MSAA, GPU-driven culling, MDI/bindless batching) can't be perf-validated in this headless sandbox and will follow as separate PRs to profile on a real GPU.
+How was this PR tested?
+Built AzCore.Tests and Atom_RPI.Public (profile, clang 14, 8-core Linux) — both link clean.
+Correctness (Tests/Math/FrustumTests.cpp, 4 tests, all pass) — SIMD results compared against scalar Frustum::IntersectSphere for the full 3-state classification:
+BatchMatchesScalar_MultipleOfFour (1024 spheres, all-SIMD),
+BatchMatchesScalar_WithTailRemainder (1027 = 256·4+3, exercises the scalar tail),
+EmptyBatchIsNoOp (count 0, null pointers),
+ParallelMatchesScalar (50k spheres across worker threads).
+Benchmark (Tests/Math/FrustumPerformanceTests.cpp, Google Benchmark, min_time=0.5), scalar IntersectSphere loop vs FrustumClassifySpheres vs parallel, same randomized batch:
+N
+Scalar
+BatchedSimd
+speedup
+1,024
+2,376 ns
+2,007 ns
+1.18×
+16,384
+39,149 ns
+32,183 ns
+1.22×
+262,144
+5,180,987 ns
+506,288 ns
+10.2×
+1,048,576
+21,481,291 ns
+1,986,675 ns
+10.8×
+Single-threaded SIMD is the win: modest on small in-cache batches, ~10× once the working set spills cache (SoA streams predictably, scalar AoS misses). The parallel variant shows no gain here — this work is memory-bound and adds task overhead — so it's only worthwhile when orchestrated at a higher level; the serial primitive is what the renderer integration uses.
+Not tested here: in-engine frame-time of the cvar-on path (headless + software rasterizer makes any GPU/frame number meaningless). Correctness of the on-path is covered by the unit tests proving FrustumClassifySpheres ≡ scalar Classify; recommend profiling r_useBatchedSphereCulling 1 on real hardware with a high-entity scene.
+Related: builds on AZ::ParallelForEachChunk from #2.
+Link to Devin session: https://app.devin.ai/sessions/fe8d87b813f84585b3ca3aacbf1ab839
+Requested by: @ignaciosgithub
+F-2: SoA+SIMD batched frustum-sphere culling (AZ::FrustumClassifySphe…
+…
+ab87d68
+```
+…res) + gated RPI::Culling integration
+
+Co-Authored-By: Ignacio <isavigualco@gmail.com>
+```
+ignaciosgithub
+self-assigned this
+Jun 29, 2026
+devin-ai-integration
+Bot
+commented
+Jun 29, 2026
+Copy link
+Copy Markdown
+Author
+🤖 Devin AI Engineer
+I'll be helping with this pull request! Here's what you should know:
+✅ I will automatically:
+Address comments on this PR. Add '(aside)' to your comment to have me ignore it.
+Look at CI failures and help fix them
+Note: I can only respond to comments from users who have write access to this repository.
+⚙️ Control Options:
+Disable automatic comment, CI, and merge conflict monitoring
+ignaciosgithub
+merged commit a003ccf
+into
+development
+Jun 29, 2026
+This was referenced Jun 29, 2026
+F-2: GPU-driven frustum culling (compute classify + compact into DrawIndexedIndirect args)
+#7
+Merged
+feature_tests: Windows/Linux harness to verify + benchmark fork features
+#15
+Merged
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

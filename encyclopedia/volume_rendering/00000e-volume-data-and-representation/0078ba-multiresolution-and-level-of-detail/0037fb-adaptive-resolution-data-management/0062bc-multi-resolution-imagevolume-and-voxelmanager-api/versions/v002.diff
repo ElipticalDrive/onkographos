@@ -1,0 +1,200 @@
+--- v001.md
++++ v002.md
+@@ -21,4 +21,6 @@
+ *   **ImageQualityStatus:** A mutable summary derived from an absolute record. Values are renumbered to fill gaps and are not a stable storage format [S1, unofficial].
+ *   **Grid Descriptor:** A tuple of dimensions selecting a 3D grid. The index space is three-dimensional; `getAtIJK` takes no additional arguments [S1, unofficial]. Grids admit per-level differing extents and non-uniform tiling [S1, unofficial].
++*   **Z-Dimension Meaning:** The voxel manager answers queries about the z-dimension meaning (spatial or time) [S1, unofficial]. A parent voxel manager can define a different meaning for z via a selector passed by the parent [S1, unofficial].
++*   **Oblique Grids:** Oblique texture grids are textures at an integer offset from original integer image indices, with a view up and a view right [S1, unofficial]. They are not a new kind of object [S1, unofficial].
+ 
+ **Numbered Steps:**
+@@ -42,8 +44,8 @@
+     *   **HTJ2K Model:** Reduction in the decoder via `decodeLevel` and byte range [S1, unofficial].
+     *   The composite must take the reduced frame at its true decoded size before up-scaling to full dimensions [S1, unofficial].
+-10. **Quality Reporting:** Render paths (MPR and 3D) report the quality used. The MPR path clears the quality indicator where display resolution is below data resolution [S1, unofficial].
++10. **Quality Reporting:** Render paths (MPR and 3D) report the quality used [S1, unofficial]. The MPR path clears the quality indicator where display resolution is below data resolution [S1, unofficial].
+ 
+ **Formulas:**
+-*   **Grid Selection Condition:** Let $D = (d_x, d_y, d_z)$ be the data dimensions and $E_{max}$ be the maximum texture edge from the profile.
++*   **Grid Selection Condition:** Let $D = (d_x, d_y, d_z)$ be the data dimensions and $E_{max}$ be the maximum texture edge from the profile [S1, unofficial].
+     *   If $\max(D) > E_{max}$, select a reduced grid $D'$ such that $\max(D') \le E_{max}$ and $D'$ is non-uniformly reduced [S1, unofficial].
+     *   Specifically, if $d_x = 2049$ and $E_{max} = 2048$, then $d'_x = 2048$ (or lower), while $d'_y = d_y$ and $d'_z = d_z$ (unless they also exceed limits) [S1, unofficial].
+@@ -63,11 +65,29 @@
+ 
+ ```python
++def calculate_texture_cost(dimensions):
++    # Cost is proportional to the number of voxels
++    return dimensions[0] * dimensions[1] * dimensions[2]
++
++def evict_lru_unreferenced(pool):
++    unreferenced = [k for k, v in pool.items() if v['ref_count'] == 0]
++    if not unreferenced:
++        return
++    # Sort by last_used timestamp
++    unreferenced.sort(key=lambda k: pool[k]['last_used'])
++    # Remove least recently used
++    del pool[unreferenced[0]]
++
++def refill_texture(texture_data, dirty_regions):
++    # Update the specific region of the texture with new data
++    for region_id, region_data in dirty_regions.items():
++        texture_data[region_id] = region_data
++    dirty_regions.clear()
++
+ class TexturePool:
+-    def __init__(self, capability_profile):
+-        # capability_profile contains max_edge and max_memory
+-        self.max_edge = capability_profile.max_edge
+-        self.max_memory = capability_profile.max_memory
+-        self.pool = {}  # Key: (grid_descriptor, statistic), Value: {texture, ref_count, last_used}
+-        self.dirty_regions = {}  # Key: texture_id, Value: set of region_ids
++    def __init__(self, max_edge, max_memory):
++        self.max_edge = max_edge
++        self.max_memory = max_memory
++        self.pool = {}
++        self.dirty_regions = {}
+ 
+     def get_or_create_texture(self, grid_descriptor, statistic, data_source):
+@@ -75,93 +95,59 @@
+         if key in self.pool:
+             entry = self.pool[key]
+-            entry.ref_count += 1
+-            entry.last_used = current_time()
+-            return entry.texture
+-        
+-        # Check cost before allocation
+-        cost = self.calculate_texture_cost(grid_descriptor)
++            entry['ref_count'] += 1
++            entry['last_used'] = entry.get('last_used', 0) + 1
++            return entry['texture']
++
++        cost = calculate_texture_cost(grid_descriptor)
+         if cost > self.max_memory:
+-            # Refuse request, let render path select lower grid
+             return None
+-        
+-        # Try to allocate
+-        if not self.has_sufficient_memory(cost):
+-            self.evict_lru_unreferenced()
+-            if not self.has_sufficient_memory(cost):
++
++        current_usage = sum(v['texture'].size for v in self.pool.values())
++        if current_usage + cost > self.max_memory:
++            evict_lru_unreferenced(self.pool)
++            current_usage = sum(v['texture'].size for v in self.pool.values())
++            if current_usage + cost > self.max_memory:
+                 return None
+-        
+-        # Create texture
+-        texture = create_texture(grid_descriptor, data_source)
++
++        texture = data_source.allocate_texture(grid_descriptor)
+         self.pool[key] = {
+             'texture': texture,
+             'ref_count': 1,
+-            'last_used': current_time()
++            'last_used': 0
+         }
+         return texture
+ 
+-    def mark_dirty(self, texture_id, region_id):
++    def mark_dirty(self, texture_id, region_id, region_data):
+         if texture_id not in self.dirty_regions:
+-            self.dirty_regions[texture_id] = set()
+-        self.dirty_regions[texture_id].add(region_id)
++            self.dirty_regions[texture_id] = {}
++        self.dirty_regions[texture_id][region_id] = region_data
+ 
+     def refill_dirty(self, texture_id):
+         if texture_id in self.dirty_regions:
+-            regions = self.dirty_regions[texture_id]
+-            for region in regions:
+-                update_texture_region(texture_id, region)
+-            self.dirty_regions[texture_id] = set()
+-
+-    def evict_lru_unreferenced(self):
+-        unreferenced = [k for k, v in self.pool.items() if v.ref_count == 0]
+-        if not unreferenced:
+-            return
+-        # Sort by last_used
+-        unreferenced.sort(key=lambda k: self.pool[k].last_used)
+-        # Remove LRU
+-        key_to_remove = unreferenced[0]
+-        del self.pool[key_to_remove]
++            entry_key = None
++            for k, v in self.pool.items():
++                if v['texture'].id == texture_id:
++                    entry_key = k
++                    break
++            if entry_key:
++                refill_texture(self.pool[entry_key]['texture'], self.dirty_regions[texture_id])
++                del self.dirty_regions[texture_id]
+ 
+ class RenderPath:
+     def __init__(self, texture_pool, capability_profile):
+         self.texture_pool = texture_pool
+-        self.grid_selector = self.default_grid_selector
+-        self.capability_profile = capability_profile
+-
+-    def default_grid_selector(self, data_dimensions):
+-        # Non-uniform reduction
+-        max_dim = max(data_dimensions)
+-        if max_dim <= self.capability_profile.max_edge:
+-            return data_dimensions
+-        
+-        # Reduce only the axis that exceeds, or find minimal non-uniform reduction
+-        # Example: if x exceeds, reduce x. If multiple exceed, reduce all minimally.
+-        reduced_dims = list(data_dimensions)
+-        for i in range(3):
+-            if reduced_dims[i] > self.capability_profile.max_edge:
+-                reduced_dims[i] = self.capability_profile.max_edge
+-        return tuple(reduced_dims)
++        self.grid_selector = capability_profile.select_grid
+ 
+     def render(self, data, grid_descriptor):
+-        # Select grid
+         selected_grid = self.grid_selector(data.dimensions)
+-        
+-        # Get texture
+         texture = self.texture_pool.get_or_create_texture(selected_grid, data.statistic, data.source)
+-        
++
+         if texture is None:
+-            # Fallback: select even lower grid or report error
+             return
+-        
+-        # Claim texture
++
+         texture.ref_count += 1
+-        
+-        # Refill if dirty
+         self.texture_pool.refill_dirty(texture.id)
+-        
+-        # Bind and render
+-        bind_texture(texture)
+-        draw_volume()
+-        
+-        # Release texture
++        # Bind texture to shader
++        # Draw volume
+         texture.ref_count -= 1
+ ```
+@@ -182,12 +168,12 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Grid selection is O(1) per axis check. Texture allocation is O(N) where N is the number of textures in the pool (for LRU eviction). Refill is proportional to the number of dirty regions.
+-*   **Memory Complexity:** Proportional to the sum of the sizes of textures in the pool. The pool evicts unreferenced textures to stay within `max_memory`.
++*   **Time Complexity:** Not given in the sources.
++*   **Memory Complexity:** Not given in the sources.
+ *   **Measured Performance:** Not given in the sources.
+-*   **Scaling:** Scales with GPU memory and texture edge limits defined by the capability profile.
+-*   **Strengths:** Generic texture pool, unified error handling, non-uniform reduction, lazy refill, backward compatibility.
+-*   **Limitations:** Deferred multi-texture binding, no strategy parameter for composite filling, mutable `ImageQualityStatus` not stable for storage.
+-*   **When to Use:** When rendering volumes with varying GPU capabilities or when memory constraints require adaptive resolution.
+-*   **When Not to Use:** When fixed resolution is sufficient or when multi-texture binding is required immediately.
++*   **Scaling:** Scales with GPU memory and texture edge limits defined by the capability profile [S1, unofficial].
++*   **Strengths:** Generic texture pool, unified error handling, non-uniform reduction, lazy refill, backward compatibility [S1, unofficial].
++*   **Limitations:** Deferred multi-texture binding, no strategy parameter for composite filling, mutable `ImageQualityStatus` not stable for storage [S1, unofficial].
++*   **When to Use:** When rendering volumes with varying GPU capabilities or when memory constraints require adaptive resolution [S1, unofficial].
++*   **When Not to Use:** When fixed resolution is sufficient or when multi-texture binding is required immediately [S1, unofficial].
+ 
+ ## Background

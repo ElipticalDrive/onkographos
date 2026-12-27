@@ -1,0 +1,243 @@
+Contribute to openvdb/fvdb-core development by creating an account on GitHub.
+
+Batched {0,1}^3 pad for from_nearest_voxels_to_points via a chained BoxDilate pass (issue 775 item 6) by swahtz · Pull Request #782 · openvdb/fvdb-core · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+swahtz
+commented
+Sep 12, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+Stacked on PR 780 (batched/from-ijk at edc1e5a, item 2); only the last commit is new.
+Summary
+GridBatch.from_nearest_voxels_to_points on CUDA built the floored-ijk base grid batch (one voxel per point) and then padded it by the positive octant {0,1}^3 -- the 8 voxels nearest to each point -- with a per-member loop: copy points.joffsets() to the host, run morphology::PadGrid once per member (several stream syncs per getHandle), create an empty grid handle for members without points, then nanovdb::cuda::mergeGridHandles (another sync per grid). With PR 780 the base grid is already a batched Coords pass result; this PR replaces the pad loop with one batched BoxDilate(lo=0, hi=+1) pass chained directly onto that result, so the whole op is two batched passes with one sizing synchronization each and no per-member work. The host copy of the jagged offsets in this file is gone (the Coords pass keeps its own single host copy for the int32 guard and slot counts).
+Approach
+BuildGridFromNearestVoxelsToPoints.cu (CUDA dispatch): flooredIjkForPoints -> ops::batchedCoordsPassFromIJK (PR 780: the batched Coords pass for B >= 2, or the single-member PointsToGrid handle wrapped by batched::resultFromGridHandle for B = 1) -> runBatchedTopologyPass(sourceFromResult(base), TopologyPassSpec::boxDilate(Coord(0), Coord(1))) -> GridHandle. Semantics match the CPU implementation in the same file (floor(transform(p)) + {0,1}^3 per point; the Minkowski sum distributes over the union, and PadGrid(positiveOctant=true) was exactly the {0,1}^3 pad). Members without points are empty base grids and stay empty through the dilate pass (zero emission slots). CPU and PrivateUse1 paths untouched; PadGrid.cuh, CreateEmptyGridHandle.h, PointsToGrid.cuh and BuilderResource.h are no longer included here.
+No builder or from_ijk changes in this PR; batchedCoordsPassFromIJK and resultFromGridHandle come from PR 780. This PR is the first runtime exercise of that B = 1 wrapping branch (nothing on PR 780 chains a pass onto a single-member result); the single-member batches below (1500 points, one point, no points) cover it.
+Benchmark
+RTX PRO 6000 Blackwell, 100k random float32 points per member, voxel_sizes=0.1, 20 iterations after one warmup, torch.cuda.synchronize() around the loop, GPU lock held. "main" is the installed env (per-member PointsToGrid + per-member PadGrid); "PR 780" is this branch's base commit alone (batched from_ijk, per-member PadGrid); "this PR" adds the batched pad.
+Points in a 40^3 world box (sparse: ~800k voxels per member spread over ~69k base leaves / ~86k output leaves, so the dilate pass emits ~550k slots per member and at large B the time is real per-leaf work, ~0.45 ms per member):
+B
+main (ms)
+PR 780 (ms)
+this PR (ms)
+1
+2.16
+2.05
+1.89
+4
+7.47
+5.31
+1.92
+16
+28.79
+18.39
+7.22
+64
+115.85
+71.01
+27.78
+Points in an 8^3 world box (~410k voxels per member in 1000 base leaves / ~1.3k output leaves, the regime where the per-member fixed cost dominated):
+B
+main (ms)
+PR 780 (ms)
+this PR (ms)
+1
+2.60
+1.88
+1.81
+4
+7.83
+4.62
+1.27
+16
+27.31
+15.49
+1.43
+64
+106.31
+62.11
+3.26
+At B = 1 the base grid comes from PR 780's PointsToGrid branch (its B = 1 time is unchanged by design); this PR removes the PadGrid's own syncs there (2.05 -> 1.89 ms). Before PR 780's single-member fallback, the same code measured 1.26 ms at B = 1 through the Coords pass, at a higher peak.
+test_nearest_voxels_to_points_peak_memory (2M points, B = 1): torch-visible peak 104.2 MiB (main: 158.9 MiB; PR 780 alone: 170.8 MiB before its single-member fallback), well under the 200 MiB bound. The batched pad's scratch is per leaf, not per point, so it is a few MiB here, and PointsToGrid's B = 1 scratch is smaller than the old PadGrid TopologyBuilder scratch it replaces in the peak.
+Tests
+tests/unit/test_batched_topology_builder.py (44 passed):
+New test_from_nearest_voxels_to_points_matches_expected_and_cpu, parameterized over point batches covering mixed member sizes, empty members (first/middle/last), an all-empty batch, points whose floored / padded coordinates straddle the +-4096 and -8192 root-tile boundaries with negative components (including points exactly on voxel boundaries), single members (1500 points, one point, no points -- the B = 1 PointsToGrid + resultFromGridHandle path) and a 16-member batch. Each result is pinned elementwise (_check_against_expected: ijk.jdata, num_voxels, per-member bbox) against a from_ijk build of expected coordinates computed in torch the way the op's VoxelCoordTransform does (p * (1/voxel_size) + (-origin/voxel_size), floor, Minkowski sum with {0,1}^3, unique; power-of-two voxel size so the float32 arithmetic is exact on both sides), checked multi-member == per-member builds, and compared against the CPU implementation (_check_against_cpu).
+New test_from_nearest_voxels_to_points_per_member_transforms: per-member voxel sizes and origins (including an empty member), vs expected and vs CPU.
+All PR 780 tests unchanged and passing.
+Existing suites on the new build: test_basic_ops.py, test_basic_ops_single.py, test_empty_grids.py, test_sliced_batch.py, test_batching.py: 524 passed, 1 skipped (includes test_nearest_voxels_to_points_peak_memory, test_build_from_pointcloud_nearest_voxels on every device/dtype combination, and the from_nearest_voxels_to_points empty-grid and >2^31-candidate guard tests).
+Part of #775 (item 6).
+🤖 Generated with Claude Code
+Batched from_ijk / from_points via a Coords topology pass
+…
+2a5cac3
+```
+GridBatch.from_ijk on CUDA (and from_mesh, from_nearest_voxels_to_points
+and the coordinate-list conv/coarsen fallbacks that route through
+_createNanoGridFromIJK) copied joffsets to the host, ran PointsToGrid
+once per batch member and merged the handles; from_points ran its own
+per-member PointsToGrid loop over a transformed-point adaptor. Both now
+build the whole batch in one pass of the batched leaf-mask topology
+builder through a new TopologyPassSpec::Op::Coords emission (slot =
+coordinate, voxel bit recovered from the coordinate and OR-combined per
+leaf), with caller-supplied per-grid slot counts and a default
+ValueOnIndex header for passes without source grids.
+
+Builder driver changes shared by every pass: the two segmented radix
+sorts became stable global sorts (node key, tile key, grid index), since
+cub's segmented sort runs one thread block per segment and serialized
+large single members; per-node tables are allocated at unique-node size
+after the sizing readback, leaf masks are reduced into a per-leaf table,
+and scratch is released stage by stage (per-slot scratch ~240 B -> ~120 B).
+
+from_ijk, ~100k coords per member, B = 16: 14.6 ms -> 1.07 ms (B = 64:
+56.1 -> 2.8 ms; B = 1: 1.22 -> 0.91 ms). from_points B = 16: 14.3 -> 1.1 ms.
+
+Part of issue openvdb#775 (item 2).
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Signed-off-by: Jonathan Swartz <jonathan@jswartz.info>
+```
+swahtz
+requested a review
+from a team
+as a code owner
+September 12, 2026 01:55
+swahtz
+requested review from
+blackencino and
+sifakis
+September 12, 2026 01:55
+swahtz
+mentioned this pull request
+Sep 12, 2026
+Batch the remaining per-member CUDA topology builders
+#775
+Open
+swahtz
+added
+optimization
+Performance or memory optimization
+Topology Operations
+Issues related to topology operations (prune, merge, dilate, etc.
+labels
+Sep 12, 2026
+swahtz
+and others
+added 2 commits
+September 12, 2026 14:44
+Keep PointsToGrid for single-member from_ijk / from_points builds
+…
+edc1e5a
+```
+The batched Coords pass gains almost nothing in time at B = 1 (1.28 ->
+1.26 ms at 100k coordinates; there is no per-member overhead to remove)
+while holding more scratch per coordinate than PointsToGrid (148 vs 84
+MiB torch-visible peak for a single 2M-coordinate grid; from_points 171
+vs 84 MiB). Single-member batches therefore run the previous PointsToGrid
+path unchanged -- from_ijk over the int32 coordinates, from_points over
+the restored in-place TransformedPointPtr adaptor -- and only batches of
+two or more members run the Coords pass, which holds all members'
+coordinates in flight at once (from_points 16 x 100k: 90 -> 147 MiB,
+14.3 -> 1.1 ms).
+
+Adds ops::batchedCoordsPassFromIJK, returning a BatchedTopologyResult so
+later passes can be chained onto the from_ijk result (issue openvdb#775 item 6);
+for B = 1 it wraps the PointsToGrid handle through the new
+batched::resultFromGridHandle (byte offsets from the handle metadata, leaf
+counts read back from the device tree headers). The per-grid int32
+candidate-count check runs on every CUDA path.
+
+Tests: single-member builds are pinned elementwise against two-member
+Coords builds and against the canonical order captured from the old CUDA
+path, for from_ijk and for from_points with packed and strided points.
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Signed-off-by: Jonathan Swartz <jonathan@jswartz.info>
+```
+Batched {0,1}^3 pad for from_nearest_voxels_to_points via a chained B…
+…
+f58b2da
+```
+…oxDilate pass
+
+The CUDA from_nearest_voxels_to_points dispatch built the floored-ijk base
+grid batch and then padded it by the positive octant with a per-member loop:
+copy points.joffsets() to the host, run morphology::PadGrid once per member
+(several stream syncs per getHandle), create an empty handle for members
+without points, then nanovdb::cuda::mergeGridHandles. It now takes the base
+batch as the BatchedTopologyResult of ops::batchedCoordsPassFromIJK (the
+batched Coords pass for B >= 2, the wrapped PointsToGrid handle for B = 1)
+and runs one batched TopologyPassSpec::boxDilate(Coord(0), Coord(1)) pass
+over it through sourceFromResult, so the pad costs one sizing
+synchronization for the whole batch with no per-member work or host copy of
+the offsets (issue openvdb#775, item 6). CPU and PrivateUse1 paths are unchanged.
+
+Measured at B=16, 100k random points per member, voxel size 0.1:
+40^3 world box (~86k output leaves per member) 28.79 ms -> 6.40 ms
+(PR 780 alone: 18.39 ms); 8^3 world box (~1.3k leaves per member)
+27.31 ms -> 1.37 ms (PR 780 alone: 15.49 ms). B=1 is 2.16 -> 1.26 ms.
+
+Tests: from_nearest_voxels_to_points over point batches with mixed sizes,
+empty members, all-empty, +-4096 / -8192 root-tile straddles with negative
+coordinates, single members (non-empty, one point, empty -- the first
+runtime exercise of the B = 1 branch of batchedCoordsPassFromIJK), and a
+16-member batch, pinned elementwise against from_ijk of torch-computed
+expected coordinates, against per-member builds and against the CPU
+implementation; plus per-member voxel sizes and origins.
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Signed-off-by: Jonathan Swartz <jonathan@jswartz.info>
+```
+swahtz
+force-pushed
+the
+batched/nearest-pad
+branch
+from
+042eb32 to
+f58b2da
+Compare
+September 12, 2026 02:51
+swahtz
+mentioned this pull request
+Sep 15, 2026
+Batch NanoVDB's TopologyBuilder upstream and make it fvdb's batched topology engine
+#785
+Open
+8 of 13 tasks
+swahtz
+commented
+Sep 15, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+Closing in favor of #785: fvdb's batched topology construction is moving onto a batch-capable upstream NanoVDB TopologyBuilder (mask engine), and this PR adds an op to the sort engine that #785 supersedes. The op will come back as a fresh PR implemented as an internal-node functor plus leaf functor pair on the mask engine, carrying this PR's tests over. Branch and worktree stay for reference until then.
+swahtz
+closed this
+Sep 15, 2026
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+optimization
+Performance or memory optimization
+Topology Operations
+Issues related to topology operations (prune, merge, dilate, etc.
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

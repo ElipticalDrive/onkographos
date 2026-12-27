@@ -1,0 +1,258 @@
+The final part of this mesh nodes blog series outlines some of the best practices for getting the best performance out of a mesh nodes project.
+
+Tips, tricks, and best practices – GPU Work Graphs mesh nodes in Microsoft DirectX® 12 - AMD GPUOpen Skip to content
+On this page
+GPU Work Graphs mesh nodes in Microsoft DirectX® 12
+Getting started with mesh nodes in GPU Work Graphs
+Tips, tricks, and best practices
+Mesh node dispatch sizes
+Group outputs
+Record coalescing
+Common graphics pipeline state and switching PSOs
+Render target arrays
+Input record sharing
+NodeMaxInputRecordsPerGraphEntryRecord and SetMaximumInputRecords
+SetMaximumInputRecords
+NodeMaxInputRecordsPerGraphEntryRecord
+Footnotes
+Procedural generation
+Share on Bluesky Share on Mastodon Share on LinkedIn Share on Twitter/X Share on Reddit Share on Facebook Share on Whatsapp Share via Email
+Tips, tricks, and best practices
+Originally posted: July 18, 2024
+Max Oberberger
+In this part of the blog post, we’re going to discuss some best practices for getting the best performance out of mesh nodes.
+We’re also going to look at some tips and tricks, that might come in handy when working with mesh nodes.
+First and foremost, mesh nodes are essentially just mesh shaders inside of a work graph.
+Thus, when it comes to writing the mesh shader part of your mesh nodes, all the best practices for mesh shaders that we outlined in our mesh shader blog post series also apply here.
+Mesh node dispatch sizes
+As mentioned in the introduction, the addition of mesh nodes to work graphs essentially turn the work graph into an amplification shader on steroids.
+This, however, also means that the same recommendations for launching mesh shader workloads from amplification shaders apply to work graphs.
+In particular, every mesh shader dispatch, i.e., every record sent to a mesh node, should contain enough mesh shader work (mesh shader thread groups) to hide the latency and overhead associated with launching the mesh shader.
+In the following, we’re going to discuss how you can (re-)structure your graph to launch larger mesh node dispatches, and - if such graph structures do not fit your use-case - how coalescing nodes can be used to dynamically bundle mesh node work into larger dispatches.
+Note: Performance of launching many small dispatches of the same mesh node will likely improve during the preview.
+We however still recommend you - if possible - to structure your graph such that larger mesh node dispatches are launched at a time.
+Group outputs
+With work graphs and mesh nodes, a common scenario for launching mesh node work might be to process one item per thread in a larger broadcasting node.
+Such an item might be a single meshlet, for which the thread performs visibility checks for culling, and then launches a mesh node to draw it.
+The following example shows how such a one-thread-per-meshlet node might be implemented.
+```
+struct DrawMeshletRecord {    // data to draw one meshlet    ...};
+[Shader("node")][NodeLaunch("broadcasting")][NodeMaxDispatchGrid(1024, 1, 1)][NumThreads(64, 1, 1)]void ProcessMeshlets(    uint dispatchThreadId : SV_DispatchThreadId,
+    DispatchNodeInputRecord<ProcessMeshletsRecord> input,
+    // One output per thread to draw a meshlet with a mesh node    [MaxRecords(64)]    NodeOutput<DrawMeshletRecord> DrawMeshlet) {    ...
+    // Allocate one output if meshlet is visible    ThreadNodeOutputRecords<DrawMeshletRecord> outputRecord =        DrawMeshlet.GetThreadNodeOutputRecords(isMeshletVisible);
+    if (isMeshletVisible) {        outputRecord.Get() = ...;    }
+    outputRecord.OutputComplete();}
+```
+Here, each thread group can output up to 64 records, one per thread, to the DrawMeshlet mesh node.
+Each thread of the ProcessMeshlets node processes one meshlet and uses GetThreadNodeOutputRecords to allocate one output record, if the meshlet is visible.
+In this case, the DrawMeshlet node would specify a [NodeDispatchGrid(1, 1, 1)] attribute, meaning only one thread group is launched per incoming record.
+This may result in a significant performance overhead and low occupancy for the mesh node.
+To mitigate this, we can restructure the ProcessMeshlets node to instead output a single record, which contains data for multiple meshlet to be drawn.
+```
+struct DrawMeshletRecord {    // data to draw one meshlet    ...};
+struct DrawMeshletBundleRecord {    // data to draw up to 64 meshlets    DrawMeshletRecord meshlets[64];    // number of meshlet to draw, i.e. number of mesh shader thread groups to launch    uint meshletCount : SV_DispatchGrid;}
+[Shader("node")][NodeLaunch("broadcasting")][NodeMaxDispatchGrid(1024, 1, 1)][NumThreads(64, 1, 1)]void ProcessMeshlets(    uint dispatchThreadId : SV_DispatchThreadId,
+    DispatchNodeInputRecord<ProcessMeshletsRecord> input,
+    // One output per thread group to draw up to 64 meshlets with a mesh node    [MaxRecords(1)]    NodeOutput<DrawMeshletBundleRecord> DrawMeshletBundle) {    ...
+    const uint totalMeshletCount = WaveActiveCountBits(isMeshletVisible);
+    // Allocate one output for entire thread group    GroupNodeOutputRecords<DrawMeshletRecord> outputRecord =        DrawMeshletBundle.GetGroupNodeOutputRecords(totalMeshletCount > 1);
+    outputRecord.Get().meshletCount = totalMeshletCount;
+    if (isMeshletVisible) {        outputRecord.Get().meshlets[WavePrefixCountBits(isMeshletVisible)] = ...;    }
+    outputRecord.OutputComplete();}
+```
+Now, we define a larger DrawMeshletBundleRecord to combine the data of all of the 64 threads of the thread group.
+We can now use GetGroupNodeOutputRecords to allocate a single record, which is shared across the entire thread group.
+Every thread that wants to draw a meshlet can then simply write its data to the meshlets array in this shared record.
+For simplicity, we’re assuming that this node will run in wave64 mode and thus we can use WaveActiveCountBits and WavePrefixCountBits to synchronize both the number of meshlets and the access to the meshlets array.
+If you’re using larger thread groups, or you’re running on hardware that does not support wave64, you can use a groupshared counter variable in combination with an atomic InterlockedAdd to achieve the same result.
+You can find example code for this in the mesh node sample.
+To accommodate this bundled record, we also need to update the mesh node to a dynamic dispatch grid with up to 64 thread groups.
+```
+[Shader("node")][NodeLaunch("mesh")]// we're now using a dynamic dispatch grid with up 64 thread groups[NodeMaxDispatchGrid(64, 1, 1)][NumThreads(128, 1, 1)][OutputTopology("triangle")]void DrawMeshletBundle(    uint gid : SV_GroupId,    uint gtid : SV_GroupThreadId,    DispatchNodeInputRecord<DrawMeshletBundleRecord> inputRecord,    ...){    // load meshlet record for this thread group from DrawMeshletBundleRecord    const DrawMeshletRecord record = inputRecord.Get().meshlets[gid];}
+```
+Further, we need to change the access to the input record, as every thread group now needs to access a single element in the data array, instead of the entire input record.
+Note: due to an issue in the DirectX® Shader Compiler, we recommend accessing array in a node input record with
+const Element element = inputRecord.Get().array[index];.
+Accessing arrays from a local copy of the input record, e.g., with
+const Record record = inputRecord.Get();
+const Element element = record.array[index];
+may lead to unexpected loads to the entire array, which can affect performance.
+With these changes in place, we’ve decreased the number of mesh node dispatches, as we’re only outputting a single record for each thread group of our producer node.
+At the same time, each of these records is launching up to 64 mesh shader thread groups and thus helps to hide the mesh shader launch overhead.
+That said, we’ve also increased the size of a single record, thus potentially wasting memory if less than 64 meshlets are drawn with a single record.
+We’re using 64 meshlets per record as an example here, as for most workloads, this should be enough to achieve good mesh shader occupancy.
+We do, however, recommend you to check the actual sizes of the mesh node dispatches, either through manual instrumentation or with the help of the Radeon™ GPU Profiler and adjust this number if needed.
+Launching mesh nodes is similar to calling DispatchMesh in an amplification shader, and we’ve already covered how you can use the Radeon™ GPU Profiler to profile such workloads here.
+Record coalescing
+If your workload cannot be restructured to output such bundled mesh node records as described above, or does not consistently fill these bundles enough to saturate the GPU with mesh shader work, you can also use coalescing nodes to increase mesh node dispatch sizes.
+A coalescing node can receive multiple input records per one thread group and can process them together.
+This can have a wide range of different applications, but in our case we can use it to combine multiple mesh node records into a single, combined record.
+In this example, we will again focus on rendering meshlets, but this can also be adapted to different scenarios.
+```
+struct DrawMeshletRecord {    // data to draw one meshlet    ...};
+struct DrawMeshletBundleRecord {    // data to draw up to 64 meshlets    DrawMeshletRecord meshlets[64];    // number of meshlet to draw, i.e., number of mesh shader thread groups to launch    uint meshletCount : SV_DispatchGrid;}
+[Shader("node")][NodeLaunch("coalescing")][NumThreads(64, 1, 1)]void DrawMeshlet(    uint threadIndex : SV_GroupIndex,
+    // receive up to 64 "draw-calls" for different meshlets    [MaxRecords(64)]    GroupNodeInputRecords<DrawMeshletRecord> input,
+    // one coalesced bundle output with up to 64 meshlets    [MaxRecords(1)]    NodeOutput<DrawMeshletBundleRecord> DrawMeshletBundle){    GroupNodeOutputRecords<DrawMeshletBundleRecord> outputRecord =        DrawMeshletBundle.GetGroupNodeOutputRecords(1);
+    outputRecord.Get().meshletCount = input.Count();
+    if (threadIndex < input.Count()) {        outputRecord.Get().meshlets[threadIndex] = input.Get(threadIndex);    }
+    outputRecord.OutputComplete();}
+```
+In this case, we’re again using 64 meshlets per mesh node record as an example, and we again recommend to use profiling and tweak this number accordingly.
+This example focused on combining, or coalescing mesh node records for single meshlets, but this concept can also be applied to other use-cases, e.g., entire meshes.
+The procedural generation demo that we’ve showed at GDC 2024 uses a coalescing node to combine draw calls (i.e., mesh node records) for the same mesh into instanced draw calls.
+This way, 79,71079,71079,710 records were coalesced to just 965965965 mesh node records.
+You can learn more about this and the procedural effects of the GDC 2024 demo in our upcoming paper, which will be published at HPG 2024.
+In addition to combining multiple records into larger bundles, coalescing nodes can also perform additional work on those records.
+For example the MeshNodeSample uses coalescing nodes to procedurally generate up to 32 trees in a single thread group.
+Each tree is defined as a set of one or more splines and up to 32 splines are combined into a single mesh node record.
+To summarize, for optimal performance, mesh nodes should be launched in larger dispatches.
+Such dispatches can be achieved by restructuring certain aspects of the graph, or by using explicit coalescing nodes to combine multiple smaller dispatches.
+Common graphics pipeline state and switching PSOs
+Mesh nodes introduce a new way of launching mesh shader work directly from the GPU.
+Unlike regular amplification shader pipelines, which could already launch mesh shader work, but in a more limited fashion, mesh nodes also allow for full pipeline state object (PSO) switching.
+Graphics PSO switching, whether it’s from the CPU through a command list or from the GPU in a work graph can be a quite expensive operation.
+With work graphs, all the different graphics pipeline states, and thereby all the potential transitions are known upfront.
+From this, the driver can determine a common graphics pipeline state across all the different mesh node PSOs.
+Depending on the variance in state across your mesh nodes, this can greatly reduce the costs of PSO switching.
+So, what does this mean for your application?
+As a general rule of thumb, try to keep the overall state variance down to simplify PSO switching.
+The cost of a PSO change is proportional to the number of state parameters that cannot be combined into the common graphics state.
+Simple state parameter changes, like the mesh or pixel shader can be done fairly quickly, while other like changing the entire blend state might be more costly.
+If you require many different mesh nodes with vastly differing graphics pipeline states, try to saturate the virtual queues for each of these mesh nodes.
+In other words, if you need to perform a costly state transition, try to launch enough work to hide that latency.
+Render target arrays
+Now, that we’ve seen some guidelines on optimizing performance of mesh nodes, let’s focus on some of the fun things you can do with them.
+We’ve seen that we can have different mesh nodes with different mesh and pixel shaders and with different graphics state.
+So far, all of the mesh nodes in the same work graph write their pixel shader output to the same render targets.
+Crucially, they also share the same depth buffer, thus making things like rendering a deferred G-buffer pass and a shadow map in the same work graph difficult.
+As we can only set one render target through commandList->OMSetRenderTargets(...);, we can instead use render target texture arrays to render the output of different mesh nodes to different, independent array slices in the render targets - including independent depth buffers.
+To select the render target array slice to be drawn into, we use the SV_RenderTargetArrayIndex semantic.
+As these different array slices may also require different viewports and scissor rectangles, we can also select a viewport using the SV_ViewportArrayIndex semantic.
+These semantics are specified for each triangle using per-primitive attributes.
+```
+struct PrimitiveAttributes {    uint renderTargetArrayIndex : SV_RenderTargetArrayIndex;    uint viewportArrayIndex     : SV_ViewportArrayIndex;};
+[Shader("node")][NodeLaunch("mesh")]...void DrawMeshletBundle(    ...    out indices uint3                  tris[MAX_PRIMITIVES],    out primitives PrimitiveAttributes prims[MAX_PRIMITIVES]){    ...
+    tris[triangleIndex] = LoadTriangle(triangleIndex);    // render primitive to render target array slide 1 and viewport 1    prims[triangleIndex].renderTargetArrayIndex = 1;    prims[triangleIndex].viewportArrayIndex     = 1;}
+```
+Even though we can choose different viewports for the different render target array slices, the underlying textures can only have a single resolution for all array slices.
+This means the render target texture size is determined by the largest required slice.
+If e.g. you want to render a deferred G-buffer pass as 3840×21603840\times21603840×2160 and a shadow map pass at 4096×40964096\times40964096×4096, you would need to allocate all render targets at 4096×40964096\times40964096×4096, thereby potentially wasting memory.
+Alternatively, if you are willing to go down a very deep rabbit hole, you can also implement perspective shadow maps, and thus have the same render resolution for shadow and G-buffer targets.
+Input record sharing
+If a particular task, e.g., drawing a procedurally generated structure requires multiple different mesh shaders to be invoked, you can share a record across multiple mesh nodes and thereby invoke multiple draws at once.
+Input record sharing can be specified through the [NodeShareInputOf(...)] or node overrides.
+Note that any shared input is counted as multiple outputs towards the output limits of the producer node.
+If, for example, you’re using render target arrays as described above to render a G-buffer and shadow pass in the same work graph, you can use input sharing to invoke two different mesh shaders with different pipeline states with a single record.
+NodeMaxInputRecordsPerGraphEntryRecord and SetMaximumInputRecords
+The SetMaximumInputRecords function and [NodeMaxInputRecordsPerGraphEntryRecord(...)] attribute were introduced with the mesh node preview and are intended to help the runtime reduce costly transitions between compute and graphics pipelines.
+As mentioned in the getting started section, AMD GPUs do not require these limits to be accurately set1. Your GPU vendor however may require these hints in order to execute mesh nodes efficiently, thus we’ll discuss how you can determine safe limits.
+Note: Ideally, these hints will not be needed long-term and be removed by the end of the preview-phase.
+SetMaximumInputRecords
+For work graphs that contain mesh nodes, SetMaximumInputRecords must be called before querying the required backing memory size.
+SetMaximumInputRecords defines the following limits:
+MaxRecords: maximum number of records that will be passed to the graph, totalled across all entry nodes.
+MaxNodeInputs: maximum number of node inputs, i.e., maximum number of (different) nodes that will be invoked when using D3D12_DISPATCH_MODE_MULTI_NODE_CPU_INPUT as the graph dispatch mode.
+For application where the input is always known (e.g. the HelloMeshNodes sample), these limits can be trivially set.
+If the number of input records - or at least an upper limit - is not known (e.g. one record per instance in a dynamic scene), these limits can be adjusted at runtime to fit the current input.
+As these limits can affect the backing memory requirements, the backing memory may need to be resized or reallocated to fit the updated requirements.
+In this case, the backing memory also needs to be (re-)initialized by setting the D3D12_SET_WORK_GRAPH_FLAG_INITIALIZE flag in the program description.
+Initializing the backing memory may be a costly operation, especially for complex graphs with many nodes.
+Thus, we recommend to setting the SetMaximumInputRecords limits with some margin, to avoid (re-)initializing the backing memory too often.
+Tip: Only re-allocate backing memory if the memory requirements actually change. AMD GPUs ignore this limit and thus the backing memory does not need to be re-allocated or re-initialized.
+NodeMaxInputRecordsPerGraphEntryRecord
+The [NodeMaxInputRecordsPerGraphEntryRecord(...)] attribute is only required on complex graph topologies, and meant to help the hardware when determining backing memory requirements for mesh nodes.
+NodeMaxInputRecordsPerGraphEntryRecord sets a limit for the maximum number of records that may arrive at a mesh node from all possible producers per entry record.
+For AMD GPUs this attribute is not required, and can be safely omitted.
+For simple graph topologies, the runtime can infer this limit by following the graph topology from entry nodes to mesh nodes, accumulating any amplification.
+For complex graphs, e.g., graphs containing node recursion or broadcast nodes, such a theoretical worst-case estimate may not be representative of the actual number of mesh node records.
+Thus, for such graphs, NodeMaxInputRecordsPerGraphEntryRecord should be used to set more accurate limits.
+In the following, we’re going to look at two examples and see how we can set these limits through either analyzing the graph logic or using instrumentation.
+HelloMeshNodes
+Even though this sample uses node recursion to evaluate and render the Koch snowflake fractal, its graph is rather simple.
+The total theoretical number of mesh node records, even with automatically inferred limits from the graph topology is thus also rather low.
+Thus, specifying NodeMaxInputRecordsPerGraphEntryRecord for the two mesh nodes is not strictly needed, but we’re still going to look at how the runtime determines this limit and how it compares to the actual mesh node usage.
+From the graph topology, we can see that the EntryNode can directly send a single record to the TriangleMeshNode.
+Additionally, the entry node can send three records to the SnowflakeNode, which themselves can send one record each to the TriangleMeshNode and recurse themselves with an amplification factor of 1:41:41:4.
+With a maximum of three recursions, this yields a limit of
+1+3⋅(1+4⋅(1+4⋅(1+4⋅(1))))=2561 + 3 \cdot (1 + 4 \cdot (1 + 4 \cdot (1 + 4 \cdot (1)))) = 2561+3⋅(1+4⋅(1+4⋅(1+4⋅(1))))=256
+records for TriangleMeshNode per entry record. The last recursive iteration of SnowflakeNode however only draws the line segment, and thus does not generate a record for the TriangleMeshNode. Thus, the actual limit for the number of TriangleMeshNode records per entry record is
+1+3⋅(1+4⋅(1+4⋅(1)))=641 + 3 \cdot (1 + 4 \cdot (1 + 4 \cdot (1))) = 641+3⋅(1+4⋅(1+4⋅(1)))=64
+We’ve seen how even for simple graphs, the automatically calculated limit for mesh node records can differ from the actual limit and additional knowledge about the inner workings of the graph is required to determine this limit accurately.
+For small graphs with simple logic, such calculations might be feasible, but becomes more and more impractical for larger graphs with complex decisions at each node.
+So next, we’re going to look at how you can approximate these limits for such complex graphs through instrumentation.
+Procedural Generation Mesh Node Sample
+The work graph for this sample falls squarely within the category of complex graphs, as defined by the work graphs specification.
+The sample uses multiple hierarchical grids to procedurally generate the world.
+Here, we’re going to look at how grass patches are generated and how to determine a limit for them.
+The hierarchical generation grids are structured as follows:
+The World node is the entry to the graph and can launch up to a 32×3232\times3232×32 dispatch grid of Chunk thread groups.
+Each Chunk thread group can launch up to 8×88\times88×8 Tile thread groups.
+Each Tile thread group can launch up to 8×88\times88×8 DetailedTile thread groups.
+Each DetailedTile thread group can generate2 up to 16×16×216\times16\times216×16×2 grass patches.
+The total expansion from the entry node to the mesh node amounts to
+322⋅82⋅82⋅162⋅2=2,147,483,64832^2 \cdot 8^2 \cdot 8^2 \cdot 16^2 \cdot 2 = 2,147,483,648322⋅82⋅82⋅162⋅2=2,147,483,648
+Of course such a large number of grass patches would never occur, since the grass patches are limited to only generate within the camera view frustum and within a certain distance to the camera.
+With this frustum and distance culling, the actual number of grass patches never exceeds 200,000200,000200,000.
+As we always combine up to 16×16×216\times16\times216×16×2 grass patches in a single record, the number of mesh node records for the grass patches also never exceeds 400400400.
+As we’ve seen above, the automatically generated limits from the graph topology can quickly reach astronomic heights, while actual mesh node usage is rather limited.
+In such cases, instrumentation can be used to approximate the usage of each mesh node.
+As mesh nodes behave very similar to broadcasting nodes, we can easily replace any mesh node with a broadcasting node and use that to count incoming records through atomic counters.
+While determining the actual number of mesh node records through instrumentation does work, this limit might not accurately reflect the graph in every edge case.
+As NodeMaxInputRecordsPerGraphEntryRecord will not be needed long-term and be removed after the preview phase, instrumentation can be used as a quick and easy workaround to determine this limit in scenarios where the automatically calculated values lead performance and/or memory consumption issues.
+Footnotes
+[NodeMaxInputRecordsPerGraphEntryRecord(...)] is an optional attribute for mesh nodes and is ignored by AMD GPU drivers.
+SetMaximumInputRecords is required to be set before calling GetWorkGraphMemoryRequirements, but these values a also ignored by AMD GPU drivers.
+Calling SetMaximumInputRecords with very large limits (e.g. UINT_MAX) therefore does not affect the backing memory size, but we recommend to not use this outside of experimental testing. ↩
+DetailedTile combines these 16×16×216\times16\times216×16×2 patches into a single record. See Group Outputs for more info. ↩
+Max Oberberger
+Max is part of AMD's GPU Architecture and Software Technologies Team. His current focus is GPU work graphs and mesh shader research.
+Related software
+D3D12 Memory Allocator
+The D3D12 Memory Allocator (D3D12MA) is a C++ library that provides a simple and easy-to-integrate API to help you allocate memory for DirectX®12 buffers and textures.
+LiquidVR™
+LiquidVR™ provides a Direct3D 11 based interface for applications to get access to GPU features such as Affinity Multi-GPU, regardless of whether a VR device is installed on a system.
+AMD Radeon™ Memory Visualizer
+AMD Radeon™ Memory Visualizer (RMV) is a tool to allow you to gain a deep understanding of how your application uses memory for graphics resources.
+AMD Radeon™ GPU Analyzer
+Radeon GPU Analyzer is an offline compiler and performance analysis tool for DirectX®, Vulkan®, SPIR-V™, OpenGL®, and OpenCL™.
+Related news and technical articles
+Work Graph Playground: a learning framework for GPU Work Graphs
+Read about our latest sample for D3D12 GPU Work Graphs. We're making Work Graphs more accessible with a tutorial framework.
+GPU Work Graphs mesh nodes in Microsoft DirectX® 12
+Mesh nodes are a new type of leaf node in work graphs that, unlike all other nodes, does not invoke a compute shader, but dispatches a mesh-shader graphics pipeline instead. This blog series covers how to get started with mesh nodes as well as best practices.
+Getting started with mesh nodes in GPU Work Graphs
+The second part of this mesh nodes blog series focusses on initial setup of a new mesh nodes project and includes an example of a HelloMeshNodes solution.
+Procedural generation
+Mesh nodes make it much simpler to implement a fully procedurally generated world. This blog post examines a procedural mesh node sample.
+GDC 2024: Work graphs and draw calls – a match made in heaven!
+Introducing "mesh nodes", which make draw calls an integral part of the work graph, providing a higher perf alternative to ExecuteIndirect dispatches.
+Work graphs API – compute rasterizer learning sample
+Learn more about the power of work graphs API in our detailed blog, taking you step-by-step through an example which implements a scanline rasterizer.
+GPU Work Graphs in Microsoft DirectX® 12
+Our primer on GPU Work Graphs introduces this exciting new paradigm for graphics developers, which enable a live shader kernel to dispatch new workloads on-demand without needing to circle back around to the CPU first.
+GPU view-adaptive crack-free subdivision of Bézier surfaces
+Learn how fast, crack-free GPU work graph subdivision for bicubic Bézier surfaces dramatically reduces triangle counts while simplifying implementation and matching hardware-tessellation quality.
+Related videos
+Mesh Shaders – Learning Through Examples (Digital Dragons 2024)
+Learn about the new Mesh Shader pipeline which can help to create even more better-looking games.
+GPU Reshape – Modern Shader Instrumentation and Instruction Level Validation (Digital Dragons 2024)
+GPU Reshape is a just-in-time instrumentation framework with instruction level validation of shaders. A deep dive into current validation methodologies, and what the future of instrumentation may hold.
+GDC 2024 - GPU Work Graphs: Welcome to the Future of GPU Programming
+This talk by Matthäus Chajdas gives a first look at this brand new API and shows how it's going to transform the GPU programming landscape going forward.
+Watch on YouTube
+DirectStorage: Optimizing Load-time and Streaming (GDC 2023)
+Join us for a presentation about DirectStorage and how to integrate it to extract optimal load time and streaming performance.
+Watch on YouTube
+Memory Management in the APEX Engine - Digital Dragons 2022
+This talk is a joint-presentation with Avalanche Studios Group explaining how their in-house APEX Engine manages memory with the help of VMA/D3D12MA.
+AMD RDNA™ 2 – DirectX® Raytracing 1.1
+Graphics feature architect Rys Sommefeldt provides a short presentation on the major advantages of the new API, and how to best utilize it on AMD RDNA™ 2-based hardware.
+Watch on YouTube
+AMD RDNA™ 2 - DirectX® 12 Ultimate: Sampler Feedback and Mesh Shaders
+Engineer Colin Riley provides a short description of Sampler Feedback and Mesh Shaders, as well as important performance guidelines that graphics developers should consider when using AMD RDNA™ 2-based GPUs.
+Watch on YouTube
+D3D12 Future, VR, and Beyond (2017)
+Oxide talk about working out how to make the very best use of multi-core CPUs and the GPU to reduce motion-to-photon latency, using Not Enough Bullets to drive things forwards.
+Watch on YouTube

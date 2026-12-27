@@ -1,0 +1,118 @@
+# diff-gaussian-rasterization-rocm
+
+将 GRAPHDECO 的 `diff-gaussian-rasterization` 直接移植到 **C++ + HIP + ROCm**，目标是在 AMD GPU 上保留原版的前向渲染、反向梯度及 Python 调用接口。
+
+**当前状态：已在远端 AMD `gfx1036` 上完成 HIP / PyTorch 扩展编译、真实渲染和反向传播，GPU 测试 44 项通过、1 项双 GPU 用例跳过。** 实测配置为 ROCm SDK 10.0.0 + PyTorch 2.13.0，并同时设置 `AMD_SERIALIZE_KERNEL=3`、`AMD_SERIALIZE_COPY=3`。这台机器的默认异步模式尚未通过基础 PyTorch 计算验证。尚未完成 NVIDIA 同输入实测对照和性能验证，详见 [实际验证记录](docs/STATUS.md)。
+
+**完整场景验证已追加完成：** 复用 Metal 的 559,263 点模型，覆盖 3 个视角、最高 1959×1090 分辨率和四种输入组合，共 7 组配置。ROCm 对原源码 CPU 参考的全部图像、整数阶段及稀疏梯度通过；整图梯度有少量超限，跨 Metal 图像也有数值差异，严格等价未全部通过。两端真实模型的 5 次颜色优化均通过。见 [完整报告与对比图](docs/FULL_SCENE_VALIDATION.md) 和 [复现步骤](docs/FULL_SCENE_USAGE.md)。
+
+基准固定为上游提交 [`59f5f77e3ddbac3ed9db93ec2cfe99ed6c5d121d`](https://github.com/graphdeco-inria/diff-gaussian-rasterization/tree/59f5f77e3ddbac3ed9db93ec2cfe99ed6c5d121d)。本工程直接从该提交转换 CUDA 源码；相邻 Metal 工程提供部分测试工具和场景资产，并作为独立 GPU 后端对照。完整校验清单见 [docs/upstream.json](docs/upstream.json)。
+
+## 这台 Mac 上如何使用
+
+Mac 可以审阅、修改、重新生成代码并执行 CPU 检查；本工程的 AMD 渲染入口需要 Linux + ROCm + AMD GPU。现有 Mac GPU 渲染请继续使用相邻的 Metal 工程。
+
+在本工程根目录执行不需要 PyTorch 的检查：
+
+```bash
+python3 tools/convert_source.py --check
+python3 -m unittest discover -s tests/host -v
+```
+
+要执行 CPU 数学对照，使用独立虚拟环境，并安装 CPU 侧测试依赖；还需要本机 C++ 编译器：
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install torch numpy pytest setuptools wheel
+python tools/validate_host_math.py
+python tools/check_hipify.py
+```
+
+结果分别保存在 `output/host-math/report.json` 和 `output/hipify/report.json`。这两个命令都不编译 HIP，也不执行 AMD GPU。
+
+可选的 CMake 检查入口：
+
+```bash
+cmake -S . -B build/host -DDGR_BUILD_HIP=OFF
+ctest --test-dir build/host --output-on-failure
+```
+
+## 在 AMD Linux 机器上构建和渲染
+
+已准备好的远端机器可以直接使用：
+
+```bash
+ssh liqing93@172.30.0.185
+source /home/liqing93/venvs/dgr-rocm/activate-rocm.sh
+cd /home/liqing93/code/diff-gaussian-rasterization-rocm
+python tools/check_rocm_environment.py
+python examples/smoke.py
+python tools/check_smoke_reference.py
+python tools/validate_rocm.py
+```
+
+激活脚本包含该机器已经验证的 SDK 路径、真实 GPU 架构和上述序列化配置。新机器的安装和复现命令见 [远端环境准备](docs/REMOTE_SETUP.md)。
+
+其他 AMD Linux 机器的通用构建流程：
+
+1. 按 [AMD 安装文档](https://rocm.docs.amd.com/projects/install-on-linux/en/latest/) 安装适配 GPU、Linux 发行版的 ROCm SDK，并安装 hipCUB、rocPRIM 和系统 C++ 编译器。安装与 SDK 兼容的 **ROCm 版 PyTorch**，具体组合参考 [ROCm 兼容矩阵](https://rocm.docs.amd.com/en/latest/compatibility/compatibility-matrix.html)。工程目标为 Python 3.10+、PyTorch 2.5+；本次实际验证为 Python 3.12.3、PyTorch 2.13.0 和 ROCm SDK 10.0.0。
+2. 在该机器建立独立虚拟环境，完成 ROCm PyTorch 安装，再运行下面的检查。`torch.version.hip` 必须非空，GPU 必须可用。
+
+```bash
+python tools/check_rocm_environment.py
+python -m pip install setuptools wheel numpy pytest
+python -m pip install -e . --no-build-isolation --no-deps
+python -c 'from diff_gaussian_rasterization import _C; print(_C.backend, _C.__file__)'
+python examples/smoke.py
+python tools/check_smoke_reference.py
+python tools/validate_rocm.py
+```
+
+`_C.backend` 应为 `rocm`。构建阶段由 PyTorch 选择 HIP 编译器，将其内部 CUDA 命名的接口转换到当前 PyTorch 的 HIP 接口。使用 `--no-build-isolation` 是为了使用已安装的 ROCm PyTorch；`--no-deps` 避免安装过程替换它。
+
+示例执行三个高斯的渲染和反向传播，生成：
+
+- `output/smoke/render.ppm`：可查看的图像。
+- `output/smoke/render.pt`：原始输入、相机设置、未经图像量化的浮点输出、半径和梯度。
+- `output/smoke/report.json`：GPU、PyTorch、ROCm 信息。
+
+`check_smoke_reference.py` 将实际 AMD 输出与固定 CUDA 源码的 CPU 参考对照，生成 `output/smoke-reference/` 下的报告和差分图；该参考不是 NVIDIA GPU 实测。完整 AMD 测试结果写入 `output/rocm-validation/`。缺少 GPU、加载了其他后端、测试失败或全部跳过时，验证命令返回非零退出码。
+
+## 与原 Python 代码接入
+
+导入名、`GaussianRasterizationSettings`、`GaussianRasterizer`、`rasterize_gaussians` 和 `markVisible` 保持固定上游版本的接口。ROCm PyTorch 仍使用 `device="cuda"` 和 `torch.cuda`，这是其官方接口约定，参见 [PyTorch HIP semantics](https://docs.pytorch.org/docs/2.14/notes/hip.html)。
+
+本工程、原版 CUDA 包及 Metal 包共享 Python 导入名，应分别安装在独立环境中。详见 [使用与 API](docs/USAGE.md)。本工程只移植光栅化器；完整 3DGS 训练工程中的其他 CUDA 扩展需要另行处理。
+
+## 功能范围
+
+| 功能 | 代码状态 | AMD 实测 |
+| --- | --- | --- |
+| 三维协方差、投影、裁剪、半径和 tile 覆盖 | 已转换并保留原逻辑 | 测试通过 |
+| 前缀和、复制实例、tile/depth 基数排序 | 已接入 HIP / hipCUB | 测试通过，含 257 / 1025 点跨 block 用例 |
+| RGB 或 SH 0–3 阶颜色 | 已转换 | 测试通过 |
+| scale + quaternion 或预计算协方差 | 已转换 | 测试通过 |
+| Alpha 混合、背景、提前终止 | 已转换 | 测试通过 |
+| 原版各输入梯度和特殊梯度约定 | 已转换并配置对照测试 | 基础套件通过；真实整图梯度有少量超限 |
+| PyTorch autograd、可见性、空输入、debug 快照 | 接口已保留 | 测试通过 |
+| 当前非默认 stream、非连续 Tensor | 已适配并配置测试 | 序列化配置下通过 |
+| 输入 GPU 与默认设备不同 | 已适配并配置测试 | 单 GPU，未执行 |
+
+以上“通过”均限于本次硬件、序列化配置和已测用例，不证明默认异步或多 stream 并发正确性。功能对齐以固定提交为准，不自动包含上游后续版本新增的功能。Python 边界同步当前 stream，尚未做 AMD 性能优化。
+
+## 文档和目录
+
+- [使用与 API](docs/USAGE.md)：参数、训练接入和常见问题。
+- [架构与移植差异](docs/PORTING.md)：每项变化及理由。
+- [验证方法](docs/VALIDATION.md)：CPU、AMD、NVIDIA 对照的证据边界。
+- [本次实施记录](docs/STATUS.md)：实际完成的检查及后续工作。
+- [远端 Linux 准备](docs/REMOTE_SETUP.md)：已安装的 gfx1036 环境、激活方式、兼容配置及重建步骤。
+- [AMD 验证报告](docs/AMD_VALIDATION_2026-09-07.md)：测试结果、数值误差和默认异步问题的排查证据。
+- [完整场景验证](docs/FULL_SCENE_VALIDATION.md)：Metal / ROCm / CPU 三方对照、天空、全部梯度和数值超限分析。
+- [完整验证复现](docs/FULL_SCENE_USAGE.md)：固定输入、两端运行、比较、累加诊断及优化步骤。
+- `upstream/`：只读上游快照；`src/hip/`：生成的 HIP 核心。
+- `bindings/`：PyTorch C++ 绑定；`tools/`：转换、构建、验证工具。
+- `tests/host/`、`tests/oracle/`、`tests/gpu/`：源码检查、CPU 源码参考实现、AMD 集成测试。
+
+原项目许可证保存在 [LICENSE.md](LICENSE.md)，GLM 许可证保存在 [third_party/glm/copying.txt](third_party/glm/copying.txt)。移植保留原许可条款。

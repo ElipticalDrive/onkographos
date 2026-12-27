@@ -1,0 +1,188 @@
+--- v014.md
++++ v015.md
+@@ -16,11 +16,11 @@
+     *   **Non-transparent runs:** Voxels with opacity at or above the threshold [S1, unofficial].
+     *   **Layout:** Each non-transparent voxel entry consumes 4 bytes (typically the accumulated color/value), and each run header consumes 1 byte (encoding length/type) [S2].
+-2.  **Intermediate Image Data Structure:** The intermediate image (before the final 2D warp) is stored using offsets to skip occluded regions [S2].
++2.  **Intermediate Image Data Structure:** The intermediate image (before the final 2D warp) is stored using a linked-skip structure to skip occluded regions [S2].
+     *   **Layout:** Each opaque pixel in the intermediate image scanline stores a pointer (or offset) to the next non-opaque pixel in that same scanline [S1, unofficial]. This allows the algorithm to skip over regions of the image that are already fully occluded by previously processed voxels [S2].
+ 
+ **Algorithm Steps:**
+-1.  **Shear and Resample:** Apply the shear transformation to the volume. Resample the volume into an intermediate image space. For parallel projections, Property 3 of the shear-warp factorization allows choosing a unity scale factor for voxel slices, resulting in a one-to-one mapping between voxels in a scanline and pixels in the intermediate image scanline [S2].
++1.  **Shear and Resample:** Apply the shear transformation to the volume [S2]. For parallel projections, Property 3 of the shear-warp factorization allows choosing a unity scale factor for voxel slices, resulting in a one-to-one mapping between voxels in a scanline and pixels in the intermediate image scanline [S2].
+ 2.  **Encode Volume:** Convert the resampled volume scanlines into RLE format, classifying voxels as transparent or non-transparent based on the opacity threshold [S1, unofficial].
+-3.  **Initialize Image:** Initialize the intermediate image RLE structure, marking pixels as opaque or transparent based on the threshold [S1, unofficial].
++3.  **Initialize Image:** Initialize the intermediate image buffer and skip structure, marking pixels as opaque or transparent based on the threshold [S1, unofficial].
+ 4.  **Synchronous Traversal:** Traverse the volume and the intermediate image in synchrony, processing one slice at a time [S2].
+     *   For each volume scanline and corresponding intermediate image scanline:
+@@ -28,5 +28,5 @@
+         *   Walk through the intermediate image RLE runs.
+         *   **Skip Transparent Voxels:** If the current volume run is transparent, advance the volume pointer without compositing [S1, unofficial].
+-        *   **Skip Occluded Pixels:** If the current intermediate image position is already opaque (indicated by the image RLE pointer), skip the corresponding voxels [S1, unofficial].
++        *   **Skip Occluded Pixels:** If the current intermediate image position is already opaque (indicated by the image skip pointer), jump to the next non-opaque pixel [S1, unofficial].
+         *   **Composite:** For unskipped non-transparent voxel runs, perform compositing. Since all voxels in a slice are scaled by the same factor, the resampling weights for voxel values are identical for the entire scanline [S1, unofficial].
+ 5.  **Warp:** Apply the 2D warp transformation to the intermediate image to produce the final view [S2].
+@@ -50,94 +50,73 @@
+ **Pseudocode:**
+ ```python
+-def parallel_projection_render(volume_data, opacity_threshold, image_width, image_height):
+-    # 1. Shear and Resample: Transform volume into intermediate image space.
+-    # For parallel projection, scale factor is 1.0, yielding a 1:1 voxel-to-pixel mapping [S2].
+-    sheared_volume = apply_shear_and_resample(volume_data, scale_factor=1.0)
++def parallel_projection_render(volume, opacity_threshold, width, height):
++    # 1. Shear and Resample: Transform volume to intermediate space [S2].
++    # For parallel projection, scale factor is 1.0, yielding 1:1 voxel-to-pixel mapping [S2].
++    sheared = shear_and_resample(volume, scale=1.0)
+ 
+     # 2. Build Volume RLE: Classify voxels as transparent or non-transparent [S1, unofficial].
+-    volume_rle = []
+-    for slice_idx in range(len(sheared_volume)):
+-        slice_runs = []
+-        current_run = None
+-        for voxel in sheared_volume[slice_idx]:
+-            run_type = 'transparent' if voxel.alpha < opacity_threshold else 'non-transparent'
+-            if current_run is None or current_run['type'] != run_type:
+-                if current_run is not None:
+-                    slice_runs.append(current_run)
+-                current_run = {'type': run_type, 'length': 1, 'values': [voxel]}
++    vol_rle = []
++    for slice in sheared:
++        runs = []
++        if not slice: continue
++        curr_type = 'transparent' if slice[0].alpha < opacity_threshold else 'non-transparent'
++        curr_len = 1
++        curr_vals = [slice[0]]
++        for v in slice[1:]:
++            t = 'transparent' if v.alpha < opacity_threshold else 'non-transparent'
++            if t == curr_type:
++                curr_len += 1
++                curr_vals.append(v)
+             else:
+-                current_run['length'] += 1
+-                current_run['values'].append(voxel)
+-        if current_run is not None:
+-            slice_runs.append(current_run)
+-        volume_rle.append(slice_runs)
++                runs.append({'type': curr_type, 'len': curr_len, 'vals': curr_vals})
++                curr_type, curr_len, curr_vals = t, 1, [v]
++        runs.append({'type': curr_type, 'len': curr_len, 'vals': curr_vals})
++        vol_rle.append(runs)
+ 
+-    # 3. Initialize Image RLE & Buffer: Allocate image buffer and RLE structure [S1, unofficial].
+-    image_buffer = [{'color': [0.0, 0.0, 0.0], 'alpha': 0.0} for _ in range(image_width * image_height)]
+-    image_rle = []
+-    for _ in range(len(sheared_volume)):
+-        # Each opaque pixel stores an offset to the next non-opaque pixel [S2]
+-        image_rle.append([{'type': 'transparent', 'length': image_width, 'next_ptr': None}])
++    # 3. Initialize Image Buffer & Skip Structure [S1, unofficial].
++    img_buf = [{'c': [0.0, 0.0, 0.0], 'a': 0.0} for _ in range(width * height)]
++    # Skip structure: each pixel points to the next non-opaque pixel index
++    skip_ptr = [i + 1 if i + 1 < width else -1 for i in range(width)]
+ 
+-    # 4. Synchronous Traversal & Compositing: Traverse volume and image in synchrony [S2].
+-    for slice_idx in range(len(sheared_volume)):
+-        vol_runs = volume_rle[slice_idx]
+-        img_runs = image_rle[slice_idx]
+-        img_ptr = 0
+-
+-        vol_run_idx = 0
+-        img_run_idx = 0
+-
+-        while vol_run_idx < len(vol_runs) and img_ptr < image_width:
+-            vol_run = vol_runs[vol_run_idx]
+-            img_run = img_runs[img_run_idx]
+-
+-            # Skip transparent volume runs [S1, unofficial]
+-            if vol_run['type'] == 'transparent':
+-                vol_run_idx += 1
++    # 4. Synchronous Traversal & Compositing [S2].
++    for slice_runs in vol_rle:
++        img_idx = 0
++        for run in slice_runs:
++            if run['type'] == 'transparent':
++                img_idx += run['len']
+                 continue
+-
+-            # Skip occluded image regions using image RLE pointers [S2]
+-            if img_run['type'] == 'opaque':
+-                if img_run['next_ptr'] is not None:
+-                    img_ptr = img_run['next_ptr']
+-                    img_run_idx += 1
+-                else:
++            # Process non-transparent run
++            for k in range(run['len']):
++                if img_idx >= width:
+                     break
+-
+-            # Process overlapping region
+-            overlap = min(vol_run['length'], image_width - img_ptr)
+-            for k in range(overlap):
+-                voxel = vol_run['values'][k]
+-                c_v, a_v = voxel.color, voxel.alpha
+-                c_i, a_i = image_buffer[img_ptr + k]['color'], image_buffer[img_ptr + k]['alpha']
+-                # Front-to-back compositing [G]
+-                new_alpha = a_i + a_v * (1.0 - a_i)
+-                new_color = c_i + c_v * a_v * (1.0 - a_i)
+-                image_buffer[img_ptr + k] = {'color': new_color, 'alpha': new_alpha}
+-
+-                # Update image RLE if pixel becomes opaque [S2]
+-                if new_alpha >= opacity_threshold:
+-                    # Link to next non-opaque pixel (standard RLE occlusion skip) [G]
+-                    pass
+-
+-            vol_run_idx += 1
+-            img_ptr += overlap
+-            if img_ptr >= image_width:
+-                break
+-            while img_run_idx < len(img_runs) and img_ptr > img_runs[img_run_idx].get('start', 0):
+-                img_run_idx += 1
++                # Skip occluded pixels using image RLE pointers [S2]
++                while img_idx != -1 and img_buf[img_idx]['a'] >= opacity_threshold:
++                    img_idx = skip_ptr[img_idx]
++                if img_idx == -1:
++                    break
++                # Composite voxel into image [G]
++                v = run['vals'][k]
++                c_v, a_v = v.c, v.a
++                c_i, a_i = img_buf[img_idx]['c'], img_buf[img_idx]['a']
++                new_a = a_i + a_v * (1.0 - a_i)
++                new_c = [c_i[j] + c_v[j] * a_v * (1.0 - a_i) for j in range(3)]
++                img_buf[img_idx] = {'c': new_c, 'a': new_a}
++                # Update skip pointer if pixel becomes opaque [G]
++                if new_a >= opacity_threshold:
++                    next_idx = img_idx + 1 if img_idx + 1 < width else -1
++                    skip_ptr[img_idx] = skip_ptr[next_idx] if next_idx != -1 else -1
++                img_idx += 1
+ 
+     # 5. Warp: Apply 2D warp to map intermediate image to final screen coordinates [S2].
+-    final_image = apply_2d_warp(image_buffer)
++    final_image = apply_2d_warp(img_buf, width, height)
+     return final_image
+ 
+-def apply_shear_and_resample(vol, scale_factor):
+-    # Standard geometric shear and resampling into intermediate space [G]
++def shear_and_resample(vol, scale):
++    # Geometric shear and resampling into intermediate space [G]
+     return vol
+ 
+-def apply_2d_warp(buffer):
+-    # Standard 2D coordinate transformation [G]
+-    return buffer
++def apply_2d_warp(buf, w, h):
++    # 2D coordinate transformation to final view [G]
++    return buf
+ ```
+ 
+@@ -145,9 +124,9 @@
+ 
+ ### [Displaced Parallel Projection for Stereoscopic Volume Rendering](18500-displaced-parallel-projection-for-stereoscopic-volume-render.md)
+-A variant for stereoscopic imaging that displaces centers of projection to reduce rendering time by 70-80% compared to independent renders.
++A viewing geometry for parallel stereoscopic imaging that generates left and right eye views by exploiting geometric coherence, reducing rendering time by 70-80% compared to independent renders. It differs from standard parallel projection by displacing the centers of projection asymmetrically to maintain a fixed center of rotation, allowing the right-eye image to be derived from the left-eye view-transformed data with minimal additional computation.
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** The algorithm traverses the volume and image in synchrony, skipping transparent and occluded regions. The warp step typically takes 10-20% of the total rendering time [S2].
+-*   **Memory Complexity:** Requires storage for three run-length encoded copies of the volume. For a $256 \times 256 \times 226$ dataset, this totals 9.8 Mbytes [S2]. Each copy uses 4 bytes per non-transparent voxel and 1 byte per run [S2].
++*   **Time Complexity:** The algorithm traverses the volume and image in synchrony, skipping transparent and occluded regions [S2]. The warp step typically takes 10-20% of the total rendering time [S2].
++*   **Memory Complexity:** Requires storage for three run-length encoded copies of the volume [S2]. For a $256 \times 256 \times 226$ dataset, this totals 9.8 Mbytes [S2]. Each copy uses 4 bytes per non-transparent voxel and 1 byte per run [S2].
+ *   **Measured Performance:**
+     *   On an SGI Indigo R4000, the algorithm renders a $128 \times 128 \times 109$ ('brainsmall') dataset in an average of 0.4 seconds [S2].

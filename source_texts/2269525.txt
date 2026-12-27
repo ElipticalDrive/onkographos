@@ -1,0 +1,695 @@
+Next generation FEniCS problem solving environment for solving finite element problems - Thread the serial stages of mesh creation by garth-wells · Pull Request #4606 · FEniCS/dolfinx
+
+Thread the serial stages of mesh creation by garth-wells · Pull Request #4606 · FEniCS/dolfinx · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+garth-wells
+commented
+Oct 9, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Member
+Addresses part of #4164.
+Threads more of mesh creation and entity computation for workloads that use many cores per MPI rank. It also removes temporary buffers and copies from the serial path. Entity numbering, ownership, connectivity, and local dual graph ordering are preserved across thread counts.
+What changed
+Entity computation. Label runs of equal keys in parallel, then adjust the labels by the number of unique entities in earlier chunks. Build oriented vertex rows once per unique edge or triangle. Build the final cell-to-entity connectivity directly, and skip the ghost-status scan on ranks with no ghost cells.
+Vertex ownership groups. Find the unique vertices of owned and ghost cells by marking each in a byte array over their index range, in parallel, rather than copying and sorting every cell vertex. This path is used when the range is no wider than the number of cell vertices, which held for the owned vertices on every rank in the 1-, 4- and 8-rank runs measured. Otherwise the copy-and-sort path is kept.
+Entity ownership. Build sharing candidates in parallel. Keep one lookup row per candidate entity and reuse its sorted global vertex key during ownership selection. This removes the received-vertex sort and its adjacency list while preserving the ownership hash. Owned entities, then the others, are numbered in two threaded passes: each range marks and counts its owned entities, then numbers its entities from the counts of the ranges before it, which gives the serial numbering. Sharing ranks are read from the sorted (entity, rank) pairs rather than an adjacency list over all entities.
+Dual graph reuse. With one rank and one cell type, partition_cells keeps the local dual graph and unmatched facets it builds for the graph partitioner, and reorder_cells reuses them instead of rebuilding the graph, provided redistribution left the input cell sequence intact and added no ghosts. Before reuse, mesh creation built the local dual graph twice on one rank.
+Local dual graph. Match runs of equal facets in parallel. Preserve the serial order for equal keys. Assemble the adjacency list in parallel: bucket each chunk's edges by cell range, then let each thread build the rows of its range of cells in the serial order.
+Cell redistribution. Thread packing and unpacking for the fixed-degree overload of graph::build::distribute. Count owned rows first to size the outputs and write them in receive order, with owned rows followed by ghosts. Rows a rank sends to itself are read in place from the send buffer rather than passed through MPI_Neighbor_alltoallv. The distribution plan groups rows by destination with a threaded stable counting sort, which gives the same order as the serial radix sort. The variable-degree overload now sizes its send rows by the largest node degree rather than node 0's, which could overflow rows.
+Dofmap builder (Thread the dofmap builder #4759). Thread the cell loop of fem::build_dofmap_data and its local-to-global map, and renumber the dofmaps in place rather than into a second array. mesh::create_mesh passes its thread count to the geometry dofmap.
+Copies and scatters in mesh creation. Thread the cell and original-index permutation applied by the cell reordering, and the geometry local-to-global, local-to-local and coordinate gathers. graph::build::compute_ghost_indices maps only the requested indices and scans the owned indices once, instead of sorting all of them. With one cell type, the partition destinations and the geometry dofmap are used without copying, and the original cell indices are moved into the Topology rather than copied twice. compute_local_to_global and compute_local_to_local gain a num_threads argument, and the Topology constructor takes the original cell indices by value.
+Key sorts. When the range of the first key column is no larger than the number of rows, the column-major sort_by_perm buckets rows with a counting sort on that column and stable-sorts each bucket on the remaining columns, instead of radix sorting every column through the permutation (one thread) or comparison sorting the rows (several threads). With several threads, rows are first scattered stably into bands of first-column values using per-thread counts, the bands are split into balanced groups, and each group is counting sorted on one thread. Every step is stable, so the permutation is the same as the serial one and does not depend on the thread count. This applies to entity numbering, whose keys are local vertex indices, and to the dual-graph facet sort, whose keys are input global vertex indices. For the dual graph on the cube with the default partitioner, the range of the first column was 4–36% of the number of rows on 4, 8 and 16 ranks, so the counting path is taken there too. Ranks where the range is wider fall back to the radix sort, or to the threaded comparison sort.
+Scratch storage. Avoid initialising buffers that are fully overwritten, release large temporaries after use, and move single-chunk results out without copying. Threaded loops use common::for_each_range from main, extended to pass the sub-range index for per-thread buffers, with common::for_each_range_offsets for per-range counts and their offsets and common::minmax for threaded min/max. A single stable column-major sort_by_perm, taking any range of columns and an optional thread count, serves both the dual-graph and entity key sorts, with Boost sample_sort for wide key ranges.
+Shared helpers. common::counting_scatter is the threaded stable counting sort by key, used for the sort's coarse bands, compute_distribution_plan and determine_sharing_ranks. dolfinx::for_each_run and dolfinx::rows_equal split runs of equal keys at sub-range boundaries for facet matching and entity labelling. common::view_or_concatenate views a single per-cell-type buffer without copying, in create_geometry and create_mesh.
+Performance
+Release benchmark on a 24.6M-tetrahedron unit cube (160³ cubes, six tetrahedra per cube) on one MPI rank with no ghosts. The timed workload is create_mesh followed by create_entities for edges and facets. A deterministic partition callback assigns all cells to the single rank so both builds exercise dual-graph construction and cell redistribution. Each value is the median of three interleaved runs on an Intel Xeon w7-3445 with the process restricted to one or 20 physical cores, respectively. Both builds use Basix main (eac2d6f), which main now requires.
+Build
+1 thread
+20 threads
+main (71c3972d0d)
+52.18 s
+26.38 s
+PR (672133f7a5)
+18.06 s
+8.19 s
+At one thread the PR took 65% less time, and at 20 threads it took 69% less time. At one thread, median mesh creation went from 31.65 s to 10.91 s, and edge and facet construction went from 20.56 s to 7.15 s. At 20 threads, they went from 17.00 s to 5.46 s and from 9.28 s to 2.74 s. The topology fingerprints agreed across both builds and thread counts. The current head (e0907e0611) only factors out shared helpers. Against 672133f7a5 it measured 18.04 s against 18.04 s at one thread, 10.81 s against 10.87 s at four threads, and 8.21 s against 8.12 s at 20 threads, within run-to-run noise.
+The follow-ups were re-measured in Release builds, each commit against its parent, with three interleaved runs per build and matching topology in every pair. These timings cover edge and facet construction only, so they are separate from the end-to-end totals above.
+Change measured
+Mesh and configuration
+Before
+After
+Orient unique edges and triangles (8e075fe133)
+24.6M tetrahedra, one MPI rank, six threads, no ghosts
+6.76 s
+6.37 s (−6%)
+Skip ghost tagging and avoid single-chunk copies (6711217011)
+24.6M tetrahedra, one MPI rank, six threads, no ghosts
+6.36 s
+6.22 s (−2%)
+Reuse candidate keys for edge ownership (2df212f75e)
+24.6M tetrahedra, four MPI ranks, two threads per rank, shared-facet ghosts
+1.64 s
+1.51 s (−8%)
+Reuse candidate keys for facet ownership (2df212f75e)
+Same four-rank configuration
+1.45 s
+1.23 s (−15%)
+Threaded counting sort (febf74e96d)
+24.6M tetrahedra, one MPI rank, four threads, no ghosts
+6.22 s
+4.42 s (−29%)
+Threaded counting sort (febf74e96d)
+Same, 20 threads
+3.63 s
+3.11 s (−14%)
+Threaded entity ownership numbering (4d4da55a88)
+24.6M tetrahedra, one MPI rank, four threads, no ghosts
+4.37 s
+3.96 s (−9%)
+Threaded entity ownership numbering (4d4da55a88)
+Same, 20 threads
+3.11 s
+2.73 s (−12%)
+The one-rank rows time edge and facet construction together; the four-rank rows time each on the slowest rank. With the threaded counting sort, the entity sort and labelling stage went from 4.05 s to 2.16 s at four threads, and the dual-graph facet sort from 2.23 s to 1.14 s. Threading the ownership numbering cut entity local indexing from 0.57 s, which did not scale with threads, to 0.16 s at 20 threads. In the four-rank facet benchmark, profiling before candidate-key reuse measured about 4 ms for packing and 332 ms for matching and sharing adjacency assembly. That is why the follow-up targets repeated key processing.
+Verification
+Earlier comparisons with main checked index maps, connectivity, geometry dofmaps, input global indices, and coordinates on 1, 3, 4, and 7 MPI ranks with both ghost modes. Entity comparisons also covered tetrahedra, hexahedra, and prisms, and small cases exercised more threads than work items.
+The C++ tests cover thread chunk boundaries, threaded versus serial topology with and without shared-facet ghosts, and equal-key ordering in the local dual graph.
+At b9064ad2a9, the local Developer build passed, and the C++ suite passed on one to four MPI ranks apart from three form-compilation cases that fail locally because the local FFCx and Basix versions differ. On four ranks, Interval mesh (parallel) also fails, on main as well, because its partitioner calls SKIP for more than three ranks.
+At 1a0e38653d, the C++ suite passed on one to four MPI ranks with the same local exceptions, and the per-rank topology fingerprints match those at 0771abc139 on three and four MPI ranks with one and three threads.
+At e106df1e07, the C++ suite passed on one to three MPI ranks with the same local exceptions. A new test checks that the column-major sort_by_perm overloads return exactly the std::ranges::stable_sort permutation on both the counting and radix paths. For 611219fbc4 and e106df1e07, per-rank hashes of topology, index maps, ghost indices, original cell indices, geometry coordinates, input global indices and geometry dofmap match the previous head on 1, 3, 4 and 7 MPI ranks with one to four threads and shared-facet ghosts.
+At febf74e96d, built against Basix main, the C++ suite passed on one to three MPI ranks with no local exceptions (27da88d57d also on four ranks, apart from Interval mesh (parallel) as above). The column-major sort test now also checks 2, 3, 7 and 64 threads, including keys that give the threaded counting sort bands of several buckets. For 27da88d57d and febf74e96d, per-rank hashes match the previous head on 1, 3, 4 and 7 MPI ranks with one to 20 threads.
+At a61526321d, the C++ suite passed on one to four MPI ranks, apart from Interval mesh (parallel) on four ranks as above. New tests cover common::for_each_range_offsets and common::minmax. For 4d4da55a88 and a61526321d, per-rank hashes, including entity index maps, owners and ghosts with shared-facet ghosts, match febf74e96d on 1, 3, 4 and 7 MPI ranks with one to 20 threads.
+At 672133f7a5, after merging main (71c3972d0d), the C++ suite, including the new dual-graph reuse tests, passed on one to four MPI ranks apart from Interval mesh (parallel) on four ranks as above. Per-rank hashes match a61526321d on 1, 3, 4 and 7 MPI ranks with one to 20 threads, including the single-rank runs that reuse the dual graph.
+At the current head (e0907e0611), the Developer build passed and the C++ suite passed on one to three MPI ranks. The column-major sort test now also passes vectors of columns and spans of const and non-const values. Per-rank hashes match 672133f7a5 on 1, 3, 4 and 7 MPI ranks with one to 20 threads.
+Formatting and standalone installed-header checks passed locally. The Python suite was left to CI.
+AI assistance: I used Claude Code (Opus) to draft parts of this PR. I reviewed, edited, tested, and take responsibility for the final contribution. Codex also assisted with follow-up changes, tests, benchmarks, and this description.
+garth-wells
+and others
+added 6 commits
+October 9, 2026 07:07
+mesh: thread the serial parts of entity computation
+…
+f49eaf0
+```
+Only the key build and the sort in compute_entities were threaded; the
+work between and after them ran on one thread and capped the function.
+
+Thread the unique labelling: each range labels its own part of the
+sorted order from zero and a second pass shifts it past the entities
+the ranges before it found, so no range needs to look outside itself.
+A run of instances straddling a range boundary is labelled -1, which
+the shift maps onto the label the preceding range gave it.
+
+Build each entity-vertex row once, from the first instance of its
+entity, rather than once per instance (about six times per edge on a
+tetrahedral mesh). The labelling records those first instances, which
+also lets get_local_indexing drop the scan it used to do to find them,
+and the entity count it used to recover with a max_element scan is now
+passed in. Thread its candidate build and renumber too.
+
+Allocate the scratch arrays without initialising them: every element
+is written before it is read, so the fill was several GB of pure cost
+on a large mesh, and leaving the pages untouched moves their first
+touch into the threaded loop that fills them.
+
+Ghost status is left serial deliberately: a thread-safe split has to
+walk the sorted order, costing a random read per instance, which is
+slower than the existing loop even at high thread counts.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+```
+mesh: thread facet matching in the local dual graph
+…
+d16610e
+```
+The facet build and sort are threaded, but the matching pass that
+turns the sorted facets into dual graph edges was not, leaving it one
+of the larger serial stages of mesh creation.
+
+Each thread matches the runs of equal facets that start in its own
+range of the sort permutation, reading past the end of the range to
+finish the last run, and appends to its own buffers. Appending those
+in range order gives exactly what the serial pass gave, so the dual
+graph is unchanged.
+
+The unmatched facets are concatenated; the edges are left per range
+and consumed range by range when the adjacency list is assembled,
+which needs no copy at all.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+```
+graph: thread cell redistribution
+…
+2fb3ebe
+```
+build::distribute packed, exchanged and unpacked every row on one
+thread, making it the largest single serial stage of mesh creation on
+a rank holding a large mesh.
+
+Take a thread count (defaulting to 1, so the other overload and the
+Python binding are unaffected) and thread the pack and unpack, with
+create_mesh passing its own.
+
+Count the owned rows first so the output arrays can be sized and
+written exactly once, in place. Appending owned and ghost rows to
+separate vectors and joining them afterwards copied every row a second
+time, and the shrink_to_fit that followed reallocated and copied it
+again.
+
+Allocate the send and receive buffers without initialising them. Both
+are local and written in full before they are read, so the fill was
+GBs of pure cost on a large mesh.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+```
+Merge branch 'main' into garth/thread-mesh-creation
+5016466
+common, graph, mesh: factor out parallel_for and cover the threading …
+…
+04a7fa6
+```
+…with a test
+
+The thread spawn-and-join block had been copy-pasted at nine new sites
+on this branch, taking the tree from six copies to fifteen. Add
+common::parallel_for and use it at all nine. It folds in the
+num_threads check and caps the chunk count at the range size, so small
+meshes no longer spawn threads for empty ranges, and it removes the
+std::ref/std::cref/span wrappers that existed only to defeat
+std::jthread's argument decay. Two free functions that existed solely
+to be jthread-callable become inline loops.
+
+Also:
+
+- Add common::concatenate, replacing three hand-rolled "sum, reserve,
+  join" loops, one of which had already drifted and dropped its
+  reserve.
+- Append to a local buffer in match_facets, label_entities and
+  build_candidates and move it out once. Appending through a reference
+  into a contiguous vector<vector<T>> put neighbouring ranges' vector
+  headers on one cache line, so every push_back ping-ponged it.
+- Seek with std::ranges::upper_bound in unpack_recv_rows rather than a
+  linear per-thread scan, matching how the displacement lookup is
+  written elsewhere, and drop its ghost_pos parameter, which both call
+  sites computed identically from q0 - owned_pos.
+- Drop get_local_indexing's entity_count, derivable from
+  first_instance.size(), and stop holding first_instance and
+  representatives at the same time across the MPI phase.
+- Hoist the loop-invariant local_to_global and sort out of
+  build_candidates' per-rank loop, lazily, so unshared entities still
+  pay nothing.
+
+No behaviour change is intended. Add cpp/test/mesh/threading.cpp,
+which builds a mesh with 1 thread and with 2, 3, 4, 8 and 16 and
+requires the index maps, entity-vertex connectivity, cell permutations
+and inter-process facets to match exactly. Run it on more than one
+rank for full cover: the dual graph only reaches the result through
+the partitioner, and entity sharing only exists between ranks, so a
+single-rank run exercises the threading in graphbuild.cpp and
+topologycomputation.cpp without being able to observe it.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+```
+Merge branch 'main' into garth/thread-mesh-creation
+67e9232
+garth-wells
+added
+the
+performance
+label
+Oct 10, 2026
+garth-wells
+and others
+added 6 commits
+October 11, 2026 21:45
+Merge branch 'main' into garth/thread-mesh-creation
+d5172df
+Merge branch 'main' into garth/thread-mesh-creation
+bfc6108
+Make threaded mesh test independent of partitioner variability
+ac8872f
+Simplify and deduplicate the threaded mesh creation code
+…
+c141b20
+```
+Follow-up cleanup to the threading work. No behavioural change: output
+remains bit-for-bit identical to a serial run.
+
+- Use `common::parallel_for` for the two hand-rolled `std::jthread`
+  chunk loops in `build_local_dual_graph` and
+  `compute_entities_by_key_matching`. Both files previously carried two
+  spellings of the same idiom, and the latter duplicated its eight-line
+  chunk index arithmetic verbatim for the calling thread.
+- Return results from `match_facets`, `label_entities` and
+  `build_candidates` rather than moving them into out-parameters. This
+  drops five out-parameters and three copies of the same explanatory
+  comment, and makes it visible in `build_candidates`' signature which
+  buffers are appended to and which are overwritten. It also fixes the
+  `@param` names on `match_facets`, which named the parameters without
+  their `_out` suffix.
+- Make `common::concatenate` a range-of-ranges template so that the
+  element type is deduced, removing the explicit template argument from
+  all four call sites.
+- Derive `entity_count` from `first_instance.size()` instead of
+  carrying a mutable counter across the labelling block, which also
+  removes a tautological assert.
+- Write the owned-row counts straight into the offsets array in
+  `graph::build::distribute`, matching the counts-to-offsets form
+  already used in `topologycomputation.cpp`, and inline the six-line
+  `count_owned_rows` into its single call site.
+- Restore the `std::ranges` forms that the threaded rewrite had
+  replaced with raw loops, and hoist a loop-invariant offset load.
+- Hoist the duplicated `cube()` test helper into `cpp/test/mesh/cube.h`;
+  it was copied byte-for-byte between `geometric_partitioner.cpp` and
+  `threading.cpp`.
+- Add `cpp/test/common/parallel.cpp` covering `parallel_for` directly:
+  that chunks partition `[0, N)` in increasing chunk order and that the
+  chunk count is capped at `N`, which the per-chunk buffer code relies
+  on.
+- Tidy includes made unused or newly needed by the above.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+```
+Constrain parallel_for's callable with a concept
+…
+e22291f
+```
+`F` was unconstrained, so a callable with the wrong signature failed
+deep inside the thread body rather than at the call. Constrain it with
+`std::invocable<int, std::size_t, std::size_t>`, matching how `f` is
+invoked, in line with the preference for concepts over SFINAE.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+```
+Merge branch 'main' into garth/thread-mesh-creation
+21b3ffb
+garth-wells
+marked this pull request as ready for review
+October 12, 2026 20:14
+garth-wells
+and others
+added 9 commits
+October 16, 2026 21:56
+Merge branch 'main' into garth/thread-mesh-creation
+1365212
+Merge branch 'main' into garth/thread-mesh-creation
+…
+c80c115
+```
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Reduce mesh threading scratch and preserve facet order
+…
+c243136
+```
+Build final cell-to-entity connectivity directly and release large temporary buffers after use. Store one lookup row per candidate entity. Match the serial order for equal facet keys and fall back to the caller when thread launch fails.
+
+AI assistance: Codex drafted and tested these review follow-ups.
+```
+Orient each edge and triangular facet once
+…
+8e075fe
+```
+Build local vertex keys for simplex entities and orient only the unique representatives. Owned vertices already follow global index order. Store compact oriented rows for local indexing and connectivity.
+
+On a 24.6M-tetrahedron mesh, the median combined edge and facet construction time fell from 3.93 s to 2.92 s over three Release runs at six threads on one MPI rank.
+
+AI assistance: Codex drafted, benchmarked, and tested this change.
+```
+Include standard dependencies in standalone C++ headers
+…
+ac3ac02
+```
+Add the standard headers used directly by kernel.h and matrix_csr_impl.h so both compile in isolation.
+
+AI assistance: Codex drafted and tested this change.
+```
+Reduce mesh entity tagging and chunk copying
+…
+6711217
+```
+Skip the instance scan on ranks without ghost cells, reuse storage when concatenating one chunk, and remove the simplex orientation branches superseded by representative orientation.
+
+In Release on one MPI rank, median edge and facet construction fell from 6.364 s to 6.210 s for 24.6M tetrahedra at six threads.
+
+AI assistance: Codex drafted, tested, and benchmarked this change.
+```
+Reuse candidate vertex keys for mesh entity ownership
+…
+2df212f
+```
+Walk the stored candidate keys in entity index order during ownership selection. This removes the duplicate vertex pairs and their adjacency list while preserving the existing ownership hash.
+
+On 24.6M tetrahedra with four MPI ranks and two threads per rank, median Release edge construction fell from 1.642 s to 1.494 s and facet construction from 1.467 s to 1.232 s. Topology fingerprints matched across all paired runs.
+
+AI assistance: Codex drafted, tested, and benchmarked this change.
+```
+Simplify threaded mesh creation and propagate worker exceptions
+…
+4b398fa
+```
+- Add a threaded, stable column-major sort_by_perm overload in
+  common/sort.h and use it for both the dual-graph facet sort and the
+  entity key sort, replacing two hand-written serial/threaded switches.
+- Restrict build_entity_list to the only entity type it now receives
+  (quadrilateral), dropping unreachable generic branches, and split the
+  simplex and quadrilateral paths into separate parallel_for calls.
+- Pack candidate send data straight into flat, reserved buffers rather
+  than via per-rank vectors copied twice.
+- Drop a dead de-duplication loop in get_ownership (hash unchanged) and
+  a dead guard in unpack_recv_rows; compress repeated comments.
+- parallel_for: catch exceptions per chunk and rethrow the first on the
+  calling thread after joining, instead of std::terminate.
+- Tests: check parallel_for ranges on the main thread, add a test for
+  exception propagation, include <tuple> in threading.cpp.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Merge branch 'main' into garth/thread-mesh-creation
+add3e7f
+garth-wells
+enabled auto-merge
+December 10, 2026 00:52
+garth-wells
+and others
+added 2 commits
+December 10, 2026 00:56
+Drop non-essential narrowing casts and an auto lambda parameter
+…
+32d9c2b
+```
+Rely on implicit conversion, typing variables by role, where narrowing
+is not the point (AGENTS.md), and give the has_ghost_cells predicate an
+explicit parameter type via std::views::elements.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Merge branch 'main' into garth/thread-mesh-creation
+85e8949
+garth-wells
+added this pull request to the merge queue
+Dec 10, 2026
+github-merge-queue
+Bot
+removed this pull request from the merge queue due to no response for status checks
+Dec 10, 2026
+Hide details
+View details
+Uh oh!
+There was an error while loading. Please reload this page.
+garth-wells
+added this pull request to the merge queue
+Dec 10, 2026
+github-merge-queue
+Bot
+removed this pull request from the merge queue due to a conflict with the base branch
+Dec 10, 2026
+garth-wells
+and others
+added 2 commits
+December 12, 2026 23:08
+Merge branch 'main' into garth/thread-mesh-creation
+cecac06
+Size distribute send rows by the maximum degree; review nits
+…
+c20c1e5
+```
+- graph::build::distribute (AdjacencyList): size send rows by the
+  largest local node degree, not node 0's, which overflowed rows when a
+  later node had more links.
+- Use int for MPI counts and displacements.
+- Use std::ranges algorithms in partition.cpp and
+  topologycomputation.cpp.
+- Document sort4 and RecvRows::operator() parameters.
+- Include <mpi.h> directly in the mesh threading tests.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+garth-wells
+mentioned this pull request
+Dec 13, 2026
+Thread the reverse Cuthill-McKee cell reordering
+#4758
+Merged
+Find unique cell vertices by marking instead of sorting
+…
+1a0e386
+```
+vertex_ownership_groups copied every cell vertex (about 23 entries per
+vertex for tetrahedra) and sorted the copy to find the unique ones.
+When the vertex indices span a range no wider than the number of
+entries, mark each vertex in a byte array over the range in parallel
+and read it in order instead, giving the same sorted list without the
+copy or sort. Wider ranges keep the copy-and-sort path.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+garth-wells
+mentioned this pull request
+Dec 13, 2026
+Thread the dofmap builder
+#4759
+Merged
+garth-wells
+and others
+added 11 commits
+December 13, 2026 10:13
+Thread the dofmap builder (#4759)
+…
+beeefa8
+```
+* Thread the dofmap builder
+
+fem::build_dofmap_data and mesh::create_geometry take an optional
+num_threads (default 1), which create_mesh passes through for the
+geometry dofmap. The per-cell dofmap loop and the final renumbering
+are split between threads; each writes disjoint entries, so the result
+does not depend on the thread count. The renumbering is done in place,
+avoiding a second dofmap-sized allocation.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+* Simplify the threaded dofmap builder; test the geometry dofmap
+
+- Move the per-cell dofmap loop to a free function, build_cell_dofs,
+  keeping the loop body as before.
+- Thread the local-to-global and dof-to-entity loop, reading entity
+  global indices from the index map instead of copying them.
+- Renumber the moved dofmaps with a range-for.
+- Include the geometry dofmap and index map in the threaded mesh
+  creation fingerprint, which create_mesh now builds with threads.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+* Hoist index map reads out of the threaded loop; drop unused field
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+---------
+
+Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Widen cell dofmap offsets; review nits for the threaded dofmap builder
+…
+bda748d
+```
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Remove serial copies and scatters from mesh creation
+…
+611219f
+```
+- Thread the cell and original-index permutation in reorder_cells
+  (reorder_list), and permute the original indices in place.
+- compute_ghost_indices maps only the requested indices and scans the
+  owned indices once, rather than sorting or hashing all of them.
+- Thread compute_local_to_global and compute_local_to_local, and skip
+  the sort in the latter when the input is already sorted.
+- With one cell type, use the destination list and the geometry dofmap
+  directly rather than copying them.
+- Move the original cell index into the Topology rather than copying it
+  twice.
+- Thread the geometry coordinate and input-index gather.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Counting sort on the first column in serial column-major sort_by_perm
+…
+e106df1
+```
+When the range of the first column is no larger than the number of rows,
+bucket rows by a counting sort on that column and stable-sort each bucket
+on the remaining columns, rather than radix sorting every column through
+the permutation. The result is unchanged. This covers the dual graph
+facet sort and entity numbering on one thread, where the first column is
+a vertex index.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Merge branch 'main' into garth/thread-mesh-creation
+eddc27d
+Simplify review nits for threaded mesh creation
+…
+27da88d
+```
+- Add common::num_sub_ranges, shared by for_each_range and the dual
+  graph's edge bucketing, instead of repeating the range clamp.
+- Drop unused sub-range index parameters from for_each_range lambdas.
+- Name the first instance of each entity consistently (first_instance).
+- Allocate the per-thread min/max buffer in sorted_unique once.
+- Count owned rows with std::ranges::count_if.
+- Document why DistributionPlan::dest_to_index stays valid on move.
+- Reserve the per-range dual graph edge buffer.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Threaded counting sort in column-major sort_by_perm
+…
+febf74e
+```
+With more than one thread, sort_by_perm used a comparison sort even
+when the first column has a small range, which the serial overload
+sorts by counting. Scatter the rows stably into bands of buckets using
+per-thread counts, split the bands into balanced groups, and counting
+sort each group on one thread. Every step is stable, so the
+permutation equals the serial one.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Thread entity ownership numbering
+…
+4d4da55
+```
+Number owned entities, then the others, with two threaded passes:
+each range marks and counts its owned entities, then numbers its
+entities from the counts of the ranges before it. Sharing ranks and
+candidate rows are found by binary search from each range's first
+entity, so the result equals the serial loop's. Read the sharing ranks
+from the sorted (entity, rank) pairs instead of building an adjacency
+list over all entities.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Add common::minmax and common::for_each_range_offsets
+…
+a615263
+```
+Share the threaded min/max reduction of sorted_unique,
+compute_local_to_global and the threaded sort_by_perm, and the
+per-range count and exclusive prefix used to place owned rows in
+distribute, entity labels and entity ownership numbering.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Fix Windows and Doxygen builds for threaded mesh creation
+d22235a
+Merge branch 'main' into garth/thread-mesh-creation
+0dcc5d7
+jorgensd
+commented
+Dec 14, 2026
+Copy link
+Copy Markdown
+Member
+Would it be possible to split this PR into more concrete sub -steps and use the PR stack feature? It's hard to review PRs with so many changes.
+garth-wells
+and others
+added 4 commits
+December 14, 2026 09:33
+Fix column-major sort inputs and cap dual graph worker ranges
+a734968
+Reuse the local dual graph after serial partitioning
+…
+269eb28
+```
+Retain local adjacency and unmatched facets for single-rank, single-cell-type graph partitioning. Reuse them for reordering when redistribution preserves the input cell sequence.
+```
+Document local dual graph fields for Doxygen
+672133f
+Factor shared helpers out of threaded mesh creation
+…
+e0907e0
+```
+- Merge the serial and threaded column-major sort_by_perm overloads
+  into one taking any range of contiguous columns, so callers no
+  longer cast to a span of spans.
+- Add dolfinx::for_each_run and dolfinx::rows_equal for the run
+  splitting at sub-range boundaries in match_facets and
+  label_entities. Labelling now covers whole runs, so the -1 label
+  trick is gone.
+- Add common::counting_scatter, the threaded stable counting sort by
+  key, and use it in the threaded counting_sort bands,
+  compute_distribution_plan and determine_sharing_ranks.
+- Add common::view_or_concatenate for the single-buffer view in
+  create_geometry and create_mesh.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+This was referenced Dec 14, 2026
+Thread mesh creation (1/6): common: threading and sorting helpers
+#4764
+Merged
+Thread mesh creation (2/6): graph: threaded cell distribution
+#4765
+Merged
+Thread mesh creation (3/6): fem: threaded dofmap builder
+#4766
+Merged
+Thread mesh creation (4/6): mesh: threaded local dual graph
+#4767
+Merged
+Thread mesh creation (5/6): mesh: threaded topology and entity computation
+#4768
+Merged
+Thread mesh creation (6/6): mesh: threaded geometry and dual graph reuse
+#4769
+Merged
+garth-wells
+commented
+Dec 14, 2026
+Copy link
+Copy Markdown
+Member
+Author
+To make review easier, this PR is split into a stack of six PRs, each based on the branch of the one before it:
+Thread mesh creation (1/6): common: threading and sorting helpers #4764 common: threading and sorting helpers
+Thread mesh creation (2/6): graph: threaded cell distribution #4765 graph: threaded cell distribution
+Thread mesh creation (3/6): fem: threaded dofmap builder #4766 fem: threaded dofmap builder
+Thread mesh creation (4/6): mesh: threaded local dual graph #4767 mesh: threaded local dual graph
+Thread mesh creation (5/6): mesh: threaded topology and entity computation #4768 mesh: threaded topology and entity computation
+Thread mesh creation (6/6): mesh: threaded geometry and dual graph reuse #4769 mesh: threaded geometry and dual graph reuse
+The top of the stack (garth/thread-mesh-6-create-mesh) has exactly the same tree as this PR at e0907e0611. Each layer was built separately as a Developer build with -Werror and passed the C++ suite on one to three MPI ranks (#4764, #4765 and #4767 on one and two). This PR is kept open for reference, as it holds the benchmarks and the full history. #4758 can be restacked onto garth/thread-mesh-6-create-mesh.
+🤖 Generated with Claude Code
+garth-wells
+commented
+Dec 14, 2026
+Copy link
+Copy Markdown
+Member
+Author
+Closing in favour of the stacked split, whose combined diff is identical to this PR (e0907e0611): #4764 → #4765 → #4766 → #4767 → #4768 → #4769, with #4758 (threaded RCM) now stacked on #4769. Benchmarks and the full verification history remain in this PR's description. The branch garth/thread-mesh-creation is kept.
+garth-wells
+closed this
+Dec 14, 2026
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+performance
+3 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

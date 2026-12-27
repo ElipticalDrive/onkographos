@@ -1,0 +1,2044 @@
+# 2D Gaussian Splatting with PCA / EigenGS Initialisation
+
+A differentiable 2D Gaussian splatting renderer written from scratch in PyTorch, adaptive density control (clone / split / prune with Adam-state transfer), and a reproduction of the central experiment of [EigenGS (CVPR 2025)](https://openaccess.thecvf.com/content/CVPR2025/html/Tai_EigenGS_Representation_From_Eigenspace_to_Gaussian_Image_Space_CVPR_2025_paper.html): can a PCA basis predict a good *initial* set of Gaussians for a new image, and does that initialisation converge faster or higher than a random one?
+
+Evaluated on five datasets (MNIST, FashionMNIST, CIFAR-10, Olivetti faces, STL-10 at native 96×96) with a fair benchmark: same renderer, optimizer, learning rate, Gaussian budget, iteration count and seed — only the initialisation differs.
+
+![Regular vs PCA splatting on held-out FashionMNIST images](figures/readme_hero_fashionmnist.png)
+
+## Headline results
+
+**Benchmark: regular (random init) vs PCA splatting, 10 held-out images per dataset, N = 200 Gaussians, 1000 Adam iterations.**
+
+| Dataset | Init PSNR regular → PCA | Final PSNR regular | Final PSNR PCA | Iterations for PCA to match regular's final PSNR | Speed-up | PCA wins |
+|---|---|---|---|---|---|---|
+| MNIST | 13.1 → 21.2 dB | 49.4 dB | 52.5 dB | 445 | 2.25× | 7/10 |
+| FashionMNIST | 14.4 → 21.0 dB | 50.8 dB | 57.4 dB | 294 | **3.4×** | 9/10 |
+| CIFAR-10 | 17.8 → 20.9 dB | 44.8 dB | 45.4 dB | 800 | 1.25× | 10/10 |
+| Olivetti | 19.3 → 18.0 dB | 39.3 dB | 38.0 dB | not reached | — | 0/10 |
+| STL-10 | 15.8 → 17.3 dB | 26.7 dB | 26.6 dB | not reached | — | 5/10 |
+
+What this says, in short:
+
+- **A better start stays better.** Where the predictor gives a higher initial PSNR, the advantage survives 1000 iterations: +6.7 dB on FashionMNIST, +3.2 dB on MNIST, +0.6 dB on CIFAR-10. The optimisation does not reach the same optimum from both starts.
+- **Olivetti is the counter-example the paper did not predict.** The aligned faces are the easiest case for PCA (63 components explain 90% of the variance), but the same alignment makes the *random* baseline strong (19.3 dB at init, only 0.3 dB spread across faces) and leaves the predictor only 320 training images, which it memorises (28.7 dB train vs 19.8 dB held-out). PCA initialisation ends 1.3 dB *below* random.
+- **STL-10 is capacity-limited, not initialisation-limited.** At 96×96, 200 Gaussians cannot represent the texture either way; both methods plateau near 26.6 dB.
+- **Domain shift breaks the predictor.** Feeding MNIST digits through the FashionMNIST predictor drops one-shot PSNR from 19.5 dB to 12.8 dB; both the PCA basis and the MLP have learned one dataset's statistics.
+
+<p align="center">
+  <img src="figures/part5_convergence_curves.png" width="49%">
+  <img src="figures/part5_domain_shift.png" width="45%">
+</p>
+
+## What's in the repo
+
+```
+gs2d/
+  renderer.py    closed-form conics, anisotropic kernels, front-to-back alpha compositing
+  models.py      LearnableGaussians (sigmoid/softplus parameterisation) + single-image fitting loop
+  adaptive.py    AdaptiveGaussians, clone/split/prune density control, Adam-state transfer
+  eigengs.py     EigenGSPredictor (K → 256 → 512 → 9N MLP) trained through the renderer
+tests/
+  test_renderer.py   6 property tests of the renderer (pytest)
+notebooks/
+  eigengs_2d_gaussian_splatting.ipynb   full executed report: derivations, experiments, discussion
+figures/             every figure from the notebook, named by part
+```
+
+The notebook is 19 MB and may not render on GitHub; open it on [nbviewer](https://nbviewer.org/) if it doesn't.
+
+## Method
+
+**Renderer (Part 1).** Each Gaussian has 9 parameters: centre (x, y), scales (sx, sy), rotation θ, RGB colour, opacity α. The inverse covariance is built in closed form,
+
+Σ⁻¹ = [[a, b], [b, c]],  a = cos²θ/sx² + sin²θ/sy²,  b = sinθ cosθ (1/sx² − 1/sy²),  c = sin²θ/sx² + cos²θ/sy²,
+
+the kernel is `exp(−½ (a dx² + 2b dx dy + c dy²))`, and Gaussians are composited front-to-back with transmittance `T_i = Π_{j<i} (1 − α_j G_j)` via an exclusive cumulative product. Six property tests cover peak location, isotropic rotation invariance, energy vs scale, rotation reorientation, occlusion and gradient flow to every parameter.
+
+![Hand-placed Gaussians and their 2σ ellipses](figures/part1_sanity_rendering_ellipses.png)
+
+**Single-image optimisation (Part 2).** Random initialisation, colours sampled from the target at each centre, Adam on the MSE. Capacity ablation on a CIFAR-10 image: 28.8 / 35.1 / 43.9 / 53.1 dB for N = 50 / 100 / 200 / 400 — no saturation yet, since N stays well below the pixel count.
+
+**Adaptive density control (Part 3).** Start from N = 10; every M iterations read the average positional gradient of each centre, clone small high-gradient Gaussians, split large ones (scales ÷ 1.6, children sampled from the parent covariance), prune α < ε, cap N at 400. The parameter tensors are rebuilt on every topology change and the Adam `exp_avg` / `exp_avg_sq` rows of surviving Gaussians are copied across, so only new Gaussians start with fresh optimizer state.
+
+Compared with a fixed-N baseline run at exactly the N the adaptive run converged to (everything else matched):
+
+| Dataset | Final N | Adaptive PSNR | Fixed-N PSNR | Δ |
+|---|---|---|---|---|
+| MNIST | 142 | 50.3 dB | 43.4 dB | **+6.9 dB** |
+| FashionMNIST | 229 | 46.9 dB | 46.8 dB | +0.1 dB |
+| CIFAR-10 | 201 | 36.3 dB | 44.1 dB | −7.8 dB |
+| Olivetti | 196 | 32.0 dB | 36.1 dB | −4.1 dB |
+| STL-10 | 348 | 22.7 dB | 25.7 dB | −3.0 dB |
+
+Density control buys *placement*, and placement only pays off when the image has sparse structure to find (MNIST). On dense images the adaptive run spends its first few hundred iterations at a small N while the fixed baseline refines its full budget from step one. The gradient threshold dominates every other hyper-parameter (on Olivetti: 196 Gaussians / 32.0 dB at 5e-5 vs 37 / 24.1 dB at 4e-4).
+
+<p align="center">
+  <img src="figures/part3_gaussians_stl10.png" width="100%">
+</p>
+
+**PCA → Gaussian predictor (Part 4).** PCA per dataset (K = 128 components; 90% variance needs 84 / 79 / 95 / 63 / >300 components for MNIST / FashionMNIST / CIFAR-10 / Olivetti / STL-10). An MLP maps the K coefficients to N × 9 raw Gaussian parameters (sigmoid for positions/colours/opacity, softplus for scales) and is trained *through the renderer* on the pixel loss only — no Gaussian labels, no per-image optimisation. One forward pass reaches 18–21 dB on held-out images.
+
+| Dataset | Train PSNR | One-shot held-out PSNR | Gap |
+|---|---|---|---|
+| MNIST | 25.2 dB | 21.2 dB | 4.1 dB |
+| FashionMNIST | 23.8 dB | 20.6 dB | 3.2 dB |
+| CIFAR-10 | 23.2 dB | 20.6 dB | 2.6 dB |
+| Olivetti | 28.7 dB | 19.8 dB | **8.9 dB** (320 training faces of 40 people) |
+| STL-10 | 19.2 dB | 18.3 dB | 0.9 dB |
+
+**Benchmark (Part 5).** See headline results. Full per-image grids for all five datasets are in `figures/part5_comparison_grid_*.png`.
+
+## Quickstart
+
+```bash
+pip install -r requirements.txt
+pytest                      # 6 renderer tests, CPU, a few seconds
+```
+
+```python
+import torch
+from gs2d import render_gaussians, fit_gaussians_to_image
+
+# render 2 hand-placed Gaussians into a 64x64 RGB image
+image, kernels = render_gaussians(
+    centers=torch.tensor([[0.3, 0.4], [0.7, 0.6]]),
+    scales=torch.tensor([[0.15, 0.05], [0.08, 0.12]]),
+    rotations=torch.tensor([0.4, -0.6]),
+    colors=torch.tensor([[0.9, 0.2, 0.1], [0.1, 0.4, 0.9]]),
+    opacities=torch.tensor([0.9, 0.8]),
+    height=64, width=64,
+)
+
+# fit 200 Gaussians to a (3, H, W) target in [0, 1]
+result = fit_gaussians_to_image(target_image, number_of_gaussians=200, number_of_iterations=1000)
+print(result["final_psnr"])
+```
+
+The experiments in the notebook were run on a Colab T4. A forward + backward pass at N = 100 and 96×96 costs ~5 ms, so all five predictors train in minutes; datasets come from `torchvision` and `sklearn.datasets.fetch_olivetti_faces`.
+
+## Context
+
+Built with Celine Michael as Assignment 3 of the Computer Vision course (Dr. Simon Korman, University of Haifa, 2026). The assignment specified the renderer, the density-control rules and the benchmark protocol; the implementation, the equal-N and optimizer-state ablations, and the analysis are ours.
+
+Reference: Tai, Li, Chen, Tsai, Chen, Liu. *EigenGS Representation: From Eigenspace to Gaussian Image Space.* CVPR 2025.
+
+### gs2d/__init__.py
+```
+"""2D Gaussian splatting with PCA / EigenGS initialisation."""
+
+from .renderer import (
+    create_normalized_grid,
+    compute_conic_entries,
+    evaluate_gaussian_kernels,
+    alpha_composite,
+    render_gaussians,
+)
+from .models import LearnableGaussians, fit_gaussians_to_image, mse_to_psnr
+from .adaptive import AdaptiveGaussians, fit_adaptive_gaussians_to_image
+from .eigengs import EigenGSPredictor, render_predicted_batch
+
+__all__ = [
+    "create_normalized_grid", "compute_conic_entries", "evaluate_gaussian_kernels",
+    "alpha_composite", "render_gaussians",
+    "LearnableGaussians", "fit_gaussians_to_image", "mse_to_psnr",
+    "AdaptiveGaussians", "fit_adaptive_gaussians_to_image",
+    "EigenGSPredictor", "render_predicted_batch",
+]
+```
+
+### gs2d/adaptive.py
+```
+"""Adaptive density control: clone / split / prune with Adam-state transfer.
+
+The number of Gaussians is allowed to change during optimisation. Every
+`density_interval` iterations the average positional gradient of each Gaussian
+is read off the centre parameters; Gaussians with a large gradient are cloned
+(if small) or split (if large), transparent ones are pruned, and the Adam
+moments of surviving Gaussians are carried over to the rebuilt parameter
+tensors so that only newly created Gaussians start with fresh optimizer state.
+"""
+
+import math
+import random
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from .renderer import render_gaussians
+from .models import inverse_sigmoid, sample_image_at_centers, mse_to_psnr
+
+
+class AdaptiveGaussians(nn.Module):
+    """
+    A dynamically sized collection of learnable 2D Gaussian primitives.
+
+    The parameter tensors may be replaced during pruning, cloning, and
+    splitting operations.
+    """
+
+    def __init__(
+        self,
+        number_of_gaussians,
+        device,
+        initial_scale_range=(0.05, 0.15),
+        initial_opacity=0.5,
+        minimum_scale=0.003,
+        target_image=None
+
+    ):
+        super().__init__()
+
+        self.minimum_scale = minimum_scale
+
+        initial_centers = torch.rand(
+            number_of_gaussians,
+            2,
+            device=device
+        )
+
+        min_scale, max_scale = initial_scale_range
+
+        initial_scales = (
+            min_scale
+            + (max_scale - min_scale)
+            * torch.rand(
+                number_of_gaussians,
+                2,
+                device=device
+            )
+        )
+
+        initial_rotations = (
+            2.0 * math.pi
+            * torch.rand(number_of_gaussians, device=device)
+            - math.pi
+        )
+
+        if target_image is None:
+            initial_colors = torch.rand(
+                number_of_gaussians,
+                3,
+                device=device
+            )
+        else:
+            initial_colors = sample_image_at_centers(
+                target_image=target_image,
+                centers=initial_centers
+            )
+
+        initial_opacities = torch.full(
+            (number_of_gaussians,),
+            float(initial_opacity),
+            device=device
+        )
+
+        self.raw_centers = nn.Parameter(
+            inverse_sigmoid(initial_centers)
+        )
+
+        scale_without_minimum = (
+            initial_scales - minimum_scale
+        ).clamp_min(1e-6)
+
+        self.raw_scales = nn.Parameter(
+            torch.log(torch.expm1(scale_without_minimum))
+        )
+
+        self.rotations = nn.Parameter(initial_rotations)
+
+        self.raw_colors = nn.Parameter(
+            inverse_sigmoid(initial_colors)
+        )
+
+        self.raw_opacities = nn.Parameter(
+            inverse_sigmoid(initial_opacities)
+        )
+
+    @property
+    def number_of_gaussians(self):
+        return self.raw_centers.shape[0]
+
+    def transformed_parameters(self):
+        centers = torch.sigmoid(self.raw_centers)
+
+        scales = (
+            F.softplus(self.raw_scales)
+            + self.minimum_scale
+        )
+
+        colors = torch.sigmoid(self.raw_colors)
+        opacities = torch.sigmoid(self.raw_opacities)
+
+        return (
+            centers,
+            scales,
+            self.rotations,
+            colors,
+            opacities
+        )
+
+    def forward(
+        self,
+        height,
+        width,
+        background_color=None
+    ):
+        (
+            centers,
+            scales,
+            rotations,
+            colors,
+            opacities
+        ) = self.transformed_parameters()
+
+        return render_gaussians(
+            centers=centers,
+            scales=scales,
+            rotations=rotations,
+            colors=colors,
+            opacities=opacities,
+            height=height,
+            width=width,
+            background_color=background_color
+        )
+
+
+def inverse_softplus(value, eps=1e-8):
+    """
+    Numerically stable inverse of softplus.
+    """
+    value = torch.as_tensor(value).clamp_min(eps)
+    return torch.log(torch.expm1(value))
+
+
+def scales_to_raw(scales, minimum_scale):
+    """
+    Convert positive scales into their raw softplus parameterization.
+    """
+    adjusted_scales = (
+        scales - minimum_scale
+    ).clamp_min(1e-6)
+
+    return inverse_softplus(adjusted_scales)
+
+
+def replace_adaptive_parameters(
+    model,
+    centers,
+    scales,
+    rotations,
+    colors,
+    opacities
+):
+    """
+    Replace all learnable tensors of an AdaptiveGaussians model.
+
+    The supplied values are transformed Gaussian parameters, not raw values.
+    """
+    device = model.raw_centers.device
+
+    centers = centers.to(device)
+    scales = scales.to(device)
+    rotations = rotations.to(device)
+    colors = colors.to(device)
+    opacities = opacities.to(device)
+
+    model.raw_centers = nn.Parameter(
+        inverse_sigmoid(centers)
+    )
+
+    model.raw_scales = nn.Parameter(
+        scales_to_raw(
+            scales,
+            minimum_scale=model.minimum_scale
+        )
+    )
+
+    model.rotations = nn.Parameter(
+        rotations.clone()
+    )
+
+    model.raw_colors = nn.Parameter(
+        inverse_sigmoid(colors)
+    )
+
+    model.raw_opacities = nn.Parameter(
+        inverse_sigmoid(opacities)
+    )
+
+
+def adaptive_density_control(
+    model,
+    average_position_gradients,
+    opacity_threshold=0.03,
+    gradient_threshold=5e-5,
+    scale_threshold=0.08,
+    split_factor=1.6,
+    clone_offset_factor=0.5,
+    maximum_gaussians=200
+):
+    """
+    Apply pruning, cloning, and splitting.
+
+    Returns
+    -------
+    statistics : dict
+        Counts of pruned, cloned, and split Gaussians, together with
+        source_indices: a tensor of length equal to the new number of
+        Gaussians, giving for each new Gaussian the index it occupied in
+        the pre-density-control parameter tensors, or -1 if it was newly
+        created by cloning or splitting. This is used to carry Adam
+        moments across the topology change.
+    """
+    with torch.no_grad():
+        (
+            centers,
+            scales,
+            rotations,
+            colors,
+            opacities
+        ) = model.transformed_parameters()
+
+        centers = centers.detach()
+        scales = scales.detach()
+        rotations = rotations.detach()
+        colors = colors.detach()
+        opacities = opacities.detach()
+
+        number_before = centers.shape[0]
+
+        # Pruning
+        keep_mask = opacities >= opacity_threshold
+
+        # Avoid deleting every Gaussian.
+        if keep_mask.sum() == 0:
+            keep_mask[torch.argmax(opacities)] = True
+
+        centers = centers[keep_mask]
+        scales = scales[keep_mask]
+        rotations = rotations[keep_mask]
+        colors = colors[keep_mask]
+        opacities = opacities[keep_mask]
+
+        gradients = average_position_gradients[keep_mask]
+
+        number_pruned = (
+            number_before - centers.shape[0]
+        )
+
+        # Positions in the pre-prune tensors, used to look up Adam state.
+        pre_prune_indices = torch.where(keep_mask)[0]
+
+        # Select cloning and splitting candidates
+        gaussian_sizes = scales.max(dim=1).values
+
+        high_gradient = (
+            gradients >= gradient_threshold
+        )
+
+        clone_mask = (
+            high_gradient
+            & (gaussian_sizes < scale_threshold)
+        )
+
+        split_mask = (
+            high_gradient
+            & (gaussian_sizes >= scale_threshold)
+        )
+
+        clone_indices = torch.where(clone_mask)[0]
+        split_indices = torch.where(split_mask)[0]
+
+        available_capacity = (
+            maximum_gaussians - centers.shape[0]
+        )
+
+        # Every clone adds one Gaussian.
+        # Every split replaces one parent by two children,
+        # therefore it also adds one net Gaussian.
+        total_requested = (
+            len(clone_indices) + len(split_indices)
+        )
+
+        if total_requested > available_capacity:
+            candidate_indices = torch.cat(
+                [clone_indices, split_indices]
+            )
+
+            candidate_gradients = gradients[
+                candidate_indices
+            ]
+
+            number_selected = max(
+                available_capacity,
+                0
+            )
+
+            if number_selected > 0:
+                selected_order = torch.topk(
+                    candidate_gradients,
+                    k=number_selected
+                ).indices
+
+                selected_indices = candidate_indices[
+                    selected_order
+                ]
+
+                selected_clone_mask = clone_mask[
+                    selected_indices
+                ]
+
+                clone_indices = selected_indices[
+                    selected_clone_mask
+                ]
+
+                split_indices = selected_indices[
+                    ~selected_clone_mask
+                ]
+            else:
+                clone_indices = torch.empty(
+                    0,
+                    dtype=torch.long,
+                    device=centers.device
+                )
+
+                split_indices = torch.empty(
+                    0,
+                    dtype=torch.long,
+                    device=centers.device
+                )
+
+        # Check whether the Gaussian topology actually changed.
+        topology_changed = (
+            number_pruned > 0
+            or len(clone_indices) > 0
+            or len(split_indices) > 0
+        )
+
+        # Avoid replacing the parameter tensors when no pruning,
+        # cloning, or splitting operation was selected.
+        if not topology_changed:
+            return {
+                "before": number_before,
+                "after": number_before,
+                "pruned": 0,
+                "cloned": 0,
+                "split": 0,
+                "changed": False,
+                "source_indices": None
+            }
+
+        # Keep Gaussians that are not split
+        keep_after_split = torch.ones(
+            centers.shape[0],
+            dtype=torch.bool,
+            device=centers.device
+        )
+
+        keep_after_split[split_indices] = False
+
+        # Map surviving Gaussians back to their pre-prune positions, so the
+        # Adam state of each survivor can be located in the old optimizer.
+        surviving_indices = pre_prune_indices[
+            torch.where(keep_after_split)[0]
+        ]
+
+        source_indices = [surviving_indices]
+
+        new_centers = [centers[keep_after_split]]
+        new_scales = [scales[keep_after_split]]
+        new_rotations = [rotations[keep_after_split]]
+        new_colors = [colors[keep_after_split]]
+        new_opacities = [opacities[keep_after_split]]
+
+        # Cloning
+        if len(clone_indices) > 0:
+            clone_centers = centers[clone_indices]
+            clone_scales = scales[clone_indices]
+            clone_rotations = rotations[clone_indices]
+            clone_colors = colors[clone_indices]
+            clone_opacities = opacities[clone_indices]
+
+            random_direction = torch.randn_like(
+                clone_centers
+            )
+
+            random_direction = (
+                random_direction
+                / random_direction.norm(
+                    dim=1,
+                    keepdim=True
+                ).clamp_min(1e-8)
+            )
+
+            offset_size = (
+                clone_scales.mean(dim=1, keepdim=True)
+                * clone_offset_factor
+            )
+
+            cloned_centers = (
+                clone_centers
+                + random_direction * offset_size
+            ).clamp(0.001, 0.999)
+
+            # The original survived through keep_after_split.
+            # Add only the duplicate.
+            new_centers.append(cloned_centers)
+            new_scales.append(clone_scales)
+            new_rotations.append(clone_rotations)
+            new_colors.append(clone_colors)
+            new_opacities.append(
+                clone_opacities * 0.8
+            )
+
+            # A clone is a new primitive: no inherited Adam state.
+            source_indices.append(
+                torch.full(
+                    (len(clone_indices),),
+                    -1,
+                    dtype=torch.long,
+                    device=centers.device
+                )
+            )
+
+        # Splitting
+        if len(split_indices) > 0:
+            parent_centers = centers[split_indices]
+            parent_scales = scales[split_indices]
+            parent_rotations = rotations[split_indices]
+            parent_colors = colors[split_indices]
+            parent_opacities = opacities[split_indices]
+
+            child_scales = (
+                parent_scales / split_factor
+            ).clamp_min(model.minimum_scale)
+
+            # Sample child offsets according to the parent's oriented covariance.
+            noise = torch.randn(
+                len(split_indices),
+                2,
+                2,
+                device=centers.device
+            )
+
+            cos_theta = torch.cos(parent_rotations)
+            sin_theta = torch.sin(parent_rotations)
+
+            rotation_matrices = torch.stack(
+                [
+                    cos_theta,
+                    -sin_theta,
+                    sin_theta,
+                    cos_theta
+                ],
+                dim=1
+            ).reshape(-1, 2, 2)
+
+            # Scale the random samples along the Gaussian principal axes.
+            local_offsets = (
+                noise
+                * child_scales[:, None, :]
+                * 0.5
+            )
+
+            # Rotate the offsets into image coordinates.
+            rotated_offsets = torch.matmul(
+                local_offsets,
+                rotation_matrices.transpose(1, 2)
+            )
+
+            child_centers = (
+                parent_centers[:, None, :]
+                + rotated_offsets
+            ).clamp(0.001, 0.999)
+
+            child_centers = child_centers.reshape(-1, 2)
+
+            new_centers.append(child_centers)
+
+            new_scales.append(
+                child_scales.repeat_interleave(
+                    2,
+                    dim=0
+                )
+            )
+
+            new_rotations.append(
+                parent_rotations.repeat_interleave(2)
+            )
+
+            new_colors.append(
+                parent_colors.repeat_interleave(
+                    2,
+                    dim=0
+                )
+            )
+
+            new_opacities.append(
+                (
+                    parent_opacities * 0.6
+                ).repeat_interleave(2)
+            )
+
+            # Both children are new primitives replacing their parent.
+            source_indices.append(
+                torch.full(
+                    (2 * len(split_indices),),
+                    -1,
+                    dtype=torch.long,
+                    device=centers.device
+                )
+            )
+
+        centers = torch.cat(new_centers, dim=0)
+        scales = torch.cat(new_scales, dim=0)
+        rotations = torch.cat(new_rotations, dim=0)
+        colors = torch.cat(new_colors, dim=0)
+        opacities = torch.cat(new_opacities, dim=0)
+        source_indices = torch.cat(source_indices, dim=0)
+
+        replace_adaptive_parameters(
+            model=model,
+            centers=centers,
+            scales=scales,
+            rotations=rotations,
+            colors=colors,
+            opacities=opacities
+        )
+
+    statistics = {
+        "before": number_before,
+        "after": model.number_of_gaussians,
+        "pruned": int(number_pruned),
+        "cloned": int(len(clone_indices)),
+        "split": int(len(split_indices)),
+        "changed": True,
+        "source_indices": source_indices
+    }
+
+    return statistics
+
+
+def transfer_adam_state(
+    old_optimizer,
+    old_parameters,
+    new_parameters,
+    source_indices,
+    learning_rate
+):
+    """
+    Rebuild Adam for a resized parameter set, carrying the moments of
+    surviving Gaussians across the topology change.
+
+    Surviving Gaussians keep their exp_avg and exp_avg_sq; Gaussians
+    created by cloning or splitting start from zero. This is preferable
+    to rebuilding the optimizer from scratch, which would discard the
+    accumulated moments of every primitive, including the ones density
+    control did not touch.
+
+    Parameters
+    ----------
+    old_optimizer : torch.optim.Adam
+        The optimizer belonging to the previous parameter tensors.
+
+    old_parameters : list of Tensor
+        The parameter tensors before density control.
+
+    new_parameters : list of Tensor
+        The parameter tensors after density control, in the same order.
+
+    source_indices : LongTensor of shape (N_new,)
+        For each new Gaussian, its index in the pre-density-control
+        tensors, or -1 if it was newly created.
+
+    learning_rate : float
+
+    Returns
+    -------
+    optimizer : torch.optim.Adam
+        A new optimizer whose state has been populated for survivors.
+    """
+    optimizer = torch.optim.Adam(
+        new_parameters,
+        lr=learning_rate
+    )
+
+    inherits = source_indices >= 0
+    inherited_rows = source_indices[inherits]
+
+    for old_parameter, new_parameter in zip(
+        old_parameters,
+        new_parameters
+    ):
+        old_state = old_optimizer.state.get(old_parameter, None)
+
+        # Nothing to carry: this parameter never took an optimizer step.
+        if not old_state or "exp_avg" not in old_state:
+            continue
+
+        exp_avg = torch.zeros_like(new_parameter)
+        exp_avg_sq = torch.zeros_like(new_parameter)
+
+        # Indexing is on dimension 0 only, so this works for the (N, 2)
+        # centres, the (N, 3) colours and the (N,) rotations alike.
+        exp_avg[inherits] = old_state["exp_avg"][inherited_rows]
+        exp_avg_sq[inherits] = old_state["exp_avg_sq"][inherited_rows]
+
+        optimizer.state[new_parameter] = {
+            "step": old_state["step"],
+            "exp_avg": exp_avg,
+            "exp_avg_sq": exp_avg_sq
+        }
+
+    return optimizer
+
+
+def capture_adaptive_snapshot(
+    model,
+    target_image,
+    iteration,
+    background_color=(0.0, 0.0, 0.0)
+):
+    """
+    Save the current reconstruction and Gaussian parameters.
+    """
+    _, height, width = target_image.shape
+
+    model.eval()
+
+    with torch.no_grad():
+        reconstruction, _ = model(
+            height=height,
+            width=width,
+            background_color=background_color
+        )
+
+        (
+            centers,
+            scales,
+            rotations,
+            colors,
+            opacities
+        ) = model.transformed_parameters()
+
+        loss = F.mse_loss(
+            reconstruction,
+            target_image
+        ).item()
+
+        psnr = mse_to_psnr(loss)
+
+    model.train()
+
+    return {
+        "iteration": iteration,
+        "reconstruction": reconstruction.detach().cpu(),
+        "centers": centers.detach().cpu(),
+        "scales": scales.detach().cpu(),
+        "rotations": rotations.detach().cpu(),
+        "colors": colors.detach().cpu(),
+        "opacities": opacities.detach().cpu(),
+        "number_of_gaussians": model.number_of_gaussians,
+        "loss": loss,
+        "psnr": psnr
+    }
+
+
+def fit_adaptive_gaussians_to_image(
+    target_image,
+    initial_gaussians=10,
+    maximum_gaussians=200,
+    number_of_iterations=1000,
+    learning_rate=0.02,
+    density_interval=100,
+    opacity_threshold=0.03,
+    gradient_threshold=5e-5,
+    scale_threshold=0.08,
+    split_factor=1.6,
+    clone_offset_factor=0.5,
+    background_color=(0.0, 0.0, 0.0),
+    snapshot_iterations=None,
+    seed=42,
+    transfer_state=True,
+    print_every=100,
+    device=None
+):
+    """
+    Fit one image using adaptive pruning, cloning, and splitting.
+
+    The positional gradient is accumulated with respect to the transformed
+    normalized centers, rather than the raw sigmoid parameters.
+
+    When density control changes the number of Gaussians, the Adam moments
+    of surviving primitives are carried across to the resized optimizer.
+    """
+    if device is None:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+    target_image = target_image.to(device)
+    _, height, width = target_image.shape
+
+    model = AdaptiveGaussians(
+        number_of_gaussians=initial_gaussians,
+        device=device,
+        target_image=target_image
+    ).to(device)
+
+    optimizer = torch.optim.Adam(
+        model.parameters(),
+        lr=learning_rate
+    )
+
+    if snapshot_iterations is None:
+        snapshot_iterations = [
+            0,
+            50,
+            100,
+            200,
+            400,
+            600,
+            800,
+            number_of_iterations
+        ]
+
+    snapshot_iterations = set(snapshot_iterations)
+
+    loss_history = []
+    psnr_history = []
+    gaussian_count_history = []
+
+    density_events = []
+    snapshots = []
+
+    gradient_accumulator = torch.zeros(
+        model.number_of_gaussians,
+        2,
+        device=device
+    )
+
+    gradient_accumulation_steps = 0
+
+    best_loss = float("inf")
+    best_iteration = 0
+    best_parameters = None
+    current_learning_rate = learning_rate
+
+    # Save the random initialization before any optimization.
+    if 0 in snapshot_iterations:
+        snapshots.append(
+            capture_adaptive_snapshot(
+                model=model,
+                target_image=target_image,
+                iteration=0,
+                background_color=background_color
+            )
+        )
+
+    model.train()
+
+    for iteration in range(1, number_of_iterations + 1):
+        optimizer.zero_grad(set_to_none=True)
+
+        # Obtain transformed parameters explicitly so that the gradient
+        # with respect to the actual normalized centers can be retained.
+        (
+            centers,
+            scales,
+            rotations,
+            colors,
+            opacities
+        ) = model.transformed_parameters()
+
+        centers.retain_grad()
+
+        reconstruction, _ = render_gaussians(
+            centers=centers,
+            scales=scales,
+            rotations=rotations,
+            colors=colors,
+            opacities=opacities,
+            height=height,
+            width=width,
+            background_color=background_color
+        )
+
+        loss = F.mse_loss(
+            reconstruction,
+            target_image
+        )
+
+        loss.backward()
+
+        torch.nn.utils.clip_grad_norm_(
+            model.parameters(),
+            max_norm=10.0
+        )
+
+        # Accumulate the transformed-center gradient vectors. The norm is
+        # taken only after averaging, matching the assignment definition.
+        if centers.grad is not None:
+            gradient_accumulator += centers.grad.detach()
+            gradient_accumulation_steps += 1
+
+        current_loss = loss.item()
+        current_psnr = mse_to_psnr(current_loss)
+
+        loss_history.append(current_loss)
+        psnr_history.append(current_psnr)
+
+        optimizer.step()
+
+        density_statistics = None
+
+        # Apply density control after the optimizer update.
+        if (
+            iteration % density_interval == 0
+            and iteration < number_of_iterations
+        ):
+            average_position_gradients = torch.linalg.vector_norm(
+                gradient_accumulator
+                / max(gradient_accumulation_steps, 1),
+                dim=1
+            )
+
+            # Record positional-gradient statistics for analysis.
+            gradient_min = average_position_gradients.min().item()
+            gradient_median = average_position_gradients.median().item()
+            gradient_mean = average_position_gradients.mean().item()
+            gradient_max = average_position_gradients.max().item()
+
+            # Capture the parameter objects before density control replaces
+            # them, so their Adam state can be located afterwards.
+            old_parameters = list(model.parameters())
+
+            density_statistics = adaptive_density_control(
+                model=model,
+                average_position_gradients=average_position_gradients,
+                opacity_threshold=opacity_threshold,
+                gradient_threshold=gradient_threshold,
+                scale_threshold=scale_threshold,
+                split_factor=split_factor,
+                clone_offset_factor=clone_offset_factor,
+                maximum_gaussians=maximum_gaussians
+            )
+
+            # Attach the gradient statistics to this density event.
+            density_statistics["gradient_min"] = gradient_min
+            density_statistics["gradient_median"] = gradient_median
+            density_statistics["gradient_mean"] = gradient_mean
+            density_statistics["gradient_max"] = gradient_max
+
+            density_statistics["iteration"] = iteration
+
+            # Reduce the learning rate after reaching maximum capacity.
+            if model.number_of_gaussians >= maximum_gaussians:
+                current_learning_rate = learning_rate * 0.25
+            else:
+                current_learning_rate = learning_rate
+
+            # Adam is resized only after a real topology change. Surviving
+            # Gaussians carry their moments across; new ones start fresh.
+            if density_statistics["changed"]:
+                if transfer_state:
+                    optimizer = transfer_adam_state(
+                        old_optimizer=optimizer,
+                        old_parameters=old_parameters,
+                        new_parameters=list(model.parameters()),
+                        source_indices=density_statistics["source_indices"],
+                        learning_rate=current_learning_rate
+                    )
+                else:
+                    # Ablation: discard all Adam moments on every topology change.
+                    optimizer = torch.optim.Adam(
+                        model.parameters(),
+                        lr=current_learning_rate
+                    )
+            else:
+                # Adam state is preserved when no topology change occurs.
+                for param_group in optimizer.param_groups:
+                    param_group["lr"] = current_learning_rate
+
+            # The index mapping is not part of the reported event table.
+            density_statistics.pop("source_indices", None)
+            density_events.append(density_statistics)
+
+            # The gradient accumulator restarts at every density interval.
+            gradient_accumulator = torch.zeros(
+                model.number_of_gaussians,
+                2,
+                device=device
+            )
+
+            gradient_accumulation_steps = 0
+
+        with torch.no_grad():
+            evaluated_reconstruction, _ = model(
+                height=height,
+                width=width,
+                background_color=background_color
+            )
+
+            evaluated_loss = F.mse_loss(
+                evaluated_reconstruction,
+                target_image
+            ).item()
+
+            if evaluated_loss < best_loss:
+                best_loss = evaluated_loss
+                best_iteration = iteration
+
+                (
+                    best_centers,
+                    best_scales,
+                    best_rotations,
+                    best_colors,
+                    best_opacities
+                ) = model.transformed_parameters()
+
+                best_parameters = {
+                    "centers": best_centers.detach().cpu().clone(),
+                    "scales": best_scales.detach().cpu().clone(),
+                    "rotations": best_rotations.detach().cpu().clone(),
+                    "colors": best_colors.detach().cpu().clone(),
+                    "opacities": best_opacities.detach().cpu().clone(),
+                }
+
+        gaussian_count_history.append(
+            model.number_of_gaussians
+        )
+
+        if iteration in snapshot_iterations:
+            snapshots.append(
+                capture_adaptive_snapshot(
+                    model=model,
+                    target_image=target_image,
+                    iteration=iteration,
+                    background_color=background_color
+                )
+            )
+
+        if (
+            print_every is not None
+            and (
+                iteration == 1
+                or iteration % print_every == 0
+                or iteration == number_of_iterations
+            )
+        ):
+            message = (
+                f"Iteration {iteration:4d}/"
+                f"{number_of_iterations} | "
+                f"N: {model.number_of_gaussians:3d} | "
+                f"MSE: {current_loss:.6f} | "
+                f"PSNR: {current_psnr:.2f} dB"
+            )
+
+            if density_statistics is not None:
+                message += (
+                    f" | Density: "
+                    f"{density_statistics['before']} -> "
+                    f"{density_statistics['after']} | "
+                    f"Pruned: {density_statistics['pruned']} | "
+                    f"Cloned: {density_statistics['cloned']} | "
+                    f"Split: {density_statistics['split']} | "
+                    f"Changed: {density_statistics['changed']}"
+                )
+
+            print(message)
+
+    if best_parameters is not None:
+        replace_adaptive_parameters(
+            model=model,
+            centers=best_parameters["centers"].to(device),
+            scales=best_parameters["scales"].to(device),
+            rotations=best_parameters["rotations"].to(device),
+            colors=best_parameters["colors"].to(device),
+            opacities=best_parameters["opacities"].to(device)
+        )
+
+    model.eval()
+
+    with torch.no_grad():
+        final_reconstruction, final_kernels = model(
+            height=height,
+            width=width,
+            background_color=background_color
+        )
+
+        final_loss = F.mse_loss(
+            final_reconstruction,
+            target_image
+        ).item()
+
+        final_psnr = mse_to_psnr(final_loss)
+
+        (
+            final_centers,
+            final_scales,
+            final_rotations,
+            final_colors,
+            final_opacities
+        ) = model.transformed_parameters()
+
+    return {
+        "model": model,
+        "target": target_image.detach(),
+        "reconstruction": final_reconstruction.detach(),
+        "kernels": final_kernels.detach(),
+        "centers": final_centers.detach(),
+        "scales": final_scales.detach(),
+        "rotations": final_rotations.detach(),
+        "colors": final_colors.detach(),
+        "opacities": final_opacities.detach(),
+        "loss_history": loss_history,
+        "psnr_history": psnr_history,
+        "gaussian_count_history": gaussian_count_history,
+        "density_events": density_events,
+        "snapshots": snapshots,
+        "initial_gaussians": initial_gaussians,
+        "final_gaussians": model.number_of_gaussians,
+        "maximum_gaussians": maximum_gaussians,
+        "final_loss": final_loss,
+        "final_psnr": final_psnr,
+        "best_iteration": best_iteration,
+        "best_loss": best_loss,
+        "best_psnr": mse_to_psnr(best_loss),
+        "number_of_iterations": number_of_iterations,
+        "density_interval": density_interval
+    }
+```
+
+### gs2d/eigengs.py
+```
+"""EigenGS predictor: PCA coefficients -> N x 9 Gaussian parameters.
+
+A three-layer MLP (K -> 256 -> 512 -> 9N) trained *through* the renderer: the
+only supervision is the pixel reconstruction error of the rendered Gaussians.
+`render_predicted_batch` renders a batch of predicted Gaussian sets.
+"""
+
+import math
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from .renderer import render_gaussians
+from .models import inverse_sigmoid
+
+
+class EigenGSPredictor(nn.Module):
+    """
+    Maps K PCA coefficients to a full set of N Gaussian parameters.
+
+    Architecture follows equation (6) of the assignment:
+        vec(g) = W3 sigma(W2 sigma(W1 z + b1) + b2) + b3
+
+    with W1 in R^{256xK}, W2 in R^{512x256}, W3 in R^{9Nx512}.
+
+    Two modifications make this trainable in practice. First, a learned base
+    parameter set is held for the dataset and the network predicts a residual
+    on top of it, so the shared structure of the dataset (for the aligned
+    faces, essentially the mean face) is stored once in the base rather than
+    being re-derived from z for every image. Second, the final layer is
+    initialized near zero, so training starts from the base layout and moves
+    away from it, rather than from an arbitrary random set of Gaussians.
+
+    The raw 9N outputs are unconstrained; the activations below map them to
+    valid Gaussian parameters (sigmoid for positions, colours and opacity,
+    softplus for scales, unconstrained for rotation).
+    """
+
+    def __init__(self, k_components, n_gaussians, minimum_scale=0.003,
+                 residual_scale=1.0):
+        super().__init__()
+
+        self.k_components = k_components
+        self.n_gaussians = n_gaussians
+        self.minimum_scale = minimum_scale
+        self.residual_scale = residual_scale
+
+        self.network = nn.Sequential(
+            nn.Linear(k_components, 256),
+            nn.ReLU(),
+            nn.Linear(256, 512),
+            nn.ReLU(),
+            nn.Linear(512, 9 * n_gaussians)
+        )
+
+        # Start the residual head at zero so the first forward pass returns
+        # exactly the base layout.
+        nn.init.zeros_(self.network[-1].weight)
+        nn.init.zeros_(self.network[-1].bias)
+
+        # The canonical layout, learned jointly with the network. Positions are
+        # spread over the image, scales are moderate, colours mid-grey; all are
+        # stored in the same unconstrained space as the network output.
+        base = torch.zeros(n_gaussians, 9)
+        base[:, 0:2] = inverse_sigmoid(torch.rand(n_gaussians, 2).clamp(1e-4, 1 - 1e-4))
+        base[:, 2:4] = torch.log(torch.expm1(torch.full((n_gaussians, 2), 0.06)))
+        base[:, 4] = 2.0 * math.pi * torch.rand(n_gaussians) - math.pi
+        base[:, 5:8] = 0.0
+        base[:, 8] = 0.0
+
+        self.base_parameters = nn.Parameter(base)
+
+    def forward(self, z):
+        """
+        Parameters
+        ----------
+        z : Tensor of shape (B, K), the PCA coefficients.
+
+        Returns
+        -------
+        Tuple of transformed Gaussian parameters, each with a leading batch
+        dimension: centers (B, N, 2), scales (B, N, 2), rotations (B, N),
+        colors (B, N, 3), opacities (B, N).
+        """
+        batch_size = z.shape[0]
+
+        residual = self.network(z).view(batch_size, self.n_gaussians, 9)
+
+        raw = self.base_parameters.unsqueeze(0) + self.residual_scale * residual
+
+        centers = torch.sigmoid(raw[..., 0:2])
+        scales = F.softplus(raw[..., 2:4]) + self.minimum_scale
+        rotations = raw[..., 4]
+        colors = torch.sigmoid(raw[..., 5:8])
+        opacities = torch.sigmoid(raw[..., 8])
+
+        return centers, scales, rotations, colors, opacities
+
+
+def render_predicted_batch(predictor, z, height, width,
+                           background_color=(0.0, 0.0, 0.0)):
+    """
+    Render a batch of images from their PCA coefficients.
+
+    The Part 1 renderer handles one image at a time, so we loop over the batch
+    and stack. At N = 100 this is fast enough (see Section 4.0) that adding a
+    batch dimension to the kernel evaluation is not worth the added complexity.
+
+    The gradient flows through the renderer back into the predictor: there are
+    no ground-truth Gaussian parameters anywhere in this pipeline.
+    """
+    centers, scales, rotations, colors, opacities = predictor(z)
+
+    rendered = []
+
+    for index in range(z.shape[0]):
+        image, _ = render_gaussians(
+            centers=centers[index],
+            scales=scales[index],
+            rotations=rotations[index],
+            colors=colors[index],
+            opacities=opacities[index],
+            height=height,
+            width=width,
+            background_color=background_color
+        )
+        rendered.append(image)
+
+    return torch.stack(rendered)
+```
+
+### gs2d/models.py
+```
+"""Fixed-budget Gaussian image model and the single-image optimisation loop.
+
+`LearnableGaussians` stores raw (unconstrained) parameters and maps them to valid
+Gaussian parameters with sigmoid / softplus activations. `fit_gaussians_to_image`
+optimises all parameters of N Gaussians with Adam to minimise the MSE against a
+target image, starting from either a random initialisation (regular splatting)
+or a supplied one (PCA / EigenGS splatting).
+"""
+
+import math
+import random
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from .renderer import render_gaussians
+
+
+def inverse_sigmoid(value, eps=1e-6):
+    """
+    Numerically stable inverse of the sigmoid function.
+    """
+    value = torch.as_tensor(value).clamp(eps, 1.0 - eps)
+    return torch.log(value / (1.0 - value))
+
+
+def sample_image_at_centers(target_image, centers):
+    """
+    Sample an image at a set of normalized (x, y) locations.
+
+    Parameters
+    ----------
+    target_image : Tensor of shape (3, H, W), values in [0, 1].
+    centers : Tensor of shape (N, 2), normalized coordinates in [0, 1].
+
+    Returns
+    -------
+    colors : Tensor of shape (N, 3), the bilinearly interpolated colour
+        of the target at each centre.
+    """
+    # grid_sample expects coordinates in [-1, 1].
+    sampling_grid = (
+        2.0 * centers - 1.0
+    ).view(1, -1, 1, 2)
+
+    sampled = F.grid_sample(
+        target_image.unsqueeze(0).to(centers.device),
+        sampling_grid,
+        mode="bilinear",
+        padding_mode="border",
+        align_corners=True
+    )
+
+    # (1, 3, N, 1) -> (N, 3)
+    colors = sampled.squeeze(0).squeeze(-1).transpose(0, 1)
+
+    return colors.clamp(1e-4, 1.0 - 1e-4)
+
+
+def mse_to_psnr(mse, eps=1e-12):
+    """
+    Convert MSE for images in [0, 1] to PSNR in decibels.
+    """
+    if torch.is_tensor(mse):
+        mse = mse.clamp_min(eps)
+        return -10.0 * torch.log10(mse)
+
+    mse = max(float(mse), eps)
+    return -10.0 * math.log10(mse)
+
+
+class LearnableGaussians(nn.Module):
+    """
+    A learnable collection of N two-dimensional Gaussian primitives.
+
+    Raw unconstrained parameters are transformed into valid Gaussian
+    parameters during the forward pass.
+
+    Initialization has three modes, in order of precedence:
+      1. initial_parameters — a dict of transformed parameters to start from
+         (used by Part 5 to start from the predictor's output).
+      2. target_image — colours are sampled from the target at each Gaussian's
+         initial centre; everything else is random.
+      3. neither — fully random initialization.
+
+    All nine parameters per Gaussian remain fully learnable in every mode.
+    """
+
+    def __init__(
+        self,
+        number_of_gaussians,
+        device,
+        initial_scale_range=(0.03, 0.12),
+        initial_opacity=0.5,
+        minimum_scale=0.003,
+        target_image=None,
+        initial_parameters=None
+    ):
+        super().__init__()
+
+        self.number_of_gaussians = number_of_gaussians
+        self.minimum_scale = minimum_scale
+
+        if initial_parameters is not None:
+            initial_centers = initial_parameters["centers"].to(device)
+            initial_scales = initial_parameters["scales"].to(device)
+            initial_rotations = initial_parameters["rotations"].to(device)
+            initial_colors = initial_parameters["colors"].to(device)
+            initial_opacities = initial_parameters["opacities"].to(device)
+
+        else:
+            initial_centers = torch.rand(
+                number_of_gaussians,
+                2,
+                device=device
+            )
+
+            minimum_initial_scale, maximum_initial_scale = (
+                initial_scale_range
+            )
+
+            initial_scales = (
+                minimum_initial_scale
+                + (
+                    maximum_initial_scale
+                    - minimum_initial_scale
+                )
+                * torch.rand(
+                    number_of_gaussians,
+                    2,
+                    device=device
+                )
+            )
+
+            initial_rotations = (
+                2.0 * math.pi
+                * torch.rand(number_of_gaussians, device=device)
+                - math.pi
+            )
+
+            if target_image is None:
+                initial_colors = torch.rand(
+                    number_of_gaussians,
+                    3,
+                    device=device
+                )
+            else:
+                initial_colors = sample_image_at_centers(
+                    target_image=target_image,
+                    centers=initial_centers
+                )
+
+            initial_opacities = torch.full(
+                (number_of_gaussians,),
+                float(initial_opacity),
+                device=device
+            )
+
+        # Every mode stores unconstrained parameters, so the inverse of each
+        # activation is applied here. Values are clamped away from the
+        # saturating ends of sigmoid, where the inverse is infinite.
+        self.raw_centers = nn.Parameter(
+            inverse_sigmoid(initial_centers.clamp(1e-4, 1.0 - 1e-4))
+        )
+
+        scale_without_minimum = (
+            initial_scales - minimum_scale
+        ).clamp_min(1e-6)
+
+        self.raw_scales = nn.Parameter(
+            torch.log(torch.expm1(scale_without_minimum))
+        )
+
+        self.rotations = nn.Parameter(initial_rotations.clone())
+
+        self.raw_colors = nn.Parameter(
+            inverse_sigmoid(initial_colors.clamp(1e-4, 1.0 - 1e-4))
+        )
+
+        self.raw_opacities = nn.Parameter(
+            inverse_sigmoid(initial_opacities.clamp(1e-4, 1.0 - 1e-4))
+        )
+
+    def transformed_parameters(self):
+        centers = torch.sigmoid(self.raw_centers)
+
+        scales = (
+            F.softplus(self.raw_scales)
+            + self.minimum_scale
+        )
+
+        colors = torch.sigmoid(self.raw_colors)
+        opacities = torch.sigmoid(self.raw_opacities)
+
+        return (
+            centers,
+            scales,
+            self.rotations,
+            colors,
+            opacities
+        )
+
+    def forward(self, height, width, background_color=None):
+        (
+            centers,
+            scales,
+            rotations,
+            colors,
+            opacities
+        ) = self.transformed_parameters()
+
+        rendered_image, kernels = render_gaussians(
+            centers=centers,
+            scales=scales,
+            rotations=rotations,
+            colors=colors,
+            opacities=opacities,
+            height=height,
+            width=width,
+            background_color=background_color
+        )
+
+        return rendered_image, kernels
+
+
+def fit_gaussians_to_image(
+    target_image,
+    number_of_gaussians,
+    number_of_iterations=1000,
+    learning_rate=0.02,
+    background_color=(0.0, 0.0, 0.0),
+    seed=42,
+    print_every=100,
+    color_init_from_target=True,
+    initial_parameters=None,
+    device=None
+):
+    """
+    Fit a fixed number of 2D Gaussians to one target image.
+
+    Initialization is controlled by initial_parameters (a predicted starting
+    point, used by Part 5) or by color_init_from_target (the Part 2 default).
+    Everything else — renderer, optimizer, learning rate, iteration budget and
+    seed handling — is identical in both cases, so the two differ only in where
+    the optimization starts.
+
+    Returns
+    -------
+    result : dict
+        Contains the trained model, reconstruction, histories,
+        and transformed Gaussian parameters.
+    """
+    if device is None:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+    target_image = target_image.to(device)
+
+    _, height, width = target_image.shape
+
+    model = LearnableGaussians(
+        number_of_gaussians=number_of_gaussians,
+        device=device,
+        target_image=(
+            target_image
+            if (color_init_from_target and initial_parameters is None)
+            else None
+        ),
+        initial_parameters=initial_parameters
+    ).to(device)
+
+    optimizer = torch.optim.Adam(
+        model.parameters(),
+        lr=learning_rate
+    )
+
+    loss_history = []
+    psnr_history = []
+
+    best_loss = float("inf")
+    best_state = None
+
+    for iteration in range(number_of_iterations):
+        optimizer.zero_grad(set_to_none=True)
+
+        reconstruction, _ = model(
+            height=height,
+            width=width,
+            background_color=background_color
+        )
+
+        loss = F.mse_loss(
+            reconstruction,
+            target_image
+        )
+
+        loss.backward()
+
+        # Prevent rare unstable updates.
+        torch.nn.utils.clip_grad_norm_(
+            model.parameters(),
+            max_norm=10.0
+        )
+
+        current_loss = loss.item()
+        current_psnr = mse_to_psnr(current_loss)
+
+        loss_history.append(current_loss)
+        psnr_history.append(current_psnr)
+
+        if current_loss < best_loss:
+            best_loss = current_loss
+
+            best_state = {
+                key: value.detach().cpu().clone()
+                for key, value in model.state_dict().items()
+            }
+
+        optimizer.step()
+
+        if (
+            print_every is not None
+            and (
+                iteration == 0
+                or (iteration + 1) % print_every == 0
+                or iteration + 1 == number_of_iterations
+            )
+        ):
+            print(
+                f"Iteration {iteration + 1:4d}/"
+                f"{number_of_iterations} | "
+                f"MSE: {current_loss:.6f} | "
+                f"PSNR: {current_psnr:.2f} dB"
+            )
+
+    # Restore the best parameters observed during optimization.
+    model.load_state_dict(best_state)
+    model.to(device)
+    model.eval()
+
+    with torch.no_grad():
+        final_reconstruction, final_kernels = model(
+            height=height,
+            width=width,
+            background_color=background_color
+        )
+
+        final_loss = F.mse_loss(
+            final_reconstruction,
+            target_image
+        ).item()
+
+        final_psnr = mse_to_psnr(final_loss)
+
+        (
+            centers,
+            scales,
+            rotations,
+            colors,
+            opacities
+        ) = model.transformed_parameters()
+
+    result = {
+        "model": model,
+        "target": target_image.detach(),
+        "reconstruction": final_reconstruction.detach(),
+        "kernels": final_kernels.detach(),
+        "centers": centers.detach(),
+        "scales": scales.detach(),
+        "rotations": rotations.detach(),
+        "colors": colors.detach(),
+        "opacities": opacities.detach(),
+        "loss_history": loss_history,
+        "psnr_history": psnr_history,
+        "final_loss": final_loss,
+        "final_psnr": final_psnr,
+        "number_of_gaussians": number_of_gaussians
+    }
+
+    return result
+```
+
+### gs2d/renderer.py
+```
+"""Differentiable 2D Gaussian splatting renderer.
+
+Each Gaussian is described by 9 parameters: centre (x, y) in normalised image
+coordinates, principal-axis scales (sx, sy), rotation theta, RGB colour and peak
+opacity. The inverse covariance (conic) is built in closed form, the anisotropic
+kernel is evaluated at every pixel, and the Gaussians are combined with
+front-to-back alpha compositing. Every operation is differentiable, so a pixel
+loss can be back-propagated into all 9N parameters.
+"""
+
+import torch
+
+
+def create_normalized_grid(
+    height: int,
+    width: int,
+    device: torch.device,
+    dtype: torch.dtype = torch.float32
+):
+    """
+    Create a pixel-coordinate grid in normalized coordinates.
+
+    x coordinates range from 0 to 1.
+    y coordinates range from 0 to 1.
+
+    Returns
+    -------
+    grid_x : Tensor of shape (H, W)
+    grid_y : Tensor of shape (H, W)
+    """
+    y_coordinates = torch.linspace(
+        0.0, 1.0, height, device=device, dtype=dtype
+    )
+
+    x_coordinates = torch.linspace(
+        0.0, 1.0, width, device=device, dtype=dtype
+    )
+
+    grid_y, grid_x = torch.meshgrid(
+        y_coordinates,
+        x_coordinates,
+        indexing="ij"
+    )
+
+    return grid_x, grid_y
+
+
+def compute_conic_entries(
+    scales: torch.Tensor,
+    rotations: torch.Tensor,
+    eps: float = 1e-8
+):
+    """
+    Compute the three independent entries of the inverse covariance.
+
+    Parameters
+    ----------
+    scales : Tensor of shape (N, 2)
+        scales[:, 0] contains sx
+        scales[:, 1] contains sy
+
+    rotations : Tensor of shape (N,)
+        Rotation angle theta in radians.
+
+    eps : float
+        Small numerical-stability constant.
+
+    Returns
+    -------
+    a, b, c : Tensors of shape (N,)
+        Entries of the symmetric inverse covariance:
+
+            [[a, b],
+             [b, c]]
+    """
+    sx = scales[:, 0].clamp_min(eps)
+    sy = scales[:, 1].clamp_min(eps)
+
+    cos_theta = torch.cos(rotations)
+    sin_theta = torch.sin(rotations)
+
+    inv_sx_squared = 1.0 / (sx ** 2)
+    inv_sy_squared = 1.0 / (sy ** 2)
+
+    a = (
+        cos_theta ** 2 * inv_sx_squared
+        + sin_theta ** 2 * inv_sy_squared
+    )
+
+    b = (
+        sin_theta
+        * cos_theta
+        * (inv_sx_squared - inv_sy_squared)
+    )
+
+    c = (
+        sin_theta ** 2 * inv_sx_squared
+        + cos_theta ** 2 * inv_sy_squared
+    )
+
+    return a, b, c
+
+
+def evaluate_gaussian_kernels(
+    centers: torch.Tensor,
+    scales: torch.Tensor,
+    rotations: torch.Tensor,
+    height: int,
+    width: int
+):
+    """
+    Evaluate N anisotropic Gaussian kernels at every image pixel.
+
+    Parameters
+    ----------
+    centers : Tensor of shape (N, 2)
+        Normalized centers (x, y).
+
+    scales : Tensor of shape (N, 2)
+        Normalized scales (sx, sy).
+
+    rotations : Tensor of shape (N,)
+        Rotation angles in radians.
+
+    height, width : int
+        Output image dimensions.
+
+    Returns
+    -------
+    kernels : Tensor of shape (N, H, W)
+        Kernel value of each Gaussian at every pixel.
+    """
+    grid_x, grid_y = create_normalized_grid(
+        height=height,
+        width=width,
+        device=centers.device,
+        dtype=centers.dtype
+    )
+
+    # Add a Gaussian dimension:
+    # grid_x, grid_y: (1, H, W)
+    grid_x = grid_x.unsqueeze(0)
+    grid_y = grid_y.unsqueeze(0)
+
+    # centers: (N, 2) -> each coordinate becomes (N, 1, 1)
+    center_x = centers[:, 0].view(-1, 1, 1)
+    center_y = centers[:, 1].view(-1, 1, 1)
+
+    dx = grid_x - center_x
+    dy = grid_y - center_y
+
+    a, b, c = compute_conic_entries(
+        scales=scales,
+        rotations=rotations
+    )
+
+    a = a.view(-1, 1, 1)
+    b = b.view(-1, 1, 1)
+    c = c.view(-1, 1, 1)
+
+    mahalanobis_squared = (
+        a * dx ** 2
+        + 2.0 * b * dx * dy
+        + c * dy ** 2
+    )
+
+    kernels = torch.exp(-0.5 * mahalanobis_squared)
+
+    return kernels
+
+
+def alpha_composite(
+    kernels: torch.Tensor,
+    colors: torch.Tensor,
+    opacities: torch.Tensor,
+    background_color: torch.Tensor
+):
+    """
+    Front-to-back alpha compositing.
+
+    Parameters
+    ----------
+    kernels : Tensor of shape (N, H, W)
+        Gaussian response maps.
+
+    colors : Tensor of shape (N, 3)
+        RGB colors in [0, 1].
+
+    opacities : Tensor of shape (N,)
+        Peak opacities in [0, 1].
+
+    background_color : Tensor of shape (3,)
+        RGB background colour in [0, 1].
+
+    Returns
+    -------
+    image : Tensor of shape (3, H, W)
+    """
+    number_of_gaussians, height, width = kernels.shape
+
+    # Per-pixel opacity contribution: (N,) -> (N, 1, 1)
+    alpha = opacities.view(-1, 1, 1)
+
+    # w_i(p) = alpha_i * G_i(p)
+    weights = alpha * kernels
+
+    # Compute exclusive cumulative products.
+    # T_i = product over j < i of (1 - w_j)
+    # Start with a layer of ones so that T_1 = 1.
+    initial_transmittance = torch.ones(
+        (1, height, width),
+        device=kernels.device,
+        dtype=kernels.dtype
+    )
+
+    remaining_opacity = 1.0 - weights
+
+    cumulative_transmittance = torch.cumprod(
+        torch.cat([initial_transmittance, remaining_opacity],dim=0)
+        ,dim=0)
+
+    # Transmittance before every Gaussian.
+    transmittance_before = cumulative_transmittance[:-1]
+
+    # Transmittance left after all Gaussians.
+    final_transmittance = cumulative_transmittance[-1]
+
+    # Effective contribution of each Gaussian.
+    contributions = transmittance_before * weights
+
+    # colors: (N, 3) -> (N, 3, 1, 1)
+    colors_expanded = colors.view(number_of_gaussians, 3, 1, 1)
+
+    # contributions: (N, H, W) -> (N, 1, H, W)
+    contributions_expanded = contributions.unsqueeze(1)
+
+    foreground = torch.sum(contributions_expanded * colors_expanded,dim=0)
+
+    background = (final_transmittance.unsqueeze(0) * background_color.view(3, 1, 1))
+
+    image = foreground + background
+
+    return image
+
+
+def render_gaussians(
+    centers: torch.Tensor,
+    scales: torch.Tensor,
+    rotations: torch.Tensor,
+    colors: torch.Tensor,
+    opacities: torch.Tensor,
+    height: int,
+    width: int,
+    background_color=None
+):
+    """
+    Render an RGB image from a collection of 2D Gaussians.
+
+    Gaussian ordering is front-to-back:
+    Gaussian 0 is composited first and is therefore in front.
+
+    Returns
+    -------
+    image : Tensor of shape (3, H, W)
+    kernels : Tensor of shape (N, H, W)
+    """
+    if background_color is None:
+        background_color = torch.zeros(
+            3,
+            device=centers.device,
+            dtype=centers.dtype
+        )
+    else:
+        background_color = torch.as_tensor(
+            background_color,
+            device=centers.device,
+            dtype=centers.dtype
+        )
+
+    kernels = evaluate_gaussian_kernels(
+        centers=centers,
+        scales=scales,
+        rotations=rotations,
+        height=height,
+        width=width
+    )
+
+    image = alpha_composite(
+        kernels=kernels,
+        colors=colors,
+        opacities=opacities,
+        background_color=background_color
+    )
+
+    return image, kernels
+```

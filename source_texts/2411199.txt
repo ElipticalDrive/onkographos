@@ -1,0 +1,1921 @@
+Scaling Optimization-Oriented Hypernetworks for
+Implicit Neural Representations
+arXiv:2611.10509v1 [cs.CV] 7 Nov 2026
+Lulu Cai1 Hanxiang Ren2,3 Siyan Dong1 Li Sun1
+Jiefeng Wu1 Youyi Zheng3 Yi Ma1 Yanchao Yang1
+1
+2
+3
+The University of Hong Kong
+TranscEngram
+Zhejiang University
+{lulu01cai,sunlids,jiefengwu}@connect.hku.hk
+{siyan3d,mayi,yanchaoy}@hku.hk {hanxiang.ren,youyizheng}@zju.edu.cn
+Abstract
+We present a hypernetwork that generates the parameters of an implicit neural
+representation (INR) for a given signal in a single forward pass, without test-time
+optimization. Existing hypernetworks for this problem either ignore the chain-rule
+structure of the test-time optimization that produces an INR or, when they preserve
+it, instantiate the structure with MLPs whose parameter count grows quartically
+in target-network width. Our central contribution is to show that this parametercount cost is structural to the MLP instantiation, not to the optimization-oriented
+principle of preserving chain-rule structure, and to resolve it by replacing the
+MLP body with attention. The resulting hypernetwork combines three design
+choices: an output-neuron-centric tokenization that aligns the token axis with
+each layer’s output-neuron axis; an information-flow consistency rule that fixes
+the role of every cross-attention module from the representation its output should
+occupy; and a token-space iterative rollout that realizes the five quantities one
+optimization step on the target INR computes as five cross-attention modules with
+parameter count independent of target-network width. Across five 2D and 3D INR
+generation benchmarks, our method outperforms the state-of-the-art single-pass and
+optimization-oriented baselines; scales to target-network widths at which the MLPbased optimization-oriented paradigm exhausts GPU memory; and produces the
+highest result on NeRF generation without ground-truth INR weights supervision.
+1
+Introduction
+Implicit neural representations (INRs) parameterize a signal as a neural network mapping coordinates
+to signal values, offering a continuous, resolution-independent, modality-agnostic functional view
+of data [1–3]. The price of this functional view is computational: producing the INR for a single
+new signal requires a per-instance optimization that takes thousands of gradient steps, shares no
+computation across signals, and is ill-suited to deployment scenarios in which signals arrive at
+inference time. Eliminating this per-instance cost – generating an INR for a given signal in a single
+forward pass, without test-time optimization – falls in the regime of hypernetworks.
+However, current hypernetworks on this problem splits along an unresolved tradeoff. Single-pass
+hypernetworks regress the INR parameters directly [4–7]; they scale to large target networks and large
+training sets but treat the per-layer weights as a flat output, discarding the chain-rule structure that ties
+those weights together in the optimization that produced them. Optimization-oriented hypernetworks
+instead unroll an optimization procedure into the architecture, with HyPoGen [8] predicting parameter
+updates layer by layer in the same forward-then-backward order that gradient descent on the target
+INR would follow, preserving the inter-layer dependencies of ∂L/∂Wi that single-pass methods
+discard. Yet, HyPoGen’s MLP-based instantiation incurs a parameter cost quartic in target-network
+width per refinement step, leaving the larger INRs at which amortization is most useful out of reach.
+Preprint.
+Our position is that this tradeoff is structural to the MLP instantiation, not to the optimization-oriented
+principle. The factor that makes the MLP cost quartic is the joint dependence on both the row
+count and the row dimension of each weight matrix; attention removes the row-count dependence
+by sharing parameters across the token axis, and the row-dimension dependence is absorbed into
+a fixed embedding dimension by tokenization. The remainder of the paper develops the resulting
+hypernetwork: each weight matrix is tokenized output-neuron by output-neuron, the five quantities
+a single optimization step on the target INR computes – one activation, two local Jacobians, the
+propagated loss-signal, and the parameter gradient – are realized one-for-one as five cross-attention
+modules in a token-space iterative module, and the QKV assignment of every module is fixed by
+a single design rule we call information-flow consistency. The five modules together rollout for T
+refinement steps, mirroring T optimization steps on the target INR (Sec. 3).
+In summary, we make three contributions: (i) we identify the scalability barrier of optimizationoriented hypernetworks as a structural property of the MLP instantiation rather than of the principle,
+and remove it by replacing MLP sub-modules with attention; (ii) we derive a token-space realization
+of one optimization step in which five cross-attention modules – tokenization, role assignments,
+and all – follow from a single design rule; (iii) on five INR generation benchmarks, our method
+outperforms the strongest representatives of both prior paradigms, scales to target-network widths
+at which the MLP-based optimization-oriented paradigm exhausts GPU memory, and produces the
+highest result on NeRF generation without resorting to weight supervision – the empirical signature
+of the chain-rule structure that single-pass methods lack the architectural mechanism to enforce.
+2
+Related Works
+Implicit neural representations (INRs). INRs encode signals as continuous functions that map
+coordinates to signal values, parameterized by neural networks [1–3]. They underpin a range of
+applications including images and signed-distance fields [9–11], occupancy-based 3D shape reconstruction [12–14], and radiance fields [3, 15–17]. Subsequent work has improved their expressivity
+through periodic, wavelet, and learned activations [1, 18–24], multi-scale and band-limited encodings [2, 25, 26], hash- and grid-based encodings [27–29], and transferable initializations [30–32].
+These advances enrich what an INR can represent but leave the per-instance test-time optimization
+untouched; amortizing it across a training distribution is the focus of hypernetworks.
+Hypernetworks for INR generation. A hypernetwork [33] produces target-network parameters
+from a conditioning input, with utility demonstrated across audio [34], parameter-efficient transfer [35–
+37], continual [38] and few-shot learning [39, 40], tabular foundation models [41], and weight
+prediction for unseen architectures [42–44]. Within INR generation, the single-pass paradigm spans
+Transformer-based set-to-set or latent-to-weight mappings [4, 5], low-dimensional modulation [45],
+INR-VAE mixtures [6], architectural extensions [46–49], and a parallel line of weight-space generative
+models [7, 50–55]. NeRF-specific hypernetworks [56–58] adapt the single-pass paradigm to radiancefield generation through domain-specific architectural choices such as locality-aware modulation and
+foundation-model conditioning. The optimization-oriented paradigm is represented by HyPoGen [8],
+which unrolls a finite-step optimization procedure into the architecture and predicts per-step parameter
+updates whose layer-wise structure mirrors the chain-rule computation that gradient descent on the
+target INR would perform. We adopt this principle but observe that its MLP-based instantiation
+incurs a parameter cost quartic in target-network width per refinement step, making it prohibitive
+at the INR scales. Our method, to our knowledge, is the first to preserve the optimization-oriented
+principle while realizing it with attention, retaining the chain-rule structure that single-pass methods
+discard while overcoming the scalability barrier that confined this paradigm to target networks.
+3
+Method
+3.1
+From Test-Time Optimization to Feed-Forward Generation
+Test-time optimization. An implicit neural representation (INR) encodes a signal ζ – such as an
+image, a 3D shape, or a radiance field – as a neural network fθ : Rdin → Rdout that maps a coordinate
+x to the signal value at that coordinate. The conventional way to obtain the parameters θζ of an INR
+for a given signal ζ is to solve a per-instance optimization problem,
+θζ = arg min L(fθ , ζ),
+θ
+2
+(1)
+where L is a reconstruction loss between fθ and ζ. We refer to this procedure as test-time optimization,
+since the optimization is performed at the time the representation is needed, on the specific signal
+at hand, which is expensive on three counts: each signal incurs its own optimization run that takes
+minutes to hours, no computation is shared across signals, and the procedure is unsuited to deployment
+scenarios in which signals arrive at inference time.
+Feed-forward generation and HyPoGen. A feed-forward alternative removes test-time optimization entirely: a hypernetwork HΩ , trained once, produces the INR parameters in a single forward
+pass, θζ = HΩ (zζ ), given a per-signal conditioning input zζ ∈ Rdz . The obstacle is that the per-layer
+weights W1 , . . . , WL of fθ are not independent: they are coupled through the chain-rule computation
+that test-time optimization would normally exhibit, and a hypernetwork that ignores this coupling and
+regresses θζ as a flat output vector forfeits the structure that makes the parameters consistent with
+one another. [8] (HyPoGen) addressed this obstacle by unrolling the test-time optimization procedure
+into the hypernetwork’s architecture: rather than regressing θζ in one shot, HyPoGen produces it
+through T feed-forward steps,
+θt+1 = θt + λt ∆θt ,
+t = 0, 1, . . . , T − 1,
+t
+(2)
+t
+where the step size λ ∈ R and the update direction ∆θ are predicted by sub-modules of the
+hypernetwork, with the per-layer increment at layer i depending on signals from all subsequent
+layers j > i to mirror the chain-rule computation of ∂L/∂Wi . We refer to this design as the
+optimization-oriented principle and adopt it as our starting point.
+Scalability barrier of HyPoGen. The optimization-oriented principle is sound, but its instantiation
+in HyPoGen does not scale to the target networks of interest in INR generation. INRs are most
+commonly realized as MLPs with weight matrices Wi ∈ Rni ×ni−1 , and HyPoGen’s hypernetwork is
+itself MLP-based: each refinement step in Eq. 2 produces ∆θ(t) through MLP sub-modules whose
+parameter count per layer per refinement step is O(n2i · n2i−1 ), quartic in target-network width.
+Compressing each row of Wi to a d-dimensional latent before the MLP body reduces the per-row
+factor from n2i−1 to d2 but leaves the n2i factor intact; the full comparison is in Appendix 6.1. For large
+INRs and datasets that make hypernetwork-based amortization worthwhile, this cost is prohibitive.
+Preserving the principle while overcoming the scalability barrier requires an architectural ingredient
+whose parameter count is decoupled from the dimensions of the target-network layer, and attention is
+such an ingredient: a cross-attention module operates on a token sequence through projections whose
+size depends only on the per-token dimension. The remainder of the section develops a hypernetwork
+that retains the optimization-oriented principle and replaces the MLP body with attention, with the
+overall structure of one refinement step illustrated in Fig. 1.
+3.2
+What One Optimization Step Must Compute
+By the optimization-oriented principle, the proposed hypernetwork is structured as a rollout of an
+iterative parameter-update procedure, in which each iterative module mirrors the operations of a single
+optimization step on the target INR. Before specifying the neural modules, we identify the quantities
+a single optimization step must compute in the target-network’s own parameter and activation space.
+Per-instance loss and forward pass. Test-time optimization on a signal ζ minimizes the reconstruction loss L(fθ , ζ) over the INR parameters θ = (W1 , . . . , WL ) by gradient-based updates. The
+forward pass of fθ proceeds layer by layer,
+
+hi = σ Wi hi−1 ,
+i = 1, . . . , L,
+(3)
+with h0 = x the input coordinate and hL = fθ (x) the predicted signal value. Bias terms are omitted
+for clarity; their inclusion does not affect the structure of the derivation.
+Loss-signal and chain rule. Define the loss-signal at layer i as δi := ∂L/∂hi , with base case
+δL = ∂L/∂hL at the output layer. Applying the chain rule to Eq. 3 yields the two combinations a
+single optimization step requires at layer i,
+∂hi
+∂hi
+δi−1 = δi ·
+,
+∇Wi L = δi ·
+,
+(4)
+∂hi−1
+∂Wi
+the first propagating the loss-signal one layer backward and the second producing the parameter
+gradient that a gradient-based optimizer would use to update Wi .
+3
+Figure 1: One iterative module of the proposed hypernetwork HΩ , illustrated for a three-layer MLP
+target INR (L = 3); the construction extends to arbitrary L. At iteration t, the forward chain (left,
+(t)
+modules ϕi ) produces the pseudo-activation tokens τ ti from the parameter tokens ω i , seeded by τ t0
+from zζ through the Cross-Attention (CA) block. The backward block (right) realizes one chain-rule
+,t
+δ
+∇
+step at each layer: ψiτ and ψiω produce the local Jacobian tokens J τi−1
+and J ω,t
+i , which ψi−1 and ψi
+t
+t
+contract with δ i to produce the propagated loss-signal δ i−1 and the parameter-gradient tokens ∇ωi L;
+the backward recursion is seeded by δ tL , formed from τ tL and zζ via the concat-plus-CA module.
+The ADD block then applies the refinement with predicted step size and forwards to the next module.
+Five per-layer quantities. Reading off Eqs. 3–4, one optimization step on the target INR computes,
+at each layer i, five quantities: (i) the activation hi ; (ii) the activation Jacobian ∂hi /∂hi−1 ; (iii) the
+parameter Jacobian ∂hi /∂Wi ; (iv) the propagated loss-signal δi−1 ; and (v) the parameter gradient
+∇Wi L. Quantities (i)–(iii) are local, each depending only on the current layer’s parameters and
+the previous layer’s activation; quantities (iv) and (v) are non-local, since they consume δi , which
+depends on every layer downstream of i through Eq. 4. The five cross-attention modules of the
+iterative module (Fig. 1) realize these five quantities in the token space. Next, we introduce the
+parameter tokens ω i that play the role of Wi in this token-space machinery.
+3.3
+Output-Neuron-Centric Tokenization
+To replace HyPoGen’s MLP body with attention, we must choose how to tokenize the weight matrix
+Wi ∈ Rni ×ni−1 of each target-network layer. Two natural schemes are illustrated in Fig. 2: the
+output-neuron-centric scheme that slices Wi row by row, producing a token sequence of length ni ,
+and the input-neuron-centric scheme that slices Wi column by column, producing a token sequence
+of length ni−1 . Both fit the input format that attention requires, but the two schemes group different
+weight entries into one token, and the choice of which entries to group is what makes one scheme
+suit the hypernetwork’s task while the other does not.
+Tokenization.
+We adopt the output-neuron-centric scheme and represent Wi as
+
+ω i = ω i,1 ; . . . ; ω i,ni ∈ Rni ×d ,
+(5)
+(j,:)
+where the j-th token ω i,j ∈ R1×d is the encoding of the j-th row Wi
+∈ Rni−1 through a learned
+d
+ni−1
+per-layer encoder, and a per-layer decoder Decodei : R → R
+recovers the row when the actual
+weight is needed. The token sequence ω i is the hypernetwork-side analogue of Wi named above.
+Why row-wise rather than column-wise. The forward pass of the target INR (Eq. 3) is row-wise:
+the j-th component of hi is determined entirely by the j-th row of Wi acting on the entire previous
+activation hi−1 . The ni−1 entries of one row therefore form a co-adapted group, in the sense that
+they jointly determine one output neuron and their values must be consistent with one another for that
+neuron to compute the function the network needs. A column of Wi , by contrast, collects parameters
+that fan out from one input neuron to ni different output neurons that may encode unrelated features;
+the entries of a column are not co-adapted, and compressing them into a single token offers no
+functional unit for the attention mechanism to attend and the decoder to recover.
+4
+Figure 2: Two tokenization schemes for the layer-i weight matrix Wi . Left (ours): the output-neuroncentric scheme groups each row of Wi into one token ω i,j , placing each output neuron’s parameters
+into a single, co-adapted unit. Right: the input-neuron-centric scheme groups each column of Wi
+into one token, collecting parameters that originate from one input neuron to multiple output neurons
+that may encode unrelated features and are therefore not co-adapted.
+Token-axis as output-neuron-axis. Since the j-th row of Wi is exactly the parameters that produce
+the j-th output neuron, each token ω i,j corresponds to one output neuron of layer i. All five per-layer
+quantities of Sec. 3.2 live on this axis: hi has one entry per output neuron, the activation Jacobian
+∂hi /∂hi−1 has one row per output neuron, the parameter Jacobian ∂hi /∂Wi is block-diagonal
+(j)
+across output neurons (since hi depends only on the j-th row of Wi ), and both δi and ∇Wi L have
+one entry or row per output neuron. Under output-neuron-centric tokenization, the token-space
+analogues of these quantities share the token axis with ω i , so that attention’s native operation of
+mixing across tokens corresponds to mixing across output neurons of the target layer. The empirical
+comparison against the input-neuron-centric scheme is reported in Sec. 4.4.
+3.4
+The Iterative Module
+The iterative module (Fig. 1) produces the remaining five token-space quantities through five crossattention modules: a forward chain of modules ϕi produces the pseudo-activation tokens τ i , and a
+δ
+backward block of four modules ψiτ , ψiω , ψi−1
+, ψi∇ produces the activation-Jacobian tokens J τi−1 ,
+ω
+the parameter-Jacobian tokens J i , the loss-signal tokens δ i−1 , and the parameter-gradient tokens
+∇ωi L. The trainable parameters of the iterative module are the FFNs inside each cross-attention
+module; the QKV projections operate on tokens of dimension d and contribute parameters at scale
+O(d2 ) independent of ni and ni−1 .
+Information-flow consistency. We design every cross-attention module in the iterative module
+by a single rule. Cross-attention’s output is a row-wise convex combination of the rows of V and
+therefore inherits the representation of V , while the row count of the output is inherited from Q. The
+role of each module’s output is fixed in advance – the forward block must produce pseudo-activation
+tokens, the activation-Jacobian module must produce activation-Jacobian tokens, and so on – so the
+slot V , and consequently K, must be occupied by the input that already lives in the role the output
+should occupy, with Q the remaining input. We call this rule information-flow consistency and apply
+it uniformly to derive the QKV assignment of every module below; the resulting assignments are also
+encoded by the color coding in Fig. 1.
+Forward chain. The forward block at layer i takes ω i and τ i−1 as inputs and produces an output
+in the role of pseudo-activation tokens for the current layer. By information-flow consistency, τ i−1 is
+the input that already lives in the pseudo-activation role, so V = K = τ i−1 and Q = ω i , giving
+!
+ωi τ ⊤
+i−1
+√
+τ i = ϕi (ω i , τ i−1 ) = softmax
+τ i−1 .
+(6)
+d
+This module reproduces the structural skeleton of a standard INR layer (Eq. 3) component by
+component: the score matrix plays the role of the linear mixing Wi hi−1 , the row-wise softmax
+plays the role of the non-linearity σ, and the row-wise tokenization of Sec. 3.3 ensures output-unit
+alignment between the j-th row of Wi and the j-th output token. Recursive application of ϕi for
+i = 1, . . . , L mirrors the forward pass of Eq. 3 in token space; the recursion is seeded by τ 0 , produced
+from zζ through the top-left cross-attention module in Fig. 1. The full component-by-component
+correspondence is in Appendix 6.2.
+5
+Backward block. The backward block at layer i realizes operations (ii)–(v) of Sec. 3.2 as four
+cross-attention modules, with each module’s QKV assignment fixed by information-flow consistency
+once the role of its output is read off the specification:
+J τi−1 = ψiτ (ω i , τ i−1 ),
+ω
+Jω
+i = ψi (τ i−1 , ω i ),
+∇ωi L = ψi∇ (δ i , J ω
+i ),
+δ
+δ i−1 = ψi−1
+(δ i , J τi−1 ),
+(7)
+(8)
+where each module argument list is written in the order (Q, shared K = V ). The recursion runs with i
+ranging from L down to 1, each step producing δ i−1 from δ i and the layer-i Jacobian token sequences.
+The recursion is seeded by δ L , produced from τ L and zζ through the concat-plus-cross-attention
+module on the right of Fig. 1; the two inputs carry the prediction-side and signal-side information
+that the target-network loss-signal δL = ∂L/∂hL depends on. Per-module derivations of the QKV
+assignments following the information-flow consistency principle are in Appendix 6.3.
+3.5
+Iterative Refinement and the Full Hypernetwork
+The forward chain and the four backward modules furnish the per-layer machinery for one refinement
+step on the target INR. Now we compose the per-layer machinery into one refinement step of the
+target network and stack refinement steps across T iterations to realize the full hypernetwork.
+One refinement step. One refinement step proceeds in three stages as shown in Fig. 1. The forward
+chain of ϕ1 , . . . , ϕL is run across all L target-network layers, producing the pseudo-activation tokens
+τ 0 , . . . , τ L . The backward block is then run with i ranging from L down to 1, producing the losssignal tokens δ L−1 , . . . , δ 0 together with the parameter-gradient tokens ∇ωi L at each layer as side
+outputs. Each layer’s parameter tokens are then refined by
+ω t+1
+= ω ti − λt ∇ωi Lt ,
+i
+i = 1, . . . , L,
+(9)
+t
+where λ ∈ R is a step size predicted by a sub-module of the hypernetwork from zζ . Eq. 9 is one
+iteration of the rollout in Eq. 2, applied to the parameter token sequences directly; the equivalence
+with the weight-space rollout is up to the per-layer decoder Decodei of Sec. 3.3.
+Rollout and the full hypernetwork. Repeating the iterative module for T iterations produces
+parameter token sequences ω 0i , . . . , ω Ti at each layer i. The initial sequence ω 0i is generated from
+zζ through an initialization sub-module, and the final sequence ω Ti is decoded to the target-network
+weight matrix Wi . The full hypernetwork is the composition of these T modules,
+
+
+θζ = HΩ (zζ ) = W1 , . . . , WL ,
+Wi = Decodei ω Ti ,
+(10)
+producing the target-INR parameters in a single forward evaluation of HΩ as Sec. 3.1 required.
+The trainable parameters of HΩ comprise the per-layer encoders and decoders (Appendix 6.4), the
+FFNs inside the five cross-attention modules of the iterative module, the step-size sub-module, and
+the initialization sub-modules for τ 0 , δ L , and ω 0i at each layer; details of the initialization submodules are in Appendix 6.5. The parameter count of the core iterative body is independent of the
+target-network width at each layer, with the full comparison against HyPoGen given in Appendix 6.1.
+4
+Experiments
+We evaluate our method on a diverse set of INR generation tasks covering both 2D and 3D signals,
+across five datasets. For 2D signals, we adopt CelebA-HQ [59, 60] and ImageNet [61] for natural
+image tasks, and ERA5 [62] for climate data. For 3D signals, we use ShapeNet Chairs [63] for
+geometric reconstruction and Pre-trained NeRF [64] for novel view synthesis. Major baselines
+are HyPoGen [8], an MLP-based optimization-oriented hypernetwork, and LDMI [5], an attentionbased hypernetwork without optimization-oriented design; together they represent the two existing
+paradigms that our method unifies. These baselines isolate the two axes of our contribution: HyPoGen
+instantiates the optimization-oriented principle without attention, LDMI uses attention without
+the optimization-oriented principle, and our method combines the two. We additionally include
+VaMoH [6] on the 2D datasets and ShapeNet Chairs, and HyperDiffusion [7] on Pre-trained NeRF;
+Trans-INR [4] and GINR-IPC [45] are deferred to Appendix 6.8.6. For each task, a shared encoder
+across all methods, maps the signal to zζ , from which the hypernetwork generates the target INR
+parameters θζ (Appendix 6.8.3). Architectures, training configurations, loss functions, additional
+qualitative results, and the LPIPS metric on ImageNet are in Appendix 6.8.
+6
+Figure 3: Visual comparison of generated INRs across four datasets. Left: 2D INR generation on (a)
+CelebA-HQ and 3D shape reconstruction on (b) ShapeNet Chairs. Right: 2D INR generation on (a)
+ImageNet and novel view synthesis on (b) Pre-trained NeRF. Columns show HyPoGen, LDMI, Ours,
+and the ground truth (GT). Qualitative results on ERA5, as well as additional samples for all four
+datasets shown here, are provided in Appendix 6.8.5.
+4.1
+2D INR Generation
+For 2D signals, we report reconstruction quality with PSNR, SSIM, and LPIPS in Table 1.
+CelebA-HQ [59, 60] contains 30,000 face images (28K train, 2K test). Following [65] and [5], we
+use a resolution of 64×64. Our method outperforms all competitors across the three metrics, with a
+PSNR gain of 2.9 dB over LDMI, and produces reconstructions that closely match the ground truth.
+The gap against HyPoGen is noticeable: the MLP body’s quartic parameter growth (Sec. 3.1) does
+not endow it the capacity to fit the 28K diverse facial samples, yielding collapsed reconstructions.
+ERA5 [62] provides hourly atmospheric Table 1: Quantitative comparison on 2D INR reconmeasurements from ECMWF’s climate re- struction on CelebA-HQ, ERA5, and ImageNet.
+analysis at 31 km spatial resolution, with
+8.5K training, 1.1K validation, and 2.4K Dataset
+Metric
+VAMoH HyPoGen LDMI Ours
+test samples at 46×90 resolution; each
+PSNR ↑
+21.3
+16.2
+24.8
+27.7
+pixel encodes a regional temperature. Our CelebA-HQ SSIM ↑ 0.6303
+0.4550
+0.6947 0.8635
+method again achieves the best score on all
+LPIPS ↓ 0.1332
+0.1463
+0.0556 0.0296
+three metrics, confirming that the gains on
+PSNR ↑
+39.0
+40.0
+44.6
+49.3
+natural images extend to scientific signals. ERA5
+SSIM ↑
+0.8090
+0.9947
+0.9952 0.9991
+LPIPS ↓ 0.1663
+0.0008
+0.0003 0.0001
+ImageNet [61] operates at a substantially
+larger scale. We use the ILSVRC 2012 sub- ImageNet
+PSNR ↑
+19.6
+13.2
+20.7
+22.9
+SSIM ↑
+0.5955
+0.2473
+0.5610 0.6064
+set, with 1.28M training, 50K validation,
+and 100K test images across 1,000 classes
+at 256×256 resolution following [5]. Our method outperforms all baselines. HyPoGen fails to
+converge here, consistent with the scalability barrier of Sec. 3.1. LDMI converges but produces
+visible artifacts and inconsistencies (Fig. 3), as expected when per-layer weights are regressed without
+the chain-rule structure that the optimization-oriented principle provides.
+4.2
+3D INR Generation
+We consider two 3D INR generation tasks: geometric reconstruction on occupancy grids using
+ShapeNet Chairs [63], and novel view synthesis on neural fields using the Pre-trained NeRF
+dataset [64], evaluated by occupancy grid accuracy and by PSNR with standard image-level metrics.
+ShapeNet Chairs [63] contains 6,778 chair instances (5.4K train, 677 val, 679 test). Following [5],
+we adopt 32×32×32 occupancy grids. Numerical results in Table 2 report occupancy accuracy
+and PSNR on rendered views, where our method achieves state-of-the-art performance on both
+metrics. Qualitatively (Fig. 3), HyPoGen fails to capture fine details such as chair legs, LDMI yields
+incomplete reconstructions with coarse surfaces, and our method produces complete shapes with
+smooth and plausible geometry.
+Pre-trained NeRF [64] comprises 103K objects (98.6K train, 4K test). Each object is equipped with
+36 rendered views, camera parameters, and an individual NeRF pre-trained via ray-based optimization
+on its own images. For each task, we take 6 conditional views as input to synthesize 6 novel views.
+7
+We evaluate three supervision configurations (Table 2): Weights only uses only the per-object NeRF
+weights from [64], Images only uses only multi-view images, and Weights & Images uses both.
+HyperDiffusion is inapplicable to the
+Table 2: Quantitative comparison on 3D INR generation.
+images-only setting since it diffuses
+3D shape reconstruction on ShapeNet Chairs (top) and novel
+directly in weight space (see Apview synthesis on Pre-trained NeRF (bottom) under three
+pendix 6.8.1 for details). Our method
+supervision settings. “HyperDiff.” denotes HyperDiffusion.
+outperforms all baselines across different configurations. Our images-only Dataset
+Metric
+VAMoH HyPoGen LDMI Ours
+result of 28.8 dB is the highest overall
+Accuracy ↑
+96.8%
+95.2%
+97.3% 97.9%
+in the table, showing that the frame- ShapeNet
+PSNR ↑
+15.6
+19.0
+22.4
+23.8
+work does not rely on weight super- Chairs
+Pre-trained
+vision – a practical advantage given
+Metric
+HyperDiff. HyPoGen LDMI Ours
+the cost of high-quality ground-truth NeRF
+20.0
+19.9
+19.3
+22.0
+INR weights. The gain over LDMI is Weights only PSNR ↑
+N/A
+24.9
+26.2
+28.8
+largest under weights-only (+2.7 dB), Images only PSNR ↑
+and the relative ranking of the two
+PSNR
+↑
+17.5
+25.5
+26.5
+27.8
+Weights
+main baselines reverses there: Hy- & Images
+SSIM ↑
+0.8774
+0.921
+0.929
+0.948
+LPIPS ↓
+0.1972
+0.1182
+0.1079 0.0742
+PoGen (19.9 dB) outperforms LDMI
+(19.3 dB), contrary to their ordering
+elsewhere. This matches the design regimes of Sec. 3.1: when supervision is imposed directly in
+weight space, optimization-oriented designs fit the target distribution better than attention-based
+hypernetworks without such structural inductive bias.
+4.3
+Computational Efficiency
+Table 3 reports parameter count, GPU memory, and inference latency at batch size 16 against
+HyPoGen and LDMI. Our hypernetwork uses fewer or comparable parameters across all five datasets,
+with a similar trend in GPU memory; the gap is largest on Pre-trained NeRF, where the baselines
+require 5–6× the memory. Inference latency is also lowest on the two largest benchmarks, ImageNet
+and Pre-trained NeRF. The accuracy gains in Tables 1 and 2 are therefore obtained without extra
+computational overhead, and at reduced cost on the most challenging tasks.
+Table 3: Computational efficiency evaluated at batchsize 16 on each dataset.
+Params (M)
+4.4
+GPU Memory (GB)
+Infer Time @ b=16 (ms)
+Dataset
+HyPoGen
+LDMI
+Ours
+HyPoGen
+LDMI
+Ours
+HyPoGen
+LDMI
+Ours
+CelebA-HQ
+ImageNet
+ERA5
+Shapes3D
+Pretrained NeRF
+128.8
+578.7
+93.1
+8.3
+1049.9
+40.5
+544.9
+48.9
+30.9
+515.5
+41.2
+124.5
+21.3
+4.1
+482.5
+0.72
+8.20
+0.59
+0.82
+14.51
+0.35
+8.12
+0.51
+0.79
+12.47
+0.42
+5.51
+0.33
+0.80
+2.51
+6.6
+66.8
+21.2
+4.7
+2382
+17.2
+84.5
+25.0
+8.3
+2541
+24.5
+58.5
+24.6
+10.2
+2018
+Ablation and Analysis
+We ablate the two architectural principles of Sec. 3 and validate the scalability claim of Sec. 3.1
+empirically. Ablations on the forward chain, the backward decomposition, and the number of
+refinement steps T are in Appendix 6.9.
+Table 4: Ablations on the two architectural principles of Sec. 3. PSNR (↑) on CelebA-HQ, ImageNet,
+and Pre-trained NeRF (Weights & Images).
+Variant
+CelebA-HQ
+ImageNet
+NeRF
+Ours (Full)
+27.7
+22.9
+27.8
+Column-wise Tokenization
+Reversed Q-KV
+25.3
+23.5
+19.8
+18.3
+25.1
+22.9
+Output-neuron-centric tokenization. Column-wise Tokenization replaces the output-neuroncentric scheme of Sec. 3.3 with the input-neuron-centric scheme of Fig. 2: each token of ω i encodes
+a column of Wi rather than a row, breaking the correspondence between the j-th token and the j-th
+8
+output neuron of layer i, while every other component is kept unchanged. PSNR drops by 2.4 / 3.1 /
+2.7 dB on CelebA-HQ / ImageNet / NeRF (Table 4), confirming that grouping the parameters that
+produce one output neuron into a co-adapted token, rather than the parameters that fan out from one
+input neuron to unrelated output neurons, is what aligns the token axis with the output-neuron axis on
+which all five per-layer quantities of Sec. 3.2 live.
+Information-flow consistency in QKV assignment. Reversed Q-KV swaps Q with K/V in every
+cross-attention module of the iterative module, violating the information-flow-consistency rule of
+Sec. 3.4. The forward block, for instance, becomes τ i = CrossAttn(τ i−1 , ω i , ω i ), which places
+V in the parameter space and so writes its output into a role inconsistent with the pseudo-activation
+position of τ i ; the four backward modules (Eqs. 7–8) are reversed analogously. PSNR drops by 4.2
+/ 4.6 / 4.9 dB across the three datasets (Table 4). Since only the QKV assignment changes and all
+parameter counts are preserved, the gap directly measures the value of the principle.
+(a) Effect of training-data scale.
+(b) Effect of target-INR width.
+Figure 4: Empirical scalability analysis. (a) Performance versus training-data ratio on NeRF
+generation, testing how accuracy improves with data scale. (b) Parameter count and PSNR versus
+target-INR width on CelebA-HQ at batch size 64, testing the parameter-count prediction of Eq. 16:
+HyPoGen’s parameter count grows rapidly while ours grows mildly with much more gains in PSNR.
+Scalability Analysis The parameter-count derivation in Appendix 6.1 formalizes the scalability
+barrier mentioned in Sec. 3.1: per target-network layer per refinement step, HyPoGen’s core body
+costs O(n2i · d2 ) parameters while ours costs O(d2 ), the factor of n2i being the structural difference
+(Eq. 16). We test the two consequences empirically: data scaling (Fig. 4a) and width scaling (Fig. 4b).
+Data scaling. Fig. 4a shows how each method’s performance evolves as the fraction of Pre-trained
+NeRF training data grows from 10% to 100%. All three methods improve, but at very different
+rates: our method gains +3.2 dB PSNR over the range, LDMI +2.5 dB, and HyPoGen only +1.8 dB;
+LPIPS follows the same ranking. The gap between our method and LDMI also grows with scale,
+from +0.6 dB at 10% to +1.3 dB at full data, indicating that the methods diverge precisely in the
+regime that
+ matters for amortized INR generation. HyPoGen saturates earliest, consistent with the
+O n2i · d2 factor of Eq. 14 bounding how much new structure its MLP body can absorb. LDMI
+scales further but is bounded above by ours: an attention body alone is not sufficient, since without
+the optimization-oriented structure of Sec. 3.4, additional data refines each layer’s weights in isolation
+rather than the joint forward-backward computation that produces a coherent target INR.
+Width scaling. Fig. 4b tests the parameter-count prediction of Eq. 16 empirically. The prediction is
+that HyPoGen’s core body carries a factor of n2i and ours does not; the test sweeps the target-INR
+width from 128 to 1024 on CelebA-HQ at batch size 64, comparing HyPoGen and ours – the two
+methods that both encode the optimization-oriented principle, isolating the MLP body versus the
+attention body as the architectural variable. The prediction is borne out: HyPoGen’s parameter count
+grows rapidly with width and exhausts GPU memory at 1024, while ours grows mildly across the
+entire range. PSNR follows the same pattern: ours improves from 26.5 to 28.8 dB as width grows,
+while HyPoGen remains around 16 dB across all tractable widths and fails outright at 1024.
+5
+Conclusion
+We have shown that the scalability barrier of optimization-oriented hypernetworks for INR generation
+is a property of the MLP body rather than of the principle of preserving chain-rule structure, and
+that replacing the body with attention dissolves the barrier without compromising the principle. The
+9
+broader observation, for which our empirical results provide direct evidence, is that single-pass
+scalability and chain-rule structure are not opposing design goals; they are simultaneously achievable
+through a combination of weight-matrix tokenization, role-driven module specification, and a tokenspace rollout that mirrors one optimization step. The same construction is likely to apply wherever
+a learned model amortizes a structured optimization procedure, including meta-learning, learned
+optimizers, and structured weight-generation tasks beyond INRs.
+10
+Acknowledgments
+We thank the anonymous reviewers for their valuable comments and suggestions. This work was
+supported by the Early Career Scheme of the Research Grants Council (grant no. 27207224), the
+HKU-100 Award, and a donation from the Musketeers Foundation. This work was also supported in
+part by the JC STEM Lab of Autonomous Intelligent Systems funded by The Hong Kong Jockey
+Club Charities Trust. We acknowledge the computing resources provided by the HKU-Shanghai
+Intelligent Computing Research Center.
+References
+[1] Vincent Sitzmann, Julien N.P. Martel, Alexander W. Bergman, David B. Lindell, and Gordon
+Wetzstein. Implicit neural representations with periodic activation functions. In Proc. NeurIPS,
+2020.
+[2] Matthew Tancik, Pratul P. Srinivasan, Ben Mildenhall, Sara Fridovich-Keil, Nithin Raghavan,
+Utkarsh Singhal, Ravi Ramamoorthi, Jonathan T. Barron, and Ren Ng. Fourier features let
+networks learn high frequency functions in low dimensional domains. NeurIPS, 2020.
+[3] Ben Mildenhall, Pratul P. Srinivasan, Matthew Tancik, Jonathan T. Barron, Ravi Ramamoorthi,
+and Ren Ng. Nerf: Representing scenes as neural radiance fields for view synthesis. In ECCV,
+2020.
+[4] Yinbo Chen and Xiaolong Wang. Transformers as meta-learners for implicit neural representations. In European Conference on Computer Vision, 2022.
+[5] Ignacio Peis, Batuhan Koyuncu, Isabel Valera, and Jes Frellsen. Hyper-transforming latent
+diffusion models. In Forty-second International Conference on Machine Learning, 2025.
+[6] Batuhan Koyuncu, Pablo Sanchez-Martin, Ignacio Peis, Pablo M. Olmos, and Isabel Valera.
+Variational mixture of hypergenerators for learning distributions over functions. In International
+Conference on Machine Learning, 2023.
+[7] Ziya Erkoç, Fangchang Ma, Qi Shan, Matthias Nießner, and Angela Dai. Hyperdiffusion:
+Generating implicit neural fields with weight-space diffusion. In Proceedings of the IEEE/CVF
+International Conference on Computer Vision (ICCV), pages 14300–14310, October 2023.
+[8] Hanxiang Ren, Li Sun, Xulong Wang, Pei Zhou, Zewen Wu, Siyan Dong, Difan Zou, Youyi
+Zheng, and Yanchao Yang. Hypogen: Optimization-biased hypernetworks for generalizable
+policy generation. In The Thirteenth International Conference on Learning Representations,
+2025.
+[9] Jeong Joon Park, Peter Florence, Julian Straub, Richard Newcombe, and Steven Lovegrove.
+Deepsdf: Learning continuous signed distance functions for shape representation. In The IEEE
+Conference on Computer Vision and Pattern Recognition (CVPR), June 2019.
+[10] Matan Atzmon and Yaron Lipman. Sal: Sign agnostic learning of shapes from raw data. In
+IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR), June 2020.
+[11] Zhiqin Chen and Hao Zhang. Learning implicit fields for generative shape modeling. Proceedings of IEEE Conference on Computer Vision and Pattern Recognition (CVPR), 2019.
+[12] Lars Mescheder, Michael Oechsle, Michael Niemeyer, Sebastian Nowozin, and Andreas Geiger.
+Occupancy networks: Learning 3d reconstruction in function space. In Proceedings IEEE Conf.
+on Computer Vision and Pattern Recognition (CVPR), 2019.
+[13] Kyle Genova, Forrester Cole, Avneesh Sud, Aaron Sarna, and Thomas Funkhouser. Local deep
+implicit functions for 3D shape. In Proceedings of the IEEE/CVF Conference on Computer
+Vision and Pattern Recognition (CVPR), pages 4857–4866, 2020.
+[14] Julian Chibane, Thiemo Alldieck, and Gerard Pons-Moll. Implicit functions in feature space for
+3d shape reconstruction and completion. In IEEE Conference on Computer Vision and Pattern
+Recognition (CVPR). IEEE, jun 2020.
+11
+[15] Alex Yu, Vickie Ye, Matthew Tancik, and Angjoo Kanazawa. pixelNeRF: Neural radiance fields
+from one or few images. In CVPR, 2021.
+[16] Qianqian Wang, Zhicheng Wang, Kyle Genova, Pratul Srinivasan, Howard Zhou, Jonathan T.
+Barron, Ricardo Martin-Brualla, Noah Snavely, and Thomas Funkhouser. Ibrnet: Learning
+multi-view image-based rendering. In CVPR, 2021.
+[17] Anpei Chen, Zexiang Xu, Fuqiang Zhao, Xiaoshuai Zhang, Fanbo Xiang, Jingyi Yu, and Hao
+Su. Mvsnerf: Fast generalizable radiance field reconstruction from multi-view stereo. arXiv
+preprint arXiv:2103.15595, 2021.
+[18] Vishwanath Saragadam, Daniel LeJeune, Jasper Tan, Guha Balakrishnan, Ashok Veeraraghavan,
+and Richard G Baraniuk. Wire: Wavelet implicit neural representations. In Conf. Computer
+Vision and Pattern Recognition, 2023.
+[19] Zhen Liu, Hao Zhu, Qi Zhang, Jingde Fu, Weibing Deng, Zhan Ma, Yanwen Guo, and Xun
+Cao. Finer: Flexible spectral-bias tuning in implicit neural representation by variable-periodic
+activation functions. In Proceedings of the IEEE/CVF Computer Vision and Pattern Recognition
+Conference (CVPR), 2024.
+[20] Amirhossein Kazerouni, Reza Azad, Alireza Hosseini, Dorit Merhof, and Ulas Bagci. Incode:
+Implicit neural conditioning with prior knowledge embeddings. In Proceedings of the IEEE/CVF
+Winter Conference on Applications of Computer Vision, pages 1298–1307, 2024.
+[21] Rizal Fathony, Anit Kumar Sahu, Devin Willmott, and J Zico Kolter. Multiplicative filter
+networks. In International Conference on Learning Representations, 2021.
+[22] Kexuan Shi, Xingyu Zhou, and Shuhang Gu. Improved implicit neural representation with
+fourier reparameterized training. In Proceedings of the IEEE/CVF Conference on Computer
+Vision and Pattern Recognition, pages 25985–25994, 2024.
+[23] Rui Gao and R. Jaiman. H-siren: Improving implicit neural representations with hyperbolic
+periodic functions. ArXiv, abs/2410.04716, 2024.
+[24] Jiaming Zhao, Wenbo Qiao, Peng Zhang, and Hui Gao. Quantum implicit neural representations.
+In Ruslan Salakhutdinov, Zico Kolter, Katherine Heller, Adrian Weller, Nuria Oliver, Jonathan
+Scarlett, and Felix Berkenkamp, editors, Proceedings of the 41st International Conference
+on Machine Learning, volume 235 of Proceedings of Machine Learning Research, pages
+60940–60956. PMLR, 21–27 Jul 2024.
+[25] David B. Lindell, Dave Van Veen, Jeong Joon Park, and Gordon Wetzstein. Bacon: Band-limited
+coordinate networks for multiscale scene representation. In CVPR, 2022.
+[26] Ishit Mehta, Michaël Gharbi, Connelly Barnes, Eli Shechtman, Ravi Ramamoorthi, and Manmohan Chandraker. Modulated periodic activations for generalizable local functional representations. In Proceedings of the IEEE/CVF International Conference on Computer Vision (ICCV),
+pages 14214–14223, 2021.
+[27] Thomas Müller, Alex Evans, Christoph Schied, and Alexander Keller. Instant neural graphics
+primitives with a multiresolution hash encoding. ACM Trans. Graph., 41(4):102:1–102:15, July
+2022.
+[28] Anpei Chen, Zexiang Xu, Andreas Geiger, Jingyi Yu, and Hao Su. Tensorf: Tensorial radiance
+fields. In European Conference on Computer Vision (ECCV), 2022.
+[29] Towaki Takikawa, Joey Litalien, Kangxue Yin, Karsten Kreis, Charles Loop, Derek
+Nowrouzezahrai, Alec Jacobson, Morgan McGuire, and Sanja Fidler. Neural geometric level of
+detail: Real-time rendering with implicit 3D shapes. 2021.
+[30] Matthew Tancik, Ben Mildenhall, Terrance Wang, Divi Schmidt, Pratul P. Srinivasan, Jonathan T.
+Barron, and Ren Ng. Learned initializations for optimizing coordinate-based neural representations. In Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition
+(CVPR), pages 2846–2855, 2021.
+12
+[31] Kushal Vyas, Ahmed Imtiaz Humayun, Aniket Dashpute, Richard Baraniuk, Ashok Veeraraghavan, and Guha Balakrishnan. Learning transferable features for implicit neural representations.
+In The Thirty-eighth Annual Conference on Neural Information Processing Systems, 2024.
+[32] Shaowen Xie, Hao Zhu, Zhen Liu, Qi Zhang, You Zhou, Xun Cao, and Zhan Ma. Diner:
+Disorder-invariant implicit neural representation. In Proceedings of the IEEE/CVF Conference
+on Computer Vision and Pattern Recognition, 2023.
+[33] David Ha, Andrew M. Dai, and Quoc V. Le. Hypernetworks. In International Conference on
+Learning Representations, 2017.
+[34] Filip Szatkowski, Karol J. Piczak, Przemysław Spurek, Jacek Tabor, and Tomasz Trzcinski.
+Hypersound: Generating implicit neural representations of audio signals with hypernetworks. In
+Sixth Workshop on Meta-Learning at the Conference on Neural Information Processing Systems,
+2022.
+[35] Rabeeh Karimi Mahabadi, Sebastian Ruder, Mostafa Dehghani, and James Henderson.
+Parameter-efficient multi-task fine-tuning for transformers via shared hypernetworks. In Annual
+Meeting of the Association for Computational Linguistics, 2021.
+[36] Jesus-German Ortiz-Barajas, Helena Gomez-Adorno, and Thamar Solorio. Hyperloader: Integrating hypernetwork-based lora and adapter layers into multi-task transformers for sequence
+labelling, 2024.
+[37] Hamish Ivison and Matthew Peters. Hyperdecoders: Instance-specific decoders for multi-task
+NLP. In Yoav Goldberg, Zornitsa Kozareva, and Yue Zhang, editors, Findings of the Association
+for Computational Linguistics: EMNLP 2022, pages 1715–1730, Abu Dhabi, United Arab
+Emirates, December 2022. Association for Computational Linguistics.
+[38] Johannes von Oswald, Christian Henning, Benjamin F. Grewe, and João Sacramento. Continual
+learning with hypernetworks. In International Conference on Learning Representations, 2020.
+[39] Marcin Sendera, Marcin Przewi˛eźlikowski, Konrad Karanowski, Maciej Zi˛eba, Jacek Tabor, and
+Przemysław Spurek. Hypershot: Few-shot learning by kernel hypernetworks. In Proceedings of
+the IEEE/CVF winter conference on applications of computer vision, pages 2469–2478, 2023.
+[40] Marcin Przewi˛eźlikowski, Przemysław Przybysz, Jacek Tabor, Maciej Zi˛eba, and Przemysław
+Spurek. HyperMAML: Few-shot adaptation of deep models with hypernetworks. Neurocomputing, 598:128179, 2024.
+[41] Andreas C Mueller, Carlo A Curino, and Raghu Ramakrishnan. Mothernet: Fast training
+and inference via hyper-network transformers. In The Thirteenth International Conference on
+Learning Representations, 2025.
+[42] Boris Knyazev, Michal Drozdzal, Graham W. Taylor, and Adriana Romero. Parameter prediction
+for unseen deep architectures. In A. Beygelzimer, Y. Dauphin, P. Liang, and J. Wortman Vaughan,
+editors, Advances in Neural Information Processing Systems, 2021.
+[43] Boris Knyazev, Doha Hwang, and Simon Lacoste-Julien. Can we scale transformers to predict
+parameters of diverse imagenet models? In International Conference on Machine Learning,
+2023.
+[44] Andrey Zhmoginov, Mark Sandler, and Maksym Vladymyrov. HyperTransformer: Model
+generation for supervised and semi-supervised few-shot learning. In Proceedings of the 39th
+International Conference on Machine Learning (ICML), volume 162 of Proceedings of Machine
+Learning Research, pages 27075–27098. PMLR, 2022.
+[45] Chiheon Kim, Doyup Lee, Saehoon Kim, Minsu Cho, and Wook-Shin Han. Generalizable
+implicit neural representations via instance pattern composers. In Proceedings of the IEEE/CVF
+Conference on Computer Vision and Pattern Recognition (CVPR), pages 11808–11817, 2023.
+[46] Sudarshan Babu, Richard Liu, Avery Zhou, Michael Maire, Greg Shakhnarovich, and Rana
+Hanocka. Hyperfields: Towards zero-shot generation of nerfs from text. In Forty-first International Conference on Machine Learning.
+13
+[47] Eric Hedlin, Munawar Hayat, Fatih Porikli, Kwang Moo Yi, and Shweta Mahajan. HyperNet
+fields: Efficiently training hypernetworks without ground truth by learning weight trajectories.
+In Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition
+(CVPR), pages 22129–22138, 2025.
+[48] inchao Wang Xingyi Yang. Neural metamorphosis. ECCV, 2024.
+[49] Qi Wu, David Bauer, Yuyang Chen, and Kwan-Liu Ma. Hyperinr: A fast and predictive
+hypernetwork for implicit neural representations via knowledge distillation. arXiv preprint
+arXiv:2304.04188, 2023.
+[50] Kai Wang, Dongwen Tang, Boya Zeng, Yida Yin, Zhaopan Xu, Yukun Zhou, Zelin Zang, Trevor
+Darrell, Zhuang Liu, and Yang You. Neural network diffusion, 2024.
+[51] Bedionita Soro, Bruno Andreis, Hayeon Lee, Wonyong Jeong, Song Chong, Frank Hutter,
+and Sung Ju Hwang. Diffusion-based neural network weights generation. In The Thirteenth
+International Conference on Learning Representations, 2025.
+[52] Konstantin Schürholt, Boris Knyazev, Xavier Giró-i Nieto, and Damian Borth. Hyperrepresentations as generative models: Sampling unseen neural network weights. In Alice H.
+Oh, Alekh Agarwal, Danielle Belgrave, and Kyunghyun Cho, editors, Advances in Neural
+Information Processing Systems, 2022.
+[53] Konstantin Sch"urholt, Michael W. Mahoney, and Damian Borth. Towards scalable and versatile
+weight space learning. In Proceedings of the 41st International Conference on Machine Learning
+(ICML). PMLR, 2024.
+[54] Kai Wang, Dongwen Tang, Wangbo Zhao, Konstantin Schürholt, Zhangyang Wang, and Yang
+You. Scaling up parameter generation: A recurrent diffusion approach. In The Thirty-ninth
+Annual Conference on Neural Information Processing Systems, 2026.
+[55] Soro Bedionita, Bruno Andreis, Song Chong, and Sung Ju Hwang. Instruction-guided autoregressive neural network parameter generation, 2025.
+[56] Jeffrey Gu, Kuan-Chieh Wang, and Serena Yeung. Generalizable neural fields as partially
+observed neural processes. In Proceedings of the IEEE/CVF International Conference on
+Computer Vision (ICCV), pages 5330–5339, 2023.
+[57] Doyup Lee, Chiheon Kim, Minsu Cho, and Wook-Shin Han. Locality-aware generalizable
+implicit neural representation. In Thirty-seventh Conference on Neural Information Processing
+Systems, 2023.
+[58] Jeffrey Gu and Serena Yeung-Levy. Foundation models secretly understand neural network
+weights: Enhancing hypernetwork architectures with foundation models. In The Thirteenth
+International Conference on Learning Representations, 2025.
+[59] Ziwei Liu, Ping Luo, Xiaogang Wang, and Xiaoou Tang. Deep learning face attributes in the
+wild. In Proceedings of the IEEE International Conference on Computer Vision (ICCV), pages
+3730–3738, December 2015.
+[60] Tero Karras, Timo Aila, Samuli Laine, and Jaakko Lehtinen. Progressive growing of GANs for
+improved quality, stability, and variation. In International Conference on Learning Representations (ICLR), 2018.
+[61] Olga Russakovsky, Jia Deng, Hao Su, Jonathan Krause, Sanjeev Satheesh, Sean Ma, Zhiheng
+Huang, Andrej Karpathy, Aditya Khosla, Michael Bernstein, Alexander C. Berg, and Li Fei-Fei.
+ImageNet large scale visual recognition challenge. International Journal of Computer Vision
+(IJCV), 115(3):211–252, 2015.
+[62] Hans Hersbach, Bill Bell, Paul Berrisford, G Biavati, András Horányi, Joaquín Muñoz Sabater,
+Julien Nicolas, C Peubey, R Radu, I Rozum, et al. Era5 monthly averaged data on single levels
+from 1979 to present. Copernicus Climate Change Service (C3S) Climate Data Store (CDS),
+10:252–266, 2019.
+14
+[63] Angel X. Chang, Thomas A. Funkhouser, Leonidas J. Guibas, Pat Hanrahan, Qi-Xing Huang,
+Zimo Li, Silvio Savarese, Manolis Savva, Shuran Song, Hao Su, Jianxiong Xiao, L. Yi, and
+Fisher Yu. Shapenet: An information-rich 3d model repository. ArXiv, abs/1512.03012, 2015.
+[64] Pierluigi Zama Ramirez, Luca de Luigi, Daniele Sirocchi, Adriano Cardace, Riccardo
+Spezialetti, Francesco Ballerini, Samuele Salti, and Luigi Di Stefano. Deep learning on objectcentric 3d neural fields. IEEE Transactions on Pattern Analysis and Machine Intelligence,
+46:9940–9956, 2023.
+[65] Emilien Dupont, Hyunjik Kim, S. M. Ali Eslami, Danilo Jimenez Rezende, and Dan Rosenbaum.
+From data to functa: Your data point is a function and you can treat it like one. In International
+Conference on Machine Learning, 2022.
+[66] Mathilde Caron, Hugo Touvron, Ishan Misra, Herv’e J’egou, Julien Mairal, Piotr Bojanowski,
+and Armand Joulin. Emerging properties in self-supervised vision transformers. 2021 IEEE/CVF
+International Conference on Computer Vision (ICCV), pages 9630–9640, 2021.
+[67] Aäron van den Oord, Oriol Vinyals, and Koray Kavukcuoglu. Neural discrete representation
+learning. In Advances in Neural Information Processing Systems (NeurIPS), 2017.
+[68] William Peebles and Saining Xie. Scalable diffusion models with transformers. In Proceedings
+of the IEEE/CVF International Conference on Computer Vision (ICCV), 2023.
+[69] Patrick Esser, Robin Rombach, and Björn Ommer. Taming transformers for high-resolution
+image synthesis. In Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition (CVPR), 2021.
+15
+6
+Appendix
+6.1
+Parameter-Count Derivation for the Core Iterative Body
+This section expands the parameter-count comparison summarized in Sec. 3.1 and Sec. 3.5. We
+derive the per-layer per-refinement-step parameter count of HyPoGen’s MLP-based core and of
+our attention-based core, in two formulations: in the original target-network dimensions ni and
+ni−1 , and under the row-level compression to embedding dimension d that the parameter tokens of
+Sec. 3.3 implement. Throughout, we count parameters of the core iterative body only, that is, the
+sub-modules that consume a representation of Wi and produce an update of the same shape. The
+per-layer encoders and decoders that convert between Wi and the token representation are shared
+between the two architectures and excluded from the count.
+6.1.1
+Original target-network dimensions
+Consider a single fully connected layer of an MLP target network with weight matrix Wi ∈ Rni ×ni−1 .
+Without any compression, the layer is presented to the hypernetwork’s core body as a flat vector of
+ni · ni−1 scalars, and the body must produce an update of the same dimension.
+HyPoGen’s MLP body. HyPoGen’s core body is a stack of linear transformations that operate on
+this flat representation. Each linear transformation maps a vector of dimension ni · ni−1 to a vector
+of the same dimension and therefore carries (ni · ni−1 )2 = n2i · n2i−1 parameters. The parameter
+count per layer per refinement step is therefore
+
+HyPoGen
+Corig
+= O n2i · n2i−1 ,
+(11)
+quartic in target-network width and growing with both layer dimensions ni and ni−1 .
+Our attention body. Our core body represents Wi as a token sequence of length ni in which
+each token is the ni−1 -dimensional encoding of one row of Wi , following the output-neuron-centric
+tokenization of Sec. 3.3. Five cross-attention modules operate on token sequences of this shape: one
+forward module ϕi and four backward modules ψiτ , ψiω , ψiδ , ψi∇ . Each module has query, key, value,
+and output projections of size ni−1 × ni−1 , contributing O(n2i−1 ) parameters in total, and the same
+projections are applied across all ni tokens by the attention mechanism rather than parameterized
+separately for each token. The number ni therefore enters as the length of the sequence the same
+module is applied to, not as a factor in the module’s own parameter count. With a constant number of
+modules per refinement step, the parameter count per layer per refinement step is
+
+Ours
+Corig
+= O n2i−1 ,
+(12)
+independent of ni and quadratic rather than quartic in ni−1 .
+Headline contrast.
+Combining Eqs. 11–12, the contrast in the original dimensions is
+O(n2i · n2i−1 )
+|
+{z
+}
+−→
+HyPoGen
+O(n2i−1 ) .
+| {z }
+(13)
+Ours
+The structural difference is the factor of n2i , which our hypernetwork removes because ni governs the
+length of the token sequence processed by a module whose parameter count is independent of that
+length, rather than entering as a multiplier on the dimension of a flat vector whose representation
+requires a parameter count that grows with ni .
+6.1.2
+Compression to embedding dimension d
+The cost of either core can be reduced further by compressing each row of Wi from ni−1 scalars to a
+d-dimensional latent through the per-layer encoder, with the per-layer decoder recovering the row
+when the actual weights are needed. Under this compression, the layer is presented to the core body
+as either a flat vector of dimension ni · d (for HyPoGen) or a token sequence of length ni with each
+token of dimension d (for ours).
+16
+HyPoGen’s MLP body under compression. A linear transformation between two spaces of
+dimension ni · d carries (ni · d)2 = n2i · d2 parameters, giving a parameter count per layer per
+refinement step of
+
+HyPoGen
+Ccmp
+= O n2i · d2 .
+(14)
+The factor of d2 replaces the factor of n2i−1 from Eq. 11, and the factor of n2i remains because the
+MLP body still processes ni rows through a transformation whose parameter count grows with ni .
+Our attention body under compression. Each of the five cross-attention modules now has projections of size d × d, contributing O(d2 ) parameters per module, and the same projections are applied
+across all ni tokens. The parameter count per layer per refinement step is
+
+Ours
+Ccmp
+= O d2 ,
+(15)
+independent of both ni and ni−1 . The dependence on target-network width is removed entirely;
+the embedding dimension d is a hypernetwork hyperparameter chosen independently of the targetnetwork width and controls hypernetwork capacity in isolation.
+Headline contrast under compression.
+The contrast under compression is
+O(n2i · d2 )
+|
+{z
+HyPoGen
+−→
+}
+O(d2 ) .
+| {z }
+(16)
+Ours
+The factor of n2i is again the structural difference between the two architectures, and the mechanism
+that removes it is the same as in the uncompressed case: ni governs sequence length rather than
+module parameter count.
+6.1.3
+Summary
+Table 5 summarizes the four counts derived above. In both formulations, the parameter count of
+HyPoGen’s core body retains a factor of n2i that our attention-based core does not, and this factor
+is the structural origin of the scalability barrier identified in Sec. 3.1. The empirical confirmation
+of these scalings – parameter count, GPU memory, and PSNR as the target-network width N varies
+from 128 to 1024 – is reported in Sec. 4.4 (Fig. 4b).
+Table 5: Parameter count of the core iterative body per target-network layer per refinement step, for
+HyPoGen’s MLP-based core and our attention-based core, in the original target-network dimensions
+and under row-level compression to embedding dimension d. Encoders and decoders are shared
+between the two architectures and excluded from the count.
+6.2
+Original dimensions
+Under compression
+HyPoGen (MLP body)
+Ours (attention body)
+O(n2i · n2i−1 )
+O(n2i−1 )
+O(n2i · d2 )
+O(d2 )
+Structural difference
+factor of n2i
+factor of n2i
+Forward-Block Correspondence with a Standard INR Layer
+This section expands the verification claim in Sec. 3.4 that the cross-attention module ϕi derived from
+information-flow consistency reproduces the structural skeleton of a standard INR layer (Eq. 3) component by component. We work through each component in turn and summarize the correspondence
+in Table 6.
+Linear mixing. A standard INR layer mixes the previous activation hi−1 ∈ Rni−1 through the
+rows of Wi ∈ Rni ×ni−1 to produce the pre-activation Wi hi−1 ∈ Rni , whose j-th component
+(j,:)
+is Wi hi−1 , the inner product of the j-th row of Wi with the entire
+√ previous activation. The
+cross-attention module ϕi in Eq. 6 produces a score matrix ω i τ ⊤
+/
+d, whose (j, k)-entry is the
+i−1
+√
+⊤
+inner product ω i,j τ i−1,k / d between the j-th parameter token and the k-th previous-layer pseudoactivation token. Both operations therefore form one inner product per (output-neuron, input-neuron)
+17
+pair, between the parameters that produce
+the output neuron and the representation of the input
+√
+neuron’s activation. The factor of 1/ d is a normalization specific to attention that has no counterpart
+in a standard layer; it does not affect the structural correspondence.
+Non-linearity. A standard INR layer applies the activation function σ element-wise to Wi hi−1 ,
+producing hi = σ(Wi hi−1 ). The cross-attention module ϕi applies a row-wise softmax to the score
+matrix. Both operations introduce a non-linearity between the linear mixing and the next stage of the
+computation; the softmax differs from σ in its normalization (it produces a convex combination, σ
+does not) and in its row-wise rather than element-wise structure, but both serve the structural role of
+a non-linearity in the layer.
+Output-unit alignment. A standard INR layer satisfies an output-unit alignment property: the j-th
+component of hi is produced by the j-th row of Wi alone, and consequently the j-th output neuron
+inherits its identity from the j-th row. The cross-attention module ϕi inherits the same property from
+the row-wise tokenization of Sec. 3.3: the j-th output token of ϕi is produced by the j-th row of the
+score matrix and, after softmax, by the row-wise convex combination of τ i−1 that the j-th query
+token ω i,j specifies. The j-th query token is the encoding of the j-th row of Wi , so the j-th output
+token of ϕi is in one-to-one correspondence with the j-th output neuron of the target layer.
+Table 6: Component-by-component correspondence between a standard INR layer (Eq. 3) and the
+cross-attention module ϕi (Eq. 6) that realizes the forward block.
+Standard layer
+Linear mixing
+Non-linearity
+Output-unit alignment
+6.3
+Wi hi−1
+activation σ
+j-th row → j-th neuron
+Cross-attention module ϕi
+√
+ωi τ ⊤
+i−1 / d
+row-wise softmax
+j-th query → j-th output token
+Per-Module QKV Derivations for the Backward Block
+This section justifies the four output-representation claims that Sec. 3.4 uses to fix the QKV assignδ
+ments of the backward modules ψiτ , ψiω , ψi−1
+, ψi∇ by information-flow consistency. For each module,
+we identify the target-network quantity it surrogates, identify the representation that quantity’s output
+lives in, and read off the QKV assignment.
+Activation-Jacobian module ψiτ . The module surrogates the activation Jacobian ∂hi /∂hi−1 ,
+which appears in Eq. 4 as the linear map that transforms the layer-i loss-signal δi into the layer-(i − 1)
+loss-signal δi−1 = δi · ∂hi /∂hi−1 . The output of this contraction is in the layer-(i − 1) activation
+representation, since it is the gradient of L with respect to hi−1 . The activation-Jacobian token
+sequence J τi−1 that ψiτ produces therefore lives in this representation. Among the module’s two
+inputs ω i and τ i−1 , the sequence τ i−1 is the layer-(i − 1) pseudo-activation token sequence and
+already lives in the required representation, while ω i lives in the layer-i parameter representation. By
+information-flow consistency, V = K = τ i−1 and Q = ω i .
+Parameter-Jacobian module ψiω . The module surrogates the parameter Jacobian ∂hi /∂Wi , which
+appears in Eq. 4 as the linear map that transforms δi into the parameter gradient ∇Wi L = δi ·∂hi /∂Wi .
+The output of this contraction is in the layer-i parameter representation, since it is the gradient of
+ω
+L with respect to Wi . The parameter-Jacobian token sequence J ω
+i that ψi produces therefore lives
+in this representation. The module’s two inputs are again ω i and τ i−1 , but now ω i is the input that
+lives in the layer-i parameter representation. By information-flow consistency, V = K = ω i and
+Q = τ i−1 , the QKV roles are reversed relative to ψiτ even though the two inputs are the same.
+δ
+Loss-signal-propagation module ψi−1
+. The module realizes the chain-rule combination δi−1 =
+δi · ∂hi /∂hi−1 of Eq. 4, which produces the layer-(i − 1) loss-signal. The output token sequence
+δ i−1 therefore lives in the layer-(i − 1) activation representation. The module’s two inputs are δ i
+and J τi−1 . The sequence δ i lives in the layer-i activation representation; the sequence J τi−1 was just
+established to live in the layer-(i − 1) activation representation. By information-flow consistency,
+V = K = J τi−1 and Q = δ i .
+18
+Parameter-gradient module ψi∇ . The module realizes the chain-rule combination ∇Wi L =
+δi · ∂hi /∂Wi of Eq. 4, which produces the parameter gradient. The output token sequence ∇ωi L
+therefore lives in the layer-i parameter representation. The module’s two inputs are δ i and J ω
+i . The
+sequence δ i lives in the layer-i activation representation; the sequence J ω
+was
+just
+established
+to live
+i
+in the layer-i parameter representation. By information-flow consistency, V = K = J ω
+and
+Q
+= δi.
+i
+Summary. The four QKV assignments derived above are collected in Table 7 and match the
+color coding in Fig. 1. Each assignment follows from information-flow consistency once the output
+representation is identified from the target-network quantity the module surrogates; no modulespecific design choice enters beyond the identification of the output representation.
+Table 7: QKV assignments of the four backward modules, derived from information-flow consistency
+given the output representation each module’s target-network counterpart lives in.
+6.4
+Module
+Surrogate of
+Output representation
+V =K
+Q
+ψiτ
+ψiω
+δ
+ψi−1
+∇
+ψi
+∂hi /∂hi−1
+∂hi /∂Wi
+δi · ∂hi /∂hi−1
+δi · ∂hi /∂Wi
+layer-(i − 1) activation
+layer-i parameter
+layer-(i − 1) activation
+layer-i parameter
+τ i−1
+ωi
+J τi−1
+Jω
+i
+ωi
+τ i−1
+δi
+δi
+Per-Layer Encoder and Decoder
+The tokenization scheme of Sec. 3.3 introduces a per-layer encoder Encodei and a per-layer decoder
+Decodei for layer i of the target network. They sit at the two ends of the iterative module: Encodei
+converts each row of Wi into one parameter token to form ω i , and Decodei recovers each row at the
+end of the rollout (Eq. 10). This appendix specifies both.
+The encoder maps the j-th row of Wi to the j-th parameter token through an MLP, adds a learnable
+positional embedding pi,j ∈ Rd to distinguish the row identity, and applies layer normalization:
+
+
+(j,:) 
+(j,:) 
+ω i,j = Encodei Wi
+= LayerNorm MLPenc
+Wi
++ pi,j ,
+j = 1, . . . , ni . (17)
+i
+The decoder inverts this map row by row through layer normalization followed by an MLP:
+
+(j,:)
+Wi
+= Decodei (ω i,j ) = MLPdec
+LayerNorm(ω i,j ) ,
+j = 1, . . . , ni .
+i
+(18)
+Both MLPenc
+: Rni−1 → Rd and MLPdec
+: Rd → Rni−1 are shared across the ni rows of layer
+i
+i
+i, so each module’s parameter count is independent of ni ; the rows are distinguished only by the
+positional embeddings pi,1 , . . . , pi,ni , which contribute a term that scales linearly in ni rather than
+quadratically.
+6.5
+Initialization Sub-modules
+The full hypernetwork HΩ specified in Sec. 3.5 requires three initial token sequences for the iterative
+module of Sec. 3.4 to be unrolled: the pseudo-activation τ 0 that seeds the forward chain at the
+input side of every iteration, the loss-signal δ tL that seeds the backward block at the output side of
+iteration t, and the parameter token sequence ω 0i at each layer i that seeds the parameter-token rollout
+of Eq. 9. The three sub-modules differ in when they are evaluated: τ 0 depends only on zζ and is
+computed once at the start of the rollout, δ tL depends on the layer-L pseudo-activation τ tL and is
+therefore re-evaluated at every iteration t, and ω 0i is consumed only at t = 0 and overwritten by the
+rollout’s update rule at every subsequent iteration. This appendix specifies the three sub-modules
+that produce them. All three take the conditioning input zζ as input and emit token sequences in the
+format expected by the iterative module.
+6.5.1
+Pseudo-activation Initialization τ 0
+The pseudo-activation tokens τ 0 ∈ Rn0 ×d play the role at the input of the forward chain that the
+input coordinate x plays in the target INR’s forward pass (Eq. 3). They are produced by a sequence
+of n0 learnable query tokens Qτ ∈ Rn0 ×d cross-attending to zζ :
+
+τ 0 = CrossAttnτ Qτ , zζ , zζ ∈ Rn0 ×d ,
+(19)
+19
+shown as the leftmost CA block in Fig. 1. The query tokens supply the row count n0 — the number
+of input neurons of the target INR — and absorb task-specific content from zζ through the crossattention’s keys and values. The same τ 0 is reused as the input to ϕ1 at every iteration t, since the
+construction depends only on zζ .
+6.5.2
+Loss-signal Initialization δ tL
+The loss-signal tokens δ tL ∈ RnL ×d play the role at the output of the backward block that the outputlayer loss-signal δL = ∂L/∂hL plays in the target INR’s backward pass. At the target network, δL
+depends on the prediction hL and on the supervision target through the reconstruction loss L. The
+hypernetwork mirrors this dependence by feeding the δ tL sub-module with two inputs that carry the
+same two information sources in token form: the pseudo-activation τ tL , which is the prediction-side
+analogue at iteration t, and the conditioning input zζ , which is the signal-side analogue and carries
+the supervision target through the upstream encoder that produces zζ from ζ. The two inputs are
+concatenated along the token axis, and a sequence of nL learnable query tokens Qδ ∈ RnL ×d
+cross-attends to the concatenated sequence:
+
+
+
+δ tL = CrossAttnδ Qδ , C t , C t ∈ RnL ×d ,
+C t = τ tL ; zζ ,
+(20)
+shown as the concat-plus-CA block on the right of Fig. 1. The query tokens supply the row count
+nL to match τ tL token-by-token, and absorb both prediction-side and signal-side content from the
+concatenated keys and values. Unlike τ 0 , this sub-module is re-evaluated at every iteration t because
+τ tL changes between iterations as the parameter tokens are refined.
+6.5.3
+Parameter Token Initialization ω 0i
+The parameter token sequence ω 0i ∈ Rni ×d at each layer i seeds the parameter-token rollout of Eq. 9.
+For each layer i, a sequence of ni learnable query tokens Qi ∈ Rni ×d cross-attends to zζ :
+
+ω 0i = CrossAttni Qi , zζ , zζ ∈ Rni ×d .
+(21)
+The query tokens supply the row count ni — the number of output neurons of layer i — and absorb
+task-specific content from zζ through the keys and values. Each layer has its own cross-attention
+module and its own query tokens, so layer-specific initialization patterns are stored in the queries and
+the cross-attention’s projections, while task-specific information enters uniformly through zζ .
+This design contrasts with HyPoGen [8], which initializes all signals from a shared, signalindependent parameter vector θ0 and relies on the rollout alone to introduce signal dependence;
+tying ω 0i to zζ at iteration zero shortens the rollout the hypernetwork must perform from a random
+starting point to a task-conditioned one.
+6.6
+Adaptive Scaling for Initialization-Sensitive Target Networks
+The hypernetwork HΩ controls the target-INR weights end-to-end: at every iteration t, including
+t = 0, the layer-i weight matrix is the decoded parameter token sequence as specified in Eq. 10, and
+the target INR is evaluated on whatever weights the hypernetwork produces. For target architectures
+whose stability is robust to the absolute scale of their weights, this end-to-end control raises no further
+issue. For target architectures with strict initialization requirements, however, the hypernetwork must
+additionally guarantee that the t = 0 weight matrix Wi0 lies within the architecture’s safe range, since
+a Wi0 that falls outside this range produces saturated activations or vanishing gradients at the very
+first iteration and prevents the rollout from being trained at all.
+SIREN [1] is the canonical such case. SIREN replaces the standard non-linearity σ in Eq. 3 with
+the periodic activation sin(Ω·), where Ω is a frequency hyperparameter, and is sensitive to weight
+initialization
+p in a way standard ReLU MLPs are not: hidden-layer weights are required to lie within
+the bound 6/ni−1 / Ω, which keeps the sine pre-activations within their non-saturated regime and
+the gradients well-conditioned through depth. The per-layer decoder of Sec. 3.3 maps each parameter
+token to its corresponding weight row, a representation-level transformation that is shared across
+target architectures and is independent of any one architecture’s initialization scheme. Architecturespecific constraints such as SIREN’s bound are therefore handled by a separate sub-module, dedicated
+to bridging the decoded weights and the target architecture’s safe range.
+20
+Concretely, we introduce a per-layer adaptive scaling sub-module for SIREN-style targets. A learnable
+(i)
+per-element scaling matrix SW ∈ Rni ×ni−1 is initialized from U(−βi , +βi ) with the bound
+s
+p
+6/ni−1
+vartarget (i)
+ ,
+βi = sζ (i) ·
+(22)
+,
+sζ (i) =
+Ω
+var Wi0
+where sζ (i) is a variance-matching factor that aligns the empirical variance of the decoded weight
+Wi0 with the target variance vartarget (i) implied by SIREN’s safe bound, deriving the multiplier
+from the target architecture’s own initialization scheme rather than fixing it by hand. The effective
+layer-i weight matrix that the target INR is evaluated with becomes
+fi = S (i) ⊙ Wi ,
+W
+W
+(23)
+(i)
+with ⊙ the element-wise product, and SW is optimized jointly with the rest of HΩ . The scaling
+sub-module is required only for target architectures with strict initialization constraints; for target
+networks without such constraints it can be omitted, and the hypernetwork’s end-to-end control of
+the decoded weights is then sufficient on its own.
+Necessity of adaptive scaling. We verify that the adaptive scaling sub-module is necessary on the
+(i)
+two SIREN-based settings of our experiments by removing SW and retraining HΩ end-to-end with
+all other components held fixed. Reconstruction PSNR drops from 27.7 to 11.8 on CelebA-HQ and
+from 49.3 to 8.6 on ERA5, the latter a complete collapse: without the scaling correction the decoded
+Wi0 falls outside the SIREN-safe regime at iteration zero, the periodic activations saturate, and the
+rollout receives no useful training signal.
+Adaptive scaling restores trainability of LDMI across widths. A complementary line of evidence
+comes from porting our adaptive scaling sub-module onto a different hypernetwork that targets SIREN
+INRs. Using the width-scaling setting of Fig. 4b (CelebA-HQ at batch size 64, target-INR width
+(i)
+swept from 128 to 1024), we compare the original LDMI [5] with an LDMI variant in which SW
+from Eq. 23 is inserted in front of each decoded SIREN weight matrix and trained jointly with the
+rest of the network, all other components held fixed. Original LDMI trains successfully at widths 128
+and 768, but its decoded Wi0 falls outside the SIREN-safe regime at widths 384, 512, and 1024 and
+(i)
+the run collapses, the same failure mode observed when removing SW from our own hypernetwork.
+With our adaptive scaling sub-module attached, LDMI trains stably at every width in the sweep, and
+PSNR rises monotonically from 20.4 at width 128 to 26.1 at width 1024. The result confirms that
+the bound of Eq. 22 is not specific to our hypernetwork architecture: it addresses an initialization
+constraint imposed by the SIREN target INR that any hypernetwork decoding SIREN weights must
+satisfy, and once the constraint is satisfied the unstable widths become trainable.
+Table 8: Width-scaling stability of LDMI with and without our adaptive scaling sub-module on
+CelebA-HQ at batch size 64, with SIREN as the target INR. PSNR (dB) is reported; “–” marks runs
+that diverge at iteration zero because the decoded Wi0 exits the SIREN-safe regime. The original
+(i)
+LDMI fails on three of the five widths in the sweep, while LDMI augmented with SW from Eq. 23
+trains across the full range.
+6.7
+Target-INR width
+128
+384
+512
+768
+1024
+LDMI (original)
+LDMI + Adaptive Scaling
+22.1
+20.4
+–
+22.8
+–
+25.2
+25.3
+25.3
+–
+26.1
+Step-Size Sub-Module
+The refinement update of Eq. 9 multiplies the parameter-gradient tokens by a scalar step size λti ,
+which the main text introduces as a sub-module of the hypernetwork that takes zζ as input. This
+appendix specifies that sub-module. We drop the iteration superscript t; the construction repeats
+identically at every iteration.
+Eq. 9 unrolls test-time optimization into T feed-forward steps, but unlike standard gradient descent
+the hypernetwork is amortized over signals: different ζ traverse different optimization trajectories,
+21
+and the step size that works for one signal does not work for another (high-frequency signals require
+smaller steps, smoother signals can take larger steps). A fixed scalar would underfit some signals and
+oscillate on others. We therefore predict λ per-signal and per-iteration, from inputs that are available
+at the corresponding point in the rollout.
+By analogy with the classical picture, a good step size depends on the geometry of the task (losssurface curvature, anisotropy) and the current iterate’s location in parameter space. We supply the
+sub-module with one input for each: zζ encodes the per-signal conditioning that determines the task
+geometry, and ω i encodes the current parameter-token state of the layer being updated.
+The sub-module concatenates zζ and ω i along the token axis, applies self-attention to the joint
+sequence, and reduces the output to a scalar through two MLPs:
+
+
+
+λi = MLPλ,2 vec MLPλ,1 (ai ) ,
+ai = SelfAttn [zζ ; ω i ] .
+(24)
+Self-attention lets every zζ token attend to every ω i token and vice versa, so the predicted step size is
+informed jointly by the conditioning signal and the current iterate.
+6.8
+Experimental Details
+6.8.1
+Baseline Methods
+We compare our approach against six baselines, which we organize into two groups based on whether
+their hypernetwork architecture is optimization-oriented (Sec. 3.1). HyPoGen is the only prior
+work whose architecture mirrors the structure of test-time optimization, and our method belongs
+to the same group. The remaining five baselines—LDMI, Trans-INR, GINR-IPC, VaMoH, and
+HyperDiffusion—generate INR parameters without such mirroring, through single-pass mappings,
+modulation, variational inference, or weight-space diffusion.
+Optimization-oriented baseline. HyPoGen [8] is the immediate predecessor of our method and
+the only prior work whose hypernetwork architecture is explicitly biased toward an optimization
+process. Originally proposed for generalizable policy generation in robot manipulation, HyPoGen
+synthesizes target-network parameters from a task specification by approximating an optimization
+process executed over a finite number of steps in a compressed latent space, with each step instantiated
+by MLP sub-modules that follow the chain-rule structure of the forward and backward computation.
+We adopt its optimization-oriented principle as our starting point and replace the MLP body with
+attention to overcome the quartic-in-width scalability barrier identified in Sec. 3.1.
+Non-optimization-oriented baselines. LDMI [5] extends latent diffusion models to INR generation by replacing the standard convolutional decoder with a Transformer-based hyper-decoder that
+produces INR parameters from latent variables in a single-pass mapping. As a strong attention-based
+hypernetwork without an optimization-oriented design, LDMI is the direct counterpart for isolating
+the contribution of the optimization-oriented principle in our method.
+Trans-INR [4] uses a Transformer as a meta-learner to produce the entire set of INR weights from
+input observations through a set-to-set mapping. Although its design is motivated by gradient-based
+meta-learning, the resulting architecture predicts the parameters in a single forward pass without
+explicitly mirroring the steps of test-time optimization. We include it as an early Transformer-based
+hypernetwork baseline on the Pre-trained NeRF setting.
+GINR-IPC [45] takes a different approach to amortization: instead of generating the full INR
+weights, it modulates only the weights of an early MLP layer of a coordinate-based network as an
+instance-specific pattern, while the remaining layers learn shared pattern-composition rules across
+instances. By restricting weight generation to a low-dimensional modulation, GINR-IPC achieves
+strong generalization across images, audio, and 3D objects, and we include it as a representative
+modulation-based hypernetwork baseline on Pre-trained NeRF.
+VaMoH [6] couples INR-based variational autoencoders with a mixture of hypernetworks, using a
+normalizing flow as the prior over the latent space, in order to learn distributions over continuous
+functions. We include it as a representative variational baseline for function-space generative modeling
+on the 2D datasets and ShapeNet Chairs.
+22
+HyperDiffusion [7] casts INR generation as a generative-modeling problem in weight space. It first
+overfits a separate MLP to each data instance to obtain a dataset of pre-trained INR weights, and
+then trains a Transformer diffusion model directly on these weights to model their distribution. The
+original method is unconditional and was demonstrated on 3D shapes and 4D mesh animations. We
+include HyperDiffusion as a baseline only on the Pre-trained NeRF [64] dataset, because it is the
+only dataset in our experimental setup that provides a collection of pre-trained INR weights—one
+individually optimized NeRF per object—which is a prerequisite for HyperDiffusion’s weight-space
+diffusion process. The other four datasets (CelebA-HQ, ImageNet, ERA5, and ShapeNet Chairs)
+only provide raw signals (images, climate fields, or occupancy grids), and obtaining a per-instance
+INR weight dataset on them would require running the very test-time optimization procedure that
+hypernetwork-based INR generation aims to amortize away in the first place, defeating the purpose
+of the comparison. To enable a fair comparison under our setup, we adapt HyperDiffusion to
+the conditional setting by employing a DINO encoder [66] to provide image-based conditioning
+signals, and instantiate it under two of our three supervision settings as follows. Under weights
+only supervision, we recover HyperDiffusion’s original training scheme: the diffusion model is
+trained to denoise toward the ground-truth NeRF weights. Under weights & images supervision, we
+additionally render novel views from the generated weights using the target NeRF and add an image
+reconstruction loss against the ground-truth views, on top of the original weight-supervised diffusion
+objective. The images only supervision setting is fundamentally inapplicable to HyperDiffusion: its
+training objective requires ground-truth weights as the diffusion target, and removing them leaves the
+diffusion process without any signal to define what the model should denoise toward. We therefore
+report “N/A” for HyperDiffusion under the images-only setting in Table 2.
+6.8.2
+Implementation Details
+Training Configuration All experiments were conducted on NVIDIA H800 GPUs with mixed
+precision training. We employ the Adam optimizer with β1 = 0.9, β2 = 0.999, and a fixed learning
+rate of 5 × 10−5 across all datasets without learning rate scheduling.
+Architecture Specifications Our hypernetwork architecture scales with dataset complexity, as
+shown in Table 9. The task tokenizer dimension and hidden dimensions are adjusted based on the
+signal complexity: simpler datasets like ShapeNet Chairs use 64-dimensional representations, while
+complex datasets like Pre-trained NeRF require 768 dimensions.
+Table 9: Model hyperparameter across different datasets.
+CelebA-HQ 64×64
+ImageNet
+ERA5
+Chairs
+Pre-trained NeRF
+Learning rate
+Optimizer
+Mini-batch size
+Task Tokenizer dim
+Each Block Hidden dim
+Transformer layers
+Token len
+5e-5
+Adam
+64
+128
+128
+1
+384,257,257,257,4
+5e-5
+Adam
+128
+256
+768
+1
+384,257,257,257,4
+5e-5
+Adam
+128
+128
+128
+1
+342,257,257,257,2
+5e-5
+Adam
+32
+64
+64
+1
+171,129,2
+5e-5
+Adam
+96
+768
+768
+1
+64,64,64,16
+INR type
+INR layers
+INR hidden dim
+INR Ω / encode frequency
+SIREN
+5
+256
+30
+SIREN
+5
+256
+30
+SIREN
+5
+256
+30
+SIREN
+3
+128
+30
+NeRF
+3
+64
+24
+6.8.3
+Encoder Architectures
+For each dataset, the encoder maps an input signal ζ to its conditioning input zζ , from which the
+hypernetwork generates the target INR parameters θζ . The encoder is shared across all compared
+methods on the same dataset. We follow the encoder choices of LDMI [5]: a 2D convolutional
+VAE for CelebA-HQ and ERA5, a pre-trained and frozen VQ-VAE [67] for ImageNet, and a 3D
+convolutional VAE for ShapeNet Chairs. For Pre-trained NeRF, we use a DINO ViT-B/16 encoder [66]
+with per-view camera-pose conditioning injected through DiT-style adaLN-Zero modulation [68]; the
+encoder is initialized from the public self-supervised DINO checkpoint and fine-tuned end-to-end on
+23
+N =6 conditional views per object, whose token sequences are concatenated to form the conditioning
+input. Per-dataset specifications are summarized in Table 10.
+Table 10: Encoder used for each dataset.
+6.8.4
+Dataset
+Encoder
+CelebA-HQ
+ERA5
+ImageNet
+ShapeNet Chairs
+Pre-trained NeRF
+2D Conv VAE
+2D Conv VAE
+VQ-VAE (pre-trained, frozen)
+3D Conv VAE
+DINO ViT-B/16 + adaLN-Zero pose cond.
+Loss Function
+For CelebA-HQ, ImageNet, ERA5, and ShapeNet Chairs, we follow the training losses of LDMI. For
+Pre-trained NeRF, we use L1 losses on images and weights.
+Notation. N denotes the number of samples per mini-batch (for losses computed over a patchdiscriminator’s output, N is the total number of patch positions across the batch). The hyperparameters λkl , λdisc , λcodebook , λperceptual , λweight , and λimg scale the corresponding loss terms. The
+reconstruction loss Lrec defined here is the per-instance loss L used in Section 3.2 for the chain-rule
+derivation; the dataset-level training objective Ltotal is its sum (with KL/adversarial/codebook terms)
+over a mini-batch. To avoid clashes with the activation σ used in Eq. 3, we write the likelihood
+variance as s2 and the sigmoid function as sig(·).
+For the GAN-trained datasets (CelebA-HQ and ImageNet), we additionally use an adaptive discriminator weight β and a warmup gate γ defined as
+
+
+∥∇θL Lrec ∥
+4
+β = λdisc · clip
+,
+0,
+10
+,
+γ = 1[global_step ≥ threshold] ,
+(25)
+∥∇θL Lg ∥ + 10−4
+where θL denotes the parameters of the last decoder layer [69]. We write Weightadj := γ · β for the
+combined weight applied to the generator’s adversarial loss; the discriminator is gated by γ alone.
+CelebA-HQ.
+For the generator,
+Ltotal = Lrec + λkl · Lkl + Weightadj · Lhinge
+.
+(26)
+g
+The reconstruction loss is a per-pixel weighted Gaussian negative log-likelihood (with learned
+variance) whose numerator combines pixel and perceptual terms,
+
+
+N
+|xi − x̂i | + λperceptual · LPIPS(xi , x̂i )
+1 X
+2
+Lrec =
+αi ·
++ log s ,
+(27)
+N i=1
+exp(log s2 )
+between the real input image xi and the reconstruction x̂i , where s2 is the (learned) likelihood
+variance and αi is the per-sample weight. The KL divergence loss is
+N
+Lkl =
+1 X
+KL(q(zi ) ∥ p(zi )) ,
+N i=1
+(28)
+between the posterior q(zi ) and prior p(zi ) of the latent zi . The generator hinge loss is
+N
+Lhinge
+=−
+g
+1 X
+logits_fakei ,
+N i=1
+(29)
+where logits_fakei is the discriminator’s pre-sigmoid logit on the reconstruction x̂i . For the discriminator,
+
+Ldiscriminator = γ · Lhinge
+,
+Lhinge
+= 12 Lreal + Lfake ,
+(30)
+d
+d
+PN
+PN
+1
+1
+with Lreal = N i=1 max(0, 1 − logits_reali ) and Lfake = N i=1 max(0, 1 + logits_fakei ), and
+logits_reali , logits_fakei the discriminator’s pre-sigmoid logits on xi and x̂i . The discriminator
+update is gated only by the warmup indicator γ; neither λdisc nor β is applied here.
+24
+ImageNet. The total loss comprises an autoencoder loss and a discriminator loss. The autoencoder
+loss combines reconstruction, codebook, and adversarial terms,
+Lautoencoder = Lrec + λcodebook · Lcodebook + Weightadj · Lhinge
+.
+g
+(31)
+The reconstruction loss combines pixel-wise and perceptual terms,
+Lrec = Lpixel + λperceptual · Lperceptual ,
+(32)
+with Lpixel = ∥x − y∥1 the L1 pixel loss between the original image x and the reconstruction y,
+and Lperceptual = LPIPS(x, y) the LPIPS distance. The codebook loss regularizes the discrete latent
+space,
+Lcodebook = ∥ze − e∥22 ,
+(33)
+where ze is the encoder’s continuous latent and e is its nearest codebook entry. The generator hinge
+loss Lhinge
+is defined as in the CelebA-HQ paragraph above. The discriminator loss is
+g
+Ldiscriminator = γ · Lhinge
+,
+d
+(34)
+with the hinge form Lhinge
+= 12 (Lreal + Lfake ) identical to the CelebA-HQ definition. As in the
+d
+CelebA-HQ case, the discriminator update is gated only by γ.
+ERA5.
+N
+Ltotal = Lrec + λkl · Lkl ,
+Lrec =
+1 X
+N i=1
+
+
+|xi − x̂i |
+2
++
+log
+s
+,
+exp(log s2 )
+(35)
+where xi and x̂i are the original and reconstructed temperature fields, s2 is the (learned) likelihood
+variance, and Lkl is the KL divergence defined above. ERA5 uses neither per-sample weighting nor a
+perceptual term.
+ShapeNet Chairs.
+Ltotal = Lrec + λkl · Lkl ,
+(36)
+with the per-voxel binary cross-entropy reconstruction loss
+Lrec = −
+N
+
+1 X
+αi · xi log sig(ℓi ) + (1 − xi ) log 1 − sig(ℓi ) ,
+N i=1
+(37)
+where xi ∈ {0, 1} is the binary occupancy of voxel i, ℓi is the predicted logit, and sig(·) is the
+sigmoid function. The factor αi is an optional per-voxel weight that can be supplied to compensate
+for the imbalance between occupied and empty voxels; in our default ShapeNet configuration no such
+weight is passed and αi ≡ 1.
+Pre-trained NeRF.
+Ltotal = λweight · Lweight + λimg · Limg .
+(38)
+The weight loss is the L1 distance between the predicted and ground-truth NeRF parameters,
+N
+Lweight =
+1 X pred
+θ
+− θigt 1 ,
+N i=1 i
+(39)
+and the image loss is the L1 distance between rendered and ground-truth novel-view RGB,
+N
+Limg =
+1 X
+ĉi − cgt
+i 1,
+N i=1
+(40)
+where θipred and θigt are the hypernetwork-predicted and ground-truth NeRF weight vectors of the
+i-th object, and ĉi and cgt
+i are the rendered and ground-truth RGB at the corresponding novel views.
+For weight-only supervision, λweight = 1 and λimg = 0; for image-only supervision, λweight = 0 and
+λimg = 1; for combined supervision, λweight = 0.1 and λimg = 1.
+25
+Figure 5: Additional visual comparison on CelebA-HQ.
+Figure 6: Additional visual comparison on ERA5.
+6.8.5
+Additional Qualitative results
+We provide additional visual comparisons on all five datasets: CelebA-HQ (Figure 5), ERA5 (Figure 6), ImageNet (Figure 7), ShapeNet Chairs (Figure 8), and Pre-trained NeRF (Figure 9). In each
+figure, rows from top to bottom correspond to HyPoGen, LDMI, Ours, and the ground truth (GT),
+while columns show different samples. Across all datasets, our method produces reconstructions that
+most closely match the ground truth.
+6.8.6
+Additional Quantitative Results
+NeRF-specific baselines. We further compare against two NeRF-dedicated approaches, TransINR [4] and GINR-IPC [45], on the Pre-trained NeRF dataset (Table 11). Our method outperforms
+both across all three supervision settings.
+LPIPS on ImageNet. For completeness, we report LPIPS on ImageNet, which was omitted from
+Table 1 due to space constraints: VAMoH 0.4128, HyPoGen 0.6141, LDMI 0.1468, and Ours 0.1636.
+LDMI achieves slightly lower LPIPS than our method on this dataset, while our method consistently
+outperforms all baselines on PSNR and SSIM.
+6.9
+Additional Ablations
+Forward chain. w/o Forward Chain removes the recursive application of ϕi along i = 1, . . . , L
+and replaces the pseudo-activation tokens τ i with learnable token sequences that do not depend on
+τ i−1 , while keeping the backward block, the rollout depth T , and the parameter count comparable
+(Table 12). PSNR drops by 2.8 / 4.4 / 3.2 dB. The drop is the cost of removing the token-space
+26
+Figure 7: Additional visual comparison on ImageNet.
+analogue of Eq. 3: when τ i no longer carries the layer-wise activation history that ϕi would have
+produced from τ i−1 and ω i , the backward block has to compute Jacobians and parameter gradients
+against tokens that no longer represent the activations they are meant to surrogate.
+Backward block decomposition. w/o Backward Structure replaces the four role-specific backδ
+ward modules of Section 3.4 (ψiτ , ψiω , ψi−1
+, and ψi∇ ) with four identical ∆ω-generating crossattentions stacked sequentially, matched in parameter count (Table 12). PSNR drops by 3.3 / 4.8 /
+3.6 dB, showing that what drives the backward block’s contribution is not raw attention capacity but
+27
+Figure 8: Additional visual comparison on ShapeNet Chairs.
+the chain-rule decomposition of one optimization step into the four quantities of Eqs. 7–8. Removing
+the decomposition removes the structure that the optimization-oriented principle requires.
+28
+Figure 9: Additional visual comparison on Pre-trained NeRF.
+29
+Table 11: Additional NeRF-specific baselines on the Pre-trained NeRF dataset under three supervision
+settings. Our method outperforms both Trans-INR and GINR-IPC across all settings.
+Supervision
+Metric
+Trans-INR
+GINR-IPC
+Ours
+Weights only
+PSNR ↑
+16.5
+17.1
+22.0
+Images only
+PSNR ↑
+21.9
+26.1
+28.8
+Weights & Images
+PSNR ↑
+SSIM ↑
+LPIPS ↓
+16.6
+0.8659
+0.2618
+18.2
+0.8899
+0.1855
+27.8
+0.948
+0.0742
+Number of refinement steps T . Single-Step Rollout (T =1) reduces the iterative module of
+Section 3.5 from three refinement steps to one, so the hypernetwork emits the target weights after a
+single forward–backward pass over the target network rather than three. PSNR drops by 0.3 / 0.8
+/ 1.1 dB on CelebA-HQ / ImageNet / NeRF (Table 13), with the drop growing with the size and
+diversity of the dataset. The pattern is consistent with the role of T in the rollout of Eq. 9: each
+refinement step applies one parameter-token update, and a single step is enough on simpler datasets
+but leaves residual error on harder ones, where the cumulative effect of multiple updates becomes
+necessary to reach the final weights. The improvements from T =1 to T =3 are smaller than the gaps
+caused by the structural ablations of Section 4.4, which we view as further evidence that the structural
+choices, rather than the rollout depth, are what drive our method’s accuracy.
+Table 12: Ablations on the structural blocks of the iterative module of Sec. 3.4. Each variant disables
+one structural block—the forward chain, the role-specific backward decomposition, while keeping all
+other components and total compute matched to the full model. PSNR (↑) on CelebA-HQ, ImageNet,
+and Pre-trained NeRF (Weights & Images).
+CelebA-HQ
+ImageNet
+NeRF
+Variant
+Params PSNR Params PSNR Params PSNR
+Full model
+w/o Forward module
+w/o Backward module
+41.2
+33.1
+38.4
+27.7
+24.9
+24.4
+124.5
+101.2
+110.1
+22.9
+18.5
+18.1
+482.5
+441.9
+456.8
+27.8
+24.6
+24.2
+Table 13: Ablations on the structural blocks of the iterative module of Sec. 3.4. PSNR (↑) on
+CelebA-HQ, ImageNet, and Pre-trained NeRF (Weights & Images).
+Variant
+6.10
+CelebA-HQ
+ImageNet
+NeRF
+Ours (Full, T =3)
+27.7
+22.9
+27.8
+Single Layer Optimization (T =1)
+27.4
+22.1
+26.7
+Stability Across Random Seeds
+To assess robustness with respect to random initialization, we evaluate our method across multiple
+random seeds on three datasets that span the diversity of our experimental setup: Pre-trained NeRF
+(3D radiance fields), CelebA-HQ (2D natural images), and ERA5 (2D climate data). Table 14 reports
+PSNR for five different seeds, along with mean and standard deviation. The variability captured
+corresponds to random-initialization differences while keeping all other experimental conditions
+fixed.
+Our method exhibits strong consistency across all three datasets. On Pre-trained NeRF, PSNR remains
+within 27.7–27.8 dB (mean: 27.76 ± 0.05). On CelebA-HQ, the standard deviation is 0.10 dB. On
+ERA5, PSNR ranges from 48.9 to 49.5 dB (mean: 49.26 ± 0.23). The observed standard deviations
+(0.05–0.23 dB) are an order of magnitude smaller than the gaps between our method and the baselines
+reported in Tables 1 and 2, indicating that the improvements are not attributable to seed variance.
+30
+Table 14: PSNR stability across random seeds on multiple datasets. Each row reports our method’s
+PSNR under five independent training runs that differ only in the random seed used for initialization,
+together with the mean and standard deviation. NeRF results are reported under the Weights & Images
+supervision setting.
+Dataset
+Pre-trained NeRF
+CelebA-HQ
+ERA5
+Seed 444 Seed 555 Seed 777 Seed 888 Seed 999
+27.7
+27.8
+48.9
+27.8
+27.7
+49.3
+27.7
+27.7
+49.4
+27.8
+27.5
+49.2
+27.8
+27.6
+49.5
+Mean ± Std
+27.76 ± 0.05
+27.66 ± 0.10
+49.26 ± 0.23
+Table 15: Efficiency comparison (batch size: 16) under two practical engineering strategies for scaling
+to wider or deeper target networks. NeRF results are reported under the Images only supervision
+setting.
+ImageNet
+Metric
+PSNR (dB)
+Infer Time @ b=16 (ms)
+Params (M)
+Token Comp.
+22.7
+54.1
+132.82
+Layer Fus.
+22.6
+41.2
+99.43
+Pre-trained NeRF
+Ours
+22.9
+58.5
+124.5
+Token Comp.
+†
+29.0
+2098
+484.39
+Layer Fus.
+†
+29.2
+2135
+491.43
+Ours
+28.8
+2018
+482.5
+† Uses a larger target network than the baseline, so PSNR is not directly comparable. For ImageNet, all methods use the same
+target network (5×256). For Pre-trained NeRF, the two variants use larger target networks: Token Comp. uses 3×128, Layer
+Fus. uses 6×64.
+6.11
+Engineering Strategies for Scalability
+We explore two simple strategies to mitigate the depth-linear and attention-quadratic cost factors
+of Appendix 6.12. Token Compression (n=2) merges every n adjacent parameter tokens after the
+row-wise tokenization of Sec. 3.3 into a single token, halving the attention sequence length (from
+ni to ni /n); the target network’s width is unchanged, but each cross-attention module operates
+on a shorter sequence, addressing wider target networks. Layer Fusion (m=2) groups every m
+consecutive target-network layers and lets each group share a single set of forward/backward modules
+(the five cross-attentions of Sec. 3.4); the target network’s depth is unchanged, but the hypernetwork
+now instantiates only ⌈L/m⌉ rather than L such module sets, addressing deeper target networks. We
+evaluate both strategies on ImageNet and Pre-trained NeRF in Table 15.
+On ImageNet, all three configurations share the same target network (5×256 SIREN), so the comparison is direct: Token Compression and Layer Fusion reduce inference time at batch size 16 by 8%
+(58.5 → 54.1 ms) and 30% (58.5 → 41.2 ms) respectively, Layer Fusion also cuts parameter count
+by 20% (124.5M → 99.4M), and PSNR drops by less than 0.3 dB.
+On Pre-trained NeRF (under the Images only supervision setting), the two variants intentionally
+use larger target networks than the baseline (Token Comp. 3×128, Layer Fus. 6×64), so PSNR
+is not directly comparable (†). The relevant question is how much these larger targets inflate the
+hypernetwork’s cost: inference time rises by only 4–6% and parameter count by under 2%, while
+PSNR stays within 0.4 dB of the baseline. Together with the ImageNet result, this shows the two
+strategies either reduce cost at fixed target size or absorb larger targets at near-flat cost.
+6.12
+Limitations
+We discuss limitations of our method along three axes.
+Per-instance inference latency. Our forward and backward blocks are realized as stacks of crossattention modules, each of which carries non-trivial constant-factor cost relative to a single MLP
+layer. Although Table 3 shows that our method matches or improves on HyPoGen and LDMI in
+parameter count and GPU memory at batch size 16, single-instance inference (batch size 1) carries
+higher latency than the MLP-based HyPoGen on the smaller benchmarks.
+31
+Depth and width scaling of the iterative module. Our parameter-count derivation in Appendix 6.1
+establishes that the cost of one refinement step is independent of target-network width, but it is
+linear in the number of target-network layers L, and the attention sub-modules are quadratic in
+their sequence length. For target networks substantially deeper or wider than the 3–5 layer SIRENs
+and NeRFs evaluated in this work, the depth-linear and attention-quadratic factors would dominate
+the iterative module’s cost. We discuss two simple engineering strategies that mitigate this cost in
+Appendix 6.11.
+Scope of statistical evaluation. We report multi-seed stability on three of the five datasets (Appendix 6.10). Running the full multi-seed protocol on all five datasets and all six baselines was
+beyond our compute budget, and we therefore cannot report mean ± std for every cell of Tables 1–2.
+The seed-to-seed standard deviations we do measure (0.05–0.23 dB) are an order of magnitude
+smaller than the gaps between our method and the baselines, so we expect this restriction not to affect
+our conclusions, but a fully seeded benchmark across all configurations remains future work.
+6.13
+Asset Licenses and Attribution
+We use the following datasets and baseline implementations. All assets are used in accordance with
+their respective licenses and terms of use.
+Datasets.
+• CelebA-HQ [60], derived from CelebA [59]. Released for non-commercial research use
+under the original CelebA terms.
+• ImageNet [61]. Released for non-commercial research use under the ImageNet Terms of
+Access.
+• ERA5 [62]. Released by the Copernicus Climate Change Service (C3S) under the Copernicus Licence; downloaded from the Copernicus Climate Data Store.
+• ShapeNet Chairs [63]. Released for non-commercial research use under the ShapeNet
+Terms of Use.
+• Pre-trained NeRF dataset [64]. Used under the license stated by the original release.
+Baseline implementations. We compare with HyPoGen [8], LDMI [5], VaMoH [6], Trans-INR [4],
+GINR-IPC [45], and HyperDiffusion [7]. We use the official implementations where available,
+under the licenses specified by their authors. Encoder backbones for the conditioning networks of
+Appendix 6.8.3 are used under their respective public licenses.
+6.14
+Broader Impacts
+This research develops a hypernetwork architecture for generating Implicit Neural Representations and
+does not involve human subjects, animal experiments, or sensitive data collection. All experiments use
+publicly available benchmark datasets (CelebA-HQ, ImageNet, ERA5, ShapeNet Chairs, Pre-trained
+NeRF) under their original licenses; no privacy or ethical issues arise from data usage.
+The proposed methodology advances fundamental research in neural representation learning. We see
+two classes of broader impact worth noting.
+Positive impacts. Our method reduces the parameter count of the hypernetwork’s core body relative
+to MLP-based predecessors by a factor that scales with target-network width (Appendix 6.1), and
+reduces inference-time GPU memory on the largest benchmark by 5–6× (Table 3). For downstream
+applications such as 3D reconstruction, neural rendering, and scientific signal modeling that rely on
+hypernetwork-generated INRs, this lowers the compute and memory barrier and makes such tools
+more accessible to researchers and practitioners with limited hardware.
+Potential negative impacts. As with most generative-modeling research, improvements in neuralfield generation could in principle be combined with other systems to produce synthetic visual content.
+Our work focuses on the architecture for parameter generation rather than on photorealistic media
+synthesis, and we do not foresee a direct path from our contribution to harmful applications. The
+32
+CelebA-HQ dataset contains images of human faces; we use it only as a reconstruction-quality
+benchmark and do not train any identification, attribution, or generation model targeting specific
+individuals.
+6.15
+Use of Large Language Models
+Large language models were used in this work only as auxiliary writing aids, specifically for surfacelevel revisions to phrasing and grammar. They were not used to design the method, derive results,
+run experiments, or generate any scientific content. All ideas, derivations, experimental designs, and
+conclusions are the authors’ own intellectual contributions, and the use of LLMs does not affect the
+methodology, scientific rigor, or originality of the research.
+33

@@ -1,0 +1,762 @@
+TextureCraft: An open-source, 3D texture painting workflow written from scratch in pure Rust - Texture sets can composite in the background by Sysex89 · Pull Request #213 · storytold/texturecraft
+
+Texture sets can composite in the background by Sysex89 · Pull Request #213 · storytold/texturecraft · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+Sysex89
+commented
+Nov 3, 2026
+Copy link
+Copy Markdown
+Contributor
+Draft: stacked on #208 (itself on #204). Until those merge, this diff also shows their
+commits; this PR is the last two, Texture sets can composite in the background (desktop, opt-in) and Background composites do the tiles the views show first.
+A full recomposite of a large texture set (after a bake, a stack edit, opening a project) runs
+on the UI thread in slices of each frame (Session::update_for, 30 ms). The interface stays
+responsive but drops to about 30 fps, and each slice can only use the cores for its share of
+the frame. With this setting on, the work runs on a worker thread and the UI only applies
+finished tiles.
+What changes:
+Edit ▸ Settings ▸ Viewport ▸ Background compositing (off by default; desktop only, the
+web build keeps frame slices). engine::BackgroundCompositor (engine/src/background.rs)
+composites a set's dirty tiles in jobs on a pool one core smaller than the machine; each
+frame drive applies the tiles that arrived and starts the next job.
+A job works on copy-on-write snapshots of what the compositor reads and of the set's
+composite, and shares the set's PatternCache (now an Arc, from Procedural pattern values are cached across composites #208).
+It pads too: a tile goes out once it and its neighbours in the job are composited
+(compose::pad_exact, split out of pad_tiles), so applying a delivery is a pointer
+swap per tile. Padding on the UI thread competed with the worker for every core.
+Correctness whatever happens mid-job (SetCache::in_flight): a composite on the
+session's thread (commands calling update) takes the tiles it writes out of in_flight,
+so the older background result is dropped; a tile edited again stays dirty for the next job;
+a stroke cancels the job and composites in the frame; a new layout or channel set drops the
+job's results; undelivered tiles are dirty again; pending_tiles counts tiles in flight.
+A cancelled job stops at its next chunk and the next job waits for it, so one job is in the
+pool at a time. Jobs that keep stopping early, or a worker that cannot start, fall back to
+frame slices.
+Visible first (engine/src/focus.rs): each job takes the dirty tiles the views show
+first (the active set's, then the others'), the rest in later jobs, worked out again per
+job so orbiting reorders the work. 3D view: a tile shows when a probe of it (covered texels
+on a 4 × 4 grid, cached per layout) faces the camera inside the view; occlusion is not
+tested, as this only orders work. 2D view: the tiles inside the UV rectangle it shows. The
+UI hands this over each frame (engine::Focus, GpuLink::set_focus).
+New strings in every shipped language (machine-written: native review welcome).
+Numbers: the sample project, this branch (7b89787), perf suite composite_background_2k
+/ _4k: a full recomposite after an edit, frame-sliced (30 ms per frame, as now) against
+background (frames every 8 ms) in the same run. Release, i7-13700H (20 threads), mean of two
+rounds (within 7% of each other). The 3D view's tiles hold 53–54% of the covered texels.
+Sample project
+frame-sliced
+background
+2K full recomposite, total
+860 ms (28 frames)
+750 ms (91 frames)
+1.15×
+2K worst frame's compositing
+33 ms
+1.0 ms
+4K full recomposite, total
+3.59 s (115 frames)
+2.99 s (364 frames)
+1.2×
+4K worst frame's compositing
+34 ms
+2.5 ms
+Visible first, background in both columns:
+Sample project
+set order
+3D view first
+2K: the 3D view's tiles done
+710 ms
+418 ms
+1.7×
+2K: everything done
+735 ms
+782 ms
+6% later
+4K: the 3D view's tiles done
+2.82 s
+1.54 s
+1.8×
+4K: everything done
+2.94 s
+2.98 s
+1% later
+The UI keeps its frame rate (a frame applies finished tiles in about 1–2.5 ms instead of
+spending its 30 ms slice), and the part of the model on screen is done in a bit over half
+the time. Background compositing is off by default; with it off, nothing changes but two
+set lookups per composited tile (in_flight).
+Tests (engine/tests/background.rs): background composites equal the session's own
+(cold and from cached patterns); tiles in flight count as pending and come back on cancel;
+edits and session composites at different moments of a job; a stroke mid-job; a resolution
+change mid-job; a simulated slider drag; a set listing its channels out of enum order (a
+project file may); the first job takes exactly the 2D view's tiles; the 3D view's tiles
+face the camera. The perf suite gains composite_background_2k / _4k.
+Open:
+Slider drags: a job is cancelled only once every tile it has left was edited again, so
+little reaches the screen until the drag stops. A short debounce, or applying partial
+results, would help.
+The pool is cores − 1 regardless of a bake running on rayon's global pool at the same time.
+A camera move mid-job reorders only the next job.
+Visibility ignores occlusion (EyeDepth from the painting code could tighten it).
+The frame-sliced path (and the web build) could take shown tiles first too.
+Local: fmt, clippy -D warnings, workspace tests (604 passed), layers, wasm. The headless
+GPU tests (render/tests/headless.rs) pass run serially; in parallel they crash in this
+machine's Mesa Iris Xe driver, on main too.
+Sysex89
+added 8 commits
+November 3, 2026 13:34
+Headless performance suite for baking and compositing
+…
+f90712a
+```
+`crates/automation/tests/perf.rs` drives the same `Headless` backend as the CLI and MCP (GPU
+ray tracer installed as the app installs it) and times every stage the app runs: whole-project
+and per-map bakes, GPU against CPU, cold and warm full recomposites, edits, painting frames,
+and per-layer, per-effect and triplanar-plane attribution. Each stage has a budget (about 1.5×
+a 20-thread laptop with an Iris Xe); release runs fail over budget. Every test is ignored, so
+`cargo xtask ci` is unchanged.
+```
+Triplanar patterns skip planes too light to change a texel
+…
+9fae2fe
+```
+Triplanar projections evaluated the pattern on all three planes for every texel, whatever the
+blend weights. With the sharp blends smart materials use (sharpness 8), one plane carries the
+texel almost everywhere: on the sample's cast iron set 57% of plane evaluations weighed under
+1/65535. A plane whose weight, times the gain applied after blending (a pattern's contrast,
+sRGB decoding for images), stays under 1/131072 is now neither evaluated nor sampled, so even
+two skipped planes move a value by less than one u16 step; results are unchanged when no
+plane is skipped.
+
+Sample project (release, 20 threads), from the headless perf suite:
+- 2K full recomposite: cold 4.42 s → 2.80 s, warm 2.37 s → 1.33 s
+- 4K full recomposite: cold 16.2 s → 11.0 s; budgeted (30 ms frames) 25.5 s → 14.0 s
+- recomposite after a 1K bake: 1.05 s → 0.73 s
+```
+Noise lookups avoid libm floor, gradient branches and fn pointers
+…
+8389d53
+```
+Profiling the sample project's composite put 89% of the time in procedural noise. Three
+costs in it had nothing to do with the patterns themselves:
+- `f32::floor` is a libm call on x86-64 without SSE4.1 (6% of the composite): the lattice cell
+  now comes from truncation, with the plain definition kept for NaN, infinities and values
+  already integral.
+- Perlin picked its gradient with a 12-way `match` on a random hash, which mispredicts: it is
+  now a dot product with a table of the 12 edge gradients.
+- `fbm` took its base noise as a `fn` pointer, so it could not be inlined: it is generic now.
+
+The noise stays bit for bit identical: a new test checks a checksum of every noise over points
+across signs, lattice boundaries, −0 and huge values against the old implementation. The
+triplanar blend weights also raise the normal to whole sharpnesses by repeated squaring
+instead of `powf` (within 1e-6 of it).
+
+Neighbouring lattice cells wrap around: a coordinate past the i32 range puts its cell at
+i32::MAX or MIN, and the `+ 1` to the next cell overflowed, which panics in debug builds
+(the new test reaches it; main has the same sums). Release builds already wrapped, so the
+output is unchanged.
+
+Sample project at 2K (release, 20 threads, back to back): cold full recomposite 4.16 s →
+3.78 s, warm 2.41 s → 2.11 s, budgeted (30 ms frames) 6.47 s → 5.19 s.
+```
+Triplanar keeps every plane when all three fall under the skip threshold
+…
+3a76d10
+```
+Above a sharpness of about 27, the three weights of a near-diagonal normal sum to less than
+the 1e-6 floor of their normalization, so they no longer sum to 1: at sharpness 47 each is
+about 6e-6, under the skip threshold, but together about 1.8e-5, more than a u16 step.
+Skipping all three dropped that; now no plane is skipped when every one would be, which
+gives the same weights as before plane skipping.
+```
+The noise checksum test builds its points without sin
+…
+d0cfb8d
+```
+`f32::sin` does not promise the same last bits on every platform, so the points of the
+bit-for-bit test, and with them its checksum, could differ on Windows without any change in
+the noise. The points use only basic arithmetic now. The new reference comes from main's
+`floor`/`match`/`fn`-pointer noise (which also reproduces the old reference from the old
+points), and the new noise matches it in debug and release builds.
+```
+Procedural pattern values are cached across composites
+…
+ff4711c
+```
+A pattern's value at a texel depends only on the pattern, its projection and where the texel
+is on the mesh, yet every bake and stack edit recomposited the smart material layers that use
+them, and patterns are most of their cost. Each texture set's cache now owns a
+`PatternCache`: per pattern and band of rows of a tile, the values computed so far, as exact
+f32, so a composite from cached values is bit for bit the uncached one. A band looks a
+pattern up once and reads the values per texel without allocating, computes only the texels
+the stack evaluates, and publishes what it added when it is done. An edited pattern is
+another key; the key also holds the layout size and mesh bounds, and a new layout (or a
+reimported mesh) gets a new cache. A byte budget (768 MB, counting values and key text) drops
+the least recently used bands but never those of the running pass. The session's composites
+and `with_inputs` use it; previews of other meshes do not.
+
+The headless perf suite now tells "nothing cached" (opening a project) from "after an edit"
+(patterns kept, the stack below the selected layer not). Sample project against the parent,
+release, 20 threads:
+- recomposite after an edit: 2K 2.57 s → 0.73 s, 4K 9.77 s → 2.79 s
+- recomposite in 30 ms frames: 2K 3.37 s → 0.88 s, 4K 12.6 s → 3.47 s
+- toggling a layer's visibility, then recomposite: 1.45 s → 0.44 s
+- recomposite after a 1K bake: 2.50 s → 0.74 s; `bake.run` at 1K 4.76 s → 2.95 s
+- first composite (nothing cached) 2–3% slower; the cache holds 172 MB at 2K, 679 MB at 4K
+```
+Texture sets can composite in the background (desktop, opt-in)
+…
+e24d235
+```
+Edit ▸ Settings ▸ Viewport ▸ Background compositing (off by default; not in the web build,
+which keeps compositing in slices of each frame). `engine::BackgroundCompositor` composites a
+texture set's dirty tiles on a worker thread, with a thread pool one core smaller than the
+machine, while the UI keeps drawing; each frame `drive` applies the tiles that arrived and
+starts the next job, the way bakes and resizes already run.
+
+A job works on copy-on-write snapshots of what the compositor reads and of the set's
+composite, and shares the set's pattern cache. It pads too: a tile goes out once it and its
+neighbours in the job are composited (`compose::pad_exact`, split out of `pad_tiles`), so
+applying a delivery is a pointer swap per tile. Padding on the UI thread had competed with
+the worker for every core: 17 ms per 64 tiles instead of 1 ms.
+
+`SetCache::in_flight` keeps results correct whatever happens meanwhile: a composite on the
+session's thread (commands that call `update`) takes the tiles it composites or pads out, so
+the older background result for them is dropped; a result for a tile still listed is newer
+than what it shows and applies, and a tile edited again stays dirty for the next job. A
+stroke cancels the job and composites in the frame; a new layout drops the job's results;
+undelivered tiles are dirty again; `pending_tiles` counts tiles in flight. A cancelled job
+stops at its next chunk, and the next job waits for it: with two jobs in the pool, a thread
+waiting inside one job's parallel loop can run the other's whole job on its stack. Jobs that
+keep stopping early, or a worker that cannot start, fall back to frame slices.
+
+Sample project, full recomposite after an edit (release, 20 threads, mean of two rounds; frames
+every 8 ms):
+- 2K: 860 ms frame-sliced (worst frame 33 ms) → 750 ms (worst frame 1.0 ms)
+- 4K: 3.59 s (34 ms) → 2.99 s (2.5 ms)
+
+New tests compare background composites with the session's own across edits mid-job,
+composites on the session's thread, strokes, resolution changes, a slider drag and a set
+listing its channels out of enum order. New strings are translated in every shipped language
+(machine-written, for native review).
+
+Builds on storytold#208 (the shared `Arc<PatternCache>`).
+```
+Background composites do the tiles the views show first
+…
+7b89787
+```
+Each background job now takes the dirty tiles the views show (the active set's first, then the
+other sets'), and the rest in later jobs; which tiles that are is worked out again for every
+job, so orbiting the camera between jobs reorders the work. A tile shows in the 3D view when a
+probe of it (covered texels on a 4 × 4 grid, cached per layout in `SetCache::probes`) faces
+the camera inside the view; occlusion is not tested, as this only orders work. In the 2D view,
+the tiles inside the UV rectangle it shows; a 2D view showing the whole set beside the 3D view
+puts nothing first. The UI hands what the views show to the compositor each frame
+(`engine::Focus`, `GpuLink::set_focus`).
+
+Sample project, full recomposite after an edit (release, 20 threads; the 3D view's tiles hold
+54% of the covered texels):
+- 2K: the 3D view's tiles done 710 ms → 418 ms; everything 735 ms → 782 ms
+- 4K: 2.82 s → 1.54 s; everything 2.94 s → 2.98 s
+
+The perf suite tells a shown tile done by its data changing: tiles in flight include the
+ring a job pads, so they cannot.
+```
+coderabbitai
+Bot
+commented
+Nov 3, 2026
+Copy link
+Copy Markdown
+Contributor
+Important
+Draft PR not reviewed
+Draft PRs are not automatically reviewed by default.
+Trigger a manual review
+To automatically review draft PRs, update your CodeRabbit configuration:
+```
+reviews:
+  auto_review:
+    drafts: true
+```
+Autofix · Keep fixing CodeRabbit findings and required CI, and resolving merge conflicts
+Thanks for using CodeRabbit! It's free for OSS, and your support helps us grow. If you like it, consider giving us a shout-out.
+Share
+X
+Mastodon
+Reddit
+LinkedIn
+CodeRabbit Verify
+Run CodeRabbit Verify to test the changes in this pull request.
+chasse20
+commented
+Nov 3, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+@Sysex89 I've been busy with other areas, but I'd be interested in if you wanted to do a deeper, broad sweep of the whole project to identify the core performance issues as a whole rather than piecemealing. Let me know if you wanted to collab on that. https://discord.com/channels/1359579021108842617/1566523599265734856
+SteamSmith
+commented
+Nov 6, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Collaborator
+Review notes (prepared with Claude Code). I read this PR, reproduced the problem on current main, and ran the tests. The fixes described below are suggestions I prepared on a local branch; nothing has been pushed to this PR. I can open a PR against your branch if that would help.
+PR #213 — background recomposite worker (Sysex89, DRAFT, stacked on #204/#208)
+Verdict: hold until #204 and #208 land and the gains are measured.
+Findings
+Rebased by hand onto Procedural pattern values are cached across composites #208 (main moved). Three conflicts fixed: compose/lib.rs, engine/lib.rs (bake module move), viewport.rs (new split-divider code). Job now carries block_scales for Inputs.
+Concurrency review: cancel, in-flight and layout-change handling look right; a dead worker counts as a failure and falls back to frame slices.
+Tests: background, instances and engine lib tests pass, as does the full ui-egui suite. The viewport.rs conflict resolution was compile- and test-checked first and then exercised in the running app (see the update below).
+Gaps
+Worker is not wrapped in catch_unwind as the repo's AGENTS.md asks (the thread boundary contains the panic, so nothing crashes).
+No test for a panicking job.
+Slider drags show little until the drag stops.
+The pool ignores a concurrent bake.
+Value
+Modest: 1.15-1.2x total recomposite time; the main gain is a responsive UI and 1.7x faster visible tiles. Off by default. A lot of concurrency for that gain.
+Summary
+Rebased onto current main (resolved lib.rs, viewport split and block_scales conflicts). Suite passes. Consider catch_unwind around the job, a panicking-job test, and an occlusion-free focus ordering follow-up.
+Verification update
+I ran the app with background_compositing on and off: a 4096² sphere with a clouds fill and a paint layer, 12 rapid parameter edits, a stroke, a resolution change to 2048 mid-flight, a second set of edits and a second stroke. Both runs settled in about 7.7 s and the final 2D view PNGs are byte-identical, so cancel, stroke and layout-change handling end in the same composite as the session-thread path. The compose, engine, texel and ui-egui suites pass (343 tests). I checked the divider conflict resolution (viewport.rs:74-95) by reading the code only: uv_view = Some(right) uses the same rect view_2d draws into. I could not screenshot the divider in this environment.
+I added two engine tests, a_panicking_job_falls_back_to_frame_slices_with_the_same_composite and one_panicking_job_is_retried. They pass without any production change: a worker panic stays on its thread, the receiver sees Disconnected, the tiles go back to dirty, and after 3 failures it falls back to frame slices (dropping the "dirty again" step makes both fail). catch_unwind itself is still absent and would not change behaviour.
+Magic numbers worth naming or justifying: JOB_CHUNK = 64, MAX_FAILURES = 3, the bare Duration::from_millis(20) in finish, and the worker count available_parallelism - 1. visible_uv divides by size.y.max(1.0), so a zero-width view could give NaN rects (that selects no tiles, so no panic). This is an opt-in performance preference, so no parity change. Hold until #204 and #208 land.
+Second review (2026-11-06)
+The automation tests could not run in the second review because Procedural pattern values are cached across composites #208's crates/automation/tests/perf.rs no longer compiles against the bake changes it stacks on (begin_bake, bake_task_for, resolution, label, len and iter are gone). That is a Procedural pattern values are cached across composites #208 problem, not this PR's.
+Conflicts: Fix triplanar blend darkening at high sharpness #209 and Undo, redo and fills recomposite only the tiles whose pixels changed #228 touch the same compose code as this PR.
+Prepared changes
+The changes described above, as a patch you can apply (git apply), against the head of this PR as I reviewed it on 2026-11-06. If you would rather have them as a PR against your branch, say so and I will open one.
+Show the patch
+```
+From 2e5ce5e fix(#208): initialise the new Inputs::patterns field in the sparse-mask test added on main
+
+
+diff --git a/crates/compose/src/eval.rs b/crates/compose/src/eval.rs
+index 57bac99..dcd2f48 100644
+--- a/crates/compose/src/eval.rs
++++ b/crates/compose/src/eval.rs
+@@ -2285,6 +2285,7 @@ mod tests {
+             preview: None,
+             images: &images,
+             bounds: fixture.mesh.bounds(),
++            patterns: None,
+         };
+         let sparse = mask_at(&inputs, layer, texels);
+         let image = mask_image(&inputs, layer, fixture.gbuf.width);
+From 55f324a fix(#208): the pattern cache budget is shared by the session's texture sets
+
+
+diff --git a/crates/compose/src/patterns.rs b/crates/compose/src/patterns.rs
+index 39dcea8..7d97aa2 100644
+--- a/crates/compose/src/patterns.rs
++++ b/crates/compose/src/patterns.rs
+@@ -9,6 +9,7 @@
+ //! key also holds the layout's size and the mesh bounds, as a guard.
+ 
+ use std::collections::{HashMap, VecDeque};
++use std::sync::atomic::{AtomicUsize, Ordering};
+ use std::sync::{Arc, Mutex, MutexGuard};
+ 
+ use texturecraft_core::{Procedural, Projection};
+@@ -52,12 +53,12 @@ struct Inner {
+ pub struct PatternCache {
+     inner: Mutex<Inner>,
+     /// Byte budget; beyond it the least recently used bands are dropped.
+-    pub budget: usize,
++    budget: AtomicUsize,
+ }
+ 
+ impl Default for PatternCache {
+     fn default() -> Self {
+-        PatternCache { inner: Mutex::new(Inner::default()), budget: PATTERN_BUDGET }
++        PatternCache { inner: Mutex::new(Inner::default()), budget: AtomicUsize::new(PATTERN_BUDGET) }
+     }
+ }
+ 
+@@ -75,7 +76,18 @@ fn key_text(salt: &str, pattern: &Procedural, proj: &Projection) -> String {
+ impl PatternCache {
+     /// An empty cache holding at most `budget` bytes.
+     pub fn with_budget(budget: usize) -> Self {
+-        PatternCache { budget, ..Self::default() }
++        PatternCache { budget: AtomicUsize::new(budget), ..Self::default() }
++    }
++
++    /// The byte budget.
++    pub fn budget(&self) -> usize {
++        self.budget.load(Ordering::Relaxed)
++    }
++
++    /// Change the byte budget (a session shares one budget between its texture sets); what is
++    /// held beyond a smaller budget leaves as bands are published.
++    pub fn set_budget(&self, budget: usize) {
++        self.budget.store(budget, Ordering::Relaxed);
+     }
+ 
+     fn lock(&self) -> MutexGuard<'_, Inner> {
+@@ -124,14 +136,15 @@ impl PatternCache {
+ 
+     fn insert(&self, key: Key, values: Values) {
+         let need = entry_bytes(&key, &values);
+-        if need > self.budget {
++        let budget = self.budget();
++        if need > budget {
+             return;
+         }
+         let mut g = self.lock();
+         if let Some(old) = g.entries.remove(&key) {
+             g.bytes -= entry_bytes(&key, &old.values);
+         }
+-        while g.bytes + need > self.budget {
++        while g.bytes + need > budget {
+             let Some((k, stamp)) = g.order.pop_front() else { break };
+             let pass = g.pass;
+             match g.entries.get(&k) {
+@@ -148,7 +161,7 @@ impl PatternCache {
+                 _ => {}
+             }
+         }
+-        if g.bytes + need > self.budget {
++        if g.bytes + need > budget {
+             return;
+         }
+         g.clock += 1;
+@@ -310,7 +323,30 @@ mod tests {
+         assert_eq!(band(&cache, (1, 0)).get(&a, &proj, 100), None);
+         assert_eq!(band(&cache, (0, 0)).get(&a, &proj, 100), Some(0.0));
+         assert_eq!(band(&cache, (3, 0)).get(&a, &proj, 100), Some(3.0));
+-        assert!(cache.bytes() <= cache.budget);
++        assert!(cache.bytes() <= cache.budget());
++    }
++
++    #[test]
++    fn a_smaller_budget_applies_to_the_next_bands() {
++        let a = Procedural::new(ProceduralKind::Clouds);
++        let proj = Projection::default();
++        let entry = 8 * 4 + key_text("guard", &a, &proj).len();
++        let cache = PatternCache::with_budget(10 * entry);
++        let fill = |tile: u32| {
++            let mut p = band(&cache, (tile, 0));
++            p.put(&a, &proj, 100, 1.0);
++            p.publish();
++        };
++        cache.begin_pass();
++        for t in 0..4 {
++            fill(t);
++        }
++        assert_eq!(cache.len(), 4);
++        cache.set_budget(2 * entry);
++        cache.begin_pass();
++        fill(9);
++        assert!(cache.bytes() <= 2 * entry, "{} > {}", cache.bytes(), 2 * entry);
++        assert_eq!(cache.budget(), 2 * entry);
+     }
+ 
+     #[test]
+diff --git a/crates/compose/tests/cache_and_instances.rs b/crates/compose/tests/cache_and_instances.rs
+index 2eb393e..9000c9f 100644
+--- a/crates/compose/tests/cache_and_instances.rs
++++ b/crates/compose/tests/cache_and_instances.rs
+@@ -203,7 +203,7 @@ fn pattern_cache_composites_exactly_and_never_serves_an_edited_pattern() {
+     let small = PatternCache::with_budget(bytes / 4);
+     for _ in 0..3 {
+         assert!(run_patterns(&f, &small, None) == want, "a composite under a small budget differs");
+-        assert!(small.bytes() <= small.budget);
++        assert!(small.bytes() <= small.budget());
+     }
+ }
+ 
+diff --git a/crates/engine/src/session.rs b/crates/engine/src/session.rs
+index 056b845..ba19f9f 100644
+--- a/crates/engine/src/session.rs
++++ b/crates/engine/src/session.rs
+@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
+ use std::sync::Arc;
+ 
+ use serde::{Deserialize, Serialize};
+-use texturecraft_compose::{BakedMaps, BelowCache, Composite, PaintTarget, PatternCache, PixelStore, StackKey, StrokePreview, covered_tiles, pad_tiles};
++use texturecraft_compose::{
++    BakedMaps, BelowCache, Composite, PATTERN_BUDGET, PaintTarget, PatternCache, PixelStore, StackKey, StrokePreview, covered_tiles, pad_tiles,
++};
+ use texturecraft_core::{Channel, Layer, LayerId, LayerKind, Project, TextureSet};
+ use texturecraft_geom::glam::Vec2;
+ use texturecraft_geom::{Bvh, Mesh, OrbitCamera, UvGBuffer};
+@@ -377,7 +379,8 @@ impl Session {
+         let mut camera = OrbitCamera { yaw: 0.6, pitch: 0.25, ..OrbitCamera::default() };
+         let (lo, hi) = mesh.bounds();
+         camera.frame(lo, hi);
+-        let caches = doc.project.texture_sets.iter().map(|ts| SetCache::new(&mesh, ts)).collect();
++        let caches: Vec<SetCache> = doc.project.texture_sets.iter().map(|ts| SetCache::new(&mesh, ts)).collect();
++        share_pattern_budget(&caches);
+         let selected = doc.project.texture_sets.iter().enumerate().filter_map(|(i, ts)| ts.stack.last().map(|id| (i, *id))).collect();
+         Ok(Session {
+             doc,
+@@ -606,6 +609,7 @@ impl Session {
+                 }
+             }
+         }
++        share_pattern_budget(&self.caches);
+     }
+ 
+     pub fn can_undo(&self) -> bool {
+@@ -948,6 +952,15 @@ pub(crate) fn detect_uv_tiles(mesh: &Mesh, m: usize, mode: Option<bool>, log: &m
+     }
+ }
+ 
++/// One pattern-cache budget for the whole session: every texture set may hold its share, so a
++/// project with many sets cannot hold [`PATTERN_BUDGET`] per set.
++fn share_pattern_budget(caches: &[SetCache]) {
++    let share = PATTERN_BUDGET / caches.len().max(1);
++    for c in caches {
++        c.patterns.set_budget(share);
++    }
++}
++
+ /// Where texture set `t`'s UV tiles sit in its atlas (the mesh maps its UVs by this).
+ pub(crate) fn uv_layout(t: &TextureSet) -> (usize, Vec<(u32, f32)>) {
+     (t.material, t.uv_tiles.iter().map(|u| (*u, t.tile_scale(*u))).collect())
+@@ -974,3 +987,29 @@ fn tiled_mesh(source: &Arc<Mesh>, project: &Project) -> Arc<Mesh> {
+     }
+     Arc::new(mesh)
+ }
++
++#[cfg(test)]
++mod pattern_budget_tests {
++    use super::*;
++    use texturecraft_geom::glam::Vec3;
++
++    #[test]
++    fn texture_sets_share_one_pattern_budget() {
++        let mesh = Mesh::from_parts(
++            vec![Vec3::ZERO, Vec3::X, Vec3::new(1.0, 1.0, 0.0), Vec3::Y],
++            None,
++            vec![Vec2::new(0.0, 1.0), Vec2::new(1.0, 1.0), Vec2::new(1.0, 0.0), Vec2::new(0.0, 0.0)],
++            vec![0, 1, 2, 0, 2, 3],
++            "Default",
++        )
++        .unwrap();
++        let caches: Vec<SetCache> = (0..4).map(|i| SetCache::new(&mesh, &TextureSet::new(format!("set{i}"), 0, 64))).collect();
++        assert!(caches.iter().all(|c| c.patterns.budget() == PATTERN_BUDGET), "a lone cache starts with the whole budget");
++        share_pattern_budget(&caches);
++        let total: usize = caches.iter().map(|c| c.patterns.budget()).sum();
++        assert!(total <= PATTERN_BUDGET && total > PATTERN_BUDGET - 4, "{total}");
++        share_pattern_budget(&caches[..1]);
++        assert_eq!(caches[0].patterns.budget(), PATTERN_BUDGET);
++        share_pattern_budget(&[]);
++    }
++}
+From 9a51ff3 style(#213): cargo fmt after resolving the rebase onto main
+
+
+diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
+index 05b56ae..02cd11c 100644
+--- a/crates/engine/src/lib.rs
++++ b/crates/engine/src/lib.rs
+@@ -8,9 +8,9 @@
+ #![forbid(unsafe_code)]
+ #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+ 
+-pub mod bake;
+ #[cfg(not(target_arch = "wasm32"))]
+ pub mod background;
++pub mod bake;
+ pub mod brush_preset_cmds;
+ pub mod camera_cmds;
+ pub mod commands;
+From 6676d61 test(#213): a panicking background job is retried, and repeated failures fall back to frame slices
+
+
+diff --git a/crates/engine/src/background.rs b/crates/engine/src/background.rs
+index 08ca5ab..a108605 100644
+--- a/crates/engine/src/background.rs
++++ b/crates/engine/src/background.rs
+@@ -55,6 +55,9 @@ struct Job {
+     base: Composite,
+     ts: usize,
+     tiles: Vec<(u32, u32)>,
++    /// Tests: this job panics when it starts.
++    #[cfg(test)]
++    panic: bool,
+ }
+ 
+ /// Threads for background composites: one fewer than the machine has, so the UI keeps a core.
+@@ -71,7 +74,28 @@ impl Job {
+     /// Composite the job's tiles chunk by chunk and send the tiles that are ready (composited
+     /// and padded) after each, until done, cancelled or nobody listens.
+     fn run(self, cancel: &AtomicBool, tx: &Sender<Vec<Tile>>) {
+-        let Job { project, pixels, baked, images, mesh, gbuf, bounds, block_scales, patterns, dilation, base, ts, mut tiles } = self;
++        let Job {
++            project,
++            pixels,
++            baked,
++            images,
++            mesh,
++            gbuf,
++            bounds,
++            block_scales,
++            patterns,
++            dilation,
++            base,
++            ts,
++            mut tiles,
++            #[cfg(test)]
++            panic,
++        } = self;
++        #[cfg(test)]
++        #[allow(clippy::panic)]
++        if panic {
++            panic!("injected job failure");
++        }
+         let inp = Inputs {
+             project: &project,
+             ts,
+@@ -142,6 +166,9 @@ pub struct BackgroundCompositor {
+     /// for it: two jobs in the pool at once would compete for its threads, and a thread
+     /// waiting inside one job's parallel loop may run the other's whole job on its stack.
+     stopping: Option<JoinHandle<()>>,
++    /// Tests: how many of the next jobs panic.
++    #[cfg(test)]
++    panic_jobs: u32,
+ }
+ 
+ /// Jobs in a row that may stop early before background compositing is given up.
+@@ -256,6 +283,12 @@ impl BackgroundCompositor {
+             base: c.composite.clone(),
+             ts,
+             tiles: job_tiles,
++            #[cfg(test)]
++            panic: {
++                let panic = self.panic_jobs > 0;
++                self.panic_jobs = self.panic_jobs.saturating_sub(1);
++                panic
++            },
+         };
+         let gbuf = c.gbuf.clone();
+         let cancel = Arc::new(AtomicBool::new(false));
+@@ -349,3 +382,51 @@ impl BackgroundCompositor {
+         changed
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use serde_json::json;
++
++    fn session() -> Session {
++        let mut s = Session::new_project("bg", texturecraft_geom::primitives::sphere(1.0, 16, 8), "builtin:sphere", None, 256).unwrap();
++        crate::execute(&mut s, "layer.add.fill", &json!({"color": [0.6, 0.5, 0.4]})).unwrap();
++        for c in &mut s.caches {
++            c.invalidate_all();
++            c.below.clear();
++        }
++        s
++    }
++
++    /// A job whose thread panics (the panic stays on the worker) counts as a failed job: its tiles
++    /// are dirty again, and after `MAX_FAILURES` of them in a row compositing goes back to frame
++    /// slices, which finish the same composite.
++    #[test]
++    fn a_panicking_job_falls_back_to_frame_slices_with_the_same_composite() {
++        let mut want = session();
++        want.update();
++        let mut s = session();
++        let mut bg = BackgroundCompositor::new();
++        bg.panic_jobs = MAX_FAILURES;
++        bg.finish(&mut s);
++        assert!(bg.unavailable, "{MAX_FAILURES} failed jobs in a row give up on the worker");
++        assert_eq!(s.pending_tiles(), 0, "nothing is left half done");
++        assert!(s.log.iter().any(|l| l.contains("keep stopping early")), "the failure is reported in the log: {:?}", s.log);
++        assert!(s.caches.iter().zip(&want.caches).all(|(a, b)| a.composite == b.composite), "the fallback composites the same tiles");
++    }
++
++    /// One failed job is retried: the next job (no panic) completes the set and the failure count resets.
++    #[test]
++    fn one_panicking_job_is_retried() {
++        let mut want = session();
++        want.update();
++        let mut s = session();
++        let mut bg = BackgroundCompositor::new();
++        bg.panic_jobs = 1;
++        bg.finish(&mut s);
++        assert!(!bg.unavailable);
++        assert_eq!(bg.failures, 0);
++        assert_eq!(s.pending_tiles(), 0);
++        assert!(s.caches.iter().zip(&want.caches).all(|(a, b)| a.composite == b.composite));
++    }
++}
+```
+🤖 Generated with Claude Code
+SteamSmith
+mentioned this pull request
+Nov 6, 2026
+Undo, redo and fills recomposite only the tiles whose pixels changed
+#228
+Merged
+Rebornim
+mentioned this pull request
+Nov 8, 2026
+Symmetry: movable plane, settings popup and viewport display
+#347
+Merged
+SteamSmith
+mentioned this pull request
+Nov 10, 2026
+Average baked maps when they are read below the bake resolution
+#276
+Draft
+This was referenced Nov 13, 2026
+Frame-sliced recomposite is ~45x slower when the stack has a neighbourhood filter
+#475
+Closed
+Frame-sliced recomposites filter a run of tiles once (#475)
+#480
+Merged
+vangel76
+mentioned this pull request
+Nov 18, 2026
+Pause texture computation while editing a heavy stack (Shift+Esc)
+#656
+Open
+autocraft-bot
+Bot
+added
+the
+performance
+label
+Nov 26, 2026
+Rebornim
+mentioned this pull request
+Nov 28, 2026
+History and Log panels: reference look
+#890
+Closed
+9 tasks
+This branch has not been deployed
+No deployments
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+performance
+3 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

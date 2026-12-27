@@ -1,0 +1,855 @@
+# CUDA Volume Ray-Caster
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+![Platform](https://img.shields.io/badge/Platform-Windows-blue)
+![Tech](https://img.shields.io/badge/C%2B%2B-17-green)
+![Tech](https://img.shields.io/badge/Qt-6.8-green)
+![Tech](https://img.shields.io/badge/CUDA-12-76B900)
+
+
+## 📖 Overview
+
+This project is a high-performance volumetric visualization engine designed to bridge the gap between **compute (CUDA)** and **interface (Qt 6)**. 
+
+Unlike standard visualization tools that rely on CPU-based rendering or heavy libraries like VTK, this project implements a **raw C++ Ray-Marching kernel from scratch**. It achieves **Zero-Copy latency** by mapping OpenGL Pixel Buffer Objects (PBOs) directly into the CUDA memory space, allowing for real-time interaction (135+ FPS) on consumer-grade hardware (GTX 1650).
+
+## ✨ Key Features
+
+* **Custom CUDA Kernel:** Implemented stochastic ray-marching with front-to-back alpha accumulation and trilinear texture interpolation.
+* **Zero-Copy Architecture:** Utilized `cuda_gl_interop` to write kernel outputs directly to the OpenGL framebuffer, bypassing the CPU and PCIe bus completely.
+* **Qt Quick (QML) Integration:** Decoupled the Rendering Thread from the Main GUI Thread using `QQuickFramebufferObject` for a responsive, lock-free UI.
+* **Interactive 3D Rotation:** Implemented Euler angle rotation matrices directly within the kernel to support arbitrary Pitch/Yaw manipulation via mouse drag.
+* **Aspect Ratio Correction:** Logic to handle non-cubic datasets (e.g., flattened 256x256x56 scans) without visual distortion.
+* **Dynamic Transfer Functions:** Hardcoded classification logic for distinguishing Tissue vs. Bone (Human Head) or Shell vs. Meat (Lobster).
+
+## 🛠️ Technical Stack
+
+* **Core Language:** C++17
+* **Compute:** NVIDIA CUDA 12.x
+* **Graphics:** OpenGL 4.5
+* **UI Framework:** Qt 6.8 (QML & Qt Quick)
+* **Build System:** CMake 3.18+
+* **Compiler:** MSVC 2022 (Windows)
+
+## 🏗️ System Architecture
+
+The application uses a Producer-Consumer model between the CPU and GPU:
+
+1.  **Initialization:**
+    * Raw binary data (`.raw`) is loaded into Host RAM.
+    * Data is uploaded to a **CUDA 3D Texture Object** (VRAM) for hardware-accelerated sampling.
+2.  **Render Loop:**
+    * **Qt (Main Thread):** Captures mouse events and updates rotation properties.
+    * **Sync:** Data is safely copied to the Render Thread.
+    * **CUDA (Compute Stream):** Maps the OpenGL PBO, ray-casts the volume, writes pixels, and unmaps.
+    * **OpenGL (Render Stream):** Blits the PBO to a texture and draws a fullscreen quad.
+
+## 📦 Build Instructions
+
+### Prerequisites
+* Visual Studio 2022 (C++ Desktop Dev workload).
+* CUDA Toolkit v11.0+.
+* Qt 6 (MSVC 64-bit).
+* CMake.
+
+### Steps
+
+1.  **Clone the repository:**
+    ```bash
+    git clone [https://github.com/MoustafaMahmoud287/CudaVolumeRenderer.git](https://github.com/MoustafaMahmoud287/CudaVolumeRenderer.git)
+    cd CudaVolumeRenderer
+    ```
+
+2.  **Configure with CMake:**
+    ```bash
+    mkdir build && cd build
+    cmake .. -G "Visual Studio 17 2022" -A x64
+    ```
+
+3.  **Build:**
+    ```bash
+    cmake --build . --config Release
+    ```
+    *Note: The `synthetic_skull.raw` or configured dataset will be automatically copied to the build directory via CMake rules.*
+
+4.  **Run:**
+    ```bash
+    ./Release/QtCudaVis.exe
+    ```
+
+## 🎮 Controls
+
+* **Left Click & Drag:** Rotate the volume (Yaw/Pitch).
+* **Resize Window:** The renderer automatically resizes the grid and PBO to match the new resolution.
+
+## 🔮 Future Roadmap
+
+* [ ] Implement 1D Transfer Function Texture lookup (Gradient Editor UI).
+* [ ] Add Phong Shading by calculating gradients (normals) on the fly.
+* [ ] Implement Empty Space Skipping (Octrees) for large datasets (>512^3).
+
+## 📄 License
+
+This project is licensed under the MIT License.
+
+---
+
+**Built by [Moustafa Mahmoud](https://github.com/MoustafaMahmoud287)**
+
+### include/VolumeItem.h
+```
+#pragma once
+#include <QQuickFramebufferObject>
+#include <QOpenGLFunctions>
+#include <QtQml/qqml.h>
+#include <cuda_runtime.h>
+#include <cuda_gl_interop.h>
+
+#include "VolumeTexture.cuh"
+
+
+// gui thread
+
+class VolumeItem : public QQuickFramebufferObject {
+    Q_OBJECT // macro to support the use of signals and slots
+    QML_ELEMENT // to be used on qml
+
+    // properties exposed to qml for 3D rotation & min opecity
+    Q_PROPERTY(float rotationX READ rotationX WRITE setRotationX NOTIFY rotationXChanged)
+    Q_PROPERTY(float rotationY READ rotationY WRITE setRotationY NOTIFY rotationYChanged)
+    Q_PROPERTY(float opecity READ opecity WRITE setOpecity NOTIFY opecityChanged)
+
+public:
+    explicit VolumeItem(QQuickItem *parent = nullptr);
+    Renderer *createRenderer() const override; // will be casted later to our specefic renderer
+
+    // getters
+    float rotationX() const { return m_rotX; }
+    float rotationY() const { return m_rotY; }
+    float opecity() const { return m_opecity; }
+
+    // setters
+    void setRotationX(float angle);
+    void setRotationY(float angle);
+    void setOpecity(float opc);
+
+signals:
+    void rotationXChanged();
+    void rotationYChanged();
+    void opecityChanged();
+
+private:
+    float m_rotX = 0.0f;
+    float m_rotY = 0.0f;
+    float m_opecity = 0.0f;
+};
+
+
+// render thread
+
+class VolumeRendererInternal : public QQuickFramebufferObject::Renderer, protected QOpenGLFunctions {
+public:
+    ~VolumeRendererInternal(); // Destructor to clean up GPU memory
+
+    void render() override;
+    QOpenGLFramebufferObject *createFramebufferObject(const QSize &size) override;
+
+    // the handshake: copies data from gui thread to render thread safely
+    void synchronize(QQuickFramebufferObject *item) override;
+
+private:
+    // engine components
+    VolumeTexture volTex;
+    bool isInitialized = false;
+
+    // OpenGL resources
+    GLuint pboID = 0;     // pixel buffer object (shared memory)
+    GLuint textureID = 0; // the display texture
+
+    // CUDA handle
+    cudaGraphicsResource* cudaResource = nullptr;
+
+    // state
+    int width = 0;
+    int height = 0;
+    float3 m_boxSize = make_float3(1.0f, 1.0f, 1.0f);
+    // render thread copies of the rotation angles
+    float m_renderRotX = 0.0f;
+    float m_renderRotY = 0.0f;
+    float m_renderOpc = 0.0f;
+};
+```
+
+### include/VolumeLoader.h
+```
+#ifndef VOLUME_LOADER_H
+#define VOLUME_LOADER_H
+
+#include <fstream>
+#include <vector>
+#include <iostream>
+#include <string>
+
+class VolumeLoader {
+public:
+    std::vector<uint8_t> data; // to read the 8bit data from the raw file
+    int width, height, depth; // to store the dimenations of the loaded volume
+
+    VolumeLoader(int w, int h, int d) : width(w), height(h), depth(d) {} // save the volume dims
+
+    // take the pass and load the volume if everything is right
+    bool load(const std::string& filepath) {
+        //start from the end to get the size
+        std::ifstream file(filepath, std::ios::binary | std::ios::ate);
+
+        // check if the file is opened
+        if (!file.is_open()) {
+            std::cerr << "Error: Could not open file " << filepath << std::endl;
+            return false;
+        }
+
+        // get the file size
+        std::streamsize fileSize = file.tellg();
+
+        // get the expected size from the dims
+        size_t expectedBytes = width * height * depth * sizeof(uint8_t);
+
+        // make sure that the expected and actual size is the same
+        if (static_cast<size_t>(fileSize) != expectedBytes) {
+            std::cerr << "Error: File size mismatch! Expected " << expectedBytes
+                << " bytes, but got " << fileSize << " bytes." << std::endl;
+            return false;
+        }
+
+        // move the file pointer to the begining to start reading
+        file.seekg(0, std::ios::beg);
+
+        // resize the data vector to the desierd size;
+        data.resize(expectedBytes);
+
+        // start the reading process
+        if (!file.read(reinterpret_cast<char*>(data.data()), expectedBytes)) {
+            std::cerr << "Error: Failed to read data stream." << std::endl;
+            return false;
+        }
+
+        // used for console check
+        std::cout << "[Success] Loaded volume. Size: " << fileSize << " bytes." << std::endl;
+        return true;
+    }
+};
+
+#endif
+```
+
+### include/VolumeRenderer.cuh
+```
+#ifndef VOLUME_RENDERER_H
+#define VOLUME_RENDERER_H
+
+
+#include <cuda_runtime.h>
+#include <vector>
+#include "VolumeTexture.cuh"
+#include "CudaUtils.cuh"
+
+class VolumeRenderer {
+private:
+    // the output image (R,G,B,A for every pixel)
+    uchar4* d_output = nullptr;
+
+    // screen Dimensions
+    int width = 0;
+    int height = 0;
+
+    // CUDA Launch Parameters
+    dim3 blockSize{16, 16, 1}; // for now 16x16
+    dim3 gridSize;  // calculated based on width/height
+
+public:
+    VolumeRenderer() = default;
+    ~VolumeRenderer() { cleanup(); }
+
+    // if window resize or at the begining
+    void resize(int w, int h);
+
+    // 2. the main command
+    void render(const VolumeTexture& volume);
+
+    // get data back to CPU if needed
+    std::vector<uchar4> getFrameBuffer();
+
+    void cleanup();
+
+    //static function so if we use it without creating object
+   static void launchKernel(uchar4* d_output, cudaTextureObject_t texObj, int width, int height, float angleX, float angleY, float opc, float3 boxSize); // d_output is pointer on gpu memory
+};
+
+#endif // !VOLUME_RENDERER_H
+```
+
+### include/cudaUtils.cuh
+```
+#ifndef CUDA_UTILS_CUH
+#define CUDA_UTILS_CUH
+
+#include <cuda_runtime.h>
+#include <cstdio>
+#include <iostream>
+
+// =========================================================
+// 1. CUDA ERROR CHECKING MACRO
+// =========================================================
+#define CHECK_CUDA(call) { \
+    cudaError_t err = call; \
+    if (err != cudaSuccess) { \
+        printf("CUDA Error: %s at line %d\n", cudaGetErrorString(err), __LINE__); \
+        exit(1); /* Exit immediately on error to avoid cascading crashes */ \
+    } \
+}
+
+// =========================================================
+// 2. VECTOR MATH HELPERS (float3 operators)
+// =========================================================
+
+// addition: float3 + float3
+inline __host__ __device__ float3 operator+(const float3& a, const float3& b) {
+    return make_float3(a.x + b.x, a.y + b.y, a.z + b.z);
+}
+
+// subtraction: float3 - float3
+inline __host__ __device__ float3 operator-(const float3& a, const float3& b) {
+    return make_float3(a.x - b.x, a.y - b.y, a.z - b.z);
+}
+
+// multiplication: float3 * scalar 
+inline __host__ __device__ float3 operator*(const float3& a, float s) {
+    return make_float3(a.x * s, a.y * s, a.z * s);
+}
+
+// multiplication: scalar * float3 
+inline __host__ __device__ float3 operator*(float s, const float3& a) {
+    return make_float3(a.x * s, a.y * s, a.z * s);
+}
+
+// multiplication: float3 * float3 
+inline __host__ __device__ float3 operator*(const float3& a, const float3& b) {
+    return make_float3(a.x * b.x, a.y * b.y, a.z * b.z);
+}
+
+// compound Addition: float3 += float3 
+inline __host__ __device__ void operator+=(float3& a, const float3& b) {
+    a.x += b.x;
+    a.y += b.y;
+    a.z += b.z;
+}
+
+// compound Addition: float3 -= float3 
+inline __host__ __device__ void operator-=(float3& a, const float3& b) {
+    a.x -= b.x;
+    a.y -= b.y;
+    a.z -= b.z;
+}
+
+#endif // !CUDA_UTILS_CUH
+```
+
+### include/ray.cuh
+```
+#ifndef RAY_H
+#define RAY_H
+
+
+#include <cuda_runtime.h>
+#include "cudaUtils.cuh"
+
+struct Ray {
+    float3 origin;
+    float3 direction;
+
+    //simple constructor
+    __device__ __host__ Ray(float3 o, float3 d) :origin{o}, direction{d} {
+                
+    }
+
+    // to get Position = Origin + (Direction * t)
+    __device__ __host__ float3 point_at(float t) const {
+        return origin + direction * t;
+    }
+};
+
+#endif // !RAY_H
+```
+
+### include/volumeTexture.cuh
+```
+#ifndef VOLUME_TEXTURE_CUH
+#define VOLUME_TEXTURE_CUH
+
+#include <cuda_runtime.h>
+#include <vector>
+#include <cstdint>
+#include <iostream>
+
+class VolumeTexture {
+private:
+    // the opaque CUDA storage container
+    cudaArray_t contentArray = nullptr;
+
+    // the handle the kernel uses to read the data
+    cudaTextureObject_t textureObject = 0;
+
+public:
+    VolumeTexture() = default;
+    ~VolumeTexture() { cleanup(); }
+
+    // function to load Image data to the aligned texture
+    void loadVolume(const std::vector<uint8_t>& hostData, int width, int height, int depth);
+
+    // helper to clean up memory
+    void cleanup();
+
+    // Getter
+    cudaTextureObject_t getTexture() const { return textureObject; }
+};
+
+#endif // !VOLUME_TEXTURE_CUH
+```
+
+### src/VolumeItem.cpp
+```
+#include "VolumeItem.h"
+#include "VolumeLoader.h"
+#include "VolumeRenderer.cuh" // For launchKernel static function
+#include <QOpenGLFramebufferObject>
+#include <QQuickWindow>
+#include <QDebug>
+
+
+// gui thread implementation
+
+
+VolumeItem::VolumeItem(QQuickItem *parent) : QQuickFramebufferObject(parent) {
+    // OpenGL renders upside-down relative to QML coordinates, so we flip it.
+    setMirrorVertically(true);
+}
+
+void VolumeItem::setRotationX(float angle) {
+    if (m_rotX != angle) {
+        m_rotX = angle;
+        emit rotationXChanged();
+        update(); // redraw
+    }
+}
+
+void VolumeItem::setRotationY(float angle) {
+    if (m_rotY != angle) {
+        m_rotY = angle;
+        emit rotationYChanged();
+        update(); // redraw
+    }
+}
+
+void VolumeItem::setOpecity(float opc) {
+    if (m_opecity != opc) {
+        m_opecity = opc;
+        emit opecityChanged();
+        update(); // redraw
+    }
+}
+
+QQuickFramebufferObject::Renderer* VolumeItem::createRenderer() const {
+    return new VolumeRendererInternal();
+}
+
+
+// render thread implementation
+
+
+// destructor: cleanup to prevent crashes on app exit
+VolumeRendererInternal::~VolumeRendererInternal() {
+    if (cudaResource) {
+        cudaGraphicsUnregisterResource(cudaResource);
+    }
+    if (pboID) {
+        glDeleteBuffers(1, &pboID);
+    }
+    if (textureID) {
+        glDeleteTextures(1, &textureID);
+    }
+}
+
+QOpenGLFramebufferObject* VolumeRendererInternal::createFramebufferObject(const QSize &size) {
+    QOpenGLFramebufferObjectFormat format;
+    format.setAttachment(QOpenGLFramebufferObject::CombinedDepthStencil);
+    return new QOpenGLFramebufferObject(size, format);
+}
+
+// synchronize: copy data safely while threads are locked
+void VolumeRendererInternal::synchronize(QQuickFramebufferObject *item) {
+    VolumeItem *guiItem = static_cast<VolumeItem*>(item);
+    m_renderRotX = guiItem->rotationX();
+    m_renderRotY = guiItem->rotationY();
+    m_renderOpc = guiItem->opecity();
+}
+
+void VolumeRendererInternal::render() {
+    // initialize OpenGL Functions
+    initializeOpenGLFunctions();
+
+    if (!isInitialized) {
+        int w = 128, h = 256, d = 256;
+        VolumeLoader loader(w, h, d);
+        if (loader.load("maleHead.raw")) {
+            volTex.loadVolume(loader.data, w, h, d);
+            isInitialized = true;
+            qDebug() << "[CUDA] Volume Data Loaded.";
+        } else {
+            qDebug() << "[ERROR] Could not load 'maleHead.raw'.";
+            // visual error indicator: clear screen Red
+            glClearColor(1.0f, 0.0f, 0.0f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            return;
+        }
+        float maxd = std::max({w, h, d});
+        m_boxSize.x = w / maxd;
+        m_boxSize.y = h / maxd;
+        m_boxSize.z = d / maxd;
+    }
+
+    // 3. handle resize (recreate buffers)
+    QSize size = framebufferObject()->size();
+    if (width != size.width() || height != size.height()) {
+        width = size.width();
+        height = size.height();
+
+        // cleanup old resources if they exist
+        if (pboID) {
+            if (cudaResource) cudaGraphicsUnregisterResource(cudaResource);
+            glDeleteBuffers(1, &pboID);
+            glDeleteTextures(1, &textureID);
+        }
+
+        // A. Create OpenGL Texture
+        glGenTextures(1, &textureID);
+        glBindTexture(GL_TEXTURE_2D, textureID);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+
+        // B. Create PBO (Shared Buffer)
+        glGenBuffers(1, &pboID);
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pboID);
+        glBufferData(GL_PIXEL_UNPACK_BUFFER, width * height * sizeof(uchar4), nullptr, GL_DYNAMIC_DRAW);
+
+        // C. Register with CUDA
+        cudaError_t err = cudaGraphicsGLRegisterBuffer(&cudaResource, pboID, cudaGraphicsRegisterFlagsWriteDiscard);
+        if (err != cudaSuccess) qDebug() << "CUDA Register Error:" << cudaGetErrorString(err);
+
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    }
+
+    // run CUDA kernel
+
+    // A. Lock buffer for CUDA
+    cudaGraphicsMapResources(1, &cudaResource, 0);
+
+    // B. Get Device Pointer
+    uchar4* d_ptr;
+    size_t num_bytes;
+    cudaGraphicsResourceGetMappedPointer((void**)&d_ptr, &num_bytes, cudaResource);
+
+    // C. Launch Kernel (Passing both rotation angles)
+    VolumeRenderer::launchKernel(d_ptr, volTex.getTexture(), width, height, m_renderRotX, m_renderRotY, m_renderOpc, m_boxSize);
+
+    // D. Unlock Buffer for OpenGL
+    cudaGraphicsUnmapResources(1, &cudaResource, 0);
+
+    // DRAW TO SCREEN (OpenGL)
+
+    // Copy PBO -> Texture (Fast GPU-to-GPU copy)
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pboID);
+    glBindTexture(GL_TEXTURE_2D, textureID);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, 0);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+
+    // Draw Fullscreen Quad
+    glEnable(GL_TEXTURE_2D);
+    glBegin(GL_QUADS);
+    glTexCoord2f(0, 1); glVertex2f(-1, -1);
+    glTexCoord2f(1, 1); glVertex2f( 1, -1);
+    glTexCoord2f(1, 0); glVertex2f( 1,  1);
+    glTexCoord2f(0, 0); glVertex2f(-1,  1);
+    glEnd();
+    glDisable(GL_TEXTURE_2D);
+
+    // force continuous rendering
+    update();
+}
+```
+
+### src/VolumeRenderer.cu
+```
+#include "volumeRenderer.cuh"
+#include "ray.cuh"
+#include "CudaUtils.cuh"
+
+namespace {
+__global__ void renderKernel(cudaTextureObject_t volumeTex, uchar4* d_output, int width, int height, float angleX, float angleY, float opc, float3 boxSize) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    int index = y * width + x;
+
+    if (x >= width || y >= height) return;
+
+    // 1. Normalize Screen Coordinates (-1.0 to +1.0)
+    // We adjust 'u' by the window aspect ratio so the volume doesn't stretch when window resizes
+    float u = ((x / (float)width) - 0.5f) * 2.0f;
+    float v = ((y / (float)height) - 0.5f) * 2.0f;
+    u *= (float)width / (float)height;
+
+    // 2. Ray Setup (Camera at Z = -2.0 to see full rotation)
+    Ray pixelRay(make_float3(u, v, -2.0f), make_float3(0.0f, 0.0f, 1.0f));
+
+    float t = 0.0f;
+    float dt = 1.0f / 256.0f;
+    float3 accColor = make_float3(0.0f, 0.0f, 0.0f);
+    float accAlpha = 0.0f;
+
+    // Calculate center based on the actual box size
+    float3 center = boxSize * 0.5f;
+
+    // pre-calculate sines and cosines to save performance
+    float cY = cosf(angleY); // (left/right)
+    float sY = sinf(angleY);
+    float cX = cosf(angleX); // (up/down)
+    float sX = sinf(angleX);
+
+    while (t < 4.0f && accAlpha < 0.99f) { // Increased max t to 4.0 for rotation space
+        float3 rawPos = pixelRay.point_at(t);
+
+        // --- 3D ROTATION MATH ---
+
+        // 1. Use rawPos (centered at 0,0,0 relative to camera ray)
+        float3 p = rawPos;
+        float3 temp = p;
+
+        // 2. Rotate around Y-Axis (Left/Right)
+        p.x = temp.x * cY - temp.z * sY;
+        p.z = temp.x * sY + temp.z * cY;
+
+        // update temp for next rotation
+        temp = p;
+
+        // 3. Rotate around X-Axis (Up/Down)
+        p.y = temp.y * cX - temp.z * sX;
+        p.z = temp.y * sX + temp.z * cX;
+
+        // 4. Shift to Volume Coordinates (0 to boxSize)
+        float3 pos = p + center;
+        // ------------------------
+
+        // check bounds using boxSize
+        float density = 0.0f;
+        if (pos.x >= 0.0f && pos.x <= boxSize.x &&
+            pos.y >= 0.0f && pos.y <= boxSize.y &&
+            pos.z >= 0.0f && pos.z <= boxSize.z) {
+
+            // normalize back to 0..1 for texture lookup
+            density = tex3D<float>(volumeTex, pos.x / boxSize.x, pos.y / boxSize.y, pos.z / boxSize.z);
+        }
+
+        float4 pixColor = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+        //  for human head
+
+            if (density > 0.6f) { // bones
+                pixColor = make_float4(1.0f, 1.0f, 1.0f, density * 0.9f);
+            }
+            else if (density > 0.3f) { // muscle
+                pixColor = make_float4(0.8f, 0.2f, 0.2f, density * 0.2f);
+            }
+            else if (density > 0.15f) { // skin
+                pixColor = make_float4(1.0f, 0.8f, 0.6f, density * 0.05f);
+            }
+
+
+        // for lobseter
+        /*if (density > 0.5f) {
+            pixColor = make_float4(1.0f, 0.2f, 0.1f, density * 0.9f);
+        }
+        else if (density > 0.25f) {
+            pixColor = make_float4(0.9f, 0.8f, 0.8f, density * 0.2f);
+        }
+        else if (density > 0.15f) {
+            pixColor = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }*/
+
+        if (pixColor.w > 0.0 && density > opc) {
+            float alpha = pixColor.w * 0.5f;
+            float visibility = 1.0f - accAlpha;
+            accColor.x += pixColor.x * alpha * visibility;
+            accColor.y += pixColor.y * alpha * visibility;
+            accColor.z += pixColor.z * alpha * visibility;
+            accAlpha += alpha * visibility;
+        }
+        t += dt;
+    }
+
+    d_output[index] = make_uchar4(
+        (unsigned char)(fminf(accColor.x, 1.0f) * 255.0f),
+        (unsigned char)(fminf(accColor.y, 1.0f) * 255.0f),
+        (unsigned char)(fminf(accColor.z, 1.0f) * 255.0f),
+        255
+        );
+}
+}
+
+void VolumeRenderer::resize(int w, int h) {
+    if (w == width && h == height) return; // if there is no change
+
+    width = w; // update the width
+    height = h; // update the height
+
+    if (d_output != nullptr) { // delete the old Image
+        cudaFree(d_output);
+        d_output = nullptr;
+    }
+
+    CHECK_CUDA(cudaMalloc((void**)&d_output, sizeof(uchar4) * width * height)); // malloc for the new size
+
+    gridSize = dim3((width + blockSize.x - 1) / blockSize.x, (height + blockSize.y - 1) / blockSize.y); // the new gridsize
+}
+
+void VolumeRenderer::render(const VolumeTexture& volume) {
+    // Legacy render function (assumes 1x1x1 box)
+    float3 defaultBox = make_float3(1.0f, 1.0f, 1.0f);
+    renderKernel<<<gridSize, blockSize>>> ( // call the gpu rendering function
+        volume.getTexture(), // the volume texture
+        d_output, // the out put buffer
+        width, // the screen width
+        height, // the screen height
+        0.0f, 0.0f, 0.0f, defaultBox
+        );
+
+    CHECK_CUDA(cudaGetLastError()); // check for errors
+    CHECK_CUDA(cudaDeviceSynchronize()); // synchronize with the cpu
+}
+
+std::vector<uchar4> VolumeRenderer::getFrameBuffer() {
+    std::vector<uchar4> frameBuffer(width * height);
+    CHECK_CUDA(cudaMemcpy(frameBuffer.data(), d_output, sizeof(uchar4) * width * height, cudaMemcpyDeviceToHost));
+    return frameBuffer;
+}
+
+void VolumeRenderer::cleanup() {
+    if (d_output != nullptr) { // delete the Image
+        cudaFree(d_output);
+        d_output = nullptr;
+    }
+}
+
+void VolumeRenderer::launchKernel(uchar4* d_output, cudaTextureObject_t texObj, int width, int height, float angleX, float angleY, float opc, float3 boxSize) {
+    dim3 blockSize(16, 16);
+    dim3 gridSize((width + 15) / 16, (height + 15) / 16);
+    renderKernel<<<gridSize, blockSize>>>(texObj, d_output, width, height, angleX, angleY, opc, boxSize);
+    CHECK_CUDA(cudaGetLastError());
+}
+```
+
+### src/VolumeTexture.cu
+```
+#include "volumeTexture.cuh"
+#include "cudaUtils.cuh"
+
+
+void VolumeTexture::loadVolume(const std::vector<uint8_t>& hostData, int width, int height, int depth) {
+	// preparing the cuda array to get the data
+	cudaChannelFormatDesc channelDesc = cudaCreateChannelDesc<uint8_t>();
+	cudaExtent volumeSize = make_cudaExtent(width, height, depth);
+	CHECK_CUDA(cudaMalloc3DArray(&contentArray, &channelDesc, volumeSize));
+	//*****************************************
+
+	// copying the data from the linear host array
+	cudaMemcpy3DParms copyParms = { 0 };
+	copyParms.srcPtr = make_cudaPitchedPtr((void*)(hostData.data()), width * sizeof(uint8_t), width, height);
+	copyParms.dstArray = contentArray;
+	copyParms.extent = volumeSize;
+	copyParms.kind = cudaMemcpyHostToDevice;
+
+	CHECK_CUDA(cudaMemcpy3D(&copyParms));
+	//*******************************************
+
+	// create the texture object
+	
+	// 1. prepare rsource description
+	struct cudaResourceDesc resDesc;
+	memset(&resDesc, 0, sizeof(resDesc));
+	resDesc.resType = cudaResourceTypeArray;
+	resDesc.res.array.array = contentArray;
+	//********************************
+
+	// 2. texture description
+	struct cudaTextureDesc textureDesc;
+	memset(&textureDesc, 0, sizeof(textureDesc));
+
+	textureDesc.addressMode[0] = cudaAddressModeClamp;
+	textureDesc.addressMode[1] = cudaAddressModeClamp;
+	textureDesc.addressMode[2] = cudaAddressModeClamp;
+
+	textureDesc.filterMode = cudaFilterModeLinear;
+
+	textureDesc.readMode = cudaReadModeNormalizedFloat;
+	textureDesc.normalizedCoords = true;
+
+	CHECK_CUDA(cudaCreateTextureObject(&textureObject, &resDesc, &textureDesc, NULL));
+	//*************************
+
+	//***************************
+}
+void VolumeTexture::cleanup() {
+	// ensure that device finshed its job
+	cudaDeviceSynchronize();
+	//********************
+
+	// destroy the texture;
+	if (textureObject != 0) {
+		cudaDestroyTextureObject(textureObject);
+		textureObject = 0;
+	}
+	//********************
+
+	// free the cuda array
+	if (contentArray != nullptr) {
+		cudaFreeArray(contentArray);
+		contentArray = nullptr;
+	}
+	//********************
+}
+```
+
+### src/main.cpp
+```
+#include <QGuiApplication>
+#include <QQmlApplicationEngine>
+#include <QQuickWindow>
+
+int main(int argc, char *argv[]) {
+    QQuickWindow::setGraphicsApi(QSGRendererInterface::OpenGL);
+
+    QGuiApplication app(argc, argv);
+
+    QQmlApplicationEngine engine;
+    const QUrl url(u"qrc:/MyVolRender/main.qml"_qs);
+
+    QObject::connect(&engine, &QQmlApplicationEngine::objectCreated,
+                     &app, [url](QObject *obj, const QUrl &objUrl) {
+                         if (!obj && url == objUrl)
+                             QCoreApplication::exit(-1);
+                     }, Qt::QueuedConnection);
+
+    engine.load(url);
+
+    return app.exec();
+}
+```

@@ -1,0 +1,171 @@
+A GPU-driven game engine written in Rust, with meshlet-based rendering and an editor. - feat(lighting): GPU clustering — the froxel grid (#780) by lobinuxsoft · Pull Request #807 · lobinuxsoft/kooch
+
+feat(lighting): GPU clustering — the froxel grid (#780) by lobinuxsoft · Pull Request #807 · lobinuxsoft/kooch · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+lobinuxsoft
+commented
+Aug 13, 2026
+Copy link
+Copy Markdown
+Owner
+Closes #780.
+Every pixel iterated every light in the scene (inti_pbr.wgsl:1131). A lamp across the map was evaluated in every fragment, shadow-map sample included, so the cost was pixels × lights, multiplied — the frame's largest measured term on the OneXFly, and the reason raster + shade scaled worse than linearly with resolution.
+inti_shade now walks the lights of its own froxel.
+The four passes
+pass
+kind
+what it does
+z-slice
+compute
+one thread per light → the work list, and the raster's draw args
+finalize
+compute
+clamps those args to what the list can hold
+count
+raster
+one fragment per (cell, light) pair → how many of each type per cell
+allocate
+compute
+Hillis-Steele scan, then a sequential carry → where each cell's run starts
+populate
+raster
+the same source compiled again → the indices themselves
+The two middle passes are draws, not dispatches. The grid is WxHxD and the pass runs on a WxH viewport, drawing each (light, slice) pair as a quad over the cells it can reach — so one fragment invocation is exactly one (cell, light) pair, scheduled by the hardware that exists to schedule quads. Colour writes are off.
+What was copied deliberately, and what was not
+🟢 Ranges per type, not one light list. Point, spot, reflection probe, irradiance volume and decal each get a consecutive range per cell. The last three do not exist yet and cost nothing to walk. Building it as "lights per cluster" produces half of it and the other half is a rewrite — the warning in the issue.
+🟢 The grid is built once. #477 (VSM page marking), #731 (fog froxels) and the single shadow-page pool all want this same structure.
+🔴 No readback to size the far plane. Kóoch projects with an infinite reversed-Z frustum (ADR 0002), so there is no far plane to read one off, and Bevy's answer — read back the furthest light, resize next frame — is a readback in the hot path. ClusterSettings::far is a setting (200 m). A light past it lands in the last slice with everything behind it: conservative, never wrong, just not saving work out there.
+🔴 The light record is read as it is. gpu_light.rs predicted clustering would want its own positions/ranges array. It does not: the grid touches each light once per pass, not once per pixel, so the scattered fetch SoA would avoid is not on any hot path — and a second array is a copy to keep in step every frame. The prediction and why it did not hold are both written down there now.
+⚠️ Directional lights are not clustered. They reach every cell. They are the light buffer's leading entries and the shader walks them linearly, which is only correct while they are a prefix — directional_lights_are_a_prefix is what holds that, verified failing.
+🔴 The bug the tests caught, and the one that nearly got through
+The cone test culls along the light's back axis, not the direction it shines in: the offset runs from the cell to the light, so a cell inside the cone must come out positive. With it forwards, every lit cell was thrown out by the back-cull and the scene rendered lit only where the spot was not pointing.
+What is worth recording is that occupied(cells) > 0 passed with the bug in — cells behind the light were being filled. The test that failed asks whether the cell a lit point falls in holds the light that lights it. spot_shadows was already failing at that point and could not say why; the grid test names it in one line without rendering anything.
+⚠️ Bevy makes the same flip and assigns it to a variable called world_light_direction immediately after negating what they called the reverse. Reading the name instead of the maths is how this was wrong the first time.
+Tests
+cluster_grid.rs (GPU, new): a light in front lands in cells · one behind lands nowhere · the count pass and the populate pass agree (the issue's acceptance criterion) · a wider range touches more cells · a spot reaches its cone · the cell a lit point falls in holds the light · the spot_shadows scene lights its floor
+cluster/tests.rs: all four shader modules parse and validate through naga, with no device
+grid/tests.rs: the slice mapping — the near field is slice 0, slices grow with distance, past the far plane piles into the last one
+The whole workspace is green, spot_shadows and point_shadows included.
+🟡 What this PR does NOT claim
+Nothing has measured it on the handheld. The grid has tests saying it is correct and no capture saying it is faster. KOOCH_CLUSTERING=off falls back to the linear walk with the same image, so the A/B is one environment variable, same camera, same scene. Until that capture exists, #780 is a change in how the frame is spent.
+Docs land in the same PR: the lighting chapter has the grid, and the roadmap's row says "built, not yet measured".
+lobinuxsoft
+added 2 commits
+August 13, 2026 14:30
+feat(lighting): cluster lights into a froxel grid on the GPU
+…
+9deff95
+```
+Every pixel iterated every light in the scene. A lamp on the other side
+of the map was evaluated in every fragment — falloff, cone, and the
+shadow map sample that comes with it — so the cost was pixels x lights,
+multiplied. Measured on the OneXFly, that loop was the frame's largest
+term: `raster + shade` scaled worse than linearly with resolution
+because each new pixel paid for the whole light list again.
+
+The view frustum is now diced into a grid of cells, logarithmic along
+the view axis, and each cell holds the lights that reach it. Four
+passes build it, ported from Bevy 0.19:
+
+  z-slice   compute, one thread per light -> the work list + draw args
+  count     raster,  one fragment per (cell, light) pair
+  allocate  compute, a prefix sum over the counts
+  populate  raster,  the same source compiled again
+
+The two middle passes are draws rather than dispatches, which is the
+part most descriptions of clustering leave out: the grid is WxHxD and
+the pass runs on a WxH viewport, so one fragment invocation is one
+(cell, light) pair, scheduled by the hardware built to schedule quads.
+
+Each cell reserves a range for reflection probes, irradiance volumes
+and decals as well. None of them exist yet and the ranges cost nothing
+to walk — building this as "lights per cluster" produces half of it and
+the other half is a rewrite. It is also what #477 marks shadow pages
+with and what #731 integrates fog through: one grid, built once.
+
+Directional lights are not in it. They reach every cell, so a cell
+listing them would say nothing; they are the light buffer's leading
+entries and the shader walks them linearly.
+
+Two deliberate divergences from upstream:
+
+- No readback to size the grid's far plane. Kooch projects with an
+  infinite reversed-Z frustum, so there is no far plane to read one
+  off, and Bevy's answer is a readback in the hot path. It is a
+  setting instead, and a light past it lands in the last slice with
+  everything behind it — conservative, never wrong.
+- The light record is read as it is rather than copied into a
+  positions/ranges pair. The grid touches each light once per pass,
+  not once per pixel, so the scattered fetch that would avoid is not
+  on any hot path.
+
+KOOCH_CLUSTERING=off falls back to the linear walk, same image, for
+the A/B this has to be measured with.
+
+The cone test culls along the light's BACK axis, not the direction it
+shines in: the offset runs from the cell to the light, so a cell inside
+the cone has to come out positive. Getting that backwards lit the scene
+everywhere the spot was not pointing, and the GPU test that caught it
+asks whether the cell a lit point falls in holds the light that lights
+it — "some cell holds it" passed with the bug in.
+```
+docs(lighting): the froxel grid, and what has not been measured yet
+…
+2ee8c3a
+```
+The lighting chapter gets the grid: what it is, why two of its four
+passes are draws, why the slices are logarithmic, and why the far plane
+is a setting where Bevy reads one back.
+
+The roadmap's #780 row moves to "built, not yet measured" rather than
+to done. The grid has GPU tests saying it is correct — a lit point's
+cell holds the light that lights it, and the count pass agrees with the
+populate pass — and no capture saying it is faster. The A/B is one
+environment variable and nobody has run it on the handheld.
+
+Also corrects two comments the change made false: the warning in
+`buffer.rs` that said clustering "is not implemented yet", and the note
+in `gpu_light.rs` predicting that clustering would want its own
+positions/ranges array. It does not, and the reason is written down
+next to the prediction.
+```
+lobinuxsoft
+merged commit 7c1bb12
+into
+development
+Aug 13, 2026
+lobinuxsoft
+deleted the
+feat/gpu-clustering
+branch
+August 13, 2026 17:36
+lobinuxsoft
+mentioned this pull request
+Aug 13, 2026
+feat(lighting): GPU clustering — the froxel rasterizer
+#780
+Open
+1 of 3 tasks
+lobinuxsoft
+mentioned this pull request
+Sep 14, 2026
+feat(render): Clustered Forward+ light culling
+#485
+Closed
+5 tasks
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

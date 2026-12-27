@@ -1,0 +1,258 @@
+Reserved `Texture2D` resources on DirectX map every tile today, and Vulkan ignores `IsReserved` on pipeline textures. Add a per-tile mapping to reserved `Texture2D` and `RWTexture2D` resources, including `Depth32` `Texture2D` resources, and map and upload only the selected tiles on DirectX and Vulkan. Report a pipeline error for reserved textures on Metal. Test reads from mapped and unmapped tiles, and document the mapping.
+
+## Acceptance Criteria
+
+### Per-tile mapping in the pipeline
+
+- [ ] Add the `TileMap` per-tile mapping to the YAML pipeline format, and pass it to sparse texture creation, in [include/Support/Pipeline.h], [lib/Support/Pipeline.cpp] and [lib/Support/OffloadMigration.cpp].
+- [ ] Reject declarations invalid under the `TileMap` per-tile mapping with a pipeline error before execution in [lib/Support/Pipeline.cpp]. Also reject `IsReserved: true` on texture kinds other than `Texture2D` and `RWTexture2D`, `TilesMapped` on any texture, and `MipLevels` other than 1 on any reserved texture, with or without a `TileMap`.
+
+### DirectX execution
+
+- [ ] Map only the selected tiles and upload data only to them on DirectX, in [lib/API/Device.cpp], [include/API/Encoder.h] and [lib/API/DX/Device.cpp].
+
+### Vulkan execution
+
+- [ ] Create sparse 2D images for reserved `Texture2D` and `RWTexture2D` pipeline resources, which today go through `createImage(Resource&, …)` and ignore `IsReserved`, bind only the selected tiles and upload data only to them on Vulkan, in [lib/API/VK/Device.cpp].
+- [ ] Order the sparse bind with the queue's existing timeline semaphore, and bind on a sparse-binding queue family, in [lib/API/VK/Device.cpp].
+- [ ] Report the `residencyStandard2DBlockShape` and `residencyNonResidentStrict` sparse properties on Vulkan in [lib/API/VK/Device.cpp].
+
+### Metal execution
+
+- [ ] Report a pipeline error that names the resource for any texture with `IsReserved: true` or a `TileMap` on Metal, before any GPU work, in [lib/API/MTL/MTLDevice.cpp].
+
+### Depth32 resources
+
+- [ ] Accept `Format: Depth32` for reserved `Texture2D` resources with a `TileMap`, and report an error when the device cannot create a sparse `Depth32` texture, in [lib/Support/Pipeline.cpp], [lib/API/DX/Device.cpp] and [lib/API/VK/Device.cpp].
+- [ ] Report whether `VK_FORMAT_D32_SFLOAT` supports sparse residency with the standard 2D block shape on Vulkan in [lib/API/VK/Device.cpp].
+
+### Lit features
+
+- [ ] Add the `SparseTexture2D` lit feature to [test/lit.cfg.py]. Set it on DirectX devices whose reported `TiledResourcesTier` is 2 or higher. Set it on Vulkan devices that report `sparseBinding`, `sparseResidencyImage2D`, `residencyStandard2DBlockShape` and `residencyNonResidentStrict` as true.
+- [ ] Add the `SparseTextureDepth32` lit feature to [test/lit.cfg.py]. Set it on DirectX devices whose reported `TiledResourcesTier` is 2 or higher. Set it on Vulkan devices that have `SparseTexture2D` and sparse `Depth32` support.
+
+### Tests and documentation
+
+- [ ] Check `Load` and `operator[]` results from mapped and unmapped tiles of partially mapped `Texture2D` and `RWTexture2D` resources with an asymmetric `TileMap` in `test/Tools/Offloader/SparseTileMap.test` (new).
+- [ ] Check `Load` results from mapped and unmapped tiles of a partially mapped `Depth32` `Texture2D` resource in `test/Tools/Offloader/SparseTileMap.depth32.test` (new).
+- [ ] Check the pipeline errors for declarations invalid under the `TileMap` per-tile mapping, and for `IsReserved` on other texture kinds, `TilesMapped` on a texture and `MipLevels` other than 1 on a reserved texture, in `test/Tools/Offloader/SparseTextureValidation.test` (new).
+- [ ] Check the Metal pipeline error for a reserved `Texture2D` in `test/Tools/Offloader/SparseTextureMetal.test` (new).
+- [ ] Document `IsReserved`, `TilesMapped`, the `TileMap` per-tile mapping, the `Depth32` support, the values of unmapped reads and the `SparseTexture2D` and `SparseTextureDepth32` lit features in the "YAML Pipeline Format" section of [README.md#yaml-pipeline-format].
+
+## Notes
+
+- Unmapped reads return zero only on D3D12 Tiled Resources Tier 2 or higher and on Vulkan devices with `residencyNonResidentStrict`. Elsewhere they are undefined, so the data checks need those gates.
+- Tile shapes depend on the texel size. A per-tile mapping matches the same tile grid on both APIs only when the Vulkan device uses the standard block shape (`residencyStandard2DBlockShape`).
+- Vulkan has no memory heaps today: `createMemoryHeap` returns "Vulkan backend does not yet support memory heaps." ([lib/API/VK/Device.cpp:L3198-3203]).
+- `createSparseTextureWithData` copies the whole upload buffer into the texture ([lib/API/Device.cpp:L539-541]). A copy into an unmapped tile is not valid on Vulkan.
+- A D3D12 `CopyTextureRegion` into a depth resource must copy the whole subresource, so `Depth32` cannot use per-tile copies on DirectX. Tier 2 discards writes to NULL-mapped tiles, so a whole-subresource copy leaves unmapped tiles unmapped.
+- [Hardware support for Direct3D 12.1 formats] lists tiled-resource support per format: `D32_FLOAT` is required, and the formats with stencil are not supported. `D3D12_FORMAT_SUPPORT2_TILED` reports support at run time.
+- Some requirements here follow the working decisions in the draft of `Write a proposal for sparse texture resources in the offload test suite`. They may change before that proposal merges; if they do, follow the merged proposal and update this ticket.
+
+### Suggested Implementation
+
+<details>
+<summary>Show details</summary>
+
+#### HLSL Interface
+
+- The tests read the resources with `Load` and `operator[]` only. They call no method with a `Status` parameter and no `CheckAccessFullyMapped`, so they do not depend on Clang texture status support.
+
+#### Expected results
+
+- Implement this YAML and these gates:
+
+  ```yaml
+  Buffers:
+    - Name: Tex
+      Format: Float32
+      Channels: 4
+      OutputProps: { Width: 128, Height: 128, Depth: 1, MipLevels: 1 }
+      FillSize: 262144
+      FillValue: 1.5  # nonzero
+  DescriptorSets:
+    - Resources:
+      - Name: Tex
+        Kind: Texture2D
+        IsReserved: true
+        TileMap: [1, 0,
+                  1, 1]
+        DirectXBinding: { Register: 0, Space: 0 }
+        VulkanBinding: { Binding: 0 }
+  ```
+
+- `TileMap` holds one `0` (unmapped) or `1` (mapped) per standard tile of mip 0, in row-major order with x fastest. A 64 KiB standard tile of a 16-byte texel is 64×64 texels, so the 128×128 `Float32` × 4 texture above has 2×2 tiles.
+- No `TileMap` on a reserved texture keeps today's behavior: every tile is mapped. `TilesMapped` keeps its buffer meaning: the number of mapped tiles from the start of a reserved buffer.
+- Fill each texture with one nonzero `FillValue` through `FillSize`; a 64 KiB tile holds at least 4,096 texels, so inline `Data` is not practical. Texels of unmapped tiles are not uploaded.
+- Expected value of a mapped texel: the texture's `FillValue`. Expected value of an unmapped texel: zero. Read texels at tile corners, use an asymmetric `TileMap` such as `[1, 0, 1, 1]` so that a harness that orders tiles column-major fails, and give result buffers a nonzero `FillValue`, so a missing read or a read of the wrong tile fails.
+- Compare with `BufferExact`.
+
+#### Offload test suite
+
+- [include/Support/Pipeline.h]: add `std::optional<std::vector<uint32_t>> TileMap` to `Resource`, beside `TilesMapped` and `IsReserved` ([include/Support/Pipeline.h:L274-275]).
+- [lib/Support/Pipeline.cpp]: map the optional `TileMap` key beside `TilesMapped` ([lib/Support/Pipeline.cpp:L563-564]). The mapping runs before the buffer is resolved, so validate after resolution: reject `TileMap` on kinds other than `Texture2D` and `RWTexture2D` in the resolution loop ([lib/Support/Pipeline.cpp:L183-201]), and check the rest beside `validateTextureResource` ([lib/Support/Pipeline.cpp:L29-82]): `IsReserved` is true; `TilesMapped` is absent; `MipLevels` is 1; every value is 0 or 1; the length equals the tile grid. Compute the grid from the standard 2D tile shape of the format (64 KiB tiles: 4-byte texels → 128×128, 8-byte → 128×64, 16-byte → 64×64) and the mip-0 size. The lit gates require standard shapes on both APIs.
+- [lib/Support/Pipeline.cpp]: also reject, with or without a `TileMap`: `IsReserved: true` on texture kinds other than `Texture2D` and `RWTexture2D`; `TilesMapped` on any texture; `MipLevels` other than 1 on any reserved texture.
+- [include/API/Device.h] and [lib/API/Device.cpp]: give `createSparseTextureWithData` ([include/API/Device.h:L464-470], [lib/API/Device.cpp:L443-544]) the tile map. Size the backing heap for the mapped tiles only, and submit one `TileMapping` per mapped tile with consecutive `BackingTileOffset` values. Upload each mapped tile with a region copy.
+- [lib/Support/OffloadMigration.cpp]: pass `R.TileMap` at the `createSparseTextureWithData` call ([lib/Support/OffloadMigration.cpp:L292-300]).
+- [include/API/Encoder.h]: add a region form of `copyBufferToTexture` ([include/API/Encoder.h:L107]) that copies one texel box. The base class returns a not-supported error; implement it for DirectX and Vulkan.
+- `Depth32` (`D32Float`, no stencil) is a 4-byte format: 128×128 standard tiles. In [lib/Support/Pipeline.cpp], accept it with a `TileMap` only on `Texture2D`; reject it on `RWTexture2D`, as Vulkan already rejects writable `Depth32` images ([lib/API/VK/Device.cpp:L4039-4041]).
+- [test/lit.cfg.py]: in the DirectX block, add `SparseTexture2D` and `SparseTextureDepth32` when `device["Features"].get("TiledResourcesTier", 0)` is 2 or higher. In the Vulkan block ([test/lit.cfg.py:L247-279]), add `SparseTexture2D` when all four values are true, as `multi-viewport` combines two values. Add `SparseTextureDepth32` when the `SparseTexture2D` condition holds and `SparseResidencyDepth32` is true.
+
+#### DirectX
+
+- Reserved textures already exist: `CreateReservedResource` with `D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE` ([lib/API/DX/Device.cpp:L2343-2348], [lib/API/DX/Device.cpp:L2382-2387]). `updateTileMappingsImpl` already maps one box per `TileMapping` and unmaps with `D3D12_TILE_RANGE_FLAG_NULL` when there is no heap ([lib/API/DX/Device.cpp:L818-861]).
+- Implement the region copy with `CopyTextureRegion` and a source footprint offset, beside `copyBufferToTexture` ([lib/API/DX/Device.cpp:L1086]).
+- `Depth32` textures are created today as `DXGI_FORMAT_D32_FLOAT` without `D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL` and read through an `R32_FLOAT` view ([lib/API/DX/DXResources.h:L78-95]). Keep this for reserved textures.
+- Before `CreateReservedResource`, query `D3D12_FEATURE_FORMAT_SUPPORT` and report an error when `D3D12_FORMAT_SUPPORT2_TILED` is missing, as `validateDXFormatSampleCount` queries format support ([lib/API/DX/Device.cpp:L168-174]).
+- For `Depth32`, upload with one whole-subresource `CopyTextureRegion` after the mapping instead of per-tile copies. Tier 2 discards the writes to NULL-mapped tiles.
+- DirectX sets `SparseTexture2D` and `SparseTextureDepth32` at `TiledResourcesTier` 2 or higher: Tier 2 reads NULL-mapped tiles as zero, and tiled-resource support for `D32_FLOAT` is required hardware support.
+
+#### Vulkan
+
+- [lib/API/VK/Device.cpp]:
+  - Pipeline textures go through `createImage(Resource&, …)` ([lib/API/VK/Device.cpp:L4036-4072], called at [lib/API/VK/Device.cpp:L4153]), which ignores `IsReserved`. Give reserved `Texture2D` and `RWTexture2D` resources a sparse path there, or route them through `Device::createTexture`, whose sparse-texture rejection ([lib/API/VK/Device.cpp:L3386-3389]) must then go. Create the image with `VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT`, and check the format with `vkGetPhysicalDeviceSparseImageFormatProperties` using the usage flags the image is created with. `querySparseTileShape` already reads `imageGranularity` ([lib/API/VK/Device.cpp:L867-876]).
+  - Queue family selection takes the first graphics and compute family ([lib/API/VK/Device.cpp:L1853-1861]). Prefer a graphics and compute family that also has `VK_QUEUE_SPARSE_BINDING_BIT`, and bind on the queue that submits. Otherwise create a second queue from a family with the bit, bind on it, and create sparse images with `VK_SHARING_MODE_CONCURRENT` across both families, so no queue family ownership transfer is needed.
+  - Implement `createMemoryHeap` ([lib/API/VK/Device.cpp:L3198-3203]) as a `vkAllocateMemory` allocation. Choose the memory type from `vkGetImageMemoryRequirements` of the sparse image, so the heap needs the image or its memory type bits.
+  - Implement `updateTileMappings` for textures ([lib/API/VK/Device.cpp:L1022-1028]) with `vkQueueBindSparse` and one `VkSparseImageMemoryBind` per mapping: offset = tile offset × `imageGranularity`, extent = tile count × `imageGranularity`, memory = the heap or `VK_NULL_HANDLE`, `memoryOffset` = `BackingTileOffset` × tile size. Command buffer barriers do not order sparse binds. Chain a `VkTimelineSemaphoreSubmitInfo` to the `VkBindSparseInfo` so the bind waits on the queue's existing timeline semaphore at its current value and signals the next ([lib/API/VK/Device.cpp:L6185-6246]); a separate sparse queue uses the same semaphore. `updateTileMappings` returns a `SubmitResult` for the new value, and the upload submission waits on it through the existing timeline wait.
+  - Report an error when `imageMipTailFirstLod` is 0: mip 0 is in the mip tail.
+  - Report `residencyStandard2DBlockShape` and `residencyNonResidentStrict` from `VkPhysicalDeviceProperties::sparseProperties` beside `APIMajorVersion` ([lib/API/VK/Device.cpp:L3644-3652]).
+  - Report `SparseResidencyDepth32` as true when `vkGetPhysicalDeviceSparseImageFormatProperties` for `VK_FORMAT_D32_SFLOAT`, `VK_IMAGE_TYPE_2D`, `VK_SAMPLE_COUNT_1_BIT`, the usage flags the reserved image is created with (on the pipeline path, `VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT`) and `VK_IMAGE_TILING_OPTIMAL` returns a depth-aspect entry without `VK_SPARSE_IMAGE_FORMAT_NONSTANDARD_BLOCK_SIZE_BIT`.
+  - Bind and copy `Depth32` tiles with `VK_IMAGE_ASPECT_DEPTH_BIT`.
+- `sparseBinding` and `sparseResidencyImage2D` are already reported ([lib/API/VK/VKFeatures.def:L47-49]) and enabled with every other supported core feature ([lib/API/VK/Device.cpp:L2203-2207]).
+
+#### Metal
+
+- Metal pipeline textures go through `createResource` ([lib/API/MTL/MTLDevice.cpp:L1500-1566]), which silently creates a fully backed texture for a reserved resource. Report a pipeline error that names the resource for any texture with `IsReserved: true` or a `TileMap`, before any GPU work. Metal sets neither `SparseTexture2D` nor `SparseTextureDepth32`.
+
+#### Documentation
+
+- [README.md#yaml-pipeline-format] documents pipeline settings by example and does not mention `IsReserved` or `TilesMapped`. Add a short paragraph with the YAML example above: reserved resources, the buffer meaning of `TilesMapped`, the texture meaning of `TileMap`, `Depth32` support on reserved `Texture2D` resources, zero reads from unmapped tiles under the lit features, and the Vulkan requirements.
+
+#### Test Cases
+
+##### `test/Tools/Offloader/SparseTileMap.test`
+
+- Compute shader, one thread per texel read.
+- `Texture2D<float4>` with the asymmetric `TileMap: [1, 0, 1, 1]`, read with `Load` and `operator[]`, one texel in each mapped and each unmapped tile.
+- `RWTexture2D<float4>` with the same pattern, read with `Load` and `operator[]`.
+- `Texture2D<uint>` of 256×128 texels (4-byte texels, 128×128 tiles, a 2×1 grid) with `TileMap: [1, 0]`, one read in each tile.
+- A texel at a tile corner beside an unmapped tile.
+- `# REQUIRES: SparseTexture2D`.
+
+##### `test/Tools/Offloader/SparseTileMap.depth32.test`
+
+- `Texture2D<float>` with `Format: Depth32`, 256×128 texels (a 2×1 grid of 128×128 tiles), `TileMap: [1, 0]`, one `Load` in each tile.
+- One `FillValue` in (0, 1), exact in `float`.
+- `# REQUIRES: SparseTextureDepth32`.
+
+##### `test/Tools/Offloader/SparseTextureValidation.test`
+
+- `TileMap` without `IsReserved`.
+- `TileMap` on `Texture2DArray`, `Texture3D` and a buffer.
+- `TileMap` and `TilesMapped` together.
+- `TileMap` with `MipLevels: 2`.
+- A value other than 0 or 1.
+- A `TileMap` longer and shorter than the tile grid.
+- `Depth32` with a `TileMap` on `RWTexture2D`.
+- `IsReserved: true` on `Texture2DArray` without a `TileMap`.
+- `TilesMapped` on a texture without a `TileMap`.
+- `MipLevels: 2` on a reserved `Texture2D` without a `TileMap`.
+
+##### `test/Tools/Offloader/SparseTextureMetal.test`
+
+- Reserved `Texture2D` on Metal; checks the pipeline error that names the resource.
+- `# REQUIRES: Metal`.
+
+</details>
+
+## References
+
+<details>
+<summary>DirectX</summary>
+
+- [ID3D12CommandQueue::UpdateTileMappings] — Maps and unmaps tile regions.
+- [D3D12_TILED_RESOURCES_TIER] — Tier 2 reads NULL-mapped tiles as zero.
+- [Texture2D and Texture2DArray subresource tiling] — Standard 2D tile shapes per texel size.
+- [ID3D12GraphicsCommandList::CopyTextureRegion] — Region copies into a texture.
+- [D3D12_FORMAT_SUPPORT2] — `D3D12_FORMAT_SUPPORT2_TILED` per-format support.
+- [Hardware support for Direct3D 12.1 formats] — Tiled-resource support per format.
+
+</details>
+
+<details>
+<summary>Vulkan</summary>
+
+- [Sparse resources] — Sparse images, binding, block shapes and residency.
+- [vkQueueBindSparse] — Queue operation that binds sparse memory.
+- [VkSparseImageMemoryBind] — Per-region image binding.
+- [VkPhysicalDeviceSparseProperties] — `residencyStandard2DBlockShape` and `residencyNonResidentStrict`.
+- [VkPhysicalDeviceFeatures] — `sparseBinding` and `sparseResidencyImage2D`.
+- [vkGetPhysicalDeviceSparseImageFormatProperties] — Sparse support and block shape per format.
+
+</details>
+
+<details>
+<summary>Offload test suite</summary>
+
+- [README.md#yaml-pipeline-format] — Pipeline format and the `BufferExact` result rule.
+- [test/Feature/HLSLLib/PartiallyMappedResources.test] — Existing reserved buffer test with `IsReserved` and `TilesMapped`.
+- [test/Tools/Offloader/ArraySliceValidation.test] — Existing pipeline validation test.
+
+</details>
+
+_Disclaimer: This issue was written with the help of AI and may contain some inaccuracies._
+
+[include/Support/Pipeline.h]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/include/Support/Pipeline.h
+[include/Support/Pipeline.h:L274-275]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/include/Support/Pipeline.h#L274-L275
+[lib/Support/Pipeline.cpp]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/lib/Support/Pipeline.cpp
+[lib/Support/Pipeline.cpp:L563-564]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/lib/Support/Pipeline.cpp#L563-L564
+[lib/Support/OffloadMigration.cpp]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/lib/Support/OffloadMigration.cpp
+[lib/Support/OffloadMigration.cpp:L292-300]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/lib/Support/OffloadMigration.cpp#L292-L300
+[lib/Support/Pipeline.cpp:L183-201]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/lib/Support/Pipeline.cpp#L183-L201
+[include/API/Device.h]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/include/API/Device.h
+[include/API/Device.h:L464-470]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/include/API/Device.h#L464-L470
+[include/API/Encoder.h]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/include/API/Encoder.h
+[include/API/Encoder.h:L107]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/include/API/Encoder.h#L107
+[lib/API/Device.cpp]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/lib/API/Device.cpp
+[lib/API/Device.cpp:L443-544]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/lib/API/Device.cpp#L443-L544
+[lib/Support/Pipeline.cpp:L29-82]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/lib/Support/Pipeline.cpp#L29-L82
+[lib/API/Device.cpp:L539-541]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/lib/API/Device.cpp#L539-L541
+[lib/API/DX/Device.cpp]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/lib/API/DX/Device.cpp
+[lib/API/DX/Device.cpp:L818-861]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/lib/API/DX/Device.cpp#L818-L861
+[lib/API/DX/Device.cpp:L1086]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/lib/API/DX/Device.cpp#L1086
+[lib/API/DX/Device.cpp:L2343-2348]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/lib/API/DX/Device.cpp#L2343-L2348
+[lib/API/DX/Device.cpp:L2382-2387]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/lib/API/DX/Device.cpp#L2382-L2387
+[lib/API/VK/Device.cpp]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/lib/API/VK/Device.cpp
+[lib/API/VK/Device.cpp:L867-876]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/lib/API/VK/Device.cpp#L867-L876
+[lib/API/VK/Device.cpp:L1022-1028]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/lib/API/VK/Device.cpp#L1022-L1028
+[lib/API/VK/Device.cpp:L1853-1861]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/lib/API/VK/Device.cpp#L1853-L1861
+[lib/API/VK/Device.cpp:L2203-2207]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/lib/API/VK/Device.cpp#L2203-L2207
+[lib/API/VK/Device.cpp:L3198-3203]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/lib/API/VK/Device.cpp#L3198-L3203
+[lib/API/VK/Device.cpp:L3386-3389]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/lib/API/VK/Device.cpp#L3386-L3389
+[lib/API/VK/Device.cpp:L3644-3652]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/lib/API/VK/Device.cpp#L3644-L3652
+[lib/API/VK/VKFeatures.def:L47-49]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/lib/API/VK/VKFeatures.def#L47-L49
+[test/lit.cfg.py]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/test/lit.cfg.py
+[test/lit.cfg.py:L247-279]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/test/lit.cfg.py#L247-L279
+[lib/API/VK/Device.cpp:L4036-4072]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/lib/API/VK/Device.cpp#L4036-L4072
+[lib/API/VK/Device.cpp:L4153]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/lib/API/VK/Device.cpp#L4153
+[lib/API/VK/Device.cpp:L6185-6246]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/lib/API/VK/Device.cpp#L6185-L6246
+[lib/API/MTL/MTLDevice.cpp]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/lib/API/MTL/MTLDevice.cpp
+[lib/API/MTL/MTLDevice.cpp:L1500-1566]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/lib/API/MTL/MTLDevice.cpp#L1500-L1566
+[README.md#yaml-pipeline-format]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/README.md#yaml-pipeline-format
+[test/Feature/HLSLLib/PartiallyMappedResources.test]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/test/Feature/HLSLLib/PartiallyMappedResources.test
+[test/Tools/Offloader/ArraySliceValidation.test]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/test/Tools/Offloader/ArraySliceValidation.test
+[ID3D12CommandQueue::UpdateTileMappings]: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12commandqueue-updatetilemappings
+[D3D12_TILED_RESOURCES_TIER]: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ne-d3d12-d3d12_tiled_resources_tier
+[Texture2D and Texture2DArray subresource tiling]: https://learn.microsoft.com/en-us/windows/win32/direct3d11/texture2d-and-texture2darray-subresource-tiling
+[ID3D12GraphicsCommandList::CopyTextureRegion]: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-copytextureregion
+[Sparse resources]: https://docs.vulkan.org/spec/latest/chapters/sparsemem.html
+[vkQueueBindSparse]: https://docs.vulkan.org/refpages/latest/refpages/source/vkQueueBindSparse.html
+[VkSparseImageMemoryBind]: https://docs.vulkan.org/refpages/latest/refpages/source/VkSparseImageMemoryBind.html
+[VkPhysicalDeviceSparseProperties]: https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceSparseProperties.html
+[VkPhysicalDeviceFeatures]: https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceFeatures.html
+[lib/API/VK/Device.cpp:L4039-4041]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/lib/API/VK/Device.cpp#L4039-L4041
+[lib/API/DX/DXResources.h:L78-95]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/lib/API/DX/DXResources.h#L78-L95
+[lib/API/DX/Device.cpp:L168-174]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/lib/API/DX/Device.cpp#L168-L174
+[D3D12_FORMAT_SUPPORT2]: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ne-d3d12-d3d12_format_support2
+[Hardware support for Direct3D 12.1 formats]: https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/hardware-support-for-direct3d-12-1-formats
+[vkGetPhysicalDeviceSparseImageFormatProperties]: https://docs.vulkan.org/refpages/latest/refpages/source/vkGetPhysicalDeviceSparseImageFormatProperties.html

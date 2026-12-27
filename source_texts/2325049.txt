@@ -1,0 +1,288 @@
+Simple, fast, safe, compiled language for developing maintainable software. Compiles itself in <1s with zero library dependencies. Supports automatic C => V translation. https://vlang.io - builtin,vgc: atomic mark bits for parallel mark workers by metif12 · Pull Request #32587 · vlang/v
+
+builtin,vgc: atomic mark bits for parallel mark workers by metif12 · Pull Request #32587 · vlang/v · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+metif12
+commented
+Nov 19, 2026
+Copy link
+Copy Markdown
+Member
+P3 part 2 for #32525, follow-up to #32570: atomic mark bits.
+Replaces the work_lock critical section around mark-bit test-and-set in vgc_shade with a 32-bit compare-and-swap on the mark bitmap (__atomic_fetch_or on gcc/clang, _InterlockedCompareExchange on MSVC, __atomic_compare_exchange_4 on tcc). Only the shared work queue keeps work_lock. The default single-worker path still uses the cheaper plain byte read-modify-write.
+Behavior change: opt-in path only (-d vgc_parallel_mark).
+Tests run: parallel mark test OK; default-mode vgc collect/heap_usage/precise-scan tests OK (3/3); fmt clean; self rebuild attempted (blocked by host paging).
+Important: a pre-existing failure in gc_greentea_spanqueue_vgc_test.v reproduces at the previous commit b00086d too, so it is NOT caused by this change. I reverted my debug prints in that test.
+Touched: vlib/builtin/vgc_scan.h, vlib/builtin/vgc_d_vgc.c.v, vlib/builtin/vgc_gc_d_vgc.c.v, doc/docs.md.
+Destination: vlang/v PR from metif12/v:gc-atomic-marks.
+medvednikov
+commented
+Nov 19, 2026
+Copy link
+Copy Markdown
+Member
+Reviewed exact head 5f7df6cce9d22be49205600076d0dcb88c05fde6: changes requested; not ready to merge into dev. CI statuses were ignored. I reviewed and cleanly projected the complete 7-commit, 14-file stack onto dev at 8d7431935e518d36e94750ca6b3db9fe4ff26952, then rebuilt the compiler.
+[P1] Keep the atomic bitmap representation consistent with byte-indexed marking and sweeping. The new vgc_bitmap_atomic_test_set ORs 1u << (index & 31) into a native uint32_t, but vgc_bitmap_get, the non-atomic setter, and the sweep all interpret bits[index >> 3] with bit index & 7. On a big-endian target, setting index 0 writes 00 00 00 01, marking object 24 while leaving object 0 unmarked. This can reclaim live objects under -d vgc_parallel_mark. Use an endian-correct word mask or a byte atomic operation. This finding is established from the actual accessors and an executed endian-layout model (all 1,024 indices match on little-endian and mismatch on big-endian), not a claimed native big-endian run.
+[P1] Preserve every object's pointer layout within a size-class span. The stack routes ordinary heap struct literals through vgc_memdup_typed, while vgc_malloc_typed_opts still chooses a span only by size class and retains its first typed allocation's map. Two equal-sized structs Front { child &Leaf; value u64 } and Back { value u64; child &Leaf } share map 1. After clearing marks, shading only back, and draining the marker, its live child remains unmarked (0, expected 1). This fails on this freshly rebuilt candidate and passes on unchanged dev. It occurs with ordinary -gc vgc. Please segregate incompatible layouts, keep maps per allocation, or scan mixed-layout spans conservatively; typed and untyped objects must also coexist safely.
+[P1] Bound pointer offsets, rather than pointer-field counts, before building the 64-bit map. vgc_struct_ptrmap_expr checks words >= 64 but shifts by offsetof / sizeof(voidptr). For struct Wide { first &Leaf; pad [64]u64; last &Leaf }, the last pointer is at byte 520 / word 65 on this host. The emitted shift is outside the map's width. The candidate produces map 1 and leaves last unmarked; the same reachability control passes on dev. Fall back to conservative scanning whenever a required pointer offset cannot fit.
+[P1] Preserve the representative across recursive span enqueueing. vgc_drain_spanq scans span.rep_addr before using it to set the scanned bit. Scanning can enqueue another same-span object and replace that field. In an independent graph root -> left/right, left -> leaf, the leaf's mark remains 0 under -d vgc_greentea; unchanged dev marks it correctly. The follow-up #32591's snapshot/scanned-before-scan change makes this exact control pass, but that fix is absent here.
+Both supplied parallel-mark and GreenTea span-queue tests pass, and all 11 changed V files pass formatting verification. The three independent reachability controls above fail on this candidate and pass on unchanged dev. The reachability controls clear mark bits, shade a known root, and inspect child marks without sweeping, so conservative stack roots cannot hide missed graph edges.
+A separate Linux/GCC stress test of the actual headers confirms that the atomic mark helper retains all 1,024 marks under four contending threads. The inherited shared-counter race remains: four million vgc_counter_add calls yielded 1,506,189, because the 64-bit macro uses a volatile read/modify/write. Those shared parallel counters need atomics or per-worker aggregation.
+Broad compiler suites, hardware performance measurements, and native big-endian/Windows testing were not run after the blocking reachability failures were established.
+medvednikov
+mentioned this pull request
+Nov 19, 2026
+builtin,vgc: fix GreenTea span queue losing marks on re-enqueue
+#32591
+Closed
+metif12
+mentioned this pull request
+Nov 21, 2026
+builtin,vgc,prealloc,autofree: consolidated memory stacks on dev
+#32695
+Closed
+metif12
+commented
+Nov 21, 2026
+Copy link
+Copy Markdown
+Member
+Author
+Superseded by consolidated PR #32695. The endian fix from 2c8c2c25 is already in S0 via a8124e2353 (VGC_BITMAP_WORD_BIT); the ptrmap fix is in S0 via 0af915167a4c. The duplicate endian test was reconciled in favour of gc_bitmap_endian_vgc_test.v.
+metif12
+force-pushed
+the
+gc-atomic-marks
+branch
+from
+2c8c2c2 to
+5a90660
+Compare
+November 30, 2026 13:29
+metif12
+added 8 commits
+November 30, 2026 21:35
+builtin,vgc: add GreenTea P0 mark-queue density counters + test
+…
+a2ba341
+```
+Add VGC_Heap gc_work_puts/gets/spans_visited/objs_scanned counters
+with vgc_counter_add, expose via vgc_mark_stats(), add
+gc_greentea_stats_vgc_test.v tree workload asserting puts/gets/scanned
+move and puts>=gets. No behavior change, metrics only for P1 span-queue
+motivation (cf. Go GreenTea FIFO span density).
+```
+builtin,vgc: add GreenTea span-queue prototype (-d vgc_greentea)
+…
+c15b879
+```
+Add per-span seen/scanned bits (mark_bits + new scanned_bits) and a FIFO
+span work queue behind -d vgc_greentea: vgc_shade enqueues a span once,
+dequeue scans seen & ~scanned in address order, single-object spans use
+the representative fast path. Large/noscan objects keep the old path.
+
+Add gc_greentea_spanqueue_vgc_test.v asserting multi-object spans and
+density on a high-fanout tree. Extend vgc_mark_stats() with span/batch
+counters. Default object queue remains unchanged.
+
+Behavior change: opt-in only (-d vgc_greentea). Tests: 9/9 vgc files OK
+(both modes); v self rebuilt; fmt clean.
+```
+builtin,boehm: opt-in proportional heap growth for growing live heaps
+…
+a0e4ff0
+```
+Add -d gc_proportional_growth: when Boehm free space falls below a quarter
+of the heap, grow by the current heap size (capped at 1 GiB per call) from
+the allocation helpers. Avoids one full collection per 8 MiB increment for
+programs whose live heap only grows (vlang#32272), at up to ~2x live heap.
+
+Add gc_boehm_proportional_growth_test.v; document the flag in doc/docs.md.
+Behavior change: opt-in only.
+```
+builtin,vgc: portable word-at-a-time scan kernel
+…
+abf31c2
+```
+Use vgc_ctz64 (single instruction on gcc/clang/MSVC x64, shift-loop
+fallback on tcc) for precise ptrmap scanning instead of a six-step binary
+search. Scan conservative ranges eight adjacent words per iteration so
+gcc/clang can keep the loads in flight.
+
+Add gc_precise_scan_vgc_test.v covering a typed allocation with two pointer
+words. No behavior change; 8/8 vgc tests green in default mode and 4/4 in
+greentea mode.
+```
+gen,c,vgc: emit precise ptrmap for plain heap struct literals
+…
+4192f2e
+```
+With -gc vgc, &T{...} where T has only direct pointer/string pointer-bearing
+fields now calls vgc_memdup_typed with an offsetof-based ptrmap instead of
+memdup. Nested pointer layouts, fixed arrays, unions, interfaces and aligned
+allocations keep the conservative path, so precision is strictly opt-in by
+eligibility and never loses pointers.
+
+Add vgc_ptrmap_test.v (codegen) and vgc_struct_literal_ptrmap_test.v
+(runtime). v self rebuilt; targeted vgc and codegen tests green.
+```
+builtin,vgc: opt-in parallel mark workers
+…
+c3c3d2a
+```
+Add -d vgc_parallel_mark: spawn up to four helper threads for the mark
+phase. vgc_shade serializes mark-bit test-and-set with work-queue insertion
+under work_lock, and a gc_mark_done flag lets workers exit only after the
+main thread has drained and the queue is empty. Default stays
+single-threaded; vgc_greentea stays single-threaded too.
+
+Add gc_parallel_mark_vgc_test.v and document the flag. v self rebuilt;
+parallel test passed 10 consecutive runs; default-mode vgc tests green.
+```
+builtin,vgc: atomic mark bits for parallel mark workers
+…
+429d44c
+```
+Replace the work_lock around mark-bit test-and-set in vgc_shade with a
+32-bit compare-and-swap on the mark bitmap (gcc/clang __atomic_fetch_or,
+MSVC _InterlockedCompareExchange, tcc __atomic_compare_exchange_4). Only
+the shared work queue keeps work_lock, removing the mark-bit critical
+section from the hot path. Default single-worker path keeps the plain byte
+read-modify-write.
+
+Behavior change: opt-in path only (-d vgc_parallel_mark).
+```
+builtin,vgc: fix P1 review findings on atomic mark bits
+…
+05fc1eb
+```
+Atomic bitmap: the 32-bit test-and-set must name the same bit the
+byte-indexed accessors use. Use an endian-correct word mask, so index 0
+is byte 0 bit 0 on big-endian targets too (a naive index & 31 mask
+marks object 24 there).
+
+Mixed-layout spans: drop first-map-wins. An allocation that disagrees
+with the installed map (or is untyped) reverts the whole span to
+conservative scanning; a map installs only on a fresh span.
+
+Wide structs: fall back to conservative scanning when a pointer upper-bound
+word offset reaches 64, so the 64-bit map shift is never out of range and
+no reachable child is missed.
+
+Span queue: save the single-object representative and mark it scanned
+before shading its references, so a re-enqueued same-span child keeps
+its own queue entry.
+
+Counters: shared mark-phase counters use atomic adds.
+
+Add regression tests: atomic bitmap agreement, mixed sizeclass,
+single-rep span queue, wide struct, shared atomic counter.
+```
+metif12
+force-pushed
+the
+gc-atomic-marks
+branch
+from
+5a90660 to
+05fc1eb
+Compare
+November 30, 2026 18:05
+medvednikov
+requested changes
+Dec 3, 2026
+View reviewed changes
+medvednikov
+left a comment
+Copy link
+Copy Markdown
+Member
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Reviewed the complete eight-commit, 20-file stack at 05fc1eb. Requesting changes for a reproduced precise-map marking defect and a newly added test's obsolete compiler flag.
+Validation: rebuilt this exact-head compiler. The supplied atomic bitmap, parallel-mark and wide-map tests pass with GCC. An independently executed string-heavy map-boundary probe misses a live child with precise scanning and marks it with the conservative control. The new standalone vgc_ptrmap_test.v fails before inspecting generated C because -new-compiler is no longer accepted. Broader/performance runs were not attempted after these blockers. CI was ignored as requested. Do not squash this head into dev.
+Comment thread
+vlib/v/gen/c/struct.v
+Outdated
+cfield := g.init_field_c_name(source_id, field.name)
+terms << '((u64)1 << ((offsetof(${c_name}, ${cfield})) / sizeof(voidptr)))'
+words++
+off_words += if typ is types.String { 2 } else { 1 }
+medvednikov
+Dec 3, 2026
+Copy link
+Copy Markdown
+Member
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+[P1] Bound precise maps using the actual string layout
+Each string is counted as two pointer words, but its generated layout occupies 24 bytes (three words) on this 64-bit target. A struct with 22 strings followed by child &Leaf passes the off_words bound with estimated offset 44, while the child is actually at byte 528, word 66. A 64-bit map cannot represent that child.
+Reproduced with this exact-head rebuilt compiler and -gc vgc -cc gcc: clearing marks, shading the parent and draining the queue leaves the live child unmarked. Disabling the same parent span's precise map makes the conservative control mark it (string size=24, child offset=528, precise=false, conservative=true). Use a true target-layout upper bound or conservative fallback when any pointer can lie outside the map. The related two-word estimate earlier in this file needs the same correction.
+Comment thread
+vlib/v/gen/c/vgc_ptrmap_test.v
+Outdated
+}
+")!
+shared_v3 := os.getenv('V3_TEST_UNIT_SHARED_V3')
+mut args := if shared_v3 != '' { [shared_v3] } else { [@VEXE, '-new-compiler'] }
+medvednikov
+Dec 3, 2026
+Copy link
+Copy Markdown
+Member
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+[P2] Stop invoking the removed -new-compiler option
+When V3_TEST_UNIT_SHARED_V3 is unset, this new test invokes @VEXE -new-compiler, but the compiler at this head rejects that option. After an exact-head rebuild, ./v -silent vlib/v/gen/c/vgc_ptrmap_test.v fails at its exit-code assertion with unknown option -new-compiler, before inspecting a pointer map. Use the current compiler invocation for the default standalone path while retaining the explicit shared-compiler override if needed.
+metif12
+mentioned this pull request
+Dec 6, 2026
+Tracking: GreenTea-style GC for V
+#32525
+Open
+vgc: count string as three words in precise ptrmap bounds; drop remov…
+…
+e3c7fd8
+```
+…ed -new-compiler flag from test
+```
+metif12
+added
+Feature/Enhancement Request
+This issue is made to request a feature or an enhancement to an existing one.
+Unit: Memory Management
+Bugs/feature requests, that are related to the memory management of the compiler.
+labels
+Dec 12, 2026
+medvednikov
+commented
+Dec 17, 2026
+Copy link
+Copy Markdown
+Member
+Closing as superseded: everything in this stack (atomic mark bits, three-word string ptrmaps, parallel mark, precise ptrmaps, span queue, Boehm growth) landed on master in 7570997 via #32628. The branch now conflicts with master and adds nothing beyond it.
+medvednikov
+closed this
+Dec 17, 2026
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+Feature/Enhancement Request
+This issue is made to request a feature or an enhancement to an existing one.
+Unit: Memory Management
+Bugs/feature requests, that are related to the memory management of the compiler.
+2 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

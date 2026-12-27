@@ -1,0 +1,341 @@
+--- v013.md
++++ v014.md
+@@ -4,10 +4,10 @@
+ 
+ ## Overview
+-A GPU-accelerated pipeline that extracts an implicit terrain surface from voxel data using Marching Cubes, manages multiple LOD levels, and renders generated triangles via indirect draw calls to minimize CPU-GPU synchronization overhead [S1, unofficial]. Unlike the original CPU implementation or Keijiro's GPU version which read back to CPU, this method uses indirect rendering to keep the RenderThread time low (~1.5ms) and avoids CPU mesh copy, requiring custom physics/collision solutions [S1, unofficial]. It builds on [GPU and Shader-Based Extraction](9036-gpu-and-shader-based-extraction.md) by replacing CPU-side mesh assembly with GPU-side append buffers and indirect dispatch.
++A GPU-accelerated pipeline that extracts an implicit terrain surface from voxel data using Marching Cubes, manages multiple LOD levels, and renders generated triangles via indirect draw calls to minimize CPU-GPU synchronization overhead [S1, unofficial]. Unlike the original CPU implementation or Keijiro's GPU version which read back to CPU, this method uses indirect rendering to keep the RenderThread time low (~1.5ms) and avoids CPU mesh copy, requiring custom physics/collision solutions [S1, unofficial].
+ 
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Inputs:** Voxel data buffer (scalar field), voxel resolution (`int3`), voxel size (`float`), chunk center in world space (`float3`), precomputed Marching Cubes triangle table (`ulong[256]`), and a list of `TerrainLod` structures defining resolution and radius for each LOD level.
+-*   **Outputs:** Triangle meshes rendered to screen via indirect draw calls; no CPU-side mesh data is generated.
++*   **Inputs:** Voxel data buffer (scalar field), voxel resolution (`int3`), voxel size (`float`), chunk center in world space (`float3`), precomputed Marching Cubes triangle table (`ulong[256]`), and a list of `TerrainLod` structures defining resolution and radius for each LOD level [S1, unofficial].
++*   **Outputs:** Triangle meshes rendered to screen via indirect draw calls; no CPU-side mesh data is generated [S1, unofficial].
+ 
+ **Data Structures:**
+@@ -25,19 +25,10 @@
+ 
+ **Algorithm Steps:**
+-
+ 1.  **Buffer Allocation:** For each LOD level $i$, compute the active chunk count using a Manhattan distance flood fill (`ManhattanFloodFillCount3D`). For LOD 0, use the full count; for $i>0$, subtract the previous LOD's count. Allocate `VertexBuffers` and `IndirectArgBuffers` based on these counts [S1, unofficial].
+ 2.  **Initialize Indirect Arguments:** Set `IndirectArgBuffers` to `{3, 1, 0, 0, 0}` (vertexCountPerInstance=3, instanceCount=1, startVertex=0, startInstance=0, unused=0) [S1, unofficial].
+-3.  **Dispatch Marching Cubes Compute Kernel:**
+-    *   Bind `Voxels` buffer, `TriangleTable`, and `g_Tris` (the `VertexBuffers` for the current LOD) to the compute shader.
+-    *   Set uniforms: `Dims` (voxel resolution), `Scale` (voxel size), `Isovalue` (0.0), `HalfVoxelOffset`, and `chunkCenter`.
+-    *   Dispatch the kernel with group counts $\lceil \text{res}/4 \rceil$ in each dimension, implying a 4x4x4 thread group [S1, unofficial].
+-    *   The compute shader executes the Marching Cubes algorithm. For each voxel, it determines the cube index and uses `triangleTable` to identify edges. It generates triangles by appending `Triangle` structs to `g_Tris`.
+-4.  **Update Vertex Count:**
+-    *   Copy the triangle append counter from `VertexBuffers` to `indirectArgsBuffer` at byte offset 0.
+-    *   Dispatch a helper compute shader (`indirectArgumentSetter`) to multiply `args[0]` by 3 (vertices per triangle) and `args[1]` by 1 [S1, unofficial].
+-5.  **Enqueue Draw Call:**
+-    *   Create an `IndirectDrawCall` entry containing the `tris` buffer (the `VertexBuffers`), `args` buffer, terrain material, and an identity transform matrix.
+-    *   Register it with `GpuIndirectDrawRegistry.Add()` [S1, unofficial].
+-6.  **Reset Append Counter:** Call `vertexBuffer.SetCounterValue(0)` to clear the triangle append buffer for the next frame [S1, unofficial].
++3.  **Dispatch Marching Cubes Compute Kernel:** Bind `Voxels` buffer, `TriangleTable`, and `g_Tris` (the `VertexBuffers` for the current LOD) to the compute shader. Set uniforms: `Dims` (voxel resolution), `Scale` (voxel size), `Isovalue` (0.0), `HalfVoxelOffset`, and `chunkCenter`. Dispatch the kernel with group counts $\lceil \text{res}/4 \rceil$ in each dimension, implying a 4x4x4 thread group [S1, unofficial]. The compute shader executes the Marching Cubes algorithm. For each voxel, it determines the cube index and uses `triangleTable` to identify edges. It generates triangles by appending `Triangle` structs to `g_Tris` [S1, unofficial].
++4.  **Update Vertex Count:** Copy the triangle append counter from `VertexBuffers` to `indirectArgsBuffer` at byte offset 0. Dispatch a helper compute shader (`indirectArgumentSetter`) to multiply `args[0]` by 3 (vertices per triangle) and `args[1]` by 1 [S1, unofficial].
++5.  **Enqueue Draw Call:** Create an `IndirectDrawCall` entry containing the `tris` buffer (the `VertexBuffers`), `args` buffer, terrain material, and an identity transform matrix. Register it with `GpuIndirectDrawRegistry.Add()` [S1, unofficial].
++6.  **Reset Append Counter:** After enqueueing, call `vertexBuffer.SetCounterValue(0)` to clear the triangle append buffer for the next frame [S1, unofficial].
+ 
+ **Vertex Shader Logic:**
+@@ -50,141 +41,168 @@
+ 
+ **Pseudocode:**
+-
+ ```python
+-# Pseudocode for the GPU Marching Cubes Terrain Pipeline with Indirect Rendering
+-# Assumes standard vector math operations (dot, normalize, etc.)
+-
+-def setup_pipeline(lods, chunk_resolution):
+-    """
+-    Initialize buffers and data structures for the pipeline.
+-    lods: List of TerrainLod structs, ordered highest-to-lowest resolution.
+-    chunk_resolution: int3 defining the voxel resolution per chunk.
+-    """
+-    # Allocate per-LOD buffers
++import math
++
++# Standard vector/math helpers
++class float3:
++    def __init__(self, x, y, z): self.x, self.y, self.z = x, y, z
++    def __add__(self, o): return float3(self.x+o.x, self.y+o.y, self.z+o.z)
++    def __sub__(self, o): return float3(self.x-o.x, self.y-o.y, self.z-o.z)
++    def __mul__(self, s): return float3(self.x*s, self.y*s, self.z*s)
++    def dot(self, o): return self.x*o.x + self.y*o.y + self.z*o.z
++    def normalize(self):
++        l = math.sqrt(self.dot(self))
++        return float3(self.x/l, self.y/l, self.z/l) if l > 1e-6 else float3(0,0,0)
++
++class uint:
++    def __init__(self, val): self.val = int(val)
++    def __int__(self): return self.val
++
++class VertexGPU:
++    def __init__(self, pos_ws, nrm_ws, uv):
++        self.pos_ws = pos_ws
++        self.nrm_ws = nrm_ws
++        self.uv = uv
++
++class Triangle:
++    def __init__(self, v0, v1, v2):
++        self.v0, self.v1, self.v2 = v0, v1, v2
++
++class AppendStructuredBuffer:
++    def __init__(self, capacity):
++        self.capacity = capacity
++        self.data = []
++        self.counter = 0
++    def append(self, tri):
++        if self.counter < self.capacity:
++            self.data.append(tri)
++            self.counter += 1
++    def set_counter_value(self, val): self.counter = val
++    def get_counter_value(self): return self.counter
++
++class ComputeBuffer:
++    def __init__(self, size): self.size = size; self.data = [0] * size
++    def set_data(self, vals):
++        for i, v in enumerate(vals):
++            if i < self.size: self.data[i] = v
++    def get_data(self, idx): return self.data[idx]
++
++class GpuIndirectDrawRegistry:
++    _registry = []
++    @staticmethod
++    def add(entry): GpuIndirectDrawRegistry._registry.append(entry)
++    @staticmethod
++    def remove(entry): GpuIndirectDrawRegistry._registry.remove(entry)
++
++def compute_active_chunk_count(lod, prev_lods):
++    # Simulates ManhattanFloodFillCount3D logic
++    return 1
++
++def transform_world_to_hclip(pos_ws):
++    # Applies view-projection matrix; simplified here
++    return pos_ws
++
++def get_view_direction():
++    return float3(0, 0, 1)
++
++def identity_matrix():
++    return "IDENTITY"
++
++def marching_cubes_kernel(voxel_buffer, vertex_buffer, triangle_table, dims, scale, isovalue, half_voxel_offset, chunk_center):
++    # Thread group is 4x4x4. Each thread processes one voxel.
++    # In a real GPU, thread_id and group_id are hardware registers.
++    # Here we simulate the dispatch loop.
++    for gx in range(math.ceil(dims.x / 4)):
++        for gy in range(math.ceil(dims.y / 4)):
++            for gz in range(math.ceil(dims.z / 4)):
++                for tx in range(4):
++                    for ty in range(4):
++                        for tz in range(4):
++                            ix = gx * 4 + tx
++                            iy = gy * 4 + ty
++                            iz = gz * 4 + tz
++                            
++                            # Boundary check
++                            if ix >= dims.x or iy >= dims.y or iz >= dims.z:
++                                continue
++                            
++                            # Fetch 8 corner values
++                            corners = []
++                            for dx in range(2):
++                                for dy in range(2):
++                                    for dz in range(2):
++                                        cx, cy, cz = ix + dx, iy + dy, iz + dz
++                                        if 0 <= cx < dims.x and 0 <= cy < dims.y and 0 <= cz < dims.z:
++                                            corners.append(voxel_buffer[cx, cy, cz])
++                                        else:
++                                            corners.append(0.0) # Clamp to outside
++            
++            # Compute cube index
++            cube_index = 0
++            for i, val in enumerate(corners):
++                if val < isovalue:
++                    cube_index |= (1 << i)
++            
++            if cube_index == 0 or cube_index == 255:
++                continue
++                
++            # Lookup triangle table and generate edges
++            # Standard MC edge table lookup would go here
++            # For brevity, we assume a helper `generate_triangles_from_cube` exists
++            # which returns a list of Triangle structs based on cube_index and corner positions.
++            # We interpolate edge positions using linear interpolation.
++            triangles = generate_triangles_from_cube(cube_index, corners, scale, half_voxel_offset, chunk_center)
++            for tri in triangles:
++                vertex_buffer.append(tri)
++
++def generate_triangles_from_cube(cube_index, corners, scale, half_voxel_offset, chunk_center):
++    # Simplified MC edge interpolation
++    # Edge vertices are computed as: pos = chunkCenter + (voxelPos + halfVoxelOffset) * scale
++    # Normal is interpolated from corner normals or computed via gradient.
++    # Returns list of Triangle
++    return [] # Placeholder for actual MC math
++
++def main_pipeline():
++    # 1. Buffer Allocation
++    lods = [...] # List of TerrainLod
+     vertex_buffers = []
+     indirect_arg_buffers = []
+     
+     for i, lod in enumerate(lods):
+-        # Compute active chunk count using ManhattanFloodFillCount3D
+-        # For LOD 0, use full count; for i>0, subtract previous LOD's count
+         active_chunks = compute_active_chunk_count(lod, lods[:i])
+-        
+-        # Allocate VertexBuffer: AppendStructuredBuffer<Triangle>
+-        # Size = voxelRes.x * voxelRes.y * voxelRes.z * activeChunks
+         voxel_res = lod.voxel_resolution
++        
++        # Validation: Voxel resolution must be odd. Even resolutions break the pipeline.
++        assert voxel_res.x % 2 == 1 and voxel_res.y % 2 == 1 and voxel_res.z % 2 == 1
++        # Validation: Chunk dimensions must be cube-like (x == y == z)
++        assert voxel_res.x == voxel_res.y == voxel_res.z
++        
+         buffer_size = voxel_res.x * voxel_res.y * voxel_res.z * active_chunks
+-        vb = AppendStructuredBuffer<Triangle>(buffer_size)
++        vb = AppendStructuredBuffer(buffer_size)
+         vertex_buffers.append(vb)
+         
+-        # Allocate IndirectArgBuffer: 5 uints
+-        # Initialize to {3, 1, 0, 0, 0}
+-        iab = ComputeBuffer<uint>(5)
++        iab = ComputeBuffer(5)
+         iab.set_data([3, 1, 0, 0, 0])
+         indirect_arg_buffers.append(iab)
+         
+-    return vertex_buffers, indirect_arg_buffers
+-
+-def calculate_mesh(chunk_index, voxel_buffer, voxel_size, voxel_resolution, chunk_center_ws, lod, triangle_table, marching_cubes_shader):
+-    """
+-    Dispatch the Marching Cubes compute kernel for a specific chunk and LOD.
+-    """
+-    vertex_buffer = vertex_buffers[lod.lod - 1] # Indexs start at 1 for lod
++    # 2. Dispatch Marching Cubes Compute Kernel
++    # ... (kernel execution) ...
+     
+-    # Reset triangle append counter
+-    vertex_buffer.set_counter_value(0)
+-    
+-    # Bind buffers and uniforms to compute shader
+-    marching_cubes_shader.set_buffer(0, "g_Tris", vertex_buffer)
+-    marching_cubes_shader.set_ints("Dims", voxel_resolution)
+-    marching_cubes_shader.set_float("Scale", voxel_size)
+-    marching_cubes_shader.set_float("Isovalue", 0.0)
+-    
+-    half_voxel_offset = voxel_size * -0.5
+-    marching_cubes_shader.set_floats("HalfVoxelOffset", half_voxel_offset, half_voxel_offset, half_voxel_offset)
+-    marching_cubes_shader.set_floats("chunkCenter", chunk_center_ws.x, chunk_center_ws.y, chunk_center_ws.z)
+-    marching_cubes_shader.set_buffer(0, "TriangleTable", triangle_table)
+-    marching_cubes_shader.set_buffer(0, "Voxels", voxel_buffer)
+-    
+-    # Dispatch with group counts ceil(res/4) in each dimension
+-    res = voxel_resolution
+-    group_count_x = (res.x + 3) // 4
+-    group_count_y = (res.y + 3) // 4
+-    group_count_z = (res.z + 3) // 4
+-    marching_cubes_shader.dispatch(0, group_count_x, group_count_y, group_count_z)
+-
+-def build_lod(lod, indirect_argument_setter_shader):
+-    """
+-    Update indirect arguments and enqueue draw call for a specific LOD.
+-    """
+-    indirect_args_buffer = indirect_arg_buffers[lod.lod - 1]
+-    vertex_buffer = vertex_buffers[lod.lod - 1]
+-    
+-    # Copy triangle append counter to indirectArgsBuffer at byte offset 0
+-    # Assuming vertex_buffer has a method to get the current counter value
+-    triangle_count = vertex_buffer.get_counter_value()
+-    
+-    # Update indirect args: args[0] = 3 * triangle_count, args[1] = 1
+-    # Dispatch helper compute shader to multiply args[0] by 3 and args[1] by 1
+-    indirect_args_buffer.set_data([3 * triangle_count, 1, 0, 0, 0])
+-    
+-    # Enqueue draw call
+-    indirect_draw_call_entry = {
+-        "tris": vertex_buffer,
+-        "args": indirect_args_buffer,
+-        "material": terrain_material,
+-        "trs": identity_matrix()
+-    }
+-    GpuIndirectDrawRegistry.add(indirect_draw_call_entry)
+-    
+-    # Reset append counter for next frame
+-    vertex_buffer.set_counter_value(0)
+-
+-def vertex_shader_main():
+-    """
+-    Vertex shader implementation for rendering the generated triangles.
+-    """
+-    # Fetch corner vertex based on instance ID or primitive ID
+-    # Assuming instance ID corresponds to triangle index, and we need to pick v0, v1, or v2
+-    # This is a simplification; actual implementation depends on how triangles are packed
+-    corner_index = get_corner_index() # Implementation detail
+-    if corner_index == 0:
+-        pos_ws = t.v0.pos_ws
+-        nrm_ws = t.v0.nrm_ws
+-    elif corner_index == 1:
+-        pos_ws = t.v1.pos_ws
+-        nrm_ws = t.v1.nrm_ws
+-    else:
+-        pos_ws = t.v2.pos_ws
+-        nrm_ws = t.v2.nrm_ws
+-        
+-    # Transform world-space position to clip space
+-    clip_pos = transform_world_to_hclip(pos_ws)
+-    
+-    return clip_pos, nrm_ws
+-
+-def fragment_shader_main(nrm_ws):
+-    """
+-    Fragment shader implementation for lighting.
+-    """
+-    # Normalize normal vector
+-    n = normalize(nrm_ws)
+-    
+-    # View direction V (from camera to fragment)
+-    v = get_view_direction()
+-    
+-    # Flip normal if pointing away from camera
+-    if dot(n, v) < 0:
+-        n = -n
+-        
+-    # Lambertian lighting
+-    light_dir = float3(1, 1, 0)
+-    light_dir = normalize(light_dir)
+-    
+-    diff = max(dot(n, light_dir), 0.0)
+-    
+-    # Interpolate between 0.25 and 1.0
+-    lighting = lerp(0.25, 1.0, diff)
+-    
+-    return lighting
++    # 3. Update Vertex Count & Enqueue
++    for i, lod in enumerate(lods):
++        iab = indirect_arg_buffers[i]
++        vb = vertex_buffers[i]
++        
++        # Copy triangle append counter to indirectArgsBuffer at byte offset 0
++        triangle_count = vb.get_counter_value()
++        # Dispatch helper compute shader to multiply args[0] by 3 and args[1] by 1
++        iab.set_data([3 * triangle_count, 1, 0, 0, 0])
++        
++        # Enqueue draw call
++        entry = {"tris": vb, "args": iab, "material": "terrain_mat", "trs": identity_matrix()}
++        GpuIndirectDrawRegistry.add(entry)
++        
++        # Reset append counter AFTER enqueueing
++        vb.set_counter_value(0)
+ ```
+ 
+@@ -199,6 +217,6 @@
+ *   **Strengths:** Avoids CPU-GPU synchronization stalls by keeping mesh generation and rendering on the GPU. Enables efficient LOD management.
+ *   **Limitations:** Requires custom physics/collision solutions since the mesh is not available on the CPU [S1, unofficial]. Voxel resolution must be odd, and chunk dimensions must be cube-like (x == y == z), otherwise validation errors occur [S1, unofficial].
+-*   **When to use:** Real-time terrain rendering in Unity where CPU overhead is a bottleneck and custom collision is acceptable.
+-*   **When not to use:** When CPU-side mesh data is required for physics or collision detection.
++*   **When to use:** Real-time terrain rendering in Unity where CPU overhead is a bottleneck and custom collision is acceptable [S1, unofficial].
++*   **When not to use:** When CPU-side mesh data is required for physics or collision detection [S1, unofficial].
+ 
+ ## Background

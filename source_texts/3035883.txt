@@ -1,0 +1,184 @@
+Proposed by the gh-ocannl-170 worker (lukstafi#1603). gh-170 measured host transfers at 256 MiB on rog (CUDA, discrete): pageable 16.4/13.0 GB/s (h2d/d2h), registered 50.6/21.6 GB/s, so 3.1x host-to-device and 1.7x device-to-host, at a o...
+
+CUDA: register the host arrays of nodes transferred every step (cuMemHostRegister) · Issue #1854 · ahrefs/ocannl · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+CUDA: register the host arrays of nodes transferred every step (cuMemHostRegister) #1854
+New issue
+Copy link
+New issue
+Copy link
+Closed
+lukstafi/ocannl-staging
+#2267
+lukstafi/ocannl-staging#2267
+Closed
+CUDA: register the host arrays of nodes transferred every step (cuMemHostRegister)#1854
+lukstafi/ocannl-staging
+#2267
+Copy link
+Labels
+design-jointA design decision was taken here or is open; see docs/design/decisions.mdwave-followupFiled by an issue-wave close-out
+Milestone
+v1.2.2
+Description
+lukstafi
+opened on Nov 3, 2026
+Issue body actions
+Proposed by the gh-ocannl-170 worker (lukstafi#1603).
+gh-170 measured host transfers at 256 MiB on rog (CUDA, discrete): pageable 16.4/13.0 GB/s (h2d/d2h), registered 50.6/21.6 GB/s, so 3.1x host-to-device and 1.7x device-to-host, at a one-off cost of about 19 µs per MiB. A staging pool loses everywhere, and HIP gains nothing on either AMD box. The fact is recorded in docs/agent-notes/backend-memory.md ("Host transfers and page-locked memory").
+Proposal:
+register/unregister bindings first (cuMemHostRegister, cuMemHostUnregister; cudajit 0.8.0 has none), upstream in cudajit or as OCANNL C stubs;
+an unregister-on-free lifecycle tied to Ndarray finalization or Context.release;
+applied only above a size threshold, and only on CUDA.
+Done when an executed parity check passes and a training-loop A/B through benchmarks/ab.py on rog shows a step-time gain.
+Filed at the close-out of wave-20261102.
+Activity
+lukstafi
+added this to the v1.2.1 milestone on Nov 3, 2026
+lukstafi
+added
+wave-followupFiled by an issue-wave close-out
+on Nov 3, 2026
+lukstafi
+modified the milestones: v1.2.1, v1.2.2 on Nov 7, 2026
+lukstafi
+added a commit that references this issue on Nov 8, 2026
+Merge pull request #1854 from lukstafi/codex/w1108-p1t8
+...
+7ec5916
+lukstafi commented on Nov 22, 2026
+lukstafi
+on Nov 22, 2026
+CollaboratorAuthor
+More actions
+Recommendation (wave-20261122-ocannl, tier 2: veto-able)
+Register only the host arrays of nodes transferred every step, not every host array: the ~19 µs/MiB one-off cuMemHostRegister cost pays back only on repeated transfers. On where the binding lives: prefer the cudajit binding if it already exists or is one small addition there, else OCANNL C stubs, said so in the PR; a cudajit release is a person's step and must not gate this PR.
+Done needs the executed parity check and a benchmarks/ab.py A/B on rog showing the step-time gain; the HIP rows (tuf discrete, minix unified) each name their memory model.
+(Posted by the wave coordinator, Claude Opus 5.5)
+lukstafi
+added
+design-jointA design decision was taken here or is open; see docs/design/decisions.md
+on Nov 22, 2026
+lukstafi commented on Nov 22, 2026
+lukstafi
+on Nov 22, 2026
+CollaboratorAuthor
+More actions
+Reconciled plan (wave-20261122-ocannl, t1854)
+Approach
+Register only host arrays of nodes transferred repeatedly on discrete CUDA devices, above a byte threshold, via cuMemHostRegister_v2 / cuMemHostUnregister, with an unregister-on-free lifecycle tied to the underlying Bigarray's Gc.finalise (plus at_exit teardown).
+Backend-agnostic state machine (Ir.Host_pinning):
+New module arrayjit/lib/host_pinning.ml / .mli in arrayjit.ir, parameterized by register and unregister closures.
+Process-wide table keyed by Ndarray.to_native address, guarded by a Mutex acquired only on the transfer path (note_transfer).
+Entry states: Seen | Registered | Declined | Dead in an Atomic.t.
+First transfer of a live array with size >= min_bytes: inserts Seen and attaches a Gc.finalise callback directly to the underlying Bigarray.Genarray.t (via Ndarray.apply) capturing the entry, never the array.
+Second transfer of the same live array: calls register ~addr ~bytes. On Some token, transitions Seen -> Registered via CAS (if a concurrent finalizer already set Dead, immediately calls unregister token for exact once-only cleanup). On None, sets Declined so subsequent steps never retry.
+Finalizer takes no lock and touches no table (preventing self-deadlock if GC runs inside note_transfer): it does Atomic.exchange state Dead, calls unregister token if the previous state was Registered (swallowing exceptions and counting errors), and pushes the address onto a lock-free Atomic retired stack that note_transfer drains on entry (removing only Dead entries). This prevents ABA address aliasing and bounds table size across one-shot transfers.
+Exposes unregister_all for at_exit teardown (closing the table and unregistering every still-Registered entry idempotently via the same Atomic.exchange state Dead).
+CUDA driver bindings and integration (arrayjit/lib/cuda_backend.ml):
+Hoist Driver_entry above from_host and bind "cuMemHostRegister_v2" (ptr void @-> size_t @-> uint @-> returning int) and "cuMemHostUnregister" (ptr void @-> returning int). Using _v2 is required because cuda.h maps cuMemHostRegister to cuMemHostRegister_v2, which accepts arbitrary malloc-aligned OCaml Bigarray pointers and non-page-multiple sizes (whereas v1 rejects unaligned pointers with CUDA_ERROR_INVALID_VALUE). A future cudajit binding would supersede Driver_entry.
+Gate registration on attributes.host_register_supported && not attributes.integrated (stored on Device_config.dev).
+Pass CU_MEMHOSTREGISTER_PORTABLE (0x01) so registered host memory is pinned across all CUDA primary contexts on multi-GPU hosts, falling back once to flags 0 if PORTABLE returns CUDA_ERROR_NOT_SUPPORTED.
+Token carries (Cu.Context.t * nativeint). unregister pushes the context via cudajit's existing Cu.Context.push_current, calls cuMemHostUnregister, and pops via Cu.Context.pop_current (mirroring cudajit's own cuModuleUnload finalizer pattern).
+Completion contract: in Cuda_backend.from_host, when Host_pinning.note_transfer returns true (pinned transfer), synchronize dst.device.runner after Cu.Stream.memcpy_H_to_D and keep hosted reachable past the sync via Sys.opaque_identity. This preserves the synchronous-host-read completion contract that Backends.allocate_delta and raw Backend.from_host callers rely on, and is free on Context.upload (which awaits immediately afterward).
+Hook from_host only (Context.to_host always allocates a fresh buffer, so D2H has no recurring destination on the public API; to_host_into + D2H pinning is a follow-up).
+Tear down live registrations in cuda_backend.ml's at_exit handler once streams are idle.
+Expose host_registrations, host_unregistrations, host_register_declined, host_unregister_failures, live_host_registered_bytes, and host_register_min_bytes in get_global_debug_info.
+Configuration (cuda_host_register_min_bytes):
+Default 4194304 (4 MiB — the smallest size with measured conclusions in docs/agent-notes/backend-memory.md, gh-ocannl-170); 0 disables; negative/non-integer raises Invalid_argument.
+Byte units (matching cc_compile_unit_min_bytes and stack_threshold_in_bytes) allow exact sub-MiB boundary tests and tuning.
+Registered in Utils.known_config_keys, classified under Execution_neutral ("host-side execution mechanics") in Utils.config_key_classification, and documented in ocannl_config.reference. Read lazily on first CUDA transfer so CPU-only runs never resolve it.
+HIP:
+No hipHostRegister in Hip_backend: gh-ocannl-170 measured zero gain on both AMD boxes (tuf-amd-linux discrete RX 7700S: 13.6/14.1 pageable vs 13.6/14.2 registered GB/s; minix-amd-linux unified Radeon 8060S: 47.4/46.4 pageable vs 47.2/47.6 registered GB/s) with unmeasured deferred registration cost.
+Both tuf-amd-linux (HIP, discrete memory) and minix-amd-linux (HIP, unified memory) will still run the new executed parity test (runtest-cuda_host_registration) via standing legs, naming their memory models in the PR body.
+Changes
+Commit 1: test/training/bench_host_feed_step.ml + (executable) stanza in test/training/dune beside bench_mlp_bn_step: a wide-input MLP training step fed each step via Context.from_host from K reusable host batch arrays (default ~24 MiB/batch), emitting parity-checked Bench_out.result variants step and upload. Landing this first lets benchmarks/ab.py <commit1> HEAD compare unmodified base against registration with zero git plumbing.
+Commit 2:
+arrayjit/lib/host_pinning.ml / .mli, added to arrayjit/lib/dune (ir library).
+arrayjit/lib/cuda_backend.ml: Driver_entry bindings, Host_pinning integration, stream sync on pinned from_host, at_exit teardown, get_global_debug_info counters.
+arrayjit/lib/utils.ml, ocannl_config.reference, test/operations/digest_completeness.expected: cuda_host_register_min_bytes config key.
+test/operations/host_pinning.ml / .expected (device-free, ; ocannl-backend: none): unit tests for 2nd-sighting rule, threshold, min_bytes = 0, decline/no-retry, drop + GC unregister + sweep, view-dies-first race, unregister_all idempotency.
+test/operations/cuda_host_registration.ml / .expected ((env_var OCANNL_BACKEND)): multi-step executed parity on every backend (reused ≥ 4 MiB array vs fresh copies) + CUDA Verdict.leg checking host_registrations, live_host_registered_bytes, host_register_declined, host_unregistrations after drop+GC, fresh-array and below-threshold non-registration, and cuda_host_register_min_bytes=0 negative control.
+docs/resource-fault-injection-inventory.md & docs/agent-notes/backend-memory.md: document the host-pinning seam, failure modes, config key, completion contract, and measured A/B numbers.
+Contracts and boundaries
+Completion: Cuda_backend.from_host synchronizes the stream before returning when the host array is registered, preserving the existing contract that the host buffer is safe to mutate or free upon return.
+Memory safety: cuMemHostUnregister runs synchronously in the Bigarray's Gc.finalise callback (before caml_ba_finalize frees memory) and is CAS-guarded so at_exit + GC finalization can never double-unregister and finalizers never take a lock or raise.
+Graceful decline: any non-zero cuMemHostRegister_v2 status falls back to pageable copy and marks the entry Declined (no per-step retries).
+Out of scope (follow-ups): upstream cudajit bindings to supersede Driver_entry; Context.to_host_into (caller-supplied D2H destination) to unlock the 1.7x D2H half; Context.set_values/get_values buffer reuse; a pinned-bytes cap (cuda_host_register_max_bytes) unless real workloads show memory pressure.
+Verification
+Negative controls:
+Device-free host_pinning: verify mutating the 2nd-sighting rule or Dead exchange fails the test.
+CUDA cuda_host_registration: verify running with OCANNL_CUDA_HOST_REGISTER_MIN_BYTES=0 fails the CUDA counter claims (and base lacks the feature).
+Tests & scans:
+dune build @test/operations/scans -j 4, runtest-host_pinning, runtest-cuda_host_registration, runtest-dropped_graph_buffers, runtest-graph_exec_release, runtest-cuda_launch_reservation, runtest-test_config_consistency, runtest-digest_completeness on rog-nv-linux (CUDA and cc).
+Standing HIP legs on tuf-amd-linux (discrete memory) and minix-amd-linux (unified memory) running runtest-cuda_host_registration and runtest-host_pinning.
+tools/merge-build-check.sh --plan --base origin/master and owed cc @runtest (and @train if required) on macbook-pro/mac-studio if classified CROSS-CUTTING.
+Training-loop A/B measurement on rog-nv-linux (exclusive measurement request):
+python3 benchmarks/ab.py <commit1> HEAD --target test/training/bench_host_feed_step.exe --backend cuda --out <dir> --rounds 12 -- <steps>
+Attribution check: HEAD vs HEAD with --args-a "--ocannl_cuda_host_register_min_bytes=0".
+From the second plan
+Adopted:
+Splitting the sighting/lifecycle state machine into a backend-agnostic Ir.Host_pinning module with a device-free unit test (test/operations/host_pinning.ml) so the concurrency/finalizer logic runs on every CI host.
+Synchronizing the CUDA stream inside Cuda_backend.from_host when the host array is registered (with Sys.opaque_identity keeping hosted live across the sync) to preserve the host-buffer completion contract relied on by Backends.allocate_delta and raw callers.
+Keeping Context.ml, Backend_intf.ml, and Context.set_values/get_values untouched instead of adding per-release-unit host scratch buffers (avoids retaining hidden host copies of every node, avoids cross-backend interface churn, and keeps Context.to_host's fresh-array contract clean).
+Hooking from_host only (leaving to_host untouched since no Context caller supplies a recurring destination; deferring to_host_into as a follow-up).
+Attaching Gc.finalise on first sighting with an Atomic retired-address list drained by note_transfer, giving exact array-scoped entry lifetime and preventing ABA pointer reuse without weak-table leaks.
+Default threshold of 4 MiB (matching gh-ocannl-170's documented lower bound in backend-memory.md).
+Placing the training-step benchmark in test/training/bench_host_feed_step.ml beside bench_mlp_bn_step.ml in Commit 1, emitting both step and upload variants, plus the min_bytes=0 attribution A/B check.
+Rejected:
+Naming the config key cuda_host_register_min_mib (integer MiB): kept cuda_host_register_min_bytes (default 4194304, 0 disables) to match cc_compile_unit_min_bytes / stack_threshold_in_bytes and allow exact sub-MiB boundary tests and tuning.
+Binding cuCtxPushCurrent/cuCtxPopCurrent via Driver_entry: cudajit already exposes Cu.Context.push_current and Cu.Context.pop_current.
+Falling back from cuMemHostRegister_v2 to unversioned cuMemHostRegister: on Linux/Windows drivers the unversioned v1 entry rejects non-page-aligned malloc pointers (CUDA_ERROR_INVALID_VALUE); only _v2 is safe for OCaml Bigarrays.
+Using flags 0 only and omitting at_exit teardown: kept CU_MEMHOSTREGISTER_PORTABLE (with fallback to 0 on CUDA_ERROR_NOT_SUPPORTED) for multi-GPU bandwidth, attributes.host_register_supported && not attributes.integrated device gating, and at_exit teardown of live pins after streams are idle.
+Requesting a WINDOWS_WITNESS_REQUEST on rog-nv-win: Driver_entry (nvcuda.dll) is already established in cuda_backend.ml, and neither the issue nor the task brief requires a dual-boot Windows reboot of rog-nv-linux (which also hosts sibling CUDA tasks); scheduled Windows CI covers nvcuda.dll.
+Running full benchmarks/ab.py measurements on tuf-amd-linux and minix-amd-linux: our standing legs on those boxes are correctness reservations (not measurement holds), hip_backend.ml is untouched, and gh-ocannl-170 already measured HIP transfer throughput on both memory models; we run runtest-cuda_host_registration on both boxes instead and report both memory models alongside CUDA/HIP host transfers from pageable memory are not asynchronous: measure, then route copies through pinned staging buffers #170's readings.
+lukstafi
+closed this as completedin lukstafi/ocannl-staging#2267on Nov 22, 2026
+lukstafi commented on Nov 22, 2026
+lukstafi
+on Nov 22, 2026
+CollaboratorAuthor
+More actions
+Landed (wave-20261122-ocannl, t1854)
+PR: CUDA: register recurring host arrays via cuMemHostRegister lukstafi/ocannl-staging#2267
+Merge commit: 47a20f1dca452dc51da38a1c1c2f95356cf4255f (gated head 2a22c304752825a2a18d2cdf7d0e7c4fadfb67e2)
+Summary: Added backend-agnostic range-tracking host-pinning state machine (Ir.Host_pinning, arrayjit/lib/host_pinning.{ml,mli}) and CUDA driver integration (Cuda_backend.Host_register, cuMemHostRegister_v2 / cuMemHostUnregister via Driver_entry, cuda_host_register_min_bytes default 4 MiB, 0 disables) for recurring caller-owned from_host arrays on discrete CUDA devices, with per-range overlap serialisation, Dekker-ordered retryable unregistration and GC-finaliser deferral, stream synchronisation preserving the pageable completion contract, at_exit teardown, debug counters, and documentation in docs/agent-notes/backend-memory.md and ocannl_config.reference.
+Measured A/B on rog-nv-linux (RTX 5070 Ti Laptop GPU, discrete; benchmarks/ab.py, 12 interleaved rounds, 24/24 cells clean, test/training/bench_host_feed_step.exe 60, 4 reusable 24 MiB host batch arrays):
+upload (Context.from_host): 1.477 ms -> 0.6939 ms (paired median ratio 0.462, range 0.376–0.504, 12/12 faster, p=0.000488)
+step (upload + compute + sync): 2.225 ms -> 1.418 ms (paired median ratio 0.631, range 0.541–0.700, 12/12 faster, p=0.000488)
+Verification on 2a22c304752825a2a18d2cdf7d0e7c4fadfb67e2:
+rog-nv-linux (CUDA discrete + cc): @test/operations/runtest-host_pinning, @test/operations/runtest-cuda_host_registration, and tools/fmt-check.sh (@fmt + odoc + @test/operations/scans) passed.
+tuf-amd-linux (HIP, discrete memory) and minix-amd-linux (HIP, unified memory): cuda_host_registration + host_pinning passed.
+mac-studio (M4 Max, CPU cc): owed full build @runtest @train -j 4 passed (3,567 processes) and admitted by tools/owed-run.sh check; both tools/merge-build-check.sh runs passed before merge; owed-run refs pruned.
+lukstafi
+added 2 commits that reference this issue on Nov 23, 2026
+cache_key_agreement: add cuda_host_register_min_bytes to emitted_flips
+...
+9f21cc3
+decisions ledger: wave-20261122-ocannl's six rows
+...
+0abf384
+Sign up for free to join this conversation on GitHub. Already have an account? Sign in to comment
+Metadata
+Metadata
+Assignees
+No one assigned
+Labels
+design-jointA design decision was taken here or is open; see docs/design/decisions.mdwave-followupFiled by an issue-wave close-out
+Type
+No type
+Projects
+No projects
+Milestone
+v1.2.2
+Relationships
+None yet
+Development
+No branches or pull requests
+Issue actions
+Open in GitHub Copilot app
+You can’t perform that action at this time.

@@ -1,0 +1,186 @@
+# Tiny-diffusion
+
+A DDPM built from the forward process up: cosine and linear noise schedules, an
+epsilon-prediction UNet, classifier-free guidance, a DDIM sampler, EMA weights,
+and an FID harness. Every component is a small typed module with an offline test.
+
+![python](https://img.shields.io/badge/python-3.11-3776AB)
+![torch](https://img.shields.io/badge/torch-2.3.1%20CPU-EE4C2C)
+![tests](https://img.shields.io/badge/tests-111%20passing-2ea44f)
+![license](https://img.shields.io/badge/license-MIT-1f6feb)
+
+## Status, stated plainly
+
+The library is complete and tested. **The only trained run in this repo is a
+1,500-step MNIST smoke test on a laptop CPU, and its samples are not
+recognizable digits.** That run exists to prove the pipeline works end to end,
+not to show sample quality. CIFAR-10 and CelebA need a GPU and have not been
+run. Nothing below is an estimate: every number comes from a file in `out/` or
+from the test runner.
+
+## The measured run
+
+`configs/mnist_smoke.yaml` · MNIST 28x28 · class-conditional · cosine schedule ·
+T=1000 · batch 64 · 8 logical CPU cores, no GPU.
+
+| Metric | Value |
+|---|---|
+| Optimizer steps | 1,500 |
+| Loss, first logged step (50) | 0.385954 |
+| Loss, final step (1,500) | 0.048988 |
+| Lowest logged loss | 0.042044 |
+| Mean seconds per step | 1.389 |
+| Median seconds per step | 1.209 |
+| 8x8 grid, DDIM 50 steps, w=3.0 | 42.76 s |
+| 8x8 grid, DDIM 50 steps, w=0.0 | 20.56 s |
+| Smoke FID (1024 vs 1024, DDIM 50, w=0) | 338.745 |
+
+Losses and step times come from `out/mnist_smoke/log.csv`; sampling times are
+printed by `sample.py`; the FID line is printed by `eval_fid.py`.
+
+That FID is terrible, and it should be. A converged MNIST diffusion model scores
+in the single digits. 338.7 is the number you get when the sampler, the PNG
+dumps, and the Inception scoring all work correctly and the model behind them
+has trained for 1.6 epochs. It measures the harness, not the model.
+
+<table>
+<tr><td align="center"><img src="assets/mnist_smoke_grid_ddim50_w0.png" width="300"/><br/><sub>w = 0.0 (unguided)</sub></td>
+<td align="center"><img src="assets/mnist_smoke_grid_ddim50_w3.png" width="300"/><br/><sub>w = 3.0 (guided)</sub></td></tr>
+</table>
+
+Read these as blobs, because that is what they are. At 1,500 steps and batch 64
+the model has seen about 1.6 passes over MNIST, so it has learned rough stroke
+statistics and no digit identity. What the pair does show is that the guidance
+path runs: the guided grid took 42.76 s against 20.56 s unguided, almost exactly
+double, because classifier-free guidance evaluates the model twice per step.
+
+## The math
+
+Forward process, destroying the signal one step at a time:
+
+$$
+q(x_t \mid x_{t-1}) = \mathcal{N}(x_t; \sqrt{1-\beta_t}\, x_{t-1},\ \beta_t I)
+\qquad\Rightarrow\qquad
+x_t = \sqrt{\bar\alpha_t}\, x_0 + \sqrt{1-\bar\alpha_t}\, \varepsilon
+$$
+
+<div align="center">
+<img src="assets/forward_process.png" width="560"/>
+<br/><sub>Real MNIST digits under the cosine schedule, t increasing left to right.
+Rendered by <code>scripts/forward_anim.py</code>.</sub>
+</div>
+
+Reverse process, learning $\varepsilon$ with a UNet:
+
+$$
+\mathcal{L}(\theta) = \mathbb{E}_{x_0, \varepsilon, t}
+\left[\, \lVert \varepsilon - \varepsilon_\theta(x_t, t) \rVert^2 \,\right]
+$$
+
+Classifier-free guidance, blending the conditional and unconditional passes at
+sample time:
+
+$$
+\tilde\varepsilon_\theta(x_t, c) = (1+w)\,\varepsilon_\theta(x_t, c) - w\,\varepsilon_\theta(x_t, \emptyset)
+$$
+
+Each line above maps to one function: `schedules.q_sample`, the MSE in
+`training.train`, and `samplers.cfg_eps`.
+
+## Repo map
+
+| Path | What lives there |
+|---|---|
+| `tiny_diffusion/schedules.py` | linear and cosine betas · `q_sample` · posterior buffers |
+| `tiny_diffusion/unet.py` | UNet with GroupNorm, SiLU, sinusoidal time embedding, attention |
+| `tiny_diffusion/training.py` | epsilon-MSE loop · CFG label dropout · EMA · resumable checkpoints |
+| `tiny_diffusion/samplers.py` | ancestral DDPM · deterministic DDIM · the CFG blend |
+| `tiny_diffusion/ema.py` | shadow weights, sampled from at eval |
+| `tiny_diffusion/data.py` | MNIST · CIFAR-10 · CelebA 64 · offline synthetic for tests |
+| `tiny_diffusion/fid.py` | Fréchet distance, PNG dumps, clean-fid scoring |
+| `tiny_diffusion/viz.py` | forward-process strips |
+| `train.py` · `sample.py` · `eval_fid.py` | the three CLIs |
+| `configs/` | `mnist_smoke` (CPU) · `mnist` · `cifar10` · `celeba64` |
+
+## Quickstart
+
+```bash
+uv venv .venv --python 3.11
+uv pip install -r requirements.txt
+
+# offline tests: synthetic data, no downloads, slow tests excluded
+python -m pytest
+
+# reproduce the smoke run above
+python -c "from tiny_diffusion.data import download_dataset; download_dataset('mnist', 'data/')"
+python train.py --config configs/mnist_smoke.yaml
+
+# resume a run, capping the additional steps
+python train.py --config configs/mnist_smoke.yaml --resume --max-steps 500
+
+# sample an 8x8 grid
+python sample.py --ckpt out/mnist_smoke/ema.pt --grid 8 --sampler ddim --steps 50 --w 3.0 \
+  --out out/mnist_smoke/grid_ddim50_w3.png
+
+# smoke FID (downloads InceptionV3 weights once)
+python eval_fid.py --ckpt out/mnist_smoke/ema.pt --num-samples 1024 --sampler ddim --steps 50
+
+# full runs, practical on GPU only
+python train.py --config configs/cifar10.yaml --device cuda
+```
+
+On Windows use `.venv\Scripts\python.exe`. If your resolver pulls CUDA wheels
+and you want the CPU build:
+
+```bash
+uv pip install torch==2.3.1 torchvision==0.18.1 --index-url https://download.pytorch.org/whl/cpu
+```
+
+## What this repo does not show
+
+- **Sample quality.** See the grids above. No trained model here produces
+  convincing images.
+- **CIFAR-10 and CelebA results.** Both configs are written and parse, and
+  neither has been trained. CelebA also needs you to place the images under the
+  data root by hand, because its download is quota-gated; `get_dataset` raises
+  with that instruction rather than failing obscurely.
+- **A literature-comparable FID.** A 1024-sample score on an undertrained model
+  checks that the harness is wired, nothing more. Comparable numbers need
+  roughly 50k samples from a converged model.
+- **GPU throughput.** Every timing here is CPU.
+
+## Testing
+
+`python -m pytest` runs 111 tests against the offline `synthetic` dataset, so
+nothing downloads. The suite covers the schedule buffers against closed-form
+values, EMA decay against hand-computed arithmetic, sampler determinism under a
+fixed generator, the Fréchet distance against Gaussians with a known answer, and
+the train/checkpoint/resume contract, including that a run killed between two
+checkpoints does not leave a loss curve that jumps backwards. One clean-fid test
+is marked slow and excluded by default.
+
+## Roadmap
+
+- [x] Forward process, linear and cosine schedules
+- [x] UNet backbone, DDPM training loop, EMA
+- [x] DDPM ancestral and DDIM samplers
+- [x] Classifier-free guidance
+- [x] FID harness
+- [x] MNIST CPU smoke run with measured numbers
+- [ ] Train MNIST to convergence and show real digits
+- [ ] Guidance-scale ablation
+- [ ] CIFAR-10 grid, measured FID, checkpoint
+- [ ] CelebA 64x64 grid and checkpoint
+
+## Reading
+
+- [Lilian Weng · What are diffusion models?](https://lilianweng.github.io/posts/2021-07-11-diffusion-models/)
+- [Ho et al. · DDPM (2020)](https://arxiv.org/abs/2006.11239)
+- [Song et al. · DDIM (2021)](https://arxiv.org/abs/2010.02502)
+- [Ho & Salimans · Classifier-free guidance (2022)](https://arxiv.org/abs/2207.12598)
+- [Karras et al. · EDM (2022)](https://arxiv.org/abs/2206.00364)
+- [lucidrains/denoising-diffusion-pytorch](https://github.com/lucidrains/denoising-diffusion-pytorch)
+
+## License
+
+MIT

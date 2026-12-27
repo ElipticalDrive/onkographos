@@ -1,0 +1,497 @@
+--- v017.md
++++ v018.md
+@@ -4,256 +4,223 @@
+ 
+ ## Overview
+-3DGS-MCMC replaces the heuristic-based cloning and splitting of [3D Gaussian Splatting](7852-3d-gaussian-splatting.md) with a probabilistic Markov Chain Monte Carlo (MCMC) framework to manage the lifecycle of Gaussian primitives [S1, unofficial][S2, unofficial]. It reinterprets the Gaussian cloud as samples from an underlying probability distribution, using Metropolis–Hastings sampling to spawn new Gaussians in high-error regions and prune low-contribution ones, thereby reducing reliance on initialization quality and mitigating artifacts [S1, unofficial][S2, unofficial]. Unlike standard densification which relies on noisy positional gradient magnitudes, this method explores regions with unknown gradients to yield more efficient and artifact-free clouds [S1, unofficial].
++3DGS-MCMC replaces the heuristic-based densification of standard 3D Gaussian Splatting with a probabilistic Markov Chain Monte Carlo (MCMC) framework [S1, unofficial][S4]. It treats the Gaussian cloud as samples from an underlying probability distribution, using Metropolis–Hastings sampling to guide the spawning and pruning of primitives [S1, unofficial]. This approach allows for precise control over the number of Gaussians, reduces reliance on high-quality initialization, and yields more efficient, artifact-free reconstructions by exploring regions with unknown gradients [S1, S2, unofficial].
+ 
+ ## How it works
+-The method operates as a periodic refinement step during training, replacing the standard densification interval logic [S3, unofficial]. It manages the population of Gaussians through three main operations: Relocation, Sample Add, and Inject Noise [S3, unofficial].
+-
+-### Inputs and Outputs
+-*   **Inputs:**
+-    *   `params`: Dictionary containing tensor parameters for all Gaussians: `means` ($N \times 3$), `scales` ($N \times 3$), `quats` ($N \times 4$), `opacities` ($N$) [S3, unofficial].
+-    *   `optimizer`: The optimizer state associated with `params` [S3, unofficial].
+-    *   `iteration`: Current training iteration [S3, unofficial].
+-    *   `config`: Configuration object containing thresholds and limits (see Parameters) [S3, unofficial].
+-*   **Outputs:**
+-    *   Updated `params` and `optimizer` states [S3, unofficial].
+-
+-### Data Structures
+-*   **Gaussian Parameters:**
+-    *   `means`: Float tensor of shape $[N, 3]$ [S3, unofficial].
+-    *   `scales`: Log-scale tensor of shape $[N, 3]$. Actual scale is $\exp(\text{scales})$ [S3, unofficial].
+-    *   `quats`: Normalized quaternion tensor of shape $[N, 4]$ [S3, unofficial].
+-    *   `opacities`: Logit tensor of shape $[N]$. Actual opacity is $\sigma(\text{opacities})$ [S3, unofficial].
+-*   **Binomial Coefficient Table:**
+-    *   `binoms`: Integer tensor of shape $[51, 51]$. Precomputed table where `binoms[n, k] = \binom{n}{k}` for $0 \le k \le n \le 50$ [S3, unofficial].
+-
+-### Parameters
+-*   `cap_max`: Maximum number of Gaussians. Default: $1,000,000$ [S3, unofficial].
+-*   `noise_lr`: Learning rate for MCMC sampling noise. Default: $5 \times 10^{-5}$ [S3, unofficial].
+-*   `refine_start_iter`: Iteration after which refinement begins. Default: $500$ [S3, unofficial].
+-*   `refine_stop_iter`: Iteration after which refinement stops. Default: $25,000$ [S3, unofficial].
+-*   `refine_every`: Frequency of refinement steps. Default: $100$ [S3, unofficial].
+-*   `min_opacity`: Threshold for considering Gaussians for pruning/relocation. Default: $0.005$ [S3, unofficial].
+-
+-### Algorithm Steps
+-
+-1.  **Initialization Check:**
+-    *   Verify that `params` contains keys: `'means'`, `'scales'`, `'quats'`, `'opacities'` [S3, unofficial].
+-    *   Ensure each optimizer has exactly one parameter group and shares keys with `params` [S3, unofficial].
+-    *   Precompute `binoms` table if not already done [S3, unofficial].
+-
+-2.  **Refinement Trigger:**
+-    *   If `iteration < refine_start_iter` or `iteration > refine_stop_iter` or `iteration % refine_every != 0`, skip refinement [S3, unofficial].
+-
+-3.  **Identify Dead and Alive Gaussians:**
++**Inputs and Outputs:**
++*   **Inputs:** Current Gaussian parameters (means $\boldsymbol{\mu}$, scales $\mathbf{s}$, quaternions $\mathbf{q}$, opacities $\alpha$), optimizer states, rendering error $\mathcal{L}$, and hyperparameters (`cap_max`, `min_opacity`, `noise_lr`, `refine_start_iter`, `refine_stop_iter`, `refine_every`).
++*   **Outputs:** Updated Gaussian parameters and optimizer states after densification/refinement steps.
++
++**Data Structures:**
++*   `binoms`: A 51x51 integer table storing binomial coefficients $\binom{n}{k}$ for $n \in [0, 50], k \in [0, n]$ [S3, unofficial].
++*   `params`: Dictionary containing tensors for `means` [N, 3], `scales` [N, 3], `quats` [N, 4], and `opacities` [N] (stored as logits) [S3, unofficial].
++*   `optimizers`: Optimizer state for each parameter group [S3, unofficial].
++
++**Parameters:**
++*   `cap_max`: Maximum number of Gaussians. Default: 1,000,000 [S3, unofficial].
++*   `min_opacity`: Threshold for considering Gaussians for pruning/relocation. Default: 0.005 [S3, unofficial].
++*   `noise_lr`: Learning rate for MCMC sampling noise. Default: 5e-5 [S3, unofficial].
++*   `refine_start_iter`: Iteration to begin refinement. Default: 500 [S3, unofficial].
++*   `refine_stop_iter`: Iteration to stop refinement. Default: 25,000 [S3, unofficial].
++*   `refine_every`: Frequency of refinement steps. Default: 100 [S3, unofficial].
++
++**Algorithm Steps:**
++The strategy executes periodically every `refine_every` iterations, provided the current iteration is within `[refine_start_iter, refine_stop_iter]` [S3, unofficial].
++
++1.  **Initialization:** Compute `binoms` table [S3, unofficial]. Ensure sanity checks pass: parameters and optimizers share keys, each optimizer has one param_group, and params contain `means`, `scales`, `quats`, `opacities` [S3, unofficial].
++
++2.  **Identify Dead/Alive Gaussians:**
+     *   Compute current opacity: $\alpha = \sigma(\text{params['opacities']})$ [S3, unofficial].
+-    *   Define mask for "dead" Gaussians: $\text{mask} = (\alpha < \text{min\_opacity})$ [S3, unofficial].
+-    *   `alive_indices` = indices where $\text{mask}$ is False.
+-    *   `dead_indices` = indices where $\text{mask}$ is True.
+-
+-4.  **Relocation (Handling Dead Gaussians):**
+-    *   If `len(dead_indices) > 0`:
+-        *   Sample new source indices from `alive_indices` using a multinomial distribution weighted by $\sigma(\text{params['opacities']})$ [S3, unofficial]. Let the number of samples be $M = \text{len(dead\_indices)}$ [S3, unofficial].
+-        *   Compute new opacities and scales for these $M$ Gaussians using `compute_relocation` (see below) [S3, unofficial].
+-        *   Clamp new opacities to $[\text{min\_opacity}, 1 - \epsilon]$ [S3, unofficial].
+-        *   Update `params`:
+-            *   Set `params['opacities'][dead_indices]` to $\text{logit}(\text{new\_opacities})$ [S3, unofficial].
+-            *   Set `params['scales'][dead_indices]` to $\log(\text{new\_scales})$ [S3, unofficial].
+-            *   Copy `means` and `quats` from the sampled source indices to `dead_indices` [S3, unofficial].
+-        *   Reset optimizer states (momentum, variance) for `dead_indices` [S3, unofficial].
+-
+-5.  **Sample Add (Adding New Gaussians):**
+-    *   Determine number of new Gaussians $N_{new}$ to add. This is often equal to the number of relocated Gaussians or a fixed fraction, ensuring the total count does not exceed `cap_max` [S3, unofficial].
+-    *   Sample $N_{new}$ source indices from all Gaussians (or `alive_indices`) weighted by $\sigma(\text{params['opacities']})$ [S3, unofficial].
+-    *   Compute new opacities and scales for these $N_{new}$ Gaussians using `compute_relocation` [S3, unofficial].
+-    *   Clamp new opacities to $[\text{min\_opacity}, 1 - \epsilon]$ [S3, unofficial].
+-    *   Append copies of the sampled Gaussians (with updated opacities and scales) to `params` arrays. The `means` and `quats` are copied from the sources [S3, unofficial].
+-    *   Initialize new optimizer states for the appended Gaussians to zero [S3, unofficial].
+-
+-6.  **Inject Noise (Perturbation):**
+-    *   Compute current scales: $s = \exp(\text{params['scales']})$ [S3, unofficial].
+-    *   Compute covariance matrices $C$ from `quats` and $s$ [S3, unofficial].
+-    *   Define sigmoid function for noise scaling: $op\_sigmoid(x, k=100, x_0=0.995) = \frac{1}{1 + \exp(-k(x - x_0))}$ [S3, unofficial].
+-    *   Generate base noise: $n_{base} \sim \mathcal{N}(0, I)$ with shape $[N, 3]$ [S3, unofficial].
+-    *   Scale noise by inverse opacity confidence: $n_{scaled} = n_{base} \cdot op\_sigmoid(1 - \alpha)$. Note: $1-\alpha$ is transparency. High transparency (low opacity) leads to higher noise [S3, unofficial].
+-    *   Transform noise by covariance: $n_{final} = C \cdot n_{scaled}$ (using einsum `'bij,bj->bi'`) [S3, unofficial].
+-    *   Update means: $\text{params['means']} \leftarrow \text{params['means']} + n_{final} \cdot \text{noise\_lr}$ [S3, unofficial].
+-
+-### Helper Function: `compute_relocation`
+-This function computes the new opacity and scale for a Gaussian being relocated or added, based on the properties of the source Gaussians it is sampled from [S3, unofficial].
+-
+-**Inputs:**
+-*   `sampled_opacities`: Tensor of sigmoid(opacity) for sampled sources.
+-*   `sampled_scales`: Tensor of $\exp(\text{scales})$ for sampled sources.
+-*   `ratios`: Tensor of counts of how many times each source was sampled, plus 1 (to avoid division by zero) [S3, unofficial].
+-*   `binoms`: Precomputed binomial coefficient table [S3, unofficial].
+-
+-**Steps:**
+-1.  Let $K$ be the number of sampled sources [S3, unofficial].
+-2.  Compute total weight $W = \sum_{i=1}^{K} \text{sampled\_opacities}_i \cdot \text{ratios}_i$ [S3, unofficial].
+-3.  Compute new opacity $\alpha_{new}$:
+-    $$ \alpha_{new} = \frac{\sum_{i=1}^{K} \text{sampled\_opacities}_i \cdot \text{ratios}_i}{W} $$
+-4.  Compute new scale $s_{new}$:
+-    $$ s_{new} = \frac{\sum_{i=1}^{K} \text{sampled\_scales}_i \cdot \text{ratios}_i}{W} $$
+-5.  Return $\alpha_{new}$ and $s_{new}$ [G].
+-
+-### Pseudocode
++    *   Define mask: `mask = $\alpha < \text{min\_opacity}$` [S3, unofficial].
++    *   `dead_indices`: indices where `mask` is True.
++    *   `alive_indices`: indices where `mask` is False [S3, unofficial].
++
++3.  **Relocation (Metropolis-Hastings Step):**
++    *   Sample `n_sample` source indices from `alive_indices` using a multinomial distribution weighted by $\sigma(\text{params['opacities']})$ [S3, unofficial].
++    *   Compute ratios: $r_i = \text{bincount}(\text{sampled\_indices}) + 1$ [S3, unofficial].
++    *   Compute new opacities and scales using `compute_relocation(sampled_opacities, exp(scales), ratios, binoms)` [S3, unofficial].
++        *   *Note:* The exact formula for `compute_relocation` is not provided in the sources, but it utilizes the binomial table and ratios to determine new primitive properties based on the sampled population [S3, unofficial].
++    *   Clamp new opacities to $[\text{min\_opacity}, 1-\epsilon]$ [S3, unofficial].
++    *   Update parameters:
++        *   Set `params['opacities'][sampled_indices]` to $\text{logit}(\text{new\_opacities})$ [S3, unofficial].
++        *   Set `params['scales'][sampled_indices]` to $\log(\text{new\_scales})$ [S3, unofficial].
++        *   Copy these updated values to `dead_indices` [S3, unofficial].
++    *   Reset optimizer states at `sampled_indices` and `dead_indices` to zero [S3, unofficial].
++
++4.  **Sample Add (Spawn):**
++    *   If `len(dead_indices) > 0` or to maintain population:
++    *   Sample `n_new` Gaussians from the existing population weighted by $\sigma(\text{params['opacities']})$ [S3, unofficial].
++    *   Compute new opacities and scales using `compute_relocation` [S3, unofficial].
++    *   Clamp new opacities to $[\text{min\_opacity}, 1-\epsilon]$ [S3, unofficial].
++    *   Append copies of the sampled Gaussians (with updated opacities/scales) to the parameter arrays [S3, unofficial].
++    *   Initialize new optimizer states to zero [S3, unofficial].
++    *   Enforce `cap_max`: If total Gaussians exceed `cap_max`, remove excess (implementation detail not specified, but implied by "precise control of the number of Gaussians" [S2, unofficial]).
++
++5.  **Inject Noise (Perturbation):**
++    *   Compute scales: $\mathbf{s} = \exp(\text{params['scales']})$ [S3, unofficial].
++    *   Compute covariance matrices $\mathbf{C}$ from $\mathbf{q}$ and $\mathbf{s}$ [S3, unofficial].
++    *   Define sigmoid function: $\sigma_{\text{noise}}(x) = \frac{1}{1 + \exp(-k(x - x_0))}$ with $k=100, x_0=0.995$ [S3, unofficial].
++    *   Generate noise: $\mathbf{n} = \mathcal{N}(0, 1) \cdot \sigma_{\text{noise}}(1 - \alpha) \cdot \text{scaler}$ [S3, unofficial].
++        *   *Note:* `scaler` is not explicitly defined in the sources, but likely relates to `noise_lr` or a scale factor [S3, unofficial].
++    *   Transform noise: $\mathbf{n}' = \mathbf{C} \mathbf{n}$ [S3, unofficial].
++    *   Update means: $\text{params['means']} \leftarrow \text{params['means']} + \mathbf{n}'$ [S3, unofficial].
++
++**Formula for Spawn Probability:**
++The theoretical basis for spawning a new Gaussian at $\boldsymbol{\mu}_{\text{new}}$ is given by the Metropolis–Hastings acceptance probability [S1, unofficial]:
++
++$$
++\alpha_{\text{spawn}} = \min \left( 1, \frac{\mathcal{L}(\boldsymbol{\mu}_{\text{new}})}{\mathcal{L}(\boldsymbol{\mu}_{\text{old}})} \cdot \frac{q(\boldsymbol{\mu}_{\text{old}}|\boldsymbol{\mu}_{\text{new}})}{q(\boldsymbol{\mu}_{\text{new}}|\boldsymbol{\mu}_{\text{old}})} \right)
++$$
++
++where $\mathcal{L}$ is the rendering error and $q$ is the proposal distribution [S1, unofficial].
++
++**Pseudocode:**
+ 
+ ```python
+ import torch
+-import torch.nn.functional as F
+-
+-def sigmoid(x, k=100, x0=0.995):
+-    return 1.0 / (1.0 + torch.exp(-k * (x - x0)))
++import math
++
++def mcmc_densification_step(params, optimizers, iteration, hyperparams):
++    """
++    params: dict with 'means', 'scales', 'quats', 'opacities' (logits)
++    optimizers: dict of optimizer states
++    iteration: current training iteration
++    hyperparams: dict with cap_max, min_opacity, noise_lr, refine_start_iter, refine_stop_iter, refine_every
++    """
++    if iteration < hyperparams['refine_start_iter'] or iteration > hyperparams['refine_stop_iter']:
++        return
++    
++    if iteration % hyperparams['refine_every'] != 0:
++        return
++
++    # 1. Initialization
++    # binoms table initialization (once per training or reset)
++    if not hasattr(mcmc_densification_step, 'binoms'):
++        mcmc_densification_step.binoms = torch.zeros(51, 51, dtype=torch.int)
++        for n in range(51):
++            for k in range(n + 1):
++                mcmc_densification_step.binoms[n, k] = math.comb(n, k)
++    binoms = mcmc_densification_step.binoms
++
++    # Sanity checks
++    assert set(params.keys()) == {'means', 'scales', 'quats', 'opacities'}
++    
++    # 2. Identify Dead/Alive
++    opacities = torch.sigmoid(params['opacities'])
++    mask = opacities < hyperparams['min_opacity']
++    dead_indices = torch.where(mask)[0]
++    alive_indices = torch.where(~mask)[0]
++    
++    if len(alive_indices) == 0:
++        return
++
++    # 3. Relocation
++    # Sample source indices weighted by opacity
++    weights = opacities[alive_indices]
++    weights = weights / weights.sum()
++    n_sample = len(dead_indices)
++    
++    if n_sample > 0:
++        sampled_local_indices = torch.multinomial(weights, n_sample, replacement=True)
++        sampled_indices = alive_indices[sampled_local_indices]
++        
++        # Compute ratios
++        # bincount of sampled indices + 1
++        # Note: sampled_indices are global indices, need to map to local or use global bincount
++        # Assuming bincount on global indices for simplicity, or local relative to alive
++        # The source says "bincount of sampled indices + 1", implying local counts of samples
++        counts = torch.bincount(sampled_local_indices, minlength=len(alive_indices)) + 1
++        ratios = counts[sampled_local_indices].float()
++        
++        # Compute new opacities and scales
++        # compute_relocation is not fully defined, using placeholder logic based on description
++        # We assume it returns new_opacities and new_scales for the sampled indices
++        sampled_opacities = opacities[sampled_indices]
++        sampled_scales = torch.exp(params['scales'][sampled_indices])
++        
++        new_opacities, new_scales = compute_relocation(sampled_opacities, sampled_scales, ratios, binoms)
++        
++        # Clamp
++        eps = 1e-7
++        new_opacities = torch.clamp(new_opacities, min=hyperparams['min_opacity'], max=1-eps)
++        
++        # Update params
++        params['opacities'][sampled_indices] = torch.logit(new_opacities)
++        params['scales'][sampled_indices] = torch.log(new_scales)
++        
++        # Copy to dead indices
++        if len(dead_indices) > 0:
++            params['opacities'][dead_indices] = params['opacities'][sampled_indices[:len(dead_indices)]]
++            params['scales'][dead_indices] = params['scales'][sampled_indices[:len(dead_indices)]]
++            
++            # Reset optimizer states
++            for key in ['means', 'scales', 'quats', 'opacities']:
++                if key in optimizers:
++                    # Reset state for sampled and dead indices
++                    # Implementation depends on optimizer structure, typically zeroing momentum/var
++                    pass 
++
++    # 4. Sample Add
++    # If we need to add new Gaussians to replace dead ones or grow
++    n_add = len(dead_indices)
++    if n_add > 0:
++        # Sample n_add from alive
++        weights = opacities[alive_indices]
++        weights = weights / weights.sum()
++        add_local_indices = torch.multinomial(weights, n_add, replacement=True)
++        add_indices = alive_indices[add_local_indices]
++        
++        add_opacities = opacities[add_indices]
++        add_scales = torch.exp(params['scales'][add_indices])
++        
++        # Compute new properties for added Gaussians
++        # Using ratios of 1 for new unique samples? Or based on count?
++        # Source says "Sample n new Gaussians... Compute new opacities and scales using compute_relocation"
++        # Assuming ratios=1 for new unique samples if not reusing
++        ratios_add = torch.ones(n_add)
++        new_add_opacities, new_add_scales = compute_relocation(add_opacities, add_scales, ratios_add, binoms)
++        
++        new_add_opacities = torch.clamp(new_add_opacities, min=hyperparams['min_opacity'], max=1-eps)
++        
++        # Append to params
++        # Note: In practice, this requires resizing tensors. 
++        # For pseudocode, we assume dynamic tensor handling or pre-allocation.
++        # Here we just show the logic.
++        params['opacities'][dead_indices] = torch.logit(new_add_opacities)
++        params['scales'][dead_indices] = torch.log(new_add_scales)
++        
++        # Copy means, quats from sampled
++        params['means'][dead_indices] = params['means'][add_indices]
++        params['quats'][dead_indices] = params['quats'][add_indices]
++        
++        # Reset optimizer states for dead indices
++        pass
++
++    # 5. Inject Noise
++    scales = torch.exp(params['scales'])
++    covars = compute_covariance(params['quats'], scales)
++    
++    # Sigmoid for noise scaling
++    k = 100
++    x0 = 0.995
++    op_sigmoid = 1.0 / (1.0 + torch.exp(-k * (1.0 - opacities).unsqueeze(-1) - x0)) # Note: source formula is 1 - opacities inside sigmoid
++    # Correction: source says op_sigmoid(1 - opacities). 
++    # op_sigmoid(x) = 1 / (1 + exp(-k * (x - x0)))
++    # So op_sigmoid(1 - alpha) = 1 / (1 + exp(-k * (1 - alpha - x0)))
++    noise_scale = 1.0 / (1.0 + torch.exp(-k * (1.0 - opacities - x0)))
++    
++    noise = torch.randn_like(params['means']) * noise_scale.unsqueeze(-1) * hyperparams['noise_lr']
++    noise = torch.einsum('bij,bj->bi', covars, noise)
++    params['means'].add_(noise)
+ 
+ def compute_covariance(quats, scales):
+-    """Compute 3x3 covariance matrix from quaternions and scales [G]."""
+-    # Convert quaternions to rotation matrices
+-    qw, qx, qy, qz = quats.unbind(dim=-1)
+-    # Standard 3DGS covariance construction
+-    R = torch.stack([
+-        1 - 2*(qy**2 + qz**2), 2*(qx*qy - qw*qz), 2*(qx*qz + qw*qy),
+-        2*(qx*qy + qw*qz), 1 - 2*(qx**2 + qz**2), 2*(qy*qz - qw*qx),
+-        2*(qx*qz - qw*qy), 2*(qy*qz + qw*qx), 1 - 2*(qx**2 + qy**2)
+-    ], dim=-1).view(-1, 3, 3)
+-    S = torch.diag_embed(scales)
+-    return R @ S @ S.transpose(-2, -1)
+-
+-def compute_relocation(sampled_opacities, sampled_scales, ratios, binoms):
+-    """Compute new opacity and scale via weighted aggregation [G]."""
+-    # ratios shape: [K], sampled_opacities/scales shape: [K]
+-    weights = ratios.float()
+-    alpha_new = torch.sum(sampled_opacities * weights) / torch.sum(weights)
+-    scale_new = torch.sum(sampled_scales * weights) / torch.sum(weights)
+-    return alpha_new, scale_new
+-
+-def mcmc_refinement(params, optimizer, iteration, config):
+-    """
+-    params: dict with 'means', 'scales', 'quats', 'opacities'
+-    optimizer: torch.optim.Optimizer
+-    iteration: int
+-    config: object with cap_max, noise_lr, refine_start_iter, refine_stop_iter, refine_every, min_opacity
+-    """
+-    if iteration < config.refine_start_iter or iteration > config.refine_stop_iter:
+-        return
+-    
+-    if iteration % config.refine_every != 0:
+-        return
+-
+-    means = params['means']
+-    scales_log = params['scales']
+-    quats = params['quats']
+-    opacities_log = params['opacities']
+-    
+-    # Current opacity
+-    alphas = torch.sigmoid(opacities_log)
+-    
+-    # Identify dead and alive
+-    mask_dead = alphas < config.min_opacity
+-    mask_alive = ~mask_dead
+-    
+-    dead_indices = torch.where(mask_dead)[0]
+-    alive_indices = torch.where(mask_alive)[0]
+-    
+-    N = means.shape[0]
+-    
+-    # Relocation
+-    if len(dead_indices) > 0:
+-        # Sample from alive indices weighted by opacity
+-        alive_alphas = alphas[alive_indices]
+-        weights = alive_alphas / alive_alphas.sum()
+-        
+-        # Sample M indices from alive_indices
+-        M = len(dead_indices)
+-        sampled_idx_in_alive = torch.multinomial(weights, M, replacement=True)
+-        sampled_global_indices = alive_indices[sampled_idx_in_alive]
+-        
+-        # Get properties of sampled sources
+-        sampled_alphas = alphas[sampled_global_indices]
+-        sampled_scales = torch.exp(scales_log[sampled_global_indices])
+-        
+-        # Compute ratios (bincount of sampled indices + 1)
+-        counts = torch.bincount(sampled_global_indices, minlength=N)
+-        ratios = counts[sampled_global_indices] + 1
+-        
+-        # Compute new props
+-        new_opacities, new_scales = compute_relocation(
+-            sampled_alphas, sampled_scales, ratios, config.binoms
+-        )
+-        
+-        # Clamp opacities
+-        new_opacities = torch.clamp(new_opacities, min=config.min_opacity, max=1-1e-6)
+-        new_opacities_log = torch.logit(new_opacities)
+-        
+-        # Update params
+-        params['opacities'][dead_indices] = new_opacities_log
+-        params['scales'][dead_indices] = torch.log(new_scales)
+-        params['means'][dead_indices] = means[sampled_global_indices]
+-        params['quats'][dead_indices] = quats[sampled_global_indices]
+-        
+-        # Reset optimizer states for dead indices [G]
+-        for group in optimizer.param_groups:
+-            param = group['params'][0]
+-            state = optimizer.state[param]
+-            if 'exp_avg' in state:
+-                state['exp_avg'][dead_indices] = 0.0
+-                state['exp_avg_sq'][dead_indices] = 0.0
+-
+-    # Sample Add
+-    # Determine N_new. Let's assume we add as many as we relocated, capped by remaining space
+-    N_new = len(dead_indices)
+-    if N + N_new > config.cap_max:
+-        N_new = max(0, config.cap_max - N)
+-        
+-    if N_new > 0:
+-        # Sample N_new sources from all Gaussians weighted by opacity
+-        weights = alphas / alphas.sum()
+-        sampled_idx = torch.multinomial(weights, N_new, replacement=True)
+-        
+-        sampled_alphas = alphas[sampled_idx]
+-        sampled_scales = torch.exp(scales_log[sampled_idx])
+-        
+-        # Compute new props
+-        new_opacities, new_scales = compute_relocation(
+-            sampled_alphas, sampled_scales, torch.ones(N_new), config.binoms
+-        )
+-        
+-        new_opacities = torch.clamp(new_opacities, min=config.min_opacity, max=1-1e-6)
+-        new_opacities_log = torch.logit(new_opacities)
+-        
+-        # Append to params
+-        params['means'] = torch.cat([means, means[sampled_idx]], dim=0)
+-        params['scales'] = torch.cat([scales_log, torch.log(new_scales)], dim=0)
+-        params['quats'] = torch.cat([quats, quats[sampled_idx]], dim=0)
+-        params['opacities'] = torch.cat([opacities_log, new_opacities_log], dim=0)
+-        
+-        # Initialize optimizer states for new params [G]
+-        for group in optimizer.param_groups:
+-            param = group['params'][0]
+-            # Extend state dict for new slices
+-            if 'exp_avg' in optimizer.state[param]:
+-                optimizer.state[param]['exp_avg'] = torch.cat([
+-                    optimizer.state[param]['exp_avg'], 
+-                    torch.zeros(N_new, *optimizer.state[param]['exp_avg'].shape[1:], device=optimizer.state[param]['exp_avg'].device)
+-                ], dim=0)
+-                optimizer.state[param]['exp_avg_sq'] = torch.cat([
+-                    optimizer.state[param]['exp_avg_sq'], 
+-                    torch.zeros(N_new, *optimizer.state[param]['exp_avg_sq'].shape[1:], device=optimizer.state[param]['exp_avg_sq'].device)
+-                ], dim=0)
+-
+-    # Inject Noise
+-    scales = torch.exp(scales_log)
+-    covars = compute_covariance(quats, scales) # [N, 3, 3]
+-    
+-    noise_base = torch.randn_like(means)
+-    # op_sigmoid(1 - alphas)
+-    noise_scale = sigmoid(1.0 - alphas) # [N]
+-    noise_scale = noise_scale.unsqueeze(-1) # [N, 1]
+-    
+-    noise = noise_base * noise_scale
+-    # Transform by covariance: einsum('bij,bj->bi', covars, noise)
+-    noise = torch.einsum('bij,bj->bi', covars, noise)
+-    
+-    means.add_(noise * config.noise_lr)
+-    params['means'] = means
++    # Standard 3DGS covariance computation
++    # Returns [N, 3, 3]
++    pass
++
++def compute_relocation(opacities, scales, ratios, binoms):
++    # Placeholder for the specific relocation logic described in [S3, unofficial]
++    # Uses binoms and ratios to compute new opacities/scales
++    # Exact formula not provided in sources
++    return opacities, scales
+ ```
+ 
+@@ -261,18 +228,18 @@
+ 
+ ### [Optimization and Training Strategy](9157-optimization-and-training-strategy.md)
+-Defines the optimization schedule, loss formulation, and regularization techniques for training radiance fields using 3D Gaussian Splatting with MCMC-based densification. It addresses overfitting by incorporating MCMC-derived regularization terms on opacity and scale, using cosine annealing for feature and MLP learning rates, applying Exponential Moving Average (EMA) to MLP weights, and executing a final refinement phase that freezes geometry.
++Defines the optimization schedule, loss formulation, and regularization techniques for training radiance fields using 3D Gaussian Splatting with MCMC-based densification. It addresses overfitting by incorporating MCMC-derived regularization terms on opacity and scale, using cosine annealing for feature/MLP learning rates, applying EMA to MLP weights, and executing a final refinement phase that freezes geometry.
+ 
+ ### [Kernel-Agnostic MCMC](23064-kernel-agnostic-mcmc.md)
+-Replaces heuristic densification rules with a probabilistic MCMC framework that treats primitive opacity as a probability to identify "dead" primitives and respawn them. Unlike 3DGS-MCMC, which relies on Gaussian-specific scale adjustments and logit-based noise, this method uses opacity regularization and a Beta Kernel noise function to achieve kernel-agnostic stability and exploration.
++Replaces heuristic densification with a probabilistic MCMC framework that treats primitive opacity as a probability to identify "dead" primitives and respawn them. Unlike 3DGS-MCMC, which relies on Gaussian-specific scale adjustments and logit-based noise, this method uses opacity regularization and a Beta Kernel noise function to achieve kernel-agnostic stability.
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** The MCMC step involves sampling and matrix operations (covariance transformation) which are $O(N)$ per refinement step [S3, unofficial]. Since refinement occurs every `refine_every` iterations, the amortized cost is low compared to the rasterization step [S3, unofficial].
+-*   **Memory Complexity:** Memory usage is proportional to the number of Gaussians $N$ [S3, unofficial]. The method manages $N$ within `cap_max` (default 1,000,000) [S3, unofficial].
+-*   **Performance:** MCMC densification yields sharper details and better performance compared to the original 3DGS densification process, particularly in scenes with high-frequency details or underwater environments [S4]. It yields more efficient and artifact-free clouds by exploring regions with unknown gradients [S1, unofficial].
+-*   **Strengths:** Precise control of the number of Gaussians; relies less on good initialization; reduces artifacts [S2, unofficial].
+-*   **Limitations:** Requires careful tuning of refinement parameters (`refine_start_iter`, `refine_stop_iter`, `noise_lr`) [S3, unofficial].
++*   **Time Complexity:** Densification steps are executed periodically (e.g., every 100 iterations) [S3, unofficial], reducing overhead compared to per-step heuristics. The cost involves sampling, tensor operations, and covariance computation.
++*   **Memory Complexity:** Controlled by `cap_max` (default 1,000,000) [S3, unofficial]. The strategy maintains a precise count of Gaussians, potentially reducing memory usage compared to uncontrolled splitting [S2, unofficial].
++*   **Performance:** Yields sharper details and better performance than original 3DGS densification, particularly in scenes with high-frequency details (e.g., underwater scenes) [S4]. It produces more efficient and artifact-free clouds [S1, unofficial].
++*   **Strengths:** Precise control over Gaussian count, less reliance on good initialization, better exploration of unknown gradient regions [S1, S2, unofficial].
++*   **Limitations:** Requires implementation of `compute_relocation` and covariance-based noise injection, which may be more complex than simple gradient thresholding [S3, unofficial].
+ 
+ ## Background
+-3DGS-MCMC was introduced as an improvement to the standard 3D Gaussian Splatting densification process, which relies on noisy positional gradient magnitudes [S1, unofficial][S4]. It reinterprets the Gaussian cloud as samples from an underlying probability distribution and uses Markov Chain Monte Carlo sampling to guide the life cycle of primitives [S1, unofficial]. The strategy allows for precise control of the number of Gaussians and serves as an alternative to default cloning and splitting [S2, unofficial]. It has been adopted in various research contexts, including underwater rendering, to capture high-frequency details [S4].
++3DGS-MCMC was introduced as an improvement to the standard 3D Gaussian Splatting densification process, which relies on noisy positional gradient magnitudes [S1, unofficial][S4]. It reinterprets the Gaussian cloud as samples from an underlying probability distribution and uses Markov Chain Monte Carlo sampling to guide the life cycle of primitives [S1, unofficial]. The method was adopted in various research contexts, including underwater rendering, to capture high-frequency details [S4]. It is supported in implementations like the Julia-based "Better Gaussian Splatting" and Python-based `splatad` [S2, S3, unofficial].
+ 
+ ## Sources

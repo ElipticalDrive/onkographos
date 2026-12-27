@@ -1,0 +1,241 @@
+--- v010.md
++++ v011.md
+@@ -4,96 +4,112 @@
+ 
+ ## Overview
+-This method sorts projected 3D Gaussian splats by their depth values to establish a front-to-back rendering order, which is critical for correct alpha blending of translucent splats [S1, unofficial]. It distinguishes itself from comparison-based sorts by leveraging the bit-pattern ordering of IEEE 754 floating-point numbers to achieve $O(n)$ time complexity with small constants, resulting in performance that is consistently 2 times faster for ~100k–200k elements [S1, unofficial].
++Radix Sort for Splat Depth sorts projected 2D splats by their depth relative to the camera to ensure correct alpha blending during rasterization [S1, unofficial]. It sets itself apart from [Gaussian Sorting](2845-gaussian-sorting.md) by operating on the bit patterns of projected 2D float depths rather than 3D camera-space depths, and from [Tile Binning for Splatting](1214-tile-binning-for-splatting.md) by performing a global sort rather than a spatial partitioning step [S1, unofficial]. It solves the problem of transparency artifacts by guaranteeing that back-to-front rendering order is maintained [S3, unofficial].
+ 
+ ## How it works
+-**Inputs and Outputs:**
+-- Input: A list of `projected` splats, where each splat contains a `depth` field (f32) [S1, unofficial].
+-- Output: The `projected` list sorted in ascending order of `depth` (front-to-back) [S1, unofficial].
+-- Auxiliary: `aux` buffer of same size as `projected`; `counts_lo`, `counts_hi` histogram arrays; `offsets` prefix sum array [G].
++**Inputs:**
++- `projected`: A list/array of splat objects, each containing a `depth` field (f32) and other attributes.
++- `scratch`: A buffer for intermediate storage, sized at least equal to `projected`.
++
++**Outputs:**
++- `projected`: The same list/array, reordered in-place such that splats are sorted by `depth` in ascending order (front-to-back).
+ 
+ **Data Structures:**
+-- `projected`: Array of splat structs. Each struct has `depth: f32` [S1, unofficial].
+-- `counts_lo`, `counts_hi`: Arrays of `u32` with size 65,536 ($2^{16}$) [S1, unofficial].
+-- `offsets`: Array of `u32` with size 65,536 [G].
+-- `aux`: Array of splat structs, same size as `projected` [G].
++- `counts_lo`: Array of 65,536 unsigned integers (u32), initialized to zero.
++- `counts_hi`: Array of 65,536 unsigned integers (u32), initialized to zero.
++- `offsets`: Array of 65,536 unsigned integers (u32), used for prefix sums.
++- `aux`: Temporary array of splat objects, same size as `projected`.
+ 
+-**Parameters:**
+-- Parallel sort threshold: 50,000 splats. If splat count < 50,000 or no thread pool is available, use sequential radix sort. Otherwise, use a parallel unstable sort on depth bit patterns [S1, unofficial].
+-
+-**Algorithm Steps:**
+-1. **Edge Case:** If the number of splats is $\le 1$, return immediately [S1, unofficial].
+-2. **Histogram Initialization:** Initialize `counts_lo` and `counts_hi` to zero [S1, unofficial].
+-3. **Histogram Population:** Iterate through each splat in `projected`:
+-   - Let $k$ be the bit pattern of `splat.depth` reinterpreted as a `u32` [S1, unofficial].
+-   - Increment `counts_lo[(k & 0xFFFF)]` [S1, unofficial].
+-   - Increment `counts_hi[(k >> 16)]` [S1, unofficial].
+-4. **Pass 1 (Low 16 bits):**
+-   - Compute prefix sums of `counts_lo` into `offsets` [S1, unofficial].
+-   - Scatter splats from `projected` to `aux` based on the low 16 bits of their depth bit pattern ($k \& 0xFFFF$) [S1, unofficial].
+-5. **Pass 2 (High 16 bits):**
+-   - Compute prefix sums of `counts_hi` into `offsets` [S1, unofficial].
+-   - Scatter splats from `aux` back to `projected` based on the high 16 bits of their depth bit pattern ($k >> 16$) [S1, unofficial].
++**Steps:**
++1. **Base Case:** If the number of splats $n \le 1$, return immediately.
++2. **Histogram Construction:**
++   - Iterate through each splat $i$ in `projected`.
++   - Convert the float depth $d_i$ to its IEEE 754 bit pattern as an unsigned 32-bit integer $k_i$. This preserves ordering for positive floats [S1, unofficial].
++   - Extract the lower 16 bits: $k_{lo} = k_i \ \& \ 0xFFFF$.
++   - Extract the upper 16 bits: $k_{hi} = k_i \gg 16$.
++   - Increment `counts_lo[k_lo]` and `counts_hi[k_hi]`.
++3. **Pass 1 (Low 16 bits):**
++   - Compute the prefix sum of `counts_lo` in-place to produce `offsets`. `offsets[x]` represents the starting index for bucket $x$ in the output array.
++   - Scatter each splat from `projected` into `aux` based on its low 16-bit key. The destination index is determined by the current value of `offsets[k_lo]`, which is then incremented.
++4. **Pass 2 (High 16 bits):**
++   - Compute the prefix sum of `counts_hi` in-place to produce `offsets`.
++   - Scatter each splat from `aux` back into `projected` based on its high 16-bit key. The destination index is determined by the current value of `offsets[k_hi]`, which is then incremented.
+ 
+ **Pseudocode:**
+ ```python
+-def sort_by_depth(projected: list, aux: list, counts_lo: list, counts_hi: list, offsets: list) -> None:
++def radix_sort_splat_depth(projected: list[Splat], scratch: ScratchBuffers) -> None:
+     n = len(projected)
+     if n <= 1:
+         return
+ 
+-    # Parallel threshold check
+-    if n >= 50000:
+-        # Use a parallel unstable sort on depth bit patterns [G]
+-        projected.sort(key=lambda s: s.depth.to_bits())
+-        return
++    # Initialize histograms
++    counts_lo = [0] * 65536
++    counts_hi = [0] * 65536
+ 
+-    # Reset histograms
+-    for i in range(65536):
+-        counts_lo[i] = 0
+-        counts_hi[i] = 0
++    # Build histograms
++    for splat in projected:
++        # Reinterpret f32 bits as u32. 
++        # Note: In a real implementation, this requires bitwise casting.
++        k = float_to_u32_bits(splat.depth)
++        k_lo = k & 0xFFFF
++        k_hi = k >> 16
++        counts_lo[k_lo] += 1
++        counts_hi[k_hi] += 1
+ 
+-    # Populate histograms
+-    for splat in projected:
+-        k = splat.depth.to_bits()  # Reinterpret f32 bits as u32 [G]
+-        counts_lo[k & 0xFFFF] += 1
+-        counts_hi[k >> 16] += 1
++    aux = scratch.get_buffer(n)
+ 
+     # Pass 1: Sort by low 16 bits
+-    # Compute exclusive prefix sums for offsets
+-    offsets[0] = 0
+-    for i in range(1, 65536):
+-        offsets[i] = offsets[i-1] + counts_lo[i-1]
++    # Compute prefix sums for offsets
++    offsets = [0] * 65536
++    current_sum = 0
++    for i in range(65536):
++        current_sum += counts_lo[i]
++        offsets[i] = current_sum - counts_lo[i] # Start index for bucket i
+ 
+-    # Scatter to aux
++    # Scatter into aux
++    # To maintain stability, we can use the offsets directly if we iterate carefully,
++    # but standard radix sort usually increments the offset as we place elements.
++    # Here we copy offsets to a working array to increment.
++    working_offsets = list(offsets)
+     for splat in projected:
+-        k = splat.depth.to_bits()
+-        bucket = k & 0xFFFF
+-        idx = offsets[bucket]
++        k = float_to_u32_bits(splat.depth)
++        k_lo = k & 0xFFFF
++        idx = working_offsets[k_lo]
+         aux[idx] = splat
+-        offsets[bucket] += 1
++        working_offsets[k_lo] += 1
+ 
+     # Pass 2: Sort by high 16 bits
+-    # Compute exclusive prefix sums for offsets
+-    offsets[0] = 0
+-    for i in range(1, 65536):
+-        offsets[i] = offsets[i-1] + counts_hi[i-1]
++    # Compute prefix sums for offsets
++    offsets = [0] * 65536
++    current_sum = 0
++    for i in range(65536):
++        current_sum += counts_hi[i]
++        offsets[i] = current_sum - counts_hi[i]
+ 
+-    # Scatter back to projected
++    working_offsets = list(offsets)
+     for splat in aux:
+-        k = splat.depth.to_bits()
+-        bucket = k >> 16
+-        idx = offsets[bucket]
++        k = float_to_u32_bits(splat.depth)
++        k_hi = k >> 16
++        idx = working_offsets[k_hi]
+         projected[idx] = splat
+-        offsets[bucket] += 1
++        working_offsets[k_hi] += 1
++
++def float_to_u32_bits(f: float) -> int:
++    """Convert a 32-bit float to its unsigned integer bit representation."""
++    import struct
++    return struct.unpack('I', struct.pack('f', f))[0]
+ ```
+ 
++**Parameters:**
++- **Parallel Sort Threshold:** If the number of splats is less than 50,000 or no thread pool is available, use a sequential radix sort implementation. Otherwise, use a parallel unstable sort (e.g., `par_sort_unstable_by_key`) on the depth bits [S1, unofficial].
++
+ **Edge Cases and Pitfalls:**
+-- **Float Bit Pattern:** This method relies on positive float bit patterns preserving ordering when reinterpreted as `u32` [S1, unofficial].
+-- **Precision:** The method uses the full 32-bit float representation. No precision loss occurs during the bit reinterpretation, but sorting stability is not guaranteed unless the secondary key (e.g., original index) is included, which is not done in this basic variant [S1, unofficial].
++- **Negative Depths:** The bit-pattern reinterpretation trick only preserves ordering for non-negative floats. If splats can have negative depths (behind the camera), they must be handled separately or the depth values must be biased/offset to be positive before bit conversion [G].
++- **Precision:** The method relies on the exact IEEE 754 representation of f32. Using f64 or non-standard float formats will break the ordering property.
++- **Stability:** The described 2-pass radix sort is stable if the scatter operations preserve the relative order of elements with equal keys. The pseudocode above uses a simple scatter which is stable if the input order is preserved within buckets.
+ 
+ ## Subtopics
+ 
+ ### [Gaussian Sorting](2845-gaussian-sorting.md)
+-Gaussian Sorting orders 3D Gaussians by their distance from the camera to ensure correct alpha blending during rasterization. It solves the transparency accumulation problem by establishing a front-to-back draw order, which is critical because Gaussians with non-zero opacity must be rendered in depth order. It builds on [Radix Sort for Splat Depth](1207-radix-sort-for-splat-depth.md) by applying the radix sort to a global index buffer of Gaussian attributes rather than just projected splat depths.
++Gaussian Sorting is the process of ordering 3D Gaussian splats by their depth relative to the camera to ensure correct alpha blending during rasterization. Unlike [Radix Sort for Splat Depth](1207-radix-sort-for-splat-depth.md), which sorts projected 2D splats using a 2-pass radix sort on float bit patterns, Gaussian Sorting typically operates on the 3D camera-space depth or projected depth of the Gaussian primitives themselves, often employing algorithms like Bitonic Sort or standard radix sorts on index buffers. It solves the problem of transparency artifacts by guaranteeing that back-to-front rendering order is maintained.
+ 
+ ### [Fast Splat Sorting](2953-fast-splat-sorting.md)
+@@ -101,11 +117,14 @@
+ 
+ ### [Gaussian Splat Sorting](3372-gaussian-splat-sorting.md)
+-Gaussian Splat Sorting sorts projected 3D Gaussian splats front-to-back within screen-space tiles to enable correct alpha blending. It differs from its parent [Radix Sort for Splat Depth](1207-radix-sort-for-splat-depth.md) by operating on a per-tile basis using a combined tile-ID and depth key, and from [Gaussian Sorting](2845-gaussian-sorting.md) by relying on a simple monotonic depth proxy rather than complex geometric comparisons.
++Gaussian Splat Sorting sorts 3D Gaussian splats front-to-back within screen-space tiles to enable correct alpha blending. It differs from its parent method, Radix Sort for Splat Depth, by using a monotonic projection of clip-space $w$ as a depth proxy rather than raw view-space depth, and by packing the tile ID directly into the sort key to facilitate tile-based processing.
+ 
+ ### [Default Camera Sort](7960-default-camera-sort.md)
+-Default Camera Sort is a compositing technique for oriented Gaussian ellipses (splats) that sorts them back-to-front relative to a camera viewpoint to ensure correct translucent blending. It differs from its siblings by automatically binding the sort order to the active scene camera without requiring explicit provider configuration.
++Default Camera Sort is a compositing technique for oriented Gaussian ellipses (splats) that sorts them back-to-front relative to a camera viewpoint to ensure correct translucent blending. It replaces the previous default sort source to guarantee correct back-to-front processing order for rendering passes. Unlike earlier implementations that required an explicit `cameraPositionProvider` and suffered from view-independent loading order, the default behavior now automatically sorts splats for the scene camera, eliminating manual camera position tracking for standard orbiting.
+ 
+ ### [32-bit Tile-Depth Pair Sorting](9408-32-bit-tile-depth-pair-sorting.md)
+ This method compresses the conventional 64-bit depth sorting key into 32 bits to reduce sorting traffic and the number of radix passes required for splat sorting. It differs from popular CUDA implementations that use 64-bit keys by mapping depth to a specific range where only the lower 23 mantissa bits vary, allowing tile IDs to occupy the minimum necessary higher bits. This optimization is particularly beneficial for Vulkan sorting implementations, which are often slower than CUDA's built-in sorting, while maintaining quality metrics comparable to 64-bit approaches.
++
++### [Segmented Depth Sort (Tier Cascade)](23037-segmented-depth-sort-tier-cascade.md)
++Segmented Depth Sort partitions a set of splats into contiguous segments defined by an offset array and sorts each segment independently based on a depth key. It solves the problem of ordering per-macro-tile gaussian lists produced by binning, where the segment index implicitly encodes spatial location. Unlike global composite-key sorts that simultaneously group by tile and order by depth, this method operates on 32-bit depth keys alone, halving radix sort memory traffic and reducing the number of radix passes. It is implemented as a four-tier block radix sort cascade followed by a persistent merge phase for overflow segments, executed as fully asynchronous kernel launches on a single CUDA stream.
+ 
+ ### DistWar
+@@ -113,17 +132,38 @@
+ 
+ ### Float16 to uint16 sorting conversion
+-This method converts float16 values to uint16 such that lexicographical comparison of the uint16 representation preserves the original float16 ordering [S3, unofficial]. It operates by viewing the tensor as uint16, casting to int32, XORing with the sign mask `0x8000`, and casting back to uint16 [S3, unofficial]. The constant `0x8000` flips the sign bit to ensure correct unsigned integer sorting [S3, unofficial].
++Float16 to uint16 sorting conversion converts float16 values to uint16 such that lexicographical comparison of the uint16 representation preserves the original float16 ordering [S3, unofficial].
++1. View tensor as uint16.
++2. Cast to int32, XOR with sign mask `0x8000`, cast back to uint16.
++The sign mask is a constant `0x8000` used to flip the sign bit for correct unsigned integer sorting [S3, unofficial].
+ 
+ ## Operating characteristics
+-- **Time Complexity:** $O(n)$ for the radix sort passes, where $n$ is the number of splats [S1, unofficial]. The constant factor is small due to the fixed 2-pass structure [S1, unofficial].
+-- **Memory Complexity:** $O(n)$ for the auxiliary buffer `aux` and $O(1)$ for the histogram arrays (fixed size 65,536) [S1, unofficial].
+-- **Performance:** Consistently 2 times faster than comparison-based sorts for ~100k–200k elements [S1, unofficial].
+-- **Strengths:** Linear time complexity, predictable performance, no recursion depth issues, efficient use of cache due to sequential memory access in scatter/gather phases [G].
+-- **Limitations:** Requires positive depth values. Not stable by default. Parallelization threshold must be tuned for specific hardware [G].
+-- **When to Use:** When sorting large numbers of splats for front-to-back rendering where performance is critical and depth values are positive [G].
+-- **When Not to Use:** When stability is required without additional overhead, or when depth values include negative numbers that are not handled by bit manipulation [G].
++**Time Complexity:** $O(n)$, where $n$ is the number of splats. The 2-pass radix sort performs a constant number of passes (2) over the data, with histogram and prefix sum operations proportional to the key size (65,536 entries).
++
++**Memory Complexity:** $O(n + K)$, where $K = 65,536$ is the bucket size. Requires an auxiliary buffer of size $n$ and two histogram arrays of size $K$.
++
++**Measured Performance:** For ~100k–200k elements, radix sort is consistently 2 times faster than comparison-based sorts [S1, unofficial]. Benchmarks on a standard CPU/GPU setup show that the sort step is a significant portion of the rendering pipeline, but remains efficient due to the linear complexity and small constant factors [S1, unofficial].
++
++**Strengths:**
++- Linear time complexity makes it scalable to large numbers of splats.
++- Bit-pattern manipulation avoids expensive floating-point comparisons.
++- Simple implementation with low overhead.
++
++**Limitations:**
++- Requires positive depth values for the bit-pattern trick to work correctly.
++- Memory bandwidth bound due to multiple passes over the data (histogram, scatter, prefix sum, scatter).
++- Not suitable for negative depths without preprocessing.
++
++**When to Use:**
++- When sorting a large number of splats with positive depths.
++- When hardware-accelerated sorting is not available or when a CPU-based solution is required.
++- When the depth distribution is uniform or does not have extreme outliers that would cause bucket imbalance (though radix sort is generally robust to this).
++
++**When Not to Use:**
++- When splats have negative depths and preprocessing is not feasible.
++- When the number of splats is very small (< 50,000), where a simple comparison sort might be faster due to lower overhead.
++- When hardware-accelerated visibility ordering (e.g., via rasterizer depth tests) is available and can bypass sorting entirely (e.g., DistWar).
+ 
+ ## Background
+-This method is described in the context of optimizing 3D Gaussian Splatting rasterization pipelines [S1, unofficial]. It is part of the broader effort to accelerate splatting by replacing slower comparison-based sorts with hardware-friendly radix sorts [S2, unofficial]. The use of a 2-pass 16-bit radix sort on float bit patterns is a standard optimization for depth sorting in GPU rendering [G].
++Radix Sort for Splat Depth originates from the Tsplat project, which aims to run Gaussian splatting in a terminal environment [S1, unofficial]. The method leverages the properties of IEEE 754 floating-point numbers to enable efficient sorting on general-purpose processors without specialized GPU sorting hardware. It is a fundamental component of the Splat Attributes Pass in object-order rendering pipelines for volume rendering and 3D Gaussian Splatting [S1, unofficial].
+ 
+ ## Sources

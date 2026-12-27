@@ -1,0 +1,40 @@
+## Summary
+
+- Add a deterministic four-PE `unsorted_segment_sum` for the one-level architecture.
+- Each PE owns segments with `s & 3 == tid` and accumulates into slot `s >> 2`, so every output element has exactly one writer: repeated IDs need no GM atomics and no cross-PE barrier.
+- Fuse the row scan and the reduction: one pass per PE, one live accumulator per owned segment, no per-segment rescan.
+- Align the dtype contract with ops-nn `UnsortedSegmentSum`: input and output share `DType` (fp16/fp32/bf16/int32/uint32/int64/uint64), with no widening path.
+- Add a runtime-shape entry that accepts `rows`, `features` and `segments` at call time.
+
+## API
+
+```cpp
+// Static shape: Rows / Features / Segments are compile-time constants.
+unsorted_segment_sum<DType, Rows, Features, Segments>(data, ids, output);
+
+// Dynamic shape: dimensions come from runtime values.
+unsorted_segment_sum(data, ids, output, rows, features, segments);
+```
+
+## Supported behavior
+
+- `data` is `[rows, features]`, `segment_ids` is `[rows]`, and `num_segments` is a scalar value.
+- Static entry: `Rows > 0`, `Segments > 0`, and `Features` is a positive multiple of 32.
+- Dynamic entry: `rows`, `features` and `segments` are runtime values; `features` does not need to be a multiple of the tile width (the last feature tile uses a runtime valid column).
+- IDs outside `[0, segments)` are ignored; empty segments are written as zero.
+- `segment_ids` accepts int32 or int64. For higher-rank inputs the caller flattens leading ids dimensions into `rows` and trailing data dimensions into `features`.
+- Runtime dimensions must fit `int` because the model's `global_tensor` constructor takes runtime rows/columns as `int`.
+
+## Tests
+
+- `test/kernel/reduction/unsorted_segment_sum`: FP32 static fixture (64×64×12) with repeated IDs, invalid IDs (-1 and 12), and five empty segments; four-PE `gfrun` check passes (768 values).
+- `test/kernel/reduction/unsorted_segment_sum_int32`: INT32 static fixture with the same coverage; exact comparison passes (768 values).
+- `test/kernel/reduction/unsorted_segment_sum_dynamic`: runtime fixture (37×45×70) covering a partial feature tile (`45 = 64 + 1`), multiple segment groups (`70 > 12`), repeated IDs, invalid IDs and empty segments; `gfrun` check passes (3150 values).
+- All three cases are wired into `compile_all.sh`.
+
+## Notes
+
+- Deterministic: each output row has a single writer; repeated IDs are handled without atomics.
+- Dynamic segments are processed in groups of 12 (three accumulators per PE). Larger groups currently spill tile registers or crash the compiler backend, so segments above 12 trigger additional row scans; the static entry keeps the single-pass optimized path.
+- fp32 and int32 have runtime fixtures; the other accepted dtypes are template-valid but not yet covered by a fixture.
+- The static path keeps its compile-time tile accumulator array; the dynamic path sets the runtime valid column in place and uses an explicit padded `TSTORE` for partial feature tiles.

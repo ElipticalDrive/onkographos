@@ -1,0 +1,191 @@
+--- v020.md
++++ v021.md
+@@ -7,5 +7,5 @@
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Inputs:** A calibrated rectified stereo pair $(I_L, I_R)$, camera intrinsics $K$ (focal lengths $f_x, f_y$, principal point $c_x, c_y$), and baseline $B$.
++*   **Inputs:** A calibrated rectified stereo pair $(I_L, I_R)$, camera intrinsics $K$ (focal lengths $f_x, f_y$, principal point $c_x, c_y$), and baseline $B$ [S1, unofficial].
+ *   **Outputs:** A set of $N$ Gaussians $\mathcal{G} = \{(x_i, s_i, q_i, \alpha_i, c_i)\}$ in the left-camera frame, where $x_i$ is position, $s_i$ is scale, $q_i$ is rotation (quaternion), $\alpha_i$ is opacity, and $c_i$ is color [S1, unofficial].
+ 
+@@ -43,5 +43,5 @@
+     Pass extended inputs through a convolutional predictor $H$:
+     $$ (\theta_{front}, \theta_{back}, \Delta z) = H([\tilde{I}_L, \tilde{z}, \tilde{\Phi}]) $$
+-    The predictor $H$ consists of a shared regressor (two $3\times3$ convs with intermediate GELU) mapping to a 128-channel tensor $h$, followed by three output branches. Each branch processes $[h, \tilde{I}_L, \tilde{\Phi}]$ using a $3\times3$ conv, group normalization, GELU, and a final $3\times3$ conv [S1, unofficial].
++    The predictor $H$ consists of a shared regressor (two $3\times3$ convs with intermediate GELU) mapping to a 128-channel tensor $h$, followed by three output branches [S1, unofficial].
+ 
+ 6.  **Gaussian Center Calculation:**
+@@ -76,67 +76,72 @@
+ import torch.nn.functional as F
+ 
+-def stereo_gaussians_predict(stereo_pair, intrinsics, baseline):
++def stereo_gaussians_predict(I_L, I_R, K, B):
+     """
+     Predicts 3D Gaussians from a stereo pair.
+     
+     Args:
+-        stereo_pair: Tuple (I_L, I_R) of shape (2, H, W, 3) or (2, 3, H, W).
+-        intrinsics: Dict with keys 'fx', 'fy', 'cx', 'cy'.
+-        baseline: Float, baseline distance B.
++        I_L: Left image tensor of shape (3, H, W).
++        I_R: Right image tensor of shape (3, H, W).
++        K: Dict with keys 'fx', 'fy', 'cx', 'cy'.
++        B: Float, baseline distance.
+         
+     Returns:
+-        Gaussians: List of tensors (positions, scales, quaternions, opacities, colors).
++        Gaussians: Tensors for centers, scales, quaternions, opacities, SH coefficients.
+     """
+     # 1. Stereo Feature Extraction (Frozen Encoder)
+-    # Assume frozen_encoder returns disparity and multiscale features
+-    # I_L, I_R normalized to [0, 255] and ImageNet normalized before encoder
+-    disparity, features = frozen_stereo_encoder(stereo_pair)
++    # Assume frozen_stereo_encoder returns disparity d and multiscale features F_s
++    d, F_s = frozen_stereo_encoder(I_L, I_R)
+     
+     # 2. Metric Depth Calculation
+-    fx = intrinsics['fx']
+-    B = baseline
++    fx = K['fx']
++    fy = K['fy']
+     # Clip disparity to avoid division by zero and extreme depths
+-    d = torch.clamp(disparity, min=1e-3)
+-    z = (fx * B) / d
++    d_clamped = torch.clamp(d, min=1e-3)
++    z = (fx * B) / d_clamped
+     # Apply z_min, z_max clipping as per source
+     z = torch.clamp(z, min=0.1, max=100.0) # Example bounds, source says z_min, z_max
+     
+     # 3. Descriptor Generation
+-    # Resize RGB and Depth to feature scales
+-    # features is a list of tensors at different scales
+-    descriptor_inputs = []
+-    for s, F_s in enumerate(features):
++    desc_inputs = []
++    for s, F_s in enumerate(F_s):
+         # Downsample I_L and z to match F_s resolution
+         scale_factor = 1 / (2 ** s) # Assuming powers of 2 downsampling
+         I_L_resized = F.interpolate(I_L, scale_factor=scale_factor, mode='bilinear', align_corners=False)
+-        z_resized = F.interpolate(z.unsqueeze(1), scale_factor=scale_factor, mode='nearest')
++        z_resized = F.interpolate(z.unsqueeze(0), scale_factor=scale_factor, mode='nearest')
+         # Concatenate and project
+-        concat = torch.cat([F_s, I_L_resized, z_resized], dim=1)
++        concat = torch.cat([F_s, I_L_resized, z_resized], dim=0)
+         # Project to 128 channels via 1x1 conv, GroupNorm, GELU
+-        # D is the DPT-style decoder
+-        desc_s = D_project(concat) 
+-        descriptor_inputs.append(desc_s)
++        x = F.conv2d(concat, weight=conv1x1_weight, bias=conv1x1_bias)
++        x = F.group_norm(x, num_groups=32, num_channels=128)
++        x = F.gelu(x)
++        desc_inputs.append(x)
+     
+     # Coarse-to-fine fusion to get full-resolution descriptor
+-    Phi = D_fusion(descriptor_inputs) # Output shape: (C, H, W)
++    Phi = coarse_to_fine_fusion(desc_inputs) # Output shape: (C, H, W)
+     
+     # 4. Canvas Extension
+     P = 16 # Default padding
+     I_L_pad = F.pad(I_L, (P, P, P, P), mode='replicate')
+-    z_pad = F.pad(z.unsqueeze(1), (P, P, P, P), mode='replicate')
++    z_pad = F.pad(z.unsqueeze(0), (P, P, P, P), mode='replicate')
+     Phi_pad = F.pad(Phi, (P, P, P, P), mode='replicate')
+     
+     # Update intrinsics for canvas
+-    cx_pad = intrinsics['cx'] + P
+-    cy_pad = intrinsics['cy'] + P
+-    fx_pad = intrinsics['fx']
+-    fy_pad = intrinsics['fy']
++    cx_pad = K['cx'] + P
++    cy_pad = K['cy'] + P
++    fx_pad = K['fx']
++    fy_pad = K['fy']
+     
+     # 5. Gaussian Attribute Prediction
+     # Predictor H takes [I_L_pad, z_pad, Phi_pad]
+-    theta_front, theta_back, delta_z = predictor_H(torch.cat([I_L_pad, z_pad, Phi_pad], dim=1))
++    # Shared regressor
++    h = F.gelu(F.conv2d(torch.cat([I_L_pad, z_pad, Phi_pad], dim=0), weight=reg_conv1))
++    h = F.conv2d(h, weight=reg_conv2)
++    # Output branches
++    theta_front = output_branch(torch.cat([h, I_L_pad, Phi_pad], dim=0))
++    theta_back = output_branch(torch.cat([h, I_L_pad, Phi_pad], dim=0))
++    delta_z = output_branch_depth(torch.cat([h, I_L_pad, Phi_pad], dim=0))
+     
+     # 6. Layer Depth Definition
+-    z_front = z_pad.squeeze(1)
++    z_front = z_pad.squeeze(0)
+     
+     # Back layer depth: local max in 9x9 neighborhood + softplus offset
+@@ -144,5 +149,5 @@
+     z_padded_for_max = F.pad(z_front, (4, 4, 4, 4), mode='reflect')
+     z_max_pool = F.max_pool2d(z_padded_for_max, kernel_size=9, stride=1)
+-    z_back = z_max_pool + F.softplus(delta_z)
++    z_back = z_max_pool + F.softplus(delta_z.squeeze(0))
+     
+     # 7. Gaussian Center Calculation
+@@ -153,5 +158,5 @@
+     
+     # Apply sigmoid and shift: (delta_u, delta_v) = sigma(o) - 0.5
+-    # Bound to half a canvas pixel
++    # Bound to 0.5
+     def process_offsets(o):
+         o_sig = torch.sigmoid(o) - 0.5
+@@ -169,20 +174,14 @@
+     v = v.float().to(z_front.device)
+     
+-    # Inverse intrinsic matrix for canvas
+-    # K_tilde = [[fx, 0, cx], [0, fy, cy], [0, 0, 1]]
+-    # x_cam = z * K^-1 * [u+du, v+dv, 1]
+-    
+-    def compute_centers(z_layer, du, dv, fx, fy, cx, cy):
+-        # Normalize coordinates
+-        x_norm = (u + du - cx) / fx
+-        y_norm = (v + dv - cy) / fy
+-        # 3D points
+-        X = z_layer * x_norm
+-        Y = z_layer * y_norm
+-        Z = z_layer
+-        return torch.stack([X, Y, Z], dim=-1) # Shape: (H, W, 3)
+-
+-    centers_front = compute_centers(z_front, du_front, dv_front, fx_pad, fy_pad, cx_pad, cy_pad)
+-    centers_back = compute_centers(z_back, du_back, dv_back, fx_pad, fy_pad, cx_pad, cy_pad)
++    # Centers
++    X_front = z_front * (u + du_front - cx_pad) / fx_pad
++    Y_front = z_front * (v + dv_front - cy_pad) / fy_pad
++    Z_front = z_front
++    centers_front = torch.stack([X_front, Y_front, Z_front], dim=-1) # Shape: (H, W, 3)
++
++    X_back = z_back * (u + du_back - cx_pad) / fx_pad
++    Y_back = z_back * (v + dv_back - cy_pad) / fy_pad
++    Z_back = z_back
++    centers_back = torch.stack([X_back, Y_back, Z_back], dim=-1)
+     
+     # 8. Attribute Composition
+@@ -221,5 +220,5 @@
+     # Color: SH residuals around DC base
+     # Base color from I_L
+-    I_L_base = I_L_pad.squeeze(1) # Assuming RGB
++    I_L_base = I_L_pad # Assuming RGB
+     # SH coefficients for color
+     colors_front = compute_color_from_sh(sh_res_front, I_L_base)
+@@ -276,10 +275,10 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Not given in the sources.
+-*   **Memory Complexity:** Not given in the sources.
++*   **Time Complexity:** Not given in the sources [S1, unofficial].
++*   **Memory Complexity:** Not given in the sources [S1, unofficial].
+ *   **Measured Performance:**
+     *   **StereoNVS:** 21.261 PSNR, 0.9447 SSIM, 0.0818 LPIPS [S1, unofficial].
+     *   **ReplicaGS:** 30.266 PSNR, 0.9447 SSIM, 0.0818 LPIPS [S1, unofficial].
+-*   **Scaling:** Not given in the sources.
++*   **Scaling:** Not given in the sources [S1, unofficial].
+ *   **Strengths:**
+     *   State-of-the-art performance on StereoNVS and ReplicaGS among evaluated methods [S1, unofficial].
+@@ -294,5 +293,5 @@
+ 
+ ## Background
+-StereoGaussians was introduced by authors associated with the paper "StereoGaussians: Feed-Forward 3D Gaussian Splatting from Stereo Images" [S1, unofficial]. It builds on the principles of feed-forward 3DGS, transferring frozen stereo features into metric 3DGS prediction. The method uses a second Gaussian layer and an expanded canvas to support nearby-view extrapolation. It is trained on the SceneSplat-Stereo dataset, which pairs stereo inputs with nearby target views from 803 training scenes [S1, unofficial].
++StereoGaussians was introduced by authors associated with the paper "StereoGaussians: Feed-Forward 3D Gaussian Splatting from Stereo Images" [S1, unofficial]. It builds on the principles of feed-forward 3DGS, transferring frozen stereo features into metric 3DGS prediction [S1, unofficial]. The method uses a second Gaussian layer and an expanded canvas to support nearby-view extrapolation [S1, unofficial]. It is trained on the SceneSplat-Stereo dataset, which pairs stereo inputs with nearby target views from 803 training scenes [S1, unofficial].
+ 
+ ## Sources

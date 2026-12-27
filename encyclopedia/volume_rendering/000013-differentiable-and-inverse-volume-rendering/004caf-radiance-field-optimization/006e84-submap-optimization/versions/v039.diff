@@ -1,0 +1,273 @@
+--- v038.md
++++ v039.md
+@@ -4,139 +4,170 @@
+ 
+ ## Overview
+-Submap Optimization is a training procedure for differentiable radiance-field optimization that iteratively refines scene parameters over selected keyframes [S1, unofficial]. It operates within the standard differentiable optimization loop [Optimization Loops and Training Procedures](5622-optimization-loops-and-training-procedures.md) [G]. It sets itself apart from sibling methods by using a precomputed view distribution to sample keyframes, tracking per-Gaussian densification statistics, and applying opacity-based pruning at specific iteration milestones [S1, unofficial].
++Submap optimization is an iterative training procedure for differentiable Gaussian splatting used in SLAM systems, designed to refine the scene representation and camera poses by processing keyframes in a sliding or incremental window [S1, unofficial]. It distinguishes itself from global NeRF training loops by maintaining a localized set of optimizable Gaussians, applying pruning heuristics at specific intervals, and combining color, depth, and isotropic scaling regularization losses [S1, unofficial]. It is primarily used in Gaussian-SLAM implementations where memory constraints and the need for real-time pose estimation necessitate optimizing only a subset of the scene or refining existing estimates rather than rebuilding the entire model from scratch [S1, unofficial].
+ 
+ ## How it works
+-### Inputs and Outputs
+-*   **Inputs:** A sequence of keyframes (RGB images and depth maps), camera poses, and optimization hyperparameters (total iterations, pruning thresholds, loss weights) [S1, unofficial].
+-*   **Outputs:** Optimized 3D Gaussian parameters (positions $\mathbf{x}$, spherical harmonics coefficients $\mathbf{c}$, opacities $\alpha$, scales $\mathbf{s}$, rotations $\mathbf{r}$) and updated camera poses [S1, unofficial].
++**Inputs:**
++- `iterations`: Total number of optimization steps.
++- `current_view_opt_iterations`: Multiplier for frame-specific iteration counts.
++- `keyframes`: List of available keyframe data (color, depth, camera pose).
++- `gaussian_model`: The current set of 3D Gaussians with parameters (xyz, features, opacity, scaling, rotation).
++- `optimizer`: The optimization state (e.g., Adam) for the Gaussian parameters.
++- `pruning_thre`: Opacity threshold for pruning Gaussians.
++- `lambda_dssim`: Weight for the SSIM component of the color loss.
+ 
+-### Data Structures
+-The Gaussian model maintains several tensors, typically stored in CUDA memory for performance:
+-*   `xyz`: Tensor of shape $(N, 3)$, float32, representing 3D positions [S1, unofficial].
+-*   `features_dc`: Tensor of shape $(N, 1, 3)$, float32, first-order spherical harmonics coefficients for color [S1, unofficial].
+-*   `features_rest`: Tensor of shape $(N, 15, 3)$, float32, higher-order spherical harmonics coefficients [S1, unofficial].
+-*   `opacity`: Tensor of shape $(N, 1)$, float32, scalar opacity values [S1, unofficial].
+-*   `scaling`: Tensor of shape $(N, 3)$, float32, logarithmic scale factors [S1, unofficial].
+-*   `rotation`: Tensor of shape $(N, 4)$, float32, quaternions [S1, unofficial].
+-*   `optimizer_state`: Adam optimizer state for the above parameters [S1, unofficial].
+-*   `xyz_gradient_accum`: Tensor of shape $(N, 1)$, float32, accumulates gradient norms for densification [S1, unofficial].
+-*   `denom`: Tensor of shape $(N, 1)$, float32, counts updates for gradient normalization [S1, unofficial].
+-*   `max_radii2D`: Tensor of shape $(N)$, float32, tracks maximum screen-space radius for culling [S1, unofficial].
++**Outputs:**
++- `losses`: Dictionary containing loss values per frame ID, total optimization time, and average time per iteration.
++- Updated `gaussian_model` with refined parameters.
+ 
+-### Steps
+-1.  **Initialization:** Initialize iteration counter $i = 0$ and an empty `losses` dictionary [S1, unofficial].
+-2.  **View Distribution:** Calculate `current_frame_iterations` as the product of `current_view_opt_iterations` and `total_iterations` [S1, unofficial]. Compute a probability distribution over available keyframes using `compute_opt_views_distribution`, which depends on the number of keyframes, total iterations, and current frame iterations [S1, unofficial].
+-3.  **Optimization Loop:** While $i \leq \text{total\_iterations}$:
+-    a.  **Gradient Zeroing:** Zero gradients in the Gaussian model optimizer [S1, unofficial].
+-    b.  **Keyframe Selection:** Randomly select a keyframe ID from the available keyframes based on the precomputed distribution probability [S1, unofficial].
+-    c.  **Data Retrieval:** Retrieve the frame ID and keyframe data [S1, unofficial].
+-    d.  **Forward Pass:** Render the Gaussian model using the keyframe's render settings to obtain rendered color $I_{render}$ and depth $D_{render}$ [S1, unofficial].
+-    e.  **Ground Truth Retrieval:** Retrieve ground truth color $I_{gt}$ and depth $D_{gt}$ from the keyframe [S1, unofficial].
+-    f.  **Masking:** Create a validity mask $M$ for pixels where $D_{gt} > 0$ AND $D_{render}$ is not NaN [S1, unofficial]. Squeeze the depth dimension [S1, unofficial].
+-    g.  **Loss Computation:** Calculate losses (see Formulas) [S1, unofficial].
+-    h.  **Backward Pass:** Backpropagate the total loss $L_{total}$ to compute gradients $\nabla_\theta L_{total}$ [S1, unofficial].
+-    i.  **Densification Statistics:** Update `xyz_gradient_accum` and `denom` for Gaussians that contributed to the loss [S1, unofficial]. Specifically, for updated Gaussians, add the norm of the 2D viewspace point gradient to `xyz_gradient_accum` and increment `denom` [S1, unofficial].
+-    j.  **Pruning Check:** Enter a no-gradient context [S1, unofficial]. If $i \geq \text{total\_iterations} / 2$ OR $i = \text{total\_iterations}$, prune Gaussians with opacity below `self.pruning_thre` [S1, unofficial].
+-    k.  **Optimizer Step:** If $i < \text{total\_iterations}$, perform an optimizer step [S1, unofficial]. Then zero gradients again [S1, unofficial].
+-    l.  **Iteration Increment:** Increment $i$ by 1 [S1, unofficial].
+-4.  **Finalization:** Calculate total optimization time and average time per iteration [S1, unofficial]. Add these to the `losses` dictionary and return it [S1, unofficial].
++**Data Structures:**
++- `losses`: Dictionary mapping `frame_id` (int) to `loss_value` (float).
++- `gaussian_model`: Contains tensors for `xyz` (N, 3), `f_dc` (N, 3, 1), `f_rest` (N, K, 3, 1), `opacity` (N, 1), `scaling` (N, 3), `rotation` (N, 4).
++- `optimizer`: Standard optimizer state storing momentum/variance for each parameter group.
+ 
+-### Formulas
+-*   **Color Loss:**
+-    $$L_{color} = (1 - \lambda_{dssim}) L_1(I_{render}, I_{gt}) + \lambda_{dssim} (1 - SSIM(I_{render}, I_{gt}))$$
+-    Where $\lambda_{dssim}$ is `self.opt.lambda_dssim`, $L_1$ is the L1 loss, and $SSIM$ is the structural similarity index [S1, unofficial].
+-*   **Depth Loss:**
+-    $$L_{depth} = L_1(D_{render}, D_{gt})$$
+-    Computed only on pixels where the validity mask $M$ is true [S1, unofficial].
+-*   **Regularization Loss:**
+-    $$L_{reg} = L_{isotropic}(S)$$
+-    Where $S$ represents the Gaussian scaling parameters [S1, unofficial]. The exact form of $L_{isotropic}$ is not specified in the sources [S1, unofficial].
+-*   **Total Loss:**
+-    $$L_{total} = L_{color} + L_{depth} + L_{reg}$$
+-    Backpropagate $L_{total}$ [S1, unofficial].
++**Steps:**
+ 
+-### Pseudocode
++1.  **Initialization**:
++    - Set `iteration = 0`.
++    - Initialize `losses` dictionary as empty.
++
++2.  **Iteration Loop**:
++    - While `iteration <= iterations`:
++        a.  **Zero Gradients**: Clear gradients in the Gaussian model optimizer.
++        b.  **View Selection**:
++            - Calculate `current_frame_iterations = current_view_opt_iterations * iterations`.
++            - Compute view distribution probabilities using `compute_opt_views_distribution(keyframes, iterations, current_frame_iterations)`.
++            - Randomly select a `keyframe_id` from `keyframes` based on the distribution.
++        c.  **Data Retrieval**:
++            - Retrieve `frame_id` and `keyframe_data` (ground truth color $I_{gt}$, ground truth depth $D_{gt}$, camera pose).
++        d.  **Rendering**:
++            - Render the `gaussian_model` using the keyframe's camera pose and settings.
++            - Obtain rendered color $I_{render}$ and rendered depth $D_{render}$.
++        e.  **Masking**:
++            - Create a boolean mask `valid_mask` where:
++              $$ D_{gt} > 0 \quad \text{AND} \quad D_{render} \neq \text{NaN} $$
++            - Squeeze depth dimensions to ensure shape compatibility.
++        f.  **Loss Calculation**:
++            - **Color Loss**:
++              $$ L_{color} = (1 - \lambda_{dssim}) L_1(I_{render}, I_{gt}) + \lambda_{dssim} (1 - SSIM(I_{render}, I_{gt})) $$
++              where $L_1$ is the L1 norm and $SSIM$ is the Structural Similarity Index.
++            - **Depth Loss**:
++              $$ L_{depth} = L_1(D_{render}, D_{gt}) $$
++              Computed only on pixels where `valid_mask` is true.
++            - **Regularization Loss**:
++              $$ L_{reg} = L_{isotropic}(S) $$
++              where $S$ is the scaling parameter tensor. This encourages isotropic scaling.
++            - **Total Loss**:
++              $$ L_{total} = L_{color} + L_{depth} + L_{reg} $$
++        g.  **Logging**:
++            - Store $L_{color}$, $L_{depth}$, and $L_{total}$ as Python floats in `losses` keyed by `frame_id`.
++        h.  **Pruning (Conditional)**:
++            - Enter a no-gradient context (`torch.no_grad()`).
++            - If `iteration == iterations // 2` OR `iteration == iterations`:
++                - Prune Gaussians where `opacity < pruning_thre`.
++                - Update the optimizer state to reflect the removed Gaussians (concatenate remaining tensors and update optimizer state references) [S1, unofficial].
++        i.  **Optimization Step**:
++            - If `iteration < iterations`:
++                - Perform `optimizer.step()`.
++                - Zero gradients again.
++        j.  **Increment**:
++            - `iteration += 1`
++
++3.  **Finalization**:
++    - Calculate `total_time` and `avg_time_per_iteration`.
++    - Add timing metrics to `losses`.
++    - Return `losses`.
++
++**Pseudocode:**
++
+ ```python
+-import random
+-import torch
+-import time
+-
+-def optimize_submap(gaussian_model, keyframes, total_iterations, pruning_thre, lambda_dssim):
++def optimize_submap(gaussian_model, optimizer, keyframes, iterations, 
++                    current_view_opt_iterations, pruning_thre, lambda_dssim):
+     iteration = 0
+     losses = {}
+-    start_time = time.time()
+     
+-    # compute_opt_views_distribution is not defined in the sources; 
+-    # it returns a probability distribution over keyframes based on iteration counts [S1, unofficial].
+-    view_distribution = compute_opt_views_distribution(keyframes, total_iterations)
+-    
+-    while iteration <= total_iterations:
+-        gaussian_model.optimizer.zero_grad()
++    while iteration <= iterations:
++        # Zero gradients
++        optimizer.zero_grad()
+         
+-        keyframe_id = random.choices(keyframes, weights=view_distribution, k=1)[0]
+-        keyframe = keyframes[keyframe_id]
++        # Select view
++        current_frame_iterations = current_view_opt_iterations * iterations
++        view_probs = compute_opt_views_distribution(keyframes, iterations, current_frame_iterations)
++        keyframe_id = random_choice(keyframes, p=view_probs)
++        frame_id, keyframe_data = keyframe_id, keyframes[keyframe_id]
+         
+-        I_render, D_render = gaussian_model.render(keyframe.camera_params)
+-        I_gt = keyframe.color
+-        D_gt = keyframe.depth
++        # Render
++        I_render, D_render = gaussian_model.render(keyframe_data.pose)
++        I_gt, D_gt = keyframe_data.color, keyframe_data.depth
+         
++        # Masking
+         valid_mask = (D_gt > 0) & (~torch.isnan(D_render))
++        D_render_valid = D_render[valid_mask]
++        D_gt_valid = D_gt[valid_mask]
+         
++        # Losses
+         L_color = (1 - lambda_dssim) * L1_loss(I_render, I_gt) + lambda_dssim * (1 - SSIM(I_render, I_gt))
+-        L_depth = L1_loss(D_render[valid_mask], D_gt[valid_mask])
+-        # L_isotropic is not specified in the sources [S1, unofficial].
++        L_depth = L1_loss(D_render_valid, D_gt_valid)
+         L_reg = L_isotropic(gaussian_model.scaling)
+         L_total = L_color + L_depth + L_reg
+         
+-        L_total.backward()
++        # Log
++        losses[frame_id] = {
++            'color': L_color.item(),
++            'depth': L_depth.item(),
++            'total': L_total.item()
++        }
+         
+-        # add_densification_stats requires viewspace_point_tensor and update_filter from the forward pass [S1, unofficial].
+-        gaussian_model.add_densification_stats(viewspace_point_tensor, update_filter)
++        # Pruning at specific iterations
++        if iteration == iterations // 2 or iteration == iterations:
++            with torch.no_grad():
++                prune_mask = gaussian_model.opacity.squeeze() >= pruning_thre
++                gaussian_model.prune(prune_mask)
++                # Update optimizer state for remaining params [G]
++                # Note: Implementation details for updating Adam state after tensor concatenation 
++                # are handled by the GaussianModel's internal optimizer management [S1, unofficial]
+         
+-        with torch.no_grad():
+-            if iteration >= total_iterations // 2 or iteration == total_iterations:
+-                gaussian_model.prune(opacity_threshold=pruning_thre)
+-        
+-        if iteration < total_iterations:
+-            gaussian_model.optimizer.step()
+-            gaussian_model.optimizer.zero_grad()
+-        
++        # Step
++        if iteration < iterations:
++            L_total.backward()
++            optimizer.step()
++            optimizer.zero_grad()
++            
+         iteration += 1
+         
+-    end_time = time.time()
+-    losses['total_time'] = end_time - start_time
+-    losses['avg_time_per_iter'] = losses['total_time'] / total_iterations
++    # Timing
++    total_time = get_elapsed_time()
++    avg_time = total_time / iterations
++    losses['total_time'] = total_time
++    losses['avg_time_per_iteration'] = avg_time
++    
+     return losses
+ ```
+ 
+-### Parameters
+-*   `total_iterations`: Total number of optimization steps [S1, unofficial].
+-*   `pruning_thre`: Opacity threshold below which Gaussians are pruned [S1, unofficial].
+-*   `lambda_dssim`: Weight for the SSIM component in the color loss [S1, unofficial].
+-*   `current_view_opt_iterations`: Controls the distribution of views optimized over time [S1, unofficial].
++**Parameters:**
++- `lambda_dssim`: Typically 0.2, balancing L1 and SSIM [S1, unofficial].
++- `pruning_thre`: Opacity threshold, value not explicitly given in sources [S1, unofficial].
++- `current_view_opt_iterations`: Multiplier for iteration count per view [S1, unofficial].
+ 
+-### Edge Cases and Pitfalls
+-*   **NaN Depth:** Rendered depth can be NaN for pixels not hit by any Gaussian [S1, unofficial]. The validity mask explicitly filters these pixels before loss computation [S1, unofficial].
+-*   **Boundary Conditions:** When a camera reaches the boundary of a local submap, refinement may need to trigger upsampling or new submap creation [S2].
+-*   **Precision:** Gradient accumulation for densification requires careful handling of floating-point precision, especially for large scenes [S1, unofficial].
++**Edge Cases and Pitfalls:**
++- **NaN Depth**: Rendered depth can be NaN for occluded or unobserved regions; the mask must explicitly exclude these to prevent gradient explosion [S1, unofficial].
++- **Pruning Timing**: Pruning occurs only at half and final iterations to avoid destabilizing the optimization process prematurely [S1, unofficial].
++- **Optimizer State Consistency**: When Gaussians are pruned, the optimizer's internal state (momentum/variance) must be correctly aligned with the remaining parameter tensors; failure to do so leads to incorrect updates [S1, unofficial].
+ 
+ ## Subtopics
+ 
+ ### Local Radiance Field Refinement
+-1.  Initialize local radiance fields with resolution $64^3$ [S2].
+-2.  When the camera reaches the boundary of the current local field, refine the current local radiance fields and camera pose for 600 iterations per frame [S2].
+-3.  Upsample the resolution of the refined local radiance fields to $640^3$ [S2].
++A variant where the scene is represented by local radiance fields (e.g., $64^3$ resolution) rather than global Gaussians. When the camera approaches the boundary of the current local field, the system refines the local radiance field and camera pose for 600 iterations per frame, then upsamples the resolution to $640^3$ [S2]. This approach is chosen for large-scale scenes where global representation is infeasible, trading off local consistency for scalability [S2].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Linear with respect to the number of iterations and the number of Gaussians per iteration [S1, unofficial].
+-*   **Memory Complexity:** Proportional to the number of active Gaussians [G]. Pruning reduces memory usage over time [S1, unofficial].
+-*   **Performance:** In large-scale scenes (e.g., >100m travel), this method achieves competitive PSNR and SSIM compared to global NeRF variants [S2].
+-*   **Strengths:** Scalable to large environments [S1, unofficial]. Dynamic densification and pruning maintain detail where needed [S1, unofficial]. Integrates well with SLAM pipelines [S1, unofficial].
+-*   **Limitations:** Requires careful tuning of pruning thresholds and densification intervals [S1, unofficial]. Performance depends on the quality of initial camera poses [S1, unofficial].
+-*   **When to use:** Large-scale reconstruction, SLAM systems, scenarios with limited memory [S1, unofficial].
+-*   **When not to use:** Small scenes where global optimization is feasible and faster [S1, unofficial]. Real-time applications requiring very low latency per frame [S1, unofficial].
++- **Time Complexity**: Linear with respect to the number of iterations and the number of keyframes processed per iteration. The pruning step adds a one-time cost at specific intervals.
++- **Memory Complexity**: Proportional to the number of active Gaussians. Pruning reduces memory usage over time.
++- **Performance**: In large-scale scenes (e.g., 100m+ travel), this method achieves competitive PSNR (29.04) and SSIM (0.90) compared to global NeRF variants, with lower memory footprint [S2].
++- **Strengths**: Suitable for real-time SLAM; handles large scenes via submaps; robust to initial pose errors through iterative refinement.
++- **Limitations**: Requires careful tuning of pruning thresholds; performance depends on the quality of the initial Gaussian distribution; may suffer from drift if submaps are not consistently aligned.
++- **When to Use**: Real-time dense reconstruction with RGB-D input; large-scale environments; when global optimization is too memory-intensive.
++- **When Not to Use**: Static scene reconstruction where global consistency is paramount and offline processing is allowed; scenes with extreme lighting changes that break the L1/SSIM loss assumptions.
+ 
+ ## Background
+-Submap Optimization is primarily associated with Gaussian-SLAM, a system for real-time SLAM using 3D Gaussian Splatting [S1, unofficial]. It was developed to address the challenges of scaling Gaussian Splatting to large, dynamic environments [G]. The method builds on the principles of differentiable rendering and optimization loops, adapting them for incremental map building [S1, unofficial]. Local Radiance Field Refinement is discussed in the context of incremental joint learning of depth, pose, and implicit scene representation [S2].
++Submap optimization was introduced in the context of Gaussian-SLAM, an extension of 3D Gaussian Splatting to simultaneous localization and mapping [S1, unofficial]. It builds on the principle of differentiable rendering but adapts the training loop for incremental updates. The method addresses the challenge of maintaining a consistent scene representation while estimating camera poses in real-time. The Local Radiance Field Refinement variant originates from work on incremental joint learning of depth, pose, and implicit scene representation, targeting large-scale environments like elderly care settings [S2].
+ 
+ ## Sources

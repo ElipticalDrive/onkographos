@@ -1,0 +1,182 @@
+SGLang is a high-performance serving framework for large language models and multimodal models. - [Feat] diffusion/model: Support Efficient-Large-Model/Open-H3-Regenerate-2K (MiniMax-H3 2K draft refiner) by niehen6174 · Pull Request #47668 · sgl-project/sglang
+
+[Feat] diffusion/model: Support Efficient-Large-Model/Open-H3-Regenerate-2K (MiniMax-H3 2K draft refiner) by niehen6174 · Pull Request #47668 · sgl-project/sglang · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+niehen6174
+commented
+Oct 31, 2026
+•
+edited by github-actions
+Bot
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Collaborator
+Motivation
+Add Efficient-Large-Model/Open-H3-Regenerate-2K to SGLang Diffusion. It is NVlabs/Sana's open replacement for MiniMax's closed H3-Regenerate-2K stage, and it refines an existing H3 draft at up to 2560×1440. The reference implementation is NVlabs/Sana models/Open-H3-Regenerate-2K (sol-engine branch).
+The flow:
+```
+768P draft -> VAE encode -> 3D latent upscaler -> re-noise to sigma0 = 0.909
+           -> 3 Euler steps (CFG off, MiniMax-H3 + merged LoRA + Sharp curve branches) -> VAE decode at 2560x1440
+```
+The DiT is the unmodified MiniMax-H3. The release adds three things on top:
+one merged FP32 LoRA (rank 576 = refiner 384 + LightX2V FL2VA Turbo 128 + LMS Sharp 64, on 312 linears);
+50 LMS Sharp AdaLN branches driven by a timestep curve;
+LBH-123-AI's 3D-conv latent upscaler.
+--model-path Efficient-Large-Model/Open-H3-Regenerate-2K serves it on the native MiniMax-H3 pipeline. A request is a t2va request that names the draft in source_video.
+Modifications
+Timestep-curve AdaLN branches (dits/minimax_h3.py). Each block's AdaLN output can gain B @ A @ curve(t), where curve(t) linearly interpolates a [grid, 8] table at the model timestep. load_adaln_curve_branches attaches the branches, and B's rows are sharded with the projection. The model sets the curve coordinates once per forward, so the per-block, batched and layerwise-offloaded paths all see them. The branches are rejected together with the precomputed AdaLN cache.
+MiniMax-H3 3D latent upscaler (models/upsampler/minimax_h3_latent_upscaler.py). A port of LBH-123-AI's ComfyUI node (MIT): a scale-conditioned ResBlock stack around a trilinear resize, with time untouched. It builds the architecture from the checkpoint and reproduces the node's TARGET_DIMENSIONS call.
+Per-model canvas area cap. The canonical target may carry max_pixels, set by a model's sampling params, in place of H3's fixed 1344×768 cap. Base H3 requests are unchanged.
+Open-H3-Regenerate-2K.
+MiniMaxH3RegenerateSourceStage runs ahead of latent preparation:
+It decodes the draft (24 fps, cover-crop, the reference's 121 + 3 held frames) and encodes it at its 768P (or 576P) canvas.
+It upscales the latent to the request canvas and writes (1 - σ0)·upscaled + σ0·noise as the initial state.
+The audio rows are held clean (σ = 0) for every step. They come from the draft's soundtrack by default, or from silence as in the reference.
+The regular latent and timestep stages then leave that state untouched, so the H3 Euler loop and the decoder run unchanged.
+Schedules match the reference: 3 steps [0.909375, 6/7, 2/3, 0], or 2 steps from 0.7. start_sigma builds the shift-6 grid from another start.
+No overlay, no extra HF repo. MiniMaxH3Pipeline can now load a release that ships only add-ons for the H3 base. OpenH3RegeneratePipeline names base_model / base_revision (MiniMax-H3 6818f6c, the revision the release pins; its weights are byte-identical to 42ed227 by LFS sha) and its release_files. Only those files are fetched from the model path. The release's 210 GB base_model/ copy is never downloaded.
+The 1025×8 curve table the release pins, which it does not redistribute, is one tensor of a Comfy-Org checkpoint. It is read from the local hub cache, or by HTTP byte range, then checked against the release's sha256 and cached.
+Defaults so that a 2K refine fits one H200: the text encoder stays off the GPU between prompts, and the LoRA is merged into the DiT, as the reference does (W = cast(W_fp32 + B @ A)). Explicit flags still win.
+Splits the audio-waveform encode out of the reference-audio path for reuse.
+Docs. An "Open-H3-Regenerate-2K: 2K draft refinement" subsection in the MiniMax-H3 cookbook, and a model-catalog entry.
+Accuracy / Validation
+Setup: 1×H200. The draft is a 5 s, 1344×768 H3 clip (124 frames). Output is 2560×1440, 124 frames, plus stereo audio. The prompt is the draft's own.
+start_sigma
+Steps
+Gen (warm)
+Source stage
+Refine
+Decode
+0.909 (release default)
+3
+177 s
+19 s
+98 s
+15 s
+0.6
+3
+~204 s cold
+19 s
+98 s
+16 s
+Results match the community's findings on the release:
+The default σ0 = 0.909 redraws the most detail (waves, sand, fur) and also redraws the subject; the cat loses its tabby stripes.
+σ0 = 0.6–0.7 keeps identity close to the draft, with 2K detail.
+The low-noise runs show no artifacts from the encode or upscale path.
+Loading the base directly and loading through an overlay prototype produced byte-identical MP4s (same md5).
+Unit tests:
+test_minimax_h3_open_regenerate.py (7): registry and request contract, the reference sigma schedules, the canvas cap, the curve-branch math, upscaler checkpoint loading, and base-release loading (nothing under base_model/ is fetched).
+With test_minimax_h3_*.py, test_comfyui_h3.py, test_lora_format_adapter.py and test_server_args.py: 605 passed, 3 xfailed, 204 subtests on H200, after rebasing on current main.
+Not yet done / known gaps
+No direct numeric comparison against the NVlabs reference infer.py yet, i.e. the same draft and seed side by side. That is pending.
+The end-to-end numbers predate the rebase onto current main. The feature code is unchanged. The HTTP /v1/videos path with source_video, as in the cookbook example, has not been exercised yet; validation so far used the Python API.
+One H200 is tight at 2K. Each run logs one CUDA caching-allocator retry. Multi-GPU (Ulysses) has not been tested.
+There is a ~40 s gap between the end of denoise and decode on long H3 sequences. It exists on main too (it shows up on ref2va as well), so it is out of scope here.
+Not covered: 4K (the reference upscales twice), the fast H3 VAE decoder, and Sol sparse attention.
+Noise RNG streams differ from the reference, so a seed does not reproduce its sample bit-for-bit.
+Checklist
+Format your code according to pre-commit
+Add unit tests
+Update documentation
+🤖 Generated with Claude Code
+CI States
+Latest PR Test (Base): ❌ Run #42593640593
+Latest PR Test (Extra): ❌ Run #42593640746
+Latest PR Test (AMD ROCm 10): ❌ Run #42593640644
+Tip
+Base CI only covers the core cases, and its workload may not exercise your change. Use /rerun-test to run the tests your change touches, or copy this prompt for an agent:
+```
+Find the registered tests this PR affects and run them with /rerun-test, following https://github.com/sgl-project/sglang/blob/main/.agents/skills/rerun-test/SKILL.md
+```
+niehen6174
+added 5 commits
+October 31, 2026 23:35
+[diffusion] MiniMax-H3: add timestep-curve AdaLN branches
+…
+9d79edb
+```
+Optional per-block branches on the AdaLN projections: out += B @ A @ curve(t), where curve(t) linearly interpolates a [grid, 8] table at the model timestep (the LMS Sharp adapter's curve input). load_adaln_curve_branches attaches them (rows of B sharded with the projection); the model sets the curve coordinates once per forward, so the per-block, batched and layerwise-offloaded paths all see them. Incompatible with the precomputed AdaLN cache.
+```
+[diffusion] Add the MiniMax-H3 3D latent upscaler
+…
+8de71eb
+```
+Port of LBH-123-AI's 3D-convolution latent upscaler (MIT): a scale-conditioned ResBlock stack around a trilinear resize of the 24-channel H3 latent, time untouched. Builds the architecture from the checkpoint like the author node and reproduces its TARGET_DIMENSIONS call.
+```
+[diffusion] MiniMax-H3: allow a per-model canvas area cap
+…
+3fa2d40
+```
+The canonical target may carry max_pixels, set by a model's sampling params, in place of H3's fixed 1344x768 area cap. Base H3 requests are unchanged.
+```
+[diffusion] Support Efficient-Large-Model/Open-H3-Regenerate-2K
+…
+b327ec9
+```
+NVlabs/Sana's open replacement for MiniMax's H3-Regenerate-2K stage: a t2va request with a source_video draft is encoded at its 768P (or 576P) canvas, latent-upscaled to the target canvas (up to 2560x1440), re-noised to the first sigma and refined in 3 Euler steps (CFG off) with the merged refiner LoRA and the LMS Sharp curve branches; the draft's soundtrack is held clean (or silence). start_sigma trades detail for draft fidelity.
+
+No overlay: MiniMaxH3Pipeline can now load a release that only ships add-ons for the H3 base. Such a pipeline names base_model / base_revision and its release_files; only those files are fetched from the model path (never the release's base_model/ copy) and the weights load from the base partition. The curve table the release pins is read from a Comfy-Org checkpoint (local hub cache, else HTTP byte range), sha256-checked and cached. The pipeline defaults to text-encoder CPU offload and a merged LoRA so a 2K refine fits one H200. Splits the audio-waveform encode out of the reference-audio path for reuse.
+```
+[docs] Add Open-H3-Regenerate-2K to the MiniMax-H3 cookbook and model…
+…
+6ddd5dd
+```
+… catalog
+
+Launch command, the source_video request contract (start_sigma, keep_source_audio, source_short_edge), 1x H200 stage timings, and what the release ships on top of MiniMax-H3.
+```
+mintlify
+Bot
+commented
+Oct 31, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+Preview approval required
+This pull request comes from a fork, so Mintlify won't build a preview until someone with write access approves commit 8f6f110.
+Approve preview
+github-actions
+Bot
+added
+documentation
+Improvements or additions to documentation
+diffusion
+SGLang Diffusion
+labels
+Oct 31, 2026
+niehen6174
+added 2 commits
+November 9, 2026 17:27
+Merge remote-tracking branch 'origin/main' into feat/open-h3-regenerate
+a66eb9b
+[diffusion] Apply ruff format
+8f6f110
+This branch has not been deployed
+No deployments
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+diffusion
+SGLang Diffusion
+documentation
+Improvements or additions to documentation
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

@@ -1,0 +1,358 @@
+ Domain-specific language designed to streamline the development of high-performance GPU/CPU/Accelerators kernels - [Language][CUDA] Add reduce_any and reduce_all with warp votes by LeiWang1999 · Pull Request #3588 · tile-ai/tilelang
+
+[Language][CUDA] Add reduce_any and reduce_all with warp votes by LeiWang1999 · Pull Request #3588 · tile-ai/tilelang · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+LeiWang1999
+commented
+Oct 21, 2026
+•
+edited by coderabbitai
+Bot
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Member
+Add T.reduce_any and T.reduce_all for logical reductions into explicit boolean output buffers. Both reuse the existing reduction infrastructure, with a CUDA warp-vote specialization for eligible full-warp collectives.
+This implements the explicit-output reduction step of #3584. The swizzled shared-memory query bug in #2714 and the approach in #3575 motivate keeping logical indexing and reduction execution in the common compiler path. Migrating T.any_of / T.all_of to this infrastructure is a follow-up.
+Design
+Separate logical and bitwise semantics. Each input contributes x != 0, evaluated before narrowing. NaN is true; positive and negative zero are false. For example, logical all over [1, 2] is true, while bitwise AND is zero. The public output dtype is always bool.
+Reuse reduction planning and ownership. Convert inputs during local accumulation and use normalized int32 predicates for communication, without allocating a separate predicate tile. Existing layout, replica, thread-participation, and batch handling determine how partial results are combined.
+Reuse axis lowering for whole-region reductions. dim=None reshapes the logical source layout to a single axis so the existing axis-reduction machinery can handle it. Layout inference and lowering share NormalizeSourceLayoutForReduction; the reshape preserves the mapping to threads and registers without copying the source.
+Specialize CUDA at the warp collective. CUDA emits distinct AnyOp / AllOp reducers. At a full, warp-aligned AllReduce leaf with scale == 1, scalar and batch calls use __any_sync / __all_sync. Cross-warp shared-memory exchanges and barriers remain in place. Subwarp and interleaved groups use the shuffle fallback. Bitwise reductions and HIP/CuTeDSL retain their existing reducer selection.
+Keep boolean copies representable. Boolean-to-boolean copies use the backing bytes directly, avoiding unnecessary intermediate boolean vectors such as unsupported CUDA boolx8 values.
+API and examples
+Inputs and outputs support full fragment buffers, shared buffers (shared / shared.dyn), and rectangular shared-memory regions. Region extents must be static; shared-region offsets may be symbolic. Direct local/global operands and fragment slices are rejected. Input and output regions must not overlap.
+Inputs may be boolean, integer, float16, bfloat16, float32, or float64. The default axis is the last dimension. Negative axes are normalized, and output shapes can either remove the reduced axis or retain it at extent one. A whole-region reduction writes an output of shape (1,).
+Axis and whole-region reductions
+```
+import tilelang.language as T
+
+
+@T.prim_func
+def logical_reduce(
+    A: T.Tensor((16, 64), "float32"),
+    RowAny: T.Tensor((16,), "bool"),
+    TileAll: T.Tensor((1,), "bool"),
+):
+    with T.Kernel(1, threads=128):
+        values = T.alloc_fragment((16, 64), "float32")
+        row_any = T.alloc_fragment((16,), "bool")
+        tile_all = T.alloc_fragment((1,), "bool")
+        T.copy(A, values)
+
+        T.reduce_any(values, row_any, dim=1)
+        T.reduce_all(values, tile_all, dim=None)
+
+        T.copy(row_any, RowAny)
+        T.copy(tile_all, TileAll)
+```
+Accumulation and shared regions
+Inside a kernel, with initialized input tiles:
+```
+# Initialize from the first tile, then OR in the second tile's row results.
+row_any = T.alloc_fragment((16,), "bool")
+T.reduce_any(first_tile, row_any, dim=1)
+T.reduce_any(second_tile, row_any, dim=1, clear=False)
+
+# Select a logical row of shared memory, including swizzled layouts.
+scalar_all = T.alloc_fragment((1,), "bool")
+T.reduce_all(shared_values[7:8, :], scalar_all, dim=None)
+```
+With clear=True, any starts from false and all starts from true; these are also the results for an empty reduction domain. With clear=False, the destination must already be initialized: any ORs with it and all ANDs with it. An empty domain then leaves the destination unchanged. batch follows the existing reduction API.
+Performance
+Measured the current implementation against the same generated kernels with AnyOp / AllOp replaced by BitOrOp / BitAndOp to force the shuffle fallback. Both variants perform identical truth conversion and produce boolean results; this comparison isolates the warp-vote specialization.
+NVIDIA B300 SXM6 AC, compute capability 10.3, as reported by the CUDA runtime.
+CUDA 13.1.115, NVCC -O3 -arch=sm_103 with the standard TileLang include/compiler options.
+Independent row reductions over 128 int32 elements, one 32-thread block per row, four elements per thread.
+Median of seven trials, with variant order randomized per trial. Each trial replays a CUDA graph containing 200 kernel launches after warmup, reusing the same resident input. Times are per kernel; compilation, allocation, and host/device transfers are excluded.
+Rows
+Operation
+Shuffle fallback (µs)
+Warp vote (µs)
+Latency reduction
+4,096
+reduce_any
+2.8115
+2.7642
+1.68%
+4,096
+reduce_all
+2.8259
+2.7600
+2.33%
+32,768
+reduce_any
+17.8538
+17.7797
+0.42%
+32,768
+reduce_all
+17.8483
+17.7906
+0.32%
+PTX inspection confirms that each warp collective changes from five butterfly shuffles to one vote.sync.any.pred or vote.sync.all.pred. All measured variants matched CPU reference results, including zero and nonzero signed integer inputs.
+These are standalone single-warp reduction measurements. They show a modest kernel-level improvement despite the larger reduction in communication instructions; they do not establish a general speedup for fused kernels, cross-warp reductions, or other GPUs.
+Summary
+Added T.reduce_any and T.reduce_all for logical reductions.
+Added validation for buffers, dtypes, axes, regions, shapes, and storage overlap.
+Added whole-region reductions, batching, accumulation, empty-region identities, and retained reduction dimensions.
+Added CUDA warp-vote lowering with fallback paths.
+Preserved direct boolean copies and existing bitwise reducers.
+Added documentation and logical-reduction tests.
+Updated bitwise reduction tests for variable input shapes.
+C++ style / lint notes
+The PR changes C++ reduction and CUDA template code.
+It does not change docs/developer_guide/cpp_style.md or documented style rules.
+The “C++ API Style Audit (warning only)” CI step is relevant. Its status and warnings are not supplied.
+Current review findings, correctness issues, build failures, and test failures are not supplied.
+[Language][CUDA] Add reduce_any and reduce_all with warp votes
+56d0d1e
+github-actions
+Bot
+commented
+Oct 21, 2026
+Copy link
+Copy Markdown
+👋 Hi! Thank you for contributing to the TileLang project.
+Please remember to run pre-commit run --all-files in the root directory of the project to ensure your changes are properly linted and formatted. This will help ensure your contribution passes the format check.
+We appreciate you taking this step! Our team will review your contribution, and we look forward to your awesome work! 🚀
+coderabbitai
+Bot
+commented
+Oct 21, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+No actionable comments were generated in the recent review. 🎉
+ℹ️ Recent review info
+⚙️ Run configuration
+Configuration used: Repository: tile-ai/tilelang/.coderabbit.yaml
+Review profile: CHILL
+Plan: Advanced
+Run ID: c1edec72-dcd2-426b-86e0-77b19c54bf8f
+📥 Commits
+Reviewing files that changed from the base of the PR and between 1da5b85 and fee258e.
+📒 Files selected for processing: 2
+testing/python/cuda/test_cuda_f32x2_intrinsics.py
+testing/python/language/test_tilelang_language_reduce_maxmin_nan.py
+💤 Files with no reviewable changes: 1
+testing/python/language/test_tilelang_language_reduce_maxmin_nan.py
+Included review availability: This review used your included allowance. Your plan provides up to 8 included reviews per hour; 7 remain after this review.
+📝 Walkthrough
+The change adds reduce_any and reduce_all to the language API. It implements logical reductions through validation, layout inference, common lowering, and CUDA backends. Documentation and tests cover semantics, layouts, empty regions, accumulation, and code generation.
+Changes: Logical reductions
+Layer / File(s)
+Summary
+Public API and validation
+tilelang/language/reduce_op.py, tilelang/language/common.py, src/op/reduce.h, src/op/reduce.cc, testing/python/language/*, docs/programming_guides/instructions.md, testing/python/cuda/*
+The language API adds reduce_any and reduce_all. Native validation checks scopes, dtypes, axes, regions, overlap, static extents, and output shapes. Layout inference handles whole-region reductions. Documentation and tests define the reduction contract.
+Logical reduction lowering
+src/backend/common/op/reduce.h, src/transform/flatten_buffer.cc
+Common lowering initializes and combines logical accumulators, normalizes fragment layouts, and uses int32 predicate buffers. Boolean buffer copies preserve the underlying BufferLoad value.
+CUDA warp-vote implementation
+src/cuda/op/reduce.cc, src/tl_templates/cuda/reduce.h, testing/python/language/test_tilelang_language_logical_reduce.py, testing/python/math/test_math_bitwise_reduce.py
+CUDA selects AllOp or AnyOp for logical reductions. AllReduce uses warp-vote operations for eligible full-warp groups and retains butterfly reduction otherwise. Tests cover warp layouts, generated operations, and additional bitwise-reduction shapes.
+Priority: ➖ Normal
+Estimated code review effort: 4 (Complex) | ~45 minutes
+Change: Feature
+Sequence Diagram(s)
+```
+sequenceDiagram
+  participant LanguageAPI as reduce_any or reduce_all
+  participant ReduceOpNode
+  participant ReduceLowerer
+  participant CudaReduce as cuda::Reduce
+  participant AllReduce
+  LanguageAPI->>ReduceOpNode: Create and validate logical reduction
+  ReduceOpNode->>ReduceLowerer: Lower reduction with normalized layout
+  ReduceLowerer->>CudaReduce: Request target-specific reducer
+  CudaReduce->>AllReduce: Select AllOp or AnyOp for eligible scalar targets
+  AllReduce->>AllReduce: Use warp vote when eligibility conditions hold
+```
+Loading
+Suggested labels: enhancement, documentation, python, arith, bug, UX
+Merge Risk: ⚪ Minimal · up to fee25
+No concrete current-head merge risk was established by the reviewed changes.
+Pre-merge checks: 4 · 1
+Failed checks: 1 warning
+Check name
+Status
+Explanation
+Resolution
+Docstring Coverage
+Docstring coverage is 15.79% which is insufficient. The required threshold is 80.00%. Docstring coverage is scoped to functions touched by this diff. Analyzed 76 functions across 12 files.
+Write docstrings for the functions missing them to satisfy the coverage threshold.
+Passed checks: 4 passed
+Check name
+Status
+Explanation
+Description Check
+Check skipped - CodeRabbit’s high-level summary is enabled.
+Title check
+The title clearly and concisely summarizes the primary changes: adding reduce_any and reduce_all with CUDA warp-vote support.
+Linked Issues check
+Check skipped because no linked issues were found for this pull request.
+Out of Scope Changes check
+Check skipped because no linked issues were found for this pull request.
+✨ Finishing Touches
+🧪 Generate unit tests (beta)
+Create a new PR
+Autofix · Keep fixing CodeRabbit findings and required CI, and resolving merge conflicts
+Thanks for using CodeRabbit! It's free for OSS, and your support helps us grow. If you like it, consider giving us a shout-out.
+❤️ Share
+X
+Mastodon
+Reddit
+LinkedIn
+Comment @coderabbitai help to get the list of available commands.
+coderabbitai
+Bot
+requested review from
+Rachmanino,
+SiriusNEO and
+andyluo7
+October 21, 2026 04:45
+coderabbitai
+Bot
+added
+arith
+bug
+Something isn't working
+documentation
+Improvements or additions to documentation
+enhancement
+New feature or request
+python
+Pull requests that update python code
+UX
+Improvements to user experience, usability, or design flow.
+labels
+Oct 21, 2026
+LeiWang1999
+commented
+Oct 21, 2026
+View reviewed changes
+Comment thread
+tilelang/language/reduce_op.py
+Outdated
+raise ValueError(f"batch must be >= 1, got {batch}")
+out_region = to_buffer_region(out)
+out_buffer = out_region.buffer
+is_logical = reduce_type in ("any", "all")
+LeiWang1999
+Oct 21, 2026
+Copy link
+Copy Markdown
+Member
+Author
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+The logical-reduction checks, axis/shape normalization, and empty-domain handling are spread across the common reduce() path. I will consolidate this preparation in an internal helper and keep the common entry point focused on dispatch and the existing reduction expansion. This is a structural cleanup: the API contract, diagnostics, and generated reduction behavior should remain unchanged.
+LeiWang1999
+added 3 commits
+October 21, 2026 19:26
+[Language] Validate logical reductions in the ReduceOp constructor
+83b21f8
+[Language] Share validation across reduction kinds
+1da5b85
+[Tests] Remove redundant NaN validation tests
+fee258e
+andyluo7
+reviewed
+Oct 21, 2026
+View reviewed changes
+andyluo7
+left a comment
+Copy link
+Copy Markdown
+Collaborator
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+I found three issues that should be addressed before approval; details are inline.
+Comment thread
+tilelang/language/common.py
+from .fill_op import fill, clear # noqa: F401
+from .reduce_op import (
+reduce, # noqa: F401
+reduce_any, # noqa: F401
+andyluo7
+Oct 21, 2026
+Copy link
+Copy Markdown
+Collaborator
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+These names are now exported through tilelang.language.common, which Ascend imports wholesale. Ascend only shadows the existing reduction wrappers, so reduce_any/reduce_all call the common fragment-staging path even inside SimdVF; later the inherited common lowerer selects tl::BitOrOp/tl::BitAndOp, neither of which exists in src/tl_templates/ascend/reduce.h. Please either add Ascend wrappers/reducers and coverage, or explicitly reject/remove these operations from the Ascend surface with a precise diagnostic. The green Ascend job does not instantiate this API.
+Comment thread
+src/op/reduce.cc
+}
+}
+arith::Analyzer analyzer;
+andyluo7
+Oct 21, 2026
+Copy link
+Copy Markdown
+Collaborator
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+The linked contract requires overlapping source/destination regions to be diagnosed, and the docs now say they must not overlap, but this validator only checks scopes, dtypes, static extents, axes, and shapes. For example, a shared values[0:16] source and values[0:1] destination pass these checks. Please add a provable-overlap rejection (while allowing provably disjoint slices), or revise the advertised contract.
+Comment thread
+testing/python/language/test_tilelang_language_logical_reduce.py
+@pytest.mark.parametrize(
+"backend",
+[
+pytest.param("hip", marks=tilelang.testing.requires_rocm.marks(support_required="compile-only")),
+andyluo7
+Oct 21, 2026
+Copy link
+Copy Markdown
+Collaborator
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+This is the only HIP-specific coverage and it is compile-only; all behavioral tests above are marked requires_cuda. Consequently the green gfx942 job never executes logical reductions, even though the implementation advertises HIP support. Please run portable truth-conversion, shape/identity, accumulation, and non-aligned cases on ROCm (for example with requires_cuda_or_cdna) so CUDA runtime results are not treated as HIP validation.
+lindicaphxag-tech
+mentioned this pull request
+Dec 17, 2026
+[Perf] Lower T.any_of / T.all_of via warp vote intrinsics (__any_sync / __all_sync) where safe
+#3120
+Open
+This branch has not been deployed
+No deployments
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+arith
+bug
+Something isn't working
+documentation
+Improvements or additions to documentation
+enhancement
+New feature or request
+python
+Pull requests that update python code
+UX
+Improvements to user experience, usability, or design flow.
+2 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

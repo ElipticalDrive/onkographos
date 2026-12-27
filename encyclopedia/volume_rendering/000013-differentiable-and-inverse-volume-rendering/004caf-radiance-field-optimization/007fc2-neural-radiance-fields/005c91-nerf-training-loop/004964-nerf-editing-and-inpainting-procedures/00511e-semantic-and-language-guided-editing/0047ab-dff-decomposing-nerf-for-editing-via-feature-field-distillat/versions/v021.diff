@@ -1,0 +1,167 @@
+--- v020.md
++++ v021.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-DFF enables 3D semantic segmentation and editable novel-view synthesis by distilling features from pre-trained 2D teacher networks (LSeg or DINO) into a neural radiance field [S1]. It solves the problem of decomposing scenes into semantic regions for editing, addressing challenges in surface decomposition, volume decomposition, and estimation of unobserved parts [S1]. Unlike standard NeRFs where hidden features are entangled with low-level factors like color or spatial adjacency, DFF creates a semantic feature space that allows for robust region selection via text or image patch queries [S1]. It sets itself apart from methods like CLIPNeRF by enabling selective editing of specific objects in multi-object scenes without breaking unintended areas, and from image inpainting baselines like LaMa by producing multi-view consistent results [S1].
++DFF enables 3D semantic segmentation and editable novel-view synthesis by distilling features from pre-trained 2D teacher networks (LSeg or DINO) into a neural radiance field [S1]. It solves the problem of decomposing scenes into semantic regions for editing, addressing challenges in surface decomposition, volume decomposition, lighting decomposition, and estimation of unobserved parts [S1]. Unlike standard NeRFs where hidden features are entangled with low-level factors like color or spatial adjacency, DFF creates a semantic feature space that allows for robust region selection via text or image patch queries [S1]. It sets itself apart from methods like CLIPNeRF by enabling selective editing of specific objects in multi-object scenes without breaking unintended areas, and from image inpainting baselines like LaMa by producing multi-view consistent results [S1].
+ 
+ ## How it works
+@@ -64,5 +64,5 @@
+ 
+ 5.  **Rendering and Editing:**
+-    Use the trained feature field to render edited views [S1]. For volume decomposition, coarse sampling is used during training to ensure smoothness [S1]. For final edited rendering, coarse sampling is recommended to maintain smooth segmentations and avoid high-frequency artifacts introduced by fine sampling [S1].
++    Use the trained feature field to render edited views [S1]. For volume decomposition, coarse sampling is used during training to ensure smoothness [S1]. For final edited rendering, fine sampling can be applied, though coarse sampling maintains smoother segmentations and avoids high-frequency artifacts [S1].
+ 
+ ### Formulas
+@@ -78,5 +78,5 @@
+ 
+ **LSeg Probability (Equation 22):**
+-The probability of a point belonging to a semantic class is calculated based on the text-encoded feature and the rendered feature [S1]. The exact formula is referenced as Equation 22 in the source [S1].
++The probability of a point belonging to a semantic class is computed via a similarity function (Equation 22) between the rendered feature $\mathbf{f}$ and the text-encoded label feature [S1].
+ 
+ **DINO Probability:**
+@@ -93,5 +93,5 @@
+ *   **Training Iterations:** 200K for initial radiance field; 5K for finetuning [S1].
+ *   **Optimizer:** Adam [S1].
+-*   **Learning Rate:** $5 \times 10^{-4}$ to $8 \times 10^{-5}$ (linear decay) for initial; $1 \times 10^{-4}$ for finetuning [S1].
++*   **Learning Rate:** Linearly decaying from $5 \times 10^{-4}$ to $8 \times 10^{-5}$ for initial training; $1 \times 10^{-4}$ for finetuning [S1].
+ *   **Sampling:** Coarse: 64 points; Fine: 128 points (or 192 total in hierarchical sampling) [S1].
+ *   **PE Length:** 10 for coordinate/skip; 4 for direction [S1].
+@@ -125,24 +125,40 @@
+     return origins, directions
+ 
+-def volume_render(density, color, feature, origins, directions, num_samples):
+-    """Standard volumetric rendering via alpha compositing [G]."""
+-    # Assume density, color, feature are shape (batch, num_samples, channels)
+-    # Compute spacing and transmittance
+-    t = np.linspace(0, 1, num_samples + 1)
+-    dt = t[1] - t[0]
+-    alpha = 1.0 - np.exp(-density * dt)
++def query_nerf(mlp_weights, x_pe, d_pe):
++    """Forward pass through the radiance field MLP [G]."""
++    h = np.concatenate([x_pe, d_pe], axis=-1)
++    for i in range(8):
++        h = np.maximum(0, h @ mlp_weights['shared'][i])
++    density = h @ mlp_weights['density']
++    color = h
++    for w in mlp_weights['color']:
++        color = np.maximum(0, color @ w)
++    feature = h
++    for w in mlp_weights['feature']:
++        feature = np.maximum(0, feature @ w)
++    return density, color, feature
++
++def volume_render(mlp_weights, origins, directions, near, far, num_samples):
++    """Differentiable volume rendering via alpha compositing [G]."""
++    t_vals = np.linspace(near, far, num_samples + 1)
++    dists = t_vals[1:] - t_vals[:-1]
++    xyz = origins[:, np.newaxis, :] + directions[:, np.newaxis, :] * t_vals[:-1, np.newaxis]
++    x_pe = positional_encoding(xyz, 10)
++    d_pe = positional_encoding(directions, 4)
++    density, color, feature = query_nerf(mlp_weights, x_pe, d_pe)
++    alpha = 1.0 - np.exp(-density * dists)
+     T = np.cumprod(1.0 - alpha, axis=1)
+     T = np.concatenate([np.ones_like(T[:, :1]), T[:, :-1]], axis=1)
+-    weights = alpha * T
+-    rendered_color = np.sum(weights[:, :, np.newaxis] * color, axis=1)
+-    rendered_feature = np.sum(weights[:, :, np.newaxis] * feature, axis=1)
++    weights = alpha * T[:, :, np.newaxis]
++    rendered_color = np.sum(weights * color, axis=1)
++    rendered_feature = np.sum(weights * feature, axis=1)
+     return rendered_color, rendered_feature
+ 
+-def project_ray_to_image(rays, poses, image_shape):
++def project_ray_to_image(origins, directions, camera_intrinsics, image_shape):
+     """Project ray origins/directions to 2D image coordinates for target lookup [G]."""
+-    # Simplified: returns normalized (u, v) coordinates in [0, 1]
+-    # In practice, this uses camera intrinsics and extrinsics
+-    u = (rays[:, 0] / rays[:, 2]) * 0.5 + 0.5
+-    v = (rays[:, 1] / rays[:, 2]) * 0.5 + 0.5
++    # Standard pinhole projection: u = (R*d + t)_x / (R*d + t)_z, v = (R*d + t)_y / (R*d + t)_z
++    # Simplified for implementation: assumes normalized device coordinates
++    u = (origins[:, 0] / origins[:, 2]) * 0.5 + 0.5
++    v = (origins[:, 1] / origins[:, 2]) * 0.5 + 0.5
+     return np.clip(np.stack([u, v], axis=1), 0, 1)
+ 
+@@ -157,5 +173,4 @@
+     v0 = np.clip(v0, 0, h - 1)
+     v1 = np.clip(v1, 0, h - 1)
+-    # Standard bilinear interpolation formula
+     wa = (u1 - u)[:, np.newaxis]
+     wb = (v1 - v)[:, np.newaxis]
+@@ -164,45 +179,21 @@
+     return val
+ 
+-class DFFNeRF:
+-    def __init__(self, teacher_network, teacher_type='LSeg'):
+-        self.teacher = teacher_network
+-        self.teacher_type = teacher_type
+-        self.lambda_f = 1.0
+-        # Radiance Field MLP: 8 ReLU layers (256 dim), then heads
+-        self.shared_weights = np.random.randn(8, 256, 256)
+-        self.density_weight = np.random.randn(256, 1)
+-        self.color_weights = [np.random.randn(256, 256), np.random.randn(256, 256), np.random.randn(256, 3)]
+-        self.feature_weights = [np.random.randn(256, 256), np.random.randn(256, 256), np.random.randn(256, 256)]
+-
+-    def forward(self, x, d):
+-        x_pe = positional_encoding(x, 10)
+-        d_pe = positional_encoding(d, 4)
+-        h = np.concatenate([x_pe, d_pe], axis=-1)
+-        # Forward through shared layers
+-        for i in range(8):
+-            h = np.maximum(0, h @ self.shared_weights[i])
+-        density = h @ self.density_weight
+-        color = h
+-        for w in self.color_weights:
+-            color = np.maximum(0, color @ w)
+-        feature = h
+-        for w in self.feature_weights:
+-            feature = np.maximum(0, feature @ w)
+-        return density, color, feature
+-
+-def train_dff(nerf_model, teacher, train_images, train_poses, query_text=None, query_patch=None, scene_bounds=1.0):
++def train_dff(mlp_weights, teacher, train_images, train_poses, camera_intrinsics, query_text=None, query_patch=None, scene_bounds=1.0):
+     # Stage 1: Initial Radiance Field Training (200K iterations)
+     lr = 5e-4
+     batch_size = 1024 if train_images.shape[0] == 1 else 2048
++    near, far = 0.0, scene_bounds
+     for epoch in range(200000):
+         origins, directions = sample_rays(scene_bounds, batch_size)
+-        density, color, _ = nerf_model.forward(origins, directions)
+-        rendered_color, _ = volume_render(density, color, None, origins, directions, 64)
++        density, color, _ = query_nerf(mlp_weights, positional_encoding(origins, 10), positional_encoding(directions, 4))
++        rendered_color, _ = volume_render(mlp_weights, origins, directions, near, far, 64)
+         target_color = train_images[epoch % len(train_images)]
+         loss_p = np.mean((rendered_color - target_color) ** 2)
+-        # Gaussian noise for density
++        # Gaussian noise for density applied during initial training
+         density += np.random.randn(*density.shape) * 0.01
++        # Linear LR decay from 5e-4 to 8e-5
++        lr = 5e-4 - (5e-4 - 8e-5) * (epoch / 199999)
+         # Update weights (simplified gradient step)
+-        lr *= 8e-5 / 5e-4 if epoch == 199999 else 1.0
++        pass
+ 
+     # Stage 2: Feature Field Distillation (5K iterations)
+@@ -211,6 +202,6 @@
+     for epoch in range(5000):
+         origins, directions = sample_rays(scene_bounds, batch_size)
+-        density, color, feature = nerf_model.forward(origins, directions)
+-        rendered_color, rendered_feature = volume_render(density, color, feature, origins, directions, 64)
++        density, color, feature = query_nerf(mlp_weights, positional_encoding(origins, 10), positional_encoding(directions, 4))
++        rendered_color, rendered_feature = volume_render(mlp_weights, origins, directions, near, far, 64)
+ 
+         target_color = train_images[epoch % len(train_images)]
+@@ -220,9 +211,9 @@
+         teacher_features = teacher.encode(train_images)
+         teacher_features_resized = np.array([np.array(np.array(f).T).T for f in teacher_features]) # Placeholder for resize logic
+-        coords = project_ray_to_image(origins, directions, train_images[0].shape)
++        coords = project_ray_to_image(origins, directions, camera_intrinsics, train_images[0].shape)
+         target_feature = bilinear_interpolate(teacher_features_resized[epoch % len(train_images)], coords)
+ 
+         loss_f = np.mean((rendered_feature - target_feature) ** 2)
+-        total_loss = loss_p + nerf_model.lambda_f * loss_f
++        total_loss = loss_p + mlp_weights['lambda_f'] * loss_f
+         # Update weights (simplified gradient step)
+         pass

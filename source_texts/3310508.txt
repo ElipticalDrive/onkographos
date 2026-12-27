@@ -1,0 +1,471 @@
+A fork of Comfyfluffy Ray-traced renderer for Minecraft 26.2's Vulkan backend. Gameplay focused and highly customizable for aesthetics. Support for other gpus is planned. - Volumetric air fog with ray-traced light shafts by arena-ai-coding-agent[bot] · Pull Request #26 · Lumitos0-0/LumisCaustica
+
+Volumetric air fog with ray-traced light shafts by arena-ai-coding-agent[bot] · Pull Request #26 · Lumitos0-0/LumisCaustica · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+arena-ai-coding-agent
+Bot
+commented
+Sep 6, 2026
+Copy link
+Copy Markdown
+Summary
+Stage-one volumetric air fog for the world path tracer: a deterministic quadratic 12-step march integrated into both path passes, with the direct beam term lit by per-sample hardware RT visibility (no shadow map, so canopy/buildings slice beams crisply) and an ambient term from the existing sky multiscatter LUT.
+Shaders
+fog.slang (new) — exponential height haze with authored density/Mie/scale-height/far-end; analytic constant-step integral (same form as the sky module); per-step RT shadow ray toward the jittered sun/moon; one sky-occlusion probe for the ambient multiscatter term; whole-segment altitude cull; far-end fade.
+primary.rgen.slang — pre-accumulates the camera→interface fog integral into split continuations, weighted by F / (1−F) so the branch estimates sum to exactly one fog contribution; transmittance folds into every continuation's throughput.
+indirect.rgen.slang — tracePath starts from the record's accumulated fog lane and integrates each remaining air segment; SkyState derived once per dispatch and shared with the march.
+segment.slang — PathSegment.accumFog; packed record is 52 bytes (scalar origin so Std430 alignment cannot round the array stride to 64), matching RtComposite.PATH_RECORD_BYTES.
+world_common.slang — WorldPush.fogLook0/fogLook1; flags bit 1 gates the effect.
+bindings.slang — multiScatterLut at binding 12.
+Java
+RtLookPackage — schema v5 fog section (density, Mie fraction/g, scale height, far end, scatter fraction, intensity, warmth) with strict range validation; missing section now fails parsing.
+RtComposite — pushes fog constants, sets the fog flag from the look package, passes the multiscatter view into the sky-LUT bind.
+RtPipeline / RtSkyLut / GenerateRtBindings — WORLD_MULTISCATTER descriptor binding 12 (raygen-only); setSkyLuts gains a fourth image.
+Default look gains a fog section (starting values; tune for the reference image).
+Notes
+Fog runs only in air (current medium extinction zero), so water/glass/ice keep their own Beer–Lambert handling — no double scattering with volume dielectrics.
+Deterministic, world-anchored density and path-seed march jitter for DLSS-RR stability.
+Not yet build-verified: no Java/slangc in the environment that produced this change; generateShaderRecords/generateRtBindings regenerate WorldPushData/RtBindings from Slang reflection on the next build. A local build with slangc + spirv-val (Vulkan SDK) is the first real validation.
+GI in-scatter from emissive blocks / point lights is intentionally deferred; current ambient is sky-only (multiscatter LUT).
+Lumitos0-0
+and others
+added 2 commits
+September 6, 2026 00:51
+Add volumetric air fog with ray-traced light shafts
+…
+68e68a6
+```
+Stage-one volumetric fog for air: a deterministic 12-step quadratic
+march integrated into both path passes, with the direct beam term
+using per-sample hardware RT visibility (no shadow map) and an ambient
+term from the existing sky multiscatter LUT. Fog runs only in air, so
+water/glass/ice volumes keep their own Beer-Lambert handling and the
+two never double-count.
+
+- fog.slang: FogState, phase (Rayleigh + authored Cornette-Shanks),
+  analytic constant-step integral, per-step RT shadow ray, one
+  sky-occlusion probe for the ambient multiscatter term, whole-segment
+  altitude cull, far-end fade.
+- primary.rgen.slang: pre-accumulate the camera->interface fog integral
+  into split continuations (weighted F / (1-F)); pass B adds the record
+  lane before any sampled transport and integrates per remaining air
+  segment.
+- segment.slang: PathSegment.accumFog; packed record is 52 bytes with a
+  scalar origin so Std430 alignment cannot round the stride to 64.
+- world_common.slang: fogLook0/fogLook1 in WorldPush; flags bit1 gates
+  the effect.
+- bindings/RtPipeline/RtSkyLut: multiScatter LUT bound at 12 for the
+  world raygen.
+- RtLookPackage: schema v5 fog section (density, Mie, scale height,
+  far end, scatter fraction, intensity, warmth) with strict validation.
+- RtComposite: pushes fog constants, sets the fog flag, passes the
+  multiscatter view into the sky-LUT bind.
+
+Not built: no Java/slangc in the sandbox; shader reflection must be
+regenerated locally (generateShaderRecords/generateRtBindings).
+
+Co-authored-by: arena-agent <297053741+arena-agent@users.noreply.github.com>
+```
+Add Video Settings toggles to isolate fog and its ambient term
+…
+a00b9f9
+```
+Two runtime debug toggles in the RT section of Video Settings, both read
+per frame from CausticaConfig so they apply on the next frame without a
+pipeline rebuild:
+
+- Volumetric Fog: gates the whole effect (ANDed with the look package's
+  fog.enabled, so it can only disable, never re-enable an opted-out look).
+- Fog Ambient (GI): isolates the sky-multiscatter ambient in-scatter from
+  the direct beam; when off, the ambient term's one-ray sky-occlusion
+  probe is not fired either.
+
+Wire-up: Composite flags bit 1/bit 2, FogState.ambient, guarded probe and
+ambient integral in fog.slang.
+
+Co-authored-by: arena-agent <297053741+arena-agent@users.noreply.github.com>
+```
+arena-ai-coding-agent
+Bot
+force-pushed
+the
+arena/01a07414-lumiscaustica
+branch
+from
+ea79703 to
+a00b9f9
+Compare
+September 6, 2026 01:22
+Lumitos0-0
+and others
+added 18 commits
+September 6, 2026 02:46
+Fog: voxel sun-occlusion cache + remove broken ambient term
+…
+ddb9742
+```
+Replace the per-sample TLAS visibility ray in the fog march with a
+per-frame light-space transmittance volume baked from terrain
+occupancy tiles:
+
+- Mesher emits a 16^3 uint occupancy tile per section (2x2x2 subcell
+  masks + material class, water/lava marked per block, partial models
+  keep their light holes), packed and uploaded alongside the BLAS.
+- RtTerrain maintains a 64^3 u64 section grid (device addresses of
+  resident tiles), patched on publish/unpublish, rebuilt on rebase and
+  on section-boundary crossing; re-centres on the camera like the volume.
+- New fog_grid/build.comp.slang + RtFogGrid: one descriptor-light
+  compute bake per frame marches light columns through the tiles into
+  a 4-level 128^3 RGBA8 transmittance volume (1/2/4/8-block cells,
+  512-block reach).
+- fog.slang's direct term reads the volume with a few constant-time
+  fetches (level chain telescopes at shared boundaries, fetch jitter
+  keeps the canopy dapple); one short RT visibility ray per sample only
+  when dynamic entities exist (flags bit 3) so the cache can stay
+  terrain-only.
+- Fog stays integrated per bounce in primary/indirect paths, so
+  reflected/refracted light still carries shafts.
+
+Also fully remove the broken sky-ambient fog term (its sky-occlusion
+probe, FOG_AMBIENT config/video option/lang key, world-common flag
+bit 2), keeping the master Volumetric Fog toggle and direct beams.
+
+Co-authored-by: arena-agent <297053741+arena-agent@users.noreply.github.com>
+```
+Fog grid bake: guard the section grid against address 0 before the fi…
+…
+7703ff0
+```
+…rst publish
+
+Co-authored-by: arena-agent <297053741+arena-agent@users.noreply.github.com>
+```
+Restore WORLD_MULTISCATTER binding generation (RtPipeline.setSkyLuts …
+…
+787eaec
+```
+…binds it)
+
+Co-authored-by: arena-agent <297053741+arena-agent@users.noreply.github.com>
+```
+Fix compile errors: nullable FrameUse, VkWriteDescriptorSet.Buffer, f…
+…
+22c8df6
+```
+…ogTiles in SectionGeom ctor
+
+Co-authored-by: arena-agent <297053741+arena-agent@users.noreply.github.com>
+```
+Update WorldPushConstants ABI test for the fog volume/grid addresses
+…
+87112c4
+```
+Co-authored-by: arena-agent <297053741+arena-agent@users.noreply.github.com>
+```
+Fog grid: upload occupancy tiles and gate the bake on terrain builds
+…
+8e87303
+```
+recordUpload copied positions/indices/uvs/material from the packed staging
+buffer but never the 16^3 occupancy tiles, so the resident fog-tile buffers
+stayed uninitialized (and srcOffset stopped at the material record). Copy
+them too and widen the transfer barrier to the compute stage that reads
+them.
+
+The published-terrain semaphore wait also only covered AS-build and ray
+tracing stages; the per-frame fog bake is a compute dispatch on the
+graphics queue reading those async-copied tiles, so exclude it from racing
+the upload by adding the compute stage to TERRAIN_READ_STAGES.
+
+Co-authored-by: arena-agent <297053741+arena-agent@users.noreply.github.com>
+```
+Fog grid bake: level offset was bytes, not uint32 elements
+…
+a825f9f
+```
+DevicePtr<uint32_t> indexes storage in elements, but levelOffset used
+cellBytes = 128^3*4 (a byte count), so level k wrote k*8 MiB past the
+level's start instead of k*8 MiB past the buffer base. Levels 1-3 wrote
+out of bounds (level 3 at +96 MiB of a 32 MiB volume), producing the
+WRITE_INVALID device-lost within seconds of enabling volumetric fog.
+The fog.slang reader already used the element stride, so writes and
+reads were silently using different layouts. Use cellsPerLevel = 128^3
+for both.
+
+Co-authored-by: arena-agent <297053741+arena-agent@users.noreply.github.com>
+```
+Fog march: sample the volume cache in the bake's light frame
+…
+66e4196
+```
+The cache is built once per frame in the frame of the dominant, unjittered
+body direction (fog_grid.build.comp), but the march fetched it with the
+per-sample sampleSquare-jittered direction. That rotates the fetch frame by
+up to the body's half-angle per sample and per step, so a fixed world point
+landed in different cells each time -- visible as brief, violent flashes
+through gaps while moving. Fetch with light.dir (the bake's axis) and keep
+the jittered direction only for the entity visibility ray; the volume's own
++/-1-cell fetch jitter carries the penumbra dapple.
+
+Co-authored-by: arena-agent <297053741+arena-agent@users.noreply.github.com>
+```
+Fog perf: entity-only occlusion ray, cache-aware march + bake
+…
+8cad8ec
+```
+The fog march fired one full-TLAS CULL_SECONDARY visibility ray per sample
+whenever ANY entity existed (flags bit 3) - and since the first-person self
+is always captured into the TLAS, that was effectively every frame: 12
+rays per fog segment traversing all terrain geometry, and each one
+re-tested terrain the voxel cache had already answered, applying terrain
+occlusion twice.
+
+Fog entity rays now use a dedicated TLAS visibility bit (CULL_FOG_ENTITY)
+carried by entity instances only: terrain instances drop it (terrain
+occlusion comes from the cache and must not be re-applied), ordinary
+entities and the first-person self keep it, particles stay primary-only as
+before. The ray is also skipped when the cached terrain transmittance is
+already fully blocked - the direct term is zero either way. Same products,
+same penumbra, but no terrain BLAS traversal and no double-darkening.
+
+Also exact-cost trims: the cache fetch frame (right/up) is derived once per
+fog march instead of once per step, and the bake caches the section-grid
+entry per marching column instead of re-fetching it for every substep.
+
+Co-authored-by: arena-agent <297053741+arena-agent@users.noreply.github.com>
+```
+Fog: world-pinned cache, conditional rebake, one entity ray per segment
+…
+b2b6039
+```
+World-pin the volume lattice: the bake and fetch both snap the camera to
+the 8-block light-space lattice (sky.fogVolumeAnchor) instead of using the
+raw camera position, so cell boundaries are fixed in the world as the
+camera travels and only the window re-indexes in whole-cell steps. This is
+what removes the violent fog 'displacement' seen through gaps while moving
+(the cache was sliding under the world every frame).
+
+Conditional rebake: a new tiny check dispatch derives a key from the same
+inputs the bake is a function of (anchor, dominant light direction +
+half-angle, water tint, section-grid address/shift/version) and compares it
+to the last-baked key in a small device buffer; when unchanged the bake
+early-outs, so a static world with a static sun costs two near-empty
+dispatches instead of the full 8M-sample occupancy march. Terrain publish
+now bumps a fogGridVersion the key includes, since the GPU cannot detect
+host-written grid content changes (grid address is unchanged).
+
+Cut fog visibility rays: one entity-only occlusion ray per march segment
+(lazy, from the segment midpoint on the first step with density) instead of
+one per step, so fog pays at most 1 TLAS ray per segment instead of 12.
+
+Co-authored-by: arena-agent <297053741+arena-agent@users.noreply.github.com>
+```
+Fix sky.slang global const: Slang requires static for module-level co…
+…
+b71adae
+```
+…nsts
+
+Co-authored-by: arena-agent <297053741+arena-agent@users.noreply.github.com>
+```
+Fog: restore crisp shafts (2x2 tap) and exact colour for tinted columns
+…
+2f42311
+```
+A: Replace the ±1-cell stochastic fetch jitter with a deterministic 2x2
+bilinear tap on the finest volume level. The jitter picked a different
+cell per frame for a fixed world point; DLSS-RR temporally accumulated the
+dithering edge into the 'incredibly blurry' shafts. The tap is a designed
+one-cell penumbra that is spatially stable and RR-friendly, so shafts now
+match the block geometry with a controlled soft edge instead of a smear.
+
+B: Restore lost colour transmission. The cache only stores a grey
+approximation (cutout 0.5, translucent 0.9) because the occupancy tile
+carries no colour. The bake now flags (bit 24 of the packed volume uint)
+every cell whose column crosses tinted cutout/translucent materials,
+propagating toward the camera; the fog march replaces the approximation
+with one terrain-only RT visibility ray (new CULL_FOG_TERRAIN instance
+mask bit, carried by terrain only) for those samples, through the real
+any-hit path: per-channel glass tint, per-leaf alpha dapple, exact again.
+
+Entity/terrain ray separation: entities and block entities drop the
+terrain-only bit (their occlusion is the entity-only ray's job), terrain
+keeps it, first-person and particles unchanged, so nothing double-counts.
+Water stays cached (camera-biome tint is the same average the any-hit
+uses and bodies are everywhere near water).
+
+Co-authored-by: arena-agent <297053741+arena-agent@users.noreply.github.com>
+```
+Fog: narrow tap on all levels, ring crossfade, one exact ray per march
+…
+d4d79a4
+```
+Two regressions from the previous batch, fixed without touching the bake:
+
+Leaks + distance displacement: the 2x2 tap was a full cell wide and only
+applied to the finest level; coarser levels were still nearest-fetched, so
+(a) transmittance washed half a cell past solid edges and (b) edges snapped
+as the camera crossed the 64/128/256-block ring boundaries where 'first'
+switches level. Every level now uses the same tap with a half-cell blend
+zone (quarter cell each side of the boundary), and adjacent levels are
+crossfaded across each ring over a +/-1-cell window, so shadow edges stay
+nearly binary and no longer jump with distance.
+
+Perf 80 -> 50: the exact-colour fallback fired one terrain ray PER STEP on
+every tinted column (glass/leaves are everywhere in cities), which is back
+to ~12 rays per fog segment. The march now fires at most ONE ray: the tap
+flags samples on a significant transmittance discontinuity (or a tinted
+column), and the first such sample lazily traces one FULL CULL_SECONDARY
+visibility ray (terrain + entities, exactly the old look) that is reused
+for the rest of the march and supersedes the entity-only ray. Ray count per
+march is 1 either way; smooth regions stay fully cached.
+
+The terrain-only mask machinery from the per-step version is reverted
+(CULL_FOG_TERRAIN / MASK_FOG_TERRAIN no longer needed), keeping the
+entity-only mask for the pure-cache path.
+
+Co-authored-by: arena-agent <297053741+arena-agent@users.noreply.github.com>
+```
+Fog: fix fog vanishing in shadowed/occluded areas
+…
+f3fd513
+```
+The exact-colour ray was fired at the FIRST flagged sample and then its
+value was reused verbatim for every remaining step of the march. If the
+camera is in shadow the first flagged sample sits at the shadow boundary
+(or a tinted column inside the occluder's shadow), the ray returns ~0, and
+that 0 is then applied to all 12 steps -- including fog beyond the
+occluder that should still be lit. The whole march goes dark.
+
+Fix: the probe's measured value is used ONLY for its own step. The march
+now runs a cheap probe pass (identical sample evaluation, pure cache
+fetches) that fires at most ONE exact ray at the first tinted,
+still-lit column (cache > 5% transmittance); fully shadowed marches fire
+NO ray and keep the cache's per-sample values. Other tinted steps keep
+the cache magnitude (each step's own occlusion stays per-cell) and take
+only the probe's hue, so colour survives without blanketing shadow by a
+single sample's measurement. Entity occlusion comes from a tint-robust
+max-channel ratio of the same ray, clamped to [0,1], so a merely-tinted
+ray can never darken the march as if an occluder were there.
+
+The probe is also switched from the plain CULL_SECONDARY ray (which hits
+the camera-adjacent first/third-person body -- a second way to blank it)
+to a dedicated CULL_FOG_EXACT bit carried by terrain and ordinary/block
+entities but NOT the self or particles. Edge-triggered probes are
+dropped: an edge probe at a wall returns 0 and would fake-darken the
+march, and the narrow tap already keeps edges sharp.
+
+Ray budget is unchanged (at most one per march, often zero in shadow);
+the probe pass adds only a second round of cheap grid fetches.
+
+Co-authored-by: arena-agent <297053741+arena-agent@users.noreply.github.com>
+```
+fog: rewrite fog lighting with sky ambient, crisp nearest volume, spl…
+…
+12df94a
+```
+…it entity ray and per-cell tint probe
+
+Restores fog in all conditions after regressions:
+* Sky-ambient in-scatter term (four sky-view-LUT lobes x per-cell
+  sky openness bake) so shadowed fog stays visible instead of going
+  black; single-directional-look fog now has a physical indirect
+  contribution.
+* Terrain transmittance fetch is now crisp NEAREST on every cascade
+  level (no bilinear tap), keeping shaft edges binary and cell-exact
+  at all distances; deterministic world-pinned lattice keeps the
+  slight static jaggies temporally stable under DLSS-RR.
+* Fog occlusion split in two: one entity-only RT ray per march for
+  dynamic occluders, and a new fog probe raygen that fires ONE real
+  terrain-only visibility ray per flagged 64^3 cell (RGBA8 cache,
+  world-pinned, change-check gated) to restore per-channel glass
+  tint and leaf texture-alpha dapple near the camera.
+* Probe dispatched at exactly 512x512 lanes (one per cell); passes
+  share SBT/miss/hit, mask bit 4 (0x10) replaces the old exact ray.
+* Opens a new fog_grid tile reader + openness bake shader, wired
+  through RtFogGrid (build, check, openness, probe, state) and
+  WorldPushConstants (openness/probe/state addresses).
+
+Deterministic per (path, step), no new per-march rays beyond the
+single entity occlusion ray; exact color cost is amortized per cell.
+
+Co-authored-by: arena-agent <297053741+arena-agent@users.noreply.github.com>
+```
+fog: fix shader module accessibility for the tile reader
+…
+646ba2e
+```
+Slang modules expose only public declarations to importers. tile.slang's
+pcFog push block and fogTileClass/fogTileTransmittance/fogTileOpenness
+were module-private, so build.comp/openness.comp/fog_probe could not see
+them (E30600). Mark them public (same pattern as bindings.slang's pc) and
+use the imported FOG_PACK_EXACT_COLOR constant unqualified.
+
+Co-authored-by: arena-agent <297053741+arena-agent@users.noreply.github.com>
+```
+fog: update RtMaterialLayoutTest for the three new fog addresses
+…
+12e3dc6
+```
+WorldPushConstantsData now carries fogOpennessAddr, fogProbeAddr and
+fogStateAddr (15 u64s + frameIndex, BYTE_SIZE 128); the layout test
+constructor and offset assertions tracked the old 12-address ABI.
+
+Co-authored-by: arena-agent <297053741+arena-agent@users.noreply.github.com>
+```
+fog: harden sky-openness walk and make the volume columns conservative
+…
+1114c45
+```
+Fog still leaked through geometry at certain angles/positions; both leaks
+had the same root cause - point sampling that could skip a thin occluder.
+
+Fix 1 (sky-ambient term, 'fog ignores blocks' glow):
+* Openness bake walks ONE-BLOCK steps (512-block reach) instead of
+  8-block steps, so any >=1-block wall along a lobe is guaranteed to be
+  sampled; the old walk could fall on both sides of a thin wall and
+  treat it as absent. Per-block factors are the old per-8-block values
+  raised to 1/8 (0.7^1/8 etc.), so depth response is unchanged; one tile
+  cache per lobe keeps the longer walk cheap.
+* The fog march now CLAMPS out-of-range openness lookups to the nearest
+  boundary cell instead of assuming fully open past ±128 blocks, so
+  distant fog cannot glow through terrain just outside the grid.
+
+Fix 2 (direct beam, 'block occluded or totally ignored'):
+* The volume bake stores the per-channel MIN over sub-columns instead of
+  one center column, so any occluder inside a cell footprint darkens the
+  cell and light cannot tunnel past a wall that missed the old center
+  line. Offsets are block-centered (no periodic holes in the sample
+  lattice): 2x2 at levels 0-1, 4x4 at level 2 (spacing 1, exact through
+  256 blocks), 3x3 at level 3 (spacing 2; fog is fading there).
+* Conservative coarse levels now agree with fine levels at ring
+  boundaries, so the cascade crossfade no longer blends a half-lit band.
+
+Shader-only; volumes, ABIs and dispatch sizes unchanged.
+
+Co-authored-by: arena-agent <297053741+arena-agent@users.noreply.github.com>
+```
+Lumitos0-0
+closed this
+Sep 8, 2026
+Lumitos0-0
+deleted the
+arena/01a07414-lumiscaustica
+branch
+September 8, 2026 03:18
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

@@ -1,0 +1,1522 @@
+Preprint
+Q-D RIFT:
+Q UANTIZATION -AWARE D RIFT C ORREC TION FOR D IFFUSION M ODEL S AMPLING
+Sooyoung Ryu1 Mathieu Salzmann2
+Seoul National University 2 EPFL
+ryuswimming@snu.ac.kr
+Saqib Javed2
+1
+arXiv:2603.18095v2 [cs.CV] 28 Sep 2026
+A BSTRACT
+Post-training quantization (PTQ) is a practical path to deploy large diffusion models, but quantization noise can accumulate over the denoising trajectory and degrade generation quality. We propose Q-Drift, a sampler-side correction that
+aims to preserve the intended sampling marginals through a deterministic drift
+adjustment motivated by generalized marginal-preserving SDEs. Q-Drift uses
+the calibrated conditional residual variance of quantization error to determine a
+correction factor at each step. Our SDXL study shows that calibration with as
+few as 10 paired full-precision/quantized runs remains effective. The resulting
+sampler correction is plug-and-play with common samplers, diffusion models,
+and PTQ methods, while incurring negligible overhead at inference. Across six
+diverse text-to-image models (spanning DiT and U-Net), three samplers (Euler,
+flow-matching, DPM-Solver++), and two PTQ methods (SVDQuant, MixDQ),
+Q-Drift improves FID over the corresponding quantized baseline in all seven
+settings of our main evaluation, with up to 4.79 FID reduction on PixArt-Σ
+(SVDQuant W3A4), while preserving CLIP scores. Code is available at https:
+//github.com/sooyoung-ryu/Q-Drift.
+1
+I NTRODUCTION
+Diffusion models have become a dominant paradigm for high-quality image generation (Ho et al.,
+2020; Song et al., 2021b), and modern text-to-image systems such as Stable Diffusion have shown
+their practical effectiveness in real-world generation (Rombach et al., 2022; Podell et al., 2024).
+Their iterative denoising and growing scale, however, incur substantial computational and memory
+costs, which pose significant challenges for deployment in resource-constrained or latency-critical
+settings (Shen et al., 2025; Karras et al., 2022).
+Post-training quantization (PTQ) converts a pretrained model into a low-bit representation using
+only a small calibration set, avoiding the training cost of quantization-aware training (QAT), and
+it has become a practical and widely adopted way to compress diffusion models. Nevertheless,
+quantization-induced degradation remains a persistent challenge, especially under aggressive lowbit settings or with fast, few-step samplers (Shang et al., 2023; Li et al., 2023b; He et al., 2023b).
+Recent work mitigates it by improving the fidelity of the quantized model to its full-precision counterpart: SVDQuant absorbs extreme outliers into low-rank components (Li et al., 2025), and MixDQ
+uses metric-decoupled sensitivity analysis with integer-programming-based mixed-precision allocation (Zhao et al., 2024). These approaches substantially reduce model-level quantization error, yet
+noticeable degradation in generation quality often persists in practice (He et al., 2023b; Yao et al.,
+2024).
+Many PTQ methods optimize layer-wise reconstruction at individual sampling steps. These objectives do not directly control the accumulated sampling error. Generation, however, is iterative:
+the denoiser output at one step determines the input to the next, so small local errors accumulate
+along the trajectory (Li & van der Schaar, 2024), and quantization error therefore interacts with the
+sampling process rather than remaining purely step-local.
+Motivated by this, we introduce Quantization-Aware Drift Correction (Q-Drift), a sampler-side
+method that approaches quantized diffusion sampling from a distributional perspective and aims
+to preserve the intended sampling marginals. The key idea is to use the conditional residual variance
+1
+Preprint
+of quantization error to determine a deterministic drift adjustment, drawing on the drift–diffusion
+pairing in generalized marginal-preserving SDEs (Song et al., 2021b; Karras et al., 2022). This
+connects a statistic available from calibration to a correction of the sampling dynamics.
+Q-Drift translates this design into a lightweight correction: one precomputed scalar factor per sampling step. It complements model-level PTQ methods such as SVDQuant and MixDQ (Li et al.,
+2025; Zhao et al., 2024), requires no retraining or weight changes, and incurs negligible inference
+overhead. The same rescaling principle supports adaptations to Euler, flow-matching, and DPMSolver++ samplers. Our SDXL study further shows that as few as 10 paired full-precision/quantized
+calibration runs suffice to retain the correction’s effectiveness.
+We evaluate Q-Drift on six text-to-image models spanning DiT and U-Net architectures, three samplers, and two PTQ methods. It improves FID in all seven settings of our main evaluation at comparable CLIP scores, with a reduction of up to 4.79 FID on PixArt-Σ. Our SDXL ablations support
+conditional residual variance and a single scalar factor per step as practical design choices. Together,
+these results demonstrate that a lightweight sampler-side adjustment can improve distributional fidelity across diverse quantized diffusion models.
+2
+R ELATED W ORK
+2.1
+D IFFUSION S AMPLING AND SDE P ERSPECTIVES
+Diffusion models generate images by iteratively denoising from a simple Gaussian and have become
+a central paradigm for high-fidelity generation (Sohl-Dickstein et al., 2015; Ho et al., 2020; Nichol
+& Dhariwal, 2021; Dhariwal & Nichol, 2021). A continuous-time formulation connects sampling to
+reverse-time SDEs and the probability-flow ODE (Anderson, 1982; Haussmann & Pardoux, 1986;
+Song & Ermon, 2019; Song et al., 2021b), providing a principled lens on discretization, schedules,
+and the accuracy–efficiency tradeoff at inference (Karras et al., 2022; Shen et al., 2025), and it has
+driven extensive work on retraining-free acceleration through better discretization and higher-order
+ODE/SDE solvers (Song et al., 2021a; Liu et al., 2022; Lu et al., 2022a; Zhang & Chen, 2023;
+Zhao et al., 2023; Lu et al., 2023; Xue et al., 2023) as well as distillation into few-step generators
+and consistency mappings (Salimans & Ho, 2022; Song et al., 2023; Luo et al., 2023; Sauer et al.,
+2024; Yin et al., 2024). While these lines of work substantially reduce the number of function evaluations (NFEs), deployment still faces significant memory and compute costs for large diffusion
+backbones (Rombach et al., 2022; Peebles & Xie, 2023), motivating the complementary compression techniques discussed below.
+2.2
+Q UANTIZING D IFFUSION M ODELS
+PTQ is a standard approach for compressing large generative models and is particularly attractive
+for diffusion models because it avoids retraining (Nagel et al., 2020; Shang et al., 2023; Li et al.,
+2023b). A key challenge is that activation and output statistics shift substantially across denoising
+timesteps, and sequential generation can amplify small approximation errors, making calibration
+and distribution alignment central to maintaining generation quality (Shang et al., 2023; Li et al.,
+2023b; Liu et al., 2024; Wang et al., 2024a; Li et al., 2023a; He et al., 2023b; Huang et al., 2024;
+Chu et al., 2024; Li & van der Schaar, 2024). Accordingly, many PTQ methods adapt reconstructionbased quantization to the multi-timestep setting and combine it with diffusion-specific calibration
+or mixed-precision choices (Li et al., 2021; Shang et al., 2023; Li et al., 2023b; Wang et al., 2024a;
+Sun et al., 2024), while others target temporal and conditioning pathways or modality-specific backbones (Huang et al., 2024; Tian et al., 2024). For text-to-image diffusion, additional sensitivity in
+cross-attention and conditioning modules motivates progressive calibration, activation relaxation,
+metric-driven mixed precision, and distribution-aware grouping (Pandey et al., 2023; Tang et al.,
+2024; Zhao et al., 2024; Ryu et al., 2025), and when PTQ quality drops at aggressive bitwidths,
+QAT or selective fine-tuning becomes increasingly important (He et al., 2023a; Wang et al., 2024b;
+Ryu et al., 2024; Guo et al., 2024). As backbones have moved from U-Nets to transformers (DiTs),
+quantization research has extended to transformer-specific sensitivity analyses and PTQ pipelines
+built for timestep-dependent behaviors and structured outliers (Peebles & Xie, 2023; Bao et al.,
+2023; Yang et al., 2024; Wu et al., 2024; Chen et al., 2025; Dong & Zhang, 2024; Liu & Zhang,
+2
+Preprint
+2024), with aggressive settings (e.g., 4-bit) increasingly emphasizing outlier- and distribution-aware
+quantization (Li et al., 2025; Lee et al., 2025; Zhao et al., 2025).
+2.3
+Q UANTIZATION N OISE C OMPENSATION D URING S AMPLING
+Since diffusion sampling is a sequential procedure where each denoiser output becomes the next-step
+input, small approximation errors can propagate and amplify across timesteps (Li & van der Schaar,
+2024). For quantized diffusion models, a growing body of work explicitly models quantization noise
+during sampling and proposes step- or timestep-dependent correction mechanisms. PTQD (He et al.,
+2023b) decomposes quantization noise into correlated and residual components and compensates
+the induced mean/variance mismatch in the denoising process. TAC-Diffusion (Yao et al., 2024)
+proposes a timestep-aware correction that dynamically adjusts quantization errors during inference.
+QNCD (Chu et al., 2024) estimates the accumulated quantization noise at run time and filters it out
+during sampling. D2 -DPM (Zeng et al., 2025) introduces a dual denoising mechanism to mitigate
+quantization-induced noise accumulation during iterative sampling. We compare these methods and
+our method in Sec. 5.4.
+Our work is most closely related to sampler-time compensation approaches, but differs in objective
+and mechanism. Our objective is to preserve the intended sampling marginals. We use calibrated
+conditional residual variance to determine a deterministic drift rescaling motivated by generalized
+marginal-preserving SDEs.
+3
+P RELIMINARIES
+3.1
+D IFFUSION S AMPLING AS A G ENERALIZED SDE
+Diffusion models generate samples by simulating a reverse-time stochastic process. This process is
+designed so that its marginal distribution pt (x) at each noise level matches that of a fixed forward
+noising process (Sohl-Dickstein et al., 2015; Ho et al., 2020; Song et al., 2021b). Following the
+noise-level parameterization of Karras et al. (2022), we write pt (x) ≡ p(x; σ(t)) with σ̇(t) > 0;
+sampling runs backward in t, so noise decreases.
+Following Karras et al. (2022), we use the generalized reverse-time SDEs below, which share the
+same target marginals under the exact score in continuous time:
+p
+dx = −σ̇(t)σ(t)∇x log p(x; σ(t)) dt −β(t)σ(t)2 ∇x log p(x; σ(t)) dt + 2β(t) σ(t) dwt , (1)
+|
+{z
+}|
+{z
+}|
+{z
+}
+probability-flow ODE
+deterministic noise decay
+|
+noise injection
+{z
+Langevin diffusion SDE
+}
+where wt denotes a reverse-time Wiener process with increment covariance |dt|I. In the Langevin
+diffusion SDE term, β(t) ≥ 0 freely controls the amount of stochasticity by pairing a deterministic
+noise decay (Langevin drift) with fresh noise injection (Langevin diffusion), while preserving the
+same marginals. This pairing motivates the deterministic correction used by Q-Drift.
+3.2
+E ULER –M ARUYAMA D ISCRETIZATION
+For an Itô SDE dx = a(x, t) dt + b(t) dwt on a time grid {ti } with ∆ti ≜ ti+1 − ti , the Euler–
+Maruyama discretization (Kloeden & Platen, 1992) gives
+p
+xi+1 = xi + a(xi , ti ) ∆ti + b(ti ) |∆ti | zi ,
+zi ∼ N (0, I),
+(2)
+p
+so the drift scales with ∆ti and the diffusion with |∆ti |.
+3.3
+E MPIRICAL J OINT G AUSSIANITY OF Q UANTIZATION N OISE AND O UTPUT
+We follow the empirical characterization of quantization effects reported in D2 -DPM (Zeng et al.,
+(t)
+2025). At a fixed timestep (equivalently, a fixed noise level), let ϵθ denote the full-precision noise
+(t)
+(t)
+(t)
+(t)
+prediction and ϵ̂θ its quantized counterpart, and define the quantization noise as ∆ϵθ ≜ ϵ̂θ − ϵθ .
+2
+When the timestep is clear we drop the superscript and write ∆ϵ, or ∆ϵi at step i. D -DPM reports
+3
+Preprint
+(t)
+(t)
+that at each timestep both ∆ϵθ and ϵ̂θ are well approximated by Gaussians, that the two are clearly
+correlated, and that their joint density is approximately elliptical. Accordingly, D2 -DPM models the
+two jointly as
+"
+#
+"
+# "
+#!
+(t)
+(t)
+ϵ̂θ
+(t) ∼ N
+∆ϵθ
+(t)
+µϵ̂
+Σϵ̂ϵ̂
+(t) ,
+(t)
+µ∆
+Σ∆ϵ̂
+(t)
+Σϵ̂∆
+(t)
+Σ∆∆
+.
+(3)
+(t)
+(t)
+Under the joint Gaussian model in Eq. 3, the conditional distribution ∆ϵθ | ϵ̂θ = ϵ̂ is Gaussian,
+i.e.,
+(t)
+(t)
+(t)
+(t) 
+∆ϵθ | ϵ̂θ = ϵ̂ ∼ N µcond (ϵ̂), Σcond ,
+(4)
+where the conditional mean and covariance admit closed-form expressions:
+(t)
+(t)
+(t)
+(t) −1
+(t) 
+µcond (ϵ̂) = µ∆ + Σ∆ϵ̂ Σϵ̂ϵ̂
+ϵ̂ − µϵ̂ ,
+(t)
+(t)
+(t)
+(t) −1
+Σcond = Σ∆∆ − Σ∆ϵ̂ Σϵ̂ϵ̂
+3.4
+(t)
+Σϵ̂∆ .
+(5)
+(6)
+P RACTICAL S IMPLIFICATIONS FOR J OINT G AUSSIAN M ODELING
+Estimating the full covariance blocks in Eq. 3 is impractical at this dimensionality, so, following D2 DPM (Zeng et al., 2025), we use diagonal covariance blocks (retaining the per-element correlation
+(t)
+(t)
+between ϵ̂θ and ∆ϵθ through a diagonal cross-covariance), an isotropic parameterization of each
+block, and separate statistics per timestep, since quantization effects vary across noise levels. These
+choices make the model estimable from a small calibration set. Appendix D.2 examines selected
+distributional and covariance properties underlying these approximations. For the local variancematching construction in Sec. 4.2, we use independent auxiliary perturbations across steps.
+4
+M ETHOD
+4.1
+OVERVIEW
+Q-Drift aims to preserve the intended sampling marginals under quantization. We use the empirical
+Gaussian modeling of quantization error and its correlation with the quantized output (Sec. 3.3–3.4)
+to estimate a timestep-wise conditional residual variance. This statistic determines the correction
+scale through the drift–diffusion pairing in Eq. 1. The resulting method rescales the deterministic
+update with one calibrated factor per step, without retraining.
+4.2
+D ERIVATION FOR A F IRST-O RDER E ULER S AMPLER
+We derive the correction scale by (i) identifying the quantization perturbation in the Euler update,
+(ii) representing its calibrated residual variability with an auxiliary Gaussian perturbation, and (iii)
+matching the auxiliary variance to the SDE diffusion term and using the paired drift.
+σ-parameterized generalized marginal-preserving SDEs. Starting from Eq. 1 and using the
+noise-level parameterization σ = σ(t) with dσ = σ̇(t) dt, we can reparameterize the reverse-time
+dynamics in σ as
+q
+2
+(7)
+dx = −σ ∇x log p(x; σ) dσ − β̃σ (σ) σ ∇x log p(x; σ) dσ + σ 2β̃σ (σ) dwσ ,
+where β̃σ (σ) ≜ β(t)/σ̇(t) ≥ 0, and wσ is a Wiener process indexed by σ (so Var(dwσ ) = |dσ|). As
+in Eq. 1, β̃σ is a free parameter that simultaneously controls the injected noise (Langevin diffusion)
+and the paired deterministic noise decay (Langevin drift), preserving the same marginals (Karras
+et al., 2022).
+Euler sampler from the probability-flow ODE. Setting β̃σ (σ) = 0 in Eq. 7 yields the
+probability-flow ODE in σ:
+dx = −σ ∇x log p(x; σ) dσ.
+(8)
+4
+Preprint
+Using the noise-prediction parameterization sθ (x, σ, c) = −ϵθ (x, σ, c)/σ to approximate the score
+gives dx = ϵθ (x, σ, c) dσ. Applying the Euler–Maruyama discretization (Eq. 2) to Eq. 8 gives
+xi+1 = xi + ∆σi ϵθ (xi , σi , c),
+(9)
+where ∆σi ≜ σi+1 − σi < 0 is the step on the decreasing noise grid {σi }. This matches standard
+Euler samplers under ϵ-prediction (Karras et al., 2022).
+Quantization perturbation and its residual variability. With post-training quantization, the
+sampler uses ϵ̂θ = ϵθ + ∆ϵ. Substituting this into Eq. 9 gives
+xi+1 = xi + ∆σi ϵθ (xi , σi , c) + ∆σi ∆ϵi ,
+(10)
+where ∆ϵi denotes the quantization noise term. Let Vσi denote the calibrated conditional residualvariance statistic defined in Sec. 4.3. To translate this statistic into a correction scale, we introduce
+an auxiliary Gaussian perturbation ηi ∼ N (0, Vσi I), independent of the current state and of the
+auxiliary perturbations at other steps. The increment ∆σi ηi has covariance (∆σi )2 Vσi I. We use
+this stochastic surrogate to design the correction.
+Matching the auxiliary perturbation variance. q
+Consider an Euler–Maruyama step of the auxiliary SDE in Eq. 7, whose diffusion coefficient is σi 2β̃σ,i :
+q
+p
+xi+1 = xi + (· · · )∆σi + σi 2β̃σ,i |∆σi | zi ,
+(11)
+where zi ∼ N (0, I) and (· · · ) collects the drift terms. Matching the per-coordinate variance
+2β̃σ,i σi2 |∆σi | of its diffusion increment to the auxiliary variance (∆σi )2 Vσi yields
+β̃σ,i =
+|∆σi |
+Vσi .
+2σi2
+(12)
+Correction scale from the paired drift. In Eq. 7, the matched diffusion strength also sets the
+paired noise-decay drift. Both drift terms are proportional to the score, so their sum is −σi (1 +
+β̃σ,i σi )∇x log p dσ. This pairing motivates rescaling the deterministic Euler update by (1 + ci ),
+with
+|∆σi |
+ci ≜ β̃σ,i σi =
+Vσi .
+(13)
+2σi
+Final Q-Drift update.
+The final Q-Drift step is
+xi+1 = xi + ∆σi (1 + ci ) ϵ̂θ (xi , σi , c),
+with ci =
+|∆σi |
+Vσi .
+2σi
+(14)
+Q-Drift preserves the direction of the quantized Euler update while adjusting its magnitude. The
+correction increases with the calibrated residual variance and the relative step size |∆σi |/σi , and
+vanishes when Vσi = 0. Q-Drift applies the resulting multiplier to the quantized prediction, requiring only the precomputed Vσi and no additional noise injection.
+Extension to various samplers. We adapt this rescaling principle to flow matching and DPMSolver++, as detailed in Appendix C.1 and Appendix C.2, respectively.
+4.3
+C ALIBRATION : E STIMATING THE C ONDITIONAL VARIANCE S TATISTIC
+Offline, on a calibration set, we run a full-precision sampling trajectory and record at every step
+σi the paired outputs ϵθ (x, σi , c) and ϵ̂θ (x, σi , c), whose difference is the quantization noise ∆ϵi .
+The statistic Vσi measures the residual variability of quantization error after conditioning on the
+quantized output:
+h
+i
+Vσi ≜ E Var ∆ϵi | ϵ̂θ (x, σi , c) .
+(15)
+Here, variance denotes the average per-coordinate conditional variance under the covariance model
+in Sec. 3.4, and the expectation is over the calibration distribution. The conditional mean minimizes
+5
+Preprint
+squared prediction error given the quantized output; its residual variance quantifies the variability
+remaining after that prediction. We estimate this statistic using the fitted joint Gaussian model in
+Eq. 6.
+Q-Drift uses this variance statistic without subtracting the conditional mean, yielding one correction
+factor per step. We compare this approach with prior corrections in Sec. 5.4 and examine the choice
+of variance statistic in Sec. 5.5.
+4.4
+A LGORITHM
+Algorithm 1 in Appendix A summarizes the overall Q-Drift procedure: an offline pass that records
+paired full-precision and quantized outputs along a sampling trajectory and fits Vσi per step, and an
+online pass that applies Eq. 14.
+5
+E XPERIMENTS
+5.1
+E XPERIMENTAL S ETUP
+Models and samplers. Following SVDQuant (Li et al., 2025), we evaluate Q-Drift on six textto-image models spanning DiT and U-Net backbones: FLUX.1-dev (20 steps), its distilled variant FLUX.1-schnell (4 steps), PixArt-Σ (Chen et al., 2024) (20 steps) and Sana (Xie et al., 2024)
+(20 steps) for DiT, and SDXL (Podell et al., 2024) (30 steps) with its distilled variant SDXLTurbo (Sauer et al., 2024) (4 steps) for U-Net. Each model keeps its default inference configuration
+and its standard sampler: flow matching for the two FLUX models, first-order Euler for SDXL and
+SDXL-Turbo, and DPM-Solver++(2M, midpoint) for PixArt-Σ and Sana, following their official
+pipelines (Lu et al., 2022b).
+Datasets. Following the SVDQuant protocol (Li et al., 2025), we sample 5K prompts for evaluation and a disjoint set of 1K prompts for calibration from MJHQ-30K (PlaygroundAI, 2024). The
+two subsets use different random seeds, and all methods are evaluated on the same evaluation subset
+for fair comparison.
+Baselines and compared variants. Our quantized baselines are SVDQuant (Li et al., 2025) and
+MixDQ (Zhao et al., 2024), representative recent PTQ methods for text-to-image diffusion with
+publicly available implementations. For each model we report FP (full precision), Quantized (the
+quantized model named in the model column), and Q-Drift (ours, applied on top of that same quantized model at sampling time). Q-Drift involves no fine-tuning and does not modify network weights;
+it only corrects the sampler dynamics.
+Metrics. We measure both image fidelity and prompt alignment. For fidelity, we report FID (lower
+is better) (Heusel et al., 2017), computed on images generated from the MJHQ prompt set. For
+prompt alignment, we report CLIP Score (higher is better) (Hessel et al., 2021; Radford et al., 2021).
+We additionally report PSNR, LPIPS, and SSIM for similarity between each method’s outputs and
+the FP outputs.
+5.2
+M AIN R ESULTS
+Table 1 summarizes results across model families and quantization settings. Q-Drift improves FID
+over the corresponding quantized baseline in all seven settings of Table 1, across the evaluated
+diffusion backbones, PTQ methods, and samplers, and the effect is clearest when read as recovery from quantization-induced degradation. For SDXL-Turbo under SVDQuant W3A4 it reduces
+FID from 29.17 to 27.64 against a full-precision reference of 24.77; on PixArt-Σ, where aggressive quantization degrades quality the most, it gives the largest absolute gain, from 48.85 to 44.06;
+and even in a comparatively robust setting such as Sana it improves FID from 17.32 to 16.54, recovering roughly 58% of the gap to full precision. Additional results under milder quantization
+settings are provided in Appendix D.1. CLIP scores remain essentially unchanged, suggesting that
+Q-Drift preserves prompt alignment while improving distributional fidelity, and since it applies only
+6
+Preprint
+Table 1: Main results on MJHQ-30K under aggressive quantization settings. SVDQuant rows use
+W3A4 quantization, and the MixDQ row uses W4A8 quantization. Boldface in the FID column
+indicates the lower value between the quantized baseline and Q-Drift for each setting.
+Model
+Method
+FID↓
+CLIP↑
+PSNR↑
+LPIPS↓
+SSIM↑
+FLUX.1-dev
+(SVDQuant W3A4)
+FP
+Quantized
+Q-Drift
+20.68
+24.14
+24.06
+25.80
+24.66
+24.69
+–
+16.13
+16.15
+–
+0.491
+0.488
+–
+0.621
+0.623
+FLUX.1-schnell
+(SVDQuant W3A4)
+FP
+Quantized
+Q-Drift
+19.18
+23.10
+22.13
+26.55
+25.43
+25.57
+–
+13.75
+13.75
+–
+0.529
+0.520
+–
+0.519
+0.528
+SDXL
+(SVDQuant W3A4)
+FP
+Quantized
+Q-Drift
+17.20
+31.73
+30.69
+27.40
+26.39
+26.40
+–
+14.88
+14.88
+–
+0.549
+0.547
+–
+0.552
+0.551
+SDXL-Turbo
+(SVDQuant W3A4)
+FP
+Quantized
+Q-Drift
+24.77
+29.17
+27.64
+26.39
+26.38
+26.38
+–
+14.30
+14.35
+–
+0.455
+0.457
+–
+0.456
+0.457
+SDXL-Turbo
+(MixDQ W4A8)
+FP
+Quantized
+Q-Drift
+24.77
+28.37
+27.38
+26.39
+25.90
+25.87
+–
+15.68
+12.62
+–
+0.402
+0.587
+–
+0.516
+0.356
+PixArt-Σ
+(SVDQuant W3A4)
+FP
+Quantized
+Q-Drift
+16.52
+48.85
+44.06
+26.71
+24.41
+24.56
+–
+13.53
+13.61
+–
+0.547
+0.544
+–
+0.503
+0.504
+Sana
+(SVDQuant W3A4)
+FP
+Quantized
+Q-Drift
+15.98
+17.32
+16.54
+27.30
+27.19
+27.20
+–
+16.71
+16.69
+–
+0.284
+0.286
+–
+0.616
+0.612
+Table 2: Comparison with prior sampler-side corrections on SDXL (SVDQuant W3A4, Euler).
+Sampler-side method
+FID↓
+CLIP↑
+Quantized baseline
+PTQD
+QNCD
+D2 -DPM, deterministic
+D2 -DPM, stochastic
+31.73
+31.51
+32.01
+74.28
+82.87
+26.39
+26.35
+26.37
+25.65
+25.32
+Q-Drift
+30.69
+26.40
+a lightweight step-wise drift rescaling, it incurs negligible inference overhead. As reported in Appendix E, Q-Drift also lowers KID in all seven settings of Table 1. Paired 95% bootstrap intervals
+for ∆FID = FID(Q-Drift) − FID(Quantized) lie entirely below zero in six settings; the exception
+is FLUX.1-dev, whose interval includes zero. Q-Drift is designed with marginal preservation as
+its objective, and we evaluate its effect on distributional fidelity using FID and KID. Similarity to
+individual FP outputs, measured by PSNR, LPIPS, and SSIM, is not the design objective.
+5.3
+Q UALITATIVE V ISUAL C OMPARISONS
+Fig. 1 compares SDXL (SVDQuant W3A4) outputs under identical prompts and initial noise. QDrift yields subtle but consistent improvements relative to the quantized baseline: it sharpens local
+detail in the first three rows and resolves an anatomically implausible leg overlap in the fourth. In
+the fifth row it produces a structure that differs noticeably from both FP16 and the quantized sample
+while preserving prompt alignment and perceptual quality, a reminder that the correction reshapes
+the trajectory rather than tracking the FP sample.
+7
+Preprint
+FP
+Quantized
+Q-Drift
+Quantized
+zoom
+Q-Drift
+zoom
+Figure 1: Visual comparisons on SDXL (SVDQuant W3A4). For readability, prompt texts are
+provided in Appendix F. Red boxes indicate the regions shown in the zoomed panels.
+5.4
+C OMPARISON WITH P RIOR S AMPLER -S IDE C ORRECTION M ETHODS
+Empirical comparison. Table 2 compares prior sampler-side corrections with Q-Drift on SDXL
+(SVDQuant W3A4, Euler), adapting each method to this sampler as faithfully as we can. We found
+no public implementation of TAC-Diffusion, and for QNCD we omit the intra-step feature smoothing, since SVDQuant already applies it. Q-Drift gives the lowest FID, at a CLIP score comparable to
+the quantized baseline, while every prior correction lands above the quantized baseline it was meant
+to improve, except PTQD, which is close to it. We next examine the correction mechanisms and
+their behavior in this setting.
+Prediction variance under conditional-mean correction. Prior corrections aim to predict and
+remove the quantization error through different mechanisms (Table 4, Appendix B). Under squared
+error, the optimal correction based on the quantized output is the conditional mean E[∆ϵ | ϵ̂]. Let
+ϵ̃ = ϵ̂ − E[∆ϵ | ϵ̂] = E[ϵθ | ϵ̂]. The law of total variance gives
+
+
+Var(ϵθ ) = Var(ϵ̃) + E Var(∆ϵ | ϵ̂) .
+(16)
+Thus, conditional-mean correction reduces prediction variance relative to the full-precision output.
+D2 -DPM addresses residual variability in two ways. Its stochastic variant subtracts a random sample
+from N (µcond , Σcond ) rather than µcond itself, restoring prediction variance under the conditional
+8
+Preprint
+Table 3: Calibration size and design ablations on SDXL (SVDQuant W3A4).
+Calibration / variant
+FID↓
+CLIP↑
+Quantized baseline (no correction)
+31.73
+26.39
+Q-Drift, 1K-prompt reference
+P
+K = 10, max P i |∆ci |
+K = 10, min Pi ∆ci
+K = 10, max i ∆ci
+30.69
+26.40
+30.85
+30.67
+30.52
+26.36
+26.36
+26.37
+scalar unconditional variance
+channel-wise conditional variance
+31.95
+30.82
+26.35
+26.36
+Gaussian model. Its deterministic variant subtracts µcond and adjusts the sampler’s diffusion term,
+as PTQD’s variance schedule calibration does for the injected noise. Such diffusion adjustments
+are unavailable in the deterministic Euler, flow-matching, and DPM-Solver++ samplers used here,
+whereas stochastic error subtraction introduces randomness into the update.
+D2 -DPM yields 74.28 FID in its deterministic variant and 82.87 in its stochastic variant. In the
+stochastic variant, the injected noise amounts to 10.5%–54.0% of the update magnitude across steps.
+Neither variant improves FID in this setting. PTQD remains close to the baseline. Its scaling mechanism is switched off here by its own rule that resets a negative coefficient to zero, so all that remains
+is a fixed per-channel unconditional mean, and subtracting a constant shifts the prediction without
+shrinking its variance.
+Calibration-based error predictors must also generalize across conditioning inputs. Their effectiveness depends on the calibration distribution and the information used to predict the error. TACDiffusion (Yao et al., 2024) specifically reports that prompt-conditioned quantization noise is too
+diverse to cover with a calibration set of practical size, and responds by correcting only the unconditional branch of the prediction.
+Q-Drift instead uses residual variance to rescale the deterministic update, without subtracting a
+predicted error or injecting noise.
+5.5
+C ALIBRATION E FFICIENCY AND A BLATION S TUDIES
+Calibration Efficiency. Q-Drift calibrates only the per-step scalar factors ci , whereas prior methods fit sample-level error corrections. In our comparison, PTQD and D2 -DPM use 1,000 paired
+runs; TAC-Diffusion reports using 256 samples for text-to-image generation. We test smaller calibration sets on SDXL (SVDQuant W3A4), re-estimating {ci } from each of 200 subsets of K = 10
+(ref)
+paired runs drawn from the same 1K-pair calibration pool. Taking the 1K-prompt factors {ci } as
+P
+(ref)
+reference, we define ∆ci ≜ ci − ci
+and
+Pselect three stress cases: the subset maximizing i |∆ci |
+and those maximizing and minimizing i ∆ci . The K = 10 rows in Table 3 report these stress
+cases rather than typical subsets. All three yield FID within 0.17 of the reference, with similar CLIP
+scores, supporting the use of K = 10 in this setting.
+Ablation Study. Both design ablations use the same 1K-prompt calibration set as the scalar
+conditional-variance reference. Unconditional variance includes variability of the conditional mean,
+increasing the correction scale. Under the same calibration and evaluation setup, it yields 31.95
+FID versus 30.69 with conditional variance (Table 3), supporting the conditional statistic here. The
+channel-wise variant estimates conditional variance separately for each latent channel and applies
+the corresponding correction channel-wise, yielding 30.82 FID versus 30.69 for the scalar form. The
+finer granularity provides no FID gain here, supporting one factor per step.
+6
+C ONCLUSION
+We presented Q-Drift, a quantization-aware drift correction that revisits quantized diffusion sampling from a distributional perspective. Across the models, samplers, and PTQ methods, Q-Drift
+9
+Preprint
+improves FID at comparable CLIP scores, with negligible inference overhead. Our SDXL study
+further demonstrates effective calibration with as few as 10 paired runs. Relaxing its calibrationfriendly assumptions, such as the simplified covariance structure, is left to future work.
+R EFERENCES
+Brian D. O. Anderson. Reverse-time diffusion equation models. Stochastic Processes and their
+Applications, 12(3):313–326, 1982. doi: 10.1016/0304-4149(82)90051-5.
+Fan Bao, Shen Nie, Kaiwen Xue, Yue Cao, Chongxuan Li, Hang Su, and Jun Zhu. All are worth
+words: A ViT backbone for diffusion models. In IEEE/CVF Conference on Computer Vision and
+Pattern Recognition (CVPR), 2023.
+Mikołaj Bińkowski, Dougal J. Sutherland, Michael Arbel, and Arthur Gretton. Demystifying MMD
+GANs. In International Conference on Learning Representations, 2018.
+Junsong Chen, Chongjian Ge, Enze Xie, Yue Wu, Lewei Yao, Xiaozhe Ren, Zhongdao Wang, Ping
+Luo, Huchuan Lu, and Zhenguo Li. PixArt-Σ: Weak-to-strong training of diffusion transformer
+for 4K text-to-image generation. In European Conference on Computer Vision (ECCV), 2024.
+Lei Chen, Yuan Meng, Chen Tang, Xinzhu Ma, Jingyan Jiang, Xin Wang, Zhi Wang, and Wenwu
+Zhu. Q-DiT: Accurate post-training quantization for diffusion transformers. In IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR), 2025.
+Huanpeng Chu, Wei Wu, Chengjie Zang, and Kun Yuan. QNCD: Quantization noise correction for
+diffusion models. In ACM International Conference on Multimedia (ACM MM), 2024.
+Prafulla Dhariwal and Alex Nichol. Diffusion models beat GANs on image synthesis. In Advances
+in Neural Information Processing Systems (NeurIPS), 2021.
+Zhenyuan Dong and Sai Qian Zhang. DiTAS: Quantizing diffusion transformers via enhanced activation smoothing. arXiv preprint arXiv:2409.07756, 2024. URL https://arxiv.org/
+abs/2409.07756.
+Hang Guo, Yawei Li, Tao Dai, Shu-Tao Xia, and Luca Benini. IntLoRA: Integral low-rank adaptation of quantized diffusion models. arXiv preprint arXiv:2410.21759, 2024. URL https:
+//arxiv.org/abs/2410.21759.
+Ulrich G. Haussmann and Étienne Pardoux. Time reversal of diffusions. The Annals of Probability,
+14(4):1188–1205, 1986. doi: 10.1214/aop/1176992362.
+Yefei He, Jing Liu, Weijia Wu, Hong Zhou, and Bohan Zhuang. EfficientDM: Efficient quantizationaware fine-tuning of low-bit diffusion models. arXiv preprint arXiv:2310.03270, 2023a. URL
+https://arxiv.org/abs/2310.03270.
+Yefei He, Luping Liu, Jing Liu, Weijia Wu, Hong Zhou, and Bohan Zhuang. PTQD: Accurate
+post-training quantization for diffusion models. In Advances in Neural Information Processing
+Systems, 2023b.
+Jack Hessel, Ari Holtzman, Maxwell Forbes, Ronan Le Bras, and Yejin Choi. CLIPScore: A
+reference-free evaluation metric for image captioning. In Conference on Empirical Methods in
+Natural Language Processing (EMNLP), pp. 7514–7527, 2021.
+Martin Heusel, Hubert Ramsauer, Thomas Unterthiner, Bernhard Nessler, and Sepp Hochreiter.
+GANs trained by a two time-scale update rule converge to a local nash equilibrium. In Advances
+in Neural Information Processing Systems (NeurIPS), 2017.
+Jonathan Ho, Ajay Jain, and Pieter Abbeel. Denoising diffusion probabilistic models. In Advances
+in Neural Information Processing Systems (NeurIPS), 2020.
+Yushi Huang, Ruihao Gong, Kaidi Wu, Ding Liang, Lingxi Wang, and Chao Lin. TFMQ-DM:
+Temporal feature maintenance quantization for diffusion models. In IEEE/CVF Conference on
+Computer Vision and Pattern Recognition, 2024.
+10
+Preprint
+Tero Karras, Miika Aittala, Timo Aila, and Samuli Laine. Elucidating the design space of diffusionbased generative models. In Advances in Neural Information Processing Systems, 2022.
+Peter E. Kloeden and Eckhard Platen. Numerical Solution of Stochastic Differential Equations.
+Stochastic Modelling and Applied Probability. Springer, 1992.
+Dongyeun Lee, Jiwan Hur, Hyounguk Shon, Jae Young Lee, and Junmo Kim. DMQ: Dissecting
+outliers of diffusion models for post-training quantization. In IEEE/CVF International Conference
+on Computer Vision (ICCV), 2025.
+Muyang Li, Yujun Lin, Zhekai Zhang, Tianle Cai, Xiuyu Li, Junxian Guo, Enze Xie, Chenlin Meng,
+Jun-Yan Zhu, and Song Han. SVDQuant: Absorbing outliers by low-rank components for 4-bit
+diffusion models. In International Conference on Learning Representations (ICLR), 2025.
+Yangming Li and Mihaela van der Schaar. On error propagation of diffusion models. In International
+Conference on Learning Representations (ICLR), 2024.
+Yanjing Li, Sheng Xu, Xianbin Cao, Xiao Sun, and Baochang Zhang. Q-DM: An efficient low-bit
+quantized diffusion model. In Advances in Neural Information Processing Systems (NeurIPS),
+2023a.
+Yiming Li, Tong Zhang, and Jianfei Chen. Q-Diffusion: Quantizing diffusion models. In International Conference on Computer Vision (ICCV), 2023b.
+Yuhang Li, Ruihao Gong, Xu Tan, Yang Yang, Peng Hu, Qi Zhang, Fengwei Yu, Wei Wang, and
+Shi Gu. BRECQ: Pushing the limit of post-training quantization by block reconstruction. In
+International Conference on Learning Representations (ICLR), 2021.
+Luping Liu, Yi Ren, Zhijie Lin, and Zhou Zhao. Pseudo numerical methods for diffusion models on
+manifolds. In International Conference on Learning Representations, 2022.
+Wenxuan Liu and Sai Qian Zhang. HQ-DiT: Efficient diffusion transformer with FP4 hybrid quantization. arXiv preprint arXiv:2405.19751, 2024. URL https://arxiv.org/abs/2405.
+19751.
+Xuewen Liu, Zhikai Li, Junrui Xiao, and Qingyi Gu. EDA-DM: Enhanced distribution alignment
+for post-training quantization of diffusion models. arXiv preprint arXiv:2401.04585, 2024. URL
+https://arxiv.org/abs/2401.04585.
+Cheng Lu, Yuhao Zhou, Fan Bao, Jianfei Chen, Chongxuan Li, and Jun Zhu. DPM-Solver: A
+fast ODE solver for diffusion probabilistic model sampling. In Advances in Neural Information
+Processing Systems, 2022a.
+Cheng Lu, Yuhao Zhou, Fan Bao, Jianfei Chen, Chongxuan Li, and Jun Zhu. DPM-Solver++: Fast
+solver for guided sampling of diffusion probabilistic models. arXiv preprint arXiv:2211.01095,
+2022b.
+Cheng Lu, Yuhao Zhou, Fan Bao, Jianfei Chen, Chongxuan Li, and Jun Zhu. DPM-Solver-v3:
+Improved diffusion ODE solver with phase-aware parameterization. In Advances in Neural Information Processing Systems (NeurIPS), 2023.
+Simian Luo, Yiqin Tan, Longbo Huang, Jian Li, and Hang Zhao. Latent consistency models: Synthesizing high-resolution images with few-step inference. arXiv preprint arXiv:2310.04378, 2023.
+URL https://arxiv.org/abs/2310.04378.
+Markus Nagel, Rana Ali Amjad, Mart van Baalen, Christos Louizos, and Tijmen Blankevoort. Up or
+down? adaptive rounding for post-training quantization. In International Conference on Learning
+Representations (ICLR), 2020.
+Alex Nichol and Prafulla Dhariwal. Improved denoising diffusion probabilistic models. In International Conference on Machine Learning (ICML), 2021.
+Nilesh Prasad Pandey, Marios Fournarakis, Chirag Patel, and Markus Nagel. Softmax bias correction
+for quantized generative models. In Proceedings of the IEEE/CVF International Conference on
+Computer Vision (ICCV), 2023.
+11
+Preprint
+William Peebles and Saining Xie. Scalable diffusion models with transformers. In IEEE/CVF
+International Conference on Computer Vision (ICCV), 2023.
+PlaygroundAI.
+MJHQ-30K dataset.
+playgroundai/MJHQ-30K, 2024.
+https://huggingface.co/datasets/
+Dustin Podell, Zion English, Kyle Lacey, Andreas Blattmann, Tim Dockhorn, Jonas Müller, Joe
+Penna, and Robin Rombach. SDXL: Improving latent diffusion models for high-resolution image
+synthesis. In International Conference on Learning Representations (ICLR). OpenReview.net,
+2024.
+Alec Radford, Jong Wook Kim, Chris Hallacy, Aditya Ramesh, Gabriel Goh, Sandhini Agarwal,
+Girish Sastry, Amanda Askell, Pamela Mishkin, and Jack Clark. Learning transferable visual
+models from natural language supervision. In International Conference on Machine Learning
+(ICML), 2021.
+Robin Rombach, Andreas Blattmann, Dominik Lorenz, Patrick Esser, and Björn Ommer. Highresolution image synthesis with latent diffusion models. In Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR), pp. 10674–10685, 2022.
+Hyogon Ryu, Seohyun Lim, and Hyunjung Shim. Memory-efficient fine-tuning for quantized diffusion model. In European Conference on Computer Vision (ECCV), 2024.
+Hyogon Ryu, Nahyeon Park, and Hyunjung Shim. DGQ: Distribution-aware group quantization for
+text-to-image diffusion models. In International Conference on Learning Representations (ICLR),
+2025.
+Tim Salimans and Jonathan Ho. Progressive distillation for fast sampling of diffusion models. In
+International Conference on Learning Representations (ICLR), 2022.
+Axel Sauer, Dominik Lorenz, Andreas Blattmann, and Robin Rombach. Adversarial diffusion distillation. In European Conference on Computer Vision (ECCV), 2024.
+Yuheng Shang, Hao Wang, Zhe Li, and Jianfei Chen. PTQ4DM: Post-training quantization for
+diffusion models. In IEEE Conference on Computer Vision and Pattern Recognition (CVPR),
+2023.
+Hui Shen, Jingxuan Zhang, Boning Xiong, Rui Hu, Shoufa Chen, Zhongwei Wan, Xin Wang,
+Yu Zhang, Zixuan Gong, Guangyin Bao, Chaofan Tao, Yongfeng Huang, Ye Yuan, and Mi Zhang.
+Efficient diffusion models: A survey. arXiv preprint arXiv:2502.06805, 2025. URL https:
+//arxiv.org/abs/2502.06805.
+Jascha Sohl-Dickstein, Eric A. Weiss, Niru Maheswaranathan, and Surya Ganguli. Deep unsupervised learning using nonequilibrium thermodynamics. In Advances in Neural Information
+Processing Systems (NeurIPS), 2015.
+Jiaming Song, Chenlin Meng, and Stefano Ermon. Denoising diffusion implicit models. In International Conference on Learning Representations, 2021a.
+Yang Song and Stefano Ermon. Generative modeling by estimating gradients of the data distribution.
+In Advances in Neural Information Processing Systems, 2019.
+Yang Song, Jascha Sohl-Dickstein, Diederik P. Kingma, Abhishek Kumar, Stefano Ermon, and Ben
+Poole. Score-based generative modeling through stochastic differential equations. In International Conference on Learning Representations (ICLR), 2021b.
+Yang Song, Chenlin Meng, and Stefano Ermon. Consistency models. In International Conference
+on Machine Learning (ICML), 2023.
+Haojun Sun, Chen Tang, Zhi Wang, Yuan Meng, Jingyan Jiang, Xinzhu Ma, and Wenwu Zhu.
+TMPQ-DM: Joint timestep reduction and quantization precision selection for efficient diffusion
+models. arXiv preprint arXiv:2404.09532, 2024. URL https://arxiv.org/abs/2404.
+09532.
+12
+Preprint
+Siao Tang, Xin Wang, Hong Chen, Chaoyu Guan, Zewen Wu, Yansong Tang, and Wenwu Zhu.
+Post-training quantization with progressive calibration and activation relaxing for text-to-image
+diffusion models. In European Conference on Computer Vision (ECCV), 2024.
+Shilong Tian, Hong Chen, Chengtao Lv, Yu Liu, Jinyang Guo, Xianglong Liu, Shengxi Li, Hao
+Yang, and Tao Xie. QVD: Post-training quantization for video diffusion models. In ACM International Conference on Multimedia (ACM MM), 2024.
+Changyuan Wang, Ziwei Wang, Xiuwei Xu, Yansong Tang, Jie Zhou, and Jiwen Lu. Towards accurate post-training quantization for diffusion models. In Proceedings of the IEEE/CVF Conference
+on Computer Vision and Pattern Recognition (CVPR), 2024a.
+Haoxuan Wang, Yuzhang Shang, Zhihang Yuan, Junyi Wu, Junchi Yan, and Yan Yan. QuEST:
+Low-bit diffusion model quantization via efficient selective finetuning.
+arXiv preprint
+arXiv:2402.03666, 2024b. URL https://arxiv.org/abs/2402.03666.
+Junyi Wu, Haoxuan Wang, Yuzhang Shang, Mubarak Shah, and Yan Yan. PTQ4DiT: Post-training
+quantization for diffusion transformers. In Advances in Neural Information Processing Systems
+(NeurIPS), 2024.
+Enze Xie, Junsong Chen, Junyu Chen, Han Cai, Haotian Tang, Yujun Lin, Zhekai Zhang, Muyang
+Li, Ligeng Zhu, Yao Lu, and Song Han. SANA: Efficient high-resolution image synthesis with
+linear diffusion transformers. arXiv preprint arXiv:2410.10629, 2024. URL https://arxiv.
+org/abs/2410.10629.
+Shuchen Xue, Mingyang Yi, Weijian Luo, Shifeng Zhang, Jiacheng Sun, Zhenguo Li, and Zhi-Ming
+Ma. SA-Solver: Stochastic Adams solver for fast sampling of diffusion models. In Advances in
+Neural Information Processing Systems, 2023.
+Yuewei Yang, Jialiang Wang, Xiaoliang Dai, Peizhao Zhang, and Hongbo Zhang. An analysis
+on quantizing diffusion transformers. arXiv preprint arXiv:2406.11100, 2024. URL https:
+//arxiv.org/abs/2406.11100.
+Yuzhe Yao, Feng Tian, Jun Chen, Haonan Lin, Guang Dai, Yong Liu, and Jingdong Wang. Timestepaware correction for quantized diffusion models. In European Conference on Computer Vision,
+2024.
+Tianwei Yin, Michaël Gharbi, Taesung Park, Richard Zhang, Eli Shechtman, Frédo Durand, and
+William T. Freeman. Improved distribution matching distillation for fast image synthesis. In
+Advances in Neural Information Processing Systems (NeurIPS), 2024.
+Qian Zeng, Jie Song, Han Zheng, Hao Jiang, and Mingli Song. D2 -DPM: Dual denoising for
+quantized diffusion probabilistic models. In AAAI Conference on Artificial Intelligence, 2025.
+Qinsheng Zhang and Yongxin Chen. Fast sampling of diffusion models with exponential integrator.
+In International Conference on Learning Representations (ICLR), 2023.
+Tianchen Zhao, Xuefei Ning, Tongcheng Fang, Enshu Liu, Guyue Huang, Zinan Lin, Shengen Yan,
+Guohao Dai, and Yu Wang. MixDQ: Memory-efficient few-step text-to-image diffusion models with metric-decoupled mixed precision quantization. In European Conference on Computer
+Vision (ECCV), 2024.
+Tianchen Zhao, Tongcheng Fang, Haofeng Huang, Enshu Liu, Rui Wan, Widyadewi Soedarmadji,
+Shiyao Li, Zinan Lin, Guohao Dai, Shengen Yan, Huazhong Yang, Xuefei Ning, and Yu Wang.
+ViDiT-Q: Efficient and accurate quantization of diffusion transformers for image and video generation. In International Conference on Learning Representations (ICLR), 2025.
+Wenliang Zhao, Lujia Bai, Yongming Rao, Jie Zhou, and Jiwen Lu. UniPC: A unified predictorcorrector framework for fast sampling of diffusion models. In Advances in Neural Information
+Processing Systems (NeurIPS), 2023.
+13
+Preprint
+A PPENDIX
+A
+Q-D RIFT A LGORITHM
+Algorithm 1 summarizes Q-Drift’s offline calibration and online sampling procedure for a first-order
+Euler sampler.
+Algorithm 1 Q-Drift: Quantization-Aware Drift Correction (Calibration + Sampling)
+1: Input: full-precision denoiser ϵθ , quantized denoiser ϵ̂θ , conditioning c, schedule {σi }M
+i=0 , cal-
+ibration set Dcal , number of samples N .
+(n)
+2: Output: {xσM }N
+n=1 .
+3: Offline calibration.
+4: for each conditioning ccal ∈ Dcal do
+5:
+Sample xσ0 ∼ N (0, σ02 I).
+6:
+for i = 0 to M − 1 do
+7:
+ϵ ← ϵθ (xσi , σi , ccal )
+8:
+ϵ̂ ← ϵ̂θ (xσi , σi , ccal )
+9:
+∆ϵ ← ϵ̂ − ϵ
+10:
+Store paired outputs (ϵ̂, ∆ϵ) at σi
+11:
+∆σi ← σi+1 − σi
+12:
+xσi+1 ← xσi + ∆σi ϵ
+13:
+end for
+14: end for
+15: for i = 0 to M − 1 do
+16:
+Fit the Gaussian model to stored pairs at σi (Sec. 3.3–3.4)
+17:
+Compute Vσi (Eq. 15)
+18: end for
+19: Online sampling (first-order Euler sampler).
+20: for n = 1 to N do
+(n)
+21:
+Sample xσ0 ∼ N (0, σ02 I).
+22:
+for i = 0 to M − 1 do
+23:
+∆σi ← σi+1 − σi
+(n)
+ϵ̂ ← ϵ̂θ (xσi , σi , c)
+|∆σi |
+25:
+ci ←
+V σi
+2σi
+(n)
+(n)
+26:
+xσi+1 ← xσi + ∆σi (1 + ci ) ϵ̂
+27:
+end for
+28: end for
+(n)
+29: return {xσM }N
+n=1 .
+24:
+B
+M ECHANISMS OF P RIOR S AMPLER -S IDE C ORRECTIONS
+Table 4 summarizes the statistics and correction mechanisms used by prior sampler-side methods
+and Q-Drift.
+C
+A DDITIONAL D ERIVATIONS AND E XTENSIONS
+C.1
+E XTENSION TO F LOW-M ATCHING S AMPLER
+Many flow-matching and rectified-flow samplers use a first-order update of the form
+xi+1 = xi + ∆σi vθ (xi , σi , c),
+(17)
+where σ denotes the sampler’s interpolation coordinate and vθ is its velocity field. The update has
+the same numerical form as the Euler update in Eq. 9.
+14
+Preprint
+Table 4: Mechanisms of sampler-side corrections for quantized diffusion. Methods that combine
+several mechanisms are listed one row per mechanism. QNCD’s intra-step feature smoothing is
+omitted, as it acts inside the network rather than on the sampler. “stochastic” marks mechanisms
+that require σt > 0; “studied” refers to the deterministic Euler, flow-matching, and DPM-Solver++
+samplers evaluated here.
+Method (mechanism)
+Statistic estimated
+How it enters the sampler
+Samplers
+PTQD (CNC)
+PTQD (BC)
+PTQD (VSC)
+TAC-Diff. (NER)
+TAC-Diff. (IBC)
+correlation coeff. k
+channel-wise mean of ∆ϵ
+residual variance σq2
+channel-wise coeff. Kt
+input bias
+any
+any
+stochastic
+any
+any
+QNCD (inter)
+D2 -DPM (TSQNM)
+D2 -DPM (S-D2 )
+D2 -DPM (D-D2 )
+per-sample noise estimate
+conditional mean µcond
+conditional cov. Σcond
+conditional cov. Σcond
+divides the output by 1+k
+subtracted from the output
+shrinks the injected noise σt
+rescales the output
+corrects the sampler input
+xt
+subtracted from the output
+subtracted from the output
+sampled, then subtracted
+shrinks the diffusion term
+Σt
+Q-Drift
+residual variance Vσi
+rescales the deterministic
+update
+studied
+any
+any
+any
+stochastic
+Q-Drift for Flow-matching. With quantization, the sampler uses v̂θ = vθ + ∆v. We adapt the
+Euler rescaling rule by using the conditional residual variance of ∆vi given v̂θ as Vσi in Eq. 15.
+i|
+With ci = |∆σ
+2σi Vσi , the update is
+xi+1 = xi + ∆σi (1 + ci ) v̂θ (xi , σi , c).
+(18)
+Scope of the extension. A general flow-matching velocity does not satisfy the score–velocity relation used in the VE derivation. We therefore treat this rescaling as an empirical extension to the
+flow-matching sampler.
+C.2
+Q-D RIFT FOR DPM-S OLVER ++ IN L OG -SNR C OORDINATES
+We adapt Q-Drift to DPM-Solver++ (Lu et al., 2022b) by propagating calibrated residual-variance
+statistics through the solver’s model-output coefficients and rescaling the baseline update in normalized coordinates. The generalized SDE in log-SNR coordinates motivates the correction scale.
+Log-SNR notation and VE reparameterization.
+We write the forward marginal as
+xt = αt x0 + σt ϵ,
+ϵ ∼ N (0, I),
+(19)
+σt
+= e−λt .
+αt
+(20)
+and define the log-SNR coordinate
+λt ≜ log
+αt
+,
+σt
+In normalized coordinates yt ≜ xt /αt , this becomes
+yt = x0 + σ̄t ϵ,
+σ̄t ≜
+σt
+= e−λt .
+αt
+(21)
+The normalized forward marginals thus follow a VE-type path with unit signal scale and noise level
+σ̄ (Song et al., 2021b). Sampling proceeds toward increasing λ.
+Generalized SDEs in log-SNR coordinates. Applying Eq. 7 to this normalized marginal path
+gives
+q
+
+(22)
+dy = − σ̄ 1 + β̃σ̄ σ̄ ∇y log p(y; σ̄) dσ̄ + σ̄ 2β̃σ̄ dwσ̄ ,
+15
+Preprint
+where wσ̄ is a reverse-time Wiener process with increment covariance |dσ̄|I. Using dσ̄ = −σ̄ dλ,
+define β̃λ ≜ σ̄ β̃σ̄ ≥ 0 and the exact score-based quantity ϵ∗ (y, λ) ≜ −σ̄∇y log p(y; σ̄). Then
+q
+dy = −(1 + β̃λ )σ̄ϵ∗ (y, λ) dλ + σ̄ 2β̃λ dwλ ,
+(23)
+where wλ is a Wiener process along increasing λ. With the exact score, these continuous-time SDEs
+share the prescribed marginals: the diffusion and its paired score drift vary together (Karras et al.,
+2022).
+Probability-flow ODE in log-SNR coordinates. Setting β̃λ = 0 and replacing ϵ∗ with the learned
+prediction gives
+dy = −e−λ ϵθ (y, λ, c) dλ.
+(24)
+Here ϵθ (y, λ, c) is shorthand for the original denoiser evaluated at xt = αt y and the corresponding
+timestep t. Integrating the learned ODE from s to t gives
+Z λt
+yt = ys −
+e−λ ϵθ (yλ , λ, c) dλ.
+(25)
+λs
+This is the noise-prediction representation of the diffusion ODE. DPM-Solver++ discretizes an
+equivalent continuous-time data-prediction formulation (Lu et al., 2022b).
+Local propagation of auxiliary residual variances. At fixed current and stored states, the direct
+contribution of model-output perturbations to a solver step is described by coefficients wi,j , with
+j ∈ Ji indexing the predictions used in that step. As in Sec. 4.2, we introduce independent auxiliary
+perturbations ηj ∼ N (0, Vj I), where Vj is the calibrated statistic in Sec. 4.3. Their propagated
+increment is
+X
+δyiaux =
+wi,j ηj ,
+(26)
+j∈Ji
+with covariance
+
+Cov(δyiaux ) = 
+
+X
+2
+wi,j
+Vj  I.
+(27)
+j∈Ji
+This local construction holds the state history fixed and omits dependence between successive solver
+increments, which can share stored predictions. For a diffusion strength β̃λ,i constant over the step,
+R λi −2λ
+2
+the diffusion term in Eq. 23 has increment covariance 2β̃λ,i λi−1
+e
+dλ I = β̃λ,i |σ̄i−1
+− σ̄i2 |I.
+Matching this covariance to Eq. 27 defines
+P
+2
+j∈Ji wi,j Vj
+β̃λ,i =
+.
+(28)
+2
+|σ̄i−1 − σ̄i2 |
+Here and below, αi , σi , and λi abbreviate their values at ti .
+Correction scale and normalized update.
+choice
+The paired drift multiplier in Eq. 23 motivates the
+ci ≜ β̃λ,i .
+(29)
+We first compute the baseline quantized solver step xbase
+from the current state and stored predici
+tions. We then rescale its full increment in normalized coordinates:
+yibase = xbase
+/αi ,
+i
+yi = yi−1 + (1 + ci )(yibase − yi−1 ),
+xi = αi yi .
+(30)
+This adapts the drift-rescaling principle to the discrete solver while retaining its baseline step computation.
+16
+Preprint
+Instantiation: DPM-Solver++(2M, midpoint). For noise prediction, DPM-Solver++ converts
+the quantized output to a data prediction:
+xi − σi ϵ̂θ,i
+x̂θ,i =
+= yi − σ̄i ϵ̂θ,i .
+(31)
+αi
+Let hi ≜ λi − λi−1 and ri ≜ hi−1 /hi . The second-order multistep midpoint update (Algorithm 2
+of Lu et al. (2022b)) is
+σi
+xbase
+=
+xi−1 − αi (e−hi − 1)D̂i ,
+i
+σi−1
+
+
+(32)
+1
+1
+D̂i = 1 +
+x̂θ,i−1 −
+x̂θ,i−2 .
+2ri
+2ri
+At fixed states, a perturbation ∆ϵk changes the data prediction by −σ̄k ∆ϵk . Its direct contribution
+to the normalized baseline step is therefore
+
+
+
+1
+1
+local
+−hi
+− 1) 1 +
+δyi
+= (e
+σ̄i−1 ∆ϵi−1 −
+σ̄i−2 ∆ϵi−2 .
+(33)
+2ri
+2ri
+The model-output perturbation coefficients used in Eq. 27 are thus
+
+
+σ̄i−2
+1
+σ̄i−1 ,
+wi,i−2 = −(e−hi − 1)
+.
+(34)
+wi,i−1 = (e−hi − 1) 1 +
+2ri
+2ri
+The resulting correction scale is
+
+
+ 2
+2
+1
+1
+2
+2
+−hi
+2
+(e
+− 1)
+1 + 2ri σ̄i−1 Vi−1 + 2ri σ̄i−2 Vi−2
+.
+(35)
+ci = β̃λ,i =
+2
+|σ̄i−1
+− σ̄i2 |
+For first-order steps, including warmup, the same construction uses the single coefficient wi,i−1 =
+σ̄i − σ̄i−1 . Finally, Eq. 30 can be expressed in the original coordinates as
+αi
+xi = (1 + ci )xbase
+− ci
+xi−1 ,
+(36)
+i
+αi−1
+where xbase
+is given by Eq. 32 for a second-order step.
+i
+D
+A DDITIONAL E XPERIMENTS
+Unless otherwise noted, all supplementary experiments follow the same setup as in the main experiments.
+D.1
+A DDITIONAL R ESULTS (M ILDER Q UANTIZATION S ETTINGS )
+Table 5 reports additional results under milder quantization settings for SVDQuant and includes an
+additional PTQ method, ViDiT-Q (Zhao et al., 2025). Under these milder settings, the quantized
+baseline can already match or outperform full precision in FID, leaving less headroom for improvement. Accordingly, the gains from Q-Drift are mixed across settings.
+D.2
+E MPIRICAL E XAMINATION OF THE M ODELING A SSUMPTIONS
+We examine selected distributional and covariance properties underlying the modeling assumptions
+in Sec. 3.3–Sec. 3.4 on SDXL with SVDQuant W3A4, using a larger set of 5K paired full-precision
+and quantized runs collected for this analysis; the correction factors in the main experiments are
+fitted on the 1K-prompt calibration set (Sec. 5.1). We examine three representative timesteps, chosen
+as the nearest discrete indices to 0.9T , 0.5T , and 0.1T .
+Marginal and joint Gaussianity. This experiment directly probes the joint Gaussian modeling as(t)
+(t)
+sumption introduced in Sec. 3.3. Fig. 2 shows that the marginal distributions of ϵ̂θ and ∆ϵθ at the
+selected coordinate are well-approximated by fitted Gaussians across timesteps. The corresponding
+joint densities are approximately elliptical, with the fitted Gaussian ellipse capturing the dominant
+orientation and spread of the samples. These observations support the timestep-wise Gaussian approximation at the examined coordinate.
+17
+Preprint
+Table 5: Additional results on MJHQ-30K (milder quantization settings). Rows labeled W4A4 use
+W4A4 quantization for SVDQuant; ViDiT-Q rows use W8A8 quantization.
+Model
+Method
+FID↓
+CLIP↑
+PSNR↑
+LPIPS↓
+SSIM↑
+FLUX.1-dev
+(SVDQuant W4A4)
+FP
+Quantized
+Q-Drift
+20.68
+20.49
+20.55
+25.80
+25.68
+25.68
+–
+22.95
+22.98
+–
+0.194
+0.193
+–
+0.830
+0.830
+FLUX.1-schnell
+(SVDQuant W4A4)
+FP
+Quantized
+Q-Drift
+19.18
+18.62
+18.69
+26.55
+26.41
+26.44
+–
+18.44
+18.42
+–
+0.251
+0.251
+–
+0.728
+0.727
+SDXL
+(SVDQuant W4A4)
+FP
+Quantized
+Q-Drift
+17.20
+17.05
+17.17
+27.40
+27.27
+27.29
+–
+20.41
+20.41
+–
+0.270
+0.270
+–
+0.728
+0.727
+SDXL-Turbo
+(SVDQuant W4A4)
+FP
+Quantized
+Q-Drift
+24.77
+24.75
+24.51
+26.39
+26.37
+26.42
+–
+18.44
+12.85
+–
+0.242
+0.549
+–
+0.656
+0.380
+PixArt-Σ
+(SVDQuant W4A4)
+FP
+Quantized
+Q-Drift
+16.52
+19.61
+19.65
+26.71
+26.37
+26.36
+–
+16.75
+16.71
+–
+0.360
+0.368
+–
+0.629
+0.619
+PixArt-Σ
+(ViDiT-Q W8A8)
+FP
+Quantized
+Q-Drift
+16.52
+15.67
+15.62
+26.71
+26.65
+26.67
+–
+21.11
+21.08
+–
+0.176
+0.176
+–
+0.774
+0.775
+Sana
+(SVDQuant W4A4)
+FP
+Quantized
+Q-Drift
+15.98
+15.74
+15.68
+27.30
+27.23
+27.24
+–
+17.27
+17.16
+–
+0.260
+0.270
+–
+0.637
+0.626
+Figure 2: Empirical validation of marginal and joint Gaussianity on SDXL (SVDQuant W3A4). Top:
+(t)
+(t)
+Histograms of ϵ̂θ and ∆ϵθ at a latent coordinate, overlaid with fitted Gaussian curves. Bottom:
+The corresponding 2D joint densities with fitted Gaussian ellipses. All 1D and 2D visualizations are
+shown at the same latent coordinate, (c, h, w) = (0, 64, 64).
+Diagonal covariance as a tractable approximation. The more restrictive assumption in Sec. 3.4
+(t)
+(t)
+(t)
+is the diagonal approximation to the covariance blocks Σϵ̂ϵ̂ , Σ∆∆ , and Σϵ̂∆ . This simplification is
+18
+Preprint
+Figure 3: Empirical validation of the diagonal-covariance simplification. For each selected timestep,
+we compare the distribution of absolute correlations from 10,000 random off-diagonal pairs, with
+each correlation estimated over 5,000 calibration samples, against a shuffled baseline. The shuffled
+baseline is obtained by randomly permuting a variable in each pair. In each panel, the inset reports
+the mean, median (med), and 95th percentile (p95) of the absolute-correlation distribution, listed as
+(t)
+(t)
+actual vs shuffled. Top: off-diagonal entries of Σϵ̂ϵ̂ . Middle: off-diagonal entries of Σ∆∆ . Bottom:
+(t)
+off-diagonal cross-block entries of Σϵ̂∆ for i ̸= j.
+practically necessary since with only 5K calibration samples, directly estimating a covariance block
+over a latent tensor of size C × H × W = 4 × 128 × 128 = 65,536 would be statistically unstable.
+In this regime, the ambient dimensionality already exceeds the number of available samples, so the
+resulting sample covariance would be severely underdetermined and its off-diagonal structure would
+be poorly estimated.
+To assess whether the off-diagonal entries are negligible in practice, we compare the empirical distribution of absolute correlations from random off-diagonal pairs against a shuffled baseline. The
+shuffled baseline is obtained by randomly permuting a variable in each pair, which preserves the
+marginal distribution of each element while removing pairwise dependence. This comparison is
+necessary because finite-sample estimation produces nonzero empirical correlations even under independence. Accordingly, the shuffled baseline estimates the finite-sample noise floor associated
+with the 5K calibration set. Agreement with this baseline indicates little resolved pairwise dependence among the sampled entries at the available sample size. Fig. 3 reports three complementary
+(t)
+(t)
+checks: off-diagonal entries of Σϵ̂ϵ̂ , off-diagonal entries of Σ∆∆ , and off-diagonal cross-block en(t)
+tries of Σϵ̂∆ for i ̸= j.
+(t)
+Two observations are important. First, the off-diagonal entries of Σϵ̂ϵ̂ and the off-diagonal cross(t)
+block entries of Σϵ̂∆ are generally close to the shuffled baseline. Second, the off-diagonal entries
+19
+Preprint
+Table 6: Distributional metrics and statistical uncertainty on MJHQ-30K, computed on the same
+generated image sets used in Table 1. KID is in ×103 scale and brackets denote 95% paired bootstrap
+intervals. A ∆ interval lying entirely below zero indicates an improvement supported by the sample.
+Model
+Method
+FID↓
+∆FID 95% CI
+KID↓
+FLUX.1-dev
+(SVDQuant W3A4)
+FP
+Quantized
+Q-Drift
+20.68
+24.14
+24.06
+–
+–
+[−0.30, 0.09]
+3.44
+5.67
+5.59
+FLUX.1-schnell
+(SVDQuant W3A4)
+FP
+Quantized
+Q-Drift
+19.18
+23.10
+22.13
+–
+–
+[−1.18, −0.84]
+2.66
+5.03
+4.52
+SDXL
+(SVDQuant W3A4)
+FP
+Quantized
+Q-Drift
+17.20
+31.73
+30.69
+–
+–
+[−1.38, −0.70]
+1.49
+9.36
+8.65
+SDXL-Turbo
+(SVDQuant W3A4)
+FP
+Quantized
+Q-Drift
+24.77
+29.17
+27.64
+–
+–
+[−1.83, −1.24]
+6.76
+8.75
+7.80
+SDXL-Turbo
+(MixDQ W4A8)
+FP
+Quantized
+Q-Drift
+24.77
+28.37
+27.38
+–
+–
+[−1.49, −0.50]
+6.76
+8.32
+7.86
+PixArt-Σ
+(SVDQuant W3A4)
+FP
+Quantized
+Q-Drift
+16.52
+48.85
+44.06
+–
+–
+[−5.24, −4.26]
+1.86
+17.47
+14.47
+Sana
+(SVDQuant W3A4)
+FP
+Quantized
+Q-Drift
+15.98
+17.32
+16.54
+–
+–
+[−0.96, −0.57]
+1.51
+2.07
+1.71
+(t)
+of Σ∆∆ exhibit non-negligible dependence at the earliest, highest-noise timestep, while the gap to
+the shuffled baseline becomes much smaller at later timesteps. Therefore, the diagonal covariance
+model should be viewed as a calibration-friendly approximation rather than an exact description.
+E
+D ISTRIBUTIONAL M ETRICS AND S TATISTICAL U NCERTAINTY
+FID is a point estimate computed on a finite sample, so a raw FID gap does not by itself show
+that one sampler produces a closer distribution than another. Table 6 therefore reports two further
+quantities alongside FID.
+The first is KID, an unbiased estimator of squared polynomial-kernel MMD (Bińkowski et al., 2018),
+which provides an additional measure of distributional fidelity. Its expectation is independent of
+sample size, although its sampling variability depends on it. We compute KID from 100 random
+subsets of 1,000 images and report it in ×103 scale.
+The second is a paired 95% percentile bootstrap interval for ∆FID = FID(Q-Drift) −
+FID(Quantized). We use 1,000 resamples, sharing the sampled indices of aligned generated images between the two methods and using a common resampled reference set within each replicate.
+The interval endpoints are the 2.5th and 97.5th percentiles of the bootstrap differences. Pairing retains the dependence between the two FID estimates, but does not guarantee cancellation of their
+finite-sample biases.
+Q-Drift lowers KID in every setting. Six of the seven ∆FID intervals lie entirely below zero; the
+exception is FLUX.1-dev, whose FID gain is the smallest of all settings and is not resolved at this
+sample size. No interval in the table lies above zero.
+20
+Preprint
+F
+P ROMPTS FOR THE Q UALITATIVE V ISUAL C OMPARISONS
+The prompts corresponding to the five rows in Fig. 1 are listed below in row order.
+Row 1: “pingüino con auriculares puestos subiendo las aletas en la piscina del hotel monge tibetano
+poniendole unos auriculares a un tigre blanco ultra realistic 3d photo v5.”
+Row 2: “Futuristic Lace dress, Fashion Concept, led lights. Sexy attractive pose. Hotpants. Beautiful, cinematic lighting, 8K, sharp details. Crystal clear feel, High quality, Fineart print, HQ. Tron
+vibes. Futuristic background. colourful. Hypermaximalist, hyperdetailed, awardwinning fashion
+photography, professional colour grading, clean sharp focus. Clean details.”
+Row 3: “a moment in time of a stunning, cute couple, grinding on each other.”
+Row 4: “wellbuilt, beefy, stout, heavyset, mature man, wide shot, Realistic editorial photography
+session featuring a stocky very handsome in his fourties with light brown hair and fair skin, handsome, attractive, interesting background, art by Jean Baptiste Monge, Lisa frank, Boris Vallejo, shot
+photography by Wes Anderson, Nikon Photography Symmetrical Frontal Portrait, High Definition,
+8K, 200mm.”
+Row 5: “an image of a shop owner for a sustainable business.”
+21

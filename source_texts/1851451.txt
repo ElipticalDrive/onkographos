@@ -1,0 +1,195 @@
+Based in Munich, our engineers & laboratory helps you to develop your product from the first idea to certification & production.
+
+How to use bindless texture arrays in Vulkan with VK_EXT_descriptor_indexing | TechOverflow
+TechOverflow
+Example: VulkanExamples/p37_bindless
+Post 37 in the series (post 1: surface,
+post 26: texture arrays).
+The texture-array post
+put 4 textures in one sampler2D tex[4] binding and selected them
+with a push-constant index — the same value for every fragment of
+a draw (“dynamically uniform”). That is core Vulkan and needs no
+extension. What it cannot do: pick a different texture per fragment,
+or grow the array without recompiling the shader.
+VK_EXT_descriptor_indexing removes both limits. This post builds
+the full bindless setup: a runtime-sized sampler2D tex[]
+binding whose actual size is chosen at descriptor-set allocation,
+whose entries may be partially unbound, and which may be
+updated while the GPU is drawing (eUpdateAfterBind). The demo
+renders a fullscreen triangle and lets every fragment pick its
+texture from vUV — four solid-color textures painted as a 2×2 grid
+by a single draw(3).
+The features you actually need
+VK_EXT_descriptor_indexing is a kitchen-sink extension; the
+meaningful subset for bindless textures is:
+Feature bitEnables
+shaderSampledImageArrayNonUniformIndexingtex[i] where i differs between fragments of a draw
+runtimeDescriptorArrayunsized sampler2D tex[] in GLSL
+descriptorBindingVariableDescriptorCountallocate this set’s array smaller than the layout’s upper bound
+descriptorBindingPartiallyBoundarray elements may be left unwritten (only sampled indices must be valid)
+descriptorBindingSampledImageUpdateAfterBindupdate the set while command buffers referencing it are in flight
+All of them live in VkPhysicalDeviceDescriptorIndexingFeatures,
+chained into device creation (it is a Vulkan 1.2 feature struct — you
+can also enable the equivalent members on
+VkPhysicalDeviceVulkan12Features directly; keeping the EXT struct
+makes the intent clearer):
+main.cpp (excerpt)
+Copy
+Download
+```
+vk::PhysicalDeviceDescriptorIndexingFeatures di{};
+di.setShaderSampledImageArrayNonUniformIndexing(VK_TRUE)
+    .setRuntimeDescriptorArray(VK_TRUE)
+    .setDescriptorBindingPartiallyBound(VK_TRUE)
+    .setDescriptorBindingVariableDescriptorCount(VK_TRUE)
+    .setDescriptorBindingSampledImageUpdateAfterBind(VK_TRUE);
+vk::PhysicalDeviceVulkan12Features f12{};
+f12.setPNext(&di);
+vk.createDevice({}, &f12);
+```
+The GLSL side
+s.frag (excerpt)
+Copy
+Download
+```
+#extension GL_EXT_nonuniform_qualifier : require
+layout(binding = 0) uniform sampler2D tex[];   // UNSIZED array
+
+int idx = int(vUV.x > 0.5) + 2 * int(vUV.y > 0.5);
+outColor = texture(tex[nonuniformEXT(idx)], fract(vUV * 8.0));
+```
+tex[] without a size is only legal because
+runtimeDescriptorArray is enabled — the set’s allocation decides
+the real bound. nonuniformEXT(idx) tells the compiler the index
+may diverge; on hardware with per-lane descriptor loads this avoids
+the compiler forcing a scalar/ESGPR path (or silently producing
+wrong results — with shaderSampledImageArrayNonUniformIndexing
+off, divergent indexing is undefined).
+The descriptor set
+Three changes versus a normal combined-sampler binding:
+main.cpp (excerpt)
+Copy
+Download
+```
+const uint32_t kTexCount = 4;
+vk::DescriptorSetLayoutBinding binding{
+    0, vk::DescriptorType::eCombinedImageSampler,
+    kTexCount,  // upper bound of the runtime array
+    vk::ShaderStageFlagBits::eFragment};
+
+// 1. per-BINDING flags via an extra create-info struct
+vk::DescriptorBindingFlags bflags =
+    vk::DescriptorBindingFlagBits::ePartiallyBound |
+    vk::DescriptorBindingFlagBits::eVariableDescriptorCount |
+    vk::DescriptorBindingFlagBits::eUpdateAfterBind;
+vk::DescriptorSetLayoutBindingFlagsCreateInfo bfci{};
+bfci.setBindingFlags(bflags);
+vk::DescriptorSetLayoutCreateInfo dslci{};
+dslci.setBindings(binding)
+    .setFlags(vk::DescriptorSetLayoutCreateFlagBits::
+                  eUpdateAfterBindPool)   // 2. on the layout
+    .setPNext(&bfci);
+
+// 3. the pool also needs eUpdateAfterBind
+auto dpool = vk.device->createDescriptorPoolUnique(
+    {{vk::DescriptorPoolCreateFlagBits::eUpdateAfterBind |
+      vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet},
+     1, ps});
+
+// and the ALLOCATION decides the array's real size:
+uint32_t varCount = kTexCount;
+vk::DescriptorSetVariableDescriptorCountAllocateInfo vdai{};
+vdai.setDescriptorCounts(varCount);
+vk::DescriptorSetAllocateInfo dsai{};
+dsai.setDescriptorPool(dpool.get())
+    .setSetLayouts(dslH)
+    .setPNext(&vdai);
+```
+The three eUpdateAfterBind bits must all agree (binding, layout
+flag, pool flag) — miss one and validation or the driver complains.
+eVariableDescriptorCount must be on the last binding of the
+layout and only it gets a variableDescriptorCount at allocate
+time.
+Rendering
+Nothing special — bind the set, draw once:
+main.cpp (excerpt)
+Copy
+Download
+```
+c.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
+                     layout.get(), 0, dsets[0].get(), {});
+c.draw(3, 1, 0, 0);   // ONE draw, 4 textures
+```
+The fragment shader’s idx comes from vUV, so the top-left
+quadrant samples tex[0] (red), top-right tex[1] (green),
+bottom-left tex[2] (blue), bottom-right tex[3] (white) — all in
+the same invocation of the same draw call.
+Check
+check.py
+Copy
+Download
+```
+# SPDX-License-Identifier: CC0-1.0
+import re, subprocess, sys
+
+subprocess.run(["./app", "--headless", "out.ppm"], check=True,
+               capture_output=True)
+d = open("out.ppm", "rb").read()
+m = re.match(rb"P6\s+(\d+)\s+(\d+)\s+(\d+)\s", d)
+w, h = int(m.group(1)), int(m.group(2))
+px = d[m.end():m.end() + w * h * 3]
+
+def P(x, y):
+    i = (y * w + x) * 3
+    return px[i], px[i + 1], px[i + 2]
+
+# one fullscreen draw; fragment picks tex idx per quadrant:
+# top-left=R, top-right=G, bottom-left=B, bottom-right=W
+assert P(w // 4, h // 4) == (255, 51, 51), P(w // 4, h // 4)
+assert P(3 * w // 4, h // 4) == (51, 255, 51), P(3 * w // 4, h // 4)
+assert P(w // 4, 3 * h // 4) == (51, 51, 255), P(w // 4, 3 * h // 4)
+assert P(3 * w // 4, 3 * h // 4) == (255, 255, 255), \
+    P(3 * w // 4, 3 * h // 4)
+print("OK: 4 quadrant colors from 1 draw via per-fragment index")
+```
+example.sh
+Copy
+Download
+```
+$ python3 check.py
+OK: 4 quadrant colors from 1 draw via per-fragment index
+```
+How NOT to use it
+Don’t put the variable-count binding anywhere but last — the
+spec requires eVariableDescriptorCount on the highest-numbered
+binding; anywhere else is a validation error.
+Don’t sample unwritten elements — ePartiallyBound makes
+unwritten slots legal to exist, not to sample. The index must
+only ever hit written descriptors; “I’ll fill slot 7 later” and
+then drawing with idx=7 is undefined.
+eUpdateAfterBind is not free synchronization — updating a
+set while the GPU samples it is legal only if you synchronize
+the update against the submission that reads it (host write →
+vkQueueSubmit ordering, or a fence). The flag lifts the
+“descriptor set must not be written while pending” rule, not the
+memory ordering.
+Bindless ≠ no descriptor management — you still update the
+set; the win is that draw calls stop needing per-material sets.
+A common pattern is one giant texture[] + a push-constant or
+SSBO index per draw — which is exactly what this post’s
+per-fragment index generalizes.
+Result
+All source code in this series is released under CC0 1.0
+Universal (CC0-1.0) — public domain dedication, no attribution
+required.
+Check out similar posts by category:
+C++ Vulkan
+Related posts
+How to decode lossy WebP in Vulkan compute shaders — VP8 arithmetic coding, inverse DCT, intra prediction and loop filtering
+2026-12-19
+How to decode lossless WebP in a Vulkan compute shader — VP8L Huffman, LZ77 and inverse transforms
+2026-12-18
+How to decode JPEGs without restart markers on the GPU — survey pass, scaled IDCT, crop, EXIF
+2026-11-03
+If this post helped you, please consider buying me a coffee or donating via PayPal to support research & publishing of new posts on TechOverflow
+Buy me a coffee

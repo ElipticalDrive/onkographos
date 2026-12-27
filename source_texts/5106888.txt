@@ -1,0 +1,102 @@
+GOAT H1: Halo: Combat Evolved ported from its decompilation to macOS, Windows, Linux, Android and VR - rt2 speed: the bounce on a ray-tracing pipeline with SER; radiance cache entries sector-aligned by erincena · Pull Request #1640 · OpenH1/goath1
+
+rt2 speed: the bounce on a ray-tracing pipeline with SER; radiance cache entries sector-aligned by erincena · Pull Request #1640 · OpenH1/goath1 · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+erincena
+commented
+Dec 1, 2026
+Copy link
+Copy Markdown
+Collaborator
+Two render-side speed changes for the passes that are divergence-bound and bandwidth-bound. Neither changes a result: the same samples, the same values, only the threads' order and the cache's word layout move.
+1. The bounce as a ray-tracing pipeline with SER (pilot, one pass)
+SER (thread reordering) only exists in raygen shaders, so the bounce kernel now also builds as a raygen shader (e1_indirect_bounce.rgen: e1.frag with LT_INDIRECT LT_PART_BOUNCE LT_RAYGEN, the same main). In trace(), after the hit is known and before it is shaded (material evaluation, cache lookup, narrow suns' rays), reorderThreadNV(hint, 16) regroups the warp's threads by what they hit: 0 a miss, 1 a hit without attributes, else 2 + the hit's material. The committed hit is read out of the ray query first (Committed, hit_committed), so no ray query is live across the reorder. The fragment kernels compile to the same thing they did, since material_hit_cone and hit_surface take the captured values and the ray-query hit_surface is a wrapper.
+Device: enabled only where the device has VK_KHR_ray_tracing_pipeline and VK_NV_ray_tracing_invocation_reorder, reports REORDER (not just accepting the hint) and has storage writes without a format. Everywhere else (AMD, MoltenVK, older drivers) nothing changes: no new extensions, stage flags or image usage. HALO_VULKAN_NO_REORDER=1 turns it off on the 4090 for an A/B in the same build.
+xgpu_vulkan_trace (xgpu_vulkan.c): binds the draws' own sets 0-4 (their layouts get the raygen stage on such devices), set 5 for the outputs as storage images and a push constant for the rectangle's origin, then runs vkCmdTraceRaysKHR outside the passes (xgpu_vulkan_outside_begin/_end, as FSR and DLSS work). The shader binding table holds the raygen group alone. Miss, hit and callable are empty because the kernel's rays are ray queries.
+The pipeline is built on its own thread the first time it is asked for. Until it is ready (or if it fails), the bounce is drawn exactly as before. Under HALO_FRAME_TIME it is built and waited for, so deterministic runs never switch paths mid-run. A reload (workbench hot-loaded kernels) builds the new module's pipeline the same way.
+The bounce's outputs per mode match indirect_pipeline: target, plus second (history or guide, or ReSTIR's second texel) and third (guide after the history) where the flags have them. The bounce's images get STORAGE usage on such devices. The interlock's uncompressed rule still applies only to the interlocked targets.
+Timing: the bounce now shows up as outside-pass work in the replay cost, not as an INDIRECT draw. Frame totals include it.
+2. Radiance cache entries laid out for the lookups (bandwidth)
+Every lookup (cache_query_all, cache_volume: the bounce's, reflections', grid's and update's hits) reads the counts, the centroid and the resolved and lit layers of up to 50 entries. At 65 words an entry started anywhere in a 32-byte sector, and those reads were two runs (words 0-15 and 52-56), about 4.4 sectors per entry. Now an entry is 72 words (9 sectors, sector-aligned) and those fields are words 0-20: exactly 3 sectors, and 1 for an entry rejected by its count. The resolve's own words sit in sector 3 and the sums after that. No word changes format. The buffer grows from 138 to 153 MB. tools/test_rt2_cache_layout.py now also checks the alignment and that the lookups' fields fit in the first three sectors.
+Packing more to fp16 was checked and left out on purpose. The cache's resolved and lit layers are already halves. The DI reservoirs (row*32+M, xi, W) need an exact integer up to 2^24 and an unbounded W, so fp16 would clamp. The bounce, history and ReSTIR targets carry codes (1 + hash + 1024*pixel + 8192*count) that need fp32 to stay exact. Moving xi to unorm16 would still need 3 words, so it saves nothing (there is no 12-byte target format).
+Checks
+goat-rig @omarchy build: clean, no new warnings.
+python3 tools/vulkan_lt_shaders.py --check: 29 kernels compile and pass spirv-val (the raygen kernel needs RayTracingKHR, RayQueryKHR, ShaderInvocationReorderNV and StorageImageWriteWithoutFormat).
+pytest test_vulkan_passes.py, test_rt2_cache_layout.py, test_rt2_light_colour.py, test_vulkan_startup.py: all pass except test_physical_device_enumeration, which fails the same way on master. It builds physical_choose against a stub VkPhysicalDeviceProperties without vendorID/driverVersion, code this PR does not touch.
+No GPU runs (code-first lane). The combined end test should look at: picture against master (same samples, so within noise), the bounce's cost with and without HALO_VULKAN_NO_REORDER=1, and the log line ray-tracing pipelines with reordering: the bounce a raygen kernel.
+If the pilot pays, the reflections (LT_PART_SPECULAR) and the cache update follow the same way: one more kernel entry and an indirect_bounce-style dispatch.
+erin.cena
+added 3 commits
+December 1, 2026 18:33
+Radiance cache entries laid out for the lookups: 72 words, sector-ali…
+…
+9ee05b6
+```
+…gned, the read fields in the first three sectors
+
+Each entry now starts a 32-byte sector and everything cache_query_all and
+cache_volume read of it (counts, centroid, resolved and lit layers) lies in
+its first three sectors; a rejected entry costs one. At 65 words those reads
+were two runs at any alignment, about 4.4 sectors an entry. No word changes
+format; the buffer grows from 138 to 153 MB.
+```
+The bounce as a ray-tracing pipeline's raygen kernel, its threads reo…
+…
+0a26db5
+```
+…rdered by their hits (SER)
+
+Where the device has VK_KHR_ray_tracing_pipeline and
+VK_NV_ray_tracing_invocation_reorder (and reorders, not only takes the hint),
+the bounce's kernel runs as a raygen shader: the same main (lt/indirect.glsl's
+LT_RAYGEN, e1_indirect_bounce.rgen), its outputs stored into the draw's
+targets as storage images, and in trace() reorderThreadNV by the hit's
+material (0 a miss, 1 no attributes, else 2 + material) between the hit and
+its shading (material evaluation, cache lookup, narrow suns' rays). The
+committed hit is read out of the ray query first (Committed), so no query is
+live across the reorder.
+
+xgpu_vulkan_trace binds the draws' own sets (raygen stage added to their
+layouts on such devices) plus set 5 for the outputs, outside the passes. The
+pipeline is made on a thread of its own (waited for under HALO_FRAME_TIME);
+until then, and on every other device, the bounce is the draw as before.
+HALO_VULKAN_NO_REORDER turns it off.
+```
+Light transport: indirect_inputs hands its control words back through…
+…
+c4eb93a
+```
+… a parameter (#1643's work note reads them), copied by their count: sizeof of an array parameter is a pointer's, which in the two together dropped the mode and cache flags from the uniforms (the world near-black)
+```
+erincena
+merged commit 7464191
+into
+master
+Dec 2, 2026
+erincena
+mentioned this pull request
+Dec 2, 2026
+Build: one pinned glslang for the light-transport kernels
+#1667
+Merged
+startupfoundry
+deleted the
+rt-speed-ser-bandwidth
+branch
+December 4, 2026 16:53
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

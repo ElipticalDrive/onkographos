@@ -1,0 +1,133 @@
+--- v028.md
++++ v029.md
+@@ -81,46 +81,34 @@
+ ```python
+ import math
++import torch
+ 
+-def mse_loss(pred, target):
+-    return sum((p - t) ** 2 for p, t in zip(pred, target)) / len(pred)
++def volume_render_ray(ray_o, ray_d, model, near, far, num_samples):
++    """Compute color and depth for a single ray using the volume rendering integral."""
++    ts = torch.linspace(near, far, num_samples)
++    ds = ts[1:] - ts[:-1]
++    sigmas = model.density(ray_o + ts.unsqueeze(1) * ray_d.unsqueeze(0))
++    alphas = 1.0 - torch.exp(-sigmas * ds)
++    Ts = torch.cumprod(torch.cat([torch.ones_like(alphas[:, :1]), 1.0 - alphas + 1e-10], dim=1)[:, :-1], dim=1)
++    weights = alphas * Ts
++    colors = torch.sum(weights.unsqueeze(-1) * model.color(ray_o + ts.unsqueeze(1) * ray_d.unsqueeze(0)), dim=1)
++    depth = torch.sum(weights * ts, dim=1)
++    return colors, depth
+ 
+ def adam_step(params, grads, lr, t, beta1=0.9, beta2=0.999, eps=1e-8):
++    """Update parameters in-place using Adam optimizer."""
+     for p, g in zip(params, grads):
+         if not hasattr(p, 'm'):
+-            p.m = [0.0] * len(p)
+-            p.v = [0.0] * len(p)
+-        p.m = [beta1 * pm + (1 - beta1) * gv for pm, gv in zip(p.m, g)]
+-        p.v = [beta2 * pv + (1 - beta2) * (gv ** 2) for pv, gv in zip(p.v, g)]
+-        m_hat = [m / (1 - beta1 ** t) for m in p.m]
+-        v_hat = [v / (1 - beta2 ** t) for v in p.v]
+-        p = [pm - lr * mh / (math.sqrt(vh) + eps) for pm, mh, vh in zip(p, m_hat, v_hat)]
+-
+-def render_view(model, cam_idx):
+-    # Computes volume rendering integral for camera cam_idx
+-    # Returns (color_image, fine_depth, coarse_depth)
+-    pass
+-
+-def transfer_mask(user_mask, user_view_idx, views):
+-    # Propagates user_mask to views using video object segmentation (STCN)
+-    pass
+-
+-def inpaint_2d(image, mask):
+-    # Fills masked region using 2D inpainting (MST network)
+-    pass
+-
+-def complete_depth(depth, mask, color):
+-    # Fills masked region using depth completion (Fast Bilateral Solver)
+-    pass
++            p.m = torch.zeros_like(p)
++            p.v = torch.zeros_like(p)
++        p.m.mul_(beta1).add_(g, alpha=1 - beta1)
++        p.v.mul_(beta2).addcmul_(g, g, value=1 - beta2)
++        m_hat = p.m / (1 - beta1 ** t)
++        v_hat = p.v / (1 - beta2 ** t)
++        p.addcdiv_(m_hat, v_hat.sqrt().add(eps), value=-lr)
+ 
+ def nerf_in_inpainting(nerf_model, user_view_idx, user_mask, trajectory_indices, epochs=50000, lr=0.0001):
+-    # Initialize optimizer state
+-    for param in nerf_model.parameters():
+-        param.m = [0.0] * len(param)
+-        param.v = [0.0] * len(param)
+-    step_count = 0
+-
+-    # Precompute guiding materials
+-    initial_images = [render_view(nerf_model, idx)[0] for idx in trajectory_indices]
+-    initial_depths = [render_view(nerf_model, idx)[1] for idx in trajectory_indices]
++    # Precompute guiding materials using external methods [S1, unofficial]
++    initial_images = [render_view(nerf_model, idx) for idx in trajectory_indices]
++    initial_depths = [render_depth(nerf_model, idx) for idx in trajectory_indices]
+     transferred_masks = transfer_mask(user_mask, user_view_idx, trajectory_indices)
+     guiding_colors = [inpaint_2d(initial_images[i], transferred_masks[i]) for i in range(len(trajectory_indices))]
+@@ -130,30 +118,37 @@
+     O_out = trajectory_indices
+ 
++    # Initialize Adam states [G]
++    for param in nerf_model.parameters():
++        param.m = torch.zeros_like(param)
++        param.v = torch.zeros_like(param)
++
++    step_count = 0
+     for _ in range(epochs):
+         step_count += 1
+         total_loss = 0.0
+-        grads = []
++        nerf_model.zero_grad()
+ 
+-        # L_all_color
+-        rendered_user = render_view(nerf_model, user_view_idx)[0]
++        # L_all_color on user view
++        rendered_user = render_view(nerf_model, user_view_idx)
+         target_user = guiding_colors[0]
+-        total_loss += mse_loss(rendered_user, target_user)
++        total_loss += torch.sum((rendered_user - target_user) ** 2)
+ 
+-        # L_out_color
++        # L_out_color on outside views
+         for idx in O_out:
+-            rendered = render_view(nerf_model, idx)[0]
++            rendered = render_view(nerf_model, idx)
+             target = guiding_colors[trajectory_indices.index(idx)]
+             mask = transferred_masks[trajectory_indices.index(idx)]
+-            diff = [(r - t) * m for r, t, m in zip(rendered, target, mask)]
+-            total_loss += mse_loss(diff, [0.0] * len(diff))
++            diff = (rendered - target) * mask
++            total_loss += torch.sum(diff ** 2)
+ 
+-        # L_depth
++        # L_depth on outside views
+         for idx in O_out:
+-            fine_d, coarse_d = render_view(nerf_model, idx)[1], render_view(nerf_model, idx)[2]
++            fine_d = render_depth(nerf_model, idx, fine=True)
++            coarse_d = render_depth(nerf_model, idx, fine=False)
+             target_d = guiding_depths[trajectory_indices.index(idx)]
+-            total_loss += mse_loss(fine_d, target_d) + mse_loss(coarse_d, target_d)
++            total_loss += torch.sum((fine_d - target_d) ** 2) + torch.sum((coarse_d - target_d) ** 2)
+ 
+-        grads = [p.grad for p in nerf_model.parameters()]
+-        adam_step(nerf_model.parameters(), grads, lr, step_count)
++        total_loss.backward()
++        adam_step(list(nerf_model.parameters()), [p.grad for p in nerf_model.parameters()], lr, step_count)
+ 
+     return nerf_model
+@@ -175,7 +170,7 @@
+ *   **Memory Complexity:** Depends on the batch size (4,096 rays) and the number of sample points (64 coarse, 128 fine) [S1, unofficial].
+ *   **Strengths:** No category-specific training data or procedure required; generates visually plausible inpainted results resembling ground truth in different views; corrects geometry via depth guidance [S1, unofficial].
+-*   **Limitations:** Relies on the quality of 2D inpainting and depth completion priors; struggles if 2D inpainting results are perceptually inconsistent; may not handle large holes with high color/texture variance as well as other methods [S1, unofficial].
++*   **Limitations:** Relies on the quality of 2D inpainting and depth completion priors; once there are appearances or geometries artifacts in the initial guidance materials, the optimized NeRF might output undesired or incorrect results [S1, unofficial].
+ *   **When to use:** When removing unwanted objects from a pre-trained NeRF without access to category-specific data or the ability to retrain the NeRF from scratch [S1, unofficial].
+-*   **When not to use:** When high-fidelity texture synthesis in large masked regions is required and 2D priors are insufficient; when view consistency is critical and 2D inpainting introduces significant artifacts [S1, unofficial][S2].
++*   **When not to use:** When the initial 2D inpainting or depth completion guidance contains severe artifacts that propagate into the 3D scene [S1, unofficial].
+ 
+ ## Background

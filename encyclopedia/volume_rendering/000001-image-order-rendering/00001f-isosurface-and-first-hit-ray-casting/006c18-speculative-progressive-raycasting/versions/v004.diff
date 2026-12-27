@@ -1,0 +1,166 @@
+--- v003.md
++++ v004.md
+@@ -43,5 +43,5 @@
+ 
+     3.1. **Macrocell Grid Traversal:**
+-    *   For each active ray, traverse the coarse grid using the Amanatides and Woo algorithm [S1].
++    *   Traverse the two-level macrocell grids using a standard slab-based traversal algorithm [S1].
+     *   Skip coarse cells where $\tau \notin [v_{min}, v_{max}]$ [S1].
+     *   Upon entering a coarse cell containing $\tau$, traverse the $4^3$ fine grid blocks within it [S1].
+@@ -72,5 +72,5 @@
+     *   Launch the block raycasting kernel. Each block processes its assigned rays to find ray-isosurface intersections [S1].
+     *   **Speculation:** To fill open compute slots left by terminated rays, traverse additional blocks speculatively along active rays [S1]. A global speculation count determines how many extra blocks to test per active ray [S1]. This increases GPU utilization and accelerates rendering completion [S1].
+-    *   If a ray intersects the isosurface within the block, mark it as terminated [S1]. Refine the intersection position if necessary (standard isosurface refinement) [G].
++    *   If a ray intersects the isosurface within the block, mark it as terminated [S1]. Refine the intersection position using linear interpolation or binary search to reduce discretization artifacts [G].
+ 
+     3.6. **Completion Check:**
+@@ -83,30 +83,35 @@
+ ```python
+ # Global State
+-zfp_data: Buffer # ZFP compressed volume
+-macrocell_grid: Grid # Two-level grid with value ranges
+-lru_cache: Cache # GPU-driven LRU cache for decompressed 4^3 blocks
+-ray_data: Buffer # 16 bytes/ray: direction, t_entry
+-iterator_state: Buffer # 32 bytes/ray: t_max, coarse_id, fine_id
+-rbid_buffer: Buffer # UINT, block ID or UINT_MAX
+-is_terminated: Buffer # Boolean, per ray
+-W, H: int # Image dimensions
+-
+-def init(volume_data, camera, isovalue):
+-    zfp_data = upload_volume_to_gpu(volume_data) # [G] Standard GPU memory upload
+-    macrocell_grid = build_two_level_grid(zfp_data) # [G] Construct coarse (16^3) and fine (4^3) grids
+-    lru_cache = Cache() # [G] Initialize LRU cache
++zfp_data = None  # ZFP compressed volume buffer
++macrocell_grid = None  # Two-level grid with value ranges
++lru_cache = {}  # GPU-driven LRU cache for decompressed 4^3 blocks
++ray_data = []  # List of dicts: {'direction': (x,y,z), 't_entry': float}
++iterator_state = []  # List of dicts: {'t_max': float, 'coarse_id': int, 'fine_id': int}
++rbid_buffer = []  # UINT array, block ID or UINT_MAX
++is_terminated = []  # Boolean array, per ray
++W, H = 0, 0  # Image dimensions
++UINT_MAX = 2**32 - 1
++
++def init(volume_data, camera):
++    global zfp_data, macrocell_grid, lru_cache, ray_data, iterator_state, rbid_buffer, is_terminated, W, H
++    zfp_data = upload_volume_to_gpu(volume_data)  # [G] Standard GPU memory upload
++    macrocell_grid = build_two_level_grid(zfp_data)  # [G] Construct coarse (16^3) and fine (4^3) grids
++    lru_cache = {}
+     ray_data = compute_initial_rays(camera)
+-    is_terminated = [False] * (W * H)
+-    for i in range(W * H):
+-        iterator_state[i].t_max = ray_data[i].t_entry
+-        iterator_state[i].coarse_id = 0
+-        iterator_state[i].fine_id = 0
++    W, H = len(ray_data), len(ray_data[0]) if ray_data else (0, 0)
++    num_rays = W * H
++    ray_data = ray_data[:num_rays]
++    iterator_state = [{'t_max': 0.0, 'coarse_id': 0, 'fine_id': 0} for _ in range(num_rays)]
++    rbid_buffer = [UINT_MAX] * num_rays
++    is_terminated = [False] * num_rays
++    for i in range(num_rays):
++        iterator_state[i]['t_max'] = ray_data[i]['t_entry']
+ 
+ def compute_initial_rays(camera):
+     rays = []
+     for pixel_id in range(W * H):
+-        ray = compute_ray_from_pixel(camera, pixel_id) # [G] Rasterize backfaces, compute direction and t_entry
++        ray = compute_ray_from_pixel(camera, pixel_id)  # [G] Rasterize backfaces, compute direction and t_entry
+         if ray.intersects_volume():
+-            rays.append({'direction': ray.direction, 't_entry': ray.t_min, 'id': pixel_id})
++            rays.append({'direction': ray.direction, 't_entry': ray.t_min})
+         else:
+             is_terminated[pixel_id] = True
+@@ -125,5 +130,5 @@
+                 if bid != UINT_MAX:
+                     visible_blocks.add(bid)
+-                    # [G] Standard neighbor lookup for +x, +y, +z
++                    # [G] Standard neighbor lookup for +x, +y, +z directions
+                     active_blocks.add(bid + 1)
+                     active_blocks.add(bid + W_block)
+@@ -133,9 +138,8 @@
+         
+         for bid in all_blocks:
+-            if not lru_cache.contains(bid):
+-                decompressed = decompress_zfp(zfp_data, bid) # [G] WebGPU port of ZFP decompressor
+-                lru_cache.insert(bid, decompressed)
+-        
+-        # [G] Stream compaction and parallel sort to group rays by block
++            if bid not in lru_cache:
++                decompressed = decompress_zfp(zfp_data, bid)  # [G] WebGPU port of ZFP decompressor
++                lru_cache[bid] = decompressed
++        
+         block_rays = {}
+         for i in range(W * H):
+@@ -148,7 +152,6 @@
+         execute_block_raycasting_kernel(block_rays, speculation_count, isovalue)
+         
+-        # [G] Compute remaining active rays
+-        is_terminated = [ray is None or ray.intersected for ray in ray_data]
+-        display_image() # [G] Display current image
++        is_terminated = [ray is None or ray.get('intersected', False) for ray in ray_data]
++        display_image()  # [G] Display current image
+ 
+ def traverse_grid(isovalue):
+@@ -158,27 +161,25 @@
+         
+         state = iterator_state[i]
+-        ray_dir = ray_data[i].direction
+-        t_current = state.t_max
+-        
+-        coarse_id = state.coarse_id
++        ray_dir = ray_data[i]['direction']
++        t_current = state['t_max']
++        
++        coarse_id = state['coarse_id']
+         while coarse_id is not None:
+             coarse_cell = macrocell_grid.coarse[coarse_id]
+             if isovalue not in coarse_cell.value_range:
+-                # [G] Amanatides & Woo step: advance coarse_id along ray_dir, update t_current
+-                coarse_id = next_coarse_cell(coarse_id, ray_dir, t_current)
++                coarse_id = next_coarse_cell(coarse_id, ray_dir, t_current)  # [G] Amanatides & Woo step
+                 continue
+             
+-            fine_id = state.fine_id
++            fine_id = state['fine_id']
+             while fine_id is not None:
+                 fine_block = macrocell_grid.fine[fine_id]
+                 if isovalue not in fine_block.value_range:
+-                    # [G] Amanatides & Woo step: advance fine_id along ray_dir, update t_current
+-                    fine_id = next_fine_cell(fine_id, ray_dir, t_current)
++                    fine_id = next_fine_cell(fine_id, ray_dir, t_current)  # [G] Amanatides & Woo step
+                     continue
+                 
+                 rbid_buffer[i] = fine_block.id
+-                state.t_max = t_current
+-                state.coarse_id = coarse_id
+-                state.fine_id = fine_id
++                state['t_max'] = t_current
++                state['coarse_id'] = coarse_id
++                state['fine_id'] = fine_id
+                 break 
+             
+@@ -198,5 +199,5 @@
+                 continue
+             
+-            hit_t = intersect_isosurface(ray_data[ray_idx], decompressed_block, isovalue) # [G] Ray-isosurface intersection
++            hit_t = intersect_isosurface(ray_data[ray_idx], decompressed_block, isovalue)  # [G] Ray-isosurface intersection
+             
+             if hit_t is not None:
+@@ -204,8 +205,7 @@
+             else:
+                 for _ in range(speculation_count):
+-                    # [G] Speculative traversal along active ray
+-                    next_block_id = get_next_block_along_ray(ray_data[ray_idx])
++                    next_block_id = get_next_block_along_ray(ray_data[ray_idx])  # [G] Speculative traversal
+                     if next_block_id is not None:
+-                        next_decompressed = lru_cache.get_or_decompress(next_block_id)
++                        next_decompressed = lru_cache.get(next_block_id) or decompress_zfp(zfp_data, next_block_id)
+                         hit_t = intersect_isosurface(ray_data[ray_idx], next_decompressed, isovalue)
+                         if hit_t is not None:
+@@ -228,5 +228,5 @@
+ 
+ ## Background
+-The algorithm was proposed by Will Usher and Valerio Pascucci in 2023 [S1]. It addresses the memory constraints of lightweight end-user devices when visualizing massive datasets produced by modern simulations [S1]. It builds on prior work in ray-guided large volume rendering and implicit isosurface extraction, specifically improving upon the Brick Cache Memory Constrained (BCMC) algorithm by eliminating explicit triangle mesh storage and using a view-dependent wavefront traversal [S1]. The implementation targets WebGPU/WebAssembly environments for browser-based visualization [S1].
++The algorithm was introduced in 2023 [S1]. It addresses the memory constraints of lightweight end-user devices when visualizing massive datasets produced by modern simulations [S1]. It builds on prior work in ray-guided large volume rendering and implicit isosurface extraction, specifically improving upon the Brick Cache Memory Constrained (BCMC) algorithm by eliminating explicit triangle mesh storage and using a view-dependent wavefront traversal [S1]. The implementation targets WebGPU/WebAssembly environments for browser-based visualization [S1].
+ 
+ ## Sources

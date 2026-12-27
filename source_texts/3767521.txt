@@ -1,0 +1,117 @@
+I have started looking into this a little bit so I would like to discuss some things. First I will summarize my findings. NVIDIA's documentation is available here. Somewhat unfortunately the CUDA<->Vulkan interop layer is essentially the...
+
+Beamformer/Vulkan API · Issue #12 · tkh-ab/cuda_ultrasound_toolkit · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Beamformer/Vulkan API #12
+New issue
+Copy link
+New issue
+Copy link
+Open
+Open
+Beamformer/Vulkan API#12
+Copy link
+Description
+rnpnr
+opened on Apr 20, 2026
+Issue body actions
+I have started looking into this a little bit so I would like to discuss some things. First I will summarize my findings. NVIDIA's documentation is available here.
+Somewhat unfortunately the CUDA<->Vulkan interop layer is essentially the same as the OpenGL<->Vulkan interop layer. I had hoped for tighter integration but it is what it is. Most of the nastiness about the interop will be on the beamformer/toolkit consumer side. Here is the summary of how this interop works:
+Memory and Synchronization (Semaphore) Objects must be exported from vulkan and imported into CUDA
+Annoyingly, the interface for this is bifurcated between win32 and linux (I really don't understand why, a 64 bit handle would be sufficient in both).
+Before calling any CUDA kernels the semaphore must be waited on from CUDA (cudaWaitExternalSemaphoresAsync).
+Before any Vulkan kernels can run after the CUDA kernels have been submitted, the Vulkan code must wait on the semaphore.
+In the linked CUDA examples we only care about the _VK_TIMELINE_SEMAPHORE case. Exporting these was originally an NVIDIA extension so they are definitely supported on the devices we are running CUDA on. The reason we want to use a timeline semaphore is because we only need one to fully describe all relevant cases and because they can be waited on before they are signaled (specifically before submitting the work that will signal the semaphore).
+I haven't looked at the CUDA SDK yet by I assume cudaExternalMemory_t and cudaExternalSemaphore_t are just opaque 64 bit handles so I would propose that any toolkit function that is meant to be used from vulkan code be formulated like:
+```
+u64 run_cuda_code_on_vk_memory(u64 cuda_timeline_semaphore, u64 timeline_semaphore_wait_value,
+                               u64 cuda_memory, u64 offset, u64 size);
+```
+Where the return value is the value that the CUDA code will signal the semaphore with when its done. If the CUDA kernel needs input and output buffers just add another 3 parameters like the second line.
+As for where the cuda_timeline_semaphore and cuda_memory parameters come from I would say that the toolkit user should be responsible to manage them. The toolkit could provide a set of helper functions for importing them into CUDA, similar to the ones in the documentation, so that the toolkit user doesn't also need to link with, or otherwise open, libcuda.dll (or whatever it's called). But the toolkit shouldn't try to manage any of these handles itself.
+There is one thing that is a little confusing in the CUDA documentation and that is the section on mapping buffers onto imported memory. I think what it is trying to say poorly is that if you made multiple buffers as suballoctions of the VkDeviceMemory you need to use the same offset and size to get a specific buffer in CUDA (which should be obvious but IDK). Unfortunately I think it also means that the toolkit user should also hold onto the cudaPtr that was passed to cudaExternalMemoryGetMappedBuffer. To me it seems like they let too many vulkan annoyances leak into interop layer but I guess that is just how it is.
+So obviously I haven't mentioned anything about how the kernel parameters are passed or how multiple kernels can be batched (you don't really want to put Signal/Wait semaphore pairs everywhere if you don't have to) but I would like your thoughts on this sort of interface. I care a lot more about using this with your newer toolkit features rather than e.g. decoding which can be done just fine in Vulkan without any extra code.
+Activity
+tkh-ab commented on Apr 21, 2026
+tkh-ab
+on Apr 21, 2026
+Last edited by tkh-ab
+Owner
+More actions
+This seems workable, I'll need to review current memory bookkeeping but it'll be no problem adding a couple more things to track.
+As for the semaphore pattern, I don't see any issues with using them, though I'll need to write a bit with them first.
+I agree that the decoding isn't as important vs motion detection. But for the purposes of validating the interface decoding would probably be the easiest to test with and spot any performance bottlenecks with how we manage the barriers. How much work on the beamformer side would it be to wire decoding up first?
+I'll start working on this once I have my IUS abstracts straightened out, late this week or next.
+rnpnr commented on Apr 21, 2026
+rnpnr
+on Apr 21, 2026
+Author
+More actions
+I agree that the decoding isn't as important vs motion detection. But for the purposes of validating the interface decoding would probably be the easiest to test with and spot any performance bottlenecks with how we manage the barriers. How much work on the beamformer side would it be to wire decoding up first?
+I foresee a few issues but I need to handle them eventually anyways. Decoding might be a little bit more complex though. How about the Hilbert transform? It has very few parameters/considerations. To get started we need:
+Importing of Semaphore and Vulkan Memory into CUDA.
+A set of specifications for me to follow about how the memory is layed out and what the input and output data types are.
+These can be as flexible or rigid as you want. I have this code which will automatically insert extra reshaping/conversion if necessary.
+Agreement on how the input/output buffers are specified, how the semaphore values are communicated, and how errors are communicated.
+One issue with formulation I gave above is that it can't communicate error conditions since a semaphore value of (u64)-1 is just as valid as any other value. One possibility is to keep a boolean return value and to make the timeline semaphore value an in/out parameter.
+If you insist on Decoding we also need the following:
+Should the channel mapping be required or should the data be pre-assumed to be channel mapped?
+If you want to keep it then how does it get transferred?
+For a while I have been doing channel mapping on the CPU during upload so none of my beamforming core code even considers a channel mapping.
+I think originally you would do a conversion to float from int, I think I would rather you just make it a hard constraint that the data is already in float if that is what is required.
+This also raises the question on how does the CUDA decode handle Real vs Complex data? Since the Cooperative Matrix instructions do not support 2 component input I am splitting up I and Q portion before decoding when that is being used. I'm not sure if that is the same for yours as well. If it is I would suggest not allowing complex data as input and instead forcing the caller to pre-separate the components and then call the kernel as if there were twice as many samples.
+tkh-ab commented on Apr 21, 2026
+tkh-ab
+on Apr 21, 2026
+Owner
+More actions
+Hilbert transform works as well, let's do that. I'll figure out what I need on my side, but atm I support densely packed real floats and floats already spaced out for complex values
+rnpnr commented on Apr 21, 2026
+rnpnr
+on Apr 21, 2026
+Author
+More actions
+Ok here are a few other considerations since we obviously need to make some API changes:
+For Hilbert: I know you have to make a plan and that plan is fixed after creation. Do you think management of the plan's resources should be moved to the toolkit caller?
+Either way you may want to be more explicit about having the caller provide the dimensions for the plan.
+Does cuFFT support Float16 input (even if the output needs to be Float32)? I can't really tell from the cuFFT documentation.
+I think the library should have some builtin versioning and a way to query its version.
+This is two parts: a constant in the header for direct linking, and a function for querying the version at runtime.
+The beamformer is unlikely to ever directly link to the library so having the version be query-able will be nice for enabling and disabling things (features, workarounds) at runtime.
+As an aside I am kind of considering removing the explicit CUDA* from the beamformer's user API and instead make it into a internal detail. In that case there is a good chance I will just remove CUDADecode altogether because I can't really see it being useful when I can get very high performance with CooperativeMatrix universally.
+tkh-ab commented on Apr 21, 2026
+tkh-ab
+on Apr 21, 2026
+Owner
+More actions
+Do you think management of the plan's resources should be moved to the toolkit caller?
+Thats probably too much detail for them to manage, I dont want much awareness of the cuda stuff to leak out of the library. I will review how the dimensions are set up.
+Does cuFFT support Float16 input (even if the output needs to be Float32)?
+No, only f16, f32, f64, and bf16. I can add a conversion kernel but that will add more overhead and an extra read/write.
+I think the library should have some builtin versioning and a way to query its version
+I agree, will implement
+Sign up for free to join this conversation on GitHub. Already have an account? Sign in to comment
+Metadata
+Metadata
+Assignees
+No one assigned
+Labels
+No labels
+No labels
+Type
+No type
+Projects
+No projects
+Milestone
+No milestone
+Relationships
+None yet
+Development
+No branches or pull requests
+Issue actions
+Open in GitHub Copilot app
+You can’t perform that action at this time.

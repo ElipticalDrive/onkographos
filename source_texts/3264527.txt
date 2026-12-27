@@ -1,0 +1,145 @@
+Clouds were fading/dissolving in place during weather transitions instead of rolling off toward the horizon. Root cause: `GetCloudPlaneUV()` projected sky rays onto a flat plane, causing infinite UV stretch at the horizon and making `_CloudDissolveOffset` behave as a 2D texture slide rather than a 3D directional shift.
+
+## Approach
+
+Replace flat-plane UV projection with a sphere-shell intersection. Each pixel's view ray hits a spherical dome at a configurable altitude; the 3D intersection point becomes the noise coordinate directly — no UV mapping needed.
+
+```hlsl
+// Before: flat-plane projection (UV stretch + in-place dissolve)
+float2 cloudPlaneUV = GetCloudPlaneUV(dir, 1.0);
+CalculateCloudLayer(cloudPlaneUV, ..., float2(dissolveX, dissolveY), ...)
+
+// After: sphere-shell intersection (natural perspective + directional roll-off)
+float3 shellPos = normalize(dir) * shellRadius;          // dome hit point = noise coord
+float3 windOffset = float3(cloudDir.x, 0, cloudDir.z) * cloudSpeed * time;
+float3 samplePos = shellPos * cloudScale * 0.001 + windOffset + dissolveOff3D;
+```
+
+## Key changes
+
+- **Removed `GetCloudPlaneUV()`** — no longer needed
+- **`CalculateCloudLayer` signature**: `float2 baseUV` → `float3 worldDir, float shellRadius`; `float2 dissolveOff` → `float3 dissolveOff`
+- **`_CloudDissolveOffset.xyz`** used as a 3D directional bias — storms roll toward the horizon in the offset direction instead of sliding the texture
+- **Pseudo-parallax**: FBM sampled at `shellRadius` and `shellRadius * 0.97`, blended 65/35 — thin edges vary for depth, thick cores stay opaque
+- **`horizonFade = smoothstep(0.02, 0.25, dir.y)`**: replaces UV horizon clamping; shallow rays hit the shell far away so perspective compression is physically correct
+- **Layer separation**: Layer 1 `shellRadius=1500` + `layerSeed=0.0`, Layer 2 `shellRadius=2500` + `layerSeed=1.0` — distinct noise regions, natural depth parallax between layers
+- **Color variation**: `ValueNoise(float2 colorVariUV)` → `Noise3D(float3 shellSurfacePos)` — consistent with the 3D sampling domain
+- **New properties**: `_CloudShellRadius` (default 1500) and `_Cloud2ShellRadius` (default 2500), Range(500–5000) — tunable dome altitude per layer
+
+No C# files modified. All existing weather profile controls (coverage, density, sharpness, brightness, shadow, speed) continue to work unchanged.
+
+<!-- START COPILOT ORIGINAL PROMPT -->
+
+
+
+<details>
+
+<summary>Original prompt</summary>
+
+## Problem
+
+The current cloud system uses `GetCloudPlaneUV()` which projects the sky direction onto a flat virtual plane. This causes:
+- Clouds disappear by fading/dissolving in place rather than rolling off into the distance naturally
+- Near the horizon, the flat-plane projection stretches infinitely, causing distortion
+- Storm transitions (`_CloudDissolveOffset`) shift a 2D UV offset which looks like the texture slides rather than a 3D storm rolling over
+
+The user wants clouds that **look 3D and roll off into the distance** — like watching a real storm pass overhead and recede toward the horizon — while keeping all the existing randomness and beauty of the FBM noise functions.
+
+## Solution: Ray-marched sphere-shell cloud volume
+
+Replace the flat-plane UV approach with a **ray-march through a spherical cloud shell**. This means:
+
+1. **Define a cloud shell** at a fixed altitude (e.g. radius 1000–2000 units above origin). Each pixel on the skybox casts a ray from the camera through this shell.
+2. **Ray-sphere intersection** gives the entry point on the shell surface. The 3D position of that intersection IS the noise coordinate — no UV projection needed.
+3. **Wind/time scrolling** is applied as a 3D offset to the intersection point before sampling FBM noise, so clouds physically drift across the shell surface.
+4. **Storm roll-off** uses `_CloudDissolveOffset` as a 3D directional bias subtracted from the noise coordinate, causing clouds to appear to roll away in a specific direction rather than dissolving uniformly.
+5. **Horizon perspective** is handled naturally — rays at shallow angles intersect the shell at great distance, so clouds near the horizon are genuinely "far away" in 3D noise space, giving natural depth perspective and disappearing into the distance.
+
+### Key architectural details
+
+#### New helper function: `RayShellIntersect`
+```hlsl
+// Returns the 3D point where a view ray hits a spherical cloud shell.
+// shellRadius: altitude of the cloud layer (e.g., 1500.0 for Layer 1, 2500.0 for Layer 2)
+// Returns false if the ray doesn't hit the shell (pointing below horizon).
+bool RayShellIntersect(float3 rayDir, float shellRadius, out float3 hitPoint)
+{
+    // Camera is at origin for skybox; shell is a sphere of radius shellRadius centered at origin
+    // For a unit direction ray from origin: intersection at t = shellRadius (trivially)
+    // But we want the point on the upper hemisphere only
+    float3 dir = normalize(rayDir);
+    if (dir.y < 0.01) return false; // below cloud layer
+    hitPoint = dir * shellRadius;
+    return true;
+}
+```
+
+Actually, for a skybox shader where the camera is conceptually at the center of a sphere, the intersection is simply `normalize(worldDir) * shellRadius`. The 3D coordinate IS the world direction scaled by altitude. This is beautifully simple.
+
+#### Rewritten `CalculateCloudLayer`
+
+Replace the current function signature and body. Instead of taking `float2 baseUV`, it should take `float3 worldDir`:
+
+```hlsl
+float CalculateCloudLayer(float3 worldDir, float shellRadius, float cloudScale, float cloudSpeed,
+                          float4 cloudDir, float coverage, float density,
+                          float sharpness, float time, float3 dissolveOffset,
+                          float edgeSoftness, float variation, float layerSeed)
+{
+    float3 dir = normalize(worldDir);
+    
+    // Skip below-horizon rays
+    if (dir.y < 0.02) return 0.0;
+    
+    // Intersection with spherical shell
+    float3 shellPos = dir * shellRadius;
+    
+    // Wind scrolling in 3D — clouds physically move across the shell
+    float3 windOffset = float3(cloudDir.x, 0, cloudDir.z) * cloudSpeed * time;
+    float3 samplePos = shellPos * cloudScale * 0.001 + windOffset;
+    
+    // Storm roll-off: shift sample position directionally
+    samplePos += dissolveOffset;
+    
+    // Layer separation seed (so Layer 1 and Layer 2 read different noise regions)
+    samplePos += float3(layerSeed * 100.0, layerSeed * 50.0, layerSeed * 75.0);
+    
+    // Primary shape: 3D FBM at the shell intersection
+    float baseShape = FBM(samplePos);
+    
+    // Parallax depth: sample at slightly different radii for volume illusion
+    float3 sampleInner = dir * (shellRadius * 0.97) * cloudScale * 0.001 + windOffset + dissolveOffset;
+    sampleInner += float3(layerSeed * 100.0, layerSeed * 50.0, layerSeed * 75.0);
+    float innerShape = FBM(sampleInner);
+    baseShape = lerp(baseShape, innerShape, 0.35);
+    
+    // Detail octave
+    float3 detailPos = samplePos * 2.5 + float3(5.3, 1.7, 3.1);
+    float detail = FBMFine(detailPos);
+    
+    // Wisp octave
+    float3 wispPos = samplePos * 5.0 + float3(17.5, 3.2, 11.1);
+    float wisps = FBM(wispPos);
+    
+    // Blend
+    float detailW = 0.3;
+    float wispW = lerp(0.05, 0.15, saturate(variation));
+    float cloudNoise = baseShape * (0.7 - wispW) + detail * detailW + wisps * wispW;
+    
+    // Coverage threshold
+    float cloudMask = cloudNoise - (1.0 - coverage);
+    clo...
+
+</details>
+
+
+
+<!-- START COPILOT CODING AGENT SUFFIX -->
+
+*This pull request was created from Copilot chat.*
+>
+
+<!-- START COPILOT CODING AGENT TIPS -->
+---
+
+📍 Connect Copilot coding agent with [Jira](https://gh.io/cca-jira-docs), [Azure Boards](https://gh.io/cca-azure-boards-docs) or [Linear](https://gh.io/cca-linear-docs) to delegate work to Copilot in one click without leaving your project management tool.

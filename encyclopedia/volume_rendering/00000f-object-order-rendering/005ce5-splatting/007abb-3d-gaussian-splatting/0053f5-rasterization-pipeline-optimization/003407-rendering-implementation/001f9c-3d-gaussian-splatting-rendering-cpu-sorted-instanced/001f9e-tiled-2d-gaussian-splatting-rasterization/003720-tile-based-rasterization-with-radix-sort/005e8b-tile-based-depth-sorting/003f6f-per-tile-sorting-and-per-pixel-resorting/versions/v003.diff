@@ -1,0 +1,163 @@
+--- v002.md
++++ v003.md
+@@ -33,5 +33,5 @@
+     *   Filter and reorder the Gaussians based on the actual per-ray depth for that specific pixel [S1]. This step eliminates the blocky artifacts introduced in Step 1 [S1].
+     *   Store the calculated properties (depth, normal, opacity $\alpha$, etc.) of the Gaussians in the 8-length buffer array [S1]. Do not blend immediately [S1].
+-    *   Once the buffer is full (or when processing the final Gaussian), select the closest Gaussian (front-most) for alpha-blending [S1]. This ensures a strict near-to-far traversal order [S1].
++    *   Once the buffer is full, select the closest Gaussian (front-most) for alpha-blending [S1]. This ensures a strict near-to-far traversal order [S1].
+ 
+ 3.  **Volumetric Rendering:**
+@@ -52,49 +52,47 @@
+ 
+ ```python
+-def render_tile(tile_pixels, gaussians, tile_size=16):
++import math
++
++def get_camera_ray(pixel, camera_origin, camera_direction):
++    """Standard ray generation from pixel coordinates."""
++    return camera_origin + pixel * camera_direction
++
++def compute_intersection_depth(ray, gaussian):
++    """Standard ray-splat intersection depth calculation."""
++    return gaussian.compute_depth(ray)
++
++def distance_to_point(pixel, center):
++    """Euclidean distance in 2D pixel space."""
++    return math.sqrt((pixel.x - center.x)**2 + (pixel.y - center.y)**2)
++
++def render_tile(tile_pixels, gaussians, camera_origin, camera_direction, projected_vertex_center):
+     """
+     Renders a single tile using per-tile sorting and per-pixel resorting.
+-    tile_pixels: List of (x, y) pixel coordinates in the tile.
+-    gaussians: List of Gaussian primitives covering the tile.
+     """
+     # Step 1: Tile Depth Approximation
+-    # Find the pixel closest to the projected vertex of the quadric surface [S1]
+-    ref_pixel = min(tile_pixels, key=lambda p: distance_to_projected_vertex(p))
+-    ref_ray = compute_ray_for_pixel(ref_pixel)
+-    
+-    # Compute intersection depth for the reference ray [S1]
+-    tile_depth = compute_intersection_depth(ref_ray, gaussians)
+-    
+-    # Global sort: Sort all gaussians by tile_depth [S1]
+-    sorted_gaussians = sorted(gaussians, key=lambda g: g.tile_depth if hasattr(g, 'tile_depth') else tile_depth)
+-    
+-    # Initialize output buffers for the tile
+-    tile_color = [[0.0, 0.0, 0.0] for _ in range(tile_size * tile_size)]
+-    tile_depth_map = [0.0] * (tile_size * tile_size)
+-    
+-    for idx, pixel in enumerate(tile_pixels):
++    ref_pixel = min(tile_pixels, key=lambda p: distance_to_point(p, projected_vertex_center))
++    ref_ray = get_camera_ray(ref_pixel, camera_origin, camera_direction)
++    tile_depth = compute_intersection_depth(ref_ray, gaussians[0])
++    sorted_gaussians = sorted(gaussians, key=lambda g: compute_intersection_depth(ref_ray, g))
++
++    tile_outputs = []
++    for pixel in tile_pixels:
+         # Step 2: Per-Pixel Local Resorting
+-        ray_pixel = compute_ray_for_pixel(pixel)
+-        
+-        # Re-sort gaussians based on actual per-pixel depth [S1]
+-        local_sorted = sorted(gaussians, key=lambda g: compute_intersection_depth(ray_pixel, [g]))
+-        
+-        # Buffer for local processing (size 8) [S1]
++        pixel_ray = get_camera_ray(pixel, camera_origin, camera_direction)
++        local_gaussians = sorted(
++            [g for g in sorted_gaussians if covers_pixel(g, pixel)],
++            key=lambda g: compute_intersection_depth(pixel_ray, g)
++        )
++
++        # Step 3: Buffer & Near-to-Far Blending
+         buffer = []
+         T = 1.0
+         acc_color = [0.0, 0.0, 0.0]
+         acc_depth = 0.0
+-        
+-        # Step 3: Volumetric Rendering (Near-to-Far)
+-        for gaussian in local_sorted:
+-            alpha = gaussian.opacity * gaussian.visibility
+-            if alpha <= 0.0:
+-                continue
+-                
+-            # Store in buffer [S1]
++
++        for gaussian in local_gaussians:
+             buffer.append(gaussian)
+-            
+-            # Once buffer is full, select closest Gaussian for alpha-blending [S1]
+             if len(buffer) >= 8:
++                buffer.sort(key=lambda g: compute_intersection_depth(pixel_ray, g))
+                 closest = buffer.pop(0)
+                 eff_alpha = closest.opacity * closest.visibility
+@@ -102,9 +100,7 @@
+                 acc_depth += eff_alpha * T * closest.depth
+                 T *= (1.0 - eff_alpha)
+-                
+-            if T <= 1e-6:
+-                break
+-        
++
+         # Flush remaining buffer
++        buffer.sort(key=lambda g: compute_intersection_depth(pixel_ray, g))
+         for gaussian in buffer:
+             eff_alpha = gaussian.opacity * gaussian.visibility
+@@ -112,32 +108,42 @@
+             acc_depth += eff_alpha * T * gaussian.depth
+             T *= (1.0 - eff_alpha)
++
++        tile_outputs.append((acc_color, acc_depth, local_gaussians, T))
++
++    return tile_outputs
++
++def compute_backward_gradients(tile_outputs):
++    """
++    Computes gradients in near-to-far order to ensure consistency with forward rendering [S1].
++    """
++    for acc_color, acc_depth, local_gaussians, final_T in tile_outputs:
++        N = len(local_gaussians)
++        for i in range(N):
++            gaussian = local_gaussians[i]
++            eff_alpha = gaussian.opacity * gaussian.visibility
++            T_i = math.prod(1.0 - local_gaussians[j].opacity * local_gaussians[j].visibility for j in range(i))
++            T_i1 = math.prod(1.0 - local_gaussians[j].opacity * local_gaussians[j].visibility for j in range(i + 1))
+             
+-        tile_color[idx] = acc_color
+-        tile_depth_map[idx] = acc_depth
+-        
+-        # Step 4: Gradient Computation (Backward Pass)
+-        # Compute gradients in near-to-far order to ensure consistency [S1]
+-        # Gradient formula: dX/d_alpha_i = (X_i - (X_hat - sum_{j=0}^i X_j * alpha_j * T_j) / T_{i+1}) * T_i [S1]
+-        # Not given in the sources how to implement this efficiently in code, so we compute it directly.
+-        for i, gaussian in enumerate(local_sorted):
+-            eff_alpha = gaussian.opacity * gaussian.visibility
+-            T_i = prod(1.0 - g.opacity * g.visibility for g in local_sorted[:i])
+-            T_i1 = prod(1.0 - g.opacity * g.visibility for g in local_sorted[:i+1])
+-            sum_term = sum(g.color[c] * g.opacity * g.visibility * prod(1.0 - gk.opacity * gk.visibility for gk in local_sorted[:j+1]) for j, g in enumerate(local_sorted[:i+1]))
++            sum_term = sum(
++                local_gaussians[j].color[c] * local_gaussians[j].opacity * local_gaussians[j].visibility * 
++                math.prod(1.0 - local_gaussians[k].opacity * local_gaussians[k].visibility for k in range(j))
++                for j in range(i + 1)
++                for c in range(3)
++            )
++            
+             grad = [gaussian.color[c] - (acc_color[c] - sum_term) / T_i1 for c in range(3)]
+             gaussian.grad_alpha = [g * T_i for g in grad]
+-        
+-    return tile_color, tile_depth_map
+ ```
+ 
+ ### Parameters and Edge Cases
+ *   **Tile Size:** Fixed at $16 \times 16$ pixels in the source [S1].
+-*   **Buffer Size:** 8 elements [S1]. This likely refers to a hardware register or cache line constraint for local sorting, ensuring that the closest 8 Gaussians are readily accessible for blending [G].
++*   **Buffer Size:** 8 elements [S1]. This limits the local sorting window to ensure the closest Gaussians are readily accessible for blending [G].
+ *   **Precision:** The method relies on accurate depth intersection [S1]. Degenerate cases where the ray is parallel to the surface or the intersection is undefined should be handled by falling back to a default depth or skipping the Gaussian [G].
+ *   **Consistency:** The critical pitfall is the mismatch between forward and backward traversal orders [S1]. If the backward pass uses a different order (e.g., far-to-near) than the forward pass (near-to-far), the gradients will be incorrect, leading to training instability [S1]. The rewritten gradient formula ensures alignment [S1].
++*   **Distortion Loss:** The gradient computation order does not affect the distortion loss, meaning no additional derivation is needed for the distortion loss when switching to near-to-far gradient computation [S1].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Not given in the sources. Standard tile-based sorting with radix sort is $O(N)$ per tile, and per-pixel resorting adds a local sorting cost proportional to the number of Gaussians per pixel [G].
+-*   **Memory Complexity:** Requires storage for the tile depth buffer and the per-pixel property buffer [S1]. The 8-length buffer is constant space per pixel [S1].
++*   **Time Complexity:** Not given in the sources.
++*   **Memory Complexity:** Requires storage for the tile depth buffer and the per-pixel property buffer [S1].
+ *   **Strengths:** Effectively removes streak-like and blocky artifacts in surface-based representations [S1]. Ensures gradient consistency [S1].
+ *   **Limitations:** Introduces overhead due to per-pixel resorting [S1]. The single-ray approximation for tile depth can still cause minor blocky artifacts if not corrected by the per-pixel step [S1].

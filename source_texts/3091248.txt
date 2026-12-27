@@ -1,0 +1,132 @@
+# CT Reconstruction in C++: FBP and MLEM
+
+[![CI](https://github.com/yuvaltar/ct-reconstruction/actions/workflows/ci.yml/badge.svg)](https://github.com/yuvaltar/ct-reconstruction/actions/workflows/ci.yml)
+
+Reconstructs a 2D image from its tomographic projections, the core computation inside CT, PET and SPECT scanners. It implements the two classic algorithms from scratch in C++17 with OpenMP:
+
+- **Filtered Back Projection (FBP)**: the analytic inverse of the Radon transform, standard in CT.
+- **MLEM**: the iterative maximum-likelihood method for noisy, low-count emission data, standard in PET/SPECT.
+
+No external libraries apart from GoogleTest; the FFT, ramp filters and projectors are all implemented here.
+
+![Phantom, sinogram, FBP reconstruction and error map](docs/pipeline.png)
+
+## What it does
+
+1. **Simulates a scan.** Builds the Shepp-Logan head phantom from ellipses and computes its sinogram *in closed form* (exact line integrals through each ellipse). Reconstructions are therefore never tested against their own discrete model, which would hide modeling errors (the so-called "inverse crime").
+2. **Reconstructs with FBP.** Each projection is filtered with a ramp filter (via a radix-2 FFT, zero-padded to avoid wrap-around), then back-projected across the image. Four filter windows are available: Ram-Lak, Shepp-Logan, Cosine, Hann.
+3. **Reconstructs with MLEM.** Simulates a low-count emission scan with Poisson noise and reconstructs it iteratively with a matched forward/back projector pair.
+
+## Results
+
+**Noise-free data** (256×256 image, 360 angles):
+
+| Filter window | RMSE | PSNR |
+|---|---:|---:|
+| Ram-Lak | 0.0195 | 34.2 dB |
+| Shepp-Logan | 0.0209 | 33.6 dB |
+| Cosine | 0.0282 | 31.0 dB |
+| Hann | 0.0356 | 29.0 dB |
+
+On clean data the sharpest filter (Ram-Lak) wins; the smoother windows pay off once the data is noisy.
+
+**Low-count data** (3,000,000 counts, Poisson noise): MLEM reaches **34% lower RMSE** than FBP with the noise-suppressing Hann window (0.051 vs 0.077). Running MLEM longer makes it worse again, because later iterations start fitting the noise. In practice this is handled by stopping early or adding regularization.
+
+![FBP vs MLEM on noisy data, and MLEM error per iteration](docs/noise.png)
+
+## Performance
+
+Back projection touches every pixel once per angle, so it dominates FBP's runtime. Measured with `ct_bench` on a 2-core cloud VM (median of 3 runs):
+
+| Stage | 256×256, 256 angles | 512×512, 512 angles |
+|---|---:|---:|
+| Ramp filter, direct convolution (1 thread) | 41.3 ms | 353.4 ms |
+| Ramp filter, FFT (1 thread) | 11.6 ms | 57.0 ms |
+| Back projection, baseline (1 thread) | 534.5 ms | 3834.5 ms |
+| Back projection, optimized (1 thread) | 38.4 ms | 306.6 ms |
+| Back projection, optimized (2 threads) | 23.9 ms | 155.7 ms |
+| Full FBP (2 threads) | 25.2 ms | 184.3 ms |
+
+What makes the optimized back projection **12.5× faster** than the baseline on one thread:
+
+- **Trigonometry precomputed once per angle**, instead of `cos`/`sin` for every pixel.
+- **Incremental detector coordinate.** Along an image row only `x` changes, so the detector position advances by a constant step: one addition per pixel instead of a full projection.
+- **Row-wise accumulation in a local buffer**, so each image row stays in cache while all angles are summed into it.
+- **No bounds checks in the inner loop.** The detector is sized so every pixel always projects inside it; a unit test verifies this for every angle.
+
+The baseline (`back_project_naive`) is the straightforward version: loop over angles, then over all pixels, computing `cos`, `sin` and `floor` for each pixel and adding into the full image.
+
+**Parallelism.** OpenMP splits back projection by image rows and filtering/forward projection by angles. Every output value is written by exactly one thread, so there are no locks or atomics, and the multi-threaded result is bit-for-bit identical to the single-threaded one (tested). On 2 cores the speedup is 1.97×.
+
+FFT filtering is O(n log n) instead of O(n²), **6.2× faster** at 512 and growing with size.
+
+## Tests
+
+22 GoogleTest tests, run in CI in both a Release build and an AddressSanitizer + UndefinedBehaviorSanitizer build:
+
+- **FFT** matches a textbook O(n²) DFT, and inverse ∘ forward is the identity.
+- **Ramp filter**: kernel values match the closed form, the frequency response is a ramp, and FFT filtering equals direct convolution.
+- **Analytic projections**: chord lengths are correct, and every projection integrates to the object's total mass.
+- **Projector pair**: `back_project` is the exact adjoint of `forward_project` (⟨Ax, y⟩ = ⟨x, Aᵀy⟩), which MLEM's correctness depends on.
+- **FBP** recovers a uniform disk to within 1%, reconstructs Shepp-Logan at over 25 dB PSNR, and improves with more angles.
+- **MLEM** never decreases the Poisson likelihood, keeps the image non-negative, and beats FBP on low-count data.
+
+## Build and run
+
+Requires CMake ≥ 3.16 and a C++17 compiler (OpenMP optional but recommended).
+
+```bash
+cmake -S . -B build
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+
+# Noise-free FBP, writes PGM images to out/
+./build/ct_recon --size 256 --angles 360
+
+# Noisy emission scan: FBP vs MLEM
+./build/ct_recon --size 256 --angles 360 --filter hann --counts 3e6 --iterations 30
+
+# Benchmark table above
+./build/ct_bench
+
+# Regenerate the README figures (needs numpy, matplotlib, pillow)
+python3 scripts/make_figures.py
+```
+
+## How it works
+
+**Geometry.** Parallel-beam: at each angle θ in [0, π), detector bin *s* measures the line integral of the image along the line *x* cos θ + *y* sin θ = *s*. The set of all projections is the **sinogram**.
+
+**FBP.** The Fourier slice theorem says the 1D Fourier transform of a projection equals a radial slice of the image's 2D Fourier transform. Inverting in polar coordinates introduces a factor |ω|, which is the ramp filter:
+
+f(x, y) = (π / N<sub>θ</sub>) · Σ<sub>θ</sub> q<sub>θ</sub>(x cos θ + y sin θ),  where q<sub>θ</sub> = projection ⊛ ramp kernel
+
+The ramp kernel is sampled in the spatial domain (Kak & Slaney): h[0] = 1/4τ², h[n] = −1/(nπτ)² for odd n, 0 for even n. This avoids the constant offset you get from sampling |ω| directly.
+
+**MLEM.** Models the measured counts as Poisson with mean *Ax*, where *A* is the system matrix. Each iteration multiplies the image by the back-projected ratio of measured to expected counts:
+
+x ← x / (Aᵀ1) · Aᵀ( y / Ax )
+
+This update never decreases the likelihood and keeps the image non-negative. It needs *A* and *Aᵀ* to be an exact transpose pair, which the pixel-driven projector guarantees by using the same interpolation weights in both directions.
+
+## Code layout
+
+| Path | Contents |
+|---|---|
+| `include/ct/geometry.hpp` | Scan geometry: image grid, angles, detector bins |
+| `include/ct/phantom.hpp` | Shepp-Logan phantom and its exact analytic sinogram |
+| `include/ct/fft.hpp` | Iterative radix-2 Cooley-Tukey FFT |
+| `include/ct/filter.hpp` | Ramp filter, windows, FFT and direct filtering |
+| `include/ct/projector.hpp` | Forward projector, optimized and baseline back projectors |
+| `include/ct/fbp.hpp` | Filtered back projection |
+| `include/ct/mlem.hpp` | MLEM iterative reconstruction |
+| `include/ct/noise.hpp` | Poisson count simulation |
+| `apps/ct_recon.cpp` | Command-line demo |
+| `apps/ct_bench.cpp` | Benchmarks |
+| `tests/` | GoogleTest unit tests |
+
+## References
+
+- A. C. Kak, M. Slaney, *Principles of Computerized Tomographic Imaging*, IEEE Press, 1988, ch. 3.
+- L. A. Shepp, B. F. Logan, "The Fourier reconstruction of a head section", *IEEE Trans. Nucl. Sci.*, 1974.
+- L. A. Shepp, Y. Vardi, "Maximum likelihood reconstruction for emission tomography", *IEEE Trans. Med. Imaging*, 1982.

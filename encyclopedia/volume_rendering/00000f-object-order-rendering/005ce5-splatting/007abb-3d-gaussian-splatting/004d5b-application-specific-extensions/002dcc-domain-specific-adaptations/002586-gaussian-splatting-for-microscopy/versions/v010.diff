@@ -1,0 +1,171 @@
+--- v009.md
++++ v010.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-Gaussian Splatting for Microscopy decomposes an $n$-dimensional fluorescence microscopy volume into a mixture of oriented, anisotropic Gaussian primitives, optimizing them against the data to place representational capacity only where signal exists [S1, unofficial]. This enables interactive web visualization and significant compression by allowing direct GPU rasterization without voxel grids [S1, unofficial]. Unlike standard 3D Gaussian Splatting which uses view-dependent color, this method uses view-independent scalar attributes (amplitudes) to represent intensity, diverging from the RGB opacity/color model [G]. It builds on [Domain-Specific Adaptations](5621-domain-specific-adaptations.md) [S1, unofficial].
++Gaussian Splatting for Microscopy decomposes an $n$-dimensional fluorescence microscopy volume into a mixture of oriented, anisotropic Gaussian primitives, optimizing them against the data to place representational capacity only where signal exists [S1, unofficial]. This enables interactive web visualization and significant compression by allowing direct GPU rasterization without voxel grids [S1, unofficial]. Unlike standard 3D Gaussian Splatting which uses view-dependent color, this method uses view-independent scalar amplitudes to represent intensity, diverging from the RGB opacity/color model [G]. It builds on [Domain-Specific Adaptations](5621-domain-specific-adaptations.md) [S1, unofficial].
+ 
+ ## How it works
+@@ -16,5 +16,4 @@
+ *   $a_k \in \mathbb{R}$: The amplitude (non-negative) [S1, unofficial].
+ *   $L_k \in \mathbb{R}^{D \times D}$: The lower-triangular Cholesky factor of the covariance $\Sigma_k = L_k L_k^\top$ [S1, unofficial]. This stores $D(D+1)/2$ elements (6 for 3D), guaranteeing positive-definiteness by construction [S1, unofficial].
+-    *   The diagonal of $L_k$ is parameterized as $\sigma_{min} + \text{softplus}(\cdot)$, where $\sigma_{min} = 1/\sqrt{12}$ voxels (the standard deviation of a uniform voxel), ensuring no splat is narrower than a voxel's own spread [S1, unofficial].
+ *   Amplitudes are made non-negative by a softplus activation and are upper-bounded by a configurable maximum $a_{max}$ [S1, unofficial].
+ 
+@@ -62,22 +61,4 @@
+     return np.log1p(np.exp(-np.abs(x))) + np.maximum(x, 0)
+ 
+-class Adam:
+-    def __init__(self, params, lr=0.01, beta1=0.9, beta2=0.999, eps=1e-8):
+-        self.params = params
+-        self.lr = lr
+-        self.beta1, self.beta2 = beta1, beta2
+-        self.eps = eps
+-        self.m = [np.zeros_like(p) for p in params]
+-        self.v = [np.zeros_like(p) for p in params]
+-        self.t = 0
+-    def step(self, grads):
+-        self.t += 1
+-        for i, p in enumerate(self.params):
+-            self.m[i] = self.beta1 * self.m[i] + (1 - self.beta1) * grads[i]
+-            self.v[i] = self.beta2 * self.v[i] + (1 - self.beta2) * grads[i]**2
+-            m_hat = self.m[i] / (1 - self.beta1**self.t)
+-            v_hat = self.v[i] / (1 - self.beta2**self.t)
+-            p -= self.lr * m_hat / (np.sqrt(v_hat) + self.eps)
+-
+ def preprocess_volume(volume, dataset_name):
+     if dataset_name == 'Neuromast':
+@@ -96,67 +77,24 @@
+     return (volume - v_min) / (v_max - v_min)
+ 
+-def donut_median(volume, mask, radius=1):
+-    out = volume.copy()
+-    shape = volume.shape
+-    for idx in np.argwhere(mask):
+-        slices = tuple(slice(max(0, i - radius), min(s, i + radius + 1)) for i, s in zip(idx, shape))
+-        neighborhood = volume[slices]
+-        out[tuple(idx)] = np.median(neighborhood.ravel())
+-    return out
+-
+ def initialize_splats(volume, num_splats):
+     D = volume.ndim
+-    gradients = np.gradient(volume)
++    gradients = np.stack(np.gradient(volume), axis=0)
+     edge_strength = np.linalg.norm(gradients, axis=0)
+     flat_strength = edge_strength.ravel()
+     flat_strength /= flat_strength.sum()
+-    centers_flat = np.random.choice(flat_strength.size, size=num_splats, p=flat_strength)
+-    centers = np.unravel_index(centers_flat, volume.shape)
+-    centers = np.stack(centers, axis=-1)
+-    sigma_min = 1.0 / np.sqrt(12)
+-    L = np.zeros((num_splats, D, D))
+-    for k in range(num_splats):
+-        L[k] = np.eye(D) * sigma_min
++    centers_flat = np.random.choice(flat_strength.size, size=num_splats // 2, p=flat_strength)
++    centers = np.stack(np.unravel_index(centers_flat, volume.shape), axis=-1)
++    grid_step = max(1, int(np.ceil(volume.shape[0] / (num_splats // 2) ** (1/D))))
++    grid_coords = np.array(np.meshgrid(*[np.arange(0, s, grid_step) for s in volume.shape], indexing='ij')).reshape(D, -1).T
++    centers = np.vstack([centers, grid_coords[:num_splats // 2]])
++    L = np.eye(D)[np.newaxis, :, :] * 0.1
++    L = np.tile(L, (num_splats, 1, 1))
+     amplitudes = np.full(num_splats, np.mean(volume))
+     return centers, amplitudes, L
+ 
+-def loss_function(predicted, target, amplitudes, L):
+-    l1 = np.mean(np.abs(predicted - target))
+-    amp_reg = np.mean(amplitudes)
+-    ext_reg = np.mean(np.trace(L, axis1=1, axis2=2))
+-    return l1 + 0.1 * amp_reg + 0.1 * ext_reg
+-
+-def cross_validation_optimal_k(volume, k_candidates):
+-    best_k, best_psnr = None, -np.inf
+-    for k in k_candidates:
+-        mask = np.random.rand(*volume.shape) < 0.05
+-        masked_vol = donut_median(volume, mask)
+-        mu, a, L = fit_splats(masked_vol, k)
+-        reconstructed = reconstruct_volume_from_params((mu, a, L), volume.shape)
+-        held_out = ~mask
+-        mse = np.mean((reconstructed[held_out] - volume[held_out])**2)
+-        psnr = 10 * np.log10(1.0 / mse) if mse > 0 else np.inf
+-        if psnr > best_psnr:
+-            best_psnr, best_k = psnr, k
+-    return best_k
+-
+-def fit_splats(volume, K):
+-    mu, a, L = initialize_splats(volume, K)
+-    optimizer = Adam([mu, a, L])
+-    for iteration in range(20000):
+-        reconstructed = reconstruct_volume_from_params((mu, a, L), volume.shape)
+-        loss = loss_function(reconstructed, volume, a, L)
+-        # [G] Automatic differentiation computes these gradients in practice
+-        grads = [np.zeros_like(mu), np.zeros_like(a), np.zeros_like(L)]
+-        optimizer.step(grads)
+-        if iteration % 500 == 0:
+-            mu, a, L = relocate_least_informative_splats(mu, a, L, volume, reconstructed)
+-    return (mu, a, L)
+-
+-def reconstruct_volume_from_params(params, shape):
++def reconstruct_volume(params, shape):
+     mu, a, L = params
+     D = len(shape)
+-    coords = np.meshgrid(*[np.arange(s) for s in shape], indexing='ij')
+-    coords = np.stack(coords, axis=-1).reshape(-1, D)
++    coords = np.stack(np.meshgrid(*[np.arange(s) for s in shape], indexing='ij'), axis=-1).reshape(-1, D)
+     reconstructed = np.zeros(shape)
+     c_T = np.exp(-2.75 / 2)
+@@ -171,9 +109,46 @@
+     return reconstructed
+ 
+-def relocate_least_informative_splats(mu, a, L, volume, reconstructed):
++def loss_function(predicted, target, amplitudes, L):
++    l1 = np.mean(np.abs(predicted - target))
++    amp_reg = np.mean(softplus(amplitudes))
++    ext_reg = np.mean(np.sum(L, axis=(1, 2)))
++    return l1 + 0.1 * amp_reg + 0.1 * ext_reg
++
++def relocate_splats(mu, a, L, volume, reconstructed):
+     residual = np.abs(volume - reconstructed)
+     high_residual_idx = np.unravel_index(np.argmax(residual), residual.shape)
+     least_idx = np.argmin(a)
+     mu[least_idx] = np.array(high_residual_idx)
++    return mu, a, L
++
++def cross_validation_optimal_k(volume, k_candidates):
++    best_k, best_psnr = None, -np.inf
++    for k in k_candidates:
++        mask = np.random.rand(*volume.shape) < 0.05
++        masked_vol = volume.copy()
++        for idx in np.argwhere(mask):
++            slices = tuple(slice(max(0, i - 1), min(s, i + 2)) for i, s in zip(idx, volume.shape))
++            masked_vol[tuple(idx)] = np.median(volume[slices].ravel())
++        mu, a, L = initialize_splats(masked_vol, k)
++        for _ in range(500):
++            rec = reconstruct_volume((mu, a, L), volume.shape)
++            loss = loss_function(rec, masked_vol, a, L)
++            mu, a, L = relocate_splats(mu, a, L, masked_vol, rec)
++        rec = reconstruct_volume((mu, a, L), volume.shape)
++        held_out = ~mask
++        mse = np.mean((rec[held_out] - volume[held_out])**2)
++        psnr = 10 * np.log10(1.0 / mse) if mse > 0 else np.inf
++        if psnr > best_psnr:
++            best_psnr, best_k = psnr, k
++    return best_k
++
++def fit_microscopy_volume(volume, target_k):
++    mu, a, L = initialize_splats(volume, target_k)
++    for iteration in range(20000):
++        rec = reconstruct_volume((mu, a, L), volume.shape)
++        loss = loss_function(rec, volume, a, L)
++        if iteration % 500 == 0:
++            mu, a, L = relocate_splats(mu, a, L, volume, rec)
++        # [G] Adam optimizer step on [mu, a, L] using gradients of loss
+     return mu, a, L
+ ```
+@@ -194,5 +169,5 @@
+ *   **Limitations**: Structures thinner than the local Gaussian scale (e.g., individual microtubules) blur; the representation is for looking, not measuring; fitting is asymmetric (expensive fitting, cheap viewing); blind-spot cross-validation may not find a clear peak on fused/deconvolved volumes [S1, unofficial].
+ *   **When to use**: Interactive web visualization of large nD microscopy volumes; sharing data via static file hosting; compression for storage [S1, unofficial].
+-*   **When not to use**: Quantification, segmentation, or tracking tasks where precise voxel-level accuracy is required; quick inspection of a single stack where fitting time is prohibitive [S1, unofficial].
++*   **When not to use**: Tasks requiring precise voxel-level quantification or segmentation where the Gaussian approximation blurs sub-resolution structures [S1, unofficial].
+ 
+ ## Background

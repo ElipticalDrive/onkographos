@@ -1,0 +1,631 @@
+Fast sequence distance estimates. Contribute to bacpop/sketchlib.rust development by creating an account on GitHub.
+
+GPU cuda optimisations and multi-device support by mtrsl · Pull Request #92 · bacpop/sketchlib.rust · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+mtrsl
+commented
+Nov 11, 2026
+Copy link
+Copy Markdown
+Collaborator
+Making a PR against existing gpu_cuda branch (rather than immediately merging) because it contains some pretty big changes.
+Multi GPU support. Each GPU has its own set of (4) streams and a round-robin scheduler, and the host keeps a queue of unprocessed tiles that are pushed to a GPU when it has capacity. Initial tests show that speed scales well with number of GPUs - close to linear between 1-4 GPUs.
+Find nearest-neighbour candidates on the GPU for each tile using cub::DeviceBatchedTopK::MaxPairs. This massively reduces the D2H copies. Global kNNs are still calculated on the host, making it easier to pair this with multi-GPUs. A test implementation of fully on-device kNN didn't show much further speedup anyway (gpu_cuda_optim_no_host_knn branch). Using CUB means there's some slightly nasty C++ code, but it's pretty self-contained and Cargo handles it well
+Read sketches directly into pinned host memory, avoiding a copy
+mtrsl
+requested review from
+johnlees and
+vrbouza
+November 11, 2026 18:27
+johnlees
+requested changes
+Nov 12, 2026
+View reviewed changes
+johnlees
+left a comment
+Copy link
+Copy Markdown
+Member
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+The removal of transposition and setting indices etc is all very nice. The multidevice wrapper stuff is fairly nasty but at least it lives in its own files
+Comment thread
+.cargo/cuda-oxide.toml
+Comment on lines
++1
+to
++2
+# Portable distance kernels for Turing and newer devices. --arch overrides this.
+default-arch = "sm_75"
+johnlees
+Nov 12, 2026
+Copy link
+Copy Markdown
+Member
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+porquoi?
+mtrsl
+Nov 12, 2026
+Copy link
+Copy Markdown
+Collaborator
+Author
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+I think codex added this during some automatic testing to get it to run on the 2080ti. The arch/sm_* stuff could do with a general tidy tbh. It got more complicated when linking with CUB, as nvcc doesn't automatically use cuda-oxide's --arch
+Comment thread
+src/gpu/cub_topk.cu
+Outdated
+Comment on lines
++37
+to
++93
+// Modes: reference rows, query columns, condensed diagonal rows, intermediate rows.
+struct View {
+const float* keys;
+const uint32_t* ids;
+size_t width, columns, samples;
+int mode;
+__host__ __device__ size_t neighbour(size_t row, size_t q) const {
+return mode == 2 && q >= row ? q + 1 : q;
+}
+__host__ __device__ size_t offset(size_t row, size_t q) const {
+if (mode == 0) return row * columns + q;
+if (mode == 1) return q * columns + row;
+if (mode == 3) return row * width + q;
+size_t j = neighbour(row, q);
+size_t a = row < j ? row : j, b = row < j ? j : row;
+return a * (2 * samples - a - 1) / 2 + b - a - 1;
+}
+};
+struct KeyAt {
+View view; size_t row, begin;
+__host__ __device__ float operator()(size_t q) const { return view.keys[view.offset(row, begin + q)]; }
+};
+struct IdAt {
+View view; size_t row, begin;
+__host__ __device__ uint32_t operator()(size_t q) const {
+return view.mode == 3 ? view.ids[view.offset(row, begin + q)]
+: uint32_t(view.neighbour(row, begin + q));
+}
+};
+using Keys = thrust::transform_iterator<KeyAt, Count>;
+using Ids = thrust::transform_iterator<IdAt, Count>;
+struct KeyRows {
+View view; size_t chunks;
+__host__ __device__ Keys operator()(size_t segment) const {
+return Keys(Count(0), KeyAt{view, segment / chunks, (segment % chunks) * chunk_size});
+}
+};
+struct IdRows {
+View view; size_t chunks;
+__host__ __device__ Ids operator()(size_t segment) const {
+return Ids(Count(0), IdAt{view, segment / chunks, (segment % chunks) * chunk_size});
+}
+};
+template<class T> struct Outputs {
+T* ptr; size_t width, chunks, k;
+__host__ __device__ T* operator()(size_t segment) const {
+// Null pointers are used only by host-side workspace queries.
+return ptr ? ptr + (segment / chunks) * width + (segment % chunks) * k : nullptr;
+}
+};
+struct Lengths {
+size_t width, chunks;
+__host__ __device__ int operator()(size_t segment) const {
+size_t remaining = width - (segment % chunks) * chunk_size;
+return int(remaining < chunk_size ? remaining : chunk_size);
+}
+};
+johnlees
+Nov 12, 2026
+Copy link
+Copy Markdown
+Member
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Do you think some of this could be brought into the rust side?
+mtrsl
+Nov 12, 2026
+Copy link
+Copy Markdown
+Collaborator
+Author
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Yeah seems like it could. Will look into it
+Comment thread
+src/gpu/cub_topk.cu
+Outdated
+Comment on lines
++141
+to
++170
+// Two ping-pong key/ID arrays accommodate every intermediate reduction.
+const size_t buffer_bytes = initial.width > chunk_size
+? aligned(mul(mul(rows, reduced(initial.width, k)), sizeof(float))) : 0;
+const size_t prefix = mul(4, buffer_bytes);
+View query = initial;
+for (;;) {
+size_t bytes = 0;
+auto status = batch(nullptr, bytes, query, rows, k, nullptr, nullptr, stream);
+if (status != cudaSuccess) return status;
+temp_bytes = std::max(temp_bytes, bytes);
+if (query.width <= chunk_size) break;
+query.width = reduced(query.width, k);
+query.mode = 3;
+}
+required = add(prefix, std::max(size_t(1), temp_bytes));
+if (!workspace) return cudaSuccess;
+auto* base = static_cast<unsigned char*>(workspace);
+View view = initial;
+size_t iteration = 0;
+for (;;) {
+bool final = view.width <= chunk_size;
+size_t slot = iteration++ % 2;
+float* keys = final ? out_keys : reinterpret_cast<float*>(base + slot * 2 * buffer_bytes);
+uint32_t* ids = final ? out_ids : reinterpret_cast<uint32_t*>(base + (slot * 2 + 1) * buffer_bytes);
+size_t available = temp_bytes;
+auto status = batch(base + prefix, available, view, rows, k, keys, ids, stream);
+if (status != cudaSuccess) return status;
+if (final) return cudaSuccess;
+view = View{keys, ids, reduced(view.width, k), 0, 0, 3};
+}
+johnlees
+Nov 12, 2026
+Copy link
+Copy Markdown
+Member
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Similar comment here, could this become rust, and we have the C/C++ as a minimal wrapper around sort top k?
+Comment thread
+src/gpu/distance_devices.rs
+Comment on lines
++1
+to
++4
+//! Distance-specific device state, tile memory admission and scheduling.
+//! Kernel metadata and selection planning here belong to GPU self-distances;
+//! this module is not general device infrastructure.
+use super::{kernels, operations::h2d, topk};
+johnlees
+Nov 12, 2026
+Copy link
+Copy Markdown
+Member
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Call this file multi device?
+mtrsl
+Nov 12, 2026
+Copy link
+Copy Markdown
+Collaborator
+Author
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Maybe, but it is very specific to distances. I.e. it wouldn't directly apply to any GPU sketching stuff we might add
+Comment thread
+src/gpu/tile_output.rs
+Comment on lines
++119
+to
++120
+#[cfg(test)]
+mod tests {
+johnlees
+Nov 12, 2026
+Copy link
+Copy Markdown
+Member
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+I wonder if we should remove some of these unit tests (and above) in the final PR
+mtrsl
+Nov 12, 2026
+Copy link
+Copy Markdown
+Collaborator
+Author
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Probably agree. These were to check that multi-GPU and CUB usage interact properly during development. Could also move them elsewhere? Might be useful to prevent regressions
+Comment thread
+README.md
+Outdated
+CCCL/CUB 3.5+ and `nvcc`. Select the toolkit explicitly, for example:
+```bash
+CUDA_HOME=/usr/local/cuda-13.5 cargo oxide build
+johnlees
+Nov 12, 2026
+Copy link
+Copy Markdown
+Member
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Doesn't this also need -F gpu?
+Comment thread
+README.md
+Outdated
+Comment on lines
++54
+to
++55
+GPU builds use `cargo-oxide` and require CUDA Toolkit 13.5 or newer, including
+CCCL/CUB 3.5+ and `nvcc`. Select the toolkit explicitly, for example:
+johnlees
+Nov 12, 2026
+Copy link
+Copy Markdown
+Member
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Put this in a GPU install section, I would also add quick guidance or links to installing CUDA and cuda oxide
+Comment thread
+README.md
+Outdated
+Comment on lines
++63
+to
++64
+no separate CUB installation or manual linking step is needed. The `gpu` feature
+is currently enabled by default in this branch.
+johnlees
+Nov 12, 2026
+Copy link
+Copy Markdown
+Member
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Oh I see -- should change to non-default before final merge
+Comment thread
+README.md
+Outdated
+### Multi-GPU self-distances
+Select visible CUDA device ordinals using commas or repeated arguments:
+johnlees
+Nov 12, 2026
+Copy link
+Copy Markdown
+Member
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+This is very AI
+johnlees
+Nov 12, 2026
+Copy link
+Copy Markdown
+Member
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Should rewrite the readme and docstrings by hand before final merge
+Comment thread
+README.md
+Outdated
+Comment on lines
++66
+to
++69
+The project defaults to the portable `sm_75` Rust target for Turing and newer
+GPUs. The CUB wrapper includes SM75, SM80 and SM120 native code, with SM75/SM80
+PTX fallbacks. An explicit `cargo oxide build --arch ...` overrides the Rust
+target; the resulting kernels must support every GPU selected at runtime.
+johnlees
+Nov 12, 2026
+Copy link
+Copy Markdown
+Member
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+It's useful to include a table which maps devices to SMs
+mtrsl
+Nov 12, 2026
+Copy link
+Copy Markdown
+Collaborator
+Author
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Wouldn't it be better to just link to https://developer.nvidia.com/cuda/gpus? But in general, the whole -arch stuff will be cleaned up
+codecov
+Bot
+commented
+Nov 16, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Codecov Report
+❌ Patch coverage is 97.63780% with 3 lines in your changes missing coverage. Please review.
+⚠️ Please upload report for BASE (gpu_cuda@d2ceac3). Learn more about missing BASE report.
+Files with missing lines
+Patch %
+Lines
+src/sketch/multisketch.rs
+90.90%
+3 Missing ⚠️
+Additional details and impacted files
+```
+@@             Coverage Diff             @@
+##             gpu_cuda      #92   +/-   ##
+===========================================
+  Coverage            ?   90.26%           
+===========================================
+  Files               ?       17           
+  Lines               ?     4335           
+  Branches            ?        0           
+===========================================
+  Hits                ?     3913           
+  Misses              ?      422           
+  Partials            ?        0           
+```
+☔ View full report in Codecov by Harness.
+📢 Have feedback on the report? Share it here.
+🚀 New features to boost your workflow:
+❄️ Test Analytics: Detect flaky tests, report on failures, and find test suite problems.
+mtrsl
+force-pushed
+the
+gpu_cuda_optim
+branch
+from
+bba52e7 to
+3e6a9b9
+Compare
+November 26, 2026 12:57
+mtrsl
+added 25 commits
+November 26, 2026 13:37
+Read sketches directly into CPU or pinned host storage
+83ef15f
+Add potential memory optimisations to plan
+c872cfc
+Make --max-in-flight-tiles cmdline arg
+6c851be
+Correctly initialise heaps with capacity
+…
+8fbc5ba
+```
+The previous vec![...] implementation implicitly cloned empty heaps
+which doesn't preserve their capacity
+```
+Device kNN using cub::DeviceTopK
+…
+4c20d6a
+```
+Use CUB's fast GPU top K algorithm to calculate the kNN candidates
+on-device. Now only copy candidates back to host and do global top K on
+host, almost eliminating time spent doing D2H copies. Codex's test found
+this improvement on a 3090 and 100k sketches:
+
+- Application time: 10.05 -> 6.61 s
+- D2H traffic: 20 GB -> 0.8 GB
+- Largest traced GPU-idle gap: 85.6 -> 0.35 ms
+
+The 5090 saw similar improvements. Fewer copies means slow memory
+transfers (presumably due to being connected as an eGPU) matter less
+```
+Planning note for device formatting for dense dist
+f2d20ea
+Initial multi-GPU support for dists
+67c5406
+Some poor benchmarks of multi-device
+…
+08a2ac5
+```
+Used too few sketches to see benefits
+```
+GPU benchmarking script
+71e796d
+Improve log message
+…
+d246f6b
+```
+We measure accumlated time spent in the merging calls rather than the
+time spent doing stuff after the GPUs have finished processing tiles.
+Merging runs on the CPU for completed tiles while other GPU tiles keep
+running
+```
+Rename devices to distance_devices
+031a2b7
+Move shared operations into module
+…
+1a0fc0c
+```
+Also gets rid of some zeros* wrappers
+```
+Move selection cache to topk and tidy
+e0a4b3e
+Dedicated tile_output module, from topk
+…
+6a42491
+```
+`topk` was a weird place for this because it's used in both the knn and
+dense paths. Though the paths do some fairly different things a single
+abstraction is nice
+```
+Clarify sketch reading comments
+28a0ec5
+Comment explaining Serde's use of Default impl
+d5343ed
+Opt-in GPU builds; tidying some feature gates
+0c47543
+More GPU gate tidying
+e30a4fc
+GPU dev instructions for rust-analzyer etc
+9d972d6
+Better GPU build arch handling
+…
+2633950
+```
+cargo oxide now forwards `--arch ...` to the CUB build if specified.
+CUB wrapper is built for a fixed set of architectures (set in
+`build.rs`; may change) in addition to `--arch` if specified
+```
+Improve comments in CUB wrapper code
+c355e70
+Slighly improve CUB wrapper code readability
+e508f48
+Clarify purpose of a test with comments and readme
+cf047b6
+Move some C++/CUB stuff into Rust
+…
+c44f3e2
+```
+Feels overengineered currently
+```
+Try to simplify the Rust side of top K
+a1dad00
+mtrsl
+added 3 commits
+November 26, 2026 13:40
+Plan GPU top-k selections by tile kind
+dc8fb82
+Only do one GPU top K pass per direction
+…
+613ce8c
+```
+Eliminates the host-side reduction loop and associated stuff. Potential
+downside is that it transfers more candidates back to the host for
+merging. Tests indicate only a very minor perf impact on some GPU/data
+combos tested
+```
+Return candidate layout with completed tiles
+2d2da41
+mtrsl
+force-pushed
+the
+gpu_cuda_optim
+branch
+from
+3e6a9b9 to
+2d2da41
+Compare
+November 26, 2026 13:45
+mtrsl
+force-pushed
+the
+gpu_cuda
+branch
+from
+2a75b50 to
+d2ceac3
+Compare
+November 26, 2026 13:45
+mtrsl
+commented
+Nov 26, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Collaborator
+Author
+Big code updates:
+More minimal C++/CUB wrapper. I don't think it can realistically get more minimal than this:
+The types in that file (e.g. View) are needed for abstracting indexing over the top K selection directions: vertical, horizontal & "both" (latter for diagonal tiles)
+Moved a lot from C++ into Rust (some of it subsequently removed - see below)
+Removed the top K reduction loop stuff. Previously, we iteratively ran top K on chunks of the distances until only K are left per sample per tile (because there's a limit on how many you can do in a single call)
+Now just do one top K pass per direction per tile and return to host
+Slight increase (~x2) in D2H memory transfer and more CPU used for candidate merging
+No detectable impact on performance (tested on 100k, 200k and 500k samples)
+Some code removed and other bits simplified
+Increased the max segment size for top K from 4096 to 8192 (close to max you can reliably use on GPUs I tested it on)
+E.g. with tiles of width 5000, previously the candidates for a sample were split into 2 segments, but now can be handled in a single top K run
+Improves performance a decent amount: 101s -> 77s for 500k; 18s -> 14s for 200k
+I applied this change to previous branches and in each case the performance before/after were identical to the above - it's this change that actually makes a difference
+Opt-in GPU support via gpu Cargo feature
+Somewhat tidied and documented the GPU build, like --arch etc
+Made tricky by the use of CUB - it has its own target settings
+Could probably be made better still
+Other minor top K simplifications/optimisations in host code
+TODO before review/merge:
+GPU examples in docstring
+Making sure comments and docs are up to date and good
+Revisit GPU build options?
+What are sensible defaults?
+SM, PTX, SASS versions etc are annoying/confusing
+Consider renaming some of the new Rust types for clarity/maintainability
+Or just have good comments
+Different knn distances can now be returned from CPU and GPU code (and GPU results may not even be deterministic)
+Looks like it's down to tie-break handling and not necessarily a problem
+There are CUB parameter to control its tie-break behaviour. Could fix this (and hopefully not ruin perf)?
+Alternatively, we could just document it?
+Clippy and CI
+mtrsl
+added 2 commits
+November 29, 2026 13:26
+Improve GPU benchmarking script
+0fddf8f
+Parallelise over repeats in bench script
+9483774
+johnlees
+mentioned this pull request
+Dec 4, 2026
+Merge request to bring Sparrowhawk's developments in line with master
+#94
+Merged
+johnlees
+commented
+Dec 4, 2026
+Copy link
+Copy Markdown
+Member
+On the CI, I ended up having to remove CUDA test on pp-sketchlib: https://github.com/bacpop/pp-sketchlib/blob/master/.azure-pipelines.yml
+Maybe there's a better way
+Hide details
+View details
+mtrsl
+merged commit ec3cb0c
+into
+gpu_cuda
+Dec 4, 2026
+22 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+mtrsl
+deleted the
+gpu_cuda_optim
+branch
+December 4, 2026 15:57
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+2 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

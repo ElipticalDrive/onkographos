@@ -1,0 +1,68 @@
+With `VICTORY_GPU_OVERLAP=1`, ExecuteCommandLists no longer waits for the host GPU. The title's lists go to the host queue with a Signal of the host fence, and the call returns. The submission completes later: what shaders wrote goes back to title memory, then the lists' work after them and their bottom-of-pipe writes, then the title fences its queue signalled behind it. A completion thread completes each submission once the GPU has run it, so a title's fence moves, and its waits end, without any call from the title, as on the console. A title that keeps frames in flight then gets them: it records the next frame while the GPU runs the last.
+
+**Off by default.** Without the switch, every submission is waited for as on `main`, and the swap chain keeps two buffers. Whether to turn it on is the maintainer's call, after a run of the actual title (see Evidence).
+
+## What still waits, with overlap on
+
+A submission completes the ones it needs before it is prepared. The wait is for the host fence, with the submission lock released.
+
+- **Completion writes title memory or takes write marks:** declared shader writes (copy-backs), title memory through page tables, missed-read checks, work after the lists, bottom-of-pipe writes, or marks together with heap indexing. Such a submission completes before the next is prepared, because the next one's refreshes and copies read title memory and its shaders mark in the same bitmaps.
+- **Title copies and work that write title memory on the CPU** (for the GPU's timeline) wait for everything before them.
+- **The upload list** waits for its own last run, and a host list waits for its own previous run.
+- **Read marks** are cleared only when no submission whose shaders mark reads is in flight, because the GPU's ORs into the bitmap are not atomic with the CPU's clears. The once-a-frame eviction pass clears every read mark, so the title's first submission of a frame first completes those submissions. A completion takes forgotten slots' clears only when none is left marking; otherwise a later one does. Reading marks while a submission may still set more is harmless: what isn't seen yet is seen by a later call.
+
+So only submissions without such writes overlap. GTA VI's lists have bottom-of-pipe writes, so it would overlap much less than the measurements below. Snapshots and bitmaps per submission would lift that.
+
+## Other changes
+
+- A queue's Signal behind work in flight is owed by that queue's last submission and set when it completes, in order, under the submission lock.
+- A blocking fence wait (SetEventOnCompletion with no event) now blocks until the value is reached instead of returning E_NOTIMPL.
+- Present copies into the swap chain from a ring of three lists. With overlap on, it does not wait for the frame, keeps its planes alive on its list until that has run (not the back buffer, which the swap chain keeps), and the swap chain has three buffers. A resize, multi-plane composition and diagnostics read-backs still wait for what they need.
+- Held queue work is pumped after submissions complete on any thread.
+- With overlap on, a PresentX on a queue that still holds work (a wait for another queue's fence or memory value) is queued behind that work, and the frame is shown once that work has gone to the host GPU. Without overlap it runs at once, as on `main`. The frame line counts queued presents.
+- Host textures given up by eviction, and resources retired while work is in flight, are released once the next submission has completed.
+- A title list reset while its host list is still in flight keeps what it owned until that host list is reset, rather than as work run after the list.
+- Per-list timing (`VICTORY_GPU_TIMING`) and capture-listed frames always wait.
+
+## Evidence
+
+### Measured in the title
+
+In-game runs by five testers, each on one host with one to three runs per mode in a session, so the direction is clearer than the size. No run with overlap on had a device removal, crash, hang or new dropped draws.
+
+| Tester | Host | Head | Overlap on, against off |
+|---|---|---|---|
+| imjustprism ([1](https://github.com/Marvisak/VIctory/pull/3120#issuecomment-7189249958), [2](https://github.com/Marvisak/VIctory/pull/3120#issuecomment-7195684043), [3](https://github.com/Marvisak/VIctory/pull/3120#issuecomment-7199595765)) | RX 9070 XT, Windows | c7d538c2, 20af9470 | No gain at either head. No flicker in 64 consecutive world frames captured with it on. |
+| neonbyte1 ([1](https://github.com/Marvisak/VIctory/pull/3120#issuecomment-7192403592), [2](https://github.com/Marvisak/VIctory/pull/3120#issuecomment-7193495220), [3](https://github.com/Marvisak/VIctory/pull/3120#issuecomment-7201676308)) | RTX 5090, Linux (vkd3d-proton) | c7d538c2, 20af9470 | At 20af9470, about 16% faster: four alternating 10-minute runs, 707.5 and 726.3 ms a frame on against 857.8 and 861.1 off. The time on the GPU drops by about as much (585.5-609.4 against 737.2-740.7 ms): the CPU waits less for it. At c7d538c2, about 3-4% faster (784.8-796.7 against 819.1 ms warm off), with copies up from about 120 to 152 MB a frame. |
+| Jackster ([1](https://github.com/Marvisak/VIctory/pull/3120#issuecomment-7196531194)) | RX 7900 XTX, Windows 10 | not stated | Slower: 1,769.9 against 1,229.5 ms a frame. Time on the GPU unchanged (155.7 against 161.6 ms); copies up from 203 ms / 380 MB to 492 ms / 597 MB a frame. One run each. |
+| Kajanos ([1](https://github.com/Marvisak/VIctory/pull/3120#issuecomment-7199321385)) | RTX 5080, Windows 11 | 20af9470 | No gain: the frame stays at preparing + GPU + copying back added up (320-350 ms), so nothing runs alongside. |
+
+What the runs show:
+
+- **The result depends on the host.** The world's submissions write title memory when they complete (copy-backs, bottom-of-pipe writes), so each completes before the next is prepared, and preparing, the GPU and copying back mostly stay in series: Kajanos's and imjustprism's hosts gained nothing. neonbyte1's host gained about 16% at 20af9470, all of it in less waiting for the GPU. One likely reason: there, waiting for the GPU is most of the frame (about 740 of 860 ms with it off), against about 190 of 330 ms on Kajanos's host and 160 of 1,230 ms on Jackster's, so there is far more to hide. Its two sessions also differ (3-4% at c7d538c2), so a matched pair at one head on another host would help.
+- **Work is held at the present on nearly every world frame with it on, and never with it off.** The values compute queues wait for are written by graphics submissions that are still in flight at the present; with overlap off those writes land at submission. Many presents then wait behind held work on their queue: on 58% and 89% of world frames in imjustprism's two runs at 20af9470.
+- **Copies grow with it on** on two hosts (Jackster, neonbyte1). This change does not alter what a refresh copies. The likely cause is that held work is released in more, smaller host submissions, each of which copies again the pages the title rewrote since the last one. Not confirmed yet.
+
+On this evidence, overlap helps on one host, does nothing on two and costs on one (Jackster, head not stated). It should stay off by default until the extra copies are explained and the difference between hosts is understood; per-submission snapshots and marks would let much more of the world overlap.
+
+### Conformance title
+
+The conformance title's GPU frame was measured in a window (`cargo demo`, 2560x1440), on an RTX 5070 Ti, Windows 11, with this change merged into a branch that has the conformance title. Steady 5 s windows at head 92137df3:
+
+| | default (off) | `VICTORY_GPU_OVERLAP=1` |
+|---|---|---|
+| scale 4 (207 draws, 4 submissions a frame): frame rate | 33.6 fps | 59.9 fps (held to the title's 60 Hz frame tick) |
+| scale 4: ExecuteCommandLists a frame | 27.8 ms | 1.5 ms |
+| scale 32 (1,999 draws, 32 submissions a frame): frame rate | 13.6 fps | 56.2 fps |
+| scale 32: ExecuteCommandLists a frame | 66.0 ms | 6.2 ms |
+
+Every list in that frame binds the views' marks bitmaps, so most of ExecuteCommandLists' remaining time is the once-a-frame wait before read marks are cleared.
+
+## Tests
+
+- New: a PresentX on a queue held at a fence wait is queued behind it, keeps its plane after the title releases it, and runs once the fence moves; a held action runs after the work before it and before the work behind it.
+- New: a submission held at a GPU gate returns from ExecuteCommandLists, and both its fence and its copy into a title buffer move only once it has completed. A blocking fence wait then ends.
+- Tests that read results straight after ExecuteCommandLists now wait for a fence as a title does. Tests that submit through title queues hold a shared lock, so a test holding the GPU finds no other test's work in flight. Tests run with overlap on unless `VICTORY_GPU_OVERLAP=0`.
+- `cargo test -p victory-gpu --lib`, in parallel and single-threaded, with and without `VICTORY_GPU_OVERLAP=0`: everything passes except `dynamic_slots_are_held_until_released` and `lists_share_a_table_and_copies_keep_their_views`, which fail the same way on `main` on this card (its view heap is smaller than `HEAP_VIEWS`). `views_bound_while_another_slot_gets_its_texture_do_not_wait` and `frame::tests::waits_end_on_ticks_and_count_frames` fail now and then on `main` too. `a_slot_rewritten_while_its_view_is_prepared_views_the_new_record`, which uses the same prepare hook as the first, failed once in parallel and then passed five reruns.
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`, with and without `--features victory-gpu/diagnostics`.
+- `cargo conformance`, with the switch off and on (also with a 5 s window, overlap on): all pass. With overlap on, 1 of 5 runs crashed with an access violation at process exit after every test had passed; not found yet.

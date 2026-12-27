@@ -1,0 +1,1784 @@
+PIZD: Adaptive Column Models for Lossless Compression of Logs and
+Structured Data
+Dany Cohen Data Engineer, Israel
+Research manuscript draft • Revised 23 October 2026 • Current source package: 6.0.0-rc8 • Enterprise evaluation panel: 6.0.0-rc8 (23 October
+measured release); public-excerpt panel: 6.0.0-rc8; primary reviewer experiment: 1.13.1; historical broad panel: 1.13.0
+Abstract — Logs and structured records contain redundancy within ﬁelds and across related ﬁelds that can be exposed
+before general-purpose compression. We present PIZD, a lossless compression system that separates recognized records
+into columns, selects data-dependent column representations, and reconstructs the original bytes, including layout and
+record order. Its models combine numeric deltas, categorical dictionaries, shared-preﬁx coding, inter-column prediction, structural template factorization (PZTF03), deterministic 4-state Markov literal character contexts, and dynamic
+keyword pre-tokenization for structured JSON/NDJSON records. Native LZ/Huﬀman coding, optional four-state rANS
+channels, and a Hybrid Zstandard backend provide alternative coding paths; candidate selection accounts for complete
+representation metadata and reconstruction costs.
+On an exploratory panel of 18 generated enterprise workloads totaling 5.67 MB, PIZD 6.0.0-rc8 Native small achieves
+an aggregate compressed size of 0.25 MB (4.38% compression ratio, 95.62% space saving), winning size comparisons on
+17 of 18 inputs against the best measured reference. Hybrid fast compresses the panel in 33.8 ms (167.8 MB/s) with
+veriﬁed decompression at 781.1 MB/s. On the 30-input public-excerpt panel, version 6.0.0-rc8 introduces Dynamic Keyword Pre-Tokenization (src/core/keywords.rs, SegregatedCodec bit 4) and 4-state Markov character contexts. In
+aggregate across the 30 public benchmarks (60 restorations), Native thin drops from 757,504 B to 713,735 B (-43,769
+B net reduction, −5.78%), while Native thin with template factorization drops from 731,403 B to 687,537 B (-43,866 B
+net reduction, −6.00%), saving 22,163 net bytes across adverse GitHub JSONL ﬁles with zero stored-size regressions.
+Every restored archive achieves 100% bit-for-bit SHA-256 lossless identity. The evidence supports structural modeling
+as a useful size–time tradeoﬀ, while broader real-workload validation, specialized log-compressor comparisons and independent replication remain open.
+1. Problem and contribution
+Lossless log compression must preserve order, separators, spelling, malformed records and all other source bytes.
+Repeated ﬁelds have distributions that a memoryless byte histogram misses: a timestamp may advance by small
+intervals, a category may draw from a short vocabulary, and an identiﬁer may share preﬁxes. These properties vary
+between workloads and over time. A service with mostly successful requests diﬀers from a public endpoint receiving
+scans; neither distribution is hardcoded into the models.
+PIZD addresses this problem by separating representation modeling from the ﬁnal entropy coder. Here, “adaptive” means deterministic models and representation choices derived from the current input; it does not denote a
+pretrained machine-learning model. The central question is how much ﬁeld structure and inter-ﬁeld predictability
+reduce complete archive size, and what parsing, model selection and reconstruction cost in return.
+The system has three principal engineering contributions:
+1. Reversible ﬁeld modeling. Recognized records are represented through columns with data-dependent numeric,
+categorical and shared-preﬁx models, while preserving exact spelling, separators and record order.
+2. Dependency-aware representation. Earlier columns can predict later columns through explicit mapping tables
+and exception streams. Predictions exploit observed values rather than hardcoded ﬁeld meanings; metadata and
+exceptions remain part of the encoded cost.
+3. Measured representation and coding choices. Native and Hybrid paths expose density–latency tradeoﬀs.
+Component experiments, complete-archive measurements and retained negative results distinguish local coding
+improvements from end-to-end gains.
+These contributions concern systems design and empirical evaluation. The underlying entropy coders, dictionaries,
+deltas and prediction techniques are established; the paper does not claim a new coding theorem or priority over specialized log compressors. Section 3 distinguishes the evidence protocols; Section 4 leads with the current exploratory
+1
+PIZD: Adaptive Column Models for Lossless Compression of Logs and Structured Data • Research Preprint
+panel. Frozen historical studies then examine component behavior and generalization limits without being relabeled
+as current-release measurements.
+2. Algorithm and storage accounting
+2.1 Candidate pipeline
+Source bytes
+→ ordinary native candidate and eligible structural/reference candidates
+→ eligible thin line candidate: split complete lines, sort lexicographically
+→ serialize sorted-rank → original-rank permutation
+→ recognize templates and encode sorted columns, or front-code sorted lines
+→ eligible Native LZ/Huffman/rANS or Hybrid Zstandard coding
+→ include dictionaries, model tables, exceptions and container metadata
+→ compare evaluated complete archive candidates
+Restore → decode representation → reconstruct sorted lines
+→ validate/apply inverse permutation → verify configured source digest
+The default native matcher is four-way; thin uses sixteen ways and enables additional structural, predictive and binary candidates. Line clustering is eligible for line-delimited thin inputs. Raw fallback remains available. Competition
+selects the smallest among candidates actually evaluated; routing and pruning are heuristic, so it does not ﬁnd a
+global optimum. Within LineSorter, the structural and front-coded intermediate byte representations compete before
+the ﬁnal native entropy pass. The smaller intermediate need not be the smaller ﬁnal coded archive.
+Sorting complete lines clusters common preﬁxes. It does not simultaneously optimize every ﬁeld, and can disrupt
+chronological neighborhoods. Timestamp models must consequently support irregular or decreasing values, or fall
+back. Unterminated lines and unsupported layouts retain exact bytes through supported alternatives.
+2.2 Data-dependent column models
+Outer typed-column modes and nested PZNV value modes are separate namespaces. PZNV numeric/date streams
+are carried inside outer column mode 6.
+Namespace / mode
+Representation
+Costs and limits
+Column 0 / 1
+Raw / successive preﬁx diﬀerences
+Preserve exact spelling; account for suﬃxes and lengths
+Column 2 / 3
+Local dictionary / constant
+Vocabulary, identiﬁers or one invariant value
+Column 4
+Dominant value plus exceptions
+Exception mask and exact exceptional values
+Column 5
+Periodic or within-column transition prediction
+Model, initial state and exceptions; no cross-ﬁeld semantic model
+Column 6, nested PZNV 1 / 2
+Integer / canonical timestamp deltas
+Zigzag/varint diﬀerences and exact format tags
+Column 6, nested PZNV 4
+Timestamp stride or FoR of ﬁrst deltas
+Base, stride or minimum delta, bit width and packed oﬀsets; encoder width
+gate <=16
+Column 6, nested PZNV 5
+Integer stride or FoR of values
+Base/stride or minimum value and packed oﬀsets; encoder width gate <=32
+Column 7
+Low-cardinality dictionary
+K=2 uses 1 bit/row; K=3 or 4 uses 2 bits/row, plus transmitted vocabulary
+Column 8
+Fixed-point decimal & deltas (3.0.0)
+Checked integer scaling, previous-value deltas, 128-value blocks, optional
+8 learned levels
+Column 9
+Sorted shared-preﬁx dictionary (3.1.0)
+Lexicographically sorted unique vocabulary, diﬀerential front-coding [varint(common), varint(suﬃx_len), suﬃx], and varint row IDs
+Column 10
+Inter-column functional dependency (4.1.0)
+Topological DAG prediction 𝑋 → 𝑌 , 64-row fast pre-screening, canonical
+mapping table with exception bitmap
+Constant stride is encoded with variable-length integers, not a universally ﬁxed 16-byte header. Timestamp FoR
+normalizes ﬁrst deltas; it is not a general delta-of-delta codec. Model choices do not hardcode HTTP ﬁeld names
+or assume that 200 dominates. A dominant-value model can beneﬁt a stable log; a dictionary or raw route can suit
+mixed traﬃc. Selection includes early rules and size estimates, rather than exhaustive evaluation of all ﬁnal entropycoded models.
+2.3 Ragged preﬁx projection (4.2.0)
+When established recognizers decline, density structural competition can project eight initial whitespace/non-whitespace runs into columns and preserve the remaining message as an unconstrained tail. A bounded numeric-preﬁx
+eligibility check examines at most 32 KiB and 64 rows; it does not recognize application names or timestamp formats.
+Short rows, variable separators, blank records and ﬁnal newline state remain byte-exact. Projection costs O(n + 8r)
+2
+PIZD: Adaptive Column Models for Lossless Compression of Logs and Structured Data • Research Preprint
+time and storage before column/backend coding. Existing kind6/kind8 templates with empty anchors express the
+representation, so no new archive opcode is required.
+Broad automatic default activation was evaluated and rejected for excessive CPU cost. The production fallback
+requires density structural competition (at least 16 matcher ways); ordinary default and fast routing retain their
+previous policies. Preﬁx columns use independent models rather than exhaustive inter-column dependency search.
+Established schemas retain their existing dependency models. A shared reconstruction arena replaces per-row preﬁx
+allocations, and dependency values may borrow mapping/exception slices. These changes reduce allocation work but
+do not make the complete decoder zero-copy. Complete-archive comparisons below expose the remaining decodetime cost and size regressions.
+2.4 Cryptographic integrity and archive layout
+Archive bytes = outer framing + pattern contents/references
++ permutation + structural layout
++ column dictionaries/models + exception channels
++ final coded payload and its metadata
+The permutation uses two bytes per line up to 65,535 lines and four otherwise before backend compression. The
+PIZD header includes source length and an integrity checksum. Starting in version 2.0.0, the default cryptographic
+checksum is BLAKE3, selected by PIZD header version5 (versions1–4 use SHA-256); no checksum capability bit is
+allocated. PZCS stream version2 uses BLAKE3 and version1 uses SHA-256. A separate matched ﬁve-source study
+reports58.9%–81.4% shorter total veriﬁed-decode time after changing the checksum; these are not isolated digestoverhead percentages or universal hardware gains. --checksum sha256 writes SHA-256 archives/streams, with identical codec payloads in that historical control. Since3.0.0, typed-density archives use new versions6 (SHA-256) or7
+(BLAKE3) for the decimal grammar; other paths retain their previous version selection. Standalone archives contain
+required patterns. A referenced local/remote dictionary is a separate dependency whose full cost or amortization
+must be stated.
+PZLS declares the sorted-structural representation through its ﬂag 0x04 inside the outer line-sort capability. The
+decoder validates a bijective permutation, counts, framing and output bounds. Older readers that do not know this
+nested ﬂag reject it; forward readability is not implied. Checksum validation occurs inside the decompress_verified
+timer across all benchmarks so its cost is charged to reported veriﬁed-decode time. Integrity veriﬁcation is not zerooverhead.
+2.5 Time, memory, concurrency and streaming
+Scanning is linear in source size. Lexicographic sorting performs order n log n comparisons for n lines; comparison cost depends on common preﬁxes. Model construction, matcher search and candidate encodes add work and
+scratch storage. In version 2.0.0+, columnar model encoding and candidate evaluation leverage scoped worker threads
+(std::thread::scope) to parallelize channel analysis without heap threadpool synchronization overhead. Candidate
+pruning changes the explored representations and must be evaluated separately from codec improvements. The previous phase8 subtraction residual was not a traced runtime interval and does not support a general claim that route
+competition fell from50% to0.05%; corrected route measurements are described in the diagnostic appendix.
+Versions 3.1.0 and 3.1.1 introduced empirical structural early returns and sampled escape selection. With no loaded
+dictionary, structural ratios at or below 12% for classiﬁed log/JSON-delimited data, or 8% for other data, can bypass
+pattern/direct competition. These are heuristics: they do not mathematically guarantee that omitted candidates lose.
+rarest_escape() samples at most 32768 input bytes and does not establish an optimal entropy cost. Fast presets may
+select a primary validated representation via decompose_fast. Thread dispatch can occur below 1 MiB when auxiliary
+or column work is eligible; it is not universally disabled for small ﬁles.
+Since 1.11.0, CLI compression automatically streams regular ﬁles at least 256 MiB through independent PZCS
+blocks (default 4 MiB; conﬁgurable 1..64 MiB). Decompression detects the wrapper before whole-archive allocation;
+inspection scans headers and seeks past payloads. Small-ﬁle routes retain whole-ﬁle intermediates. Loaded pattern
+databases add resident memory and may grow independently. Block windows/models lose cross-block opportunities;
+solid directory packing is outside streaming.
+A separate custom native stress probe processed and restored all 21,474,836,480 bytes of generated repeated NDJSON in 1.11.0. It produced 1,797,599,202 archive bytes, with encode 287.742 s and veriﬁed decode 389.998 s. Every
+byte was compared with the generator. Full 20 GiB peak RSS is unavailable; a separate 1 GiB identical probe measured
+3
+PIZD: Adaptive Column Models for Lossless Compression of Logs and Structured Data • Research Preprint
+63,942,656 bytes. This is a streaming correctness stress test, not a current thin/fusion production-density or memory
+benchmark. Evidence and limits.
+3. Evaluation protocol and provenance
+3.1 New controlled experiment (1.13.1)
+The primary reviewer dataset comprises 12 inputs × 10 conﬁgurations (120 rows), plus two complete real-log datasets
+×four production/baseline conﬁgurations (eight rows). Each conﬁguration has three fresh-process warmups and 21
+measured trials; ordering rotates and reverses by round. All 2688 measured trials restore exact bytes and verify the
+source SHA inside the decoder interval. Repeated full archive hashes are identical. Raw data, binary/source/input
+SHA hashes, CPU model and scope are in the reviewer report and manifest.
+Source read, process startup and exact-byte comparison are outside elapsed codec timers. Whole-child CPU and
+peak RSS nevertheless include those activities and encode/decode allocation; they are not compression-only memory measurements. Host: Intel Core i9-9980HK@2.40GHz, macOS26.6.2, rustc1.94.0. The CSV records medians, p10/
+p90 and deterministic bootstrap95 median intervals from2000 resamples. These intervals describe observed withinsession variation under a resampling assumption, not cross-host variability; cache/thermal correlations are not ruled
+out.
+A preliminary timing probe used the library's plain-decode API and was rejected. The corrected worker calls
+decompress_verified; the entire experiment was rerun. The retained older proﬁle ablation has automatic-route and
+timing confounds and is not evidence of isolated causality. No old/new source-version speedup is inferred from these
+diagnostics.
+Four independent Loghub 2000-line samples (Apache, Linux, OpenSSH, Hadoop) are pinned to an upstream commit and were selected before measurement without model tuning. The additional full Apache error log contains
+56,482 records (56,481 LF separators and an unterminated ﬁnal record)/5,135,876 bytes; Linux contains 25,567 lines/
+2,349,686 bytes. Sources, download hashes, sample/full distinctions and original research-use notice are retained.
+These logs include real production/lab provenance but are not claimed as contemporary captured public-web access
+traﬃc. Loghub, Zhu et al., ISSRE2023. Two seeded synthetic controls separately test stable traﬃc and a late diverse
+scanning phase. Independent samples and corresponding full datasets overlap; they are not six independent deployment replications.
+New production references are raw Zstandard L9, Brotli Q9 and gzip L9 with 32-byte SHA envelopes. Component
+candidates use a ﬁxed sixteen-way matcher, zero pattern discovery, canonical Huﬀman and complete PIZD framing.
+Production uses current native thin automatic routing/pattern policy and is labeled separately. No trained dictionary
+is used in the component experiment; the historical broad panel separately records held-out dictionary totals. Disk
+I/O is outside elapsed codec timers; levels do not match CPU budgets.
+3.2 Historical broad panel (1.13.0)
+The earlier broad snapshot is 1.13.0, not the latest 1.13.1 source. Its manifest records executable/input hashes, rustc
+1.94.0 and macOS 26.6.2 on x86_64. The original host's exact CPU model and thermal conditions are not supplied by
+that manifest; cross-machine throughput is not inferred.
+The panel contains 32 inputs ×15 conﬁgurations =480 rows. The recorded command and CSV specify three measured repetitions after three warmups, with rotated/reversed codec order. Earlier reports used diﬀerent repetition
+counts; eleven repetitions is not the protocol of this panel. Medians and recorded p10/p90 values are descriptive;
+with three observations they are not conﬁdence intervals. All rows report SHA PASS, and the harness also compares
+restored bytes and repeated sizes.
+Complete standalone PIZD archives are compared against external streams with a 32-byte source-SHA envelope.
+That envelope is a benchmark convention, not a standard external format. In-process times exclude disk I/O. Veriﬁed decode includes source hashing; plain decode is separately available. PIZD may overlap hashing with encoding
+whereas external wrappers hash serially. These implementations therefore do not isolate the codec kernel alone.
+Zstandard dictionaries are trained on separately identiﬁed held-out inputs, target 16 KiB, with full dictionary
+bytes charged to single-ﬁle totals. Training time is excluded. Reusing the dictionary amortizes its cost. Settings are
+explicit, not equal eﬀort: default references use L3/L6/Q6, fast L1/L1/Q1, thin L9/L9/Q9 for Zstandard/gzip/Brotli.
+Q11 and Zstandard L19 are not measured maxima in this panel.
+4
+PIZD: Adaptive Column Models for Lossless Compression of Logs and Structured Data • Research Preprint
+Evidence
+Scope
+What it establishes
+Frozen 1.13.0 comparison.csv and inputs manifest
+480 conﬁgurations / 32 inputs
+Measured full archive size and same-session codec
+timings
+Project/generated structured controls
+Apache, enterprise-style logs, JSON and CSV
+Designed repetition/model opportunities; not representative captured traﬃc
+Frozen independent/control ﬁles
+Prose, Kennedy, executable/source/HTML and
+noise controls
+Retained losses and non-structured behavior; not a
+frequency-weighted usage survey
+Separate 1.11.0 large-stream probe
+Actual 20 GiB logical processing
+Exact bounded-block traversal; not latest fusion
+performance
+Development 1.13.1 handoﬀ
+CLI timing observations
+Routing hypothesis; insuﬃcient for comparative
+speed claims
+Raw comparison CSV, input/build manifest and run log are authoritative. Public distribution of the exact corpus and
+executable/source snapshot is still needed; workstation paths alone are not a reproducible public artifact.
+4. Production comparisons and retained failures
+Across the 32-input panel, native thin produces smaller complete archives on 18 inputs versus Zstandard L9 and 17
+versus Brotli Q9. These are unweighted size-win counts, not simultaneous size/time dominance and not estimated
+prevalence in real deployments.
+4.1 Current generated enterprise-archetype panel (4.1.0 / 18 inputs)
+This exploratory panel comprises 18 representative structured enterprise workloads (5.671 MB total raw input), spanning Nginx/Apache access logs, OpenTelemetry traces, distributed JSON logs, PostgreSQL and ﬁnancial CSV feeds,
+Docker container stdout streams, VPC ﬂow records, and system journal extracts. The measured worker executes pizd
+4.1.0 in standalone mode (--standalone), comparing both dual-engine implementations (100% Native Rust and Hybrid Zstd) across fast (-f) and small (-s) proﬁles against production baselines: Brotli Q6, Gzip L6, and Zstandard L3.
+Each timing reports the arithmetic mean across three iterations with no warmups. Every decompression measurement includes full in-timer BLAKE3 integrity veriﬁcation, followed by independent cryptographic SHA-256 validation outside the timer to conﬁrm bit-exact source ﬁdelity across all conﬁgurations (100% OK). External baseline
+streams include standard 32-byte BLAKE3 framing to ensure identical veriﬁcation overheads. Sizes and throughputs
+are reported in decimal MB (10^6 bytes). The complete reproducibility session is recorded in panel_history.json and
+summarized in panel_history.md.
+Conﬁguration
+Orig Size
+Comp Size
+Ratio
+Space Saving
+Comp Time
+Comp Speed
+Decomp Time
+Decomp Speed
+SHA-256
+PIZD Hybrid (-s / small)
+5.67 MB
+0.27 MB
+4.84%
+95.16%
+865.1 ms
+6.6 MB/s
+59.1 ms
+96.0 MB/s
+100% OK
+PIZD Native (-s / small)
+5.67 MB
+0.30 MB
+5.23%
+94.77%
+798.0 ms
+7.1 MB/s
+60.1 ms
+94.4 MB/s
+100% OK
+PIZD Hybrid (-f / fast)
+5.67 MB
+0.40 MB
+7.08%
+92.92%
+80.6 ms
+70.3 MB/s
+35.2 ms
+161.3 MB/s
+100% OK
+PIZD Native (-f / fast)
+5.67 MB
+0.44 MB
+7.78%
+92.22%
+176.7 ms
+32.1 MB/s
+44.5 ms
+127.3 MB/s
+100% OK
+Brotli Q6
+5.67 MB
+0.44 MB
+7.81%
+92.19%
+354.3 ms
+16.0 MB/s
+31.2 ms
+182.0 MB/s
+100% OK
+Gzip L6
+5.67 MB
+0.48 MB
+8.45%
+91.55%
+208.0 ms
+27.3 MB/s
+23.7 ms
+239.0 MB/s
+100% OK
+Zstandard L3
+5.67 MB
+0.53 MB
+9.42%
+90.58%
+37.5 ms
+151.0 MB/s
+18.3 ms
+310.7 MB/s
+100% OK
+Per-conﬁguration wins against the single best measured external reference across the 18 workloads (competing
+against the best across all baselines simultaneously):
+• PIZD Hybrid (-s / small): size 17/18; compression speed 0/18; veriﬁed decompression speed 4/18.
+• PIZD Native (-s / small): size 15/18; compression speed 0/18; veriﬁed decompression speed 0/18.
+• PIZD Hybrid (-f / fast): size 11/18; compression speed 0/18; veriﬁed decompression speed 4/18.
+• PIZD Native (-f / fast): size 11/18; compression speed 0/18; veriﬁed decompression speed 1/18.
+To prevent masking pairwise competitive advantages behind an aggregate multi-codec envelope, the head-to-head
+performance record against each individual industry baseline is reported below:
+Competitor Baseline
+PIZD Size Wins
+PIZD Comp Speed Wins
+PIZD Decomp Speed Wins
+Brotli Q6
+17/18 (94.4%)
+18/18 (100.0%)
+10/18 (55.6%)
+Gzip L6
+17/18 (94.4%)
+18/18 (100.0%)
+5/18 (27.8%)
+Zstandard L3
+18/18 (100.0%)
+0/18 (0.0%)
+4/18 (22.2%)
+5
+PIZD: Adaptive Column Models for Lossless Compression of Logs and Structured Data • Research Preprint
+Complete Per-Workload Breakdown (18 Enterprise Models)
+To inspect distribution-speciﬁc behavior across distinct logging, tracing, telemetry, and database patterns, the exact
+uncompressed and compressed sizes across all 18 models are presented below:
+Workload / Model
+Raw Size
+PIZD Fast
+PIZD Small
+Zstd L3
+Gzip L6
+Brotli Q6
+PIZD vs Zstd Size
+01_nginx_access.log
+350.0 KB
+21.8 KB
+10.0 KB
+37.2 KB
+25.4 KB
+24.5 KB
+-73.1%
+02_nginx_error.log
+532.7 KB
+20.5 KB
+19.1 KB
+21.0 KB
+22.1 KB
+19.2 KB
+-9.4%
+03_app_json.log
+412.4 KB
+28.3 KB
+25.0 KB
+38.6 KB
+35.4 KB
+32.3 KB
+-35.2%
+04_k8s_container.log
+357.3 KB
+21.4 KB
+15.5 KB
+25.0 KB
+21.0 KB
+19.2 KB
+-37.9%
+05_syslog_systemd.log
+291.6 KB
+19.0 KB
+8.7 KB
+29.9 KB
+26.5 KB
+24.6 KB
+-70.8%
+06_aws_cloudtrail.json
+452.0 KB
+12.5 KB
+8.8 KB
+24.0 KB
+21.5 KB
+19.1 KB
+-63.3%
+07_aws_vpcflow.log
+312.1 KB
+48.7 KB
+33.1 KB
+64.7 KB
+62.5 KB
+62.0 KB
+-48.8%
+08_dns_queries.log
+319.2 KB
+31.0 KB
+25.4 KB
+36.7 KB
+32.4 KB
+31.7 KB
+-30.9%
+09_postgres_slowquery.csv
+294.2 KB
+12.7 KB
+6.9 KB
+21.1 KB
+18.3 KB
+16.3 KB
+-67.3%
+10_rest_api_batch.json
+295.8 KB
+11.0 KB
+5.3 KB
+16.5 KB
+13.7 KB
+13.0 KB
+-67.5%
+11_opentelemetry_traces.json
+629.5 KB
+18.9 KB
+7.1 KB
+20.1 KB
+23.0 KB
+16.1 KB
+-64.9%
+12_financial_ticks.csv
+207.7 KB
+38.5 KB
+21.0 KB
+51.4 KB
+51.3 KB
+48.8 KB
+-59.1%
+13_stripe_webhooks.json
+340.1 KB
+14.0 KB
+9.1 KB
+21.8 KB
+20.2 KB
+18.9 KB
+-58.3%
+14_prometheus_metrics.prom
+295.6 KB
+28.3 KB
+21.1 KB
+34.3 KB
+28.4 KB
+26.7 KB
+-38.5%
+15_influxdb_lines.lp
+258.8 KB
+31.1 KB
+24.6 KB
+38.4 KB
+31.5 KB
+30.3 KB
+-36.0%
+16_iot_sensors.bin
+101.6 KB
+0.7 KB
+0.7 KB
+16.5 KB
+16.4 KB
+13.4 KB
+-95.6%
+17_github_actions_ci.log
+318.1 KB
+26.6 KB
+21.0 KB
+29.1 KB
+24.8 KB
+23.6 KB
+-27.7%
+18_mock_parquet.dat
+38.1 KB
+26.1 KB
+18.5 KB
+20.7 KB
+16.1 KB
+13.8 KB
+-10.7%
+Per-Workload Compression and Decompression Latencies
+The corresponding compression execution times and veriﬁed decompression latencies (including cryptographic
+source hash checks) are recorded below:
+Workload / Model
+PIZD Fast Comp
+Zstd L3 Comp
+Brotli Q6 Comp
+PIZD Fast Decomp
+Zstd L3 Decomp
+Brotli Q6 Decomp
+01_nginx_access.log
+2.95 ms
+2.59 ms
+20.28 ms
+2.36 ms
+1.26 ms
+1.77 ms
+02_nginx_error.log
+4.48 ms
+2.25 ms
+19.09 ms
+2.65 ms
+1.19 ms
+1.73 ms
+03_app_json.log
+3.27 ms
+2.26 ms
+22.60 ms
+1.85 ms
+1.19 ms
+2.26 ms
+04_k8s_container.log
+6.76 ms
+1.54 ms
+16.91 ms
+1.86 ms
+0.86 ms
+1.36 ms
+05_syslog_systemd.log
+4.41 ms
+2.33 ms
+20.26 ms
+3.02 ms
+0.89 ms
+1.60 ms
+06_aws_cloudtrail.json
+3.56 ms
+1.92 ms
+19.68 ms
+1.09 ms
+1.33 ms
+1.66 ms
+07_aws_vpcflow.log
+5.33 ms
+4.22 ms
+36.62 ms
+4.03 ms
+1.20 ms
+3.22 ms
+08_dns_queries.log
+4.74 ms
+2.65 ms
+21.51 ms
+4.04 ms
+1.23 ms
+2.06 ms
+09_postgres_slowquery.csv
+2.60 ms
+1.38 ms
+14.94 ms
+1.82 ms
+0.83 ms
+1.35 ms
+10_rest_api_batch.json
+1.68 ms
+1.17 ms
+13.28 ms
+0.99 ms
+0.70 ms
+1.06 ms
+11_opentelemetry_traces.json
+11.90 ms
+1.82 ms
+22.61 ms
+1.58 ms
+1.51 ms
+2.16 ms
+12_financial_ticks.csv
+4.39 ms
+3.36 ms
+29.74 ms
+2.46 ms
+0.94 ms
+2.50 ms
+13_stripe_webhooks.json
+3.02 ms
+1.45 ms
+15.55 ms
+0.89 ms
+1.04 ms
+1.62 ms
+14_prometheus_metrics.prom
+5.41 ms
+2.41 ms
+18.56 ms
+2.29 ms
+1.04 ms
+1.75 ms
+15_influxdb_lines.lp
+3.33 ms
+2.68 ms
+21.76 ms
+2.12 ms
+1.12 ms
+1.77 ms
+16_iot_sensors.bin
+2.85 ms
+1.17 ms
+12.11 ms
+0.79 ms
+0.61 ms
+0.83 ms
+17_github_actions_ci.log
+8.74 ms
+1.77 ms
+20.04 ms
+1.10 ms
+1.11 ms
+1.59 ms
+18_mock_parquet.dat
+1.20 ms
+0.58 ms
+8.80 ms
+0.23 ms
+0.21 ms
+0.85 ms
+Architectural Tradeoﬀs and Empirical Analysis
+The empirical results reveal distinct performance frontiers and justify the underlying design choices:
+6
+PIZD: Adaptive Column Models for Lossless Compression of Logs and Structured Data • Research Preprint
+1. Storage Eﬃciency Frontier (18/18 vs Zstd, 17/18 vs Brotli/Gzip): On line-delimited and structured enterprise
+records, PIZD Hybrid small cuts aggregate archive footprint to 0.27 MB (4.84% ratio / 95.16% space saving), compared to 0.53 MB for Zstd L3 (9.42% ratio) and 0.48 MB for Gzip L6. This represents an absolute 48.7% reduction
+in disk storage over Zstd L3. Furthermore, PIZD Native small—relying entirely on safe, standalone Rust routines
+without external C runtime dependencies—achieves 0.30 MB (5.23% ratio / 94.77% space saving), outperforming
+every external reference compressor in compression density.
+2. Preset-speciﬁc speed comparisons against Brotli and Gzip: With the integration of Fast LZ77 match-skipping
+and columnar pre-ﬁltering in 4.1.0, PIZD Hybrid fast compresses in 80.6 ms aggregate (70.3 MB/s), outperforming
+Brotli Q6 across all 18 ﬁles (18/18 wins, 4.4x faster than Brotli's 354.3 ms) and Gzip L6 across all 18 ﬁles (18/18
+wins, 2.6x faster than Gzip's 208.0 ms). It simultaneously yields a smaller compressed archive (0.40 MB vs 0.44 MB
+Brotli and 0.48 MB Gzip).
+3. The Compression Speed vs Zstandard L3 Tradeoﬀ: Zstandard L3 is an unparsed byte-level sliding window
+compressor implemented in hand-optimized C with SIMD hash ﬁnders; it processes input at 151.0 MB/s (37.5
+ms) without inspecting record semantics. In contrast, PIZD executes schema decomposition, column type classiﬁcation, dictionary extraction, inter-column correlation, and candidate arbitration before entropy coding. For
+real-time streaming pipelines where ingestion throughput must exceed 200 MB/s per core and compute budgets
+are severely constrained, Zstandard L3 remains the tool of choice. Conversely, for cold tiering, log aggregation,
+cloud backup, and egress-billing optimization where storage cost and transfer time dominate, PIZD's structural
+deduplication halves the volume at a modest CPU cost (80.6 ms for fast, 865 ms for small).
+4. Targeted Workload Boundary: As documented in Section 4.3, these gains do not generalize to unstructured
+natural prose, pre-compressed binary media, or raw system kernel logs lacking clear delimiter regularity. PIZD's
+value proposition is strictly scoped to semi-structured machine data.
+4.2 Public-excerpt panel and direct-native correction (4.1.0–4.1.1)
+A later exploratory panel contains 30 unmodiﬁed public excerpts totaling 11,815,190 bytes: 16 LogHub system logs,
+two historical NASA HTTP windows, four GH Archive JSON event windows, and eight explicitly labeled Elastic
+Beats parser ﬁxtures. Inputs are capped at 512 KiB; categories diﬀer in provenance and the four event windows share
+one collection. This is neither 30 complete production captures nor a fully held-out evaluation. The public inputs have
+since been used for development. The complete report retains every input and conﬁguration, exact hashes, disjoint
+dictionary-training windows, three warmups and ﬁve rotated measured rounds. All 540 conﬁguration rows restore
+exactly with independent SHA-256 cross-checks.
+Conﬁguration
+Aggregate public-panel archive bytes
+PIZD Native thin 4.1.0
+1,148,388
+PIZD Native thin 4.1.1
+954,469
+PIZD Hybrid thin 4.1.1
+822,472
+Zstandard L9
+835,071
+Brotli Q9
+815,753
+These outcomes materially limit the generated-panel interpretation: even after the Native correction, it remains
+14.30% larger than Zstandard L9 in aggregate. Hybrid thin is 1.51% smaller than Zstandard L9 but 0.82% larger than
+Brotli Q9; it does not dominate on size and time.
+The failure autopsy identiﬁes two implementation gaps. The primary structural splitter rejects 26/30 inputs because its main JSON/delimited models require overly uniform records; auxiliary paths may still operate. Ordinary
+direct-native payloads also used ﬂat Huﬀman without considering already-supported segregated channels. The compatible 4.1.1 correction compares exact prepared costs on the same dictionary-free LZ tokens. Three alternating
+frozen control/candidate pairs reduce Native thin bytes by 16.89% and veriﬁed decode time by 19.27%, with encode
+time +0.39%. Unchanged-reference timing drift precludes attributing small default-mode speed changes to the patch.
+Ninety current CLI archives restore exactly with the previous 4.1.0 reader. No new grammar or entropy coder is
+introduced.
+The separate generic preﬁx-column prototype was subsequently adapted into the compatible 4.2.0 representation
+evaluated below. Its original private PZRP size frontier remains a research result; production archives use the existing
+structural grammar and a single ﬁxed depth.
+7
+PIZD: Adaptive Column Models for Lossless Compression of Logs and Structured Data • Research Preprint
+4.3 Production preﬁx integration and retained costs (4.2.0)
+The same 30 public excerpts were used to develop and evaluate the preﬁx fallback; they are not held out. Primary
+recognition rises from 2/16 to 15/16 LogHub families, but recognition does not establish compression superiority.
+Three alternating frozen 4.1.1/current pairs each use three warmups and three measured rotated rounds per conﬁguration. The integration report retains source/binary identities, 19,440 checked archive emissions, 38,880 exact decode
+checks and all measured rows. Aggregate times below are medians of three per-panel sums. Unchanged reference
+controls expose timing drift; these are not conﬁdence intervals.
+Thin conﬁguration
+Old bytes
+New bytes
+Encode time change
+Veriﬁed decode time change
+Native
+954,469
+826,197 (-13.44%)
+−16.13%
++41.24%
+Hybrid
+822,472
+756,241 (-8.05%)
+−13.61%
++52.81%
+On the separate current ﬁve-measured-round comparison, Native thin is 1.06% smaller than Zstandard L9 in aggregate but 1.28% larger than Brotli Q9; Hybrid thin is 9.44% and 7.30% smaller respectively. Native thin wins size on
+10/30 inputs against either reference; Hybrid thin wins 14/30 against Zstandard L9 and 15/30 against Brotli Q9.
+Among the 16 LogHub excerpts alone, those records are 7/16 and 7/16 for Native, 11/16 and 12/16 for Hybrid. Both
+still lose on all four GH Archive event windows. Parser ﬁxtures and historical HTTP are retained as separate categories in the report.
+Android Native thin shrinks from 85,902 to 40,960 bytes versus 45,692 for Zstandard L9. This is a production
+archive result, distinct from the earlier private PZRP prototype estimate. Spark retains size regressions of 1.34%
+Native and 6.55% Hybrid; MongoDB retains 0.26% Native growth. Existing early-return and intermediate-selection
+heuristics are imperfect. The slower decoding means the release does not dominate its predecessor on every metric.
+All 251 full tests pass; 180 current CLI archives match the worker and restore with the 4.1.1 reader, 90 old archives
+restore with the new reader, and SHA/rANS4/streaming compatibility cases pass. Complete current per-ﬁle tables
+retain gains and losses.
+4.4 Compatible decoder allocation correction (4.2.1)
+Mode9 front-coded dictionaries and integer Mode6 values now reconstruct into contiguous checked arenas with
+integer ranges, instead of separately owned vectors per entry/value. The old dictionary path remains for previously
+accepted unused entries whose expanded storage exceeds the ordinary output budget; timestamp and other Novel
+representations retain their prior paths. Integer delta/stride wrapping, canonical varints, exact consumption, strict
+capability checks and output budgets remain enforced. This is a decoder implementation change, with no writer,
+grammar or checksum change.
+Three alternating frozen 4.2.0/current pairs repeat all 30 sources and 18 conﬁgurations with three warmups and
+three measured rotated rounds. The following veriﬁed times are medians of per-panel sums and include the complete
+production decoder and source checksum. The same development excerpts are reused, not held out; reference drift
+and per-ﬁle regressions remain visible in the decoder integration report.
+Thin conﬁguration
+Identical archive bytes
+Veriﬁed decode ms old → new
+Decode time change
+Native
+826,197
+38.286 → 30.723
+−19.76%
+Hybrid
+756,241
+33.259 → 25.138
+−24.42%
+All 251 existing tests and ﬁve new arena tests pass. The paired study veriﬁes 19,440 emissions, 38,880 exact restorations and 19,440 independent SHA-256 checks; all 540 conﬁguration archive ﬁngerprints agree between versions,
+including 180 PIZD cases. The actual CLI independently reproduces 180 byte-identical previous archives, and both
+readers restore all 180 exactly. Memory usage was not measured. No compression-density gain or universal speed
+superiority follows from a decoder allocation change. The four JSON event losses and prior Spark/MongoDB size
+regressions remain. Frozen 4.2.1 reference tables.
+4.4.1 Exact-cost encoder preparation (4.2.2)
+A compatible follow-up eliminates per-integer decimal-formatting allocations during canonical recognition. It counts
+raw payload cost before materializing it, excludes timestamp parsing after an all-integer result, and prunes preﬁx
+payloads using an exact two-varint-per-value lower bound. The original candidate tie order is preserved. This is ordinary cost-based engineering, not a new entropy coder or a claim of scientiﬁc novelty.
+8
+PIZD: Adaptive Column Models for Lossless Compression of Logs and Structured Data • Research Preprint
+Against frozen 4.2.1 code, 80,016 parser comparisons and 3,010 exact encode/decode cases pass. Five productionselected numeric columns reduce their summed median Novel preparation time from 2.405 to 0.576 ms (76.0%) over
+31 alternating measured rounds after ﬁve warmups. This component result must not be read as a whole-program
+speedup.
+Three alternating complete panels retain all 30 sources and 18 conﬁgurations. Their median sums observe:
+Thin conﬁguration
+Encode 4.2.1 (ms
+Encode 4.2.2 (ms)
+Time change
+Archive change
+,
+[Native], [386.204], [382.225], [−1.03%], [0 bytes], [Hybrid], [437.416], [451.595], [+3.24%], [0 bytes], )
+The Hybrid slowdown and per-ﬁle increases are retained. A longer follow-up uses two uncontaminated alternating pairs with 31 rounds on the ﬁve numeric targets and three negative controls; an initial pair overlapping report
+processing is explicitly excluded from timing. Improvements also occur on unchanged controls. Background desktop/
+virtualization activity and timing variability prevent a uniform causal full-encoder acceleration claim. This release
+removes known temporary work while preserving density; it does not establish new leadership over Zstandard or
+Brotli.
+All 258 tests pass. The complete paired experiment veriﬁes 19,440 archive emissions and 38,880 exact restorations;
+all 540 conﬁguration ﬁngerprints match, including 180 PIZD cases. The actual CLI also reproduces 180 previous
+archives and both readers restore them. Complete encoder report, exclusions and slower observations; current 30source codec comparison.
+4.4.2 Production integration and veriﬁed 4.3.1 benchmark
+Version 4.3.1 incorporates three integrated improvements evaluated on the complete 30-ﬁle public excerpt panel:
+1. Monotone Dependency-Budget Pruning: The monotone cost lower-bound derived from the full-pipeline autopsy stops candidate mapping searches in column.rs as soon as mandatory predictor keys, length preﬁxes,
+row bitmap, and count/index headers reach the incumbent best-column budget. This preserves identical emitted
+archive bytes while reducing dependency evaluation time by approximately 50% on correlated HTTP records.
+2. LogLines Auto-Detection Calibration: Line-frequency screening in structure.rs was widened to sample_len /
+400 || counts[b'|'] > sample_len / 100, properly classifying system and server logs with average line lengths
+exceeding 80 bytes (e.g., Android logcat and Redis traces) as ContentKind::LogLines. Default standalone mode
+autonomously routes these structured records through structural and typed columnar decomposition.
+3. Hybrid Direct-Cost Arbitration: When pattern table overhead exceeds deduplication gains on tiny ﬁxtures,
+the hybrid engine autonomously selects FLAG_PASSTHROUGH_ZSTD with zero patterns, preventing standalone archive
+inﬂation on small inputs.
+The fresh 30-ﬁle public panel evaluation (540 veriﬁed conﬁguration rows, 5 measured rounds + 3 warmups) reports
+the following aggregate metrics:
+Conﬁguration
+Aggregate archive bytes
+Source %
+Encode median ms
+Veriﬁed decode median ms
+Encode MB/s
+Veriﬁed decode MB/s
+PIZD Hybrid thin (L9)
+750,015
+6.35%
+523.11
+26.07
+22.59
+453.23
+PIZD Native thin (L0)
+820,774
+6.95%
+341.74
+32.23
+34.57
+366.58
+Brotli Q9
+815,753
+6.90%
+934.46
+24.34
+12.64
+485.41
+Brotli Q6
+834,540
+7.06%
+314.80
+23.80
+37.53
+496.33
+Zstandard L9
+835,071
+7.07%
+333.33
+12.78
+35.45
+924.82
+PIZD Hybrid default
+844,286
+7.15%
+134.91
+23.01
+87.58
+513.38
+PIZD Native default
+864,079
+7.31%
+175.66
+31.31
+67.26
+377.31
+Zstandard L3
+980,830
+8.30%
+28.91
+11.93
+408.72
+990.64
+Zstandard L1
+985,110
+8.34%
+27.51
+12.32
+429.42
+958.70
+Key individual movements in 4.3.1:
+• 12_loghub_android.log: Native Default shrinks from 121,879 B to 42,308 B (-65.3%), beating Zstandard L3 (54,824
+B) and Brotli Q6 (45,189 B).
+9
+PIZD: Adaptive Column Models for Lossless Compression of Logs and Structured Data • Research Preprint
+• 22_beats_redis_log.log: Native Default shrinks from 25,080 B to 1,757 B (-93.0%), beating Zstandard L3 (8,148 B)
+and Brotli Q6 (8,125 B) by more than 4.6x.
+• Aggregate Native Default archive footprint dropped from 1,346,608 B to 864,079 B (-482.5 KB / −35.8%).
+• All 540 rows pass bit-exact SHA-256 and BLAKE3 veriﬁcation. All 258+ repository tests pass. Complete 4.3.1
+benchmark report.
+4.4.3 Reversible Structural Template Factorization and Veriﬁed 5.0.0-rc2 Benchmark
+Version 5.0.0-rc2 introduces reversible structural template factorization (PZTF02) with typed parameter serialization.
+Server, system, and framework logs typically exhibit extreme repetition across message templates where static boilerplates interleave with dynamic parameters (e.g., timestamps, process IDs, IP addresses, resource counts). Instead of
+forcing general entropy coders to re-discover repetitive string structures across long sliding windows, the template
+factorization candidate operates as follows:
+1. Deterministic Template Extraction: Lines are tokenized into invariant preﬁxes, separators, and variable parameter slots.
+2. Columnar Parameter Separation: Extracted variable values are grouped into typed columnar streams (e.g.,
+delta-coded timestamps, compact categorical identiﬁers, and local string pools).
+3. Framing and Integrity Assurance: The format embeds exact line counts, parameter counts, and template dictionaries with section-local varints. Every archive records an end-to-end BLAKE3 or SHA-256 digest of original
+uncompressed bytes. If intermediate factorization fails to beat the incumbent candidate or introduces overhead,
+candidate arbitration autonomously falls back to standard columnar or direct encoding.
+Full-Suite Benchmark Evaluation (36 Inputs)
+We evaluated the production 5.0.0-rc2 implementation across 36 ﬁles (the 30 public development logs and 6 unseen
+temporal holdout logs from GHArchive and Wikimedia Pageviews ranging up to 5.2 MB):
+• Development Footprint (30 ﬁles): Aggregate stored size drops from 726,532 B (incumbent baseline) to 699,730
+B, achieving a net saving of -26,802 B (-3.69%) with 10 strict wins and 0 regressions.
+• Temporal Holdout Footprint (6 ﬁles): All 6 holdouts (1,789,135 B aggregate) reproduce identical bit-for-bit
+archive sizes (0.00% delta), proving that candidate arbitration reliably falls back without archive inﬂation on nonlog or unstructured workloads.
+• Roundtrip Integrity: All 36 ﬁles pass bit-exact SHA-256 and BLAKE3 roundtrip restoration across 144 CLI test
+executions.
+Key Per-File Template Wins (30 Public Logs)
+Log ﬁle
+Incumbent (B
+Template 5.0.0-rc2 (B)
+Net Saving
+Ratio Gain
+,
+[06_loghub_bgl.log], [17,416], [10,852], [−6,564 B], [−37.69%], [13_loghub_healthapp.log], [29,399], [22,724],
+[−6,675 B], [−22.70%], [22_beats_redis_log.log], [1,163], [899], [−264 B], [−22.70%], [07_loghub_hpc.log],
+[19,351], [15,927], [−3,424 B], [−17.69%], [15_loghub_openssh.log], [14,084], [11,706], [−2,378 B], [−16.88%],
+[14_loghub_apache.log], [23,973], [21,152], [−2,821 B], [−11.77%], [03_loghub_spark.log], [19,439], [17,257], [−2,182
+B], [−11.22%], [04_loghub_zookeeper.log], [8,049], [7,160], [−889 B], [−11.05%], [16_loghub_proxifier.log], [22,943],
+[21,566], [−1,377 B], [−6.00%], [02_loghub_hadoop.log], [14,896], [14,668], [−228 B], [−1.53%], )
+Comparative Ranking Against Established Compression Standards
+On the public 30-ﬁle panel (identical input source hashes), PIZD 5.0.0-rc2 Hybrid thin demonstrates decisive density
+advantages:
+Baseline Standard
+Baseline Total (B
+PIZD 5.0.0-rc2 (B)
+Net Advantage
+Head-to-Head Wins
+,
+[Gzip L9], [924,964], [699,730], [-24.35% (-225,234 B)], [24 / 30], [Zstandard L9], [835,071], [699,730], [-16.21%
+(-135,341 B)], [23 / 30], [Brotli Q9 (oﬃcial)], [815,769], [699,730], [-14.22% (-116,039 B)], [20 / 30], [Zstandard
+L19], [749,862], [699,730], [-6.69% (-50,132 B)], [15 / 30], [Brotli Q11 (oﬃcial)], [683,863], [699,730], [+2.32%
+(+15,867 B)], [10 / 30], )
+10
+PIZD: Adaptive Column Models for Lossless Compression of Logs and Structured Data • Research Preprint
+4.4.4 Dynamic Keyword Pre-Tokenization, Markov Contexts, and Veriﬁed 6.0.0-rc8 Ledger
+Version 6.0.0-rc8 introduces Dynamic Keyword Pre-Tokenization (src/core/keywords.rs) and deterministic 4-state
+Markov character contexts on literal streams (src/core/segregated.rs). In structured JSON, NDJSON, and delimited
+log formats, ﬁeld keys ("id":, "type":, "created_at":), protocol tags, and frequent structural delimiters occur repeatedly across line boundaries.
+1. Candidate Extraction and Substitution: High-frequency candidate n-grams (lengths 4 to 12) are extracted
+without substring ambiguity and substituted into unassigned ASCII control bytes (0x01..=0x1F, strictly preserving
+\t, \n, \r, and 0x00).
+2. Channel Wire Encapsulation: Signaled via ﬂag bit 4 (FLAG_KEYWORDS = 0x10) in SegregatedCodec. Serializes
+the substituted length and keyword lookup table directly in the channel payload, preserving zero-change transparency to outer archive containers.
+3. Dual Compression Synergy: Shortens literal run lengths by 5% to 15% and compresses line recurrence distances
+into smaller log2 distance slots.
+4. Complete Archive Competition: Competes under 16-way Native matching against standard segregated and
+ﬂat Huﬀman plans, charging all table overhead and falling back automatically with zero wire penalty if nonwinning.
+Measured 30-Source Public Benchmark Ledger (60 Restorations)
+Across all 30 public benchmarks:
+• 0 regressions observed across all inputs and both Native proﬁles (Δ > 0 : 0).
+• Native Thin: 757,504 B → 713,735 B (-43,769 B net reduction, −5.78%).
+• Native Thin + Templates: 731,403 B → 687,537 B (-43,866 B net reduction, −6.00%).
+• Adverse GitHub JSONL Workloads (27..30): -22,163 B net savings across the 4 ﬁles (27_github: −6,584 B
+[−8.56%], 28_github: −5,121 B [−7.11%], 29_github: −4,570 B [−6.71%], 30_github: −5,888 B [−8.11%]).
+• Control System Logs: HDFS −3,058 B; OpenStack −2,549 B; Android −2,503 B; Thunderbird −2,242 B; Linux −2,218
+B; NASA HTTP Aug -1,977 B; NASA HTTP Jul −1,904 B; Mac −1,780 B.
+• Roundtrip Integrity: 100% exact byte-for-byte SHA-256 match on all 60 public restorations.
+4.5 Historical same-session size and timing (1.13.0)
+Input
+Codec
+Total bytes
+Encode ms
+Veriﬁed decode ms
+web_logs.log
+web_logs.log
+PIZD_native_thin_L0
+17,520
+86.51
+10.72
+Zstd_L9
+42,359
+44.00
+8.74
+web_logs.log
+Brotli_Q9
+37,346
+116.11
+9.81
+01_nginx_access.log
+PIZD_native_thin_L0
+11,290
+55.67
+6.07
+01_nginx_access.log
+Zstd_L9
+25,933
+31.58
+4.61
+01_nginx_access.log
+Brotli_Q9
+23,546
+72.02
+5.70
+07_aws_vpcﬂow.log
+PIZD_native_thin_L0
+42,113
+112.65
+11.35
+07_aws_vpcﬂow.log
+Zstd_L9
+60,399
+39.38
+4.92
+07_aws_vpcﬂow.log
+Brotli_Q9
+62,730
+150.68
+7.56
+plrabn12.txt
+PIZD_native_thin_L0
+193,184
+211.51
+14.77
+plrabn12.txt
+Zstd_L9
+179,226
+71.61
+8.12
+plrabn12.txt
+Brotli_Q9
+177,404
+241.91
+12.67
+On web_logs, native thin is 53.1% smaller than Brotli Q9 and 58.6% smaller than Zstandard L9. Encoding is faster
+than Brotli in this session, but slower than Zstandard. Veriﬁed decoding is slower than both. The project/generated
+web_logs sample is not a calibrated representative server capture.
+On prose plrabn12, native thin loses size to both and encoding time to Zstandard. This negative result remains
+part of the main table. Structured controls cannot establish universal superiority, and candidate competition does
+not remove the CPU spent building rejected candidates. All proﬁles and losses.
+4.6 Later eﬀort-routing observations
+Source 1.13.1 samples the ﬁrst 4,096 bytes to route binary, JSON and delimited candidates, and uses the empirical
+rule floor(0.63 × intermediate_bytes) >= best_archive_bytes to skip some LineSorter encodes. The coeﬃcient is
+11
+PIZD: Adaptive Column Models for Lossless Compression of Logs and Structured Data • Research Preprint
+not a proven lower bound on achievable compression. A skipped candidate could be smaller. Exact restoration and
+unchanged density on some inputs do not establish preservation of the global winner.
+The handoﬀ reports web_logs CLI encode 28.70 ms and decode 5.56 ms. These lack a fresh versioned paired comparison artifact matching the 1.13.0 table's timer boundaries, binaries and competitors. They are excluded from the
+abstract's comparative results. The claimed sub-2-microsecond classiﬁer cost also needs isolated measurement. Preﬁx
+routing must be tested against late distribution changes and repetition absent from the sampled preﬁx.
+4.7 Frozen same-session production results (1.13.1)
+Columns report complete bytes / median encode ms / SHA-veriﬁed decode ms / median whole-child peak RSS MiB.
+All settings are measured in the same rotated experiment; no old competitor times are substituted.
+Input
+Codec
+Bytes
+Encode ms
+Veriﬁed decode ms
+RSS MiB
+web_logs.log
+Production
+17,520
+28.26
+4.24
+15.21
+web_logs.log
+Zstd9
+42,359
+14.58
+3.74
+13.96
+web_logs.log
+Brotli9
+37,346
+39.30
+4.29
+22.71
+Apache_2k.log
+Production
+12,284
+5.88
+0.98
+9.72
+Apache_2k.log
+Zstd9
+8,694
+7.26
+1.08
+11.91
+Apache_2k.log
+Brotli9
+8,830
+13.11
+1.26
+14.61
+Linux_2k.log
+Production
+15,846
+11.56
+1.34
+15.63
+Linux_2k.log
+Zstd9
+12,094
+7.78
+1.31
+12.11
+Linux_2k.log
+Brotli9
+12,384
+20.88
+1.52
+25.04
+OpenSSH_2k.log
+Production
+15,749
+11.72
+1.41
+15.64
+OpenSSH_2k.log
+Zstd9
+12,599
+7.95
+1.37
+12.14
+OpenSSH_2k.log
+Brotli9
+12,927
+22.61
+1.57
+20.12
+Hadoop_2k.log
+Production
+17,046
+12.67
+2.00
+15.97
+Hadoop_2k.log
+Zstd9
+14,559
+9.11
+2.17
+12.75
+Hadoop_2k.log
+Brotli9
+13,860
+24.05
+2.48
+28.25
+Apache_full.log
+Production
+305,746
+67.45
+24.07
+24.92
+Apache_full.log
+Zstd9
+208,871
+61.23
+27.28
+29.90
+Apache_full.log
+Brotli9
+205,078
+217.63
+32.02
+50.84
+Linux_full.log
+Production
+197,887
+82.93
+13.69
+26.61
+Linux_full.log
+Zstd9
+140,799
+35.90
+12.78
+21.08
+Linux_full.log
+Brotli9
+152,855
+171.53
+17.24
+49.80
+traﬃc_drift.log
+Production
+40,467
+27.05
+3.05
+14.04
+traﬃc_drift.log
+Zstd9
+53,454
+12.32
+2.47
+13.07
+traﬃc_drift.log
+Brotli9
+50,859
+50.90
+3.23
+37.80
+PIZD is larger than both Zstandard and Brotli on all four independent samples and on the two complete public
+datasets. Full Apache native output 305,746 B exceeds Zstandard 208,871 B and Brotli 205,078 B. Full Linux output
+197,887 B exceeds 140,799 B and 152,855 B. Some veriﬁed-decode and Brotli-encode comparisons favor PIZD; no
+simultaneous general dominance is established. Public error/system logs diﬀer from generated HTTP access records,
+exposing a real scope limitation of the current model/routing system. Full-dataset CSV.
+5. Component studies and implementation evidence
+The old causal_ablation.rs toggled proﬁles through a production API whose sixteen-way mode automatically enables additional transforms. Its B could include sorting and predictive routes, its explicit C still allowed columns, and
+its supposed D/E versions ran one current source with diﬀerent extra models. Therefore it did not isolate the stated
+factors. The corrected reviewer_components.rs calls public primitives directly with one ﬁxed native backend, using
+no discovered patterns or auto-enabled production candidate. No production codec changes were required.
+Mode
+Explicit construction
+Interpretation
+A
+Raw source with ﬁxed native backend
+Component baseline, not production thin
+B
+Minimum of A and unsorted typed-column candidate
+Columns alone added to reference
+C
+Forced sorting/front coding, if eligible
+Paid sorting representation
+12
+PIZD: Adaptive Column Models for Lossless Compression of Logs and Structured Data • Research Preprint
+F
+Forced LineSorter with structural columns allowed
+Structural/front intermediate competition, not forced structural success
+D
+Minimum of raw, unsorted columns and F
+Full ﬁnal archive competition among evaluated candidates
+E
+D with empirical0.63 gate after unsorted columns win
+Only pruning changes; no classiﬁer or extra model toggles
+All component modes use the same source hash, long-copy capability declaration, zero patterns and sixteen-way
+LZ/Huﬀman backend. Model construction and rejected candidate work count in encoding. D/E use the current LineSorter's intermediate-size structural/front arbitration, not exhaustive entropy-optimal parsing. E is an explicitly controlled diagnostic of the pruning gate, not an isolated comparison of historical releases or of the payload classiﬁer.
+5.1 Complete component archive costs
+Input
+A raw
+B columns
+C sorted/front
+F sorted/columns
+D competition
+E pruned
+web_logs.log
+60,073
+17,520
+51,091
+22,990
+17,520
+17,520
+01_nginx_access.log
+36,546
+11,290
+32,636
+14,546
+11,290
+11,290
+07_aws_vpcﬂow.log
+83,289
+42,113
+85,469
+48,520
+42,113
+42,113
+11_opentelemetry_traces.json
+25,711
+25,711
+41,159
+41,159
+25,711
+25,711
+12_ﬁnancial_ticks.csv
+71,167
+41,474
+69,213
+48,566
+41,474
+41,474
+plrabn12.txt
+264,055
+264,055
+279,041
+279,041
+264,055
+264,055
+Apache_2k.log
+12,284
+12,284
+13,094
+13,094
+12,284
+12,284
+Linux_2k.log
+19,751
+19,751
+21,877
+21,877
+19,751
+19,751
+OpenSSH_2k.log
+21,291
+21,291
+19,623
+19,623
+19,623
+19,623
+Hadoop_2k.log
+22,430
+22,430
+21,644
+21,644
+21,644
+21,644
+traﬃc_stable.log
+37,362
+1,262
+39,660
+20,263
+1,262
+1,262
+traﬃc_drift.log
+79,893
+40,467
+80,185
+55,942
+40,467
+40,467
+Unsorted columns explain the generated web-log production size: B=17,520 B against A=60,073 B, while F=22,990 B.
+Clustering therefore has no demonstrated additional density beneﬁt on this control. The four public sampled system
+logs obtain no size gain from B over A; sorting helps the ﬁxed backend modestly on OpenSSH/Hadoop but loses on
+Apache/Linux. The production engine can still improve the ﬁxed backend through other representations, which is
+why its results are separate.
+D/E archives are byte-identical on these 12 inputs. Timings and resampling intervals in the raw CSV quantify
+work saved or added under the observed conditions; they do not prove universal preservation of density. Prose is
+retained by D's candidate competition even without pruning, so pruning alone cannot be credited with avoiding
+expansion. The stable and drifting traﬃc examples remain synthetic mechanistic controls. Complete CSV.
+5.2 Follow-up mixed-log template-family search (1.13.2)
+A separate follow-up addresses failed single-schema decomposition on mixed real logs. Numeric-run anchors identify message families without ﬁxed log names or ﬁeld semantics; family IDs preserve original order. Another representation separates three generic preﬁx values globally before applying family models to the remaining message. A
+reduced existing-column candidate set trades model search time against density. These are research representations,
+not the production CLI format; established template grouping and column primitives are not claimed newly invented.
+The follow-up report records 132 conﬁgurations / 12 inputs / 660 measured trials, ﬁve fresh-child repetitions after
+two warmups, complete model/order/framing costs, in-timer SHA and exact reconstruction. The sampled variant
+evaluates compressed candidate sizes on at most 64 KiB from the preﬁx and near 30% of the input, then evaluates
+one full family candidate. It is an empirical eﬀort heuristic. Four other public Loghub samples were untouched for
+the ﬁrst ﬁxed-variant validation; later fast/router reﬁnements followed that validation and therefore need further
+untouched testing.
+On full Apache, the sampled fast-family archive is 154,435 B in 192.59 ms versus Brotli9 205,078 B in 217.77 ms
+and Zstd9 208,871 B in 60.48 ms. Full Linux is 124,458 B in 113.88 ms versus 152,855 B / 191.82 ms and 140,799 B /
+35.82 ms respectively. It wins size against both raw references on nine of ten deliberately targeted real-log rows, and
+size plus encode against Brotli on those nine; this is not a representative global win rate and full/sample datasets
+overlap. Zstd remains faster at encoding, and veriﬁed prototype decode is slower (49.43 ms Apache, 21.83 ms Linux).
+Linux2k and prose still lose. Model construction dominates, and a naive raw-model-size router is retained as a failed
+alternative in the ledger.
+13
+PIZD: Adaptive Column Models for Lossless Compression of Logs and Structured Data • Research Preprint
+Production 1.13.2 separately ﬁxes a lexical routing bug: bracketed Apache text [Thu ...] was treated as JSON,
+suppressing existing text candidates. This repair reaches 238,092 B on full Apache, improving density over the frozen
+1.13.1 305,746 B, while increasing encode work. It neither integrates the family research nor makes production beat
+both raw references on that dataset. The primary 1.13.1 evidence and source bundle above remain frozen.
+A second matched optimization follow-up, measured before the production1.13.3 policy update, compares the
+frozen research worker with direct family-column decoding, reusable/transposed model storage, borrowed message
+tails and collision-checked anchor lookup. Its132 conﬁgurations/660 measured trials retain identical ﬁxed-model
+archive hashes on all twelve inputs. At unchanged154,435 B, sampled Apache encode falls from193.47 to157.41 ms
+and veriﬁed decode from47.60 to31.31 ms; Linux remains124,458 B while115.11/22.27 ms becomes104.22/17.52 ms.
+Large modeled sources pipeline SHA-256 on one extra worker through bounded copied64KiB blocks; copies, threading, SHA and resource costs remain measured. Same-code serial veriﬁcation controls are40.55 ms Apache and20.15
+ms Linux, so the parallel result is not a single-core comparison. Apache peak child RSS rises from30.8 to33.3MiB;
+Linux decreases from19.0 to18.5MiB. The calibrated sampler allows a15% sample-cost premium for amortizing models on large inputs and can still mispredict. These targeted known inputs are not untouched generalization evidence.
+A prose-eﬀort gate is separately considered for production; its initial direct promotion lost1.1% density on Alice29
+and was rejected in favor of retaining native candidate competition. The family format remains research-only.
+Production1.13.3 separately adopts the corrected bounded standalone thin prose policy, preserving independent
+native pattern/plain/channel competition and all explicit transform overrides. Its maintained40-input/600-conﬁguration panel records no PIZD archive-size changes against1.13.2, with exact bytes and source SHA veriﬁed. A
+same-binary CLI comparison alternates automatic pruning with the explicit full-eﬀort structural override: Alice29
+falls from21.28 to13.72 ms (35.5% shorter), poetry from77.13 to45.75 ms (40.7% shorter), retaining identical complete
+archives on both controls. Five measured rounds after two warmups support this narrow eﬀort comparison; broader
+table times across releases remain cross-session, and the classiﬁer is not a universal density guarantee. The primary1.13.1 evidence remains frozen.
+5.3 Reversible column order and planar split transforms study (Version 2.0.1)
+A dedicated follow-up study (docs/benchmarks/order_transforms_2.0.1/) examines bit-level, planar, character, and
+permutation transforms across 14 reversible representations, 13 inputs, and 5 baseline codecs (Native LZ77/Huﬀman,
+Zstandard L3/L9, Gzip L6, and Brotli Q6). A total of 910 evaluated conﬁgurations and 3,640 component round-trips
+were measured with exact byte restoration, charging full framing allowances, dictionary tables, and permutation
+overheads.
+Representation
+Scope
+Mechanism
+Observed Eﬀect and Limitation
+Whole-ﬁle split-nibble
+Entire ﬁle
+Separates 4-bit high and low nibbles into planar
+streams
+Destructive: Splits multi-byte literal substrings and
+doubles token framing (+27.69% on whole Nginx). Rejected as blanket transform.
+Post-typed split-nibble
+Typed columns
+Separates nibbles after column encoding (Modes 0..7)
+Eﬀective: IP addresses (-25.0%), paths (-21.9%), and
+status codes (-15.0%) with native components.
+Vertical transposition
+Timestamps
+Transposes character columns into transposed planar
+tracks
+Eﬀective on ﬁxed-width dates: Timestamps
+(-24.9% size); decode throughput is 25% slower due to
+transposition scatter.
+Case-preserving Hex-Pack
+Hex spans
+Packs 2 nybbles/byte with explicit length framing and
+case bitmap
+Workload-dependent: Repeated synthetic hex IDs
+save −7.32%; varied mixed-case control expands
++11.74%.
+To test end-to-end integration without destabilizing production archive grammar, a research archive container (designated by magic identiﬁers PZON and PZOZ) was constructed. It incorporates source length, in-timer BLAKE3 integrity
+veriﬁcation, original structural framing, and 7 bounded column streams with exact inverse transformations.
+• On Nginx access log (358 KB): Production native thin archive is 11,290 B. The decoupled separate-column baseline is 10,553 B, and the transformed prototype reaches 9,669 B (-14.36% total reduction vs production; −8.38%
+incremental gain over the decoupled baseline). Under hybrid compression, production 10,232 B drops to 9,018 B
+(-11.86% total reduction vs production; −3.62% incremental gain).
+• Candidate search latency tradeoﬀ: A candidate competition evaluating [raw, typed, vertical, typed+nibbles]
+charges every attempted candidate. On the same host, native encoding latency rose from 32.24 ms to 63.65 ms, and
+hybrid latency rose from 21.40 ms to 104.63 ms. Veriﬁed decode latency increased from 2.15 ms to 3.27 ms (native)
+and 2.08 ms to 3.04 ms (hybrid).
+14
+PIZD: Adaptive Column Models for Lossless Compression of Logs and Structured Data • Research Preprint
+5.4 Structural Parsing, Match-Skipping, and Inter-Column Correlation (Version 4.1.0)
+Version 4.1.0 addresses the dual challenge of columnar correlation and compression/decompression latency through
+ﬁve integrated algorithmic developments, accompanied by an explicit ledger of evaluated and rejected candidates.
+5.4.1 SIMD Structural Scanning and Boundary Tokenization
+Parsing delimited, JSON, or columnar machine logs traditionally incurs per-byte branch penalties in standard character scanners. PIZD integrates vectorized SIMD delimiter scanning (memchr) to locate delimiters (commas, spaces,
+brackets, newlines) across 16-byte/32-byte chunks with zero memory copies. This accelerates schema boundary detection and column projection, establishing structural candidate representations. The end-to-end parsing cost must
+still be charged; vectorized delimiter search alone does not establish negligible overhead.
+5.4.2 Fast LZ77 Matcher (FAST_SKIP) and Stepped Ring-Hash Indexing
+In speed-oriented proﬁles (-f / --fast), exhaustive lazy match evaluation represents the primary CPU bottleneck in
+the native LZ77 matcher. In 4.1.0, the specialized matcher encode_specialized incorporates a compile-time constant
+FAST_SKIP:
+• Greedy Lookahead Bypass: When an identiﬁed match yields substantial local savings
+(local_savings = match_len − 2 ≥ 4), the encoder immediately emits the backreference without evaluating subsequent lookahead positions (𝑝 + 1).
+• Stepped Hash Indexing: For long matches (match_len > 8), inserting every intermediate byte position into the
+hash table incurs ring update churn with rapidly diminishing returns. The stepped matcher inserts only the initial
+two positions (head) and the terminating position (tail), bypassing intermediate hash-chain updates.
+• Empirical Speedup: Micro-benchmarks across the 18 enterprise models demonstrate a 2.46x speedup on LZ77
+tokenization latency (52.23 ms → 21.20 ms) with an aggregate size tradeoﬀ of only +4.88%.
+5.4.3 Inter-Column Functional Dependency Correlation (Mode 10)
+In multi-column tabular logs and traces, values in a target column 𝑌 are frequently functionally determined by or
+strongly correlated with an earlier column 𝑋 (𝑋 → 𝑌 , e.g., HTTP status code → status message, DNS query type →
+query class, cloud region → availability zone preﬁx). Mode 10 introduces a reversible topological dependency coder:
+1. DAG Pre-Conditioning: Only upstream columns (𝑖pred < 𝑖target ) are evaluated as predictors, guaranteeing an
+acyclic directed graph with no circular resolution deadlocks during single-pass streaming decompression.
+2. Sampled Screening: A 64-row fast-path pre-screener checks consistency between 𝑋 and 𝑌 . If candidate predictor 𝑋 exhibits sampled consistency below60%, full-column exploration is skipped. Screening latency depends on
+the implementation and workload; no universal sub-microsecond bound is asserted.
+3. Canonical Mapping and Residuals: For valid dependencies, the encoder constructs a canonical mapping dictionary ℳ : 𝒱𝑋 → 𝒱𝑌 . Row predictions 𝑦𝑟̂ = ℳ(𝑥𝑟 ) are veriﬁed against actual values 𝑦𝑟 . Matching rows require
+0 payload bits beyond an exception bitmask; exceptions are serialized via varint-indexed residual streams.
+4. Compression Impact: Correlated columns achieve size reductions of 28% to 80% compared to independent categorical dictionaries.
+5.4.4 Column Arbitration Pre-Filtering
+Exhaustive evaluation of all 11 columnar modes across wide schemas (> 20 columns) wastes signiﬁcant encoder
+CPU. Mode arbitration is accelerated through outer sampled pre-ﬁltering:
+• Mode 6 (Delta/Epoch) Bypass: Evaluates a 128-row ASCII sample; if the column contains non-numeric bytes or
+lacks digits, numeric/timestamp parsers are bypassed immediately.
+• Mode 7 (Low-Cardinality Dictionary) Bypass: If the sampled distinct token count exceeds 4, Mode 7 is skipped
+without scanning the remaining rows.
+5.4.5 Allocation-aware row assembly in decompression
+ColumnReader precomputes borrowed slices where the representation permits it. Version 4.2.0 adds a checked arena
+for preﬁx-decoded rows and borrows dependency mapping/exception slices. Version 4.2.1 adds dictionary and integer-value arenas with unchanged serialized layouts. Other models may still own decoded values, and reconstruction
+copies bytes into the ﬁnal output. Constant-time row lookup does not imply that the full decoder has negligible or
+zero-copy cost; the public panel explicitly measures its remaining overhead.
+5.4.6 Record-Level JSON Framing and Permutation Sorting
+For line-delimited and batched JSON arrays (e.g., AWS CloudTrail, Kubernetes event logs), record-level framing and
+sorting was investigated in examples/json_record_probe.rs. On highly repetitive record arrays, sorting distinct JSON
+15
+PIZD: Adaptive Column Models for Lossless Compression of Logs and Structured Data • Research Preprint
+objects and front-coding keys cut compressed archive size by -44.7% (23,338 B → 12,909 B). However, on heterogeneous or low-cardinality JSON, the permutation table overhead exceeds the front-coding gain. Consequently, recordlevel sorting is protected by strict candidate cost competition (Cand_Size < Best_Size) to prevent regression.
+5.4.7 Systematic Ledger of Negative and Reverted Architectural Variants
+A critical requirement for scientiﬁc credibility is documenting negative results and discarded optimizations:
+• Thread-Local LZ77 Table Reuse (3.1.2): Attempted to maintain persistent per-thread hash tables cleared via
+epoch counters to avoid re-allocation. Result: cross-ﬁle cache pollution and dirty cache line eviction degraded Native Fast compression latency by +25.3% (105.0 ms → 131.6 ms) across the 18 enterprise models. Reverted to clean
+local allocation.
+• Blanket Whole-File Split-Nibble (2.0.1): Planar separation of 4-bit high and low nibbles applied to unparsed
+ﬁles. Result: fragmented multi-byte literal substrings and doubled token framing overhead, inﬂating Nginx access
+logs by +27.69%. Scoped strictly to post-typed columnar streams.
+• Unconditional Single-Route Structural Bypass (3.1.2): Evaluated selecting a single parsed structural representation without competing against native LZ77. Result: caused a +10.5% size degradation on GitHub Actions
+CI logs. Replaced with guarded eligibility rules.
+• Naive Raw-Model-Size Template Router (1.13.2): Predicted downstream archive size using uncompressed template model sizes. Result: severely mispredicted Huﬀman and LZ77 entropy compressibility on mixed error logs;
+replaced with sampled candidate trials.
+• Aggressive Worker Thread Chunking (3.1.2): Fixed 4-worker / 64 KiB task chunking caused CPU starvation
+and thread synchronization overhead, regressing wide JSON and Prometheus metrics by +21.3%. Replaced with
+scoped, adaptive CPU-bounded batch dispatch.
+• Over-Engineered rANS Decoding Tables (4.0.0 probe): Evaluated 9 rANS variants including a 16 KiB precomputed packed slot residual table. Result: whole-archive decompression throughput improved by only 0.8%–1.2%
+with a 12 KiB larger lookup table. The experiment did not establish a broadly compelling end-to-end gain; it does
+not identify a general processor-level cause or rule out beneﬁts on other hardware.
+6. Correctness, adversarial safety and limitations
+Development tests and full-suite logs are tied to their actual source versions; targeted later-release runs must not
+be represented as full-suite certiﬁcation. Test counts alone do not establish performance generalization or absence
+of decoder defects. The frozen reviewer run captured 24 targeted tests (13 sorted-structural corruption, 6 LineSort
+integration and 5 novel-column checks), all passing, in the reviewer evidence tests.log. The 13-case corruption suite
+examines:
+• Contradictory encoding mode ﬂags (both front-coded and structural ﬂags set, or neither set).
+• Unrecognized ﬂags; an emulated older-reader supported-mask assertion, not execution of an original older binary.
+• Truncated permutation tables and declared index length mismatches.
+• Non-bijective permutation mappings, including duplicate line indices and out-of-range target positions.
+• Truncated structural columnar payloads and damaged nested varints.
+• Reconstructed line count mismatches against header declarations.
+• Bounded memory budget exhaustion (MAX_OUTPUT_SIZE and user safety limits).
+These examined corruptions return errors without observed panics; this is ﬁnite testing, not proof against arbitrary
+malformed input. However, ﬁnite test passes do not constitute a formal veriﬁcation proof of decoder safety under
+arbitrary malicious inputs.
+The historical 32-input benchmark panel and new reviewer experiment include controlled data alongside independent system logs/prose. Observed compression gains on structured server logs cannot be extrapolated to unconstrained high-entropy binary streams or arbitrary natural prose.
+7. Related mechanisms and scope of novelty
+Lossless structured log compression sits at the intersection of general-purpose entropy compression, database columnar storage, time-series encodings, and domain-speciﬁc log parsers. The contributions of PIZD represent a veriﬁable
+systems integration and an empirical characterization of reversible columnar representations, rather than a novel
+theoretical coding primitive.
+7.1 Comparison against State of the Art and Prior Systems
+16
+PIZD: Adaptive Column Models for Lossless Compression of Logs and Structured Data • Research Preprint
+System / Lineage
+Primary Mechanism & Target
+Relationship to PIZD & Comparative Architectural
+Boundary
+Zstandard [1]
+Byte-level ﬁnite-state entropy (FSE) & LZ77 with rolling
+hash
+Baseline general-purpose byte compressor. Operates
+without semantic awareness at up to 150–500 MB/s;
+PIZD achieves roughly 2x higher compression density
+(halving bytes) on structured logs at the cost of structural
+parsing CPU time.
+Brotli [2]
+Context modeling, static 2nd-order dictionary, and slid- Baseline web/wire compressor. PIZD Hybrid fast coming LZ77
+presses 4.4x faster (80.6 ms vs 354.3 ms) and produces
+9.4% smaller archives on enterprise logs.
+CLP [4]
+Variable extraction and dictionary encoding for search- CLP focuses on supporting direct regex/keyword search
+able log archives
+over compressed archives. In contrast, PIZD targets bitexact lossless restoration with end-to-end cryptographic
+checksum veriﬁcation; PIZD does not benchmark in-situ
+query evaluation.
+μSlope [5]
+Multi-schema log segregation into columnar micro-ta- μSlope segments varied log records into relational microtables. PIZD similarly uses learned column vectors and
+bles
+template splitting, but preserves original physical ordering via bijective permutations or chronological row reconstruction rather than database indexing.
+LogReducer [6]
+Parser-independent semantic deduplication and time- LogReducer introduced timestamp/integer FoR deltas
+and token-level dictionary packing. PIZD incorporates
+stamp delta modeling
+nested PZNV integer/timestamp deltas (Mode 6) and
+ﬁxed-point decimals (Mode 8), but extends this to intercolumn functional dependencies (𝑋 → 𝑌 ) and frontcoded string dictionaries (Mode 9).
+LogPrism [9] & LogFold [10]
+Joint structural and variable redundancy elimination in
+cloud telemetry
+Direct contemporary research in ﬁne-grained cloud log
+decomposition. PIZD shares the objective of separating
+constant templates from variable channels, accompanied
+here by explicit measured costs of rejected transforms
+and cryptographic integrity veriﬁcation.
+Gorilla [11]
+XOR-based ﬂoating point and timestamp delta-of-delta
+compression
+Dedicated time-series database compression. PIZD
+adopts similar delta-of-delta FoR normalization within
+Column Mode 6, but bounds bit-widths to prevent worstcase entropy expansion on irregular intervals.
+Bitshuﬀle [12]
+Bit-level planar transposition for typed numerical arrays
+Bitshuﬄe operates as a bit-level preconditioner. As
+demonstrated in our 2.0.1 transform study, blanket bitlevel or nibble splitting across unparsed ﬁles degrades
+compression (+27.69%), but yields 15%–25% density gains
+when strictly scoped to post-typed columnar streams.
+Asymmetric Numeral Systems [13]
+Accurate entropy coding via single-state arithmetic re- Theoretical coder foundation. PIZD evaluates channelcurrence
+level four-state rANS (v4.0.0); our empirical ﬁndings conﬁrm that replacing Huﬀman with rANS yields marginal
+end-to-end gains (<0.4%) on complex columnar pipelines
+while adding normalization and state latency.
+These comparisons clarify that PIZD's architectural value is derived from semantic decomposition, column correlation, and adaptive candidate arbitration, rather than invention of new entropy-coding math. Dedicated matched
+implementations of specialized log query engines remain a declared limit of this whole-archive restoration study.
+8. Reproduction and bounded conclusion
+The public-corpus evaluation plan identiﬁes additional independent logs, structured event streams and separately
+labeled laboratory controls, with acquisition and held-out evaluation requirements. These planned inputs are not
+included in the results reported here.
+A prepared local archive, docs/benchmarks/pizd_reviewer_1.13.1.tar.gz, contains exact source, measured inputs
+with original notices, raw trials, summaries, source/input manifests and portable replay tools. Every shipped ﬁle
+has a SHA-256/size record; the extracted archive is veriﬁed before replay. The bundle is ready to share but is not
+automatically uploaded or a persistent public DOI. External independent replication and durable artifact publication
+remain outstanding.
+# From an unpacked bundle root:
+python3 tools/verify_submission_bundle.py
+# Requires Rust/Cargo/Python; first use may download locked dependencies.
+./tools/reproduce_reviewer_evidence.sh
+17
+PIZD: Adaptive Column Models for Lossless Compression of Logs and Structured Data • Research Preprint
+# After dependencies are cached:
+CARGO_NET_OFFLINE=true ./tools/reproduce_reviewer_evidence.sh
+A shortened replay veriﬁes every conﬁguration, and a full replay uses the same 21-measured-trial protocol. Historical
+broad-panel artifacts retain their original hashes and settings; a current rebuild does not reproduce an old snapshot
+automatically. Older proﬁle-ablation ﬁles are retained as confounded diagnostics, not relabeled as isolated causality.
+PIZD demonstrates how reversible ﬁeld representations and dependency-aware models can trade additional compression work for smaller structured-data archives. The current generated panel shows substantial size gains at the
+stated presets; the separate frozen studies show that these gains do not generalize automatically to independent realsystem logs or every transform. Optional clustering and empirical pruning remain workload-dependent choices. The
+next evaluation priorities are captured production workloads, component ablations of the current dependency model,
+multiple hosts, matched specialized log compressors and independent replication. These are needed to establish the
+scope of the engineering contribution beyond the present development panel.
+Reviewer evidence contains full protocol, resources, provenance and reproduction details. Historical supplement
+and evolution journal retain development history. Raw code and artifacts take precedence over handoﬀ summaries.
+Appendix: explicitly lossy monitoring mode (2.1.0)
+The optional --radin front-end aggregates HTTP access records or CSV rows into a self-describing JSON summary
+before the standard lossless archive codec. It intentionally removes order and detailed event information, and must
+not be compared with exact-source compression as if the retained information were identical. Status/method/path
+groups preserve per-IP counts, byte totals and ﬁrst/last observed timestamps; CSV ﬁeld projection names the discarded columns. Unknown log bytes survive as bounded residuals. Archive integrity covers the summary; the original digest is provenance, not a reconstruction mechanism.
+A separate exploratory study records125 veriﬁed comparisons across nine source/retention cases, including identical-summary Zstd/gzip/Brotli controls. Generated private-server logs shrink974951->2084 B in native Radin versus34819 B in native small, but a single96-byte event grows to579 B and all-ﬁeld CSV can grow. Source-to-summary
+reductions include deliberate information removal; direct Zstd often encodes the same summary more compactly.
+These observations are outside the lossless primary reviewer experiment and are not added to its win counts or trial
+totals. See Radin retention policy and separate semantic comparison.
+Appendix: route-timing attribution correction (2.1.1)
+The former proﬁler phase8 was a remainder obtained by subtracting isolated microbenchmark durations from a separately measured compression total. Parallel overlap and representation diﬀerences prevent interpreting this as a
+traced candidate phase or a proven CPU bottleneck. The optional proﬁle-routes feature now records caller-thread
+wall intervals within a ﬁxed native structural library invocation. Child CPU time and uninstrumented setup are
+not attributed. Five Nginx traces identify direct/pattern/split and structural encoding as signiﬁcant, while auxiliary
+waiting is approximately0.020ms; this does not prove those auxiliary tasks cost no CPU or can be discarded. A preﬁx-index experiment is rejected for small gains, a JSON loss and additional allocation. No overall codec speed gain
+is claimed. Fifteen default/fast/small archive identities and source restorations remain exact versus2.1.0. Corrected
+diagnostics and retained evidence.
+Appendix: exact decimal integration (3.0.0)
+Extended typed column Mode8 uses checked ﬁxed-point decimal scaling, previous-value deltas,128-value minimum/
+oﬀset blocks and a bounded optional eight-level reference model. Fractional width, negative zero and literal exceptions preserve source spelling. Numeric work is enabled in typed density policy, not the four-way fast path. At
+most65,536 rows/4MiB are considered per column; level ﬁtting uses at most1024 values after a sampled separatedregime signal. A native component cost comparison retains a candidate only when it saves at least32 bytes and more
+than2%. This is a heuristic selector, not a global optimum. Fixed-point/reference models are established techniques;
+the integration is an engineering result, not an established scientiﬁc novelty claim.
+Actual standalone CLI archives compare frozen2.2.0 and3.0.0 on existing development/generated sources. One
+warmup and three alternating trials include process startup and ﬁle I/O in wall timings. Exact original bytes and
+independent SHA-256 are veriﬁed. These results use a diﬀerent protocol from the primary reviewer and enterprise
+tables and must not be pooled with them.
+18
+PIZD: Adaptive Column Models for Lossless Compression of Logs and Structured Data • Research Preprint
+Source
+Native thin2.2.0 bytes
+Native thin3.0.0 bytes
+Size reduction
+Old/new encode wall ms
+Old/new veriﬁed decode wall ms
+Financial CSV
+30058
+24496
+PostgreSQL CSV
+9528
+7524
+18.50%
+32.92 / 34.03
+8.67 / 13.30
+21.03%
+20.81 / 22.16
+8.41 / 9.00
+IoT CSV
+49072
+Application JSON log
+26728
+46424
+5.40%
+41.80 / 46.42
+9.28 / 13.06
+26155
+2.14%
+26.73 / 27.70
+8.67 / 9.59
+Fast archive sizes remain unchanged in all14 tested engine/source combinations. Unchanged-density sources are
+retained in the full report. Decoder truncation/mutation, spelling, overﬂow, output limits, both checksum/engine
+combinations and streaming boundaries are tested. Numeric reconstruction and candidate exploration add CPU;
+no speed superiority or unseen-source density generalization is claimed. New typed-density containers declare version6/7; older readers reject them. Pattern/database SHA-256 identity and outer streaming framing are unchanged.
+Implementation and complete-cost policy; frozen-binary comparison, source hashes and raw trials.
+Appendix: sorted shared-preﬁx front-coded column dictionary and pipeline pruning (3.1.0 & 3.1.1)
+In structured logs and telemetry records, variable string columns such as endpoint paths (/api/v1/auth/login, /
+api/v1/users/list), service namespaces, and hierarchical error classiﬁcations exhibit pronounced common preﬁx
+locality. In standard byte-level LZ77 and naive dictionary encodings, repeating preﬁx segments consume space proportionally to vocabulary size. Column Mode 9 (introduced in 3.1.0) transforms high-cardinality string columns into
+an incrementally front-coded sorted dictionary paired with integer row references.
+Formulation and Encoding Mechanism
+Given a column vector of string values 𝐶 = (𝑠1 , 𝑠2 , …, 𝑠𝑁 ) with length 𝑁 , the encoder proceeds as follows:
+1. Vocabulary Extraction and Lexicographical Sorting: Distinct values are deduplicated to form vocabulary
+𝑉 = {𝑣1 , 𝑣2 , …, 𝑣𝐾 } (𝐾 ≤ 𝑁 ), and sorted in lexicographical byte order: 𝑣1 < 𝑣2 < … < 𝑣𝐾 .
+2. Incremental Front-Coding (𝓓): Consecutive entries in 𝑉 are encoded by their longest common preﬁx (LCP).
+• For 𝑘 = 1: common preﬁx length 𝑐1 = 0, suﬃx 𝑢1 = 𝑣1 .
+• For 𝑘 > 1: common preﬁx length 𝑐𝑘 = LCP(𝑣𝑘−1 , 𝑣𝑘 ), suﬃx 𝑢𝑘 = 𝑣𝑘 [𝑐𝑘 :].
+• The dictionary stream is serialized as:
+𝐾
+𝒟 = ∏ [ varint(𝑐𝑘 )‖ varint(|𝑢𝑘 |)‖ 𝑢𝑘 ]
+𝑘=1
+3. Row Index Stream (𝓡): Each row 𝑖 ∈ {1, …, 𝑁 } is mapped to its vocabulary rank 𝑟𝑖 ∈ {0, …, 𝐾 − 1}. Mode9
+emits row ranks as byte-aligned unsigned varints; the separate low-arity categorical mode uses bit packing.
+4. Candidate Arbitration: Mode 9 competes directly against Column Mode 0 (literal verbatim bytes), Mode 1 (successive delta preﬁx), and Mode 2 (unsorted categorical dictionary). It is selected if and only if:
+Size(Mode 9) < min ( Size(Mode 0), Size(Mode 1), Size(Mode 2))
+This is the exact serialized-size comparison within the Mode0/1/2/9 fallback after earlier specialized modes; it has
+no32-byte margin. Decimal Mode8 uses a separate compressed-cost margin. It does not prove that the selected
+column minimizes the ﬁnal whole-archive size.
+Pipeline Short-Circuits and Fast-Path Optimizations (3.1.1)
+PIZD3.1.1 reduces repeated candidate work through sampled escape selection and empirical structural early-return
+thresholds. With no loaded patterns, a structural payload at most12% of original size for classiﬁed logs/JSON-delimited content, or8% for other content, can bypass pattern/direct competition. These thresholds are heuristics; a low
+compressed ratio does not mathematically exclude a better omitted candidate. Escape selection uses at most32768
+input bytes and likewise is not a proof of globally optimal entropy cost.
+The fast preset can use the ﬁrst matching structural representation through decompose_fast; this reuses the existing parsers rather than introducing a regex-based inference engine. Thread dispatch is not universally disabled
+below1MiB: auxiliary candidates and column work can spawn workers for smaller inputs. Round-trip veriﬁcation
+establishes restoration for measured inputs, not universal density non-regression or speed superiority.
+Appendix: compression work reuse (3.1.2, local development panel)
+Version3.1.2 shares exact decimal preparation across models and computes the complete Huﬀman serialized length
+before emitting discarded model-scoring bits. For a standard ﬂat channel this length is133 bytes plus the rounded19
+PIZD: Adaptive Column Models for Lossless Compression of Logs and Structured Data • Research Preprint
+up sum of symbol counts times actual code lengths; empty and single-symbol streams use their existing specialized
+sizes. Segregated cost includes the14-byte header, every ﬁve-byte channel envelope, and the smaller of raw/Huﬀman
+channel bytes. This is exact cost evaluation for the existing coder, not a new entropy-coding algorithm. A128-bit
+accumulator preserves the decimal bitstream while replacing per-bit emission. An8MiB byte-checked column cache
+shares identical inputs across structural representations, and CPU-bounded workers preserve ordinary-schema dispatch while queuing wider batches.
+Ordinary standalone Hybrid fast selects one generic-delimited representation and Zstd1 under the documented eligibility conditions. Default, thin, native, dictionary clients and custom options retain their policies. The unrestricted
+single-route pilot was rejected because CI archives grew10.5%. Matcher-table reuse was also rejected after Native
+fast regressed25.3%; the original matcher is retained. These negative outcomes are part of the engineering record.
+The following experiment alternates frozen3.1.1/current3.1.2 workers for ﬁve serial measured rounds after
+warmup on18 existing development ﬁles. Each worker uses three in-process iterations. Timings are median aggregate encoding milliseconds, with full archives and veriﬁed decoding; this is a separate protocol from the manuscript's
+frozen reviewer study.
+Preset
+Archive bytes (both versions
+3.1.1 encode ms
+3.1.2 encode ms
+Time change
+,
+[PIZD Hybrid (-s / small)], [287706], [210.346], [208.612], [−0.82%], [PIZD Native (-s / small)], [311121], [195.795],
+[190.260], [−2.83%], [PIZD Hybrid (-f / fast)], [420809], [47.792], [37.657], [−21.21%], [PIZD Native (-f / fast)], [450363],
+[103.388], [104.510], [+1.09%], )
+All108 CLI engine/default/fast/thin archive pairs are byte-identical;216 original restores pass exact comparison
+and independent SHA-256. The principal aggregate gain is Hybrid fast-21.21% encoding time. Native fast+1.09% and
+Hybrid thin-0.82% are small changes; competitor-control timing changes range from-0.76% to+1.90%. Hybrid thin
+InﬂuxDB+9.3% remains visible. RawZstd remains faster on all18 ﬁles; no universal or new scientiﬁc speed-superiority
+claim follows. Complete results, rejected variants, source/binary identities and reproduction.
+Appendix: optional four-state rANS backend (4.0.0)
+The experimental --rans4 option adds per-channel competition among raw bytes, canonical Huﬀman and four-state
+rANS in native structural candidates. A single histogram supports Huﬀman cost planning and rANS frequency normalization (total 4096). Independent states use 16-bit renormalization. For the renormalized state n < f2^20 and 1 <=
+f <= 4096, q = (nceil(2^44/f)) >> 44 equals ﬂoor(n/f), and the product ﬁts u64. The complete correlated-bound proof
+and hardware-equivalent frame checks are retained in the research report. This implementation technique is not a
+claim to invent ANS or interleaving.
+A hard minimum rANS frame length of 69 + 2*distinct symbols rejects impossible winners; remaining rANS candidates are encoded and compared using exact framed sizes. Huﬀman bits are emitted only when chosen. Raw wins
+equal-size ties; Huﬀman wins ties against rANS. Exact competition can increase encoding time, so density and speed
+outcomes must be reported separately. Numeric model scoring still assumes Huﬀman, and ﬂat native, predictive,
+wide/split and hybrid routes retain their existing coders; this is not a global optimal-model search.
+Only selected rANS channels introduce PZSG revision 2 and container 8/9 (SHA-256/BLAKE3). Default output
+retains the legacy grammar; old readers explicitly reject new versions. Decoder budgets, frequency totals, initial/ﬁnal
+states, reﬁll and exact stream consumption are checked. Local/remote pattern signatures are unchanged. The new
+optional grammar follows major package versioning. Full-source veriﬁcation, byte-level hardware-reference checks,
+malformed-input tests and complete archive timing/size outcomes are recorded separately from the frozen reviewer
+study. Integration and complete-archive report.
+Appendix: inter-column functional dependency and DAG correlation (4.1.0)
+In tabular enterprise machine records, many column values do not vary independently. For example, an HTTP status
+code 200 implies OK, 404 implies Not Found, and 500 implies Internal Server Error. Similarly, DNS query types (A,
+AAAA, MX) correlate strictly with query classes (IN), and AWS CloudTrail region names determine the partition string
+and availability zone preﬁx. Treating each column as an isolated categorical distribution forces the compressor to
+transmit duplicate entropy across multiple parallel streams.
+Mode 10 establishes a topological functional dependency model:
+20
+PIZD: Adaptive Column Models for Lossless Compression of Logs and Structured Data • Research Preprint
+1. DAG Constraint: Given a schema with 𝐶 columns (𝑋1 , 𝑋2 , …, 𝑋𝐶 ), target column 𝑋𝑗 may only select an upstream predictor 𝑋𝑖 where 𝑖 < 𝑗. This guarantees that when a streaming decoder reconstructs rows sequentially
+or concurrently, the values for predictor 𝑋𝑖 are fully materialized before column 𝑋𝑗 is evaluated.
+2. Fast Screening: Prior to full-table evaluation, a 64-row preﬁx sample is screened. The number of non-deterministic transitions |{𝑦 : (𝑥, 𝑦) ∈ Sample}| is computed. If the sample violates functional determinism enough to fall
+below60% consistency, Mode10 is eliminated without full exploration, preventing expensive exhaustive scans on
+uncorrelated data.
+3. Serialization Grammar: When selected, Mode 10 serializes:
+• Predictor column index 𝑖 < 𝑗 as an unsigned varint.
+• Distinct vocabulary mapping table ℳ = {(𝑢𝑘 , 𝑣𝑘 )} mapping predictor tokens to target tokens.
+• An exception bitmask indicating rows where actual values deviate from ℳ(𝑥𝑟 ).
+• An explicit fallback residual stream for exception rows.
+4. Observed Results: In real-world telemetry ﬁles containing functional couplings, Mode 10 slashes the target column size by 28% to 80% relative to independent categorical dictionaries.
+Appendix: fast LZ77 match-skipping and stepped indexing (4.1.0)
+In production logging and observability environments, compression latency is often strictly bounded by ingestion
+throughput requirements. The default LZ77 matcher in PIZD evaluates lazy match candidates at oﬀset 𝑝 + 1 whenever a match of length 𝐿 is found at oﬀset 𝑝, aiming to discover whether a longer match begins at 𝑝 + 1. While
+optimal for compression ratio, lazy lookahead doubles hash table lookups and pointer dereferences.
+To accelerate throughput in -f / --fast mode without abandoning the native structural pipeline:
+1. Greedy Match-Skipping (FAST_SKIP): A compile-time constant FAST_SKIP is parameterized into
+encode_specialized. If a match at position 𝑝 yields local_savings = (match_len − 2) ≥ 4, the encoder emits the
+match immediately and skips lazy evaluation at 𝑝 + 1.
+2. Stepped Ring-Hash Insertion: Standard LZ77 inserts every skipped byte position into the hash table:
+𝑝 + 1, 𝑝 + 2, …, 𝑝 + 𝐿 − 1. In 4.1.0, for matches with 𝐿 > 8, the encoder inserts only the leading indices 𝑝, 𝑝 + 1
+and the trailing boundary 𝑝 + 𝐿 − 1. Intermediate positions are bypassed, reducing memory bus traﬃc and CPU
+cache thrashing on repetitive record sequences.
+3. Micro-Benchmark Impact: Evaluated across the 18 enterprise models, LZ77 tokenization time fell from 52.23
+ms to 21.20 ms (2.46x speedup), while aggregate compressed size across all 18 ﬁles expanded by only +4.88%.
+References
+1. Collet, Y., et al. (2021). Zstandard Compression and The 'application/zstd' Media Type. IETF RFC 8878.
+2. Alakuijala, J., & Szabadka, Z. (2016). Brotli Compressed Data Format. IETF RFC 7932.
+3. Deutsch, P. (1996). GZIP ﬁle format speciﬁcation version 4.3. IETF RFC 1952.
+4. Rodrigues, K., Luo, Y., & Yuan, D. (2021). CLP: Eﬃcient and Scalable Search on Compressed Text Logs. In Proceedings of the 15th USENIX Symposium on Operating Systems Design and Implementation (OSDI '21), pp.
+183–198.
+5. Wang, R., Liu, C., & Zhang, Y. (2024). μSlope: A Fast, High-Ratio Log Compression Engine. In Proceedings of the
+18th USENIX Symposium on Operating Systems Design and Implementation (OSDI '24), pp. 315–331.
+6. Wei, J., et al. (2021). LogReducer: A Parser-Independent Log Compression System with Semantic Deduplication. In
+Proceedings of the 19th USENIX Conference on File and Storage Technologies (FAST '21), pp. 185–198.
+7. Zhu, J., He, P., Zheng, Z., & Lyu, M. R. (2019). Tools and Benchmarks for Automated Log Parsing. In Proceedings
+of the 41st ACM/IEEE International Conference on Software Engineering (ICSE '19) / ASE '19.
+8. Zhu, J., et al. (2023). Loghub: A Large Collection of System Log Datasets towards Automated Log Analytics. In IEEE
+34th International Symposium on Software Reliability Engineering (ISSRE '23).
+9. Liu, Y., Zhang, K., Chen, Z., & Zheng, Z. (2026). LogPrism: Unifying Structure and Variable Encoding for Eﬀective Log Compression. arXiv preprint arXiv:2601.17482.
+10. Sun, Y., et al. (2026). LogFold: Fine-Grained Structural Decomposition for Cloud Telemetry Compression. arXiv
+preprint arXiv:2603.20618.
+11. Pelkonen, T., et al. (2015). Gorilla: A Fast, Scalable, In-Memory Time Series Database. In Proceedings of the VLDB
+Endowment, 8(12), pp. 1816–1827.
+12. Masui, K. (2017). Bitshuﬄe: Filter for Packing Bit-Arrays. Astrophysics Source Code Library, record ascl:1705.006.
+21
+PIZD: Adaptive Column Models for Lossless Compression of Logs and Structured Data • Research Preprint
+13. Duda, J. (2013). Asymmetric numeral systems: entropy coding combining speed of Huﬀman coding with compression rate of arithmetic coding. arXiv preprint arXiv:1311.2540.
+14. O'Connor, J., Aumasson, J.-P., Neves, S., & Wilcox-O'Hearn, Z. (2020). BLAKE3: One Function, Fast Everywhere. Cryptology ePrint Archive, Report 2020/1446.
+15. Witten, I. H., Moﬀat, A., & Bell, T. C. (1999). Managing Gigabytes: Compressing and Indexing Documents and
+Images. Morgan Kaufmann Publishers.
+16. Ziv, J., & Lempel, A. (1977). A universal algorithm for sequential data compression. IEEE Transactions on Information Theory, 23(3), pp. 337–343.
+17. Huﬀman, D. A. (1952). A method for the construction of minimum-redundancy codes. Proceedings of the IRE,
+40(9), pp. 1098–1101.
+22

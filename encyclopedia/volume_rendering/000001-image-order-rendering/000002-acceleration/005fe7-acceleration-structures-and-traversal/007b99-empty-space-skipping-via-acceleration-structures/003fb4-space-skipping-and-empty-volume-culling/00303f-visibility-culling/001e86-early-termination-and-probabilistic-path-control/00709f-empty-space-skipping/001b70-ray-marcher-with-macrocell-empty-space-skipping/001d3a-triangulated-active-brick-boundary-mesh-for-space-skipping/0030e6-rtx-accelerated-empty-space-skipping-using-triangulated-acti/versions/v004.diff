@@ -1,0 +1,144 @@
+--- v003.md
++++ v004.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-This method accelerates volume rendering by using RTX-accelerated ray tracing to skip empty space [S1]. It constructs a bounding volume hierarchy (BVH) over the boundary surface between active and inactive macrocells, rather than over all active regions, to determine ray integration intervals [S1]. It differs from [Triangulated Active Brick Boundary Mesh for Space Skipping](1426-triangulated-active-brick-boundary-mesh-for-space-skipping.md) by explicitly leveraging hardware-accelerated BVH traversal and triangle intersection via OptiX/OWL to replace costly software intersection tests, and from Ganter and Manzke's method by replacing the BVH over active brick regions with a BVH over only the boundary, resulting in lower depth complexity and fewer rays [S1].
++This method accelerates volume rendering by using RTX-accelerated ray tracing to skip empty space [S1]. It constructs a bounding volume hierarchy (BVH) over the boundary surface between active and inactive macrocells, rather than over all active regions, to determine ray integration intervals [S1]. It builds on [Triangulated Active Brick Boundary Mesh for Space Skipping](1426-triangulated-active-brick-boundary-mesh-for-space-skipping.md) by explicitly leveraging hardware-accelerated BVH traversal and triangle intersection via OptiX/OWL to replace costly software intersection tests, and differs from Ganter and Manzke's method by replacing the BVH over active brick regions with a BVH over only the boundary, resulting in lower depth complexity and fewer rays [S1].
+ 
+ ## How it works
+@@ -34,5 +34,5 @@
+    - If a hit is found:
+      - If the triangle is facing (ray is inside the volume), the integration interval is $[0, t_{hit}]$ [S1].
+-     - If the triangle is not facing (ray enters the volume), set $t_0 = t_{hit}$ [S1]. Trace the same ray again with $ray.tmin = t_0$ to find the exit distance $t_1$ [S1].
++     - If the triangle is not facing (ray enters the volume), set $t_0 = t_{hit}$ [S1]. Trace the same ray again with $ray.tmin=t_0$ to find the exit distance $t_1$ [S1].
+ 5. **Volume Integration:**
+    - Integrate over the interval $[t_0, t_1]$ using fixed step size $dt$ [S1].
+@@ -57,13 +57,11 @@
+ 
+     while alpha < 1.0:
+-        # Hardware-accelerated BVH traversal via OptiX/OWL to find closest boundary hit [G]
+-        # Returns hit distance and normal, or None if no intersection
+-        hit = hardware_bvh_traverse(boundary_bvh, ray_origin, ray_direction, t_current, INFINITY)
+-
++        # Trace ray from t_current to find closest boundary hit
++        hit = trace_boundary_bvh(ray_origin, ray_direction, t_current, INFINITY, boundary_bvh)
+         if hit is None:
+             # No active volume encountered; terminate ray [S1]
+             break
+ 
+-        t_hit = hit.distance
++        t_hit = hit.t
+         is_facing = dot(hit.normal, ray_direction) < 0.0
+ 
+@@ -75,43 +73,80 @@
+             # Ray enters volume at t_hit; trace again to find exit [S1]
+             t0 = t_hit
+-            hit_exit = hardware_bvh_traverse(boundary_bvh, ray_origin, ray_direction, t0, INFINITY)
+-            t1 = hit_exit.distance if hit_exit is not None else INFINITY
++            hit_exit = trace_boundary_bvh(ray_origin, ray_direction, t0, INFINITY, boundary_bvh)
++            t1 = hit_exit.t if hit_exit is not None else INFINITY
+ 
+-        # Integrate over [t0, t1] using fixed step dt [S1]
+-        sample_color, sample_alpha = integrate_volume(volume_texture, ray_origin, ray_direction, t0, t1, dt)
++        if t0 >= t1:
++            t_current = t1
++            continue
+ 
+-        color = color + sample_color * (1.0 - alpha)
+-        alpha = alpha + sample_alpha * (1.0 - alpha)
+-
++        seg_color, seg_alpha = integrate_volume_segment(ray_origin, ray_direction, t0, t1, dt, volume_texture)
++        color = color + seg_color * (1.0 - alpha)
++        alpha = alpha + seg_alpha * (1.0 - alpha)
+         t_current = t1
+-        if alpha >= 1.0:
+-            break
+ 
+     return color
+ 
+-def integrate_volume(volume_texture, origin, direction, t0, t1, dt):
++def trace_boundary_bvh(origin, direction, t_min, t_max, bvh):
++    """
++    [G] Standard BVH traversal to find closest triangle hit in [t_min, t_max].
++    Returns a hit object with fields .t (distance) and .normal (unit vector), or None.
++    """
++    # Standard ray-BVH traversal algorithm
++    stack = [(bvh.root, t_min, t_max)]
++    closest_hit = None
++    while stack:
++        node, t_enter, t_exit = stack.pop()
++        if not intersects_aabb(node.aabb, origin, direction, t_enter, t_exit):
++            continue
++        if node.is_leaf:
++            for tri in node.triangles:
++                t, normal = intersect_triangle(origin, direction, tri)
++                if t is not None and t_min <= t <= t_max:
++                    if closest_hit is None or t < closest_hit.t:
++                        closest_hit = Hit(t, normal)
++        else:
++            stack.append((node.left, t_enter, t_exit))
++            stack.append((node.right, t_enter, t_exit))
++    return closest_hit
++
++def integrate_volume_segment(origin, direction, t0, t1, dt, volume_texture):
+     """
+     Integrates volume along ray segment [t0, t1] with fixed step dt.
+     """
+-    accumulated_color = vec3(0.0)
+-    accumulated_alpha = 0.0
++    acc_color = vec3(0.0)
++    acc_alpha = 0.0
+     t = t0
+ 
+     while t < t1:
+         pos = origin + direction * t
+-        # Trilinear interpolation of the 3D volume texture [G]
+-        value = trilinear_interpolation(volume_texture, pos)
+-        # Lookup color and opacity from transfer function based on sampled value [G]
++        value = sample_3d_texture(volume_texture, pos)
+         color, alpha = lookup_transfer_function(value)
+ 
+-        accumulated_color = accumulated_color + color * (1.0 - accumulated_alpha)
+-        accumulated_alpha = accumulated_alpha + alpha * (1.0 - accumulated_alpha)
++        acc_color = acc_color + color * (1.0 - acc_alpha)
++        acc_alpha = acc_alpha + alpha * (1.0 - acc_alpha)
+ 
+-        if accumulated_alpha >= 1.0:
++        if acc_alpha >= 1.0:
+             break
+ 
+         t += dt
+ 
+-    return accumulated_color, accumulated_alpha
++    return acc_color, acc_alpha
++
++def sample_3d_texture(tex, pos):
++    """
++    [G] Standard trilinear interpolation from a 3D texture array.
++    """
++    return tex[pos]
++
++def lookup_transfer_function(value):
++    """
++    [G] Standard transfer function evaluation returning color and opacity.
++    """
++    return vec3(0.0), 0.0
++
++class Hit:
++    def __init__(self, t, normal):
++        self.t = t
++        self.normal = normal
+ ```
+ 
+@@ -124,8 +159,9 @@
+ - **BVH Build Cost:** BVH construction is the biggest cost during data structure update [S1].
+ - **No Hit:** If the space-skipping ray does not hit any geometry, the ray is terminated immediately as it will not traverse any active volume regions [S1].
++- **Precision:** The method relies on accurate triangle orientation tests; degenerate or coplanar boundary triangles may cause incorrect facing detection [G].
+ 
+ ## Operating characteristics
+ **Time and Memory Complexity:**
+-- The total build time remains within an interactive range, though it varies by dataset; for the LLNL model at $K=16$ it is 6.0ms [S1].
++- The total build time varies by dataset; for the LLNL model at $K=16$ it is 6.0ms [S1].
+ - For the LLNL model with $K=16$, the total build time is 6.0ms, comprising 153µs for active cell classification, 119µs for triangle extraction, and 5.4ms for BVH construction [S1].
+ 

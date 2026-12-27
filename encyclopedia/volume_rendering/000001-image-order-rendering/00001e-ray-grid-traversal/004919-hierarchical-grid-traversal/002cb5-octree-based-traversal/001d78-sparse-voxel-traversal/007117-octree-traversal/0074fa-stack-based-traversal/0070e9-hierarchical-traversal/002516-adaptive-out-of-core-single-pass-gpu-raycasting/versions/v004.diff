@@ -1,0 +1,226 @@
+--- v003.md
++++ v004.md
+@@ -65,5 +65,8 @@
+     *   Enumerate non-empty bricks in front-to-back order [S2].
+     *   Adapt sampling density to the brick resolution as the ray passes through different blocks [S2].
+-    *   Compute the volume rendering integral (accumulating color and opacity) [S2].
++    *   Compute the volume rendering integral using front-to-back compositing:
++        $$C_{out} = C_{in} + c \cdot \alpha \cdot (1 - A_{in})$$
++        $$A_{out} = A_{in} + \alpha \cdot (1 - A_{in})$$
++        where $C_{in}, A_{in}$ are the accumulated color and opacity before the step, $c, \alpha$ are the sampled color and opacity at the current position, and $C_{out}, A_{out}$ are the updated values [S2].
+     *   **Termination Conditions:** Stop raycasting as soon as:
+         *   The accumulated opacity exceeds a threshold (e.g., 0.99) [S1, unofficial][S2].
+@@ -81,53 +84,55 @@
+ 
+ ```python
+-# Initialization
+-# Out-of-core octree is built from decomposed cubical bricks.
+-# Leaves store original data; inner nodes store filtered children.
+-# Each node stores value range and optionally precomputed gradients.
+-# Bricks are padded with replicated neighbors (1 layer for linear interp, 2 for gradients).
+-
+-def initialize_out_of_core_octree(dataset):
+-    bricks = decompose_into_cubical_bricks(dataset)
+-    octree = build_coarse_octree(bricks)
+-    for node in octree:
+-        node.value_range = compute_range(node.data)
+-        node.gradients = compute_precomputed_gradients(node.data) # Optional
+-        node.data = pad_with_neighbors(node.data, layers=2) # For central differences
++def initialize_out_of_core_octree(dataset, brick_size):
++    # Decompose dataset into cubical bricks
++    bricks = []
++    for i in range(0, dataset.width, brick_size):
++        for j in range(0, dataset.height, brick_size):
++            for k in range(0, dataset.depth, brick_size):
++                bricks.append(dataset.slice(i, j, k, brick_size))
++    
++    # Build coarse octree from bricks
++    octree = Octree()
++    octree.root = Node()
++    # Populate octree structure...
++    for node in octree.traverse():
++        node.value_range = (min(node.data), max(node.data))
++        node.gradients = compute_gradients(node.data)
++        node.data = pad_with_neighbors(node.data, layers=2)
+     return octree
+ 
+-def adaptive_loader(octree, camera, transfer_function, working_set, visibility_mask):
+-    # Initialize working set with root if empty
++def compute_gradients(data):
++    # Central differences require 2 layers of padding
++    return central_difference(data)
++
++def pad_with_neighbors(data, layers):
++    # Replicate boundary samples to make brick self-contained
++    return np.pad(data, layers, mode='edge')
++
++def adaptive_loader(octree, camera, transfer_function, working_set, visibility_mask, gpu_cache_size):
+     if not working_set:
+         working_set.add(octree.root)
+     
+-    # Sort nodes by priority (e.g., projected screen-space size)
+-    # Exclude nodes outside view or marked as occluded by visibility_mask
+-    candidates = [n for n in working_set if not is_occluded(n, visibility_mask)]
+-    candidates.sort(key=lambda n: n.projected_screen_size, reverse=True)
+-    
+-    # Incremental refinement
+-    while working_set.size < gpu_cache_size and candidates:
++    # Sort by projected screen-space size
++    candidates = sorted([n for n in working_set if not is_occluded(n, visibility_mask)], 
++                        key=lambda n: n.projected_screen_size, reverse=True)
++    
++    while len(working_set) < gpu_cache_size and candidates:
+         node = candidates.pop(0)
+-        if is_adequately_refined(node):
++        if node.is_adequately_refined():
+             continue
+-        if all_children_in_working_set(node):
++        if node.children_all_in_working_set():
+             continue
+             
+-        # Refine: add children to working set
+-        children = get_children(node)
+-        for child in children:
++        for child in node.children:
+             if not is_occluded(child, visibility_mask):
+                 working_set.add(child)
+                 candidates.append(child)
+                 
+-        # Asynchronously fetch data for new nodes from out-of-core storage
+         fetch_data_async(working_set)
+-        
+     return working_set
+ 
+ def encode_working_set(working_set):
+-    # Create compact spatial index texture
+-    # Inner nodes: pointers to children
+-    # Leaves: pointers to 2D data textures
++    # Create 3D spatial index texture
+     index_texture = create_3d_texture()
+     data_textures = []
+@@ -135,85 +140,56 @@
+     for node in working_set:
+         if node.is_leaf:
+-            data_texture = create_2d_texture(node.data)
+-            data_textures.append(data_texture)
+-            index_texture.set_leaf_pointer(node.id, data_texture.id)
++            tex = create_2d_texture(node.data)
++            data_textures.append(tex)
++            index_texture.set_leaf_pointer(node.id, tex.id)
+         else:
+             index_texture.set_child_pointers(node.id, [c.id for c in node.children])
++    return index_texture, data_textures
++
++def stackless_gpu_ray_casting(index_texture, data_textures, camera, transfer_function, width, height):
++    # Fragment shader loop over pixels
++    for y in range(height):
++        for x in range(width):
++            ray = camera.cast_ray(x, y)
++            accumulated_color = vec3(0.0)
++            accumulated_opacity = 0.0
++            current_node = index_texture.root
+             
+-    return index_texture, data_textures
+-
+-def stackless_gpu_ray_casting(index_texture, data_textures, camera, transfer_function):
+-    # Fragment shader execution per pixel
+-    ray = camera.cast_ray(pixel_uv)
+-    
+-    # Stackless traversal using KD-restart algorithm
+-    # Traverse octree defined by index_texture
+-    current_node = index_texture.root
+-    
+-    accumulated_color = vec3(0.0)
+-    accumulated_opacity = 0.0
+-    
+-    while accumulated_opacity < 0.99 and current_node is not None:
+-        # Compute bounding box and intersection
+-        bbox = compute_bounding_box(current_node)
+-        t_min, t_max = ray.intersect_bbox(bbox)
+-        
+-        if t_max < ray.t_min or t_min > ray.t_max:
+-            # No intersection with this node's volume
+-            # Move to next node in traversal order (KD-restart logic)
+-            current_node = get_next_node_in_traversal(current_node, index_texture)
+-            continue
+-            
+-        # Determine sampling density based on brick resolution
+-        step_size = get_step_size(current_node)
+-        
+-        # Sample volume data
+-        # Use 2D texture for leaf nodes, filtered data for inner nodes
+-        if current_node.is_leaf:
+-            data_tex = data_textures[current_node.id]
+-        else:
+-            data_tex = get_filtered_texture(current_node)
+-            
+-        # Ray march through the brick
+-        t = t_min
+-        while t < t_max:
+-            sample_pos = ray.origin + ray.direction * t
+-            color, alpha = sample_volume(data_tex, sample_pos, transfer_function)
+-            
+-            # Front-to-back compositing
+-            accumulated_color += color * alpha * (1.0 - accumulated_opacity)
+-            accumulated_opacity += alpha * (1.0 - accumulated_opacity)
+-            
+-            t += step_size
+-            
+-            if accumulated_opacity >= 0.99:
+-                break
++            while accumulated_opacity < 0.99 and current_node is not None:
++                bbox = compute_bounding_box(current_node)
++                t_min, t_max = ray.intersect_bbox(bbox)
+                 
+-        # Move to next node
+-        current_node = get_next_node_in_traversal(current_node, index_texture)
+-        
++                if t_max < ray.t_min or t_min > ray.t_max:
++                    # KD-restart traversal logic: compute next node based on ray direction and octree structure
++                    current_node = get_next_node_in_traversal(current_node, index_texture)
++                    continue
++                    
++                step_size = get_step_size(current_node)
++                data_tex = data_textures[current_node.id] if current_node.is_leaf else get_filtered_texture(current_node)
++                
++                t = t_min
++                while t < t_max:
++                    sample_pos = ray.origin + ray.direction * t
++                    color, alpha = sample_volume(data_tex, sample_pos, transfer_function)
++                    # Front-to-back compositing
++                    accumulated_color += color * alpha * (1.0 - accumulated_opacity)
++                    accumulated_opacity += alpha * (1.0 - accumulated_opacity)
++                    t += step_size
++                    if accumulated_opacity >= 0.99:
++                        break
++                current_node = get_next_node_in_traversal(current_node, index_texture)
++            update_frame_and_depth_buffer(x, y, accumulated_color, accumulated_opacity)
+     return accumulated_color
+ 
+ def main():
+-    octree = initialize_out_of_core_octree(dataset)
+-    working_set = []
++    octree = initialize_out_of_core_octree(dataset, brick_size)
++    working_set = set()
+     visibility_mask = get_initial_visibility()
+     
+     for frame in range(num_frames):
+-        # 1. Adaptive Loading
+-        working_set = adaptive_loader(octree, camera, transfer_function, working_set, visibility_mask)
+-        
+-        # 2. Encoding
++        working_set = adaptive_loader(octree, camera, transfer_function, working_set, visibility_mask, gpu_cache_size)
+         index_texture, data_textures = encode_working_set(working_set)
+-        
+-        # 3. Ray Casting
+-        # Use screen space subdivision for occlusion queries if needed
+-        # Interleave occlusion queries with render queries
+-        # Wait N+1 frames for visibility info
+-        image = stackless_gpu_ray_casting(index_texture, data_textures, camera, transfer_function)
+-        
+-        # 4. Feedback
++        image = stackless_gpu_ray_casting(index_texture, data_textures, camera, transfer_function, width, height)
+         visibility_mask = update_visibility_mask(image, visibility_mask)
+-        
+         display(image)
+ ```

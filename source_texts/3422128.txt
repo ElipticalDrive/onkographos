@@ -1,0 +1,93 @@
+# neuralzip — lossless compression with a neural network that learns as it goes
+
+[![tests](https://github.com/ayaan-cs/neuralzip/actions/workflows/ci.yml/badge.svg)](https://github.com/ayaan-cs/neuralzip/actions/workflows/ci.yml)
+
+![Five scenes from a real trace: the model betting on each byte, the two experts
+disagreeing, the mixer learning who to trust, the bits adding up, and the
+learning curve over half a megabyte](playback/story.gif)
+
+*A real trace, not an illustration — every figure on those boards is read from
+`trace.json`. Source and notes in [`playback/`](playback/).*
+
+A from-scratch compressor (Python 3.12 + NumPy, no ML frameworks, nothing
+pre-trained) that beats `gzip -9`, `bzip2` and `xz` on text by replacing the
+*modelling* half of a compressor with a recurrent neural network trained
+**online, during compression**. No weights are stored in the archive: the
+decoder re-trains the same network on the bytes it has already decoded and
+stays in lock-step with the encoder — the construction used by NNCP [[9]](#references)
+and cmix [[10]](#references), scaled down to something readable in an afternoon.
+
+```
+python -m pytest tests                          # coder, gradient checks, theory bounds, round trips (~20 s)
+python bench.py --limit 20000                   # the whole table on 20 KB slices (~1 min)
+
+python neuralzip.py compress   corpora/english.txt out.nz   # 517 KB at 2–9 KB/s: 1–4 minutes
+python neuralzip.py decompress out.nz restored.txt          # about as long again
+python neuralzip.py info       out.nz
+
+python bench.py                                 # the real table: every model × every corpus, ~40 min
+```
+
+Requires `numpy` (and `pytest` for the tests). Nothing else.
+
+**It is slow by construction** — every byte is a training step, so this runs at
+kilobytes per second, not megabytes. Start with `--limit` or a file of a few
+tens of kilobytes. The corpora are committed, so nothing needs downloading or
+generating; `python make_corpora.py` rebuilds them from the CPython on *this*
+machine, which under a different Python version yields different bytes and so
+different numbers than the table below — see `corpora/README.md`.
+
+## Results
+
+<!-- RESULTS -->
+| model | english.txt (517,537 B) | python.txt (293,103 B) | random.bin (32,768 B) |
+|---|---:|---:|---:|
+| gzip -9 | 2.251 bpb | 1.861 bpb | 8.004 bpb |
+| bzip2 | 1.622 bpb (72% of gzip) | 1.569 bpb (84% of gzip) | 8.119 bpb (101% of gzip) |
+| xz (lzma) | 1.579 bpb (70% of gzip) | 1.642 bpb (88% of gzip) | 8.015 bpb (100% of gzip) |
+| order0 | 4.696 bpb (209% of gzip) | 4.356 bpb (234% of gzip) | 8.023 bpb (100% of gzip) |
+| ctx4 | 1.739 bpb (77% of gzip) | 1.666 bpb (90% of gzip) | 8.420 bpb (105% of gzip) |
+| ctx8 | 1.622 bpb (72% of gzip) | 1.616 bpb (87% of gzip) | 8.420 bpb (105% of gzip) |
+| ctx | 1.430 bpb (64% of gzip) | 1.456 bpb (78% of gzip) | 8.136 bpb (102% of gzip) |
+| gru | 1.935 bpb (86% of gzip) | 1.738 bpb (93% of gzip) | 8.045 bpb (101% of gzip) |
+| match | 3.391 bpb (151% of gzip) | 3.490 bpb (188% of gzip) | 8.000 bpb (100% of gzip) |
+| nz-nomatch | 1.319 bpb (59% of gzip) | 1.342 bpb (72% of gzip) | 8.002 bpb (100% of gzip) |
+| nz | 1.262 bpb (56% of gzip) | 1.299 bpb (70% of gzip) | 8.002 bpb (100% of gzip) |
+
+`bpb` = bits per byte of the original (8.0 = no compression). Every neuralzip
+row is decoded and compared byte-for-byte before being reported. Corpora:
+Python's own documentation topics (`pydoc_data.topics`) as English prose; six
+stdlib modules concatenated as source code; 32 KB of `random.randbytes` as an
+incompressible control.
+
+For scale, on the standard `enwik8` benchmark (100 MB of Wikipedia) the same
+reference compressors score gzip -9 2.92 bpb, xz -9 1.99 bpb, and the
+state-of-the-art neural compressors cmix v18 1.19 bpb and NNCP v2 1.20 bpb
+[[9]](#references); cmix v21 reaches 1.17 bpb [[10]](#references). Those systems
+use models thousands of times larger, run for hours to days, and have 100–1000×
+more data to learn from than the half-megabyte here. The point of this project
+is the mechanism, not the leaderboard.
+
+## The idea
+
+Shannon's source coding theorem [[1]](#references) says the shortest achievable
+expected code length for a source is its entropy, and for a specific sequence
+the target is its information content, `Σ_t −log₂ p(x_t | x_<t)`. An
+**arithmetic coder** [[2]](#references) achieves that to within 2 bits for the
+whole message, for *any* distribution you hand it, and its cost is additive
+over symbols [[3]](#references) — so the only remaining question is how good
+your `p` is. Compression and next-byte prediction are the same problem; a
+language model's cross-entropy on a file *is* its compressed size. This
+equivalence is old [[4]](#references), [[5]](#references) and was recently
+restated at LLM scale [[6]](#references).
+
+```
+                 ┌───────────────────────┐
+           ┌───▶ │ context model 0–24    │──┐
+           │     ├───────────────────────┤  │  log-linear         ┌────────────┐
+   bytes ──┼───▶ │ GRU, trained online   │──┼─▶ mixing ──▶ p(x) ─▶│ arithmetic │──▶ bits
+           │     ├───────────────────────┤  │  (weights learned)  │   coder    │
+           ├───▶ │ match model           │──┘                     └────────────┘
+           │     └───────────────────────┘
+           └──────────── every model updates on the byte that actually arrived ──▶
+```

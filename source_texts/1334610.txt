@@ -1,0 +1,88 @@
+# Distributed Training Communication Profiler
+
+**Measuring where the time goes in data parallel training.**
+
+When you train a model across several GPUs, every iteration has to average the gradients between
+them. PyTorch DistributedDataParallel tries to hide that cost by overlapping the communication
+with the backward pass that is still running. This project measures how much of it actually gets
+hidden, how much leaks into wall clock, and which layers are responsible.
+
+It is a complete instrument, not a script: an installable Python package, a resumable experiment
+matrix, a calibrated analytical model, and two PDF reports generated from the measurements.
+
+<p align="center">
+  <a href="assets/reports/main_report.pdf"><b>Read the main report (PDF)</b></a>
+  &nbsp;&middot;&nbsp;
+  <a href="assets/reports/debug_report.pdf"><b>Read the engineering postmortem (PDF)</b></a>
+  &nbsp;&middot;&nbsp;
+  <a href="docs/methodology.md"><b>Methodology</b></a>
+</p>
+
+---
+
+## The headline result
+
+**Overlap is decided by how many gradient buckets a model fills, and that is a discrete
+property, not a gradual one.**
+
+DDP groups gradients into buckets and starts a bucket's all-reduce the moment its last gradient
+is ready. If a model is small enough that all its gradients fit in a single bucket, there is only
+one collective and it cannot begin until the backward pass has finished. There is nothing left to
+overlap with, and no amount of tuning changes that.
+
+The timeline below is one iteration of a 1M parameter model across sixteen ranks. Compute runs,
+finishes, and only then does the single collective start. The shaded band is communication with
+no compute underneath it: pure cost.
+
+![One iteration of a single bucket model](results/figures/iteration_timeline.png)
+
+Give the model more parameters and its gradients fill several buckets. Earlier buckets now
+synchronize while later layers are still computing, and overlap efficiency climbs from **0.000**
+at 1M parameters to **0.932** at 50M.
+
+![Overlap efficiency against model size](results/figures/overlap_efficiency.png)
+
+Communication overhead moves in the opposite direction. Small models pay the most, because they
+have the least compute to hide behind, and the penalty grows with every rank added.
+
+![Communication overhead against world size](results/figures/overhead_vs_world_size_gloo_cpu.png)
+
+---
+
+## What is being measured, precisely
+
+Adding up how long the collectives ran tells you how much communication happened. It does not
+tell you what it cost, because a collective running underneath compute is free.
+
+So every metric here is a set operation over time intervals, not a sum. With `C` the union of
+intervals where compute ran and `M` the union where communication ran:
+
+| Metric | Definition | The question it answers |
+|---|---|---|
+| Total communication | measure of `M` | How much traffic is there |
+| Exposed communication | measure of `M \ C` | How much of it costs wall clock |
+| Overlap efficiency | `1 - exposed / total` | How well is DDP hiding it |
+| Overhead fraction | `exposed / iteration` | What share of the iteration is lost to it |
+| Per layer latency | mean, median, p95, p99 per layer | Which layers are expensive to synchronize |
+
+Two runs with identical amounts of compute and communication can have completely different
+exposure, depending on how the intervals line up. That is why the difference has to be computed
+as a set difference and cannot be recovered from the two totals.
+
+---
+
+## Results at a glance
+
+Measured across **63 configurations** on a single workstation (Intel i7-14700K, RTX 5070 12 GB,
+WSL2). Every number below traces to a file in [`results/processed/`](results/processed).
+
+| Finding | Measurement |
+|---|---|
+| Overlap efficiency, 1M parameters, 2 ranks | **0.000** (single bucket, nothing to overlap) |
+| Overlap efficiency, 50M parameters, 2 ranks | **0.932** |
+| Overhead, 1M parameters, 16 ranks | **54.8%** of iteration wall clock |
+| Overhead, 50M parameters, 2 ranks | **3.5%**, despite moving 50x more data |
+| Overhead, ResNet-18 on CPU vs on GPU path | **1.6%** to **49.5%**, same gradients |
+| NCCL launch overhead floor, single rank | **~0.014 ms**, flat from 1 KiB to 64 MiB |
+| Agreement between the two timing instruments | median ratio **1.005** |
+| Fitted latency term | **alpha = 168.2 us**, R squared = **0.933** |

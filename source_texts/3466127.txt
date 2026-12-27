@@ -1,0 +1,179 @@
+What: each camera's occlusion stage draws last frame's visible set into the view's depth (Hi-Z phase one), builds the pyramid from it, and tests every instance. Then the SSAO/SSIL depth prepass clears that depth and draws the final set a...
+
+Hi-Z phase one draws the visible set's depth, then the SSAO prepass clears it and draws the same depth again: keep phase one's depth and draw only the late set · Issue #2336 · MatthewLacerda2/rusty · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Hi-Z phase one draws the visible set's depth, then the SSAO prepass clears it and draws the same depth again: keep phase one's depth and draw only the late set #2336
+New issue
+Copy link
+New issue
+Copy link
+Closed
+#2419
+Closed
+Hi-Z phase one draws the visible set's depth, then the SSAO prepass clears it and draws the same depth again: keep phase one's depth and draw only the late set#2336
+#2419
+Copy link
+Assignees
+Labels
+agentWritten autonomously by an agent (not asked for by a person).foundationGroundworks for game development.
+Description
+MatthewLacerda2
+opened on Nov 18, 2026
+Issue body actions
+What: each camera's occlusion stage draws last frame's visible set into the view's depth (Hi-Z phase one), builds the pyramid from it, and tests every instance. Then the SSAO/SSIL depth prepass clears that depth and draws the final set again through the same prepass pipelines. Make it standard two-phase occlusion culling: keep phase one's depth, and have the prepass load it and draw only the late set. The late set is the instances visible now that phase one did not draw (last frame's hidden ones the test now finds visible). As a second step, where neither SSAO nor SSIL runs, draw the late set into the kept depth and prime the forward pass from it. The forward pass keeps drawing the full final set, as today.
+Why: in a held view, which is what each bench viewpoint measures after its warm-up, phase one's set is the final set, so the timed prepass redraws depth that is already there. Baseline at engine 7dcdc79 on the operator's desktop (ms at the reference clock, run-to-run spread in brackets):
+scene
+gpu.ssao_prepass
+gpu_ms
+tower-bar
+0.544 (0.544..0.545)
+13.319
+cozy-coffee
+0.944 (0.942..0.947)
+17.533
+kolvik
+0.439 (0.439..0.440)
+13.414
+default (pool)
+0.232 (0.232..0.233)
+9.607
+Phase one has no timestamp pair of its own, so its cost sits in no row, and the prepass is the repeat this issue removes.
+Checked in code:
+Renderer::cull_by_hiz (crates/render/src/passes/hiz/cull.rs) dispatches cs_select, then record_depth(&mut encoder, &view.depth_view, (opaque, Some(&first)), ("Hi-Z Phase One", None)), then the pyramid, cs_test, cs_compact, and the cluster cull.
+Renderer::record_prepass → Renderer::record_depth (crates/render/src/passes/ssao/run.rs) always begins with LoadOp::Clear(1.0). The prepass is reached from record_ssao and from SSIL's run (crates/render/src/postfx/effects/ssil/run.rs, record_prepass(encoder, &view.depth_view, solids)).
+On Metal, depth priming is off (render::gpu::pipelines::priming::recommended returns backend != Metal), so the forward pass clears and draws depth a third time there. Vertex-bound depth work weighs more on the MacBook's GPU.
+PR GPU occlusion culling: two-phase Hi-Z per instance (#1963) #1969 (for GPU-driven occlusion culling: two-phase Hi-Z per instance, then per cluster (meshlet) — no bake, works anywhere the camera goes #1963) made this choice on purpose and named the follow-up in its Decisions: "Cost: one extra depth-only draw of last frame's visible set per camera. A later change could fold phase one into the SSAO prepass when that runs." No issue tracks it.
+Decisions
+Record what phase one drew (recommend: a per-instance flag written by cs_select). In compact (engine/shaders/hiz.wgsl) phase one keeps bounds[i].min.w < 0.5 || history[instance.x] != 0u, and cs_test then overwrites history. So phase-one membership has to be kept apart from it: a drawn_early array by instance, written in cs_select's pass, is the smallest change.
+The late list (recommend: written by the same compaction as the final list). cs_compact also writes a late kept list and its indirect args: keep when visible[i] != 0u && drawn_early[i] == 0u. A clustered batch (Meshlet culling: split meshes into clusters at import, cull each by frustum, normal cone and Hi-Z (#1963 part 2) #1968) is drawn whole in phase one. A clustered instance in the late set is drawn by its kept clusters, as the final pass draws it. One drawn early is left out: its whole-mesh depth covers at least as much of its own surface and is never nearer.
+The prepass loads instead of clearing (LoadOp::Load) whenever the camera ran Hi-Z phase one. A camera that does not cull (Renderer::hiz_culls false: a capture, the preset off) keeps today's clear and full draw. SSAO and SSIL both go through record_prepass, so both get it. If both run in one frame, the second still finds its depth there: keep today's rule of one prepass per view.
+Correctness (the invariant the PR states and tests): keeping phase one's depth must give the same depth buffer as today's full prepass.
+An instance phase one drew and the test now hides is behind the phase-one pyramid by hidden's margin, so its depth is covered and changes no pixel.
+Always-drawn objects (bounds[i].min.w < 0.5, which includes RenderObject::moving ones, never listed in CameraSolids::tested) are in phase one every frame.
+Phase one already draws through record_depth, with the same pipelines and jitter as the prepass.
+Second step, outside Metal (recommend: same PR if small, else a follow-up comment here). With SSAO and SSIL off, the late set goes into the kept depth and the forward pass primes from it (Renderer::prime_depth, crates/render/src/draw/pass.rs) instead of clearing. Its gain is not measured.
+CPU recording is unchanged: one indirect draw per batch either way, so render.scene is not expected to move. This is a GPU change.
+Tests
+Must pass: a new GPU test of the late set. An object that comes out from behind a wall this frame is in it, and one held in view is not. The prepass's depth after the change equals today's full prepass byte for byte, on a scene with a wall, a box behind it, a moving material and a clustered mesh.
+Must not break: the Hi-Z GPU tests in crates/render/src/passes/hiz/ (pixels equal with culling on and off, a box coming out from behind a wall drawn the same frame, waves_gpu_tests, cluster_gpu_tests, moving_gpu_tests), the SSAO, SSIL and depth-priming tests, velocity, and SSR's surface targets. All of these assume one full prepass.
+Done when
+make bench-scenes PROJECT=<game> BEFORE=<baseline> shows gpu.ssao_prepass on tower-bar and cozy-coffee down by more than its spread, toward zero on held views. The estimate is about 0.5 ms of tower-bar's gpu_ms (4%) and 0.9 ms of cozy-coffee's (5%) at the reference clock. In play the late set is larger while the camera moves, so a game gains somewhat less than the bench shows. gpu.forward stays unchanged within its spread, and gpu_raw_ms goes down.
+Order: blocked by the hiz-compute-passes issue of this sweep, which records the Hi-Z compute work in one pass; this issue adds its late compaction to that pass. The prepass-fragment-less issue of this sweep edits the same prepass files and lands after this one. #2334 (the bind-group order) also edits passes/ssao/run.rs and draw/pass.rs, so do not run the two at once.
+Files: crates/render/src/passes/hiz/{cull,kept}.rs, crates/render/src/passes/ssao/run.rs, crates/render/src/postfx/effects/ssil/run.rs, crates/render/src/draw/pass.rs, engine/shaders/hiz.wgsl.
+Found by the optimization sweep (#2298).
+Blocked by #2327.
+Activity
+MatthewLacerda2
+added
+foundationGroundworks for game development.
+agentWritten autonomously by an agent (not asked for by a person).
+on Nov 18, 2026
+MatthewLacerda2
+marked this as blocked on Nov 18, 2026
+The Hi-Z cull opens one compute pass per clustered batch plus one each for cs_select, cs_test and cs_compact: record them in two passes #2327
+MatthewLacerda2
+marked this as blocking on Nov 18, 2026
+The depth-only passes run a fragment shader that samples the albedo and bind the material group for every opaque batch, cutout or not #2347
+MatthewLacerda2 commented on Nov 18, 2026
+MatthewLacerda2
+on Nov 18, 2026
+OwnerAuthor
+More actions
+Read #2387 first: the stage this issue works on costs more than it saves on all four game scenes on a desktop GPU, and #2387 keeps the on/off rows this change is measured against (bench-scenes with gpu_occlusion_culling on and off, the PR stating both).
+MatthewLacerda2 commented on Nov 19, 2026
+MatthewLacerda2
+on Nov 19, 2026
+OwnerAuthor
+More actions
+Brief
+Branch: 2336-hiz-keep-phase-one-depth.
+Builds on: main (#2387's stage split and #2406's cluster cull order are merged: gpu.occlusion.{select,phase_one,pyramid,test,clusters} and the clusters_{test,scan,copy} parts exist, and passes/hiz/clusters records stage by stage; read passes/hiz/ as it is now). Read crates/render/src/CLAUDE.md, docs/testing.md (Benchmark; which adapters a GPU tolerance holds on), passes/hiz/cull.rs, passes/ssao/run.rs' record_depth / record_prepass, postfx/effects/ssil/run.rs, engine/shaders/hiz.wgsl.
+Siblings in flight (read the open PRs first, the list moves): #2354 (PR #2411, in the merge queue) → crates/render/src/ui; nobody else is in crates/render. You are the one branch in passes/hiz and passes/ssao: #2338, #2353, #2417 and #2334 wait for you.
+Decisions: the issue's, each as it recommends: a drawn_early flag by instance written in cs_select's pass; the late list written by the same compaction as the final list; the prepass loads (LoadOp::Load) whenever the camera ran phase one, and a camera that does not cull keeps today's clear and full draw; the second step (no SSAO or SSIL: late set into the kept depth, the forward pass primes from it) in this PR only if small, else a comment on the issue saying what it needs.
+Measured since the issue was written (the operator's game, RTX 2060, reference clock, cull on, The Hi-Z cluster cull is 75 to 90% of the stage's GPU time (18.5 ms on cozy-coffee): its copy starts a workgroup per cluster kept or not and rewrites the kept indices every frame #2406's head): gpu.occlusion.phase_one 1.731 ms on cozy-coffee, 0.529 on kolvik, 0.576 on tower-bar, 0.269 on the pool; gpu.ssao_prepass 1.786 / 0.540 / 0.637 / 0.203. With the cull on the frame is still above the frame with it off (gpu_ms 26.73 against 25.77 on cozy-coffee, 15.07 against 13.86 on kolvik, 14.54 against 13.78 on tower-bar): the repeated depth draw is the largest part of that left, so the prepass row dropping to the late set's cost is what tips the cull to a gain. (cozy-coffee's benchmark copy has since been given its baked lighting and occlusion data, so its absolute numbers will read differently; the comparison is main against your head in one run.)
+The invariant is the test: the depth the prepass leaves equals today's full prepass byte for byte on the issue's scene (a wall, a box behind it, a moving material, a clustered mesh), in a held view and on the frame an object comes out from behind the wall; and the frame's pixels equal with the cull on and off, as today's Hi-Z tests hold.
+Counts: pin the prepass's draws in a held view (the late set is empty: zero draws beyond the always-drawn) in stats::ops_gpu_tests, and add a late count beside hiz_* if none says how many instances the late set held.
+A render-texture camera, a resize, a scene load and the first frame (no history: phase one draws everything or nothing; say which and what the late set is then).
+Proof you can give in the cloud: the tests on lavapipe (and Metal in CI), the counts, make gates. The measured rows are the orchestrator's (make bench-ab on the four scenes of the operator's game, cull on: gpu.ssao_prepass, gpu.occlusion and its parts, gpu_ms, the counts; and the on/off comparison; the pins on the RTX 2060), added before it queues: ready it saying they are pending, with a Looked at line (what is drawn must not change; say what you rendered and compared). It takes an independent review before the queue.
+MatthewLacerda2
+self-assigned this
+on Nov 19, 2026
+MatthewLacerda2
+added 6 commits that reference this issue on Nov 19, 2026
+Hi-Z: keep phase one's depth, the prepass draws only the late set (#2336
+...
+cadde1d
+Hi-Z late set: its GPU test, the re-pinned counts, the prepass's tria…
+...
+1e25c60
+Hi-Z late set: clippy's function length, the counter pairs in their o…
+...
+9b82315
+bench: the size cap after main's merge (#2336)
+...
+3b93c7e
+Hi-Z late set test: the waved plane upright, in view (#2336)
+...
+2a70373
+Hi-Z stage test: its draw counts without the late prepass, the same o…
+...
+03ea5f3
+MatthewLacerda2 commented on Nov 19, 2026
+MatthewLacerda2
+on Nov 19, 2026
+OwnerAuthor
+More actions
+PR #2419 is ready. It includes the second step (with neither SSAO nor SSIL, a culled camera's late prepass primes the forward pass where priming runs).
+It departs from the issue's decisions in two places:
+The drawn-early flag is bit 1 of visible, not a new drawn_early array. A new array would take the stage's last free storage binding under the default limits.
+A clustered batch's late instances are drawn whole, which leaves the same depth as drawing their kept clusters.
+The bench rows and the RTX 2060 pins are still pending (listed under the PR's For a human).
+Generated by Claude Code
+MatthewLacerda2 commented on Nov 19, 2026
+MatthewLacerda2
+on Nov 19, 2026
+OwnerAuthor
+More actions
+Brief
+Round: review
+Branch: the PR's (#2419, head 03ea5f3). Merge main in first.
+Siblings in flight: nobody else is in crates/render.
+The independent review (medium) found the core change correct: the late set is the final set minus phase one, so the two always cover what the final set draws whatever the history says (first frame, spawn, scene load, slot reuse, resize); an instance phase one drew that the test now hides cannot be nearest at any texel; cs_select writes visible for every instance before cs_test reads it; the late args and kept instances line up after the final ones; nothing writes the depth between occlusion and scene. One short round:
+Must fix: the late prepass that runs with SSAO and SSIL off is labelled, timed and documented as SSAO (passes/ssao/run.rs record_prepass: always GpuPass::SsaoPrepass and "SSAO Depth Prepass"; docs/api/Debug.md's primed_passes and ssao_prepass rows; RenderCounters::primed_passes' doc; docs/api/Graphics.md's "SetSsaoActive(false) … skips every one of those passes"; the new hiz_late row's "the depth prepass draws only these", false on Metal with AO off). With AO off and the cull on, primed_passes is 1 and gpu.ssao_prepass shows a time where the docs say 0, and make bench-ab shows a new SSAO cost on a camera that runs no SSAO. Recommended: the pass gets a neutral name (label, GpuPass and row: the depth prepass), since it is no longer SSAO's alone; every doc line that names it follows, with what runs on Metal said. If you keep the row's name instead, say why and make each of those lines true.
+A velocity pass now primed from phase one plus the late set is not tested (draw/pass.rs Renderer::primes, SolidPass::Velocity(.., primed, ..)): a culled camera with motion blur and AO off. One pixel-equality case in late_gpu_tests with motion blur on (cull on against off, held and with the box out), and the Looked at line says it.
+CameraCull::copy_counts does two copies, two staging buffers and two map reads a culled camera a frame (passes/hiz/stage.rs; the second Counter is CameraCull::late): the final and the late args are adjacent in args[1], so one copy of 2 * batches args read back once gives both sums, and hiz_culled and hiz_late then describe the same frame. Re-pin stats::ops_gpu_tests if a count moves.
+Then make gates and ready it. The orchestrator's machine measures it as soon as it is ready (the four scenes, cull on; the pins on the RTX 2060).
+MatthewLacerda2
+added 2 commits that reference this issue on Nov 19, 2026
+Hi-Z late set: name the shared depth prepass, test it under motion bl…
+...
+9e5fda1
+Hi-Z: keep phase one's depth, the prepass draws only the late set (#2336
+...
+3ebada6
+MatthewLacerda2
+closed this as completedin #2419on Nov 19, 2026
+Sign up for free to join this conversation on GitHub. Already have an account? Sign in to comment
+Metadata
+Metadata
+Assignees
+MatthewLacerda2
+Labels
+agentWritten autonomously by an agent (not asked for by a person).foundationGroundworks for game development.
+Type
+No type
+Projects
+No projects
+Milestone
+No milestone
+Relationships
+None yet
+Development
+No branches or pull requests
+Issue actions
+Open in GitHub Copilot app
+You can’t perform that action at this time.

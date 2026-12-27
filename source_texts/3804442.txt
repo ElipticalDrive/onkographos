@@ -1,0 +1,335 @@
+Update after the deferred frame model (#597), 2026-10-08 Still needed. Punch Legend World on engine 8d623386 (native debug, 24-fighter crowd, mean of 8 captured frames): 832 GL calls per frame, of them glVertexAttribPointer 335 (40%), gl...
+
+render: stop re-pointing instance attributes per draw (per-pass instance streams) · Issue #584 · d954mas/neotolis-engine · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+render: stop re-pointing instance attributes per draw (per-pass instance streams) #584
+New issue
+Copy link
+New issue
+Copy link
+Closed
+#661
+Closed
+render: stop re-pointing instance attributes per draw (per-pass instance streams)#584
+#661
+Copy link
+Description
+d954mas
+opened on Sep 29, 2026
+Issue body actions
+Update after the deferred frame model (#597), 2026-10-08
+Still needed. Punch Legend World on engine 8d623386 (native debug, 24-fighter crowd, mean of 8 captured frames): 832 GL calls per frame, of them glVertexAttribPointer 335 (40%), glBindVertexArray 83, glBindBuffer 78. Per step: city props (mesh renderer) 39 draws / 305 calls, near shadow cascade 13 / 163, fighters (game renderer, 7 instance attributes) 10 / 139. Every instanced draw still re-points its instance attributes; the deferred stream only moved where those calls run.
+What #597 changed (the latest decisions are in the 2026-09-29 comments: instance attributes stay public for few large batches; per-instance data of the engine renderers moves to a data texture instead of uniform-block ranges, because the uniform ring lost FPS on the P40 to in-frame bufferSubData syncs):
+The reason for the data-texture choice is gone. Frame storage uploads every stream once at nt_gfx_end_frame, before any draw of the frame, so a uniform-stream chunk no longer syncs mid-frame (the micro-bench put a once-per-frame uniform block within 4% of attributes). Storage needs a fresh decision between a range of the frame-storage uniform stream and the data texture, measured on the P40 in PLW.
+Uniform API. Public uniform buffers, nt_gfx_bind_uniform_buffer, the planned nt_gfx_bind_uniform_buffer_range and nt_gfx_register_global_block are gone. Per-frame uniform data goes through nt_gfx_bind_uniform_block into the uniform stream (bound with glBindBufferRange); blocks are declared in nt_gfx_desc_t.global_blocks. Front-end dedup (gfx: front-end binding dedup and merging of contiguous indexed draws #605) replaces the planned backend UBO bind cache; uniform blocks always record (R-dedup).
+Colour. render: per-instance color without a generic attribute default #627 made packed RGBA8 the one colour rule (nt_mesh_instance_t 52 B); a payload uint unpacks with shifts in GLSL ES 3.0, so no vec4 colour is needed (as the 2026-10-06 comment says).
+Unchanged: the goal (static vertex inputs for the engine renderers), addressing by base + gl_InstanceID, per-instance material params in render: per-instance params through a caller-supplied instance layout #585.
+Game side. The PLW fighters stay on instance attributes until this lands; the #593 A/B measures the frame model alone. The fighters' two loose int uniforms per batch (u_look_vertices, u_look_stages, 40 glUniform1i per frame) belong in the same instance payload.
+Problem
+Every instanced draw re-points its instance attributes: nt_gfx_bind_instance_buffer issues glBindBuffer plus one glVertexAttribPointer per instance attribute (3–4 for the mesh renderer, 3–5 for skinned, up to 5 for shapes, 7 in game renderers), because WebGL2 has no baseInstance and the instance data of all runs shares one streaming buffer.
+On weak Android phones this per-draw work runs in Chrome's GPU process on little cores. Measured on a Huawei P40 (Android 10, Kirin 990, Mali-G76, Chromium 156, ANGLE over GLES) in Punch Legend World with a 24-fighter crowd: Perfetto shows the GPU-process main thread ~80% on A55 cores, ~7.8 ms/frame.
+A game-side prototype moved the fighter renderer's instance data to a uniform block read by gl_InstanceID (one glUniform1i per draw instead of glBindBuffer + 7 glVertexAttribPointer):
+attributes
+uniform block
+GL calls / frame
+994
+766 (-23%)
+GPU-process main thread, ms/frame
+~7.8
+~7.2
+FPS (4 alternating windows)
+45.6 · 50.8 · 46.8 · 46.7
+48.0 · 51.3 · 57.1 · 53.2
+Only the fighters were converted; the engine mesh renderer (city, 31 draws) still re-points attributes.
+Decision
+Per-instance data moves from instanced vertex attributes to a uniform block, in every engine renderer. Vertex inputs become fully static. Backward compatibility is not a goal (single engine user).
+Decided with the developer:
+Addressing: the renderer binds one block range per chunk; each draw sets an int base uniform, and the shader reads instances[base + gl_InstanceID]. No per-run offset alignment padding (desktop ANGLE/D3D11 aligns uniform offsets to 256 B), and the same scheme later takes gl_DrawID for multi-draw.
+Storage: one uniform-buffer ring per renderer, chunks bound with a new ranged bind (glBindBufferRange) at offsets aligned to GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, exposed through nt_gpu_caps_t.
+Colour modes: NT_COLOR_MODE_RGBA8 is removed. It saved 12 B per instance only because vertex attributes unpack normalized bytes for free; std140 rounds a mat4x3 + uint struct to 64 B, the same as FLOAT4, and GLSL ES 3.0 has no unpackUnorm4x8. The shape renderer also switches from a packed byte colour to a vec4 colour for uniformity.
+Block size: the WebGL2 guaranteed minimum, 16 KB (MAX_UNIFORM_BLOCK_SIZE is exactly 16384 on the P40, and on most iOS devices). A chunk holds 16384 / stride instances.
+Ownership: each renderer owns its ring; the shared code stays internal to the renderers. Games (e.g. custom crowd/fighter renderers) use the public gfx primitives; no public instancing helper.
+In the same change:
+Remove from the public API: nt_vertex_input_desc_t.instance_layout, NT_GFX_MAX_INSTANCE_ATTRS, nt_gfx_bind_instance_buffer, NT_GFX_OP_INSTANCE_BUFFER, the instance-pointed flag machinery, attribute divisors, and the matching backend, stub and test-fake entry points.
+nt_gfx_set_vertex_attrib_default stays: it serves absent per-vertex streams, not instance data.
+Deduplicate uniform-buffer binds in the GL backend (today every request issues glBindBufferBase).
+Engine shaders: assets/shaders/common/instance.glsl becomes the canonical instance block; skin.glsl, the sponza/mesh shaders, test fixtures and the shape renderer's inline shaders move to it.
+Spec: render architecture (vertex inputs, instance path, counters, shape strokes), items/sorting/batching (mesh instancing), skeletal animation (skinned instance layout), API contracts.
+Out of scope
+WEBGL_multi_draw (separate issue after measurement; the base-uniform scheme is chosen to extend to it).
+Shared geometry buffers across meshes.
+Migrating the studio template and games to the new instance block (studio work when the submodule is bumped).
+Verification
+bash scripts/format_and_check.sh --push green.
+Mesh/skinned/shape renderer unit tests updated to the block path; a native bind-mirror test proves a steady-state frame issues no glVertexAttribPointer and one base-uniform write per draw.
+Pixel parity of examples before/after (sponza, skeletal_showcase, shapes).
+Phone A/B on the P40 with Punch Legend World after migration: GL calls per frame, GPU-process ms/frame from Perfetto, FPS/p95.
+Activity
+d954mas commented on Sep 29, 2026
+d954mas
+on Sep 29, 2026
+OwnerAuthor
+More actions
+Plan v2 (after three independent reviews)
+Decisions added with the developer: colour is always part of the instance payload and color_mode is removed from materials; per-instance material params move to #585.
+Decisions (fixed)
+One uniform-block range bound per chunk; per draw an int base uniform; shader index (nt_instance_base + gl_InstanceID).
+One uniform-buffer ring per renderer; chunks bound with a ranged bind at offsets aligned to UNIFORM_BUFFER_OFFSET_ALIGNMENT.
+Colour is always part of the instance payload. nt_color_mode_t and the material color_mode field are removed; the renderer writes the entity's drawable colour when it has a drawable component, white otherwise. A shader that does not tint ignores the field.
+Block size 16 KB (WebGL2 guaranteed minimum).
+Each renderer owns its ring; shared code is internal; games use gfx primitives.
+Block slot: constant NT_INSTANCE_BLOCK_SLOT = 15 (reserved in the shader spec). Block name NtInstances, base uniform nt_instance_base.
+Each instancing renderer's init registers NtInstances; registration of an identical (name, slot) pair becomes a no-op, a conflicting slot for a known name or a known slot under another name asserts.
+Per-instance material params: follow-up render: per-instance params through a caller-supplied instance layout #585.
+Instance payloads (std140, only vec4 members)
+The block is a flat vec4 nt_instance_data[1024] (16 KB): a basic-type array enumerates as one active uniform, avoiding ~1000 reflection entries per program for an array of structs, and it keeps ANGLE/Metal from repacking. Each shader family reads its payload through an accessor with a compile-time stride in vec4s.
+Renderer
+Payload (vec4s)
+Bytes
+Capacity per chunk
+mesh
+world_row0..2, color
+64
+256
+skinned
+world_row0..2, frames (x0,y0,x1,y1 as float, exact < 2^24), skin (x = blend alpha), color
+96
+170
+shape filled / wire templates
+center.xyz, scale.xyz, rotation, color
+64
+256
+shape stroke (connected polyline)
+prev, a, b, next (xyz), color
+80
+204
+shape line (independent segment)
+a, b (xyz), color
+48
+341
+C mirrors: packed structs with _Static_assert(sizeof == stride); capacities are 16384 / stride constants.
+1. gfx API and front-end
+Remove (commit 5): nt_vertex_input_desc_t.instance_layout, NT_GFX_MAX_INSTANCE_ATTRS, nt_gfx_bind_instance_buffer, NT_GFX_OP_INSTANCE_BUFFER, glVertexAttribDivisor from the GL call table, vertex-input instance meta (inst_buf_id, instance_attr_count, instance_pointed), assert_instance_attribs_pointed, the buffer-destroy "clear pointed flag" branch, the capture divisor field.
+Add (commit 1): nt_gfx_bind_uniform_buffer_range(buf, slot, offset, size), recorded as NT_GFX_OP_UBO with a new size field in data.binding (event stays 104 B) so accepted[UBO] keeps meaning "every UBO bind". Asserts: NT_BUFFER_UNIFORM, offset % align == 0, size > 0, bounds checked by subtraction (size <= buf_size && offset <= buf_size - size), slot < NT_GFX_MAX_UBO_SLOTS (24). The same slot assert is added to nt_gfx_bind_uniform_buffer and nt_gfx_register_global_block. Context-loss early return and husk rejection follow bind_uniform_buffer.
+Caps: nt_gfx_gpu_caps_t.uniform_buffer_offset_alignment, filled in both gl_ctx_native.c and gl_ctx_web.c, re-read at restore. The production stub keeps all caps zero (module-layout spec); the test fake exposes a settable alignment (16 / 64 / 256).
+Registry: identical re-registration is a no-op; conflicts assert (decision 7). Update the duplicate-name capacity test.
+2. GL backend
+UBO bind cache: per slot {gl name, offset, size, ranged}; identical requests end SKIP/CACHE (frontend still ACCEPTED). Reset at init and restore; slots holding a buffer's GL name reset in nt_gfx_backend_destroy_buffer (names are reused). Generic GL_UNIFORM_BUFFER binds used by uploads are separate state and stay explicit.
+Capture: capture_initial_state snapshots the cache (slot, name, range, mode), UNKNOWN after invalidation.
+VAO bake: static attributes only (commit 5).
+Add glBindBufferRange to the GL call table.
+3. Shared renderer code (nt_renderer_shared.h, internal)
+nt_renderer_instance_ring_t { buffer, size, cursor, align }, created in renderer init and recreated in restore_gpu with the re-read alignment.
+Ring size accounts for alignment: max_instances * stride + max_chunks_per_frame * (align - 1) + 16384, rounded to align; wrap to 0 when cursor + 16384 > size (the bound range is always a full 16 KB, which WebGL requires to be ≥ the block's data size).
+Upload only the packed bytes of the chunk (the unread tail needs no write).
+No renderer-side mirror of the bound range: the chunk binds once, the backend cache covers repeats.
+4. Mesh and skinned renderers (one commit, so the tree stays green)
+Chunk size = min(remaining, max_instances, capacity); a run crossing a chunk edge draws twice (existing behaviour, now documented). Assert base + instance_count <= chunk_count.
+Per chunk: pack (colour from drawable or white), reserve, upload, bind range to slot 15. Per run: nt_gfx_set_uniform_int(nt_instance_base_hash, run_first - chunk_first), hash computed once in init.
+Drop set_vertex_attrib_default(7/13, …) and bind_instance_buffer; the VI cache key loses the colour lane; nt_renderer_mesh_vi_cache_find_or_create loses instance_layouts.
+max_instances becomes "CPU staging and ring capacity per frame"; update its comment, default and the chunking paragraph.
+Remove nt_color_mode_t, material color_mode, nt_render_defs.h stride macros and their static assert, the material assert text; keep drawable colors_packed (sprite renderer and devapi use it).
+Shaders: common/instance.glsl (mesh accessor nt_instance() returning rows + color), common/skin.glsl (skinned accessor); engine shaders mesh_inst.vert, sponza_*.vert, skinned.vert; fixtures skinned_mesh_renderer_*native.vert; examples drop .color_mode (sponza main.c:280, skeletal_showcase main.c:1500).
+5. Shape renderer
+One ring replaces inst_buf, line_instance_buf, stroke_instance_buf.
+Separate programs for connected strokes (80 B) and independent lines (48 B; shader derives prev = a, next = b); filled/wire keep their programs on the 64 B payload.
+flush splits each kind at its capacity (256 / 204 / 341) while keeping the kind order and polyline neighbours; queue limits stay (lowering them would add ordering barriers).
+Spec "Storage and draw order": replace "at most one draw per kind" with "one draw per chunk of up to capacity instances".
+Tests in tests/unit/test_shape.c.
+6. Tests
+Native layout test on a real GL context: compile instance.glsl, skin.glsl and the shape shaders; GL_UNIFORM_BLOCK_DATA_SIZE == 16384; pixel-check a draw whose base > 0 against the C packing (catches stride/accessor mismatches the fake cannot).
+test_gfx_vertex_input.c / gfx tests: range asserts incl. overflow and final legal range; base→range→base transitions; cache SKIP on repeat; destroyed buffer with reused GL name re-binds; registration idempotence and conflicts; capture snapshot of inherited UBO bindings.
+test_nt_gfx_bind_mirrors_native.c: steady second frame issues zero glVertexAttribPointer and one glUniform1i per draw.
+Renderers (mesh, skinned, shape): alignment 16/64/256; chunk exactly capacity, capacity+1, run across a chunk edge; small max_instances (existing 2-instance cases stay); ring wrap keeps offset + 16384 <= size; restore with a changed alignment rebuilds the ring; entities without drawable get white.
+Browser app (tests/browser/app): a block path with boundary draws (base > 0, multi-chunk) and gl.getError() after draws — WebGL's backing-size rule is only enforced there.
+Pixel parity on multi-chunk scenes (not only sponza): shapes with > 341 lines, skinned crowd > 170, plus sponza and skeletal_showcase.
+7. Spec
+render/architecture.md (vertex inputs static; UBO binds cached and ranged; capture; counters; shape storage/draw order; instance block contract), render/items-sorting-batching.md, render/shader.md (reserved slot 15, nt_instance_base uses one of the 16 cached uniform slots, missing base uniform silently reads base 0), render/material.md (no colour mode), skeletal/skeletal-animation.md, core/api-contracts.md (range bind, registry idempotence, removed instance asserts).
+8. Commit sequence (each green under scripts/format_and_check.sh)
+gfx: idempotent global-block registration; ranged UBO bind; alignment cap; backend bind cache + capture snapshot; slot asserts; tests; spec.
+Checkpoint on the P40: build Punch Legend World against this branch; A/B its fighters on "one ring + range bind" vs the prototype's "24 blocks + base bind" (GL calls, Perfetto GPU-process ms/frame, FPS/p95). Proceed with the ring design only if it is not worse.
+renderers: instance ring; mesh + skinned on the instance block; remove colour modes; shaders, fixtures, examples; tests; spec.
+shape renderer on the instance block; tests; spec.
+gfx: delete the instance-attribute API, backend, stub, fake, browser app path; tests; spec.
+Evidence and PR: pixel parity, native bench (bench_shapes, mesh), WASM size and resident memory deltas, bash scripts/check.sh --push, reviewing-engine-code skill.
+9. Performance evidence
+P40 (Chromium, ANGLE/GLES): the checkpoint above, then after full migration of PLW: GL calls, upload calls/bytes, wraps, draws, GPU-process ms/frame, FPS/p95, including a GPU-bound case (dynamic UBO indexing costs vertex-shader load/store on Mali).
+Windows Chrome (ANGLE D3D11): frame time and shader link time — D3D11 may translate the block to a structured buffer and copy per range.
+iOS Safari if available; desktop native bench.
+Mali Offline Compiler cycles for mesh_inst.vert, skinned.vert before/after if the lead installs it.
+d954mas commented on Sep 29, 2026
+d954mas
+on Sep 29, 2026
+OwnerAuthor
+More actions
+Decision update: instanced attributes stay public.
+nt_vertex_input_desc_t.instance_layout and nt_gfx_bind_instance_buffer remain. They have no instance-count limit and suit a few large instanced draws (particles, foliage, one big crowd batch), which is how WebGL2 engines usually instance.
+The uniform-block range suits many small runs; the engine's mesh, skinned mesh and shape renderers use it. The spec now states when to pick which.
+The per-slot UBO bind cache, ranged bind, alignment cap and idempotent registry land as planned; nt_color_mode_t and material color_mode are removed.
+Checkpoint on the P40 (Punch Legend World fighters, crowd 24, ABBA x2, one binary): one ring + ranged binds vs 24 separate blocks — FPS 38.6 vs 38.3, p95 48.4 vs 48.9 ms, Chrome GPU-process main thread 6.15 vs 6.21 ms/frame. The ring is not worse, so the renderers use it.
+d954mas commented on Sep 29, 2026
+d954mas
+on Sep 29, 2026
+OwnerAuthor
+More actions
+Decision update: per-instance data moves to a data texture, not uniform-block ranges
+Measurements on the Huawei P40 (Kirin 990, Mali-G76, Chromium 156) changed the storage choice. The goal of this issue stands: per-instance data leaves instanced vertex attributes and vertex inputs become static. Only the storage changes.
+Evidence
+Punch Legend World A/B, 12 ABBA runs (24 windows per arm), builds differing only in engine + migration
+crowd of 24
+attributes (master)
+uniform-block ring (this branch)
+FPS
+54.2 ± 3.7
+50.5 ± 4.4
+p95 frame, ms
+30.9
+34.4
+GL calls / frame
+994
+557
+Chrome GPU-process main thread, ms/frame
+7.11
+6.60
+The frame is GPU-bound (at DPR 1 both arms sit at 59.2 FPS; without shadows at ~58). The branch saves CPU in the GPU process but costs GPU time.
+Micro-benchmark, vsync off, 120 instanced draws/frame, vertex-bound, one arm = same geometry and fragment work
+per-instance data
+1200 instances
+1920 instances
+attributes, re-pointed per draw
+121.3 FPS
+77.4
+uniform-block ring, bufferSubData per 16 KB chunk between draws (this branch)
+29.3
+16.2
+uniform-block ring, one upload per frame before the draws
+116.4
+76.2
+RGBA32F texture + texelFetch, one upload per frame
+120.6
+77.7
+RGBA32F texture, one upload per call (8/frame), each into its own ring texture
+—
+77.8
+Run-to-run spread is below 1%. Rewriting a buffer that earlier draws of the same frame read forces a driver sync on Mali/ANGLE: the driver tracks the whole buffer, not the range. A texture per call avoids it and matches attributes on the GPU.
+Mali Offline Compiler (Mali-G76), mesh instance vertex shader, cycles per vertex
+position: A / LS / T, bound
+varying: LS / T
+attributes
+2.47 / 4.0 / 0 — LS 4.0
+12 / 0
+uniform block
+2.63 / 4.0 / 0 — LS 4.0
+12 / 0
+data texture
+2.75 / 1.0 / 1.5 — A 2.75
+8 / 2
+New decision
+Mesh and skinned renderers read per-instance data from an RGBA32F texture with texelFetch, indexed by nt_instance_base + gl_InstanceID. Each draw_list call uploads its instances once, before its draws, into the next texture of a renderer-owned ring, so no texture read earlier in the frame is rewritten. No 16 KB chunks, no alignment, no per-chunk draw splits.
+The texture joins each draw's texture set under a reserved sampler name; materials do not declare it.
+Shape renderer stays on instanced attributes: it draws once per shape kind per flush, so re-pointing costs ~10 binds per frame; a float texture would only grow its uploads (u8 colours become floats). It moves together with multi-draw (render: shared geometry arena and a multi-draw mesh path #586).
+Instanced attributes stay a public gfx path for a few large instanced draws.
+The gfx changes already on this branch stay: ranged uniform-buffer binds, the per-slot bind cache, the idempotent block registry, and the fix that keeps uniform-block members out of the standalone uniform cache (it broke any program with a block array on WebGL). Colour is always part of the instance payload and nt_color_mode_t is removed, as decided.
+d954mas commented on Oct 6, 2026
+d954mas
+on Oct 6, 2026
+OwnerAuthor
+More actions
+From #627 (PR #630): instanced vertex data now has a fixed public layout per renderer — nt_mesh_instance_t (world rows + RGBA8 color, 52 B) and nt_skinned_mesh_instance_t (64 B); color is always present and color_mode is gone. A uniform-block path would read the same structs.
+d954mas commented on Oct 6, 2026
+d954mas
+on Oct 6, 2026
+OwnerAuthor
+More actions
+Needs a rewrite after #627 (PR #630) and the #597 epic; two points here now conflict:
+nt_gfx_set_vertex_attrib_default is removed in render: per-instance color without a generic attribute default #627 (its only caller was the NONE color mode; an absent per-vertex stream reading a generic value is tracked in render: detect shader inputs that no vertex attribute feeds #631 as something to detect, not to support).
+render: per-instance color without a generic attribute default #627 makes the per-instance color always RGBA8 uint (nt_mesh_instance_t 52 B, nt_skinned_mesh_instance_t 64 B) and states one engine rule: tints are packed uint32_t. In a std140 block the struct pads to 64 B either way; the shader can unpack the uint with shifts (float((c >> 8u) & 0xFFu) / 255.0), so a block path does not need a vec4 color or a second CPU format. Decide this when the issue is rewritten.
+Also re-measure the per-draw instance re-pointing on the P40 after the deferred stream (#597) and PLW adoption (#593) before doing this: the GL-call baseline changed.
+d954mas commented on Oct 9, 2026
+d954mas
+on Oct 9, 2026
+OwnerAuthor
+More actions
+Decision (2026-10-09): keep instance attributes; stop re-pointing them with per-pass instance streams
+The earlier comments chose a uniform block, then a data texture. Both are rejected after research and measurement; per-instance data stays in instanced vertex attributes, and the per-run re-pointing is removed by layout instead of by a new storage.
+Measured cost of re-pointing (P40, Kirin 990 / Mali-G76, Chrome over ANGLE GLES, vsync 60, ABBA, health canary per config)
+Raw WebGL2 bench, CPU per frame from a Chrome trace (toplevel):
+runs/frame
+attributes re-pointed (today)
+pointers set once (ceiling)
+uniform block
+100
+GPU process 3.37 ms, renderer 2.68 ms
+2.48 / 2.29
+2.57 / 2.41
+200
+4.57 / 2.95
+3.18 / 2.52
+3.33 / 2.54
+400
+6.69 / 3.41
+4.21 / 2.87
+4.46 / 2.90
+One glVertexAttribPointer costs ~1.5–2.2 µs of GPU-process CPU plus ~0.35 µs in the renderer; glBindBuffer ~0.4 µs. FPS is equal in every arm (vsync / GPU bound): the gain is CPU time, not frame rate, on this device.
+Why not a uniform block or a data texture
+Uniform block: std140 padding (52 → 64 B per instance), 16 KB windows (Adreno guidance ~7 KB), Mali dynamic indexing loses register-mapped uniforms, Filament caps WebGL instancing at 8 (crbug 1348017 / 1348363); PR Parked: per-instance data without instanced attributes (measured slower on Mali) #587 lost 7% FPS at full resolution (confounded by mid-frame rewrites). CPU-wise it equals "pointers set once" above.
+Data texture: 4 texelFetch per vertex, −9% FPS in Parked: per-instance data without instanced attributes (measured slower on Mali) #587, worse frame-time tail on the P40, a reserved sampler and a texture stream.
+Also rejected: WEBGL_draw_instanced_base_vertex_base_instance (draft, ~0.2% of clients), quaternion transforms (loses non-uniform scale, saves one call), per-run VAO cache keyed by offset (offsets change every frame), size buckets and persistent per-batch slots inside one stream (see below).
+Engine practice: Godot 4 GLES3 canvas, bgfx, wgpu's GLES backend and sokol re-point per draw like we do; three.js, Babylon, PlayCanvas and Godot MultiMesh keep a buffer per instanced object in a cached VAO; Unity BRG keeps a stable window per batch; Unreal GPUScene / Bevy keep persistent slots and upload dirty elements.
+Stage 0 (in the PR)
+GL backend caches the GL_ARRAY_BUFFER binding and, per vertex input, the buffer + offset its VAO holds; a repeat issues no GL call. PLW native, 24-fighter crowd, 16 stepped frames: 1079 → 914 GL calls per frame (glBindBuffer 113 → 4).
+The offset mirror rarely hits in PLW because (1) instance counts and the visible set change, shifting every later run of the single linear stream; (2) the staggered far cascade appears every other frame and shifts everything after it; (3) one VAO serves several passes (shadow cascades share the caster material), and a VAO holds one pointer set.
+Stage 1 (in the PR): instance streams per pass
+The frame VERTEX stream becomes an array of streams (NT_GFX_MAX_VERTEX_STREAMS, default 8, set only as a PUBLIC compile definition on the gfx target). Stream 0 is the general stream (sprites, text, UI as today); the game names streams with its own enum and sizes them in nt_gfx_desc_t. Each stream is its own buffer, starts at 0 every frame and uploads once at nt_gfx_end_frame.
+Mesh, skinned and shape renderers take the stream explicitly.
+The GL backend keeps one VAO per (vertex input, stream), created lazily, each with its own offset mirror. Renderer vertex-input caches and max_mesh_layouts do not change.
+No new counters: the per-segment GL histogram, per-stream bytes and SKIP events cover it.
+WebGPU: a stream is a GPUBuffer; firstInstance replaces re-pointing.
+Offline simulation on PLW captures (re-points per frame): idle 95 → 3.5, walk 102 → 35, camera orbit 137 → 90. The remaining tail is the city (main opaque and shadow casters) entering and leaving the view, which shifts runs inside a pass; size buckets do not fix that (orbit 90 → 57 at 156% slack). Static batches (separate issue) address it.
+No Adreno device was measured: the cost numbers are Mali-only.
+d954mas
+changed the title [-]render: per-instance data through a uniform block instead of instanced vertex attributes[/-] [+]render: stop re-pointing instance attributes per draw (per-pass instance streams)[/+] on Oct 9, 2026
+d954mas commented on Oct 9, 2026
+d954mas
+on Oct 9, 2026
+OwnerAuthor
+More actions
+Correction to the simulation numbers in the comment above.
+The quoted "idle 95 → 3.5, walk 102 → 35, orbit 137 → 90" keyed VAOs by (vertex input, pass, use within the pass), which is finer than the planned design. With one VAO per (vertex input, stream), as planned, the same PLW captures give re-points per frame: idle 95 → 8.4, walk 102 → 40, camera orbit 137 → 94. These are still estimates: capture segments stand in for streams and offsets advance in instances, not bytes. The CPU claim stays unverified until the P40 trace with PLW streams.
+d954mas
+added 3 commits that reference this issue on Oct 9, 2026
+docs: replayed commands latch no context loss; the next begin_frame d…
+...
+ecea44d
+gfx: a stale vertex input asserts in both bind forms (#584)
+...
+4ac0e36
+gfx: per-pass frame vertex streams, VAO per stream (#584) (#661)
+bfff6dc
+d954mas
+closed this as completedin #661on Oct 9, 2026
+Sign up for free to join this conversation on GitHub. Already have an account? Sign in to comment
+Metadata
+Metadata
+Assignees
+No one assigned
+Labels
+No labels
+No labels
+Type
+No type
+Projects
+No projects
+Milestone
+No milestone
+Relationships
+None yet
+Development
+No branches or pull requests
+Issue actions
+Open in GitHub Copilot app
+You can’t perform that action at this time.

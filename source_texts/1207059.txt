@@ -1,0 +1,252 @@
+super repo for rocm systems projects. Contribute to ROCm/rocm-systems development by creating an account on GitHub.
+
+fix(clr): revert VirtualGPU atomic state flags, read cooperative_ under execution lock by kardarra-amd · Pull Request #13804 · ROCm/rocm-systems · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+kardarra-amd
+commented
+Oct 20, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+Motivation
+Revert PR #9687. The VirtualGPU bitfield is already lock-protected, so the atomic state flags were unnecessary overhead. The TSan report was a false positive caused by one unsynchronized read.
+Technical Details
+Reverts the atomic state_ flags back to the original bitfield union, plus one change: in ReleaseHwQueue(), the cooperative_ check moves from outside execution().try_lock() to inside it. The flag shares a bitfield byte with flags the submit path writes under that lock, so reading it unlocked was a data race.
+Issue Tracking
+JIRA ID: AIRUNTIME-94
+Test Plan
+Built CLR + in-tree ROCr with ThreadSanitizer, ran the reproducer from the ticket archive (4 threads × 50,000 iterations). Also built a control with the cooperative_ change removed, to confirm the harness actually detects the race.
+Test Result
+Build
+Races in rocvirtual.cpp
+This PR
+0 (2 runs)
+Control (fix removed)
+12× ReleaseHwQueue
+Control reproduces the ticket's exact signature, unlocked ReleaseHwQueue() read vs submitMarker() write under mutexes confirming the result isn't a false negative.
+One unrelated race remains in hip_global.cpp:110 (hip::Function::GetStatFunc), outside the scope of this fix.
+Submission Checklist
+Look over the contributing guidelines at https://github.com/ROCm/rocm-systems/blob/develop/CONTRIBUTING.md.
+fix(clr): revert VirtualGPU atomic state flags, read cooperative_ und…
+…
+652e985
+```
+…er execution lock
+```
+kardarra-amd
+requested a review
+from a team
+as a code owner
+October 20, 2026 07:32
+github-actions
+Bot
+added
+the
+project: clr
+label
+Oct 20, 2026
+therock-pr-bot
+Bot
+commented
+Oct 20, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+✅ All Policy Checks Passed
+Check
+Status
+Details
+📝 PR Description
+✅ Pass
+—
+⛔ Forbidden Files
+✅ Pass
+—
+🧪 Unit Test
+⚠️ Warning
+Error: Source/code files changed without an accompanying unit test.
+Expected: add at least one test file named like test_<name>.py / test_<name>.cpp (or <name>_test.*).
+Current: code file(s) changed: projects/clr/rocclr/device/rocm/rocvirtual.cpp, projects/clr/rocclr/device/rocm/rocvirtual.hpp; no test file found
+🚫 Draft PR
+🔜 To Be Enabled
+—
+🚩 Feature Flag
+🔜 To Be Enabled
+—
+📊 Code Coverage
+🔜 To Be Enabled
+—
+🎉 All policy checks passed!
+📖 Need help? See the Policy FAQ for details on every check and how to fix failures.
+🙋 Wish to Override Policy?
+therock-pr-bot
+Bot
+added
+the
+Not ready to Review
+label
+Oct 20, 2026
+therock-pr-bot
+Bot
+commented
+Oct 20, 2026
+Copy link
+Copy Markdown
+🚫 Please fix the failed policies before requesting reviews.
+The following policy checks failed:
+❌ PR Description
+The Not ready to Review label has been added to this PR.
+Once all policies pass, the label will be removed automatically.
+systems-assistant
+Bot
+added
+the
+organization: ROCm
+label
+Oct 20, 2026
+chrispaquot
+approved these changes
+Oct 20, 2026
+View reviewed changes
+mangupta
+reviewed
+Oct 21, 2026
+View reviewed changes
+mangupta
+left a comment
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+🤖 AI-assisted pre-review (for @mangupta)
+Comment thread
+projects/clr/rocclr/device/rocm/rocvirtual.hpp
+Comment on lines
++864
+to
+876
+//! Queue state flags
+union {
+struct {
+uint32_t hasPendingDispatch_ : 1; //!< A kernel dispatch is outstanding
+uint32_t profiling_ : 1; //!< Profiling is enabled
+uint32_t cooperative_ : 1; //!< Cooperative launch is enabled
+uint32_t addSystemScope_ : 1; //!< Insert a system scope to the next aql
+uint32_t tracking_created_ : 1; //!< Enabled if tracking object was properly initialized
+uint32_t retainExternalSignals_ : 1; //!< Indicate to retain external signal array
+uint32_t force_irq_ : 1; //!< Forces interrupt on the signal completion
+};
+uint32_t state_;
+};
+mangupta
+Oct 21, 2026
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+🤖 AI-assisted pre-review (for @mangupta)
+[IMPORTANT] Going back to a bitfield union makes every flag write a non-atomic update of one shared word, so concurrent writes can lose each other
+All seven queue state flags now live as bitfields inside one uint32_t (hasPendingDispatch_, addSystemScope_, force_irq_, retainExternalSignals_, cooperative_, ...). Writing any one bitfield reads the whole word, changes one bit and writes the whole word back, and none of that is atomic. If two threads write different flags at the same time without a common lock, one write can undo the other. The PR also turns the old atomic TestAndClearStateFlag(kAddSystemScope) into a separate test followed by addSystemScope_ = false in adjustHeader and dispatchAqlPacketBatchFlat. A request set between the test and the clear is silently dropped.
+Suggested fix: Before merging the revert, show that every write to every flag in the union happens under execution(). That includes addSystemScope(), hasPendingDispatch(), the destructor, and any signal-handler or callback path. Document that requirement at the declaration, for example with a lock annotation or an assert that execution() is held in the setters. If any writer runs under a different lock or no lock, keep the atomic for those flags, or give those flags their own non-bitfield bool/std::atomic<bool> members so they no longer share a memory location with the submit-path flags. Run the HIP test suite under ThreadSanitizer to back this up, since TSan is what motivated the change.
+Comment thread
+projects/clr/rocclr/device/rocm/rocvirtual.hpp
+Comment on lines
+651
+to
++699
+@@ -696,7 +696,7 @@ class VirtualGPU : public device::VirtualDevice {
+//! Emits the hang report itself. Called by AnalyzeAqlQueue, which brackets it
+//! with the banner.
+std::string AnalyzeAqlQueueBody() const;
+bool ForceIrq() const { return GetStateFlag(kForceIrq); }
+bool ForceIrq() const { return force_irq_; }
+mangupta
+Oct 21, 2026
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+🤖 AI-assisted pre-review (for @mangupta)
+[SUGGESTION] Only ReleaseHwQueue's unlocked read was moved under the lock; ForceIrq() and IsPendingDispatch() read the same shared word with no lock
+The PR fixes the TSan race for cooperative_ by reading it only after execution().try_lock() succeeds. The inline getters ForceIrq() (line 699) and IsPendingDispatch() (line 652) read the same bitfield word with no lock and no atomic access. If either is called from outside execution(), for example from the HSA signal-handler or completion-callback context that ReleaseHwQueue's comment mentions, it races with submit-path writes in exactly the way the PR is fixing elsewhere. The fix is only partly applied.
+Suggested fix: Audit every caller of ForceIrq(), IsPendingDispatch() and the other union members for unlocked access. Apply the same fix as ReleaseHwQueue to each one, either by reading under execution() or by moving the flag out of the shared bitfield word. Otherwise, document the precondition that execution() must be held, so TSan does not report the same race again.
+mangupta
+added
+the
+lrt-bot: ready
+label
+Oct 21, 2026
+github-actions
+Bot
+commented
+Nov 16, 2026
+Copy link
+Copy Markdown
+Contributor
+This pull request has been inactive for 25 days and will be marked as stale.
+If you would like to keep this PR open, please:
+Add new commits
+Add a comment explaining why it should remain open
+This PR will be automatically closed in 5 days if no further activity occurs.
+github-actions
+Bot
+added
+the
+Stale
+PR has no activity for 25+ days
+label
+Nov 16, 2026
+github-actions
+Bot
+commented
+Nov 22, 2026
+Copy link
+Copy Markdown
+Contributor
+This pull request has been automatically closed due to inactivity (30 days with no updates).
+If you'd like to continue working on this, feel free to reopen the PR or create a new one.
+github-actions
+Bot
+closed this
+Nov 22, 2026
+mangupta
+removed
+the
+lrt-bot: ready
+label
+Nov 22, 2026
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+Not ready to Review
+organization: ROCm
+project: clr
+Stale
+PR has no activity for 25+ days
+3 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

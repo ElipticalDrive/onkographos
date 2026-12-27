@@ -1,0 +1,187 @@
+--- v015.md
++++ v016.md
+@@ -23,5 +23,5 @@
+ 
+ 1.  **Ray Normalization and Pre-computation:**
+-    *   If any ray direction component $d_i$ is zero, add a small epsilon (e.g., 0.001) to avoid division by zero [S5, unofficial].
++    *   Handle zero direction components robustly: if $d_i = 0$, set $d_i = \epsilon$ (e.g., $10^{-9}$) to avoid division by zero, but rely on the intersection test to validate containment along that axis [G].
+     *   If $d_i < 0$, negate the ray origin $o_i$ and direction $d_i$, and set a bit in `dir_mask` (x=4, y=2, z=1) to track coordinate flipping [S5, unofficial].
+     *   Compute slab entry and exit distances for the octree bounds:
+@@ -30,10 +30,10 @@
+         $$tz_0 = \frac{min_z - o_z}{d_z}, \quad tz_1 = \frac{max_z - o_z}{d_z}$$
+         [S5, unofficial]
+-    *   Scale slab boundaries by a fixed-point factor (e.g., `tnum_scale = 10000`) to convert to integer coordinates for traversal [S5, unofficial].
++    *   Ensure $t_0 \le t_1$ for each axis by swapping if necessary. Scale slab boundaries by a fixed-point factor (e.g., `tnum_scale = 10000`) to convert to integer coordinates for traversal if required by the hardware [S5, unofficial].
+ 
+ 2.  **Initialization:**
+     *   Initialize `skipListPerDepth`, `parentListPerDepth`, and `positionListPerDepth` [S2, unofficial].
+     *   Set `currentDepth = 0` [S2, unofficial].
+-    *   Push the root node onto the stack. Set `minDistToNode` to infinity [S2, S4, unofficial].
++    *   Push the root node onto the stack with its slab boundaries. Set `minDistToNode` to infinity [S2, S4, unofficial].
+ 
+ 3.  **Traversal Loop:**
+@@ -75,15 +75,59 @@
+ ```python
+ def iterative_octree_traversal(ray, octree_root, max_iterations):
+-    # 1. Pre-computation
++    # 1. Robust Ray-AABB Intersection Helper
++    def ray_aabb_intersect(r, bbox):
++        t_min = -float('inf')
++        t_max = float('inf')
++        for i in range(3):
++            if r.d[i] == 0:
++                if r.o[i] < bbox.min[i] or r.o[i] > bbox.max[i]:
++                    return None
++            else:
++                t0 = (bbox.min[i] - r.o[i]) / r.d[i]
++                t1 = (bbox.max[i] - r.o[i]) / r.d[i]
++                if t0 > t1: t0, t1 = t1, t0
++                t_min = max(t_min, t0)
++                t_max = min(t_max, t1)
++        if t_min > t_max:
++            return None
++        return t_min, t_max
++
++    # 2. Child Slab & Ordering Helpers
++    def compute_child_slabs(t0, t1, tm, i, dir_mask):
++        child_t0 = [0.0]*3
++        child_t1 = [0.0]*3
++        for axis in range(3):
++            bit = (i >> axis) & 1
++            if dir_mask & (1 << axis):
++                if bit == 0:
++                    child_t0[axis] = tm[axis]; child_t1[axis] = t0[axis]
++                else:
++                    child_t0[axis] = t1[axis]; child_t1[axis] = tm[axis]
++            else:
++                if bit == 0:
++                    child_t0[axis] = t0[axis]; child_t1[axis] = tm[axis]
++                else:
++                    child_t0[axis] = tm[axis]; child_t1[axis] = t1[axis]
++        return tuple(child_t0), tuple(child_t1)
++
++    def get_child_order(t0, t1, tm, dir_mask):
++        entries = []
++        for i in range(8):
++            ct0, _ = compute_child_slabs(t0, t1, tm, i, dir_mask)
++            entries.append((max(ct0), i))
++        entries.sort()
++        return [i for _, i in entries]
++
++    # 3. Pre-computation
+     r = ray.copy()
+     dir_mask = 0
+-    if r.d.x == 0: r.d.x += 0.001
+-    if r.d.x < 0: r.o.x = -r.o.x; r.d.x = -r.d.x; dir_mask |= 4
+-    if r.d.y == 0: r.d.y += 0.001
+-    if r.d.y < 0: r.o.y = -r.o.y; r.d.y = -r.d.y; dir_mask |= 2
+-    if r.d.z == 0: r.d.z += 0.001
+-    if r.d.z < 0: r.o.z = -r.o.z; r.d.z = -r.d.z; dir_mask |= 1
+-
+-    # Compute slab boundaries for root
++    for axis in range(3):
++        if r.d[axis] == 0:
++            r.d[axis] = 1e-9
++        if r.d[axis] < 0:
++            r.o[axis] = -r.o[axis]
++            r.d[axis] = -r.d[axis]
++            dir_mask |= (1 << axis)
++
+     tx0 = (octree_root.min.x - r.o.x) / r.d.x
+     tx1 = (octree_root.max.x - r.o.x) / r.d.x
+@@ -93,34 +137,21 @@
+     tz1 = (octree_root.max.z - r.o.z) / r.d.z
+     
+-    # Scale for integer traversal if needed
+-    tnum_scale = 10000
+-    tx0 *= tnum_scale; tx1 *= tnum_scale
+-    ty0 *= tnum_scale; ty1 *= tnum_scale
+-    tz0 *= tnum_scale; tz1 *= tnum_scale
+-
+-    # 2. Initialization
+-    # Using parallel arrays to simulate stack state for depth tracking
++    if tx0 > tx1: tx0, tx1 = tx1, tx0
++    if ty0 > ty1: ty0, ty1 = ty1, ty0
++    if tz0 > tz1: tz0, tz1 = tz1, tz0
++
++    # 4. Initialization
+     skip_list = [0] * 4
+     parent_list = [0] * 4
+     pos_list = [None] * 4
+-    
+     current_depth = 0
+-    stack = []
+-    stack.append({
+-        'node': octree_root,
+-        't0': (tx0, ty0, tz0),
+-        't1': (tx1, ty1, tz1),
+-        'tm': None # Midpoints calculated on demand
+-    })
+-    
++    stack = [{'node': octree_root, 't0': (tx0, ty0, tz0), 't1': (tx1, ty1, tz1)}]
+     min_dist = float('inf')
+     hit_node = None
+ 
+-    # 3. Main Loop
++    # 5. Main Loop
+     for iteration in range(max_iterations):
+         if not stack:
+             break
+-            
+-        # Pop current node
+         state = stack.pop()
+         node = state['node']
+@@ -128,19 +159,16 @@
+         t1 = state['t1']
+         
+-        # Ray-AABB intersection
+         t_prime = ray_aabb_intersect(r, node.bbox)
+-        
+-        if 0 < t_prime < min_dist:
++        if t_prime is None:
++            continue
++            
++        t_enter, t_exit = t_prime
++        if t_enter < min_dist:
+             if node.is_leaf():
+-                min_dist = t_prime
++                min_dist = t_enter
+                 hit_node = node
+-                break # Found closest leaf
++                break
+             else:
+-                # Internal node: push children
+-                # Calculate midpoints
+                 tm = tuple((t0[i] + t1[i]) * 0.5 for i in range(3))
+-                
+-                # Determine child order (greedy: closest first)
+-                # This depends on dir_mask and slab boundaries
+                 child_order = get_child_order(t0, t1, tm, dir_mask)
+                 
+@@ -150,24 +178,11 @@
+                         continue
+                     
+-                    # Non-Intersectable Node Omission
+-                    # Compute child slab boundaries based on octant index i
+                     child_t0, child_t1 = compute_child_slabs(t0, t1, tm, i, dir_mask)
+                     
+-                    # Check if child can intersect closer than current best
+-                    # If child's min slab > min_dist, skip
+                     if min(child_t0) > min_dist:
+                         continue
+                         
+-                    # Push child to stack
+-                    stack.append({
+-                        'node': child,
+-                        't0': child_t0,
+-                        't1': child_t1,
+-                        'tm': None
+-                    })
+-                    
+-                    # Update depth tracking for backtracking logic if using parallel arrays
+-                    # (Simplified for this pseudocode: stack handles the hierarchy)
+-                    
++                    stack.append({'node': child, 't0': child_t0, 't1': child_t1})
++
+     if hit_node:
+         return min_dist, hit_node

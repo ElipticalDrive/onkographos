@@ -1,0 +1,107 @@
+# Optimizing SIGReg with Triton
+
+This repository is a technical case study in optimizing the Sliced Independent
+Gaussian Regularization (SIGReg) loss used by LeJEPA. The goal was to learn
+Triton through a real workload: model the operation, profile an eager PyTorch
+baseline, identify useful fusion boundaries, implement custom kernels, and
+measure whether isolated speedups survive end to end.
+
+The main result is deliberately nuanced. A custom epilogue is valuable, but a
+second custom kernel for the trigonometric reduction does not improve the full
+forward beyond the epilogue-only result for the measured configuration.
+
+## Results at a Glance
+
+All reported measurements were collected on an NVIDIA GeForce RTX 5070 Ti with
+BF16 inputs, `B=32`, `D=2048`, `S=1024`, and `P=17`.
+
+| Experiment | Baseline | Optimized | Result |
+| :--------- | -------: | --------: | :----- |
+| Isolated epilogue | 0.1074 ms | 0.0170 ms | 6.32x speedup |
+| Isolated trig reduction | 0.0456 ms | 0.0221 ms | 2.07x speedup |
+| Full forward, epilogue only | 0.3698 ms | 0.2823 ms | 1.31x speedup |
+| Full forward, both kernels | 0.3698 ms | 0.2855 ms | 1.30x speedup |
+
+The isolated kernels are faster than their eager PyTorch equivalents, and the
+optimized forward is about 24% faster than the eager baseline. However, adding
+the trig kernel after the epilogue optimization is effectively neutral end to
+end (`0.2855 ms` versus `0.2823 ms`). This is the stopping result for the case
+study: optimizing a region in isolation is not enough to justify deploying it.
+
+## Scope
+
+This project demonstrates:
+
+- a first-order roofline analysis of SIGReg
+- region-level CUDA benchmarking
+- a Triton epilogue with a custom PyTorch backward
+- a fused Triton trig-and-reduction forward with a PyTorch backward
+- analysis of the DDP synchronization boundary
+- the difference between isolated and end-to-end performance
+
+It is an exploratory implementation, not a drop-in production package. The
+optimized path is exercised by `benchmarks/benchmark_sigreg.py`; `SIGRegLoss`
+itself remains a readable PyTorch reference implementation.
+
+## Repository Layout
+
+```text
+sigreg.py                  PyTorch SIGReg reference
+kernel/epilogue_triton.py  Triton post-allreduce epilogue
+kernel/epilogue.py         Autograd wrapper for the epilogue
+kernel/trig_triton.py      Triton local trig reduction
+kernel/trig.py             Autograd wrapper for the trig reduction
+benchmarks/                Isolated and end-to-end benchmarks
+roofline.py                Analytical roofline plots
+artifacts/                 Plots used in this report
+tests/                     Reference and kernel correctness tests
+```
+
+## Reproducing the Study
+
+The project uses Python 3.12, PyTorch, Triton, NumPy, and Matplotlib. A
+CUDA-capable NVIDIA GPU is required for the Triton tests and benchmarks.
+
+```bash
+uv sync --dev
+uv run pytest
+
+uv run python -m benchmarks.benchmark_epilogue
+uv run python -m benchmarks.benchmark_trig
+
+for backend in torch epilogue triton; do
+    uv run python -m benchmarks.benchmark_sigreg \
+        --batch-size 32 \
+        --feature-dim 2048 \
+        --num-slices 1024 \
+        --n-points 17 \
+        --dtype bf16 \
+        --backend "$backend"
+done
+```
+
+CUDA timings should be interpreted on the machine that produced them. GPU
+architecture, driver, PyTorch and Triton versions, thermal state, and concurrent
+work can all change sub-millisecond measurements.
+
+## Analytical Model
+
+The initial model estimates two quantities for each region:
+
+- floating-point operations
+- bytes moved
+
+The symbols used below are:
+
+| Symbol | Description                            |
+| :----: | :------------------------------------- |
+| B      | batch size                             |
+| S      | number of slices                       |
+| D      | feature dimension                      |
+| P      | number of integration points           |
+| q      | number of bytes per scalar             |
+
+> This is a first-order algorithmic model. It approximates reductions, excludes
+> transcendental operations from the conservative FLOP count, and does not
+> represent cache behavior, kernel launch latency, compiler fusion, or exact
+> DRAM traffic.

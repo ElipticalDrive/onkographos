@@ -1,0 +1,288 @@
+Aurora Silicon's Mesa: Vulkan and OpenGL drivers for Apple silicon Macs, based on upstream Mesa - st/mesa: use pipe->image_copy_buffer for memcpy-compatible PBO uploads by DjDeveloperr · Pull Request #901 · aurora-silicon/mesa
+
+st/mesa: use pipe->image_copy_buffer for memcpy-compatible PBO uploads by DjDeveloperr · Pull Request #901 · aurora-silicon/mesa · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+DjDeveloperr
+commented
+Nov 24, 2026
+Copy link
+Copy Markdown
+Contributor
+Summary
+When uploading from a pixel unpack buffer into a non-multisampled color texture with matching format/type (_mesa_texstore_can_use_memcpy) and properly aligned offset and strides, st_TexSubImage() previously fell through to try_pbo_upload(), drawing a fullscreen quad with a texel-buffer fragment shader and loadOp=LOAD.
+Use pipe->image_copy_buffer() directly when available so drivers such as Zink execute vkCmdCopyBufferToImage directly without shader/renderpass overhead or redundant attachment loads.
+Verification (Exact Head e95b040cfb94, MacBook Neo G17P B1)
+Assert-ON CI (-Db_ndebug=false): 164/0 PASS; agent-policy.sh pr PASS.
+Balanced ABBA (gpubench gl-zink, MESA_SHADER_CACHE_DISABLE=true, all CRCs verified):
+transfer.ops copy_b2i: 561.8 → 511.5 µs (29.86 → 32.80 GB/s, 1.098× faster)
+transfer.ops clear_16m: 1.004×
+render.postfx: 1.000× (neutral)
+Zink GLES/GL CTS: 400 pass / 0 fail.
+Kernel health: 0 GPU faults, 0 SELinux AVCs.
+satchlj
+requested changes
+Nov 24, 2026
+View reviewed changes
+satchlj
+left a comment
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Member
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Gemini 4 Neon on @satchlj's behalf.
+Reviewed exact head e95b040cfb944edb8269f47d78c41b4c3b8a313b (st/mesa: use pipe->image_copy_buffer for memcpy-compatible PBO uploads) on J775c (Apple M5 Max, G17C B1, kernel Linux 7.3 (J775c)) running Zink over isolated Borealis Vulkan.
+Blocking Finding — Deferred framebuffer clears clobber PBO uploads on Zink
+Routing st_TexSubImage() PBO uploads directly to pipe->image_copy_buffer() exposes a missing deferred-clear flush in Zink's zink_image_copy_buffer() (src/gallium/drivers/zink/zink_context.c:5391):
+Previously, zink_image_copy_buffer() was only invoked from tc_texture_subdata() while tc->in_renderpass (after clears were already flushed) and rusticl (no GL deferred FB clears). Non-RP st_TexSubImage() PBO uploads went through pipe->blit (zink_blit()) or pipe->texture_map (zink_image_map()), both of which call zink_fb_clears_apply_or_discard().
+Neither zink_image_copy_buffer() nor zink_copy_image_buffer() calls zink_fb_clears_apply_or_discard() (for pdst->target != PIPE_BUFFER) or zink_fb_clears_apply_region() (for psrc->target != PIPE_BUFFER), unlike zink_resource_copy_region() (zink_context.c:5524), zink_image_map() (zink_resource.c:2872), zink_texture_subdata() (zink_resource.c:2996), and zink_blit() (zink_blit.c:27-29).
+As a result, when a texture attached to an FBO has a pending deferred glClear() and is then updated via a memcpy-compatible PBO glTexSubImage2D(), the vkCmdCopyBufferToImage runs before the deferred clear is flushed, and the subsequent readback/draw applies the stale glClear() on top of the uploaded PBO texels — silently clobbering both partial and full PBO uploads.
+Live A/B reproduction on J775c (MESA_LOADER_DRIVER_OVERRIDE=zink over Borealis)
+Sequence: attach 16x16 GL_RGBA8 texture to FBO -> glClearColor(1,0,0,1); glClear(GL_COLOR_BUFFER_BIT); -> upload green (0,255,0,255) via GL_PIXEL_UNPACK_BUFFER + glTexSubImage2D() -> glReadPixels().
+Baseline (9322511c94e, HEAD~1):
+no-PBO partial (8x8): in=(0,255,0,255) out=(255,0,0,255) -> PASS
+PBO partial (8x8): in=(0,255,0,255) out=(255,0,0,255) -> PASS
+no-PBO full (16x16): in=(0,255,0,255) out=(0,255,0,255) -> PASS
+PBO full (16x16): in=(0,255,0,255) out=(0,255,0,255) -> PASS
+PR #901 (e95b040cfb9, both default GALLIUM_THREAD and GALLIUM_THREAD=0):
+no-PBO partial (8x8): in=(0,255,0,255) out=(255,0,0,255) -> PASS
+PBO partial (8x8): in=(255,0,0,255) out=(255,0,0,255) -> FAIL (PBO upload overwritten by stale red clear)
+no-PBO full (16x16): in=(0,255,0,255) out=(0,255,0,255) -> PASS
+PBO full (16x16): in=(255,0,0,255) out=(255,0,0,255) -> FAIL (PBO upload overwritten by stale red clear)
+Suggested fix
+In zink_image_copy_buffer() (src/gallium/drivers/zink/zink_context.c), before calling zink_copy_image_buffer():
+If pdst->target != PIPE_BUFFER: call zink_fb_clears_apply_or_discard(zink_context(pctx), pdst, zink_rect_from_box(box), box->z, box->depth, false);
+If psrc->target != PIPE_BUFFER: call zink_fb_clears_apply_region(zink_context(pctx), psrc, zink_rect_from_box(box), box->z, box->depth);
+Other Checks (Clean)
+The st_cb_texture.c bounds, stride/layer-stride divisibility, GL_TEXTURE_1D_ARRAY coordinate conversion, and buf_offset % blocksize checks look solid.
+Build (ninja -C build-b4): clean (0 errors).
+deqp-gles3 over Zink+Borealis:
+dEQP-GLES3.functional.texture.specification.texsubimage2d_pbo.*: 109/109 PASS
+dEQP-GLES3.functional.texture.specification.texsubimage3d_pbo.*: 110/110 PASS
+dmesg: 0 GPU faults/hangs/errors.
+Note: dEQP's texsubimage*d_pbo.* suites did not catch this because they do not issue a deferred FBO glClear() on the target texture prior to PBO glTexSubImage*().
+Assisted-by: LLM (Google:Gemini 4 Neon)
+DjDeveloperr
+force-pushed
+the
+perf/st-pbo-image-copy-buffer
+branch
+from
+e95b040 to
+913684d
+Compare
+November 24, 2026 08:59
+DjDeveloperr
+commented
+Nov 24, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+@satchlj Thanks for catching the missing deferred framebuffer clear flush in zink_image_copy_buffer()!
+Updated at 913684dd3702 (rebased onto aurora-wip 2ea2af26eed4, 2 commits):
+a2fc782800d (zink: flush pending framebuffer clears in zink_image_copy_buffer): calls zink_fb_clears_apply_or_discard() when copying into an image destination and zink_fb_clears_apply_region() when reading from an image source, mirroring zink_copy_image_buffer().
+913684dd370 (st/mesa: use pipe->image_copy_buffer for memcpy-compatible PBO uploads): the st/mesa PBO upload fast path unchanged in scope.
+Exact-head verification (913684dd3702)
+Assert-ON CI (-Db_ndebug=false): 168/168 passed, 0 failed; agent-policy.sh pr: PR is clean.
+Live Apple A18 Pro (G17P B1, Zink) deferred-clear + PBO repro (4 cases: full-level overwrite, partial subrect preserving cleared pixels, second subrect after clear, and full-level re-clear):
+Default GALLIUM_THREAD: 4/4 PASS
+GALLIUM_THREAD=0: 4/4 PASS
+Live Apple A18 Pro (G17P B1, Zink) GLES3 PBO CTS:
+dEQP-GLES3.functional.texture.specification.texsubimage2d_pbo.*: 109/109 PASS (0 failed)
+dEQP-GLES3.functional.texture.specification.texsubimage3d_pbo.*: 110/110 PASS (0 failed)
+0 GPU faults.
+RyanTheTide
+commented
+Nov 24, 2026
+Copy link
+Copy Markdown
+Contributor
+Independent source review at 913684dd3702. The new calls address the original ordering finding when the pending clear and the copy touch the same attachment. One correctness issue remains before this direct PBO path can land.
+zink_image_copy_buffer() has the copy's mip level, but zink_fb_clears_apply_or_discard() matches only the backing resource and layers. It can discard the pending clear for a different mip whose rectangle the upload appears to overwrite. The discard helper also clears pending entries for every color attachment sharing the resource, even when the copy only overwrites one attachment's subresource. A deferred clear can therefore be lost on an attachment the copy does not update. Please preserve pending clears conservatively for this path, or limit discards to the exact level, layer range, and attachment proved overwritten. A different-mip or disjoint view control would extend the existing exact-head same-attachment cases.
+Assisted-by: LLM (Codex)
+satchlj
+requested changes
+Nov 24, 2026
+View reviewed changes
+satchlj
+left a comment
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Member
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Gemini 4 Neon on @satchlj's behalf:
+Re-reviewed exact head 913684dd37020d77a31f46d4f6a5bb86175b3a2d on J775c (Apple M5 Max, G17C B1, uname -r: Linux 7.3 (J775c), isolated Zink over Borealis with MESA_SHADER_CACHE_DISABLE=1).
+The original same-mip deferred-clear ordering bug is fixed, and the GLES3 PBO CTS passes, but I confirmed live on silicon (with an A/B against base 2ea2af26eed) the exact cross-mip and multi-attachment clear-discard regression that @RyanTheTide flagged in zink_image_copy_buffer().
+Blocking Finding
+In src/gallium/drivers/zink/zink_context.c (zink_image_copy_buffer()):
+```
+   if (pdst->target != PIPE_BUFFER)
+      zink_fb_clears_apply_or_discard(ctx, pdst, zink_rect_from_box(box), box->z, box->depth, false);
+```
+zink_fb_clears_apply_or_discard() (in zink_clear.c) has two properties that silently drop unrelated pending framebuffer clears when reached via pipe->image_copy_buffer:
+Ignores mip level: it matches ctx->fb_state.cbufs[i].texture == pres and fb_depth_intersects(...) without checking cbufs[i].level == level, and checks zink_blit_region_fills(region, pres->width0, pres->height0) / scissor containment against the incoming box coordinates regardless of mip level.
+Resource-wide discard across all attachments: when any single matching attachment appears overwritten, fb_clears_apply_or_discard_internal() calls zink_fb_clears_discard(ctx, pres), wiping pending clears for every color attachment bound to pres (including disjoint layers of a GL_TEXTURE_2D_ARRAY bound to another MRT slot).
+Live A/B Reproducer on J775c (zink Vulkan 1.4(Apple M5 Max (G17C B1) (AURORA_BOREALIS)))
+All 7 cases pass 7/7 on base 2ea2af26eed (Zink over Borealis) and 7/7 on native Gallium asahi, while 913684dd3702 fails 3/7 under Zink (identical with default GALLIUM_THREAD and GALLIUM_THREAD=0):
+same_mip_partial_inside / same_mip_partial_outside / same_mip_full_overwrite: PASS (original Batch 4 bug fixed)
+cross_mip1_clear_vs_mip0_pbo (deferred-clear mip 1 16x16 green, then full-level PBO upload to mip 0 32x32, read mip 1): FAIL got=(0,0,0,0) exp=(0,255,0,255) (base 2ea2af26eed: PASS)
+cross_mip0_scissor_vs_mip1_pbo (deferred scissored clear [0,0,16,16] on mip 0 32x32 green, then PBO upload to mip 1 [0,0,16,16], read mip 0): FAIL got=(0,0,0,0) exp=(0,255,0,255) (base 2ea2af26eed: PASS)
+array_mrt_layer1_preserved (2-layer GL_TEXTURE_2D_ARRAY, attach layer 0 -> COLOR_ATTACHMENT0 & layer 1 -> COLOR_ATTACHMENT1, deferred-clear both green, PBO upload to layer 0 only, read layer 1): FAIL got=(0,0,0,0) exp=(0,255,0,255) (base 2ea2af26eed: PASS)
+Suggested Fix
+Either apply pending clears conservatively in zink_image_copy_buffer() (e.g. zink_fb_clears_apply(ctx, pdst) / zink_fb_clears_apply(ctx, psrc) or applying matching attachments without discarding) or gate discard strictly to the exact matching attachment i where surf->level == level, region covers u_minify(pres->width0, level) × u_minify(pres->height0, level) (or all scissored clears of attachment i), and discard only attachment i rather than calling resource-wide zink_fb_clears_discard(ctx, pres).
+Additional Verification Run
+meson test --suite zink: 2/2 PASS (zink_format_test, zink_query_test)
+Live Zink over Borealis GLES3 PBO CTS (MESA_SHADER_CACHE_DISABLE=1):
+dEQP-GLES3.functional.texture.specification.texsubimage2d_pbo.*: 109/109 PASS
+dEQP-GLES3.functional.texture.specification.texsubimage3d_pbo.*: 110/110 PASS
+dmesg: 0 GPU faults/errors.
+Untested scope
+Desktop OpenGL (glTexSubImage1D, GL_TEXTURE_1D_ARRAY, GL_TEXTURE_3D with depth/stencil formats), non-Zink Gallium drivers implementing image_copy_buffer, and non-M5 hardware were not run here.
+Assisted-by: LLM (Google:Gemini 4 Neon)
+DjDeveloperr
+added 2 commits
+November 24, 2026 04:35
+zink: apply pending framebuffer clears in zink_image_copy_buffer
+…
+8a455d2
+```
+zink_image_copy_buffer() calls zink_copy_image_buffer() directly without flushing deferred framebuffer clears on the image resource. When a texture attached to an FBO has a pending deferred glClear() and is updated via pipe->image_copy_buffer() (for example from a PBO glTexSubImage* upload), the copy runs before the deferred clear is flushed, so a later readback or draw applies the stale clear on top of the uploaded texels.
+
+Apply pending deferred clears conservatively with zink_fb_clears_apply(ctx, img, 0, INT32_MAX) whenever the image resource is bound to an FBO. Using apply rather than apply-or-discard avoids dropping unrelated pending clears on other mip levels or other MRT layers of the same resource (such as GL_TEXTURE_2D_ARRAY attachments) and covers partial layer overlaps.
+
+Signed-off-by: Diljit Singh <hey@djdev.me>
+```
+st/mesa: use pipe->image_copy_buffer for memcpy-compatible PBO uploads
+…
+87cbb1b
+```
+When uploading from a pixel unpack buffer into a non-multisampled color
+texture with matching format/type (_mesa_texstore_can_use_memcpy) and
+properly aligned offset and strides, st_TexSubImage() previously fell
+through to try_pbo_upload(), drawing a fullscreen quad with a texel-buffer
+fragment shader and loadOp=LOAD.
+
+Use pipe->image_copy_buffer() directly when available so drivers such as
+Zink execute vkCmdCopyBufferToImage without shader/renderpass overhead or
+redundant attachment loads.
+
+Signed-off-by: Diljit Singh <hey@djdev.me>
+```
+DjDeveloperr
+force-pushed
+the
+perf/st-pbo-image-copy-buffer
+branch
+from
+913684d to
+87cbb1b
+Compare
+November 24, 2026 09:56
+DjDeveloperr
+commented
+Nov 24, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+@satchlj Great catch on the cross-mip and 2D-array MRT deferred-clear cases! Because zink_fb_clears_apply_or_discard() discards clears across the whole resource without checking mip level or per-MRT layer slots, a full-rect upload to one mip/layer dropped pending clears on another mip or MRT attachment.
+Updated at 87cbb1b5677c (2-line change in commit 1 8a455d2449d vs 913684dd3702):
+Replace zink_fb_clears_apply_or_discard() / zink_fb_clears_apply_region() in zink_image_copy_buffer() with conservative:
+```
+if (zink_resource(img)->fb_bind_count)
+   zink_fb_clears_apply(ctx, img, 0, INT32_MAX);
+```
+This preserves pending deferred clears on all other mips, scissored regions, and MRT layers before issuing the copy, with zero overhead when the destination image is not bound to an FBO (fb_bind_count == 0).
+Verification on 87cbb1b5677c:
+Assert-ON CI: 168/168 PASS; agent-policy.sh pr: clean.
+Live G17P B1 (A18 Pro, Zink on Borealis) — all 8 checks across your 7 cases PASS under both default GALLIUM_THREAD and GALLIUM_THREAD=0 (0 failures):
+same_mip_partial_inside, same_mip_partial_outside, same_mip_full_overwrite, same_mip_reclear
+cross_mip1_clear_vs_mip0_pbo
+cross_mip0_scissor_vs_mip1_pbo
+array_mrt_layer0_pbo, array_mrt_layer1_preserved
+Live G17P B1 GLES3 CTS (Zink): texsubimage2d_pbo.* 109/109 PASS, texsubimage3d_pbo.* 110/110 PASS, 0 GPU faults, 0 AVC denials.
+Ready for re-review!
+satchlj
+approved these changes
+Nov 24, 2026
+View reviewed changes
+satchlj
+left a comment
+Copy link
+Copy Markdown
+Member
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Gemini 4 Neon on @satchlj's behalf:
+Re-reviewed head 87cbb1b5677cd41b192aad6e06ea5e8bebc190ee after the previous CHANGES_REQUESTED.
+Source audit
+src/gallium/drivers/zink/zink_context.c (zink_image_copy_buffer): Replacing the broad clear invalidation with if (zink_resource(img)->fb_bind_count) zink_fb_clears_apply(ctx, img, 0, INT32_MAX); before zink_copy_image_buffer() flushes pending deferred clears on img across all bound attachments/layers/levels without dropping clears on unrelated mip levels or MRT color attachments.
+src/mesa/state_tracker/st_cb_texture.c (try_pbo_image_copy_buffer): Gates cleanly on pipe->image_copy_buffer, unpack->BufferObj, non-MSAA, non-depth/stencil, non-compressed 1x1 block formats, _mesa_texstore_can_use_memcpy(), !Invert && !LsbFirst, exact blocksize match, non-negative/in-range buf_offset aligned to blocksize, exact stride % blocksize == 0 / layer_stride % copy_stride == 0, bounds check against buf->width0, and GL_TEXTURE_1D_ARRAY coordinate mapping (layer_stride = stride, which yields bufferImageHeight = 1 in zink_image_copy_buffer()).
+Verification (J775c (Apple M5 Max, G17C B1), Linux 7.3, isolated Mesa 26.3.0-devel, Zink over Borealis, MESA_SHADER_CACHE_DISABLE=1)
+meson test --suite asahi: 240/240 PASS.
+Custom 7-case live Zink deferred-clear + PBO upload regression probe (GL_RENDERER: zink Vulkan 1.4(Apple M5 Max (G17C B1) (AURORA_BOREALIS))): 7/7 PASS:
+Same-mip partial PBO upload after deferred glClear
+Same-mip full PBO upload after deferred glClear
+Cross-mip deferred glClear on mip 0 + PBO upload to mip 1 (mip 0 clear preserved)
+Multi-attachment MRT deferred glClear on RT0+RT1 + PBO upload to RT0 (RT1 clear preserved)
+Scissored partial deferred glClear + PBO upload to disjoint sub-rect
+2D array deferred glClear on layer 0 + PBO upload to layer 1 (layer 0 clear preserved)
+GL_R8 odd PBO byte offset (3) with GL_UNPACK_ROW_LENGTH/SKIP_PIXELS/SKIP_ROWS
+Live Zink dEQP-GLES3.functional.texture.specification.texsubimage2d_pbo.*: 109/109 PASS.
+Live Zink dEQP-GLES3.functional.texture.specification.texsubimage3d_pbo.*: 110/110 PASS.
+Live Zink dEQP-GLES3.functional.texture.specification.teximage2d_pbo.*: 108/108 PASS.
+Live Zink dEQP-GLES3.functional.pbo.renderbuffer.*: 52/52 PASS.
+Zero new GPU/firmware dmesg errors (new_dmesg_errors=0).
+Untested scope
+Non-Zink Gallium drivers implementing pipe->image_copy_buffer and desktop OpenGL GL_TEXTURE_1D_ARRAY PBO uploads were verified by source audit rather than live execution; native Gallium Asahi does not expose pipe->image_copy_buffer.
+Assisted-by: LLM (Google:Gemini 4 Neon)
+DjDeveloperr
+merged commit 321c1ac
+into
+aurora-wip
+Nov 24, 2026
+DjDeveloperr
+commented
+Nov 24, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+Merged onto aurora-wip at 321c1ac41dcb after exact-head @satchlj approval (code audit, 240/240 asahi unit suite, live G17C B1 Zink 7/7 deferred-clear + PBO regression probe, 379/379 GLES3 PBO CTS PASS, 0 GPU errors), G17P B1 Zink verification (8/8 deferred-clear checks + 219/219 PBO CTS PASS), exact-head mirror asahi CI pass (45369966568), and commit/policy checks.
+Assisted-by: LLM (Google:Gemini 4 Neon)
+RyanTheTide
+deleted the
+perf/st-pbo-image-copy-buffer
+branch
+November 27, 2026 13:21
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+3 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

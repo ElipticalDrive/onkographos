@@ -1,0 +1,1955 @@
+# livewire
+
+Standalone **WebGPU** renderer for Gaussian splats in the **Spark RAD** format
+(as emitted by splatiler). Compute-first: global back-to-front GPU radix sort,
+EWA-projected instanced quads, indirect draw. Built around the splat problem
+rather than a mesh tile pipeline.
+
+Plain JS + WGSL, no build step.
+
+## Run
+
+```sh
+python3 serve.py        # http://localhost:8080/   (localhost is a secure context)
+```
+
+Open in a WebGPU browser (recent Chrome/Edge; Safari/Firefox behind flags).
+
+- drag = rotate · shift/right-drag = pan · wheel = zoom
+
+## Status
+
+- **P0** scaffold: device + canvas + orbit camera + sanity triangle. ✅
+- P1: RAD load + GPU dequant + unsorted EWA splats (DC color).
+- P2: depth-key + radix sort + indirect draw → sorted alpha-over.
+- P3: RAD LOD-tree cut → bounded visible count (scalable).
+- Later: SH (view-dependent), out-of-core streaming, HTGS.
+
+## Format
+
+Targets Spark RAD (`RAD0`/`RADC`, raw-deflate columns, RUB frame, single-rooted
+LOD tree). See `splatiler/src/rad.c` and `splatiler/test/decode_rad.py`.
+
+### camera.js
+```
+// Minimal orbit camera + column-major mat4 math for WebGPU (clip z in [0,1]).
+// No external deps. Matrices are Float32Array(16), column-major (WGSL default).
+
+export function mat4Multiply(out, a, b) {
+  const t = out === a || out === b ? new Float32Array(16) : out;
+  for (let c = 0; c < 4; ++c) {
+    for (let r = 0; r < 4; ++r) {
+      t[c * 4 + r] =
+        a[0 * 4 + r] * b[c * 4 + 0] +
+        a[1 * 4 + r] * b[c * 4 + 1] +
+        a[2 * 4 + r] * b[c * 4 + 2] +
+        a[3 * 4 + r] * b[c * 4 + 3];
+    }
+  }
+  if (t !== out) {
+    out.set(t);
+  }
+  return out;
+}
+
+// Right-handed look-at (camera looks down -z), column-major.
+export function mat4LookAt(out, eye, center, up) {
+  let zx = eye[0] - center[0],
+    zy = eye[1] - center[1],
+    zz = eye[2] - center[2];
+  let zl = Math.hypot(zx, zy, zz) || 1;
+  zx /= zl;
+  zy /= zl;
+  zz /= zl;
+  let xx = up[1] * zz - up[2] * zy,
+    xy = up[2] * zx - up[0] * zz,
+    xz = up[0] * zy - up[1] * zx;
+  let xl = Math.hypot(xx, xy, xz) || 1;
+  xx /= xl;
+  xy /= xl;
+  xz /= xl;
+  const yx = zy * xz - zz * xy,
+    yy = zz * xx - zx * xz,
+    yz = zx * xy - zy * xx;
+  out[0] = xx;
+  out[1] = yx;
+  out[2] = zx;
+  out[3] = 0;
+  out[4] = xy;
+  out[5] = yy;
+  out[6] = zy;
+  out[7] = 0;
+  out[8] = xz;
+  out[9] = yz;
+  out[10] = zz;
+  out[11] = 0;
+  out[12] = -(xx * eye[0] + xy * eye[1] + xz * eye[2]);
+  out[13] = -(yx * eye[0] + yy * eye[1] + yz * eye[2]);
+  out[14] = -(zx * eye[0] + zy * eye[1] + zz * eye[2]);
+  out[15] = 1;
+  return out;
+}
+
+// Perspective with clip z in [0,1] (WebGPU/D3D convention).
+export function mat4PerspectiveZO(out, fovy, aspect, near, far) {
+  const f = 1 / Math.tan(fovy / 2);
+  out.fill(0);
+  out[0] = f / aspect;
+  out[5] = f;
+  out[10] = far / (near - far);
+  out[11] = -1;
+  out[14] = (far * near) / (near - far);
+  return out;
+}
+
+export class OrbitCamera {
+  constructor(canvas) {
+    this.canvas = canvas;
+    this.target = [0, 0, 0];
+    this.radius = 4;
+    this.theta = 0; // azimuth
+    this.phi = Math.PI / 2; // polar from +y
+    this.fovy = (60 * Math.PI) / 180;
+    this.near = 0.01;
+    this.far = 1000;
+    this.view = new Float32Array(16);
+    this.proj = new Float32Array(16);
+    this.viewProj = new Float32Array(16);
+    this.position = new Float32Array(3);
+    this._attach();
+  }
+
+  // Frame the camera on a bounding sphere (center xyz, radius r).
+  frameTo(center, r) {
+    this.target = [center[0], center[1], center[2]];
+    this.radius = Math.max(r, 1e-3) * 2.5;
+    this.far = Math.max(this.radius * 10, 100);
+    this.near = Math.max(this.radius * 1e-3, 1e-4);
+  }
+
+  _attach() {
+    const c = this.canvas;
+    let dragging = 0; // 1 = rotate, 2 = pan
+    let px = 0,
+      py = 0;
+    c.addEventListener("contextmenu", (e) => e.preventDefault());
+    c.addEventListener("pointerdown", (e) => {
+      dragging = e.button === 2 || e.shiftKey ? 2 : 1;
+      px = e.clientX;
+      py = e.clientY;
+      c.setPointerCapture(e.pointerId);
+    });
+    c.addEventListener("pointerup", (e) => {
+      dragging = 0;
+      c.releasePointerCapture(e.pointerId);
+    });
+    c.addEventListener("pointermove", (e) => {
+      if (!dragging) {
+        return;
+      }
+      const dx = e.clientX - px,
+        dy = e.clientY - py;
+      px = e.clientX;
+      py = e.clientY;
+      if (dragging === 1) {
+        this.theta -= dx * 0.005;
+        this.phi = Math.min(
+          Math.PI - 0.01,
+          Math.max(0.01, this.phi - dy * 0.005),
+        );
+      } else {
+        // pan in camera screen plane, scaled by distance
+        const s = this.radius * 0.0015;
+        const right = [this.view[0], this.view[4], this.view[8]];
+        const up = [this.view[1], this.view[5], this.view[9]];
+        for (let i = 0; i < 3; ++i) {
+          this.target[i] += (-dx * right[i] + dy * up[i]) * s;
+        }
+      }
+    });
+    window.addEventListener(
+      "wheel",
+      (e) => {
+        e.preventDefault();
+        // Normalize across wheel deltaMode (0=px ~100/notch, 1=lines, 2=pages)
+        // and clamp magnitude so trackpads and line-mode mice zoom usefully
+        // instead of crawling. ~20% per notch.
+        const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 100 : 1;
+        const dy = Math.max(-120, Math.min(120, e.deltaY * unit));
+        this.radius = Math.max(this.radius * Math.exp(dy * 0.0018), 1e-5);
+      },
+      { passive: false },
+    );
+  }
+
+  update(aspect) {
+    const sp = Math.sin(this.phi),
+      cp = Math.cos(this.phi);
+    const st = Math.sin(this.theta),
+      ct = Math.cos(this.theta);
+    this.position[0] = this.target[0] + this.radius * sp * st;
+    this.position[1] = this.target[1] + this.radius * cp;
+    this.position[2] = this.target[2] + this.radius * sp * ct;
+    // Near plane tracks the current zoom so you can fly right up to the splats;
+    // far stays at scene scale (set by frameTo) so the backdrop doesn't clip.
+    this.near = Math.max(this.radius * 1e-3, 1e-4);
+    mat4LookAt(this.view, this.position, this.target, [0, 1, 0]);
+    mat4PerspectiveZO(this.proj, this.fovy, aspect, this.near, this.far);
+    mat4Multiply(this.viewProj, this.proj, this.view);
+    return this.viewProj;
+  }
+}
+```
+
+### cut-worker.js
+```
+// Cut worker: owns the out-of-core residency pool + the LOD-tree cut, off the
+// render thread. It decodes chunks (via nested decode workers), keeps their CPU
+// topology, and on a fixed tick runs buildCut over the latest camera, posting
+// the visible pool-index list back to the main thread. Packed splat data for
+// newly resident chunks is forwarded to main for GPU upload.
+//
+// Protocol (main <-> worker):
+//   main -> {type:init, header, budgetBytes, nWorkers, visCap}
+//   main -> {type:frame, camPos, vp, focalY, threshold}      // latest camera
+//   main -> {type:selFree, buf}                              // return a sel buffer
+//   worker -> {type:upload, slot, packed}                    // transfer packed
+//   worker -> {type:bounds, center, radius}                  // frame the camera (once)
+//   worker -> {type:cut, buf, nv, stats}                     // transfer sel buffer
+import { SplatPool } from "./pool.js";
+import { buildCut } from "./lod.js";
+
+const CUT_MS = 60; // worker cut cadence
+
+let pool = null;
+let visCap = 0;
+let cam = null; // latest {camPos, vp, focalY, threshold}
+const selFree = []; // reusable sel ArrayBuffers (ping-ponged with main)
+let framedBounds = false;
+let targetSplats = 1_500_000; // adaptive: hold the visible count near this for steady fps
+let effThr = 0; // effective threshold (>= user threshold), auto-tuned to the target
+
+function postUpload(slot, packed) {
+  self.postMessage({ type: "upload", slot, packed: packed.buffer }, [packed.buffer]);
+}
+
+function maybeFrameBounds() {
+  if (framedBounds || !pool.has(0)) {
+    return;
+  }
+  const e = pool.get(0);
+  const n = e.count;
+  let cx = 0, cy = 0, cz = 0;
+  for (let i = 0; i < n; ++i) {
+    cx += e.pos[i * 3];
+    cy += e.pos[i * 3 + 1];
+    cz += e.pos[i * 3 + 2];
+  }
+  cx /= n; cy /= n; cz /= n;
+  let r2 = 0;
+  for (let i = 0; i < n; ++i) {
+    const dx = e.pos[i * 3] - cx, dy = e.pos[i * 3 + 1] - cy, dz = e.pos[i * 3 + 2] - cz;
+    r2 = Math.max(r2, dx * dx + dy * dy + dz * dz);
+  }
+  framedBounds = true;
+  self.postMessage({ type: "bounds", center: [cx, cy, cz], radius: Math.sqrt(r2) || 1 });
+}
+
+function tick() {
+  if (pool) {
+    if (!cam) {
+      // No camera yet: still pump chunk 0 so the bounds can be framed.
+      pool.frame++;
+      pool.request(0, new Map());
+      maybeFrameBounds();
+    } else if (selFree.length > 0) {
+      pool.frame++;
+      const buf = selFree.pop();
+      const sel = new Uint32Array(buf, 0, visCap);
+      const touched = new Map();
+      // Effective threshold >= user threshold, auto-tuned to keep the visible
+      // splat count near targetSplats so GPU sort/draw (and thus fps) stay
+      // steady. Quality only degrades (coarser) when the view would overload.
+      effThr = Math.max(effThr, cam.threshold);
+      const t0 = performance.now();
+      const nv = pool.has(0)
+        ? buildCut(pool, cam.camPos, cam.vp, cam.focalY, effThr, sel, touched)
+        : (pool.request(0, touched), 0);
+      // Feedback: too many splats -> raise threshold (coarser); comfortably under
+      // -> lower it back toward the user's threshold (finer).
+      if (nv > targetSplats * 1.1) {
+        effThr *= 1.1;
+      } else if (nv < targetSplats * 0.75) {
+        effThr = Math.max(cam.threshold, effThr * 0.95);
+      }
+      effThr = Math.min(effThr, 512);
+      pool.reclaim(60);
+      maybeFrameBounds();
+      const stats = {
+        resident: pool.resident.size,
+        slotCount: pool.slotCount,
+        loading: pool.loading.size,
+        streamed: pool.streamed,
+        want: pool.wantCount ?? 0,
+        viewChunks: pool.visCount ?? 0,
+        leaves: pool.emitLeaf ?? 0,
+        proxies: pool.emitProxy ?? 0,
+        leafDist: pool.leafDist ?? 0,
+        proxyDist: pool.proxyDist ?? 0,
+        effThr,
+        cutMs: performance.now() - t0,
+      };
+      self.postMessage({ type: "cut", buf, nv, stats }, [buf]);
+    }
+  }
+  setTimeout(tick, CUT_MS);
+}
+
+self.onmessage = (ev) => {
+  const m = ev.data;
+  if (m.type === "init") {
+    visCap = m.visCap;
+    targetSplats = m.targetSplats ?? targetSplats;
+    for (let i = 0; i < 3; ++i) {
+      selFree.push(new ArrayBuffer(visCap * 4));
+    }
+    pool = new SplatPool(m.header, m.budgetBytes, postUpload, m.nWorkers);
+    tick();
+  } else if (m.type === "frame") {
+    cam = m;
+  } else if (m.type === "selFree") {
+    selFree.push(m.buf);
+  }
+};
+```
+
+### decode-worker.js
+```
+// Module worker: fetch a chunk's byte range and decode it off the main thread.
+// Posts the decoded typed arrays back as transferables so the main thread never
+// runs the ~1M-element dequant loops (which otherwise stall rendering).
+import { fetchRange, decodeChunk } from "./rad.js";
+
+self.onmessage = async (ev) => {
+  const { id, url, start, end } = ev.data;
+  try {
+    const bytes = await fetchRange(url, start, end);
+    const d = await decodeChunk(bytes);
+    self.postMessage(
+      {
+        id,
+        ok: true,
+        count: d.count,
+        packed: d.packed.buffer,
+        cc: d.cc.buffer,
+        cs: d.cs.buffer,
+        pos: d.pos.buffer,
+        radius: d.radius.buffer,
+      },
+      [d.packed.buffer, d.cc.buffer, d.cs.buffer, d.pos.buffer, d.radius.buffer],
+    );
+  } catch (e) {
+    self.postMessage({ id, ok: false, error: String(e && e.message ? e.message : e) });
+  }
+};
+```
+
+### decodePool.js
+```
+// Round-robin pool of module workers that fetch + decode RAD chunks off the
+// main thread. decode() returns a promise resolving to the same shape as
+// rad.js decodeChunk ({count, packed, cc, cs, pos, radius}), rebuilt from the
+// transferred ArrayBuffers.
+export class DecodePool {
+  constructor(n) {
+    this.workers = [];
+    this.pending = new Map(); // id -> {resolve, reject}
+    this.nextId = 1;
+    this.rr = 0;
+    for (let i = 0; i < n; ++i) {
+      const w = new Worker(new URL("./decode-worker.js", import.meta.url), {
+        type: "module",
+      });
+      w.onmessage = (ev) => {
+        const m = ev.data;
+        const p = this.pending.get(m.id);
+        if (!p) {
+          return;
+        }
+        this.pending.delete(m.id);
+        if (m.ok) {
+          p.resolve({
+            count: m.count,
+            packed: new Float32Array(m.packed),
+            cc: new Uint32Array(m.cc),
+            cs: new Uint32Array(m.cs),
+            pos: new Float32Array(m.pos),
+            radius: new Float32Array(m.radius),
+          });
+        } else {
+          p.reject(new Error(m.error));
+        }
+      };
+      this.workers.push(w);
+    }
+  }
+
+  get size() {
+    return this.workers.length;
+  }
+
+  decode(url, start, end) {
+    const id = this.nextId++;
+    const w = this.workers[this.rr++ % this.workers.length];
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      w.postMessage({ id, url, start, end });
+    });
+  }
+}
+```
+
+### lod.js
+```
+// Paged LOD-tree cut + frustum cull (CPU, P4). Walks the RAD tree from the
+// super-root over RESIDENT chunks only; at the frontier (a node whose children
+// live in a not-yet-resident chunk) it renders the node coarse and requests the
+// missing chunk, so the model refines over frames as chunks stream in. Emits
+// pool-global splat indices (slot*slotCapacity + local) for the visible set.
+
+export function extractPlanes(vp) {
+  const row = (r) => [vp[r], vp[4 + r], vp[8 + r], vp[12 + r]];
+  const r0 = row(0),
+    r1 = row(1),
+    r2 = row(2),
+    r3 = row(3);
+  const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]];
+  const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]];
+  const planes = [add(r3, r0), sub(r3, r0), add(r3, r1), sub(r3, r1), r2, sub(r3, r2)];
+  for (const p of planes) {
+    const inv = 1 / (Math.hypot(p[0], p[1], p[2]) || 1);
+    p[0] *= inv;
+    p[1] *= inv;
+    p[2] *= inv;
+    p[3] *= inv;
+  }
+  return planes;
+}
+
+// pool: SplatPool. out: Uint32Array(visible cap). touched: Set<chunkId> filled
+// with the chunks rendered/needed this frame (eviction protection). Returns nv.
+export function buildCut(pool, camPos, vp, focalY, thresholdPx, out, touched) {
+  const planes = extractPlanes(vp);
+  const outside = (cx, cy, cz, r) => {
+    for (let k = 0; k < 6; ++k) {
+      const p = planes[k];
+      if (p[0] * cx + p[1] * cy + p[2] * cz + p[3] < -r) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  let w = 0;
+  let nLeaf = 0,
+    nProxy = 0, // DEBUG: emitted leaves vs coarse proxies
+    leafDistSum = 0,
+    proxyDistSum = 0; // DEBUG: avg view distance of each
+  const want = new Map(); // chunkId -> best priority (projected px) requested this frame
+  const cap = out.length;
+  const stack = [0]; // global node index 0 = synthetic super-root
+  while (stack.length && w < cap) {
+    const g = stack.pop();
+    const chunk = pool.globalToChunk(g);
+    const e = pool.resident.get(chunk);
+    if (!e) {
+      continue; // only resident children are pushed; missing ones go to `want`
+    }
+    e.lastUsed = pool.frame;
+
+    const local = g - e.base;
+    const cx = e.pos[local * 3],
+      cy = e.pos[local * 3 + 1],
+      cz = e.pos[local * 3 + 2];
+    const r = e.radius[local];
+    if (outside(cx, cy, cz, r)) {
+      continue;
+    }
+    const dx = cx - camPos[0],
+      dy = cy - camPos[1],
+      dz = cz - camPos[2];
+    const dist = Math.hypot(dx, dy, dz) || 1e-6;
+    const proj = (r / dist) * focalY;
+    // Chunk residency priority = largest on-screen size of any node rendered
+    // from it this frame. Nearest/biggest wins the budget; a far chunk falls to
+    // a low priority and is evicted first (its region falls back to a coarser
+    // resident ancestor). `touched` is a Map<chunkId, priority>.
+    if (proj > (touched.get(chunk) ?? 0)) {
+      touched.set(chunk, proj);
+    }
+    const cc = e.cc[local];
+    const emit = () => {
+      out[w++] = e.slot * pool.slotCapacity + local;
+    };
+
+    if (cc === 0) {
+      nLeaf++;
+      leafDistSum += dist;
+      emit(); // leaf
+      continue;
+    }
+    if (proj <= thresholdPx) {
+      nProxy++;
+      proxyDistSum += dist;
+      emit(); // proxy small enough on screen
+      continue;
+    }
+    // Want detail. Descend into each child whose chunk is already resident
+    // (right now — so a deep near path reaches the leaves immediately instead of
+    // stalling until every sibling chunk loads). For children whose chunk is
+    // missing, record it as wanted (priority = this node's projected size) and
+    // emit THIS node once as a coarse stand-in covering those not-yet-resident
+    // regions. So: resident sub-branches refine to leaves, missing ones show
+    // the parent proxy and fill in over frames; far nodes never get here (they
+    // emit a proxy above at proj <= threshold), so no distant-leaf leak. Loads
+    // are issued nearest/biggest-first after the cut. Mirrors Spark's
+    // pixel-size-priority page fetcher.
+    const csg = e.cs[local];
+    let anyMissing = false;
+    if (cc <= 32) {
+      // Small fan-out: push in index order (cheap; these are all within an
+      // already near-first-ordered region).
+      for (let c = 0; c < cc; ++c) {
+        const cg = csg + c;
+        if (pool.resident.has(pool.globalToChunk(cg))) {
+          stack.push(cg);
+        } else {
+          anyMissing = true;
+          const cch = pool.globalToChunk(cg);
+          if (proj > (want.get(cch) ?? 0)) {
+            want.set(cch, proj);
+          }
+        }
+      }
+    } else {
+      // High fan-out (e.g. the root's tens of thousands of children): order the
+      // resident children FAR-first so they pop NEAR-first off the LIFO stack.
+      // Then if the visible cap truncates the cut, it drops the farthest regions
+      // instead of index-arbitrary near tiles.
+      const kids = [];
+      for (let c = 0; c < cc; ++c) {
+        const cg = csg + c;
+        const e2 = pool.resident.get(pool.globalToChunk(cg));
+        if (e2) {
+          const l2 = cg - e2.base;
+          const ddx = e2.pos[l2 * 3] - camPos[0],
+            ddy = e2.pos[l2 * 3 + 1] - camPos[1],
+            ddz = e2.pos[l2 * 3 + 2] - camPos[2];
+          kids.push(cg, ddx * ddx + ddy * ddy + ddz * ddz);
+        } else {
+          anyMissing = true;
+          const cch = pool.globalToChunk(cg);
+          if (proj > (want.get(cch) ?? 0)) {
+            want.set(cch, proj);
+          }
+        }
+      }
+      // Sort the (cg, dist2) pairs by dist2 descending, push far-first.
+      const order = [];
+      for (let i = 0; i < kids.length; i += 2) {
+        order.push(i);
+      }
+      order.sort((a, b) => kids[b + 1] - kids[a + 1]);
+      for (let i = 0; i < order.length; ++i) {
+        stack.push(kids[order[i]]);
+      }
+    }
+    if (anyMissing) {
+      nProxy++;
+      emit(); // coarse stand-in for the children still streaming in
+    }
+  }
+  // Issue frontier chunk loads in priority order (highest projected size first).
+  // Stamp each wanted chunk's priority into the same map the pool reads, so that
+  // when the budget is full _evict can compare the incoming load's priority
+  // against resident chunks and evict something less important. (Without this
+  // the load priority reads as 0 — it's not a resident chunk — and eviction
+  // always refuses once full, so nothing new ever loads.)
+  const wanted = [...want.entries()].sort((a, b) => b[1] - a[1]);
+  for (let i = 0; i < wanted.length; ++i) {
+    touched.set(wanted[i][0], wanted[i][1]);
+    pool.request(wanted[i][0], touched);
+  }
+  pool.wantCount = want.size; // DEBUG: chunks the cut wants but doesn't have
+  pool.visCount = touched.size; // DEBUG: distinct chunks referenced this frame
+  pool.truncated = w >= cap; // DEBUG: cut hit the visible cap (dropped nodes)
+  pool.emitLeaf = nLeaf; // DEBUG
+  pool.emitProxy = nProxy; // DEBUG
+  pool.leafDist = nLeaf ? leafDistSum / nLeaf : 0; // DEBUG
+  pool.proxyDist = nProxy ? proxyDistSum / nProxy : 0; // DEBUG
+  return w;
+}
+```
+
+### main.js
+```
+// livewire — WebGPU sorted-3DGS renderer for Spark RAD.
+// P4: out-of-core streaming. Chunk residency pool (GPU) + paged LOD cut; chunks
+// stream on demand via HTTP Range, refine over frames, LRU-evict. Sort + render
+// run over the visible pool indices.
+import { OrbitCamera } from "./camera.js";
+import { parseHeader } from "./rad.js";
+
+async function fetchText(url) {
+  const r = await fetch(url);
+  if (!r.ok) {
+    throw new Error(`fetch ${url}: ${r.status}`);
+  }
+  return r.text();
+}
+
+const BUILD = "build 22 · adaptive threshold (splat budget)"; // bump every change to verify the browser loaded fresh JS
+
+export async function main() {
+  const canvas = document.getElementById("gpu");
+  const hud = document.getElementById("hud");
+
+  if (!navigator.gpu) {
+    throw new Error("WebGPU not available (recent Chrome/Edge, or enable it).");
+  }
+  const adapter = await navigator.gpu.requestAdapter();
+  if (!adapter) {
+    throw new Error("No WebGPU adapter.");
+  }
+  const hasTS = adapter.features.has("timestamp-query");
+  const maxSSB = adapter.limits.maxStorageBufferBindingSize;
+  const maxBuf = adapter.limits.maxBufferSize;
+
+  // Resident VRAM budget. Default conservative (a single huge storage buffer can
+  // crash the GPU process if it exceeds VRAM); raise with ?vram=MB once stable.
+  const params = new URLSearchParams(location.search);
+  const url = params.get("url") ?? "./model.rad";
+  const threshold = Number(params.get("lod") ?? 20);
+  const budgetMB = Number(params.get("vram") ?? 256);
+  const splatScale = Number(params.get("splat") ?? 2.0); // quad-size multiplier
+  const targetSplats = Number(params.get("target") ?? 1_500_000); // adaptive splat budget for steady fps
+  // The pool buffer is the largest single storage-buffer binding, so request
+  // exactly the budget (clamped to adapter caps) rather than the adapter max.
+  const budget = Math.min(budgetMB * 1024 * 1024, maxSSB, maxBuf);
+
+  const device = await adapter.requestDevice({
+    requiredFeatures: hasTS ? ["timestamp-query"] : [],
+    requiredLimits: {
+      maxStorageBufferBindingSize: budget,
+      maxBufferSize: budget,
+    },
+  });
+  device.addEventListener?.("uncapturederror", (e) =>
+    console.error("WebGPU:", e.error),
+  );
+  device.lost?.then((info) => {
+    console.error("WebGPU device lost:", info.reason, info.message);
+    hud.textContent = `device lost (${info.reason}): ${info.message}\n(try a lower ?vram=MB)`;
+  });
+
+  const context = canvas.getContext("webgpu");
+  const format = navigator.gpu.getPreferredCanvasFormat();
+  context.configure({ device, format, alphaMode: "opaque" });
+
+  const camera = new OrbitCamera(canvas);
+
+  hud.textContent = `loading header ${url}…`;
+  const header = await parseHeader(url);
+
+  // Residency math (mirrored in the cut worker so slot indices agree).
+  const slotCapacity = header.slotCapacity;
+  const slotBytes = slotCapacity * 64;
+  const slotCount = Math.max(1, Math.floor(budget / slotBytes));
+  const nWorkers = Math.min(8, Math.max(2, (navigator.hardwareConcurrency || 4) - 1));
+
+  // GPU residency buffer: one equal-size slot per resident chunk. The cut worker
+  // owns the CPU topology + slot assignment and posts what to upload where.
+  const poolBuffer = device.createBuffer({
+    size: slotCount * slotBytes,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+  });
+
+  // Sort/render buffers sized to a visible cap (the cut never emits more).
+  const VIS_CAP = Math.min(slotCount * slotCapacity, 4_000_000);
+  const maxTiles = Math.ceil(VIS_CAP / 256);
+  const STORAGE = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
+
+  const selBuffer = device.createBuffer({ size: VIS_CAP * 4, usage: STORAGE });
+  const keysA = device.createBuffer({ size: VIS_CAP * 4, usage: STORAGE });
+  const keysB = device.createBuffer({ size: VIS_CAP * 4, usage: STORAGE });
+  const idxA = device.createBuffer({ size: VIS_CAP * 4, usage: STORAGE });
+  const idxB = device.createBuffer({ size: VIS_CAP * 4, usage: STORAGE });
+  const tileHist = device.createBuffer({ size: maxTiles * 256 * 4, usage: STORAGE });
+  const binBase = device.createBuffer({ size: 256 * 4, usage: STORAGE });
+
+  const camBuffer = device.createBuffer({
+    size: 144,
+    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+  });
+  const camScratch = new Float32Array(36);
+  const dkParamBuffer = device.createBuffer({
+    size: 80,
+    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+  });
+  const dkScratch = new ArrayBuffer(80);
+  const dkF32 = new Float32Array(dkScratch);
+  const dkU32 = new Uint32Array(dkScratch);
+  const align = Math.max(256, device.limits.minUniformBufferOffsetAlignment);
+  const radixParamBuffer = device.createBuffer({
+    size: 4 * align,
+    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+  });
+  const radixScratch = new ArrayBuffer(4 * align);
+  const radixU32 = new Uint32Array(radixScratch);
+  const radixStride = align / 4;
+
+  // --- pipelines ---
+  const dkPipeline = device.createComputePipeline({
+    layout: "auto",
+    compute: {
+      module: device.createShaderModule({ code: await fetchText("./shaders/depthkey.wgsl") }),
+      entryPoint: "main",
+    },
+  });
+  const dkBG = device.createBindGroup({
+    layout: dkPipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 0, resource: { buffer: dkParamBuffer } },
+      { binding: 1, resource: { buffer: poolBuffer } },
+      { binding: 2, resource: { buffer: keysA } },
+      { binding: 3, resource: { buffer: idxA } },
+      { binding: 4, resource: { buffer: selBuffer } },
+    ],
+  });
+
+  const radixModule = device.createShaderModule({ code: await fetchText("./shaders/radix.wgsl") });
+  const cs = GPUShaderStage.COMPUTE;
+  const radixBGL = device.createBindGroupLayout({
+    entries: [
+      { binding: 0, visibility: cs, buffer: { type: "uniform", hasDynamicOffset: true } },
+      { binding: 1, visibility: cs, buffer: { type: "read-only-storage" } },
+      { binding: 2, visibility: cs, buffer: { type: "read-only-storage" } },
+      { binding: 3, visibility: cs, buffer: { type: "storage" } },
+      { binding: 4, visibility: cs, buffer: { type: "storage" } },
+      { binding: 5, visibility: cs, buffer: { type: "storage" } },
+      { binding: 6, visibility: cs, buffer: { type: "storage" } },
+    ],
+  });
+  const radixLayout = device.createPipelineLayout({ bindGroupLayouts: [radixBGL] });
+  const mkRadixPipe = (entryPoint) =>
+    device.createComputePipeline({ layout: radixLayout, compute: { module: radixModule, entryPoint } });
+  const histPipe = mkRadixPipe("histogram");
+  const scan1Pipe = mkRadixPipe("scan1");
+  const scan2Pipe = mkRadixPipe("scan2");
+  const scatterPipe = mkRadixPipe("scatter");
+  const mkRadixBG = (kIn, iIn, kOut, iOut) =>
+    device.createBindGroup({
+      layout: radixBGL,
+      entries: [
+        { binding: 0, resource: { buffer: radixParamBuffer, offset: 0, size: 16 } },
+        { binding: 1, resource: { buffer: kIn } },
+        { binding: 2, resource: { buffer: iIn } },
+        { binding: 3, resource: { buffer: kOut } },
+        { binding: 4, resource: { buffer: iOut } },
+        { binding: 5, resource: { buffer: tileHist } },
+        { binding: 6, resource: { buffer: binBase } },
+      ],
+    });
+  const groupAB = mkRadixBG(keysA, idxA, keysB, idxB);
+  const groupBA = mkRadixBG(keysB, idxB, keysA, idxA);
+
+  const rModule = device.createShaderModule({ code: await fetchText("./shaders/render.wgsl") });
+  const blend = { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" };
+  const rPipeline = device.createRenderPipeline({
+    layout: "auto",
+    vertex: { module: rModule, entryPoint: "vs" },
+    fragment: { module: rModule, entryPoint: "fs", targets: [{ format, blend: { color: blend, alpha: blend } }] },
+    primitive: { topology: "triangle-strip" },
+  });
+  const rBG = device.createBindGroup({
+    layout: rPipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 0, resource: { buffer: camBuffer } },
+      { binding: 1, resource: { buffer: poolBuffer } },
+      { binding: 2, resource: { buffer: idxA } },
+    ],
+  });
+
+  // GPU timing
+  let querySet = null,
+    resolveBuf = null;
+  const readFree = [];
+  if (hasTS) {
+    querySet = device.createQuerySet({ type: "timestamp", count: 4 });
+    resolveBuf = device.createBuffer({ size: 32, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
+    for (let i = 0; i < 3; ++i) {
+      readFree.push(device.createBuffer({ size: 32, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }));
+    }
+  }
+  let gpuSortMs = 0,
+    gpuDrawMs = 0;
+
+  let cw = 0,
+    ch = 0;
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.max(1, Math.floor(canvas.clientWidth * dpr));
+    const h = Math.max(1, Math.floor(canvas.clientHeight * dpr));
+    if (w !== cw || h !== ch) {
+      cw = w;
+      ch = h;
+      canvas.width = w;
+      canvas.height = h;
+    }
+  }
+  window.addEventListener("resize", resize);
+  let dbg = 0; // DEBUG: 'c' toggles leaf=green/proxy=red tint
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "c") {
+      dbg = dbg ? 0 : 1;
+    }
+  });
+  resize();
+
+  // Cut worker: owns residency + the LOD cut off the render thread. It decodes
+  // chunks, assigns slots, posts packed data here for GPU upload, and on its own
+  // tick posts the visible pool-index list. The render thread never runs the cut.
+  const cutWorker = new Worker(new URL("./cut-worker.js", import.meta.url), { type: "module" });
+  let stats = null; // latest cut stats (HUD)
+  let nv = 0;
+  let cutChanged = false; // a new visible set arrived -> re-sort/redraw
+  const lastVP = new Float32Array(16);
+  let lastDbg = -1;
+  cutWorker.onmessage = (ev) => {
+    const m = ev.data;
+    if (m.type === "upload") {
+      device.queue.writeBuffer(poolBuffer, m.slot * slotBytes, new Float32Array(m.packed));
+    } else if (m.type === "bounds") {
+      camera.frameTo(m.center, m.radius);
+    } else if (m.type === "cut") {
+      if (m.nv > 0) {
+        device.queue.writeBuffer(selBuffer, 0, new Uint32Array(m.buf, 0, m.nv));
+      }
+      nv = m.nv;
+      stats = m.stats;
+      cutChanged = true;
+      cutWorker.postMessage({ type: "selFree", buf: m.buf }, [m.buf]); // return for reuse
+    }
+  };
+  cutWorker.postMessage({ type: "init", header, budgetBytes: budget, nWorkers, visCap: VIS_CAP, targetSplats });
+
+  const ema = (p, x) => (p === 0 ? x : p + 0.12 * (x - p));
+  let prevNow = performance.now();
+  let emaFrame = 0,
+    emaCpu = 0,
+    emaSort = 0,
+    emaDraw = 0,
+    lastHud = 0;
+
+  function frame(now) {
+    const dt = now - prevNow;
+    prevNow = now;
+    const tCpu0 = performance.now();
+    resize();
+    camera.update(cw / ch);
+
+    // Push the latest camera to the cut worker (it ticks the cut on its own).
+    const focalY = ch / (2 * Math.tan(camera.fovy / 2));
+    cutWorker.postMessage({
+      type: "frame",
+      camPos: [camera.position[0], camera.position[1], camera.position[2]],
+      vp: camera.viewProj.slice(),
+      focalY,
+      threshold,
+    });
+
+    const vp = camera.viewProj;
+    let vpChanged = false;
+    for (let i = 0; i < 16; ++i) {
+      if (vp[i] !== lastVP[i]) {
+        vpChanged = true;
+        break;
+      }
+    }
+    // Redraw when the camera moved (re-project + re-sort the existing visible
+    // set), a new cut arrived, or the debug tint toggled. Otherwise the canvas
+    // keeps its last presented frame — idle costs no draw/sort.
+    const dirty = vpChanged || cutChanged || dbg !== lastDbg;
+    if (dirty) {
+      lastVP.set(vp);
+      lastDbg = dbg;
+    }
+    cutChanged = false;
+
+    const useTS = hasTS && dirty && nv > 0 && readFree.length > 0;
+    const readBuf = useTS ? readFree.pop() : null;
+    let cpuMs = performance.now() - tCpu0;
+
+    if (dirty) {
+      const encoder = device.createCommandEncoder();
+
+    if (nv > 0) {
+      camScratch.set(camera.view, 0);
+      camScratch.set(camera.proj, 16);
+      camScratch[32] = cw;
+      camScratch[33] = ch;
+      camScratch[34] = dbg;
+      camScratch[35] = splatScale;
+      device.queue.writeBuffer(camBuffer, 0, camScratch);
+      dkF32.set(camera.view, 0);
+      dkU32[16] = nv;
+      device.queue.writeBuffer(dkParamBuffer, 0, dkScratch);
+      const numTiles = Math.ceil(nv / 256);
+      for (let pass = 0; pass < 4; ++pass) {
+        radixU32[pass * radixStride] = nv;
+        radixU32[pass * radixStride + 1] = pass * 8;
+        radixU32[pass * radixStride + 2] = numTiles;
+      }
+      device.queue.writeBuffer(radixParamBuffer, 0, radixScratch);
+
+      const cp = encoder.beginComputePass(
+        useTS ? { timestampWrites: { querySet, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1 } } : {},
+      );
+      cp.setPipeline(dkPipeline);
+      cp.setBindGroup(0, dkBG);
+      cp.dispatchWorkgroups(numTiles);
+      for (let pass = 0; pass < 4; ++pass) {
+        cp.setBindGroup(0, pass % 2 === 0 ? groupAB : groupBA, [pass * align]);
+        cp.setPipeline(histPipe);
+        cp.dispatchWorkgroups(numTiles);
+        cp.setPipeline(scan1Pipe);
+        cp.dispatchWorkgroups(1);
+        cp.setPipeline(scan2Pipe);
+        cp.dispatchWorkgroups(256);
+        cp.setPipeline(scatterPipe);
+        cp.dispatchWorkgroups(numTiles);
+      }
+      cp.end();
+    }
+
+    const rpass = encoder.beginRenderPass({
+      colorAttachments: [
+        {
+          view: context.getCurrentTexture().createView(),
+          clearValue: { r: 0.05, g: 0.05, b: 0.06, a: 1 },
+          loadOp: "clear",
+          storeOp: "store",
+        },
+      ],
+      ...(useTS ? { timestampWrites: { querySet, beginningOfPassWriteIndex: 2, endOfPassWriteIndex: 3 } } : {}),
+    });
+    if (nv > 0) {
+      rpass.setPipeline(rPipeline);
+      rpass.setBindGroup(0, rBG);
+      rpass.draw(4, nv);
+    }
+    rpass.end();
+    if (useTS) {
+      encoder.resolveQuerySet(querySet, 0, 4, resolveBuf, 0);
+      encoder.copyBufferToBuffer(resolveBuf, 0, readBuf, 0, 32);
+    }
+    device.queue.submit([encoder.finish()]);
+    cpuMs = performance.now() - tCpu0;
+    }
+
+    if (useTS) {
+      readBuf
+        .mapAsync(GPUMapMode.READ)
+        .then(() => {
+          const ts = new BigUint64Array(readBuf.getMappedRange());
+          gpuSortMs = Number(ts[1] - ts[0]) / 1e6;
+          gpuDrawMs = Number(ts[3] - ts[2]) / 1e6;
+          readBuf.unmap();
+          readFree.push(readBuf);
+        })
+        .catch(() => readFree.push(readBuf));
+    }
+
+    emaFrame = ema(emaFrame, dt);
+    emaCpu = ema(emaCpu, cpuMs);
+    emaSort = ema(emaSort, gpuSortMs);
+    emaDraw = ema(emaDraw, gpuDrawMs);
+
+    if (now - lastHud >= 250) {
+      lastHud = now;
+      const s = stats ?? {};
+      const fps = emaFrame > 0 ? 1000 / emaFrame : 0;
+      const gpu = emaSort + emaDraw;
+      const pct = (ms) => Math.round((ms / Math.max(emaFrame, 1e-3)) * 100);
+      const poolMB = (((s.resident ?? 0) * slotBytes) / 1048576).toFixed(0);
+      const gpuLine = hasTS
+        ? `GPU ${gpu.toFixed(2)}ms (sort ${emaSort.toFixed(2)} · draw ${emaDraw.toFixed(2)})  ~${pct(gpu)}%`
+        : `GPU timing n/a`;
+      hud.textContent =
+        `livewire P4 (streaming) · ${BUILD}\n` +
+        `${fps.toFixed(0)} fps   ${emaFrame.toFixed(2)} ms\n` +
+        `${nv.toLocaleString()} visible · ${s.resident ?? 0}/${slotCount} chunks (${poolMB}MB) · load ${s.loading ?? 0} · streamed ${s.streamed ?? 0}\n` +
+        `lod=${threshold}px (eff ${(s.effThr ?? threshold).toFixed(1)}) target ${(targetSplats/1e6).toFixed(1)}M  ${cw}x${ch}\n` +
+        `CPU ${emaCpu.toFixed(2)}ms · cut(worker) ${(s.cutMs ?? 0).toFixed(1)}ms   ` + gpuLine + `\n` +
+        `cam radius ${camera.radius.toFixed(2)} · near ${camera.near.toFixed(3)} · far ${camera.far.toFixed(0)}\n` +
+        `want ${s.want ?? 0} · viewChunks ${s.viewChunks ?? 0} · cap ${nv.toLocaleString()}/${VIS_CAP.toLocaleString()}\n` +
+        `emit leaves ${(s.leaves ?? 0).toLocaleString()} (avgDist ${(s.leafDist ?? 0).toFixed(1)}) · proxies ${(s.proxies ?? 0).toLocaleString()} (avgDist ${(s.proxyDist ?? 0).toFixed(1)})\n` +
+        `drag · pan · wheel · ?lod=N ?vram=MB ?splat=N`;
+    }
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+
+  window.livewire = { device, adapter, camera, context, cutWorker, header, get nv() { return nv; } };
+}
+```
+
+### pool.js
+```
+// Out-of-core chunk residency pool. A RAD chunk (~65k nodes) is the unit of
+// residency. The CPU keeps each resident chunk's tree topology (cc/cs/pos/
+// radius) for the cut; the packed splat data is handed to `upload(slot, packed)`
+// for the GPU (on the main thread, via postMessage). Chunks stream in on demand
+// (HTTP Range -> decode -> upload), priority/LRU-evicted when full.
+// Pool-global splat index = slot*slotCapacity + local.
+//
+// This runs inside the cut worker (no GPU here) so the per-frame traversal never
+// touches the render thread.
+import { DecodePool } from "./decodePool.js";
+
+export class SplatPool {
+  // upload(slot, packedFloat32) -> hand packed splat data to the GPU side.
+  constructor(header, budgetBytes, upload, nWorkers) {
+    this.h = header;
+    this.upload = upload;
+    this.slotCapacity = header.slotCapacity;
+    this.slotBytes = this.slotCapacity * 64;
+    this.slotCount = Math.max(1, Math.floor(budgetBytes / this.slotBytes));
+    this.resident = new Map(); // chunkId -> {slot, cc, cs, pos, radius, count, base, lastUsed}
+    this.free = [];
+    for (let i = this.slotCount - 1; i >= 0; --i) {
+      this.free.push(i);
+    }
+    this.loading = new Set();
+    this.decoder = new DecodePool(nWorkers);
+    this.maxInFlight = nWorkers + 2; // keep all workers fed, small queue ahead
+    this.frame = 0;
+    this.version = 0; // bumps on any residency change (add/evict/reclaim)
+    this.streamed = 0; // total chunks loaded (stat)
+  }
+
+  // Proactively free chunks the cut hasn't traversed for `graceFrames` (i.e.
+  // left the view), so the resident set tracks what's visible instead of just
+  // filling the budget. chunk 0 (coarse base) is pinned. The grace avoids
+  // thrashing on brief look-aways.
+  reclaim(graceFrames) {
+    for (const [cid, e] of this.resident) {
+      if (cid === 0) {
+        continue;
+      }
+      if (this.frame - e.lastUsed > graceFrames) {
+        this.resident.delete(cid);
+        this.free.push(e.slot);
+        this.version++;
+      }
+    }
+  }
+
+  // global node index -> chunk id (uniform chunkSize)
+  globalToChunk(g) {
+    const c = (g / this.h.chunkSize) | 0;
+    return c < this.h.chunks.length ? c : this.h.chunks.length - 1;
+  }
+
+  has(chunkId) {
+    return this.resident.has(chunkId);
+  }
+
+  get(chunkId) {
+    return this.resident.get(chunkId);
+  }
+
+  touch(chunkId) {
+    const e = this.resident.get(chunkId);
+    if (e) {
+      e.lastUsed = this.frame;
+    }
+  }
+
+  // Request a chunk resident. prio = Map<chunkId, priority> (on-screen size)
+  // for this frame; higher priority survives eviction. chunk 0 is never evicted.
+  request(chunkId, prio) {
+    if (this.resident.has(chunkId)) {
+      this.touch(chunkId);
+      return;
+    }
+    if (this.loading.has(chunkId) || this.loading.size >= this.maxInFlight) {
+      return;
+    }
+    this._load(chunkId, prio);
+  }
+
+  async _load(chunkId, prio) {
+    this.loading.add(chunkId);
+    try {
+      const cref = this.h.chunks[chunkId];
+      const start = this.h.hdrEnd + cref.offset;
+      const dec = await this.decoder.decode(this.h.url, start, start + cref.bytes - 1);
+
+      if (this.resident.has(chunkId)) {
+        return; // raced
+      }
+      let slot = this.free.pop();
+      if (slot === undefined) {
+        const reqPrio = chunkId === 0 ? Infinity : (prio?.get(chunkId) ?? 0);
+        slot = this._evict(prio, reqPrio);
+      }
+      if (slot === undefined) {
+        return; // pool full of higher-priority chunks; drop, will be re-requested
+      }
+      this.upload(slot, dec.packed); // hand packed data to the GPU side (transfers it)
+      this.resident.set(chunkId, {
+        slot,
+        cc: dec.cc,
+        cs: dec.cs,
+        pos: dec.pos,
+        radius: dec.radius,
+        count: dec.count,
+        base: this.h.chunkBase[chunkId],
+        lastUsed: this.frame,
+      });
+      this.streamed++;
+      this.version++;
+    } catch (e) {
+      // eslint-disable-next-line no-console
+      console.error("chunk load failed", chunkId, e);
+    } finally {
+      this.loading.delete(chunkId);
+    }
+  }
+
+  // Evict the lowest-priority resident chunk (smallest on-screen size; offscreen
+  // chunks default to 0), tie-broken by least-recently-used. Refuses to evict a
+  // chunk at least as important as the incoming one (reqPrio) so a distant load
+  // never displaces nearer detail. chunk 0 (the coarse base) is never evicted.
+  _evict(prio, reqPrio) {
+    let victim = -1,
+      bestPrio = Infinity,
+      bestLru = Infinity;
+    for (const [cid, e] of this.resident) {
+      if (cid === 0) {
+        continue;
+      }
+      const p = prio?.get(cid) ?? 0;
+      if (p < bestPrio || (p === bestPrio && e.lastUsed < bestLru)) {
+        bestPrio = p;
+        bestLru = e.lastUsed;
+        victim = cid;
+      }
+    }
+    if (victim < 0 || bestPrio >= reqPrio) {
+      return undefined; // nothing evictable, or all resident outrank the request
+    }
+    const e = this.resident.get(victim);
+    this.resident.delete(victim);
+    this.version++;
+    return e.slot; // caller assigns it directly — do NOT also return it to free
+  }
+}
+```
+
+### rad.js
+```
+// Spark RAD loader/decoder. Parses RAD0/RADC framing, inflates each raw-deflate
+// column via the native DecompressionStream, and decodes the encodings to plain
+// per-splat f32 attributes (RUB frame, as Spark stores them).
+//
+// P1: decode on the CPU (correctness + debuggability; exact port of
+// splatiler/test/decode_rad.py). P1b moves dequant to a WGSL compute pass.
+//
+// Encodings: center f32_lebytes (byte-plane transposed) · alpha r8 ·
+// rgb r8_delta · scales ln_0r8 (-> exp = linear scale) · orientation oct88r8
+// (-> quat xyzw) · child_count u16 · child_start u32. Columns are
+// dimension-major within a chunk: b[d*count + i].
+
+const RAD0 = 0x30444152;
+const RADC = 0x43444152;
+
+async function inflateRaw(bytes) {
+  const stream = new Blob([bytes])
+    .stream()
+    .pipeThrough(new DecompressionStream("deflate-raw"));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+function pad8(n) {
+  return (8 - (n % 8)) % 8;
+}
+
+function decF32Lebytes(b, dims, count) {
+  // byte k of float (d,i) lives at b[count*d + i + stride*k], stride=count*dims
+  const out = new Float32Array(dims * count);
+  const stride = count * dims;
+  const tmp = new DataView(new ArrayBuffer(4));
+  for (let i = 0; i < count; ++i) {
+    for (let d = 0; d < dims; ++d) {
+      const idx = count * d + i;
+      tmp.setUint8(0, b[idx]);
+      tmp.setUint8(1, b[idx + stride]);
+      tmp.setUint8(2, b[idx + stride * 2]);
+      tmp.setUint8(3, b[idx + stride * 3]);
+      out[i * dims + d] = tmp.getFloat32(0, true);
+    }
+  }
+  return out;
+}
+
+function decR8(b, dims, count, mn, mx) {
+  const out = new Float32Array(dims * count);
+  const s = mx - mn;
+  for (let i = 0; i < count; ++i) {
+    for (let d = 0; d < dims; ++d) {
+      out[i * dims + d] = (b[d * count + i] / 255) * s + mn;
+    }
+  }
+  return out;
+}
+
+function decR8Delta(b, dims, count, mn, mx) {
+  const out = new Float32Array(dims * count);
+  const s = mx - mn;
+  for (let d = 0; d < dims; ++d) {
+    let last = 0;
+    for (let i = 0; i < count; ++i) {
+      last = (last + b[d * count + i]) & 0xff;
+      out[i * dims + d] = (last / 255) * s + mn;
+    }
+  }
+  return out;
+}
+
+function decLn0r8Exp(b, dims, count, mn, mx) {
+  // ln_0r8: q==0 -> ~0 scale; else ln value in [mn,mx]; return LINEAR scale.
+  const out = new Float32Array(dims * count);
+  const s = (mx - mn) / 254;
+  for (let i = 0; i < count; ++i) {
+    for (let d = 0; d < dims; ++d) {
+      const q = b[d * count + i];
+      const ln = q === 0 ? -30.0 : mn + (q - 1) * s;
+      out[i * dims + d] = Math.exp(ln);
+    }
+  }
+  return out;
+}
+
+function decOct88r8Quat(b, count) {
+  // 3 interleaved bytes/splat (u,v,r) -> octahedral axis + angle -> quat xyzw
+  const out = new Float32Array(4 * count);
+  for (let i = 0; i < count; ++i) {
+    const u = b[i * 3],
+      v = b[i * 3 + 1],
+      r = b[i * 3 + 2];
+    let x = (u / 255) * 2 - 1;
+    let y = (v / 255) * 2 - 1;
+    const z = 1 - Math.abs(x) - Math.abs(y);
+    const t = Math.max(-z, 0);
+    x += x >= 0 ? -t : t;
+    y += y >= 0 ? -t : t;
+    const ln = Math.hypot(x, y, z) || 1;
+    const ax = x / ln,
+      ay = y / ln,
+      az = z / ln;
+    const half = (r / 255) * 0.5 * Math.PI;
+    const sn = Math.sin(half),
+      w = Math.cos(half);
+    out[i * 4] = ax * sn;
+    out[i * 4 + 1] = ay * sn;
+    out[i * 4 + 2] = az * sn;
+    out[i * 4 + 3] = w;
+  }
+  return out;
+}
+
+function decU(b, count, width) {
+  const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
+  const out = width === 2 ? new Uint32Array(count) : new Uint32Array(count);
+  for (let i = 0; i < count; ++i) {
+    out[i] = width === 2 ? dv.getUint16(i * 2, true) : dv.getUint32(i * 4, true);
+  }
+  return out;
+}
+
+// Inclusive [start, end]. Tolerates servers that ignore Range and return the
+// whole file (200): slices the requested window out of the full body. (A 200 on
+// a huge file defeats streaming — use serve.py, which honors Range with 206.)
+export async function fetchRange(url, start, end) {
+  const res = await fetch(url, { headers: { Range: `bytes=${start}-${end}` } });
+  if (!res.ok && res.status !== 206) {
+    throw new Error(`range fetch ${url} ${start}-${end}: ${res.status}`);
+  }
+  if (res.status === 206) {
+    return new Uint8Array(await res.arrayBuffer()); // honored: exactly the range
+  }
+  // 200: server ignored Range and is sending the whole file. Fine to slice for a
+  // small file, but refuse to download a huge body just to read a window.
+  const full = Number(res.headers.get("Content-Length") ?? 0);
+  if (full > 64 * 1024 * 1024) {
+    throw new Error(
+      `server ignored Range (status 200, ${(full / 1e6) | 0} MB) — large files ` +
+        `need a Range-capable server (run serve.py).`,
+    );
+  }
+  const buf = new Uint8Array(await res.arrayBuffer());
+  return buf.subarray(start, end + 1);
+}
+
+// Parse just the RAD0 header (two small Range reads) -> chunk table + index map.
+export async function parseHeader(url) {
+  const head = await fetchRange(url, 0, 7);
+  const dv0 = new DataView(head.buffer, head.byteOffset, 8);
+  if (dv0.getUint32(0, true) !== RAD0) {
+    throw new Error("not a RAD file (bad RAD0 magic)");
+  }
+  const mlen = dv0.getUint32(4, true);
+  const metaBytes = await fetchRange(url, 8, 8 + mlen - 1);
+  const meta = JSON.parse(new TextDecoder().decode(metaBytes));
+  if (meta.version !== 1 || meta.type !== "gsplat") {
+    throw new Error(`unsupported RAD meta: v${meta.version} ${meta.type}`);
+  }
+  const hdrEnd = 8 + mlen + pad8(mlen);
+  const chunks = meta.chunks; // each {offset, bytes}
+  // Chunks are uniform meta.chunkSize nodes (the last is the remainder); the
+  // per-chunk count is NOT in the top-level ref. So chunkBase[i] = i*chunkSize
+  // and slotCapacity = chunkSize.
+  const chunkSize = meta.chunkSize;
+  const chunkBase = new Uint32Array(chunks.length);
+  for (let i = 0; i < chunks.length; ++i) {
+    chunkBase[i] = i * chunkSize;
+  }
+  return {
+    url,
+    count: meta.count,
+    lodTree: !!meta.lodTree,
+    chunks,
+    chunkSize,
+    chunkBase,
+    hdrEnd,
+    slotCapacity: chunkSize,
+  };
+}
+
+// Decode one chunk's RADC bytes -> render-packed splats (16 f32/node) + the CPU
+// tree topology the cut needs (cc, cs, pos, radius). RUB frame.
+export async function decodeChunk(bytes) {
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (dv.getUint32(0, true) !== RADC) {
+    throw new Error("bad RADC magic");
+  }
+  const cmlen = dv.getUint32(4, true);
+  const cmeta = JSON.parse(new TextDecoder().decode(bytes.subarray(8, 8 + cmlen)));
+  const p = 8 + cmlen + pad8(cmlen);
+  const payloadBytes = Number(dv.getBigUint64(p, true));
+  const payload = bytes.subarray(p + 8, p + 8 + payloadBytes);
+  const count = cmeta.count;
+
+  let pos, scale, quat, rgb, alpha;
+  const cc = new Uint32Array(count);
+  const cs = new Uint32Array(count);
+  for (const prop of cmeta.properties) {
+    const raw = await inflateRaw(
+      payload.subarray(prop.offset, prop.offset + prop.bytes),
+    );
+    const name = prop.property;
+    if (name === "center") {
+      pos = decF32Lebytes(raw, 3, count);
+    } else if (name === "alpha") {
+      alpha = decR8(raw, 1, count, prop.min, prop.max);
+    } else if (name === "rgb") {
+      rgb = decR8Delta(raw, 3, count, prop.min, prop.max);
+    } else if (name === "scales") {
+      scale = decLn0r8Exp(raw, 3, count, prop.min, prop.max);
+    } else if (name === "orientation") {
+      quat = decOct88r8Quat(raw, count);
+    } else if (name === "child_count") {
+      cc.set(decU(raw, count, 2));
+    } else if (name === "child_start") {
+      cs.set(decU(raw, count, 4));
+    }
+  }
+
+  const packed = new Float32Array(count * 16);
+  const radius = new Float32Array(count);
+  for (let i = 0; i < count; ++i) {
+    const o = i * 16;
+    packed[o] = pos[i * 3];
+    packed[o + 1] = pos[i * 3 + 1];
+    packed[o + 2] = pos[i * 3 + 2];
+    packed[o + 3] = Math.min(alpha[i], 1.0);
+    packed[o + 4] = scale[i * 3];
+    packed[o + 5] = scale[i * 3 + 1];
+    packed[o + 6] = scale[i * 3 + 2];
+    packed[o + 7] = cc[i] > 0 ? 0.0 : 1.0; // DEBUG: 1=leaf, 0=proxy (scale.w)
+    packed[o + 8] = quat[i * 4];
+    packed[o + 9] = quat[i * 4 + 1];
+    packed[o + 10] = quat[i * 4 + 2];
+    packed[o + 11] = quat[i * 4 + 3];
+    packed[o + 12] = rgb[i * 3];
+    packed[o + 13] = rgb[i * 3 + 1];
+    packed[o + 14] = rgb[i * 3 + 2];
+    packed[o + 15] = 1;
+    radius[i] =
+      3.0 * Math.max(scale[i * 3], scale[i * 3 + 1], scale[i * 3 + 2]);
+  }
+  return { count, packed, cc, cs, pos, radius };
+}
+
+export async function loadRad(url) {
+  const buf = new Uint8Array(await (await fetch(url)).arrayBuffer());
+  const dv = new DataView(buf.buffer);
+
+  if (dv.getUint32(0, true) !== RAD0) {
+    throw new Error("not a RAD file (bad RAD0 magic)");
+  }
+  const mlen = dv.getUint32(4, true);
+  const meta = JSON.parse(
+    new TextDecoder().decode(buf.subarray(8, 8 + mlen)),
+  );
+  const hdrEnd = 8 + mlen + pad8(mlen);
+  if (meta.version !== 1 || meta.type !== "gsplat") {
+    throw new Error(`unsupported RAD meta: v${meta.version} ${meta.type}`);
+  }
+  const total = meta.count;
+  const lodTree = !!meta.lodTree;
+
+  // global f32 SoA outputs (RUB)
+  const pos = new Float32Array(total * 3);
+  const scale = new Float32Array(total * 3); // linear
+  const quat = new Float32Array(total * 4); // xyzw
+  const rgb = new Float32Array(total * 3); // 0..1
+  const alpha = new Float32Array(total); // 0..1
+  const childCount = lodTree ? new Uint32Array(total) : null;
+  const childStart = lodTree ? new Uint32Array(total) : null;
+
+  let base = 0;
+  for (const cref of meta.chunks) {
+    const off = hdrEnd + cref.offset;
+    if (dv.getUint32(off, true) !== RADC) {
+      throw new Error("bad RADC magic");
+    }
+    const cmlen = dv.getUint32(off + 4, true);
+    const cmeta = JSON.parse(
+      new TextDecoder().decode(buf.subarray(off + 8, off + 8 + cmlen)),
+    );
+    const p = off + 8 + cmlen + pad8(cmlen);
+    const payloadBytes = Number(dv.getBigUint64(p, true));
+    const payload = buf.subarray(p + 8, p + 8 + payloadBytes);
+    const count = cmeta.count;
+
+    for (const prop of cmeta.properties) {
+      const raw = await inflateRaw(
+        payload.subarray(prop.offset, prop.offset + prop.bytes),
+      );
+      const name = prop.property;
+      if (name === "center") {
+        pos.set(decF32Lebytes(raw, 3, count), base * 3);
+      } else if (name === "alpha") {
+        alpha.set(decR8(raw, 1, count, prop.min, prop.max), base);
+      } else if (name === "rgb") {
+        rgb.set(decR8Delta(raw, 3, count, prop.min, prop.max), base * 3);
+      } else if (name === "scales") {
+        scale.set(decLn0r8Exp(raw, 3, count, prop.min, prop.max), base * 3);
+      } else if (name === "orientation") {
+        quat.set(decOct88r8Quat(raw, count), base * 4);
+      } else if (name === "child_count" && childCount) {
+        childCount.set(decU(raw, count, 2), base);
+      } else if (name === "child_start" && childStart) {
+        childStart.set(decU(raw, count, 4), base);
+      }
+      // sh1/2/3 ignored for now (DC color); unknown props ignored
+    }
+    base += count;
+  }
+  if (base !== total) {
+    throw new Error(`decoded ${base} != count ${total}`);
+  }
+
+  // bounding sphere from leaf positions (cc==0) when tree, else all
+  let cx = 0,
+    cy = 0,
+    cz = 0,
+    n = 0;
+  const isLeaf = (i) => !lodTree || childCount[i] === 0;
+  for (let i = 0; i < total; ++i) {
+    if (!isLeaf(i)) {
+      continue;
+    }
+    cx += pos[i * 3];
+    cy += pos[i * 3 + 1];
+    cz += pos[i * 3 + 2];
+    n++;
+  }
+  cx /= n || 1;
+  cy /= n || 1;
+  cz /= n || 1;
+  let r2 = 0;
+  for (let i = 0; i < total; ++i) {
+    if (!isLeaf(i)) {
+      continue;
+    }
+    const dx = pos[i * 3] - cx,
+      dy = pos[i * 3 + 1] - cy,
+      dz = pos[i * 3 + 2] - cz;
+    r2 = Math.max(r2, dx * dx + dy * dy + dz * dz);
+  }
+
+  return {
+    count: total,
+    lodTree,
+    pos,
+    scale,
+    quat,
+    rgb,
+    alpha,
+    childCount,
+    childStart,
+    center: [cx, cy, cz],
+    radius: Math.sqrt(r2) || 1,
+  };
+}
+
+// Pack the decoded SoA into the interleaved Splat layout the render shader
+// reads (64 bytes/splat: posAlpha, scale, quat, color — all vec4). Emits ALL
+// nodes (leaves + interior proxies) so the buffer index equals the RAD node
+// index; the LOD cut (lod.js) selects a subset of node indices per frame.
+export function packSplats(rad) {
+  const n = rad.count;
+  const out = new Float32Array(n * 16);
+  for (let i = 0; i < n; ++i) {
+    const o = i * 16;
+    out[o] = rad.pos[i * 3];
+    out[o + 1] = rad.pos[i * 3 + 1];
+    out[o + 2] = rad.pos[i * 3 + 2];
+    out[o + 3] = Math.min(rad.alpha[i], 1.0);
+    out[o + 4] = rad.scale[i * 3];
+    out[o + 5] = rad.scale[i * 3 + 1];
+    out[o + 6] = rad.scale[i * 3 + 2];
+    out[o + 7] = 0;
+    out[o + 8] = rad.quat[i * 4];
+    out[o + 9] = rad.quat[i * 4 + 1];
+    out[o + 10] = rad.quat[i * 4 + 2];
+    out[o + 11] = rad.quat[i * 4 + 3];
+    out[o + 12] = rad.rgb[i * 3];
+    out[o + 13] = rad.rgb[i * 3 + 1];
+    out[o + 14] = rad.rgb[i * 3 + 2];
+    out[o + 15] = 1;
+  }
+  return { data: out, count: n };
+}
+```
+
+### serve.py
+```
+#!/usr/bin/env python3
+"""Static server for livewire with HTTP Range support (needed for on-demand RAD
+chunk fetches). WebGPU needs a secure context; localhost qualifies over http.
+
+  python3 serve.py [port]   # default 8080  ->  http://localhost:8080/
+"""
+import os
+import re
+import sys
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+
+
+class Handler(SimpleHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"  # keep-alive: many small chunk Range requests
+
+    def end_headers(self):
+        # Aggressively defeat caching so code edits always load (ES modules and
+        # module workers are cached hard by browsers otherwise).
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+        self.send_header("Pragma", "no-cache")
+        self.send_header("Expires", "0")
+        self.send_header("Accept-Ranges", "bytes")
+        super().end_headers()
+
+    def guess_type(self, path):
+        if path.endswith(".wgsl"):
+            return "text/plain"
+        if path.endswith(".js"):
+            return "text/javascript"
+        return super().guess_type(path)
+
+    def do_GET(self):
+        rng = self.headers.get("Range")
+        path = self.translate_path(self.path)
+        if not rng or not os.path.isfile(path):
+            return super().do_GET()
+
+        m = re.match(r"bytes=(\d+)-(\d*)", rng)
+        if not m:
+            return super().do_GET()
+        size = os.path.getsize(path)
+        start = int(m.group(1))
+        end = int(m.group(2)) if m.group(2) else size - 1
+        end = min(end, size - 1)
+        if start > end:
+            self.send_error(416, "Requested Range Not Satisfiable")
+            return
+        length = end - start + 1
+        self.send_response(206)
+        self.send_header("Content-Type", self.guess_type(path) or "application/octet-stream")
+        self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.send_header("Content-Length", str(length))
+        self.end_headers()
+        with open(path, "rb") as f:
+            f.seek(start)
+            remaining = length
+            while remaining > 0:
+                buf = f.read(min(1 << 20, remaining))
+                if not buf:
+                    break
+                self.wfile.write(buf)
+                remaining -= len(buf)
+
+
+def main():
+    port = int(sys.argv[1]) if len(sys.argv) > 1 else 8080
+    httpd = ThreadingHTTPServer(("127.0.0.1", port), partial(Handler))
+    print(f"livewire: http://localhost:{port}/")
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
+```
+
+### shaders/bitonic.wgsl
+```
+// Bitonic compare-exchange pass over (key, index) pairs, sorted ascending.
+// One dispatch per (k, j) stage; params come via a dynamic uniform offset.
+// In-place. Correctness reference for the sorted pipeline; P2b swaps in radix.
+// Array length n is a power of two (padded; pad keys = 0xffffffff sort to end).
+
+struct BP {
+  n : u32,
+  k : u32,
+  j : u32,
+};
+@group(0) @binding(0) var<uniform> bp : BP;
+@group(0) @binding(1) var<storage, read_write> keys : array<u32>;
+@group(0) @binding(2) var<storage, read_write> indices : array<u32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
+  let i = gid.x;
+  if (i >= bp.n) {
+    return;
+  }
+  let l = i ^ bp.j;
+  if (l <= i) {
+    return; // each pair handled once, by its lower index
+  }
+  let ascending = (i & bp.k) == 0u;
+  let ki = keys[i];
+  let kl = keys[l];
+  if ((ki > kl) == ascending) {
+    keys[i] = kl;
+    keys[l] = ki;
+    let ti = indices[i];
+    indices[i] = indices[l];
+    indices[l] = ti;
+  }
+}
+```
+
+### shaders/depthkey.wgsl
+```
+// Per-visible-splat sort key. The CPU LOD cut produces `sel` (the visible node
+// indices); for each visible slot v we gather node sel[v], compute its view-space
+// depth key (ascending == farthest first), and set the index payload to the node
+// index so the radix output indexes splats directly.
+
+struct Params {
+  view : mat4x4<f32>,
+  count : u32, // number of visible splats this frame
+};
+@group(0) @binding(0) var<uniform> p : Params;
+
+struct Splat {
+  posAlpha : vec4<f32>,
+  scale : vec4<f32>,
+  quat : vec4<f32>,
+  color : vec4<f32>,
+};
+@group(0) @binding(1) var<storage, read> splats : array<Splat>;
+@group(0) @binding(2) var<storage, read_write> keys : array<u32>;
+@group(0) @binding(3) var<storage, read_write> indices : array<u32>;
+@group(0) @binding(4) var<storage, read> sel : array<u32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
+  let v = gid.x;
+  if (v >= p.count) {
+    return;
+  }
+  let ni = sel[v];
+  let c = splats[ni].posAlpha.xyz;
+  let vz = (p.view * vec4<f32>(c, 1.0)).z;
+  let d = max(-vz, 0.0);
+  keys[v] = bitcast<u32>(d) ^ 0xffffffffu;
+  indices[v] = ni;
+}
+```
+
+### shaders/radix.wgsl
+```
+// 4-pass LSD radix sort (8 bits/pass) over (key,index) pairs, ascending, stable.
+// One tile = one workgroup of 256 elements. Per pass: histogram -> scan ->
+// scatter, ping-ponging A<->B. Correctness-first: the cross-tile scan and the
+// per-tile scatter run serially (parallel across tiles/bins); fast enough at the
+// 4-pass level and trivially stable. Micro-occupancy tuning is a later pass.
+//
+// Bindings (one layout, two bind groups swapping In/Out per pass):
+//   0 params (dynamic per pass)  1 keysIn  2 idxIn  3 keysOut  4 idxOut
+//   5 tileHist  6 binBase
+
+struct Params {
+  n : u32,
+  shift : u32,
+  numTiles : u32,
+};
+@group(0) @binding(0) var<uniform> p : Params;
+@group(0) @binding(1) var<storage, read> keysIn : array<u32>;
+@group(0) @binding(2) var<storage, read> idxIn : array<u32>;
+@group(0) @binding(3) var<storage, read_write> keysOut : array<u32>;
+@group(0) @binding(4) var<storage, read_write> idxOut : array<u32>;
+@group(0) @binding(5) var<storage, read_write> tileHist : array<u32>; // [tile*256 + bin]
+@group(0) @binding(6) var<storage, read_write> binBase : array<u32>;  // [256]
+
+fn digit(k : u32) -> u32 {
+  return (k >> p.shift) & 0xffu;
+}
+
+// --- histogram: per-tile 256-bin counts ---
+var<workgroup> hist : array<atomic<u32>, 256>;
+
+@compute @workgroup_size(256)
+fn histogram(
+  @builtin(global_invocation_id) gid : vec3<u32>,
+  @builtin(local_invocation_id) lid : vec3<u32>,
+  @builtin(workgroup_id) wg : vec3<u32>,
+) {
+  atomicStore(&hist[lid.x], 0u);
+  workgroupBarrier();
+  let i = gid.x;
+  if (i < p.n) {
+    atomicAdd(&hist[digit(keysIn[i])], 1u);
+  }
+  workgroupBarrier();
+  tileHist[wg.x * 256u + lid.x] = atomicLoad(&hist[lid.x]);
+}
+
+// --- scan1: per-bin totals across tiles, then exclusive prefix over bins ---
+var<workgroup> bt : array<u32, 256>;
+
+@compute @workgroup_size(256)
+fn scan1(@builtin(local_invocation_id) lid : vec3<u32>) {
+  let bin = lid.x;
+  var s = 0u;
+  for (var t = 0u; t < p.numTiles; t = t + 1u) {
+    s = s + tileHist[t * 256u + bin];
+  }
+  bt[bin] = s;
+  workgroupBarrier();
+  if (bin == 0u) {
+    var acc = 0u;
+    for (var b = 0u; b < 256u; b = b + 1u) {
+      let c = bt[b];
+      binBase[b] = acc;
+      acc = acc + c;
+    }
+  }
+}
+
+// --- scan2: per-bin exclusive prefix across tiles, offset by binBase.
+// Rewrites tileHist[tile*256+bin] to the global output base for that (tile,bin).
+@compute @workgroup_size(1)
+fn scan2(@builtin(workgroup_id) wg : vec3<u32>) {
+  let bin = wg.x;
+  var acc = binBase[bin];
+  for (var t = 0u; t < p.numTiles; t = t + 1u) {
+    let idx = t * 256u + bin;
+    let c = tileHist[idx];
+    tileHist[idx] = acc;
+    acc = acc + c;
+  }
+}
+
+// --- scatter: stable, per tile, in element order (thread 0 serial) ---
+var<workgroup> off : array<u32, 256>;
+
+@compute @workgroup_size(256)
+fn scatter(
+  @builtin(workgroup_id) wg : vec3<u32>,
+  @builtin(local_invocation_id) lid : vec3<u32>,
+) {
+  let tile = wg.x;
+  off[lid.x] = tileHist[tile * 256u + lid.x];
+  workgroupBarrier();
+  if (lid.x == 0u) {
+    let start = tile * 256u;
+    for (var e = 0u; e < 256u; e = e + 1u) {
+      let i = start + e;
+      if (i >= p.n) {
+        break;
+      }
+      let k = keysIn[i];
+      let d = digit(k);
+      let pos = off[d];
+      off[d] = pos + 1u;
+      keysOut[pos] = k;
+      idxOut[pos] = idxIn[i];
+    }
+  }
+}
+```
+
+### shaders/render.wgsl
+```
+// EWA-projected Gaussian splat render (DC color). Instanced quad per splat;
+// project the 3D covariance to a 2D screen-space conic, size the quad to the
+// gaussian extent, evaluate the gaussian in the fragment shader, premultiplied
+// alpha-over. Faithful port of the (verified) Cesium EWA path.
+//
+// P1: unsorted (draw order = buffer order) — validates decode + projection +
+// frame. P2 feeds a depth-sorted index buffer for correct back-to-front blend.
+
+struct Camera {
+  view : mat4x4<f32>,
+  proj : mat4x4<f32>,
+  viewport : vec2<f32>, // pixels
+  dbg : f32,            // DEBUG: >0.5 -> tint leaf=green proxy=red
+  splatScale : f32,     // quad-size multiplier (2.0 = match Spark's sqrt(8) sigma extent)
+};
+@group(0) @binding(0) var<uniform> cam : Camera;
+
+struct Splat {
+  posAlpha : vec4<f32>, // xyz = center (RUB), w = opacity
+  scale    : vec4<f32>, // xyz = linear scale
+  quat     : vec4<f32>, // xyzw
+  color    : vec4<f32>, // rgb (DC), w unused
+};
+@group(0) @binding(1) var<storage, read> splats : array<Splat>;
+// Sorted draw order (back-to-front): instance inst -> splat sortedIdx[inst].
+@group(0) @binding(2) var<storage, read> sortedIdx : array<u32>;
+
+struct VsOut {
+  @builtin(position) pos : vec4<f32>,
+  @location(0) corner : vec2<f32>,
+  @location(1) color : vec4<f32>, // rgb + opacity
+};
+
+fn quatToMat3(q : vec4<f32>) -> mat3x3<f32> {
+  let x = q.x; let y = q.y; let z = q.z; let w = q.w;
+  return mat3x3<f32>(
+    vec3<f32>(1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + w * z),       2.0 * (x * z - w * y)),
+    vec3<f32>(2.0 * (x * y - w * z),       1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + w * x)),
+    vec3<f32>(2.0 * (x * z + w * y),       2.0 * (y * z - w * x),       1.0 - 2.0 * (x * x + y * y)),
+  );
+}
+
+// Project 3D covariance Vrk (view-frame splat at viewPos) to two 2D axis
+// vectors (pixels) of the screen-space gaussian ellipse.
+fn covVectors(viewPos : vec3<f32>, Vrk : mat3x3<f32>) -> vec4<f32> {
+  let focal = vec2<f32>(cam.proj[0][0] * cam.viewport.x, cam.proj[1][1] * cam.viewport.y);
+  let t = viewPos;
+  let J1 = focal / t.z;
+  let J2 = -focal * t.xy / (t.z * t.z);
+  let J = mat3x3<f32>(
+    vec3<f32>(J1.x, 0.0, J2.x),
+    vec3<f32>(0.0, J1.y, J2.y),
+    vec3<f32>(0.0, 0.0, 0.0),
+  );
+  let Rv = mat3x3<f32>(cam.view[0].xyz, cam.view[1].xyz, cam.view[2].xyz);
+  let VrkView = Rv * Vrk * transpose(Rv);
+  let cov = transpose(J) * VrkView * J;
+  let d1 = cov[0][0] + 0.3;
+  let offd = cov[0][1];
+  let d2 = cov[1][1] + 0.3;
+  let mid = 0.5 * (d1 + d2);
+  let radius = length(vec2<f32>((d1 - d2) * 0.5, offd));
+  let l1 = mid + radius;
+  let l2 = max(mid - radius, 0.1);
+  let diag = normalize(vec2<f32>(offd, l1 - d1));
+  return vec4<f32>(
+    min(sqrt(2.0 * l1), 1024.0) * diag,
+    min(sqrt(2.0 * l2), 1024.0) * vec2<f32>(diag.y, -diag.x),
+  );
+}
+
+@vertex
+fn vs(@builtin(vertex_index) vi : u32, @builtin(instance_index) inst : u32) -> VsOut {
+  var o : VsOut;
+  let s = splats[sortedIdx[inst]];
+  let center = s.posAlpha.xyz;
+
+  let R = quatToMat3(s.quat);
+  let sc = s.scale.xyz;
+  let M = mat3x3<f32>(R[0] * sc.x, R[1] * sc.y, R[2] * sc.z);
+  let Vrk = M * transpose(M);
+
+  let viewPos = cam.view * vec4<f32>(center, 1.0);
+  let clip = cam.proj * viewPos;
+
+  // cull behind the camera (view looks down -z)
+  if (viewPos.z >= 0.0 || clip.w <= 0.0) {
+    o.pos = vec4<f32>(0.0, 0.0, 2.0, 1.0);
+    o.corner = vec2<f32>(0.0);
+    o.color = vec4<f32>(0.0);
+    return o;
+  }
+
+  let cv = covVectors(viewPos.xyz, Vrk);
+  // triangle-strip quad corner: vi 0,1,2,3 -> (-1,-1),(1,-1),(-1,1),(1,1)
+  let corner = vec2<f32>(
+    select(-1.0, 1.0, (vi & 1u) == 1u),
+    select(-1.0, 1.0, vi >= 2u),
+  );
+  // NDC spans [-1,1] across the viewport, so a pixel offset maps to NDC via
+  // 2/viewport, not 1/viewport. With cam.proj-based focal (= 2x pixel focal),
+  // splatScale=2 lands the quad edge at sqrt(8)~2.83 sigma in screen pixels,
+  // matching Spark's maxStdDev. The old 1/viewport rendered splats at ~half size.
+  let offset = cam.splatScale * (corner.x * cv.xy + corner.y * cv.zw) / cam.viewport * clip.w;
+  o.pos = vec4<f32>(clip.xy + offset, clip.z, clip.w);
+  o.corner = corner;
+  var rgb = s.color.rgb;
+  if (cam.dbg > 0.5) {
+    rgb = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), s.scale.w > 0.5);
+  }
+  o.color = vec4<f32>(rgb, s.posAlpha.w);
+  return o;
+}
+
+@fragment
+fn fs(in : VsOut) -> @location(0) vec4<f32> {
+  let d2 = dot(in.corner, in.corner);
+  // Clip the quad to the inscribed gaussian disk: beyond |corner|=1 (~2.83 sigma)
+  // the gaussian is exp(-4)~0.018 and below, so blending it is wasted fill/
+  // overdraw. Discarding the corners cuts ~21% of fragments outright plus the
+  // long near-zero tail.
+  if (d2 > 1.0) {
+    discard;
+  }
+  let B = exp(-d2 * 4.0) * in.color.a;
+  if (B < 0.0039) { // < 1/255: no visible contribution, skip the blend
+    discard;
+  }
+  // premultiplied alpha-over (matches the 'one, one-minus-src-alpha' blend)
+  return vec4<f32>(in.color.rgb * B, B);
+}
+```

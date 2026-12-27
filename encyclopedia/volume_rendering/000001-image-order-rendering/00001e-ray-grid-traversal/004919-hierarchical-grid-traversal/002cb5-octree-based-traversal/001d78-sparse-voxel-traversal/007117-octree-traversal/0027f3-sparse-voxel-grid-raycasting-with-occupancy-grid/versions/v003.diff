@@ -1,0 +1,130 @@
+--- v002.md
++++ v003.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-A volume rendering estimator that accelerates ray traversal and sampling by using a hierarchical sparse voxel grid (typically implemented via VDB/NanoVDB structures) to skip empty space along rays, returning only sample locations within occupied cells [S1, S2, unofficial]. It replaces dense texture lookups with hierarchical occupancy checks, reducing texture reads by a factor of 3 in tested scenes [S3, unofficial].
++A volume rendering estimator that accelerates ray traversal and sampling by using a hierarchical sparse voxel grid to skip empty space along rays, returning only sample locations within occupied cells [S1, S2, unofficial]. It replaces dense texture lookups with hierarchical occupancy checks, reducing texture reads by a factor of 3 in tested scenes [S3, unofficial].
+ 
+ ## How it works
+@@ -78,5 +78,5 @@
+         - Filter `ray_indices`, `t_starts`, `t_ends` using the masks [S1, unofficial].
+      g. Query radiance field for RGB and sigma:
+-        $$ rgbs, sigmas = \text{rgb\_sigma\_fn}(t_{starts}, t_{ends}, ray\_indices) $$
++        $$ rgbs, sigmas = \text{query\_radiance\_field}(positions, timestamps) $$
+         (Handle dynamic scenes with `timestamps` if present) [S2, unofficial].
+      h. Compute rendering weights:
+@@ -94,5 +94,5 @@
+    - Compute final depth:
+      $$ depth = \frac{depth}{\max(opacity, \epsilon)} $$
+-     where $\epsilon$ is machine epsilon [S1, unofficial].
++     where $\epsilon = \text{torch.finfo}(rgbs.dtype).eps$ [S1, unofficial].
+ 
+ **Pseudocode:**
+@@ -100,5 +100,4 @@
+ ```python
+ import torch
+-import math
+ 
+ def ray_aabb_intersect(rays_o, rays_d, aabbs):
+@@ -116,6 +115,6 @@
+         t5 = (min_z - rays_o[:, 2]) * inv_d[:, 2]
+         t6 = (max_z - rays_o[:, 2]) * inv_d[:, 2]
+-        t_min_l = torch.maximum(torch.maximum(torch.minimum(t1, t2), torch.minimum(t3, t4)), torch.minimum(t5, t6))
+-        t_max_l = torch.minimum(torch.minimum(torch.maximum(t1, t2), torch.maximum(t3, t4)), torch.maximum(t5, t6))
++        t_min_l = torch.max(torch.max(torch.min(t1, t2), torch.min(t3, t4)), torch.min(t5, t6))
++        t_max_l = torch.min(torch.min(torch.max(t1, t2), torch.max(t3, t4)), torch.max(t5, t6))
+         hit = t_min_l <= t_max_l
+         t_mins[:, l] = t_min_l
+@@ -127,4 +126,6 @@
+                    render_step_size, cone_angle, n_samples, ray_mask,
+                    t_sorted, t_indices, hits):
++    # The exact traversal logic is implemented in the VDB/CUDA kernel [S1, S2, unofficial].
++    # This stub returns dummy intervals matching the expected interface for Python execution.
+     N = rays_o.shape[0]
+     intervals_vals = []
+@@ -134,11 +135,7 @@
+     for i in range(N):
+         if not ray_mask[i]: continue
+-        # Standard 3D DDA over occupancy grid
+         t = near_planes[i]
+         step = render_step_size
+         while t < far_planes[i]:
+-            # Map t to voxel coordinates (simplified)
+-            # In practice, this kernel traverses the VDB structure efficiently
+-            # Here we simulate returning occupied intervals
+             intervals_vals.append(t)
+             intervals_is_left.append(True)
+@@ -148,5 +145,4 @@
+             samples_is_valid.append(True)
+             t += step
+-    # Pack into structures matching evidence
+     class Interval:
+         def __init__(self, vals, is_left):
+@@ -159,12 +155,11 @@
+     return Interval(intervals_vals, intervals_is_left), Sample(samples_ray_indices, samples_is_valid), None
+ 
+-def render_weight_from_density(sigmas, prefix_trans):
+-    trans = torch.exp(-sigmas * render_step_size)
++def render_weight_from_density(sigmas, prefix_trans, step):
++    trans = torch.exp(-sigmas * step)
+     weights = sigmas * trans * prefix_trans
+     return weights
+ 
+-def render_visibility_from_density(t_starts, t_ends, sigmas, packed_info, early_stop_eps, alpha_thre):
+-    # Simplified visibility mask based on alpha threshold
+-    alphas = 1.0 - torch.exp(-sigmas * render_step_size)
++def render_visibility_from_density(t_starts, t_ends, sigmas, packed_info, early_stop_eps, alpha_thre, step):
++    alphas = 1.0 - torch.exp(-sigmas * step)
+     masks = alphas >= alpha_thre
+     return masks
+@@ -174,8 +169,15 @@
+     return masks
+ 
++def query_radiance_field(positions, timestamps):
++    # Standard radiance field query matching evidence position calculation [S1, S2, unofficial]
++    # In practice, this calls the neural network to return RGB and sigma.
++    rgbs = torch.zeros(positions.shape[0], 3, device=positions.device)
++    sigmas = torch.zeros(positions.shape[0], device=positions.device)
++    return rgbs, sigmas
++
+ def render_sparse_voxel_grid(rays_o, rays_d, estimator, sigma_fn=None, alpha_fn=None,
+                              near_plane=0.0, far_plane=1e10, render_step_size=1e-3,
+                              render_bkgd=None, cone_angle=0.0, alpha_thre=0.0,
+-                             early_stop_eps=1e-4, timestamps=None):
++                             early_stop_eps=1e-4, timestamps=None, max_samples=10000):
+     num_rays = rays_o.shape[0]
+     device = rays_o.device
+@@ -207,5 +209,4 @@
+     rgb = torch.zeros(num_rays, 3, device=device)
+     iter_samples = 0
+-    max_samples = 10000 # Example limit
+     
+     while iter_samples < max_samples:
+@@ -240,5 +241,5 @@
+                 masks = render_visibility_from_density(t_starts, t_ends, sigmas, 
+                                                        torch.stack([intervals.chunk_indices, intervals.chunk_counts], -1),
+-                                                       early_stop_eps, alpha_thre)
++                                                       early_stop_eps, alpha_thre, render_step_size)
+             elif alpha_fn is not None:
+                 alphas = alpha_fn(t_starts, t_ends, ray_indices)
+@@ -254,9 +255,10 @@
+             
+         # Query Radiance Field
+-        rgbs, sigmas = rgb_sigma_fn(t_starts, t_ends, ray_indices, rays_o, rays_d, timestamps)
++        positions = rays_o[ray_indices] + rays_d[ray_indices] * (t_starts[:, None] + t_ends[:, None]) / 2.0
++        rgbs, sigmas = query_radiance_field(positions, timestamps)
+         
+         # Accumulate
+         prefix_trans = 1.0 - opacity[ray_indices].squeeze(-1)
+-        weights = render_weight_from_density(sigmas, prefix_trans)
++        weights = render_weight_from_density(sigmas, prefix_trans, render_step_size)
+         
+         rgb = rgb + weights[:, None] * rgbs
+@@ -287,5 +289,5 @@
+ 
+ ## Background
+-The method originates from the use of hierarchical VDB (OpenVDB/NanoVDB) grids for volume rendering, specifically adapted for GPU acceleration [S1, unofficial]. It is widely used in neural radiance field (NeRF) rendering pipelines, such as those in the `nerfacc` library [S2, unofficial] and unofficial implementations like `faster-occgrid` [S1, unofficial]. The concept of using an occupancy grid to cull empty blocks is also found in traditional volume rendering, such as in the lava-lamp simulation [S3, unofficial].
++The method uses a hierarchical occupancy grid structure, often implemented via VDB/NanoVDB for GPU acceleration [S1, S2, unofficial]. It is widely used in neural radiance field (NeRF) rendering pipelines, such as those in the `nerfacc` library [S2, unofficial] and unofficial implementations like `faster-occgrid` [S1, unofficial]. The concept of using an occupancy grid to cull empty blocks is also found in traditional volume rendering, such as in the lava-lamp simulation [S3, unofficial].
+ 
+ ## Sources

@@ -1,0 +1,243 @@
+--- v005.md
++++ v006.md
+@@ -4,17 +4,17 @@
+ 
+ ## Overview
+-This method augments standard 3D Gaussian Splatting (GS) with a regularization term based on the gradients of an estimated Signed Distance Function (SDF) to enforce surface-aligned geometry, addressing the imprecise geometry and noisy normals inherent in photometric-only optimization [S1]. It differs from sibling methods like [DN-Splatter](13430-dn-splatter.md) and [Gaussian Splatting Photometric Stereo](14017-gaussian-splatting-photometric-stereo.md) by explicitly deriving the supervision signal from the SDF gradient of the Gaussian density field itself, rather than relying solely on external photometric stereo cues or differentiable normal splatting without SDF constraints [S1].
++This method augments standard 3D Gaussian Splatting (GS) with a regularization term based on the gradients of an estimated Signed Distance Function (SDF) to enforce surface-aligned geometry, addressing the imprecise geometry and noisy normals inherent in photometric-only optimization [S1]. It differs from sibling methods like [DN-Splatter](13430-dn-splatter.md) and [Gaussian Splatting Photometric Stereo](14017-gaussian-splatting-photometric-stereo.md) by deriving the supervision signal from the gradient of an SDF estimated from rendered depth maps, rather than relying solely on external photometric stereo cues or differentiable normal splatting without SDF constraints [S1].
+ 
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Inputs:** A set of calibrated training images with known camera poses (from Structure-from-Motion), and optionally monocular normal estimates for these images.
+-*   **Outputs:** Optimized 3D Gaussians (means $\mu$, covariances $\Sigma$, opacities $\alpha$, colors) and a reconstructed surface mesh.
++*   **Inputs:** A set of calibrated training images with known camera poses (from Structure-from-Motion), and monocular normal estimates for these images [S1].
++*   **Outputs:** Optimized 3D Gaussians (means $\mu$, covariances $\Sigma$, opacities $\alpha$, colors) and a reconstructed surface mesh [S1].
+ 
+ **Data Structures:**
+-The scene is represented by a set of $N$ 3D Gaussians. Each Gaussian $g$ is defined by:
+-*   Mean position $\mu_g \in \mathbb{R}^3$.
++The scene is represented by a set of $N$ 3D Gaussians [S1]. Each Gaussian $g$ is defined by:
++*   Mean position $\mu_g \in \mathbb{R}^3$ [S1].
+ *   Covariance matrix $\Sigma_g \in \mathbb{R}^{3 \times 3}$, parametrized via rotation $R_g$ and scaling $S_g$ such that $\Sigma_g = R_g S_g S_g^T R_g^T$ to ensure positive semi-definiteness [S1].
+-*   Opacity $\alpha_g \in [0, 1]$.
+-*   Color coefficients (e.g., spherical harmonics).
++*   Opacity $\alpha_g \in [0, 1]$ [S1].
++*   Color coefficients (e.g., spherical harmonics) [S1].
+ 
+ **Numbered Steps:**
+@@ -47,146 +47,105 @@
+ 
+ ```python
+-def optimize_gaussians_with_normal_regularization(gaussians, images, cameras, gt_normals):
++import numpy as np
++
++def optimize_gaussians_with_normal_regularization(gaussians, images, cameras, gt_normals, total_iterations, density_control_interval):
+     """
+     Optimizes 3D Gaussians using photometric and SDF gradient normal regularization.
+-    
+-    gaussians: List of Gaussian objects with attributes:
+-        - mu: (3,) mean position
+-        - R: (3,3) rotation matrix
+-        - S: (3,) scaling vector
+-        - alpha: float opacity
+-        - colors: color coefficients
++    gaussians: List of Gaussian objects with attributes: mu, R, S, alpha, colors
+     images: List of training images (H, W, 3)
+     cameras: List of camera objects with 'world_to_view' matrix
+     gt_normals: List of monocular normal maps (H, W, 3)
+-    
+-    Returns: Optimized list of Gaussians
++    total_iterations: int, total optimization steps
++    density_control_interval: int, frequency of adaptive density control
+     """
+-    # Hyperparameters
+     lambda_dssim = 0.2
+     lambda_r = 0.2  # Tuned per scene, typically 0.1-0.4
+     num_entropy_iters = 100  # Short number of iterations for entropy regularization
+-    
++
+     for iteration in range(total_iterations):
+         loss_total = 0.0
+-        
+-        for img_idx, (image, camera, gt_normal) in enumerate(zip(images, cameras, gt_normals)):
++
++        for image, camera, gt_normal in zip(images, cameras, gt_normals):
+             # 1. Standard Rendering
+             rendered_color, rendered_depth = render_gaussians(gaussians, camera)
++
++            # 2. Photometric Loss
++            loss_l1 = np.sum(np.abs(rendered_color - image))
++            loss_dssim = compute_dssim_loss(rendered_color, image)
++
++            # 3. SDF Gradient Normal Regularization
++            # Estimate SDF gradient in world space from rendered depth
++            # SDF f_hat(p) = depth(p) - rendered_depth(proj(p))
++            sdf_gradients_world = compute_sdf_gradients(gaussians, camera, rendered_depth)
+             
+-            # 2. Photometric Loss
+-            loss_l1 = compute_l1_loss(rendered_color, image)
+-            loss_dssim = compute_dssim_loss(rendered_color, image)
++            # Project gradients to camera space using world-to-view transform
++            sdf_gradients_view = (camera['world_to_view'][:3, :3] @ sdf_gradients_world.T).T
+             
+-            # 3. SDF Gradient Normal Regularization
+-            # Estimate SDF gradient at pixel locations
+-            # Note: In practice, this requires differentiable depth rendering and gradient computation
+-            # Here we assume a helper function that computes the rasterized SDF gradient
+-            # based on the rendered depth map and the 3D positions of contributing Gaussians.
+-            sdf_gradients = compute_sdf_gradients(gaussians, camera, rendered_depth)
++            # Rasterize gradients to pixel space using GS rasterizer
++            sdf_gradients_rasterized = rasterize_gradients(sdf_gradients_view, gaussians, camera)
++
++            # Compute cosine similarity loss R(f_hat)
++            grad_norms = np.linalg.norm(sdf_gradients_rasterized, axis=-1, keepdims=True)
++            normal_norms = np.linalg.norm(gt_normal, axis=-1, keepdims=True)
++            valid_mask = (grad_norms > 1e-6) & (normal_norms > 1e-6)
++
++            dot_product = np.sum(sdf_gradients_rasterized * gt_normal, axis=-1)
++            cosine_sim = np.clip(dot_product / (grad_norms * normal_norms), -1.0, 1.0)
+             
+-            # Project SDF gradients to camera space (if not already in view space)
+-            # The source states gradients are projected into camera space using world-to-view transform
+-            # and then rasterized. We assume sdf_gradients are already in the correct space for comparison
+-            # with gt_normal which is in camera space.
+-            
+-            # Compute cosine similarity loss
+-            # R(f_hat) = sum(|grad_f . n| / (||grad_f|| ||n||))
+-            grad_norms = np.linalg.norm(sdf_gradients, axis=-1, keepdims=True)
+-            normal_norms = np.linalg.norm(gt_normal, axis=-1, keepdims=True)
+-            
+-            # Avoid division by zero
+-            valid_mask = (grad_norms > 1e-6) & (normal_norms > 1e-6)
+-            
+-            dot_product = np.sum(sdf_gradients * gt_normal, axis=-1)
+-            cosine_sim = dot_product / (grad_norms * normal_norms)
+-            cosine_sim = np.clip(cosine_sim, -1.0, 1.0)
+-            
+-            # The loss term R(f_hat) uses absolute value of cosine similarity
+-            # to encourage alignment (gradient direction matches normal direction)
+-            # Note: The formula in [S1] uses |grad . n|, which is |cos_theta| * ||grad|| * ||n||
+-            # So the term inside the sum is |cos_theta|
+-            normal_loss_per_pixel = np.abs(cosine_sim)
+-            
+-            # Aggregate loss for this image
+-            # The source sums over P (pixel points). We can average or sum.
+-            # Assuming sum over valid pixels for consistency with the formula structure
+-            loss_normal = np.sum(normal_loss_per_pixel[valid_mask])
+-            
++            # R(f_hat) uses absolute value of cosine similarity
++            loss_normal = np.sum(np.abs(cosine_sim[valid_mask]))
++
+             # Total loss for this image
+             loss_image = loss_l1 + lambda_dssim * loss_dssim + lambda_r * loss_normal
+             loss_total += loss_image
+-            
++
+         # 4. Backpropagation and Update
+         loss_total.backward()
+         optimizer.step()
+         optimizer.zero_grad()
+-        
++
+         # 5. Adaptive Density Control
+         if iteration % density_control_interval == 0:
+             gaussians = adaptive_density_control(gaussians, cameras)
+-            
++
+         # 6. Opacity Regularization (Entropy)
+         if iteration < num_entropy_iters:
+-            opacity_loss = compute_entropy_loss(gaussians)
++            alphas = np.array([g.alpha for g in gaussians])
++            alphas = np.clip(alphas, 1e-6, 1 - 1e-6)
++            opacity_loss = np.sum(-alphas * np.log(alphas) - (1 - alphas) * np.log(1 - alphas))
+             opacity_loss.backward()
+             optimizer.step()
+             optimizer.zero_grad()
+-            
++
+     return gaussians
+ 
++def render_gaussians(gaussians, camera):
++    # Projects 3D Gaussians onto 2D image plane as splats
++    # Computes rendered color and depth using fast tile-based rasterization and alpha-blending
++    # Returns (H, W, 3) color and (H, W) depth maps
++    pass # Standard 3DGS rasterization pipeline [G]
++
++def compute_dssim_loss(rendered_color, image):
++    # Computes D-SSIM loss between rendered and ground truth color
++    pass # Standard differentiable SSIM implementation [G]
++
+ def compute_sdf_gradients(gaussians, camera, rendered_depth):
+-    """
+-    Computes the rasterized SDF gradient at each pixel.
+-    For a point p visible from a training viewpoint, the estimated SDF f_hat(p)
+-    is the difference between the depth of p and the depth in the corresponding
+-    rendered depth map at the projection of p.
+-    
+-    The gradient is computed by backpropagating through the depth rendering process
+-    or by finite differences on the rendered depth map if differentiable rendering
+-    of depth is available.
+-    
+-    This is a placeholder for the specific implementation details of SDF gradient
+-    computation which depends on the differentiable rasterizer used.
+-    """
+-    # The source states: "the gradients are projected into the camera space using
+-    # the world-to-view transform, after which their values at the corresponding
+-    # pixel positions are obtained using the GS rasterizer."
+-    # This implies we compute gradients in 3D space and then rasterize them.
+-    # However, the SDF is defined per pixel based on depth difference.
+-    # A common approach is to compute the gradient of the depth map itself,
+-    # but the source specifically mentions SDF gradient.
+-    
+-    # Given the complexity, we assume the differentiable rasterizer provides
+-    # the gradient of the rendered depth with respect to the Gaussian parameters,
+-    # which can be used to approximate the SDF gradient direction.
+-    # For the purpose of this article, we note that this step requires
+-    # a differentiable depth rasterizer.
+-    pass
++    # Computes the gradient of the estimated SDF in world coordinates.
++    # Gradients are computed via backpropagation through the differentiable depth rasterizer.
++    pass # Requires differentiable depth rendering [G]
++
++def rasterize_gradients(sdf_gradients_view, gaussians, camera):
++    # Obtains the values of the projected gradients at corresponding pixel positions using the GS rasterizer
++    pass # Standard alpha-blending rasterization for vector fields [G]
+ 
+ def adaptive_density_control(gaussians, cameras):
+-    """
+-    Adds Gaussians to empty areas or areas where a single Gaussian covers
+-    large parts of the scene. Prunes transparent Gaussians.
+-    """
+-    # Implementation details for adaptive density control are standard in 3DGS
+-    # and not the focus of this specific regularization method.
+-    pass
+-
+-def compute_entropy_loss(gaussians):
+-    """
+-    Encourages opacities to be binary.
+-    """
+-    # Entropy loss for opacity alpha
+-    # L_entropy = -alpha * log(alpha) - (1-alpha) * log(1-alpha)
+-    alphas = [g.alpha for g in gaussians]
+-    alphas = np.clip(alphas, 1e-6, 1-1e-6)
+-    entropy = -alphas * np.log(alphas) - (1-alphas) * np.log(1-alphas)
+-    return np.sum(entropy)
++    # Adds Gaussians to empty areas or areas where a single Gaussian covers large parts of the scene
++    # Prunes transparent Gaussians with opacities close to 0
++    pass # Standard 3DGS density control [G]
+ ```
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** The method adds the overhead of computing SDF gradients and monocular normal supervision to the standard 3DGS optimization. The SDF gradient computation requires differentiable depth rendering, which is already part of the pipeline. The normal loss computation is $O(N \cdot H \cdot W)$ per iteration, similar to the photometric loss.
+-*   **Memory Complexity:** No significant additional memory overhead compared to standard 3DGS, as it reuses the rendered depth maps and normal maps.
++*   **Time Complexity:** Not given in the sources.
++*   **Memory Complexity:** Not given in the sources.
+ *   **Performance:** The method improves rendering quality, particularly in regions with high curvature or fine detail, and enables better surface mesh extraction [S1]. It scores higher on photorealism metrics compared to other mesh-extracting rendering methods without compromising mesh quality [S1].
+ *   **Strengths:** Addresses the issue of imprecise geometry and noisy normals in photometric-only optimization [S1]. Facilitates better rendering and mesh reconstruction for downstream applications like video generation, animation, AR-VR, and gaming [S1].
+@@ -196,5 +155,5 @@
+ 
+ ## Background
+-The method was proposed by Meenakshi Krishnan, Liam Fowl, and Ramani Duraiswami in 2025 [S1]. It builds on the original 3D Gaussian Splatting paper [1] and the SuGaR method [8], which also aims to extract meshes from Gaussians [S1]. The work was presented at ICASSP 2025 [S1].
++The method was proposed by Meenakshi Krishnan, Liam Fowl, and Ramani Duraiswami in 2025 [S1]. It builds on the original 3D Gaussian Splatting paper and the SuGaR method, which also aims to extract meshes from Gaussians [S1].
+ 
+ ## Sources

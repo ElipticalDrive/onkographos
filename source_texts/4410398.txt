@@ -1,0 +1,725 @@
+super repo for rocm libraries. Contribute to ROCm/rocm-libraries development by creating an account on GitHub.
+
+feat(hipblaslt): Allow swizzled operands without DirectToVgpr by mgehre-amd · Pull Request #10886 · ROCm/rocm-libraries · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+mgehre-amd
+commented
+Aug 17, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+Fixes #10887
+Motivation
+Tensor swizzling is currently tied to DirectToVgpr. This PR allows to use pre-swizzled layout
+without DirectToVgpr - it allows better coalesced global loads even when staging into LDS,
+which helps memory bandwidth on gfx11.
+Performance (gfx1151)
+bf16 TN GEMM (HighPrecisionAccumulate, UseBeta, batch 1), SwizzleTensorA where noted. Three arms fork the identical tile and parameter space; only swizzle and DirectToVgprA differ:
+MIWaveGroup / WorkGroup: [2,2]/[32,4,1] (MIWaveTile 1-5 x 1-5), [4,1]/[64,2,1] (1-3 x 1,2,3,4,5,8), [1,4]/[16,8,1] (1,2,3,4,5,8 x 1-3)
+DepthU 32/64, PrefetchLocalRead 0/1, PrefetchGlobalRead 2, ScheduleIterAlg 3, AssertSummationElementMultiple 64, LDS pad 8 / block 128, LocalReadVectorWidth 16, SourceSwap, TransposeLDS 1
+PrefetchGlobalRead 1 is excluded: with DepthU 32 it hits an unrelated pre-existing NameError (decValue) in closeLoop on develop.
+Every solution x size passed numerical validation (NumElementsToValidate: -1), 0 failures: swizzle off 688, swizzleA + DirectToVgpr 164, swizzleA LDS-staged 624. DirectToVgpr builds far fewer tiles (41 vs 156) because operands stay in VGPRs and it rejects PrefetchLocalRead 0.
+Timing: tensilelite-client, 20 warm-up runs, then 5 syncs x 10 enqueues per sample, with RotatingBufferSize: 512 so every launch reads cold A/B. The client needs one problem size per run for that, so each shape was timed separately. Five rounds were interleaved: within a round each shape and tile group ran all three arms back to back, with the arm order rotated across rounds. Each cell is the median over rounds as TFLOP/s [min-max]. "Paired" values are LDS/DTV ratios taken within a round, then the median [min-max] over rounds.
+Environment: gfx1151 (40 CU, 2900 MHz max engine clock, power profile forced to high; the client could not read the actual clock), ROCm SDK rocm-sdk-devel 10.1.0a20260822 (HIP 7.16.26332), Linux 6.17, commit d6a95cd.
+Best of the sweep per arm (shows what the expanded tuning space reaches; arms may pick different tiles):
+shape (m x n x k)
+swizzle off
+swizzleA + DirectToVgpr
+swizzleA, LDS-staged
+LDS vs DTV, paired
+1536 x 352 x 1536
+26.61 [26.47-26.82] MT96x128x64
+29.60 [24.25-29.80] MT32x192x32
+30.93 [29.97-31.14] MT32x192x32 PLR0
++4.0% [+2.0 to +27.6]
+1536 x 352 x 6144
+18.71 [18.68-18.81] MT64x192x64
+30.13 [29.95-30.39] MT64x64x32
+34.88 [34.83-35.26] MT80x128x64 PLR0
++15.8% [+15.2 to +17.0]
+1024 x 352 x 4096
+16.23 [15.72-16.71] MT32x192x64
+25.06 [24.92-25.51] MT64x80x64
+28.64 [28.04-28.65] MT128x80x64 PLR0
++13.3% [+11.1 to +14.7]
+1536 x 1024 x 16384
+18.31 [18.14-18.39] MT64x80x64
+31.77 [31.71-32.04] MT128x64x32
+41.70 [41.28-42.60] MT128x128x32 PLR0
++31.0% [+29.5 to +34.4]
+All four LDS winners use PrefetchLocalRead 0, which DirectToVgpr rejects (0 of its 41 solutions), and the largest also uses a tile DirectToVgpr did not produce at all (MT128x128). The upper end of the first row's range comes from one slow DirectToVgpr round (24.25).
+Same search space (LDS restricted to the 35 configurations DirectToVgpr also builds; isolates the staging itself):
+shape
+best DirectToVgpr
+best LDS-staged in that space
+LDS vs DTV, paired
+configs where LDS is faster
+1536 x 352 x 1536
+29.60 MT32x192x32
+28.80 MT32x192x32
+-2.9% [-4.2 to +19.1]
+5 / 35
+1536 x 352 x 6144
+30.13 MT64x64x32
+32.20 MT96x64x32
++7.3% [+5.9 to +8.2]
+22 / 35
+1024 x 352 x 4096
+25.06 MT64x80x64
+27.67 MT64x80x64
++10.2% [+8.5 to +11.5]
+24 / 35
+1536 x 1024 x 16384
+31.77 MT128x64x32
+33.90 MT128x64x32
++6.4% [+6.1 to +7.5]
+29 / 35
+So on the smallest, K = 1536 shape the staging itself is slightly slower than DirectToVgpr, and the gain there comes from the wider space alone. On the three larger-K shapes it is faster at matched configurations too.
+These numbers replace the earlier table, whose sweep configuration was not recorded.
+To reproduce, run Tensile swizzle_lds_perf_gfx1151.yaml <out> on gfx1151 with this branch. It builds, validates and times every solution of all three arms. For cold-cache numbers like the tables, add RotatingBufferSize: 512 and keep a single Exact size per run.
+swizzle_lds_perf_gfx1151.yaml
+```
+# Swizzled A staged through LDS vs DirectToVgpr vs no swizzle; bf16 TN on gfx1151.
+# Run: Tensile swizzle_lds_perf_gfx1151.yaml <out>   (validates every solution, then times it)
+# The PR's numbers also set RotatingBufferSize: 512, which needs one problem size per run.
+GlobalParameters:
+  MinimumRequiredVersion: 5.0.0
+  KernelTime: True
+  NumElementsToValidate: -1
+  DataInitTypeA: 21
+  DataInitTypeB: 21
+  DataInitTypeAlpha: 1
+  DataInitTypeBeta: 1
+  NumWarmups: 20
+  SyncsPerBenchmark: 5
+  EnqueuesPerSync: 10
+  SleepPercent: 0
+
+x-problem: &noswz {OperationType: GEMM, DataType: b, DestDataType: b, ComputeDataType: s,
+                   HighPrecisionAccumulate: True, TransposeA: True, TransposeB: False, UseBeta: True, Batched: True}
+x-swz-problem: &swz {OperationType: GEMM, DataType: b, DestDataType: b, ComputeDataType: s,
+                     HighPrecisionAccumulate: True, TransposeA: True, TransposeB: False, UseBeta: True, Batched: True,
+                     SwizzleTensorA: True}
+x-sizes: &sizes
+  - ProblemSizes:
+    - Exact: [1536, 352, 1, 1536]
+    - Exact: [1536, 352, 1, 6144]
+    - Exact: [1024, 352, 1, 4096]
+    - Exact: [1536, 1024, 1, 16384]
+x-common: &common
+  - KernelLanguage: [Assembly]
+  - WavefrontSize: [32]
+  - AssertSummationElementMultiple: [64]
+  - PrefetchGlobalRead: [2]
+  - ScheduleIterAlg: [3]
+  - GlobalReadVectorWidthA: [-1]
+  - GlobalReadVectorWidthB: [-1]
+  - VectorWidthA: [-1]
+  - VectorWidthB: [1]
+  - LocalReadVectorWidth: [16]
+  - ClusterLocalRead: [0]
+  - 1LDSBuffer: [1]
+  - ExpandPointerSwap: [False]
+  - TransposeLDS: [1]
+  - LdsPadA: [8]
+  - LdsPadB: [8]
+  - LdsBlockSizePerPadA: [128]
+  - LdsBlockSizePerPadB: [128]
+  - SourceSwap: [True]
+  - StaggerUMapping: [1]
+  - GlobalSplitU: [1]
+  - UseSgprForGRO: [0]
+
+# Three tile groups of 4 wave32 waves. MatrixInstruction is
+# [MI_M, MI_N, MI_K, MI_B, BlockM, MIWaveTileM, MIWaveTileN, MIWaveGroupM, MIWaveGroupN].
+x-mi22: &mi22  # MIWaveGroup [2,2], MIWaveTile 1-5 x 1-5
+  MatrixInstruction: [[16,16,16,1,1,1,1,2,2], [16,16,16,1,1,1,2,2,2], [16,16,16,1,1,1,3,2,2], [16,16,16,1,1,1,4,2,2],
+                      [16,16,16,1,1,1,5,2,2], [16,16,16,1,1,2,1,2,2], [16,16,16,1,1,2,2,2,2], [16,16,16,1,1,2,3,2,2],
+                      [16,16,16,1,1,2,4,2,2], [16,16,16,1,1,2,5,2,2], [16,16,16,1,1,3,1,2,2], [16,16,16,1,1,3,2,2,2],
+                      [16,16,16,1,1,3,3,2,2], [16,16,16,1,1,3,4,2,2], [16,16,16,1,1,3,5,2,2], [16,16,16,1,1,4,1,2,2],
+                      [16,16,16,1,1,4,2,2,2], [16,16,16,1,1,4,3,2,2], [16,16,16,1,1,4,4,2,2], [16,16,16,1,1,4,5,2,2],
+                      [16,16,16,1,1,5,1,2,2], [16,16,16,1,1,5,2,2,2], [16,16,16,1,1,5,3,2,2], [16,16,16,1,1,5,4,2,2],
+                      [16,16,16,1,1,5,5,2,2]]
+x-mi41: &mi41  # MIWaveGroup [4,1], MIWaveTile 1-3 x {1,2,3,4,5,8}
+  MatrixInstruction: [[16,16,16,1,1,1,1,4,1], [16,16,16,1,1,1,2,4,1], [16,16,16,1,1,1,3,4,1], [16,16,16,1,1,1,4,4,1],
+                      [16,16,16,1,1,1,5,4,1], [16,16,16,1,1,1,8,4,1], [16,16,16,1,1,2,1,4,1], [16,16,16,1,1,2,2,4,1],
+                      [16,16,16,1,1,2,3,4,1], [16,16,16,1,1,2,4,4,1], [16,16,16,1,1,2,5,4,1], [16,16,16,1,1,2,8,4,1],
+                      [16,16,16,1,1,3,1,4,1], [16,16,16,1,1,3,2,4,1], [16,16,16,1,1,3,3,4,1], [16,16,16,1,1,3,4,4,1],
+                      [16,16,16,1,1,3,5,4,1], [16,16,16,1,1,3,8,4,1]]
+x-mi14: &mi14  # MIWaveGroup [1,4], MIWaveTile {1,2,3,4,5,8} x 1-3
+  MatrixInstruction: [[16,16,16,1,1,1,1,1,4], [16,16,16,1,1,1,2,1,4], [16,16,16,1,1,1,3,1,4], [16,16,16,1,1,2,1,1,4],
+                      [16,16,16,1,1,2,2,1,4], [16,16,16,1,1,2,3,1,4], [16,16,16,1,1,3,1,1,4], [16,16,16,1,1,3,2,1,4],
+                      [16,16,16,1,1,3,3,1,4], [16,16,16,1,1,4,1,1,4], [16,16,16,1,1,4,2,1,4], [16,16,16,1,1,4,3,1,4],
+                      [16,16,16,1,1,5,1,1,4], [16,16,16,1,1,5,2,1,4], [16,16,16,1,1,5,3,1,4], [16,16,16,1,1,8,1,1,4],
+                      [16,16,16,1,1,8,2,1,4], [16,16,16,1,1,8,3,1,4]]
+x-wg22: &wg22 {WorkGroup: [[32, 4, 1]]}
+x-wg41: &wg41 {WorkGroup: [[64, 2, 1]]}
+x-wg14: &wg14 {WorkGroup: [[16, 8, 1]]}
+x-du: &du {DepthU: [32, 64]}
+x-plr: &plr {PrefetchLocalRead: [0, 1]}
+x-dtv: &dtv {DirectToVgprA: [True]}
+x-lds: &lds {DirectToVgprA: [False]}
+
+BenchmarkProblems:
+  # swizzle off
+  - [*noswz, {BenchmarkCommonParameters: *common, ForkParameters: [*mi22, *wg22, *du, *plr], BenchmarkFinalParameters: *sizes}]
+  - [*noswz, {BenchmarkCommonParameters: *common, ForkParameters: [*mi41, *wg41, *du, *plr], BenchmarkFinalParameters: *sizes}]
+  - [*noswz, {BenchmarkCommonParameters: *common, ForkParameters: [*mi14, *wg14, *du, *plr], BenchmarkFinalParameters: *sizes}]
+  # swizzleA + DirectToVgprA
+  - [*swz, {BenchmarkCommonParameters: *common, ForkParameters: [*mi22, *wg22, *du, *plr, *dtv], BenchmarkFinalParameters: *sizes}]
+  - [*swz, {BenchmarkCommonParameters: *common, ForkParameters: [*mi41, *wg41, *du, *plr, *dtv], BenchmarkFinalParameters: *sizes}]
+  - [*swz, {BenchmarkCommonParameters: *common, ForkParameters: [*mi14, *wg14, *du, *plr, *dtv], BenchmarkFinalParameters: *sizes}]
+  # swizzleA staged through LDS (this PR)
+  - [*swz, {BenchmarkCommonParameters: *common, ForkParameters: [*mi22, *wg22, *du, *plr, *lds], BenchmarkFinalParameters: *sizes}]
+  - [*swz, {BenchmarkCommonParameters: *common, ForkParameters: [*mi41, *wg41, *du, *plr, *lds], BenchmarkFinalParameters: *sizes}]
+  - [*swz, {BenchmarkCommonParameters: *common, ForkParameters: [*mi14, *wg14, *du, *plr, *lds], BenchmarkFinalParameters: *sizes}]
+```
+Technical Details
+LDS-staged swizzle hands lanes out in swizzle order (lane L takes row L % MI_{M|N} and k-group L / MI_{M|N}), so a wave's global read is one contiguous 512 B run on gfx11 wave32 bf16. The indices are bitfields of Serial; the tile offset is an address (m / MI) * numKr * MI * swizzleK + (m % MI) * laneSize, numKr = ceil(K / swizzleK), computed once per kernel.
+The DirectToVgpr-only pieces (swizzle lwaTileAssignment, NumLoads *= dupFactor, the loadsPerLane walk in graFinalOffsets) are now scoped to DirectToVgpr. On the LDS path every lane loads distinct data.
+New rejects on the LDS path: any arch other than gfx11 (it is only validated there), AssertSummationElementMultiple % layoutK != 0, TLU, WaveSeparateGlobalRead, LSP % MI != 0, LSC % laneSize != 0, non-power-of-two mBlocks/kGroupsPerWave, and mBlocks * LSC / kChunk != numWaves.
+layoutK (new in swizzleGeometry) is the host layout's K padding (HIPBLASLT_ORDER_COL16_4R*: four 16-byte lane groups, 32 elements for fp16/bf16). The kernel pads K to swizzleK, which is 8 on gfx11, so only K that needs no padding gives matching row-block strides.
+No new solution parameter: validParameters, kernel names and the host-side pre-tiler are unchanged; the on-disk layout is identical for both paths.
+Characterization change (intended): test_s09_assignderivedparameters_swizzlet_char.py pinned the removed Tensor A/B swizzling requires DirectToVgprA/B reject. Its forks without DirectToVgpr are still all rejected, now by the LDS-staging gfx11-only guard (the config is gfx942). The expected rejection multiset was updated by hand. No .ambr golden changed.
+Test Plan
+tensilelite/Tests/unit (full unit lane, CPU).
+New tensilelite/Tests/unit/test_swizzle_lds_staging.py: emits and assembles each swizzle_lds_gfx11.yaml group plus a wave64 variant for gfx1151, checks that NumLoads covers the tile exactly once on the LDS path (and still replicates on DirectToVgpr), and pins each reachable LDS-staging reject. It also compares the kernel's tile + unroll offsets against a numpy model of the client's pre-tiling for gfx11 bf16 and for gfx942 fp16/fp32, where swizzleK > laneSize.
+GPU (gfx1151), tensilelite/Tests/common/test_config.py with the YAML tensilelite-client: new swizzle_lds_gfx11.yaml (NumElementsToValidate: -1) and the existing DirectToVgpr swizzle_gfx11.yaml.
+Test Result
+Unit lane: characterization 3571 passed, unit + extras 7727 passed, 0 failed; 796 snapshots passed. Coverage floor and per-file ratchet pass.
+swizzle_lds_gfx11.yaml: 26 / 26 solution x size pairs validate on gfx1151 (bf16 swizzled A and B, fp16 swizzled A; partial tiles, row-padded pre-tile, odd M/N).
+swizzle_gfx11.yaml (DirectToVgpr path): 28 / 28 pass.
+Before the layoutK guard, K = 48 / K = 80 with ASEM 16 failed validation for M > 16 on gfx1151; those configurations are now rejected at derivation.
+Performance: see Motivation; every benchmarked solution also passed validation.
+Submission Checklist
+Look over the contributing guidelines at https://github.com/ROCm/TheRock/blob/main/GOVERNANCE.md#pull-requests.
+Risk level
+Low. Only solutions that set SwizzleTensorA/B without DirectToVgpr take the new path; those were previously rejected outright, so no existing solution can reach the new path. DirectToVgpr swizzle codegen is unchanged.
+github-actions
+Bot
+added
+project: hipblaslt
+project: hipsparselt
+ci:hipsparselt-fast
+labels
+Aug 17, 2026
+assistant-librarian
+Bot
+added
+the
+organization: ROCm
+label
+Aug 17, 2026
+mgehre-amd
+force-pushed
+the
+users/mgehre/hipblaslt-swizzle-lds-staging
+branch
+from
+d023a8a to
+35e0537
+Compare
+August 17, 2026 19:48
+codecov
+Bot
+commented
+Aug 17, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Codecov Report
+❌ Patch coverage is 86.59794% with 13 lines in your changes missing coverage. Please review.
+Files with missing lines
+Patch %
+Lines
+...ensilelite/tensilelite/SolutionStructs/Solution.py
+76.92%
+6 Missing and 3 partials ⚠️
+...lt/tensilelite/tensilelite/KernelWriterAssembly.py
+92.59%
+1 Missing and 3 partials ⚠️
+Additional details and impacted files
+```
+@@             Coverage Diff             @@
+##           develop   #10886      +/-   ##
+===========================================
++ Coverage    75.95%   76.00%   +0.04%     
+===========================================
+  Files         2880     2882       +2     
+  Lines       479025   480597    +1572     
+  Branches     71958    72270     +312     
+===========================================
++ Hits        363828   365235    +1407     
+- Misses       90338    90375      +37     
+- Partials     24859    24987     +128     
+```
+Flag
+Coverage Δ
+*Carryforward flag
+TensileLite-CPP
+48.93% <ø> (+0.01%)
+⬆️
+Carriedforward from d6a95cd
+TensileLite-Unit
+83.69% <86.60%> (+0.02%)
+⬆️
+Carriedforward from d6a95cd
+hipBLAS
+90.62% <ø> (ø)
+Carriedforward from d6a95cd
+hipBLASLt
+66.19% <ø> (+1.75%)
+⬆️
+hipCUB
+82.68% <ø> (ø)
+Carriedforward from d6a95cd
+hipDNN
+86.78% <ø> (ø)
+Carriedforward from d6a95cd
+hipFFT
+42.00% <ø> (ø)
+Carriedforward from d6a95cd
+hipRAND
+76.12% <ø> (ø)
+Carriedforward from d6a95cd
+hipSOLVER
+69.67% <ø> (ø)
+Carriedforward from d6a95cd
+hipSPARSE
+86.99% <ø> (ø)
+Carriedforward from d6a95cd
+rocBLAS
+68.73% <ø> (ø)
+Carriedforward from d6a95cd
+rocFFT
+48.10% <ø> (ø)
+Carriedforward from d6a95cd
+rocRAND
+57.30% <ø> (ø)
+Carriedforward from d6a95cd
+rocSOLVER
+76.74% <ø> (ø)
+Carriedforward from d6a95cd
+rocSPARSE
+76.92% <ø> (ø)
+Carriedforward from d6a95cd
+rocThrust
+93.15% <ø> (ø)
+Carriedforward from d6a95cd
+*This pull request uses carry forward flags. Click here to find out more.
+Files with missing lines
+Coverage Δ
+...blaslt/tensilelite/tensilelite/Common/Utilities.py
+100.00% <100.00%> (ø)
+...ipblaslt/tensilelite/tensilelite/Components/GSU.py
+74.40% <ø> (-0.03%)
+⬇️
+...aslt/tensilelite/tensilelite/Components/StreamK.py
+82.46% <ø> (-0.02%)
+⬇️
+.../hipblaslt/tensilelite/tensilelite/KernelWriter.py
+84.59% <100.00%> (+<0.01%)
+⬆️
+...lt/tensilelite/tensilelite/KernelWriterAssembly.py
+79.72% <92.59%> (+0.06%)
+⬆️
+...ensilelite/tensilelite/SolutionStructs/Solution.py
+64.76% <76.92%> (+0.25%)
+⬆️
+... and 18 files with indirect coverage changes
+🚀 New features to boost your workflow:
+❄️ Test Analytics: Detect flaky tests, report on failures, and find test suite problems.
+📦 JS Bundle Analysis: Save yourself from yourself by tracking and limiting bundle sizes in JS merges.
+mgehre-amd
+force-pushed
+the
+users/mgehre/hipblaslt-swizzle-gfx11
+branch
+3 times, most recently
+from
+dcc42b3 to
+5c9f1fe
+Compare
+August 21, 2026 20:25
+mgehre-amd
+force-pushed
+the
+users/mgehre/hipblaslt-swizzle-gfx11
+branch
+from
+5c9f1fe to
+995c3af
+Compare
+August 31, 2026 10:08
+mgehre-amd
+force-pushed
+the
+users/mgehre/hipblaslt-swizzle-lds-staging
+branch
+from
+35e0537 to
+b731bb6
+Compare
+August 31, 2026 13:01
+mgehre-amd
+changed the title
+feat(hipblaslt): stage swizzled tensors through LDS without DirectToVgpr
+feat(hipblaslt): Allow swizzling without DirectToVgpr
+Aug 31, 2026
+Base automatically changed from
+users/mgehre/hipblaslt-swizzle-gfx11
+to
+develop
+September 1, 2026 08:09
+therock-pr-bot
+Bot
+commented
+Sep 1, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+⏳ Waiting on Required Checks
+⏳ Required checks have not all concluded yet. This bot run is exiting without failing so those checks can report independently.
+Check
+Status
+Details
+📝 PR Description
+✅ Pass
+—
+⛔ Forbidden Files
+✅ Pass
+—
+🧪 Unit Test
+✅ Pass
+—
+🔎 pre-commit
+⏳ Pending
+⏳ Still running…
+🚫 Draft PR
+🔜 To Be Enabled
+—
+🚩 Feature Flag
+🔜 To Be Enabled
+—
+📊 Code Coverage
+🔜 To Be Enabled
+—
+⏳ Required checks are still running or have not started yet.
+This PR is not ready for review until they complete.
+📖 Need help? See the Policy FAQ for details on every check and how to fix failures.
+🙋 Wish to Override Policy?
+mgehre-amd
+force-pushed
+the
+users/mgehre/hipblaslt-swizzle-lds-staging
+branch
+from
+36aa64a to
+984de04
+Compare
+September 1, 2026 09:36
+therock-pr-bot
+Bot
+commented
+Sep 1, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+⏳ Waiting for required checks to start or finish:
+⏳ pre-commit
+mgehre-amd
+changed the title
+feat(hipblaslt): Allow swizzling without DirectToVgpr
+feat(hipblaslt): Allow swizzled operands without DirectToVgpr
+Sep 2, 2026
+mgehre-amd
+force-pushed
+the
+users/mgehre/hipblaslt-swizzle-lds-staging
+branch
+2 times, most recently
+from
+c1de2db to
+8183061
+Compare
+September 2, 2026 06:25
+mgehre-amd
+marked this pull request as ready for review
+September 3, 2026 06:35
+mgehre-amd
+requested a review
+from a team
+as a code owner
+September 3, 2026 06:35
+mgehre-amd
+force-pushed
+the
+users/mgehre/hipblaslt-swizzle-lds-staging
+branch
+from
+8183061 to
+8270e00
+Compare
+September 3, 2026 06:42
+feat(hipblaslt): stage swizzled tensors through LDS without DirectToVgpr
+…
+ddb2616
+```
+Swizzling is tied to DirectToVgpr, which caps the tile space: DirectToVgprA holds
+MIWaveTileM operands live in VGPRs, so wide-M tiles are rejected on register
+pressure. Decouple the two so a pre-swizzled tensor can also be staged through
+LDS, which gives better coalesced global loads and reaches tiles DirectToVgpr
+cannot.
+
+The on-disk layout is unchanged and identical to the DirectToVgpr path, so one
+pre-tiled tensor works with both and nothing changes for existing callers or for
+the host side. No change to the host-side pre-tiler or to hipblasLtOrder_t.
+
+Lanes are handed out in swizzle order -- lane L takes row L%MI_{M|N} and k-group
+L/MI_{M|N} -- so a wave's global read is one contiguous run, 16 rows x 16 elements
+= 512 B on gfx11 wave32 with bf16. qReg/rReg stay ordinary (m, k) indices, so the
+LDS write address follows with no further change and local read is untouched.
+
+Serial already holds that decomposition: WavefrontSize is MI_{M|N} * kGroupsPerWave
+and the validator pins mBlocks and kGroupsPerWave to powers of two, so its bits are
+[lane%M | lane/M | wave%B | wave/B] and each index is two of those fields
+concatenated. Four bitfield reads of Serial and two shift-ors, rather than
+splitting out wave and lane ids and doing the arithmetic.
+
+The tile offset has to be an address rather than an index, because the block and
+row terms carry different coefficients and no single stride downstream can
+linearise them:
+
+  addr_tile(m) = (m / MI_M) * (numKr * MI_M * laneSize)   [block along M]
+               + (m % MI_M) *  laneSize                    [row inside block]
+
+numKr depends on K, so the block coefficient is a runtime value rather than an
+immediate. laneSize divides both terms, so it is factored out and applied once
+with a fused add-shift, and the per-load step stays in an SGPR -- it is
+wave-uniform, so it never wanted to be per-lane. That is 3 SALU + 4 VALU of
+new-tile prologue, once per kernel, not per main-loop iteration.
+
+Changes:
+- The lwaTileAssignment swizzle branch is scoped to DirectToVgpr. It exists so the
+  loaded registers land in matrix-instruction order, which only matters when the
+  wave feeds the instruction directly.
+- Likewise the NumLoads *= dupFactor scaling and the graFinalOffsets loadsPerLane
+  walk: both compensate for the upper lanes re-reading the lower lanes' addresses,
+  which only happens on the DirectToVgpr path. Every lane loads distinct data when
+  the operand goes through LDS.
+- WaveSeparateGlobalRead is rejected on this path. It replaces Serial with an
+  in-wave id, which would silently give every wave the same rows.
+- Constraints are checked after setGlobalLoadTileDimClassic, since LSC/LSP do not
+  exist before it.
+- No new solution parameter, so validParameters is unchanged, no kernel name
+  changes, and no .ambr golden moves. The s09 characterization test pinned the
+  removed "swizzling requires DirectToVgpr" reject; its forks without
+  DirectToVgpr are still all rejected, now by the LDS-staging LSP guard.
+- GRVW == laneSize is not re-checked on the LDS path: the existing swizzle GRVW
+  check already rejects it for both paths.
+
+This assignment was picked over a simpler alternative that keeps the ordinary
+(tile, unroll) assignment and redirects only the global address, so a wave reads
+4 x 128 B instead of one contiguous 512 B. Both were benchmarked on gfx1151, bf16
+swizzle-A, MT64x128 MIWaveGroup [2,2], two independent processes, median of five
+repeats each: this one is +6% to +16% on
+1536x352x{6144,12288}, 6144x352x1536 and 2048x2048x2048, within noise elsewhere,
+and never reproducibly slower. Over 864 candidate solutions the two admitted the
+identical set of tiles, so nothing is lost by shipping only this one.
+
+This does not lift the VGPR ceiling as much as hoped: MT128x128 still fails to
+assemble (335 VGPRs against 256), because the data still transits G2L registers on
+its way to LDS. Reaching the full tile space would need DirectToLds, which swizzle
+cannot currently select.
+
+Validated on gfx1151 with the tensilelite client at NumElementsToValidate -1:
+swizzle_lds_gfx11.yaml passes 26 of 26 solution x size pairs, zero failures,
+covering swizzled A and B for bf16 and swizzled A for fp16 over partial tiles, an
+M that is not a multiple of MI_M so the pre-tiled buffer is row-padded, and odd
+M/N. swizzle_gfx11.yaml (DirectToVgpr path) still passes.
+
+test_swizzle_lds_staging.py covers the same fixture CPU-only in the unit lane:
+emits and assembles each group plus a wave64 variant for gfx1151, checks that
+NumLoads covers the tile exactly once on the LDS path, and pins each reachable
+LDS-staging reject.
+```
+mgehre-amd
+force-pushed
+the
+users/mgehre/hipblaslt-swizzle-lds-staging
+branch
+from
+8270e00 to
+ddb2616
+Compare
+October 22, 2026 16:17
+mgehre-amd
+added 4 commits
+October 22, 2026 10:59
+fix(hipblaslt): use full swizzle block size for LDS-staged row blocks
+…
+d6a95cd
+```
+The LDS-staged tile offset stepped one row block by numKr * MI * laneSize
+elements, but a pre-tiled row block spans numKr * MI * swizzleK. The two only
+coincide when swizzleK == laneSize, which holds for gfx11 WMMA (operands are
+replicated across the wave) but not for wave64 MFMA: gfx942 fp16 has
+laneSize 8 and swizzleK 32, so row 16 landed 4x too close. The per-load
+perpendicular step inherited the same factor.
+
+A second mismatch shows up on gfx11 itself. The host pre-tiler
+(hipblasLtOrder_t COL16_4R*, client calculateKforSwizzling) pads K to four
+16-byte lane groups (32 elements for fp16/bf16), while the kernel pads to
+swizzleK (8). Row blocks after the first therefore only line up when
+K % 32 == 0. On gfx1151 with DepthU 16 and ASEM 16, K = 48 and K = 80
+failed validation for M > 16 and passed for M = 16 and K = 64.
+
+Changes:
+- swizzleBlockLanes() gives the block size in laneSize units; the codegen
+  and the new host-side address test share it.
+- swizzleGeometry() gains layoutK, the host layout's K padding. The LDS path
+  rejects AssertSummationElementMultiple % layoutK != 0, so every K a kernel
+  can be selected for needs no padding on either side.
+- The LDS path is rejected outside gfx11 until it is validated on MFMA or
+  gfx12 hardware. The formula fix still matters there and is covered by the
+  host test with swizzleK > laneSize.
+- s09 (gfx942) now reports the gfx11-only reject.
+
+Testing:
+- Host test compares the kernel's tile + unroll offsets against a numpy
+  model of the client's pad/reshape/permute for gfx11 bf16, gfx942 fp16 and
+  gfx942 fp32. Reverting the block size to MI fails all 6 multi-block MFMA
+  cases.
+- gfx1151, NumElementsToValidate -1: swizzle_lds_gfx11.yaml 26/26 and
+  swizzle_gfx11.yaml 28/28 pass; the K = 48 config is now rejected at
+  derivation.
+- Unit lane and characterization pass; coverage-unit floor and per-file
+  ratchet pass locally.
+```
+fix(hipblaslt): scale swizzled K offsets in Stream-K and GSU-off paths
+…
+624e350
+```
+A pre-swizzled operand (SwizzleTensorA/B) stores MI_M (A) or MI_N (B)
+rows interleaved per K block, so a K offset of n elements is n*MI
+elements into the buffer. GSUOn.computeLoadSrd and GSUOn.graIncrements
+already apply that scale; two other paths did not:
+
+- GSUOff.graIncrements advanced the swizzled operand by DepthU*bpe per
+  unroll iteration instead of DepthU*MI*bpe. Persistent kernels
+  (Stream-K, persistent data-parallel) are built with GSU off, so every
+  iteration after the first read the wrong K block. Non-persistent
+  swizzled kernels are built with GSU on and were not affected.
+- StreamK computeLoadSrdCommon/graAddressesCommon placed a workgroup
+  that starts mid-tile (StreamKLocalStart > 0) at start*DepthU elements
+  instead of start*DepthU*MI.
+
+Changes:
+- Both fixes are needed: with only the increment fix, persistent kernels
+  whose tiles are all whole pass, but forced partial tiles still fail.
+- The scale is a no-op for non-swizzled tensors, so their code is
+  unchanged.
+
+Testing:
+- gfx1151, m=2048 n=551 k=6144 bf16 TN with --swizzleA, LDS-staged
+  SwizzleTensorA MT64x96x64 with StreamK=3 (SIA1/SIA3, 1LDSBuffer on/off,
+  PGR1/2, fixup tree reduction, forced DP-only): before, norm_error 1.024
+  on every variant; after, all pass the hipblaslt-bench -v check, plus
+  the K-remainder sweep for every K the swizzle layout supports.
+- Forced partial tiles (TENSILE_PERSISTENT_FIXED_GRID=7/37/100) pass
+  with both fixes and fail (norm_error 0.11-0.45) with only the
+  increment fix.
+- Disassembly is unchanged for non-swizzled Stream-K kernels, non-persistent
+  swizzled kernels and the stock kernels checked.
+- Tensile unit lane: no new failures (the 6 gfx1250 test_arch_steppings
+  failures also occur on the base commit).
+```
+test(hipblaslt): skip swizzle_lds_gfx11 on gfx1250-strict
+…
+620fbcf
+```
+The gfx1250-strict runner reports its own arch mark, so skip-gfx1250
+alone does not exclude it; the gfx11-only config then yields 0 valid
+solutions and fails. Match the marks of swizzle_gfx11.yaml.
+```
+Merge remote-tracking branch 'origin/develop' into users/mgehre/hipbl…
+…
+5e8eb51
+```
+…aslt-swizzle-lds-staging
+
+# Conflicts:
+#	projects/hipblaslt/tensilelite/tensilelite/KernelWriter.py
+#	projects/hipblaslt/tensilelite/tensilelite/KernelWriterAssembly.py
+```
+github-actions
+Bot
+commented
+Nov 24, 2026
+Copy link
+Copy Markdown
+Contributor
+This pull request has been inactive for 25 days and will be marked as stale.
+If you would like to keep this PR open, please:
+Add new commits
+Add a comment explaining why it should remain open
+This PR will be automatically closed in 5 days if no further activity occurs.
+github-actions
+Bot
+added
+the
+Stale
+PR has no activity for 25+ days
+label
+Nov 24, 2026
+github-actions
+Bot
+commented
+Nov 29, 2026
+Copy link
+Copy Markdown
+Contributor
+This pull request has been automatically closed due to inactivity (30 days with no updates).
+If you'd like to continue working on this, feel free to reopen the PR or create a new one.
+github-actions
+Bot
+closed this
+Nov 29, 2026
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+ci:hipsparselt-fast
+organization: ROCm
+project: hipblaslt
+project: hipsparselt
+Stale
+PR has no activity for 25+ days
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

@@ -1,0 +1,318 @@
+Summary Implement genuine pipeline parallelism for multi-GPU serving in colibri: when a model is split across multiple GPUs, independent requests should be scheduled so that the GPUs are busy at the same time, rather than one card idling...
+
+Genuine pipeline parallelism: overlap concurrent requests across multiple GPUs · Issue #1 · ggeorgovassilis/colibri · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+This repository was archived by the owner on Oct 31, 2026. It is now read-only.
+This repository was archived by the owner on Oct 31, 2026. It is now read-only.
+Genuine pipeline parallelism: overlap concurrent requests across multiple GPUs #1
+Copy link
+Copy link
+Open
+Open
+Genuine pipeline parallelism: overlap concurrent requests across multiple GPUs#1
+Copy link
+Description
+ggeorgovassilis
+opened on Oct 22, 2026
+Issue body actions
+Summary
+Implement genuine pipeline parallelism for multi-GPU serving in colibri: when a model is split across multiple GPUs, independent requests should be scheduled so that the GPUs are busy at the same time, rather than one card idling while another works.
+Motivation
+colibri already has the spatial half of multi-GPU support:
+QT_HOME=layer assigns each layer's experts to a single card and splits the layers across cards (so each card holds a pipeline stage).
+serve_mux / KV_SLOTS batches several concurrent conversations together.
+What is missing is the temporal overlap: today the mux drives every active conversation through the layer stack synchronously, so at any instant only one card's stage is actually computing. On a host with multiple GPUs (e.g. rig1's 2× Tesla P100), this means one GPU sits idle while the other runs — aggregate GPU utilisation stays flat and there is no throughput gain from the second card.
+JustVugg described the same gap upstream (JustVugg#2048): "nothing runs different requests on different cards."
+The goal is to let independent requests advance through different pipeline stages at the same time, so that with a model split over k GPUs, k concurrent requests can be served with little or no throughput penalty per request.
+Acceptance criteria
+On rig1 (2× Tesla P100), with a colibri modelfile split across both cards:
+Concurrent GPU utilisation — submitting ≥2 concurrent requests keeps both P100s computing at the same time (visible via nvidia-smi/DCGM), rather than alternating idle/busy on a single card.
+Throughput scaling — aggregate tokens/second for k concurrent requests is materially higher than serving those k requests one-at-a-time on the same two cards, approaching (single-card throughput × number of cards), i.e. no serious throughput impact per request.
+Correctness — each request's output matches the serialised (single-request) reference for the same prompt and sampling parameters; pipelining must not change model output.
+No latency cliff — per-request time-to-first-token and inter-token latency must not regress unacceptably relative to the serialised baseline.
+Covered by tests — the behaviour is exercised by automated tests (unit and/or the existing GPU benchmark fixtures), including a test that asserts both cards are used concurrently.
+This issue is scoped to motivation and acceptance criteria only; the design/implementation is intentionally deferred to a follow-up.
+Development environment (operational notes)
+Repositories and where things live
+Engine source — fork ggeorgovassilis/colibri (upstream JustVugg/colibri). Local checkout /home/george/workspace/colibri (branch dev); the checkout that gets built and served on the GPU host is rig1:~/colibri (also dev).
+Infra / deployment — ggeorgovassilis/rig1. The build/serve scripts, Dockerfiles, colibri.env, and source patches live in its colibri/ subdir. Local checkout /home/george/workspace/rig1 (main); on the GPU host it is checked out at rig1:~/llamacpp (main). The deployment repo points at the engine source via COLIBRI_SRC; it never copies it.
+rig1 (the GPU host)
+SSH: george@rig1.fritz.box
+Hardware: 2× Tesla P100-PCIE-16GB (compute capability 6.0 = sm_60), CUDA/Vulkan device indices 0 and 1; 2× Xeon E5-2697 v2, 125 GB RAM.
+Source checkouts: ~/colibri (engine), ~/llamacpp (rig1 infra repo).
+Runtime dir: ~/colibri-serve/ — symlinks into ~/llamacpp/colibri/ scripts plus logs/heat cache.
+Models: /mnt/LLM1/models/colibri (also reachable via ~/llamacpp/models/colibri):
+qwen36_i4_gs64 — Qwen3.6-35B-A3B, ~22 GB, the real serve model.
+glm_bench_medium — ~1.2 GB benchmark fixture.
+Building the container images
+```
+cd ~/llamacpp
+git pull                        # keep deployment scripts current (see caveat below)
+./colibri/build-images.sh       # builds colibri:<version>-cuda11.8 (+ vulkan variant)
+```
+build-images.sh derives the version from the git tag in ~/colibri (git describe --tags, currently v2.0.0) and tags colibri:2.0.0-cuda11.8 / colibri:cuda11.8 (floating), plus the Vulkan equivalents. Build networking uses --network=host (the systemd-resolved stub 127.0.0.53 is unreachable from BuildKit's default sandbox).
+Building the engine binary
+```
+./colibri/build_qwen36.sh       # make qwen36 CUDA=1 CUDA_ARCH=sm_60 (P100) in the CUDA image
+./colibri/build_glm.sh          # the glm benchmark fixture
+```
+These docker run --gpus device=<COLIBRI_GPU_HOST> the toolchain image, mount ~/colibri at /src, and compile c/qwen36 (resp. the glm binary) in place. CUDA_ARCH must be sm_60 for the P100 — a sm_61 build will not run (no SASS compatibility).
+Serving
+```
+./colibri/serve_qwen36.sh       # detached container, OpenAI-compatible API on COLIBRI_PORT (8000)
+./colibri/serve_qwen36_kv16.sh
+./colibri/serve_qwen36_vulkan.sh
+```
+serve_qwen36.sh re-applies the committed source patches (apply-patches.sh) before launching, mounts ~/colibri at /src, the model dir at /models, and ~/colibri-serve at /results. Every knob (paths, GPU index, port, model, context, KV quant, placement, batching) lives in colibri/colibri.env — the single source of host config, sourced by both build and serve scripts. Host-specific overrides load from colibri.env.<hostname -s> (e.g. colibri.env.frankenrig for the P106-100 pool).
+Source patches (the one coupling point)
+~/llamacpp/colibri/patches/ holds two small diffs re-applied idempotently on top of ~/colibri:
+idot-ssse3.patch → c/idot.h
+openai_server-token-metrics.patch → c/openai_server.py
+They fail loudly if upstream moves the patched code. Neither touches c/qwen36.c / c/qwen36_tier.c, so they don't collide with this feature's work.
+Caveats to clear before starting
+rig1 deployment checkout is stale: the sm_60 build-arch fix and the P40→P100 renames are now committed and pushed (f434039, 2190e0b on origin/main). rig1's ~/llamacpp is still behind origin/main (missing build_glm.sh, benchmark_fixture.sh, colibri.env.frankenrig, and the sm_60 fix) — run git pull there before building so the scripts target the P100 (sm_60) correctly.
+Version pinning: colibri.env pins COLIBRI_IMAGE=colibri:2.0.0-cuda11.8. New engine code needs the version tag in ~/colibri bumped, the image rebuilt, and COLIBRI_IMAGE updated — otherwise rig1 keeps serving the old binary.
+Next step: analysis and PoC scope
+Design and implementation remain deferred. The immediate deliverable is narrower:
+Analysis — trace the current request-scheduling path (serve_mux / KV_SLOTS in c/qwen36.c, and the layer→card stage assignment in c/qwen36_tier.c) to pin down where execution serialises across cards and what the smallest change surface is that would let two requests advance through different pipeline stages concurrently. Identify any correctness hazards (shared state, KV-cache ownership, per-card queues) that temporal overlap would touch.
+PoC scope — from that analysis, define a minimal proof of concept: the smallest code change plus a test harness (using the existing glm_bench_medium fixture and/or qwen36_i4_gs64 on the 2× P100) that demonstrates acceptance criteria Genuine pipeline parallelism: overlap concurrent requests across multiple GPUs #1/Direction A: 2-stage pipeline PoC for #1 (overlap 2 requests across 2 GPUs) #2 — two concurrent requests keeping both cards busy — without committing to the full design.
+The PoC must be tight enough to build and run on rig1 against the current dev checkout, and verifiable against the acceptance criteria above.
+Activity
+ggeorgovassilis commented on Oct 22, 2026
+ggeorgovassilis
+on Oct 22, 2026
+OwnerAuthor
+More actions
+Architecture analysis for #1 (pipeline parallelism)
+Analysis of the current engine to inform the design of "genuine pipeline parallelism" across multiple GPUs. All line numbers refer to the dev branch of ggeorgovassilis/colibri.
+1. Relevant architecture and components
+The relevant engine is the Qwen3.6 ("Phase-2") engine, which is a hybrid attention + Gated DeltaNet model (some layers are attention, most are linear-recurrent DeltaNet).
+c/qwen36.c — the main engine:
+model load and structure construction (main, model_init/model_init_range, ensure_kv),
+the per-layer forward loop (layers_forward_control → layers_forward_range),
+MoE routing and expert dispatch (moe/moe_ex),
+attention (attention) and DeltaNet (deltanet),
+the serve protocol (serve_loop, serve_mux, serve_one).
+c/qwen36_tier.c / c/qwen36_tier.h — the CUDA VRAM expert tier: residency slots, the background uploader, qt_issue/qt_take, and the layer→device placement that already implements the spatial half of pipeline parallelism.
+c/qwen36_chain.h / c/qwen36_cuda_chain.h — optional "dense chain" that keeps the whole dense stack (residual stream, KV mirror, DeltaNet state) resident on one device, crossing per layer only normalized rows + router logits.
+c/backend_cuda.cu — the CUDA backend primitives (coli_cuda_expert_group_issue/take, dense matmul, lm_head).
+c/openai_server.py — the OpenAI-compatible front-end; it owns KV_SLOTS/cache_slot hashing and drives the engine over stdin/stdout.
+2. Model loading and structure construction
+Dense weights & per-layer structures — model_init → model_init_range:
+loads config.json/qwen36_meta.json (or GGUF), quantizes the dense trunk to int8 during load, and builds m->L[i] per layer (layernorms, router gate, optional gate_bias, shared expert, attention/DeltaNet projection matrices).
+m->embed, m->lm_head, m->final_norm are loaded once.
+a RAM expert cache m->cache[n_layers] of LCache/Slot entries holds the routed experts; each Slot has int8 or packed-int4 buffers (slot_ensure_allocated, load_expert_merged). Experts are fetched on demand via expert_get/expert_hold with an LRU (cache_hide/cache_publish).
+KV / recurrent state — ensure_kv:
+m->K[n_layers], m->V[n_layers] as [kv_heads * max_t * head_dim] rows (attention layers only), plus attn_sc score rows and the kv_prefix reuse record.
+DeltaNet layers keep m->DN_rec[n_layers] (recurrent state) and m->DN_conv[n_layers] (convolution ring) instead of K/V.
+Multiplexed-serve state — q36_mux_alloc: for KV_SLOTS>1, each conversation gets its own Q36Seq (its own K/V/DN_rec/DN_conv/kv_prefix/mpos), parked in g_q36_mux_seq[]. The Model holds one conversation's state at a time and q36_seq_swap trades it for another.
+Tier structures — qt_init:
+reads COLI_GPUS (default: first two devices), probes per-device free memory and the CUDA_EXPERT_GB budget,
+allocates G.slot[nl*ne] (per-expert residency/heat/queued/planned),
+builds the placement — see §4 — and
+allocates the per-device input replicas G.is_x and the single-thread issue state G.is_cnt[]/G.is_k[][], then spawns the uploader thread G.th.
+3. How prompts are processed and responses produced
+The engine speaks a stdin/stdout wire protocol (see docs/serve_protocol.md): READY/CAPS/STAT at boot, then per request SUBMIT → ACCEPT → streamed DATA tokens → DONE/ERROR, with PROF timing lines. openai_server.py is the adapter that translates OpenAI requests into this protocol and manages KV_SLOTS.
+Single-slot path: serve_one — q36_serve_start tokenizes the prompt, checks the context budget, reuses any matching kv_prefix, and runs the prefill (the first forward). Then a loop samples (serve_sample), steps one token, decodes bytes (decode_id_to_bytes/utf8_drain), streams DATA, detects EOS via serve_eos_ids, and finishes with PROF/DONE.
+Multi-slot path: serve_mux — one Q36MuxReq rq[] per slot; each iteration samples one next token per active request (q36_mux_pick) and then runs one batched forward over all S active rows (q36_step_rows).
+A forward pass is the loop in layers_forward_control: per layer rmsnorm → attention|deltanet → residual → rmsnorm → moe → residual. moe/moe_ex computes router logits → softmax → top-K → dispatch to the routed experts (plus the shared expert). The final step applies final_norm and lm_head to the last-layer hidden states to produce logits.
+4. Observations relevant to designing the solution
+The spatial half already exists; the temporal half is the gap. With QT_HOME=layer (home2, assignment at qwen36_tier.c:886), every expert of layer l — and that layer's dense trunk — is placed on a single card, so the cards are pipeline stages. Card weighting comes from a 64 MB int8 GEMV probe, and QT_LAYER_SPLIT=<n> manually sets the 2-card split. What is missing is overlap in time: the mux does not feed stage k the next request while stage k-1 is still computing.
+The serialization point is q36_step_rows → layers_forward_range(m, x, S, 0, 0, c->n_layers, 1, NULL). All S active conversations are advanced through layer 0 … n_layers−1 in one synchronous pass, so only one card computes at a time even under QT_HOME=layer. A pipeline would instead overlap: while card A runs layer range [l0,l1) on conversation i's batch, card B runs [l1,l2) on the previous conversation's batch.
+Per-conversation state is already cleanly separated (Q36Seq per slot). This is the main thing working in our favor: attaching a distinct conversation to each pipeline stage should not require re-plumbing K/V/DeltaNet ownership, only the scheduling of which Q36Seq/Q36Row is at which stage at which time.
+The routed experts are dispatched per-token, not per-batch. moe_ex loops over rows and calls qt_issue/qt_take per token, while only the dense trunk is batched (qtd/qtd_batch). This granularity matters when choosing a pipeline "quantum".
+The tier's shared state assumes a single decode thread. G in qwen36_tier.c is process-global, and qt_issue/qt_take use single-instance G.is_cnt[], G.is_k[][], G.is_x, guarded by G.issue_open — explicitly commented as "issue state of the (single) decode thread". Two overlapping requests' expert groups would clobber each other. Any temporal overlap must make the issue state per-stage/per-pipeline-slot (or serialize the GPU work per device with explicit streams/events).
+qt_take is a synchronous drain of every device (coli_cuda_expert_group_take), and there is currently no per-stage CUDA stream/event graph across layers. The natural implementation surface for overlap is per-device streams plus making qt_issue/qt_take stream-aware.
+The dense chain is a useful reference design. qwen36_chain.h/qwen36_cuda_chain.h already keep residual + KV mirror + DeltaNet state on-device and hand off per-layer, which is close to what a per-stage residency would need. Note it is currently declined under KV_SLOTS>1 (Vulkan) and under the CUDA expert tier/qpack.
+Preserve the bit-determinism invariant. q36_step_rows documents that CPU kernels give a row the same bits regardless of S. A pipeline that runs each stage with S=1 must keep this property (each conversation should get exactly the logits it would alone).
+Environment. rig1 is 2× Tesla P100 (sm_60); deployment repo ggeorgovassilis/rig1 carries patches (idot-ssse3.patch, openai_server-token-metrics.patch) that do not touch qwen36.c/qwen36_tier.c, and images are pinned via COLIBRI_IMAGE.
+ggeorgovassilis commented on Oct 22, 2026
+ggeorgovassilis
+on Oct 22, 2026
+OwnerAuthor
+More actions
+Progress report — 2×P100 baseline recorded + corrected pipeline assumption
+Baseline (task 0) is now recorded. Config: rig1, 2× Tesla P100-PCIE-16GB (PCH PCIe 2.0 ×4), qwen36_i4_gs64 (Qwen3.6-35B-A3B: 40 layers, 256 experts/layer, top-8), QT_HOME=layer, CUDA_EXPERT_GB=13, greedy decoding (temperature 0), 128 max-tokens, 4-prompt closed-loop workload via benchmark_http_serving.py.
+Placement. The 40 layers split 27/13 across dev0/dev1, and the routed experts are resident on both cards (11.9 GB + 5.9 GB). The dense trunk was withdrawn to the CPU: the tier's probe measured the P100 int8 GEMV at 0.77 ms vs 0.16 ms on the host CPU, so the residual/KV/DeltaNet path stays off-device on this particular rig.
+Concurrency sweep (aggregate completion throughput, greedy):
+concurrency
+tok/s
+TTFT p50
+TTFT p95
+completion p95
+1
+20.71
+0.59 s
+0.69 s
+6.35 s
+2
+20.94
+6.67 s
+6.77 s
+12.32 s
+4
+20.95
+18.77 s
+18.97 s
+24.48 s
+8
+20.91
+19.08 s
+43.42 s
+48.97 s
+What it shows
+Throughput is flat at ~20.9 tok/s from C1 → C8 — no scaling with concurrency. That is the serialisation bottleneck from Genuine pipeline parallelism: overlap concurrent requests across multiple GPUs #1 made measurable: serve_mux → q36_step_rows runs one synchronous forward over all rows, and moe_ex drains every device synchronously (qt_issue/qt_take).
+Latency scales roughly linearly with concurrency (queueing), as expected when requests are serialised.
+Both GPUs are nearly idle under load — dev0 ≤ 18 % util, dev1 ≤ 4 % util, ~14 GB VRAM free — despite experts resident on both. The CPU orchestration between devices, not GPU compute or VRAM, is the limiter. That headroom is exactly what the pipeline can exploit.
+Corrected assumption (model size vs. hardware ratio). The pipeline's net-throughput win assumes the model (dense trunk + experts) fits in the GPU pool. Here it mostly does not: the dense trunk stays on CPU, and at high concurrency / long context the extra KV and activation state will shrink what stays resident — so the bar for a clean win is "model fits the pool plus concurrency overhead". At this benchmark's scale (short generations, ≤ 8 concurrent) VRAM is not binding: the experts fit with ~14 GB to spare, so the measured bottleneck is serialisation, not capacity. This distinction belongs in each direction's caveats.
+Decision. Continue with Qwen3.6-35B-A3B rather than re-staging a lighter model: the engine is already rebuilt for it, and the baseline is recorded against it — switching now would invalidate the baseline. Qwen3-Coder-30B-A3B (~18 GB int4) is the lighter fallback if we later want to demonstrate the "fully resident" case cleanly; it is the smallest CUDA-capable checkpoint that is too big for one P100 and fits two.
+Artifacts on rig1: ~/colibri-serve/baseline-2xp100/{serve.sh,sweep.sh,workload.jsonl,c{1,2,4,8}.json,gpu_util.log}.
+ggeorgovassilis commented on Oct 22, 2026
+ggeorgovassilis
+on Oct 22, 2026
+OwnerAuthor
+More actions
+Progress report — M0 implementation: CUDA segment adapter (trunk-only range chain)
+Scope (PoC = functionality, correctness, observability — not speed). M0 makes the Qwen3.6 Segment adapter accept a CUDA backend and bind a layer range to one device, validated by a chained-range identity oracle (full engine vs. two chained segments on device 0). This is the smallest building block the real pipeline (#1) needs: a layer range that can run on a device and hand its activations/state to the next range.
+What landed
+e2e647e8 M0a — CUDA Segment build path + qwen36 registration gate (test_segment_cuda_registration).
+34b01ddf M0c — range-aware dense chain executor (q36cc_setup_range), so the existing dense chain can cover an arbitrary [layer_begin, layer_end) instead of the whole model.
+M0b + M0d (in the working tree, compiling clean on rig1, not yet committed):
+model_init_range gains a dense_i8 parameter; the CUDA segment loads its dense trunk as int8 (the chain's kernels read w->q), while CPU segments stay f32 to preserve their exact numerics.
+qwen36_segment_cuda_setup: offers/places the trunk on device 0 (COLI_GPUS=0), initialises the tier trunk-only (expert_is_int4 = -1), fuses the DeltaNet qkv∥z projections, then q36cc_setup_range(m, 1, begin, end).
+qwen36_segment_session_run: routes to q36cc_forward + q36cc_sync_one when the chain is up, falling back to the CPU range path (and rebuilding-free) on device loss.
+engine_destroy: tears the chain down (q36cc_free_own + plain arrays) without touching tier-owned tensors.
+Key resolution that unblocked M0. A trunk-only CUDA segment still computes routed MoE correctly: the segment model allocates its per-layer expert slot cache unconditionally, so expert_get lazy-loads the routed experts from the snapshot exactly as the CPU path does; the chain runs the gate router on-device and calls the host's moe_ex(..., routed_only=1) for the experts. No expert residency in VRAM is required for correctness.
+Build state. make segment-cuda CUDA=1 CUDA_ARCH=sm_60 and make qwen36 CUDA=1 CUDA_ARCH=sm_60 both compile clean in the colibri:2.0.0-cuda11.8 image on rig1; the registration link gate passes.
+Next. Run the CUDA identity oracle (full vs. chained ranges, device 0, int8 tolerances), then commit M0b/M0d.
+ggeorgovassilis commented on Oct 22, 2026
+ggeorgovassilis
+on Oct 22, 2026
+OwnerAuthor
+More actions
+ggeorgovassilis commented on Oct 22, 2026
+ggeorgovassilis
+on Oct 22, 2026
+OwnerAuthor
+More actions
+Progress report — M1a: in-process 2-stage pipeline driver (verified)
+Scope (PoC = functionality, correctness, observability — not speed). M1a is the in-process pipeline driver: it drives greedy decode through a 2-stage Segment chain edge → [0,split) → [split,n) → edge and proves it emits the same token stream as the single full-range chain edge → [0,n) → edge. This is the in-process reference that a later distributed/multi-device driver reimplements over the wire; throughput is deliberately not measured here.
+What landed (commit 15d29ab6, branch segment-cuda-m0)
+c/tests/test_pipeline_real.c — the driver. Opens the full-range engine and a 2-stage chain, runs greedy decode through both, and asserts token-by-token equality. When a reference JSON is supplied it also cross-checks the full-range chain against the independent torch oracle (prompt_ids / full_ids), mirroring test_edge_adapters_real.c. It exercises snapshot/restore across the stage boundary and validates Segment/Edge activation identity (state dtype/width/schema + numeric class) for every stage.
+Makefile: CPU (tests/test_pipeline_real) and CUDA (tests/test_pipeline_cuda_real) build targets, plus .PHONY pipeline-real (tiny fixture + oracle) and .PHONY pipeline-cuda-real (real model on rig1).
+.gitignore: ignore the scratch .venv-tiny/ used to regenerate the oracle locally.
+Verification (two independent paths, both green)
+rig1, real Qwen3.6-35B-A3B (CPU backend): qwen36 edge -> 2-stage Segment -> edge: 3 tokens ok (split 20/40) — byte-identical tokens between the 2-stage chain and the full 40-layer chain on the actual checkpoint. No torch/oracle needed.
+Local tiny fixture (oracle path): qwen36 edge -> 2-stage Segment -> edge: 3 tokens ok (split 4/8, oracle checked) — the 2-stage chain also matches the independent torch-generated oracle, exercising the ref.json code path.
+Why this matters for #1. A genuine pipeline is a chain of segments where each stage consumes the previous stage's activations + session state. M1a proves the in-process mechanics are correct end-to-end: the stage boundary is transparent, session state (attention KV + DeltaNet rec + conv, indexed by absolute layer) survives the split, and the final-norm/lm_head live once in the edge engine. The next step (M1b/M2) is to make each stage observably independent (per-stage timing/device placement) and then move the boundary across devices.
+Not yet exercised. pipeline-cuda-real is wired and the build target exists, but the CUDA link path hasn't been run — the M0 oracle (full vs. chained ranges on device 0) is the prior gate for that; M1a's CUDA run will follow on rig1 once the device-placement stage is in place.
+ggeorgovassilis commented on Oct 23, 2026
+ggeorgovassilis
+on Oct 23, 2026
+OwnerAuthor
+More actions
+Status update — the pipeline is CPU-bound, not GPU-bound
+The problem
+The pipeline_serve_cuda 2-stage pipeline is too slow, and the telemetry confirms the CPU is the bottleneck, not the GPUs.
+Measured on rig1 (2× Tesla P100, qwen36_i4_gs64, 40 layers split [0,20) + [20,40), QT_HOME=layer QT_LAYER_SPLIT=20 KV_SLOTS=4), pulled live from /metrics, /health and docker stats:
+Metric
+Value
+Time to first token
+~18.3 s (first_output_seconds 73.2 s ÷ 4)
+Time per request
+~40.5 s (slot_duration_seconds 162 s ÷ 4)
+Container CPU
+~1559 % (system load ~30)
+GPU utilisation
+0–4 %
+VRAM per card
+~6 GB (987 MiB idle → 6.3 GB under load)
+Even a trivial prompt ("2+2", "count to twenty") takes ~18 s to the first byte and ~40 s total while both GPUs sit essentially idle. Concurrency doesn't help: the two stages time-slice the same oversubscribed CPU cores rather than overlapping on separate devices.
+Root cause
+The segment pipeline is trunk-only by design. qwen36_segment_cuda_setup calls qt_init(..., expert_is_int4 = -1), which sets G_trunk_only = 1: only the dense trunk (~10–15 % of the FLOPs) runs on the GPU, and the 256 routed experts (topk 8 — the bulk of a 35B MoE) are forced onto the CPU. The native qwen36 binary instead calls qt_init(..., expert_is_int4) and stages the int4 experts into VRAM.
+What I propose we try
+Run the native qwen36 binary (./coli serve --model /models/colibri/qwen36_i4_gs64 --gpu 0,1, i.e. rig1/run.sh) instead of the pipeline, as a like-for-like A/B on a second port (8001). The int4 experts (~17 GB total) fit across the 2× 16 GB P100s via QT_HOME=layer, so the tier should upload ~90 % of them to VRAM versus ~0 % today. Expected: VRAM ~14 GB/card, high GPU util, and TTFT/latency down by an order of magnitude.
+If that holds, the decision is:
+Adopt the native binary for serving (immediate win), or
+Extend the segment's CUDA chain to run routed experts on-device (qt_issue/qt_take) instead of the trunk-only q36cc_setup_range — a much larger change.
+The A/B also tells us whether the pipeline's 2-stage overlap is worth pursuing at all, or whether per-layer expert residency on the native path already satisfies the concurrency goals of this issue.
+ggeorgovassilis commented on Oct 23, 2026
+ggeorgovassilis
+on Oct 23, 2026
+OwnerAuthor
+More actions
+Status update — native qwen36 A/B run: measurement harness is in, temporal overlap is still absent
+What changed since the last update
+Ran the native qwen36 binary (rig1/run.sh, i.e. ./coli serve --model qwen36_i4_gs64 --gpu 0,1) as the like-for-like A/B proposed above, with the tier forced to keep trunk AND experts on the device:
+Env
+Value
+Effect
+CUDA_EXPERT_GB
+14
+numeric budget → experts stay in VRAM (the auto-placer otherwise withdraws them: a single int8 GEMV measures slower on a P100 than on CPU)
+COLI_TRUNK_PROBE
+0
+skip the single-GEMV probe → dense trunk stays on the device
+COLI_TIMERS
+1
+per-phase wall-clock breakdown (prints on request completion)
+KV_SLOTS
+4
+concurrency, matching the pipeline baseline
+The result: all 10,240 experts (~1.80 MB each) warmstart into VRAM (10240 in VRAM -- 65.2 s), plus the dense trunk on-device — lm_head 0.47 GB, 30 DeltaNet projections 0.70 GB, 190 trunk matrices 0.61 GB. This fixes the trunk-only problem: the native path stages routed experts in VRAM, where the segment pipeline did not.
+rig1/run.sh is now the single experiment launcher with every knob env-overridable, and the container is pinned to the name colibri so it is manageable with plain docker logs/stop colibri.
+Two findings the A/B surfaced
+1. The fused dense chain is mutually exclusive with concurrency. Startup logs:
+KV_SLOTS = 1 → [chain] qwen36: the shared expert's gate of layer 1 sits on device 0, the chain's matrices on 1; the chain stays off (placement mismatch).
+KV_SLOTS = 4 → [chain] qwen36: KV_SLOTS > 1 keeps one state per conversation on the host; the chain stays off.
+So the fused chain (attention + DeltaNet + shared-expert in one CUDA pass) can only run at KV_SLOTS = 1, which serialises admission (the first run showed capacity=1 → 429s + timeouts). At KV_SLOTS = 4 concurrency works, but the dense trunk falls back to the per-matrix CPU path. This is a hard constraint in qwen36_cuda_chain.h, not a config error.
+2. The three observed utilisation phases map to exactly this structure, on a ~17k-token prompt:
+Phase
+Observation
+Cause
+1
+CPU ~100 %, one GPU
+prefill: single-threaded router + expert GEMM on the current layer's home card
+2
+CPU ~2000 %, no GPU
+the unfused dense trunk running per-matrix across ~20 threads (chain off)
+3
+CPU ~600 %, GPUs alternating
+decode: router on CPU, expert GEMM hopping dev 0 ↔ dev 1 per layer
+Where we are against the goal
+The temporal overlap still does not exist. Live, with two concurrent requests (active = 2):
+```
+GPU 0   0 %  util
+GPU 1   90 % util
+colibri_scheduler_completed_total 0
+```
+Two requests in flight, one card idle — the exact anti-goal of this issue. KV_SLOTS=4 yields concurrency of admission, not concurrency of compute: the mux still drives conversations through the layer stack synchronously, so only one card's stage computes at a time. All five acceptance criteria remain failing (no concurrent util, no throughput numbers yet — completed_total = 0, no correctness comparison, no latency numbers — histograms empty, no overlap test).
+Conclusion so far
+We have defined, reproduced, and instrumented the problem (motivation + acceptance criteria), but the feature itself — genuine temporal pipeline overlap — is not implemented; this is the deliberately-deferred design/implementation half of the issue. The native path is now a correct, measurable baseline (trunk + experts in VRAM), but it exhibits the same alternating single-card utilisation as the pipeline, confirming the gap is in the mux's synchronous scheduling, not in expert residency.
+Suggested next step
+The single most valuable move is a working overlap loop: drive two conversations so stage0 decodes request A's token $t{+}1$ while stage1 decodes request B's token $t$, proven by an nvidia-smi trace with both cards >0 % simultaneously. M1a already proved the 2-stage mechanics are correct in-process; the missing piece is making each stage's device execution independent and interleaving them across stages.
+Sign up for free to join this conversation on GitHub. Already have an account? Sign in to comment
+Metadata
+Metadata
+Assignees
+No one assigned
+Labels
+No labels
+No labels
+Type
+No type
+Projects
+No projects
+Milestone
+No milestone
+Relationships
+None yet
+Development
+No branches or pull requests
+Issue actions
+Open in GitHub Copilot app
+You can’t perform that action at this time.

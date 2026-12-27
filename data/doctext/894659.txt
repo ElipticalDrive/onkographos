@@ -1,0 +1,3477 @@
+# SdfBox
+
+## Overview
+
+This is an implementation of a Raytracer on adaptively sampled distance fields.
+It relies heavily on the very nice abstraction layer of [Veldrid](https://veldrid.dev/).
+
+## Use
+
+Although adding additional compatibility should be pretty easy, I can currently only support Windows w/ DirectX11.
+Besides Veldrid, the build relies on the Microsoft Guidelines Support Library.
+
+The executable takes a path to a custom .asdf or .ply file<sup>1</sup>, generating an .asdf file from the latter.
+
+Once loaded, the model should be displayed, and you can move the camera using Click+Drag / W,A,S,D,Shift,Ctrl.
+
+<sup>1</sup>the ply parser is highly crappy and assumes the vertices are the first block in the file;
+this is true for the files outputted by MeshLab, but not necessarily for yours.
+
+## Plans
+
+- Add support for modeling, as efficient space carving is one of the main benefits of distance fields.
+
+- Extend the capabilities to full path tracing
+
+## Main References
+
+Sarah F. Frisken et al.: Adaptively sampled distance fields: A general representation of shape for computer graphics
+
+Jakob A. Bærentzen and Henrik Aanæs: Signed distance computation using the angle weighted pseudonormal
+
+Thiago Bastos and Waldemar Celes: Gpu-Accelerated Adaptively Sampled Distance Fields
+
+### SdfBox/GpuGenerator.cs
+```
+﻿
+using System.Collections.Generic;
+using System.Numerics;
+using System.Runtime.InteropServices;
+using Converter;
+using SDFbox;
+using Veldrid;
+
+namespace Generator
+{
+    class ComputedModel : VertexModel
+    {
+        // TODO: Stronger encapsultion
+        ResourceFactory factory;
+        GraphicsDevice device;
+        CommandList commandList;
+        //static DeviceBuffer vertexSBuffer;
+        //static DeviceBuffer resultSBuffer;
+        //static DeviceBuffer infoUBuffer;
+        public ComputeUnit distanceCompute;
+        public DeviceBuffer distanceStaging;
+        public ComputeUnit orientationCompute;
+        public DeviceBuffer orientationStaging;
+        public uint count;
+        const float HalfSqrt3 = 0.866025f;
+
+        public ComputedModel(string file, GraphicsDevice d, CommandList cl, ResourceFactory f) : base(file)
+        {
+            device = d;
+            factory = f;
+            commandList = cl;
+            List<Face> faces = new List<Face>();
+            foreach (var face in RawData.Groups[0].Faces) {
+                for (int i = 0; i < face.Count - 2; i++) {
+                    var a = RawData.Vertices[face[0].VertexIndex-1];
+                    var b = RawData.Vertices[face[i+1].VertexIndex-1];
+                    var c = RawData.Vertices[face[i+2].VertexIndex-1];
+                    faces.Add(new Face(a, b, c));
+                }
+            }
+            count = (uint) RawData.Groups[0].Faces.Count;
+
+            DeviceBuffer vertexSBuffer = Program.MakeBuffer(faces.ToArray(), BufferUsage.StructuredBufferReadOnly);
+            DeviceBuffer infoUBuffer = Program.MakeEmptyBuffer<Vector4>(BufferUsage.UniformBuffer, 1);
+
+            var desc = new ComputeUnit.Description(Program.LoadShader("Distancer", ShaderStages.Compute)) {
+                xGroupSize = 256,
+                yGroupSize = 1,
+                zGroupSize = 1
+            };
+            distanceStaging = Program.MakeEmptyBuffer<float>(BufferUsage.Staging, count);
+            DeviceBuffer resultSBuffer = Program.MakeEmptyBuffer<float>(BufferUsage.StructuredBufferReadWrite, count);
+            desc.AddResource("vertices", ResourceKind.StructuredBufferReadOnly, vertexSBuffer);
+            desc.AddResource("result", ResourceKind.StructuredBufferReadWrite, resultSBuffer);
+            desc.AddResource("info", ResourceKind.UniformBuffer, infoUBuffer);
+            distanceCompute = new ComputeUnit(factory, desc);
+
+            desc = new ComputeUnit.Description(Program.LoadShader("InsideFinder", ShaderStages.Compute)) {
+                xGroupSize = 256,
+                yGroupSize = 1,
+                zGroupSize = 1
+            };
+            orientationStaging = Program.MakeEmptyBuffer<bool>(BufferUsage.Staging, count);
+            DeviceBuffer orientationSBuffer = Program.MakeEmptyBuffer<int>(BufferUsage.StructuredBufferReadWrite, count);
+            desc.AddResource("vertices", ResourceKind.StructuredBufferReadOnly, vertexSBuffer);
+            desc.AddResource("result", ResourceKind.StructuredBufferReadWrite, orientationSBuffer);
+            desc.AddResource("info", ResourceKind.UniformBuffer, infoUBuffer);
+            orientationCompute = new ComputeUnit(factory, desc);
+        }
+
+        /*
+        public override float DistanceAt(Vector3 pos, List<int> possible)
+        {
+            pos = Transform(pos);
+            //unit.UpdateResources(factory, new BindableResource[] { vertexSBuffer, resultSBuffer, infoUBuffer });
+            device.UpdateBuffer(distanceCompute.Buffer("info"), 0, pos);
+            distanceCompute.Update(factory);
+            commandList.Begin();
+            distanceCompute.DispatchSized(commandList, count, 1, 1);
+            commandList.CopyBuffer(distanceCompute.Buffer("result"), 0, distanceStaging, 0, count * sizeof(float));
+            commandList.End();
+            device.SubmitCommands(commandList);
+            device.WaitForIdle();
+
+            var results = device.Map<float>(distanceStaging, MapMode.Read);
+            float bestDistance = float.PositiveInfinity;
+            int flip = 0;
+
+            for (int i = 0; i < count; i++) {
+                bestDistance = Math.Min(bestDistance, Math.Abs(results[i]));
+                if (results[i] < 0)
+                    flip++;
+            }
+            device.Unmap(distanceStaging);
+
+            if (flip % 2 == 1)
+                bestDistance *= -1;
+            return bestDistance / Scale;
+        }
+        private float DistanceAt(Vector3 pos)
+        {
+            return DistanceAt(pos, new List<int>());
+        }
+        //*/
+        public override bool Inside(Vector3 pos, int closest)
+        {
+            device.UpdateBuffer(orientationCompute.Buffer("info"), 0, pos);
+            orientationCompute.Update(factory);
+            commandList.Begin();
+            orientationCompute.DispatchSized(commandList, count, 1, 1);
+            commandList.CopyBuffer(orientationCompute.Buffer("result"), 0, orientationStaging, 0, count * sizeof(float));
+            commandList.End();
+            device.SubmitCommands(commandList);
+            device.WaitForIdle();
+
+            var results = device.Map<int>(orientationStaging, MapMode.Read);
+            int flip = 0;
+            for (int i = 0; i < count; i++) {
+                if (results[i] != 0)
+                    flip++;
+            }
+            device.Unmap(orientationStaging);
+            return flip % 2 == 1;
+        }
+        /*
+        public override List<int> GetPossible(Vector3 pos, float scale, List<int> possible)
+        {
+            return new List<int>();
+        }
+
+        // NOTE: Copied from Model.cs/Model - find bettter solution
+        Octree construct(VertexModel vm, int depth, Vector3 pos)
+        {
+            float scale = (float) Math.Pow(0.5, depth);
+            float[] verts = new float[8];
+            Vector3 center = pos + Vector3.One * 0.5f * scale;
+            float centerValue = DistanceAt(center);
+
+            for (int i = 0; i < 8; i++) {
+                verts[i] = DistanceAt(pos + SdfMath.split(i).Vector * scale);
+            }
+            Octree build = new Octree(verts);
+
+
+            if (Math.Abs(centerValue) < scale * 2 && depth < Model.MaxDepth) { // error(centerValue, build.Vertices, pos) > precision
+                build.Children = new Octree[8];
+                for (int i = 0; i < 8; i++) {
+                    build.Children[i] = construct(vm, depth + 1, pos + SdfMath.split(i).Vector * scale / 2);
+                }
+            }
+
+            return build;
+        }
+        //*/
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 16)]
+    struct Face
+    {
+        Vector4 a;
+        Vector4 b;
+        Vector4 c;
+        public Face(ObjLoader.Loader.Data.VertexData.Vertex a,
+            ObjLoader.Loader.Data.VertexData.Vertex b,
+            ObjLoader.Loader.Data.VertexData.Vertex c)
+        {
+            this.a = new Vector4(a.X, a.Y, a.Z, 0);
+            this.b = new Vector4(b.X, b.Y, b.Z, 0);
+            this.c = new Vector4(c.X, c.Y, c.Z, 0);
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 16, Size = 16)]
+    struct Info
+    {
+        int vertex_amount;
+        float precision;
+        float min_scale;
+        float pad;
+
+        Info(int vM, float p, float sc)
+        {
+            vertex_amount = vM;
+            precision = p;
+            min_scale = sc;
+            pad = 0;
+        }
+
+        public static Info[] MakeInfo(int vertex_amount)
+        {
+            return new Info[] { new Info(vertex_amount, 0.01f, 0.02f) };
+        }
+    }
+}
+```
+
+### SdfBox/Logic.cs
+```
+﻿
+using ImGuiNET;
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Numerics;
+using System.Runtime.InteropServices;
+using System.Text;
+using Veldrid;
+using Veldrid.Sdl2;
+
+namespace SDFbox
+{
+    class Logic
+    {
+        public const int xSize = 720;
+        public const int ySize = 720;
+        public static bool mouseDown = false;
+        public const int GroupSize = 12;
+        public static bool debugGizmos = false;
+        public static bool debugWindow = true;
+        public static string loadPath = "";
+        public static ImGuiConsole console = new ImGuiConsole(80, 64);
+        public static float[] frames = new float[1];
+        public static int desiredFrameCount = 96;
+
+        static float mSpeed = 0.5f;
+        const float tSpeed = 0.1f;
+        public static Info State = new Info() {
+            position = new Vector3(0.5f, 0.5f, 0.1f),
+            light = new Vector3(0f, 0f, 0f),
+            strength = .2f,
+            margin = .0004f,
+            screen_size = new Vector2(xSize, ySize),
+            fov = 1,
+            hidef = 0
+        };
+        public static DrawInfo DrawState {
+            get {
+                return new DrawInfo() { showDebug = debugGizmos };
+            }
+        }
+
+
+        static Vector2 heading = Vector2.Zero;
+        public static Vector2 Heading {
+            get {
+                return heading;
+            }
+            set {
+                heading = value;
+                State.heading = new Float3x3(Matrix4x4.CreateFromYawPitchRoll(heading.Y, heading.X, 0));
+            }
+        }
+        public static Vector2 Look {
+            get {
+                Vector2 degree = heading / (2*(float) Math.PI) * 360;
+                return new Vector2(
+                    (float) Math.Round(((-degree.X + 90) % 360 + 360) % 360, 2),
+                    (float) Math.Round((degree.Y % 360 + 360) % 360, 2));
+            }
+        }
+        public static Vector3 Position {
+            get {
+                return State.position;
+            }
+            set {
+                State.position = value;
+                float furthest = 0;
+                for (int i = 0; i < 8; i++) {
+                    float distance = (SdfMath.split(i).Vector - State.position).LengthSquared();
+                    if (distance > furthest)
+                        furthest = distance;
+                }
+                State.limit = furthest;
+            }
+        }
+        private static Matrix4x4 yawMat {
+            get {
+                return Matrix4x4.CreateFromYawPitchRoll(heading.Y, 0, 0);
+            }
+        }
+
+        private static Dictionary<Key, bool> pressed;
+
+        public static OctData MakeData(string filename)
+        {
+            OctData data;
+
+            filename = AutocompleteFile(filename);
+            string basename = Path.ChangeExtension(filename, null);
+            FileFormat format = FormatOf(filename);
+
+            if (format == FileFormat.ASDF)
+                Trace.WriteLine("Loading from " + filename);
+            var raw = OctData.NativeOctData.Generate(filename, format);
+            data = new OctData(raw);
+            OctData.NativeOctData.Free(raw);
+            //else
+            //    throw new ArgumentException("Invalid " + Path.GetExtension(filename) + "; can only read .obj or .asdf files.");
+
+            State.buffer_size = (uint) data.Length;
+            return data;
+
+            OctData Sample()
+            {
+                var children = new Octree[8];
+                for (int i = 0; i < 8; i++) {
+                    var vals = new float[8];
+                    for (int j = 0; j < 8; j++) {
+                        vals[j] = dist(SdfMath.split(j) + SdfMath.split(i));
+                    }
+                    children[i] = new Octree(vals);
+                }
+                var mainvals = new float[8];
+                for (int i = 0; i < 8; i++) {
+                    mainvals[i] = dist(SdfMath.split(i)*2);
+                }
+                var t = new Octree(children, mainvals);
+
+                return new Model(t).Cast();
+            }
+            float dist(Int3 p) => ((p.Vector - Vector3.One).Length() - 0.6f)*0.5f;
+        }
+        public static FileFormat FormatOf(string filename)
+        {
+            switch (Path.GetExtension(filename)) {
+                case ".asdf":
+                    return FileFormat.ASDF;
+                case ".ply":
+                    return FileFormat.Stanford;
+                case ".obj":
+                    return FileFormat.Wavefront;
+                default:
+                    return (FileFormat) (-1);
+            }
+        }
+        public static string AutocompleteFile(string filename)
+        {
+            if (File.Exists(filename))
+                return filename;
+            else if (File.Exists(filename + ".asdf"))
+                return filename + ".asdf";
+            else if (File.Exists(filename + ".ply"))
+                return filename + ".ply";
+            else if (File.Exists(filename + ".obj"))
+                return filename + ".obj";
+            else
+                return null;
+        }
+        public static bool MustImport(FileFormat f)
+        {
+            return f == FileFormat.Wavefront || f == FileFormat.Stanford;
+        }
+
+        public static Vertex[] ScreenQuads {
+            get {
+                return new Vertex[] {
+                    new Vertex(RgbaFloat.Pink, -1, 1),
+                    new Vertex(RgbaFloat.Pink, 1, 1),
+                    new Vertex(RgbaFloat.Pink, -1, -1),
+                    new Vertex(RgbaFloat.Pink, 1, -1)
+                };
+            }
+        }
+        public static Vertex[] DebugUtils {
+            get {
+                var d = new Vertex[] {
+                    new Vertex(RgbaFloat.Red, 0, 0, 0),
+                    new Vertex(RgbaFloat.Red, .04, 0, 0),
+                    new Vertex(RgbaFloat.Green, 0, 0, 0),
+                    new Vertex(RgbaFloat.Green, 0, .04, 0),
+                    new Vertex(RgbaFloat.Blue, 0, 0, 0),
+                    new Vertex(RgbaFloat.Blue, 0, 0, .04),
+                    /*
+                    new Vertex(RgbaFloat.Red, .96, 1, 1),
+                    new Vertex(RgbaFloat.Red, 1, 1, 1),
+                    new Vertex(RgbaFloat.Green, 1, .96, 1),
+                    new Vertex(RgbaFloat.Green, 1, 1, 1),
+                    new Vertex(RgbaFloat.Blue, 1, 1, .96),
+                    new Vertex(RgbaFloat.Blue, 1, 1, 1)*/
+                };
+                for (int i = 0; i < 6; i++) {
+                    Vector3 p = d[i].Position - State.position - Vector3.UnitY;
+                    p *= new Vector3(1, -1, 1);
+                    Matrix4x4 m;
+                    Matrix4x4.Invert(Matrix4x4.CreateFromYawPitchRoll(heading.Y, heading.X, 0), out m);
+                    p = Vector3.Transform(p, m);
+                    d[i].Position = new Vector3(p.X / p.Z, p.Y / p.Z, Math.Sign(d[i].Position.Z)) + new Vector3(0.5f);
+                }
+                return d;
+            }
+        }
+
+        public static void Init(Sdl2Window window)
+        {
+            ResetKeys();
+            window.KeyDown += KeyDown;
+            window.KeyUp += KeyUp;
+            window.DragDrop += DragDrop;
+            window.MouseWheel += (MouseWheelEventArgs e) => {
+                if (e.WheelDelta > 0 && mSpeed < 1 || e.WheelDelta < 0 && mSpeed > 0.05)
+                    mSpeed += e.WheelDelta * 0.05f;
+            };
+            window.MouseMove += (MouseMoveEventArgs mouseEvent) => {
+                if (mouseEvent.State.IsButtonDown(0) && !ImGui.GetIO().WantCaptureMouse) {
+                    window.SetMousePosition(Program.window.Width / 2, Program.window.Height / 2);
+                    window.CursorVisible = false;
+                    if (mouseDown)
+                        MouseMove(mouseEvent.MousePosition - new Vector2(Program.window.Width / 2, Program.window.Height / 2));
+                } else
+                    window.CursorVisible = true;
+                mouseDown = mouseEvent.State.IsButtonDown(0);
+            };//*/
+        }
+        public static void KeyDown(KeyEvent keyEvent)
+        {
+            if (!ImGui.GetIO().WantCaptureKeyboard) {
+                pressed[keyEvent.Key] = true;
+
+                if (keyEvent.Key == Key.F11)
+                    Program.ToggleFullscreen();
+                else if (keyEvent.Key == Key.Space)
+                    debugWindow = !debugWindow;
+                else if (keyEvent.Key == Key.X)
+                    debugGizmos = !debugGizmos;
+            }
+        }
+        public static void KeyUp(KeyEvent keyEvent)
+        {
+            pressed[keyEvent.Key] = false;
+        }
+        public static void DragDrop(DragDropEvent dropEvent)
+        {
+            loadPath = dropEvent.File;
+        }
+
+        public static void Update(TimeSpan t, InputSnapshot input)
+        {
+            if (desiredFrameCount != frames.Length)
+                frames = new float[desiredFrameCount];
+            float sec = (float) t.TotalSeconds;
+            for (int i = frames.Length - 1; i > 0; i--) {
+                frames[i] = frames[i-1];
+            }
+            frames[0] = sec;
+            float transform = mSpeed * mSpeed * sec;
+            float rotate = tSpeed * sec;
+            
+            if (pressed[Key.Right])
+                Heading += new Vector2(0, rotate);
+            if (pressed[Key.Left])
+                Heading -= new Vector2(0, rotate);
+            if (pressed[Key.Up])
+                Heading += new Vector2(rotate, 0);
+            if (pressed[Key.Down])
+                Heading -= new Vector2(rotate, 0);
+            if (pressed[Key.W] || pressed[Key.Number8])
+                Position += Vector3.Transform(new Vector3(0, 0, 1), yawMat) * transform;
+            if (pressed[Key.S] || pressed[Key.Number2])
+                Position += Vector3.Transform(new Vector3(0, 0, -1), yawMat) * transform;
+            if (pressed[Key.D] || pressed[Key.Number6])
+                Position += Vector3.Transform(new Vector3(1, 0, 0), yawMat) * transform;
+            if (pressed[Key.A] || pressed[Key.Number4])
+                Position += Vector3.Transform(new Vector3(-1, 0, 0), yawMat) * transform;
+            if (pressed[Key.LShift] || pressed[Key.Number9])
+                Position += new Vector3(0, -1, 0) * transform;
+            if (pressed[Key.LControl] || pressed[Key.Number3])
+                Position += new Vector3(0, 1, 0) * transform;
+
+            Program.imGuiRenderer.Update(sec, input);
+        }
+        public static void ResetKeys()
+        {
+            pressed = new Dictionary<Key, bool>();
+            Key[] toCheck = new Key[] {
+                Key.Right, Key.Left, Key.Up, Key.Down,
+                Key.W, Key.S, Key.A, Key.D, Key.LShift, Key.LControl,
+                Key.Number8, Key.Number2, Key.Number6, Key.Number4, Key.Number9, Key.Number3,
+                Key.X, Key.Space
+
+            };
+            foreach (Key k in toCheck) {
+                pressed[k] = false;
+            }
+        }
+
+        public static void MouseMove(Vector2 diff)
+        {
+            Heading += new Vector2(-diff.Y, diff.X) / 512 * 4;
+        }
+
+        public static void MakeGUI(int time)
+        {
+            if (!debugWindow)
+                return;
+            double milliPerFrame = Math.Round(1000.0/time);
+            double area = Program.ScreenSize.X * Program.ScreenSize.Y;
+
+            string nanoPerPixel = (1000000000.0 * SdfMath.Average(frames) / area).ToString("F2");
+            ImGui.StyleColorsClassic();
+
+            if (ImGui.Begin("Debug window ([space] to hide/show)", ImGuiWindowFlags.AlwaysAutoResize)) {
+                
+
+                ImGui.Text($"{Program.ScreenSize.X} x {Program.ScreenSize.Y} px");
+                ImGui.SameLine();
+                if (Program.ScreenSize != new Vector2(720, 720)) {
+                    if (ImGui.Button("Reset")) {
+                        Program.window.WindowState = WindowState.Normal;
+                        Program.ScreenSize = new Vector2(720, 720);
+                        Program.window.WindowState = WindowState.Normal;
+                    }
+                    if (Program.window.WindowState != WindowState.BorderlessFullScreen)
+                        ImGui.SameLine();
+                }
+                if (Program.window.WindowState != WindowState.BorderlessFullScreen)
+                    if (ImGui.Button("Fullscreen [F11]"))
+                        Program.window.WindowState = WindowState.BorderlessFullScreen;
+
+
+                ImGui.Text($"Y-Rotation {Look.Y.ToString().PadLeft(6)}, X-Rotation {Look.X.ToString()}");
+                ImGui.SliderFloat("Light X", ref State.light.X, -1, 2);
+                ImGui.SliderFloat("Light Y", ref State.light.Y, -1, 2);
+                ImGui.SliderFloat("Light Z", ref State.light.Z, -1, 2);
+                ImGui.SliderFloat("Light Intensity", ref State.strength, 0, 1f);
+                ImGui.SliderFloat("FOV", ref State.fov, 0.05f, 1.5f);
+                ImGui.SliderFloat("Movement speed", ref mSpeed, 0.05f, 1f);
+
+                bool submitted = ImGui.InputText("Load File", ref loadPath, 128, ImGuiInputTextFlags.EnterReturnsTrue);
+                string complete = AutocompleteFile(loadPath.Replace('/', '\\'));
+                if (complete != null) {
+                    string buttonText = "Load";
+                    if (MustImport(FormatOf(complete))) {
+                        ImGui.InputInt("Resolution Level", ref Model.MaxDepth);
+                        buttonText = "Import";
+                    }
+                    if (submitted || ImGui.Button(buttonText))
+                        Program.Load(loadPath);
+                }
+                
+                ImGui.Checkbox("Show Debug Gizmos", ref debugGizmos);
+                if (debugGizmos) {
+                    ImGui.PlotLines("", ref frames[0], frames.Length, 0, $"{time} FPS - {nanoPerPixel} nspp", 0, 0.1f, new Vector2(200, 40));
+                    ImGui.DragInt("averaging time", ref desiredFrameCount, 1, 1, 96);
+                    if (ImGui.Button("Reload shader"))
+                        Program.ReloadShader();
+                    if (Program.DebugMode)
+                        console.Render();
+                } else
+                    ImGui.Text($"{time} FPS - {milliPerFrame} mspf - {nanoPerPixel} nspp");
+            }
+        }
+    }
+
+    class ImGuiConsole : TextWriter
+    {
+        public int BufferLength { get; }
+        public int BufferWidth { get; }
+        List<string> lines = new List<string>();
+        StringBuilder builder = new StringBuilder();
+        public override Encoding Encoding => Encoding.UTF8;
+        public ImGuiConsole(int bufferlength, int width)
+        {
+            BufferLength = bufferlength;
+            BufferWidth = width;
+            NewLine = "\n";
+        }
+
+        public void Render()
+        {
+            StringBuilder result = new StringBuilder();
+            foreach (var line in lines) {
+                result.AppendLine(line);
+                //ImGui.Text(line);
+            }
+            result.Append(builder.ToString());
+            string output = result.ToString();
+            ImGui.InputTextMultiline("", ref output, 1024, new Vector2(7*BufferWidth, 128), ImGuiInputTextFlags.ReadOnly);
+        }
+        public override void Write(string value)
+        {
+            foreach (char c in value) {
+                if (c == '\n' || builder.Length >= BufferWidth) {
+                    lines.Add(builder.ToString());
+                    builder.Clear();
+                } else
+                    builder.Append(c);
+            }
+            while (lines.Count > BufferLength)
+                lines.RemoveAt(0);
+        }
+        public override void WriteLine(string value)
+        {
+            Write(value + '\n');
+        }
+    }
+
+    enum FileFormat
+    {
+        ASDF,
+        Stanford,
+        Wavefront
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 16, Size = 112)]
+    struct Info
+    {
+        public Float3x3 heading;
+        public Vector3 position;
+        public float margin;
+        public Vector2 screen_size;
+        public uint buffer_size;
+        public float limit;
+        public Vector3 light;
+        public float strength;
+        public float fov;
+        public int hidef;
+    }
+    [StructLayout(LayoutKind.Sequential, Pack = 16, Size = 16)]
+    struct DrawInfo
+    {
+        public bool showDebug;
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 16, Size = 48)]
+    struct Float3x3
+    {
+        public float m11;
+        public float m12;
+        public float m13;
+        public float x1;
+
+        public float m21;
+        public float m22;
+        public float m23;
+        public float x2;
+
+        public float m31;
+        public float m32;
+        public float m33;
+        public float x3;
+
+        public Float3x3(Matrix4x4 x)
+        {
+            m11 = x.M11;
+            m12 = x.M21;
+            m13 = x.M31;
+
+            m21 = x.M12;
+            m22 = x.M22;
+            m23 = x.M32;
+
+            m31 = x.M13;
+            m32 = x.M23;
+            m33 = x.M33;
+
+            x1 = 0;
+            x2 = 0;
+            x3 = 0;
+        }
+    }
+}
+```
+
+### SdfBox/Math.cs
+```
+﻿
+using System.Numerics;
+
+namespace SDFbox
+{
+    class SdfMath
+    {
+        public static float Lerp3(Vector8 a, Vector3 d)
+        {
+            float cOO = Lerp(a.S, a.T, d.X);
+            float cOI = Lerp(a.U, a.V, d.X);
+            float cIO = Lerp(a.W, a.X, d.X);
+            float cII = Lerp(a.Y, a.Z, d.X);
+            return Lerp(Lerp(cOO, cOI, d.Y),
+                Lerp(cIO, cII, d.Y), d.Z);
+        }
+        public static Int3 split(int index, int scale = 2)
+        {
+            return new Int3() {
+                X = index % scale,
+                Y = index / scale % scale,
+                Z = index / (scale*scale) % scale
+            };
+        }
+        public static float Lerp(float a, float b, float p)
+        {
+            return a * (1 - p) + b * p;
+        }
+        public static double Average(float[] values)
+        {
+            double total = 0;
+            int Length = 0;
+            foreach (float v in values) {
+                if (v != 0) {
+                    total += v;
+                    Length++;
+                }
+            }
+            return total / Length;
+        }
+        public static float Saturate(float f)
+        {
+            return System.Math.Min(1, System.Math.Max(0, f));
+        }
+    }
+}
+```
+
+### SdfBox/Model.cs
+```
+﻿
+using Converter;
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+
+
+namespace SDFbox
+{
+    class Model
+    {
+        public Octree Tree { get; }
+        public Vector3 Position;
+        Matrix4x4 Rotation;
+        //SaveModel save;
+        const float HalfSqrt3 = 0.866025404f;
+        public static float precision = 0.002f;
+        public static int MaxDepth = 10;
+        //public static float maxResolution = 0.004f;
+
+        public Model(Octree c)
+        {
+            Tree = c;
+        }
+
+        public Model(VertexModel vmodel)// : this(Utilities.Convert(vmodel))
+        {
+            Tree = construct(vmodel, 0, Vector3.Zero, vmodel.All());
+
+            Octree construct(VertexModel vm, int depth, Vector3 pos, List<int> possible)
+            {
+                float scale = (float) Math.Pow(0.5, depth);
+                float[] verts = new float[8];
+                Vector3 center = pos + Vector3.One * 0.5f * scale;
+                float centerValue = vm.DistanceAt(center, possible);
+                //possible = vm.GetPossible(center, HalfSqrt3 * scale, possible);
+                possible = vm.GetPossiblePrecomp(center, Math.Abs(centerValue) + HalfSqrt3 * scale, possible);
+                for (int i = 0; i < 8; i++) {
+                    verts[i] = vm.DistanceAt(pos + SdfMath.split(i).Vector * scale, possible);
+                }
+                Octree build = new Octree(verts);
+
+
+                if (Math.Abs(centerValue) < scale * 2 && depth < MaxDepth) { // error(centerValue, build.Vertices, pos) > precision
+                    Octree[] children = new Octree[8];
+                    for (int i = 0; i < 8; i++) {
+                        children[i] = construct(vm, depth + 1, pos + SdfMath.split(i).Vector * scale / 2, possible);
+                    }
+                    build.Children = children;
+                }
+
+                return build;
+            }
+        }
+
+        public OctData Cast()
+        {
+            return Tree.Cast();
+        }
+    }
+
+    [Serializable]
+    class Octree
+    {
+        [NonSerialized] Octree parent;
+        public Octree[] Children;
+        public float[] Vertices;
+
+        public Octree() { }
+        public Octree(Octree[] children)
+        {
+            if (children.Length != 8)
+                throw new ArgumentException();
+            Children = children;
+            foreach (Octree child in children) {
+                child.parent = this;
+            }
+        }
+        public Octree(float[] vertices)
+        {
+            if (vertices.Length != 8)
+                throw new ArgumentException();
+            Vertices = vertices;
+        }
+        public Octree(Octree[] children, float[] vertices)
+        {
+            if (children.Length != 8)
+                throw new ArgumentException();
+            if (vertices.Length != 8)
+                throw new ArgumentException();
+            Vertices = vertices;
+            Children = children;
+            foreach (Octree child in children) {
+                child.parent = this;
+            }
+        }
+
+        public OctData Cast()
+        {
+            List<OctLean> res = new List<OctLean>();
+            List<Byte8> vals = new List<Byte8>();
+            res.Add(new OctLean());
+            vals.Add(new Byte8());
+            Cast(res, vals, 1, Vector3.Zero, -1, 0);
+            return new OctData(res.ToArray(), vals.ToArray());
+        }
+        private void Cast(List<OctLean> octs, List<Byte8> values, float scale, Vector3 pos, int parent, int at)
+        {
+            int childstart = -1;
+            if (Children != null) {
+                childstart = octs.Count;
+
+                for (int i = 0; i < 8; i++) {
+                    octs.Add(new OctLean());
+                    values.Add(new Byte8());
+                }
+                for (int i = 0; i < 8; i++) {
+                    Children[i].Cast(octs, values, scale / 2, pos + SdfMath.split(i).Vector * scale / 2, at, childstart + i);
+                }
+            }
+            octs[at] = new OctLean(parent, childstart);
+            values[at] = new Byte8(Vertices, scale);
+        }
+        public static void Reduce(ref Int3 pos, ref int level)
+        {
+            while (pos % 2 == 0 && level > 0) {
+                pos /= 2;
+                level--;
+            }
+        }
+    }
+    
+    struct Int3
+    {
+        public int X;
+        public int Y;
+        public int Z;
+
+        public Int3(int x, int y, int z)
+        {
+            X = x;
+            Y = y;
+            Z = z;
+        }
+        public Vector3 Vector {
+            get {
+                return new Vector3(X, Y, Z);
+            }
+        }
+
+        public static Int3 operator +(Int3 a, Int3 b)
+        {
+            return new Int3(a.X + b.X, a.Y + b.Y, a.Z + b.Z);
+        }
+        public static Int3 operator *(Int3 a, int b)
+        {
+            return new Int3(a.X * b, a.Y * b, a.Z * b);
+        }
+        public static Int3 operator /(Int3 a, int b)
+        {
+            return new Int3(a.X / b, a.Y / b, a.Z / b);
+        }
+        public static int operator %(Int3 a, int b)
+        {
+            return a.X % b + a.Y % b + a.Z % b;
+        }
+
+        public override int GetHashCode()
+        {
+            return (X + Y + Z) / 4;
+        }
+        public override bool Equals(object obj)
+        {
+            if (obj is Int3 other) {
+                return X == other.X && Y == other.Y && Z == other.Z;
+            }
+            return false;
+        }
+    }
+}
+```
+
+### SdfBox/Program.cs
+```
+﻿//#define USE_DEBUG_GENERATOR
+
+using ImGuiNET;
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Numerics;
+using System.Runtime.InteropServices;
+using Veldrid;
+using Veldrid.Sdl2;
+using Veldrid.StartupUtilities;
+using System.Threading.Tasks;
+
+namespace SDFbox
+{
+    class Program
+    {
+        public static Sdl2Window window;
+        public static GraphicsDevice device;
+        public static ResourceFactory factory;
+        public static ImGuiRenderer imGuiRenderer;
+        public static CommandList commandList;
+
+        public static OctData model;
+        static Texture renderTexture;
+
+        static ComputeUnit compute;
+        static VertFragUnit renderer;
+        static VertFragUnit uiRenderer;
+        static Task<OctData> loader = null;
+#if DEBUG
+        public const bool DebugMode = true;
+#else
+        public const bool DebugMode = false;
+#endif
+
+        static void Main(string[] args)
+        {
+            Console.SetOut(Logic.console);
+            Trace.Listeners.Add(new TextWriterTraceListener(Logic.console));
+            
+            model = Logic.MakeData(args[0]);
+
+            window = Utilities.MakeWindow(720, 720);
+            Logic.Init(window);
+            window.Resized += Resize;
+
+            FPS fpsCounter = new FPS();
+            device = VeldridStartup.CreateGraphicsDevice(window, new GraphicsDeviceOptions(DebugMode, null, false, ResourceBindingModel.Improved));
+            CreateResources();
+            DateTime start = DateTime.Now;
+            TimeSpan delta = TimeSpan.FromSeconds(0);
+            Logic.Heading = Logic.Heading;
+            Logic.Position = Logic.Position;
+            window.WindowState = WindowState.Maximized;
+
+            while (window.Exists) {
+                if (loader != null && loader.IsCompleted) {
+                    model = loader.Result;
+                    compute["data"] = model.StructBuffer();
+                    compute["values"] = model.ValueTexture();
+                    compute.Update(factory);
+                    loader = null;
+                }
+                delta = DateTime.Now - start;
+                start = DateTime.Now;
+
+                var input = window.PumpEvents();
+                Logic.Update(delta, input);
+                Logic.MakeGUI(fpsCounter.Frames);
+                Draw();
+                fpsCounter.Frame();
+            }
+            ImGui.DestroyContext();
+            DisposeResources();
+        }
+
+        static void Draw()
+        {
+            device.UpdateBuffer(compute.Buffer("info"), 0, Logic.State);
+            device.UpdateBuffer(renderer.Buffer("info"), 0, Logic.DrawState);
+
+            var cl = commandList;
+            /**
+                if (Generator.GpuGenerator.compute != null)
+                Generator.GpuGenerator.DistanceAt(Logic.State.position); 39712
+                var gcmp = GpuGenerator.compute;
+                device.UpdateBuffer(gcmp.Buffer("info"), 0, new Vector4(0, 0, 0, 0));
+                gcmp.Update(factory);
+            */
+
+            cl.Begin();
+            compute.DispatchSized(cl, (uint) window.Width, (uint) window.Height, 1);
+
+            cl.SetFramebuffer(device.SwapchainFramebuffer);
+            cl.SetFullViewports();
+            cl.ClearColorTarget(0, RgbaFloat.Black);
+            renderer.Draw(cl, indexCount: 4, instanceCount: 1);
+            if (Logic.debugGizmos) {
+                device.UpdateBuffer(uiRenderer.VertexBuffer, 0, Logic.DebugUtils);
+                uiRenderer.Draw(cl, indexCount: 6, instanceCount: 1);
+            }
+
+            imGuiRenderer.Render(device, commandList);
+
+            cl.End();
+            device.SubmitCommands(commandList);
+            device.SwapBuffers(device.MainSwapchain);
+        }
+
+
+        static void CreateResources()
+        {
+            factory = device.ResourceFactory;
+            commandList = factory.CreateCommandList();
+            Vertex[] quadVertices = Logic.ScreenQuads;
+            ushort[] quadIndices = { 0, 1, 2, 3 };
+
+            imGuiRenderer = new ImGuiRenderer(device,
+                device.SwapchainFramebuffer.OutputDescription, window.Width, window.Height);
+
+
+            renderTexture = MakeTexture(Round(window.Width, Logic.GroupSize), Round(window.Height, Logic.GroupSize));//var resultTBuffer = factory.CreateTextureView(new TextureViewDescription(renderTexture));
+            var drawUBuffer = MakeBuffer(new Info[] { Logic.State }, BufferUsage.UniformBuffer);
+
+            var renderDesc = new VertFragUnit.Description() {
+                Vertex = LoadShader(ShaderStages.Vertex),
+                Fragment = LoadShader("DisplayFrag", ShaderStages.Fragment),
+
+                VertexBuffer = MakeBuffer(quadVertices, BufferUsage.VertexBuffer),
+                IndexBuffer = MakeBuffer(quadIndices, BufferUsage.IndexBuffer),
+                Topology = PrimitiveTopology.TriangleStrip,
+                Output = device.SwapchainFramebuffer.OutputDescription
+            };
+            renderDesc.AddResource("texture", ResourceKind.TextureReadOnly, renderTexture);
+            renderDesc.AddResource("info", ResourceKind.UniformBuffer, drawUBuffer);
+            renderer = new VertFragUnit(factory, renderDesc);
+
+            var infoUBuffer = MakeBuffer(new Info[] { Logic.State }, BufferUsage.UniformBuffer);
+
+            var compDesc = new ComputeUnit.Description(LoadShader("Compute", ShaderStages.Compute)) {
+                xGroupSize = Logic.GroupSize,
+                yGroupSize = Logic.GroupSize
+            };
+
+            compDesc.AddResource("sampler", ResourceKind.Sampler, device.LinearSampler);
+            //compDesc.AddResource("values", ResourceKind.StructuredBufferReadOnly, model.ValueBuffer());
+            compDesc.AddResource("values", ResourceKind.TextureReadOnly, model.ValueTexture());
+            compDesc.AddResource("data", ResourceKind.StructuredBufferReadOnly, model.StructBuffer());
+            compDesc.AddResource("info", ResourceKind.UniformBuffer, infoUBuffer);
+            compDesc.AddResource("result", ResourceKind.TextureReadWrite, renderTexture);
+            compute = new ComputeUnit(factory, compDesc);
+
+
+            ushort[] debugIndices = { 0, 1, 2, 3, 4, 5 };
+            var uiDesc = new VertFragUnit.Description() {
+                Vertex = LoadShader(ShaderStages.Vertex),
+                Fragment = LoadShader("Plain", ShaderStages.Fragment),
+                VertexBuffer = MakeBuffer(Logic.DebugUtils, BufferUsage.VertexBuffer),
+                IndexBuffer = MakeBuffer(debugIndices, BufferUsage.IndexBuffer),
+                Topology = PrimitiveTopology.LineList,
+                Output = device.SwapchainFramebuffer.OutputDescription
+            };
+            uiRenderer = new VertFragUnit(factory, uiDesc);
+        }
+        public static void Load(string path)
+        {
+            if (loader == null) {
+                loader = new Task<OctData>(() => Logic.MakeData(path));
+                loader.Start();
+            }
+        }
+        public static DeviceBuffer MakeBuffer<T>(T[] data, BufferUsage usage, uint size = 0, bool raw = false) where T : struct
+        {
+            BufferDescription description;
+            uint structuredStride = 0;
+            uint singleSize = (uint) Marshal.SizeOf(data[0]);
+
+            if (usage == BufferUsage.StructuredBufferReadOnly || usage == BufferUsage.StructuredBufferReadWrite)
+                structuredStride = singleSize;
+            if (size == 0)
+                size = (uint) data.Length * singleSize;
+
+            description = new BufferDescription(size, usage, structuredStride, raw);
+            DeviceBuffer newBuffer = factory.CreateBuffer(description);
+
+            device.UpdateBuffer(newBuffer, 0, data);
+            return newBuffer;
+        }
+        public static DeviceBuffer MakeEmptyBuffer<T>(BufferUsage usage, uint count) where T : struct
+        {
+            BufferDescription description;
+            uint structuredStride = 0;
+            uint singleSize = (uint) Marshal.SizeOf(new T());
+            uint size = count * singleSize;
+
+            if (usage == BufferUsage.StructuredBufferReadOnly || usage == BufferUsage.StructuredBufferReadWrite)
+                structuredStride = singleSize;
+
+            description = new BufferDescription(size, usage, structuredStride);
+            DeviceBuffer newBuffer = factory.CreateBuffer(description);
+
+            return newBuffer;
+        }
+        static Texture MakeTexture(uint x, uint y, PixelFormat format = PixelFormat.R32_G32_B32_A32_Float)
+        {
+            TextureDescription tDesc = new TextureDescription {
+                Type = TextureType.Texture2D,
+                ArrayLayers = 1,
+                Format = format,
+                Width = x,
+                Height = y,
+                Depth = 1,
+                Usage = TextureUsage.Storage | TextureUsage.Sampled,
+                MipLevels = 1,
+                SampleCount = TextureSampleCount.Count1
+            };
+            
+            return factory.CreateTexture(tDesc);
+        }
+        static Sampler MakeSampler()
+        {
+            return factory.CreateSampler(SamplerDescription.Linear);
+        }
+        public static Shader LoadShader(string name, ShaderStages stage, params string[] include)
+        {
+            string extension = GraphicsExtension();
+            string entryPoint = "";
+            switch (stage) {
+                case ShaderStages.Vertex:
+                    entryPoint = "VS";
+                    break;
+                case ShaderStages.Fragment:
+                    entryPoint = "FS";
+                    break;
+                case ShaderStages.Compute:
+                    entryPoint = "main";
+                    break;
+            }
+            string path = Path.Combine(AppContext.BaseDirectory, "Shaders", $"{name}.{extension}");
+            //Debug.WriteLine("Loading shader: " + path);
+
+            List<byte> shaderBytes = new List<byte>();
+            foreach (string inc in include) {
+                string incpath = Path.Combine(AppContext.BaseDirectory, "Shaders", $"{name}.{extension}");
+                shaderBytes.AddRange(File.ReadAllBytes(incpath));
+            }
+            shaderBytes.AddRange(File.ReadAllBytes(path));
+
+            var desc = new ShaderDescription(stage, shaderBytes.ToArray(), entryPoint, DebugMode);
+
+            return factory.CreateShader(desc);
+
+            string GraphicsExtension()
+            {
+                switch (device.BackendType) {
+                    case GraphicsBackend.Direct3D11:
+                        return "hlsl";
+                    case GraphicsBackend.Vulkan:
+                        return "spv";
+                    case GraphicsBackend.OpenGL:
+                        return "glsl";
+                    case GraphicsBackend.Metal:
+                        return "metallib";
+                    default: throw new InvalidOperationException();
+                }
+            }
+        }
+        static Shader LoadShader(ShaderStages stage)
+        {
+            return LoadShader(stage.ToString(), stage);
+        }
+
+        public static void ToggleFullscreen()
+        {
+            if (window.WindowState == WindowState.BorderlessFullScreen)
+                window.WindowState = WindowState.Normal;
+            else
+                window.WindowState = WindowState.BorderlessFullScreen;
+        }
+        static void Resize()
+        {
+            Logic.State.screen_size = ScreenSize;
+            imGuiRenderer.WindowResized(window.Width, window.Height);
+            device.MainSwapchain.Resize((uint) window.Width, (uint) window.Height);
+            Texture newTarget = MakeTexture(Round(window.Width, Logic.GroupSize), Round(window.Height, Logic.GroupSize));
+            compute["result"] = newTarget;
+            renderer["texture"] = newTarget;
+            compute.Update(factory);
+            renderer.Update(factory);
+        }
+        static void DisposeResources()
+        {
+            renderer.Dispose();
+            compute.Dispose();
+
+            commandList.Dispose();
+            device.Dispose();
+        }
+
+        public static Vector2 ScreenSize {
+            get {
+                return new Vector2(window.Width, window.Height);
+            }
+            set {
+                window.Width = (int) value.X;
+                window.Height = (int) value.Y;
+            }
+        }
+        public static uint Round(float val, int blocksize)
+        {
+            return (uint) (val + blocksize - val % blocksize);
+        }
+
+        public static void ReloadShader()
+        {
+            compute.Shader = LoadShader("Compute", ShaderStages.Compute);
+        }
+    }
+
+
+
+    struct Vertex
+    {
+        public Vector3 Position; // This is the position, in normalized device coordinates.
+        public RgbaFloat Color; // This is the color of the vertex.
+        public Vertex(RgbaFloat color, float x, float y, float z = 0)
+        {
+            Position = new Vector3(x, y, z);
+            Color = color;
+        }
+        public Vertex(RgbaFloat color, double x, double y, double z)
+        {
+            Position = new Vector3((float) x, (float) y, (float) z);
+            Color = color;
+        }
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct OctLean
+    {
+        public int Parent;
+        public int Children;
+
+        public OctLean(int parent, int children)
+        {
+            Parent = parent;
+            Children = children;
+        }
+    }
+
+
+    
+    [StructLayout(LayoutKind.Sequential, Pack = 16, Size = 32)]
+    struct Vector8
+    {
+        public Single S;
+        public Single T;
+        public Single U;
+        public Single V;
+        public Single W;
+        public Single X;
+        public Single Y;
+        public Single Z;
+
+        public Vector8(float s, float t, float u, float v, float w, float x, float y, float z)
+        {
+            S = s;
+            T = t;
+            U = u;
+            V = v;
+            W = w;
+            X = x;
+            Y = y;
+            Z = z;
+        }
+        public Vector8(float[] d)
+        {
+            S = d[0];
+            T = d[1];
+            U = d[2];
+            V = d[3];
+            W = d[4];
+            X = d[5];
+            Y = d[6];
+            Z = d[7];
+        }
+
+        public float[] Array {
+            get {
+                return new float[] { S, T, U, V, W, X, Y, Z };
+            }
+        }
+
+        public void Serialize(BinaryWriter writer)
+        {
+            writer.Write(S);
+            writer.Write(T);
+            writer.Write(U);
+            writer.Write(V);
+            writer.Write(W);
+            writer.Write(X);
+            writer.Write(Y);
+            writer.Write(Z);
+        }
+        public static Vector8 Deserialize(BinaryReader reader)
+        {
+            return new Vector8(
+                reader.ReadSingle(),
+                reader.ReadSingle(),
+                reader.ReadSingle(),
+                reader.ReadSingle(),
+                reader.ReadSingle(),
+                reader.ReadSingle(),
+                reader.ReadSingle(),
+                reader.ReadSingle());
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 16, Size = 16)]
+    struct Byte8
+    {
+        public byte S;
+        public byte T;
+        public byte U;
+        public byte V;
+        public byte W;
+        public byte X;
+        public byte Y;
+        public byte Z;
+
+        public Byte8(byte s, byte t, byte u, byte v, byte w, byte x, byte y, byte z)
+        {
+            S = s;
+            T = t;
+            U = u;
+            V = v;
+            W = w;
+            X = x;
+            Y = y;
+            Z = z;
+        }
+        public Byte8(byte[] d)
+        {
+            S = d[0];
+            T = d[1];
+            U = d[2];
+            V = d[3];
+            W = d[4];
+            X = d[5];
+            Y = d[6];
+            Z = d[7];
+        }
+        public Byte8(float[] d, float scale)
+        {
+            S = FromFloat(d[0]);
+            T = FromFloat(d[1]);
+            U = FromFloat(d[2]);
+            V = FromFloat(d[3]);
+            W = FromFloat(d[4]);
+            X = FromFloat(d[5]);
+            Y = FromFloat(d[6]);
+            Z = FromFloat(d[7]);
+            byte FromFloat(float f)
+            {
+                float normd = f / 4 / scale;
+                return (byte) (SdfMath.Saturate(normd + 0.25f) * 255);
+            }
+        }
+        
+
+        public byte[] Array {
+            get {
+                return new byte[] { S, T, U, V, W, X, Y, Z };
+            }
+        }
+        public float[] SingleArray {
+            get {
+                return new float[] { S, T, U, V, W, X, Y, Z };
+            }
+        }
+
+        public void Serialize(BinaryWriter writer)
+        {
+            foreach (byte element in Array) {
+                writer.Write(element);
+            }
+        }
+        public static Byte8 Deserialize(BinaryReader reader)
+        {
+            return new Byte8(
+                reader.ReadByte(),
+                reader.ReadByte(),
+                reader.ReadByte(),
+                reader.ReadByte(),
+                reader.ReadByte(),
+                reader.ReadByte(),
+                reader.ReadByte(),
+                reader.ReadByte());
+        }
+    }
+
+    class OctData
+    {
+        public OctLean[] Structs;
+        public byte[] Values;
+        public int Length {
+            get {
+                return Structs.Length;
+            }
+        }
+        const int MaxTextureDim = 8192;//2048;//16384;
+
+        public OctData(OctLean[] frames, Byte8[] values)
+        {
+            Structs = frames;
+            Values = new byte[RoundToNextRow(values.Length * 4)*2];
+
+            for (int i = 0; i < values.Length; i++) {
+                Byte8 v = values[i];
+                int p = ((i*4) % MaxTextureDim) + 2*MaxTextureDim * ((i*4) / MaxTextureDim);
+
+                Values[p] =     v.S;
+                Values[p + 1] = v.T;
+                Values[p + 2] = v.W;
+                Values[p + 3] = v.X;
+
+                p += MaxTextureDim;
+                Values[p] =     v.U;
+                Values[p + 1] = v.V;
+                Values[p + 2] = v.Y;
+                Values[p + 3] = v.Z;
+            }
+            int RoundToNextRow(int x)
+            {
+                return (x + MaxTextureDim - 1) / MaxTextureDim * MaxTextureDim;
+            }
+        }
+        public OctData(NativeOctData raw) : this(raw.ManagedStructs(), raw.ManagedValues())
+        {
+        }
+
+        public Texture ValueTexture() {
+            var desc = new TextureDescription {
+                Type = TextureType.Texture2D,
+                ArrayLayers = 1,
+                Format = PixelFormat.R8_UNorm,
+                Width = MaxTextureDim,
+                Height = (uint) Values.Length / MaxTextureDim,
+                Depth = 1,
+                Usage = TextureUsage.Sampled,
+                MipLevels = 1,
+                SampleCount = TextureSampleCount.Count1
+            };
+            var tex = Program.factory.CreateTexture(desc);
+            //desc.Usage = TextureUsage.Staging;
+            //desc.SampleCount = TextureSampleCount.Count1;
+            //var staging = Program.factory.CreateTexture(desc);
+            uint updateWidth = MaxTextureDim;
+            uint updateHeight = (uint) Values.Length / MaxTextureDim;
+            Program.device.UpdateTexture(tex, Values, 0, 0, 0, updateWidth, updateHeight, 1, 0, 0);
+            return tex;
+        }
+        public DeviceBuffer ValueBuffer()
+        {
+            var b = Program.MakeBuffer(Values, BufferUsage.StructuredBufferReadOnly, raw: true);
+            return b;
+        }
+        public DeviceBuffer StructBuffer()
+        {
+            return Program.MakeBuffer(Structs, BufferUsage.StructuredBufferReadOnly);
+        }
+
+        internal static void Serialize(OctData data, BinaryWriter writer)
+        {
+            throw new NotImplementedException();
+        }
+        
+        public struct NativeOctData
+        {
+            public uint Length;
+            public IntPtr Structs;
+            public IntPtr Values;
+#if DEBUG && USE_DEBUG_GENERATOR
+            const string SdfGenPath = "../../../Debug/SdfGen.dll";
+#else
+            const string SdfGenPath = "../../../Release/SdfGen.dll";
+            //const string SdfGenPath = "SdfGen.dll";
+#endif
+
+            public OctLean[] ManagedStructs()
+            {
+                var s = new OctLean[Length];
+                IntPtr sptr = Structs;
+                for (int i = 0; i < Length; i++) {
+                    s[i] = Marshal.PtrToStructure<OctLean>(sptr);
+                    sptr += 8;
+                }
+                return s;
+            }
+            public Byte8[] ManagedValues()
+            {
+                var v = new Byte8[Length];
+
+                IntPtr bptr = Values;
+                for (int i = 0; i < Length; i++) {
+                    v[i] = Marshal.PtrToStructure<Byte8>(bptr);
+                    bptr += 8;
+                }
+                return v;
+            }
+
+            public static NativeOctData Generate(string path, FileFormat type)
+            {
+                Trace.WriteLine("Generating from " + path + ".");
+                Trace.Write("Loading data...  ");
+                var start = DateTime.Now;
+                NativeOctData nod;
+
+                if (type == FileFormat.ASDF)
+                    nod = LoadAsdf(path);
+                else {
+                    IntPtr vertices;
+                    if (type == FileFormat.Stanford)
+                        vertices = LoadPly(path);
+                    else if (type == FileFormat.Wavefront)
+                        vertices = LoadObj(path);
+                    else
+                        throw new NotImplementedException();
+
+                    LogTimeSince(start);
+
+                    Trace.Write("Building ASDF... ");
+                    start = DateTime.Now;
+                    nod = SdfGen(vertices, Model.MaxDepth);
+                    LogTimeSince(start);
+
+                    string saveto = Path.ChangeExtension(path, ".asdf");
+                    if (File.Exists(saveto))
+                        File.Delete(saveto);
+                    Save(nod, saveto);
+                }
+
+                return nod;
+
+                void LogTimeSince(DateTime begin)
+                {
+                    Trace.WriteLine((DateTime.Now - begin).TotalSeconds.ToString("F3") + " s");
+                }
+            }
+
+            [DllImport(SdfGenPath)]
+            private static extern IntPtr LoadObj([MarshalAs(UnmanagedType.LPStr)] string path);
+            [DllImport(SdfGenPath)]
+            private static extern IntPtr LoadPly([MarshalAs(UnmanagedType.LPStr)] string path);
+            [DllImport(SdfGenPath)]
+            private static extern NativeOctData LoadAsdf([MarshalAs(UnmanagedType.LPStr)] string path);
+
+            [DllImport(SdfGenPath)]
+            private static extern void Save(NativeOctData data, [MarshalAs(UnmanagedType.LPStr)] string path);
+            [DllImport(SdfGenPath)]
+            private static extern NativeOctData SdfGen(IntPtr data, int depth);
+
+
+            [DllImport(SdfGenPath)]
+            public static extern void Free(NativeOctData x);
+        }
+        struct NativeVertex
+        {
+            public Vector3 pos;
+            public Vector3 normal;
+        }
+    }
+}
+```
+
+### SdfBox/Utilities.cs
+```
+﻿
+using System;
+using System.Collections.Generic;
+using System.Timers;
+using Veldrid;
+using Veldrid.Sdl2;
+using Veldrid.StartupUtilities;
+
+namespace SDFbox
+{
+    class Utilities
+    {
+        public static Sdl2Window MakeWindow(int width, int height)
+        {
+            Sdl2Window window = VeldridStartup.CreateWindow(
+                new WindowCreateInfo(512, 512, width, height, WindowState.Minimized, "SDFbox"));
+            //window.CursorVisible = false;
+            return window;
+        }
+
+        public static ShaderSetDescription MakeShaderSet(Shader vertexShader, Shader fragmentShader)
+        {
+            return (new ShaderSetDescription(
+                new VertexLayoutDescription[] { LayoutDescription() },
+                new Shader[] { vertexShader, fragmentShader }));
+        }
+
+        static VertexLayoutDescription LayoutDescription()
+        {
+            return (new VertexLayoutDescription(
+            new VertexElementDescription("Position", VertexElementSemantic.Position, VertexElementFormat.Float3),
+            new VertexElementDescription("Color", VertexElementSemantic.Color, VertexElementFormat.Float4)));
+        }
+    }
+
+    abstract internal class RenderUnit : IDisposable
+    {
+        protected readonly ResourceLayout Layout;
+        protected ResourceSet ResourceSet;
+        protected BindableResource[] Resources;
+        protected Pipeline Pipeline;
+        protected Dictionary<string, int> ResourceNames;
+
+        public RenderUnit(ResourceFactory factory, Description d)
+        {
+            Layout = factory.CreateResourceLayout(d.LayoutDescription);
+            Resources = d.ResourceElements.ToArray();
+            ResourceNames = d.ResourceNames;
+            Update(factory);
+        }
+        public BindableResource this[string s] {
+            get {
+                int position;
+                if (!ResourceNames.TryGetValue(s, out position))
+                    throw new ArgumentException("No resource named " + s);
+                return Resources[position];
+            }
+            set {
+                int position;
+                if (!ResourceNames.TryGetValue(s, out position))
+                    throw new ArgumentException("No resource named " + s);
+                Resources[position] = value;
+            }
+        }
+        public DeviceBuffer Buffer(string s)
+        {
+            return (DeviceBuffer) Resources[ResourceNames[s]];
+        }
+        public void UpdateResources(ResourceFactory f, BindableResource[] newResources)
+        {
+            ResourceSet = f.CreateResourceSet(new ResourceSetDescription(Layout, newResources));
+        }
+        public void Update(ResourceFactory f)
+        {
+            ResourceSet = f.CreateResourceSet(new ResourceSetDescription(Layout, Resources));
+        }
+
+        public virtual void Dispose()
+        {
+            Layout.Dispose();
+            ResourceSet.Dispose();
+            Pipeline.Dispose();
+        }
+
+        public class Description
+        {
+            List<ResourceLayoutElementDescription> LayoutElements = new List<ResourceLayoutElementDescription>();
+            public List<BindableResource> ResourceElements = new List<BindableResource>();
+            public Dictionary<string, int> ResourceNames = new Dictionary<string, int>();
+            public ResourceLayoutDescription LayoutDescription => new ResourceLayoutDescription(LayoutElements.ToArray());
+
+            protected void AddResource(string name, ResourceKind kind, BindableResource resource, ShaderStages stage)
+            {
+                LayoutElements.Add(new ResourceLayoutElementDescription(name, kind, stage));
+                ResourceElements.Add(resource);
+                ResourceNames[name] = ResourceElements.Count - 1;
+            }
+        }
+    }
+
+    class ComputeUnit : RenderUnit
+    {
+        public Shader Shader { get; set; }
+        public uint xGroupSize { get; }
+        public uint yGroupSize { get; }
+        public uint zGroupSize { get; }
+
+        public ComputeUnit(ResourceFactory factory, Description d) : base(factory, d)
+        {
+            Shader = d.Shader;
+            xGroupSize = d.xGroupSize;
+            yGroupSize = d.yGroupSize;
+            zGroupSize = d.zGroupSize;
+
+            ComputePipelineDescription pipelineDescription = 
+                new ComputePipelineDescription(Shader, Layout, xGroupSize, yGroupSize, zGroupSize);
+
+            Pipeline = factory.CreateComputePipeline(pipelineDescription);
+        }
+        public void Dispatch(CommandList cl, uint x, uint y, uint z)
+        {
+            cl.SetPipeline(Pipeline);
+            cl.SetComputeResourceSet(0, ResourceSet);
+            cl.Dispatch(x, y, z);
+        }
+        public void DispatchSized(CommandList cl, uint x, uint y, uint z)
+        {
+
+            Dispatch(cl,
+                (x + xGroupSize - 1) / xGroupSize,
+                (y + yGroupSize - 1) / yGroupSize,
+                (z + zGroupSize - 1) / zGroupSize);
+        }
+
+        public new void Dispose()
+        {
+            Shader.Dispose();
+            base.Dispose();
+        }
+
+        public new class Description : RenderUnit.Description
+        {
+            public Shader Shader;
+            public uint xGroupSize = 1;
+            public uint yGroupSize = 1;
+            public uint zGroupSize = 1;
+
+            public Description(Shader s)
+            {
+                Shader = s;
+            }
+
+            public void AddResource(string name, ResourceKind kind, BindableResource resource)
+            {
+                AddResource(name, kind, resource, ShaderStages.Compute);
+            }
+        }
+    }
+
+    class VertFragUnit : RenderUnit
+    {
+        Shader Vertex;
+        Shader Fragment;
+        public DeviceBuffer VertexBuffer { get; private set; }
+        public DeviceBuffer IndexBuffer { get; private set; }
+
+        public VertFragUnit(ResourceFactory factory, Description d) : base(factory, d)
+        {
+            Vertex = d.Vertex;
+            Fragment = d.Fragment;
+            VertexBuffer = d.VertexBuffer;
+            IndexBuffer = d.IndexBuffer;
+
+            GraphicsPipelineDescription pipelineDescription = new GraphicsPipelineDescription {
+                BlendState = d.BlendState,
+                PrimitiveTopology = d.Topology,
+                ResourceLayouts = new ResourceLayout[] { Layout },
+                ShaderSet = Utilities.MakeShaderSet(Vertex, Fragment),
+                Outputs = d.Output,
+                DepthStencilState = d.DepthStencil,
+                RasterizerState = d.RasterizerState
+            };
+
+            Pipeline = factory.CreateGraphicsPipeline(pipelineDescription);
+        }
+        public void Draw(CommandList cl, uint indexCount, uint instanceCount, int vertexOffset = 0)
+        {
+            cl.SetPipeline(Pipeline);
+            cl.SetGraphicsResourceSet(0, ResourceSet);
+            cl.SetVertexBuffer(0, VertexBuffer);
+            cl.SetIndexBuffer(IndexBuffer, IndexFormat.UInt16);
+            cl.DrawIndexed(
+                indexStart: 0,
+                indexCount: indexCount,
+                instanceStart: 0,
+                instanceCount: instanceCount,
+                vertexOffset: vertexOffset);
+        }
+
+        public new void Dispose()
+        {
+            Vertex.Dispose();
+            Fragment.Dispose();
+            VertexBuffer.Dispose();
+            IndexBuffer.Dispose();
+            base.Dispose();
+        }
+
+        public new class Description : RenderUnit.Description
+        {
+            public Shader Vertex;
+            public Shader Fragment;
+            public DeviceBuffer VertexBuffer;
+            public DeviceBuffer IndexBuffer;
+            public OutputDescription Output;
+            public PrimitiveTopology Topology;
+            public BlendStateDescription BlendState = BlendStateDescription.SingleOverrideBlend;
+            public DepthStencilStateDescription DepthStencil = new DepthStencilStateDescription(
+                depthTestEnabled: true,
+                depthWriteEnabled: true,
+                comparisonKind: ComparisonKind.LessEqual);
+            public RasterizerStateDescription RasterizerState = new RasterizerStateDescription(
+                cullMode: FaceCullMode.Back,
+                fillMode: PolygonFillMode.Solid,
+                frontFace: FrontFace.Clockwise,
+                depthClipEnabled: true,
+                scissorTestEnabled: false);
+            public new void AddResource(string name, ResourceKind kind, BindableResource resource, ShaderStages stage = ShaderStages.Fragment)
+            {
+                base.AddResource(name, kind, resource, stage);
+            }
+        }
+    }
+
+    class FPS
+    {
+        Timer secondTimer;
+        int frame = 0;
+        int lastframe = 0;
+        public int Frames {
+            get {
+                return lastframe;
+            }
+        }
+        public FPS()
+        {
+            secondTimer = new Timer(1000);
+            secondTimer.Elapsed += Sec;
+            secondTimer.AutoReset = true;
+            secondTimer.Enabled = true;
+        }
+        ~FPS()
+        {
+            secondTimer.Stop();
+            secondTimer.Dispose();
+        }
+        public void Frame()
+        {
+            frame++;
+        }
+
+        void Sec(Object source, ElapsedEventArgs e)
+        {
+            lastframe = frame;
+            frame = 0;
+        }
+    }
+}
+```
+
+### SdfGen/dllmain.cpp
+```
+#include "pch.h"
+#include "math.h"
+#include "obj_reader.h"
+#include "ply_reader.h"
+
+using namespace std;
+using namespace gsl;
+
+
+
+const float HalfSqrt3 = 0.866025404f;
+const float padding = 1.1f;
+int MaxDepth = 6;
+
+
+
+struct OctS
+{
+	int32_t Parent;
+	int32_t Children;
+
+	OctS() { }
+	OctS(int parent)
+	{
+		Parent = parent;
+		Children = -1;
+	}
+};
+typedef array<float, 8> OctVerts;
+OctVerts EmptyVerts()
+{
+	return OctVerts { INFINITY, INFINITY, INFINITY, INFINITY, INFINITY, INFINITY, INFINITY, INFINITY };
+}
+
+struct OctData
+{
+	uint32_t Length;
+	owner<OctS *> Structs;
+	owner<uint8_t *> Values;
+};
+OctData make(uint32_t length)
+{
+	return OctData { length, new OctS[length], new uint8_t[length * 8] };
+}
+struct OctTexture
+{
+	uint32_t StructsLength;
+	uint32_t TextureWidth;
+	uint32_t TextureHeight;
+	owner<OctS *> Structs;
+	owner<uint8_t *> Texture;
+};
+OctTexture make_tex(uint32_t s_length, uint32_t tex_width, uint32_t tex_height)
+{
+	return OctTexture { s_length, tex_width, tex_height, new OctS[s_length], new uint8_t[tex_width * tex_height] };
+}
+
+float GlobalScale;
+Vector3 GlobalOffset = Vector3(0);
+int maxTexDim = 8192;
+vector<OctS> octs;
+vector<OctVerts> vals;
+
+
+
+void FindDimensions(span<Vertex> vertices)
+{
+	Vector3 lower = Vector3(numeric_limits<float>::infinity());
+	Vector3 higher = Vector3(-numeric_limits<float>::infinity());
+	for(auto &vert : vertices)
+	{
+		lower = Vector3::ElementMin(lower, vert.Position);
+		higher = Vector3::ElementMax(higher, vert.Position);
+	}
+	GlobalOffset = (lower + higher) * .5 + Vector3(0.003f);
+	float lowest = min(lower.x, min(lower.y, lower.z));
+	float highest = max(higher.x, max(higher.y, higher.z));
+	GlobalScale = (highest - lowest) * padding;
+}
+
+Vector3 Transform(Vector3 worldPos)
+{
+	worldPos.y = 1 - worldPos.y;
+	Vector3 modelPos = (worldPos - Vector3(.5, .5, .5)) * GlobalScale + GlobalOffset; //(.5f, .625f, .5f)
+	return modelPos;
+}
+bool Inside(Vector3 p, Vertex closest)
+{
+	return Vector3::Dot(closest.Normal, closest.Position - p) > 0;
+}
+float Sample(Vector3 p)
+{
+	p = Transform(p);
+	float dist = p.Length() - 0.5f;
+	return dist / GlobalScale;
+}
+
+float TrueDistanceAt(Vector3 p, vector<Vertex *> vertices)
+{
+	p = Transform(p);
+	Vertex *closest = nullptr;
+	float minDistance = numeric_limits<float>::infinity();
+
+	for (Vertex *&v : vertices) {
+		if ((v->Position - p).LengthSquared() < minDistance) {
+			minDistance = (v->Position - p).LengthSquared();
+			closest = v;
+		}
+	}
+
+	if (minDistance == numeric_limits<float>::infinity() || closest == nullptr)
+		throw range_error("Did not find ");
+	if (isinf(minDistance) || isnan(minDistance))
+		throw range_error("NaN distance, Oh noes.");
+
+	return sqrt(minDistance) / GlobalScale;
+}
+float DistanceAt(Vector3 p, vector<Vertex *> vertices)
+{
+	p = Transform(p);
+	Vertex* closest = nullptr;
+	float minDistance = numeric_limits<float>::infinity();
+
+	for (Vertex *&v : vertices) {
+		if ((v->Position - p).LengthSquared() < minDistance) {
+			minDistance = (v->Position - p).LengthSquared();
+			closest = v;
+		}
+		/*if ((v->Position.x - closest->Position.x) * (v->Position.x - closest->Position.x) > minDistance)
+			break;//*/
+	}
+
+	if (minDistance == numeric_limits<float>::infinity() || closest == nullptr)
+		throw range_error("Did not find ");
+	if (isinf(minDistance) || isnan(minDistance))
+		throw range_error("NaN distance, Oh noes.");
+
+	minDistance = (float) sqrt(minDistance);
+	if (minDistance < 0.015)
+		minDistance = Vector3::Dot(closest->Normal / closest->Normal.Length(), p - closest->Position);
+	else if (Inside(p, *closest))
+		minDistance *= -1;
+
+	//if (Inside(p, *closest))
+		//minDistance *= -1;
+
+	return minDistance / GlobalScale;
+}
+
+vector<Vertex *> GetPossible(Vector3 pos, float minDistance, const vector<Vertex *> &possible)
+{
+	pos = Transform(pos);
+	vector<Vertex *> next;
+	minDistance *= GlobalScale;
+	minDistance *= minDistance;
+	for(Vertex *v : possible) {
+		if ((v->Position - pos).LengthSquared() < minDistance)
+			next.push_back(v);
+	}
+	return next;
+}
+void construct(const vector<Vertex *> &vertices, int depth, Vector3 pos, int parent, int insert)
+{
+	float scale = powf(0.5, static_cast<float>(depth));
+	Vector3 center = pos + Vector3(1) * 0.5f * scale;
+	float centerValue = TrueDistanceAt(center, vertices);
+	vector<Vertex *> possible = GetPossible(center, centerValue + HalfSqrt3 * scale, vertices);
+	OctS current(parent);
+
+	for (index i = 0; i < 8; i++) {
+		if (vals[insert][i] == INFINITY)
+			vals[insert][i] = DistanceAt(pos + Vector3::split(i) * scale, possible);
+	}
+
+	if (centerValue < scale * 2 && depth < MaxDepth) { // split condition
+		current.Children = octs.size();
+		for (index i = 0; i < 8; i++) {
+			octs.push_back(OctS());
+			OctVerts n = EmptyVerts();
+			n[i] = vals[insert][i];
+			//n[7-i] = centerValue;
+			vals.push_back(n);
+		}
+		for (index i = 0; i < 8; i++) {
+			construct(possible, depth + 1, pos + Vector3::split(i) * (scale / 2), insert, current.Children + i);
+		}
+	}
+	octs[insert] = current;
+}
+
+uint8_t FromFloat(float f, float scale)
+{
+	float normd = f / 2 / scale;
+	return static_cast<uint8_t>(floor(saturate(normd + 0.25f) * 255));
+}
+void WriteBytes(uint8_t *dest, int p = 0, float scale = 1)
+{
+	for (index j = 0; j < 8; j++) {
+		dest[p * 8 + j] = FromFloat(vals[p][j], scale);
+	}
+	if (octs[p].Children != -1) {
+		for (index i = 0; i < 8; i++) {
+			WriteBytes(dest, octs[p].Children + i, scale / 2);
+		}
+	}
+}
+void WriteTexture(uint8_t *dest, int i = 0, float s = 1)
+{
+	OctVerts v = vals[i];
+	int p = ((i * 4) % maxTexDim) + 2 * maxTexDim * ((i * 4) / maxTexDim);
+
+	dest[p] = FromFloat(v[0], s);
+	dest[p + 1] = FromFloat(v[1], s);
+	dest[p + 2] = FromFloat(v[4], s);
+	dest[p + 3] = FromFloat(v[5], s);
+
+	p += maxTexDim;
+	dest[p] = FromFloat(v[2], s);
+	dest[p + 1] = FromFloat(v[3], s);
+	dest[p + 2] = FromFloat(v[6], s);
+	dest[p + 3] = FromFloat(v[7], s);
+
+	if (octs[i].Children != -1) {
+		for (index j = 0; j < 8; j++) {
+			WriteBytes(dest, octs[i].Children + j, s / 2);
+		}
+	}
+}
+int RoundRow(int x)
+{
+	return (x + maxTexDim - 1) / maxTexDim;
+}
+
+
+extern "C" {
+	__declspec(dllexport)
+	span<Vertex> * __stdcall LoadObj(char *name)
+	{
+		auto p = new ObjParser();
+		return p->Parse(name);
+	}
+	
+	__declspec(dllexport)
+	span<Vertex> * __stdcall LoadPly(char *name)
+	{
+		return Parse(name);
+	}
+
+	__declspec(dllexport)
+	OctData __stdcall LoadAsdf(char *name)
+	{
+		ifstream file(name, ios::binary);
+		CheckError(!file.is_open(), "Could not open file.");
+
+		uint8_t m1, m2, m3, m4;
+		uint16_t v;
+		file.seekg(0);
+		file >> m1; file >> m2; file >> m3; file >> m4;// file >> v;
+		CheckError(
+			!(m1 == 'a' && m2 == 's' && m3 == 'd' && m4 == 'f'), 
+			"Not a supported ASDF file.");
+
+		uint32_t length = 42;
+		CheckError(file.bad(), "BAD FILE");
+		file.read(reinterpret_cast<char *>(&(length)), 4);
+		CheckError(file.bad(), "BAD FILE 2");
+		CheckError(!file.is_open(), "BAD FILE 3");
+
+		OctData result = make(length);
+		
+		file.read(reinterpret_cast<char *>(result.Structs), result.Length * sizeof(OctS));
+		file.read(reinterpret_cast<char *>(result.Values), result.Length * 8);
+		file.close();
+		return result;
+	}
+
+	__declspec(dllexport)
+	void __stdcall Save(OctData data, char *name)
+	{
+		ofstream file(name, ios::binary | ios::out);
+		CheckError(!file.is_open(), "Could not open file for saving.");
+
+		file << "asdf";
+		uint16_t version = 0;
+		//file.write(reinterpret_cast<char *>(&version), 2);
+
+		file.write(reinterpret_cast<char *>(&data.Length), 4);
+		file.write(reinterpret_cast<char *>(data.Structs), data.Length * sizeof(OctS));
+		file.write(reinterpret_cast<char *>(data.Values), data.Length * 8);
+		file.close();
+	}
+
+
+	__declspec(dllexport)
+	OctData __stdcall SdfGen(span<Vertex> *vertices, int32_t depth) // (Vertex *raw_vertices, int32_t vertexcount, int32_t depth)
+	{
+		MaxDepth = depth;
+		FindDimensions(*vertices);
+
+		vector<Vertex *> all;
+		for (auto &vert : *vertices) {
+			all.push_back(&vert);
+		}
+		vals.push_back(EmptyVerts());
+		octs.push_back(OctS());
+		construct(all, 0, 0, -1, 0);
+		delete[] vertices->data();
+		delete vertices;
+
+		OctData result = make(octs.size());
+		copy(make_span(octs), make_span(result.Structs, result.Length));
+
+		WriteBytes(result.Values);
+		octs.clear();
+		vals.clear();
+
+		return result;
+	}
+	__declspec(dllexport)
+	OctTexture __stdcall SdfTex(span<Vertex> *vertices, int32_t depth) // (Vertex *raw_vertices, int32_t vertexcount, int32_t depth)
+	{
+		MaxDepth = depth;
+		FindDimensions(*vertices);
+
+		vector<Vertex *> all;
+		for (auto &vert : *vertices) {
+			all.push_back(&vert);
+		}
+		vals.push_back(EmptyVerts());
+		octs.push_back(OctS());
+		construct(all, 0, 0, -1, 0);
+		delete[] vertices->data();
+		delete vertices;
+
+		OctTexture result = make_tex(octs.size(), maxTexDim, RoundRow(vals.size() * 4) * 2);
+
+		copy(make_span(octs), make_span(result.Structs, result.StructsLength));
+
+		WriteBytes(result.Texture);
+		octs.clear();
+		vals.clear();
+
+		return result;
+	}
+	__declspec(dllexport)
+	void __stdcall Free(OctData x)
+	{
+		delete[] x.Structs;
+		delete[] x.Values;
+	}
+	__declspec(dllexport)
+		void __stdcall FreeTex(OctTexture x)
+	{
+		delete[] x.Structs;
+		delete[] x.Texture;
+	}
+}
+
+
+
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserved)
+{
+	return TRUE;
+}
+```
+
+### SdfGen/framework.h
+```
+#pragma once
+
+#define WIN32_LEAN_AND_MEAN             // Exclude rarely-used stuff from Windows headers
+// Windows Header Files
+#include <windows.h>
+```
+
+### SdfGen/math.cpp
+```
+#include "pch.h"
+#include "math.h"
+
+Vector3 operator+(Vector3 a, Vector3 b)
+{
+	return { a.x+b.x, a.y+b.y, a.z+b.z };
+}
+
+Vector3 operator-(Vector3 a, Vector3 b)
+{
+	return { a.x-b.x, a.y-b.y, a.z-b.z };
+}
+Vector3 operator*(Vector3 a, float b)
+{
+	return { a.x * b, a.y * b, a.z * b };
+}
+
+Vector3 operator/(Vector3 a, float b)
+{
+	return { a.x / b, a.y / b, a.z / b };
+}
+
+
+float Vector3::Dot(Vector3 a, Vector3 b)
+{
+	return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+Vector3 Vector3::ElementMin(Vector3 a, Vector3 b)
+{
+	return Vector3(fmin(a.x, b.x), fmin(a.y, b.y), fmin(a.z, b.z));
+}
+
+Vector3 Vector3::ElementMax(Vector3 a, Vector3 b)
+{
+	return Vector3(fmax(a.x, b.x), fmax(a.y, b.y), fmax(a.z, b.z));
+}
+
+
+
+float saturate(float x)
+{
+	return x > 1 ? 1 : (x < 0 ? 0 : x);
+}
+```
+
+### SdfGen/math.h
+```
+#pragma once
+
+struct Vector3
+{
+	float x;
+	float y;
+	float z;
+
+	Vector3()
+	{
+		x = 0;
+		y = 0;
+		z = 0;
+	}
+	Vector3(float X)
+	{
+		x = X;
+		y = X;
+		z = X;
+	}
+
+	Vector3(float X, float Y, float Z)
+	{
+		x = X;
+		y = Y;
+		z = Z;
+	}
+
+	inline float LengthSquared()
+	{
+		return  x*x + y*y + z*z;
+	}
+	inline float Length()
+	{
+		return sqrt(LengthSquared());
+	}
+	static float Dot(Vector3 a, Vector3 b);
+	static Vector3 ElementMin(Vector3 a, Vector3 b);
+	static Vector3 ElementMax(Vector3 a, Vector3 b);
+	static Vector3 split(int i)
+	{
+		return Vector3(i % 2, (i / 2) % 2, (i / 2 / 2) % 2);
+	}
+};
+Vector3 operator+(Vector3 a, Vector3 b);
+Vector3 operator-(Vector3 a, Vector3 b);
+Vector3 operator*(Vector3 a, float b);
+Vector3 operator/(Vector3 a, float b);
+
+float saturate(float x);
+
+
+struct Vertex
+{
+	Vector3 Position;
+	Vector3 Normal;
+};
+
+struct Face
+{
+	Vector3 *a, *b, *c;
+};
+```
+
+### SdfGen/obj_reader.cpp
+```
+#include "pch.h"
+#include "obj_reader.h"
+
+using namespace std;
+using namespace gsl;
+
+void InvalidFile()
+{
+	cout << "File format is unsupported or invalid." << endl;
+	throw runtime_error("unsupported");
+}
+
+Vector3 Parse3(ifstream &f)
+{
+	float x, y, z;
+	f >> x >> y >> z;
+	return Vector3(x, y, z);
+}
+
+void ObjParser::ParseFace(ifstream &f)
+{
+	int p = 0;
+	while (f.peek() != '\n') {
+		index vindex, tindex, nindex;
+
+		f >> vindex;
+
+		if (f.get() != '/')
+			InvalidFile();
+
+		if (f.peek() != '/')
+			f >> tindex;
+
+		if (f.get() != '/')
+			InvalidFile();
+
+		f >> nindex;
+
+		verts[vindex - 1].Normal = normals[nindex - 1];
+	}
+}
+
+
+span<Vertex> *ObjParser::Parse(string filename)
+{
+	ifstream file(filename);
+	if (!file.is_open()) {
+		cout << "Could not open file." << endl;
+		throw runtime_error("file");
+	}
+
+	int line = 1;
+	while (!file.eof()) {
+		while (isspace(file.peek()))
+			file.get();
+		if (file.eof())
+			break;
+		switch (file.get()) {
+		case '#':
+		case 'o':
+		case 's':
+			while (file.peek() != '\n' && !file.eof())
+				file.get();
+			break;
+		case 'f':
+			ParseFace(file);
+			break;
+		case 'v':
+			switch (file.get()) {
+				case ' ': 
+					verts.push_back({ Parse3(file), 0 });	break;
+				case 'n': 
+					normals.push_back(Parse3(file));		break;
+				case 't':
+					while (file.peek() != '\n' && !file.eof())
+						file.get();
+					break;
+				default: 
+					break;
+			}
+			break;
+		default:
+			InvalidFile();
+			break;
+		}
+		if (file.fail())
+			InvalidFile();
+
+		line++;
+	}
+	int count = verts.size();
+	span<Vertex> *x = new span<Vertex>(new Vertex[count], count);
+	copy(verts.begin(), verts.end(), x->data());
+	return x;
+}
+```
+
+### SdfGen/obj_reader.h
+```
+#pragma once
+#include "pch.h"
+#include "math.h"
+
+
+class ObjParser
+{
+	std::vector<Vertex> verts;
+	std::vector<Vector3> normals;
+public:
+	ObjParser() { }
+	gsl::span<Vertex> *Parse(std::string filename);
+
+private:
+	void ParseFace(std::ifstream &f);
+};
+```
+
+### SdfGen/pch.cpp
+```
+// pch.cpp: source file corresponding to the pre-compiled header
+
+#include "pch.h"
+
+// When you are using pre-compiled headers, this source file is necessary for compilation to succeed.
+```
+
+### SdfGen/pch.h
+```
+// pch.h: This is a precompiled header file.
+// Files listed below are compiled only once, improving build performance for future builds.
+// This also affects IntelliSense performance, including code completion and many code browsing features.
+// However, files listed here are ALL re-compiled if any one of them is updated between builds.
+// Do not add files here that you will be updating frequently as this negates the performance advantage.
+
+#ifndef PCH_H
+#define PCH_H
+
+// add headers that you want to pre-compile here
+#include <gsl/gsl>
+#include <vector>
+#include <limits>
+#include <iostream>
+#include <fstream>
+#include <string>
+
+#include "framework.h"
+
+inline void CheckError(bool fail, std::string message)
+{
+	if (fail) {
+		std::cout << message << std::endl;
+		throw std::runtime_error(message);
+	}
+}
+
+#endif //PCH_H
+```
+
+### SdfGen/ply_reader.cpp
+```
+#include "pch.h"
+#include "ply_reader.h"
+
+using namespace std;
+using namespace gsl;
+
+const string invalid_message = "File format is unsupported or invalid.";
+
+bool SystemBigEndian(void)
+{
+	union { uint32_t i; char c[4]; } test = { 0x01020304 };
+	return test.c[0] == 1;
+}
+void SwapEndianness(Vertex &x)
+{
+	CheckError(true, "Not implemented");
+}
+void SwapEndianness(span<Vertex> buffer)
+{
+	for (Vertex &v : buffer) {
+		SwapEndianness(v);
+	}
+}
+
+void Search(ifstream &file, string word)
+{
+	string last = "";
+	while (last != word) {
+		file >> last;
+		CheckError(!file, invalid_message);
+	}
+}
+
+span<Vertex> *Parse(string filename)
+{
+	ifstream file(filename, ios::binary);
+	CheckError (!file.is_open(), "Could not open file.");
+
+	auto verts = new vector<Vertex>();
+	bool big_endian = false;
+
+	string word;
+	file >> word;
+	CheckError(word != "ply", invalid_message);
+	file >> word;
+	CheckError(word != "format", invalid_message);
+	file >> word;
+	if (word == "ascii")
+		CheckError(true, "ASCII");
+	else if (word == "binary_big_endian")
+		big_endian = true;
+	else if (word == "binary_little_endian")
+		big_endian = false;
+	else
+		CheckError(true, invalid_message);
+
+	Search(file, "vertex");
+	int vertcount;
+	file >> vertcount;
+	Search(file, "end_header");
+	file.get();
+
+	span<Vertex> *dest = new span<Vertex>(new Vertex[vertcount], vertcount);
+	file.read((char *) dest->data(), vertcount * sizeof(Vertex));
+
+	if (big_endian != SystemBigEndian())
+		SwapEndianness(*dest);
+
+	return dest;
+}
+```
+
+### SdfGen/ply_reader.h
+```
+#pragma once
+#include "pch.h"
+#include "math.h"
+
+gsl::span<Vertex> *Parse(std::string filename);
+```
+
+### SdfBox/Properties/AssemblyInfo.cs
+```
+﻿using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+
+// General Information about an assembly is controlled through the following
+// set of attributes. Change these attribute values to modify the information
+// associated with an assembly.
+[assembly: AssemblyTitle("SdfBox")]
+[assembly: AssemblyDescription("")]
+[assembly: AssemblyConfiguration("")]
+[assembly: AssemblyCompany("")]
+[assembly: AssemblyProduct("SdfBox")]
+[assembly: AssemblyCopyright("Copyright ©  2018")]
+[assembly: AssemblyTrademark("")]
+[assembly: AssemblyCulture("")]
+
+// Setting ComVisible to false makes the types in this assembly not visible
+// to COM components.  If you need to access a type in this assembly from
+// COM, set the ComVisible attribute to true on that type.
+[assembly: ComVisible(false)]
+
+// The following GUID is for the ID of the typelib if this project is exposed to COM
+[assembly: Guid("ccd4ba2d-29cc-4ba4-a500-d37be82aa03a")]
+
+// Version information for an assembly consists of the following four values:
+//
+//      Major Version
+//      Minor Version
+//      Build Number
+//      Revision
+//
+// You can specify all the values or you can default the Build and Revision Numbers
+// by using the '*' as shown below:
+// [assembly: AssemblyVersion("1.0.*")]
+[assembly: AssemblyVersion("1.0.*")]
+[assembly: AssemblyFileVersion("1.0.0.0")]
+```
+
+### SdfBox/Shaders/Compute.hlsl
+```
+#pragma warning( disable: 3571  )
+
+#define groupSize 12
+#define subdiv 2
+#define textureWidth 8192
+
+
+Texture2D values : register(t0);
+SamplerState samp : register(s0);
+
+static uint index = 0;
+static float2 dimensions;
+
+float sam(float2 p)
+{
+    return values.SampleLevel(samp, (p + float2(.5, .5)) * dimensions, 0).x;
+}
+float sample_at(float3 d, float scale)
+{
+    float2 p = int2((index * 4) % textureWidth, index * 4 / textureWidth * 2);
+    float2 pl = (d.xy + p);
+    float2 ph = (d.xy + p + float2(2, 0));
+
+    float loadL = sam(d.xy + p);
+    float loadH = sam(d.xy + p + float2(2, 0));
+    float result = (lerp(loadL, loadH, d.z) - .25) * scale * 2;
+    return result;// - .2 * result * result;
+}
+
+struct Cube
+{
+    float3 lower;
+    float scale;
+    
+    void scale_up()
+    {
+        scale *= 2;
+        lower = floor(lower / scale) * scale;
+    }
+    void scale_down(int3 p)
+    {
+        scale /= 2;
+        lower += p * scale;
+    }
+    float3 higher()
+    {
+        return lower + scale;
+    }
+    bool inside(float3 pos)
+    {
+        return all(lower <= pos) && all(pos <= higher());
+    }
+    float interpol_world(float3 pos)
+    {
+        float3 d = saturate((pos - lower) / scale); //smoothstep(lower, higher, pos);//
+        return sample_at(d, scale);
+    }
+};
+
+static Cube box;
+
+
+struct Oct
+{
+    int parent;
+    int children;
+};
+
+struct Info
+{
+	float3x3 heading;
+	float3 position;
+	float margin;
+	float2 screen_size;
+	uint buffer_size;
+	float limit;
+	float3 light;
+	float strength;
+    float fov;
+};
+
+StructuredBuffer<Oct> data : register(t1);
+cbuffer B : register(b0)
+{
+	Info inf;
+}
+Oct find(float3 pos)
+{
+    int iterations = 0;
+    Oct c = data[index];
+    
+    while (!box.inside(pos) && c.parent >= 0) {
+        index = c.parent;
+        c = data[index];
+        box.scale_up();
+    }
+    while (index < inf.buffer_size && iterations < 12 && c.children >= 0)
+    {
+        int3 dir = (int3) saturate((pos - box.lower) / box.scale * subdiv);
+        int p = dot(dir, int3(1, subdiv, subdiv * subdiv));
+        index = c.children + p;
+        c = data[index];
+        box.scale_down(dir);
+        iterations++;
+    }
+    return c;
+}
+
+
+
+float3 gradient(float3 pos)
+{
+    float3 d = saturate((pos - box.lower) / box.scale);
+    float2 p = int2((index * 4) % textureWidth, index * 4 / textureWidth * 2);
+    float2 ph = p + float2(2, 0);
+
+    float2 xzl = (float2(d.x, 0) + p);
+
+    float xl = lerp(sam(float2(0, d.y) + p), sam(float2(0, d.y) + ph), d.z);
+    float xh = lerp(sam(float2(1, d.y) + p), sam(float2(1, d.y) + ph), d.z);
+
+    float yl = lerp(sam(float2(d.x, 0) + p), sam(float2(d.x, 0) + ph), d.z);
+    float yh = lerp(sam(float2(d.x, 1) + p), sam(float2(d.x, 1) + ph), d.z);
+    
+    float zl = sam(d.xy + p);
+    float zh = sam(d.xy + ph);
+
+    return float3(xh-xl, yh-yl, zh-zl);
+}
+/*
+float3 gradient(float3 pos)
+{
+    float2 d = float2(box.scale * 0.5, 0);
+    find(pos);
+    float c = box.interpol_world(pos);
+    find(pos + d.xyy);
+    float dx = box.interpol_world(pos + d.xyy);
+    find(pos + d.yxy);
+    float dy = box.interpol_world(pos + d.yxy);
+    find(pos + d.yyx);
+    float dz = box.interpol_world(pos + d.yyx);
+    return float3(dx - c, dy - c, dz - c);
+}
+*/
+
+float2 box_intersect(Oct c, float3 pos, float3 dir)
+{
+    float3 inv_dir = 1 / dir;
+    float3 t1 = (box.lower - pos) * inv_dir;
+    float3 t2 = (box.higher() - pos) * inv_dir;
+
+    return float2(max(max(
+		min(t1.x, t2.x),
+		min(t1.y, t2.y)),
+		min(t1.z, t2.z)), // three intersections behind pos
+	min(min(
+		max(t1.x, t2.x),
+		max(t1.y, t2.y)),
+		max(t1.z, t2.z))); // three intersections after pos
+}
+
+float3 ray(uint2 coord)
+{
+	float2 screendir = (float2)coord / inf.screen_size.y - float2(inf.screen_size.x / inf.screen_size.y * .5, .5);
+	float3 dir = mul(float3(screendir * inf.fov, .5), inf.heading);
+	return normalize(dir);
+}
+
+
+RWTexture2D<float4> target : register(u0);
+
+void set(float4 value, uint2 coord)
+{
+	target[coord.xy] = value;
+}
+
+
+
+[numthreads(groupSize, groupSize, 1)]
+void main(uint2 coord : SV_DispatchThreadID)//uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThreadID)
+{
+    float3 pos = inf.position;
+    values.GetDimensions(dimensions.x, dimensions.y);
+    dimensions = 1 / dimensions;
+
+    float3 dir = ray(coord.xy);
+	float prox = 1;
+    //float step = 1;
+    box.lower = float3(0, 0, 0);
+    box.scale = 1;
+
+	int i;
+	for (i = 0; (prox > inf.margin * 2 || prox < 0) && i < 100; i++) {
+		if (dot(pos, pos) > inf.limit) {
+            float3 c = float3(0.005, 0.01, 0.2);
+			set(float4(c, i), coord);
+			return;
+		}
+		find(pos);
+        prox = box.interpol_world(pos);
+        pos += dir * prox;// * (1 - inf.margin);
+    }
+
+	dir = normalize(inf.light - pos);
+	pos += dir * inf.margin;
+	float angle = dot(dir, normalize(gradient(pos)));
+	if (angle < 0) {
+		set(float4(0, 0, 0, i), coord);
+		return;
+	}
+	float dist = length(inf.light - pos) / 2;
+    int j;
+	for (j = 0; j < 40 && prox > -inf.margin; j++) {
+		if (prox > dist || any(pos < 0) || any(pos > 1)) {
+			float attenuation = angle / (dist*dist) * (exp2(inf.strength) - 1);
+			set(float4(attenuation, attenuation, attenuation, i+j), coord);
+			return;
+		}
+        
+        if (prox < inf.margin)
+            if (dot(gradient(pos), dir) < 0)
+                break;
+        
+		find(pos);
+        prox = box.interpol_world(pos);
+		pos += dir * (prox + inf.margin);
+	}
+	set(float4(0, 0, 0, i+j), coord);
+	return;
+}
+```
+
+### SdfBox/Shaders/DisplayFrag.hlsl
+```
+//#include "Cast.hlsli"
+
+struct FragmentIn
+{
+    float4 Position : SV_Position;
+    float4 Color : COLOR0;
+};
+
+Texture2D image : register(t0);
+cbuffer B : register(b0)
+{
+	bool debug;
+}
+SamplerState imageSampler;
+
+float4 FS(FragmentIn input) : SV_Target0
+{
+	uint2 dimensions;
+	image.GetDimensions(dimensions.x,dimensions.y);
+    float4 val = image.Sample(imageSampler, input.Position.xy / dimensions);
+	if(debug)
+		return float4(1, 1, 1, 0) * val.w / 140;
+    else
+        return pow(val, 1 / 2.2);
+}
+```
+
+### SdfBox/Shaders/DistFind.hlsl
+```
+#define MININIZE(element, distance) element = min(sqrlen(distance), element)
+
+struct OctPrimitive
+{
+	float scale;
+	float3 lowerCorner;
+	float4 lower_verts;
+	float4 higher_verts;
+	int to_be_split;
+	int next_element;
+};
+
+struct Info
+{
+	int vertex_amount;
+	float precision;
+	float min_scale;
+	float pad;
+};
+
+StructuredBuffer<float3> vertices : register(t0);
+RWStructuredBuffer<OctPrimitive> data : register(t1);
+cbuffer B : register(b0)
+{
+	Info inf;
+}
+
+float sqrlen(float3 a)
+{
+	return dot(a, a);
+}
+
+[numthreads(8, 1, 1)]
+void CS(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThreadID)
+{
+	OctPrimitive p = data[groupID.x * 8 + threadID.x];
+	float scale = p.scale;
+	float3 corner1OO = p.lowerCorner + float3(scale, 0, 0);
+	float3 cornerO1O = p.lowerCorner + float3(0, scale, 0);
+	float3 corner11O = p.lowerCorner + float3(scale, scale, 0);
+	float3 cornerOO1 = p.lowerCorner + float3(0, 0, scale);
+	float3 corner1O1 = p.lowerCorner + float3(scale, 0, scale);
+	float3 cornerO11 = p.lowerCorner + float3(0, scale, scale);
+	float3 corner111 = p.lowerCorner + float3(scale, scale, scale);
+	float3 center = p.lowerCorner + float3(scale, scale, scale) / 2;
+	float center_dist = -100;
+	float corner_dist = .8660254*scale;
+	for (int i = 0; i < inf.vertex_amount; i++) {
+		if (distance(center, vertices[i]) + corner_dist < center_dist) {
+			p.lower_verts.x = min(sqrlen(p.lowerCorner - vertices[i]), p.lower_verts.x);
+			p.lower_verts.y = min(sqrlen(corner1OO - vertices[i]), p.lower_verts.y);
+			p.lower_verts.z = min(sqrlen(cornerO1O - vertices[i]), p.lower_verts.z);
+			p.lower_verts.w = min(sqrlen(corner11O - vertices[i]), p.lower_verts.w);
+			p.higher_verts.x = min(sqrlen(cornerOO1 - vertices[i]), p.higher_verts.x);
+			p.higher_verts.y = min(sqrlen(corner1O1 - vertices[i]), p.higher_verts.y);
+			p.higher_verts.z = min(sqrlen(cornerO11 - vertices[i]), p.higher_verts.z);
+			p.higher_verts.w = min(sqrlen(corner111 - vertices[i]), p.higher_verts.w);
+			center_dist = min(distance(cornerOO1, vertices[i]), center_dist);
+		}
+	}
+	p.lower_verts = sqrt(p.lower_verts);
+	p.higher_verts = sqrt(p.higher_verts);
+	float interpolation = p.lower_verts.x + p.lower_verts.y + p.lower_verts.z + p.lower_verts.w + p.higher_verts.x + p.higher_verts.y + p.higher_verts.z + p.higher_verts.w;
+	if (abs(interpolation / 8 - center_dist) > inf.precision && p.scale > inf.min_scale) {
+		p.to_be_split = 1;
+	}
+
+	data[groupID.x * 8 + threadID.x] = p;
+}
+```
+
+### SdfBox/Shaders/Distancer.hlsl
+```
+#define groupSize 512
+
+struct Face
+{
+	float4 a;
+	float4 b;
+	float4 c;
+};
+
+StructuredBuffer<Face> data : register(t0);
+RWStructuredBuffer<float> result : register(u0);
+
+cbuffer B : register(b0)
+{
+	float4 testPos;
+}
+
+float dot2(float3 v) { return dot(v, v); }
+
+/*
+ * Triangle - exact
+ * from
+ * http://www.iquilezles.org/www/articles/distfunctions/distfunctions.htm
+ */
+float udTriangle(float3 p, Face face)
+{
+	float3 a = face.a.xyz;
+	float3 b = face.b.xyz;
+	float3 c = face.c.xyz;
+	float3 ba = b - a; float3 pa = p - a;
+	float3 cb = c - b; float3 pb = p - b;
+	float3 ac = a - c; float3 pc = p - c;
+	float3 nor = cross(ba, ac);
+
+	int heading = sign(dot(cross(ba, nor), pa)) +
+		sign(dot(cross(cb, nor), pb)) +
+		sign(dot(cross(ac, nor), pc));
+	float sqrval = (abs(heading) < 2)
+		?
+		min(min(dot2(ba * saturate(dot(ba, pa) / dot2(ba)) - pa),
+			dot2(cb * saturate(dot(cb, pb) / dot2(cb)) - pb)),
+			dot2(ac * saturate(dot(ac, pc) / dot2(ac)) - pc))
+		:
+			dot(nor, pa) * dot(nor, pa) / dot2(nor);
+	return sqrt(sqrval);
+	//d = length( pa - ba*clamp(dot(pa, ba)/sqrlen(ba) , 0, 1) ).
+}
+float udBTriangle(float3 v1, float3 v2, float3 v3, float3 p)
+{
+	float3 v21 = v2 - v1; float3 p1 = p - v1;
+	float3 v32 = v3 - v2; float3 p2 = p - v2;
+	float3 v13 = v1 - v3; float3 p3 = p - v3;
+	float3 nor = cross(v21, v13);
+
+	return sqrt((sign(dot(cross(v21, nor), p1)) +
+		sign(dot(cross(v32, nor), p2)) +
+		sign(dot(cross(v13, nor), p3)) < 2.0)
+		?
+		min(min(
+			dot2(v21 * clamp(dot(v21, p1) / dot2(v21), 0.0, 1.0) - p1),
+			dot2(v32 * clamp(dot(v32, p2) / dot2(v32), 0.0, 1.0) - p2)),
+			dot2(v13 * clamp(dot(v13, p3) / dot2(v13), 0.0, 1.0) - p3))
+		:
+		dot(nor, p1) * dot(nor, p1) / dot2(nor));
+}
+
+bool inside(float4 pos, float4 a, float4 b, float4 c)
+{
+	float2 p = pos.xy - a.xy;
+	float2 t = b.xy - a.xy;
+	float2 s = c.xy - a.xy;
+	float txy = t.x / t.y;
+	float syx = s.y / s.x;
+	float u = (p.x - txy * p.y) / (s.x - txy * s.y);
+	float v = (p.y - syx * p.x) / (t.y - syx * t.x);
+	return u >= 0 && v >= 0 && u + v <= 1;
+}
+
+[numthreads(groupSize, 1, 1)]
+void main(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThreadID)
+{
+	uint id = threadID.x + groupID.x * groupSize;
+	Face f = data[id];
+	float dist = udBTriangle(f.a.xyz, f.b.xyz, f.c.xyz, testPos.xyz);//udTriangle(testPos.xyz, f);
+	/*
+	float2 ab = normalize(f.b.xy - f.a.xy);
+	float2 ac = normalize(f.c.xy - f.a.xy);
+
+	float u = dot(testPos.xy - f.a.xy, ab);
+	float v = dot(testPos.xy - f.a.xy, ac);
+	*/
+	if (inside(testPos, f.a, f.b, f.c)) {
+		float3 normal = normalize(cross(f.b.xyz - f.a.xyz, f.c.xyz - f.a.xyz));
+		float t = dot(normal, f.a.xyz - testPos.xyz) / normal.z; //  testPos.xyz + f.a.xyz
+
+		if (t > 0)
+			dist = -dist;
+	}
+
+	result[id] = dist;
+}
+```
+
+### SdfBox/Shaders/Fragment.hlsl
+```
+//#include "Cast.hlsli"
+
+struct FragmentIn
+{
+    float4 Position : SV_Position;
+    float4 Color : COLOR0;
+};
+
+struct Oct
+{
+	int parent;
+	float3 lower;
+	float3 higher;
+	int empty;
+	int4 childrenL;
+	int4 childrenH;
+	float4 vertsL;
+	float4 vertsH;
+
+	bool inside(float3 pos)
+	{
+		return all(lower <= pos) && all(pos <= higher);
+	}
+	float interpol(float3 pos)
+	{
+		float3 d = (pos - lower) / (higher - lower);
+		float cOO = lerp(vertsL.x, vertsL.y, d.x);
+		float cOI = lerp(vertsL.z, vertsL.w, d.x);
+		float cIO = lerp(vertsH.x, vertsH.y, d.x);
+		float cII = lerp(vertsH.z, vertsH.w, d.x);
+		float cO = lerp(cOO, cOI, d.y);
+		float cI = lerp(cIO, cII, d.y);
+		return lerp(cO, cI, d.z);
+	}
+};
+
+struct Info {
+	float3x3 heading;
+	float3 position;
+	float margin;
+	float2 screen_size;
+	uint buffer_size;
+	float limit;
+	float3 light;
+};
+
+StructuredBuffer<Oct> data : register(t0);
+cbuffer B : register(b0)
+{
+	Info inf;
+}
+
+
+Oct find(float3 pos, Oct c)
+{
+    int index = 0;
+	int iterations = 0;
+	while (!c.inside(pos) && c.parent >= 0) {
+		index = c.parent
+		c = data[index];
+	}
+    while (index < inf.buffer_size && iterations < 12) {
+        c = data[index];
+        
+        if (c.childrenL.x < 0) {
+			return c;
+        }
+
+        float3 direction = pos - (c.lower + c.higher) / 2;
+        int p = 0;
+        if (direction.x > 0) {
+            p = 1;
+        }
+        if (direction.y > 0) {
+            p += 2;
+        }
+        if (direction.z > 0) {
+            p += 4;
+		}
+
+		switch (p) {
+			case 0:
+				index = c.childrenL.x; break;
+			case 1:
+				index = c.childrenL.y; break;
+			case 2:
+				index = c.childrenL.z; break;
+			case 3:
+				index = c.childrenL.w; break;
+			case 4:
+				index = c.childrenH.x; break;
+			case 5:
+				index = c.childrenH.y; break;
+			case 6:
+				index = c.childrenH.z; break;
+			case 7:
+				index = c.childrenH.w; break;
+		}
+		iterations++;
+    }
+    return data[0];
+}
+float3 gradient(float3 pos, Oct frame)
+{
+	float3 incX = float3(pos.x + inf.margin, pos.y, pos.z);
+	float3 incY = float3(pos.x, pos.y + inf.margin, pos.z);
+	float3 incZ = float3(pos.x, pos.y, pos.z + inf.margin);
+	float at = frame.interpol(pos);
+	float x = frame.interpol(incX);
+	float y = frame.interpol(incY);
+	float z = frame.interpol(incZ);
+	return float3(x - at, y - at, z - at);
+}
+
+float3 ray(float4 screen)
+{
+	return normalize(mul(float3(screen.x / inf.screen_size.x - .5, screen.y / inf.screen_size.y - .5, .5), inf.heading));
+}
+
+float4 FS(FragmentIn input) : SV_Target0
+{
+	float3 pos = inf.position;
+    float3 dir = ray(input.Position);
+	float prox = 1;
+	Oct current = find(pos, data[0]);
+
+	for (int i = 0; i < 100 && pos.x*pos.x+pos.y*pos.y+pos.z*pos.z < inf.limit && abs(prox) > inf.margin; i++)
+    {
+		current = find(pos, current);//findClose(pos);
+        prox = current.interpol(pos);
+		//return float4(0, prox, 0, .5);
+        
+        if (prox <= inf.margin)
+        {
+			//return float4(1, 0, 0, .5);
+			float3 grad = float3(gradient(pos));
+			//float3 col = normalize(float3(abs(grad.x), abs(grad.y), abs(grad.z)));
+			float grey = 1 - length(normalize(grad) - float3(0, 0, 1)) / 2;
+			float3 col = float3(grey, grey, grey);
+			return input.Color + float4(col, 0);
+        }
+		//return float4(0, 0, 1, .5);
+        pos += dir * prox * (1 + inf.margin);
+    }
+  
+    return input.Color + float4(0.1, 0.2, 0.4, 1);
+}
+```
+
+### SdfBox/Shaders/InsideFinder.hlsl
+```
+#define groupSize 256
+
+struct Face
+{
+	float4 a;
+	float4 b;
+	float4 c;
+};
+
+StructuredBuffer<Face> data : register(t0);
+RWStructuredBuffer<int> result : register(u0);
+
+cbuffer B : register(b0)
+{
+	float4 testPos;
+}
+
+bool inside(float4 pos, float4 a, float4 b, float4 c)
+{
+	float2 p = pos.xy - a.xy;
+	float2 u = b.xy - a.xy;
+	float2 v = c.xy - a.xy;
+	float uyx = u.y / u.x;
+	float vxy = v.x / v.y;
+	float r = (p.x - vxy * p.y) / (u.x - vxy * u.y);
+	float s = (p.y - uyx * p.x) / (v.y - uyx * v.x);
+	return r > 0 && s > 0 && r + s <= 1;
+}
+
+[numthreads(groupSize, 1, 1)]
+void main(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThreadID)
+{
+	uint id = threadID.x + groupID.x * groupSize;
+	Face f = data[id];
+
+	if (inside(testPos, f.a, f.b, f.c)) {
+		float3 normal = normalize(cross(f.b.xyz - f.a.xyz, f.c.xyz - f.a.xyz));
+		float t = dot(normal, f.a.xyz - testPos.xyz) / normal.z;
+
+        if (t > 0) {
+            result[id] = 1;
+            return;
+        }
+    }
+    result[id] = 0;
+}
+```
+
+### SdfBox/Shaders/Layers.hlsl
+```
+#define groupSizeX 24
+#define groupSizeY 24
+
+struct Oct
+{
+	int parent;
+	float3 lower;
+	float3 higher;
+	int empty;
+	int4 childrenL;
+	int4 childrenH;
+	float4 vertsL;
+	float4 vertsH;
+
+	bool inside(float3 pos)
+	{
+		return all(lower <= pos) && all(pos <= higher);
+	}
+	float interpol_world(float3 pos)
+	{
+		float3 d = saturate((pos - lower) / (higher - lower)); //smoothstep(lower, higher, pos);//
+		return interpol_inside(d);
+	}
+	float interpol_inside(float3 d)
+	{
+		float cOO = lerp(vertsL.x, vertsL.y, d.x);
+		float cOI = lerp(vertsL.z, vertsL.w, d.x);
+		float cIO = lerp(vertsH.x, vertsH.y, d.x);
+		float cII = lerp(vertsH.z, vertsH.w, d.x);
+		return lerp(lerp(cOO, cOI, d.y),
+			lerp(cIO, cII, d.y), d.z);
+	}
+};
+
+struct Info
+{
+	float3x3 heading;
+	float3 position;
+	float margin;
+	float2 screen_size;
+	int buffer_size;
+	float limit;
+	float3 light;
+	float strength;
+};
+
+StructuredBuffer<Oct> data : register(t0);
+cbuffer B : register(b0)
+{
+	Info info;
+}
+RWTexture2D<float4> output : register(u0);
+
+Oct find(float3 pos, Oct c)
+{
+	int index = 0;
+	int iterations = 0;
+	if (c.parent >= 0) {
+		do {
+			index = c.parent;
+			c = data[index];
+		} while (!c.inside(pos) && c.parent >= 0);
+	}
+	while (index < info.buffer_size && iterations < 12) {
+		c = data[index];
+
+		if (c.childrenL.x < 0) {
+			return c;
+		}
+
+		float3 direction = pos - (c.lower + c.higher) / 2;
+		int p = 0;
+		if (direction.x > 0) {
+			p = 1;
+		}
+		if (direction.y > 0) {
+			p += 2;
+		}
+		if (direction.z > 0) {
+			p += 4;
+		}
+
+		switch (p) {
+		case 0:
+			index = c.childrenL.x; break;
+		case 1:
+			index = c.childrenL.y; break;
+		case 2:
+			index = c.childrenL.z; break;
+		case 3:
+			index = c.childrenL.w; break;
+		case 4:
+			index = c.childrenH.x; break;
+		case 5:
+			index = c.childrenH.y; break;
+		case 6:
+			index = c.childrenH.z; break;
+		case 7:
+			index = c.childrenH.w; break;
+		}
+		iterations++;
+	}
+	return data[0];
+}
+
+float3 gradient(float3 pos, Oct frame)
+{
+	pos = (pos - frame.lower) / (frame.higher - frame.lower);
+	float3 incX = float3(pos.x + info.margin, pos.y, pos.z);
+	float3 incY = float3(pos.x, pos.y + info.margin, pos.z);
+	float3 incZ = float3(pos.x, pos.y, pos.z + info.margin);
+	float at = frame.interpol_inside(pos);
+	float x = frame.interpol_inside(incX);
+	float y = frame.interpol_inside(incY);
+	float z = frame.interpol_inside(incZ);
+	return float3(x - at, y - at, z - at);
+}
+
+uint2 absoluteCoord(uint3 threadID, uint3 groupID)
+{
+	return threadID.xy + groupID.xy * uint2(groupSizeX, groupSizeY);
+}
+
+
+[numthreads(groupSizeX, groupSizeY, 1)]
+void main(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThreadID)
+{
+	uint2 coord = absoluteCoord(threadID, groupID);
+	float2 screen = (float2) coord / info.screen_size;
+	float3 pos = float3(screen.x, screen.y, info.position.z);
+
+	float val = find(pos, data[0]).interpol_world(pos);
+
+	output[coord.xy] = val > 0 ? float4(1 - 4*val, 0, 0, 0) : float4(0, 0, 1 + 4*val, 0);
+	return;
+}
+```
+
+### SdfBox/Shaders/Plain.hlsl
+```
+//#include "Cast.hlsli"
+
+struct FragmentIn
+{
+    float4 Position : SV_Position;
+    float4 Color : COLOR0;
+};
+
+float4 FS(FragmentIn input) : SV_Target0
+{
+	return input.Color;
+}
+```
+
+### SdfBox/Shaders/Vertex.hlsl
+```
+struct VertexIn
+{
+    float3 Position : POSITION0;
+    float4 Color : COLOR0;
+};
+
+struct FragmentIn
+{
+    float4 Position : SV_Position;
+    float4 Color : COLOR0;
+};
+
+FragmentIn VS(VertexIn input)
+{
+    FragmentIn output;
+    output.Position = float4(input.Position, 1);
+    output.Color = input.Color;
+    return output;
+}
+```

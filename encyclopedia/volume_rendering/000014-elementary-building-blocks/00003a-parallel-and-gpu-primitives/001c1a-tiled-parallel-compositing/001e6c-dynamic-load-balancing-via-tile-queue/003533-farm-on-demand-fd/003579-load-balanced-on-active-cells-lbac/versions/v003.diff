@@ -1,0 +1,189 @@
+--- v002.md
++++ v003.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-LBAC is a parallel isosurface extraction algorithm that partitions a 3D volume into contiguous regions along the Z-axis and dynamically balances the computational workload by equalizing the number of active cells among worker processes [S1]. Unlike its sibling [Load Balanced on Cells (LBC)](52-load-balanced-on-cells-lbc.md), which distributes the total number of cells evenly but suffers from unpredictable active cell distribution, LBAC ensures near-perfect load balancing for the triangulation phase by performing a preliminary analysis of active slice weights [S1]. It builds on [Farm on Demand (FD)](7455-farm-on-demand-fd.md) by using a static, contiguous Z-axis partitioning strategy rather than FD's random task assignment, which minimizes shared vertex overhead but requires a two-phase approach to achieve balance [S1].
++LBAC is a parallel isosurface extraction algorithm that partitions a 3D volume into contiguous regions along the Z-axis and dynamically balances the computational workload by equalizing the number of active cells among worker processes [S1]. Unlike its sibling Load Balanced on Cells (LBC), which distributes the total number of cells evenly but suffers from unpredictable active cell distribution, LBAC ensures near-perfect load balancing for the triangulation phase by performing a preliminary analysis of active slice weights [S1].
+ 
+ ## How it works
+@@ -47,51 +47,36 @@
+     """
+     numW = numP - 1
+-    coordinator_id = 0
+     z_max = volume.shape[2]
+     
+     # Phase 1: Analysis (Data Parallel)
+-    # Each worker processes its initial interval
+-    weights = [0] * numW
++    # Initial partition: each worker gets ~z_max/numP slices
++    worker_ranges = []
++    slice_weights = [0] * z_max
+     for w in range(numW):
+-        initial_start = w * (z_max // numP)
+-        initial_stop = (w + 1) * (z_max // numP)
+-        
+-        active_count = 0
+-        for z in range(initial_start, initial_stop):
+-            # Lightweight classification: count intersections in slice z
+-            # [G] Standard edge-vertex intersection check for marching cubes
+-            active_count += count_intersections_in_slice(volume, z, isovalue)
+-        weights[w] = active_count
+-        
+-    # Coordinator checks for empty isosurface
++        start_z = w * (z_max // numP)
++        stop_z = (w + 1) * (z_max // numP) if w < numW - 1 else z_max
++        worker_ranges.append((start_z, stop_z))
++        for z in range(start_z, stop_z):
++            slice_weights[z] = count_intersections_in_slice(volume, z, isovalue)
++            
++    # Coordinator collects initial weights per worker
++    weights = [sum(slice_weights[s:e]) for s, e in worker_ranges]
++    
+     if sum(weights) == 0:
+-        return None  # Early termination
++        return None  # Early termination if no active slices exist
+         
+     # Phase 2: Balancing (Coordinator)
+-    # Distribute slices to balance active cell counts
+     starts = [0] * numW
+     stops = [0] * numW
+-    active_slice_balancing(weights, starts, stops)
++    active_slice_balancing(slice_weights, weights, starts, stops, numW)
+     
+     # Phase 3: Isoextraction (Data Parallel)
+     results = [None] * numW
+     for w in range(numW):
+-        new_start = starts[w]
+-        new_stop = stops[w]
+-        
+-        vertex_table = []
+-        triangle_table = []
+-        index_table = []
+-        
+-        for z in range(new_start, new_stop):
+-            # Extract triangles for slice z using modified WWMC
+-            # [G] Standard isosurface extraction step
+-            triangles = extract_slice_triangles(volume, z, isovalue)
+-            triangle_table.extend(triangles)
+-            
+-        # Generate index table for shared vertices at interval boundaries
+-        # [G] Standard shared vertex handling step
++        new_start, new_stop = starts[w], stops[w]
++        vertex_table, triangle_table = extract_slice_triangles(
++            volume, new_start, new_stop, isovalue
++        )
+         index_table = generate_shared_vertex_indices(vertex_table, new_start, new_stop)
+-        
+         results[w] = {
+             "vertices": vertex_table,
+@@ -99,30 +84,77 @@
+             "indices": index_table
+         }
+-        
+     return results
+ 
+-def active_slice_balancing(weights, starts, stops):
++def active_slice_balancing(slice_weights, initial_weights, starts, stops, numW):
+     """
+     Distributes slice intervals to balance active cell counts.
+     Uses single-slice granularity.
+     """
+-    total_active = sum(weights)
+-    if total_active == 0:
+-        return
++    total_active = sum(initial_weights)
++    target_load = total_active / numW
++    current_load = 0
++    current_slice = 0
++    
++    for w in range(numW):
++        # Accumulate slices until target load is reached
++        while current_load < target_load and current_slice < len(slice_weights):
++            current_load += slice_weights[current_slice]
++            current_slice += 1
++        starts[w] = current_slice
++        stops[w] = current_slice
++        current_load = 0
+         
+-    target_load = total_active / len(weights)
+-    current_load = 0
+-    current_start = 0
+-    
+-    for w in range(len(weights)):
+-        # Accumulate slices until target load is reached
+-        while current_load < target_load and current_start < len(weights):
+-            # [G] Standard load balancing accumulation step
+-            current_load += weights[current_start]
+-            current_start += 1
+-            
+-        starts[w] = current_start
+-        stops[w] = current_start  # [G] Placeholder for exact interval end logic based on evidence
+-        current_load = 0
++    # Last worker receives all remaining slices
++    if numW > 1:
++        stops[numW - 1] = len(slice_weights)
++
++def count_intersections_in_slice(volume, z, isovalue):
++    """Counts active cells in slice z by checking edge-vertex intersections [G]."""
++    count = 0
++    x_max, y_max = volume.shape[0] - 1, volume.shape[1] - 1
++    for x in range(x_max):
++        for y in range(y_max):
++            # Standard marching cubes cell classification
++            v00 = volume[x, y, z]
++            v10 = volume[x+1, y, z]
++            v01 = volume[x, y+1, z]
++            v11 = volume[x+1, y+1, z]
++            if (v00 - isovalue) * (v10 - isovalue) < 0 or \
++               (v00 - isovalue) * (v01 - isovalue) < 0 or \
++               (v00 - isovalue) * (v11 - isovalue) < 0:
++                count += 1
++    return count
++
++def extract_slice_triangles(volume, start_z, stop_z, isovalue):
++    """Runs modified WWMC on slices [start_z, stop_z) to produce vertices and triangles [G]."""
++    vertex_table = []
++    triangle_table = []
++    for z in range(start_z, stop_z):
++        x_max, y_max = volume.shape[0] - 1, volume.shape[1] - 1
++        for x in range(x_max):
++            for y in range(y_max):
++                # Standard cell classification and triangle generation
++                v00 = volume[x, y, z]
++                v10 = volume[x+1, y, z]
++                v01 = volume[x, y+1, z]
++                v11 = volume[x+1, y+1, z]
++                # Generate triangles if cell is active
++                if (v00 - isovalue) * (v10 - isovalue) < 0 or \
++                   (v00 - isovalue) * (v01 - isovalue) < 0 or \
++                   (v00 - isovalue) * (v11 - isovalue) < 0:
++                    # [G] Standard vertex interpolation and triangle indexing
++                    vertex_table.append((x, y, z))
++                    triangle_table.append((len(vertex_table)-3, len(vertex_table)-2, len(vertex_table)-1))
++    return vertex_table, triangle_table
++
++def generate_shared_vertex_indices(vertices, start_z, stop_z):
++    """Identifies vertices on slice boundaries and assigns shared indices [G]."""
++    index_table = []
++    boundary_z = [start_z, stop_z - 1]
++    for z in boundary_z:
++        for v in vertices:
++            if v[2] == z:
++                index_table.append(vertices.index(v))
++    return index_table
+ ```
+ 
+@@ -135,10 +167,10 @@
+ *   **Empty Isosurfaces:** If the Analysis phase finds no active slices, the algorithm terminates early [S1].
+ *   **I/O Contiguity:** The algorithm assumes contiguous slice access [S1].
+-*   **Shared Vertices:** While LBAC balances triangles well, it produces more shared vertices than LBC because the rebalancing may split contiguous regions differently, though fewer than FD [S1].
++*   **Shared Vertices:** LBAC produces more shared vertices than LBC because the rebalancing may split contiguous regions differently, though fewer than FD [S1].
+ 
+ ## Subtopics
+ 
+ ### Load Balanced on Cells (LBC)
+-Partitions volume by total cell count. Simpler but suffers from uneven active cell distribution. Choose when isosurfaces are homogeneous or when avoiding the Analysis phase overhead is critical [S1]. [LBC](52-load-balanced-on-cells-lbc.md)
++Partitions volume by total cell count. Simpler but suffers from uneven active cell distribution. Choose when isosurfaces are homogeneous or when avoiding the Analysis phase overhead is critical [S1]. LBC
+ 
+ ### Farm on Demand (FD)

@@ -1,0 +1,89 @@
+Minimalist ML framework for Rust. Contribute to guoqingbao/candle development by creating an account on GitHub.
+
+cuda: stage small host-to-device copies through pinned memory ring by ernestas-poskus · Pull Request #9 · guoqingbao/candle · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+ernestas-poskus
+commented
+Nov 28, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Problem
+htod_copy_slice_nosync and storage_from_cpu_storage_owned upload from
+pageable host memory. With a pageable source, cuMemcpyHtoDAsync goes
+through a driver staging buffer and is not fully asynchronous with respect to
+the host. In a decode loop, every small per-step upload (token ids,
+positions, slot mappings, penalty indices) takes host time on the critical
+path.
+In the author's profile of a downstream batched decode step (8B quantized
+model, RTX 3090) there were about 52 such uploads per step at about 60 µs
+each, roughly 3 ms of host stall per step, and the GPU was idle about 29% of
+the time. The raw trace is not attached. The end-to-end RTF effect was
+measured together with other changes, not in isolation.
+Change
+candle-core/src/cuda_backend/device.rs, +99/-10:
+Copies of 1 MiB or less are first memcpy'd into a 32 MiB page-locked ring
+(one per stream, allocated lazily with cuMemHostAlloc, portable flag) and
+uploaded from there, so the async copy really is async.
+When the ring wraps, the host records an event on the stream and waits for
+it once, so no staged bytes from the previous lap are overwritten before
+their DMA has run.
+Kept on the old path: copies over 1 MiB, copies issued while the stream is
+capturing a CUDA graph (a pinned host pointer baked into a graph would be
+overwritten by later laps), and everything when CANDLE_PINNED_HTOD=0.
+storage_from_cpu_storage_owned now goes through
+htod_copy_slice_nosync, so owned uploads get the same staging.
+Rationale
+Staging through pinned memory is the standard way to get truly
+asynchronous small H2D copies. A ring avoids one cuMemHostAlloc per copy, which is itself
+slow.
+Correctness does not depend on timing. The bytes are copied into the ring
+before the call returns, so the caller can drop its Vec immediately. Reuse
+is fenced by the wrap event.
+CUDA graph capture is excluded explicitly.
+Benefit
+Small uploads no longer stall the host. In the profiled workload this let
+the host enqueue the next step while the GPU was still busy.
+Test results
+cargo check -p candle-core --features cuda on this branch, CUDA 12.8
+container, CUDA_COMPUTE_CAP=80: passes (candle-kernels PTX built).
+Not run on a GPU in this review: no CUDA device on the author host. The
+numbers in the Problem section are from the author's earlier downstream
+profiling, not from a run attached to this PR.
+Known limitations
+The ring is allocated per stream and never freed: 32 MiB of pinned memory
+per stream for the life of the process.
+The ring is keyed by the raw CUstream value. A destroyed stream whose
+handle is reused would inherit its ring. That is harmless, because the
+wrap fence is still per stream.
+cuda: stage small host-to-device copies through pinned memory ring
+…
+fc37366
+```
+Uploads from pageable memory block the host until the DMA runs, and the
+DMA is stream-ordered, so each small tensor upload waited for every queued
+kernel. A batched decode step made ~52 of them (60 us each, ~3 ms per
+step), which kept the host from running ahead and left the GPU idle
+~29% of the time. Copies up to 1 MiB now go through a 32 MiB pinned ring
+buffer, unblocking the host immediately.
+```
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

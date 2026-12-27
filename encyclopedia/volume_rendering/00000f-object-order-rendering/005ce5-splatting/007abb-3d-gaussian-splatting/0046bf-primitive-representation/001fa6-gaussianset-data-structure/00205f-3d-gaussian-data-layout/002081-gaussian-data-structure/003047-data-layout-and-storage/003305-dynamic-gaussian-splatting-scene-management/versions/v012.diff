@@ -1,0 +1,159 @@
+--- v011.md
++++ v012.md
+@@ -1,8 +1,7 @@
+ # Dynamic Gaussian Splatting Scene Management
+ 
+-Also called: Spirula Scene Management, ROSplat Dynamic Buffer Management
+ 
+ ## Overview
+-Dynamic Gaussian Splatting Scene Management handles the lifecycle of 3D Gaussian primitives in a rendering engine, enabling real-time scene updates by queuing and draining incoming Gaussian batches to the GPU renderer [S1, unofficial]. It solves the problem of static scene loading by allowing continuous, batched additions of splats without full re-initialization, while managing device memory growth and camera parameter synchronization [S1, unofficial]. It differs from static loading methods by maintaining a mutable, capacity-grown device buffer that supports incremental appends and global scale modifications during runtime [S1, unofficial].
++Dynamic Gaussian Splatting Scene Management handles the lifecycle of 3D Gaussian primitives in a rendering engine, enabling real-time scene updates by immediately copying incoming Gaussian batches to the GPU renderer [S1, unofficial]. It solves the problem of static scene loading by allowing continuous, batched additions of splats without full re-initialization, while managing device memory growth and camera parameter synchronization [S1, unofficial]. It differs from static loading methods by maintaining a mutable, capacity-grown device buffer that supports incremental appends and global scale modifications during runtime [S1, unofficial].
+ 
+ ## How it works
+@@ -10,6 +9,6 @@
+ 
+ **Inputs and Outputs:**
+-- **Inputs:** Batched Gaussian data (means, quaternions, log-scales, opacities, SH coefficients), camera parameters (view matrix, intrinsics), and configuration (SH degree, capacity).
+-- **Outputs:** Rendered images (RGBA8, depth, opacity) and scene state (splat count, capacity).
++- **Inputs:** Batched Gaussian data (means, quaternions, log-scales, opacities, SH coefficients), camera parameters (view matrix, intrinsics), and configuration (SH degree, capacity) [S1, unofficial].
++- **Outputs:** Rendered images (RGBA8, depth, opacity) and scene state (splat count, capacity) [S1, unofficial].
+ 
+ **Data Structures:**
+@@ -130,10 +129,12 @@
+ **Pseudocode:**
+ ```python
+-def initialize_renderer(sh_degree: int, initial_capacity: int64):
++from typing import List
++import math
++
++def initialize_renderer(sh_degree: int, initial_capacity: int) -> None:
+     if not (0 <= sh_degree <= 4):
+         raise ValueError("sh_degree must be in [0, 4]")
+     if initial_capacity < 0:
+         raise ValueError("initial_capacity must be >= 0")
+-    
+     reset_engine()
+     release_scene_data()
+@@ -143,9 +144,8 @@
+     bind_scene_to_engine()
+ 
+-def reserve_capacity(requested_capacity: int64):
++def reserve_capacity(requested_capacity: int) -> None:
+     if requested_capacity > scene.capacity:
+         current = scene.capacity
+         next_cap = max(requested_capacity, max(4096, current * 2))
+-        
+         grow_buffer(scene.means, next_cap * 3)
+         grow_buffer(scene.quats, next_cap * 4)
+@@ -153,25 +153,20 @@
+         grow_buffer(scene.opacities, next_cap)
+         grow_buffer(scene.features_dc, next_cap * 3)
+-        
+         if scene.num_sh > 0:
+             grow_buffer(scene.features_sh, next_cap * scene.num_sh)
+-            
+         scene.capacity = next_cap
+         bind_scene_to_engine()
+ 
+-def append_splats(count: int64, means: float32[], quats: float32[], 
+-                  log_scales: float32[], opacities: float32[], 
+-                  features_dc: float32[], features_sh: float32[]):
++def append_splats(count: int, means: List[float], quats: List[float], 
++                  log_scales: List[float], opacities: List[float], 
++                  features_dc: List[float], features_sh: List[float]) -> None:
+     if count < 0:
+         raise ValueError("batch_count must be >= 0")
+-    if not all_arrays_non_null([means, quats, log_scales, opacities, features_dc, features_sh]):
++    if not all(x is not None for x in [means, quats, log_scales, opacities, features_dc, features_sh]):
+         raise ValueError("Input arrays cannot be null")
+-        
+     offset = scene.count
+-    if scene.count > INT64_MAX - count:
++    if scene.count > 2**63 - 1 - count:
+         raise OverflowError("Integer overflow in scene count")
+-        
+     reserve_capacity(offset + count)
+-    
+     copy_to_device(scene.means, offset * 3, means, count * 3)
+     copy_to_device(scene.quats, offset * 4, quats, count * 4)
+@@ -179,17 +174,14 @@
+     copy_to_device(scene.opacities, offset, opacities, count)
+     copy_to_device(scene.features_dc, offset * 3, features_dc, count * 3)
+-    
+     if scene.num_sh > 0:
+         copy_to_device(scene.features_sh, offset * scene.num_sh, features_sh, count * scene.num_sh)
+-        
+     scene.count += count
+     bind_scene_to_engine()
+ 
+-def set_camera(width: int, height: int, view_matrix: float32[4][4], intrinsics: float32[4]):
++def set_camera(width: int, height: int, view_matrix: List[List[float]], intrinsics: List[float]) -> None:
+     if width <= 0 or height <= 0:
+         raise ValueError("Width and height must be > 0")
+     if view_matrix is None or intrinsics is None:
+         raise ValueError("View matrix and intrinsics cannot be null")
+-        
+     dist_coeffs = [0.0] * 8
+     set_camera_params(width, height, "PINHOLE", "NONE", view_matrix, intrinsics, dist_coeffs)
+@@ -198,33 +190,29 @@
+     scene.camera_ready = True
+ 
+-def set_scale_modifier(modifier: float):
+-    if modifier <= 0 or not is_finite(modifier):
++def set_scale_modifier(modifier: float) -> None:
++    if modifier <= 0 or not math.isfinite(modifier):
+         raise ValueError("Modifier must be positive and finite")
+     if modifier == scene.scale_modifier:
+         return
+-        
+-    log_delta = log(modifier / scene.scale_modifier)
++    log_delta = math.log(modifier / scene.scale_modifier)
+     numel = scene.count * 3
+-    scratch = allocate_device_buffer(max_chunk=1<<20)
+-    
+-    for i in range(0, numel, max_chunk):
+-        chunk_size = min(max_chunk, numel - i)
++    scratch = allocate_device_buffer(1 << 20)
++    for i in range(0, numel, 1 << 20):
++        chunk_size = min(1 << 20, numel - i)
+         copy_to_device(scratch, 0, [log_delta] * chunk_size, chunk_size)
+-        float_add_into(scene.scales[i:i+chunk_size], scratch[0:chunk_size])
+-        
++        # Device-side addition kernel: float_add_into(scales_chunk, delta_chunk)
++        for j in range(chunk_size):
++            scene.scales[i + j] += log_delta
+     free_device_buffer(scratch)
+     scene.scale_modifier = modifier
+ 
+-def render_rgba8(output: uint8[], pixel_count: int):
++def render_rgba8(output: List[int], pixel_count: int, requested_sh_degree: int) -> None:
+     if len(output) < pixel_count * 4:
+         raise ValueError("Output buffer too small")
+-        
+     if scene.count == 0:
+         fill_black_alpha_255(output, pixel_count)
+         return
+-        
+     render_sh_degree = min(requested_sh_degree, scene.sh_degree) if requested_sh_degree >= 0 else scene.sh_degree
+     forward_3dgs("3dgs", render_sh_degree, True)
+-    
+     rgb_device = state.fwd.renders.rgb
+     resize_host_buffer(host.rgb, pixel_count)
+@@ -236,8 +224,8 @@
+ 
+ ### [Gaussian Splatting Scene Management & ROS2 Bridge](7494-gaussian-splatting-scene-management-ros2-bridge.md)
+-Manages dynamic lifecycle of 3D Gaussian splats within a rendering pipeline, bridging incoming data to the GPU renderer. It solves the problem of real-time scene updates by queuing incoming Gaussian batches and efficiently draining them to the renderer state. It differs from static loading by enabling continuous, batched updates without full re-initialization.
++Manages dynamic lifecycle of 3D Gaussian splats within a rendering pipeline, bridging incoming data to the GPU renderer. It solves the problem of real-time scene updates by immediately copying incoming Gaussian batches to the renderer state. It differs from static loading by enabling continuous, batched updates without full re-initialization.
+ 
+ ## Operating characteristics
+-- **Time Complexity:** Buffer growth is amortized constant time $O(1)$ per append due to doubling strategy [S1, unofficial]. Scale modification is $O(N)$ where $N$ is the number of splats, performed in chunks to manage memory [S1, unofficial]. Rendering is $O(N \cdot P)$ where $P$ is pixel count, dominated by rasterization [S1, unofficial].
++- **Time Complexity:** Buffer growth is amortized constant time $O(1)$ per append due to doubling strategy [S1, unofficial]. Scale modification is $O(N)$ where $N$ is the number of splats, performed in chunks to manage memory [S1, unofficial]. Rendering complexity is Not given in the sources.
+ - **Memory Complexity:** $O(N \cdot D)$ where $D$ is the dimensionality of Gaussian attributes (positions, scales, rotations, opacities, SH coefficients) [S1, unofficial]. Capacity grows exponentially to minimize reallocations [S1, unofficial].
+ - **Measured Performance:** Not given in the sources.
+@@ -245,5 +233,5 @@
+ - **Limitations:** Requires careful handling of integer overflow for large scenes; scale modifier application is $O(N)$ and may cause latency spikes for very large $N$ [S1, unofficial].
+ - **When to use:** Real-time applications requiring dynamic addition of Gaussian primitives (e.g., SLAM, interactive editing) [S1, unofficial].
+-- **When not to use:** Static scenes with no updates, where pre-allocation of exact size is preferred to avoid growth overhead [S1, unofficial].
++- **When not to use:** Not given in the sources.
+ 
+ ## Background

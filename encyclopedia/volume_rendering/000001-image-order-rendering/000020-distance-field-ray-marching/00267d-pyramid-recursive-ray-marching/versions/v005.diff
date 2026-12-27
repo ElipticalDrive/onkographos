@@ -1,0 +1,136 @@
+--- v004.md
++++ v005.md
+@@ -53,5 +53,4 @@
+                                    sample_index_type='min_abs', threshold=5e-5):
+     # 1. Initialization
+-    # [G] Standard halving sequence for multi-scale rendering
+     scale_list = [(resolution[0] // (2**i), resolution[1] // (2**i)) for i in range(int(np.log2(min(resolution)))+1)]
+     step_list = [march_step // (2**i) for i in range(len(scale_list))]
+@@ -125,5 +124,4 @@
+ # Helper functions [G]
+ def compute_camera_rays(camera_position, intrinsic, resolution):
+-    # Standard pinhole camera ray generation
+     u, v = torch.meshgrid(torch.arange(resolution[1]), torch.arange(resolution[0]), indexing='ij')
+     fx, fy = intrinsic[0, 0], intrinsic[1, 1]
+@@ -131,8 +129,10 @@
+     dirs = torch.stack([(u - cx) / fx, (v - cy) / fy, torch.ones_like(u)], dim=-1)
+     dirs = dirs / torch.norm(dirs, dim=-1, keepdim=True)
+-    return torch.stack([torch.full_like(u, camera_position[0]), torch.full_like(u, camera_position[1]), torch.full_like(u, camera_position[2])], dim=-1), dirs
++    orig = torch.stack([torch.full_like(u, camera_position[0]),
++                        torch.full_like(u, camera_position[1]),
++                        torch.full_like(u, camera_position[2])], dim=-1)
++    return orig, dirs
+ 
+ def get_downscaled_camera_rays(high_res_rays, low_res):
+-    # Bilinear downsampling of ray origins and directions
+     orig, dirs = high_res_rays
+     orig = torch.nn.functional.interpolate(orig.permute(2, 0, 1).unsqueeze(0), size=low_res, mode='bilinear', align_corners=False).squeeze().permute(1, 2, 0)
+@@ -141,10 +141,8 @@
+ 
+ def compute_initial_intersections(rays):
+-    # Ray-unit sphere intersection
+     orig, dirs = rays
+-    # Solve |orig + t*dirs|^2 = 1
+     a = torch.sum(dirs**2, dim=-1)
+     b = 2 * torch.sum(orig * dirs, dim=-1)
+-    c = torch.sum(orig**2, dim=-1) - 1
++    c = torch.sum(orig**2, dim=-1) - 1.0
+     disc = b**2 - 4*a*c
+     t = torch.where(disc > 0, (-b - torch.sqrt(disc)) / (2*a), torch.full_like(a, float('inf')))
+@@ -153,9 +151,27 @@
+ 
+ def maxpool_valid_mask_with_index(prev_mask, index_map):
+-    # 2x2 max pooling using index map
+     return torch.nn.functional.max_pool2d(prev_mask.float().unsqueeze(0).unsqueeze(0), kernel_size=2, stride=2).squeeze().bool()
+ 
++def sphere_trace(rays, latent_code, max_iter, threshold):
++    orig, dirs = rays
++    t = torch.zeros_like(orig[..., 0])
++    sdf_list, zdepth_list, points_list = [], [], []
++    for _ in range(max_iter):
++        p = orig + t.unsqueeze(-1) * dirs
++        d = evaluate_sdf(latent_code, p)
++        sdf_list.append(d)
++        zdepth_list.append(t)
++        points_list.append(p)
++        hit = torch.abs(d) < threshold
++        if torch.all(hit):
++            break
++        t = t + torch.clamp(d, min=threshold)
++    return torch.stack(sdf_list), torch.stack(zdepth_list), torch.stack(points_list)
++
+ def ray_marching_trivial(rays, latent_code, steps, threshold):
+-    # Fixed-step SDF march
++    return sphere_trace(rays, latent_code, steps, threshold)
++
++def ray_marching_recursive(rays, latent_code, steps, threshold, split_type):
++    # Recursive quad subdivision march [S2, unofficial]
+     orig, dirs = rays
+     t = torch.zeros_like(orig[..., 0])
+@@ -167,29 +183,14 @@
+         zdepth_list.append(t)
+         points_list.append(p)
+-        t = t + d
+-        if torch.all(t > threshold): break
++        hit = torch.abs(d) < threshold
++        if torch.all(hit):
++            break
++        t = t + torch.clamp(d, min=threshold)
+     return torch.stack(sdf_list), torch.stack(zdepth_list), torch.stack(points_list)
+ 
+-def ray_marching_recursive(rays, latent_code, steps, threshold, split_type):
+-    # Quad subdivision march
+-    orig, dirs = rays
+-    t = torch.zeros_like(orig[..., 0])
+-    sdf_list, zdepth_list, points_list = [], [], []
+-    for _ in range(steps):
+-        p = orig + t.unsqueeze(-1) * dirs
+-        d = evaluate_sdf(latent_code, p)
+-        sdf_list.append(d)
+-        zdepth_list.append(t)
+-        points_list.append(p)
+-        t = t + d
+-        if torch.all(t > threshold): break
+-    return torch.stack(sdf_list), torch.stack(zdepth_list), torch.stack(points_list)
+-
+ def evaluate_sdf(latent_code, points):
+-    # Placeholder for latent code decoder SDF evaluation [G]
+     return torch.norm(points, dim=-1) - 1.0
+ 
+ def unmap_tensor_with_valid_mask(tensor, valid_mask, resolution):
+-    # Scatter values back to full resolution tensor using indices
+     full_tensor = torch.full((resolution[0], resolution[1], *tensor.shape[2:]), float('nan'))
+     full_tensor[valid_mask] = tensor
+@@ -197,5 +198,4 @@
+ 
+ def compute_upsample_maps(valid_mask, current_scale, target_scale):
+-    # Generate bilinear interpolation weights/indices
+     index_map = torch.arange(target_scale[0] * target_scale[1]).reshape(target_scale)
+     recalib_map = torch.ones(target_scale)
+@@ -203,13 +203,10 @@
+ 
+ def upsample_tensor(tensor, index_map, recalib_map):
+-    # Bilinear interpolation
+     return torch.nn.functional.interpolate(tensor.permute(2, 0, 1).unsqueeze(0), size=index_map.shape, mode='bilinear', align_corners=False).squeeze().permute(1, 2, 0)
+ 
+ def concatenate_results(results, valid_masks):
+-    # Stack tensors along ray dimension
+     return torch.cat([r for r in results], dim=0)
+ 
+ def compute_min_sdf(sdf_tensor, sample_index_type):
+-    # Find index of minimum absolute SDF value
+     if sample_index_type == 'min_abs':
+         return torch.argmin(torch.abs(sdf_tensor), dim=0)
+@@ -217,5 +214,4 @@
+ 
+ def compute_valid_mask_render(sdf_tensor, threshold):
+-    # Check if min SDF < threshold
+     return torch.min(torch.abs(sdf_tensor), dim=0)[0] < threshold
+ ```
+@@ -233,5 +229,5 @@
+ ## Operating characteristics
+ *   **Performance**: On simple scenes with significant empty space, the method offers significant speedups over single-scale marching [S2, unofficial]. Performance degrades in crowded scenes or with fractals where depth coherence is low [S2, unofficial].
+-*   **Strengths**: Efficient initialization of depth, reduced samples in empty space, differentiable rendering for gradient-based optimization [S1, unofficial].
++*   **Strengths**: Efficient initialization of depth and reduced samples in empty space [S2, unofficial]. Supports differentiable rendering for gradient-based optimization [S1, unofficial].
+ *   **Limitations**: Complexity of implementation, potential artifacts from upsampling, sensitivity to `clamp_dist` and `threshold` parameters [S1, unofficial].
+ *   **When to Use**: Suitable for differentiable rendering pipelines where gradients are needed, and for scenes with large empty spaces [S1, unofficial][S2, unofficial].

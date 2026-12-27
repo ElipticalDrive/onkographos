@@ -1,0 +1,405 @@
+Contribute to quat3d/quat-3d development by creating an account on GitHub.
+
+[R20.x] Closest-depth footprint for DoF and motion blur after TAAU (fixes #115) by tomerab1 · Pull Request #137 · quat3d/quat-3d · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+tomerab1
+commented
+Nov 28, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Collaborator
+Part 1 of #115. Part 2 (the look LUT as a 3D image) is already on master: c6244d5 [R20.8] Look LUT as a 3D image. ColorLutTexture creates a VK_IMAGE_TYPE_3D image with a 3D view, and tonemap.slang samples a Texture3D. With this PR both parts are done.
+Fixes #115
+The problem
+Depth of field and motion blur run at the display extent after TAAU, but they read the jittered render-extent depth and velocity at the nearest texel, and that lookup ignored the jitter. As the Halton jitter cycles, a silhouette pixel switches between foreground and background CoC or motion from one frame to the next, so CoC edges shimmer.
+What changed
+assets/shaders/lib/depth_footprint.slang (new) is a shared helper:
+render_sample_position gives a display pixel's position in render-sample coordinates, including the frame's jitter (the convention from jitter.hpp).
+nearest_render_sample returns the nearest render sample.
+closest_depth_3x3 returns the closest depth over the 3×3 render samples around it, plus that sample's texel.
+closest_depth_at_display_pixel combines the above.
+The footprint is measured in render texels, so it covers the same scene area at any render scale. This is Karis 2014's depth dilation, which Jimenez 2014 also uses for motion blur. Both are cited in the shader and in docs/reading/README.md.
+TAA (taa.slang) now takes its velocity dilation from the same helper. Results are unchanged: the TAA ghosting number (0.0092 / 0.0000) and the upscaler numbers (0.0017 / 0.0009 / 0.0055) match master. The one behaviour difference: when depths tie, the helper keeps the centre sample, where the old loop kept the top-left one.
+DoF:
+coc_at_display_pixel uses the closest depth at this frame's jitter.
+dof_prepare evaluates it once per display pixel and stores it in a new display-extent R16F image (dof_coc), which dof_composite reads. Prepare and composite therefore always agree.
+DofParams grows to 80 bytes (adds jitter).
+Motion blur:
+motion_blur_tiles now also writes each display pixel's half vector (RG16F) and linear depth (R32F), both taken from the closest-depth sample, to display-extent images.
+The reconstruction reads those images. Before, it re-derived them for every one of up to 64 samples per pixel, so the footprint does not multiply the sample cost.
+MotionBlurParams grows to 80 bytes.
+DofInputs and MotionBlurInputs take glm::vec2 jitter (render px). Non-finite values are zeroed and the value is clamped to ±0.5. frame_post.cpp passes FrameScene::jitter.pixels.
+post_common.slang no longer has render_texel, the nearest jitter-unaware lookup.
+Test: tests/render/post_footprint_test.cpp
+GpuPostFootprint.DofSilhouetteIsStableUnderJitter and GpuPostFootprint.MotionBlurSilhouetteIsStableUnderJitter
+Scene: an in-focus disc at 2 m over a defocused background at 50 m with a 4 px checker. In the motion blur case the disc moves 12 px per frame. Display is 128×64, render 64×32 (TAAU at 50 %).
+Each render texel samples the scene at its jittered position, as the GBuffer does. The colour is the converged, antialiased display image.
+Frames go through the real DofPass / MotionBlurPass over the engine's 32-phase Halton cycle (halton_jitter, jitter_phase_count).
+The test bounds the frame-to-frame variance of the output at pixels within 3 display px of the silhouette.
+PostFootprint.JitterMovesTheSilhouetteTexels (CPU) checks the premise: the jitter really moves texels on and off the disc.
+Measured on lavapipe (variance over 32 jitters, mean / max over the silhouette pixels):
+master (nearest texel)
+this PR (closest depth)
+bound
+DoF
+0.0066 / 0.081
+0.00060 / 0.0035
+2e-3 / 1e-2
+Motion blur
+0.0029 / 0.054
+0.00063 / 0.010
+1.5e-3 / 2.5e-2
+Both GPU tests fail on master's passes and pass here. I measured master by building the same test against origin/master sources and shaders, without the jitter input. Before the background was textured (uniform background), DoF measured 0.0072 / 0.088 on master and 0.000003 / 0.00012 here.
+What is left is the background just outside the silhouette, inside the one-texel dilation band, which still alternates between its sharp and blurred colour. Any point-sampled footprint has such a band; dilation moves it off the foreground onto the background.
+Verified locally (lavapipe, no vcpkg)
+Shaders: slangc <shader>.slang -I assets/shaders/lib -target spirv -emit-spirv-directly -fvk-use-entrypoint-name -o … -reflection-json … for dof_prepare dof_tiles dof_dilate dof_gather dof_composite motion_blur_tiles motion_blur_neighbor motion_blur taa, plus every lib/*.slang as a module. All compile with no warnings.
+scripts/check-compile.sh src/renderer/dof_pass.cpp src/renderer/motion_blur_pass.cpp src/renderer/taa_pass.cpp src/app/frame_post.cpp src/app/frame_renderer.cpp src/app/frame_graph.cpp src/app/frame_temporal.cpp tests/render/post_footprint_test.cpp tests/render/cinematic_post_test.cpp: all ok, warning-free (including the player and shipping variants of frame_post.cpp).
+A local engine_tests subset: the rhi TUs, the post / TAA / upscaler passes, tests/support/gpu_context.cpp, and the test files listed in the filter below. Linked against googletest and run with VK_ICD_FILENAMES=…/lvp_icd.json QUAT_REQUIRE_GPU=1 --gtest_filter='*PostFootprint*:GpuDof.*:GpuMotionBlur.*:GpuTaa*:*Upscal*:*MslPortab*': 26/26 passed, including MslPortability.* over the changed shaders. There is no pointer indexing and there are no atomics; these are images only.
+Open
+Not run locally: the full engine_tests and the game link (no vcpkg here). CI covers them.
+Not checked on macOS (MoltenVK) beyond MslPortability.
+Lessons for LEARNINGS
+A closest-depth footprint does not remove jitter flicker; it moves it. For any point-sampled jittered footprint, the frame-to-frame flip zone at a depth edge is one render texel wide whether you take the nearest sample or the 3×3 minimum. Dilation pays off because it moves that zone off the foreground silhouette onto the background just outside it, where the post passes' output changes much less. Judge such a change by measured output variance on a textured background, not on a flat one: a flat background hid the remaining band (DoF 3e-6 there, 6e-4 on a checker).
+When several passes read a per-pixel footprint many times, resolve it once. Motion blur's reconstruction reads a neighbour's velocity and depth up to 64 times per pixel. Resolving the footprint once, in the tile pass that already touches every pixel, keeps the dilation free.
+🤖 Generated with Claude Code
+https://claude.ai/code/session_012i2vyW8NdLg3D5vME8u5eq
+[R20.9] Closest-depth footprint for DoF and motion blur after TAAU (#115
+…
+832b6f9
+```
+)
+
+Depth of field and motion blur run at the display extent after TAAU but
+read the jittered render-extent depth and velocity at the nearest texel, so
+silhouette pixels flipped between foreground and background CoC / motion
+every frame of the jitter cycle.
+
+- lib/depth_footprint.slang: the display pixel's position in render sample
+  coordinates (with this frame's jitter) and the closest depth over the
+  3x3 render samples around the nearest one (Karis 2014; Jimenez 2014).
+  TAA's velocity dilation now uses the same helper.
+- DoF: the CoC of each display pixel comes from that closest depth;
+  dof_prepare stores it in a display-extent R16F image that dof_composite
+  reads, so both stages agree.
+- Motion blur: motion_blur_tiles resolves each display pixel's half vector
+  and linear depth from the closest-depth sample into display-extent images
+  (RG16F, R32F); the reconstruction reads those instead of re-deriving
+  them per sample.
+- DofInputs / MotionBlurInputs take the frame's jitter (FrameScene).
+- GpuPostFootprint: a static in-focus disc over a checkered, defocused
+  background at 50 % render scale through the real passes over a 32-phase
+  Halton cycle; frame-to-frame variance at the silhouette, mean / max:
+  DoF 0.0066 / 0.081 -> 0.00060 / 0.0035, motion blur 0.0029 / 0.054 ->
+  0.00063 / 0.010 (lavapipe).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_012i2vyW8NdLg3D5vME8u5eq
+```
+tomerab1
+marked this pull request as ready for review
+November 28, 2026 17:39
+tomerab1
+commented
+Nov 28, 2026
+View reviewed changes
+tomerab1
+left a comment
+Copy link
+Copy Markdown
+Collaborator
+Author
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Reviewer verdict: no blocking findings in the code. Merge is gated on the screenshot check.
+Technique, checked against the code
+Depth convention. The engine uses standard [0,1] depth: LESS_OR_EQUAL in mesh_pass.cpp, clear to 1.0, and glm::perspective with depth zero-to-one. So "closest = smallest" is correct, and the PR doesn't add a reversed-Z assumption.
+Jitter and texel offsets. rpos = uv*render - 0.5 + jitter matches jitter.hpp and TAA's own resolve. It holds at TAAU 50 % and at native resolution. fs.jitter is zero when TAA is off, so DoF and motion blur get no jitter on an unjittered GBuffer. The ±0.5 clamp is a no-op for halton - 0.5.
+Edge clamping. Both the centre and the neighbours are clamped to the render extent. Duplicate taps at borders are harmless, and ties keep the centre.
+Consistency. The velocity is loaded at the same ClosestSample.texel that supplied the depth, and the CoC is evaluated from that depth. dof_prepare writes the per-display-pixel CoC once, and dof_composite reads it, so the two can no longer disagree. Every display pixel is written, odd extents included.
+Citations. Karis 2014 and Jimenez 2014 are cited in depth_footprint.slang and in docs/reading/README.md. McGuire 2012 remains cited at TileMax. ✔
+Regressions
+TAA. The only behavioural change is the tie-break: centre instead of top-left. The PR reports ghosting and upscaler numbers identical to master.
+DoF near field. Unchanged. The 3×3 min extends near CoC outward by one texel, and tile dilation already spreads it. The far field gets a stable sharp ring of one render texel around in-focus silhouettes. That is intended, and it keeps antialiased edges out of the far blur.
+Motion blur TileMax. It now takes the max over the dilated per-pixel vectors, which is ≥ the old value, so it is still conservative. The reconstruction reads the resolved images, so the footprint is not multiplied by the sample count.
+MoltenVK (#130). Only images: no BDA pointers, no atomics. R16F is added to require_extended_storage_formats. RG16F was already required, and R32F is a mandatory storage format. CI on macOS/MoltenVK and MslPortability.* pass.
+Push constants. DofParams and MotionBlurParams are each 5×float4 = 80 B. The static_asserts are updated, everything is float4 so there are no alignment traps, and the size is well under the 128 B minimum limit.
+Tests
+The variance metric measures silhouette stability properly, and the thresholds sit between the master and PR measurements; they are not tuned to pass. See the inline comment.
+Gap, non-blocking: the tests are weakly sensitive to the jitter sign. Routing TAA through render_sample_position would let the TAAU tests pin it. See the inline comment.
+Conventions
+No #ifdef variants.
+All touched files are ≤ 300 lines.
+CI is green and warning-free on Linux, Windows, macOS and quat-mcp.
+Open before merge
+Screenshots: Publish screenshots was still pending at review time, and there is no runs/pr-137/ on ci-screenshots yet. The renders must be compared against master's before merging. A visible change at DoF or motion-blur silhouettes in the cinematic scenes would be a blocking finding.
+Non-blocking items
+taa.slang should call render_sample_position, so one function carries the jitter convention and TAA's tests cover it.
+Rename the local MotionPixel out (a Slang keyword).
+Add a sentence to dof_common.slang saying the sharp ring outside in-focus silhouettes is intentional.
+Optional: an in-tree negative control for the variance tests.
+Generated by Claude Code
+Comment thread
+assets/shaders/lib/depth_footprint.slang
+// smallest value.
+// A display pixel's position in render sample coordinates (see the header).
+public float2 render_sample_position(int2 display_pixel, float2 display_size,
+tomerab1
+Nov 28, 2026
+Copy link
+Copy Markdown
+Collaborator
+Author
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Non-blocking (test coverage of the jitter mapping). The formula is correct. uv * render - 0.5 + jitter matches jitter.hpp: render pixel i sees unjittered UV (i + 0.5 - jitter) / render, so the display pixel centre lands on sample i = uv*render - 0.5 + jitter. It is right both at 50 % TAAU and at native resolution.
+But only DoF and motion blur call render_sample_position. taa.slang:186 still computes rpos inline. So the TAA/upscaler tests, which actually pin the jitter convention, never exercise this function, and the new variance tests are weak at it.
+Failure scenario: someone later flips the sign (- jitter). The nearest sample then moves by at most one texel, and the 3×3 window still contains the true foreground sample. The silhouette mostly stays on the foreground, so GpuPostFootprint.* would likely still pass while the background band gets noisier.
+Suggested fix: have taa.slang call render_sample_position(p, pc.display_size.xy, pc.render_size.xy, pc.jitter.xy). Then one function carries the convention and the existing TAAU tests cover it. Optionally, add a CPU-reference check for the selected texel per jitter phase.
+Generated by Claude Code
+tomerab1
+Nov 28, 2026
+Copy link
+Copy Markdown
+Collaborator
+Author
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Agreed. In the next commit, taa.slang calls render_sample_position, so the TAA/TAAU tests pin the one convention. The TAA numbers are checked unchanged, and a CPU check of the selected texel per jitter phase is added if it's cheap.
+Generated by Claude Code
+Comment thread
+assets/shaders/lib/motion_blur_common.slang
+Outdated
+int2 p) {
+const ClosestSample s =
+closest_depth_at_display_pixel(depth, p, pc.sizes.xy, pc.sizes.zw, pc.jitter.xy);
+MotionPixel out;
+tomerab1
+Nov 28, 2026
+Copy link
+Copy Markdown
+Collaborator
+Author
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Non-blocking (nit). out is a parameter-direction keyword in Slang/HLSL. It compiles today, since slangc treats it contextually and CI is green on all three platforms. Still, it is fragile across slangc versions and the SPIR-V→MSL path, and it reads oddly. Rename it to m or result.
+Generated by Claude Code
+tomerab1
+Nov 28, 2026
+Copy link
+Copy Markdown
+Collaborator
+Author
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Renamed to result in the next commit.
+Generated by Claude Code
+Comment thread
+tests/render/post_footprint_test.cpp
+const EdgeVariance v = silhouette_variance(*frames);
+std::printf("[dof] silhouette variance over %zu jitters: mean %.6f, max %.6f\n",
+frames->size(), v.mean, v.max);
+EXPECT_LT(v.mean, 2e-3);
+tomerab1
+Nov 28, 2026
+Copy link
+Copy Markdown
+Collaborator
+Author
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Non-blocking. The metric measures the right thing:
+per-pixel temporal variance over the full 32-phase Halton cycle;
+only the 3 px silhouette band;
+static resolved colour, so only the jittered depth and velocity vary;
+IGN noise held still in the motion blur case;
+a textured background, so the residual band counts.
+The bounds sit roughly geometrically between the master and PR measurements (DoF mean 3.3× each side; MB mean 2.4× / 1.9×), so they are not tuned to pass.
+Two notes:
+The "fails on master" evidence lives only in the PR body. Please keep the measured master numbers in the header comment, as you already do. If the harness can run a nearest-texel reference cheaply, an in-tree negative control would make the test self-proving. Not required.
+The MB max bound (2.5e-2 against 0.010 measured) has the thinnest margin toward master (0.054, about 2×). Fine for lavapipe. If a vendor driver's rg16f rounding moves it, widen the mean bound rather than the max.
+Generated by Claude Code
+tomerab1
+Nov 28, 2026
+Copy link
+Copy Markdown
+Collaborator
+Author
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Thanks. The master numbers stay in the test's header comment. The in-tree negative control is left out for now. If a vendor driver moves the motion-blur max, the mean bound is the one to widen, as you say.
+Generated by Claude Code
+Comment thread
+assets/shaders/dof_prepare.slang
+const int2 p = min(q, display_max);
+color[i] = g_color.Load(int3(p, 0)).rgb;
+coc[i] = coc_at_display_pixel(pc, g_depth, p);
+if (all(q == p)) g_coc[p] = coc[i];
+tomerab1
+Nov 28, 2026
+Copy link
+Copy Markdown
+Collaborator
+Author
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Non-blocking (verified correct, noting the trade-off).
+The all(q == p) guard plus the ceil(display / 2) half extent writes every display pixel of dof_coc exactly once, odd extents included. Composite reading the stored CoC removes the prepare/composite disagreement. Good.
+On the trade-off: around an in-focus silhouette, the background within one render texel (2 display px at 50 %) now takes the foreground's ~0 CoC and composites sharp. That is a stable, thin, sharp ring instead of a flickering one. It also keeps the antialiased edge pixels (which hold foreground colour) out of the far blur, which is the desirable direction for far-field bleeding. The near field is unaffected, because the 3×3 min only extends near CoC outward by a texel, and tile dilation already spreads it further.
+Please add one sentence to the dof_common.slang header saying the ring is intentional, so a later reader does not "fix" it.
+Generated by Claude Code
+tomerab1
+Nov 28, 2026
+Copy link
+Copy Markdown
+Collaborator
+Author
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Added in the next commit: the dof_common.slang header now says the sharp ring of one render texel is intentional, and why.
+Generated by Claude Code
+tomerab1
+mentioned this pull request
+Nov 28, 2026
+[S] CI reliability: per-PR screenshot publish group; authenticated Vulkan SDK action
+#147
+Merged
+[R20.9] Review fixes: TAA uses render_sample_position, footprint CPU …
+…
+1e601b8
+```
+…reference, comments (#115)
+
+- taa.slang computes its render-sample position with depth_footprint's
+  render_sample_position, so one function carries the jitter convention
+  for TAA, DoF and motion blur (TAA ghosting 0.0092 / 0.0000 and upscaler
+  0.0017 / 0.0009 / 0.0055 unchanged).
+- GpuPostFootprint.DofFootprintMatchesTheCpuReferenceAtEveryJitter: the
+  display pixels DoF keeps sharp around two isolated in-focus render
+  texels (one on the clamped border) must match a CPU reference of the
+  footprint at all 32 jitter phases. Flipping the jitter's sign in the
+  helper fails it (and the upscaler test).
+- motion_blur_common.slang: the local `out` (a Slang keyword) is `result`.
+- dof_common.slang: the one-texel sharp ring outside in-focus silhouettes
+  is intentional; the header says so.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_012i2vyW8NdLg3D5vME8u5eq
+```
+tomerab1
+commented
+Nov 28, 2026
+Copy link
+Copy Markdown
+Collaborator
+Author
+The Windows failure on 1e601b8 (job 141062894268) isn't caused by this PR. It happened in setup, before any build or test step: jakoch/install-vulkan-sdk-action hit HttpClientError: API rate limit exceeded while downloading lavapipe. It calls the GitHub API without a token, so a busy runner IP runs out of unauthenticated calls. I'll re-run the failed job once the rest of the run finishes.
+Proposed CI fix (orchestrator's call, since it touches the shared setup): pass the job token to the action in .github/actions/setup-build/action.yml with github_token: ${{ github.token }}. The action asks for this in its own log: "please set github_token as action input or a GITHUB_TOKEN in your environment".
+Generated by Claude Code
+tomerab1
+pushed a commit
+that referenced
+this pull request
+Nov 28, 2026
+[S] CI: authenticate the Vulkan SDK action's GitHub API calls (#73)
+…
+274d2a5
+```
+jakoch/install-vulkan-sdk-action looks up lavapipe and SDK releases through
+the GitHub API; unauthenticated, those calls share the runner's 60 requests
+per hour and Windows jobs failed in setup with "API rate limit exceeded"
+(#137 today, the merge train earlier). Pass the job token.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_012i2vySKdwJq6HcKNcQaXMn
+```
+claude
+added 2 commits
+November 28, 2026 19:48
+Merge remote-tracking branch 'origin/master' into feat/r20-footprint
+d40702d
+Merge remote-tracking branch 'origin/master' into feat/r20-footprint
+aef8de9
+Hide details
+View details
+tomerab1
+merged commit e9b371f
+into
+master
+Nov 28, 2026
+6 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+tomerab1
+pushed a commit
+that referenced
+this pull request
+Nov 28, 2026
+Merge origin/master (splines #131, grass v2 #143, footprint #137) int…
+…
+0ab96f6
+```
+…o feat/g19-terrain-edits
+
+The terrain edits' grass mask moves onto grass v2: grass_ground_at samples
+the tiles' edit paint alpha (grass_common.slang), and both the blades
+(grass_generate, bindings 10-13) and the new ground cover (grass_ground,
+bindings 8-11) use grass_ground_keep, so a painted-out path gets neither
+blades nor a grass-coloured cover tint. Pinned lists take both sides
+(terrain_edits after terrain; spline before mesh).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_012i2vyVrTRhXxZkFXUcMdL5
+```
+tomerab1
+pushed a commit
+that referenced
+this pull request
+Nov 28, 2026
+Merge origin/master (17a64ea: #131, #143 grass v2, #137 R20 footprint, …
+…
+36d5ac1
+```
+…#139 HDRI clock) into fix/hidpi-rendering
+
+Conflict in editor_shell.cpp: draw_renderer_panel takes both master's HDRI
+sun (HdriPanel::sun) and this branch's resolution text.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_012i2vySKdwJq6HcKNcQaXMn
+```
+tomerab1
+mentioned this pull request
+Nov 29, 2026
+[P8.2] Release v0.2.0: notes and version bump
+#216
+Merged
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+2 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

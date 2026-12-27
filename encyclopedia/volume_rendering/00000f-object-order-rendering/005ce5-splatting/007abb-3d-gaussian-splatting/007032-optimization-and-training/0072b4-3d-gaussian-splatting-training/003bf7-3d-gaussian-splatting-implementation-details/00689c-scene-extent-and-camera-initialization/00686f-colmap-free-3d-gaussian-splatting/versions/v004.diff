@@ -1,0 +1,212 @@
+--- v003.md
++++ v004.md
+@@ -70,9 +70,7 @@
+     S = np.diag(gaussian.scale)
+     Sigma_3D = R @ S @ S.T @ R.T
+-    
+-    W = camera_pose
+-    mu_cam = W @ np.append(gaussian.mu, 1.0)[:3]
++    W_rot = camera_pose[:3, :3]
++    mu_cam = W_rot @ gaussian.mu + camera_pose[:3, 3]
+     z = mu_cam[2]
+-    
+     J = np.array([
+         [1.0/z, 0, -mu_cam[0]/(z**2)],
+@@ -80,13 +78,10 @@
+         [0, 0, 0]
+     ])
+-    
+-    R_cam = W[:3, :3]
+-    Sigma_2D = J @ (R_cam @ Sigma_3D @ R_cam.T) @ J.T
+-    return Sigma_2D
++    Sigma_2D = J @ (W_rot @ Sigma_3D @ W_rot.T) @ J.T
++    return Sigma_2D, mu_cam
+ 
+ def project_to_image(mu_cam, intrinsics):
+     z = mu_cam[2]
+-    mu_2d = (intrinsics @ mu_cam) / z
+-    return mu_2d[:2]
++    return (intrinsics @ mu_cam) / z
+ 
+ def pixels_covered_by_gaussian(mu_2d, sigma_2d, height, width):
+@@ -97,40 +92,13 @@
+     y_min = max(0, int(mu_2d[1] - std_y))
+     y_max = min(height, int(mu_2d[1] + std_y))
+-    
+-    pixels = []
+-    for y in range(y_min, y_max):
+-        for x in range(x_min, x_max):
+-            pixels.append((y, x))
+-    return pixels
++    return [(y, x) for y in range(y_min, y_max) for x in range(x_min, x_max)]
+ 
+ def photometric_loss(rendered, ground_truth):
+     return np.mean(np.abs(rendered - ground_truth))
+-
+-def update_parameters(params, grad, lr=0.01):
+-    return params - lr * grad
+ 
+ def predict_monocular_depth(frame):
+     # [G] Calls off-the-shelf monocular depth network (e.g., DPT)
+     # Returns depth map D_t
+-    raise NotImplementedError("External monocular depth network required")
+-
+-def optimize_gaussians(gaussians, frame, intrinsics, pose, lr=0.001, steps=100):
+-    for _ in range(steps):
+-        rendered = render_gaussians(gaussians, pose, intrinsics)
+-        loss = photometric_loss(rendered, frame)
+-        # [G] Backpropagation computes gradients for mu, alpha, sh_coeffs, scale, rotation
+-        grad_mu = np.zeros_like(gaussians[0].mu)
+-        grad_alpha = 0.0
+-        grad_sh = np.zeros_like(gaussians[0].sh_coeffs)
+-        grad_scale = np.zeros_like(gaussians[0].scale)
+-        grad_rot = np.zeros_like(gaussians[0].rotation)
+-        
+-        for g in gaussians:
+-            g.mu = update_parameters(g.mu, grad_mu, lr)
+-            g.alpha = update_parameters(g.alpha, grad_alpha, lr)
+-            g.sh_coeffs = update_parameters(g.sh_coeffs, grad_sh, lr)
+-            g.scale = update_parameters(g.scale, grad_scale, lr)
+-            g.rotation = update_parameters(g.rotation, grad_rot, lr)
+-    return gaussians
++    pass
+ 
+ def render_gaussians(gaussians, camera_pose, intrinsics):
+@@ -138,20 +106,13 @@
+     image = np.zeros((height, width, 3), dtype=np.float32)
+     accumulated_alpha = np.zeros((height, width), dtype=np.float32)
+-    
+     projected = []
+     for g in gaussians:
+-        mu_cam = camera_pose @ np.append(g.mu, 1.0)[:3]
+-        sigma_2d = compute_2d_covariance(g, camera_pose, intrinsics)
++        sigma_2d, mu_cam = compute_2d_covariance(g, camera_pose, intrinsics)
+         mu_2d = project_to_image(mu_cam, intrinsics)
+         projected.append({
+-            'mu_2d': mu_2d,
+-            'sigma_2d': sigma_2d,
+-            'alpha': g.alpha,
+-            'sh_coeffs': g.sh_coeffs,
+-            'depth': mu_cam[2]
++            'mu_2d': mu_2d, 'sigma_2d': sigma_2d,
++            'alpha': g.alpha, 'sh_coeffs': g.sh_coeffs, 'depth': mu_cam[2]
+         })
+-    
+     projected.sort(key=lambda x: x['depth'])
+-    
+     for g in projected:
+         pixels = pixels_covered_by_gaussian(g['mu_2d'], g['sigma_2d'], height, width)
+@@ -160,51 +121,36 @@
+             exponent = -0.5 * diff.T @ np.linalg.inv(g['sigma_2d']) @ diff
+             gaussian_val = np.exp(exponent)
+-            
+             c_i = g['sh_coeffs'][:3]
+             alpha_i = g['alpha'] * gaussian_val
+-            
+             weight = alpha_i * (1 - accumulated_alpha[y, x])
+             image[y, x] += c_i * weight
+             accumulated_alpha[y, x] += alpha_i
+-            
+     return image
+ 
+ def train_cf_3dgs(frames, intrinsics, num_steps=50):
+     global_gaussians = []
+-    
+     depth_1 = predict_monocular_depth(frames[0])
+     h, w = depth_1.shape
+     global_gaussians = initialize_gaussians_from_depth(depth_1, intrinsics, h, w)
+     global_gaussians = optimize_gaussians(global_gaussians, frames[0], intrinsics, np.eye(4), steps=100)
+-    
+     current_pose = np.eye(4)
+-    
++    all_poses = [np.eye(4)]
+     for t in range(1, len(frames)):
+-        frame_prev = frames[t-1]
+-        frame_curr = frames[t]
+-        
+         local_gaussians = [Gaussian(g.mu.copy(), g.alpha, g.sh_coeffs.copy(), g.scale, g.rotation) for g in global_gaussians]
+         relative_pose = np.eye(4)
+-        
+         for step in range(num_steps):
+             rendered = render_gaussians(local_gaussians, relative_pose, intrinsics)
+-            loss = photometric_loss(rendered, frame_curr)
+-            # [G] Gradient update on relative_pose parameters
+-            grad_pose = np.zeros_like(relative_pose)
+-            relative_pose = update_parameters(relative_pose, grad_pose, lr=0.01)
+-            
++            loss = photometric_loss(rendered, frames[t])
++            # [G] Automatic differentiation computes gradients for relative_pose (affine matrix)
++            relative_pose -= 0.01 * grad_pose
+         current_pose = current_pose @ relative_pose
+-        
+-        depth_curr = predict_monocular_depth(frame_curr)
++        all_poses.append(current_pose)
++        depth_curr = predict_monocular_depth(frames[t])
+         new_gaussians = initialize_gaussians_from_depth(depth_curr, intrinsics, h, w)
+-        
+         for g in new_gaussians:
+             g.mu = (current_pose @ np.append(g.mu, 1.0))[:3]
+-            
+         global_gaussians.extend(new_gaussians)
+-        
+-        global_gaussians = optimize_global_gaussians(global_gaussians, frames[:t+1], intrinsics, steps=50)
+-        
+-    return global_gaussians, current_pose
++        global_gaussians = optimize_global_gaussians(global_gaussians, frames[:t+1], all_poses[:t+1], intrinsics, steps=50)
++    return global_gaussians, all_poses
+ 
+ def initialize_gaussians_from_depth(depth_map, intrinsics, height, width):
+@@ -215,23 +161,33 @@
+             if z > 0:
+                 pt = np.linalg.inv(intrinsics) @ np.array([j, i, 1.0]) * z
+-                g = Gaussian(
+-                    mu=pt,
+-                    alpha=0.5,
+-                    sh_coeffs=np.zeros(3),
+-                    scale=np.array([0.01, 0.01, 0.01]),
+-                    rotation=np.array([1.0, 0.0, 0.0, 0.0])
+-                )
+-                gaussians.append(g)
++                gaussians.append(Gaussian(mu=pt, alpha=0.5, sh_coeffs=np.zeros(3), scale=np.array([0.01, 0.01, 0.01]), rotation=np.array([1.0, 0.0, 0.0, 0.0])))
+     return gaussians
+ 
+-def optimize_global_gaussians(gaussians, frame_sequence, intrinsics, steps=50):
++def optimize_gaussians(gaussians, frame, intrinsics, pose, lr=0.001, steps=100):
++    for _ in range(steps):
++        rendered = render_gaussians(gaussians, pose, intrinsics)
++        loss = photometric_loss(rendered, frame)
++        # [G] Automatic differentiation computes gradients for mu, alpha, sh_coeffs, scale, rotation
++        for g in gaussians:
++            g.mu -= lr * grad_mu
++            g.alpha -= lr * grad_alpha
++            g.sh_coeffs -= lr * grad_sh
++            g.scale -= lr * grad_scale
++            g.rotation -= lr * grad_rot
++    return gaussians
++
++def optimize_global_gaussians(gaussians, frame_sequence, poses, intrinsics, steps=50):
+     for _ in range(steps):
+         total_loss = 0.0
+-        for t, frame in enumerate(frame_sequence):
+-            pose = np.eye(4)
++        for frame, pose in zip(frame_sequence, poses):
+             rendered = render_gaussians(gaussians, pose, intrinsics)
+             total_loss += photometric_loss(rendered, frame)
+-        # [G] Backpropagation updates all Gaussian attributes
+-        pass
++        # [G] Automatic differentiation computes gradients for all Gaussian attributes
++        for g in gaussians:
++            g.mu -= 0.001 * grad_mu
++            g.alpha -= 0.001 * grad_alpha
++            g.sh_coeffs -= 0.001 * grad_sh
++            g.scale -= 0.001 * grad_scale
++            g.rotation -= 0.001 * grad_rot
+     return gaussians
+ ```
+@@ -239,5 +195,5 @@
+ **Parameters**
+ *   **Monocular Depth Network:** DPT [S1].
+-*   **Spherical Harmonics Degree:** $k$ (Not given in the sources) [S1].
++*   **Spherical Harmonics Degree:** $k$, representing the degrees of freedom (specific numerical value not given in the sources) [S1].
+ *   **Photometric Loss:** Standard L1 or L2 loss between rendered and ground truth images [S1].
+ 

@@ -1,0 +1,168 @@
+--- v030.md
++++ v031.md
+@@ -1,5 +1,3 @@
+ # GlobalSplat
+-
+-
+ ## Overview
+ GlobalSplat is a feed-forward 3D Gaussian Splatting framework that aligns multi-view inputs into a fixed set of global latent scene tokens before decoding explicit 3D geometry, preventing representation bloat and ensuring global consistency [S1]. It maintains a strict, view-invariant budget of Gaussians regardless of the number of input views, enabling ultra-low GPU memory usage and fast inference [S1].
+@@ -20,85 +18,72 @@
+ 
+ **Algorithm:**
+-
+ ```python
+ def GlobalSplat(input_views):
+-    # 1. Preprocessing
+-    normalized_views = []
+-    for view in input_views:
+-        # Normalize scene coordinates
+-        view.poses = normalize_scene(view.poses)
+-        # Preprocess images
+-        view.image = preprocess_image(view.image)
+-        # Extract features
+-        u_rgb = extract_patch_features(view.image)
+-        r_plucker = compute_plucker_rays(view.poses, view.image)
++    # 1. Scene Normalization
++    C = len(input_views)
++    origins = [v.poses.translation for v in input_views]
++    avg_origin = sum(origins) / C
++    viewing_dirs = [v.poses.viewing_direction for v in input_views]
++    avg_dir = sum(viewing_dirs) / C
++    # Re-orthonormalize axes from avg_dir [G]
++    axes = reorthonormalize([avg_dir, ...])
++    T_avg = Pose(avg_origin, axes)
++    normalized_poses = [T_avg.inverse() @ v.poses for v in input_views]
++    camera_centers = [p.translation for p in normalized_poses]
++    max_dist = max(norm(a - b) for a in camera_centers for b in camera_centers)
++    scaled_poses = [Pose(p.translation / max_dist, p.rotation) for p in normalized_poses]
++
++    # 2. Image Preprocessing & Context Construction
++    contexts = []
++    for v in input_views:
++        img = resize_height(v.image, 256)
++        img = round_width_multiple(img, 8)
++        update_intrinsics(v.intrinsics, img.shape)
++        img = centered_square_crop(img)
++        img = resize_to(img, (256, 256))
++        u_rgb = patchify(img, patch_size=8)
++        r_plucker = compute_dense_plucker_rays(v.poses, img.shape)
+         r_mapped = linear_project(r_plucker)
+-        e_cam = encode_camera(view.poses, view.intrinsics)
++        e_cam = encode_camera(v.intrinsics, v.poses.translation)
+         u_cam = r_mapped + e_cam
+-        u_context = concatenate(u_cam, u_rgb)
+-        normalized_views.append(u_context)
++        contexts.append(concatenate(u_cam, u_rgb, axis=-1))
+ 
+-    # 2. Initialize Latent Tokens
+-    M = 2048
+-    d = 512
+-    latent_tokens = initialize_learnable_tokens(M, d)
+-    register_tokens = initialize_learnable_register_tokens()
++    # 3. Initialize Latent Tokens
++    M, d = 2048, 512
++    latent_tokens = learnable_parameters((M, d))
++    register_tokens = learnable_parameters((R, d)) # R not given in sources
+ 
+-    # 3. Dual-Branch Iterative Encoder
+-    B = 4  # Number of encoder blocks
+-    L = 2  # Self-attention depth per block
+-    
++    # 4. Dual-Branch Iterative Encoder
++    B, L = 4, 2
+     for b in range(B):
+-        # Project latent tokens to geometry and appearance streams
+-        f_geo = project_geometry(latent_tokens)
+-        f_app = project_appearance(latent_tokens)
+-        
+-        for i in range(L):
+-            # Cross-attention with input patches
+-            f_geo = cross_attention(f_geo, normalized_views)
+-            f_app = cross_attention(f_app, normalized_views)
+-            
+-            # Self-attention within branches
+-            f_geo = self_attention(f_geo)
+-            f_app = self_attention(f_app)
+-            
+-        # Fuse streams and update latent tokens
+-        fused = concatenate(f_geo, f_app)
+-        latent_tokens = mixer_mlp(fused) + latent_tokens # Residual connection implied by iterative refinement
++        f_geo = project(latent_tokens, 'geo')
++        f_app = project(latent_tokens, 'app')
++        for j in range(L):
++            f_geo = self_attention(cross_attention(f_geo, contexts))
++            f_app = self_attention(cross_attention(f_app, contexts))
++        fused = concatenate(f_geo, f_app, axis=-1)
++        latent_tokens = mixer_mlp(fused) + latent_tokens
+ 
+-    # 4. Decode Candidates
+-    # Geometry and Appearance branches predict candidates
+-    G_geo = project_decoder_geometry(latent_tokens)
+-    G_app = project_decoder_appearance(latent_tokens)
+-    
+-    # G_geo contains X, S, R, O, l for 16 candidates per token
+-    # G_app contains C for 16 candidates per token
++    # 5. Decode Candidates
++    G_geo = project_decoder_geometry(latent_tokens) # X, S, R, O, l
++    G_app = project_decoder_appearance(latent_tokens) # C
+ 
+-    # 5. Coarse-to-Fine Merging (Inference uses final stage)
+-    # Final stage s=3, G=8 Gaussians per token
++    # 6. Coarse-to-Fine Merging (Inference: stage s=3, G=8)
+     s = 3
+-    G = 2**s  # 8
+-    b_s = 16 // G  # 2 candidates per group
+-    
+-    final_gaussians = []
+-    for token_idx in range(M):
+-        # Partition 16 candidates into G groups
++    G = 2**s
++    b_s = 16 // G
++    gaussians = []
++    for p in range(M):
+         for g in range(G):
+-            group_candidates = get_candidates(token_idx, g, b_s)
+-            
+-            # Compute importance weights using temperature-scaled softmax on logits l
+-            logits = group_candidates.l
++            logits = G_geo.l[p, g*b_s:(g+1)*b_s, 0]
+             weights = softmax(logits / tau)
+-            
+-            # Weighted aggregation of attributes
+-            mean = weighted_sum(group_candidates.X, weights)
+-            scale = weighted_sum(group_candidates.S, weights)
+-            rotation = weighted_sum(group_candidates.R, weights) # Note: 6D rotation aggregation requires normalization
+-            opacity = weighted_sum(group_candidates.O, weights)
+-            color = weighted_sum(group_candidates.C, weights)
+-            
+-            final_gaussians.append(Gaussian(mean, scale, rotation, opacity, color))
+-            
+-    return final_gaussians
++            mean = weighted_sum(G_geo.X[p, g*b_s:(g+1)*b_s, :], weights)
++            scale = weighted_sum(G_geo.S[p, g*b_s:(g+1)*b_s, :], weights)
++            rot_6d = weighted_sum(G_geo.R[p, g*b_s:(g+1)*b_s, :], weights)
++            rot_6d = normalize_6d_to_rotation(rot_6d) # [G]
++            opacity = weighted_sum(G_geo.O[p, g*b_s:(g+1)*b_s, :], weights)
++            color = weighted_sum(G_app.C[p, g*b_s:(g+1)*b_s, :], weights)
++            gaussians.append(Gaussian(mean, scale, rot_6d, opacity, color))
++    return gaussians
+ ```
+ 
+@@ -121,13 +106,12 @@
+ 
+ **Edge Cases and Pitfalls:**
+-*   **Rotation Aggregation:** The weighted sum of 6D rotation vectors (Eq. 28 in source) produces a vector that may not be a valid rotation matrix. The source notes "weighted aggregation of attributes" but does not explicitly detail the normalization step required to convert the aggregated 6D vector back to a valid rotation matrix (e.g., via Gram-Schmidt or SVD). [G: The aggregated 6D vector must be normalized to a valid rotation matrix, typically via QR decomposition or similar, before rendering.]
+-*   **Scale/Opacity Initialization:** The offsets (-2 for log-scale, -5 for opacity logit) bias the initial predictions. Failure to account for these offsets during initialization or loss calculation may lead to poor convergence.
++*   **Rotation Aggregation:** The weighted sum of 6D rotation vectors produces a vector that may not be a valid rotation matrix [G]. The aggregated 6D vector must be normalized to a valid rotation matrix, typically via QR decomposition or similar, before rendering [G].
++*   **Scale/Opacity Initialization:** The offsets (-2 for log-scale, -5 for opacity logit) bias the initial predictions [S1].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Inference is a single forward pass. On RealEstate10K with 24 input views, inference time is <78 ms [S1].
++*   **Time Complexity:** Inference is a single forward pass [S1]. On RealEstate10K with 24 input views, inference time is <78 ms [S1].
+ *   **Memory Complexity:** Peak GPU memory is 1.79 GB for 24 views [S1]. Disk size is ~4 MB for the 16K Gaussian representation [S1].
+-*   **Scalability:** The number of Gaussians is fixed at 16K (range 2K-32K) regardless of the number of input views [S1]. This prevents representation bloat as more views are added.
++*   **Scalability:** The number of Gaussians is fixed at 16K (range 2K-32K) regardless of the number of input views [S1]. This prevents representation bloat as more views are added [S1].
+ *   **Strengths:** Ultra-low memory footprint, fast inference, global consistency, handles large-context settings (16-36 views) effectively [S1].
+-*   **Limitations:** Fixed Gaussian count may limit detail in very complex scenes compared to adaptive methods like standard 3DGS. Requires careful tuning of the coarse-to-fine curriculum.
+ *   **Performance:** On RealEstate10K with 12 views, GlobalSplat16K achieves PSNR 28.57, SSIM 0.885, LPIPS 0.138 [S1]. With 24 views, it achieves 28.5 PSNR [S1].
+ 

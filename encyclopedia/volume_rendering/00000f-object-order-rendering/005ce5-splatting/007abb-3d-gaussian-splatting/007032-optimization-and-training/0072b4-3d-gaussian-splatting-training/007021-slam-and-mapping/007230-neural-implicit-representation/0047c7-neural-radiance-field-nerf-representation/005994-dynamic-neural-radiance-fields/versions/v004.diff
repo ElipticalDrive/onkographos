@@ -1,0 +1,113 @@
+--- v003.md
++++ v004.md
+@@ -49,5 +49,5 @@
+ $$ C(r; \theta, P, \delta, \gamma) = \int_{z_{near}}^{z_{far}} \sigma_\theta(r(t)) \cdot RGB_\theta(r(t), \vec{d}) \cdot T(t) \, dt $$
+ 
+-Where $T(t)$ is the accumulated transmittance along the ray [S1].
++Where $T(t) = \exp\left(-\int_{z_{near}}^t \sigma_\theta(r(\tau)) \, d\tau\right)$ is the accumulated transmittance along the ray [G].
+ 
+ The total loss is the sum of losses for the coarse and fine networks [S1]:
+@@ -155,26 +155,25 @@
+ def sample_rays(rays, num_samples, stratified=False):
+     # rays: (num_rays, 2, 3) -> (origin, direction)
+-    # Generate points between z_near and z_far
+     z_near, z_far = 0.1, 10.0
++    t = torch.linspace(z_near, z_far, num_samples, device=rays.device)
+     if stratified:
+-        t = torch.linspace(z_near, z_far, num_samples, device=rays.device)
+         t = t + torch.rand_like(t) * (z_far - z_near) / num_samples
+-    else:
+-        t = torch.linspace(z_near, z_far, num_samples, device=rays.device)
+     t = t.unsqueeze(0).expand(rays.shape[0], -1) # (num_rays, num_samples)
+     points = rays[:, 0:1, :] + t.unsqueeze(-1) * rays[:, 1:2, :] # (num_rays, num_samples, 3)
+-    dt = torch.diff(torch.cat([torch.zeros_like(t[:, :1]), t], dim=1), dim=1) # (num_rays, num_samples)
++    dt = torch.diff(torch.cat([torch.zeros_like(t[:, :1]), t], dim=1), dim=1).unsqueeze(-1) # (num_rays, num_samples, 1)
+     return points, dt
+ 
+ def importance_sample(points, densities, num_samples):
+     # densities: (num_rays, num_orig_samples, 1)
+-    # Compute weights for sampling
+     weights = densities.squeeze(-1) + 1e-6
+     weights = weights / weights.sum(dim=1, keepdim=True)
+     indices = torch.multinomial(weights, num_samples, replacement=True)
+     new_points = torch.gather(points, 1, indices.unsqueeze(-1).expand(-1, -1, 3))
+-    # Approximate dt for new samples
+-    dt = torch.ones_like(new_points[:, :, 0]) * 0.1
+-    return new_points, dt.unsqueeze(-1)
++    # Recompute dt based on new sample positions along ray direction
++    ray_dirs = points[:, 0:1, :] # direction is constant along ray
++    t_new = torch.bmm((new_points - points[:, 0:1, :]).unsqueeze(1), ray_dirs.unsqueeze(-1)).squeeze(-1)
++    t_sorted, _ = torch.sort(t_new, dim=1)
++    dt_new = torch.diff(torch.cat([torch.zeros_like(t_sorted[:, :1]), t_sorted], dim=1), dim=1).unsqueeze(-1)
++    return new_points, dt_new
+ 
+ def volumetric_render(points, densities, colors, dt):
+@@ -189,5 +188,24 @@
+     return rendered_colors
+ 
+-def train_step(model, frame_index, rays, ground_truth_image, background_image, pose, expression):
++def transform_to_canonical(points, pose):
++    # Apply inverse pose transformation: p_canon = P^{-1} * p_cam
++    # points: (..., 3), pose: (4, 4)
++    ones = torch.ones_like(points[..., :1])
++    points_homo = torch.cat([points, ones], dim=-1) # (..., 4)
++    points_homo_canon = torch.matmul(points_homo, pose.T) # (..., 4)
++    return points_homo_canon[..., :3]
++
++def get_background_colors(rays, background_image, img_h, img_w):
++    # Map ray indices to pixel coordinates and lookup background image
++    # rays: (num_rays, 2, 3) -> (origin, direction)
++    # Returns shape (num_rays, 3)
++    num_rays = rays.shape[0]
++    pixel_indices = torch.arange(num_rays, device=rays.device)
++    u = (pixel_indices % img_w).float()
++    v = (pixel_indices // img_w).float()
++    bg_colors = background_image[v.long(), u.long()]
++    return bg_colors
++
++def train_step(model, frame_index, rays, ground_truth_image, background_image, pose, expression, img_h, img_w):
+     model.optimizer.zero_grad()
+     
+@@ -196,6 +214,5 @@
+     
+     # Transform points to canonical space using pose
+-    # canonical_points = transform_to_canonical(coarse_points, pose)
+-    canonical_points = coarse_points # Placeholder for transformation logic
++    canonical_points = transform_to_canonical(coarse_points, pose)
+     
+     # Get latent code for this frame
+@@ -220,5 +237,5 @@
+     
+     # Background handling: Last sample point color is from background image
+-    bg_colors = get_background_colors(rays, background_image)
++    bg_colors = get_background_colors(rays, background_image, img_h, img_w)
+     fine_color[:, -1, :] = bg_colors
+     
+@@ -226,8 +243,8 @@
+     fine_color_rendered = volumetric_render(fine_points, fine_density, fine_color, fine_dt)
+     
+-    # Compute loss
+-    loss = torch.mean((fine_color_rendered - ground_truth_image) ** 2)
+-    
+-    # Add latent code regularization
++    # Compute loss: sum over pixels
++    loss = torch.sum((fine_color_rendered - ground_truth_image) ** 2)
++    
++    # Add latent code regularization: L2 loss with weight decay lambda = 0.05
+     latent_loss = torch.norm(latent_code, p=2) ** 2 * 0.05
+     loss = loss + latent_loss
+@@ -237,14 +254,4 @@
+     
+     return loss
+-
+-def get_background_colors(rays, background_image):
+-    # Map ray indices to pixel coordinates and lookup background image
+-    # Returns shape (num_rays, 3)
+-    return torch.zeros(rays.shape[0], 3, device=rays.device)
+-
+-def transform_to_canonical(points, pose):
+-    # Apply inverse pose transformation
+-    # Returns shape (..., 3)
+-    return points
+ ```
+ 

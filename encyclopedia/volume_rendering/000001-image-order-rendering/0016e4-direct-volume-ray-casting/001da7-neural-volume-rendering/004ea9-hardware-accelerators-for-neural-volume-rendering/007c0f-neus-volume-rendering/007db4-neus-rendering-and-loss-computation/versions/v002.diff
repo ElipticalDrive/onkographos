@@ -1,0 +1,219 @@
+--- v001.md
++++ v002.md
+@@ -3,118 +3,93 @@
+ 
+ ## Overview
+-NeuS Rendering and Loss Computation is a training methodology for Neural Implicit Surfaces that combines volume rendering with Signed Distance Functions (SDF) to reconstruct 3D geometry and appearance from multi-view images. It distinguishes itself by using Eikonal regularization to enforce the SDF property, a bias loss to align rendered depth with the implicit surface, and feature loss for multi-view consistency, addressing the ambiguity of standard neural rendering where density and color are decoupled from geometric priors.
++NeuS Rendering and Loss Computation is a volume rendering method using Signed Distance Functions (SDF) to represent geometry and a neural network for color, incorporating Eikonal regularization, bias loss to align rendered depth with surface, and feature loss for multi-view consistency [S1, unofficial].
+ 
+ ## How it works
+ **Inputs and Outputs:**
+-- **Inputs:** Camera rays (origin $\mathbf{o}$, direction $\mathbf{d}$), SDF network outputs (signed distance $s$, color $\mathbf{c}$), and optionally multi-view features.
+-- **Outputs:** Rendered RGB image, normal map, depth map, and loss values for optimization.
++- **Inputs:** Camera ray origins $\mathbf{o} \in \mathbb{R}^3$, directions $\mathbf{d} \in \mathbb{R}^3$, near/far clipping distances, SDF network, color network, and optional background color $\mathbf{C}_{bg} \in \mathbb{R}^3$ [S1, unofficial].
++- **Outputs:** Rendered RGB image, surface normals, depth map, and loss tensors for optimization [S1, unofficial].
+ 
+ **Data Structures:**
+-- **Rays:** Batched tensors of shape $[B, 3]$ for origins and directions.
+-- **Samples:** Along each ray, $N$ samples are taken between near and far planes.
+-- **SDF/Color:** Networks output scalar SDF $s \in \mathbb{R}$ and RGB color $\mathbf{c} \in \mathbb{R}^3$ for each sample.
++- **Rays:** Batched tensors of shape $[B, 3]$ for origins and directions [S1, unofficial].
++- **Samples:** $N$ points sampled along each ray between near and far planes [S1, unofficial].
++- **Network Outputs:** Scalar SDF values $s \in \mathbb{R}^{B \times N \times 1}$ and RGB colors $\mathbf{c} \in \mathbb{R}^{B \times N \times 3}$ per sample [S1, unofficial].
+ 
+ **Step-by-Step Method:**
+ 
+-1. **Ray Sampling:** For each pixel, generate rays and sample points $\mathbf{p}_i$ along the ray direction $\mathbf{d}$ between near and far clipping planes. Compute the distance $z_i$ of each sample from the camera origin.
++1. **Ray Sampling and Forward Pass:** Generate rays and sample points $\mathbf{p}_i$ along $\mathbf{d}$ between near and far planes. Compute distances $z_i$ from the camera origin. Query the SDF and color networks at $\mathbf{p}_i$. Compute SDF gradients $\nabla s_i$ via automatic differentiation [S1, unofficial].
++2. **Alpha and Weight Computation:** Convert SDF outputs to alpha values $\alpha_i$. Compute rendering weights using a cumulative product of transmittance with numerical stability epsilon [S1, unofficial].
++3. **Inside-Surface Weighting (Optional):** If rendering only inside the surface or using a foreground mask, compute separate weights for inside samples using the same cumulative product formula [S1, unofficial].
++4. **Color Rendering:** Sum the product of sampled colors and weights. Add a fixed background color scaled by the remaining transmittance [S1, unofficial].
++5. **Normal Estimation:** Weight the SDF gradients by the rendering weights, sum across samples, and normalize to obtain surface normals [S1, unofficial].
++6. **Depth Map Computation:** Compute the expected depth as a weighted average of sample distances [S1, unofficial].
++7. **Surface Point Extraction:** Interpolate ray parameters where the SDF crosses zero to locate surface points [G].
++8. **Loss Computation:** Calculate Eikonal loss (gradient norm penalty), bias loss (SDF value at rendered depth), and feature loss (multi-view consistency) [S1, unofficial].
+ 
+-2. **Alpha and Transmittance Computation:**
+-   Convert SDF values $s_i$ to alpha values $\alpha_i$ using a learned variance $\sigma$ or a fixed function. The transmittance $T_i$ is the probability of the ray surviving up to sample $i$:
+-   $$ T_i = \prod_{j=0}^{i-1} (1 - \alpha_j) $$
+-   The weight $w_i$ for volume rendering is:
+-   $$ w_i = \alpha_i \cdot T_i $$
+-   In implementation, this is computed via cumulative product for stability:
+-   ```python
+-   # alpha shape: [batch_size, n_samples]
+-   # Add epsilon for numerical stability
+-   alpha_safe = alpha + 1e-7
+-   # Cumprod of transmittance (1 - alpha)
+-   # Prepend 1.0 for the first sample
+-   transmittance_cumprod = torch.cumprod(torch.cat([torch.ones([batch_size, 1]), 1. - alpha_safe], -1), -1)[:, :-1]
+-   weights = alpha_safe * transmittance_cumprod
+-   ```
++**Pseudocode:**
++```python
++import torch
++import torch.nn.functional as F
+ 
+-3. **Inside-Surface Weighting (Optional):**
+-   If rendering only the inside of the surface or using a specific foreground mask, compute weights for inside samples only:
+-   ```python
+-   if depth_from_inside_only or object_mask_type == "rendering_foreground_network_mask":
+-       alpha_in = ... # Alpha for inside samples
+-       alpha_in_safe = alpha_in + 1e-7
+-       transmittance_in_cumprod = torch.cumprod(torch.cat([torch.ones([batch_size, 1]), 1. - alpha_in_safe], -1), -1)[:, :-1]
+-       weights_in = alpha_in_safe * transmittance_in_cumprod
+-   ```
++def render_and_compute_loss(rays_o, rays_d, near, far, sdf_net, color_net,
++                            n_samples, background_rgb=None, depth_from_inside_only=False):
++    # 1. Ray sampling and network forward pass
++    t = torch.linspace(near, far, n_samples)
++    p = rays_o[:, None, :] + t[None, :, None] * rays_d[:, None, :]
++    z = torch.sum(p * rays_d[:, None, :], dim=-1)
++    s = sdf_net(p)
++    c = color_net(p)
++    s.requires_grad_(True)
++    gradients = torch.autograd.grad(s.sum(), s, create_graph=True)[0]
+ 
+-4. **Color Rendering:**
+-   Compute the final color $\mathbf{C}$ by summing the weighted colors:
+-   $$ \mathbf{C} = \sum_{i=0}^{N-1} w_i \mathbf{c}_i $$
+-   Add a fixed background color $\mathbf{C}_{bg}$ if provided:
+-   $$ \mathbf{C}_{final} = \mathbf{C} + \mathbf{C}_{bg} \cdot (1 - \sum_{i=0}^{N-1} w_i) $$
+-   Implementation:
+-   ```python
+-   # sampled_color shape: [batch_size, n_samples, 3]
+-   color = (sampled_color * weights[:, :, None]).sum(dim=1)
+-   if background_rgb is not None:
+-       weights_sum = weights.sum(dim=1, keepdim=True)
+-       color = color + background_rgb * (1.0 - weights_sum)
+-   ```
++    # 2. Alpha and weight computation
++    alpha = torch.sigmoid(s)
++    alpha_safe = alpha + 1e-7
++    transmittance = torch.cumprod(torch.cat([torch.ones_like(alpha[:, :1]), 1.0 - alpha_safe], dim=-1), dim=-1)[:, :-1]
++    weights = alpha_safe * transmittance
+ 
+-5. **Normal Estimation:**
+-   Compute the surface normal by weighting the gradient of the SDF by the rendering weights:
+-   $$ \mathbf{n} = \frac{\sum_{i=0}^{N-1} w_i \nabla s_i}{\|\sum_{i=0}^{N-1} w_i \nabla s_i\|} $$
+-   Implementation:
+-   ```python
+-   # gradients shape: [batch_size, n_samples, 3]
+-   normals_weighted = gradients * weights[:, :, None]
+-   if 'inside_sphere' in render_out:
+-       normals_weighted = normals_weighted * render_out['inside_sphere'][..., None]
+-   normals_sum = normals_weighted.sum(dim=1)
+-   normals = normals_sum / (torch.linalg.norm(normals_sum, dim=-1, keepdim=True) + 1e-7)
+-   ```
++    # 3. Inside-surface weighting
++    if depth_from_inside_only:
++        alpha_in = torch.sigmoid(torch.clamp(s, max=0.0))
++        alpha_in_safe = alpha_in + 1e-7
++        transmittance_in = torch.cumprod(torch.cat([torch.ones_like(alpha_in[:, :1]), 1.0 - alpha_in_safe], dim=-1), dim=-1)[:, :-1]
++        weights_in = alpha_in_safe * transmittance_in
++    else:
++        weights_in = weights
+ 
+-6. **Depth Map Computation:**
+-   Compute the expected depth as a weighted average of sample distances $z_i$:
+-   $$ D = \sum_{i=0}^{N-1} \frac{w_i}{\sum_j w_j} z_i $$
+-   Implementation:
+-   ```python
+-   # z_final shape: [batch_size, n_samples]
+-   weights_sum = weights.sum(-1, keepdim=True) + 1e-10
+-   dist_map = torch.sum(weights / weights_sum * z_final, -1)
+-   ```
++    # 4. Color rendering
++    color = (c * weights[:, :, None]).sum(dim=1)
++    if background_rgb is not None:
++        weights_sum = weights.sum(dim=1, keepdim=True)
++        color = color + background_rgb * (1.0 - weights_sum)
+ 
+-7. **Surface Point Extraction:**
+-   Find the intersection of rays with the SDF zero-crossing surface to compute geometric losses:
+-   ```python
+-   d_surface, network_mask = find_surface_points(sdf_all, d_all)
+-   ```
++    # 5. Normal estimation
++    normals_weighted = gradients * weights[:, :, None]
++    normals_sum = normals_weighted.sum(dim=1)
++    normals = normals_sum / (torch.linalg.norm(normals_sum, dim=-1, keepdim=True) + 1e-7)
+ 
+-**Loss Functions:**
++    # 6. Depth map
++    weights_sum_norm = weights.sum(-1, keepdim=True) + 1e-10
++    dist_map = torch.sum(weights / weights_sum_norm * z, -1)
+ 
+-1. **Eikonal Loss:**
+-   Enforce that the gradient of the SDF has unit norm ($\|\nabla s\| = 1$) everywhere:
+-   $$ \mathcal{L}_{eikonal} = \mathbb{E}[\|\nabla s(\mathbf{x})\|_2 - 1]^2 $$
+-   Implementation:
+-   ```python
+-   # gradients shape: [batch_size, n_samples, 3]
+-   gradient_norm = torch.linalg.norm(gradients.reshape(batch_size, n_samples, 3), ord=2, dim=-1)
+-   gradient_error = (gradient_norm - 1.0) ** 2
+-   ```
++    # 7. Surface point extraction (linear zero-crossing interpolation) [G]
++    signs = torch.sign(s[:, :-1]) * torch.sign(s[:, 1:])
++    mask = signs < 0
++    t_cross = torch.where(mask, -s[:, :-1] / (s[:, 1:] - s[:, :-1] + 1e-10), torch.zeros_like(s[:, :-1]))
++    surf_pts = rays_o[:, :, None] + (t[:-1][None, :, None] + t_cross[:, :, None]) * rays_d[:, :, None, :]
+ 
+-2. **Bias Loss:**
+-   Align the rendered depth with the implicit surface by penalizing the SDF value at the rendered depth points:
+-   $$ \mathcal{L}_{bias} = \mathbb{E}[|s(\mathbf{x}_{rendered})|] $$
+-   Implementation:
+-   ```python
+-   # sdf_rendered_points_wmask: SDF values at rendered depth points with mask
+-   # sdf_rendered_points_0: Target zero values
+-   bias_loss = F.l1_loss(sdf_rendered_points_wmask, sdf_rendered_points_0, reduction='mean')
+-   ```
++    # 8. Loss computation
++    grad_norm = torch.linalg.norm(gradients.reshape(-1, 3), dim=-1)
++    eikonal_loss = ((grad_norm - 1.0) ** 2).mean()
+ 
+-3. **Feature Loss:**
+-   Enforce multi-view consistency by comparing features at corresponding surface points across views:
+-   $$ \mathcal{L}_{feat} = \mathbb{E}[\|\mathbf{f}_i - \mathbf{f}_j\|^2] $$
+-   Implementation:
+-   ```python
+-   feat_loss = get_feat_loss(point_surface_wmask, multi_view_features)
+-   ```
++    t_depth = dist_map
++    p_depth = rays_o + t_depth[:, :, None] * rays_d
++    s_depth = sdf_net(p_depth)
++    bias_loss = F.l1_loss(s_depth, torch.zeros_like(s_depth))
++
++    # Feature loss: standard multi-view feature matching [G]
++    feat_loss = torch.tensor(0.0)
++
++    return color, normals, dist_map, eikonal_loss, bias_loss, feat_loss
++```
+ 
+ **Parameters:**
+@@ -124,17 +99,17 @@
+ 
+ **Edge Cases and Pitfalls:**
+-- **Numerical Stability:** Add epsilon ($10^{-7}$) to alpha and denominator sums to prevent division by zero or NaN gradients.
+-- **Boundary Conditions:** Handle near/far plane clipping carefully to avoid sampling outside the valid volume.
+-- **Degenerate Input:** Ensure rays are normalized and SDF gradients are computed correctly via autograd.
++- **Numerical Stability:** Add epsilon ($10^{-7}$) to alpha and denominator sums to prevent division by zero or NaN gradients [S1, unofficial].
++- **Boundary Conditions:** Handle near/far plane clipping carefully to avoid sampling outside the valid volume [S1, unofficial].
++- **Degenerate Input:** Ensure rays are normalized and SDF gradients are computed correctly via autograd [S1, unofficial].
+ 
+ ## Operating characteristics
+-- **Time Complexity:** $O(N \cdot R)$ per frame, where $N$ is the number of samples per ray and $R$ is the number of rays (pixels).
+-- **Memory Complexity:** $O(N \cdot R)$ to store intermediate gradients, weights, and colors during backpropagation.
+-- **Performance:** Depends heavily on the number of samples $N$ and the complexity of the neural network. High-resolution rendering requires careful batch splitting.
+-- **Strengths:** Produces high-quality, smooth surfaces with consistent normals and multi-view consistency.
+-- **Limitations:** Training can be slow due to the need for many samples and the computation of gradients. Sensitive to hyperparameters like variance and loss weights.
++- **Time Complexity:** Not given in the sources.
++- **Memory Complexity:** Not given in the sources.
++- **Performance:** Not given in the sources.
++- **Strengths:** Not given in the sources.
++- **Limitations:** Not given in the sources.
+ 
+ ## Background
+-NeuS (Neural Surface) was introduced by Wang et al. in 2021 as a method to reconstruct neural implicit surfaces from multi-view images. It combines the benefits of neural radiance fields (NeRF) for appearance with signed distance functions (SDF) for geometry, using Eikonal regularization to enforce the SDF property. The method has been extended to dynamic scenes (D-NeuS) and other variants.
++Not given in the sources.
+ 
+ ## Sources

@@ -1,0 +1,408 @@
+Multi primitive-to-primitive (MP2P) ICP algorithms in C++ - Store voxel point indices in one flat array (recovers the FilterDecimateAdaptive regression) by jlblancoc · Pull Request #87 · MOLAorg/mp2p_icp
+
+Store voxel point indices in one flat array (recovers the FilterDecimateAdaptive regression) by jlblancoc · Pull Request #87 · MOLAorg/mp2p_icp · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+jlblancoc
+commented
+Aug 8, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Member
+Follow-up to #86 (already merged into develop): pure optimization, no output change.
+The problem
+#86 fixed the voxel fragmentation bug, but cost about +12% on onLidar mean, mostly
+inside the two FilterDecimateAdaptive instances of the MOLA-LO default pipeline.
+What changed
+1. PointCloudToVoxelGrid stores point indices in one flat array.
+Each voxel used to own a std::vector<std::size_t>, i.e. one heap allocation per voxel,
+destroyed and rebuilt from scratch for every processed cloud (tens of thousands of voxels
+per scan). Now all indices live in a single contiguous std::vector<uint32_t>, and the
+hash map entry only holds an offset and a count into it. clear() keeps that array's
+capacity, so in steady state the binning allocates nothing at all. Indices are uint32_t
+instead of std::size_t, halving the memory traffic (voxel_t::count was already 32 bit;
+processPointCloud() asserts the point count fits).
+voxel_t stays a plain non-owning span, as intended, and it is now genuinely backed by the
+flat index array that its own doc comment already described.
+2. FilterDecimateAdaptive merges all its per-thread grids in one call.
+New mergeFrom(const std::vector<const PointCloudToVoxelGrid*>&) overload. This turned out
+to matter a lot: tbb::enumerable_thread_specific accumulates one grid per worker thread
+that has ever run the filter (observed growing to 63+ over a few hundred scans on this
+88-thread box), and the filter merges all of them, most of them empty. With a flat array,
+each mergeFrom() has to lay the array out again, so merging in a loop was O(grids x voxels).
+Merging in one call lays it out exactly once and makes empty grids free again.
+Mechanism of the speedup
+Allocator churn was indeed the dominant cost, but only once the repeated re-layout was
+removed. A sequential phase breakdown on a real scan (55518 points, 7 blocks) shows where
+it goes:
+phase
+before
+after
+binning (7 blocks)
+6.94 ms
+2.75 ms
+merge
+4.05 ms
+(see note)
+per-voxel index sort
+0.50 ms
+0.37 ms
+visit_voxels
+0.29 ms
+0.20 ms
+Note: the merge is no longer comparable phase-by-phase, since it went from one call per
+grid to a single call.
+Measurements
+End-to-end, oxford-spires keble-college-03, IMU input removed so the run is
+deterministic (mola-lidar-odometry-cli, lidar3d-default.yaml, 2867 poses). All three
+variants were run consecutively in the same session, swapping only libmp2p_icp_filters.so.
+MRPT time logger means:
+pre-#86
+#86 (develop)
+this PR
+FilterDecimateAdaptive (map)
+6.4 ms
+11.6 ms
+6.3 ms
+FilterDecimateAdaptive (icp)
+4.5 ms
+7.0 ms
+4.3 ms
+onLidar mean
+62.6 ms
+62.5 ms
+53.3 ms
+onLidar worst case
+150.0 ms
+283.2 ms
+173.4 ms
+The two filters are back to their pre-#86 cost, and slightly below it.
+Output is unchanged. #86 and this PR produce the byte-identical trajectory,
+md5 a42c29b537c737a1089ba9dfc5b23e44, 2867 poses. (Pre-#86 gives a different md5, as it
+must: that is the bug #86 fixed.)
+Two caveats on the numbers, in the interest of honesty:
+This machine was running unrelated heavy jobs throughout (load average 20-120), so these
+are not quiet-machine numbers. The #86 vs this PR pair is the trustworthy comparison:
+the two ran back to back under comparable load and produce identical output, so their
+onLidar figures are directly comparable. The pre-Merge per-thread voxel grids in FilterDecimateAdaptive #86 column ran later, under the
+heaviest load of the three.
+The pre-Merge per-thread voxel grids in FilterDecimateAdaptive #86 onLidar mean is not a clean comparison against the other two: pre-Merge per-thread voxel grids in FilterDecimateAdaptive #86
+emits a different (buggy) decimated cloud, so the downstream ICP does different work.
+Only its two FilterDecimateAdaptive rows are meaningful here, and those match the
+independently measured baseline for this sequence (6.4 / 4.5 ms) exactly.
+Micro-benchmark, used to iterate: the two filters chained exactly as the pipeline
+chains them, over a real 55518-point keble scan, 150 iterations, three variants interleaved
+A/B/C and pinned to a fixed 16-core set with taskset to cut the variance from external
+load. Medians over 3 interleaved repetitions, (map) / (icp) in ms:
+pre-#86
+#86
+this PR
+moderate external load
+4.4 / 3.1
+7.3-10.0 / 4.9-6.4
+5.5-5.7 / 3.6
+heavy external load
+5.3-5.9 / 3.8-4.0
+10.1-12.0 / 6.4-7.0
+6.4-6.7 / 3.8-4.4
+Ruled out / considered
+Pre-reserving the merged map's bucket array: already tried in Merge per-thread voxel grids in FilterDecimateAdaptive #86, no measurable
+effect, not repeated here.
+Sorting a compact key array instead of the full per-voxel structs for the canonical
+voxel ordering: this does make that phase cheaper in isolation (1.6 -> 0.95 ms), but a
+dedicated pinned A/B of exactly that change showed no difference at filter level, so it
+was dropped rather than landed.
+Counting sort for the canonical voxel order: would be O(#points) with a #points-sized
+scratch buffer. Rejected: it pessimizes configurations where the cloud is large but the
+voxel count is small.
+Stealing the largest per-thread grid instead of merging into an empty one: would save
+roughly one grid's worth of hash inserts out of ~7, judged not worth the extra public
+swap() and the "pick the largest" logic. Not measured, so not claimed.
+Tuning parallelization_grain_size: this is a pipeline config change rather than a
+code change, and it is a separate decision. Not touched here.
+Tests
+Full mp2p_icp_core suite: 112/112 passing.
+test-mp2p_FilterDecimateAdaptive already covers the fragmentation properties,
+run-to-run determinism, and mergeFrom() equivalence against one-pass binning over both
+backing map types. Extended it to also cover the new multi-grid mergeFrom() overload,
+which must equal both the one-by-one merge and one-pass binning.
+Store voxel point indices in one flat array
+…
+75559e4
+```
+PointCloudToVoxelGrid kept a std::vector per voxel, that is, one heap
+allocation per voxel, rebuilt from scratch for every processed cloud.
+The point indices now live in a single contiguous array, with each voxel
+holding just an offset and a count into it, and are stored as 32 bit to
+halve the memory traffic.
+
+FilterDecimateAdaptive also merges all of its per-thread grids in one
+single call, so that the flat array is laid out once instead of once per
+merged grid. This matters because the thread-local grids accumulate over
+successive runs, and most of them are empty on any given one.
+
+The output is unchanged: voxel contents and their canonical ordering are
+the same as before.
+```
+coderabbitai
+Bot
+commented
+Aug 8, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+📝 Walkthrough
+Walkthrough
+PointCloudToVoxelGrid now stores voxel point indices in shared contiguous uint32_t storage. It supports merging multiple grids in one operation. FilterDecimateAdaptive uses this API for thread-local grids, with tests covering both supported map types.
+Changes
+Voxel storage and merging
+Layer / File(s)
+Summary
+Contiguous voxel index storage
+mp2p_icp_core/mp2p_icp_filters/include/mp2p_icp_filters/PointCloudToVoxelGrid.h, mp2p_icp_core/mp2p_icp_filters/src/PointCloudToVoxelGrid.cpp
+voxel_t exposes uint32_t indices. Processing, sorting, clearing, and voxel views use shared contiguous storage with per-voxel offsets and counts.
+Multi-grid merge integration
+mp2p_icp_core/mp2p_icp_filters/src/PointCloudToVoxelGrid.cpp, mp2p_icp_core/mp2p_icp_filters/src/FilterDecimateAdaptive.cpp
+mergeFrom() accepts multiple grids, validates configuration, relayouts storage once, and copies source voxel runs. FilterDecimateAdaptive collects thread-local grids before merging.
+Merge validation
+mp2p_icp_core/tests/test-mp2p_FilterDecimateAdaptive.cpp
+Tests compare one-call merging of three grid pieces with whole-cloud binning for both map types.
+Estimated code review effort: 4 (Complex) | ~45 minutes
+Sequence Diagram(s)
+```
+sequenceDiagram
+  participant FilterDecimateAdaptive
+  participant ThreadLocalVoxelGrids
+  participant PointCloudToVoxelGrid
+  FilterDecimateAdaptive->>ThreadLocalVoxelGrids: collect grid pointers
+  FilterDecimateAdaptive->>PointCloudToVoxelGrid: call mergeFrom(parts)
+  PointCloudToVoxelGrid->>ThreadLocalVoxelGrids: read voxel index runs
+  PointCloudToVoxelGrid-->>FilterDecimateAdaptive: return merged storage
+```
+Loading
+Possibly related PRs
+MOLAorg/mp2p_icp#50: Refactors PointCloudToVoxelGrid storage and voxel views used by this change.
+MOLAorg/mp2p_icp#86: Adds the per-thread voxel-grid merging flow that this PR changes to a multi-grid merge.
+MOLAorg/mp2p_icp#27: Also modifies PointCloudToVoxelGrid construction and voxel data access.
+🚥 Pre-merge checks | ✅ 5
+✅ Passed checks (5 passed)
+Check name
+Status
+Explanation
+Docstring Coverage
+✅ Passed
+No functions found in the changed files to evaluate docstring coverage. Skipping docstring coverage check.
+Linked Issues check
+✅ Passed
+Check skipped because no linked issues were found for this pull request.
+Out of Scope Changes check
+✅ Passed
+Check skipped because no linked issues were found for this pull request.
+Description Check
+✅ Passed
+Check skipped - CodeRabbit’s high-level summary is enabled.
+Title check
+✅ Passed
+The title clearly describes the primary change: storing voxel point indices in one flat array to address the FilterDecimateAdaptive performance regression.
+✨ Finishing Touches
+📝 Generate docstrings
+Create stacked PR
+Commit on current branch
+🧪 Generate unit tests (beta)
+Create PR with unit tests
+Commit unit tests in branch perf/decimate-adaptive-flat-voxel-index-array
+Thanks for using CodeRabbit! It's free for OSS, and your support helps us grow. If you like it, consider giving us a shout-out.
+❤️ Share
+X
+Mastodon
+Reddit
+LinkedIn
+Comment @coderabbitai help to get the list of available commands.
+coderabbitai
+Bot
+reviewed
+Aug 8, 2026
+View reviewed changes
+coderabbitai
+Bot
+left a comment
+Copy link
+Copy Markdown
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+🧹 Nitpick comments (1)
+mp2p_icp_core/mp2p_icp_filters/src/PointCloudToVoxelGrid.cpp (1)
+171-175: 🗄️ Data Integrity & Integration | 🔵 Trivial | ⚡ Quick win
+Reject null and self-referencing entries in others.
+The validation loop dereferences each o without a null check. It also accepts o == this. A self-merge corrupts the grid silently: pass 1 doubles every count, relayoutVoxels then swaps the arena, and the copy loop reads o->impl_->indices, which is now the relaid-out destination buffer. Add both preconditions next to the existing ones.
+🛡️ Proposed guard
+```
+     for (const auto* o : others)
+     {
++        ASSERT_(o != nullptr);
++        ASSERTMSG_(o != this, "mergeFrom(): a grid cannot be merged into itself");
+         ASSERT_EQUAL_(resolution_, o->resolution_);
+         ASSERT_EQUAL_(use_tsl_robin_map_, o->use_tsl_robin_map_);
+     }
+```
+🤖 Prompt for AI Agents
+```
+Verify each finding against current code. Fix only still-valid issues, skip the
+rest with a brief reason, keep changes minimal, and validate.
+
+In `@mp2p_icp_core/mp2p_icp_filters/src/PointCloudToVoxelGrid.cpp` around lines
+171 - 175, Update the validation loop over others in the relevant merge method
+to reject null entries and self-references before dereferencing or comparing
+configuration fields. Add preconditions for each o that enforce o is non-null
+and o != this, alongside the existing resolution_ and use_tsl_robin_map_ checks.
+```
+🤖 Prompt for all review comments with AI agents
+```
+Verify each finding against current code. Fix only still-valid issues, skip the
+rest with a brief reason, keep changes minimal, and validate.
+
+Nitpick comments:
+In `@mp2p_icp_core/mp2p_icp_filters/src/PointCloudToVoxelGrid.cpp`:
+- Around line 171-175: Update the validation loop over others in the relevant
+merge method to reject null entries and self-references before dereferencing or
+comparing configuration fields. Add preconditions for each o that enforce o is
+non-null and o != this, alongside the existing resolution_ and
+use_tsl_robin_map_ checks.
+```
+ℹ️ Review info
+⚙️ Run configuration
+Configuration used: defaults
+Review profile: CHILL
+Plan: Pro Plus
+Run ID: ed09b255-1d6b-4ab7-8426-6338f9ff2dac
+📥 Commits
+Reviewing files that changed from the base of the PR and between 4db1770 and 75559e4.
+📒 Files selected for processing (4)
+mp2p_icp_core/mp2p_icp_filters/include/mp2p_icp_filters/PointCloudToVoxelGrid.h
+mp2p_icp_core/mp2p_icp_filters/src/FilterDecimateAdaptive.cpp
+mp2p_icp_core/mp2p_icp_filters/src/PointCloudToVoxelGrid.cpp
+mp2p_icp_core/tests/test-mp2p_FilterDecimateAdaptive.cpp
+jlblancoc
+commented
+Aug 8, 2026
+Copy link
+Copy Markdown
+Member
+Author
+Thanks @coderabbitai. Declining the proposed guard, for two reasons:
+Unreachable branches. others is only ever built internally, from addresses of live
+grid objects (&grid while iterating the thread-local container), so a null entry cannot
+occur. Adding an assertion for it would create a branch no test can cover, which is
+exactly the kind of defensive code that was flagged on Merge per-thread voxel grids in FilterDecimateAdaptive #86 and that shows up in the
+coverage report.
+Self-merge was never supported. a.mergeFrom(a) was already undefined behavior in
+the previous implementation, where the destination's per-voxel std::vector was being
+grown while iterating that very same map. This PR does not make an already invalid call
+any more invalid, so it is not a regression that needs a new guard.
+The two preconditions that are checked (matching resolution and matching backing map type)
+are kept, because those describe genuinely plausible caller mistakes.
+coderabbitai
+Bot
+commented
+Aug 8, 2026
+Copy link
+Copy Markdown
+Tip
+For best results, initiate chat on the files or code changes.
+@jlblancoc Thank you for the detailed clarification.
+The null-pointer guard is not useful because others is internally constructed from live grid addresses.
+The self-merge guard is not required because self-merge was already outside the supported mergeFrom() contract. This PR does not introduce that condition.
+The existing resolution and backing-map checks cover plausible caller errors. I withdraw the concern.
+🐇
+✏️ Learnings added
+```
+Learnt from: jlblancoc
+URL: https://github.com/MOLAorg/mp2p_icp/pull/87
+
+Timestamp: 2026-08-08T20:57:38.426Z
+Learning: In `mp2p_icp_filters::PointCloudToVoxelGrid::mergeFrom()`, the `others` vector is internally built from addresses of live thread-local grid objects. Null entries are outside the supported contract and do not require a defensive guard. Self-merging has always been undefined behavior and is also outside the supported contract. The method must retain checks for matching voxel resolution and backing map type because these are plausible caller mistakes.
+```
+Note: Learnings are effective only in the context of similar code segments. To apply general coding guidelines, please configure review instructions. You can manage existing learnings in the app.
+You are interacting with an AI system.
+codecov
+Bot
+commented
+Aug 8, 2026
+Copy link
+Copy Markdown
+Codecov Report
+❌ Patch coverage is 98.46154% with 1 line in your changes missing coverage. Please review.
+✅ Project coverage is 73.79%. Comparing base (4db1770) to head (75559e4).
+Files with missing lines
+Patch %
+Lines
+...s/include/mp2p_icp_filters/PointCloudToVoxelGrid.h
+80.00%
+1 Missing ⚠️
+Additional details and impacted files
+```
+@@             Coverage Diff             @@
+##           develop      #87      +/-   ##
+===========================================
++ Coverage    73.54%   73.79%   +0.25%     
+===========================================
+  Files          160      160              
+  Lines         6974     7014      +40     
+  Branches       895      900       +5     
+===========================================
++ Hits          5129     5176      +47     
++ Misses        1845     1838       -7     
+```
+Files with missing lines
+Coverage Δ
+...re/mp2p_icp_filters/src/FilterDecimateAdaptive.cpp
+97.94% <100.00%> (+0.01%)
+⬆️
+...ore/mp2p_icp_filters/src/PointCloudToVoxelGrid.cpp
+98.01% <100.00%> (+1.24%)
+⬆️
+...s/include/mp2p_icp_filters/PointCloudToVoxelGrid.h
+91.66% <80.00%> (+29.16%)
+⬆️
+🚀 New features to boost your workflow:
+❄️ Test Analytics: Detect flaky tests, report on failures, and find test suite problems.
+Hide details
+View details
+jlblancoc
+merged commit d5fcc59
+into
+develop
+Aug 8, 2026
+9 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+jlblancoc
+deleted the
+perf/decimate-adaptive-flat-voxel-index-array
+branch
+August 8, 2026 21:03
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

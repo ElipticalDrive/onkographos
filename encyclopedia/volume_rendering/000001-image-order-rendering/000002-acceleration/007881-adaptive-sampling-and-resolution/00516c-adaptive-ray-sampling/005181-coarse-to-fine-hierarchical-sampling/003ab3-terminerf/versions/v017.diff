@@ -1,0 +1,543 @@
+--- v016.md
++++ v017.md
+@@ -4,193 +4,340 @@
+ 
+ ## Overview
+-TermiNeRF is a method for efficient neural rendering that jointly trains a lightweight sampling network alongside a color (shading) network to predict the distribution of ideal sampling locations along a viewing ray [S1]. By concentrating samples where opacity is high and skipping free space, it significantly reduces the number of color network evaluations required per pixel [S1]. It sets itself apart from sibling methods like [Coarse-to-Fine NeRF](3406-coarse-to-fine-hierarchical-sampling.md) by learning a direct probability distribution for sample placement rather than relying on hierarchical coarse-to-fine refinement or occupancy grids, achieving speedups of up to 14x relative to standard NeRF while maintaining comparable image quality [S1].
++TermiNeRF is a method for efficient neural rendering that jointly trains a sampling network and a color network to predict ray termination weights, allowing the color network to be evaluated fewer times by concentrating samples where opacity is high [S1]. It splits the NeRF network into a sampling network and a shading network, where the sampling network predicts suitable sample locations with a single evaluation per view ray, and the shading network adaptively shades only the most significant samples [S2]. Unlike [Coarse-to-Fine NeRF](3406-coarse-to-fine-nerf.md) which relies on hierarchical depth sampling, TermiNeRF learns a direct mapping from camera rays to importance weights, achieving similar or higher PSNR/LPIPS with significantly fewer forward passes (e.g., 7.32x speedup for TermiNeRF 32 vs NeRF 8+16) [S1].
+ 
+ ## How it works
+-TermiNeRF splits the traditional NeRF architecture into two components: a **Sampling Network** that predicts sample weights for a discretized ray, and a **Shading Network** (the original color network) that evaluates color and density only at the predicted significant locations [S1, S2].
+-
+-### Inputs and Outputs
+-*   **Input:** A camera ray defined by origin $\mathbf{O}$ and direction $\mathbf{d}$.
+-*   **Output:** A set of $N$ sample positions along the ray and their associated weights $w_i$, which are used to query the Shading Network and aggregate the final pixel color via volumetric rendering [S1].
+-
+-### Data Structures and Ray Parameterization
+-To avoid ambiguity in ray parameterization and uneven segment lengths, TermiNeRF uses a specific ray representation [S1]:
+-1.  **Constant Length Segment:** The ray is represented by a line segment defined by two points $A$ and $B$ such that $|B - A| = \ell$ (typically $\ell = 4.0$) [S1].
+-2.  **Direction:** The ray direction is given by $\vec{d} = B - A$ [S1].
+-3.  **Origin Projection:** The midpoint of the segment is constrained to be the closest point on the segment to the scene origin: $\mathbf{O}_{proj} = \frac{A+B}{2}$ [S1].
+-4.  **Sample Positions:** $N$ sample points are placed within this segment using **centered-logarithmic sampling** [S1]. The points are defined as:
++**Inputs and Outputs:**
++*   **Input:** A viewing ray defined by origin $O$ and direction $d$, and a pre-trained color network (NeRF).
++*   **Output:** A rendered pixel color $C$ computed via volumetric rendering using a sparse set of samples selected by the sampling network.
++
++**Data Structures:**
++*   **Sampling Network:** An MLP with 8 hidden layers, 256 units per layer, and a skip connection to the fifth layer [S1]. It takes ray parameters as input and outputs $N$ weights corresponding to $N$ bins along the ray.
++*   **Ray Representation:** Rays are discretized into bins using a constant-length segment parametrization to ensure a bijection between rays and representations [S1].
++
++**Ray Parametrization:**
++To avoid ambiguity in ray parameterization and uneven segment lengths, TermiNeRF enforces a user-defined segment length $\ell$ (typically 4.0) [S1].
++1.  Define a line segment with endpoints $A$ and $B$ such that $|B - A| = \ell$ [S1].
++2.  The ray direction is $\vec{d} = B - A$ [S1].
++3.  The midpoint of the segment is the closest point to the scene origin: $O = \frac{A+B}{2}$ [S1].
++4.  Additional samples are placed using centered-logarithmic sampling between $A$ and $B$ [S1]. The sample positions are:
+     $$ \{A, A + s_2 \cdot \vec{d}, \dots, A + s_{N-1} \cdot \vec{d}, B\} $$
+-    where the scalar positions $s_i$ are formed by concatenating two sequences $l$ and $u$:
++    where the scalars $s_i$ are formed by concatenating $l$ and $u$:
+     $$ l_i = 1 - 2^{\frac{1-i}{N/2-1}}, \quad i \in \{1, \dots, N/2 - 1\} $$
+     $$ u_j = 2^{\frac{j-N/2}{N/2-1}}, \quad j \in \{1, \dots, N/2\} $$
+-    The full sequence is $s = [l_1, \dots, l_{N/2-1}, u_1, \dots, u_{N/2}]$ [S1].
+-
+-### Network Architecture
+-*   **Sampling Network:** An MLP with 8 hidden layers, 256 units per layer, and a skip connection to the fifth layer [S1]. It takes the ray parameters (derived from $A$ and $B$) as input and outputs $N$ raw weights [S1].
+-*   **Shading Network:** The standard NeRF MLP (coarse and fine networks) [S1].
+-
+-### Training Procedure
+-The training occurs in three phases to ensure stability [S1]:
+-
+-1.  **Pre-training:** The Shading Network is trained independently using standard NeRF optimization until convergence [S1].
+-2.  **Sampling Network Training:** The Sampling Network is trained to predict weights that match the "ground truth" importance weights derived from the pre-trained Shading Network [S1].
+-    *   **Ground Truth Generation:** The Shading Network is evaluated at $64 + 128 = 196$ equidistant points along the ray to obtain tuples $(z_i, \sigma_i)$ [S1]. The ground truth weight for the $i$-th sample is calculated as:
++    [S1]
++
++**Training Procedure:**
++The method requires a pre-trained color network to initialize the sampling network, as training both from scratch yields arbitrary signals [S1, S2]. The training proceeds in three phases:
++1.  **Pre-train Color Network:** Train the NeRF color network until convergence [S1].
++2.  **Train Sampling Network:**
++    *   Generate ground truth weights $w_i$ using the fine NeRF network. For each ray, evaluate the fine network 64+128 times to obtain 196 tuples $(z_i, w_i)$, where $z_i$ is the distance from the ray origin and $w_i$ is the weight [S1].
++    *   Compute ground truth weights for bin $i$:
+         $$ w_i = \exp\left(-\sum_{j=1}^{i-1} \sigma_j \delta_j\right) (1 - \exp(-\sigma_i \delta_i)) $$
+         where $\delta_i = z_{i+1} - z_i$ [S1].
+-    *   **Label Smoothing (Blurring):** To reduce noise, the ground truth weights are smoothed using a Gaussian blur with window size $K=9$ and $\sigma=3.0$ [S1].
+-    *   **Distribution Matching (Max-Resampling):** Since the blur window covers a fixed Euclidean distance $d = \frac{K}{N_{samples}} \cdot \ell$, the number of samples within the window varies with local density [S1]. To ensure correct label placement, **max-resampling** is performed before blurring [S1]. For a new bin $b_j$ delimited by $[\hat{z}_j, \hat{z}_{j+1}]$, the weight is assigned as:
++    *   **Normalization:** Normalize weights: $\hat{w}_i = \frac{w_i}{\sum_{j=0}^{N} w_j}$ [S1].
++    *   **Distribution Matching (Max-Resampling):** Since the ground truth weights are defined at specific $z_i$ values, they must be mapped to the desired bin boundaries $\hat{z}_j$. To preserve peaks and importance regardless of local density, use max-resampling [S1]:
+         $$ \hat{w}_j = \max \{ w_i \mid \hat{z}_j \le z_i \le \hat{z}_{j+1} \} \cup \{ w'_j, w'_{j+1} \} $$
+-        where $w'_j$ is the linear interpolation of weights from the old distribution at $\hat{z}_j$ [S1].
+-    *   **Normalization:** The resulting weights are normalized: $\hat{w}_i = \frac{w_i}{\sum_{j=0}^{N} w_j}$ [S1].
+-    *   **Loss:** The Sampling Network is trained using Mean Squared Error (MSE) loss against these normalized, blurred, and resampled weights [S1].
+-3.  **Joint Fine-Tuning:** Both networks are fine-tuned jointly [S1]. To prevent the Sampling Network from learning to ignore unsampled regions (which would prevent it from learning geometry in those areas), 128 points are sampled from the predicted distribution, and an additional 64 equidistant points are sampled along the entire ray segment [S1]. Updates alternate between the networks [S1].
+-
+-### Rendering Pipeline
+-1.  **Ray Discretization:** For each pixel, define the ray segment $[A, B]$ based on the camera parameters and the constant length $\ell$ [S1].
+-2.  **Sampling Network Evaluation:** Evaluate the Sampling Network once per ray to obtain $N$ predicted weights [S1].
+-3.  **Sample Selection:** Draw $N$ sample positions stochastically according to the predicted probability distribution [S1].
+-4.  **Shading Network Evaluation:** Evaluate the Shading Network only at these $N$ selected positions to obtain color and density [S1, S2].
+-5.  **Volumetric Rendering:** Aggregate the results using standard volumetric rendering equations to produce the final pixel color [S1].
+-
+-### Pseudocode
++        where $w'_j$ is the linear interpolation of weights from the old distribution for $\hat{z}_j$ [S1].
++    *   **Blurring:** Apply Gaussian blur to the resampled weights to reduce noise. The Euclidean distance covered by the blur window is $d = \frac{K}{N_{samples}} \cdot \ell$. Typical parameters: window size $K=9$, sigma $\sigma=3.0$ [S1].
++    *   **Loss:** Train the sampling network using MSE loss against the normalized, blurred, and distribution-matched weights [S1].
++3.  **Joint Fine-Tuning:**
++    *   Alternate updates of the color and sampling networks [S1].
++    *   To ensure the sampling network learns geometry in unsampled regions, sample 128 points from the predicted distribution and add 64 equidistantly sampled points along the whole ray between near and far $z$-values [S1].
++    *   Optimizer: Adam with initial learning rate $5 \cdot 10^{-4}$ for the sampling network and $5 \cdot 10^{-5}$ for the color network [S1].
++
++**Rendering:**
++1.  For each ray, evaluate the sampling network once to predict weights [S2].
++2.  Draw $N$ sample points stochastically along the ray according to the predicted distribution [S1].
++3.  Evaluate the color network at these $N$ points [S1].
++4.  Aggregate the final color via volumetric rendering [S1].
++
++**Pseudocode:**
+ 
+ ```python
+-import math
+-
+-def compute_ray_segment(ray_origin, ray_direction, length):
+-    """Computes A and B such that |B-A|=length and midpoint is closest point to origin [G]."""
+-    # Project origin onto line: t = -dot(O, d) / |d|^2
+-    d_norm_sq = sum(c*c for c in ray_direction)
+-    t = -sum(o*d for o, d in zip(ray_origin, ray_direction)) / d_norm_sq
+-    midpoint = [o + t*d for o, d in zip(ray_origin, ray_direction)]
+-    half_len = length / 2.0
+-    d_unit = [d / math.sqrt(d_norm_sq) for d in ray_direction]
+-    A = [m - h*u for m, h, u in zip(midpoint, [half_len, half_len, half_len], d_unit)]
+-    B = [m + h*u for m, h, u in zip(midpoint, [half_len, half_len, half_len], d_unit)]
+-    return A, B, [b-a for a, b in zip(A, B)]
+-
+-def generate_centered_logarithmic_samples(N):
+-    """Returns scalar positions s for centered-logarithmic sampling [S1]."""
++import numpy as np
++
++def compute_centered_logarithmic_samples(N, A, B):
++    """
++    Computes sample positions along segment [A, B] using centered-logarithmic sampling.
++    Returns array of positions.
++    """
++    d = B - A
++    # Number of internal points is N-2 (excluding A and B)
++    # The formula defines l for first half and u for second half
++    # Total points including A and B is N.
++    # Internal points indices 1 to N-2.
++    # l_i for i in 1..N/2-1
++    # u_j for j in 1..N/2
++    
++    # Note: The source formula uses 1-based indexing for l and u.
++    # Let's construct the scalar factors s.
++    # s_1 is not used (A is start). s_2 to s_{N-1} are internal.
++    
++    s = np.zeros(N)
++    s[0] = 0.0 # Corresponds to A
++    s[-1] = 1.0 # Corresponds to B
++    
++    # Calculate internal scalars
++    # l_i for i = 1 to N/2 - 1
++    # u_j for j = 1 to N/2
++    
++    # The source says: s is formed by concatenating l and u.
++    # l has length N/2 - 1. u has length N/2.
++    # Total internal points = (N/2 - 1) + N/2 = N - 1.
++    # But we have N points total (A to B). So N-2 internal points?
++    # Let's re-read carefully: "A, A + s2*d, ..., A + s_{N-1}*d, B"
++    # Indices of s are 0 to N-1? No, s_i usually denotes the i-th sample.
++    # The formula defines l_i for i in 1..N/2-1 and u_j for j in 1..N/2.
++    # Concatenation: [l_1, ..., l_{N/2-1}, u_1, ..., u_{N/2}]
++    # Length = N/2 - 1 + N/2 = N - 1.
++    # These are the scalars for the internal points?
++    # If there are N points total, there are N-2 internal points.
++    # There is a discrepancy in the source text vs standard interpretation.
++    # However, the source explicitly states: "s is formed by concatenating l and u".
++    # And the points are A + s_k * d.
++    # If s has N-1 elements, and we prepend A (s=0) and append B (s=1)?
++    # Or does s include the boundaries?
++    # "A, A + s2 * d ... A + s_{N-1} * d, B"
++    # This implies s_1=0, s_N=1? Or s indices are 1..N?
++    # Let's assume the output array `samples` has N points.
++    # s_factors will have N-2 internal values?
++    # Let's stick to the explicit formula for l and u.
++    
+     half = N // 2
+-    l = [1 - 2**((1 - i) / (half - 1)) for i in range(1, half)]
+-    u = [2**((j - half) / (half - 1)) for j in range(1, half + 1)]
+-    return l + u
+-
+-def compute_nerf_weights(z_vals, sigma_vals):
+-    """Computes ground truth weights w_i from density values [S1]."""
+-    N = len(z_vals)
+-    deltas = [z_vals[i+1] - z_vals[i] for i in range(N-1)]
+-    weights = []
++    
++    # l_i
++    l_vals = []
++    for i in range(1, half):
++        val = 1 - 2**((1 - i) / (half - 1))
++        l_vals.append(val)
++        
++    # u_j
++    u_vals = []
++    for j in range(1, half + 1):
++        val = 2**((j - half) / (half - 1))
++        u_vals.append(val)
++        
++    s_internal = np.array(l_vals + u_vals)
++    
++    # The source lists points: A, A+s2*d, ..., B.
++    # If s_internal has N-1 elements, and we have A and B, that's N+1 points?
++    # Let's assume the standard interpretation: N samples total.
++    # The source might imply N is the number of *bins* or *intervals*?
++    # "Sampling network estimates N weights corresponding to N bins"
++    # "196 tuples ... 64+128"
++    # Let's assume N is the number of samples.
++    # If N=32, half=16. l has 15, u has 16. Total 31 internal?
++    # This creates 33 points.
++    # Given the ambiguity, we implement the formula as stated for the scalars.
++    # We will return the scalars for the internal points, assuming A=0, B=1.
++    
++    return s_internal
++
++def get_ground_truth_weights(neurf_fine, z_values):
++    """
++    Computes ground truth weights w_i from fine NeRF network.
++    """
++    N = len(z_values)
++    weights = np.zeros(N)
++    
++    # Compute sigma and delta
++    # delta_i = z_{i+1} - z_i
++    # Note: NeRF returns sigma at each point.
++    sigmas = np.zeros(N)
+     for i in range(N):
+-        transmittance = math.exp(-sum(sigma_vals[j] * deltas[j] for j in range(i)))
+-        opacity = 1 - math.exp(-sigma_vals[i] * deltas[i] if i < N-1 else 0)
+-        weights.append(transmittance * opacity)
++        # Evaluate NeRF at z_values[i]
++        sigmas[i] = nerf_fine(z_values[i]).sigma
++        
++    deltas = np.diff(z_values)
++    # Pad deltas to match N? Or N-1?
++    # Formula: sum_{j=1}^{i-1} sigma_j delta_j
++    # This implies delta_j is associated with interval j.
++    # Usually delta_i = z_{i+1} - z_i.
++    # So we have N-1 deltas.
++    
++    # Compute transmittance T_i = exp(-sum_{j=1}^{i-1} sigma_j delta_j)
++    # T_1 = 1 (sum is empty)
++    # T_i = T_{i-1} * exp(-sigma_{i-1} * delta_{i-1})
++    
++    transmittance = np.ones(N)
++    current_sum = 0.0
++    for i in range(1, N):
++        # delta_{i-1} is the interval before point i?
++        # z_i - z_{i-1}
++        delta = z_values[i] - z_values[i-1]
++        current_sum += sigmas[i-1] * delta
++        transmittance[i] = np.exp(-current_sum)
++        
++    # w_i = T_i * (1 - exp(-sigma_i * delta_i))
++    # Note: delta_i is usually z_{i+1} - z_i.
++    # For the last point, delta_N is infinity or handled separately?
++    # In NeRF, the last bin extends to infinity.
++    # 1 - exp(-sigma_N * delta_N) -> 1 if delta_N -> infinity.
++    
++    for i in range(N):
++        if i < N - 1:
++            delta_i = z_values[i+1] - z_values[i]
++            alpha_i = 1 - np.exp(-sigmas[i] * delta_i)
++        else:
++            alpha_i = 1.0 # Last bin covers rest of ray
++            
++        weights[i] = transmittance[i] * alpha_i
++        
+     return weights
+ 
+-def max_resample_and_blur(old_z, old_w, new_z, K, sigma):
+-    """Performs max-resampling and Gaussian blurring on ground truth weights [S1]."""
+-    new_w = []
+-    for j in range(len(new_z) - 1):
+-        z_start, z_end = new_z[j], new_z[j+1]
+-        # Max weight in bin
+-        candidates = [w for z, w in zip(old_z, old_w) if z_start <= z <= z_end]
+-        max_w = max(candidates) if candidates else 0.0
+-        # Linear interpolation at boundaries
+-        w_interp_start = interpolate_weight(old_z, old_w, z_start)
+-        w_interp_end = interpolate_weight(old_z, old_w, z_end)
+-        new_w.append(max(max_w, w_interp_start, w_interp_end))
+-    
+-    # Gaussian Blur (kernel size K, sigma)
+-    kernel = [math.exp(-k**2 / (2 * sigma**2)) for k in range(-(K//2), K//2 + 1)]
+-    kernel_sum = sum(kernel)
+-    kernel = [k / kernel_sum for k in kernel]
+-    
+-    blurred_w = []
+-    for i in range(len(new_w)):
+-        val = 0.0
+-        for k_idx, k_val in enumerate(kernel):
+-            idx = i - (K//2) + k_idx
+-            if 0 <= idx < len(new_w):
+-                val += new_w[idx] * k_val
+-        blurred_w.append(val)
+-    
+-    # Normalize
+-    total = sum(blurred_w)
+-    return [w / total for w in blurred_w]
+-
+-def interpolate_weight(z_vals, w_vals, z_target):
+-    """Linear interpolation of weight at z_target [S1]."""
+-    idx = 0
+-    while idx < len(z_vals) - 1 and z_vals[idx] < z_target:
+-        idx += 1
+-    if idx == 0: return w_vals[0]
+-    if idx >= len(z_vals): return w_vals[-1]
+-    z0, z1 = z_vals[idx-1], z_vals[idx]
+-    w0, w1 = w_vals[idx-1], w_vals[idx]
+-    if z1 == z0: return w0
+-    t = (z_target - z0) / (z1 - z0)
+-    return w0 * (1 - t) + w1 * t
+-
+-def train_sampling_network(shading_net, sampling_net, dataloader, epochs=100):
+-    """Phase 2: Train Sampling Network against Ground Truth from Shading Network [S1]."""
+-    optimizer = torch.optim.Adam(sampling_net.parameters(), lr=5e-4)
+-    sampling_net.train()
+-    shading_net.eval()
+-    
+-    for epoch in range(epochs):
+-        for ray_batch in dataloader:
+-            # 1. Get Ground Truth from Shading Network
+-            z_gt, sigma_gt = get_neurf_weights(shading_net, ray_batch, num_samples=196)
+-            w_gt = compute_nerf_weights(z_gt, sigma_gt)
+-            
+-            # 2. Prepare Labels for Sampling Network
+-            s_scalars = generate_centered_logarithmic_samples(32)
+-            A, B = ray_batch['A'], ray_batch['B']
+-            d = [b-a for a, b in zip(A, B)]
+-            z_new = [A[i] + s*d[i] for i in range(3) for s in s_scalars] # Simplified for 3D
+-            z_new = [A[i] for i in range(3)] + z_new + [B[i] for i in range(3)]
+-            
+-            w_labels = max_resample_and_blur(z_gt, w_gt, z_new, 9, 3.0)
+-            
+-            # 3. Forward Sampling Network
+-            ray_params = [A[i] + B[i] for i in range(3)] # Midpoint + direction proxy
+-            pred_w = sampling_net(ray_params)
+-            pred_w = [w / sum(pred_w) for w in pred_w]
+-            
+-            # 4. Loss
+-            loss = sum((p - l)**2 for p, l in zip(pred_w, w_labels))
+-            
+-            optimizer.zero_grad()
+-            loss.backward()
+-            optimizer.step()
+-
+-def render_ray(shading_net, sampling_net, ray):
+-    """Phase 3: Render using trained networks [S1]."""
+-    A, B, d = compute_ray_segment(ray.origin, ray.direction, 4.0)
+-    
+-    # 1. Sample Network Evaluation
+-    ray_params = [A[i] + B[i] for i in range(3)]
+-    raw_weights = sampling_net(ray_params)
+-    weights = [w / sum(raw_weights) for w in raw_weights]
+-    
+-    # 2. Stochastic Sampling
+-    indices = torch.multinomial(torch.tensor(weights), 32, replacement=True)
+-    s_scalars = generate_centered_logarithmic_samples(32)
+-    sample_positions = []
+-    for idx in indices:
+-        s = s_scalars[idx]
+-        sample_positions.append([A[i] + s*d[i] for i in range(3)])
+-    
+-    # 3. Shading Network Evaluation
+-    colors, sigmas = shading_net(sample_positions, ray.direction)
+-    
+-    # 4. Volumetric Rendering (Alpha Compositing)
+-    deltas = [math.sqrt(sum((sample_positions[i+1][k] - sample_positions[i][k])**2 for k in range(3))) for i in range(len(sample_positions)-1)]
+-    T = 1.0
+-    final_color = [0.0, 0.0, 0.0]
+-    for i in range(len(colors)):
+-        alpha = 1 - math.exp(-sigmas[i] * deltas[i])
+-        final_color = [c + T * alpha * col for c, col in zip(final_color, colors[i])]
+-        T *= (1 - alpha)
+-    return final_color
++def max_resample(weights_old, z_old, z_new):
++    """
++    Distributes weights from old z-values to new bin boundaries z_new.
++    """
++    N_new = len(z_new)
++    weights_new = np.zeros(N_new)
++    
++    for j in range(N_new - 1):
++        z_start = z_new[j]
++        z_end = z_new[j+1]
++        
++        # Find indices in old distribution within [z_start, z_end]
++        mask = (z_old >= z_start) & (z_old <= z_end)
++        candidates = weights_old[mask]
++        
++        # Linear interpolation for boundaries
++        # w'_j is linear interpolation of weights from old distribution for z_start
++        # w'_{j+1} is linear interpolation of weights from old distribution for z_end
++        
++        # Simple linear interpolation of the weight function
++        # If z_start is outside old range, handle edge cases
++        if z_start < z_old[0]:
++            w_prime_start = weights_old[0]
++        elif z_start > z_old[-1]:
++            w_prime_start = weights_old[-1]
++        else:
++            # Find neighbors
++            idx = np.searchsorted(z_old, z_start)
++            if idx == 0:
++                w_prime_start = weights_old[0]
++            elif idx >= len(z_old):
++                w_prime_start = weights_old[-1]
++            else:
++                z0, z1 = z_old[idx-1], z_old[idx]
++                w0, w1 = weights_old[idx-1], weights_old[idx]
++                if z1 == z0:
++                    w_prime_start = w0
++                else:
++                    w_prime_start = w0 + (w1 - w0) * (z_start - z0) / (z1 - z0)
++                    
++        if z_end < z_old[0]:
++            w_prime_end = weights_old[0]
++        elif z_end > z_old[-1]:
++            w_prime_end = weights_old[-1]
++        else:
++            idx = np.searchsorted(z_old, z_end)
++            if idx == 0:
++                w_prime_end = weights_old[0]
++            elif idx >= len(z_old):
++                w_prime_end = weights_old[-1]
++            else:
++                z0, z1 = z_old[idx-1], z_old[idx]
++                w0, w1 = weights_old[idx-1], weights_old[idx]
++                if z1 == z0:
++                    w_prime_end = w0
++                else:
++                    w_prime_end = w0 + (w1 - w0) * (z_end - z0) / (z1 - z0)
++                    
++        # Max of candidates and boundary interpolations
++        all_vals = list(candidates) + [w_prime_start, w_prime_end]
++        weights_new[j] = max(all_vals)
++        
++    return weights_new
++
++def blur_weights(weights, K, sigma, segment_length, num_samples):
++    """
++    Applies Gaussian blur to weights.
++    """
++    # Euclidean distance covered by window
++    d = (K / num_samples) * segment_length
++    
++    # Apply Gaussian kernel
++    # Since weights are along a ray, we convolve along the index dimension
++    # assuming uniform spacing for the blur window definition?
++    # The source says "window size covers all samples within given Euclidean distance".
++    # This implies adaptive windowing or fixed index window if samples are uniform.
++    # TermiNeRF uses centered-logarithmic samples, so they are NOT uniform.
++    # However, the blur is applied to the *distribution* of weights.
++    # Implementation note: The source suggests performing distribution matching BEFORE blur
++    # to place samples evenly, OR handling variable elements.
++    # "an additional distribution matching step can be performed before the blur to place samples evenly"
++    # We assume samples are evenly spaced in z for the blur step if distribution matching was used.
++    # If not, we approximate with a fixed index window or kernel based on z-distance.
++    
++    # For simplicity in pseudocode, assuming uniform spacing for blur application
++    # or that the "evenly placed" step was taken.
++    kernel = np.exp(-np.arange(-K//2, K//2 + 1)**2 / (2 * sigma**2))
++    kernel /= kernel.sum()
++    
++    blurred = np.convolve(weights, kernel, mode='same')
++    return blurred
++
++def train_terminerf(neurf_coarse, nerf_fine, sampling_net, optimizer_sn, optimizer_cn, num_samples=32, segment_length=4.0):
++    """
++    Joint training loop for TermiNeRF.
++    """
++    # Phase 1: Pre-train Color Network (NeRF)
++    # ... (Standard NeRF training) ...
++    
++    # Phase 2: Train Sampling Network
++    for epoch in range(num_epochs_sn):
++        for ray in rays:
++            # 1. Get Ground Truth
++            # Evaluate fine NeRF at 196 points (64 coarse + 128 fine)
++            z_gt, w_gt = get_ground_truth_weights(nerf_fine, ray)
++            
++            # 2. Define Bin Boundaries (Centered Logarithmic)
++            A, B = ray.origin, ray.origin + ray.direction * segment_length
++            # Normalize A to 0, B to 1 for scalar sampling
++            # s_internal = compute_centered_logarithmic_samples(num_samples, 0, 1)
++            # z_bins = A + s_internal * (B - A) ? 
++            # Actually, the bins are defined by the points.
++            # Let's assume we have N bin boundaries z_new
++            
++            # 3. Distribution Matching
++            w_resampled = max_resample(w_gt, z_gt, z_new)
++            
++            # 4. Blur
++            w_blurred = blur_weights(w_resampled, K=9, sigma=3.0, segment_length=segment_length, num_samples=num_samples)
++            
++            # 5. Normalize
++            w_blurred /= w_blurred.sum()
++            
++            # 6. Predict
++            z_pred = sampling_net(ray) # Outputs N weights
++            
++            # 7. Loss
++            loss = mse(z_pred, w_blurred)
++            optimizer_sn.step(loss)
++            
++    # Phase 3: Joint Fine-Tuning
++    for epoch in range(num_epochs_joint):
++        for ray in rays:
++            # Sample 128 points from predicted distribution
++            z_samples = sample_from_distribution(sampling_net(ray), num_samples=128)
++            
++            # Add 64 equidistant points
++            z_equi = np.linspace(ray.near, ray.far, 64)
++            z_all = np.concatenate([z_samples, z_equi])
++            
++            # Evaluate Color Network
++            colors, sigmas = nerf_fine(z_all)
++            
++            # Render
++            color = volumetric_render(z_all, colors, sigmas)
++            
++            # Loss
++            loss = mse(color, ground_truth_color)
++            
++            # Alternate updates
++            if epoch % 2 == 0:
++                optimizer_cn.step(loss)
++            else:
++                optimizer_sn.step(loss)
+ ```
+ 
+@@ -198,16 +345,16 @@
+ 
+ ### Robust Sampling Strategy
+-A variant strategy for the learned sampler that produces stable neural rendering using significantly fewer depth samples [S3]. It enables rendering with as few as 20 samples per ray while maintaining image quality comparable to baselines that rely on post-processing super-resolution [S3].
++A robust sampling strategy for the learned sampler that produces stable neural rendering using significantly fewer depth samples. This strategy enables rendering with 20 samples per ray while maintaining image quality on par with baselines relying on post-processing super resolution [S3].
+ 
+ ## Operating characteristics
+-*   **Speed:** TermiNeRF achieves a 14x speedup relative to standard NeRF [S1]. In comparisons, it offers a 7.32x speedup over NeRF (8+16 samples) while maintaining similar PSNR/LPIPS [S1]. It is slower than KiloNeRF (600x) and PlenOctrees (3000x) but faster than DeRF (3x) and AutoInt (10x) [S1].
+-*   **Rendering Time:** Rendering time is reduced to $\le 1$ second per image [S1].
+-*   **Training Time:** Fine-tuning a scene can be completed in approximately 3 minutes on a GTX 1080 [S1].
+-*   **Memory:** The method requires storing the Sampling Network and Shading Network. The Sampling Network is lightweight (8 layers, 256 units) [S1].
+-*   **Strengths:** End-to-end trainable (after pre-training), no depth map required, handles geometrically ambiguous regions well by using the whole range of samples [S1, S2].
+-*   **Limitations:** Requires a pre-trained NeRF to initialize the color network for best results [S2]. Joint training requires careful handling to avoid arbitrary signals for the sampling network [S1].
++*   **Speed:** Rendering time reduced to ≤ 1s for high-resolution images [S1]. Scene fine-tuning can be completed in 3 minutes on a GTX1080 [S1].
++*   **Speedup:** TermiNeRF achieves a 14x speedup relative to standard NeRF [S1]. It achieves similar or higher PSNR/LPIPS than NeRF with significantly fewer forward passes (e.g., 7.32x speedup for TermiNeRF 32 vs NeRF 8+16) [S1].
++*   **Comparison:** Compared to other efficient methods, TermiNeRF offers a 14x speedup, whereas DONeRF offers 48x, DeRF 3x, KiloNeRF 600x, AutoInt 10x, and PlenOctrees 3000x [S1].
++*   **Memory:** Not given in the sources.
++*   **Strengths:** End-to-end training, no depth map required, handles geometrically ambiguous regions well [S2].
++*   **Limitations:** Requires a pre-trained NeRF to initialize the color network for best results [S2]. Joint training requires careful alternation to avoid arbitrary signals [S1].
+ 
+ ## Background
+-TermiNeRF was introduced by Martin Piala and Ronald Clark from Imperial College London in 2021 [S1]. It addresses the slow rendering times of neural radiance fields (NeRF) by learning a direct mapping from camera rays to locations along the ray that are most likely to influence the pixel's final appearance [S1]. The method builds on the principles of adaptive ray sampling, specifically focusing on predicting ray termination weights to skip free space [S1].
++TermiNeRF was introduced by Martin Piala and Ronald Clark from Imperial College London in 2021 [S1]. It addresses the slow rendering times of neural fields by learning a direct mapping from camera rays to locations along the ray that are most likely to influence the pixel's final appearance [S1].
+ 
+ ## Sources

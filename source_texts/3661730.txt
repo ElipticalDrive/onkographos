@@ -1,0 +1,111 @@
+# eXplore CT 120 Reconstruction
+
+[![PyPI](https://img.shields.io/pypi/v/eXplore_CT_120_reconstruction_algorithms.svg)](https://pypi.org/project/eXplore-CT-120-reconstruction-algorithms/)
+[![CI](https://github.com/UBC-Ford-lab/eXplore_CT_120_reconstruction_algorithms/actions/workflows/ci.yml/badge.svg)](https://github.com/UBC-Ford-lab/eXplore_CT_120_reconstruction_algorithms/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
+
+Cone-beam CT reconstruction for the GE eXplore CT 120 micro-CT scanner.
+Input is a scan folder as the scanner writes it, output is an HU-calibrated
+`.vff` volume.
+
+![Cone-beam reconstruction: a ray from the source through the volume to a detector pixel](https://raw.githubusercontent.com/UBC-Ford-lab/eXplore_CT_120_reconstruction_algorithms/main/assets/voxel_model.png)
+
+| Family | Algorithms | Needs |
+|---|---|---|
+| Analytic (`fdk/`) | FDK with ramp, Shepp-Logan, cosine or Hamming window, Parker weighting | PyTorch |
+| Classical iterative (`iterative/`) | ASTRA: SIRT, CGLS, SART. TIGRE: OS-SART, SART, SIRT, MLEM, optionally with TV | CUDA, ASTRA or TIGRE |
+| Learning-based (`learning_based_iterative/`) | Differentiable projector and gradient descent: `--algorithm voxel` (dense grid, default), `gaussian` (3-D Gaussian splatting), `gaussian_dynamic` (Gaussian splatting with a deformation field, for gated scans of breathing animals) | CUDA, plus the rasteriser for the Gaussian algorithms |
+
+The families share scan loading, preprocessing, geometry and HU calibration
+and output format, so their volumes compare directly.
+
+## Install
+
+```bash
+pip install eXplore_CT_120_reconstruction_algorithms          # import name: explore_ct120_recon
+pip install "eXplore_CT_120_reconstruction_algorithms[gui]"   # with the web page
+```
+
+Optional: `astra-toolbox`, TIGRE (`pip install
+"git+https://github.com/CERN/TIGRE.git#subdirectory=Python"`), `wandb` for
+run logging, and `./install_rasteriser.sh` for the Gaussian algorithms. The
+rasteriser is [r2_gaussian](https://github.com/Ruyi-Zha/r2_gaussian)'s
+(research licence, not on PyPI), built at a pinned commit that the Gaussian
+backend was calibrated against; the build is stamped so each run's log says
+which it used. Python 3.10+, PyTorch 2.0+.
+
+## Usage
+
+```bash
+ct120-fdk data/scans/Scan_1988
+ct120-iterative data/scans/Scan_1988 --backend astra --algorithm SIRT3D_CUDA --iterations 100
+ct120-iterative data/scans/Scan_1988 --backend tigre --algorithm ossart --tv-lambda 10
+ct120-learned data/scans/Scan_1988 --downsample 3
+ct120-learned data/scans/Scan_1988 --algorithm gaussian
+ct120-learned data/scans/Scan_1510 --algorithm gaussian_dynamic
+ct120-volume-report VOLUME.vff
+ct120-bilateral-filter VOLUME.vff [SD]
+ct120-projection-report data/scans/Scan_1988 --volume a.vff --volume b.vff
+ct120-geometry-calibration data/scans/Scan_1988
+ct120-noise-calibration data/scans/Scan_1988
+ct120-simulate-scan VOLUME.vff --template data/scans/Scan_1988 --output data/scans/Sim_1988
+ct120-motion-show RESULT_DIR
+ct120-export-4d RESULT_DIR/recon_4d.nrrd --format nrrd-slicer
+ct120-ventilation RESULT_DIR
+ct120-breathing-phantom build REST.vff --template data/scans/Scan_1510 --output data/scans/Phantom_1510
+ct120-gui
+```
+
+`--help` on any command lists its flags; `python -m
+explore_ct120_recon.run_fdk_recon …` is the same as the console script. A
+scan folder holds the projection `.vff` files, `scan.xml` and the
+`bright.vff` / `dark.vff` frames. A run writes a `.vff` volume next to the
+scan, a `.json` sidecar with the grid and the HU map, and a `_plots/` folder.
+
+## Pipeline
+
+```
+raw projections → flat-field + log → air normalization + ring correction
+  → detector rotation calibration (measured once per scan, cached)
+  → FDK | ASTRA / TIGRE | learned
+  → μ (mm⁻¹) → HU calibration → .vff + .json + plots
+```
+
+Defaults, each with an override flag:
+
+- Field of view and ROI are `auto`: the grid is what the detector subtends,
+  tightened to the object; the export region is the scanner's own
+  `SubVolumeCoordinates.xml` box, so results line up with the vendor volume.
+- The iterative and learned families reconstruct everything a ray crosses,
+  bed included; otherwise the missing attenuation becomes a smooth HU bias.
+  `--roi` only crops the output.
+- HU calibration fits air at −1000 HU and bulk soft tissue at `--tissue-hu`
+  (default +120; 0 for a water phantom) from the volume's own histogram.
+- Preflight estimates VRAM and RAM first; `--preflight-only` prints it.
+- Weights & Biases logging is on when `--wandb-project` or `$WANDB_PROJECT`
+  names a project.
+
+## Learning-based reconstruction
+
+Fits a volume model to the line integrals through a differentiable ray
+tracer: Adam with non-negativity, LR warmup, plateau reduction and a held-out
+projection for early stopping (`--loss`, `--iterations`, `--rays-per-batch`,
+`--emulate-sart`, `--compile`). All representations share one loss registry.
+The default `wls` weights each ray by the inverse variance of its counts,
+`Var(p) = A/count + (sigma_r/ds)^2/count^2`: the Poisson slope `A` is measured
+from consecutive views on every run, the read noise `sigma_r` from the scan
+when possible, else from the detector calibration (`--wls-slope`,
+`--wls-read-noise` pin either). `--loss mse` is SIRT's objective, for
+comparisons with the classical solvers.
+
+Opt-in: `--test-indices`/`--test-count` withhold test views from every
+step and score them at the end; `--warm-start fdk` starts from an FDK of the
+training views; `--snapshot-dir` saves intermediate volumes and
+`ct120-render-checkpoint` re-exports a saved model.
+
+To add a representation, subclass `LearnedReconstructor` (`build_model`,
+`build_domain`, `export_volume`) and register a `LearnedAlgorithm`; `voxel/`
+is the short example, `gaussian/` the full one. A descriptor can change the
+shared defaults through `driver_defaults`, and a representation in another
+package is loaded with `--algorithm-module my_package.algorithms`.

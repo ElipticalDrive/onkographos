@@ -1,0 +1,211 @@
+This issue was researched and drafted by an AI agent (Claude Code) working with the geovista maintainer, who reviewed it before it was posted. With interpolateScalarsBeforeMapping, colour bands don't match VTK's When a mapper interpolate...
+
+Colour bands with interpolateScalarsBeforeMapping don't match VTK's: texels sit at the range ends, not band centres · Issue #3758 · Kitware/vtk-js · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Colour bands with interpolateScalarsBeforeMapping don't match VTK's: texels sit at the range ends, not band centres #3758
+New issue
+Copy linkOpen activity panel
+New issue
+Copy linkOpen activity panel
+Open
+Open
+Colour bands with interpolateScalarsBeforeMapping don't match VTK's: texels sit at the range ends, not band centres#3758
+Copy linkOpen activity panel
+Description
+bjlittle
+opened on Nov 13, 2026
+Issue body actions
+This issue was researched and drafted by an AI agent (Claude Code) working with the geovista maintainer, who reviewed it before it was posted.
+With interpolateScalarsBeforeMapping, colour bands don't match VTK's
+When a mapper interpolates scalars before mapping, vtk.js and VTK both colour through a texture with one texel per colour of the lookup table, plus texels for below and above the range. They place the colours differently.
+VTK's vtkMapper samples the lookup table at the middle of each band. For n colours, with k = range / n, texel i holds the colour at min + (i − ½)·k, so its band runs from min + (i − 1)·k to min + i·k.
+vtk.js's ScalarColoringHelper samples it at the ends of the range: texel i holds the colour at min + (i − 1)·range / (n − 1), and the texture coordinates centre that texel on that value, as its comment describes. A band boundary falls at (j + ½)/(n − 1) of the range in vtk.js and at j/n in VTK. The two agree at the middle of the range and drift apart towards each end, where vtk.js's first and last bands are half width.
+With a lookup table of 256 colours the shift is less than one colour and can't be seen. With a few colours it moves the bands visibly. pyvista/pyvista#7145 found it with banded contours, whose edges lie on VTK's boundaries:
+```
+import pyvista as pv
+from pyvista import examples
+
+mesh = examples.load_random_hills()
+contours, edges = mesh.contour_banded(13)
+
+p = pv.Plotter()
+p.add_mesh(edges, line_width=5, render_lines_as_tubes=True, color="k")
+p.add_mesh(contours, cmap="Set3", n_colors=12)
+p.export_vtksz("scene.vtksz")  # or p.show() for VTK's own render
+```
+From left to right: VTK's render, the exported scene in vtk.js (trame-vtk's static viewer), and the same scene with the vtk.js bundle patched to VTK's layout:
+In vtk.js the edges cross the bands, and the scalar bar's end bands are half width. With the patch, the bands match VTK's and the scalar bar's twelve bands are equal.
+vtk.js also disagrees with itself here. Without interpolation, vtkLookupTable.linearIndexLookup floors (value − min)·n / range, which gives VTK's boundaries, so turning interpolateScalarsBeforeMapping on moves the bands. #803 listed that mismatch in 2018 and was closed with the item unticked.
+Suggested fix
+Lay the texture out as VTK does, in ScalarColoringHelper.js:
+```
+// texture values, one per band, at the band's centre
+const intermediateValue =
+  rangeMin + (rangeDifference * (i - 0.5)) / numberOfNonSpecialColors;
+
+// texture coordinates, a texel per band
+const scalarTexelWidth = (range[1] - range[0]) / numberOfColorsInRange;
+const textureSOrigin = paddedRangeMin;
+const textureSCoeff = 1.0 / (paddedRangeMax - paddedRangeMin);
+```
+I tested these changes on the point-data path, in the bundle of trame-vtk's static viewer, which gave the right-hand render above. The cell-data path, which indexes texels through texelIndexCoeff, needs the matching change, and I haven't tested that.
+We'd be glad to open a pull request with both paths and a test against VTK's band boundaries, if you agree VTK's layout is the one to match.
+The scripts behind the renders
+render.py draws a scene in trame-vtk's static viewer in headless chromium (Playwright). patch_viewer.py writes the patched viewer page.
+patch_viewer.py
+```
+"""Write a static viewer page for a scene, with vtk.js's colour texture laid out as VTK's.
+
+vtk.js centres texel m (1..n) on min + (m - 1) * range / (n - 1), so the range's
+ends fall on texel centres and the end bands are half width. VTK's vtkMapper
+centres it on min + (m - 1/2) * range / n, so each texel covers one band.
+This patches the minified bundle's point-data path to VTK's layout.
+"""
+import sys
+from pathlib import Path
+
+from trame_vtk.tools.vtksz2html import embed_data_to_viewer_file
+
+scene, html = Path(sys.argv[1]), Path(sys.argv[2])
+embed_data_to_viewer_file(scene.read_bytes(), html)
+text = html.read_text(encoding="utf-8")
+
+PATCHES = {
+    # texel values: band centres, not range ends
+    "M=y+S*(m-1)/(d-1)": "M=y+S*(m-.5)/d",
+    # texture coordinates: texel width range/n, texel 1 spanning [min, min + range/n]
+    # over n + 2 texels: below, n bands, above
+    "g=(n[1]-n[0])/(a-1),[u,l]=[n[0]-g,n[1]+g],p=u-.5*g,T=1/(l-u+g)": (
+        "g=(n[1]-n[0])/a,[u,l]=[n[0]-g,n[1]+g],p=u,T=1/(l-u)"
+    ),
+}
+for old, new in PATCHES.items():
+    assert text.count(old) == 1, old
+    text = text.replace(old, new)
+html.write_text(text, encoding="utf-8")
+print(html)
+```
+render.py
+```
+"""Render .vtksz scenes in trame's static vtk.js viewer, in headless chromium.
+
+Usage: python render.py <out.png> <title> <scene.vtksz> [<title> <scene.vtksz> ...]
+Panels are laid side by side with their titles.
+"""
+import asyncio
+import sys
+from pathlib import Path
+
+from PIL import Image, ImageDraw
+from playwright.async_api import async_playwright
+from trame_vtk.tools.vtksz2html import embed_data_to_viewer_file
+
+W, H = 900, 700
+
+
+async def render(html: Path, png: Path) -> None:
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch(
+            args=["--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"]
+        )
+        page = await browser.new_page(viewport={"width": W, "height": H})
+        await page.goto(html.resolve().as_uri())
+        await page.wait_for_selector("canvas", timeout=120000)
+        await page.wait_for_timeout(8000)
+        await page.screenshot(path=str(png))
+        await browser.close()
+
+
+out = Path(sys.argv[1])
+pairs = list(zip(sys.argv[2::2], sys.argv[3::2]))
+panels = []
+for title, scene in pairs:
+    scene = Path(scene)
+    html = scene.with_suffix(".html")
+    if scene.suffix != ".html":
+        embed_data_to_viewer_file(scene.read_bytes(), html)
+    png = scene.with_name(scene.stem + "_browser.png")
+    asyncio.run(render(html, png))
+    panels.append((title, Image.open(png).convert("RGB")))
+
+sheet = Image.new("RGB", (len(panels) * (W + 20), H + 40), "white")
+draw = ImageDraw.Draw(sheet)
+for i, (title, image) in enumerate(panels):
+    sheet.paste(image, (i * (W + 20), 40))
+    draw.text((i * (W + 20) + 10, 12), title, fill="black")
+sheet.save(out)
+print(out)
+```
+Comments
+PreviewSort comments: Oldest
+jourdain commented on Nov 16, 2026
+jourdain
+on Nov 16, 2026
+Collaborator
+More actions
+When using PyVista with vtk-wasm we get the expected rendering
+bjlittle commented on Nov 16, 2026
+bjlittle
+on Nov 16, 2026
+Author
+More actions
+@jourdain Thanks again!
+Not sure that vtk-wasm is an option when rendering documentation for an interactive scene using the pyvista plot_directive. Glad to see that this just works as expected using vtk-wasm though - super handy!
+As you can see, the pyvista documentation rendering this example is also broken for it's interactive scene, see https://docs.pyvista.org/examples/01-filter/contouring#banded-contours
+So I'm keen to fix this for myself in geovista but also for the greater pyvista community.
+Let me know what you advise - many thanks!
+jourdain commented on Nov 17, 2026
+jourdain
+on Nov 17, 2026
+Collaborator
+More actions
+I technically want to make the pyvista doc use wasm, but I've been swamped across project and I have been putting that part off so far.
+❤️React with ❤️1Reacted by Bill Little
+bjlittle commented on Nov 17, 2026
+bjlittle
+on Nov 17, 2026
+Last edited by bjlittle
+Author
+More actions
+Yes, I can totally appreciate that you're incredibly busy ... how about a compromise here that's mutually beneficial?
+If you still have some technical work to do to plumb in vtk-wasm to pyvista that makes it a configurable option under the pyvista documentation plotting directive (or whatever entry point you envisiage) then give me a high level intent of what you want to do. I could then attempt to implement that for you as a draft and give it back to you to take the pressure off and hopefully move things along for you? But you take ownership of delivering the content and changing it as you see fit.
+Just a thought ... might that work/help? Let me know what you think and how to proceed if you want to explore that option. Just to be clear I'll be developing the solution agentically.
+Thanks for all your time on this - really appreciated indeed 🍻
+jourdain commented on Nov 17, 2026
+jourdain
+on Nov 17, 2026
+Last edited by jourdain
+Collaborator
+More actions
+That would be awesome, I got some pointers from user27182 in that thread but in a nutshell, we should have all the pieces to be able to swap using the wasm implementation for doing the exact same thing as vtk.js.
+If there is any gap, I can definitely work on those.
+But if you are familiar with pyvista/doc/sphinx part, that would save me a lot of time if you provide me with some code snippet on where those call are made and I can guide you on what we can replace them with... Of course, I would rather have an ENV var or else to switch from one mode to another.
+Right now trame export .vtksz when using vtk.js, but you can also generate a .wazex for a wasm viewer. The wasm bundle is bigger than vtk.js and specific to the version of VTK you are using but ideally, if you point to it on the side, the browser will cache it and it will only be downloaded once for all your views...
+When making standalone html viewer, I embed data+wasm into the html but that is not the right way for the documentation. We would need to create a viewer that use url query to provide/point to the various files. And if you want, I can (or your AI) can generate that generic html viewer for rendering your wazex files...
+If you want to take a stab at it, go for it and ask for help/guidance (to me) on an issue in https://github.com/pyvista/trame-pyvista/
+👍React with 👍1Reacted by Bill Little
+Sign up for free to join this conversation on GitHub. Already have an account? Sign in to comment
+Metadata
+Metadata
+Assignees
+No one assigned
+Labels
+No labels
+No labels
+Type
+No type
+Projects
+No projects
+Milestone
+No milestone
+Relationships
+None yet
+Development
+No branches or pull requests
+Issue actions
+Open in GitHub Copilot app
+You can’t perform that action at this time.

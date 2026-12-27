@@ -1,0 +1,168 @@
+Summary Each light that reaches a volume gets a shadow view: a small map of the volumes' optical depth as the light sees it. Each texel holds the optical depth of the volumes along its ray from the light, and four power moments of where ...
+
+Fume: shadows of the volumes, as each light's map of moments that the light loop reads · Issue #715 · aszecsei/cinnabar · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Fume: shadows of the volumes, as each light's map of moments that the light loop reads #715
+New issue
+Copy link
+New issue
+Copy link
+Done
+#736
+Done
+Fume: shadows of the volumes, as each light's map of moments that the light loop reads#715
+#736
+Copy link
+Labels
+area: renderingenhancementNew feature or request
+Description
+aszecsei
+opened on Nov 29, 2026
+Issue body actions
+Summary
+Each light that reaches a volume gets a shadow view: a small map of the volumes' optical depth as the light sees it. Each texel holds the optical depth of the volumes along its ray from the light, and four power moments of where along the ray that depth is. From these, a lookup at any point gives the share of the light that reaches the point. It is the same math that transparency has at each pixel, turned to face the light.
+The light loop reads the map. So a volume shadows itself, the other volumes, the world, the fog and the sprites. Each sample of the march pays one lookup for a light, not a second march.
+The talk chose these maps over Beer shadow maps, which take the density as even and gave poor self-shadowing (Smolder, pp. 44 to 47).
+Requirements
+Views
+Light
+Its view
+The depth that the moments hold
+Directional
+An orthographic rectangle in the light's space, around the boxes of the casting volumes near the frame's views. It snaps to its texels in the render origin's space, as a cascade does.
+From the nearest to the farthest of those boxes along the light.
+Spot
+A square perspective view as wide as the cone.
+The distance from the light over its range.
+Point, and an area light at its middle
+One octahedral map of every direction, as the talk has.
+The distance from the light over its range.
+Which lights. A light gets a view when its reach overlaps the sequence's box of a renderer that casts (cast_shadows).
+The lights that bring the most light to the view come first, as assign_shadows ranks them, up to the level's count.
+Whether the light casts shadows from meshes does not count.
+The talk's shadows are on for every light, and its overlap test leaves 10 to 20.
+The sun has one view, which covers the casting volumes within the shadows' distance of the frame's views (see Fume: up to four sun views around groups of volumes, when volumes far apart share one view's texels #727).
+The atlas and its slots
+Two textures of the renderer's own: the zeroth moment in R16_Float, and the four moments in RGBA32_Float. That is 18 bytes a texel: 4.5 MiB at 512², 18 MiB at 1024² and 72 MiB at 2048². The talk's are 16 bits a moment (see Fume: 16-bit quantized shadow moments, when the atlas's memory or reads show in a profile #723).
+Slots. A view takes a square slot, a power of two between the level's smallest and largest, by how much of the screen its volumes cover. The slots pack as the shadow atlas's do (atlas_place).
+The atlas is not a transient of the graph, since a view lasts over frames. Every view's Frame_Constants holds its indices.
+A slot's state is one union with one writer:
+free;
+pending, for a view that has a slot and has not marched yet, whose light is not flagged;
+ready, with the view's record as it was marched and a key of what it holds. The key covers the light's pose and shape and, for each caster, its entity, its transform, its shown frame and its density.
+The record's space. A ready slot keeps its view in the world, as the shadow atlas's cache keeps its lights. Each view of the frame writes the views' records relative to its own camera into the upload ring. So a move of the render origin changes no texel, and a second camera reads the same atlas.
+Updates
+Each frame, the own view plans the views. A view whose key is not the plan's is due.
+The most important of the due views march, up to the level's updates. A commit (on_executed) makes each one ready with its new record when the frame executes.
+A due view that does not march keeps its old record and its old texels. So its shadow is a few frames old, and in the right place for what it shows.
+How stale. A playing volume changes its frame at its rate, so most views are due in most frames. The budget sets how far the least important views fall behind.
+The talk throttles the same work on consoles, and calls the shadows free. That does not carry over: Cinnabar's compute queue already runs the ambient occlusion, the GI, the reflections and the clouds beside the graphics queue.
+A frame that fails leaves the views as they were, because their states change only in commits.
+The other views read the atlas as the own view left it. If the own view fails, they read it as it was.
+The shadow march
+fume_shadow_march.hlsl runs a dispatch for each view that is due, and a thread for each texel. A texel's ray goes from the light, or from the rectangle's near side, through each caster of the view, at most FUME_SHADOW_CASTERS (8).
+Steps are 2 voxels of the half-resolution copy when it is resident. No noise changes them from frame to frame, so a still shadow is still. The talk found that these maps take a low resolution and large steps, since the shadows are soft already.
+Each step adds its optical depth to the zeroth moment, and that depth times (z, z², z³, z⁴) to the others, with z from −1 at the near end to 1 at the far end.
+Overlap needs no segments. Moments add, so the march takes each caster's box in turn.
+What it stores. The lookup divides the four moments by the zeroth. A half float holds 11 bits, so a zeroth moment that the store rounds would put an error of about 5·10⁻⁴ into every moment. That is a thousand times the bias that keeps the solve stable. So the march rounds the zeroth itself, to a value that a half float holds exactly, and scales the four moments by the same ratio. The division then gives back the moments that the march summed, also after the bilinear filter.
+The pass. fume shadows is on the compute queue. add_fume_shadow_passes runs after add_ray_scene_passes and before the prepass. Only the own view runs it. The views need only the volumes and the lights, so they start beside the prepass.
+Missing pipeline. Without the shadow march's pipeline, no light has a view.
+The lookup
+```
+// The share of a light that reaches p through the volumes. light_falloff multiplies a flagged light's color by it.
+float fume_shadow(Light_Record l, float3 p) {
+	uint index = (l.flags >> 16) & 0xff;      // the light's view plus 1, above the flags that exist
+	if (index == 0) {
+		return 1;
+	}
+	Fume_Shadow_View view = load_fume_shadow_view(index - 1);
+	float3 q = fume_shadow_place(view, p);           // the place in the slot, and the depth in [-1, 1]
+	if (any(q.xy != saturate(q.xy))) {
+		return 1;
+	}
+	float2 uv = view.rect.xy + q.xy * view.rect.zw;
+	float b0 = cn_texture(frame.fume_shadow_zeroth).SampleLevel(cn_sampler(frame.fume_shadow_sampler), uv, 0).r;
+	if (b0 < FUME_SHADOW_MIN) {
+		return 1;                                     // most points: no smoke between them and the light
+	}
+	return transmittance_at(b0, fume_shadow_moments(view, uv), clamp(q.z, -1, 1));
+}
+```
+Two steps. The zeroth moment says whether the point's ray meets any smoke. Only then does the lookup read the four moments and solve for the transmittance. It takes one bilinear sample of each, with no comparison filter. The talk measured about 30% of a regular shadow lookup's cost.
+Past the far end the depth clamps to 1, where the transmittance is that of the whole optical depth. So the ground behind a column of smoke is in its shadow at any distance, inside the view's rectangle.
+The record. Light_Record keeps its 64 bytes: the view's index goes in the upper bits of flags. begin_fumes flags the records of the lights that have a view, before the lights are uploaded, as begin_clouds flags the sun's. The views' records are in the upload ring. Frame_Constants gets their offset, the two textures and a clamping bilinear sampler.
+transmittance_at first takes the screen moments' constants: a bias of 5·10⁻⁷ toward (0, 0.375, 0, 0.375), and an overestimation of 0.25, which the MBOIT paper uses throughout. The shadow's constants get names of their own, so that Fume: 16-bit quantized shadow moments, when the atlas's memory or reads show in a profile #723 can change them.
+fume_shadow.hlsli holds the lookup, and material_lighting.hlsli includes it.
+Confirm the filter. The lookup samples RGBA32_Float bilinearly. Direct3D's format table for feature level 12_0 requires that for R32G32B32A32_FLOAT. If the backend accepts a lower feature level, the lookup takes four loads and weighs them itself.
+Who reads it
+Every pass with the light loop reads it, and declares its read of the atlas where it declares the cloud shadow's (declare_cloud_shadow). The readers are:
+the forward pass, and the transparent and sorted surfaces;
+the sprites' light and the fog's injection;
+the march itself;
+the GI's hit light and the voxel cones' injection.
+So a volume darkens the wall behind it, a shaft of fog under it and a puff of sprites beside it. A smoke gadget thrown at a lamp darkens the room.
+A reflection probe's capture copies the lights without the flag, as it does for the cloud shadow, so a probe sees no fume shadow.
+Parameters until the levels exist
+#720 adds the levels. Until then, use High's: an atlas of 1024², slots of 64² to 256², 24 views and 12 updates a frame.
+Acceptance criteria
+An Odin port of the shadow march's sums and of transmittance_at matches an even slab, whose transmittance is known, as clouds_test.odin checks its port.
+A shadow plan test covers which views are due and the budget's choice. On the null backend, a frame that fails leaves every slot as it was.
+In the glass scene, a volume shadows itself, the floor, the fog and the sprites, for the sun, a spot light and a point light.
+The backend's lowest feature level is checked for bilinear filtering of RGBA32_Float, and the lookup falls back to four loads where it is missing.
+Measured:
+a shadow view's time by slot size;
+how many frames a view waits at each budget;
+the forward pass's time with flagged lights, against the talk's 30% of a regular shadow lookup.
+The results are in docs/rendering/fumes.md.
+docs/rendering/lighting-and-shadows.md names fume shadows among the light loop's terms.
+The phase is in docs/history.md.
+Depends on
+Fume: light each sample with the frame's lights and shadow maps, the screen GI or ambient light, the baked occlusion and the fog #714
+Context
+lib/engine/render/lights.odin (assign_shadows), lib/engine/render/shadow_cache.odin (atlas_place, the cached lights) and lib/engine/render/clouds.odin (the sun's flag, declare_cloud_shadow)
+lib/engine/content/shaders/light_record.hlsli, material_lighting.hlsli and moments.hlsli
+lib/engine/render/clouds_test.odin: a port checked against known values
+Slots, Cached shadow maps, Clouds: Shadow
+References
+Smolder, slides with speaker notes, pp. 44 to 47.
+Münstermann et al., Moment-Based Order-Independent Transparency, I3D 2018, with its supplementary document and HLSL code.
+Peters, Münstermann, Wetzstein, Klein, Improved Moment Shadow Maps for Translucent Occluders, Soft Shadows and Single Scattering, JCGT 2017.
+Peters, Klein, Moment Shadow Mapping, I3D 2015.
+Sébastien Hillaire, Physically Based Shading course slides, SIGGRAPH 2020: Beer shadow maps, which the talk tried first.
+Engelhardt, Dachsbacher, Octahedron Environment Maps, 2008 (archived copy).
+Microsoft Learn, format support at feature level 12_0: which formats filter.
+Activity
+aszecsei
+added
+enhancementNew feature or request
+area: rendering
+on Nov 29, 2026
+aszecsei
+added a parent issue on Nov 29, 2026
+Fume: local volumetric effects, ray-marched from OpenVDB simulations and drawn among the transparent surfaces #731
+aszecsei
+closed this as completedin #736on Nov 30, 2026
+Sign up for free to join this conversation on GitHub. Already have an account? Sign in to comment
+Metadata
+Metadata
+Assignees
+No one assigned
+Labels
+area: renderingenhancementNew feature or request
+Type
+No type
+Projects
+No projects
+Milestone
+No milestone
+Relationships
+None yet
+Development
+No branches or pull requests
+Issue actions
+Open in GitHub Copilot app
+You can’t perform that action at this time.

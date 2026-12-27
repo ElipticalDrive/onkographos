@@ -1,0 +1,287 @@
+Why does a 1.7B model not fit on four 24 GB GPUs with DDP, why does it fit with FSDP2, and what does sharding cost you in communication? Time ~33 h over 5 Days Cost ~$150-200 Deliverable At the end you have a parallel package that implem...
+
+T5 - Multi-GPU training: DDP to FSDP2 · Issue #58 · anantsimran/dawnshard · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+T5 - Multi-GPU training: DDP to FSDP2 #58
+New issue
+Copy link
+New issue
+Copy link
+Open
+Open
+T5 - Multi-GPU training: DDP to FSDP2#58
+Copy link
+Description
+anantsimran
+opened on Oct 16, 2026
+Issue body actions
+Why does a 1.7B model not fit on four 24 GB GPUs with DDP, why does it fit with FSDP2, and what does sharding cost you in communication?
+Time
+~33 h over 5 Days
+Cost
+~$150-200
+Deliverable
+At the end you have a parallel package that implements data parallelism twice by hand (naive and bucketed-overlapped), a hand ZeRO-2, and one function that applies FSDP2 to any model. fit runs unchanged under torchrun. One strategy table shows memory, speed and communication for each strategy, with your prediction next to every number, plus a 1 -> 8 GPU scaling plot on NVLink.
+Components
+Component
+Location
+Responsibility
+Process group setup
+parallel/process_group.py
+Initialize from torchrun environment variables; rank-aware logging
+Naive and bucketed DDP
+parallel/ddp.py
+Broadcast weights from rank 0. All-reduce gradients: after backward (naive), or in 25 MB buckets launched asynchronously from post-accumulate-grad hooks during backward (bucketed). Wait for all handles before the optimizer step.
+Hand ZeRO-2
+parallel/zero.py
+Reduce-scatter gradients; each rank updates its shard with fp32 master weights and Adam state; all-gather bf16 weights
+FSDP2 apply
+parallel/fsdp.py
+One function: given a model, its block type and a parallelism spec, apply fully_shard per block then the root with a mixed-precision policy. The optimizer is built after sharding.
+Rank-aware fit
+train/
+Checks torch.distributed.is_initialized(): only rank 0 writes history, every rank logs memory. train never imports parallel.
+End-to-end flow
+Launch through T3's backend with torchrun on 4 GPUs (later 8, and 2 nodes x 4).
+The model entry point builds the model, applies the chosen strategy from parallel/ (none, own DDP, PyTorch DDP, ZeRO-2 or FSDP2), then calls fit.
+Rank 0 logs a weight checksum at step 0 so every run starts from identical weights.
+Each run writes history (memory per GPU, tokens/s per GPU, MFU) and a profiler trace. Exposed-communication % is read from the trace.
+Results go to experiments/t5-ddp-fsdp/RESULTS.md.
+Done when
+Bus-bandwidth plot from v1, labeled with the interconnect
+Strategy table: predicted and measured memory per GPU, tokens/s per GPU, MFU, exposed communication %, one row per version
+Trace screenshots: v2 (communication after backward) next to v3 (communication under backward)
+Loss-parity plot: v2, v3, v4, v7 against single GPU
+Scaling plot 1 -> 8 GPUs on NVLink, with efficiency
+Noise: v4 and v7 run 3 times each on the 4-GPU box
+Predictions written before each version, with misses explained
+parallel package, ALLOWED_IMPORTS row (parallel may import constants, utils), README updated
+Offline tests (2 processes, gloo, CPU):
+naive DDP gradients equal single-process gradients on the combined batch
+every parameter is in exactly one bucket, in reverse registration order
+no_sync makes zero collective calls
+ZeRO shard ownership is exactly one rank per parameter
+the memory predictor matches the table below
+Setup
+4-GPU box: 4x 24 GB GPUs (RTX 4090, L4 or A10G). It must be 24 GB cards: on 48 GB cards the out-of-memory lesson disappears. Launch through T3.
+NVLink session: book one prepared 3-4 hour session on 8x H100 SXM (Lambda $3.99/GPU-hour, about $96-128). Run a script; don't debug on it. Keep RunPod as a fallback.
+nccl-tests: build it on each machine.
+Data: the FineWeb-Edu token shard from T4.
+Labels: every multi-GPU number carries its interconnect: PCIe without P2P (4090), NVLink, InfiniBand or TCP.
+Plan
+Benchmark (same for every version):
+Models: Qwen3-0.6B architecture for v0-v4, Qwen3-1.7B from v5 on. Random init.
+Shape: sequence length 2048, 64K tokens per optimizer step, 100 steps, bf16, 4x 24 GB GPUs.
+Metrics: peak memory per GPU (predicted and measured), tokens/s per GPU, MFU, exposed communication %, loss parity vs single GPU.
+Version
+Change
+Write this prediction first
+v0
+Single-GPU baseline at 0.6B; 1.7B won't fit with Adam
+Tokens/s per GPU to beat
+v1
+nccl-tests all-reduce + a torch.distributed sweep from 1 MB to 1 GB
+Bus-bandwidth plateau; size where latency stops dominating
+v2
+Naive DDP from scratch
+Loss parity; slow because hundreds of small all-reduces run after backward
+v3
+Bucketed, overlapped DDP from scratch
+Communication hidden under backward in the trace
+v4
+PyTorch DDP with no_sync() and gradient_as_bucket_view=True
+Your v3 within 10-20% of DDP
+v5
+DDP at 1.7B
+Out of memory at ~27.5 GB static; write the number before the error
+v6
+Hand ZeRO-2
+Fits at ~9.5 GB static per GPU
+v7
+FSDP2 per block then root; bf16 params, fp32 reduce; optimizer built after sharding
+Fits at ~6.9 GB static per GPU plus one gathered block
+v8
+reshard_after_forward False vs True; prefetch; checkpointing to raise the micro-batch
+False uses more memory, fewer all-gathers; bigger micro-batch raises MFU
+v9
+HSDP: 2x2 on one box, then 2 nodes x 4 GPUs through T3
+Cross-node traffic becomes an all-reduce of shards only
+v10
+8x H100 NVLink session: rerun v4, v7, v8; scale 1 -> 2 -> 4 -> 8
+35-50% MFU; scaling efficiency above 85%
+Day plan:
+Day 1: torchrun via T3; v1; v2 with a parity test.
+Day 2: v3; v4.
+Day 3: memory table by hand; v5; v6.
+Day 4: v7-v9.
+Day 5: v10; RESULTS.md.
+If behind: cut v6 (read ZeroRedundancyOptimizer instead), then v9, then the NVLink session (then label every 4090 result "PCIe, no P2P"). Never cut v1, v3 overlap, the v5 prediction, v7 fitting 1.7B, or the memory table.
+Rules:
+v2, v3 and v6 use only torch.distributed primitives.
+Loss parity comes before any speed claim.
+Topics to study
+Concept
+Depth
+Needed by
+torchrun environment variables
+Use
+v1
+Broadcast, all-reduce, reduce-scatter, all-gather
+Build
+v1
+All-reduce = reduce-scatter + all-gather
+Know
+v1
+Algorithm vs bus bandwidth; latency- vs bandwidth-bound sizes
+Know
+v1
+Same initial weights on every rank
+Use
+v2
+DistributedSampler and set_epoch
+Use
+v2
+Autograd hooks; overlapping communication with backward
+Build
+v3
+no_sync(); find_unused_parameters and its cost
+Use
+v4
+ZeRO stages 1-3 and their memory
+Build
+v5, v6
+FSDP2 fully_shard: DTensor dim-0 sharding, gather -> compute -> reshard
+Use
+v7
+MixedPrecisionPolicy, reshard_after_forward, prefetch
+Use
+v7, v8
+FSDP with gradient accumulation
+Use
+v8
+DeviceMesh and HSDP
+Use
+v9
+Multi-node NCCL; IB vs RoCE vs TCP; EFA needs aws-ofi-nccl
+Know
+v9
+Scaling efficiency; strong vs weak scaling
+Know
+v10
+The math, with intuition
+Ring all-reduce moves 2(N-1)/N x M bytes per GPU.
+Traffic per GPU stays near 2M however many GPUs join. That is why rings scale and a central parameter server doesn't.
+Example: 0.6B fp32 gradients are 2.4 GB. On 4 GPUs each moves 3.6 GB per step: 0.36 s at 10 GB/s (PCIe, no P2P) vs 12 ms at 300 GB/s (NVLink).
+Is it hidden?
+Each GPU processes 16K of the 64K tokens. At 9K tokens/s that is 1.8 s of compute against 0.36 s of all-reduce, so overlap can hide all of it.
+Without no_sync(), every micro-batch pays the 0.36 s.
+Memory per GPU for 1.7B on 4 GPUs (bf16 weights and grads; fp32 master and Adam = 12 bytes):
+Strategy
+Bytes per param per GPU
+1.72B params
+DDP
+16
+27.5 GB (out of memory on 24 GB)
+ZeRO-1
+4 + 12/4 = 7
+12.0 GB
+ZeRO-2
+2 + 14/4 = 5.5
+9.5 GB
+ZeRO-3 / FSDP
+16/4 = 4
+6.9 GB
+ZeRO-1 and ZeRO-2 communicate the same volume as DDP: a reduce-scatter plus an all-gather is one all-reduce.
+ZeRO-3 adds a second weight all-gather, about 1.5x the traffic.
+FSDP traffic per micro-step (1.7B, 4 GPUs): all-gather bf16 weights in forward (2.6 GB) and again in backward (2.6 GB), then reduce-scatter fp32 grads (5.2 GB), 10.3 GB in total. A bf16 reduce halves the last term.
+Scaling efficiency = tokens/s on N GPUs / (N x one-GPU tokens/s). 8 GPUs at 5x is 62.5%.
+What you should learn
+Exactly which bytes each strategy removes from each GPU, and what communication it adds.
+How overlap works, and how to see it in a trace.
+Why scaling efficiency drops, with your own numbers.
+Compare with production
+TorchTitan: applies FSDP2 in each model's parallelize step (pin a commit). PR #4810 moved plans to sharding.py; PR #4905 renamed ParallelDims to ParallelismContext.
+Megatron-LM: distributed optimizer (ZeRO-1 style) with bucketed overlapped reduction.
+DeepSpeed: ZeRO 1-3 with CPU/NVMe offload.
+What yours leaves out: tuned CUDA streams, bucket heuristics, float8 communication, topology-aware placement, elasticity.
+Watch out for
+Calling model.forward(x) skips FSDP hooks.
+Unused parameters hang DDP.
+Accumulating without no_sync.
+Building the optimizer before fully_shard.
+NCCL timeouts usually mean rank desync behind a data-dependent if.
+Unlabeled 4090 numbers.
+DistributedSampler without set_epoch.
+Design questions
+How does DDP overlap communication with backward?
+ZeRO-3 vs tensor parallelism for a 70B model on 64 GPUs.
+Eight GPUs only give you 5x. Why, and how do you find out?
+Memory per GPU for a 7B model with FSDP on 8 GPUs?
+Why does ZeRO-2 communicate the same volume as plain data parallelism?
+Reading
+#
+Item
+E/O
+1
+PyTorch DDP paper
+E
+2
+ZeRO
+E
+3
+nccl-tests PERFORMANCE.md
+E
+4
+Getting started with FSDP2; fully_shard API
+E
+5
+TorchTitan docs/fsdp.md and paper
+E
+6
+Ultra-Scale Playbook: data parallelism and ZeRO
+E
+7
+picotron
+E
+8
+PyTorch FSDP paper
+O
+9
+Llama 3 §3.3; MegaScale
+O
+Out of scope
+Tensor and pipeline parallelism (T7), checkpointing (T10), data at scale (T6), float8, expert parallelism.
+Activity
+anantsimran
+added 2 commits that reference this issue on Nov 4, 2026
+T5: data parallelism by hand, ZeRO-2, FSDP2, and a rank-aware fit
+...
+19aed02
+T5: data parallelism by hand, ZeRO-2, FSDP2, and a rank-aware fit
+...
+0188543
+Sign up for free to join this conversation on GitHub. Already have an account? Sign in to comment
+Metadata
+Metadata
+Assignees
+No one assigned
+Labels
+No labels
+No labels
+Type
+No type
+Projects
+No projects
+Milestone
+No milestone
+Relationships
+None yet
+Development
+No branches or pull requests
+Issue actions
+Open in GitHub Copilot app
+You can’t perform that action at this time.

@@ -1,0 +1,121 @@
+Part of Unified Compression & Fused Metal Architecture Epic #554 Harmonized Peer Slices: #547, #548, #549, #550, #551, #552, #553 | Universal Converter Integration: #546 | PV-Tuning Base: #543 / #545 Motivation & Mathematical Foundation ...
+
+feat(kv,metal): fused Long-CoT KV-cache compression — KVarN 2D tile variance balancing, unbiased Polar/TurboQuant + 1-bit QJL & ChanMix/ThinKV Flash-Decoding · Issue #550 · goodmai/basalt · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+feat(kv,metal): fused Long-CoT KV-cache compression — KVarN 2D tile variance balancing, unbiased Polar/TurboQuant + 1-bit QJL & ChanMix/ThinKV Flash-Decoding #550
+New issue
+Copy link
+New issue
+Copy link
+Closed
+#590
+Closed
+feat(kv,metal): fused Long-CoT KV-cache compression — KVarN 2D tile variance balancing, unbiased Polar/TurboQuant + 1-bit QJL & ChanMix/ThinKV Flash-Decoding#550
+#590
+Copy link
+Labels
+kv-cacheKV-cache compression, prompt cache, paged/hybrid snapshots & attention memorymetal-kernelsApple Silicon Metal 3.2/4 shaders, roofline boosts & x2metal transpiler
+Description
+goodmai
+opened on Nov 18, 2026
+Issue body actions
+Part of Unified Compression & Fused Metal Architecture Epic #554
+Harmonized Peer Slices: #547, #548, #549, #550, #551, #552, #553 | Universal Converter Integration: #546 | PV-Tuning Base: #543 / #545
+Motivation & Mathematical Foundation
+Empirical studies on reasoning models (Quantization Hurts Reasoning?, Huawei Noah's Ark 2025; KVarN, Huawei CSL arXiv:2606.03458 (PDF), June 2026; TurboQuant, Google arXiv:2504.19874 (PDF), ICLR 2026) pinpoint why standard low-bit KV-cache quantization collapses on AIME24, MATH-500, and LiveCodeBench (32K–1M Long-CoT):
+Multiplicative amplitude-scaling error accumulation (KVarN): Per-step KV scale errors compound multiplicatively across thousands of reasoning tokens. KVarN eliminates this online & calibration-free on tiles of (head_dim × 128 tokens) via channel Hadamard rotation followed by iterative log-domain 2D variance balancing across both channel and token axes (2.0–2.3 bits/elem, +0.18% quant overhead, ~2.4x higher throughput than standalone TurboQuant in vllm#44578).
+Inner-product MSE bias near the Shannon bound (PolarQuant / TurboQuant + 1-bit QJL):
+After orthogonal rotation, high-dimensional coordinates concentrate into a known Beta distribution, allowing data-free Lloyd-Max / polar-angle quantization (PolarQuant, arXiv:2502.02617 (PDF)) within $\frac{\sqrt{3}\pi}{2} \approx 2.7\times$ of the Shannon rate-distortion lower bound (1.45x at 1-bit; historical lineage noted in Ben-Basat et al., [arXiv:2604.18555](https://arxiv.org/abs/2604.18555) ([PDF](https://arxiv.org/pdf/2604.18555)) alongside DRIVE/EDEN/RaBitQ`).
+Because MSE-optimal scalar quantizers bias $\langle q, \hat{k}\rangle$, Stage 2 applies a 1-bit Quantized Johnson-Lindenstrauss (QJL, arXiv:2406.03482 (PDF)) sign projection to the residual $r = k - \hat{k}$, restoring an unbiased inner-product estimator $\mathbb{E}[\langle q, \hat{k}_{\text{QJL}}\rangle] = \langle q, k\rangle$ with quality neutrality at 3.0–3.5 bits.
+Structural & Phase Selectivity (ChanMix & ThinKV, ICLR 2026 — peer-reviewed):
+ChanMix retains 4-bit precision on the small subset of hypersensitive retrieval channels over a 2-bit background (RULER 72.13 -> 86.12 vs 86.99 FP16!).
+ThinKV adapts KV bit-width across reasoning phases (e.g., <think> exploration vs final synthesis/verification).
+Current Bottleneck in Basalt
+Look at Sources/BasaltInference/ZonedKVCache+MiddleKeys.swift:70-73:
+```
+case .polar(let rows):
+    guard let keys = rows.dequantizedRows(dtype: grouped.dtype) else { return nil }
+    return matmul(grouped, expandedDimensions(keys, axis: 2).swappedAxes(-1, -2))
+```
+PolarKeyRows currently dequantizes the entire middle KV history back to dense FP16/BF16 in DRAM on every single decode token before calling matmul, erasing the memory-bandwidth speedup of KV compression!
+ZonedKVCache lacks 1-bit QJL residual sign correction, KVarN 2D tile variance balancing, ChanMix retrieval-channel 4/2-bit split, and fused value aggregation ($\widetilde{P}\hat{V}$).
+Proposed Architecture & Harmonized Metal Fused Kernels
+1. Fused Online KV Write Kernel (kv_tile_encode_kvarn_qjl, ZonedKVCache+FusedMetal.swift)
+Triggered automatically whenever ZonedKVCache flushes a 128-token chunk from the exact recent window into the compressed middle zone:
+Step A (BasaltSimdTransform.h): Applies register simd_shuffle_xor $H_{D}$ across head_dim ($D \in {64, 96, 128, 256}$).
+Step B (KVarN 2D Log-Variance Balancing): 2 fast threadgroup-SRAM Sinkhorn-style log-variance passes over the (128 × D) tile producing compact Float16 (s_tok[128], s_ch[D]) vectors (512 bytes per 128-token head tile!).
+Step C (ChanMix + Polar/Lloyd-Max + 1-bit QJL):
+Top-$m$ high-variance retrieval channels (m = 8..16) pack at 4-bit; remaining D - m channels pack at 2-bit (Beta Lloyd-Max or Polar codebook).
+Computes quantization residual $r = k' - \hat{k}'$, projects signs into D / 32 uint32 words + Float16 residual norm $|r|_2$ (+0.5–1.0 bit/coord for QJL).
+Phase-Adaptive Policy (ThinKV): Integrates with MLXInferenceEngine+Thinking.swift so tokens inside <think>...</think> once exited can compact from 4-bit to 2-bit + QJL, keeping anchor/sink + summary tokens at higher fidelity.
+2. Fused Flash-Decoding Metal Kernel (kv_fused_flash_decode_qjl)
+Replaces MiddleKeys.scores + value dequantization with a single split-KV Flash-Decoding Metal kernel using BasaltOnlineSoftmaxPNQ.h:
+Streams compressed key tiles directly into registers, computes:
+$$s_t = (\tilde{q} \cdot \hat{k}t) \cdot s{\text{tok}}[t] + \frac{\sqrt{\pi / 2}}{D} |q_{\text{res}}|2 |r_t|2 , (2 \cdot \operatorname{popcount}(q{\text{bits}} \oplus \neg r{\text{bits}, t}) - D)$$
+using hardware popcount() on uint4 words in 1 cycle!
+Updates online-softmax running (max, sum, output_acc) against compressed KVarN value tiles inside simdgroup registers without ever allocating [B, H, L, D] FP16 keys or values in DRAM.
+Verification & Admission Gates (#228)
+Unbiasedness & CPU Reference Parity (#228):
+Prove statistically in @Test that Polar/2-bit + 1-bit QJL reduces inner-product bias $|\mathbb{E}[\langle q, \hat{k}\rangle - \langle q, k\rangle]|$ by > 10x vs uncompensated 2-bit MSE quantization and matches CPU reference decode within < 1e-3.
+TinyModel (Qwen3.5 hybrid & dense full-attention) zoned decode parity test.
+Real-Model Long-Context & Reasoning Gate (basalt-model-runs):
+Passkey retrieval at 16K–32K, GSM8K/MATH subset stability on <think> chains, and decode tok/s + KV memory reduction (<= 2.6 bits/elem effective) behind --experimental-kv-kvarn / --kv-bits kvarn2_qjl.
+Verified Mathematical Apparatus (KVarN + TurboQuant/QJL + ThinKV)
+A. Two-Stage Unbiased Estimator vs Pure-MSE Mode (arXiv:2504.19874, arXiv:2406.03482)
+Let $k' = \Pi k \in \mathbb{R}^D$ be the orthogonally rotated key vector (FusedKroneckerRHT / $H_D$), whose coordinates follow $\operatorname{Beta}!\left(\frac{1}{2}, \frac{D-1}{2}\right)$ on $[-1, 1] \cdot |k|_2$:
+Stage 1 (Rate-Distortion Scalar / Polar Quantizer): $\hat{k}1 = Q{\text{Beta}}(k')$ achieves $\mathbb{E}[|k' - \hat{k}_1|2^2] \le \frac{\sqrt{3}\pi}{2} D{\text{Shannon}}(b)$.
+Stage 2 (Optional 1-Bit QJL Residual Sketch): For residual $r = k' - \hat{k}1$, store $z = \operatorname{sign}(S{\text{JL}} r) \in {-1, +1}^m$ and $|r|_2$. For rotated query $q' = \Pi q$, the inner-product estimator
+$$\widehat{\langle q, k \rangle} = \langle q', \hat{k}_1 \rangle + \frac{\sqrt{\pi / 2}}{m} |r|2 \langle S{\text{JL}} q', z \rangle$$
+satisfies $\mathbb{E}[\widehat{\langle q, k \rangle}] = \langle q, k \rangle$ unbiasedly.
+Design Note: Make qjlResidual: Bool runtime-selectable (kvarn_mse vs kvarn_qjl), since empirical evaluations show pure KVarN (K4V2 ~2.25 bits) can outperform MSE+QJL throughput-wise while QJL protects ultra-low-bit (2–3 bit) inner-product fidelity.
+B. ThinKV Thought-Adaptive Semantic Segmentation (arXiv:2510.01290, ICLR 2026)
+Segments Long-CoT reasoning trajectories into semantic thought steps (delimited by reasoning transition tokens / low cross-segment attention mass), dynamically downgrading completed intermediate verification thoughts to 2-bit / evicted slots while keeping high-attention anchor thoughts & active reasoning windows in 4-bit / FP16.
+Primary References, Upstream Repositories & Basalt Code Links
+Huawei CSL KVarN: arXiv:2606.03458 (PDF) · Official Repo: huawei-csl/KVarN
+Google TurboQuant (ICLR 2026): arXiv:2504.19874 (PDF)
+PolarQuant: arXiv:2502.02617 (PDF)
+QJL (1-Bit Quantized JL): arXiv:2406.03482 (PDF)
+ThinKV (ICLR 2026): arXiv:2510.01290 (PDF)
+Historical Context (DRIVE/EDEN/RaBitQ): Ben-Basat et al., arXiv:2604.18555 (PDF)
+Basalt Touchpoints:
+Sources/BasaltInference/ZonedKVCache.swift
+Sources/BasaltInference/ZonedKVCache+MiddleKeys.swift
+Sources/BasaltInference/PolarKeyRows.swift
+Sources/BasaltInference/MLXInferenceEngine+Thinking.swift
+Activity
+goodmai
+added a commit that references this issue on Nov 18, 2026
+feat(kv,metal): add KVarN 2D balancing, unbiased 1-bit QJL, ChanMix/T…
+...
+f8a4a6e
+goodmai
+closed this as completedin #590on Nov 18, 2026
+goodmai
+added
+kv-cacheKV-cache compression, prompt cache, paged/hybrid snapshots & attention memory
+metal-kernelsApple Silicon Metal 3.2/4 shaders, roofline boosts & x2metal transpiler
+on Dec 12, 2026
+Sign up for free to join this conversation on GitHub. Already have an account? Sign in to comment
+Metadata
+Metadata
+Assignees
+No one assigned
+Labels
+kv-cacheKV-cache compression, prompt cache, paged/hybrid snapshots & attention memorymetal-kernelsApple Silicon Metal 3.2/4 shaders, roofline boosts & x2metal transpiler
+Type
+No type
+Projects
+No projects
+Milestone
+No milestone
+Relationships
+None yet
+Development
+No branches or pull requests
+Issue actions
+Open in GitHub Copilot app
+You can’t perform that action at this time.

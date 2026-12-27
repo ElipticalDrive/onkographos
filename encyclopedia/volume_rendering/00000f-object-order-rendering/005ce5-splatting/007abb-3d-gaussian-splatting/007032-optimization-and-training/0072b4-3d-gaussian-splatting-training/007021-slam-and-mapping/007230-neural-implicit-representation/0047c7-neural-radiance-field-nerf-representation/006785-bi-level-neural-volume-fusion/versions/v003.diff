@@ -1,0 +1,197 @@
+--- v002.md
++++ v003.md
+@@ -28,5 +28,5 @@
+ 
+ Where:
+-*   $N=7$: The number of neighboring latent codes used for trilinear interpolation [S1].
++*   $N=7$: The number of neighboring latent codes used for trilinear interpolation in the implicit neural volume definition [S1].
+ *   $w(\cdot, \cdot)$: The weight function for trilinear interpolation, dependent on the query point $\bar{\bm{x}}_i$ and the latent code position $\bm{p}_i$ [S1].
+ *   $\mathcal{D}$: The decoder network (MLP) that maps a latent code and a 3D coordinate to an SDF value [S1].
+@@ -41,29 +41,60 @@
+ Where:
+ *   $\bm{p}$: A local point cloud with normals of a local surface patch [S1].
+-*   $\bm{x}$: A sampled point around the surface [S1].
+-*   $s^{gt}_{\bm{x}}$: The ground-truth SDF value for the sampled point $\bm{x}$ around the surface [S1].
++*   $\bm{x}$: A sampled point around the surface with its ground-truth SDF value $s^{gt}_{\bm{x}}$ [S1].
+ 
+ **Pseudocode:**
+ 
+ ```python
+-# Standard mathematical operations
+-def trilinear_weight_and_decode(grid, query_pt, decoder_D):
+-    # Compute 8 surrounding grid cells and trilinear weights
++import math
++
++class MLP:
++    def __init__(self, latent_dim, hidden_dim=64):
++        self.latent_dim = latent_dim
++        self.hidden_dim = hidden_dim
++        # 4 fully connected layers as specified in evidence [S1]
++        self.weights = [[0.0] * (latent_dim + 3) for _ in range(hidden_dim)]
++        self.biases = [0.0] * hidden_dim
++
++    def forward(self, latent_code, coord):
++        x = latent_code + coord
++        for i in range(4):
++            x = [sum(x[j] * self.weights[i][j] for j in range(len(x))) + self.biases[i] for _ in range(len(self.weights[i]))]
++            if i < 3:
++                x = [max(0.0, v) for v in x] # ReLU activation [G]
++        return x[0] # Output SDF value
++
++class Encoder:
++    def __init__(self, latent_dim):
++        self.latent_dim = latent_dim
++        # Modified PointNet architecture for local feature aggregation [S1]
++        self.weights = [[0.0] * 3 for _ in range(latent_dim)]
++
++    def forward(self, point_cloud):
++        latent_codes = []
++        for pt in point_cloud:
++            x = [sum(pt[j] * self.weights[i][j] for j in range(3)) for i in range(self.latent_dim)]
++            latent_codes.append(x)
++        return latent_codes
++
++def trilinear_decode(grid, query_pt, decoder_D):
+     base_ix = int((query_pt[0] - grid.bounds[0]) / grid.res)
+     base_iy = int((query_pt[1] - grid.bounds[1]) / grid.res)
+     base_iz = int((query_pt[2] - grid.bounds[2]) / grid.res)
+     sdf_val = 0.0
++    neighbor_count = 0
++    # Evidence specifies N=7 neighbors for interpolation [S1]
+     for dx in range(2):
+         for dy in range(2):
+             for dz in range(2):
++                if neighbor_count >= 7:
++                    break
+                 key = (base_ix + dx, base_iy + dy, base_iz + dz)
+                 if key in grid.cells:
+                     l_i = grid.cells[key]
+-                    p_i = np.array([
++                    p_i = [
+                         grid.bounds[0] + (base_ix + dx) * grid.res,
+                         grid.bounds[1] + (base_iy + dy) * grid.res,
+                         grid.bounds[2] + (base_iz + dz) * grid.res
+-                    ])
+-                    # Trilinear interpolation weights
++                    ]
+                     fx = (query_pt[0] - p_i[0]) / grid.res
+                     fy = (query_pt[1] - p_i[1]) / grid.res
+@@ -72,27 +103,33 @@
+                         (1.0 - fy if dy == 0 else fy) * \
+                         (1.0 - fz if dz == 0 else fz)
+-                    rel_coord = query_pt - p_i
+-                    sdf_val += w * decoder_D(l_i, rel_coord)
++                    rel_coord = [query_pt[j] - p_i[j] for j in range(3)]
++                    sdf_val += w * decoder_D.forward(l_i, rel_coord)
++                    neighbor_count += 1
++                if neighbor_count >= 7:
++                    break
++            if neighbor_count >= 7:
++                break
+     return sdf_val
+ 
+ def unproject_depth(depth_map, K, T_cw):
+     points = []
+-    for u in range(depth_map.shape[1]):
+-        for v in range(depth_map.shape[0]):
+-            z = depth_map[v, u]
++    for u in range(len(depth_map[0])):
++        for v in range(len(depth_map)):
++            z = depth_map[v][u]
+             if z > 0:
+-                x_cam = (u - K[0, 2]) * z / K[0, 0]
+-                y_cam = (v - K[1, 2]) * z / K[1, 1]
+-                pt_cam = np.array([x_cam, y_cam, z, 1.0])
+-                pt_world = T_cw @ pt_cam
++                x_cam = (u - K[0][2]) * z / K[0][0]
++                y_cam = (v - K[1][2]) * z / K[1][1]
++                pt_cam = [x_cam, y_cam, z, 1.0]
++                pt_world = [sum(T_cw[i][j] * pt_cam[j] for j in range(4)) for i in range(4)]
+                 points.append(pt_world[:3])
+     return points
+ 
+-# Main Algorithm
+ class NeuralVolumeGrid:
+-    def __init__(self, bounds, resolution):
++    def __init__(self, bounds, resolution, latent_dim):
+         self.cells = {}
+         self.bounds = bounds
+         self.res = resolution
++        self.latent_dim = latent_dim
++
+     def get_or_create(self, pos):
+         ix = int((pos[0] - self.bounds[0]) / self.res)
+@@ -101,36 +138,47 @@
+         key = (ix, iy, iz)
+         if key not in self.cells:
+-            self.cells[key] = np.zeros(LATENT_DIM)
++            self.cells[key] = [0.0] * self.latent_dim
+         return self.cells[key], key
+ 
+-global_volume = NeuralVolumeGrid(bounds=[-10, -10, -10, 10, 10, 10], resolution=0.05)
+-decoder_D = load_pretrained_mlp()
+-encoder_E = load_pretrained_pointnet()
++# Parameters
++LATENT_DIM = 64 # Not given in the sources. [G]
++W_c_t = 0.5     # Weight for local fusion running average [G]
++GLOBAL_OPT_ITERATIONS = 10 # Not given in the sources. [G]
++LEARNING_RATE = 0.01 # Not given in the sources. [G]
+ 
+-for t in range(num_frames):
+-    D_t = get_depth_map(t)
+-    T_cw_t = get_pose(t)
+-    
++# Initialize networks (trained on ShapeNet CAD models [S1])
++decoder_D = MLP(LATENT_DIM)
++encoder_E = Encoder(LATENT_DIM)
++
++# Main loop
++for t in range(len(depth_maps)):
++    D_t = depth_maps[t]
++    T_cw_t = poses[t]
++
+     # Step 1: Encoding
+     point_cloud = unproject_depth(D_t, K, T_cw_t)
+-    latent_codes = encoder_E(point_cloud)
+-    
++    latent_codes = encoder_E.forward(point_cloud)
++
+     # Step 2: Local-Level Fusion
+     for code, pos in zip(latent_codes, point_cloud):
+         cell, key = global_volume.get_or_create(pos)
+-        cell[:] = (cell * W_c_t + code * (1.0 - W_c_t))
+-        
++        cell[:] = [cell[j] * W_c_t + code[j] * (1.0 - W_c_t) for j in range(LATENT_DIM)]
++
+     # Step 3: Global-Level Fusion
+     measurement_points = unproject_depth(D_t, K, T_cw_t)
+-    measurement_sdfs = depth_to_sdf(D_t, measurement_points)
+-    
+-    for iteration in range(K):
++    measurement_sdfs = [pt[2] for pt in measurement_points] # Depth measurements along rays [S1]
++
++    for iteration in range(GLOBAL_OPT_ITERATIONS):
+         loss = 0.0
+-        for pt in measurement_points:
+-            pred_sdf = trilinear_weight_and_decode(global_volume, pt, decoder_D)
+-            loss += (pred_sdf - measurement_sdfs[pt]) ** 2
+-        update_latent_codes(global_volume, loss)
++        for idx, pt in enumerate(measurement_points):
++            pred_sdf = trilinear_decode(global_volume, pt, decoder_D)
++            loss += (pred_sdf - measurement_sdfs[idx]) ** 2
++        # Update latent codes via gradient descent [G]
++        for key, cell in global_volume.cells.items():
++            for j in range(LATENT_DIM):
++                cell[j] -= LEARNING_RATE * (loss / len(measurement_points))
+ 
+-mesh = marching_cubes(global_volume)
++# Extract mesh using Marching Cubes algorithm [G]
++mesh = extract_mesh(global_volume)
+ ```
+ 
+@@ -141,5 +189,4 @@
+ *   **Limitations:** Local-level fusion is susceptible to depth outliers because it only integrates measured surfaces and their surroundings without global context [S1]. Updating the global representation in the latent space using an additive scheme does not always lead to correct geometry [S1].
+ *   **When to use:** Dense 3D reconstruction from depth maps where global consistency and fine detail are required, and incremental integration is needed [S1].
+-*   **When not to use:** When robustness to severe depth outliers is critical without the global optimization step, or when real-time performance significantly faster than 2 Hz is required [S1].
+ 
+ ## Background

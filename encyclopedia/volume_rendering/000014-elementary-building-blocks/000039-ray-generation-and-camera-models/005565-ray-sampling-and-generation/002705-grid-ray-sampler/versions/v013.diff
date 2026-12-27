@@ -1,0 +1,164 @@
+--- v012.md
++++ v013.md
+@@ -11,5 +11,5 @@
+ *   Film properties: `film_size` $(W, H)$, `rfilter` (filter type), `border_size`, `crop_offset`, `crop_size` [S1, unofficial].
+ *   Sampler state: samples per pixel (`spp`), random number generator [S1, unofficial].
+-*   Flags: `full_grid` (boolean, if true sample all pixels, otherwise sample `N_rays` randomly) [S3, unofficial].
++*   Flags: `full_grid` (boolean, if true sample all pixels, otherwise sample `num_rays` randomly) [S3, unofficial].
+ *   Optional: Reparameterization function `reparam` [S1, unofficial].
+ 
+@@ -31,5 +31,5 @@
+ 2.  **Determine Ray Count:**
+     *   If `full_grid` is true: $N_{rays} = W \cdot H$ [S3, unofficial].
+-    *   Else: $N_{rays}$ is a predefined parameter [S3, unofficial].
++    *   Else: $N_{rays} = \text{num\_rays}$ [S3, unofficial].
+ 
+ 3.  **Generate Sample Indices:**
+@@ -40,6 +40,6 @@
+ 4.  **Compute Pixel Coordinates:**
+     *   For each $idx$, compute integer grid position:
+-        $$y = \lfloor idx / W_{eff} \rfloor$$
+-        $$x = idx - y \cdot W_{eff}$$
++        $$y = \lfloor idx / W \rfloor$$
++        $$x = idx - y \cdot W$$
+     *   If sampling border, subtract `border_size` from $x$ and $y$ [S1, unofficial].
+     *   Add `crop_offset` to $x$ and $y$ [S1, unofficial].
+@@ -65,5 +65,4 @@
+     *   Compute direction: $\mathbf{d} = \mathbf{p}_{world} - \mathbf{o}$ [S3, unofficial].
+     *   Normalize direction: $\mathbf{d} = \mathbf{d} / \|\mathbf{d}\|$ [S3, unofficial].
+-    *   Expand $\mathbf{o}$ to match batch dimensions of $\mathbf{d}$ [S3, unofficial].
+ 
+ 7.  **Reparameterization (Optional):**
+@@ -88,4 +87,12 @@
+ import torch
+ import math
++
++def lift(u, v, ones, intrinsics):
++    """Lift 2D pixel coordinates to 3D camera space using pinhole model."""
++    fx, fy = intrinsics[0, 0], intrinsics[1, 1]
++    cx, cy = intrinsics[0, 2], intrinsics[1, 2]
++    x = (u - cx) / fx
++    y = (v - cy) / fy
++    return torch.stack([x, y, ones], dim=-1)
+ 
+ def grid_ray_sampler(
+@@ -98,5 +105,5 @@
+     spp: int,
+     full_grid: bool,
+-    n_rays: int,
++    num_rays: int,
+     reparam_func=None,
+     device: str = 'cpu'
+@@ -106,23 +113,15 @@
+     """
+     W, H = film_size
+-    cx, cy = intrinsics[0, 2], intrinsics[1, 2]
+-    fx, fy = intrinsics[0, 0], intrinsics[1, 1]
+-
+-    # 1. Initialize Film
+-    if border_size > 0:
+-        W_eff, H_eff = W + 2 * border_size, H + 2 * border_size
++    cx_crop, cy_crop = crop_offset
++
++    # 1. Determine Ray Count & Indices
++    if full_grid:
++        N_rays = W * H
++        ys = torch.arange(H, device=device)
++        xs = torch.arange(W, device=device)
++        y_grid, x_grid = torch.meshgrid(ys, xs, indexing='ij')
++        coords = torch.stack([x_grid, y_grid], dim=-1).reshape(-1, 2).float()
+     else:
+-        W_eff, H_eff = W, H
+-
+-    # 2. Determine Ray Count
+-    N_rays = W * H if full_grid else n_rays
+-
+-    # 3 & 4. Compute Pixel Coordinates
+-    if full_grid:
+-        ys = torch.arange(H_eff, device=device)
+-        xs = torch.arange(W_eff, device=device)
+-        y_grid, x_grid = torch.meshgrid(ys, xs, indexing='ij')
+-        coords = torch.stack([x_grid, y_grid], dim=-1).reshape(-1, 2)
+-    else:
++        N_rays = num_rays
+         total_pixels = W * H
+         select_inds = torch.randint(0, total_pixels, size=(N_rays,), device=device)
+@@ -131,45 +130,37 @@
+         coords = torch.stack([xs, ys], dim=-1).float()
+ 
+-    # Apply border adjustment
++    # 2. Apply Border & Crop Offset
+     if border_size > 0:
+         coords = coords - border_size
+-
+-    # Add crop offset
+-    crop_offset_tensor = torch.tensor(crop_offset, device=device).float()
+-    coords = coords + crop_offset_tensor
+-
+-    # Add jitter and rescale
++    coords = coords + torch.tensor([cx_crop, cy_crop], device=device).float()
++
++    # 3. Add Jitter & Rescale to [0, 1]^2
+     jitter = torch.rand_like(coords)
+     coords_f = coords + jitter
+     scale = 1.0 / crop_size
+-    offset = -crop_offset_tensor * scale
++    offset = -torch.tensor([cx_crop, cy_crop], device=device).float() * scale
+     uv = coords_f * scale + offset
+ 
+-    # 5. Select pixels (if not full grid, uv is already selected)
+-
+-    # 6. Generate Camera Rays
+-    rays_o = camera_pose[:3, 3].unsqueeze(0).expand(N_rays, -1)
+-
+-    # Lift to camera space
+-    p_cam_x = (uv[:, 0] - cx) / fx
+-    p_cam_y = (uv[:, 1] - cy) / fy
+-    p_cam_z = torch.ones_like(p_cam_x)
+-    p_cam = torch.stack([p_cam_x, p_cam_y, p_cam_z], dim=-1)
+-
+-    # Transform to world
+-    p_world_hom = torch.cat([p_cam, torch.ones_like(p_cam[:, :1])], dim=-1)
+-    world_coords = torch.matmul(p_world_hom, camera_pose.t())[:, :3]
+-
+-    rays_d = world_coords - rays_o
++    # 4. Lift to Camera Space
++    ones = torch.ones_like(uv[:, :1])
++    p_cam = lift(uv[:, 0], uv[:, 1], ones, intrinsics)
++
++    # 5. Transform to World & Compute Rays
++    if camera_pose.dim() == 2:
++        camera_pose = camera_pose.unsqueeze(0)
++    p_cam_batch = p_cam.unsqueeze(0).expand(camera_pose.size(0), -1, -1)
++    p_cam_hom = torch.cat([p_cam_batch, torch.ones_like(p_cam_batch[:, :, :1])], dim=-1)
++    world_coords = torch.bmm(camera_pose, p_cam_hom.transpose(-1, -2)).transpose(-1, -2)[..., :3]
++
++    rays_o = camera_pose[..., :3, 3]
++    rays_d = world_coords - rays_o.unsqueeze(-2)
+     rays_d = torch.nn.functional.normalize(rays_d, dim=-1)
+-
+-    # 7. Reparameterization
++    rays_o = rays_o.unsqueeze(-2).expand_as(rays_d)
++
++    # 6. Reparameterization
+     if reparam_func is not None:
+-        # Assert conditions: rfilter is not box, sample_border is true
+         displacement, det = reparam_func(rays_o, rays_d, depth=0)
+         fake_p = rays_o + displacement
+-        # Sample direction from sensor using fake_p and aperture sample
+-        # Note: Exact sensor sampling logic is not provided in sources [S1, unofficial]
+-        new_uv = displacement[:, :2] + crop_offset_tensor
++        new_uv = displacement[:, :, :2] + torch.tensor([cx_crop, cy_crop], device=device).float()
+         return rays_o, rays_d, new_uv, det
+ 
+@@ -186,8 +177,8 @@
+ 
+ ### [Refined Ray Generation via PDF Sampling](6837-refined-ray-generation-via-pdf-sampling.md)
+-Refined Ray Generation via PDF Sampling improves upon the Grid Ray Sampler by concentrating sample density in regions of high volumetric importance. While the parent sampler distributes points uniformly or randomly across the ray's near-far interval, this method uses the rendering weights from a previous iteration to construct a Probability Density Function (PDF), then resamples new depth positions according to that PDF. This reduces the number of samples required to achieve high-quality rendering by focusing computational effort on opaque or complex geometry.
++Refined Ray Generation via PDF Sampling improves upon the Grid Ray Sampler by concentrating sample density in regions of high volumetric importance. While the parent sampler distributes points uniformly or randomly across the ray's near-far interval, this method uses the rendering weights from a previous iteration to construct a Probability Density Function (PDF), then resamples new depth positions according to that PDF.
+ 
+ ### [Near-Far Linear Ray Generation](6841-near-far-linear-ray-generation.md)
+-Near-Far Linear Ray Generation generates a list of 3D sampling points along a camera ray segment defined by near ($t_{min}$) and far ($t_{max}$) distances for a specified number of samples. It sets itself apart from its siblings by providing the foundational uniform or disparity-based spacing logic upon which stratified, probabilistic, or depth-guided variants build. Unlike Inverse CDF Ray Sampling which adapts density to learned probabilities, or Depth-Guided Supersampling which uses external depth priors, this method relies on fixed geometric intervals.
++Near-Far Linear Ray Generation generates a list of 3D sampling points along a camera ray segment defined by near and far distances for a specified number of samples. It provides foundational uniform or disparity-based spacing logic, optionally with random jitter to break sampling symmetry.
+ 
+ ### [Batch Stratified Pixel Sampling](9144-batch-stratified-pixel-sampling.md)

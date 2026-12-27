@@ -1,0 +1,156 @@
+Goal Write sorted INT64 timestamp columns as DELTA_BINARY_PACKED (Parquet encoding id 5) to make files smaller. Decoding must be at least as fast as PLAIN on full scans, and the bytes must be compatible with pyarrow and DuckDB in both di...
+
+feat(storage-column): DELTA_BINARY_PACKED for INT64 timestamp columns, kept only when smaller · Issue #867 · t-rust-db/db-core · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+feat(storage-column): DELTA_BINARY_PACKED for INT64 timestamp columns, kept only when smaller #867
+New issue
+Copy link
+New issue
+Copy link
+Open
+Open
+feat(storage-column): DELTA_BINARY_PACKED for INT64 timestamp columns, kept only when smaller#867
+Copy link
+Labels
+enhancementNew feature or request
+Description
+iheitlager
+opened on Oct 30, 2026
+Issue body actions
+Goal
+Write sorted INT64 timestamp columns as DELTA_BINARY_PACKED (Parquet encoding id 5) to make files smaller. Decoding must be at least as fast as PLAIN on full scans, and the bytes must be compatible with pyarrow and DuckDB in both directions.
+Format
+Per page, the values come after the definition levels.
+Header (unsigned LEB128 varints):
+block_size: a multiple of 128; use 128.
+miniblocks_per_block: 4, so 32 values per miniblock.
+total_value_count.
+first_value: a zigzag varint, stored once.
+Each block holds block_size deltas:
+d[i] = v[i] − v[i−1], with wrapping i64 arithmetic.
+min_delta is the smallest d in the block, written as a zigzag varint.
+The adjusted deltas a[i] = d[i] − min_delta are unsigned and never negative.
+One width byte per miniblock: the bits needed for that miniblock's largest a.
+The miniblocks, bit-packed LSB first at those widths. A width of 0 writes no bytes.
+The last block may be partial. Pad its used miniblocks with zeros, and leave out trailing miniblocks with no values, but keep their width bytes.
+Decoding: v[0] = first_value, then v[i] = v[i−1] + min_delta + a[i]. This is a serial prefix sum, and all arithmetic wraps.
+Writer
+Opt-in per column chunk, and only when it pays off. Encode it as a trial and keep delta only if it's smaller than what the column would otherwise get. That includes the dictionary encoding, not just PLAIN. This is the counterpart of the dictionary rule (at most half the values distinct).
+Only INT64 timestamp columns, in any unit; the unit doesn't change the encoding.
+Nulls: definition levels stay as they are. Delta encodes only the non-null values.
+The page header's encoding is 5. Page compression (Snappy or zstd) still applies on top.
+Old files are never rewritten. The encoding is chosen per page, so files that mix encodings stay valid.
+Reader
+Generic path: dispatch on the page's encoding and decode to Vec<Option<i64>>. Correct, but it allocates per row.
+Typed full-scan path (required): decode straight into a Vec<i64> plus a presence vector, with no Option per value. If today's typed fast path answers "not applicable" for anything but PLAIN, delta pages silently fall to the generic path and timestamp scans get slower.
+Reading row N: row N needs the running sum from the start of its block, so decode whole blocks. Blocks you don't need can be skipped by adding min_delta × (count in block) to the sum of their adjusted deltas, or simply decoded.
+Pruning: min/max page statistics don't depend on the encoding and need no change.
+Limits against hostile input
+Reject a block_size above 65,536, or one that isn't a multiple of the miniblock size.
+Bound total_value_count by the page's num_values.
+Reject widths above 64.
+Don't size allocations from header fields alone. Zero-width miniblocks take no bytes, so a forged count could make the output grow without limit.
+Fuzz the decoder with truncated and forged headers.
+Tests
+Round trip: random sorted and unsorted vectors, i64::MIN and i64::MAX, empty, 1 value, exactly one block, and one block ± 1.
+Constant stride: every width is 0, and the page body is only the header plus the width bytes.
+Cross-reader: write with db-core and read with pyarrow and DuckDB, then the reverse, and compare the values.
+Nulls: one file with 10% nulls at random positions.
+Size table: 1M rows at a 1 ms stride with jitter, comparing PLAIN, PLAIN+Snappy, DELTA, DELTA+Snappy and DELTA+zstd.
+Speed: full-scan decode throughput on the typed path against PLAIN, plus a time-range filter that prunes pages.
+When it's done
+Smaller than PLAIN+Snappy on realistic time series.
+A hot full scan within noise of today's PLAIN path, measured A/B/A, with time and RSS reported.
+Both cross-reader directions pass.
+If the scan gets slower, look at the typed delta decoder first. A prefix sum is serial, so check that the unpacking loop doesn't allocate per block.
+Measured on FRANK: why "only when smaller" matters
+FRANK's sightings table (Lab271/FRANK) has two INT64 timestamp columns, ts and received (nanoseconds). Its files are sorted by (rule_id, ioc_value), not by time. Its 6,179 rows were rewritten with DuckDB 1.x, zstd throughout. DICTIONARY_SIZE_LIMIT 1 was used to force delta.
+received
+in FRANK's order
+sorted by received
+dictionary (what db-core writes now)
+10.1 KB
+4.0 KB
+PLAIN
+10.6 KB
+—
+DELTA_BINARY_PACKED
+30.8 KB (3× worse)
+3.0 KB
+ts: delta 15.8 KB against dictionary 9.5 KB in FRANK's order; delta 4.2 KB against 5.1 KB when sorted.
+What this shows:
+On unsorted timestamps, delta is three times worse than the dictionary db-core writes today, and still worse than PLAIN. The trial encoding has to compare against the encoding the column would actually get, not only PLAIN. Otherwise tables like FRANK's would grow.
+When the timestamps repeat a lot, the dictionary is already good. Here 6,179 rows have 432 distinct received values, because one batch shares one arrival time. Even sorted, delta only gains about 25% over the dictionary.
+For FRANK the gain is small. Timestamps are about 5% of its file bytes. The win is for tables sorted by time, such as logs and metrics.
+🤖 Analysis by Claude
+Activity
+iheitlager
+added
+enhancementNew feature or request
+on Oct 30, 2026
+iheitlager commented on Oct 30, 2026
+iheitlager
+on Oct 30, 2026
+ContributorAuthor
+More actions
+Follow-up after checking the db-core code and a second measurement.
+Second measurement: request file (spike 001)
+Zstd day file from 1M requests; integer columns rewritten with pyarrow at the spike's ~1,930-row row groups. Rows are sorted by (session_id, req_id) (about 68,000 session boundaries), not by time.
+Column
+Share of file
+Plain + zstd
+Delta + zstd
+Saving
+ts
+5.7%
+6.6 B/request
+5.1 B/request
+1.4 B, about 22% of the column, about 1.2% of the file
+session_id
+0.4%
+0.46 B (dictionary)
+0.34 B
+nothing worth having
+req_id
+0.3%
+0.32 B (dictionary)
+0.37 B
+worse
+Sorting ts by itself would give 3.5 B with delta against 4.1 B plain. Response bodies are 46% of the file and request header values 28%, so timestamps are not where the bytes are. pyarrow reads delta and plain equally fast (about 12 ms per 1M values); db-core's own fast path was not measured.
+What db-core already has
+The decoder exists and is fuzzed (src/storage/parquet/encoding.rs:252), and read_int64_column dispatches on DeltaBinaryPacked (reader.rs:476-500). Only the writer is missing.
+The typed fast paths return Ok(None) for any non-PLAIN page: read_plain_fixed_column (parquet_file.rs:834), the string reader (:933) and read_plain_fixed_column_at (:992). src/storage/column/decode.rs then falls back to Vec<Option<i64>>. So writing delta without a typed delta reader makes timestamp scans slower.
+Positional reads (_at) index straight into the page; a delta page needs block decoding there.
+Where it lands
+Under the existing storage-column-write feature; no new Cargo feature. The encoder must not be dead code under storage-column alone (the perf(parquet): ruzstd's Fastest encoder writes 1.6x libzstd level 1 — a zstd encoder of our own #692 lesson that broke make check-features).
+A runtime option next to WriterOptions.dictionary; this changes public_api.md.
+Gates: MC/DC re-tag, mvl-limit, and a delta case in check-parquet-write-oracle.
+Write-side cost
+Trial-encoding every INT64 timestamp chunk adds CPU on the hour-flush path, which already measured +10% for zstd (#622). Either skip the trial when the chunk is clearly unsorted (compare first/last or min/max against row order), or run it only in the day merge. Decide before implementing.
+Scope and acceptance
+This targets time-sorted tables (logs, metrics, the spike 002 event table). Neither FRANK nor spike 001 will show a gain, because both sort by a lookup key that is worth more than 1-2% of size. "Done" needs a time-sorted workload: bench-events or spike 002. The "keep only if smaller" rule applies per column chunk, so a chunk that is sorted within its row group can still win in an otherwise unsorted table.
+🤖 Analysis by Claude
+Sign up for free to join this conversation on GitHub. Already have an account? Sign in to comment
+Metadata
+Metadata
+Assignees
+No one assigned
+Labels
+enhancementNew feature or request
+Type
+No type
+Projects
+No projects
+Milestone
+No milestone
+Relationships
+None yet
+Development
+No branches or pull requests
+Issue actions
+Open in GitHub Copilot app
+You can’t perform that action at this time.

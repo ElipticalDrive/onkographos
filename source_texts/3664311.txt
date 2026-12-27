@@ -1,0 +1,423 @@
+A framework for efficient model inference with omni-modality models - [Model] Add MiniMax-H3 latent super-resolution and hi-res refinement by princepride · Pull Request #8322 · vllm-project/vllm-omni
+
+[Model] Add MiniMax-H3 latent super-resolution and hi-res refinement by princepride · Pull Request #8322 · vllm-project/vllm-omni · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+princepride
+commented
+Sep 30, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Collaborator
+Purpose
+Add opt-in latent super-resolution and a second denoising pass to MiniMax-H3. A request can generate at 1344×768, enlarge the completed video latent to 2688×1536 with the community LBH 3D upscaler, and run the tail of the H3 schedule at that target size before VAE decoding.
+Load the optional upscaler with additional_config.latent_upscaler_path; preserve the existing path when it is unset. Match the reference node's latent normalization and support scale, explicit dimensions, or megapixel targets.
+Accept extra_params.latent_upscale and extra_params.latent_refine over the video API (extra_args in offline sampling parameters). Strength 0.35 with 50 base steps runs 18 refinement steps and re-noises video/audio using their respective sigma schedules.
+Validate target sizes and the per-rank token budget before denoising; rebuild the packed layout and reset TeaCache/Cache-DiT between independent passes. Re-encode FL2VA keyframes at the target size when a local encoder is available.
+Document configuration, temporal chunking, and supported combinations. Cover latent upscale, second-pass refinement, and request-local opt-out through a real-weight serving E2E test; retain the regression test for the shared Cache-DiT lifecycle change.
+Upscale-only works in request and step execution. Refinement is request-mode only and rejects latent-tail continuation and latent-mask editing. Temporal chunking is optional and approximate because GroupNorm statistics depend on the clip; it is disabled by default. Refinement can change existing details and jointly updates video and audio.
+Related: #7568 (closed).
+Test Plan
+Generate the base video at 1344×768, then enable 2× latent upscale + 18-step refinement to produce 2688×1536. Use the same Wenqiao prompt, seed 20260928, 50 base Euler steps, and video/audio shifts 12/3.
+1. Start MiniMax-H3
+Tested with 8 × H200, vLLM 0.30.0, and this PR at 348b3e4ce. Set H3_MODEL_DIR to the FL2VA checkpoint directory and H3_UPSCALER to the LBH BF16 latent upscaler checkpoint.
+```
+CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
+VLLM_WORKER_MULTIPROC_METHOD=spawn \
+VLLM_OMNI_VIDEO_SYNC_TIMEOUT=43200 \
+VLLM_OMNI_DLO_DP_WAVE_TIMEOUT=43200 \
+vllm serve "$H3_MODEL_DIR" --omni --host 127.0.0.1 --port 8098 \
+  --trust-remote-code --task-type fl2va \
+  --num-gpus 8 --usp 8 --ring 1 --text-encoder-tp-size 8 \
+  --vae-patch-parallel-size 8 --vae-parallel-mode tile --vae-use-tiling \
+  --enforce-eager --diffusion-attention-backend FLASH_ATTN \
+  --additional-config "{\"latent_upscaler_path\":\"$H3_UPSCALER\",\"latent_upscaler_chunk_frames\":0,\"latent_upscaler_dtype\":\"bf16\"}"
+```
+2. Generate the original video
+Download the exact prompt to prompt.txt.
+```
+curl --fail --show-error -X POST http://127.0.0.1:8098/v1/videos/sync \
+  -F 'prompt=<prompt.txt' \
+  -F 'width=1344' -F 'height=768' -F 'aspect_ratio=16:9' -F 'fps=24' \
+  -F 'num_inference_steps=50' -F 'flow_shift=12' -F 'seed=20260928' \
+  -F 'extra_params={"task":"t2va","duration":15.0,"audio_flow_shift":3.0}' \
+  -o original.mp4
+```
+3. Generate the 2× latent-refined video
+```
+curl --fail --show-error -X POST http://127.0.0.1:8098/v1/videos/sync \
+  -F 'prompt=<prompt.txt' \
+  -F 'width=1344' -F 'height=768' -F 'aspect_ratio=16:9' -F 'fps=24' \
+  -F 'num_inference_steps=50' -F 'flow_shift=12' -F 'seed=20260928' \
+  -F 'extra_params={"task":"t2va","duration":15.0,"audio_flow_shift":3.0,"latent_upscale":2.0,"latent_refine":0.35}' \
+  -o latent_refine_2x.mp4
+```
+The two H3 videos are separate requests with the same prompt, seed, and base schedule. Refinement jointly updates video and audio; the SeedVR2 comparison restores pixels from the original video and reuses its audio.
+4. Restore the original video with SeedVR2 for comparison
+Stop the H3 server first. Set SEEDVR2_MODEL_DIR to the SeedVR2-3B checkpoint directory.
+```
+CUDA_VISIBLE_DEVICES=0,5,6,7 \
+VLLM_WORKER_MULTIPROC_METHOD=spawn \
+VLLM_OMNI_VIDEO_SYNC_TIMEOUT=14400 \
+VLLM_OMNI_SEEDVR2_SHARDED_FRAME_PIXELS=4300000 \
+vllm serve "$SEEDVR2_MODEL_DIR" --omni --model-class-name SeedVR2Pipeline \
+  --dtype float16 --enforce-eager --vae-use-tiling \
+  --num-gpus 4 --distributed-executor-backend mp \
+  --stage-overrides '{"0":{"ulysses_degree":4,"vae_patch_parallel_size":4,"vae_parallel_mode":"spatial_shard_height"}}' \
+  --api-server-count 1 --host 127.0.0.1 --port 8099
+```
+In another terminal:
+```
+curl --fail --show-error http://127.0.0.1:8099/v1/seedvr2/restore-long \
+  -F 'input_references=@original.mp4;type=video/mp4' \
+  -F 'prompt= ' -F 'size=2688x1536' -F 'num_frames=362' \
+  -F 'loop_input=false' -F 'seed=20260928' \
+  -F 'extra_params={"color_correction_method":"lab"}' \
+  -o seedvr2_job.json
+
+python - <<'PYTHON'
+import json
+import time
+from pathlib import Path
+import requests
+job = json.loads(Path("seedvr2_job.json").read_text())["id"]
+url = "http://127.0.0.1:8099/v1/seedvr2/restore-long/" + job
+while True:
+    response = requests.get(url, timeout=30)
+    response.raise_for_status()
+    status = response.json()
+    if status["status"] == "completed":
+        break
+    if status["status"] in ("failed", "cancelled"):
+        raise RuntimeError(status)
+    time.sleep(1)
+response = requests.get(url + "/content", timeout=120)
+response.raise_for_status()
+Path("seedvr2_2x.mp4").write_bytes(response.content)
+PYTHON
+```
+This uses SeedVR2-3B FP16, one restoration step, LAB color correction, and 121-frame windows with four-frame overlap. The input is the original encoded MP4 above.
+The local Python 3.10 environment needed a temporary workaround for the existing DuplexCommand slotted-dataclass import error. That workaround is not part of this PR; use a compatible environment for reproduction.
+Test Result
+All three videos contain 362 frames at 24 fps (about 15.08 seconds) with 32 kHz stereo audio. These are generated examples from vLLM-Omni.
+Click a thumbnail or video link to open the full-resolution MP4.
+Original video
+Latent upscale + second sampling
+SeedVR2 super-resolution
+▶ Original — 1344×768
+▶ Latent refine — 2688×1536
+▶ SeedVR2 — 2688×1536
+▶ Three-way side-by-side preview — left: original; center: latent upscale + second sampling; right: SeedVR2. This preview is resized and silent; the individual videos above retain their audio.
+Matched frames
+Left to right: original / latent upscale + second sampling / SeedVR2.
+Face and Chinese UI details at the same output scale
+The original is enlarged with bicubic interpolation for these crops.
+The original and latent-refined videos come from separate H3 requests with the same prompt, seed, and base schedule. SeedVR2 was rerun on the exact original MP4 linked above. Both restoration routes add visible detail; the latent-refine example also changes some existing content, including the window highlights at 1 second. These examples are for visual comparison, not ground-truth accuracy or a controlled performance benchmark.
+Generation settings and output checksums
+AI assistance: Codex assisted with implementation fixes, validation, generated-media comparison, and this description; earlier implementation commits include Claude assistance.
+princepride
+added 5 commits
+September 29, 2026 15:52
+[Model] Add MiniMax-H3 latent super-resolution and hi-res refine
+…
+0a420c7
+```
+Port the released MiniMax-H3 latent upscaler (a pure-3D convolutional resizer
+trained on H3's 24-channel latents) and wire it into the H3 pipeline between
+the denoise loop and the VAE, so a clip can be enlarged without a round trip
+through the ~5B-parameter H3 VAE.
+
+Upscaling alone is a resampling: it cannot add structure the denoise loop never
+generated, and measured against the same frame it lands within 7% of bicubic's
+high-frequency energy. So this also adds `latent_refine`, a second denoise pass
+that resumes the sigma schedule at the target size. That is where detail comes
+from -- 2.8x bicubic's high-frequency energy on the same frame -- and the two
+parameters together are the hi-res route the upstream node documents.
+
+- latent_upscaler.py: the network, architecture detection from the checkpoint,
+  target resolution for the scale/dimensions/megapixels modes, and temporal
+  chunking with symmetric context.
+- pipeline: both parameters resolve before the denoise loop so an unserviceable
+  size is rejected early; the refine pass rebuilds the packed layout at the new
+  size and re-encodes FL2VA keyframes, which are pinned to the output latent.
+
+The network runs one normalization below the pipeline latent. An H3 latent here
+is already normalized, and the checkpoint was trained on that tensor normalized
+again by the VAE's statistics; feeding it the pipeline latent directly inflates
+the output ~5x and decodes as a magenta grid at one tile per latent cell.
+
+Validated against the released bf16 checkpoint: 322/322 tensors match by name
+and shape, and architecture detection recovers the published configuration.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+
+Signed-off-by: princepride <wangzhipeng628@gmail.com>
+```
+[Doc][MiniMax-H3] Use extra_params in the latent upscaler curl examples
+…
+7391abd
+```
+The videos request model declares `extra_params` and no `extra_args`, so an
+`extra_args` form field is dropped without an error: the request succeeds and
+returns the un-upscaled size, with no sign that the parameters were ignored.
+Verified against a live server -- `extra_args` returned 1344x768 and logged no
+upscale, `extra_params` returned 2688x1536 and logged the stage.
+
+The offline examples keep `extra_args`, which is the name that path takes.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+
+Signed-off-by: princepride <wangzhipeng628@gmail.com>
+```
+[Bugfix][MiniMax-H3] Fix refine cache lifecycle and upscale validation
+…
+66292ee
+```
+Signed-off-by: princepride <wangzhipeng628@gmail.com>
+```
+[Bugfix][MiniMax-H3] Isolate upscale offload and preflight refine size
+…
+b86e483
+```
+Signed-off-by: princepride <wangzhipeng628@gmail.com>
+```
+[Bugfix][MiniMax-H3] Adapt latent refine to encoder handoff and step …
+…
+348b3e4
+```
+…counts
+
+Signed-off-by: princepride <wangzhipeng628@gmail.com>
+```
+hsliuustc0106
+added
+the
+high priority
+high priority issue, needs to be done asap
+label
+Sep 30, 2026
+— with
+ChatGPT Codex Connector
+princepride
+marked this pull request as ready for review
+September 30, 2026 05:35
+princepride
+requested review from
+Gaohan123,
+Isotr0py,
+NickCao,
+SamitHuang,
+david6666666,
+hsliuustc0106,
+wtomin and
+yenuo26
+as code owners
+September 30, 2026 05:35
+vllm-omni-review-bot
+commented
+Sep 30, 2026
+Copy link
+Copy Markdown
+This PR appears to belong to: docs/design/module/diffusion/index.md.
+Module owners: @david6666666 @Isotr0py @RuixiangMa
+Routing: @david6666666 via module of the changed files, semantic router, model owner; @Isotr0py via module of the changed files, CODEOWNERS; @RuixiangMa via module of the changed files
+@princepride, please review your own changes and leave a short self-review comment describing what you checked. PRs without author self-review may not be assigned a reviewer.
+Please take a look when you have a chance. If you would like an automated review, mention @vllm-omni-review-bot in a comment.
+vllm-omni-review-bot
+commented
+Sep 30, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Omni ReviewBot triage note
+Automated triage of commit d8e693c4e56f produced:
+Priority: high. Prompt maintainer attention is suggested.
+These are automated triage suggestions only — the final decision belongs to the maintainers.
+[Model] Cover MiniMax-H3 latent upscale and refine with serving E2E
+…
+379e080
+```
+Signed-off-by: princepride <wangzhipeng628@gmail.com>
+```
+princepride
+requested a review
+from congw729
+as a code owner
+September 30, 2026 05:45
+princepride
+added
+the
+ready
+label to trigger buildkite CI
+label
+Sep 30, 2026
+hsliuustc0106
+reviewed
+Sep 30, 2026
+View reviewed changes
+Comment thread
+vllm_omni/diffusion/models/minimax_h3/pipeline_minimax_h3.py
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+yuanheng-zhao
+reviewed
+Sep 30, 2026
+View reviewed changes
+Comment thread
+vllm_omni/diffusion/cache/cachedit/runtime.py
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+Fix MiniMax-H3 refinement keyframe encoding across VAE ranks
+…
+d8e693c
+```
+Signed-off-by: princepride <wangzhipeng628@gmail.com>
+```
+princepride
+force-pushed
+the
+feat/minimax-h3-latent-upscaler
+branch
+from
+d3d2d47 to
+d8e693c
+Compare
+September 30, 2026 13:17
+hsliuustc0106
+approved these changes
+Sep 30, 2026
+View reviewed changes
+hsliuustc0106
+left a comment
+Copy link
+Copy Markdown
+Collaborator
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Re-reviewed d8e693c. The VAE collective mismatch is fixed, and the serving test now covers FL2VA with two VAE ranks. No further findings in the revision. Static review and diff hygiene checks completed; hardware execution was not verified locally.
+hsliuustc0106
+added
+cuda-test
+Used to trigger vllm-omni cuda CI separately.
+ready
+label to trigger buildkite CI
+and removed
+ready
+label to trigger buildkite CI
+labels
+Sep 30, 2026
+vllm-omni-review-bot
+commented
+Sep 30, 2026
+Copy link
+Copy Markdown
+Omni ReviewBot routing record
+Assigned Strict under experiment vllm-omni-strict-5050-20260829.
+vllm-omni-review-bot
+reviewed
+Sep 30, 2026
+View reviewed changes
+vllm-omni-review-bot
+left a comment
+Copy link
+Copy Markdown
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Omni ReviewBot review
+PR description
+This PR adds an optional MiniMax-H3 latent super-resolution stage and a request-mode second denoise pass. After the base schedule finishes, a community 3D latent upscaler can enlarge the video latent, then latent_refine re-noises video and audio and resumes the truncated sigma schedule at the target size before VAE decode. The change is opt-in via additional_config.latent_upscaler_path and request extra_params/extra_args, with token-budget and FL2VA keyframe re-encode guards, step-mode refine rejection, docs, and a real-weight H100_2 E2E lane.
+Change flow
+```
+flowchart TD
+  A["[EXISTING] Video request<br/>extra_params latent_upscale/refine"]:::existing --> B["[CHANGED] MiniMaxH3Pipeline<br/>resolve, upscale, refine, decode size"]:::changed
+  B --> C["[NEW] MiniMaxH3LatentUpscaler<br/>normalize, 3D resize, chunk"]:::new
+  B --> D["[CHANGED] RequestScopedCacheDiTRuntime.refresh<br/>+ TeaCache reset between passes"]:::changed
+  B --> E["[EXISTING] VAE decode at<br/>upscaled canvas"]:::existing
+  B --> F["[NEW] E2E + merge CI<br/>T2VA/FL2VA TP2 VAE2"]:::new
+  classDef existing fill:#e5e7eb,stroke:#6b7280,color:#111827
+  classDef changed fill:#fef3c7,stroke:#d97706,color:#451a03,stroke-width:2px
+  classDef new fill:#dcfce7,stroke:#16a34a,color:#052e16,stroke-width:2px
+  classDef removed fill:#fee2e2,stroke:#dc2626,color:#450a0a,stroke-width:2px
+```
+Loading
+CI at d8e693c4e56f (2026-09-30T20:46:04.769675+00:00): all required and operator-watched checks reported green. Observed Buildkite: buildkite/vllm-omni (passed).
+See inline comments below.
+🤖 This review was generated by InferMatrix Copilot, an open-source repo-maintenance agent for PR review, CI debugging and issue triage. Try it on your own repo, and ⭐ star it if it helped!
+Comment thread
+vllm_omni/diffusion/models/minimax_h3/latent_upscaler.py
+@@ -0,0 +1,672 @@
+# SPDX-License-Identifier: Apache-2.0
+vllm-omni-review-bot
+Sep 30, 2026
+Copy link
+Copy Markdown
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+[P2] Non-test diff exceeds size budget without split/exemption
+Host diff_size reports non_test_added_lines=1094 against budget 1000 (over_budget=true). Largest contributors are latent_upscaler.py (+672), pipeline_minimax_h3.py (+403), then CI wiring. The PR body describes the feature and manual validation but does not give a split plan or a concrete exemption (for example vendored upstream sync). Please split follow-ups (docs/CI vs core runtime, or upscaler module vs pipeline wiring) or state an explicit size exemption for this landing.
+Comment thread
+recipes/MiniMaxAI/MiniMax-H3.md
+per latent cell.
+The checkpoint is optional and is not part of the H3 release. Download one file
+from that repository (`minimax_h3_latent_upscaler_3d_bf16.safetensors`, 691 MB)
+vllm-omni-review-bot
+Sep 30, 2026
+Copy link
+Copy Markdown
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+[P3] Recipe upscaler filename disagrees with CI artifact path
+The recipe tells operators to download minimax_h3_latent_upscaler_3d_bf16.safetensors and points serve/offline examples at that basename, while the new merge CI downloads minimax_h3_latent_upscaler_3d_conv_v1/minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors from the same Hub repo. That mismatch can send users to a non-existent file even though CI proves a working checkpoint path. Align the recipe examples with the CI filename (or document both aliases if both exist).
+vllm-omni-review-bot
+commented
+Sep 30, 2026
+Copy link
+Copy Markdown
+Ready for maintainer review
+@david6666666 @Isotr0py @RuixiangMa — d8e693c4e56f has a completed bot review, passing required/watched CI, and clean mergeability. No undisputed blocker or major finding remains.
+Please review and decide whether to merge.
+Hide details
+View details
+princepride
+merged commit a038b38
+into
+vllm-project:main
+Oct 1, 2026
+6 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+cuda-test
+Used to trigger vllm-omni cuda CI separately.
+high priority
+high priority issue, needs to be done asap
+ready
+label to trigger buildkite CI
+4 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

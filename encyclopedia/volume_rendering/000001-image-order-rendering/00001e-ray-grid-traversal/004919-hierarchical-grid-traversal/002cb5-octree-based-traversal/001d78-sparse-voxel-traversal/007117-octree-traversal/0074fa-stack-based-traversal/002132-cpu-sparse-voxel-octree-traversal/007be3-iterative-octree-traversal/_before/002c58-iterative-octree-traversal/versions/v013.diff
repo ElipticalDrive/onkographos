@@ -1,0 +1,307 @@
+--- v012.md
++++ v013.md
+@@ -4,178 +4,182 @@
+ 
+ ## Overview
+-Iterative Octree Traversal is a method for raycasting against a Sparse Voxel Octree (SVO) that replaces recursive function calls with an explicit stack-based data structure, primarily to satisfy hardware constraints such as HLSL recursion limits or CPU stack size restrictions [S2, S4, unofficial]. It solves the problem of traversing hierarchical spatial data without risking stack overflow or violating shader model restrictions, using a greedy approach that prioritizes the closest node and backtracks on false positives [S2, unofficial]. Unlike [Recursive Octree Traversal](2632-recursive-octree-traversal.md), which relies on the call stack, this method explicitly manages traversal state and parent pointers to navigate the tree hierarchy [S2, unofficial].
++Iterative Octree Traversal is a method for raycasting against a 3D Sparse Voxel Octree (SVO) that replaces recursive function calls with an explicit stack-based loop, primarily to satisfy GPU shader constraints or to enable fine-grained control over traversal depth [S2, S4, unofficial]. It differs from [Recursive Octree Traversal](2632-recursive-octree-traversal.md) by managing state manually, and from [Parametric Octree Traversal](2361-parametric-octree-traversal.md) by using a greedy, distance-based selection of the next node to visit rather than a strict parametric ordering [S2, unofficial]. The algorithm finds the closest voxel intersection by iteratively popping nodes, testing ray-AABB intersections, and pushing valid children onto a stack, backtracking when a "false positive" (a parent hit but no closer child hit) occurs [S2, unofficial].
+ 
+ ## How it works
+-**Inputs and Outputs:**
+-*   **Input:** An octree structure (root node address, hierarchy data), a ray defined by origin $O$ and direction $D$, and a maximum iteration count `maxIterations` [S2, unofficial].
+-*   **Output:** The closest intersection distance $t$, or a default value (e.g., background) if no intersection is found [S4, unofficial]. Leaf data extraction (color/depth) is performed upon hit [S1, unofficial].
++**Inputs:** Ray $r$ (origin $o$, direction $d$), Octree root node, maximum iteration count `maxIterations`.
++**Outputs:** Closest intersection distance $t$ or -1 if no hit.
+ 
+ **Data Structures:**
+-1.  **Stack (`stack_item_t`):** A fixed-size array simulating the call stack, typically sized to 100 elements to prevent overflow [S5, unofficial]. Each item contains:
+-    *   `tx0, ty0, tz0`: Entry slab boundaries scaled to fixed-point integers.
+-    *   `tx1, ty1, tz1`: Exit slab boundaries scaled to fixed-point integers.
++1.  **Stack:** A fixed-size array `stack[STACK_SIZE]` (e.g., 100) or dynamic list. Each element `stack_item_t` contains:
++    *   `tx0, ty0, tz0`: Entry slab boundaries (scaled to fixed-point integers `tnum`).
++    *   `tx1, ty1, tz1`: Exit slab boundaries (scaled).
+     *   `adr`: Node address/index in the octree data structure.
+-    *   `idx`: Current child index being processed (0-7) [S5, unofficial].
+-2.  **Greedy Backtracking Arrays (Variant):** `skipListPerDepth[4]`, `parentListPerDepth[4]`, and `positionListPerDepth[4]` track visited children and parent context to handle false positives where a parent node has the shortest distance but its children do not intersect closer than the current best [S2, unofficial].
+-3.  **State Variables:** `minDistToNode` tracks the closest intersection distance found so far, and `dir_mask` is a bitmask indicating ray direction signs (x=4, y=2, z=1) to handle coordinate flipping [S5, unofficial].
++    *   `idx`: Current child index being processed (0-7).
++2.  **State Arrays (GPU/CPU Hybrid variants):** For depth-aware backtracking, arrays of fixed length (e.g., 4) are used:
++    *   `skipListPerDepth[4]`: Bitmask of visited children per depth level.
++    *   `parentListPerDepth[4]`: Index of the parent node at each depth.
++    *   `positionListPerDepth[4]`: Position of the parent node at each depth.
++3.  **State Struct (Alternative Implementation):**
++    *   `m_node_address` (uint32_t): Current node address.
++    *   `m_child_num` (uint32_t): Next child to visit.
++    *   `m_morton_code` (uint32_t): Traversal path code.
+ 
+-**Steps:**
+-
+-1.  **Ray Preprocessing:** If any ray direction component is zero, add a small epsilon (e.g., 0.001) to avoid division by zero [S5, unofficial]. If a direction component is negative, negate the corresponding ray origin and direction components, and set the corresponding bit in `dir_mask` [S5, unofficial].
+-2.  **Initial Slab Calculation:** Compute slab boundaries for the octree root bounds $[min_x, max_x] \times [min_y, max_y] \times [min_z, max_z]$:
++**Preprocessing:**
++1.  **Ray Normalization:** If any component of $d$ is zero, add a small epsilon (e.g., 0.001) to avoid division by zero [S5, unofficial]. If a component is negative, negate the corresponding $o$ and $d$ components and set a `dir_mask` bit (x=4, y=2, z=1) to track coordinate flipping [S5, unofficial].
++2.  **Slab Calculation:** Compute initial slab boundaries for the octree bounds $[min_x, max_x], [min_y, max_y], [min_z, max_z]$:
+     $$ tx_0 = \frac{min_x - o_x}{d_x}, \quad tx_1 = \frac{max_x - o_x}{d_x} $$
+     $$ ty_0 = \frac{min_y - o_y}{d_y}, \quad ty_1 = \frac{max_y - o_y}{d_y} $$
+     $$ tz_0 = \frac{min_z - o_z}{d_z}, \quad tz_1 = \frac{max_z - o_z}{d_z} $$
+-    Scale these boundaries by a fixed-point factor (`tnum_scale = 10000`) to convert them to integers for traversal [S5, unofficial].
+-3.  **Initialization:** Initialize the stack with the root node and its slab boundaries. Set `minDistToNode` to infinity. Initialize backtracking structures if using the greedy variant [S2, S5, unofficial].
+-4.  **Traversal Loop:** While the stack is not empty and `minDistToNode` is not yet determined as the final hit (or within `maxIterations`):
+-    a.  **Pop:** Retrieve the top node `n` from the stack [S4, unofficial].
+-    b.  **Intersection Test:** Perform a Ray-AABB intersection test between the ray and the bounding box of node `n`. Let the result be $t'$ [S4, unofficial].
+-    c.  **Validation:** If $t' \in (0, t)$ (where $t$ is the current best intersection distance, initially infinity):
+-        i.  **Leaf Check:** If `n` is a leaf node (voxel):
+-            *   Update $t = t'$.
+-            *   Extract color/depth data from the leaf [S1, unofficial].
+-            *   In the greedy variant, the loop continues to check if other branches contain closer voxels [S2, unofficial].
+-        ii. **Internal Node:** If `n` is an internal node:
+-            *   Compute slab boundaries for its 8 children. The midpoints $t_m$ are calculated as $((t_0 + t_1) \times 0.5)$ [S4, unofficial].
+-            *   For each child $i$ (0 to 7):
+-                *   **Culling:** If the child's minimum slab boundary $t_{i1}$ is less than the current best intersection $t_{min}$, or if the maximum slab boundary $t_{i0}$ is greater than $t_{max}$, skip the child [S4, unofficial].
+-                *   **Push:** If the child is valid and not culled, push its slab boundaries and address onto the stack. Children are pushed in reverse order (7 down to 0) so that the first child is popped first [S4, unofficial].
+-5.  **Backtracking (Greedy Variant):** If a false positive occurs, backtrack to the parent [S2, unofficial]. Use `skipListPerDepth` to mark visited children and `parentListPerDepth` to restore parent context [S2, unofficial]. Decrement `currentDepth` and retrieve the next best sibling from the parent's children list [S2, unofficial].
+-6.  **Termination:** If the stack is empty and no hit was found, return -1 [S4, unofficial]. If a hit was found, return the associated data [S2, unofficial].
++    [S5, unofficial]
++3.  **Scaling:** Scale slab boundaries by a fixed-point factor `tnum_scale` (e.g., 10000) to convert to integer coordinates `tnum` for efficient traversal [S5, unofficial].
+ 
+-**Pseudocode:**
++**Algorithm Steps:**
++1.  Initialize `t = +∞` (best intersection distance).
++2.  Push the root node onto the stack with its initial slab boundaries.
++3.  While the stack is not empty:
++    a.  Pop the top node $n$ from the stack.
++    b.  Perform Ray-AABB intersection test between $r$ and the bounding box $b$ of $n$, yielding $t'$ [S4, unofficial].
++    c.  If $t' \in (0, t)$ (intersection is valid and closer than current best):
++        i.  If $n$ is a leaf (voxel):
++            *   Update $t = t'$ [S4, unofficial].
++            *   (Optional) Extract color/depth data from the leaf [S1, unofficial].
++        ii. If $n$ is an internal node:
++            *   Compute child slab boundaries. For each child $i \in \{0..7\}$:
++                *   Calculate child entry/exit slabs based on the parent's slabs and the child's octant position [S5, unofficial].
++                *   **Non-Intersectable Node Omission:** If a child's minimum slab boundary $t_{i1}$ is less than the current best $t_{min}$ (or maximum $t_{i0}$ is greater than $t_{max}$), skip this child [S4, unofficial].
++                *   If the child is valid (not empty) and not culled, push it onto the stack with its computed slab boundaries [S5, unofficial].
++                *   *Note:* Children are often pushed in reverse order (7 down to 0) so that the first child (closest in Morton code or spatial order) is popped first [S4, unofficial].
++    d.  Else (if $n$ was hit but $t$ was not updated, or $n$ is a parent of a previously hit node):
++        *   This indicates a "false positive" where the parent was closer but its children are not [S2, unofficial].
++        *   Backtrack: Pop the next node from the stack (which represents the next sibling or an ancestor's sibling) [S2, unofficial].
++
++**Pseudocode (GPU-style with explicit stack):**
++
+ ```python
+-def iterative_octree_traversal(ray, octree, max_iterations=100):
++def iterative_octree_traversal(ray, octree_root, max_iterations):
+     # Ray preprocessing
+-    dir_mask = 0
+     if ray.d.x == 0: ray.d.x += 0.001
+-    if ray.d.x < 0: ray.o.x = -ray.o.x; ray.d.x = -ray.d.x; dir_mask |= 4
+     if ray.d.y == 0: ray.d.y += 0.001
+-    if ray.d.y < 0: ray.o.y = -ray.o.y; ray.d.y = -ray.d.y; dir_mask |= 2
+     if ray.d.z == 0: ray.d.z += 0.001
+-    if ray.d.z < 0: ray.o.z = -ray.o.z; ray.d.z = -ray.d.z; dir_mask |= 1
+-
+-    # Initial slab calculation
+-    tx0 = (octree.min_x - ray.o.x) / ray.d.x
+-    tx1 = (octree.max_x - ray.o.x) / ray.d.x
+-    ty0 = (octree.min_y - ray.o.y) / ray.d.y
+-    ty1 = (octree.max_y - ray.o.y) / ray.d.y
+-    tz0 = (octree.min_z - ray.o.z) / ray.d.z
+-    tz1 = (octree.max_z - ray.o.z) / ray.d.z
+-
+-    # Scale to fixed point
++    
++    # Initial slab calculation for root
++    tx0 = (octree_root.min.x - ray.o.x) / ray.d.x
++    tx1 = (octree_root.max.x - ray.o.x) / ray.d.x
++    ty0 = (octree_root.min.y - ray.o.y) / ray.d.y
++    ty1 = (octree_root.max.y - ray.o.y) / ray.d.y
++    tz0 = (octree_root.min.z - ray.o.z) / ray.d.z
++    tz1 = (octree_root.max.z - ray.o.z) / ray.d.z
++    
++    # Scale to fixed point if using integer arithmetic
+     tnum_scale = 10000
+     tx0 *= tnum_scale; tx1 *= tnum_scale
+     ty0 *= tnum_scale; ty1 *= tnum_scale
+     tz0 *= tnum_scale; tz1 *= tnum_scale
+-
++    
+     # Stack initialization
+     stack = []
+-    stack.append({
++    stack.push({
+         'tx0': tx0, 'ty0': ty0, 'tz0': tz0,
+         'tx1': tx1, 'ty1': ty1, 'tz1': tz1,
+-        'adr': octree.root_address,
+-        'idx': 0
++        'node': octree_root,
++        'child_idx': 0
+     })
+-
+-    min_dist = float('inf')
+-    hit_data = None
+-
+-    for _ in range(max_iterations):
++    
++    best_t = float('inf')
++    
++    for iteration in range(max_iterations):
+         if not stack:
+             break
++            
++        item = stack.pop()
++        node = item.node
++        
++        # Ray-AABB intersection for current node
++        t_hit = ray_aabb_intersect(ray, node.bounds)
++        
++        if t_hit > 0 and t_hit < best_t:
++            if node.is_leaf():
++                best_t = t_hit
++                # Process leaf data (color/depth)
++                break # Found closest leaf
++            else:
++                # Internal node: push children
++                # Compute child slabs and push valid ones
++                for i in range(7, -1, -1): # Reverse order for stack
++                    child = node.children[i]
++                    if child is None:
++                        continue
++                    
++                    # Calculate child slab boundaries
++                    # Logic depends on octant index i and parent slabs
++                    # Example: split tx0/tx1 based on midpoints
++                    child_tx0, child_tx1 = compute_child_slab(item.tx0, item.tx1, i, axis=0)
++                    child_ty0, child_ty1 = compute_child_slab(item.ty0, item.ty1, i, axis=1)
++                    child_tz0, child_tz1 = compute_child_slab(item.tz0, item.tz1, i, axis=2)
++                    
++                    # Culling: if child exit < best_t, skip
++                    if child_tx1 < best_t or child_ty1 < best_t or child_tz1 < best_t:
++                        continue
++                        
++                    stack.push({
++                        'tx0': child_tx0, 'ty0': child_ty0, 'tz0': child_tz0,
++                        'tx1': child_tx1, 'ty1': child_ty1, 'tz1': child_tz1,
++                        'node': child,
++                        'child_idx': 0
++                    })
++    
++    if best_t == float('inf'):
++        return -1
++    return best_t
++```
+ 
+-        current = stack.pop()
+-        node = octree.get_node(current['adr'])
++**Parameters:**
++*   `maxIterations`: Maximum number of iterations to find the ideal leaf node hit. Allows assigning different compute time to different operations (e.g., shadow quality) [S2, unofficial].
++*   `STACK_SIZE`: Maximum depth of the traversal stack. Set to 100 in some implementations [S5, unofficial].
++*   `tnum_scale`: Fixed-point scaling factor for slab coordinates. Set to 10000 [S5, unofficial].
+ 
+-        # Ray-AABB intersection (slab method)
+-        t_enter = max(max(current['tx0'], current['ty0']), current['tz0'])
+-        t_exit = min(min(current['tx1'], current['ty1']), current['tz1'])
+-        t_prime = t_enter if t_enter < t_exit else float('inf')
+-
+-        if 0 < t_prime < min_dist:
+-            if node.is_leaf():
+-                min_dist = t_prime
+-                hit_data = node.data
+-                # Greedy variant continues to search for closer leaves
+-            else:
+-                # Compute child midpoints
+-                tm_x = (current['tx0'] + current['tx1']) / 2
+-                tm_y = (current['ty0'] + current['ty1']) / 2
+-                tm_z = (current['tz0'] + current['tz1']) / 2
+-
+-                # Push children in reverse order (7 down to 0)
+-                for i in range(7, -1, -1):
+-                    # Determine child slab boundaries based on index i (Morton order)
+-                    # Bit 0 (X): 0 uses min, 1 uses max
+-                    # Bit 1 (Y): 0 uses min, 1 uses max
+-                    # Bit 2 (Z): 0 uses min, 1 uses max
+-                    child_tx0 = current['tx0'] if (i & 1) == 0 else tm_x
+-                    child_tx1 = tm_x if (i & 1) == 0 else current['tx1']
+-                    child_ty0 = current['ty0'] if (i & 2) == 0 else tm_y
+-                    child_ty1 = tm_y if (i & 2) == 0 else current['ty1']
+-                    child_tz0 = current['tz0'] if (i & 4) == 0 else tm_z
+-                    child_tz1 = tm_z if (i & 4) == 0 else current['tz1']
+-
+-                    # Culling check against current best distance
+-                    if child_tx1 < min_dist * tnum_scale or child_ty1 < min_dist * tnum_scale or child_tz1 < min_dist * tnum_scale:
+-                        continue
+-                    if child_tx0 > min_dist * tnum_scale or child_ty0 > min_dist * tnum_scale or child_tz0 > min_dist * tnum_scale:
+-                        continue
+-
+-                    child_node = node.children[i]
+-                    if child_node is not None:
+-                        stack.append({
+-                            'tx0': child_tx0, 'ty0': child_ty0, 'tz0': child_tz0,
+-                            'tx1': child_tx1, 'ty1': child_ty1, 'tz1': child_tz1,
+-                            'adr': child_node.address,
+-                            'idx': 0
+-                        })
+-
+-    if min_dist == float('inf'):
+-        return -1
+-    return hit_data
+-```
++**Edge Cases and Pitfalls:**
++*   **Zero Ray Direction:** Division by zero in slab intersection. Handled by adding 0.001 to the component [S5, unofficial].
++*   **Negative Ray Direction:** Requires flipping ray origin and direction to maintain consistent traversal order, tracked via `dir_mask` [S5, unofficial].
++*   **False Positives:** A parent node may have the shortest distance to the viewer, but its children might not be hit by the ray, or a child of a different parent might be closer. The algorithm handles this by backtracking to the parent and checking the next best child [S2, unofficial].
++*   **HLSL Recursion Limit:** HLSL does not support general method recursion, requiring this iterative approach with explicit stack management [S2, unofficial].
+ 
+ ## Subtopics
+ 
+ ### [ESVO (Efficient Sparse Voxel Octrees)](3089-esvo-efficient-sparse-voxel-octrees.md)
+-GPU-based variant using compact 4-byte node encoding and z-curve layout.
++ESVO is a GPU-based ray casting algorithm that uses a Sparse Voxel Octree (SVO) to reduce voxel storage costs and enable real-time rendering of large scenes. It sets itself apart from sibling methods by using a compact 4-byte node encoding with a depth-first (z-curve) memory layout, which optimizes for localized memory access patterns on the GPU. Unlike [Hierarchical Ray Marching](5238-hierarchical-ray-marching.md) which may use larger leaf nodes or different traversal strategies, ESVO relies on a near 1:1 port of the original implementation with specific pointer encoding changes to facilitate buffer-less tree construction. It builds on [Iterative Octree Traversal](2618-iterative-octree-traversal.md) by adapting the traversal loop to the specific memory layout and pointer resolution rules of the SVO.
+ 
+ ### [Octree Traversal with Fixed-Size Leaf Volumes](3900-octree-traversal-with-fixed-size-leaf-volumes.md)
+-Enforces uniform 32x32x32 leaf nodes for cache efficiency.
++This method accelerates sparse voxel octree (SVO) raycasting by enforcing a uniform leaf node size, decoupling traversal depth from data sparsity and ensuring predictable memory access patterns. Unlike [Iterative Octree Traversal](2618-iterative-octree-traversal.md), which may vary leaf granularity, this approach fixes the leaf volume to 32×32×32 voxels, optimizing for hardware cache efficiency and reducing branch divergence in GPU warps, at the cost of increased false-positive checks in noisy or dense regions.
+ 
+ ### [Octree Traversal with LOD & Constant Nodes](4181-octree-traversal-with-lod-constant-nodes.md)
+-CPU-based variant supporting LOD switching and constant-value nodes.
++This method renders a Sparse Voxel Octree (SVO) on the CPU by traversing the hierarchy to project voxels into a color buffer, using depth-sorted traversal and hierarchical culling based on projected size. It distinguishes itself from sibling methods by supporting Level of Detail (LOD) switching between constant-value nodes and textured bricks. It builds on [Iterative Octree Traversal](2618-iterative-octree-traversal.md) by adding specific logic for constant node handling and brick texture sampling.
+ 
+ ### [Ordered List Generation via N3-Tree Traversal](5023-ordered-list-generation-via-n3-tree-traversal.md)
+-Generates spatially ordered brick lists to avoid testing unloaded blocks.
++This method generates a list of spatial bricks ordered from closest to furthest relative to the viewpoint to avoid testing blocks behind untested unloaded blocks. It solves the problem of unnecessary data loading by ensuring that visibility tests are performed in an order where any previously reached node cannot be occluded by a subsequently reached node. It sets itself apart from sibling methods by integrating view-dependent axis prioritization directly into a depth-first traversal of the N3-tree structure, followed by a lightweight distance sort.
+ 
+ ### [Hierarchical Ray Marching](5238-hierarchical-ray-marching.md)
+-Dynamically switches between voxel-level stepping and octree-level skipping.
++Hierarchical Ray Marching (HRM) is a ray traversal technique that dynamically switches between voxel-level stepping and octree-level skipping to optimize volume rendering performance. It solves the problem of inefficient traversal in sparse volumes by treating the octree hierarchy as a multi-resolution stepping mechanism, allowing rays to leap over large empty regions. Unlike fixed-step methods, HRM adjusts its granularity based on occupancy, coarsening when empty and refining when occupied. It differs from [ESVO](3089-esvo-efficient-sparse-voxel-octrees.md) by using a dynamic level-switching loop rather than a fixed traversal order, and from [Octree Traversal with Fixed-Size Leaf Volumes](3900-octree-traversal-with-fixed-size-leaf-volumes.md) by explicitly managing the transition between octree nodes and leaf voxels within a single iterative framework.
+ 
+ ### [Ray-Direction Child Ordering](5462-ray-direction-child-ordering.md)
+-Orders child nodes based on ray direction to minimize intersection tests.
++Ray-Direction Child Ordering is an iterative traversal optimization for sparse voxel octrees that processes child nodes in a sequence determined by the ray's direction, ensuring nodes closer to the ray origin are visited first. It solves the inefficiency of standard recursive traversal, which examines all eight children and performs redundant intersection tests for non-intersected subtrees, by using a deterministic neighbor-linking strategy to skip empty or non-intersected branches. Unlike its siblings, it avoids recursion entirely within a node's children by maintaining a `currNode` state and computing the next neighbor based on exit plane t-values, thereby reducing the number of intersection tests and improving performance on sparse structures.
+ 
+ ### [Octree Iteration with Culling](11319-octree-iteration-with-culling.md)
+-Integrates BoxIntersector checks for early branch termination.
++This method performs a depth-first traversal of an octree to collect leaf nodes that intersect a specified spatial region, typically defined by a `BoxIntersector`. It solves the problem of efficiently identifying relevant geometry for rendering or physics without visiting every node in the tree. It sets itself apart from sibling methods by explicitly integrating a region intersection check at every node visit, allowing early termination of branches that lie outside the region of interest.
+ 
+ ### [Single-kernel Octree Traversal](15600-single-kernel-octree-traversal.md)
+-Performs entire traversal within a single CUDA kernel per ray.
++Single-kernel octree traversal is a technique for traversing an octree for ray tracing by performing the entire traversal logic, including recursion simulation, within a single CUDA kernel execution per ray, rather than using multiple kernel launches for each recursion depth. It is preferred over multi-kernel recursion because kernel invocation overhead is high. Although single-kernel traversal may cause thread divergence due to the SIMD nature of GPUs, coherent rays in a warp traverse similarly, mitigating this issue.
+ 
+ ### Non-Intersectable Node Omission
+-An optimization where children are not added to the stack if their slab boundaries indicate they cannot intersect the ray closer than the current best intersection $t_{min}$ [S4, unofficial]. Specifically, if a child's minimum slab boundary $t_{i1}$ is less than $t_{min}$, or its maximum slab boundary $t_{i0}$ is greater than $t_{max}$, the child is skipped [S4, unofficial]. This reduces the number of intersection tests and improves performance [S4, unofficial].
++Optimization to avoid adding children to the stack if they cannot possibly intersect the ray closer than the current best intersection $t$. It uses precomputed slab boundaries of children [S4, unofficial]. If a child's minimum slab boundary $t_{i1}$ (for $i \in \{x,y,z\}$) is less than the current best intersection $t_{min}$, the child is guaranteed not to intersect closer than $t_{min}$ and is skipped [S4, unofficial]. Similarly, if a child's maximum slab boundary $t_{i0}$ is greater than $t_{max}$, the child is skipped [S4, unofficial]. Factors separating children of a node are defined as $((tx_0, ty_0, tz_0) + (tx_1, ty_1, tz_1)) \times 0.5$ [S4, unofficial].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** $O(\log s)$ in the ideal case, where $s$ is the initial size of the octree [S2, unofficial]. The leaf raycasting is $O(1)$ as it processes a fixed volume (e.g., 32x32x32) [S2, unofficial]. In the worst case (e.g., diagonal traversal through dense regions), it can reach $O(s \cdot \log s)$ [S2, unofficial].
+-*   **Memory Complexity:** Depends on the stack size, typically fixed to 100 elements to prevent overflow [S5, unofficial]. Auxiliary arrays for backtracking add constant overhead relative to tree depth [S2, unofficial].
+-*   **Strengths:** Avoids recursion limits in GPUs (HLSL) and CPU stack overflows; allows explicit control over traversal order and backtracking; efficient culling of non-intersecting nodes [S2, S4, unofficial].
+-*   **Limitations:** Fixed-size stack may require careful sizing; greedy backtracking can be complex to implement correctly; performance depends heavily on ray coherence and tree balance [S2, S4, unofficial].
+-*   **When to use:** When rendering on GPUs with recursion limits (HLSL) or when CPU stack space is constrained; for sparse volumes where culling is effective [S2, S4, unofficial].
+-*   **When not to use:** For very deep trees where stack size becomes prohibitive; for highly coherent rays where simpler DDA might suffice [S2, unofficial].
++**Time Complexity:** O(log s) in the ideal case, where s is the initial size of the Octree. The leaf raycasting is O(1) as it always processes a fixed 32x32x32 volume [S2, unofficial]. In the worst case (e.g., diagonal traversal through dense regions), it can reach O(s · log s) [S2, unofficial].
++**Memory Complexity:** O(d) where d is the depth of the octree, due to the explicit stack. Fixed-size arrays (e.g., `STACK_SIZE = 100`) are often used [S5, unofficial].
++**Strengths:** Eliminates recursion limits (critical for GPUs/HLSL), allows fine-grained control over traversal depth and compute time allocation [S2, S4, unofficial].
++**Limitations:** Requires manual stack management, potential for false positives requiring backtracking [S2, unofficial]. Performance can degrade in highly dense or diagonal scenes [S2, unofficial].
+ 
+ ## Background
+-Iterative Octree Traversal originated as a solution to the limitations of recursive ray tracing in shader languages like HLSL, which do not support general recursion [S2, unofficial]. It was developed to enable efficient raycasting on GPUs by simulating the call stack with explicit data structures [S2, S4, unofficial]. The method builds on earlier discrete ray-tracing techniques [S3, unofficial] and has been adapted for various platforms, including CPU-based renderers [S1, unofficial] and GPU-based systems [S2, S4, unofficial].
++Iterative Octree Traversal was developed to address the limitations of recursive ray-tracing algorithms in environments that do not support deep recursion, such as GPU shaders (HLSL) [S2, S4, unofficial]. It is a foundational technique for real-time volume rendering on GPUs and efficient CPU-based sparse voxel rendering. The method is described in works such as "Rekursionsfreie Traversierung eines Octree" (Non-recursive Octree Traversal) [S2, unofficial] and "Estudio de la compresión y la eficiencia del Sparse Voxel Octree" [S4, unofficial].
+ 
+ ## Sources

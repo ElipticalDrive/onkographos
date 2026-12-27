@@ -1,0 +1,145 @@
+# cuda-memory-hierarchy
+
+Hands-on CUDA kernels built to make one idea concrete and defensible in an
+interview: **naive matrix multiply is memory-bound, and shared-memory tiling
+fixes it — but not for the reason the textbook gives.** Every kernel ships with
+a CPU reference, a correctness check, and CUDA-event timing before any claim
+about speed.
+
+Target: AI Engineer roles requiring CUDA/ROCm. The last two writeups map the
+work onto AMD's HIP/ROCm stack.
+
+## Headline result (N = 1024, Tesla T4)
+
+| Kernel | Time (ms) | GFLOP/s | % FP32 peak | vs naive | Bound by |
+|---|---|---|---|---|---|
+| CPU reference (1 thread, i-k-j) | ~200 | ~8 | — | — | scalar host code |
+| Naive (one thread / output) | 4.3–6.0 | ~480 | ~6 % | 1× | **L1/TEX load-store instruction throughput** |
+| Tiled, `TILE=16` | 2.63 | 817 | 10.1 % | ~1.6–2.3× | shared-memory (MIO) pipe |
+| Tiled, `TILE=32` | 2.29 | 937 | 11.6 % | ~1.9–2.6× | shared-memory (MIO) pipe |
+
+FP32 peak 8.1 TFLOP/s. The naive baseline is noisy on shared infrastructure
+(4.3–6.0 ms observed), so the speedup is a range; the tiled kernels are stable.
+Full tables: [day1-results](docs/day1-results.md),
+[block-size-sweep](docs/block-size-sweep.md).
+
+## What I learned
+
+- **The grid/block/thread model is a hardware mapping.** A warp (32 threads) is
+  the scheduling unit; a block is pinned to one SM and is the only scope that
+  shares `__shared__` memory and `__syncthreads()`; the grid is unordered across
+  SMs, which is what lets the same code scale from 40 SMs to 140.
+- **Host and device memories are separate.** PCIe transfers (~12 GB/s) are pure
+  overhead — the GPU only wins when compute amortizes them. Matmul (O(N³) work
+  over O(N²) data) yes; vector add (O(N) over O(N)) no, which is why `vector_add`
+  is slower on the GPU than the CPU and that's fine.
+- **Time with CUDA events, not host timers** — a launch is asynchronous. Warm up
+  first (clocks, JIT, caches), take the median over many runs.
+- **Naive matmul is memory-bound**: 0.25 flop/byte, and it re-reads every
+  operand ~N times.
+- **Profiling corrected my hypothesis.** I assumed the naive kernel was
+  L2-bandwidth bound. Nsight Compute showed L2 at 10 % throughput and DRAM at
+  12 % — the real limit is the **L1/TEX load-store pipe**: the LSU can't retire
+  ~2×10⁹ global-load instructions fast enough (78 % of stall cycles are "LG
+  throttle"). The data was cached; it was an *instruction-throughput* wall.
+- **Tiling's win is the instruction mix**, not reduced DRAM traffic. Global
+  loads become shared loads on a separate, faster pipe; DRAM bytes barely moved
+  (208 → 175 MB).
+- **Occupancy was ~99 % for every kernel** — it was never the lever. Chasing it
+  would have been wasted effort.
+- **Block-size sweep beat my prediction.** I expected `TILE=16` (the textbook
+  default); `TILE=32` won at every size. For an instruction-bound kernel already
+  at full occupancy, the largest tile that still launches minimizes global loads
+  and barriers. Measure, don't assume.
+- **HIP maps ~1:1 to CUDA.** `hipify` mechanically ports library-free kernels
+  like these; the real AMD work is re-tuning for wavefront-64, a different LDS
+  layout, and different occupancy limits.
+
+## Environment
+
+NVIDIA **T4** (Turing, compute capability 7.5, `sm_75`), CUDA toolkit
+preinstalled. Developed on Google Colab and Kaggle Notebooks (both give a free
+T4); Kaggle's weekly GPU quota is the more reliable of the two.
+
+## Build and run
+
+```bash
+make                    # compiles every src/*.cu into bin/  (defaults to -arch=sm_75)
+./bin/vector_add
+./bin/matmul_naive
+./bin/matmul_tiled      # naive vs tiled, all sizes
+./bin/matmul_blocksweep # TILE = 8 / 16 / 32
+make ARCH=-arch=sm_80   # override for a different GPU
+```
+
+From a notebook cell, prefix shell commands with `!` (`!make`, `!./bin/...`), or
+compile one file directly:
+
+```python
+!nvcc -O3 -std=c++14 -arch=sm_75 -o bin/vector_add src/vector_add.cu && ./bin/vector_add
+```
+
+`-arch=sm_75` targets the T4 exactly so nvcc emits native SASS for one
+architecture — faster compiles, no arch-mismatch warnings.
+
+## Layout
+
+```
+src/       CUDA sources; one program per .cu file, kernels shared via .cuh
+bin/       compiled binaries (gitignored)
+docs/      results tables, profiling analysis, writeups
+scripts/   profile.sh — Nsight Compute driver
+Makefile   `make` builds everything, `make clean` removes bin/
+```
+
+## Kernels
+
+| Source | What it demonstrates | Run |
+|---|---|---|
+| [src/common.cuh](src/common.cuh) | `CUDA_CHECK`; `time_kernel_ms()` — CUDA-event timing with warmup and median. Not a program. | — |
+| [src/matmul_kernels.cuh](src/matmul_kernels.cuh) | `matmulNaive`, `matmulTiled<TILE>`, CPU reference. Shared so every driver times identical code. | — |
+| [src/vector_add.cu](src/vector_add.cu) | grid/block/thread indexing, `cudaMalloc`/`cudaMemcpy`, async launch, CPU verify, event-timed effective bandwidth. | `./bin/vector_add` |
+| [src/matmul_naive.cu](src/matmul_naive.cu) | 2-D grid, one thread per output element, no data reuse. CPU-verified, timed at N = 512/1024/2048. | `./bin/matmul_naive` |
+| [src/matmul_tiled.cu](src/matmul_tiled.cu) | Shared-memory tiling: stage `TILE×TILE` blocks of A and B, `__syncthreads()`, accumulate. Naive vs tiled with the speedup. | `./bin/matmul_tiled` |
+| [src/matmul_blocksweep.cu](src/matmul_blocksweep.cu) | Same tiled kernel at TILE = 8 / 16 / 32 — reuse vs barrier cost vs blocks-per-SM. | `./bin/matmul_blocksweep` |
+
+Both matmul drivers take an optional size argument (`./bin/matmul_tiled 1024`)
+so a single kernel launch can be isolated under a profiler.
+
+## Docs
+
+| Doc | Contents |
+|---|---|
+| [day1-results.md](docs/day1-results.md) | naive vs tiled at 512/1024/2048; methodology; why the speedup isn't the textbook 4× |
+| [profiling-analysis.md](docs/profiling-analysis.md) | Nsight Compute breakdown; the hypothesis correction (L1/TEX instruction throughput, not L2 bandwidth); the clock caveat |
+| [block-size-sweep.md](docs/block-size-sweep.md) | TILE 8/16/32 results; why `TILE=32` wins on the T4 despite one block per SM |
+| [memory-hierarchy.md](docs/memory-hierarchy.md) | registers → shared → L1/L2 → global → host: capacity, latency, bandwidth; coalesced vs strided; why shared memory is matmul's lever and useless for vector add |
+| [hip-rocm-notes.md](docs/hip-rocm-notes.md) | what HIP/ROCm are; the near-1:1 CUDA↔HIP mapping; `hipify`; what still needs re-tuning on AMD |
+
+## Profiling
+
+```bash
+bash scripts/profile.sh 1024     # ncu report for naive + tiled at N=1024 -> profiles/
+```
+
+`ncu` (Nsight Compute) works with performance counters on both the Colab and
+Kaggle T4 runtimes. If a runtime ever blocks them (`ERR_NVGPUCTRPERM`), fall
+back to the CUDA-event timings plus the analytical memory-traffic argument —
+still a defensible answer.
+
+## Commit history
+
+| # | Commit |
+|---|---|
+| 1 | `chore: project scaffold` |
+| 2 | `feat: vector addition kernel` |
+| 3 | `feat: CUDA event timing harness` |
+| 4 | `feat: naive matrix multiply` |
+| 5 | `feat: tiled matrix multiply with shared memory` |
+| 6 | `docs: day 1 results` |
+| 7 | `feat: profiling scripts` |
+| 8 | `docs: profiling analysis` |
+| 9 | `feat: block size sweep` |
+| 10 | `docs: memory hierarchy writeup` |
+| 11 | `docs: HIP and ROCm notes` |
+| 12 | `docs: final README` |

@@ -1,0 +1,2322 @@
+veScale: Consistent and Efficient Tensor Programming
+with Eager-Mode SPMD
+arXiv:2509.07003v1 [cs.PL] 5 Sep 2025
+Youjie Li∗,§ , Cheng Wan∗,† , Zhiqi Lin , Hongyu Zhu , Jiacheng Yang , Ziang Song† ,
+Xinyi Di , Jiawei Wu , Huiyao Shu , Wenlei Bao , Yanghua Peng§ , Haibin Lin , Li-Wen
+Chang
+ByteDance Seed
+∗
+Co-Primary Author, † Work done at ByteDance Seed, § Corresponding authors
+Abstract
+Large Language Models (LLMs) have scaled rapidly in size and complexity, requiring increasingly
+intricate parallelism for distributed training, such as 3D parallelism. This sophistication motivates
+a shift toward simpler, more debuggable programming paradigm like Single Program Multiple Data
+(SPMD). However, SPMD in eager execution introduces two key challenges: ensuring consistency
+with single-device execution and achieving high performance at scale.
+In this paper, we introduce veScale, an eager-mode training system that fully embraces SPMD
+paradigm to democratize distributed tensor programming. veScale addresses the prevalent issue
+of inconsistent results in systems like PyTorch by introducing a novel algorithm of distributed
+Random Number Generation (RNG) compatible with arbitrary sharded operators. veScale also
+significantly boosts training performance by reducing PyTorch primitive’s overhead and improving
+communication efficiency. Evaluations show that veScale delivers up to 2.2× speedup over the
+state-of-the-art training systems, like TorchTitan, and cuts code complexity by 78.4%, while
+preserving single-device-equivalent results.
+Project Page: https://github.com/volcengine/veScale
+1
+Introduction
+strated great performance, its programming paradigm
+has rarely been designed carefully to the extent that
+model definitions are arbitrarily coupled with distributed system intricacies. This issue has reached a
+point where model developers cannot focus on designing new model structures without having to manage
+the intricate parallelization across devices. Meanwhile, they cannot enhance the system performance
+without hacking new model structures. This has
+motivated a new trend in programming paradigms
+that decouple parallelization from model definitions,
+enabling independent innovations on model architectures and distributed training systems.
+The rapid expansion of Large Language Models
+(LLMs) has brought unprecedented revolutions in
+numerous areas such as natural language processing
+and content generation [22, 27, 35, 64]. The evergrowing LLMs have led to massive computation and
+memory demands for training, making distributed
+training an essential solution to meet these requirements.
+Distributed training systems are thus driven to evolve
+with increasingly complex parallelisms, from a simple
+data parallel [25] to the sophisticated N-Dim parallel [49]. Although N-Dim parallelism has demon-
+Decoupled parallelization from model has been ex1
+plored in prior works [1, 24, 26, 29, 69]. Compilerbased systems like Alpa [71] and JAX [12] allow users
+to write programs in a Single-Program Multi-Data
+(SPMD) style, automatically parallelizing model
+graphs within the compiler’s passes. However, these
+systems are often challenging to use and debug [8, 9]
+compared to eager-based systems that execute model
+code line-by-line in a script without compilation and
+offer flexible usage and interactive debug. Thus, the
+eager systems like PyTorch [41] dominate the community and own 92% models on HuggingFace [4].
+Among the eager ecosystem, the widely adopted systems of training LLMs are Megatron-LM [49] and
+Megatron-DeepSpeed [47], due to their notable efficiency and scalability. Nonetheless, they are also
+known for the heavily intertwined parallelisms with
+model definitions. Fortunately, PyTorch now provides
+the DistributedTensor (DTensor ) primitive [62] to
+enable decoupled parallelization in eager execution.
+DTensor supports flexible parallelization by transparently distributing operators from single-device
+model definitions, and empowers the state-of-the-art
+training system, TorchTitan [28]. Despite these advancements of eager-mode SPMD, our analysis (§2.3)
+identifies two critical issues that remain unaddressed.
+veScale saves ∼78.4% development effort (§4).
+▷ veScale guarantees consistent single-device semantics by introducing a novel distributed Random Number Generation (RNG) algorithm. It ensures bit-wise
+match of arbitrary random tensors between singledevice and distributed RNG, regardless of different
+placements or device counts. This enables users to
+compare/reproduce/debug training outcomes reliably,
+even under randomness throughout distributed training, such as weight initialization and dropout. To the
+best of our knowledge, such single-device semantic
+distributed RNG is the first of its kind in the community (§5).
+▷ veScale identifies the prohibitive CPU overhead
+incurred by DTensor and eliminates entire overhead
+through a novel Static Eager execution mode as well
+as three highly effective optimizations. Additionally,
+veScale improves DTensor communication with fusion across multiple parallel dimensions and multiple
+DTensors into a single operation. With all optimizations, veScale speeds up DTensor by ∼5.21× (§6).
+▷ veScale is evaluated with diverse model structures of different sizes, including dense (LLaMA [15]),
+sparse (Mixtral [21]), and vision models (DiT [42]).
+veScale achieves ∼ 2.2× end-to-end speedup compared to the state-of-the-art systems like TorchTitan,
+Megatron-LM, and DeepSpeed, while offering consistent single-device results and requiring minimal
+development efforts (§8).
+First, PyTorch DTensor faces a consistency issue
+in maintaining single-device semantics, as its parallelization mechanisms do not account for singledevice-equivalent randomness [65]. This leads to mismatched operations and weight initialization between
+single-device and distributed execution (as well as
+between different parallelizations), resulting in inconsistent training outcomes, which plague reproducibility and debuggability. Second, DTensor encounters
+performance issues due to its eager execution, where
+every operator needs to go through a complex dispatch logic at runtime, leading to significant CPU
+overhead (e.g., 58% slower than vanilla Tensor [31])
+and costly communication [32].
+veScale has been deployed for internal production
+for numerous tasks ranging from pre-training to finetuning of LLMs. We will release an open source
+version soon.
+To address all these challenges, this paper presents
+veScale, an eager-mode distributed training system
+that fully adopts the SPMD programming, ensuring both consistent single-device semantics and highperformance runtime with a simple interface. Our
+key contributions are as follows:
+Fitting modern LLMs on a single device for training
+becomes infeasible, driving the need for distributed
+training. To enable system efficiency, various parallelisms have been developed, including data parallel
+(DP) [25], tensor parallel (TP) [49], sequence parallel
+(SP) [23], and optimizer parallel (ZeRO) [46].
+▷ veScale requires zero change on model definition
+for parallelization by offering simple APIs to fully decouple distributed intricacies. This empowers users to
+build models as if on a single device, and lets veScale
+parallelize models transparently while preserving the
+power of eager for interactive execution and debug
+in distributed environment. Our statistics show that
+To support these parallelisms but without coupling
+the model definition, compiler experts developed several distributed programming paradigms [1, 24, 26,
+29, 69]. Especially, Alpa [71] and JAX [12] allow
+users to write SPMD programs and parallelize models based on static model graphs. However, they
+often depend on successfully tracing the entire model
+2
+Motivation
+2.1 Programming Dilemma of Distributed
+Training
+2
+2 Sharding
+Propagation
+DTensor
+Shard(0)
+DTensor
+Replicate
+1
+Redistribution
+DTensor
+Shard(1)
+mm
+3 Local
+Tensor Execution
+Table 1 Mismatched model weights between single-device
+and distributed initialization on eight devices, shown
+in terms of element-wise maximal and mean difference.
+Weights are initialized with N (0, 0.025).
+Matmul
+DTensor
+Shard(1)
+Llama-3 8B
+Mixtral 8x7B
+4 DTensor Wrap
+Megatron-LM
+Max
+Mean
+0.1632
+0.0197
+0.1818
+0.0197
+directly by operators, where each operator owns valid
+sharding strategies that describe expected input and
+output placement.
+Figure 1 DTensor workflow of executing a sharded matrix
+multiplication (mm) on a device. The shaded part in each
+DTensor indicates the materialized local tensor on this
+device. Note for terminology that 1
+○ is equal to DTensor
+Communication, and ○
+○ compose DTensor Dispatch.
+2○
+3 4
+Figure 1 shows the workflow of DTensor. ○
+1 First, the
+input DTensor is redistributed from its source placement to the expected placement for a valid sharded
+operation, e.g., column-wise matrix multiply. 2
+○
+Next, the sharding metadata of DTensors (placement,
+global shape, global stride, etc.) is propagated from
+input to output by performing an metadata inference
+on the CPU, generating the output’s metadata. 3
+○
+Then the local tensors are extracted from input DTensors and executed by the operator to produce local
+output on each GPU device. ○
+4 Finally, each local
+output tensor, along with its global output metadata,
+is wrapped back into a DTensor.
+graph, which is hard to guarantee in practice where
+non-traceable code are common, such as Python objects, communications, and control flows [8, 10]. Also,
+compiled programs can be hard to debug [6, 9], let
+alone distributed ones.
+By contrast, eager-based systems does not rely on
+tracing nor compilation, offering flexible programming and interactive debugging. Thus, eager systems like PyTorch dominate 92% models on HuggingFace [4] and 70% research on PapersWithCode [66].
+The most adopted eager training system for LLMs
+are the Megatron-LM [49, 56] family. However, they
+are designed for performance instead of easy programming, and require intrusively rewriting the entire model with intertwined distributed logic, heavily
+burdening the model developers. For instance, to support TP, users are required to carefully rewrite original model definition’s Linears with RowParallelLinear
+and ColumnParallelLinear under multi-device semantics. Similar efforts also apply to refine LayerNorm for
+SP and rewrite Adam for ZeRO. It is also users’ responsibility to manually invoke communication on
+LayerNorms’ gradient for SP, besides for DP; otherwise,
+gradients are incorrect.
+2.2
+TorchTitan (DTensor)
+Max
+Mean
+0.1819
+0.0197
+0.1948
+0.0197
+2.3
+Challenges of DTensor
+Despite DTensor’s success in enabling parallelization,
+it faces critical challenges in consistent semantics and
+performance.
+Poor Consistency. Ensuring consistent semantics during parallelization is essential for large-scale
+distributed training and debugging. Following the
+single-device programming paradigm, we argue that
+the consistent semantics of DTensor is single-device
+semantics, meaning that merging all local tensors
+across devices should yield the exact same global tensor on a single device. For example, local tensors
+are [1, 2] on GPU 0 and [3, 4] on GPU 1, which can
+be merged to match the global tensor [1, 2, 3, 4] on a
+single GPU. However, the single-device semantics can
+be easily violated due to undesirable RNG designs or
+completely missing the fundamental for distributed
+RNG, e.g., random tensors are generated as [1, 2] on
+GPU 0 and [5, 6] on GPU 1, which does not match the
+global random tensor [1, 2, 3, 4] on a single GPU. We
+observed that violating this semantics can produce
+severe consequences, as minor numerical inconsistencies can be amplified across varying device counts,
+potentially degrading training accuracy or, in the
+worst case, causing model divergence [20, 51]. Such
+inconsistencies are extremely difficult to diagnose in
+production environments, substantially complicating
+The Promising DTensor
+PyTorch now offers a promising primitive named
+DTensor [62] that provides the opportunity towards
+decoupled parallelization in eager execution. It represents a global tensor distributed across a set of devices
+(referred to as a device mesh), where each device in
+the mesh holds a local tensor that represents a shard
+of the global tensor. DTensor supports three types
+of placement for sharding a global tensor: Shard(dim),
+Replicate, and Partial. It also enables users to switch
+between these placement via redistribution, which is
+achieved by implicitly triggering collective communications. Additionally, DTensors can be computed
+3
+1e4
+Training Loss
+7.5
+10
+9
+7.0
+14
+8
+16
+18
+Single GPU
+Megatron-LM
+TorchTitan
+(DTensor)
+7
+0
+2
+4
+6
+8
+10 12 14 16 18
+Step
+Throughput (Tokens/Sec)
+7
+11
+6
+Model (without Change)
+65110
+TorchTitan
+(DTensor)
+Local Tensor
+Plan API
+Plan Zoo
+Tensor
+Parallelization Plan
+5
+Single Device
+4
+3
+1
+0
+Eager SPMD
+25163
+2
+Plan IR (without Compiling Model)
+16695
+10708
+Parallelized Model
+LLaMA-3-70B Mixtral-8x7B
+(a) Loss comparison be- (b) DTensor overhead in
+tween eight devices with sin- end-to-end throughput on
+gle device.
+32 devices.
+DTensor
+Runtime
+Figure 2 Training loss and performance using DTensor.
+Consistent
+Distributed
+RNG
+both debugging and reproducing distributed training
+at scale.
+Device
+Efficient
+DTensor
+Dispatch
+Optimized
+DTensor
+Communication
+Mesh
+Figure 3 veScale overview.
+Unfortunately, the current DTensor does not adhere
+to single-device semantics, which is even deemed impossible to achieve [65]. Table 1 compares weight
+initialization using DTensor and single device, where
+large difference is observed in four orders of magnitudes. Figure 2a further compares training loss curves
+of LLaMA 7B, using correct weight initialization, the
+same random states, and the same hyper-parameters;
+however, a non-trivial difference is still observed. This
+mismatch is not only observed in DTensor but also
+recognized in most systems such as Megatron-LM
+(shown in Table 1 and Figure 2a) and DeepSpeed
+(e.g., an open issue [43]).
+failing to fully utilize the bandwidth.
+3
+veScale Overview
+To address these challenges, we introduce veScale,
+an eager SPMD system developed on DTensor, delivering consistent semantics and high performance
+with easy-to-use interfaces.
+Figure 3 provides the overview. To parallelize model
+for distributed training, veScale takes two inputs: i)
+a single-device model definition of PyTorch without
+requiring any changes or coupling any parallelism,
+and ii) a parallelization Plan that describes parallel
+strategies, such as how to shard weights (§4). Note
+that the Plan is orthogonal to the model and can be
+reused across different models/layers via a Plan Zoo.
+Next, the Plan is transformed into the internal Plan
+IR (Intermediate Representation) without requiring
+compilation/trace of the model graph, and is further
+applied onto the model for parallelization. This process involves replacing weight Tensors with DTensors
+and generating PyTorch hooks to callback DTensor
+redistribution at runtime to ensure proper sharding
+specified by the Plan. At runtime, the training script
+runs DTensors in eager execution with: i) a consistent
+distributed RNG to ensure single-device semantics for
+all randomness (§5), ii) an efficient DTensor dispatch
+to minimize its CPU overhead (§6.1 and §6.2), and
+iii) an optimized DTensor communication to improve
+bandwidth utilization (§6.3).
+Poor Performance. DTensor also suffers from
+poor performance. Figure 2b compares end-to-end
+training performance between TorchTitan with DTensors and local-tensor training without DTensor. We
+observe that DTensor is significantly slower than local tensors: 35.8% for LLaMA and 61.3% for Mixtral.
+Although TorchTitan already attempted to improve
+by using local-tensor execution for selected model
+parts, it still suffers from bottlenecks on remaining
+DTensors [31, 32].
+We further identify that the poor performance of
+DTensor is due to two factors: 1) high CPU overhead
+during dispatch and 2) inefficient communication.
+The high CPU overhead arises as every operator
+needs to go through a complex dispatch logic at
+runtime (recall Figure 1), often costing over 0.5 ms
+of CPU time, even for fast operators like Tensor.view.
+Given a model with thousands of operators, the total
+overhead cannot be hidden by the asynchronous GPU
+execution, leading to GPU idle. Also, the DTensor
+communication accounts for ∼11.3% overhead. Such
+inefficiency comes from fine-grained communication
+at per-tensor granularity and per-parallel dimension,
+4
+PyTorch-Native Model
+plan = VescalePlan()
+blki = Module
+# Tensor Parallel
+plan.shard("blk\d+.fc1.<in>",
+Replicate, mesh="TP")
+fc1 = Linear
+plan.shard("blk\d+.fc1.weight",
+Shard(1), mesh="TP")
+mm
+phases of training, this API also allows specifying
+when to shard by separating different placements
+at different phases, enabling advanced parallels like
+FSDP [70]/ZeRO [46]. E.g., ZeRO-3 can be specified
+by sharding all weights to Shard(0) at initialization
+(phase=INIT) and then resharding to Replicate at forward/backward (phase=RUN). Lastly, this API does
+not demand specifying sharding of gradients, as it
+is handled automatically under the hood with autodifferentiable hooks.
+Plan API
+model = Module
+weight
+plan.shard("blk\d+.fc2.weight",
+Shard(0), mesh="TP")
+Lx
+fc2 = Linear
+weight
+ln1 = LayerNorm
+ln
+weight
+...
+mm
+# Sequence Parallel
+plan.shard("blk\d+.ln1.<in>",
+Shard(1), mesh="TP")
+plan.shard("blk\d+.ln1.weight",
+Replicate, mesh="TP")
+# Data and ZeRO Parallel
+plan.shard("blk\d+.\w+.weight",
+Shard(0), mesh="DP", phase="INIT")
+Main API. The parallelize(model, plan) API applies plan onto unchanged model to initialize an NDim parallelized model (recall Figure 3). In this
+process, Plan IR takes the key role for transformation and optimization of the Plan logic. E.g., the first
+plan.shard in Figure 4 is lowered into an IR abbreviated as blk1.fc1.forward_pre:<in>:0:redist(->R,TP).
+Especially, the IR transformation not only resolves
+regex path (blk1), but also translates plan.shard to
+representation of a correct PyTorch hook (forward_pre)
+and a desired hook function for DTensor redistribution (redist). Then the IR optimization fuses multiple
+IRs with the same path and hook into one, and further batches their hook functions with duplication
+and valid reordering. Afterwards, the optimized IRs
+are converted into real hooks which are installed on
+the model with callback execution at runtime with
+minimal overhead. Meanwhile, the IR transformation
+also figures out when hooks are not needed, such as
+the parameter sharding or INIT phase, and directly
+converts them into DTensors.
+plan.shard("blk\d+.\w+.weight",
+Replicate, mesh="DP", phase="RUN")
+Main API
+# parallelize model with N-Dim parallel, specified by plan
+model = vescale.parallelize(model, plan)
+optim = torch.optim.Adam(model.parameters())
+# run N-Dim parallel model with a single-device script
+for batch in data_loader:
+loss = model(batch)
+loss.backward()
+optim.step()
+vescale.breakpoint() # debug interactively
+Figure 4 veScale API for eager SPMD.
+4
+Easy-to-Use API
+Figure 4 shows two APIs of veScale: Plan API
+specifies N-Dim parallel decoupled from a model definition and generates a Plan, and Main API applies
+the Plan for execution.
+Plan API. The VescalePlan API enables flexible parallelisms through descriptive specification of how to shard which tensor and when:
+plan.shard(tensor_path, placement, mesh, phase).
+After parallelize, the optimizer is also parallelized automatically by just using a PyTorch-native optimizer
+taking DTensor weights of the model, which again
+decouples the heavy complexity of optimizer parallel
+like Megatron-LM’s DistributedOptimizer [37]. Now,
+with both parallelized model and optimizer, users can
+enjoy parallel training with only a single-device script,
+and let veScale transparently handle all runtime
+complexity (consistency and performance). Further,
+empowered by eager execution, users can even interactively debug the runtime with arbitrary breakpoints
+and line-by-line steps. To achieve this in distributed
+environment, veScale extends PDB [44] and offers
+breakpoint() API.
+As shown in Figure 4, this API precisely targets which
+tensor via tensor_path. This is achieved by leveraging
+the built-in Module hierarchy of a PyTorch model
+definition (e.g., nested nn.Module and nn.Linear with
+a path blk1.fc1) plus the tensor name (e.g., a parameter named weight and input activation denoted as
+<in>). This API also supports regular expressions
+to match multiple tensors (e.g., blk\d+ for all blks),
+which is essential for ease-of-use when working on
+repeated model structures like LLMs. Upon targeting
+tensor(s), this API can specify how to shard with desired placement and mesh for flexible parallelism. E.g.,
+Megatron-LM-style tensor parallel can be specified by
+sharding fc1.<in> to Replicate, fc1.weight to Shard(1),
+and fc2.weight to Shard(0), with all on a (sub) device
+mesh named TP. Specifying sequence or data parallel
+is similar, except that data parallel is often placed
+on another sub device mesh (e.g., DP) or another dimension of the N-Dim device mesh. Furthermore,
+rather than fixing the sharding across different time
+5
+Consistent Semantics
+This section explains how veScale achieves consistent single-device semantics of SPMD training.
+Root Cause. Upon investigating the misaligned
+single-device semantics in existing systems [12, 13,
+5
+7
+Offset
+Offset (Global)
+Thread 0
+2
+1
+Thread 2
+1
+9
+Thread 3
+9
+next
+7
+Thread 0
+GPU 0
+2
+Thread 1
+7
+Thread 1
+2
+7
+GPU 0
+Thread 0
+7
+Thread 1
+2
+8
+4
+0
+Seed 0 Thread 0
+7
+GPU 0 Thread 1
+2
+Single
+Device
+Thread 0
+GPU 1
+Thread 1
+≠
+Single
+Device
+7
+Seed 1 Thread 0
+3
+GPU 1 Thread 1
+5
+(c) Single-device-semantic
+distributed RNG on two GPUs
+Offset 1
+5
+1
+9
+Parallelize
+Offset 0
+2
+=
+1
+Thread 2
+GPU 1
+9
+Thread 3
+(b) Modern RNG
+on a single GPU
+(a) Ancient RNG
+Single
+Device
+next
+Parallelize
+Seed
+(Global)
+Seed
+"Statistically
+Uncorrelated"
+1
+9
+(d) Seed-based distributed RNG
+Virtualize Thread
+7
+2
+≠
+VOffset
+Single
+Device
+7
+Thread 0
+VThread 0
+7
+Thread 1
+VThread 1
+2
+GPU 0
+2
+=
+2
+Equal
+1
+3
+2
+1
+9
+6
+5
+9
+Thread 0
+VThread 2
+1
+Thread 1
+VThread 3
+9
+1
+GPU 1
+9
+(f) veScale: thread-based distributed RNG
+(e) Offset-based distributed RNG
+Figure 5 Comparison of RNG designs with a simple example of generating random numbers [7, 2, 1, 9]. (a) is out-dated
+but still assumed by many; (b) is used by PyTorch on a single GPU; (c) is the goal to achieve; (d) is used by most works
+(Megatron-LM, DeepSpeed, and JAX); (e) is used by TorchTitan; (f) is proposed by veScale for single-device-semantic
+distributed RNG.
+26, 28, 43, 47, 49], we identify the root cause as
+misaligned distributed Random N umber Generation
+(RNG). Specifically, the distributed RNG result does
+not match the original RNG result on a single device
+(§2.3). Although existing works have attempted simple seeding or offsetting of the RNG state between
+devices, these solutions are still insufficient to achieve
+the single-device-semantic RNG. Furthermore, inconsistent distributed RNG impacts the training from
+end to end, such as in distributed weight initialization,
+distributed data sampling, and distributed operators
+like dropout, thus compromising the single-device
+semantics of the entire training.
+result.
+Regrettably, most works opt to parallelize the seed
+(d), assigning each GPU a different local seed (typically incremented by each GPU’s rank [5, 45, 48]).
+This leads to subsequences that are statistically uncorrelated [39] and mismatch the single-device result.
+Other works, such as TorchTitan, parallelize the offset
+(e), assigning a different local offset (usually incremented by local subsequence size [11]) to each GPU
+for generating its subsequence. This is equivalent
+to non-contiguously sample numbers in the original
+random sequence, thus still mismatching the singledevice result.
+Figure 5 summarizes all existing RNG designs. A
+common but outdated concept of RNG is shown in (a)
+where a random sequence is generated sequentially
+from an initial seed and is stepped by element-wise
+offset. However, modern designs utilize a GPU for
+parallel RNG (b) where a random sequence is generated in parallel with each thread rendering an element
+under the same global seed and the same global offset,
+and the RNG continues with all threads stepping to
+the next global offset. Hence, each random element
+is determined by three factors: seed, offset, and
+thread index. When scaling up to distributed RNG
+(c), the original random sequence is sharded across
+multiple GPUs, where each GPU generates a subsequence but all GPUs together generate the original
+sequence on the single GPU, which is the desired
+In this work, veScale proposes a thread-based distributed RNG design (f ), where threads and offsets
+are virtualized as if operating within a global virtual GPU. Each local thread on a physical GPU is
+mapped to a virtual thread, generating the desired
+random subsequence as if it were from the global
+virtual GPU. Thus, veScale ensures single-device
+semantics for distributed RNG and SPMD training.
+Single-Device Semantic Distributed RNG. Figure 6 illustrates two examples of generating distributed random tensors with single-device semantics.
+The flow is as below:
+1. A distributed random tensor is defined with arbitrary dimension/size and is arbitrarily sharded
+6
+In Memory
+Tensor with
+Arbitrary Dim
+and Size
+GPU 0
+Shard
+GPU 1
+Algorithm 1 veScale’s Single-device-semantic distributed RNG.
+Virtualize Thread
+7
+GPU 0
+...
+Thd 0
+VThd 0
+7
+5
+4
+8
+Thd 0
+6
+Thd 1
+VThd 1
+2
+8
+0
+1
+Thd 1
+VThd 2
+1
+3
+2
+6
+VThd 3
+9
+6
+5
+3
+4
+VOffset
+GPU 1
+// A parallel algorithm in per-thread view on local GPU
+Input: local tensor flattened in memory χ,
+local thread index τ ,
+global random seed α and global offset β,
+// Meta data below; got from DTensor and GPU
+local tensor shape υ,
+global tensor shape ω and stride π,
+local tensor coordinate in global tensor ρ,
+local thread count θ and global thread count Θ,
+local random value generator λ (e.g., curand)
+Output: local tensor filled with desired random values χ
+Get dimension count D ← |υ|
+Get local element count I ← |χ|
+// Generate random value for local tensor element at i
+for i ← τ , i ← i + θ, while i < ⌈I/θ⌉ θ do
+if i < I then
+// Map local index i to global index j in flattened
+memory
+i′ ← i
+j←0
+for d ← D − 1 to 0 do
+Get coordinate cd ← ρd + i′ mod υd
+j ← j + cd · πd
+i′ ← ⌊i′ /υd ⌋
+next
+...
+VOffset
+3
+(a) Contiguously Sharded Tensor
+In Memory
+7
+Tensor with
+Arbitrary Dim
+and Size
+GPU 0
+Shard
+GPU 1
+2
+next
+GPU 0
+VOffset VOffset
+Thd 0
+VThd 0
+7
+5
+4
+8
+Thd 1
+VThd 1
+2
+8
+0
+1
+Thd 0
+VThd 2
+1
+3
+2
+6
+Thd 1
+VThd 3
+9
+6
+5
+3
+1
+9
+5
+8
+...
+GPU 1
+VOffset VOffset
+next
+(b) Non-Contiguously Sharded Tensor
+end for
+Figure 6 veScale’s single-device semantic distributed
+RNG supporting arbitrary tensor dimensions, sizes, and
+both contiguous and non-contiguous sharding.
+// Virtualize thread index and offset
+τvirtual ← j mod Θ
+βvirtual ← ⌊j/Θ⌋
+// Generate random value r in global view
+βvirtual ← βvirtual + β
+r ← λ(α, τvirtual , βvirtual )
+χi ← r
+across GPUs.
+2. The tensor is flatten in memory (global view) and
+can be contiguous (a) or non-contiguous (b).
+3. Each GPU holds a local tensor that is also flattened in memory and is folded against number of
+local threads.
+4. Each local thread wants to generate a random
+value to fill an element in the local tensor at index
+i.
+5. To do so, local index i is first mapped to the global
+index j in the distributed tensor, and then j is
+mapped to the global virtual thread and offset.
+6. With virtual thread and offset plus a constant
+global seed, a backend random value generator
+(e.g., curand [39]) is invoked to generate a random
+value for the element at i.
+7. Each local thread then advances to the next local
+index by the number of local threads and repeats
+the step 4.
+8. All local tensors are generated concurrently on
+their GPUs with possibly different virtual threads
+and offsets.
+end if
+end for
+6
+Performance Optimization
+This section introduces the primary techniques developed by veScale to achieve high end-to-end performance.
+6.1
+Efficient DTensor Dispatch
+The Slow DTensor Dispatch. As discussed in
+§2.3, DTensor incurs significant CPU overhead compared with local Tensor. We found the root cause to
+be the DTensor Dispatch process, which involves not
+just local Tensor execution but also complex computation to infer the metadata of output DTensor(s)
+(including placement, global shape, global stride, etc.).
+Such inferring requires parsing the incoming operator
+and all its inputs, and then propagates the metadata
+from input DTensors to output DTensor(s) – Sharding Propagation. Only with the inferred metadata
+and local output tensor, the output DTensor can
+be produced. Figure 7 shows a simplified DTensor
+dispatch.
+Algorithm 1 details the formal flow (with simplification).
+We observe that Sharding Propagation is the major
+7
+name
+kind
+placement
+action
+*
+out-given
+*
+bypass
+3
+No
+Unwrap
+Operator & DTensors:
+mm(a, b, out=c)
+1
+Match
+Rule?
+No
+C++ Core
+Sharding Propagation
+a.placement: Replicate,
+b.placement: Shard(1),
+a.shape: (M,K),
+b.shape: (K,N),
+...
+2
+infer out placement
+out.placement:
+Shard(1),
+infer out shape
+out.shape:
+(M,N),
+infer out ...
+...
+Cached?
+Local Tensor
+Execution
+mm(a.local_tensor,
+b.local_tensor)
+=>
+out.local_tensor
+DTensor
+Wrapped:
+out
+Yes
+Yes
+Apply Bypass Logic
+Figure 7 DTensor dispatch process (shown in “blue”) with veScale’s three performance optimizations (shown in
+“green”). Illustrated by a simplified example of sharded matrix multiplication (mm).
+overhead (up to 580 µs per operator dispatch) and is
+at least 7× longer than local tensor execution (i.e.,
+the real work). This observation is consistent with
+findings in [31]. To be specific, Sharding Propagation
+is heavily plagued by inferring shape/stride using
+Fake Tensors [59] that contain only metadata without
+real tensor data. Such inferring runs operators on
+CPU with input Fake Tensors to produce output Fake
+Tensor for using its shape/stride. It is deemed as
+pretty slow in practice by the PyTorch officials [60].
+• <add, *, partial-replicate, *> captures add(a, b)
+operator with a in Partial and b in Replicate and
+applies communication-free add, i.e., convert b into
+Partial by zero-out b on non-first devices, and then
+add legally with a, which would otherwise requires
+an AllReduce [61] to communicate a into Replicate
+before adding legally with b.
+All rules follow first-match principle and are ordered
+properly, and they can also be extended or customized
+by users.
+To reduce the unbearable tax of DTensor dispatch,
+we introduce three effective optimizations, as shown
+in Figure 7:
+○ Sharding Propagation Cache. We employ a
+2
+caching mechanism that tracks the all operators and
+their input metadata. This allows veScale to reuse
+previous inferred results and skip the rest of Sharding
+Propagation. Although native DTensor dispatch has
+caching, its hashing overhead is too prohibitive, due
+to its high complexity of O(M ·E) where M is number
+of metadata and E is number of operands. Therefore,
+we develop a light-weight hashing to minimize M and
+E while still avoid collision. Furthermore, although
+cache misses do happen when training with real data
+of variable sequence lengths, our caching remains
+effective, as LLMs enjoy repetitive module structures.
+○
+It is motivated by
+1 Rule-based Bypass.
+the fact that certain operators have their output
+metadata already known, e.g., mm(a, b, out) with
+a given output placeholder containing metadata
+or equal with a boolean output without metadata,
+which allows us to bypass DTensor dispatch entirely. Inspired by network rules, we designed
+DTensor Dispatch Rules to match and act as
+bypassing the dispatch at entry or halfway. Incoming operators and input DTensors are matched
+against our rules that are defined by four fields:
+<op-name, op-kind, input-placement, custom-meta>.
+E.g., a rule:
+○ Efficient C++ Core. Despite the aforemen3
+tioned optimizations, there remains 60+ µs overhead
+per dispatch, which stems from essential compute
+around the cache (unwrapping operands, parsing
+metadata, computing hash values, etc.). To further
+reduce these Python-induced overheads, we implement critical components in C++ for faster Sharding
+Propagation.
+• <equal, *, *, *> captures equal operator and applies its bypass logic at entry, i.e., fast comparison
+on two local Tensors with a boolean output, rather
+than go through Sharding Propagation for slow
+comparison on two DTensors with unnecessary inference overhead for output metadata.
+• <*, out-given, *, *> captures any operators with
+output tensor already given (placeholder to fill
+values), such as mm(a, b, out=c) in Figure 7, and
+directly uses c’s metadata.
+• <*, *, *, out-partial> captures any operators with
+output placement known to be Partial, i.e., in halfway of Sharding Propagation, and bypasses the
+rest inference and uses produced local output’s
+metadata plus Partial.
+○+ 3
+○.
+○+ 2
+With all three optimizations,
+1
+veScale cuts around 95% of DTensor dispatch overhead and limits the overhead to approximately 30 µs
+for all operators (see Table 2 in the supplementary
+material for more details).
+6.2
+Achieving Zero Dispatch Overhead
+Motivation. Despite the success of veScale’s Eager mode in our production, we encountered scenarios
+8
+where even minor dispatch overhead per operator is
+intolerable, particularly in models containing Mixture
+of Experts (MoE). Because thousands of lightweight
+operators can be bounded by total CPU overhead of
+dispatching instead of the GPU kernel time.
+• plan.annotate(path, placement): annotates a target local tensor with a pre-described placement, as if it were a DTensor. For example,
+plan.annotate(weight.grad, Partial) labels the gradient of weight (e.g., a replicate weight in sequence
+parallel) to be Partial and let it wait for a pending gradient reduction. It is also lowered into
+Plan IR and then converted into a backward-post
+hook which correctly calls gradient reduction. Furthermore, this API can also annotate activations
+for certain operators demanding DTensor placement. E.g., plan.annotate(dropout.<in>, Shard(0))
+labels the input tensor’s placement for a dropout
+such that it can trigger the distributed RNG logic
+(§5).
+To achieve zero dispatch overhead, we introduce a
+new execution mode called Static Eager mode. The
+key insight is that the metadata of DTensors remain mostly static during runtime. For example, the
+weight DTensor remains Shard placements throughout
+tensor parallel training. The output activation DTensors remain the same placements of input DTensors
+for element-wise or inplace operators. In practice,
+only few critical places really need dynamics in metadata of DTensor, such as the DTensor redistribution
+(recall Figure 1) enforcing placement change, or the
+non-sharded weight gradient with a dynamic placement during backward. Luckily, these places appear
+much less frequently compared to the total number
+of operators in a training iteration. Therefore, we
+can treat DTensors’ metadata as static and eliminate
+the entire DTensor dispatch to avoid the expensive
+metadata inference. Only for those dynamic places,
+we handle them specially.
+Leveraging the Plan APIs above, Static Eager can
+reproduce the entire training with DTensors in Eager
+mode but achieve zero dispatch overhead for nearly
+all operators.
+Static Eager Plan Generation. While Static Eager improves the overall performance (4.62× in §8.5),
+planning redistribute and annotate demands some
+knowledge of parallelisms. To remove this demand,
+veScale can automatically generate these Plans by
+leveraging warm-up iterations during regular training
+or a pre-run with Fake Tensors [59].
+Static Eager Mode. Under this mode, veScale
+discards the DTensor abstraction at runtime and
+executes all operators directly on local tensors, leaving only Local Tensor Execution in Figure 7. For
+the aforementioned dynamics, veScale still avoids
+DTensors by replacing inferred dynamic metadata
+with pre-described static metadata. This is achieved
+via veScale’s Plan API that can pre-describe the
+metadata, and then at initialization (before runtime)
+convert them into PyTorch hooks. At runtime, those
+hooks are called mechanically to execute same logic
+as if DTensor still exist. To be specific:
+6.3
+Optimized DTensor Communication
+DTensor Bucketed Gradient Reduce. While
+DTensor provides an elegant abstraction for eager
+SPMD, it is fundamentally limited by this abstraction
+in that its communication (DTensor redistribution)
+must only occur at per-tensor granularity. This limitation is most dire when meeting gradient reduce, a
+crucial communication in distributed training that
+requires reducing weight gradients of entire model
+across all devices (e.g., AllReduce [61]). Because
+weight gradients are also DTensors, meaning gradient
+reduction (redistribution from Partial to Replicate
+via AllReduce) must also occur at per-gradient granularity, resulting in numerous small communication
+pieces. As known to the network community, such
+fine-grained communication is detrimental to the
+bandwidth utilization. Hence, it is tempting to use
+the classic DDP [25] for bucketing multiple gradients together for coarse-grained reduction. However,
+these works lack generality and can only handle data
+parallel training, ignoring other parallelisms that also
+require gradient reduction, such as sequence parallel [23] and context parallel [19, 30] which are essential
+for LLMs.
+• plan.redistribute(path, src, dst):
+facilitates
+DTensor redistribution of a target tensor
+with a pre-described source and destination
+placement during forward.
+For example,
+plan.redistribute(matmul.<in>, Shard(0), Replicate)
+realizes the redistribution stage in Figure 1.
+Before runtime, the redistribution
+is lowered into Plan IR, abbreviated as
+matmul.forward_pre:<in>:0:redist(S(0)->R).
+Then
+the IR is converted into a forward-pre hook
+registered at matmul. During forward, the hook
+is called to execute AllGather communication,
+redistributing the first input tensor from sharded
+into replicated. If needed, the redistribution of gradients during backward can also be implemented
+by plan.redistribute(..., grad_src, grad_dst).
+Therefore, we develop a general gradient reduce that
+9
+0.3
+0.4
+GPU 2
+GPU 3
+0.3
+0.3
+GPU 0
+GPU 1
+0.7
+0.7
+GPU 2
+GPU 3
+AllReduce
+0.2
+GPU 1
+AllReduce [61]. The vanilla N-Dim reduce takes the
+cost of:
+Replicate
+Replicate
+0.1
+GPU 0
+Replicate
+AllReduce
+DP
+Partial
+SP
+Partial
+1.0
+1.0
+GPU 0
+GPU 1
+1.0
+1.0
+GPU 2
+GPU 3
+Tvanilla ∝ 2SB ·
+(a) Vanilla 2-Dim Gradient Reduce
+0.2
+0.3
+0.4
+GPU 0 GPU 1 GPU 2 GPU 3
+AllReduce
+0.1
+Un-fuse
+DP x SP
+Partial
+Replicate
+1.0
+1.0
+1.0
+Pi − 1
+≈ 2SB · N
+Pi
+i=0
+where S is the size (a local tensor size or bucket size)
+in byte, B is transfer time per byte1 , N is number
+of dimensions demanding reduce, and Pi is device
+counts along i-th dimension2 . By contrast, the fused
+N-Dim reduce costs:
+QN −1
+i=0 Pi − 1
+Tf used ∝ 2SB · Q
+≈ 2SB · 1
+N −1
+i=0 Pi
+Gradient DTensor
+Fuse
+N
+−1
+X
+1.0
+GPU 0 GPU 1 GPU 2 GPU 3
+(b) Fused 2-Dim Gradient Reduce
+Figure 8 veScale’s N-Dim fused gradient reduce. Illustrated by a toy example of a single DTensor with Partial
+placements on a 2-Dim device mesh of GPUs, where row
+and column GPUs are for sequence parallel (SP) and data
+parallel (DP), respectively. The goal is to communicate
+each of the local tensors (e.g., 0.1 ∼ 0.4) and sum all via
+AllReduce.
+Thus, for distributed training at scale (large P ), the
+vanilla gradient reduce suffers from N × the communication cost while the fused gradient reduce enjoys
+a cost of only 1×.
+7
+can bucket together DTensors for each parallel strategy (data/sequence/context/etc.), such that all gradient communications are bucketed to boost the bandwidth utilization. This is achieved by: 1) find DTensors with Partial placements on the same dimension
+of the device mesh, 2) extract their local tensors to fill
+a bucket-sized communication buffer, 3) AllReduce,
+4) reverse step 2 and change placements to Replicate,
+and 5) repeat above for all dimensions of device mesh.
+Implementation
+veScale is implemented with 76K lines of code (LoC)
+in Python, 1K LoC in C++, and 300 LoC in CUDA.
+Parallelized Model. As discussed in §3, it is implemented with PyTorch-native hooks on nn.Module[57]
+and torch.Tensor[58] to achieve automatic parallel in
+eager execution, without intrusively coupling model
+definition.
+Distributed RNG. Algorithm 1 is implemented in
+CUDA and seamlessly plugged into PyTorch library
+to support various random operators such that consistent distributed RNG is invoked transparently at
+runtime during DTensor dispatching.
+N-Dim Fused Gradient Reduce. Beyond bucketing multiple DTensors, we find an another opportunity to further increase the granularity of communication – fusing the N-dimensional parallelisms into one.
+Specifically, recall each DTensor represents a global
+Tensor sharded on a N-Dim mesh of devices with each
+dimension used for one training parallelism. When
+comes to gradient DTensor and reduction, the AllReduce must occur at per-dimension granularity, i.e.,
+occur individually along each dimension of the mesh
+and repeat for all N dimensions. Figure 8(a) shows
+a 2-Dim example. Therefore, we develop a N-Dim
+gradient reduce that fuses multiple parallel dimensions
+into one for a single coarse-grained communication,
+further improving the bandwidth, as shown in Figure 8(b). This is achieved by: 1) find dimensions
+of Partial, 2) fuse those dimensions into one by flattening the (sub) device mesh, 3) AllReduce on the
+flatten mesh, and 4) change placements to Replicate
+and mesh to the original one.
+DTensor Extension. We extend PyTorch DTensor for more functionalities to meet production demands, such as runtime creation of leaf DTensor, a
+new placement InterleavedShard for non-contiguous
+shard, and deferred initialization without OOM. Details can be found in § A in supplementary material.
+8
+Evaluation
+1 B is roughly similar for intra-node interconnects and internode links in modern training clusters [2, 34, 40]. E.g., each
+GPU in Azure H100 cluster can send message over intra-node
+NVLinks with 450 GBps per direction and also over inter-node
+InfiniBand links with 400 GBps (8x400 Gbps) per direction,
+as modern NCCL network stack can utilize all NICs for each
+GPU.
+2 The network latency term is omitted as it is negligible compared to bandwidth term B in LLM training where bandwidth
+and throughput dominate.
+Analytically, we validate the benefit of N-Dim fused
+reduce by adopting the standard cost model of Ring
+10
+Table 2 Line of Code (LoC) change needed to adapt a single-device training script to 4-Dim parallel training.
+System
+Megatron-LM
+Megatron-DeepSpeed
+TorchTitan
+veScale
+8.1
+Model
+126
+126
+6
+0
+LLaMA-3
+Plan Runtime
+0
+0
+4
+0
+57
+0
+29
+0
+Total
+126
+130
+63
+29
+Model
+162
+162
+6
+0
+Experimental Setup
+Mixtral
+Plan Runtime
+0
+0
+4
+10
+79
+15
+38
+0
+Total
+162
+176
+100
+38
+Model
+82
+82
+8
+2
+LI-DiT
+Plan Runtime
+0
+0
+4
+0
+48
+39
+36
+0
+Total
+82
+86
+95
+38
+8.2 Development Effort in Lines of Code
+(LoC)
+Environment. All experiments were conducted in
+a cluster of 32 servers with each server equipped with
+8 H100-80 GB GPUs, 88 CPU cores, and 1.8 TB CPU
+memory. Within each server, GPUs are connected
+via NVSwitch with 450 GBps bandwidth for GPUto-GPU communication. Servers are interconnected
+using InfiniBand with 8x400 Gbps links. Software
+stack uses PyTorch 2.4, NCCL v2.19, and CUDA
+v12.2.
+We measure the development effort needed to adapt a
+single-device training script for 4-Dim parallel training by how many LoCs are changed. The singledevice scripts are sourced from HuggingFace [67] for
+LLaMA and Mixtral, and the official repository for
+LI-DiT [42]. Table 2 compares the results.
+First, we observe that veScale achieves almost zero
+change on all model code 3 with fully decoupled distributed logic, thus enjoying simple development of
+models as if on a single device, without worrying
+about intricate distributed systems. By contrast,
+baselines like Megatron-LM require both heavy and
+intrusive changes on original model definition for different parallelisms (e.g., ColumnParallelLinear for tensor parallel Linear) with up to 162 LoCs, which incurs
+not only extra effort from system experts but also
+repeated effort across different models and different
+parallelisms.
+Models. We evaluated three types of large models
+with dense and sparse structures for language and
+vision tasks:
+• LLaMA-3 [15] of 8B [16] and 70B [17] model size:
+a dense language model stacked by homogeneous
+Transformers.
+• Mixtral [21] of 3B and 56B (8×7B) [18] model
+size: a sparse language model with Mixture-ofExperts (MoE).
+• LI-DiT of 10B [33] model size: a diffusion model
+consisting of both Convolutions and Transformers.
+Second, veScale only needs little effort to describe
+parallelisms in the Plan by leveraging the Plan APIs
+(§4). Such effort from users is minimal, e.g., 50% less
+LoC than TorchTitan that also uses descriptive plans.
+The advantages of veScale Plan API are threefold: 1)
+its generality that does not bind a specific parallelism
+to a certain operator, while TorchTitan plan binds
+RowwiseParallel to Linear, thus failing to support new
+operators or new parallels unless users develop their
+own (e.g., MoE operators or hybrid parallel); 2) its
+automation that does not demand users’ knowledge
+of source sharding placement nor ask users’ decision
+if needing Tensor-DTensor conversion at each operator, while TorchTitan plan relies on both due to its
+inherent optimization using mixed Tensor and DTensor; and 3) its expressiveness that matches tensors
+with regular expression patterns, while TorchTitan
+requires manually traversing a model to check each
+tensor before describing the plan, even for repeated
+model structures like LLMs.
+All models are trained with Adam optimizer on real
+datesets with a sequence length of 4K. The default
+precision is BF16.
+Baselines.
+We compare with three prominent
+training systems in the PyTorch ecosystem:
+• Megatron-LM [49]: a widely adopted system dedicated for LLM training, known for its efficiency in
+tensor and sequence parallel but missing optimizer
+parallel ZeRO-3.
+• Megatron-DeepSpeed [56]: an enhanced system
+on top of the previous one with extra ZeRO-3 of
+DeepSpeed [46].
+• TorchTitan [28]: a popular PyTorch-native system for LLM training, known for its Eager SPMD
+with DTensors for tensor, sequence, data parallel
+and ZeRO-3.
+For fair comparison, all baselines and veScale share
+the same 4-Dim parallel: tensor, sequence, data, and
+ZeRO-3 (except Megatron-LM’s ZeRO-1). Within
+tensor and sequence parallel, the specific shardings
+are aligned to Megatron-LM.
+Third, veScale also requires zero change on its run3We truthfully report the 2 LoC change in LI-DiT, which is
+to fix the model’s inconsistent tensor size between initialization
+and runtime. This inconsistency is hard coded and is to be
+reported as a potential model bug.
+11
+Training Loss
+10
+9
+Table 3 Maximal numerical difference in training loss
+between distributed and single-device training for LLaMA3-8B with FP32.
+Single GPU
+TP = 2
+TP = 4
+TP = 8
+11
+Training Loss
+Single GPU
+TP = 2
+TP = 4
+TP = 8
+11
+10
+9
+8
+8
+0
+2
+4
+6
+8
+10 12 14 16 18
+0
+2
+4
+Step
+6
+8
+10 12 14 16 18
+Step
+(a) Random initialize only (b) Random dropout only
+TP
+Random
+Initialize
+Only
+Random
+Dropout
+Only
+2
+4
+8
+2
+4
+8
+Megatron
+LM
+0.4999
+0.9299
+0.3380
+0.4924
+0.3845
+0.2551
+Torch Megatron
+veScale
+Titan DeepSpeed
+0.2539
+1.5870
+0.000062
+0.3315
+1.1715
+0.000037
+0.3010
+1.0783
+0.000021
+1.1038
+0.5639
+0.000014
+0.8049
+0.4488
+0.000007
+0.6023
+0.4510
+0.000013
+such deviations vary substantially across different
+device numbers, leading to inconsistent semantics
+of multi-device execution, let alone single-device semantic. Such inconsistent semantics root from either seed-based RNG or offset-based RNG with mismatched seeding or offseting in non-first devices (see
+Figure 5(d) and (e)).
+Figure 9 veScale’s single-device semantics in terms of
+training loss of LLaMA-3-8B with tensor parallel and
+FP32.
+time to support diverse model architecture like MoE
+and Diffusion. This is not possible without extending the runtime in both Megatron-DeepSpeed and
+TorchTitan, since the former misses ZeRO-3 support
+for expert weights and the latter currently lacks tensor parallelism for expert modules.
+Numerical Difference. All baselines show significant divergence, with maximal differences up to
+0.9299, 1.1038, and 1.5870, respectively. In contrast,
+veScale incurs negligible maximal, under 6e-5, which
+stems primarily from the inevitable differences in collective communications like AllReduce, rather than
+randomness. As known to the community, AllReduce
+reorders addition operations of a single device and
+floating-point addition is not associative [36, 50], thus
+the inherent numerical difference in parallel training.
+Such minor differences can be amplified drastically
+under inconsistent RNG, making debugging and diagnosing extremely difficult.
+Consequently, veScale enjoys the minimal development effort among all baselines, saving up to 78.4%
+total LoC.
+8.3
+Case
+Single-Device Semantic
+We evaluate the semantics of SPMD training in two
+cases:
+• Random initialization only: only allow randomness in distributed weight initialization and remove
+other randomness like dropout operators during
+training.
+• Random dropout only: only allow randomness
+in distributed dropout operators and remove other
+randomness like weight initialization.
+Micro-benchmark. Furthermore, we evaluate peroperator randomness by comparing DTensor to singledevice tensor, both generated from the same random
+operator. We observe that veScale’s DTensor is bitwise equal to single-device tensor across all common
+operators (normal, uniform, Dropout, etc.) under every
+combination of tensor dimensions (1D∼5D), sizes
+(KB∼GB), and shardings (Shard(dim=0~4)). Details
+can be found in §C in the supplementary material.
+For fair comparison, all baselines and veScale share
+the same initial random state, data sampling, model
+definition, and training hyper-parameters.
+Training Convergence.
+Figure 9 compares
+training loss of veScale between various tensor parallelism sizes and the single device. We observe
+that veScale achieves exact alignment with singledevice results across different device numbers in both
+cases of random initialization and random dropout,
+which is attributed to the proposed distributed RNG
+with virtualized threads (§5). In contrast, all baselines (TorchTitan, Megatron-LM, and MegatronDeepSpeed) exhibits significant deviations from the
+single-device result in both cases, up to four orders
+of magnitudes (recall Figure 2a and see § B in the
+supplementary material for more details). Especially,
+8.4
+End-to-End Performance
+Next, we evaluate end-to-end training performance.
+For a fair comparison, all baselines and veScale share
+the 4-Dim parallel (§8.1) and the same global batch
+size, with tuned per-parallel size and per-device batch
+size to maximize performance individually for each
+system. Also, optional plugin of CUDA kernels (esp.,
+Megatron-LM’s GroupedGEMM [38] for replacing
+PyTorch-native kernels in MoE layers) is disabled to
+align all systems, as plugin CUDA kernels are not the
+focus of this evaluation and in fact are complementary
+to all systems. Figure 10 summarizes the comparison.
+12
+Megatron-LM
+Megatron-DeepSpeed
+3.0
+2.0
+1.0
+0.8
+×105
+5
+8
+2.5
+1.5
+veScale
+×105
+×106
+1.2
+4
+2.0
+6
+3
+0.6
+1.5
+1.0
+0.4
+0.5
+0.2
+32
+128
+OOM
+0.0
+8
+32
+0.0
+128
+256
+2
+1
+0.5
+0.0
+4
+2
+1.0
+OOM
+Throughput (Tokens/Sec)
+TorchTitan
+×105
+×106
+0
+8
+32
+128
+0
+32
+128
+256
+8
+32
+128
+# GPUs
+# GPUs
+# GPUs
+# GPUs
+# GPUs
+(a) LLaMA-3-8B
+(b) LLaMA-3-70B
+(c) Mixtral-3B
+(d) Mixtral-8x7B
+(e) LI-DiT-10B
+Figure 10 End-to-end training throughput with 4-Dim parallel (tensor, sequence, data, and ZeRO) and up to 256
+GPUs.
+First, we observe that veScale demonstrates impressive performance, outperforming all baselines in
+all cases across different model types, models sizes,
+and numbers of GPUs. For example of LLaMA-370B, veScale is up to 1.8×, 1.4×, and 1.3× faster
+than Megatron-LM, TorchTitan, and MegatronDeepSpeed, respectively. Comparing veScale with
+Megatron-LM, the former shows better performance
+primarily due to its support for ZeRO-3 [46] that fully
+shards parameters, gradients, and optimizer states
+within data parallel. In contrast, Megatron-LM is
+limited to ZeRO-1, where only optimizer states can be
+sharded. This results in increased memory usage for
+Megatron-LM, necessitating larger tensor parallelism
+sizes that ultimately hinder efficiency. For LLaMA-370B, Megatron-LM requires 8-way tensor parallelism
+to support a batch size of only 1 for each GPU. Conversely, all other systems (TorchTitan, MegatronDeepSpeed, and veScale) support ZeRO-3 and thus
+only require 4-way tensor parallelism to accommodate
+a larger batch size of 2. The advantage of veScale
+over TorchTitan is largely attributed to the reduced
+DTensor CPU overhead as well as optimized communication (§6). While TorchTitan attempts to mitigate
+CPU overhead by converting DTensor back to local
+Tensors for certain operators like FlashAttention, it
+still experiencs significant overhead in other layers,
+such as Linear, Embedding, and LayerNorm. This
+inefficiency is compounded by the frequent conversions between DTensors and local Tensors, further
+impacting its overall performance. Comparing with
+Megatron-DeepSpeed, veScale is still more efficient,
+mostly due to its highly optimized communication
+that not only buckets gradient reduce beyond data
+parallel but also fuses them across all related parallelisms (§6.3).
+100%
+Vanilla DTensor
+93%
+Rule-based Bypass
+17%
+Sharding Prop Cache
+5%
+Efficient C++ Core
+Static Eager Mode 0%
+0
+20
+40
+60
+80
+100
+Overhead (Percent)
+Figure 11 Microbenchmark of DTensor overhead mitigation on training Mixtral-3B with tensor parallel on 8
+GPUs.
+This notable improvement stems from the increased
+DTensor overhead inherent to the sparse architecture of MoE compared to dense architectures, which
+widens the gap between TorchTitan and veScale.
+Meanwhile, the ZeRO-3 advantage over MegatronLM still holds, so does the improvement of veScale’s
+optimized communication over Megatron-DeepSpeed.
+Lastly, for vision tasks, veScale also provides up to
+1.8× speedup over all baselines for LI-DiT-10B.
+8.5
+Ablation Study
+To understand the speedup, we conducted ablation
+study on veScale’s optimizations against the vanilla
+PyTorch DTensor without any optimizations even
+from TorchTitan.
+DTensor Overhead Mitigation. Figure 11 illustrates the benefits of various optimization techniques (§6.1, §6.2) in reducing DTensor CPU overhead. By incorporating rule-based bypass, veScale
+achieves a 7% reduction in overhead. Further optimization via sharding propagation cache contributes
+to an additional reduction of 76% overhead. Even
+further, with the C++ core, the DTensor overhead
+is minimized to only 5%. Ultimately, the overhead
+can be totally removed under Static Eager mode.
+More details of per-operator overhead can be found
+in Table 2 in the supplementary material. These
+reductions highlight the effectiveness of our approach
+in reducing CPU overhead, which in turn unblocks
+the full power of GPUs and contributes to the overall
+Secondly, we observe that veScale enjoys a larger
+winning margin for training sparse models like Mixtral, with up to 2.2× speedup over all baselines for
+Mixtral-3B and up to 1.9× speedup for Mixtral-8x7B.
+13
+that are commonly seen in model graphs, such as
+Python objects and functions, 3rd-party libraries
+like NumPy, in-house CUDA/C operators, custom
+communications, callback hooks, complex control
+flows and data dependencies [8, 10, 52, 55]. In case
+of trace failure, torch.compile offers the graph break
+mechanism to fall back to eager execution [55],
+but its performance suffers from extra overheads
+and restrictions [14, 54]. Furthermore, compiler
+often aggressively optimizes performance with
+complex transformations on model graphs and
+communications, and can thus hinder debugging and
+understanding [6, 9, 53].
+1.00x
+Vanilla DTensor
+2.21x
+Efficient Dispatch
+4.62x
+Static Eager Mode
+5.21x
+All Optimizations
+0
+10000
+20000
+30000
+40000
+End-to-End Throughput (Tokens/Sec)
+Figure 12 Optimizations on training Mixtral-3B with
+16-way sequence parallel and 4-way ZeRO-3 on 64 GPUs.
+speedup. We believe the CPU overhead will be even
+more severe in near future, considering the trend of
+ever-faster GPUs over CPUs [68].
+All Optimization Breakdown. To analyze the
+benefits of all optimizations including DTensor and
+communication (the entire §6), Figure 12 breaks
+down end-to-end training throughput into each of
+the optimizations. Efficient dispatch along boots the
+throughput by 2.21× over the vanilla DTensor. Further plugging in Static Eager gives another 2.09×
+speedup. Lastly, turning on optimized communication and with all optimizations combined, veScale
+push the speedup to 5.21×. Such a sharp improvement can be credited to not only the DTensor overhead mitigation but also the gradient reduce with
+tensor bucketing and parallel fusion (§6.3).
+9
+Eager-based Distributed Training. In contrast,
+eager systems offer not only flexibility without relying on model graphs, but also interactivity with
+line-by-line execution and debug. Hence, they still
+dominate the community [4]. The eager distributed
+training systems (e.g., Megatron-LM [49, 56]), however, still have much to learn from the compilers,
+such as the SPMD programming without coupling
+parallelization with model definitions. This inspired
+a newer system Slapo [13] that improves the usability
+of Megatron-LM TP, by building a set of APIs on top
+of it. For instance, shard(param) and annotate(param)
+are to shard a parameter into TP with annotated attributes. Nonetheless, only TP-specific parameter is
+considered, missing not only sharding of activations
+and gradients but also more complex parallelisms
+(SP, ZeRO). The recent TorchTitan offers the stateof-the-art eager SPMD with DTensor and descriptive
+plan, but its plan still lacks generality for arbitrary
+operators and parallelisms, let alone automation and
+pattern matching. The inconsistency and overhead
+of DTensor are also critical blockers for the internal
+production.
+Related Work
+Distributed Training. The common parallelisms
+of SPMD training are: tensor (TP), data (DP), sequence (SP), optimizer parallel (ZeRO). TP [49]
+shards weights across devices and compute with input tensor (replicated or sharded) locally on each
+device, incurring AllGather/ReduceScatter communication on input/output. DP [25] replicates weights
+and compute sharded input tensor, followed by AllReduce on weight gradients. SP [23] is similar to DP
+but shards input along the tensor dimension of sequence (rather than data) and also AllReduces weight
+gradient. ZeRO [46] shards optimizer states, and
+AllGathers weights from sharded to replicate for compute, followed by ReduceScatter on weight gradient.
+All parallelisms can be combined and put onto its
+dimension of a device mesh.
+Distributed RNG. RNG not only affects convergence but also complicates debug, test, and reproduce.
+However, ensuring consistent RNG across devices is
+challenging due to inherent isolation of RNG stream
+on each device. Such inconsistency is even direr when
+mixing different parallelisms (TP, DP, etc.) with each
+adding its own randomness, and when resharding
+to different scales (e.g., 2 to 8 GPUs). Most systems (Megatron-LM, DeepSpeed, Slapo, Colossal-AI,
+JAX [12, 13, 26, 47, 49]) omits (to some extent) the
+consistency by using seed-based RNG to generate
+statistically uncorrelated random sequence [7, 39] on
+each device, ending up multi-device semantics and
+binding each training outcome with its own parallel
+and scale. TorchTitan [28] attempted improvement
+by offseting the RNG state to sample the global ran-
+Compiler-based
+Distributed
+Training.
+Compiler-based systems such as Alpa [71],
+GSPMD [69], and JAX [12] enable SPMD training
+with automatic parallelization on a single-device
+model. The most recent torch.compile [3] also belongs
+to this family. However, they rely on the success of
+tracing the model graph, which is hardly guaranteed
+in the internal production. This is caused by
+those non-traceable or non-compilable components
+14
+dom sequence with a local stride, but still deemed it
+as impossible to match the single-device RNG [65].
+10
+Conclusion and Future Work
+veScale is an distributed training system that
+achieves single-device semantic and high performance
+within the emerging eager-SPMD paradigm of decoupled parallelization from model definition. veScale
+studies the fundamental primitive DTensor, and addresses not only its inconsistency through a novel distributed RNG algorithm but also its inefficiency by reducing compute and communication overhead. Evaluations show that veScale achieves ∼ 2.2× speedup
+compared to the state-of-the-art systems, while preserving consistent single-device semantics and saving
+78.4% development effort.
+We are looking forward towards collaborating with
+the TorchTitan Team and upstreaming veScale features to the official PyTorch repository, making the
+PyTorch Distributed stronger and the open source
+community better.
+11
+Acknowledgements
+We gratefully thank our alumni, Li Chen, Zimeng
+Huang, and Jiannan Wang, for their contribution
+to the distributed RNG, and our alumnus, Chengji
+Yao, for his contribution to the efficient DTensor
+dispatch. Thanks to everyone in VeOmni (https:
+//github.com/ByteDance-Seed/VeOmni) team for
+our tight collaboration: Qianli Ma, Yaowei Zheng,
+Zhelun Shi, Zhongkai Zhao, Bin Jia, Ziyue Huang,
+and Zhi Zhang. Importantly, thanks to everyone in
+TorchTitan team for our great discussion and collaboration in the open source community: Wanchao Liang,
+Tianyu Liu, Chien-Chin Huang, Ke Wen, Xilun Wu,
+Wei Feng, Howard Huang, Will Constable, Andrew
+Gu, Iris Zhang, Less Wright, Junjie Wang, Yifu Wang,
+Sanket Purandare, and Gokul Nadathur.
+15
+References
+Zhang.
+JAX: composable transformations of
+Python+NumPy programs. http://github.com/
+jax-ml/jax, 2018.
+[1] Akshay Agrawal, Akshay Modi, Alexandre Passos, Allen Lavoie, Ashish Agarwal, Asim Shankar,
+Igor Ganichev, Josh Levenberg, Mingsheng Hong,
+Rajat Monga, et al. Tensorflow eager: A multistage, python-embedded dsl for machine learning.
+Proceedings of Machine Learning and Systems, 1:
+178–189, 2019.
+[13] Hongzheng Chen, Cody Hao Yu, Shuai Zheng, Zhen
+Zhang, Zhiru Zhang, and Yida Wang. Slapo: A
+schedule language for progressive optimization of
+large deep learning model training. In Proceedings
+of the 29th ACM International Conference on
+Architectural Support for Programming Languages
+and Operating Systems, Volume 2, pages 1095–1111,
+2024.
+[2] Amazon.
+Amazon
+ec2
+p5
+instances.
+https://aws.amazon.com/ec2/instance-types/
+p5/?trk=51dd90cd-4bb6-46ef-9b65-d7c6ef3705af&
+sc_channel=el, 2025.
+Torch.compile
+[14] PyTorch Compile Community.
+execution slower (or at par) with eager execution.
+https://discuss.pytorch.org/t/torchcompile-execution-slower-or-at-par-with-eagerexecution/211835, 2024.
+[3] Jason Ansel, Edward Yang, Horace He, Natalia
+Gimelshein, Animesh Jain, Michael Voznesensky,
+Bin Bao, Peter Bell, David Berard, Evgeni Burovski,
+et al.
+Pytorch 2: Faster machine learning
+through dynamic python bytecode transformation
+and graph compilation. In Proceedings of the 29th
+ACM International Conference on Architectural
+Support for Programming Languages and Operating
+Systems, Volume 2, pages 929–947, 2024.
+[15] Aaron Grattafiori, Abhimanyu Dubey, Abhinav
+Jauhri, Abhinav Pandey, Abhishek Kadian, Ahmad
+Al-Dahle, Aiesha Letman, Akhil Mathur, Alan Schelten, Alex Vaughan, et al. The llama 3 herd of models.
+arXiv preprint arXiv:2407.21783, 2024.
+[16] Aaron Grattafiori, Abhimanyu Dubey, Abhinav
+Jauhri, Abhinav Pandey, Abhishek Kadian, Ahmad
+Al-Dahle, Aiesha Letman, Akhil Mathur, Alan Schelten, Alex Vaughan, et al. The llama 3 herd of models.
+arXiv preprint arXiv:2407.21783, 2024.
+Pytorch vs tensorflow in
+[4] Assembly-AI.
+2023.
+https://www.assemblyai.com/blog/
+pytorch-vs-tensorflow-in-2023/, 2023.
+[5] The Colossal-AI authors. Colossal-ai randomness.
+https://github.com/hpcaitech/ColossalAI/blob/
+89a9a600bc4802c912b0ed48d48f70bbcdd8142b/
+colossalai/shardformer/layer/utils.py#L258, 2021.
+[17] HuggingFace. meta-llama/llama-2-70b. https://
+huggingface.co/meta-llama/Llama-2-70b, 2023.
+[6] The JAX authors.
+Disable jit-compilation,
+[18] HuggingFace. mistralai/mixtral-8x7b-v0.1. https://
+enabling use of traditional python debugging.
+huggingface.co/mistralai/Mixtral-8x7B-v0.1, 2023.
+https://docs.jax.dev/en/latest/debugging/flags.html#jax[19] Sam Ade Jacobs, Masahiro Tanaka, Chengming
+disable-jit-configuration-option-and-contextZhang, Minjia Zhang, Shuaiwen Leon Song, Samyam
+manager, 2024.
+Rajbhandari, and Yuxiong He. Deepspeed ulysses:
+[7] The JAX authors. Jax prng design. https://jax.
+System optimizations for enabling training of exreadthedocs.io/en/latest/jep/263-prng.html, 2024.
+treme long sequence transformer models. arXiv
+preprint arXiv:2309.14509, 2023.
+[8] The JAX authors. Jax errors. https://docs.jax.dev/
+en/latest/errors.html, 2024.
+[20] Yilin Ji, Daniel Kaestner, Oliver Wirth, and Christian Wressnegger. Randomness is the root of all evil:
+[9] The TensorFlow authors. Debugging of tf.function.
+more reliable evaluation of deep active learning. In
+https://www.tensorflow.org/guide/function#
+Proceedings of the IEEE/CVF Winter Conference
+debugging, 2024.
+on Applications of Computer Vision, pages 3943–
+3952, 2023.
+[10] The TensorFlow authors.
+Known issues of
+tf.function.
+https://www.tensorflow.org/guide/
+[21] Albert Q Jiang, Alexandre Sablayrolles, Antoine
+function#known_issues, 2024.
+Roux, Arthur Mensch, Blanche Savary, Chris Bamford, Devendra Singh Chaplot, Diego de las Casas,
+[11] The TorchTitan authors. Torchtitan dtensor randomEmma Bou Hanna, Florian Bressand, et al. Mixtral
+ness. https://github.com/pytorch/pytorch/blob/
+of experts. arXiv preprint arXiv:2401.04088, 2024.
+38645e8a3e65cc6befd232928bed51b538ad63ed/
+torch/distributed/tensor/_random.py#L156, 2024.
+[22] Enkelejda Kasneci, Kathrin Seßler, Stefan Küchemann, Maria Bannert, Daryna Dementieva, Frank
+[12] James Bradbury, Roy Frostig, Peter Hawkins,
+Matthew James Johnson, Chris Leary, Dougal
+Fischer, Urs Gasser, Georg Groh, Stephan GünMaclaurin, George Necula, Adam Paszke, Jake
+nemann, Eyke Hüllermeier, et al. Chatgpt for
+VanderPlas, Skye Wanderman-Milne, and Qiao
+good? on opportunities and challenges of large lan-
+16
+guage models for education. Learning and individual
+differences, 103:102274, 2023.
+pytorch/issues/109101#issuecomment-1722713698,
+2023.
+[23] Vijay Anand Korthikanti, Jared Casper, Sangkug
+Lym, Lawrence McAfee, Michael Andersch, Mohammad Shoeybi, and Bryan Catanzaro. Reducing activation recomputation in large transformer models.
+Proceedings of Machine Learning and Systems, 5:
+341–353, 2023.
+[32] Kingsley Liu. Dtensor optimizer step performance is
+still too bad. https://github.com/pytorch/pytorch/
+issues/109477#issuecomment-1763596667, 2023.
+[33] Bingqi Ma, Zhuofan Zong, Guanglu Song, Hongsheng Li, and Yu Liu. Exploring the role of large
+language models in prompt encoding for diffusion
+models. arXiv preprint arXiv:2406.11831, 2024.
+[24] Dmitry Lepikhin, HyoukJoong Lee, Yuanzhong
+Xu, Dehao Chen, Orhan Firat, Yanping Huang,
+Maxim Krikun, Noam Shazeer, and Zhifeng Chen.
+Gshard: Scaling giant models with conditional computation and automatic sharding. arXiv preprint
+arXiv:2006.16668, 2020.
+[34] Microsoft.
+Azure nd-h100-v5 sizes series.
+https://learn.microsoft.com/en-us/
+azure/virtual-machines/sizes/gpu-accelerated/
+ndh100v5-series?tabs=sizenetwork, 2024.
+[35] Erik Nijkamp, Bo Pang, Hiroaki Hayashi, Lifu Tu,
+Huan Wang, Yingbo Zhou, Silvio Savarese, and
+Caiming Xiong. Codegen: An open large language
+model for code with multi-turn program synthesis.
+arXiv preprint arXiv:2203.13474, 2022.
+[25] Shen Li, Yanli Zhao, Rohan Varma, Omkar Salpekar,
+Pieter Noordhuis, Teng Li, Adam Paszke, Jeff Smith,
+Brian Vaughan, Pritam Damania, et al. Pytorch
+distributed: experiences on accelerating data parallel
+training. Proceedings of the VLDB Endowment, 13
+(12):3005–3018, 2020.
+[36] NVIDIA. Ring allreduce may be tricky for numerical
+stability. https://github.com/NVIDIA/nccl/issues/
+855#issuecomment-1568121179, 2023.
+[26] Shenggui Li, Hongxin Liu, Zhengda Bian, Jiarui
+Fang, Haichen Huang, Yuliang Liu, Boxiang Wang,
+and Yang You. Colossal-ai: A unified deep learning system for large-scale parallel training. In
+Proceedings of the 52nd International Conference
+on Parallel Processing, pages 766–775, 2023.
+[37] NVIDIA. Megatron core user guide: Distributed
+optimizer. https://docs.nvidia.com/megatron-core/
+developer-guide/latest/distrib_optimizer.html,
+2024.
+[38] NVIDIA. Megatron core moe: Groupedgemm.
+https://github.com/NVIDIA/Megatron-LM/blob/
+main/megatron/core/transformer/moe/README.
+md#performance-optimizations, 2024.
+[27] Yunxiang Li, Zihan Li, Kai Zhang, Ruilong Dan,
+Steve Jiang, and You Zhang. Chatdoctor: A medical
+chat model fine-tuned on a large language model
+meta-ai (llama) using medical domain knowledge.
+Cureus, 15(6), 2023.
+[39] NVIDIA.
+Cuda pseudorandom sequences.
+https://docs.nvidia.com/cuda/curand/
+device-api-overview.html#bit-generation-3, 2024.
+[28] Wanchao Liang, Tianyu Liu, Less Wright, Will
+Constable, Andrew Gu, Chien-Chin Huang, Iris
+Zhang, Wei Feng, Howard Huang, Junjie Wang,
+Sanket Purandare, Gokul Nadathur, and Stratos
+Idreos. Torchtitan: One-stop pytorch native solution for production ready LLM pretraining. In The
+Thirteenth International Conference on Learning
+Representations, 2025. URL https://openreview.
+net/forum?id=SFN6Wm7YBI.
+[40] NVIDIA. Nvidia dgx h100. https://www.nvidia.
+com/en-gb/data-center/dgx-h100/, 2025.
+[41] Adam Paszke, Sam Gross, Francisco Massa, Adam
+Lerer, James Bradbury, Gregory Chanan, Trevor
+Killeen, Zeming Lin, Natalia Gimelshein, Luca
+Antiga, et al. Pytorch: An imperative style, highperformance deep learning library. Advances in
+neural information processing systems, 32, 2019.
+[29] Zhiqi Lin, Youshan Miao, Quanlu Zhang, Fan Yang,
+Yi Zhu, Cheng Li, Saeed Maleki, Xu Cao, Ning
+Shang, Yilei Yang, et al. nnscaler: Constraint-guided
+parallelization plan generation for deep learning
+training. In 18th USENIX Symposium on Operating
+Systems Design and Implementation (OSDI 24),
+pages 347–363, 2024.
+[42] William Peebles and Saining Xie. Scalable diffusion
+models with transformers. In Proceedings of the
+IEEE/CVF international conference on computer
+vision, pages 4195–4205, 2023.
+[43] Gabriele Prato. Deepspeed’s multi-gpu performance
+worse than single gpu when using optimizers with
+moving averages (e.g.: Adam). https://github.com/
+microsoft/DeepSpeed/issues/4550, 2023.
+[30] Hao Liu, Matei Zaharia, and Pieter Abbeel. Ring attention with blockwise transformers for near-infinite
+context. arXiv preprint arXiv:2310.01889, 2023.
+[44] Python Software Foundation. pdb — The Python
+Debugger. https://docs.python.org/3/library/pdb.
+html, 2025.
+[31] Kingsley Liu. High overhead in optimizer step when
+training with dtensor. https://github.com/pytorch/
+17
+[45] Samyam Rajbhandari, Jeff Rasley, Olatunji
+Ruwase, and Yuxiong He. Deepspeed randomness. https://github.com/microsoft/DeepSpeed/
+blob/07cac9e0217f14fde1a12a3c89ebe367fcee311a/
+deepspeed/runtime/activation_checkpointing/
+checkpointing.py#L242, 2020.
+[56] The DeepSpeed Team.
+Megatron-DeepSpeed:
+Deepspeed version of nvidia’s megatron-lm. https:
+//github.com/deepspeedai/Megatron-DeepSpeed,
+2022.
+[57] The PyTorch Team.
+torch.nn.module hooks.
+https://pytorch.org/docs/stable/generated/torch.
+nn.Module.html#torch.nn.Module.register_
+forward_pre_hook, 2025.
+[46] Samyam Rajbhandari, Jeff Rasley, Olatunji Ruwase,
+and Yuxiong He. Zero: Memory optimizations toward training trillion parameter models. In SC20:
+International Conference for High Performance
+Computing, Networking, Storage and Analysis,
+pages 1–16. IEEE, 2020.
+[58] The PyTorch Team.
+torch.tensor gradient
+hooks.
+https://pytorch.org/docs/
+stable/generated/torch.Tensor.register_
+post_accumulate_grad_hook.html#
+torch-tensor-register-post-accumulate-grad-hook,
+2025.
+[47] Jeff Rasley, Samyam Rajbhandari, Olatunji Ruwase,
+and Yuxiong He. Deepspeed: System optimizations
+enable training deep learning models with over 100
+billion parameters. In Proceedings of the 26th ACM
+SIGKDD International Conference on Knowledge
+Discovery & Data Mining, pages 3505–3506, 2020.
+[59] PyTorch Fake Tensor. Fake tensor. https://pytorch.
+org/docs/stable/torch.compiler_fake_tensor.html,
+2025.
+[48] Mohammad Shoeybi, Mostofa Patwary, Raul
+Puri, Patrick LeGresley, Jared Casper, and
+Bryan Catanzaro.
+Megatron-lm randomness.
+https://github.com/NVIDIA/Megatron-LM/
+blob/f1f039224584f0bc6ba89c21ef4f491d7136e3ce/
+megatron/core/tensor_parallel/random.py#L194,
+2019.
+Performance charac[60] PyTorch Fake Tensor.
+teristics of fake tensor.
+https://pytorch.org/
+docs/stable/torch.compiler_fake_tensor.html#
+performance-characteristics, 2025.
+[61] Rajeev Thakur, Rolf Rabenseifner, and William
+Gropp. Optimization of collective communication
+operations in mpich. The International Journal of
+High Performance Computing Applications, 19(1):
+49–66, 2005.
+[49] Mohammad Shoeybi, Mostofa Patwary, Raul Puri,
+Patrick LeGresley, Jared Casper, and Bryan Catanzaro. Megatron-lm: Training multi-billion parameter
+language models using model parallelism. arXiv
+preprint arXiv:1909.08053, 2019.
+PyTorch DTensor (Dis[62] The PyTorch Team.
+tributed Tensor). https://pytorch.org/docs/stable/
+distributed.tensor.html, 2024.
+Is
+floating-point
+ad[50] StackOverFlow.
+dition
+and
+multiplication
+associative?
+https://stackoverflow.com/questions/10371857/isfloating-point-addition-and-multiplicationassociative, 2012.
+[63] A Vaswani. Attention is all you need. Advances in
+Neural Information Processing Systems, 2017.
+[64] Wenhai Wang, Zhe Chen, Xiaokang Chen, Jiannan Wu, Xizhou Zhu, Gang Zeng, Ping Luo, Tong
+Lu, Jie Zhou, Yu Qiao, et al. Visionllm: Large
+language model is also an open-ended decoder for
+vision-centric tasks. Advances in Neural Information
+Processing Systems, 36, 2024.
+[51] Huaiqiang Sun, Su Lui, Xiaoqi Huang, John Sweeney,
+and Qiyong Gong. Effects of randomness in the development of machine learning models in neuroimaging
+studies of schizophrenia. Schizophrenia Research,
+252:253–261, 2023.
+[65] Constable Will.
+Impossible to make
+tp/dp parallelisms behave in a way that
+model initialization would match single-gpu.
+https://github.com/pytorch/torchtitan/issues/
+514#issuecomment-2529410011, 2024.
+[52] PyTorch Compile Team. Torch.compile for autograd,
+ddp and fsdp. https://www.youtube.com/watch?v=
+1XuibaVRewc&ab_channel=PyTorch, 2024.
+[53] PyTorch Compile Team.
+torch.compile troubleshooting. https://pytorch.org/docs/stable/torch.
+compiler_troubleshooting.html#aotautograd, 2025.
+[66] Papers with Code. Papers with code: The latest
+in machine learning. https://paperswithcode.com/,
+2024.
+[54] PyTorch Compile Team.
+Graph breaks
+cause
+no
+speedups.
+https://pytorch.
+org/docs/stable/torch.compiler_faq.html#
+why-am-i-not-seeing-speedups, 2025.
+[67] Thomas Wolf, Lysandre Debut, Victor Sanh, Julien
+Chaumond, Clement Delangue, Anthony Moi, Pierric Cistac, Tim Rault, Rémi Louf, Morgan Funtowicz, et al. Huggingface’s transformers: State-ofthe-art natural language processing. arXiv preprint
+arXiv:1910.03771, 2019.
+[55] PyTorch Compile Team.
+Graph break.
+https://pytorch.org/docs/stable/torch.compiler_
+troubleshooting.html#graph-break, 2025.
+18
+[68] Cornell Virtual Workshop. Performance: Gpu vs.
+cpu. https://cvw.cac.cornell.edu/gpu-architecture/
+gpu-characteristics/performance, 2025.
+[69] Yuanzhong Xu, HyoukJoong Lee, Dehao Chen, Blake
+Hechtman, Yanping Huang, Rahul Joshi, Maxim
+Krikun, Dmitry Lepikhin, Andy Ly, Marcello Maggioni, et al. Gspmd: general and scalable parallelization for ml computation graphs. arXiv preprint
+arXiv:2105.04663, 2021.
+[70] Yanli Zhao, Andrew Gu, Rohan Varma, Liang Luo,
+Chien-Chin Huang, Min Xu, Less Wright, Hamid
+Shojanazeri, Myle Ott, Sam Shleifer, et al. Pytorch
+fsdp: experiences on scaling fully sharded data parallel. arXiv preprint arXiv:2304.11277, 2023.
+[71] Lianmin Zheng, Zhuohan Li, Hao Zhang, Yonghao Zhuang, Zhifeng Chen, Yanping Huang, Yida
+Wang, Yuanzhong Xu, Danyang Zhuo, Eric P Xing,
+et al. Alpa: Automating inter-and intra-operator
+parallelism for distributed deep learning. In 16th
+USENIX Symposium on Operating Systems Design
+and Implementation (OSDI 22), pages 559–578,
+2022.
+19
+Appendix
+veScale’s DTensor Functionality Extension
+Figure 14 15 16 show that neither TorchTitan,
+Megatron-LM, nor Megatron-DeepSpeed achieves
+consistent semantic for random weight initialization
+or random dropout in distributed training.
+Single GPU
+TP = 2
+TP = 4
+TP = 8
+Training Loss
+11
+10
+9
+8
+2
+4
+6
+8
+10 12 14 16 18
+Shard(dim=1)
+GPU0
+GPU1
+GPU0
+0
+2
+4
+6
+8
+10 12 14 16 18
+Step
+(a) Random init. only
+(b) Random dropout only
+Figure 14 TorchTitan’s semantics in terms of training
+loss of LLaMA-3-8B with FP32.
+Training Loss
+10
+9
+Single GPU
+TP = 2
+TP = 4
+TP = 8
+11
+Training Loss
+Single GPU
+TP = 2
+TP = 4
+TP = 8
+11
+10
+9
+8
+8
+0
+2
+4
+6
+8
+10 12 14 16 18
+0
+2
+4
+6
+Step
+8
+10 12 14 16 18
+Step
+(a) Random init. only
+(b) Random dropout only
+Figure 15 Megatron-LM’s semantics in terms of training
+loss of LLaMA-3-8B with FP32.
+Training Loss
+GPU1
+9
+Step
+Single GPU
+TP = 2
+TP = 4
+TP = 8
+11
+GPU0
+10
+8
+0
+New Placement – InterleavedShard.
+The native DTensor placements are insufficient to cover all
+PyTorch operations. For instance, operations like
+torch.flatten on a sharded input tensor produce an
+output tensor that cannot be described by the existing
+placement types, as each device holds non-contiguous
+fragments of the global tensor. Another common
+scenario occurs in the training of attention layers [63]
+with tensor parallelism, where QKV parameters are
+fused into a single large parameter for matrix multiplication, resulting in non-contiguous fragments when
+sharding across attention heads. To support these
+cases, veScale introduces InterleavedShard placement,
+which allows for sharding a dimension into smaller
+chunks arranged in an interleaved pattern. Figure 13
+shows an example.
+torch.flatten()
+Single GPU
+TP = 2
+TP = 4
+TP = 8
+11
+Training Loss
+Runtime Creation of Leaf DTensors.
+It
+is a common practice to create tensors (e.g., calling torch.zeros) directly in Module.forward() rather
+than in Module.__init__, which miss-es the DTensor
+semantic (e.g., placement) on those tensors. This
+leads to the execution of operators on a mixture of
+non-converted Tensors and DTensors, thus giving
+unexpected computation results. veScale develops
+a new API called plan.factory(path, placement) and
+enables conversion of even runtime-created Tensor
+into DTensor with desired placement, thus resolving
+this issue.
+GPU1
+10
+9
+8
+InterleavedShard(dim=1, interleaved_size=2)
+Figure 13 An example of InterleavedShard usage.
+Single GPU
+TP = 2
+TP = 4
+TP = 8
+11
+Training Loss
+A
+B Baselines’ Semantic in Training
+Convergence
+10
+9
+8
+0
+2
+4
+6
+8
+10 12 14 16 18
+Step
+0
+2
+4
+6
+8
+10 12 14 16 18
+Step
+(a) Random init. only
+(b) Random dropout only
+Figure 16 Megatron-DeepSpeed’s semantics in terms of
+training loss of LLaMA-3-8B with FP32.
+Deferred Initialization To support initializing
+giant models (e.g., with trillions of parameters),
+veScale offers a deferred_init API for DTensor parameter initialization. Rather than immediately allocating memory for each DTensor, it records call
+stacks (e.g., uniform distribution) to each DTensor
+and delays memory allocation until parallelize, applying it only to the necessary local tensor on each
+device. This approach accelerates initialization and
+prevents Out-Of-Memory (OOM) issues on both CPU
+and GPU.
+20
+C
+veScale’s Per-Operator Distributed
+RNG
+D
+Table 4 evaluates the per-operator RNG where
+veScale DTensor is bit-wise equal to single-device
+tensor. E.g., bit-wise match is achieved for the
+nn.Dropout generating “1D” to “5D” tensor with memory size from “262KB” to “16GB” under sharding on
+tensor dim ranging from first dim “#0” to last dim
+“#4” as well as doubling sharding on tensor dims
+ranging from “#0 and #0” to “#4 and #4”.
+Table 5 breakdowns the DTensor dispatch overhead
+for each of the representative operators. The overhead
+is averaged across all occurrence for each operator.
+The percentage is normalized per operator.
+Table 5 Per-operator DTensor overhead mitigation on
+training Mixtral-3B with tensor parallel on 8 GPUs
+Table 4 Per-operator randomness where veScale DTensor is bit-wise equal to single-device tensor. “Tensor Dims"
+refers to the number of dimensions, “Tensor Size" shows
+the occupied memory size, and “Sharded Dim" refers to
+the tensors dimensions to shard.
+Random
+Operator
+nn.init.normal_
+nn.init.uniform_
+nn.init.kaiming_
+uniform_
+rand_like
+randn_like
+randint_like
+nn.Dropout
+Tensor.uniform_
+Tensor
+Dims
+1D
+∼
+5D
+Tensor
+Size
+262 KB,
+64 MB,
+1 GB,
+16 GB
+veScale’s Efficient DTensor Dispatch in Each Operator
+Vanilla
+DTensor
+RuleBased
+Bypass
+Sharding
+Prop.
+Cache
+Efficient
+C++
+Core
+Static
+Eager
+Mode
+Sharded
+Dim
+#0
+∼
+#4,
+#0 and #0,
+#0 and #1,
+#0 and #2,
+∼
+#4 and #3,
+#4 and #4
+21
+Matmul
+mm
+550 µs
+(100%)
+Transpose
+t
+70 µs
+(100%)
+View
+view
+580 µs
+(100%)
+Non-Zeros
+nonzero
+133 µs
+(100%)
+550 µs
+(100%)
+70 µs
+(100%)
+580 µs
+(100%)
+45 µs
+(33.8%)
+68 µs
+(12.4%)
+65 µs
+(92.9%)
+63 µs
+(10.9%)
+98 µs
+(73.7%)
+35 µs
+(4.5%)
+38 µs
+(38.8%)
+38 µs
+(5.49%)
+38 µs
+(28.5%)
+0 µs
+(0%)
+0 µs
+(0%)
+0 µs
+(0%)
+0 µs
+(0%)

@@ -1,0 +1,120 @@
+--- v013.md
++++ v014.md
+@@ -1,24 +1,34 @@
+ # Large Reconstruction Model (LRM)
+ ## Overview
+-Large Reconstruction Model (LRM) is a feedforward neural network that performs single-image or multi-view to 3D reconstruction by predicting a 3D representation in a single transformer pass [S1, unofficial][S2]. It solves the problem of slow, per-scene optimization-based reconstruction by learning 3D priors from large-scale data to output 3D representations directly [S2]. It builds on [Transformer-based Reconstruction](1794-transformer-based-reconstruction.md) by applying a feedforward transformer to predict 3D representations directly. It sets itself apart from its siblings by using a triplane as the intermediate 3D representation, which is then decoded by a Renderer, whereas variants like GS-LRM predict Gaussian primitives directly for faster downstream rendering [S1, unofficial].
+-
++Large Reconstruction Model (LRM) is a feedforward neural network that maps one or more input images directly to a 3D representation in a single transformer pass, eliminating the need for per-scene iterative optimization [S1, S3, unofficial]. It builds on [Transformer-based Reconstruction](1794-transformer-based-reconstruction.md) by using a large-scale encoder-decoder architecture to predict triplane neural representations (or, in variants, Gaussian attributes) from 2D image features [S1, unofficial][S2]. Unlike its siblings [Flash3D](1481-flash3d.md) and [Epipolar 3D Gaussian Splatting](6070-epipolar-3d-gaussian-splatting.md) which may use different geometric priors or rendering backends, LRM specifically pioneered the scale-up of transformer-based 3D reconstruction using datasets like Objaverse [S1, unofficial].
+ ## How it works
+-LRM takes a set of input views and corresponding camera parameters to output a 3D representation, which is then rendered into novel views [S2]. The core method involves a large-scale model $\Phi$ that processes lifted features from the input views [S2].
++LRM operates as an end-to-end differentiable pipeline consisting of a feature extractor, a transformer backbone, and a rendering/splatting module.
+ 
+ **Inputs and Outputs:**
+-*   **Input:** A viewset $V = \{I_i\}_{i=1}^N$ of $N$ images and corresponding camera parameters $\{\pi_i\}_{i=1}^N$ [S2].
+-*   **Output:** A 3D representation $\theta$ (typically a triplane), which is used to render novel view images $\hat{I} = R(\theta, \pi)$ [S2].
++*   **Input:** A set of $N$ RGB images $I_i$ and their corresponding camera parameters (intrinsics and extrinsics) $\pi_i$ [S2].
++*   **Output:** A 3D representation $\theta$ (typically a triplane or Gaussian map) which can be rendered into novel views $\hat{I}$ [S2].
+ 
+-**Data Structures:**
+-*   **Triplane:** A 3D representation consisting of three 2D feature planes oriented along the XY, YZ, and XZ axes [S2].
+-*   **Splatter Layer:** A component that lifts 2D image features into the 3D triplane representation $\tilde{\theta}$ [S2].
++**Data Structures and Layout:**
++The model processes tokens derived from the input images.
++1.  **Tokenization:** For each view, pixel-wise features are extracted. In the standard implementation with Plücker coordinates, the input tensor per view is $X_{in} = [I_i, P_i] \in \mathbb{R}^{H \times W \times 9}$, where $P_i = [o, o \times d]$ are Plücker coordinates [G].
++2.  **Patchification:** Spatial dimensions are reduced by a factor $p=8$ via convolution, yielding tokens $X_{patch} \in \mathbb{R}^{B, N, H/p, W/p, d}$ with $d=1024$ [G].
++3.  **Transformer Backbone:** Tokens are flattened to sequence length $L = N \cdot (H/p) \cdot (W/p)$ and processed by 24 transformer layers [G].
++4.  **Unpatchification:** Output tokens are upsampled to full resolution, producing 12 channels per pixel for Gaussian attributes (Distance, RGB, Scale, Rotation, Opacity) [G].
+ 
+-**Steps:**
+-1.  **Feature Extraction:** Extract a pixel-wise feature map $\mathbf{v} = \psi(I_i)$ from each image $I_i$ in the input viewset [S2].
+-2.  **Lifting (Splatter):** Lift the 2D feature maps into a 3D representation $\tilde{\theta}$ using the Splatter component [S2].
+-3.  **Transformer Processing:** Input $\tilde{\theta}$ into the large-scale model $\Phi$ (a series of transformer blocks) to output the final 3D representations $\theta = \Phi_\theta(\tilde{\theta})$ [S2].
+-    *   The Splatter layer is inserted every 3 transformer blocks (i.e., 5 blocks in total), splatting source view features into a new triplane and taking previous block outputs as prior shape encoding [S2].
+-4.  **Rendering:** Output novel view images $\hat{I} = R(\theta, \pi)$ from $\theta$ using the Renderer [S2].
+-5.  **Training:** Train the model by minimizing the loss $L$ between the novel rendered image and the corresponding ground truth $I$ [S2].
++**Numbered Steps:**
++1.  **Feature Extraction:** Extract a pixel-wise feature map $\mathbf{v}=\psi(I_i)$ from each image $I_i$ in the input viewset [S2].
++2.  **Lifting (Splatter):** Lift the 2D feature maps into an initial 3D representation $\tilde{\theta}$ using a "Splatter" layer. This layer splats source view features into a new triplane, taking previous block outputs as prior shape encoding [S2].
++3.  **Transformer Encoding:** Input $\tilde{\theta}$ into the transformer model $\Phi$. The Splatter layer is inserted every 3 transformer blocks (i.e., 5 blocks in total) to refine the 3D representation [S2].
++4.  **Output Generation:** The model outputs the final 3D representation $\theta=\Phi_\theta(\tilde{\theta})$ [S2].
++5.  **Rendering:** Output novel view images $\hat{I} = R(\theta, \pi)$ from $\theta$ using a Renderer [S2].
++
++**Parameterization:**
++Raw network outputs are transformed to ensure valid physical ranges [G]:
++$$ w = \sigma(t) $$
++$$ xyz = o + d \cdot (near \cdot (1 - w) + far \cdot w) $$
++$$ \mathrm{scale} = \min \{\exp (\mathbf {G}_\mathrm {scale} - 2.3), 0.3\} $$
++$$ \mathrm{rotation} = \frac{\mathbf {G}_\mathrm {rotation}}{\|\mathbf {G}_\mathrm {rotation}\|_2} $$
++$$ \mathrm{opacity} = \sigma (\mathbf {G}_{\mathrm {opacity}} - 2.0) $$
++where $\sigma$ is the sigmoid function, and $near$/$far$ are depth bounds [G].
+ 
+ **Pseudocode:**
+@@ -28,10 +38,4 @@
+ 
+ def transformer_reconstruction(images: torch.Tensor, rays_o: torch.Tensor, rays_d: torch.Tensor, near: float, far: float) -> dict:
+-    """
+-    Feed-forward reconstruction workflow for 3DGS.
+-    images: [B, N, H, W, 3]
+-    rays_o: [B, N, H, W, 3]
+-    rays_d: [B, N, H, W, 3]
+-    """
+     # 1. Tokenize: concatenate RGB with Plücker coordinates (origin, cross(origin, dir))
+     cross = torch.cross(rays_o, rays_d, dim=-1)
+@@ -51,8 +55,9 @@
+ 
+     # 4. Transformer encoding (24 Pre-LN blocks, MHA 16 heads, MLP 4096)
++    # Splatter layers are inserted every 3 blocks (5 blocks total) [S2]
+     mha = torch.nn.MultiheadAttention(1024, 16, batch_first=True)
+     mlp1 = torch.nn.Linear(1024, 4096)
+     mlp2 = torch.nn.Linear(4096, 1024)
+-    for _ in range(24):
++    for i in range(24):
+         x_norm = F.layer_norm(x, x.shape[-1:])
+         attn_out, _ = mha(x_norm, x_norm, x_norm)
+@@ -60,4 +65,7 @@
+         x_mlp = F.layer_norm(x, x.shape[-1:])
+         x = x + mlp2(F.gelu(mlp1(x_mlp)))
++        # Insert Splatter layer every 3 blocks [S2]
++        if (i + 1) % 3 == 0:
++            x = splatter_layer(x, rays_o, rays_d, near, far) # [G]
+ 
+     # 5. Reshape back -> [B, N, H/8, W/8, 1024]
+@@ -82,11 +90,8 @@
+ ```
+ 
+-**Parameters:**
+-*   **Loss:** The model can be trained with image-level losses on high-resolution renders, enabled by the memory efficiency of the Renderer [S2].
+-*   **Optimization:** LPIPS optimization is enabled without the added complexity of deferred backpropagation used in the original LRM implementation [S2].
+-
+ **Edge Cases and Pitfalls:**
+-*   The original LRM implementation used deferred backpropagation for optimization, which added complexity [S2].
+-*   The model is trained on large-scale datasets like Objaverse and Objaverse-XL [S1, unofficial].
++*   **Precision:** The use of Plücker coordinates avoids positional embeddings but requires accurate camera parameters [G].
++*   **Boundaries:** Depth bounds $near$ and $far$ must be set appropriately to avoid artifacts in the parameterization of $xyz$ [G].
++*   **Scale Clamping:** The scale is clamped to a maximum of 0.3 to prevent overly large Gaussians [G].
+ 
+ ## Subtopics
+@@ -96,14 +101,14 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Single forward pass from $N$ images to 3D representation, enabling real-time or near-real-time reconstruction compared to iterative optimization methods [S1, unofficial].
+-*   **Memory Complexity:** The memory efficiency of the Renderer allows rendering high-resolution images in a differentiable way [S2].
+-*   **Performance:** Outperforms baseline ViewFormer in amortized 3D reconstruction on CO3Dv2 [S2].
+-*   **Strengths:** Versatile pipeline for 3D reconstruction and generation; integrates well with diffusion-based 3D generators [S2].
+-*   **Limitations:** Not given in the sources.
+-*   **When to use:** When fast, feedforward 3D reconstruction from single or multi-view images is required, and a triplane representation is suitable for the downstream task [S1, unofficial][S2].
+-*   **When not to use:** When direct Gaussian primitives are needed for faster rendering without a separate decoding step (use GS-LRM instead) [S1, unofficial].
++*   **Time Complexity:** Single forward pass through the transformer, making it significantly faster than iterative NeRF or Gaussian Splatting optimization methods [S1, unofficial].
++*   **Memory Complexity:** Depends on the transformer size (24 layers, 1024 hidden dim) and input resolution [G].
++*   **Performance:** Trained on large-scale datasets like Objaverse and Objaverse-XL [S1, unofficial]. When combined with Lightplane components, it achieves high-quality reconstruction with little additional computational overhead [S2].
++*   **Strengths:** Fast, feedforward inference; supports multi-view inputs; scalable to large datasets [S1, unofficial][S2].
++*   **Limitations:** Quality may be lower than iterative methods for complex scenes; requires large training data [S1, unofficial].
++*   **When to use:** When fast, amortized 3D reconstruction from images is required [S1, unofficial].
++*   **When not to use:** When per-scene optimization is feasible and higher fidelity is needed [S1, unofficial].
+ 
+ ## Background
+-LRM was published at ICLR 2024 [S3, unofficial]. The original work is attributed to Adobe (2023) [S1, unofficial]. It represents a phase transition in 3D neural rendering from per-scene optimization to feedforward prediction [S1, unofficial]. It was trained on large-scale datasets including Objaverse and Objaverse-XL [S1, unofficial]. The model has been extended with components like Lightplane (Renderer and Splatter) to improve reconstruction results with little additional computation and memory cost [S2].
++LRM was introduced by Adobe in 2023 and published at ICLR 2024 [S1, S3, unofficial]. It represents a shift from per-scene optimization to feedforward 3D reconstruction, leveraging large-scale datasets like Objaverse and Objaverse-XL for training [S1, unofficial]. The model was later enhanced with Lightplane components (Renderer and Splatter) to improve reconstruction results and enable LPIPS optimization without deferred backpropagation [S2].
+ 
+ ## Sources

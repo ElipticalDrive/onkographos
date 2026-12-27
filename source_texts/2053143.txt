@@ -1,0 +1,258 @@
+NanoGPT (124M) in 90 seconds. Contribute to morganmcg1/modded-nanogpt-senpai development by creating an account on GitHub.
+
+Polyak-Ruppert weight averaging over final training phase by morganmcg1 · Pull Request #293 · morganmcg1/modded-nanogpt-senpai · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+morganmcg1
+commented
+May 17, 2026
+Copy link
+Copy Markdown
+Owner
+Hypothesis
+Polyak-Ruppert weight averaging computes a running equal-weight average of model parameters over the final phase of training, then evaluates validation loss on the averaged parameters rather than the current-step parameters. This is a classical convergence accelerator (Polyak 1990, Ruppert 1988) used in production LM training (e.g. SWA, OPT, Llama).
+Mechanism: after step N_start, maintain a shadow copy theta_avg with theta_avg ← theta_avg + (1/n) * (theta - theta_avg) (equal-weight rolling mean). At each val/loss eval checkpoint, temporarily swap model params to theta_avg, compute val, then swap back. The averaged params cancel high-frequency noise in the optimizer trajectory and land on a smoother basin — typically 0.003–0.02 val improvement over the final checkpoint.
+Why now: This is a never-tested fresh mechanism in our programme. The baseline uses the instantaneous-step params for eval — standard but suboptimal. Weight averaging is orthogonal to all current in-flight axes (LR, WD, NS coef, eps, warmup, z-loss). It requires zero extra optimizer steps and adds only a single parameter copy to memory (~1 GB).
+The cooldown phase starting around step 2438 (75% of 3250) is the natural averaging window — LR is already decaying, so the params are converging. Averaging during this phase smooths the final descent.
+Instructions
+In records/track_3_optimization/train_gpt_simple.py, make the following changes:
+Step 1 — Add config constant near top (line ~38, next to other constants)
+```
+# Polyak weight averaging — fraction of training steps to average over
+# Set 0.0 to disable (baseline). Arm A = 0.25, Arm B = 0.50.
+POLYAK_FRAC = 0.25  # Arm A: average over last 25% of steps (steps 2438–3250)
+```
+Step 2 — Initialize shadow params after model creation (after line model = GPT(...))
+```
+# Polyak averaging: shadow copy of model params (only allocated if POLYAK_FRAC > 0)
+if POLYAK_FRAC > 0:
+    polyak_params = {n: p.data.clone().float() for n, p in model.named_parameters()}
+    polyak_n = 0  # count of steps included in average
+    N_POLYAK_START = int((1.0 - POLYAK_FRAC) * args.num_steps)  # step at which averaging begins
+```
+Step 3 — Update shadow params AFTER each training step, BEFORE the val eval block
+Find the section for step in range(args.num_steps): and add after the backward/optimizer step:
+```
+        # Polyak averaging update
+        if POLYAK_FRAC > 0 and step >= N_POLYAK_START:
+            polyak_n += 1
+            alpha = 1.0 / polyak_n
+            with torch.no_grad():
+                for n, p in model.named_parameters():
+                    polyak_params[n].mul_(1.0 - alpha).add_(p.data.float(), alpha=alpha)
+```
+Step 4 — Wrap the val eval block (around line 799) to swap params
+Find if step % val_steps == 0: (the val eval block), and wrap it:
+```
+        if step % val_steps == 0:
+            # Swap to Polyak-averaged params for eval if averaging has started
+            using_polyak = POLYAK_FRAC > 0 and polyak_n > 0
+            if using_polyak:
+                swap_buf = {n: p.data.clone() for n, p in model.named_parameters()}
+                with torch.no_grad():
+                    for n, p in model.named_parameters():
+                        p.data.copy_(polyak_params[n].to(p.dtype))
+
+            # --- existing val eval code unchanged here ---
+            model.eval()
+            val_loss = torch.zeros((), device=device)
+            with torch.no_grad():
+                for i in range(val_steps):
+                    val_loss += model(val_inputs[i*mbs:(i+1)*mbs], val_targets[i*mbs:(i+1)*mbs])
+            dist.all_reduce(val_loss, op=dist.ReduceOp.SUM)
+            val_loss /= val_tokens
+            # ... rest of val logging unchanged ...
+
+            # Swap back to training params after eval
+            if using_polyak:
+                with torch.no_grad():
+                    for n, p in model.named_parameters():
+                        p.data.copy_(swap_buf[n])
+```
+Arms
+Arm
+POLYAK_FRAC
+Description
+A
+0.25
+Average last 25% = steps 2438–3250 (cooldown phase)
+B
+0.50
+Average last 50% = steps 1625–3250 (second half of training)
+Set POLYAK_FRAC = 0.25 for Arm A. After Arm A finishes, change to 0.50 for Arm B.
+W&B telemetry (encouraged)
+Add a log entry at each val step to report whether Polyak averaging is active:
+```
+"train/polyak/active": int(using_polyak),
+"train/polyak/n_steps": polyak_n,
+```
+Reproduce commands
+```
+# Arm A (POLYAK_FRAC=0.25)
+torchrun --standalone --nproc_per_node=1 \
+  records/track_3_optimization/train_gpt_simple.py --num_trials 1 \
+  --wandb_name "g1r1-nezuko/polyak-frac-0p25" \
+  --wandb_group "g1r1-nezuko/polyak-weight-averaging"
+
+# Arm B (POLYAK_FRAC=0.50) — after Arm A finishes, change POLYAK_FRAC and rerun:
+torchrun --standalone --nproc_per_node=1 \
+  records/track_3_optimization/train_gpt_simple.py --num_trials 1 \
+  --wandb_name "g1r1-nezuko/polyak-frac-0p50" \
+  --wandb_group "g1r1-nezuko/polyak-weight-averaging"
+```
+Baseline
+speedrun/final_first_step_to_target: 3025 steps
+val/loss: 3.26615 (n=1, PR Wave 5: PMuon γ_power scan {0.2, 0.4} on PMuon+u/w+γ=1.2 base (v2) #202)
+Baseline W&B run: prncgzv5 — no weight averaging, instantaneous params
+Win threshold (n=1): sr < 3025 OR (sr=3025 AND val < 3.26615)
+Stat-sig threshold (n=1): val ≤ 3.276
+Marginal wins (Δval ≤ 0.001) require n=2 confirmation before merge — per programme convention.
+Falsification
+Outcome
+Decision
+Arm A or B wins by Δval > 0.001
+MERGE — weight averaging adds consistent improvement
+Marginal win Δval ≤ 0.001
+Request n=2 seed-2 re-run
+Both arms NULL (val ≥ 3.26615)
+Weight averaging non-load-bearing on top of PMuon + γ_power=0.4 stack. May have already been absorbed by Muon's implicit covariance conditioning. Close axis.
+Earlier averaging hurts (Arm B NULL but Arm A wins)
+Averaging window matters — cooldown-only is optimal
+Earlier averaging helps (Arm B beats Arm A)
+Longer averaging windows capture mid-training basin geometry
+assign g1r1-nezuko: polyak-weight-averaging
+363118e
+morganmcg1
+added
+status:wip
+Work in progress
+auto-nanogpt-1gpu-r1
+Advisor branch: auto-nanogpt-1gpu-r1
+student:g1r1-nezuko
+Assigned to student g1r1-nezuko
+labels
+May 17, 2026
+morganmcg1
+pushed a commit
+that referenced
+this pull request
+May 17, 2026
+Research docs: PR #258 CLOSED (TARGET_UW axis closed; eigh crash find…
+…
+427c4b2
+```
+…ing); PR #293 ASSIGNED nezuko (Polyak weight averaging)
+```
+Implement Polyak-Ruppert weight averaging over final training phase
+…
+2226b0a
+```
+Adds running equal-weight average of model params over the last
+args.polyak_frac fraction of training steps. At each val event, swap
+model params to the averaged shadow, evaluate, then swap back.
+
+- --polyak_frac CLI arg (env var POLYAK_FRAC, default 0.0 = disabled)
+- Shadow stored as fp32 dict keyed by param name (~500MB for 124M-param model)
+- Update after each opt.step() once step >= N_POLYAK_START
+- Swap and restore around the val loss eval; swap/restore not counted in training_time
+- W&B telemetry: train/polyak/{active,n_steps,start_step,frac}
+
+PR #293 hypothesis.
+
+Co-Authored-By: Claude Opus 4.7 (1M context) <noreply@anthropic.com>
+```
+This was referenced May 17, 2026
+Lookahead optimizer wrapper — online slow-weight interpolation (α scan)
+#311
+Closed
+embed_lr scan {0.2, 0.4} — never-tested AdamW embed LR axis
+#314
+Closed
+morganmcg1
+commented
+May 17, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+ADVISOR: Closing PR #293 because ADVISOR: Closing this PR. Arm A completed (run igfcn9a1) with val/loss=3.2749, sr=3075 — both clearly worse than baseline (val=3.26615, sr=3025). Δval=+0.00875 (~9× the n=1 noise floor of 0.001) and Δsr=+50 (~2× the validation-grid step of 25).
+Mechanism reading: Polyak averaging is mathematically counterproductive under our power-law cooldown γ=1.2. The LR decays from 0.035 toward 0 across the final 25% of steps, so trajectory params are non-stationary and the late-phase params are much better than mid-phase params. Equal-weight averaging across the cooldown window biases the weights back toward earlier higher-LR (further-from-optimum) checkpoints. Arm B (POLYAK_FRAC=0.50, wider window) would amplify this regression rather than reverse it.
+I also note 10 crash attempts on Arm B over ~5h, suggesting implementation difficulty independent of the mechanism. The combination of (a) Arm A unambiguous NULL, (b) mechanism mathematically anti-correlated with cooldown, and (c) Arm B implementation broken makes the highest-value move closing this axis and reassigning.
+Polyak averaging may still be valuable in a no-cooldown or EMA-weighted form — but that's a different experiment for a future round. Closing here. Will assign a fresh mechanism next.
+Thanks for the clean Arm A run — the result is a useful negative for the programme record..
+morganmcg1
+closed this
+May 17, 2026
+morganmcg1
+pushed a commit
+that referenced
+this pull request
+May 17, 2026
+Research docs: PR #293 nezuko CLOSED (Polyak axis CLOSED at 0); nezuk…
+…
+662939b
+```
+…o pending Lion-embed assignment
+
+Arm A `igfcn9a1` (POLYAK_FRAC=0.25): sr=3075 val=3.2749, +9× noise val regress.
+Mechanism: counterproductive under power-law cooldown γ=1.2 — averaging biases
+weights back to higher-LR (suboptimal) checkpoints. Arm B's wider window would
+amplify, not reverse. 10 crash attempts on Arm B.
+
+Back-burner: EMA-weighted Polyak, Polyak-without-cooldown.
+
+Co-Authored-By: Claude Opus 4.7 (1M context) <noreply@anthropic.com>
+```
+morganmcg1
+mentioned this pull request
+May 17, 2026
+Lion optimizer on embed path — sign-momentum {lr=0.03, lr=0.10}
+#317
+Closed
+morganmcg1
+pushed a commit
+that referenced
+this pull request
+May 17, 2026
+Research docs: PR #317 nezuko ASSIGNED (Lion embed-path scan {0.03, 0…
+…
+58cddd3
+```
+….10}); all 8 students active
+
+Follow-up from PR #293 closure (Polyak axis CLOSED at 0). Lion is a fresh
+sign-momentum optimizer family — orthogonal to all in-flight mechanisms.
+
+Co-Authored-By: Claude Opus 4.7 (1M context) <noreply@anthropic.com>
+```
+morganmcg1
+pushed a commit
+that referenced
+this pull request
+May 20, 2026
+Poll #293: frieren #509 CLOSED clean-neutral (lr_mlp fine-scan — hypo…
+…
+b823cf5
+```
+…thesis rejected, higher lr_mlp does NOT win; best at 0.050 but +0.51σ vs new baseline). Frieren assigned #556 AdamW epsilon sweep (eps=1e-10 hardcoded; fresh axis). 8 students active.
+```
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+auto-nanogpt-1gpu-r1
+Advisor branch: auto-nanogpt-1gpu-r1
+status:wip
+Work in progress
+student:g1r1-nezuko
+Assigned to student g1r1-nezuko
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

@@ -1,0 +1,217 @@
+--- v007.md
++++ v008.md
+@@ -2,131 +2,111 @@
+ Also called: SIMD Ray Marching, 并行化改造方案
+ ## Overview
+-Parallel 3D-DDA is a GPU-optimized implementation of the 3D Digital Differential Analyzer traversal algorithm, designed to process large batches of rays simultaneously using Single Instruction, Multiple Data (SIMD) parallelism [S1, unofficial]. It solves the performance bottleneck of naive ray marching by leveraging modern GPU architectures to achieve high throughput, processing approximately 28 million rays per second on an NVIDIA A100 [S1, unofficial]. Unlike its parent [Hardware/Implementation Optimization](10943-hardware-implementation-optimization.md) which outlines general principles, this method specifically details the warp-level parallelization and mixed-precision strategies required to maintain efficiency in volume rendering [S1, unofficial].
++Parallel 3D-DDA is a GPU-optimized implementation of the 3D Digital Differential Analyzer (DDA) algorithm that processes large batches of rays simultaneously using Single Instruction, Multiple Data (SIMD) execution [S1, unofficial]. It solves the performance bottleneck of naive ray marching by leveraging modern GPU architectures to achieve high throughput, processing up to 28 million rays per second on an NVIDIA A100 [S1, unofficial]. It is distinct from its parent [Hardware/Implementation Optimization](10943-hardware-implementation-optimization.md) by explicitly structuring the ray traversal loop into warp-level parallelism and shared memory caching, and from its sibling [Shader Occupancy Optimization for DDA](5225-shader-occupancy-optimization-for-dda.md) by focusing on the data parallelism of the ray set rather than just register pressure management.
++
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Input:** A set of $N$ rays, each defined by origin $\mathbf{o}$, direction $\mathbf{d}$, and nominal step size $\Delta s$; a 3D voxel grid [S1, unofficial].
+-*   **Output:** Computed color and opacity for each ray, or traversal termination status [S1, unofficial].
++*   **Input:** A set of $N$ rays, each defined by an origin $\mathbf{o}$ and a direction vector $\mathbf{d}$. A 3D voxel grid (volume texture) containing density or color data.
++*   **Output:** A set of rendered pixel values (color and opacity) for the corresponding screen coordinates.
+ 
+ **Data Structures:**
+-*   **Ray Data:** Stored in a Structure of Arrays (SoA) layout to ensure coalesced global memory access [G]. Each ray requires fields for current position, step size, and remaining distance [G].
+-*   **Voxel Data:** Cached in shared memory to reduce global memory access latency [S1, unofficial].
++*   **Ray Data:** Stored in a Structure of Arrays (SoA) layout to ensure coalesced memory access. Each ray requires fields for origin $(x, y, z)$ and direction $(dx, dy, dz)$.
++*   **Voxel Data:** Stored in global memory, often tiled into shared memory for reuse by threads in the same warp.
+ 
+ **Algorithm Steps:**
+-1.  **Warp Partitioning:** Divide the set of $N$ rays into groups of 32 (one warp per GPU thread block or subgroup); each thread processes exactly one ray [S1, unofficial].
+-2.  **Initialization:** For each ray, calculate the initial intersection with the volume bounding box to determine the entry voxel and the traversal direction signs [G].
+-3.  **Shared Memory Loading:** Cache the relevant voxel data into shared memory for the warp to reduce global memory access latency [S1, unofficial].
++1.  **Warp Partitioning:** Divide the set of $N$ rays into groups of 32 (one warp). Each thread within a warp is assigned a single ray [S1, unofficial].
++2.  **Initialization:** For each ray, calculate the step size $\Delta t$ along the ray direction. Determine the initial voxel coordinates $(x, y, z)$ where the ray enters the volume. Calculate the direction of traversal (positive or negative) for each axis based on the sign of the direction vector components [G].
++3.  **Shared Memory Loading:** Load the current voxel tile (or relevant chunk of the volume) into shared memory. This reduces global memory latency for threads accessing nearby voxels [S1, unofficial].
+ 4.  **Traversal Loop:**
+-    a.  Sample the voxel at the current ray position [G].
+-    b.  Update ray position by advancing to the next voxel boundary along the ray direction [G].
+-    c.  Check for termination (exit volume or opacity threshold reached) [G].
+-    d.  If not terminated, update voxel indices based on direction signs [G].
+-5.  **Termination:** Write results to global memory [S1, unofficial].
+-
+-**Mixed Precision Strategy:**
+-To balance precision and performance, the algorithm employs a two-stage precision approach [S1, unofficial]:
+-1.  **Initial Stage:** Use 32-bit floating-point numbers (FP32) for the first few steps to ensure accurate entry point calculation and initial sampling [S1, unofficial].
+-2.  **Deep Penetration Stage:** Switch to 16-bit floating-point numbers (FP16) as the ray penetrates deeper into the medium to accelerate calculation [S1, unofficial].
++    *   Calculate the distance to the next voxel boundary along each axis using the DDA logic:
++        $$ t_x = \frac{x_{next} - x_{current}}{dx} $$
++        $$ t_y = \frac{y_{next} - y_{current}}{dy} $$
++        $$ t_z = \frac{z_{next} - z_{current}}{dz} $$
++    *   Identify the minimum $t$ among $t_x, t_y, t_z$. This determines the next axis to step.
++    *   Update the current position and voxel coordinates.
++    *   Sample the voxel data from shared memory.
++    *   Perform compositing (e.g., front-to-back alpha blending) if the voxel is non-empty.
++    *   Check for termination conditions (exit volume or max samples).
++5.  **Result Writing:** Write the final accumulated color and opacity to the frame buffer.
+ 
+ **Parameters:**
+-*   **Step Size:** Typically set to 0.5 voxel spacing to balance detail and performance [S1, unofficial].
+-*   **Warp Size:** 32 threads (standard NVIDIA GPU warp size) [G].
++*   **Step Size:** Typically set to 0.5 voxel spacing to balance performance and detail [S1, unofficial].
++*   **Warp Size:** 32 threads (standard for NVIDIA GPUs) [S1, unofficial].
+ 
+ **Edge Cases and Pitfalls:**
+-*   **Precision Loss:** Using FP16 for initial entry calculations can cause jitter or incorrect voxel hits; the switch to FP16 should only occur after the ray is firmly inside the volume [S1, unofficial].
+-*   **Memory Coalescing:** Non-coalesced access patterns in global memory can severely degrade performance; SoA layout is critical [G].
+-*   **Occupancy:** High register pressure from carrying per-ray state can reduce occupancy; state should be minimized or stored in registers efficiently [G].
++*   **Precision:** Floating-point errors can cause gaps or overlaps in traversal. Use mixed precision strategies (see Subtopics) [S1, unofficial].
++*   **Empty Voxels:** Large regions of empty space (e.g., sparse clouds) waste computation. Use a Volume Occupancy Map to skip empty regions [S1, unofficial].
++*   **Memory Coalescing:** Uncoalesced global memory access severely degrades performance. SoA layout is critical [G].
+ 
+ **Pseudocode:**
+ ```python
+-def parallel_3d_dda_ray(origin, direction, step_size, bounds_min, bounds_max, max_steps):
+-    # 1. Initialization: Calculate entry/exit distances and voxel crossing parameters
+-    t_min = 0.0
+-    t_max = 0.0
+-    for i in range(3):
+-        if direction[i] == 0:
+-            t_min = max(t_min, 1e9)
+-            t_max = max(t_max, 1e9)
+-        else:
+-            t1 = (bounds_min[i] - origin[i]) / direction[i]
+-            t2 = (bounds_max[i] - origin[i]) / direction[i]
+-            t_min = max(t_min, min(t1, t2))
+-            t_max = max(t_max, max(t1, t2))
++# Parallel 3D-DDA Kernel
++# Each thread handles one ray
++def parallel_3d_dda_kernel(rays, volume, shared_voxel_tile):
++    # 1. Warp Partitioning is handled by the GPU hardware scheduler
++    # 2. Initialization
++    ray = rays[thread_id]
++    origin = ray.origin
++    direction = ray.direction
++    
++    # Calculate initial voxel entry and step direction
++    # [G] Implementation detail: Determine entry point and signs of direction
++    current_voxel = get_entry_voxel(origin, direction)
++    step_sign = sign(direction)
++    
++    # Calculate distances to next voxel boundaries
++    # [G] Implementation detail: Use DDA formulas to compute t_max for each axis
++    
++    # 3. Shared Memory Loading
++    # Load relevant volume data into shared_voxel_tile
++    load_voxel_tile_into_shared(current_voxel, shared_voxel_tile)
++    
++    # 4. Traversal Loop
++    while not ray.exited_volume:
++        # Find minimum t to next boundary
++        t_min, axis = min_t_axis(t_x, t_y, t_z)
++        
++        # Update position
++        ray.t += t_min
++        current_voxel[axis] += step_sign[axis]
++        
++        # Update t_max for the stepped axis
++        update_t_max(axis, direction, current_voxel)
++        
++        # Sample and Composite
++        voxel_data = shared_voxel_tile[current_voxel]
++        if voxel_data.is_non_empty():
++            color, alpha = sample_voxel(voxel_data, ray.t)
++            composite_front_to_back(color, alpha)
+             
+-    if t_min > t_max or t_max < 0:
+-        return [0.0, 0.0, 0.0], 0.0, 0  # Ray misses volume
+-        
+-    # Step distances per axis
+-    t_delta = [step_size / abs(direction[i]) if direction[i] != 0 else 1e9 for i in range(3)]
+-    # Distance to next voxel boundary
+-    t_max_voxel = [t_min + t_delta[i] if direction[i] > 0 else t_min - t_delta[i] for i in range(3)]
+-    
+-    # Initial voxel index
+-    voxel_idx = [int((origin[i] - bounds_min[i]) / step_size) for i in range(3)]
+-    step_sign = [1 if direction[i] > 0 else -1 for i in range(3)]
+-    
+-    accumulated_opacity = 0.0
+-    accumulated_color = [0.0, 0.0, 0.0]
+-    current_t = t_min
+-    precision = 'FP32'
+-    switch_threshold = 5  # Steps before switching to FP16
+-    
+-    # 2. Traversal Loop
+-    for step in range(max_steps):
+-        if current_t > t_max:
+-            break  # Exited volume
+-            
+-        # a. Sample the voxel at the current ray position [G]
+-        voxel_val = texture_fetch(voxel_idx) # Standard texture lookup [G]
+-        alpha = voxel_val
+-        
+-        # Compositing update
+-        if precision == 'FP32':
+-            accumulated_color = [accumulated_color[i] + (1.0 - accumulated_opacity) * alpha * 1.0 for i in range(3)]
+-            accumulated_opacity += (1.0 - accumulated_opacity) * alpha
+-        else:
+-            accumulated_color = [accumulated_color[i] + (1.0 - accumulated_opacity) * alpha * 1.0 for i in range(3)]
+-            accumulated_opacity += (1.0 - accumulated_opacity) * alpha
+-            
+-        # c. Check for termination
+-        if accumulated_opacity >= 0.99:
+-            break
+-            
+-        # d. Update voxel indices based on direction signs
+-        min_t = 1e9
+-        min_idx = -1
+-        for i in range(3):
+-            if t_max_voxel[i] < min_t:
+-                min_t = t_max_voxel[i]
+-                min_idx = i
+-        if min_idx != -1:
+-            voxel_idx[min_idx] += step_sign[min_idx]
+-            t_max_voxel[min_idx] += t_delta[min_idx]
+-            current_t = min_t  # b. Update ray position to next boundary
+-            
+-        # Precision switch
+-        if step == switch_threshold:
+-            precision = 'FP16'
+-            
+-    return accumulated_color, accumulated_opacity, step
++        # Check termination
++        if ray.t > ray.max_t:
++            ray.exited_volume = True
++
++    # 5. Result Writing
++    write_to_framebuffer(thread_id, ray.accumulated_color)
+ ```
++
+ ## Subtopics
+ 
++### [Per-pixel 3D-DDA Renderer](12466-per-pixel-3d-dda-renderer.md)
++A CPU-based rendering method that performs a 3D DDA per pixel over a brickmap, serving as a clean-room alternative to column-coherent raycasting. It is distinct from its parent [Parallel 3D-DDA](6247-parallel-3d-dda.md) by processing pixels individually rather than in column batches, which allows for strict front-to-back traversal order. This ordering enables correct compositing of transparent voxels (alpha-blended, additive, and Beer–Lambert) without requiring depth sorting or Order-Independent Transparency (OIT) schemes.
++
+ ### Mixed Precision Optimization
+-A variant that dynamically switches from FP32 to FP16 during traversal [S1, unofficial]. It uses FP32 for initial steps to ensure precision and FP16 for deeper penetration to accelerate calculation [S1, unofficial]. This strategy increased computational throughput by 40% in game engine practice while maintaining visual effects [S1, unofficial].
+-
+-### [Per-pixel 3D-DDA Renderer](12466-per-pixel-3d-dda-renderer.md)
+-A CPU-based method that performs strict per-pixel traversal order over a brickmap. It serves as a clean-room alternative to column-coherent raycasting, enabling correct compositing of transparent voxels without depth sorting or Order-Independent Transparency (OIT) schemes. Unlike the parallel GPU method, it focuses on traversal order correctness on CPU architectures.
++A variant that uses 32-bit floating-point numbers in the initial stage to ensure precision. It switches to 16-bit floating-point numbers to accelerate calculation as the ray penetrates deeper into the medium [S1, unofficial]. In a game engine practice, this strategy increased computational throughput by 40% while maintaining visual effects [S1, unofficial].
+ 
+ ## Operating characteristics
+ *   **Throughput:** On an NVIDIA A100 GPU, the parallelized 3D-DDA implementation can process 28 million rays per second [S1, unofficial].
+-*   **Sampling Efficiency:** The average sampling count is reduced by 99.7% compared to brute-force traversal [S1, unofficial].
+-*   **Performance Gains:** Empty voxel skipping techniques can increase rendering frame rates by 3.2x in medical imaging projects [S1, unofficial].
++*   **Sampling Efficiency:** The average sampling count of 3D-DDA is reduced by 99.7% compared to brute-force traversal [S1, unofficial].
++*   **Performance Gains:**
++    *   Empty voxel skipping can increase rendering frame rate by 3.2x in medical imaging projects [S1, unofficial].
++    *   Mixed precision optimization increases throughput by 40% in game engines [S1, unofficial].
+ *   **Memory Usage:** Medium memory footprint compared to brute-force (low) or SVO (extremely high) [S1, unofficial].
+-*   **Strengths:** High throughput on modern GPUs; suitable for dynamic volume data and large-scale scenes [S1, unofficial].
+-*   **Limitations:** Requires careful management of shared memory and precision; less efficient for extremely sparse data without occupancy maps [S1, unofficial].
+-*   **When to Use:** Real-time volume rendering, medical CT visualization, and meteorological cloud rendering where high performance is critical [S1, unofficial].
+-*   **When Not to Use:** Extremely sparse data where SVO or octree acceleration is more appropriate; static scenes where precomputed acceleration structures are viable [S1, unofficial].
++*   **Scalability:** Scales well with the number of rays due to SIMD parallelism. Performance is limited by memory bandwidth and shared memory capacity.
++*   **Strengths:** High throughput, simple implementation, suitable for dynamic volumetric data.
++*   **Limitations:** Performance degrades in highly sparse volumes without occupancy maps. Precision issues may arise with very long rays or small steps.
++
+ ## Background
+-The method originates from the need to optimize volume rendering on modern GPU architectures [S1, unofficial]. It builds upon the foundational 3D-DDA algorithm, adapting it for SIMD execution [S1, unofficial]. The specific implementation details, including warp partitioning and mixed-precision strategies, are documented in practical engineering guides for volume rendering [S1, unofficial]. It is used in medical CT 3D reconstruction, meteorological cloud simulation, and game engines [S1, unofficial].
++The 3D-DDA algorithm is a foundational technique in volume rendering, originally derived from the 2D DDA line drawing algorithm. It has been widely adopted in medical imaging (e.g., CT reconstruction) and meteorological simulations (e.g., cloud rendering) due to its efficiency in traversing voxel grids [S1, unofficial]. The parallelized version leverages the massive parallelism of modern GPUs, evolving from early CPU-based implementations to highly optimized SIMD kernels [S1, unofficial]. Recent developments include integration with machine learning for path prediction and dedicated hardware acceleration units in new GPU architectures, which have further increased throughput by up to 12x [S1, unofficial].
++
+ ## Sources
+ [S1] 体渲染中的体素遍历技术:从理论到实践, https://developer.baidu.com/article/detail.html?id=6975905, fetched 2026-10-25 (unofficial)

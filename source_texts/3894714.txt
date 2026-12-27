@@ -1,0 +1,300 @@
+YugabyteDB - the cloud native distributed SQL database for mission-critical applications. - [#33804] DocDB: float16 coordinate storage for vector index chunks by shaharuk-yb · Pull Request #33808 · yugabyte/yugabyte-db
+
+[#33804] DocDB: float16 coordinate storage for vector index chunks by shaharuk-yb · Pull Request #33808 · yugabyte/yugabyte-db · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+shaharuk-yb
+commented
+Sep 8, 2026
+•
+edited by jharveysmith
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Summary
+A DocDB vector index (ybhnsw) stored every served coordinate as float32, so a 768-dimension
+chunk spent 3072 bytes per record on coordinates and a graph traversal read all of them on every
+distance evaluation. At 1M vectors that exceeds what the block cache holds, and the traversal is
+the hot path: it touches thousands of records per query.
+This adds float16 as an on-disk encoding for the coordinates of an immutable chunk, selected per
+index at CREATE INDEX and recorded in the chunk footer. The HNSW graph is still built at full
+float32 precision; only the copy written into the chunk is narrowed.
+coordinate_codec.{h,cc} owns both directions and nothing else narrows coordinates: writer and
+query path must round identically, or a vector stops being at distance zero from itself and the
+graph's neighbour choices stop agreeing with the distances used to search it.
+Index size and memory footprint
+Measured for 1M vectors at 768 dimensions (single-node ef_search=200 run):
+encoding
+record
+index size
+vs float32
+records per fixed cache budget
+float32
+3092 B
+3.19 GB
+1.00x
+1.00x
+float16
+1556 B
+1.65 GB
+0.52x
+1.99x
+A 48% smaller index, and the same block cache keeps ~2x as many vectors resident -- which matters
+more than the disk saving, since a float32 index of this size does not fit a typical cache and the
+traversal is what pays for the misses.
+The saving follows from the record layout alone: 1M records account for 3.09 GB at float32 and
+1.56 GB at float16, leaving ~0.10 GB of neighbour lists and aux entries that do not shrink, and
+1.56 + 0.10 = 1.65 GB is exactly what was measured. That is also why the file ratio is 0.52x
+rather than 0.50x.
+Throughput
+VectorDBBench Performance768D1M (Cohere, cosine), k=100, 30 clients, versus float32 at the
+same ef_search:
+setup
+ef
+recall delta
+throughput
+RF3
+100
++0.14%
++17.0%
+RF3
+200
++0.06%
++12.5%
+RF1
+100
++0.05%
++17.0%
+RF1
+200
+-0.02%
++20.6%
+Recall moves by at most 0.14% in either direction across all four cells, which is what makes the
+encoding safe to consider as a default.
+Throughput gains less than the halved byte count suggests, for two reasons. The *_f16_haswell
+kernels widen each coordinate to fp32 and accumulate there, so halving the bytes does not halve
+the work. And fitting speedup = 1/((1-f) + f/c) gives f ~ 0.3: only about 30% of end-to-end
+query time scales with coordinate bytes at all, the rest being tablet fan-out, fetching LIMIT
+rows per query, neighbour-list reads that no encoding shrinks, and YSQL/RPC overhead. That puts a
+ceiling near 1.43x on what any coordinate encoding can buy here.
+Also in this change
+Two search hot path changes, independent of which encoding an index uses:
+The base layer search resolves a node's unvisited neighbour record addresses as a batch and
+prefetches them before computing any distance, so the two dependent cache misses per visit
+overlap. Both loop shapes call one visit lambda in neighbour order, so results are identical.
+As measured this is neutral, so it is not a claimed gain -- the float32 rows isolate it
+and straddle zero (+4.9%/+2.1% RF3, -3.4%/-4.9% RF1). It is behind a runtime flag so the two
+shapes can be A/B'd in one process.
+cache_query/cache_hit were incremented inside CachedBlock::Take, which a query calls
+thousands of times. Take now reports residency through an out-parameter and SearchCache
+flushes once per search. Totals unchanged.
+BlockCacheMetrics instantiated take_wait_us from the cache_read_us prototype, so that
+metric reported read latency under a second name.
+Flags
+--vector_index_storage_coordinate_type (master, runtime-settable): float32 (default) or
+float16. Read at CREATE INDEX and stamped into the index's catalog entry, so it is fixed for
+that index's life and identical on every replica rather than following each tserver's local
+flags.
+Design doc: architecture/design/docdb-vector-index-narrowed-storage.md
+An int8 encoding with a float16 rerank tier builds on this and is stacked on top of it as a
+separate PR.
+Upgrade/Rollback safety
+Proto change: common.proto adds enum VectorStorageType and
+HnswIndexOptionsPB.storage_type (field 5, default = STORAGE_FLOAT32).
+Upgrade is a no-op unless an operator opts in. The new master flag defaults to float32, so
+a freshly upgraded cluster stamps STORAGE_FLOAT32 (the proto default, which is also the zero
+value) and writes byte-identical version-1 chunk footers. Nothing about an existing index or
+its files changes.
+Rollback is safe while the flag is untouched, and one-way for chunks written after it is set.
+The chunk footer is versioned: float32 emits version 1, float16 version 2. A binary predating
+this change cannot read version 2 -- its FileBlockCache::Load has no version gate and would
+consume the appended storage_kind byte as part of a block offset. So:
+Rolled back with the flag never set: no version-2 chunks exist; nothing to do.
+Rolled back after the flag was set: indexes created while it was set keep their encoding in the
+catalog, and their chunks are unreadable by the older binary. Those indexes must be dropped
+and rebuilt before rolling back. Clearing the flag stops new chunks from using the encoding
+but does not rewrite existing ones.
+Mixed-version window: an older tserver ignores unknown field 5 and would build float32
+chunks for an index whose catalog entry says float16, while an upgraded tserver builds
+float16 chunks for the same index. Every chunk records its own encoding, so a new binary reads
+both correctly and this is not a correctness problem -- but it yields an index with
+mixed-encoding chunks and therefore mixed recall. Do not set the flag until the rolling upgrade
+is complete on every node.
+This change adds a version gate on read (SCHECK on the footer version, plus a ValidateHeader
+self-consistency check on the parsed header, including a range check on the encoding enum so a
+corrupt byte fails the one file rather than aborting the process), so a binary carrying this
+change fails a chunk it cannot interpret with Corruption rather than misreading it.
+Test plan
+Jenkins: all
+New tests:
+coordinate_codec-test -- round-trip error bounds (a relative bound above fp16's smallest
+normal and an absolute one below it), clamping of unrepresentable values and NaN,
+determinism of narrowing, unaligned source and destination buffers.
+hnsw-test -- that the prefetching and serial neighbour loops visit the same blocks and
+return identical results, so the flag cannot change an answer; that a float32 index still
+produces a version-1 footer byte for byte and float16 a version-2 one; that the encoding
+is taken from the file rather than from caller configuration; that a vector used as its own
+query comes back at distance zero; that the header reflects the encoding and records-per-
+block rises as the record shrinks.
+yb_hnsw_storage-test -- iteration and Distance through the VectorIndexIf stack, and
+that re-narrowing what iteration yields is idempotent, so repeated compaction cannot drift
+a vector.
+pg_vector_index-test -- the suite against float16 end-to-end through flush, restart,
+compaction and the query path; that the distance the user sees is unaffected by the storage
+encoding.
+Ran locally, macOS arm64 debug -- all pass: coordinate_codec-test, hnsw-test,
+yb_hnsw_storage-test.
+pg_vector_index-test compiles but does not run on this host: it needs 127.0.0.x loopback
+aliases, which macOS does not configure by default (every case fails at Error binding socket to 127.0.0.2 ... Can't assign requested address). CI is its first execution.
+Benchmarks: VectorDBBench Performance768D1M at RF1 and RF3, ef_search 100 and 200 -- results
+in the Summary and in the design doc.
+This change is
+shaharuk-yb
+mentioned this pull request
+Sep 8, 2026
+[#33804] DocDB: int8 coordinate storage with a float16 rerank tier
+#33809
+Draft
+3 of 4 tasks
+[yugabyte#33804] DocDB: float16 coordinate storage for vector index c…
+…
+30f00ff
+```
+…hunks
+
+Summary:
+A DocDB vector index (`ybhnsw`) stored every served coordinate as float32, so a
+768-dimension chunk spent 3072 bytes per record on coordinates and a graph
+traversal read all of them on every distance evaluation. At 1M vectors that
+exceeds what the block cache holds, and the traversal is the hot path: it
+touches thousands of records per query.
+
+This adds `float16` as an on-disk encoding for the coordinates of an immutable
+chunk, selected per index at CREATE INDEX and recorded in the chunk footer. The
+HNSW graph is still built at full float32 precision; only the copy written into
+the chunk is narrowed, halving the coordinate bytes a distance evaluation
+touches.
+
+`coordinate_codec.{h,cc}` owns both directions and nothing else narrows
+coordinates: writer and query path must round identically, or a vector stops
+being at distance zero from itself and the graph's neighbour choices stop
+agreeing with the distances used to search it.
+
+Measured on VectorDBBench Performance768D1M (Cohere, cosine), k=100, 30
+clients, against float32 at the same ef_search:
+
+  RF3, ef=100:  +17.0% throughput @ +0.14% recall
+  RF3, ef=200:  +12.5% @ +0.06%
+  RF1, ef=100:  +17.0% @ +0.05%
+  RF1, ef=200:  +20.6% @ -0.02%
+
+Recall moves by at most 0.14% in either direction, which is what makes the
+encoding safe to consider as a default.
+
+It also halves what the index costs on disk and in the block cache. Measured
+index size for 1M vectors at 768 dimensions, from a single-node ef_search=200
+run: 3.19 GB at float32 against 1.65 GB at float16, a 48% reduction. The record
+shrinks 3092 -> 1556 bytes, so the same block cache budget keeps 1.99x as many
+vectors resident -- which matters more than the disk saving, since a float32
+index of this size does not fit a typical cache and the traversal is what pays
+for the misses. The file ratio is 0.52x rather than 0.50x only because the graph
+and aux data do not shrink; 1.56 GB of records plus ~0.10 GB of neighbour lists
+is exactly the 1.65 GB measured, so the saving follows from the record layout
+alone. Throughput gains less than the halved
+byte count suggests: the `*_f16_haswell` kernels widen each coordinate to fp32
+and accumulate there, and only ~30% of end-to-end query time scales with
+coordinate bytes at all -- the rest is tablet fan-out, fetching LIMIT rows per
+query, neighbour-list reads no encoding shrinks, and YSQL/RPC overhead.
+
+Two changes to the base layer search ship here too, independent of encoding:
+
+- The search resolves a node's unvisited neighbour record addresses as a batch
+  and prefetches them before computing any distance, so the two dependent cache
+  misses per visit overlap. Both loop shapes call one `visit` lambda in
+  neighbour order, so results are identical. **As measured this is neutral, so
+  it is not a claimed gain** -- the float32 rows isolate it and straddle zero
+  (+4.9%/+2.1% RF3, -3.4%/-4.9% RF1). It is behind a runtime flag so the two
+  shapes can be A/B'd in one process.
+- `cache_query`/`cache_hit` were incremented inside `CachedBlock::Take`, which
+  a query calls thousands of times. `Take` now reports residency through an
+  out-parameter and `SearchCache` flushes once per search. Totals unchanged.
+- `BlockCacheMetrics` instantiated `take_wait_us` from the `cache_read_us`
+  prototype, so that metric reported read latency under a second name.
+
+Operational notes:
+
+- `--vector_index_storage_coordinate_type` (**master**, runtime-settable):
+  float32 (default) or float16. Read at CREATE INDEX and stamped into the
+  index's catalog entry, so it is fixed for that index's life and identical on
+  every replica rather than following each tserver's local flags.
+- **Downgrade is one-way for chunks written while float16 is on.** float32
+  still emits byte-identical version-1 footers; float16 emits version 2, which
+  a binary predating this change cannot read -- its `Load` has no version gate
+  and would consume the appended field as a block offset. Clearing the flag
+  stops new chunks from using the encoding but does not rewrite existing ones,
+  and an index created while it was set keeps its encoding in the catalog.
+  Those indexes must be dropped and rebuilt before rolling back.
+- x86-64 builds at -march=ivybridge, so `usearch_include_wrapper_internal.h`
+  forces SIMSIMD_TARGET_HASWELL and SKYLAKE. Each kernel carries its own target
+  attribute and dispatch is on CPUID, so a kernel the host cannot run is never
+  called.
+
+An `int8` encoding with a float16 rerank tier builds on this and is a separate
+change, stacked on top of it.
+
+Design doc: architecture/design/docdb-vector-index-narrowed-storage.md
+
+Test Plan:
+Jenkins: all
+
+New:
+- `coordinate_codec-test` -- round-trip error bounds, clamping of
+  unrepresentable values and NaN, determinism of narrowing, unaligned buffers.
+- `hnsw-test` -- that the prefetching and serial neighbour loops visit the same
+  blocks and return identical results; that a float32 index still produces a
+  version-1 footer byte for byte and float16 a version-2 one; that the encoding
+  is taken from the file rather than from caller configuration; that a vector
+  used as its own query comes back at distance zero.
+- `yb_hnsw_storage-test` -- iteration and Distance through the VectorIndexIf
+  stack, and that re-narrowing what iteration yields is idempotent so repeated
+  compaction cannot drift a vector.
+- `pg_vector_index-test` -- the suite against float16 end-to-end through flush,
+  restart, compaction and the query path; that the distance the user sees is
+  unaffected by the storage encoding.
+
+Ran locally on macOS arm64 debug: coordinate_codec-test, hnsw-test,
+yb_hnsw_storage-test all pass. pg_vector_index-test compiles but does not run
+on this host (it needs 127.0.0.x loopback aliases; every case fails at
+"Error binding socket to 127.0.0.2"), so CI is its first execution.
+
+Jira: DB-23418
+```
+shaharuk-yb
+force-pushed
+the
+vi-vi-storage-float16
+branch
+from
+fbbaa43 to
+30f00ff
+Compare
+September 8, 2026 18:04
+This branch has not been deployed
+No deployments
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

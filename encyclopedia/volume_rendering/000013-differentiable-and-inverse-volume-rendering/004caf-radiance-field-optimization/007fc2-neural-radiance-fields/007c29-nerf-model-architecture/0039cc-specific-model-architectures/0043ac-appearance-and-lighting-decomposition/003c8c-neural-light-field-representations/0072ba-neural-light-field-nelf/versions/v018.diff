@@ -1,0 +1,138 @@
+--- v017.md
++++ v018.md
+@@ -7,8 +7,8 @@
+ 
+ ## How it works
+-NeLF replaces the 5D mapping of NeRF (position $\mathbf{x} \in \mathbb{R}^3$, direction $\mathbf{d} \in \mathbb{R}^2$) with a mapping from the oriented ray to the final pixel color [S5]. Two primary approaches exist in the literature: local ray conditioning with feature volumes [S1] and direct coordinate concatenation with distillation [S5].
++NeLF replaces the 5D mapping of NeRF (spatial location $\mathbf{x} \in \mathbb{R}^3$ and viewing direction angles $(\theta, \phi)$) with a mapping from the oriented ray to the final pixel color [S5]. Two primary approaches exist in the literature: local ray conditioning with feature volumes [S1] and direct coordinate concatenation with distillation [S5].
+ 
+ ### Inputs and Outputs
+-*   **Input:** A camera ray parameterized by its origin $\mathbf{o} = (x_o, y_o, z_o)$ and direction $\mathbf{d} = (x_d, y_d, z_d)$ [S5]. Theoretically, the network maps a 4D oriented ray to 3D RGB ($G_\phi: \mathbb{R}^4 \to \mathbb{R}^3$) [S5]. Practically, the input is formed by concatenating the spatial coordinates of $K$ sampled points along the ray into a $3K$-dimensional vector [S5].
++*   **Input:** A camera ray parameterized by its origin $\mathbf{o} = (x_o, y_o, z_o)$ and direction $\mathbf{d} = (x_d, y_d, z_d)$ [S5]. Theoretically, the network maps a 4D oriented ray to 3D RGB ($G_\phi: \mathbb{R}^4 \to \mathbb{R}^3$) [S5]. While the theoretical mapping is a 4D oriented ray to 3D RGB, the R2L implementation concatenates the spatial coordinates of $K$ sampled points along the ray into a $3K$-dimensional vector [S5].
+ *   **Output:** The final RGB color $\mathbf{c} = (r, g, b)$ for the pixel corresponding to that ray [S5].
+ 
+@@ -64,54 +64,77 @@
+ ### Pseudocode
+ ```python
+-import torch
+-import torch.nn as nn
++import math
++import random
+ 
+-class ResidualBlock(nn.Module):
++def sample_stratified(k_points, batch_size):
++    """Generate stratified samples in [0, 1] for training."""
++    samples = []
++    for _ in range(batch_size):
++        segment = []
++        for i in range(k_points):
++            jitter = random.random() / k_points
++            segment.append(jitter + i / k_points)
++        samples.append(segment)
++    return samples
++
++def sample_linear(k_points):
++    """Generate evenly spaced samples in [0, 1] for inference."""
++    return [[i / (k_points - 1) for i in range(k_points)]]
++
++def interpolate_points(ray_origins, ray_directions, t_values, near, far):
++    """Compute 3D points along rays given normalized t in [0, 1]."""
++    points = []
++    for o, d in zip(ray_origins, ray_directions):
++        segment_points = []
++        for t in t_values:
++            scale = t * (far - near)
++            segment_points.append([
++                o[0] + d[0] * scale,
++                o[1] + d[1] * scale,
++                o[2] + d[2] * scale
++            ])
++        points.append(segment_points)
++    return points
++
++class ResidualBlock:
+     def __init__(self, width):
+-        super().__init__()
+-        self.fc1 = nn.Linear(width, width)
+-        self.relu = nn.ReLU()
+-        self.fc2 = nn.Linear(width, width)
+-    
++        self.width = width
++        self.weights1 = [[random.gauss(0, 1/math.sqrt(width)) for _ in range(width)] for _ in range(width)]
++        self.bias1 = [0.0] * width
++        self.weights2 = [[random.gauss(0, 1/math.sqrt(width)) for _ in range(width)] for _ in range(width)]
++        self.bias2 = [0.0] * width
++
+     def forward(self, x):
+-        return self.fc2(self.relu(self.fc1(x))) + x
++        h = [sum(a*b for a,b in zip(x, w)) + b for w, b in zip(self.weights1, self.bias1)]
++        h = [max(0.0, v) for v in h]
++        out = [sum(a*b for a,b in zip(h, w)) + b for w, b in zip(self.weights2, self.bias2)]
++        return [a + b for a, b in zip(out, x)]
+ 
+-class NeLF(nn.Module):
++class NeLF:
+     def __init__(self, width=256, depth=88, k_points=16):
+-        super().__init__()
+         self.k_points = k_points
+-        layers = [nn.Linear(3 * k_points, width), nn.ReLU()]
+-        for _ in range(depth):
+-            layers.append(ResidualBlock(width))
+-        layers.append(nn.Linear(width, 3))
+-        self.network = nn.Sequential(*layers)
++        self.width = width
++        self.depth = depth
++        self.input_proj = [[random.gauss(0, 1/math.sqrt(3*k_points)) for _ in range(3*k_points)] for _ in range(width)]
++        self.input_bias = [0.0] * width
++        self.residuals = [ResidualBlock(width) for _ in range(depth)]
++        self.output_proj = [[random.gauss(0, 1/math.sqrt(width)) for _ in range(width)] for _ in range(3)]
++        self.output_bias = [0.0] * 3
+ 
+     def forward(self, ray_origins, ray_directions, near, far, train_mode=False):
+-        """
+-        ray_origins: (B, 3)
+-        ray_directions: (B, 3), assumed normalized
+-        near, far: (B,) or scalar
+-        train_mode: bool, if True use stratified sampling, else linear
+-        Returns: (B, 3) RGB colors
+-        """
+-        # Sample K points along the ray
+-        if train_mode:
+-            # Stratified sampling: uniform jitter within each segment
+-            t = torch.rand(ray_origins.shape[0], self.k_points, device=ray_origins.device)
+-            t = t + torch.arange(self.k_points, device=ray_origins.device) / self.k_points
+-            t = t / self.k_points
+-        else:
+-            t = torch.linspace(0, 1, self.k_points, device=ray_origins.device).unsqueeze(0)
++        t_values = sample_stratified(self.k_points, len(ray_origins)) if train_mode else sample_linear(self.k_points)
++        points = interpolate_points(ray_origins, ray_directions, t_values, near, far)
++        input_vec = [coord for point in points for coord in point]
++        input_vec = input_vec[:len(ray_origins) * 3 * self.k_points]
+         
+-        # Interpolate points: P = o + d * t * (far - near)
+-        t = t.expand_as(ray_origins[:, :1])
+-        points = ray_origins.unsqueeze(1) + ray_directions.unsqueeze(1) * t.unsqueeze(2) * (far.unsqueeze(1) - near.unsqueeze(1))
++        h = [sum(a*b for a,b in zip(input_vec[i*3*self.k_points:(i+1)*3*self.k_points], w)) + b 
++             for i, w, b in enumerate(self.input_proj, 0) for b in [self.input_bias[0]]]
++        h = [max(0.0, v) for v in h]
+         
+-        # Flatten to (B, 3*K) as per R2L input representation
+-        input_vec = points.reshape(points.shape[0], -1)
+-        
+-        # Pass through network to get RGB directly
+-        rgb = self.network(input_vec)
+-        return rgb
++        for block in self.residuals:
++            h = block.forward(h)
++            
++        out = [sum(a*b for a,b in zip(h, w)) + b for w, b in zip(self.output_proj, self.output_bias)]
++        return out
+ ```
+ 
+@@ -137,5 +160,5 @@
+ 
+ ## Operating characteristics
+-*   **Speed:** Renders in a single forward pass per ray. Achieves 28–31× wall-time speedup over NeRF on synthetic scenes [S5]. On DTU dataset, rendering time is 0.25 seconds vs 27.01 seconds for PixelNeRF [S1].
++*   **Speed:** Renders in a single forward pass per ray [S5]. Achieves 28–31× wall-time speedup over NeRF on synthetic scenes [S5]. On DTU dataset, rendering time is 0.25 seconds vs 27.01 seconds for PixelNeRF [S1].
+ *   **Efficiency:** 26–35× FLOPs reduction per ray compared to NeRF [S5].
+ *   **Quality:** On synthetic scenes, achieves 1.4–2.8 dB average PSNR improvement over NeRF [S5]. On DTU (3 views, no test-time opt), PSNR 19.86, SSIM 0.657 [S1].

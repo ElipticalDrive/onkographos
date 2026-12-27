@@ -1,0 +1,271 @@
+--- v007.md
++++ v008.md
+@@ -3,148 +3,159 @@
+ 
+ ## Overview
+-Cache-Less Memory (CLM) is a system design that enables the training and rendering of large or highly detailed 3D Gaussian Splatting scenes on a single consumer-grade GPU by offloading Gaussian parameters and optimizer computation to the CPU [S1]. It solves the problem of GPU memory exhaustion in large-scale scenes by leveraging sparsity and spatial locality to minimize GPU-CPU communication overhead [S1]. Unlike sibling methods that may rely on complex multi-GPU sharding or SSD-based tiering, CLM focuses on CPU-GPU data placement and microbatch pipelining to hide latency [S2, unofficial].
++Cache-Less Memory (CLM) is a system design that enables the training and rendering of large or highly detailed 3D Gaussian Splatting scenes on a single consumer-grade GPU by offloading Gaussian parameters and optimizer computation to the CPU [S1]. It solves the problem of GPU memory exhaustion in large-scale scenes by leveraging sparsity and spatial locality to minimize the overhead of GPU-CPU communication [S1]. Unlike sibling methods that may rely on complex multi-GPU sharding or SSD-based tiering, CLM focuses on attribute-wise offloading and microbatch pipelining to hide latency, distinguishing itself from [Cache-based Lazy Memory Management](17592-cache-based-lazy-memory-management.md) by explicitly separating selection-critical and non-critical attributes to avoid unnecessary data movement during culling [S1].
+ 
+ ## How it works
+-CLM operates by splitting Gaussian attributes based on their necessity for frustum culling, processing training batches as microbatches to overlap communication with computation, and optimizing the order of microbatches to maximize spatial locality [S1].
+-
+-### Inputs and Outputs
+-*   **Input:** A set of 3D Gaussians defined by position, rotation, scale, color (spherical harmonics coefficients), and opacity; a batch of training images/views.
+-*   **Output:** Updated Gaussian parameters (position, rotation, scale, color, opacity) and optimizer states after training steps.
++CLM operates on the set of $N$ 3D Gaussians $\{G_i\}_{i=1}^N$. The method divides a training batch of images into microbatches (each consisting of a single image) and processes them in a pipelined fashion to overlap communication with computation [S1].
+ 
+ ### Data Structures and Layout
+-Gaussian attributes are split into two sets to optimize memory access patterns [S1]:
+-1.  **Selection-critical attributes:** Stored in GPU memory for all Gaussians. These include position, rotation, and scale. They constitute less than 20% (10 out of 59 floats) of a Gaussian's memory footprint [S1]. These are never swapped to CPU memory to enable frustum culling without loading all Gaussians [S1].
+-2.  **Non-critical attributes:** Stored in CPU memory. These include color and opacity. They are loaded into GPU memory only when required for rasterization [S1].
++Gaussian attributes are split into two sets based on their usage in the rendering pipeline [S1]:
++1.  **Selection-critical attributes:** Stored in GPU global memory for all $N$ Gaussians. These include position (3 floats), rotation (4 floats), and scale (3 floats), totaling 10 floats [S1]. These attributes are never swapped out to CPU memory to enable frustum culling without loading all Gaussians [S1].
++2.  **Non-critical attributes:** Stored in CPU memory. These include color (spherical harmonics coefficients) and opacity, constituting the remaining 49 floats (total 59 floats per Gaussian) [S1].
+ 
+-### Numbered Steps
++The memory footprint of selection-critical attributes is less than 20% of the total Gaussian memory footprint [S1].
+ 
+-1.  **Attribute-Wise Offload and Frustum Culling:**
+-    *   Frustum culling is performed on the GPU using only the selection-critical attributes (position, rotation, scale) stored in GPU memory [S1].
+-    *   A Gaussian is considered "in-frustum" if the view frustum intersects its ellipsoid (derived from scale and rotation) and the intersection point is within 3 standard deviations ($3\sigma$) of the Gaussian's distribution [S1]. This $3\sigma$ threshold is standard practice in 3DGS implementations [S1].
+-    *   Let $S_i$ be the set of Gaussians determined to be in-frustum for microbatch $i$.
++### Parameters
++*   **Frustum Culling Threshold:** A Gaussian is considered in-frustum if it intersects the view frustum within 3 standard deviations ($3\sigma$) of its distribution [S1]. This is the standard culling criterion in existing 3DGS implementations [S1].
+ 
+-2.  **Microbatch Pipelining:**
+-    *   The training batch is divided into microbatches, where each microbatch consists of a single image [S1].
+-    *   Double-buffering is used to allow the forward pass of microbatch $i+1$ to start immediately after the backward pass of microbatch $i$ completes, overlapping communication and computation [S1].
+-    *   The memory overhead of this double-buffering is independent of the scene size and batch size [S1].
++### Algorithm Steps
++Let $S_i$ be the set of Gaussians intersecting the frustum for microbatch $i$. The system maintains double buffers for Gaussian parameters and gradients to support pipelining [S1].
+ 
+-3.  **Precise Gaussian Caching (Forward Pass):**
+-    *   When preparing microbatch $i+1$, CLM identifies the set of intersecting Gaussians $S_{i+1}$ [S1].
+-    *   It copies the parameters for Gaussians in the intersection $S_i \cap S_{i+1}$ from the GPU tensors already holding microbatch $i$'s data, rather than loading them from CPU memory [S1].
+-    *   Only Gaussians in $S_{i+1} \setminus S_i$ are loaded from CPU memory to GPU memory [S1].
+-
+-4.  **Gradient Caching (Backward Pass):**
+-    *   After microbatch $i$ finishes, gradients are computed on the GPU [S1].
+-    *   Gradients for Gaussians in $S_i \setminus S_{i+1}$ are transferred to the CPU [S1].
+-    *   Gradients for Gaussians in $S_i \cap S_{i+1}$ are copied into microbatch $i+1$'s gradient buffer to be accumulated, avoiding redundant transfer to CPU and back [S1].
+-
+-5.  **Overlapped CPU Adam:**
+-    *   Adam optimizer updates are performed on the CPU for Gaussians that were last updated by a microbatch [S1].
+-    *   This CPU computation overlaps with the forward/backward GPU computation of subsequent microbatches [S1].
+-
+-6.  **Pipeline Order Optimization:**
+-    *   Microbatches are scheduled to maximize spatial locality (overlap) between consecutive microbatches [S1].
+-    *   The problem is formulated as a Traveling Salesman Problem (TSP) where nodes are microbatches and the distance between microbatch $i$ and $j$ is the symmetric difference $|S_i \oplus S_j|$ (the number of non-overlapping Gaussians) [S1].
+-    *   A stochastic local search with a greedy heuristic is used to find the schedule [S1].
++1.  **Attribute-Wise Offload:** Keep selection-critical attributes (position, rotation, scale) in GPU memory for all Gaussians. Keep non-critical attributes (color, opacity) in CPU memory [S1].
++2.  **Microbatch Pipelining:** Divide the batch into microbatches. Start the forward pass for microbatch $i+1$ as soon as the backward pass for microbatch $i$ completes [S1].
++3.  **Precise Gaussian Caching (Forward):**
++    *   When loading Gaussians for microbatch $i+1$, identify the intersection $S_i \cap S_{i+1}$ and the difference $S_{i+1} \setminus S_i$ [S1].
++    *   Copy the parameters for Gaussians in $S_i \cap S_{i+1}$ from microbatch $i$'s GPU tensors (which are already in GPU memory) [S1].
++    *   Load the parameters for Gaussians in $S_{i+1} \setminus S_i$ from CPU memory into GPU memory [S1].
++4.  **Gradient Caching (Backward):**
++    *   After microbatch $i$ finishes, compute gradients for all Gaussians in $S_i$ [S1].
++    *   Transfer gradients for Gaussians in $S_i \setminus S_{i+1}$ to CPU memory [S1].
++    *   Copy gradients for Gaussians in $S_i \cap S_{i+1}$ into microbatch $i+1$'s gradient buffer to be accumulated [S1].
++5.  **CPU Adam Update:** Perform Adam optimizer updates on the CPU for Gaussians that were last updated by a microbatch (i.e., those not updated by subsequent microbatches in the current pipeline window). This computation overlaps with the forward/backward GPU computation of subsequent microbatches [S1].
++6.  **Pipeline Order Optimization:** Schedule microbatches to maximize spatial locality (overlap) between consecutive microbatches.
++    *   Formulate as a Traveling Salesman Problem (TSP) where nodes are microbatches and the distance between microbatch $i$ and $j$ is the symmetric difference $|S_i \oplus S_j|$ [S1].
++    *   Use stochastic local search with a greedy heuristic to find the schedule [S1].
+ 
+ ### Pseudocode
+ 
+ ```python
+-def clm_training_loop(gaussians, batch_of_images):
+-    # 1. Split attributes
+-    # gpu_attrs: position, rotation, scale (10 floats per Gaussian)
+-    # cpu_attrs: color, opacity (49 floats per Gaussian)
+-    gpu_attrs = initialize_gpu_memory(gaussians.position, gaussians.rotation, gaussians.scale)
+-    cpu_attrs = gaussians.color, gaussians.opacity
++# CLM Training Loop
++# Inputs: Batch of images B = [I_1, ..., I_M]
++# Data: 
++#   G_pos_rot_scale_gpu: Tensor[N, 10] (Selection-critical, on GPU)
++#   G_color_opacity_cpu: Tensor[N, 49] (Non-critical, on CPU)
++#   G_params_gpu: Tensor[N, 59] (Current working set on GPU, double-buffered)
++#   G_grads_gpu: Tensor[N, 59] (Current gradients on GPU, double-buffered)
++#   G_grads_cpu: Tensor[N, 59] (Gradients accumulated on CPU)
++
++def run_clm_training(B):
++    # 1. Schedule Optimization
++    # Compute S_i for all i in B using G_pos_rot_scale_gpu
++    S = [frustum_cull(I, G_pos_rot_scale_gpu, threshold=3.0) for I in B]
++    schedule = optimize_schedule(S) # TSP solver with greedy heuristic
+     
+-    # 2. Optimize schedule
+-    # Compute S_i for all images in batch using frustum culling on gpu_attrs
+-    sets_S = [compute_frustum_intersection(img, gpu_attrs) for img in batch_of_images]
+-    schedule = optimize_tsp(sets_S) # Returns permutation of image indices
++    # 2. Initialize Buffers
++    # Double buffering for parameters and gradients
++    buf_idx = 0
++    G_params_gpu[buf_idx] = load_initial_params() # Load all from CPU initially
++    G_grads_gpu[buf_idx] = 0
+     
+-    # 3. Initialize double buffers for microbatches
+-    # current_gpu_params: parameters for current microbatch in GPU
+-    # next_gpu_params: parameters for next microbatch in GPU
+-    # grad_buffer: gradient accumulation buffer
+-    current_gpu_params = None
+-    next_gpu_params = None
+-    
+-    prev_S = None
+-    
+-    for idx in schedule:
+-        img = batch_of_images[idx]
+-        current_S = sets_S[idx]
++    # 3. Microbatch Pipelining
++    # Process microbatches in scheduled order
++    for k in range(len(schedule)):
++        i = schedule[k]
++        I = B[i]
++        S_i = S[i]
+         
+-        # --- Forward Pass for Microbatch ---
++        # Determine next microbatch index in schedule
++        if k + 1 < len(schedule):
++            j = schedule[k+1]
++            S_next = S[j]
++        else:
++            S_next = set()
++            
++        # --- Forward Pass for Microbatch i ---
+         
+-        # Precise Gaussian Caching: Load params for current microbatch
+-        if current_gpu_params is None:
+-            # Initial load: load all needed from CPU
+-            current_gpu_params = load_from_cpu(current_S, cpu_attrs)
++        # Precise Gaussian Caching: Update G_params_gpu[buf_idx]
++        # Copy intersection from previous buffer if available
++        if k > 0:
++            prev_i = schedule[k-1]
++            S_prev = S[prev_i]
++            intersection = S_prev & S_i
++            diff = S_i - S_prev
++            
++            # Copy params for intersection from previous GPU buffer
++            # Note: In a real implementation, this involves copying from 
++            # G_params_gpu[1-buf_idx] to G_params_gpu[buf_idx]
++            copy_params(G_params_gpu[1-buf_idx], G_params_gpu[buf_idx], intersection)
++            
++            # Load params for difference from CPU
++            load_params_from_cpu(G_color_opacity_cpu, G_params_gpu[buf_idx], diff)
+         else:
+-            # Copy intersection from previous buffer
+-            overlap = prev_S.intersection(current_S)
+-            diff = current_S.difference(prev_S)
++            # Initial load or full refresh
++            load_params_from_cpu(G_color_opacity_cpu, G_params_gpu[buf_idx], S_i)
+             
+-            # Copy overlapping params from prev buffer to current buffer
+-            copy_params(current_gpu_params, prev_gpu_params, overlap)
++        # Render and compute loss
++        loss = render_and_compute_loss(I, G_params_gpu[buf_idx], S_i)
++        
++        # --- Backward Pass for Microbatch i ---
++        grads = compute_gradients(loss, G_params_gpu[buf_idx], S_i)
++        
++        # --- Pipeline Overlap: Start Forward for Next Microbatch ---
++        # If there is a next microbatch, start its forward pass preparation
++        if k + 1 < len(schedule):
++            j = schedule[k+1]
++            S_next = S[j]
+             
+-            # Load new params from CPU for non-overlapping Gaussians
+-            load_from_cpu_into_buffer(current_gpu_params, diff, cpu_attrs)
++            # Prepare next buffer (1-buf_idx)
++            # Precise Gaussian Caching for next step
++            intersection_next = S_i & S_next
++            diff_next = S_next - S_i
+             
+-        # Rasterize and compute loss
+-        loss = rasterize(img, current_gpu_params)
++            # Copy intersection from current GPU buffer to next buffer
++            copy_params(G_params_gpu[buf_idx], G_params_gpu[1-buf_idx], intersection_next)
++            
++            # Load difference from CPU to next buffer
++            load_params_from_cpu(G_color_opacity_cpu, G_params_gpu[1-buf_idx], diff_next)
++            
++        # --- Gradient Management and CPU Update ---
+         
+-        # --- Backward Pass for Microbatch ---
++        # Gradient Caching: Transfer gradients for Gaussians not in next set
++        grads_to_cpu = S_i - S_next
++        grads_to_accumulate = S_i & S_next
+         
+-        # Compute gradients
+-        grads = compute_gradients(loss, current_gpu_params)
++        # Transfer gradients for non-overlapping Gaussians to CPU
++        transfer_grads_to_cpu(G_grads_gpu[buf_idx], G_grads_cpu, grads_to_cpu)
+         
+-        # Gradient Caching: Handle gradient transfer
+-        if prev_S is not None:
+-            # Transfer gradients for Gaussians not in next microbatch to CPU
+-            transfer_to_cpu(grads, prev_S.difference(current_S))
+-            
+-            # Accumulate gradients for overlapping Gaussians in next buffer
+-            accumulate_grads(grads, current_gpu_params, prev_S.intersection(current_S))
+-            
+-        # Overlapped CPU Adam: Update params for Gaussians finished in this step
+-        # Gaussians not in current_S are finalized for this epoch/view
+-        update_cpu_adam(prev_S.difference(current_S), grads)
++        # Accumulate gradients for overlapping Gaussians in CPU buffer
++        accumulate_grads(G_grads_gpu[buf_idx], G_grads_cpu, grads_to_accumulate)
+         
+-        # Prepare for next iteration
+-        prev_gpu_params = current_gpu_params
+-        prev_S = current_S
++        # CPU Adam Update: Update parameters on CPU for Gaussians finalized
++        # Gaussians in S_i \ S_next are not updated by subsequent microbatches
++        # in the current pipeline window, so their updates can be applied on CPU
++        update_params_cpu(G_params_cpu, G_grads_cpu, S_i - S_next)
+         
+-        # Swap buffers for next microbatch
+-        current_gpu_params, next_gpu_params = next_gpu_params, current_gpu_params
++        # Swap buffers
++        buf_idx = 1 - buf_idx
+ 
+-    # Final update for remaining Gaussians
+-    update_cpu_adam(prev_S, grads)
++    # Finalize remaining gradients on CPU
++    finalize_cpu_updates(G_params_cpu, G_grads_cpu)
+ ```
+-
+-### Parameters
+-*   **Sparsity threshold:** Gaussians are culled if outside $3\sigma$ of the distribution [S1].
+-*   **Microbatch size:** 1 image per microbatch [S1].
+-
+-### Edge Cases and Pitfalls
+-*   **Precision:** The $3\sigma$ culling threshold is a standard approximation; deviations may affect training stability or final quality [S1].
+-*   **Boundaries:** The TSP scheduling is an approximation using stochastic local search; suboptimal schedules may reduce the effectiveness of caching [S1].
+-*   **Degenerate Input:** If spatial locality is low (e.g., random view order), the overlap $|S_i \cap S_{i+1}|$ may be small, reducing the benefit of caching and increasing CPU-GPU transfer overhead [S1].
+ 
+ ## Subtopics
+ 
+ ### CPU–GPU tiering
+-A data placement strategy for scenes exceeding GPU capacity, keeping geometric data for culling on the GPU and attributes/optimizer arrays on the CPU [S2, unofficial]. CLM implements this by using microbatching, prefetching, and caching to coordinate CPU-GPU transfers [S2, unofficial]. Variants like GS-Scale use parameter forwarding and deferred updates, while TideGS uses SSD storage to load the working set onto the GPU, overlapping prefetch, computation, and writeback [S2, unofficial].
++A data placement strategy for scenes exceeding GPU capacity, keeping geometric data for culling on the GPU and attributes/optimizer arrays on the CPU [S2, unofficial]. CLM implements this by keeping selection-critical attributes on the GPU and non-critical attributes on the CPU, using microbatching, prefetching, and caching [S2, unofficial]. Other methods in this family, such as GS-Scale, coordinate CPU–GPU transfers through parameter forwarding and deferred updates, while TideGS uses SSD storage to load the working set onto the GPU, overlapping prefetch, computation, and writeback [S2, unofficial].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** The scheduling problem is NP-hard (TSP), but solved heuristically [S1]. The per-microbatch cost is dominated by rasterization and communication, which is hidden by pipelining [S1].
+-*   **Memory Complexity:** GPU memory usage is reduced to storing only selection-critical attributes for all Gaussians plus double buffers for microbatches [S1]. The double-buffering overhead is independent of scene and batch size [S1].
+-*   **Performance:** Enables training on consumer-grade GPUs for scenes that would otherwise exceed GPU memory [S1]. Performance depends heavily on spatial locality between views; high locality yields better caching benefits [S1].
+-*   **Strengths:** Scales to large scenes on single GPUs; hides communication latency via pipelining; reduces GPU memory footprint significantly [S1].
+-*   **Limitations:** Requires efficient CPU-GPU data transfer; performance degrades if spatial locality is poor; CPU Adam updates add CPU load [S1].
++*   **Memory Complexity:** The memory overhead of double-buffering for pipelining is independent of scene size ($N$) and batch size [S1]. The GPU only needs to store selection-critical attributes for all $N$ Gaussians plus the working set for a single microbatch [S1].
++*   **Time Complexity:** The scheduling problem is NP-hard (TSP), but solved using stochastic local search with a greedy heuristic, which is efficient for practical batch sizes [S1].
++*   **Performance:** CLM allows training on consumer-grade GPUs by hiding communication overhead through pipelining [S1].
++*   **Strengths:** Reduces GPU memory requirements significantly; overlaps communication with computation; leverages spatial locality to minimize data transfer [S1].
++*   **Limitations:** Requires CPU computation for Adam updates, which must be efficient enough to overlap with GPU work; scheduling optimization adds preprocessing overhead [S1].
++*   **When to use:** Large or highly detailed scenes that do not fit in GPU memory, when using a single consumer-grade GPU [S1].
++*   **When not to use:** Small scenes that fit entirely in GPU memory, where the overhead of CPU-GPU communication and scheduling may not be justified [S1].
+ 
+ ## Background
+-CLM was introduced to address the memory barriers in 3D Gaussian Splatting training [S1]. It extends effective GPU memory capacity by offloading parameters and optimizer computation to the CPU [S1]. The design is agnostic to the rendering backend and can be ported to Vulkan [S1]. It builds on the observation that frustum culling only requires a small subset of Gaussian attributes [S1].
++CLM was introduced in the paper "CLM: Removing the GPU Memory Barrier for 3D Gaussian Splatting" [S1]. It addresses the limitations of standard 3DGS training which requires all Gaussian parameters to reside in GPU memory. The design is agnostic to the rendering backend and can be ported to Vulkan [S1]. It builds on the observation that frustum culling only requires a small subset of attributes, allowing the rest to be offloaded to the CPU [S1].
+ 
+ ## Sources

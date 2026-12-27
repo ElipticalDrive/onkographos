@@ -1,0 +1,139 @@
+--- v008.md
++++ v009.md
+@@ -4,10 +4,10 @@
+ 
+ ## Overview
+-3D Texture Proxy Geometry is a direct volume rendering method that represents the volume as a stack of parallel planes (slabs) textured with 3D texture maps, rasterized and composited using hardware-accelerated tri-linear interpolation [S4, unofficial][S8][S5, unofficial]. It solves the problem of interactive volume visualization by offloading the resampling and interpolation of volumetric data to the graphics hardware's texture mapping unit, using view-aligned proxy geometry (polygons parallel to the image plane) to traverse the volume [S1][S7, unofficial]. It differs from [Tri-linear Interpolation via LRP](913-tri-linear-interpolation-via-lrp.md) by using explicit geometric proxy planes rather than linear ray casting, and from [Shear-Warp](870-view-aligned-slicing-with-3d-textures.md) by keeping planes parallel to the projection plane (oblique to the volume) rather than aligned with volume slices, which avoids shear-warp's rotation artifacts and allows perspective projection without performance degradation [S4, unofficial][S8].
++3D Texture Proxy Geometry is a direct volume rendering method that represents the volume as a stack of parallel planes (slabs) textured with 3D texture maps, rasterized and composited using hardware-accelerated tri-linear interpolation [S4, unofficial][S8][S5, unofficial]. It solves the problem of interactive volume visualization by offloading the resampling and interpolation of volumetric data to the graphics hardware's texture mapping unit, using view-aligned proxy geometry (polygons parallel to the image plane) to traverse the volume [S1][S7, unofficial]. It differs from [Shear-Warp](870-view-aligned-slicing-with-3d-textures.md) by keeping planes parallel to the projection plane (oblique to the volume) rather than aligned with volume slices, which avoids shear-warp's rotation artifacts and allows perspective projection without performance degradation [S4, unofficial][S8].
+ 
+ ## How it works
+ **Inputs and Outputs:**
+ *   **Input:** A rectilinear volume dataset $V$ with dimensions $(n_x, n_y, n_z)$ and voxel spacings $(A_x, A_y, A_z)$. Optional: a gradient-magnitude threshold for material classification [S4, unofficial][S7, unofficial].
+-*   **Output:** A 2D image frame buffer [S4, unofficial].
++*   **Output:** A rendered image in the color buffer [S6, unofficial].
+ 
+ **Data Structures:**
+@@ -40,61 +40,81 @@
+ ```python
+ def render_volume_proxy_geometry(volume_data, view_rotation_matrix, num_planes):
+-    # Preprocessing (done once or when classification/lighting changes)
+-    # 1. Classify voxels and quantize gradients
+-    voxel_materials = classify_voxels(volume_data)  # Returns material index per voxel
+-    gradient_indices = quantize_gradients(volume_data)  # Returns quantized gradient index per voxel
+-    
+-    # 2. Build Lookup Table (LUT)
+-    # LUT maps (material, gradient_index) -> (color, opacity)
+-    lut = build_lut(voxel_materials, gradient_indices, volume_data)
+-    
+-    # 3. Fill 3D Texture Map
++    # Preprocessing
+     Nx, Ny, Nz = next_power_of_two(volume_data.resolution)
+-    texture_map = create_3d_texture(lut, Nx, Ny, Nz)
+-    
+-    # Setup Geometry & Transformation
+-    Lx, Ly, Lz = compute_volume_dimensions(volume_data, Nx, Ny, Nz)
++    Lx, Ly, Lz = [Nx * volume_data.Ax, Ny * volume_data.Ay, Nz * volume_data.Az]
+     d = math.sqrt(Lx**2 + Ly**2 + Lz**2)
+     
+-    # Transformation matrices (applied to vertex coordinates)
+-    # D_inv: uniform scale by 1/d
+-    # S: non-uniform scale by (d/Lx, d/Ly, d/Lz)
+-    # T: translation by (0.5*nx/Nx, 0.5*ny/Ny, 0.5*nz/Nz)
+-    # Order: R_inv -> D_inv -> S -> T
++    # 1. Classify voxels and quantize gradients
++    voxel_materials = []
++    gradient_indices = []
++    for v in volume_data:
++        grad_mag = magnitude(v.gradient)
++        if is_near_boundary(v.value, grad_mag, v.material_range):
++            voxel_materials.append(REFLECTING)
++        else:
++            voxel_materials.append(AMBIENT)
++        gradient_indices.append(quantize_vector(v.gradient))
++        
++    # 2. Build Lookup Table (LUT)
++    lut = {}
++    for m in [AMBIENT, REFLECTING]:
++        for g in range(NUM_GRADIENTS):
++            if m == AMBIENT:
++                lut[(m, g)] = compute_ambient_color_opacity(volume_data, m)
++            else:
++                lut[(m, g)] = compute_reflecting_color_opacity(volume_data, m, g)
++                
++    # 3. Fill 3D Texture Map
++    texture_map = allocate_3d_texture(Nx, Ny, Nz)
++    for i in range(volume_data.nx):
++        for j in range(volume_data.ny):
++            for k in range(volume_data.nz):
++                idx = voxel_materials[i,j,k]
++                grad_idx = gradient_indices[i,j,k]
++                color, opacity = lut[(idx, grad_idx)]
++                texture_map[i,j,k] = (color, opacity)
++    
++    # Setup Transformation
+     R_inv = view_rotation_matrix.inverse()
+-    
+-    # Clipping planes setup (handled by GPU state)
++    S = [d/Lx, d/Ly, d/Lz]
++    T = [0.5 * volume_data.nx / Nx, 0.5 * volume_data.ny / Ny, 0.5 * volume_data.nz / Nz]
+     
+     # Rendering Loop
+     for plane_idx in range(num_planes):
+-        # Compute plane z in screen space (centered on origin, spanning -d/2 to d/2)
+-        z_screen = compute_plane_z(plane_idx, d, num_planes)
++        z_screen = -d/2 + (plane_idx + 0.5) * (d / num_planes)
++        vertices = [(-d/2, -d/2, z_screen), ( d/2, -d/2, z_screen), 
++                    ( d/2,  d/2, z_screen), (-d/2,  d/2, z_screen)]
+         
+-        # Generate square vertices in world space
+-        vertices = generate_square_vertices(d, z_screen)
+-        
+-        # Transform vertices to texture space
+         for v in vertices:
+-            # Apply inverse rotation
+             v.xyz = R_inv @ v.xyz
+-            # Apply uniform scale inverse
+             v.xyz = v.xyz / d
+-            # Apply non-uniform scale
+-            v.xyz = v.xyz * [d/Lx, d/Ly, d/Lz]
+-            # Apply translation
+-            v.xyz = v.xyz + [0.5 * volume_data.nx / Nx, 0.5 * volume_data.ny / Ny, 0.5 * volume_data.nz / Nz]
++            v.xyz = v.xyz * S
++            v.xyz = v.xyz + T
+             v.tex_coords = v.xyz
+             
+         # GPU rasterizes square with 3D texture map and blends back-to-front
+ 
+-# Helper definitions (standard operations)
+-def classify_voxels(vol): return [classify(v) for v in vol]
+-def quantize_gradients(vol): return [quantize(v.grad) for v in vol]
+-def build_lut(materials, gradients, vol): return { (m, g): compute_color_opacity(m, g, vol) for m in materials for g in gradients }
+-def create_3d_texture(lut, Nx, Ny, Nz): return allocate_3d_texture(Nx, Ny, Nz, lut)
+-def compute_volume_dimensions(vol, Nx, Ny, Nz): return [Nx*vol.Ax, Ny*vol.Ay, Nz*vol.Az]
+-def next_power_of_two(res): return [2**math.ceil(math.log2(n)) for n in res]
+-def compute_plane_z(idx, d, K): return -d/2 + (idx + 0.5) * (d / K)
+-def generate_square_vertices(d, z): return [( -d/2, -d/2, z), ( d/2, -d/2, z), ( d/2,  d/2, z), ( -d/2,  d/2, z)]
++def is_near_boundary(value, grad_mag, material_range):
++    return abs(value - material_range.center) * grad_mag < material_range.threshold
++
++def quantize_vector(vec):
++    return hash(normalize(vec)) % NUM_GRADIENTS
++
++def compute_ambient_color_opacity(vol, m):
++    return (vol.transfer_function(m), 1.0)
++
++def compute_reflecting_color_opacity(vol, m, g):
++    alpha_i = vol.opacity_per_unit
++    alpha = vol.color_emission_per_unit
++    Delta = d / num_planes
++    C_p = (alpha_i * (1 - math.exp(-alpha * Delta))) / alpha
++    A = 1 - math.exp(-alpha * Delta)
++    return (C_p, A)
++
++def allocate_3d_texture(Nx, Ny, Nz):
++    return [[[[None for _ in range(Nz)] for _ in range(Ny)] for _ in range(Nx)]]
++
++def next_power_of_two(res):
++    return [2**math.ceil(math.log2(n)) for n in res]
+ ```
+ 

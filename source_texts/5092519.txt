@@ -1,0 +1,292 @@
+# 2D Incompressible Navier-Stokes: Pseudo-Spectral Solver and POD-Galerkin Reduced-Order Model
+
+[![Scientific CI](https://github.com/AdebanjiAdelowo/navier-stokes-2d/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/AdebanjiAdelowo/navier-stokes-2d/actions/workflows/ci.yml)
+
+**Part I** is a verified pseudo-spectral solver for the 2D incompressible Navier-Stokes equations on
+a doubly periodic domain, validated against the Taylor-Green vortex exact solution and a symbolically
+derived manufactured solution, with a second benchmark (freely decaying 2D turbulence) assessed
+through physical diagnostics (incompressibility, the viscous energy-dissipation budget) and spatial
+self-convergence. **Part II** builds a POD-Galerkin reduced-order model (ROM) on top of this verified
+solver: snapshot generation, a proper-orthogonal-decomposition basis with an explicit
+projection-error baseline, a Galerkin-projected reduced dynamical system with independently-verified
+reduced operators, a stability investigation, DEIM hyper-reduction, and a quantified accuracy-speed
+trade-off.
+
+
+## Project overview
+
+Fluid simulations can be expensive because they track many interacting spatial degrees of freedom over time. This project has two connected goals: first, build and verify a trustworthy solver for two-dimensional incompressible flow; second, test how far that simulation can be compressed into a much smaller reduced model without losing the important dynamics.
+
+The full solver uses a Fourier pseudo-spectral method on a periodic domain. Once that solver has passed exact-solution, manufactured-solution and physical-diagnostic checks, its solutions are used to build POD-Galerkin and DEIM reduced-order models. This makes the repository both a numerical-PDE project and a study of what model reduction can and cannot preserve.
+
+## Corrected and earlier results
+
+The dealiasing of the nonlinear term was corrected in two steps: the participating state and any
+forcing are projected onto the retained band before and after the quadratic product, and the band
+is defined by the exact alias-free condition $3|m|<N$ on integer wavenumbers (the earlier criterion
+$|k|\le\tfrac23k_{\max}$ kept the endpoint $|m|=N/3$ when $3$ divides $N$, which is not alias-free
+on the $N=24, 48, 96$ grids used here). Initial conditions of the main experiments are projected onto
+the same band. Results in this README come from the corrected code unless a value is explicitly
+labelled as coming from the earlier implementation. The corrected outputs, with run manifests
+(commit, dependency lock hash, hardware, checksums), are in `outputs/`; the earlier outputs in
+`results/` and `figures/` are kept unchanged for comparison.
+
+| | |
+|---|---|
+| **Current status** | **STRONG TO DISCUSS: all reported results regenerated with the corrected code and reproduced from a clean checkout; claims audited against evidence ([claim matrix](docs/validation/claim_evidence_matrix.md))** |
+| **Problem** | 2D incompressible Navier-Stokes on a periodic domain plus POD-Galerkin reduction |
+| **Methods** | Fourier pseudo-spectral FOM, integrating-factor RK4, POD-Galerkin ROM and DEIM |
+| **Verified** | Alias-free 2/3 dealiasing against an exact padded convolution; Taylor-Green and manufactured solutions; reduced operators against independent references |
+| **Main finding** | The ROM reproduces its own training trajectories (in-sample time-mean error below $10^{-6}$ at $r=32$) but not new random initial conditions (median error 0.98 over 10 seeds at every tested viscosity), because those states lie almost entirely outside the span of the training snapshots; translations and symmetries of the domain do not explain this |
+
+## Overview
+
+Part I implements and validates a classical numerical method for 2D incompressible flow rather than
+proposing a new one. The goal is to demonstrate the complete workflow expected of a credible
+numerical-PDE implementation: formulate the equations, choose and justify a discretisation,
+implement it as reusable code, verify it against problems with known answers (an exact solution and
+a manufactured solution), quantify convergence rates, verify physical diagnostics (incompressibility,
+the viscous energy-dissipation budget), and only then use the solver for a flow-physics
+experiment. Part II treats this verified solver as a trusted full-order model (FOM) and demonstrates
+reduced-order modelling as applied mathematics: every reduction step (POD truncation, Galerkin
+projection, hyper-reduction) is derived, then checked against an independent reference BEFORE being
+trusted for the next step, exactly as Part I's own solver was checked before being used for a flow
+experiment.
+
+The two parts form one pipeline. Each verification step (right-hand column) is completed before the
+output on its left is used by the next stage:
+
+```mermaid
+flowchart TD
+    subgraph P1["Part I: full-order model (src/)"]
+        A["Vorticity-streamfunction form<br/>∂ω/∂t + u·∇ω = ν∇²ω,  −∇²ψ = ω<br/>doubly periodic domain"]
+        B["Fourier pseudo-spectral discretisation<br/>2/3-rule dealiasing"]
+        C["Integrating-factor RK4<br/>viscous term exact, advection explicit"]
+        A --> B --> C
+    end
+    V1["Taylor-Green exact solution<br/>manufactured solution (sympy)<br/>energy budget, ∇·u = 0<br/>temporal and spatial convergence"]
+    C -.verified by.-> V1
+
+    subgraph P2["Part II: POD-Galerkin ROM (src/rom/)"]
+        D["Snapshot ensembles<br/>train: 4 seeds, ν = 0.008<br/>unseen_ic, unseen_nu, control"]
+        E["POD basis via weighted SVD<br/>rank r ∈ {4, 8, 16, 32}"]
+        F["Galerkin operators L and Q<br/>da/dt = νLa + Q(a, a)"]
+        G["Reduced integration<br/>matrix-exponential IF-RK4"]
+        H["Optional DEIM hyper-reduction<br/>m interpolation points"]
+        D --> E --> F --> G
+        F --> H --> G
+    end
+    V2["Projection-error floor<br/>operator check vs. projected FOM RHS<br/>long-horizon stability<br/>unseen-condition evaluation"]
+    G -.verified by.-> V2
+
+    C --> D
+```
+
+# Part I: Full-Order Pseudo-Spectral Solver
+
+## Mathematical problem
+
+The 2D incompressible Navier-Stokes equations, in velocity-pressure form, are
+
+$$\partial_t \mathbf{u} + (\mathbf{u}\cdot\nabla)\mathbf{u} = -\nabla p + \nu\nabla^2 \mathbf{u}, \qquad \nabla\cdot\mathbf{u} = 0,$$
+
+on the doubly periodic domain $[0, L_x)\times[0, L_y)$. In two dimensions it is standard, and
+mathematically convenient, to work instead with the scalar vorticity
+$\omega = \partial_x v - \partial_y u$ and a streamfunction $\psi$ satisfying $\nabla\cdot\mathbf{u}=0$
+automatically. Taking the curl of the momentum equation eliminates the pressure entirely, giving a
+single scalar transport equation:
+
+$$\partial_t \omega + \mathbf{u}\cdot\nabla\omega = \nu\nabla^2\omega, \qquad \mathbf{u} = (\partial_y\psi,\, -\partial_x\psi), \qquad -\nabla^2\psi = \omega.$$
+
+## Governing equations and numerical method
+
+**Why vorticity-streamfunction, and why pseudo-spectral.** On a periodic domain with no solid
+boundaries, the vorticity-streamfunction formulation removes both the pressure (a Poisson equation
+that would otherwise have to be solved for $p$) and the incompressibility constraint (satisfied
+identically by construction, not enforced iteratively as in a velocity-pressure projection method).
+What remains is a single scalar advection-diffusion-type equation plus one Poisson solve per time
+step. On a periodic domain, the Fourier basis diagonalises every differential operator that appears
+(gradient, Laplacian, and hence the Poisson solve), so a Fourier pseudo-spectral discretisation turns
+every linear operation into an elementwise multiplication and gives spectral (faster than any fixed
+polynomial order) accuracy in space for smooth solutions, at the cost of $O(N^2\log N)$ FFTs per
+evaluation of the right-hand side. This is the standard method of choice for periodic 2D
+incompressible flow and turbulence studies (Orszag, 1971; Canuto et al., 2006).
+
+**Discretisation, term by term** (implementation in `src/`):
+
+- *Fourier differentiation and the streamfunction Poisson equation* (`src/grid.py`,
+  `src/operators.py`): on an $N_x\times N_y$ grid, wavenumbers $(k_x, k_y)$ are obtained from
+  `numpy.fft.fftfreq`; any derivative $\partial_x$ becomes multiplication by $ik_x$ in Fourier space.
+  The Poisson equation $-\nabla^2\psi=\omega$ becomes $\hat\psi = \hat\omega / (k_x^2+k_y^2)$,
+  elementwise, in $O(N^2\log N)$ via FFT.
+- *The zero Fourier mode*: $k=0$ makes the Poisson divisor singular. This is the usual
+  compatibility condition for a periodic Poisson equation: $\psi$ is only defined up to an additive
+  constant, which does not affect $\mathbf{u}=\nabla^\perp\psi$, so $\hat\psi(0,0)$ is set to zero by
+  convention (`operators.poisson_solve`).
+- *Velocity recovery*: $\hat u = ik_y\hat\psi$, $\hat v = -ik_x\hat\psi$. Because both components come
+  from derivatives of the same scalar $\psi$, $\nabla\cdot\mathbf{u} = \partial_x u + \partial_y v =
+  -k_xk_y\hat\psi + k_xk_y\hat\psi \equiv 0$ **identically**, to machine precision, by construction
+  (verified in `tests/test_operators.py::test_velocity_from_psi_is_divergence_free` and tracked
+  through full runs by the `max_divergence` diagnostic).
+- *Nonlinear advection* (`src/rhs.py`): $\mathbf{u}\cdot\nabla\omega$ is evaluated pseudo-spectrally:
+  $u, v, \omega_x, \omega_y$ are computed in Fourier space and transformed to physical space by
+  inverse FFT, multiplied pointwise, and transformed back. This quadratic product aliases energy from
+  wavenumber pairs whose sum exceeds the resolvable range back into the resolved range. The 2/3-rule
+  filter (Orszag, 1971), applied in `operators.dealias_mask` and `rhs.vorticity_rhs`, keeps integer
+  wavenumbers $|m|\le K$ in each direction with $3K<N$, i.e. $K=\lfloor (N-1)/3\rfloor$, projects the
+  participating state onto that band before the product, and projects the product (and any forcing)
+  back onto it. Two retained modes produce $|p+q|\le2K$, whose alias $p+q-N$ then satisfies
+  $|p+q-N|>K$, so no aliased contribution reaches a retained mode. This is checked against an exact
+  zero-padded convolution on even, odd and non-square grids (relative error below $7\times10^{-16}$;
+  `tests/test_dealiasing_exact.py`, `scripts/verify_dealiasing.py`). The truncated system then
+  conserves the nonlinear energy and enstrophy identities $\langle N(\omega),\psi\rangle=0$ and
+  $\langle N(\omega),\omega\rangle=0$ to round-off (below $4\times10^{-17}$). The earlier criterion
+  $|k|\le\tfrac23k_{\max}$ retained $|m|=N/3$ when $3\mid N$; on those grids its maximum coefficient
+  error against the exact product was $1.5\times10^{-2}$ ($N=96$) to $5.4\times10^{-2}$ ($N=24$).
+- *Time integration* (`src/solver.py`): the viscous term $\nu\nabla^2\omega$ is diagonal in Fourier
+  space and stiff at high wavenumber, so it is treated **exactly** via an integrating factor rather
+  than explicitly; the nonlinear term is stepped with classical explicit RK4 applied to the
+  integrating-factor-transformed variable (the "integrating factor RK4" scheme, e.g. Trefethen, 2000;
+  Canuto et al., 2006). The exact stage formulas, derived from first principles, are documented in the
+  `solver.py` module docstring. Because diffusion is integrated exactly, the time-step restriction
+  comes only from the explicit advection term, not from viscosity, however fine the grid.
+- *Time-step limit*: explicit RK4 is stable on the imaginary axis for $|\lambda\Delta t|\le2\sqrt2$,
+  which for the advection eigenvalues gives the worst-case bound $U_{\max}\Delta t/\Delta x\le0.97$ at
+  $N=128$. An inviscid probe (`scripts/cfl_stability_probe.py`, $N=128$, broadband initial condition,
+  1000 steps; `outputs/508346a/phase6_audit/`) conserves kinetic energy to $5\times10^{-4}$ at CFL
+  $\le0.5$, stays finite with 1.4% and 2.4% energy drift at CFL 1.0 and 1.25, and blows up at CFL
+  $\ge1.5$. All runs in this repository start at CFL at most $3.1\times10^{-3}$, and velocities decay
+  from there.
+
+One evaluation of the nonlinear term $\hat N(\hat\omega)$ (`rhs.vorticity_rhs`), called four times
+per IF-RK4 step, proceeds as follows. The viscous factor $e^{-\nu k^2 h}$ is applied separately by
+`solver.run`:
+
+```mermaid
+flowchart LR
+    W["ω̂ (Fourier space)"] --> B["2/3-rule mask<br/>keep 3|m| < N"]
+    B --> P["Poisson solve<br/>ψ̂ = ω̂ / k²,  ψ̂(0,0) = 0"]
+    P --> U["û = i k_y ψ̂<br/>v̂ = −i k_x ψ̂"]
+    B --> G["ω̂_x = i k_x ω̂<br/>ω̂_y = i k_y ω̂"]
+    U --> I["inverse FFT<br/>to physical space"]
+    G --> I
+    I --> M["pointwise product<br/>u ω_x + v ω_y"]
+    M --> F["FFT"] --> D["2/3-rule mask"] --> N["N̂ = −(u·∇ω)^ + f̂"]
+```
+
+## Implementation
+
+Reusable package under `src/`, not a notebook:
+
+```
+src/
+├── grid.py            SpectralGrid: wavenumbers, FFT/IFFT wrappers, Nyquist handling
+├── params.py           SimParams: all physical/numerical parameters in one dataclass
+├── operators.py         poisson_solve, velocity_from_psi, dealias_mask
+├── rhs.py               vorticity_rhs: pseudo-spectral nonlinear advection (+ optional forcing)
+├── solver.py             run(): integrating-factor RK4 time integration
+├── diagnostics.py        kinetic_energy, enstrophy, divergence_l2, max_divergence
+├── exact.py               Taylor-Green vortex exact solution
+├── manufactured.py         sympy-derived two-mode manufactured solution + forcing
+├── initial_conditions.py    reproducible random vorticity field, optional projection onto the retained band
+└── timing.py                interleaved wall-clock timing used by the benchmark scripts
+```
+
+## Verification and validation
+
+Each result below is produced by a script or test in this repository. The automated test suite
+(`tests/`, run with `pytest`) covers both parts of the project.
+
+**Operator-level checks** (`tests/test_operators.py`, `tests/test_dealiasing_exact.py`): the Poisson
+solve and velocity recovery are checked against a hand-derived single-Fourier-mode manufactured
+solution (exact to $10^{-10}$); the divergence-free identity is checked on a random field; the
+dealiased nonlinear term is checked against an exact zero-padded convolution (itself checked against
+a brute-force convolution sum) on $N=24, 25, 27, 32, 48, 64, 96$ and a $24\times27$ grid, together
+with the nonlinear energy and enstrophy conservation identities.
+
+**Taylor-Green vortex** (`src/exact.py`, `tests/test_taylor_green.py`,
+`examples/taylor_green.py`): on $[0,2\pi)^2$, $u=\cos(kx)\sin(ky)e^{-2\nu k^2t}$,
+$v=-\sin(kx)\cos(ky)e^{-2\nu k^2 t}$ is an **exact** solution of 2D Navier-Stokes, with vorticity
+$\omega=-2k\cos(kx)\cos(ky)e^{-2\nu k^2t}$. A property of this specific flow, verified directly in
+`test_taylor_green_nonlinear_term_is_zero`, is that $\mathbf{u}\cdot\nabla\omega\equiv 0$: because
+$\omega$ is proportional to a single Laplacian eigenfunction of $\psi$, the Jacobian $J(\psi,\omega)
+= cJ(\psi,\psi) = 0$ for any constant $c$. Vorticity therefore obeys pure linear diffusion, which the
+integrating factor solves exactly. Consequently, at $N=64$, $\nu=0.05$, $k=2$, $t_{\mathrm{end}}=0.3$:
+**relative $L^2$ error $= 7.03\times10^{-15}$**, i.e. floating-point roundoff, not a decaying
+discretisation error. This is an excellent check of the linear machinery (spectral derivatives,
+Poisson solve, diffusion/time-integration), but by itself it **cannot** detect a bug in the nonlinear
+advection term, since that term evaluates to zero either way.
+
+![Taylor-Green vortex: initial vorticity, numerical vorticity at t = 0.3, and pointwise error](outputs/71a93d3/verification/figures/taylor_green_validation.png)
+
+*Taylor-Green vortex at $N=64$, $\nu=0.05$, $k=2$. Left: $\omega(x,y,0)$. Centre: numerical
+$\omega$ at $t=0.3$. Right: pointwise error against the exact solution (colour scale $10^{-14}$).*
+
+**Manufactured solution for the nonlinear term** (`src/manufactured.py`,
+`scripts/derive_mms_forcing.py`, `tests/test_mms.py`): to close that gap, a streamfunction built from
+the **sum of two** non-parallel Fourier modes is used, so $\omega$ is not proportional to $\psi$ and
+the Jacobian is genuinely nonzero. The forcing term required to make this an exact solution of the
+forced vorticity equation is derived symbolically with `sympy` (method of manufactured solutions;
+Roache, 2002) rather than by hand, to eliminate transcription error, and evaluated via
+`sympy.lambdify`. At $N=64$, $\Delta t=2\times10^{-3}$, $t_{\mathrm{end}}=0.1$: **relative $L^2$
+error $=3.3\times10^{-15}$**. A temporal convergence sweep at fixed, fully resolved $N=64$
+($\Delta t \in \{0.02, 0.01, 0.005, 0.0025, 0.00125\}$) gives:
+
+| $\Delta t$ | relative $L^2$ error | observed order |
+|---:|---:|---:|
+| 0.02000 | $5.16\times10^{-11}$ | |
+| 0.01000 | $3.23\times10^{-12}$ | 4.000 |
+| 0.00500 | $2.02\times10^{-13}$ | 3.997 |
+| 0.00250 | $1.36\times10^{-14}$ | 3.890 |
+| 0.00125 | $4.48\times10^{-15}$ | 1.606 |
+
+confirming clean **4th-order** convergence of the RK4 nonlinear-term integration down to the point
+where the error reaches the double-precision floor ($\sim10^{-15}$), after which the observed order
+degrades because roundoff, not truncation error, dominates; the full range is shown. Reproduce with `python scripts/convergence_temporal.py`
+(figure: `outputs/71a93d3/verification/figures/convergence_temporal.png`).
+
+<p align="center">
+  <img src="outputs/71a93d3/verification/figures/convergence_temporal.png" width="480"
+       alt="Relative L2 error versus time step for the manufactured solution, following the O(dt^4) reference line until the roundoff floor">
+</p>
+
+*Temporal convergence for the manufactured solution at $N=64$. The observed error follows the
+$O(\Delta t^4)$ reference until it reaches the double-precision floor at the smallest step.*
+
+**Spatial resolution** (`scripts/convergence_spatial.py`): a pseudo-spectral method has no fixed
+polynomial spatial order for smooth periodic data. For the manufactured state used here,
+$|k_x|\le6$ and $|k_y|\le4$. Its unprojected quadratic Jacobian and forcing contain combination
+modes through $|k_x|=9$, but the 2/3-truncated semi-discrete equation projects both the
+participating state/nonlinear term and the forcing onto the same retained band $|m|\le K$,
+$K=\lfloor(N-1)/3\rfloor$. The exact state is therefore representable if and only if $K\ge6$, i.e.
+$N\ge19$; from there the spatial error is at roundoff level
+(`outputs/71a93d3/verification/results/convergence_spatial.txt`):
+
+| $N$ | retained band $K$ | relative $L^2$ error |
+|---:|---:|---:|
+| 8 | 2 | $2.84\times10^{-2}$ |
+| 12 | 3 | $3.01\times10^{-2}$ |
+| 16 | 5 | $3.33\times10^{-2}$ |
+| 18 | 5 | $3.33\times10^{-2}$ |
+| 19 | 6 | $7.73\times10^{-15}$ |
+| 20 | 6 | $7.06\times10^{-15}$ |
+| 21 | 6 | $6.72\times10^{-15}$ |
+| 24 | 7 | $6.37\times10^{-15}$ |
+| 32 | 10 | $7.00\times10^{-15}$ |
+| 48 | 15 | $6.37\times10^{-15}$ |
+
+Below the threshold the state is truncated; no algebraic convergence slope is claimed. $N=18$ is not
+sufficient: it resolves the state only under the earlier endpoint-retaining criterion, which was not
+alias-free (that implementation reported $7.0\times10^{-15}$ at $N=18$).
+
+**Physical diagnostics** (`src/diagnostics.py`, `tests/test_diagnostics.py`): for unforced periodic
+2D Navier-Stokes, advection conserves kinetic energy exactly and only viscosity dissipates it, giving
+the exact identity $dE/dt = -2\nu\Omega(t)$ (energy budget). On a broadband random vorticity field
+($N=48$, $\nu=0.02$, `examples/decaying_turbulence.py --config smoke`), a central-difference estimate
+of $dE/dt$ from saved snapshots matches $-2\nu\Omega(t)$ to a maximum relative mismatch of
+$4.1\times10^{-6}$ (interior points); this figure is limited by the finite-difference estimate of
+$dE/dt$, not by the solver. Divergence of the recovered velocity field stays below $10^{-9}$ in every
+test (typically $10^{-17}$, zero up to roundoff), consistent with the identically-zero divergence
+derived above.
+
+## Experiments

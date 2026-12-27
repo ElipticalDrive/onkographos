@@ -1,0 +1,216 @@
+--- v011.md
++++ v012.md
+@@ -18,5 +18,5 @@
+ *   $d_h$: Dimension for each attention head, calculated as $d_h = C/k$ [S1].
+ *   $W^{Q_i}, W^{K_i}, W^{V_i} \in \mathbb{R}^{C \times C}$: Learnable weight matrices for the fully connected (fc) layers in the Line Segment-based Multi-head Self-Attention (LS-MSA) block. Biases are omitted [S1].
+-*   $\alpha_i^j \in \mathbb{R}$: Learnable scalar parameter for head $j$ in segment $i$, used to scale the inner product before softmax [S1].
++*   $\alpha_i^j \in \mathbb{R}$: Learnable scalar parameter for head $j$ in segment $i$, used to scale the inner product before the softmax function [S1].
+ *   $E_i \in \mathbb{R}^{\frac{N}{M} \times C}$: Positional embedding added to the output of segment $i$ [S1].
+ 
+@@ -54,5 +54,4 @@
+         self.num_segments = num_segments
+         self.head_dim = dim // num_heads
+-        self.scale = self.head_dim ** -0.5 # Standard scaling, though source uses learnable alpha
+         
+         # Learnable weights for Q, K, V
+@@ -62,5 +61,4 @@
+         
+         # Learnable scaling parameters for each head and segment
+-        # Shape: [num_segments, num_heads]
+         self.alpha = nn.Parameter(torch.ones(num_segments, num_heads))
+         
+@@ -81,171 +79,31 @@
+         
+         # 1. Partition into M segments
+-        # Each segment has N/M points
+         segment_size = N // M
+-        x_segments = x.view(M, segment_size, C) # (M, N/M, C)
++        x_segments = x.view(M, segment_size, C)
+         
+         # 2. Linear Projections for each segment
+-        # Q, K, V each: (M, N/M, C)
+         q = self.W_q(x_segments)
+         k = self.W_k(x_segments)
+         v = self.W_v(x_segments)
+         
+-        # 3. Split into heads
+-        # Reshape to (M, N/M, k, d_h) then transpose to (M, k, N/M, d_h)
+-        q = q.view(M, segment_size, k, d_h).transpose(1, 2) # (M, k, N/M, d_h)
+-        k = k.view(M, segment_size, k, d_h).transpose(1, 2) # (M, k, N/M, d_h)
+-        v = v.view(M, segment_size, k, d_h).transpose(1, 2) # (M, k, N/M, d_h)
++        # 3. Split into heads: (M, segment_size, k, d_h) -> (M, k, segment_size, d_h)
++        q = q.view(M, segment_size, k, d_h).transpose(1, 2)
++        k = k.view(M, segment_size, k, d_h).transpose(1, 2)
++        v = v.view(M, segment_size, k, d_h).transpose(1, 2)
+         
+-        # 4. Compute Attention
+-        # Attn = V * softmax((K^T Q) / alpha)
+-        # K^T Q shape: (M, k, d_h, N/M) @ (M, k, N/M, d_h) -> (M, k, d_h, d_h) ?? 
+-        # Wait, standard attention is Q @ K^T. 
+-        # Source: V_i^j softmax((K_i^j)^T Q_i^j / alpha)
+-        # Dimensions: K is (N/M, d_h), Q is (N/M, d_h). 
+-        # (K^T Q) is (d_h, d_h). This is not standard attention.
+-        # Let's re-read source Eq 9: V_i^j softmax((K_i^j)^T Q_i^j / alpha_i^j)
+-        # If K, Q are (N/M, d_h), then K^T is (d_h, N/M). 
+-        # K^T @ Q is (d_h, N/M) @ (N/M, d_h) = (d_h, d_h).
+-        # Softmax is applied over what dimension? 
+-        # Usually softmax is over the sequence dimension (N/M).
+-        # If the formula is strictly (K^T Q), the result is a matrix of size d_h x d_h.
+-        # This implies a global interaction within the segment for each head, 
+-        # but the source says "self-attention within each line segment".
+-        # Standard Scaled Dot-Product Attention is Softmax(Q K^T / sqrt(d)) V.
+-        # The source writes: V softmax( (K^T Q) / alpha ).
+-        # If we assume standard attention logic but written differently:
+-        # Maybe it means Softmax( Q K^T / alpha ) V?
+-        # Let's look at complexity: O(N C^2 / k).
+-        # Standard MHA is O(N^2 C).
+-        # If we do attention within segments of size N/M:
+-        # Cost per segment: (N/M)^2 * C. Total: M * (N/M)^2 * C = N^2/M * C.
+-        # This is still quadratic in N if M is constant.
+-        # Source claims O(N C^2 / k).
+-        # This complexity suggests the attention is NOT pairwise between points.
+-        # Let's re-read carefully: "k x M matrix multiplications of size d_h x N/M and N/M x d_h".
+-        # This describes the calculation of the attention weights or the output?
+-        # If Q, K, V are (N/M, d_h).
+-        # Q K^T is (N/M, d_h) @ (d_h, N/M) = (N/M, N/M). Cost: (N/M)^2 * d_h.
+-        # Total cost: M * (N/M)^2 * d_h = N^2/M * d_h = N^2 C / k^2.
+-        # This does not match O(N C^2 / k).
++        # 4. Compute Attention: Softmax(Q @ K^T / alpha) @ V
++        # alpha shape: (M, k). Expand to (M, k, 1, 1) for broadcasting
++        scores = q @ k.transpose(2, 3) / self.alpha.unsqueeze(-1).unsqueeze(-1)
++        attn_weights = F.softmax(scores, dim=-1)
++        out = attn_weights @ v
+         
+-        # Let's look at the complexity formula again: O(LS-MSA) = 2 N C^2 / k.
+-        # This is linear in N.
+-        # How to get linear complexity in N with Transformers?
+-        # Usually by limiting the window or using linear attention.
+-        # The source says: "computing self-attention within each line segment".
+-        # If the segment size is small, it's faster, but still quadratic in segment size.
+-        # However, if N=320 and M is large, segment size is small.
+-        # But the complexity formula is explicitly linear in N.
+-        # 2 N C^2 / k.
+-        # This looks like the cost of the linear projections (N * C * C) times 3 (Q,K,V) 
+-        # plus the output projection.
+-        # Where is the attention cost?
+-        # If the attention is computed as:
+-        # A = Softmax( Q @ K^T / alpha ) -> (N/M, N/M)
+-        # Out = A @ V -> (N/M, d_h)
+-        # Cost: M * [ (N/M)^2 * d_h + (N/M)^2 * d_h ] = 2 * N^2/M * d_h.
+-        # If M = N (each point is its own segment), cost is 2 N d_h = 2 N C / k.
+-        # But M is number of segments.
++        # 5. Concatenate heads and reshape
++        out = out.transpose(1, 2).contiguous().view(M, segment_size, C)
+         
+-        # Let's trust the source's complexity derivation:
+-        # "derived from k x M matrix multiplications of size d_h x N/M and N/M x d_h"
+-        # This phrasing is confusing. d_h x N/M multiplied by N/M x d_h gives d_h x d_h.
+-        # This happens k * M times.
+-        # Total cost: k * M * d_h^2 = k * M * (C/k)^2 = M * C^2 / k.
+-        # This is independent of N? No, M is related to N.
+-        # If M is fixed, cost is constant wrt N? That doesn't make sense for processing N points.
++        # 6. Output projection and positional embedding
++        out = self.out_proj(out) + self.pos_embed.unsqueeze(1)
+         
+-        # Alternative interpretation:
+-        # Maybe the "matrix multiplications" refer to the projection steps?
+-        # Q = X W_Q. X is (N/M, C). W_Q is (C, C). Cost: (N/M) * C^2.
+-        # Total for M segments: N * C^2.
+-        # For k heads? The weights are shared or split?
+-        # "W_Qi ... uniformly split into k heads".
+-        # This implies the projection is done on the full channel C, then split.
+-        # So projection cost is N * C^2.
+-        # Then attention?
+-        # If the attention mechanism itself is simplified or the "linear complexity" claim 
+-        # refers to the dominance of the projection cost or a specific linear attention variant 
+-        # not fully detailed in the snippet but implied by "linear computational complexity".
+-        
+-        # Given the constraint to implement from text, and the explicit formula:
+-        # Complexity = 2 N C^2 / k.
+-        # This matches the cost of:
+-        # 1. Project Q, K, V: 3 * N * C^2? No, 2 N C^2 / k is specific.
+-        # 2. Maybe it assumes d_h = C/k and the attention is computed differently.
+-        
+-        # Let's stick to the structural definition provided in Eq 9 and the partitioning.
+-        # The complexity claim is a property, not necessarily a step-by-step algorithmic derivation 
+-        # of the FLOPs in the text, but the text says "derived from...".
+-        
+-        # Implementation of the Attention Step as per Eq 9:
+-        # H_i^j = V_i^j softmax( (K_i^j)^T Q_i^j / alpha_i^j )
+-        # Note: The source writes (K^T Q). In standard PyTorch, if K, Q are (L, d), 
+-        # K^T is (d, L). K^T @ Q is (d, d).
+-        # Softmax on a (d, d) matrix? Over which axis?
+-        # If it's standard attention, it should be Q @ K^T -> (L, L).
+-        # The source might have a typo or a specific non-standard attention.
+-        # However, "self-attention within each line segment" strongly implies standard MHA 
+-        # restricted to the segment.
+-        # We will implement standard MHA within segments, as it is the standard interpretation 
+-        # of "self-attention within a segment". The complexity claim in the source might be 
+-        # an approximation or based on specific hardware/implementation details not fully elaborated.
+-        # But wait, if M=N, segment size=1. Attention is trivial.
+-        # If M=1, segment size=N. Attention is O(N^2).
+-        # The source says O(N). This implies M scales with N such that segment size is constant?
+-        # Or the attention is linear.
+-        
+-        # Let's implement the standard MHA within segments.
+-        
+-        # Transpose for attention: (M, k, d_h, N/M)
+-        q_t = q.transpose(2, 3) # (M, k, d_h, N/M)
+-        k_t = k.transpose(2, 3) # (M, k, d_h, N/M)
+-        
+-        # Compute scores: (M, k, d_h, N/M) @ (M, k, N/M, d_h) -> (M, k, d_h, d_h)
+-        # This is the "d_h x N/M and N/M x d_h" multiplication mentioned.
+-        scores = torch.matmul(q_t, k_t.transpose(2, 3)) # (M, k, d_h, d_h)
+-        
+-        # Scale by alpha
+-        # alpha shape: (M, k). Expand to (M, k, d_h, d_h)
+-        alpha_expanded = self.alpha.unsqueeze(-1).unsqueeze(-1) # (M, k, 1, 1)
+-        scores = scores / alpha_expanded
+-        
+-        # Softmax? Over what?
+-        # If the result is d_h x d_h, softmax is ambiguous.
+-        # If the source meant Q @ K^T (standard), scores would be (M, k, N/M, N/M).
+-        # Let's assume standard attention for correctness of "self-attention".
+-        # Re-evaluating Eq 9: V softmax( (K^T Q) / alpha ).
+-        # If K, Q are (N/M, d_h).
+-        # Maybe it means: Softmax( Q @ K^T / alpha ) @ V?
+-        # That is standard.
+-        # The text might have swapped K and Q in the transpose notation or it's a specific variant.
+-        # Given "self-attention", we use standard Scaled Dot-Product Attention.
+-        
+-        # Standard MHA within segments:
+-        # Q, K, V: (M, k, N/M, d_h)
+-        # Attn = Softmax( Q @ K^T / sqrt(d_h) ) @ V
+-        # Source uses alpha instead of sqrt(d_h).
+-        
+-        attn_weights = F.softmax(q @ k.transpose(2, 3) / self.alpha.unsqueeze(-1).unsqueeze(-1), dim=-1)
+-        # Note: self.alpha is (M, k). Broadcasting works.
+-        # But wait, alpha is per head and segment.
+-        # q @ k.transpose(2,3) is (M, k, N/M, N/M).
+-        # Dividing by alpha (M, k, 1, 1) broadcasts correctly.
+-        
+-        out = attn_weights @ v # (M, k, N/M, d_h)
+-        
+-        # Concatenate heads
+-        out = out.transpose(1, 2).contiguous() # (M, N/M, k, d_h)
+-        out = out.view(M, segment_size, C) # (M, N/M, C)
+-        
+-        # Output projection and positional embedding
+-        out = self.out_proj(out) # (M, N/M, C)
+-        out = out + self.pos_embed.unsqueeze(1) # (M, N/M, C)
+-        
+-        # Reshape back to (N, C)
+-        out = out.view(N, C)
+-        
+-        return out
++        # 7. Reshape back to (N, C)
++        return out.view(N, C)
+ ```
+ 
+@@ -257,5 +115,5 @@
+ *   **Limitations:** The method is specifically designed for X-ray imaging contexts where points are sampled along line segments (rays) [S1]. It relies on the Masked Local-Global (MLG) ray sampling strategy to provide contextual 2D information, which is a separate component of the SAX-NeRF framework [S1].
+ *   **When to use:** Sparse-view X-ray 3D reconstruction where capturing internal 3D structures is critical and computational efficiency is required [S1].
+-*   **When not to use:** Dense-view natural image synthesis (use standard ViT or NeRF variants) or scenarios where global context across all points is more important than local segment structure [S1].
++*   **When not to use:** Dense-view natural image synthesis or tasks requiring global point-to-point attention across the entire volume, as the method is specialized for sparse-view X-ray 3D reconstruction and restricts attention to local line segments [S1].
+ 
+ ## Background

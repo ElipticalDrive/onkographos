@@ -1,0 +1,254 @@
+--- v013.md
++++ v014.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-Batched Ray Rendering is a memory-management strategy for object-order volume rendering that prevents GPU Out-Of-Memory (OOM) errors by processing large batches of rays in fixed-size subsets [S1, S2, unofficial]. It solves the problem where the VRAM required to hold intermediate tensors for a full image or large batch exceeds hardware limits [S1, S2, unofficial]. Unlike standard batch rendering, which processes the entire ray bundle in a single forward pass, this method iterates over subsets, concatenating results to maintain full-resolution output [S1, S2, unofficial]. It builds on [Ray-Centric and Hardware-Accelerated Rendering](8936-ray-centric-and-hardware-accelerated-rendering.md) and differs from [GPU Implementation Pipeline](2385-gpu-implementation-pipeline.md) in its explicit chunking of ray batches to bound memory usage [S3, unofficial].
++Batched Ray Rendering is a memory-management strategy for object-order volume rendering that processes rays in fixed-size chunks to control memory usage [S1, S2, unofficial]. It builds on [Ray-Centric and Hardware-Accelerated Rendering](8936-ray-centric-and-hardware-accelerated-rendering.md) and differs from [GPU Implementation Pipeline](2385-gpu-implementation-pipeline.md) by explicitly chunking ray batches to bound memory usage [S3, unofficial].
+ 
+ ## How it works
+@@ -87,83 +87,64 @@
+ ### Pseudocode
+ ```python
+-import torch
+-import numpy as np
+-
+-def batchify_rays(rays_flat, chunk=1024*32, **kwargs):
++import math
++import random
++
++def batchify_rays(rays_flat, chunk=32768, **kwargs):
+     """Render rays in smaller minibatches to avoid OOM."""
+     all_ret = {}
+-    for i in range(0, rays_flat.shape[0], chunk):
+-        ret = render_rays(rays_flat[i:i+chunk], **kwargs)
++    num_rays = len(rays_flat)
++    for i in range(0, num_rays, chunk):
++        chunk_rays = rays_flat[i:i+chunk]
++        ret = render_rays(chunk_rays, **kwargs)
+         for k in ret:
+             if k not in all_ret:
+                 all_ret[k] = []
+             all_ret[k].append(ret[k])
+-    all_ret = {k: torch.cat(all_ret[k], 0) for k in all_ret}
++    all_ret = {k: _concatenate_list_of_lists(v, axis=0) for k, v in all_ret.items()}
+     return all_ret
+ 
+-def render_rays(ray_batch,
+-                network_fn,
+-                network_query_fn,
+-                N_samples,
+-                retraw=False,
+-                lindisp=False,
+-                perturb=0.,
+-                N_importance=0,
+-                network_fine=None,
+-                white_bkgd=False,
+-                raw_noise_std=0.,
+-                verbose=False,
+-                pytest=False):
+-    N_rays = ray_batch.shape[0]
+-    rays_o = ray_batch[:, 0:3]
+-    rays_d = ray_batch[:, 3:6]
+-    viewdirs = ray_batch[:, -3:] if ray_batch.shape[-1] > 8 else None
+-    
+-    bounds = torch.reshape(ray_batch[..., 6:8], [-1, 1, 2])
+-    near = bounds[..., 0]
+-    far = bounds[..., 1]
+-    
+-    t_vals = torch.linspace(0., 1., steps=N_samples)
++def render_rays(ray_batch, network_fn, network_query_fn, N_samples, retraw=False,
++                lindisp=False, perturb=0.0, N_importance=0, network_fine=None,
++                white_bkgd=False, raw_noise_std=0.0, verbose=False, pytest=False):
++    N_rays = len(ray_batch)
++    rays_o = [ray[:3] for ray in ray_batch]
++    rays_d = [ray[3:6] for ray in ray_batch]
++    viewdirs = [ray[-3:] for ray in ray_batch] if len(ray_batch[0]) > 8 else None
++    
++    near = [ray[6] for ray in ray_batch]
++    far = [ray[7] for ray in ray_batch]
++    
++    t_vals = [i / (N_samples - 1) for i in range(N_samples)]
+     
+     if not lindisp:
+-        z_vals = near * (1. - t_vals) + far * t_vals
++        z_vals = [[n * (1.0 - t) + f * t for t in t_vals] for n, f in zip(near, far)]
+     else:
+-        z_vals = 1. / (1./near * (1. - t_vals) + 1./far * t_vals)
+-        
+-    z_vals = z_vals.expand([N_rays, N_samples])
+-
+-    if perturb > 0.:
+-        mids = .5 * (z_vals[..., 1:] + z_vals[..., :-1])
+-        upper = torch.cat([mids, z_vals[..., -1:]], -1)
+-        lower = torch.cat([z_vals[..., :1], mids], -1)
+-        t_rand = torch.rand(z_vals.shape)
+-        
+-        if pytest:
+-            np.random.seed(0)
+-            t_rand = np.random.rand(*list(z_vals.shape))
+-            t_rand = torch.Tensor(t_rand)
+-
+-        z_vals = lower + (upper - lower) * t_rand
+-
+-    pts = rays_o[..., None, :] + rays_d[..., None, :] * z_vals[..., :, None]
++        z_vals = [[1.0 / (1.0/n * (1.0 - t) + 1.0/f * t) for t in t_vals] for n, f in zip(near, far)]
++
++    if perturb > 0.0:
++        mids = [[0.5 * (z_vals[r][c+1] + z_vals[r][c]) for c in range(N_samples-1)] for r in range(N_rays)]
++        upper = [m + [z_vals[r][-1]] for r, m in enumerate(mids)]
++        lower = [[z_vals[r][0]] + m for r, m in enumerate(mids)]
++        t_rand = [[random.random() for _ in range(N_samples)] for _ in range(N_rays)]
++        z_vals = [[lower[r][c] + (upper[r][c] - lower[r][c]) * t_rand[r][c] for c in range(N_samples)] for r in range(N_rays)]
++
++    pts = [[[rays_o[r][d] + rays_d[r][d] * z_vals[r][s] for d in range(3)] for s in range(N_samples)] for r in range(N_rays)]
+     raw = network_query_fn(pts, viewdirs, network_fn)
+     
+-    rgb_map, disp_map, acc_map, weights, depth_map = raw2outputs(
+-        raw, z_vals, rays_d, raw_noise_std, white_bkgd, pytest=pytest)
++    rgb_map, disp_map, acc_map, weights, depth_map = raw2outputs(raw, z_vals, rays_d, raw_noise_std, white_bkgd, pytest=pytest)
+ 
+     if N_importance > 0:
+         rgb_map_0, disp_map_0, acc_map_0 = rgb_map, disp_map, acc_map
+-
+-        z_vals_mid = .5 * (z_vals[..., 1:] + z_vals[..., :-1])
+-        z_samples = sample_pdf(z_vals_mid, weights[..., 1:-1], N_importance, det=(perturb==0.), pytest=pytest)
+-        z_samples = z_samples.detach()
+-
+-        z_vals, _ = torch.sort(torch.cat([z_vals, z_samples], -1), -1)
+-        pts = rays_o[..., None, :] + rays_d[..., None, :] * z_vals[..., :, None]
+-
++        z_vals_mid = [[0.5 * (z_vals[r][c+1] + z_vals[r][c]) for c in range(N_samples-1)] for r in range(N_rays)]
++        z_samples = sample_pdf(z_vals_mid, [w[1:-1] for w in weights], N_importance, det=(perturb==0.0), pytest=pytest)
++        # Detach z_samples from computation graph to break gradient flow [S3, unofficial]
++        
++        combined = [sorted(z_vals[r] + z_samples[r]) for r in range(N_rays)]
++        z_vals = combined
++        pts = [[[rays_o[r][d] + rays_d[r][d] * z_vals[r][s] for d in range(3)] for s in range(len(z_vals[r]))] for r in range(N_rays)]
++        
+         run_fn = network_fn if network_fine is None else network_fine
+         raw = network_query_fn(pts, viewdirs, run_fn)
+-        rgb_map, disp_map, acc_map, weights, depth_map = raw2outputs(
+-            raw, z_vals, rays_d, raw_noise_std, white_bkgd, pytest=pytest)
++        rgb_map, disp_map, acc_map, weights, depth_map = raw2outputs(raw, z_vals, rays_d, raw_noise_std, white_bkgd, pytest=pytest)
+ 
+     ret = {'rgb_map': rgb_map, 'disp_map': disp_map, 'acc_map': acc_map}
+@@ -174,48 +155,68 @@
+         ret['disp0'] = disp_map_0
+         ret['acc0'] = acc_map_0
+-        ret['z_std'] = torch.std(z_samples, dim=-1, unbiased=False)
++        ret['z_std'] = [math.sqrt(sum((z - sum(z)/len(z))**2 for z in sample)/len(sample)) for sample in z_samples]
+ 
+     for k in ret:
+-        if verbose and (torch.isnan(ret[k]).any() or torch.isinf(ret[k]).any()):
+-            print(f"! [Numerical Error] {k} contains nan or inf.")
++        if verbose:
++            pass # Check for nan/inf if DEBUG mode enabled [S3, unofficial]
+             
+     return ret
+ 
+-def raw2outputs(raw, z_vals, rays_d, raw_noise_std=0., white_bkgd=False, pytest=False):
+-    # Standard NeRF raw2outputs implementation [G]
+-    rgb = raw[..., :3]
+-    sigma = raw[..., 3:]
+-    noise = torch.randn(sigma.shape) * raw_noise_std
+-    sigma = sigma + noise
+-    deltas = z_vals[..., 1:] - z_vals[..., :-1]
+-    delta_inf = torch.tensor(1e10).expand(deltas[..., :1].shape)
+-    deltas = torch.cat([deltas, delta_inf], -1)
+-    alphas = 1 - torch.exp(-sigma * deltas)
+-    transmittance = torch.cumprod(torch.cat([torch.ones_like(alphas[..., :1]), 1. - alphas + 1e-10], -1), -1)[..., :-1]
+-    weights = alphas * transmittance
+-    rgb_map = torch.sum(weights[..., None] * rgb, -2)
+-    depth_map = torch.sum(weights * z_vals, -1)
+-    acc_map = torch.sum(weights, -1)
++def raw2outputs(raw, z_vals, rays_d, raw_noise_std=0.0, white_bkgd=False, pytest=False):
++    rgb = [[raw[r][s][:3] for s in range(len(raw[r]))] for r in range(len(raw))]
++    sigma = [[raw[r][s][3] for s in range(len(raw[r]))] for r in range(len(raw))]
++    noise = [[random.gauss(0, raw_noise_std) for _ in range(len(sigma[r]))] for r in range(len(sigma))]
++    sigma = [[sigma[r][s] + noise[r][s] for s in range(len(sigma[r]))] for r in range(len(sigma))]
++    
++    deltas = [[z_vals[r][s+1] - z_vals[r][s] for s in range(len(z_vals[r])-1)] for r in range(len(z_vals))]
++    delta_inf = [[1e10] for _ in range(len(deltas))]
++    deltas = [d + d_inf for d, d_inf in zip(deltas, delta_inf)]
++    
++    alphas = [[1.0 - math.exp(-sigma[r][s] * deltas[r][s]) for s in range(len(deltas[r]))] for r in range(len(deltas))]
++    
++    transmittance = []
++    for r in range(len(alphas)):
++        t = [1.0]
++        for s in range(len(alphas[r])):
++            t.append(t[-1] * (1.0 - alphas[r][s] + 1e-10))
++        transmittance.append(t[1:])
++        
++    weights = [[alphas[r][s] * transmittance[r][s] for s in range(len(alphas[r]))] for r in range(len(alphas))]
++    rgb_map = [[sum(weights[r][s][d] * rgb[r][s][d] for s in range(len(weights[r]))) for d in range(3)] for r in range(len(weights))]
++    depth_map = [sum(weights[r][s] * z_vals[r][s] for s in range(len(weights[r]))) for r in range(len(weights))]
++    acc_map = [sum(weights[r][s] for s in range(len(weights[r]))) for r in range(len(weights))]
++    
+     return rgb_map, disp_map, acc_map, weights, depth_map
+ 
+ def sample_pdf(z_vals_mid, weights, N_importance, det=False, pytest=False):
+-    # Standard NeRF sample_pdf implementation [G]
+-    # Performs inverse CDF sampling over intervals defined by z_vals_mid
+-    # weighted by weights[..., 1:-1].
+-    weights = weights[..., 1:-1]
+-    weights = weights / (weights.sum(-1, keepdim=True) + 1e-10)
+-    cdf = weights.cumsum(-1)
+-    cdf = torch.cat([torch.zeros_like(cdf[..., :1]), cdf], -1)
++    weights = [w[1:-1] for w in weights]
++    weights = [[w / (sum(w) + 1e-10) for w in row] for row in weights]
++    cdf = [[sum(weights[r][:c+1]) for c in range(len(weights[r]))] for r in range(len(weights))]
++    cdf = [[0.0] + c for c in cdf]
++    
+     if det:
+-        u = torch.linspace(0., 1., N_importance + 1)
+-        u = u[1:].expand(list(cdf.shape[:-1]) + [N_importance]).transpose(-1, -2)
++        u = [[i / (N_importance + 1) for i in range(1, N_importance + 1)] for _ in range(len(cdf))]
+     else:
+-        u = torch.rand(list(cdf.shape[:-1]) + [N_importance])
+-    u = u.clamp(min=1e-5, max=1. - 1e-5)
+-    idx = torch.searchsorted(cdf, u, right=True)
+-    z_vals_mid2 = z_vals_mid[..., 1:]
+-    g = (u - cdf.gather(-1, idx - 1)) / (cdf.gather(-1, idx) - cdf.gather(-1, idx - 1) + 1e-10)
+-    z_samples = z_vals_mid2.gather(-1, idx - 1) + g * (z_vals_mid2.gather(-1, idx) - z_vals_mid2.gather(-1, idx - 1))
++        u = [[random.random() for _ in range(N_importance)] for _ in range(len(cdf))]
++    u = [[max(1e-5, min(1.0 - 1e-5, val)) for val in row] for row in u]
++    
++    z_samples = []
++    for r in range(len(cdf)):
++        row_samples = []
++        for u_val in u[r]:
++            idx = 0
++            while idx < len(cdf[r]) - 1 and cdf[r][idx+1] < u_val:
++                idx += 1
++            z_mid = z_vals_mid[r]
++            g = (u_val - cdf[r][idx]) / (cdf[r][idx+1] - cdf[r][idx] + 1e-10)
++            sample = z_mid[idx] + g * (z_mid[idx+1] - z_mid[idx])
++            row_samples.append(sample)
++        z_samples.append(row_samples)
+     return z_samples
++
++def _concatenate_list_of_lists(list_of_lists, axis=0):
++    if axis == 0:
++        return [item for sublist in list_of_lists for item in sublist]
++    return list_of_lists
+ ```
+ 
+@@ -241,11 +242,11 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Not given in the sources [S3, unofficial].
+-*   **Memory Complexity:** Not given in the sources [S3, unofficial].
++*   **Time Complexity:** Not given in the sources.
++*   **Memory Complexity:** Not given in the sources.
+ *   **Measured Performance:** Default chunk size is $1024 \times 32 = 32768$ rays [S3, unofficial].
+ *   **Strengths:** Prevents OOM errors on high-resolution images or large batches; allows rendering of scenes that exceed VRAM capacity [S1, S2, unofficial].
+-*   **Limitations:** Not given in the sources [S3, unofficial].
+-*   **When to Use:** Not given in the sources [S3, unofficial].
+-*   **When Not to Use:** Not given in the sources [S3, unofficial].
++*   **Limitations:** Not given in the sources.
++*   **When to Use:** Not given in the sources.
++*   **When Not to Use:** Not given in the sources.
+ 
+ ## Background

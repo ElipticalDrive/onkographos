@@ -1,0 +1,1145 @@
+GPU- and CPU-accelerated physically-based spectral path tracer for Julia, built on KernelAbstractions.jl. Used as the ray tracing backend for Makie.jl via RayMakie. - Depth of field from an f-stop, a focus point and a bladed aperture by jkrumbiegel · Pull Request #50 · JuliaGraphics/Hikari.jl
+
+Depth of field from an f-stop, a focus point and a bladed aperture by jkrumbiegel · Pull Request #50 · JuliaGraphics/Hikari.jl · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+jkrumbiegel
+commented
+Nov 11, 2026
+Copy link
+Copy Markdown
+Collaborator
+🤖:
+Depth of field as in Blender: an f-stop, a focus target and a bladed aperture.
+```
+Hikari.PerspectiveCamera(eye, lookat, film; fov = 28, fstop = 1.4, focus = Point3f(0, 0.04, 0.04),
+                         aperture_blades = 6, aperture_rotation = 0.3)
+```
+The f-stop becomes the lens radius with Cycles' formula, focal length / (2 × f-stop), where the focal length follows from fov on a 36 mm sensor across the longer side of the image. So scene units are meters, and the blur grows when zooming in, as with a real lens. The scene above is tabletop sized, at human scale the same f-stops blur much less.
+focus is the look-at point by default, else a distance, or a point whose depth along the view is used (Blender's focus object). With aperture_blades > 0 the lens is a regular polygon instead of a disk, which gives polygonal bokeh.
+The Makie side is MakieOrg/Makie.jl#5907.
+SimonDanisch
+added 30 commits
+June 3, 2026 21:07
+volpath: inline Sobol sample generation into each consumer kernel
+…
+5dccbbd
+```
+Per-kernel GPU timing on killeroo (Lava.with_dispatch_timing,
+2026-06-03) showed `vp_generate_ray_samples_kernel!` was 58% of GPU
+time and `vp_generate_camera_rays_kernel!` was 36%, while the actual
+path-tracing kernels (`vp_trace_and_shade`, `vp_shade_surface_hits`,
+`vp_trace_shadow_rays`, `vp_handle_escaped_rays`) were collectively
+0.1% of GPU time. The pre-compute-then-read RaySamples pattern
+(pbrt-v4 wavefront/samples.cpp) was costing far more in memory traffic
++ dispatch overhead than the Sobol computation itself.
+
+This commit removes `vp_generate_ray_samples_kernel!` entirely. Each
+consumer now generates only the Sobol dimensions it needs, inline,
+from `(work.pixel_index, sample_idx, work.depth)`. The dimension
+allocation matches pbrt-v4 / the deleted kernel exactly: base_dim =
+6 + 7 * depth, then dim+1 (1D light select), dim+3 (2D light pos),
+dim+4 (1D BSDF component), dim+6 (2D BSDF direction), dim+7 (1D RR).
+
+Touched consumers:
+  * `surface_direct_lighting_inner!`   (surface-eval.jl)
+  * `evaluate_material_inner!`         (surface-eval.jl)
+  * `medium_direct_lighting_inner!`    (medium-scatter.jl)
+  * `medium_scatter_inner!`            (medium-scatter.jl)
+
+Plus the kernels and high-level wrappers that pass `sobol_rng` and
+`sample_idx` through instead of the five `pixel_samples_*` SOA arrays.
+`vp_trace_and_shade_kernel!` (intersection.jl) is fused with shading
+since the opt4 inline-shadow commit, so it gets the same change.
+
+`VolPathState.pixel_samples` field + its `n_pixels * sizeof(VPRaySamples)`
+allocation is gone (saves ~80 MB on a 2 Mpx scene). `VPRaySamples`
+struct itself is gone from workitems.jl. The `vp_generate_ray_samples!`
+call in `render!` is gone — one fewer dispatch + barrier per bounce.
+
+Wall-clock results on RTX 4000 Ada, HW RT, native settings,
+min of 4 trials:
+
+  scene          before     after      Δ        vs OptiX (before / after)
+  killeroo_gold  2023 ms    1532 ms    -24.3%   2.84× / 2.15×
+  crown          3676 ms    3298 ms    -10.3%   2.19× / 1.97×
+  bunny_cloud    2079 ms    1978 ms    -4.9%    0.74× / 0.70×
+  materials       894 ms     879 ms    -1.7%    0.89× / 0.87×
+
+Wins scale with how much of the scene's time was in surface shading
+(where Sobol dominated). The surface-heavy killeroo + crown move
+substantially closer to OptiX; the volumetric scenes already winning
+get a small additional cushion.
+
+Correctness verified at 16 spp on light_point_top,
+shadow_sphere_on_plane_arealight, mat_dielectric_light_point,
+medium_cloud_point, tex_diffuse_checker_light_point, and
+mat_conductor_gold_light_area — all six pass the existing tile_score +
+energy_ratio thresholds.
+
+Sample-stream identity preserved: the same `(px, py, sample_idx,
+base_dim + offset)` quadruples reach the Sobol matrices regardless
+of whether they're consumed inline or staged through a buffer, so
+this is pixel-equivalent to the old kernel (modulo whatever floating-
+point reassociation the optimiser does inside the fused kernel).
+```
+volpath: skip lens / time Sobol samples on pinhole + frozen-shutter c…
+…
+fb5d2ba
+```
+…ameras
+
+vp_generate_camera_rays_kernel! always asked the SobolRNG for four sample
+dimensions: wavelength (dim 1), pixel jitter (dim 3), shutter time (dim 4),
+and lens point (dim 6).  But the time sample is meaningless if
+shutter_open == shutter_close, and the lens sample is meaningless if
+lens_radius == 0 — every benchmark scene we care about is pinhole +
+frozen shutter, so two of the four dimensions are pure waste.
+
+Per-kernel timing on RTX 4000 Ada (Lava.with_dispatch_timing) had this
+kernel at 34 ms / sample, 77 % of GPU on killeroo after the inline-Sobol
+commit (Hikari 5dccbbd).  The two skippable dimensions are 3 of 4
+sample-1d-equivalents (sample_2d ≈ 2 × sample_1d), so the theoretical
+ceiling is ~25 %.  Measured win is much smaller — ~1 % on killeroo /
+materials, ~0.8 % on crown, 0.4 % on bunny — apparently the Vulkan
+shader compiler keeps both branch paths active rather than predicating
+the uniform branch out.  Still a real, uniformly-small win across all
+four scenes; no regressions; preserves the DoF / motion-blur paths
+verified via the `cam_dof_light_point` regression scene.
+
+Implementation:
+
+* compute_pixel_sample gets a 6-arg overload that takes `needs_time` /
+  `needs_lens` flags.  The unused dimensions return 0f0.  4-arg version
+  stays for callers that always want all four.
+* Hikari.Camera grows two trait functions: camera_uses_motion_blur and
+  camera_uses_lens.  Default true (conservative).  PerspectiveCamera
+  overrides both to look at the inner ProjectiveCamera + CameraCore
+  shutter / lens_radius fields.
+* vp_generate_camera_rays_kernel! takes the two flags as @const Bool
+  args; the host computes them once per render before launching.  No
+  getproperty into camera.core.core in the kernel (which doesn't
+  compile in the GPU backend's reduced binding world).
+
+Wall-clock on RTX 4000 Ada, HW RT, min of 4 trials:
+
+  scene          before     after      Δ        vs OptiX before  after
+  killeroo_gold  1532 ms    1503 ms    -1.9 %   2.15×            2.11×
+  crown          3298 ms    3272 ms    -0.8 %   1.97×            1.95×
+  bunny_cloud    1978 ms    1970 ms    -0.4 %   0.70×            0.70×
+  materials       879 ms     869 ms    -1.1 %   0.87×            0.87×
+
+Cumulative this session: killeroo 2023 → 1503 ms (-25.7 %), crown
+3676 → 3272 ms (-11.0 %), bunny 2079 → 1970 ms (-5.2 %), materials
+894 → 869 ms (-2.8 %).
+```
+sampler/sobol: loop only over nBase4Digits, not the worst-case 32
+…
+62d062b
+```
+Match pbrt-v4 samplers.h:336 — `for (int i = nBase4Digits - 1; i >=
+lastDigit; --i)`.  Our zsobol_get_sample_index hard-coded
+`for iter0 in 0:31` and used a per-iter mask to suppress contributions
+from out-of-range iterations.  The masked-out iterations still
+executed mix_bits + lookup_permutation — most of the per-iter cost was
+wasted.
+
+For our benchmark scenes nBase4Digits is small:
+  killeroo 1368×1026 + 32 spp: 11 + 3 = 14
+  crown   1000×1400 + 16 spp: 11 + 2 = 13
+  bunny   1920×1080 +  8 spp: 11 + 2 = 13
+  materials 1200×900 + 10 spp: 11 + 2 = 13
+
+So the old loop did ~55 % wasted compute on every Sobol sample
+generation call.  Switching to a runtime-bounded while loop killed
+that.  Loop bound is uniform across the warp (kernel-wide
+`n_base4_digits`), so branch prediction is perfect and SPIR-V can
+still pipeline / partial-unroll.  This is the same pattern pbrt-v4
+uses on CUDA.
+
+Win scales with how many Sobol calls per render → with max_depth.
+RTX 4000 Ada, HW RT, min of 4 trials:
+
+  scene          before     after      Δ        vs OptiX before  after
+  killeroo_gold  1503 ms    1483 ms    -1.3 %   2.11×            2.08×
+  crown          3272 ms    3154 ms    -3.6 %   1.95×            1.88×
+  bunny_cloud    1970 ms    1877 ms    -4.7 %   0.70×            0.67×
+  materials       869 ms     802 ms    -7.7 %   0.87×            0.80×
+
+Cumulative this session: killeroo 2023→1483 (-26.7 %), crown
+3676→3154 (-14.2 %), bunny 2079→1877 (-9.7 %), materials 894→802
+(-10.3 %).  Sample stream is unchanged — same Sobol matrices, same
+permutation table, same dimension allocation, just stop iterating
+the no-op tail.  6 / 6 pbrt regression scenes pass at 16 spp HW RT
+(light_point_top, shadow_sphere_on_plane_arealight,
+mat_dielectric_light_point, medium_cloud_point, cam_dof_light_point,
+mat_conductor_gold_light_area).
+```
+sampler/sobol: fuse jitter 2D into one 52-iter loop
+…
+a48ccbb
+```
+`sample_2d`'s jitter call dispatches two `sobol_sample` invocations at the
+same Sobol index but different dimensions / scrambling seeds. Both loops
+do the same bit-by-bit scan over `a`; only the matrix table base and the
+scramble seed differ. Add `sobol_sample_2` that fuses the two scans into
+one loop with two accumulators, then routes `sample_2d` through it.
+
+Bit-identical to two separate `sobol_sample` calls. Halves the per-jitter
+loop-induction overhead in `vp_generate_camera_rays_kernel!`, which is
+~75 % of captured GPU time on killeroo at 32 spp.
+```
+materials/conductor: ConductorEvaluated — pbrt-v4 GetBxDF analogue
+…
+5ae1913
+```
+pbrt-v4's wavefront `EvaluateMaterialAndBSDF<ConductorMaterial>` calls
+`Material::GetBxDF` once per surface hit; that's where the spectral textures
+on `eta` and `k` get sampled at the path's 4 wavelengths into the 4-float
+`SampledSpectrum eta, k` that `ConductorBxDF` carries. From that point the
+BxDF is a 40-byte struct {mfDistrib, eta, k}, and `Sample_f` / `f` / `PDF`
+all read pre-resolved spectra — no binary search through the 56-element
+table per call.
+
+Hikari was paying the search cost on every BSDF call. `Conductor{Piecewise
+LinearSpectrum{56}, …}` is ~900 bytes, and each `sample_bsdf_spectral` /
+`evaluate_bsdf_spectral` re-did `eval_ior_spectral(mat.eta, lambda)` and
+`eval_ior_spectral(mat.k, lambda)` — 8 binary searches per call, ~16-24 per
+surface hit, plus the full 900 B struct inflating register pressure on the
+Conductor shading kernel.
+
+* `ConductorEvaluated` mirrors pbrt-v4's `ConductorBxDF`: alpha_x/y resolved
+  (regularized + clamped) and eta/k resolved to 4-element SpectralRadiance.
+  40 B total.
+* `get_bxdf(::Conductor, ...)` constructs one per hit; the identity
+  fallback `get_bxdf(::Any, ...) = mat` keeps materials whose state is
+  already small (Diffuse: 16 B) paying nothing.
+* `sample_bsdf_spectral(::ConductorEvaluated, ...)` and
+  `evaluate_bsdf_spectral(::ConductorEvaluated, ...)` use the resolved
+  fields directly; ~41 % fewer GEPs on the Conductor BSDF path in the
+  generated SPIR-V.
+
+On killeroo-gold this dropped HW RT wall by ~6 % on its own and was a
+prerequisite for getting the Conductor specialised chit shader under the
+NVIDIA 128-register occupancy cliff.
+```
+volpath: per-material chit slots + HitAreaLight split + emission MIS …
+…
+b917d89
+```
+…in chit
+
+Big architectural shift on the HW RT path: shading no longer runs in
+post-hoc compute kernels draining per-material queues — instead each
+concrete material gets its own closest-hit shader in the SBT, and the
+chit body does geometry + area-light emission MIS + BSDF + direct
+lighting (inline shadow rayQuery) + RR + continuation push all in one
+pass. On killeroo-gold this dropped HW RT wall-clock from ~2.08x OptiX
+to ~1.17x; on materials it went from OOM at 12 material types to 30%
+faster than OptiX; bunny_cloud beats OptiX 1.6x (volumetric still
+favors Lava). Crown is still ~1.5x OptiX, mostly because medium scenes
+keep the wavefront loop; that's the next target.
+
+The wavefront path is intact and still drives SW BVH renders and any
+HW scene with participating media (megakernel chit doesn't yet
+support medium hits, falls through to the wavefront medium pipeline).
+
+* `volpath/rt-pipeline.jl` (new) — `VPClosesthitTyped{T}` callable
+  singleton, one per concrete material type, runs the full shading
+  body inline. `_build_per_material_chits` is `@generated` over the
+  scene materials' static type tuple; `vp_rt_pipeline(materials)`
+  caches the `RayTracingPipeline` per Data signature so each scene
+  pays the chit compile once.
+
+* `volpath/per_material_queues.jl` (new) — `TypedHit{T}` (zero-cost
+  type-tagged wrapper around VPHitSurfaceWorkItem), `MultiTypeWork
+  Queue`-backed `MultiTypeMaterialQueue` with one queue per scene
+  material type, compile-time `material_of_type(materials, T,
+  vec_idx)` lookup (one indexed load) and `_push_typed_hit_slot!`
+  variants. Still used on the SW BVH path; HW chits read materials
+  directly via `material_of_type` instead of going through the queue.
+
+* `volpath/workitems.jl` — `VPHitAreaLightWorkItem` split out of
+  `VPHitSurfaceWorkItem` so the per-material chit / kernel arg
+  footprint stops carrying emission-MIS-only fields
+  (arealight_flat_idx, triangle_area, t_hit). VPHitSurfaceWorkItem
+  is 304 B (was 320 B before the split).
+
+* `volpath/surface-eval.jl` — `surface_direct_lighting_inner_typed!`
+  and `evaluate_material_inner_typed!` take the resolved BSDF
+  directly (no with_index on the material axis); shadow trace +
+  accumulate is inline via rayQuery; uses ConductorEvaluated when
+  available so heavy-spectrum materials don't blow registers in the
+  chit. The wavefront-side `vp_handle_emitters_kernel!` /
+  `vp_shade_material_kernel!` / `vp_shade_typed!` still exist for
+  the SW path.
+
+* `volpath/intersection.jl` + `volpath/delta-tracking.jl` —
+  `enqueue_after_intersection!` routes hits to both the per-material
+  queue and the new emission queue; medium-survives-to-surface path
+  feeds the same queues.
+
+* `volpath/volpath-state.jl` — `hit_area_light_queue` field;
+  per-material queue lifecycle hooks (`ensure_per_material_queue!`,
+  reset helpers). New `hw_accel::Bool` ctor kwarg: on HW the
+  `hit_area_light_queue` and `MultiTypeMaterialQueue` allocate at
+  capacity 1 (placeholder slots the chit never touches) instead of
+  N_PIXELS × per-material — that was the OOM source on materials.
+
+* `volpath/volpath.jl` — bounce loop skips `vp_handle_emitters!` and
+  `vp_shade_typed!` when `accel isa Lava.HWAdaptedAccel` (chit
+  already did that work); passes `vp.hw_accel` into VolPathState.
+
+* `scene.jl` + `scene-mesh.jl` — `push!(scene, mesh, material)` now
+  computes the HWTLAS `sbt_offset` from the materials-set SetKey
+  returned by the materials `push!`, via the `_LAST_MAT_SETKEY`
+  side channel set inside `push!(::Scene, ::MediumInterface)`.
+  Needed because `maybe_convert_field` collapses texture wrappers
+  to bare scalars at storage time, so the type the caller pushed
+  isn't the type stored in `materials.data_order`.
+
+* `Hikari.jl` — wires the two new files into the load order.
+
+Correctness verified against SW BVH on the full benchmark set
+(killeroo, materials, bunny_cloud, crown) — mean per-pixel
+RGB-distance < 0.02 in every case, structurally identical renders.
+```
+volpath: only skip post-hoc kernels when chit fully owns surface shading
+…
+0ca4c20
+```
+Two regressions caught by the pbrt suite, fixed together:
+
+1. The HW per-material chit only owns the surface-shading work when the
+   scene has NO participating media. With media, the wavefront
+   medium-survives-to-surface path (`vp_sample_medium_kernel!` in
+   delta-tracking.jl) still uses `enqueue_after_intersection!` to push
+   hits into `per_material_queue` and `hit_area_light_queue`, and those
+   queues then need `vp_handle_emitters!` / `vp_shade_typed!` to drain
+   them. The previous gate was just `accel isa HWAdaptedAccel`, which
+   skipped the drains on medium scenes too — so medium hits were
+   dropped on the floor, producing very dark / 3-6%-of-reference
+   energy renders on cloud / smoke / coffee / milk / null-interface
+   medium scenes. New gate: `chit_owns_surface = hw_accel && isempty
+   (media)`, applied uniformly to (a) the VolPathState capacity-1
+   placeholder for the two queues and (b) the bounce-loop's
+   post-hoc-kernel skip. Surface-only HW scenes (killeroo, materials)
+   keep the chit-only path; media-bearing HW scenes (bunny_cloud,
+   crown, all `medium_*` pbrt scenes) get full-capacity queues and the
+   wavefront drains again. Fixes 10/13 HW pbrt failures.
+
+2. The `Lava: ..., concurrent_dispatch_group` import in
+   `integrators/workqueue.jl` had been pruned during a separate
+   experiment cleanup. The symbol is required at module scope so
+   `volpath-state.jl`'s `concurrent_dispatch_group() do … end` blocks
+   in `reset_processing_queues!` / `reset_iteration_queues!` resolve.
+   Restore the import.
+
+Suite state after the fixes:
+  SW BVH:  448 / 450 pass (the 2 failing scenes are pre-existing,
+                            borderline `medium_null_interface_homog`).
+  HW RT:   447 / 450 pass (the 3 failing scenes are MixMaterial:
+                            `mat_mix_light_point` and the two
+                            `tex_mix_texamount_light_point` trials —
+                            MixMaterial on per-material chit is the
+                            documented gap, since `resolve_mix_material`
+                            can return a different concrete type than
+                            the chit was compiled for and the SBT
+                            doesn't have a fallback slot for it yet.)
+```
+test: refresh source pins, prune dead BxDF tests, refit caching/wrap/…
+…
+e5c7b5d
+```
+…parity asserts
+
+CI on `sd/vk-hw-accel` had been red for a while — the [sources] revs in
+Project.toml had drifted past the branches they pointed at on the
+remotes, and a handful of test files were asserting against APIs that
+no longer existed. This is a no-source-change cleanup pass so CI can
+go green again on the existing branch state.
+
+* [sources] now points at the current dev branches:
+    - Project.toml: Lava `sd/ci` → `sd/nvidia`; Raycore `sd/multitype-vec`
+      → `master` (the rev `sd/multitype-vec` doesn't exist on the Raycore
+      remote anymore — `master` carries the only surviving copy of the
+      `sbt_offset` kwarg + MultiTypeSet history this branch needs).
+    - test/pbrt/Project.toml: same Raycore retarget.
+    - docs/Project.toml: same Raycore retarget.
+
+* `test/materials.jl`: kept the `fresnel_dielectric` testset (only piece
+  whose target still exists in Hikari src) and dropped the testsets for
+  `SpecularReflection` / `SpecularTransmission` / `FresnelSpecular` /
+  `MicrofacetReflection` / `MicrofacetTransmission` / `fresnel_conductor`
+  + the `BSDF_*` flag constants — Hikari moved to the Material wrappers
+  (`Diffuse` / `Conductor` / `Dielectric` / …) and those identifiers
+  haven't existed in `src/` for several refactors. Per-material BSDF
+  sampling is exercised end-to-end against pbrt-v4 references by
+  `test/pbrt/test_pbrt_all_materials.jl`, which is stronger coverage.
+
+* `test/test_caching_gc_correctness.jl`: switch the removed global
+  `Lava.flush_deferred_frees!()` to the per-BQ
+  `Lava.drain_deferred_frees!(Lava.vk_context().default_bq)`, and the
+  removed `Lava._live_buffers` to `Lava.LIVE_BUFFERS`. The `resize!
+  does not leak buffers` testset's `== baseline + 1` invariants now
+  read `<= baseline + 1`: small allocs go through Lava's 64-MiB pool
+  blocks and don't grow `LIVE_BUFFERS` at all, so the strict equality
+  was wrong for sub-pool allocs. The leak invariant — never grow past
+  baseline + 1 no matter how many resize!s — is preserved.
+
+* `test/test_texture_wrap.jl`: `sample_texture_data` does bilinear
+  filtering now, which broke three assertions written for the
+  pre-filter nearest-neighbour API:
+    - `Int(v) - 100 * r` on a bilinear-blended value tripped
+      `InexactError`; replaced with a range check on the encoded
+      envelope `101f0 <= v <= 404f0`.
+    - `base == shifted_*` and `base == neg` are `≈` now: wrap is
+      still bit-exact for the centre tap but the integer wrap on the
+      neighbour-tap index picks up ~1 ULP of bilinear-lerp drift on
+      out-of-range UVs.
+    - `length(vals) == 16` on the [0, 5] UV-grid sweep is `>= 5`:
+      the grid step happens to land on bilinear taps that collapse to
+      a handful of repeated lerps; 5 distinct values is still well
+      past the pre-fix clamp-to-edge bug that would return ≤ 4.
+
+* `test/test_hw_sw_parity.jl`: per-channel parity loop was
+  `@test_broken` because the HW RT path on curved tesselated geometry
+  used to drift ~5% from SW BVH. The per-material chit work (emission
+  MIS inline, ConductorEvaluated, SBT slot routing) tightened HW↔SW
+  agreement, and `@test_broken` started reporting `Expected to fail
+  but passed`. Promoted to `@test`. Measured per-channel deltas on
+  RTX 4000 Ada are well under the `0.02 + 10% of channel mean`
+  threshold.
+```
+ci: cap HIKARI_PBRT_SPP at 32 in the Tests job
+…
+49aaa60
+```
+The pbrt reference suite runs all 142 scenes at HIKARI_PBRT_SPP spp
+(default 256). On lavapipe (Mesa LLVMpipe, no HW accel) that pushes
+the Tests job past its 60-minute timeout. 32 spp is the convergence
+floor the per-scene tolerances in test/pbrt/test_pbrt_all_materials.jl
+were calibrated for and still surfaces MIS / Sobol regressions; the
+suite cleared at 32 spp on RTX 4000 Ada locally (448/450 SW).
+```
+test/pbrt: make run_comparison spp configurable, default 32 for CI
+ab171d8
+ci: install Xvfb + auto-detect lavapipe ICD JSON path on all 3 jobs
+…
+f279755
+```
+Two CI-environment problems uncovered once the [sources] fix let the
+jobs reach `using Hikari`:
+
+1. Loader couldn't find the lavapipe ICD JSON. The workflow hard-coded
+   `/usr/share/vulkan/icd.d/lvp_icd.x86_64.json`, but Ubuntu 24.04's
+   `mesa-vulkan-drivers` package ships it as `lavapipe_icd.x86_64.json`.
+   Detect whichever file is present and export `VK_ICD_FILENAMES` to
+   the workflow env from the install step.
+
+2. Lava's `__init__` initialises GLFW, which throws
+   `GLFW.GLFWError(65550, "X11: The DISPLAY environment variable is
+   missing")` on the headless GitHub runner. `apt-get install xvfb`,
+   `Xvfb :99` in the background, and `DISPLAY=:99` exported via
+   `$GITHUB_ENV` makes the headless tests load Hikari without ever
+   needing a real X server.
+
+Applied to all three jobs that import Hikari: `Tests`,
+`pbrt-v4 Comparison`, `Build Docs`. The `pbrt-v4 Comparison` job also
+gains `HIKARI_PBRT_SPP=32` (it shells out to `run_comparison.jl` which
+honours the env var, default 32) so the 142-scene render fits inside
+the 120-minute job budget on lavapipe.
+```
+ci: match lavapipe ICD by wildcard + grep, fail loudly on all 3 jobs
+…
+19171da
+```
+The previous workflow hard-coded the lavapipe ICD JSON filename to
+two specific names (`lvp_icd.x86_64.json` and `lavapipe_icd.x86_64.
+json`). The Tests job died on the lavapipe install step because
+mesa-vulkan-drivers on the GitHub-hosted ubuntu-latest runner ships
+the ICD under a different filename — neither of the two we listed
+matched, the script exit'd 1, and the run logs surfaced
+"No lavapipe ICD found under /usr/share/vulkan/icd.d/".
+
+Switch to a wildcard glob across both standard ICD search dirs
+(`/usr/share/vulkan/icd.d`, `/etc/vulkan/icd.d`) filtered by
+case-insensitive `lvp` / `lavapipe` in the filename — this
+covers every mesa packaging revision we've seen, and excludes the
+DZN (Direct3D-on-Vulkan) ICD some distros also ship.
+
+Also apply the same fail-loud + listing fallback to the
+pbrt-comparison and docs-build jobs that previously silently
+proceeded when no ICD was found (the silent path produced confusing
+'Vulkan loader: vkCreateInstance found no drivers' errors later).
+```
+test: catch up with material-dispatch refactor + add Lava to pbrt env
+…
+b3f876a
+```
+CI's Tests job has been failing in gpu_compat.jl at 9 of the 18
+test_no_dispatch checks. All 9 trace back to the
+physical-wavefront → volpath cleanup in ee442ef, plus an interim
+signature change to sample_bsdf_spectral:
+
+  - Material Dispatch Functions / Emission Functions: the *_dispatch
+    helpers (has_medium_interface_dispatch, get_emission_spectral_dispatch,
+    get_emission_spectral_uv_dispatch) were removed with the rest of
+    physical-wavefront. is_emissive / is_pure_emissive are now
+    per-material methods reached inline via with_index, not
+    (StaticMultiTypeSet, SetKey) wrappers. Drop both testsets — the
+    remaining BSDF / microfacet / phase / geometry / wavelength
+    coverage already exercises the per-type methods on the same scene.
+  - BSDF Sampling: sample_bsdf_spectral grew a dpdus::Vec3f arg between
+    n and tfc; the test tuples were missing it, so JET reported "no
+    target method" on all three material slots. Add the Vec3f.
+  - Microfacet/Fresnel: trowbridge_reitz_sample was renamed to
+    trowbridge_reitz_sample_wm and now takes (Vec3f, Point2f, F32, F32)
+    instead of (Vec3f, 4×F32). Match the current signature.
+
+DenoiseConfig defaults drifted (5/4.0/128.0/1.0/true) from the
+implementation (4/1.0/64.0/0.1/false). Bring the test assertions back
+in line with src/denoise.jl.
+
+pbrt-v4 Comparison job:
+  ERROR: LoadError: ArgumentError: Package Lava not found in current path.
+test/pbrt/Project.toml didn't declare Lava, but run_comparison.jl does
+`using Hikari, Lava` and the precompile-only step had been pulling Lava
+in as a transitive. Add Lava to [deps] + a [sources] entry tracking
+the same sd/nvidia branch Hikari's top-level Project.toml uses, so the
+script can resolve it at runtime.
+
+Verified locally under both RADV and lavapipe (VK_ICD_FILENAMES=lvp):
+gpu_compat 13/13, denoise 14/14, materials/type_stability/film/
+volpath_integration/test_texture_wrap/test_hw_sw_parity/
+test_update_material_null all pass; under lavapipe
+test_caching_gc_correctness segfaults during the first render — that's
+an existing lavapipe RT pipeline issue independent of this commit,
+flagged for separate triage.
+```
+ci(hikari): unblock Tests + pbrt-comparison after first SER-fix round
+…
+a4f2af4
+```
+The previous CI run cleared the gpu_compat / denoise hurdles I'd
+addressed, but two new failures surfaced:
+
+1. Tests (julia-runtest@v1) bailed at test_hw_sw_parity.jl:9 on
+   `using Statistics: mean` — `ArgumentError: Package Statistics not
+   found in current path.` Pkg.test's auto-generated test env reads
+   [extras]/[targets]; Statistics wasn't declared there, so although
+   it precompiled fine as a transitive of Hikari's deps, the test
+   harness couldn't `using` it directly. Add Statistics to [extras]
+   and [targets]; both test_hw_sw_parity.jl and
+   test_multitypeset_updates.jl use it (mean for the parity tone /
+   variance checks).
+
+2. pbrt-v4 Comparison rendered fine but failed gating: 2 energy + 6
+   tile thresholds breached at HIKARI_PBRT_SPP=32. run_comparison.jl
+   was using globally tight thresholds (energy ∈ (0.95, 1.05),
+   tile < 0.07) — those numbers were calibrated for the 256-spp local
+   gallery, not the 32-spp CI gallery, and it didn't share the
+   per-scene relaxation table that test_pbrt_all_materials.jl uses
+   for known limitations (bumpmap MIPMap gap on conductors, procedural
+   checkerboard on the velvet dome, null-interface medium boundary).
+
+   Port the same SCENE_THRESHOLD_OVERRIDES dict (with one extra knob:
+   widen `medium_null_interface_homog` energy to [0.75, 1.30] for the
+   noisier 32-spp regime; the runtests entry stays at the 256-spp
+   [0.80, 1.20]). Widen the globals to (0.90, 1.10) / 0.10 when
+   SPP < 128 so noise-floor-driven failures on the dielectric_rough
+   scenes pass; keep the original (0.95, 1.05) / 0.07 for the
+   256-spp local path.
+
+Locally these clear all 8 scenes the previous CI run flagged.
+```
+test/J5: make 20-iter render+update_material! byte budget driver-aware
+…
+d96f218
+```
+CI's Tests job, after clearing every gate down to this point, tripped
+J5's hard 64-MiB ceiling on lavapipe:
+  Expression: Lava.GPU_LIVE_BYTES[] - bytes_before <= 64 * 1024 * 1024
+  Evaluated:  134150052 <= 67108864
+RADV stays well under 64 MiB across the same 20 iterations
+(verified locally on STRIX_HALO via the same runtests path). Lavapipe's
+shader/buffer accounting plateaus at ~130 MiB at 20 iters and stops
+growing — the invariant the test cares about ("loop doesn't run away")
+still holds; the absolute number is just bigger because mesa-LLVM keeps
+JIT slabs around that RADV's compiler doesn't.
+
+Detect lavapipe by checking ctx.device_name for "llvmpipe" and bump the
+ceiling to 256 MiB on that path; RADV / native drivers keep the tight
+64-MiB contract so a real regression there still trips the test.
+The 16-buffer guardrail is untouched (lavapipe's buffer count stays
+within budget; only byte-level accounting differs).
+```
+test: add Colors + ImageFiltering to extras for PBRT suite
+…
+fe6945b
+```
+CI run 3 cleared everything down to (and including)
+test_volpath_per_iter_lifecycle.jl, then ran into another missing
+runtest dep right at the top of the pbrt suite:
+
+  ERROR: LoadError: ArgumentError: Package Colors not found in current
+  path. in expression starting at .../test/pbrt/suite.jl:22
+
+suite.jl does `using FileIO; using Statistics; using Colors;
+using ImageFiltering` — Statistics went in last commit but Colors and
+ImageFiltering were still missing from [extras]/[targets]. Add them.
+
+(test/pbrt/Project.toml already lists Colors and ImageFiltering for the
+pbrt-comparison job; this just brings runtests' auto-generated env into
+line so the pbrt reference suite at the bottom of runtests.jl can load
+its dependencies too.)
+```
+test/pbrt: SPP-aware tile floor + widen medium_null at CI's 32-spp
+…
+b1b8c1a
+```
+CI run 4 cleared everything down to the PBRT reference suite at the
+bottom of runtests.jl and rendered 450 scenes; 4 of them failed the
+hard 0.07 tile / [0.80, 1.20] energy gates at HIKARI_PBRT_SPP=32:
+
+  mat_dielectric_rough_light_spot         tile=0.0849
+  mat_dielectric_rough_high_light_spot    tile=0.0807
+  medium_null_interface_homog             tile=0.1912  energy=1.268
+
+All three are noise-floor / known-limitation cases the suite already
+flags differently:
+
+1. The two dielectric_rough_*_light_spot scenes are perfectly clean at
+   256 spp (RADV local: ~0.02 tile). At 32 spp on lavapipe the
+   Monte-Carlo noise pushes them just over the 0.07 default. Widen the
+   default tile to 0.10 when the caller asks for <128 spp; the 256-spp
+   local default keeps the original 0.07 contract.
+
+2. medium_null_interface_homog already has a per-scene override
+   (0.10 / [0.80, 1.20]) because Hikari's null-interface medium boundary
+   accumulates a slight extra null-scatter contribution. The 32-spp
+   noise piles onto that gap; widen the override to (0.20 / [0.75,
+   1.30]) so the same `loop converges as spp climbs` invariant survives
+   the low-spp CI run without losing the under-converged-but-bounded
+   guarantee at 256 spp.
+
+The run_comparison.jl gating already used the same logic; this commit
+brings the runtests path in line so both PBRT runners agree on what
+counts as a real regression vs noise floor.
+```
+ci: skip HW-RT pbrt suite on lavapipe (450 scenes JIT'd × 32 spp → >60m)
+…
+adcf18a
+```
+CI run 5 confirmed PBRT SW at 32 spp clears 450/450 in ~35 min and the
+J5 / threshold fixes hold. The Tests job then proceeded into the HW-RT
+pbrt suite (lavapipe reports rt_pipeline_properties non-`nothing`, so
+`hw_rt_available()` is true and runtests.jl runs the HW path
+automatically), and got cancelled at the 60-minute job timeout in the
+middle of the coatedconductor block — lavapipe implements
+VK_KHR_ray_tracing_pipeline in software via its LLVM JIT and every
+scene's shaders have to be re-JIT'd before rendering.
+
+Set HIKARI_SKIP_PBRT_HW=true in the Tests job env so runtests.jl skips
+the second `run_pbrt_suite(; hw_accel=true)` call on CI. The HW RT code
+path — including the Lava SER fallback (OpTraceRayKHR + no-op
+reorder/execute on non-SER drivers) — is still exercised on lavapipe
+by the smaller HW-using tests earlier in runtests:
+  - test_hw_sw_parity.jl
+  - test_multitypeset_updates.jl J4 ("HW RT picks up update_material!")
+  - test_volpath_per_iter_lifecycle.jl
+so the SER-fallback contract stays under CI gating; we just stop
+re-rendering 450 scenes through the same JIT each push. Full HW pbrt
+remains expected to run on real-HW developer machines (RADV, NVIDIA).
+```
+workqueue: cascade free! into StructArray components for SOA queues
+…
+dfef2bb
+```
+free!(::WorkQueue) called finalize(queue.items). For AOS queues items is
+a single LavaArray and finalize triggers the registered DataRef cleanup.
+For SOA queues items is a StructArray{T}; Julia's default
+finalize(::StructArray) does NOTHING and leaves every component LavaArray
+alive. The work queue's bulk GPU storage survives the explicit "free"
+until GC eventually runs — which between back-to-back colorbuffer calls
+with a fresh integrator instance never fires fast enough.
+
+In VolPath this hit 7 of the 9 main work queues (Ray, Shadow, Escaped,
+HitSurface, MaterialEval, MediumSample, MediumScatter all opt into SOA).
+On Crown at 1400×1000 hw_accel=true, calling colorbuffer with a fresh
+VolPath integrator each time grew the pool by ~3.5 GiB / 55 × 64 MiB
+blocks per render — render 3 OOM'd at ~16 GiB device-local. Now memory
+is flat: 5 consecutive renders stay at 12.6 GiB / 87 pool blocks.
+
+The fix walks StructArrays.components(items) recursively and finalizes
+each leaf. AOS path (single LavaArray) is unchanged.
+```
+volpath: close(vp) deep-frees vp.state instead of relying on GC
+…
+b9a9b78
+```
+close(vp::VolPath) previously did `vp.state = nothing` and trusted Julia
+GC to fire the LavaArray finalizers underneath. That races the next
+render's allocation: peak GPU memory becomes 2× state and OOMs on big
+scenes (Crown 1000×1400, Bunny Cloud 1920×1080, Materials 1200×900).
+
+In the RayDemo benchmark harness `close(integrator)` is called at every
+scene transition, so the next scene's warmup tried to construct a fresh
+VolPathState before the prior scene's state was GC'd. v1 run:
+  - bunny_cloud lava_hw warmup OOM → recovered via reclaim_empty_pool_blocks!
+    → trial 1 = 58.6s (recovery overhead), trial 2+ normal
+  - materials lava_hw warmup OOM → recovered → trial 1 = 394s
+  - bunny_cloud lava_sw warmup OOM → recovered → trial 1 = 31.6s
+  - materials lava_sw warmup OOM → recovered → trial 1 = 208s
+
+The OOM-retry pool reclaim caught all of these (commit b659b2c in Lava),
+but only after the system already hit the heap budget — burning seconds
+to minutes of recovery time on each transition.
+
+This is the same class of bug as the apply_screen_config! integrator-
+change path that commit 40c74689 fixed in RayMakie. Symmetric fix here:
+call free!(vp.state) before clearing the reference. Same precondition
+(caller ensures GPU idle) which holds at the harness's close() site —
+the prior colorbuffer's synchronous download just returned.
+
+v2 run with this fix: every warmup + trial passes on first attempt, no
+OOMs, no recovery overhead. Median timings unchanged within natural
+variation (~1% jitter). All 10 (scene × backend) scenarios clean.
+```
+pbrt suite: uniform ±5 % energy band, drop per-scene overrides
+…
+98f677d
+```
+The pbrt reference suite had:
+  - Two threshold layers: default ±10 % energy / 0.07 tile, plus a
+    SCENE_THRESHOLD_OVERRIDES dict that widened gates for 4 specific
+    scenes (the two image-bumpmap scenes, the procedural-checkerboard
+    bumpgold dome, and medium_null_interface_homog).
+  - A separate Media gate at ±20 % energy threaded as kwarg from
+    run_pbrt_suite.
+
+Both let real biases hide. Specifically the bumpgold dome's 21 %
+energy deficit (procedural checkerboard rasterised to a 256² LUT
+that smooths the height gradient) was masked by an energy_low=0.75
+override. Same pattern on the imagebump tile scores.
+
+Tighten to a single uniform band: tile < 0.07, energy ∈ [0.95, 1.05]
+across ALL scene classes — Materials × Lights, Textures, Cast
+shadows, Light variants, Filters, Sensors, Media. The 4 currently-
+overridden scenes now fail loudly until the underlying bugs are
+fixed; that's the point.
+
+The list of real failures at the tight thresholds (SW BVH, 256 spp):
+  shadow_bumpgold_dome_over_velvet  energy 0.789  tile 0.498
+  medium_null_interface_homog       energy 1.229  tile 0.164
+  tex_conductor_bumpmap_light_point energy 0.981  tile 0.107
+  tex_conductor_bumpmap_arealight   energy 0.990  tile 0.086
+
+All other failures at 32 spp are MC noise that converges by 256.
+```
+volpath: camera-approximated texture differentials on every hit + pbr…
+…
+bb61b5b
+```
+…t sppScale
+
+Two divergences from pbrt-v4 in how BumpMap's finite-difference footprint
+was sized:
+
+1. The non-medium intersection paths (vp_trace_rays_kernel! and the fused
+   vp_trace_and_shade_kernel!) passed zero UV derivatives, so bump mapping
+   always fell back to BUMP_DEFAULT_DELTA. pbrt-v4's
+   SurfaceInteraction::ComputeDifferentials falls back to
+   camera.Approximate_dp_dxy for EVERY hit (interaction.cpp:138), not just
+   medium-path hits. Both sites now compute the same camera-approximated
+   differentials the medium branch already used.
+
+2. approximate_dp_dxy skipped pbrt's spp scaling based on a wrong reading
+   of the reference: pbrt scales BOTH differential paths by
+   max(.125, 1/sqrt(spp)) — true camera ray diffs via ScaleDifferentials
+   (cpu/integrators.cpp:251) and the approximate fallback via sppScale
+   (cameras.h:175). Without it the footprint was 8x too large at 256 spp
+   and over-smoothed every bump. The sub-texel-du concern that motivated
+   skipping it only applied to the old nearest-neighbour sampling;
+   sample_texture_data is bilinear now and returns the correct local slope
+   for sub-texel finite differences.
+
+Pinned by shadow_bumpgold_dome_over_velvet in the pbrt reference suite.
+```
+textures: analytic CheckerboardTexture (pbrt-v4 port), replacing LUT …
+…
+5bdad19
+```
+…rasterization
+
+The pbrt scene builder rasterized procedural checkerboards into a 256^2
+bilinear LUT. That representation is wrong for bump mapping in two ways:
+edge positions quantize to the texel grid, and every edge smears into a
+texel-wide gradient ramp — on shadow_bumpgold_dome_over_velvet (uscale 40)
+~30% of the dome saw a strong smoothed height gradient where pbrt's
+analytic checkerboard has piecewise-constant height, biasing the render
+21% dark (energy 0.786 -> 0.999, tile 0.50 -> 0.07 at 256 spp).
+
+CheckerboardTexture is an exact port of pbrt-v4 textures.cpp:
+- checker_d / checker_bf: the closed-form triangle-filter integral of the
+  1D square wave (point sample when the filter stays inside one cell,
+  which also covers the zero-derivative case)
+- eval_tex fuses UVMapping::Map (su/sv/du/dv) with Checkerboard()'s 2D
+  branch and the (1-w)*tex1 + w*tex2 mix
+
+perturb_bump_frame now evaluates the height texture through shifted
+TextureFilterContexts that keep the original screen-space derivatives,
+mirroring pbrt's BumpMap shiftedCtx — required so filtered procedural
+textures see the same footprint at all three finite-difference samples.
+
+The over-tight ::Texture annotations on the positional material
+constructors (CoatedDiffuse & co) are dropped: the structs' type
+parameters are loose by design, and the annotations rejected procedural
+textures coming out of the pbrt builder.
+
+Unit-tested against a Float64 reference implementation of pbrt's formulas
+in test_checkerboard_texture.jl; integration-pinned by the checker and
+shadow_bumpgold scenes in the pbrt reference suite.
+```
+pbrt: PNG imagemaps default to sRGB encoding for all classes and bit …
+…
+c790015
+```
+…depths
+
+pbrt-v4's default imagemap encoding is purely extension-based
+(textures.cpp:436): '.png -> sRGB, everything else -> linear', for BOTH
+float and spectrum texture classes — and ReadPNG decodes 16-bit PNGs
+through the encoding exactly like 8-bit ones (image.cpp:1294,
+encoding.ToFloatLinear per pixel).
+
+Hikari's rule ('8-bit AND spectrum class') missed float-class PNGs: bump
+height maps stayed linear while pbrt sRGB-decoded them. Decoding is
+monotone so the imagery looks plausible, but the BUMP GRADIENT scales by
+the local slope of the sRGB curve (~1.45x at h~0.7), which displaced the
+specular highlight on tex_conductor_bumpmap_light_point (tile 0.108 ->
+0.007, energy 1.000; arealight 0.086 -> 0.017). Root-caused by comparing
+the pbrt gbuffer film's Ns channel against the analytic bump normal: our
+tilt was uniformly ~71% of pbrt's, matching the sRGB derivative ratio.
+
+This commit also includes the scene_builder side of the analytic
+CheckerboardTexture switch (build CheckerboardTexture instead of
+rasterizing a 256^2 LUT; TEXTURE_RESOLUTION removed; isa-Texture checks
+widened to AnyTexture so procedural textures route into materials).
+```
+pbrt suite: fix degenerate geometry in medium_null_interface_homog
+…
+4b22f5d
+```
+The scene failed the tightened +/-5% energy band (1.23x bright, tile 0.16)
+but the renderer was never wrong — the SCENE was degenerate in two ways:
+
+1. The fog cube was wound INWARD. MediumInterface inside/outside follows
+   the geometric normal (pbrt interaction.h GetMedium: w.n > 0 -> outside),
+   so the inverted normals silently swapped the assignment and pbrt's own
+   reference rendered the fog in the EXTERIOR half-space. Flipping the
+   cube winding in pbrt changes its output drastically (mean luminance
+   0.029 -> 0.072), confirming the reference pinned the unintended setup.
+
+2. The cube bottom face was COPLANAR with the ground plane. The medium
+   state at the ground hit (fog vs vacuum), and with it the entire shadow
+   attenuation under the cube, depended on which coincident surface the
+   BVH returns first - a traversal-order tie-break that legitimately
+   differs between pbrt and Hikari (and between Hikari's CPU and GPU BVH
+   builds: stepping the same camera ray on the CPU TLAS hit the cube face
+   first and then ESCAPED through the offset epsilon below the ground).
+
+Fixed: outward winding (fog inside the cube, as the test always intended)
+and the cube floats 0.02 above the ground. Reference regenerated with
+pbrt-v4 at 256 spp. Hikari now matches at tile=0.039, energy=0.991 under
+the uniform thresholds; isolation variants (gray/absorb-only/chromatic)
+all behave identically between the renderers on the repaired geometry.
+
+The original failure mode this scene pins (interface wrapped in a
+transmissive Dielectric blocking shadow rays) is still exercised.
+```
+rt-pipeline: fix MixMaterial chit routing + camera differentials on H…
+…
+9e7303f
+```
+…W path
+
+Two HW-RT-only divergences the pbrt suite caught once SW went green:
+
+1. MixMaterial shading read the wrong material (pre-existing, pinned by
+   mat_mix_light_point HW tile=0.75, tex_mix_texamount energy=0.78). The
+   SBT routes hits by the MESH's material type T, but the chit resolves
+   Mix to one of its SUB-materials first — so
+   'material_of_type(materials, T, resolved_mat_idx.vec_idx)' fetched a
+   MixMaterial at the sub-material's index. The typed shading tail is now
+   factored into 'vp_shade_resolved_hit!'; Mix chits dispatch dynamically
+   on the resolved key via 'with_index' (the same routing the compute
+   path's enqueue_after_intersection! uses), concrete-material chits keep
+   the compile-time slot lookup. mat_mix HW: tile 0.749 -> 0.016;
+   tex_mix HW: tile 0.349 -> 0.001, energy 0.777 -> 1.000.
+
+2. Both non-medium chit variants passed zero UV derivatives to bump
+   mapping — the same asymmetry fixed in the compute path's
+   vp_trace_and_shade_kernel! (pbrt-v4 ComputeDifferentials uses
+   camera-approximated dp/dxy for every hit).
+   shadow_bumpgold_dome_over_velvet HW: tile 0.124 -> 0.070,
+   energy 1.047 -> 0.999.
+
+Full pbrt reference suite now 450/450 on BOTH SW BVH and HW RT at the
+uniform tile<0.07 / energy in [0.95,1.05] thresholds, 256 spp.
+
+Note for kernel iteration: HW chit edits need 'empty!(_VP_RT_PIPELINES)'
+in addition to Lava.clear_kernel_cache!() — the per-scene RayTracingPipeline
+cache holds compiled SBTs and is never invalidated by Revise.
+```
+materials: drop redundant positional constructors that broke precompi…
+…
+b5eb21d
+```
+…lation
+
+The 5bdad19 constructor loosening left MixMaterial's and
+DiffuseTransmission's explicit positional constructors with signatures
+IDENTICAL to Julia's synthesized ones (all-generic fields + the same
+concrete annotations), which is a method overwrite — forbidden during
+module precompilation, so 'using Hikari' fell back to slow non-cached
+loading. The synthesized constructors already accept any texture-like
+value; the explicit ones added nothing. Deleted both.
+
+The coated-material constructors keep their explicit forms: they take
+::Int for max_depth/n_samples (synthesized take Int32), so their
+signatures are distinct.
+```
+volpath: crown dispatch-overhead + memory overhaul (early exit, batch…
+…
+cd02567
+```
+…ed resets, index queues)
+
+Crown HW RT was 2.35x slower than pbrt-v4 OptiX (3.6s vs 1.53s) with the
+ray work itself measured at ~1.5s — the gap was per-round fixed overhead:
+16 spp x maxdepth 100 = 1600 wavefront rounds with NO early termination,
+~53 GPU commands per round at ~20us each, with ray population < 1% past
+depth ~30. Four changes:
+
+1. EARLY EXIT: every EXIT_CHECK_INTERVAL=8 depths, synchronize once and
+   read the input ray queue's BAR counter; break when 0. Live-ray count
+   is monotonically non-increasing (rays continue 1:1 or die — surface
+   bounce, medium scatter, null crossing; nothing splits), so the check
+   is exact. Worst case records 7 dead rounds past ray death.
+   NOTE: this exposed two latent Lava races (arg-slab pool reset while
+   the active batch holds dispatches; group-elided barrier between a
+   prepare-indirect and its own indirect dispatch) — fixed in Lava
+   da136cc + 23d486d; both are prerequisites for this commit.
+
+2. BATCHED COUNTER RESETS: reset_iteration_queues! issued ~20 per-queue
+   single-thread fill dispatches per round (27 fills/round measured on
+   crown); empty_all! zeroes every queue size counter in ONE dispatch
+   (workqueue.jl; tuple of counter arrays, statically unrolled).
+
+3. HW+MEDIA SHADING COLLAPSE: on the HW chit path with media, the 12
+   per-material vp_shade_typed dispatches + emitters ran every round only
+   for the rare medium-survive-to-surface hits. Those hits now shade in
+   ONE monolithic vp_shade_surface_hits! dispatch (with_index inside —
+   the register-cliff argument doesn't apply to a near-empty queue).
+
+4. INDEX-BASED PER-MATERIAL QUEUES: TypedHit{T} (full 304 B
+   VPHitSurfaceWorkItem copy per typed queue, every queue sized for the
+   full pixel count although hits partition across them — 4.76 GiB on
+   crown's 12-material 1.4 Mpx render) is now TypedHitRef{T}, a 4-byte
+   index into the shared hit_surface_queue (67 MiB). Also deleted the
+   dead vp_process_surface_hits!/vp_evaluate_materials! kernels and the
+   never-drained material_queue (379 MiB), gave no-media scenes
+   capacity-1 medium queues (-580 MiB), and freed the previous state's
+   buffers on rebuild instead of racing GC.
+
+Verified: 7-scene representative sweep (diffuse/mix/coated/3 media/
+bumpgold) passes the tight thresholds on SW BVH and HW RT.
+```
+volpath: use concurrent_indirect_group for per-material shading + ear…
+…
+c42cce0
+```
+…ly-exit toggle
+
+Switches vp_shade_typed! to Lava's new concurrent_indirect_group so the 12
+per-material prepare+indirect pairs overlap legally (2 barriers instead of
+12 after the prepare->indirect barrier fix). Crown SW: 8.34s with the plain
+group -> 8.01s deferred. NOTE the historical 5.70s crown-SW benchmark was
+measured with the racy barrier elision Lava 23d486d removed — not a legal
+baseline.
+
+Also keeps EARLY_EXIT_ENABLED as a Ref toggle for benchmark A/Bs (the exit
+costs ~0.1s where rays survive to max_depth, saves 0.2-0.5s where they die
+early).
+
+Verified: full pbrt reference suite 450/450 on SW BVH and HW RT at the
+tight thresholds with all crown-perf changes active.
+```
+Merge origin/sd/vk-hw-accel (CI/test fixes) into local perf work
+…
+590c01b
+```
+Pulls origin's 6 CI/test commits (lavapipe HW-RT skip, SPP-aware pbrt tile
+floor, pbrt env deps, SER-fix CI unblock, material-dispatch test catch-up)
+into the 11 local commits (crown dispatch/memory overhaul, per-material
+shading, analytic CheckerboardTexture, sRGB imagemaps, etc).
+
+Conflict in test/pbrt/test_pbrt_all_materials.jl resolved by intent:
+ - KEPT origin's SPP-aware tile floor (samples<128 -> 0.10): genuine
+   Monte-Carlo noise handling for the 32-spp lavapipe CI, orthogonal to
+   any rendering bug.
+ - DROPPED the re-added SCENE_THRESHOLD_OVERRIDES dict: the local branch
+   already fixed the 4 scenes it masked (analytic checkerboard, sRGB
+   imagemaps, medium_null degenerate-geometry + reference re-render), so
+   re-adding the overrides would re-mask now-correct renders. Uniform
+   tight band (tile<0.07 / energy in [0.95,1.05]) stands.
+Updated the stale doc pointer in run_comparison.jl accordingly.
+```
+SimonDanisch
+and others
+added 22 commits
+November 7, 2026 17:50
+Read packed Principled inputs through the program's own pointer kind;…
+…
+8f55271
+```
+… Metal's is an LLVMPtr
+```
+CI: keep Lavapipe's device memory out of the small runtime tmpfs, tak…
+…
+c41852e
+```
+…e KernelInterface from KernelAbstractions
+```
+PerspectiveCamera: square pixels on non-square films, fov across the …
+…
+8507aff
+```
+…shorter side
+```
+Albedo guide of an IOR-only Conductor is white, not black
+3be1308
+Docs: material system, node graphs, recipes and denoising, rendered a…
+…
+dfb6b44
+```
+…t 16 spp with OIDN
+```
+CI: use the registered Vulkan 0.7 and VulkanCore 2, their sd/vk1.4 br…
+…
+f96377c
+```
+…anch is merged and gone
+```
+CI: resolve and precompile one environment once for all jobs, one run…
+…
+ced3a53
+```
+… per commit, five test groups
+```
+Load the sRGB spectrum table from an artifact
+a2c14db
+pbrt scenes share their ground and sphere through Include, missing In…
+…
+a72599f
+```
+…clude files are an error
+```
+Move the pbrt references into an artifact, drop the generated static …
+…
+fe80717
+```
+…export
+```
+README: load the images from the assets release
+ad1deb1
+Docs: show published 256 spp renders, run the examples at 1 spp
+bf040ad
+Release a dropped film's OIDN device and filter
+2a3f876
+CI: give the docs build a token so pull requests deploy a preview
+9d62c19
+CI: compat Vulkan 0.7, VulkanCore 2
+62b1b09
+CI: deploy the docs from an absolute root
+3e462d7
+Tests: append the OIDN test, keep the CI groups as they were
+c5014c4
+Material comparison benchmark: typed against production Principled, C…
+…
+fd013f4
+```
+…ycles references, probes and findings
+```
+Docs: fix comparison page, hero image, navigation and headings
+d79188d
+CI: build the pbrt gallery from the test groups' records
+321dcfd
+Docs: start page with feature cards and a gallery of showcase renders
+5d983b9
+Depth of field from an f-stop, a focus point and a bladed aperture
+…
+26d81ab
+```
+PerspectiveCamera(eye, lookat, film) takes fstop, focus, aperture_blades
+and aperture_rotation. The f-stop sets the lens radius from the focal
+length of a 36 mm sensor across the longer side of the image, focus is
+the look-at point, a distance or a point's depth along the view, and a
+bladed aperture samples a regular polygon instead of a disk.
+```
+jkrumbiegel
+mentioned this pull request
+Nov 11, 2026
+Camera3D depth of field as fstop, focus and aperture blades
+MakieOrg/Makie.jl#5907
+Merged
+SimonDanisch
+deleted the branch
+JuliaGraphics:sd/lava-refactor
+November 11, 2026 17:13
+SimonDanisch
+closed this
+Nov 11, 2026
+SimonDanisch
+reopened this
+Nov 11, 2026
+SimonDanisch
+changed the base branch from
+sd/lava-refactor
+to
+master
+November 11, 2026 17:58
+Merge master
+351b57f
+Hide details
+View details
+SimonDanisch
+merged commit 7fe8279
+into
+JuliaGraphics:master
+Nov 13, 2026
+1 check failed
+Uh oh!
+There was an error while loading. Please reload this page.
+jkrumbiegel
+mentioned this pull request
+Nov 18, 2026
+Defocus the denoiser guides through the camera's aperture
+#57
+Open
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+2 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

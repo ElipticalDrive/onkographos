@@ -1,0 +1,356 @@
+--- v027.md
++++ v028.md
+@@ -4,124 +4,185 @@
+ 
+ ## Overview
+-Grid Cell Collection via Corner Indices is a method to sample a 3D volume at a continuous coordinate by interpolating the 8 surrounding voxel corners using linear weights [S1, unofficial]. It collects voxel values at the 8 corners of the grid cell enclosing each input point, serving as the foundational data-fetching step for trilinear interpolation or similar operations [S2, S3, S4, unofficial]. Boundary conditions are resolved explicitly: indices are clamped to volume bounds or replaced with a predefined `outsideValue` for out-of-bounds queries [S1, unofficial], or wrapped using periodic boundary conditions [S2, unofficial].
++This method collects the values at the eight corners of the grid cell enclosing a query point to support trilinear interpolation or similar operations [S2, S3, S4, unofficial]. It serves as the fundamental data-fetching primitive for reconstructing continuous fields from discrete grid samples, enabling differentiable rendering in neural graphics by allowing gradients to flow through the sampling coordinates [S2, S5, unofficial]. Unlike higher-order methods that require more neighbors, it balances computational cost and smoothness by providing $C^0$ continuity .
+ 
+ ## How it works
+-**Inputs and Outputs:**
+-- **Input:** A dense grid tensor $\mathbf{G}$ of shape $(D_x, D_y, D_z, C)$ [G], where $D$ are spatial dimensions and $C$ is the channel count [G]. A set of query points $\mathbf{P} = \{(x_i, y_i, z_i)\}$, typically normalized or mapped to the grid's indexing space [G].
+-- **Output:** Interpolated values $\mathbf{V}$ at the query points, and optionally gradients $\nabla \mathbf{V}$ with respect to the input coordinates for backpropagation [S3, unofficial].
++**Inputs:**
++*   A dense 3D grid tensor $\mathbf{G}$ with dimensions $(D_x, D_y, D_z)$ and channel count $C$.
++*   A set of query points $\mathbf{P} = \{ \mathbf{p}_1, \dots, \mathbf{p}_N \}$, where each $\mathbf{p}_i = (x_i, y_i, z_i)$ is in grid-space coordinates (or normalized $[0,1]$ to be scaled by dimensions).
++*   Boundary mode: 'clamp' (default), 'periodic', or 'fill'.
++*   `outsideValue`: The value returned for out-of-bounds queries (default 0 or NaN) [S1, unofficial].
++
++**Outputs:**
++*   A tensor of interpolated values $\mathbf{V}$ with shape $(N, C)$ [S1, S3, unofficial].
+ 
+ **Data Structures:**
+-- **VoxSample:** A structure containing two arrays of size 8: `values` (float) and `positions` (vec3) [S4, unofficial].
+-- **Index Layout:** Indices 0–3 correspond to the lowest Z-plane corners (sw, se, ne, nw), and indices 4–7 correspond to the highest Z-plane corners (sw, se, ne, nw) [S4, unofficial].
+-- **Voxels Key:** A 2D tensor of shape $[N, 8]$ storing the integer indices of the 8 corners for $N$ points [S3, unofficial].
+-- **Care Indices:** A 1D tensor used alongside voxel keys in the gather operation [S3, unofficial].
++*   **Grid $\mathbf{G}$**: Stored in row-major (C-style) or column-major (Fortran-style) layout. For a point $(x,y,z)$, the linear index is $idx = ((z \cdot D_y + y) \cdot D_x + x) \cdot C + c$ for channel $c \in [0, C-1]$ [S4, unofficial].
++*   **VoxSample (Optional)**: In some implementations, the 8 corner values and positions are gathered into a struct `VoxSample` containing two arrays of size 8: `values` (float) and `positions` (vec3). Indices 0-3 correspond to the lowest Z-plane corners (sw, se, ne, nw), and indices 4-7 correspond to the highest Z-plane corners (sw, se, ne, nw) [S4, unofficial].
+ 
+ **Steps:**
+-1. **Coordinate Mapping and Boundary Resolution:**
+-   For each query point $(x, y, z)$, compute floor indices: $x_0 = \lfloor x \rfloor$, $y_0 = \lfloor y \rfloor$, $z_0 = \lfloor z \rfloor$ [S1, unofficial]. Compute ceiling indices clamped to volume bounds: $x_1 = \min(x_0 + 1, D_x - 1)$, $y_1 = \min(y_0 + 1, D_y - 1)$, $z_1 = \min(z_0 + 1, D_z - 1)$ [S1, unofficial]. If the point is out of bounds and the boundary mode is 'fill', return a predefined `outsideValue` [S1, unofficial].
+-
+-2. **Corner Index Generation:**
+-   Generate all 8 combinations of $(x_{0/1}, y_{0/1}, z_{0/1})$ to form the corner indices tensor [S2, unofficial]. Reshape this tensor to a flat list of points [S2, unofficial].
+-
+-3. **Index Fixing:**
+-   Fix out-of-bounds indices using periodic boundary conditions or clamping, depending on the implementation [S2, unofficial]. For periodic boundaries, indices are wrapped using modulo arithmetic [S2, unofficial].
+-
+-4. **Value Gathering:**
+-   Index into the grid tensor $\mathbf{G}$ using the fixed corner indices to retrieve the 8 corner values for each query point [S2, unofficial]. This is implemented via gather operations on the grid tensor [S3, unofficial].
+-
+-5. **Fractional Offset and Weight Computation:**
+-   Compute the fractional offsets within the voxel: $f_x = x - x_0$, $f_y = y - y_0$, $f_z = z - z_0$ [S1, unofficial]. Compute the linear basis weights: $w_x = [1 - f_x, f_x]$, $w_y = [1 - f_y, f_y]$, $w_z = [1 - f_z, f_z]$ [S1, unofficial].
+-
+-6. **Trilinear Interpolation:**
+-   Initialize the result $R = 0$ [S1, unofficial]. Iterate over the 8 corners ($i_x, i_y, i_z \in \{0, 1\}$): $\text{weight} = w_x[i_x] \cdot w_y[i_y] \cdot w_z[i_z]$ [S1, unofficial]. If weight is 0, skip [S1, unofficial]. Retrieve the value $v$ from the gathered corner values [S1, unofficial]. If $v$ is not finite (NaN or Infinity), discard the result and return `outsideValue` [S1, unofficial]. Otherwise, accumulate: $R \leftarrow R + \text{weight} \cdot v$ [S1, unofficial].
+-
+-7. **Finalization:**
+-   If the final result $R$ is not finite, return `outsideValue`; otherwise, return $R$ [S1, unofficial].
++
++1.  **Coordinate Mapping and Floor/Ceil Computation:**
++    For each query point $\mathbf{p} = (x, y, z)$:
++    *   Compute floor indices: $i_x = \lfloor x \rfloor, i_y = \lfloor y \rfloor, i_z = \lfloor z \rfloor$ [S1, S2, unofficial].
++    *   Compute ceiling indices: $i_{xn} = i_x + 1, i_{yn} = i_y + 1, i_{zn} = i_z + 1$ [S1, S2, unofficial].
++
++2.  **Boundary Handling and Index Generation:**
++    *   Generate all 8 combinations of $(i_x/i_{xn}, i_y/i_{yn}, i_z/i_{zn})$ to form corner indices [S2, unofficial].
++    *   Apply boundary conditions to clamp indices to $[0, D-1]$ or wrap them periodically [S1, S2, unofficial].
++    *   If the boundary mode is 'fill' and the original point was out of bounds, return `outsideValue` immediately [S1, unofficial].
++
++3.  **Fractional Offset Computation:**
++    Compute the fractional offsets within the voxel:
++    $$ w_x = x - i_x, \quad w_y = y - i_y, \quad w_z = z - i_z $$
++    These values lie in $[0, 1)$ [S1, unofficial].
++
++4.  **Weight Calculation:**
++    For each corner defined by deltas $\delta_x, \delta_y, \delta_z \in \{0, 1\}$:
++    $$ \text{weight}(\delta_x, \delta_y, \delta_z) = (1 - \delta_x w_x)(1 - \delta_y w_y)(1 - \delta_z w_z) $$
++    Note: If a weight is exactly 0 (e.g., at integer coordinates), the corresponding neighbor is skipped to avoid multiplying by NaN [S1, unofficial].
++
++5.  **Gathering and Interpolation:**
++    Initialize `result = 0`.
++    Loop over $\delta_x \in \{0, 1\}, \delta_y \in \{0, 1\}, \delta_z \in \{0, 1\}$:
++    *   Calculate `current_weight` = weight$(\delta_x, \delta_y, \delta_z)$.
++    *   If `current_weight` is 0, continue [S1, unofficial].
++    *   Retrieve `value` = $\mathbf{G}(i_x+\delta_x, i_y+\delta_y, i_z+\delta_z)$ [S1, S3, unofficial].
++    *   If `value` is not finite (NaN or Infinity), return `outsideValue` to prevent contamination [S1, unofficial].
++    *   `result` += `current_weight` * `value` [S1, unofficial].
++
++6.  **Finalization:**
++    If `result` is not finite, return `outsideValue`; otherwise return `result` [S1, unofficial].
+ 
+ **Pseudocode:**
++
+ ```python
+ import math
+ 
+-def grid_cell_collection_via_corner_indices(grid, points, boundary_mode='clamp', outside_value=float('nan')):
++def grid_cell_collection_via_corner_indices(grid, points, grid_dims, outside_value=0.0, boundary_mode='clamp'):
+     """
+-    grid: 4D list/array of shape (Dx, Dy, Dz, C)
+-    points: list of [x, y, z] coordinates
+-    boundary_mode: 'clamp' or 'periodic'
+-    outside_value: Value to return for out-of-bounds or invalid samples
++    Collects voxel values at the 8 corners of the grid cell enclosing each input point.
++    
++    Args:
++        grid: 3D numpy array or tensor of shape (Dx, Dy, Dz) or (Dx, Dy, Dz, C).
++        points: Array of shape (N, 3) with coordinates (x, y, z).
++        grid_dims: Tuple (Dx, Dy, Dz).
++        outside_value: Value to return for out-of-bounds or invalid data.
++        boundary_mode: 'clamp', 'periodic', or 'fill'.
++        
++    Returns:
++        Array of interpolated values of shape (N,) or (N, C).
+     """
+-    Dx, Dy, Dz, C = len(grid), len(grid[0]), len(grid[0][0]), len(grid[0][0][0])
++    Dx, Dy, Dz = grid_dims
+     results = []
+     
+     for p in points:
+-        x, y, z = p[0], p[1], p[2]
+-        
+-        # 1. Floor and Ceiling indices
+-        x0 = math.floor(x)
+-        y0 = math.floor(y)
+-        z0 = math.floor(z)
+-        
+-        x1 = min(x0 + 1, Dx - 1)
+-        y1 = min(y0 + 1, Dy - 1)
+-        z1 = min(z0 + 1, Dz - 1)
+-        
+-        # 2. Generate 8 corner indices
+-        corners = []
+-        for ix in [x0, x1]:
+-            for iy in [y0, y1]:
+-                for iz in [z0, z1]:
+-                    corners.append([ix, iy, iz])
+-        
+-        # 3. Fix out-of-bounds indices
+-        if boundary_mode == 'periodic':
+-            corners = [[ix % Dx, iy % Dy, iz % Dz] for ix, iy, iz in corners]
+-        
+-        # 4. Compute fractional offsets
+-        fx = x - x0
+-        fy = y - y0
+-        fz = z - z0
++        x, y, z = p
++        
++        # 1. Check bounds for 'fill' mode
++        if boundary_mode == 'fill':
++            if x < 0 or x >= Dx or y < 0 or y >= Dy or z < 0 or z >= Dz:
++                results.append(outside_value)
++                continue
++        
++        # 2. Floor and Ceil indices
++        ix = math.floor(x)
++        iy = math.floor(y)
++        iz = math.floor(z)
++        
++        ix_n = ix + 1
++        iy_n = iy + 1
++        iz_n = iz + 1
++        
++        # 3. Boundary handling for indices
++        if boundary_mode == 'clamp':
++            ix = max(0, min(ix, Dx - 1))
++            iy = max(0, min(iy, Dy - 1))
++            iz = max(0, min(iz, Dz - 1))
++            ix_n = max(0, min(ix_n, Dx - 1))
++            iy_n = max(0, min(iy_n, Dy - 1))
++            iz_n = max(0, min(iz_n, Dz - 1))
++        elif boundary_mode == 'periodic':
++            ix = ix % Dx
++            iy = iy % Dy
++            iz = iz % Dz
++            ix_n = ix_n % Dx
++            iy_n = iy_n % Dy
++            iz_n = iz_n % Dz
++            
++        # 4. Fractional offsets
++        fx = x - math.floor(x)
++        fy = y - math.floor(y)
++        fz = z - math.floor(z)
+         
+         # 5. Weights
+-        wx = [1 - fx, fx]
+-        wy = [1 - fy, fy]
+-        wz = [1 - fz, fz]
+-        
+-        # 6. Interpolation
++        # wx = [1-fx, fx], wy = [1-fy, fy], wz = [1-fz, fz]
++        w0x = 1.0 - fx
++        w1x = fx
++        w0y = 1.0 - fy
++        w1y = fy
++        w0z = 1.0 - fz
++        w1z = fz
++        
+         result = 0.0
+-        valid = True
+-        idx = 0
+-        for iz in range(2):
+-            for iy in range(2):
+-                for ix in range(2):
+-                    weight = wx[ix] * wy[iy] * wz[iz]
+-                    if weight == 0:
+-                        idx += 1
+-                        continue
+-                    ix_idx, iy_idx, iz_idx = corners[idx]
+-                    val = grid[ix_idx][iy_idx][iz_idx]
+-                    if not math.isfinite(val):
+-                        valid = False
+-                        break
+-                    result += weight * val
+-                    idx += 1
+-                if not valid: break
+-            if not valid: break
+-        
+-        # 7. Finalization
+-        if not valid or not math.isfinite(result):
+-            results.append(outside_value)
+-        else:
+-            results.append(result)
++        
++        # 6. Loop over 8 corners
++        # Order: iz=0 (low), iz=1 (high); iy=0,1; ix=0,1
++        # Corresponds to indices in VoxSample: 0-3 (low Z), 4-7 (high Z)
++        
++        # Low Z plane (iz)
++        for iy_idx, w_y in [(0, w0y), (1, w1y)]:
++            for ix_idx, w_x in [(0, w0x), (1, w1x)]:
++                # Current corner indices
++                c_ix = ix if ix_idx == 0 else ix_n
++                c_iy = iy if iy_idx == 0 else iy_n
++                c_iz = iz # Low Z
++                
++                weight = w_x * w_y * w0z
++                
++                if weight == 0:
++                    continue
++                    
++                val = grid[c_ix, c_iy, c_iz]
++                
++                if not math.isfinite(val):
++                    return outside_value
++                    
++                result += weight * val
++
++        # High Z plane (iz_n)
++        for iy_idx, w_y in [(0, w0y), (1, w1y)]:
++            for ix_idx, w_x in [(0, w0x), (1, w1x)]:
++                c_ix = ix if ix_idx == 0 else ix_n
++                c_iy = iy if iy_idx == 0 else iy_n
++                c_iz = iz_n # High Z
++                
++                weight = w_x * w_y * w1z
++                
++                if weight == 0:
++                    continue
++                    
++                val = grid[c_ix, c_iy, c_iz]
++                
++                if not math.isfinite(val):
++                    return outside_value
++                    
++                result += weight * val
++
++        if not math.isfinite(result):
++            return outside_value
+             
++        results.append(result)
++        
+     return results
+ ```
+ 
+ **Parameters:**
+-- `interpolation`: Set to "linear" to use this method [S1, unofficial].
+-- `boundary_mode`: 'clamp' or 'periodic' [S1, S2, unofficial].
+-- `outside_value`: Default 0 or NaN [S1, S5, unofficial].
++*   `interpolation`: Set to "linear" to use this method [S1, unofficial].
++*   `cval`: Constant value to fill past edges, default 0 [S5, unofficial].
+ 
+ **Edge Cases and Pitfalls:**
+-- If a neighbor value is NaN or Infinity, the entire interpolation result is discarded and replaced with `outsideValue` to prevent contamination [S1, unofficial].
+-- If the interpolation weight is exactly 0 (e.g., at integer coordinates), the corresponding neighbor is skipped to avoid multiplying by NaN [S1, unofficial].
++*   **NaN/Infinity Contamination:** If any neighbor value is NaN or Infinity, the entire interpolation result is discarded and replaced with `outsideValue` [S1, unofficial].
++*   **Zero Weights:** If the interpolation weight is exactly 0 (e.g., at integer coordinates), the corresponding neighbor is skipped to avoid multiplying by NaN [S1, unofficial].
++*   **Out-of-Bounds:** Queries outside the grid bounds must be handled explicitly via clamping, wrapping, or returning a default value [S1, S2, unofficial].
+ 
+ ## Subtopics
+@@ -131,5 +192,5 @@
+ 
+ ### [Curvilinear to Rectilinear Resampling](2248-curvilinear-to-rectilinear-resampling.md)
+-This method converts a curvilinear input grid into a rectilinear output grid by estimating function values at new sample points. It relies on corner indexing to map curvilinear coordinates to rectilinear grid cells for interpolation.
++This method converts a curvilinear input grid into a rectilinear output grid by estimating function values at new sample points.
+ 
+ ### [Voxel Trilinear Interpolation (SIMD)](2564-voxel-trilinear-interpolation-simd.md)
+@@ -146,32 +207,50 @@
+ 
+ ### [Corner Indexing and Mapping](12384-corner-indexing-and-mapping.md)
+-Corner Indexing and Mapping provides the foundational logic for translating continuous query coordinates into discrete grid indices, handling boundary conditions and index generation for the 8 corners of the enclosing voxel.
++Not given in the sources.
+ 
+ ### Grid Interpolation with Boundary Handling
+ A linearly interpolated grid structure used for voxel interpolation (interp5) and image plane interpolation (interp4), handling boundary conditions via constant value filling [S5, unofficial]. It wraps a 2D/3D grid of values into a callable interpolation function, supporting 4th-order (bicubic) and 5th-order interpolation with a specified constant value for out-of-bounds queries [S5, unofficial].
+-- **Step:** `interp4`: Map coordinates $x \in [0,1]$ to grid indices: `coords = (x * grid_res) - 0.5`. Flip coords along last axis. Use `jax.scipy.ndimage.map_coordinates` with `order=1` and `cval` [S5, unofficial]. `interp5`: Map coordinates $x$ to grid indices: `coords = (x * (grid_res+1)) - 1` [S5, unofficial]. Permute x and y axes using matrix `[[0,1,0],[1,0,0],[0,0,1]]` [S5, unofficial]. Use `jax.scipy.ndimage.map_coordinates` with `order=1` and `cval` [S5, unofficial].
+-- **Parameter:** `grid_vals`: jnp.ndarray, the voxel points to interpolate between [S5, unofficial]. `cval`: float, constant value to fill past edges, default 0 [S5, unofficial].
+-- **Code:** `grid_obj = Grid2(grid_vals = grid, cval=cval); predict_interp = lambda x: grid_obj.interp5(x); return predict_interp` [S5, unofficial].
++*   **Steps:**
++    *   `interp4`: Map coordinates $x$ in $[0,1]$ to grid indices: $\text{coords} = (x \cdot \text{grid\_res}) - 0.5$. Flip coords along last axis. Use `jax.scipy.ndimage.map_coordinates` with order=1 and `cval` [S5, unofficial].
++    *   `interp5`: Map coordinates $x$ to grid indices: $\text{coords} = (x \cdot (\text{grid\_res}+1)) - 1$. Permute x and y axes using matrix [[0,1,0],[1,0,0],[0,0,1]]. Use `jax.scipy.ndimage.map_coordinates` with order=1 and `cval` [S5, unofficial].
++    *   Initialize `Grid2` with `grid_vals` and `cval`. Return lambda $x$: `grid_obj.interp4(x)` or `grid_obj.interp5(x)` depending on the requested order [S5, unofficial].
++*   **Parameters:**
++    *   `grid_vals`: `jnp.ndarray`, the voxel points to interpolate between [S5, unofficial].
++    *   `cval`: float, constant value to fill past edges, default 0 [S5, unofficial].
++*   **Code:**
++    ```python
++    grid_obj = Grid2(grid_vals = grid, cval=cval)
++    predict_interp = lambda x: grid_obj.interp5(x)
++    return predict_interp
++    ```
+ 
+ ### PixelGrid2D ValueAt
+-Returns the scalar (floating point) value stored in the internal Grid array at index iUV [S6, unofficial].
++*   **Steps:** Return the boolean value stored in the internal Grid array at index iUV [S6, unofficial].
+ 
+ ### VIPER Cell Sampling with Extrapolation Flag Invalidation
+ A cell sampling technique that uses tri-linear interpolation at ray entry and exit points to check if target values lie within the cell range, combined with vertex flags to invalidate cells containing extrapolated data [S7, unofficial].
+-- **Step:** Interpolate data values at the exact points where a ray enters and exits a grid cell [S7, unofficial]. Compare target values to the interpolated entry and exit values to determine if they lie within the cell [S7, unofficial]. Check the eight vertices of the cell for a flag value (positive or negative) [S7, unofficial]. If any vertex contains the flag value, ignore the cell and continue rendering [S7, unofficial]. During data placement, set a flag at each grid node that receives data [S7, unofficial]. After placement completes, assign a value equal to twice the largest data value found to all nodes with an unset flag [S7, unofficial]. Write the twice-maximum value to the data file so VIPER can read it during rendering [S7, unofficial].
+-- **Pitfall:** Tri-linear interpolation across cells containing extrapolated data (unset flags) may produce a range that falsely contains a target value [S7, unofficial]. A-buffering delays knowledge of the largest data value until all points are processed, whereas Z-buffering finds it during placement [S7, unofficial].
++*   **Steps:**
++    *   Interpolate data values at the exact points where a ray enters and exits a grid cell [S7, unofficial].
++    *   Compare target values to the interpolated entry and exit values to determine if they lie within the cell [S7, unofficial].
++    *   Check the eight vertices of the cell for a flag value (positive or negative) [S7, unofficial].
++    *   If any vertex contains the flag value, ignore the cell and continue rendering [S7, unofficial].
++    *   During data placement, set a flag at each grid node that receives data [S7, unofficial].
++    *   After placement completes, assign a value equal to twice the largest data value found to all nodes with an unset flag [S7, unofficial].
++    *   Write the twice-maximum value to the data file so VIPER can read it during rendering [S7, unofficial].
++*   **Pitfalls:**
++    *   Tri-linear interpolation across cells containing extrapolated data (unset flags) may produce a range that falsely contains a target value [S7, unofficial].
++    *   A-buffering delays knowledge of the largest data value until all points are processed, whereas Z-buffering finds it during placement [S7, unofficial].
+ 
+ ## Operating characteristics
+-- **Time Complexity:** $O(N)$ for $N$ query points, with a constant factor of 8 corner lookups and 7 multiplications/additions per point [G].
+-- **Memory Complexity:** $O(N)$ to store the gathered corner values and weights [G]. The grid itself is $O(D_x D_y D_z C)$ [G].
+-- **Measured Performance:** Performance is highly dependent on memory access patterns [G]. SIMD variants can achieve significant speedups by processing multiple points in parallel [S3, unofficial].
+-- **Scaling:** Scales linearly with the number of query points [G]. Memory usage scales with grid resolution, making it less suitable for very high-resolution volumes without sparse or brick-based optimizations [S1, unofficial].
+-- **Strengths:** Simple, differentiable, and efficient for dense grids [G]. Robust boundary handling prevents artifacts [S1, S2, unofficial].
+-- **Limitations:** High memory consumption for large volumes [S1, unofficial]. $C^0$ continuity may not be sufficient for some applications requiring smoother gradients [S3, unofficial].
+-- **When to Use:** When differentiable trilinear interpolation is needed for dense grids, such as in neural rendering or volume visualization [S2, S3, unofficial].
+-- **When Not to Use:** For very large, sparse volumes where sparse data structures (e.g., octrees) are more appropriate [S1, unofficial].
++*   **Time Complexity:** $O(1)$ per query point, as it always accesses exactly 8 grid cells regardless of grid size.
++*   **Memory Complexity:** $O(1)$ auxiliary memory per query, plus the storage for the grid itself $O(D_x D_y D_z C)$.
++*   **Performance:** Highly efficient on GPUs due to coalesced memory access when querying batches of points. SIMD variants can further accelerate the weight multiplication and accumulation steps [S3, unofficial].
++*   **Strengths:** Simple implementation, differentiable (enables gradient-based optimization in neural rendering), and provides smooth $C^0$ continuity [S2, unofficial].
++*   **Limitations:** Memory intensive for large volumes compared to sparse representations. Aliasing artifacts can occur at high frequencies if the grid resolution is insufficient [S1, unofficial].
++*   **When to Use:** When differentiable sampling is required, or when the volume is dense and fits in memory.
++*   **When Not to Use:** For very large sparse volumes where sparse structures (octrees, hash grids) are more memory-efficient.
+ 
+ ## Background
+-The method originates from the need for efficient and differentiable sampling in volume rendering and neural rendering pipelines [G]. It is widely used in frameworks like Plenoxels [S2, unofficial] and SVRaster [S3, unofficial] for gathering geometry and feature parameters from voxel grids. The approach is also found in medical imaging viewers for multiplanar reconstruction [S1, unofficial] and in scientific visualization tools like VIPER [S7, unofficial].
++The method originates from standard computer graphics techniques for volume rendering and texture mapping, where trilinear interpolation is the default filter for 3D textures [S1, S3, S7, unofficial]. It has been widely adopted in neural rendering frameworks (e.g., Plenoxels, Instant NGP variants) as a learnable, differentiable alternative to MLPs for encoding scene geometry and appearance [S2, S5, unofficial]. The specific implementation details regarding boundary handling and NaN propagation are often derived from robust medical imaging viewers and scientific visualization libraries [S1, S4, S7, unofficial].
+ 
+ ## Sources

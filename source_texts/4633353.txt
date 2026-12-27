@@ -1,0 +1,113 @@
+ GPGPU-Sim provides a detailed simulation model of a contemporary GPU running CUDA and/or OpenCL workloads and now includes an integrated (and validated) energy model, GPUWattch. - Fix warp shuffles in functional simulation by shatalov-alex · Pull Request #156 · accel-sim/gpgpu-sim_distribution
+
+Fix warp shuffles in functional simulation by shatalov-alex · Pull Request #156 · accel-sim/gpgpu-sim_distribution · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+shatalov-alex
+commented
+Nov 14, 2026
+Copy link
+Copy Markdown
+Two fixes to warp shuffles (__shfl_sync, __shfl_xor_sync, __shfl_down_sync, __shfl_up_sync) in functional simulation, one commit each. Before them, every shuffle in a CUDA 12 build returned 0.
+Commit
+Before
+Write the shuffled value of shfl.sync with a d|p destination
+CUDA 12 emits shfl.sync.*.b32 %r|%p, ...; set_operand_value does not write the value to d for this vector destination, so d keeps 0
+Set the warp id of instructions run in functional simulation
+core_t::getExecuteWarp never sets the warp id that shfl_impl (and mma) use to find the warp's threads, so with PTX_SIM_MODE_FUNC=1 every warp's shuffles read and write warp 0's threads
+Testing
+Results of the reproducer below with PTX_SIM_MODE_FUNC=1, after each commit. Each commit builds on its own with the Makefile flow on aarch64 (CUDA 12.6.3, gcc 13.2), with #153's Makefile change applied, which aarch64 needs. clang-format 16.0.6 reports no changes.
+After
+warp 1, lane 5 (idx 3, xor 1, down 4, up 4)
+wrong values (of 512)
+dev
+0 0 0 0
+512
+d|p destination
+0 0 0 0
+256 (warp 0 of each block right)
+warp id
+1003 1004 1009 1001
+0
+Not covered: the timing model aborts on this reproducer before and after these commits, with bitset::test: __position (which is 43690) >= _Nb (which is 512) thrown from shader_core_ctx::execute. I have not looked into that one. I found these problems running llama.cpp's argmax_f32 CUDA kernel, which aborted in shfl_impl in functional mode. I have not built or run the fixes on x86, and I could not run the short-tests regressions (self-hosted runner).
+This PR is independent of #154 and #155 (it applies to dev on its own).
+Reproducer (nvcc -O2 -cudart shared -gencode arch=compute_75,code=compute_75, SM75_RTX2060 config)
+```
+#include <cstdio>
+__global__ void k(unsigned *out) {
+  unsigned lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+  unsigned v = 1000 * (blockIdx.x * 2 + warp) + lane;
+  unsigned *o = out + (blockIdx.x * 64 + threadIdx.x) * 4;
+  o[0] = __shfl_sync(0xffffffff, v, 3);       // lane 3 of this warp
+  o[1] = __shfl_xor_sync(0xffffffff, v, 1);   // neighbour
+  o[2] = __shfl_down_sync(0xffffffff, v, 4);  // lane + 4, or own value
+  o[3] = __shfl_up_sync(0xffffffff, v, 4);    // lane - 4, or own value
+}
+int main() {
+  const int n = 2 * 64 * 4;
+  unsigned h[n], *d;
+  cudaMalloc(&d, sizeof h);
+  k<<<2, 64>>>(d);
+  cudaMemcpy(h, d, sizeof h, cudaMemcpyDeviceToHost);
+  int wrong = 0;
+  for (int t = 0; t < 128; ++t) {
+    unsigned lane = t % 32, base = 1000 * (t / 32);
+    unsigned want[4] = {base + 3, base + (lane ^ 1), base + (lane < 28 ? lane + 4 : lane),
+                        base + (lane >= 4 ? lane - 4 : lane)};
+    for (int i = 0; i < 4; ++i) wrong += h[t * 4 + i] != want[i];
+  }
+  printf("warp 1 lane 5: %u %u %u %u (want 1003 1004 1009 1001)\n", h[37 * 4], h[37 * 4 + 1],
+         h[37 * 4 + 2], h[37 * 4 + 3]);
+  printf("%d of %d wrong\n", wrong, n);
+}
+```
+shatalov-alex
+added 3 commits
+November 14, 2026 20:07
+Write the shuffled value of shfl.sync with a d|p destination
+…
+f8e4fd9
+```
+CUDA 12 emits shfl.sync.*.b32 d|p, ...; set_operand_value did not write the value
+to d for this form, so every shuffle read 0. Write the value to d, and to p whether
+the source lane was in range.
+```
+Set the warp id of instructions run in functional simulation
+…
+54d8aaa
+```
+getExecuteWarp did not set the warp id that shfl_impl (and mma) use to find the
+warp's threads, so with PTX_SIM_MODE_FUNC=1 every warp's shuffles read and wrote
+warp 0's threads.
+```
+Write the in-range predicate of shfl.sync as a zero flag
+…
+183c57c
+```
+GPGPU-Sim's predicate registers hold a zero flag (0 is true, as setp_impl
+writes them), so the predicate written for a d|p destination was inverted.
+nvcc's own shuffles do not read it; hand-written PTX such as CUB's scans
+does (shfl.sync.up.b32 r0|p, ...; @p add.f32 r0, r0, x;).
+```
+This was referenced Nov 16, 2026
+Fix setp on .b32 and .b16 operands (missing breaks in CmpOp)
+#157
+Open
+Add ldmatrix.sync.aligned.m8n8 (x1, x2, x4, .trans)
+#158
+Open
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

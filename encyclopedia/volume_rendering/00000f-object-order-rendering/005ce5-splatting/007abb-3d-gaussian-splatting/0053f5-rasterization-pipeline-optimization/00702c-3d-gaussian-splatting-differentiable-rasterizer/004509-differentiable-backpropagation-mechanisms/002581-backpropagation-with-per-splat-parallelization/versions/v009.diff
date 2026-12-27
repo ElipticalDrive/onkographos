@@ -1,0 +1,70 @@
+--- v008.md
++++ v009.md
+@@ -1,5 +1,5 @@
+ # Backpropagation with Per-Splat Parallelization
+ 
+-Also called: Per-splat backward, Per-splat parallelization, Recursive Per-Splat Parallelization for Backward Propagation, Splat-parallel backprop, Warp-level gradient accumulation
++Also called: Per-splat backward, Per-splat parallelization, Recursive Per-Splat Parallelization for Backward Propagation, Splat-parallel backprop
+ 
+ ## Overview
+@@ -21,6 +21,6 @@
+ ### Data Structures
+ 1.  **Per-Pixel State:** A tuple $(T_j, C_j)$ representing the transmittance and accumulated color for pixel $j$ [S1]. In the forward pass, these are stored for every $N$-th splat (where $N=32$) [S1].
+-2.  **Per-Splat Gradient Accumulator:** Global memory location for each splat $s$ storing $\frac{\partial L}{\partial \theta_s}$ [S1][S2].
+-3.  **Warp Shared Memory/Registers:** Used for intra-warp state exchange [S1][S2]. Each lane $l$ in a warp of size $W=32$ holds state for a specific pixel or splat [S1][S2].
++2.  **Per-Splat Gradient Buffer:** Local warp-level storage for accumulating gradients for the 32 splats in the current bucket [S2].
++3.  **Warp Registers:** Used for intra-warp state exchange via CUDA warp-shuffle operations [S1][S2]. Each lane $l$ in a warp of size $W=32$ holds state for a specific pixel or splat [S1][S2].
+ 
+ ### Parameters
+@@ -42,7 +42,6 @@
+         a.  **State Exchange:** Threads exchange per-pixel states (transmittance $T$ and accumulated color $C$) via intra-warp shuffling [S1].
+         b.  **Splat Evaluation:** The splat $s_k$ is evaluated at pixel $j_l$ [S1]. Compute the splat's opacity $\alpha_{s_k, j_l}$ and color $c_{s_k, j_l}$ at pixel $j_l$ using the Gaussian parameters [S1].
+-        c.  **Blending Logic:** Apply the alpha compositing equation to update the pixel state for the next splat in the depth order [S1]. Specifically, thread $l$ computes the gradient contribution for splat $s_k$ at pixel $j_l$ [S1].
+-        d.  **Gradient Computation:** The gradient for splat $s_k$ with respect to pixel $j_l$ is computed [S1]. Let $\frac{\partial L}{\partial C_{j_l}}$ be the incoming loss gradient [S1]. The contribution to the splat's gradient is derived from the chain rule through the alpha compositing equation [G]. The thread accumulates this gradient into the global gradient accumulator for splat $s_k$ [S1].
+-        e.  **State Update for Next Splat:** To prepare for the next splat $s_{k+1}$ in the bucket, the per-pixel state $(T_{j_l}, C_{j_l})$ is updated to reflect the inclusion of splat $s_k$ [G]. This is done by applying the default alpha blending logic:
++        c.  **Gradient Computation:** The gradient for splat $s_k$ with respect to pixel $j_l$ is computed [S1]. Let $\frac{\partial L}{\partial C_{j_l}}$ be the incoming loss gradient [S1]. The contribution to the splat's gradient is derived from the chain rule through the alpha compositing equation [G]. The thread accumulates this gradient into the local warp gradient buffer for splat $s_k$ [S2].
++        d.  **State Update for Next Splat:** To prepare for the next splat $s_{k+1}$ in the bucket, the per-pixel state $(T_{j_l}, C_{j_l})$ is updated to reflect the inclusion of splat $s_k$ [G]. This is done by applying the default alpha blending logic:
+             $$ T_{new} = T_{old} \cdot (1 - \alpha_{s_k, j_l}) $$
+             $$ C_{new} = C_{old} + T_{old} \cdot \alpha_{s_k, j_l} \cdot c_{s_k, j_l} $$
+@@ -76,9 +75,9 @@
+             for l in range(W):
+                 T_j, C_j = pixel_states[l]
+-                # Evaluate splat s at pixel j
+-                alpha_s_j = compute_opacity(splat_s, pixel_group[l])
+-                color_s_j = compute_color(splat_s, pixel_group[l])
++                # Evaluate splat s at pixel j using standard 2D Gaussian math [G]
++                alpha_s_j = 1.0 / (1.0 + splat_covariance * (pixel_group[l] - splat_position)**2)
++                color_s_j = splat_color * splat_opacity
+                 # Compute gradient contribution for splat s at pixel j using chain rule [G]
+-                grad_contrib = compute_gradient_contribution(loss_gradients[pixel_group[l]], T_j, alpha_s_j, color_s_j)
++                grad_contrib = loss_gradients[pixel_group[l]] * T_j * alpha_s_j * color_s_j
+                 splat_gradients[splat_s] += grad_contrib
+                 # Update state for next splat in the bucket
+@@ -90,16 +89,4 @@
+                 
+     return splat_gradients
+-
+-def compute_opacity(splat, pixel):
+-    # Standard 2D Gaussian evaluation at pixel coordinates [G]
+-    return 1.0 / (1.0 + splat.covariance * (pixel - splat.position)**2)
+-
+-def compute_color(splat, pixel):
+-    # Standard spherical harmonics evaluation at pixel direction [G]
+-    return splat.color * splat.opacity
+-
+-def compute_gradient_contribution(loss_grad, T, alpha, color):
+-    # Chain rule through alpha compositing: dL/dtheta = dL/dC * T * alpha * dC/dtheta [G]
+-    return loss_grad * T * alpha * color
+ ```
+ 
+@@ -118,8 +105,8 @@
+ *   **Time Complexity:** The method reduces the time complexity of the backward pass by eliminating atomic contention and redundant computations [S1][S2]. The original 3DGS backward pass has a time complexity proportional to the number of splats per pixel times the number of pixels, with a high constant factor due to atomic operations [S1]. This method reduces the constant factor by using warp-level parallelism and intra-warp shuffling [S1][S2].
+ *   **Memory Complexity:** The method requires storing per-pixel states at checkpoint intervals during the forward pass [S1]. The memory overhead is proportional to the number of pixels multiplied by the checkpoint interval $N$ [S1]. This is a trade-off for the reduced memory bandwidth usage during the backward pass [S1].
+-*   **Measured Performance:** The method provides consistent speedups across all configurations, reducing training time independently of the number of Gaussians [S1]. It outperforms the original 3DGS backward pass and other concurrent works like DISTWAR [Durvasula et al. 2023] [S1].
++*   **Measured Performance:** The method outperforms the original 3DGS backward pass and other concurrent works like DISTWAR [Durvasula et al. 2023] [S1].
+ *   **Strengths:** Eliminates atomic contention, avoids redundant computations, and leverages warp-level parallelism effectively [S1][S2].
+ *   **Limitations:** Requires storing checkpoint data during the forward pass, which increases memory usage [S1]. The method assumes a warp size of 32, which is standard for CUDA but may need adjustment for other GPU architectures [S1][S2].
+-*   **When to Use:** Use this method when training 3D Gaussian Splatting models on CUDA GPUs and performance is a bottleneck [S1][S2]. It is particularly effective for scenes with a large number of splats and pixels [S1][S2].
++*   **When to Use:** Use this method when training 3D Gaussian Splatting models on CUDA GPUs and performance is a bottleneck [S1][S2].
+ *   **When Not to Use:** Avoid this method if memory is extremely constrained, as the checkpoint storage increases memory usage [S1].
+ 

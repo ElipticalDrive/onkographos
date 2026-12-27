@@ -1,0 +1,230 @@
+Exascale simulation of multiphase/physics fluid dynamics - AMR multilevel: static 2-level (P2, round-off, CPU+GPU) + multi-rank co-located tower (P3-S1) by drcole17 · Pull Request #11 · cmtl-wpi/MFC-drcole
+
+AMR multilevel: static 2-level (P2, round-off, CPU+GPU) + multi-rank co-located tower (P3-S1) by drcole17 · Pull Request #11 · cmtl-wpi/MFC-drcole · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+drcole17
+commented
+Jul 12, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Collaborator
+Multilevel AMR P2 — static 2-level nested refinement, round-off conservation (CPU + GPU)
+Builds a recursive AMR hierarchy on top of the single-level r:1 block AMR: one static
+level-2 block nested inside a level-1 block, conservatively coupled to round-off.
+np=1, static-L2, lockstep. Every new behavior is gated on amr_max_levels >= 2
+(default 1), so the single-level path is bit-identical.
+The arc (7 commits)
+S1–S2 — 2-level data model (t_level%level/%parent, amr_max_levels,
+amr_l2_block_beg/end) + static L2 block geometry (subdivide the parent slot's fine cells).
+S3 — L1→L2 interior prolong + IC fill; L1↔L2 restrict-prolong self-test (round-off).
+S4 — L2 lockstep advance + L2→L1 restrict (device-native).
+GPU fix — the L2→L1 restrict was a whole-array GPU_UPDATE(device) that clobbered
+device-advanced cells with stale host data (invisible on CPU); switched to the device-native
+s_amr_restrict_overwrite_device. Caught on a V100.
+S5a — split s_amr_fine_stage_advance into _rhs/_update so the reflux can inject into L1's rhs.
+S5b/S5c — the L1↔L2 reflux: creg(L2) capture during L1's advance (flux_dir + viscous
+flux_src), s_amr_apply_reflux_l2 correcting L1's rhs outside L2. The driver nests the L2 stage
+between L1's rhs and update — the exact analogue of base rhs → [advance + reflux] → base update.
+Validation (all np=1)
+Conservation → round-off. 2D viscous surface-tension coalescence, 100 steps:
+mass/energy drift 4e-15 (vs S4 no-reflux 1.4e-7/4.8e-8 — ~7 orders better).
+GPU (V100 / OpenACC). Same case: mass 7e-15 / energy 2e-16 — matches CPU, no crashes.
+3D verified. 26³ periodic case: 2-level matches single-level to round-off (z-face reflux + 3D geometry correct).
+Single-level bit-identical. AMR golden suite unchanged (the only fails are 2 pre-existing
+flaky hybrid-sensor tests, unrelated to this branch).
+P3-S1 — multi-rank (co-located tower)
+Lifts the num_procs>1 abort. Model: single-level AMR already owns each fine block whole on one
+rank, so the whole 2-level tower (L1 tile + nested L2) is co-located on the rank that owns the L1
+tile. Non-owner ranks hold no L2 slot (amr_l2_slot=0) and no-op every L2 op; the L2 call tree has
+no MPI collectives, so the existing early-returns are lockstep-safe (can't deadlock). Change is 13
+insertions in s_amr_init_l2_block (gated behind amr_max_levels>=2 → single-level still untouched).
+Validated (ifx CPU). 52³ periodic Sod-slab, L1 block straddling the np=2 x-split (so the
+cross-rank base↔L1 coarse gather + freg reflux run with a nested L2): np=1 mass 4.6e-13 / np=2 mass
+3.8e-13 — both round-off, no deadlock. Single-level AMR regression (incl. multi-rank dynamic-regrid +
+3D static block) 4/4 pass.
+Kept amr_num_blocks==1 (one L1 tile) — the co-located tower already must fit one rank = one block.
+Scope / limitations
+Multi-rank works via the co-located tower (whole L1+L2 on one owner rank; base grid distributed).
+A distributed L2 (L2 owner ≠ L1 owner, or a multi-block L1 parent) is the follow-on.
+Static L2 (no L2 dynamic regrid); lockstep (checker enforces amr_subcycle=F).
+GPU multi-rank untested (single-V100 box); single-rank GPU 2-level is validated above.
+Viscous + surface tension supported. Known minor edge case: an inviscid+ST config leaks energy
+~3.7e-9 (viscous and inviscid-no-ST both conserve to round-off) — not chased since the science case is viscous.
+Base is feature/amr-multilevel (the single-level r:1 branch this forks from), so the diff is
+exactly the multilevel delta.
+drcole17
+and others
+added 8 commits
+July 12, 2026 10:30
+format: join wrapped s_populate_capillary_buffers call (mfc.sh format)
+3019050
+amr multilevel P2 (S1+S2): 2-level data model + static level-2 block …
+…
+84294a8
+```
+…geometry
+
+Add the recursive-hierarchy data model and a single static level-2 block
+nested inside the level-1 block (geometry only; gather/advance/restrict/
+reflux come in S3-S5). All new behavior is gated on amr_max_levels>=2
+(default 1) so the single-level path is bit-identical (AMR golden suite:
+same 41/43, 2 pre-existing 1D dynamic-regrid fails).
+
+S1: t_level%level/%parent; amr_max_levels param (+ checker bounds).
+S2: amr_l2_block_beg/end params (L1 fine-cell indices); s_set_amr_l2_geometry
+    builds L2 coords by r:1-subdividing the parent slot's fine cells;
+    s_amr_init_l2_block allocates+places the L2 slot at init with proper-nesting
+    and slot-sizing guards (P2: single-rank, single L1 tile).
+
+Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
+```
+amr multilevel P2 (S3): L1->L2 interior prolong + IC fill + G3a self-…
+…
+09f1f34
+```
+…test
+
+Fill the level-2 block interior at IC by prolonging from its level-1 parent
+slot, and add the L1<->L2 restrict-prolong conservation self-test (G3a).
+
+- s_interpolate_coarse_to_fine takes the coarse-source vector as an argument
+  (base->L1 passes amr_cg; L1->L2 passes the parent slot q_cons) - pure
+  plumbing, bit-identical for the single-level path (AMR golden: same 41/43).
+- s_amr_select_l2 makes the L2 slot the working slot in its parent-native
+  frame (amr_cpat_off=0, intersection == the L2 region). Callers save/restore
+  amr_cpat_off since s_amr_select_slot does not touch it (a stale 0 would
+  index the downstream L1 check out of bounds -> segfault).
+- s_populate_amr_fine fills the L2 interior after the L1 blocks are populated.
+- s_amr_l2_conservation_check: restrict(L2)->scratch vs the L1 parent over the
+  covered cells; err ~ round-off. Verified: L2 err 4.66e-10 == base<->L1 err.
+
+Still gated on amr_max_levels>=2 (default 1); single-level path unchanged.
+
+Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
+```
+amr multilevel P2 (S4): L2 lockstep advance + L2->L1 restrict
+…
+7c86dce
+```
+Advance the nested level-2 block in lockstep with L1 (same dt) and fold it
+back into the L1 parent each step - the L2<->L1 analogue of the L1<->base
+lockstep, recursively. No reflux yet (S5).
+
+- s_amr_fill_l2_ghosts: prolong the L2 ghost shell from L1's stage-entry
+  interior (Phase 1, device kernel, parent-native frame).
+- s_amr_advance_l2_stage: reuse the generic per-block s_amr_fine_stage_advance
+  on the L2 slot (Phase 3); it swaps the global grid to L2's geometry.
+- s_amr_restrict_l2_to_l1: child-average the L2 interior into the covered L1
+  cells once per step, before the L1->base restrict.
+
+Verified (2D static drop, 100 steps, ifx CPU, np=1): STABLE (NaN=0), L2 does
+real work. Conservation defect mass 1.4e-7 / energy 4.8e-8 - the expected
+reflux gap (1-level path still conserves to round-off 3.8e-15; S4 did not
+regress L1). AMR golden: same 41/43, bit-identical at amr_max_levels=1.
+
+Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
+```
+amr multilevel P2 (S5a): split s_amr_fine_stage_advance into rhs/upda…
+…
+8d55d6e
+```
+…te halves
+
+Foundation for the L1<->L2 reflux (S5b/S5c): the correction must inject into
+the parent's rhs between compute_rhs and the RK update, mirroring how the
+base<->L1 reflux slots between base rhs@480 and update@538. s_amr_fine_stage_advance
+becomes a thin wrapper calling s_amr_fine_stage_rhs then s_amr_fine_stage_update
+back-to-back - bit-identical for all current callers.
+
+Verified: 2-level static drop 100 steps reproduces S4 EXACTLY (mass 1.4122e-7,
+energy 4.7882e-8) - a perfect no-op refactor.
+
+Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
+```
+amr multilevel P2: device-native L2->L1 restrict (fix GPU clobber)
+…
+339942c
+```
+s_amr_restrict_l2_to_l1 did GPU_UPDATE(host=L2) -> host restrict -> whole-array
+GPU_UPDATE(device=L1). That whole-array push clobbers the device-advanced
+non-covered L1 cells with a stale host copy - the 0a61574/bd940359 GPU bug
+class: invisible on CPU (host==device), degrades conservation on GPU.
+
+Confirmed on nighthawk V100 (OpenACC): 2-level 30-step conservation was 5-12x
+worse than CPU (mass1 6.98e-8 GPU vs 5.58e-9 CPU; energy 5.66e-8 vs 1.10e-8).
+
+Fix: call the existing device-native s_amr_restrict_overwrite_device - touches
+ONLY the covered L1 cells on device, bit-identical to the host restrict on CPU.
+
+Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
+```
+amr multilevel P2 (S5b/S5c): L1<->L2 reflux -> round-off conservation
+…
+86c0c4e
+```
+Close the S4 ~1e-7 conservation gap with a conservative L1<->L2 reflux, the
+nested analogue of the base<->L1 reflux. amr_l2_slot/amr_l2_parent move to
+m_global_parameters so m_amr_registers can key the L2 register set.
+
+S5b (m_amr_registers): during the L1 fine advance, s_amr_capture_l2_creg reads
+the parent flux (flux_dir + viscous flux_src) at the L2 c/f faces into
+creg(:,:,:,amr_l2_slot). freg(:,:,:,amr_l2_slot) is captured by the standard
+fine path when L2 advances. Gated on amr_cur==amr_l2_parent (inert without L2).
+
+S5c: s_amr_apply_reflux_l2 (m_amr) corrects the L1 slot rhs in the cells just
+outside L2 with the child-averaged L2 flux (L1 dx as host scalars). The driver
+nests the L2 stage between L1's rhs and update (via the S5a split) so the reflux
+lands in L1's rhs - the analogue of base rhs -> [advance+reflux] -> base update.
+
+Checker: multilevel requires amr_subcycle=F (lockstep only). Verified (2D
+viscous surface-tension coalescence, 100 steps, ifx CPU, np=1): mass/energy
+drift 4e-15 (round-off) vs S4 no-reflux 1.4e-7/4.8e-8 - ~7 orders better.
+
+Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
+```
+amr multilevel P3 (S1): multi-rank via owner-gated co-located level-2…
+…
+9a6dcc5
+```
+… tower
+
+Lift the single-rank abort in s_amr_init_l2_block. The whole 2-level tower (the level-1 tile plus its nested level-2 block) is co-located on the rank that owns the level-1 tile: non-owner ranks hold no L2 slot (amr_l2_slot=0) and no-op every L2 op, so all level-1<->level-2 coupling (fill/advance/restrict/reflux) stays rank-local on the owner. The L2 call tree has no MPI collectives, so the non-owner no-ops cannot deadlock. amr_block_owner is deterministic and identical on every rank, so exactly one rank builds the L2 slot.
+
+Scope kept minimal: still one level-1 tile (amr_num_blocks==1) - the co-located model already requires the tower to fit one rank (i.e. one block); a multi-block L1 parent (L2 spanning owners) is the distributed-L2 follow-on.
+
+Verified (gfortran CPU, 52^3 periodic Sod-slab, L1 block straddling the np=2 x-split so the cross-rank base<->L1 coarse gather + freg reflux run with a nested L2): np=1 mass 4.6e-13/energy 2.0e-12; np=2 mass 3.8e-13/energy 1.8e-12 - both round-off, no deadlock. Single-level AMR regression (incl. multi-rank dynamic-regrid + 3D static block) all pass.
+```
+drcole17
+changed the title
+AMR multilevel P2: static 2-level nested refinement, round-off conservation (CPU+GPU)
+AMR multilevel: static 2-level (P2, round-off, CPU+GPU) + multi-rank co-located tower (P3-S1)
+Jul 13, 2026
+drcole17
+mentioned this pull request
+Jul 14, 2026
+AMR: fine-resolution block initialization (sharp interface) + Phase-0 hardening
+#12
+Draft
+This branch has not been deployed
+No deployments
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

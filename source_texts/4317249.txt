@@ -1,0 +1,46 @@
+## Problem Statement
+
+A user who opens a point cloud of more than 10M points (a SLAM map, a merged LiDAR survey) sees an even 10M-point sample. Close-up detail needs *Load detail in view*: a button press per view, a full re-read of the file each time (38.9M-point Livox map zoomed in: 4.5 s, +0.6 GB), and at most 10M more points. Every later open reads and samples the whole file again (1.2 GB: 5.0–5.3 s, +1.2–1.5 GB). Potree-style level of detail was left out because it needs a converted copy of the file (`docs/mesh-splat.md`, *Large point clouds*); the STEP cache in the extension's global storage shows such a copy can live outside the workspace.
+
+This issue builds that copy. Streaming it into the view is the follow-up issue.
+
+## Solution
+
+The first open of a large cloud looks and behaves as today (the 10M sample shows at once). Meanwhile the extension builds a level-of-detail cache of the file in the background, outside the workspace. Later opens of the unchanged file use the cache; a changed file builds a new one. The user does nothing to get it and never sees a converted file next to their data.
+
+## User Stories
+
+1. As a robotics engineer opening a 40M-point map, I want the first open to be no slower than today, so that the cache costs me nothing up front.
+2. As a user, I want the cache built without my asking, so that the next open of the same map is fast.
+3. As a user, I want no converted file written into my workspace or next to my data, so that my repo and folders stay clean.
+4. As a user who edits or replaces a map, I want the old cache ignored, so that I never see stale points.
+5. As a user with several large maps, I want old caches cleaned up, so that disk use does not grow without bound.
+6. As a user of a UTM-georeferenced map, I want the cached points at the same precision as the loaded ones, so that the detail does not jitter or snap.
+7. As a user coloring by intensity or height, I want the cache to keep those fields, so that colors stay the same when detail streams in.
+8. As a user whose VS Code stays responsive, I want the build to run off the extension host's main thread and within a memory cap, so that the editor does not stall or run out of memory on a GB-sized cloud.
+9. As a user who closes the view mid-build, I want the build cancelled and its partial output removed, so that nothing half-written is reused.
+
+## Implementation Decisions
+
+- Applies to the formats that are sampled past the point limit today (streamed PCD in all three encodings, KITTI / nuScenes `.bin`), and only when the file has more than the point limit (10M). Smaller files keep loading whole.
+- The cache lives in the extension's global storage next to the STEP cache, keyed by path, mtime, size and a format version, written to a `.part` and renamed into place as the STEP cache is, with the same eviction policy extended to it.
+- The build runs in a worker thread of the extension host, reading the source through the existing streaming readers (they already run in Node in the unit tests), not in the webview: it must not add to the webview's memory, and it can spill to disk.
+- Out-of-core octree in the Potree 2 converter's manner: a counting pass that fixes the root cube and splits dense cells, a distribution pass that writes points into leaf chunks on disk, then each chunk is built into its subtree independently, inner nodes holding a spatially even subsample of their children. Node size of the order of 10k–100k points; the exact value is chosen by measurement. The builder's resident memory stays under a fixed cap (target 0.5 GB) whatever the file size.
+- The precision offset is taken out exactly as the viewer's readers do it (float64 before float32, same rule for which axes move), so a node's points and the sample agree.
+- Node payload is quantized: positions as 16-bit integers relative to the node's cube, plus the fields the viewer colors by (RGB 8-bit, intensity and height-coloring scalars as stored or 16-bit). The quantization step must stay below the source's own precision at the node's depth.
+- One cache file holds the hierarchy (node cube, point count, byte range, children) followed by node payloads, so the view can read the hierarchy once and any node by byte range.
+- The extension answers range reads of the cache file (offset and length) for the view, extending the existing piece-read messages, which today read the source file sequentially.
+- The view is told when a cache is ready (on this open or a later one); until then nothing changes in the view.
+
+## Testing Decisions
+
+- Verification file: a script under `scripts/` generates a synthetic ~40M-point binary PCD with intensity and a UTM offset, reproducible from a seed; `test-files/` gets it locally, not in git.
+- Unit tests (Node, alongside `tests/mesh-splat/pcd.test.mjs`, `kitti.test.mjs` and `step-cache.test.mjs`): build a cache from small fixtures and check that every source point appears in exactly one node at full depth, inner nodes are subsets of their descendants, quantized positions round-trip within the stated step, the UTM offset matches the reader's, and a changed mtime or size misses the cache.
+- Extension test alongside `tests/extension/mesh-splat-cache.test.mjs`: `.part` then rename, cancellation removes the partial file, eviction applies.
+- Measured with `tests/e2e/vscode.mjs` on the synthetic file: build time and peak extension-host memory recorded (no threshold), first-open time and webview memory no worse than today.
+
+## Out of Scope
+
+- Drawing from the cache (follow-up issue).
+- Reading COPC / LAZ or writing a shareable converted file.
+- Point-cloud PLY, xyz / pts / asc and other formats that load whole today.

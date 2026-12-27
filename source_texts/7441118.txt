@@ -1,0 +1,2197 @@
+portc: Parallel Out-of-Core Randomized Tensor-Network Compression
+Ramón L. Panadés-Barrueta , Davide Materia , Matteo A. C. Rossi , and Roberto Di Remigio Eikås
+arXiv:2611.37370v1 [quant-ph] 27 Nov 2026
+Algorithmiq S.r.l., Via della Chiusa 15, 20123 Milan, Italy
+We present portc, an open-source multi-GPU and out-of-core implementation of successive
+randomized compression (SRC) [1] that extends randomized tensor-train rounding [2, 3] to stacks
+of several tensor trains without forming their full product. Partitioning the structured random
+projections distributes contractions and orthogonalization across GPUs while staging intermediates
+across device memory, host memory and disk, supported by an analytical cost model and an exact
+compression-error identity. On a 50-site stack compressed from bond dimension 256 000 to 2000,
+portc achieves speed-ups over a single device of 3.8× on four NVLink-connected GH200s and 5.8×
+on eight PCIe-connected RTX PRO 6000 cards. A Heisenberg-picture simulation of a 127-qubit
+kicked Ising circuit reaches operator bond dimension 8192, to our knowledge the largest reported for
+a matrix-product simulation of this circuit, illustrating both norm-loss diagnostics and the limits of
+a one-dimensional ansatz. Overall, the structure of SRC enables large tensor-train contractions to
+be distributed across devices and memory hierarchies with quantitatively predictable performance,
+while the experiments clarify when stacked compression improves the accuracy–cost trade-off over
+pairwise compression.
+1.
+INTRODUCTION
+A recurring operation in tensor-network simulations is
+to apply an operator and compress the result before its
+representation becomes too large. For a matrix product
+state (MPS), this operation advances a time evolution,
+applies circuit layers or evaluates operator actions [4]; for a
+matrix product operator (MPO), it composes propagators,
+evolves observables or builds quantum channels [5]. The
+tensor-train (TT) format [6] avoids storing exponentially
+large states and operators, but not large intermediates:
+the product of trainsQwith bond dimensions D1 , . . . , Dk
+has bond dimension i Di before compression.
+This bottleneck affects both quantum many-body simulations and the classical processing that accompanies
+quantum experiments. Validating quantum dynamics
+can require tensor-network calculations at the largest
+affordable bond dimension, including multi-GPU simulations [7]. Tensor-network error mitigation (TEM) poses
+a related workload, trading quantum sampling overhead
+for classical tensor-network post-processing [8–10]. In
+both settings, efficient compression makes larger bond
+dimensions accessible but does not by itself guarantee
+convergence of the physical prediction.
+The conventional approach forms the product and
+rounds it by sequential singular value decompositions
+(SVDs), at a bulk cost cubic in the uncompressed bond
+dimension for fixed physical dimension [6]. Zip-up contraction [11], randomized tensor-train rounding [2, 3, 12]
+and successive randomized compression (SRC) [1] avoid
+some or all of this intermediate growth. Without forming the product, SRC contracts the open physical legs
+with random test tensors (a sketch) in a left-to-right
+pass to build sketched prefix environments, and extracts
+the orthonormal cores (output bases) of the compressed
+train in a right-to-left pass. For an MPO–MPS product, its range-finding cost is quadratic in the target bond
+dimension and linear in the product of the input bond
+dimensions. SRC has already been used to compress the
+Heisenberg-picture product U † OU in simulations of a
+120-qubit Fermi–Hubbard experiment [13]. Complementary work parallelizes variational MPO multiplication by
+distributing segments of the chain [14].
+To support large-scale tensor-network simulations, we
+introduce portc, an open-source implementation of SRC
+for CPU and GPU architectures. Although SRC avoids
+forming the product tensor, it stores n − 1 prefix environments across the chain, which at large bond dimensions
+can exceed single-GPU and host memory. The random
+sketch index provides a natural dimension for distribution across GPUs. Together with the output bond index
+derived from it, it is a free index in every contraction,
+so the contractions and the stored environments can be
+partitioned across devices and batched out of core. Only
+orthogonalization couples the sketch columns; the other
+collectives replicate the projected environment and the
+input cores. Exploiting this structure at scale requires
+care with orthogonalization, communication and memory
+management. The main contributions of this work are:
+1. SRC for stacks. We formulate the sweep for a stack
+of k trains (MPOs, optionally terminated by an MPS),
+with optional oversampling followed by a deterministic SVD truncation. We prove a deterministic error
+identity for the sweep and analyse when compressing a
+stack in one sweep pays off over pairwise application.
+2. A distributed sweep. The sketch index is uncontracted in every contraction except the QR. A rowdistributed shifted Cholesky QR exchanges only Gram
+matrices when the sketch is sufficiently well conditioned,
+with a Householder QR as fallback. The environment
+contractions of the first pass need no communication,
+the stored environments are partitioned across devices,
+and the random sketches are independent of the device
+count.
+3. Out-of-core execution. A planner sizes every contraction to the device budget by batching along the free
+2
+index and assigns each environment to device memory,
+host memory or disk; a staged pipeline overlaps the
+transfers with computation. For fixed sketches, batching and data placement leave the result unchanged in
+exact arithmetic.
+4. Cost model and experiments. We model the arithmetic, memory and communication costs of each step
+and benchmark portc across three multi-GPU platforms: NVLink-connected GH200 nodes on JUPITER
+and A100 nodes on Leonardo, and an eight-GPU PCIe
+node. From a single-GPU run and link microbenchmarks alone, the parameter-free model predicts fourGPU run times on JUPITER within 2%. The experiments reach an out-of-core stack whose working set
+exceeds host memory and a 127-qubit circuit evolved
+at bond dimension 8192, clarifying when single-sweep
+stacking outperforms pairwise compression.
+Section 2 introduces the notation and randomized range
+finding, formulates SRC for stacks and counts its operations. Sections 3 and 4 describe the distributed sweep
+and its out-of-core execution, and Sec. 5 combines their
+costs into a performance model. Section 6 evaluates the
+implementation, Sec. 7 applies it to a circuit implementing a kicked Ising model, and Sec. 8 discusses limitations
+and future directions. The appendices summarize the
+notation, path diagnostics, supplementary benchmarks,
+Cholesky QR pseudocode and memory footprint.
+2.
+SUCCESSIVE RANDOMIZED COMPRESSION
+OF STACKS
+SRC builds the compressed train by a sequence of randomized range-finding steps. Given a matrix T , the randomized range finder [15] draws a Gaussian test matrix Ω
+with ℓ columns, forms an orthonormal basis Q = orth(T Ω)
+for the column space of T Ω, and approximates T ≈ QQ† T .
+Choosing ℓ larger than the target rank χ (oversampling)
+improves accuracy when the singular values decay, with
+probabilistic error bounds controlled by the tail beyond
+rank χ [15, 16]. SRC applies this idea to successive unfoldings of the product using a structured test matrix that
+is never formed explicitly. A sweep consists of two passes
+(Fig. 1), plus a third when the sketch is oversampled.
+2.1.
+A stack is a product of k tensor trains on n sites in ket
+form: MPOs, optionally terminated by an MPS. Layer
+i ∈ {1, . . . , k} at site j ∈ {1, . . . , n} is a four-index core
+(i)
+2.2.
+(1)
+with left bond ai , right bond bi , upper physical leg xi−1
+and lower physical leg xi , so that consecutive layers share
+a physical leg. Boundary bonds and the lower leg of an
+Left to right: sketched environments
+The first pass sweeps left to right to build sketched prefix environments Cj ∈ Cℓ×ΠD,j (j = 1, . . . , n), where Cj is
+the exact product of sites 1, . . . , j−1 with all open physical
+legs contracted against random test tensors. Draw independent tensors Ωj ∈ Cℓ×dim x0 ×dim xk , j = 1, . . . , n − 1,
+with standard complex Gaussian entries (real ones for
+real inputs), initialize the trivial left boundary C1 ∈ Cℓ×1
+by C1 [s, 1] = 1, and for j = 1, . . . , n − 1 compute
+X
+Cj+1 [s, β] =
+Cj [s, α] Ωj [s, x0 , xk ]
+α, x0 ,...,xk
+×
+k
+Y
+(i)
+Aj [ai , bi , xi−1 , xi ].
+(2)
+i=1
+Because all sites share the sketch index s ∈ {1, . . . , ℓ}, the
+implied test matrix is a columnwise Kronecker (Khatri–
+Rao) product of the Ωj [1, 3]. Its columns are independent,
+whereas the entries within each column are coupled, so
+standard Gaussian error bounds do not apply directly [1].
+Although worst-case subspace bounds for Khatri–Rao
+sketches degrade exponentially with the chain length,
+their empirical accuracy is close to that of dense Gaussian
+sketches [17].
+2.3.
+Stacks of tensor trains
+Aj [ai , bi , xi−1 , xi ],
+MPS layer have dimension one, giving every core in the
+stack the same four-index form. The open legs of the
+product are x0 (upper) and xk (lower); if the last layer
+is an MPS, only x0 remains. A stack that begins with
+a row vector is handled by transposing the product and
+reversing the layers.
+The multi-indices α = (a1 , . . . , ak ) and β = (b1 , . . . , bk )
+group the left and right bonds across layers at site j,
+with
+Q uncompressed product bondQdimensions ΠD,j =
+i dim ai on the left and ΠD,j+1 =
+i dim bi on the right
+(ΠD,1 = ΠD,n+1 = 1). The open physical dimension
+of site j is pj = dim x0 dim xk . For uniform bulk cost
+estimates we write
+Di for the bulk bond dimension
+of
+Q
+P
+layer i, ΠD = i Di for their product, ΣD = i Di for
+their sum, d for each physical leg dimension, and p = d2
+for an MPO output (p = d for an MPS). Appendix A
+summarizes the notation.
+Right to left: range finding and projection
+The second pass sweeps right to left to extract rightisometric output cores Γj of left bond dimension rj ≤
+ℓ and right bond dimension ηj = rj+1 , together with
+projected suffix environments Sj ∈ Crj ×ΠD,j representing
+sites j, . . . , n projected onto Γj , . . . , Γn . Initialize the
+trivial right boundary rn+1 = 1 and Sn+1 = [1] ∈ C1×1 ,
+and for j = n, . . . , 2:
+1. Sketch. For η ∈ {1, . . . , ηj } and s ∈ {1, . . . , ℓ}, com-
+3
+(a)
+(b)
+(c)
+s
+s
+x0
+η
+Ωj
+x0
+(d)
+(e)
+s
+ρ
+ρ
+Γj
+Mj
+x0
+A(1)
+···
+A(2)
+···
+x0
+β
+=
+=
+α
+ρ
+x2
+Γj
+Cj
+n
+j
+η
+QR
+x1
+···
+ψ
+1
+s
+Cj+1
+Cj
+Sj+1
+x0
+η
+Sj+1
+Sj
+FIG. 1. SRC on the n-site MPO–MPS stack A(1) A(2) ψ (green: MPO cores; blue: MPS core; yellow: Gaussian sketch; the unit
+lower leg xk of ψ is omitted). (a) Full stack across sites 1, . . . , n, highlighting bulk site j. (b) Environment update (2); the dot
+joins the sketch indices s of the prefix environments Cj , Cj+1 and Ωj . (c) Sketch (3) combining Cj , the stack cores and the
+suffix environment Sj+1 , with open legs s, x0 and η. (d) Thin QR factorization of the reshaped sketch Mj , with rows (η, x0 ) and
+columns s, yielding the right-isometric output core Γj . (e) Projection (4) forming Sj (overbars denote complex conjugation).
+pute
+Yj [η, x0 , xk , s] =
+X
+Cj [s, α] Sj+1 [η, β]
+α,β, x1 ,...,xk−1
+×
+k
+Y
+(i)
+Aj [ai , bi , xi−1 , xi ],
+i=1
+(3)
+and reshape it into the matrix Mj ∈ C(ηj pj )×ℓ with
+rows (η, x0 , xk ).
+2. Orthogonalize. Compute a thin QR factorization
+Mj = Qj Rj , where Qj has rj = min(ηj pj , ℓ) columns.
+With a relative cutoff τ > 0, compute the SVD Rj =
+U ΣV † and replace Qj by Qj U[:,1:rj ] , keeping the rj ≥ 1
+singular values with σi ≥ τ σ1 (note that σi are singular
+values of the sketch Mj rather than Schmidt values
+of the full product). Reshaping Qj gives the rightisometric core Γj [ρ, η, x0 , xk ] = Qj [(η, x0 , xk ), ρ] for
+ρ ∈ {1, . . . , rj }.
+3. Project. Update the suffix environment Sj ∈
+Crj ×ΠD,j , where the overbar denotes complex conjugation:
+X
+Sj [ρ, α] =
+Γj [ρ, η, x0 , xk ] Sj+1 [η, β]
+η,β, x0 ,...,xk
+×
+k
+Y
+(i)
+Aj [ai , bi , xi−1 , xi ].
+(4)
+i=1
+Finally, the first core absorbs S2 ,
+X
+Γ1 [ρ, x0 , xk ] =
+S2 [ρ, β]
+β, x1 ,...,xk−1
+×
+k
+Y
+i=1
+(i)
+A1 [1, bi , xi−1 , xi ].
+(5)
+The output Γ1 Γ2 · · · Γn is right-canonical with bond dimensions rj ≤ ℓ. For a stack of depth k, the four contractions (2)–(5) are fixed einsum expressions that cover
+every site and every type of stack.
+The sketch step is an instance of randomized range
+finding [15], although this connection is not immediately apparent. Indeed, let Tj be the product of sites
+1, . . . , j contracted with Sj+1 , unfolded into a matrix
+whose rows are the indices (η, x0 , xk ) of the new core and
+whose columns are the combined open physical indices
+ξl = (x0,l , xk,l ) of all sites l < j. The output core should
+span the dominant column space of Tj , but Tj has exponentially many columns and an SVD of it is out of reach.
+Instead, Mj = Tj Ω<j , where
+Q the Khatri–Rao test matrix
+Ω<j [(ξ1 , . . . , ξj−1 ), s] = l<j Ωl [s, ξl ] has only ℓ columns,
+so the QR factorization of Mj returns an approximate
+basis of that column space.
+2.4.
+Oversampling and the truncation sweep
+With ℓ = χ, the two passes return the output directly.
+Oversampling, ℓ > χ, for instance ℓ = max(⌈1.5χ⌉, χ +
+10) as in Ref. [1], captures the dominant subspace more
+accurately, and a third, left-to-right pass truncates the
+intermediate to χ. Because the intermediate train is
+already right-canonical, no preliminary canonicalization
+sweep is needed. At each site j = 1, . . . , n − 1, we reduce
+the core by a thin QR factorization, compute the SVD of
+the small triangular factor to obtain the Schmidt values
+at bond j, keep at most χ values above cutoff τ (applied
+here instead of in the second pass), and absorb ΣV † into
+site j + 1. The output is left-canonical, and the discarded
+weights add in quadrature [6]. The truncation pass costs
+O(ℓ3 p) per site, subleading to the O(ℓ2 pΠD ) range-finding
+term when ΠD ≫ ℓ, though both sketching passes run at
+the larger size ℓ.
+4
+2.5.
+A deterministic error identity
+Let T be the exact product and Tb the output of
+the two-pass sweep, with the open physical legs of
+each site grouped
+into a single index
+of dimension pl .
+Q
+Q
+p
+p
+Let p<j =
+and
+p
+=
+l
+≥j
+l<j
+l≥j l . Contracting
+the right-canonical cores Γj , . . . , Γn defines an isometry
+Uj ∈ Cp≥j ×rj and the orthogonal projector
+Πj = Ip<j ⊗ Uj Uj† ,
+Πn+1 = I.
+(6)
+Proposition 1. In exact arithmetic, Tb = Π2 T and
+∥T − Tb ∥2F =
+=
+n
+X
+j=2
+n
+X
+∥(Πj+1 − Πj )T ∥2F
+(7)
+∥(I − Qj Q†j )Tj ∥2F .
+j=2
+Proof. The relation Tb = Π2 T follows from (4) and (5).
+Each Uj is Uj+1 extended by the isometry Γj , so the
+ranges of the Πj are nested, range Πj ⊆ range Πj+1 . Differences of consecutive nested orthogonal projectors
+have
+Pn
+mutually orthogonal ranges, and T −Π2 T = j=2 (Πj+1 −
+Πj )T telescopes, so the first equality in (7) follows from
+Pythagoras’ theorem. For the second, (Πj+1 − Πj )T is
+(I − Qj Q†j )Tj mapped through the isometry Uj+1 , which
+preserves the Frobenius norm.
+For any sketch, the squared error of the two-pass sweep
+equals the sum of the squared local projection residuals
+in (7). The identity does not by itself bound these residuals a priori: the Tj depend on suffix bases built from the
+same sketches. Probabilistic bounds require an analysis
+of this dependence, which we do not attempt here (see
+Ref. [1] for exact-recovery guarantees and leave-one-out
+error estimators, and Ref. [3] for Khatri–Rao residual
+estimators). Orthogonality also implies
+∥T − Tb ∥2F = ∥T ∥2F − ∥Tb ∥2F ,
+(8)
+so the loss in squared norm gives the squared error of this
+single compression when the norm of the uncompressed
+product is known. In unitary operator evolution, this
+is the error of compressing the current iterate, not the
+accumulated error relative to the exact evolution (Sec. 7.5).
+With oversampling, the triangle inequality gives ∥T −
+Te ∥F ≤ ∥T − Tb ∥F + ∥Tb − Te ∥F for the truncated output
+Te , where the second term is the square root of the sum of
+squares of the Schmidt values discarded at the successive
+truncation steps.
+2.6.
+Operation counts
+The contractions (2)–(4) are evaluated pairwise, and
+their cost depends on the contraction path. For fixed
+physical dimension and one dominant input bond, absorbing that layer first gives the leading bulk costs in complex
+multiply–adds,
+Wenv ≈ ℓΠD d2 ΣD ,
+(9a)
+2
+(9b)
+2
+(9c)
+Wsketch ≈ ℓΠD (d ΣD + ηp),
+Wproj ≈ rΠD (d ΣD + ηp),
+plus O(ηp ℓ2 ) for the QR. With η = r = ℓ, a bulk
+site of the right-to-left pass thus costs 2ℓΠD (d2 ΣD + ℓp).
+For an MPO–MPS product (ΠD = D1 Dψ , p = d), the
+term ℓ2 pΠD reduces to the ℓ2 dD1 Dψ of Ref. [1], while
+ℓΠD d2 ΣD accounts for absorbing the layers one by one
+and dominates when one input bond is much larger than
+ℓ. Keeping subleading powers of d for an all-MPO stack,
+a contiguous layer-by-layer path starting at the largest
+bond Dmax costs ℓΠD [d2 Dmax + d3 (ΣD − Dmax )] for the
+absorptions, plus ℓΠD p to close the physical legs in (2).
+When several layers have comparable bond dimensions,
+we use the exact flop count of the chosen contraction
+path.
+Compressing a stack A(1) · · · A(k) in one Q
+sweep truncates once instead of k − 1 times, but ΠD = i Di in (9)
+grows exponentially in the depth, whereas pairwise application compresses each intermediate to χ and replaces
+ΠD by χDi . In exchange, one sweep orthogonalizes each
+site once instead of k − 1 times, a saving that the leading
+terms understate because the QR runs far below GEMM
+rates (Sec. 6.4). A single sweep is therefore best suited
+to shallow stacks of thin layers, such as a few Trotter layers or a Heisenberg step U † (δt) Ô(t) U (δt) [13]; Secs. 6.3
+and 6.4 test this trade-off empirically.
+Synthetic performance benchmark. As a running sizing
+example and synthetic benchmark, we consider the stack
+A(1) A(2) A(3) A(4) of k = 4 random MPOs on n = 50 sites
+with physical dimension d = 4 (p = 16) and bulk bond
+dimensions D = (4, 4, 4000, 4), compressed to χ = ℓ =
+2000 in complex128. This mimics a large-bond operator
+dressed by shallow gate layers, with ΠD = 43 · 4000 =
+256 000 and ΣD = 4012. The cores of a bulk site occupy
+K ≈ 40002 ·16·16 B = 4.1 GB (nearly all in A(3) ), and the
+full 50-site stack occupies about 197 GB. Unless stated
+otherwise, the cost and memory estimates below refer
+to this benchmark in complex128; complex64 halves all
+element-based byte counts.
+Contraction-path selection strongly affects both memory and run time: a heuristic path can create a large
+intermediate independent of the batch size or repeat work
+across batches. Dynamic-programming path optimization [18] roughly halves the sweep time at D3 = 1000 on
+A100 GPUs (Appendix B) and is used by default, with
+reported flop counts and rates taken from the executed
+paths.
+5
+3.
+PARALLEL STRUCTURE AND THE
+DISTRIBUTED SWEEP
+Every contraction in (2)–(5) has an uncontracted batch
+index: the sketch index s in (2) and (3), and the output
+bond index ρ in (4) and (5). Partitioning along these indices distributes the contractions and stored environments
+across GPUs (Secs. 3.1 and 3.2) and bounds the working
+set on each device via out-of-core batching (Sec. 4), without changing the result beyond floating-point rounding.
+Only the QR factorization couples the sketch columns,
+which a row-distributed Cholesky QR reduces to small
+Gram-matrix exchanges (Sec. 3.3). Unlike site-partitioned
+fitting algorithms [14], this distribution requires neither
+sub-chain updates nor a final merge, at the price of replicating the projected environment (Sec. 3.6).
+3.1.
+Data distribution
+A sweep across G GPUs of a node uses G ranks,
+g ∈ {0, . . . , G − 1}, one per GPU, executed by G worker
+threads within a single host process rather than separate
+MPI processes. Rank g owns a contiguous block Pg of
+the sketch columns, with block sizes differing by at most
+one, and holds (Fig. 2a):
+• its slices Cj [Pg , :] of every environment and Ωj [Pg , :, :]
+of every sketch tensor;
+• a full copy of the current projected environment Sj+1 ;
+• during the QR, a block Tg of the rows of the sketch
+Mj , with {Tg } a balanced partition of its ηj pj rows;
+• during the projection, a block Rg of the rows of the
+output core Γj , with {Rg } a balanced partition of
+{1, . . . , rj }.
+The environments, which dominate the memory, are thus
+divided among the ranks. Each rank copies its rows
+of every output core to the host, where the cores are
+assembled.
+Algorithm 1 Distributed SRC sweep, as executed by
+rank g.
+1: C1 [Pg ] ← 1
+2: for j = 1 to n − 1 do
+3:
+receive the cores of site j
+{split upload, allgather}
+4:
+for each batch B ⊆ Pg do
+5:
+Cj+1 [B] ← (2); store it
+{device, host or disk}
+6:
+end for
+7: end for
+8: Sn+1 ← 1
+9: for j = n to 2 do
+10:
+receive the cores of site j; announce the reads of Cj
+11:
+Y (g) ← (3) over batches of Pg ; release Cj
+12:
+Mj [Tg , :] ← AllToAll(Y (g) )
+13:
+Qj [Tg , :] ← Cholesky QR of Mj
+{Gram allgathers}
+14:
+if Cholesky QR declined then
+15:
+Γj [Rg ] ← Householder QR {rank 0: gather, scatter}
+16:
+else
+17:
+Γj [Rg ] ← AllToAll(Qj [Tg , :])
+18:
+end if
+19:
+copy Γj [Rg ] to the host
+20:
+Sj [Rg ] ← (4) over batches of Rg
+21:
+Sj ← Allgather(Sj [Rg ])
+22: end for
+23: if g = 0 then
+24:
+Γ1 ← (5); truncate if oversampled (Sec. 2.4)
+25: end if
+3. the ranks orthonormalize Mj jointly by Cholesky QR
+(Sec. 3.3), exchanging only Gram matrices, and rank g
+obtains the rows Tg of the isometry;
+4. a second all-to-all gives rank g the rows Γj [Rg ] of the
+output core, which it copies to the host;
+5. each rank computes its rows Sj [Rg , :] of (4);
+6. an allgather gives every rank the full Sj for the next
+site.
+The first-site contraction (5) runs on rank 0. For G = 1,
+the collectives reduce to identities.
+3.3.
+3.2.
+The two passes
+Left to right. Each rank evaluates (2) on its own
+columns s ∈ Pg ; the environments need no communication.
+Right to left. At each site j (Fig. 2 and Algorithm 1):
+1. each rank computes its columns Yj [·, Pg ] of the sketch
+from Cj [Pg ] and the full Sj+1 ;
+2. an all-to-all redistributes the sketch from column
+blocks to row blocks: rank g receives Mj [Tg , :] with all
+ℓ columns;
+The distributed QR
+Cholesky QR [19] factorizes a tall matrix through its
+Gram matrix: with W = Mj† Mj = LL† , the rows of
+Qj = Mj L−† can be computed block by block. Each
+†
+rank forms its partial Gram matrix Mj [Tg , :] Mj [Tg , :].
+The partial matrices are allgathered and summed in rank
+order, so all ranks hold bitwise-identical sums and take
+identical decisions; each rank then computes the Cholesky
+factor and solves for its rows. A single pass can lose
+2
+orthogonality proportionally to u κ(Mj ) , where u is the
+unit roundoff and κ(Mj ) = σmax (Mj )/σmin (Mj ) is the
+2-norm condition number. We therefore use three-pass
+shifted Cholesky QR [20]: a first pass factorizes W + µI
+with a shift µ of order (ηj pj ℓ + ℓ2 ) u tr W , followed by
+up to two unshifted passes, requiring the Gram matrix
+6
+(a)
+P0
+Cj , ℓ × ΠD,j
+Sj+1 , η × ΠD,j+1 (b)
+all
+ranks
+P1
+P2
+Cholesky QR
+rank 0
+all-to-all
+sketch Yj [·, P0 ]
+all-to-all
+project Sj [R0 , :]
+rank 1
+sketch Yj [·, P1 ]
+project Sj [R1 , :]
+rank 2
+sketch Yj [·, P2 ]
+project Sj [R2 , :]
+rank 3
+sketch Yj [·, P3 ]
+project Sj [R3 , :]
+allgather
+P3
+R0
+R1
+R2
+R3
+Γj , rj × ηj pj
+T0
+T1
+T2
+T3
+Mj , ηj pj × ℓ
+site j
+site j − 1
+time
+Cholesky QR
+local contraction
+collective
+idle
+transfer: a batch of Cj read (the first one is exposed), rows of Γj to the host
+FIG. 2. Distributed sweep with G = 4. (a) Rank g owns block Pg of the sketch columns of every environment and block Rg of
+the rows of every output core; the projected environment Sj+1 is replicated, and during the QR rank g holds block Tg of the
+rows of the sketch Mj . (b) One site of the right-to-left pass (schematic, not to scale): an all-to-all redistributes the sketch by
+rows, the Cholesky QR passes exchange only Gram matrices (thin bars), a second all-to-all distributes the rows of Γj , and each
+rank copies its rows to the host while it projects. The collectives make each site bulk-synchronous, and the first read of Cj waits
+for the allgather of the previous site.
+entering the last pass to lie within 0.1 of the identity in
+the Frobenius norm (Algorithm 2 in Appendix D). With
+a cutoff, every rank computes the SVD of the product
+Rj of the triangular factors, of order ℓ, and truncates its
+rows of Qj by the rule of Sec. 2.3. This reduces the serial
+work per site from a Householder QR of Mj (16ηj pj ℓ2
+real flops) to two or three order-ℓ Cholesky factorizations
+replicated on every rank.
+Early in an evolution without a cutoff, the bonds of an
+operator are padded to χ and its sketch is numerically
+rank-deficient. More generally, because each Gram pass
+2
+scales with u κ(Mj ) , three-pass shifted Cholesky QR
+succeeds in double precision (u ≈ 1.1 × 10−16 ) for moderately conditioned sketches, whereas in single precision
+(u ≈ 6.0 × 10−8 ) physical sketches with rapidly decaying singular values can exceed the conditioning threshold.
+When the Cholesky factorization breaks down or the
+passes fail to reach the identity, all ranks detect the same
+failure, and the site falls back to a Householder QR on
+rank 0, which gathers Mj , factorizes it and scatters the
+rows of Γj . The fallback is also used for ℓ < 1024, where
+the communication overhead exceeds the computational
+savings.
+3.4.
+Collectives within a node
+The collectives are peer-to-peer copies between device
+arrays, ordered with respect to the kernels by CUDA
+events on one non-blocking stream per GPU. Events mark
+both the publication of a source array and the completion
+of the receivers’ reads, so no buffer is reused while a
+copy is pending. Host barriers coordinate publication,
+and alternating publication slots separate consecutive
+collectives. A failure on one rank aborts the whole group
+instead of leaving the other ranks blocked.
+3.5.
+Reproducibility
+A single host generator draws the sketch tensors Ωj in
+site order, and each rank takes its own block of columns,
+making the sketch independent of the device count and
+thread scheduling. In exact arithmetic, the compressed
+output is independent of batching and partitioning whenever the QR step selects the same subspace. In floatingpoint arithmetic, batch shapes and device counts change
+reduction orders, contraction paths and QR sign conventions (or trigger the Householder fallback near the
+conditioning threshold), and small differences can grow
+when singular values decay slowly across the truncation
+point; we therefore compare full compressed tensors rather
+than individual cores (Sec. 6.6).
+3.6.
+Communication volume
+Table I lists the payload of each collective per site,
+with e bytes per element. The largest is the allgather of
+Sj , (rj − |Rg |)ΠD,j e bytes per receiver, 6.1 GB for the
+synthetic benchmark with G = 4; at an effective NVLink
+bandwidth of 100 GB/s, it takes about 61 ms, against tens
+of seconds of computation per site. Over PCIe the same
+collective is ten times slower, while the computation per
+site shrinks with G, so on eight GPUs it becomes the
+main parallel overhead (Sec. 6.6). The QR exchanges
+are small: each all-to-all and each Gram allgather moves
+0.19 GB per receiver, a thirtieth of the allgather of Sj .
+4.
+OUT-OF-CORE EXECUTION
+The sweep must keep every sketched environment Cj
+from the first pass until the second pass consumes it.
+7
+TABLE I. Payload of the collectives at one site, excluding
+protocol overhead; Kj,g ≈ Kj /G is the share of the cores
+uploaded by rank g.
+Collective
+Bytes per receiver
+Benchmark
+(G = 4)
+all-to-all of Mj
+Gram allgather, per pass
+all-to-all of Γj
+allgather of Sj
+core allgather, per pass
+|Tg | (ℓ − |Pg |) e
+(G − 1) ℓ2 e
+|Rg | (ηj pj − |Tg |) e
+(rj − |Rg |) ΠD,j e
+Kj − Kj,g
+0.19 GB
+0.19 GB
+0.19 GB
+6.1 GB
+3.1 GB
+Their total size, ℓe j=2 ΠD,j bytes, grows linearly with
+the chain length independently of G, and can exceed singleGPU or single-node memory (401 GB for the synthetic
+benchmark, versus 64 GB per A100 and 512 GB of host
+RAM per Leonardo node). Out-of-core execution places
+each environment on the device, in host memory or on disk
+within user-specified memory budgets; device-resident
+objects such as Sj+1 and batch workspaces are listed in
+Table X in Appendix E.
+The planner
+The planner is a pure function of the core shapes, sketch
+size, data type, number of devices and memory budgets, so
+a plan can be inspected before any data are read. For each
+site and kernel, it selects the largest batch whose modelled
+peak memory (cores, slices and the live intermediates
+along the chosen contraction path) fits the device budget,
+rounded down to a multiple of 32 for GEMM efficiency. It
+then assigns the environments to tiers newest-first: device,
+then host, then disk, because the right-to-left pass reads
+the newest environments first. With G devices, it plans
+for the largest column block and reserves on rank 0 the
+memory of the Householder fallback, which gathers the
+full sketch, since any site may need it.
+The memory pool can fragment beyond the margin
+reserved by the plan. A kernel that runs out of memory
+then releases the cached blocks, retries with its batch
+halved along the free index, and keeps the finer split for
+the rest of the sweep; since the split index is free, the
+result is unchanged up to rounding.
+4.2.
+3. Environment reads. At the start of a site, its batches
+are announced and a reader thread fills two page-locked
+buffers ahead of use; the host-to-device copies are enqueued on the compute stream.
+4.3.
+Pn
+4.1.
+2. Environment writes. A completed batch is copied
+to a page-locked buffer on a separate copy stream, after
+an event recorded by the producing kernel; a writer
+thread then copies it into host memory or writes it to
+the scratch file.
+Moving environments off the device costs nothing as
+long as the pipelines keep up with the kernels: in steady
+state, a batch must be stored or loaded in less time than
+the GPU takes to process it, tstorage (b) ≲ tcompute (b). The
+sweep satisfies this comfortably because its arithmetic
+intensity is high [21]: each byte of an environment is used
+in many flops. For the synthetic benchmark, a batch that
+takes about 2.4 s to process is read in about 0.1 s from
+host memory and in under 1 s from the Lustre file system
+(Sec. 6.5), so the environment traffic is hidden.
+Host-to-device uploads on the compute stream add
+(n − 1) |Pg | ΠD e/βPCIe per GPU during the right-to-left
+pass, about 20 s on one GPU at βPCIe = 20 GB/s, under
+1% of the pass time. Because reading Cj begins only
+after the collectives at site j + 1 finish, each site also
+incurs a first-batch startup latency of ∼ 0.1 s from host
+memory or ∼ 1 s from disk. Finally, loading input cores
+from a file system of bandwidth βfs takes Kj /βfs per site
+in each pass regardless of G, remaining hidden behind
+computation while Kj /βfs ≲ tcompute,j (G). On Leonardo
+(0.8–1.1 GB/s), reading 4.1 GB of cores takes 4–5 s per
+site against (16/G) s of first-pass compute, reaching the
+file-system crossover at G = 4 (Sec. 6.6).
+5.
+TG ≈
+1. Cores. A loader thread reads the cores in sweep
+order (sites 1, . . . , n − 1, then n, . . . , 1) into a ring of
+page-locked buffers, one site ahead. With peer access,
+rank g uploads about 1/G of each core over PCIe and
+allgathers the rest from its peers, so the host link
+carries every core once instead of G times. Inputs can
+be memory-mapped files or chunked datasets.
+PERFORMANCE MODEL
+proj
+env
+sketch
+Let Hj,g
+, Hj,g
+and Hj,g
+be the real-flop counts
+of rank g at site j, summed over the executed batches
+(·)
+and paths, and Fj,g the corresponding effective flop rates.
+Treating each site as a bulk-synchronous superstep [22],
+we model the wall time on G GPUs as
+Storage tiers and pipelines
+Three pipelines move data between the tiers (Fig. 3):
+Overlap and exposed costs
+n−1
+X
+j=1
+max
+g
+env
+Hj,g
+env + Tfirst + Ttrunc + Tdata
+Fj,g
+proj
+n 
+sketch
+X
+Hj,g
+Hj,g
++
+max sketch + max proj
+g
+g
+Fj,g
+Fj,g
+j=2
+
++ TQR,j + Tcoll,j ,
+(10)
+where TQR,j is the orthogonalization time at site j (including Gram exchanges) and Tcoll,j is the time spent in
+8
+file system
+cores
+writes
+reads
+GPU g
+host memory
+input stack
+on disk
+loader
+scratch tier
+Cj , one file
+per site
+host
+tier
+Cj
+or
+writer
+reader
+core ring
+(pinned)
+1/G slice
+write ring
+(pinned)
+copy stream
+read ring
+(pinned)
+allgather
+NVLink
+100 GB/s
+other
+GPUs
+kernels,
+one batch
+at a time
+compute
+stream
+device tier Cj
+or
+GB/s, shared
+cores of site j
+PCIe 4.0
+32 GB/s
+DDR4, ∼ 200 GB/s
+HBM2e, ∼ 2 TB/s
+FIG. 3. Data movement in the out-of-core sweep for one GPU of a node, with the thread or stream that drives each transfer and
+the nominal bandwidths of a Leonardo Booster node. Each environment Cj resides in one tier: device memory, host memory or
+the scratch file system. The write and read rings hold two page-locked buffers each.
+the remaining collectives at site j, estimated from their
+byte volumes and link bandwidths [23]. The global terms
+Tfirst , Ttrunc and Tdata account for the first-site contraction (5) on rank 0, the optional truncation sweep, and
+non-overlapped host or disk transfers (Sec. 4.3). When
+flops are evenly balanced and serial work (site 1, truncation and order-ℓ Cholesky factorizations) takes a fraction
+f of the single-GPU time, Amdahl’s 
+law bounds parallel
+efficiency by E(G) ≤ 1/ 1 + (G − 1)f at fixed work and
+kernel rates. Plugging measured single-GPU rates and
+link bandwidths into (10) gives a parameter-free strongscaling prediction [24] (Sec. 6.6).
+Running Householder QR on rank 0 instead adds 16ηpℓ2
+real flops per site to the serial work. For the synthetic
+benchmark this is 2 × 1012 flops (0.3% of the right-to-left
+work) and scarcely affects up to eight GPUs, whereas for
+thin stacks it becomes significant: in Sec. 7 (ηp = 4ℓ),
+rank-0 QR capped four A100s at 1.6× over one GPU at
+χ = 2048 in complex128, and distributed Cholesky QR
+raised the speed-up to 2.3×. Because batching also alters
+path flop counts (Sec. 2.6) and GEMM tile efficiency,
+measured efficiencies can slightly exceed the idealized
+Amdahl bound.
+Achieved rate. For the synthetic benchmark on one
+A100, the two passes sustain 16 and 18.4 TFLOP/s (including non-overlapped I/O) from path flop counts and
+wall times, 75% and 87% of the 21.2 TFLOP/s of a large
+complex128 GEMM on this 124-SM part. In strict complex64 (TF32 disabled), device traces of the right-toleft kernels measure 63.5 TFLOP/s on one RTX PRO
+6000 (76% of its 84 TFLOP/s large-GEMM rate) and
+43.6 TFLOP/s on one GH200 (79% of its 55.4 TFLOP/s
+strict-FP32 GEMM rate; using its FP64 Tensor Cores,
+the GH200 reaches 64.1 TFLOP/s in complex128). Run
+in complex128, the GH200 sweep of Fig. 4 takes 1357 s
+on one GPU, only 18% more than in complex64: double
+precision costs little compute there, but it doubles the
+memory footprint.
+6.
+NUMERICAL EXPERIMENTS
+6.1.
+Setup
+Three hardware platforms serve complementary roles in
+the experiments: Leonardo Booster nodes [25] test doubleprecision throughput and automatic Lustre spilling,
+JUPITER Booster nodes [26] test strong scaling and
+cost-model accuracy over high-bandwidth NVLink, and
+an eight-GPU PCIe node provides the aggregate device
+(760 GiB) and host (1.84 TB) memory needed for eightGPU scaling and the 127-qubit evolutions up to χ = 8192.
+Unless stated otherwise, double-precision measurements
+ran on Booster nodes of Leonardo at CINECA. Each
+node has one 32-core Intel Xeon Platinum 8358 CPU,
+512 GB of DDR4 RAM and four NVIDIA A100-SXM64GB GPUs (a 124-SM variant, on which a large complex128 GEMM sustains 21.2 TFLOP/s) fully connected
+by NVLink 3 (PCIe 4.0 to the host) without local disk, so
+inputs and spilled environments reside on Lustre scratch.
+portc uses NumPy [27], CuPy [28] and opt_einsum [18],
+with quimb [29] as the SVD and approximate-contraction
+baseline (Python 3.14, NumPy 2.4.4, CuPy 14.2.0,
+opt_einsum 3.4.0, quimb 1.15.0, CUDA 13 on driver
+535.274.02). GPU timings exclude one-off kernel compilation.
+The NVLink scaling benchmarks of Sec. 6.6 ran on
+Booster nodes of JUPITER at the Jülich Supercomputing
+Centre [26]. Each node comprises four NVIDIA GH200
+Grace Hopper Superchips, each pairing a 72-core Grace
+CPU (120 GB of LPDDR5X memory) with a Hopper
+GPU (96 GB of HBM3, 95 GiB usable) over NVLink-C2C
+(900 GB/s), with full-mesh NVLink 4 between all four
+GPUs (150 GB/s per direction; concurrent peer collectives
+sustain 130–133 GB/s per receiving GPU; CUDA 13.2 on
+driver 610.57.04).
+The out-of-core and PCIe scaling benchmarks of
+Secs. 6.5 and 6.6 and the circuit simulations of Sec. 7 ran
+on a cloud node with two 48-core Intel Xeon 6776P CPUs,
+9
+TABLE II. MPO–MPO product and compression, complex128,
+one Leonardo node (32 cores, one A100); χid = 4 at χ = 1000.
+Speed-up of SRC on the GPU over quimb on the CPU.
+quimb
+SRC
+n
+χ
+CPU (s)
+CPU (s)
+GPU (s)
+Speed-up
+50
+20
+25
+50
+50
+100
+1000
+1000
+37.76
+17.86
+422.57
+1040.72
+0.23
+0.25
+60.47
+137.37
+0.57
+0.46
+2.32
+4.47
+66
+39
+182
+233
+1.84 TB of RAM and eight NVIDIA RTX PRO 6000
+Blackwell Server Edition GPUs (95 GiB each, four per
+socket on PCIe 5.0 ×16, without NVLink or a shared PCIe
+switch; CUDA 13.2 on driver 580.173.02). Because FP64
+throughput on the RTX PRO 6000 is low (1.5 TFLOP/s
+in a complex128 GEMM versus 84 TFLOP/s in complex64), the out-of-core and scaling runs on both the
+PCIe and JUPITER nodes use complex64 with TF32
+disabled on random unit-variance stacks memory-mapped
+from a RAM disk. At D3 = 1000, switching from complex128 to complex64 for the same stack and seed changes
+the output by 6.4 × 10−5 in relative Frobenius norm while
+speeding up the sweep 27-fold on the RTX PRO 6000.
+Unless stated otherwise, ℓ = χ, the relative cutoff is zero, and flop rates count real operations, with
+eight flops per complex multiply–add. Operator errors are relative Frobenius errors, the state infidelity is
+1 − |⟨ψ, ϕ⟩|2 /(∥ψ∥22 ∥ϕ∥22 ), and observable errors are absolute differences.
+6.2.
+MPO–MPO products
+We multiply two MPOs and compress the product back
+to the input bond dimension χ. One MPO is random
+and the other a perturbed identity of bond dimension
+χid , so that the product is highly compressible. Table II
+compares SRC with quimb’s contract-then-compress (randomized SVD) on the same node. At small χ the GPU
+is underutilized and the CPU is faster; at χ = 1000 the
+GPU is 182–233 times faster than quimb on 32 cores,
+and SRC needs one seventh of quimb’s host memory. In
+complex64, the GPU times at χ = 1000 drop to 1.90 and
+3.03 s.
+6.3.
+Single-sweep versus pairwise compression
+We compare compressing a stack in a single sweep,
+SRC(A(1) , . . . , A(k−1) , ψ), against pairwise application
+that truncates to χ after every product. On 10-site chains,
+we measure the median relative error against the exact
+dense product over 20 random instances, alongside the
+largest best rank-χ truncation error across all bonds, a
+lower bound for any train of bond dimension χ. On 30-site
+chains with χ = 64, we measure the run time.
+Accuracy. One sweep is at best moderately more accurate. For random stacks terminated by an MPS, it lowers
+the median error by about 20% at depth 4 and beats pairwise application in 80–90% of the instances; for random
+MPO products the gain is at most 8%, and for Trotter
+layers there is no systematic difference. Both methods
+lie 2–15 times above the lower bound, so eliminating the
+intermediate truncations alone does not close the gap to
+the best fixed-rank approximation.
+Cost. As predicted by (9), thin Trotter layers (bond
+dimension at most 4) take 0.6–1.4 times the pairwise time
+up to depth 5, whereas random MPOs of bond dimension
+8 and 16 at depth 4 are 30 and 136 times slower (Table IX
+in Appendix C).
+6.4.
+Fusing Trotter steps
+To test stack fusion on thin physical layers, we evolve
+mixed-field
+IsingPchains of P
+50 and 100 qubits, H =
+P
+i Zi Zi+1 +1.05
+i Xi +0.5
+i Zi , at the non-integrable
+point of Ref. [30], from |0 · · · 0⟩ to t = 8 in 80 first-order
+Trotter steps of δt = 0.1 (each an MPO of bond dimension two). On one A100, with dynamic-programming
+paths, SRC applies m steps per sweep as a stack of depth
+k = m + 1. Errors in Table III are measured relative to
+the m = 1, χ = 1024 evolution, for which the 50- and
+100-qubit chains agree on the central ⟨Z⟩ to 10−6 .
+Fusing two or four steps is 1.5–2.7 times faster than
+applying one step at a time and increases the infidelity
+by at most 8%. Compared with the 32-core quimb SVD
+baseline, SRC has higher infidelity at equal χ (0.062 versus
+0.037 at χ = 64), whereas doubling the bond dimension
+to χ = 128 with m = 4 lowers the infidelity to 0.022 in
+5.7 s.
+Fusion speeds up the evolution by doing fewer QR
+factorizations and fewer state transfers, not by reducing
+the contraction work. Substituting ΠD = 2m χ into (9),
+the leading contraction cost of one fused sweep is 2m−1 /m
+times that of applying the same m steps one at a time.
+The cost is unchanged for two steps and doubles for
+four. At χ ≥ 512, the contractions sustain 9–18 TFLOP/s
+with or without fusion, or 40–83% of the 21.2 TFLOP/s
+measured for a large complex128 GEMM on this GPU. In
+both cases, their arithmetic intensity is above the roofline
+ridge point [21] of 15 flop/B.
+With fusion, we perform the Householder QR of each
+sketch and transfer the state between host and device only
+once every m steps. The QR runs at 0.3–2.4 TFLOP/s
+and accounts for 36–45% of the pairwise run time. In the
+instrumented run at χ = 512, fusing two steps saves 16 s
+relative to applying one step at a time. About half of that
+saving comes from QR, and nearly all of the rest comes
+from transfers and host overhead (Fig. 7 in Appendix C).
+At the same χ, fusing four steps is slower than fusing
+two: the extra contraction work costs more time than the
+additional QR savings.
+10
+TABLE III. Quench of the mixed-field Ising chain to t = 8 on
+one A100, fusing m Trotter steps per sweep; quimb runs on
+32 cores.
+n
+χ
+50
+50
+50
+50
+50
+50
+50
+100
+100
+100
+100
+64
+64
+64
+128
+512
+512
+512
+256
+256
+512
+512
+Method
+quimb SVD
+SRC, m = 1
+SRC, m = 4
+SRC, m = 4
+SRC, m = 1
+SRC, m = 2
+SRC, m = 4
+SRC, m = 1
+SRC, m = 4
+SRC, m = 1
+SRC, m = 2
+6.5.
+Time (s)
+Infidelity
+∆⟨Zn/2 ⟩
+739
+10.9
+4.88
+5.68
+37.0
+21.8
+24.9
+33.3
+15.5
+76.1
+45.0
+0.0368
+0.0616
+0.0631
+0.0218
+6.6 × 10−4
+6.9 × 10−4
+7.1 × 10−4
+0.0131
+0.0137
+1.8 × 10−3
+1.8 × 10−3
+0.0041
+0.0134
+0.0135
+0.0060
+2.4 × 10−4
+2.6 × 10−4
+2.8 × 10−4
+0.0017
+0.0018
+2.5 × 10−4
+2.5 × 10−4
+Out-of-core execution
+On the PCIe node, we vary the planner budgets to exercise all three storage tiers for the synthetic benchmark
+in complex64 (Table IV). Lowering the device budget
+to 16 GB moves nearly all environments to host memory
+without a run-time penalty. Spilling to the 0.15 GB/s
+virtual disk increases the wall time 3.4-fold through slow
+writes in the left-to-right pass, while reads in the rightto-left pass remain hidden behind computation. Plans
+that differ only in storage placement return bit-identical
+outputs, and allocator caching can leave the final memory pool slightly above the planned live-memory budget
+(Sec. 4.1).
+On Leonardo in complex128, disk spilling occurs automatically: although the 401 GB of environments fit
+within the nominal host budget (90% of 512 GB), adding
+output and staging buffers exceeds it, spilling 3 to 14
+environments to Lustre (0.8–1.1 GB/s). During the first
+right-to-left sketch, pool fragmentation triggered the automatic batch halving of Sec. 4.1 in every multi-GPU run
+and one of two single-GPU runs, after which all sweeps
+completed within 3% of their planned host peaks.
+6.6.
+Multi-GPU scaling
+Figure 4 compares strong scaling of the 50-site synthetic
+benchmark (D3 = 4000, χ = 2000, strict complex64) on a
+four-GPU JUPITER Booster node (NVLink 4) and on the
+eight-GPU PCIe 5.0 node. Because both GPUs expose
+95 GiB of device memory, the planner selects identical
+environment tiers on both platforms (7, 15 and 33 of the
+50 slots on device at G = 1, 2, 4, and all 50 at G = 8). On
+JUPITER, the median wall time across two runs drops
+from 1150.7 s on one GH200 to 592.4 s on two and 303.2 s
+on four, corresponding to speed-ups of 1.94× and 3.79×
+and parallel efficiencies of 97% and 95% (one GH200 is
+slower than one RTX PRO 6000 here because strict complex64 bypasses Tensor Cores; Sec. 5). On the PCIe node,
+the wall time drops from 847.0 s on one GPU (median of
+two runs) to 448.7, 252.4 and 145.5 s on two, four and
+eight GPUs, giving speed-ups of 1.89×, 3.36× and 5.82×
+and efficiencies of 94%, 84% and 73%.
+Before running any multi-GPU sweeps on either platform, we evaluated the performance model (10) using
+only a single traced one-GPU sweep and seconds-long
+standalone microbenchmarks of peer-copy bandwidths
+and the order-ℓ QR kernel, with no fitted parameters. On
+JUPITER, this pre-run calculation predicted wall times
+of 590.0 s on two GPUs and 296.8 s on four, matching the
+measured untraced medians within 0.4% and 2.1% (1.1%
+and 2.3% against traced multi-GPU runs; in Fig. 4b, normalizing each curve by its own G = 1 baseline includes
+the 2% tracing overhead in T1traced = 1174.5 s, giving
+predicted efficiencies of 99.5% and 98.9%). Rank-0 device traces confirm why (10) is so accurate over NVLink:
+right-to-left contraction time halves cleanly with G (844.5,
+414.1 and 207.9 s at G = 1, 2, 4, sustaining ≈ 44 TFLOP/s
+per GPU), while all collectives and distributed Cholesky
+QR together take 10.8 s (4.9% of the pass) at G = 4.
+When the interconnect delivers its probed bandwidth,
+the bulk-synchronous decomposition in (10) accounts for
+the multi-GPU run time directly from single-GPU measurements, showing little unmodelled synchronization or
+contention.
+On the PCIe node, the same pre-run procedure predicted efficiencies of 98%, 92% and 80%, exceeding the
+measurements by a margin that grows with G. Because
+(10) separates local contractions from collective transfers
+(H/F versus Tcoll,j ), comparing each term against GPU
+traces isolated the cause. In a traced first version that
+issued all kernels and copies on the default CUDA stream
+(63% efficiency at G = 8), kernel execution scaled as modelled, keeping total GPU compute time constant across G,
+whereas the allgathers of Sj+1 and input cores achieved
+under half the probed bandwidth on eight GPUs: peer
+copies serialized across destinations on the default stream,
+and without a PCIe switch every transfer traversed the
+dual-socket CPU root complexes. Assigning each GPU a
+dedicated non-blocking stream raised eight-GPU efficiency
+to the 73% shown in Fig. 4.
+The PCIe scaling runs predated the distributed Cholesky QR of Sec. 3.3 and therefore used the rank-0 Householder QR path, whereas the JUPITER runs used distributed Cholesky QR (accepted in complex64 at nearly
+every site on these well-conditioned random stacks, leaving 0.2 s in Householder fallbacks). At D3 = 4000, this
+code difference accounts for very little of the efficiency
+gap between the two machines: in the PCIe traces, rank-0
+Householder QR (2.7 s) plus its sketch gather and core
+scatter (1.3 s at G = 4, 1.6 s at G = 8) total 4.0 s (1.6% of
+wall time) on four GPUs and 4.3 s (3.0%) on eight, and
+distributed Cholesky QR still exchanges the same byte
+volume in two all-to-alls (Table I). Instead, the higher
+four-GPU efficiency on JUPITER (95% versus 84%) reflects its tenfold higher peer bandwidth on the Sj+1 and
+input-core allgathers.
+11
+TABLE IV. Storage tiers for the synthetic benchmark on one RTX PRO 6000 in complex64: tiers of the 50 environment slots
+(device/host/disk, including the trivial boundary slot), planned device peak and final memory-pool size, planned host peak and
+maximum resident set size (RSS, including mapped input pages), data spilled, and wall times of the sweep and its two passes.
+The disk is virtual, at 0.15 GB/s.
+Tiers
+d/h/s
+Device (GB)
+plan / pool
+Host (GB)
+plan / RSS
+Spilled
+(GB)
+Wall
+(s)
+L→R / R→L
+(s)
+default
+GPU budget 16 GB
+host budget 50 GB
+7/43/0
+1/49/0
+7/0/43
+91.1 / 81.7
+15.9 / 22.8
+91.1 / 81.7
+223.6 / 298.1
+246.1 / 318.8
+47.5 / 144.0
+0
+0
+176.1
+842.3
+799.3
+2859.1
+238.6 / 601.2
+207.4 / 589.2
+2255.1 / 600.8
+(a)
+(b)
+1200
+100
+Parallel efficiency E(G) (%)
+Wall time TG (s)
+Plan
+600
+303 s (3.79×)
+300
+145.5 s (5.82×)
+150
+1
+2
+GH200 measured
+4
+GPUs G
+GH200 model
+8
+95%
+90
+84%
+80
+73%
+70
+1
+2
+RTX PRO 6000 measured
+4
+GPUs G
+RTX PRO 6000 model
+8
+Ideal
+FIG. 4. Strong scaling of the 50-site synthetic benchmark (D3 = 4000, χ = 2000, strict complex64, dynamic-programming
+contraction paths) on a four-GPU JUPITER GH200 node (NVLink 4) and on the eight-GPU RTX PRO 6000 node (PCIe 5.0).
+(a) Wall time TG ; dashed lines show ideal T1 /G scaling from the measured one-GPU baselines (1150.7 s on GH200, 847.0 s on
+RTX PRO 6000), and dotted curves show pre-run predictions of (10) from a single traced one-GPU sweep and standalone link
+microbenchmarks. (b) Parallel efficiency E(G) = T1 /(GTG ), with each curve normalized by its own G = 1 run time.
+Shrinking the large bond to D3 = 1000 (χ = ℓ =
+500) reduces per-site compute to 35–45 ms per GPU and
+puts both platforms on the same rank-0 Householder QR
+path, since ℓ < 1024 (Sec. 3.3). On JUPITER, median
+wall time still scales from 23.4 s on one GH200 to 11.5 s
+on two (101.5% efficiency, aided by finer batch paths)
+and 6.43 s on four (3.63×, 91% efficiency); over PCIe,
+efficiency drops to 66% at G = 4 (20.3 s to 7.6 s) and
+eight GPUs run slower than four (9.7 s). On Leonardo’s
+NVLink-connected A100s in complex128, the full D3 =
+4000 benchmark runs in 3925 s on one GPU and 1100 s
+on four (89% efficiency), while a second four-GPU run
+took 1290 s owing to longer input-read stalls on Lustre
+at the file-system crossover of Sec. 4.3. Across partitions,
+multi-GPU outputs on both JUPITER and the PCIe
+node differ from the one-GPU output by 1.9–2.7 × 10−4
+in relative Frobenius norm at D3 = 4000 (6.6–8.5 × 10−5
+at D3 = 1000), matching the shift seen on one GPU when
+varying only the batch size on a spectrum that decays
+slowly across χ.
+7.
+APPLICATION: A 127-QUBIT KICKED ISING
+CIRCUIT
+We apply the full pipeline to a standard workload with
+published reference values: the Heisenberg-picture evolution of local observables under the 127-qubit kicked Ising
+circuit of Kim et al. [31]. Classical simulations of this
+circuit include belief propagation on the native heavyhex tensor network [32], sparse Pauli dynamics [33] and
+Heisenberg-picture MPOs [34]. We use it here to benchmark stacked SRC against published 1D and 2D references
+and to exercise the distributed, out-of-core sweep at large
+operator bond dimensions.
+7.1.
+Circuit and stacks
+Each Trotter step applies RX (θh ) to every qubit,
+followed by RZZ (−π/2) on the 144 edges of the 2D
+heavy-hex coupling map of the device, with RX (θ) =
+exp(−iθX/2) and RZZ (θ) = exp(−iθZ ⊗ Z/2). We order
+the qubits along a 1D chain by their hardware labels, as
+in Refs. [31, 34]. In this ordering, a two-qubit gate between qubits i < j spans every bond of the chain between
+12
+(a)
+7.2.
+Validation
+⟨0|
+U1†
+.
+.
+.
+Us†
+O
+Us
+.
+.
+.
+···
+2
+†
+next: Us−1
+···
+χ
+stack, k = 3:
+one SRC sweep
+→ bond χ
+···
+2
+···
+next: Us−1
+···
+U1
+|0⟩
+(b)
+Us
+ZZ
+ZZ
+2
+1
+2
+2
+ZZ
+2
+1
+2
+gates do not overlap
+⇒ bond ≤ 2
+FIG. 5. The kicked Ising network in the Heisenberg picture
+(green: gate sub-layers Us , six per Trotter step; blue: the
+observable O, initially Z62 ). (a) One SRC sweep compresses
+the stack Us† OUs (depth k = 3, uncompressed bond dimension
+4χ) to bond dimension χ; later sweeps absorb the remaining
+sub-layers (faded). (b) Schematic 8-qubit fragment of one sublayer Us : because its RZZ gates do not overlap along the 1D
+chain, Us is an MPO of bond dimension at most 2.
+them, and up to 6 of the 144 gates of a Trotter step cross
+the same chain bond. Since the RZZ gates commute,
+we partition the 144 gates of each Trotter step into 6
+sub-layers Us whose gates never overlap along the chain,
+the minimum for this ordering (Anand et al. used 13).
+Every sub-layer Us (and Us† ) is then a single MPO of bond
+dimension at most 2 (Fig. 5b), with the single-qubit RX
+rotations absorbed into the last sub-layer of the step; a
+20-step evolution thus consists of 20 × 6 = 120 sub-layers.
+In the Heisenberg picture, we evolve an observable O
+as an MPO from the end of the circuit to the beginning
+by applying one sub-layer at a time, O ← Us† OUs , and
+finally contracting the evolved MPO with |0⟩⊗127 . Each
+sub-layer update is one stack SRCχ (Us† , O, Us ) of depth
+k = 3, with uncompressed bond dimension 2 × χ × 2 = 4χ
+and physical dimension 2 × 2 per site, compressed in
+one sweep without an intermediate truncation (Fig. 5a);
+fusing m sub-layers into a single stack of depth k = 2m+1
+raises the uncompressed bond dimension to 4m χ.
+All runs in this section use the PCIe node of Sec. 6, with
+one GPU per run unless stated otherwise. The validation
+and comparisons of Secs. 7.2 and 7.3 use complex128.
+The long evolutions of Secs. 7.4 and 7.5 use complex64,
+which at χ = 1024 runs 16 times faster (23.5 versus
+372 s per step) and shifts the 20-step ⟨Z62 ⟩ by 1.9 × 10−3 .
+That shift is well below the ≈ 0.08 discrepancy with
+the published mixed-picture 2D tensor-network (MIX)
+benchmark [33], which evolves the state forward and the
+observable backward for half the circuit each on the heavyhex graph (Sec. 7.5). Because the tested quimb routines
+were unstable or much slower in complex64, all quimb
+runs use complex128.
+On a 12-qubit heavy hexagon, all tested methods reproduce the dense U † OU to 10−14 in relative Frobenius norm,
+and on a 16-qubit fragment the expectation values agree
+with a state-vector simulation to 4 × 10−15 . At the Clifford points θh = 0 and θh = π/2, the evolved observables
+remain single Pauli strings; on all 127 qubits, ⟨Z62 ⟩ after
+20 steps and the weight-10 and weight-17 observables of
+Ref. [31] after 5 steps match a stabilizer simulation [35] to
+10−12 . Away from the Clifford points, the 5-step weight10 observable matches the exact values of Ref. [33] to
+10−8 across their angle grid for χ ≥ 384 (where Anand et
+al. also find it exact [34]), and to 2 × 10−12 for χ ≥ 512.
+At χ = 1024 and θh = 8π/32, its error is 2.9 × 10−6
+in complex64 versus 8 × 10−16 in complex128. The 5step weight-17 observable at χ = 1024 agrees with the
+exact values within 1.2 × 10−4 , except at θh = 10π/32
+(4.0 × 10−4 ) and 11π/32 (9.1 × 10−4 ).
+7.3.
+Quality of a single compression
+Table V isolates a single compression: we evolve Z62
+for 8 steps at θh = 6π/32, apply the first sub-layer of
+step 9, and compress the 4χ-bond stack back to χ. At
+χ = 256, portc is 2.3 times more accurate than quimb’s
+SRC in nearly the same time and shows smaller seedto-seed spread (three 9-step runs agree to 10−3 in ⟨Z62 ⟩,
+versus 2 × 10−2 for quimb). In quimb 1.15.0, the SRC
+routine draws real (float64) Gaussian sketches even for
+complex networks and truncates during the right-to-left
+pass, whereas portc draws complex Gaussian sketches
+and defers truncation to the final canonical SVD pass
+when oversampling (Sec. 2.4). With oversampling, portc
+achieves the lowest error among the approximate contraction methods at χ = 256, ahead of zip-up and variational
+fitting; at χ = 64, variational fitting is slightly more accurate at eight times the run time. The deterministic
+TT-SVD baseline [6] reaches lower errors at both bond
+dimensions (0.048 and 0.033) at 1.5–2.8 times the cost of
+oversampled SRC.
+Over a full evolution at moderate χ, zip-up with a
+left-canonical input reaches a target error at smaller χ
+and in less time for the 9-step ⟨Z62 ⟩ and 5-step weight-17
+observable at θh = 8π/32 and 10π/32, while at 6π/32
+the two methods perform similarly (2.2 × 10−3 in 330 s
+for zip-up versus 2.5 × 10−3 in 657 s for SRC). Fusing
+multiple sub-layers does not pay off here: at fixed χ,
+errors for m = 2 and 3 (k = 5 and 7) stay within a factor
+of three of m = 1 (k = 3) without a consistent trend,
+while m = 3 runs 3–5 times slower and uses 7–15 times
+more device memory. Because truncating after a single
+gate per bond loses little accuracy, fusion has little error
+to avoid (Secs. 2.6 and 6.3).
+13
+TABLE V. Single compression of Us† OUs (uncompressed bond
+4χ) back to χ, for Z62 after 8 steps at θh = 6π/32 and the
+first sub-layer of step 9. Error: relative Frobenius error of the
+compressed operator, mean over 5 seeds for the randomized
+methods; one RTX PRO 6000, complex128. Oversampled rows
+use ℓ = max(⌈1.5χ⌉, χ + 10) and a final SVD truncation. The
+variational fit uses a cutoff of 10−12 .
+χ = 64
+χ = 256
+Method
+Error
+Time (s)
+Error
+Time (s)
+TT-SVD
+SRC, this work
+oversampled
+quimb SRC
+oversampled
+quimb zip-up
+quimb variational fit
+0.048
+0.115
+0.073
+0.269
+0.151
+0.080
+0.066
+2.0
+0.5
+1.3
+0.7
+1.5
+2.1
+10.5
+0.033
+0.080
+0.051
+0.187
+0.106
+0.056
+0.116
+16.8
+2.3
+6.0
+2.3
+5.9
+12.9
+34.9
+7.4.
+Large bond dimensions
+After a few steps, the operator saturates χ across most
+of the chain, so each subsequent sub-layer compresses a
+full 127-site stack of uncompressed bond dimension 4χ.
+Table VI reports the cost of the 20-step evolution of Z62
+at θh = 8π/32 from χ = 1024 to 8192. To our knowledge,
+χ = 8192 is the largest bond dimension reported for a
+1D tensor-network simulation of the full 127-qubit circuit;
+eight times the χ = 1024 reached with Heisenberg MPOs
+by Anand et al. [34] and with light-cone MPS by Kim
+et al. [31] (who used larger χ only on reduced circuits).
+At χ = 8192, a single operator occupies 245 GB in complex64. On eight GPUs, the 20-step run stays in host
+and device memory without disk spilling (49 GB per GPU
+and 916 GB on the host) and finishes in 9.7 h, executing
+4.2 × 1018 flops at 120 TFLOP/s aggregate throughput
+(by comparison, the 2D tensor-network simulations of
+Ref. [33] take up to one day on a single A100). In complex128, quimb’s zip-up exhausts 95 GiB of GPU memory
+at step 3 for χ = 1024 and step 2 for χ = 2048; with a
+10−12 cutoff, it completes χ = 1024 using 65–88 GB at
+1009 s per step (versus 372 s and 9.4 GB for SRC) and
+runs out of memory at step 9 for χ = 2048.
+On one GPU, the sweep sustains 17.7 TFLOP/s at
+χ = 1024 and 31.5 TFLOP/s at χ = 2048 (21% and 38%
+of a large complex64 GEMM, versus 61 TFLOP/s for the
+whole right-to-left pass of the synthetic benchmark on
+one GPU). Because the gate layers have bond dimension
+2, several contractions have inner dimension 2 or 4 and
+are memory-bandwidth bound; throughput rises with χ
+as the larger GEMMs dominate.
+Strong scaling to eight GPUs is limited on this thin
+stack: each GPU sustains 8.4 TFLOP/s at χ = 4096
+and 15.0 TFLOP/s at χ = 8192, and at χ = 2048 a
+one-step probe takes 131 s on eight GPUs versus 106 s
+on one. At χ = 4096, one sub-layer spends 7 s in the
+communication-free left-to-right pass and 54 s in the rightto-left pass. As discussed in Sec. 5, with ηp = 4ℓ the
+rank-0 Householder QR costs 16ηpℓ2 = 4.4 × 1012 flops
+per site while the sketch gather, core scatter and allgathers
+of Sj and input cores all cross PCIe. Unlike the doubleprecision A100 runs, distributed Cholesky QR cannot
+replace Householder QR here in complex64: decaying
+singular values push the sketch condition numbers past the
+single-precision threshold at every site (double-precision
+Gram accumulation might relax this limit), and over PCIe
+exchanging G full Gram matrices can already cost as much
+as gathering the sketch. Here, the eight GPUs mainly
+pool device memory for χ = 8192.
+7.5.
+The 20-step observable
+Figure 6 tracks ⟨Z62 ⟩ and the retained squared norm
+b 2 across the 20 steps at θh = 8π/32. Under
+ν = 2−n ∥O∥
+F
+exact unitary evolution of a Pauli operator, ν = 1 at
+every step, whereas each SRC compression reduces ν by its
+squared local residual (8). Following Ref. [33], we use ν as
+a convergence diagnostic: up to single-precision roundoff,
+the reverse triangle inequality bounds the relative operator
+b − O(t)∥F /∥O(t)∥F ≥ 1 − √ν (Appendix G).
+error by ∥O
+A small ν therefore certifies a large operator error, while
+ν ≈ 1 does not by itself guarantee an accurate expectation
+value.
+Up to step 7, ν ≥ 0.98 at all four bond dimensions
+and ⟨Z62 ⟩ agrees within 3 × 10−3 . Beyond step 7, ν
+decays, later for larger χ. At step 9, where exact tensornetwork contraction is still feasible [33], the error still
+decreases monotonically across χ = 1024, 2048, 4096, 8192
+(1.3×10−2 , 1.0×10−2 , 5.3×10−3 and 3.6×10−3 ). At step
+20 it stalls: all four runs cluster around 0.080–0.088 from
+the MIX reference without a monotonic trend, consistent
+with the non-monotonic behaviour at χ ≤ 1024 of Anand
+et al. [34]. Without ν, this agreement across an eightfold
+range of χ could be mistaken for convergence. Instead,
+ν reaches only 0.199 at χ = 8192 (up by 0.026 from
+χ = 4096), implying an operator error of at least 55%.
+Converging the 20-step observable thus requires exploiting
+the 2D geometry or sparse Pauli structure [32, 33].
+Table XI in Appendix F shows the same behaviour
+across four angles at χ ≤ 2048: errors decrease with χ at
+step 9, whereas at step 20 doubling χ from 1024 to 2048
+changes
+√ the distance to MIX by at most 0.013. Because
+1 − ν bounds the global operator error rather than a
+single matrix element, the two can decouple: at 5π/32,
+ν = 0.972 and the two bond dimensions agree to 7 × 10−4 ,
+yet both differ from MIX by 0.038; at 10π/32, SRC lies
+within 0.005 of MIX (zip-up within 0.0004) although
+ν = 0.002.
+8.
+CONCLUSIONS
+We have presented portc [36], a multi-GPU and outof-core implementation of successive randomized compression for stacks of tensor trains. Partitioning along the
+14
+TABLE VI. The 20-step evolution of ⟨Z62 ⟩ at θh = 8π/32 with SRC (m = 1 sub-layer per sweep, k = 3, cutoff 0) on the PCIe
+node: median time per step, total time, aggregate flop rate across all active GPUs, final size of the memory pool per GPU, and
+host peak. The operator occupies 3.9, 15.6, 62 and 245 GB in complex64 at the four bond dimensions. The eight-GPU runs use
+the Householder QR on rank 0.
+χ
+GPUs
+1024
+1024
+2048
+4096
+8192
+1
+1
+1
+8
+8
+Precision
+s/step
+20 steps (h)
+Total TFLOP/s
+Device (GB)
+Host (GB)
+complex128
+complex64
+complex64
+complex64
+complex64
+372
+23.5
+106
+404
+1776
+2.05
+0.13
+0.58
+2.19
+9.74
+1.1
+17.7
+31.5
+67.0
+120.0
+9.4
+4.7
+18.8
+13.0
+49.2
+32
+13
+49
+212
+916
+(a)
+(b)
+0.7
+1.0
+0.478
+0.6
+0.8
+hZ62 i
+0.6
+8
+0.4
+2−n k b
+Ok2F
+0.465
+0.5
+9
+0.4
+0.3
+0.2
+0.2
+1
+5
+9
+13
+Trotter step
+χ = 1024
+χ = 2048
+17
+0.0
+20
+χ = 4096
+1
+χ = 8192
+5
+9
+13
+Trotter step
+exact
+17
+20
+MIX
+FIG. 6. ⟨Z62 ⟩ at θh = 8π/32 versus Trotter step, with SRC in complex64 at four bond dimensions. (a) Expectation value, with
+the exact 9-step value (from exact tensor-network contraction; inset: zoom around steps 8–9 showing monotonic convergence
+with χ) and the 20-step MIX estimate of Ref. [33]. (b) Retained squared norm 2−n ∥ b
+O∥2F , which equals 1 under exact evolution;
+−n b 2
+in exact arithmetic, 1 − 2 ∥O∥F accumulates the normalized squared local compression residuals.
+uncontracted sketch and output-bond indices distributes
+both the contractions and the stored prefix environments
+across GPUs and batches them across device, host and
+disk memory, leaving only the QR step coupled across
+columns. Compressing a stack in a single sweep pays off
+when a few thin gate layers dress a large state or operator, as in fused Trotter steps, where it amortizes the
+orthogonalization and data movement
+Q of each sweep; for
+deeper stacks or thicker layers, the i Di scaling favours
+pairwise compression.
+How multi-GPU and out-of-core execution pay off depends on the arithmetic intensity of the stack and the
+interconnect bandwidth. When contractions dominate,
+distributing the sweep reaches 3.8× speed-up on four
+NVLink-connected GH200 GPUs (95% efficiency, predicted within 2% from single-GPU measurements by our
+bulk-synchronous cost model) and 5.8× on eight PCIeconnected GPUs (73% efficiency), while host and disk staging lift single-GPU memory limits. For thin stacks with
+cheaper contractions, collective communication, singleprecision orthogonalization and storage bandwidth eventually become the bottleneck, though pooling device memory across GPUs still makes very large bond dimensions
+accessible.
+In our Heisenberg-picture simulation of the 127-qubit
+kicked Ising circuit, this pooled capacity reaches operator
+bond dimension χ = 8192. Although ⟨Z62 ⟩ varies little
+between χ = 1024 and 8192 after 20 steps, the exact
+norm-loss relation reveals an operator error above 55%,
+showing both the limits of a one-dimensional ansatz on
+a two-dimensional circuit and the usefulness of tracking
+operator norms alongside observables. Natural technical
+next steps include multi-node execution, double-precision
+Gram accumulation to keep distributed Cholesky QR effective in single-precision runs, partitioning the projected
+environment Sj across devices, and deriving probabilistic
+error bounds for the adaptive Khatri–Rao sweep [17].
+More broadly, the structure of SRC allows large tensortrain contractions to be distributed across devices and
+memory hierarchies with performance that can be understood and predicted quantitatively. By making large-bond
+tensor-train products fast and memory-bounded across
+multi-GPU nodes, portc expands the classical budget
+available for quantum many-body dynamics and hybrid
+quantum–classical workflows such as tensor-network error
+mitigation [8, 10], where compressing deep products of
+noise-inversion and gate layers at high bond dimension
+directly extends the circuit sizes and depths that can be
+15
+post-processed.
+CODE AVAILABILITY
+The implementation, benchmark scripts and recorded
+results are available at https://github.com/Algor
+ithmiq/portc under the Apache-2.0 licence [36]. The
+functions src, apply and compress take and return persite arrays, and Resources selects the devices and memory
+budgets. Installation instructions, API documentation
+and examples are at https://algorithmiq.github.io/
+portc/.
+ACKNOWLEDGEMENTS
+We thank Algorithmiq’s software team for helpful discussions on the accuracy of the method. The authors
+acknowledge the EuroHPC Joint Undertaking for awarding access to Leonardo, hosted by CINECA, Italy [25]
+(EHPCDEV-2026D09-033), and JUPITER, hosted by the
+Jülich Supercomputing Centre, Forschungszentrum Jülich,
+Germany [26] (EHPC-DEV-2026D11-370).
+AI USAGE STATEMENT
+The authors implemented and extended the method
+from reference [1] and ported it to GPUs. They designed
+the out-of-core and multi-GPU implementation, using
+Claude Opus 5.5 to refine it. Gemini 4 Carbon assisted
+with manuscript editing and mathematical review. AI
+was not used to generate scientific content, references,
+or conclusions, and the authors checked all content for
+accuracy.
+[1] C. Camaño, E. N. Epperly, and J. A. Tropp, Quantum
+10, 2022 (2026), arXiv:2504.06475.
+[2] H. Al Daas, G. Ballard, P. Cazeaux, E. Hallman, A. Międlar, M. Pasha, T. W. Reid, and A. K. Saibaba, SIAM
+Journal on Scientific Computing 45, A74 (2023).
+[3] H. Al Daas, G. Ballard, L. Grigori, M. Martinez Aguilar,
+A. K. Saibaba, and B. D. Verma, SIAM Journal on Scientific Computing 48, A2959 (2026).
+[4] S. Paeckel, T. Köhler, A. Swoboda, S. R. Manmana,
+U. Schollwöck, and C. Hubig, Annals of Physics 411,
+167998 (2019).
+[5] U. Schollwöck, Annals of Physics 326, 96 (2011).
+[6] I. V. Oseledets, SIAM Journal on Scientific Computing
+33, 2295 (2011).
+[7] S. V. Barron, B. Mitchell, V. Tripathi, F. Grieco, I. Rosen,
+F. Pietracaprina, D. Materia, A. Seif, D. Wanisch, R. L.
+Panadés-Barrueta, et al., Observable estimation in the
+absence of classical verification (2026), arXiv:2607.25998
+[quant-ph].
+[8] S. Filippov, M. Leahy, M. A. C. Rossi, and G. GarcíaPérez, Scalable tensor-network error mitigation for
+near-term quantum computing (2023), arXiv:2307.11740
+[quant-ph].
+[9] S. Mangini, M. Cattaneo, D. Cavalcanti, S. Filippov,
+M. A. C. Rossi, and G. García-Pérez, Physical Review
+Research 6, 033217 (2024).
+[10] S. N. Filippov, S. Maniscalco, and G. García-Pérez, Scalability of quantum error mitigation techniques: from utility
+to advantage (2024), arXiv:2403.13542 [quant-ph].
+[11] E. M. Stoudenmire and S. R. White, New Journal of
+Physics 12, 055026 (2010).
+[12] D. Kressner, B. Vandereycken, and R. Voorhaar, SIAM
+Journal on Scientific Computing 45, A2610 (2023).
+[13] X.-Y. Ouyang, R. Chi, and G. K.-L. Chan, Fast classical
+simulation of ‘Fast, accurate, high-resolution simulation of
+large-scale Fermi–Hubbard models on a digital quantum
+processor’ (2026), arXiv:2608.13805 [quant-ph].
+[14] S. Foderà, M. K. Ritter, H. Shinaoka, and J. von Delft,
+Parallelized contraction of tensor trains or matrix product
+operators (2026), arXiv:2606.23274 [physics.comp-ph].
+[15] N. Halko, P.-G. Martinsson, and J. A. Tropp, SIAM
+Review 53, 217 (2011).
+[16] P.-G. Martinsson and J. A. Tropp, Acta Numerica 29,
+403 (2020).
+[17] C. Camaño, E. N. Epperly, R. A. Meyer, and J. A. Tropp,
+Faster linear algebra algorithms with structured random
+matrices (2025), arXiv:2508.21189 [cs.DS].
+[18] D. G. A. Smith and J. Gray, Journal of Open Source
+Software 3, 753 (2018).
+[19] T. Fukaya, Y. Nakatsukasa, Y. Yanagisawa, and Y. Yamamoto, in Proceedings of the 5th Workshop on Latest
+Advances in Scalable Algorithms for Large-Scale Systems
+(ScalA) (2014) pp. 31–38.
+[20] T. Fukaya, R. Kannan, Y. Nakatsukasa, Y. Yamamoto,
+and Y. Yanagisawa, SIAM Journal on Scientific Computing 42, A477 (2020).
+[21] S. Williams, A. Waterman, and D. Patterson, Communications of the ACM 52, 65 (2009).
+[22] L. G. Valiant, Communications of the ACM 33, 103
+(1990).
+[23] R. Thakur, R. Rabenseifner, and W. Gropp, The International Journal of High Performance Computing Applications 19, 49 (2005).
+[24] T. Hoefler and R. Belli, in Proceedings of the International
+Conference for High Performance Computing, Networking,
+Storage and Analysis (SC15) (2015) pp. 1–12.
+[25] CINECA, LEONARDO user documentation: System architecture and hardware details, https://docs.hpc.cin
+eca.it/hpc/leonardo.html (2026).
+[26] Jülich Supercomputing Centre (JSC), JUPITER user
+documentation: Hardware configuration, https://apps
+.fz-juelich.de/jsc/hps/jupiter/configuration.ht
+ml (2026).
+[27] C. R. Harris, K. J. Millman, S. J. van der Walt, et al.,
+Nature 585, 357 (2020).
+[28] R. Okuta, Y. Unno, D. Nishino, S. Hido, and C. Loomis,
+in Proceedings of the Workshop on Machine Learning
+Systems (LearningSys) at the 31st Conference on Neural
+Information Processing Systems (2017).
+[29] J. Gray, Journal of Open Source Software 3, 819 (2018).
+[30] M. C. Bañuls, J. I. Cirac, and M. B. Hastings, Physical
+Review Letters 106, 050405 (2011).
+[31] Y. Kim, A. Eddins, S. Anand, K. X. Wei, E. van den Berg,
+S. Rosenblatt, H. Nayfeh, Y. Wu, M. Zaletel, K. Temme,
+and A. Kandala, Nature 618, 500 (2023).
+16
+[32] J. Tindall, M. Fishman, E. M. Stoudenmire, and D. Sels,
+PRX Quantum 5, 010308 (2024).
+[33] T. Begušić, J. Gray, and G. K.-L. Chan, Science Advances
+10, eadk4321 (2024).
+[34] S. Anand, K. Temme, A. Kandala, and M. Zaletel, Classical benchmarking of zero noise extrapolation beyond the
+exactly-verifiable regime (2023), arXiv:2306.17839 [quantph].
+[35] C. Gidney, Quantum 5, 497 (2021).
+[36] Algorithmiq, portc: Parallel out-of-core randomized
+tensor-network compression, https://github.com/Alg
+orithmiq/portc (2026), Apache-2.0 licence.
+17
+Appendix A: Notation
+TABLE VII. Notation. Byte counts use decimal units (1 GB = 109 bytes).
+Symbol
+Meaning
+n, k
+ΠD,j
+Di , ΠD , ΣD
+d, pj = dim x0 dim xk
+χ
+ℓ≥χ
+rj , ηj = rj+1
+Cj , Sj
+G; Pg , Rg , Tg
+b
+e
+Kj
+number of sites, number of layers in the stack
+uncompressed bond dimension ofQthe exact
+P product to the left of site j
+bulk bond dimension of layer i, i Di ,
+Di
+i
+physical leg dimension, open physical dimension of site j
+target (maximum) output bond dimension
+sketch size; ℓ = χ without oversampling
+output bond to the left of site j, rows of the projected environment entering it
+sketched prefix environment (ℓ × ΠD,j ), projected suffix environment (rj × ΠD,j )
+number of GPUs; blocks of sketch indices, output bonds and rows of Mj owned by rank g
+batch size along the free index of a contraction
+bytes per element (16 for complex128)
+bytes of the cores of site j, over all layers
+Appendix B: Contraction-path diagnostics
+The initial A100 runs used the default heuristic of opt_einsum. For the synthetic benchmark, its projection path
+contracts Sj+1 with the input cores before the batch of output rows. For batches of at least 32 rows, this creates
+an intermediate of ηΠD p = 8.2 × 109 elements (131 GB in complex128), with a planned peak of 265–283 GB. The
+resulting memory constraint forces batches of 16 rows, for which the heuristic path still performs approximately twice
+the work of the dynamic-programming path: on one A100, the projection takes 22.1 versus 11.0 ms per row at this
+batch size. Dynamic programming allows batches of 32–128 rows with planned peaks of 10–25 GB.
+Table VIII compares complete sweeps at D3 = 1000 and χ = 500. For these shapes, the heuristic sketch and
+projection paths require 3.9 and 2.0 times the optimal flop counts, respectively. The gain is in the right-to-left pass;
+the first-pass times change little. The outputs agree to a relative Frobenius distance below 4 × 10−13 , and the path
+search adds 0.03–0.10 s per sweep.
+TABLE VIII. Path-selection comparison on A100 GPUs, complex128, D3 = 1000, χ = 500; median of three warm runs with the
+same planned batches.
+GPUs
+Heuristic (s)
+Dynamic programming (s)
+Speed-up
+Right-to-left (s), heuristic / DP
+1
+4
+109.7
+32.4
+56.2
+17.4
+1.95
+1.86
+95.4 / 42.3
+28.6 / 13.6
+Appendix C: Supplementary benchmarks
+Table IX compares a single sweep over a stack of depth k against pairwise application for the experiments of Sec. 6.3.
+TABLE IX. One sweep over a stack of depth k (k − 1 MPO layers and an MPS) versus pairwise application: 30 sites, MPS bond
+64, χ = 64, best of three on a laptop CPU (AMD Ryzen 7 7840U).
+MPO layers
+k
+One sweep (s)
+Pairwise (s)
+Ratio
+Trotter
+Trotter
+Trotter
+Trotter
+random, D = 8
+random, D = 8
+random, D = 16
+2
+3
+4
+5
+3
+4
+4
+0.0764
+0.0936
+0.201
+0.384
+1.67
+24.7
+316
+0.0642
+0.147
+0.207
+0.283
+0.52
+0.837
+2.33
+1.19
+0.64
+0.98
+1.36
+3.21
+29.5
+136
+In the 50-qubit quench (Sec. 6.4), doubling the number of steps per sweep halves the total QR time, but fusing four
+18
+steps doubles the contraction work (Fig. 7). The leading contraction cost per sweep scales as 2m χ3 , and the number of
+sweeps falls as 1/m. The total contraction flop count is therefore the same for m = 1 and m = 2, and twice as large
+for m = 4. Counting the inputs and outputs of each pairwise contraction gives arithmetic intensities of 19–170 flop/B,
+above the ridge point of 15 flop/B set by the measured GEMM rate and the 1.41 TB/s device-to-device copy bandwidth.
+The QR also has high arithmetic intensity (127–508 flop/B), but its speed is limited by panel factorizations and host
+synchronization rather than by bandwidth. We time the contractions and QR with CUDA events, count flops from the
+executed paths, and attribute the remaining SRC call time to host–device state transfers, path planning and Python
+overhead. Instrumentation changes wall times by −9% to +10%, within the run-to-run spread.
+The contraction path with the fewest flops is not always the fastest. Device counters at one bulk site at χ = 512
+show that the path for m = 4 inserts more tensor transposes than the path for m = 1: the transposes take 21% of
+the site’s kernel time rather than 12%, and the measured arithmetic intensity falls from 50 to 19 flop/B. At χ = 512
+and m = 4, opt_einsum’s default heuristic uses 1.5 times as many flops for the sketches and projections as dynamic
+programming, but sustains 16 TFLOP/s instead of 10 TFLOP/s. The full evolution thus takes 19.1 s rather than 23.0 s.
+For the large-bond stacks of Appendix B, by contrast, dynamic programming halves the sweep time.
+χ = 256
+χ = 512
+Wall time of 80 steps (s)
+17.8
+χ = 1024
+34.9
+120
+30
+15
+23.1
+9.3
+10
+8.2
+19.1
+20
+103.3
+100
+79.3
+80
+60
+40
+10
+5
+124.3
+20
+0
+m=1
+m=2
+Contractions
+m=4
+0
+m=1
+QR of the sketch
+m=2
+m=4
+Host–device transfers
+0
+m=1
+m=2
+m=4
+Planning and host overhead
+FIG. 7. Wall time of the 80-step quench of 50 qubits on one A100, complex128, dynamic-programming paths, fusing m Trotter
+steps per sweep, split into contractions, the Householder QR of the sketch, host–device transfers of the state, and planning and
+host overhead. Totals are instrumented wall times.
+Appendix D: The distributed Cholesky QR
+Algorithm 2 lists the three-pass shifted Cholesky QR of Sec. 3.3 as executed by rank g on its rows X = Mj [Tg , :] of
+the sketch after the first all-to-all. Each pass exchanges one ℓ × ℓ Gram matrix; everything else is local or replicated.
+The partial Gram matrices are summed in rank order, so that every rank holds bitwise-identical W , takes the same
+branches and declines at the same pass. The shift follows Ref. [20], with tr W ≥ ∥Mj ∥22 in place of the norm. A pass
+whose input Gram matrix lies within 0.1 of the identity is the last one; if the input of the third pass is still not within
+0.1, the sketch is declined. The sweep calls Algorithm 2 at site j only if G > 1 and ηj pj ≥ ℓ ≥ 1024, unless a backoff
+after earlier declines has suspended it; when it declines or is not called, the site uses the Householder QR on rank 0.
+19
+Algorithm 2 Three-pass shifted Cholesky QR of Mj ∈ Cm×ℓ , m = ηj pj , as executed by rank g. X (h) denotes the
+current rows Th held by rank h, and u is the unit roundoff.
+Require: rows X = Mj [Tg , :]; relative cutoff τ ≥ 0
+Ensure: rows Qj [Tg , :] of an orthonormal basis for the range of Mj , optionally truncated, or declined on every rank
+1: q ← 0; done ← false
+2: while not done do
+3:
+q ←q+1
+PG−1
+†
+4:
+W ← h=0 X (h) X (h) , summed in rank order
+{Allgather of X † X}
+†
+5:
+W ← (W + W )/2
+6:
+if q = 1 then
+
+7:
+W ← W + 11 mℓ + ℓ(ℓ + 1) u tr(W ) I
+{shifted pass}
+8:
+else if ∥W − I∥F ≤ 0.1 then
+9:
+done ← true
+{last pass}
+10:
+else if q = 3 then
+11:
+return declined
+12:
+end if
+13:
+Lq ← Cholesky factor of W , W = Lq L†q
+14:
+if the factorization fails or mini Re(Lq )ii ≤ 0 then
+15:
+return declined
+16:
+end if
+17:
+X ← XL−†
+{triangular solve, local}
+q
+18: end while
+19: if τ > 0 then
+20:
+Rj ← L†q · · · L†1
+{Mj = Qj Rj , on every rank}
+21:
+U ΣV † ← SVD of Rj
+
+22:
+r ← max 1, #{i : σi ≥ τ σ1 }
+23:
+X ← X U[:,1:r]
+24: end if
+25: return X
+Appendix E: Memory of the sweep
+Table X lists the objects that the distributed sweep of Sec. 4 keeps in memory, with their sizes for the synthetic
+benchmark.
+TABLE X. Memory of the sweep for the synthetic benchmark (G = 4). The sizes are not additive since object lifetimes determine
+the simultaneous residency.
+Object
+Location
+Size
+environments Cj [Pg ], all sites
+cores of a site, prefetched
+projected environment Sj+1
+new Sj and local rows
+rows of Mj and of Qj
+batch working set
+output cores
+tiered
+device
+device
+device
+device
+device
+host
+|Pg | e j=2 ΠD,j per rank
+(1 + prefetch) K
+ηΠD e
+up to (rj + |Rg |) ΠD,j e
+≈ 2 ηpℓe/G
+∝P
+b ΠD e
+e j rj ηj pj
+Pn
+Appendix F: Kicked Ising runs
+Table XI lists the observable errors and retained operator norms across the four angles of Sec. 7.5.
+Benchmark
+401/G GB
+8.2 GB
+8.2 GB
+10.2 GB
+0.5 GB
+planned
+≲ 50 GB
+20
+TABLE XI. ⟨Z62 ⟩ with SRC at χ = 1024 and 2048 (complex64, cutoff 0): absolute error after 9 steps against the exact values
+and after 20 steps against the MIX estimates of Ref. [33], zip-up at χ = 1024 (complex128, cutoff 10−12 ), and the retained
+squared norm at χ = 2048 after 20 steps.
+9 steps, error
+20 steps, distance to MIX
+20 steps
+θh
+MIX
+1024
+2048
+1024
+2048
+zip-up 1024
+5π/32
+7π/32
+8π/32
+10π/32
+0.797
+0.511
+0.269
+0.016
+4.6 × 10−4
+1.3 × 10−3
+1.3 × 10−2
+3.0 × 10−2
+1.3 × 10−5
+1.4 × 10−4
+1.0 × 10−2
+2.3 × 10−2
+0.038
+0.182
+0.080
+0.005
+0.038
+0.195
+0.087
+0.003
+0.049
+0.200
+0.114
+0.0004
+2
+−n
+∥b
+O∥2F
+0.972
+0.477
+0.153
+0.002
+Appendix G: A norm-loss bound on the operator error
+Let O(t) = V † OV be the exactly evolved observable, where V is the unitary of the gate layers applied so far, and
+b be the MPO returned by the compressed evolution. We measure the relative operator error and the retained
+let O
+squared norm,
+ε=
+b − O(t)∥F
+∥O
+,
+∥O(t)∥F
+b 2.
+ν = 2−n ∥O∥
+F
+(G1)
+Conjugation by a unitary preserves the Frobenius norm, ∥O(t)∥2F = tr(V † O† V V † OV ) = tr(O† O) = ∥O∥2F . For a Pauli
+string, O† O = I, so ∥O(t)∥2F = tr I = 2n at every step, and ν = 1 under exact evolution. Expanding the error and
+applying the Cauchy–Schwarz inequality Re⟨O(t), b
+O⟩ ≤ ∥O(t)∥F ∥ b
+O∥F , with ⟨A, B⟩ = tr(A† B), gives
+ε2 = 1 + ν −
+b
+√
+√ 2
+2 Re⟨O(t), O⟩
+≥1+ν−2 ν = 1− ν ,
+2n
+(G2)
+√
+that is, ε ≥ |1 − ν|, the reverse triangle inequality. In exact arithmetic, ν ≤ 1: each compression removes the norm
+of its residual by (8), the truncation sweep only discards Schmidt values, and the gate layers preserve the norm. Hence
+√
+ε ≥ 1 − ν.
+(G3)
+b is a nonnegative multiple of O(t), so the bound is tight when compression mainly shrinks the
+Equality holds when O
+operator and loose when it also rotates it. Conversely, (G2) with ν = 1 permits any ε ≤ 2, so a retained norm near
+unity does
+√ not by itself certify an accurate operator or expectation value. At χ = 8192 after 20 steps, ν = 0.199 gives
+ε ≥ 1 − 0.199 = 0.554, the bound quoted in Sec. 7.5.

@@ -1,0 +1,251 @@
+--- v039.md
++++ v040.md
+@@ -54,180 +54,65 @@
+ 
+ ```python
+-import torch
+-import torch.nn as nn
+-import torch.nn.functional as F
+-
+-class DepthSplat:
+-    def __init__(self, num_views, num_depth_candidates, feature_dim, downsampling_factor):
+-        """
+-        Initialize DepthSplat components.
+-        :param num_views: N, number of input views
+-        :param num_depth_candidates: D, number of depth samples
+-        :param feature_dim: C, feature dimension after backbone
+-        :param downsampling_factor: s, spatial downsampling factor
+-        """
+-        self.num_views = num_views
+-        self.D = num_depth_candidates
+-        self.C = feature_dim
+-        self.s = downsampling_factor
++def depthsplat_forward(images, projection_matrices, num_depth_candidates, downsampling_factor):
++    """
++    images: Tensor (N, 3, H, W)
++    projection_matrices: List of N tensors, each (3, 4)
++    Returns: centers (N, H, W, 3), gaussian_params (dict with alpha, sigma, color)
++    """
++    N, _, H, W = images.shape
++    s = downsampling_factor
++    C = 256  # Feature dimension [G]
++    
++    # Step 1: Monocular Feature Extraction [S1]
++    # [G] Standard ViT backbone extracts features
++    features = extract_monocular_features(images)
++    
++    # Step 2: Multi-View Feature Aggregation [S1]
++    # Select top-2 nearest neighbors by camera distance for N > 2
++    if N > 2:
++        neighbors = select_top_k_neighbors(projection_matrices, k=2)
++    else:
++        neighbors = [[j for j in range(N) if j != i] for i in range(N)]
++    # [G] 6 stacked self- and cross-attention layers
++    multi_view_features = apply_multi_view_transformer(features, neighbors)
++    
++    # Step 3: Cost Volume Construction [S1]
++    cost_volumes = []
++    for i in range(N):
++        ref_feat = multi_view_features[i]  # (C, H/s, W/s)
++        ref_proj = projection_matrices[i]
++        # Uniformly sample D depth candidates from near/far ranges
++        depth_candidates = sample_depth_candidates(num_depth_candidates)  # [G]
+         
+-        # Backbone for monocular features
+-        self.monocular_backbone = ViTBackbone()
++        correlations = []
++        for j in neighbors[i]:
++            neighbor_feat = features[j]
++            neighbor_proj = projection_matrices[j]
++            # Warp neighbor features to reference view using depth candidates
++            warped_feats = warp_features(neighbor_feat, neighbor_proj, ref_proj, depth_candidates)  # [G]
++            # Dot-product correlation
++            corr = torch.sum(ref_feat.unsqueeze(0) * warped_feats, dim=2)  # (NumNeighbors, D, H/s, W/s)
++            correlations.append(corr)
++            
++        # Average correlations if multiple neighbors
++        avg_corr = torch.mean(torch.stack(correlations, dim=0), dim=0)  # (D, H/s, W/s)
++        cost_volumes.append(avg_corr)
+         
+-        # Multi-view Transformer (6 layers of self/cross attention)
+-        self.multi_view_transformer = MultiViewTransformer(num_layers=6)
+-        
+-        # Cost volume construction is implicit in forward pass logic
+-        
+-        # Depth regression head: Concatenated features -> U-Net -> Softmax
+-        self.depth_head = DepthRegressionHead(input_channels=self.C + self.D)
+-        
+-        # Gaussian parameter prediction head
+-        self.gaussian_head = GaussianParameterHead(input_channels=self.C)
+-
+-    def forward(self, images, projection_matrices):
+-        """
+-        :param images: Tensor of shape (N, 3, H, W)
+-        :param projection_matrices: List of N tensors, each (3, 4)
+-        :return: List of Gaussian sets for each view, ready for rendering
+-        """
+-        N, _, H, W = images.shape
+-        
+-        # Step 1: Monocular Feature Extraction
+-        # F_i shape: (N, C, H/s, W/s)
+-        features = self.monocular_backbone(images)
+-        
+-        # Step 2: Multi-View Feature Aggregation
+-        # Determine neighbors: for each view, select top-2 nearest by camera distance
+-        # This logic assumes a helper function to compute camera distances
+-        neighbor_indices = self._select_neighbors(projection_matrices)
+-        
+-        # Aggregate features using Multi-View Transformer
+-        # Input: features (N, C, H/s, W/s)
+-        # Output: multi_view_features (N, C, H/s, W/s)
+-        multi_view_features = self.multi_view_transformer(features, neighbor_indices)
+-        
+-        # Step 3: Cost Volume Construction
+-        # Initialize cost volumes: (N, D, H/s, W/s)
+-        cost_volumes = []
+-        
+-        for i in range(N):
+-            ref_feat = multi_view_features[i] # (C, H/s, W/s)
+-            ref_proj = projection_matrices[i]
+-            
+-            # Sample D depth candidates (normalized or metric, assumed handled by warping)
+-            # For implementation, we assume a function to warp features given depth
+-            # warped_feats shape: (NumNeighbors, D, C, H/s, W/s)
+-            warped_feats = self._warp_features(features, neighbor_indices[i], ref_proj)
+-            
+-            # Compute correlations: dot product between ref_feat and warped_feats
+-            # Correlation shape: (NumNeighbors, D, H/s, W/s)
+-            correlations = self._compute_correlation(ref_feat, warped_feats)
+-            
+-            # Average correlations if multiple neighbors
+-            avg_correlation = torch.mean(correlations, dim=0) # (D, H/s, W/s)
+-            
+-            # Stack to form cost volume: (D, H/s, W/s) -> Transpose for channel dim if needed
+-            # Usually cost volume is (H/s, W/s, D) or (D, H/s, W/s). 
+-            # The source says C_i in R^{H/s x W/s x D}. 
+-            # Let's assume the U-Net expects (C_in, H/s, W/s).
+-            # We need to concatenate monocular features (C) and cost volume (D).
+-            cost_volumes.append(avg_correlation) # (D, H/s, W/s)
+-            
+-        cost_volumes = torch.stack(cost_volumes, dim=0) # (N, D, H/s, W/s)
+-        
+-        # Step 4: Feature Concatenation
+-        # multi_view_features: (N, C, H/s, W/s)
+-        # cost_volumes: (N, D, H/s, W/s)
+-        # Concatenate along channel dim
+-        combined_features = torch.cat([multi_view_features, cost_volumes], dim=1) # (N, C+D, H/s, W/s)
+-        
+-        # Step 5: Depth Regression
+-        # Predict depth maps D_i (N, H, W)
+-        # The U-Net upsamples from H/s, W/s to H, W
+-        depth_maps = self.depth_head(combined_features) # (N, H, W)
+-        
+-        # Step 6: Gaussian Parameter Prediction
+-        # Unproject depth to get centers
+-        # centers shape: (N, H, W, 3)
+-        centers = self._unproject_depth(depth_maps, projection_matrices)
+-        
+-        # Predict other parameters using the head
+-        # The head takes the features (likely upsampled or processed)
+-        # Let's assume the head takes the multi_view_features or combined features
+-        # Source says "additional head... in parallel". 
+-        # We use the multi_view_features as input to the Gaussian head
+-        gaussian_params = self.gaussian_head(multi_view_features)
+-        
+-        # gaussian_params contains alpha, sigma, color for each pixel
+-        # Reshape to match centers
+-        # alpha: (N, H, W, 1)
+-        # sigma: (N, H, W, 6) (for 3D covariance parameterization)
+-        # color: (N, H, W, 3) or SH coefficients
+-        
+-        gaussians = []
+-        for i in range(N):
+-            g = {
+-                'mu': centers[i],
+-                'alpha': gaussian_params['alpha'][i],
+-                'sigma': gaussian_params['sigma'][i],
+-                'color': gaussian_params['color'][i]
+-            }
+-            gaussians.append(g)
+-            
+-        return gaussians
+-
+-    def _select_neighbors(self, projection_matrices):
+-        """
+-        Select top-2 nearest neighboring views for each view based on camera distance.
+-        Returns list of lists of indices.
+-        """
+-        # Placeholder for distance calculation logic
+-        # Distance can be Euclidean distance between camera centers
+-        N = len(projection_matrices)
+-        neighbors = []
+-        for i in range(N):
+-            dists = []
+-            for j in range(N):
+-                if i != j:
+-                    # Compute distance between camera i and j
+-                    # Simplified: distance between translation vectors
+-                    t_i = projection_matrices[i][:3, 3]
+-                    t_j = projection_matrices[j][:3, 3]
+-                    dist = torch.norm(t_i - t_j)
+-                    dists.append((dist, j))
+-            dists.sort(key=lambda x: x[0])
+-            # Select top-2
+-            neighbors.append([idx for _, idx in dists[:2]])
+-        return neighbors
+-
+-    def _warp_features(self, features, neighbor_indices, ref_proj):
+-        """
+-        Warp features from neighbor views to the reference view using depth candidates.
+-        """
+-        # This requires a differentiable warping function (e.g., using grid_sample)
+-        # Assuming depth candidates are normalized coordinates or metric depths
+-        # This is a complex operation involving inverse projection and reprojection
+-        pass
+-
+-    def _compute_correlation(self, ref_feat, warped_feats):
+-        """
+-        Compute dot-product correlation between reference and warped features.
+-        """
+-        # ref_feat: (C, H/s, W/s)
+-        # warped_feats: (NumNeighbors, D, C, H/s, W/s)
+-        # Normalize features for correlation? Source says dot-product.
+-        # Correlation = sum(C) ref * warped
+-        # Result: (NumNeighbors, D, H/s, W/s)
+-        pass
+-
+-    def _unproject_depth(self, depth_maps, projection_matrices):
+-        """
+-        Unproject depth maps to 3D points using camera matrices.
+-        """
+-        # depth_maps: (N, H, W)
+-        # projection_matrices: List of (3, 4)
+-        # Returns: (N, H, W, 3)
+-        pass
++    cost_volumes = torch.stack(cost_volumes, dim=0)  # (N, D, H/s, W/s)
++    
++    # Step 4: Feature Concatenation [S1]
++    combined = torch.cat([multi_view_features, cost_volumes], dim=1)  # (N, C+D, H/s, W/s)
++    
++    # Step 5: Depth Regression [S1]
++    # [G] 2D U-Net followed by softmax layer
++    depth_maps = depth_regression_net(combined)
++    
++    # Step 6: Gaussian Parameter Prediction [S1]
++    # Unproject predicted depth maps to 3D space using camera parameters
++    centers = unproject_depth(depth_maps, projection_matrices)  # [G]
++    # Predict remaining parameters (opacity, covariance, color) in parallel
++    gaussian_params = gaussian_prediction_head(multi_view_features)  # [G]
++    
++    return centers, gaussian_params
+ ```
+ 
+@@ -251,6 +136,6 @@
+ *   **Limitations:** Multi-view depth estimation still fundamentally struggles with occlusions and non-Lambertian surfaces, though DepthSplat mitigates this via monocular augmentation [S1]. Monocular depth estimation inherently suffers from scale ambiguities, which DepthSplat addresses by using monocular features only as an augmentation to multi-view matching rather than a primary source [S1].
+ 
+-**When to use/not use:**
+-Use DepthSplat when robust feed-forward 3D reconstruction from sparse multi-view inputs is required, especially in scenes with low texture or reflective surfaces, and when training compute is limited. Do not use if ground-truth depth supervision is available and high-precision metric depth is the sole objective without the need for Gaussian representation, or if the scene is entirely textureless and monocular priors are unreliable.
++**When to use:**
++Use DepthSplat when robust feed-forward 3D reconstruction from sparse multi-view inputs is required, especially in scenes with low texture or reflective surfaces, and when training compute is limited [S1].
+ 
+ ## Background

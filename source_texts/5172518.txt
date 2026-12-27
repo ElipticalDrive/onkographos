@@ -1,0 +1,240 @@
+Main repository of TFEL/MFront project. Contribute to thelfer/tfel development by creating an account on GitHub.
+
+[mfront] generic-parallel: statistics of the synchronous computations only copied to the host after an event by trsxvz · Pull Request #1511 · thelfer/tfel · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+trsxvz
+commented
+Nov 26, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Collaborator
+[AI-assisted]
+Fixes #1510.
+Reminder: before #1088, the statuses of the bounds were held in managed memory (shared memory with SYCL), allocated at each call. Since #1088, the statistics are held by blocks of device memory reused from one call to another, and copied to the device and back at each synchronous call. Managed memory was dropped by commit d1e6ee64d: on devices without concurrent access to managed memory (concurrentManagedAccess null, for instance under Windows), the host must not access it while a kernel runs on the device, even on another stream.
+Without statistics given by the calling code, a synchronous call of the cuda, hip and sycl backends without event no longer copies the statistics to the device and back.
+Design:
+the statistics stay in device memory and hold their neutral value between two calls;
+a thread recording an event reads a flag of the device, kept 128 bytes away from the statistics. The first thread which sets it by an atomic operation (atomicExch with CUDA and HIP, fetch_add with SYCL) performs the only store of the call to a flag in host memory accessible by the device (cudaHostAlloc, hipHostMalloc, sycl::malloc_host);
+the statistics are only copied back if this flag is set;
+an indicator, only accessed by the host, tells if the statistics of the device are neutral. It is cleared before each launch and only set by a call completed without event: after an event, a failure or an exception, the next call resets the statistics by a copy issued before its kernel;
+a SYCL device without the usm_host_allocations aspect resets and copies the statistics at each call, as before.
+Timings in µs per call, master / branch, same machine, alternated runs, best run:
+backend, device
+points
+no event
+one event
+every point
+cuda (nvcc), RTX 5080
+1000
+10.4 / 6.2
+10.8 / 11.1
+10.8 / 11.1
+hip (clang, NVIDIA platform), RTX 5080
+1000
+10.2 / 5.9
+10.4 / 10.7
+10.4 / 10.7
+hip (ROCm 10.1), AMD integrated GPU
+1000
+21.7 / 9.9
+22.1 / 20.4
+23.3 / 20.4
+sycl (AdaptiveCpp), RTX 5080
+1000
+22.5 / 8.2
+22.5 / 19.5
+23.2 / 19.4
+At 2^20 points on the RTX 5080, a call without event takes 58.8 / 54.8 µs with cuda and 70.2 / 57.3 µs with sycl.
+Slower regimes, on these devices:
+with an event at each call, cuda and hip lose 0.3 µs at 1000 points and 0.1 to 0.2 µs at 2^20 points with one event;
+on the AMD integrated GPU at 2^20 points: 1578 / 1598 µs with one event and 1891 / 1940 µs with every point, the runs of master varying by 2%;
+Robustness: the memory model is the one of master (statistics in device memory, no managed memory, no atomic operation on host memory). Checked with master and with this branch:
+tests of the material properties for the 12 configurations of the cuda, hip, sycl and stlpar backends available locally, and HIP tests on the AMD integrated GPU: all pass;
+dedicated program on every backend: statistics and statuses of sequences of calls with and without event, 160000 random batches on 8 host threads (40000 on the AMD integrated GPU), failures injected at the reset, the launch, the synchronization and the copy, SYCL fallback emulated by a header variant: 0 error;
+compilation of the HIP kernel with ROCm 5.7.1 and 10.1 (gfx90a, gfx942, gfx1036): no new warning.
+No test is added: the existing tests (tests.hxx, compare.cxx) fail on four mutants of the new code (statistics not reset after an event, flag of the device not reset, flag of the host never set, statistics never copied back).
+The code only uses standard primitives of each API and a common pattern, a flag written by the device in mapped host memory, without new dependency. The API, the generated code and the other backends are unchanged: 4 runtime headers, 322 insertions, 74 deletions.
+The design was reviewed in two independent passes before this implementation, and validated on every backend.
+Commits:
+d0427a700 block of statistics of the synchronous computations
+37d53e7f3 events of a batch signalled once to the host by the cuda and hip backends
+f6a643ebf events of a batch signalled once to the host by the sycl backend
+f1ac9eff3 documentation
+trsxvz
+added 4 commits
+November 26, 2026 18:31
+[mfront] generic-parallel: block of statistics of the synchronous com…
+…
+d0427a7
+```
+…putations
+
+Without statistics given by the calling code, the `cuda`, `hip` and
+`sycl` backends hold the statistics of a batch in a block of a pool. This
+commit declares the blocks used by the next commits. No backend uses them
+yet:
+
+- `DeviceStatistics`: the statistics, in device memory, and a flag set by
+  the first thread recording an event. This flag is kept 128 bytes away
+  from the statistics, which every event modifies,
+- `StatisticsBlock`: the block, in host memory accessible by the device.
+  It holds the flag set by the device when it signals an event, and an
+  indicator, only accessed by the host, telling if the statistics of the
+  device hold their neutral value,
+- `signalEvents`: the first thread which sets the flag of the device, by
+  an atomic operation of the backend, performs the only store of a call
+  to the memory of the host,
+- `getNeutralStatistics` and `mergeBlockStatistics`: neutral value of the
+  statistics of the device and statistics of a call. They only treat the
+  time step scaling factor, which the statistics of the material
+  properties do not hold.
+```
+[mfront] generic-parallel: events of a batch signalled once to the ho…
+…
+37d53e7
+```
+…st by the cuda and hip backends
+
+Without statistics given by the calling code, each synchronous call
+copied the statistics to the device before its kernel and copied them
+back after it, even without event. A call without event now costs its
+kernel and one synchronization:
+
+- between two calls, the statistics of the device hold their neutral
+  value. The indicator of the block is cleared before each launch and
+  only set by a call completed without event: after an event or a
+  failure, the next call resets the statistics by a copy issued on the
+  stream before its kernel, without additional synchronization,
+- the first thread of a warp recording an event reads the flag of the
+  device. The first one which sets it, by `atomicExch`, sets the flag of
+  the block,
+- the statistics are only copied back if the flag of the block is set.
+
+The block is allocated in pinned host memory (`cudaHostAlloc`, or
+`hipHostMalloc`, which every version of HIP provides). The statistics
+stay in device memory: the atomic operations are still performed in
+device memory only, and the host still never accesses the statistics
+while kernels run. The statuses and the statistics reported are
+unchanged.
+```
+[mfront] generic-parallel: events of a batch signalled once to the ho…
+…
+f6a643e
+```
+…st by the sycl backend
+
+Same design as the `cuda` and `hip` backends: without statistics given by
+the calling code, a synchronous call without event only submits its
+kernel. The statistics are reset, after an event, a failure or an
+exception, by the next call using the block, and only copied back if the
+flag of the block is set.
+
+`updateStatistics` signals the events of a block (`signalEvents`) with
+the `testAndSet` operation of the backend, which is an atomic addition:
+the additions of the threads of a warp of an NVIDIA device are merged in
+a single atomic operation by its compiler, contrary to the exchanges.
+
+The block is a host allocation of the unified shared memory. A device
+without the `usm_host_allocations` aspect can't set its flag: its
+statistics are reset and copied back at each call, as before. The
+statuses and the statistics reported are unchanged.
+```
+[doc] generic-parallel: statistics of the synchronous computations
+…
+f1ac9ef
+```
+The page of the `generic-parallel` interface for material properties and
+the release notes of the 5.2 version state that the `cuda`, `hip` and
+`sycl` backends only copy the statistics to the host if an event
+occurred.
+```
+trsxvz
+linked an issue
+Nov 26, 2026
+that may be
+closed
+by this pull request
+[mfront] generic-parallel: statistics copied to the device and back at each synchronous call, even without event
+#1510
+Closed
+trsxvz
+added
+cuda
+enhancement
+GPU support
+GPU sycl
+hip
+material property
+mfront
+performance issue
+labels
+Nov 26, 2026
+sonarqubecloud
+Bot
+commented
+Nov 26, 2026
+Copy link
+Copy Markdown
+Quality Gate passed
+Issues
+0 New issues
+0 Accepted issues
+Measures
+0 Security Hotspots
+0.0% Coverage on New Code
+0.0% Duplication on New Code
+See analysis details on SonarQube Cloud
+thelfer
+commented
+Dec 2, 2026
+Copy link
+Copy Markdown
+Owner
+@trsxvz what is the milestone ? 5.2 ?
+trsxvz
+added this to the
+5.2 milestone
+Dec 2, 2026
+Hide details
+View details
+thelfer
+merged commit c7cee93
+into
+master
+Dec 4, 2026
+17 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+thelfer
+deleted the
+1510-mfront-generic-parallel-statistics-copied-to-the-device-and-back-at-each-synchronous-call-even-without-event
+branch
+December 4, 2026 07:35
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+cuda
+enhancement
+GPU support
+GPU sycl
+hip
+material property
+mfront
+performance issue
+2 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

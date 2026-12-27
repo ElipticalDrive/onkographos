@@ -1,0 +1,93 @@
+--- v008.md
++++ v009.md
+@@ -18,5 +18,5 @@
+     *   Output: Global guidance color $c_{guidance}$ and density $\sigma_{guidance}$ [S1].
+ *   **Object/Background Heads:** Separate 3-layer MLPs [S1].
+-    *   Input: Feature $f$ concatenated with the learnable code for instance $i$ [S1].
++    *   Input: Feature $f$ passed alongside the learnable code for instance $i$ [S1].
+     *   Output: Color $c^i_{object}$ and density $\sigma^i_{object}$ for instance $i$ [S1].
+ *   **Learnable Codes:** A set of vectors, one for each of the $K$ objects and the background [S1].
+@@ -33,6 +33,5 @@
+     *   For each sampled point $p$ and direction $d$, compute generic feature $f$ using the Shared Backbone [S1].
+     *   For each instance $i \in \{1, \dots, K+1\}$ (where 1 is background):
+-        *   Concatenate $f$ with the learnable code for instance $i$ [S1].
+-        *   Pass the concatenation to the corresponding Head (Background Head for $i=1$, Object Head for $i>1$) [S1].
++        *   Pass $f$ and the learnable code for instance $i$ to the corresponding Head (Background Head for $i=1$, Object Head for $i>1$) [S1].
+         *   Predict local color $c^i_{object}$ and density $\sigma^i_{object}$ [S1].
+     *   Apply ReLU to $\sigma^i_{object}$ to ensure positivity during rendering [S1].
+@@ -101,18 +100,22 @@
+     return torch.cat([torch.sin(scaled_x), torch.cos(scaled_x)], dim=-1)
+ 
+-def sample_coarse(rays_o, rays_d, num_samples):
+-    t_vals = torch.linspace(0.0, 1.0, num_samples + 1)
++def sample_coarse(rays_o, rays_d, near, far, num_samples):
++    t_vals = torch.linspace(near, far, num_samples + 1, device=rays_o.device)
+     t_mids = 0.5 * (t_vals[..., 1:] + t_vals[..., :-1])
+-    dists = t_mids[..., 1:] - t_mids[..., :-1]
++    dists = t_vals[..., 1:] - t_vals[..., :-1]
+     points = rays_o.unsqueeze(1) + rays_d.unsqueeze(1) * t_mids.unsqueeze(-1)
+     return points, dists
+ 
+-def sample_fine(rays_o, rays_d, sigma_coarse, num_samples):
++def sample_fine(rays_o, rays_d, near, far, sigma_coarse, num_samples):
+     # Importance sampling weighted by coarse density [G]
+     weights = sigma_coarse + 1e-5
+-    t_vals = torch.rand_like(weights)
+-    t_mids = 0.5 * (t_vals[..., 1:] + t_vals[..., :-1])
+-    dists = t_mids[..., 1:] - t_mids[..., :-1]
+-    points = rays_o.unsqueeze(1) + rays_d.unsqueeze(1) * t_mids.unsqueeze(-1)
++    norm_weights = weights / weights.sum(dim=-1, keepdim=True)
++    cdf = torch.cumsum(norm_weights, dim=-1)
++    t_vals = torch.linspace(0.0, 1.0, num_samples + 1, device=rays_o.device)
++    indices = torch.searchsorted(cdf, t_vals.unsqueeze(-1)).clamp(0, num_samples - 1)
++    t_fine = torch.gather(cdf, dim=-1, index=indices).squeeze(-1)
++    t_fine = t_fine + torch.rand_like(t_fine) * (1.0 / num_samples)
++    dists = torch.ones_like(t_fine) * (far - near) / num_samples
++    points = rays_o.unsqueeze(1) + rays_d.unsqueeze(1) * t_fine.unsqueeze(-1)
+     return points, dists
+ 
+@@ -149,8 +152,9 @@
+         self.sigma_0 = -0.01
+         self.lambda_b = 1.0
+-
+-    def forward(self, rays_o, rays_d, semantic_masks, pseudo_colors=None, pseudo_masks=None, gt_colors=None):
++        self.pseudo_weight = 0.05
++
++    def forward(self, rays_o, rays_d, semantic_masks, pseudo_colors=None, pseudo_masks=None, gt_colors=None, near=0.0, far=1.0):
+         # 1. Coarse Stage
+-        p_coarse, dist_coarse = sample_coarse(rays_o, rays_d, 64)
++        p_coarse, dist_coarse = sample_coarse(rays_o, rays_d, near, far, 64)
+         p_coarse_enc = positional_encoding(p_coarse, levels=10)
+         d_coarse_enc = positional_encoding(rays_d, levels=4)
+@@ -161,5 +165,5 @@
+ 
+         # 2. Fine Stage
+-        p_fine, dist_fine = sample_fine(rays_o, rays_d, sigma_guidance, 128)
++        p_fine, dist_fine = sample_fine(rays_o, rays_d, near, far, sigma_guidance, 128)
+         p_fine_enc = positional_encoding(p_fine, levels=10)
+         d_fine_enc = positional_encoding(rays_d, levels=4)
+@@ -222,14 +226,14 @@
+             c_hat_1 = volume_render(c_1, sigma_1, dist_fine)
+             mask_pseudo = pseudo_masks[:, 0].unsqueeze(-1).unsqueeze(-1).expand_as(c_hat_1)
+-            L_color_pseudo = torch.mean(mask_pseudo * (c_hat_1 - pseudo_colors.unsqueeze(1))**2)
+-
+-        sigma_fg = torch.stack([local_densities[:, i] for i in range(1, len(self.heads))], dim=1)
+-        max_sigma_fg = torch.max(sigma_fg, dim=1).values
+-        sigma_bg = local_densities[:, 0]
+-        M_c = (sigma_bg < max_sigma_fg).float()
+-        L_one_hot = torch.mean(M_c * (sigma_bg - self.sigma_0)**2)
+-
+-        L_overall = L_comp + L_object + L_color_pseudo + L_one_hot
+-        return c_render, L_overall
++            L_color_pseudo = torch.mean(self.pseudo_weight * mask_pseudo * (c_hat_1 - pseudo_colors.unsqueeze(1))**2)
++
++    sigma_fg = torch.stack([local_densities[:, i] for i in range(1, len(self.heads))], dim=1)
++    max_sigma_fg = torch.max(sigma_fg, dim=1).values
++    sigma_bg = local_densities[:, 0]
++    M_c = (torch.argmax(torch.cat([sigma_bg.unsqueeze(1), sigma_fg], dim=1), dim=1) > 1).float()
++    L_one_hot = torch.mean(M_c * (sigma_bg - self.sigma_0)**2)
++
++    L_overall = L_comp + L_object + L_color_pseudo + L_one_hot
++    return c_render, L_overall
+ ```
+ 

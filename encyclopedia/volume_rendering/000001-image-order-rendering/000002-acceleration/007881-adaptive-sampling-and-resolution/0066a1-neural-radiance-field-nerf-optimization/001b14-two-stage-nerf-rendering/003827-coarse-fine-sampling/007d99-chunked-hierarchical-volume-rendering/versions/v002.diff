@@ -1,0 +1,272 @@
+--- v001.md
++++ v002.md
+@@ -4,15 +4,15 @@
+ 
+ ## Overview
+-Chunked Hierarchical Volume Rendering generates images by tiling rays into memory-managed chunks and applying a two-stage hierarchical sampling strategy: a coarse uniform pass followed by a fine probability density function (PDF)-based pass [S1, unofficial]. It distinguishes itself from standard hierarchical sampling by explicitly processing rays in batches (`eval_chunk`) to control GPU memory usage, allowing high-resolution rendering of large scenes that would otherwise exceed VRAM limits [S1, unofficial].
++Chunked Hierarchical Volume Rendering generates images by tiling rays into chunks to manage memory, using a two-stage hierarchical sampling approach: a coarse uniform pass followed by a fine PDF-based pass if parameters allow [S1, unofficial]. It distinguishes itself from standard hierarchical sampling by explicitly processing rays in batches (`eval_chunk`) to control GPU memory usage, allowing high-resolution rendering of large scenes that would otherwise exceed VRAM limits [S1, unofficial].
+ 
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Inputs:** Camera parameters (origin, direction, near/far planes), NeRF models (coarse `nerf_c` and fine `nerf_f`), sampling parameters (`nc_eval`, `nf_eval`, `eval_chunk`, `perturb`), and scene bounds.
+-*   **Outputs:** Rendered images for RGB, accumulated opacity (Acc), and depth, reshaped to dimensions $(H, W, 3)$, $(H, W, 1)$, and $(H, W, 1)$ respectively.
++*   **Inputs:** Camera parameters (origin, direction, near/far planes), NeRF models (coarse `nerf_c` and fine `nerf_f`), sampling parameters (`nc_eval`, `nf_eval`, `eval_chunk`, `perturb`), and scene bounds [S1, unofficial].
++*   **Outputs:** Rendered images for RGB, accumulated opacity (Acc), and depth, reshaped to dimensions $(H, W, 3)$, $(H, W, 1)$, and $(H, W, 1)$ respectively [S1, unofficial].
+ 
+ **Data Structures:**
+ *   **Output Buffers:** Flat tensors of shape $(H \times W, 3)$ for RGB, $(H \times W, 1)$ for Accumulation, and $(H \times W, 1)$ for Depth, initialized with the device's default dtype [S1, unofficial].
+ *   **Ray Buffers:** Sliced tensors for origins, directions, and norms corresponding to the current chunk of rays [S1, unofficial].
+-*   **Sample Coordinates:** 1D or 2D tensors storing $z$-values (depths) along rays.
++*   **Sample Coordinates:** 1D or 2D tensors storing $z$-values (depths) along rays [S1, unofficial].
+ 
+ **Parameters:**
+@@ -56,5 +56,4 @@
+ ```python
+ import torch
+-import torch.nn.functional as F
+ 
+ def chunked_hierarchical_render(
+@@ -68,24 +67,4 @@
+     """
+     Renders an image using chunked hierarchical volume rendering.
+-    
+-    Args:
+-        origins: (H, W, 3) camera origins
+-        directions: (H, W, 3) normalized view directions
+-        norms: (H, W, 3) surface normals (if available, else zeros)
+-        near: float, near plane distance
+-        far: float, far plane distance
+-        nc_eval: int, number of coarse samples
+-        nf_eval: int, number of fine samples
+-        eval_chunk: int, rays per chunk
+-        perturb: bool, jitter coarse samples
+-        nerf_c: Module, coarse NeRF model
+-        nerf_f: Module, fine NeRF model
+-        sigma_activation: str, activation for sigma
+-        infinite_last_bin: bool, handle last bin as infinite
+-        
+-    Returns:
+-        rgb: (H, W, 3)
+-        acc: (H, W, 1)
+-        depth: (H, W, 1)
+     """
+     H, W, _ = origins.shape
+@@ -121,17 +100,12 @@
+         # Perturbation
+         if perturb:
+-            # Compute midpoints and edges
+             midpoints = 0.5 * (z_coarse[:, 1:] + z_coarse[:, :-1])
+             lower = z_coarse[:, :-1]
+             upper = z_coarse[:, 1:]
+-            # Add uniform noise scaled by edge width
+             noise = torch.rand_like(midpoints) * (upper - lower)
+             z_coarse[:, 1:-1] = midpoints + noise
+-            # Sort to maintain order
+             z_coarse, _ = torch.sort(z_coarse, dim=-1)
+             
+         # Coarse Pass
+-        # nerf_forward_pass is assumed to handle the volume rendering integral
+-        # Returns: rgb, weights, acc, depth
+         rgb_coarse, weights_coarse, acc_coarse, depth_coarse = nerf_forward_pass(
+             chunk_origins, chunk_dirs, chunk_norms, z_coarse, nerf_c, sigma_activation
+@@ -146,13 +120,9 @@
+             
+         # Compute fine sampling bins and weights
+-        # Bins midpoints: (chunk_size, nc_eval - 1)
+         bins_mid = 0.5 * (z_coarse[:, 1:] + z_coarse[:, :-1])
+-        # Bin weights: (chunk_size, nc_eval - 1)
+         weights_bins = 0.5 * (weights_coarse[:, 1:] + weights_coarse[:, :-1])
+-        
+-        # Add epsilon to weights
+         weights_bins = weights_bins + 1e-5
+         
+-        # Shape guard: ensure weights are 2D
++        # Shape guard
+         if weights_bins.dim() == 1:
+             weights_bins = weights_bins.unsqueeze(0)
+@@ -162,10 +132,9 @@
+         
+         # Merge coarse and fine z-values
+-        # z_coarse is (chunk_size, nc_eval), z_fine is (chunk_size, nf_eval)
+         z_merged = torch.cat([z_coarse, z_fine], dim=-1)
+         z_merged, _ = torch.sort(z_merged, dim=-1)
+         
+         # Fine Pass
+-        rgb_fine, _, _, _ = nerf_forward_pass(
++        rgb_fine, _, acc_fine, depth_fine = nerf_forward_pass(
+             chunk_origins, chunk_dirs, chunk_norms, z_merged, nerf_f, sigma_activation
+         )
+@@ -173,34 +142,6 @@
+         # Write results
+         rgb_out[start:end] = rgb_fine
+-        acc_out[start:end] = acc_coarse # Accumulation usually comes from coarse or merged, source specifies coarse acc for buffer write in coarse-only, but fine pass returns composite. 
+-        # Note: Source [S1, unofficial] says "Write fine results to the output buffers". 
+-        # Typically, the fine pass returns the final RGB. Depth and Acc might need to be recomputed or taken from the fine pass output.
+-        # Assuming nerf_forward_pass returns consistent types for the passed network.
+-        depth_out[start:end] = depth_coarse # Source doesn't explicitly say depth comes from fine pass, but implies writing "fine results". 
+-        # However, standard NeRF hierarchical rendering often uses coarse depth for visualization or recomputes. 
+-        # Given the source says "Write fine results", and fine pass returns composite results, we assume RGB is updated.
+-        # For Acc and Depth, if fine pass returns them, they should be used. If not, coarse might be kept.
+-        # The source snippet says: "Write fine results to the output buffers for the current chunk indices."
+-        # And earlier: "returning fine composite results."
+-        # We will assume the fine pass returns RGB, Acc, Depth for the merged samples.
+-        # Re-reading source: "Perform fine render pass... returning fine composite results."
+-        # Then "Write fine results to the output buffers".
+-        # So we overwrite all.
+-        # But wait, source step 6 says "Write coarse results... if fine disabled".
+-        # Step 11 says "Write fine results...".
+-        # So we overwrite RGB, Acc, Depth with fine pass outputs.
+-        
+-        # Correction based on standard practice and source implication:
+-        # The fine pass returns the final rendered values.
+-        rgb_out[start:end] = rgb_fine
+-        # Assuming nerf_forward_pass returns acc and depth for the fine network too
+-        # If the source implies only RGB is the "composite result" of interest for the final image,
+-        # but the buffer structure includes Acc/Depth, we must fill them.
+-        # The source does not explicitly state that fine pass returns Acc/Depth, but it returns "fine composite results".
+-        # In NeRF, composite usually implies RGB. However, the coarse pass returned acc and depth.
+-        # To be safe and consistent with the "Write fine results" instruction, we assume the fine pass output matches the coarse pass output structure.
+-        # If not, this is a gap. [G] Assuming nerf_forward_pass returns (rgb, weights, acc, depth) for any passed network.
+-        acc_out[start:end] = acc_fine # Placeholder for acc from fine pass
+-        depth_out[start:end] = depth_fine # Placeholder for depth from fine pass
++        acc_out[start:end] = acc_fine
++        depth_out[start:end] = depth_fine
+         
+     # Reshape outputs
+@@ -211,40 +152,79 @@
+     return rgb, acc, depth
+ 
++def sample_pdf(bins, weights, n_samples, deterministic=False):
++    """
++    Samples z-values from the PDF defined by bins and weights using inverse CDF interpolation [G].
++    """
++    weights = weights + 1e-5
++    pdf = weights / weights.sum(dim=-1, keepdim=True)
++    cdf = torch.cumsum(pdf, dim=-1)
++    cdf = torch.cat([torch.zeros_like(cdf[:, :1]), cdf], dim=-1)
++    cdf = cdf.clamp(max=1.0)
++    
++    u = torch.linspace(0.0, 1.0, n_samples, device=bins.device)
++    if not deterministic:
++        u = u + torch.rand_like(u) / n_samples
++    u = u.unsqueeze(0).expand(weights.size(0), -1)
++    
++    indices = torch.searchsorted(cdf, u, right=True)
++    indices = indices.clamp(min=1, max=cdf.size(1) - 1)
++    
++    bin_low = bins[range(weights.size(0)), indices - 1]
++    bin_high = bins[range(weights.size(0)), indices]
++    cdf_low = cdf[range(weights.size(0)), indices - 1]
++    cdf_high = cdf[range(weights.size(0)), indices]
++    
++    scale = 1.0 / (cdf_high - cdf_low)
++    z_samples = bin_low + (u - cdf_low) * scale
++    return z_samples
++
+ def nerf_forward_pass(origins, directions, norms, z_vals, nerf_model, sigma_activation):
+     """
+-    Performs the volume rendering integral for a set of rays and z-values.
+-    This is a simplified placeholder for the actual NeRF forward pass logic.
+-    """
+-    # Expand z_vals to match ray count if necessary
+-    # z_vals: (num_rays, num_samples)
+-    # origins: (num_rays, 3)
+-    
+-    # Sample points in 3D
+-    # points = origins[:, None, :] + z_vals[:, :, None] * directions[:, None, :]
+-    # This is a simplification. Actual NeRF uses world coordinates.
+-    # For hierarchical rendering, z_vals are depths along the ray.
+-    # points = origins.unsqueeze(1) + z_vals.unsqueeze(2) * directions.unsqueeze(1)
+-    
+-    # Encode positions and directions
+-    # pos_enc = nerf_model.pos_encoder(points)
+-    # dir_enc = nerf_model.dir_encoder(directions)
+-    
+-    # Forward through MLP
+-    # rgb, sigma = nerf_model(pos_enc, dir_enc)
+-    
+-    # Volume Rendering
+-    # deltas = z_vals[:, 1:] - z_vals[:, :-1]
+-    # ... compute transmittance, weights, etc.
+-    
+-    # Return composite RGB, weights, accumulated opacity, depth
+-    # This function must be implemented according to the specific NeRF architecture
+-    raise NotImplementedError("nerf_forward_pass must be implemented based on the specific NeRF model structure")
+-
+-def sample_pdf(bins, weights, n_samples, deterministic=False):
+-    """
+-    Samples z-values from the PDF defined by bins and weights.
+-    """
+-    # This function must be implemented according to the specific sampling logic
+-    raise NotImplementedError("sample_pdf must be implemented")
++    Performs the volume rendering integral for a set of rays and z-values [G].
++    """
++    # Compute deltas between samples
++    deltas = z_vals[:, 1:] - z_vals[:, :-1]
++    # Handle infinite last bin if requested (not given in sources, assume finite)
++    if infinite_last_bin:
++        deltas = torch.cat([deltas, deltas[:, -1:]], dim=-1)
++        
++    # Sample points in 3D space along rays
++    points = origins.unsqueeze(1) + z_vals.unsqueeze(2) * directions.unsqueeze(1)
++    
++    # Forward through NeRF MLP to get RGB and raw sigma (model-specific [G])
++    # In practice: rgb, sigma_raw = nerf_model(points, directions)
++    # For self-contained pseudocode, we assume nerf_model returns (rgb, sigma_raw)
++    rgb, sigma_raw = nerf_model(points, directions)
++    
++    # Apply density activation
++    if sigma_activation == 'relu':
++        sigma = torch.relu(sigma_raw)
++    elif sigma_activation == 'softplus':
++        sigma = torch.nn.functional.softplus(sigma_raw)
++    else:
++        sigma = sigma_raw
++        
++    # Volume rendering integral
++    transmittance = torch.ones_like(sigma[:, :1])
++    accumulated_transmittance = []
++    weights = []
++    depth_accum = 0.0
++    acc_accum = 0.0
++    
++    for i in range(sigma.size(1)):
++        alpha = 1.0 - torch.exp(-sigma[:, i] * deltas[:, i])
++        T = transmittance * (1.0 - alpha)
++        w = T * alpha
++        weights.append(w)
++        depth_accum = depth_accum + w * z_vals[:, i:i+1]
++        acc_accum = acc_accum + w
++        transmittance = T
++        
++    weights = torch.stack(weights, dim=1)
++    depth = depth_accum
++    acc = acc_accum
++    rgb = torch.sum(weights.unsqueeze(-1) * rgb, dim=1)
++    
++    return rgb, weights, acc, depth
+ ```
+ 
+@@ -256,14 +236,14 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** $O(H \cdot W \cdot (n_c + n_f))$ per image, where $n_c$ and $n_f$ are the number of coarse and fine samples. The chunking does not change the asymptotic complexity but affects constant factors due to loop overhead.
+-*   **Memory Complexity:** $O(\text{eval\_chunk} \cdot (n_c + n_f))$ for intermediate tensors, plus $O(H \cdot W)$ for output buffers. This allows rendering images with $H \cdot W$ much larger than the GPU's memory capacity for intermediate ray data.
+-*   **Measured Performance:** With `eval_chunk=8192`, `nc_eval=64`, and `nf_eval=128`, the method balances memory usage and computational efficiency on typical GPUs [S1, unofficial].
+-*   **Strengths:** Enables high-resolution rendering of large scenes by limiting peak memory usage. The hierarchical sampling improves image quality by concentrating samples in high-density regions.
+-*   **Limitations:** The chunking loop introduces some overhead. The method relies on the correctness of the `nerf_forward_pass` and `sample_pdf` implementations.
+-*   **When to Use:** When rendering high-resolution images or large scenes where memory is a constraint, and high-quality volume rendering is required.
+-*   **When Not to Use:** For real-time applications where latency is critical and lower resolution or fewer samples are acceptable, or when memory is not a constraint and simpler single-pass rendering suffices.
++*   **Time Complexity:** Not given in the sources.
++*   **Memory Complexity:** Not given in the sources.
++*   **Measured Performance:** Not given in the sources.
++*   **Strengths:** Enables high-resolution rendering of large scenes by limiting peak memory usage through chunking [S1, unofficial]. The hierarchical sampling improves image quality by concentrating samples in high-density regions [S1, unofficial].
++*   **Limitations:** The chunking loop introduces some overhead. The method relies on the correctness of the `nerf_forward_pass` and `sample_pdf` implementations [S1, unofficial].
++*   **When to Use:** Not given in the sources.
++*   **When Not to Use:** Not given in the sources.
+ 
+ ## Background
+-Chunked Hierarchical Volume Rendering is an implementation technique derived from the Neural Radiance Field (NeRF) framework [S1, unofficial]. It builds upon the coarse-fine hierarchical sampling strategy introduced in the original NeRF paper (Mildenhall et al. 2020) and adapts it for practical implementation in modern deep learning frameworks by incorporating memory management via chunking [S1, unofficial]. The specific implementation details, including the `render_image_chunked` function and parameter defaults, are documented in the `nerf-sandbox` repository [S1, unofficial].
++Chunked Hierarchical Volume Rendering is an implementation technique derived from the Neural Radiance Field (NeRF) framework [S1, unofficial]. It builds upon the coarse-fine hierarchical sampling strategy and adapts it for practical implementation in modern deep learning frameworks by incorporating memory management via chunking [S1, unofficial]. The specific implementation details, including the `render_image_chunked` function and parameter defaults, are documented in the `nerf-sandbox` repository [S1, unofficial].
+ 
+ ## Sources

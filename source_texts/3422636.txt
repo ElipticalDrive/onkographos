@@ -1,0 +1,671 @@
+TensorRT LLM provides users with an easy-to-use Python API to define Large Language Models (LLMs) and supports state-of-the-art optimizations to perform inference efficiently on NVIDIA GPUs. TensorRT LLM also contains components to create Python and C++ runtimes that orchestrate the inference execution in a performant way. - [None][perf] Use the copy engines for large host<->GPU page copies in KVCacheManagerV2 by tzulingk · Pull Request #20311 · NVIDIA/TensorRT-LLM
+
+[None][perf] Use the copy engines for large host<->GPU page copies in KVCacheManagerV2 by tzulingk · Pull Request #20311 · NVIDIA/TensorRT-LLM · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+tzulingk
+commented
+Oct 14, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+@coderabbitai summary
+Description
+KVCacheManagerV2 has two generic host<->GPU copy helpers, copyHostToDevice and copyDeviceToHost, that move a batch of pages with a batched copy kernel: one 128-thread CTA per page with 8 KiB in flight, which caps every page at a few GB/s whatever the link. That is fine for the many small attention pages of a batch, but a 217 MB recurrent-state page of a hybrid model such as Kimi K3 then takes tens of milliseconds, and the execution stream waits for it. This PR sends calls with large pages to the GPU copy engines instead (one cuMemcpyBatchAsync per call on the caller's stream) and leaves everything else on the kernel.
+Where this applies on main. Since #17512 and #18541, hot<->host migrations (eviction, onboard, prefetch, copySlotData) go through IKvCacheColdPageCodec and BatchedPageCopier, not through these two helpers. On main they serve CopyEngine::transfer, i.e. migrations between two cold levels when one of them is a GPU memory level, and the copy_host_to_device / copy_device_to_host bindings. The end-to-end gain below (+6.0 % output tokens/s per GPU, 0.8 s less TTFT at the median) was measured on a deployment built from a branch that predates the cold-page codec, where these helpers were the only GPU<->host copy path. The change is posted as the measured, self-contained version of the idea; the section "Measurements on main's path" at the end shows what the same comparison looks like against BatchedPageCopier and what a follow-up for main would be. If the maintainers consider the helper-level branch redundant on main, closing this PR in favour of that follow-up is a fine outcome.
+The problem
+The host copy kernel moves one page with one thread block. launchBatchedCopy(lowBandwidth=true, ...) sets nbSplits = 1, so each (page, pool) task gets a single 128-thread CTA. The block copies 16 B per thread per step through a ring of four shared-memory buffers, so it never has more than 4 x 128 x 16 B = 8 KiB of loads outstanding. Bandwidth is bytes in flight divided by the latency of those loads, so one task is capped at a few to low tens of GB/s however fast the link is:
+```
+bandwidth = bytes in flight / load latency
+          = 8,192 B / (0.5 to 4 us)  =  16 to 2 GB/s
+```
+The measured 1.8 to 17.5 GB/s per CTA fit that range. The stores are posted, so device->host is bounded by device-memory load latency and only host->device by the link round trip, which is why the two directions differ. Keeping a 400 GB/s link busy would need about 400 GB/s x 2 us = 800 KiB in flight; one task supplies 8 KiB, about 1 % of that. A batch of many small pages is still fast because every page gets its own block; a single large page is not.
+Hybrid models have large pages. Kimi K3 (MLA attention plus KDA linear-attention layers, NVFP4) keeps two recurrent-state pages per rank, 217,055,232 B (KDA SSM state) and 15,261,696 B (conv state), next to its 884,736 B MLA pages. Every request restores one state snapshot from the host tier and later evicts one to it, so the large pages cross the link twice per request.
+What a profile of one prefill rank shows (44.9 s window at steady load, on the branch described above):
+1,107 single-block host copies adding up to 31.5 s of kernel time in the 44.9 s window. Half of them finished in under 1.9 ms (small pages); the slowest 5 % took longer than 136 ms (state pages), the longest 237.7 ms.
+A 434 MB fp32 state page took 24.8 to 237.7 ms, which is 1.8 to 17.5 GB/s for its one block.
+At those rates the 217 MB bf16 state page takes 12 to 120 ms. The copy engines of the same NVLink-C2C system move it in about a millisecond.
+The time is on the critical path. The storage manager records an event after each copy and the consumers wait on it in-stream, so a compute-bound prefill stalls until the page has landed. Per request the traffic is modest, about 458 MB out and 442 MB in; the problem is how slowly each large page moves, not how much data moves.
+Adding blocks is the wrong fix here. The prefill already uses every SM, while the copy engines sit idle. [None][perf] Speed up burst KVCM2 resize for very long sequences #18541 reached the same conclusion for PCIe parts and uses cuMemcpyBatchAsync there, "which also costs zero SMs".
+The change
+copyHostToDevice / copyDeviceToHost in cpp/tensorrt_llm/batch_manager/kvCacheManagerV2Utils.cu share one dispatch, copyAcrossHostLink<HostToDevice>: the copy-engine branch when the call is non-empty, numBytes > 0 and useCopyEngineForHostCopy(numBytes) is true, launchBatchedCopy(true, ...) unchanged otherwise. copyDeviceToDevice is untouched. The predicate is
+```
+!HostMem::shouldUseChunkedRegistration() && numBytes >= MIN_BYTES
+```
+knob
+default
+meaning
+TLLM_KV_CACHE_MANAGER_V2_HOST_COPY_DMA_MIN_BYTES
+4 MiB
+smallest per-task size that uses the copy engines; 0 = any size, negative = never (today's behaviour)
+With the default an 884,736 B attention page stays on the kernel and the two state pages go to the copy engines. The knob is read once per process; a value that is not an integer, or is out of range, is reported at WARNING and ignored. The copy-engine branch submits all tasks of the call with one cuMemcpyBatchAsync on the caller's stream and returns the CUresult; on the legacy NULL stream (0 or CU_STREAM_LEGACY), which the batched call does not accept, it issues one cuMemcpy*Async per task. The dispatch also rejects a negative byte count, and a byte count the kernel launcher's uint32_t cannot carry, with TLLM_CHECK_WITH_INFO instead of letting them wrap.
+Other files:
+kvCacheManagerV2Utils.h: declarations of hostCopyDmaMinBytes(), hostCopyDmaMinBytesFor(rawValue) (the knob's semantics on a raw value, so tests can drive them without resetting the process-wide cache), kHostCopyDmaMinBytesEnv and useCopyEngineForHostCopy(), plus the contract of the two entry points: the kernel path requires a multiple of 16 and 16 B-aligned task addresses, the copy-engine path accepts any size and alignment, and the reach stated above.
+nanobind/batch_manager/kvCacheManagerV2Utils.cpp: use_copy_engine_for_host_copy(num_bytes) next to the copy helpers, so tests can ask which path a task size takes. The copy_* signatures are unchanged.
+cpp/tests/unit_tests/batch_manager/kvCacheManagerV2TestUtils.h: the CudaAllocation / allocateCuda and ScopedEnv helpers that the sibling KVCM2 tests each carried a copy of, as shared inline definitions (the siblings keep their copies for now).
+Design notes
+Why one driver call per call. A call is one copyHostToDevice / copyDeviceToHost invocation; CopyEngine::transfer issues one per pool, so all tasks (pages) of a call have the same size but sit at scattered addresses. cuMemcpyBatchAsync takes the destination, source and size of every task and submits them in one driver call, so the CPU cost does not grow with the page count and no task limit is needed. It is the same call batchedPageCopy.cu uses on PCIe parts, with the same attributes, and TensorRT-LLM builds with CUDA 13, where it is always available.
+Why the same stream. The copies are enqueued on the stream the caller passes, after its prior-event waits and before the finish event it records, so the ready event consumers wait on still covers them. The batch is stream-ordered as a whole; copies inside a batch have no mutual order, which is fine because the tasks of one call read and write disjoint slots, as the kernel launch they replace already requires.
+Why chunked registration disables it. One memcpy may not span two cuMemHostRegister ranges, and HostMem registers the host tier in 2 GiB chunks on Linux 6.11-6.13. Those hosts keep the kernel, which reaches pinned memory through ordinary loads and stores. Same rule as batchedPageCopy.cu.
+Why not BatchedPageCopier. It is driven by PoolCopyArgs (base, stride, index pairs) for bulk uniform-page copies and sizes a CTA grid per platform. This path receives the pages of one migration batch as a plain task vector (one or two large state pages per request, a whole batch on eviction or prefetch), where a copy-engine enqueue needs no tuning and no SMs.
+Exceptions. Since [None][fix] KVCM2: fix remaining Python/C++ parity issues and replace abort with a poison latch #19103 the two entry points may throw (the kernel path rejects unaligned sizes with TLLM_CHECK); they keep that signature and now also throw on a negative byte count. The policy helpers (hostCopyDmaMinBytes, hostCopyDmaMinBytesFor, useCopyEngineForHostCopy) are noexcept; the warning for a bad knob value is guarded so it cannot turn into std::terminate. copyWithCopyEngine is not noexcept, because its descriptor vectors can throw std::bad_alloc, which the entry points propagate.
+Measured effect
+A/B on a Kimi K3 disaggregated deployment (16 single-GPU prefill workers plus a 16-GPU decode worker, 32 GPUs): fixed concurrency, 1 h windows, identical configuration and observability.
+metric
+before
+after
+output throughput per GPU
+744.2 tok/s
+789.2 tok/s (+6.0 %)
+TTFT p50
+5.98 s
+5.19 s
+prefill iteration p50
+2.59 s
+2.39 s
+per-request prefill time p50
+2.38 s
+2.03 s
+per-user decode speed p50
+65.4 tok/s
+64.0 tok/s (-2.1 %)
+host bytes per request (offload / onboard)
+458 / 442 MB
+443 / 440 MB
+The copies get faster, not fewer. The attention-page batches (140 x 884,736 B per request) keep the kernel and are unaffected.
+Which build was measured. The A/B ran the first version of this change: one cuMemcpyHtoDAsync / cuMemcpyDtoHAsync per task on the caller's stream, with calls of more than 8 tasks kept on the kernel (a task-limit knob, since removed), compiled into a production image whose KV cache manager predates the cold-page codec (#17512), so that copyHostToDevice / copyDeviceToHost were its only GPU<->host copy path. The code in this PR submits each call as one cuMemcpyBatchAsync with CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE and no task limit. Per-request state migrations carry one task per pool, so the shapes behind the numbers above are single-task calls on both variants; the submitted path has been timed per page (tables below) but not A/B-tested end to end.
+Measurements on main's path
+To see whether the idea still has value on main, where hot<->host migrations run through BatchedPageCopier, the three paths were timed on the same shapes on one GB300 node (NVLink-C2C, 152 SMs, CUDA 13.4): this PR's helpers at the default threshold (copy engines), the same helpers with MIN_BYTES=-1 (the pre-PR single-block kernel) and BatchedPageCopier::launch, which selected its multi-CTA kernel on that coherent link (4 blocks for offload, 6 for onboard, sized for the 224 GB/s fallback link figure because NVML reported no C2C bandwidth on that node). Event-to-event, 10 iterations after warm-up, pinned HostMem buffers.
+Idle GPU:
+shape
+copy engines (this PR)
+BatchedPageCopier kernel (main)
+single-block kernel (before)
+1 x 217,055,232 B, host->device / device->host
+211 / 193 GB/s
+201 / 185 GB/s
+9.6 / 15.9 GB/s
+12 x 15,261,696 B
+211 / 193 GB/s
+202 / 185 GB/s
+103 / 189 GB/s
+140 x 884,736 B
+209 / 192 GB/s (kernel path at the default)
+203 / 186 GB/s
+209 / 192 GB/s
+64 x 4,194,304 B
+211 / 193 GB/s
+202 / 185 GB/s
+211 / 193 GB/s
+Both the copy engines and main's kernel sit at the link ceiling of that node (about 210 GB/s per direction per GPU); the copy engines are 4 to 5 % ahead. The single-block kernel is 13 to 22x slower on a single large page, which is the gap the A/B above closed.
+Same node, every SM thread slot occupied by a spin kernel on another stream (blocks of 0.1 ms or 5 ms, launched back to back), host->device, milliseconds per copy:
+shape
+load
+copy engines (this PR)
+BatchedPageCopier kernel (main)
+1 x 217 MB
+none
+1.03 ms
+1.08 ms
+1 x 217 MB
+0.1 ms blocks
+1.03 ms
+1.2 to 2.0 ms
+1 x 217 MB
+5 ms blocks
+1.03 ms
+3.8 to 4.5 ms
+12 x 15 MB
+5 ms blocks
+0.87 ms
+3.9 to 4.5 ms
+The copy engines use no SM, so their time does not change under load; the kernel's blocks wait for a free slot, and giving the copy stream the highest priority did not help, because resident blocks are not preempted. Persistent-scheduled GEMM and attention kernels in a long prefill behave like the 5 ms case. So on coherent links main's production path ties the copy engines when the GPU is idle and loses 1.2 to 4x in copy latency when it is saturated. The follow-up for main is #20426, an option that lets BatchedPageCopier prefer its existing copy-engine path on coherent links (keeping the kernel where pinned memory is registered in chunks); this PR does not touch BatchedPageCopier.
+Test Coverage
+New tests
+cpp/tests/unit_tests/batch_manager/kvCacheManagerV2HostCopyTest.cu (gtest target kvCacheManagerV2HostCopyTest, one GPU, linked with kvCacheManagerV2PoisonCheck.cpp like its neighbours). The knob is cached per process, so the tests pick shapes on both sides of the default instead of changing the environment, and every path-dependent expectation asks the predicate first, which lets the same binary run under any knob value:
+ThresholdFromRawValue: hostCopyDmaMinBytesFor() on raw values: unset, empty, 4abc and a 20-digit value give the default, 0 gives 0, -1 gives never, 16777216 gives 16 MiB.
+ThresholdFollowsEnvironment: the cached accessor equals the parser applied to the process environment, and the predicate over {16 B, 884,736 B, 4 MiB - 1, 4 MiB, 15,261,696 B, 217,055,232 B} follows it.
+HostToDeviceToHost (parametrised): byte-exact HostMem -> cudaMalloc -> HostMem round trips in the slot layout of a host pool for (884,736 B x 1 / 140 / 300), (16 B x 300), (15,261,696 B x 1 / 12), (217,055,232 B x 1) and (4 MiB x 8 / 64). 300 > 256 exercises the kernel's multi-launch remainder; the x 12 and x 64 shapes send many large pages through one batched call. The fill is pseudo-random per 64-bit word, so no two slots carry the same bytes and a permuted or slot-0 source read is caught.
+NonMultipleOf16: 3 x 24 B and 3 x (4 MiB + 8 B). A size the predicate sends to the copy engines must round-trip (they accept any size); a size it keeps on the kernel must throw TllmException from both entry points before any CUDA work. At the default the first throws and the second round-trips.
+NegativeByteCountIsRejected, EmptyTaskListIsANoOp, NullStreamAccepted (the per-task fallback on 0 and on CU_STREAM_LEGACY with 1 and 3 large pages, and the kernel) and StreamOrderingThroughEvents (producer stream -> recorded event -> consumer stream sees the bytes; a host-function gate holds the producer until everything is enqueued, so the check is deterministic rather than won by timing).
+StateSlotBandwidthInfo: records the GB/s of one 217 MB page per direction and the path that moved it as test properties. Not asserted.
+tests/unittest/kv_cache_manager_v2_tests/test_copy_engine_host_copy.py (one GPU; the directory is already in the l0_a10, l0_h100 and l0_b200 lists): round trips through the bindings for (884,736 B x 140 / 300), (16 B x 300), (4 MiB x 44), (15,261,696 B x 1), (217,055,232 B x 1) and 3 x (4 MiB + 8 B), with torch pinned and device buffers on a non-default stream; the predicate against an expectation computed from the environment and the kernel version, not from the predicate itself; a 24 B task, which the kernel rejects and the copy engines accept; the legacy NULL stream; and a consumer stream observing a copy through a recorded event. test_copy_helper_exceptions.py skips its two host-helper cases when the knob sends a 1 B task to the copy engines, so the directory runs under MIN_BYTES=0 as well.
+Existing coverage
+test_copy_helper_exceptions.py is the only existing test that calls copy_host_to_device / copy_device_to_host; it never performs a copy (1 B, unaligned, fake addresses) and, with the default threshold, is rejected on the kernel branch before any CUDA work. The host-tier cases of test_kv_cache_manager_v2.py do not reach the two entry points: StorageManager::submitMigrationBatch routes GPU<->host migrations through IKvCacheColdPageCodec::encode / decode. The two new tests are therefore the only coverage of the copy-engine branch and of useCopyEngineForHostCopy.
+Validation
+check
+result
+clang-format, cmake-format, codespell, ruff, ruff-format on the changed files
+clean
+first version of the engine change (per-task cuMemcpy*Async, 8-task limit) compiled and run in production on an earlier base; the image's unit-test lanes show no new failure against the stock image (kvv2_core 123/123)
+done
+end-to-end A/B of that build (not of the cuMemcpyBatchAsync submission in this PR)
+table above
+gtest kvCacheManagerV2HostCopyTest at the PR head (a141d550d9) on a GB300 node (aarch64, CUDA 13.4, Linux 6.17, so the copy-engine path is active; nvcr.io/nvidia/tensorrt-llm/devel:1.4.0rc0, build_wheel.py --cuda_architectures 103-real --fast_build --install), in four environments: default, MIN_BYTES=-1 (kernel only), MIN_BYTES=0 (copy engines for every size) and MIN_BYTES=abc (warning, default kept)
+17 passed in each; the 4abc and 20-digit values are reported as "not an integer" and "out of range for a 64-bit integer"; neighbouring kvCacheManagerV2HostMemTest 9 passed
+pytest test_copy_engine_host_copy.py and test_copy_helper_exceptions.py through the nanobind module on the same node, same four environments
+17 passed (default, MIN_BYTES=-1, MIN_BYTES=abc); 15 passed, 2 skipped (MIN_BYTES=0: the existing unaligned-count test skips its two host-helper cases, as designed)
+PR Checklist
+Please review the following before submitting your PR:
+PR description clearly explains what and why. If using CodeRabbit's summary, please make sure it makes sense.
+PR Follows TRT-LLM CODING GUIDELINES to the best of your knowledge.
+Test cases are provided for new code paths (see test instructions)
+If PR introduces API changes, an appropriate PR label is added - either api-compatible or api-breaking. For api-breaking, include BREAKING in the PR title.
+Any new dependencies have been scanned for license and vulnerabilities
+CODEOWNERS updated if ownership changes
+Documentation updated as needed
+Update tava architecture diagram if there is a significant design change in PR.
+The reviewers assigned automatically/manually are appropriate for the PR.
+Please check this after reviewing the above items as appropriate for this PR.
+GitHub Bot Help
+To see a list of available CI bot commands, please comment /bot help.
+🤖 Generated with Claude Code
+tzulingk
+and others
+added 2 commits
+October 14, 2026 13:47
+[None][perf] Use the copy engines for large host<->GPU page copies in…
+…
+d5b9744
+```
+… KVCacheManagerV2
+
+copyHostToDevice / copyDeviceToHost launched the batched copy kernel with
+lowBandwidth=true: one 128-thread CTA per (page, pool) task with a 4-deep
+ring of 16 B grains, i.e. 8 KiB in flight, so every host-involved task
+was latency-bound to a few GB/s whatever the link. On a disaggregated
+prefill deployment of a hybrid attention/SSM model, one prefill rank
+spent 31.5 s of a 44.9 s window in 1,107 such single-CTA kernels (p50
+1.9 ms, p95 136 ms, max 237.7 ms); a 434 MB fp32 recurrent-state page
+took 24.8-237.7 ms (1.8-17.5 GB/s per CTA) and the 217 MB bf16 SSM-state
+page of the production recipe extrapolates to 12-120 ms where the copy
+engines of the same NVLink-C2C system need well under a millisecond.
+Consumers wait in-stream on the events recorded after these copies, so
+the time lands on the execution stream of a compute-bound prefill.
+
+Route host<->device calls with few, large tasks to cuMemcpyHtoDAsync /
+cuMemcpyDtoHAsync on the caller's stream (copy engines, no SMs) and keep
+the kernel for everything else: a per-task size below
+TLLM_KV_CACHE_MANAGER_V2_HOST_COPY_DMA_MIN_BYTES (default 4 MiB; 0 = any
+size, negative = never), more than
+TLLM_KV_CACHE_MANAGER_V2_HOST_COPY_DMA_MAX_TASKS tasks per call (default
+8; 0 or negative = no limit), chunked host registration (one memcpy may
+not span two cuMemHostRegister ranges), and all device->device copies.
+Many-task calls keep the kernel because N tasks already run as N
+concurrent CTAs from one launch, while the copy-engine path costs one
+driver call per task. The memcpys are issued on the same stream, after
+the prior-event waits and before the finish event, so the recorded
+events still cover them. A non-integer knob value is reported and
+ignored rather than read as 0. The copy entry points keep their
+signatures (CopyEngine::transfer is the only caller); the internal
+kv_cache_manager_v2_utils bindings gain use_copy_engine_for_host_copy so
+tests can ask which path a shape takes.
+
+Measured end to end on the deployment above (32 GPUs, fixed
+concurrency, 1 h windows, same configuration and observability): output
+throughput per GPU +6.0 %, TTFT p50 5.98 -> 5.19 s, prefill iteration
+p50 2.59 -> 2.39 s; host bytes per request nearly unchanged (offload
+458 -> 443 MB), the copies get faster, not fewer.
+
+Add kvCacheManagerV2HostCopyTest: predicate vs environment, byte-exact
+HostMem -> device -> HostMem round trips on both sides of both knobs
+(including 300 tasks for the multi-launch remainder), the kernel path's
+multiple-of-16 rejection (asserted on every host with a sub-threshold
+size) next to a copy-engine round trip of a size that is not a multiple
+of 16, an empty task list, the NULL stream, cross-stream ordering through
+a recorded event, and the measured GB/s of one 217 MB page recorded as
+test properties.
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Signed-off-by: Tzu-Ling <tzulingk@nvidia.com>
+```
+[None][test] Add host<->GPU round-trip tests for the KVCacheManagerV2…
+…
+8a9c2c1
+```
+… copy helpers
+
+Round trips through copy_host_to_device / copy_device_to_host of the
+kv_cache_manager_v2_utils bindings with torch pinned and device buffers
+on a non-default stream, for shapes on both sides of the copy-engine
+size threshold and task limit (884,736 B x 140 / 300, 16 B x 300,
+15,261,696 B x 1 / 12, 217,055,232 B x 1, 4 MiB + 8 B x 3), compared
+byte for byte after the stream is drained, with the path chosen by the
+new use_copy_engine_for_host_copy predicate; the predicate against the
+documented defaults; the kernel path's multiple-of-16 rejection for a
+24 B task, which is below any positive threshold; and a consumer stream
+that observes the copy through a recorded event alone. Needs one GPU;
+the directory is already in the GPU test lists.
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Signed-off-by: Tzu-Ling <tzulingk@nvidia.com>
+```
+github-actions
+Bot
+assigned
+tzulingk
+Oct 14, 2026
+tzulingk
+and others
+added 10 commits
+October 14, 2026 14:09
+[None][chore] Reword the host-copy policy comments for readability
+…
+4d6573b
+```
+Plain sentences, one idea each: what the single-CTA copy kernel costs
+and why, the two knobs as an aligned list with their defaults and
+sentinel values, and the reasons for the task limit and for issuing
+the memcpys on the caller's stream as separate short paragraphs. The
+header notes and the gtest header get the same treatment. Comments
+only, no code change.
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Signed-off-by: Tzu-Ling <tzulingk@nvidia.com>
+```
+[None][chore] Spell out the per-task bandwidth arithmetic in the copy…
+…
+29da391
+```
+… kernel comment
+
+bytes in flight = 4 x 128 x 16 B = 8 KiB; 8,192 B / (1 to 4 us) = 8 to
+2 GB/s per task, next to the measured 1.8 to 17.5 GB/s. Comment only.
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Signed-off-by: Tzu-Ling <tzulingk@nvidia.com>
+```
+[None][perf] Submit each copy-engine call with one cuMemcpyBatchAsync…
+…
+07ce992
+```
+… and drop the task limit
+
+The copy-engine path issued one cuMemcpy{HtoD,DtoH}Async per task, so a
+call with many large tasks cost one driver call per page; the task
+limit TLLM_KV_CACHE_MANAGER_V2_HOST_COPY_DMA_MAX_TASKS (default 8) kept
+such calls on the kernel to avoid that. TensorRT-LLM builds with CUDA
+13, where cuMemcpyBatchAsync is always available (batchedPageCopy.cu
+already uses it), so submit all tasks of a call with one driver call
+instead and remove the limit: the size threshold alone decides, and
+large eviction or prefetch batches now leave the kernel too. The
+legacy NULL stream is not accepted by the batched call and falls back
+to one memcpy per task. useCopyEngineForHostCopy() and the
+use_copy_engine_for_host_copy binding take only the task size now; the
+tests follow (the multi-task large shapes exercise the batched call,
+NullStreamAccepted exercises the per-task fallback with 1 and 3 tasks).
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Signed-off-by: Tzu-Ling <tzulingk@nvidia.com>
+```
+[None][fix] Repair the nanobind registration broken while removing th…
+…
+d639ce9
+```
+…e task limit
+
+The commit that dropped the task limit rewrote the use_copy_engine_for_host_copy
+binding but left the old argument list and docstring behind it and re-indented the
+two registrations that follow, so the translation unit no longer parsed. Restore
+the copy_device_to_device and copy_batch_block_offsets_to_device registrations
+exactly as on main after the one-argument binding.
+
+The host-copy gtest compares the raw device pointer with nullptr instead of the
+unique_ptr, so the assertion does not depend on gtest's unique_ptr printer.
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Signed-off-by: Tzu-Ling <tzulingk@nvidia.com>
+```
+[None][test] Let the non-multiple-of-16 tests follow the copy policy …
+…
+9af888d
+```
+…of the process
+
+NonMultipleOf16 and the pytest counterpart assumed that a 24 B task always
+takes the kernel. That holds at the default threshold but not when
+TLLM_KV_CACHE_MANAGER_V2_HOST_COPY_DMA_MIN_BYTES=0 sends every size to the copy
+engines, where the size is legal and the call round-trips instead of throwing
+(seen on a GB300 run of the gtest with the knob set to 0). Both tests now ask
+the policy predicate per size and either round-trip or assert the kernel's
+rejection. The pytest policy check mirrors the knob the same way the gtest
+does instead of hard-coding the default.
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Signed-off-by: Tzu-Ling <tzulingk@nvidia.com>
+```
+[None][fix] State the reach of the copy-engine host copies and harden…
+…
+ad66c7b
+```
+… their dispatch
+
+On main the hot<->host migrations go through IKvCacheColdPageCodec and
+BatchedPageCopier (NVIDIA#17512, NVIDIA#18541); copyHostToDevice / copyDeviceToHost serve
+CopyEngine::transfer for migrations between two cold levels when one of them is
+a GPU_MEM level, and the bindings. Say so in the kernel comment, the header and
+the binding docstrings, and retire the task-limit wording that 07ce992 left
+behind.
+
+Dispatch: one copyAcrossHostLink<HostToDevice> holds the guard for both
+directions, rejects a negative byte count and the byte counts the kernel
+launcher's uint32_t cannot carry, and the copy-engine branch falls back to one
+memcpy per task for CU_STREAM_LEGACY as well as for a null handle, since
+cuMemcpyBatchAsync rejects both. The knob parser reports an out-of-range value
+as such, guards its warning so a bad value cannot reach std::terminate from a
+noexcept function, and is exposed as hostCopyDmaMinBytesFor(rawValue) with
+kHostCopyDmaMinBytesEnv so tests can drive the documented semantics without
+resetting the process-wide cache. Comments no longer claim an ordering
+inside a cuMemcpyBatchAsync batch or an unmeasured small-page result.
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Signed-off-by: Tzu-Ling <tzulingk@nvidia.com>
+```
+[None][test] Make the host-copy gtest independent of its implementati…
+…
+261b59e
+```
+…on and deterministic
+
+The policy test checked the knob against a copy of the production parser;
+it now checks hostCopyDmaMinBytesFor() on raw values (unset, empty, garbage,
+out of range, 0, -1, 16 MiB) and the cached accessor against the process
+environment. The fill pattern is pseudo-random per 64-bit word: the affine
+byte pattern repeated every 256 B, and every production page size here is a
+multiple of 256 B, so permuted or slot-0 source reads went undetected. The
+stream-ordering test holds the producer stream with a host-function gate,
+owns its event and stream handles and drains on every exit. Shapes: 64 pages
+of 4 MiB travel in one batched call; a negative byte count and the
+CU_STREAM_LEGACY handle are covered. CudaDeleter / CudaAllocation /
+allocateCuda and ScopedEnv move to kvCacheManagerV2TestUtils.h (the sibling
+tests keep their copies for now).
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Signed-off-by: Tzu-Ling <tzulingk@nvidia.com>
+```
+[None][test] Compute the expected copy path in the pytest from the en…
+…
+c1137e7
+```
+…vironment
+
+The pytest derived its expectations from the predicate under test and
+accepted an all-False answer on every host. It now computes the expected
+path from the knob (parsed like strtoll) and the kernel version
+(HostMem::shouldUseChunkedRegistration() reads the first four characters of
+the release string), asserts the predicate equals it for every size, and
+branches the round trips on that oracle. Payloads are generated straight
+into pinned memory, the raw copies are drained in finally blocks, the
+rejection is asserted as RuntimeError, the pinned host cache is released
+when the module ends, 44 pages of 4 MiB travel in one batched call, and the
+legacy NULL stream round-trips. test_copy_helper_exceptions.py skips its
+host-helper cases when the knob sends a 1 B task to the copy engines, which
+accept any byte count.
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Signed-off-by: Tzu-Ling <tzulingk@nvidia.com>
+```
+[None][test] Include the test-utils header after the ATen-bearing hea…
+…
+71cd036
+```
+…der in the host-copy gtest
+
+nvcc fails to parse the torch headers when kvCacheManagerV2TestUtils.h is
+included before kvCacheManagerV2Utils.h.
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Signed-off-by: Tzu-Ling <tzulingk@nvidia.com>
+```
+[None][fix] Return early for an empty call and warm the copy kernel u…
+…
+a141d55
+```
+…p before the host gate
+
+An empty call now returns CUDA_SUCCESS before any range check or path choice, as
+the header promises, instead of reaching the kernel branch's byte-count bound.
+The binding docstrings name the NULL-stream fallback. The stream-ordering gtest
+runs both copies once before it shuts the producer stream with the host gate,
+so a first launch of the copy kernel, which may load its module and synchronize
+the context, cannot deadlock against the gate; the file comment mentions the
+chunked-registration exception.
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Signed-off-by: Tzu-Ling <tzulingk@nvidia.com>
+```
+tzulingk
+marked this pull request as ready for review
+October 15, 2026 02:57
+tzulingk
+requested review from
+a team
+as code owners
+October 15, 2026 02:57
+tzulingk
+requested review from
+cascade812,
+thorjohnsen,
+yizhang-nv and
+zhaoyuanh-nvidia
+October 15, 2026 02:57
+coderabbitai
+Bot
+commented
+Oct 15, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+No actionable comments were generated in the recent review. 🎉
+ℹ️ Recent review info
+⚙️ Run configuration
+Configuration used: Repository: NVIDIA/TensorRT-LLM/.coderabbit.yaml
+Review profile: CHILL
+Plan: Enterprise
+Run ID: 6ce4b6cb-5418-46d0-8f19-3a57b8246e87
+📥 Commits
+Reviewing files that changed from the base of the PR and between 9fd8917 and a141d55.
+📒 Files selected for processing: 8
+cpp/tensorrt_llm/batch_manager/kvCacheManagerV2Utils.cu
+cpp/tensorrt_llm/batch_manager/kvCacheManagerV2Utils.h
+cpp/tensorrt_llm/nanobind/batch_manager/kvCacheManagerV2Utils.cpp
+cpp/tests/unit_tests/batch_manager/CMakeLists.txt
+cpp/tests/unit_tests/batch_manager/kvCacheManagerV2HostCopyTest.cu
+cpp/tests/unit_tests/batch_manager/kvCacheManagerV2TestUtils.h
+tests/unittest/kv_cache_manager_v2_tests/test_copy_engine_host_copy.py
+tests/unittest/kv_cache_manager_v2_tests/test_copy_helper_exceptions.py
+Included review availability: This review used your included allowance. Your plan provides up to 12 included reviews per hour; 11 remain after this review.
+Walkthrough
+Host-to-device and device-to-host KV cache copies now choose between CUDA copy engines and the existing batched kernel using a configurable, process-cached threshold. The change adds a policy-query binding and C++ and Python tests for selection, data integrity, and stream ordering.
+Changes
+KV cache host-copy dispatch
+Layer / File(s)
+Summary
+Policy-based host-copy dispatch
+cpp/tensorrt_llm/batch_manager/kvCacheManagerV2Utils.cu, cpp/tensorrt_llm/batch_manager/kvCacheManagerV2Utils.h, cpp/tensorrt_llm/nanobind/batch_manager/kvCacheManagerV2Utils.cpp
+The helpers parse and cache a configurable DMA threshold. Eligible non-empty copies use copy engines; other calls use the batched kernel. The header documents selection rules and constraints, and the Python binding exposes the policy query.
+CUDA dispatch and transfer tests
+cpp/tests/unit_tests/batch_manager/kvCacheManagerV2HostCopyTest.cu, cpp/tests/unit_tests/batch_manager/kvCacheManagerV2TestUtils.h, cpp/tests/unit_tests/batch_manager/CMakeLists.txt
+The CUDA tests cover threshold parsing, path selection, input handling, round-trip data, stream ordering, and informational bandwidth. Test utilities add CUDA allocation and environment-variable helpers.
+Python host-copy integration tests
+tests/unittest/kv_cache_manager_v2_tests/test_copy_engine_host_copy.py, tests/unittest/kv_cache_manager_v2_tests/test_copy_helper_exceptions.py
+The tests check path selection, round-trip data, NULL-stream copies, and event ordering. The exception test skips host-copy alignment assertions when the copy-engine path is selected.
+Priority: ➖ Normal
+Estimated code review effort: 3 (Moderate) | ~25 minutes
+Change: Feature
+Sequence Diagram(s)
+```
+sequenceDiagram
+  participant Caller
+  participant HostCopyDispatch
+  participant HostCopyPolicy
+  participant CopyEngineOrKernel
+  Caller->>HostCopyDispatch: submit host/device copy tasks
+  HostCopyDispatch->>HostCopyPolicy: evaluate size and registration policy
+  HostCopyPolicy-->>HostCopyDispatch: return transfer-path decision
+  HostCopyDispatch->>CopyEngineOrKernel: submit copy-engine or batched-kernel transfers
+```
+Loading
+Suggested reviewers: juney-nvidia
+Merge Risk: ⚪ Minimal · up to a141d
+No actionable issue remains identified for this change; it is ready for normal merge checks.
+Pre-merge checks: 4 · 1
+Failed checks: 1 warning
+Check name
+Status
+Explanation
+Resolution
+Docstring Coverage
+Docstring coverage is 50.00% which is insufficient. The required threshold is 80.00%. Docstring coverage is scoped to functions touched by this diff. Analyzed 52 functions across 7 files. (1 skipped: …
+Write docstrings for the functions missing them to satisfy the coverage threshold.
+Passed checks: 4 passed
+Check name
+Status
+Explanation
+Linked Issues check
+Check skipped because no linked issues were found for this pull request.
+Out of Scope Changes check
+Check skipped because no linked issues were found for this pull request.
+Title check
+The title clearly and concisely identifies the main change: using copy engines for large host-to-GPU and GPU-to-host page copies in KVCacheManagerV2. It follows the repository’s ticket/type format.
+Description check
+The description is complete and directly related to the change. It explains the problem, implementation, design decisions, measured results, test coverage, validation, and checklist status. The requir…
+Full details: Docstring Coverage
+Explanation
+Docstring coverage is 50.00% which is insufficient. The required threshold is 80.00%. Docstring coverage is scoped to functions touched by this diff. Analyzed 52 functions across 7 files. (1 skipped: 1 unsupported.)
+Fix all pre-merge checks with AI
+✨ Finishing Touches
+🧪 Generate unit tests (beta)
+Create a new PR
+Autofix · Keep fixing CodeRabbit findings and required CI, and resolving merge conflicts
+Comment @coderabbitai help to get the list of available commands.
+This was referenced Oct 15, 2026
+[Performance]: KVCacheManagerV2 host-tier copies on NVLink-C2C use SM kernels and leave decode persistently slower
+#20363
+Open
+[#20363][perf] Prefer the copy engine for KVCM2 host-tier copies on coherent links
+#20364
+Open
+lucifer1004
+commented
+Oct 15, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Collaborator
+Thanks for spelling out the BatchedPageCopier follow-up; I opened it as #20364 (issue #20363). One data point that bears on this PR's default threshold:
+On an SM107 system with NVLink-C2C (Kimi K3, 8 GPUs, CUDA graphs) we see that SM copy kernels touching registered host memory leave the whole process slower afterwards: every kernel boundary in later CUDA graph replays gets ~0.2 us longer, about +1.2 ms (~7%) per decode step, and it never recovers (details and nsys findings in #20363). It is triggered by small pages too, not only by the large recurrent-state pages:
+With TLLM_KV_CACHE_MANAGER_V2_BACKEND=python, i.e. through copyHostToDevice / copyDeviceToHost, offloading only MLA KV blocks (attention pages well below 4 MiB; the state pool never filled in that run) produced the same +1.2 ms step as soon as KV blocks started to be offloaded.
+Replacing the two helpers' kernel with per-task cudaMemcpyAsync for every size removed it, with byte-identical outputs. The cost was ~0.19 s (~9%) more TTFT when reloading ~6K KV blocks (~13 GB per rank) from the host tier.
+So with the default TLLM_KV_CACHE_MANAGER_V2_HOST_COPY_DMA_MIN_BYTES of 4 MiB, the attention pages would still go through the kernel and keep this slowdown on coherent links. Would you consider defaulting to the copy engines for every size on coherent links (or making the threshold link-dependent), in line with #20364?
+lowsfer
+commented
+Oct 15, 2026
+Copy link
+Copy Markdown
+Member
+I think this is mostly for a deprecated code path. With recent code page codec change, the H2D and H2D of pages mostly go through the default codec, which has both kernel and DMA path, and the kernel path is also well optimized for perf/resource (not absolute perf because the migration is meant to run concurrently with inference, and I wanted it to use minimum amount of resource and achieve >80% peak throughput).
+Did you see perf problems for page H2D/D2H with the default codec path?
+BTW, python backend has been removed, so TLLM_KV_CACHE_MANAGER_V2_BACKEND=python has no impact.
+tzulingk
+mentioned this pull request
+Oct 15, 2026
+[None][feat] Let BatchedPageCopier prefer the copy engines on coherent links
+#20426
+Draft
+1 task done
+mikeiovine
+approved these changes
+Oct 15, 2026
+View reviewed changes
+mikeiovine
+left a comment
+Copy link
+Copy Markdown
+Collaborator
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Stamp on behalf of runtime devs, delegating proper review to @NVIDIA/trt-llm-kv-cache-manager-devs
+nvpohanh
+commented
+Oct 22, 2026
+Copy link
+Copy Markdown
+Collaborator
+[by Claude Code] @yizhang-nv Could you review this PR? Thanks!
+2 similar comments
+nvpohanh
+commented
+Oct 29, 2026
+Copy link
+Copy Markdown
+Collaborator
+[by Claude Code] @yizhang-nv Could you review this PR? Thanks!
+nvpohanh
+commented
+Nov 12, 2026
+Copy link
+Copy Markdown
+Collaborator
+[by Claude Code] @yizhang-nv Could you review this PR? Thanks!
+nvpohanh
+commented
+Nov 19, 2026
+Copy link
+Copy Markdown
+Collaborator
+[by Claude Code] @yizhang-nv Could you review this PR? Thanks!
+2 similar comments
+nvpohanh
+commented
+Dec 3, 2026
+Copy link
+Copy Markdown
+Collaborator
+[by Claude Code] @yizhang-nv Could you review this PR? Thanks!
+nvpohanh
+commented
+Dec 10, 2026
+Copy link
+Copy Markdown
+Collaborator
+[by Claude Code] @yizhang-nv Could you review this PR? Thanks!
+nvpohanh
+commented
+Dec 17, 2026
+Copy link
+Copy Markdown
+Collaborator
+[by Devin] @yizhang-nv Gentle reminder: could you review this PR? Thanks!
+This branch has not been deployed
+No deployments
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+5 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

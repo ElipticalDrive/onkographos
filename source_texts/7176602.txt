@@ -1,0 +1,434 @@
+Compare VGGT and VGGT-Ω for feed-forward 3D reconstruction using matched 4K video tests of speed, GPU memory, scaling, depth, and visual quality.
+
+VGGT vs. VGGT-Ω: Feed-Forward 3D Reconstruction
+Home
+>
+3D Computer Vision
+>
+VGGT vs. VGGT-Ω (VGGT-Omega): A Complete Guide to Feed-Forward 3D Reconstruction
+Yashpreet Singh, Abhishek Gola
+on
+August 15, 2026
+VGGT vs. VGGT-Ω (VGGT-Omega): A Complete Guide to Feed-Forward 3D Reconstruction
+How VGGT and VGGT-Ω work, what changed, and real benchmark numbers, speed, GPU memory, depth, and scaling, from the same 4K video on an RTX 5090.
+3D Computer Vision, 3D Reconstruction, Structure From Motion
+Updated September 3, 2026: This refresh adds a decision-first summary, official COLMAP/VGGT/VGGT-Ω visuals, mobile-friendly tables, working code formatting, and technical corrections. The original benchmark measurements, examples, authorship, publication date, featured image, and six body images are preserved.
+Classical 3D reconstruction can take minutes or hours per scene because it repeatedly matches features, registers cameras, triangulates points, and optimizes the result. Feed-forward reconstruction trains a transformer once, then estimates scene geometry and cameras in one pass. On modern GPUs that neural pass can range from tens of milliseconds to a few seconds, depending on frame count, resolution, and enabled outputs.
+VGGT (Visual Geometry Grounded Transformer) won the Best Paper Award at CVPR 2025 after showing that one feed-forward model could compete with classical pipelines such as COLMAP on several benchmarks while running much faster. Its successor, VGGT-Ω (VGGT-Omega), is a CVPR 2026 oral and Best Paper Finalist. VGGT-Ω uses about 30% of VGGT’s training memory, was trained with 15× more supervised data plus 18 million self-supervised videos, introduces register attention, and studies predictable scaling with model and data size. It can estimate cameras and per-frame depth when scene content moves, but it does not output motion masks, object trajectories, scene flow, or a temporally coherent 4D model. The Ω marks lead author Jianyuan Wang’s final PhD paper.
+Important benchmark status (August 18, 2026): The VGGT-Ω authors report possible benchmark contamination in an ancestor checkpoint of the released 1B model. They say its 1B rows in paper Tables 1 and 2 may be inflated and should not be used to assess those benchmarks until their investigation concludes. The released model remains usable for downstream work unrelated to those benchmarks. This article therefore keeps its independent RTX 5090 engineering measurements but treats the affected paper results as provisional.
+Official VGGT-Ω notice and project page
+In this blog we walk through how both models work, what changed between them and why, and compare their engineering behavior on the same 4K UHD video running on an NVIDIA RTX 5090: inference time, GPU memory, depth-output characteristics, scaling, and visual reconstruction output.
+What You Will Learn
+When COLMAP, VGGT, or VGGT-Ω is the better starting point.
+Which outputs each released model actually provides, and what “dynamic scene support” does not mean.
+How latency, GPU memory, frame count, source resolution, and bf16 storage changed in our RTX 5090 runs.
+How to run VGGT-Ω, interpret its scene-relative depth, and avoid overreading confidence or screenshot quality.
+1. The 60-Second Verdict
+Your priorityBest starting pointWhy
+Direct point maps, dense point tracks, or mature COLMAP exportVGGTThose output paths are present in the released VGGT stack.
+Camera and depth inference on video containing motionVGGT-ΩIt was trained and evaluated on static and dynamic sequences, with a lean camera + depth output bundle.
+A common camera + depth speed comparisonRerun for your workloadThe timing totals in this article use different native resolutions and include VGGT’s point and track modules.
+Commercial deploymentReview VGGT’s commercial checkpointThe released VGGT-Ω materials are limited to noncommercial research uses; the original VGGT checkpoint is also noncommercial.
+Choosing from VGGT-Ω’s released 1B benchmark scoresWait for the investigationThe authors say the released 1B rows in paper Tables 1 and 2 may be inflated.
+Quick takeaways: 4K source frames are downsampled before inference, and bf16 storage reduced measured memory with small output drift on this clip. Neither observation is a ground-truth accuracy result.
+A 14-second excerpt from the official VGGT teaser: 32 input views become a camera-aligned 3D reconstruction. This is an official project demonstration, not the RTX 5090 benchmark scene used later in this article. Adapted from the VGGT project website by Wang et al. under CC BY-SA 4.0.
+Table of Contents
+The 60-Second Verdict
+Introduction: What Is Feed-Forward 3D Reconstruction?
+VGGT: The Breakthrough (CVPR 2025 Best Paper)
+VGGT-Ω: What Changed and Why (CVPR 2026)
+Architecture Comparison
+Head-to-Head Benchmark: 4K UHD Video
+Inference Speed Comparison
+GPU Memory, Scalability, and the bf16 Discovery
+Depth Outputs and Reconstruction Characteristics
+The Visual Quality Trade-Off: An Honest Assessment
+Scaling Behavior: Power Laws
+Beyond Reconstruction: Registers
+Quick Start: Running VGGT-Ω
+Controlled Shared-Harness Comparison (Different Output Bundles)
+Practical Recommendations
+Conclusion
+References
+Frequently Asked Questions
+2. Introduction: What Is Feed-Forward 3D Reconstruction?
+Given a set of ordinary 2D images, 3D reconstruction recovers two things: the 3D geometry of the scene (how far away every surface is) and the camera parameters for each frame – its pose/extrinsics (where the camera was and how it was oriented), and its lens/intrinsics (focal length, optical center, and similar). These are deeply coupled: knowing one helps you solve the other, yet in practice you begin with neither.
+The Classical Approach
+The classical COLMAP pipeline detects features, matches them across images, registers cameras, triangulates points, rejects outliers, and repeatedly runs bundle adjustment to jointly refine camera poses and 3D structure. It can be extremely accurate on well-textured static scenes, but starting from scratch may take minutes or hours and can fail when overlap, texture, or rigidity assumptions break.
+COLMAP alternates registration, triangulation, filtering, and bundle adjustment; the feedback loop is precisely the work a feed-forward model tries to avoid starting from zero. Source: COLMAP Tutorial; BSD-3-Clause project license.
+The Feed-Forward Alternative
+Feed-forward reconstruction replaces the pipeline’s initialization stage with learned geometric priors. The forward pass is typically much faster, but its output is still an estimate: difficult scenes may require confidence filtering, alignment, or classical refinement. VGGT-Ω can predict cameras and per-frame depth in sequences containing motion; that is different from recovering explicit motion or a full 4D scene.
+Key Concepts
+Camera extrinsics, position (translation) and orientation (rotation quaternions) in the world.
+Camera intrinsics, lens properties, chiefly field of view (2-vector: horizontal, vertical).
+Depth map, per-pixel distance from camera to surface (H×W, continuous values).
+Point map, per-pixel 3D world coordinates; derivable from depth + camera via unprojection.
+Parallax, apparent shift of objects as the camera translates; the signal that gives you depth.
+Here’s how it holds up in practice. Everything below is measured on one clip: a 3840×2160 UHD source, H.264, 29.97 fps, 35.5 s, 1,065 frames, 100.8 MB. Frames are sampled uniformly across the clip into a 200-frame pool, a run at N frames uses the first N of that pool.
+Original video clip:
+VGGT, mixed precision vs. bf16:
+VGGT-Ω, mixed precision vs. bf16:
+Both reconstructions above use 35 frames at each model’s shipping defaults, depth-unprojected point clouds, 50% confidence filtering, capped at 1.5M points.
+A caveat we want to state up front
+This clip is essentially static. VGGT-Ω’s headline capability is handling scenes with moving content, and a static clip cannot demonstrate it. What follows is a latency and memory study on a static scene. It is not a test of the thing VGGT-Ω was built for.
+Related Topics:
+VGGT explained: architecture, outputs, and 3D reconstruction
+MASt3R-SLAM: real-time dense SLAM and where optimization still helps
+SAM 3D: a complementary route to object-centric 3D understanding
+3. VGGT: The Breakthrough (CVPR 2025 Best Paper)
+VGGT is a ~ 1.2B-parameter transformer from Oxford / Meta AI that processes multiple images jointly and predicts cameras, depth, 3D points, and tracking features in one forward pass.
+Architecture
+Tokenization: DINOv2 ViT (patch size 14) produces a grid of patch tokens per image. Per-frame camera tokens and register tokens are appended.
+Alternating attention: Frame attention (within one image) alternates with global attention (across all images). The model handles any number of frames with no frame-index embeddings.
+The shared backbone feeds four timed prediction paths: an iterative camera head, DPT-based depth and point heads, and a separate CoTracker2-style tracking module:
+HeadOutputTime (35f)Notes
+CameraRotation + translation + FOV0.0071sNearly free
+DepthPer-pixel depth + confidence0.1118sDPT decoder
+PointPer-pixel 3D coordinates + conf0.1116sDirect (X,Y,Z) prediction
+Track2D point tracks across frames0.2406sIterative refinement, heaviest
+The shared backbone (aggregator) costs 0.8413 s for 35 frames. Backbone + track head = 82.46% of the 1.312 s total forward pass.
+VGGT architecture
+4. VGGT-Ω: What Changed and Why (CVPR 2026)
+VGGT-Ω asks: does feed-forward reconstruction scale like language models? To answer this, it needed to train far bigger models on far more data, which required making the architecture dramatically cheaper.
+1. A Leaner Architecture
+Register attention: 25% of global-attention layers are replaced with a cheaper layer where only the 16 register tokens per frame attend across images. Saves ~23% FLOPs and ~16% backbone memory with no accuracy loss.
+Lightweight depth head: The high-resolution conv layers in the DPT decoder are the hidden memory monsters. It has huge activations, but very few parameters. VGGT-Ω replaces them with an MLP + pixel-shuffle operator.
+Single dense head + multi-task losses: Only one dense head (depth) and one sparse head (cameras) remain. Point maps and matching are still supervised via losses but have no output heads at inference.
+2. Massively More Data (15× Supervised, 18 Million Self-supervised Videos)
+A 6-stage annotation pipeline processes ~40M raw internet videos, retaining ~0.8M with clean camera + depth labels. A teacher–student self-supervised stage adds 18M unlabeled videos.
+3. Dynamic Scene Support
+VGGT-Ω predicts depth maps and camera parameters without an explicit motion head. Training and evaluation include sequences containing moving content, but “dynamic reconstruction” here means camera and per-frame depth estimation in the presence of motion—not a decomposition of object motion, scene flow, trajectories, or a temporally coherent 4D scene.
+The official Fight demo pairs moving people with VGGT-Ω’s camera-aligned reconstruction. It shows the capability and the limitation at once: the room and camera path remain legible, while moving bodies leave incomplete or repeated geometry. Derived from the official VGGT-Ω project demos by Wang et al. for this noncommercial educational article. Distributed under the FAIR Noncommercial Research License v1; redistribution and derivatives remain subject to that agreement.
+4. Registers as a Reusable Representation
+The registers carry near-semantic scene information. Frozen scene tokens improve a VLA robotics model (LIBERO: 97.1% → 98.5% success rate), and a learnable language token reading only the registers achieves 76.8% top-1 scene-to-text retrieval.
+VGGT-Omega architecture
+5. Architecture Comparison
+AspectVGGTVGGT-Ω
+BackboneDINOv2, patch 14DINOv3, patch 16
+Parameters1.257 B1.144 B
+Cross-frame mechanismGlobal attention onlyGlobal + register attention (25% replaced)
+RegistersPresent (auxiliary, discarded)16/frame, reused for VLA + language
+Prediction modulesCamera head; DPT depth head; DPT point head; separate TrackHeadCamera head; one dense depth-and-confidence head
+Camera predictionIterative refinementSingle pass
+Released inference outputsCameras, depth/confidence, direct point maps/confidence, and query-point tracksCameras and depth/confidence, plus register tokens; optional text embedding in the aligned checkpoint
+Moving scene contentStatic-scene reconstruction; tracking is availableCamera/depth evaluated on dynamic benchmarks; no explicit motion or 4D output
+Self-supervisionNoneTeacher–student on 18M videos
+Training data~260K sequences~4M
+Training memoryBaseline~30% of VGGT in the paper’s training comparison
+Scale studied / checkpoints released1B model released, including a separately licensed commercial checkpoint0.2B–10B studied; two 1B checkpoints released (512 and 256 text-aligned)
+Inference precisionbf16 autocast (backbone)bf16 autocast (backbone); heads fp32
+Weight storagefp32 (~5.1 GB)fp32 default (4.575 GB); bf16 option (2.28 GB)
+Two distinctions matter: VGGT-Ω’s “~30%” figure is a training-memory result. In the paper’s corrected inference comparison, after preventing VGGT from caching unneeded intermediate layers, the two models use similar peak inference memory and Ω’s main inference advantage is speed. Also, Ω’s dense decoder is hybrid: it keeps inexpensive low-resolution DPT stages and replaces the high-resolution blocks with an MLP and pixel shuffle. The RTX 5090 measurements below describe these exact implementations, resolutions, and enabled outputs—not a universal architecture-only ratio. VGGT-Ω paper
+6. Head-to-Head Benchmark: 4K UHD Video
+Both models were run on the exact same video, on the same GPU, with inference times measured using torch.cuda.synchronize() before and after each forward pass.
+1. Test Setup
+PropertyValue
+Video3840×2160 UHD 4K, H.264, 29.97 fps, 35.5 s, 1065 frames, 100.8 MB
+GPUNVIDIA RTX 5090 (Blackwell, sm_120, 32 GB VRAM, 33.669 GB as torch reports it in decimal GB)
+CUDA12.8 (cu128)
+PyTorchVGGT: 2.11.0+cu128 | VGGT-Ω: 2.8.0+cu128
+System134.8 GB RAM, 32 CPU cores, Linux 6.8.0
+2. How Each Model Handles 4K Input
+Important: 4K does not increase the model input tensor at these settings
+Both models downscale 4K before the network sees it. VGGT center-crops to 294×518 (~152K pixels/frame, ~777 patch tokens). VGGT-Ω scales to 384×688 (~264K pixels/frame, ~1,032 tokens) while preserving the 16:9 aspect ratio. A 1080p source can reach the same internal tensor dimensions, so 4K mainly increases decoding and resampling cost; compression and resampling can still change predictions slightly.
+VGGTVGGT-Ω
+Internal resolution294×518 (center-crop)384×688 (aspect-preserving)
+Pixels per frame152,292264,192
+Patch tokens per frame~777 (patch 14)~1,032 (patch 16)
+7. Inference Speed Comparison
+1. At 35 Frames (Shipping Workloads; Different Outputs)
+MetricVGGT full stack (mixed)VGGT full stack (bf16)VGGT-Ω camera + depth (mixed)VGGT-Ω camera + depth (bf16)
+Frames35353535
+Neural inference (s)1.3121.2571.2861.178
+Per-frame latency (s)0.0370.0360.0370.034
+Pixels processed per frame152K152K264K (+73%)264K (+73%)
+Heads runcamera_head, depth_head, point_head, track_headcamera_head, depth_head, point_head, track_headcamera_head, depth_headcamera_head, depth_head
+Peak GPU Memory (GB)13.4308.80710.6996.567
+The practical resource snapshot is easier to scan as a chart, but it is intentionally labeled as an asymmetric workload: VGGT also ran its point and track paths. Use the numbers for planning this exact workflow, not for a universal speed ranking.
+The headline finding
+The totals are close in this run (1.312 s for VGGT versus 1.286 s for VGGT-Ω), but the work is not identical: VGGT includes camera, depth, point, and track paths, whereas VGGT-Ω includes camera and depth at a 73% larger pixel grid. The measured memory values are similarly workload-specific. Casting backbone storage to bf16 reduced the measured footprint and kept this clip’s outputs close to the default result, but that self-agreement is not ground-truth accuracy. The later shared-harness section controls software and hardware settings while retaining this output asymmetry.
+2. Separate Low-Frame Scaling Runs (Not Head-to-Head)
+The original runs sampled different frame counts and enabled different output bundles, so pairing them as speedups would be misleading. The measurements are retained below as two workload observations, not as a matched comparison:
+ModelFramesInferencePer-frame latencyOutputs
+VGGT50.287 s57.5 msCamera, depth, point, track
+VGGT-Ω40.095 s23.6 msCamera, depth
+VGGT100.394 s39.4 msCamera, depth, point, track
+VGGT-Ω80.192 s24.0 msCamera, depth
+3. Where VGGT’s Time Goes: Per-Head Breakdown (35 Frames)
+ComponentTime (s)% of Total
+Aggregator (backbone)0.841364.1%
+Camera head0.00710.5%
+Depth head0.11188.5%
+Point head0.11168.5%
+Track head0.240618.3%
+Total1.312100%
+The track head is the key
+VGGT’s track head (0.2406 s) plus point head (0.1116 s) together cost 0.3522 s, time that VGGT-Ω simply doesn’t spend, because it has no point or track heads. At low frame counts this savings dominates; at high frame counts the quadratic attention on VGGT-Ω’s larger token count catches up, producing the convergence seen at 35 frames.
+8. GPU Memory, Scalability, and the bf16 Discovery
+1. Practical frame ceiling (32 GB)
+MetricVGGTVGGT(bf16 weights)VGGT-Ω (default)VGGT-Ω (bf16 weights)
+Practical frame ceiling (32 GB)177 frames189 frames280 frames331 frames
+Key takeaway
+With bf16 backbone weights, VGGT-Ω’s measured peak GPU memory in this harness drops from 10.699 GB to 6.567 GB. Its depth output on this clip differs from the default result by 0.22% on average and produced no observed NaNs; that is a numerical output-drift check, not a ground-truth quality test. The measured frame ceiling rises from about 280 to 331. In each model’s default storage configuration here, Ω measured lower memory, but enabled outputs and internal resolutions differ. Enable the storage optimization with model.aggregator.bfloat16() after loading weights, then validate on representative data.
+2. VGGT Frame-Count Scaling (294×518)
+FramesInference (s)ms/framefpsPeak GPU Memory (GB)
+50.28757.517.48.827
+100.39439.425.49.212
+200.71435.728.010.297
+401.52738.226.214.133
+3. VGGT-Ω Frame-Count Scaling (384×688)
+FramesInference (s)ms/framefpsPeak GPU Memory (GB)
+10.03635.828.06.830
+40.09523.642.48.203
+80.19224.041.78.633
+120.31326.138.38.834
+250.82733.130.29.863
+502.02940.624.611.998
+1006.09460.916.416.497
+15012.08580.612.421.172
+20019.69098.510.224.518
+VGGT-Ω hits the 32 GB limit at 280 frames (directly measured, not extrapolated); the table here runs to 200 frames, at 24.518 GB. Time grows super-linearly, from ~N¹·³ at low frame counts toward ~N¹·⁷ (the quadratic cross-frame attention) at high frame counts. Throughput peaks around 4 frames (~42 fps). One note on comparing the two tables above: 8.2 and 8.3 report GPU Memory totals (which include the ~2.5–3 GB CUDA context, pytorch’s reserved cache and driver allocation).
+4. The bf16 Precision Discovery
+An important finding from our benchmarking: VGGT-Ω already runs its backbone (79% of parameters) in bf16 via torch.autocast by default, so the compute precision was always matched with VGGT. Only the weight storage was fp32, keeping an unnecessary full-precision copy of weights that are immediately cast to bf16 for every MatMul.
+Converting the backbone weights to bf16 (one line: model.aggregator.bfloat16(), while keeping the camera/depth heads in fp32) produced the following resource savings and output drift on this clip:
+Metricfp32 weights (default)bf16 backbone weightsΔ
+Model Weights4.575 GB2.288 GB−49.98%
+Peak GPU Memory (35 frames)10.699 GB6.567 GB−38.62%
+Inference (35 frames)1.286 s1.178 s1.092× faster
+Depth-output drift vs default—mean absolute deviation 0.0021 model units; mean relative deviation 0.22%
+Verdict: Storing the backbone in bf16 cuts measured peak memory by more than a third while keeping this clip’s outputs close to the default pipeline: 98.8% of depth pixels remain within 1%. This measures numerical agreement, not accuracy against ground truth. Casting the full model produced below-0.3% mean relative depth-output deviation and below-0.06° mean camera-rotation output deviation, with no observed NaNs. Backbone-only bf16 is the conservative storage optimization; validate full-bf16 drift and downstream metrics on representative long trajectories and large scenes.
+9. Depth Outputs and Reconstruction Characteristics
+1. Depth Output Statistics (35 Frames)
+MetricVGGTVGGT-Ω
+Depth typefloat32float32
+Depth range (model-relative units)0.53 – 2.450.225 – 5.78
+Depth median (model-relative units)~0.88~0.63
+Depth mean (model-relative units)1.0741.088
+Raw confidence mean (not cross-model calibrated)4.27716.894
+Raw confidence max (not cross-model calibrated)12.49657.221
+Scene typepoint cloud + per-frame camera frustumspoint cloud + per-frame camera frustums
+These depths live in each model’s scene-normalized coordinate system, not meters, so the values do not establish metric scale or even support a direct cross-model depth comparison without alignment. Confidence outputs are model-specific scores rather than probabilities calibrated to one shared scale; 16.894 therefore cannot be read as greater certainty than 4.277. Use confidence to rank or filter predictions within the same model, ideally calibrated against ground-truth error on representative scenes.
+2. Reconstruction Output
+PropertyVGGTVGGT-Ω
+Frames3535
+Candidates (all pixels)35×294×518 = 5,330,22035×384×688 = 9,246,720
+After 50% confidence2,665,1104,623,360
+After cap1,500,000 (capped)1,500,000 (capped)
+Output file31 MB gltf32.05 MB gltf
+Inference time1.312s1.286s (default) / 1.178 s (bf16 wt)
+3. Integrating BA from COLMAP (VGGT Only, 12 Frames)
+ModeTime3D PointsReproj. ErrorNotes
+Feedforward22.9 s100,000 (capped)—conf_thres=1.5 (default 5.0 over-filters)
+With BA70.1 s29,548 (tracked)1.48 → 0.25 pxConverged in 11 iters (~1.5 s for BA solver)
+Section 9.3 pairs VGGT with COLMAP, the classical Structure-from-Motion pipeline, to see how much a refinement step sharpens VGGT’s feed-forward output. COLMAP relies on bundle adjustment (BA), the optimization that jointly nudges every camera pose and 3D point to minimize reprojection error, the pixel gap between where each 3D point projects back into an image and where its feature was actually observed. The slow part of classical SfM is solving this from nothing, but VGGT’s predicted cameras hand BA a strong pose initialization, so it mostly has to polish rather than solve from scratch, while LightGlue supplies the cross-frame feature tracks BA optimizes over.
+The payoff is in the table: BA cut reprojection error from 1.48 to 0.25 pixels (~5.9×) and converged in just 11 iterations, with the solver itself costing only ~1.5 s while most of the 70.1 s went to LightGlue feature tracking (~47 s) on this naturally SfM-friendly scene.
+Interpret this carefully: lower reprojection error proves better agreement with the tracked image measurements, not necessarily better global geometry. The feed-forward and BA point counts also describe different point sets. The VGGT-Ω paper documents “domed” bundle-adjusted reconstructions that retain low reprojection error, so use external geometry or held-out-view checks when shape accuracy matters. VGGT-Ω discussion and failure analysis
+10. The Visual Quality Trade-Off: An Honest Assessment
+In the Neuschwanstein and 4K renders below, VGGT produces a denser, smoother-looking point cloud under the chosen visualization settings. That is a useful visual observation, but it is not a ground-truth geometric-accuracy result.
+VGGT MIXED PRECISION
+VGGT OMEGA MIXED PRECISION
+BF16
+BF16
+One structural difference: VGGT exposes a dedicated DPT point-map head, while VGGT-Ω constructs points by unprojecting predicted depth through predicted cameras. A direct head can yield a visually smooth rendering, but smoothness is not proof of geometric accuracy. VGGT’s own paper reports that its depth-plus-camera unprojection is usually more accurate geometrically than its direct point-map output. VGGT paper, architecture and ablations
+Increasing max_points cannot add information beyond the predicted geometry, but this one clip does not isolate whether the visible gap comes from geometry, confidence filtering, sampling, or rendering. VGGT-Ω removes direct point and tracking heads at inference while retaining point and matching supervision during training, primarily to reduce training cost.
+11. Scaling Behavior: Power Laws
+VGGT-Ω’s central scientific contribution is demonstrating that feed-forward reconstruction scales predictably:
+AxisRangePoint Error (lower = better)
+Model size0.2B → 10B parameters0.107 → 0.046
+Data size~2K → ~2M sequences0.275 → 0.073
+Both curves follow approximately power-law trajectories; the paper is careful to say their shape suggests a power law rather than to assert one definitively. The 0.2B, 0.5B, and 10B variants belong to the study; only two 1B checkpoints are currently released. Our RTX 5090 frame ceilings describe the article’s chosen implementations and output bundles, not an output-matched architecture comparison. The August 18 notice concerns the released 1B rows in paper Tables 1 and 2, so those affected benchmark rows should not drive model selection while the investigation is open.
+12. Beyond Reconstruction: Registers
+VGGT-Ω’s register tokens, the 16 scene tokens per frame, carry cross-frame information in the 25% of layers where register attention replaces global attention (the other 75% stay full global attention). Without any explicit supervision, these tokens turn out to encode rich, near-semantic scene information.
+Robotics
+Frozen scene tokens concatenated with OpenVLA-OFT’s inputs improve LIBERO success rate from 97.1% to 98.5% across all task categories. No fine-tuning of VGGT-Ω needed.
+Language Alignment
+A learnable language token reading only the registers (never image patches) achieves 76.8% top-1 / 97.0% top-3 scene-to-text retrieval after just 10K iterations. Even zero-shot transfer to a text-only LLM embedding yields 47.5% top-1. This is the capability shipped in the released VGGT-Omega-1B-256-Text-Alignment checkpoint, the text-aligned model the FAQ refers to, enabled via VGGTOmega(enable_alignment=True).
+13. Quick Start: Running VGGT-Ω
+The official VGGT-Ω release ships two gated 1B checkpoints, a minimal inference API, and a public Gradio demo. Request checkpoint access on the official VGGT-Ω model page. The release uses the FAIR Noncommercial Research License, not CC-BY-NC-4.0; it permits only the uses defined as noncommercial research in that agreement. Review the full terms before use or redistribution. The focused snippets below follow the upstream README.
+Install
+```
+pip install -r requirements.txt
+pip install -e .
+```
+Run the Model
+A few lines of code load a checkpoint, preprocess the input images, and read back cameras, depth, and the register tokens:
+```
+import torch
+
+from vggt_omega.models import VGGTOmega
+from vggt_omega.utils.load_fn import load_and_preprocess_images
+from vggt_omega.utils.pose_enc import encoding_to_camera
+
+checkpoint_path = "path/to/vggt_omega_1b_512.pt"
+image_names = ["path/to/imageA.png", "path/to/imageB.png", "path/to/imageC.png"]
+
+model = VGGTOmega().to("cuda").eval()
+model.load_state_dict(torch.load(checkpoint_path, map_location="cpu"))
+
+images = load_and_preprocess_images(image_names, image_resolution=512).to("cuda")
+
+with torch.inference_mode():
+    predictions = model(images)
+
+extrinsics, intrinsics = encoding_to_camera(
+    predictions["pose_enc"],
+    predictions["images"].shape[-2:],
+)
+
+depth = predictions["depth"]
+depth_conf = predictions["depth_conf"]
+camera_and_register_tokens = predictions["camera_and_register_tokens"]
+camera_tokens = camera_and_register_tokens[:, :, :1]
+registers = camera_and_register_tokens[:, :, 1:]
+```
+For the text-aligned checkpoint, use VGGTOmega(enable_alignment=True) with image_resolution=256 and read predictions[“text_alignment_embedding”].
+Interactive Demo
+Install the demo dependencies:
+```
+pip install -r requirements_demo.txt
+```
+Launch the Gradio demo with a local checkpoint path:
+```
+python demo_gradio.py \
+    --checkpoint checkpoints/VGGT-Omega-1B-512/model.pt \
+    --image-resolution 512
+```
+The demo accepts uploaded images or a video, runs camera and depth inference, and visualizes the depth-unprojected point cloud and predicted cameras as a GLB scene.
+14. Controlled Shared-Harness Comparison (Different Output Bundles)
+This shared harness holds the 35 input frames, PyTorch/CUDA stack, GPU clocks, TF32/cuDNN settings, and timing protocol constant. It does not make the output workloads identical: VGGT’s forward total includes camera, depth, point, and tracking modules, while VGGT-Ω includes camera and depth. The totals compare each released output bundle, not a matched depth-and-camera task.
+What’s Held Constant—and What Is Not
+Held identical across all four runs: the same 4K source video and the same 35 uniformly-sampled frame PNGs (seed 0), a 50% confidence threshold, a 1.5M-point cap, depth-unprojection reconstruction, the glTF export, the timing protocol (1 warm-up + 3 timed + 1 captured pass), locked GPU clocks, and matched TF32/cuDNN flags, all on one RTX 5090 under torch 2.8.0+cu128.
+The models still differ in native input resolution (VGGT 294×518 at patch 14; VGGT-Ω 384×688 at patch 16), parameter count, learned weights, and output architecture: VGGT has camera, depth, point, and tracking modules, while VGGT-Ω has a camera module and one dense depth/confidence head. “Mixed” uses bf16 autocast in the aggregator with fp32 geometry heads; “bf16” casts the whole model, including the heads. These are controlled within-model precision comparisons and asymmetric cross-model workload measurements.
+Time
+MetricVGGT mixedVGGT bf16VGGT-Ω mixedVGGT-Ω bf16
+Forward total (s)1.3121.2571.2861.178
+— aggregator (backbone, s)0.84130.86691.18841.1249
+— camera head (s)0.00710.00310.00590.0020
+— depth / dense head (s)0.11180.07410.09130.0511
+— point head0.11160.0729N/AN/A
+— track head0.24060.2400N/AN/A
+Mean of the timed passes. bf16 speedup over each model’s own mixed baseline: VGGT 1.04×, VGGT-Ω 1.09×. The aggregator barely moves (it already runs bf16 under autocast) so the gain comes from the heads (camera head ~2.3–3.0×, depth/dense head ~1.5–1.8× faster in bf16).
+Output Drift (Precision Robustness)
+Metric (bf16 vs that model’s fp32-head reference)VGGTVGGT-Ω
+Camera-rotation output deviation, mean (°)0.04940.0579
+Camera-rotation output deviation, max (°)0.19380.2374
+Camera-translation output deviation, L2 mean0.0010.00052
+Depth relative output deviation, mean (%)0.2200.232
+Depth relative output deviation, median (%)0.1480.159
+Depth-output MAE0.002760.00290
+Point drift, mean (% of scene extent)0.1940.128
+Point drift, p95 (world units)0.01130.0127
+This measures how far bf16 deviates from each model’s own fp32-head output, precision robustness, not absolute accuracy. Without ground-truth geometry for this clip, absolute cross-architecture accuracy can’t be graded, which is why the figures are framed per-architecture.
+Bottom line
+bf16 reduced measured peak GPU memory by about 34–39%, with approximately 0.2–0.3% mean relative depth-output deviation and below-0.06° mean camera-rotation output deviation from each model’s own mixed-precision result on this clip. The rendered glTFs look very similar, but no ground-truth geometry was used.
+VGGT-Ω has the slower backbone here (1.19 s aggregator vs VGGT’s 0.84 s), because it processes a higher-resolution grid (688 vs 518 wide). The higher resolution makes the backbone slower without using more memory: VGGT-Ω has fewer parameters and a single output head, so its dense head is faster than VGGT’s depth head, and in bf16 it has the smallest footprint of the four (6.567 GB Memory).
+Speedup is modest (1.04–1.09×) because the aggregator dominates the forward pass and already ran bf16 in the mixed baseline; the precision change mainly accelerates the heads (~1.5–2×). The lower GPU utilization in the bf16 runs suggests that this measured path was not fully compute-bound.
+Important workload note: the timing table includes VGGT’s point and track modules, as its own component rows show. It cannot establish which model is faster when both are restricted to depth and cameras; that requires a separate rerun with VGGT’s point and track paths disabled. The within-model mixed-versus-bf16 comparisons remain matched.
+15. Practical Recommendations
+For VGGT Users
+Input aspect ratio matters more than source resolution. This 16:9 4K clip costs less per frame (~777 tokens) than a 1:1 portrait clip (~1369 tokens). Budget frames accordingly.
+Use conf_thres ~1.5 for square-padded clips, the default 5.0 over-filters because padding lowers depth confidence.
+Frame ceiling on 32 GB: ~177 for 16:9, ~85 for square crops.
+COLMAP BA is fast on SfM-friendly scenes (11 iters, 0.25 px error) but can hit iteration caps on fast-motion vertical shorts.
+For VGGT-Ω Users
+Consider bf16 backbone storage on BF16-capable GPUs. Validate output drift and downstream metrics on your own scenes.
+Don’t pay for 4K unless the surrounding pipeline needs it. At image_resolution=512, this 4K source becomes a 384×688 tensor. A 1080p source reaches the same tensor dimensions and decodes faster, although resampling and compression can still change predictions slightly.
+Sweet spot is ≤ ~50 frames for interactive use (≤ 2 s). Use more for coverage, but note the super-linear time growth.
+For large clips, use overlapping chunks (for example, ≤100 frames per segment) and keep the model resident. Independent chunks use different first-camera coordinate frames and may have different scales, so estimate an SE(3) or Sim(3) alignment from shared frames or correspondences before fusion.
+16. Conclusion
+VGGT established that one transformer can provide a strong feed-forward initialization for cameras and scene geometry. VGGT-Ω makes that design cheaper to train at larger scales, reduces the released inference output bundle, and learns compact register features. Neither model eliminates the need for careful validation, scale alignment, or classical refinement in every application.
+Our 35-frame RTX 5090 snapshot is useful for engineering, not a universal model ranking. The shared harness controls frames, software, and hardware, but VGGT processes a smaller grid and also runs point and tracking modules; VGGT-Ω processes more pixels and stops at camera and depth. The similar totals and lower measured Ω memory therefore describe these shipping workloads, not a matched-output contest.
+Storing the backbone weights in bf16 substantially reduced measured memory and produced small output drift from mixed precision on this tested clip; because no ground truth was used, this is not an absolute quality result. The low-frame runs use different frame counts and outputs, and this article does not measure a depth-and-camera-only cross-model comparison. Treat the observed frame ceilings as planning numbers for this exact setup.
+Visually, VGGT produced the denser-looking cloud in this clip; without ground truth, that does not establish cleaner or more accurate geometry. The Ω paper reports strong static- and dynamic-scene benchmarks, but the authors now warn that its released 1B rows in Tables 1 and 2 may be inflated. The headline 77% Sintel improvement belongs to the paper’s 10B model, which is not released. Today’s defensible choice is conditional: use VGGT when direct point maps, tracks, mature COLMAP export, or its separately licensed commercial checkpoint matter; evaluate VGGT-Ω for noncommercial research involving camera/depth inference on moving content, lower measured memory in this workflow, or register features—but do not choose the released 1B model from the affected benchmark rows alone.
+17. References
+VGGT paper: Wang et al., “VGGT: Visual Geometry Grounded Transformer,” CVPR 2025 (Best Paper Award).
+VGGT-Ω paper: Wang et al., “VGGT-Ω,” CVPR 2026 (oral; Best Paper Finalist), arXiv:2605.15195.
+VGGT-Ω project page and benchmark notice: official project page.
+VGGT source and current release notes: official repository.
+VGGT-Ω source: official repository.
+VGGT-Ω interactive demo: official Hugging Face Space.
+VGGT-Ω checkpoints and license: official gated model page; FAIR Noncommercial Research License v1.
+COLMAP pipeline figure: official COLMAP tutorial and BSD-3-Clause license.
+VGGT teaser media: official VGGT project website, adapted under CC BY-SA 4.0.
+VGGT-Ω Fight demo media: Wang et al., official project demonstration materials. This article uses a derived comparison for noncommercial education under the FAIR Noncommercial Research License v1; further redistribution and derivatives remain subject to that agreement.
+Hardware: NVIDIA RTX 5090 (sm_120), CUDA 12.8, 32 GB (33.669 GB in torch’s decimal reporting). Driver 595.71.05.
+From idea to working model to real-time deployment
+Big Vision takes computer vision projects through the full journey, not just the easy parts.
+Satya Mallick
+Founder - Big Vision & LearnOpenCV
+Talk to our Team
+18. Frequently Asked Questions
+What is VGGT?
+A 1.257B-parameter feed-forward 3D reconstruction model (CVPR 2025) that predicts cameras, depth, point maps, and tracks from multiple images in one forward pass.
+What is VGGT-Ω?
+The scaled successor (CVPR 2026 oral) uses about 30% of VGGT’s training memory, studies larger data and model scales, introduces register attention, and estimates cameras and per-frame depth in static and dynamic sequences. It does not output explicit motion or a 4D scene.
+Which model should I use?
+Choose conditionally. VGGT is the practical choice for direct point maps, tracks, mature COLMAP export, or its separately licensed commercial checkpoint. Evaluate VGGT-Ω for noncommercial research on camera/depth inference with moving content or register features, but do not rely on the affected released-1B benchmark rows while the authors’ investigation remains open.
+Do they handle dynamic scenes?
+VGGT is primarily a static-scene reconstructor. VGGT-Ω estimates cameras and per-frame depth on static and dynamic sequences without an explicit motion head; it does not output motion masks, object trajectories, scene flow, or a 4D scene.
+What GPU do I need?
+Both run on consumer GPUs. At 35 frames: VGGT uses ~13.4 GB peak; VGGT-Ω uses ~10.7 GB default or ~6.6 GB with bf16 backbone weights. A 12 GB GPU handles VGGT-Ω (bf16) at 35 frames (~6.6 GB GPU Memory); VGGT hits ~13.4 GB at 35 frames, so a 16 GB card fits it and a 24 GB card is comfortable. For RTX 5090, PyTorch ≥ 2.7 with cu128 is required.
+Why does VGGT’s point cloud look better?
+VGGT produced a denser-looking cloud in these renders and exposes a direct point-map head, while VGGT-Ω unprojects depth and cameras. This visual difference is not a ground-truth accuracy result; VGGT’s own paper reports its depth-plus-camera construction as more accurate than its direct point-map branch.
+Does 4K input help?
+Not in tensor dimensions at these settings. Both models downscale first (VGGT: 294×518; VGGT-Ω: 384×688 at image_resolution=512), so 1080p can save decode time. Resampling and compression may still cause small prediction changes, so the outputs are not guaranteed to be identical.
+Can I use VGGT-Ω’s registers for my own tasks?
+Yes. Attach a task-specific learnable token to the registers and decode it. The robotics result requires no fine-tuning of the reconstruction model (the scene tokens are frozen). The language-alignment result is different: the VLM is frozen but VGGT-Ω itself is fine-tuned end-to-end at a low learning rate (1e-5), rather than kept fixed as in the robotics experiment.
+Was This Article Helpful?
+Post Views: 303
+Subscribe & Download Code
+If you liked this article and would like to download code (C++ and Python) and example images used in this post, please click here. In our newsletter, we share Computer Vision and AI tutorials and examples written in C++/Python, and Computer Vision and Machine Learning algorithms and news.
+Download Example Code
+PrevPreviousMiniCPM-o 4.5: A 9B Model That Can See, Hear, and Speak at the Same Time
+NextHow 10x AI Engineers Train Models for Production: Lessons from PINTO’s Face Alignment ProjectNext
+How to Master Qwen3.8-27B for Real Computer Vision Tasks
+Run Qwen3.8-27B, an open vision-language model, on real computer vision tasks: detection, inspection, video, OCR
+Train RF-DETR for Instance Segmentation with GPT-6 Astra
+Before a flight, I left Astra a short prompt and a signed-in Roboflow account. It
+How 10x AI Engineers Train Models for Production: Lessons from PINTO’s Face Alignment Project
+Learn a production model training playbook from PINTO’s face alignment project: reframe the task, engineer
+Satya Mallick, Ph.D.
+Founder - Big Vision & LearnOpenCV
+Are you struggling with your Computer Vision Product Development?
+Helping startups and enterprises build and deploy scalable solutions that work in the real world.
+Schedule a Call
+Table of Contents
+Was This Article Helpful?
+Read Next
+3D Computer Vision3D ReconstructionSegmentationSpatialAI-DepthVideo Analysis
+Adnan Shaikh
+July 18, 2026
+Decoding Virat Kohli’s Flick Shot: AI-Based 3D Motion Reconstruction
+Reconstruct the 3D swing plane of Virat Kohli's flick shot from a single 2D video with off-the-shelf vision models. No…
+Object DetectionOpenCV 5OpenCV DNNYOLO
+Sudip Chakrabarty
+July 9, 2026
+How to Run Object Detection with OpenCV 5
+Learn about the new OpenCV 5 and how to use its DNN engine to run object detection models on the…
+Computer VisionObject DetectionYOLO
+Sudip Chakrabarty
+June 18, 2026
+How to Fine-Tune YOLO26 for Safety Gear and Sign Language Detection
+Learn how to fine-tune YOLO26 on your own data. We build a construction PPE safety detector and a sign-language reader…
+Subscribe to our Newsletter
+Subscribe to our email newsletter to get the latest posts delivered right to your email.
+Click here to download the source code to this post
+Subscribe to receive the download link, receive updates, and be notified of bug fixes
+Which email should I send you the download link?
+We hate SPAM and promise to keep your email address safe.
+Get Started with OpenCV
+FREE OpenCV Crash Course
+Getting Started Guides
+Installation Packages
+C++ And Python Examples
+Newsletter Insights
+We hate SPAM and promise to keep your email address safe.
+Subscribe To Receive
+FREE OpenCV Crash Course
+Getting Started Guides
+Installation Packages
+C++ And Python Examples
+Newsletter Insights
+We hate SPAM and promise to keep your email address safe.​
+We hate SPAM and promise to keep your email address safe.
+Consent Preferences

@@ -1,0 +1,2235 @@
+Déjà View: Looping Transformers for Multi-View 3D
+Reconstruction
+arXiv:2605.30215v3 [cs.CV] 1 Dec 2026
+Alessandro Burzio*1,2 Tobias Fischer*1,4 Sven Elflein1,3 Qunjie Zhou1
+Riccardo de Lutio1 Jiawei Ren1 Jiahui Huang1 Shengyu Huang1
+Marc Pollefeys4 Laura Leal-Taixé1 Zan Gojcic†1 Haithem Turki†1
+1
+NVIDIA 2 University of Modena and Reggio Emilia, AImageLab
+3
+University of Toronto, Vector Institute 4 ETH Zürich
+*Equal contribution † Equal supervision
+…
+k=2
+k=4
+k=8
+k = 16
+Camera error
+Figure 1: DéjàView. Given multiple input views (top-left), DéjàView reconstructs camera poses and
+consistent depth by repeatedly applying the same transformer block, with the number of refinement
+steps K exposed as an inference-time compute knob. Decoding the intermediate state of a single
+K=16 forward pass at iterations k ∈ {2, 4, 8, 16} shows progressively sharper geometry and more
+accurate camera poses (right; frustums are colored by per-camera error). Across five benchmarks
+(bottom-left), DéjàView matches or surpasses much larger feed-forward baselines at a small fraction
+of their parameter count (dot area).
+Abstract
+Recent feed-forward 3D reconstruction transformers have scaled to over a billion
+parameters, following the broader trend of increasing model capacity in computer
+vision. Yet emerging evidence suggests that contiguous transformer layers often
+behave like repeated applications of similar operations [Jacobs et al., 2026], and
+multi-view reconstruction transformers refine their predictions progressively across
+decoder depth [Starý et al., 2025]. We posit that model depth partially buys
+iteration, paid for inefficiently in unique parameters, and instead make that iteration
+40th Conference on Neural Information Processing Systems (NeurIPS 2026).
+explicit in architecture. Our model, DéjàView, applies a single looped transformer
+block recurrently to per-view features for K refinement steps. Trained once, it
+exposes K as an inference-time compute knob within its trained range, matching or
+outperforming substantially larger feed-forward baselines across five reconstruction
+benchmarks spanning indoor, outdoor, object-centric, and driving scenes, while
+using a fraction of their parameters and comparable or lower compute. Importantly,
+the same looped block formulation outperforms an otherwise identical variant
+with independent per-step parameters under matched training data and compute,
+suggesting that explicit iteration is not merely a compute-efficient substitute for
+capacity but a stronger inductive bias for multi-view 3D reconstruction. We release
+code and model at https://research.nvidia.com/labs/dvl/projects/dvlt/.
+1
+Introduction
+Recovering 3D structure from images has traditionally relied on a Structure-from-Motion (SfM)
+pipeline [Schönberger and Frahm, 2016, Pan et al., 2024]. These systems decompose reconstruction
+into feature extraction and matching, pose estimation, triangulation, and global bundle adjustment,
+yielding an inherently iterative process that alternates between registering new views and re-adjusting
+previous estimates.
+More recently, feed-forward methods [Wang et al., 2024, Leroy et al., 2024, Wang et al., 2025, Lin
+et al., 2025, Wang et al., 2025b, Keetha et al., 2026, Wang et al., 2026] have replaced this pipeline
+with an end-to-end transformer that regresses 3D geometry from images in a single forward pass.
+Their gains, in line with the broader trend in computer vision [Dosovitskiy et al., 2021, Zhai et al.,
+2022, Radford et al., 2021, Oquab et al., 2024, Kirillov et al., 2023], have largely been driven by
+scaling model capacity through backbone depth and width [Lin et al., 2025].
+Yet iteration may not have disappeared at all — it may simply have been absorbed into network depth.
+Jacobs et al. [2026] show that for some applications the L layers of a Vision Transformer (ViT) can
+be replaced with K ≪ L recurrent applications of a looped block with little loss in accuracy. Starý
+et al. [2025] further probe the decoder of DUSt3R [Wang et al., 2024] layer-by-layer and find that
+its pointmap predictions are themselves iteratively refined across depth, despite the layers being
+independently parameterized.
+Together, these observations suggest that part of the benefit of depth in modern reconstruction transformers arises from implicit iterative refinement, at the cost of redundant layer-specific parameters.
+We therefore make this iterative process explicit in the architecture, rather than relying on model
+depth to realize it implicitly. Starting from per-view DINOv2 [Oquab et al., 2024] features, we
+apply a single looped transformer block recurrently for K refinement steps. By sampling K from
+[Kmin , Kmax ] during training, a single checkpoint exposes K as an inference-time compute knob
+without retraining. Analyzing the trained recurrence reveals that it does not converge to a fixed point.
+Instead, each step progressively aligns the state’s direction toward its endpoint, a regime we call
+directional refinement.
+The resulting model, DéjàView, matches or surpasses much larger feed-forward baselines across
+five reconstruction benchmarks spanning indoor, outdoor, object-centric, and driving scenes, at a
+small fraction of their parameters and comparable or lower compute. Importantly, we show that our
+looping formulation with shared weights significantly outperforms an otherwise identical variant with
+independent per-step parameters under the same training data and compute budget. We take this as
+evidence that iterative refinement with shared weights is a viable alternative to parameter scaling for
+3D reconstruction.
+We summarize our contributions as follows:
+• DéjàView, a looping transformer for multi-view 3D reconstruction that applies a single
+shared block recurrently to a DINOv2-initialized state, with each step conditioned on a
+continuous time interval.
+• Evidence that weight sharing improves reconstruction under matched training data and
+compute, together with analyses of directional refinement and increasingly accurate correspondence search across iterations.
+2
+• A single checkpoint that serves multiple inference budgets at near-specialist quality within
+the trained range, while achieving strong reconstruction results across five benchmarks with
+substantially fewer parameters than the evaluated baselines.
+2
+Related Work
+Our work draws on several lines of research spanning 3D reconstruction, iterative refinement for
+geometry estimation, and weight-tied network design.
+Multi-view 3D reconstruction. Classical Structure-from-Motion [Schönberger and Frahm, 2016,
+Pan et al., 2024] recovers geometry through feature matching, pose estimation, and bundle adjustment,
+but is brittle on in-the-wild scenes with weak texture or dynamic content. Learning-based methods
+have progressively replaced individual stages of this pipeline, from multi-view stereo [Yao et al.,
+2018] to fully end-to-end systems. DUSt3R [Wang et al., 2024] and MASt3R [Leroy et al., 2024]
+regress pairwise pointmaps from a CroCo-pretrained [Weinzaepfel et al., 2022] backbone, while
+VGGT [Wang et al., 2025] and concurrent methods [Wang et al., 2025b, Lin et al., 2025, Keetha
+et al., 2026, Wang et al., 2026] process all views jointly through a DINOv2 [Oquab et al., 2024]based transformer, with extensions to incremental capture [Wang and Agapito, 2025, Wang* et al.,
+2025], large view counts [Yang et al., 2025, Elflein et al., 2026], pose-free Gaussian splatting [Ye
+et al., 2025], multiple dense geometric quantities [Fang et al., 2026] and dynamic scenes [Zhang
+et al., 2025, Sucar et al., 2026, Luo et al., 2026]. The joint multi-view baselines we evaluate use
+independently parameterized transformer layers with a fixed inference depth. We instead frame
+multi-view reconstruction as iterative refinement, matching the quality of these deeper feed-forward
+networks at a fraction of the parameter count while exposing the number of refinement steps as an
+inference-time compute knob.
+Iterative refinement. RAFT [Teed and Deng, 2020] introduced GRU-based iterative refinement of
+a per-pixel flow field, an idiom since broadly applied to stereo matching [Lipson et al., 2021], visual
+SLAM [Teed and Deng, 2021, Huang et al., 2025], and multi-view stereo [Wang et al., 2022]: in each
+case, a lightweight recurrent updater iteratively refines geometry on top of a fixed feature backbone.
+iLRM [Kang et al., 2026] extends iterative refinement to feed-forward 3D Gaussian splatting by
+treating successive (unshared) transformer layers as optimization steps over a scene representation
+decoupled from the input views. Unlike RAFT-style designs, where a lightweight recurrent updater
+iterates on a precomputed correspondence volume from a fixed feature backbone, our recurrence
+interleaves cross-view reasoning and refinement: each step is a full transformer block with frame and
+global attention, applied to per-view tokens initialized from a DINOv2 patch encoder. Cross-view
+reasoning and refinement therefore occur within the same repeated computation, rather than being
+assigned to separate stages. Unlike iLRM, the block is shared across all K steps and refines the
+per-view tokens themselves rather than a decoupled scene state.
+LightGlue [Lindenberger et al., 2023] also varies inference compute for image matching, adapting
+computation to the difficulty of an image pair. Our model instead exposes a user-selected reconstruction budget: we choose the number of applications of a shared block and recompute its time schedule,
+rather than choosing when to halt based on matching confidence.
+Weight-tied transformers. Applying a shared transformer block repeatedly across depth dates
+back to Universal Transformers [Dehghani et al., 2019], which paired weight tying with adaptive
+halting [Graves, 2017], and ALBERT [Lan et al., 2020], which showed that cross-layer parameter
+sharing yields competitive language models at a fraction of the parameters. Follow-ups have explored
+weight-tied recurrence in language modeling [Hutchins et al., 2022, Yang et al., 2024, Saunshi
+et al., 2025, Geiping et al., 2025] and learned-iteration in algorithmic tasks where networks trained
+for K steps extrapolate to K ′ > K at test time [Schwarzschild et al., 2021, Bansal et al., 2022].
+RAPTOR [Jacobs et al., 2026] showed that trained Vision Transformers admit an analogous structure:
+the layers can be faithfully approximated by a much smaller set of looped blocks, fit via post-hoc
+distillation against the original network. We adopt RAPTOR’s gated block design but apply it
+differently. Rather than distilling a pretrained network into a looped form, we train a single shared
+block end-to-end on a 3D reconstruction task loss, with no teacher network and no distillation targets,
+and surpass an otherwise identical decoupled-parameters variant (Table 4) under matched training
+data and compute.
+3
+Looped
+Transformer Block
+Cam
+Head
+Rays
+Head
+Depth
+Head
+Decoder
+transformer
+Global attn
+DinoV2
++
+Special tokens
+Frame attn
+…
+Decoder
+transformer
+×K
+RGB Input
+Figure 2: Method overview. V input images are encoded by a shared DINOv2 [Oquab et al., 2024]
+backbone. A single looped transformer block with frame-wise and global attention sub-blocks is then
+applied recurrently to the resulting tokens for K steps, with K sampled per batch from [Kmin , Kmax ]
+during training. Two heads decode the final tokens into per-view depth and ray predictions.
+3
+Method
+3.1
+Problem setup
+Given a set of V input images {Ii }Vi=1 with Ii ∈ RH×W ×3 , our goal is to recover the underlying
+3D scene geometry, expressed in the coordinate frame of the first view. We adopt a depth-ray
+representation: for each image Ii , the model predicts a per-pixel depth map Di ∈ RH×W and
+a dense ray map Ri ∈ RH×W ×6 . Each pixel of the ray map encodes a 3D origin Ro ∈ R3
+and an unnormalized direction Rd ∈ R3 , so that a 3D point in world coordinates is obtained as
+X = Ro + D(u, v) · Rd . Per-view camera-to-world rotations Ri ∈ SO(3), translations ti ∈ R3 , and
+intrinsic matrices Ki ∈ R3×3 are recovered from the predicted ray maps following Lin et al. [2025].
+3.2
+Hypothesis
+Two recent analyses motivate our approach. First, Jacobs et al. [2026] show via post-hoc distillation
+that the L layers of a trained ViT can be accurately approximated by a few looped blocks. Second,
+Starý et al. [2025] probe DUSt3R [Wang et al., 2024] layer by layer and show that its predicted
+pointmaps progressively refine across decoder depth, revealing iterative refinement of geometry
+inside multi-view transformers even though their layers do not share weights.
+We hypothesize that this structure can be made explicit by applying a looped block to an evolving
+state, and that the resulting recurrence performs directional refinement of the state, where the direction
+of zk converges to the endpoint direction over the trained step range (Sections 3.4 and 4.2). In contrast
+to task-space iterative refinement methods such as RAFT [Teed and Deng, 2020, Lipson et al., 2021],
+which decode after every step and apply a sequence loss on the output, we refine an internal state with
+a looped block and supervise only at the final step. This avoids running the decoder and computing a
+loss at every intermediate step, sparing (K−1) decoder forward and backward passes per training
+iteration.
+We model the recurrence as a time-conditioned discrete update over the partition 0 = t0 < t1 <
+· · · < tK = 1 of the unit interval:
+\z _{k+1} = f_\theta (\z _k,\, t_k,\, t_{k+1})\,, \label {eq:discrete_recurrence}
+(1)
+where fθ is a looped block conditioned on the continuous time interval (tk , tk+1 ). Conditioning on
+continuous time, rather than on a discrete step index as in prior weight-tied transformers [Dehghani
+et al., 2019], decouples the block from any specific value of K and lets a single set of weights cover
+a range of step counts at inference. Section 3.4 instantiates fθ as a shared transformer block with
+frame and global attention.
+4
+(a) Task quality across recurrent iterations. Decoding the residual stream zk at every iteration k ∈ {1, . . . , 16}
+yields monotone improvement of pose and pointmap metrics across the trained step range.
+Cosine Similarity
+Relative Update Norm
+Feature Norm
+5500
+0.90
+0.25
+5000
+0.20
+4500
+0.85
+0.80
+0.75
+0.15
+0.70
+0.10
+z2
+0.95
+0.30
+z/z
+cos(zk, z16)
+1.00
+4000
+3500
+0.65
+2
+4
+6
+8
+10
+Iteration
+12
+14
+16
+2
+4
+6
+8
+10
+Iteration
+12
+14
+16
+2
+4
+6
+8
+10
+Iteration
+12
+14
+16
+(b) Residual-stream convergence. Left: cosine similarity between zk and the final z16 . Middle: relative update
+norm ∥∆zk ∥/∥zk ∥. Right: feature norm ∥zk ∥2 .
+Figure 3: Iterative refinement of the residual stream. Per-iteration analysis of DéjàView’s recurrent
+block, averaged across the five benchmarks of Tables 1 and 2. Task quality improves monotonically
+with the iteration count (top). The recurrence does not contract to a fixed point in feature space (the
+state norm grows) but its direction stabilizes, with cosine similarity to the final state approaching 1
+and the relative update norm decaying by roughly 5× (bottom). These are empirical signatures over
+the observed rollout, rather than a guarantee of convergence beyond the trained range.
+3.3
+Architecture
+Patch encoder and tokens. We initialize the per-view state z0 from a pretrained DINOv2 [Oquab
+W
+et al., 2024] encoder, which maps each input image to an H
+P × P grid of patch tokens. We prepend a
+per-view copy of R learnable register tokens [Darcet et al., 2024] and of a learnable camera token to
+each view’s token sequence, with the underlying parameters tied across views. The camera token
+uses two parameter sets: one for the reference (first) view, and one tied across all other views. We
+encode patch positions with 2D rotary position embeddings [Heo et al., 2024] and assign special
+tokens a sentinel position outside the patch grid. We then apply a looped transformer block K times
+to z0 , with K randomly sampled per training batch (Section 3.4), yielding the final state zK passed
+to the decoder heads.
+Decoder heads. We pass zK through two parallel decoder branches, each comprising a shallow
+transformer followed by an output head. Each decoder transformer uses the same pre-norm Attn +
+MLP block design as the shared recurrent block (Section 3.4), but without LayerScale. The ray
+decoder uses a linear pixel-shuffle head to produce the per-pixel ray map Rθ ∈ RH×W ×6 . The depth
+decoder uses a convolutional depth head following Wang et al. [2025a] to avoid block artifacts at
+patch boundaries (Section D.1), and produces the depth map Dθ ∈ RH×W and a depth confidence
+map cD ∈ RH×W . Following Lin et al. [2025], we additionally include a camera MLP head that
+decodes a tuple cθ = (tθ , qθ , fθ ) ∈ R3 × S3 × R2 , comprising translation, unit rotation quaternion,
+and field of view, from the per-view camera tokens at the output of the ray decoder (Section 3.5). It
+provides a faster alternative to the rays-derived recovery of Section 3.1, which remains our default at
+inference. We obtain world points analytically as Xθ = Roθ + Dθ · Rdθ .
+3.4
+Looped Block
+Block design. The looped block consists of two attention sub-blocks applied in sequence, following
+the alternating frame/global design of VGGT [Wang et al., 2025]. The first is a frame attention that
+processes each view independently with 2D rotary position embeddings. The second is a global
+5
+attention that operates over the joint sequence of all tokens across all views. Each sub-block uses a
+standard pre-norm Attn + MLP design with LayerScale [Touvron et al., 2021].
+We condition the block on the time interval (tk , tk+1 ).
+(sattn , smlp , sout ) control the block update:
+Three channel-wise scale vectors
+\begin {aligned} & \z ' && = \z _k + \mathbf {s}_\text {attn} \odot \text {LS}_1(\text {Attn}(\text {LN}_1(\z _k)))\,, \\ & \z '' && = \z ' + \mathbf {s}_\text {mlp} \odot \text {LS}_2(\text {MLP}(\text {LN}_2(\z ')))\,, \\ & \z _{k+1} && = \mathbf {s}_\text {out} \odot \z ''\,, \end {aligned} \label {eq:gated_block}
+(2)
+where LN is layer normalization, LS is LayerScale, and ⊙ is channel-wise multiplication broadcast
+over the sequence dimension. We compute the scales via a zero-initialized MLP such that s =
+1 + MLP(γ(tk , tk+1 )), where γ concatenates the sinusoidal embeddings of tk and tk+1 . We ablate
+simpler variants of this block (no sout , no time conditioning, and untied per-step blocks) in Section 4.2.
+Variable step count. We train a single set of weights to serve as a K-elastic family: the same block
+supports a range of step counts K at inference, exposed as a compute knob. Specifically, we sample
+K ∼ Beta(α, β) per batch, scaled and rounded into [Kmin , Kmax ], and apply the block K times along
+the uniform partition 0 = t0 < t1 < · · · < tK = 1 with tk = k/K, where the application from zk
+to zk+1 is conditioned on the interval (tk , tk+1 ). At inference, we choose Kinf and recompute the
+uniform grid tk = k/Kinf , then execute the full schedule; varying Kinf trades compute for accuracy
+within the trained range [Kmin , Kmax ], with degradation observed when Kinf is pushed substantially
+outside it (Section 4.2, Section C.4).
+Directional refinement. Unlike deep equilibrium networks [Bai et al., 2019], our recurrence does
+not converge to a fixed point in feature space. Instead, after a short initial contraction, the state norm
+∥zk ∥ continues to grow over the observed rollout. However, two empirical signatures characterize its
+dynamics within the trained step range (Figure 3). First, cos(zk , zK ) rises monotonically toward 1
+as k → K, which means that each step moves the state closer in direction to the endpoint. Second,
+the relative update magnitude ∥∆zk ∥/∥zk ∥ decays from ∼ 0.5 at the first step to ∼ 0.1 at the last,
+indicating smaller updates relative to the current state norm. We refer to this observed combination
+of increasing directional alignment and decreasing relative updates as directional refinement. The
+improvement in decoded geometry is measured separately in Figure 3; these finite-rollout observations
+do not establish fixed-point convergence or guarantee improvement beyond the trained range.
+3.5
+Training
+Losses. We supervise the model directly on the predicted geometry with five complementary loss
+terms covering depth, rays, world points, and camera parameters. Following DUSt3R [Wang et al.,
+2024], predictions and ground truth are independently normalized prior to loss computation: given
+valid 3D points {Xj }j∈Ω , we define the inverse normalization scale
+s = \left (\frac {1}{|\Omega |} \sum _{j \in \Omega } \lVert \mathbf {X}_j \rVert _2\right )^{\!-1}\,, \label {eq:normalization_scale}
+(3)
+computed separately for the predicted (ŝ) and ground-truth (s̄) point clouds. The per-sample training
+loss is then:
+\begin {split} \loss ={} & \lVert \hat {s}\,\depthmap _\theta - \bar {s}\,\depthmap \rVert _2 + \loss _\text {grad}(\hat {s}\,\depthmap _\theta , \bar {s}\,\depthmap ) + \lVert \hat {s}\,\raymap _\theta - \bar {s}\,\raymap \rVert _1 \\ & + \lVert \hat {s}\,\mathbf {X}_\theta - \bar {s}\,\mathbf {X} \rVert _2 + \loss _\text {cam}(\mathbf {c}_\theta , \mathbf {c})\,, \end {split} \label {eq:total_loss}
+(4)
+where Xθ = Roθ + Dθ · Rdθ is the analytically derived predicted point cloud, Lgrad is a multi-scale ℓ1
+loss on horizontal and vertical depth gradients [Hu et al., 2019, Lin et al., 2025], and Lcam decomposes
+into separately weighted ℓ1 terms on the translation, rotation, and field-of-view components of cθ .
+The pointmap term ties the depth and ray heads through a joint geometric signal.
+Optimization. Training proceeds in two stages. The first stage trains the model end-to-end with all
+loss terms, using plain ℓ2 regression on the depth and pointmap terms and a linear pixel-shuffle depth
+head. The second stage swaps in the convolutional depth head described in Section 3.3 and finetunes
+the depth decoder while freezing all other parameters. The ray and camera losses are disabled in
+the second stage. The depth term applies DUSt3R-style confidence weighting [Wang et al., 2024],
+Lunc (c, a, b) = c∥a − b∥2 − λc log c, parameterized by the predicted per-pixel uncertainty cD , while
+the pointmap term remains plain ℓ2 on the analytically derived points.
+6
+Table 1: Pointmap accuracy. Relative ℓ2 distance (Rel. L2 ↓) and inlier ratio (IR ↑) on the global
+pointmap after a Sim(3) alignment to the ground truth, across five benchmarks. The best , second ,
+and third ranked results are highlighted. VGGT-Ω [Wang et al., 2026] is concurrent work, reported
+here for completeness.
+DTU
+Method
+ETH3D
+7-Scenes
+ScanNet++
+nuScenes
+Rel. L2
+IR
+Rel. L2
+IR
+Rel. L2
+IR
+Rel. L2
+IR
+Rel. L2
+IR
+MASt3R [Leroy et al., 2024]
+MASt3R-SfM [Duisterhof et al., 2024]
+MapAnything [Keetha et al., 2026]
+Pi3 [Wang et al., 2025b]
+VGGT [Wang et al., 2025]
+VGGT-Ω-1B [Wang et al., 2026]
+DA3-L [Lin et al., 2025]
+DA3-G [Lin et al., 2025]
+0.011
+0.009
+0.014
+0.009
+0.010
+0.009
+0.010
+0.010
+94.9
+96.9
+95.2
+97.3
+95.8
+97.2
+97.1
+97.1
+0.340
+0.095
+0.227
+0.034
+0.053
+0.024
+0.211
+0.129
+29.1
+54.1
+40.6
+66.8
+52.6
+78.6
+49.9
+64.7
+0.076
+0.051
+0.044
+0.032
+0.042
+0.039
+0.039
+0.037
+41.7
+64.7
+67.9
+77.8
+70.8
+65.3
+69.6
+71.1
+0.251
+0.042
+0.019
+0.014
+0.034
+0.032
+0.051
+0.041
+14.5
+69.7
+89.2
+94.3
+68.4
+70.6
+48.1
+57.8
+0.360
+0.311
+0.089
+0.078
+0.081
+0.055
+0.141
+0.080
+11.4
+18.4
+51.9
+51.0
+42.3
+62.3
+27.0
+42.0
+Ours
+0.009
+97.1
+0.026 78.3
+0.035 74.2
+0.015
+93.3
+0.067
+58.5
+Table 2: Camera pose accuracy. Area under the cumulative pose-error curve at 3◦ (AUC@3 ↑)
+and 30◦ (AUC@30 ↑), across five benchmarks. VGGT-Ω [Wang et al., 2026] is concurrent work,
+reported here for completeness. DéjàView ranks first or second on nine of ten cells and is in the top
+three on every cell.
+DTU
+Method
+ETH3D
+7-Scenes
+ScanNet++
+nuScenes
+AUC
+@3
+@30
+@3
+@30
+@3
+@30
+@3
+@30
+@3
+@30
+MASt3R [Leroy et al., 2024]
+MASt3R-SfM [Duisterhof et al., 2024]
+MapAnything [Keetha et al., 2026]
+Pi3 [Wang et al., 2025b]
+VGGT [Wang et al., 2025]
+VGGT-Ω-1B [Wang et al., 2026]
+DA3-L [Lin et al., 2025]
+DA3-G [Lin et al., 2025]
+21.6
+40.2
+18.1
+70.2
+96.5
+77.4
+69.2
+74.9
+81.7
+91.4
+88.8
+97.3
+99.8
+98.1
+97.3
+97.9
+35.2
+52.8
+37.1
+43.2
+35.4
+64.1
+38.8
+55.4
+57.6
+85.0
+73.8
+84.9
+82.8
+95.4
+75.3
+82.4
+9.3
+16.4
+8.2
+11.3
+11.1
+21.3
+11.8
+12.0
+70.6
+80.3
+74.6
+81.3
+79.1
+87.0
+79.7
+80.9
+15.5
+38.7
+70.6
+76.5
+15.1
+29.9
+7.6
+26.4
+43.9
+85.0
+96.7
+97.3
+74.7
+87.3
+71.8
+80.2
+9.4
+9.1
+37.8
+24.8
+39.2
+42.4
+11.0
+37.7
+62.7
+70.9
+82.8
+82.4
+83.8
+85.5
+74.7
+82.0
+Ours
+83.2
+98.8
+66.0
+95.4
+13.9
+81.7
+79.4
+98.0
+43.4
+85.3
+4
+Experiments
+Implementation. We implement our method in PyTorch [Paszke et al., 2019] and train on 128 H100
+GPUs with V ∈ [2, 18] views per scene at 504-pixel longest-edge resolution. Each training step uses
+up to 4,608 images and a fixed tokens budget (≈2.5M tokens). We use a DINOv2 ViT-B encoder with
+embedding dimension 768, patch size P =14, and R=4 register tokens. The ray and depth decoders
+each use embedding dimension 384 and two transformer blocks. We sample K ∼ Beta(2, 1) scaled
+into [8, 16] during training so that a single checkpoint supports any step count in this range (Table 5).
+We run Kinf = 16 steps at inference. We optimize with AdamW [Loshchilov and Hutter, 2019] at a
+base learning rate of 3 × 10−4 , weight decay 0.05, and a cosine decay schedule without warmup in the
+first stage, applying a 0.1× multiplier to the DINOv2 backbone. The first stage trains end-to-end for
+200K iterations. The second stage finetunes the depth decoder (see Section 3.5) for 40K iterations at
+1 × 10−4 with a 500-step linear warmup and a confidence regularizer weight of λc = 0.2. The depth,
+ray, pointmap, and camera losses are weighted equally, and within the camera loss, the translation,
+rotation, and field-of-view terms are weighted (1, 1, 0.5). We apply the depth-gradient term only on
+synthetic data, where ground-truth depth is dense enough for reliable gradient supervision. We train
+on a mixture of 29 public datasets and list them in the supplemental material.
+4.1
+Comparison with State of the Art
+Evaluation datasets. We evaluate on a set of diverse benchmarks that span indoor, outdoor,
+object-centric, and driving scenes: DTU [Jensen et al., 2014], ETH3D [Schöps et al., 2017], 7Scenes [Shotton et al., 2013], ScanNet++ [Yeshwanth et al., 2023], and nuScenes [Caesar et al.,
+7
+Table 3: Model efficiency and quality. Parameter count, forward-pass FLOPs (total and per-image),
+peak inference GPU memory, and average IR / AUC@30◦ across the five benchmarks of Tables 1
+and 2, measured on a single A100 with 24 input views. For MASt3R [Leroy et al., 2024] (swin-5,
+120 pairs) and MASt3R-SfM [Duisterhof et al., 2024] (retrieval-20-10, 273 pairs), the reported FLOPs
+cover only the pair-network forward passes, excluding the iterative global alignment that follows.
+Their lower peak memory comes from processing pairs sequentially. DéjàView leads on average IR
+and AUC@30◦ at the smallest parameter count.
+Params
+(M) ↓
+Compute
+(TFLOPs) ↓
+Compute / Img
+(TFLOPs) ↓
+Peak Mem
+(GiB) ↓
+IR
+(%) ↑
+AUC@30
+(%) ↑
+MASt3R [Leroy et al., 2024]
+MASt3R-SfM [Duisterhof et al., 2024]
+MapAnything [Keetha et al., 2026]
+Pi3 [Wang et al., 2025b]
+VGGT [Wang et al., 2025]
+VGGT-Ω-1B [Wang et al., 2026]
+DA3-L [Lin et al., 2025]
+DA3-G [Lin et al., 2025]
+689
+690
+1228
+959
+1257
+1144
+356
+1201
+500.0
+1150.1
+148.4
+153.8
+190.0
+99.8
+71.4
+178.7
+20.8
+47.9
+6.2
+6.4
+7.9
+4.2
+3.0
+7.4
+4.4
+3.4
+20.1
+6.6
+14.7
+7.9
+7.3
+13.0
+38.3
+60.8
+69.0
+77.4
+66.0
+74.8
+58.3
+66.5
+63.3
+82.5
+83.3
+88.6
+84.0
+90.7
+79.7
+84.7
+Ours
+117
+75.9
+3.2
+4.9
+80.3
+91.8
+Method
+2020]. For ScanNet++, which serves as a training dataset for multiple baselines [Lin et al., 2025,
+Wang et al., 2025b, Keetha et al., 2026, Duisterhof et al., 2024, Leroy et al., 2024, Wang et al., 2026]
+and our model, we enforce a clean scene-level split between the training and evaluation data.
+Evaluation metrics. We evaluate reconstruction quality with two metrics computed on the global
+pointmap after a Sim(3) alignment of the predicted points to the ground truth. Both are derived from
+the per-point relative error ri = ∥Xθ,i − Xgt,i ∥/∥Xgt,i ∥: the relative ℓ2 distance (Rel. L2 ↓) is its
+mean over valid points, and the inlier ratio (IR ↑) is the fraction of points with ri < 3%. For camera
+pose accuracy, we report the area under the cumulative error curve at angular thresholds of 3◦ and 30◦
+(AUC@3 ↑ and AUC@30 ↑), where the per-pair error is the maximum of the rotation and translation
+angle errors.
+Baselines.
+We compare against state-of-the-art feed-forward 3D reconstruction methods:
+VGGT [Wang et al., 2025], Pi3 [Wang et al., 2025b], MapAnything [Keetha et al., 2026], and
+Depth Anything 3 (DA3) [Lin et al., 2025]. We also include MASt3R [Leroy et al., 2024] and
+MASt3R-SfM [Duisterhof et al., 2024], which combine pairwise prediction with sparse global alignment. In addition, we report numbers for the concurrent work VGGT-Ω [Wang et al., 2026] for
+completeness. We run all baselines through our evaluation framework using their official released
+checkpoints, with MapAnything and DA3 at their v1.1 releases, VGGT-Ω at the 1B-512 release, and
+DA3 reported at two backbone scales (ViT-L and ViT-G). Per-baseline configurations are detailed in
+Section A.2. These comparisons measure the performance of released models under our evaluation
+protocol. Their pretraining, dataset mixtures, and training budgets differ, so performance differences
+cannot be attributed to architecture alone. We isolate the effect of weight sharing within our own
+architecture in Section 4.2.
+Results. At 117M parameters and 75.9 TFLOPs of compute (Table 3), DéjàView matches or exceeds
+much larger feed-forward methods while running in under 5 GiB of peak memory at 24 input views.
+Our model leads on average IR and AUC@30◦ , although no method leads on every benchmark. Pi3
+is stronger on indoor pointmap accuracy at roughly 8× our parameters and 2× our compute. VGGT
+leads on DTU pose, particularly at AUC@3◦ (96.5 vs 83.2), while the gap is within one point at
+AUC@30◦ . VGGT-Ω improves outdoor Rel. L2 and 7-Scenes pose, but trails our average IR and
+AUC@30◦ at roughly 10× our parameters. MASt3R-SfM is competitive indoors, with pair-network
+forward passes alone costing about 15× our compute.
+Memory. Sharing weights reduces parameter storage, and our decoder consumes only the final
+recurrent state. It does not change the dense global-attention structure: as the number of views
+grows, activation and output storage become increasingly important. The memory figures in Table 3
+therefore characterize the measured 24-view setting, rather than an asymptotic memory advantage.
+8
+Ground Truth
+Ours (117M)
+Pi3 (959M)
+VGGT (1257M)
+DA3-G (1201M)
+DA3-L (356M)
+Figure 4: Qualitative results. Predicted point clouds for three scenes, comparing DéjàView to four
+feed-forward baselines with parameter counts shown above each column. DéjàView produces denser,
+less noisy point clouds despite using far fewer parameters.
+Table 4: Block design. We progressively add the components of our looped block. Weight sharing
+constrains the recurrence to a single looped block, the time-conditioned residual gates modulate the
+attention and MLP branches, and the state gate modulates the residual stream. We report metrics
+averaged across the five benchmarks of Tables 1 and 2.
+Weight
+sharing
+Residual gates
+(sattn , smlp )
+State gate
+(sout )
+Decoupled
+Shared
+Shared + residual gates
+✗
+✓
+✓
+✗
+✗
+✓
+Shared + state gate
+✓
+✓
+Variant
+4.2
+Rel. L2 ↓
+IR ↑
+AUC@3 ↑
+AUC@30 ↑
+✗
+✗
+✗
+0.056
+0.045
+0.042
+61.1
+66.4
+67.0
+23.0
+30.2
+31.5
+82.0
+84.8
+85.9
+✓
+0.040
+69.2
+33.3
+86.9
+Analysis
+We ablate block design (Table 4) and training/inference step count (Table 5). All variants use a ViT-B
+encoder and are trained for 100K iterations on the same data, and differ only along the examined axis.
+Block design. We progressively add the components of our recurrent design in Table 4, starting from
+a fully decoupled variant in which each of the 16 recurrent steps has its own block (no weight sharing,
+no time conditioning). Weight sharing collapses the 16 independent blocks into a single shared block
+applied recurrently. The time-conditioned residual gates (sattn , smlp ) modulate the block’s attention
+and MLP branches, and the state gate (sout ) yields our full method. Each component improves all four
+reported metrics. Weight sharing alone raises IR from 61.1 to 66.4 and AUC@30◦ from 82.0 to 84.8,
+while reducing the recurrent core’s parameter count by 16×; the encoder and decoder parameters are
+unchanged. Adding the conditioned gates further raises these scores to 69.2 and 86.9.
+Step-count. We vary the recurrent step count at training and inference in Table 5. The fixed-K
+baselines train and run with a constant step count. Our variable-K model trains with K ∼ Beta(2, 1)
+on [8, 16] and is evaluated at Kinf =12 and Kinf =16. At Kinf =16, variable-K training stays within
+9
+Table 5: Step-count analysis. Fixed-K baselines are evaluated both at their training budget and at
+the other budget. Our variable-K model trains with K ∼ Beta(2, 1) on [8, 16] and is evaluated at
+Kinf =12 and Kinf =16. Metrics are averaged across the five benchmarks of Tables 1 and 2. A single
+variable-K checkpoint serves both budgets. † marks a step count not used to train the fixed-K model.
+Training
+K-sampler
+Kinf
+Rel. L2 ↓
+IR ↑
+AUC@3 ↑
+AUC@30 ↑
+Fixed K=12
+Fixed K=16
+Ours (Variable, Kmax =16)
+fixed
+fixed
+Beta on [8, 16]
+12
+12†
+12
+0.044
+0.049
+0.043
+67.6
+61.0
+66.7
+30.4
+24.5
+29.6
+85.5
+83.6
+85.4
+Fixed K=12
+Fixed K=16
+Ours (Variable, Kmax =16)
+fixed
+fixed
+Beta on [8, 16]
+16†
+16
+16
+0.046
+0.041
+0.040
+62.9
+69.6
+69.2
+27.3
+33.8
+33.3
+83.9
+86.8
+86.9
+Variant
+0.5 percentage points of the fixed-16 specialist on AUC@3◦ ; at Kinf =12, the gap to the fixed-12
+specialist is 0.8 points. Fixed models transfer less well across budgets: the fixed-16 model reaches
+only 24.5 AUC@3◦ at 12 steps, compared with 29.6 for variable-K, while running the fixed-12
+model for 16 steps reduces its score from 30.4 to 27.3. Variable-K training thus provides flexibility
+across budgets, rather than consistently improving on a specialist at its own budget.
+Using a shorter schedule also differs from early-stopping a longer rollout. With the full model at
+Kinf =8, recomputing the time grid raises AUC@3◦ from 0.31 to 0.44 compared with truncating a
+16-step schedule (Figure 7).
+Correspondence refinement. We evaluate patch correspondence in our model’s attention maps on
+MegaDepth-1500 and ScanNet-1500. Ground-truth patch correspondences are obtained by warping
+patch centers with depth and relative pose, retaining co-visible queries after an occlusion check. At
+each iteration, we restrict a query’s post-softmax global-attention row to the target view’s patch tokens
+and score its maximum against the ground-truth correspondence with a one-patch tolerance. Table 6
+reports the same best-performing head across all iterations, alongside nearest-neighbor matching on
+the input DINOv2 features. The measured hit rate increases across the 16 iterations, reaching 79.8%
+on MegaDepth and 68.3% on ScanNet, compared with 49.3% and 40.2% for DINOv2. Because the
+same block is reused at each step, this improvement shows increasingly accurate correspondence
+search with shared weights. This suggests that the loop implements an iterative correspondence
+search, despite the model being supervised only on 3D reconstruction and pose estimation losses. We
+refer to Section B.2 for further details on the attention probing and visualizations.
+Table 6: Correspondence refinement. Hit@1 (%, one-patch tolerance) for the best-performing
+global-attention head at selected iterations. DINOv2 nearest-neighbor matching provides an inputfeature reference. Both datasets have a reported chance reference of 0.9%.
+MegaDepth-1500
+ScanNet-1500
+5
+DINOv2 NN
+k=1
+k=4
+k=8
+k = 16
+49.3
+40.2
+44.6
+42.1
+71.2
+62.5
+78.4
+67.2
+79.8
+68.3
+Discussion
+Modern 3D reconstruction transformers have improved primarily by scaling. We presented DéjàView,
+which instead applies a single shared block recurrently to a DINOv2-initialized state, sampling the
+step count at training so that one checkpoint covers a range of inference budgets. It matches or
+surpasses much larger feed-forward baselines across five reconstruction benchmarks at a fraction of
+their parameters and comparable or lower compute, suggesting that parameter scaling is not the only
+path forward for 3D reconstruction.
+Limitations. The recurrence does not support arbitrary extrapolation beyond its trained step range:
+some feature channels grow without bound and performance eventually collapses (Section C.4).
+Preliminary input-injection variants inspired by Yang et al. [2024] did not prevent this degradation
+in our setting; stable extrapolation remains an open problem. Variable-K training trades specialist
+quality for flexibility across budgets, and the model does not explicitly represent scene dynamics.
+10
+Acknowledgements
+This project was partially funded by the ERC Starting Grant DynAI (ERC-101043189). We thank
+Harsh Singh for his help with the experimental results during the rebuttal period.
+References
+Naveen Arivazhagan, Ankur Bapna, Orhan Firat, Dmitry Lepikhin, Melvin Johnson, Maxim Krikun,
+Mia Xu Chen, Yuan Cao, George Foster, Colin Cherry, et al. Massively multilingual neural machine
+translation in the wild: Findings and challenges. arXiv preprint arXiv:1907.05019, 2019.
+Armen Avetisyan, Christopher Xie, Henry Howard-Jenkins, Tsun-Yi Yang, Samir Aroudj, Suvam
+Patra, Fuyang Zhang, Duncan Frost, Luke Holland, Campbell Orme, Jakob Engel, Edward
+Miller, Richard Newcombe, and Vasileios Balntas. SceneScript: Reconstructing scenes with
+an autoregressive structured language model. In European Conference on Computer Vision
+(ECCV), 2024.
+Shaojie Bai, J. Zico Kolter, and Vladlen Koltun. Deep equilibrium models. In Annual Conference on
+Neural Information Processing Systems (NeurIPS), 2019.
+Arpit Bansal, Avi Schwarzschild, Eitan Borgnia, Zeyad Emam, Furong Huang, Micah Goldblum, and
+Tom Goldstein. End-to-end algorithm synthesis with recurrent networks: Extrapolation without
+overthinking. In Annual Conference on Neural Information Processing Systems (NeurIPS), 2022.
+Gilad Baruch, Zhuoyuan Chen, Afshin Dehghan, Tal Dimry, Yuri Feigin, Peter Fu, Thomas Gebauer,
+Brandon Joffe, Daniel Kurz, Arik Schwartz, and Elad Shulman. ARKitScenes: A diverse realworld dataset for 3D indoor scene understanding using mobile RGB-D data. In Annual Conference
+on Neural Information Processing Systems (NeurIPS), 2021.
+Michael J. Black, Priyanka Patel, Joachim Tesch, and Jinlong Yang. BEDLAM: A synthetic dataset
+of bodies exhibiting detailed lifelike animated motion. In IEEE/CVF Conference on Computer
+Vision and Pattern Recognition (CVPR), 2023.
+Jelena Bratulić, Sudhanshu Mittal, Thomas Brox, and Christian Rupprecht. On geometric understanding and learned priors in feed-forward 3d reconstruction models, 2026. URL https:
+//arxiv.org/abs/2512.11508.
+Yohann Cabon, Naila Murray, and Martin Humenberger.
+arXiv:2001.10773, 2020.
+Virtual KITTI 2.
+arXiv preprint
+Holger Caesar, Varun Bankiti, Alex H. Lang, Sourabh Vora, Venice Erin Liong, Qiang Xu, Anush
+Krishnan, Yu Pan, Giancarlo Baldan, and Oscar Beijbom. nuScenes: A multimodal dataset for
+autonomous driving. In IEEE/CVF Conference on Computer Vision and Pattern Recognition
+(CVPR), 2020.
+Aleksander Colovic, Arno Knapitsch, Lorenzo Porzi, and Samuel Rota Bulò. Mapillary metropolis
+dataset. https://www.mapillary.com/dataset/metropolis, 2021.
+Angela Dai, Angel X. Chang, Manolis Savva, Maciej Halber, Thomas Funkhouser, and Matthias
+Nießner. ScanNet: Richly-annotated 3D reconstructions of indoor scenes. In IEEE/CVF Conference
+on Computer Vision and Pattern Recognition (CVPR), 2017.
+Timothée Darcet, Maxime Oquab, Julien Mairal, and Piotr Bojanowski. Vision transformers need
+registers. In International Conference on Learning Representations (ICLR), 2024.
+Mostafa Dehghani, Stephan Gouws, Oriol Vinyals, Jakob Uszkoreit, and Lukasz Kaiser. Universal
+transformers. In International Conference on Learning Representations (ICLR), 2019.
+Matt Deitke, Dustin Schwenk, Jordi Salvador, Luca Weihs, Oscar Michel, Eli VanderBilt, Ludwig
+Schmidt, Kiana Ehsani, Aniruddha Kembhavi, and Ali Farhadi. Objaverse: A universe of annotated
+3D objects. In IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR), 2023.
+11
+Alexey Dosovitskiy, Lucas Beyer, Alexander Kolesnikov, Dirk Weissenborn, Xiaohua Zhai, Thomas
+Unterthiner, Mostafa Dehghani, Matthias Minderer, Georg Heigold, Sylvain Gelly, Jakob Uszkoreit,
+and Neil Houlsby. An image is worth 16x16 words: Transformers for image recognition at scale.
+In International Conference on Learning Representations (ICLR), 2021.
+Bardienus Duisterhof, Lojze Zust, Philippe Weinzaepfel, Vincent Leroy, Yohann Cabon, and Jerome
+Revaud. MASt3R-SfM: a fully-integrated solution for unconstrained structure-from-motion. arXiv
+preprint arXiv:2409.19152, 2024.
+Sven Elflein, Ruilong Li, Sérgio Agostinho, Zan Gojcic, Laura Leal-Taixé, Qunjie Zhou, and Aljosa
+Osep. Vgg-t3 : Offline feed-forward 3d reconstruction at scale. In Proceedings of the IEEE/CVF
+Conference on Computer Vision and Pattern Recognition (CVPR), 2026.
+Xianze Fang, Jingnan Gao, Zhe Wang, Zhuo Chen, Xingyu Ren, Jiangjing Lyu, Qiaomu Ren,
+Zhonglei Yang, Xiaokang Yang, Yichao Yan, and Chengfei Lyu. Dens3r: A foundation model for
+3d geometry prediction. In The Fourteenth International Conference on Learning Representations,
+2026.
+Michaël Fonder and Marc Van Droogenbroeck. Mid-Air: A multi-modal dataset for extremely low
+altitude drone flights. In IEEE/CVF Conference on Computer Vision and Pattern Recognition
+(CVPR) Workshops, 2019.
+Jonas Geiping, Sean Michael McLeish, Neel Jain, John Kirchenbauer, Siddharth Singh, Brian R.
+Bartoldson, Bhavya Kailkhura, Abhinav Bhatele, and Tom Goldstein. Scaling up test-time compute
+with latent reasoning: A recurrent depth approach. In Annual Conference on Neural Information
+Processing Systems (NeurIPS), 2025.
+Alex Graves. Adaptive computation time for recurrent neural networks, 2017.
+Klaus Greff, Francois Belletti, Lucas Beyer, Carl Doersch, Yilun Du, Daniel Duckworth, David J.
+Fleet, Dan Gnanapragasam, Florian Golemo, Charles Herrmann, Thomas Kipf, Abhijit Kundu,
+Dmitry Lagun, Issam Laradji, Hsueh-Ti Derek Liu, Henning Meyer, Yishu Miao, Derek
+Nowrouzezahrai, Cengiz Oztireli, Etienne Pot, Noha Radwan, Daniel Rebain, Sara Sabour, Mehdi
+S. M. Sajjadi, Matan Sela, Vincent Sitzmann, Austin Stone, Deqing Sun, Suhani Vora, Ziyu Wang,
+Tianhao Wu, Kwang Moo Yi, Fangcheng Zhong, and Andrea Tagliasacchi. Kubric: A scalable
+dataset generator. In IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR),
+2022.
+Byeongho Heo, Song Park, Dongyoon Han, and Sangdoo Yun. Rotary position embedding for vision
+transformer. In European Conference on Computer Vision (ECCV), 2024.
+Junjie Hu, Mete Ozay, Yan Zhang, and Takayuki Okatani. Revisiting single image depth estimation:
+Toward higher resolution maps with accurate object boundaries. In IEEE/CVF Winter Conference
+on Applications of Computer Vision (WACV), 2019.
+Jiahui Huang, Qunjie Zhou, Hesam Rabeti, Aleksandr Korovko, Huan Ling, Xuanchi Ren, Tianchang
+Shen, Jun Gao, Dmitry Slepichev, Chen-Hsuan Lin, et al. Vipe: Video pose engine for 3d geometric
+perception. arXiv preprint arXiv:2508.10934, 2025.
+Po-Han Huang, Kevin Matzen, Johannes Kopf, Narendra Ahuja, and Jia-Bin Huang. DeepMVS:
+Learning multi-view stereopsis. In IEEE/CVF Conference on Computer Vision and Pattern
+Recognition (CVPR), 2018.
+DeLesley Hutchins, Imanol Schlag, Yuhuai Wu, Ethan Dyer, and Behnam Neyshabur. Block-recurrent
+transformers. In Alice H. Oh, Alekh Agarwal, Danielle Belgrave, and Kyunghyun Cho, editors,
+Annual Conference on Neural Information Processing Systems (NeurIPS), 2022.
+Mozes Jacobs, Thomas Fel, Richard Hakim, Alessandra Brondetta, Demba E. Ba, and T. Anderson
+Keller. Block recurrent dynamics in vision transformers. In International Conference on Learning
+Representations (ICLR), 2026.
+Rasmus Jensen, Anders Dahl, George Vogiatzis, Engin Tola, and Henrik Aanæs. Large scale multiview stereopsis evaluation. In IEEE/CVF Conference on Computer Vision and Pattern Recognition
+(CVPR), 2014.
+12
+Gyeongjin Kang, Seungtae Nam, Seungkwon Yang, Xiangyu Sun, Sameh Khamis, Abdelrahman
+Mohamed, and Eunbyung Park. ilrm: An iterative large 3d reconstruction model. In IEEE/CVF
+Conference on Computer Vision and Pattern Recognition (CVPR), pages 37332–37342, 2026.
+Nikita Karaev, Ignacio Rocco, Benjamin Graham, Natalia Neverova, Andrea Vedaldi, and Christian Rupprecht. DynamicStereo: Consistent dynamic depth from stereo videos. In IEEE/CVF
+Conference on Computer Vision and Pattern Recognition (CVPR), 2023.
+Nikhil Keetha, Norman Müller, Johannes Schönberger, Lorenzo Porzi, Yuchen Zhang, Tobias Fischer,
+Arno Knapitsch, Duncan Zauss, Ethan Weber, Nelson Antunes, Jonathon Luiten, Manuel LopezAntequera, Samuel Rota Bulò, Christian Richardt, Deva Ramanan, Sebastian Scherer, and Peter
+Kontschieder. MapAnything: Universal feed-forward metric 3D reconstruction. In International
+Conference on 3D Vision (3DV), 2026.
+Alexander Kirillov, Eric Mintun, Nikhila Ravi, Hanzi Mao, Chloé Rolland, Laura Gustafson, Tete
+Xiao, Spencer Whitehead, Alexander C. Berg, Wan-Yen Lo, Piotr Dollár, and Ross Girshick.
+Segment anything. In International Conference on Computer Vision (ICCV), 2023.
+Zhenzhong Lan, Mingda Chen, Sebastian Goodman, Kevin Gimpel, Piyush Sharma, and Radu Soricut.
+Albert: A lite bert for self-supervised learning of language representations. In International
+Conference on Learning Representations (ICLR), 2020.
+Justin Lazarow, David Griffiths, Gefen Kohavi, Francisco Crespo, and Afshin Dehghan. Cubify
+anything: Scaling indoor 3D object detection. In IEEE/CVF Conference on Computer Vision and
+Pattern Recognition (CVPR), 2025.
+Vincent Leroy, Yohann Cabon, and Jérôme Revaud. Grounding image matching in 3D with MASt3R.
+In European Conference on Computer Vision (ECCV), 2024.
+Yixuan Li, Lihan Jiang, Linning Xu, Yuanbo Xiangli, Zhenzhi Wang, Dahua Lin, and Bo Dai.
+MatrixCity: A large-scale city dataset for city-scale neural rendering and beyond. In International
+Conference on Computer Vision (ICCV), 2023.
+Zhengqi Li and Noah Snavely. MegaDepth: Learning single-view depth prediction from internet
+photos. In IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR), 2018.
+Haotong Lin, Sili Chen, Junhao Liew, Donny Y Chen, Zhenyu Li, Guang Shi, Jiashi Feng, and
+Bingyi Kang. Depth anything 3: Recovering the visual space from any views. arXiv preprint
+arXiv:2511.10647, 2025.
+Philipp Lindenberger, Paul-Edouard Sarlin, and Marc Pollefeys. LightGlue: Local feature matching
+at light speed. In Proceedings of the IEEE/CVF International Conference on Computer Vision,
+pages 17627–17638, 2023.
+Lu Ling, Yichen Sheng, Zhi Tu, Wentian Zhao, Cheng Xin, Kun Wan, Lantao Yu, Qianyu Guo,
+Zixun Yu, Yawen Lu, Xuanmao Li, Xingpeng Sun, Rohan Ashok, Aniruddha Mukherjee, Hao
+Kang, Xiangrui Kong, Gang Hua, Tianyi Zhang, Bedrich Benes, and Aniket Bera. DL3DV-10K:
+A large-scale scene dataset for deep learning-based 3D vision. In IEEE/CVF Conference on
+Computer Vision and Pattern Recognition (CVPR), 2024.
+Lahav Lipson, Zachary Teed, and Jia Deng. Raft-stereo: Multilevel recurrent field transforms for
+stereo matching. In International Conference on 3D Vision (3DV), 2021.
+Manuel López-Antequera, Pau Gargallo, Markus Hofinger, Samuel Rota Bulò, Yubin Kuang, and
+Peter Kontschieder. Mapillary planet-scale depth dataset. In European Conference on Computer
+Vision (ECCV), 2020.
+Ilya Loshchilov and Frank Hutter. Decoupled weight decay regularization. In International Conference on Learning Representations (ICLR), 2019.
+Yihang Luo, Shangchen Zhou, Yushi Lan, Xingang Pan, and Chen Change Loy. 4rc: 4d reconstruction
+via conditional querying anytime and anywhere. In ICML, 2026.
+13
+Lukas Mehl, Jenny Schmalfuss, Azin Jahedi, Yaroslava Nalivayko, and Andrés Bruhn. Spring: A
+high-resolution high-detail dataset and benchmark for scene flow, optical flow and stereo. In
+IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR), 2023.
+Maxime Oquab, Timothée Darcet, Théo Moutakanni, Huy Vo, Marc Szafraniec, Vasil Khalidov,
+Pierre Fernandez, Daniel Haziza, Francisco Massa, Alaaeldin El-Nouby, et al. DINOv2: Learning
+robust visual features without supervision. Transactions on Machine Learning Research (TMLR),
+2024.
+Linfei Pan, Dániel Baráth, Marc Pollefeys, and Johannes L Schönberger. Global structure-frommotion revisited. In European Conference on Computer Vision (ECCV), 2024.
+Adam Paszke, Sam Gross, Francisco Massa, Adam Lerer, James Bradbury, Gregory Chanan, Trevor
+Killeen, Zeming Lin, Natalia Gimelshein, Luca Antiga, et al. Pytorch: An imperative style,
+high-performance deep learning library. In Annual Conference on Neural Information Processing
+Systems (NeurIPS), 2019.
+Alec Radford, Jong Wook Kim, Chris Hallacy, Aditya Ramesh, Gabriel Goh, Sandhini Agarwal,
+Girish Sastry, Amanda Askell, Pamela Mishkin, Jack Clark, Gretchen Krueger, and Ilya Sutskever.
+Learning transferable visual models from natural language supervision. In International Conference
+on Machine Learning (ICML), 2021.
+Jeremy Reizenstein, Roman Shapovalov, Philipp Henzler, Luca Sbordone, Patrick Labatut, and David
+Novotny. Common objects in 3D: Large-scale learning and evaluation of real-life 3D category
+reconstruction. In International Conference on Computer Vision (ICCV), 2021.
+Mike Roberts, Jason Ramapuram, Anurag Ranjan, Atulit Kumar, Miguel Angel Bautista, Nathan
+Paczan, Russ Webb, and Joshua M. Susskind. Hypersim: A photorealistic synthetic dataset for
+holistic indoor scene understanding. In International Conference on Computer Vision (ICCV),
+2021.
+Nikunj Saunshi, Nishanth Dikkala, Zhiyuan Li, Sanjiv Kumar, and Sashank J. Reddi. Reasoning with
+latent thoughts: On the power of looped transformers. In International Conference on Learning
+Representations (ICLR), 2025.
+Johannes Lutz Schönberger and Jan-Michael Frahm. Structure-from-motion revisited. In IEEE/CVF
+Conference on Computer Vision and Pattern Recognition (CVPR), 2016.
+Thomas Schöps, Johannes Lutz Schönberger, Silvano Galliani, Torsten Sattler, Konrad Schindler,
+Marc Pollefeys, and Andreas Geiger. A multi-view stereo benchmark with high-resolution images
+and multi-camera videos. In IEEE/CVF Conference on Computer Vision and Pattern Recognition
+(CVPR), 2017.
+Avi Schwarzschild, Eitan Borgnia, Arjun Gupta, Furong Huang, Uzi Vishkin, Micah Goldblum,
+and Tom Goldstein. Can you learn an algorithm? generalizing from easy to hard problems with
+recurrent networks. In Annual Conference on Neural Information Processing Systems (NeurIPS),
+2021.
+Jamie Shotton, Ben Glocker, Christopher Zach, Shahram Izadi, Antonio Criminisi, and Andrew
+Fitzgibbon. Scene coordinate regression forests for camera relocalization in RGB-D images. In
+IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR), 2013.
+Michal Starý, Julien Gaubil, Ayush Tewari, and Vincent Sitzmann. Understanding Multi-View
+Transformers. In ICCV 2025 E2E3D Workshop, 2025.
+Julian Straub, Thomas Whelan, Lingni Ma, Yufan Chen, Erik Wijmans, Simon Green, Jakob J. Engel,
+Raul Mur-Artal, Carl Ren, Shobhit Verma, Anton Clarkson, Mingfei Yan, Brian Budge, Yajie Yan,
+Xiaqing Pan, June Yon, Yuyang Zou, Kimberly Leon, Nigel Carter, Jesus Briales, Tyler Gillingham,
+Elias Mueggler, Luis Pesqueira, Manolis Savva, Dhruv Batra, Hauke M. Strasdat, Renzo De Nardi,
+Michael Goesele, Steven Lovegrove, and Richard Newcombe. The replica dataset: A digital replica
+of indoor spaces. arXiv preprint arXiv:1906.05797, 2019.
+14
+Edgar Sucar, Eldar Insafutdinov, Zihang Lai, and Andrea Vedaldi. V-DPM: 4d video reconstruction
+with dynamic point maps. In Proceedings of the IEEE/CVF Conference on Computer Vision and
+Pattern Recognition (CVPR), 2026.
+Pei Sun, Henrik Kretzschmar, Xerxes Dotiwalla, Aurelien Chouard, Vijaysai Patnaik, Paul Tsui,
+James Guo, Yin Zhou, Yuning Chai, Benjamin Caine, Vijay Vasudevan, Wei Han, Jiquan Ngiam,
+Hang Zhao, Aleksei Timofeev, Scott Ettinger, Maxim Krivokon, Amy Gao, Aditya Joshi, Yu Zhang,
+Jonathon Shlens, Zhifeng Chen, and Dragomir Anguelov. Scalability in perception for autonomous
+driving: Waymo open dataset. In IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR), 2020.
+Zachary Teed and Jia Deng. RAFT: Recurrent all-pairs field transforms for optical flow. In European
+Conference on Computer Vision (ECCV), 2020.
+Zachary Teed and Jia Deng. DROID-SLAM: Deep visual SLAM for monocular, stereo, and RGB-D
+cameras. In Annual Conference on Neural Information Processing Systems (NeurIPS), 2021.
+Fabio Tosi, Yiyi Liao, Carolin Schmitt, and Andreas Geiger. SMD-Nets: Stereo mixture density
+networks. In IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR), 2021.
+Hugo Touvron, Matthieu Cord, Alexandre Sablayrolles, Gabriel Synnaeve, and Hervé Jégou. Going
+deeper with image transformers. In International Conference on Computer Vision (ICCV), 2021.
+Basile Van Hoorick, Rundi Wu, Ege Ozguroglu, Kyle Sargent, Ruoshi Liu, Pavel Tokmakov, Achal
+Dave, Changxi Zheng, and Carl Vondrick. Generative camera dolly: Extreme monocular dynamic
+novel view synthesis. In European Conference on Computer Vision (ECCV), 2024.
+Fangjinhua Wang, Silvano Galliani, Christoph Vogel, and Marc Pollefeys. Itermvs: Iterative probability estimation for efficient multi-view stereo. In IEEE/CVF Conference on Computer Vision and
+Pattern Recognition (CVPR), 2022.
+Hengyi Wang and Lourdes Agapito. 3d reconstruction with spatial memory. In International
+Conference on 3D Vision (3DV), 2025.
+Jianyuan Wang, Minghao Chen, Nikita Karaev, Andrea Vedaldi, Christian Rupprecht, and David
+Novotny. VGGT: Visual geometry grounded transformer. In IEEE/CVF Conference on Computer
+Vision and Pattern Recognition (CVPR), 2025.
+Jianyuan Wang, Minghao Chen, Shangzhan Zhang, Nikita Karaev, Johannes Schönberger, Patrick
+Labatut, Piotr Bojanowski, David Novotny, Andrea Vedaldi, and Christian Rupprecht. VGGT-Ω.
+In Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR),
+2026.
+Kaixuan Wang and Shaojie Shen. Flow-motion and depth network for monocular stereo and beyond.
+IEEE Robotics and Automation Letters (RAL), 5(2):3307–3314, 2020.
+Qianqian Wang*, Yifei Zhang*, Aleksander Holynski, Alexei A. Efros, and Angjoo Kanazawa.
+Continuous 3d perception model with persistent state. In IEEE/CVF Conference on Computer
+Vision and Pattern Recognition (CVPR), 2025.
+Ruicheng Wang, Sicheng Xu, Cassie Dai, Jianfeng Xiang, Yu Deng, Xin Tong, and Jiaolong Yang.
+Moge: Unlocking accurate monocular geometry estimation for open-domain images with optimal
+training supervision. In Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition, pages 5261–5271, 2025a.
+Shuzhe Wang, Vincent Leroy, Yohann Cabon, Boris Chidlovskii, and Jéróme Revaud. DUSt3R:
+Geometric 3D vision made easy. In IEEE/CVF Conference on Computer Vision and Pattern
+Recognition (CVPR), 2024.
+Wenshan Wang, Delong Zhu, Xiangwei Wang, Yaoyu Hu, Yuheng Qiu, Chen Wang, Yafei Hu, Ashish
+Kapoor, and Sebastian Scherer. TartanAir: A dataset to push the limits of visual SLAM. In
+IEEE/RSJ International Conference on Intelligent Robots and Systems (IROS), 2020.
+15
+Yifan Wang, Jianjun Zhou, Haoyi Zhu, Wenzheng Chang, Yang Zhou, Zizun Li, Junyi Chen,
+Jiangmiao Pang, Chunhua Shen, and Tong He. π 3 : Permutation-equivariant visual geometry
+learning. arXiv preprint arXiv:2507.13347, 2025b.
+Philippe Weinzaepfel, Vincent Leroy, Thomas Lucas, Romain Brégier, Yohann Cabon, Vaibhav Arora,
+Leonid Antsfeld, Boris Chidlovskii, Gabriela Csurka, and Jerome Revaud. Croco: Self-supervised
+pre-training for 3d vision tasks by cross-view completion. In Annual Conference on Neural
+Information Processing Systems (NeurIPS), 2022.
+Yuxin Wen, John Kirchenbauer, Jonas Geiping, and Tom Goldstein. Tree-ring watermarks: Fingerprints for diffusion images that are invisible and robust. In Annual Conference on Neural
+Information Processing Systems (NeurIPS), 2023.
+Hongchi Xia, Yang Fu, Sifei Liu, and Xiaolong Wang. RGBD objects in the wild: Scaling real-world
+3D object learning from RGB-D videos. In IEEE/CVF Conference on Computer Vision and Pattern
+Recognition (CVPR), 2024.
+Jianfeng Xiang, Zelong Lv, Sicheng Xu, Yu Deng, Ruicheng Wang, Bowen Zhang, Dong Chen,
+Xin Tong, and Jiaolong Yang. Structured 3D latents for scalable and versatile 3D generation. In
+IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR), 2025.
+Jianing Yang, Alexander Sax, Kevin J. Liang, Mikael Henaff, Hao Tang, Ang Cao, Joyce Chai,
+Franziska Meier, and Matt Feiszli. Fast3r: Towards 3d reconstruction of 1000+ images in one
+forward pass. In IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR),
+2025.
+Liu Yang, Kangwook Lee, Robert D Nowak, and Dimitris Papailiopoulos. Looped transformers are
+better at learning learning algorithms. In International Conference on Learning Representations
+(ICLR), 2024.
+Yao Yao, Zixin Luo, Shiwei Li, Tian Fang, and Long Quan. Mvsnet: Depth inference for unstructured
+multi-view stereo. In European Conference on Computer Vision (ECCV), 2018.
+Yao Yao, Zixin Luo, Shiwei Li, Jingyang Zhang, Yufan Ren, Lei Zhou, Tian Fang, and Long Quan.
+BlendedMVS: A large-scale dataset for generalized multi-view stereo networks. In IEEE/CVF
+Conference on Computer Vision and Pattern Recognition (CVPR), 2020.
+Botao Ye, Sifei Liu, Haofei Xu, Li Xueting, Marc Pollefeys, Ming-Hsuan Yang, and Peng Songyou.
+No pose, no problem: Surprisingly simple 3d gaussian splats from sparse unposed images. In
+International Conference on Learning Representations (ICLR), 2025.
+Chandan Yeshwanth, Yueh-Cheng Liu, Matthias Nießner, and Angela Dai. ScanNet++: A highfidelity dataset of 3D indoor scenes. In International Conference on Computer Vision (ICCV),
+2023.
+Amir R. Zamir, Alexander Sax, William Shen, Leonidas Guibas, Jitendra Malik, and Silvio Savarese.
+Taskonomy: Disentangling task transfer learning. In IEEE/CVF Conference on Computer Vision
+and Pattern Recognition (CVPR), 2018.
+Xiaohua Zhai, Alexander Kolesnikov, Neil Houlsby, and Lucas Beyer. Scaling vision transformers.
+In IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR), 2022.
+Junyi Zhang, Charles Herrmann, Junhwa Hur, Varun Jampani, Trevor Darrell, Forrester Cole, Deqing
+Sun, and Ming-Hsuan Yang. Monst3r: A simple approach for estimating geometry in the presence
+of motion. In International Conference on Learning Representations (ICLR), 2025.
+16
+Supplementary Material for Déjà View
+A
+Training and Evaluation Details
+We document the training mixture and baseline configurations used in the main evaluation.
+A.1
+Training Datasets
+We train on a mixture of 29 publicly available datasets that span synthetic renderings, indoor and
+outdoor real captures, multi-view object scans, and driving footage. The corpus is highly imbalanced:
+per-dataset image counts Ni span more than three orders of magnitude (from ∼10 k for Spring to
+∼11.8 M for Aria Synthetic Environments), so naive proportional sampling would let a handful of
+large datasets dominate training, while uniform sampling would massively oversample the smallest
+ones. In LLM literature, multilingual training faces the same imbalance across high- and low-resource
+languages, which is addressed with temperature sampling [Arivazhagan et al., 2019]. We adopt the
+same recipe, treating each dataset as a “language” with token budget Ni : the probability of drawing a
+training example from dataset i is set to
+p_i \;=\; \frac {N_i^{\alpha }}{\sum _j N_j^{\alpha }}, \qquad \alpha = 0.5,
+√
+i.e. proportional to Ni , which flattens the head of the distribution while still favouring the larger,
+more diverse corpora. The realised epoch share for each dataset is reported in Table 7.
+A.2
+Baseline Configurations
+We run all baselines through our evaluation framework using their official code releases and checkpoints, and apply the same Sim(3) alignment to predicted pointmaps before computing metrics
+(Section 4.1). For Rel. L2 and IR we use each method’s primary 3D output: depth-unprojected
+pointmaps for VGGT, DA3, and our model, the direct point-head output for Pi3 and MapAnything,
+and the SGA-optimized dense pointmap for MASt3R and MASt3R-SfM.
+VGGT [Wang et al., 2025]. The official facebook/VGGT-1B checkpoint at 518-pixel longest edge
+with patch size 14.
+VGGT-Ω [Wang et al., 2026]. The official facebook/VGGT-Omega 1B checkpoint
+(vggt_omega_1b_512.pt, without text alignment) at 512-pixel longest edge with patch size 16.
+We decode the released 9D camera encoding (translation, quaternion, FoVh , FoVw ) via the official encoding_to_camera utility and use depth-unprojected pointmaps as the primary 3D output,
+matching the convention used for VGGT and DA3.
+Pi3 [Wang et al., 2025b]. The official yyfz233/Pi3 checkpoint at 518-pixel longest edge with
+patch size 14.
+MapAnything [Keetha et al., 2026]. The official facebook/map-anything v1.1 checkpoint at
+518-pixel longest edge with patch size 14.
+Depth Anything 3 (DA3) [Lin et al., 2025]. The official v1.1 checkpoints at two
+backbone scales (DA3-L: depth-anything/DA3-LARGE, ViT-L, 356M params; DA3-G:
+depth-anything/DA3-GIANT, ViT-G, 1.2B params), both at 504-pixel longest edge with patch size
+14. We decode camera pose from predicted rays.
+MASt3R [Leroy et al., 2024]. The official MASt3R_ViTLarge_BaseDecoder
+_512_catmlpdpt_metric (metric-scale) checkpoint at 512-pixel longest edge with patch
+size 16, using DUSt3R-style image normalization (mean and std 0.5). Pair selection is adaptive on
+scene size: complete (all pairs) for scenes with N ≤ 8 views, and swin-5 (sliding window of 5)
+otherwise. The efficiency measurement at N =24 uses the swin-5 branch (120 pairs). The sparse
+global alignment uses the published defaults: 300 iterations of coarse alignment at learning rate
+17
+Table 7: √
+Per-epoch training-mixture share for the 29 datasets, sorted by share. By construction, mix %
+= pi ∝ Ni where Ni is the total number of training images in dataset i.
+Dataset
+mix % Dataset
+Aria Synth. Env. [Avetisyan et al., 2024]
+WildRGB-D [Xia et al., 2024]
+TRELLIS [Xiang et al., 2025, Deitke et al., 2023]
+CO3D [Reizenstein et al., 2021]
+Taskonomy [Zamir et al., 2018]
+ScanNet [Dai et al., 2017]
+DL3DV [Ling et al., 2024]
+Cubify Any. [Lazarow et al., 2025, Baruch et al., 2021]
+TartanAir V2 [Wang et al., 2020]
+Parallel Dom. 4D [Van Hoorick et al., 2024]
+ScanNet++ [Yeshwanth et al., 2023]
+Waymo [Sun et al., 2020]
+Mid-Air [Fonder and Van Droogenbroeck, 2019]
+Dynamic Replica [Karaev et al., 2023]
+TartanAir [Wang et al., 2020]
+13.77
+9.32
+9.04
+8.84
+7.26
+6.23
+5.84
+5.73
+4.78
+4.75
+3.96
+2.76
+2.61
+2.16
+2.13
+BEDLAM [Black et al., 2023]
+BlendedMVS [Yao et al., 2020]
+MegaDepth [Li and Snavely, 2018]
+Replica [Straub et al., 2019]
+Virtual KITTI 2 [Cabon et al., 2020]
+Hypersim [Roberts et al., 2021]
+Kubric [Greff et al., 2022]
+GTA-SfM [Wang and Shen, 2020]
+MatrixCity [Li et al., 2023]
+MPSD [López-Antequera et al., 2020]
+Mapillary Metr. [Colovic et al., 2021]
+UnrealStereo4K [Tosi et al., 2021]
+MVS-Synth [Huang et al., 2018]
+Spring [Mehl et al., 2023]
+mix %
+1.99
+1.35
+1.16
+0.95
+0.83
+0.69
+0.60
+0.52
+0.49
+0.49
+0.47
+0.44
+0.44
+0.40
+0.07 followed by 300 iterations of refinement at 0.01, with per-pixel depth optimization enabled
+(optim_level=refine+depth) and matching-confidence threshold 5.0. Camera intrinsics are
+shared across views for the single-camera benchmarks (7-Scenes, ScanNet++, nuScenes, DTU) and
+estimated per-view otherwise (ETH3D).
+MASt3R-SfM
+[Duisterhof
+et
+al.,
+2024]. The
+same
+MASt3R
+checkpoint
+paired
+with
+the
+official
+training-free
+retrieval
+model
+(MASt3R_ViTLarge_BaseDecoder_512_catmlpdpt_metric_retrieval_trainingfree).
+Scene graphs are built via top-20 retrieval anchors with top-10 retrieved neighbors per anchor
+(retrieval-20-10), yielding 273 pairs at N =24. The sparse global alignment uses the same
+hyperparameters as MASt3R, including the same per-dataset shared-intrinsics policy.
+B
+Analysis of Shared Iterative Refinement
+We examine how the shared model learns over training and how its attention evolves over recurrent
+iterations.
+B.1
+Training Progress
+Figure 5: Training progress. Pose AUC@30◦ and inlier ratio at five checkpoints between 20K and
+100K training steps. Lines connect the measured checkpoints. The looped model uses the full gated
+variant in Table 4; its advantage over the decoupled baseline persists throughout the reported training
+interval.
+18
+k=1
+Source image and
+query patch
+k=2
+k=4
+k=8
+k = 16
+k=2
+k=4
+k=8
+k = 16
+Iterative correspondence refinement
+k=1
+Figure 6: Emergent iterative correspondence search. For two example query patches (green square)
+we visualize the head-averaged global self-attention sub-block weights induced by that query at each
+iteration of the loop, overlaid on the corresponding target view. Iterations advance left-to-right, the
+attention starts diffuse and progressively concentrates on the corresponding counterpart of the queried
+patch, despite the absence of any explicit feature matching supervision during training.
+Figure 5 compares the looped model with the decoupled baseline at five checkpoints from 20K to
+100K training steps. The looped model remains ahead at every reported checkpoint. The AUC@30◦
+gap is 4.9 percentage points at 100K, and the inlier-ratio gap grows from 5.2 points at 20K to
+8.1 points at 100K. The advantage therefore persists across the observed training budgets; these
+checkpoints do not establish the eventual convergence of either model.
+B.2
+Emergent Iterative Correspondence Search
+This section extends the correspondence analysis in Section 4.2 with probing details, an additional
+visualization, and results for all iterations and individual heads.
+We probe the global attention sub-block of our recurrent layer to investigate how its attention pattern
+evolves across iterations. For a query patch in view 0, at each iteration t we read the per-head queries
+(t)
+(t)
+and keys Qh , Kh post q -/ k -LayerNorm and visualize the head-averaged scaled-dot-product
+attention weights
+\bar a^{(t)} \;=\; \tfrac {1}{H} \sum _{h=1}^{H} \operatorname {softmax}\!\left ( q^{(t)}_h\, K^{(t)\top }_h \big / \sqrt {d_h} \right ),
+sliced to the patch tokens of each target view and shown as a Hp × Wp heatmap. Figure 6 provides
+an additional visualization of how attention starts diffuse and progressively concentrates on the
+corresponding counterpart of the queried patch, correctly resolving symmetries and attending to all
+geometrically equivalent patches.
+Quantitative correspondence protocol. We warp query-patch centers using ground-truth depth
+and relative pose, retaining co-visible queries that pass an occlusion check. For each head and
+iteration, we restrict the post-softmax global-attention row to the target view’s patch tokens and
+compare its argmax with the ground-truth patch, following Bratulić et al. [2026]. Following the
+measurement convention of Starý et al. [2025], we report hit@1 using a Euclidean distance threshold
+of one patch width. We use the same best-performing head throughout the iteration curve, alongside
+nearest-neighbor matching on the input DINOv2 features and random selection. The complete
+iteration sequence and final per-head results are given below.
+19
+Table 8: Best-head correspondence hit@1 (%), with one-patch tolerance, over all 16 iterations.
+Iteration / reference
+MegaDepth-1500
+ScanNet-1500
+0.9
+49.3
+44.6
+57.8
+65.7
+71.2
+74.5
+76.4
+77.7
+78.4
+78.9
+79.2
+79.4
+79.5
+79.6
+79.7
+79.7
+79.8
+0.9
+40.2
+42.1
+51.3
+58.2
+62.5
+64.8
+66.1
+66.8
+67.2
+67.4
+67.6
+67.7
+67.8
+67.9
+68.1
+68.2
+68.3
+Chance
+DINOv2 nearest neighbor
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+Table 9: Final-iteration correspondence hit@1 (%) by attention head. The remaining seven heads are
+reported as ranges.
+C
+Dataset
+h0
+h9
+h4
+h8
+h2
+Other 7
+MegaDepth-1500
+ScanNet-1500
+79.8
+68.3
+65.3
+50.8
+64.2
+49.1
+61.1
+49.0
+43.9
+34.5
+1–11
+1–9
+Training and Inference Step Budgets
+We first vary the number of steps used in training, then examine how sampling and inference schedules
+affect the budgets supported by one model. Finally, we study extrapolation beyond the trained range.
+C.1
+Fixed-Step Specialists
+Fixed-step specialists. We train and evaluate separate models at fixed K ∈ {8, 12, 16, 24}, with
+no variable-K sampling. All specialists use the same 100K-step ablation protocol and batch size.
+Metrics in Table 10 are averaged equally over DTU, ETH3D, 7-Scenes, ScanNet++, and nuScenes,
+matching the benchmark set and averaging in Table 5. Increasing K from 8 to 16 improves every
+metric. At 24, AUC@3◦ improves further, while the remaining metrics plateau or slightly worsen.
+These are separately trained specialists; varying K also changes compute per training example.
+Table 10: Fixed-step specialist sweep. AUC and IR are percentages (↑); both error metrics are
+lower-is-better.
+K
+AUC@3◦
+AUC@30◦
+IR@3%
+AbsRel
+Rel. L2
+8
+12
+16
+24
+24.3
+30.4
+33.8
+35.3
+82.8
+85.5
+86.8
+86.2
+61.7
+67.6
+69.6
+69.3
+0.060
+0.055
+0.053
+0.053
+0.052
+0.044
+0.041
+0.042
+The limited gains beyond 16 steps suggest diminishing returns from increasing recurrence alone
+under this training setup. The best step count can depend on the task and training resources; the
+results do not establish an architectural ceiling at 16. Jointly increasing training data and compute
+may allow deeper recurrence to remain useful, but that possibility is not tested by this sweep.
+20
+Pose AUC@3°
+Pose AUC@30°
+0.92
+Pointmap Rel. L2
+0.040
+0.55
+0.91
+0.45
+0.40
+0.89
+0.88
+0.35
+0.30
+0.038
+0.90
+Rel. L2
+AUC@30°
+AUC@3°
+0.50
+Full decode (proper, K-step forward)
+Per-step decode at k (single K=16 forward)
+8
+9
+10
+11
+12
+13
+Inference steps
+14
+15
+16
+0.87
+0.036
+0.034
+0.032
+8
+9
+10
+11
+12
+13
+Inference steps
+14
+15
+16
+8
+9
+10
+11
+12
+13
+Inference steps
+14
+15
+16
+Figure 7: Decoding intermediate results vs. using lower Kinf . We compare using Kinf < Kmax
+steps explicitly to decoding zk at intermediate iterations k when Kinf = Kmax , and show that
+explicitly conditioning the model on fewer iterations degrades performance less than early-stopping.
+C.2
+Sensitivity to the Training Step Sampler
+We vary both the distribution used to sample K (Beta(2, 1) or uniform) and its range ([8, 16] or
+[2, 16]). Table 11 reports the resulting inference-budget trade-off. Uniform sampling on [2, 16] gives
+the strongest results at Kinf = 2 and 4, while allocating less training to larger budgets reduces its
+performance at 12 and 16. Beta(2, 1) on [2, 16] improves AUC@3◦ at 8–16 relative to our default
+sampler. Thus, the sampler controls which inference budgets receive more training; the default is not
+uniformly optimal.
+Table 11: Sensitivity to the training sampler across inference budgets. Pose AUC and world-space IR
+at 3% are percentages (higher is better). Kinf = 2, 4 are outside the training range only for the [8, 16]
+samplers.
+Training sampler
+Kinf = 2
+4
+8
+12
+16
+◦
+C.3
+Beta(2, 1), [8, 16]
+Beta(2, 1), [2, 16]
+Uniform, [8, 16]
+Uniform, [2, 16]
+Pose AUC@3
+0.2
+3.5
+1.1
+9.4
+0.3
+4.4
+3.4 11.9
+21.2
+26.3
+23.9
+23.0
+29.6
+32.2
+30.9
+26.5
+33.3
+34.6
+32.4
+27.1
+Beta(2, 1), [8, 16]
+Beta(2, 1), [2, 16]
+Uniform, [8, 16]
+Uniform, [2, 16]
+Pose AUC@30◦
+15.8 54.7
+36.5 67.6
+18.9 60.2
+52.6 72.1
+79.8
+82.3
+82.0
+81.3
+85.4
+85.5
+85.6
+83.3
+86.9
+86.5
+86.5
+83.8
+Beta(2, 1), [8, 16]
+Beta(2, 1), [2, 16]
+Uniform, [8, 16]
+Uniform, [2, 16]
+Inlier ratio at 3%
+1.2 24.4
+11.2 42.2
+6.7 33.0
+26.6 47.9
+58.0
+60.5
+60.6
+61.1
+66.7
+66.0
+65.8
+64.1
+69.2
+67.9
+67.9
+64.8
+Scaling Below Kmax
+A sub-Kmax compute allows two strategies: a full Kinf -step forward with uniform time interval
+conditioning calibrated for that budget, or early-stopping a Kmax -step rollout by reading zk at
+k = Kinf . Figure 7 shows the full pass strictly dominates early-stopping for every k < Kmax , with
+the largest gap at the smallest budget. At Kinf = 8, Pose AUC@3◦ rises from 0.31 to 0.44 (∼ 43%
+relative improvement).
+C.4
+Scaling Beyond Kmax
+DéjàView is trained with an iteration count sampled per-batch as K ∼ Beta(2, 1) scaled to
+[Kmin , Kmax ] with Kmax = 16. We sweep Kinf at test time beyond Kmax and observe that
+21
+Pose AUC@3°
+Pose AUC@30°
+Pointmap Rel. L2
+0.6
+0.5
+0.8
+0.3
+0.2
+0.6
+0.4
+0.1
+0.2
+0.0
+0.0
+20
+40
+60
+Inference steps
+80
+100
+0.5
+Rel. L2
+AUC@30°
+AUC@3°
+0.4
+0.4
+0.3
+0.2
+0.1
+20
+40
+60
+Inference steps
+80
+100
+20
+40
+60
+Inference steps
+80
+100
+Figure 8: Step-count extrapolation. Test-time metrics as a function of the inference step count
+Kinf . Performance peaks at the maximum trained budget, then degrades when moving far outside the
+trained range.
+Pose AUC@3◦ peaks near the trained budget, then starts to degrade after. Pose AUC@30◦ and
+Pointmap Rel. L2 remain stable up to approximately Kinf = 30 but eventually collapse. Figure 8
+shows that model iterations cannot be pushed arbitrarily far.
+Our analysis shows that this occurs because some feature channels grow unbounded as we scale
+beyond Kmax . The mechanism is already visible inside the trained range (Figure 3b): while cosine
+similarity to zKmax saturates near 1 and the relative feature update decays, the state norm ∥zk ∥2
+keeps growing monotonically through Kmax after a short initial contraction. Iterating beyond Kmax
+simply extrapolates this persistent drift: a handful of channels grow without bounds, producing the
+observed collapse.
+Input-injection experiments. Following Yang et al. [2024], we tested zk+1 = f (zk + P), where
+P is the initial DINOv2 patch embedding, and two variants with a learnable per-channel scale on
+P, initialized to zero or one. These variants left within-range performance unchanged and did not
+prevent degradation beyond Kmax . Input injection alone did not stabilize our model.
+D
+Training Recipe Ablations
+We examine the depth-training stages and the effect of finetuning the image encoder.
+D.1
+Two-Stage Depth Training
+The linear pixel-shuffle head maps patch tokens to per-pixel depth via pixel shuffling. For ray
+directions, this is acceptable as patch-border gradients are within ∼10% of intra-patch values. For
+depth, the same gradients are roughly an order of magnitude larger, producing visible block artifacts
+at patch boundaries (Figure 9).
+We address this with two-stage training (Section 3.5). The first stage trains the model end-toend with a linear pixel-shuffle depth head and plain ℓ2 depth loss. Training the final pipeline
+configuration (convolutional head with confidence loss) end-to-end instead yields worse metrics
+across our benchmarks (Table 12). The second stage swaps it in, freezes the rest of the network, and
+finetunes the depth decoder with a confidence-weighted loss. Its convolutions smooth across patch
+boundaries, eliminating the block pattern (Figure 9) and yielding a slight improvement in Inlier Ratio
+(Table 13). As a result, we also obtain a depth confidence channel that can be used downstream to
+filter regions with uncertain reconstruction.
+D.2
+Encoder Finetuning
+We compare freezing the DINOv2 encoder with finetuning it at 0.1× the base learning rate under
+the 100K-step ablation protocol. As shown in Table 14, freezing reduces pose accuracy and inlier
+ratio and increases pointmap Rel. L2 at both inference budgets. This comparison motivates encoder
+finetuning in our training recipe.
+22
+Table 12: End-to-end vs. two-stage training. Training the final pipeline configuration end-to-end
+(top, convolutional head with confidence loss) consistently underperforms the first stage of our recipe
+(bottom, linear head with ℓ2 depth loss) on every metric.
+AUC@3◦ ↑
+AUC@30◦ ↑
+Convolutional head + confidence loss (end-to-end)
+23.0
+77.1
+56.5
+0.152
+Linear head + ℓ2 (our stage 1)
+31.0
+80.6
+59.2
+0.125
+Variant
+IR ↑
+AbsRel ↓
+Table 13: Stage 2 finetuning. Finetuning our stage 1 model (linear head + ℓ2 depth loss) with the
+convolutional head and confidence-weighted loss (stage 2) yields a small, consistent gain in Inlier
+Ratio while leaving the pose metrics unchanged.
+AUC@3◦ ↑
+AUC@30◦ ↑
+IR ↑
+AbsRel ↓
+Linear head + ℓ2 (stage 1, full recipe)
+56.8
+91.8
+79.8
+0.031
+Conv. head + conf. loss (stage 2 finetune)
+56.8
+91.8
+80.3
+0.031
+Variant
+Table 14: Encoder finetuning under the 100K-step ablation protocol. The finetuned reference is the
+variable-K model in Table 5.
+Input
+Encoder
+Kinf
+AUC@3 ↑
+AUC@30 ↑
+IR ↑
+Rel. L2 ↓
+0.1× LR
+Frozen
+12
+12
+29.6
+22.8
+85.4
+81.6
+66.7
+58.3
+0.043
+0.051
+0.1× LR
+Frozen
+16
+16
+33.3
+24.5
+86.9
+82.8
+69.2
+60.4
+0.040
+0.049
+Linear Head
+Convolutional Head
+Figure 9: Block artifacts. Depth predicted by the first-stage linear head (center) shows visible block
+artifacts aligned with the DINOv2 patch grid. The second-stage finetune with the convolutional head
+(right) eliminates them and improves Inlier Ratio.
+23
+E
+Additional Reconstruction Evaluation
+These experiments complement the main pointmap and pose benchmarks with surface metrics and
+evaluation on dynamic sequences.
+E.1
+Depth and Surface Reconstruction Metrics
+We supplement the pointmap evaluation with depth AbsRel and surface metrics on DTU, ETH3D,
+and 7-Scenes. Depth AbsRel follows the main evaluation protocol. For surface evaluation, we
+unproject all evaluated frames of each scene into point clouds and align prediction and ground truth
+using paired Sim(3) alignment followed by point-to-point ICP refinement, following the protocol
+in Wang et al. [2025b]. All methods use the same evaluation pipeline. We report directional
+nearest-neighbor distances: accuracy measures prediction-to-ground-truth distance, and completeness
+measures ground-truth-to-prediction distance. We report the mean and median in each direction,
+without thresholding these distances. The correspondence threshold used during ICP alignment is
+separate from these metrics. Normal consistency (N.C.) uses the absolute dot product of estimated
+normals at nearest-neighbor pairs, averaging the two directional means or medians. Depth AbsRel is
+the mean absolute depth error divided by ground-truth depth over valid pixels.
+Table 15: DTU depth and surface metrics. The best, second, and third results use the same colours
+as Table 1. Accuracy and completeness are in mm (↓); AbsRel (↓); N.C. is higher-is-better.
+Method
+AbsRel ↓
+Accuracy ↓
+Completeness ↓
+N.C. ↑
+Mean
+Median
+Mean
+Median
+Mean
+Median
+DA3-Large
+DA3-Giant
+VGGT
+Pi3
+0.009
+0.009
+0.009
+0.012
+0.916
+1.160
+0.935
+0.800
+0.350
+0.431
+0.477
+0.346
+1.140
+1.470
+1.810
+1.170
+0.414
+0.509
+1.030
+0.313
+0.584
+0.591
+0.615
+0.578
+0.631
+0.641
+0.677
+0.622
+Ours
+0.010
+0.796
+0.342
+1.340
+0.407
+0.580
+0.623
+Table 16: ETH3D depth and surface metrics. Accuracy and completeness are in m (↓); AbsRel (↓);
+N.C. is higher-is-better.
+Method
+AbsRel ↓
+Accuracy ↓
+Completeness ↓
+N.C. ↑
+Mean
+Median
+Mean
+Median
+Mean
+Median
+DA3-Large
+DA3-Giant
+VGGT
+Pi3
+0.035
+0.023
+0.037
+0.021
+0.226
+0.165
+0.148
+0.081
+0.146
+0.094
+0.085
+0.044
+0.208
+0.112
+0.105
+0.047
+0.102
+0.054
+0.051
+0.023
+0.783
+0.831
+0.833
+0.852
+0.888
+0.922
+0.951
+0.966
+Ours
+0.018
+0.081
+0.041
+0.048
+0.023
+0.854
+0.953
+Table 17: 7-Scenes depth and surface metrics. Accuracy and completeness are in m (↓); AbsRel (↓);
+N.C. is higher-is-better.
+Method
+AbsRel ↓
+Accuracy ↓
+Completeness ↓
+N.C. ↑
+Mean
+Median
+Mean
+Median
+Mean
+Median
+DA3-Large
+DA3-Giant
+VGGT
+Pi3
+0.050
+0.049
+0.058
+0.049
+0.016
+0.014
+0.017
+0.011
+0.006
+0.005
+0.005
+0.004
+0.020
+0.019
+0.024
+0.015
+0.006
+0.007
+0.010
+0.007
+0.606
+0.614
+0.612
+0.611
+0.666
+0.679
+0.675
+0.674
+Ours
+0.047
+0.011
+0.004
+0.019
+0.007
+0.602
+0.659
+Our model achieves the lowest or tied-lowest Chamfer accuracy in these tables and the lowest depth
+AbsRel on ETH3D and 7-Scenes. Completeness and normal consistency show a mixed ranking:
+strong pointwise accuracy does not imply the best result on every surface metric.
+24
+E.2
+Evaluation on Dynamic Scenes
+We evaluate video depth on Sintel, Bonn, and KITTI and camera trajectories on Sintel and TUMdynamics, following the evaluation protocol of Wang et al. [2025b]. Video depth uses sequence-level
+scale-and-shift alignment with a least-absolute-deviation objective; dataset scores are weighted by
+the number of valid pixels. Tables 18 and 19 report the results.
+Table 18: Video depth estimation. Each dataset reports AbsRel (↓) and the fraction of predictions
+with depth ratio δ < 1.25 (↑).
+Sintel
+Method
+Bonn
+KITTI
+AbsRel ↓
+δ < 1.25 ↑
+AbsRel ↓
+δ < 1.25 ↑
+AbsRel ↓
+δ < 1.25 ↑
+DA3-Large
+DA3-Giant
+VGGT
+Pi3
+0.2523
+0.2122
+0.2258
+0.2044
+0.6697
+0.6936
+0.6854
+0.7362
+0.0471
+0.0466
+0.0495
+0.0454
+0.9729
+0.9727
+0.9732
+0.9745
+0.0537
+0.0529
+0.0589
+0.0353
+0.9728
+0.9775
+0.9621
+0.9871
+Ours
+0.1983
+0.6922
+0.0455
+0.9743
+0.0415
+0.9772
+Table 19: Camera trajectory estimation. ATE and translational/rotational RPE are lower-is-better.
+Trajectories are aligned by Sim(3); ATE is the root-mean-square camera-center error. RPE is the
+root-mean-square relative-pose error between consecutive evaluated frames, with translation in meters
+and rotation in degrees.
+Sintel
+Method
+TUM-dynamics
+ATE (m)
+RPE tr. (m)
+RPE rot. (◦ )
+ATE (m)
+RPE tr. (m)
+RPE rot. (◦ )
+DA3-Large
+DA3-Giant
+VGGT
+Pi3
+0.1307
+0.0961
+0.1715
+0.0729
+0.0628
+0.0601
+0.0615
+0.0373
+0.8016
+0.8211
+0.4704
+0.2875
+0.0120
+0.0111
+0.0118
+0.0140
+0.0104
+0.0089
+0.0100
+0.0088
+0.6722
+0.6923
+0.3094
+0.3059
+Ours
+0.1191
+0.0429
+0.3542
+0.0090
+0.0082
+0.3185
+Our model obtains the lowest Sintel depth AbsRel and the lowest TUM ATE and translational RPE
+among these methods. Pi3 performs better on several other metrics, including both depth metrics on
+KITTI and all three trajectory metrics on Sintel. Our large training corpus is predominantly static
+(Section A.1), whereas Pi3 also uses an internal dynamic-scene dataset [Wang et al., 2025b]; this
+difference may contribute to its advantage on some dynamic-scene metrics.
+F
+Societal Impact
+DéjàView reconstructs 3D geometry and camera poses from images. While this capability is not new,
+our work brings strong reconstruction quality within reach at a smaller scale than recent feed-forward
+baselines, lowering the overall cost of deployment. Because the model outputs geometry rather than
+photorealistic imagery, the direct risk of deceptive media generation is lower than for image or video
+synthesis models, though deployments that combine reconstruction with generative rendering should
+still consider provenance signals such as watermarking [Wen et al., 2023]. From an environmental
+perspective, our ViT-B model is trained on 128 H100 GPUs, comparable to other recent feed-forward
+reconstruction methods. At inference, however, it operates with roughly an order of magnitude fewer
+parameters and a memory footprint of under 5 GiB at 24 input views, reducing the per-query resource
+cost of deployment relative to the larger baselines we evaluate.
+25
+G
+Additional Qualitative Results
+Figure 10: Qualitative results. Predicted point clouds and cameras for in-the-wild captures.
+26
+NeurIPS Paper Checklist
+1. Claims
+Question: Do the main claims made in the abstract and introduction accurately reflect
+the paper’s contributions and scope?
+Answer: [Yes]
+Justification: The abstract and Section 1 state our two contributions (a weight-tied
+recurrent block trained with variable step count K, and the directional-refinement
+analysis) and the scope of the empirical claim (matching or outperforming larger feedforward baselines on five reconstruction benchmarks at a fraction of the parameters).
+The empirical claims are supported by Section 4.1 and the diagnostics in Section 4.2.
+2. Limitations
+Question: Does the paper discuss the limitations of the work performed by the authors?
+Answer: [Yes]
+Justification: Section 5 discusses the limited extrapolation beyond the trained step
+range, the trade-off between variable-K flexibility and fixed-K specialist quality, and
+the lack of an explicit scene-dynamics model.
+3. Theory assumptions and proofs
+Question: For each theoretical result, does the paper provide the full set of assumptions
+and a complete (and correct) proof?
+Answer: [N/A]
+Justification: The paper presents an empirical contribution and does not include formal
+theorems or proofs.
+4. Experimental result reproducibility
+Question: Does the paper fully disclose all the information needed to reproduce the
+main experimental results of the paper to the extent that it affects the main claims
+and/or conclusions of the paper (regardless of whether the code and data are provided
+or not)?
+Answer: [Yes]
+Justification: Section 3 fully specifies the architecture (recurrent block, decoder heads,
+time conditioning, scale vectors), Section 4 lists training datasets, optimizer, learning
+rate schedule, batch composition, and step counts, and Section A.2 details every
+baseline configuration used in the comparison. Section D.1 additionally documents the
+two-stage training rationale.
+5. Open access to data and code
+Question: Does the paper provide open access to the data and code, with sufficient
+instructions to faithfully reproduce the main experimental results, as described in
+supplemental material?
+Answer: [Yes]
+Justification: Code, evaluation instructions, and training configurations are publicly available at https://github.com/nv-tlabs/dvlt, and trained weights are
+available at https://huggingface.co/nvidia/dvlt. The repository documents
+installation, dataset preparation, and evaluation on the five main benchmarks. Training
+datasets are available from their original providers and are listed in Section A.1.
+6. Experimental setting/details
+Question: Does the paper specify all the training and test details (e.g., data splits,
+hyperparameters, how they were chosen, type of optimizer) necessary to understand
+the results?
+Answer: [Yes]
+Justification: Section 4 specifies the optimizer (AdamW), learning rates and schedules for both training stages, weight decay, loss weights, the variable-K sampling
+distribution, training step counts, image resolution, and view-count range. Evaluation
+datasets, metrics, and the Sim(3) alignment protocol are specified in Section 4.1, and
+per-baseline checkpoints and configurations are in Section A.2.
+27
+7. Experiment statistical significance
+Question: Does the paper report error bars suitably and correctly defined or other
+appropriate information about the statistical significance of the experiments?
+Answer: [No]
+Justification: We report results from single training runs and do not include error
+bars over training seeds. Multi-seed runs are computationally impractical for the main
+comparisons. The diagnostics in Section 4.2 use a shared training protocol so that
+variants are directly comparable.
+8. Experiments compute resources
+Question: For each experiment, does the paper provide sufficient information on the
+computer resources (type of compute workers, memory, time of execution) needed to
+reproduce the experiments?
+Answer: [Yes]
+Justification: Section 4 states that training uses 128 H100 GPUs with the specified
+per-step token and image budgets. Table 3 reports inference compute (TFLOPs), perimage compute, and peak inference memory measured on a single A100 with 24 input
+views. Section F also discusses training compute.
+9. Code of ethics
+Question: Does the research conducted in the paper conform, in every respect, with
+the NeurIPS Code of Ethics https://neurips.cc/public/EthicsGuidelines?
+Answer: [Yes]
+Justification: The work uses publicly available academic datasets and develops a 3D
+reconstruction model. We have reviewed the NeurIPS Code of Ethics and the research
+conforms with it.
+10. Broader impacts
+Question: Does the paper discuss both potential positive societal impacts and negative
+societal impacts of the work performed?
+Answer: [Yes]
+Justification: Section F discusses the positive impact of lowering the resource cost of
+3D reconstruction at inference, the relatively limited deceptive-media risk because the
+model outputs geometry rather than photorealistic imagery, and the implications for
+downstream pipelines that combine reconstruction with generative rendering.
+11. Safeguards
+Question: Does the paper describe safeguards that have been put in place for responsible release of data or models that have a high risk for misuse (e.g., pre-trained language
+models, image generators, or scraped datasets)?
+Answer: [N/A]
+Justification: The model outputs 3D geometry and camera poses rather than photorealistic imagery, so does not present the misuse profile of generative image or video
+models. The training data consists of publicly released academic 3D reconstruction
+datasets.
+12. Licenses for existing assets
+Question: Are the creators or original owners of assets (e.g., code, data, models), used
+in the paper, properly credited and are the license and terms of use explicitly mentioned
+and properly respected?
+Answer: [Yes]
+Justification: All baselines, training datasets, evaluation datasets, and the DINOv2
+encoder are cited in the corresponding sections of the paper (Sections 3, 4, 4.1 and A.2).
+All are publicly released assets used under their published terms of use.
+13. New assets
+Question: Are new assets introduced in the paper well documented and is the documentation provided alongside the assets?
+28
+Answer: [Yes]
+Justification: The released code is documented in the repository README and accompanying installation, data, and evaluation documentation (https://github.com/
+nv-tlabs/dvlt). The released model includes a configuration, model card describing its architecture, training data, intended use and limitations, and license (https:
+//huggingface.co/nvidia/dvlt). Code is primarily licensed under Apache 2.0,
+with third-party licenses documented separately; model weights are released under the
+NVIDIA non-commercial license.
+14. Crowdsourcing and research with human subjects
+Question: For crowdsourcing experiments and research with human subjects, does
+the paper include the full text of instructions given to participants and screenshots, if
+applicable, as well as details about compensation (if any)?
+Answer: [N/A]
+Justification: The paper does not involve crowdsourcing or research with human
+subjects.
+15. Institutional review board (IRB) approvals or equivalent for research with human
+subjects
+Question: Does the paper describe potential risks incurred by study participants,
+whether such risks were disclosed to the subjects, and whether Institutional Review
+Board (IRB) approvals (or an equivalent approval/review based on the requirements of
+your country or institution) were obtained?
+Answer: [N/A]
+Justification: The paper does not involve human subjects.
+16. Declaration of LLM usage
+Question: Does the paper describe the usage of LLMs if it is an important, original, or
+non-standard component of the core methods in this research? Note that if the LLM
+is used only for writing, editing, or formatting purposes and does not impact the core
+methodology, scientific rigor, or originality of the research, declaration is not required.
+Answer: [N/A]
+Justification: LLMs are not a component of our core methodology.
+29

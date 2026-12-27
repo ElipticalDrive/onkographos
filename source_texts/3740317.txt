@@ -1,0 +1,462 @@
+Contribute to edvn0/lathe development by creating an account on GitHub.
+
+GPU texture compression: BC7 and BC5 on a background compute queue (cold Sponza 55 s to 13 s) by edvn0 · Pull Request #113 · edvn0/lathe · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+edvn0
+commented
+Oct 31, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Owner
+What
+Texture compression moves from the CPU (UASTC encode, then transcode to BC7/BC5) to a compute shader. A cold Sponza load goes from 55 s to 13 s (it was 82 s before #111).
+texture_compress.slang: one thread per 4x4 block. BC7 is mode 6 (principal axis, two least-squares refinements, p-bit search, anchor fix-up); BC5 is two BC4 blocks from the red and green channels. Layout and tables follow the Khronos Data Format Specification (section 20.1).
+GpuTextureEncoder: takes a batch of images or mip levels in one dispatch (a job table and a binary search per block), keeps its buffers between calls, and uses buffer device addresses with push constants only (no descriptor sets).
+Background queue: queue selection now reserves a spare queue of the compute family that no frame uses, so another thread can submit without synchronising with the render thread. Devices without a spare queue use the CPU path.
+GpuTextureService: one thread owns the encoder; the texture workers submit their mip chains and wait. Requests that queue up while a batch runs go out together, in one format per batch, within a memory budget.
+Texture pipeline: a cache miss tries the GPU first (BC7 SRGB for colour, BC7 UNORM for data, BC5 for normal maps) and falls back to the CPU encoder on any failure. A failed backend is never asked again. The cached KTX2 files are the same kind as before.
+Shutdown order: the service is released before the device is destroyed, and waiting workers give up instead of re-encoding on the CPU.
+Flags: --gpu-texture-encoder on|off (default on), --gpu-texture-bench=IMAGE|DIR.
+Measurements (RTX 4070 Ti Super, Release)
+CPU (before)
+GPU
+2048x2048 level
+~610 ms (whole chain)
+~1.1 ms
+BC7 PSNR, 69 Sponza textures
+baseline
+median +0.30 dB; better on 60, within 0.05 dB on 3, worse on 5
+BC5 PSNR, terrain normal map (R, G)
+31.14 dB
+37.34 dB
+Cold Sponza load
+55 s
+13 s
+The worst real BC7 regression is 1.6 dB, on an alpha texture where the CPU path mixes BC7 modes. (One flat-colour texture reads as a large loss only because the CPU result is exactly lossless and capped at 99 dB; both look identical.)
+Batching more than one request per dispatch turned out not to matter on its own (0.9x on the 69-image directory): once the buffers persist between calls, a dispatch costs about 0.6 ms with copies. The win is the compute itself. The batching still coalesces concurrent requests from the worker threads.
+Also fixed
+Linked shader sets from the binary cache (separate commit): a set could mix cached binaries and SPIR-V, which Vulkan forbids (VUID-vkCreateShadersEXT-pCreateInfos-08402). It never ran before Cache layer: SQLite-indexed CacheStore, shader binary cache fixes, faster cold texture loads #111 made the binary cache work; validation caught it. A set now uses binaries only when every stage has one. A run with a deliberately mixed hit/miss cache now reports zero validation errors.
+Testing
+cargo xtask test: 882 tests pass. New tests cover queue selection with a background queue, the service (coalescing, format separation, batch budget, sticky failure, wrong result count, shutdown, concurrent submitters) and the pipeline with a fake backend (BC7 SRGB/UNORM, BC5, cache round trip, CPU fallback). They need no GPU, and the threading tests were looped 40 times without a failure.
+--validation=on run of a cold Sponza load: no validation errors.
+Visual check of a Sponza screenshot from a GPU-encoded cache.
+Not done: a ThreadSanitizer run of the service.
+Notes
+Mode 6 only. The CPU path emits mode 6 for opaque textures anyway, but multi-mode encoding (two-subset modes) would help hard alpha edges.
+Batches are capped at 256 MB of pixels; a single texture larger than that still goes as a batch of its own.
+🤖 Generated with Claude Code
+edvn0
+and others
+added 4 commits
+October 31, 2026 12:59
+feat(assets): Prototype a GPU BC7 encoder (mode 6) and a --bc7-bench …
+…
+715366a
+```
+…to measure it
+
+One compute thread per 4x4 block: principal axis, two least-squares refinements,
+p-bit search, index selection with the anchor fix-up, packed per the Khronos
+Data Format Specification. It runs through buffer device addresses with push
+constants only, so it needs no descriptor sets.
+
+--bc7-bench=IMAGE encodes the image on the GPU and with the engine's CPU path
+(UASTC to BC7, which emits only mode 6 for opaque textures) and prints times and
+PSNR against the original, decoded with the library libktx carries.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+```
+feat(gpu): Reserve a background compute queue and make the BC7 encode…
+…
+a8a5e19
+```
+…r batch-capable
+
+The queue selection now sets aside a spare queue of the compute family that no
+frame uses, so another thread may submit to it without synchronising with the
+render thread. The BC7 encoder takes a batch of images in one dispatch (a job
+table and a binary search per block), keeps its buffers between calls, and
+submits to that queue with its own command pool and fence. --bc7-bench accepts a
+directory.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+```
+fix(gpu): Create a linked shader set from cached binaries only when e…
+…
+28da5b8
+```
+…very stage has one
+
+The stages of a linked set must all use the same code type. With the shader
+binary cache working, a set could find binaries for some stages and not others and
+mix SPIR-V with binary, which the validation layer rejects
+(VUID-vkCreateShadersEXT-pCreateInfos-08402). It now uses binaries for the whole
+set or SPIR-V for the whole set.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+```
+feat(assets): Compress textures to BC7 and BC5 on the GPU
+…
+a44a18a
+```
+The texture pipeline now hands the mip chain of a cache miss to a GpuTextureService
+instead of encoding UASTC on the CPU and transcoding it. The service owns the GPU
+encoder on its own thread, batches whatever has queued up, and submits to the
+background compute queue, so it never shares a queue with the frame. Colour and data
+textures become BC7 (mode 6), normal maps BC5. Any failure (no spare queue, device
+error, shutdown) falls back to the CPU encoder, and a failed backend stops being
+asked.
+
+Cold Sponza load: 55 s to 13 s. On the 69 Sponza textures the GPU's BC7 is as good as
+the CPU's (median +0.3 dB PSNR), and BC5 is far better on normal maps (37.3 dB against
+31.1 dB on the terrain normal map). Encoding a 2048x2048 level takes about 1.1 ms.
+
+- renames the prototype: GpuTextureEncoder, assets/shaders/texture_compress.slang,
+  --gpu-texture-bench (an image, or a directory), --gpu-texture-encoder on|off
+- shutdown order: the service is released before the device is destroyed
+- tests drive the service and the pipeline with a fake backend, so CI needs no GPU
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+```
+This was referenced Oct 31, 2026
+BC7 mode 5 on the GPU for alpha edges, plus fast PNG decode (#115 merged into this)
+#114
+Merged
+Fast PNG decode: libdeflate and a SIMD unfilter (2x, stacked on #114)
+#115
+Merged
+edvn0
+and others
+added 2 commits
+October 31, 2026 14:34
+fix(assets): Treat libktx's basisu headers as system includes
+…
+ef7ece8
+```
+--gpu-texture-bench decodes BC7 with libktx's own encoder library, and its headers
+do not build clean under -Werror -Wpedantic -Wconversion. As a system include
+directory their warnings are not ours, which is what the sanitizer CI job needs.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+```
+fix(core): Stop OpenSSL's exit cleanup from leaking worker threads' e…
+…
+f9609ba
+```
+…rror state
+
+OpenSSL allocates error state per thread, the first time a thread uses it. Since the
+cache layer hashes on the texture pool's workers, that happens on pool threads. By
+default OpenSSL registers a cleanup with atexit(), which runs before the static
+destructors of a pool created earlier, so the pool's threads end after the cleanup
+and never free their state, and LeakSanitizer reports it (this has failed the
+ASan+UBSan job on main since the cache layer was merged: one test, 1144 bytes).
+Initialising OpenSSL with OPENSSL_INIT_NO_ATEXIT lets each thread free its own state
+when it ends. sha256_hex is the only use of OpenSSL in the project.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+```
+Hide details
+View details
+edvn0
+merged commit 7fc970d
+into
+main
+Oct 31, 2026
+4 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+edvn0
+deleted the
+feat/gpu-bc7-encoder
+branch
+October 31, 2026 13:36
+edvn0
+added a commit
+that referenced
+this pull request
+Oct 31, 2026
+Fast PNG decode: libdeflate and a SIMD unfilter (2x, stacked on #114) (…
+…
+f70f38b
+```
+…#115)
+
+Stacked on #114 (base is `feat/bc7-multi-mode`); retarget to `main` once
+#113 and #114 merge.
+
+## What
+
+Almost all of Sponza's textures are 4K PNGs, and stb_image's inflate and
+unfilter were the largest CPU cost of a cold load. PNGs of the kind
+textures use now go through a fast path:
+
+- **libdeflate** inflates the zlib stream (v1.23 via CPM; MIT, noted in
+THIRD_PARTY_NOTICES). It picks its BMI2/AVX2 code at run time, so no
+`-march` flags are needed.
+- **Unfilter in place** with SSE2 for three- and four-byte pixels
+(portable code for the rest and for non-x86). Each row is expanded to
+RGBA right after it is unfiltered, while it is still in cache.
+- **No copies**: the pixels go from the decoder into `DecodedImage` and
+on to the texture pipeline without being duplicated (the pipeline took
+two 64 MB copies per texture before).
+- **Coverage**: 8 bits per channel, not interlaced; grey, grey+alpha,
+RGB, RGBA and palette, each with tRNS. Anything else (16-bit,
+interlaced, low bit depths) and any damaged file returns nothing and
+falls back to stb_image, so behaviour only changes for the better. The
+decoder gives the same pixels as stb_image.
+
+## The one non-obvious thing
+
+Three-byte pixels (RGB, 47 of Sponza's 72 images) were 3-15x slower than
+four-byte ones through the same SSE2 code: a three-byte `memcpy` load or
+store compiles into two accesses, which the store buffer handles badly.
+Measured on one 4096x4096 image: Sub 106 ms, Average 169 ms, Paeth 172
+ms. Using four-byte accesses for every pixel but the last of each row
+(the extra byte is overwritten by the next pixel; the last pixel stays
+exact, so nothing is read or written past a row) brings them to 7, 16
+and 50 ms, the same as RGBA.
+
+## Results (RTX 4070 Ti Super host, Release)
+
+| | before | after |
+|---|---|---|
+| 72 Sponza 4K PNGs, one thread (`--gpu-texture-bench`) | 19.4 s | 9.6 s
+|
+| Decode CPU time in a cold Sponza load | 28.5 s | 15.5 s |
+| Cold Sponza load, wall clock | ~13 s | ~12 s |
+
+The wall-clock gain is small because decode is no longer the limit: mip
+generation (about 12 s of CPU), cache writes (about 8 s) and the GPU
+service (a 4K texture's batch takes 16-30 ms in a real load against 4.5
+ms in isolation, since the GPU is also rendering) dominate now. The
+second commit adds a one-line summary of the GPU texture service at
+shutdown, and per-batch phase timings at debug level, which is how I
+found that.
+
+## Not in this PR
+
+- **JPEG** still uses stb_image. A SIMD decoder (libjpeg-turbo) needs
+`nasm`, which the build image doesn't have.
+- Mip generation (`stb_image_resize2`, about 16% of a cold load) is the
+next biggest CPU cost; a faster filter changes the mips, so it needs a
+decision on quality.
+
+## Testing
+
+`cargo xtask test`: 893 tests pass. The new tests compare the decoder
+with stb_image byte for byte, with and without SIMD, for every colour
+type and each of the five filters forced (via
+`stbi_write_force_png_filter`), odd widths for the SIMD tails, random
+noise, images split over many IDAT chunks, palette and tRNS files built
+by hand, and files that must be declined (16-bit, interlaced, 1-bit,
+out-of-range palette index, bad filter byte, wrong data length, absurd
+dimensions, truncated at every length). A sweep of 400 randomly
+corrupted files checks that nothing crashes.
+
+🤖 Generated with [Claude Code](https://claude.com/claude-code)
+
+---------
+
+Co-authored-by: Claude Sonnet 5.5 <noreply@anthropic.com>
+```
+edvn0
+added a commit
+that referenced
+this pull request
+Oct 31, 2026
+Fast PNG decode: libdeflate and a SIMD unfilter (2x, stacked on #114) (…
+…
+60b53fb
+```
+…#115)
+
+Stacked on #114 (base is `feat/bc7-multi-mode`); retarget to `main` once
+#113 and #114 merge.
+
+## What
+
+Almost all of Sponza's textures are 4K PNGs, and stb_image's inflate and
+unfilter were the largest CPU cost of a cold load. PNGs of the kind
+textures use now go through a fast path:
+
+- **libdeflate** inflates the zlib stream (v1.23 via CPM; MIT, noted in
+THIRD_PARTY_NOTICES). It picks its BMI2/AVX2 code at run time, so no
+`-march` flags are needed.
+- **Unfilter in place** with SSE2 for three- and four-byte pixels
+(portable code for the rest and for non-x86). Each row is expanded to
+RGBA right after it is unfiltered, while it is still in cache.
+- **No copies**: the pixels go from the decoder into `DecodedImage` and
+on to the texture pipeline without being duplicated (the pipeline took
+two 64 MB copies per texture before).
+- **Coverage**: 8 bits per channel, not interlaced; grey, grey+alpha,
+RGB, RGBA and palette, each with tRNS. Anything else (16-bit,
+interlaced, low bit depths) and any damaged file returns nothing and
+falls back to stb_image, so behaviour only changes for the better. The
+decoder gives the same pixels as stb_image.
+
+## The one non-obvious thing
+
+Three-byte pixels (RGB, 47 of Sponza's 72 images) were 3-15x slower than
+four-byte ones through the same SSE2 code: a three-byte `memcpy` load or
+store compiles into two accesses, which the store buffer handles badly.
+Measured on one 4096x4096 image: Sub 106 ms, Average 169 ms, Paeth 172
+ms. Using four-byte accesses for every pixel but the last of each row
+(the extra byte is overwritten by the next pixel; the last pixel stays
+exact, so nothing is read or written past a row) brings them to 7, 16
+and 50 ms, the same as RGBA.
+
+## Results (RTX 4070 Ti Super host, Release)
+
+| | before | after |
+|---|---|---|
+| 72 Sponza 4K PNGs, one thread (`--gpu-texture-bench`) | 19.4 s | 9.6 s
+|
+| Decode CPU time in a cold Sponza load | 28.5 s | 15.5 s |
+| Cold Sponza load, wall clock | ~13 s | ~12 s |
+
+The wall-clock gain is small because decode is no longer the limit: mip
+generation (about 12 s of CPU), cache writes (about 8 s) and the GPU
+service (a 4K texture's batch takes 16-30 ms in a real load against 4.5
+ms in isolation, since the GPU is also rendering) dominate now. The
+second commit adds a one-line summary of the GPU texture service at
+shutdown, and per-batch phase timings at debug level, which is how I
+found that.
+
+## Not in this PR
+
+- **JPEG** still uses stb_image. A SIMD decoder (libjpeg-turbo) needs
+`nasm`, which the build image doesn't have.
+- Mip generation (`stb_image_resize2`, about 16% of a cold load) is the
+next biggest CPU cost; a faster filter changes the mips, so it needs a
+decision on quality.
+
+## Testing
+
+`cargo xtask test`: 893 tests pass. The new tests compare the decoder
+with stb_image byte for byte, with and without SIMD, for every colour
+type and each of the five filters forced (via
+`stbi_write_force_png_filter`), odd widths for the SIMD tails, random
+noise, images split over many IDAT chunks, palette and tRNS files built
+by hand, and files that must be declined (16-bit, interlaced, 1-bit,
+out-of-range palette index, bad filter byte, wrong data length, absurd
+dimensions, truncated at every length). A sweep of 400 randomly
+corrupted files checks that nothing crashes.
+
+🤖 Generated with [Claude Code](https://claude.com/claude-code)
+
+---------
+
+Co-authored-by: Claude Sonnet 5.5 <noreply@anthropic.com>
+```
+edvn0
+added a commit
+that referenced
+this pull request
+Oct 31, 2026
+BC7 mode 5 on the GPU for alpha edges, plus fast PNG decode (#115 mer…
+…
+e51141a
+```
+…ged into this) (#114)
+
+Based on `main` now that #113 is merged. This branch carries two
+changes:
+
+## 1. BC7 mode 5 on the GPU (the original content of this PR)
+
+The GPU compressor wrote BC7 mode 6 only and lost to the CPU encoder on
+a few alpha textures (up to 1.6 dB), because mode 6 stores alpha
+together with colour. Each block is now encoded as **mode 6 and mode 5**
+and the one with less error is kept. Mode 5 has 7-bit RGB endpoints with
+two-bit indices and, separately, 8-bit alpha endpoints with their own
+two-bit indices, so a hard cut-out edge costs nothing in alpha. The
+shader is structured around a `Candidate` (block and error) per mode, so
+another mode is one function and one comparison.
+
+Sponza's 69 textures (1024x1024), GPU against the CPU path, PSNR over
+RGBA:
+
+| | mode 6 only | modes 6 + 5 |
+|---|---|---|
+| better than CPU | 60 | **64** |
+| worse than CPU | 4 (worst -1.64 dB) | **1** (by 0.09 dB) |
+| median difference | +0.30 dB | +0.39 dB |
+
+No texture is worse than with mode 6 alone; 18 improved (up to +4.1 dB).
+GPU time is unchanged (0.24 ms median per 1024x1024 level). The 72 real
+4K images in `main_sponza.glb` encode in about 250-340 ms of compute in
+total (about 3.4 ms each), and on 8 of them the GPU beats the CPU path
+every time (BC7 by +0.1 to +1.9 dB, BC5 normal maps by +0.3 to +7 dB).
+
+Not included: partition modes (two subsets) and rotation, which need the
+64-entry partition tables; the remaining gap is 0.09 dB on one texture.
+
+## 2. Fast PNG decode (#115, merged into this branch)
+
+PNGs of the kind textures use (8 bits per channel, not interlaced; grey,
+grey+alpha, RGB, RGBA, palette, each with tRNS) are decoded with
+libdeflate and an in-place SIMD unfilter, straight into the result with
+no copies; anything else, and any damaged file, falls back to stb_image,
+and the pixels are byte-identical to stb's. Three-byte pixels were 3-15x
+slower than four-byte ones until the loads and stores were made four
+bytes wide (the extra byte is overwritten by the next pixel; the last
+pixel of a row stays exact).
+
+| | before | after |
+|---|---|---|
+| 72 Sponza 4K PNGs, one thread | 19.4 s | 9.6 s |
+| Decode CPU time in a cold Sponza load | 28.5 s | 15.5 s |
+| Cold Sponza load, wall clock | ~13 s | ~12 s |
+
+The wall-clock gain is small because decode is no longer the limit: mip
+generation (about 12 s of CPU), cache writes (about 8 s) and the GPU
+service (a 4K texture's batch takes 16-30 ms in a real load against 4.5
+ms in isolation) dominate now. Also adds a shutdown summary of the GPU
+texture service, and per-batch phase timings at debug level. JPEG still
+uses stb_image (a SIMD decoder needs `nasm` in the build image).
+
+## CI fixes this includes
+
+The sanitizer job (ASan+UBSan, `-Werror`) was failing on #113 and on
+`main`. #113's merge carried the fixes for the OpenSSL leak and the
+basisu system include; the rest are in this branch's second commit:
+`read_whole_file`'s `FILE` deleter type (`-Wignored-attributes`), an
+unused variable in the encoder, and a narrowing conversion in the PNG
+test. All 893 tests pass locally in the CI configuration (Debug,
+`-DLATHE_SANITIZE=ON -DLATHE_WERROR=ON`).
+
+## Testing
+
+`cargo xtask test`: 893 tests pass, in Release and under ASan/UBSan with
+`-Werror`. The decoder tests compare with stb_image byte for byte for
+every colour type and filter, with and without SIMD, plus declined and
+corrupt files and a 400-file corruption sweep.
+
+🤖 Generated with [Claude Code](https://claude.com/claude-code)
+
+---------
+
+Co-authored-by: Claude Sonnet 5.5 <noreply@anthropic.com>
+```
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

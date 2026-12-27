@@ -1,0 +1,119 @@
+--- v005.md
++++ v006.md
+@@ -8,16 +8,16 @@
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Input:** Ray origin $\mathbf{o}$, ray direction $\mathbf{d}$, SH grid data (coefficients for radiance and density), grid geometry (stride, size, links), and optimization parameters (`stop_thresh`, `sparsity_loss`, `gout`) [S1, unofficial].
++*   **Input:** Ray origin $\mathbf{o}$, ray direction $\mathbf{d}$, SH grid data (coefficients for radiance and density, grid links, stride, size, basis dimension), and optimization parameters (`stop_thresh`, `sparsity_loss`, `gout`, `step_size`) [S1, unofficial].
+ *   **Output:** Accumulated color, alpha (transmission), and gradients for SH coefficients, density, and mask [S1, unofficial].
+ 
+ **Data Structures:**
+ The implementation relies on shared memory arrays for warp-level reduction, specifically sized for the number of rays per block and the SH basis dimension (`grid.basis_dim`, typically 9 for degree 1) [S1, unofficial]:
+-*   `sphfunc_val[RAY_PER_BLOCK][9]`: Stores SH function values for each ray in the warp [S1, unofficial].
+-*   `grad_sphfunc_val[RAY_PER_BLOCK][9]`: Accumulates gradients for SH coefficients [S1, unofficial].
+-*   `ray_spec[RAY_PER_BLOCK]`: Ray-specific temporary storage [S1, unofficial].
+-*   `temp_storage[RAY_PER_BLOCK]`: Temporary storage for reductions [S1, unofficial].
++*   `sphfunc_val[TRACE_RAY_BKWD_CUDA_RAYS_PER_BLOCK][9]`: Stores SH function values for each ray in the warp [S1, unofficial].
++*   `grad_sphfunc_val[TRACE_RAY_CUDA_RAYS_PER_BLOCK][9]`: Accumulates gradients for SH coefficients [S1, unofficial].
++*   `ray_spec[TRACE_RAY_BKWD_CUDA_RAYS_PER_BLOCK]`: Ray-specific temporary storage [S1, unofficial].
++*   `temp_storage[TRACE_RAY_CUDA_RAYS_PER_BLOCK]`: Temporary storage for reductions [S1, unofficial].
+ 
+ **Algorithm Steps:**
+-1.  **Initialization:** Initialize `log_transmit` to 0.0 or an input value [S1, unofficial]. Initialize `accum` (accumulated color) to 0.0 [S1, unofficial]. Initialize `grad_common` and gradient accumulators to 0.0 [S1, unofficial].
++1.  **Initialization:** Initialize `log_transmit` to 0.0 or an input value [S1, unofficial]. Initialize `accum` (accumulated color) to 0.0 [S1, unofficial].
+ 2.  **Marching Loop:** Iterate over ray steps $t$ with increment `opt.step_size` [S1, unofficial].
+     *   **Sample:** Evaluate the scene at the current ray position to obtain density $\sigma$ and SH radiance coefficients [S1, unofficial].
+@@ -86,61 +86,56 @@
+     grad_common = 0.0
+     grad_sphfunc_val = [0.0] * grid.basis_dim
+-    
+-    for t in range(opt.max_steps):
++    t = 0.0
++
++    for _ in range(opt.max_steps):
+         if math.exp(log_transmit) < opt.stop_thresh:
+             break
+-            
+-        pos = ray_origin + t * ray_direction
++
++        pos = ray_origin + ray_direction * t
+         sigma, sphfunc_val = sample_grid(pos, grid)
+         pcnt = opt.step_size * sigma
+         weight = math.exp(log_transmit) * (1.0 - math.exp(-pcnt))
+         log_transmit -= pcnt
+-        
+-        # Color accumulation (warp-level segmented sum abstracted)
+-        weighted_lane_color = compute_color(sphfunc_val, weight)
++
++        weighted_lane_color = [c * weight for c in sphfunc_val]
+         lane_color_total = sum(weighted_lane_color) + 0.5
+         total_color = max(lane_color_total, 0.0)
+         color_in_01 = (total_color == lane_color_total)
+-        
++
+         total_color *= opt.gout
+         grad_common = weight * color_in_01 * opt.gout
+-        curr_grad_color = sphfunc_val * grad_common
+-        
+-        if grid.basis_type != BASIS_TYPE_SH:
+-            curr_grad_sphfunc = compute_color(sphfunc_val, grad_common)
+-            # Warp shuffle down/add reductions with offsets 2*grid.basis_dim and grid.basis_dim
+-            grad_sphfunc_val = shuffle_reduce_add(curr_grad_sphfunc, grad_sphfunc_val, grid.basis_dim)
+-            
++        curr_grad_color = [c * grad_common for c in sphfunc_val]
++
++        if grid.basis_type != "BASIS_TYPE_SH":
++            curr_grad_sphfunc = [c * grad_common for c in sphfunc_val]
++            for i in range(grid.basis_dim):
++                grad_sphfunc_val[i] += curr_grad_sphfunc[i]
++
+         accum -= weight * total_color
+         curr_grad_sigma = opt.step_size * (total_color * math.exp(log_transmit) - accum)
+-        
++
+         if opt.sparsity_loss > 0.0:
+             curr_grad_sigma += opt.sparsity_loss * (4.0 * sigma / (1.0 + 2.0 * sigma * sigma))
+-            
+-        # Backward propagation to grid
+-        trilerp_backward_cuvol_one(grid, grads.grad_sh_out, curr_grad_color)
+-        if lane_id == 0:
+-            trilerp_backward_cuvol_one_density(grid, grads, curr_grad_sigma)
+-            
++
++        trilerp_backward_cuvol_one(grid, grads.grad_sh_out, curr_grad_color, pos)
++        trilerp_backward_cuvol_one_density(grid, grads, curr_grad_sigma, pos)
++
++        t += opt.step_size
++
+     return total_color, accum
+ 
+-def compute_color(sphfunc_val, weight):
+-    """Compute weighted color from SH coefficients."""
+-    return [c * weight for c in sphfunc_val]
+-
+-def shuffle_reduce_add(new_grads, acc_grads, basis_dim):
+-    """Perform warp shuffle down/add reductions."""
+-    for i in range(basis_dim):
+-        acc_grads[i] += new_grads[i]
+-    return acc_grads
+-
+-def trilerp_backward_cuvol_one(grid, grad_sh_out, curr_grad_color):
+-    """Propagate color gradients to SH coefficients via trilinear interpolation backward pass [G]."""
+-    # Standard trilinear gradient distribution to grid cells [G]
++def sample_grid(pos, grid):
++    """Trilinear interpolation of density and SH coefficients from grid [G]."""
++    # Fetch grid values at pos using trilinear interpolation
+     pass
+ 
+-def trilerp_backward_cuvol_one_density(grid, grads, curr_grad_sigma):
++def trilerp_backward_cuvol_one(grid, grad_sh_out, curr_grad_color, pos):
++    """Propagate color gradients to SH coefficients via trilinear interpolation backward pass [G]."""
++    # Compute trilinear interpolation weights for pos, distribute curr_grad_color to neighboring cells in grad_sh_out
++    pass
++
++def trilerp_backward_cuvol_one_density(grid, grads, curr_grad_sigma, pos):
+     """Propagate density gradients to grid cells and mask [G]."""
+-    # Standard density gradient distribution [G]
++    # Compute trilinear interpolation weights for pos, distribute curr_grad_sigma to grad_density_out and mask_out
+     pass
+ ```

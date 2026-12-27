@@ -1,0 +1,259 @@
+<h1 align="center">MonoDiffSplat</h1>
+<h2 align="center">Iterative Single-View 3D Reconstruction via Plane-Guided Depth Refinement and Video Diffusion</h2>
+
+<p align="center">
+    <img src="assets/images/pipeline.svg" width="95%">
+    <br>
+    <em>MonoDiffSplat pipeline overview.</em>
+</p>
+
+<p align="center">
+    <a href="LICENSE.txt"><img src="https://img.shields.io/badge/License-Apache%202.0-blue.svg" alt="License"></a>
+    <a href="docs/manual_setup.md"><img src="https://img.shields.io/badge/Install-Guide-orange" alt="Install Guide"></a>
+    <a href="#quick-start"><img src="https://img.shields.io/badge/Quick%20Start-yellow" alt="Quick Start"></a>
+</p>
+
+MonoDiffSplat is a single-view-first 3D reconstruction pipeline that also supports sparse multi-view inputs. Built on top of [G4Splat](https://arxiv.org/abs/2510.12099), it combines **Depth Anything 3**, **See3D**, plane-aware depth refinement, and **2D Gaussian Splatting** in an iterative stage-chained workflow. This repository documents and implements G4Splat-derived extensions for the low-view regime; it is not a standalone benchmark claim.
+
+The main repository-level changes over upstream G4Splat:
+
+- **Depth Anything 3 bootstrap** for the initial monocular depth + global alignment, including single-view runs.
+- **Base-cloud-anchored depth refinement** — See3D depth is aligned against the previous round's QC point cloud, with persisted plane models chained across stages.
+- **Geometry-branch normals** — plane extraction on See3D views uses normals from raw mono depth, avoiding projective distortion from GS-aligned warps.
+- **Structured See3D view selection** — fixed trajectory mix (parallax, dolly, orbit, top-down, plane-guided) with coverage-driven NVR selection and input-view feather merging.
+- **Iterative refinement** — up to three rounds of render → inpaint → depth-refine → retrain, with QC-gated geometry injection and floater cleanup on each resume.
+
+---
+
+## Pipeline Overview
+
+MonoDiffSplat starts with a bootstrap pass (DA3 depth → planes → refine → train → render), then repeats up to three iterative rounds of See3D inpaint → base-cloud-anchored depth refinement → checkpoint → resumed 2DGS training with delta injection → render. Round 3 additionally runs a regression gate on QC stats before the final resume; finalization then does held-out evaluation. Tetra mesh extraction is available as an optional final export stage.
+
+With the default config, stage count depends on `INPAINT_ROUNDS`: **1** → 13 stages (0–12), **2** → 18 stages (0–17), **3** → 23 stages (0–22). Enabling tetra mesh export adds one final stage, yielding **14 / 19 / 24**. Each refinement round anchors against the previous stage's QC point cloud and carries forward plane models and Gaussian checkpoints across resumes. For exact stage numbering in a given mode, use `python run.py --list_stages --inpaint_rounds N`.
+
+---
+
+## Quick Start
+
+1. Clone the repository.
+
+```bash
+git clone https://github.com/smh-hosseiny/MonoDiffSplat.git --recursive
+cd MonoDiffSplat
+```
+
+2. Create the environment.
+
+```bash
+conda env create -f environment.yml
+conda activate monodiffsplat
+bash post_install.sh           # add --with-viz to also install detectron2 (plane QC overlays)
+```
+
+`environment.yml` installs the Conda system deps and the CUDA-matched PyTorch wheels. `post_install.sh` then installs the project (from [`pyproject.toml`](pyproject.toml)) and the pinned VCS packages (`pytorch3d`, `segment-anything`, optionally `detectron2`) in a second pass. For manual setup or troubleshooting, see [docs/manual_setup.md](docs/manual_setup.md). To run the FastAPI demo server instead of (or in addition to) the CLI pipeline, see the optional [Web App](#web-app) extras install.
+
+3. Build the required CUDA extensions.
+
+```bash
+cd 2d-gaussian-splatting/submodules/diff-surfel-rasterization && python -m pip install --no-build-isolation -e .
+cd ../simple-knn && python -m pip install --no-build-isolation -e .
+cd ../../../
+```
+
+`diff-surfel-rasterization` and `simple-knn` both `import torch` in their `setup.py`, so `--no-build-isolation` is required — otherwise pip's PEP 517 build venv won't see torch and the build fails with `ModuleNotFoundError: No module named 'torch'`. If `cmake` or `make` cannot find CUDA, use the path exports in [docs/manual_setup.md](docs/manual_setup.md).
+
+4. Download the assets.
+
+Get the checkpoints in [Pretrained Models](#pretrained-models) and a dataset in [Data](#data).
+
+5. Edit [`train.sh`](train.sh) for your input regime.
+
+Single-view default:
+
+```bash
+# In train.sh:
+DATASET_NAME="replica"
+SCAN_ID="scan1"
+VIEW_NUM=1
+GAUSSIAN_CONFIG="fast"     # 5k iters/stage
+INPAINT_ROUNDS=1           # round 3 only — the default single-view path
+START_STAGE=0
+END_STAGE=-1               # run through the last stage
+```
+
+Sparse multi-view variant:
+
+```bash
+VIEW_NUM=3
+GAUSSIAN_CONFIG="default"  # 7k iters/stage
+INPAINT_NUM=50             # more See3D candidates
+INPAINT_ROUNDS=3           # full pipeline: rounds 1 + 2 + 3
+```
+
+6. Run the pipeline.
+
+```bash
+bash train.sh
+```
+
+For 24 GB GPUs (RTX 3090), add `--use_downsample_gaussians` to the `python run.py` call in `train.sh`.
+
+> **Note:** Outputs vary across runs due to randomness in See3D, especially in unstructured regions like ceilings.
+
+---
+
+## Key `train.sh` variables
+
+- `DATASET_NAME` / `SCAN_ID`: input scene and matching output folder
+- `VIEW_NUM`: number of input views loaded from `split-{N}views.json`
+- `INPAINT_NUM`: target See3D views per round; post-filter count may be lower
+- `GAUSSIAN_CONFIG`: `fast` (5k) / `default` (7k) / `long` (30k)
+- `INPAINT_ROUNDS`: `1` (default; round 3 only), `2` (rounds 1 + 3), `3` (rounds 1 + 2 + 3)
+- `EXTRACT_TETRA_MESH`: `0` by default; set to `1` to append the optional tetra mesh export stage
+- `TETRA_DOWNSAMPLE`: mesh-export downsample ratio; used only when `EXTRACT_TETRA_MESH=1`
+- `START_STAGE` / `END_STAGE`: partial runs; `END_STAGE=-1` runs through the last stage
+
+Secondary knobs are `GPU_ID`, `SH_DEGREE`, and `VERBOSE`. See3D candidate oversampling lives in [`configs/pipeline.yaml`](configs/pipeline.yaml), not in `train.sh`.
+
+`train.sh` wraps `python run.py`. Use `python run.py --help` for direct invocation and `python run.py --list_stages --inpaint_rounds N` to inspect stage numbering before partial runs.
+
+---
+
+## Optional Mesh Export
+
+Tetra mesh extraction is disabled in the default pipeline. To enable it, install the optional mesh dependencies and set `EXTRACT_TETRA_MESH=1` in [`train.sh`](train.sh) or pass `--extract_tetra_mesh` to `run.py`.
+
+```bash
+conda install -n monodiffsplat -c conda-forge cgal gmp
+cd 2d-gaussian-splatting/submodules/tetra-triangulation
+CUDAHOSTCXX="$CXX" cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.5 .
+make
+python -m pip install -e .
+cd ../../../
+```
+
+`tetra-triangulation` is a raw CMake/CUDA build, so it does not need `--no-build-isolation`, but it does need `CUDAHOSTCXX="$CXX"` so nvcc uses the conda gcc-11 toolchain instead of a newer system `gcc`. The `-DCMAKE_POLICY_VERSION_MINIMUM=3.5` flag is a safety net for envs that ended up with CMake 4+ (which dropped support for the older `cmake_minimum_required` versions used by the FetchContent-pulled pybind11); fresh envs from `environment.yml` pin `cmake<4`, so the flag is a no-op there. See [docs/manual_setup.md](docs/manual_setup.md) for troubleshooting.
+
+---
+
+## Pretrained Models
+
+| Model | Location | How to obtain |
+|-------|----------|---------------|
+| Depth Anything 3 | auto-downloaded | fetched from Hugging Face at runtime |
+| SAM | `checkpoint/segment-anything/` | see snippet below |
+| See3D | `checkpoint/MVD_weights/` | download `MVD_weights` from [See3D](https://github.com/baaivision/See3D), then move it into `checkpoint/` |
+
+```bash
+# SAM
+wget https://dl.fbaipublicfiles.com/segment_anything/sam_vit_h_4b8939.pth \
+     -P ./checkpoint/segment-anything/
+
+# See3D (after downloading MVD_weights from the See3D repo)
+mv YOUR_LOCAL_PATH/MVD_weights ./checkpoint/MVD_weights
+```
+
+---
+
+## Data
+
+Preprocessed datasets are shared with G4Splat. Download from [Hugging Face](https://huggingface.co/datasets/JunfengNi/G4Splat) and unzip into `data/`:
+
+```
+data/
+├── replica/scan*/
+├── scannetpp/scan*/
+├── deepblending/scan*/
+└── denseview/scan1/
+```
+
+Each scene contains an `images/` folder and a `split-{N}views.json` for view selection.
+
+---
+
+## Configuration
+
+Most runs only need `train.sh`: choose the scene, view count, Gaussian schedule, and number of See3D rounds there. The YAML files hold lower-level defaults used by `run.py`; command-line arguments from `train.sh` override matching YAML keys.
+
+| File | When to edit | Main controls |
+|------|--------------|---------------|
+| [`configs/pipeline.yaml`](configs/pipeline.yaml) | Change pipeline behavior beyond `train.sh` | See3D sampling, depth-refine gates, QC export, injection, pruning, warping |
+| [`configs/free_gaussians_refinement/`](configs/free_gaussians_refinement/) | Change 2DGS training schedules | `fast`/`default`/`long` schedules, densification, Gaussian caps, regularization timing |
+| [`configs/trajectory/`](configs/trajectory/) | Use explicit trajectory recipes instead of built-in stage logic | Camera-path mix, interpolation, visualization, selection weights |
+| [`configs/adaptive_tetrahedralization/default.yaml`](configs/adaptive_tetrahedralization/default.yaml) | Tune final mesh extraction | TSDF ratio, interpolation, filtering, neighbors |
+| [`configs/charts_alignment/`](configs/charts_alignment/) and [`configs/mast3r/`](configs/mast3r/) | Legacy/upstream compatibility paths | Chart alignment, MASt3R pose/alignment |
+
+Common knobs:
+
+- `free_gaussians_config`, `sh_degree`, `extract_tetra_mesh`, `tetra_downsample_ratio`: top-level runtime defaults; usually set through `train.sh`.
+- `see3d_candidate_multiplier*`, `batch_da3`, `da3_batch_size`: See3D candidate count and DA3 batching.
+- `local_affine_*`, `segment_scale_*`, `boundary_anchor_*`, `mono_fill_*`: base-cloud-anchored depth refinement.
+- `unified_pc_*`: QC point-cloud export, view quality gates, support filtering, ICP alignment, and occlusion filtering.
+- `plane_fill_*`, `inject_*`, `max_gaussians*`: geometry injection and memory/point-count limits.
+- `warp_*`, `see3d_black_hole_*`, `merge_feather_px`: input-view warping and See3D image cleanup.
+
+For subsystem-level behavior, use the documentation index below.
+
+---
+
+## Results and Outputs
+
+Representative reconstructions:
+
+| Single input view | Generated scene |
+|:---:|:---:|
+| <img src="assets/images/bonsai.JPG" width="380"/> | <img src="assets/images/bonsai.gif" width="380"/> |
+| <img src="assets/images/replica.png" width="380"/> | <img src="assets/images/single_view_replica.gif" width="380"/> |
+| <img src="assets/images/garden.jpg" width="380"/> | <img src="assets/images/garden.gif" width="380"/> |
+
+A run writes to `output/{dataset}/{scan}/`:
+
+- `mast3r_sfm/` — depth estimation, plane masks, refined depths, per-round See3D renders, QC point clouds
+- `free_gaussians/` — Gaussian checkpoints (per-round snapshots in `point_cloud-{ori,s1,s2}/`)
+- `videos/` — rendered trajectories (`0_initial.mp4` → `3_see3d_stage3.mp4` final)
+- `tetra_meshes/` (optional when mesh export is enabled), `eval_iter_{N}.json`, `logs/`
+
+The folders above are the stable top-level outputs. Additional QC and debug artifacts are stage-specific.
+
+---
+
+## Documentation
+
+| Document | Contents |
+|----------|----------|
+| [docs/manual_setup.md](docs/manual_setup.md) | Manual environment setup, CUDA path exports, extension build troubleshooting |
+| [docs/depth_refinement.md](docs/depth_refinement.md) | Base-cloud depth alignment, plane matching, mono-hole gates, unified point-cloud QC |
+| [docs/see3d_inpainting.md](docs/see3d_inpainting.md) | See3D render/inpaint/depth/merge flow, dark-fill repair, round-specific behavior |
+| [docs/gaussian_training.md](docs/gaussian_training.md) | 2DGS schedules, loss terms, input-view warping, injection, densification, pruning |
+| [docs/view_selection.md](docs/view_selection.md) | Novel-camera generation, NVR windows, quality gates, `coverage_greedy` selection |
+
+---
+
+## Web App
+
+A FastAPI demo server is included for browser-based reconstruction:
+
+```bash
+python -m pip install -e ".[webapp]"
+cd webapp && python app.py
+```
+
+Opens at `http://localhost:8000`. Upload images, pick the number of inpainting rounds (1 / 2 / 3) and the regularization strength, track stage-by-stage progress, then view the result in the in-browser Gaussian Splat viewer or download the rendered video + PLY.
+
+---
+
+## Acknowledgements
+
+Built on [G4Splat](https://github.com/DaLi-Jack/G4Splat) (Ni et al., 2025).
+Additional dependencies: [Depth-Anything-3](https://github.com/ByteDance-Seed/Depth-Anything-3),
+[See3D](https://github.com/baaivision/See3D),
+[2DGS](https://github.com/hbb1/2d-gaussian-splatting),
+[Segment Anything](https://github.com/facebookresearch/segment-anything),
+[GOF](https://github.com/autonomousvision/gaussian-opacity-fields).
+Credit for the base G4Splat formulation remains with the original authors; MonoDiffSplat documents and implements the iterative single-view and low-view extensions described in this repository.
+
+---
+
+## License
+
+Apache License 2.0. See [LICENSE.txt](LICENSE.txt).

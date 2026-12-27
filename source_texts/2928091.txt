@@ -1,0 +1,163 @@
+Build reliable Gaussian splat visibility with AABB frustum tests, predictive prefetch margins, GPU compaction, and conservative depth-grid occlusion.
+
+Gaussian Splat Visibility: Frustum and Occlusion Culling | DeepRasterSkip To Article
+Gaussian Splatting Optimization
+Learning guideBack to topics
+Gaussian Splat Visibility: Frustum and Occlusion Culling
+LOD still wastes budget when off-screen or hidden chunks survive long enough to be loaded, sorted, and rendered.
+RenderingIntermediate13 min
+Quick answer: Visibility culling should happen in layers. First, reject chunk bounds outside the camera frustum. Keep a wider frustum and a near-camera region for prefetching. Then use conservative occlusion tests to remove in-view chunks hidden behind resident geometry. In SplatShop, the CPU remains the immediate source of truth; GPU passes compact matching results asynchronously and only drive selection when those results are safe to consume.
+LOD decides how much detail a spatial region deserves. Visibility decides whether that region can contribute at all. Keeping those questions separate prevents the renderer from spending its splat budget, sorting time, and upload bandwidth on chunks that are outside the camera or hidden behind closer geometry.
+This article follows the Streamed SOG path in SplatShop, continuing from Gaussian splat LOD selection. It focuses on the practical handoff between CPU frustum tests, predictive prefetching, GPU compaction, and conservative depth-grid occlusion.
+Separate Visibility from Detail
+A streamed Gaussian scene usually contains several representations of many spatial nodes. Running the LOD selector over every entry would mix three different decisions:
+Decision
+Question
+Typical output
+Frustum visibility
+Can this bound overlap the camera view?
+Visible candidate indices
+Occlusion visibility
+Is a closer resident region hiding it?
+Conservatively visible indices
+LOD selection
+Which representation is worth its cost?
+One desired entry per node
+The order matters. Cheap spatial rejection should shrink the candidate set before expensive ranking, loading, sorting, and rendering. Occlusion can shrink it further, but because it depends on previous GPU work and approximate depth coverage, it needs stricter safety rules than a six-plane frustum test.
+Reject AABBs Against the Frustum
+The view frustum is bounded by left, right, top, bottom, near, and far planes. SplatShop stores an axis-aligned bounding box (AABB) for each Streamed SOG entry and tests that box against all six planes on the CPU.
+For one plane, there is no need to test all eight corners. Choose the corner furthest along the plane normal—the AABB’s positive vertex:
+```
+function isAabbVisible(bound: Aabb, planes: Plane[], margin = 0): boolean {
+  const safeMargin = Math.max(0, margin);
+
+  for (const plane of planes) {
+    const n = plane.normal;
+    const px = n.x >= 0 ? bound.max[0] : bound.min[0];
+    const py = n.y >= 0 ? bound.max[1] : bound.min[1];
+    const pz = n.z >= 0 ? bound.max[2] : bound.min[2];
+
+    if (n.x * px + n.y * py + n.z * pz + plane.d < -safeMargin) {
+      return false;
+    }
+  }
+
+  return true;
+}
+```
+If even that furthest corner lies outside one plane, every other corner is farther outside, so the whole box can be rejected. If no plane rejects it, the test says potentially visible. The box may still sit outside a frustum corner or behind another chunk, but keeping such false positives is safer than removing a chunk that could affect the image.
+An AABB is a pragmatic choice: it is compact, cheap to test, and already useful for LOD and streaming. A tighter oriented box or per-splat test could reject more work, but its additional CPU, storage, and update cost often outweighs the saved chunks.
+Keep Rendering and Prefetch Margins Separate
+A strict frustum boundary is mathematically clean but unfriendly to streaming. A tiny camera turn can reveal a chunk before its data is decoded and resident. SplatShop therefore builds more than one candidate list:
+the visible list uses the normal frustum margin and may participate in rendering now;
+the prefetch-frustum list uses a larger margin and may be requested before it appears;
+the near-prefetch list also includes entries close to the camera, even when they are outside the expanded frustum.
+The render margin protects the screen edge; the larger prefetch margin prepares nearby chunks without treating them as visible.
+The two margins solve different problems. Increasing the visible margin raises current LOD, sorting, and residency pressure. Increasing only the prefetch margin raises speculative I/O and cache pressure. Tune and measure them independently.
+Near prefetch helps when the camera rotates sharply or starts inside a large spatial node. It should still have a bounded distance and its own request budget; otherwise “near” can quietly become “load the whole scene.”
+Mirror the Test on the GPU
+SplatShop can dispatch the same AABB-plane test as a WebGPU compute pass. Each invocation tests one entry. Visible invocations reserve an output slot with an atomic counter and write their entry index into a compact array:
+```
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  let entryIndex = id.x;
+  if (entryIndex >= params.chunkCount) { return; }
+
+  if (aabbIntersectsFrustum(entryIndex, params.margin)) {
+    let outputIndex = atomicAdd(&counters.visibleCount, 1u);
+    visibleIndices[outputIndex] = entryIndex;
+  }
+}
+```
+This compact output is useful to later GPU stages, but asynchronous compute introduces a timing problem: by the time a readback arrives, the camera may have moved and the candidate set may have changed.
+SplatShop handles that conservatively:
+The CPU builds the current visible list immediately.
+The GPU tests the same bounds and margin in parallel.
+The compact GPU result is read back asynchronously.
+It may replace the CPU list only in drive mode, while the camera is stable, with no pending readback, and when the GPU and CPU visible counts match exactly.
+That design makes the GPU pass useful for validation and gradual migration, without letting a stale result create holes. It also avoids a misleading claim that the path is “fully GPU-driven”: SplatShop’s current integration deliberately crosses back to the CPU before LOD selection.
+If a renderer keeps every downstream step on the GPU, it can avoid that readback. But then selection, indirect draw generation, diagnostics, and streaming requests must all consume GPU-owned visibility safely.
+Cull Hidden Chunks with a Coarse Depth Grid
+Frustum culling cannot reject a chunk hidden behind a wall or a closer part of the scan. SplatShop adds a compute occlusion pass called Hi-Z, but its current implementation is not a conventional mipmapped depth pyramid. It uses a fixed coarse screen-space depth grid, 96 × 54 cells by default.
+The distinction is worth making. A traditional hierarchical Z buffer reduces a full-resolution depth texture into mip levels and chooses a level based on projected bound size. SplatShop instead projects chunk AABBs directly into one coarse grid. The simpler representation fits its chunk-level visibility problem and avoids presenting implementation shorthand as a different algorithm.
+Pass 1: clear the grid
+Every cell begins with a far-depth sentinel. The pass also clears the visible counter and per-entry result mask.
+Pass 2: build depth from resident occluders
+Only active chunks represented by a ready render path become occluders. For each one, the compute shader projects all eight AABB corners, finds the covered cell rectangle, estimates the chunk’s nearest depth, and writes it with atomicMin across that rectangle.
+This is deliberately approximate. Filling the projected AABB rectangle can claim more screen coverage than the Gaussians actually provide. The later test therefore needs conservative escape conditions and temporal protection.
+Pass 3: test candidate bounds
+The test shader projects each chunk AABB into the same grid. A candidate remains visible when any covered cell is empty or does not contain a safely nearer occluder. It is removed only when every covered cell indicates occlusion after applying a depth bias.
+Resident occluders write nearest depth into coarse cells. A candidate is culled only when every cell it covers contains a safely nearer depth.
+In simplified form:
+```
+for each covered cell:
+  if cell is empty:
+    visible
+  if cellDepth + bias >= candidateNearestDepth:
+    visible
+
+if no covered cell keeps the candidate:
+  occluded
+```
+The depth bias absorbs quantization, bound projection, and camera-transform error. Too little bias creates false occlusion and holes. Too much bias keeps hidden chunks and reduces the benefit. It is a correctness control first and a performance control second.
+Prefer Conservative Mistakes
+Culling has asymmetric failure costs:
+a false positive keeps an invisible chunk; performance gets slightly worse;
+a false negative removes a visible chunk; the viewer sees a hole or pop.
+SplatShop adds several safeguards around the depth test:
+Use only ready, active chunks as occluders
+A selected chunk is not automatically a valid occluder. Its render path must be resident and ready. Otherwise the depth grid could hide content behind geometry that is not actually being drawn.
+Do not cull the resident fallback that provides coverage
+When applying the returned occlusion result, SplatShop keeps active resident chunks. This protects the representation currently covering a node while finer data loads or visibility changes.
+Require stable occlusion
+For other candidates, an occluded result increments a small per-entry counter. The chunk remains eligible until that counter reaches the configured stable-frame threshold. A visible result resets the counter.
+This is hysteresis, but more precisely it confirms repeated occlusion rather than protecting every recently visible chunk for an arbitrary timer. When the camera is moving, when the pass is disabled, or when no valid result is available, SplatShop stops driving from Hi-Z and resets the counters.
+Consume old GPU results only from a stable camera
+Both GPU visibility and depth-grid occlusion are applied before the next dispatch. SplatShop only lets them drive when the camera has not moved or turned since the previous selection update. That avoids interpreting the previous view’s screen-space result as the current view.
+Tune with Diagnostics
+Visibility optimization is not finished when the frame rate rises. Measure what each layer removes and whether it stays visually correct.
+Useful counters include:
+Counter
+What it reveals
+Candidate / frustum-visible / frustum-culled chunks
+Whether bounds and margins reject meaningful work
+Prefetch-frustum / near-prefetch chunks
+How much speculative loading each policy adds
+GPU result generation and pending state
+Whether readback is current enough to drive
+CPU–GPU visibility mismatch
+Plane, margin, buffer-layout, or stale-result bugs
+Occluder / tested / visible / occluded chunks
+Whether the depth grid has useful coverage
+Hysteresis-protected chunks
+How often temporal stability overrides occlusion
+Selected splats, uploads, sort time, and frame time
+Whether fewer chunks improve the whole pipeline
+Test with camera paths that expose edge cases: fast yaw, strafing past a wall, entering a large bound, revealing thin geometry, teleporting, resizing the viewport, and waiting for a previously hidden region to stream in. A high occlusion count is not a success if it produces missing content.
+Practical Visibility Checklist
+Store one conservative bound for every streamable spatial entry.
+Run the cheapest reliable test first.
+Keep visible, expanded-frustum prefetch, and near-prefetch lists distinct.
+Use the same plane convention and margin on CPU and GPU.
+Version or validate asynchronous GPU results before consuming them.
+Build occlusion only from geometry that is resident and actually rendered.
+Treat coarse depth coverage as approximate.
+Cull only when the whole projected bound is safely behind known depth.
+Add a depth bias and stable-occlusion threshold.
+Protect the resident fallback that prevents holes.
+Reset temporal state when the camera or visibility mode invalidates it.
+Track rejection counts together with visible artifacts and end-to-end frame cost.
+Frequently Asked Questions
+Should visibility culling happen before or after LOD selection?
+Do cheap frustum filtering before LOD ranking so off-screen regions never compete for the splat budget. Occlusion can also reduce the candidate list, but asynchronous or approximate results need a safe fallback. SplatShop keeps the CPU frustum result immediately available and applies validated GPU results only under stable conditions.
+Is SplatShop’s Hi-Z pass a depth pyramid?
+No. Despite the name, the current implementation uses a single coarse screen-space depth grid, 96 × 54 cells by default. Occluder AABBs write minimum depth into covered cells, and candidate AABBs are tested against those cells. A mipmapped hierarchical depth buffer would be a different implementation.
+Why not cull individual Gaussians?
+Chunk-level AABB tests remove large amounts of work with very little metadata and control-flow cost. Per-Gaussian visibility can be useful later in a GPU pipeline, but doing it before streaming or chunk selection would require touching data that chunk culling is intended to avoid loading.
+How large should the prefetch margin be?
+Large enough to cover typical camera motion during I/O, decode, and upload latency, but small enough to stay within cache and bandwidth budgets. Measure it in real camera paths; a fixed world-space margin behaves differently across scene scale and camera speed.
+What Comes Next
+Culling controls which chunks are allowed to participate. The next step is deciding how aggressively their quality should change when device speed, viewport size, or interaction pressure changes. Continue with Gaussian Splatting: Quality Adaptation for Every Device.
+Keep exploring
+Related graphics articles
+Gaussian Splatting OptimizationGaussian Splat Files: Formats, Loading, and DecodingRead article →Gaussian Splatting OptimizationGaussian Splatting LOD: Choosing Detail Under a BudgetRead article →Gaussian Splatting OptimizationGaussian Splatting Optimization: Key Takeaways and PrinciplesRead article →

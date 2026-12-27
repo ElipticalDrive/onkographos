@@ -1,0 +1,359 @@
+BRep CAD kernel in Rust/WASM. Contribute to muni-works/vcad development by creating an account on GitHub.
+
+perf(raytrace): two-level acceleration (TLAS over per-solid BLAS) by ecto · Pull Request #729 · muni-works/vcad · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+ecto
+commented
+Jul 26, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Collaborator
+What
+Adds a two-level acceleration structure to vcad-kernel-raytrace: a TLAS built over per-instance world AABBs, each leaf referencing a shared BLAS (the existing per-solid Bvh) plus an instance transform.
+Why
+Two problems, both in the same place:
+No spatial culling between parts. Every ray was tested against every solid's BVH in a linear loop — render_scene_impl's for (bvh, color) in &prepared, rasterize_rt's equivalent, and the path tracer's Scene::intersect / Scene::occluded. Fine for 3 solids, O(parts) per ray for an assembly.
+Instanced geometry was duplicated. transform_brep cloned a whole BRepSolid and baked the transform in, per instance. A pattern of 100 identical bolts built 100 full BVHs over identical geometry.
+How
+Rays are transformed into BLAS local space instead of geometry being cloned, so N instances of a part share one hierarchy (Tlas::from_placed dedups by Arc pointer identity). Hits map back on the way out:
+t_world = t_local / |M⁻¹d| — keeps depth comparable across differently-scaled instances (a no-op for rigid transforms).
+Normals via inverse transpose (Transform::apply_normal). That covector rule is also what makes mirrored instances come out right, with no negative-determinant special case.
+The top level reuses the same SAH search the BLAS uses: find_best_split/partition are now generic over the payload and the split is factored into sah_split, so there's one implementation rather than two.
+Traversal gained interval variants — trace_closest_range / occluded_range on both Bvh and Tlas — because the path tracer dodges self-intersection with a t > 1e-7 test rather than by offsetting the ray origin, which a t_max-only API can't express. t_min is pushed down into the leaf tests, not applied as a post-filter: filtering the single closest hit would report a miss where a surface hidden behind the skipped one should be found.
+Consumers wired
+All four linear scans are gone:
+cpu.rs render_scene_impl
+TLAS closest-hit; studio shadow now any-hit
+cpu.rs render_scene_samples
+TLAS; drops the per-solid depth buffer
+vcad-render rasterize_rt
+TLAS closest-hit
+pathtrace.rs Scene::intersect / Scene::occluded
+TLAS ranged closest-hit / any-hit
+Scene keeps objects as its authoring surface — a plain list is the right thing to write — and the integrator traces against a separate SceneAccel built once per render, so the public struct-literal construction Scene { objects, lights, env, ground } is unchanged. Object already holds Arc<Bvh>, so repeated parts share a BLAS for free.
+Scene::occluded is now a true any-hit traversal with early exit at both levels, replacing trace_closest(..) + distance compare.
+Benchmark
+cargo run --release -p vcad-kernel-raytrace --example tlas_bench — 256×256 primary rays over a cubic assembly, framed from real bounds so screen coverage stays ~35% at every size (an earlier draft let the scene recede into background, which flattered the TLAS by turning most rays into cheap misses). Both paths' summed hit distances are asserted equal at each size.
+instances
+linear scan
+TLAS
+speedup
+1
+31.4 ms
+35.9 ms
+0.9×
+8
+59.7 ms
+40.4 ms
+1.5×
+27
+127.5 ms
+90.3 ms
+1.4×
+64
+230.2 ms
+59.5 ms
+3.9×
+216
+342.9 ms
+55.7 ms
+6.2×
+TLAS time is roughly flat while the old path grows linearly. The ~14% regression at N=1 is ray-transform cost with nothing to cull; crossover is ~4 parts. Build time also drops 2–4× since instances share one BLAS.
+Isolated single-threaded traversal comparison at N=1 (40 000 rays, same process), which is what the path tracer's per-bounce cost comes down to:
+query
+bare BVH
+TLAS
+closest hit
+37.4 ms
+30.1 ms
+shadow ray
+28.5 ms
+5.7 ms
+Benchmarking caveat, stated plainly: the table above was measured while the machine was quiet. It has since gone to load 48–62 from concurrent work, and under that load repeated runs of an unchanged binary swung 229 → 166 ms and went non-monotonic. I therefore did not report end-to-end path-trace wall-clock numbers — they wouldn't mean anything. Happy to re-run the full set on an idle machine if you want the numbers re-confirmed before merge.
+Two things a reviewer should know
+1. The old baked path had a mirrored-normal bug. transform_brep flipped face orientation on top of surface.transform(), which already handles the handedness — so mirrored solids reported inward normals. The TLAS gives outward, matching the unmirrored convention (verified directly against a plain cylinder). Nothing caught this because every consumer face-forwards the normal against the view ray, or takes .abs() in the headlight shader. I pinned the discrepancy in a test rather than reproducing the bug.
+2. The transforms wire format is column-major. tang::Mat4::new takes its arguments in row-major order, so feeding m[0], m[4], m[8], m[12] as the first row is what reads the input as column-major — translation at indices 12..14, not 3/7/11. The old comment ("takes row-major args, so we transpose") invited the opposite reading. Renamed the helper to transform_from_column_major and documented it. Worth flagging because equivalence tests structurally cannot catch getting this wrong: both paths would transpose identically and still agree. It surfaced only in the benchmark, where a row-major draft silently collapsed every instance onto one spot.
+Testing
+cargo test -p vcad-kernel-raytrace -p vcad-render — all green (76 + 71).
+Equivalence suite renders each scene twice, once with the transform applied by the TLAS and once baked into the geometry, requiring byte-identical frames: translation, rotation, non-uniform scale, axis-aligned mirror, rotated (non-axis-aligned) mirror.
+tlas_matches_linear_scan cross-checks a 16-instance mixed-primitive scene against a linear scan over a 24×24 ray grid.
+t_min_finds_the_surface_behind_the_skipped_one walks a ray through two stacked cubes and checks all three intervals, for both closest-hit and any-hit.
+cargo clippy -p vcad-kernel-raytrace --all-targets -- -D warnings, cargo +nightly clippy --workspace --exclude vcad-desktop --features vcad-kernel-text/no-builtin-font -- -D warnings, cargo fmt --all --check all clean.
+cargo build -p vcad-ffi -p vcad-cli clean — public API unchanged.
+Note on GPU
+Tlas::flatten mirrors the existing (AABB, is_leaf, first, count) layout exactly. I did not synthesize the per-instance transform / BLAS-offset tables a GPU traversal would also need, since nothing consumes them yet — the layout is there so it stays a mechanical addition rather than a redesign.
+🤖 Generated with Claude Code
+chojiai
+Bot
+commented
+Jul 26, 2026
+Copy link
+Copy Markdown
+Choji has used up today's reviews
+Your team has reached the free plan's limit of 5 reviews per day, so Choji stepped aside on this pull request. That's a plan limit, not a reflection of the change itself.
+Your free reviews reset tomorrow. To have Choji review every push without waiting, upgrade to Pro for unlimited reviews.
+You're on the free plan · 5 reviews/day.
+vercel
+Bot
+commented
+Jul 26, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+The latest updates on your projects. Learn more about Vercel for GitHub.
+4 Skipped Deployments
+Project
+Deployment
+Actions
+Updated (UTC)
+mecheval
+Ignored
+Jul 26, 2026 3:44pm
+vcad
+Ignored
+Jul 26, 2026 3:44pm
+vcad-docs
+Ignored
+Jul 26, 2026 3:44pm
+vcad-mcp
+Ignored
+Jul 26, 2026 3:44pm
+ecto
+force-pushed
+the
+claude/nifty-wilson-de63d0
+branch
+from
+8f8a120 to
+2dc48ac
+Compare
+July 26, 2026 15:08
+vercel
+Bot
+deployed
+to
+Preview – vcad-mcp
+July 26, 2026 15:25
+View deployment
+ecto
+force-pushed
+the
+claude/nifty-wilson-de63d0
+branch
+from
+9d96c8d to
+206c1ff
+Compare
+July 26, 2026 15:36
+vercel
+Bot
+deployed
+to
+Preview – vcad-mcp
+July 26, 2026 15:38
+View deployment
+ecto
+force-pushed
+the
+claude/nifty-wilson-de63d0
+branch
+from
+206c1ff to
+11fb686
+Compare
+July 26, 2026 15:40
+vercel
+Bot
+deployed
+to
+Preview – vcad-mcp
+July 26, 2026 15:41
+View deployment
+ecto
+and others
+added 3 commits
+July 26, 2026 11:43
+perf(raytrace): two-level acceleration for many-part scenes
+…
+ebd671c
+```
+Every ray used to be tested against every solid's BVH in a linear loop, so
+scene cost was O(parts) per ray with no spatial culling between parts, and
+each instance baked its transform into a cloned BRepSolid — a pattern of 100
+identical bolts built 100 full BVHs over identical geometry.
+
+Add a TLAS over per-instance world AABBs, each leaf referencing a shared BLAS
+(the existing per-solid Bvh) plus an instance transform. Rays are transformed
+into BLAS local space rather than geometry being cloned, so N instances of a
+part share one hierarchy. The top level is built with the *same* SAH search
+the BLAS uses: find_best_split/partition are now generic over the payload and
+the split is factored into sah_split, so there is one implementation, not two.
+
+Hits map back to world space on the way out: t_world = t_local / |M^-1 d|
+(keeps depth comparable across scaled instances), and normals go through the
+inverse transpose. That covector rule is also what makes mirrored instances
+come out right without a special case.
+
+Wired into all three consumers: cpu.rs render_scene_impl and
+render_scene_samples, and vcad-render's rasterize_rt. Scene::occluded-style
+shadow queries now use a true any-hit traversal with early exit at both levels
+(Bvh::occluded + Tlas::occluded) instead of trace_closest(..).is_some().
+
+Two things surfaced along the way:
+
+- transform_brep flipped face orientation on top of surface.transform(), which
+  already handles the handedness — so mirrored solids reported *inward*
+  normals. The TLAS gives outward, matching the unmirrored convention. Nothing
+  caught it because every consumer face-forwards the normal or takes .abs().
+  Pinned in a regression test rather than reproduced.
+- The `transforms` wire format is column-major (Mat4::new takes row-major
+  *arguments*, so feeding m[0],m[4],m[8],m[12] as the first row reads the input
+  as column-major). Renamed the helper transform_from_column_major and
+  documented it; the old comment invited exactly the wrong reading.
+
+Benchmark (examples/tlas_bench.rs, 256x256 primary rays, cubic assembly held
+at ~35% screen coverage at every size; both paths' summed hit distances are
+asserted equal):
+
+  instances    linear      tlas    speedup
+          1    31.4 ms   35.9 ms      0.9x
+          8    59.7 ms   40.4 ms      1.5x
+         27   127.5 ms   90.3 ms      1.4x
+         64   230.2 ms   59.5 ms      3.9x
+        216   342.9 ms   55.7 ms      6.2x
+
+TLAS time is roughly flat while the old path grows linearly. Shadow rays go
+from 1.0x to 3.9x over the same range. The ~14% regression at N=1 is the
+ray-transform cost with nothing to cull; crossover is ~4 parts. Build time
+also drops 2-4x since instances share one BLAS.
+
+Tlas::flatten mirrors Bvh::flatten's (AABB, is_leaf, first, count) layout so
+the GPU path stays a mechanical addition; the per-instance transform tables it
+would also need are not synthesized, since nothing consumes them yet.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+```
+perf(raytrace): route the path tracer through the TLAS too
+…
+2ad32df
+```
+The photoreal path tracer landed on main (#727) after this branch was cut, so
+it still carried the linear scan this change exists to remove: Scene::intersect
+looped over self.objects keeping the nearest hit, and Scene::occluded did the
+same but called trace_closest and compared distance — strictly more work than a
+shadow ray needs. The path tracer is the consumer that benefits most, since
+every bounce fires a shadow ray on top of the extension ray.
+
+Both now traverse one TLAS built per render. Scene keeps `objects` as its
+authoring surface — a plain list is the right thing to write — and the
+integrator traces against a separate SceneAccel, so the public struct-literal
+construction `Scene { objects, lights, env, ground }` keeps working unchanged.
+Objects already hold Arc<Bvh>, so repeated parts share a BLAS for free.
+
+The path tracer avoids self-intersection with a t > 1e-7 test rather than by
+offsetting the ray origin, which the previous t_max-only API could not express.
+So traversal gains a real interval search: trace_closest_range / occluded_range
+on both Bvh and Tlas, with t_min pushed down into the leaf tests instead of
+applied as a post-filter. That distinction is load-bearing — filtering the
+single closest hit would report a miss where a surface hidden behind the
+skipped one should be found. Covered by
+t_min_finds_the_surface_behind_the_skipped_one, which walks a ray through two
+stacked cubes and checks all three intervals.
+
+AABB pruning now uses both slab parameters (enter >= t_max || exit <= t_min)
+rather than the entry alone, so boxes wholly behind t_min are rejected too.
+
+Isolated single-threaded traversal comparison at N=1, same rays, same process
+(40000 rays through a 24-segment cylinder):
+
+  closest hit    BVH 37.4 ms   TLAS 30.1 ms
+  shadow ray     BVH 28.5 ms   TLAS  5.7 ms   (any-hit vs closest-and-compare)
+
+End-to-end path-trace timings are not reported: this machine is at load 48-62
+from concurrent work, and repeated runs of an unchanged binary swung 229 -> 166
+ms and went non-monotonic. Those numbers would not mean anything.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+```
+fix(mcp): narrow doc.parameters for the typecheck
+…
+3f22b35
+```
+Pre-existing breakage on main, not from this branch: `set_parameters` does
+`doc.parameters ??= {}`, but TypeScript drops that narrowing inside the
+`.map()` closure below it, since a mutable property is not assumed to stay
+defined across a callback boundary. Two TS18048 errors, failing the TypeScript
+job on every PR that merges with main.
+
+Bind the same object to a `const` and use it in the closure. No behaviour
+change — identical reference, identical lookups.
+
+Unrelated to the TLAS work in this branch; kept as its own commit so it can be
+dropped or cherry-picked if main fixes it first.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+```
+ecto
+force-pushed
+the
+claude/nifty-wilson-de63d0
+branch
+from
+11fb686 to
+3f22b35
+Compare
+July 26, 2026 15:44
+vercel
+Bot
+deployed
+to
+Preview – vcad-mcp
+July 26, 2026 15:46
+View deployment
+Hide details
+View details
+ecto
+merged commit d58eb3b
+into
+main
+Jul 26, 2026
+10 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+Hide environments
+Show environments
+This branch was successfully deployed
+1 active
+deployment
+Preview – vcad-mcp
+—
+3f22b354
+Deployed
+Jul 26, 2026 by
+vercel[bot]
+View deployment
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

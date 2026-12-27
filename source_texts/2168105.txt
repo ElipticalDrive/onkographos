@@ -1,0 +1,268 @@
+Motivation VTKFortran is the main consumer of FoXy, but today it uses FoXy only partially: Reading does not use FoXy at all: VTKFortran ships its own vtk_fortran_xml_scanner (~500 lines, "meant to be moved into FoXy") because FoXy's xml_...
+
+Roadmap for VTKFortran: 64-bit positions, index mode, streaming writer, typed accessors, legacy parser retirement, namespaces, compiler CI · Issue #24 · szaghi/FoXy · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Roadmap for VTKFortran: 64-bit positions, index mode, streaming writer, typed accessors, legacy parser retirement, namespaces, compiler CI #24
+New issue
+Copy link
+New issue
+Copy link
+Closed
+Closed
+Roadmap for VTKFortran: 64-bit positions, index mode, streaming writer, typed accessors, legacy parser retirement, namespaces, compiler CI#24
+Copy link
+Labels
+enhancement
+Description
+szaghi
+opened on Oct 14, 2026
+Issue body actions
+Motivation
+VTKFortran is the main consumer of FoXy, but today it uses FoXy only partially:
+Reading does not use FoXy at all: VTKFortran ships its own vtk_fortran_xml_scanner (~500 lines, "meant to be moved
+into FoXy") because FoXy's xml_file%parse cannot handle VTK files: it loads the whole file into one string, stores
+file size and positions as I4P (2 GiB limit), copies every tag text into the DOM, and would tokenize the raw binary
+data after <AppendedData encoding="raw"> as markup.
+Writing uses FoXy as a tag formatter only: every start/end/self-closing tag builds a throwaway xml_tag from an
+attributes_stream string (re-parsed by FoXy), the XML declaration and <VTKFile> header are written by hand, the
+DataArray payload is written around FoXy (whole-tag strings caused full-size copies, encoder: implied-do array temporaries overflow the stack (ifx) and I4P byte-count overflow VTKFortran#70), the
+nesting is tracked by hand (indent ± 2), and the in-memory ("volatile") output is a quadratic string concatenation.
+Compared with the other Fortran XML libraries (FoX: SAX2 + DOM + wxml streaming writer; xmlf90: SAX + writer;
+xml-fortran: pull parser; TiXI: path access + typed numeric getters), FoXy lacks a streaming/indexed reader, a
+streaming writer and typed accessors. This issue plans them, ordered by dependency. Each phase is test-first, one
+concern per commit, benchmarked with benchmarks/foxy_benchmark_parse when it touches the parser or stringify.
+Out of scope here: DTD entities, XPath predicates, non UTF-8 encodings.
+Phase 1 — 64-bit sizes and positions (prerequisite of Phase 2)
+Today: load_file_as_stream reads the file size into an I4P, the tokenizer positions (pos, k, e, n) and
+xml_tag%pos(3) are I4P, record_problem takes an I4P position.
+Test: parse a generated document larger than 2 GiB (guarded: skipped unless an env var, e.g.
+FOXY_TEST_LARGE=1, is set, so CI stays fast) and check the last tag and its content.
+Switch file size, source positions and line counting to I8P (load_file_as_stream, parse_from_string,
+helpers read_name, skip_blanks, after_declaration, record_problem, xml_tag%pos). Tag counts and IDs stay
+I4P.
+Check -fcheck=all (gfortran 14), valgrind and the benchmark (no regression expected).
+Commit: fix(parser): support sources larger than 2 GiB.
+Phase 2 — Index mode: scan large files, read content on demand
+Goal: replace VTKFortran's private scanner with a FoXy facility built on FoXy's own tokenizer (so it inherits quoting,
+CDATA, comments/PIs, character references and iostat/iomsg reporting).
+Design:
+type(xml_index) with scan(filename, stop_at, iostat, iomsg): reads the file in chunks (e.g. 64 KiB), never holds
+it whole, stores per tag name, attributes, parent/children and I8P byte ranges of its text and content — not the
+content.
+Same query API as xml_file: find(name=, path=, parent=), find_all, children, attribute(id, name).
+content(id) reads the text range from the file on demand (value semantics as xml_file%content);
+content_range(id, first, last) returns the byte range for callers that read the data themselves.
+stop_at='AppendedData': the scan stops after that start tag; stop_position() returns the byte offset of the raw
+data, which VTKFortran reads with its own stream I/O.
+Steps:
+Port VTKFortran's scanner tests (.vtu/.vtr/.pvd/.vtm samples, ASCII, base64 and raw appended files) as
+FoXy tests under src/tests/data/vtk/; add a QuakeML test comparing xml_index queries with xml_file ones.
+Refactor the tokenizer of parse_from_string into an engine that reads from a source abstraction
+(find(substring, from), slice(first, last), length) and emits events (start tag + attributes, end tag, text /
+CDATA / comment / PI ranges) to a builder. Two sources: in-memory string, chunked file. Two builders: the DOM
+(current xml_file behavior, byte-identical stringify) and the index.
+Verify the refactor alone: all tests green, stringify byte-identical on the benchmark documents and the
+QuakeML file, benchmark not slower. Commit: refactor(parser): split the tokenizer into source, engine and builders.
+Implement the chunked file source (markup crossing a chunk boundary, multi-byte UTF-8 split across chunks).
+Implement xml_index (index builder, queries shared with xml_file, content, content_range, stop_at,
+stop_position). Commit: feat(index): scan large files and read tag content on demand.
+Docs (features, usage, api-reference) and a benchmark kind on a large generated file (memory: bounded by the
+chunk + index). Commit: docs(guide): ....
+VTKFortran follow-up (its own issue/PR): replace vtk_fortran_xml_scanner with xml_index in the XML reader,
+PVD and VTM readers; delete the scanner.
+Phase 3 — Streaming writer
+Goal: write well-formed XML sequentially, with minimal memory, to a unit, a file or an in-memory buffer (the
+equivalent of FoX wxml).
+Design (type(xml_writer)):
+open(filename= | unit= | in_memory=.true., iostat, iomsg), close() (closes all open tags), string() for the
+in-memory target (doubling buffer, the append helper of stringify: linear, no quadratic concatenation).
+declaration(version='1.0', encoding=), start(name), attribute(name, value) generic on character / I4P /
+I8P / R4P / R8P / logical (values escaped), text(string) (escaped), raw(string) (written as is: base64
+payloads, pre-formatted numbers), cdata(string), comment(string), end(name) (name optional, checked against
+the open-tag stack: mismatch → iostat).
+A start tag stays pending until its first child, text or end: start + attributes + end writes <name .../>.
+Layout: indent= (spaces per level, default 2) or compact; text-holding tags written inline.
+Steps:
+Tests: build a VTK-like document (declaration, nested tags, typed attributes, raw payload, self-closing tags)
+to a file, a unit and memory; compare bytes with an expected string; parse it back with xml_file; check
+escaping, auto-closing on close, end mismatch reported, large raw payloads written in pieces (no full copy).
+Implement foxy_xml_writer.f90 (new module, re-exported by foxy). Commit: feat(writer): stream XML to a unit, a file or memory.
+Docs. Commit: docs(guide): ....
+VTKFortran follow-up: replace write_start_tag/write_end_tag/write_self_closing_tag/write_tag, the
+hand-written header and the volatile concatenation with xml_writer; DataArray payloads via raw.
+Phase 4 — Typed accessors
+Tests: integer/real attributes (valid, invalid → iostat, missing), ASCII arrays (blanks and new lines as
+separators, count mismatch).
+attribute(id, name, value, iostat) generic on I4P/I8P/R4P/R8P/logical, on xml_file and xml_index.
+content_values(id, values, iostat): whitespace-separated numbers into an allocatable array (own tokenizer,
+no list-directed read on huge strings).
+Commit: feat(dom): read attributes and content as numbers. VTKFortran follow-up: use them instead of the
+hand-written text decoding for ASCII DataArrays and attribute counts.
+Phase 5 — Retire the legacy single-tag parser
+Today xml_tag%parse/search (a second, string-search parser) is still used by xml_tag%get_content and, through it,
+by the content(name) fallback for nested tags set as content strings; attributes_stream is parsed by a third,
+=-partitioning routine.
+Add xml_file%add_tag(tag, parent=id) so nested documents can be built as a hierarchy (today add_tag appends
+root tags only), with tests.
+Reimplement attributes_stream parsing with the tokenizer's quote-aware attribute reader (tests: =, > and
+the other quote kind inside values, single quotes).
+Deprecate xml_tag%parse, xml_tag%get_content(name=<nested>) and the content(name) nested-string fallback
+(docs + changelog), then remove them in the next minor release. Commits: feat(dom): add tags under a parent,
+refactor(tag): parse attribute streams with the tokenizer, refactor(tag)!: remove the legacy single-tag parser.
+Done differently: nothing deprecated, xml_tag%parse, get_content(name=) and the fallback are kept, reimplemented
+on the tokenizer; the legacy parser is gone (3081a59).
+Phase 6 — Namespaces
+Today a prefix is part of the name: find(name='q:quakeml') must spell the document's prefix.
+Tests (QuakeML file: default and prefixed namespaces, redeclaration in a subtree, unprefixed attributes).
+During parsing (DOM and index builders) resolve xmlns/xmlns:p declarations with a scope stack; store per
+tag its namespace URI and local name. Done differently: resolved lazily through the ancestors, nothing stored,
+parsing unchanged (3b0466b).
+API: find/find_all accept namespace= and match the local name; get_namespace(id), local_name(id);
+path segments may use {uri}local. Current prefix-based matching unchanged. As {uri}local and a namespaces=
+map of the query prefixes ('xmlns:p="uri"'); accessors namespace(id), local_name(id), prefix(id).
+Commit: feat(dom): resolve XML namespaces in lookups.
+Phase 7 — Compiler coverage in CI
+FoXy CI builds with gfortran 14 only; VTKFortran is also built with ifx and nvfortran (its recent commits work around
+nvfortran 25.5), so such problems should be caught upstream.
+Add fobos modes for nvfortran (tests-nvfortran, tests-nvfortran-debug) next to the existing Intel ones.
+As tests-nvidia[-debug]; the Intel modes now use ifx with -heap-arrays (83de45e).
+CI matrix job (tests only, coverage stays on gfortran): ifx (e.g. fortran-lang/setup-fortran) and nvfortran
+(NVHPC container). Dropped by decision: CI stays on gfortran, the ifx/nvfortran modes are run locally before
+releases.
+Fix or document what fails. Commit: ci: test with ifx and nvfortran. Fixed in 2e3ece7, documented in
+5c0c4d9: the suite passes with gfortran 14/16, ifx 2025.3 and nvfortran 26.5.
+Order and dependencies
+Phase 1 → Phase 2 (index needs 64-bit positions and the refactored tokenizer); Phase 3 is independent and can run in
+parallel; Phase 4 builds on 2; Phase 5 after 3 (VTKFortran stops using attributes_stream once it uses the writer);
+Phases 6 and 7 are independent.
+Activity
+szaghi
+added
+enhancement
+on Oct 14, 2026
+szaghi
+added 20 commits that reference this issue on Oct 14, 2026
+fix(parser)!: support sources larger than 2 GiB
+...
+9e00113
+refactor(dom): share tree queries between DOM and index
+...
+f0fb5e2
+refactor(parser): drive the tokenizer through a resumable feed and a …
+...
+d18127a
+perf(parser): parse files in chunks instead of loading them whole
+...
+c501572
+feat(index): scan files and read tag content on demand
+...
+ff34283
+docs(guide): document xml_index, chunked parsing and tag accessors
+...
+754adb2
+feat(writer): stream XML to a file, a unit or memory
+...
+031050a
+docs(guide): document the streaming writer
+...
+f379092
+feat(writer): flush the pending start tag for direct writes to the unit
+...
+9ac968a
+feat(values): read attributes and contents as numbers and logicals
+...
+cf16d9a
+docs(guide): document typed values for attributes and contents
+...
+3910157
+refactor(reader): read numeric attributes with FoXy typed accessors
+...
+5e0a88b
+refactor(tokenizer): make the tokenizer and the builders pure
+...
+fbf7f34
+refactor(tag)!: parse single tags and attribute streams with the toke…
+...
+3081a59
+feat(dom): add tags under a parent with add_tag(parent=, id=)
+...
+dc40fb6
+docs(guide): document single-tag parsing and nested add_tag
+...
+49cf77e
+fix(portability): make FoXy work with ifx and nvfortran
+...
+2e3ece7
+build(fobos): add nvfortran modes and fix the ifx modes
+...
+83de45e
+docs(guide): document compiler support and the fobis fetch setup
+...
+5c0c4d9
+feat(tree): resolve namespaces and find tags by namespace
+...
+3b0466b
+szaghi
+added a commit that references this issue on Oct 15, 2026
+docs(guide): document namespace resolution and queries
+...
+e362f2e
+szaghi commented on Oct 15, 2026
+szaghi
+on Oct 15, 2026
+OwnerAuthor
+More actions
+All seven phases are done and pushed (9e00113..e362f2e); the VTKFortran follow-ups are in VTKFortran.
+Phase
+Result
+Commits
+1 — 64-bit positions
+Sources over 2 GiB; positions and string indexes are I8P
+9e00113
+2 — Index mode
+One resumable tokenizer driving builders; files parsed in chunks; xml_index (tags without content, content read on demand, stop_at)
+f0fb5e2, d18127a, c501572, ff34283, 754adb2
+3 — Streaming writer
+xml_writer to a file, a unit or memory
+031050a, 9ac968a, f379092
+4 — Typed accessors
+get_attribute/get_content as integers, reals, logicals and lists, errors reported (XML_BAD_VALUE, XML_NOT_FOUND)
+cf16d9a, 3910157
+5 — Legacy parser retirement
+Single tags and attribute streams parsed by the same (pure) tokenizer; add_tag(parent=, id=)
+fbf7f34, 3081a59, dc40fb6, 49cf77e
+6 — Namespaces
+Resolved on demand (nothing stored); {uri}local and a namespaces= prefix map in find/find_all; prefix, local_name, namespace
+3b0466b, e362f2e
+7 — Compilers
+Works with ifx and nvfortran (fobos modes tests-intel[-debug], tests-nvidia[-debug]); CI stays on gfortran by decision
+2e3ece7, 83de45e, 5c0c4d9
+The suite (33 tests) passes in optimized and debug modes with gfortran 14/16, ifx 2025.3 and nvfortran 26.5.
+Breaking changes for the next release: xml_tag positions and parse(tstart, tend) are I8P, parse_tag_name is
+removed. Deviations from the plan are noted inline in the checklist above.
+szaghi
+closed this as completedon Oct 15, 2026
+Sign up for free to join this conversation on GitHub. Already have an account? Sign in to comment
+Metadata
+Metadata
+Assignees
+No one assigned
+Labels
+enhancement
+Type
+No type
+Projects
+No projects
+Milestone
+No milestone
+Relationships
+None yet
+Development
+No branches or pull requests
+Issue actions
+Open in GitHub Copilot app
+You can’t perform that action at this time.

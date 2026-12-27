@@ -1,0 +1,633 @@
+# PointSpill
+
+This project is a lightweight tool to generate 3DGS LOD **(level of detail)** models from mesh models.
+Input a mesh (`.obj`, `.glb`, `.gltf`, etc.) and get multiple 3DGS LOD outputs. LOD is controlled by octree depth; a JSON file records the tree structure.
+
+## Install
+
+```bash
+git clone https://github.com/mustard501/PointSpill
+cd PointSpill
+
+conda create -n gs_lod python=3.10
+conda activate gs_lod
+
+pip install -r requirements.txt
+```
+
+## Directory Layout
+
+```
+PointSpill/
+├── assets/             # local data (git-ignored except this folder marker)
+│   ├── input/          # put mesh files here
+│   ├── pcds/           # point clouds from step 1
+│   └── output/         # 3DGS LOD .ply + octree JSON from step 2
+└── src/
+    ├── point_sample.py         # white model → point cloud
+    ├── sample_with_texture.py  # baseColor textured mesh → point cloud
+    └── gs_octree.py            # point cloud → 3DGS LOD
+```
+
+Create subdirectories under `assets/` as needed. Everything inside `assets/` is git-ignored.
+
+Sampling density: **point count = face count × `--samples-per-face`** (default 2).
+
+## Usage
+
+All paths are passed via command-line arguments (`-i` input, `-o` output).
+
+### 1. White model (no texture)
+
+```bash
+python src/point_sample.py -i assets/input/tree-v3.glb -o assets/pcds/tree-v3.ply
+python src/gs_octree.py -i assets/pcds/tree-v3.ply -o assets/output
+```
+
+Supported formats include `.obj`, `.ply`, `.stl`, `.glb`, `.gltf`.
+
+Optional flags:
+
+```bash
+python src/point_sample.py -i assets/input/model.obj -o assets/pcds/model.ply --samples-per-face 2 --preview
+```
+
+### 2. Textured model (baseColor only)
+
+**GLB / GLTF** — single file with embedded baseColor textures:
+
+```bash
+python src/sample_with_texture.py -i assets/input/tree-v3.glb -o assets/pcds/tree-v3.ply
+python src/gs_octree.py -i assets/pcds/tree-v3.ply -o assets/output
+```
+
+**OBJ + external textures** — folder under `assets/input/`:
+
+```
+assets/input/tree/
+├── tree.mtl
+├── tree.obj
+└── textures/
+    └── ..._albedo.jpg
+```
+
+```bash
+python src/sample_with_texture.py -i assets/input/tree/tree.obj -o assets/pcds/tree.ply
+python src/gs_octree.py -i assets/pcds/tree.ply -o assets/output
+```
+
+Only **baseColor RGB** is sampled; glossiness, normal, opacity and alpha channels are ignored.
+
+### 3. Octree options
+
+```bash
+python src/gs_octree.py \
+  -i assets/pcds/tree-v3.ply \
+  -o assets/output \
+  --max-depth 15 \
+  --lod-depths 5 6 7 8 9 \
+  --min-points 5 \
+  --json assets/output/gaussian_octree_structure.json
+```
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `-i`, `--input` | (required) | Input point cloud `.ply` |
+| `-o`, `--output` | (required) | Output directory for LOD `.ply` files |
+| `--max-depth` | 15 | Octree max depth |
+| `--lod-depths` | 5 6 7 8 9 | LOD levels to export |
+| `--min-points` | 5 | Stop subdividing when node has ≤ N points |
+| `--json` | `<output>/gaussian_octree_structure.json` | Octree structure JSON path |
+
+## Example
+
+<img src="./figs/0.jpg" width="200" height="280" alt="mesh" align="center">
+<img src="./figs/1.jpg" width="200" height="280" alt="GS_LOD9" align="center">
+<img src="./figs/2.jpg" width="200" height="280" alt="GS_LOD8" align="center">
+<img src="./figs/3.jpg" width="200" height="280" alt="GS_LOD7" align="center">
+<img src="./figs/4.jpg" width="200" height="280" alt="GS_LOD6" align="center">
+<img src="./figs/5.jpg" width="200" height="280" alt="GS_LOD5" align="center">
+
+From left to right: **mesh**, **GS_LOD9**, **GS_LOD8**, **GS_LOD7**, **GS_LOD6**, **GS_LOD5**.
+
+The example renders above use mesh data from **BlenderKit**, asset_base_id:32875d10-0943-423f-8692-e585f6c94ed0 asset_type:model
+
+### src/gs_octree.py
+```
+import argparse
+import os
+
+import numpy as np
+import open3d as o3d
+from scipy.spatial.transform import Rotation as R
+
+from gs_save import save_gaussian_ply
+from json_save import export_tree_to_json
+
+
+class GaussianNode:
+    def __init__(self, center, size, depth):
+        self.center = center
+        self.size = size
+        self.depth = depth
+        self.points_indices = []
+        self.children = [None] * 8
+        self.gaussian = None
+
+
+def compute_gaussian_params(points, colors, node_size):
+    pos = np.mean(points, axis=0)
+
+    centered_points = points - pos
+    cov = np.dot(centered_points.T, centered_points) / (len(points) - 1)
+    eigenvalues, eigenvectors = np.linalg.eigh(cov)
+
+    idx = np.argsort(eigenvalues)[::-1]
+    e = eigenvalues[idx]
+    v = eigenvectors[:, idx]
+
+    if np.linalg.det(v) < 0:
+        v[:, 2] *= -1
+
+    r = R.from_matrix(v)
+    q = r.as_quat()
+    rot_q = [q[3], q[0], q[1], q[2]]
+    normal = eigenvectors[:, 0]
+
+    stds = np.sqrt(np.maximum(e, 1e-10))
+
+    minp = points.min(axis=0)
+    maxp = points.max(axis=0)
+    sx = max(np.max(maxp - minp), 1e-8) * 0.7
+    sy = sx * max(stds[1] / stds[0], 0.3)
+    sz = sx * np.clip(stds[2] / stds[0], 0.05, 0.1)
+    scale = np.log(np.array([sx, sy, sz]))
+
+    avg_rgb = np.mean(colors, axis=0)
+    f_dc = (avg_rgb - 0.5) / 0.28209
+
+    return {"norm": normal, "pos": pos, "rot": rot_q, "scale": scale, "f_dc": f_dc}
+
+
+def build_octree(points, colors, center, size, depth, max_depth, min_points):
+    node = GaussianNode(center, size, depth)
+    node.gaussian = compute_gaussian_params(points, colors, size)
+
+    if depth >= max_depth or len(points) <= min_points:
+        return node
+
+    half = size / 4
+    offsets = [
+        [-1, -1, -1], [-1, -1, 1], [-1, 1, -1], [-1, 1, 1],
+        [1, -1, -1], [1, -1, 1], [1, 1, -1], [1, 1, 1],
+    ]
+
+    for i, offset in enumerate(offsets):
+        child_center = center + np.array(offset) * half
+        mask = np.all(np.abs(points - child_center) <= size / 4, axis=1)
+        child_points = points[mask]
+        child_colors = colors[mask]
+
+        if len(child_points) >= 10:
+            node.children[i] = build_octree(
+                child_points,
+                child_colors,
+                child_center,
+                size / 2,
+                depth + 1,
+                max_depth,
+                min_points,
+            )
+
+    return node
+
+
+def extract_lod(node, target_depth, result_list):
+    if node is None:
+        return
+    if node.depth == target_depth:
+        result_list.append(node.gaussian)
+        return
+
+    for child in node.children:
+        if child:
+            extract_lod(child, target_depth, result_list)
+        elif abs(node.depth - target_depth) <= 1:
+            result_list.append(node.gaussian)
+
+
+def run_octree_pipeline(input_pcd, output_dir, max_depth, min_points, lod_depths, json_path):
+    os.makedirs(output_dir, exist_ok=True)
+
+    pcd = o3d.io.read_point_cloud(input_pcd)
+    points = np.asarray(pcd.points)
+    colors = np.asarray(pcd.colors)
+
+    min_bound = points.min(axis=0)
+    max_bound = points.max(axis=0)
+    center = (min_bound + max_bound) / 2
+    size = np.max(max_bound - min_bound)
+
+    print("正在构建八叉树并计算高斯层次...")
+    root = build_octree(points, colors, center, size, depth=0, max_depth=max_depth, min_points=min_points)
+
+    for d in lod_depths:
+        lod_gaussians = []
+        extract_lod(root, d, lod_gaussians)
+        if d > max_depth:
+            print(f"The {d}th model has not been created.")
+        elif lod_gaussians:
+            save_gaussian_ply(lod_gaussians, os.path.join(output_dir, f"lod_depth_{d}.ply"))
+
+    export_tree_to_json(root, json_path)
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="从点云构建八叉树并导出 3DGS LOD 模型")
+    parser.add_argument("-i", "--input", required=True, help="输入点云路径 (.ply)")
+    parser.add_argument("-o", "--output", required=True, help="输出目录")
+    parser.add_argument("--max-depth", type=int, default=15, help="八叉树最大深度 (默认: 15)")
+    parser.add_argument(
+        "--lod-depths",
+        type=int,
+        nargs="+",
+        default=[5, 6, 7, 8, 9],
+        help="要导出的 LOD 深度层级 (默认: 5 6 7 8 9)",
+    )
+    parser.add_argument("--min-points", type=int, default=5, help="节点停止细分的最少点数 (默认: 5)")
+    parser.add_argument(
+        "--json",
+        default=None,
+        help="八叉树 JSON 输出路径 (默认: <output>/gaussian_octree_structure.json)",
+    )
+    return parser.parse_args()
+
+
+if __name__ == "__main__":
+    args = parse_args()
+    json_path = args.json or os.path.join(args.output, "gaussian_octree_structure.json")
+    run_octree_pipeline(
+        input_pcd=args.input,
+        output_dir=args.output,
+        max_depth=args.max_depth,
+        min_points=args.min_points,
+        lod_depths=args.lod_depths,
+        json_path=json_path,
+    )
+```
+
+### src/gs_save.py
+```
+import struct
+from plyfile import PlyData, PlyElement
+import numpy as np
+
+def get_sh_color(rgb_triplet):
+    """
+    将 [0, 1] 范围的 RGB 转换为 3DGS 的 f_dc 系数
+    """
+    return [(val - 0.5) / 0.28209 for val in rgb_triplet]
+
+# 推荐的白模颜色方案
+WHITE_MODEL_PALETTE = {
+    "pure_white": [1.77, 1.77, 1.77],     # 纯白 (容易过曝)
+    "classic_plaster": [1.41, 1.41, 1.41],# 经典石膏感 (RGB 0.9)
+    "warm_white": [1.41, 1.38, 1.35],    # 暖白 (模拟纸模)
+    "cool_gray": [1.06, 1.06, 1.15],      # 冷灰 (更有工业设计感)
+    "black": [-1.772, -1.772, -1.772]      # 黑
+}
+
+# 使用示例
+current_sh = WHITE_MODEL_PALETTE["black"]
+
+def save_gaussian_ply(gaussians, filename):
+    """
+    将高斯参数列表保存为标准 3DGS PLY 格式
+    """
+    count = len(gaussians)
+
+    dtype = [
+        ('x', 'f4'), ('y', 'f4'), ('z', 'f4'),
+        ('nx', 'f4'), ('ny', 'f4'), ('nz', 'f4'),
+        ('f_dc_0', 'f4'), ('f_dc_1', 'f4'), ('f_dc_2', 'f4'),
+        ('opacity', 'f4'),
+        ('scale_0', 'f4'), ('scale_1', 'f4'), ('scale_2', 'f4'),
+        ('rot_0', 'f4'), ('rot_1', 'f4'), ('rot_2', 'f4'), ('rot_3', 'f4')
+    ]
+
+    elements = np.empty(count, dtype=dtype)
+
+    pos = np.array([g['pos'] for g in gaussians], dtype='f4')
+    norms = np.zeros((count, 3), dtype='f4')
+    colors_dc = np.array([g['f_dc'] for g in gaussians], dtype='f4')
+    opacities = np.full((count, 1), 10.0, dtype='f4')
+    scales = np.array([g['scale'] for g in gaussians], dtype='f4')
+    rots = np.array([g['rot'] for g in gaussians], dtype='f4')
+
+    attributes = np.concatenate([
+        pos, norms, colors_dc, opacities, scales, rots
+    ], axis=1)
+
+    elements[:] =list(map(tuple, attributes))
+    
+    # 写入ply文件
+    el = PlyElement.describe(elements, "vertex")
+    PlyData([el]).write(filename)
+
+    print(f"LOD 模型已导出至: {filename}")
+```
+
+### src/json_save.py
+```
+import json
+
+def tree_to_dict(node):
+    """
+    递归将八叉树节点转换为字典格式
+    """
+    if node is None:
+        return None
+    
+    # 转换当前节点数据
+    node_dict = {
+        "depth": node.depth,
+        "size": float(node.size),
+        "center": node.center.tolist(),
+        "gaussian": {
+            "pos": node.gaussian["pos"].tolist(),
+            "rot": [float(x) for x in node.gaussian["rot"]],
+            "scale": [float(x) for x in node.gaussian["scale"]],
+            "f_dc": [float(x) for x in node.gaussian["f_dc"]],
+            "opacity": 1.0
+        },
+        "children": []
+    }
+    
+    # 递归转换子节点
+    for child in node.children:
+        if child is not None:
+            node_dict["children"].append(tree_to_dict(child))
+        else:
+            node_dict["children"].append(None)
+            
+    return node_dict
+
+def export_tree_to_json(root, filename):
+    """
+    导出整棵树结构
+    """
+    print(f"正在转换树结构并导出 JSON...")
+    tree_data = tree_to_dict(root)
+    with open(filename, 'w') as f:
+        json.dump(tree_data, f, indent=2)
+    print(f"八叉树结构已保存至: {filename}")
+```
+
+### src/point_sample.py
+```
+import argparse
+import os
+
+import numpy as np
+import open3d as o3d
+import trimesh
+
+GLB_EXTENSIONS = {".glb", ".gltf"}
+
+
+def _load_geometries(mesh_path):
+    scene_or_mesh = trimesh.load(mesh_path, force="scene", process=False)
+    if isinstance(scene_or_mesh, trimesh.Scene):
+        return {
+            name: mesh
+            for name, mesh in scene_or_mesh.geometry.items()
+            if hasattr(mesh, "faces") and len(mesh.faces) > 0
+        }
+    if hasattr(scene_or_mesh, "faces") and len(scene_or_mesh.faces) > 0:
+        return {"main": scene_or_mesh}
+    return {}
+
+
+def _sample_geometries_to_cloud(geometries, samples_per_face):
+    total_faces = sum(len(mesh.faces) for mesh in geometries.values())
+    if total_faces == 0:
+        return None
+
+    num_samples_total = total_faces * samples_per_face
+    print(f"检测到总面片数: {total_faces}, 目标采样点数: {num_samples_total}")
+
+    all_points = []
+    all_normals = []
+    for mesh in geometries.values():
+        n_samples = int(num_samples_total * (len(mesh.faces) / total_faces))
+        if n_samples == 0:
+            continue
+
+        points, face_index = mesh.sample(n_samples, return_index=True)
+        normals = mesh.face_normals[face_index]
+        all_points.append(points)
+        all_normals.append(normals)
+
+    if not all_points:
+        return None
+
+    pcd = o3d.geometry.PointCloud()
+    pcd.points = o3d.utility.Vector3dVector(np.vstack(all_points))
+    pcd.normals = o3d.utility.Vector3dVector(np.vstack(all_normals))
+    return pcd
+
+
+def sample_mesh_to_cloud(mesh_path, samples_per_face=2):
+    """
+    将 Mesh 采样为带法线的点云，支持 .obj / .ply / .stl / .glb / .gltf 等格式。
+    采样密度 = 面片数 × samples_per_face（默认 2）。
+    """
+    if not os.path.exists(mesh_path):
+        print(f"Error: 找不到文件 {mesh_path}")
+        return None
+
+    ext = os.path.splitext(mesh_path)[1].lower()
+
+    if ext in GLB_EXTENSIONS:
+        geometries = _load_geometries(mesh_path)
+        if not geometries:
+            print("Error: GLB/GLTF 中未找到有效三角网格。")
+            return None
+        return _sample_geometries_to_cloud(geometries, samples_per_face)
+
+    mesh = o3d.io.read_triangle_mesh(mesh_path, enable_post_processing=True)
+    if len(mesh.triangles) == 0:
+        print("Error: Mesh 不包含三角面片。")
+        return None
+
+    num_samples = len(mesh.triangles) * samples_per_face
+
+    if not mesh.has_vertex_normals():
+        print("正在计算顶点法线...")
+        mesh.compute_vertex_normals()
+
+    if not mesh.has_textures():
+        print("警告: Mesh 没有检测到材质贴图，将使用顶点颜色或默认白模。")
+
+    print(f"正在从 {len(mesh.triangles)} 个面片中采样 {num_samples} 个点...")
+    return mesh.sample_points_uniformly(number_of_points=num_samples)
+
+
+def save_point_cloud(pcd, output_path, show_preview=False):
+    os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
+    o3d.io.write_point_cloud(output_path, pcd)
+    print(f"点云已保存至: {output_path}")
+
+    if show_preview:
+        print("正在打开预览窗口...")
+        o3d.visualization.draw_geometries(
+            [pcd],
+            window_name="Point Cloud Preview",
+            width=1200,
+            height=800,
+            left=50,
+            top=50,
+            point_show_normal=False,
+        )
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="将白模 Mesh 采样为带法线的点云")
+    parser.add_argument("-i", "--input", required=True, help="输入 mesh 路径 (.obj / .glb / .gltf 等)")
+    parser.add_argument("-o", "--output", required=True, help="输出点云路径 (.ply)")
+    parser.add_argument(
+        "--samples-per-face",
+        type=int,
+        default=2,
+        help="每个三角面片的采样点数 (默认: 2)",
+    )
+    parser.add_argument("--preview", action="store_true", help="采样完成后打开预览窗口")
+    return parser.parse_args()
+
+
+if __name__ == "__main__":
+    args = parse_args()
+    point_cloud = sample_mesh_to_cloud(args.input, samples_per_face=args.samples_per_face)
+    if point_cloud:
+        save_point_cloud(point_cloud, args.output, show_preview=args.preview)
+```
+
+### src/sample_with_texture.py
+```
+import argparse
+import os
+
+import numpy as np
+import trimesh
+
+
+def _load_geometries(mesh_path):
+    scene_or_mesh = trimesh.load(mesh_path, force="scene", process=False)
+    if isinstance(scene_or_mesh, trimesh.Scene):
+        return {
+            name: mesh
+            for name, mesh in scene_or_mesh.geometry.items()
+            if hasattr(mesh, "faces") and len(mesh.faces) > 0
+        }
+    if hasattr(scene_or_mesh, "faces") and len(scene_or_mesh.faces) > 0:
+        return {"main": scene_or_mesh}
+    return {}
+
+
+def _get_base_color_texture(material):
+    if material is None:
+        return None
+    if hasattr(material, "baseColorTexture") and material.baseColorTexture is not None:
+        return material.baseColorTexture
+    if hasattr(material, "image") and material.image is not None:
+        return material.image
+    return None
+
+
+def _sample_base_color_from_texture(image, uvs):
+    """从 baseColor 贴图采样 RGB 三通道，忽略 alpha。"""
+    rgb_img = image.convert("RGB")
+    w, h = rgb_img.size
+
+    u = np.clip(uvs[:, 0], 0, 1)
+    v = np.clip(uvs[:, 1], 0, 1)
+    px = (u * (w - 1)).astype(int)
+    py = ((1 - v) * (h - 1)).astype(int)
+
+    rgb_arr = np.array(rgb_img)
+    return rgb_arr[py, px] / 255.0
+
+
+def sample_textured_point_cloud(mesh_path, output_pc_path, samples_per_face=2):
+    """
+    从带 baseColor 贴图的 Mesh 采样彩色点云。
+    支持 .obj（含外部贴图）与 .glb / .gltf（内嵌贴图），仅读取 RGB 三通道。
+    """
+    geometries = _load_geometries(mesh_path)
+    if not geometries:
+        print("错误：未找到有效三角网格。")
+        return
+
+    total_faces = sum(len(mesh.faces) for mesh in geometries.values())
+    num_samples_total = total_faces * samples_per_face
+    print(f"检测到总面片数: {total_faces}, 目标采样点数: {num_samples_total}")
+
+    all_points = []
+    all_colors = []
+
+    for name, mesh in geometries.items():
+        n_samples = int(num_samples_total * (len(mesh.faces) / total_faces))
+        if n_samples == 0:
+            continue
+
+        points, face_index = mesh.sample(n_samples, return_index=True)
+        colors = np.ones((len(points), 3)) * 0.8
+
+        if hasattr(mesh.visual, "uv") and mesh.visual.uv is not None:
+            face_uvs = mesh.visual.uv[mesh.faces[face_index]]
+            barycentric = trimesh.triangles.points_to_barycentric(
+                mesh.triangles[face_index],
+                points,
+            )
+            uvs = (face_uvs * barycentric[:, :, np.newaxis]).sum(axis=1)
+
+            image = _get_base_color_texture(getattr(mesh.visual, "material", None))
+            if image is not None:
+                colors = _sample_base_color_from_texture(image, uvs)
+            else:
+                print(f"警告: {name} 未找到 baseColor 贴图，使用默认灰色。")
+
+        all_points.append(points)
+        all_colors.append(colors)
+
+    if not all_points:
+        print("错误：没有采样到任何有效点。")
+        return
+
+    final_points = np.vstack(all_points)
+    final_colors = np.vstack(all_colors)
+
+    os.makedirs(os.path.dirname(output_pc_path) or ".", exist_ok=True)
+    pcd = trimesh.points.PointCloud(vertices=final_points, colors=final_colors)
+    pcd.export(output_pc_path)
+
+    print(f"采样完成！有效点数: {len(final_points)}，点云已保存至: {output_pc_path}")
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="从带 baseColor 贴图的 Mesh 采样彩色点云")
+    parser.add_argument("-i", "--input", required=True, help="输入 mesh 路径 (.obj / .glb / .gltf)")
+    parser.add_argument("-o", "--output", required=True, help="输出点云路径 (.ply)")
+    parser.add_argument(
+        "--samples-per-face",
+        type=int,
+        default=2,
+        help="每个三角面片的采样点数 (默认: 2)",
+    )
+    return parser.parse_args()
+
+
+if __name__ == "__main__":
+    args = parse_args()
+    sample_textured_point_cloud(args.input, args.output, samples_per_face=args.samples_per_face)
+```

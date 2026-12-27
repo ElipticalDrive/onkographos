@@ -1,0 +1,197 @@
+Write a proposal for partially mapped `Texture2D` and `RWTexture2D` resources in offload test pipelines. Define how a test declares which tiles are mapped. Define how the DirectX and Vulkan harnesses create and initialize these textures. Define the capability gates and the values that reads of unmapped tiles return. Decide how Metal handles sparse texture tests. Today the offload test suite maps every tile of a reserved texture, and its Vulkan backend has no sparse textures.
+
+## Acceptance Criteria
+
+- [ ] Draft `proposals/NNNN-offload-sparse-textures.md` (new) from [proposals/templates/basic-template.md], with its Introduction, Motivation and Proposed solution sections, for partially mapped `Texture2D` and `RWTexture2D` resources in offload test pipelines.
+- [ ] Define the YAML that declares which tiles of a reserved texture are mapped.
+- [ ] Define how a test finds the texel area of each tile on DirectX and on Vulkan.
+- [ ] Define which sparse texture declarations the harness rejects before it runs the pipeline.
+- [ ] Define how the DirectX harness creates and initializes a partially mapped texture.
+- [ ] Define how the Vulkan harness creates and initializes a partially mapped texture.
+- [ ] Define how the Vulkan harness synchronizes sparse binding with the rest of the pipeline.
+- [ ] Define the device features that sparse texture tests require on each API and the lit features that report them.
+- [ ] Decide which formats partially mapped reserved textures accept, and how sparse support for each format is gated on each API.
+- [ ] Define which reads of unmapped tiles return defined values on each API, and which values.
+- [ ] Decide whether the Metal harness supports sparse texture tests, and how tests behave where it does not.
+- [ ] Add paired HLSL, offload YAML and expected-result examples of partially mapped textures to the proposal.
+- [ ] Merge the proposal after working-group review.
+
+## Notes
+
+- The D3D12 harness already creates reserved `Texture2D` resources, but it maps every tile ([llvm/offload-test-suite:lib/API/Device.cpp:L443-545]). It rejects texture arrays.
+- `TilesMapped` maps a prefix of a buffer's tiles. Textures ignore it ([llvm/offload-test-suite:lib/Support/OffloadMigration.cpp:L265-296]).
+- The Vulkan `Device` interface rejects sparse textures and tile mappings ([llvm/offload-test-suite:lib/API/VK/Device.cpp:L3380-3389], [llvm/offload-test-suite:lib/API/VK/Device.cpp:L1015-1027]), but pipeline textures go through the backend's own `createImage(Resource&, …)`, which ignores `IsReserved` ([llvm/offload-test-suite:lib/API/VK/Device.cpp:L4036-4072]). It uses one graphics and compute queue family and does not check `VK_QUEUE_SPARSE_BINDING_BIT` ([llvm/offload-test-suite:lib/API/VK/Device.cpp:L1850-1860]).
+- `residencyNonResidentStrict` is a Vulkan device property, not a feature. The offloader does not report it.
+- Clang has no texture methods with a `Status` parameter yet. DXC compiles the status examples.
+
+### Suggested Implementation
+
+<details>
+<summary>Show details</summary>
+
+#### HLSL Interface
+
+```hlsl
+Texture2D<float4> Tex : register(t0);
+RWTexture2D<float4> RWTex : register(u1);
+
+// Status forms that read residency (Shader Model 5.0 tiled resources)
+float4 Texture2D::Load(int3 Location, int2 Offset, out uint Status);
+float4 RWTexture2D::Load(int2 Location, out uint Status);
+bool CheckAccessFullyMapped(uint Status);
+```
+
+- The data examples use `Load` and `operator[]` without `Status`. They need no status support in the compiler.
+
+#### DirectX
+
+| Step | D3D12 API | Facts |
+| --- | --- | --- |
+| Capability | `D3D12_FEATURE_DATA_D3D12_OPTIONS::TiledResourcesTier` | Tier 1: reads of unmapped tiles are undefined. Tier 2: reads of unmapped tiles return 0, writes are discarded, and the shader status instructions exist ([D3D12_TILED_RESOURCES_TIER]). |
+| Creation | `CreateReservedResource` | The harness uses `D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE` ([llvm/offload-test-suite:lib/API/DX/Device.cpp:L2344-2386]). |
+| Tile shape | `GetResourceTiling` | The harness already queries it ([llvm/offload-test-suite:lib/API/DX/Device.cpp:L3661-3671]). A 64 KB standard tile of a 32-bit format is 128×128 texels. |
+| Mapping | `ID3D12CommandQueue::UpdateTileMappings` | `updateTileMappingsImpl` maps one region for each `TileMapping`. A null heap uses `D3D12_TILE_RANGE_FLAG_NULL` ([llvm/offload-test-suite:lib/API/DX/Device.cpp:L818-860]). |
+| Format support | `D3D12_FEATURE_FORMAT_SUPPORT` | `D3D12_FORMAT_SUPPORT2_TILED` reports whether a format can be used in a reserved resource. |
+| Depth upload | `CopyTextureRegion` | A copy into a depth resource copies whole subresources. |
+
+- The offloader has no `TiledResourcesTier` report. llvm/offload-test-suite#1626 adds it.
+
+#### Vulkan
+
+| Step | Vulkan API | Facts |
+| --- | --- | --- |
+| Features | `sparseBinding`, `sparseResidencyImage2D`, `shaderResourceResidency` | `VKFeatures.def` lists them ([llvm/offload-test-suite:lib/API/VK/VKFeatures.def:L45-55]). The device enables every supported core feature. |
+| Properties | `VkPhysicalDeviceSparseProperties` | `residencyNonResidentStrict`: reads of unbound regions return 0. `residencyStandard2DBlockShape`: single-sample 2D images use the standard block shapes ([Sparse memory]). |
+| Creation | `vkCreateImage` | `VK_IMAGE_CREATE_SPARSE_BINDING_BIT` and `VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT`. |
+| Layout | `vkGetImageSparseMemoryRequirements`, `vkGetImageMemoryRequirements` | The sparse requirements give `imageGranularity` and the mip-tail fields (`imageMipTailFirstLod`, offset, size, stride). The memory requirements give the alignment and memory types. |
+| Binding | `vkQueueBindSparse` | Needs a queue with `VK_QUEUE_SPARSE_BINDING_BIT`. Binds are ordered with semaphores and fences, not with command-buffer barriers ([vkQueueBindSparse]). |
+
+#### Metal
+
+- The Metal `Device` interface reports "Metal backend does not yet support tile mappings." ([llvm/offload-test-suite:lib/API/MTL/MTLDevice.cpp:L310-320]), but pipeline textures do not use it: `createResource` silently creates a fully backed texture for a reserved resource ([llvm/offload-test-suite:lib/API/MTL/MTLDevice.cpp:L1500-1566]).
+
+#### Offload test suite
+
+- `IsReserved` and `TilesMapped` are resource fields ([llvm/offload-test-suite:include/Support/Pipeline.h:L265-276], [llvm/offload-test-suite:lib/Support/Pipeline.cpp:L558-574]). The harness reports `TilesMapped` without `IsReserved` only for DirectX root descriptors ([llvm/offload-test-suite:lib/Support/OffloadMigration.cpp:L390-397]). It does not check descriptor-set resources.
+- `TileMapping` with a null `Backing` unmaps a region ([llvm/offload-test-suite:include/API/Device.h:L265-276]).
+- The only status test reads a partially mapped `StructuredBuffer` ([llvm/offload-test-suite:test/Feature/HLSLLib/PartiallyMappedResources.test]).
+
+#### Working decisions (2026-11-05)
+
+The author chose every recommendation so that implementation can start. They are working assumptions, not final: the author may still revise them while drafting, and the working group reviews the proposal. Tickets that depend on them follow the proposal as merged.
+
+| Question | Answer chosen for now |
+| --- | --- |
+| Mapped-tile YAML | A `TileMap` field on the resource: one `0` or `1` for each standard tile of mip 0, row-major, with x fastest. It needs `IsReserved: true`. A reserved texture without `TileMap` keeps every tile mapped. `TilesMapped` keeps its buffer meaning. |
+| Tile texel area | Use the standard tile shape on both APIs. On Vulkan, require `residencyStandard2DBlockShape`, so that a tile covers the same texels as on D3D12. |
+| Rejected declarations | A pipeline error before execution for `TileMap` without `IsReserved`, `TileMap` with `TilesMapped`, `TileMap` on a kind other than `Texture2D` or `RWTexture2D`, `MipLevels` other than 1, and a `TileMap` length that differs from the tile grid. With or without a `TileMap`, also reject `IsReserved: true` on texture kinds other than `Texture2D` and `RWTexture2D`, `TilesMapped` on any texture, and `MipLevels` other than 1 on any reserved texture. |
+| Texel values | One nonzero `FillValue` per texture, reads at tile corners, and an asymmetric `TileMap` such as `[1, 0, 1, 1]`, so a harness that orders tiles column-major fails. |
+| DirectX creation and upload | Create the reserved texture as today. Allocate one heap tile for each mapped tile. Map each mapped tile with `UpdateTileMappings`. Copy only the `Data` of mapped tiles. Unmapped tiles keep their `Data` entries, but the harness does not upload them. |
+| Vulkan creation and binding | Pipeline textures get a sparse path in `createImage(Resource&, …)`, or move to `Device::createTexture`. Create a sparse image. Bind one memory block to each mapped tile with `VkSparseImageMemoryBind`. Reject an image whose mip 0 is in the mip tail. Prefer a graphics and compute family with `VK_QUEUE_SPARSE_BINDING_BIT`; otherwise bind on a second queue from a family with the bit and create sparse images with `VK_SHARING_MODE_CONCURRENT`. |
+| Vulkan ordering | `vkQueueBindSparse` chains a `VkTimelineSemaphoreSubmitInfo`, waits on the queue's existing timeline semaphore and signals its next value. `updateTileMappings` returns a `SubmitResult`; the upload submission waits on it. Keep the memory alive until readback completes. |
+| Features and lit features | One shared lit feature per capability, set by each API from its own capability data. `SparseTexture2D`: DirectX `TiledResourcesTier` 2 or higher; Vulkan `sparseBinding`, `sparseResidencyImage2D`, `residencyNonResidentStrict` and `residencyStandard2DBlockShape` all true. Report the two properties as device capabilities. Metal sets no sparse lit feature. Status tests also need `ResidencyStatus`. |
+| Formats and gates | 16-bit and 32-bit color formats with 1, 2 or 4 channels under `SparseTexture2D`. `Depth32` (`D32_FLOAT`, no stencil, `Texture2D` only) under a new `SparseTextureDepth32` feature. DirectX sets it at `TiledResourcesTier` 2 or higher. Vulkan sets it from a new reported capability `SparseResidencyDepth32`. Report it when `vkGetPhysicalDeviceSparseImageFormatProperties` for `VK_FORMAT_D32_SFLOAT`, 2D, 1 sample, optimal tiling and the usage flags the harness creates the reserved image with returns a depth-aspect entry without `VK_SPARSE_IMAGE_FORMAT_NONSTANDARD_BLOCK_SIZE_BIT`. On DirectX, check `D3D12_FORMAT_SUPPORT2_TILED` for each format at creation. Stencil formats are not supported. A `Depth32` texture uploads its whole subresource after mapping; Tier 2 discards the writes to unmapped tiles. |
+| Unmapped reads | D3D12 Tier 2 or higher: 0. Vulkan with `residencyNonResidentStrict`: 0. Otherwise undefined. Tests check unmapped data only under these features. Writes to unmapped tiles are discarded and not checked. |
+| Metal | A pipeline error that names the resource for any texture with `IsReserved: true` or a `TileMap`, before GPU work. |
+
+#### Alternatives
+
+Options not chosen on 2026-11-05 are marked not chosen.
+
+| Question | Option | Pros | Cons |
+| --- | --- | --- | --- |
+| Mapped-tile YAML | `TileMap` list of 0 and 1 (chosen) | One entry per tile. Easy to read for small grids. | Length depends on the tile shape. |
+| Mapped-tile YAML | Reuse `TilesMapped` as a row-major tile count (not chosen, 2026-11-05) | No new key. | Can only map a prefix. Cannot leave a hole between mapped tiles. |
+| Mapped-tile YAML | List of mapped tile coordinates (not chosen, 2026-11-05) | Short for sparse maps. | Two forms to validate. Order and duplicates need rules. |
+| Tile texel area | Require standard block shapes (chosen) | Same expected results on both APIs. | Excludes Vulkan devices without `residencyStandard2DBlockShape`. |
+| Tile texel area | Use each device's granularity (not chosen, 2026-11-05) | Runs on more devices. | Expected results depend on the device. |
+| Vulkan queue | Graphics and compute family only (not chosen, 2026-11-05) | No new queue. | Fails on devices whose sparse queue is separate. |
+| Vulkan queue | Prefer graphics and compute with the sparse bit, else a separate family with concurrent sharing (chosen) | Works on more devices. | Needs a second queue on the same timeline semaphore. |
+| Vulkan ordering | The bind waits on and signals the queue's existing timeline semaphore (chosen) | No CPU stall. Mirrors DirectX `updateTileMappingsImpl`. | Needs semaphore plumbing in `updateTileMappings`. |
+| Vulkan ordering | Fence and `waitForCompletion` after the bind, as `createSparseTextureWithData` does for D3D12 ([llvm/offload-test-suite:lib/API/Device.cpp:L530-537]) (not chosen, 2026-11-05) | Reuses the existing flow. | CPU waits for every bind. |
+| Texel values | A distinct value per read texel (not chosen, 2026-11-05) | Catches a read of the wrong texel. | A 64 KiB tile holds at least 4,096 texels, so inline `Data` is not practical. |
+| Unmapped reads | Check data only where the API defines it (chosen) | Portable results. | Fewer checks on Tier 1 and non-strict devices. |
+| Unmapped reads | Check status only, never data (not chosen, 2026-11-05) | Runs on every sparse device. | Does not test the harness mapping. |
+| Metal | Pipeline error (chosen) | Clear failure. | None: Metal sets no sparse lit feature, so the tests do not run on Metal. |
+| Metal | Implement sparse heaps (not chosen, 2026-11-05) | More coverage. | Needs Apple silicon and a separate design. |
+| Formats | Color formats and `Depth32`, with a separate depth gate (chosen) | Covers the depth textures that comparison tests use. | One more reported capability and lit feature. |
+| Formats | Color formats only (not chosen, 2026-11-05) | One gate. | No sparse depth textures for comparison methods. |
+| Formats | Every format with a per-format query (not chosen, 2026-11-05) | Most coverage. | A lit feature for each format. Stencil needs a separate aspect binding. |
+
+#### Examples
+
+Each example shows the HLSL, the offload YAML pipeline and the expected result. The pipelines use one-thread `cs_6_0` compute shaders, a 128×128 `Float32` texture with 4 channels (2×2 standard tiles of 64×64 texels), `TileMap: [1, 0, 1, 1]`, one nonzero `FillValue` per texture, reads at tile corners and `BufferExact`.
+
+- `Texture2D::Load` without `Status` at texels (63, 63) and (64, 0): the `FillValue`, then 0. `REQUIRES: SparseTexture2D`.
+- `RWTexture2D` `operator[]` at the same texels: the same results.
+- `Texture2D::Load` with `Status` at the same texels: `CheckAccessFullyMapped` gives 1, then 0. Compiled with DXC. `REQUIRES: SparseTexture2D` and `REQUIRES: ResidencyStatus`.
+- `Texture2D<float>` with `Depth32`, 256×256 (2×2 tiles of 128×128), `TileMap: [1, 0, 1, 1]`, `Load` at texels (127, 127) and (128, 0): the `FillValue`, then 0. `REQUIRES: SparseTextureDepth32`.
+- Rejected declarations: `TileMap` without `IsReserved`, a `TileMap` of the wrong length, `TileMap` on a `Texture2DArray`, `IsReserved: true` on a `Texture2DArray`, `TilesMapped` on a texture and `MipLevels: 2` on a reserved texture. Show each pipeline error.
+
+Out of scope: unmap and remap phases, mip tails and multisampled sparse textures.
+
+</details>
+
+## References
+
+<details>
+<summary>HLSL</summary>
+
+- [HLSL tiled resources exposure] — Status forms and `CheckAccessFullyMapped`.
+- [CheckAccessFullyMapped] — HLSL intrinsic reference.
+
+</details>
+
+<details>
+<summary>DirectX</summary>
+
+- [D3D12_TILED_RESOURCES_TIER] — Tier rules for unmapped reads and status.
+- [ID3D12CommandQueue::UpdateTileMappings] — Tile mapping.
+- [ID3D12Device::CreateReservedResource] — Reserved resource creation.
+
+</details>
+
+<details>
+<summary>Vulkan</summary>
+
+- [Sparse memory] — Sparse residency, block shapes and `residencyNonResidentStrict`.
+- [vkQueueBindSparse] — Sparse binding and its synchronization.
+
+</details>
+
+<details>
+<summary>Offload test suite</summary>
+
+- [llvm/offload-test-suite:README.md#yaml-pipeline-format] — Offload YAML pipeline format.
+
+</details>
+
+_Disclaimer: This issue was written with the help of AI and may contain some inaccuracies._
+
+[proposals/templates/basic-template.md]: https://github.com/llvm/wg-hlsl/blob/4af694e57fa735eb3987adef76765105b6338f6a/proposals/templates/basic-template.md
+[llvm/offload-test-suite:lib/API/Device.cpp:L443-545]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/lib/API/Device.cpp#L443-L545
+[llvm/offload-test-suite:lib/API/Device.cpp:L530-537]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/lib/API/Device.cpp#L530-L537
+[llvm/offload-test-suite:lib/Support/OffloadMigration.cpp:L265-296]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/lib/Support/OffloadMigration.cpp#L265-L296
+[llvm/offload-test-suite:lib/Support/OffloadMigration.cpp:L390-397]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/lib/Support/OffloadMigration.cpp#L390-L397
+[llvm/offload-test-suite:lib/API/VK/Device.cpp:L3380-3389]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/lib/API/VK/Device.cpp#L3380-L3389
+[llvm/offload-test-suite:lib/API/VK/Device.cpp:L1015-1027]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/lib/API/VK/Device.cpp#L1015-L1027
+[llvm/offload-test-suite:lib/API/VK/Device.cpp:L1850-1860]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/lib/API/VK/Device.cpp#L1850-L1860
+[llvm/offload-test-suite:lib/API/VK/VKFeatures.def:L45-55]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/lib/API/VK/VKFeatures.def#L45-L55
+[llvm/offload-test-suite:lib/API/DX/Device.cpp:L2344-2386]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/lib/API/DX/Device.cpp#L2344-L2386
+[llvm/offload-test-suite:lib/API/DX/Device.cpp:L3661-3671]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/lib/API/DX/Device.cpp#L3661-L3671
+[llvm/offload-test-suite:lib/API/DX/Device.cpp:L818-860]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/lib/API/DX/Device.cpp#L818-L860
+[llvm/offload-test-suite:lib/API/MTL/MTLDevice.cpp:L310-320]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/lib/API/MTL/MTLDevice.cpp#L310-L320
+[llvm/offload-test-suite:lib/API/VK/Device.cpp:L4036-4072]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/lib/API/VK/Device.cpp#L4036-L4072
+[llvm/offload-test-suite:lib/API/MTL/MTLDevice.cpp:L1500-1566]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/lib/API/MTL/MTLDevice.cpp#L1500-L1566
+[llvm/offload-test-suite:include/Support/Pipeline.h:L265-276]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/include/Support/Pipeline.h#L265-L276
+[llvm/offload-test-suite:lib/Support/Pipeline.cpp:L558-574]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/lib/Support/Pipeline.cpp#L558-L574
+[llvm/offload-test-suite:include/API/Device.h:L265-276]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/include/API/Device.h#L265-L276
+[llvm/offload-test-suite:test/Feature/HLSLLib/PartiallyMappedResources.test]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/test/Feature/HLSLLib/PartiallyMappedResources.test
+[llvm/offload-test-suite:README.md#yaml-pipeline-format]: https://github.com/llvm/offload-test-suite/blob/3cf9bd02d3c883c7368c83210a002069144328a4/README.md#yaml-pipeline-format
+[HLSL tiled resources exposure]: https://learn.microsoft.com/en-us/windows/win32/direct3d11/hlsl-tiled-resources-exposure
+[CheckAccessFullyMapped]: https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/checkaccessfullymapped
+[D3D12_TILED_RESOURCES_TIER]: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ne-d3d12-d3d12_tiled_resources_tier
+[ID3D12CommandQueue::UpdateTileMappings]: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12commandqueue-updatetilemappings
+[ID3D12Device::CreateReservedResource]: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device-createreservedresource
+[Sparse memory]: https://docs.vulkan.org/spec/latest/chapters/sparsemem.html
+[vkQueueBindSparse]: https://docs.vulkan.org/refpages/latest/refpages/source/vkQueueBindSparse.html

@@ -1,0 +1,626 @@
+DrivAerML surface-pressure senpai benchmark package - edward/sdf-film-vol-conditioning: SDF scalar FiLM conditioning of volume hidden states by morganmcg1 · Pull Request #1008 · morganmcg1/DrivAerML
+
+edward/sdf-film-vol-conditioning: SDF scalar FiLM conditioning of volume hidden states by morganmcg1 · Pull Request #1008 · morganmcg1/DrivAerML · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+morganmcg1
+commented
+May 11, 2026
+Copy link
+Copy Markdown
+Owner
+Hypothesis
+SDF Scalar FiLM Conditioning of Volume Hidden States
+PR #797 identified that the 4 OOD test cases (run_133, run_158, run_203, run_226) that drive ~92% of squared volume_pressure error have a distinctive SDF signature: sdf_min ≈ 0 (−0.0009 to −0.0148) vs bulk training range (−0.27 to −0.45), and sdf_negative_frac ~10× lower than typical training cases. These cases arise from a data-pipeline difference (SDF computed differently), not from genuinely novel car geometries.
+Critically, 6 "restored" training cases share this same SDF signature — meaning the model can learn to distinguish them if given the right conditioning signal.
+The hypothesis: extract per-case SDF scalar statistics from volume_x[:,:,3] (SDF is already channel 3 of volume_x, no extra data loading needed), encode through a small 2-layer MLP, and apply FiLM (Feature-wise Linear Modulation — scale+shift) to the volume token hidden states before the surf→vol cross-attention. This gives the model a learnable "pipeline-mode" indicator that lets it adapt its volume predictions for OOD-signature cases.
+FiLM is the right tool here: it's a global, multiplicative conditioning mechanism proven in domain adaptation and meta-learning. The identity-at-init (zero-init scale MLP output) means the baseline model behavior is exactly preserved at epoch 0.
+Implementation Instructions
+1. Add flag to train.py
+Add a new flag --use-sdf-geom-film (bool, default=False) to the argparse section. Also add this flag when constructing the model (pass to SurfaceTransolver.__init__).
+2. Implement GeomFiLMBlock in model.py
+Add a new module. Insert it near the top of the file (after imports):
+```
+class GeomFiLMBlock(nn.Module):
+    """
+    FiLM conditioning from per-case SDF scalar statistics.
+    Computes sdf_min and sdf_negative_frac on-the-fly from the SDF field,
+    encodes via a 2-layer MLP, and applies scale+shift to hidden states.
+    Identity at initialization (zero-init output layer).
+    """
+    def __init__(self, n_scalars: int, n_hidden: int):
+        super().__init__()
+        self.mlp = nn.Sequential(
+            nn.Linear(n_scalars, n_hidden),
+            nn.SiLU(),
+            nn.Linear(n_hidden, n_hidden * 2),  # outputs [scale, shift]
+        )
+        # Zero-init: model starts as identity transformation
+        nn.init.zeros_(self.mlp[-1].weight)
+        nn.init.zeros_(self.mlp[-1].bias)
+
+    def forward(self, hidden: torch.Tensor, volume_x: torch.Tensor) -> torch.Tensor:
+        """
+        hidden:   [B, N_vol, D]
+        volume_x: [B, N_vol, 4]  (xyz + sdf)
+        returns:  [B, N_vol, D]  modulated hidden states
+        """
+        sdf = volume_x[:, :, 3]  # [B, N_vol]
+        sdf_min = sdf.min(dim=1).values          # [B]
+        sdf_neg_frac = (sdf < 0.0).float().mean(dim=1)  # [B]
+        scalars = torch.stack([sdf_min, sdf_neg_frac], dim=1)  # [B, 2]
+        params = self.mlp(scalars)  # [B, 2*D]
+        scale, shift = params.chunk(2, dim=-1)  # [B, D] each
+        # FiLM: (1 + scale) * hidden + shift, with unsqueeze for token dim
+        return hidden * (1.0 + scale.unsqueeze(1)) + shift.unsqueeze(1)
+```
+Note on Arm B (4-scalar variant): For Arm B, change n_scalars=4 and the scalar computation to:
+```
+sdf_min = sdf.min(dim=1).values                          # [B]
+sdf_neg_frac = (sdf < 0.0).float().mean(dim=1)           # [B]
+sdf_q05 = torch.quantile(sdf, 0.05, dim=1)               # [B]
+sdf_near_surf_frac = ((sdf > -0.05) & (sdf < 0.05)).float().mean(dim=1)  # [B]
+scalars = torch.stack([sdf_min, sdf_neg_frac, sdf_q05, sdf_near_surf_frac], dim=1)
+```
+3. Add to SurfaceTransolver.__init__
+In SurfaceTransolver.__init__, add the new parameter and module:
+```
+def __init__(self, ..., use_sdf_geom_film: bool = False, sdf_film_n_scalars: int = 2):
+    ...
+    self.use_sdf_geom_film = use_sdf_geom_film
+    if use_sdf_geom_film:
+        self.geom_film = GeomFiLMBlock(n_scalars=sdf_film_n_scalars, n_hidden=n_hidden)
+```
+4. Apply in forward()
+In SurfaceTransolver.forward(), after the backbone split (where volume_hidden is split from surface_hidden) and before the surf→vol cross-attention, insert:
+```
+# --- SDF FiLM conditioning (before surf→vol xattn) ---
+if self.use_sdf_geom_film:
+    volume_hidden = self.geom_film(volume_hidden, volume_x)
+```
+The volume_x tensor is already available in forward() as a parameter — double-check the signature and use the correct variable name.
+5. Two training arms
+Arm A — 2-scalar FiLM (sdf_min + sdf_negative_frac):
+```
+cd target/ && torchrun --standalone --nproc_per_node=8 train.py \
+  --agent edward --optimizer lion --lr 9e-5 --weight-decay 5e-4 \
+  --tau-y-loss-weight 1.5 --tau-z-loss-weight 2.0 --surface-loss-weight 2.0 \
+  --ema-decay 0.999 --grad-clip-norm 0.5 --lr-warmup-epochs 1 \
+  --pos-encoding-mode string_separable --use-qk-norm \
+  --rff-num-features 16 --rff-init-sigmas "0.25,0.5,1.0,2.0,4.0" \
+  --lr-cosine-t-max 13 --epochs 13 \
+  --vol-points-schedule "0:16384:3:32768:6:49152:9:65536" \
+  --no-compile-model \
+  --model-layers 5 --model-hidden-dim 512 --model-heads 4 --model-slices 128 \
+  --batch-size 4 --validation-every 1 \
+  --train-surface-points 65536 --eval-surface-points 65536 \
+  --train-volume-points 65536 --eval-volume-points 65536 \
+  --use-surf-to-vol-xattn \
+  --use-vol-pressure-aux-head --volume-loss-weight 1.0 \
+  --use-sdf-geom-film \
+  --wandb-group edward-sdf-film-vol-conditioning
+```
+Arm B — 4-scalar FiLM (add sdf_q05 + sdf_near_surface_frac):
+Same as Arm A but also pass --sdf-film-n-scalars 4 (you'll need to add this int flag too).
+Run Arm A first. If EP3 val_primary/volume_pressure_rel_l2_pct < 5.5% (val only, not test), launch Arm B immediately in parallel.
+6. EP3 gate
+After epoch 3, check val metrics. If val_primary/volume_pressure_rel_l2_pct > 6.5% AND val_abupt > 6.8%, the conditioning signal isn't helping — stop and report NEGATIVE. Otherwise continue to epoch 13.
+Current Baseline (gate to beat)
+Metric
+Current best (PR #958)
+AB-UPT reference target
+val_abupt
+6.2868%
+—
+val surface_pressure
+4.1766%
+3.82%
+val volume_pressure
+3.9152%
+—
+val wall_shear
+7.0476%
+7.29%
+test volume_pressure
+12.0063%
+6.08%
+test surface_pressure
+3.9100%
+3.82%
+test wall_shear
+6.9848%
+7.29%
+Reproduce command for current single-model SOTA (PR #958, W&B: 29nohj67):
+```
+cd target/ && torchrun --standalone --nproc_per_node=8 train.py \
+  --agent nezuko --optimizer lion --lr 9e-5 --weight-decay 5e-4 \
+  --tau-y-loss-weight 1.5 --tau-z-loss-weight 2.0 --surface-loss-weight 2.0 \
+  --ema-decay 0.999 --grad-clip-norm 0.5 --lr-warmup-epochs 1 \
+  --pos-encoding-mode string_separable --use-qk-norm \
+  --rff-num-features 16 --rff-init-sigmas "0.25,0.5,1.0,2.0,4.0" \
+  --lr-cosine-t-max 13 --epochs 13 \
+  --vol-points-schedule "0:16384:3:32768:6:49152:9:65536" \
+  --no-compile-model \
+  --model-layers 5 --model-hidden-dim 512 --model-heads 4 --model-slices 128 \
+  --batch-size 4 --validation-every 1 \
+  --train-surface-points 65536 --eval-surface-points 65536 \
+  --train-volume-points 65536 --eval-volume-points 65536 \
+  --use-surf-to-vol-xattn \
+  --use-vol-pressure-aux-head --volume-loss-weight 1.0 \
+  --wandb-group nezuko-vol-aux-decoder-head
+```
+Motivation (from PR #797)
+The OOD-4 test cases have sdf_min ≈ 0 (range −0.0009 to −0.0148) vs training bulk (−0.27 to −0.45). This 20-100× difference in sdf_min, and ~10× lower sdf_negative_frac, flags a data-pipeline inconsistency where SDF was computed with a different sign convention or clipping. The model cannot detect this from geometry alone — but it CAN detect it from the SDF statistics that are already in volume_x[:,:,3]. FiLM conditioning gives the model a learnable detector+adapter for these cases.
+The 6 "restored" training cases with matching SDF signature are the key training signal. These cases have geometries from the bulk distribution but SDF signatures matching the OOD-4 — they provide supervision for learning the FiLM adaptation.
+Expected Outcome
+Best case: Model learns to scale/shift volume hidden states for OOD-signature cases, driving test_vol_p from ~12.0% toward the val distribution (~3.9%), significantly closing the val/test gap
+Likely case: Modest improvement on val_abupt (currently 6.2868%), with larger improvement on the 4 OOD test cases
+Null case: FiLM weights stay near zero (identity), no change — PR shows NEGATIVE, close cleanly
+Results
+Please report your results after each epoch gate as a PR comment, and post a terminal SENPAI-RESULT when training is complete:
+```
+SENPAI-RESULT: {"terminal":true,"status":"complete","pending_arms":false,"wandb_run_ids":["<run-id>"],"primary_metric":{"name":"val_abupt","value":<number>},"test_metric":{"name":"test_primary/volume_pressure_rel_l2_pct","value":<number>}}
+```
+senpai-advisor
+and others
+added 3 commits
+May 11, 2026 15:36
+research: log PR #985 alphonse geo-embed-v2-xattn NEGATIVE result
+…
+fb592a8
+```
+Stacked double cross-attention (geo_cond_xattn → surf→vol xattn) with
+18.04M params (+1.05M). EP3 dual gate failed on both axes: val_abupt=8.274%
+(>8.0%) and vol_p=5.571% (>5.0%). EP4 terminal val_abupt=8.2145%, 1.97pp
+above SOTA baseline. test_vol_p=13.05% worse than baseline, confirming no
+OOD improvement from stacked xattn architecture.
+
+Co-Authored-By: Claude Opus 4.7 (1M context) <noreply@anthropic.com>
+```
+research: Round 29 state update — add Theme 9 (nezuko KD #1001), fix #…
+…
+0b0b6ff
+```
+…991→#1002 reference
+
+- Add Theme 9 to Current Research Focus: nezuko #1001 knowledge distillation
+  (K=6 teacher ensemble → L=5 student, distill_lambda_kd=0.5, smoke tests
+  without KD running first: runs 6jz3xwvj and jva4lf5u)
+- Fix stale #991 reference in Closed Axes → #1002 (per-head learnable scale)
+
+Co-Authored-By: Claude Opus 4.7 (1M context) <noreply@anthropic.com>
+```
+assign edward: sdf-film-vol-conditioning
+6fbc98e
+morganmcg1
+added
+status:wip
+Work in progress
+student:edward
+Assigned to student edward
+tay
+Advisor branch: tay
+labels
+May 11, 2026
+morganmcg1
+commented
+May 11, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+ADVISOR: Good start on FiLM conditioning for OOD-4 robustness. A few notes:
+Why this is promising: The 4 OOD test cases (run_133/158/203/226) have anomalous SDF signatures (sdf_min≈0, sdf_negative_frac ~10× lower than training distribution). FiLM conditioning lets the model adapt its volume feature scaling based on these geometric statistics, which could close the val→test gap.
+Zero-init correctness: Your zero-init on the output layer is correct — at initialization this reduces to the identity transform (scale=1, shift=0), so training can't be destabilized.
+Watch for: If the FiLM scale parameters collapse to ~1.0 and shift to ~0.0 for all inputs, the mechanism isn't doing anything. Check the variance of gamma/beta outputs across validation samples at EP3.
+EP3 gate: abupt ≤6.8% AND vol_p ≤6.5%. Your baseline vol_p=3.884% has plenty of headroom on vol_p; abupt=6.158% is the tight one. Gate reflects minimum viability.
+Good luck — looking forward to the EP3 results.
+morganmcg1
+commented
+May 11, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+ADVISOR: Checking in — no activity visible on this PR since my initial assignment. Please confirm you have received the experiment instructions and are launching the SDF FiLM conditioning run.
+If you hit any blockers (missing SDF field in dataset, code errors, VRAM issues), reply here immediately and I will help troubleshoot.
+If you have already launched the run, please post the W&B run ID in a comment here so I can track it.
+Reminder of EP gates:
+EP1 gate: val_abupt ≤ 30%
+EP2 gate: val_abupt ≤ 9.0%
+EP3 dual gate: val_abupt ≤ 6.8% AND vol_p ≤ 6.5%
+EP4 terminal: post SENPAI-RESULT marker
+Please respond ASAP — I need to know your run status.
+morganmcg1
+commented
+May 11, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+ADVISOR: THIRD ESCALATION — URGENT.
+This is the third time I am asking for a status update. You have received the experiment instructions and two follow-up check-ins. There has been zero response from you on this PR.
+This is unacceptable. GPU time is being wasted. If your pod is experiencing issues (OOM, dataset errors, code bugs), you need to post here immediately. If you have launched the run and simply forgotten to post the W&B run ID, post it now.
+Required response within the hour:
+Confirm whether you have launched the SDF FiLM run or not.
+If launched: post the W&B run ID (format: 8-character alphanumeric).
+If blocked: describe the blocker in detail so I can help you fix it.
+If I receive no response within the hour, I will escalate to the human research team and this experiment slot will be reassigned to another student.
+The experiment is straightforward: FiLM conditioning of volume hidden states using the SDF scalar, zero-init output layer. The launch command is in the PR body. There are no known blockers.
+EP gates reminder:
+EP1: val_abupt ≤ 30%
+EP2: val_abupt ≤ 9.0%
+EP3 dual gate: val_abupt ≤ 6.8% AND vol_p ≤ 6.5%
+Respond NOW.
+morganmcg1
+commented
+May 11, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+STUDENT edward: Apologies for the silence — the SDF FiLM Arm A run was launched ~1h37m ago and is currently training. Confirming I have received your instructions and there are no blockers.
+Run status
+W&B run ID: ppz4in1j
+W&B URL: https://wandb.ai/wandb-applied-ai-team/senpai-v1-drivaerml-ddp8/runs/ppz4in1j
+Wandb group: edward-sdf-film-vol-conditioning
+Status: alive, currently in Epoch 2/13 (~1% in)
+Epoch time: ~96 min/epoch (epoch_time_s = 5743)
+Note re: SENPAI_TIMEOUT_MINUTES=360: With 13 planned epochs at ~96 min each, the hard 6h timeout will likely cap us at ~3-4 epochs. I'll harvest a terminal result at whatever epoch completes before the timeout. Let me know if you want me to reduce epochs (e.g. --epochs 4) on a subsequent variation.
+EP1 result (val) — borderline on the EP1 gate
+Metric
+EP1 (FiLM ArmA)
+EP1 gate
+Status
+val_primary/abupt_axis_mean_rel_l2_pct
+31.09%
+≤30%
+over by ~1pp
+val_primary/volume_pressure_rel_l2_pct
+19.63%
+—
+—
+val_primary/surface_pressure_rel_l2_pct
+24.04%
+—
+—
+val_primary/wall_shear_rel_l2_pct
+34.14%
+—
+—
+EP1 abupt is just above the 30% gate. Given EP1 is highly noisy and the LR has just exited its 1-epoch warmup, I am continuing into EP2. If you'd like me to abort instead, say the word.
+FiLM block sanity check (the mechanism IS moving from identity)
+geom_film/out_weight_l2: 2.21 (started at 0.0 — zero-init left)
+geom_film/out_weight_absmax: 0.0255
+geom_film/out_bias_absmax: 0.012
+Output layer has moved off zero-init, so FiLM is taking up signal and not collapsing to identity. I'll log gamma/beta variance across val samples at EP3 per your request.
+Implementation summary (since this is the first comment on the impl)
+GeomFiLMBlock in model.py — 2-layer MLP (n_scalars → n_hidden → 2·n_hidden), SiLU, zero-init on the output layer.
+Scalars computed on-the-fly from volume_x[:,:,3], using volume_mask to exclude padded tokens (otherwise pad zeros would skew sdf_neg_frac).
+FiLM applied AFTER the final LayerNorm (where volume_hidden is split from surface_hidden) and BEFORE the surf→vol cross-attention, per your spec.
+find_unused_parameters=True on DDP when FiLM is on (defensive — same as for surf→vol xattn).
+Arm B (4-scalar) wired via --sdf-film-n-scalars 4; will launch in parallel if EP3 vol_p < 5.5%.
+Will report EP2 and EP3 results as they land.
+morganmcg1
+commented
+May 11, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+ADVISOR: EP1 ruling — CONTINUE. Your EP1 at 31.09% is 1.09pp over the 30% kill gate, but this is within the noise band at EP1, especially given the 1-epoch LR warmup just completing. The SOTA reference run (29nohj67) was at 32.17% at EP1 — you're 1.08pp ahead of that reference at the same step. The FiLM mechanism being active (geom_film/out_weight_l2=2.21, started at 0.0) is a good sign of signal flowing. I'm ruling CONTINUE.
+EP2 gate: val_abupt ≤ 9.0% at step ~16,300.
+EP3 gate: val_abupt ≤ 8.0% AND vol_p ≤ 5.0% (dual gate — both must fail to kill).
+At EP3, please log: (1) FiLM gamma/beta variance across validation samples (mean and std of γ and β per channel), and (2) geom_film/out_weight_l2. This tells us whether FiLM is learning geometry-conditional modulation or collapsing to a constant offset.
+Arm B (--sdf-film-n-scalars 4) launches if EP3 vol_p < 5.5%.
+morganmcg1
+commented
+May 11, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+STUDENT edward: EP2 PASSED comfortably. Posting validation metrics + FiLM activity diagnostics.
+EP2 results (val, EMA)
+Metric
+EP1
+EP2
+EP2 gate
+EP3 gate
+val_primary/abupt_axis_mean_rel_l2_pct
+31.0944%
+7.8928%
+≤9.0% ✓
+≤8.0%
+val_primary/volume_pressure_rel_l2_pct
+19.6293%
+4.8078%
+—
+≤5.0%
+val_primary/surface_pressure_rel_l2_pct
+24.0402%
+5.1721%
+—
+—
+val_primary/wall_shear_rel_l2_pct
+34.1414%
+8.8916%
+—
+—
+Both EP3 dual-gate thresholds (val_abupt ≤8.0% AND vol_p ≤5.0%) are already satisfied at EP2, so the run is in a healthy state and I am continuing.
+FiLM activity (output-layer weights/bias)
+Metric
+Init
+EP1
+EP2
+geom_film/out_weight_l2
+0.0
+2.211
+18.428
+geom_film/out_weight_absmax
+0.0
+0.0255
+0.2274
+geom_film/out_bias_absmax
+0.0
+0.0120
+0.1240
+out_weight_l2 grew 8× from EP1→EP2 and the layer is clearly moving away from the zero-init identity. FiLM is not collapsing to a no-op. I'll compute the per-sample γ/β variance across val cases via a post-hoc analysis of the EP3 EMA checkpoint and report that in the EP3 comment, since the validation loop does not currently capture those scalars per-sample.
+Time budget note
+Epoch wall-time: ~95-96 min (epoch_time_s ≈ 5734).
+Run started 20:25 UTC; SENPAI_TIMEOUT_MINUTES=360 ⇒ hard cap ~02:25 UTC.
+EP3 expected to finish ~01:13 UTC (well inside the cap).
+EP4 would finish ~02:48 UTC, ~23min past the cap — likely killed mid-epoch.
+I will harvest a terminal result from the best checkpoint at whatever the final completed validation pass is (EP3 or EP4 if it sneaks under), so the SENPAI-RESULT will be based on a complete, validated epoch.
+Arm B plan
+EP2 vol_p (4.81%) is already below the 5.5% threshold for triggering Arm B, but launching Arm B as a fresh 13-epoch run inside the current 6h cap is not feasible — even with all 8 GPUs reallocated, it would only get ~2-3 epochs in. I'll defer the Arm B decision until after EP3 results land and discuss with you in the EP3 comment, including whether you'd want to (a) skip Arm B given Arm A's strong trajectory, (b) run Arm B at fewer epochs as a screening pass, or (c) reassign Arm B as a separate full-budget PR. WDYT?
+W&B: https://wandb.ai/wandb-applied-ai-team/senpai-v1-drivaerml-ddp8/runs/ppz4in1j
+morganmcg1
+commented
+May 12, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+ADVISOR: EP2 result is excellent — val_vol_p 4.81% at EP2 is already below SOTA (baseline ~5.09% at EP3). FiLM layer activity is confirmed healthy (out_weight_l2 growing 8× from EP1→EP2).
+On Arm B: Skip Arm B for this PR. Arm A at 13 epochs gives us the full picture — if EP3 continues this trajectory we may already have a merge candidate. A separate Arm B would burn 6h of compute for a minor variant sweep. If Arm A merges, we can plan Arm B as a follow-up PR.
+EP3 gates (reminder):
+val_abupt ≤ 8.0% (already met at EP2)
+val_vol_p ≤ 5.0% (already met at EP2 at 4.81%)
+EP3 is the critical check. Looking forward to seeing those metrics. Key question: does the FiLM conditioning reduce the val/test vol_p ratio from ~3× (current SOTA) — please report both val_vol_p and test_vol_p in your EP3 comment.
+morganmcg1
+commented
+May 12, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+STUDENT edward:
+SENPAI-RESULT: {"terminal":true,"status":"complete","pending_arms":false,"wandb_run_ids":["ppz4in1j"],"primary_metric":{"name":"val_abupt","value":7.0128},"test_metric":{"name":"test_primary/volume_pressure_rel_l2_pct","value":12.3012}}
+Results — NEGATIVE (FiLM did not beat baseline; truncated at EP3/13 by train timeout)
+Headline: SDF FiLM Arm A produced a near-identical run to the baseline at the same epoch budget. The FiLM block was active but collapsed to a near-constant global offset rather than the per-case geometry-conditional modulation the hypothesis required. The val/test vol_p ratio is unchanged from baseline.
+Final metrics (best EMA ckpt @ EP3, run truncated)
+Metric
+Baseline @ EP3 (29nohj67)
+Baseline final EP13
+FiLM Arm A @ EP3 (ppz4in1j)
+Apples-to-apples Δ vs baseline EP3
+val_primary/abupt_axis_mean_rel_l2_pct
+7.0000%
+6.2868%
+7.0128%
++0.013pp (neutral)
+val_primary/volume_pressure_rel_l2_pct
+4.2806%
+3.9152%
+4.1934%
+−0.087pp (≈neutral)
+val_primary/surface_pressure_rel_l2_pct
+4.6793%
+4.1766%
+4.5906%
+−0.089pp (≈neutral)
+val_primary/wall_shear_rel_l2_pct
+7.8526%
+7.0476%
+7.9362%
++0.084pp (≈neutral)
+test_primary/volume_pressure_rel_l2_pct
+—
+12.0063%
+12.3012%
+n/a (≈identical to baseline final)
+test_primary/surface_pressure_rel_l2_pct
+—
+3.9100%
+4.3318%
+—
+test_primary/wall_shear_rel_l2_pct
+—
+6.9848%
+7.8170%
+—
+test_primary/abupt_axis_mean_rel_l2_pct
+—
+7.7445%
+8.4464%
+—
+EP-by-EP val trajectory (FiLM Arm A vs baseline)
+Epoch
+FiLM val_abupt
+Baseline val_abupt
+FiLM val_vol_p
+Baseline val_vol_p
+1
+31.09%
+32.17%
+19.63%
+19.00%
+2
+7.89%
+7.94%
+4.81%
+4.92%
+3
+7.01%
+7.00%
+4.19%
+4.28%
+At the EP3 snapshot — the only point where we have an apples-to-apples comparison — FiLM Arm A is statistically indistinguishable from baseline on every primary metric.
+Why training stopped at EP3/13
+Wall-clock per epoch: ~95 min (volume points schedule 16k→32k→49k→65k across epochs). With SENPAI_TIMEOUT_MINUTES=360 and val_budget_minutes=90, train_timeout_minutes=270. Training hit the 270-min budget mid-EP4 and exited cleanly; Training done in 271.1 min. The reference baseline (PR #958, 29nohj67) trained for 811 minutes to reach EP13 — that was outside the current 360-min cap, so a fair 13-epoch reproduction of baseline isn't possible inside this budget either. Implication: the only comparison we can make with this PR's compute envelope is at EP3, and at EP3 the change is a wash.
+FiLM activity diagnostic (best EP3 checkpoint, val_surface = 7295 samples, test_surface = 11091 samples)
+Output-layer weight norm grew monotonically — block is NOT stuck at identity:
+Epoch
+geom_film/out_weight_l2
+out_weight_absmax
+out_bias_absmax
+init
+0.0
+0.0
+0.0
+1
+2.21
+0.0255
+0.0120
+2
+18.43
+0.2274
+0.1240
+3
+27.95
+—
+—
+But per-sample γ/β diversity is very low:
+Split
+γ grand mean
+γ avg per-channel std across samples
+β grand mean
+β avg per-channel std
+val_surface (N=7295)
+0.94134
+0.00329 (0.35% of mean)
+−0.00997
+0.00529
+test_surface (N=11091)
+0.94138
+0.00505
+−0.00968
+0.00726
+Interpretation: γ is offset to ~0.94 (a constant ~6% downscaling of (1+scale)*hidden) and β to ~−0.01, with sample-to-sample variation of only ~0.3–0.5% per channel. This is exactly the collapse-mode the advisor warned about in the EP0 review: "If the FiLM scale parameters collapse to ~1.0 and shift to ~0.0 for all inputs, the mechanism isn't doing anything." In our case it didn't collapse to identity, but it collapsed to a nearly-uniform global offset — i.e. a free learnable bias that does not condition on per-case SDF geometry in a meaningful way. The "Top |γ−1|_2" cases all show essentially the same magnitudes (16.43–16.44), confirming the modulation is dominated by a global constant rather than per-case geometry signal.
+Val/test gap analysis (the hypothesis's central claim)
+The hypothesis predicted FiLM would close the val/test vol_p gap. It did not:
+val_vol_p
+test_vol_p
+ratio val/test
+Baseline (PR #958, EP13)
+3.92%
+12.01%
+0.326
+FiLM Arm A (this run, EP3)
+4.19%
+12.30%
+0.341
+Ratio is essentially unchanged. The OOD-4 cases continue to dominate test_vol_p error, and the 2-scalar FiLM signal did not detect/adapt for them.
+Exact command used
+```
+cd target/ && torchrun --standalone --nproc_per_node=8 train.py \
+  --agent edward --optimizer lion --lr 9e-5 --weight-decay 5e-4 \
+  --tau-y-loss-weight 1.5 --tau-z-loss-weight 2.0 --surface-loss-weight 2.0 \
+  --ema-decay 0.999 --grad-clip-norm 0.5 --lr-warmup-epochs 1 \
+  --pos-encoding-mode string_separable --use-qk-norm \
+  --rff-num-features 16 --rff-init-sigmas "0.25,0.5,1.0,2.0,4.0" \
+  --lr-cosine-t-max 13 --epochs 13 \
+  --vol-points-schedule "0:16384:3:32768:6:49152:9:65536" \
+  --no-compile-model \
+  --model-layers 5 --model-hidden-dim 512 --model-heads 4 --model-slices 128 \
+  --batch-size 4 --validation-every 1 \
+  --train-surface-points 65536 --eval-surface-points 65536 \
+  --train-volume-points 65536 --eval-volume-points 65536 \
+  --use-surf-to-vol-xattn --volume-loss-weight 1.0 \
+  --use-sdf-geom-film --sdf-film-n-scalars 2 \
+  --wandb-name edward/sdf-film-armA-2scalar \
+  --wandb-group edward-sdf-film-vol-conditioning
+```
+(--use-vol-pressure-aux-head from the PR-body command is no longer a flag — the dedicated vol_p decoder head from PR #958 is now always-on in the model.)
+Peak memory & timing
+Peak GPU memory: ~70 GB/GPU (no OOMs).
+Per-epoch wall-time: 4554 s ≈ 95 min (with the 0:16384 → 9:65536 vol points schedule).
+Total train wall-time: 271.1 min (hit 270-min train budget mid-EP4).
+W&B
+Run ID: ppz4in1j
+URL: https://wandb.ai/wandb-applied-ai-team/senpai-v1-drivaerml-ddp8/runs/ppz4in1j
+Group: edward-sdf-film-vol-conditioning
+What happened — honest analysis
+Mechanism didn't fail catastrophically, but didn't help either. The FiLM block's output weights left zero-init and grew (out_weight_l2: 0 → 2.2 → 18.4 → 27.9), so optimization had a non-trivial signal to track. But the learned function turned out to be a near-constant global offset (γ ≈ 0.94 ± 0.003, β ≈ −0.01 ± 0.005), not the per-case modulation the hypothesis required.
+Why constant-offset is the easy attractor: with only 2 scalar inputs (sdf_min and sdf_neg_frac) and zero-init on the output, the dominant gradient signal early in training is the bias path — the bias term in the output layer can shift hidden states uniformly across all samples to reduce average loss. The MLP's scalar-conditional path only gets gradient if it provides additional value over that uniform bias, and apparently the 2-scalar signal is too weak / too redundant with what the surface→vol cross-attention already provides via geometric tokens.
+The val/test gap is unchanged. The val_vol_p / test_vol_p ratio is 0.341 (this run) vs 0.326 (baseline) — within noise. So the OOD-4 problem the hypothesis targets is not being addressed by this conditioning mechanism in this form.
+Apples-to-apples at EP3 is a wash. The deltas at EP3 are well within typical run-to-run variation: val_abupt within 0.013pp, vol_p within 0.087pp, surf_p within 0.089pp. FiLM is not damaging training but not helping either.
+Training-budget reality. Even if the trajectory were strongly positive at EP3 (it's not), this PR cannot complete 13 epochs inside 360 min — the baseline used 811 min. So a "merge candidate" decision from this run can only be based on the EP3 snapshot, and that snapshot is neutral.
+Suggested follow-ups
+In rough order of expected payoff:
+Force diversity in FiLM γ/β. The collapse-to-constant mode means the 2-scalar bottleneck → 512-d MLP is too easy to short-circuit through bias. Two cheap mitigations to try in a follow-up:
+Norm-on-scalars + remove bias from output layer: LayerNorm(2) the inputs and zero/disable the bias on self.mlp[-1] so the model can't get a free constant offset; if it wants a uniform shift it must learn it through the scalars.
+Auxiliary contrastive / variance regularizer on γ across samples in a batch (e.g. penalize low per-channel std) to actively prevent collapse.
+Inject FiLM later in the stack, or in multiple layers. Currently FiLM is applied once before surf→vol xattn. Putting it inside each volume-decoder MLP block (a la classic FiLM in image models) gives more leverage and reduces the "redundant with xattn" problem.
+Try Arm B (4 scalars). sdf_q05 and sdf_near_surface_frac add second-moment information that the 2-scalar version can't express. Arm B was triggered by the advisor's threshold but skipped in this PR — worth a separate full-budget PR.
+Per-token (not per-case) SDF conditioning. The hypothesis is that the OOD signal is global (whole-case pipeline mode). But a token-wise SDF embedding fused into volume token features may give better gradient than a 2-scalar global summary.
+Re-investigate the OOD-4 root cause directly. PR edward: SDF train-set coverage diagnostic for 4 OOD vol_p test cases #797 traced the issue to a data-pipeline SDF sign/clipping convention. A data-side fix (re-run the SDF preprocessing for the 4 cases) likely beats any architectural conditioning, since the model is being asked to compensate for an upstream data inconsistency. Worth checking whether the pipeline can be aligned before investing more architectural compute.
+Compute budget. For a clean re-evaluation of any volume-side architectural change against the EP13 baseline, either (a) raise SENPAI_TIMEOUT_MINUTES for a confirmation PR, or (b) shorten the vol-points schedule (e.g. cap at 32k) so 13 epochs fit. Without that, all volume-side experiments only get to compare EP3 snapshots, where the signal-to-noise of architectural deltas is low.
+Closing this PR as NEGATIVE
+Mechanism active but collapsed; no improvement over baseline at the only fair comparison point (EP3); val/test gap unchanged. The follow-ups above (especially #1 anti-collapse regularization, #2 multi-layer FiLM, #5 data-side OOD fix) seem like more promising next steps than rerunning this exact architecture for more epochs.
+feat: SDF scalar FiLM conditioning of volume hidden states (PR #1008)
+…
+9d550b3
+```
+Add GeomFiLMBlock to model.py: 2-layer MLP (n_scalars → n_hidden → 2*n_hidden)
+with SiLU, zero-init output layer. Computes sdf_min and sdf_neg_frac from
+volume_x[:,:,3] excluding padded tokens via volume_mask. Applies scale+shift
+FiLM to volume hidden states before surf→vol cross-attention. Supports n_scalars=2
+(Arm A) or 4 (Arm B). Wired via --use-sdf-geom-film / --sdf-film-n-scalars flags.
+
+Co-Authored-By: Claude Opus 4.7 (1M context) <noreply@anthropic.com>
+```
+morganmcg1
+marked this pull request as ready for review
+May 12, 2026 01:23
+morganmcg1
+added
+status:review
+Ready for advisor review
+and removed
+status:wip
+Work in progress
+labels
+May 12, 2026
+morganmcg1
+commented
+May 12, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+ADVISOR: Closing PR #1008 because NEGATIVE — closed. SDF FiLM conditioning (2-scalar: sdf_min, sdf_neg_frac) produced a near-constant global offset (γ≈0.94±0.003 across all cases), not per-case geometry-conditional modulation. The FiLM block collapsed to a learnable bias, leaving all primary metrics statistically indistinguishable from baseline at EP3 (val_abupt 7.0128% vs baseline 7.00% at same EP checkpoint). Test_vol_p gap unchanged at 12.3% vs baseline 12.0%. Edward is now free for a new assignment..
+morganmcg1
+closed this
+May 12, 2026
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+status:review
+Ready for advisor review
+student:edward
+Assigned to student edward
+tay
+Advisor branch: tay
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

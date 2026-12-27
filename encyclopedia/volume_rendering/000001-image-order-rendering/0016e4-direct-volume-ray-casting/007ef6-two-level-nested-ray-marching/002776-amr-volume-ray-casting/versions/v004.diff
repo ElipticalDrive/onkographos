@@ -1,0 +1,177 @@
+--- v003.md
++++ v004.md
+@@ -10,20 +10,23 @@
+ 
+ **Data Structures:**
+-*   `amr_volume`: An object containing the AMR hierarchy and per-level leaf hashes [S1, unofficial].
++*   `amr_volume`: An object containing the AMR hierarchy, per-level leaf hashes, and the global bounding box [S1, unofficial].
+ *   `per_level_hash`: A hash map for each refinement level, mapping leaf coordinates to leaf nodes. Each leaf is stored exactly once [S1, unofficial].
+-*   `leaf_node`: Contains the local cell size, active planes (defining which of the 8 corner values are active), and a reference to the brick (data storage) [S2, unofficial].
++*   `leaf_node`: Contains active planes (defining which of the 8 corner values are active) and a reference to the brick (data storage) [S2, unofficial]. The cell size is derived from the refinement level, not stored in the leaf node itself.
+ 
+ **Steps:**
+ 1.  **Construct Volume:** Create an `amr_volume` object from the simulation data. This builds the per-level hash of leaves [S1, unofficial].
+ 2.  **Ray Casting:** For each pixel in the image, cast a ray from the camera through the scene [S1, unofficial].
+-3.  **Traversal:** Traverse the AMR octree. The ray is advanced by the **local cell size** of the current leaf node it intersects [S1, unofficial].
+-4.  **Sampling:** Sample field values at the ray position [S1, unofficial].
+-    *   *De-blocking:* To avoid piecewise-constant artifacts (blockiness) from nearest-leaf sampling, use cross-level trilinear reconstruction [S1, unofficial]. This interpolates the 8 surrounding leaf values at the local cell spacing, looking up values from finest to coarsest [S1, unofficial].
++3.  **Bounding Box Intersection:** Compute the ray's entry and exit distances against the global AMR bounding box to initialize the traversal parameter $t$ [G].
++4.  **Traversal:** Traverse the AMR octree. The ray is advanced by the cell size of the current refinement level that covers the ray position [S1, unofficial].
++5.  **Sampling:** Sample field values at the ray position [S1, unofficial].
++    *   *De-blocking:* To avoid piecewise-constant artifacts (blockiness) from nearest-leaf sampling, use cross-level trilinear reconstruction [S1, unofficial]. This interpolates the 8 surrounding leaf values at the local cell spacing, each looked up finest-to-coarsest [S1, unofficial].
+     *   *Active Corners:* Determine which of the 8 corner values are active based on the 6 active planes of the leaf, filling them from the brick stored in the leaf [S2, unofficial].
+-5.  **Accumulation:** Accumulate color and opacity using the selected mode and compositing rules [S1, unofficial].
+-6.  **Anti-Aliasing:** Apply supersampling (aa) if enabled [S1, unofficial].
++6.  **Accumulation:** Accumulate color and opacity using the selected mode and compositing rules [S1, unofficial].
++7.  **Anti-Aliasing:** Apply supersampling (aa) if enabled [S1, unofficial].
+ 
+ **Pseudocode:**
+ ```python
++import math
++
+ class Vec3:
+     def __init__(self, x, y, z): self.x, self.y, self.z = x, y, z
+@@ -32,25 +35,43 @@
+     def __mul__(self, s): return Vec3(self.x*s, self.y*s, self.z*s)
+     def __truediv__(self, s): return Vec3(self.x/s, self.y/s, self.z/s)
+-    def __getitem__(self, i): return (self.x, self.y, self.z)[i]
+-
+-def render_amr_volume(amr_volume, camera_origin, right, up, width, height, smooth=True, aa=True):
++    def dot(self, o): return self.x*o.x + self.y*o.y + self.z*o.z
++
++def ray_aabb_intersect(origin, direction, min_b, max_b):
++    t_min = -float('inf')
++    t_max = float('inf')
++    for i in range(3):
++        if direction[i] == 0:
++            if origin[i] < min_b[i] or origin[i] > max_b[i]: return None, None
++        else:
++            t1 = (min_b[i] - origin[i]) / direction[i]
++            t2 = (max_b[i] - origin[i]) / direction[i]
++            t_min = max(t_min, min(t1, t2))
++            t_max = min(t_max, max(t1, t2))
++    if t_max < t_min: return None, None
++    return t_min, t_max
++
++def render_amr_volume(amr_volume, camera_origin, right, up, width, height, ray_dir, smooth=True, aa=True):
+     image = [[Vec3(0.0, 0.0, 0.0) for _ in range(width)] for _ in range(height)]
+     step_x = right / width
+     step_y = up / height
+     
++    t_min, t_max = ray_aabb_intersect(camera_origin, ray_dir, amr_volume.min_b, amr_volume.max_b)
++    if t_min is None: return image
++    
+     for y in range(height):
+         for x in range(width):
+             ray_origin = camera_origin + step_x * x + step_y * y
+-            ray_dir = Vec3(0.0, 0.0, -1.0) # Orthographic per Mera [S1, unofficial]
+             color = Vec3(0.0, 0.0, 0.0)
+             opacity = 0.0
+-            t = 0.0
++            t = t_min
+             
+-            while True:
++            while t < t_max:
+                 pos = ray_origin + ray_dir * t
+                 leaf = find_leaf_in_hash(amr_volume, pos)
+-                if leaf is None: break
+-                
+-                step = leaf.cell_size
++                if leaf is None:
++                    t += 1e-6
++                    continue
++                
++                step = leaf.level.cell_size
+                 
+                 if smooth:
+@@ -59,8 +80,8 @@
+                     for s_leaf in surrounding:
+                         corners = get_active_corners(s_leaf.active_planes, s_leaf.brick)
+-                        vals.append(interpolate_brick(corners, pos, s_leaf.cell_size))
++                        vals.append(interpolate_brick(corners, pos, s_leaf.level.cell_size))
+                     val = trilinear_interpolate(vals, pos, step)
+                 else:
+-                    val = sample_nearest(leaf.brick, pos, leaf.active_planes)
++                    val = sample_nearest(leaf.brick, pos, leaf.active_planes, leaf.level.cell_size)
+                 
+                 contrib_color = Vec3(val, val, val)
+@@ -77,5 +98,5 @@
+                     for dx in (0, 1):
+                         sub_origin = ray_origin + step_x * (dx + 0.5) + step_y * (dy + 0.5)
+-                        sub_color, sub_opacity = march_ray(amr_volume, sub_origin, ray_dir)
++                        sub_color, sub_opacity = march_ray(amr_volume, sub_origin, ray_dir, t_min, t_max)
+                         aa_color = aa_color * (1.0 - sub_opacity) + Vec3(sub_color.x, sub_color.y, sub_color.z) * sub_opacity
+                 image[y][x] = aa_color
+@@ -84,14 +105,16 @@
+     return image
+ 
+-def march_ray(amr_volume, origin, direction):
++def march_ray(amr_volume, origin, direction, t_min, t_max):
+     color = Vec3(0.0, 0.0, 0.0)
+     opacity = 0.0
+-    t = 0.0
+-    while True:
++    t = t_min
++    while t < t_max:
+         pos = origin + direction * t
+         leaf = find_leaf_in_hash(amr_volume, pos)
+-        if leaf is None: break
+-        step = leaf.cell_size
+-        val = sample_nearest(leaf.brick, pos, leaf.active_planes)
++        if leaf is None:
++            t += 1e-6
++            continue
++        step = leaf.level.cell_size
++        val = sample_nearest(leaf.brick, pos, leaf.active_planes, step)
+         c = Vec3(val, val, val)
+         a = min(1.0, val * step)
+@@ -103,6 +126,6 @@
+ 
+ def find_leaf_in_hash(amr_volume, pos):
+-    for level in reversed(amr_volume.levels): # Finest to coarsest
+-        key = (int(pos.x // level.cell_size), int(pos.y // level.cell_size), int(pos.z // level.cell_size))
++    for level in amr_volume.levels: # Finest to coarsest
++        key = (math.floor(pos.x / level.cell_size), math.floor(pos.y / level.cell_size), math.floor(pos.z / level.cell_size))
+         if key in level.hash: return level.hash[key]
+     return None
+@@ -110,14 +133,20 @@
+ def get_surrounding_leaves(amr_volume, pos, current_leaf):
+     neighbors = []
+-    base_key = (int(pos.x // current_leaf.cell_size), int(pos.y // current_leaf.cell_size), int(pos.z // current_leaf.cell_size))
++    base_key = (math.floor(pos.x / current_leaf.level.cell_size),
++                math.floor(pos.y / current_leaf.level.cell_size),
++                math.floor(pos.z / current_leaf.level.cell_size))
+     for dx in (0, 1):
+         for dy in (0, 1):
+             for dz in (0, 1):
+                 offset_key = (base_key[0]+dx, base_key[1]+dy, base_key[2]+dz)
+-                leaf = amr_volume.per_level_hash[current_leaf.level].get(offset_key)
+-                if leaf: neighbors.append(leaf)
++                leaf = None
++                for level in amr_volume.levels:
++                    if offset_key in level.hash:
++                        leaf = level.hash[offset_key]
++                        break
++                if leaf:
++                    neighbors.append(leaf)
+                 else:
+-                    fallback = find_leaf_in_hash(amr_volume, pos)
+-                    if fallback and fallback != current_leaf: neighbors.append(fallback)
++                    neighbors.append(current_leaf)
+     return neighbors
+ 
+@@ -143,6 +172,6 @@
+             vals[6]*(1-fx)*fy*fz + vals[7]*fx*fy*fz)
+ 
+-def sample_nearest(brick, pos, active_planes):
+-    idx = int(pos.x // brick.cell_size) % 2 + 2*(int(pos.y // brick.cell_size) % 2) + 4*(int(pos.z // brick.cell_size) % 2)
++def sample_nearest(brick, pos, active_planes, cell_size):
++    idx = int(math.floor(pos.x / cell_size)) % 2 + 2*(int(math.floor(pos.y / cell_size)) % 2) + 4*(int(math.floor(pos.z / cell_size)) % 2)
+     return brick[idx] if is_corner_active(idx, active_planes) else 0.0
+ 
+@@ -160,4 +189,5 @@
+ *   **Memory Blow-up:** Resampling to a uniform grid causes $(2^{l_{max}})^3$ memory blow-up. This method avoids it by storing leaves once [S1, unofficial].
+ *   **Active Planes:** Incorrect handling of active planes can lead to sampling invalid data. Ensure only active corners are filled from the brick [S2, unofficial].
++*   **Ray Initialization:** Starting $t$ at zero without bounding box intersection causes immediate termination if the camera origin lies outside the simulation domain [G].
+ 
+ ## Subtopics

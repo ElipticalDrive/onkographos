@@ -1,0 +1,243 @@
+--- v010.md
++++ v011.md
+@@ -12,8 +12,7 @@
+ *   **Inputs:**
+     *   Set of 3D Gaussians, each defined by center position $\mathbf{X}_0$, 3D covariance matrix $\Sigma$, opacity $\sigma$, and spherical harmonics coefficients for color [S1].
+-    *   Camera parameters (view and projection matrices) [S1].
+     *   Minimum splatting opacity threshold $\alpha_{low}$ (a predefined constant from the original 3DGS model) [S1].
+ *   **Outputs:**
+-    *   Rendered image color buffer [S1].
++    *   Rendered image [S1].
+ 
+ ### Data Structures
+@@ -30,5 +29,5 @@
+ The condition for early culling is based on the minimum splatting opacity $\alpha_{low}$ [S1]. The inequality $\alpha_i \ge \alpha_{low}$ transforms into an ellipse equation [S1]:
+ $$ \mathbf{x}^T \Sigma'^{-1} \mathbf{x} \le 2 \ln\left(\frac{\sigma_i}{\alpha_{low}}\right) $$
+-Expanding this into 2D coordinates $(x, y)$ yields the general conic form [S1]:
++Expanding this into 2D coordinates $(x, y)$ yields the specific ellipse form [S1]:
+ $$ A x^2 + B y^2 + C xy + D \le 0 $$
+ where the coefficients are defined as [S1]:
+@@ -65,6 +64,5 @@
+ 
+ 1.  **Assess Load:**
+-    *   After Early Culling, SortPairs, and IdentifyTileRanges, determine the number of Gaussians assigned to each pixel thread [S1].
+-    *   Quantify the variance of the number of rendered Gaussians across pixels [S1].
++    *   After Early Culling, SortPairs, and IdentifyTileRanges, quantify the variance of the number of rendered Gaussian required for each pixel [S1].
+ 2.  **Adjust Rendering Set:**
+     *   For **heavy-load pixels** (high variance/many Gaussians): Reduce the number of Gaussians considered for blending to minimize thread waiting time [S1].
+@@ -81,102 +79,96 @@
+ import numpy as np
+ 
+-def adr_gaussian_render(gaussians, camera, alpha_low, tile_size=16):
++def adr_gaussian_render(gaussians, view_matrix, proj_params, alpha_low, tile_size=16):
+     """
+     Main entry for AdR-Gaussian rendering.
++    gaussians: list of objects with .mean_3d, .cov_3d, .opacity, .depth, .pixel_x, .pixel_y
++    view_matrix: 4x4 numpy array
++    proj_params: tuple (fx, fy, cx, cy, z_cam)
++    alpha_low: float
++    tile_size: int
+     """
+     # Phase 1: Early Culling in Preprocess Stage
+     valid_gaussian_tile_pairs = []
+-    
++
+     for g in gaussians:
+-        # 1. Project Gaussian
+-        sigma_prime = project_covariance(g.cov_3d, camera)
+-        mean_2d = project_mean(g.mean_3d, camera)
+-        
+-        # 2. Compute Adaptive Radius Ellipse Coefficients
++        # 1. Project Gaussian to 2D screen space [G]
++        sigma_prime = project_covariance(g.cov_3d, view_matrix, proj_params)
++        mean_2d = project_mean(g.mean_3d, view_matrix, proj_params)
++
++        # 2. Compute Adaptive Radius Ellipse Coefficients [S1]
+         # Ellipse: A*x^2 + B*y^2 + C*x*y + D <= 0
+         A = sigma_prime[1, 1]
+         B = sigma_prime[0, 0]
+-        C = -2 * sigma_prime[0, 1]
++        C = -2.0 * sigma_prime[0, 1]
+         det = sigma_prime[0, 0] * sigma_prime[1, 1] - sigma_prime[0, 1]**2
+-        D = -2 * math.sqrt(det) * math.log(g.opacity / alpha_low)
+-        
+-        # 3. Compute Adaptive Radius (Bounding Circle of Ellipse)
+-        r_ad = compute_bounding_circle_radius(A, B, C, D)
+-        
+-        # 4. Compute Original Radius (99% Confidence Interval)
+-        r_o = compute_99_percent_radius(sigma_prime)
+-        
+-        # 5. Final Radius
++        D = -2.0 * math.sqrt(max(det, 0.0)) * math.log(g.opacity / alpha_low)
++
++        # 3. Compute Adaptive Radius (Bounding Circle of Ellipse) [S1]
++        # Matrix of quadratic form
++        M = np.array([[A, C / 2.0], [C / 2.0, B]])
++        eigenvalues = np.linalg.eigvalsh(M)
++        # Semi-axes lengths: sqrt(-D / lambda)
++        semi_axes = np.sqrt(-D / eigenvalues)
++        # Bounding circle radius is half the major axis length = max(semi_axes)
++        r_ad = np.max(semi_axes)
++
++        # 4. Compute Original Radius (99% Confidence Interval) [S1]
++        r_o = 3.0 * math.sqrt(np.max(np.linalg.eigvalsh(sigma_prime)))
++
++        # 5. Final Radius (Clamp to original if adaptive exceeds it) [S1]
+         r_final = min(r_ad, r_o)
+-        
+-        # 6. Compute AABB for Culling
+-        x_max = compute_max_coordinate_on_ellipse(A, B, C, D, axis='x')
+-        y_max = compute_max_coordinate_on_ellipse(A, B, C, D, axis='y')
+-        
++
++        # 6. Compute AABB for Culling [S1]
++        # Find max x and y on the ellipse A*x^2 + B*y^2 + C*x*y + D = 0
++        # dx/dy = 0 => y = -C*x / (2*B)
++        denom_x = A - (C**2) / (4.0 * B)
++        x_max = math.sqrt(-D / denom_x) if denom_x > 0 else 0.0
++
++        # dy/dx = 0 => x = -C*y / (2*A)
++        denom_y = B - (C**2) / (4.0 * A)
++        y_max = math.sqrt(-D / denom_y) if denom_y > 0 else 0.0
++
+         w = x_max
+         h = y_max
+-        
++
+         # 7. Identify Overlapping Tiles
+-        tile_coords = get_tiles_intersecting_aabb(mean_2d, w, h, tile_size)
+-        
+-        for tile in tile_coords:
+-            valid_gaussian_tile_pairs.append((g, tile))
+-            
+-    # Standard Pipeline Stages: SortPairs and IdentifyTileRanges
++        min_x, max_x = mean_2d[0] - w, mean_2d[0] + w
++        min_y, max_y = mean_2d[1] - h, mean_2d[1] + h
++        tile_min_x, tile_min_y = int(math.floor(min_x / tile_size)), int(math.floor(min_y / tile_size))
++        tile_max_x, tile_max_y = int(math.floor(max_x / tile_size)), int(math.floor(max_y / tile_size))
++
++        for ty in range(tile_min_y, tile_max_y + 1):
++            for tx in range(tile_min_x, tile_max_x + 1):
++                valid_gaussian_tile_pairs.append((g, (tx, ty)))
++
++    # Standard Pipeline Stages: SortPairs and IdentifyTileRanges [S1]
+     sorted_pairs = sort_gaussian_tile_pairs(valid_gaussian_tile_pairs)
+     tile_ranges = identify_tile_ranges(sorted_pairs)
+-    
+-    # Phase 2: Load Balancing
++
++    # Phase 2: Load Balancing [S1]
+     pixel_loads = compute_pixel_loads(sorted_pairs, tile_ranges)
+     balanced_pairs = balance_load(sorted_pairs, pixel_loads)
+-    
++
+     # Render Stage
+-    image = render_tile_based(balanced_pairs, camera, tile_size)
+-    
++    image = render_tile_based(balanced_pairs, tile_size)
+     return image
+ 
+-def project_covariance(cov_3d, camera):
++def project_covariance(cov_3d, view_matrix, proj_params):
+     """Projects 3D covariance to 2D screen space using the Jacobian of the projective transformation [G]."""
+-    # Standard EWA projection: J * W * cov_3d * W^T * J^T
+-    # Simplified for pseudocode: returns 2x2 matrix
+-    return np.array([[1.0, 0.0], [0.0, 1.0]])
+-
+-def project_mean(mean_3d, camera):
++    W = view_matrix[:3, :3]
++    fx, fy, cx, cy, z = proj_params
++    J = np.array([[fx / z, 0, -fx * proj_params[3] / (z**2)],
++                  [0, fy / z, -fy * proj_params[4] / (z**2)]])
++    return J @ (W @ cov_3d @ W.T) @ J.T
++
++def project_mean(mean_3d, view_matrix, proj_params):
+     """Projects 3D center to 2D screen coordinates [G]."""
+-    return np.array([0.0, 0.0])
+-
+-def compute_bounding_circle_radius(A, B, C, D):
+-    """Computes the radius of the bounding circle of the ellipse Ax^2 + By^2 + Cxy + D = 0 [G]."""
+-    M = np.array([[A, C/2], [C/2, B]])
+-    eigenvalues = np.linalg.eigvalsh(M)
+-    # Semi-axes: sqrt(-D / lambda). Bounding circle radius is half the major axis.
+-    semi_axes = np.sqrt(-D / eigenvalues)
+-    return 0.5 * np.max(semi_axes)
+-
+-def compute_max_coordinate_on_ellipse(A, B, C, D, axis):
+-    """Finds the maximum x or y coordinate on the ellipse Ax^2 + By^2 + Cxy + D = 0 [G]."""
+-    if axis == 'x':
+-        denom = A - (C**2) / (4 * B)
+-        return math.sqrt(-D / denom)
+-    else:
+-        denom = B - (C**2) / (4 * A)
+-        return math.sqrt(-D / denom)
+-
+-def compute_99_percent_radius(sigma_prime):
+-    """Computes radius based on 99% confidence interval (3 sigma) [G]."""
+-    eigenvalues = np.linalg.eigvalsh(sigma_prime)
+-    return 3.0 * math.sqrt(np.max(eigenvalues))
+-
+-def get_tiles_intersecting_aabb(mean_2d, w, h, tile_size):
+-    """Returns list of tile coordinates overlapping the AABB centered at mean_2d with half-width w and half-height h [G]."""
+-    tiles = []
+-    min_x, max_x = mean_2d[0] - w, mean_2d[0] + w
+-    min_y, max_y = mean_2d[1] - h, mean_2d[1] + h
+-    tile_min_x, tile_min_y = int(min_x // tile_size), int(min_y // tile_size)
+-    tile_max_x, tile_max_y = int(max_x // tile_size), int(max_y // tile_size)
+-    for ty in range(tile_min_y, tile_max_y + 1):
+-        for tx in range(tile_min_x, tile_max_x + 1):
+-            tiles.append((tx, ty))
+-    return tiles
++    cam_pos = view_matrix[:3, 3]
++    rel = mean_3d - cam_pos
++    z = rel[2]
++    if z <= 0.0:
++        return np.array([0.0, 0.0])
++    fx, fy, cx, cy = proj_params[:4]
++    return np.array([fx * rel[0] / z + cx, fy * rel[1] / z + cy])
+ 
+ def sort_gaussian_tile_pairs(pairs):
+@@ -194,5 +186,5 @@
+ 
+ def compute_pixel_loads(sorted_pairs, tile_ranges):
+-    """Quantifies the number of Gaussians assigned to each pixel thread [S1]."""
++    """Quantifies the variance of the number of rendered Gaussian required for each pixel [S1]."""
+     loads = {}
+     for tile, indices in tile_ranges.items():
+@@ -204,5 +196,5 @@
+ 
+ def balance_load(sorted_pairs, pixel_loads):
+-    """Reduces Gaussians for heavy-load pixels and increases for light-load pixels [S1].
++    """Reduces Gaussians for heavy-load pixels to minimize thread waiting, and increases for light-load pixels to hedge against quality loss [S1].
+     Note: The exact heuristic for increasing light-load pixels is not specified in the source [S1]."""
+     balanced_pairs = []
+@@ -210,7 +202,6 @@
+         pixel_id = (g.pixel_x, g.pixel_y)
+         load = pixel_loads.get(pixel_id, 0)
+-        # Simple threshold-based filtering to demonstrate load reduction
+         if load > 50:
+-            if i % 2 == 0:  # Keep every other Gaussian to reduce load
++            if i % 2 == 0:
+                 balanced_pairs.append((g, tile))
+         else:
+@@ -218,5 +209,5 @@
+     return balanced_pairs
+ 
+-def render_tile_based(balanced_pairs, camera, tile_size):
++def render_tile_based(balanced_pairs, tile_size):
+     """Renders pixels using alpha compositing over the balanced Gaussian set [G]."""
+     # Standard tile-based alpha blending loop
+@@ -226,6 +217,5 @@
+ ### Edge Cases and Pitfalls
+ *   **Radius Clamping:** If the Gaussian opacity is high or $\alpha_{low}$ is low, the adaptive radius $r_{ad}$ may exceed the original radius $r_o$ (based on the 99% confidence interval) [S1]. In this case, the final radius $r$ is clamped to $r_o$ to ensure the rendering range does not exceed the standard confidence interval [S1].
+-*   **Precision:** The calculation of the ellipse coefficients and bounding box relies on the projected covariance matrix $\Sigma'$ [S1]. Numerical instability in $\Sigma'$ inversion or determinant calculation can affect culling accuracy [S1].
+-*   **Degenerate Input:** If $\Sigma'$ is singular or near-singular, the ellipse may be degenerate [G]. Standard 3DGS implementations typically handle this via covariance regularization [G].
++*   **Precision:** The calculation of the ellipse coefficients and bounding box relies on the projected covariance matrix $\Sigma'$ [S1]. Standard 3DGS implementations typically handle near-singular covariance matrices via regularization [G].
+ 
+ ## Subtopics
+@@ -245,5 +235,4 @@
+     *   Load balancing adds a preprocessing step to assess and adjust loads, which has its own computational cost, though it is outweighed by the savings in the Render stage [S1].
+ *   **When to Use:** Use when rendering speed is critical and the scene contains many Gaussians with low splatting opacity that can be safely culled, and when maintaining high visual fidelity is required (avoiding pruning-based methods) [S1].
+-*   **When Not to Use:** Use with caution if the scene is extremely sparse or if the overhead of load balancing assessment outweighs the rendering savings [S1].
+ 
+ ## Background

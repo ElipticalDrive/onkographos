@@ -1,0 +1,144 @@
+--- v018.md
++++ v019.md
+@@ -1,44 +1,28 @@
+ # Transformer-based Reconstruction
+ 
++Also called: Feed-forward 3D Gaussian Splatting, Large Reconstruction Model (LRM) for Gaussians
+ 
+ ## Overview
+-Transformer-based Reconstruction replaces iterative, per-scene optimization with a single forward pass of a neural network to predict 3D Gaussian Splatting (3DGS) parameters directly from 2D images [G]. It solves the latency bottleneck of traditional 3DGS by learning 3D priors from large-scale datasets, enabling reconstruction in seconds rather than minutes [G]. It differs from sibling methods like [Normalized 3D Gaussian Function](1064-normalized-3d-gaussian-function.md) by focusing on the learning pipeline rather than the primitive definition, and from [Dynamic 3D Gaussian Splatting](5703-dynamic-3d-gaussian-splatting.md) by targeting static scene reconstruction via feed-forward inference [G].
++Transformer-based Reconstruction refers to a family of feed-forward neural network methods that map 2D image observations directly to 3D Gaussian Splatting (3DGS) primitives, eliminating the iterative per-scene optimization required by traditional 3DGS . It differs from iterative splatting methods by using a transformer encoder-decoder architecture to predict Gaussian attributes (position, color, scale, rotation, opacity) in a single forward pass, enabling real-time reconstruction from sparse or single views .
+ 
+ ## Shared principles
+-All methods in this family follow a unified encoder-decoder architecture that maps 2D image features to 3D Gaussian attributes without iterative optimization [G].
++All methods in this family share a common data flow and parameterization strategy to convert 2D image features into valid 3D Gaussian primitives.
+ 
+-**Tokenization and Input Representation:**
+-The input consists of $N$ images $I_i$ and their corresponding camera parameters [G]. For each pixel, ray origins $o$ and directions $d$ are computed [G]. To provide geometric context, Plücker coordinates are used:
+-$$ P = [o, o \times d] $$
+-The input tensor per view is formed by concatenating the RGB image and the Plücker coordinates:
++**Input Representation:**
++The input consists of $N$ RGB images $I_i$ and their corresponding camera parameters (intrinsics and extrinsics) $\pi_i$ . For each pixel $(u,v)$, ray origins $o$ and directions $d$ are computed from the camera parameters [G]. To provide spatial context without positional embeddings, the RGB image is concatenated with Plücker coordinates $P_i = [o, o \times d]$ . The input tensor per view is:
+ $$ X_{in} = [I_i, P_i] \in \mathbb{R}^{H \times W \times 9} $$
+-No positional embeddings are used, as the Plücker coordinates naturally encode spatial and viewing information [G].
++Plücker coordinates naturally encode spatial and viewing information, allowing the model to generalize across different viewpoints .
+ 
+-**Patchification:**
+-Spatial dimensions are reduced by a factor of $p$ (typically $p=8$) using a convolution or linear projection [G]. For an input of shape $[B, N, H, W, 9]$, the output is:
+-$$ X_{patch} \in \mathbb{R}^{B, N, H/p, W/p, d} $$
+-where $d$ is the token dimension (typically 1024) [G].
++**Patchification and Tokenization:**
++Spatial dimensions are reduced by a factor of $p=8$ using a convolution with kernel size 8 and stride 8 (or an equivalent linear projection) . This produces patch tokens $X_{patch} \in \mathbb{R}^{B, N, H/p, W/p, d}$ with token dimension $d=1024$ [G]. The batch, view, and spatial dimensions are flattened into a single sequence of length $L = N \cdot (H/p) \cdot (W/p)$ .
+ 
+ **Transformer Backbone:**
+-The tokens are flattened into a sequence of length $L = N \cdot (H/p) \cdot (W/p)$ and processed by a Transformer encoder [G]. The standard configuration includes:
+-*   $L=24$ layers [G].
+-*   Hidden dimension $d=1024$ [G].
+-*   16 attention heads [G].
+-*   MLP hidden dimension 4096 with GeLU activation [G].
+-*   Pre-Layer Normalization (Pre-LN) [G].
+-*   No bias terms in Linear or LayerNorm layers [G].
++The sequence is processed by a Transformer encoder consisting of 24 layers, 16 attention heads, and an MLP with hidden dimension 4096 and GeLU activation . The architecture typically uses Pre-Layer Normalization (Pre-LN) and excludes bias terms in Linear or LayerNorm layers to ensure stable training . Self-attention aggregates context from all intra-view and inter-view pixels .
+ 
+ **Unpatchification and Decoding:**
+-The output tokens are upsampled back to full resolution using a transposed convolution or linear projection, producing 12 channels per pixel:
+-$$ X_{out} \in \mathbb{R}^{B, N, H, W, 12} $$
+-These 12 channels are split into Gaussian attributes:
+-*   1 channel: Distance/Depth ($t$)
+-*   3 channels: RGB Color
+-*   3 channels: Scale
+-*   4 channels: Rotation (Quaternion)
+-*   1 channel: Opacity
++Output tokens are upsampled back to full resolution using a transposed convolution with kernel size 8 and stride 8 (or equivalent linear projection), producing $X_{out} \in \mathbb{R}^{B, N, H, W, 12}$ . The 12 channels are split into Gaussian attributes: 1 channel for distance/depth ($t$), 3 for RGB color, 3 for scale, 4 for rotation (quaternion), and 1 for opacity .
+ 
+ **Parameterization:**
+-Raw network outputs are transformed to ensure valid physical ranges [G]:
++Raw network outputs $\mathbf{G}$ are transformed to ensure valid physical ranges :
+ $$ w = \sigma(t) $$
+ $$ xyz = o + d \cdot (near \cdot (1 - w) + far \cdot w) $$
+@@ -46,79 +30,23 @@
+ $$ \mathrm{rotation} = \frac{\mathbf {G}_\mathrm {rotation}}{\|\mathbf {G}_\mathrm {rotation}\|_2} $$
+ $$ \mathrm{opacity} = \sigma (\mathbf {G}_{\mathrm {opacity}} - 2.0) $$
+-where $\sigma$ is the sigmoid function, and $near$/$far$ are depth bounds [G].
+-
+-**Pseudocode:**
+-```python
+-import torch
+-import torch.nn.functional as F
+-
+-def transformer_reconstruction(images: torch.Tensor, rays_o: torch.Tensor, rays_d: torch.Tensor, near: float, far: float) -> dict:
+-    # 1. Tokenize: concatenate RGB with Plücker coordinates (origin, cross(origin, dir))
+-    cross = torch.cross(rays_o, rays_d, dim=-1)
+-    x = torch.cat([images, rays_o, cross], dim=-1)  # [B, N, H, W, 9]
+-
+-    # 2. Patchify: conv kernel=8, stride=8 -> [B, N, H/8, W/8, 1024]
+-    B, N, H, W, _ = x.shape
+-    patchify_weight = torch.nn.Parameter(torch.randn(1024, 9, 8, 8))
+-    x = F.conv2d(x.permute(0, 1, 4, 2, 3).reshape(-1, 9, H, W),
+-                 weight=patchify_weight, bias=None, stride=8)
+-    x = x.reshape(B, N, 1024, H // 8, W // 8)
+-    x = x.permute(0, 1, 3, 4, 2)
+-
+-    # 3. Flatten spatial and view dims -> [B, N*H/8*W/8, 1024]
+-    H8, W8 = x.shape[2], x.shape[3]
+-    x = x.reshape(B, -1, 1024)
+-
+-    # 4. Transformer encoding (24 Pre-LN blocks, MHA 16 heads, MLP 4096)
+-    mha = torch.nn.MultiheadAttention(1024, 16, batch_first=True)
+-    mlp1 = torch.nn.Linear(1024, 4096)
+-    mlp2 = torch.nn.Linear(4096, 1024)
+-    for _ in range(24):
+-        x_norm = F.layer_norm(x, x.shape[-1:])
+-        attn_out, _ = mha(x_norm, x_norm, x_norm)
+-        x = x + attn_out
+-        x_mlp = F.layer_norm(x, x.shape[-1:])
+-        x = x + mlp2(F.gelu(mlp1(x_mlp)))
+-
+-    # 5. Reshape back -> [B, N, H/8, W/8, 1024]
+-    x = x.reshape(B, N, H8, W8, 1024)
+-
+-    # 6. Unpatchify: transposed conv kernel=8, stride=8 -> [B, N, H, W, 12]
+-    unpatchify_weight = torch.nn.Parameter(torch.randn(12, 1024, 8, 8))
+-    x = F.conv_transpose2d(x.permute(0, 1, 4, 2, 3).reshape(-1, 1024, H8, W8),
+-                           weight=unpatchify_weight, bias=None, stride=8)
+-    x = x.reshape(B, N, 12, H, W)
+-    x = x.permute(0, 1, 3, 4, 2)
+-
+-    # 7. Split and parameterize Gaussian attributes
+-    dist, rgb, scale, rot, op = torch.split(x, [1, 3, 3, 4, 1], dim=-1)
+-    w = torch.sigmoid(dist)
+-    xyz = rays_o + rays_d * (near * (1 - w) + far * w)
+-    scale = torch.clamp(torch.exp(scale - 2.3), max=0.3)
+-    rot = rot / torch.norm(rot, dim=-1, keepdim=True)
+-    op = torch.sigmoid(op - 2.0)
+-
+-    return {"xyz": xyz, "rgb": rgb, "scale": scale, "rotation": rot, "opacity": op}
+-```
++where $\sigma$ is the sigmoid function, and $near$/$far$ are depth bounds . The scale is clamped to a maximum of 0.3 to prevent degenerate, line-shaped Gaussians .
+ 
+ ## Subtopics
+ 
+ ### [Flash3D](1481-flash3d.md)
+-Flash3D is a monocular estimator that predicts 3D Gaussians from a single image. It differs from multi-view siblings by relying on learned depth priors rather than geometric constraints between views. Choose it when only a single view is available.
++A monocular feed-forward method that estimates depth from a single image using Plücker coordinates. It differs from multi-view siblings by relying solely on a single input, making it suitable for single-view reconstruction but prone to scale ambiguity.
+ 
+ ### [Large Reconstruction Model (LRM)](5959-large-reconstruction-model-lrm.md)
+-LRM uses a triplane as an intermediate 3D representation decoded by a Renderer. It differs from direct Gaussian predictors by separating the 3D representation learning from the primitive generation. Choose it for general 3D object reconstruction where triplane-based rendering is preferred.
++A large-scale encoder-decoder architecture that predicts triplane or Gaussian representations from 2D image features. It uses a "Splatter" layer to lift 2D features into 3D space, handling complex scene geometry.
+ 
+ ### [Epipolar 3D Gaussian Splatting](6070-epipolar-3d-gaussian-splatting.md)
+-This method uses an epipolar transformer to align features between two views along epipolar lines. It differs from monocular methods by explicitly modeling epipolar geometry to resolve depth ambiguity. Choose it for stereo or sparse multi-view setups where geometric consistency is critical.
++Incorporates an epipolar transformer to generalize features between two views using epipolar constraints. It solves geometric correspondence without iterative optimization, differing from global attention methods by focusing on pairwise view aggregation.
+ 
+ ### [GS-LRM](6072-gs-lrm.md)
+-GS-LRM predicts per-pixel Gaussians directly from 2–4 images, scaling with input resolution. It differs from LRM by avoiding fixed-resolution triplanes, allowing higher fidelity for complex scenes. Choose it for high-quality sparse-view reconstruction.
++A feed-forward model that predicts high-quality 3DGS primitives directly from 2–4 sparse images in ~0.23 seconds. It scales with input resolution and uses self-attention to aggregate context, avoiding the fixed-resolution limits of triplane-based LRM variants.
+ 
+ ### [Reconstruction-based Generation](11811-reconstruction-based-generation.md)
+-This approach decomposes synthesis into multi-view diffusion generation followed by 3D reconstruction. It differs from direct feed-forward methods by leveraging diffusion priors for view consistency. Choose it for text-to-3D or image-to-3D generation where multi-view consistency is hard to learn directly.
++Decomposes synthesis into multi-view image generation (via diffusion) followed by 3D reconstruction. It leverages diffusion priors for consistency but inherits cross-view artifacts from the generator.
+ 
+ ## Background
+-The family originates from the need to accelerate 3D Gaussian Splatting, which traditionally requires per-scene optimization [G]. Large Reconstruction Models (LRMs) were initially developed for NeRF and triplane representations [G]. The adaptation to 3DGS primitives allows for real-time rendering of the predicted Gaussians [G]. Key datasets include Objaverse and Objaverse-XL for training [G].
+-
+-## Sources+Transformer-based reconstruction emerged as a solution to the computational bottleneck of iterative 3D Gaussian Splatting optimization. Traditional 3DGS requires per-scene gradient descent to optimize Gaussian parameters, which is slow and impractical for large-scale or real-time applications . Feed-forward models like LRM and Flash3D adapt the success of transformer-based image-to-3D generation (e.g., for NeRFs or meshes) to the Gaussian Splatting representation . The use of Plücker coordinates as spatial embeddings allows these models to generalize across different camera poses without explicit positional encodings .

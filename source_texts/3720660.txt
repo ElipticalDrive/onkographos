@@ -1,0 +1,101 @@
+Motivation SamplesLoss already provides gradients of the SLOT divergence value via the envelope theorem. Some uses need gradients of the plan itself. The main one is doubly-stochastic attention, where the layer outputs P @ V and P must s...
+
+Differentiable transport plan (analytical backward through `sparse_transport_plan`) · Issue #61 · cai4cai/SinkSLOT · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Differentiable transport plan (analytical backward through sparse_transport_plan) #61
+New issue
+Copy linkOpen activity panel
+New issue
+Copy linkOpen activity panel
+Open
+Open
+Differentiable transport plan (analytical backward through sparse_transport_plan)#61
+Copy linkOpen activity panel
+Assignees
+Description
+tvercaut
+opened on Oct 8, 2026
+Issue body actions
+Motivation
+SamplesLoss already provides gradients of the SLOT divergence value via the envelope theorem. Some uses need gradients of the plan itself. The main one is doubly-stochastic attention, where the layer outputs P @ V and P must sit inside an autograd graph. Others are learned marginals, or any loss defined on the coupling.
+Currently sparse_transport_plan is explicitly non-differentiable, and unrolling the Sinkhorn loop would cost $\mathcal{O}(T|\mathcal{S}|)$ memory and defeat the sparse kernels.
+Proposal
+Add a torch.autograd.Function (e.g. sparse_transport_plan(..., differentiable=True)) whose backward uses implicit differentiation at the Sinkhorn fixed point, with $P^{\mathrm{SOT}}$ (and hence the support $\mathcal{S}$) treated as stop-gradient, as in the paper.
+Given the upstream gradient $G = \partial\mathcal{L}/\partial P$ on $\mathcal{S}$:
+Form $W = G \odot P$ and $\mathbf{w} = (W\mathbf{1}, W^\top\mathbf{1})$.
+Solve the adjoint system
+$$H\begin{pmatrix}\alpha\\ \beta\end{pmatrix} = \mathbf{w}, \qquad
+H = \begin{pmatrix}\mathrm{diag}(P\mathbf{1}) & P\\ P^\top & \mathrm{diag}(P^\top\mathbf{1})\end{pmatrix}.$$
+Compute the cost gradient $\Gamma_{ij} = \partial\mathcal{L}/\partial C_{ij} = -\tfrac{1}{\varepsilon} P_{ij}(G_{ij} - \alpha_i - \beta_j)$ on $\mathcal{S}$.
+Chain to the points for the squared Euclidean cost:
+$\bar X = 2(\mathrm{diag}(\Gamma\mathbf{1})X - \Gamma Y)$ and $\bar Y = 2(\mathrm{diag}(\Gamma^\top\mathbf{1})Y - \Gamma^\top X)$.
+If the marginals are learnable, $\bar{\mathbf a} = \alpha$ and $\bar{\mathbf b} = \beta$, defined up to the gauge.
+This needs to be done explicitly because the cost $C$ is only evaluated on $\mathcal{S}$ inside the kernels, so autograd never sees it.
+needs to be done explicitly because the cost $C$ is only evaluated on $\mathcal{S}$ inside the kernels, so autograd never sees it.
+Solver: MINRES, not CG
+$H$ (the paper's sensitivity matrix $H^\star$) is symmetric positive semidefinite but singular: its kernel is the gauge direction $(\mathbf 1, -\mathbf 1)$. The right-hand side $\mathbf{w}$ is always orthogonal to that kernel, so the system is consistent.
+CG is fragile on singular systems, and on a slightly indefinite $H$ when the forward solve is truncated. MINRES started from zero returns the minimum-norm solution. A Jacobi preconditioner $\mathrm{diag}(P\mathbf 1, P^\top\mathbf 1)^{-1}$ makes the effective condition number $2/(1-\sigma_2)$, the same spectral gap that governs forward convergence.
+A ready implementation is torchsparsegradutils.utils.minres (https://github.com/cai4cai/torchsparsegradutils). It takes a matrix-vector closure and an SPD preconditioner. Each product costs one SpMV with $P$ and one with $P^\top$, using the existing CSR/CSC layouts. Backward memory stays $\mathcal{O}(|\mathcal{S}|)$.
+Nice to have
+Fused P @ V path for attention. The adjoint right-hand side can be computed without forming $G$: $\mathbf{w} = (\mathrm{rowsum}(\bar O \odot O),\ \mathrm{rowsum}(V \odot \bar V))$, with $\bar V = P^\top \bar O$. A FlashAttention-style pass can then recompute $G_{ij} = \langle \bar O_i, v_j\rangle$ and $\Gamma_{ij}$ in registers while accumulating $\bar X$ and $\bar Y$.
+Dot-product logits. Note in the docs that the dot-product cost is equivalent: $-\langle x, y\rangle/\sqrt d$ at temperature $\varepsilon'$ gives the same plan, and the same gradients at convergence, as squared Euclidean at $\varepsilon = 2\sqrt d,\varepsilon'$.
+Tests
+torch.autograd.gradcheck in float64 with the support frozen, against finite differences of a well-converged solve.
+Constant upstream gradient $G \equiv g$ gives zero gradient.
+$\Gamma\mathbf 1 \approx 0$ and $\Gamma^\top\mathbf 1 \approx 0$, a cheap check on the accuracy of the adjoint solve.
+Translation invariance: $\sum_i \bar x_i + \sum_j \bar y_j = 0$.
+Comments
+PreviewSort comments: Oldest
+ianhsiehbcn
+self-assigned this
+on Oct 12, 2026
+tvercaut commented on Oct 21, 2026
+tvercaut
+on Oct 21, 2026
+MemberAuthor
+More actions
+Solver: Jacobi-scaled Schur complement
+Rather than handing the Jacobi preconditioner to MINRES on the full $(n+m)$ system, solve the Jacobi-scaled Schur complement. This uses one right-hand side, with unknowns on the smaller side only.
+With the normalised plan
+$$\tilde P = \mathrm{diag}(P\mathbf 1)^{-1/2}\, P\, \mathrm{diag}(P^\top\mathbf 1)^{-1/2}$$
+and the scaled right-hand side $\mathbf w_s' = \mathrm{diag}(P\mathbf 1)^{-1/2} W\mathbf 1$, $\mathbf w_t' = \mathrm{diag}(P^\top\mathbf 1)^{-1/2} W^\top\mathbf 1$, the system to solve when $m \le n$ (more sources than targets) is
+$$\big(I - \tilde P^\top \tilde P\big)\,\beta' = \mathbf w_t' - \tilde P^\top \mathbf w_s',
+\qquad
+\alpha' = \mathbf w_s' - \tilde P \beta',$$
+and when $n &lt; m$:
+$$\big(I - \tilde P \tilde P^\top\big)\,\alpha' = \mathbf w_s' - \tilde P \mathbf w_t',
+\qquad
+\beta' = \mathbf w_t' - \tilde P^\top \alpha'.$$
+That is, the unknowns are always on the side with $\min(n_{\text{sources}}, n_{\text{targets}})$ points. Then $\alpha = \mathrm{diag}(P\mathbf 1)^{-1/2}\alpha'$ and $\beta = \mathrm{diag}(P^\top\mathbf 1)^{-1/2}\beta'$, and steps 3–4 are unchanged.
+Notes:
+Matrix-free operator. The Schur complement is never formed. MINRES gets a closure $x \mapsto x - \tilde P^\top(\tilde P x)$: one SpMV with $P$ and one with $P^\top$ between diagonal scalings, the same cost per iteration as the full system. No preconditioner is passed, since the Jacobi scaling is built in.
+Kernel. The gauge kernel becomes $\mathbf u = (P^\top\mathbf 1)^{1/2}$ on the target side, or $(P\mathbf 1)^{1/2}$ on the source side.
+Project the right-hand side orthogonally to $\mathbf u$. This removes rounding along the kernel, for example when the right-hand side vanishes in exact arithmetic.
+Deflate by adding $\mathbf u\mathbf u^\top/|\mathbf u|^2$ to the operator. This puts the kernel at eigenvalue $1$, makes the system positive definite with the same solution, and leaves the other eigenvalues unchanged.
+Without the deflation, MINRES stalled on singular systems in finite precision.
+Conditioning. The scaled Schur complement has eigenvalues $1-\sigma_k^2$. After deflation its condition number is $1/(1-\sigma_2^2)$, against $2/(1-\sigma_2)$ for the Jacobi-preconditioned full system. In our tests this took about half the SpMVs: 1.8–1.9× fewer, on dense entropic plans with 300×240 points in 3D, for $\varepsilon$ from 3 down to 0.03 ($\sigma_2$ from 0.45 to 0.997), at MINRES relative tolerance $10^{-10}$. The two routes agreed to solver tolerance.
+Sign up for free to join this conversation on GitHub. Already have an account? Sign in to comment
+Metadata
+Metadata
+Assignees
+ianhsiehbcn
+Labels
+No labels
+No labels
+Type
+No type
+Projects
+No projects
+Milestone
+No milestone
+Relationships
+None yet
+Development
+No branches or pull requests
+Issue actions
+Open in GitHub Copilot app
+You can’t perform that action at this time.

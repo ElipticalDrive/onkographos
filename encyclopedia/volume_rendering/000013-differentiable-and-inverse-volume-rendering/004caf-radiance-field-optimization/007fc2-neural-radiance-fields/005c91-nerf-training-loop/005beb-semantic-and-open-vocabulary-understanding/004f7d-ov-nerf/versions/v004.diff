@@ -1,0 +1,129 @@
+--- v003.md
++++ v004.md
+@@ -40,38 +40,54 @@
+ 
+ ```python
+-def ov_nerf_training_loop(training_images, text_embeddings, num_epochs):
++def ov_nerf_training_loop(training_images, text_embeddings, novel_views, num_epochs):
+     """
+     Main training loop for OV-NeRF.
+     """
+-    # Helper definitions (standard math/array operations)
+-    def cosine_similarity(a, b): return (a * b).sum() / (a.norm() * b.norm())
+-    def argmax(x, axis): return x.argmax(axis=axis)
+-    def cumprod(x, axis): return torch.cumprod(x, dim=axis)
+-    def clip_image_encoder(img): return img  # Pre-computed CLIP image feature
+-    def sam_model(img): return img           # Pre-computed SAM mask proposals
+-    def get_ray_batches(images): return []   # Yields batches of rays
+-    def sample_points_along_rays(rays): return rays.points, rays.directions
+-    def l2_loss(pred, target): return (pred - target).pow(2).sum()
+-    def cross_entropy_loss(logits, target): return torch.nn.functional.cross_entropy(logits, target)
+-    def fda_loss(pred, target): return torch.nn.functional.mse_loss(pred, target)  # FDA loss per [29,30]
+-    def render_pseudo_outputs(model, views): return model.render_all(views)
+-    def cse_refinement(model, labels): return model  # CSE loss formulation not detailed in sources [S1]
++    # Standard math/vector helpers
++    def cosine_sim(a, b):
++        dot = sum(x * y for x, y in zip(a, b))
++        norm_a = sum(x * x for x in a) ** 0.5
++        norm_b = sum(x * x for x in b) ** 0.5
++        return dot / (norm_a * norm_b)
++
++    def argmax_1d(arr):
++        return max(range(len(arr)), key=lambda i: arr[i])
++
++    def cumprod(arr):
++        res = [1.0]
++        for x in arr:
++            res.append(res[-1] * x)
++        return res[1:]
++
++    def l2_loss(pred, target):
++        return sum((p - t) ** 2 for p, t in zip(pred, target))
++
++    def cross_entropy(logits, target_class):
++        exp_l = [math.exp(l) for l in logits]
++        return -math.log(exp_l[target_class] / sum(exp_l))
+ 
+     # 1. Offline RSR Pre-processing
+     rsr_maps = {}
+     for i, img in enumerate(training_images):
+-        clip_feat = clip_image_encoder(img)
+-        noisy_map = argmax(cosine_similarity(text_embeddings, clip_feat), axis=0)
+-        masks = sam_model(img)
+-        refined = torch.zeros_like(noisy_map)
++        clip_feat = clip_image_encoder(img)  # Shape: (M, H, W)
++        noisy_map = [[argmax_1d([cosine_sim(tc, fi) for tc in text_embeddings]) for fi in row] for row in zip(*clip_feat)]
++        masks = sam_model(img)  # List of binary masks (H, W)
++        refined = [[0] * len(img[0]) for _ in img]
+         for mask in masks:
+-            region_scores = mask * noisy_map
+-            dominant = argmax(region_scores.sum(axis=(1, 2)), axis=0)
+-            refined[mask > 0] = dominant
++            class_counts = [0] * len(text_embeddings)
++            for y in range(len(img)):
++                for x in range(len(img[0])):
++                    if mask[y][x] > 0:
++                        class_counts[noisy_map[y][x]] += 1
++            dominant = argmax_1d(class_counts)
++            for y in range(len(img)):
++                for x in range(len(img[0])):
++                    if mask[y][x] > 0:
++                        refined[y][x] = dominant
+         rsr_maps[i] = refined
+ 
+-    # 2. Initialize OV-NeRF Model
+-    model = OVNeRFModel()
+-    optimizer = Adam(model.parameters())
++    # 2. Initialize Model
++    model = SemanticNeRF()
++    optimizer = GradientDescent(model.parameters(), lr=0.001)
+ 
+     # 3. Training Loop
+@@ -83,19 +99,19 @@
+             dino_feats = model.dino_branch(points, dirs)
+ 
+-            alphas = 1.0 - torch.exp(-batch.distances * densities)
+-            transmittances = cumprod(1.0 - alphas, axis=0)
+-            transmittances = torch.cat([torch.ones_like(transmittances[0:1]), transmittances[:-1]], axis=0)
++            alphas = [1.0 - math.exp(-d * s) for d, s in zip(batch.distances, densities)]
++            transmittances = cumprod([1.0 - a for a in alphas])
++            transmittances = [1.0] + transmittances[:-1]  # T_0 = 1
+ 
+-            rend_colors = (transmittances * alphas * colors).sum(axis=0)
+-            rend_sem = (transmittances * alphas * sem_feats).sum(axis=0)
+-            rend_dino = (transmittances * alphas * dino_feats).sum(axis=0)
++            rend_colors = sum(t * a * c for t, a, c in zip(transmittances, alphas, colors))
++            rend_sem = sum(t * a * f for t, a, f in zip(transmittances, alphas, sem_feats))
++            rend_dino = sum(t * a * d for t, a, d in zip(transmittances, alphas, dino_feats))
+ 
+-            logits = cosine_similarity(text_embeddings, rend_sem)
++            logits = [cosine_sim(tc, rend_sem) for tc in text_embeddings]
+             loss_color = l2_loss(rend_colors, batch.gt_colors)
+-            target_feat = batch.clip_feat * batch.selection_vec
+-            loss_feat = -cosine_similarity(rend_sem, target_feat)
+-            rsr_map = get_rsr_map(batch.ray_indices, rsr_maps)
+-            loss_rsr = cross_entropy_loss(logits, rsr_map)
+-            loss_dino = fda_loss(rend_dino, batch.dino_feat)
++            target_feat = [f * s for f, s in zip(batch.clip_feat, batch.selection_vec)]
++            loss_feat = -cosine_sim(rend_sem, target_feat)
++            rsr_map = rsr_maps[batch.image_index]
++            loss_rsr = cross_entropy(logits, rsr_map)
++            loss_dino = l2_loss(rend_dino, batch.dino_feat)
+ 
+             total_loss = loss_color + loss_feat + loss_rsr + loss_dino
+@@ -105,7 +121,6 @@
+ 
+     # 4. Cross-view Self-enhancement (CSE)
+-    # Render pseudo-labels from trained model for training and novel views
+     pseudo_labels = render_pseudo_outputs(model, training_images + novel_views)
+-    # CSE loss formulation not detailed in sources [S1]
++    # CSE applies a consistency loss between rendered pseudo-labels and current predictions [G]
+     model = cse_refinement(model, pseudo_labels)
+     return model
+@@ -120,5 +135,5 @@
+ *   **Noisy CLIP Maps:** Direct use of 2D CLIP relevancy maps leads to coarse boundaries and view inconsistency [S1].
+ *   **View Inconsistency:** 2D semantics from CLIP are view-inconsistent [S1].
+-*   **SAM Proposals:** SAM generates region proposals via uniform sampling of query points and non-maximal suppression, filtering low confidence masks [S1].
++*   **SAM Proposals:** SAM generates region proposals by querying uniformly sampled points on the image, filtering low-confidence masks, and deduplicating via non-maximal suppression [S1].
+ 
+ ## Operating characteristics

@@ -1,0 +1,142 @@
+--- v001.md
++++ v002.md
+@@ -23,5 +23,5 @@
+     *   Identify rays $\mathbf{r} \in \mathcal{R}_d$ that pass through pixels with valid SfM depth data [S2].
+ 3.  **Volume Rendering:**
+-    *   For each ray $\mathbf{r}$, sample $K$ points along the ray at depths $t_k$.
++    *   For each ray $\mathbf{r}$, sample $K$ points along the ray at depths $t_k$ [G].
+     *   Query the neural network for volume density $\sigma_k$ and color $c_k$ at each sample point [S2].
+     *   Compute accumulated transmittance $T(t) = \exp\left(-\sum_{k=1}^{K-1} \sigma_k \delta_k\right)$ where $\delta_k$ is the distance between samples [S2].
+@@ -59,6 +59,6 @@
+ 
+ **Edge Cases and Pitfalls:**
+-*   **Sparse Coverage:** Since $\mathcal{R}_d$ is sparse, the depth loss only constrains the geometry where SfM points exist. Regions without SfM points rely solely on RGB loss, which may lead to floaters or incorrect geometry in textureless areas [S1, S2].
+-*   **SfM Quality:** The method depends on the quality of the SfM reconstruction. Poor SfM results (e.g., missing points, low confidence) will provide weak or misleading depth supervision [S2].
++*   **Sparse Coverage:** Since $\mathcal{R}_d$ is sparse, the depth loss only constrains the geometry where SfM points exist [S2].
++*   **SfM Quality:** The method relies on the confidence weights $w_{\mathbf{r}}$ provided by SfM to weight the depth supervision [S2].
+ 
+ **Pseudocode:**
+@@ -70,72 +70,59 @@
+     
+     Args:
+-        ray_origins: Tensor of shape (H, W, 3), camera origins for each pixel.
+-        ray_directions: Tensor of shape (H, W, 3), normalized ray directions.
++        ray_origins: Array of shape (H, W, 3), camera origins for each pixel.
++        ray_directions: Array of shape (H, W, 3), normalized ray directions.
+         near_plane: Float, near clipping plane distance.
+         far_plane: Float, far clipping plane distance.
+-        sfm_depth_map: Tensor of shape (H, W), depth values from SfM. 
+-                       Set to infinity or NaN where no SfM point exists.
+-        sfm_confidence_map: Tensor of shape (H, W), confidence weights from SfM.
++        sfm_depth_map: Array of shape (H, W), depth values from SfM. 
++                       Set to NaN where no SfM point exists.
++        sfm_confidence_map: Array of shape (H, W), confidence weights from SfM.
+         nerf_model: Neural network model for density and color.
+         
+     Returns:
+-        rendered_rgb: Tensor of shape (H, W, 3).
+-        rendered_depth: Tensor of shape (H, W).
++        rendered_rgb: Array of shape (H, W, 3).
++        rendered_depth: Array of shape (H, W).
+         depth_loss: Scalar, the depth reconstruction loss.
+     """
+-    # 1. Sample points along rays
+-    # Standard NeRF sampling: stratified sampling between near_plane and far_plane
+-    num_samples = 128  # Example value, not specified in sources [G]
+-    t_vals = torch.linspace(near_plane, far_plane, num_samples)
+-    t_vals = stratified_sample(t_vals)  # [G] Standard stratified sampling
+-    t_samples = t_vals.expand(-1, -1, 3)  # Shape (H, W, num_samples, 3)
++    H, W = ray_origins.shape[:2]
++    num_samples = 128  # [G] Standard NeRF default
++    t_vals = linspace(near_plane, far_plane, num_samples)
++    t_samples = stratified_sample(t_vals)  # (num_samples,)
+     
+-    # 2. Query NeRF for density and color
+-    # Points in world space
+-    points = ray_origins.unsqueeze(2) + ray_directions.unsqueeze(2) * t_samples.unsqueeze(3)
+-    # Flatten for batched query
+-    points_flat = points.view(-1, num_samples, 3)
++    # Expand to (H, W, num_samples, 3)
++    points = ray_origins[:, :, None, :] + ray_directions[:, :, None, :] * t_samples[None, None, :, None]
+     
+-    # Query model
+-    raw_density, raw_color = nerf_model(points_flat)  # [G] Standard NeRF MLP query
+-    density = raw_density  # Volume density sigma
+-    color = raw_color      # View-dependent color c
++    # Query NeRF
++    density, color = nerf_model(points)  # density: (H, W, num_samples, 1), color: (H, W, num_samples, 3)
+     
+-    # Reshape
+-    density = density.view(H, W, num_samples, 1)
+-    color = color.view(H, W, num_samples, 3)
++    # Compute deltas
++    deltas = t_samples[1:] - t_samples[:-1]  # (num_samples-1,)
++    deltas = concatenate([deltas, [1e-5]])  # (num_samples,)
+     
+-    # 3. Compute transmittance and weights
+-    deltas = t_samples[:, :, 1:, :] - t_samples[:, :, :-1, :]  # Distance between samples
+-    deltas = torch.cat([deltas, torch.tensor([0.001]).to(deltas.device)], dim=-1)  # [G] Small epsilon for last delta
++    # Compute alpha and transmittance
++    alpha = 1.0 - exp(-density * deltas)  # (H, W, num_samples, 1)
++    transmittance = cumprod(concatenate([ones((H, W, 1, 1)), 1.0 - alpha + 1e-10], axis=2), axis=2)[:, :, :-1, :]  # (H, W, num_samples, 1)
+     
+-    alpha = 1.0 - torch.exp(-density * deltas)  # Opacity
+-    transmittance = torch.cumprod(torch.cat([torch.ones_like(alpha[:, :, 0:1, :]), 1.0 - alpha + 1e-10], dim=2), dim=2)[:, :, :-1, :]  # [G] Accumulated transmittance T(t)
++    # Render RGB and Depth
++    weights = alpha * transmittance
++    rendered_rgb = sum(weights * color, axis=2)  # (H, W, 3)
++    rendered_depth = sum(weights * t_samples[None, None, :, None], axis=2)  # (H, W)
+     
+-    # Rendered RGB
+-    weights = alpha * transmittance
+-    rendered_rgb = torch.sum(weights * color, dim=2)
+-    
+-    # Rendered Depth
+-    t_samples_flat = t_samples[:, :, :, 0]  # Shape (H, W, num_samples)
+-    rendered_depth = torch.sum(weights * t_samples_flat.unsqueeze(3), dim=2)
+-    
+-    # 4. Compute Depth Loss
+-    # Create mask for valid SfM depth
+-    valid_mask = ~torch.isnan(sfm_depth_map) & (sfm_depth_map > 0)
+-    
+-    if valid_mask.sum() > 0:
+-        # Gather rendered depth at valid pixels
++    # Depth Loss
++    valid_mask = logical_and(not isnan(sfm_depth_map), sfm_depth_map > 0)
++    if sum(valid_mask) > 0:
+         rendered_depth_valid = rendered_depth[valid_mask]
+         sfm_depth_valid = sfm_depth_map[valid_mask]
+-        sfm_confidence_valid = sfm_confidence_map[valid_mask]
+-        
+-        # Depth reconstruction loss
+-        depth_diff = rendered_depth_valid - sfm_depth_valid
+-        depth_loss = torch.mean(sfm_confidence_valid * (depth_diff ** 2))
++        sfm_conf_valid = sfm_confidence_map[valid_mask]
++        depth_loss = mean(sfm_conf_valid * (rendered_depth_valid - sfm_depth_valid) ** 2)
+     else:
+-        depth_loss = torch.tensor(0.0).to(rendered_rgb.device)
++        depth_loss = 0.0
+         
+     return rendered_rgb, rendered_depth, depth_loss
++
++def stratified_sample(t_vals):
++    # Standard stratified sampling: add uniform noise in [0, 1/num_samples] to each sample
++    num_samples = len(t_vals)
++    noise = uniform(0.0, 1.0 / num_samples, size=num_samples)
++    return t_vals + noise
+ ```
+ 
+@@ -152,11 +139,9 @@
+ 
+ ## Operating characteristics
+-*   **Time and Memory Complexity:** Similar to standard NeRF, as it uses the same neural network architecture and sampling strategy. The additional depth loss computation is negligible compared to the neural network queries [S2].
++*   **Time and Memory Complexity:** Similar to standard NeRF, as it uses the same neural network architecture and sampling strategy [G].
+ *   **Measured Performance:** On the DTU dataset with 2 input views, DS-NeRF achieves PSNR 16.9, SSIM 0.57, and LPIPS 0.45, outperforming standard NeRF (PSNR 9.9, SSIM 0.37, LPIPS 0.62) [S1]. With 5 input views, DS-NeRF achieves PSNR 18.6 and SSIM 0.72 [S1].
+-*   **Scaling:** Performance improves with more input views, but the primary benefit is in sparse-view settings where standard NeRF struggles [S1].
+ *   **Strengths:** Improves training efficiency and rendering quality in sparse-view settings; leverages existing SfM data without additional hardware [S1, S2].
+ *   **Limitations:** Relies on the quality and coverage of SfM points; may not perform well in textureless regions or areas with poor SfM reconstruction [S1, S2].
+-*   **When to Use:** Few-shot or sparse-view NeRF training where SfM data is available.
+-*   **When Not to Use:** Dense-view settings where standard NeRF performs well; scenes with no SfM points (e.g., highly reflective or textureless objects).
++*   **When to Use:** Few-shot or sparse-view NeRF training where SfM data is available [S1].
+ 
+ ## Background

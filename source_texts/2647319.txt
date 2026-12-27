@@ -1,0 +1,322 @@
+@jowens has a use case.
+
+wgsl: support atomics on f32 (in workgroup and storage buffer) · Issue #4894 · gpuweb/gpuweb · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+wgsl: support atomics on f32 (in workgroup and storage buffer) #4894
+New issue
+Copy linkOpen activity panel
+New issue
+Copy linkOpen activity panel
+Open
+Open
+wgsl: support atomics on f32 (in workgroup and storage buffer)#4894
+Copy linkOpen activity panel
+Labels
+wgslWebGPU Shading Language Issues
+Milestone
+Milestone 3
+Description
+dneto0
+opened on Sep 24, 2024
+Issue body actions
+@jowens has a use case.
+Comments
+PreviewSort comments: Oldest
+dneto0
+added
+wgslWebGPU Shading Language Issues
+on Sep 24, 2024
+petermcneeleychromium commented on Sep 24, 2024
+petermcneeleychromium
+on Sep 24, 2024
+Contributor
+More actions
+As discussed this can likely be worked around via bitcast and a uint32 CAS with possible exception of NaNs
+https://www.w3.org/TR/WGSL/#bitcast-builtin
+jowens commented on Sep 24, 2024
+jowens
+on Sep 24, 2024
+Last edited by jowens
+More actions
+Starting off with a description in English, then I'll move to pseudocode and actual code.
+Consider a mesh of vertices and faces. Each face has computed a normal vector (this is called the "facet normal"). We wish to compute a normal vector for each vertex, which is the average of all of the normal vectors of the neighboring faces.
+The straightforward data-parallel way to compute this is via scatter at cost O(V+E):
+```
+initialize each vertex's normal vector to (0,0,0)
+parallel for each face in mesh:
+  for each vertex in face:
+    atomic-add face's normal to vertex's normal // this is scatter
+parallel for each vertex in mesh:
+  normalize(vertex normal)
+```
+dneto0 commented on Sep 24, 2024
+dneto0
+on Sep 24, 2024
+ContributorAuthor
+More actions
+As discussed this can likely be worked around via bitcast and a uint32 CAS with possible exception of NaNs https://www.w3.org/TR/WGSL/#bitcast-builtin
+Something like this. This uses a u32 cell in workgroup memory.
+```
+@group(0) @binding(0) var<storage> inputs: array<f32>;
+@group(0) @binding(1) var<storage, read_write> output: f32;
+
+// The cell holds u32 values.
+var<workgroup> sum: atomic<u32>;
+
+alias cell = ptr<workgroup,atomic<u32>>;
+
+// Adds f32 'value' to the value in 'cell', atomically.
+// Perform atomic compare-exchange with u32 type, and bitcast in and out of f32.
+fn atomic_add(sum_cell: cell, value: f32) -> f32 {
+  // Initializing to 0 forces second iteration in almost all cases.
+  var old = 0u; //  alternately, atomicLoad(sum_cell);
+  loop {
+    let new_value = value + bitcast<f32>(old);
+    let exchange_result = atomicCompareExchangeWeak(sum_cell, old, bitcast<u32>(new_value));
+    if exchange_result.exchanged {
+       return new_value;
+    }
+    old = exchange_result.old_value;
+  }
+}
+
+@compute @workgroup_size(32)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  atomic_add(&sum, inputs[gid.x]);
+  workgroupBarrier();
+  if gid.x == 0 {
+    output = bitcast<f32>(atomicLoad(&sum));
+  }
+}
+```
+jowens commented on Sep 24, 2024
+jowens
+on Sep 24, 2024
+Last edited by jowens
+More actions
+If we don't have an atomic add, we can recast this as gather, but it requires cost O(VE):
+```
+parallel for each vertex in mesh:
+  initialize each vertex's normal vector to (0,0,0)
+  for each face in all faces:
+    if vertex in face:
+      add face.normal to my normal
+  normalize(vertex normal)
+```
+We could probably build a data structure that mapped vertices to faces (key: vertex, value: list of faces) and that would significantly reduce complexity. Note it's a variable-length list of faces per vertex (a vertex's valence might potentially be a rather high number).
+jowens commented on Sep 24, 2024
+jowens
+on Sep 24, 2024
+More actions
+Here's the code I wrote to do this:
+```
+      const facet_normals_module = device.createShaderModule({
+        label: "compute facet normals module",
+        code: /* wgsl */ `
+                    /* output */
+                    @group(0) @binding(0) var<storage, read_write> facet_normals: array<vec3f>;
+                    /* input */
+                    @group(0) @binding(1) var<storage, read> vertices: array<vec3f>;
+                    @group(0) @binding(2) var<storage, read> triangle_indices: array<u32>;
+
+                     /** Algorithm:
+                      * For tri in all triangles:
+                      *   Fetch all 3 vertices of tri
+                      *   Compute normalize(cross(v1-v0, v2-v0))
+                      *   For each vertex in tri:
+                      *     Atomically add it to vertex_normals[vertex]
+                      *     /* Can't do this! No f32 atomics */
+                      * For vertex in all vertices:
+                      *   Normalize vertex_normals[vertex]
+                      *
+                      * OK, so we can't do this approach w/o f32 atomics
+                      * So we will instead convert this scatter to gather
+                      * This is wasteful; every vertex will walk the entire
+                      *   index array looking for matches.
+                      * Could alternately build a mapping of {vtx->facet}
+                      *
+                      * (1) For tri in all triangles:
+                      *   Fetch all 3 vertices of tri
+                      *   Compute normalize(cross(v1-v0, v2-v0))
+                      *   Store that vector as a facet normal
+                      * (2) For vertex in all vertices:
+                      *   normal[vertex] = (0,0,0)
+                      *   For tri in all triangles:
+                      *     // note expensive doubly-nested loop!
+                      *     if my vertex is in that triangle:
+                      *       normal[vertex] += facet_normal[tri]
+                      *   normalize(normal[vertex])
+                      */
+                    @compute @workgroup_size(${WORKGROUP_SIZE}) fn facet_normals_kernel(
+                      @builtin(global_invocation_id) id: vec3u) {
+                        let tri = id.x;
+                        if (tri < arrayLength(&facet_normals)) {
+                          /* note triangle_indices is u32 not vec3, do math accordingly */
+                          let v0: vec3f = vertices[triangle_indices[tri * 3]];
+                          let v1: vec3f = vertices[triangle_indices[tri * 3 + 1]];
+                          let v2: vec3f = vertices[triangle_indices[tri * 3 + 2]];
+                          facet_normals[tri] = normalize(cross(v1-v0, v2-v0));
+                        }
+                      }
+                  `,
+      });
+
+      const vertex_normals_module = device.createShaderModule({
+        label: "compute vertex normals module",
+        code: /* wgsl */ `
+                    /* output */
+                    @group(0) @binding(0) var<storage, read_write> vertex_normals: array<vec3f>;
+                    /* input */
+                    @group(0) @binding(1) var<storage, read> facet_normals: array<vec3f>;
+                    @group(0) @binding(2) var<storage, read> triangle_indices: array<u32>;
+
+                    /* see facet_normals_module for algorithm */
+
+                    @compute @workgroup_size(${WORKGROUP_SIZE}) fn vertex_normals_kernel(
+                      @builtin(global_invocation_id) id: vec3u) {
+                        let vtx = id.x;
+                        if (vtx < arrayLength(&vertex_normals)) {
+                          vertex_normals[vtx] = vec3f(0, 0, 0);
+                          /* note triangle_indices is u32 not vec3, do math accordingly */
+                          for (var tri: u32 = 0; tri < arrayLength(&triangle_indices) / 3; tri++) {
+                            for (var tri_vtx: u32 = 0; tri_vtx < 3; tri_vtx++) { /* unroll */
+                              if (vtx == triangle_indices[tri * 3 + tri_vtx]) {
+                                vertex_normals[vtx] += facet_normals[tri];
+                              }
+                            }
+                          }
+                          vertex_normals[vtx] = normalize(vertex_normals[vtx]);
+                        }
+                    }
+                  `,
+      });
+```
+I agree that compare-and-swap is a viable way to do this and I will implement it.
+petermcneeleychromium commented on Sep 24, 2024
+petermcneeleychromium
+on Sep 24, 2024
+Contributor
+More actions
+You can probably avoid
+parallel for each vertex in mesh:
+normalize(vertex normal)
+If you just normalize in the CAS. I wonder if the is a ABA problem with this?
+jowens commented on Sep 24, 2024
+jowens
+on Sep 24, 2024
+More actions
+If you just normalize in the CAS.
+Not sure I understand? I have to wait for all adds to complete before I can normalize (I can't normalize halfway through). My mental picture is that I would need a global barrier to make sure all adds into a vertex normal are complete before I can normalize the resulting normal.
+petermcneeleychromium commented on Sep 25, 2024
+petermcneeleychromium
+on Sep 25, 2024
+Contributor
+More actions
+You are correct. You would need to store additional information (a magnitude) if you wanted to avoid this secondary pass
+jowens commented on Sep 25, 2024
+jowens
+on Sep 25, 2024
+More actions
+I teach the ABA problem but have never encountered it in the wild so this will be fun for me to learn about!
+petermcneeleychromium commented on Feb 14, 2025
+petermcneeleychromium
+on Feb 14, 2025
+Contributor
+More actions
+I have seen this usage in other code (bug submission crbug.com/396384013) I wonder if we should just add the function and internally pollyfill.
+jimblandy commented on Nov 3, 2025
+jimblandy
+on Nov 3, 2025
+Contributor
+More actions
+This question is off the point, but:
+We wish to compute a normal vector for each vertex, which is the average of all of the normal vectors of the neighboring faces.
+Is a bunch of adds (atomic or otherwise) of unit vectors followed by a normalize really equivalent to their mean? The mean of a bunch of unit vectors is not at all expected to have length 1, for example.
+jowens commented on Nov 3, 2025
+jowens
+on Nov 3, 2025
+More actions
+Way off the point! I love it.
+Is a bunch of adds (atomic or otherwise) of unit vectors followed by a normalize really equivalent to their mean?
+Henri Gouraud seemed to think it was OK. "This normal could be computed as, for example, the average of the normals to each polygon associated with this particular vertex ..."
+I think normalize(sum(normal vectors)) is pretty common in the graphics world. I'm looking at Peter Shirley, "Fundamentals of Computer Graphics Second Edition, section 9.1.3: "... you can compute normals by a variety of heuristic methods. The simplest is just to average the normals of the triangles that share each vertex and use this average normal at the vertex. This average normal will not automatically be of unit length, so you should convert it to a unit vector before using it for shading."
+dneto0 commented on Nov 4, 2025
+dneto0
+on Nov 4, 2025
+ContributorAuthor
+More actions
+One thing to consider with the polyfill is: does it rely on a stronger forward progress guarantee that goes beyond what a normal atomic-float-add requires. If so then that may be disqualifying.
+jimblandy commented on Nov 6, 2025
+jimblandy
+on Nov 6, 2025
+Contributor
+More actions
+minutes from WGSL committee meeting 2025-11-4
+DN: Have atomics for unsigned numbers, also on platforms support for atomic add for floating point numbers. Had comment showing you could do it with bitcast and loop. True if you have forward progress guarantees. Imagine shader author writes with atomic add from 2 invocations. If in backend in loop with bitcast and retry then implicitly relying on one make progress far enough so they "win" the lottery. So, the polyfill is dubious when youd on't have forward progress guarantee, and those forward progress guarantees are the wild west. Functionally looks like it works, probably works, but a bit of a bug-a-boo. Channeling remindings from AB that things arent' as they seem.
+JB: So condition is simply that hte atomic-compare-exchange-weak returns false on all invocations?
+DN: Or you get interleaving for one succeeding on one iteration, then other succeeds and they race and it doesn't work. Think there is a combination of moves that gets you starved, so both sides see stale data. Ping-poing is worst schedule. With atomic FAdd, straight line code where one "wins" and finishes and the other then runs. But ping-pong'g would get you hosed. So, maybe not forward progress bug bad scheduling
+AB: Similar to a spinlock. Need scheduling between threads to get this right. Can point to papers. There are some classic algorithms with fair scheduling and atomic spin lock is one, message passing is another one.
+JB: So, if can't polyfil, can still provide as an enable feature, just not as a language feature. Guess we could provide as an enable and then if it turns out we are able to do a polyfil we could enable it everywhere (promote to language feature)
+MW: think we should do as suggested and don't see any issues with that.
+JB: Agreed to at least do an enable, so next step is PR?
+DN: Yea, not very involved from spec perspective. F32 is more commonly supported then f16. Would just do f32 one. Have to check what functions are supported, add/min/max are common cluster i believe.
+AB: SPIR did those in different extensions. Someone needs to collect features on platforms and see what implementations need for each one. Should list hardware feature.
+DS: Proposal doc then?
+AB/DN: Makes sense
+RESOLUTION: Move forward with a proposal doc which lists available features
+akre54 commented on Oct 8, 2026
+akre54
+on Oct 8, 2026
+More actions
+A performance data point on the bitcast + atomicCompareExchangeWeak polyfill, from a data-viz workload. The 2025-11-04 minutes discuss whether the polyfill is good enough, so this may help.
+The workload is a GPU group-by, sum(v) per key, with keys dense in [0, n), as in a linked histogram. It uses luma.gl 9.4.2's GPU Dataframe, Chromium on Apple Metal-3, 4M rows with half of them accepted, median of 9:
+Accumulation
+16 keys
+1024 keys
+f32 sum, CAS loop on a global atomic<u32> per key
+366 ms
+4.4 ms
+the same, after subgroupAdd coalescing of equal keys
+55 ms
+4.2 ms
+u32 count, atomicAdd on var<workgroup> then one global add per workgroup
+2.9 ms
+2.5 ms
+The cost of the CAS loop follows rows per key, so it shows up exactly where viz workloads put their data: a handful of bins, categories or series. The integer path is fast for a reason the float path can't copy today. It accumulates in workgroup memory and touches global memory once per workgroup. Doing that for f32 needs either a CAS loop on a var<workgroup> atomic<u32>, or a full manual
+tree reduction per key. So workgroup-address-space f32 atomicAdd, which this issue covers, would let the float sum use the same strategy as the integer count.
+I didn't observe hangs or forward-progress problems with the polyfill on this hardware. This is a throughput data point only. Determinism is a separate matter: any atomic accumulation gives order-dependent f32 results, so native atomics would not change that.
+Reproduction: tests/browser/groupby.browser.test.ts in
+https://github.com/akre54/duckdb-deck-demo (FINDINGS §13).
+Sign up for free to join this conversation on GitHub. Already have an account? Sign in to comment
+Metadata
+Metadata
+Assignees
+No one assigned
+Labels
+wgslWebGPU Shading Language Issues
+Type
+No type
+Projects
+WGSL
+Status
+Todo
+Show more project fields
+JimB WGSL planning
+Closed
+Status
+Waiting for proposal
+Show more project fields
+Show 1 closed project
+Milestone
+Milestone 3No due date
+Relationships
+None yet
+Development
+No branches or pull requests
+Issue actions
+Open in GitHub Copilot app
+You can’t perform that action at this time.

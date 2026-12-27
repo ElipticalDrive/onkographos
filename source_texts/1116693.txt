@@ -1,0 +1,115 @@
+Summary With Metal argument buffers and residency sets in use, MoltenVK adds every allocation to one MTLResidencySet and attaches it to each MTLCommandQueue (MVKDevice::initQueues, makeResident, addResidencySet). Every command buffer the...
+
+A queue-wide residency set makes every command buffer wire every allocation; above about 13.7 GiB wired, each submit evicts and rewires (3.4x slower) · Issue #2890 · KhronosGroup/MoltenVK · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+A queue-wide residency set makes every command buffer wire every allocation; above about 13.7 GiB wired, each submit evicts and rewires (3.4x slower) #2890
+New issue
+Copy link
+New issue
+Copy link
+Open
+Open
+A queue-wide residency set makes every command buffer wire every allocation; above about 13.7 GiB wired, each submit evicts and rewires (3.4x slower)#2890
+Copy link
+Description
+imellag
+opened on Oct 23, 2026
+Issue body actions
+Summary
+With Metal argument buffers and residency sets in use, MoltenVK adds every allocation to one MTLResidencySet and attaches it to each MTLCommandQueue (MVKDevice::initQueues, makeResident, addResidencySet). Every command buffer then needs every allocation resident. Once that set passes what IOGPU keeps wired (about 13.7 GiB on this machine), each submission evicts allocations and wires them again for the next command buffer. Committed work waits in the kernel while the GPU is idle.
+On an M4 Pro with 24 GB, a game with 11.6 GiB of Metal allocations runs at 2.3-2.9 fps. The same build with the residency set disabled runs at 8.7-8.8 fps. Two games that stay below that level run at the same frame rate both ways.
+Environment
+macOS 27.0.1 (26A434), Apple M4 Pro, 24 GB, iogpu.wired_limit_mb 0 (default), MTLDevice.recommendedMaxWorkingSetSize 17.76 GiB
+MoltenVK v1.4.2 (db660224) with two local changes that do not touch residency: a fix for 2D array views of 3D images, and skipping address buffers without an MTLBuffer in encodeGPUAddressableBuffers. The residency set code is the same on main (5189f8de).
+Application: Stray (a PS5 title) through AnyPS5, x86-64 under Rosetta 2. Vulkan 1.3 with argument buffers, buffer device address and host pointer imports.
+What happens
+Metal System Trace plus Time Profiler with kernel stacks, 8.9 s of gameplay:
+MTLDevice.currentAllocatedSize stays at 11.6 GiB. The "Wired System Memory" level peaks at 13.7 GiB. Every 300-400 ms (about once per frame) it drops to about 6.5 GiB, then climbs back within 100-200 ms. A second game with 8.1 GiB allocated stays flat at 9.9 GiB.
+There are 521,385 "Wire System Memory" events and 549,067 "Request Unwire" events. They run on the threads that execute -[_MTLCommandQueue _submitAvailableCommandBuffers].
+Kernel stacks of those threads: 70% of samples are in IOGPUCommandQueue::submit_command_buffers, 45% in IOGPUMemory::prepare_memory_slow, 20% in IOGPUScheduler::freeToWireSysMemory and 18% in IOGPUMemory::evict.
+In 83% of the GPU idle time (gaps over 5 ms), a command buffer is already committed but has not started. From commit to GPU start, p50 is 36.8 ms and p90 234.6 ms. The GPU is busy 21% of the time.
+Raising iogpu.wired_limit_mb to 18432 does not move the threshold: the wired level still peaks at 13.68 GiB, and the game runs at the same speed (2.70 and 2.70 fps).
+With the residency set disabled
+The only change is that initQueues leaves _residencySet nil, so MoltenVK declares resources per encoder, as it does on macOS 14:
+residency set (default)
+no residency set
+fps, 2 alternating runs each
+2.27, 2.89
+8.80, 8.65
+frame time p50
+392, 339 ms
+110, 113 ms
+wire events in about 8.9 s
+521,385
+303
+GPU idle time with committed work waiting
+83%
+0%
+commit to GPU start, p50 / p90
+36.8 / 234.6 ms
+1.6 / 21.0 ms
+GPU busy
+21%
+55%
+The frames match the default build. Two other games that stay below it are unchanged:
+Game
+No residency set
+Default
+1
+29.2 fps
+28.1-28.8 fps
+2
+42.1 fps
+42.0 fps
+These changes did not help:
+calling requestResidency after each commit of the set;
+skipping encodeGPUAddressableBuffers while the residency set is active. The game kept the same speed, and the second game wired 7 times more.
+Possible fixes
+A configuration parameter to opt out of residency sets, for example MVK_CONFIG_USE_RESIDENCY_SETS (default on). Applications with large allocations could then turn them off. I can open a PR for this.
+Fall back to per-encoder declarations once the set's allocatedSize passes a limit. recommendedMaxWorkingSetSize is too high for that here: eviction starts at about 13.7 GiB of wired GPU memory, but it reports 17.76 GiB.
+Report a VK_EXT_memory_budget heap budget closer to the point where eviction starts. Applications that size their caches from it would then stay under that level. This application sizes its texture caches from the 17.76 GiB budget.
+Which of these would you accept?
+Activity
+imellag commented on Oct 26, 2026
+imellag
+on Oct 26, 2026
+Author
+More actions
+An update on game 1 in the table above. The application now spends less CPU time per frame (an allocator change and fewer buffer creations), so this game is limited by the GPU side, and there the residency set costs it too, although its allocations (8.1 GiB) stay below the eviction level:
+Game 1, 3 alternating runs each, same build
+Residency set (default)
+No residency set
+fps over the last 25 s of gameplay
+31.09, 33.97, 33.85
+35.05, 34.96, 35.13
+Frame time p50
+32, 29, 30 ms
+29, 29, 28 ms
+That is +6.3% on the means, or +3.4% leaving out the slowest default run.
+I checked main again (5189f8de). The only way to avoid the set is MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=0, which this application cannot use (its shaders then fail to compile), since _metalFeatures.residencySets depends only on the OS version.
+I'd like to open a PR for option 1: a MVK_CONFIG_USE_RESIDENCY_SETS setting, on by default, also available through VK_EXT_layer_settings. When it is off, initQueues does not create _residencySet, so hasResidencySet() is false and the device declares resources per encoder, as it does on macOS 14. Applications that don't set it see no change. Would you accept that? Given the deprecation notice I understand if new settings are out of scope; I'd keep it as a local patch then.
+Sign up for free to join this conversation on GitHub. Already have an account? Sign in to comment
+Metadata
+Metadata
+Assignees
+No one assigned
+Labels
+No labels
+No labels
+Type
+No type
+Projects
+No projects
+Milestone
+No milestone
+Relationships
+None yet
+Development
+No branches or pull requests
+Issue actions
+Open in GitHub Copilot app
+You can’t perform that action at this time.

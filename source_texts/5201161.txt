@@ -1,0 +1,221 @@
+Background & Overview This RFC proposes adding NVQ (non-uniform vector quantization) support within Opensearch, which is a novel quantization technique to compress the vectors stored on disk. The on-disk compressed vectors are used durin...
+
+[FEATURE] NVQ quantization for OpenSearch JVector · Issue #512 · opensearch-project/opensearch-jvector · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+[FEATURE] NVQ quantization for OpenSearch JVector #512
+New issue
+Copy linkOpen activity panel
+New issue
+Copy linkOpen activity panel
+Closed
+#539
+Closed
+[FEATURE] NVQ quantization for OpenSearch JVector#512
+#539
+Copy linkOpen activity panel
+Labels
+Enhancementv3.8.0
+Description
+akash-shankaran
+opened on Jun 9, 2026
+Issue body actions
+Background & Overview
+This RFC proposes adding NVQ (non-uniform vector quantization) support within Opensearch, which is a novel quantization technique to compress the vectors stored on disk. The on-disk compressed vectors are used during the reranking portion of search.
+What is NVQ?
+NVQ is a vector compression technique which is computationally and spatially efficient when it comes to dense vector compression, by dividing a larger high-dimensional vectors into smaller subvectors and applying non-uniform quantization on each subset. It fits a highly specific, non-uniform quantizer to each vector individually, and allowing JVector to build indices much larger than memory. The details are very well captured in the NVQ paper [1].
+Currently, NVQ is not present in any other engine, thereby making this contribution unique to OpenSearch.
+Problem statement
+These are the tangible benefits of using NVQ as a quantization technique:
+Reduction in Disk I/O overhead - Reduced cost to read a smaller data size per vector
+Latency/Throughput improvement
+Improved storage footprint on disk - No need to store full precision vectors for reranking
+Proposal
+JVector Disk-ann – Current state of affairs
+Currently, the JVector plugin uses Product Quantization (PQ) to build the graph. The PQ codebooks are computed and kept in-memory, while the full-precision vectors are stored on disk.
+Codebooks are computed during flush/merge and refined over subsequent merges.
+While building an index, the OnHeapGraphIndex is persisted to disk as OnDiskSequentialGraphIndex with inline vectors.
+NVQ and PQ compatibility
+NVQ and PQ are compatible with each other, optimizing different parts of the JVector graph and provide a meaningful benefit when used together. NVQ compresses the vector in storage, while PQ compresses the neighbors, either inline (fusedPQ) or stored separately. They are also used in different parts of the query path, with NVQ being used for the reranking portion.
+Up to OpenSearch 3.7, PQ is the quantization technique, which uses full precision vectors for reranking.
+Given NVQ compresses the data and has its own format, vectors created prior to this work will not be compatible with NVQ. After OpenSearch 3.7, NVQ will be available as an index setting parameter which can be used along with PQ.
+Backwards compatibility
+NVQ compressed indices cannot be read as full precision vectors. Hence, indices created with NVQ are not backwards compatible on versions of OpenSearch prior to 3.7.
+Plugin logic
+The plugin will need some changes to enable NVQ. These are the main areas of changes:
+New mapping parameters
+Parameters are added under method.parameters:
+```
+PUT /my-index
+{
+  "mappings": {
+    "properties": {
+      "my_vector": {
+        "type": "knn_vector",
+        "method": {
+          "name": "disk_ann",
+          "space_type": "l2",
+          "engine": "jvector",
+          "parameters": {
+	        "advanced.quantization_type": “nvq”,
+          	"advanced.nvq.num_subvectors": -1  // default
+}
+        },
+        "dimension": 768
+      }
+    }
+  }
+}
+```
+advanced.quantization_type: Quantization algorithm: "pq" (existing) or "nvq" (new)
+advanced.nvq.num_subvectors: Number of NVQ subvectors. Defaults to 2. When set to -1, the default is used.
+All other parameters continue to work as expected. No impact.
+Architecture
+On-Disk Segment Layout
+An NVQ segment stores two things in the vector index file:
+[Lucene header]
+[Graph with NVQ vectors inline per node] ← FeatureId.NVQ_VECTORS
+[Auxiliary PQ blob] ← ProductQuantization codebook + compressed vectors
+[Lucene footer]
+The PQ blob offsets are recorded in VectorIndexFieldMetadata using the existing compressedVectorsOffset / compressedVectorsLength fields.
+A new quantizationType byte in the metadata (introduced alongside a codec version bump to VERSION_WITH_QUANTIZATION_TYPE = 1) identifies the segment as NVQ-inline vs PQ vs unquantized. Existing segments written by version 0 are still readable.
+Write Path
+This is the sequence of operations, and corresponding APIs:
+```
+Compute NVQ APIs: 
+	NVQuantization.compute(vectors, M)
+	nvq.encodeAll(vectors)
+
+Compute PQ: 
+         ProductQuantization.compute(...) 
+         PQVectors.encodeAndBuild(...)
+
+Graph build/scoring (using PQ scoring): 
+	BuildScoreProvider.pqBuildScoreProvider(vsf, pqVectors)
+
+Write graph: 
+	OnDiskSequentialGraphIndexWriter with FeatureId.NVQ_VECTORS
+
+Write PQ blob (optimization):
+	Append PQ codebook and compressed vectors, use at search time for fast traversal. 
+
+When below min_batch_size_for_quantization, the fallback is full-precision inline vectors (unchanged from PQ path behaviour).
+```
+Search path
+Check quantizationType value:
+NVQ+PQ => PQ precomputed approx. + NVQ reranking
+PQ only => PQ precomputed approx. + full-precision inline reranker
+There is no NVQ only path (i.e. NVQ without PQ).
+Code path for search (with NVQ + PQ):
+There are 2 stages:
+Use PQ blob to score approximate candidate vectors. (by using overquery factor)
+```
+// One lookup table per PQ subspace, built once per query
+ScoreFunction.ApproximateScoreFunction asf =
+    fe.pqVectors.precomputedScoreFunctionFor(q, fe.similarityFunction);
+```
+Use NVQ reranker to narrow to top-k.
+```
+ScoreFunction.ExactScoreFunction reranker = view.rerankerFor(q, fe.similarityFunction);
+```
+NVQ sub-vector sizing
+Each NVQ QuantizedSubVector stores its own sigmoid parameters (growthRate, midpoint, minValue, maxValue) plus metadata — 28 bytes of fixed overhead on top of the quantized data bytes. This is structurally different from PQ, where each subvector costs only 1 byte (a centroid index) with the codebook stored once.
+The number of subvectors in PQ is proportional to dimension size (e.g. 1536 dims = 192 subspaces), while we default to NVQ subvectors = 2 for all dimensions > 1, per JVector team’s recommendation.
+Other changes
+Add Unit and Integration tests
+Open questions
+Does the introduction of NVQ add a second traversal path during indexing while performing NVQ+PQ (one for calculating PQ codebooks, one for NVQ vectors)?
+NVQ implications during segment merges, and if it requires a segment rebuild to calculate new sigmoids?
+Future work
+Writing data incrementally – Currently, the plugin is designed to build the full OnHeapGraphIndex first, and then serialize the graph, NVQ vectors and PQ vectors simultaneously. This would require random-offset writes, which may not be supported via Lucene [2].
+NVQ codebook refinement – Today PQ refines an existing codebook during merge. NVQ does not have that (it has sigmoid parameters – growthRate, midpoint, minValue, maxValue), so merge will re-train and re-encode all live vectors.
+o It may be possible to use the leading segment merge technique with NVQ by simply loading the NVQ vectors from the larger segment, and skip the NVQ training step (don’t recalculate the sigmoid values) on smaller segments, and perform an encode only.
+More testing needed on NVQ subvectors with different dimension sizes for validation of recall.
+NVQ has 2 implementations: 8-bit and 4-bit. Library only has the 8-bit implementation.
+References:
+[1] https://arxiv.org/pdf/2509.18471
+[2] apache/lucene#15420
+Comments
+PreviewSort comments: Oldest
+akash-shankaran
+added
+untriaged
+on Jun 9, 2026
+reta commented on Jun 9, 2026
+reta
+on Jun 9, 2026
+Collaborator
+More actions
+Thanks @akash-shankaran
+"advanced.nvq.num_subvectors": -1 // default
+I would suggest to not use -1, but state if the value is omitted, it defaults to 2
+This would require random-offset writes, which may not be supported via Lucene [2].
+It seems like some references are missing, could you add those please?
+Thank you
+👍React with 👍1Reacted by Akash Shankaran
+reta
+added
+Enhancement
+v3.8.0
+and removed
+untriaged
+on Jun 11, 2026
+akash-shankaran commented on Jun 17, 2026
+akash-shankaran
+on Jun 17, 2026
+Last edited by akash-shankaran
+CollaboratorAuthor
+More actions
+Initial results show a decent storage improvement with an integration test comparing PQ (storing full precision vectors) vs NVQ (storing NVQ quantized vectors), and both of them using writing the PQ blob for search. Recall is within acceptable thresholds. In fact, NVQ recall improved in the larger dimension test.
+Storage comparison (L2, 1000 docs, dim=1536):
+NVQ = 9,751,673 bytes
+PQ = 14,287,339 bytes
+NVQ/PQ ratio = 0.68 ← NVQ is 32% smaller
+Recall comparison (L2, dim=1536):
+NVQ = 0.742
+PQ = 0.680
+Comparing dim=128 vs dim=1536:
+Dimension
+NVQ bytes
+PQ bytes
+NVQ/PQ ratio
+NVQ recall
+PQ recall
+128
+1,125,325
+1,448,298
+0.78
+0.922
+0.942
+1536
+9,751,673
+14,287,339
+0.68
+0.742
+0.680
+🎉React with 🎉1Reacted by Andriy Redko
+akash-shankaran
+closed this as completedin #539on Jul 13, 2026
+Sign up for free to join this conversation on GitHub. Already have an account? Sign in to comment
+Metadata
+Metadata
+Assignees
+No one assigned
+Labels
+Enhancementv3.8.0
+Type
+No type
+Projects
+No projects
+Milestone
+No milestone
+Relationships
+None yet
+Development
+No branches or pull requests
+Issue actions
+Open in GitHub Copilot app
+You can’t perform that action at this time.

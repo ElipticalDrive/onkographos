@@ -1,0 +1,246 @@
+--- v028.md
++++ v029.md
+@@ -8,11 +8,11 @@
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Inputs:** A dataset of multi-view images (e.g., LLFF or laparoscopic surgical videos), estimated camera poses, and a pre-computed feature volume $V_s$ [S1, S2].
++*   **Inputs:** A dataset of multi-view images (e.g., LLFF or laparoscopic surgical videos), estimated camera poses, and a pre-computed feature volume $V_s$ [S1].
+ *   **Outputs:** Optimized network weights for the coarse ($\hat{C}_c$) and fine ($\hat{C}_f$) radiance fields, resulting in rendered images and density maps [S1, S2].
+ 
+ **Data Structures:**
+ *   **Feature Volume ($V_s$):** A 3D grid storing 64-dimensional feature vectors. Each vector $\mathbf{v}_s$ at point $\mathbf{p} \in \mathbb{R}^3$ is obtained via trilinear sampling $S(V_s, \mathbf{p})$ [S1].
+-*   **Ray Bundle:** A batch of rays sampled from the input images. Each ray is defined by its origin and direction [S2].
+-*   **Sample Points:** Points along the ray used for density and color prediction.
++*   **Ray Bundle:** A batch of rays sampled from the input images, each defined by origin and direction [S2].
++*   **Sample Points:** Points along the ray used for density and color prediction [G].
+ 
+ **Numbered Steps:**
+@@ -22,12 +22,11 @@
+     $$ \gamma(\mathbf{p}) = [\sin(2^0\pi\mathbf{p}), \cos(2^0\pi\mathbf{p}), \dots, \sin(2^{L-1}\pi\mathbf{p}), \cos(2^{L-1}\pi\mathbf{p})] $$
+     where $\mathbf{p}$ is each dimension of $\mathbf{d}$ and $L=4$ [S1].
+-4.  **Coarse Network Forward Pass:** Pass the feature vector $\mathbf{v}_s$ (without positional encoding) and the encoded direction $\gamma(\mathbf{d})$ to the coarse network $\hat{C}_c$. The network outputs density $\sigma$ and color $\mathbf{c}$ [S1].
+-    *   Sample 64 points from evenly spaced bins along the ray length [S1].
++4.  **Coarse Network Forward Pass:** Pass the feature vector $\mathbf{v}_s$ (without positional encoding) and the encoded direction $\gamma(\mathbf{d})$ to the coarse network $\hat{C}_c$. The network outputs density $\sigma$ and color $\mathbf{c}$ [S1]. Sample 64 points from evenly spaced bins along the ray length [S1].
+ 5.  **Fine Network Forward Pass:** Use the opacity results from the coarse network to sample 64 additional points from more relevant portions of the scene volume (importance sampling) [S1]. Pass these points to the fine network $\hat{C}_f$ to obtain refined density and color [S1].
+ 6.  **Volume Rendering:** Compute the rendered color $C(\mathbf{r})$ using the discretized volume rendering integral:
+     $$ C(\mathbf{r}) = \sum_{i=1}^N T_i \alpha_i \mathbf{c}_i $$
+     where $\alpha_i = 1 - \exp(-\sigma_i \delta_i)$ and $T_i = \exp\left(-\sum_{j=1}^{i-1} \sigma_j \delta_j\right)$ [S1, S2].
+-7.  **Loss Computation:** Calculate the Mean Squared Error (MSE) between the rendered color and the ground truth image color [S1, S2].
+-8.  **Optimization:** Update network weights using gradient-based optimization (e.g., Adam) [S2].
++7.  **Loss Computation:** Calculate the Mean Squared Error (MSE) between the rendered color and the ground truth image color [S1][S3, unofficial].
++8.  **Optimization:** Update network weights using gradient-based optimization [G].
+ 
+ **Parameters:**
+@@ -41,5 +40,6 @@
+ **Edge Cases and Pitfalls:**
+ *   **Artifact Prevention:** In laparoscopic video training, rays intersecting specific regions (visualized as red lines) must be excluded to prevent artifacts at intersections [S2].
+-*   **Static Scene Assumption:** The method assumes static scenes. Dynamic elements (surgical tools, moving organs) should be minimal or inpainted [S2].
++*   **Static Scene Assumption:** The method assumes static scenes [S2].
++*   **Dynamic Limitations:** Not suitable for highly dynamic scenes without modification [S2].
+ *   **Numerical Stability:** Clamping $\sigma_i \delta_i$ is required to prevent underflow in transmittance $T_i$ or overflow in opacity $\alpha_i$ [G].
+ 
+@@ -47,121 +47,95 @@
+ ```python
+ import torch
+-import torch.nn as nn
++import torch.nn.functional as F
+ 
+ def positional_encoding(p, L=4):
+-    """
+-    Applies positional encoding to each dimension of p.
+-    p: tensor of shape (..., D) where D is the dimension of p (e.g., 3 for direction)
++    """Applies positional encoding to each dimension of p.
++    p: tensor of shape (..., D)
+     L: number of frequency bands
+     Returns: tensor of shape (..., 2 * D * L)
+     """
+-    # p shape: (..., D)
+-    # We need to expand p to apply sin/cos for each frequency
+-    # freq_bands = 2^0, 2^1, ..., 2^(L-1)
+     freq_bands = 2.0 ** torch.arange(L, device=p.device)
+-    
+-    # Expand p to (..., D, 1) and freq_bands to (1, 1, L)
+-    # Resulting shape before cat: (..., D, L)
+     scaled_p = p.unsqueeze(-1) * freq_bands * torch.pi
+-    
+-    # Apply sin and cos
+-    sin_vals = torch.sin(scaled_p)
+-    cos_vals = torch.cos(scaled_p)
+-    
+-    # Concatenate along the last dimension
+-    # Shape: (..., D, 2*L) -> (..., 2*D*L)
+-    encoded = torch.cat([sin_vals, cos_vals], dim=-1).flatten(-2, -1)
+-    return encoded
++    return torch.cat([torch.sin(scaled_p), torch.cos(scaled_p)], dim=-1).flatten(-2, -1)
+ 
+ def trilinear_sample(volume, points):
++    """Samples feature vectors from a 3D volume at given 3D points using trilinear interpolation.
++    volume: 4D tensor (D, H, W, C)
++    points: 3D tensor (N, 3) in normalized coordinates [-1, 1]
++    Returns: 2D tensor (N, C)
+     """
+-    Samples 64-dimensional feature vectors from a 3D volume at given 3D points.
+-    volume: 4D tensor (D, H, W, 64) or (D, H, W, C)
+-    points: 3D tensor (N, 3) representing coordinates in the volume space
+-    Returns: 2D tensor (N, 64)
+-    """
+-    # Normalize points to [-1, 1] if necessary, assuming volume is in this space
+-    # Use grid_sample or similar trilinear interpolation
+-    # Reshape points to (N, 1, 1, 3) for grid_sample
+-    points_norm = points # Assuming points are already in correct range [-1, 1]
+-    points_grid = points_norm.unsqueeze(1).unsqueeze(1) # (N, 1, 1, 3)
+-    
+-    # Sample from volume
+-    # Note: Actual implementation depends on the library (e.g., torch.nn.functional.grid_sample)
+-    # Here we assume a helper function that performs trilinear sampling
+-    features = sample_from_volume(volume, points_grid)
+-    return features
++    points_grid = points.unsqueeze(1).unsqueeze(1)
++    points_grid = torch.clamp(points_grid, -1.0, 1.0)
++    return F.grid_sample(volume.unsqueeze(0), points_grid, align_corners=False).squeeze(2).squeeze(2)
+ 
+-def nerf_training_step(batch, coarse_net, fine_net, volume, L=4):
+-    """
+-    Performs one training step for NeRF using feature volumes.
+-    batch: dict containing 'rays' (N, 2, 3) [origin, direction] and 'gt_colors' (N, 3)
+-    coarse_net: nn.Module for coarse radiance field
+-    fine_net: nn.Module for fine radiance field
+-    volume: 3D feature volume tensor
+-    L: positional encoding depth
+-    """
++def sample_evenly_spaced(num_samples, near, far):
++    """Returns evenly spaced depths along a ray."""
++    t_vals = torch.linspace(0.0, 1.0, num_samples)
++    return near + t_vals * (far - near)
++
++def sample_importance(origins, directions, coarse_alpha, num_samples, near, far):
++    """Samples depths using inverse CDF sampling based on coarse opacity."""
++    # coarse_alpha: (N, num_coarse)
++    pdf = coarse_alpha / (coarse_alpha.sum(dim=1, keepdim=True) + 1e-8)
++    cdf = torch.cumsum(pdf, dim=1)
++    cdf = torch.cat([torch.zeros_like(cdf[:, :1]), cdf], dim=1)
++    u = torch.rand(origins.size(0), num_samples, device=origins.device)
++    indices = torch.searchsorted(cdf, u, right=True)
++    indices = torch.clamp(indices, 1, cdf.size(1) - 1)
++    coarse_depths = torch.linspace(near, far, coarse_alpha.size(1) + 1, device=origins.device)
++    coarse_depths = coarse_depths.unsqueeze(0).expand(origins.size(0), -1)
++    bin_indices = indices - 1
++    t0 = coarse_depths[torch.arange(origins.size(0)), bin_indices]
++    t1 = coarse_depths[torch.arange(origins.size(0)), bin_indices + 1]
++    cdf_diff = cdf[torch.arange(origins.size(0)), bin_indices + 1] - cdf[torch.arange(origins.size(0)), bin_indices]
++    cdf_diff = torch.clamp(cdf_diff, min=1e-8)
++    t = t0 + (u - cdf[torch.arange(origins.size(0)), bin_indices]) / cdf_diff * (t1 - t0)
++    return t
++
++def nerf_training_step(batch, coarse_net, fine_net, volume, L=4, near=0.0, far=1.0):
++    """Performs one training step for NeRF using feature volumes."""
+     rays = batch['rays'] # (N, 2, 3)
+-    origins = rays[:, 0] # (N, 3)
+-    directions = rays[:, 1] # (N, 3)
++    origins = rays[:, 0]
++    directions = rays[:, 1]
+     gt_colors = batch['gt_colors'] # (N, 3)
+-    
+-    # 1. Sample points for coarse network (64 points)
+-    # Assume a sampler function that returns depths along the ray
+-    coarse_depths = sample_evenly_spaced(origins, directions, num_samples=64) # (N, 64)
+-    coarse_points = origins.unsqueeze(1) + coarse_depths.unsqueeze(2) * directions.unsqueeze(1) # (N, 64, 3)
+-    
+-    # 2. Sample points for fine network (64 points) using coarse opacity
+-    # First, get coarse density to compute opacity
+-    coarse_features = trilinear_sample(volume, coarse_points.reshape(-1, 3)) # (N*64, 64)
+-    coarse_features = coarse_features.reshape(N, 64, 64) # (N, 64, 64)
+-    
+-    coarse_density = coarse_net(coarse_features, directions) # (N, 64)
+-    coarse_alpha = 1 - torch.exp(-coarse_density) # (N, 64)
+-    
+-    # Importance sampling for fine points
+-    fine_depths = sample_importance(origins, directions, coarse_alpha, num_samples=64) # (N, 64)
+-    fine_points = origins.unsqueeze(1) + fine_depths.unsqueeze(2) * directions.unsqueeze(1) # (N, 64, 3)
+-    
+-    # 3. Forward pass for fine network
+-    fine_features = trilinear_sample(volume, fine_points.reshape(-1, 3)) # (N*64, 64)
+-    fine_features = fine_features.reshape(N, 64, 64) # (N, 64, 64)
+-    
+-    fine_density = fine_net(fine_features, directions) # (N, 64)
+-    
+-    # 4. Volume Rendering
+-    # Combine coarse and fine points? Or just use fine?
+-    # The source mentions a 2-stage process. Typically, both are rendered and combined,
+-    # or fine replaces coarse. We assume fine is used for final color, or both are weighted.
+-    # For simplicity, we render the fine points.
+-    
+-    # Compute deltas
+-    fine_depths_sorted = torch.sort(fine_depths, dim=1)[0]
+-    deltas = torch.cat([fine_depths_sorted[:, 1:] - fine_depths_sorted[:, :-1], 
+-                        torch.tensor([1e10], device=fine_depths.device).unsqueeze(0).expand(N, 1)], dim=1) # (N, 64)
+-    
+-    # Compute alpha and transmittance
+-    alpha = 1 - torch.exp(-fine_density * deltas) # (N, 64)
+-    T = torch.cumprod(torch.exp(-fine_density * deltas), dim=1) # (N, 64)
+-    T = torch.cat([torch.ones_like(T[:, :1]), T[:, :-1]], dim=1) # (N, 64)
+-    
+-    # Get colors from fine network (assuming fine_net also outputs color)
+-    # Note: The source says fine_net outputs density and color.
+-    # We need to modify fine_net to return color as well.
+-    fine_output = fine_net(fine_features, directions)
+-    fine_color = fine_output['color'] # (N, 64, 3)
+-    
+-    # Rendered color
+-    rendered_color = torch.sum(alpha.unsqueeze(2) * T.unsqueeze(2) * fine_color, dim=1) # (N, 3)
+-    
+-    # 5. Loss
++    N = origins.size(0)
++
++    # 1. Coarse sampling
++    coarse_depths = sample_evenly_spaced(64, near, far).unsqueeze(0).expand(N, -1)
++    coarse_points = origins.unsqueeze(1) + coarse_depths.unsqueeze(2) * directions.unsqueeze(1)
++
++    # 2. Feature sampling & coarse forward
++    coarse_features = trilinear_sample(volume, coarse_points.reshape(-1, 3))
++    coarse_features = coarse_features.reshape(N, 64, 64)
++    coarse_dir_enc = positional_encoding(directions, L)
++    coarse_out = coarse_net(coarse_features, coarse_dir_enc)
++    coarse_sigma = coarse_out[:, :, 0]
++    coarse_color = coarse_out[:, :, 1:]
++
++    # 3. Coarse alpha & importance sampling
++    coarse_deltas = torch.cat([coarse_depths[:, 1:] - coarse_depths[:, :-1],
++                               torch.tensor([1e10], device=origins.device).expand(N, 1)], dim=1)
++    coarse_alpha = 1.0 - torch.exp(-coarse_sigma * coarse_deltas)
++    fine_depths = sample_importance(origins, directions, coarse_alpha, 64, near, far)
++    fine_points = origins.unsqueeze(1) + fine_depths.unsqueeze(2) * directions.unsqueeze(1)
++
++    # 4. Fine forward
++    fine_features = trilinear_sample(volume, fine_points.reshape(-1, 3))
++    fine_features = fine_features.reshape(N, 64, 64)
++    fine_out = fine_net(fine_features, coarse_dir_enc)
++    fine_sigma = fine_out[:, :, 0]
++    fine_color = fine_out[:, :, 1:]
++
++    # 5. Volume rendering
++    fine_deltas = torch.cat([fine_depths[:, 1:] - fine_depths[:, :-1],
++                             torch.tensor([1e10], device=origins.device).expand(N, 1)], dim=1)
++    fine_alpha = 1.0 - torch.exp(-fine_sigma * fine_deltas)
++    fine_T = torch.cumprod(torch.exp(-fine_sigma * fine_deltas), dim=1)
++    fine_T = torch.cat([torch.ones_like(fine_T[:, :1]), fine_T[:, :-1]], dim=1)
++    rendered_color = torch.sum(fine_alpha.unsqueeze(2) * fine_T.unsqueeze(2) * fine_color, dim=1)
++
++    # 6. Loss
+     loss = torch.mean((rendered_color - gt_colors) ** 2)
+-    
+     return loss
+-
+-# Note: The actual network architecture (coarse_net, fine_net) is not defined here,
+-# but they take (features, direction) and return (density, color).
+-# The feature vector is NOT positionally encoded before passing to the network.
+-# Only the direction is positionally encoded.
+ ```
+ 
+@@ -181,5 +155,5 @@
+ 
+ ## Background
+-Originated from Control-NeRF, which introduced editable feature volumes for scene rendering and manipulation [S1]. The training setup described here adapts this method for use with the Nerfstudio library, specifically leveraging NerfAcc and Instant-NGP for efficiency [S2]. It was applied to laparoscopic surgical videos to render entire abdominal environments, focusing on static scenes with minimal surgical tools and moving organs [S2].
++Adapts the Control-NeRF feature volume approach [S1] for use with the Nerfstudio library, specifically leveraging NerfAcc and Instant-NGP for efficiency [S2]. It was applied to laparoscopic surgical videos to render entire abdominal environments, focusing on static scenes with minimal surgical tools and moving organs [S2].
+ 
+ ## Sources

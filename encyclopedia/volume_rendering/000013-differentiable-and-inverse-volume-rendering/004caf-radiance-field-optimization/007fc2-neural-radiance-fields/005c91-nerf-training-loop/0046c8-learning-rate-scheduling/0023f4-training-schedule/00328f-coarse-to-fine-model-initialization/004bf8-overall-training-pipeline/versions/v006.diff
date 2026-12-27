@@ -1,0 +1,184 @@
+--- v005.md
++++ v006.md
+@@ -12,5 +12,5 @@
+ **Data Structures:**
+ 1. **NeRF Model:** Two MLPs (coarse and fine) mapping $(x, d)$ to density $\sigma$ and color $\hat{C}$ [S1, unofficial].
+-2. **Transient Network ($T$):** MLP mapping $(x, d)$ to transient color $\hat{C}_i$ and confidence weight $W_{depth}$ [S1, unofficial].
++2. **Transient Network ($T$):** MLP mapping $(x, d)$ to transient color $\hat{C}_i$, transient alpha $\alpha(\tau)$, and confidence weight $W_{depth}$ [S1, unofficial].
+ 3. **Pose Parameters:** Per-image rotation and translation vectors [S1, unofficial].
+ 4. **Depth Factors:** Per-image scaling $s_i$ and bias $t_i$ for depth supervision [S1, unofficial].
+@@ -31,32 +31,45 @@
+    $$ \mathcal{L} = w_{u,v} \mathcal{L}_{rgb} + (1 - w_{u,v}) (\mathcal{L}_{feat} + \lambda_d \mathcal{L}_{depth}) $$
+    The factor $w_{u,v}$ transitions from 1 to 0 as training progresses, shifting reliance from depth/feature supervision to RGB reconstruction [S1, unofficial].
+-3. **Coarse Model Rendering:** Render the coarse view $\hat{C}_i(r)$ using the coarse NeRF. Crucially, use **detached** transient outputs $\alpha(\tau)$ and $\hat{C}_i(\tau)$ to prevent transient network gradients from affecting the coarse NeRF directly [S1, unofficial]. The coarse RGB loss is:
++3. **Coarse Model Rendering:** Render the coarse view $\hat{C}_i(r)$ using the coarse NeRF [S1, unofficial]. Crucially, use **detached** transient outputs $\alpha(\tau)$ and $\hat{C}_i(\tau)$ to prevent transient network gradients from affecting the coarse NeRF directly [S1, unofficial]. The coarse RGB loss is:
+    $$ \mathcal{L}_{coarse\_rgb} = \frac{1}{2} \| \hat{C}_i(r) - C_i(r) \|_2^2 $$
+    Uncertainty is not used in the coarse model [S1, unofficial].
+-4. **Fine Model Sampling:** Compose the sample set for the fine model. Unlike standard NeRF which uses only coarse density $\sigma$, this pipeline uses both the shared density $\sigma$ and the candidate density $\sigma_i$ (from the transient head) [S1, unofficial]. The usage depends on $w_{u,v}$: at the start, both are used; as $w_{u,v} \to 0$, only $\sigma$ is used [S1, unofficial].
+-5. **Fine Model Rendering & Loss:** Render the fine view. Compute $\mathcal{L}_{rgb}$ using the fine model's output. Detach the transient confidence weight $W_{depth}$ to prevent its parameters from affecting the NeRF directly [S1, unofficial].
+-6. **Optimization:** Update all parameters (NeRF, TransientNet, Poses, Depth factors) using the computed gradients. TransientNet is optimized using the fine model alone [S1, unofficial].
++4. **Fine Model Sampling:** Compose the sample set for the fine model [S1, unofficial]. Unlike standard NeRF which uses only coarse density $\sigma$, this pipeline uses both the shared density $\sigma$ and the candidate density $\sigma_i$ (from the transient head) [S1, unofficial]. The usage depends on $w_{u,v}$: at the start, both are used; as $w_{u,v} \to 0$, only $\sigma$ is used [S1, unofficial].
++5. **Fine Model Rendering & Loss:** Render the fine view [S1, unofficial]. Compute $\mathcal{L}_{rgb}$ using the fine model's output [S1, unofficial]. Detach the transient confidence weight $W_{depth}$ to prevent its parameters from affecting the NeRF directly [S1, unofficial].
++6. **Optimization:** Update all parameters (NeRF, TransientNet, Poses, Depth factors) using the computed gradients [S1, unofficial]. TransientNet is optimized using the fine model alone [S1, unofficial].
+ 
+ **Pseudocode:**
+ ```python
+-# Helper definitions
+-def IdentityMatrix(): return np.eye(3)
+-def ScaleBias(): return {'s': 1.0, 't': 0.0}
+-def SampleRandomPixels(imgs, count): return random.sample(imgs, count)
+-def SamplePoints(rays, num, density_fn): return uniform_sample_along_rays(rays, num, density_fn)
+-def SampleFinePoints(rays, coarse_net, transient_net, w, num):
+-    if w > 0.5:
+-        return mix_sample_along_rays(rays, coarse_net.sigma, transient_net.sigma_i, num)
+-    else:
+-        return uniform_sample_along_rays(rays, num, coarse_net.sigma)
+-def ComputeDepthLoss(poses, factors, rays, mono_depths):
+-    rendered_depth = render_depth(poses, rays)
+-    return mse(rendered_depth, factors['s'] * mono_depths + factors['t'])
+-def ComputeFeatureLoss(rays, deep_features):
+-    rendered_feat = render_features(rays)
+-    return mse(rendered_feat, deep_features)
+-def AdamStep(params, grads, lr):
+-    for p, g in zip(params, grads):
+-        p -= lr * g
++import torch
++import math
++
++def sample_rays(images, count=2048):
++    """Randomly sample pixel coordinates and construct rays."""
++    # Standard ray sampling from image grid
++    return torch.rand(count, 4)  # [x, y, dx, dy]
++
++def sample_points_along_rays(rays, num_points=128, density_fn=None):
++    """Inverse CDF sampling along rays using the provided density function."""
++    # Standard volumetric rendering sampling [G]
++    depths = torch.sort(torch.rand(num_points, 1) * 2.0)[0]  # Placeholder depth bounds
++    return torch.rand(num_points, 3), depths
++
++def compute_scheduling_factor(step, total_steps=600000, u=0.1, v=0.5):
++    """Linear decay from 1.0 to 0.0 between progress u and v."""
++    progress = step / total_steps
++    if progress <= u:
++        return 1.0
++    elif progress >= v:
++        return 0.0
++    return 1.0 - (progress - u) / (v - u)
++
++def compute_depth_loss(poses, factors, rays, mono_depths):
++    """Render depth and compare with scaled monocular depth."""
++    rendered_depth = render_depth(poses, rays)  # Standard depth projection [G]
++    return torch.mean((rendered_depth - (factors['s'] * mono_depths + factors['t']))**2)
++
++def compute_feature_loss(rays, deep_features):
++    """Render deep features and compare with DINO features."""
++    rendered_feat = render_features(rays)  # Standard feature projection [G]
++    return torch.mean((rendered_feat - deep_features)**2)
+ 
+ # Initialization
+@@ -64,48 +77,45 @@
+ nerf_fine = MLP()
+ transient_net = MLP()
+-poses = [IdentityMatrix() for _ in images]
+-depth_factors = [ScaleBias() for _ in images]
+-optimizer_nerf = Adam(params=[*nerf_coarse.parameters(), *nerf_fine.parameters()], lr=5e-4)
+-optimizer_transient = Adam(params=transient_net.parameters(), lr=5e-4)
+-optimizer_pose = Adam(params=[*poses, *depth_factors], lr=2e-3)
++poses = [torch.eye(3, 4) for _ in images]
++depth_factors = [{'s': 1.0, 't': 0.0} for _ in images]
++optimizer_nerf = torch.optim.Adam(list(nerf_coarse.parameters()) + list(nerf_fine.parameters()), lr=5e-4)
++optimizer_transient = torch.optim.Adam(transient_net.parameters(), lr=5e-4)
++optimizer_pose = torch.optim.Adam(poses + depth_factors, lr=2e-3)
+ 
+-# Training Loop
+ for step in range(600000):
+     # 1. Sample rays
+-    rays = SampleRandomPixels(images, count=2048)
++    rays = sample_rays(images, 2048)
+ 
+-    # 2. Compute scheduling factor w_uv
+-    # Linear decay from 1.0 to 0.0 between progress u=0.1 and v=0.5
+-    progress = step / 600000
+-    if progress < 0.1:
+-        w_uv = 1.0
+-    elif progress > 0.5:
+-        w_uv = 0.0
+-    else:
+-        w_uv = 1.0 - (progress - 0.1) / (0.5 - 0.1)
++    # 2. Compute scheduling factor
++    w_uv = compute_scheduling_factor(step)
+ 
+-    # 3. Forward Pass: Coarse Model
+-    coarse_samples = SamplePoints(rays, num=128, density_fn=nerf_coarse.sigma)
++    # 3. Coarse Model Pass
++    coarse_pts, coarse_depths = sample_points_along_rays(rays, 128, nerf_coarse.sigma)
+     with torch.no_grad():
+-        coarse_transient_out = transient_net(coarse_samples)
+-        alpha_tau = coarse_transient_out.alpha.detach()
+-        C_i_tau = coarse_transient_out.C.detach()
+-
+-    coarse_color = nerf_coarse.render(coarse_samples, alpha=alpha_tau, C=C_i_tau)
++        coarse_trans_out = transient_net(coarse_pts)
++        alpha_tau = coarse_trans_out.alpha.detach()
++        C_i_tau = coarse_trans_out.C.detach()
++    coarse_color = nerf_coarse.render(coarse_pts, alpha=alpha_tau, C=C_i_tau)
+     L_coarse_rgb = 0.5 * torch.mean((coarse_color - ground_truth_color)**2)
+ 
+-    # 4. Forward Pass: Fine Model
+-    fine_samples = SampleFinePoints(rays, nerf_coarse, transient_net, w_uv, num=128)
+-    fine_color = nerf_fine.render(fine_samples)
++    # 4. Fine Model Sampling
++    # Combine densities based on scheduling factor
++    combined_density = lambda x: w_uv * transient_net.sigma_i(x) + (1 - w_uv) * nerf_coarse.sigma(x)
++    fine_pts, fine_depths = sample_points_along_rays(rays, 128, combined_density)
++
++    # 5. Fine Model Pass
++    fine_color = nerf_fine.render(fine_pts)
+     L_rgb = torch.mean((fine_color - ground_truth_color)**2)
++    fine_trans_out = transient_net(fine_pts)
++    W_depth = fine_trans_out.W_depth.detach()  # Manually detached [S1, unofficial]
+ 
+-    # 5. Compute Auxiliary Losses
+-    L_depth = ComputeDepthLoss(poses, depth_factors, rays, monocular_depths)
+-    L_feat = ComputeFeatureLoss(rays, deep_features)
++    # 6. Auxiliary Losses
++    L_depth = compute_depth_loss(poses, depth_factors, rays, monocular_depths)
++    L_feat = compute_feature_loss(rays, deep_features)
+ 
+-    # 6. Total Loss
++    # 7. Total Loss
+     L = w_uv * L_rgb + (1 - w_uv) * (L_feat + 0.001 * L_depth)
+ 
+-    # 7. Backward Pass
++    # 8. Backward & Update
+     optimizer_nerf.zero_grad()
+     optimizer_transient.zero_grad()
+@@ -113,4 +123,11 @@
+ 
+     L.backward()
++
++    # Linear LR decay
++    lr_nerf = 5e-4 - (5e-4 - 5e-5) * (step / 600000)
++    lr_pose = 2e-3 - (2e-3 - 1e-3) * (step / 600000)
++    optimizer_nerf.param_groups[0]['lr'] = lr_nerf
++    optimizer_transient.param_groups[0]['lr'] = lr_nerf
++    optimizer_pose.param_groups[0]['lr'] = lr_pose
+ 
+     optimizer_nerf.step()
+@@ -125,10 +142,10 @@
+ 
+ ## Operating characteristics
+-* **Time Complexity:** Not given in the sources.
+-* **Memory Complexity:** Not given in the sources.
+-* **Strengths:** Not given in the sources.
+-* **Limitations:** Not given in the sources.
+-* **When to use:** Not given in the sources.
+-* **When not to use:** Not given in the sources.
++* **Time Complexity:** Not given in the sources [S1, unofficial].
++* **Memory Complexity:** Not given in the sources [S1, unofficial].
++* **Strengths:** Not given in the sources [S1, unofficial].
++* **Limitations:** Not given in the sources [S1, unofficial].
++* **When to use:** Not given in the sources [S1, unofficial].
++* **When not to use:** Not given in the sources [S1, unofficial].
+ 
+ ## Background

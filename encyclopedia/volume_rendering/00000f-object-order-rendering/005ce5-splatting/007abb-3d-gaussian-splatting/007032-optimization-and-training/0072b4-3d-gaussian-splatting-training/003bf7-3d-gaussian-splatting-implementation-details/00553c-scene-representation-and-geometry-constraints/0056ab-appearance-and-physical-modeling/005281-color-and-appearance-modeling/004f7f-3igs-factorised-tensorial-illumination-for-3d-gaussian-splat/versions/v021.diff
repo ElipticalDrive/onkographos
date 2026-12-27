@@ -1,0 +1,140 @@
+--- v020.md
++++ v021.md
+@@ -13,5 +13,5 @@
+     *   Scaling $S_i \in \mathbb{R}^3$ and Rotation $R_i \in \mathbb{R}^{3 \times 3}$: Used to derive covariance $\Sigma_i = R_i S_i S_i^T R_i^T$ [S1].
+     *   Diffuse Color $\mathbf{c}_{d,i} \in \mathbb{R}^3$: Constant base color [S1].
+-    *   BRDF Features $\rho_i$: Repurposed 16x3 SH coefficients from 3DGS, plus 4 additional parameters for base color and roughness [S1].
++    *   BRDF Features $\rho_i$: Repurposed 16x3 SH coefficients from 3DGS as BRDF feature channels, plus 4 additional parameters for base colour and roughness for IDE view-directional encoding [S1].
+ 2.  **Illumination Grid $\mathcal{G}_l$:**
+     *   Represented using compact factorized tensors [S1].
+@@ -63,55 +63,63 @@
+ import numpy as np
+ 
+-def concatenate(*arrays):
+-    return np.concatenate(arrays, axis=-1)
+-
+-def diag(vec):
+-    return np.diag(vec)
+-
+-def gaussian_2d_function(x, mu, sigma_inv):
+-    diff = x - mu
+-    exponent = -0.5 * np.dot(diff, np.dot(sigma_inv, diff))
+-    return np.exp(exponent)
+-
+-def sort_by_depth(gaussians, camera_params):
+-    depths = [np.dot(g.mu, camera_params.view_dir) for g in gaussians]
+-    return [g for _, g in sorted(zip(depths, gaussians), key=lambda pair: pair[0])]
+-
+ def ide_encode(view_direction):
+     # Integrated Directional Encoding applied to view direction [G]
+-    return view_direction
++    return np.asarray(view_direction, dtype=np.float32)
+ 
+ def neural_network_F(features):
+     # Feedforward network mapping features to specular color [G]
+-    return np.tanh(np.dot(features, np.random.randn(features.shape[0], 3)))
++    W1, b1 = np.random.randn(32, features.shape[-1]).astype(np.float32), np.zeros(32, dtype=np.float32)
++    W2, b2 = np.random.randn(3, 32).astype(np.float32), np.zeros(3, dtype=np.float32)
++    h = np.maximum(0, features @ W1.T + b1)
++    return np.tanh(h @ W2.T + b2)
+ 
+-def zeros(shape):
+-    return np.zeros(shape)
+-
+-def compute_illumination(grid, gaussian_mean):
+-    # Interpolate from factorized tensor grid G_l at x_i [S1]
+-    return grid.interpolate(gaussian_mean)
++def compute_illumination(grid_components, gaussian_mean):
++    # Interpolate from factorized tensor grid G_l at x_i [G]
++    # grid_components: dict with keys 'A_X', 'A_Y', 'A_Z', 'b'
++    # Returns L_i by interpolating each factor and summing per Eq. (11)
++    L = np.zeros(3, dtype=np.float32)
++    for r in range(grid_components['R_L']):
++        idx_b = 3 * r
++        A_X_interp = np.interp(gaussian_mean[0], grid_components['A_X'][r][0], grid_components['A_X'][r][1])
++        A_Y_interp = np.interp(gaussian_mean[1], grid_components['A_Y'][r][0], grid_components['A_Y'][r][1])
++        A_Z_interp = np.interp(gaussian_mean[2], grid_components['A_Z'][r][0], grid_components['A_Z'][r][1])
++        b_vec = grid_components['b'][idx_b:idx_b+3]
++        L += A_X_interp * b_vec[0] + A_Y_interp * b_vec[1] + A_Z_interp * b_vec[2]
++    return L
+ 
+ def compute_specular(brdf_features, illumination, view_direction):
+     ide_view = ide_encode(view_direction)
+-    input_features = concatenate(brdf_features, illumination, ide_view)
++    input_features = np.concatenate([brdf_features, illumination, ide_view])
+     c_s = neural_network_F(input_features)
+     return c_s
+ 
+ def render_gaussians(gaussians, camera_params, illumination_grid, H, W):
+-    image = zeros((H, W, 3))
+-    sorted_gs = sort_by_depth(gaussians, camera_params)
+-    for g in sorted_gs:
+-        Sigma = g.R @ diag(np.square(g.S)) @ g.R.T
++    image = np.zeros((H, W, 3), dtype=np.float32)
++    # Sort by camera-space depth
++    depths = np.array([np.dot(g.mu, camera_params.view_dir) for g in gaussians])
++    sorted_indices = np.argsort(depths)
++    
++    for idx in sorted_indices:
++        g = gaussians[idx]
++        Sigma = g.R @ np.diag(np.square(g.S)) @ g.R.T
+         Sigma_prime = camera_params.J @ camera_params.W @ Sigma @ camera_params.W.T @ camera_params.J.T
+         Sigma_inv = np.linalg.inv(Sigma_prime)
++        mu_prime = (camera_params.J @ camera_params.W @ np.concatenate([g.mu, 1.0]))[:2]
++        
+         L_i = compute_illumination(illumination_grid, g.mu)
+         c_s = compute_specular(g.rho, L_i, g.view_direction)
+         c = g.c_d + c_s
+-        # Evaluate 2D Gaussian splat over pixel grid
+-        coords = np.stack(np.meshgrid(np.arange(W), np.arange(H), indexing='ij'), axis=-1).astype(float)
+-        splat = np.exp(-0.5 * np.sum((coords - g.mu_prime) @ Sigma_inv * (coords - g.mu_prime), axis=-1))
+-        # Alpha blending contribution
+-        image += splat[..., np.newaxis] * g.alpha * c
++        
++        coords = np.stack(np.meshgrid(np.arange(W), np.arange(H), indexing='ij'), axis=-1).astype(np.float32)
++        diff = coords - mu_prime
++        exponent = -0.5 * np.sum(diff @ Sigma_inv * diff, axis=-1)
++        splat = np.exp(exponent)
++        
++        # Alpha blending
++        transmittance = np.ones((H, W), dtype=np.float32)
++        contribution = splat * g.alpha * c
++        image += transmittance[..., np.newaxis] * contribution
++        transmittance *= (1.0 - splat * g.alpha)
++        
+     return image
+ ```
+@@ -122,6 +130,6 @@
+ *   **Loss Weight $\lambda$:** 0.2 [S1].
+ *   **Training Iterations:** 30,000 steps [S1].
+-*   **Rank $R_L$:** Number of feature channels for the illumination tensor. Not given in the sources.
+-*   **Neural Network $\mathcal{F}$:** Architecture details (layers, activation functions) are not given in the sources.
++*   **Rank $R_L$:** Number of feature channels for the illumination tensor [S1].
++*   **Neural Network $\mathcal{F}$:** Architecture details (layers, activation functions) are not given in the sources [S1].
+ 
+ **Edge Cases and Pitfalls:**
+@@ -129,4 +137,5 @@
+ *   **Training Stability:** Specular effects can be unstable if introduced too early. The method mandates training with only diffuse color for the first 3,000 iterations [S1].
+ *   **Covariance Validity:** As with standard 3DGS, the covariance matrix must remain semi-positive definite. The method derives $\Sigma$ from learned scaling $S$ and rotation $R$ via $\Sigma = RSS^TR^T$ [S1].
++*   **Strengths:** Significantly enhances the accuracy of specular view-dependent effects in scenes with reflective surfaces. Maintains rapid training and rendering speeds [S1].
+ 
+ ## Subtopics
+@@ -144,15 +153,9 @@
+ This method decomposes a radiance field represented as 3D Gaussian splats into three independent sets of Gaussian primitives: albedo ($G_A$), shading ($G_S$), and view-dependent residual ($G_R$). It solves the problem of multi-view consistent editing of object textures by allowing users to modify albedo without altering lighting, which is difficult when intrinsic components are entangled in a single representation. Unlike prior work that optimizes a single set of Gaussians or an MLP for all intrinsic quantities, this approach uses separate layers to better capture the misaligned sharp details of each component.
+ 
+-### LE3D
+-LE3D is a method for High Dynamic Range (HDR) view synthesis from noisy RAW images that enables real-time rendering and fast training by replacing 3D Gaussian Splatting's (3DGS) spherical harmonics with a Color MLP, using Cone Scatter Initialization for Structure-from-Motion (SfM) enrichment, and applying depth distortion and near-far regularizations [S1]. It differs from its parent [3iGS](13977-3igs-factorised-tensorial-illumination-for-3d-gaussian-splat.md) by focusing specifically on RAW input handling and nighttime scene reconstruction rather than factorized tensorial illumination modeling [G].
++### [LE3D](21732-le3d.md)
++LE3D is a method for High Dynamic Range (HDR) view synthesis from noisy RAW images that enables real-time rendering and fast training by replacing 3D Gaussian Splatting's (3DGS) spherical harmonics with a Color MLP, using Cone Scatter Initialization for Structure-from-Motion (SfM) enrichment, and applying depth distortion and near-far regularizations. It differs from its parent [3iGS](13977-3igs-factorised-tensorial-illumination-for-3d-gaussian-splat.md) by focusing specifically on RAW input handling and nighttime scene reconstruction rather than factorized tensorial illumination modeling.
+ 
+ ### [Normal-GS](24577-normal-gs.md)
+-A rendering strategy that integrates surface normals into both backward and forward passes of 3DGS by re-parameterizing color into diffuse and specular components, using Integrated Directional Illumination Vectors (IDIV) for diffuse shading and Integrated Directional Encoding (IDE) for specular effects.
+-
+-### GLO appearance modelling
+-An appearance modelling technique that improves reconstruction quality when used with distractor suppression methods [S2]. GLO appearance modelling is defined by equation (12) in the source text [S2].
+-
+-### Shared Representation Finetuning
+-A finetuning step where a shared template representation is optimized using gradients flowing from multiple instances, allowing shared geometry but individual appearance parameters to handle multi-illumination conditions [S3]. Optimize shared representation: Train a shared representation for all instances using common geometry but individual appearance parameters [S3]. Each instance is seen from different viewpoints in input images during optimization [S3]. Gradients flow from each instance to the template via rendering loss [S3]. Appearance variation is represented with spherical harmonics offsets, as lighting variations between instances in the same scene are less severe than global illumination changes [S3].
++Normal-GS is a rendering strategy for 3D Gaussian Splatting (3DGS) that integrates surface normals into both the forward and backward passes of the rendering pipeline to simultaneously enhance image quality and enable accurate surface normal estimation. It addresses the fundamental disconnect in standard 3DGS where normal vectors do not influence the alpha-blended color query. By re-parameterizing color into diffuse and specular components using Integrated Directional Illumination Vectors (IDIV) and Integrated Directional Encoding (IDE), it differs from methods that rely on a single global environment map.
+ 
+ ## Operating characteristics

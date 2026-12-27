@@ -1,0 +1,298 @@
+My journey of developing a current-gen 3D game engine with Metal-cpp and Vulkan - Add ReSTIR denoising for stochastic ray-traced shadows by painfulexistence · Pull Request #68 · painfulexistence/project-vapor
+
+Add ReSTIR denoising for stochastic ray-traced shadows by painfulexistence · Pull Request #68 · painfulexistence/project-vapor · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+painfulexistence
+commented
+Jul 16, 2026
+Copy link
+Copy Markdown
+Owner
+Summary
+Implements ReSTIR (Reservoir Spatio-Temporal Importance Resampling) denoising for the stochastic ray-traced point/rect/spot light shadows, reducing noise while maintaining visual quality with a budget of only 1 ray per light domain per pixel (vs. 4 in the legacy kernel).
+Key Changes
+New shader: restir_shadow_common.metal — Shared types and helpers for ReSTIR passes:
+ShadowReservoirSet struct (32 B/pixel) storing per-domain weighted reservoirs with temporal validation data
+RestirShadowParams struct (80 B) for kernel configuration
+Packing/unpacking utilities for light indices, quad UV coordinates, and octahedral-encoded surface normals
+Weighted reservoir sampling (WRS) implementation matching Bitterli et al. 2020
+Target function implementations (unshadowed light contributions) for point/rect/spot lights
+New shader: 3d_restir_shadow_temporal.metal — Pass 1 of the ReSTIR pipeline:
+Generates fresh light candidates via uniform sampling with RIS weighting
+Performs temporal reuse by reprojecting and merging the previous frame's reservoir under M clamping
+Validates reuse via depth and normal gates to prevent bleeding across disocclusions
+Outputs scratch reservoirs for spatial reuse
+New shader: 3d_restir_shadow_resolve.metal — Pass 2 of the ReSTIR pipeline:
+Performs spatial reuse by merging geometry-compatible neighbor reservoirs
+Traces a single visibility ray per light domain for the merged winner
+Writes binary visibility (R/G/B for point/rect/spot) to the shadow target
+Stores post-spatial reservoirs as next frame's temporal history
+Includes debug visualization modes (tile heatmap, winner ID, reservoir confidence)
+Renderer changes (renderer.cpp):
+Added restirShadowPass() method implementing the two-kernel compute pipeline
+Dynamic reservoir buffer allocation (32 B/pixel × 2) only while ReSTIR is active
+Automatic cleanup when the feature is disabled or swapchain resizes
+History validation tracking frame contiguity to detect skipped frames
+Fallback to legacy stochastic kernel if ReSTIR compilation fails or allocation fails
+Added pointShadowWritten and pointShadowHistoryWritten flags to prevent accumulating undefined memory into the temporal history
+Renderer header changes (renderer.hpp):
+Added pipeline handles for temporal and resolve kernels
+Added shader handles for ReSTIR kernels
+Added configuration parameters: restirShadowsEnabled, candidate counts per domain, M clamps, spatial tap count, spatial radius, depth/normal tolerances
+Added reservoir buffer handles and history validation state
+Common shader updates (3d_common.metal):
+Added randomNext() — stateful PCG-based RNG for arbitrary-length sequences
+Added luminance709() — Rec.709 luma calculation for light contribution weighting
+Feature defaults:
+Stochastic shadows now default to ON (previously OFF) since ReSTIR keeps noise manageable
+ReSTIR denoising defaults to ON
+Graceful fallback to legacy kernel if ReSTIR unavailable
+Implementation Details
+Memory efficiency: Reservoirs only allocate when needed; freed immediately when feature stops running to avoid pinning 28–530 MB depending on resolution
+Ray budget: 1 ray/pixel/domain (3 max) vs. 4 in legacy kernel, with better quality via importance resampling
+Temporal stability: M clamping bounds history influence (~1/(clamp+1) per frame) to prevent winner lock-in while preserving temporal coherence
+Reuse validation: Depth and normal gates prevent bleeding across geometry boundaries; normal is stored in the reservoir itself to avoid extra texture fetches
+**Graceful
+https://claude.ai/code/session_01DSLiWstFPDj4aFPQqpncYU
+claude
+added 7 commits
+July 16, 2026 11:17
+feat: ReSTIR denoising for stochastic RT shadows
+…
+55841ef
+```
+Replace the uniform light picks in the stochastic shadow pass with
+per-pixel weighted reservoir sampling (ReSTIR) on the RHI renderer:
+
+- restir_shadow_common.metal: reservoir set (32 B/pixel), per-domain
+  target PDFs matching the PBR analytic attenuation, WRS update/merge
+- 3d_restir_shadow_temporal.metal: fresh RIS candidates (point/rect/spot,
+  no rays) + velocity-reprojected temporal reuse with M clamp and
+  view-depth disocclusion guard
+- 3d_restir_shadow_resolve.metal: rotated-poisson spatial reuse with
+  depth/normal gates + ONE visibility ray per light domain for the
+  merged winner; post-spatial reservoirs feed next frame's history
+
+The winner's visibility estimates the contribution-weighted shadow
+factor per domain (R point / G rect / B spot), so the existing temporal
+accumulator converges to stable penumbras instead of averaging uniform
+picks. Ray budget drops from <=4 to <=3 per pixel; reservoirs allocate
+lazily (2x 32 B/pixel) only while the feature runs. Legacy kernel stays
+as the ReSTIR-off fallback, native Metal renderer untouched.
+
+Panel: ReSTIR toggle + candidates/taps/radius/M-clamp tunables, new
+winner-id and reservoir-confidence debug views.
+
+Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DSLiWstFPDj4aFPQqpncYU
+```
+fix: harden ReSTIR shadow pass from adversarial review findings
+…
+e4b0d57
+```
+Correctness:
+- Drop the nested #include in restir_shadow_common.metal: kernels compile
+  from path-less source strings, so only top-level quoted includes resolve
+  against the CWD — the nested form would fail shader compilation at init.
+  Kernels now include 3d_common.metal explicitly (gibs_common convention),
+  and the two ReSTIR pipelines compile under a try/catch so a failure falls
+  back to the legacy kernel instead of killing renderer init.
+- restirRectPdf now multiplies in the quad area: a uniform quad pdf is
+  1/area, so without it the reservoir mis-weighted selection across rect
+  lights of different sizes (a large occluded panel vs a small lit strip
+  converged to the wrong G-channel factor).
+- Seed RNG and history contiguity from frameNumber, not frameCounter — the
+  latter only increments inside lightScatteringPass and freezes the noise
+  sequence when god rays are off.
+- Temporal reuse now has the same normal gate as the spatial pass; the
+  surface normal rides in rectM's spare high half (8+8-bit octahedral), so
+  the spatial taps also stop re-reading the normal texture.
+- History validity is derived from frame contiguity (pass ran last frame)
+  instead of scattered ImGui invalidations, covering TLAS-invalid frames,
+  graph edits, and resizes; isfinite() guards at every reservoir ingestion
+  point stop never-written buffers (occluded-window frames) from feeding
+  NaNs back through the W chain.
+- Spot domain gets its own M clamp anchored to spotCandidates (was sharing
+  the point-anchored value: 2x the advertised history, and the point-domain
+  slider silently changed spot lag).
+- Clamp the tile lookup so the top pixel row stops reading the never-written
+  cluster row at gridY (legacy kernel quirk, not replicated).
+
+Efficiency/cleanup:
+- Free the reservoir buffers (2x 32 B/pixel) the frame ReSTIR stops running;
+  correct the memory numbers in comments and derive the panel readout from
+  the swapchain size.
+- Debug views (winner id / confidence) return before the visibility traces
+  instead of discarding up to 3 rays/pixel, and the panel discloses that
+  they replace the shadow factors like the heatmap does.
+- Hoist the stateful PCG step and Rec.709 luminance into 3d_common.metal
+  (third/sixth copies otherwise); share reservoir packing and surface
+  reconstruction between the kernels via restirPackSet/restirReconstructSurface.
+- Single-light domains skip redundant RIS candidates; drop the dead W/H
+  resize tracking and the unreachable rect/spot std::max guards; default
+  point M clamp 20x -> 8x so winner refresh stays inside the accumulator's
+  EMA window (multi-light penumbra popping tradeoff, documented).
+- features.html freshness stamp updated with the new feature row.
+
+Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DSLiWstFPDj4aFPQqpncYU
+```
+feat: enable stochastic shadows (All shadows) by default on Metal+RT
+…
+832f073
+```
+Default stochasticShadowsEnabled to true, matching the native renderer
+(which always runs StochasticPointShadowPass when RT is supported) now
+that ReSTIR keeps the noise down.
+
+Default-on exposes startup paths the opt-in flow never hit, so make the
+chain's dataflow explicit instead of leaning on the checkbox:
+- pointShadowTemporalPass only accumulates frames the stochastic pass
+  actually wrote (pointShadowWritten) — covers non-RT devices, missing
+  pipelines, and the frames before the TLAS is built, where the EMA
+  would otherwise fold undefined texture memory into the history.
+- The PBR pass only binds pointShadowHistoryRT once the accumulator has
+  written it at least once (pointShadowHistoryWritten) and the device
+  has RT; the neutral-white placeholder stays bound otherwise. Both
+  flags reset with the render targets on resize.
+
+Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DSLiWstFPDj4aFPQqpncYU
+```
+fix: stop temporally reusing the rect quad point — re-jitter every frame
+…
+df11dfe
+```
+The rect reservoir stored (light, quad UV) and temporally reused both, so
+in a penumbra each pixel's traced visibility froze at 0 or 1 for the whole
+reservoir dwell: per-pixel-stable but spatially random patch noise the
+temporal accumulator cannot average (it only sees a constant). This is why
+rect-area shadows stayed visibly noisy while point/spot converged.
+
+A rect penumbra is fractional quad coverage, so the visibility sample must
+stay decorrelated frame to frame:
+- Reservoirs now select the LIGHT only (rectData = idx|M, same layout as
+  point/spot); p-hat for a rect light is evaluated at a fresh random quad
+  point per draw — a stochastic estimate of the light's integral that only
+  jitters selection weights, never biases the output.
+- The freed word now carries just the oct-encoded normal (packedNormal).
+- The resolve pass traces TWO independently jittered quad points on the
+  rect winner and averages them (fresh every frame), halving penumbra
+  variance; worst case is 4 rays/pixel, the legacy kernel's cap.
+- rectMClamp now governs selection stability only, so its default aligns
+  with the point domain (8x).
+
+Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DSLiWstFPDj4aFPQqpncYU
+```
+fix: settle the rect penumbra — stratified quad sampling + edge-aware…
+…
+2254153
+```
+… denoise
+
+Winner selection was already stable (confirmed via the winner-id/confidence
+debug views); the residual rect noise was the visibility estimate itself:
+
+1. An EMA accumulator has a variance floor of alpha/(2-alpha) for stationary
+   noisy input — with alpha 0.15 and 2 random Bernoulli taps at a
+   half-covered penumbra that's a permanent ~±0.10 shimmer no number of
+   frames removes. The rect quad walk is now stratified instead of random:
+   static per-pixel Cranley-Patterson rotation + R2 (plastic constant)
+   low-discrepancy walk over the frame index, second tap antithetic. Frames
+   inside the EMA window now cover the quad evenly, so the accumulated mean
+   converges on the true coverage fraction.
+
+2. The point-shadow chain was missing the final stage of the stochastic-RT
+   skeleton (VISION: 'temporal accumulation, edge-aware spatial filtering')
+   — binary point visibility never needed it, fractional rect coverage does.
+   New 3d_point_shadow_denoise.metal: 5x5 cross-bilateral filter (normal
+   cone + tangent-plane distance stops, mirroring 3d_ao_denoise) that runs
+   after the history swap and writes the scratch target the PBR now samples.
+   History feedback stays unfiltered, so the blur never compounds — the same
+   accumulate-raw / display-filtered layering as the AO chain.
+
+Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DSLiWstFPDj4aFPQqpncYU
+```
+fix: variance-floor the shadow accumulator clamp — the actual converg…
+…
+e671e7f
+```
+…ence blocker
+
+The temporal accumulator clamps history into the CURRENT frame's 3x3
+mean +- 1.5 stddev. For binary point visibility that window is always
+sane, but a rect penumbra converges on a FRACTION, and its per-frame
+input is 3-valued {0, 0.5, 1}: at a ~10%-coverage fringe roughly 15% of
+frames draw an all-zero 3x3 window, where stddev collapses to 0 and the
+clamp resets the accumulated 0.1 to exactly 0. The reset-and-reclimb
+sawtooth is crawling noise that no amount of accumulation, sampling
+stratification, or spatial filtering downstream can remove — which is
+why the penumbra never settled. (The legacy path had the same flaw;
+binary visibility just never expressed it.)
+
+stddev now floors at 0.15: small accumulated fractions survive unlucky
+uniform frames, while real signal changes still exceed the floor within
+a frame or two, keeping the clamp's ghosting rejection.
+
+Also adds a live chain-status line to the panel (restir/legacy >
+accumulate > denoise/raw) so a silently skipped stage is visible
+instead of masquerading as unexplained noise.
+
+Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DSLiWstFPDj4aFPQqpncYU
+```
+fix: motion-fade the variance floor (rotation ghosting); default back…
+…
+c529ead
+```
+… to Directional only
+
+The variance floor that lets accumulated penumbra fractions survive
+uniform frames is also slack the clamp no longer reclaims during
+reprojection — under camera rotation that reads as ghost trails on the
+stochastic shadows. Fade the floor with per-pixel reprojected motion
+(gone by ~2 px/frame): static pixels keep full convergence, moving ones
+get the tight anti-ghost clamp back.
+
+Also revert stochasticShadowsEnabled to default OFF ('Directional
+only'): Vulkan has no equivalent path yet, so the default keeps both
+backends' output aligned and 'All shadows' stays a panel opt-in. The
+default-on dataflow guards (pointShadowWritten/HistoryWritten) remain —
+they are what makes the mid-session opt-in start cleanly.
+
+Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DSLiWstFPDj4aFPQqpncYU
+```
+Hide details
+View details
+painfulexistence
+merged commit f193a36
+into
+main
+Jul 17, 2026
+7 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+painfulexistence
+deleted the
+claude/restir-denoising-shadow-f24pij
+branch
+July 17, 2026 01:35
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+2 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

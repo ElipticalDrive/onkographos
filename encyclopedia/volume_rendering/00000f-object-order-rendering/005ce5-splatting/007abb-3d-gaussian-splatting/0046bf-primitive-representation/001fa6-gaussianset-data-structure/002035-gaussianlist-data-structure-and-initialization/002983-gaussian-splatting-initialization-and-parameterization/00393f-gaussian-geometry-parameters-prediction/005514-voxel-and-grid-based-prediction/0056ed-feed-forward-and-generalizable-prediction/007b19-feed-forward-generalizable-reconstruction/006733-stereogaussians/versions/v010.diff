@@ -1,0 +1,548 @@
+--- v009.md
++++ v010.md
+@@ -1,70 +1,66 @@
+ # StereoGaussians
+ 
+-Also called: StereoGaussians: Feed-Forward 3D Gaussian Splatting from Stereo Images
+ 
+ ## Overview
+-StereoGaussians is a feed-forward method that predicts a metric 3D Gaussian Splatting (3DGS) representation from a single calibrated stereo pair, enabling nearby-view extrapolation without per-scene optimization [S1, unofficial]. It differs from its siblings by explicitly transferring frozen stereo features into Gaussian attribute prediction using a two-layer structure and an expanded image canvas to handle disoccluded and outside-field-of-view content, whereas methods like [AnySplat Pipeline](12847-anysplat-pipeline.md) or [Splatt3R](16423-splatt3r.md) may rely on different feature aggregation or single-layer assumptions, and [LVSM](16423-splatt3r.md) synthesizes images without explicit Gaussians [S1, unofficial].
++StereoGaussians is a feed-forward method that predicts a metric 3D Gaussian Splatting (3DGS) representation from a single calibrated stereo pair, enabling nearby-view extrapolation without per-scene optimization [S1, unofficial]. It differs from its siblings by freezing a pretrained stereo encoder to extract geometric anchors and features, then using a trainable predictor to generate two Gaussian layers on an expanded image canvas, specifically addressing disocclusion and outside-field-of-view content [S1, unofficial]. Unlike methods that synthesize images directly (e.g., LVSM) or refine inverse depth through a composer (e.g., SHARP), StereoGaussians produces explicit Gaussian primitives with fixed front-layer stereo depth and bounded image-plane offsets [S1, unofficial].
+ 
+ ## How it works
+ **Inputs and Outputs:**
+ *   **Inputs:** A calibrated rectified stereo pair $(I_L, I_R)$, camera intrinsics $K$ (focal lengths $f_x, f_y$, principal point $c_x, c_y$), and baseline $B$.
+-*   **Outputs:** A set of $N$ Gaussians $G = \{(x_i, s_i, q_i, \alpha_i, c_i)\}$ in the left-camera frame, where $x_i$ is position, $s_i$ is scale, $q_i$ is rotation, $\alpha_i$ is opacity, and $c_i$ is color.
++*   **Outputs:** A set of $N$ Gaussians $\mathcal{G} = \{(x_i, s_i, q_i, \alpha_i, c_i)\}$ in the left-camera frame, where $x_i$ is position, $s_i$ is scale, $q_i$ is rotation (quaternion), $\alpha_i$ is opacity, and $c_i$ is color (Spherical Harmonics coefficients) [S1, unofficial].
+ 
+ **Data Structures:**
+-*   **Stereo Features:** Multiscale features $\{F_s\}$, disparity map $d$, and context/recurrent features from the frozen encoder.
+-*   **Descriptor:** A dense full-resolution tensor $\Phi \in \mathbb{R}^{C \times H \times W}$ (typically $C=128$).
+-*   **Canvas:** Extended inputs $\tilde{I}_L, \tilde{z}, \tilde{\Phi}$ of size $(H+2P) \times (W+2P)$, where $P$ is padding (default 16).
+-*   **Gaussian Attributes:** Predicted as residuals. Each layer outputs 37 channels: 1 opacity, 2 image-plane offsets, 3 scale, 4 quaternion, 27 degree-2 spherical harmonic (SH) coefficients. A separate branch outputs a scalar back-layer depth offset.
++*   **Stereo Features:** Multiscale features $\{F_s\}$, disparity map $d$, and context/recurrent features from the frozen encoder [S1, unofficial].
++*   **Descriptor:** A dense full-resolution descriptor $\Phi \in \mathbb{R}^{C \times H \times W}$ (typically $C=128$) [S1, unofficial].
++*   **Gaussian Attributes:**
++    *   Front layer: Opacity (1), image-plane offset (2), scale (3), quaternion (4), degree-2 SH coefficients (27). Total 37 channels [S1, unofficial].
++    *   Back layer: Same 37 channels [S1, unofficial].
++    *   Back-layer depth offset: 1 scalar channel [S1, unofficial].
+ 
+ **Steps:**
+ 
+ 1.  **Stereo Feature Extraction:**
+-    Encode the stereo inputs using a frozen pretrained stereo encoder (e.g., FoundationStereo) to obtain a left-reference disparity map $d$ and aligned multiscale features $\{F_s\}$ [S1, unofficial].
+-    *   Input RGB is rescaled from $[0, 1]$ to $[0, 255]$ and normalized with ImageNet statistics [S1, unofficial].
++    Pass the left image $I_L$ through a frozen pretrained stereo encoder (e.g., FoundationStereo) to obtain a disparity map $d$, multiscale features $\{F_s\}$, and other aligned features [S1, unofficial]. Compute metric depth $z(p)$ for each pixel $p=(u,v)$:
++    $$ z(p) = \text{clip}\left( \frac{f_x B}{d(p)}, z_{\min}, z_{\max} \right) $$
++    where $f_x$ is the horizontal focal length in pixels, $B$ is the baseline, and $z_{\min}, z_{\max}$ are clipping bounds [S1, unofficial].
+ 
+ 2.  **Descriptor Generation:**
+-    Compute the dense descriptor $\Phi$ by concatenating stereo features with resized reference RGB and depth at each scale $s$, then passing through a DPT-style decoder $D$:
+-    $$ \Phi = D \left[ \{F_s, \downarrow_s I_L, \downarrow_s z\}_s \right] \in \mathbb{R}^{C \times H \times W} $$
+-    where $[ \cdot, \cdot ]$ denotes channel concatenation and $\downarrow_s$ resizes inputs to feature scale $s$ (e.g., $s=4$ implies $H/4 \times W/4$ resolution) [S1, unofficial].
+-    *   Resizing: RGB is resized bilinearly; depth is resized by nearest-neighbor interpolation [S1, unofficial].
+-    *   Decoder: At each scale, features are projected to 128 channels via $1 \times 1$ convolution, group normalization, and GELU. Residual convolution units and coarse-to-fine fusion yield the final descriptor [S1, unofficial].
++    For each feature scale $s$, resize the left image $I_L$ bilinearly ($\downarrow_s I_L$) and the depth $z$ by nearest-neighbor interpolation ($\downarrow_s z$). Concatenate the encoder features $F_s$ with these resized inputs:
++    $$ \text{Input}_s = [F_s, \downarrow_s I_L, \downarrow_s z] $$
++    Pass these through a DPT-style decoder $D$ (consisting of 1x1 convolutions, group normalization, GELU, residual convolution units, and coarse-to-fine fusion) to produce the dense descriptor $\Phi \in \mathbb{R}^{C \times H \times W}$ at original resolution [S1, unofficial].
+ 
+ 3.  **Canvas Extension:**
+-    Extend the reference RGB $I_L$, processed depth $z$, and descriptor $\Phi$ by edge-replication padding $P$ on each side to size $(H + 2P) \times (W + 2P)$ [S1, unofficial].
+-    *   Update canvas intrinsics: Focal lengths remain unchanged. Principal point shifts to $\tilde{c}_x = c_x + P$, $\tilde{c}_y = c_y + P$ [S1, unofficial].
+-    *   This allows rays to be defined outside the original field of view [S1, unofficial].
++    Extend the reference RGB $I_L$, processed depth $z$, and descriptor $\Phi$ by edge-replication padding $P$ (default 16 pixels) on all sides. The new size is $(H+2P) \times (W+2P)$ [S1, unofficial].
++    Update the canvas intrinsics $\tilde{K}$:
++    $$ \tilde{c}_x = c_x + P, \quad \tilde{c}_y = c_y + P $$
++    Focal lengths $\tilde{f}_x, \tilde{f}_y$ remain unchanged [S1, unofficial]. Let the extended inputs be $\tilde{I}_L, \tilde{z}, \tilde{\Phi}$ [S1, unofficial].
+ 
+ 4.  **Predictor Forward Pass:**
+-    Pass the extended inputs $\tilde{I}_L, \tilde{z}, \tilde{\Phi}$ through a convolutional predictor $H$ to obtain attribute residuals:
+-    $$ (\theta_{\text{front}}, \theta_{\text{back}}, \Delta z) = H([\tilde{I}_L, \tilde{z}, \tilde{\Phi}]) $$
+-    *   **Regressor:** A shared regressor with two $3 \times 3$ convolutions and intermediate GELU maps inputs to a 128-channel tensor $h$ [S1, unofficial].
+-    *   **Output Branches:** Each branch processes $[h, \tilde{I}_L, \tilde{\Phi}]$ using a $3 \times 3$ convolution, group normalization, GELU, and a final $3 \times 3$ convolution [S1, unofficial].
+-    *   Front and back branches output 37 channels each. A separate branch outputs the scalar $\Delta z$ [S1, unofficial].
+-
+-5.  **Geometry Anchor (Metric Depth):**
+-    Compute metric depth $z(p)$ for pixel $p=(u,v)$ using calibrated disparity $d(p)$:
+-    $$ z(p) = \text{clip}\left( \frac{f_x B}{d(p)}, z_{\min}, z_{\max} \right) $$
+-    where $f_x$ is the horizontal focal length in pixels [S1, unofficial].
+-
+-6.  **Gaussian Layer Construction:**
+-    **Front Layer:**
+-    *   Depth: $z_{\text{front}}(p) = \tilde{z}(p)$ [S1, unofficial].
+-    *   Center: Predicted image-plane offsets $(\delta_{u,\ell}, \delta_{v,\ell}) = \sigma(o_\ell) - 1/2$, bounded to half a canvas pixel. Center is calculated as:
++    Pass the extended inputs through a convolutional predictor $H$. A shared regressor with two 3x3 convolutions and intermediate GELU maps $[\tilde{I}_L, \tilde{z}, \tilde{\Phi}]$ to a 128-channel tensor $h$. Three output branches process $[h, \tilde{I}_L, \tilde{\Phi}]$ (3x3 conv, group norm, GELU, final 3x3 conv) to produce:
++    *   $\theta_{\text{front}}$: 37 channels for front layer attributes.
++    *   $\theta_{\text{back}}$: 37 channels for back layer attributes.
++    *   $\Delta z$: 1 scalar channel for back-layer depth offset [S1, unofficial].
++
++5.  **Gaussian Center Calculation:**
++    For each canvas pixel $p=(u,v)$:
++    *   **Front Layer:** Depth $z_{\text{front}}(p) = \tilde{z}(p)$. Predict image-plane offsets $(\delta_{u,\text{front}}, \delta_{v,\text{front}}) = \sigma(o_{\text{front}}) - 0.5$, where $o_{\text{front}}$ is the first 2 channels of $\theta_{\text{front}}$ and $\sigma$ is the sigmoid function. These offsets are bounded to half a canvas pixel. The center is:
+         $$ x_{\text{front}}(p) = z_{\text{front}}(p) \tilde{K}^{-1} [u + \delta_{u,\text{front}}, v + \delta_{v,\text{front}}, 1]^\top $$
+-        where $\tilde{K}$ is the extended canvas intrinsic matrix [S1, unofficial].
+-    *   Scale: Isotropic base scale $s_{0,\text{front}} = \kappa z_{\text{front}} / (f_x f_y)$ [S1, unofficial].
+-    *   Attributes: Residuals $\theta_{\text{front}}$ are applied as bounded multiplicative scale updates, additive quaternion updates, and opacity updates in logit space, around a reference-image DC base with degree-2 SH residuals [S1, unofficial].
+-
+-    **Back Layer:**
+-    *   Depth: Local maximum of extended depth in a $9 \times 9$ neighborhood $N_9(p)$ plus a learned positive offset:
+-        $$ z_{\text{back}}(p) = \max_{q \in N_9(p)} \tilde{z}(q) + \text{softplus}(\Delta z(p)) $$
+-        [S1, unofficial].
+-    *   Center: Calculated similarly to the front layer using $z_{\text{back}}$ and its own offsets [S1, unofficial].
+-    *   Scale: $s_{0,\text{back}} = \kappa z_{\text{back}} / (f_x f_y)$ [S1, unofficial].
+-    *   Attributes: Residuals $\theta_{\text{back}}$ applied similarly to the front layer [S1, unofficial].
+-    *   Opacity: Unmasked (no edge mask restricting the back layer) [S1, unofficial].
+-
+-7.  **Rendering:**
+-    Concatenate front and back layers. Render target views using both layers. Learned attributes and visibility determine contributions [S1, unofficial].
++    *   **Back Layer:** Compute depth as the local maximum in a 9x9 neighborhood $\mathcal{N}_9(p)$ plus a learned positive offset:
++        $$ z_{\text{back}}(p) = \max_{q \in \mathcal{N}_9(p)} \tilde{z}(q) + \text{softplus}(\Delta z(p)) $$
++        Predict offsets $(\delta_{u,\text{back}}, \delta_{v,\text{back}})$ similarly. The center is:
++        $$ x_{\text{back}}(p) = z_{\text{back}}(p) \tilde{K}^{-1} [u + \delta_{u,\text{back}}, v + \delta_{v,\text{back}}, 1]^\top $$
++    [S1, unofficial]
++
++6.  **Gaussian Attribute Composition:**
++    Define isotropic base scale $s_{0,\ell} = \kappa z_\ell / (f_x f_y)$ for layer $\ell \in \{\text{front}, \text{back}\}$, where $\kappa$ is a constant [S1, unofficial].
++    *   **Scale:** Apply bounded multiplicative updates to $s_{0,\ell}$ using the 3 scale channels from $\theta_\ell$.
++    *   **Rotation:** Apply additive quaternion updates to a base rotation (identity or aligned with view ray) using the 4 quaternion channels from $\theta_\ell$.
++    *   **Opacity:** Apply updates in logit space using the 1 opacity channel from $\theta_\ell$.
++    *   **Color:** Use the reference image color as the DC base and apply degree-2 Spherical Harmonic (SH) residuals from the 27 SH channels in $\theta_\ell$ [S1, unofficial].
++
++7.  **Rendering and Training:**
++    Concatenate front and back Gaussians. Render target views using differentiable Gaussian rasterization. The back layer is not masked; visibility is determined by learned attributes and depth sorting. Minimize the loss:
++    $$ \mathcal{L} = \text{MSE}(I_T, \hat{I}_T) + 0.05 \cdot \text{LPIPS}_{\text{VGG}}(I_T, \hat{I}_T) $$
++    where $I_T$ is the target image and $\hat{I}_T$ is the rendered prediction [S1, unofficial].
+ 
+ **Pseudocode:**
+@@ -75,244 +71,197 @@
+ import torch.nn.functional as F
+ 
+-class StereoGaussians:
+-    def __init__(self, encoder, decoder, predictor, padding=16):
+-        self.encoder = encoder # Frozen
+-        self.decoder = decoder # Trainable
+-        self.predictor = predictor # Trainable
+-        self.padding = padding
+-        self.kappa = 1.0 # Constant for metric scale
+-
+-    def forward(self, I_L, I_R, K, B, z_min=0.1, z_max=100.0):
+-        # 1. Stereo Feature Extraction
+-        # Encoder returns disparity d and multiscale features {F_s}
+-        d, F_s = self.encoder(I_L, I_R)
+-        
+-        # 2. Descriptor Generation
+-        # Resize RGB and Depth for each scale
+-        # Note: z is derived from d. In practice, z might be pre-computed or computed here.
+-        # Assuming z is available or computed from d.
+-        # For simplicity, assume we have a function to get z from d and K, B
+-        z = self.disparity_to_depth(d, K, B, z_min, z_max)
+-        
+-        descriptor_features = []
+-        for s, F in F_s:
+-            # Resize I_L and z to scale s
+-            I_L_s = F.interpolate(I_L, scale_factor=1/s, mode='bilinear', align_corners=False)
+-            z_s = F.interpolate(z.unsqueeze(1), scale_factor=1/s, mode='nearest').squeeze(1)
+-            # Concatenate and project
+-            # Decoder handles the projection to 128 channels and fusion
+-            descriptor_features.append((F, I_L_s, z_s))
+-            
+-        Phi = self.decoder(descriptor_features) # Output: [C, H, W]
+-        
+-        # 3. Canvas Extension
+-        P = self.padding
+-        I_L_ext = F.pad(I_L, (P, P, P, P), mode='replicate')
+-        z_ext = F.pad(z, (P, P, P, P), mode='replicate')
+-        Phi_ext = F.pad(Phi, (P, P, P, P), mode='replicate')
+-        
+-        # Update intrinsics for canvas
+-        # cx_new = cx + P, cy_new = cy + P
+-        # fx, fy unchanged
+-        K_ext = K.clone()
+-        K_ext[:, 2] += P # Assuming K is [fx, 0, cx; 0, fy, cy; 0, 0, 1]
+-        
+-        # 4. Predictor Forward Pass
+-        # Concatenate inputs for predictor
+-        # Predictor expects [I_L_ext, z_ext, Phi_ext]
+-        pred_input = torch.cat([I_L_ext, z_ext.unsqueeze(1), Phi_ext], dim=1)
+-        
+-        # H outputs theta_front, theta_back, delta_z
+-        theta_front, theta_back, delta_z = self.predictor(pred_input)
+-        
+-        # 5. Gaussian Construction
+-        H_ext, W_ext = I_L_ext.shape[2], I_L_ext.shape[3]
+-        
+-        # Front Layer
+-        z_front = z_ext
+-        # Offsets: theta_front contains [opacity, offsets, scale, quat, SH]
+-        # Assuming specific channel ordering as per notes:
+-        # 1 opacity, 2 offsets, 3 scale, 4 quat, 27 SH
+-        offsets_front = theta_front[:, 1:3, :, :] # [B, 2, H, W]
+-        # Apply sigmoid and shift: sigma(o) - 1/2
+-        offsets_front = torch.sigmoid(offsets_front) - 0.5
+-        # Bound to half canvas pixel? The note says "bounded to half a canvas pixel per axis".
+-        # This might be a clamp or inherent in the sigmoid range if scaled.
+-        # Assuming the output is already in the correct range or clamped.
+-        
+-        # Center calculation
+-        # x = z * K^{-1} * [u + du, v + dv, 1]
+-        # We need to generate grid coordinates for the extended canvas
+-        u, v = torch.meshgrid(torch.arange(W_ext), torch.arange(H_ext), indexing='ij')
+-        u = u.float().to(I_L_ext.device)
+-        v = v.float().to(I_L_ext.device)
+-        
+-        # Normalize to camera coordinates
+-        # x_cam = (u - cx) / fx, y_cam = (v - cy) / fy
+-        # But the formula uses K^{-1} [u+du, v+dv, 1]
+-        # Let's construct the ray direction
+-        # Note: The formula x_l(p) = z_l(p) K^{-1} [u + du, v + dv, 1]^T
+-        # This implies u, v are pixel coordinates.
+-        
+-        # Construct homogeneous coordinates
+-        ones = torch.ones_like(u)
+-        uvh = torch.stack([u + offsets_front[:, 0, :, :], v + offsets_front[:, 1, :, :], ones], dim=1) # [B, 3, H, W]
+-        
+-        # Apply K_ext^{-1}
+-        # K_ext is [fx, 0, cx; 0, fy, cy; 0, 0, 1]
+-        # K^{-1} [u, v, 1] = [(u-cx)/fx, (v-cy)/fy, 1]
+-        # So x_cam = (u + du - cx) / fx
+-        # y_cam = (v + dv - cy) / fy
+-        
+-        fx = K_ext[:, 0, 0].view(-1, 1, 1, 1)
+-        fy = K_ext[:, 1, 1].view(-1, 1, 1, 1)
+-        cx = K_ext[:, 0, 2].view(-1, 1, 1, 1)
+-        cy = K_ext[:, 1, 2].view(-1, 1, 1, 1)
+-        
+-        x_cam_front = (u + offsets_front[:, 0, :, :] - cx) / fx
+-        y_cam_front = (v + offsets_front[:, 1, :, :] - cy) / fy
+-        
+-        # Position
+-        x_front = z_front * x_cam_front
+-        y_front = z_front * y_cam_front
+-        z_pos_front = z_front
+-        
+-        # Scale
+-        # s0 = kappa * z / (fx * fy)
+-        s0_front = self.kappa * z_front / (fx * fy)
+-        # Apply residual scale from theta_front
+-        # theta_front[:, 3:6] are scale residuals
+-        scale_res_front = theta_front[:, 3:6, :, :]
+-        # Multiplicative update
+-        s_front = s0_front * (1 + scale_res_front) # Assuming 3 channels for scale (x,y,z) or isotropic?
+-        # Note says "isotropic base scale" but output has 3 scale channels.
+-        # Likely s0 is broadcast or applied to all 3, or only one is used.
+-        # Given "isotropic", likely s_x = s_y = s_z = s0 * exp(res) or similar.
+-        # Let's assume standard 3DGS scale parameterization (log scale).
+-        # The note says "bounded multiplicative scale updates".
+-        # Let's assume s_final = s0 * (1 + res) for simplicity if not log.
+-        # Standard 3DGS uses log scale. Let's assume the residual is added to log scale.
+-        # But note says "multiplicative".
+-        # Let's stick to the formula: s = s0 * (1 + res) if res is small, or exp(res).
+-        # Given "bounded", sigmoid or tanh might be used on res before multiplication.
+-        # Let's assume the output theta is the residual to be added to log scale.
+-        # However, note explicitly says "multiplicative".
+-        # Let's implement: s = s0 * torch.exp(scale_res)
+-        s_front = s0_front.unsqueeze(1) * torch.exp(scale_res_front)
+-        
+-        # Rotation
+-        quat_res_front = theta_front[:, 6:10, :, :]
+-        # Additive quaternion update. Needs normalization.
+-        # Base quaternion is identity (from reference image DC base).
+-        # q = normalize(q_base + res)
+-        q_base = torch.tensor([1.0, 0.0, 0.0, 0.0]).to(I_L_ext.device).view(1, 4, 1, 1)
+-        q_front = F.normalize(q_base + quat_res_front, dim=1)
+-        
+-        # Opacity
+-        alpha_logit_front = theta_front[:, 0, :, :]
+-        alpha_front = torch.sigmoid(alpha_logit_front)
+-        
+-        # Color (SH)
+-        # DC base from reference image I_L
+-        # Residuals from theta_front[:, 10:37]
+-        sh_res_front = theta_front[:, 10:37, :, :]
+-        # Color = DC + SH_res
+-        # DC is usually the mean color or the pixel color itself.
+-        # Let's assume DC is I_L_ext converted to color.
+-        dc_color_front = I_L_ext # [B, 3, H, W]
+-        # SH coefficients need to be converted to color.
+-        # For degree 2, 27 coefficients.
+-        # This requires SH evaluation.
+-        # For simplicity, assume sh_res is added to DC in RGB space if not fully implemented.
+-        # But note says "degree-2 SH residuals".
+-        # We need a SH evaluation function.
+-        color_front = self.sh_eval(sh_res_front, x_cam_front, y_cam_front) + dc_color_front
+-        
+-        # Back Layer
+-        # Depth
+-        # Local max in 9x9 neighborhood
+-        # Pad for max pooling
+-        z_padded = F.pad(z_ext, (4, 4, 4, 4), mode='reflect') # 9x9 kernel
+-        z_max = F.max_pool2d(z_padded, kernel_size=9, stride=1)
+-        # Softplus delta_z
+-        delta_z_sp = F.softplus(delta_z)
+-        z_back = z_max + delta_z_sp
+-        
+-        # Center
+-        offsets_back = theta_back[:, 1:3, :, :]
+-        offsets_back = torch.sigmoid(offsets_back) - 0.5
+-        
+-        x_cam_back = (u + offsets_back[:, 0, :, :] - cx) / fx
+-        y_cam_back = (v + offsets_back[:, 1, :, :] - cy) / fy
+-        
+-        x_back = z_back * x_cam_back
+-        y_back = z_back * y_cam_back
+-        z_pos_back = z_back
+-        
+-        # Scale
+-        s0_back = self.kappa * z_back / (fx * fy)
+-        scale_res_back = theta_back[:, 3:6, :, :]
+-        s_back = s0_back.unsqueeze(1) * torch.exp(scale_res_back)
+-        
+-        # Rotation
+-        quat_res_back = theta_back[:, 6:10, :, :]
+-        q_back = F.normalize(q_base + quat_res_back, dim=1)
+-        
+-        # Opacity
+-        alpha_logit_back = theta_back[:, 0, :, :]
+-        alpha_back = torch.sigmoid(alpha_logit_back)
+-        
+-        # Color
+-        sh_res_back = theta_back[:, 10:37, :, :]
+-        dc_color_back = I_L_ext
+-        color_back = self.sh_eval(sh_res_back, x_cam_back, y_cam_back) + dc_color_back
+-        
+-        # Concatenate layers
+-        # Positions: [B, 3, H, W]
+-        pos = torch.cat([torch.stack([x_front, y_front, z_pos_front], dim=1), 
+-                         torch.stack([x_back, y_back, z_pos_back], dim=1)], dim=1)
+-        scales = torch.cat([s_front, s_back], dim=1)
+-        quats = torch.cat([q_front, q_back], dim=1)
+-        alphas = torch.cat([alpha_front, alpha_back], dim=1)
+-        colors = torch.cat([color_front, color_back], dim=1)
+-        
+-        return pos, scales, quats, alphas, colors
+-
+-    def disparity_to_depth(self, d, K, B, z_min, z_max):
+-        fx = K[:, 0, 0]
+-        # d is disparity. z = fx * B / d
+-        # Handle division by zero
+-        d_safe = torch.clamp(d, min=1e-3)
+-        z = (fx.view(-1, 1, 1, 1) * B) / d_safe
+-        z = torch.clamp(z, min=z_min, max=z_max)
+-        return z
+-
+-    def sh_eval(self, sh_coeffs, x, y):
+-        # Simplified SH evaluation for degree 2
+-        # This is a placeholder for the actual SH math
+-        # Returns RGB color
+-        # sh_coeffs: [B, 27, H, W]
+-        # x, y: normalized camera coordinates
+-        # ...
+-        return torch.zeros_like(sh_coeffs[:, :3, :, :]) # Placeholder
++def stereo_gaussians_predict(stereo_pair, intrinsics, baseline):
++    """
++    Predicts 3D Gaussians from a stereo pair.
++    stereo_pair: Tuple (I_L, I_R) of shape (H, W, 3), values [0, 1].
++    intrinsics: Dict with 'fx', 'fy', 'cx', 'cy'.
++    baseline: Float B.
++    """
++    # 1. Stereo Feature Extraction
++    # Assume frozen_encoder is a pretrained model returning features and disparity
++    # Inputs need ImageNet normalization as per encoder requirements
++    I_L_norm = image_net_normalize(stereo_pair[0]) 
++    disparity, features = frozen_encoder(I_L_norm)
++    
++    # Compute metric depth
++    fx = intrinsics['fx']
++    z = clip_depth((fx * baseline) / disparity)
++    
++    # 2. Descriptor Generation
++    # Resize inputs for each scale s
++    descriptors = []
++    for s in scales:
++        I_L_resized = F.interpolate(stereo_pair[0].unsqueeze(0), scale_factor=1/s, mode='bilinear', align_corners=False).squeeze(0)
++        z_resized = F.interpolate(z.unsqueeze(0).unsqueeze(0), scale_factor=1/s, mode='nearest').squeeze(0).squeeze(0)
++        F_s = features[s]
++        # Concatenate and project to 128 channels via decoder D
++        # D involves 1x1 conv, GroupNorm, GELU, residual units, coarse-to-fine fusion
++        desc_s = decoder_D(F_s, I_L_resized, z_resized)
++        descriptors.append(desc_s)
++    
++    # Coarse-to-fine fusion to get full-res descriptor Phi
++    Phi = fuse_descriptors(descriptors) # Output shape (C, H, W), C=128
++    
++    # 3. Canvas Extension
++    P = 16 # Default padding
++    I_L_ext = F.pad(stereo_pair[0], (P, P, P, P), mode='replicate')
++    z_ext = F.pad(z, (P, P, P, P), mode='replicate')
++    Phi_ext = F.pad(Phi, (P, P, P, P), mode='replicate')
++    
++    # Update intrinsics for canvas
++    cx_ext = intrinsics['cx'] + P
++    cy_ext = intrinsics['cy'] + P
++    fx_ext = intrinsics['fx']
++    fy_ext = intrinsics['fy']
++    
++    # 4. Predictor Forward Pass
++    # Predictor H takes [I_L_ext, z_ext, Phi_ext]
++    # Shared regressor
++    h = regressor(torch.cat([I_L_ext, z_ext, Phi_ext], dim=0)) # Assuming channel concat
++    
++    # Output branches
++    theta_front = branch_front(h, I_L_ext, Phi_ext) # 37 channels
++    theta_back = branch_back(h, I_L_ext, Phi_ext)   # 37 channels
++    delta_z = branch_depth(h, I_L_ext, Phi_ext)     # 1 scalar
++    
++    # 5. Gaussian Center Calculation
++    # Inverse canvas intrinsics
++    K_inv = torch.inverse(torch.tensor([
++        [fx_ext, 0, cx_ext],
++        [0, fy_ext, cy_ext],
++        [0, 0, 1]
++    ]))
++    
++    # Get grid coordinates
++    u, v = torch.meshgrid(torch.arange(I_L_ext.shape[2]), torch.arange(I_L_ext.shape[1]), indexing='ij')
++    u = u.float().to(I_L_ext.device)
++    v = v.float().to(I_L_ext.device)
++    
++    # Front Layer
++    z_front = z_ext
++    # Offsets: sigma(o) - 0.5, bounded to 0.5
++    o_front = theta_front[:2] # First 2 channels
++    delta_u_front = torch.clamp(torch.sigmoid(o_front) - 0.5, -0.5, 0.5)
++    delta_v_front = torch.clamp(torch.sigmoid(theta_front[2]) - 0.5, -0.5, 0.5) # Assuming second offset is at index 2? 
++    # Note: Source says "two-channel output o_l giving ... (delta_u, delta_v) = sigma(o_l) - 1/2". 
++    # If o_l is 2 channels, we apply sigmoid to both.
++    
++    # Re-reading source: "predicts a two-channel output o_l giving image-plane offsets (delta_u,l, delta_v,l) = sigma(o_l) - 1/2"
++    # This implies o_l is a 2-channel tensor.
++    o_front_2ch = theta_front[:2]
++    delta_u_front = torch.sigmoid(o_front_2ch[0]) - 0.5
++    delta_v_front = torch.sigmoid(o_front_2ch[1]) - 0.5
++    delta_u_front = torch.clamp(delta_u_front, -0.5, 0.5)
++    delta_v_front = torch.clamp(delta_v_front, -0.5, 0.5)
++    
++    # Back layer offsets
++    o_back_2ch = theta_back[:2]
++    delta_u_back = torch.sigmoid(o_back_2ch[0]) - 0.5
++    delta_v_back = torch.sigmoid(o_back_2ch[1]) - 0.5
++    delta_u_back = torch.clamp(delta_u_back, -0.5, 0.5)
++    delta_v_back = torch.clamp(delta_v_back, -0.5, 0.5)
++    
++    # Center calculation
++    # x = z * K_inv * [u + delta_u, v + delta_v, 1]^T
++    # Vectorized implementation
++    coords_front = torch.stack([u + delta_u_front, v + delta_v_front, torch.ones_like(u)], dim=-1) # (H, W, 3)
++    coords_back = torch.stack([u + delta_u_back, v + delta_v_back, torch.ones_like(u)], dim=-1)
++    
++    # Apply K_inv
++    # K_inv is 3x3. coords are (H, W, 3). Result (H, W, 3)
++    rays_front = torch.matmul(coords_front, K_inv.T) # (H, W, 3)
++    rays_back = torch.matmul(coords_back, K_inv.T)
++    
++    x_front = rays_front * z_front.unsqueeze(-1)
++    x_back = rays_back * z_ext.unsqueeze(-1) # Back layer uses extended depth map for max calculation
++    
++    # Back layer depth calculation
++    # Max in 9x9 neighborhood
++    z_ext_unsqueezed = z_ext.unsqueeze(0).unsqueeze(0) # (1, 1, H, W)
++    # Padding for max pool
++    pad = 4
++    z_padded = F.pad(z_ext_unsqueezed, (pad, pad, pad, pad), mode='reflect')
++    z_max_pool = F.max_pool2d(z_padded, kernel_size=9, stride=1).squeeze(0).squeeze(0)
++    delta_z_val = torch.sigmoid(delta_z) # softplus approximation or direct softplus? Source says softplus.
++    # softplus(x) = log(1 + exp(x))
++    delta_z_soft = F.softplus(delta_z)
++    z_back = z_max_pool + delta_z_soft
++    
++    x_back = rays_back * z_back.unsqueeze(-1)
++    
++    # 6. Attribute Composition
++    # Base scale
++    kappa = 1.0 # Constant, not specified in source, assumed 1 or derived from metric footprint
++    base_scale_front = kappa * z_front / (fx_ext * fy_ext)
++    base_scale_back = kappa * z_back / (fx_ext * fy_ext)
++    
++    # Scale updates (multiplicative)
++    # Source: "bounded multiplicative scale updates"
++    # Theta indices: 2 (opacity), 3 (scale)? 
++    # Breakdown: opacity (1), offset (2), scale (3), quat (4), SH (27).
++    # So scale is at index 3.
++    scale_update_front = theta_front[3:6] # 3 channels
++    scale_front = base_scale_front * (1 + scale_update_front) # Example bounded update
++    
++    scale_update_back = theta_back[3:6]
++    scale_back = base_scale_back * (1 + scale_update_back)
++    
++    # Rotation updates (additive quaternion)
++    # Index 6:10
++    quat_update_front = theta_front[6:10]
++    quat_front = normalize_quat(identity_quat + quat_update_front)
++    
++    quat_update_back = theta_back[6:10]
++    quat_back = normalize_quat(identity_quat + quat_update_back)
++    
++    # Opacity updates (logit space)
++    # Index 0
++    alpha_logit_front = theta_front[0]
++    alpha_front = torch.sigmoid(alpha_logit_front)
++    
++    alpha_logit_back = theta_back[0]
++    alpha_back = torch.sigmoid(alpha_logit_back)
++    
++    # Color (SH residuals)
++    # Index 10:37 (27 coeffs)
++    sh_coeffs_front = theta_front[10:37]
++    sh_coeffs_back = theta_back[10:37]
++    
++    # Combine layers
++    gaussians = {
++        'x': torch.cat([x_front, x_back], dim=0),
++        's': torch.cat([scale_front, scale_back], dim=0),
++        'q': torch.cat([quat_front, quat_back], dim=0),
++        'alpha': torch.cat([alpha_front, alpha_back], dim=0),
++        'sh': torch.cat([sh_coeffs_front, sh_coeffs_back], dim=0)
++    }
++    
++    return gaussians
++
++def image_net_normalize(img):
++    mean = torch.tensor([0.485, 0.456, 0.406]).view(3, 1, 1)
++    std = torch.tensor([0.229, 0.224, 0.225]).view(3, 1, 1)
++    # Rescale to [0, 255] then normalize
++    img_255 = img * 255.0
++    return (img_255 - mean) / std
++
++def clip_depth(depth, z_min=0.1, z_max=100.0):
++    return torch.clamp(depth, z_min, z_max)
++
++def normalize_quat(q):
++    return q / (torch.norm(q, dim=-1, keepdim=True) + 1e-8)
+ ```
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Linear with respect to the number of pixels and Gaussians. The predictor is a convolutional network, so it is $O(H \times W)$. Rendering is $O(N)$ where $N$ is the number of Gaussians ($2 \times H \times W$).
+-*   **Memory Complexity:** $O(H \times W)$ for storing features, descriptors, and Gaussian attributes. The expanded canvas increases memory by a factor of $(1 + 2P/H)(1 + 2P/W)$.
+-*   **Measured Performance:**
+-    *   On StereoNVS: 21.261 PSNR, 0.9447 SSIM, 0.0818 LPIPS [S1, unofficial].
+-    *   On ReplicaGS: 30.266 PSNR, 0.9447 SSIM, 0.0818 LPIPS [S1, unofficial].
+-    *   Composition improves LPIPS and SSIM but lowers PSNR by 0.614 dB on StereoNVS and improves by 0.237 dB on ReplicaGS compared to the composer-free variant [S1, unofficial].
+-*   **Scaling:** The method is resolution-dependent. Training is done at $256 \times 256$ [S1, unofficial].
+-*   **Strengths:** No per-scene optimization required; handles disocclusion and outside-FOV content; leverages pretrained stereo features.
+-*   **Limitations:** Fixed front-layer depth limits stereo-error correction; teacher artifacts can persist; evaluation focuses on nearby views [S1, unofficial].
+-*   **When to use:** When a metric 3DGS representation is needed from a single stereo pair for nearby-view extrapolation, and per-scene optimization is prohibitive.
+-*   **When not to use:** When large viewpoint changes are required, or when high-precision geometry correction is needed beyond the stereo disparity accuracy.
++*   **Time Complexity:** Inference is $O(HW)$ per layer, dominated by the convolutional predictor $H$ and the descriptor decoder $D$. It is significantly faster than per-scene optimization (which requires iterative gradient descent).
++*   **Memory Complexity:** $O(HW)$ for storing the descriptor and Gaussian attributes. The number of Gaussians is $2 \times H \times W$ (front and back layers).
++*   **Measured Performance:** On StereoNVS, StereoGaussians achieves 21.261 PSNR, 0.9447 SSIM, and 0.0818 LPIPS. On ReplicaGS, it achieves 30.266 PSNR, 0.9447 SSIM, and 0.0818 LPIPS [S1, unofficial].
++*   **Scaling:** Performance degrades if padding is removed (PSNR drops by 3.168 dB on StereoNVS and 8.732 dB on ReplicaGS) [S1, unofficial].
++*   **Strengths:** Handles disocclusion and outside-field-of-view content effectively. Generalizes to unseen scenes without per-scene tuning.
++*   **Limitations:** Fixed front-layer depth limits stereo-error correction. Teacher artifacts from the training data (SceneSplat-Stereo) can persist. Evaluation is limited to nearby views [S1, unofficial].
+ 
+ ## Background
+-StereoGaussians was introduced in 2026 by the authors of the paper "StereoGaussians: Feed-Forward 3D Gaussian Splatting from Stereo Images" [S1, unofficial]. It builds on the concept of feed-forward 3DGS prediction [S1, unofficial]. The method uses a frozen FoundationStereo encoder and a trainable predictor, trained on the SceneSplat-Stereo dataset, which consists of 803 training scenes [S1, unofficial]. It is used on StereoNVS and ReplicaGS datasets [S1, unofficial].
++StereoGaussians was introduced in 2026 (preprint) by authors associated with the SceneSplat-Stereo dataset. It builds on the principles of feed-forward 3DGS and leverages frozen pretrained stereo networks (FoundationStereo) to transfer geometric priors to Gaussian prediction [S1, unofficial]. It is used on StereoNVS and ReplicaGS datasets [S1, unofficial].
+ 
+ ## Sources
+-
+ [S1] StereoGaussians: Feed-Forward 3D Gaussian Splatting from Stereo Images, https://arxiv.org/abs/2609.38592, fetched 2026-10-29 (unofficial)

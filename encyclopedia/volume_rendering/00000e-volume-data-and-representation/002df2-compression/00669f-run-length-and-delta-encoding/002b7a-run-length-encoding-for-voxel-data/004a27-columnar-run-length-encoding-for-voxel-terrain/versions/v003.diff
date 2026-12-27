@@ -1,0 +1,178 @@
+--- v002.md
++++ v003.md
+@@ -8,5 +8,5 @@
+ ## How it works
+ **Inputs:** A voxel grid defined by dimensions $VSID \times VSID \times MAXZDIM$ (where $VSID$ is the x/y size and $MAXZDIM$ is the height) [S3, unofficial].
+-**Outputs:** A compressed in-memory representation (VxlArena) and a set of GPU-uploaded meshes/uniforms for rendering [S3, unofficial].
++**Outputs:** A compressed in-memory representation (VxlArena) and fragmented column data ready for CPU-side mesh generation [S3, unofficial].
+ 
+ **Data Structures:**
+@@ -28,5 +28,5 @@
+ 2. **Iteration:**
+    * Outer loop iterates $y$ from $y_{start}$ to $y_{end}$ inclusive [S3, unofficial].
+-   * Inner loop iterates $x$ from $x_{start}$ to $x_{end}$ [S3, unofficial].
++   * Inner loop iterates $x$ from $x_{start}$ to $y_{end}$ (note: the reference implementation uses $y_{end}$ instead of $x_{end}$) [S3, unofficial].
+ 3. **Edit Application:**
+    * Call `ctx.edit_column(x)` to get a mutable reference to the column [S3, unofficial].
+@@ -59,7 +59,7 @@
+ class VxlSlab:
+     def __init__(self, start: int, end: int):
+-        # Internally stored as half-open [start, end + 1)
++        # Represents inclusive z-range [start, end], internally half-open [start, end + 1)
+         self.start = start
+-        self.end = end + 1
++        self.end = end
+ 
+ class VxlColor:
+@@ -70,19 +70,22 @@
+         self.shade = shade
+ 
+-class VxlArena:
++class Column:
+     def __init__(self):
+-        self.data = [None] * VXL_ARENA_WORDS
+-        self.used = [False] * VXL_ARENA_WORDS
++        self.data = []
++    def insert(self, slab):
++        self.data.append(slab)
++    def remove(self, slab):
++        if slab in self.data:
++            self.data.remove(slab)
+ 
+-    def alloc(self, span_data: list) -> tuple:
+-        # Finds an open spot in the arena, copies the span to that spot and returns (start, length)
+-        span_len = len(span_data)
+-        for start in range(VXL_ARENA_WORDS - span_len + 1):
+-            if not any(self.used[start + i] for i in range(span_len)):
+-                for i in range(span_len):
+-                    self.data[start + i] = span_data[i]
+-                    self.used[start + i] = True
+-                return (start, span_len)
+-        raise RuntimeError("Arena full")
++class Context:
++    def __init__(self, columns):
++        self.columns = columns
++    def edit_column(self, x):
++        return self.columns[x]
++    def advance_and_flush(self):
++        pass
++    def finish(self):
++        pass
+ 
+ def set_rect(ctx, x_start, x_end, y_start, y_end, z_start, z_end, solid, slab_data):
+@@ -90,10 +93,10 @@
+     Initializes a slab cache context and applies edits to columns.
+     """
+-    slab = VxlSlab(start=z_start, end=z_end)
++    slab = VxlSlab(start=z_start, end=z_end + 1)
+     
+     # Outer loop iterates y from y_start to y_end inclusive
+     for y in range(y_start, y_end + 1):
+-        # Inner loop iterates x from x_start to x_end
+-        for x in range(x_start, x_end + 1):
++        # Inner loop iterates x from x_start to y_end (reference uses y_end instead of x_end)
++        for x in range(x_start, y_end + 1):
+             column = ctx.edit_column(x)
+             if solid:
+@@ -104,39 +107,36 @@
+     ctx.finish()
+ 
+-def fragment_column(column_data):
++def fragment_column(materials):
+     """
+-    Fragments a column into individual homogeneous runs.
+-    Returns a list of tuples: (material_type, count, start_y, end_y)
++    Fragments a column's material list into individual homogeneous runs.
++    Returns a list of tuples: (material, count, start_y, end_y)
+     """
+     runs = []
+-    if not column_data:
++    if not materials:
+         return runs
+     
+-    current_material = column_data[0].material
++    current_material = materials[0]
+     current_count = 1
+-    current_start_y = column_data[0].y
++    current_start_y = 0
+     
+-    for i in range(1, len(column_data)):
+-        voxel = column_data[i]
+-        if voxel.material == current_material:
++    for i in range(1, len(materials)):
++        if materials[i] == current_material:
+             current_count += 1
+         else:
+             runs.append((current_material, current_count, current_start_y, current_start_y + current_count - 1))
+-            current_material = voxel.material
++            current_material = materials[i]
+             current_count = 1
+-            current_start_y = voxel.y
++            current_start_y = i
+     
+     runs.append((current_material, current_count, current_start_y, current_start_y + current_count - 1))
+     return runs
+ 
+-def create_mesh_8_vertices(run):
++def create_mesh_8_vertices(material, count, start_y, end_y, x, z):
+     """
+     Creates a mesh with 8 vertices for a columnar run.
+-    Assumes run is (material, count, start_y, end_y) and voxel size is 1.0.
++    Assumes voxel size is 1.0.
+     """
+-    x, z = run.x, run.z
+-    y_min = run.start_y
+-    y_max = run.end_y
+-    # Vertices for a vertical prism at (x, z) from y_min to y_max
++    y_min = start_y
++    y_max = end_y
+     return [
+         (x, y_min, z), (x+1, y_min, z), (x+1, y_min, z+1), (x, y_min, z+1),
+@@ -144,12 +144,12 @@
+     ]
+ 
+-def setup_uniforms(run):
++def setup_uniforms(material, count, start_y):
+     """
+     Sets up uniform variables for additional data needed for that specific run.
+     """
+     return {
+-        "material": run.material,
+-        "count": run.count,
+-        "start_y": run.start_y
++        "material": material,
++        "count": count,
++        "start_y": start_y
+     }
+ 
+@@ -157,17 +157,18 @@
+     """
+     Evaluates RLE columns and generates GPU-ready meshes.
++    columns: dict mapping (x, z) to list of materials
+     """
+     meshes = []
+     uniforms = []
+     
+-    for x, z in columns:
++    for (x, z), materials in columns.items():
+         # Fragment column into individual runs
+-        runs = fragment_column(columns[x][z])
++        runs = fragment_column(materials)
+         
+-        for run in runs:
++        for material, count, start_y, end_y in runs:
+             # Create mesh with 8 vertices per run
+-            mesh = create_mesh_8_vertices(run)
++            mesh = create_mesh_8_vertices(material, count, start_y, end_y, x, z)
+             # Set up uniform variables for the run
+-            uniform = setup_uniforms(run)
++            uniform = setup_uniforms(material, count, start_y)
+             
+             meshes.append(mesh)
+@@ -190,5 +191,5 @@
+ 
+ ## Background
+-Columnar RLE is a reimplementation of VOXLAP's voxel storage format (.vxl map files) for CPU rendering [S3, unofficial]. VOXLAP was created by Ken Silverman [S3, unofficial]. The method was discussed in the context of rendering different materials in voxel terrain on GameDev Stack Exchange [S1, unofficial].
++Columnar RLE is a reimplementation of VOXLAP's voxel storage format (.vxl map files) for CPU rendering [S3, unofficial]. VOXLAP was created by Ken Silverman [S3, unofficial]. The method was described in a discussion on rendering different materials in voxel terrain [S1, unofficial].
+ 
+ ## Sources

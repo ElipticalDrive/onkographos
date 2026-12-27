@@ -1,0 +1,122 @@
+--- v008.md
++++ v009.md
+@@ -4,33 +4,86 @@
+ 
+ ## Overview
+-Flash3D is a feed-forward network (FFN) method for monocular 3D Gaussian Splatting (3DGS) reconstruction [S1][S2, unofficial]. It solves the problem of generating a complete 3D scene representation from a single input image by estimating depth and directly predicting Gaussian parameters [S1][S2, unofficial]. It differs from sibling methods like GS-LRM, which typically utilize multi-view inputs (2-4 images) and transformer-based feature aggregation, by relying on a single-view depth estimation prior to infer scene geometry [S1][S2, unofficial].
++Flash3D is a feed-forward network (FFN) method for monocular 3D Gaussian Splatting (3DGS) reconstruction [S1][S2, unofficial]. It generates a complete 3D scene representation from a single input image by estimating depth and directly predicting Gaussian parameters [S1][S2, unofficial]. It differs from sibling methods like GS-LRM, which typically utilize multi-view inputs (2–4 images) and transformer-based feature aggregation, by relying on a single-view depth estimation prior to infer scene geometry [S1][S2, unofficial].
+ 
+ ## How it works
+ **Inputs:** A single RGB image $I$.
+-**Outputs:** A set of 3D Gaussians defined by position ($xyz$), scale ($scale$), rotation ($rot$), opacity ($op$), and spherical harmonic coefficients for color ($rgb$).
++**Outputs:** A set of 3D Gaussians defined by position ($xyz$), scale ($scale$), rotation ($rot$), opacity ($op$), and color ($rgb$) [S1][S2, unofficial].
+ 
+ **Data Structures:**
+-The network outputs a tensor of shape $[B, N, H, W, 12]$, where $N$ is the number of views (1 for monocular), $H, W$ are spatial dimensions, and the last dimension contains 12 channels: 1 for depth, 3 for RGB, 3 for scale, 4 for rotation (quaternion), and 1 for opacity.
++The network outputs a tensor of shape $[B, N, H, W, 12]$, where $B$ is batch size, $N$ is number of views (1 for monocular), $H, W$ are spatial dimensions, and the last dimension contains 12 channels: 1 for depth, 3 for RGB, 3 for scale, 4 for rotation (quaternion), and 1 for opacity [G].
+ 
+ **Steps:**
+-1.  **Tokenization:** The input image is concatenated with camera ray information (Plücker coordinates) if available, or processed as a standalone image token. For monocular Flash3D, the core mechanism estimates depth $D$ from the image [S1][S2, unofficial].
+-2.  **Depth Estimation:** An encoder-decoder network estimates dense depth $D_{mono}$ from the input image $I$ [S3].
+-    $$D_{mono} = \varphi_d(\varphi_e(I))$$
+-    where $\varphi_e$ is the encoder and $\varphi_d$ is the decoder [S3]. The method uses a supervised depth estimator (e.g., BTS) to ensure correct scale [S3].
+-3.  **Gaussian Parameter Prediction:** The depth map and image features are processed through a feed-forward network to predict Gaussian attributes [S1][S2, unofficial].
+-4.  **Parameterization:** The raw network outputs are transformed into valid Gaussian parameters:
+-    *   **Depth/Position:** The predicted depth $w$ is sigmoid-activated. The 3D position $xyz$ is computed along the camera ray:
+-        $$xyz = rays\_o + rays\_d \cdot (near \cdot (1 - w) + far \cdot w)$$
+-    *   **Scale:** Predicted scale values are exponentiated and clamped:
+-        $$scale = \text{clamp}(\exp(scale - 2.3), \max=0.3)$$
+-    *   **Rotation:** Predicted quaternions are normalized:
+-        $$rot = rot / \|rot\|$$
+-    *   **Opacity:** Predicted opacity is sigmoid-activated with a bias:
+-        $$op = \sigma(op - 2.0)$$
+-    *   **Color:** RGB values are taken directly or decoded from the network output.
++1. **Tokenization:** Concatenate RGB with camera ray information (Plücker coordinates: origin and cross product of origin and direction) [S1][S2, unofficial].
++2. **Patchify:** Apply a convolution with kernel size 8 and stride 8 to reduce spatial resolution and increase channel depth to 1024 [G].
++3. **Transformer Encoder-Decoder:** Flatten spatial and view dimensions, process through 24 Pre-LN transformer blocks with multi-head attention (16 heads) and an MLP (hidden dim 4096) [G].
++4. **Unpatchify:** Apply a transposed convolution with kernel size 8 and stride 8 to restore spatial resolution, outputting 12 channels [G].
++5. **Split & Parameterize:** Split the tensor into depth, RGB, scale, rotation, and opacity. Apply activation functions to ensure valid ranges [S1][S2, unofficial].
++
++**Formulas:**
++* Depth to position: $xyz = rays\_o + rays\_d \cdot (near \cdot (1 - w) + far \cdot w)$, where $w = \sigma(dist)$ [S1][S2, unofficial].
++* Scale: $scale = \text{clamp}(\exp(scale - 2.3), \max=0.3)$ [S1][S2, unofficial].
++* Rotation: $rot = rot / \|rot\|$ [S1][S2, unofficial].
++* Opacity: $op = \sigma(op - 2.0)$ [S1][S2, unofficial].
++
++**Pseudocode:**
++```python
++import torch
++import torch.nn.functional as F
++
++def flash3d_reconstruction(images: torch.Tensor, rays_o: torch.Tensor, rays_d: torch.Tensor, near: float, far: float) -> list:
++    """
++    Feed-forward reconstruction workflow for monocular 3DGS.
++    images: [B, N, H, W, 3]
++    rays_o: [B, N, H, W, 3]
++    rays_d: [B, N, H, W, 3]
++    """
++    # 1. Tokenize: concatenate RGB with Plücker coordinates (origin, cross(origin, dir))
++    cross = torch.cross(rays_o, rays_d, dim=-1)
++    x = torch.cat([images, rays_o, cross], dim=-1)  # [B, N, H, W, 9]
++
++    # 2. Patchify: conv kernel=8, stride=8 -> [B, N, H/8, W/8, 1024]
++    B, N, H, W, _ = x.shape
++    x = F.conv2d(x.permute(0, 1, 4, 2, 3).reshape(-1, 9, H, W),
++                 weight=torch.nn.Parameter(torch.randn(1024, 9, 8, 8)), bias=None, stride=8)
++    x = x.reshape(B, N, 1024, H // 8, W // 8)
++    x = x.permute(0, 1, 3, 4, 2)
++
++    # 3. Flatten spatial and view dims -> [B, N*H/8*W/8, 1024]
++    H8, W8 = x.shape[2], x.shape[3]
++    x = x.reshape(B, -1, 1024)
++
++    # 4. Transformer encoder-decoder with self-attention (24 Pre-LN blocks) [G]
++    mha = torch.nn.MultiheadAttention(1024, 16)
++    mlp1 = torch.nn.Linear(1024, 4096)
++    mlp2 = torch.nn.Linear(4096, 1024)
++    for _ in range(24):
++        x_norm = F.layer_norm(x, x.shape[-1:])
++        attn_out, _ = mha(x_norm, x_norm, x_norm)
++        x = x + attn_out
++        x_mlp = F.layer_norm(x, x.shape[-1:])
++        x = x + mlp2(F.gelu(mlp1(x_mlp)))
++
++    # 5. Reshape back -> [B, N, H/8, W/8, 1024]
++    x = x.reshape(B, N, H8, W8, 1024)
++
++    # 6. Unpatchify: transposed conv kernel=8, stride=8 -> [B, N, H, W, 12]
++    x = F.conv_transpose2d(x.permute(0, 1, 4, 2, 3).reshape(-1, 1024, H8, W8),
++                           weight=torch.nn.Parameter(torch.randn(12, 1024, 8, 8)), bias=None, stride=8)
++    x = x.reshape(B, N, 12, H, W)
++    x = x.permute(0, 1, 3, 4, 2)
++
++    # 7. Split and parameterize Gaussian attributes
++    dist, rgb, scale, rot, op = torch.split(x, [1, 3, 3, 4, 1], dim=-1)
++    w = torch.sigmoid(dist)
++    xyz = rays_o + rays_d * (near * (1 - w) + far * w)
++    scale = torch.clamp(torch.exp(scale - 2.3), max=0.3)
++    rot = rot / torch.norm(rot, dim=-1, keepdim=True)
++    op = torch.sigmoid(op - 2.0)
++
++    return list(zip(xyz, rgb, scale, rot, op))
++```
+ 
+ **Pitfalls:**
+-*   **Scale Ambiguity:** Self-supervised or zero-shot pre-trained monocular depth models may suffer from scale and drift errors, requiring additional estimation during training [S3]. Flash3D addresses this by using supervised depth priors [S3].
+-*   **Monocular Limitations:** Single-view reconstruction lacks explicit geometric constraints, potentially leading to artifacts in unobserved regions compared to multi-view methods [S1][S2, unofficial].
++* **Scale Ambiguity:** Self-supervised or zero-shot pre-trained monocular depth models may suffer from scale and drift errors, requiring additional estimation during training [S3]. Flash3D addresses this by using supervised depth priors [S3].
+ 
+ ## Subtopics
+@@ -40,10 +93,6 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** $O(1)$ inference time relative to scene complexity, as it is a feed-forward pass.
+-*   **Memory Complexity:** Proportional to the number of Gaussians generated, which scales with image resolution.
+-*   **Strengths:** Extremely fast inference (single forward pass); suitable for real-time applications from a single image.
+-*   **Limitations:** Quality depends heavily on the accuracy of the monocular depth estimator; may struggle with textureless regions or ambiguous geometry compared to multi-view methods [S1][S2, unofficial].
+-*   **When to use:** When only a single image is available and rapid reconstruction is required.
+-*   **When not to use:** When high geometric accuracy is critical and multiple views are available (use GS-LRM or MVSplat instead) [S1][S2, unofficial].
++* Inference runs in a single forward pass [G].
++* Quality depends heavily on the accuracy of the monocular depth estimator [S3].
+ 
+ ## Background

@@ -1,0 +1,386 @@
+llama.cpp fork with additional SOTA quants and improved performance - Feat: Async GPU Cache transfers by SamuelOliveirads · Pull Request #2716 · ikawrakow/ik_llama.cpp
+
+Feat: Async GPU Cache transfers by SamuelOliveirads · Pull Request #2716 · ikawrakow/ik_llama.cpp · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+SamuelOliveirads
+commented
+Oct 20, 2026
+Copy link
+Copy Markdown
+Collaborator
+#2644 implemented a GPU cache that is enabled by the --moe-cache-mib N flag. With this flag any eligible expert that is used but not present on the GPU is marked as a cache MISS, and the weights are sent from the host to the GPU. The problem is that this forces synchronization before the current operation can use them. At lower cache hit rates, these transfers and their synchronization can cost more than the GPU computation can save, leading to a strong performance regression.
+This PR implements --moe-cache-async (-mca) to allow the expert weight to be copied in parallel with computation, so it continues to run on the CPU until the transfer is complete, at which point it can finally be used on the GPU for future operations.
+The idea is simple, but implementation requires care and optimization such as partitioning rows between the CPU and CUDA, supporting MUL_MAT_ID, Ik's fused path, CUDA MMVQ, etc.
+Usage:
+```
+-cmoe --moe-cache-mib N --moe-cache-async
+```
+Async may not be helpful when the cache hit rate is very high. The budget is still tuned by the user, for the test below Qwen 3.8 Flash Next used the same arguments as the previous PR, while DSV4 and GLM 5.3 Flash use a more substantial budget, all with similar VRAM usage.
+The main design inspiration came from leloch’s CUDA MoE cache implementation.
+AI used for code review
+Benchmark
+Summary
+Model
+Static TG
+GPU cache (#2644) TG
+Async TG
+Async vs cache
+Async vs static
+Cache hit rate
+Async GPU-row coverage
+Peak VRAM: static / cache / async
+Qwen3.8 Flash Next, UD-IQ4_XS
+36.51
+44.72
+43.86
+−1.93%
++20.13%
+93.27%
+93.21%
+21,323 / 21,412 / 21,363 MiB
+DeepSeek V4 Flash 0731, UD-IQ3_XXS
+21.20
+22.58
+29.85
++32.21%
++40.82%
+85.58%
+86.86%
+40,701 / 40,885 / 40,943 MiB
+GLM-5.3 Flash, IQ4_XS
+15.96
+10.10
+20.42
++102.11%
++27.92%
+68.85%
+72.29%
+38,931 / 39,548 / 39,421 MiB
+Cache hit rate is the blocking cache’s lookup hit rate. async GPU-row coverage is committed provider GPU rows divided by eligible rows.
+Qwen3.8 Flash Next - arguments
+```
+CUDA_VISIBLE_DEVICES=0,1 numactl -N 0 -m 0 \
+  ./build_cuda/bin/llama-sweep-bench \
+  --model /mnt/llm_models/qwen38-flash-next-target/UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf \
+  --ctx-size 32768 --n-predict 128 \
+  -ctk q8_0 -ctv q8_0 -fa on -ngl 99 \
+  --split-mode layer -ts 1,1 --main-gpu 0 \
+  -b 1024 -ub 1024 \
+  --numa numactl --threads 24 --threads-batch 24 \
+  --no-mmap --seed 42 -wgt 1 --warmup-batch \
+  --sweep-memory --sweep-stride 1 --output-format jsonl \
+  -cmoe --moe-cache-mib 12288 --moe-cache-async
+```
+For GPU cache, use -cmoe --moe-cache-mib 12288 and omit --moe-cache-async. For static experts, use -ncmoe 38 instead of the cache arguments.
+DeepSeek V4 Flash 0731 - arguments
+```
+CUDA_VISIBLE_DEVICES=0,1 numactl -N 0 -m 0 \
+  ./build_cuda/bin/llama-sweep-bench \
+  --model /mnt/llm_models/DSV4_FLASH/UD-IQ3_XXS/DeepSeek-V4-Flash-0731-UD-IQ3_XXS-00001-of-00004.gguf \
+  -amb 256 -ger --merge-qkv -mla 3 \
+  --ctx-size 32768 --n-predict 128 \
+  -ctk q8_0 -ctv q8_0 -fa on -ngl 99 \
+  --split-mode layer -ts 1,1 --main-gpu 0 \
+  -b 1024 -ub 1024 \
+  --numa numactl --threads 24 --threads-batch 24 \
+  --no-mmap --seed 42 -wgt 1 --warmup-batch \
+  --sweep-memory --sweep-stride 1 --output-format jsonl \
+  -cmoe --moe-cache-mib 29400 --moe-cache-async
+```
+For GPU cache, omit --moe-cache-async. For the static placement, replace the cache budget/async options with -ot "blk.(3|4|5|6|7|8|9).ffn.=CUDA0" -ot "blk.(11|12|13|14|15|16|17).ffn_.=CUDA1". retain -cmoe.
+GLM-5.3 Flash - arguments
+```
+CUDA_VISIBLE_DEVICES=0,1 numactl -N 0 -m 0 \
+  ./build_cuda/bin/llama-sweep-bench \
+  --model /mnt/llm_models/glm-5.3-flash/IQ4_XS/GLM-5.3-Flash-IQ4_XS-00001-of-00005.gguf \
+  -amb 256 -ger --merge-qkv -mla 3 \
+  --ctx-size 32768 --n-predict 128 \
+  -ctk q8_0 -ctv q8_0 -fa on -ngl 99 \
+  --split-mode layer -ts 1,1 --main-gpu 0 \
+  -b 1024 -ub 1024 \
+  --numa numactl --threads 24 --threads-batch 24 \
+  --no-mmap --seed 42 -wgt 1 --warmup-batch \
+  --sweep-memory --sweep-stride 1 --output-format jsonl \
+  -cmoe --moe-cache-mib 26000 --moe-cache-async
+```
+For GPU cache omit --moe-cache-async. For the static placement, replace the cache budget/async options with -ot "blk.(3|4|5|6).ffn.=CUDA0" -ot "blk.(11|12|13|14).ffn_.=CUDA1". retain -cmoe.
+SamuelOliveirads
+added 6 commits
+October 18, 2026 21:26
+wip: checkpoint CPU-on-miss cache
+a28c5d2
+wip: compact CPU-on-miss cache runtime
+43bf421
+wip: compact MoE provider and CUDA boundary
+64d3857
+Refactor api for better readability
+639ee00
+unify MoE cache slot management
+33aecab
+Merge branch 'main' into feat/moe-cache-cpu-on-miss
+266114c
+joelfarthing
+commented
+Oct 21, 2026
+Copy link
+Copy Markdown
+Collaborator
+Against main at 565f08d, with the PR at 266114c:
+DeepSeek V4 Flash 0731 IQ1_S - hardware + arguments
+Hardware: i7 + 4070
+```
+llama-sweep-bench \
+  -m DeepSeek-V4-Flash-0731-IQ1_S-00001-of-00004.gguf \
+  -c 32768 \
+  -n 128 \
+  -ctk q8_0 \
+  -ctv q8_0 \
+  -ictk f16 \
+  -fidx \
+  -fa on \
+  -ngl 99 \
+  -b 512 \
+  -ub 512 \
+  -t 8 \
+  -tb 8 \
+  --seed 42 \
+  -wgt 1 \
+  --warmup-batch \
+  --sweep-memory \
+  --sweep-stride 1 \
+  --output-format jsonl \
+  -cmoe \
+  --moe-cache-mib 2560 \
+  --moe-cache-async
+```
+For GPU cache, omit --moe-cache-async. For static experts, use -ncmoe 42 instead of the cache arguments.
+arm
+TG at N_KV 0
+TG at N_KV 32256
+PP at N_KV 0
+PP at N_KV 32256
+peak VRAM
+static, -ncmoe 42 (main)
+14.66
+13.03
+95.1
+89.4
+10,653 MiB
+GPU cache (main)
+9.44
+8.50
+92.8
+74.8
+11,789 MiB
+async GPU cache (#2716)
+19.62
+15.89
+92.5
+86.4
+11,727 MiB
+The cache hit rate is 42.83%. The async GPU-row coverage is 51.17% (2,173,559 of 4,247,588 rows).
+ikawrakow
+commented
+Oct 21, 2026
+Copy link
+Copy Markdown
+Owner
+Will need some time to review this 2 kLoC change.
+ikawrakow
+commented
+Oct 22, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Owner
+I played a bit with the PR. On my 2xRTX-3090 + Ryzen-3995WX system I see
+About 20% better TG for DS4.0. It is the 0731 update with MXFP4 experts and everything else as Q8_0. The 20% is compared to the best I can get without using any cache (and not to the existing expert cache).
+For Qwen-3.8-Next TG performance gain is less than 10%. The model is UD-IQ4_XS from Unsloth and I'm using a max. context of 64k tokens. The best performance for the no-cache case is -ncmoe 16. The best performance with async cache that I could find was -ncmoe 20 --moe-cache-mib 6000 -mca (56.8 t/s vs 53 t/s for a response of ~5k tokens starting at nearly zero context). Increasing ncmoe with a corresponding moe-cache-mib increase did not improve performance.
+I didn't want to complicate testing with speculation, so no MTP/DFlash in both cases.
+Why is the performance gain for Qwen-3.8-Next so minor (and much less than DS4)? Also, as far as I can tell, the async experts copy seems to give basically no benefit in this case (performance without -mca is actually better at 58.5 t/s). Oh, and just for comparison, for the same prompt I get to nearly 90 t/s with MTP (prose, so n_max=2).
+SamuelOliveirads
+commented
+Oct 22, 2026
+Copy link
+Copy Markdown
+Collaborator
+Author
+Your performance gain with Qwen is lower (as is mine) because this feature primarily helps configurations with lower cache hit rates. Qwen Flash can reach 80%+ hits, so relatively few expert uploads interrupt execution. With models such as GLM 5 and DSV4, where I measured approximately 20–60% cache hits, the original GPU cache is often unable to provide an advantage.
+With the original implementation, a cache miss places the expert upload on the forced-sync path: the current operation must wait until the expert has been copied from host memory to the GPU. As misses become more frequent, the GPU spends progressively more time waiting for PCIe transfers.
+The two policies behave differently:
+Without async, the missed expert is uploaded and the current operation waits before running it on the GPU.
+With async, the current miss runs on the CPU while a background upload prepares that expert for future GPU use.
+Async therefore has a trade-off. At high hit rates, there are few blocking uploads to eliminate, while async mode still introduces row partitioning, CPU execution and CPU/GPU coordination overhead. This is why I made a optional fag.
+One note: I have not previously tested mixing -ncmoe or -ot with the GPU cache because the original goal was to let the cache discover useful experts dynamically. But one cost is its warm-up period, which is visible at the first n_kv checkpoints. A possible improvement would be to seed the cache at model load with experts already known to be hot, as suggested here.
+ikawrakow
+commented
+Oct 27, 2026
+Copy link
+Copy Markdown
+Owner
+I have spent quite some time playing around with this PR, the existing MoE cache implementation, and static experts offload. To be honest, I'm not sure what to do with it. I have used Qwen-3.8-Next (UD-IQ4_XS) and DeepSeek-V4-0731 (MXFP4) on my 2x3090+Ryzen-3995WX system. After putting enough effort to find the optimum configuration in terms of performance, the observations are:
+The existing MoE cache implementation obliterates the async cache of this PR for Qwen-3.8-Next. With the existing MoE cache it is possible to get up to 90 t/s TG using MTP vs ~60 t/s (static expert offload or this PR). For comparison, Strata (the current rage of the Internet) manages 110 t/s on my system with the same Qwen-3.8 model (which is impressive, but nowhere near the claimed 2-3X improvement). No, I don't buy the explanation given above. making the copy async should not suddenly reduce performance in the high hit rate scenario.
+For DS4 the best I could do is +20% TG compared to static experts offload. The existing MoE cache does not do well in that case. The 20% better TG comes at the expense of 20% lower PP.
+If the PR had a similar blast radius as the original MoE cache PR, it would be a no-brainer to accept it. But the PR makes massive changes in the guts of the inference engine, and I feel that the performance benefit is too small for such invasive implementation.
+One alternative angle of attack would be to look into reducing/eliminating the need for synchronization with the existing MoE cache for graph splits where the only input is the MoE cache.
+Another alternative is to create a new hybrid CPU/GPU compute back-end. I think the existing approach (here and also in llama.cpp) is kind of backwards. The back-end scheduler has zero knowledge of the specifics of the compute back-ends, and yet it orchestrates the entire graph allocation and computation, along with associated synchronizations between compute back-ends. While this could be considered to be useful when the goal is to support even the most exotic hardware used by exactly 2 users worldwide, it is detrimental to the optimum implementation of common compute back-ends such as CPU+CUDA (or CPU+Vulkan).
+SamuelOliveirads
+commented
+Oct 27, 2026
+Copy link
+Copy Markdown
+Collaborator
+Author
+One alternative angle of attack would be to look into reducing/eliminating the need for synchronization with the existing MoE cache for graph splits where the only input is the MoE cache.
+Another alternative is to create a new hybrid CPU/GPU compute back-end. I think the existing approach (here and also in llama.cpp) is kind of backwards. The back-end scheduler has zero knowledge of the specifics of the compute back-ends, and yet it orchestrates the entire graph allocation and computation, along with associated synchronizations between compute back-ends. While this could be considered to be useful when the goal is to support even the most exotic hardware used by exactly 2 users worldwide, it is detrimental to the optimum implementation of common compute back-ends such as CPU+CUDA (or CPU+Vulkan).
+I’ve been thinking about the architecture and I believe there are few areas where we can improve the wait time. The first would be the one you suggested, however from what I could see in the profile, it reported an independent GPU kernel already running but no future split ready and blocked. The maximum observed opportunity was only 0.35–0.39%, so I don’t think it’s feasible.
+The other option is to allow asynchronous copying without leaving the GPUs waiting for execution, just as proposed in this PR. However, instead of organizing the logic by row/expert, we’d handle it via a complete MoE operation/FFN portion. This comes with the trade-off of having more operations occur on the host so I’ll need to test it first.
+Regarding the hybrid backend, if I understand correctly, your main concern is ownership and abstraction. This might allow us to reuse part of the row/expert logic from this PR but I wouldn’t rule out combining it with the MoE operation option mentioned above. I still believe it will introduce a lot of complexity, but if you think it’s worth increasing the complexity in the backend to reduce it in the engine I can work on it as a follow-up PR.
+MichaelDietzel
+commented
+Oct 30, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+For my hardware where PCIe-bandwidth (PCIe 3x8 for a 5060Ti) is much smaller than RAM-bandwidth (8-channel DDR4) this PR gives a huge improvement over the regular moe-cache. However, the moe-cache without async is slower than just -cmoe to begin with.
+cache-mib
+async
+tg t/s
+0
+N/A
+41.59
+4096
+off
+20.79
+4096
+on
+40.55
+8192
+off
+37.13
+8192
+on
+47.45
+During tests with other forks/PRs I found out that for my setup restricting the upload bandwidth to only a few experts / layer / token is even faster. So just in case you would implement that, I would love to test it! One example would be PR 30966 for llama.cpp
+The command I ran: ./build/bin/llama-sweep-bench -m /mnt/LLMs/unsloth/Qwen3.6-35B-A3B-GGUF/Qwen3.6-35B-A3B-UD-Q6_K_XL.gguf --ctx-size 32768 --n-predict 128 -b 1024 -ub 1024 --threads 22 --no-mmap --seed 42 -wgt 1 --warmup-batch --sweep-memory --sweep-stride 1 --output-format jsonl -cmoe
+SamuelOliveirads
+commented
+Nov 1, 2026
+Copy link
+Copy Markdown
+Collaborator
+Author
+The existing MoE cache implementation obliterates the async cache of this PR for Qwen-3.8-Next. With the existing MoE cache it is possible to get up to 90 t/s TG using MTP vs ~60 t/s (static expert offload or this PR). For comparison, Strata (the current rage of the Internet) manages 110 t/s on my system with the same Qwen-3.8 model (which is impressive, but nowhere near the claimed 2-3X improvement). No, I don't buy the explanation given above. making the copy async should not suddenly reduce performance in the high hit rate scenario.
+What arguments did you use to “obliterate” the performance here? I tested results with similar VRAM budgets between Head Moe Cache and mca, as well as values close to your ncmoe from the previous comment and I didn’t see any situation where the result showed more than a 4% regression on llama-sweep-bench. I also tested it with a 5,120 token code request using -ncmoe 25 --moe-cache-mib 6000:
+Test
+TG
+Matched change
+Current MoE cache
+40.66 t/s
+reference
+New backend-owned hybrid
+44.09 t/s
++8.44%
+PR #2716
+44.64 t/s
++9.50%
+Current MoE cache + MTP draft 3
+54.13 t/s
++33.13%
+Although I can’t achieve the same t/s as yours, my delta doesn’t represent a significant difference. I also don’t see why we should compare MTP in one scenario and no MTP in another.
+There is also a caveat: testing with only a few tokens may not give the policy enough time to learn which experts to manage, for example with only 109 tokens it results in a regression of 11.45%.
+Another alternative is to create a new hybrid CPU/GPU compute back-end. I think the existing approach (here and also in llama.cpp) is kind of backwards. The back-end scheduler has zero knowledge of the specifics of the compute back-ends, and yet it orchestrates the entire graph allocation and computation, along with associated synchronizations between compute back-ends. While this could be considered to be useful when the goal is to support even the most exotic hardware used by exactly 2 users worldwide, it is detrimental to the optimum implementation of common compute back-ends such as CPU+CUDA (or CPU+Vulkan).
+I adopted your suggestion for a hybrid backend and took the opportunity to run some tests to ensure that the new ownership maintains the performance of this PR. I also extracted some logs:
+Operation
+Hybrid
+Head MoE Cache
+Improvement
+1 miss of 10 experts
+96.1 µs
+187.5 µs
+48.8% faster
+5 misses of 10 experts
+219.3 µs
+545.7 µs
+59.8% faster
+All hit
+82.4 µs
+69.8 µs
+18.1% slower
+These are operation-level measurements, with the model condition is roughly:
+miss frequency × saved miss cost > fixed hybrid overhead + capture loss
+Qwen has approximately 93.4% row hits, so only around 6.6% of rows benefit from CPU-miss execution. Meanwhile, every operation pays routing/readback, dispatch/join, and capture-bypass costs.
+I also explored several optimization options focused on the Qwen scenario, but honestly, I found very little that would be beneficial. One option is the CUDA graph, currently disabled on hybrid backend and could make up for part of the difference.
+SamuelOliveirads
+commented
+Nov 4, 2026
+Copy link
+Copy Markdown
+Collaborator
+Author
+@ikawrakow The hybrid backend is ready but I'm not satisfied with the results, it's a 3,000 lines of code with performance worse than what we have here:
+Model
+Static TG
+Existing GPU cache TG
+Hybrid TG
+Hybrid vs. cache
+Hybrid vs. static
+Qwen3.8 Flash Next
+34.38
+37.72
+35.55
+−5.74%
++3.42%
+DeepSeek V4 Flash 0731
+18.24
+20.53
+24.43
++18.97%
++33.91%
+GLM-5.3 Flash
+15.12
+10.05
+17.02
++69.42%
++12.62%
+As a result, I don’t plan to open a pull request for this, unless you consider it worthy of review. I’ve left it here: https://github.com/SamuelOliveirads/ik_llama.cpp/tree/feat/moe-hybrid-backend
+ikawrakow
+commented
+Nov 4, 2026
+Copy link
+Copy Markdown
+Owner
+I'll take a look, thanks.
+SamuelOliveirads
+mentioned this pull request
+Nov 9, 2026
+Implements CPU share for MoE Cache
+#2883
+Merged
+SamuelOliveirads
+closed this
+Nov 23, 2026
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+4 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

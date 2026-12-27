@@ -1,0 +1,523 @@
+VKNN — Vulkan Neural Network: dependency-free C++17 on-device inference engine that runs ONNX models entirely on Android GPUs. CNNs, YOLO, LLMs, VLMs, 3D Gaussian Splatting; int4 quantization; compile once to .vxm. - VKNN 1.1.0: splat rasterizer overhaul, GPU-resident KV cache, correctness hardening, app unload by katolikov · Pull Request #9 · katolikov/vknn
+
+VKNN 1.1.0: splat rasterizer overhaul, GPU-resident KV cache, correctness hardening, app unload by katolikov · Pull Request #9 · katolikov/vknn · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+katolikov
+commented
+Jul 9, 2026
+Copy link
+Copy Markdown
+Owner
+VKNN 1.1.0
+3D Gaussian-splat rasterizer overhaul
+The tile-entry sort is now a stable 4-pass LSD radix sort (replaces the padded bitonic network): ~30x less sort traffic at typical scene sizes.
+Tile entries are emitted at per-gaussian scanned offsets: renders are byte-reproducible run-to-run and across devices.
+Sort buffers persist across renders; the steady state is a single submission (no mid-render fence).
+Opacity-aware binning radius and a per-quadrant coverage mask cull work that provably cannot contribute — output stays byte-identical while entry counts drop ~2.5-4.5x.
+The compositor batches tile entries through shared memory and can pack ARGB on the GPU (no host conversion loop).
+Render resolution is decoupled from the encoder input size; the demo app renders the orbit view at 512x512.
+Net effect at 224x224: ~11x faster per render. The demo app orbits continuously while dragging (previously a render was issued only after lifting the finger).
+Engine-resident I/O links (GPU-resident LLM KV cache)
+New Session::linkOutputToInput API keeps designated outputs on the GPU and feeds them into the next run's inputs with ranged in-place copies — no host round-trip, values bit-exact.
+The chat and VLM decode loops adopt it: the per-token KV transfer (tens of MB each way) disappears; measured decode step ~1.6x faster, in-app chat throughput up ~30%.
+Host boundary pack/unpack conversions are parallelized (bit-identical output).
+Correctness hardening
+Unbound non-batch dynamic input dims are a hard compile error naming the dimension and the --dim flag to set (previously they silently froze, producing near-zero-cosine outputs on dynamic models).
+GridSample: the GPU fp16 path now implements real cubic sampling (it previously fell back to bilinear silently), reads grid coordinates at fp32, and saturates its stores.
+fp16 saturation to +/-65504 now also covers host boundary packs, weight uploads, and six overflow-capable kernels.
+Rebinding an input with a shape that packs differently from the compiled plan is rejected (previously it silently misread memory).
+Dynamic-shape chains resolve in one import pass; the shape-inference warning storm on deep encoders is gone.
+Each planned bucket logs an un-throttled CPU-fallback summary (op counts and first node names), and vknn_run_io rejects input files whose size does not match the declared payload.
+Demo app
+At most one heavy model stays resident: loading a model in any mode frees the previously loaded one first (fixes the double-load out-of-memory), and every mode has an explicit Unload control.
+App version 1.1 (versionCode 2).
+Notes
+The embedded shader set changed; per-model caches self-heal (one rebuild on first load).
+The APK attached is debug-signed (no release keystore is configured for the demo app).
+katolikov
+and others
+added 30 commits
+July 9, 2026 00:50
+app-demo: single-model residency coordinator with JVM state-machine t…
+…
+4289f71
+```
+…ests
+```
+Hard-error on unbound non-batch leading dims instead of freezing to b…
+…
+839b0b4
+```
+…atch
+
+A leading dynamic axis whose dim_param names something other than the batch
+(num_frames, views, ...) froze silently to batch=1, compiling a plan that
+truncates the caller's data and returns near-zero-cosine output with no
+diagnostic. The batch fallback now applies only to an unnamed leading axis or
+one whose symbol is batch-named (N/B/*batch*, case-insensitive); any other
+unbound leading symbol joins the aggregated hard error naming the symbols to
+bind with --dim. --list-dims reports such symbols as must-bind.
+```
+raster: replace the bitonic sort with a stable 4-pass GPU radix sort
+…
+2ad70d1
+```
+The tile-entry sort was a padded bitonic network: 253 barrier-separated
+dispatches at capacity 2^22, each touching the full key/value arrays. The
+new sort is a stable LSD radix sort over the 32-bit keys (4 passes x 8-bit
+digit): per-chunk 256-bin shared-memory histograms, one global exclusive
+scan over the digit-major histogram, and a stable ordered scatter into
+ping-pong key/value buffers (per-digit lane bitmasks give each entry its
+rank, so equal keys keep emit order). 12 dispatches total, no power-of-two
+padding, and only the real entries are sorted; the key-padding fill pass
+is gone and raster_ranges bounds by the live counter instead of skipping
+sentinel keys.
+```
+app-demo: every mode load frees the previously resident model through…
+…
+d71c959
+```
+… the residency coordinator
+```
+raster: persist the sort buffers and elide the count pass in the stea…
+…
+a4d763e
+```
+…dy state
+
+The ping-pong key/value pairs and the radix histogram move from per-render
+stack locals into grow-only Rasterizer members (ensureSortCapacity, 1.25x
+headroom over the emitted total, floor 2^16, power-of-two granularity).
+The count-only submission now runs only when no emitted total is known for
+the current Gaussian set or the persisted capacity lacks headroom; steady-
+state renders collapse to a single submission (preprocess + bin + sort +
+composite), removing one submit + fence round trip and the per-pose buffer
+alloc/free. A headroom breach in the elided path (emitted > capacity) grows
+the buffers and re-renders once; the retried capacity covers the measured
+total, so the retry cannot overflow.
+```
+app-demo: Unload control in each mode's top bar
+82348db
+app-demo: session frees run non-cancellable so teardown cannot leak a…
+…
+25041a7
+```
+… Vulkan device
+```
+Reject GPU-consumed input rebindings that pack differently from the plan
+…
+6cb479c
+```
+validateInputShape accepted any caller shape whose PADDED NC4 footprint
+matched the planned one. For an input consumed by a GPU segment the pack
+layout, push constants and dispatch geometry are frozen from the planned
+shape, so an equal-footprint reinterpretation with a different channel split
+(e.g. [1,1,H,W] bound against a planned [1,2,H,W] - both pad to one 4-lane
+block) packed channels differently and the kernels silently misread every
+value. The contract is now per consumer: GPU-consumed inputs must pack
+byte-identically (flat: equal element count; NC4HW4: equal N, C and spatial
+product), while CPU-only inputs keep the loose footprint-fit dynamic-reshape
+contract (ops recompute geometry from the runtime shape). The policy lives in
+boundShapeCompatible (nchw.h) so both branches are unit-tested directly.
+```
+raster: GPU-packed ARGB output and render size decoupled from the enc…
+…
+1e5f518
+```
+…oder
+
+renderPacked() composites straight into a packed 0xAARRGGBB uint buffer
+(Android Bitmap ARGB_8888 IntArray order), quantized on the GPU exactly
+like the fp32 path's round-half-up host pack (contraction-disabled fp32
+mul + add). render() and its fp32 output are unchanged for validation;
+both share renderInternal, and the composite shader selects the store via
+dims.w.
+
+nativeSplatLoad gains a renderSize argument: the rasterizer output side
+is now independent of the encoder input side (the intrinsics are
+normalized, so nativeSplatRender scales focal/center by the rasterizer
+size). The app renders at 512 while capturing at the encoder's 224, and
+nativeSplatRender returns the GPU-packed pixels through one
+SetIntArrayRegion with no per-pixel host loop.
+
+vknn_yonosplat grows the matching gate flags: --render S (rasterizer
+resolution), --repeat N (byte-identical fp32 re-render check + steady-
+state timing), --raw (fp32 dump), --packed (packed-ARGB dump verified
+against the quantized fp32 render).
+```
+app-demo: continuous orbit — every gesture update renders immediately
+…
+0ab6d0d
+```
+The 300 ms debounce between gesture and render is gone: drags, pinches,
+double taps, and zoom steps update the camera and call the view model on
+every motion event. The existing single-flight render loop (renderJobActive
+plus the trailing latest-camera coalesce) turns that stream into
+back-to-back renders of the newest pose, so the orbit tracks the finger at
+whatever rate the rasterizer sustains instead of waiting for finger-lift.
+```
+session: engine-resident output->input links (linkOutputToInput)
+…
+2ab57f9
+```
+A caller can declare that a graph output feeds a graph input on the next
+run, with per-run element ranges, so recurrent state (a decoder KV cache)
+stays inside the engine instead of round-tripping through the caller.
+Linked outputs return metadata-only entries; readResident() fetches the
+state; binding a linked input reinitializes it. CPU backend applies the
+ranged copies on host storage; the Segment virtuals carry the Vulkan
+device-resident path added separately. No links declared = byte-identical
+behavior.
+```
+GridSample fp16 path: real cubic kernel, fp32 grid coordinates, satur…
+…
+69f9846
+```
+…ating store
+
+Three defects in the default fp16 GPU GridSample:
+
+- The fp16 shader had no cubic branch: a mode=cubic/bicubic GridSample passed
+  the support gate but silently computed BILINEAR. The cubic kernel
+  (alpha=-0.75, per-tap reflection padding) now matches gridsample.comp and
+  the CPU oracle.
+
+- The grid was read as float16_t: normalized coordinates quantize at fp16 eps
+  (~4.9e-4 near |g|=1), drifting the sample point by up to ~0.5 px at
+  1920-wide inputs - a direct warp/UV-quality loss. The shader now reads the
+  grid as raw words decoded per a GRID_FP32 spec constant; a constant grid
+  always uploads fp32, and pinGridSampleGridFp32 (mirroring
+  pinGatherIndexFp32, stopping at the flat/NC4 frontier) pins runtime grid
+  chains to fp32 storage. markFp32's frontier walk no longer narrows a pinned
+  grid back to fp16 for an fp16 GridSample.
+
+- The output stored through raw f16vec4(): the cubic negative lobe overshoots
+  the input range by up to ~1.06x, so a near-fp16-max activation stored as
+  +/-inf. TO_STORE4 saturates to +/-65504; byte-identical for in-range
+  values.
+
+All shader variants (plain/_epi/_epi_rx) compile under glslc vulkan1.3;
+check_epi_sync and check_shader_contracts pass. Numerical device gate:
+coordinator (host build has no Vulkan device).
+```
+Saturate fp16 boundary packs and weight uploads to +/-65504
+…
+6e0f424
+```
+The engine's fp16 entry points disagreed on overflow: GPU activation stores
+saturate (vxSatF16) and --fp16 .vxm constants are pre-clamped
+(clampToFp16Range), but a graph input packed to an fp16 device buffer and a
+weight uploaded on the ONNX-load path converted through plain floatToHalf,
+which narrows any value beyond 65504 to +/-inf (an inf then feeds 0*inf =
+NaN and poisons the output). floatToHalfSat/floatToHalfSatBulk (NaN passes,
+in-range values bit-identical) now cover packToBuffer (flat and NC4 pack)
+and upload/uploadWeight, so the ONNX-load path uploads the same bytes the
+.vxm compile stores. Declared-dtype OUTPUT conversion keeps IEEE
+overflow-to-infinity for ONNX Runtime parity.
+```
+vulkan: device-resident link path (link_copy kernel, in-place KV fold)
+…
+5a2c311
+```
+The Vulkan segment implements the resident-link Segment hooks: a linked
+input's dedicated boundary buffer becomes the persistent state (pack is
+skipped unless the caller rebinds), a linked output skips its host
+download, and a link_copy dispatch at the head of the first command chunk
+folds the caller-declared canonical ranges from the output's previous-run
+values into the input in place. Ranges live in a small host-visible SSBO,
+so per-run slot moves update memory only — the command stream records
+once. The copy moves uint/uint16 words (bit-exact, layout-mapped for flat
+and NC4HW4 boundaries).
+```
+chat: engine-resident KV cache by default (--no-kv-link keeps the hos…
+…
+e58bedc
+```
+…t loop)
+
+vknn_chat links every present.N.{key,value} output to its past input up
+front (empty ranges = zero-initialized cache) and re-links per step with
+the ranges that fold the previous token's row into its slot, binding only
+input_ids/attention_mask/position_ids per run. The past buffers are
+neither allocated nor bound in this mode. --no-kv-link restores the
+host-side cache loop for A/B; both paths produce the same token stream.
+```
+Log an un-throttled per-bucket CPU-fallback summary at plan time
+…
+d2f542f
+```
+The per-node fallback warnings are throttled to 2 per op type, so a model
+with 50 CPU GridSamples printed 2 warnings and the user could believe the
+whole graph ran on the requested backend while a divergent (or slow) CPU
+implementation quietly handled part of it. Each bucket now logs one INFO
+summary: fallback count, per-op-type counts, and the first few node names
+with their refusal reasons, pointing at Session::fallbackReasons() and
+vknn_compile --support-report for the full list.
+```
+app+vlm: engine-resident KV for the chat decoder and the VLM decode loop
+…
+bf8e38b
+```
+The JNI chat Decoder links present->past up front and binds only
+id/mask/position per step; reset rebinds the zeroed cache with the
+pending fold cleared. The VLM (JNI bridge and vknn_vlm alike) links the
+S=1 decoder bucket's KV pairs: decode steps fold in-engine, and each turn
+boundary materializes the device cache back into the host past buffers
+via readResident() for the prefill bucket, which keeps its host flow.
+Link setup failure falls back to the host cache loop. vknn_vlm gains
+--no-kv-link for A/B.
+```
+raster: deterministic tile-entry emit via per-gaussian offsets
+…
+ed09fbb
+```
+The emit pass no longer reserves slots through a global atomicAdd (whose
+order varies run to run and flowed through the stable sort into pixel
+jitter at equal sort keys). Binning is now count -> scan -> emit: the
+duplicate shader's count mode writes each gaussian's tile-entry count, the
+shared exclusive-scan shader turns the counts into per-gaussian emit
+offsets in place and writes the exact entry total where the sort passes
+and the host read it, and the emit mode writes every entry at its scanned
+slot. Slot assignment is a pure function of the preprocess output, making
+renders byte-reproducible run to run.
+
+The atomic counter and its reset are gone (raster_fill.comp deleted); the
+sizing submission is the same prelude with a fence, so the steady state
+stays one submission per render.
+```
+app-demo: confine vknn_jni.cpp changes to the splat bridge
+…
+ce6a077
+```
+Restores the pre-existing formatting of the chat/VLM sections; the diff
+against main now touches only the splat section.
+```
+vulkan: parallelize the host boundary pack/unpack (bit-identical)
+…
+5755f6d
+```
+packToBuffer/unpackFromBuffer/downloadFlatOutput move their conversion
+cores into core/boundary_pack (host-compilable), partitioned with
+cpu::parallelFor: the NC4HW4 nests split over the (n, block, h) row
+product with the w sweep serial per row, and the flat fp16 converts chunk
+the contiguous range (floatToHalfBulk/halfToFloatBulk are bit-identical
+per element, so chunk boundaries cannot change a value). Outputs are
+byte-equal to the serial nest at any thread count — pinned by a host test
+against an independent serial reference over KV/image/frame/rank-2/
+odd-channel shapes. Call sites pass Config::cpuThreads. Plus the
+--no-kv-link note in the LLM doc.
+```
+chat: clang-format
+abf4d03
+chat+vlm: --timing flag (per-run pack/submit/unpack walls)
+562cf66
+Resolve chained dynamic-shape blocks in one fold pass; defer Transpos…
+…
+57d229c
+```
+…e on unresolved input
+
+A deep encoder whose every block reads Shape() of its own activations to
+build the next Reshape's target resolved one block per fold/infer
+alternation: constFold could only fold a Shape() whose input was resolved by
+the PREVIOUS inferShapes call, so the yonosplat single-view import needed 57
+full-graph rounds to converge and the 8-view encoder five. Every
+intermediate round re-warned 'Transpose: perm rank N != input rank 0' for
+each still-unresolved chain - 5818 false alarms on the single-view model -
+because the Transpose rule treated an UNRESOLVED input (empty shape) as a
+rank-0 perm mismatch.
+
+Two fixes:
+
+- The per-node shape rule is extracted as inferNodeShape and constFold
+  interleaves it with value folding inside its program-order walk: a target
+  vector folded earlier in the walk resolves its consumer's shape
+  immediately, which unblocks folding the next block's Shape() in the SAME
+  pass. Both models now converge in one productive fold round with zero
+  warnings.
+
+- Transpose defers silently on an unresolved input like every other rule;
+  the perm/rank-mismatch warning now fires only for a RESOLVED input whose
+  rank genuinely disagrees - a real model/import defect.
+
+Compiled bytes are unchanged: mobilenet_v2 and yonosplat single-view .vxm
+byte-identical before/after (the fixpoint is the same, reached faster).
+```
+app-demo: single-model residency (Unload + load-frees-previous) with …
+…
+706244d
+```
+…JVM state-machine tests
+
+# Conflicts:
+#	app-demo/app/src/main/java/com/vknn/chat/splat/SplatViewModel.kt
+```
+Saturate the fp16 stores of the six overflow-creating templated kernels
+…
+e97846b
+```
+batchnorm/batchnorm_rt (scale+shift), convtranspose (accumulated sum),
+einsum_outer (product), flat_reduce (Sum/Prod) and flat_layernorm
+(gamma*xhat+beta) can produce an out-of-fp16-range value from in-range
+inputs and stored it through a raw STORE() cast, landing +/-inf (which then
+feeds 0*inf = NaN downstream). TO_STORE saturates to +/-65504 like every
+other activation store; byte-identical for in-range values, and the fp32
+variant is unchanged (TO_STORE is the identity there).
+
+conv_gemm_ksplit's raw STORE() writes were audited and left alone: they are
+LDS copies of values already read from fp16 buffers, and its partial output
+buffer is fp32 - no overflow can be created there.
+
+Both SPIR-V variants of all six kernels compile; check_shader_contracts
+passes. Numerical device gate: coordinator.
+```
+vknn_run_io: reject an input .bin whose size differs from the declare…
+…
+1b03eeb
+```
+…d payload
+
+A short file (wrong shape or dtype on the producing side) zero-filled the
+tail and an oversized one was silently truncated - both ran successfully on
+garbage and surfaced as an inexplicable near-zero-cosine output. The runner
+now errors naming the file, the declared shape/dtype, and both byte counts.
+```
+raster: cooperative-batched compositor
+…
+ba02c0b
+```
+The per-tile compositor staged nothing: all 256 pixels of a tile walked
+the tile's full entry list independently, each issuing dependent scalar
+gd[] loads and the sortedIdx indirection per entry — the entry list was
+fetched up to 256 times per tile. The workgroup now consumes the list in
+256-entry batches: each thread stages one entry's nine used fields into
+shared memory (two vec4 + one float, ~9 KB), then every pixel walks the
+staged batch in list order, so each entry is fetched from global memory
+once per tile.
+
+The per-entry arithmetic and the front-to-back order are unchanged —
+identical operations on identical values — so the fp32 output is
+byte-identical to the per-pixel walk; both output modes (fp32 and packed
+ARGB) share the batching. A pixel that crosses the T < 1e-4 cutoff stops
+compositing, and the batch loop ends once a shared counter shows every
+pixel in the tile has stopped (the counter is read only across barriers,
+keeping the loop bound workgroup-uniform).
+```
+engine-resident output->input links: GPU KV cache without the host ro…
+…
+1f691b1
+```
+…und-trip, parallel boundary pack/unpack
+
+# Conflicts:
+#	app-demo/native/vknn_jni.cpp
+```
+correctness: dynamic-dim hard error, GridSample cubic + fp32 grid, fp…
+…
+a55a327
+```
+…16 saturation coverage, one-pass shape resolution, strict input rebinding, fallback visibility
+
+# Conflicts:
+#	src/backend/vulkan/vk_backend.cpp
+#	src/core/session.cpp
+```
+app-demo: version 1.1 (versionCode 2)
+90a345b
+katolikov
+added 3 commits
+July 9, 2026 02:10
+raster: opacity-aware binning radius
+…
+1947cb4
+```
+Two conservative culls in the preprocess, both removing only tile entries
+every covered pixel skips, so the composite is unchanged:
+
+- Gaussians with opacity below the compositor's 1/255 alpha cutoff are
+  dropped outright: alpha = min(0.99, opacity * exp(power <= 0)) never
+  reaches the cutoff anywhere (a small margin covers driver exp() rounding
+  above 1.0).
+- The binning radius shrinks from 3 sigma to the ring where the
+  conservative alpha bound crosses the cutoff: qform(conic, d) >=
+  |d|^2 / lambdaMax, so alpha <= opacity * exp(-0.5 |d|^2 / lambdaMax);
+  with rEff^2 = 2 ln(255 opacity) lambdaMax every farther pixel skips.
+  ceil + 1 pixel of pad dominates all fp32 rounding, and the 3-sigma
+  radius is only ever shrunk, never exceeded.
+
+Count and emit modes share the radius through the geometry buffer, so
+their entry totals stay consistent by construction. Validated in float32
+against adversarial exp rounding over randomized covariances and
+razor-band opacities (shrink-band probes only).
+```
+raster: per-quadrant coverage mask in the batched compositor
+…
+fd0796e
+```
+Alongside each staged entry, the staging thread computes a 4-bit coverage
+mask over the tile's 8x8 quadrants; pixel threads skip entries whose
+quadrant bit is clear before touching any of the entry's math. A bit
+clears only when a conservative alpha bound proves every pixel of the
+quadrant skips the entry anyway: alpha <= opacity * exp(-0.5 |d|^2 /
+lambdaMax) with lambdaMax overestimated from the staged conic as
+(a + c) / det(conic), the point-to-rect distance lower-bounding every
+covered pixel's |d|, and the same 1-pixel pad on the skip radius that the
+opacity-aware binning uses — so the surviving blend sequence, and the
+output, are unchanged. On any doubt (non-positive determinant or log
+term) the bit stays set.
+
+Validated in float32 with adversarial exp rounding: every cleared bit
+across randomized covariances, opacities, and tile offsets was checked
+exhaustively against all 64 of its quadrant's pixels (18k cleared bits,
+0 violations).
+```
+kv links: derive the fold source from the present output's own shape
+…
+77e18af
+```
+The VLM decode-bucket fold assumed the cache-concat present convention
+([1,KV,C+1,HD], new row at index C); this decoder's present carries only
+the produced rows ([1,KV,1,HD] at S=1), so every ranged link update was
+out of bounds and rejected mid-generation. The fold source is now the
+LAST row of the present output, with the row count read from the decode
+plan's own output shape (kvFoldRanges in io_link.h serves both
+conventions); the chat decoder and its host fold use the same derivation.
+
+A mid-stream link failure no longer aborts (or silently strands state):
+the drivers resync the host cache from the engine — readResident of the
+past state plus the pending present row — drop the links, and continue
+the same step on the host loop; the failure log names the tensor pair,
+slot, and engine status.
+
+Host tests pin the on-device geometry (32 kv-heads, C=512, head_dim 64,
+prefill 128 + S=1 decode buckets, folds crossing slot 209): linked ==
+unlinked logits byte-for-byte across two turns including a mid-stream
+resync, the pre-fix cache-concat ranges are rejected exactly as on
+device, and kvFoldRanges covers both conventions.
+```
+katolikov
+merged commit 7014bdd
+into
+main
+Jul 9, 2026
+katolikov
+deleted the
+release-1.1.0
+branch
+July 18, 2026 22:25
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

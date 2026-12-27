@@ -1,0 +1,243 @@
+Contribute to tangerineturtle1/NX2navi development by creating an account on GitHub.
+
+Keep an area load's texture staging inside the staging pool's blocks made at boot, instead of making about 1.1 GiB of new host memory in the load frame by DerHalbGrieche · Pull Request #731 · tangerineturtle1/NX2navi · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+DerHalbGrieche
+commented
+Nov 12, 2026
+Copy link
+Copy Markdown
+Contributor
+Problem
+Loading Hyrule Field makes about 3,100 textures and uploads them in one frame: 1.2 GiB of texture data. Each upload
+stages in host-visible memory that stays held until its upload batch completes, and the whole load lands in very few
+batches, so that one frame makes 221 staging buffers, 1.1 GiB of new host memory (vk_memory.c vk_staging: uploads
+over 2 MiB get a buffer of their own, and the staging pool kept only 2 blocks of 64 MiB). It is all given back a few
+frames later.
+On Linux with amdgpu every new 64 MiB block is a kernel allocation of host pages (GTT), which tries 2 MiB and 4 MiB
+pages first. Once the free 2 MiB blocks are used up, each try runs the kernel's direct compaction on the allocating
+thread. On an RX 6800 XT with 32 GB:
+In the frozen frames the texture thread sat inside DRM_IOCTL_AMDGPU_GEM_CREATE of 64 MiB host blocks for 30-360 ms
+per call, its CPU time equal to the wall time, while the kernel's compaction scanners went through 4-10 million pages
+per half second and the zone's free 2 MiB blocks went to 0 (/proc/vmstat, /proc/buddyinfo, sampled every 10 ms;
+the calls timed by a preloaded ioctl wrapper).
+The load frame then took 0.7 to 4.7 s instead of about 0.3 s ("the previous picture stayed for 1 frames, 4374 ms,
+while an area's textures were made"). How long depends on how fragmented free memory is at that moment, so it varies
+from run to run and from session to session: a 35-minute play session with the imports froze 2.4 s at its first
+area load and 7.1 s later on.
+Guest memory imported as dma-bufs (#730) makes this worse: the imports pin the game's pages, which
+compaction can't move, so with pinned pages in most of memory each compaction attempt scans the whole zone and fails.
+Without imports the same 1.1 GiB is allocated in the same frame and needs the same 2 MiB pages: in the run below
+without imports the Hyrule Field load's staging took 453 ms, and the kernel's compaction ran there too.
+Change
+vk_memory.c, staging only:
+The staging pool keeps 4 blocks of 64 MiB from its first use at boot on a discrete GPU (was 2). An integrated GPU
+keeps 2 as before: its host memory is the machine's RAM, where low memory already ended the game (Radeon 890M (UMA iGPU): FATAL "staging buffer failed (-2)" a few minutes into Hyrule Field, device-local heap fills before any commit check #465, Legion Go Z1 Extreme – Vulkan out of device memory when entering gameplay #567), and
+vk_mem_give_back can't release a pool's minimum blocks. Its loads just wait for batches sooner.
+stg_create: staging buffers and staging-arena chunks are made inside those blocks only (the allocator's
+NEVER_ALLOCATE flag). When the blocks are full, the kept staging buffers and the arena's idle chunks go first, then
+the oldest upload batch in flight is waited for and retired, so its staging can be used again; an arena chunk such a
+batch gives back is taken instead of making a new one. Only when that makes no room (the open batch's own staging,
+staging buffers their callers still hold, the blocks' fragmentation) does the pool grow by a block, and the log says
+so (vk: the staging pool grew by a block ...). After a device loss nothing is waited for.
+vk_upload_end: the outermost end also submits the open batch once its staging (buffers and arena chunks) reaches
+64 MiB (STG_FLUSH), besides NX2NAVI_UPLOAD_BATCH_MB's own limit, which stays unset by default. A load is then
+spread over batches that can retire while the rest is recorded. Nothing is submitted after a device loss
+(vk_upload_flush), and an upload whose parts land in two batches stays in order (queue order and the upload's
+barriers).
+Nothing else changes: buffers over 32 MiB (half a block) still get memory of their own, a refused staging buffer
+still takes the give-back path, and outside area loads a batch stays far below 64 MiB, so it is submitted where it
+was before.
+Testing
+Measured on 0.9.1 plus our local changes (this commit rebased onto 0.9.2 since: 0.9.2's early submit of large upload
+batches, NX2NAVI_UPLOAD_BATCH_MB, now also carries the 64 MiB limit, which this commit had put at the outermost
+vk_upload_begin before; same threshold, not measured again), all present on both sides: #628 (texture pool length), a
+build with -march=native for the runtime, the driver's submit thread for queue submissions (#701), guest memory
+imported as dma-bufs (#730, on by default there; off in the second table), and two small replay changes
+(an op-timing sample and a free list for occlusion segments). The texture-pool workaround for #177 was off
+(NX2NAVI_TEX_POOL_BLOCKS=0). RX 6800 XT (RADV NAVI21, Mesa 26.2.6), Ryzen 7 5700X, 32 GB, Linux 7.3.1 (CachyOS). A =
+with this change, B = without; interleaved pairs, 45 s of game time measured per run, frame limit off. The load columns
+are the frames the area loads took.
+The rebased commit was built and run on 0.9.2 (main 26f3dc4 plus #628, imports off as on main; 1 field pair against main
+plus #628 and #730 with its imports off): Hyrule Field load 354 ms (staging 9 ms) against 727 ms
+(staging 376 ms), 40.9 against 40.0 fps. The staging pool kept its 4 blocks without growing, the loads went out in
+batches of at most 64 MiB of staging (vk: upload batch submitted early ..., 16 or more in the run), and neither log
+has an error.
+With dma-buf imports (both sides ran under the same measuring wrapper, which times every ioctl and mmap call and
+costs a few fps on both), Hyrule Field, child Link outside the Market's gate, 3 pairs:
+run
+fps
+1% low
+Hyrule Field load
+staging in that frame
+kernel compaction (20-45 s)
+A1
+57.4
+41.1
+322 ms
+30 ms
+none
+A2
+60.4
+45.4
+324 ms
+36 ms
+none
+A3
+58.3
+42.5
+320 ms
+42 ms
+none
+B1
+56.9
+41.7
+4,374 ms
+4,014 ms
+172 direct compactions, 10 slow host allocations (3.8 s)
+B2
+58.8
+43.5
+2,715 ms
+2,384 ms
+21 direct compactions, 4 slow host allocations (2.3 s)
+B3
+57.9
+41.6
+704 ms
+369 ms
+15 direct compactions, 5 slow host allocations (0.3 s)
+A mean
+58.70
+43.0
+B mean
+57.87
+42.3
+A - B = +0.83 fps, standard error 1.04: no change in frame rate. The staging pool did not grow in any A run.
+These three pairs ran the first version of this commit; the final one (idle arena chunks also given up for room, no
+waits or submits after a device loss, 2 blocks on integrated GPUs) was checked with one more pair, which on this
+machine behaves the same: Hyrule Field load 311 ms (staging 18 ms, the pool did not grow, no slow host allocation, no
+compaction) against 392 ms (staging 49 ms; the load did not freeze in that B run).
+Kokiri Forest, in front of the Deku Tree (scripted save load, then a warp), 1 pair, no wrapper: A 68.4 fps (1% low
+59.9), B 65.8 fps (1% low 58.3); the same Hyrule Field load on the way took 317 ms with this change and 1,405 ms
+without (1,061 ms of it staging).
+Without dma-buf imports (NX2NAVI_DMABUF=0, the game's shadow copies as on main), Hyrule Field, 1 pair, final
+version. The Hyrule Field load takes two frames here: the first sets up the shadow copies of the new pools, the
+second makes the textures:
+run
+fps
+1% low
+Hyrule Field load (pools / textures)
+staging in it
+worst later load frame
+A
+43.1
+30.5
+561 + 357 ms
+10 ms
+701 ms (pool setup 612 ms)
+B
+42.6
+31.9
+506 + 847 ms
+453 ms
+657 ms (pool setup 557 ms)
+The texture frame's staging stall is gone without imports as well (453 -> 10 ms). Kernel compaction still ran in
+both runs (91 and 113 direct compactions): the shadow copies' own host memory, made when a pool is set up, meets the
+same fragmented memory (pool setups of 0.2-0.6 s on both sides). This change doesn't touch that path.
+Risks and cost
+On a discrete GPU 256 MiB of host-visible memory is held from boot instead of 128 MiB (on Windows it counts against
+the commit), and vk_mem_give_back can't release it. Integrated GPUs keep 128 MiB.
+During an area load the texture thread may wait for older upload batches when the blocks are full, with the upload
+lock held. A wait covers all the queue's work submitted ahead of that batch, tens of ms on a heavy frame; the load
+frames above spent 30-42 ms in staging in all, against 48-55 ms in the earlier runs that did not freeze.
+An upload over 32 MiB still gets memory of its own. The open batch's own staging, staging buffers callers hold
+(texel readbacks, the ASTC check, the menu art) and fragmentation of the blocks can still make the pool grow; it is
+logged, and none of the runs above did.
+Tested on Linux with RADV only. The code is the same on Windows; there it removes the same 1.1 GiB of short-lived
+allocations from the load frame, untested.
+Keep an area load's texture staging inside the staging pool's blocks …
+…
+cda7338
+```
+…made at boot, instead of making about 1.1 GiB of new host memory in the load frame.
+
+The staging pool keeps 4 blocks of 64 MiB from its first use on a discrete GPU (2 on an integrated one, as before). A staging buffer or arena chunk that does not fit them takes the room of the kept staging buffers and idle arena chunks, then of the oldest upload batches in flight, which it waits for; an arena chunk a waited-for batch gives back is taken instead of a new one. Only when that makes no room (the open batch's own staging, staging buffers their callers hold, the blocks' fragmentation) does the pool grow by a block, and the log says so. The outermost vk_upload_end submits the open batch once it holds 64 MiB of staging, besides the NX2NAVI_UPLOAD_BATCH_MB limit; nothing is submitted or waited for once the device is lost. Entering Hyrule Field made 221 staging buffers (1,131 MiB) in one frame; on Linux each new 64 MiB block is a kernel allocation that tries 2-4 MiB pages first, and with the free 2 MiB blocks used up the kernel compacted memory inside those allocations: 30-360 ms each, and the load frame took up to 4.7 s instead of about 0.3 s (RX 6800 XT, amdgpu, 32 GB).
+```
+DerHalbGrieche
+mentioned this pull request
+Nov 12, 2026
+Import guest memory as dma-bufs through udmabuf on Linux instead of keeping shadow copies of it
+#730
+Open
+schoperena
+commented
+Nov 13, 2026
+Copy link
+Copy Markdown
+Contributor
+A device lost on 0.9.2 (Windows, RTX 5060 Ti 16 GB, driver 621.24, Ryzen 7 5800X, 32 GB RAM) that this change looks aimed at.
+The game was left on the title screen, so the attract demo loaded Market_Child, HyruleField_Child, Market_Child and HyruleField_Child in turn. Before the fourth load the host-visible heap was already near its budget, and that load made about 1.9 GiB of new staging buffers in one frame:
+```
+[host] mem: heaps frame 1800: heap 0 (device) used 1539 of 15284 MiB, ...; heap 1 (host) used 5921 of 7479 MiB, vma 5 blocks 679 MiB, ...
+[host] scene: HyruleField_Child loads (frame 1829, world - s)
+[host] vk: texture pool: an area load of about 6351 textures was made in 1 frames (NX2NAVI_POOL_LOAD_BACKLOG)
+[host] vk: occlusion query pool creation failed (-2): samples-passed counters report 0
+[host] dlaa: DLSS feature creation failed (bad00002): DLAA off for this run
+[host] texup: frame 1836: 4902.7 ms frame, texture work 4148.3 ms; created 6263 in 299.0 ms; uploads 6112 (1994.1 MiB) in 3631.5 ms: staging 2714.2 ms (601 new buffers, 1945.9 MiB), storage copy 555.5 ms, ASTC record 252.6 ms
+[host] vk: GPU breadcrumbs: the GPU last reached ASTC decode chunk 3276; everything before ASTC decode chunk 3276 had finished
+[host] vk:   last started 7592: dispatch 15 of submission 12854: 1x1x1 groups, cs 19680e6f77492882
+[host] vk: video memory when the device was lost: 7424 MiB in use of a budget of 15417 MiB
+[host] vk: device fault address 0: write invalid at 0x11548c0000, precision 0x1000
+FATAL: vk: the GPU device was lost (seen at: the wait for a submission's commands).
+[host] fatal: memory commit: this process 24967 MB, the system 34647 of 49052 MB
+```
+5921 MiB in use plus 1946 MiB of new staging is more than the 7479 MiB of heap 1. The first allocations that failed after that were the occlusion query pool (-2, VK_ERROR_OUT_OF_DEVICE_MEMORY) and the DLSS feature, and the device was lost a few submissions later. Device-local memory was only half used. Earlier in the same run there were also two MapPhysicalMemory ... failed 0x10801 (alias ... used, heap 0x1afe00000) lines (#725, #732). The last dispatch named is the same cs 19680e6f77492882 as in #772, so that report may have the same cause.
+A run that loaded a save straight into the market (one area load instead of four) did not crash. Pressing Start before the demo begins avoids it for now. I can test a build of this PR on the same machine if that helps.
+schoperena
+commented
+Nov 13, 2026
+Copy link
+Copy Markdown
+Contributor
+Tested this PR on the machine from my comment above (RTX 5060 Ti 16 GB, driver 621.24, Ryzen 7 5800X, Windows): v0.9.2 with only cda7338 applied, built with the launcher's toolchain, trace = perf on.
+The load that crashed before (title-screen attract demo, then a save that loads into Hyrule Field) now goes through, and no device was lost in about 5 minutes of play afterwards, 4 of them in Castle Town:
+v0.9.2
+v0.9.2 + #731
+staging made in the load frame
+601 new buffers, 1945.9 MiB
+64 new buffers, 511.8 MiB
+load frame
+4902.7 ms
+1224.8 ms
+texture work in it
+4148.3 ms (staging 2714.2 ms)
+677.4 ms (staging 101.1 ms)
+heap 1 (host, 7479 MiB) after it
+over budget: occlusion query pool -2, DLSS feature bad00002, device lost
+6053 → 6279 MiB, no failed allocation
+Uploads of about the same size both times (6112 vs 6093, about 1.99 GiB). The log shows staging pool created (4 blocks of 64 MiB kept) and 32 upload batch submitted early lines of 27-96 MiB each in that load. Frame rates in play are the same as before (replay-bound on the CPU), as expected.
+MapPhysicalMemory ... failed 0x10801 still shows on entering Castle Town (26 lines), which is #725 / #732 and not this PR's area.
+mrwadepro
+mentioned this pull request
+Nov 13, 2026
+RX 570 + Ryzen 7 2700X on Linux: reach a 1% low of 30 fps in every scene
+#828
+Open
+3 tasks
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+2 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

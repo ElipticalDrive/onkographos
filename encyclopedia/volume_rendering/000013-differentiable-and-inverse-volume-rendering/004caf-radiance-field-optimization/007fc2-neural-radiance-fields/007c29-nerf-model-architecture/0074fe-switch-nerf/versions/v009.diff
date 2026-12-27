@@ -1,0 +1,135 @@
+--- v008.md
++++ v009.md
+@@ -9,5 +9,5 @@
+ 
+ **Data Structures:**
+-1.  **Hash Experts ($N$ experts):** A set of $N$ multi-resolution hash encoding networks. Each expert $i$ has a distinct resolution range [S1]. The hash map size is typically $2^{22}$ entries per resolution level [S1].
++1.  **Hash Experts ($N$ experts):** A set of $N$ multi-resolution hash encoding networks [S1]. Each expert $i$ has a distinct resolution range [S1]. The hash map size is typically $2^{22}$ entries per resolution level [S1].
+ 2.  **Gating Network ($G$):** A hash-based network (multi-resolution hash encoding) that maps $\mathbf{x}$ to gate values [S1].
+ 3.  **Prediction Heads:** Small MLPs for density and color prediction [S1].
+@@ -21,5 +21,5 @@
+ 
+ **Numbered Steps:**
+-1.  **Gating Network Forward:** For a 3D point $\mathbf{x}$, the gating network $G$ computes a feature encoding $\mathbf{f}_g$ by looking up the hash grid. A small MLP processes $\mathbf{f}_g$ to produce raw gate values [S1].
++1.  **Gating Network Forward:** For a 3D point $\mathbf{x}$, the gating network $G$ computes a feature encoding $\mathbf{f}_g$ by looking up the hash grid [S1]. A small MLP processes $\mathbf{f}_g$ to produce raw gate values [S1].
+ 2.  **Gate Normalization:** Apply Softmax to the raw gate values to obtain gate probabilities $G(\mathbf{x}) = [g_1, g_2, \dots, g_N]$ [S1].
+ 3.  **Expert Selection:** Perform a Top-1 operation to select the expert index $i = \arg \max_k (g_k)$ [S1].
+@@ -45,20 +45,33 @@
+ 
+ def softmax(x):
+-    e_x = np.exp(x - np.max(x))
++    e_x = np.exp(x - np.max(x, axis=-1, keepdims=True))
+     return e_x / e_x.sum(axis=-1, keepdims=True)
+ 
++def linear_layer(x, W, b):
++    return x @ W + b
++
+ def spherical_harmonics(d, degree=4):
+-    # Standard SH evaluation for degree 4 (9 coefficients per component)
+-    return np.sin(np.arange(degree)[:, None] * np.pi * d[None, :])
++    # Standard SH evaluation for degree 4 (9 coefficients per component) [G]
++    coeffs = np.zeros((9, 3))
++    coeffs[0, :] = 0.282095
++    coeffs[1, :] = -0.488603 * d[:, 1]
++    coeffs[2, :] = 0.488603 * d[:, 2]
++    coeffs[3, :] = 0.488603 * d[:, 0]
++    coeffs[4, :] = 1.092548 * d[:, 0] * d[:, 1]
++    coeffs[5, :] = -1.092548 * d[:, 1] * d[:, 2]
++    coeffs[6, :] = 0.315392 * (3 * d[:, 2]**2 - 1)
++    coeffs[7, :] = -1.092548 * d[:, 0] * d[:, 2]
++    coeffs[8, :] = 0.546274 * (d[:, 0]**2 - d[:, 1]**2)
++    return coeffs
+ 
+-def switch_nerf_forward(x, d, a, gating_hash, experts_hash, density_head, color_head, N_experts):
+-    # 1. Gating Network
+-    gate_features = gating_hash[x] # Standard hash lookup simulation
+-    raw_gates = density_head(gate_features) # Reusing density_head as small MLP for gates
++def switch_nerf_forward(x, d, a, gating_hash, experts_hash, gate_W, gate_b, density_W, density_b, color_W, color_b, N_experts):
++    # 1. Gating Network Forward
++    gate_features = gating_hash[x]
++    raw_gates = linear_layer(gate_features, gate_W, gate_b)
+     gates = softmax(raw_gates)
+ 
+     # 2. Expert Selection (Top-1)
+-    expert_idx = np.argmax(gates)
+-    gate_value = gates[expert_idx]
++    expert_idx = np.argmax(gates, axis=-1)
++    gate_value = np.take_along_axis(gates, expert_idx[:, None], axis=-1)
+ 
+     # 3. Expert Feature Encoding
+@@ -72,11 +85,11 @@
+ 
+     # 6. Feature Concatenation
+-    final_features = np.concatenate([gated_features, sh_d, a])
++    final_features = np.concatenate([gated_features, sh_d, a], axis=-1)
+ 
+     # 7. Density Prediction
+-    sigma = density_head(gated_features)
++    sigma = linear_layer(gated_features, density_W, density_b)
+ 
+     # 8. Color Prediction
+-    c = color_head(final_features)
++    c = linear_layer(final_features, color_W, color_b)
+ 
+     return sigma, c, gates, expert_idx
+@@ -84,14 +97,16 @@
+ def switch_nerf_render(rays, model_params, N_samples):
+     origins, directions = rays[:, :3], rays[:, 3:]
+-    t_vals = np.linspace(0, 1, N_samples)
++    t_vals = np.linspace(0, 1, N_samples + 1)
+     xyz = origins[:, None, :] + t_vals[None, :, None] * directions[:, None, :]
+-
++    
+     sigmas, colors, gates, expert_indices = switch_nerf_forward(
+         xyz, directions, model_params['appearance_embedding'],
+         model_params['gating_hash'], model_params['experts_hash'],
+-        model_params['density_head'], model_params['color_head'],
++        model_params['gate_W'], model_params['gate_b'],
++        model_params['density_W'], model_params['density_b'],
++        model_params['color_W'], model_params['color_b'],
+         model_params['N_experts']
+     )
+-
++    
+     deltas = t_vals[1:] - t_vals[:-1]
+     alpha = 1.0 - np.exp(-sigmas * deltas)
+@@ -103,8 +118,8 @@
+ def switch_nerf_loss(rendered_colors, ground_truth_colors, gates, expert_indices, N_experts, lambda_balance):
+     L_r = np.mean((rendered_colors - ground_truth_colors) ** 2)
+-
++    
+     expert_counts = np.bincount(expert_indices, minlength=N_experts)
+     f_n = expert_counts / expert_counts.sum()
+-
++    
+     g_n = np.zeros(N_experts)
+     for i in range(N_experts):
+@@ -112,5 +127,5 @@
+         if mask.sum() > 0:
+             g_n[i] = gates[mask].mean()
+-
++            
+     L_b = np.sum(f_n * g_n)
+     L_o = L_r + lambda_balance * L_b
+@@ -119,11 +134,11 @@
+ 
+ **Edge Cases and Pitfalls:**
+-*   **Non-differentiable Selection:** The discrete Top-1 selection of experts is not differentiable. The method addresses this by multiplying the gate values to the expert outputs, adding a connection between the gating network and experts, allowing gradients to flow back through the gate values [S1].
+-*   **Memory and Computation:** Using multiple gating networks increases memory and computation cost significantly. The method uses only one gating network to avoid this [S1].
++*   **Non-differentiable Selection:** The discrete Top-1 selection of experts is not differentiable [S1]. The method addresses this by multiplying the gate values to the expert outputs, adding a connection between the gating network and experts, allowing gradients to flow back through the gate values [S1].
++*   **Memory and Computation:** Using multiple gating networks increases memory and computation cost significantly [S1]. The method uses only one gating network to avoid this [S1].
+ *   **Hash Dispatching Efficiency:** To avoid extra memory allocation and performance drops, the dispatching of 3D points is seamlessly integrated into the CUDA implementation of the hash lookup, merging hashing and dispatching [S1].
+ ## Subtopics
+ 
+ ### Switch-NeRF
+-The predecessor method using an MLP-based gating network and homogeneous MLP experts. It learns homogeneous representations of the scene [S1].
++The predecessor method using an MLP-based gating network and homogeneous MLP experts [S1]. It learns homogeneous representations of the scene [S1].
+ 
+ ### Switch-NeRF++ (Homo.)
+@@ -138,5 +153,5 @@
+ *   **Scaling:** Demonstrated on large-scale scenes, including an urban region of 6.5km² with 13k images (UrbanBIS) [S1].
+ *   **Strengths:** End-to-end trainable, no heuristic supervision needed, handles large-scale scenes efficiently, heterogeneous experts capture diverse scene scales [S1].
+-*   **Limitations:** Requires careful tuning of expert resolution ranges for heterogeneity.
++*   **Limitations:** Requires careful tuning of expert resolution ranges for heterogeneity [S1].
+ *   **When to use:** Large-scale scene reconstruction where efficiency and scalability are critical, and scene content varies significantly in scale and detail [S1].
+ *   **When not to use:** Small-scale scenes where a single NeRF or homogeneous expert suffices, or when computational resources are extremely limited [S1].

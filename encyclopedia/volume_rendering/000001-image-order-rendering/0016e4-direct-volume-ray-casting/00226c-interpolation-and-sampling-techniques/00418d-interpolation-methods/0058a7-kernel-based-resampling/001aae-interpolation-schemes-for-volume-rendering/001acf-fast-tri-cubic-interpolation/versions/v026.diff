@@ -1,0 +1,100 @@
+--- v025.md
++++ v026.md
+@@ -7,5 +7,5 @@
+ 
+ ## How it works
+-The method reconstructs a continuous signal from discrete voxel samples by evaluating a separable cubic B-spline kernel [S1, S2]. The core optimization reduces the number of required texture lookups by combining the four 1D weights into two linear interpolation operations per axis [S2].
++The method reconstructs a continuous signal from discrete voxel samples by evaluating a separable cubic B-spline kernel [S1, S2]. The core optimization reduces the number of required texture lookups by combining the four 1D weights into two hardware linear fetches per axis [S2].
+ 
+ ### Inputs and Outputs
+@@ -36,57 +36,36 @@
+ $$
+ 
+-### Optimization: Linear Combination of Trilinear Samples
+-To exploit hardware linear interpolation, the 1D sum is rewritten as a linear combination of two terms, each computed via a single linear interpolation [S1, S2]:
++### Optimization: Hardware Linear Fetches
++To exploit hardware linear interpolation, the 1D sum is rewritten as a linear combination of two terms, each evaluated via a single hardware linear fetch at a shifted coordinate [S1, S2]:
+ 
+ $$
+-f_{\text{cub}}(x) = g_0(\alpha) \cdot f_{\text{lin},0} + g_1(\alpha) \cdot f_{\text{lin},1}
++f_{\text{cub}}(x) = g_0(\alpha) \cdot f_{[x]-h_0(\alpha)} + g_1(\alpha) \cdot f_{[x]+h_1(\alpha)}
+ $$
+ 
+-Where:
+-*   $f_{\text{lin},0}$ is the linear interpolation between $f_{i-1}$ and $f_i$ [S2].
+-*   $f_{\text{lin},1}$ is the linear interpolation between $f_{i+1}$ and $f_{i+2}$ [S2].
+-*   $g_0(\alpha) = w_0(\alpha) + w_1(\alpha)$ [S2].
+-*   $g_1(\alpha) = w_2(\alpha) + w_3(\alpha)$ [S2].
+-
+-The linear interpolations are performed at specific offsets derived from the weights [S2]:
++Where the weight and offset functions are [S2]:
+ 
+ $$
+ \begin{aligned}
+-f_{\text{lin},0} &= \text{lerp}(f_{i-1}, f_i, \frac{w_1(\alpha)}{w_0(\alpha) + w_1(\alpha)}) \\
+-f_{\text{lin},1} &= \text{lerp}(f_{i+1}, f_{i+2}, \frac{w_3(\alpha)}{w_2(\alpha) + w_3(\alpha)})
+-\end{aligned}
+-$$
+-
+-Alternatively, using pre-computed offset functions $h_k(\alpha)$ [S2]:
+-
+-$$
+-\begin{aligned}
++g_0(\alpha) &= w_0(\alpha) + w_1(\alpha) \\
+ h_0(\alpha) &= 1 - \frac{w_1(\alpha)}{w_0(\alpha) + w_1(\alpha)} \\
++g_1(\alpha) &= w_2(\alpha) + w_3(\alpha) \\
+ h_1(\alpha) &= 1 + \frac{w_3(\alpha)}{w_2(\alpha) + w_3(\alpha)}
+ \end{aligned}
+ $$
+ 
+-Thus:
+-$$
+-\begin{aligned}
+-f_{\text{lin},0} &= f_{i - h_0(\alpha)} \quad (\text{conceptually, using hardware linear filtering}) \\
+-f_{\text{lin},1} &= f_{i+1 + h_1(\alpha)}
+-\end{aligned}
+-$$
+-
+-*Note: In practice, hardware linear filtering computes $\text{lerp}(f_a, f_b, t)$ where $t$ is the fractional part of the coordinate relative to the integer grid [G]. The offset functions $h_k$ effectively shift the sampling coordinate to achieve the correct weighted average [S2].*
++The terms $f_{[x]-h_0(\alpha)}$ and $f_{[x]+h_1(\alpha)}$ are evaluated using the GPU's hardwired linear filtering unit at the exact floating-point coordinates $i - h_0(\alpha)$ and $i + h_1(\alpha)$ [S2]. This replaces four independent texture lookups with two hardware-accelerated linear fetches [S2].
+ 
+ ### 3D Extension (Tri-Cubic)
+ A naive tri-cubic filter requires 64 texture fetches ($4 \times 4 \times 4$) [S2]. The fast method requires only 8 tri-linear texture fetches [S2].
+-The 3D value $V(x,y,z)$ is computed as:
++The 3D value $V(x,y,z)$ is computed by combining the 8 tri-linear fetches at coordinates formed by the Cartesian product of the 1D shifted coordinates [S2]:
+ 
+ $$
+-V(x,y,z) = \sum_{k \in \{0,1\}} \sum_{j \in \{0,1\}} \sum_{i \in \{0,1\}} G_i(x) G_j(y) G_k(z) \cdot \text{TriLerp}(P_{ijk})
++V(x,y,z) = \sum_{a \in \{0,1\}} \sum_{b \in \{0,1\}} \sum_{c \in \{0,1\}} g_a(\alpha_x) g_b(\alpha_y) g_c(\alpha_z) \cdot \text{TriLerp}(c_{x,a}, c_{y,b}, c_{z,c})
+ $$
+ 
+-Where $G_0 = g_0, G_1 = g_1$ for each axis, and $P_{ijk}$ are the 8 corner points of the voxel containing the query point, shifted by the respective $h$ offsets [S2].
++where $c_{x,0} = i_x - h_0(\alpha_x)$, $c_{x,1} = i_x + h_1(\alpha_x)$, and similarly for $y$ and $z$ axes [S2].
+ 
+ ### Pseudocode
+-The following pseudocode implements the 1D fast cubic B-spline interpolation [S1, S2]. The 3D case is a separable application of this logic [S2].
++The following pseudocode implements the 1D fast cubic B-spline interpolation [S1, S2]. The 3D case is a separable application of this logic [S2]. `sample` represents a hardware tri-linear texture fetch.
+ 
+ ```python
+@@ -129,10 +108,8 @@
+     t0z = w1z / g0z if g0z != 0 else 0.0
+     t1z = w3z / g1z if g1z != 0 else 0.0
+-    cx0 = ix - 1.0 + t0x
+-    cx1 = ix + 1.0 + t1x
+-    cy0 = iy - 1.0 + t0y
+-    cy1 = iy + 1.0 + t1y
+-    cz0 = iz - 1.0 + t0z
+-    cz1 = iz + 1.0 + t1z
++    # Coordinates for hardware linear fetches: i - h0 = i - 1 + t0, i + h1 = i + 1 + t1
++    cx0 = ix - 1.0 + t0x; cx1 = ix + 1.0 + t1x
++    cy0 = iy - 1.0 + t0y; cy1 = iy + 1.0 + t1y
++    cz0 = iz - 1.0 + t0z; cz1 = iz + 1.0 + t1z
+     v000 = volume.sample(cx0, cy0, cz0)
+     v001 = volume.sample(cx0, cy0, cz1)
+@@ -181,5 +158,5 @@
+ 
+ ## Background
+-The method was published by Sigg and Hadwiger in 2005 [S2]. It is based on the principle of exploiting the separability of tensor-product B-splines and the hardwired linear interpolation units of GPUs [S1, S2].
++The method was introduced by Sigg and Hadwiger, with details in [SH05], and described in [S2]. It is based on the principle of exploiting the separability of tensor-product B-splines and the hardwired linear interpolation units of GPUs [S1, S2].
+ 
+ ## Sources

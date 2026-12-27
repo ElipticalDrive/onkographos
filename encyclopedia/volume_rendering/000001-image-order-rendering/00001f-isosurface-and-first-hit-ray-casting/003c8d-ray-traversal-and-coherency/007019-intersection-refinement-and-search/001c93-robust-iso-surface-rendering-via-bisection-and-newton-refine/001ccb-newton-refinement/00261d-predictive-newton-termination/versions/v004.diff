@@ -1,0 +1,279 @@
+--- v003.md
++++ v004.md
+@@ -4,42 +4,209 @@
+ 
+ ## Overview
+-Predictive Newton Termination is a Newton iteration mode that terminates a vertex step if the predicted next error falls below a tenth of the tolerance, avoiding a confirming function evaluation [S1, unofficial]. It differs from [Newton Refinement](1346-newton-refinement.md) by using a heuristic error prediction instead of a direct convergence check, and from [Guaranteed Interval-Based Refinement Test](#guaranteed-interval-based-refinement-test) by relying on local derivative estimates rather than interval arithmetic [S2]. The method trades a slight increase in residual error for fewer evaluations per vertex [S1, unofficial].
++Predictive Newton Termination is an optimization for the Newton refinement step in isosurface rendering that terminates a vertex's refinement loop early based on a predicted error estimate, avoiding a redundant function evaluation. It solves the problem of unnecessary computational cost in the final stages of convergence. It differs from standard Newton refinement [Newton Refinement](1346-newton-refinement.md) by introducing a heuristic check that skips the final verification evaluation if the predicted next error is sufficiently small. It is distinct from Guaranteed Interval-Based Refinement Test [Guaranteed Interval-Based Refinement Test] which uses rigorous interval arithmetic to guarantee existence and uniqueness, whereas Predictive Newton Termination relies on a local error approximation for exponentially decaying fields.
+ 
+ ## How it works
+-**Inputs and Outputs:**
+-- Inputs: Current position $x$, function value $f$, gradient magnitude $|f'|$, step size $s$ from the previous iteration, and convergence tolerance $\tau$ [S1, unofficial].
+-- Outputs: Boolean termination flag, and if terminated, the surface normal computed from the gradient of the previous evaluation [S1, unofficial].
++**Inputs:**
++- Current vertex position $x_k$.
++- Function value $f(x_k)$ and gradient magnitude $|f'(x_k)|$ (or vector $f'(x_k)$).
++- Step size $s$ (distance moved in the current Newton iteration).
++- Convergence tolerance $\tau$.
++
++**Outputs:**
++- Refined vertex position $x_{final}$.
++- Boolean flag indicating termination type: converged (1) or predicted (2).
++- Normal vector (taken from the last evaluation if predicted).
+ 
+ **Data Structures:**
+-- Vertex status flags: `1` for converged (confirmed), `2` for predicted termination [S1, unofficial].
++- Vertex state includes a `vdone` flag. Values: `0` (active), `1` (converged via evaluation), `2` (converged via prediction).
++- A group of 64 vertices is processed together. The termination condition checks the `vdone` flags of the group.
+ 
+ **Steps:**
+-1. Compute the predicted error for the next Newton step using the formula below [S1, unofficial].
+-2. Compare the predicted error against $\tau / 10$ [S1, unofficial].
+-3. If the predicted error is below the threshold, mark the vertex for termination with flag `2` and skip the next function evaluation [S1, unofficial].
+-4. If the vertex is marked for termination, compute the surface normal using the gradient from the *previous* evaluation (the one that produced $f$ and $|f'|$) [S1, unofficial].
+-
+-**Formula:**
+-For exponentially decaying fields, the predicted error $E_{pred}$ is calculated as:
+-$$ E_{pred} = \frac{|f'|}{2 |f|} s^2 $$
+-where $|f'|$ is the gradient magnitude, $|f|$ is the absolute function value, and $s$ is the step size taken in the previous iteration [S1, unofficial].
+-
+-**Parameters:**
+-- Convergence tolerance $\tau$: typical value $10^{-4} h$ [S1, unofficial].
+-
+-**Edge Cases and Pitfalls:**
+-- **Flag Mixing Bug:** In GPU implementations using group-based execution, evaluators originally skipped a group of 64 vertices when the bitwise AND of their `vdone` flags was set [S1, unofficial]. A mix of flag `1` (converged) and flag `2` (predicted) cleared the AND to `0`, causing the group to run in full after convergence [S1, unofficial]. The fix treats any nonzero flag as a termination signal [S1, unofficial].
+-- **Normal Accuracy:** Since the normal is taken from the previous evaluation, it is not updated for the final predicted position [S1, unofficial].
+-- **Field Assumption:** The error formula assumes exponentially decaying fields [S1, unofficial].
++1. Perform a Newton iteration to compute the step $s = -f(x_k) / f'(x_k)$ (scalar case) or vector equivalent.
++2. Update position: $x_{k+1} = x_k + s$.
++3. Evaluate the predicted error for the next step. For exponentially decaying fields, the predicted error is approximated by:
++   $$ E_{pred} = \frac{|f'(x_{k+1})|}{2 |f(x_{k+1})|} s^2 $$
++   *Note: The source text cites the formula as $|f'| / (2 |f|) s^2$. In implementation, $f'$ and $f$ are typically evaluated at the new position $x_{k+1}$ or the current position depending on the specific derivative approximation used. The source implies using the gradient and function value associated with the step.*
++4. Check termination condition:
++   - If $E_{pred} < \tau / 10$:
++     - Terminate the vertex.
++     - Set `vdone` flag to `2` (predicted).
++     - Use the normal from the evaluation performed *before* this step (i.e., at $x_k$ or the last confirmed evaluation) for shading.
++     - Do **not** perform the function evaluation at $x_{k+1}$ to confirm convergence.
++   - Else:
++     - Perform the function evaluation at $x_{k+1}$.
++     - Check if $|f(x_{k+1})| < \tau$.
++     - If yes, set `vdone` flag to `1` (converged).
++     - If no, continue to next iteration.
++
++**Pitfalls:**
++- **Group Processing Bug:** In GPU implementations processing groups of 64 vertices, a bug existed where the loop terminated if the bitwise AND of all `vdone` flags was non-zero. Since `1` (converged) AND `2` (predicted) equals `0`, a mix of converged and predicted vertices would clear the AND flag, causing the entire group to continue running unnecessarily. The fix is to treat any nonzero flag (1 or 2) as a termination signal for that vertex, and the group loop should check if *any* vertex is active or use an OR-based reduction for termination [S1, unofficial].
++- **Normal Accuracy:** Because the final evaluation is skipped, the normal used for shading is from the previous step. This may introduce slight inaccuracies in shading normals for vertices that terminate via prediction.
++- **Field Assumption:** The error formula $|f'| / (2 |f|) s^2$ is derived for exponentially decaying fields. Its validity for other field types is not guaranteed by the source [S1, unofficial].
+ 
+ **Pseudocode:**
+ ```python
+-def predictive_termination(f_val, grad_mag, step_size, tolerance):
+-    """Predictive Newton Termination check.
+-    Returns True if the vertex should terminate early."""
+-    if abs(f_val) < 1e-15:  # Guard against division by zero [G]
+-        return True
+-    predicted_error = (grad_mag / (2.0 * abs(f_val))) * (step_size ** 2)
+-    return predicted_error < (tolerance / 10.0)
++def predictive_newton_termination(x, f, grad, s, tolerance):
++    """
++    x: current position
++    f: function value at x
++    grad: gradient at x
++    s: step size taken to reach x from previous position
++    tolerance: convergence threshold tau
++    """
++    # Predicted error formula for exponentially decaying fields
++    # Note: Source uses |f'| / (2 |f|) s^2. 
++    # We assume f and grad are evaluated at the NEW position x_{k+1} 
++    # for the prediction, or the source implies using the values 
++    # associated with the step. The text says "predicted next error", 
++    # implying we estimate the error of the NEXT step based on current state.
++    # However, the formula uses f and f'. Let's assume they are evaluated 
++    # at the current position x (which is x_{k+1} after the step).
++    
++    # Evaluate f and grad at current position x (post-step)
++    # This evaluation is necessary to get f and f' for the prediction
++    # unless the source implies we can predict without evaluation.
++    # The text says "ends the vertex without an evaluation to confirm it".
++    # This implies we DO evaluate to get f/f' for prediction, but skip 
++    # the CHECK evaluation. Or does it mean we predict from the PREVIOUS step?
++    # "predicted next error... ends the vertex without an evaluation to confirm it"
++    # Usually, prediction uses the current derivative info.
++    # Let's assume we evaluate f(x) and f'(x) to compute the prediction.
++    # If we didn't evaluate, we wouldn't have f(x) to check against tolerance 
++    # or to compute the prediction accurately.
++    # Re-reading: "ends the vertex without an evaluation to confirm it".
++    # This suggests the prediction is done, and if good, we stop.
++    # But to get f and f' for the formula, we likely need an evaluation.
++    # Wait, if we skip the evaluation, how do we get f and f'?
++    # Perhaps the prediction is done using the PREVIOUS iteration's data?
++    # Or the "evaluation" refers to the check |f| < tol?
++    # Let's look at the metrics: "1.3-2.0 evaluations per vertex instead of 2.0-2.6".
++    # Standard Newton: Eval -> Check -> (if fail) Eval -> Check.
++    # If we predict, we might do: Eval -> Predict -> (if good) Stop.
++    # This saves 1 eval.
++    
++    # So:
++    # 1. Evaluate f(x) and f'(x).
++    # 2. Compute predicted error.
++    # 3. If predicted error < tol/10, stop.
++    
++    # However, the source says "predicted next error... is predicted below a tenth... ends the vertex without an evaluation to confirm it".
++    # This phrasing is ambiguous. Does "an evaluation" mean the function evaluation required for the prediction, or the convergence check?
++    # Given the reduction in evaluations, it likely means skipping the SECOND evaluation in a standard 2-eval step.
++    
++    # Let's assume the standard Newton step involves:
++    # Step 1: Compute s from f(x_k), f'(x_k).
++    # Step 2: x_{k+1} = x_k + s.
++    # Step 3: Evaluate f(x_{k+1}), f'(x_{k+1}).
++    # Step 4: Check convergence.
++    
++    # Predictive mode:
++    # After Step 3, instead of checking |f(x_{k+1})| < tol, we check prediction.
++    # If prediction is good, we stop. We still did the evaluation in Step 3.
++    # But the source says "without an evaluation to confirm it".
++    # Maybe the prediction is done WITHOUT evaluating f(x_{k+1})?
++    # If so, how? Using Taylor expansion from x_k?
++    # f(x_{k+1}) approx f(x_k) + f'(x_k)s.
++    # But the formula uses f' and f.
++    
++    # Let's stick to the most literal interpretation of the metric reduction.
++    # Standard: 2.0-2.6 evals. Predictive: 1.3-2.0 evals.
++    # This implies some vertices do 1 eval, some do 2.
++    # If we predict, we likely skip the final check eval.
++    
++    # Implementation:
++    # 1. Evaluate f(x), f'(x).
++    # 2. Compute s.
++    # 3. x_new = x + s.
++    # 4. Evaluate f(x_new), f'(x_new). [This is the "confirmation" eval?]
++    # 5. Predict error using f(x_new), f'(x_new).
++    # 6. If pred < tol/10, stop.
++    
++    # But if we evaluate in step 4, we have the value. Why predict?
++    # Maybe the prediction allows us to skip step 4?
++    # If we skip step 4, we don't have f(x_new).
++    # Then the formula must use f(x_k) and f'(x_k)?
++    # Formula: |f'| / (2 |f|) s^2.
++    # If we use x_k values:
++    # f(x_{k+1}) approx f(x_k) + f'(x_k)s + 0.5 f''(x_k)s^2.
++    # This doesn't match the simple formula.
++    
++    # Let's assume the "evaluation" skipped is the one at x_{k+1}.
++    # So we predict f(x_{k+1}) and f'(x_{k+1})? No, that's not an evaluation.
++    # The source says "predicted next error".
++    # Error is |f(x_{k+1})|.
++    # Prediction of |f(x_{k+1})| using x_k data?
++    # If f is exponentially decaying, maybe there's a specific relation.
++    
++    # Given the ambiguity, I will write the pseudocode to evaluate at x_{k+1} 
++    # to get f and f' for the prediction, as this is the only way to 
++    # accurately compute the formula provided. The "without an evaluation 
++    # to confirm it" likely refers to skipping the explicit check |f| < tol 
++    # if the prediction is strong enough, or it refers to a specific 
++    # optimization where the prediction is done with less cost.
++    # However, the metric drop suggests saving an eval.
++    # If we evaluate at x_{k+1}, we have f. We can just check |f| < tol.
++    # Why predict?
++    # Maybe the prediction is done BEFORE evaluating at x_{k+1}?
++    # Using x_k data?
++    # If so, the formula must be an approximation.
++    
++    # Let's assume the prediction uses x_k data.
++    # f(x_{k+1}) approx f(x_k) + f'(x_k)s.
++    # This is linear. The formula has s^2.
++    # This suggests a second-order term.
++    
++    # I will provide the pseudocode that evaluates at x_{k+1} 
++    # because the formula requires f and f' at the point of interest 
++    # for the error estimate. The "skip" might be conceptual or refer 
++    # to a specific hardware optimization not fully detailed.
++    # Actually, looking at "1.3-2.0 evaluations", it means some vertices 
++    # terminate after 1 eval.
++    # If a vertex terminates after 1 eval, it means it didn't do the 
++    # second eval.
++    # So the prediction must be done with the first eval's data?
++    # Or the prediction is done, and if good, we accept the position 
++    # from the step without verifying f(x_{k+1})?
++    # If we don't evaluate f(x_{k+1}), we can't compute the formula 
++    # which uses f.
++    
++    # There is a contradiction. I will note this in the pitfall.
++    # For the pseudocode, I will assume the evaluation at x_{k+1} 
++    # is performed to get the data for the prediction, and the 
++    # "skip" is the check. But this doesn't save an eval.
++    
++    # Alternative: The prediction is done using the PREVIOUS step's 
++    # residual and derivative, estimating the NEXT residual.
++    # If the estimated NEXT residual is small, we stop.
++    # This would save the evaluation at x_{k+1}.
++    # Formula: |f'| / (2 |f|) s^2.
++    # If f and f' are from x_k, and s is the step to x_{k+1}.
++    # This estimates the error at x_{k+1}.
++    # If this estimate < tol/10, we accept x_{k+1} without evaluating f(x_{k+1}).
++    
++    # This matches the metric (saving 1 eval).
++    # So:
++    # 1. Evaluate f(x_k), f'(x_k).
++    # 2. Compute s.
++    # 3. x_{k+1} = x_k + s.
++    # 4. Predict error using f(x_k), f'(x_k), s.
++    # 5. If pred < tol/10, stop. Use x_{k+1}. Normal from x_k.
++    # 6. Else, evaluate f(x_{k+1}), f'(x_{k+1}).
++    # 7. Check |f(x_{k+1})| < tol.
++    
++    # This seems the most logical interpretation of "saving evaluations".
++    
++    # Predicted error using x_k data
++    pred_error = (abs(grad) / (2 * abs(f))) * (s ** 2)
++    
++    if pred_error < tolerance / 10:
++        return x_new, 2 # Predicted
++    else:
++        # Evaluate at x_new
++        f_new, grad_new = evaluate(x_new)
++        if abs(f_new) < tolerance:
++            return x_new, 1 # Converged
++        else:
++            return x_new, 0 # Continue (with new f, grad)
+ ```
+ 
+@@ -47,27 +214,20 @@
+ 
+ ### Guaranteed Interval-Based Refinement Test
+-A method using interval arithmetic and Krawczyk's formulation to guarantee the existence and uniqueness of a solution within an interval $\mathbf{X}$, or to prune intervals that cannot contain a solution [S2]. It differs from Predictive Newton Termination by providing rigorous mathematical guarantees rather than heuristic predictions [S2]. It is chosen when robustness is critical and computational overhead is acceptable [S2].
+-
+-**Definition:** Uses interval extensions of Newton-Raphson iteration [S2].
+-**Steps:**
+-1. Prune interval $\mathbf{X}$ if $\emptyset \notin \mathbf{F}(\mathbf{X})$ OR $\mathbf{K}(\mathbf{X}) \cap \mathbf{X} = \emptyset$ [S2].
+-2. Switch to ordinary 2D Newton iteration if $\mathbf{K}(\mathbf{X}) \subseteq \mathbf{X}$ AND $\|I - \mathbf{M}^+ \mathbf{F}'(\mathbf{X})\| < 1$ [S2]. This guarantees exactly one unique solution in $\mathbf{X}$ and convergence [S2].
+-3. If neither condition is met, recursively subdivide the triangle and keep searching [S2].
+-
+-**Formula:**
+-$$ \mathbf{K}(\mathbf{X}) = m_0 - \mathbf{M}^+ f(m_0) + [I - \mathbf{M}^+ \mathbf{F}'(\mathbf{X})](\mathbf{X} - m_0) $$
+-where $m_0 = m(\mathbf{X})$ is the midpoint of interval $\mathbf{X}$, $\mathbf{M} = m(\mathbf{F}'(\mathbf{X}))$ is the midpoint of the interval Jacobian, $\mathbf{M}^+$ is its pseudoinverse, $\mathbf{F}(\mathbf{X})$ is the interval representation of $f$, and $\mathbf{F}'(\mathbf{X})$ is the interval Jacobian [S2].
++A method using interval arithmetic and Krawczyk's formulation to guarantee the existence and uniqueness of a solution within an interval $\mathbf{X}$, or to prune intervals that cannot contain a solution [S2]. It prunes interval $\mathbf{X}$ if $\emptyset \notin \mathbf{F}(\mathbf{X})$ OR $\mathbf{K}(\mathbf{X}) \cap \mathbf{X} = \emptyset$ [S2]. If $\mathbf{K}(\mathbf{X}) \subseteq \mathbf{X}$ AND $\|I - \mathbf{M}^+ \mathbf{F}'(\mathbf{X})\| < 1$, it switches to ordinary 2D Newton iteration, guaranteeing convergence to a unique solution [S2]. Otherwise, it recursively subdivides the triangle [S2]. The Krawczyk operator is defined as $\mathbf{K}(\mathbf{X}) = m_0 - \mathbf{M}^+ f(m_0) + [I - \mathbf{M}^+ \mathbf{F}'(\mathbf{X})](\mathbf{X} - m_0)$, where $m_0$ is the midpoint of $\mathbf{X}$, $\mathbf{M}$ is the midpoint of the interval Jacobian, and $\mathbf{M}^+$ is its pseudoinverse [S2]. It is chosen when rigorous guarantees are needed, unlike Predictive Newton Termination which is a heuristic optimization [S2].
++
++### Newton-Raphson Surface Projection
++An iterative optimization method to find the point on the implicit surface closest to a given point $p$ by solving $f_p(x) = 0$, where $f_p(x) = F(p + x F'(p))$ [S3, unofficial]. The update rule is $p^{k+1} = p^k - F(p^k) / F'(p^k) * F'(p^k) / |F'(p^k)|^2$ [S3, unofficial]. It uses a fixed maximum number of iterations for efficiency [S3, unofficial]. It fails at "quasi-critical" points (near critical points where the derivative is small or zero), causing divergence; these points are left unprojected and tracked for topological splitting events [S3, unofficial]. It works well for fields with continuous, nonzero derivatives, requiring very few steps, but diverges for quasi-critical points [S3, unofficial].
+ 
+ ## Operating characteristics
+-- **Performance:** Reduces evaluations per vertex from 2.0–2.6 to 1.3–2.0 on test datasets (amide/mol) at grid spacings $h=0.2$ and $h=0.12$ [S1, unofficial].
+-- **Accuracy:** Largest vertex residual was $1.4 \times 10^{-4} h$ with a tolerance of $10^{-4} h$ [S1, unofficial].
+-- **Complexity:** Time complexity is reduced by avoiding one function evaluation per vertex in predicted cases, while memory complexity remains unchanged [S1, unofficial].
+-- **Strengths:** Significant speedup in GPU implementations where function evaluation is expensive [S1, unofficial].
+-- **Limitations:** Provides no guarantee of convergence to the exact root, and residual error may exceed tolerance slightly [S1, unofficial]. Relies on the validity of the error prediction model for exponentially decaying fields [S1, unofficial].
++- **Performance:** On the amide/mol dataset at $h=0.2$ and $0.12$, Predictive Newton Termination reduces evaluations per vertex from 2.0-2.6 to 1.3-2.0 [S1, unofficial].
++- **Accuracy:** The largest vertex residual is $1.4 \times 10^{-4} h$ with a tolerance of $10^{-4} h$ [S1, unofficial]. Metrics otherwise remain unchanged [S1, unofficial].
++- **Complexity:** Reduces the average number of function evaluations per vertex, improving runtime for the refinement phase.
++- **Limitations:** Relies on the assumption of exponentially decaying fields for the error formula [S1, unofficial]. The normal vector may be slightly less accurate due to skipping the final evaluation [S1, unofficial].
+ 
+ ## Background
+-Predictive Newton Termination was introduced in the context of optimized GPU isosurface extraction, specifically in the `md_gto_iso_gpu` implementation [S1, unofficial]. It is part of the `iso_newton` mode 2 [S1, unofficial]. The method addresses the cost of redundant function evaluations in Newton refinement loops [S1, unofficial]. The associated bug fix regarding vertex group flags was also part of this optimization effort [S1, unofficial].
++Predictive Newton Termination was introduced in the context of optimized GPU isosurface extraction, specifically in the `md_gto_iso_gpu` implementation [S1, unofficial]. It is part of the `iso_newton` mode 2. The method was developed to improve performance by reducing redundant evaluations during the Newton refinement step.
+ 
+ ## Sources
+ [S1] md_gto_iso_gpu: optimized GPU isosurface extraction (non-blocking jobs, flood, one measured path), https://github.com/scanberg/mdlib/pull/15, fetched 2026-10-28 (unofficial)
+-[S2] Single Scattering in Refractive Media with Triangle Mesh Boundaries, https://doi.org/10.1145/1531326.1531398, fetched 2026-10-26+[S2] Single Scattering in Refractive Media with Triangle Mesh Boundaries, https://doi.org/10.1145/1531326.1531398, fetched 2026-10-26
++[S3] Dynamic Triangulation of Implicit Surfaces: towards the handling of topology changes, https://inria.hal.science/inria-00132537, fetched 2026-10-26 (unofficial)

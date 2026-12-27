@@ -1,0 +1,704 @@
+healpix for the geo-sciences. Contribute to espg/healpix-geo development by creating an account on GitHub.
+
+add the morton indexing scheme via mortie-core by espg · Pull Request #2 · espg/healpix-geo · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+espg
+commented
+Sep 11, 2026
+Copy link
+Copy Markdown
+Owner
+Fork-internal review scaffolding for the upstream PR staged in pr_body_dep.md (espg posts upstream; answers keewis's offer on GRID4EARTH#234, tracked as espg/mortie#203). Adds crates.io mortie-core 0.1.0 to the core crate and exposes the packed-morton codec as a fourth morton indexing scheme: core scalar/morton + vectorized/morton modules (nested/ring/zuniq conversions, level extraction, parent, containment-is-truncation, canonical-word validation), Grid scheme support, and a codec-only morton static class in the JS bindings. Verified: cargo test workspace green (102+52), wasm32 build compiles, vitest 89 tests green (95 with the typecheck branch applied).
+add the morton indexing scheme via mortie-core
+acb23da
+espg
+commented
+Sep 11, 2026
+View reviewed changes
+Comment thread
+healpix-geo-js/src/grid.rs
+Outdated
+Scheme::Nested => hash,
+Scheme::Ring => healpix::nested::get(level).to_ring(hash),
+Scheme::Zuniq => healpix::nested::to_zuniq(level, hash),
+Scheme::Morton => morton_scalar::conversion::from_nested(&hash, &level),
+espg
+Sep 11, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+🤖 from Claude (review)
+BLOCKING — morton → morton is not the identity for point words, and no conversion round-trip survives them.
+from_morton_checked (grid.rs:57-73) deliberately admits max-encoded point words as "valid ids of their level-29 cell". But to_nested throws the Kind away, so this arm re-encodes every point word as the area word at level 29. Measured through the built bindings:
+```
+POINT  = 4107282860161892400n   // from_nested_point(164 << 52), is_canonical == true
+g29.toScheme(POINT, "morton") -> 4107282860161892381n   // identity? false
+```
+The docstring three lines up (grid.rs:290) and the public toScheme doc (grid.rs:712-714) both state "morton → morton are the identity", and tests/morton.test.ts:100 asserts that — but only with an area word, so the suite never sees it.
+Fuzzed over 400k random u64s, partitioned by kind (mortie_core::decimal_morton::kind_of):
+```
+depth=29 point=false  total=75140  roundtrip_fail=0
+depth=29 point=true   total=75001  roundtrip_fail=75001
+area words: 99794 tested, from_nested(to_nested(w)) != w for 0
+```
+So it is 100% of point words, 0% of area words — for to_nested/from_nested, for to_zuniq/from_zuniq, and for toScheme. Area words are flawless; the whole defect is the id class this PR chose to accept.
+The sharp version: from_morton_checked's own docstring rejects non-canonical words because one "would silently alias another id of the same cell" — yet 4107282860161892400n (point) and 4107282860161892381n (area) are two distinct canonical words that from_morton_checked maps to the same (level, hash). The predicate it validates with is not injective into the pair it returns, which is exactly what makes this arm lossy.
+Two clean fixes, in preference order:
+Reject point words in from_morton_checked — Grid and IndexingScheme are about cells; a point is an encoder-side concept with no area claim and no meaningful vertex/vertices. Keep from_nested_point as a codec-only constructor in the core crate. Every doc claim in this PR then becomes true as written, and there is no lossy path to document.
+Keep accepting them and make the round-trip kind-preserving (to_nested would have to surface the Kind, or the re-encode would need a point branch) — then fix contains (see the hierarchy.rs comments) and add point coverage to the round-trip tests.
+Either way this needs a test: today nothing in the 154 rust + 89 vitest tests puts a point word through a conversion.
+espg
+Sep 11, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+🤖 from Claude
+Took option (1): point words are now rejected at the Grid boundary — d645ba5.
+from_morton_checked decodes only canonical area words; a Kind::Point word gets "<id> is a max-encoded point word, not a morton cell id". That makes the decode injective into (level, hash), so morton → morton really is the identity, healpixToLonLat → lonLatToHealpix round-trips, and the morton ↔ zuniq crossing is lossless for every id the surface accepts. The doc at grid.rs:290 and the toScheme doc now hold as written, and the constructor doc says outright that a morton grid takes area words only.
+The predicate is a new conversion::is_point in the core crate (total over every bit pattern, documented as saying nothing about decodability — pair with is_canonical), so the wasm crate doesn't need a direct mortie-core dependency.
+Tests for the id class that had no coverage: grid.rs::test_rejects_invalid_morton_cells now asserts vertex_impl and to_scheme_impl reject the point word (it previously asserted is_ok()); morton.rs::test_rejects_point_words covers all three statics plus the area twin still working; and tests/morton.test.ts pins both halves from JS with the two golden words side by side — POINT_L29 = 4107282860161892400n, AREA_L29 = 4107282860161892381n.
+The core crate keeps full point support — from_nested_point, to_nested, is_canonical, and contains now handles them correctly (see the hierarchy.rs:28 thread). A dedicated point surface for the bindings is named as a follow-up in the PR body rather than left implicit.
+espg
+commented
+Sep 11, 2026
+View reviewed changes
+Comment thread
+healpix-geo-js/src/grid.rs
+Outdated
+/// word carrying junk in those bits would silently alias another id of the
+/// same cell. Max-encoded point words (a coordinate cast to level 29 with
+/// no area claim) are valid ids of their level-29 cell.
+pub(crate) fn from_morton_checked(cell: u64) -> Result<(u8, u64), String> {
+espg
+Sep 11, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+🤖 from Claude (review)
+SHOULD-FIX — this is where the point-word decision gets made; see the BLOCKING comment on grid.rs:310 for the consequences.
+The docstring justifies rejecting non-canonical words because such a word "would silently alias another id of the same cell", then in the very next sentence admits point words — which alias by exactly that definition. 4107282860161892400n (point) and 4107282860161892381n (area) are both is_canonical, both decode to (29, 164 << 52), and are indistinguishable in everything this function returns.
+Recommendation: reject Kind::Point here.
+```
+use mortie_core::decimal_morton::{kind_of, Kind};
+
+if kind_of(cell) == Kind::Point {
+    return Err(format!(
+        "{} is a max-encoded point word, not an area cell id",
+        cell
+    ));
+}
+```
+That makes the Grid surface total and injective, keeps toScheme's identity claim honest, and leaves conversion::from_nested_point available to anyone who wants the codec-level point constructor. It also makes the PR body's "behaves exactly like zuniq under the established rules" true.
+If you'd rather keep them, the docstring needs to say plainly that a point id is not preserved by toScheme/healpixToLonLat → lonLatToHealpix and that morton.contains has a hole at level 29 — and tests/morton.test.ts needs a case pinning whichever behavior you pick.
+espg
+Sep 11, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+🤖 from Claude
+Done as recommended — d645ba5 rejects Kind::Point here.
+Shape is slightly different from your sketch only to keep the wasm crate free of a direct mortie-core dependency: the kind test is a new conversion::is_point in the core crate, and from_morton_checked reads
+```
+if !morton_scalar::conversion::is_canonical(&cell) {
+    return Err(format!("{} is not a valid morton cell id", cell));
+}
+if morton_scalar::conversion::is_point(&cell) {
+    return Err(format!(
+        "{} is a max-encoded point word, not a morton cell id",
+        cell
+    ));
+}
+```
+The docstring now spells out why rather than asserting points are cell ids: a point and the level-29 area cell covering it are two distinct canonical words decoding to the same (level, hash), so nothing downstream can tell them apart and no round-trip preserves them; and a point claims no area, which is exactly what vertex/vertices need. conversion::from_nested_point stays available as the codec-level constructor.
+Since the three morton statics decode through this same function, they reject points too — called out in the morton class docstring so it isn't a surprise from JS.
+espg
+commented
+Sep 11, 2026
+View reviewed changes
+Comment thread
+healpix-geo/src/scalar/morton/hierarchy.rs
+Outdated
+/// True iff truncating `descendant` to `ancestor`'s depth yields exactly
+/// `ancestor` — no coordinate math involved. Reflexive for canonical area
+/// words (`contains(w, w)` is true); false whenever either word does not
+/// decode or `ancestor` is not canonical.
+espg
+Sep 11, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+🤖 from Claude (review)
+SHOULD-FIX — the docstring's canonicality guarantee is false.
+false whenever either word does not decode or ancestor is not canonical
+contains is reflexive for every decodable word, canonical or not, because coarsen(w, k) returns w unchanged when k >= native — it never re-canonicalizes. Verified with the PR's own junk word from conversion.rs:145:
+```
+let w    = from_nested(&164, &3);
+let junk = w | (1 << 30);        // is_canonical(&junk) == false
+contains(&junk, &junk)  ==  true     // doc says this must be false
+contains(&junk, &child) ==  false    // the non-reflexive cases do hold
+contains(&w, &junk)     ==  false
+```
+So the guarantee only holds for the proper ancestor cases. The JS layer happens to be safe (from_morton_checked filters both arguments before contains_impl is called), but the core crate is the surface keewis would take as a dependency, and this is the kind of sentence a downstream consumer builds an assumption on.
+Pick one:
+narrow the doc: "false whenever either word does not decode, or ancestor is not canonical and the two words differ"; or
+make it true: is_canonical(ancestor) && depth(..) <= depth(..) && coarsen(..) == Some(*ancestor). That costs one extra decode and makes the function say what it claims, which for a hierarchy predicate feels worth it.
+The second also removes a footgun in vectorized::morton::hierarchy::contains, which unlike its siblings in that module does no validation at all — a junk ancestor there silently returns true for itself instead of panicking.
+espg
+Sep 11, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+🤖 from Claude
+Took the second option, and went further than tightening the predicate: contains is now decided on the decoded cell paths rather than on bit patterns — 79d2637. That fixes this and the level-29 hole below in one move.
+```
+pub fn contains(ancestor: &u64, descendant: &u64) -> bool {
+    use super::conversion::{is_canonical, is_point, to_nested};
+
+    if is_point(ancestor) || !is_canonical(ancestor) || !is_canonical(descendant) {
+        return false;
+    }
+
+    // canonicality implies both words decode
+    let (nested_a, depth_a) = to_nested(ancestor).unwrap();
+    let (nested_b, depth_b) = to_nested(descendant).unwrap();
+
+    depth_a <= depth_b && nested_b >> (2 * u32::from(depth_b - depth_a)) == nested_a
+}
+```
+So reflexivity is now precise rather than narrowed in prose: it holds exactly on canonical area words. A non-canonical word is not an id, so contains(junk, junk) is false; your w | (1 << 30) case and contains(&0, &0) / contains(&u64::MAX, &u64::MAX) are pinned in test_contains_requires_a_canonical_ancestor.
+The doc was rewritten to state the rule as three bullets (ancestor must be a canonical area word; descendant may be any canonical word; truth is path truncation) instead of a guarantee with an exception. The vectorized::contains footgun goes with it — it delegates, so a junk ancestor now yields all-false instead of true for itself; its doc says so and the vectorized test covers it.
+espg
+commented
+Sep 11, 2026
+View reviewed changes
+Comment thread
+healpix-geo/src/scalar/morton/hierarchy.rs
+Outdated
+/// decode or `ancestor` is not canonical.
+pub fn contains(ancestor: &u64, descendant: &u64) -> bool {
+depth(ancestor) <= depth(descendant)
+&& mortie::coarsen(*descendant, depth(ancestor)) == Some(*ancestor)
+espg
+Sep 11, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+🤖 from Claude (review)
+SHOULD-FIX — containment has a hole at level 29: a point word is contained by every proper ancestor but not by the level-29 area cell that covers it.
+```
+let n29   = 164u64 << (2 * 26);
+let point = from_nested_point(&n29);          // canonical, depth 29
+let area29 = from_nested(&n29, &29);          // canonical, depth 29, same cell
+
+contains(&from_nested(&164, &3), &point) == true    // depth  3 ancestor: yes
+contains(&area29,                &point) == false   // depth 29 ancestor: NO
+contains(&point,                 &point) == true
+```
+The cause is structural: depth(ancestor) <= depth(descendant) passes (29 <= 29), then coarsen(point, 29) hits k >= native and hands back the point word unchanged, which is != area29. So the containment lattice is monotone for 28 levels and then breaks at the last one.
+This is a silent wrong answer in exactly the use the PR body sells the scheme for — "ancestor/descendant testing is plain prefix truncation ... what our tiled Zarr stores key on". A max-resolution point tested against the level-29 tile it falls in comes back false.
+If point words get rejected at the Grid/binding layer (see the grid.rs:64 comment) this stops being reachable from JS, but contains is public in the core crate and still returns the wrong answer there. Simplest fix that keeps the semantics honest: coarsen the descendant through its kind, e.g. compare coarsen(from_nested(to_nested(descendant)), ..) for the point case, or document the level-29 point/area distinction as intentional and add a test pinning it either way. Right now neither the doc nor the tests mention it.
+espg
+Sep 11, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+🤖 from Claude
+Closed rather than documented — 79d2637. Comparing truncated words was the bug; contains now compares the cells the words name, so coarsen's k >= native short-circuit is out of the path entirely:
+```
+depth_a <= depth_b && nested_b >> (2 * u32::from(depth_b - depth_a)) == nested_a
+```
+Your three cases now read:
+```
+contains(&from_nested(&164, &3), &point) == true    // proper ancestor: still yes
+contains(&area29,                &point) == true    // was false, the hole
+contains(&point,                 &point) == false   // a point claims no area
+```
+The last one is a deliberate consequence and is documented: an ancestor must be a canonical area word, so a point contains nothing — not even itself, and not the area cell it sits in. The containment lattice is now monotone all the way to 29, which is what the "ancestor/descendant testing is plain prefix truncation" claim in the PR body needs. (This is the core-crate fix; the Grid/bindings layer separately rejects point ids per the grid.rs:64 thread, but the two are independent — the core crate answers correctly on its own now.)
+test_contains_covers_point_words pins all of it: point contained by its level-29 area cell, by the level-3 ancestor and by the base cell; not contained by a sibling; and containing nothing itself. Depth-equal is the >> 0 case, so the point/area twin comparison is a plain cell equality.
+espg
+commented
+Sep 11, 2026
+View reviewed changes
+Comment thread
+healpix-geo/src/scalar/morton/hierarchy.rs
+Outdated
+///
+/// Returns the word unchanged when `depth >=` its own depth, and `None` if
+/// the word does not decode.
+pub fn parent(hash: &u64, depth: &u8) -> Option<u64> {
+espg
+Sep 11, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+🤖 from Claude (review)
+SHOULD-FIX — two convention divergences here that an upstream reviewer will hit, and the PR body claims "same layout and calling conventions" as zuniq.
+1. hierarchy means something else in this repo. In every other scheme module it is the adjacency surface, not the parent/child one:
+```
+scalar/nested/hierarchy.rs  -> neighbours, kth_neighbours, kth_neighbourhood
+scalar/ring/hierarchy.rs    -> neighbours, kth_neighbours, kth_neighbourhood
+scalar/zuniq/hierarchy.rs   -> neighbours, kth_neighbours, kth_neighbourhood
+scalar/morton/hierarchy.rs  -> depth, parent, contains          <- this PR
+```
+The new module has zero neighbour functions, so morton is the one scheme where hierarchy does not mean what it means everywhere else — and whoever adds morton neighbours later finds the name taken. Consider levels.rs, tree.rs, or folding depth/parent/contains into conversion.rs alongside is_canonical, and leaving hierarchy free for the adjacency functions.
+2. parent takes an absolute target depth; the existing parent takes a relative delta.
+```
+// vectorized/nested/hierarchy.rs:56 (existing)
+pub fn parents(ipix: &[u64], delta_depth: u8, nthreads: usize) -> Vec<u64>   // coarsen BY delta
+
+// scalar/morton/hierarchy.rs:16 (this PR)
+pub fn parent(hash: &u64, depth: &u8) -> Option<u64>                          // coarsen TO depth
+```
+Same crate, same module name, same function name, opposite meaning of the second argument — nested::hierarchy::parents(ids, 2) drops two levels, morton::hierarchy::parent(id, 2) lands at level 2. That is a genuine trap, and it is silent (both are u8, both return plausible words). The JS side inherits it as morton.parent(cell, level).
+Suggest renaming to make the absolute reading unmissable — ancestor_at, truncate_to, or just coarsen (which is what mortie_core calls it and what this delegates to). If the name has to stay parent, the docstring should say "at the absolute level depth, not depth levels up" and point at nested::hierarchy::parents for the contrast.
+Minor, same line: the vectorized twin is parent (singular) while the existing vectorized batch is parents (plural).
+espg
+Sep 11, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+🤖 from Claude
+Point (2) is fixed, point (1) is declined with a note in the PR body — 3286024.
+(2) renamed parent → ancestor, scalar and vectorized, and the JS static with it (morton.ancestor(id, level), js_name = ancestor, docs and tests updated, and the PR body). The name now carries the absolute reading, and the docstring pins the contrast explicitly:
+depth is the absolute depth to land at, not a number of levels to drop — the opposite reading of the delta_depth taken by [crate::vectorized::nested::hierarchy::parents], which is why this is not called parent.
+The JS doc says the same in level terms. I kept the singular/plural distinction you noted as a side effect: the vectorized twin is ancestor (one target level, many ids), where nested's is parents (one delta, many ids) — different enough now that neither reads as the other's batch form.
+(1) module name — leaving it as hierarchy for now, and saying so in the PR body rather than silently: the morton scheme has no adjacency surface at all, so hierarchy here holds the ancestry ops, and mirroring the other schemes' file layout seemed the lesser surprise while the directory is {conversion, hierarchy}.rs everywhere. But you're right that whoever adds morton neighbours finds the name taken, and that's your call to make on your repo's conventions, not mine to make in a dependency PR — the body now invites it directly, and moving three functions to levels.rs/tree.rs (or into conversion.rs beside is_canonical) is a one-line change I'll make on request.
+espg
+commented
+Sep 11, 2026
+View reviewed changes
+Comment thread
+healpix-geo/src/vectorized/morton/hierarchy.rs
+Outdated
+use crate::scalar::morton::hierarchy as scalar;
+/// Vectorized [`scalar::depth`].
+pub fn depth(ipix: &[u64], nthreads: usize) -> Vec<u8> {
+espg
+Sep 11, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+🤖 from Claude (review)
+SHOULD-FIX — depth is the one function in this module that silently returns a wrong answer for an undecodable word, and its doc is the one that doesn't say so.
+Every sibling here and in conversion.rs carries /// ...; panics on a word that does not decode and does .unwrap_or_else(|| panic!(...)). depth just forwards order_of, which is total over all 2^64 bit patterns:
+```
+depth(&[0],          1) == [0]    // the empty sentinel, reported as a level-0 cell
+depth(&[u64::MAX],   1) == [29]   // invalid prefix 15, reported as level 29
+```
+The scalar version (scalar/morton/hierarchy.rs:3-7) does document this and tells you to pair it with is_canonical — but that caveat did not travel to the vectorized wrapper, whose one-line doc (Vectorized [scalar::depth]) reads, next to its neighbours, as though it validates like they do. A batch caller who reaches for vectorized::morton::{conversion::to_nested, hierarchy::parent, hierarchy::depth} gets a panic, a panic, and then a plausible lie.
+Either match the module's posture —
+```
+maybe_parallelize!(nthreads, ipix, result, |hash| {
+    if !conversion::is_canonical(hash) {
+        panic!("{} is not a valid morton cell id", hash);
+    }
+    scalar::depth(hash)
+});
+```
+— or, cheaper, carry the scalar doc's warning across verbatim so the asymmetry is at least stated at the point of use.
+Related: there is no vectorized is_canonical, so a batch consumer has no way to pre-filter before calling the panicking functions. Worth adding alongside — it's three lines and it's the validity predicate the whole scheme hangs on.
+espg
+Sep 11, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+🤖 from Claude
+Matched the module's posture, and added the pre-filter — 34fa8f2.
+Vectorized depth now validates before reading the suffix, so depth(&[…, 0], 1) panics with the same "{} is not a valid morton cell id" message its siblings use instead of reporting 0 as a level-0 cell:
+```
+maybe_parallelize!(nthreads, ipix, result, |hash| {
+    to_nested(hash).unwrap_or_else(|| panic!("{} is not a valid morton cell id", hash));
+
+    scalar::depth(hash)
+});
+```
+I validated through to_nested rather than is_canonical deliberately: depth answers a question about the encoded level, which a non-canonical word still has, so the bar is decodability — the same bar ancestor, to_nested, to_ring and to_zuniq use here. A #[should_panic] test pins it, with a comment naming what the scalar version would have returned.
+The scalar depth stays total, with its caveat doc intact; the vectorized doc now states the difference and points at is_canonical rather than reading as a bare Vectorized [scalar::depth].
+And yes to the related point: vectorized::morton::conversion::is_canonical(ipix, nthreads) -> Vec<bool> now exists, documented as the way to pre-filter a batch before the panicking functions, with a test covering canonical / junk-below-depth / 0 / u64::MAX.
+espg
+commented
+Sep 11, 2026
+View reviewed changes
+Comment thread
+healpix-geo-js/tests/morton.test.ts
+Outdated
+expect(() => nested.toScheme(164n, "ring", 3)).to.throw();
+});
+test("raw unsigned order sorts parents immediately before children", () => {
+espg
+Sep 11, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+🤖 from Claude (review)
+SHOULD-FIX — this test doesn't demonstrate the property it's named after, and that property is the PR's headline argument for taking the dependency.
+It asserts L1 < L2 < L3 across one ancestor chain. That shows ancestor sorts before descendant — true of zuniq as well — and says nothing about "immediately", nothing about siblings, and it never actually sorts anything. The PR body leans on this hard ("a raw unsigned sort of morton words is a Z-order traversal in which every parent sorts immediately before its children ... what our tiled Zarr stores key on"), so it's the one claim a reviewer is most likely to want pinned.
+The good news: I checked and the property really does hold, in the two strong forms worth testing.
+First child is exactly parent + 1, at every level 0..=28:
+```
+for d in 0u8..29 {
+    let n = 5u64 << (2 * d as u32);
+    assert_eq!(from_nested(&(n << 2), &(d + 1)), from_nested(&n, &d) + 1);
+}
+```
+Subtrees are contiguous under a raw unsigned sort — sort a shuffled mixed-level set and every word's descendants form an unbroken run immediately after it, with nothing foreign interleaved. That is the actual Z-order/preorder claim, and it's what a tiled store keys on.
+In TS something like:
+```
+test("a raw unsigned sort is a preorder traversal", () => {
+  const ids = [/* mixed levels, deliberately shuffled */];
+  const sorted = [...ids].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  // every descendant of sorted[i] occupies a contiguous run starting at i+1
+});
+```
+Note Array.prototype.sort on BigInts needs the explicit comparator above — the default lexicographic sort would pass a weak version of this test by accident, which is its own reason to write it carefully.
+Also worth one line here: the same sort places a max-encoded point word after every area cell of its body (suffix 48..=63 is the top range), so a mixed area/point set is still preorder. That interacts with the point-word issues flagged on grid.rs and hierarchy.rs.
+espg
+Sep 11, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+🤖 from Claude
+Rewritten as a real preorder test — 17f703b. It now sorts, and it tests both "immediately" and contiguity.
+The set is a parent (41@2), all four of its children (164..167@3), and two cells outside the subtree (10@1 before it, 42@2 after it), in a deliberately shuffled literal. It sorts with the explicit BigInt comparator you flagged — with a comment saying why, since the default lexicographic sort would pass a weaker version by accident — and then asserts:
+the full sorted order, as a deep.equal against the expected preorder;
+immediacy two ways: sorted[parent + 1] === CELL164_L3, and CELL41_L2 + 1n === CELL164_L3 (the first child is exactly parent + 1, as you measured);
+contiguity: the five-word run starting at the parent is entirely morton.contains(CELL41_L2, …), while the words immediately before and after that run are not — so nothing foreign is interleaved and the subtree ends where it should.
+It exercises the shipped contains static rather than re-deriving ancestry in TS, which also gives the fixed containment semantics a JS-side smoke test.
+I left the exhaustive parent + 1 sweep over levels 0..=28 out of the TS suite — it belongs on the rust side if anywhere, and the golden-word tests in scalar/morton/conversion.rs already pin the encoding it follows from. Happy to add it in either place if you'd rather have it explicit.
+On your last note: the point-word half of the ordering claim is now moot at this layer, since point words are rejected as cell ids (grid.rs:64 thread). The suffix ordering that puts them after every area cell of their body is unchanged in the codec, and the core crate's contains handles the mixed case correctly.
+espg
+commented
+Sep 11, 2026
+View reviewed changes
+Comment thread
+healpix-geo-js/tests/morton.test.ts
+Outdated
+const BASE0_L0 = 1152921504606846976n; // from_nested(0, 0)
+const CELL164_L3 = 4107282860161892355n; // from_nested(164, 3)
+const CELL41_L2 = 4107282860161892354n; // from_nested(41, 2) == parent of 164@3
+const CELL41_L1 = 4035225266123964417n; // from_nested(10, 1)
+espg
+Sep 11, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+🤖 from Claude (review)
+NIT — CELL41_L1 is not cell 41. The comment on the same line says so: it's from_nested(10, 1), i.e. nested cell 10 at level 1 (the parent of 41@2). The name reads as "cell 41 at level 1", which doesn't exist in the chain being tested.
+CELL10_L1 would match the neighbours (BASE0_L0, CELL164_L3, CELL41_L2 are all CELL<nested>_L<level>) and make the 164 → 41 → 10 ancestor chain readable at a glance in the parent/contains assertions below.
+espg
+Sep 11, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+🤖 from Claude
+Fixed — 17f703b. Renamed to CELL10_L1, so the constants all read CELL<nested>_L<level> and the 164 → 41 → 10 chain is legible in the ancestor/contains assertions. The trailing comments now name the relationship too (from_nested(41, 2), the parent of 164@3 / from_nested(10, 1), the parent of 41@2) rather than just restating the call.
+Same commit adds the four sibling constants the rewritten preorder test needed (CELL165_L3, CELL166_L3, CELL167_L3, CELL42_L2), all in that naming scheme.
+espg
+commented
+Sep 11, 2026
+View reviewed changes
+espg
+left a comment
+Copy link
+Copy Markdown
+Owner
+Author
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+🤖 from Claude (review)
+Findings on the draft upstream PR body (pr_body_dep.md, untracked, not in the diff). I verified every factual claim in it against crates.io, the mortie source repo, and this branch. Most hold; three don't.
+1. SHOULD-FIX — "MSRV 1.67" is not true of the published crate
+mortie-core is dependency-free by contract (a CI-enforced test fails if its manifest ever declares a dependency table), MIT-licensed, MSRV 1.67, and built for wasm32-unknown-unknown in its own CI.
+rust-version = "1.67" is in mortie-core/Cargo.toml in the source repo, with a real MSRV CI job that packages on stable and tests the package on 1.67. But 0.1.0 was published before that field landed. The normalized manifest inside the published artifact is:
+```
+$ curl -sSL https://static.crates.io/crates/mortie-core/mortie-core-0.1.0.crate | tar xz -O mortie-core-0.1.0/Cargo.toml
+[package]
+edition = "2021"
+name = "mortie-core"
+version = "0.1.0"
+...
+license = "MIT"
+repository = "https://github.com/espg/mortie"
+```
+No rust-version. The crates.io API agrees ("rust_version": null). Also missing from the published manifest: homepage, keywords, categories, readme — all present in the source manifest.
+This matters because it is the published crate keewis's CI would resolve. A reviewer running cargo msrv or -Zminimal-versions against the dependency finds no declaration, and cargo will not enforce the 1.67 floor for anyone. Since the claim sits in a paragraph headed "Dependency due diligence", getting caught out on it is the worst possible place.
+Cheapest fix: publish 0.1.1 from the current manifest and bump the dep here — nothing else changes, the codec is untouched. Otherwise reword to "MSRV 1.67, verified in CI against the packaged crate (the rust-version field lands in the next patch release)".
+Everything else in that sentence checks out, and the zero-dependency claim is stronger than the prose suggests — tests/dep_contract.rs ships inside the published .crate, so the guard runs for anyone who vendors it, not just in your CI. Worth a half-sentence; it's the kind of detail that answers the objection before it's raised.
+2. SHOULD-FIX — "behaves exactly like zuniq" is false for point words
+The scheme behaves exactly like zuniq under the established rules: ids are read at their embedded level, lonLatToHealpix encodes at the grid's level, toScheme's level override is accepted only from level-free schemes.
+All three listed rules do hold. But the scheme admits an id class zuniq has no analogue for — max-encoded point words — and those are not preserved by toScheme, healpixToLonLat → lonLatToHealpix, or the morton ↔ zuniq crossing, and they fall through a hole in contains at level 29. Details and measurements in the inline comment on healpix-geo-js/src/grid.rs:310.
+As written, the sentence promises a reviewer something the branch doesn't do, and the very next bullet reinforces it ("only canonical words are accepted, so a junk u64 can't silently alias a cell") — while two canonical words alias each other. Resolve the code issue first; if point words end up rejected at the Grid layer, this sentence becomes true as written and the bullet gets stronger, not weaker.
+Related, same section:
+hierarchy: depth ... parent (truncate to a level), contains (containment-is-truncation; reflexive, ...)
+reflexive is currently reflexive for every decodable word including non-canonical ones, which contradicts the is_canonical-based validity story the paragraph above it tells. See the comment on scalar/morton/hierarchy.rs:25.
+3. NIT — the typecheck-PR claim can't be checked from this branch
+Composes with the typecheck PR: with both applied, the suite runs 8 files / 95 tests with Type Errors: no errors.
+No PR number, and that branch isn't in this diff, so a reviewer can't reproduce it and neither could I. Either name the PR (#NNN) so it's checkable, or drop the line — the verification section is otherwise fully reproducible and this is the one entry that isn't.
+VERIFIED-CLEAN in the body
+Everything below I confirmed by running it:
+cargo test --workspace: core 102, wasm 52 — exact match.
+vitest run: 7 files / 89 tests — exact match, against a wasm-pack build --target nodejs of this branch.
+cargo fmt and prettier clean — both, plus cargo clippy --all-targets is warning-free (worth adding to the list; keewis's CI runs clippy).
+MIT license — confirmed on crates.io and in the published manifest.
+Zero dependencies — confirmed in the published normalized manifest (no dependency table at all) and by tests/dep_contract.rs, which runs in .github/workflows/mortie-core.yml on every PR.
+wasm32-unknown-unknown in its own CI — confirmed, dedicated step in that workflow.
+No moc overlap — confirmed, the crate is codec-only.
+Lockfile integrity — the Cargo.lock checksum c2fa0663e80de…eb39 matches the sha256 of the real published artifact.
+morton ids flow through every listed Grid method — vertex, vertices, healpixToLonLat, lonLatToHealpix, bitCombine, bitCombineTable, toScheme all exercised, all work.
+The level naming ruling — honored end to end; the generated .d.ts reads static level(cell: bigint): number / static parent(cell: bigint, level: number): bigint, with depth confined to the core crate exactly as the closing note says.
+Python bindings deferred — stated explicitly in the follow-up paragraph, which pre-empts the obvious "where's the Python surface?" question. Good call.
+espg
+commented
+Sep 11, 2026
+View reviewed changes
+espg
+left a comment
+Copy link
+Copy Markdown
+Owner
+Author
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+🤖 from Claude (review)
+Adversarial review summary — 8 inline findings + the PR-body review above.
+Built and ran everything in a detached worktree at acb23da: cargo test -p healpix-geo -p healpix-geo-wasm (102 + 52 green), wasm-pack build --target nodejs, npx vitest run (7 files / 89 green), cargo fmt --check, cargo clippy --all-targets, prettier --check — all clean, exactly as the PR body claims.
+Findings
+#
+Severity
+Where
+What
+1
+BLOCKING
+healpix-geo-js/src/grid.rs:310
+morton → morton is not the identity for point words; no conversion round-trip survives them
+2
+SHOULD-FIX
+healpix-geo-js/src/grid.rs:64
+from_morton_checked admits point words, making id → (level, hash) non-injective — the exact aliasing its own doc rejects non-canonical words for
+3
+SHOULD-FIX
+scalar/morton/hierarchy.rs:25
+doc guarantees contains is false for a non-canonical ancestor; it's reflexive for every decodable word
+4
+SHOULD-FIX
+scalar/morton/hierarchy.rs:28
+containment hole at level 29: a point is contained by every proper ancestor but not by the level-29 area cell covering it
+5
+SHOULD-FIX
+scalar/morton/hierarchy.rs:16
+hierarchy means adjacency in every other scheme module; and parent(h, depth) is absolute where nested::hierarchy::parents(ids, delta_depth) is relative
+6
+SHOULD-FIX
+vectorized/morton/hierarchy.rs:8
+depth silently returns a wrong level for undecodable words while every sibling panics; no vectorized is_canonical to pre-filter with
+7
+SHOULD-FIX
+tests/morton.test.ts:109
+the Z-order test doesn't sort anything and doesn't test "immediately" — the PR's headline property is unpinned
+8
+NIT
+tests/morton.test.ts:10
+CELL41_L1 is nested cell 10, not 41
+Findings 1–4 are one root cause: point words. is_canonical accepts them, to_nested drops the Kind, and nothing downstream can tell a point from the area cell it sits in. Fuzzed 400k random u64s partitioned by kind:
+```
+depth=29 point=false  total=75140  roundtrip_fail=0
+depth=29 point=true   total=75001  roundtrip_fail=75001
+area words: 99794 tested, from_nested(to_nested(w)) != w for 0
+```
+100% of point words, 0% of area words. Rejecting Kind::Point in from_morton_checked closes 1, 2 and the JS half of 4 in about five lines, and makes the PR body's "behaves exactly like zuniq" true as written.
+Verified clean
+I went looking for these and did not find problems:
+No reachable wasm trap. 3.4M calls with random u64 ids across toScheme (all 4 targets), vertex, vertices, healpixToLonLat, morton.level/parent/contains, on grids at level 3 and level 29: 0 traps, every rejection a catchable Error. Traced every from_nested call site (which panics on out-of-range input) — nested_to_scheme, both to_scheme_impl branches — and the hash is provably in range at each: it either came out of a decode (base * 4^order + within, base <= 11) or through check_cell / the explicit n_cells(level) guard. 2n**64n, -1n, 0n, u64::MAX all throw rather than trap.
+is_canonical is correct across all four suffix regions (0..=27 variable-length, 28..=47 area tail, 48..=63 point). Zero false accepts or false rejects on area words over 400k samples; junk-below-depth correctly rejected; 0 and u64::MAX rejected.
+The Z-order property genuinely holds — first child is exactly parent + 1 at every level 0..=28, and subtrees are contiguous runs under a raw unsigned sort. (This is why finding 7 is worth fixing: the property is real and the test undersells it.)
+to_scheme_impl's level-override matrix is right now that two schemes encode level. The encodes_level() generalization replacing the == Scheme::Zuniq special-casing is the correct refactor, both unreachable! arms are genuinely unreachable, and all four override combinations behave.
+vectorized/morton/conversion.rs matches vectorized/nested/conversion.rs almost line-for-line — maybe_parallelize!, the Depth::Scalar/Depth::Array split, the zip pattern. Good convention fidelity; the panic-vs-Result posture also matches the crate (vectorized zuniq::to_nested panics inside cdshealpix on garbage, so morton panicking with a named message is strictly better).
+from_*/to_* direction convention is right relative to the owning module.
+The level naming ruling from GRID4EARTH#234 is honored end to end, depth correctly confined to the core crate.
+Lockfile checksum matches the real published artifact (c2fa0663e80de…eb39).
+Verdict
+Not ready to post upstream. Finding 1 is a documented-contract violation reachable from the public JS API, with a test asserting the contract that passes only because it never uses the affected id class — precisely the shape of thing a maintainer evaluating whether to take a new dependency will find, and finding it in the PR that asks for the dependency is expensive.
+The rest of the change is in good shape: the core-crate modules mirror zuniq's layout closely, the binding validates properly, nothing traps the wasm instance, and the dependency due diligence is real (zero-dep contract mechanically enforced and shipped inside the published crate). Land the point-word decision, fix the three doc claims that overstate what the code does, add the two missing tests (point-word round-trip, real preorder), publish 0.1.1 so the MSRV claim is true of the resolved crate — and this is a strong upstream PR.
+Findings 5 (hierarchy naming / absolute-vs-relative parent) and 6 are the two most likely to draw a maintainer's own comment if left standing, since they're both "this diverges from the convention the PR body says it follows".
+espg
+added 5 commits
+September 10, 2026 18:04
+reject max-encoded point words at the grid boundary
+d645ba5
+define containment over decoded cell paths
+79d2637
+rename the absolute-level parent to ancestor
+3286024
+validate words in the vectorized depth, add a vectorized is_canonical
+34fa8f2
+pin the preorder property with a real sort
+17f703b
+espg
+commented
+Sep 11, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+🤖 from Claude
+Reply to the PR-body review. All three findings folded into pr_body_dep.md (untracked, so no commit sha — the reworded text is quoted below).
+(1) MSRV. Reworded to say what is true of the published crate rather than of the source manifest, and the zero-dep contract strengthened with the detail you found:
+Dependency due diligence: mortie-core is dependency-free by contract — a test (tests/dep_contract.rs) fails if its manifest ever declares a dependency table, and that test ships inside the published .crate, so the guard runs for anyone who vendors it rather than only in our CI. MIT-licensed, and built for wasm32-unknown-unknown in its own CI. MSRV is 1.67: rust-version = "1.67" is declared in the manifest and proved by a CI job that tests the packaged crate on that exact toolchain, but 0.1.0 was published just before that field landed, so the published manifest carries no rust-version and cargo won't enforce the floor for a consumer until the next patch release (we'll cut a 0.1.x republish for it — the codec itself is untouched). It's the codec only — no MOC/set-ops layer, so no overlap with the moc crate this repo already uses.
+Verified against /mortie-core/Cargo.toml (rust-version = "1.67", comment naming u64::ilog10 as the gate) and .github/workflows/mortie-core.yml (msrv job: dtolnay/rust-toolchain@master pinned to 1.67, running cargo +1.67 test on the packaged crate). So "declared and CI-proved, absent from the 0.1.0 artifact" is the accurate statement, and the republish is now a stated commitment rather than an implied one.
+(2) "behaves exactly like zuniq". True as written now that point words are rejected at the Grid boundary (grid.rs:310 / grid.rs:64 threads, d645ba5), but I scoped the sentence anyway so it doesn't depend on the reader knowing that:
+A morton cell id is a canonical area word, and on those the scheme follows the established zuniq rules exactly: ids are read at their embedded level, lonLatToHealpix encodes at the grid's level, toScheme's level override is accepted only from level-free schemes, and morton → morton is the identity.
+A new bullet directly under it explains the point-word rejection and where points still live, so the id class is disclosed rather than omitted. The hierarchy bullet's "reflexive" is now precise instead of load-bearing — it reads "reflexive exactly on [canonical area words], a point word contains nothing, and the level-29 area cell does contain the points falling inside it", matching the rewritten contains (79d2637).
+(3) typecheck PR. Named concretely — branch mortie-codec-typecheck (the Symbol.dispose lib fix), opened alongside this one. And the number was stale, so I actually composed the two branches locally and re-measured rather than adjusting it by arithmetic: 8 files / 96 tests, Type Errors: no errors (was 95 before this round's new tests).
+Counts updated throughout the verification section: core crate 102 → 107, wasm crate 52 → 53, vitest run 89 → 7 files / 90 tests. cargo clippy --all-targets added to the clean list per your suggestion — re-confirmed warning-free after these commits.
+Also added, since both came out of this round: the hierarchy module-name question is now raised in the body as an open offer to keewis rather than left for him to find (hierarchy.rs:16 thread), and a dedicated point-word surface is named in the follow-up list so "where did points go?" has an answer in the text.
+Thanks for checking the lockfile checksum and the published manifest against the source repo — the MSRV gap is exactly the kind of thing that would have been expensive to get caught on in a dependency-adoption PR.
+espg
+commented
+Sep 11, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+🤖 from Claude
+Reply to the review summary. All 8 findings folded, one commit per cluster, pushed to mortie-core-codec:
+#
+Commit
+What changed
+1, 2
+d645ba5
+from_morton_checked rejects Kind::Point; new core-crate conversion::is_point; docstrings rewritten to explain the aliasing; point coverage added in grid.rs, morton.rs and tests/morton.test.ts
+3, 4
+79d2637
+contains reimplemented over decoded cell paths — canonical area ancestor required, truth is nested-path truncation; closes the level-29 hole and makes reflexivity precise
+5
+3286024
+parent → ancestor (scalar, vectorized, JS static), doc pins the absolute-vs-relative contrast against nested::hierarchy::parents
+6
+34fa8f2
+vectorized depth validates and panics like its siblings; new vectorized is_canonical to pre-filter with
+7, 8
+17f703b
+preorder test actually sorts a shuffled mixed-level set and asserts immediacy + subtree contiguity; CELL41_L1 → CELL10_L1
+Findings 1–4 went the way you recommended on the root cause: points are not cell ids at the Grid/bindings boundary, and the core crate keeps full point support with a contains that now answers correctly for them. Finding 5 is done for the parent/ancestor trap; the hierarchy module-name half I declined and raised in the PR body instead — morton has no adjacency surface, so hierarchy holds the ancestry ops for now, and reserving the name for neighbours is keewis's call on his repo's conventions.
+Re-ran everything after the last commit: cargo test -p healpix-geo -p healpix-geo-wasm 107 + 53 green, cargo fmt --check clean, cargo clippy --all-targets warning-free, wasm-pack build --target nodejs, npx vitest run 7 files / 90 green, prettier --check clean on the touched TS. Composed with mortie-codec-typecheck: 8 files / 96, Type Errors: no errors.
+PR-body findings answered in a separate comment — MSRV reworded to what's true of the published 0.1.0 artifact, the zuniq sentence scoped to area words, the typecheck PR named by branch, counts refreshed.
+The fuzz partition by kind was the finding that made this fixable in five lines instead of a debate — thanks for measuring it rather than describing it.
+espg
+added 12 commits
+September 23, 2026 16:09
+drop the vectorized morton module until the python bindings need it
+d48f1de
+accept point words on the morton statics; add isPoint
+51379e6
+qualify the preorder property to area words
+0217e37
+pin the order-28/29 tail in the round-trip tests
+3c9249c
+return None from morton from_zuniq on invalid zuniq ids
+ce6ad11
+enumerate morton in the scheme sweep tests
+53eb551
+document the morton scheme in the readmes
+b752de2
+reword the golden-word provenance comments
+97c6222
+point the grid constructor docs at the morton statics
+4c095d1
+move the morton encoders onto the scheme crates they convert from
+c216e12
+point the pixi test tasks at the default environment
+68622dc
+validate zuniq ids in the zuniq to_morton encoder
+8afc04f
+espg
+force-pushed
+the
+mortie-core-codec
+branch
+from
+080d57f to
+8afc04f
+Compare
+October 23, 2026 21:46
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

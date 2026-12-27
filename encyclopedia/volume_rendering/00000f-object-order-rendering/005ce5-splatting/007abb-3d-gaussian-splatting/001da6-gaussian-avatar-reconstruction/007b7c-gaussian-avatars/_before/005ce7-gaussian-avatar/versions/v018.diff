@@ -1,0 +1,133 @@
+--- v017.md
++++ v018.md
+@@ -1,4 +1,4 @@
+ # Gaussian Avatar
+-Also called: SMPL-based Gaussian Splatting Avatar
++Also called: SMPL-based Gaussian Splatting Avatar, 3DGS-Avatar
+ 
+ ## Overview
+@@ -11,5 +11,5 @@
+ 
+ **Data Structures:**
+-1.  **Canonical Gaussians:** A set of $N$ Gaussians initialized on the SMPL mesh surface in canonical space. Each Gaussian $i$ has attributes: position $\mathbf{p}_i^c \in \mathbb{R}^3$, covariance $\Sigma_i^c \in \mathbb{R}^{3 \times 3}$ (or rotation $\mathbf{R}_i$ and scale $\mathbf{s}_i$), color $\mathbf{c}_i \in \mathbb{R}^3$, and opacity $\alpha_i \in [0, 1]$ [G].
++1.  **Canonical Gaussians:** A set of $N$ Gaussians initialized on the SMPL mesh surface in canonical space [G]. Each Gaussian $i$ has attributes: position $\mathbf{p}_i^c \in \mathbb{R}^3$, covariance $\Sigma_i^c \in \mathbb{R}^{3 \times 3}$ (parameterized as rotation $\mathbf{R}_i$ and scale $\mathbf{s}_i$), color $\mathbf{c}_i \in \mathbb{R}^3$, and opacity $\alpha_i \in [0, 1]$ [G].
+ 2.  **Pose Feature Tensor:** An optimizable tensor associated with the pose to capture dynamic appearance variations [S3, unofficial].
+ 3.  **Feed-Forward Network (FFN):** A network that takes pose features and canonical attributes as input and outputs world-space Gaussian parameters [S1][S2, unofficial].
+@@ -17,5 +17,5 @@
+ **Steps:**
+ 1.  **Initialization:** Gaussians are initialized on the canonical SMPL mesh surface [G].
+-2.  **Pose Encoding:** SMPL pose parameters $\theta$ and shape parameters $\beta$ are concatenated and passed directly to the feed-forward network as pose features [S1][S2, unofficial].
++2.  **Pose Encoding:** SMPL pose parameters $\theta$ and shape parameters $\beta$ are concatenated and passed to the feed-forward network as pose features [S1][S2, unofficial].
+ 3.  **Deformation and Attribute Prediction:** The FFN takes canonical Gaussian attributes and pose features as input, predicting world-space position $\mathbf{p}_i^w$, covariance $\Sigma_i^w$, color $\mathbf{c}_i^w$, and opacity $\alpha_i^w$ [S1][S2, unofficial]. The covariance is updated via the Jacobian of the deformation to preserve geometric fidelity [G].
+ 4.  **Rendering:** World-space Gaussians are projected to screen space, sorted by depth, and alpha-blended over the image plane to produce a synthetic image [G].
+@@ -28,62 +28,56 @@
+ 
+ def gaussian_avatar_render(smpl_pose, smpl_shape, camera_intrinsics, camera_extrinsics, canonical_gaussians, ff_network):
+-    """
+-    Renders a frame using the Gaussian Avatar method.
+-    
+-    Args:
+-        smpl_pose: SMPL pose parameters (rotation angles).
+-        smpl_shape: SMPL shape parameters (beta).
+-        camera_intrinsics: Camera intrinsic matrix.
+-        camera_extrinsics: Camera extrinsic matrix.
+-        canonical_gaussians: Tuple of (pos, cov, color, opacity) in canonical space.
+-        ff_network: Feed-forward network predicting world-space attributes.
+-        
+-    Returns:
+-        rendered_image: The synthesized image.
+-    """
+-    # Step 1: Encode pose features
++    # 1. Encode pose features
+     pose_features = torch.cat([smpl_pose, smpl_shape], dim=-1)
+     
+-    # Step 2: Predict world-space Gaussian attributes via FFN
++    # 2. Predict world-space Gaussian attributes via FFN
+     world_pos, world_cov, world_color, world_opacity = ff_network(canonical_gaussians, pose_features)
+     
+-    # Step 3: Update covariance via Jacobian of deformation [G]
+-    # Compute Jacobian of the predicted world position w.r.t. pose features
+-    pose_features.requires_grad_(True)
+-    world_pos_pred = ff_network.predict_position(canonical_gaussians, pose_features)
+-    J = torch.autograd.functional.jacobian(world_pos_pred.sum(), pose_features)
+-    # Transform canonical covariance: Sigma_w = J @ Sigma_c @ J^T
+-    world_cov = J @ canonical_gaussians.cov @ J.T
++    # 3. Update covariance via Jacobian of deformation w.r.t canonical position [G]
++    c_pos = canonical_gaussians.pos.clone().detach().requires_grad_(True)
++    pred_w_pos = ff_network.predict_position(c_pos, pose_features)
++    J = torch.autograd.functional.jacobian(pred_w_pos.sum(), c_pos)
++    world_cov = J @ canonical_gaussians.cov @ J.transpose(-1, -2)
+     
+-    # Step 4: Render using differentiable Gaussian splatting [G]
+-    # Project Gaussians to screen space using camera matrices
+-    screen_pos = project_to_screen(world_pos, camera_intrinsics, camera_extrinsics)
+-    # Sort Gaussians by depth for correct alpha blending
++    # 4. Project to screen space
++    ones = torch.ones_like(world_pos[..., :1])
++    homo_pos = torch.cat([world_pos, ones], dim=-1)
++    cam_pos = (camera_extrinsics @ homo_pos.T).T[..., :3]
++    ndc_pos = (camera_intrinsics @ cam_pos.T).T
++    screen_pos = ndc_pos / ndc_pos[..., 2:]
++    
++    # 5. Rasterize using standard 2D Gaussian splatting [G]
++    H, W = 1080, 1920
++    rendered_image = torch.zeros((H, W, 3), device=world_pos.device)
+     sorted_indices = torch.argsort(screen_pos[:, 2], descending=True)
+-    # Alpha-blend contributions per pixel
+-    rendered_image = alpha_blend(screen_pos[sorted_indices], world_cov[sorted_indices], 
+-                                 world_color[sorted_indices], world_opacity[sorted_indices])
+     
++    for idx in sorted_indices:
++        p = screen_pos[idx]
++        # Project 3D covariance to 2D screen space
++        W_proj = camera_intrinsics @ camera_extrinsics
++        T = torch.zeros((3, 2), device=world_pos.device)
++        T[0, 0] = W_proj[0, 0]; T[0, 1] = W_proj[0, 1]
++        T[1, 0] = W_proj[1, 0]; T[1, 1] = W_proj[1, 1]
++        T[2, 0] = W_proj[2, 0]; T[2, 1] = W_proj[2, 1]
++        cov2d = T.T @ world_cov[idx] @ T
++        
++        alpha = world_opacity[idx]
++        color = world_color[idx]
++        # Accumulate over bounding box
++        for y in range(max(0, int(p[1] - 3)), min(H, int(p[1] + 4))):
++            for x in range(max(0, int(p[0] - 3)), min(W, int(p[0] + 4))):
++                dist = torch.tensor([x - p[0], y - p[1]], device=world_pos.device)
++                exp = -0.5 * dist @ torch.inverse(cov2d) @ dist
++                contrib = alpha * torch.exp(exp)
++                rendered_image[y, x] = rendered_image[y, x] * (1 - contrib) + color * contrib
++                alpha = alpha * (1 - contrib)
++                if alpha < 1e-7:
++                    break
+     return rendered_image
+-
+-def project_to_screen(positions, K, W2C):
+-    """Standard perspective projection to normalized device coordinates."""
+-    ones = torch.ones_like(positions[..., :1])
+-    homo_pos = torch.cat([positions, ones], dim=-1)
+-    cam_pos = (W2C @ homo_pos.T).T[..., :3]
+-    ndc_pos = (K @ cam_pos.T).T
+-    return ndc_pos / ndc_pos[..., 2:]
+-
+-def alpha_blend(screen_pos, covs, colors, opacities):
+-    """Standard 2D Gaussian splatting rasterization loop."""
+-    # Compute 2D covariance determinant and inverse for screen-space projection
+-    # Iterate over sorted Gaussians, accumulate alpha and color per pixel
+-    # (Standard 3DGS forward pass implementation)
+-    pass
+ ```
+ 
+ **Parameters:**
+-*   **Learning Rate:** Not given in the sources.
+-*   **Number of Gaussians:** Not given in the sources.
++*   **Learning Rate:** Not given in the sources [G].
++*   **Number of Gaussians:** Not given in the sources [G].
+ *   **Network Architecture:** Feed-forward network with dynamic appearance network [S3, unofficial].
+ 
+@@ -110,5 +104,5 @@
+ 
+ ## Background
+-Gaussian Avatar was introduced to leverage the SMPL model as a prior for reconstructing full-body avatars using pose features to predict Gaussian parameters through a feed-forward network [S1][S2, unofficial]. It incorporates an optimizable tensor with a dynamic appearance network to better capture dynamics, allowing dynamic avatar reconstruction and realistic novel animation in real time [S3, unofficial]. It is part of the broader family of SMPL-based rigid/non-rigid deformation methods for Gaussian Splatting [Parent].
++Gaussian Avatar was introduced to leverage the SMPL model as a prior for reconstructing full-body avatars using pose features to predict Gaussian parameters through a feed-forward network [S1][S2, unofficial]. It incorporates an optimizable tensor with a dynamic appearance network to better capture dynamics, allowing dynamic avatar reconstruction and realistic novel animation in real time [S3, unofficial]. It builds on [SMPL-based rigid/non-rigid deformation](8385-smpl-based-rigid-non-rigid-deformation.md) [G].
+ 
+ ## Sources

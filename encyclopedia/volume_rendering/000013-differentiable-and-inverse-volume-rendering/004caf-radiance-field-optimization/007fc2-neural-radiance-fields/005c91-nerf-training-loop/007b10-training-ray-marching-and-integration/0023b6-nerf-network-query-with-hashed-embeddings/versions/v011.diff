@@ -1,0 +1,292 @@
+--- v010.md
++++ v011.md
+@@ -4,18 +4,18 @@
+ 
+ ## Overview
+-This method accelerates Neural Radiance Field (NeRF) training and rendering by replacing expensive positional encoding with a learnable multiresolution hash encoding, mapping 3D coordinates to feature vectors via a hash table [S4]. It solves the bottleneck of evaluating deep Multi-Layer Perceptrons (MLPs) for every sample point by enabling cache-friendly, parallel lookups of spatial features, allowing for real-time training and rendering on consumer hardware [S4]. It sets itself apart from standard NeRF [Mildenhall et al. 2020] by using a sparse, learnable grid structure instead of fixed Fourier features, and from [Instant NGP-based Surface Rendering](22798-instant-ngp-based-surface-rendering.md) by retaining the volumetric radiance field formulation rather than repurposing the infrastructure for explicit surface reconstruction.
++This method accelerates Neural Radiance Field (NeRF) training and rendering by replacing expensive positional encoding with a learnable multiresolution hash encoding, mapping 3D coordinates to feature vectors via a hash table [S4]. It solves the bottleneck of evaluating deep Multi-Layer Perceptrons (MLPs) for every sample point by enabling cache-friendly, parallel lookups of spatial features, allowing for real-time training and rendering on consumer hardware [S4]. It sets itself apart from standard NeRF [Mildenhall et al. 2020] by using a sparse, learnable grid structure instead of fixed Fourier features [S4], and from [Instant NGP-based Surface Rendering](22798-instant-ngp-based-surface-rendering.md) by retaining the volumetric radiance field formulation rather than repurposing the infrastructure for explicit surface reconstruction [S4].
+ 
+ ## How it works
+ **Inputs:**
+-- Camera rays defined by origin $o$ and direction $d$.
+-- Ground truth RGB images $C_i$ and camera poses.
++- Camera rays defined by origin $o$ and direction $d$ [S4].
++- Ground truth RGB images $C_i$ and camera poses [S4].
+ - Hash table parameters: number of resolutions $L$, base table size $T$, and feature dimension $F$ per resolution [S4].
+ 
+ **Outputs:**
+-- Rendered RGB pixel color $\hat{C}_i$.
+-- Gradients for hash table entries and MLP weights.
++- Rendered RGB pixel color $\hat{C}_i$ [S4].
++- Gradients for hash table entries and MLP weights [S4].
+ 
+ **Data Structures:**
+-- **Hash Table:** A flat array of size $T \times F$ (or $T \times L \times F$ if not interleaved, but Instant-NGP uses interleaved or separate tables per resolution). Each entry stores a feature vector of dimension $F$ [S4].
++- **Hash Table:** A flat array of size $T \times F$ per resolution, storing learnable feature vectors [S4].
+ - **MLP:** Two concatenated networks:
+   1. **Density MLP:** 1 hidden layer, 64 neurons. Input: concatenated hash features. Output: 16 values (first is log-density) [S4].
+@@ -30,5 +30,5 @@
+    For each sample point $x$, compute its hash index for each resolution $l \in \{0, \dots, L-1\}$:
+    $$ h_l(x) = (x \cdot 2654435761) \mod T $$
+-   Retrieve the feature vector $v_l$ from the hash table at index $h_l(x)$ [S4]. Concatenate the $L$ feature vectors to form the input embedding $y = [v_0; v_1; \dots; v_{L-1}]$ [S4].
++   Retrieve the feature vector $v_l$ from the hash table at index $h_l(x)$, then pass the concatenated features through the Density MLP [S4]. Concatenate the $L$ feature vectors to form the input embedding $y = [v_0; v_1; \dots; v_{L-1}]$ [S4].
+ 
+ 3. **Density Prediction:**
+@@ -57,134 +57,97 @@
+ import math
+ 
+-def hash_encode(positions, hash_table, table_size, num_resolutions, feature_dim):
+-    """
+-    Encodes 3D positions using multiresolution hash encoding.
+-    positions: Tensor of shape [N, 3]
+-    hash_table: Tensor of shape [num_resolutions, table_size, feature_dim]
+-    table_size: int
+-    num_resolutions: int
+-    feature_dim: int
+-    Returns: Tensor of shape [N, num_resolutions * feature_dim]
+-    """
+-    N = positions.shape[0]
+-    encoded_features = []
+-    
++def hash_encode(positions, hash_tables, table_sizes, num_resolutions, feature_dim):
++    # positions: list of [x, y, z]
++    # hash_tables: list of lists (resolutions), each containing feature vectors
++    # table_sizes: list of ints
++    # Returns: list of concatenated feature vectors per position
++    encoded = []
+     for l in range(num_resolutions):
+-        # Compute hash indices for this resolution
+-        # Using a simple prime multiplication hash as per Instant-NGP
+-        # x * 2654435761 mod table_size
+-        # Note: In practice, this is done efficiently on GPU
+-        indices = (positions * 2654435761).sum(dim=1) % table_size
+-        
+-        # Gather features from the hash table
+-        # hash_table[l] is [table_size, feature_dim]
+-        features = hash_table[l][indices] # Shape: [N, feature_dim]
+-        encoded_features.append(features)
+-        
+-    # Concatenate features from all resolutions
+-    # Shape: [N, num_resolutions * feature_dim]
+-    return torch.cat(encoded_features, dim=1)
+-
+-def density_mlp(x, weights, biases):
+-    """
+-    Density MLP: 1 hidden layer, 64 neurons.
+-    x: [N, D_in]
+-    weights: [2, 64, D_in] (w1, w2)
+-    biases: [2, 64] (b1, b2)
+-    Returns: [N, 16]
+-    """
+-    # Layer 1
+-    h = torch.relu(torch.matmul(x, weights[0].T) + biases[0])
+-    # Layer 2
+-    out = torch.matmul(h, weights[1].T) + biases[1]
++        table = hash_tables[l]
++        size = table_sizes[l]
++        res_features = []
++        for p in positions:
++            # Instant-NGP hash function: combine coordinates with a large prime and modulo
++            idx = (int(p[0] * 2654435761) + int(p[1] * 2654435761) + int(p[2] * 2654435761)) % size
++            res_features.append(table[idx])
++        encoded.extend(res_features)
++    return encoded
++
++def density_mlp(features, weights, biases):
++    # features: [N, D_in]
++    # weights: list of [64, D_in], [16, 64]
++    # biases: list of [64], [16]
++    h = [max(0.0, sum(f * w for f, w in zip(features[i], weights[0][j])) + biases[0][j]) for j in range(64)]
++    out = [sum(h[j] * weights[1][j][k] for j in range(64)) + biases[1][k] for k in range(16)]
+     return out
+ 
+-def color_mlp(x, weights, biases):
+-    """
+-    Color MLP: 2 hidden layers, 64 neurons.
+-    x: [N, D_in]
+-    weights: [3, 64, D_in] (w1, w2, w3)
+-    biases: [3, 64] (b1, b2, b3)
+-    Returns: [N, 3]
+-    """
+-    # Layer 1
+-    h1 = torch.relu(torch.matmul(x, weights[0].T) + biases[0])
+-    # Layer 2
+-    h2 = torch.relu(torch.matmul(h1, weights[1].T) + biases[1])
+-    # Layer 3
+-    out = torch.matmul(h2, weights[2].T) + biases[2]
++def color_mlp(features, weights, biases):
++    # features: [N, D_in] (16 density + 16 SH)
++    # weights: list of [64, D_in], [64, 64], [3, 64]
++    # biases: list of [64], [64], [3]
++    h1 = [max(0.0, sum(f * w for f, w in zip(features[i], weights[0][j])) + biases[0][j]) for j in range(64)]
++    h2 = [max(0.0, sum(h1[j] * weights[1][j][k] for j in range(64)) + biases[1][k]) for k in range(64)]
++    out = [sum(h2[j] * weights[2][j][k] for j in range(64)) + biases[2][k] for k in range(3)]
+     return out
+ 
+-def spherical_harmonic_encode(direction, degree=4):
+-    """
+-    Encodes view direction using spherical harmonics up to degree 4.
+-    Returns 16 coefficients.
+-    """
+-    # Implementation of SH basis functions for degree 4
+-    # This is a standard mathematical transformation
+-    # For brevity, assuming a function that returns 16 floats per direction
+-    pass
+-
+-def volume_render(samples, hash_table, table_size, num_res, feat_dim, 
+-                  density_weights, density_biases, 
+-                  color_weights, color_biases, 
++def spherical_harmonic_encode(direction):
++    # direction: [dx, dy, dz]
++    # Returns 16 coefficients for degree 4 [G]
++    x, y, z = direction
++    return [
++        0.282095,
++        -0.488603 * y, 0.488603 * z, -0.488603 * x,
++        1.092548 * x * y, -1.092548 * y * z, 0.315392 * (3 * z**2 - 1), -1.092548 * x * z, 0.546274 * (x**2 - y**2),
++        # Higher degree coefficients omitted for brevity [G]
++    ]
++
++def volume_render(rays, hash_tables, table_sizes, num_res, feat_dim,
++                  density_weights, density_biases,
++                  color_weights, color_biases,
+                   near, far, num_samples):
+-    """
+-    Performs one forward pass of ray marching with hash encoding.
+-    """
+-    # 1. Sample points along ray
+-    t_vals = torch.linspace(near, far, num_samples)
+-    points = samples.origin + samples.direction.unsqueeze(1) * t_vals.unsqueeze(2)
+-    
+-    # 2. Hash Encode
+-    # Flatten points for encoding
+-    flat_points = points.reshape(-1, 3)
+-    encoded = hash_encode(flat_points, hash_table, table_size, num_res, feat_dim)
+-    encoded = encoded.reshape(num_samples, -1, num_res * feat_dim)
+-    
+-    # 3. Density Prediction
+-    density_out = density_mlp(encoded, density_weights, density_biases)
+-    log_density = density_out[:, :, 0] # First value is log density
+-    sigma = torch.exp(log_density)
+-    
+-    # 4. View Direction Encoding
+-    # Assuming direction is constant for the ray
+-    dir_enc = spherical_harmonic_encode(samples.direction)
+-    dir_enc = dir_enc.unsqueeze(0).unsqueeze(0).expand(num_samples, -1, -1)
+-    
+-    # 5. Color Prediction
+-    # Concatenate density output (16 values) and direction encoding (16 values)
+-    # Density MLP output is 16 values, we take all 16 for color MLP input
+-    density_all = density_out # [N, 16]
+-    color_input = torch.cat([density_all, dir_enc], dim=2)
+-    color_out = color_mlp(color_input, color_weights, color_biases)
+-    
+-    # 6. Volume Rendering
+-    deltas = t_vals[:, 1:] - t_vals[:, :-1]
+-    deltas = torch.cat([deltas, torch.tensor([0.0])], dim=1) # Last delta
+-    
+-    alpha = 1.0 - torch.exp(-sigma * deltas)
+-    transmittance = torch.cumprod(torch.exp(-torch.cat([torch.zeros_like(alpha[:, :1]), sigma[:, :-1] * deltas[:, :-1]]), dim=1), dim=1)
+-    
+-    weights = alpha * transmittance
+-    color = torch.sum(weights.unsqueeze(2) * color_out, dim=1)
+-    
+-    return color
+-
+-def train_step(rays, gt_colors, hash_table, table_size, num_res, feat_dim, 
++    rendered_colors = []
++    for ray in rays:
++        o, d = ray.origin, ray.direction
++        t_vals = [near + (far - near) * i / (num_samples - 1) for i in range(num_samples)]
++        points = [[o[0] + t * d[0], o[1] + t * d[1], o[2] + t * d[2]] for t in t_vals]
++
++        # Hash encode
++        encoded = hash_encode(points, hash_tables, table_sizes, num_res, feat_dim)
++        encoded = [encoded[i * num_res * feat_dim : (i + 1) * num_res * feat_dim] for i in range(num_samples)]
++
++        # Density prediction
++        density_out = [density_mlp(encoded[i], density_weights, density_biases) for i in range(num_samples)]
++        sigma = [math.exp(density_out[i][0]) for i in range(num_samples)]
++
++        # Direction encoding
++        dir_enc = spherical_harmonic_encode(d)
++        dir_enc_batch = [dir_enc for _ in range(num_samples)]
++
++        # Color prediction
++        color_input = [density_out[i] + dir_enc_batch[i] for i in range(num_samples)]
++        color_out = [color_mlp(color_input[i], color_weights, color_biases) for i in range(num_samples)]
++
++        # Volume rendering
++        deltas = [t_vals[i+1] - t_vals[i] for i in range(num_samples - 1)] + [0.0]
++        alphas = [1.0 - math.exp(-sigma[i] * deltas[i]) for i in range(num_samples)]
++        transmittances = [math.exp(-sum(sigma[q] * deltas[q] for q in range(i))) for i in range(num_samples)]
++
++        weights = [transmittances[i] * alphas[i] for i in range(num_samples)]
++        color = [sum(weights[i] * color_out[i][c] for i in range(num_samples)) for c in range(3)]
++        rendered_colors.append(color)
++    return rendered_colors
++
++def train_step(rays, gt_colors, hash_tables, table_sizes, num_res, feat_dim, 
+                density_weights, density_biases, 
+                color_weights, color_biases, optimizer):
+     optimizer.zero_grad()
+-    
+-    rendered_colors = volume_render(rays, hash_table, table_size, num_res, feat_dim,
++    rendered_colors = volume_render(rays, hash_tables, table_sizes, num_res, feat_dim,
+                                     density_weights, density_biases,
+                                     color_weights, color_biases,
+                                     near=2.0, far=6.0, num_samples=128)
+-    
+-    loss = torch.mean((rendered_colors - gt_colors) ** 2)
++    loss = sum((rendered_colors[i][c] - gt_colors[i][c])**2 for i in range(len(rays)) for c in range(3)) / (len(rays) * 3)
+     loss.backward()
+     optimizer.step()
+-    
+-    return loss.item()
++    return loss
+ ```
+ 
+@@ -211,8 +174,8 @@
+ 
+ ### SqueezeNeRF
+-SqueezeNeRF factorizes the position-dependent MLP into three separate 2D networks operating on coordinate pairs $(x,y)$, $(y,z)$, and $(z,x)$ to reduce cache size complexity from $O(n^3)$ to $O(n^2)$ [S1, unofficial]. It sets itself apart by replacing the dense 3D position cache with 2D caches, enabling real-time inference with significantly lower memory overhead than FastNeRF or NeRF-SH [S1, unofficial]. Choose it for memory-constrained real-time applications [S1, unofficial].
++SqueezeNeRF factorizes the position-dependent MLP into three separate 2D networks operating on coordinate pairs $(x,y)$, $(y,z)$, and $(z,x)$ to reduce cache size complexity from $O(n^3)$ to $O(n^2)$ [S1, unofficial]. It sets itself apart by replacing the dense 3D position cache with 2D caches, enabling real-time inference with significantly lower memory overhead than FastNeRF or NeRF-SH [S1, unofficial]. Choose it when memory efficiency is prioritized [G].
+ 
+ ### VoxNeRF
+-VoxNeRF integrates explicit scene geometry priors (mesh, point cloud, or depth map) with implicit radiance field representation [S1, unofficial]. It sets itself apart by using a Sparse Voxel Octree (SVO) to model geometric uncertainty, guiding a hybrid sampling strategy that concentrates samples near the estimated surface [S1, unofficial]. Choose it when explicit geometry priors are available to improve sampling efficiency [S1, unofficial].
++VoxNeRF integrates explicit scene geometry priors (mesh, point cloud, or depth map) with implicit radiance field representation [S1, unofficial]. It sets itself apart by using a Sparse Voxel Octree (SVO) to model geometric uncertainty, guiding a hybrid sampling strategy that concentrates samples near the estimated surface [S1, unofficial]. Choose it when explicit geometry priors are available to improve sampling efficiency [G].
+ 
+ ### [Deformation Field Integration for Telepresence](10866-deformation-field-integration-for-telepresence.md)
+@@ -226,5 +189,5 @@
+ 
+ ### FourieRF
+-FourieRF prevents high-frequency artifacts and catastrophic overfitting by parameterizing grid-based features with a Fourier Transform prior [S1, unofficial]. It sets itself apart by using an explicit curriculum training procedure to progressively increase the maximum learnable Fourier frequency, ensuring stable convergence on sparse data [S1, unofficial]. Choose it for few-shot NeRF estimation on sparse data [S1, unofficial].
++FourieRF prevents high-frequency artifacts and catastrophic overfitting by parameterizing grid-based features with a Fourier Transform prior [S1, unofficial]. It sets itself apart by using an explicit curriculum training procedure to progressively increase the maximum learnable Fourier frequency, ensuring stable convergence on sparse data [S1, unofficial]. Choose it for few-shot estimation on sparse data [G].
+ 
+ ### [Appearance Matching](15579-appearance-matching.md)
+@@ -241,5 +204,5 @@
+ 
+ ### RawNeRF
+-RawNeRF adapts Mip-NeRF to train directly on raw linear images, preserving the scene's full dynamic range [S1, unofficial][S2]. It sets itself apart by optimizing the neural radiance field in the linear raw domain, allowing it to recover correct colors in dark regions and unclipped highlights lost in standard camera pipelines [S2]. Choose it for HDR view synthesis and denoising [S1, unofficial][S2].
++RawNeRF is a method for High Dynamic Range (HDR) view synthesis and denoising that adapts Mip-NeRF to train directly on raw linear images, preserving the scene's full dynamic range and enabling post-processing tasks like exposure adjustment and tonemapping after rendering [S1, unofficial][S2]. It sets itself apart by optimizing the neural radiance field in the linear raw domain, allowing it to recover correct colors in dark regions and unclipped highlights lost in standard camera pipelines [S2]. Choose it for HDR view synthesis and denoising [S1, unofficial][S2].
+ 
+ ### [Neural Duplex Radiance Field](17643-neural-duplex-radiance-field.md)
+@@ -268,12 +231,12 @@
+ - **Memory Complexity:** $O(L \cdot T \cdot F)$ for the hash table, where $T$ is the table size [S4].
+ - **Measured Performance:** 5 seconds to accumulate 128 samples at 1080p on a single RTX 3090 GPU for a modular synthesizer scene [S4]. Rendering performance of 10 frames per second on an RTX 3090 GPU for a large natural 360 scene [S4].
+-- **Scaling:** Performance scales well with GPU memory due to the sparse nature of the hash table. Training speed is two orders of magnitude faster than original NeRF for explicit representations like DVGO, but HashNeRF retains the MLP for quality [S4, S14].
+-- **Strengths:** Fast training and rendering, high quality, supports HDR, efficient memory usage compared to dense grids.
+-- **Limitations:** Hash collisions can cause artifacts, requires careful tuning of hash table size and feature dimension.
+-- **When to use:** When real-time training and rendering are required, and high-quality view synthesis is needed.
+-- **When not to use:** When memory is extremely constrained and hash table size cannot be reduced, or when explicit geometry is preferred over implicit radiance fields.
++- **Scaling:** Explicit representations like DVGO train two orders of magnitude faster than original NeRF, but HashNeRF retains the MLP to resolve hash collisions and capture specular details [S4, S14].
++- **Strengths:** Fast training and rendering, high quality, supports HDR, efficient memory usage compared to dense grids [S4].
++- **Limitations:** Hash collisions can cause artifacts, requires careful tuning of hash table size and feature dimension [S4].
++- **When to use:** When real-time training and rendering are required, and high-quality view synthesis is needed [G].
++- **When not to use:** When memory is extremely constrained and hash table size cannot be reduced, or when explicit geometry is preferred over implicit radiance fields [G].
+ 
+ ## Background
+-Originated by Müller et al. in 2022 with the paper "Instant Neural Graphics Primitives with a Multiresolution Hash Encoding" [S4]. It was developed to address the computational bottleneck of original NeRF [Mildenhall et al. 2020], which relies on expensive positional encoding and deep MLPs. The method uses a learnable hash table to map 3D coordinates to feature vectors, enabling fast and efficient generation of 3D models [S13]. It is widely used in real-time neural rendering applications, including SLAM and dynamic scene reconstruction [S14].
++Originated by Müller et al. in 2022 with the paper "Instant Neural Graphics Primitives with a Multiresolution Hash Encoding" [S4]. It was developed to address the computational bottleneck of original NeRF [Mildenhall et al. 2020], which relies on expensive positional encoding and deep MLPs [S4]. The method uses a learnable hash table to map 3D coordinates to feature vectors, enabling fast and efficient generation of 3D models [S13]. Explicit representations like DVGO are used in SLAM applications, but HashNeRF retains the MLP for quality [S4, S14].
+ 
+ ## Sources

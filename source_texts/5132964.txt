@@ -1,0 +1,177 @@
+A high-performance 3D renderer harnessing the Vulkan API for advanced graphics rendering. - Raise volume surface edit throughput: extraction, scheduling and pooled mesh memory by SharkFinPro · Pull Request #258 · SharkFinPro/VulkanRenderer
+
+Raise volume surface edit throughput: extraction, scheduling and pooled mesh memory by SharkFinPro · Pull Request #258 · SharkFinPro/VulkanRenderer · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+SharkFinPro
+commented
+Nov 27, 2026
+Copy link
+Copy Markdown
+Owner
+Raises the throughput of a volume surface that is edited continuously, such as a brush held down: less mesher work per chunk, one extraction at a time per chunk, and no driver allocation per chunk mesh on the frame thread. Each change was driven by a CPU trace of an application editing a volume surface, re-profiled after every round.
+Why
+An application editing a volume surface every frame had three problems:
+Its frame thread stalled.
+Edited chunks appeared in a burst once editing paused, instead of updating as the edit happened.
+The worker threads spent most of their time re-extracting the same chunks.
+The traces showed three causes:
+Mesher cost. Every marching-cubes cell read eight clamped samples.
+Discarded results. An edit of a chunk whose job had started threw that result away and extracted again. A chunk edited every frame therefore never showed a new mesh until edits stopped.
+Driver allocations. Every chunk mesh made separate vkAllocateMemory calls on the frame thread for its vertex, index, BLAS, scratch and staging buffers, plus the matching frees as old meshes retired.
+Changes
+MarchingCubesExtractor
+Corner signs are computed once per chunk into a per-thread grid, read straight from the samples when no clamping is needed.
+A chunk whose corners all share one sign is skipped, as is any cell row whose four corner rows share one sign.
+Triangles with one material skip the sort and the blend table.
+Meshes are built in per-thread scratch and copied out at their final size.
+VolumeScheduler
+An edit of a chunk whose job has started, or has finished but not been delivered, now marks one follow-up extraction instead of discarding the job.
+When that result arrives it still swaps in, and the follow-up runs in a batch of its own. Edits in between share that follow-up.
+So a chunk runs one extraction at a time and keeps showing the newest finished mesh.
+Queued jobs are still shared, and a chunk whose result was already delivered still gets a new job.
+onResult takes the job list again so it can submit the follow-up.
+Pooled device memory
+LogicalDevice::allocatePooledMemory returns a PooledMemory: an RAII block that goes back to a size-bucketed pool when destroyed.
+Sizes are rounded up to a quarter-octave step (minimum 4 KB), and the pool holds at most 256 MB.
+A block is retired through the existing deferred-destruction queue, so it is reused only after the last frame that could use it. Structs declare the memory before the buffer, so the buffer is destroyed first.
+PooledMemory::map() keeps a persistent mapping across reuse.
+Mesh uses it for its vertex, index, BLAS and scratch buffers, and UploadQueue for its staging buffers. Other Buffers::createBuffer users are unchanged.
+Behavior notes
+During an active edit, a chunk's follow-up can swap in a frame apart from its neighbours, so a seam can briefly show a crack. It settles once edits pause.
+Pooled blocks keep memory resident up to the cap instead of freeing it immediately.
+Tests
+tests/volumeScheduling covers the new semantics:
+a started job gets one follow-up and its mesh still shows;
+continuous edits keep showing finished meshes while only one extraction runs at a time;
+a job finished but not yet delivered gets a follow-up rather than a second job.
+AGENTS.md describes the new scheduling rule.
+Verification
+Built locally and exercised by an application editing a volume surface continuously, with CPU traces after each round. It has not yet been run under the Vulkan validation layers; that is worth doing for the pooled-memory reuse.
+SharkFinPro
+added 8 commits
+November 27, 2026 00:31
+Cache marching-cubes corner signs
+…
+2ca21ea
+```
+Precompute each sample's inside/outside classification once per chunk and reuse it for cell cases and edge material selection, avoiding repeated distance lookups.
+```
+Keep volume chunks updating during edits
+…
+094390e
+```
+Let started extractions finish and swap in while newer edits are processed in independent batches. This prevents continuously edited chunks from showing stale meshes until editing stops.
+```
+Optimize covered volume sample reads
+…
+6ebc232
+```
+When the sample region fully covers the marching-cubes grid, read distance values directly from contiguous rows. Keep the existing clamped access path for regions that do not fully cover it.
+```
+Skip empty rows in marching cubes extraction
+…
+185b401
+```
+Track signs in corner rows to skip cell rows that cannot contain a surface, and avoid allocating the edge cache when the chunk has no sign changes.
+```
+Pool mesh buffer device memory
+…
+43b85dd
+```
+Add pooled device-memory allocation and deferred reuse for mesh vertex and index buffers, reducing allocation overhead for frequently created and discarded meshes.
+```
+Manage pooled Vulkan memory with RAII
+…
+38f1eca
+```
+Add a move-only PooledMemory wrapper that returns blocks to the device pool on destruction and preserves persistent mappings. Use it for mesh buffers, BLAS storage and scratch, and upload staging memory.
+```
+Reduce marching-cubes mesh allocations
+…
+3e4b1aa
+```
+Reuse per-thread mesh scratch and skip material sorting and blending for uniform-material triangles.
+```
+Serialize volume chunk re-extractions
+…
+0f56f19
+```
+Coalesce edits made during an active extraction into one follow-up job, submitted when the current result arrives. This avoids duplicate concurrent work while allowing each completed mesh to display; update scheduling tests and documentation accordingly.
+```
+codacy-production
+Bot
+commented
+Nov 27, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Up to standards ✅
+🟢 Issues 0 issues
+Results:
+0 new issues
+View in Codacy
+🟢 Metrics 60 complexity · 5 duplication
+Metric
+Results
+Complexity
+60
+Duplication
+5
+View in Codacy
+NEW Get contextual insights on your PRs based on Codacy's metrics, along with PR and Jira context, without leaving GitHub. Enable AI reviewer
+TIP This summary will be updated as you push new changes.
+SharkFinPro
+added 2 commits
+November 27, 2026 11:46
+Address review: empty follow-up batches, pool eviction and OOM retry
+…
+5de1827
+```
+- invalidate() no longer leaves an empty batch when every chunk only marked a follow-up. Such a batch swapped nothing but still counted in collectSwaps, which broke the rewritten scheduler tests and forced a needless displayed-chunk rebuild.
+- The memory pool evicts other idle blocks to make room instead of refusing new sizes once full, frees every idle block and retries once when an allocation runs out of device memory, and allocates blocks over 16 MB at their exact size without pooling them.
+- releaseToPool is noexcept: a host allocation failure while pooling frees the block instead of terminating from PooledMemory's destructor.
+- The extractor clears its blended-vertex map only when a chunk has surface and the map holds entries, and casts the corner-row OR back to uint8_t.
+- New scheduler tests: an edit while a follow-up is queued shares it, and cancelAll with a follow-up pending drops the late result.
+- AGENTS.md documents pooled device memory and its declare-before-the-buffer rule.
+```
+Free evicted and trimmed pool blocks through helper return values
+…
+a9c7955
+```
+cppcheck flagged the evicted and freed containers as having too wide a scope, but their scope was deliberate: they outlived the lock so the blocks were freed after it was released. storeInPool and takePool now take what must be freed under the lock and return it, and the caller lets the returned value die at the end of its statement, which keeps the same lock-then-free order with no wider-than-needed locals.
+```
+Hide details
+View details
+SharkFinPro
+merged commit 50596ad
+into
+main
+Nov 27, 2026
+13 of 14 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+SharkFinPro
+deleted the
+perf
+branch
+November 27, 2026 20:11
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

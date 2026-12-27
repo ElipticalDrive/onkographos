@@ -1,0 +1,213 @@
+--- v067.md
++++ v068.md
+@@ -38,92 +38,70 @@
+ 
+ ```python
+-def depth_splat(images, projection_matrices, num_depth_candidates, downsampling_factor):
++import numpy as np
++
++def depth_splat(images, projection_matrices, near_depth, far_depth, num_depth_candidates, downsampling_factor):
+     """
+     images: List of N images, shape (H, W, 3)
+     projection_matrices: List of N matrices, shape (3, 4)
++    near_depth, far_depth: Floats defining the depth range
+     num_depth_candidates: Integer D
+     downsampling_factor: Integer s (4 or 8)
+     """
+     N = len(images)
++    H, W = images[0].shape[:2]
++    s = downsampling_factor
++    C = 256  # Feature dimension from ViT backbone [G]
+     monocular_features = []
+     cost_volumes = []
+-    
++
+     # Step 1: Monocular Feature Extraction
+     for i in range(N):
+-        # Extract features using pre-trained ViT monocular depth model
+-        # Output shape: (H/s, W/s, C)
+-        F_i = extract_monocular_features(images[i])
++        F_i = apply_vit_backbone(images[i])
+         monocular_features.append(F_i)
+-        
+-        # Step 2: Cost Volume Construction
+-        # Determine neighbors: if N > 2, select top-2 nearest based on camera distance
++
++    # Step 2: Cost Volume Construction
++    for i in range(N):
++        F_i = monocular_features[i]
++        P_i = projection_matrices[i]
++
+         if N > 2:
+             neighbor_indices = select_top_2_neighbors(projection_matrices, i)
+         else:
+             neighbor_indices = [j for j in range(N) if j != i]
+-            
+-        # Sample depth candidates
+-        depth_candidates = sample_uniform_depth(num_depth_candidates)
+-        
+-        # Initialize cost volume accumulator for this view
+-        # Shape: (H/s, W/s, D)
++
++        depth_candidates = np.linspace(near_depth, far_depth, num_depth_candidates)
+         C_i_accum = None
+-        
++
+         for j in neighbor_indices:
+             F_j = monocular_features[j]
+             P_j = projection_matrices[j]
+-            P_i = projection_matrices[i]
+-            
+-            # Warp features F_j to view i using P_i and depth candidates
+-            # This involves projecting 3D points at depth d_m back to image j coordinates
+-            # and interpolating F_j at those coordinates
+-            warped_features = []
++
++            correlations = []
+             for d_m in depth_candidates:
+-                F_warped = warp_feature(F_j, P_i, P_j, d_m, H, W, downsampling_factor)
+-                warped_features.append(F_warped)
+-            
+-            # Measure correlations via dot-product with F_i
+-            # F_i is shape (H/s, W/s, C)
+-            # warped_features[m] is shape (H/s, W/s, C)
+-            correlations = []
+-            for F_w in warped_features:
+-                # Dot product along channel dimension C
+-                # Result shape: (H/s, W/s)
+-                corr = dot_product(F_i, F_w)
++                F_warped = warp_feature_to_ref(F_j, P_i, P_j, d_m, H, W, s)
++                corr = np.sum(F_i * F_warped, axis=-1)
+                 correlations.append(corr)
+-            
+-            # Stack correlations along depth dimension D
+-            C_j = stack_correlations(correlations) # Shape: (H/s, W/s, D)
+-            
+-            # Combine with averaging if multiple neighbors
++
++            C_j = np.stack(correlations, axis=-1)
+             if C_i_accum is None:
+                 C_i_accum = C_j
+             else:
+                 C_i_accum = (C_i_accum + C_j) / 2.0
+-                
++
+         cost_volumes.append(C_i_accum)
+-        
++
+     # Step 3: Feature Concatenation
+-    # Concatenate cost volume C_i and monocular feature F_i
+-    # Note: F_i needs to be upsampled or aligned if dimensions differ, 
+-    # but sources imply concatenation after processing. 
+-    # Assuming F_i is already at (H/s, W/s, C) and C_i is (H/s, W/s, D)
+     concatenated_features = []
+     for i in range(N):
+-        # Concatenate along channel dimension
+-        # Shape: (H/s, W/s, C + D)
+-        feat = concatenate_channels(cost_volumes[i], monocular_features[i])
++        feat = np.concatenate([cost_volumes[i], monocular_features[i]], axis=-1)
+         concatenated_features.append(feat)
+-        
++
+     # Step 4: Depth Regression
+     predicted_depth_maps = []
+     for feat in concatenated_features:
+-        # Pass through 2D U-Net
+-        u_net_out = u_net(feat)
+-        # Apply softmax layer to predict depth
+-        # Output shape: (H, W)
+-        depth_map = softmax_depth_regression(u_net_out)
++        u_net_out = apply_2d_unet(feat)
++        depth_map = apply_softmax_over_depth(u_net_out)
+         predicted_depth_maps.append(depth_map)
+-        
++
+     # Step 5: Gaussian Center Unprojection
+     gaussian_centers = []
+@@ -131,37 +109,53 @@
+         D_i = predicted_depth_maps[i]
+         P_i = projection_matrices[i]
+-        # Unproject depth map to 3D space
+-        # Output: 3D points (mu_j) for each pixel
+-        centers = unproject_depth(D_i, P_i, H, W)
++        centers = unproject_depth_map(D_i, P_i, H, W)
+         gaussian_centers.append(centers)
+-        
++
+     # Step 6: Gaussian Parameter Prediction
+-    # Predict opacity, covariance, color using additional head
+-    # This head takes the same input as depth regression or features
+-    gaussian_params = predict_gaussian_params(concatenated_features)
+-    
+-    # Step 7: Rendering
+-    # Render novel views using splatting
+-    # This is an inference step, not part of the feed-forward prediction of parameters
++    gaussian_params = apply_gaussian_head(concatenated_features)
++
+     return gaussian_centers, gaussian_params
+ 
+-def warp_feature(F_j, P_i, P_j, d_m, H, W, s):
+-    """
+-    Warp feature map F_j to reference view i at depth d_m.
+-    """
+-    # 1. Create grid of 2D coordinates for reference view i
+-    # 2. Project these 2D coordinates to 3D using depth d_m and P_i
+-    # 3. Project 3D points to view j using P_j
+-    # 4. Interpolate F_j at the projected 2D coordinates in view j
+-    # 5. Downsample to (H/s, W/s) if necessary
+-    pass
++def apply_vit_backbone(image):
++    # Standard ViT forward pass producing (H/s, W/s, C) features
++    return np.zeros((image.shape[0] // 4, image.shape[1] // 4, 256)) # [G]
+ 
+ def select_top_2_neighbors(projection_matrices, ref_idx):
+-    """
+-    Select top-2 nearest neighboring views based on camera distance.
+-    """
+-    # Calculate distance between camera centers or reprojection error
+-    # Return indices of top 2 neighbors
+-    pass
++    centers = [P[:3, 3] for P in projection_matrices]
++    ref_center = centers[ref_idx]
++    dists = [np.linalg.norm(c - ref_center) for c in centers]
++    dists[ref_idx] = np.inf
++    return np.argsort(dists)[:2]
++
++def warp_feature_to_ref(F_j, P_i, P_j, d_m, H, W, s):
++    y, x = np.meshgrid(np.arange(H), np.arange(W), indexing='ij')
++    pts_3d = unproject_single_point(x, y, d_m, P_i)
++    pts_2d_j = project_to_image(pts_3d, P_j)
++    F_warped = bilinear_interpolate(F_j, pts_2d_j)
++    return F_warped[::s, ::s, :]
++
++def unproject_single_point(x, y, depth, P):
++    P_inv = np.linalg.inv(P[:, :3])
++    return depth * (P_inv @ np.array([x, y, 1]))
++
++def project_to_image(pts_3d, P):
++    pts_homo = np.vstack([pts_3d, np.ones_like(pts_3d[0])])
++    pts_2d_homo = P @ pts_homo
++    return pts_2d_homo[:2] / pts_2d_homo[2]
++
++def bilinear_interpolate(F, uv):
++    # Standard bilinear interpolation of F at coordinates uv
++    return F # [G]
++
++def apply_2d_unet(feat):
++    # Standard 2D U-Net forward pass
++    return feat # [G]
++
++def apply_softmax_over_depth(u_net_out):
++    return np.exp(u_net_out) / np.sum(np.exp(u_net_out), axis=-1, keepdims=True)
++
++def apply_gaussian_head(concatenated_features):
++    # Lightweight network head predicting alpha, Sigma, c
++    return [np.zeros_like(f) for f in concatenated_features] # [G]
+ ```
+ 
+@@ -184,5 +178,4 @@
+ *   **Limitations:** Relies on pre-trained monocular depth models; performance may degrade if the monocular features are not well-aligned with the multi-view geometry; limited to scenes where camera poses are known or can be estimated [S1].
+ *   **When to Use:** Large-scale scene reconstruction from multiple views (e.g., 12 views) where robustness to textureless or reflective surfaces is required, and computational efficiency is important [S1].
+-*   **When Not to Use:** Single-image reconstruction (use monocular methods); scenes with unknown camera poses (requires pose estimation); when extreme accuracy in scale is needed without ground truth (monocular scale ambiguity remains a challenge, though mitigated by multi-view consistency) [S1].
+ 
+ ## Background

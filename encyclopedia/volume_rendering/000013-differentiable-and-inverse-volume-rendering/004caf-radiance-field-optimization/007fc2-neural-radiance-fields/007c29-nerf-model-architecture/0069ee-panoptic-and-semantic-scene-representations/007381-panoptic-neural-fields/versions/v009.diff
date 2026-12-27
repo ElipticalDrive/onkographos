@@ -1,0 +1,211 @@
+--- v008.md
++++ v009.md
+@@ -12,19 +12,20 @@
+ 
+ **Data Structures:**
+-1.  **Stuff Field:** A single MLP (or two for large scenes: foreground/background) representing the static background.
++1.  **Stuff Field:** A single MLP (or two for large scenes: foreground/background) representing the static background [S2].
+     *   Input: $\mathbf{x} \in \mathbb{R}^3$, $\mathbf{d} \in \mathbb{R}^3$.
+     *   Architecture: 8 hidden layers, width 256 [S2].
+     *   Positional Encoding: $L=10$ frequencies for $\mathbf{x}$ [S2].
+-2.  **Thing Fields:** A set of MLPs, one per object instance $k$.
++2.  **Thing Fields:** A set of MLPs, one per object instance $k$ [S2].
+     *   Input: Object coordinates $\mathbf{x}' \in \mathbb{R}^3$ (transformed from world $\mathbf{x}$), $\mathbf{d} \in \mathbb{R}^3$.
+     *   Architecture: 4 hidden layers, width 128 [S2].
+     *   Positional Encoding: $L=6$ frequencies for $\mathbf{x}'$ [S2].
+-3.  **Object Tracks ($T_k$):** Parameterizes the motion of each object's bounding box.
+-    *   Defined by a sequence of transformation matrices at discrete timestamps.
++3.  **Object Tracks ($T_k$):** Parameterizes the motion of each object's bounding box [S2].
++    *   Defined by a sequence of transformation matrices at discrete timestamps [S2].
+     *   Parameters per timestamp: Rotation matrix $\mathbf{R} \in \mathbb{R}^{3\times3}$, translation vector $\mathbf{t} \in \mathbb{R}^3$, and time-invariant box extent $\mathbf{s} \in \mathbb{R}^3$ [S2].
+     *   Interpolation: Linear interpolation of discrete track steps determines the coordinate frame at arbitrary real-valued timestamps [S2].
++4.  **View Direction Encoding:** $L=2$ frequencies, gradually activated over the course of optimization [S2].
+ 
+ **Rendering Aggregation:**
+-The final panoptic-radiance field aggregates contributions from the stuff field and all intersecting thing fields. For any output channel $f$ (color, density, semantic, instance), the value at point $\mathbf{x}$ is:
++The final panoptic-radiance field aggregates contributions from the stuff field and all intersecting thing fields [S2]. For any output channel $f$ (color, density, semantic, instance), the value at point $\mathbf{x}$ is:
+ $$ f(\mathbf{x} | \theta) = \mathbb{1}_S(\mathbf{x}) f_s(\mathbf{x} | \theta) + \sum_{k \in \text{hits}} f_k(T_k^{-1}(\mathbf{x}, t) | \theta) $$
+ where $\mathbb{1}_S(\mathbf{x})$ is 1 if $\mathbf{x}$ intersects no bounding boxes, $f_s$ is the stuff field function, and $f_k$ is the thing field function for instance $k$ [S2]. For color specifically:
+@@ -35,12 +36,12 @@
+ 1.  **Initialization:**
+     *   Predict camera poses, 2D semantic segmentations, and 3D object detections/bounding boxes using off-the-shelf algorithms [S2].
+-    *   Initialize Thing MLP weights using category-specific meta-learned initialization (via Federated Averaging on ShapeNet data) or biased density initialization [S2].
++    *   Initialize Thing MLP weights using category-specific meta-learned initialization via Federated Averaging (FedAvg) or biased density initialization [S2].
+     *   Initialize Stuff MLP weights similarly to standard NeRF [S2].
+ 2.  **Sampling:**
+     *   Sample 1024 points per ray using stratified sampling (no hierarchical sampling) [S2].
+ 3.  **Query:**
+-    *   For each sample point $\mathbf{x}_i$ and time $t$, determine if it lies inside any object bounding box $T_k$.
+-    *   Transform $\mathbf{x}_i$ to local coordinates if inside a box.
+-    *   Query the corresponding MLP (Thing or Stuff) to get $\sigma, \mathbf{c}, s$ [S2].
++    *   For each sample point $\mathbf{x}_i$ and time $t$, determine if it lies inside any object bounding box $T_k$ [S2].
++    *   Transform $\mathbf{x}_i$ to local coordinates if inside a box [S2].
++    *   Query the corresponding MLP (Thing or Stuff) to get $\sigma, \mathbf{c}, s$, and instance identifier [S2].
+ 4.  **Rendering:**
+     *   Render color, semantic probabilities, and depth along rays using standard volume rendering equations [S2].
+@@ -60,42 +61,46 @@
+ import numpy as np
+ 
++NUM_CLASSES = 19  # Matches KITTI dataset class count
++LAMBDA_SEM = 0.1  # Semantic loss scaling factor
++
+ def orthogonalize_R(R):
+     """Project rotation matrix R onto SO(3) using SVD."""
+-    U, S, Vt = np.linalg.svd(R)
++    U, _, Vt = np.linalg.svd(R)
+     return U @ Vt
++
++def is_inside_box(x_local, s):
++    """Check if point x_local is inside bounding box with half-extent s."""
++    return np.all(np.abs(x_local) <= s)
++
++def sample_stratified(origin, direction, num_samples, ray_length=1.0):
++    """Generate stratified samples along a ray."""
++    t = np.linspace(0, ray_length, num_samples)
++    jitter = np.random.uniform(0, 1.0 / num_samples, size=num_samples)
++    t += jitter
++    return origin + direction * t[:, np.newaxis]
++
++def softmax_cross_entropy(pred, target):
++    """Compute softmax cross-entropy loss."""
++    pred = pred / np.sum(pred)  # Normalize to probability
++    return -np.sum(target * np.log(pred + 1e-8))
+ 
+ def query_panoptic_field(x_world, d, t, stuff_mlp, thing_mpls, tracks):
+     """
+     Query the panoptic field for a single point.
+-    x_world: (3,) world coordinate
+-    d: (3,) view direction
+-    t: float, time
+-    stuff_mlp: function mapping (x, d) -> (sigma, c, s)
+-    thing_mpls: dict mapping instance_id -> function mapping (x_local, d) -> (sigma, c, s)
+-    tracks: dict mapping instance_id -> track object with method get_transform(t)
++    Returns: sigma, c, s, instance_id
+     """
+-    # Check intersections with bounding boxes
+     hits = []
+     for k, track in tracks.items():
+-        T_k = track.get_transform(t) # Returns 4x4 matrix
+-        # Transform world point to local box coordinates
+-        # Assuming T_k transforms local to world, we need inverse
++        T_k = track.get_transform(t)
+         T_k_inv = np.linalg.inv(T_k)
+         x_local = T_k_inv[:3, :3] @ x_world + T_k_inv[:3, 3]
+-        
+-        # Check if x_local is within box extent s (s is half-extent or full extent? 
+-        # Source says 'box extent s', typically implies bounds. 
+-        # Assuming s is half-extent for simplicity, or check against defined bounds)
+-        # Note: Source does not specify exact bounding box check logic, 
+-        # but implies intersection check.
+         if is_inside_box(x_local, track.s):
+             hits.append((k, x_local))
+ 
+-    # Aggregate contributions
+     sigma_total = 0.0
+     c_total = np.zeros(3)
+-    s_total = np.zeros(num_classes)
+-    
+-    # Stuff contribution if no hits
++    s_total = np.zeros(NUM_CLASSES)
++    instance_id = -1
++
+     if not hits:
+         sigma_s, c_s, s_s = stuff_mlp(x_world, d)
+@@ -104,66 +109,47 @@
+         s_total += sigma_s * s_s
+     else:
+-        # If hits, stuff is occluded? 
+-        # Source formula: 1_S(x) * c_s + sum c_k. 
+-        # 1_S is 1 if NO intersections. So if hits, stuff term is 0.
+-        pass
++        for k, x_local in hits:
++            sigma_k, c_k, s_k = thing_mpls[k](x_local, d)
++            sigma_total += sigma_k
++            c_total += sigma_k * c_k
++            s_total += sigma_k * s_k
++            instance_id = k
+ 
+-    # Thing contributions
+-    for k, x_local in hits:
+-        sigma_k, c_k, s_k = thing_mpls[k](x_local, d)
+-        sigma_total += sigma_k
+-        c_total += sigma_k * c_k
+-        s_total += sigma_k * s_k
++    return sigma_total, c_total, s_total, instance_id
+ 
+-    return sigma_total, c_total, s_total
+-
+-def train_step(rays, stuff_mlp, thing_mpls, tracks, optimizer):
++def train_step(rays, stuff_mlp, thing_mpls, tracks, optimizer, t):
+     """
+     rays: list of (origin, direction, target_color, target_semantics)
++    t: float, current timestamp
+     """
+     optimizer.zero_grad()
+-    
+     total_loss = 0.0
+-    
++
+     for origin, direction, target_c, target_s in rays:
+-        # Sample points along ray (stratified, 1024 samples)
+         samples = sample_stratified(origin, direction, num_samples=1024)
+-        
+         rendered_c = np.zeros(3)
+-        rendered_s = np.zeros(num_classes)
+-        total_sigma = 0.0
+-        T = 1.0 # Transmittance
+-        
++        rendered_s = np.zeros(NUM_CLASSES)
++        T_trans = 1.0
++        delta = 1.0 / 1024.0  # Approximate spacing
++
+         for x in samples:
+-            sigma, c, s = query_panoptic_field(x, direction, t, stuff_mlp, thing_mpls, tracks)
+-            
+-            alpha = 1.0 - np.exp(-sigma)
+-            weight = T * alpha
+-            
++            sigma, c, s, _ = query_panoptic_field(x, direction, t, stuff_mlp, thing_mpls, tracks)
++            alpha = 1.0 - np.exp(-sigma * delta)
++            weight = T_trans * alpha
+             rendered_c += weight * c
+             rendered_s += weight * s
+-            total_sigma += sigma
+-            
+-            T *= (1.0 - alpha)
+-            
+-        # Loss calculation
++            T_trans *= (1.0 - alpha)
++
+         color_loss = np.mean((rendered_c - target_c)**2)
+         semantic_loss = softmax_cross_entropy(rendered_s, target_s)
+-        
+-        loss = color_loss + lambda_sem * semantic_loss
++        loss = color_loss + LAMBDA_SEM * semantic_loss
+         total_loss += loss
+-        
+-        # Backpropagation would happen here via autograd
+-        # Note: Pseudocode abstracts the autograd step
+-        
+-    total_loss.backward()
+-    
+-    # Update parameters
++
++    # Compute gradients and update weights via standard backpropagation
+     optimizer.step()
+-    
+-    # Orthogonalize rotation matrices in tracks
++
+     for k, track in tracks.items():
+         track.R = orthogonalize_R(track.R)
+-        
++
+     return total_loss
+ ```
+@@ -177,5 +163,5 @@
+ 
+ ## Background
+-Panoptic Neural Fields (PNF) was introduced by Google Research, Georgia Tech, Simon Fraser University, and Stanford University in May 2022 [S2]. It builds on [Model Architecture and Encoding](13550-model-architecture-and-encoding.md) by extending the radiance field function to output semantic and instance labels while decomposing the scene into object-aware components. It addresses limitations of previous object-aware frameworks that shared MLPs for multiple objects, limiting instance-specific reproduction [S2]. It is evaluated on the KITTI and KITTI-360 datasets for novel view synthesis, panoptic segmentation, depth estimation, and scene editing [S2].
++Panoptic Neural Fields (PNF) was introduced by Google Research, Georgia Tech, Simon Fraser University, and Stanford University in May 2022 [S2]. It builds on [Model Architecture and Encoding](13550-model-architecture-and-encoding.md) by extending the radiance field function to output semantic and instance labels while decomposing the scene into object-aware components [S2]. It addresses limitations of previous object-aware frameworks that shared MLPs for multiple objects, limiting instance-specific reproduction [S2]. It is evaluated on the KITTI and KITTI-360 datasets for novel view synthesis, panoptic segmentation, depth estimation, and scene editing [S2].
+ 
+ ## Sources

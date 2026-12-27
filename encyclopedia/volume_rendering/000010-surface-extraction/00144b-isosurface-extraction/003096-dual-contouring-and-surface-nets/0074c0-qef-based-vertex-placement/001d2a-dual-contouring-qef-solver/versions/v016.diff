@@ -1,0 +1,112 @@
+--- v015.md
++++ v016.md
+@@ -11,5 +11,5 @@
+ *   `voxels`: Sparse voxel grid occupancy or SDF values.
+ *   `sdf`: Implicit function values (or precomputed signs) at grid vertices.
+-*   `grid_normals`: Optional array of exact Hermite/triangle normals. If omitted, normals are derived from trilinear gradients of the SDF, though this blurs razor-sharp knife edges across $C^0$ slope discontinuities [S1, unofficial].
++*   `grid_normals`: Optional array of exact Hermite/triangle normals. Exact normals must be passed to avoid blurring razor-sharp knife edges across $C^0$ slope discontinuities [S1, unofficial].
+ *   `iso`: Isosurface threshold (typically 0.0) [S1, unofficial].
+ *   `quad_split`: Boolean flag. `True` outputs triangles via Delaunay splitting; `False` outputs pure quadrilaterals [S1, unofficial].
+@@ -28,10 +28,10 @@
+ 
+ 1.  **Identify Active Cells and Edges:** Iterate through the voxel grid [S1, unofficial]. For each cell, identify edges where the sign of the SDF changes (sign-crossing edges) [S1, unofficial]. Collect the associated plane constraints (intersection points and normals) for these edges [S1, unofficial].
+-    *   *Pitfall:* If using sparse grids, ensure `pad=1` is applied so that all incident voxels are resident in memory [S1, unofficial].
+-    *   *Pitfall:* If `grid_normals` is not provided, normals are computed via trilinear gradient smoothing [S1, unofficial]. This can blur razor-sharp knife edges on CAD models due to $C^0$ slope discontinuities [S1, unofficial].
++    *   *Pitfall:* Sparse voxel grids require `pad=1` to ensure all 4 incident voxels surrounding every sign-crossing edge are resident in GPU memory [S1, unofficial].
++    *   *Pitfall:* Trilinear gradient smoothing across $C^0$ slope discontinuities can blur razor-sharp knife edges on CAD models; exact Hermite/triangle normals must be passed via `grid_normals` to avoid this [S1, unofficial].
+ 
+ 2.  **Assemble QEF:** For each active cell, assemble the symmetric matrix $M$ and vector $b$ from the collected plane constraints [G].
+ 
+-3.  **Solve QEF:** Solve the linear system $Mv = b$ for the dual vertex position $v$ using Gaussian elimination with partial pivoting [G].
++3.  **Solve QEF:** Solve the linear system $Mv = b$ for the dual vertex position $v$ using a Jacobi $3 \times 3$ symmetric eigensolver SVD [S1, unofficial].
+     *   *Regularization:* Apply Regularized SVD Truncation. Singular values $\sigma_i < 0.01 \sigma_{\max}$ are clamped/truncated with mass-centroid regularization [S1, unofficial]. This prevents dual vertices from drifting outside the voxel boundary when normals are nearly coplanar [S1, unofficial].
+     *   *Clamping:* Clamp the resulting vertex position $v$ to the cell boundaries to ensure it remains within the voxel [G].
+@@ -46,7 +46,9 @@
+ 
+ ```python
++import math
++
+ def solve_qef_vertex(cell_min, cell_max, intersections):
+     """
+-    Solves the QEF for a single voxel cell.
++    Solves the QEF for a single voxel cell using SVD with regularization.
+     
+     Args:
+@@ -73,33 +75,45 @@
+             rhs[i] += dot_np * n[i]
+             
+-    # Solve M v = rhs using Gaussian elimination with partial pivoting [G]
+-    # Augmented matrix [M | rhs]
+-    aug = [M[i][:] + [rhs[i]] for i in range(3)]
++    # Jacobi eigen-decomposition for symmetric M [G]
++    U = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
++    D = [[M[i][i] if i==j else 0.0 for j in range(3)] for i in range(3)]
+     
+-    for i in range(3):
+-        # Partial pivoting
+-        pivot_idx = i + max(range(i, 3), key=lambda k: abs(aug[k][i]))
+-        aug[i], aug[pivot_idx] = aug[pivot_idx], aug[i]
++    for _ in range(20):
++        max_val, p, q = 0.0, 0, 1
++        for i in range(3):
++            for j in range(i+1, 3):
++                if abs(D[i][j]) > max_val:
++                    max_val, p, q = abs(D[i][j]), i, j
++        if max_val < 1e-12: break
+         
+-        pivot = aug[i][i]
++        theta = 0.5 * math.atan2(2 * D[p][q], D[q][q] - D[p][p])
++        c, s = math.cos(theta), math.sin(theta)
+         
+-        # Check for singularity/ill-conditioning
+-        if abs(pivot) < 1e-12:
+-            # Fallback to cell center if singular [G]
+-            return [(cell_min[i] + cell_max[i]) / 2.0 for i in range(3)]
++        D_new = [[0.0]*3 for _ in range(3)]
++        for i in range(3):
++            if i != p and i != q:
++                D_new[i][i] = D[i][i]
++                D_new[i][p] = D[i][p]
++                D_new[i][q] = D[i][q]
++                D_new[p][i] = D[p][i]
++                D_new[q][i] = D[q][i]
++            else:
++                D_new[i][i] = (D[p][p] + D[q][q]) / 2 + ((D[p][p] - D[q][q]) / 2) * math.cos(2*theta) + D[p][q] * math.sin(2*theta)
++                D_new[i][p] = D_new[i][q] = 0.0
++        D = D_new
++        
++        for i in range(3):
++            U[i][p] = c * U[i][p] - s * U[i][q]
++            U[i][q] = s * U[i][p] + c * U[i][q]
+             
+-        # Normalize pivot row
+-        for j in range(i, 4):
+-            aug[i][j] /= pivot
+-            
+-        # Eliminate other rows
+-        for k in range(3):
+-            if k != i:
+-                factor = aug[k][i]
+-                for j in range(i, 4):
+-                    aug[k][j] -= factor * aug[i][j]
+-                    
+-    # Extract solution
+-    v = [aug[i][3] for i in range(3)]
++    eigenvalues = [D[i][i] for i in range(3)]
++    max_sigma = max(eigenvalues)
++    
++    # Regularized SVD truncation: clamp eigenvalues < 0.01 * max_sigma
++    D_reg = [max(e, 0.01 * max_sigma) for e in eigenvalues]
++    
++    # Solve v = U * diag(1/D_reg) * U^T * rhs
++    U_T_rhs = [sum(U[i][k] * rhs[k] for k in range(3)) for i in range(3)]
++    v = [sum(U[i][k] * U_T_rhs[k] / D_reg[k] for k in range(3)) for i in range(3)]
+     
+     # Clamp to cell bounds [G]
+@@ -162,5 +176,5 @@
+ *   Use it when sharp feature preservation is critical and watertight manifold topology is required [S1, unofficial].
+ *   Do not use it if the input geometry has complex sub-voxel topology that requires multiple vertices per cell, as the single-vertex constraint will fail [S1, unofficial].
+-*   Avoid using it with sparse grids without `pad=1` [S1, unofficial].
++*   Sparse voxel grids require `pad=1` to ensure all incident voxels are resident in GPU memory [S1, unofficial].
+ 
+ ## Background

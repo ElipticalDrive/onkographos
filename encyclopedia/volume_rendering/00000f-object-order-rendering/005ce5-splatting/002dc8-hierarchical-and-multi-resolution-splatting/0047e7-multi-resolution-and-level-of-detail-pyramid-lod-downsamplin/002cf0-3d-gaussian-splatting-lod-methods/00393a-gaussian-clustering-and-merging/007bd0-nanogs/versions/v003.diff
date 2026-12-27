@@ -1,0 +1,167 @@
+--- v002.md
++++ v003.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-NanoGS is a post-hoc compression method for 3D Gaussian Splatting (3DGS) that reduces the number of splats by iteratively merging pairs until a target count is reached [S1, unofficial]. It differs from simple opacity-based pruning by merging Gaussians to preserve volume and appearance, thereby avoiding the edge smearing artifacts that occur when averaging different DC colors across boundaries [S1, unofficial]. Unlike hierarchical methods that build a tree structure, NanoGS operates as a flat reduction, producing a single set of merged Gaussians [S1, unofficial].
++NanoGS is a post-hoc compression method for 3D Gaussian Splatting (3DGS) that reduces the number of splats by iteratively merging pairs until a target count is reached [S1, unofficial]. It differs from simple opacity-based pruning by merging Gaussians to preserve volume and appearance, thereby avoiding the edge smearing artifacts that occur when averaging different DC colors across boundaries [S1, unofficial].
+ 
+ ## How it works
+@@ -25,6 +25,6 @@
+ 
+ **Algorithm Steps:**
+-1.  **Initialization:** While current Gaussian count $> \lfloor N \times \text{keep} \rfloor$, repeat the following loop.
+-2.  **k-NN Pairing:** Convert `xyz` positions to numpy, build a `cKDTree`, and query $k$ nearest neighbors for a subset of source points (capped at `max_src`). Return edge indices $(i, j)$ where $i \neq j$ [S1, unofficial].
++1.  **Initialization:** While current Gaussian count $> \lfloor N \times \text{keep} \rfloor$, repeat the following loop [S1, unofficial].
++2.  **k-NN Pairing:** Convert `xyz` positions to numpy, build a `cKDTree`, and query $k$ nearest neighbors for a subset of source points (capped at `max_src`) [S1, unofficial].
+ 3.  **Cost Computation:** For each candidate edge $(i, j)$, compute a composite cost:
+     *   **Geometric Cost:** Euclidean distance $d_{ij} = \|\mathbf{x}_i - \mathbf{x}_j\|$ [S1, unofficial].
+@@ -74,11 +74,10 @@
+ def decompose_covariance(S):
+     """Decompose covariance matrix S into scale and rotation. Handles ill-conditioned matrices."""
+-    try:
+-        eigenvalues, eigenvectors = torch.linalg.eigh(S)
+-    except torch.linalg.LinAlgError:
+-        S_jittered = S + torch.eye(3) * 1e-6
+-        eigenvalues, eigenvectors = torch.linalg.eigh(S_jittered)
++    # Chunking and jitter fallback as per source handling [S1, unofficial]
++    S_jittered = S + torch.eye(3, device=S.device).unsqueeze(0) * 1e-6
++    eigenvalues, eigenvectors = torch.linalg.eigh(S_jittered)
+     eigenvalues = torch.clamp(eigenvalues, min=1e-8)
+     scale = torch.sqrt(eigenvalues)
++    # Ensure proper rotation (det = 1)
+     if torch.det(eigenvectors) < 0:
+         eigenvectors[:, 0] *= -1
+@@ -92,10 +91,10 @@
+     rotation = gaussians['rotation'].clone()
+     covariance = gaussians['covariance'].clone()
+-    
++
+     current_count = xyz.shape[0]
+-    
++
+     while current_count > target_count:
+         pts = xyz.detach().cpu().numpy().astype(np.float64)
+-        
++
+         if max_src > 0 and max_src < len(pts):
+             subset_idx = np.random.choice(len(pts), max_src, replace=False)
+@@ -108,22 +107,24 @@
+             dist, nn_indices = tree.query(pts, k=k, workers=-1)
+             global_indices = np.arange(len(pts))
+-            
++
+         candidates = []
+         app_diffs = []
+         for i_local in range(len(global_indices)):
+             i_global = global_indices[i_local]
+-            for j_local in range(1, k): # skip self
++            for j_local in range(1, k):
+                 j_global = global_indices[nn_indices[i_local, j_local]]
+-                if i_global >= j_global: continue
++                if i_global >= j_global:
++                    continue
+                 d = dist[i_local, j_local]
+                 app_diff = torch.norm(f_dc[i_global] - f_dc[j_global], p=2)
+                 app_diffs.append(app_diff)
+                 candidates.append((d, app_diff, i_global, j_global))
+-                
++
+         if not app_diffs:
+             break
+         median_app = torch.median(torch.stack(app_diffs))
+-        if median_app == 0: median_app = 1.0
+-            
++        if median_app == 0:
++            median_app = 1.0
++
+         for i in range(len(candidates)):
+             d, app_diff, i_g, j_g = candidates[i]
+@@ -131,7 +132,7 @@
+             cost = d + app_norm
+             candidates[i] = (cost, i_g, j_g)
+-            
++
+         candidates.sort(key=lambda x: x[0])
+-        
++
+         used = set()
+         pairs_to_merge = []
+@@ -141,5 +142,5 @@
+                 used.add(i_g)
+                 used.add(j_g)
+-                
++
+         new_xyz = []
+         new_fdc = []
+@@ -148,24 +149,26 @@
+         new_rotation = []
+         new_covariance = []
+-        
++
+         for i_g, j_g in pairs_to_merge:
+             wi = compute_weight(opacity[i_g], scale_lin[i_g])
+             wj = compute_weight(opacity[j_g], scale_lin[j_g])
+-            
++
+             x_merged = (wi * xyz[i_g] + wj * xyz[j_g]) / (wi + wj)
+-            
++
+             diff_i = (xyz[i_g] - x_merged).unsqueeze(1)
+             diff_j = (xyz[j_g] - x_merged).unsqueeze(1)
+-            S_merged = (wi * covariance[i_g] + wj * covariance[j_g] + 
+-                        wi * (diff_i @ diff_i.transpose(0,1)) + 
+-                        wj * (diff_j @ diff_j.transpose(0,1))) / (wi + wj)
+-                        
++            S_merged = (wi * covariance[i_g] + wj * covariance[j_g] +
++                        wi * (diff_i @ diff_i.transpose(0, 1)) +
++                        wj * (diff_j @ diff_j.transpose(0, 1))) / (wi + wj)
++
+             alpha_merged = 1.0 - (1.0 - sigmoid(opacity[i_g])) * (1.0 - sigmoid(opacity[j_g]))
+             alpha_logit_merged = torch.log(alpha_merged / (1.0 - alpha_merged + 1e-8) + 1e-8)
+-            
++
+             fdc_merged = (wi * f_dc[i_g] + wj * f_dc[j_g]) / (wi + wj)
+-            
++
+             scale_merged, rot_merged = decompose_covariance(S_merged)
+-            
++            # Clamp scale to prevent geometric inflation from log/linear mixing [S1, unofficial]
++            scale_merged = torch.clamp(scale_merged, max=1e6)
++
+             new_xyz.append(x_merged)
+             new_fdc.append(fdc_merged)
+@@ -174,5 +177,5 @@
+             new_rotation.append(rot_merged)
+             new_covariance.append(S_merged)
+-            
++
+         for idx in range(current_count):
+             if idx not in used:
+@@ -183,5 +186,5 @@
+                 new_rotation.append(rotation[idx])
+                 new_covariance.append(covariance[idx])
+-                
++
+         xyz = torch.stack(new_xyz, dim=0)
+         f_dc = torch.stack(new_fdc, dim=0)
+@@ -190,9 +193,9 @@
+         rotation = torch.stack(new_rotation, dim=0)
+         covariance = torch.stack(new_covariance, dim=0)
+-        
++
+         current_count = xyz.shape[0]
+-        
++
+     return {
+-        'xyz': xyz, 'f_dc': f_dc, 'opacity': opacity, 
++        'xyz': xyz, 'f_dc': f_dc, 'opacity': opacity,
+         'scale_lin': scale_lin, 'rotation': rotation, 'covariance': covariance
+     }
+@@ -200,5 +203,5 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** The dominant cost is the k-NN search and the iterative merging loop. Each iteration requires building a KDTree ($O(N \log N)$) and sorting edges ($O(E \log E)$ where $E$ is the number of candidate edges). The number of iterations is proportional to the reduction ratio [G].
++*   **Time Complexity:** The dominant cost is the k-NN search and the iterative merging loop. Each iteration requires building a KDTree ($O(N \log N)$) and sorting edges ($O(E \log E)$ where $E$ is the number of candidate edges) [G]. The number of iterations is proportional to the reduction ratio [G].
+ *   **Memory Complexity:** $O(N)$ for storing Gaussian properties. The k-NN step requires temporary storage for distances and indices [G].
+ *   **Performance:** The method is effective at reducing Gaussian count while preserving visual quality better than simple pruning [S1, unofficial]. However, the iterative nature can be slow for large $N$ if not optimized (e.g., using `max_src`) [S1, unofficial].

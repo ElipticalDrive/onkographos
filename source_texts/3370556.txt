@@ -1,0 +1,371 @@
+A 3D game engine for Go, built on Vulkan. Forward renderer with cascaded shadows and GPU skinning, generic ECS, physics, terrain, and a fixed-timestep simulation. - Light the fog: volumetric beams and glow from spot and point lights, per-light opt-in by derekmwright · Pull Request #88 · derekmwright/glyphengine
+
+Light the fog: volumetric beams and glow from spot and point lights, per-light opt-in by derekmwright · Pull Request #88 · derekmwright/glyphengine · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+derekmwright
+commented
+Sep 20, 2026
+Copy link
+Copy Markdown
+Owner
+Fixes #47.
+A spot light lit the ground and the air between stayed empty. The screen-space route was measured on the issue and cannot make a cone; the decision on the thread was volumetric fog: a beam is the medium you are standing in being lit.
+Mechanism
+Per pixel, inside applyFog, so every lit surface, the water and the sky integrate in-scattering from the eye to their own depth: the march steps through the froxels the ray crosses -- the same 16x9x24 grid and the same cell lookup the clustered lighting already uses -- and in each cell sums, for the lights in that cell's list with a volumetric intensity, cone falloff x distance attenuation x Henyey-Greenstein phase x the scene's own fog density x step length. Steps are geometric in view depth so every log slice gets the same number of samples; the start is jittered per pixel by the same gradient noise the sun shafts use, a function of gl_FragCoord only.
+The medium is the fog the scene already has (FogDensity, FogHeight, FogBaseHeight), so the air that hazes the hills is the air the lamp lights, and a scene with no fog sees no beam -- which is correct, and documented as such.
+Per-light opt-in: SpotLight.Volumetric and PointLight.Volumetric, default 0. GpuLight grows from 48 to 64 bytes for it (a fourth vec4), with the packing test now asserting the stride as a number rather than relative to itself.
+Scene data: Scene.SetVolumetrics(Volumetrics{Anisotropy, Steps}), defaults 0.4 and 32, riding in the lit UBO's last 16 bytes (240 -> 256). Steps are data rather than a shader constant so the sweep below is reproducible without a recompile; Sky.CloudSteps is the precedent.
+The sky gets its in-scattering from a separate additive fullscreen draw with the light buffers bound (skyvolumetric.frag), not from code in sky.frag: putting the march in sky.frag moved 3 pixels of a scene with no volumetric light at all, because the compiler scheduled the dome's existing arithmetic differently once the function was present. The dome is untouched; a beam aimed upward continues past the skyline into the night sky.
+Chosen by measurement
+Steps
+light added on a beam crossing open sky
+grain
+8
++6.24
+49.8
+16
++6.29
+37.1
+24
++7.25
+22.6
+32
++7.44
+10.1
+64
++7.51
+5.6
+32 is within 1 % of 64 in light and is the first count with no visible crosshatch where a cone crosses the frame; 16 is 16 % short because noise through a concave tonemap loses light rather than moving it. Anisotropy 0.4 keeps 82 % of isotropic light side-on (0.7 keeps 46 %).
+Cost, RX 7900 XTX, 21-streetlights with every light volumetric + an upward lamp, three interleaved 200-frame runs: 720p 0.152 -> 0.661 ms, 1080p 0.263 -> 1.253 ms at 32 steps; linear in steps (0.014 / 0.027 ms per step) and it lands inside the existing opaque/terrain/water brackets because the march is in applyFog -- there is no honest separate bracket, and the docs say so. A per-cell "has volumetric" bit was measured before being built and then not built: evaluating twenty extra non-volumetric lights per step costs 0.007 ms; the cost is the steps.
+Gates
+task volumetric differences 21-streetlights with every spot volumetric against the same frame with none, over three poses. Shipped: the beam box gains +14.30 and the boxes straight above and to either side +0.00; a pose where the bulb is off screen still gains +16.70 in the beam (the thing the screen-space route never could); the sky column above the upward lamp +3.36 against +0.00 beside it; and frames 60 and 61 of a still scene are byte-identical. That is the issue's own spike inverted: it put +21.3 in the cone and +32.5 / +34.0 outside it.
+Each arm proved by breaking the committed code: the cone term dropped -> a wash, every "outside" box fires (+36 / +21 / +56); only the first cell marched -> the cone pose reads pixel-identical to volumetrics-off (the other two poses did not catch it, because their camera sits inside the light's range sphere -- recorded as the reason all three poses stay); intensity never reaching the GPU -> every pose identical; the sky path alone -> only the sky arm fires. The last break found a defect in the gate itself -- the first beam boxes were mostly sky and measured the wrong march -- fixed before the numbers above were taken.
+At the gate I broke it a fifth way: a per-frame anisotropy on the CPU side. FRAME 60 AND FRAME 61 DIFFER -- the march is a function of the frame, exit 201. (A first attempt tied the jitter to the sun direction and did not fire -- the scene pins the sun, so that was a constant, which is worth knowing about the arm: it sees only what genuinely varies per frame.)
+task lights gained two volumetric pairs, both identical -- the march reads cells no surface sits in and the sky uses a second pipeline, so they are not spares. task determinism gained a volumetric case. task validate silent over 52 runs including the new pipeline in the main render pass.
+Nothing existing moves
+Twelve captures byte-identical to main before the rebase, including 09-water at the dusk shafts pose and -alien. The pinned command stream is unchanged (3299 calls, same hash); the sky-volumetric draw is pinned separately as exactly six more calls, the way the UI layer's is.
+Water
+A water pixel counts the eye-to-surface segment twice (once in the refracted copy, once on the surface) -- exactly as the height fog already does there, so the two agree. Measured at the shoreline of the waterlight scene: the on/off step across the waterline goes from 35.8 to 5.2; no new discontinuity. Honestly, eleven lamps at 1.0 around the camera in fog is a bright haze with two visible floodlight cones in it, which is the value being per-light and the game's to tune.
+Known limits, in the docs
+Unshadowed (local lights have no shadow maps); particles apply no fog and so punch a hole in a beam; the sky column at 32 steps is visibly dithered -- the honest state of the per-pixel form, and the 3D-texture inject/integrate with temporal reprojection is the named upgrade path if the owner wants it smoother than the cost table allows.
+Corrected on the way: lights.md said the lit UBO was 144 bytes (it is 256, listed member by member) and two comments said GpuLight was 48.
+To see it
+```
+cd examples
+go run ./21-streetlights -volumetric 2 -lampvolumetric 0.5 -skylamp -sweep \
+  -camdist 26 -campitch 0.22 -camyaw 0.4 -camtargety 3 -camlook 1.6
+```
+L toggles the spotlights; the beams appear and vanish with the cones. -sweep turns one cone so the beam brightens as it swings toward you -- the phase function, and the one thing a still cannot show.
+derekmwright
+added 12 commits
+September 19, 2026 21:00
+Give GpuLight a fourth vec4 for a per-light volumetric intensity
+…
+c4e790b
+```
+The three vec4s are full: position and range, colour and the inner cone
+cosine, direction and the outer cone cosine. Volumetric scattering needs one
+more number per light, and every float already there is a coordinate, a
+colour or a cosine -- packing an intensity into the spare bits of one of them
+would cost an unpack on every light of every fragment to save eight bytes of
+a buffer that is 64 KB at the full 1024-light budget.
+
+The stride is the part that has to agree in four places at once (lights.go,
+lights.inc, packLights, TestPackLightsRoundTrip), because getting it wrong is
+invisible in a one-light scene: light 0 still reads correctly and every later
+light reads a window sliding into its neighbour. TestPackLightsRoundTrip now
+asserts the number itself as well as the offsets, since the offsets are all
+written relative to gpuLightSize and move with a wrong one.
+
+Params.x is zero for every light the engine packs today, so nothing renders
+differently. Checked rather than assumed: the twelve captures of
+docs-covered examples in the G1 set (08-grass at three times of day,
+09-water default/pillars/alien, 11-lights, 12-particles,
+15-kitchen-sink -demo, 16-materials, 21-streetlights, 22-level) are byte
+identical to origin/main under GLYPHENGINE_FIXED_FRAME_TIME=16.667ms,
+compared with diff.
+```
+March the froxel grid for in-scattering in the shaders that apply fog
+…
+375301c
+```
+A beam is the medium you are standing in being lit, so this is the same
+light evaluation lights.inc already does for a surface, done at points in the
+air between the eye and whatever the pixel landed on. The expensive half was
+already here: the clustered binner builds a 16x9x24 froxel grid with a light
+list per cell every frame, so marching the ray is walking cells whose lists
+exist.
+
+It lives in applyFog because that is the one call every lit shader makes
+exactly once as its last step -- the property that already made it the right
+home for the night shift -- so no surface is missed and each integrates to
+its own depth. The medium is the scene's own fog: applyFog's closed-form
+height integral and the march's point sample now raise e to the same shared
+expression rather than to two that a comment claimed were equal. A scene with
+no fog sees no beam, which is the answer and not a gap.
+
+Steps are geometric in view depth, the grid's own metric, so every slice the
+ray crosses gets the same number of samples; linear-in-metres would give the
+far slices twenty each and the near ones -- where a lamp usually is -- a
+fraction of one. The first segment reaches back to the eye, covering exactly
+the span the binner folds into slice 0, so the ray is covered end to end.
+The start jitter is a pure function of gl_FragCoord, as godray.frag's is and
+for the same two reasons.
+
+Nothing existing moves. The march is behind a header flag the CPU sets only
+when an uploaded light asked to scatter, so an unchanged scene executes one
+branch on a draw-uniform value and adds exactly +0.0. The twelve G1 captures
+are byte identical to origin/main under a fixed clock, including the two
+height-fog scenes that exercise the refactored integral.
+```
+Give the sky pipeline the light buffers so a beam reaches the night sky
+…
+21ee679
+```
+The first capture of a lamp aimed upward showed a column of light rising off
+the plaza, crossing the dark hills, and stopping dead at the skyline. The sky
+is drawn last and depth-tested, so those pixels are exactly the air with no
+surface in it -- the one place a beam aimed at the sky can be seen, and the
+shot this feature exists for.
+
+sky.frag now includes lights.inc and marches the same froxel grid every lit
+shader does. It gets the three storage buffers through a pipeline layout of
+its own: set 0 stays the texture layout, set 1 is the set that already holds
+them. The alternatives were worse in kind rather than in degree -- putting
+storage-buffer bindings on the shared texture layout would put them on every
+material a game ever uploads, and a second descriptor naming the same buffers
+is a second thing to get wrong on a resize.
+
+Two numbers a lit fragment has for free have to be built here, because
+gl_FragCoord.w is 1.0 for every pixel of a fullscreen triangle: how far to
+integrate is the grid's own far plane, recovered from the binner's slice
+parameters rather than sent again, and the view depth per metre is the cosine
+to the camera axis, reconstructed from NDC (0,0) the same way the ray is.
+
+The pinned command stream moved and no driver call was added: 3299 before and
+3299 after. The attribution is in goldenStreamHash's comment, measured one
+change at a time, and the line that matters is the first -- with the sky's
+two calls put back and the fixture's new fog removed, the hash is
+0x7f81990a07a357c6 again, the old value to the digit.
+```
+Choose the step count and the anisotropy by measurement, and bench both
+…
+a75c9dc
+```
+Steps 32, not the 16 this started at. `21-streetlights -skylamp -volumetric 1`
+differenced against the same frame with none, read over the upward beam where
+it crosses open sky, mean luma added and the graininess of what was added:
+
+    8  +6.24  49.82
+   16  +6.29  37.13
+   24  +7.25  22.60
+   32  +7.44  10.10
+   64  +7.51   5.59
+
+The light converges -- 32 is within 1% of 64, 16 is 16% short, because noise
+through a concave tonemap loses light rather than moving it about -- and the
+grain is what the eye sees. 16 is visibly crosshatched where a cone crosses
+the frame and 32 is not, looked at rather than inferred. It costs 0.46 ms more
+at 1920x1080 with every light scattering, which is a price a game that opted
+in can opt back out of one field at a time.
+
+Anisotropy 0.4. Across a cone -- the view a street lamp is usually seen from
+-- 0.4 keeps 82% of the isotropic brightness and 0.7 keeps 46%, measured on
+the side-on doorway pose.
+
+cmd/bench gains the two scenes the numbers came from, each paired with an
+exact control that differs only by -volumetric 1, and an -extra passthrough so
+a resolution or a step count can be swept with this tool's parsing instead of
+a script that reports something subtly different. The cost lands inside
+opaque, terrain and sky because the march lives in applyFog and sky.frag;
+there is no pass of its own to time and there cannot be one.
+```
+Add task volumetric, and make task lights compare the march too
+…
+e40809e
+```
+cmd/volumetriccheck differences a pair of captures that differ only by
+SpotLight.Volumetric and reports the mean luma added in named boxes, against
+a floor or a ceiling each. It self-checks first: a capture differenced
+against itself must gain exactly zero in every box, and the two captures must
+differ somewhere -- the failure cmd/shaftcheck exists for was two captures
+that were the same render for seven weeks.
+
+The arms are issue #47's own measurement, inverted. Pointing the god-ray pass
+at a lamp put +21.3 in the cone's path and +32.5 and +34.0 straight up and to
+the side of the bulb. Here, with boxes placed symmetrically around the same
+bulb: +9.68 below it in the cone, +0.00 above it, +0.00 either side, +0.00 in
+the far corner.
+
+Two more arms cover what no other gate can reach. offscreen crops the fixture
+off the top of the frame and still reads +27.51 in the beam, which a
+screen-space smear cannot do by construction because there is no bright pixel
+to smear. sky puts a narrow spot in the plaza aimed straight up and reads
++3.36 on the column against open sky, which is the only arm that exercises
+sky.frag's march and its own pipeline layout -- the path that was missing
+when the first capture showed a beam stopping dead at the skyline.
+
+A consecutive-frames arm too: a scene where nothing moves must render the
+same bytes at frame 60 and 61 under a fixed clock. task determinism cannot
+see that, because a cause that repeats run to run repeats identically.
+
+task lights gains two volumetric pairs. Not spares: the march walks the
+froxel lists a second time at up to 32 points per pixel, so it reads cells no
+surface sits in, and -skylamp puts sky pixels -- a second implementation of
+the same walk, in a different shader through a different layout -- into the
+comparison. Both read identical.
+```
+Point the beam boxes at terrain so each gate arm tests one march
+480e0a3
+Record what each break of the volumetric march printed
+…
+f260607
+```
+Four breaks, each restored immediately after, each quoted verbatim in the
+task's own comment: the cone term dropped, the march reading only the first
+cell, the per-light intensity never reaching the GPU, and the sky path alone.
+
+Two of them taught something. Marching only the first cell left `offscreen`
+and `sky` unmoved to the digit, because in both of those poses the light's
+range sphere contains the camera and slice 0's list therefore already holds
+it -- so the pose where the camera looks past a lamp is the one that catches
+that failure, and keeping a pose of each shape matters more than keeping the
+one that reads highest. Breaking the sky path alone fires the sky arm and
+leaves the other two exactly where they were, which is what says the three
+poses fail separately rather than together.
+```
+Draw the sky's in-scattering separately, so the dome is untouched
+…
+c1a2898
+```
+The march started as four lines at the end of sky.frag. Those four lines cost
+three pixels: `09-water -time 0.72 -yaw 1.771 -pitch -0.185 -pillars` at a
+fixed clock came out 3 of 921600 pixels different from origin/main, by one
+8-bit step (4 with the light shafts on, which amplify through their luminance
+threshold) -- in a scene with no volumetric light in it. The march never ran;
+it takes a uniform early-out. The compiler schedules sky.frag's existing
+arithmetic differently once the march shares the function.
+
+Isolated rather than guessed at: with lights.inc and volumetric.inc included
+but the volInscatter call removed, the capture is byte-identical; adding the
+call back reproduces the three pixels. Guarding it behind the same uniform
+branch does not help, and neither does avoiding gl_FragCoord, the one input
+the march newly introduced.
+
+Three pixels of a million is not a look anyone would notice. It is a promise
+worth keeping anyway, because "byte-identical" is a claim a gate can check
+and "visually indistinguishable" is not. So the in-scattering is its own
+fullscreen draw over the same far-plane depth test, blended additively, with
+the dome exactly as it was. It is recorded only when a light asks to scatter,
+so the cost is skipped rather than branched over.
+
+What that buys, stated as numbers rather than as intent: all twelve G1
+captures are byte-identical to origin/main, and goldenStreamHash is UNCHANGED
+at 0x7f81990a07a357c6 over the same 3299 driver calls -- the feature is free
+at the level of pixels and at the level of driver calls. A second pinned
+hash covers the draw when it does happen: 3305 calls, six more, which is bind
+pipeline, viewport, scissor, descriptor sets, push constants, draw.
+
+task validate is silent over all 52 runs, including the seven volumetric ones
+and the new pipeline inside the main render pass.
+```
+Document the beam: mechanism, medium, cost, and what it does not do
+…
+b945090
+```
+docs/agents/lights.md gains the section -- the opt-in field, the fog being the
+medium (so a scene with no fog shows no beam, which is the answer rather than
+a gap), how the steps map to froxels, the anisotropy and step tables with the
+measurements behind them, the cost table at two resolutions, and the limits:
+unshadowed, particles diluting a beam rather than receiving it, water counting
+the eye-to-surface segment twice exactly as the height fog already does, and
+the graininess at a narrow cone's apex that the 3D-texture form is the answer
+to.
+
+environment.md's fog section gains the pointer, because the fog IS the medium
+and a reader tuning Density should know what else it moves.
+
+Two things this made false and corrects rather than leaves. lights.md said the
+per-frame uniform block was 144 bytes; it stopped being that when the sky
+palette moved into it and is 256 now, listed member by member. And the same
+failure mode now names GpuLight's 64-byte stride, because a game that vendored
+the lit shaders reads light 0 correctly at the old 48 and every later light
+through a window sliding into its neighbour -- a one-lamp scene looks perfect
+and a lit street flickers.
+
+The state trace hashes the scattering medium with the fog, since it is the
+fog's: without it a game that animated the anisotropy or dropped the step
+count under load would move every beam in the frame and show a `sky=` that
+had not changed. The per-light field needs nothing -- `lights=` hashes the
+uploaded GpuLight array as bytes.
+```
+Point the shader comments at volumetric.inc, where volInscatter lives
+4ad759a
+Mention the beams in the examples index
+b992c77
+Measure what the per-light volumetric skip is worth before assuming a…
+…
+f7f047e
+```
+… bit
+
+The brief for this work said to consider a per-cell "has volumetric" flag
+from the binner and to measure rather than assume. Measured, on
+21-streetlights at 1920x1080, three ways over the same 27 lights, means of
+three interleaved 200-frame runs of the opaque pass:
+
+  no light scatters (the header flag clear)      0.121 ms
+  7 spots scatter, 20 lamps tested and skipped   0.973 ms
+  all 27 scatter and are evaluated               0.980 ms
+
+Fully evaluating twenty more lights costs 0.007 ms against loading and
+skipping them, so the per-light test is already within 1% of free. The march
+costs the 0.85 ms between the first row and the other two, and that is the
+steps and the per-step cell lookup -- which a per-cell bit cannot help with
+for any cell holding a volumetric light, which is every cell a visible beam
+passes through. So no bit, and the number to beat is written down beside the
+flag that replaced it.
+
+Also records the step count the anisotropy figures were taken at, which was
+not obvious from either the comment or the page.
+
+Fixes #47.
+```
+Hide details
+View details
+derekmwright
+merged commit 8102ce0
+into
+main
+Sep 20, 2026
+3 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+derekmwright
+deleted the
+volumetric-beams
+branch
+September 20, 2026 01:24
+derekmwright
+mentioned this pull request
+Sep 20, 2026
+Tracking: the Blender -> GlyphEngine level pipeline
+#78
+Closed
+10 tasks done
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

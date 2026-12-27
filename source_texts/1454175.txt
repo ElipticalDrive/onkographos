@@ -1,0 +1,194 @@
+Contribute to Metallic-Club/studio development by creating an account on GitHub.
+
+render: CPU culling by frustum, distance and screen size (#79) by ItsMattoid · Pull Request #115 · Metallic-Club/studio · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+ItsMattoid
+commented
+Nov 3, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+Closes #79
+CPU culling (ADR 0008 §3): frustum, view distance and screen size, per view, into the existing per-kind draw lists. No GPU slot is moved or compacted; only the list segments say what is drawn.
+Design
+Spatial structure: a loose grid (scene/grid.rs). Every listed instance's bounding sphere (translation + half the diagonal of the stretched unit cube) sits in the 32 m cell its centre is in; a cell bounds its items by its box grown by its largest radius. Items wider than a cell (floors, walls) go on a separate large list, tested one by one against their own AABB. It is kept current from the scene's own changes: a slot that changes draw list is placed/removed in InstanceScene::coalesce; a slot that moved (the change record's TRANSFORM bit, or a new mesh kind from Shape) is flagged and queued once (SlotMeta::moved + an entry in the grid's queue) and InstanceScene::cull moves the queued items first, in place without computing a cell key while they stay in their cell, otherwise swap-removed and appended (O(1)). Grid upkeep for movers is therefore part of the cull time. Static and moving instances share it, so the stress scenes' 1% movers cost a few writes each, no refit. A recolour queues nothing.
+Views (cull.rs): Frustum::from_clip(matrix) extracts the planes of any clip matrix (perspective/ortho, standard or reverse-Z; the infinite far plane is dropped), and CullView = frustum + eye + thresholds. CullView::for_camera builds the main view; CullView::from_frustum is the hook for shadow cascades and local-light shadows (render: cascaded sun shadows with static caching #82/render: clustered point and spot lights with a shadow atlas #83), each culling into its own VisibleSet from the same grid.
+Tests per instance: sphere vs planes; distance to the sphere's near side vs max_distance; screen size = projected diameter r·S/√(d²−r²) with S = the projection's vertical scale × target height, vs min_screen_size px (squared, no sqrt). Whole cells are skipped when their loose box is outside the frustum or beyond the view distance; cells wholly inside skip the plane tests, and distance/size are skipped when even the cell's smallest item at its farthest corner passes.
+Settings: CullSettings { enabled, max_distance, min_screen_size } in RendererSettings::cull (and SceneRenderer::set_cull), for render: graphics settings, Auto preset and dynamic resolution #84's presets. Defaults: frustum on, no view distance, cull under 1 px. CullSettings::OFF draws everything.
+Upload: GpuScene::upload_view(encoder, Option<&CullView>) (upload = None, unchanged). With a view it culls after the coalesce and writes each kind's visible entries into its segment (one staging write, one copy per kind); on the vertex-buffer fallback the segments get copies of the visible instances. The cull is skipped (and nothing uploaded for the lists) when neither the scene (InstanceScene::revision) nor the view changed. Switching back to None re-uploads the live lists whole.
+Transparent: the visible see-through entries are culled before TransparentList sorts them; its sort key now includes the visible set's revision.
+Front-to-back: the visible cells and large items are sorted by the view depth of their box's nearest point (a few hundred keys) and their items emitted in that order. I also built and measured a per-instance counting sort into depth buckets: same GPU result (overdraw 0.206 vs 0.216 ms, parts_100k 0.379 vs 0.364 ms), but 2.1-2.7x the cull time, so the cell order was kept.
+Stats: CullStats (candidates, visible, culled by frustum / distance+size, cells skipped, reused, cpu_time) via Renderer::cull_stats; DrawStats::culled_instances; FrameSample::cull_ms / PerfSummary::cull_ms; JSON cpu_ms.cull and draws.culled; the overlay shows (CULL x.xx) on the CPU line and a CULLED n INST line.
+Numbers (DX12, RX 6650 XT, Ryzen 5 5500; p50 ms; full table in docs/perf.md)
+Scene
+In view
+Drawn before → after
+Render CPU
+Cull CPU
+GPU
+Frame
+parts_10k
+3,010
+10,000 → 3,077
+0.154 → 0.180
+0.019
+0.200 → 0.122
+0.283 → 0.257
+parts_50k
+15,179
+50,000 → 15,345
+0.197 → 0.282
+0.076
+0.528 → 0.228
+0.610 → 0.388
+parts_100k
+30,206
+100,000 → 30,448
+0.259 → 0.419
+0.151
+0.913 → 0.364
+1.042 → 0.565
+parts_100k --fov 26
+10,494
+100,000 → 10,712
+0.266 → 0.341
+0.079
+0.902 → 0.233
+1.019 → 0.485
+see_through_10k
+10,001
+10,001 → 10,001
+0.922 → 0.905
+0.016
+0.639 → 0.641
+1.000 → 0.983
+overdraw
+1,453
+3,266 → 1,716
+0.151 → 0.173
+0.014
+0.547 → 0.215
+0.621 → 0.294
+Done-when 1: a camera seeing ~10% of parts_100k draws 10.7% (engine test a_camera_seeing_a_tenth_of_parts_100k_draws_about_a_tenth, plus the --fov 26 row).
+Done-when 2: cull CPU is reported (FrameStats sample, JSON, overlay). Render CPU on parts_100k is 0.42 p50 / 0.57 p99 ms on the dev PC, far inside the Mid budget (2.5 ms); no Mid-tier machine to measure on.
+overdraw drops 0.547 → 0.215 ms GPU from the front-to-back order (render: stress scenes and performance overlay #78 measured 0.21 ms built front to back).
+Criterion (main vs branch, this machine): sync/100k_1pct_moving 75 → 80 µs, sync/100k_1pct_scattered 110–120 → 116 µs (that bench varies ~10% run to run here); cull/100k_30pct 83 µs, cull/100k_10pct 38 µs.
+Tests
+Unit: frustum planes / box classification / origin offset, distance and screen-size maths, depth keys, grid bookkeeping across cells and the large list, and a randomized scene (creates, destroys, reshapes, transparency changes, promotions, jumps across cells, rebuild) whose culls must equal a brute-force per-sphere test and be front to back by cell.
+GPU (tests/parts.rs, storage and forced vertex-buffer paths): frustum culling leaves the image identical while drawing fewer; a 40 m view distance removes the far block from the image; a 30 px screen size removes the small ball. Every reference image test now runs with culling on.
+No allocations (tests/no_alloc.rs): sync + coalesce + cull of 2,000 and 8,000 parts (1% moving across cells, 1% recoloured, see-through parts, orbiting camera) allocate 0 and grow the heap by 0 once warm; the parts-frame floor makes the same visible-list staging write and copies, with each frame's counts taken from a CPU-only cull of the same game for the same camera (asserted equal to the renderer's draw stats every frame); heap growth over 100 culled frames on both instance paths.
+Decisions / deviations
+Grid, not BVH: O(1) updates for movers with no refit, and whole-cell rejection does most of the work (1,400 of 1,600 cells skipped at 10%). Cell size 32 m is a constant (scene::CELL_SIZE).
+Front-to-back by cell, not per instance: measured above; per-instance ordering is easy to bring back if a scene needs it.
+Frustum::from_clip/CullView::from_frustum and VisibleSet are the API for shadow/local-light views; no second view is wired up here (render: cascaded sun shadows with static caching #82/render: clustered point and spot lights with a shadow atlas #83).
+Perf gate (gate-relevant change, please review as such): base render_sync_moving / render_sync_scattered = 128,226 / 139,941 Ir. Run 1 (grid items moved in the coalesce): 155,313 (+21.1%) / +4.38%. Run 2 (moves queued, but detected by comparing packed transform bits): 136,356 (+6.3%) / 147,668 (+5.5%). Now: detected from the change record (TRANSFORM dirty bit) plus a mesh-kind compare for Shape; a moved slot costs a flag check and, the first time, a queue push; a recolour costs one compare; the grid update is #[inline(never)] off the sync path. Expected: about +1–2% on both (≈15 Ir per written part); I can't run Valgrind here, so this push's CI run is the measurement. The gate fixture never culls, so its movers are already queued from setup; the cost of moving grid items is cull work, gated by render_cull in render: perf-gate workload for the CPU cull #114.
+Allocation test on CI (first push): the excess over the hand-written frame differed by 1 between the two workloads. No allocation in the culled path scales with the work (sync + coalesce + cull now measured at 0 directly on two sizes); the hand-written floor used the previous frame's culled counts on every other frame (it runs first on odd frames), so its calls (e.g. how many list copies) could differ from the renderer's in the frames whose minimum was taken. Locally the signed difference showed the same 1-allocation asymmetry (−1 vs 0) and is now 0 vs 0 with the mirrored counts. Also fixed while there: the see-through list's dirty positions were never consumed and could pile up; VisibleSet reserved needlessly on its previous see-through buffer. Second run: Windows WARP showed a constant excess of 5 on both workloads (3 before culling); the dev PC's WARP shows 0 for the same calls, so it is runner-side. The allocation tests (parts and overlay) now require exactly 0 on hardware adapters and allow up to 6 on software adapters (DeviceType::Cpu), still requiring equal excess across the two workloads.
+docs/perf.md's "Drawing parts" (draw_parts bench) numbers were not re-run; that bench now culls too (everything is in view there).
+🤖 Generated with Claude Code
+mattoid
+and others
+added 3 commits
+November 3, 2026 07:56
+render: CPU culling by frustum, distance and screen size (#79)
+…
+a66827d
+```
+A loose grid (32 m cells, large items on their own list) of every drawn
+instance's bounding sphere, kept current from the dirty slots in the
+coalesce (O(1) per moved slot; recolours leave it alone). InstanceScene::cull
+walks it for a CullView (any clip matrix, so shadow views can reuse it) into
+a VisibleSet in the draw lists' format, opaque entries front to back by cell.
+GpuScene::upload_view uploads the visible entries into the same list
+segments on both instance paths; the transparent pass sorts only the
+visible see-through parts. CullSettings (enabled, view distance, min screen
+size) live in RendererSettings for the presets to drive.
+
+Cull CPU time and culled instances reach FrameSample, the JSON report and
+the overlay; the stress example gets --no-cull, --view-distance,
+--min-screen-size and --fov. docs/perf.md has the before/after numbers.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+render: move culled parts at the cull, mirror the culled frame in the…
+…
+a3e949f
+```
+… allocation floor (#79)
+
+The perf gate's render_sync_moving grew 21% (about 270 Ir per moved part)
+because the coalesce moved every changed part's grid item. A sync now only
+notes a slot whose packed transform changed (bit compare of the rows, one
+queue entry per slot until the next cull); InstanceScene::cull moves the
+queued items first, in place without a cell key while they stay in their
+cell. List changes still update the grid in the coalesce.
+
+The parts-frame allocation test compared the renderer with a hand-written
+frame that used the previous frame's culled counts in every other frame.
+It now culls a CPU-only copy of the game for the same camera, so both
+sides make the same calls in the same frame (asserted), and a second test
+counts sync + coalesce + cull allocations on 2,000 and 8,000 parts (0).
+Also: the see-through list's unused dirty positions no longer pile up.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+render: take moved parts from the change record; adapter-aware alloca…
+…
+87a2a94
+```
+…tion noise (#79)
+
+The sync found moved parts by comparing the packed transform of every
+written slot (+6.3% / +5.5% Ir on the render perf gate). It now uses the
+change record's TRANSFORM bit (CFrame, Position, Orientation, Size), plus a
+change of mesh kind (Shape), so a recolour costs one compare of the kind.
+The grid's update stays out of line, off the sync's hot path.
+
+The allocation tests' tolerance now depends on the adapter: none on
+hardware adapters, up to 6 on software ones (CI's lavapipe and WARP), the
+excess still required equal across both workloads.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Hide details
+View details
+ItsMattoid
+merged commit ca2ee18
+into
+main
+Nov 3, 2026
+8 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+ItsMattoid
+deleted the
+79-cpu-culling
+branch
+November 3, 2026 13:47
+ItsMattoid
+mentioned this pull request
+Nov 3, 2026
+render: perf-gate workload for the CPU cull
+#114
+Closed
+1 task
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

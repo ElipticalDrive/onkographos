@@ -1,0 +1,1390 @@
+Article
+Low-Power FPGA-Based Differentiable Mesh Rendering for
+On-Device Dense Photometric Pose Refinement
+Emanuel Trabes *
+and Carlos Valderrama Sukuyama
+SEMi Service d’Électronique et de Microélectronique, University of Mons, 7000 Mons, Belgium;
+carlos.valderrama@umons.ac.be
+* Correspondence: emanuel.trabes@umons.ac.be
+Abstract
+Differentiable rasterization enables image inversion by providing gradients of image-based
+losses with respect to camera and scene parameters, and has become a practical foundation
+for inverse graphics and photometric estimation on GPUs. However, the real-time deployment of differentiable rendering in embedded perception remains challenging due to the
+high cost of per-pixel sampling and gradient computation. In this work, we present an
+nvdiffrast-inspired differentiable rasterization engine implemented on FPGA and demonstrate its use in a simplified dense photometric pose-refinement task. Our design follows
+the modular philosophy of nvdiffrast while specializing it for deterministic, low-latency
+hardware execution. We implement point-sampled triangle rasterization with hard z-buffer
+visibility, perspective-correct interpolation, and an analytic antialiasing stage that yields
+stable, non-zero gradients at silhouettes and occlusion boundaries. Unlike GPU pipelines
+where texturing behavior may be hardware defined, our FPGA implementation controls
+the texture sampler, enabling a fused rasterize–interpolate–texture operator with a matched
+backward pass. Beyond pixelwise gradients, we introduce an on-device accumulation
+scheme that directly forms Gauss–Newton normal-equation terms, enabling second-order
+pose updates with substantially fewer iterations than gradient descent. We validate forward
+rendering and derivatives against a GLSL reference implementation, and report FPGA
+resource utilization and runtime. The core rasterization and analytic antialiasing pipeline
+achieves 2.5 ms per frame, while the full textured keyframe-projection operator runs in
+8 ms per frame on an AMD Kria KV260. In a dense photometric pose-refinement evaluation
+on synthetic and real sequences, the proposed Jacobian accumulation reduces the number
+of optimization iterations required for convergence, improving time-to-solution despite
+the added cost of texturing. Together with a post-implementation on-chip power estimate
+of 3.662 W and an estimated 29.3 mJ per full-resolution differentiable rendering iteration,
+these results provide an implementation-level estimate of the accelerator’s power envelope
+for real-time photometric tracking and refinement.
+Academic Editor: Andrea Boni
+Received: 12 February 2026
+Revised: 16 October 2026
+Keywords: differentiable rasterization; FPGA acceleration; dense photometric tracking;
+pose refinement; mesh-based rendering; analytic antialiasing; Gauss–Newton optimization;
+embedded vision; low-power computing
+Accepted: 28 October 2026
+Published: 9 November 2026
+Copyright: © 2026 by the authors.
+Licensee MDPI, Basel, Switzerland.
+This article is an open access article
+distributed under the terms and
+conditions of the Creative Commons
+Attribution (CC BY) license.
+Chips 2026, 5, 38
+1. Introduction
+Many estimation problems in computer vision can be phrased as image inversion:
+given images, recover the latent variables that produced them, such as camera motion,
+scene geometry, and photometric parameters. A common strategy is analysis-by-synthesis:
+https://doi.org/10.3390/chips5040038
+Chips 2026, 5, 38
+2 of 25
+render a predicted image from a current hypothesis, compare it to observations through
+an image-based loss, and update the hypothesis using gradients. Differentiable rendering
+makes this strategy practical by providing derivatives of image-space losses with respect
+to the parameters of the rendering process, thus enabling gradient-based optimization
+and learning for inverse problems [1–3]. In particular, differentiable rasterization methods
+enable inverse rendering with triangle meshes, combining the efficiency of the graphics
+pipeline with gradient propagation through projection, interpolation, and (approximately)
+visibility [4–7].
+This capability is directly relevant to photometric visual odometry (VO) and visual
+SLAM (VSLAM), where camera motion and map parameters are estimated by minimizing
+residuals on pixel intensities. Dense and direct methods have long shown that photometric
+objectives can deliver accurate tracking and reconstruction when brightness constancy
+holds [8–10]. However, classical pipelines typically restrict optimization to a subset of
+pixels (e.g., high-gradient points) to control compute and improve robustness [8], effectively
+producing sparse or semi-dense maps. As a result, large regions of the scene may contribute
+little to the estimation, including low-texture areas with weak gradients (plain walls) and
+regions where appearance varies strongly with viewpoint (reflective or translucent surfaces).
+Dense mapping aims to recover geometry over a much larger portion of the image domain
+but doing so requires efficient evaluation of per-pixel residuals and derivatives at high
+frame rates.
+Differentiable rasterization offers a principled route toward such dense photometric
+estimation with explicit surface representations. By rasterizing a mesh into the image plane,
+interpolating attributes, and sampling textures, one can express the predicted image as
+an explicit differentiable function of pose and geometry. In principle, this provides access
+to Jacobians at every observed pixel, allowing optimization to exploit even faint gradients
+that would not be selected as keypoints in sparse pipelines. In practice, the computational
+demands are substantial. Modern GPU frameworks such as nvdiffrast [4,11] demonstrate
+that differentiable rasterization can be fast and accurate on high-end GPUs, using pointsampled rasterization combined with analytic antialiasing to provide stable gradients at
+silhouettes and occlusions. Yet the forward/backward passes are still expensive, and their
+compute and memory behavior does not directly translate to embedded systems where
+power, bandwidth, and latency determinism are central.
+This paper addresses the question: Can we implement an nvdiffrast-like differentiable
+rasterization engine on FPGA and use it as a practical primitive for embedded photometric estimation? FPGAs provide deeply pipelined, streaming execution with predictable latency,
+and are increasingly used in robotics and automotive perception where bounded response
+time and energy efficiency are required. However, while FPGA rasterizers exist for forward
+rendering, and FPGA accelerators exist for individual SLAM modules (e.g., feature tracking
+or bundle adjustment), there is little prior work implementing mesh-based differentiable rasterization—including matched forward/backward operators and silhouette-aware gradient
+propagation—as a first-class hardware primitive for inverse problems.
+1.1. Scope and Runtime Assumptions
+The proposed system should be interpreted as a dense photometric tracking and
+refinement primitive, rather than as a complete monocular SLAM pipeline. In particular,
+our VO formulation assumes that a triangular mesh 𝑀 = (𝑉, 𝐹) and fixed keyframe texture
+coordinates are available at runtime, so that a keyframe image can be projected into the live
+view through differentiable rasterization. Such a mesh can be obtained in several realistic
+system settings: from a prior CAD model or digital twin, from an offline reconstruction,
+from an RGB-D or stereo mapping module, or from a lower-frequency dense mapping
+https://doi.org/10.3390/chips5040038
+Chips 2026, 5, 38
+3 of 25
+process that updates a proxy mesh while the FPGA performs high-rate pose refinement.
+Under this assumption, the contribution of this work is the hardware/software co-design
+of a deterministic differentiable mesh-rendering operator and its integration with dense
+photometric Gauss–Newton accumulation on FPGA. The overall workflow of the proposed
+dense photometric pose refinement system, including the role of FPGA acceleration, is
+illustrated in Figure 1.
+Figure 1. Conceptual workflow of dense photometric pose refinement and the role of FPGA
+acceleration.
+1.2. Key Design Choices
+We adopt point-sampled triangle rasterization with a hard z-buffer for sharp forward
+renders and deterministic control flow. To avoid vanishing gradients at visibility discontinuities, we implement an analytic antialiasing stage inspired by nvdiffrast [4]. Unlike GPU
+pipelines where texturing behavior can be hardware- and driver-defined, our FPGA implementation explicitly defines the texture sampler, enabling a fused raster–interpolate–texture
+operator with a backward pass that is guaranteed to match the forward computation. Finally,
+we go beyond scalar gradients and design the accelerator to accumulate Gauss–Newton
+normal-equation terms on-device, enabling second-order pose updates with substantially
+fewer iterations than first-order gradient descent.
+1.3. Evaluation Strategy
+Our goal is not to deliver a full production SLAM system (with loop closure and
+long-term map management), but to validate the differentiable rasterization primitive
+and its optimization utility. We first verify forward rendering and derivatives against a
+GLSL reference implementation. We then report FPGA resource utilization and runtime,
+highlighting the cost impact of texturing: the core rasterization + analytic antialiasing
+pipeline achieves 2.5 ms per frame, while the full textured keyframe-projection operator
+runs in 8 ms per frame on an AMD Kria KV260. Finally, we demonstrate the engine in
+a dense photometric VO task on synthetic and real sequences, where on-device Jacobian
+accumulation reduces the number of optimization iterations required for convergence.
+1.4. Contributions
+The main contributions of this work are:
+1.
+2.
+FPGA differentiable rasterization engine: an nvdiffrast-inspired, point-sampled
+differentiable rasterizer with perspective-correct interpolation and analytic antialiasing,
+implemented as deterministic HLS pipelines.
+Matched texturing forward/backward on FPGA: a fused raster–interpolate–texture
+operator with a hardware-defined sampler and a corresponding backward pass, eliminating ambiguity in texture gradient behavior.
+https://doi.org/10.3390/chips5040038
+Chips 2026, 5, 38
+4 of 25
+3.
+4.
+On-device Gauss–Newton accumulation: an accumulation architecture that forms
+normal-equation terms directly on FPGA, reducing the iteration count compared to
+gradient descent in photometric pose/geometry optimization.
+Validation and characterization: correctness comparisons against a GLSL reference,
+and detailed performance/resource results on a KV260, including application-level
+VO demonstrations on synthetic and real data.
+1.5. Organization
+Section 2 reviews differentiable rendering, dense photometric VO/VSLAM, and relevant hardware acceleration. Section 3 describes the differentiable rasterization primitives
+and their integration into the VO pipeline. Section 4 details the FPGA architecture and HLS
+implementation. Section 5 reports correctness, performance, and VO results, and Section 6
+concludes with limitations and future work.
+2. Related Work
+Our work lies at the intersection of differentiable rendering, photometric VO/VSLAM,
+and embedded acceleration. We review (i) differentiable rasterization and gradient handling
+at visibility discontinuities, (ii) photometric VO/VSLAM and dense mapping, (iii) recent
+differentiable scene representations used for SLAM, and (iv) hardware acceleration efforts
+for SLAM and rasterization.
+2.1. Differentiable Rendering and Rasterization-Based Gradients
+Differentiable rendering enables analysis-by-synthesis by providing derivatives of imagespace losses with respect to camera, geometry, lighting, and material parameters [1,2]. Early
+systems such as OpenDR [2] demonstrated practical inverse graphics with approximate
+derivatives through a rasterization pipeline, motivating a large body of subsequent work
+on making rasterization amenable to gradient-based optimization.
+A central challenge is visibility: classical rasterization contains discontinuities at triangle silhouettes, edges, and occlusion boundaries, where infinitesimal parameter changes
+can change the set of contributing primitives. One line of work addresses this by softening
+rasterization and z-buffering to obtain smooth optimization landscapes. Soft Rasterizer
+(SoftRas) [6] introduced probabilistic aggregation of triangle contributions with relaxed
+visibility, producing non-zero gradients around silhouettes at the cost of blurrier forward
+renders. Related approaches improve the sharpness/gradient trade-off, including DIBR [7], which provides differentiable rasterization with analytic treatment of interpolation
+and visibility-inspired aggregation. At the tooling level, PyTorch3D [12] provides widely
+used differentiable 3D operators (meshes, point clouds, cameras, and rasterizers) that
+standardize many of these components for learning and optimization pipelines.
+A complementary direction is physically based differentiable rendering, which differentiates through light transport to handle complex illumination, reflectance, and translucency.
+Systems such as Mitsuba 2 [3] provide differentiable path tracing and enable inverse problems beyond the scope of simple rasterization. While powerful, physically based differentiable renderers remain substantially more expensive than rasterization-based approaches
+for real-time tracking loops.
+2.2. High-Performance Differentiable Rasterization on GPUs
+To achieve sharp forward rendering while maintaining useful gradients at discontinuities, recent work relies on hard (point-sampled) rasterization combined with principled
+gradient definitions near edges. nvdiffrast [4,11] is a prominent example: it exposes
+modular primitives designed for integration with autodiff frameworks and introduces ana-
+https://doi.org/10.3390/chips5040038
+Chips 2026, 5, 38
+5 of 25
+lytic antialiasing to propagate stable gradients when edges move across pixel centers. This
+design is particularly attractive for inverse problems involving meshes because it preserves
+crisp renderings (important for photometric losses) while mitigating zero-gradient regions
+at silhouettes and occlusions.
+Our engine follows the same high-level philosophy but targets FPGA deployment,
+where determinism, bandwidth constraints, and explicit control of the texturing operation
+motivate different architectural choices (e.g., fusing raster–interpolate–texture with an
+exactly matched backward pass).
+2.3. Photometric VO/VSLAM and Dense Mapping
+Photometric alignment has a long history in vision, with classical formulations such
+as Lucas–Kanade [13] and efficient compositional variants [14] establishing the Gauss–
+Newton-style template for image-based optimization. Dense and direct VO/VSLAM methods build on this foundation by optimizing camera motion (and sometimes geometry)
+directly from pixel intensities. DTAM [9] demonstrated dense monocular tracking and
+mapping via photometric alignment and per-keyframe depth estimation. LSD-SLAM [10]
+introduced large-scale direct monocular SLAM with semi-dense depth. DSO [8] showed
+that selecting a sparse but informative set of pixels can achieve strong accuracy and real-time
+performance, and it emphasized the importance of modeling per-frame affine brightness/exposure changes in photometric objectives.
+In contrast, feature-based systems such as ORB-SLAM [15–17] typically recover sparse
+maps by focusing on repeatable keypoints, which improves robustness in many settings
+but leaves low-texture regions underconstrained. Dense mapping aims to recover geometry
+over much larger fractions of the image domain, including weak-gradient regions (e.g.,
+smooth walls) that are rarely selected as keypoints. A practical barrier is computational:
+dense methods require evaluating residuals and derivatives over many pixels at high rate.
+Differentiable rasterization provides a natural mechanism to obtain per-pixel Jacobians
+when the scene is represented as a mesh, because projection, interpolation, and sampling
+define an explicit computation graph from pose/geometry parameters to pixel intensities.
+2.4. Differentiable Scene Representations for SLAM
+Recent SLAM systems increasingly use differentiable rendering with learned or explicit
+scene representations. Neural radiance fields (NeRFs) [18] inspired neural implicit SLAM
+systems such as iMAP [19], NICE-SLAM [20], and Co-SLAM [21], which jointly optimize
+camera poses and scene parameters by differentiating rendering losses. These approaches
+can achieve high-fidelity reconstructions but often incur substantial computational cost in
+the forward/backward passes, motivating interest in acceleration.
+2.5. Why Mesh-Based Differentiable Rasterization Remains Relevant
+Recent differentiable scene representations such as NeRFs and 3D Gaussian Splatting [22] have achieved impressive visual quality for novel-view synthesis and scene optimization. However, the objective of this work is different: we target embedded dense
+photometric tracking/refinement when an explicit geometric proxy is already available. In
+this setting, triangle meshes remain attractive for several reasons.
+First, meshes are widely used in robotics, inspection, CAD-based localization, digital
+twins, RGB-D/stereo mapping, and offline reconstruction pipelines. When such a mesh is
+available, photometric tracking can be formulated as keyframe texture projection through
+explicit geometry, avoiding the need to learn or update a dense neural or splat-based
+representation during the high-rate tracking loop.
+https://doi.org/10.3390/chips5040038
+Chips 2026, 5, 38
+6 of 25
+Second, triangle rasterization has bounded and deterministic control flow: visibility
+is resolved by a z-buffer, attributes are interpolated over a small fixed number of vertices,
+and per-pixel Jacobian contributions can be streamed directly into a small normal-equation
+accumulator. These properties are particularly suitable for FPGA implementation, where
+predictable memory access, pipeline scheduling, and bounded resource usage are central
+design constraints.
+Third, the proposed system is not intended to compete with NeRF or 3DGS in photorealistic novel-view synthesis. Instead, it targets low-power embedded pose refinement,
+where the required output is not a rendered image for display but residuals, Jacobians, and
+Gauss–Newton normal-equation terms for optimization. From this perspective, mesh-based
+differentiable rasterization is a compact and hardware-friendly primitive for analysis-bysynthesis tracking.
+Table 1 summarizes the main differences between mesh rasterization, NeRF-style
+implicit fields, and 3D Gaussian Splatting in the context of embedded photometric tracking.
+This comparison motivates our choice of mesh-based differentiable rasterization, which
+provides an explicit geometric representation and a structured rendering pipeline suitable
+for hardware acceleration under embedded resource constraints.
+Table 1. Comparison of differentiable scene representations for embedded photometric tracking.
+Property
+Mesh Rasterization
+NeRF-Style Fields
+3D Gaussian Splatting
+Scene representation
+Explicit surface geometry
+with connectivity
+Implicit volumetric
+radiance/density field
+Explicit point/splat
+representation with
+anisotropic Gaussians
+Typical strength
+Geometry-aware
+projection,
+CAD/RGB-D/stereo
+compatibility, deterministic
+visibility
+High-quality view
+synthesis and continuous
+volumetric representation
+High-quality real-time
+rendering with flexible
+explicit primitives
+Tracking loop cost
+Rasterization, interpolation,
+texture sampling,
+residual/Jacobian
+accumulation
+Ray sampling and
+neural/field evaluation
+along each ray
+Tile/binning, splat
+projection, visibility-aware
+compositing
+Hardware suitability
+Streaming z-buffered
+pipeline; bounded
+per-fragment operations;
+compact normal-equation
+accumulation
+Less regular due to ray
+marching and many field
+evaluations
+High rendering
+performance on GPUs, but
+variable splat counts and
+memory/scheduling
+complexity
+Best fit for this work
+Low-power embedded
+photometric pose
+refinement given a mesh
+Photorealistic neural
+rendering/mapping
+Real-time novel-view
+synthesis/splat-based
+reconstruction
+2.6. Hardware Acceleration for SLAM and Rasterization
+Hardware acceleration for SLAM has explored both front-end and back-end components, including feature extraction/tracking, dense alignment kernels, and nonlinear
+optimization. Back-end acceleration is often motivated by the cost of bundle adjustment; for
+example, 𝜋-BA [23] proposes an FPGA-based BA accelerator, leveraging the structure of the
+normal equations. Such efforts highlight that second-order optimization structure (forming
+𝐽 ⊤ 𝐽 and 𝐽 ⊤ 𝑟) can be hardware-friendly when implemented as streaming accumulations.
+In parallel, FPGA-based rasterization has been studied for forward graphics, emphasizing tile-based processing, incremental edge functions, and efficient z-buffering. However,
+these forward-only rasterizers do not expose the gradients required for inverse problems,
+https://doi.org/10.3390/chips5040038
+Chips 2026, 5, 38
+7 of 25
+nor do they incorporate antialiasing mechanisms designed explicitly to provide stable
+derivatives at visibility discontinuities.
+2.7. Positioning of This Work
+In summary, prior work offers (i) differentiable rasterizers that smooth visibility to
+obtain gradients [5–7], (ii) high-performance GPU primitives combining sharp rendering
+with analytic antialiasing [4,11], and (iii) photometric VO/VSLAM systems that motivate
+dense, per-pixel derivatives but are often compute limited [8–10]. Meanwhile, FPGA
+acceleration has targeted SLAM submodules and optimization kernels [23], but meshbased differentiable rasterization—including forward/backward consistency of texturing
+and edge-aware gradients—has received limited attention outside GPUs.
+Our contribution addresses this gap by implementing an nvdiffrast-inspired differentiable rasterization engine on FPGA, including point-sampled rasterization, perspectivecorrect interpolation, and analytic antialiasing, and by extending the hardware pipeline to
+accumulate normal-equation terms for Gauss–Newton pose updates. This makes the differentiable rasterizer not only a source of first-order gradients but a practical, second-order
+optimization primitive for embedded photometric estimation.
+3. Method
+We propose an FPGA-friendly differentiable rasterization engine inspired by the modular primitives of nvdiffrast [4], and integrate it into a simple dense photometric visual
+odometry (VO) pipeline. The method is designed around two requirements: (i) sharp
+forward rendering using point-sampled rasterization, and (ii) stable gradients at visibility
+discontinuities via analytic antialiasing. Unlike GPU pipelines, where the exact behavior of
+texturing can be hardware- and driver-defined, our FPGA implementation explicitly defines
+the sampler, enabling a fused raster–interpolate–texture operator whose backward pass is
+guaranteed to match the forward computation.
+We present (a) the photometric VO objective and parameterization, (b) the differentiable rasterization primitives (forward and backward), and (c) the Gauss–Newton accumulation strategy used to reduce the number of iterations compared to gradient descent.
+3.1. Algorithmic Novelty and Relation to Nvdiffrast
+The differentiable rasterization model used in this work is inspired by nvdiffrast and
+should not be interpreted as a new differentiable rendering algorithm. We adopt the same
+high-level principle of point-sampled triangle rasterization with hard visibility and analytic
+antialiasing for edge-aware gradients. The contribution of this paper lies in the FPGAoriented realization and co-design of these primitives: a fused raster–interpolate– texture
+datapath with a hardware-defined bilinear sampler, a matched backward pass, a streaming
+analytic antialiasing stage, and direct on-device accumulation of Gauss–Newton normalequation terms. Section 3 therefore defines the computational operator implemented by the
+accelerator, while Section 4 describes the architecture that realizes it on FPGA.
+3.2. Photometric VO Formulation
+Inputs and assumptions
+At each tracking/refinement step, the accelerator receives a calibrated monocular
+camera, a reference keyframe image 𝐼𝑘 , and a triangular mesh 𝑀 = (𝑉, 𝐹) with fixed
+keyframe texture coordinates. The mesh is treated as an available scene representation, not
+as the output of the proposed accelerator. In a complete system, this mesh may be supplied
+by a prior CAD model, an offline reconstruction, an RGB-D/stereo mapping frontend, or
+a lower-frequency dense mapping module. The present work focuses on the high-rate
+https://doi.org/10.3390/chips5040038
+Chips 2026, 5, 38
+8 of 25
+differentiable rendering, residual/Jacobian evaluation, and normal-equation accumulation
+needed to refine pose and photometric parameters against a live frame 𝐼𝑡 .
+Each vertex 𝑖 is associated with fixed keyframe texture coordinates 𝐭𝑖 = (𝑢𝑖 , 𝑣𝑖 ) so that
+the keyframe image can be treated as a texture mapped onto the mesh. A live frame 𝑡
+provides the observed image 𝐼𝑡 .
+Unknowns
+We estimate the relative pose 𝑇𝑡←𝑘 ∈ 𝑆𝐸(3), per-frame affine photometric parameters
+𝐚𝑡 = [𝑎𝑡 , 𝑏𝑡 ]⊤ , and (optionally) vertex geometry. Pose updates are represented using Lie
+algebra increments 𝛿𝝃 ∈ 𝔰𝔢(3):
+𝛿𝐯
+𝛿𝝃 = [ ] ∈ R6 .
+𝛿𝝎
+𝑇 ← exp(𝛿𝝃 ∧ ) 𝑇,
+(1)
+We model per-frame exposure/brightness differences with an affine transformation
+𝑔(𝐼; 𝐚𝑡 ) = exp(𝑎𝑡 ) 𝐼 + 𝑏𝑡 .
+(2)
+Optional mesh parameterization
+When geometry refinement is enabled, we parameterize vertex positions along fixed
+rays in the keyframe camera:
+𝐯𝑖 (𝑑𝑖 ) = 𝑑𝑖 𝐫𝑖 ,
+𝐫𝑖 =
+𝐾 −1 [𝑢𝑖 , 𝑣𝑖 , 1]⊤
+,
+‖𝐾 −1 [𝑢𝑖 , 𝑣𝑖 , 1]⊤ ‖
+(3)
+where 𝑑𝑖 represents the Euclidean distance from the keyframe camera centre to vertex 𝑖.
+The geometry parameters are 𝜽 = [𝑑1 , … , 𝑑𝑁𝑣 ]⊤ .
+Rendered prediction by keyframe projection
+We render the keyframe texture through the mesh into the live view. For a pixel 𝐮 in
+the live image that is covered by a projected triangle, we predict its intensity as
+𝐼𝑡ˆ (𝐮) = 𝑔(𝐼𝑘 (𝐭(𝐮)); 𝐚𝑡 ),
+(4)
+where 𝐭(𝐮) is the interpolated keyframe texture coordinate for the visible surface point.
+Photometric residual
+We define a dense residual over valid pixels Ωvalid :
+ˆ (𝐮),
+𝑟(𝐮) = 𝐼𝑡 (𝐮) − 𝐼𝑡AA
+𝐸=
+∑ 𝑤(𝐮) 𝜌(𝑟(𝐮)),
+(5)
+𝐮∈Ωvalid
+ˆ
+where 𝜌(⋅) is a robust penalty and 𝑤(𝐮) optionally downweights saturated pixels. 𝐼𝑡AA
+ˆ
+denotes the analytically antialiased prediction (Section 3.4), which is identical to 𝐼𝑡 away
+from edges.
+3.3. Differentiable Rasterization Engine
+Our engine follows the nvdiffrast philosophy of sharp point-sampled rendering
+with edge-aware gradients, while tailoring the operator boundaries for FPGA: we fuse
+rasterization, interpolation, and texturing into one operator with a matched backward pass,
+and keep analytic antialiasing as a separate stage (forward and backward). This separation
+reduces memory traffic and preserves the key role of antialiasing in gradient propagation.
+https://doi.org/10.3390/chips5040038
+Chips 2026, 5, 38
+9 of 25
+3.3.1. Stage 1: Raster–Interpolate–Texture: Forward
+(1) Vertex transform and projection. Vertices are transformed into the live camera frame
+and projected onto the image plane:
+𝐩𝑡,𝑖 = 𝑇𝑡←𝑘 𝐯𝑖 ,
+𝐬𝑖 = 𝜋(𝐩𝑡,𝑖 ).
+(6)
+Triangle setup computes bounding boxes and edge-function coefficients.
+(2) Point-sampled rasterization and z-buffer visibility. For each triangle, we iterate over
+pixels in its bounding box and evaluate triangle coverage using edge functions at pixel
+centers. For covered pixels, we compute barycentric coordinates 𝜷(𝐮) and perform a
+depth test to retain the closest fragment. This produces a visible triangle ID and its
+corresponding barycentric coordinates for each covered pixel.
+(3) Perspective-correct interpolation of texture coordinates. Let (𝑖0 , 𝑖1 , 𝑖2 ) be the vertex
+indices of the visible triangle at 𝐮, and let 𝑧𝑞 be the corresponding depths. We compute
+perspective-correct weights:
+𝛽𝑞˜ (𝐮) =
+𝛽𝑞 (𝐮)/𝑧𝑞
+2
+∑𝑟=0 𝛽𝑟 (𝐮)/𝑧𝑟
+,
+𝑞 ∈ {0, 1, 2},
+(7)
+and interpolate keyframe texture coordinates:
+2
+𝐭(𝐮) = ∑ 𝛽𝑞˜ (𝐮) 𝐭𝑖𝑞 .
+(8)
+𝑞=0
+(4) Hardware-defined bilinear sampler. We sample the keyframe image at subpixel
+coordinates 𝐭(𝐮) using bilinear interpolation:
+𝐼𝑘 (𝐭) =
+∑
+𝑤𝑚𝑛 (𝐭) 𝐼𝑘 (⌊𝑡𝑥 ⌋ + 𝑚, ⌊𝑡𝑦 ⌋ + 𝑛).
+(9)
+𝑚,𝑛∈{0,1}
+Here, 𝑡𝑥 and 𝑡𝑦 denote the horizontal and vertical components of 𝐭(𝐮), respectively.
+The hardware implementation defines the sampling operation and its corresponding
+gradient computation, ensuring consistent forward and backward behavior within the
+proposed accelerator.
+(5) Photometric adjustment. Finally, the sampled keyframe intensity is adjusted using
+the affine photometric transformation defined in Equation (2), yielding the predicted
+intensity 𝐼𝑡ˆ (𝐮) defined in Equation (4).
+3.3.2. Stage 1: Raster–Interpolate–Texture (Backward)
+The backward pass computes derivatives of the residual with respect to the parameters
+of interest by applying the chain rule through the rendering pipeline:
+𝑟 → 𝐼𝑡ˆ → 𝐼𝑘 (𝐭) → 𝐭 → 𝜷˜ → 𝜷 → 𝐬 → 𝐩𝑡 → (𝑇, 𝐾, 𝐯).
+(1) Gradient through bilinear sampling. The bilinear sampler provides analytic derivatives w.r.t. 𝐭:
+𝜕𝐼𝑘 (𝐭) [𝜕𝐼𝑘 /𝜕𝑡𝑥 ]
+=
+= ∇𝐼𝑘 (𝐭),
+(10)
+𝜕𝐭
+𝜕𝐼𝑘 /𝜕𝑡𝑦
+computed from the same four taps used in the forward pass. These derivatives are
+used to propagate gradients from the sampled intensity to the interpolated texture
+coordinates. This guarantees that the backward pass matches the forward computation.
+(2) Jacobians w.r.t. photometric parameters. For the residual 𝑟(𝐮) = 𝐼𝑡 (𝐮) − 𝐼𝑡ˆ (𝐮), the
+derivatives with respect to the affine photometric parameters are
+https://doi.org/10.3390/chips5040038
+Chips 2026, 5, 38
+10 of 25
+𝜕𝑟
+= − exp(𝑎𝑡 ) 𝐼𝑘 (𝐭(𝐮)),
+𝜕𝑎𝑡
+𝜕𝑟
+= −1.
+𝜕𝑏𝑡
+(11)
+(3) Jacobians w.r.t. pose. We compute 𝜕𝑟/𝜕𝛿𝝃 using
+𝜕𝑟
+𝜕𝐭 𝜕𝐬 𝜕𝐩𝑡
+∈ R1×6 = − exp(𝑎𝑡 ) ∇𝐼𝑘
+(𝐭)
+.
+⏟
+𝜕𝛿𝝃
+𝜕𝐬
+𝜕𝛿𝝃
+⏟ 𝜕𝐩𝑡 ⏟
+(12)
+⏟
+2×2
+2×3 3×6
+1×2
+The last term is the standard 𝑆𝐸(3) point Jacobian:
+𝜕𝐩𝑡
+∈ R3×6 = [𝐼3×3
+𝜕𝛿𝝃
+−[𝐩𝑡 ]× ].
+(13)
+The projection Jacobian 𝜕𝑠/𝜕𝑝𝑡 follows from the pinhole projection model 𝑠 = 𝜋(𝑝𝑡 ).
+The term 𝜕𝐭/𝜕𝐬 depends on how barycentrics vary with screen-space vertex positions;
+we implement the same local analytic formulation as nvdiffrast for point-sampled
+coverage, which is valid away from discontinuities and is complemented by antialiasing
+gradients at edges.
+(4) Jacobians w.r.t. intrinsics. Intrinsics appear in the projection mapping; thus,
+𝜕𝑟
+𝜕𝐭 𝜕𝐬
+= − exp(𝑎𝑡 ) ∇𝐼𝑘 (𝐭)
+,
+𝜕𝜿
+𝜕𝐬 𝜕𝜿
+𝜿 = [𝑓𝑥 , 𝑓𝑦 , 𝑐𝑥 , 𝑐𝑦 ]⊤ .
+(14)
+(5) Jacobians w.r.t. vertex position/depth. When optimizing geometry, vertex derivatives
+propagate through 𝐩𝑡,𝑖 = 𝑇 𝐯𝑖 and the same chain as pose. For ray-depth parameterization (3), 𝜕𝐯𝑖 /𝜕𝑑𝑖 = 𝐫𝑖 , so
+𝜕𝑟
+𝜕𝐭 𝜕𝐬
+= − exp(𝑎𝑡 ) ∇𝐼𝑘 (𝐭)
+𝑅 𝐫 ⋅ 𝛾 (𝐮),
+𝜕𝑑𝑖
+𝜕𝐬 𝜕𝐩𝑡 𝑡←𝑘 𝑖 𝑖
+(15)
+where 𝛾𝑖 (𝐮) is non-zero only for the three vertices of the visible triangle, with weights
+derived from barycentrics/perspective correction.
+3.4. Analytic Antialiasing (Forward and Backward)
+Point sampling yields sharp images but produces zero gradients when a silhouette or
+occlusion boundary crosses a pixel center. Following nvdiffrast [4], we apply a lightweight
+analytic antialiasing (AA) stage near edges to ensure smooth, non-zero gradients.
+(1) Edge detection. We detect candidate edge pixels by comparing triangle IDs and depths
+in a local neighborhood:
+edge(𝐮) = [∃𝐮′ ∈ 𝒩(𝐮) ∶ id(𝐮′ ) ≠ id(𝐮) ∨ |𝑧(𝐮′ ) − 𝑧(𝐮)| > 𝜏𝑧 ].
+(16)
+(2) Coverage approximation. For edge pixels, we compute a signed distance 𝑑(𝐮) to the
+closest edge segment using stored edge equations and approximate subpixel coverage
+via a smooth function:
+𝛼(𝐮) = smoothstep(
+𝑑(𝐮)
+),
+𝜎
+𝛼 ∈ [0, 1].
+(17)
+(3) Blending. We blend the foreground prediction with a background/neighbor hypothesis:
+bg
+𝐼𝑡ˆAA (𝐮) = 𝛼(𝐮) 𝐼𝑡ˆ (𝐮) + (1 − 𝛼(𝐮)) 𝐼𝑡ˆ (𝐮).
+(18)
+The AA backward pass provides additional gradient terms through 𝜕𝛼/𝜕𝑑 and 𝜕𝑑/𝜕(⋅),
+yielding meaningful derivatives when edges move due to pose or geometry changes.
+https://doi.org/10.3390/chips5040038
+Chips 2026, 5, 38
+11 of 25
+3.5. Gauss–Newton Normal-Equation Accumulation
+Dense VO optimization benefits substantially from second-order updates, but forming
+and storing the full Jacobian is impractical. Instead, we stream per-pixel residuals and
+Jacobian rows and accumulate the normal-equation terms on-device.
+Let 𝐱 denote the optimized variables (typically pose 𝝃 and photometric parameters
+𝐚𝑡 , optionally intrinsics and geometry). For each valid pixel 𝐮 we form 𝐉(𝐮) = 𝜕𝑟(𝐮)/𝜕𝐱
+and accumulate
+𝐇=∑ ˜
+𝑤(𝐮) 𝐉(𝐮)⊤ 𝐉(𝐮),
+𝐮
+𝐠=∑ ˜
+𝑤(𝐮) 𝐉(𝐮)⊤ 𝑟(𝐮),
+(19)
+𝐮
+where ˜
+𝑤(𝐮) combines robust weights and masks. The host (or a small on-device solver)
+then computes the Gauss–Newton/LM increment:
+(𝐇 + 𝜆𝐼) 𝛿𝐱 = −𝐠.
+(20)
+This approach reduces the iteration count compared to gradient descent because it
+captures local curvature via 𝐇, while remaining hardware friendly: accumulation is a
+sequence of multiply–accumulate operations over a small dense matrix (e.g., 8 × 8 for
+pose+photometric parameters). In our experiments, adding this accumulation significantly
+improves convergence speed and reduces the number of iterations required for accurate
+pose/geometry recovery.
+3.6. Algorithm Summary
+Algorithm 1 summarizes one VO update using the proposed primitives.
+Algorithm 1 Dense photometric VO using FPGA differentiable rasterization.
+Require: Keyframe (𝐼𝑘 , ℳ), live image 𝐼𝑡 , intrinsics 𝐾, initial pose 𝑇, initial photometric
+params 𝐚
+1: for iterations 𝑠 = 1 … 𝑆 do
+2: RIT forward: rasterize mesh with pose 𝑇, interpolate 𝐭(𝐮), sample 𝐼𝑘 , compute 𝐼𝑡ˆ (𝐮)
+ˆ (𝐮)
+3: AA forward: compute 𝐼𝑡AA
+4: Residuals/Jacobians: compute 𝑟(𝐮) and 𝐉(𝐮) (pose, photometric, optional geometry)
+5: Accumulate: update 𝐇, 𝐠 using (19)
+6: Solve (𝐇 + 𝜆𝐼)𝛿𝐱 = −𝐠 and update 𝑇, 𝐚 (and optional variables)
+7: end for
+8: Return: Updated pose 𝑇 (and optional parameters)
+Notes
+For stability, we optionally use an image pyramid (coarse-to-fine) and robust weighting.
+The FPGA accelerator implements the dominant dense operations (rendering, AA, Jacobians,
+and accumulation), while the host manages I/O and the outer optimization loop.
+4. Hardware Implementation
+This section describes the FPGA implementation of our nvdiffrast-inspired differentiable rasterization engine and its integration into the dense photometric VO loop. The
+design is implemented using Vitis HLS and deployed on an AMD Kria KV260. Our primary goals are: (i) deterministic latency and streaming execution, (ii) high arithmetic
+efficiency through deep pipelining, and (iii) bandwidth-aware texturing and accumulation
+for second-order optimization.
+Figure 2 provides an algorithm-level overview of the dense photometric poserefinement loop that complements the hardware pipeline in Figure 3. The reference
+https://doi.org/10.3390/chips5040038
+Chips 2026, 5, 38
+12 of 25
+keyframe texture and proxy mesh, live image, calibration, and current pose feed rasterization and z-buffering, which determine visible fragments; perspective-correct interpolation
+and bilinear texture sampling then generate the predicted image, and analytic antialiasing
+supplies edge-aware gradients. The residuals and their Jacobians are used to accumulate
+the Gauss–Newton normal-equation terms on the FPGA, and the resulting small linear
+system is solved to update the pose and photometric parameters before the next iteration.
+The process repeats until the stopping criterion is met, and the figure also distinguishes the
+streaming FPGA datapath from host-side control and parameter updates.
+Figure 2. Algorithm-level flow of FPGA-based dense photometric pose refinement. The reference
+keyframe texture and proxy mesh, live image, calibration, and current pose feed the rasterization and
+differentiable image-formation stages. Residuals and Jacobians drive on-FPGA accumulation of the
+Gauss–Newton normal equations; the resulting update is applied by the host or a lightweight solver
+and fed back for the next iteration.
+4.1. System Overview and HW/SW Partitioning
+The system follows a heterogeneous architecture:
+•
+•
+Host (ARM on MPSoC): frame management, keyframe selection (in our demo),
+Gauss–Newton/LM outer loop control, solving the small normal equations, and
+parameter updates.
+FPGA fabric: forward differentiable rasterization primitives (raster–interpolate–texture,
+analytic antialiasing), backward derivative computation, and on-device accumulation
+of normal-equation terms (𝐇, 𝐠).
+Each VO iteration launches an accelerator pipeline that consumes: (i) mesh vertex
+buffers, (ii) keyframe texture (image) 𝐼𝑘 , (iii) live image 𝐼𝑡 (if residual computed on FPGA),
+and (iv) current pose/intrinsic/photometric parameters. It outputs: (i) the accumulated
+normal-equation terms 𝐇 and 𝐠, and (ii) optional diagnostics (residual statistics, edge
+counts, and validity masks).
+Execution modes
+We support two scheduling modes:
+1.
+2.
+Fused streaming mode: rasterization, interpolation, texturing, AA, Jacobians, and
+accumulation are fused into a single dataflow kernel per iteration. This minimizes
+external memory traffic and is the default mode for our VO loop.
+Buffered mode: the raster stage produces a per-pixel fragment buffer (triangle ID,
+barycentrics, and depth), enabling reuse across iterations when visibility remains
+stable. This reduces redundant raster work at the cost of storing a raster buffer in
+external memory.
+https://doi.org/10.3390/chips5040038
+Chips 2026, 5, 38
+13 of 25
+In this paper we primarily evaluate fused mode because it provides the lowest latency
+on embedded platforms.
+Timing scope and data movement
+All per-iteration timings reported in Section 5 correspond to end-to-end accelerator-call
+latency. They include the transfer of per-iteration input and output buffers between hostaccessible memory and the FPGA accelerator, kernel launch and synchronization overhead,
+and the accelerator execution itself. The reported 8 ms runtime therefore corresponds to the
+complete full-resolution textured differentiable rendering iteration as invoked by the VO
+loop. Static setup costs, such as bitstream loading, accelerator initialization, and one-time
+loading of the keyframe mesh, are excluded. The reported 35–36 ms per-frame VO time
+includes the coarse-to-fine pyramid schedule, repeated accelerator calls across pyramid
+levels, host-side solution of the small normal-equation system, and pose/photometric
+parameter updates.
+4.2. Top-Level Dataflow Architecture
+Figure 3 illustrates the top-level accelerator pipeline. The implementation is written in
+C/C++ for HLS and uses DATAFLOW to overlap stages connected by FIFO streams. Figure 4
+complements this pipeline by detailing the interfaces between the processing system (PS)
+and programmable logic (PL), as well as the control and data paths used to integrate the
+accelerator into the overall system.
+s, q, BB
+v
+Mesh
+F
+T
+Triangle
+Setup
+𝜕𝜕𝑏𝑏𝑏𝑏
+𝜕𝜕𝑠𝑠
+Tri ID, BC, 1 / z
+Rasterizer
+𝜕𝜕𝐼𝐼𝐼𝐼
+𝜕𝜕𝑏𝑏𝑏𝑏
+Interpolation/
+Texturing
+𝐼𝐼𝐼𝐼
+𝜕𝜕𝐼𝐼𝐼𝐼𝐼𝐼𝐼𝐼
+𝜕𝜕𝐼𝐼𝐼𝐼
+AA
+𝐼𝐼𝐼𝐼𝐼𝐼𝐼𝐼
+𝐼𝐼𝐼𝐼𝐼𝐼
+𝜕𝜕𝐼𝐼𝐼𝐼𝐼𝐼𝐼𝐼
+𝜕𝜕𝑣𝑣
+𝜕𝜕𝐼𝐼𝐼𝐼𝐼𝐼𝐼𝐼
+𝜕𝜕𝑇𝑇
+Figure 3. FPGA pipeline for fused rasterize–interpolate–texture and analytic antialiasing, followed by
+Jacobian evaluation and Gauss–Newton accumulation.
+We emphasize two design choices that differ from GPU implementations:
+(i) Fused rasterize–interpolate–texture with a hardware-defined sampler to guarantee
+forward/backward consistency, and (ii) Direct accumulation of (𝐇, 𝐠) on FPGA, avoiding
+storage of dense Jacobians.
+4.3. Triangle Setup and Projection Core
+Inputs and outputs
+The triangle setup stage converts mesh-level data into compact screen-space primitive
+descriptors used by the downstream rasterization stage. For each triangle, it reads the
+corresponding vertex positions and face indices and outputs projected screen coordinates,
+reciprocal depths, a screen-space bounding box, and edge-function coefficients.
+https://doi.org/10.3390/chips5040038
+Chips 2026, 5, 38
+14 of 25
+Processing System (SoC)
+ARM host, memory, DMA, driver
+Mesh buffer
+vertices + faces
+AXI4-Stream
+Programmable Logic/FPGA Accelerator
+streaming HLS datapath
+AXIS mesh
+FIFO
+Triangle setup + projection
+Tile scheduler + raster/Z
+Keyframe texture
+𝐼𝑘
+AXI4-Stream
+AXIS texture
+cache
+Live image
+𝐼𝑡
+AXI4-Stream
+AXIS live
+buffer
+AXI4-Lite master
+write 𝑇, 𝐾, 𝑎, 𝑏; read 𝐻, 𝑔
+AXI4-Lite
+AXI4-Lite
+registers
+Interpolation + texture sample
+parameter bus
+AA + residuals/Jacobians
+𝐻, 𝑔 streaming accumulator
+𝐻, 𝑔
+Figure 4. Hardware layout and external interfaces of the proposed FPGA differentiable rendering
+accelerator. Three independent AXI4-Stream interfaces transfer the mesh, keyframe texture, and live
+image from the processing system to the programmable logic. Pose, camera intrinsics, and photometric
+parameters are written through the AXI4-Lite control/status interface, and the accumulated Gauss–
+Newton terms 𝐻 and 𝑔 are read back through the same AXI4-Lite interface. The FPGA datapath
+streams the inputs through triangle setup, rasterization, interpolation/texturing, analytic antialiasing,
+residual/Jacobian evaluation, and (𝐻, 𝑔) accumulation.
+Projection pipeline
+The projection datapath first applies the current SE(3) transform to each vertex, then
+computes reciprocal depth and applies the calibrated pinhole projection. The reciprocal
+depth is retained because it is reused by the perspective-correct interpolation stage.
+We store 𝑧 and 1/𝑧 to support perspective-correct interpolation downstream.
+Precision
+We implement the transform/projection in float32 for the reference configuration and
+optionally evaluate mixed precision (fixed-point for edge functions, float for accumulation).
+The exact formats and their impact on accuracy are reported in Section 5.
+4.4. Rasterization and Z-Buffering
+Tile-based traversal
+To reduce BRAM footprint and improve locality, the image is processed in tiles of 𝑇 × 𝑇
+pixels (e.g., 16 × 16). Each triangle’s screen-space bounding box determines the tiles it
+overlaps. Tile-based traversal provides:
+•
+•
+•
+A tile-local z-buffer stored in BRAM;
+Regular memory access for raster outputs;
+Opportunities for parallel pixel lanes within a tile.
+Edge-function incrementality
+Within a tile, edge functions 𝐸𝑚 (𝐮) are updated incrementally across pixels: evaluate
+at tile origin once, then add constants for horizontal/vertical steps. This reduces multiplier
+usage in the inner loop and helps achieve a low initiation interval (II).
+Z-test and fragment selection
+For covered pixels, we compute interpolated depth and perform a hard z-test against
+the tile-local z-buffer. The winning fragment stores: triangle ID, barycentrics, and reciprocal
+https://doi.org/10.3390/chips5040038
+Chips 2026, 5, 38
+15 of 25
+depth terms required for perspective correction. Visibility is treated as discrete in the
+forward pass; gradients near discontinuities are handled by the AA stage.
+4.5. Fused Interpolation and Texturing
+Perspective-correct UV interpolation
+Given barycentrics 𝛽 and reciprocal depths 𝑞 = 1/𝑧, we compute perspective-correct
+weights 𝛽:˜
+2
+𝛽𝑞 𝑞𝑞
+𝛽𝑞˜ = 2
+,
+𝐭 = ∑ 𝛽𝑞˜ 𝐭𝑖𝑞 .
+(21)
+∑𝑟=0 𝛽𝑟 𝑞𝑟
+𝑞=0
+The denominator is computed with a pipelined reciprocal to avoid division stalls.
+Hardware-defined bilinear sampler
+Texturing is implemented as a 4-tap bilinear sampler. The same taps are reused to compute ∇𝐼𝑘 (𝐭) analytically for the backward pass (avoiding precomputed gradient images):
+•
+•
+Forward: compute 𝐼𝑘 (𝐭) from four samples and weights;
+Backward: compute 𝜕𝐼𝑘 /𝜕𝑡𝑥 and 𝜕𝐼𝑘 /𝜕𝑡𝑦 from the same neighborhood.
+This guarantees forward/backward consistency and eliminates ambiguity present in
+GPU texture units.
+Memory placement of the keyframe texture
+Texturing dominates bandwidth. We support three configurations:
+1.
+2.
+3.
+On-chip texture (BRAM/URAM): for low/medium resolution (e.g., 320 × 240 or
+640 × 480 grayscale), the keyframe image is DMA’ed into on-chip memory to enable
+low-latency random reads.
+Tile cache: a small cache of texture blocks in BRAM with refill from DDR via AXI
+bursts.
+Direct DDR: used for stress tests; typically bandwidth limited.
+In our KV260 experiments, the measured runtime increases when enabling texturing
+(Section 5), consistent with the expected memory-bound behavior.
+4.6. Analytic Antialiasing Hardware
+Analytic antialiasing provides non-zero gradients when edges move across pixel centers. Implementing it efficiently on FPGA requires local neighborhood access.
+Neighborhood buffers
+We maintain line buffers for the fragment ID and depth (and optionally a mask) to
+form a 3 × 3 neighborhood per pixel with constant throughput.
+Edge classification
+Using the neighborhood, we classify pixels as interior or edge based on triangle ID
+changes and depth discontinuities. For edge pixels, we compute a signed distance to the
+nearest edge using precomputed edge-function coefficients and derive a smooth coverage
+weight 𝛼 via a polynomial approximation to smoothstep. This avoids expensive transcendental functions.
+Blend and gradient
+ˆ , and propagate derivatives
+We compute the AA-blended prediction 𝐼 ˆ𝐴𝐴 = 𝛼 ˆ𝐼+(1−𝛼)𝐼 𝑏𝑔
+through 𝛼 for edge pixels. The AA stage is implemented as a separate pipeline so that it can
+be enabled/disabled for ablations and to isolate its cost.
+https://doi.org/10.3390/chips5040038
+Chips 2026, 5, 38
+16 of 25
+4.7. Jacobian Evaluation and Gauss–Newton Accumulation
+Dense photometric VO requires per-pixel Jacobians. Explicitly materializing 𝐽 is impractical; instead, we stream Jacobian rows and residuals into an accumulator that forms
+𝐇 = ∑ 𝑤𝐽˜ ⊤ 𝐽,
+𝐠 = ∑ 𝑤𝐽˜ ⊤ 𝑟.
+This enables Gauss–Newton/LM updates with far fewer iterations than gradient descent.
+Implementation
+For the common case of optimizing pose (6 DoF) plus affine photometric parameters (2 DoF), the accumulator maintains an 8 × 8 symmetric matrix 𝐇 and an 8-vector 𝐠.
+We implement:
+•
+•
+Tile-local partial sums in BRAM to reduce write contention;
+Tree reduction across lanes/tiles to produce final 𝐇, 𝐠.
+The matrix is fully partitioned to allow parallel updates, and the datapath is scheduled
+to sustain one pixel contribution per cycle once the pipeline is filled.
+Robust weighting and masks
+We incorporate robust weights and validity masks in the accumulation stage (e.g.,
+downweight saturated pixels or invalid warps). This avoids storing per-pixel weights and
+keeps the pipeline streaming.
+4.8. HLS Pragmas and Performance Tuning
+We rely on standard HLS transformations:
+•
+•
+•
+•
+#pragma HLS DATAFLOW for stage-level concurrency;
+#pragma HLS PIPELINE II=1 in inner pixel loops where feasible;
+#pragma HLS ARRAY_PARTITION for 𝐇, 𝐠 and small constant arrays;
+#pragma HLS STREAM to size FIFOs and control backpressure.
+We tune tile size, number of pixel lanes, and memory placement of the keyframe
+texture to trade off resource usage and throughput. We report achieved clock frequency,
+initiation intervals, and utilization (LUT/FF/BRAM/URAM/DSP) in Section 5.
+4.9. Verification
+We validate the FPGA implementation at three levels:
+1.
+2.
+3.
+Forward equivalence: triangle IDs, barycentrics, depth, and textured intensity match
+a GLSL reference implementation within tolerance (accounting for quantization and
+tie-breaking at edges).
+Derivative equivalence: analytic derivatives computed by the FPGA pipeline match
+the GLSL reference and finite-difference checks on small scenes.
+System behavior: VO convergence and final pose/geometry accuracy are compared
+across CPU/GPU/FPGA backends, and the impact of on-device (𝐇, 𝐠) accumulation
+on iteration count is quantified.
+5. Results
+We evaluate (i) FPGA resource utilization and throughput, and (ii) dense photometric
+visual odometry (VO) convergence and accuracy using the proposed FPGA differentiable
+rasterization engine. Unless stated otherwise, experiments use a 320×240 grayscale keyframe
+texture projected onto a triangular mesh, a 3-level coarse-to-fine pyramid, and a regular
+grid mesh with 32 × 32 vertices (1922 triangles). We report results on both a synthetic
+https://doi.org/10.3390/chips5040038
+Chips 2026, 5, 38
+17 of 25
+dataset (with ground-truth pose and depth) and a real dataset (with ground-truth pose).
+The VO problem optimizes 𝑆𝐸(3) pose and per-frame affine photometric parameters using
+Gauss–Newton/LM updates, where (𝐇, 𝐠) are accumulated on-device.
+5.1. FPGA Implementation: Utilization and Throughput
+The accelerator was synthesized for an AMD Kria KV260 and runs at 200 MHz. Postimplementation resource utilization is summarized in Table 2. The design fits comfortably
+on the target device and leaves headroom for extensions such as richer shading, larger
+parameter blocks (e.g., joint pose–geometry), higher resolutions, or additional on-chip
+caching for texturing.
+Table 2. FPGA post-implementation resource utilization (KV260, 200 MHz).
+BRAM
+80
+URAM
+DSP
+FF
+LUT
+32
+249
+48,659
+56,629
+Kernel runtime
+With the fused raster–interpolate–texture operator (keyframe projection) and its
+matched backward pass, the textured differentiable rendering kernel runs in approximately
+8 ms per iteration at 320 × 240. This runtime includes bilinear sampling of the keyframe
+texture and analytic sampler gradients, which dominate execution time due to memory
+access patterns on embedded FPGA platforms. For context, nvdiffrast reports ∼2 ms for
+point-sampled rasterization with analytic antialiasing on a TITAN V for their benchmark
+configuration, notably without texturing [4]. We therefore emphasize that our timing reflects
+an end-to-end textured differentiable projection operator suitable for dense photometric
+estimation.
+The reported 8 ms per-iteration runtime is an end-to-end accelerator-call time: it includes host–FPGA data transfers, kernel launch/synchronization overhead, and accelerator
+execution for one full-resolution textured differentiable rendering iteration. One-time initialization costs, such as loading the static keyframe mesh and configuring the accelerator,
+are not included.
+5.2. Qualitative Evaluation: Image/Depth/Residual Visualizations
+To make the behavior of the dense objective interpretable, we visualize (for both
+datasets) the live image 𝐼𝑡 , the projected keyframe prediction 𝐼𝑡ˆ , and residual images |𝐼𝑡 − 𝐼𝑡ˆ |
+(Figures 5 and 6). For the synthetic dataset, we additionally visualize ground-truth depth
+(Figure 7) and (when geometry is optimized) depth error maps. These figures highlight
+two key effects: (i) successful alignment concentrates residual energy primarily at occlusion
+boundaries and model-mismatch regions, and (ii) analytic antialiasing produces smooth
+residual transitions at silhouettes, preventing optimization from stalling when edges move
+across pixel centers.
+5.3. Datasets and Evaluation Protocol
+Table 3 summarizes the datasets used in the evaluation. For each sequence, we report
+the image resolution, number of evaluated frames, camera model, source of ground-truth
+pose, source of mesh geometry, and the magnitude of inter-frame motion. All methods are
+evaluated at 320 × 240 resolution using the same keyframe selection policy and the same
+initial pose perturbations.
+https://doi.org/10.3390/chips5040038
+Chips 2026, 5, 38
+18 of 25
+Figure 5. Synthetic dataset qualitative results. From left to right: live image 𝐼𝑡 , projected keyframe
+prediction 𝐼𝑡ˆ , and residual magnitude |𝐼𝑡 − 𝐼𝑡ˆ |. Residuals after convergence concentrate near occlusion
+boundaries and depth discontinuities.
+Figure 6. Real dataset qualitative results. Live image 𝐼𝑡 , projected keyframe prediction 𝐼𝑡ˆ , and residual
+magnitude |𝐼𝑡 − 𝐼𝑡ˆ |. Remaining residuals after convergence are dominated by occlusions and appearance
+effects not captured by the simplified model.
+Figure 7. Synthetic dataset depth visualization. Ground-truth depth.
+Table 3. Dataset and evaluation protocol.
+Property
+Synthetic Sequence
+Real Sequence
+Dataset/sequence
+Synthetic rendered sequence with
+simulator ground truth
+TUM RGB-D benchmark fr1/floor
+Evaluated window
+Frames 62–74 in the reported segment
+Selected tracking window from fr1/floor;
+full sequence duration: 49.87 s
+Resolution used
+320 × 240 grayscale
+320 × 240 grayscale, downsampled from
+640 × 480 RGB-D frames
+Camera model
+Pinhole camera with known intrinsics
+Calibrated Freiburg 1 RGB-D camera model;
+RGB image used for photometric tracking,
+depth used only to initialize the
+keyframe mesh
+Ground truth
+Simulator pose and depth
+Motion-capture ground-truth trajectory
+provided by the TUM RGB-D benchmark
+Trajectory artifact
+Frame-level estimated pose
+Frame-level estimated pose not retained;
+ATE/RPE not computable
+https://doi.org/10.3390/chips5040038
+Chips 2026, 5, 38
+19 of 25
+Table 3. Cont.
+Property
+Synthetic Sequence
+Real Sequence
+Mesh source
+Simulator ground-truth
+depth/generated regular grid mesh
+Keyframe depth image from fr1/floor,
+back-projected and triangulated into a
+regular proxy mesh
+Number of vertices
+32 × 32
+32 × 32
+Number of triangles
+1922
+1922
+Motion magnitude
+Reported frame segment; translation and
+rotation errors are evaluated against
+simulator ground truth
+Full-sequence trajectory length: 12.569 m;
+average translational velocity: 0.258 m/s;
+average angular velocity: 15.071 deg/s
+Evaluated variables
+SE(3) pose + affine photometric
+parameters
+SE(3) pose + affine photometric parameters
+Use of depth
+Used for simulator ground-truth
+mesh/depth evaluation
+Used only to construct the keyframe proxy
+mesh; live-frame tracking uses monocular
+RGB intensity residuals
+5.4. Synthetic Dataset: Convergence, Runtime, and Accuracy
+The synthetic dataset provides ground-truth pose and depth, enabling quantitative
+evaluation under controlled conditions. As summarized in Table 4, across frames, the
+coarse-to-fine optimization consistently reduces photometric error and yields very low pose
+error, with high pixel coverage (typically > 90% of pixels valid in the tested segment).
+−1
+Table 4. Synthetic dataset summary (pose computed from 𝑇est 𝑇gt
+).
+Metric
+Resolution
+Mesh
+Clock
+Mean processing
+time/frame
+Mean translation error
+Mean rotation error
+Mean view percent
+Segment (Frames 62–74)
+Reported Overall Mean
+320 × 240
+32 × 32 vertices (1922 triangles)
+200 MHz
+34 ms (27–45)
+−3
+2.47 × 10
+2.90 × 10−3
+0.947 (0.895–0.992)
+35 ms
+8.89 × 10−4
+1.00 × 10−3
+0.923
+Runtime
+Across frames 62–74 of the provided synthetic segment, end-to-end processing time
+(including pyramid scheduling, multiple Gauss–Newton/LM iterations across levels, and
+the host-side small linear solve) ranges from 27 ms to 45 ms, with a mean of 34 ms. This is
+consistent with the reported overall mean processing time of approximately 35 ms for the
+synthetic run.
+Pose accuracy
+Across the same segment, translation error ranges from 1.87 × 10−3 to 3.06 × 10−3 (mean
+2.47 × 10−3 ), and rotation error ranges from 2.21 × 10−3 to 3.78 × 10−3 (mean 2.90 × 10−3 ),
+−1
+computed from 𝑇est 𝑇gt
+. The overall synthetic summary reported by the system indicates
+even lower mean errors over the full evaluated sequence (mean translation error 8.89 × 10−4 ,
+mean rotation error 1.00 × 10−3 ; as printed by the evaluation).
+https://doi.org/10.3390/chips5040038
+Chips 2026, 5, 38
+20 of 25
+Coverage
+Valid pixel coverage in the synthetic segment is high, with view percentage ranging
+from 0.895 to 0.992 (mean 0.947), which improves conditioning of the normal equations
+and supports stable second-order updates.
+Implication
+On synthetic data, where the keyframe-projection model closely matches the image
+formation process, the FPGA-generated Jacobians and on-device Gauss–Newton/LM accumulation yield fast convergence and very low pose error, validating the correctness and
+numerical usefulness of the differentiable rasterization primitives.
+5.5. Real Dataset: Runtime and Pose Accuracy
+We next evaluate on the public TUM RGB-D benchmark sequence fr1/floor [24]. This
+sequence belongs to the Freiburg 1 handheld SLAM category and provides synchronized
+RGB-D frames together with motion-capture ground-truth poses. The full sequence has a
+duration of 49.87 s and a ground-truth trajectory length of 12.569 m. The original RGB and
+depth images are provided at 640 × 480 resolution; in our experiments, the RGB images are
+converted to grayscale and downsampled to 320 × 240 to match the FPGA configuration.
+For this experiment, the triangular proxy mesh is constructed from the registered depth
+image of the selected keyframe by back-projecting a regular 32 × 32 image grid using the
+Freiburg 1 camera model and triangulating the grid connectivity, yielding 1922 triangles.
+The RGB image of the same keyframe is used as the texture. Ground-truth poses are used
+only for evaluation, not during optimization.
+Runtime
+End-to-end processing time per frame ranges from 25 ms to 51 ms in the reported
+segment, with a mean of 36 ms per frame (approximately 27.8 Hz). Although the textured
+differentiable rendering kernel costs 8 ms per full-resolution iteration, the overall per-frame
+time benefits from the coarse-to-fine pyramid (reduced resolution at coarser levels) and
+from the reduced iteration count enabled by second-order updates.
+Pose accuracy and coverage
+As summarized in Table 5, the reported real sequence window, mean translation and
+−1
+rotation errors are 0.01875 and 0.01166, respectively (computed from 𝑇est 𝑇gt
+). Valid pixel
+coverage is approximately 0.80 on average, reflecting partial view overlap and occlusions
+in real scenes. Residual visualizations (Figure 6) show that after convergence, error is
+dominated by occlusions and appearance effects not captured by the affine photometric
+model, rather than optimization instability.
+−1
+Table 5. Real dataset summary (pose computed from 𝑇est 𝑇gt
+).
+Metric
+Resolution
+Mesh
+Kernel time/iteration (textured)
+Mean processing time/frame
+Mean translation error †
+Mean rotation error †
+Mean view percent
+Value
+320 × 240
+32 × 32 vertices (1922 triangles)
+8 ms
+36 ms (25–51)
+0.01875
+0.01166
+≈0.80
+† Descriptive summary values only; not ATE/RPE. The frame-level estimated trajectory was not retained, so
+standard TUM RGB-D ATE/RPE cannot be recomputed.
+https://doi.org/10.3390/chips5040038
+Chips 2026, 5, 38
+21 of 25
+Accuracy-metric limitation
+The mean translation and rotation errors are descriptive summary values retained
+from the original evaluation, not standard Absolute Trajectory Error (ATE) or Relative Pose
+Error (RPE). Although ground-truth poses from the TUM RGB-D benchmark were used for
+evaluation (Table 3), the timestamped, frame-by-frame estimated trajectory was not retained;
+therefore, standard TUM RGB-D ATE/RPE scores cannot be recomputed from the available
+materials. Nevertheless, the synthetic and real-sequence results provide encouraging
+evidence of the effectiveness of the proposed differentiable rasterization and second-order
+optimization components under the evaluated conditions. The residual visualizations also
+suggest that richer photometric modeling could help address remaining discrepancies.
+Implication
+On real data, the system remains stable and real-time-capable on embedded FPGA
+hardware. Residual images indicate that further improvements are likely to come from richer
+image formation (e.g., multi-keyframe texturing, improved shading/reflectance handling,
+or stronger occlusion reasoning) rather than from changes to the optimization machinery.
+5.6. Post-Implementation Power and Energy Estimate
+To support the embedded deployment motivation, we report post-implementation
+power estimates obtained from Vivado after place-and-route of the complete KV260 design.
+The report was generated for the routed design on the xck26-sfvc784-2LV-c device using
+Vivado 2024.2. The estimated total on-chip power is 3.662 W, consisting of 3.353 W dynamic
+power and 0.309 W device static power. The estimated power of the differentiable rendering
+HLS accelerator block, DiffRenderHLS_0, is 0.765 W, while the processing system accounts
+for 2.426 W.
+The full textured differentiable rendering kernel runs in approximately 8 ms per fullresolution iteration. Using the total on-chip power estimate, this corresponds to an estimated
+energy of
+𝐸iter = 𝑃on−chip 𝑡iter = 3.662 W × 8 ms = 29.3 mJ.
+Considering only the HLS differentiable rendering block, the corresponding acceleratorblock energy is approximately
+𝐸DiffRender = 0.765 W × 8 ms = 6.12 mJ.
+Table 6 reports the post-implementation power and energy estimates on the KV260. For
+the complete coarse-to-fine VO loop, the measured processing time is 35–36 ms per frame.
+Using the same total on-chip power estimate gives an estimated energy of approximately
+128–132 mJ per processed frame. These values should be interpreted as post-implementation
+on-chip power and energy estimates rather than direct board-level measurements. The
+Vivado report assigns an overall medium confidence level: the design is routed and clock
+activity is well specified, but internal-node activity is not fully simulation-driven. The
+estimated total on-chip power is 3.662 W, including 3.353 W dynamic power and 0.309 W
+static power. Assuming an execution latency of 8 ms, this corresponds to an estimated
+on-chip energy of 29.3 mJ per execution, while the accelerator block itself accounts for an
+estimated 0.765 W and 6.12 mJ, respectively. These estimates provide an initial indication
+of the accelerator’s potential suitability for embedded implementations, but should be
+validated through physical power measurements on the target platform.
+https://doi.org/10.3390/chips5040038
+Chips 2026, 5, 38
+22 of 25
+Table 6. Post-implementation power and energy estimate on KV260.
+Quantity
+Power
+Runtime
+Energy
+Total on-chip, one kernel iteration
+Dynamic only, one kernel iteration
+DiffRenderHLS_0 block, one kernel iteration
+Total on-chip, full VO frame
+3.662 W
+3.353 W
+0.765 W
+3.662 W
+8 ms
+8 ms
+8 ms
+35–36 ms
+29.3 mJ
+26.8 mJ
+6.12 mJ
+128–132 mJ
+Power-estimation qualification
+All power values reported in this section are Vivado 2024.2 post-implementation
+estimates, not direct board-level measurements. Derived energy values are computed by
+multiplying these estimated powers by measured runtimes and are therefore estimates,
+not measured energy. Switching activity was assigned medium confidence and was not
+fully simulation-driven. These figures characterize the implementation-level estimate only
+and do not establish a measured energy advantage over a CPU or GPU. In particular,
+estimated on-chip FPGA power and a GPU thermal design power (TDP) are not equivalent
+measurement boundaries.
+Deployment envelope
+For context, nvdiffrast reports millisecond-level differentiable rasterization performance on a high-end NVIDIA TITAN V GPU, a device with a 250 W thermal design power
+(TDP). The proposed KV260 implementation instead targets an embedded FPGA platform
+with an estimated total on-chip power of 3.662 W after place-and-route. This juxtaposition
+is intended only to illustrate the difference in deployment envelope—a few-watt embedded
+platform versus a high-end discrete GPU—and not as a direct, workload-normalized GPU
+energy measurement; GPU runtime power depends on utilization, memory traffic, driver
+state, and clocking. The relevant claim is that the proposed design preserves real-timecapable dense photometric tracking throughput within this embedded power envelope.
+5.7. Ablation and Baseline Comparison
+To isolate the contribution of each component, we compare the proposed FPGA implementation against algorithmically equivalent CPU/GLSL reference implementations and
+against ablated FPGA variants. All configurations use the same resolution, mesh, keyframe,
+live frames, robust weighting, and convergence thresholds.
+5.8. Impact of On-Device Normal-Equation Accumulation
+A central outcome of the proposed co-design is that the FPGA provides not only dense
+gradients but also the second-order sufficient statistics needed for Gauss–Newton/LM
+updates by streaming accumulation of (𝐇, 𝐠). This is critical in dense photometric estimation because each iteration entails a full textured rendering and Jacobian evaluation. By
+shifting the formation of (𝐇, 𝐠) into the accelerator, the system reduces iteration count per
+pyramid level compared to first-order optimization and achieves favorable time-to-solution
+at embedded power and resource budgets.
+5.9. Result Summary
+The results (Table 7) support three main conclusions:
+1.
+Embedded feasibility. At 320 × 240 and 1922 triangles, the differentiable rasterization
+engine fits on the KV260 at 200 MHz with moderate utilization (BRAM 80, URAM 32,
+DSP 249, FF 48,659, LUT 56,629), leaving headroom for future extensions.
+https://doi.org/10.3390/chips5040038
+Chips 2026, 5, 38
+23 of 25
+2.
+3.
+Real-time-capable dense photometric VO with textured differentiation. The full
+fused raster–interpolate–texture operator with a matched backward pass runs in approximately 8 ms per full-resolution iteration. Integrated into a 3-level coarse-to-fine
+Gauss–Newton/LM VO loop, the system achieves real-time throughput with mean
+processing times of 35 ms (synthetic) and 36 ms (real).
+Accuracy and interpretability across synthetic and real data. On synthetic data, pose
+errors are very small (segment mean ∼2.47 × 10−3 translation and ∼2.90 × 10−3 rotation,
+with even lower overall mean reported by the evaluation), supported by high pixel
+coverage (∼0.95). On real data, mean pose errors remain low (translation 0.01875,
+rotation 0.01166) with ∼0.80 valid pixel coverage. Residual visualizations confirm that
+remaining errors after convergence are dominated by expected model mismatches
+(occlusions and non-affine appearance changes), indicating that the differentiable
+rasterization and second-order optimization components behave robustly and that
+future gains should focus on richer photometric modeling.
+Table 7. Runtime and convergence comparison at 320 × 240 resolution.
+Method
+Backend
+AA/Opt.
+Time/iter.
+Iter./Frame
+Time/Frame
+Reference impl.
+FPGA, no AA
+FPGA, AA only
+FPGA, AA + accum.
+CPU/GLSL
+KV260
+KV260
+KV260
+AA + GN
+GN †
+AA + GD
+AA + GN
+25–40 ms
+∼7 ms
+∼8 ms
+8 ms
+4–6
+∼5 †
+20–40
+∼5
+100–240 ms
+30–34 ms †
+160–320 ms
+35–36 ms
+† GN: Gauss–Newton/Levenberg–Marquardt; GD: gradient descent.
+6. Conclusions
+This paper presented an nvdiffrast-inspired differentiable rasterization engine implemented on FPGA and demonstrated its use as the core primitive in a dense photometric
+visual odometry (VO) pipeline. The proposed design targets embedded deployment by
+combining point-sampled triangle rasterization and hard z-buffer visibility (for sharp, deterministic forward rendering) with an analytic antialiasing stage that provides stable, non-zero
+gradients at silhouettes and occlusion boundaries. In contrast to GPU pipelines where texture sampling may be hardware- and driver-defined, our FPGA implementation explicitly
+defines the bilinear sampler and fuses rasterization, interpolation, and texturing into a single
+operator with a matched backward pass, guaranteeing forward/backward consistency.
+Beyond first-order gradients, we introduced an on-device accumulation scheme that directly forms Gauss–Newton/LM normal-equation terms, enabling efficient second-order updates without materializing dense Jacobians. On an AMD Kria KV260 running at 200 MHz,
+the design fits with moderate resource usage (BRAM: 80, URAM: 32, DSP: 249, FF: 48,659,
+LUT: 56,629) and achieves approximately 8 ms per textured differentiable rendering iteration
+at 320 × 240 resolution for a 32 × 32-vertex grid mesh (1922 triangles). When integrated into
+a coarse-to-fine VO loop, the system runs in real time with a mean end-to-end processing
+time of 36 ms per frame (about 27.8 Hz) and maintains low pose error relative to ground
+truth (mean translation error 0.01875 and mean rotation error 0.01166 in the reported sequence window). These results indicate that FPGA-based differentiable rasterization is
+a viable embedded primitive for dense photometric estimation, particularly when paired
+with hardware-friendly second-order accumulation.
+Limitations
+Our evaluation targets controlled scenes and a simplified VO setting where the
+keyframe image is projected onto a mesh; the system is not yet a full SLAM pipeline
+with robust long-term map management, relocalization, or loop closure. Texturing remains
+https://doi.org/10.3390/chips5040038
+Chips 2026, 5, 38
+24 of 25
+the dominant runtime cost, reflecting memory/bandwidth constraints common on embedded FPGA platforms. In addition, while analytic antialiasing stabilizes gradients at many
+visibility discontinuities, local approximations may still introduce discrepancies in highly
+complex occlusion events.
+The results establish implementation feasibility and runtime under the stated
+320 × 240 resolution, 32 × 32 proxy mesh, and evaluated sequence conditions. They do
+not establish benchmark-standard trajectory accuracy because ATE/RPE could not be recomputed, and they do not establish measured board-level power or energy because only
+post-implementation estimates are available.
+Future work
+Several directions follow naturally. First, improving the texturing subsystem via onchip caching, tiling, and multi-lane sampling can reduce the memory bottleneck and increase
+throughput. Second, extending the image-formation model beyond keyframe texture projection (e.g., lightweight reflectance-aware terms and occlusion handling) would allow
+evaluation in more challenging non-Lambertian scenarios. Third, scaling the optimization to larger parameter blocks (e.g., joint pose–geometry updates over larger meshes or
+multi-keyframe constraints) will further test the benefits of on-device normal-equation
+accumulation. Finally, direct board-level power measurements and workload-normalized
+CPU/GPU energy comparisons remain important future work. The present paper reports
+post-implementation on-chip power estimates, which support the low-power embedded
+deployment claim but do not replace physical board-level energy measurements. In addition, the timestamped estimated trajectory should be retained and released with future
+benchmark runs so that standard TUM ATE and RPE metrics can be reported directly.
+Author Contributions: Conceptualization, Methodology, Writing, review and editing: E.T. and C.V.S.;
+Investigation, Software, Formal analysis, Visualization: E.T.; Supervision, Project administration:
+C.V.S. All authors have read and agreed to the published version of the manuscript.
+Funding: This research was funded by the European Union’s Horizon 2020 research and innovation programme under the Marie Skłodowska-Curie COFUND action, through the Connect with
+Wallonia—Come 2 Wallonia (C2W) programme (Grant Agreement No. 101034383). The APC was
+funded by the C2W programme.
+Data Availability Statement: This study used the publicly available VGGSound and MSR-VTT
+datasets, whose sources are cited in the manuscript. No new datasets were generated. The implementation code and experimental results were maintained in a GitHub repository during the project.
+Conflicts of Interest: The authors declare no conflict of interest. The funders had no role in the design
+of the study; in the collection, analyses, or interpretation of data; in the writing of the manuscript; or
+in the decision to publish the results.
+References
+1.
+2.
+3.
+4.
+5.
+Kato, H.; Beker, D.; Morariu, M.; Ando, T.; Matsuoka, T.; Kehl, W.; Gaidon, A. Differentiable Rendering: A Survey. arXiv 2020,
+arXiv:2006.12057.
+Loper, M.M.; Black, M.J. OpenDR: An Approximate Differentiable Renderer. Proc. Eur. Conf. Comput. Vis. (ECCV) 2014, 8695,
+154–169. [CrossRef] [PubMed]
+Nimier-David, M.; Vicini, D.; Zeltner, T.; Jakob, W. Mitsuba 2: A Retargetable Forward and Inverse Renderer. ACM Trans. Graph.
+2019, 38. [CrossRef]
+Laine, S.; Hellsten, J.; Karras, T.; Seol, Y.; Lehtinen, J.; Aila, T. Modular Primitives for High-Performance Differentiable Rendering.
+arXiv 2020, arXiv:2011.03277.
+Kato, H.; Ushiku, Y.; Harada, T. Neural 3D Mesh Renderer. In Proceedings of the IEEE/CVF Conference on Computer Vision and
+Pattern Recognition (CVPR), Salt Lake City, UT, USA, 18–22 June 2018. [CrossRef]
+https://doi.org/10.3390/chips5040038
+Chips 2026, 5, 38
+6.
+7.
+8.
+9.
+10.
+11.
+12.
+13.
+14.
+15.
+16.
+17.
+18.
+19.
+20.
+21.
+22.
+23.
+24.
+25 of 25
+Liu, S.; Li, T.; Chen, W.; Li, H. Soft Rasterizer: A Differentiable Renderer for Image-based 3D Reasoning. In Proceedings of
+the IEEE/CVF International Conference on Computer Vision (ICCV), Seoul, Republic of Korea, 29 October–1 November 2019.
+[CrossRef]
+Chen, W.; Gao, J.; Ling, H.; Smith, E.J.; Lehtinen, J.; Jacobson, A.; Fidler, S. Learning to Predict 3D Objects with an Interpolationbased Differentiable Renderer. Adv. Neural Inf. Process. Syst. (NeurIPS) 2019, arXiv:1908.01210. [CrossRef]
+Engel, J.; Koltun, V.; Cremers, D. Direct Sparse Odometry. IEEE Trans. Pattern Anal. Mach. Intell. 2018, 40, 611–625. [CrossRef]
+[PubMed]
+Newcombe, R.A.; Lovegrove, S.J.; Davison, A.J. DTAM: Dense Tracking and Mapping in Real-Time. In Proceedings of the IEEE
+International Conference on Computer Vision (ICCV), Barcelona, Spain, 6–13 November 2011. [CrossRef]
+Engel, J.; Schöps, T.; Cremers, D. LSD-SLAM: Large-Scale Direct Monocular SLAM. In Proceedings of the European Conference on
+Computer Vision (ECCV), Zurich, Switzerland, 6–12 September 2014; pp. 834–849. [CrossRef]
+NVlabs. “nvdiffrast: NVIDIA Differentiable Rasterizer”. GitHub Repository. 2020. Available online: https://github.com/NVlabs/
+nvdiffrast (accessed on 11 February 2026).
+Ravi, N.; Reizenstein, J.; Novotny, D.; Gordon, T.; Lin, W.-Y.; Lo, J.; Johnson, J.; Gkioxari, G. Accelerating 3D Deep Learning with
+PyTorch3D. arXiv 2020, arXiv:2007.08501.
+Lucas, B.D.; Kanade, T. An Iterative Image Registration Technique with an Application to Stereo Vision. In Proceedings of the
+DARPA Image Understanding Workshop, Washington, DC, USA, 21–23 August 1981.
+Baker, S.; Matthews, I. Lucas-Kanade 20 Years On: A Unifying Framework. Int. J. Comput. Vis. 2004, 56, 221–255. [CrossRef]
+Mur-Artal, R.; Montiel, J.M.M.; Tardós, J.D. ORB-SLAM: A Versatile and Accurate Monocular SLAM System. IEEE Trans. Robot.
+2015, 31, 1147–1163. [CrossRef]
+Mur-Artal, R.; Tardós, J.D. ORB-SLAM2: An Open-Source SLAM System for Monocular, Stereo, and RGB-D Cameras. IEEE Trans.
+Robot. 2017, 33, 1255–1262. [CrossRef]
+Campos, C.; Elvira, R.; Gómez Rodríguez, J.J.; Montiel, J.M.M.; Tardós, J.D. ORB-SLAM3: An Accurate Open-Source Library for
+Visual, Visual-Inertial and Multi-Map SLAM. IEEE Trans. Robot. 2021, 37, 1874–1890. [CrossRef]
+Mildenhall, B.; Srinivasan, P.P.; Tancik, M.; Barron, J.T.; Ramamoorthi, R.; Ng, R. NeRF: Representing Scenes as Neural Radiance
+Fields for View Synthesis. In Proceedings of the European Conference on Computer Vision (ECCV), Glasgow, UK, 23–28
+August 2020. [CrossRef]
+Sucar, E.; Liu, S.; Ortiz, J.; Davison, A.J. IMAP: Implicit Mapping and Positioning in Real-Time. In Proceedings of the IEEE/CVF
+International Conference on Computer Vision (ICCV), Online, 11–17 October 2021.. [CrossRef]
+Zhu, H.; Peng, S.; Larsson, V.; Xu, W.; Bao, H.; Bao, G. NICE-SLAM: Neural Implicit Scalable Encoding for SLAM. In Proceedings
+of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR), New Orleans, LA, USA, 18–24 June 2022.
+Wang, J.; Lu, Y.; Zhang, J.; Wu, Z.; Tan, R.T.; Tenenbaum, J.B. Co-SLAM: Joint Coordinate and Sparse Parametric Encoding for
+Neural Real-Time SLAM. In Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR),
+Vancouver, BC, Canada, 18–22 June 2023.
+Kerbl, B.; Kopanas, G.; Leimkühler, T.; Drettakis, G. 3D Gaussian Splatting for Real-Time Radiance Field Rendering. ACM Trans.
+Graph. 2023, 42, 4. [CrossRef]
+Qin, S.; Liu, Q.; Yu, B.; Liu, S. PI-BA: Bundle Adjustment Acceleration on Embedded FPGAs with Co-observation Optimization. In
+Proceedings of the IEEE 27th Annual International Symposium on Field-Programmable Custom Computing Machines (FCCM),
+San Diego, CA, USA, 28 April–1 May 2019; pp. 100–108.
+Sturm, J.; Engelhard, N.; Endres, F.; Burgard, W.; Cremers, D. A Benchmark for the Evaluation of RGB-D SLAM Systems. In
+Proceedings of the IEEE/RSJ International Conference on Intelligent Robots and Systems (IROS), Algarve, Portugal, 7–12 October
+2012; pp. 573–580.
+Disclaimer/Publisher’s Note: The statements, opinions and data contained in all publications are solely those of the individual
+author(s) and contributor(s) and not of MDPI and/or the editor(s). MDPI and/or the editor(s) disclaim responsibility for any injury
+to people or property resulting from any ideas, methods, instructions or products referred to in the content.
+https://doi.org/10.3390/chips5040038

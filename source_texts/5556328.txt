@@ -1,0 +1,672 @@
+Pure-Rust HDF5 reader, writer and in-place editor, with WebAssembly and MATLAB v7.3 support. - Add ZFP compression filter (f32/f64/i32/i64 × 1D–4D) by stephenberry · Pull Request #3 · CramBL/hdf5-pure
+
+Add ZFP compression filter (f32/f64/i32/i64 × 1D–4D) by stephenberry · Pull Request #3 · CramBL/hdf5-pure · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+stephenberry
+commented
+Apr 23, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Collaborator
+Summary
+Rebuild of PR #1 as a clean, interoperable ZFP filter. Byte-for-byte compatible with the reference H5Z-ZFP plugin (HDF5 filter ID 32013): files this library writes are readable by h5py + hdf5plugin, and files those tools produce are readable by us.
+Scope: f32, f64, i32, i64 × 1D/2D/3D/4D × fixed-rate mode. Gated behind a new optional zfp Cargo feature so default and WASM builds pay nothing.
+Commit series (reviewable independently)
+Scaffold the zfp feature flag and import pr/1's 1D f32 codec.
+Add tests/fixtures/zfp/ — 39 reference blobs produced by h5py + H5Z-ZFP — and tests/zfp_crosscheck.rs that asserts byte-equal encode and within-tolerance decode against every fixture.
+Port encode_few_ints / decode_few_ints from LLNL/zfp, fix six bit-format bugs in pr/1's codec (exponent header, quantize scale, partial-block padding, bit-writer masking, output truncation, recursive vs iterative group test), and add f64/i32/i64 via macros.
+Thread ChunkContext (chunk dims + element type) through compress_chunk / decompress_chunk and all their callers; add end-to-end write→read roundtrip tests.
+Extend to 2D/3D/4D: permutation tables PERM_2/3/4, multi-axis lifting, encode_many_ints for 4D's 256-coefficient blocks.
+Emit H5Z-ZFP-compatible cd_values (magic + meta + mode bit stream) so files this library writes interoperate with h5py; DatasetBuilder::with_zfp documentation and validation.
+Review follow-ups
+Subsequent commits address review feedback without changing bitstream or public scope: typed FormatError returns in place of panics at the codec boundary, length/rate validation on public entry points, collapse of eight per-scalar re-exports into one dispatched zfp::compress / zfp::decompress, ChunkContext plumbed end-to-end instead of (dims, size, type) triples, and a codec perf pass (BitWriter preallocation + specialized write_bit, row bounds-check hoist in 3D extract/store, full-block fast path for 3D/4D). Byte-for-byte crosscheck against the reference H5Z-ZFP plugin continues to pass.
+Test plan
+cargo test --lib: 370 pass
+cargo test --lib --features zfp: 394 pass
+cargo test --test zfp_crosscheck --features zfp: 39/39 fixtures byte-equal against reference
+cargo test --test zfp_roundtrip --features zfp: 12 pass (f32/f64/i32/i64 in 1D/2D/3D/4D)
+cargo test --test write_read_roundtrip: 28 pass (no regressions)
+cargo test --test hdf5_crosscheck: 43 pass (no regressions)
+cargo check matrix: default, --features zfp, wasm no-default, wasm + zfp — all green
+Interop verified: files we write are read by h5py + hdf5plugin; files those tools write are read by us (max error 0 on a rate-16 ramp)
+Regenerate fixtures via tests/fixtures/zfp/regen.py if needed. The .venv used by that script is gitignored; the committed .bin fixtures are self-contained test inputs.
+Notes on pr/1
+This PR supersedes #1. It keeps Xavier Bestel's ZFP codec idea and initial f32 implementation as a starting point, but the codec was largely rewritten against the LLNL/zfp C reference to get byte-level interop, extended to cover all four supported scalar types and all four rank tiers, and wired into the filter pipeline with proper type/dimension threading. Unrelated formatting churn from #1 is not carried over.
+stephenberry
+added 18 commits
+April 22, 2026 16:36
+Scaffold zfp feature flag and 1D f32 codec
+…
+9830e52
+```
+Imports Xavier Bestel's pure-Rust ZFP codec from PR #1 as a starting
+reference and properly gates it behind a `zfp` Cargo feature that was
+previously declared but dead. The codec, the `FILTER_ZFP` filter ID
+constant, the filter-pipeline branches, the `ChunkOptions.zfp_rate`
+field, and the `with_zfp` builder method are all now `#[cfg(feature =
+"zfp")]` so the default and WASM builds pay no cost.
+
+Replaces `f64::powi` with a pure bit-manip `pow2_f64` so the codec
+works under `no_std`.
+
+This commit is bit-format-unverified — the codec is 1D f32 only and
+has not been crosschecked against the reference H5Z-ZFP plugin.
+Subsequent commits will add crosscheck infrastructure, parameterize
+over types, and extend to N-D.
+```
+Add ZFP crosscheck fixtures and harness
+…
+24230bd
+```
+tests/fixtures/zfp/regen.py generates 38 reference fixtures via h5py +
+the real H5Z-ZFP plugin: f32, f64, i32, i64 × 1D/2D/3D/4D × rates, with
+edge cases (all-zeros, mixed signs, partial blocks, non-multiple-of-4
+axes). Each fixture commits the raw values, the reference compressed
+chunk bytes, and the observed cd_values.
+
+tests/zfp_crosscheck.rs iterates the manifest and exercises both the
+decode path (reference bytes -> our codec -> values, compared within
+rate-dependent tolerance) and the encode path (raw values -> our codec
+-> bytes, byte-equal against reference). A support-gate function
+currently admits only f32 1D; Step 3 widens it as the codec is
+parameterized, Step 5 widens it to N-D.
+
+The test is marked #[ignore] for this commit because the pr/1 codec's
+bit format has not been crosschecked against the reference and is
+known to diverge — fixing that is Step 3.
+
+The .venv at tests/fixtures/zfp/.venv is a developer tool for
+regenerating fixtures and is gitignored; the committed .bin files are
+self-contained test inputs.
+```
+Make 1D codec byte-exact against reference; add f64/i32/i64
+…
+b51a17a
+```
+Six fixes needed to match the reference LLNL/zfp bitstream — verified
+against all 18 of tests/fixtures/zfp/*.{raw,compressed}.bin fixtures
+(covering f32, f64, i32, i64 at rates 8/16/24/32/64 with edge cases:
+all-zeros, mixed signs, partial blocks, varied magnitudes):
+
+1. Exponent header is `emax + EBIAS` (frexp convention), not the raw
+   IEEE biased exponent. `fwd_cast_*` now stores `ieee_max + 1` and
+   the encoder writes it directly.
+2. Scale factor is `2^(30 - emax_frexp)` (matches `quantize`) — the
+   prior code used a factor of 2 too large.
+3. Bit-plane encoder ported directly from `encode_few_ints` /
+   `decode_few_ints` in `src/template/{encode,decode}.c`. The prior
+   recursive implementation diverged on some inputs even though
+   short traces agreed.
+4. Partial-block padding uses the reference `pad_block`
+   fall-through cascade (reflect `p[0]`), not zero-pad.
+5. `BitWriter::write(n, value)` masked bits above `n` to keep packed
+   bit-plane registers from contaminating later stream positions.
+   This was the non-obvious bug behind the `[100, -50.5, 42, 80]`
+   block diverging.
+6. `compress_*` truncates the output to `ceil(total_bits / 8)` so
+   the length matches the H5Z-ZFP chunk byte count for non-word-
+   aligned rates.
+
+Widens to f64, i32, i64 via a macro-generated layer:
+`impl_lift!`, `impl_few_ints!`, `impl_pad_partial!`, and
+`impl_int_block_codec!` generate per-type variants. Float paths add
+`fwd_cast_f64` / `inv_cast_f64` (EBIAS=1023, EBITS=11, `pow2_f64_wide`
+to span the wider exponent range). Integer paths skip the block-float
+cast and go straight to lift+negabinary+bit-plane.
+
+Public API: `compress_f64` / `decompress_f64`, `compress_i32` /
+`decompress_i32`, `compress_i64` / `decompress_i64` alongside the
+existing f32 pair. `zfp_crosscheck.rs` dispatches per-dtype and
+accepts loose decode tolerances for integers (ZFP's integer mode at
+low rates is intrinsically lossy — encode-byte-match is the real
+interop gate).
+```
+Thread chunk dims and element type through the filter pipeline
+…
+25cd69c
+```
+Introduces `ChunkContext` and widens `compress_chunk` / `decompress_chunk`
+to accept it instead of bare `(chunk_size, element_size)`. The context
+carries `chunk_dims`, `element_size`, `chunk_total_bytes`, and a
+`Option<ZfpElementType>` for type-aware filters like ZFP.
+
+`ChunkOptions` gains a `zfp_element_type` field, populated by
+`DatasetBuilder::with_{f32,f64,i32,i64}_data` so the write path knows
+which scalar variant to call. The read path derives it from the
+dataset's `Datatype` via a new `filters::zfp_element_type_from_datatype`
+helper. A `ZfpElementTypeWhenEnabled` alias keeps the public struct
+shape stable across `--features zfp` / no-feature builds (resolves to
+`Infallible` when ZFP is off).
+
+Plumbing updated in `chunked_write::build_chunked_data_at_ext`,
+`chunked_read::{decompress_all_chunks,read_chunked_data_*}`, and
+`parallel_read::decompress_chunks_{lane_partitioned,parallel,sequential}`.
+The ZFP filter branches stay 1D-only for this commit and return a clear
+error for higher ranks — Step 5 will add N-D dispatch.
+
+End-to-end roundtrip tests (`tests/zfp_roundtrip.rs`) write an HDF5
+file with ZFP for each of f32, f64, i32, read it back through the full
+reader stack, and verify values match within rate-appropriate tolerance.
+```
+Extend ZFP codec to 2D, 3D, 4D
+…
+796769c
+```
+All 39 reference fixtures in tests/fixtures/zfp now match byte-for-byte:
+4 types × 4 rank tiers (1D / 2D / 3D / 4D) × rates × edge cases. End-to-
+end writer/reader roundtrips pass for 2D, 3D, and 4D datasets.
+
+New infrastructure:
+
+* Permutation tables `PERM_2`, `PERM_3`, `PERM_4` imported from
+  `src/template/codec{2,3,4}.c` — the Morton-like coefficient traversal
+  order the reference uses after the lifting transform.
+* Multi-axis lift `fwd_xform_{i32,i64}_{2,3,4}d` / `inv_xform_*`: apply
+  the 4-point `fwd_lift` along each axis in turn with strides (1, 4,
+  16, 64). Generated via `impl_nd_xform!` macro so i32 and i64 share
+  the source.
+* `encode_many_ints` / `decode_many_ints` ports for `size > 64`
+  (needed by 4D's 256-coefficient blocks). Same algorithm as the
+  `few` variant but the bit plane can't be packed into one u64, so
+  the encoder iterates `data[i] >> k` directly and tracks the
+  remaining-one-bit count in `c`.
+* `impl_float_block_nd!` and `impl_int_block_nd!` macros generate per-
+  (type, rank) block encoders/decoders that compose the cast (float
+  only), xform, PERM reorder + negabinary, and bit-plane encoder.
+  Twelve (type × rank) combinations instantiated.
+* `impl_pad_strided!` generates strided-stride partial-block padders
+  per scalar type (reference `pad_block` applied along arbitrary
+  axes of the N-D block).
+
+Public API change:
+
+`compress_{f32,f64,i32,i64}(data, dims, rate)` and the matching
+`decompress_*` now take `dims: &[usize]` and dispatch 1D–4D by
+`dims.len()`. Ranks outside 1–4 return `FilterError`. Each type's
+functions live in a private `codec_{type}` module (generated by
+`impl_codec!`) with `pub use` re-exports.
+
+Filter pipeline: `filters::zfp_{compress,decompress}` now pass the
+chunk dims through to the codec instead of erroring on rank > 1.
+
+Crosscheck `is_supported` widens to accept 2D–4D. Roundtrip test
+suite adds 2D f32, 3D f64, and 4D f32 cases that write an HDF5 file
+with ZFP and read it back end-to-end.
+```
+Produce H5Z-ZFP-compatible cd_values; docs + dtype validation
+…
+aa622eb
+```
+The write path now emits ZFP `cd_values` in exactly the layout the
+reference LLNL H5Z-ZFP plugin produces in its `set_local` callback,
+so files this library writes are readable by h5py + hdf5plugin and
+vice versa. Verified both directions end-to-end.
+
+Layout (per `H5Zzfp.c` in LLNL/H5Z-ZFP):
+
+* `cd_values[0]` : version word
+  `(ZFP_VERSION_NO<<16) | (ZFP_CODEC<<12) | H5Z_FILTER_ZFP_VERSION_NO`
+* `cd_values[1..]` : ZFP native header serialized as a little-endian
+  bit stream (32 magic + 52 meta + 12/64 mode bits):
+  - magic: 'z','f','p',codec (LSB-first bytes)
+  - meta: `zfp_field_metadata` encoding — low 2 bits type-1, next 2
+    rank-1, then per-axis size-1 packed into 48 bits (12/16/24/48
+    per axis for rank 4/3/2/1)
+  - mode: 12-bit `maxbits-1` for maxbits ≤ 2048 (short form), else
+    a 64-bit encoding of (minbits, maxbits, maxprec, minexp) with a
+    0xFFF sentinel in the low 12 bits (long form — needed by 4D at
+    higher rates).
+
+`zfp_cd_values_rate` now takes `(rate, element_type, chunk_dims)` and
+builds the header. `zfp_filter_meta_from_cd_values` parses it back
+into `(element_type, dims, rate)`; `zfp_rate_from_cd_values` is a
+thin wrapper kept for the filter-pipeline read path.
+
+`ChunkOptions::build_pipeline` widens to take `chunk_dims: &[u64]`
+so it can construct valid ZFP cd_values. When `zfp_rate` is set but
+no supported scalar data setter has been called,
+`build_pipeline` now panics with a clear message instead of
+silently defaulting to f32.
+
+`DatasetBuilder::with_zfp` doc comment explains the supported slice
+(f32/f64/i32/i64 × 1D–4D) and the builder-order requirement.
+
+A new test `cd_values_matches_reference_fixture` asserts our output
+matches `[0x10105111, 0x0570667a, 0x000000f2, 0x03f00000]` — the
+exact cd_values the real H5Z-ZFP plugin produced for an f32 1D
+16-value rate-16 fixture.
+
+README gains a ZFP section describing the supported slice and the
+crosscheck guarantee; Cargo features table lists the `zfp` feature.
+```
+Return FormatError instead of panicking on invalid ZFP config
+…
+ce52e59
+```
+ChunkOptions::build_pipeline and zfp_cd_values_rate previously panicked
+via .expect() and assert! when reached with a non-scalar data setter or
+a chunk rank outside 1..=4. Both sit on user-reachable write paths, and
+with_zfp's doc already promised an error — code and doc now agree.
+
+Adds FormatError::UnsupportedZfp(String); build_pipeline returns
+Result<Option<FilterPipeline>, FormatError>; zfp_cd_values_rate returns
+Result<Vec<u32>, FormatError>. Callers in build_chunked_data_at_ext
+propagate with ?. End-to-end tests cover with_u8_data + with_zfp and
+5D chunks + with_zfp — both surface Error::Format(UnsupportedZfp).
+```
+Validate data length and rate in public ZFP compress/decompress
+…
+3d0f244
+```
+The pub compress_f32/f64/i32/i64 functions previously indexed `data`
+with `data[off..off + $esz]` without checking that `data.len()` matches
+`dims.product() * $esz`, so a short buffer panicked via slice-index.
+And `rate` had no bound — a huge value (e.g. 1e20) saturated
+`(rate * block_size) as usize` to usize::MAX, overflowing subsequent
+arithmetic and growing the BitWriter's internal Vec<u64> toward OOM.
+
+Both are now guarded at the top of the compress/decompress dispatchers
+generated by impl_codec!. compress rejects a mismatched data length,
+and both compress and decompress reject NaN/infinite/non-positive
+rates and rates above the scalar bit width. Failures return
+FormatError::FilterError. Unit tests cover short/long buffers, NaN,
+infinity, zero, negative, above-scalar-width, and the inclusive
+boundary (rate=32 for f32 / rate=64 for f64).
+```
+Derive ZFP scalar type from datatype instead of caching in ChunkOptions
+…
+53ec847
+```
+Previously every typed data setter (with_f32_data, with_f64_data,
+with_i32_data, with_i64_data) had a side effect of writing
+chunk_options.zfp_element_type alongside datatype. That made the
+setters two-job and created two sources of truth — a call sequence
+like `with_f32_data(...).with_dtype(make_i32_type())` would leave
+datatype disagreeing with the cached ZFP scalar type.
+
+Drop the zfp_element_type field from ChunkOptions. Add a parameter
+threaded through build_pipeline, build_chunked_data_at, and
+build_chunked_data_at_ext — at the finalize call site in file_writer,
+derive it from the dataset's datatype via the already-existing
+zfp_element_type_from_datatype helper. Datatype is now the single
+source of truth.
+
+New regression test `zfp_dtype_is_sole_source_of_truth` writes raw
+bytes via with_u8_data, overrides the dtype to f32, enables ZFP, and
+verifies roundtrip — a path that errored under the old code because
+with_u8_data never populated zfp_element_type.
+```
+Drop dead chunk_total_bytes field from ChunkContext
+…
+c63b4a6
+```
+The field was threaded through every chunk read/write call site
+(chunked_read, chunked_write, parallel_read) and stored in every
+ChunkContext, but no filter implementation in filters.rs ever read it.
+It's a vestige of the earlier _chunk_size parameter that was also
+unused. Since this PR already reshaped the signature, now is the time
+to drop it.
+
+Removes the field from ChunkContext, drops it from ChunkContext::basic,
+the public decompress_all_chunks_with_stats entry point, and the
+parallel_read decompress_chunks_{lane_partitioned,parallel,sequential}
+functions. Callers that computed the value only to pass it through
+(the three `let chunk_total_elements / chunk_total_bytes` sites in
+chunked_read and the one in chunked_write) are deleted outright.
+```
+Address review nits: docs, unreachable, and extra roundtrip coverage
+…
+30d71a2
+```
+* Drop plan-step comments ("Step 6 wires...", "Step 5 will add it")
+  that were useful during development but are noise for future
+  readers. Leaves the algorithmic "step 1/2/3" comments inside
+  encode/decode routines — those document the algorithm structure.
+* zfp_meta_for's `_ => {}` rank arm is now genuinely unreachable —
+  zfp_cd_values_rate validates rank 1..=4 before calling. Switch to
+  unreachable!() so the invariant fails loudly if ever broken.
+* Fix "finalize" wording in with_zfp docstring — the builder methods
+  are finish() / write(), not finalize.
+* Add three roundtrip tests: zfp_i64_roundtrip_rate64 (i64 path was
+  previously only covered by crosscheck fixtures);
+  zfp_f32_partial_chunk_1d (shape [13] exercises partial-last-block
+  handling end-to-end); zfp_f64_partial_chunk_2d (shape [5, 7] covers
+  the full matrix of x/y partial cases — full, partial-x,
+  partial-y, partial-xy).
+```
+Document ZFP NaN/Inf behavior; gate matlab_fixtures example on serde
+…
+e6acdb1
+```
+* Add a NaN/Inf note to the src/zfp.rs module docstring. ZFP's
+  fixed-rate block-floating-point cast reads frexp exponents, which
+  aren't meaningful for non-finite inputs; the reference codec also
+  leaves this unspecified. Our output is bit-identical to the
+  reference's but decoded values are undefined.
+* Declare `required-features = ["serde"]` for the matlab_fixtures
+  example in Cargo.toml. It already says `--features serde` in its
+  docstring; this makes cargo skip it entirely when serde isn't
+  enabled, so `cargo test --features zfp` stops surfacing an
+  `unresolved imports hdf5_pure::mat` error as a confusing pre-req.
+```
+Collapse per-scalar ZFP compress/decompress into one dispatched API
+…
+8878f4c
+```
+The codec module previously exported eight per-scalar functions
+(compress_f32 / compress_f64 / compress_i32 / compress_i64 plus the
+decompress twins). Every caller — filters.rs and the zfp_crosscheck
+test — then re-ran a four-arm match on ZfpElementType, duplicating
+dispatch that the impl_codec! macro already codegens internally.
+
+Expose `zfp::compress` / `zfp::decompress` taking a trailing
+`ZfpElementType`, and route the two filter-pipeline callers and the
+crosscheck harness through them. The macro-generated `codec_*` modules
+stay as pub(crate) implementation detail.
+```
+Trim per-chunk overhead in the filter pipeline
+…
+2ca6bd2
+```
+Three small wins on the hot read/write path, none touching the codec:
+
+- `compress_chunk` / `decompress_chunk` no longer do a leading
+  `to_vec()` of the raw chunk. The first filter produces an owned Vec
+  anyway, so we thread a borrow through until then. Saves one heap
+  alloc and one memcpy of the chunk bytes per call.
+
+- `zfp_compress` / `zfp_decompress` stage chunk dims into a fixed
+  `[usize; 4]` stack buffer instead of allocating `Vec<usize>` every
+  call. Rank is already bounded to ≤ 4.
+
+- `zfp_rate_from_cd_values` now reads bits directly from the `&[u32]`
+  cd_values slice. Previously it called the full-meta parser, which
+  allocated a `Vec<u8>` for the bit stream and a `Vec<u64>` for dims
+  just to hand back a single `f64`. With N chunks on a pipeline that
+  includes ZFP, that was 2N small allocs of pure overhead.
+
+Regression tests for the new rate parser check: cross-agreement with
+the full-meta parser across all ranks × scalar types, a fixed h5py
+fixture, short/truncated input, and corrupted magic.
+```
+Plumb ChunkContext end-to-end instead of parallel (dims, size, type) …
+…
+1ea9509
+```
+…args
+
+The chunked read and write entry points used to pass `chunk_dims`,
+`element_size`, and `element_type` as three separate parameters through
+several layers of functions, then reassemble them into a `ChunkContext`
+inside the innermost filter call. That invited the two fields to drift
+out of sync across callers, and the `Option<element_type>` turned a
+missing value into a runtime `FilterError` for something the dataset's
+`Datatype` can tell you statically.
+
+Add `ChunkContext::from_datatype(chunk_dims, dt)` that derives both
+`element_size` (via `Datatype::type_size`) and `element_type` (via
+`zfp_element_type_from_datatype`) from one source. Update the
+read/write entry points in `file_writer.rs` and `chunked_read.rs` to
+build the ctx once and pass it down.
+
+Affected signatures (all pre-1.0, on the feat/zfp PR branch):
+
+- `build_chunked_data_at` / `build_chunked_data_at_ext` (chunked_write.rs):
+  drop `chunk_dims`, `element_size`, and `zfp_element_type` args,
+  take `ctx: ChunkContext<'_>` instead.
+
+- `decompress_all_chunks` / `decompress_all_chunks_with_stats`
+  (chunked_read.rs): same.
+
+- `decompress_chunks_lane_partitioned`,
+  `decompress_chunks_parallel`,
+  `decompress_chunks_sequential` (parallel_read.rs): same.
+
+Net: five function signatures drop three parameters, callers do the
+derivation in one place, and the two ZFP-relevant fields can no longer
+disagree within a single read or write.
+```
+Hoist row bounds checks out of 3D ZFP extract/store loops
+…
+f6f0d5e
+```
+Measured ~23% faster on 3D f32 extraction (0.406 → 0.311 ns/scalar in
+microbench; 3D f64 ~8% faster). The previous innermost x loop indexed
+`data[...]` per scalar, which LLVM could not hoist across three levels
+of nesting. Pre-slicing the row once per (z, y) gives the compiler a
+bounded slice to inline loads from.
+
+Scope is intentionally narrow: 2D blocks (16 scalars) are already
+fully unrolled by LLVM with paired loads — no measurable change there
+— and 4D is memory-bound at practical sizes. Only the 3D path is
+rewritten. No new dependency; the speedup is from loop reshape, not
+from `bytemuck` or `pod_read_unaligned` (those were benchmarked and
+rejected: per-element unaligned reads were actually slightly slower,
+and bytemuck's bulk-row form is not faster than stdlib try_into +
+from_le_bytes on a pre-sliced row).
+
+Byte-for-byte crosscheck against the reference H5Z-ZFP plugin
+fixtures still passes — no behavior change.
+```
+Preallocate BitWriter buffer and specialize write_bit
+…
+69fe0f3
+```
+Two small bit-stream tweaks that shave ~1–2% off ZFP compress across
+all four rank dimensions. Neither changes any codec algorithm:
+
+1. `BitWriter::with_capacity(bytes)`: each `compress_Nd` knows
+   `total_bits` up front (already computed for the output truncate
+   one line later), so we can size `buf` at construction and avoid
+   log₂(N) amortized-growth reallocations per chunk.
+
+2. `write_bit` gets a specialized body instead of routing through
+   `write(1, u64::from(bit))`. The routed version does a mask-setup
+   and full-`bits >= 64` branch that are unnecessary when exactly one
+   bit is being written. The unary run-length encoder in
+   `encode_few_ints` / `encode_many_ints` is the hottest consumer.
+
+Declined the reviewer's larger suggestion (restructure the unary
+encoder to accumulate into a staging u64 and flush with one
+`write(n, …)`) — the encoder's control flow mirrors the reference
+ZFP C implementation, divergence risks silent miscompression under
+the byte-for-byte crosscheck, and the specialized `write_bit` gets
+most of the win with zero algorithmic change.
+
+Microbench (zfp::compress, min of 7 reps × 200 iters, best of 3 runs):
+
+  shape                    before       after    Δ
+  compress 2D 256×256      868490   →  853179   -1.8%
+  compress 3D 64³       2,667,035   →  2,614,934 -1.9%
+  compress 3D f64 64³   4,649,983   →  4,602,948 -1.0%
+  compress 4D 16⁴          503689   →  492451   -2.2%
+
+Decompress paths don't touch BitWriter — numbers there are within
+noise, as expected.
+
+Byte-for-byte crosscheck against the reference H5Z-ZFP plugin
+fixtures still passes.
+```
+Split ZFP 3D/4D block loops into full-block fast path
+…
+4f51e8b
+```
+For 3D and 4D blocks where every axis is exactly 4, skip the per-axis
+pad_s dispatches (48 for 3D, 256 for 4D) and use compile-time-known
+loop bounds so LLVM can fully unroll the extract/store. The partial
+path is preserved byte-identical for edge blocks where chunk dims
+aren't multiples of 4.
+
+Measured on a 200-iter best-of-7 bench (ns/iter, compiled --release
+with LTO):
+
+                compress          decompress
+              before   after    before   after
+  3D f32    2,623,311 2,235,416  1,201,515 1,117,841   −14.8% / −7.0%
+  3D f64    4,654,608 4,323,167  2,043,898 1,995,203   −7.1% / −2.4%
+  4D f32      498,269   365,366    269,133   215,407   −26.7% / −20.0%
+
+4D sees the largest win because it picks up both the pad-skip and the
+row-bounds-check hoist that 3D already had from f6f0d5e. Byte-for-byte
+crosscheck against the reference H5Z-ZFP plugin still passes.
+```
+stephenberry
+commented
+Apr 23, 2026
+Copy link
+Copy Markdown
+Collaborator
+Author
+@bestouff, taking direction from your PR, I implemented this new PR for ZFP compression filters. This PR is better integrated with the library and supports more than just f32 and 1D. It supports integers and up to 4D. I'm going to be merging this and publishing it. Thanks for your help on this and for your PR!
+stephenberry
+merged commit 8805225
+into
+main
+Apr 23, 2026
+stephenberry
+mentioned this pull request
+Apr 23, 2026
+Add ZFP compression filter support
+#1
+Closed
+stephenberry
+deleted the
+feat/zfp
+branch
+June 16, 2026 11:21
+stephenberry
+added a commit
+that referenced
+this pull request
+Jun 17, 2026
+Reclaim storage only on last-hard-link delete (review fix)
+…
+0794ee2
+```
+Addresses the multi-agent review of this PR. The editor's delete freed a
+deleted object's blocks unconditionally, with no link-reference check, so
+deleting one of several hard links to an object returned still-live storage
+to the free list and corrupted the surviving link once the bytes were
+reused — silently, unreadable by this crate and the reference C library.
+The defect was pre-existing for contiguous datasets; reclaiming chunked
+storage (this PR) would have extended it to the chunked-index family.
+
+Fix: count every hard link in the pre-commit file (a whole-file walk over
+groups of any on-disk format via resolve_group_entries) and reclaim an
+object only when its incoming-link count is exactly 1 — i.e. the delete
+removes its last link. A multiply-linked object's storage is left in place
+(a safe leak the repack path still compacts); if the link graph cannot be
+walked in full, no deleted object is reclaimed. This fixes the corruption
+for contiguous datasets and prevents it for chunked ones.
+
+Defense in depth (review finding #2): de-duplicate deleted addresses (two
+delete paths that are hard links to one object) and sanitize the whole
+commit's free spans for mutual disjointness and in-bounds before they reach
+the free list, so an overlap can never double-free.
+
+Tests (review finding #3): a crosscheck proving a surviving hard link still
+reads (both readers) after its sibling link is deleted and the space churned;
+a delete-both-links-in-one-commit safety test; and the B-tree-v1 reclaim
+crosscheck now re-adds contiguous data into the freed holes so it observes
+reclaim instead of being blind to a silent leak.
+```
+stephenberry
+added a commit
+that referenced
+this pull request
+Jun 17, 2026
+Reclaim free space for chunked datasets on in-place delete (#86)
+…
+940a4b6
+```
+* Reclaim free space for chunked datasets on in-place delete (#77)
+
+Deleting a chunked dataset (or a group whose subtree contains one) now
+returns its chunk data blocks and chunk-index structure to the session
+free list, reused by later commits and truncated away when the freed run
+reaches end-of-file. Previously only contiguous datasets, group headers,
+and superseded headers were reclaimed, and chunked storage was left as
+dead bytes.
+
+Covers every chunk index this crate and the reference C library write:
+single-chunk, implicit, fixed array, extensible array, and the version 1
+B-tree of older/foreign files. The per-layout enumeration lives in
+chunked_read::collect_chunked_storage_spans (the single owner of chunk
+storage layout), backed by index-extent helpers in fixed_array,
+extensible_array, and chunked_read that share the writer's own size
+formulas. Reclaim stays conservative: an index it cannot enumerate
+exhaustively (a version 2 B-tree), or any computed span that falls
+outside the file or overlaps another, leaves the dataset's bytes in
+place rather than risk freeing a region still in use; variable-length
+global-heap data (whose collections can be shared between objects) is
+still never reclaimed. The result is read back faithfully by the
+reference C library.
+
+* Reclaim storage only on last-hard-link delete (review fix)
+
+Addresses the multi-agent review of this PR. The editor's delete freed a
+deleted object's blocks unconditionally, with no link-reference check, so
+deleting one of several hard links to an object returned still-live storage
+to the free list and corrupted the surviving link once the bytes were
+reused — silently, unreadable by this crate and the reference C library.
+The defect was pre-existing for contiguous datasets; reclaiming chunked
+storage (this PR) would have extended it to the chunked-index family.
+
+Fix: count every hard link in the pre-commit file (a whole-file walk over
+groups of any on-disk format via resolve_group_entries) and reclaim an
+object only when its incoming-link count is exactly 1 — i.e. the delete
+removes its last link. A multiply-linked object's storage is left in place
+(a safe leak the repack path still compacts); if the link graph cannot be
+walked in full, no deleted object is reclaimed. This fixes the corruption
+for contiguous datasets and prevents it for chunked ones.
+
+Defense in depth (review finding #2): de-duplicate deleted addresses (two
+delete paths that are hard links to one object) and sanitize the whole
+commit's free spans for mutual disjointness and in-bounds before they reach
+the free list, so an overlap can never double-free.
+
+Tests (review finding #3): a crosscheck proving a surviving hard link still
+reads (both readers) after its sibling link is deleted and the space churned;
+a delete-both-links-in-one-commit safety test; and the B-tree-v1 reclaim
+crosscheck now re-adds contiguous data into the freed holes so it observes
+reclaim instead of being blind to a silent leak.
+
+* Deduplicate undefined-address and EAIB-size helpers (review nits)
+
+Two pieces of copy-paste the review flagged (#12, #15):
+
+- `is_undefined_addr` (the all-0xFF address sentinel) was defined identically
+  in extensible_array.rs and fixed_array.rs, and as `is_undefined_address` in
+  vl_data.rs. Promote one `pub(crate)` copy to convert.rs (a no_std-safe
+  low-level home) and call it from all three.
+- The Extensible Array index-block size formula was hand-written in three
+  places: the bulk writer (build_extensible_array_at), the in-place editor's
+  reclaim walk (extensible_array_index_spans), and its unit test. Extract a
+  single `aeib_size` helper in chunked_write.rs (alongside eadb_size/aesb_size,
+  ungated so the core writer can use it) and call it from all three, so the
+  reclaim walk and the writer cannot disagree on the block's size.
+
+Pure refactor — no behavior change. Full suite, clippy --all-targets, fmt,
+and std + no_std builds all clean.
+```
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

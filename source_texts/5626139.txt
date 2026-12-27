@@ -1,0 +1,438 @@
+Renderistically - Simon Rodriguez
+
+A frame analysis of Hitman World of Assassination - 2026/10/09
+A frame analysis of Hitman World of Assassination
+Table of Contents
+Frame overview
+Detailed breakdown
+Preparation
+Texture streaming
+Projectors
+Environment interactions
+Computations at loading time
+Geometry
+Setup
+Opaque geometry
+Shadow maps
+Lighting
+Preparation for transparent objects
+Screen space ambient occlusion
+Screen space reflections
+Light selection and tile classification
+Deferred cascaded shadows
+Tiled deferred lighting
+Subsurface scattering
+Emissive objects
+Particle lighting
+Transparency and atmosphere
+Transparent and refractive objects
+Atmospheric fog
+Post-processing
+Antialiasing
+Exposure
+Bloom, glare and color grading
+User interface
+Additional effects
+Water
+Depth of field
+Instinct vision
+Sniper scope
+Planar reflections
+Picture in picture
+Conclusion
+Today, I want to take a look at the rendering of another game, or rather a series of games. Readers from my previous graphics analysis might have gathered that I really enjoy stealth games. The recent Hitman trilogy, released through the last decade by the danish studio IO Interactive, have been some of my all-time favorites. As a mysterious professional assassin, you are tasked with eliminating one or multiple targets in each level ; manipulative, corrupt or dangerous individuals evolving in the upper layers of society while serving an overarching machiavelian plot. I have found these games' mix of stealth and simulation in large sandbox levels to veer towards the puzzle genre. You achieve your contracts by learning how to navigate the maps and leverage all tools put at your disposal.
+The three games have been released in 2016, 2018 and 2021 respectively and are all based on the same in-house engine, Glacier 2. The studio took care of upgrading the engine for each release, while ensuring it remained optimized and retro-compatible. Notably, all levels of the trilogy have now been ported to the most recent game. Each map is a sprawling and labyrinthic environment, with highly detailed realistic spaces often filled with glitz and mirrors (literally), and populated by hundreds of non-playable characters. After spending dozens of hours in these levels I was really interested in investigating how the game handles the rendering of its worlds, crowds and materials, but also its approach to rendering many dynamic reflections, even on console.
+The view that started it all ; look at these beautifully sharp reflections
+In this analysis, we will try to understand how the game renders a frame from start to finish. I have found there are always interesting things to learn through these explorations: which techniques were used, how were they implemented and adjusted for the game specific needs,... We will first look at the general layout of a frame, before diving into each step. At the end, a few additional frames will provide us with additional details on specific parts of the engine. Before we dive in, a few notes:
+This analysis is done for learning purposes using frame capture tools such as Renderdoc, PIX or Nsight. This is not the main purpose of these fantastic debugging tools, and requires technical fiddling I will not detail here.
+Game content is usually under copyright; never reuse any data nor code you could find in these captures. Learning is fun, copying is not.
+The analysis below is a set of educated guesses. If some steps in the frame look weird or suboptimal, you can bet there is a very good reason why. We were not here during the production of this game, so we cannot know which constraints, hardware limitations, last minute fixes and other hardships the game developpers faced.
+Frame overview
+In this analysis, we will only care about rendering: how does the game display the levels and characters on screen, i.e. how are the data authored by the artists and designers combined with the current state of the game (including player interactions) to generate a final image. More specifically, we will describe what the game does on the graphics card at each frame, ideally 60 or even 120 times per second. On Windows, the game controls the GPU through the DirectX 12 programming interface[1].
+Being more recent than my previous frame analyses, the engine fully leverages modern techniques[2] : compute shaders are used abundantly, as is the ability to distribute GPU work on multiple processing queues. Different parts of the frame are assigned to these queues depending on the type of workload, maximizing GPU use. Dependencies between queues are expressed using fences, and I will try to point them out when used. The game also relies heavily on memory aliasing, which allows different sections of the frame to reuse a region of memory as storage for multiple resources ; this helps minimize memory consumption of intermediate results in the frame.
+Fortunately, the released game inserts debug markers in each frame[3], which were very helpful in understanding the overall frame structure. I have slightly reordered specfici steps to improve clarity in the explanation. The engine renders most objects to a geometry buffer (G-buffer), a set of textures storing the material parameters of the visible surfaces at each pixel. Lighting is applied as a postprocess on top, using a tiled deferred approach. Transparent objects and atmospheric effects are added afterwards, before a stack of post-processing filters helps bind the frame elements together.
+The main steps of a Hitman frame are as follow:
+Preparation
+Geometry
+Opaque objects (including crowds, vegetation, decals)
+Shadow maps
+Lighting
+Indirect illumination (ambient occlusion, reflections)
+Tiled deferred lighting
+Emissive objects
+Particles lighting
+Transparency
+Water
+Transparent objects
+Atmosphere
+Post-processing
+User interface
+In the next section we will focus on this view to examine each rendering step.
+The main view we will be looking at
+The view is in Mendoza, one of the later levels in the game, a large argentinian estate and vineyard where a fancy reception is taking place (along more discreet and less palatable activities).
+Despite my efforts, all interesting effects are not necessarily visible in that view ; I will introduce a few similar views along the way to illustrate certain intermediate steps. A specific section at the end will examine different points of view that exemplify water rendering, depth of field, instinct vision, scope view, mirror reflections and picture-in-picture overlays. Let's dive!
+Detailed breakdown
+Preparation
+Before any rendering for the player view takes place, the engine prepares data that will be used later during the frame. This mainly includes texture streaming and handling of character interactions with the environment. Extra steps that only involve static level data are also performed at this stage when loading the map.
+Texture streaming
+While playing, the engine keeps loading and unloading textures from the CPU memory to the video memory, depending on which objects are in the vicinity of the camera. This is done because all textures used in the level would not fit in memory at once. To avoid crowding the main GPU pipeline with these transfers, they are performed on a dedicated copy queue. For performance reasons, the transfer destination texture is not the same as the one used during rendering, and final mip-per-mip copies between the two are performed on the main graphics queue. As they are on different queues, synchronization between the upload and finalization steps is achieved using a shared fence which is signaled for each completed upload using an increasing value.
+Projectors
+Many levels feature screens and projectors that display images or videos. When dynamic, their appearance are copied at each frame to a shared texture array ; its mips are then updated with a blurred copy of the texture. This will later be used to apply the projectors lighting on rough surfaces. Here is an example taken from another view.
+Example of a projector texture being updated
+The texture is downscaled and blurred...
+...for each mip level...
+...etc. (We will see a lot of downscalings)
+The more complex video feeds are decoded from YUV textures, where chrominance channels are stored at half-resolution compared to the luma. This representation is commonly used for image and video codecs as it maps well to the human eye behavior. A shader converts the YUV frame to a regular RGB texture for use at the next frame.
+Luma Y channel for the next frame
+Chrominance U channel (note the lower resolution)
+Chrominance V channel (note the lower resolution)
+The decoded RGB frame
+Environment interactions
+Character interactions with the environment are simulated by marking a spot at the character location in a render texture, seen from a bird's eye view above the level. This texture will later be sampled by elements that need to be aware of the player location in their vicinity, mainly grass tufts that are walked on and water surfaces. The engine stores the corresponding displacement effects in a 512x512 map with two layers: one where the character is drawn as a soft circle leaving a trail behind, and one where 2D water ripples are drawn. Particle systems simulated on the CPU are used to create these shapes.
+The trail texture after rendering particles in it
+The ripples texture after rendering particles in it
+A more complex example will be shown when examining water rendering in a later section.
+Computations at loading time
+Each map can contain hundred of light sources, and one would expect a good portion of them to cast shadows. While some lights will update their shadows dynamically at each frame, many other are generated during level loading by rendering only static objects into a dedicated render texture. The results are cached in a shared shadow map atlas, and won't be ever updated afterwards.
+The static shadow map atlas generated at loading time ; each small square corresponds to a light
+There are also mentions of a Box reflection update pass which is never active in game: its role is probably to capture all the environment map probes placed in the level[4]. The Rendering 'Hitman' with DirectX 12 presentation mentions shooting these when loading the map, but I've never managed to capture it ; I suppose they are now baked ahead of time and shipped with the game (especially on consoles).
+Geometry
+Once preparation is complete, the bulk of the geometric rendering work is performed. The vast majority of level objects are opaque and are going to be rendered in a geometry buffer before being lit in a subsequent step.
+Setup
+But first, all transparent objects are rendered to a separate depth buffer, and output their normals in a R16G16 render texture. This pass treats them as opaque objects with depth testing, so for a given pixel only the closest transparent object is kept. The result appear to be unused in my captures (but might be used when raytracing is enabled, which would explain the early location in the frame).
+Transparent object depth texture
+Transparent object normals texture (uncleared before drawing, thus the mess in empty regions)
+Still before drawing any object, whenever small vegetation such as grass is present, a compute shader pass takes care of placing and culling tufts around the camera. It outputs in a large buffer a set of transformation matrices for each instance of grass, and indirect draw call argument for each type.
+Opaque geometry
+The renderer uses a G-buffer with six render textures along with a depth and stencil texture. Instead of rendering lit objects directly, the engine outputs intermediate material parameters to these layers, which will be sampled back during the lighting stage. This minimizes wasted work on surfaces that would be overwritten by other objects in front of them, and allow for other optimizations.
+To minimize the overdraw even more, the engine renders extremely simplified geometry to the depth buffer[5] in a depth prepass. These occluder meshes are composed of simple quads and boxes representing the large bits of geometry in the level (buildings, terrain), and are rendered without a pixel shader for maximum performance. Reverse-Z is used to minimize depth fighting artifacts even for distant scenery. Some standard objects are also rendered in the Z-buffer, mostly vegetation. This last case requires a pixel shader to alpha test the leaves properly, but is worth it as trees can occlude large regions of the image.
+Rendering simple occluders in the depth buffer (mainly the floor)
+Rendering vegetation in the depth buffer
+Then, the G-buffer is filled. The engine re-renders the standard objects drawn in the prepass, using a Z-equal depth test. This way there is no need to perform alpha testing again, lowering the cost of rendering vegetation twice[6]. Other regular objects are then rendered. Most of them appear to have their input geometry normalized to a unit bounding box in order to store vertices in a more compressed format. The usual diffuse/normal/roughness textures are present; additionally the engine supports specular tint to create more complex shading effects. All are compressed using appropriate BCn formats: BC1 for diffuse, BC7 for packed specular tint and roughness, BC5 for normal maps.
+Wireframe for a chandelier
+Albedo and opacity texture for the chandelier
+Specular tint texture for the chandelier
+Roughness channel for the chandelier
+Normal map for the chandelier
+Each rasterized object outputs information to the G-buffer for lighting later on. The amount of per-pixel data is quite large and is stored with the following layout:
+* Albedo is stored as an 8-bit sRGB triplet in a texture. Its alpha channel stores a material type identifier.
+* Normals are stored on two channels in a 16-bit unorm texture.
+* Motion vectors are stored in a 16-bit float RG texture.
+* Another 8-bit sRGBA texture stores the specular tint in its RGB channels, and what appears to be a subsurface scattering intensity in the alpha channel.
+* Roughness is stored in the red channel of a third 8-bit RGBA texture, while the other channels are mostly unused. Green seems dedicated to baked ambient occlusion (AO), but in practice I never saw it used as the game relies on screen space AO instead. I could find no use for the blue and alpha channels in all my captures.
+* An optional 8-bit RGBA texture stores complex material parameters, which are only writen to while rendering hair.
+Depth buffer with most objects rendered
+The corresponding albedo texture
+The corresponding material identifier channel
+The corresponding normal texture
+The corresponding motion vectors
+The corresponding specular tint texture
+The corresponding subsurface scattering intensity channel
+The corresponding roughness texture
+The corresponding complex parameters texture
+On top of regular objects, many decals are rendered to add details to most surfaces. Decals are simple bits of geometry that are placed close to existing geometry and update the G-buffer without modifying the depth. They often use blending to mix their material parameters with the ones of the underlying object. In this example view captured nearby, water puddles[7] are applied at this stage, by darkening and smoothing the ground below.
+A Hitman level contains hundreds of non playable characters, each animated with skinning and possessing distinct faces and clothing. They are rendered to the G-buffer in two dedicated passes: one for the bodies and clothes, and the other for hair.
+Finally, the indirect draw calls for the scattered grass are executed and complete the opaque G-buffer. Each grass tuft can samples the environment interaction map from earlier to displace its vertices accordingly when a character gets close by.
+Depth buffer with all objects rendered (note the additional characters)
+The corresponding albedo texture
+The corresponding material identifier channel
+The corresponding normal texture
+The corresponding motion vectors
+The corresponding specular tint
+The corresponding subsurface scattering intensity
+The corresponding roughness
+The corresponding complex parameters
+Shadow maps
+At each frame, around eight shadow maps are rendered sequentially by drawing objects from the point of view of the selected lights in a dedicated depth render texture. Each result is copied into a large atlas containing all shadow maps for the level. With my current settings, this atlas is 14336x9216 pixels and stores 16-bit normalized depth values. The sun light is using cascaded shadow mapping with three levels to improve its accuracy. Each cascaded level uses a 2048x2048 pixels region of the atlas ; the same is true for a few important local lights, while most basic lights use 512x512 or 256x256 pixels regions. A fourth entirely static cascade level covering the whole game area is stored in a separate 4096x4096 pixels texture.
+Filling one of the cascaded shadow maps (flipped for clarity)...
+...progressively... (you can recognize the terrace)
+...done! (and the tents)
+Example of a local light shadow map (looking down at large wine tanks)
+The final atlas holding all shadow maps packed
+The static fourth cascaded shadow map (flipped for clarity)
+Lighting
+The next set of passes are dedicated to direct and indirect lighting effects, turning the G-buffer and associated data into a lit scene. Some of these steps are performed asynchronously on a separate compute queue, with fences ensuring they run after the G-buffer update and before the lighting evaluation proper. Their work can thus overlap with the geometry heavy work of the shadow maps rendering, maximizing the use of all GPU units.
+Preparation for transparent objects
+To determine which lights are having an effect on which objects, the engine needs to know the position of all visible items. This includes opaque objects, for which the depth buffer can be used, but also transparent objects, for which we have to determine a depth range. In other words, for a given pixel, the engine needs to determine the closest and furthest transparent surfaces ; any light whose region of effect intersects this range will have to be taken into account.
+Transparent objects are rendered to a two channels render texture, outputting their depth value z and its negative -z while being depth-tested against the opaque depth buffer. These values are updated for each object covering the pixel, using the MAX blending operator to extend the depth range. This is then aggregated over tiles of 16x16 pixels, and stored in a low-resolution texture.
+The per-pixel minimum (in red) and maximum depth (in green) for transparent objects
+Depth ranges aggregated for 16x16 pixels tiles
+The same transparent objects are rendered again, this time comparing each pixel depth to the corresponding range stored in the tile and computing a normalized value. These values are discretized in 32 buckets, and stored in a render texture over four 8-bit channels. When two transparent objects overlap, the max bucket for each channel is preserved, allowing objects further apart to preserve their respective buckets information. A compute shader then merges the bucket data of each tile into what appears to be a 32-bit mask.
+Bucketed depths for transparent objects, here showing the RGB channels (alpha looks similar)
+The final generated per-tile mask texture
+Once this work is complete on the main queue, a fence signals to the async queue that the next three steps can be executed.
+Screen space ambient occlusion
+Ambient occlusion is dynamically evaluated in screen space by looking at the depth and normal textures. The goal is to determine whether each pixel falls inside a crease or on a bump of the visible surface, to later modulate the amount of lighting it receives from the environment. A bit similar to what we have encountered in Dishonored 2, multiple half-resolution ambient occlusions are evaluated before being recombined. The full-resolution depth is split in four layers, each with its own mipmap chain containing the closest depth covered by the texel.
+The generated half-resolution depths
+The second mip of each half-resolution depth
+The third mip of each half-resolution depth
+The fourth mip of each half-resolution depth
+Ambient occlusion is then evaluated for each depth layer, using the full-resolution normal texture in all cases. The result is still half-resolution, storing the computed occlusion in the red channel and detected edges in the green channel. Each result is then blurred, guided by the edges channel to preserve sharp discontinuities between objects.
+The detected edges
+The generated ambient occlusions
+The blurred ambient occlusions
+The four layers are then recombined and applied on top of the baked ambient occlusion in the G-buffer (the unused green channel mentioned earlier).
+The final full-resolution ambient occlusion
+Screen space reflections
+To recreate plausible reflections of dynamic objects, the engine compute screen space reflections, where the depth buffer is raymarched to determine which parts of the scene are visible through reflections on other surfaces. To more efficiently determine intersections in the depth buffer, a depth mip pyramid is generated by a first compute shader[8].
+First mip of the depth pyramid
+Second mip of the depth pyramid
+Third mip of the depth pyramid
+Fourth mip of the depth pyramid
+Fifth mip of the depth pyramid
+Sixth mip of the depth pyramid
+A second dispatch queries this depth pyramid to determine intersections for reflected rays on all smooth visible surfaces. The on-screen intersection is reprojected in the previous frame lighting result (using the motion vectors texture), fetching the appearance of the reflected material here. A second output texture stores a confidence factor for the computed intersection (or maybe a reflected ray length?).
+The screen space reflection result
+The second output texture store scalar values
+Light selection and tile classification
+Tiled lighting needs to determine for each 16x16 tile on screen a list of lights that will have an effect on the surfaces in the tile. As explained in the Preparation for transparent objects section, this involves determining which lights have a region of effect that intersect the range of depths present in the tile.
+A first compute pass solves a simpler version of the problem, by detecting which lights' bounding boxes intersect larger 64x64 pixels tiles, without considering a depth range (i.e. from the near to the far plane).
+A second compute pass refines the selection using the range of depths determined from the depth buffer for opaque objects, or the pre-selection result for transparent objects. Each tile is then assigned an offset in a large array of tile data structures, each containing a list of lights and environment maps (which can be culled in the same way) The shader ends up filling two such arrays: one used for the opaque geometry and one for the transparent objects, and particle effects. A list of integer indices is also filled ; without symbol names, the details here are a bit unclear.
+For opaque surfaces that will be lit in a deferred fashion, the shader also classifies the types of material present in each tile by looking at the material IDs in the G-buffer. Indirect arguments are populated accordingly for the lighting step. This way, tiles that contain simple materials will use a dedicated, optimized version of the lighting shader compared to tiles containing a mix of complex materials.
+Once this is complete on the async queue, a fence is signaled to allow the main graphics queue to start the following steps.
+Deferred cascaded shadows
+We now move back to the main graphics queue. Instead of being directly evaluated during the lighting steps, the sun light shadows are resolved to an intermediate texture. This helps minimize the complexity of the lighting shaders, as they won't have to handle the special cascaded shadow map case. This pass combines shadowing evaluations from each dynamic cascaded shadow map along with the large baked cascaded map covering the whole level, all percentage-closer filtered using a Poison kernel to attenuate aliasing and shadow acne. The resulting shadowing factor is then blurred while preserving depth edges in a compute pass, and will be sampled during the lighting pass.
+The raw deferred shadow result
+The smooth deferred shadow result
+Tiled deferred lighting
+For each type of material tile classified during preparation, an indirect dispatch is executed. Each tile can then index its active lights and environment maps information, while only executing the code it needs. This approach helps optimizing occupancy and shader execution count, as described in this Deferred Lighting in Uncharted 4 talk[9] .
+Interestingly, the sky is treated as a separate material, sampling a unique 1024x1024 cubemap with dynamic displacements. Further dispatches cover various material type combinations (basic and sky, fabric, skin, full mix, etc.). For each of these, both the direct and indirect lighting are evaluated and combined, except for tiles that contain subsurface scattering materials which output the diffuse lighting in a separate render target (see below).
+Lighting output for the sky-only tiles (uncleared before processing)
+Lighting output for the basic tiles
+Lighting output for some vegetation tiles
+Lighting output for the subsurface-only tiles
+Lighting output for the fabric-only tiles
+Lighting output for mixed tiles
+Separate diffuse lighting output for tiles containing subsurface
+Various types of analytic lights are supported, which can each apply a cookie texture to modulate their lighting. Cookies can be 2D for spotlights (stored in 512x512 pixels R11G11B10 textures) or cubemaps for point lights (stored in 256x256 textures). Projectors are also applied on surfaces and treated as rectangular area lights, using their preprocessed texture from the preparation phase. Sadly, DirectX 12 limits the debug information associated to each shader, so understanding the parameters of each light type is complicated.
+Example of 2D cookie textures sampled by the lights
+Example of cubemap cookie textures sampled by the lights
+Example of projector textures sampled by the lights
+Indirect lighting is a combination of two elements. Local parallax-corrected environment maps are sampled for the reflections, all stored as 128x128 cubemaps compressed in BC6H and packing preconvolved lighting in their mip levels for rougher surfaces[10]. On the other hand, diffuse global illumination is sampled from a set of ambient cubes[11], storing irradiance in small 16x16 R11G11B10 cubemaps. Screen space reflections are combined with the indirect reflections, and screen space ambient occlusion is used to modulate the irradiance result.
+Example of an environment map close to the view location, alongside the corresponding ambient cube in the bottom right corner
+All textures mentioned above, both 2D and cubemaps, are stored in texture arrays that contain data for the whole map ; for instance almost 700 environment maps and as many ambient probes, along with 140 cookies and projectors, are present in the level and available to the shaders.
+Subsurface scattering
+To better represent the way light scatters inside soft surfaces such as skin or wax, a pass of screen space subsurface scattering is applied on the dedicated output from the lighting. From the lighting phase, the engine already know which regions of the screen contain such scattering materials. The indirect dispatch arguments are reused to blur the diffuse lighting of these regions, in two passes. This mimics light propagating below the object's surface and re-exiting nearby. At the end of the second pass, the result is recombined with the specular highlights stored in the main lighting output, applying the albedo at the same time.
+Diffuse lighting before the scattering
+Diffuse lighting after the first scattering pass
+Lighting before merging the scattering contribution
+Merged lighting after the second scattering pass
+Emissive objects
+The contribution of emissive objects is then added to the current result. There are few emissives in this view, but other more urban maps rely a lot on this type of objects. This is where most displays are rendered, along with mirrors (as explained in the additional section). Debug markers also mention emissive decals, but I was not able to find any in the levels ; it is possible they were all replaced by projectors applied during the lighting phase.
+Afterwards, a mysterious pass render boxes around distant windows and doors in some levels, maybe to hide culled-out interiors or prevent incorrect fog effects from being visible through these? It is not used in this map, and the same is true for the final emissive opaque pass. It seems dedicated to drawing distant environment elements, such as additional sky and ground elements (shown below in another level).
+Before the distant emissive pass
+During the distant emissive pass (with wireframe)
+After the distant emissive pass
+Particle lighting
+Particle systems are composed of multitude of quads animated on screen, which are usually alpha blended with the rest of the scene to recreate smoke and other visual effects. Glacier 2 seems to run their simulation on the CPU. As there are almost no particles in our chosen view, the result below is from another moment in the same level.
+To better integrate the particles into the environment, lighting can be applied to them. Instead of doing it on the fly as for transparent objects (see below), the cost can be better controlled by doing it in a deferred fashion too. This is achieved by rendering lit particles in a texture atlas, a technique presented for instance in Doom 2016[12]. An initial compute shader assign locations in the atlas for each new particle. Then, each particle is rendered as a quad in this atlas and its lighting is evaluated, either per-pixel or per-vertex depending on the emitter ; the diffuse and specular contributions are output to distinct layers. The atlas is quite large (2048x2760 pixels in my case), but each particle only use a small region in it, allowing for thousands of particles to be stored.
+The diffuse particle lighting atlas (closeup)
+The specular particle lighting atlas (closeup)
+The atlas is preserved from a frame to the next, allowing for the results to be reused and updated over multiple frames. The resulting lighting will be sampled when rendering the particle quads from the camera perspective, in the next section.
+Transparency and atmosphere
+Now that all opaque and emissive objects are rendered and lit, the engine moves on to transparent objects. This include refractive elements, among them water (not in this view though) but also glass elements and particle effects. On top of these, an atmospheric fog with light scattering is applied.
+Transparent and refractive objects
+Transparent objects are split into multiple batches, depending on their location in the scene and whether they refract what is behind them or simply blend on top.
+In a first pass called Early blur, refractive items are rendered against the depth buffer, copying what is behind them to a separate render texture. This background is then downscaled and blurred.
+The extracted refraction background
+First downscaling iteration
+Second downscaling iteration
+Third downscaling iteration (etc.)
+Each refractive object is then rendered on top of the current lit result, without updating the depth buffer. During this step the surface lighting is evaluated similarly to opaque objects, but this time directly using the material and geometry of the drawn object. The result is combined with the sampled blurred background texture, with the mip level selected based on material roughness. This is also where the transparent-specific depth buffer from the very beginning is sampled, but this seems to be unused in practice as it only conditions the sampling of a texture which is always null[13]. Once all these objects are rendered, they are drawn again to update the depth buffer.
+Before rendering early refractive objects
+After rendering early refractive objects
+The updated depth buffer (note how the table tops are now filled in)
+Some non-refractive transparent objects are then rendered, especially if they are far away from the camera. They are followed by an optional second batch of refractive objects (simply called Blur). Similarly to the first refractive pass, items are rendered once to copy their background, which is then blurred. They are then rendered for real, evaluating their lighting and sampling the blurred background. The second batch is not visible in this view, at it seems to be dedicated to local water surfaces (in sinks for instance) and distortion particle effects (such as water droplets on the camera). The interlacing of batches allows for earlier refractive and transparent objects to be visible through these specific refracting elements.
+The remaining transparent objects and particles are finally rendered on top of everything in a Post blur pass. Objects evaluate their lighting on the fly using their dedicated light lists array, and particles sample their lighting atlas updated earlier.
+Before rendering the remaining transparent objects
+After rendering the remaining transparent objects
+Atmospheric fog
+Fog is helpful to give a consistent feel to a level, by providing distance cues and blending everything in a coherent whole. It also allows for visually pleasing effects such as crepuscular rays. The approach implemented in Glacier appears to be based on epipolar sampling[14].
+Ideally, for each pixel of the view, we cast a ray in the scene ; we integrate the radiance from the main light (often the sun) which has been scattered by the medium (air and particulates) towards the camera. Under an homogeneousness assumption, this mainly involves checking at multiple locations along the ray whether they receive light or are in shadow. The medium also modulates the visibility of the background depending on absorption.
+The clever idea of the approach is that for pixels that fall along a crepuscular ray, the scattered light varies smoothly. As a consequence, instead of evaluating scattering for all pixels, samples can be placed sparsely along these rays emanating from the main light. Technically, they correspond to the epipolar projection of light rays in the image plane, thus the technique name. In practice care has to be taken to place additional samples on each side of depth discontinuities, as they will map to different light rays[15].
+The engine has a predefined number of epipolar lines to sample along (512), and an upper bound on the sample count along each line (256). The results will thus be stored in a 512x256 pixels texture where each column corresponds to an epipolar line[16].
+For each potential sample, the cascaded shadow map is sampled to determine at which distance from the light is the first occluding surface. This generates a reprojected light occlusion map stored in a texture with the same dimensions.
+The reprojected light occlusion map
+A compute shader decides which samples to effectively evaluate along each column, and places additional samples at discontinuities in the depth buffer. A follow-up indirect dispatch performs the raymarching and integration for each sample, testing shadowing by querying the light occlusion map. It stores the scattering result in RGB and the transmittance in the alpha channel of a 512x256 texture. As the fog lighting tends to vary smoothly along epipolar lines, the result can further be interpolated inbetween samples on each column.
+Evaluated scattering samples stored in epipolar space ; black pixels are skipped samples
+Interpolated scattering samples stored in epipolar space
+The background transmittance is stored in the alpha channel
+The same per-column interpolation is performed on the transmittance
+This is then reprojected onto the main view (working at half-resolution) and combined with the result from the previous frame to smooth noise out. A fix-up pass also fills missing fog in pixel-sized holes at depth discontinuities. Finally the half-resolution result is upscaled to full-resolution in a depth-aware fashion, and applied on top of the current result.
+Fog reprojected in the main view
+Fog result with tiny holes filled
+Lit image before the fog is applied
+Fog applied on the lit image
+Post-processing
+Antialiasing
+All physically-based computations are now complete, and the engine moves to post-processing the current lit result. Realistic rendering is prone to aliasing caused by geometric edges and texture details. The game uses a custom temporal anti-aliasing implementation to alleviate these issues and produce a smooth, pleasing image. The main idea is to reuse information from the previous frame reprojected using the motion vectors, and combine it with the current frame data to increase the image quality. At each frame the camera is slightly jittered, so that each frame pixels provide different samples of the scene even when the camera is static. The output is the antialiased image ; a history for the next frame is also generated, along with some scalar map (which could be the magnitude of the velocity?).
+The auxiliary scalar map output
+When the camera is moving fast, motion vectors are large and the same shader handles motion blur too. This is visible below on a similar viewpoint where the camera was quickly rotated.
+Strong motion vectors in this view
+Before antialiasing and motion blur
+After antialiasing and motion blur (wheee)
+Exposure
+To expose the high-dynamic range image, the overall brightness distribution of the picture is estimated. Brightness values are computed over a downscaled version of the image and sorted to build a histogram over all pixels. This will be used for tonemapping during color grading.
+Bloom, glare and color grading
+To mimic lenses inter-reflection and halation caused by bright spots of light, a bloom and glare effect is computed.
+Bright regions of the image are extracted to a separate lower resolution texture. A set of successive downsamples followed by a sequence of upsamples recreates the haloing effect of the bloom. The final result is still low-resolution ; a copy is vignetted to create an even lower resolution lens reflection effect.
+Extracted bright regions in the image
+Downscaling iteration
+Downscaling iteration
+Downscaling iteration
+Downscaling iteration
+Downscaling iteration
+Downscaling iteration
+Upscaling iteration
+Upscaling iteration
+Upscaling iteration
+Upscaling iteration
+Final bloom result
+Reflected lens result
+A second glare effect is generated by applying a cross-shaped blur on the bloom result. For each of the four diagonal directions, a copy of the bloom result is iteratively blurred along the direction. The four resulting images are successively recombined with the lens reflection effect, and the result is itself reapplied on top of the bloom texture.
+Input image
+First directional blur, iteration 1
+First directional blur, iteration 2
+Second directional blur, iteration 1
+Second directional blur, iteration 2
+Third directional blur, iteration 1
+Third directional blur, iteration 2
+Fourth directional blur, iteration 1
+Fourth directional blur, iteration 2
+All effects recombined together with the lens reflection
+Afterwards, artistic color grading is applied to improve the image contrast and colorimetry. As often, the color remapping is represented as a 3D texture that remaps each 8-bit RGB color to another. Here the texture is 16x16x16 pixels, relying on linear interpolation to reconstruct intermediate colors. A first compute shader interpolates between two 2D look-up tables provided by the engine, and a second compute converts this 2D texture to a 3D color cube.
+Example of a color grading table used by the game
+A last fullscreen dispatch then applies this grading, after applying tonemapping and recombining the bloom texture and a vignette effect with the current result.
+To improve image legibility, a final contrast-adaptive sharpening is applied to recover some of the details lost to antialiasing and bloom.
+User interface
+The important remaining step is the rendering of the user interface. A few elements such as the aim indicator are rendered as depth-tested 3D geometry. This is visible in this other view nearby.
+The minimap rectangular region is then flagged in the stencil buffer, and custom 2D meshes are rendered on top of each other with stencil testing to draw the map shapes. The labels are rendered using a quad for each letter and sample a common font atlas. Other icons are also rendered as quads, but use separate small textures. Optional letterboxing (black bars at the top and bottom of the screen) can be applied during cutscenes.
+Before rendering the map elements (notice the background in the bottom left corner)
+The map region is flagged in the stencil
+Map elements are clipped to the stencil region
+After completing the map rendering
+While rendering the icons and labels (per-letter wireframe in the top left corner)
+After rendering all UI elements
+The final image is then copied to the backbuffer while applying a final gamma correction.
+Final rendered result
+Result in the swapchain
+Additional effects
+Some very interesting effects were not visible in the view commented above, so I have selected a few other viewpoints in different levels to illustrate them better. This section will focus on water rendering, depth of field, instinct vision, scope view, planar reflections and picture-in-picture displays.
+Water
+When water is present, simple geometry covering the inside of each boat is rendered to the stencil buffer during the opaque G-buffer pass, setting it to 2. This will prevent the water surfaces from drawing inside boats. Also note that in this view the character is running around in the water, filling the environment interaction textures with ripples and splashes.
+The view we will be looking at
+The stencil buffer flagged inside the boat
+The interaction textures for this view
+Once emissive objects have been rendered, an additional set of passes is enabled when water bodies are visible. A half-resolution copy of the background color and depth is firstly performed.
+Copy of the lit background
+Copy of the depth, storing ranges in each pixel neighborhood
+A dedicated screen space reflection pass is then executed, first determining intersection locations on screen for an arbitrary planar reflector (as water has not been rendered to the depth buffer yet) and then sampling the downscaled background color accordingly.
+Raw result of the screen space reflections intersections (probably packed texel coordinates)
+Result of the screen space reflections after sampling the background
+An animated caustics texture is then applied on top of the background copy, which is subsequently blurred using a depth-aware filter.
+Background image before applying the caustics
+Background image after applying the caustics
+Background image after the blur filter
+Tesselated water tiles are then rendered in the main view, displaced in the tesselation shader by combining multiple Gerstner waves[17]. Each water surface evaluates its lighting similarly to other objects, but also samples the interactive splashes texture as a normal map, the dedicated screen space reflections, and a control texture indicating where water is located in the level and its parameters. The blurred background is tinted using a color ramp to replicate scattering and absorption under water. This pass is skipped for pixels where the stencil buffer has been flagged earlier.
+Before rendering any water tile
+Rendering of the closest water tile
+Wireframe of the closest water tile
+Final rendering of the water tiles
+The water control map
+To avoid having many small tiles covering a few pixels near the horizon, which would be wasteful, large vertical quads forming a cylinder around the level are rendered. In their shader, the intersection of the view ray with an infinite water plane is computed and lighting and refraction are evaluated accordingly. During both water passes, the motion vectors are also updated with the ocean wave motions.
+Before rendering the horizon mapped water
+After rendering the horizon mapped water
+Updated motion vectors
+Depth of field
+In cutscenes and specific gameplay moments, the engine applies a cinematic depth of field effect. In the view below, a defocus is applied to the background to improve legibility.
+The scene we will be looking at
+The input image is downscaled once to minimize the computational cost of the effect, and a defocus factor (size of the circle of confusion) is computed and stored in the color alpha channel. The color is also premultiplied depending on the strength of the defocus, which will be useful at the end to composite the result with the background. The image is then sliced in 16x16 pixels tiles, and the minimum and maximum circle of confusion for each tile is computed and stored. The information is propagated to neighboring tiles.
+The input image
+The downscaled premultiplied color
+The defocus factor stored in the alpha channel
+Ddfocus factor range aggregated per tile (minimum and maximum in red and green channels)
+Propagation of ranges to nearby tiles
+Knowing which nearby pixels have an overlapping circle of confusion, each pixel can then gather color information from its neighbors across tiles. A flood fill is applied on top to fix small gaps in regions with depth discontinuities, and the result is recombined with the input full-resolution color image.
+Input before applying the depth of field
+The result of gathering
+The fix-up pass has very limited effect in this view
+The recombined result
+Instinct vision
+The game offers an instinct vision mode toggleable by the player, highlighting interactive objects and targets with a colored overlay and outline. When active, the whole image is desaturated in a custom post-processing step. We will keep looking at the same scene as the previous subsection.
+The desaturated scene
+Then, each interactive item is drawn against the depth buffer, setting the stencil to 1 where visible. Some objects depth test again the scene depth buffer, others don't. A fullscreen pass testing against the stencil then write an ID to a render texture and reset the stencil.
+A set of objects are rendered in the stencil buffer
+A fullscreen pass transfers their ID to the output texture (where other objects are already present)
+To allow for overlapping objects at a given pixel, the ID are power-of-two values that are combined with additive blending. The ID texture has four 8-bit channels, and objects write to one of R, G and B based on their distance to the camera. This is probably so that object outlines further apart can be faded away to improve visibility.
+The player is then re-rendered in the stencil buffer, with a final fullscreen pass to render its mask in the alpha channel of the ID texture.
+The final ID texture
+The player is stored in the alpha channel
+Then, the depth buffer and ID texture are tested to detect which pixels fall on an outline or overlay. For each object, a shader has to be invoked for all pixels surrounding it on screen, including some margin around the object itself for soft outlines. Various objects apply this shader differently, probably based on the number of objects sharing the same highlight parameters, their geometric complexity and their distance to the camera. The resulting colors are directly blended on top of the existing post-processing result.
+Before rendering the outlines
+Some of the outlines haven been drawn...
+... and now all of them.
+Some objects each draw a slightly expanded bounding box and output their color one by one, as is the case here in the distance for characters and bottles. In the middle of the view, there are many glasses that use another approach: they draw their bounding boxes, but only to flag the stencil buffer. A fullscreen pass then evaluates their overlays and outlines all at once, where the stencil was flagged. Objects closer to the camera fall back to the same technique as distant ones, each character drawing its bounding box and outputting the result directly.
+Some objects flag the stencil using their bounding box to determine where to execute the outline shader
+Others directly use their bounding box to output the outline
+Some rare objects redraw their full geometry to the stencil buffer even if they were already present in the ID texture ; this is the case of the bodyguard here. Maybe because their animation moved them too far from their rest pause and corresponding bounding box?
+Sniper scope
+When rendering a zoomed in view through a rifle scope, the scene is drawn with a much shorter field of view. The scope geometry is rendered very close to the camera, flagging the stencil.
+The scene we will be looking at (final result)
+The scene rendered with the rifle scope
+The stencil buffer flagged by the rifle scope
+The rest of the frame proceeds as usual until the image has been antialiased.
+The scope glass panel and visor cross are then alpha blended on top, while stencil testing to only affect the background.
+Without the alpha blended scope details
+With the alpha blended scope details
+After color grading, a copy of the current image is blurred using a separable gaussian filter. Horizontal and vertical blurs are applied iteratively on smaller and smaller images, each time fed with the previous iteration result.
+Input color graded image
+First horizontal blur...
+...followed by a vertical blur
+This is repeated while downscaling the previous output...
+... and again...
+... and again, depending on the scope zoom factor in-game
+The scope geometry is then flagged again in the stencil, and the blurred image is composited outside of this area. This helps hide the fact that the whole image is zoomed, not only the part visible through the scope.
+The stencil is updated to flag the whole scope
+Result before compositing
+Result after compositing
+Planar reflections
+A noticeable feature of the Glacier engine is its ability to handle planar reflections, which contributes a lot to the aesthetics of the missions taking place in shiny affluent places. As already mentioned, noticing that some places were presenting multiple large glass panels with reflections is what initially triggered my interest in completing this analysis.
+The main idea is that rendering the reflection visible in a planar mirror is equivalent to rendering the scene from a flipped camera on the other side of the mirror. This requires rendering the scene multiple times and implies an increased rendering cost that can balloon up quickly in complex levels and when multiple reflectors are present, but IO Interactive has managed to implement it in a very efficient way.
+The scene we will be looking at
+At the beginning of the frame, each mirror is rendered to a stencil buffer. The geometry and lighting steps described for the main view are repeated with stencil testing enabled while using the reflected camera. Each of the steps is simplified compared to the main view to minimize the cost. Object culling and light selection appear to be done on the CPU, with stringent limits. The shading is simplified to a basic material, no screen space subsurface scattering is used. Water rendering is skipped. Shadows are still applied, but only a few shadow maps are updated (at the same time as the main view shadows, with the result ready for the next frame). Depending on the target hardware, the rendering resolution is lowered.
+The stencil buffer flagged by the mirror
+The mirror G-buffer albedo (note that regions outside the mirror are uncleared)
+The mirror G-buffer normals (same remark)
+The mirror lit result
+After emissive objects have been rendered, the result is copied and its mip levels blurred in case the reflector surface is rough. The result is sampled while rendering the mirror as an emissive surface in the main view.
+Picture in picture
+Sometimes when an important event takes place elsewhere in the level, the game displays a picture-in-picture view to notify the player. The process follows steps that are very similar to the planar reflection case: the scene is rendered from another viewpoint with aggressive culling and a simplified lighting model. A single shadow map can be updated if needed, when the view is far from the player location. This time, the result is stored into a dedicated low-resolution texture which is composited on top of the main image just before the UI, using its own color grading.
+The picture-in-picture G-buffer albedo
+The picture-in-picture G-buffer normals
+The picture-in-picture lit result
+The resulting texture is then applied in the corner of the main view as a UI element.
+The final result just before adding the UI decorations
+Conclusion
+So what have we learned today? That it takes a lot to build a modern, performant rendering engine. Glacier 2 relies on all the technologies provided by recent graphics APIs, from async compute/copy to memory aliasing and complex compute-based tasks, and achieves very impressive results in terms of level scope and visual fidelity. Even if not covered in this analysis, IO Interactive has often been prompt to integrate other modern features such as upscaling methods, variable rate shading, ray traced effects, etc.
+On a side note, retro-integration of Hitman I and Hitman II levels must have been a complex endeavour, between the replacement of older assets, implementing support for new gameplay features, and ensuring that updated parts of the engine could still handle the original seven-years-old data[18]. As a result, you can see some passes with slightly different names only triggering on older maps, for instance for the occluding depth prepass.
+Developers at IO Interactive have constantly updated the engine across the lifecycle of the Hitman trilogy, and I would be extremely curious to learn how the engine has evolved for their most recent release, 007 First Light. An official frame breakdown should be presented at the Graphics Programming Conference this year, which is very exciting!
+This game was the one which originally motivated me to investigate game frames. Even if I chose to start gradually by initially focusing on older games with simpler pipelines, I am glad to now have covered Hitman! This engine was clearly the most complex but also the most interesting to examine. There is a lot to learn, not only from the techniques chosen and the way data and operations are organized, but also from comparing approaches with what I have encountered in other in-house engines.
+I don't necessarily have other analyses planned in the near future, even if I would be interested in looking at less 'physically-based' games. I heartily believe that non-photorealistic rendering has a lot of untapped potential for games with strong artistic direction, and I am curious as to how different game studios have achieved very original looks. Another time, perhaps!
+The initial Hitman 2016 was apparently running on DX11, and the engine was then upgraded to DX12 while maintaining DX11 compatibility for some time. ↩
+This was detailed in a GDC 2016 presentation by Jonas Meyer, Advanced Graphics Techniques Tutorial Day: Rendering 'Hitman' with DirectX 12. ↩
+These markers (called breadcrumbs in DX12) have no performance impact on modern hardware and are very useful when debugging reported GPU crashes in a released game. ↩
+Environment probes are used to render reflections later on. They are 360° panoramas captured at various locations in the level. ↩
+This seems to be combined with CPU-side rasterized occlusion, as described in the Creating a Scalable and Destructible World in Hitman 2 talk presented by Leigh Davies & James Vango at GDC 2016. ↩
+Alpha test in the pixel shader can have a strong impact on performance as it disables early-Z optimizations (as any fragment can be clipped very late in the pipeline). Re-rendering the vegetation with Z-equal means that only the fragments that did not fail the alpha test in the Z-prepass will be rendered again, without repeating the test. ↩
+Wich also sample the environment interaction textures to display ripples in their normal map. ↩
+A more detailed explanation of hierarchical ray marching can be found in this Stochastic Screen-Space Reflections presentation by Tomasz Stachowiak from Frostbite at Siggraph 2015. ↩
+Presented in 2016 by Ramy El Garawany at Siggraph. ↩
+This now classic preconvolution and split-sum approximation for the specular BRDF is described in Real Shading in Unreal Engine 4 (Brian Karis, Siggraph course, 2013) and Moving Frostbite to Physically Based Rendering (Sébastien Lagarde & Charles de Rousiers, Siggraph course, 2014) among many other interesting concepts. ↩
+One of the first occurences of this technique, in Valve's Source engine, was described by Mitchell et al. in a course at Siggraph 2006. ↩
+As described in the 'Decoupled Particle Lighting' section of the 2016 The devil is in the details: idTech 666 talk by Tiago Sousa & Jean Geffroy at Siggraph. ↩
+A capture with raytracing enabled confirms that reflection rays are traced on the union of the opaque and transparent depth buffers. When shading transparent objects, the shader only applies the raytraced reflection if the transparent surface is at the front of the corresponding depth buffer. ↩
+As explained in this 2013 Practical Implementation of Light Scattering Effects Using Epipolar Sampling and 1D Min/Max Binary Trees GDC presentation by Egor Yusov from Intel. ↩
+A more detailed explanation can be found in the original Epipolar Sampling for Shadows and Crepuscular Rays in Participating Media with Single Scattering paper published by Thomas Engelhardt and Carsten Dachsbacher in 2010. ↩
+In practice, the engine flips this, storing epipolar lines along rows in a 256x512 texture. But it's more convenient for me to display this the other way round, and I do not want to mix both while explaining. ↩
+The water ocean technology used in Hitman 2016 was developed in collaboration with Eidos Labs, which gave a presentation at GDC 2017, titled From Shore to Horizon: Creating a Practical Tessellation Based Solution . There remains an archived version of the accompanying blog post too. ↩
+The merge of Hitman I and II levels in Hitman III (along with the rebranding to Hitman World of Assassination) was released in 2023, two years after the release of Hitman III and seven years after the original Hitman I release. ↩

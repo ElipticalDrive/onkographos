@@ -1,0 +1,264 @@
+Voice isolation — separating clean speech from background noise and mixed audio. - Speed up CUDA scans and streams with inworld.voice_isolation.cuda by Moumeneb1 · Pull Request #1 · inworld-ai/voice-isolator
+
+Speed up CUDA scans and streams with inworld.voice_isolation.cuda by Moumeneb1 · Pull Request #1 · inworld-ai/voice-isolator · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+Moumeneb1
+commented
+Nov 19, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+What
+On an NVIDIA GPU, without mamba_ssm installed (the default install), every Mamba scan runs the plain recurrence: several GPU operations per frame. Even with it, a stream's scan does, since it carries a state. And a stream's block of a few frames is several hundred small GPU operations, so on a fast GPU launching them takes longer than running them.
+This adds inworld.voice_isolation.cuda, which cuts the launches:
+file
+what
+cuda/scan_kernel.py
+The selective scan as one Triton kernel, a port of the Metal kernel in scan.py: each program keeps a block of one row's channel states in registers and walks the frames, with a carried state in and out. scan.selective_scan runs every CUDA scan through it (up to 64 states) except a whole clip's with mamba_ssm installed, which is unchanged.
+cuda/attention_kernel.py
+A stream's time attention block as one Triton kernel (Triton 3): it rotates, writes the cache, attends over the tiles a query may see with an online softmax, and applies the exclusive step. The keys it writes are bit-identical to apply_rope's; the output matches the eager block to float32 rounding, or within one bf16 rounding. streaming uses it for blocks of up to 16 frames on GPUs of compute capability 8.0 or later, with head sizes whose tiles fit their shared memory: powers of two from 32 to 128, or to 64 in float32. Anything else runs the eager attention.
+cuda/graphs.py
+GraphedStream, behind VoiceIsolator.stream(cuda_graphs=True): each repeated block of a windowed stream is recorded once and replayed as one CUDA graph. A graphed lane keeps its state at fixed addresses, with its length on the GPU, read by the attention kernel. Its output is bit-identical to the plain stream's (with mamba_ssm installed, the plain stream's first block scans through it instead, so the two then agree to rounding). CPU models, non-windowed streams (they compact their cache, which a graph can't replay) and unsupported head sizes raise ValueError.
+cuda/__init__.py
+kernel(): imports a kernel module on first use, or returns None where Triton is missing or PyTorch is built for ROCm, so the eager code runs. Importing the package imports no Triton.
+examples/stream_on_cuda.py
+Streams a recording in 20 ms pieces, plain and with cuda_graphs=True, and reports each push's time and how far the two outputs differ.
+Both kernels launch on their tensors' device and use 64-bit row offsets, so large offline batches don't overflow. Triton ships with PyTorch's Linux CUDA wheels. Everything new runs on CUDA only: CPU output is unchanged (tested), and Apple's GPU takes the same code as before (not run here). No new checkpoint.
+Results
+RTX 5090, PyTorch 2.14 + CUDA 13.0, Triton 3.8, default install (no mamba_ssm), released checkpoints, default precision (bf16).
+Streaming, examples/stream_on_cuda.py on demo/examples/sample_14.wav, 20 ms pushes:
+main
+this PR
+this PR, cuda_graphs=True
+1 stream, push p50
+14.3 ms
+6.8 ms
+2.0 ms
+8 streams in a batch, push p50
+14.2 ms
+6.6 ms
+3.2 ms
+8 streams, real-time factor
+11×
+20×
+44×
+Offline, a 30 s clip:
+main
+this PR
+time
+1.51 s
+0.39 s
+peak GPU memory
+6.4 GB
+1.5 GB
+Output against main: fp32 streaming about 140 dB SNR; bf16 about 61 dB, within the bf16-vs-fp32 difference (56 dB).
+Costs of cuda_graphs: a one-off recording (15–20 ms) for each block size and lane arrangement a stream repeats, four with steady 20 ms pushes, all within its first 10 s or so; and about 0.2 GB more GPU memory per stream.
+Tests
+New, under tests/inworld/voice_isolation/cuda/, one module per source module:
+test_scan_kernel.py: against selective_scan_reference. Covers frames 1–203, gated and ungated, carried and not, 3, 16 and 17 states, strided bf16 inputs, a stream split anywhere, an empty batch, and that above 64 states the PyTorch scan runs instead.
+test_attention_kernel.py: the kernel against a plain-PyTorch block over cache positions, windows and block sizes, in fp32, fp16 and bf16 and head sizes 32 to 128, with the written cache checked exactly; which blocks it takes; and whole CUDA streams with the kernel on and off, including heads of 128 (fused in bf16, eager in fp32).
+test_graphs.py: graphed against plain streams with torch.equal, fp32 and bf16, 1 and 3 clips, two push patterns, several window swaps, and through VoiceIsolator.stream(cuda_graphs=True); also the refusals (the CPU one runs in CI).
+test_cuda_init.py (CPU): importing the package imports no Triton, and a missing Triton or a ROCm build gives no kernel.
+CPU (CI setup, Python 3.11 + CPU torch, dev,eval,docs): 744 passed, 157 skipped. The new CUDA tests skip without a GPU, as listed in CONTRIBUTING.
+GPU (RTX 5090): tests/inworld/voice_isolation gives 422 passed, 25 skipped; the skips need Metal, mamba_ssm or the released checkpoints.
+Golden parity, released checkpoints: test_golden.py passes for both (it runs on CPU, as in CI). The same fixtures also pass on CUDA in fp32, plain and with cuda_graphs=True, within 5e-7 of the expected output (tolerance 1e-4).
+Style: make format-check lint with the pinned tools, as in CI's style job: clean. examples/ is added to the style paths.
+Not covered
+Hardware and versions: only tested on one RTX 5090 (compute capability 12.0) with Triton 3.8: not on the A100, H100 or B200 the README lists, not across several GPUs, not with Triton 2, and not with mamba_ssm installed.
+Graph sharing: graphs aren't shared across streams yet, so each stream records its own.
+Copilot
+AI
+lite review requested due to automatic review settings
+November 19, 2026 09:28
+CLAassistant
+commented
+Nov 19, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+All committers have signed the CLA.
+This was referenced Nov 19, 2026
+Fuse a CUDA stream's time attention into one Triton kernel
+#2
+Closed
+Replay a windowed CUDA stream's blocks as CUDA graphs
+#3
+Closed
+Copilot started reviewing on behalf of
+Moumeneb1
+November 19, 2026 09:28
+View session
+Copilot
+AI
+reviewed
+Nov 19, 2026
+View reviewed changes
+Copilot
+AI
+left a comment
+Copy link
+Copy Markdown
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+🟡 Changes recommended
+The Triton kernel uses Python range with the runtime frames argument, which will fail compilation on the first CUDA scan and prevents arbitrary clip or stream lengths from working.
+1 open issue
+Use a runtime loop for the frames argument · New
+What changed in this PR
+Adds a lazily imported Triton implementation of the selective scan for CUDA, reducing per-frame GPU operations while preserving existing Mamba, Metal, and Torch fallbacks.
+Changes:
+Adds a Triton scan kernel supporting carried state, gating, strided inputs, and up to 64 states.
+Updates CUDA dispatch to prefer Triton for eligible workloads.
+Adds CUDA-focused correctness tests and documents the Triton test skip.
+File
+Description
+tests/​inworld/​voice_isolation/​test_triton_scan.py
+Adds CUDA-focused tests covering Triton scan parity, streaming state, masking, strides, and fallback behavior.
+src/​inworld/​voice_isolation/​triton_scan.py
+Implements the CUDA selective scan kernel and wrapper using Triton.
+src/​inworld/​voice_isolation/​scan.py
+Adds lazy Triton loading and dispatches eligible CUDA scans to Triton.
+CONTRIBUTING.md
+Documents skipping Triton tests on systems without CUDA.
+Review effort: Lite
+Comment thread
+src/inworld/voice_isolation/cuda/scan_kernel.py
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+ipoletaev
+commented
+Nov 23, 2026
+Copy link
+Copy Markdown
+Collaborator
+Hi @Moumeneb1 and thanks for your proposal. My suggestions would be similar to inworld-ai/sava#1 's basically
+Speed up CUDA streams with inworld.voice_isolation.cuda
+…
+288f8e0
+```
+On CUDA, a stream's block of a few frames is several hundred small GPU
+operations, and launching them takes longer than running them. The new
+cuda package cuts the launches:
+
+- scan_kernel: the selective scan as one Triton kernel, used by scan for
+  every CUDA scan, a stream's carried one included.
+- attention_kernel: a stream's time attention block as one Triton kernel
+  (Triton 3), used by streaming on GPUs of compute capability 8.0 or
+  later, for the head sizes and dtypes whose tiles fit their shared
+  memory.
+- graphs: GraphedStream, a windowed stream whose blocks replay as CUDA
+  graphs, behind VoiceIsolator.stream(cuda_graphs=True). Its output equals
+  the plain stream's.
+
+cuda.kernel() imports a kernel module on first use, or returns None where
+Triton is missing or PyTorch is built for ROCm; importing the package
+imports no Triton. Kernels launch on their tensors' device, with 64-bit
+row offsets.
+
+examples/stream_on_cuda.py streams a recording with and without CUDA
+graphs and reports each push's time.
+
+Signed-off-by: abdelmoumene boumadane <fa_boumadane@esi.dz>
+```
+Moumeneb1
+force-pushed
+the
+perf/triton-scan
+branch
+from
+f1e1e2b to
+288f8e0
+Compare
+November 24, 2026 11:32
+Moumeneb1
+changed the title
+Run the CUDA selective scan as one Triton kernel
+Speed up CUDA scans and streams with inworld.voice_isolation.cuda
+Nov 24, 2026
+Moumeneb1
+commented
+Nov 24, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+Thank you for the feedback! Done the same way as on sava#1, all in this PR now:
+Own folder. The new code is in src/inworld/voice_isolation/cuda/:
+scan_kernel.py: the selective scan as one Triton kernel.
+attention_kernel.py: a stream's time attention block as one Triton kernel.
+graphs.py: GraphedStream, the windowed stream replayed as CUDA graphs (VoiceIsolator.stream(cuda_graphs=True)).
+cuda.kernel() imports a kernel module on first use, or returns None without Triton. Importing the package still imports no Triton.
+Smaller hooks in the existing modules.
+scan.py and streaming.py share that one loader instead of a lazy-import cache each.
+Making room in a lane's cache is one claim method, used by both the eager and the fused attention; the graphed lane has its own, so streaming.py has no graph-specific branch.
+The crossfade blend is one Stream method that the graphed stream reuses instead of a copy.
+GraphedStream checks support through the kernel module instead of a probe tensor.
+Tests under tests/inworld/voice_isolation/cuda/, one module per source module. New CPU tests check that importing the package imports no Triton, and that a missing Triton or a ROCm build of PyTorch falls back.
+Example. examples/stream_on_cuda.py streams a recording in 20 ms pieces with and without cuda_graphs=True, and prints each push's time and how far the two outputs differ (they don't). --streams 8 streams a batch. The streaming sections of the README and model card mention cuda_graphs and link to it.
+Outputs are bit-identical to the previous version of these PRs on 20 s of real audio across 3 window swaps: bf16 and fp32, plain and graphed, 1 and 3 clips. Speed is unchanged. I've closed #2 and #3, since their changes are part of this PR now.
+ipoletaev
+reviewed
+Nov 25, 2026
+View reviewed changes
+Comment thread
+README.md
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+Keep the cuda_graphs note out of the README and model card
+…
+6601827
+```
+It is an implementation detail; examples/README.md still describes the CUDA streaming example.
+
+Signed-off-by: abdelmoumene boumadane <fa_boumadane@esi.dz>
+```
+Moumeneb1
+commented
+Dec 2, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+@ipoletaev I removed that note from the README and the model card in 6601827, as you suggested. Could you take another look when you have a moment?
+ipoletaev
+approved these changes
+Dec 16, 2026
+View reviewed changes
+Hide details
+View details
+ipoletaev
+merged commit c2b4f2d
+into
+inworld-ai:main
+Dec 16, 2026
+5 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+4 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

@@ -1,0 +1,304 @@
+Gaussian Splat Renderer for the Godot Engine. Contribute to klausi3D/godotGS development by creating an account on GitHub.
+
+gaussian_splatting: per-splat scene-depth clip — opaque meshes interleave mid-cloud (compositing slice D) [stacked on #448] by klausi3D · Pull Request #449 · klausi3D/godotGS · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+klausi3D
+commented
+Jul 2, 2026
+Copy link
+Copy Markdown
+Owner
+What
+Slice D of the GS↔mesh compositing ladder — the "seamless" step for opaque meshes. The rasterizer now fetches the scene (mesh) depth once per pixel and clips the per-splat front-to-back accumulation at it: splats behind a mesh contribute nothing; splats in front blend over the mesh color. This removes the user-confirmed Slice-A artifact where any foreground splat crossing a mesh made the whole stack — including behind-mesh splats — visible through it.
+STACKED PR — base branch gs/mesh-composite-opaque-occlusion (#448), base SHA 89c8c93868c. Uses A's fp32 payload depth; review this diff against the A head, not master.
+Design highlights (multi-agent designed + adversarially reviewed)
+Provably-sound early exit: the 64-bit sort key packs the identical fp32 linear_depth the raster compares, so traversal is non-decreasing in exactly the compared value → the first behind-mesh splat breaks the loop (a perf win; the compute path reuses the pixel-saturated contract so barrier uniformity holds). Quantized keys are bucket-monotonic only → continue, selected at compile time by the new GS_SORT_KEY_BITS raster define from the gaussian_splatting: single source of truth for sort-key bit defaults (no silent 32-bit fallback) #425 single source.
+One depth-math source: scene NDC → view-z uses the same derivation helper as the composite (gs_scene_depth_linearize.h); normalization uses the GS near/far pair that defined the payload depth; eps is the composite's named epsilon contract pre-normalized. No new magic numbers.
+Exact background bypass (far-clear raw check, either Z convention) + near/far-fallback guard (clip disabled when the GS fallback pair diverges from the scene camera — reviewer amendment ci: finish fork cutover workflow cleanup #2).
+Cache correctness: scene-depth RID in both set-0 cache keys + invalidation resets; owner-latch keeps the binding stable across shadow/main passes (no per-frame set churn); both settings hashed into the cull-config signature; cached-render reuse force-disabled while clipping (output depends on scene-depth content — unhashable without readbacks; reviewer amendment repo: flatten into root-level Godot fork layout #1, documented tradeoff, and the toggle test proves reuse still engages when the clip is off).
+Rollout safety: new setting composite/per_splat_depth_clip (default on, subordinate to the depth_test master switch; manifest + public-API baseline registered, 210-setting guard green). Runtime false = bit-exact Slice-A behavior, no recompile. Multiview arrays / painterly / shadow pass keep defaults (off) by construction. Module-only — zero engine-fork edits.
+Validation (optimized build, RTX 3090)
+gate
+result
+Artifact test (opaque pillar in a real-scan tree cloud)
+behind-pillar splats no longer bleed through under foreground splats; in-front wisps blend over red; raster_scene_clip_active=true
+Toggle revert (per_splat_depth_clip=false)
+capture pixel-identical to the Slice-A capture (max_diff=0); raster_path=cached proves reuse re-engages
+GS-only identity (deep-blue, feature ON)
+pixel-identical to base — background bypass exact
+CompositorHazard GPU batch (#256 guard)
+20/20
+SceneDirector suite / guards / manifest
+23/23 / green / 210 settings
+Known limits (by design)
+Transparent meshes still composite behind splats (scene depth holds opaque geometry only — that's slice E, an architecture change). Multiview arrays keep the whole-pixel composite path. Static-camera cached-render reuse is lost while the clip is active in scenes with a valid scene depth — the setting is the per-project relief valve; a static-camera perf lane measurement is a recommended follow-up before default-on ships in a perf-critical title.
+🤖 Generated with Claude Code
+klausi3D
+and others
+added 3 commits
+July 2, 2026 10:14
+gaussian_splatting: correct, always-honored opaque mesh occlusion of …
+…
+d5ef648
+```
+…splats (compositing A)
+
+Splats did not reliably depth-sort against meshes. Root causes fixed here (the
+foundation slice of the GS<->mesh compositing ladder; per-splat mid-cloud
+interleave is the follow-up slice):
+
+1) SILENT LOSS OF THE DEPTH TEST IN SCALED/MULTIVIEW VIEWPORTS. The composite
+   destination in those configs is the internal render-buffer color texture,
+   which never carries TEXTURE_USAGE_CAN_COPY_FROM_BIT, so the depth-aware
+   compute path refused (scratch fill needs a destination copy) and every frame
+   silently fell back to the no-depth graphics blend -- splats were never
+   occluded by meshes there. The scratch is now filled by a sampled graphics
+   blit when CAN_COPY_FROM is missing (scratch gains COLOR_ATTACHMENT; the
+   destination is only sampled, then written by the separate compute dispatch,
+   so the incident-#256 no-same-dispatch-R/W fix holds). sRGB destinations and
+   non-main devices keep the old fallback (in practice those are present
+   targets, which have CAN_COPY_FROM).
+
+2) f16 DEPTH QUANTIZATION (silhouette shimmer). The per-splat linear depth was
+   packed through packHalf2x16 -- the ONLY lossy stage in the depth's journey to
+   the composite (everything downstream is r32f). f16 far-field rounding
+   (~2.4e-4 x depth range) exceeds the composite depth_epsilon, so mesh/splat
+   silhouettes oscillated across the epsilon. data[1] now carries raw fp32
+   depth; opacity+flags moved to the unused high 16 bits of the normal-z word
+   (gs_unpack_normal reads only the low half), so BOTH payload strides are
+   unchanged (36/32 B) -- no allocation, static_assert, CI layout-contract, or
+   shared-memory changes. Pack+unpack live in one include; no other shader
+   touches the raw words (verified).
+
+3) DEPTH/COLOR ADDRESSING MISMATCH in viewport_blit: GS depth was fetched at
+   local_coord while color used normalized source_uv -- silently misaligned
+   whenever the depth texture size differs from the color source (painterly
+   path). Depth is now fetched via the same source_uv (scaled+clamped NEAREST
+   texelFetch; deliberately not a linear textureLod, which would fabricate
+   mid-edge depths). Bit-identical when sizes match.
+
+4) HONESTY OF THE DEGRADATION SURFACE: a depth-test request can no longer
+   resolve to a plain pixel copy; an outright copy failure no longer reports
+   depth_test_honored=true (default-survives-failure bug); the presented-target-
+   without-RD-texture case is handled explicitly (STRICT skips, RELAXED blends
+   flagged); and every remaining genuine degradation now WARN_PRINT_ONCEs with
+   the actual reason instead of failing silently.
+
+VALIDATED (optimized build, RTX 3090, Grandma's House real-scan content):
+- GS-only regression: deterministic scene PIXEL-IDENTICAL to base (max_diff=0).
+- Mesh-through-splats probe (opaque pillar through a tree scan): pillar
+  correctly occludes all splats behind it; splats in front draw over it; at
+  NATIVE scale and at 0.75 3D scaling (the previously-broken config), both with
+  stage_composite_depth_test_honored=true (was false by code-trace on base for
+  the scaled config).
+- CompositorHazard GPU batch (the #256 guard): 20/20 asserts pass.
+- Guards green (tile_projection_payload layout contract passes -- strides
+  unchanged by design).
+
+Diagnosed + specced via multi-agent workflow (4 facet mappers -> diagnosis) and
+two anchor-verification agents; every edit anchor verified against the working
+tree before editing.
+
+Base: eda1c26.
+
+Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>
+```
+gaussian_splatting: exclude multiview array targets from the sampled …
+…
+89c8c93
+```
+…scratch fill
+
+Codex P1 (PR #448): the multiview internal color buffer is a TEXTURE_TYPE_2D_ARRAY
+with view_count layers; the single-view blit (p_multiview=false) and the compute
+shader's sampler2D/image2D destination bindings cannot legally address it, so
+admitting it either fails back inconsistently or touches a single layer. Gate the
+sampled fill to single-layer TEXTURE_TYPE_2D destinations; multiview arrays keep
+the pre-existing no-depth fallback until a multiview blit variant exists.
+
+Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>
+```
+gaussian_splatting: per-splat scene-depth clip — opaque meshes interl…
+…
+5d6e3a9
+```
+…eave mid-cloud (compositing D)
+
+An opaque mesh inside a splat cloud now interleaves PER-SPLAT: the raster fetches
+the scene (mesh) depth once per pixel and clips the front-to-back accumulation at
+it, so splats behind the mesh contribute nothing and splats in front blend over
+the MESH color. This removes the user-confirmed Slice-A artifact where any
+foreground splat crossing a mesh made the whole stack (including behind-mesh
+splats) visible through it.
+
+MECHANISM (shader, shared include -> both raster variants bit-identical):
+- Scene depth bound at set-0 binding 7 (free slot in both variants); NEAREST
+  size-mapped fetch (Slice-A addressing pattern); raw NDC -> view-z via the
+  SCENE projection's linearize pair (shared derivation helper used by the
+  composite too) -> normalized with the GS near/far pair that DEFINED the
+  payload's fp32 linear_depth at binning; eps = the composite's view-space
+  epsilon contract pre-normalized. enable==0 short-circuits before any fetch.
+- Background bypass: raw depth at the far-plane clear (either Z convention)
+  means "no mesh here" -> no clip. Exact regardless of near/far mismatches.
+- Clip placed AFTER the payload-index integrity check; on 64-bit sort keys the
+  key packs this exact fp32 depth (traversal non-decreasing in the compared
+  value) so the first behind-mesh splat BREAKs the loop (compute path reuses
+  the pixel-saturated contract -> barrier uniformity preserved); quantized keys
+  are bucket-monotonic only -> continue, selected by the new GS_SORT_KEY_BITS
+  raster define from the #425 single-source config.
+- GS near/far FALLBACK frames disable the clip (the pair no longer matches the
+  scene camera; a normalized compare would misplace the mesh depth).
+
+PLUMBING (module-only; no engine-fork edit):
+- RenderParams UBO layout 19->20 (+ CPU mirror, offset/size asserts, test
+  lockstep bumps); fields byte-hashed -> explicit pads.
+- TileRenderParams carries the depth RID + linearize params, default OFF so the
+  shadow pass (null render_data), painterly, and direct-test callers stay
+  bit-identical. The owner latches the last VALID scene depth so the raster
+  binding stays stable across shadow/main passes (no per-frame uniform-set
+  churn); validity re-checked at acquire, degrading to a stage-owned 1x1
+  far-cleared fallback (works on local devices; multiview arrays excluded).
+- Scene-depth RID added to BOTH set-0 uniform-set cache keys + descriptor
+  invalidation resets (engine render-buffer reallocation is invisible to
+  descriptor_generation; the RID compare is the designed invalidation).
+- Both composite settings hashed into the cull-config signature, and cached-
+  render reuse is force-disabled while the clip is active: the raster output
+  now depends on scene-depth CONTENT, which no readback-free signature can
+  hash. Documented tradeoff; the new setting is the per-project relief valve.
+- New setting rendering/gaussian_splatting/composite/per_splat_depth_clip
+  (default true, subordinate to composite/depth_test; registered in GLOBAL_DEF
+  + manifest + public-API baseline, 210-setting guard green). Telemetry:
+  raster_scene_clip_active distinguishes clip frames from degraded/off frames.
+- The composite's whole-pixel test is untouched: for surviving pixels its
+  discard condition is unsatisfiable (same eps, same spaces) -> provable
+  superset guard; fully-clipped pixels emit alpha=0 and the composite leaves
+  the mesh untouched.
+
+VALIDATED (optimized build, RTX 3090, real-scan tree scan + opaque pillar):
+- ARTIFACT TEST: behind-pillar splats no longer bleed through under foreground
+  splats; in-front wisps blend over RED. raster_scene_clip_active=true.
+- TOGGLE: per_splat_depth_clip=false capture is PIXEL-IDENTICAL to the Slice-A
+  capture (max_diff=0) — exact runtime rollback. Also proves cached-render
+  reuse still works when the clip is inactive (raster_path=cached).
+- GS-ONLY: deep-blue with the feature ON is PIXEL-IDENTICAL to base (background
+  bypass exact).
+- CompositorHazard GPU batch 20/20; SceneDirector suite 23/23; guards green.
+
+Designed via multi-agent workflow (4 mappers -> design -> 2 adversarial
+reviewers); both medium findings (cached-reuse breadth; near/far-fallback
+divergence) folded in. STACKED on PR #448 (gs/mesh-composite-opaque-occlusion),
+base SHA 89c8c93 — uses A's fp32 payload depth.
+
+Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>
+```
+chatgpt-codex-connector
+Bot
+commented
+Jul 2, 2026
+Copy link
+Copy Markdown
+You have reached your Codex usage limits for code reviews. You can see your limits in the Codex usage dashboard.
+gaussian_splatting: reuse gate from current-frame inputs; CI-check bo…
+…
+4cacbc3
+```
+…th clip branches
+
+Adversarial implementation review of the per-splat clip (in-house, Codex quota
+exhausted) verified the core math (reversed-Z linearization algebra, break
+soundness, UBO ABI, barrier uniformity) and found three real follow-ups:
+
+1) The cached-render reuse force-disable read the PREVIOUS raster's
+   raster_scene_clip_active metric. Painterly frames never update that metric (a
+   stale true would kill painterly static-camera reuse forever), and an
+   inactive->active clip transition under a static camera would keep serving a
+   clip-less cached render indefinitely because reuse skips the very raster that
+   refreshes the flag. The gate is now computed from CURRENT-frame inputs via a
+   shared helper (_is_per_splat_clip_expected, which also dedupes the raster fill
+   gate) and painterly frames are exempt (they never bake the clip).
+
+2) The shader CI matrix never compile-checked the production 64-bit break branch
+   of the clip. The raster prod variants now pin GS_SORT_KEY_BITS=64 (break) and
+   the diag variants GS_SORT_KEY_BITS=32 (continue), so both branches compile in
+   CI.
+
+3) raster_scene_clip_active documented honestly: it reports the CPU-side REQUEST;
+   build_params' near/far-fallback disable and binding-site degradation are not
+   reflected in it.
+
+Verified: rebuild clean; clip-active probe capture PIXEL-IDENTICAL to the
+validated pre-fix capture (behavior-neutral for the active path); SceneDirector
+23/23; guards green.
+
+Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>
+```
+klausi3D
+commented
+Jul 2, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+In-house adversarial implementation review completed (the Codex CLI quota is exhausted until Jul 7, so the established local-review substitute ran instead — full 7-axis verification against the branch code).
+Verified PASS: reversed-Z linearization algebra (the shared derivation inverts Godot's reversed-remapped depth exactly, token-identical to the composite's linearize_scene_depth; the raw-clear background check is conservative-correct in both Z conventions); std140 ABI (offsets 912/928, size 944, zero-init → no uninitialized bytes in the param hash); 64-bit break soundness (key packs the identical clamped fp32 payload depth; tie bits below depth bits; per-thread pixel_saturated cannot end the workgroup); uniform-set builder cache/leak/ERR paths; cross-pass latch stability (RID revalidated at acquire; RD dependency tracking backstops).
+Three findings, all fixed in the latest push:
+Reuse gate now computed from current-frame inputs via a shared _is_per_splat_clip_expected helper + painterly exemption — fixes the painterly reuse perf regression and the unbounded inactive→active stale-cache window (previously read the previous raster's metric).
+Shader CI matrix now compiles both clip branches (prod=GS_SORT_KEY_BITS=64 break, diag=32 continue) — the production branch was previously never statically checked.
+raster_scene_clip_active semantics documented honestly (CPU-side request; downstream fallback-disable/degradation not reflected).
+Regression proof: clip-active probe capture pixel-identical to the validated pre-fix capture; SceneDirector 23/23; guards green. Verdict from the review: SAFE TO LAND with these follow-ups — now applied.
+Base automatically changed from
+gs/mesh-composite-opaque-occlusion
+to
+master
+July 8, 2026 21:01
+klausi3D
+mentioned this pull request
+Jul 8, 2026
+Production-Readiness Program — ledger & tracker (audit 2026-07-07)
+#458
+Closed
+6 tasks
+klausi3D
+commented
+Jul 9, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+Real-scan visual validation — PASS
+Ran the required visual validation on this machine (windowed Vulkan, RTX 3090) with a GS cloud + an opaque cube, toggling rendering/gaussian_splatting/composite/per_splat_depth_clip (verified it's read live per-frame via _is_per_splat_clip_expected), viewport readback + numeric pixel diff.
+1. No-mesh regression check (GS-only scene): clip ON vs OFF = mean_absdiff=0.000, max=0, 0 sig px on a tree scan. The feature is completely inert without an opaque mesh — no regression on pure GS scenes.
+2. Opaque-mesh occlusion: the cube correctly occludes splats behind it and is over-drawn by splats in front (embedded mid-cloud); no popping/holes/depth-fighting observed.
+3. Per-splat clip vs the (merged #448) whole-pixel occlusion — the mid-cloud interleave: on the Sydney Opera House scan (large anisotropic splats that straddle the mesh silhouette), clip ON vs OFF differs by 1003 px (0.109%), removed-dominant (removed_luma≈75k, added≈1). The amplified diff shows the difference is precisely a clean outline along the cube silhouette — nowhere else. That is exactly correct per-splat behavior: at the mesh edge, straddling splats leak through with whole-pixel occlusion (clip OFF) but are correctly clipped to the mesh boundary with per-splat clip (clip ON). No scattered/random differences → no artifacts.
+Conclusion: no regression on GS-only scenes, correct occlusion, and per-splat clip demonstrably cleans up the mesh-silhouette interleave vs the merged whole-pixel baseline, with no artifacts. This closes the blocking real-scan-visual-evidence gap (the code was already independently verified sound: break-soundness, ABI guards, superset). Remaining non-blocking items from review stand (qlty red to triage; add a behavioral unit test; rebase for a clean D-only diff).
+Hide details
+View details
+klausi3D
+merged commit 0688e23
+into
+master
+Jul 9, 2026
+1 check passed
+Uh oh!
+There was an error while loading. Please reload this page.
+klausi3D
+deleted the
+gs/mesh-composite-per-splat-clip
+branch
+July 9, 2026 11:32
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

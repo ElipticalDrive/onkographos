@@ -1,0 +1,346 @@
+Aurora Silicon's Mesa: Vulkan and OpenGL drivers for Apple silicon Macs, based on upstream Mesa - borealis: batch eligible indirect multi-draw records by DjDeveloperr · Pull Request #696 · aurora-silicon/mesa
+
+borealis: batch eligible indirect multi-draw records by DjDeveloperr · Pull Request #696 · aurora-silicon/mesa · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+DjDeveloperr
+commented
+Nov 22, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+Summary
+Batch eligible indirect multi-draw records (vkCmdDrawIndirect / vkCmdDrawIndexedIndirect with drawCount > 1) on native AGX3 (G15 / G16 / G17P) and HAL300 (M5) after draw 0 has populated the memoised VDM state update, bind tail, draw-state selector, and an independent vertex loader plan.
+Introduces a reusable vertex-loader batch plan (hk_m5_multi_draw_vertex_batch_plan) that pre-patches static uniform relocations once and patches only the draw-varying gl_DrawID and indirect-parameter addresses (handling both 64-bit short_mask == 0 and 32-bit short_mask == 2 immediate relocations) in L1 stack memory before a single streaming copy to the executable pool.
+Patches the VDM state update's vertex pipeline pair through agx_vdm_state_vertex_pipeline_pair_pack() (after verifying the memoised template payload once with agx_vdm_state_vertex_pipeline_pair_unpack()) so the batched path cannot drift from the packer or memo path.
+Uploads consecutive gl_DrawID values in 16,384-draw contiguous chunks rather than one pool allocation per draw.
+Reuses a pre-assembled VDM template ([VDM state update][bind tail][draw record], or indirect draw body alone when the vertex shader does not republish) across all remaining draws while preserving exact stream-link boundaries and counters.
+Adds host unit test test-hk-g17p-indirect-batch covering G15G, G16G, G17P (HAL200), and G17G (HAL300) for byte-for-byte identity against single-record emission (including stride > command struct across VDM stream links and slow IOTO arena refills), 17,000-draw gl_DrawID batches crossing the 16,384-draw chunk boundary, and partial-batch exit with single-draw fallback and resumed batching.
+Verification
+Policy check: DEFAULT_BRANCH=aurora-wip .github/aurora/agent-policy.sh pr HEAD -> PR head is clean.
+Host CI (rig/fedora-mesaci.sh on R2 9955b3611d144ed7f9ceb66c11ef0fffc2ae95be): Ok: 157 / Fail: 0 (including expanded test-hk-g17p-indirect-batch).
+Physical MacBook Neo (G17P B1, kernel 7.3.0-41.fc44.aurora.aarch64, sleep_guard=active, pmu=30 00):
+R2 4-round alternating ABBA (base=f3016978f09 vs head=9955b3611d1, all CRCs valid: true):
+compute.cull_mdi (d=1): us_per_submit 5155.2 -> 2564.2 us (-50.3%), record_cpu_us 3541.0 -> 325.6 us (-90.8%)
+compute.cull_mdi (d=4): us_per_submit 1872.7 -> 1712.4 us (-8.6%), record_cpu_us 1411.3 -> 770.5 us (-45.4%)
+render.mdi (draws=10000, bl=1024, d=1): us_per_submit 2577.3 -> 1811.6 us (-29.7%), record_cpu_us 877.2 -> 319.0 us (-63.6%)
+render.mdi (draws=10000, bl=1024, d=4): us_per_submit 1207.7 -> 1250.0 us (+3.5%, GPU-bound), record_cpu_us 907.4 -> 590.5 us (-34.9%)
+R1 6-round alternating ABBA across draw counts (base=f3016978f09 vs 552bd7ffdc6, all CRCs valid: true):
+render.mdi (draws=4096, d=1): 1157.4 -> 877.2 us (-24.2%), record_cpu_us 336.4 -> 123.9 us (-63.2%)
+render.mdi (draws=1024, d=1): 454.1 -> 374.3 us (-17.6%), record_cpu_us 131.8 -> 45.7 us (-65.4%)
+Vulkan CTS at R2 9955b3611d144ed7f9ceb66c11ef0fffc2ae95be (base vs head, 0 diffs, kfault_delta=0, avc_delta=0):
+dEQP-VK.draw.*indirect*: 3,710 Pass / 188 NotSupported / 0 Fail (3,898 cases, 0 diffs)
+dEQP-VK.draw.*shader_draw_parameters*: 76 Pass / 0 Fail (36/36 Pass on indirect subset, 0 diffs)
+dEQP-VK.draw.renderpass.multi_draw.*: 9,024 Pass / 0 Fail (9,024 cases, 0 diffs)
+Assisted-by: LLM (Antigravity:Gemini 4 Neon)
+RyanTheTide
+commented
+Nov 22, 2026
+Copy link
+Copy Markdown
+Contributor
+Thanks. I read this against the per-record path, and the batching looks sound: within one vkCmdDraw*Indirect nothing can change, the base vertex and base instance are still read per record by the GPU, gl_DrawID is uploaded per draw, and the per-record side effects that the loop skips are idempotent for unchanged state. Two things I liked: the indirect-pointer offset is checked at runtime with a fallback (hk_cmd_draw.c:14109), and the (uint64_t)stride * draw_id change at 14357/14490 fixes an old 32-bit multiply. A few points:
+Chips: the batch is reached wherever the existing eligible path is, which includes G15G/G15S/G15C and G16G (native AGX3), not only G17P and the M5 parts. The only hardware row is on G17P. Could you post the same base-vs-head dEQP-VK.draw.*indirect* run, including the shader_draw_parameters indirect cases, at 552bd7ff on an M4 (G16G) and an M3 (G15G)? renderpass.multi_draw is vkCmdDrawMulti, so it doesn't exercise this code.
+hk_cmd_draw.c:14271-14275 re-encodes the vertex pipeline pair by hand. Please use agx_vdm_state_vertex_pipeline_pair_pack(), or unpack the memoised bytes 8..15 once and compare the template, so this cannot drift from the packer or from the memo path at ~10917.
+The test emits 32 draws, so it never reaches a stream link, the draw-ID chunk boundary, the slow IOTO reservation or a partial-batch resume. The byte-exact cases also never set a draw ID. A case with a few thousand draws, a draw ID and a stride larger than the command struct would cover what the commit message claims.
+Minor: the description says 1,024-draw draw-ID chunks, but the code uses 16384 (hk_cmd_draw.c:14183).
+This conflicts textually with borealis: build indirect-count VDM streams on GPU #691 in hk_cmd_buffer.[ch] and hk_cmd_draw.c (both add code next to the same functions), so whichever lands second needs a rebase.
+Assisted-by: LLM (Claude:Opus 5.5)
+borealis: batch eligible indirect multi-draw records
+…
+9955b36
+```
+Once the first record of an eligible indirect multi-draw on native AGX3
+(G15/G16/G17P) or M5 has populated the memoised VDM state update, native
+bind tail, draw-state offset, and an independent vertex loader plan, emit
+the remaining records in a tight batched loop that reuses a pre-assembled
+VDM template and pre-patched loader bytes instead of re-checking state,
+dirty masks, bind-tail fields, and static relocations on every draw.
+
+Patch the VDM state update's vertex pipeline pair through
+agx_vdm_state_vertex_pipeline_pair_pack() (after verifying the memoised
+template payload with agx_vdm_state_vertex_pipeline_pair_unpack()) so the
+batched path cannot drift from the packer or memo path.
+
+When the vertex shader reads gl_DrawID, upload consecutive draw IDs in
+16,384-draw contiguous chunks rather than one pool allocation per draw.
+Every emitted VDM byte, IOTO loader byte, stream-link boundary, and
+counter matches single-record emission.
+
+Add a host unit test covering G15G, G16G, G17P (HAL200), and G17G
+(HAL300) for byte-for-byte identity (including stride > command struct
+across VDM stream links and slow IOTO arena refills), large multi-draw
+batches crossing the 16,384-draw gl_DrawID chunk boundary, and partial-
+batch exit with single-draw fallback and resumed batching.
+
+Signed-off-by: Diljit Singh <hey@djdev.me>
+```
+DjDeveloperr
+commented
+Nov 22, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+Thanks for the thorough review! Pushed R2 at 9955b3611d144ed7f9ceb66c11ef0fffc2ae95be (kept cleanly standalone on aurora-wip):
+No hand-encoded vertex pipeline pair (hk_cmd_draw.c): Before the loop, hk_g17p_emit_indirect_batch() now unpacks the memoised enc->bytes + 8 via agx_vdm_state_vertex_pipeline_pair_unpack() and requires memo_raw_template == pipeline_raw_template. Inside the loop, it packs each draw's pipeline pair through agx_vdm_state_vertex_pipeline_pair_pack() and copies pair.bytes, matching the memo path and removing the manual bit shifts.
+Expanded host unit test (test-hk-g17p-indirect-batch.c): Added wrapped mock agx_bo_create/agx_bo_unreference/agx_bo_bind and expanded chip coverage to G15G, G16G, G17P, and G17G:
+test_byte_exact_large_stride: 2,048 draws with stride = 48 (> command struct) and small initial VDM/IOTO buffers so both single-draw and batched runs cross multiple VDM stream links and hk_cmd_reserve_ioto_program_slow() refills, asserting byte-for-byte identity across every VDM and IOTO buffer.
+test_large_draw_id_batch: 17,000 draws with gl_DrawID + uses_base_param + stride = 48, crossing the 16,384-draw gl_DrawID chunk boundary, multiple VDM stream links (walked and verified via agx_vdm_stream_link_core_unpack()), and slow IOTO arena refills.
+test_partial_batch_resume: 16,500 draws with gl_DrawID + stride = 48, placing the second draw-ID chunk's pool BO at 0x8000000000 so chunk_fits == false exits the first batch at draw 16,385, falls back to single-draw emission to re-select a long-high-LDIMM loader, and resumes batching through draw 16,499 with zero errors and verified draw IDs/VDM records.
+Doc fix: Corrected both commit message and PR description to 16,384-draw chunks (matching hk_cmd_draw.c).
+R2 verification (9955b3611d144ed7f9ceb66c11ef0fffc2ae95be):
+agent-policy.sh pr HEAD: clean; fedora-mesaci.sh: 157/0 (Ok 157, Fail 0).
+Physical MacBook Neo (G17P B1) base (f3016978f09) vs R2 (9955b3611d1):
+dEQP-VK.draw.*indirect*: 3,710 Pass / 188 NotSupported / 0 Fail (3,898 total, 0 diffs)
+dEQP-VK.draw.*shader_draw_parameters*: 76 Pass / 0 Fail (36/36 Pass indirect subset, 0 diffs)
+dEQP-VK.draw.renderpass.multi_draw.*: 9,024 Pass / 0 Fail (0 diffs)
+4-round alternating ABBA sanity check confirms full performance retention: compute.cull_mdi (d=1) 5155.2 -> 2564.2 us (-50.3%, record_cpu_us -90.8%), render.mdi (10000, d=1) 2577.3 -> 1811.6 us (-29.7%, record_cpu_us -63.6%), all CRCs valid, kfault_delta=0, avc_delta=0.
+Cross-chip coverage note: We do not have physical M3 (G15G) hardware locally (G15G is verified in the expanded host unit test above). Dispatching physical M4 (G16G) and M5 (G17S) base-vs-head dEQP-VK.draw.*indirect* + shader_draw_parameters verification at 9955b3611d144ed7f9ceb66c11ef0fffc2ae95be now.
+Assisted-by: LLM (Antigravity:Gemini 4 Neon)
+DjDeveloperr
+force-pushed
+the
+perf/borealis-batch-indirect-draws
+branch
+from
+552bd7f to
+9955b36
+Compare
+November 22, 2026 11:15
+DjDeveloperr
+commented
+Nov 22, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+Clean-room Apple M5 Pro (J714s / G17S B1 / AGX3C / HAL300) runtime verification at exact R2 head 9955b3611d144ed7f9ceb66c11ef0fffc2ae95be vs origin/aurora-wip (f3016978f09) on Linux 7.3.0-m5-slc1 (-Dbuildtype=release -Db_ndebug=true, MESA_SHADER_CACHE_DISABLE=1, taskset -c 12-17 4608 MHz Super cores, exclusive quiet GPU slot):
+Unit tests (meson test --suite asahi): 156 / 156 PASS (0 fail, including hk_g17p_indirect_batch).
+Vulkan CTS (deqp-vk 1.4.7.1):
+dEQP-VK.draw.*indirect*: 3,710 Pass / 0 Fail / 188 NotSupported (3,898 total)
+dEQP-VK.draw.*shader_draw_parameters*: 76 Pass / 0 Fail / 0 NotSupported (76 total)
+gpubench-vk compute.cull_mdi & render.mdi (5 runs x 200 ms, 100% bit-exact CRC-32):
+Case (G17S B1)
+Baseline (f3016978f09)
+#696 R2 (9955b3611d)
+Wall Delta
+record_cpu_us
+gpu_us
+CRC-32
+compute.cull_mdi objs=16384 vis=25 d=1
+1,886.79 us
+1,219.51 us
+1.547x (-35.4%)
+804.80 -> 149.30 us (-81.4% / 5.39x)
+1,091.08 -> 1,090.92 us
+57276de2 PASS
+compute.cull_mdi objs=16384 vis=25 d=2
+975.61 us
+975.61 us
+1.000x (GPU-bound)
+774.62 -> 149.63 us (-80.7% / 5.18x)
+1,081.00 -> 1,091.98 us
+57276de2 PASS
+compute.cull_mdi objs=16384 vis=75 d=1
+1,904.76 us
+1,290.32 us
+1.476x (-32.3%)
+776.87 -> 149.92 us (-80.7% / 5.18x)
+1,145.71 -> 1,142.58 us
+07f6c861 PASS
+compute.cull_mdi objs=16384 vis=75 d=2
+1,030.93 us
+1,030.93 us
+1.000x (GPU-bound)
+775.20 -> 150.13 us (-80.6% / 5.16x)
+1,134.88 -> 1,147.23 us
+07f6c861 PASS
+render.mdi draws=10000 bindless=1024 d=1
+1,315.79 us
+877.19 us
+1.500x (-33.3%)
+558.74 -> 114.72 us (-79.5% / 4.87x)
+783.60 -> 780.29 us
+10db59ce PASS
+render.mdi draws=10000 bindless=1024 d=4
+634.92 us
+632.91 us
+1.003x (GPU-bound)
+546.83 -> 114.59 us (-79.0% / 4.77x)
+656.17 -> 655.54 us
+10db59ce PASS
+Kernel health: 0 new dmesg lines, 0 GPU faults, 0 recoveries.
+Assisted-by: LLM (Antigravity:Gemini 4 Neon)
+DjDeveloperr
+commented
+Nov 22, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+Exact-head M4 hardware verification (dcp74c) for R2 9955b3611d14 vs exact parent f3016978f09e — PASS (M4 G16G B0 row requested by @RyanTheTide):
+Platform: Apple M4 Mac mini (J773g / T8132, Apple M4 G16G B0), kernel 7.3.0-ARCH-m4prod13, libvulkan_asahi.so SHA-256 0d4e960b962f6f4b6bc0c574980fb5ac1630aca13ef974a06ecdbf65f632a825.
+Vulkan CTS & health:
+vk-mustpass-short: 87/87 Pass (0 Fail)
+dEQP-VK.draw.*indirect*: 3,710/0 Pass (188 NotSupported)
+dEQP-VK.draw.*shader_draw_parameters*: 76/76 Pass (0 Fail)
+0 GPU faults, recoveries, hangs, or kernel dmesg GPU errors.
+Strict 4-round ABBA gpubench (10/10 bit-exact CRCs):
+Test
+Params
+D
+Base wall (µs)
+#696 R2 wall (µs)
+Wall Speedup
+Base GPU (µs)
+#696 R2 GPU (µs)
+GPU Speedup
+rec_cpu (µs)
+CRC
+compute.cull_mdi
+objs=16384,visible=25
+1
+3876.20
+1893.94
+2.047× (+104.7%)
+1274.01
+1268.73
+1.004× (+0.4%)
+2112.39 → 248.81
+EXACT(57276de2)
+compute.cull_mdi
+objs=16384,visible=25
+2
+1424.61
+1259.45
+1.131× (+13.1%)
+1269.87
+1250.92
+1.015× (+1.5%)
+1043.40 → 247.25
+EXACT(57276de2)
+compute.cull_mdi
+objs=16384,visible=75
+1
+4032.26
+2066.26
+1.951× (+95.1%)
+1431.35
+1429.57
+1.001× (+0.1%)
+2083.63 → 245.97
+EXACT(07f6c861)
+compute.cull_mdi
+objs=16384,visible=75
+2
+1592.36
+1420.50
+1.121× (+12.1%)
+1427.17
+1403.38
+1.017× (+1.7%)
+1182.93 → 248.44
+EXACT(07f6c861)
+render.mdi
+bindless=1024,draws=10000
+1
+2777.78
+1488.10
+1.867× (+86.7%)
+919.10
+921.46
+0.997× (-0.3%)
+1277.38 → 166.30
+EXACT(10db59ce)
+render.mdi
+bindless=1024,draws=10000
+4
+1012.21
+1026.70
+0.986× (-1.4%)
+1004.45
+1025.33
+0.980× (-2.0%)
+742.14 → 161.03
+EXACT(10db59ce)
+render.mdi
+bindless=1024,draws=4096
+1
+1381.26
+856.17
+1.613× (+61.3%)
+397.81
+397.85
+1.000× (-0.0%)
+494.81 → 66.09
+EXACT(06f8412a)
+render.mdi
+bindless=1024,draws=4096
+4
+408.18
+419.85
+0.972× (-2.8%)
+402.84
+420.42
+0.958× (-4.2%)
+303.88 → 77.24
+EXACT(06f8412a)
+render.mdi
+bindless=256,draws=1024
+1
+636.99
+494.07
+1.289× (+28.9%)
+128.06
+128.09
+1.000× (-0.0%)
+127.44 → 20.06
+EXACT(f69c5f55)
+render.mdi
+bindless=256,draws=1024
+4
+256.58
+256.02
+1.002× (+0.2%)
+123.38
+125.85
+0.980× (-2.0%)
+131.77 → 24.38
+EXACT(f69c5f55)
+Geomeans:
+compute.cull_mdi: 1.500× (+50.0%) wall / 1.009× (+0.9%) GPU (d=1: 2.047× / 1.951×, record_cpu_us 2112 → 248.8 µs -88.2%)
+render.mdi: 1.245× (+24.5%) wall / 0.986× (-1.4%) GPU (d=1: +28.9% / +61.3% / +86.7%; d=4: +0.2% / -2.8% / -1.4%)
+Overall (10 rows): 1.342× (+34.2%) wall / 0.995× (-0.5%) GPU, 0 CRC mismatches.
+Assisted-by: LLM (Gemini:4 Neon)
+DjDeveloperr
+commented
+Nov 24, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+Superseded by #815 (perf/agx3-indirect-multi-fast-path), which merged the same template-based indirect multi-draw batching path in the recording loop. Closing.
+DjDeveloperr
+closed this
+Nov 24, 2026
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+2 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

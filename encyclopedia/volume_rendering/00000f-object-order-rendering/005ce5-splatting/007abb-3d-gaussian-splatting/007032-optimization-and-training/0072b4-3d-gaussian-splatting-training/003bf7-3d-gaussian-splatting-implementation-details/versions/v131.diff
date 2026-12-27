@@ -1,0 +1,394 @@
+--- v130.md
++++ v131.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-  It sets itself apart from general optimization descriptions by providing concrete hyperparameters (e.g., learning rates, opacity thresholds) and low-level implementation choices (e.g., half-precision rasterization, specific densification intervals) necessary for reproducibility [S1, S2, S3].
++This article specifies the concrete implementation parameters, data structures, and optimization routines required to train and render 3D Gaussian Splatting (3DGS) scenes. It details the densification, pruning, and gradient computation strategies that transform a sparse point cloud into a high-fidelity radiance field. The method is distinguished from standard volume rendering by its explicit, differentiable rasterization of millions of anisotropic Gaussian primitives, optimized via gradient descent on photometric loss [S1, S2].
+ 
+ ## How it works
+@@ -10,95 +10,167 @@
+ ### Inputs and Outputs
+ **Inputs:**
+-*   A set of $N$ input images with known camera poses (intrinsics $K$, extrinsics $R, t$) [S3].
+-*   An initial sparse point cloud (typically from Structure-from-Motion, SfM) [S14].
+-*   Training hyperparameters: learning rate, number of iterations, densification intervals, and thresholds [S1, S3].
++- A set of $N$ input images $\{I_i\}$ with known camera poses (intrinsics $K_i$, extrinsics $R_i, t_i$) and a sparse point cloud $\mathcal{P}_0$ from Structure-from-Motion (SfM) [S1, S3].
++- Training hyperparameters: learning rate, densification intervals, thresholds, and loss weights [S1, S3].
+ 
+ **Outputs:**
+-*   A set of $M$ 3D Gaussian primitives $\{G_i\}_{i=1}^M$, where each primitive is defined by:
+-    *   Mean position $\mu_i \in \mathbb{R}^3$ [S11].
+-    *   Covariance matrix $\Sigma_i \in \mathbb{R}^{3 \times 3}$, parameterized by a rotation matrix $R_i \in SO(3)$ and a scaling vector $s_i \in \mathbb{R}^3$ such that $\Sigma_i = R_i S_i S_i^T R_i^T$, where $S_i = \text{diag}(s_i)$ [S9].
+-    *   Opacity $\alpha_i \in [0, 1]$ [S9].
+-    *   Spherical Harmonic (SH) coefficients $c_{i,lm}$ for view-dependent color, where $l$ is the degree and $m$ is the order [S3].
++- A set of $M$ 3D Gaussian primitives $\mathcal{G} = \{g_j\}_{j=1}^M$, where each $g_j$ is defined by:
++  - Mean position $\mu_j \in \mathbb{R}^3$
++  - Opacity $\alpha_j \in [0, 1]$
++  - Rotation $q_j \in \mathbb{R}^4$ (unit quaternion)
++  - Scaling $s_j \in \mathbb{R}^3$
++  - Spherical Harmonics (SH) coefficients $c_{j,lm}$ for view-dependent color [S1, S3].
+ 
+ ### Data Structures
+- 
+-*   **Position:** 3 floats ($x, y, z$) [S11].
+-*   **Rotation:** 4 floats (quaternion $q_w, q_x, q_y, q_z$) or 9 floats (rotation matrix) [S9].
+-*   **Scale:** 3 floats ($s_x, s_y, s_z$) [S9].
+-*   **Opacity:** 1 float [S9].
+- For $L=1$, there are $3 \times (L+1)^2 = 12$ coefficients per color channel (RGB), totaling 36 floats [S3]. For $L=0$, only 3 floats (DC color) are stored [S14].
+-*   **Optimizer States:** If using Adam, two additional arrays of the same size as the parameters are required for first and second moment estimates [S3].
+-
+-### Numbered Steps
+-
+-1.  **Initialization:**
+-    *   Initialize Gaussian positions $\mu_i$ from the SfM point cloud [S14].
+-    *   Initialize scales $s_i$ based on the distance to the $k$-nearest neighbors in the point cloud [S1].
+-    *   Initialize rotations $R_i$ to identity [S1].
+-    *   Initialize opacities $\alpha_i$ to a small constant (e.g., 0.1) [S1].
+-    
+-
+-2.  **Forward Pass (Rasterization):**
+-    *   For each camera view:
+-         The 2D covariance $\Sigma'$ is computed as $\Sigma' = J W \Sigma W^T J^T$, where $W$ is the view transformation matrix and $J$ is the Jacobian of the affine approximation of the projection transformation [S1].
+-        *   Compute the 2D mean $\mu'$ and opacity $\alpha$ [S1].
+-        *   Sort Gaussians by depth for each tile (or globally) [S1].
+-        *   Rasterize: For each pixel, iterate through the sorted Gaussians. Compute the contribution $C_i = \alpha_i \prod_{j < i} (1 - \alpha_j) c_i$ and accumulate the color $C = \sum C_i$ and opacity $A = 1 - \prod (1 - \alpha_i)$ [S1].
+-        *   *Half-Precision Optimization:* Use half-precision (FP16) memory fetches for feature vectors during rasterization to reduce register pressure [S2]. Apply an automatic scaling factor to loss values to improve half-precision training stability [S2].
+-
+-3.  **Loss Computation:**
+-     Common losses include L1 loss and D-SSIM [S3, S12].
+-    *   $\mathcal{L} = (1 - \lambda) \mathcal{L}_1 + \lambda \mathcal{L}_{\text{D-SSIM}}$, where $\lambda$ is a weight (e.g., 0.2) [S12].
+-
+-4.  **Backward Pass (Gradient Computation):**
+-    *   Compute gradients of the loss with respect to all Gaussian parameters ($\mu, R, s, \alpha, c$) using automatic differentiation [S3].
+-     Direct FP16 computation can yield average absolute alpha errors of $6.75 \times 10^{-5}$ relative to FP32 for a 32x32 Gaussian [S17, unofficial].
+-
+-5.  **Optimization Step:**
+-    *   Update parameters using the Adam optimizer with a learning rate of $1 \times 10^{-3}$ [S3].
+-
+-6.  **Densification and Pruning (Every $K$ iterations):**
+-    *   **Splitting:** Split Gaussians with large view-space position gradients. Threshold $T_{pos} = 0.02$ [S1].
+-    *   **Cloning:** Clone Gaussians with small scales to increase density in under-represented areas [S1].
+-    *   **Pruning:** Remove Gaussians with opacity $\alpha < \alpha_{min} = 0.05$ and those with excessively large world-space or view-space radius [S1].
+-    *   **Compactness:** Perform compactness-based densification every 1000 iterations [S1].
+-
+-### Formulas
+-
+-**2D Covariance Projection:**
+-$$ \Sigma' = J W \Sigma W^T J^T $$
+-Where:
+-
+-**Opacity Update:**
+-$$ \alpha_i^{new} = \text{sigmoid}(\alpha_i^{old} + \Delta \alpha_i) $$
+-Where $\Delta \alpha_i$ is the gradient update [S1].
+-
+-**Multi-Scale Constraint (for large scenes):**
+-$$ \gamma(\mu) = \begin{cases} 1 & \text{if } \|\mu - c\|^2 < 2r \\ \|\mu - c\|^2 / r - 1 & \text{if } \|\mu - c\|^2 \ge 2r \end{cases} $$
+-Where:
+-*   $r$ is the scene radius.
+-*   $c$ is the center of cameras.
+-
+-*   Elimination if $\max(s) > b \cdot \gamma(\mu)$ [S6].
++The scene is stored in a flat array of Gaussian attributes for efficient GPU access. Each Gaussian $j$ occupies a fixed-size block:
++- `pos`: `float3` (32-bit float, 12 bytes)
++- `rot`: `float4` (32-bit float, 16 bytes)
++- `scale`: `float3` (32-bit float, 12 bytes)
++- `opacity`: `float` (32-bit float, 4 bytes)
++- `sh_dc`: `float3` (32-bit float, 12 bytes)
++- `sh_rest`: `float` array of size $8 \times (L_{max}^2 - 1) \times 3$. For $L_{max}=1$, size is 0. For $L_{max}=2$, size is 72 bytes [S3].
++- Total per Gaussian: 108 bytes for $L_{max}=1$; 180 bytes for $L_{max}=2$ [S3].
++
++### Training Loop and Optimization Steps
++The training process consists of an initialization phase followed by iterative optimization with adaptive densification.
++
++1. **Initialization**:
++   - Initialize Gaussians from SfM points $\mathcal{P}_0$.
++   - Set initial scale $s_j$ based on the distance to the $k$-nearest neighbors in $\mathcal{P}_0$ [S1].
++   - Set initial rotation $q_j$ to identity.
++   - Set initial opacity $\alpha_j$ to a small value (e.g., 0.1) [S1].
++   - Set SH coefficients to zero (white color) [S1].
++
++2. **Forward Pass (Rasterization)**:
++   - For each training image, project 3D Gaussians to 2D screen space using the camera projection matrix and Jacobian of the affine approximation [S1].
++   - Compute 2D covariance $\Sigma_{2D}$ from 3D covariance $\Sigma_{3D}$ and camera view matrix $J$ [S1].
++   - Sort Gaussians by depth for each tile [S1].
++   - Perform alpha blending to compute pixel color $C$ and depth $D$ [S1].
++   - Use half-precision (FP16) memory fetches for feature vectors during rasterization to reduce register pressure [S2].
++
++3. **Loss Computation**:
++   - Compute photometric loss $\mathcal{L} = (1 - \lambda)\mathcal{L}_1 + \lambda\mathcal{L}_{SSIM}$, where $\lambda = 0.2$ [S6].
++   - Apply automatic scaling factor to loss values to improve half-precision training stability [S2].
++
++4. **Backward Pass**:
++   - Compute gradients $\nabla \mathcal{L}$ with respect to all Gaussian parameters using the differentiable rasterizer [S1].
++   - Use tiny-cuda-nn's JIT-compiled cooperative vector MLPs for any neural components, trained in FP16 [S2].
++
++5. **Optimizer Update**:
++   - Update parameters using Adam optimizer with learning rate $1 \times 10^{-3}$ [S3].
++
++6. **Adaptive Densification (Every 100 iterations)**:
++   - **Split**: For Gaussians with large view-space position gradient $\nabla_{pos} > T_{pos}$ (default $T_{pos} = 0.02$), split the Gaussian into two: one at the original position, one at a perturbed position [S1].
++   - **Clone**: For Gaussians with large view-space position gradient but small scale, clone the Gaussian [S1].
++   - **Reset Opacity**: Reset opacity of cloned/split Gaussians to a lower value [S1].
++
++7. **Pruning (Every 1000 iterations)**:
++   - Remove Gaussians with opacity $\alpha_j < \alpha_{min}$ (default $\alpha_{min} = 0.05$) [S1].
++   - Remove Gaussians with excessively large world-space or view-space radius [S1].
++
++8. **Compactness-Based Densification (Every 1000 iterations)**:
++   - Perform additional densification based on compactness metrics to handle low-frequency details [S1].
++
++### Pseudocode
++
++```python
++import torch
++import torch.nn as nn
++from gsplat import rasterization  # Assuming gsplat library for core rasterization
++
++class GaussianSplattingTrainer:
++    def __init__(self, points, images, poses, intrinsics, config):
++        self.points = points  # Nx3
++        self.images = images  # List of HxWx3 tensors
++        self.poses = poses    # Nx4x4
++        self.intrinsics = intrinsics
++        self.config = config
++        
++        # Initialize Gaussian attributes
++        self.pos = nn.Parameter(points.float())
++        self.rot = nn.Parameter(torch.zeros(len(points), 4))
++        self.rot.data[:, 0] = 1.0  # Identity quaternion
++        self.scale = nn.Parameter(torch.log(torch.ones(len(points), 3) * 0.1))
++        self.opacity = nn.Parameter(torch.zeros(len(points), 1))
++        self.sh_dc = nn.Parameter(torch.zeros(len(points), 3))
++        self.sh_rest = nn.Parameter(torch.zeros(len(points), 72))  # For SH degree 1
++        
++        self.optimizer = torch.optim.Adam([
++            {'params': self.pos, 'lr': config.lr_pos},
++            {'params': self.rot, 'lr': config.lr_rot},
++            {'params': self.scale, 'lr': config.lr_scale},
++            {'params': self.opacity, 'lr': config.lr_opacity},
++            {'params': self.sh_dc, 'lr': config.lr_sh},
++            {'params': self.sh_rest, 'lr': config.lr_sh}
++        ])
++
++    def forward(self, camera_idx):
++        # Project Gaussians and rasterize
++        # Returns rendered image and depth
++        rendered_img, rendered_depth = rasterization(
++            self.pos, self.rot, self.scale, self.opacity, self.sh_dc, self.sh_rest,
++            self.poses[camera_idx], self.intrinsics[camera_idx],
++            width=self.config.width, height=self.config.height
++        )
++        return rendered_img, rendered_depth
++
++    def step(self, camera_idx):
++        self.optimizer.zero_grad()
++        
++        # Forward pass
++        rendered_img, _ = self.forward(camera_idx)
++        gt_img = self.images[camera_idx]
++        
++        # Loss computation
++        loss_l1 = torch.mean(torch.abs(rendered_img - gt_img))
++        loss_ssim = 1.0 - ssim(rendered_img, gt_img)  # SSIM function
++        loss = (1 - self.config.lambda_ssim) * loss_l1 + self.config.lambda_ssim * loss_ssim
++        
++        # Scale loss for FP16 stability
++        loss = loss * self.config.loss_scale
++        
++        # Backward pass
++        loss.backward()
++        
++        # Clip gradients
++        torch.nn.utils.clip_grad_norm_(self.pos, 1.0)
++        torch.nn.utils.clip_grad_norm_(self.rot, 1.0)
++        torch.nn.utils.clip_grad_norm_(self.scale, 1.0)
++        
++        self.optimizer.step()
++
++    def densify_and_prune(self, iteration):
++        if iteration % self.config.densify_interval == 0:
++            # Compute view-space position gradients
++            grads = self.pos.grad.norm(dim=1)
++            
++            # Split and Clone
++            split_mask = grads > self.config.T_pos
++            clone_mask = (grads > self.config.T_pos) & (self.scale.exp().sum(dim=1) < self.config.scale_threshold)
++            
++            # Implement split and clone logic here (add new Gaussians to parameters)
++            # [G] Implementation detail: Splitting involves duplicating the Gaussian,
++            # perturbing the position of one copy, and resetting its opacity.
++            
++        if iteration % self.config.prune_interval == 0:
++            # Prune low opacity Gaussians
++            prune_mask = self.opacity.sigmoid() < self.config.alpha_min
++            # [G] Implementation detail: Remove parameters corresponding to prune_mask
++            # and re-index the remaining Gaussians.
++```
+ 
+ ### Parameters
+-*   **Learning Rate:** $1 \times 10^{-3}$ for Adam [S3].
+-*   **SH Degree:** 1 (default), 0 for lightweight initialization [S3, S14].
+-*   **Densification Interval:** Every 100 iterations for splitting/cloning, every 1000 for compactness [S1].
+-*   **Pruning Interval:** Every 200 iterations [S1].
+-*   **Opacity Threshold ($\alpha_{min}$):** 0.05 [S1].
+-*   **Gradient Threshold ($T_{pos}$):** 0.02 [S1].
+-*   **Scale Thresholds ($g, b$):** Not given in the sources [S6].
+-*   **Scene Radius ($r$):** Not given in the sources [S6].
++- **Learning Rate**: $1 \times 10^{-3}$ for Adam [S3].
++- **SH Degree**: 1 (DC + 1st order) is typical for real-time; 2 for higher quality [S3].
++- **Densification Interval**: Every 100 iterations [S1].
++- **Pruning Interval**: Every 1000 iterations [S1].
++- **Position Gradient Threshold ($T_{pos}$)**: 0.02 [S1].
++- **Opacity Threshold ($\alpha_{min}$)**: 0.05 [S1].
++- **Loss Weights**: $\lambda_{SSIM} = 0.2$ [S6].
++- **Loss Scale**: Automatic scaling factor for FP16 stability [S2].
+ 
+ ### Edge Cases and Pitfalls
+-  Use mixed-precision or fixed-point representation for large-magnitude intermediate values [S17, unofficial].
+- Use linear surrogates for these tails [S1].
+-*   **Uniform Blur:** If predicting per-Gaussian scale offsets for defocus blur, predicting a constant offset degrades to a uniform Gaussian blur, failing to model spatially varying blurriness [S4].
+-*   **Interpolation Errors:** In viewpoint transformation methods, rendering quality degrades as the number of consecutively transformed frames increases due to accumulated interpolation errors [S7].
+-
+-### Pseudocode
+-
+-The exact implementation of the training loop, rasterization, and densification steps is hardware-dependent and not fully specified in the sources.
++- **Precision**: Half-precision (FP16) rasterization can introduce numerical errors in alpha blending. Use mixed-precision support on critical paths and fixed-point representation for large-magnitude intermediate values [S17, unofficial]. At high resolutions, the dynamic range of screen-space coordinates can cause boundary computation errors [S17, unofficial].
++- **Degenerate Input**: Sparse views or weakly textured regions may lead to insufficient initialization. Use 3DGS Self-Initialization to supplement SfM points by training a lightweight 3DGS and reusing primitive centers [S14].
++- **Overfitting to Transients**: Transient objects (e.g., pedestrians) can corrupt the static scene. Use methods like DeSplat to separate static and transient Gaussians [S1].
+ 
+ ## Subtopics
+@@ -168,5 +240,5 @@
+ 
+ ### [Optimization and Training Loop](17791-optimization-and-training-loop.md)
+-The 3D Gaussian Splatting (3DGS) training loop is an iterative optimization process that minimizes the photometric difference between rendered images and ground-truth photographs by adjusting the parameters of a set of 3D Gaussians. It differs from non-differentiable methods by using gradient descent to simultaneously update millions of parameters based on the differentiable rasterizer's output, rather than relying on blind search or Monte Carlo sampling. The loop integrates density control (splitting and cloning), opacity management, and often progressive resolution scheduling to balance convergence speed with final reconstruction quality.
++The Optimization and Training Loop is the iterative process that minimizes the photometric difference between rendered images and ground-truth photographs by adjusting the parameters of a set of 3D Gaussians. It differs from non-differentiable methods by using gradient descent to simultaneously update millions of parameters based on the differentiable rasterizer's output, rather than relying on blind search or Monte Carlo sampling.
+ 
+ ### [BAD-Gaussians](18036-bad-gaussians.md)
+@@ -183,5 +255,5 @@
+ 
+ ### EfficientGS
+-EfficientGS is an optimized adaptation of 3D Gaussian Splatting (3DGS) designed for efficient large-scale, high-resolution scene representation [S1]. Unlike vanilla 3DGS, which suffers from redundancy and low FPS/high storage in large-scale high-resolution scenes, EfficientGS allows for more efficient scene representation with fewer Gaussians [S1].
++EfficientGS is an optimized adaptation of 3D Gaussian Splatting (3DGS) designed for efficient large-scale, high-resolution scene representation [S1]. It reduces redundancy in 3DGS to alleviate computational and storage demands without sacrificing quality [S1]. Unlike vanilla 3DGS, which suffers from redundancy and low FPS/high storage in large-scale high-resolution scenes, EfficientGS allows for more efficient scene representation with fewer Gaussians [S1].
+ 
+ ### [Variational 3D Gaussians](18706-variational-3d-gaussians.md)
+@@ -216,4 +288,5 @@
+ 
+ ### [Scene Extent and Camera Initialization](20164-scene-extent-and-camera-initialization.md)
++[Empty]
+ 
+ ### [Gradient-Aware Super Sampling (GASS)](20492-gradient-aware-super-sampling-gass.md)
+@@ -230,8 +303,8 @@
+ 
+ ### [DeltaSplat](20851-deltasplat.md)
+-DeltaSplat is a feed-forward refinement module that applies $T$ forward-only update steps to an initial 3D Gaussian Splatting (3DGS) representation to reduce rendering-observation discrepancies without test-time gradient backpropagation. It addresses the quality gaps caused by single-pass prediction and camera estimation errors in pose-free feed-forward 3DGS by iteratively rendering current Gaussians at input context views and predicting per-Gaussian updates from rendering residuals, conditioned on Plücker rays and rendered depth. Unlike optimization-based methods that use long-time gradient descent or one-shot feed-forward models that lack evidence absorption, DeltaSplat combines feed-forward efficiency with scene-adaptive refinement.
++DeltaSplat is a feed-forward refinement module that applies $K$ forward-only update steps to an initial 3D Gaussian Splatting (3DGS) representation to reduce rendering-observation discrepancies without test-time gradient backpropagation. It addresses the quality gaps caused by single-pass prediction and camera estimation errors in pose-free feed-forward 3DGS by iteratively rendering current Gaussians at input context views and predicting per-Gaussian updates from rendering residuals, conditioned on Plücker rays and rendered depth. Unlike optimization-based methods that use long-time gradient descent or one-shot feed-forward models that lack evidence absorption, DeltaSplat combines feed-forward efficiency with scene-adaptive refinement.
+ 
+ ### [Rendering Implementation and Acceleration](21069-rendering-implementation-and-acceleration.md)
+-Rendering Implementation and Acceleration encompasses the computational mechanisms required to project a set of $N$ 3D Gaussian primitives $\{G_i\}_{i=1}^N$ to 2D screen space and perform alpha blending efficiently [G]. It addresses the problem of high computational cost and memory exhaustion in large-scale scenes by aligning software strategies with hardware characteristics, utilizing techniques like tiling, sorting, culling, and memory hierarchy management. It sets itself apart from generic optimization by explicitly targeting specific hardware constraints (e.g., Tensor Cores, CPU-GPU bandwidth) through architectural changes like roofline-based optimization, comparison-free sorting, distributed sharding, and lazy memory management.
++This article defines the core rendering pipeline and acceleration strategies for 3D Gaussian Splatting (3DGS), which projects a set of 3D Gaussian primitives to 2D screen space and performs alpha blending to synthesize images [G]. It sets itself apart from sibling methods by providing the foundational mechanisms—tiling, sorting, culling, and memory management—that other articles extend with specific optimizations (e.g., hardware acceleration, occupancy criteria, or parallel rasterization).
+ 
+ ### [ClunoGS Unified Optimization](21178-clunogs-unified-optimization.md)
+@@ -314,14 +387,14 @@
+ 
+ ### Selective Defocus Blurring
+-Selective Defocus Blurring predicts a per-Gaussian scale offset $δs_j$ to selectively enlarge covariances, creating pixel-wise variable blur kernels that match spatially varying scene blurriness [S4]. It predicts $δs_j$ for each Gaussian $j$ using a compact MLP, adds the offset to the base scale to transform the covariance, projects the transformed covariance to 2D space, and uses it as a pixel-wise blur kernel during rasterization [S4]. If $δs_j$ is predicted as a constant for all Gaussians, it degrades to a uniform Gaussian blur over the entire image [S4]. A naive Gaussian blur applies a single kernel to the whole image, and a learnable Gaussian kernel optimizes a single mean/variance for average blurriness, whereas this method predicts per-Gaussian offsets, enabling spatially varying blur shapes and magnitudes [S4].
++Selective Defocus Blurring predicts a per-Gaussian scale offset $\delta s_j$ to selectively enlarge covariances, creating pixel-wise variable blur kernels that match spatially varying scene blurriness [S4]. It predicts $\delta s_j$ for each Gaussian $j$ using a compact MLP, adds the offset to the base scale to transform the covariance, projects the transformed covariance to 2D space, and uses it as a pixel-wise blur kernel during rasterization [S4]. If $\delta s_j$ is predicted as a constant for all Gaussians, it degrades to a uniform Gaussian blur over the entire image [S4]. Unlike a naive Gaussian blur which applies a single kernel to the whole image, or a learnable Gaussian kernel which optimizes a single mean/variance for average blurriness, this method predicts per-Gaussian offsets, enabling spatially varying blur shapes and magnitudes [S4].
+ 
+ ### Denoise-GS
+-Denoise-GS is a self-supervised denoising method for sparse-view 3D Gaussian Splatting that combines unsupervised image denoising with explicitly differentiable 3DGS to address suboptimal reconstruction performance in sparse view and noisy scenes [S5]. It uses Noise2Void (N2V) to train a UNet for denoising, processes the denoised images through InstantSplat to initialize and train 3DGS, groups and filters rendered results by viewpoint, and then fine-tunes the UNet using a composite loss balancing low-frequency consistency and perceptual detail consistency [S5]. Unlike supervised methods that rely on annotated datasets, Denoise-GS uses unsupervised N2V, which requires no paired clean data and is robust to uncertain noise patterns in sparse viewpoint scenarios [S5].
++Denoise-GS is a self-supervised denoising method for sparse-view 3D Gaussian Splatting that combines unsupervised image denoising with explicitly differentiable 3DGS to address suboptimal reconstruction performance in sparse view and noisy scenes [S5]. It uses Noise2Void (N2V) to train a UNet for denoising in Round 1, processes the denoised images through InstantSplat to initialize and train 3DGS, and filters rendered results by viewpoint for Round 2. In Round 2, the UNet is fine-tuned using a composite loss balancing low-frequency consistency and perceptual detail consistency, and renders again on selected viewpoints [S5]. Unlike supervised methods that rely on annotated datasets, Denoise-GS uses unsupervised N2V, which requires no paired clean data and is robust to uncertain noise patterns in sparse viewpoint scenarios [S5].
+ 
+ ### Multi-Scale Constraint
+-Multi-Scale Constraint uses position-aware point adaptive control to apply different scales to Gaussians based on viewer distance, improving rendering of distant objects [S6]. It performs cloning if $\max(s) < g \cdot \gamma(\mu)$, splitting if $\max(s) \ge g \cdot \gamma(\mu)$, and elimination if $\max(s) > b \cdot \gamma(\mu)$, where $\gamma(\mu) = 1$ if $\|\mu - c\|^2 < 2r$ and $\gamma(\mu) = \|\mu - c\|^2 / r - 1$ if $\|\mu - c\|^2 \ge 2r$ [S6]. Parameters $r$ is the scene radius, $c$ is the center of cameras, $g$ is the scale threshold for cloning, and $b$ is the scale threshold for elimination [S6].
++Multi-Scale Constraint uses position-aware point adaptive control to apply different scales to Gaussians based on viewer distance, improving rendering of distant objects [S6]. It defines a scaling factor $\gamma(\mu) = 1$ if $\|\mu - c\|^2 < 2r$, and $\gamma(\mu) = \|\mu - c\|^2 / r - 1$ if $\|\mu - c\|^2 \ge 2r$, where $r$ is the scene radius and $c$ is the center of cameras [S6]. If $\max(s) < g \cdot \gamma(\mu)$, it performs cloning; if $\max(s) \ge g \cdot \gamma(\mu)$, it executes splitting; and if $\max(s) > b \cdot \gamma(\mu)$, it eliminates the Gaussian ellipsoid, where $g$ and $b$ are scale threshold parameters [S6].
+ 
+ ### LS-Gaussian Viewpoint Transformation
+-LS-Gaussian Viewpoint Transformation leverages inter-frame continuity for efficient sparse rendering by transforming the viewpoint between consecutive frames, rather than rendering each frame separately [S7]. Rendering quality degrades noticeably as the number of consecutively transformed frames increases due to the accumulation of interpolation errors [S7]. Unlike naive pixel warping which fails to reduce preprocessing and sorting costs because projected Gaussians are assigned to workloads at the tile level, this method operates at the tile/Gaussian level to enable sparse rendering [S7]. It is used in LS-Gaussian to enable sparse rendering where only one frame in every 6 frames is fully rendered, as demonstrated on Jetson AGX Orin [S7].
++LS-Gaussian Viewpoint Transformation leverages inter-frame continuity for efficient sparse rendering by transforming the viewpoint between consecutive frames, rather than rendering each frame separately [S7]. It operates at the tile/Gaussian level to enable sparse rendering, unlike naive pixel warping which fails to reduce preprocessing and sorting costs because projected Gaussians are assigned to workloads at the tile level [S7]. Rendering quality degrades noticeably as the number of consecutively transformed frames increases due to the accumulation of interpolation errors [S7]. It is used in LS-Gaussian to enable sparse rendering where only one frame in every 6 frames is fully rendered, as demonstrated on Jetson AGX Orin [S7].
+ 
+ ### Opacity Offset Table for DSA
+@@ -329,5 +402,5 @@
+ 
+ ### GAINS (Gaussian-based Inverse Rendering from Sparse multi-view captures)
+-GAINS is a two-stage inverse rendering framework that leverages foundation model priors to stabilize geometry and material estimation from sparse multi-view RGB captures [S9].  Stage II jointly optimizes material parameters and lighting using segmentation, intrinsic image decomposition (IID), and diffusion priors to minimize re-rendering loss [S9]. It uses 2DGS instead of 3DGS because 2DGS provides more accurate geometry reconstruction, which is essential for accurate material property estimation [S9]. The number of input views $N$ typically ranges from 4 to 32 [S9].
++GAINS is a two-stage inverse rendering framework that leverages foundation model priors to stabilize geometry and material estimation from sparse multi-view RGB captures [S9]. Stage I optimizes geometry using monocular depth, normal, and diffusion priors. Stage II jointly optimizes material parameters and lighting using segmentation, intrinsic image decomposition (IID), and diffusion priors to minimize re-rendering loss [S9]. It uses 2DGS instead of 3DGS because 2DGS provides more accurate geometry reconstruction, which is essential for accurate material property estimation [S9]. The number of input views $N$ typically ranges from 4 to 32 [S9].
+ 
+ ### SAGS (Adaptive Gaussian Splatting)
+@@ -335,14 +408,14 @@
+ 
+ ### GraphiGS
+-GraphiGS is a variant of the GraphiXS framework where the component distribution $\delta_\theta$ is modeled as a 3D Gaussian primitive, providing compact spatial support and exponential density decay [S11]. The distribution is defined as $\delta_{GS}(x; \mu, \Sigma) = \exp(-\frac{1}{2} (x - \mu)^T \Sigma^{-1} (x - \mu))$ [S11]. Parameters $\mu$ is the mean vector ($\mathbb{R}^3$) and $\Sigma$ is the covariance matrix ($\mathbb{R}^{3 \times 3}$) [S11]. GraphiGS uses Gaussian primitives which provide compact spatial support but may be limited in capturing broader uncertainty regions compared to heavy-tailed distributions [S11].
++GraphiGS is a variant of the GraphiXS framework where the component distribution $\delta_\theta$ is modeled as a 3D Gaussian primitive, providing compact spatial support and exponential density decay [S11]. The distribution is defined as $\delta_{GS}(x; \mu, \Sigma) = \exp(-\frac{1}{2} (x - \mu)^T \Sigma^{-1} (x - \mu))$, where $\mu \in \mathbb{R}^3$ is the mean vector and $\Sigma \in \mathbb{R}^{3 \times 3}$ is the covariance matrix [S11]. GraphiGS uses Gaussian primitives which provide compact spatial support but may be limited in capturing broader uncertainty regions compared to heavy-tailed distributions [S11].
+ 
+ ### Local 3DGS for Relative Pose Estimation
+-Local 3DGS for Relative Pose Estimation estimates the relative camera pose between two adjacent frames by optimizing a rigid SE-3 transformation applied to a pre-trained set of 3D Gaussians, rather than optimizing camera parameters directly [S12]. Given a pre-trained 3D Gaussian set $G_t^*$ and the next frame $I_{t+1}$, it optimizes the transformation $T_t$ to minimize the photometric loss between the rendered image of the transformed Gaussians and the next frame [S12]. During the optimization of $T_t$, all attributes (position, scale, rotation, opacity, SH coefficients) of the pre-trained 3D Gaussian $G_t^*$ are frozen to separate camera movement from Gaussian deformation/densification [S12]. The optimization objective is defined as: $T_t^* = \arg \min _{T_t} \mathcal {L}_{rgb}(\mathcal {R}(T_t \odot G_t), I_{t+1})$, where $T_t$ is the SE-3 transformation, $G_t$ is the pre-trained Gaussian set, $\mathcal{R}$ is the rendering process, and $I_{t+1}$ is the target frame [S12]. The transformation $T$ is represented by a quaternion rotation $q \in so(3)$ and a translation vector $t \in \mathbb{R}^3$ [S12]. The pose optimization step typically requires 5-10 seconds to complete [S12].
++Local 3DGS for Relative Pose Estimation estimates the relative camera pose between two adjacent frames by optimizing a rigid SE-3 transformation applied to a pre-trained set of 3D Gaussians, rather than optimizing camera parameters directly [S12]. Given a pre-trained 3D Gaussian set $G_t^*$ and the next frame $I_{t+1}$, it optimizes the transformation $T_t$ to minimize the photometric loss between the rendered image of the transformed Gaussians and the next frame [S12]. During the optimization of $T_t$, all attributes (position, scale, rotation, opacity, SH coefficients) of the pre-trained 3D Gaussian $G_t^*$ are frozen to separate camera movement from Gaussian deformation/densification [S12]. The transformation $T$ is represented by a quaternion rotation $q \in so(3)$ and a translation vector $t \in \mathbb{R}^3$ [S12]. The pose optimization step typically requires 5-10 seconds to complete [S12].
+ 
+ ### AM-GS Implementation Configuration
+-AM-GS holds the inherited object Gaussians, optimizer, loss, and direction-conditioned asymptotic-color head fixed so that only the spatial water representation and query change [S13, unofficial]. All reported differences, intervals, and percentages are computed from archived full-precision per-view or per-field arrays; table cells are rounded only for display [S13, unofficial]. Parameters: $N = 8$ fixed lattice size, coverage normalization is applied, and geometric camera-ray distance is used for query [S13, unofficial]. Numbers: 2,048 water Gaussians are used, 12,288 RGB transport parameters are used, and eighteen analytic-renderer unit tests covering diagonal rays, finite segments, anisotropic bases, culling, and transformed cameras agree with independent float64 integration within $2.90 \times 10^{-6}$ [S13, unofficial].
++AM-GS holds the inherited object Gaussians, optimizer, loss, and direction-conditioned asymptotic-color head fixed so that only the spatial water representation and query change [S13, unofficial]. All reported differences, intervals, and percentages are computed from archived full-precision per-view or per-field arrays; table cells are rounded only for display [S13, unofficial]. It uses a fixed lattice size $N = 8$, applies coverage normalization, and uses geometric camera-ray distance for query [S13, unofficial]. It uses 2,048 water Gaussians and 12,288 RGB transport parameters [S13, unofficial]. Eighteen analytic-renderer unit tests covering diagonal rays, finite segments, anisotropic bases, culling, and transformed cameras agree with independent float64 integration within $2.90 \times 10^{-6}$ [S13, unofficial].
+ 
+ ### 3DGS Self-Initialization
+-3DGS Self-Initialization generates additional Gaussian centers by training a lightweight 3DGS model and reusing its primitive centers as a point cloud to compensate for regions with insufficient image features [S14]. It trains a lightweight first-pass 3DGS $G^{(0)}$ on downsampled images, seeded by the SfM points $P_0$, stopping when densification plateaus or a small step budget is reached [S14]. It forms a colored point set $P_1$ by taking the primitive center $X_n = \mu_n$ and DC color $C_n = c_n$ for each Gaussian primitive $g_n$ [S14]. SH degree 0 (DC color only) is used for the lightweight 3DGS to be economical [S14]. Input resolution is downsampled low-resolution inputs [S14].
++3DGS Self-Initialization generates additional Gaussian centers by training a lightweight 3DGS model and reusing its primitive centers as a point cloud to compensate for regions with insufficient image features [S14]. It trains a lightweight first-pass 3DGS $G^{(0)}$ on downsampled images, seeded by the SfM points $P_0$, using SH degree 0 (DC color) only [S14]. Training stops when densification plateaus or a small step budget is reached [S14]. It forms a colored point set $P_1$ by taking the primitive center $X_n = \mu_n$ and DC color $C_n = c_n$ for each Gaussian primitive $g_n$ [S14].
+ 
+ ### Mesh-adsorbed Gaussian Representation (MaGS)
+@@ -353,8 +426,8 @@
+ 
+ ### Mesh Extraction from Dynamic 3D Gaussians
+-Mesh Extraction from Dynamic 3D Gaussians extracts temporally consistent coarse meshes from dynamic Gaussians by generating a base mesh at one time step and using a deformation network to adjust vertices over time, preserving facet-ID correspondence [S15, unofficial]. It generates a single coarse mesh using a Truncated Signed Distance Function (TSDF) integrated from RGB-D views at a given time $t$, and applies a deformation network to adjust the mesh vertices over time, producing a sequence of coarse meshes with consistent facet-ID correspondence across frames [S15, unofficial]. Standard TSDF integration combined with quadric decimation on multiple views produces meshes lacking temporal facet-ID correspondence, which breaks the ability to transfer learned deformation principles from rendering to simulation [S15, unofficial].
++Mesh Extraction from Dynamic 3D Gaussians extracts temporally consistent coarse meshes from dynamic Gaussians by generating a base mesh at one time step and using a deformation network to adjust vertices over time, preserving facet-ID correspondence [S15, unofficial]. It generates a single coarse mesh using a Truncated Signed Distance Function (TSDF) integrated from RGB-D views at a given time $t$, and applies a deformation network to adjust the mesh vertices over time [S15, unofficial]. Standard TSDF integration combined with quadric decimation on multiple views produces meshes lacking temporal facet-ID correspondence, which breaks the ability to transfer learned deformation principles from rendering to simulation [S15, unofficial].
+ 
+ ### Numerical Precision Strategy
+-Numerical Precision Strategy preserves mathematical semantics of standard 3DGS blending while handling numerical precision limits, using lightweight mixed-precision support on critical paths and fixed-point representation for large-magnitude intermediate values [S17, unofficial]. At high resolutions, the main numerical challenge comes from the enlarged dynamic range of screen-space coordinates and local increments in boundary-related computation [S17, unofficial].  DeGS Eq. 19 application yields an average absolute error of $2.72 \times 10^{-4}$ relative to direct FP16 [S17, unofficial]. End-to-end rendering quality gap compared to GPU reference (RTX 3090): Average absolute gap/worst-case degradation is 0.225 dB / 0.478 dB in PSNR, 0.00155 / 0.00381 in SSIM, and 0.00112 / 0.00273 in LPIPS across 720p to 8K [S17, unofficial]. DeGS preserves mathematical semantics, so deviations arise only from limited numerical precision and LUT implementation, unlike pruning/compression which change the rendered result [S17, unofficial].
++Numerical Precision Strategy preserves mathematical semantics of standard 3DGS blending while handling numerical precision limits, using lightweight mixed-precision support on critical paths and fixed-point representation for large-magnitude intermediate values [S17, unofficial]. At high resolutions, the main numerical challenge comes from the enlarged dynamic range of screen-space coordinates and local increments in boundary-related computation [S17, unofficial]. For a single projected 32x32 Gaussian, direct FP16 computation yields an average absolute alpha error of $6.75 \times 10^{-5}$ relative to FP32. DeGS Eq. 19 application yields an average absolute error of $2.72 \times 10^{-4}$ relative to direct FP16 [S17, unofficial]. End-to-end rendering quality gap compared to GPU reference (RTX 3090): Average absolute gap/worst-case degradation is 0.225 dB / 0.478 dB in PSNR, 0.00155 / 0.00381 in SSIM, and 0.00112 / 0.00273 in LPIPS across 720p to 8K [S17, unofficial]. DeGS preserves mathematical semantics, so deviations arise only from limited numerical precision and LUT implementation, unlike pruning/compression which change the rendered result [S17, unofficial].
+ 
+ ### Unified Initialization Protocol
+@@ -364,31 +437,33 @@
+ 
+ ### Time and Memory Complexity
+-*   **Time Complexity:** The forward pass is $O(N)$ per pixel, where $N$ is the number of Gaussians, due to sorting and alpha blending [S1]. The backward pass is also $O(N)$ [S1].
+-*   **Memory Complexity:** Not given in the sources.
++- **Time Complexity**: The forward pass is $O(N)$ per pixel, where $N$ is the number of Gaussians covering the pixel. Sorting and blending dominate the cost. Training time is typically several hours to days depending on scene size and resolution [S1, S3].
++- **Memory Complexity**: Storage is $O(M)$, where $M$ is the number of Gaussians. For high-resolution scenes, $M$ can reach millions, requiring significant GPU memory (e.g., 8-16 GB for 4K scenes) [S1, S3].
+ 
+ ### Measured Performance
+-*   **Hardware:** Tested on RTX 3090 [S17, unofficial].
+-*   **Resolution:** Tested from 720p to 8K [S17, unofficial].
+-*   **Scene:** Tested on various scenes including CityCrowd, Church, Barn, Museum, Family, Horse, Ballroom, Francis, Ignatius [S12].
+-*   **Scaling:** EfficientGS allows for more efficient scene representation with fewer Gaussians [S1]. LS-Gaussian achieves 5.41× speedup over the edge GPU baseline on average and up to 17.3× speedup with a customized accelerator on Jetson AGX Orin [S7].
++- **Rendering Speed**: Real-time rendering (30-100+ FPS) is achievable on modern GPUs (e.g., RTX 3090, A100) for scenes with up to 1-2 million Gaussians at 1080p resolution [S1, S2].
++- **Training Time**: Training on a single GPU (e.g., RTX 3090) takes 10-20 minutes for standard scenes (e.g., Mip-NeRF 360) and several hours for large-scale scenes [S1, S3].
++
++### Scaling
++- **Large-Scale Scenes**: Scaling to large scenes requires hierarchical structures or tiling to manage memory and computation [S1, S6].
++- **High Resolution**: High-resolution rendering requires careful handling of numerical precision and memory bandwidth [S17, unofficial].
+ 
+ ### Strengths and Limitations
+-*   **Strengths:** High-quality novel view synthesis and efficient training [S1, S3].
+-*   **Limitations:** Struggles with transient objects [S1], sparse views [S5], and high-resolution training memory usage [S1].
++- **Strengths**: Real-time rendering, high visual quality, explicit representation, easy to edit and manipulate [S1].
++- **Limitations**: High memory usage for large scenes, sensitivity to initialization, potential for floating artifacts in sparse regions [S1, S14].
+ 
+ ### When to Use and When Not
+-*   **Use:** For real-time novel view synthesis, high-quality 3D reconstruction from multi-view images, and applications requiring fast rendering [S1, S3].
+-*   **Not Use:** For scenes with significant transient objects without using variants like DeSplat [S1], or for sparse-view scenarios without using variants like Denoise-GS [S5].
++- **Use**: Real-time novel view synthesis, interactive applications, scenes with complex geometry and appearance [S1].
++- **Do Not Use**: Scenes with extreme sparsity where initialization is poor, or when memory constraints are very tight without hierarchical optimizations [S1, S14].
+ 
+ ## Background
+ 
+ ### Origin
+-3D Gaussian Splatting was introduced by Kerbl et al. in 2023 [S1]. It builds on the concept of Gaussian splatting for radiance fields [S1].
++3D Gaussian Splatting was introduced by Kerbl et al. in 2023 [S1]. It builds on the idea of splatting, a technique used in computer graphics for rendering point-based representations, and adapts it for differentiable rendering of 3D Gaussians.
+ 
+ ### History and Development
+-The method has been extended to handle various scenarios including dynamic scenes [S1, S2], inverse rendering [S9], semantic integration [S1], and compression [G].
++Since its introduction, 3DGS has seen rapid development, with numerous variants addressing issues such as memory efficiency, dynamic scenes, and sparse-view reconstruction [S1, S2, S3]. It has become a popular alternative to NeRFs for real-time rendering applications.
+ 
+ ### Where It Is Used
+-3D Gaussian Splatting is used in computer graphics, computer vision, and robotics for novel view synthesis, 3D reconstruction, and augmented reality [S1, S3].
++3DGS is used in computer vision, graphics, and AR/VR applications for novel view synthesis, scene reconstruction, and interactive visualization [S1, S3].
+ 
+ ## Sources

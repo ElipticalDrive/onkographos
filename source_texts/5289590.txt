@@ -1,0 +1,375 @@
+CUDA accelerated gradient boosted decision trees and random forests for NVIDIA GPUs. Fastest-growing tree. - perf(metric): parallel IEEE-754 radix sort for CPU AUCMetric and AveragePrecisionMetric by maxwbuckley · Pull Request #725 · MechaFauna-ai/Falcata
+
+perf(metric): parallel IEEE-754 radix sort for CPU AUCMetric and AveragePrecisionMetric by maxwbuckley · Pull Request #725 · MechaFauna-ai/Falcata · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+maxwbuckley
+commented
+Dec 1, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Collaborator
+Updated after review (2026-12-03): the sort was reworked to fix the OpenMP thread churn.
+Design: a single parallel region with two barriers. Sampled splitters give one bucket per thread; each thread converts and counts, then scatters, then radix-sorts its own bucket with a one-sweep 8-byte histogram.
+Team size: the same as Common::ParallelSort uses for the same row count, so threads are created and exit exactly where master's are. The counts are identical to master's (54/819/69 at 8,192–200,000 rows, 8/23 threads).
+Threshold: below 8,192 rows, master's comparison sort is kept.
+Identity: 720 AUC/AP values (float.hex) match master. These cover n from 100 to 1M, ties, float32, all-equal and NaN scores, no/integer/uniform weights, and 1–23 threads. Training histories and model text also match in 36 runs.
+Timing vs master (median of 5 interleaved pairs, ratio = master/PR):
+policy
+threads
+8,192 rows eval / train
+65,536 eval / train
+5M eval / train
+default
+8
+15.4x / 1.32x
+2.59x / 1.69x
+2.68x / 2.00x
+default
+23
+2.02x / 1.05x
+3.10x / 1.06x
+3.34x / 2.30x
+OMP_WAIT_POLICY=active
+8
+2.43x / 1.34x
+2.97x / 2.28x
+2.63x / 2.12x
+OMP_WAIT_POLICY=active
+23
+2.52x / noise*
+3.48x / 1.33x
+3.46x / 2.76x
+*active/23/8,192 training is noise-dominated: master vs master itself ranged 0.14–2.01.
+Summary
+Replaces the O(N log N) Common::ParallelSort indirect index sort + random-gather scan in CPU AUCMetric::Eval and AveragePrecisionMetric::Eval (src/metric/binary_metric.hpp) with a parallel O(N) 8-bit IEEE-754 LSD Radix Sort over compact {key, flags} / {key, weight, flags} entries (for num_data_ >= 4096):
+Descending order-preserving IEEE-754 uint64_t key bijection (DoubleToDescendingKey):
+Normalizes -0.0 to +0.0 before bit-casting so -0.0 and +0.0 map to the exact same key and tie group (matching cur_score != threshold).
+Handles all finite values, subnormals, and ±inf strictly in descending score order.
+Zero random cache misses in tie-group aggregation:
+Packs label flags (label > 0 and label <= 0, preserving NaN-label semantics) and weight directly alongside key, so the final sequential tie-group scan streams contiguously with zero random label_[idx] / score[idx] lookups.
+Single OpenMP parallel region (num_threads(...)) with pass skipping & pass-0 histogram fusion:
+Simultaneously checks for any std::isnan(score[i]), converts scores to keys, detects uniform key bytes via XOR/OR bitmask (skipping constant passes — e.g. 0 passes on all-ties), and builds pass-0 per-thread histograms in a single pass.
+Exactness-certified weighted fast path + clean fallbacks:
+During Init, ComputeSumWeightsAndCheckOrderIndependence verifies in the existing sum_weights_ pass whether every subset sum of weights_ is mathematically exact in IEEE-754 double (sum_exp < min_lsb_exp + 52 for finite non-negative float weights, zero rounding error regardless of within-tie order). When certified (e.g., integer/class/bounded sample weights), weighted AUC/AP uses the radix path; otherwise (extreme dynamic range, negative/NaN/Inf/-0.0f weights, LABEL_T_USE_DOUBLE), it falls back to Common::ParallelSort.
+Also falls back cleanly to Common::ParallelSort (now with pre-sized std::iota index vector) when num_data_ < 4096, any score[i] is NaN, or temporary buffer allocation (std::nothrow) fails.
+Zero retained memory: Temporary radix buffers (32 * N bytes during Eval) are freed immediately on return from Eval(), keeping Eval() stateless/const/thread-safe and avoiding persistent per-metric memory overhead.
+Deduplicated accumulators: Shared AUCAccumulator, APAccumulator, and EvalBinaryRankingMetric eliminate duplicated tie-group loops across AUCMetric and AveragePrecisionMetric.
+Benchmarks (Paired Interleaved A/B/B/A, CPU 24-core Intel Core Ultra 9 285K)
+End-to-end binary CPU training (device_type="cpu", num_threads=24, num_leaves=31, deterministic=True) + validation evaluation (base d5654c79 vs perf/cpu-auc-ap-radix-sort, 4 samples/side for 1M–5M workloads and 6 samples/side for 2K guard, strict interleaved A/B/B/A/... order under bench.lock):
+Workload
+Valid Rows
+Rounds
+Base Median (s)
+New Median (s)
+Speedup
+Delta
+Parity (Eval Array + Model MD5)
+auc_valid_1m_20r
+1,000,000
+20
+2.2652
+1.8579
+1.22x
+-18.0%
+EXACT (791b6e30…)
+auc_valid_5m_10r
+5,000,000
+10
+3.4666
+2.0810
+1.67x
+-40.0%
+EXACT (389ded3d…)
+ap_valid_1m_20r
+1,000,000
+20
+2.3353
+1.9086
+1.22x
+-18.3%
+EXACT (ac5c33e0…)
+auc_weighted_1m_15r
+1,000,000
+15
+1.6422
+1.4373
+1.14x
+-12.5%
+EXACT (b7b7af04…)
+auc_small_2k_50r (guard)
+2,000
+50
+0.3417
+0.3491
+0.98x
++2.2% (noise; fallback path)
+EXACT (1fed663d…)
+Bit-Identity Proof
+Unweighted: Within each tie group, cur_pos and cur_neg are exact integers (< 2^31 << 2^53), hence 100% invariant to within-tie ordering. Tie groups are visited in identical strictly descending IEEE-754 order (with -0.0 and +0.0 merged into the same tie group) and reduced through the exact same sequential floating-point operations.
+Weighted: Radix sort is only used when ComputeSumWeightsAndCheckOrderIndependence mathematically proves every subset sum of weights_ is an exact integer multiple of 2^min_lsb_exp strictly below 2^(min_lsb_exp + 52) (zero IEEE-754 double rounding error in any permutation). All other weight distributions fall back to the exact Common::ParallelSort baseline.
+Empirical verification: Every benchmark workload verified exact IEEE-754 hex equality of every per-round metric value (float(v).hex()) and exact model MD5 vs origin/master.
+Verification
+Built _falcata and testfalcata with -DUSE_WERROR=ON (g++ + nvcc): 0 warnings, 0 errors.
+C++ gtests: ./testfalcata --gtest_filter="*AUC*:*Binary*:*Metric*:*AveragePrecision*" — 19/19 passed, including new tests/cpp_tests/test_binary_ranking_metrics_radix.cpp covering key bijection, -0.0/+0.0, ±inf, subnormals, NaN scores, NaN/fractional/all-pos/all-neg labels, boundary sizes {1, 2, 10, 4095, 4096, 4097}, 500K 1-thread & 4-thread parity, weighted exact/wide-range paths, and concurrent Eval.
+Python pytests:
+tests/python_package_test/test_binary_ranking_metrics_radix.py & test_average_precision_zero_weights.py — 38/38 passed.
+tests/python_package_test/test_engine.py -k "auc or average_precision" — 2/2 passed.
+Linters: bash .ci/check-omp-pragmas.sh, git diff origin/master --check, cpplint, ruff check, and ruff format --check all passed cleanly.
+maxwbuckley
+added 3 commits
+December 1, 2026 06:08
+perf(metric): parallel IEEE-754 radix sort for CPU AUCMetric and Aver…
+…
+b73d58a
+```
+…agePrecisionMetric
+```
+refactor(metric): release radix buffers per Eval, deduplicate accumul…
+…
+783b92a
+```
+…ators, and tighten tests
+```
+chore(metric): satisfy cpplint runtime/int and force parallel thread …
+…
+901e152
+```
+…count in radix test
+```
+maxwbuckley
+commented
+Dec 1, 2026
+Copy link
+Copy Markdown
+Collaborator
+Author
+Code Review Summary (Codex + Claude)
+Two rounds of independent Codex (gpt-6.1-terra, reasoning effort high) and Claude (--effort high) reviews were run against origin/master:
+Round 1 Findings & Fixes
+Codex (0 P0, 0 P1, 1 P2) & Claude (0 P0, 1 P1, 5 P2):
+[P1/P2] Retained per-metric scratch memory (32n bytes held for booster lifetime): Fixed by replacing retained mutable scratch members with temporary BinaryRankBuffers released immediately on return from Eval() (with std::nothrow fallback to Common::ParallelSort), eliminating persistent memory retention across multiple metrics/validation sets and keeping Eval() stateless/thread-safe. Re-benchmarked A/B/B/A under bench.lock confirming full 1.14x–1.67x end-to-end speedups and 100% bit-identity.
+[P2] Duplicated tie-group reduction loops: Deduplicated all 6 loops via shared AUCAccumulator, APAccumulator, and EvalBinaryRankingMetric<Accumulator>.
+[P2] ScopedOmpThreads test helper pinning thread count: Fixed to save and restore FLC_DEFAULT_NUM_THREADS instead of OMP_NUM_THREADS().
+[P2] Test accuracy for AvoidInf-sanitized Metadata paths: Added direct C++ coverage of raw NaN labels (EncodeBinaryLabelFlags + EvalBinaryRankingMetric) and updated Python test names/comments to accurately reflect Dataset init_score sanitization.
+Round 2 Findings & Fixes
+Codex: 0 findings ("No actionable correctness or blocking issues were identified in the changes.")
+Claude: 0 P0, 1 P1, 2 P2:
+[P1] cpplint runtime/int on MSVC unsigned long idx = 0; (_BitScanForward): Fixed by adding // NOLINT(runtime/int) and verified cpplint passes with 0 errors on both C++ files.
+[P2] Ensure parallel OpenMP path runs on 1-vCPU CI runners + tighten wide-range weight Python test: Wrapped the multi-threaded half of LargeScale500KSingleAndMultiThread in ScopedOmpThreads guard(4) and asserted pytest.approx against sklearn for the Python wide-range-weight fallback test.
+[P2] Document temporary 32n-byte peak memory during Eval(): Documented in PR description above.
+chatgpt-codex-connector
+Bot
+commented
+Dec 1, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Codex Review Summary: ✅ Completed
+This comment shows the latest Codex review activity on this pull request.
+Review
+Status
+Commit
+Review trigger
+📝 Code Review
+✅ Completed 2026-12-01T05:54:36.275876Z
+901e152
+PR opened
+ℹ️ About Codex in GitHub
+Your team has set up Codex to review pull requests in this repo. Reviews are triggered when you
+Open a pull request for review
+Mark a draft as ready
+Comment "@codex review" or "@codex security review".
+Codex reacts with 👀 while any review is running, comments if it has suggestions, and reacts with 👍 once all reviews finish with no findings.
+maxwbuckley
+and others
+added 4 commits
+December 1, 2026 15:20
+style: fix lint (ruff format)
+…
+abb3dd6
+```
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+```
+fix: test NaN rejection in the radix sort without sorting NaN scores
+…
+36e9b76
+```
+BinaryRankingMetricsRadix.NaNScoresFallback called Eval with NaN scores,
+which falls back to Common::ParallelSort with the comparator
+score[a] > score[b]. That is not a strict weak ordering when NaN is
+present (undefined behaviour, already on master), and the MSVC Debug
+build aborts with "sequence not ordered". Assert instead that
+ParallelRadixSortEntries returns nullptr for NaN input (the signal that
+sends Eval to the fallback), for unweighted and weighted entries, at 1
+and 4 threads (serial and 2- and 4-way parallel paths), with a non-NaN
+control so a nullptr from allocation failure cannot pass the test.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Merge master into perf/cpu-auc-ap-radix-sort
+1588bca
+perf: run the AUC/AP radix sort serially unless the full team can be …
+…
+0e67048
+```
+…used
+
+The radix sort's parallel region used num_threads(min(T, n/4096)), so every
+Eval on a validation set of 8,192 to 4,096*T rows asked libgomp for a smaller
+team than the training regions around it; libgomp retires the surplus pool
+threads and the next full-size region re-creates them (354 clone() calls
+instead of 54 over a 50-round training with an 8,192-row AUC set at 8
+threads). Keeping the full team and giving the surplus threads empty ranges
+avoids that, but measured worse: at 23 threads every one of the sort's
+barriers then waits for idle threads to wake, and an 8,192-row Eval took
+6.1 ms against 0.31 ms for the PR and 1.1 ms on master. The parallel path
+now runs only when every thread gets at least 4,096 rows (n >= 4,096*T) and
+uses the full team; smaller sets take the existing serial path. Both paths
+produce the same stable order, so AUC/AP values are unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+maxwbuckley
+commented
+Dec 2, 2026
+Copy link
+Copy Markdown
+Collaborator
+Author
+TL;DR: Not merging for now. The radix sort is bit-identical and much faster per Eval, but its per-call thread-count changes re-create OpenMP threads (about 300–1,100 extra per 50 rounds). Under OMP_WAIT_POLICY=active, 8,192-row/23-thread training took 4.5–7.3 s against 0.14 s without the churn. A fixed-team variant avoids that but is 2.5x slower than master on default libgomp settings, so neither version is a clear win yet.
+Supporting detail (skippable)
+Bit-identity: 360 AUC/AP keys (float.hex) were identical to master, covering n from 100 to 1M, ties, NaN, weights and 1–23 threads. Tests pass.
+OpenMP thread creations, 50 rounds with an AUC validation set (8 P + 16 E core box, gcc 11 libgomp):
+rows / threads
+master
+PR
+PR with a fixed team (n ≥ 4096×T, else serial)
+8,192 / 8
+54
+354
+54
+8,192 / 23
+819
+1,119
+69
+65,536 / 23
+69
+419
+69
+Timing, default libgomp, medians of 5 interleaved pairs:
+workload
+master
+PR
+fixed team
+Eval ms, 8,192 rows / 23 threads
+1.28
+0.265
+0.358
+Eval ms, 65,536 rows / 23 threads
+4.63
+5.81 (bimodal)
+1.13
+train s, 8,192 rows / 23 threads
+1.27
+0.48
+3.24
+train s, 5M rows / 23 threads
+2.84
+1.46
+1.47
+On this box a full 23-thread team sleeps between regions with default settings, and each wake costs about 0.7 ms. The PR's resizing happens to dodge that, while a fixed team pays it.
+With threads kept spinning (OMP_WAIT_POLICY=active), the ranking flips. The PR took 4.5 s and the fixed team 0.14 s; these are single runs.
+The fixed-team variant is commit 0e670481 on our review branch, if useful.
+Suggestion: keep a fixed team size across calls, and only parallelise the sort when n is large enough that the wake cost is amortised. Then re-time under both wait policies.
+🤖 Generated with Claude Code
+Merge remote-tracking branch 'origin/master' into lintfix/pr-725
+e0bb44d
+maxwbuckley
+mentioned this pull request
+Dec 3, 2026
+cpu: master trains ~20x slower at 23-24 threads than at 8 on hybrid CPUs (libgomp sleep/wake between parallel regions)
+#752
+Open
+maxwbuckley
+and others
+added 3 commits
+December 3, 2026 13:39
+perf: sort AUC/AP scores in one parallel region, with master's team size
+…
+a9cd1f8
+```
+The radix sort ran up to eight LSD passes with two or three team-wide
+synchronisations each. On a machine whose idle OpenMP threads sleep
+between regions each of those wakes the team, so the parallel sort was
+slow; the previous fix sorted serially below 4,096 rows per thread,
+which lost to master's sort at 23 threads.
+
+The parallel path is now a sample sort: splitters from a strided sample
+cut the key range into one bucket per thread; each thread converts and
+counts its slice, scatters it into the buckets and radix-sorts one bucket
+on its own. That is one region with two barriers. The serial radix sort
+builds all eight byte histograms in one sweep.
+
+The region asks for the team Common::ParallelSort uses for the same row
+count (one thread per 1,024 rows, at most OMP_NUM_THREADS()), so libgomp
+retires and creates pool threads exactly where master's sort does. A
+fixed full team was tried: it creates no more threads, but at 16,384 rows
+and 23 threads with OMP_WAIT_POLICY=active it made training slower.
+
+Equal keys always land in the same bucket and the accumulation only needs
+equal keys to be contiguous (counts are integers; weighted sums are taken
+only when exact in any order), so results stay bit-identical to master.
+The radix path starts at 8,192 rows instead of 4,096; below that master's
+comparison sort is kept.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Merge remote-tracking branch 'origin/master' into lintfix/pr-725
+13ea931
+test: cap the radix sort test's OpenMP teams at the default thread count
+…
+126b572
+```
+A team larger than the process default makes LLVM libomp allocate thread
+descriptors it never frees, and the clang-17 sanitizer job's LeakSanitizer
+reports them at exit (11520 bytes in 8 allocations from libomp.so.5).
+Skip team sizes above OMP_NUM_THREADS(); 24-thread machines still cover
+teams of 8 and 23.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+Hide details
+View details
+maxwbuckley
+merged commit d7031b0
+into
+master
+Dec 3, 2026
+22 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

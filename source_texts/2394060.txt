@@ -1,0 +1,138 @@
+# mojo-noise
+
+`mojo-noise` is a Mojo port of the compute-heavy noise generators from Casey
+Duncan's Python [`noise`](https://pypi.org/project/noise/) package. It provides
+drop-in scalar signatures for improved Perlin noise and simplex noise, plus
+NumPy array support for generating complete textures and point clouds in one
+FFI call.
+
+The port targets `noise` 1.2.2 and deliberately preserves its float32
+arithmetic, fixed permutation table, repeat handling, base offsets, and
+normalized fractional Brownian motion (fBm) behavior.
+
+## Coverage
+
+Covered:
+
+- `pnoise1`, `pnoise2`, and `pnoise3`
+- `snoise2`, `snoise3`, and `snoise4`
+- `octaves`, `persistence`, and `lacunarity`
+- Perlin repeat periods and integer base offsets
+- `snoise2` one-axis and two-axis tiling and floating-point base offsets
+- Broadcastable NumPy coordinate arrays, also available through the explicit
+  `*_array` aliases
+
+Not covered:
+
+- the upstream package's GLSL shader text helpers
+- the older pure-Python `BaseNoise` and `TileableNoise` classes
+- user-defined permutation tables or seeded tables, which are not part of the
+  upstream six-function API
+
+## Install
+
+The repository pins the Mojo nightly used to build and test it:
+
+```bash
+pixi install
+pixi run build
+```
+
+The build produces `dist/libmojo-noise.so`. Pixi sets `PYTHONPATH=python` for
+the repository tasks and commands.
+
+## Usage
+
+Scalar calls use the same names and argument order as `noise`:
+
+```python
+import mojo_noise as noise
+
+value = noise.pnoise3(
+    0.1, 0.2, 0.3,
+    octaves=4,
+    persistence=0.5,
+    lacunarity=2.0,
+    repeatx=64,
+    repeaty=64,
+    repeatz=64,
+    base=7,
+)
+print(value)
+```
+
+Passing arrays evaluates a whole broadcast grid in one Mojo call:
+
+```python
+import numpy as np
+import mojo_noise as noise
+
+x = np.linspace(0, 8, 512, dtype=np.float32)[:, None]
+y = np.linspace(0, 8, 512, dtype=np.float32)[None, :]
+texture = noise.snoise2(x, y, octaves=4)
+print(texture.shape, texture.dtype)  # (512, 512) float32
+```
+
+Large 4D simplex batches can explicitly use the GPU:
+
+```python
+cloud = noise.snoise4(x, y, z, w, octaves=3, device="gpu")
+```
+
+CPU is always the default and remains the fallback. An explicit GPU request
+raises an error if the GPU is unavailable, has insufficient free memory, the
+batch exceeds the 2 GB device-memory limit (capped at 75,000,000 points; each
+point costs 20 B on the device) or GPU execution fails. The free-memory check runs
+once per process and is cached; call `mojo_noise._reset_gpu_headroom()` if the
+shared GPU's occupancy changes underneath a long-lived process.
+
+Run these examples with `pixi run python example.py`.
+
+## Benchmarks
+
+Measured with `pixi run bench` on an Intel Xeon E5-2697 v4 at 2.30 GHz,
+72 logical CPUs, Linux 6.8.0-147-generic, glibc 2.39. Times are the best of
+three runs and include the public Python wrapper. Array rows compare one
+`mojo-noise` batch call with the scalar loop required by upstream `noise`
+1.2.2.
+
+| Kernel | mojo-noise | noise 1.2.2 | Speedup |
+|---|---:|---:|---:|
+| pnoise2 262k points, 1 octave | 6.32 ms | 259.01 ms | 41.0x |
+| pnoise2 262k points, 6 octaves | 15.45 ms | 376.63 ms | 24.4x |
+| snoise2 262k points, 1 octave | 6.28 ms | 258.29 ms | 41.1x |
+| snoise3 200k points, 4 octaves | 13.32 ms | 317.79 ms | 23.9x |
+| snoise4 100k points, 3 octaves | 12.71 ms | 169.77 ms | 13.4x |
+| pnoise2 20k scalar Python calls | 31.28 ms | 5.43 ms | 0.17x |
+
+The optional GPU path for `snoise4` (3 octaves, random float32 coordinates,
+best of 3 per run, shared host under load). The "before" column (showing the
+~30 ms `nvidia-smi` overhead per call) is retained for history; current code
+caches the headroom check once per process.
+
+| points | CPU | GPU before | speedup before | GPU after | speedup after |
+|---|---:|---:|---:|---:|---:|
+| 4,099 | 2.62 ms | 31.91 ms | 0.08x | 0.16 ms | 16.3x |
+| 65,536 | 8.18 ms | — | — | 0.41 ms | 20.0x |
+| 100,000 | 11.02 ms | — | — | 0.43 ms | 25.6x |
+| 262,144 | 21.65 ms | 27.38 ms | 0.79x | 1.21 ms | 17.9x |
+| 1,000,000 | 63.55 ms | 33.78 ms | 1.80x | 2.98 ms | 21.3x |
+
+GPU results differ from the CPU path by at most 2e-6 absolute for every batch
+measured up to 1M points; the largest per-point relative difference sits at
+points whose value is ~1e-6 (see the accuracy note below). Runs at 1M points
+repeat bit-for-bit.
+
+The GPU is faster at every size real callers reach, but the margin is not
+uniform: a fixed ~2.3 ms of device setup per call (measured with n=0) dominates
+the kernel time at every size tested. Repeated single-call samples are noisy at
+that scale (n=4099 measured 0.16-1.78 ms across passes), so treat those margins
+as order-of-magnitude. The CPU still wins on tiny batches: at n=17 the CPU takes
+0.029 ms and the GPU 0.140 ms (0.21x); the GPU takes the lead by n=258 (1.4x).
+The GPU row that used to be listed here (1M points, 518 ms CPU / 110 ms GPU,
+4.68x) could not be reproduced and has been removed rather than carried forward.
+
+The scalar result is intentionally included: upstream's direct CPython C
+extension is much faster for repeated one-point calls. This port is useful
+when coordinates can be submitted as arrays, allowing the FFI and array
+conversion costs to be amortized.

@@ -1,0 +1,286 @@
+Write Java. Run on GPUs. Fast. Contribute to beehive-lab/TornadoVM development by creating an account on GitHub.
+
+[cuda] Pinned and mapped (zero-copy) host memory: XArray.allocate(n, HostMemoryType) by mikepapadim · Pull Request #1139 · beehive-lab/TornadoVM · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+mikepapadim
+commented
+Sep 28, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Member
+Adds page-locked host memory for TornadoVM arrays on the CUDA backend:
+pinned arrays, for full-speed asynchronous DMA;
+mapped arrays, for zero-copy access from kernels.
+Both are validated against an equivalent native CUDA program compiled with nvcc.
+API
+```
+FloatArray input  = FloatArray.allocate(n, HostMemoryType.PINNED);   // page-locked from the start
+FloatArray stream = FloatArray.allocate(n, HostMemoryType.MAPPED);   // page-locked + mapped: kernels use it in place
+FloatArray plain  = FloatArray.allocate(n, HostMemoryType.PAGEABLE); // same as new FloatArray(n)
+```
+HostMemoryType (PAGEABLE, PINNED, MAPPED), in api.memory.
+allocate(int, HostMemoryType) on all 11 native array types.
+SPI: TornadoRuntime.allocateHostMemory asks each backend in turn (TornadoBackend.allocateHostMemory, a default null) and falls back to ordinary memory. The arrays therefore work, and behave identically, on every backend and when page-locked memory runs out.
+Lifetime is the same as today's arrays: the memory is freed when the array becomes unreachable.
+CUDA backend
+Allocation: cuMemHostAlloc (portable; DEVICEMAP for MAPPED) and cuMemHostGetDevicePointer, bound through FFM. Allocations are recorded in CUDAHostAllocations. cuMemFreeHost runs from the segment's cleanup.
+PINNED: CUDAMemorySegmentWrapper skips cuMemHostRegister, because the memory is already page-locked.
+MAPPED:
+No device buffer is allocated. The kernel is given the device address, which is the host address under UVA.
+Uploads become no-ops. A copy-out only waits for the kernels that wrote the array: an event, or a sync when blocking, and nothing inside a CUDA-graph capture.
+Host writes between executions are seen without a transfer.
+Batching a mapped array is rejected with a clear error.
+Unchanged: the automatic registration of ordinary arrays (-Dtornado.cuda.host.pinning) and the staged-transfer path.
+Validation: TornadoVM vs nvcc
+Test machine: RTX 4090, PCIe 4.0 x16, driver 610.57, CUDA 12.6, JDK 25.
+Tooling in tornado-benchmarks/src/main/cuda/:
+HostMemoryBenchmark: TornadoVM.
+host_memory_bandwidth.cu: the same cases in native CUDA, compiled with nvcc.
+compare_host_memory.py: runs both and checks TornadoVM against nvcc.
+All checks pass.
+Where the win is
+Use
+When
+Win (measured)
+PINNED
+Data moves between host and device on every execution: streaming inputs, per-step outputs
+Copies at about 20 GB/s instead of 15–16 GB/s, so 1.2–1.3× faster end to end than memory that is never pinned. No cuMemHostRegister on first use.
+MAPPED
+A kernel reads a small part of a large host array (sparse lookups, indices, filters), or data too big for device memory
+Only what is read crosses PCIe: 2.1 ms instead of 54–69 ms (26–33×) for 1/1024 of a 1 GB array. No device memory used.
+MAPPED, don't
+Data a kernel reads more than once, or streams with little parallelism
+Every access crosses PCIe at about 22 GB/s: 15× slower for 16 re-reads, and 2× slower for a read-once reduction. The same is true in nvcc.
+Default arrays
+You change nothing
+Ordinary arrays are already auto-pinned on first use (cuMemHostRegister), so they get almost all of PINNED's copy speed. PINNED adds page-locking from the start, which avoids the pinning cost on first use and after a device reset.
+TornadoVM against native CUDA:
+Pinned copies are within ±3 % of cudaHostAlloc.
+Auto-pinned arrays match cudaHostRegister.
+Mapped zero-copy streaming reaches 93–96 % of nvcc.
+Every end-to-end workload with pinned memory is within 1 %.
+1. Host ↔ device copy bandwidth (GB/s, higher is better)
+Each cell is TornadoVM / nvcc.
+Direction
+Size
+Pageable (never pinned)
+Pageable, auto-pinned (default)
+PINNED
+Host → device
+16 MB
+16.9 / 16.9
+18.9 / 19.3
+19.4 / 19.2
+Host → device
+256 MB
+15.7 / 16.1
+19.1 / 19.6
+19.9 / 19.7
+Host → device
+1024 MB
+15.7 / 16.1
+19.5 / 19.8
+20.0 / 19.9
+Device → host
+16 MB
+14.0 / 14.4
+17.3 / 18.1
+18.1 / 17.8
+Device → host
+256 MB
+14.7 / 15.0
+17.7 / 18.6
+19.0 / 18.6
+Device → host
+1024 MB
+14.8 / 15.1
+18.4 / 18.8
+19.1 / 19.0
+2. Kernel streaming the array once (GB/s)
+MAPPED is read over PCIe; the other types are read from device memory after one upload.
+Size
+Device memory
+MAPPED (over PCIe)
+16 MB
+874 / 1485
+21.8 / 22.9
+256 MB
+457 / 462
+21.7 / 23.0
+1024 MB
+460 / 461
+21.3 / 22.8
+3. End to end, per execute() (ms, lower is better)
+Each cell is TornadoVM / nvcc. Every execution uploads the inputs and reads the output back; MAPPED arrays are never copied.
+Workload
+Pageable (never pinned)
+Pageable, auto-pinned (default)
+PINNED
+MAPPED
+Best vs never-pinned
+saxpy, 256 MB × 3 arrays (streaming)
+53.7 / 52.2
+42.0 / 42.2
+41.8 / 42.0
+54.9 / 51.0
+1.3× (PINNED)
+reduce_once, 256 MB (each element read once)
+17.7 / 17.1
+13.9 / 13.9
+13.8 / 13.9
+30.3 / 22.2
+1.3× (PINNED)
+reread16, 256 MB (each element read 16×)
+40.4 / 39.5
+32.5 / 32.7
+32.5 / 32.6
+497.1 / 442.6
+1.2× (PINNED)
+sparse_read, 1 GB (1/1024 of it read)
+69.2 / 67.0
+54.1 / 54.1
+53.7 / 53.8
+2.1 / 2.1
+33.3× (MAPPED)
+Staged transfers (existing, withStagedTransfers()) are measured too. They are designed for cold, very large one-shot uploads, and on these warm, repeated uploads they are slower than direct DMA. The full table, with every size and staged transfers, and the reproduction steps are in tornado-benchmarks/src/main/cuda/README.md.
+Tests
+TestHostMemoryTypes, 9/9 on CUDA and 7/7 applicable on OpenCL, where the arrays behave as ordinary memory. It covers:
+Float, Int, Double and Half arrays in every host-memory type;
+mixed memory types in one task, and mapped arrays chained between tasks;
+host writes to a mapped array seen without a transfer;
+pinned and mapped arrays under withCUDAGraph();
+4 GB of short-lived page-locked arrays freed by the GC.
+Full tornado-test --quickPass on CUDA: 1581 run, 6 failed, 152 unsupported. All 6 failures also fail on unmodified develop.
+Checkstyle is clean.
+Docs
+A "Host memory: pageable, pinned and mapped arrays" section in programming.rst, covering when to use each type and the costs.
+A note in flags.rst next to tornado.cuda.host.pinning.
+mikepapadim
+added 5 commits
+September 28, 2026 09:53
+[api] Allocate arrays in pinned or mapped host memory: XArray.allocat…
+…
+762e29d
+```
+…e(n, HostMemoryType)
+
+HostMemoryType is PAGEABLE (today's memory), PINNED (page-locked) or MAPPED
+(page-locked and mapped into the device address space, zero-copy). Every
+native array type gets allocate(int, HostMemoryType), which takes its segment
+from TornadoRuntime.allocateHostMemory: the first backend that can provide
+the memory, otherwise ordinary memory, so the arrays work, and behave the
+same, on every backend. The memory is freed when the array is unreachable.
+```
+[cuda] Pinned and mapped (zero-copy) host memory
+…
+fb30cb7
+```
+The CUDA backend provides HostMemoryType.PINNED and MAPPED with
+cuMemHostAlloc (portable; device-mapped for MAPPED), recorded in
+CUDAHostAllocations and freed with cuMemFreeHost when the segment is
+unreachable. Out of page-locked memory, it falls back to pageable memory
+with a one-time warning.
+
+CUDAMemorySegmentWrapper:
+- PINNED arrays skip cuMemHostRegister: they are page-locked already.
+- MAPPED arrays get no device buffer: the kernel is given their device
+  address (the host address under UVA). Uploads become no-ops, and a
+  copy-out only waits for the kernels that wrote them (an event, or a sync
+  when blocking; nothing inside a CUDA-graph capture). Batching a mapped
+  array is rejected.
+
+Also corrects the markAsFreeBuffer comment: the pin registry caches a
+registration instead of unregistering on the last release.
+```
+[unittests] TestHostMemoryTypes: pinned and mapped arrays
+…
+21597e6
+```
+Float/Int/Double/Half arrays in every host-memory type, mixed types in one
+task, mapped arrays chained between tasks, host writes to a mapped array
+seen without a transfer, mapped and pinned arrays under withCUDAGraph(),
+and 4 GB of short-lived page-locked arrays freed by the GC. Runs on every
+backend: elsewhere the arrays are ordinary memory.
+```
+[benchmarks] Host-memory benchmark and native CUDA reference
+…
+5bf3925
+```
+HostMemoryBenchmark (TornadoVM) and host_memory_bandwidth.cu (nvcc) measure
+the same cases (h2d/d2h copies, zero-copy streaming, saxpy, read-once
+reduction, 16x re-read, sparse access, allocation) for pageable,
+registered, pinned, mapped and staged host memory with the same CSV rows;
+compare_host_memory.py runs both, prints one table and checks TornadoVM
+against nvcc. Results for an RTX 4090 (PCIe 4.0 x16) are in the README:
+pinned copies within 3 % of cudaHostAlloc (about 20 GB/s against 16 GB/s
+pageable), mapped zero-copy reads at 93-96 % of nvcc, and sparse access
+26x faster mapped than copied.
+```
+[docs] Host memory: pageable, pinned and mapped arrays
+effb8e3
+mikepapadim
+requested review from
+kotselidis,
+mairooni,
+orionpapadakis and
+stratika
+and
+a lite review from Copilot
+September 28, 2026 09:08
+Copilot
+AI
+reviewed
+Sep 28, 2026
+Copilot
+AI
+left a comment
+Copy link
+Copy Markdown
+Contributor
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Copilot was unable to review this pull request because the user who requested the review has reached their quota limit.
+stratika
+added this to TornadoVM 7.3.0 Roadmap
+Oct 12, 2026
+stratika
+moved this to In Progress
+in TornadoVM 7.3.0 Roadmap
+Oct 12, 2026
+mikepapadim
+added
+the
+Defered
+label
+Oct 12, 2026
+stratika
+closed this
+Dec 14, 2026
+github-project-automation
+Bot
+moved this from In Progress
+to Done
+in TornadoVM 7.3.0 Roadmap
+Dec 14, 2026
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+Defered
+3 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

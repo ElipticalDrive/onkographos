@@ -1,0 +1,2688 @@
+HiGS: A Hierarchical Architecture for Fast Differentiable 3D Gaussian Splatting
+Dawid Paj ˛
+ak
+Martin Bisson Rodolfo Lima
+NVIDIA
+Unbalanced view
+Abstract
+arXiv:2611.31918v1 [cs.CV] 24 Nov 2026
+François Trudel
+Gaussians per tile
+104
+3D Gaussian Splatting (3DGS) makes one screen tile the
+cell of partitioning, the cell of rasterization, and the unit of
+parallel work. Partitioning favors large tiles and rasterization small ones, and with one unit per tile the densest tiles
+set the frame time. We present Hierarchically Tiled Gaussian Splatting (HiGS), a unified architecture for rendering
+and reconstruction that gives each role its own granularity:
+Gaussians are partitioned over coarse macro-tiles, rasterized over the fine render tiles within them, and processed
+in bounded depth-sorted batches. A dense region issues
+more batches instead of one longer unit, so frame time follows the work in a view rather than its densest tile. The
+same batches carry reconstruction: compositing supplies
+the transmittance and color needed to differentiate each one
+independently, leaving optimizer memory traffic as the dominant training cost. We fuse the optimizer into the backward
+pass, halve the parameters and moments it stores and updates directly, and defer appearance updates outside the view.
+HiGS renders scenes faster than every published method we
+evaluate, by the widest margin on views with uneven load,
+and reconstructs them faster and in less memory, at equal image quality and with exact front-to-back alpha compositing.
+102
+gsplat: 130 FPS
+HiGS: 2809 FPS
+Median: 46
+Maximum: 49128
+100
+Gaussians per tile
+gsplat: 657 FPS
+HiGS: 3096 FPS
+Median: 235
+Maximum: 2589
+Figure 1. Per-tile load imbalance on two driving views (1080p,
+16 × 16 tiles), with the throughput of gsplat [52] and of HiGS
+(Sec. 3.1) on each. The median is over occupied tiles. The densest
+tiles gate the frame time of gsplat.
+bin and sort. Rasterization favors small tiles, which reduce
+pixel–Gaussian evaluations outside the Gaussian’s effective
+support. At any size, a few dense tiles hold far more Gaussians than the rest and, with one thread block each, produce
+a tail effect that dominates frame time (Fig. 1). A single tile
+size cannot serve all three, and 3DGS pays with a global
+radix sort over tens of millions of pairs per frame at 4K and
+with a frame time set by the densest tile rather than by the
+work in the view.
+Prior work lowers these costs without separating all three
+roles. Pairs are reduced, models compressed, and single
+stages accelerated [6, 7, 9, 15, 16, 31, 33, 44, 46, 48], and
+methods that leave the pipeline pay with approximate compositing [18, 23] or custom hardware [29, 51]. Sorting at
+a coarser granularity than rasterization [3, 19, 27] shrinks
+the sort but leaves each tile one unbounded Gaussian list,
+as does rescheduling tiles [12], and dividing the lists of the
+densest ones among thread blocks [56] shortens the tail but
+keeps the global sort. Each of these remedies changes one
+or two roles of the tile, and none carries the change into the
+backward pass of training.
+We present HiGS, a unified architecture for commodity GPUs that gives each role its own granularity, with one
+unit of work for rendering and reconstruction. Gaussians
+are binned and depth-sorted over coarse macro-tiles, each a
+1. Introduction
+3D Gaussian Splatting (3DGS) [21] has become the leading
+approach to real-time photorealistic rendering of captured
+scenes, combining the fidelity of neural radiance fields [36]
+with an explicit, differentiable representation that commodity
+GPUs rasterize at high throughput. Reconstruction runs its
+rasterizer forward and backward tens of thousands of times,
+so rasterization cost governs both reconstruction and display.
+Most variants of 3DGS share one pipeline: Gaussians
+are projected to the screen, assigned to the tiles they overlap, sorted globally by tile and depth into one Gaussian list
+per tile, and rasterized with one thread block per tile. The
+tile serves three conflicting roles: partition cell, rasterization cell, and unit of parallel work. Partitioning favors large
+tiles, which reduce the number of (tile, Gaussian) pairs to
+1
+group of the fine render tiles over which they are rasterized,
+and the unit of work is a (macro-tile, Gaussian-batch) pair:
+a depth-sorted batch of bounded size, rasterized independently and then composited with the others in depth order.
+Three consequences follow from this single decomposition.
+Sorting splits into independent macro-tile segments. Every
+batch, of a dense tile or not, fits in fast local storage, where
+it is loaded once and shared across its render tiles. Dense
+macro-tiles issue proportionally more units, so no unit processes a dense tile’s entire Gaussian list, which removes the
+cause of the tail effect.
+The same units carry reconstruction, so both passes of a
+training step inherit this schedule. Compositing leaves every
+batch with the transmittance in front of it and the color from
+it onward, and batches are differentiated as independently
+as they are rendered. The optimizer then dominates training,
+and we reduce its memory traffic until it, too, scales with
+what a view sees: fused into the backward pass, it updates
+low-precision parameters and moments directly and defers
+the appearance updates of the Gaussians a view culls. HiGS
+renders 1.5× to 5.6× faster than recent optimized rasterizers
+on standard benchmark scenes, and 6.8× to 20.0× faster on
+driving views with a strongly uneven load. It reconstructs
+scenes 2.3× to 3.0× faster than the fastest published method
+we evaluate, with 1.9× less memory than the most memoryefficient one, at equal image quality.
+Our contributions are the architecture and its three parts:
+• a unified architecture for rendering and reconstruction
+that separates partitioning, rasterization, and parallel work
+around one unit, a bounded depth batch of a macro-tile;
+• a renderer on these units, with a segmented depth sort,
+load-balanced batch rasterization with inline visibility, and
+a stable half-precision (FP16) data path;
+• a backward pass over the same batches, which differentiates each independently from boundary state left by
+compositing;
+• a bandwidth-lean optimizer fused with backward projection, which updates stochastically rounded 16-bit state
+directly and defers appearance updates a view does not
+need.
+of their own, and Faster-GS [15] adopts them. HiGS tests
+ellipse overlap during binning and rasterization, but most of
+its pair reduction comes from binning over macro-tiles.
+Model-side reduction. Fewer Gaussians also mean fewer
+pairs, and work complementary to ours shrinks the model:
+by pruning in Speedy-Splat and RadSplat [39], by budgeted densification in Taming 3DGS [33], by importanceweighted sampling in Mini-Splatting [8], by multi-view
+consistent densification and pruning in FastGS [45], and
+by the quantization and codebook schemes of LightGaussian [7], EAGLES [10], Compact-3DGS [28], and Compressed 3DGS [38]. Kerbl et al. [22] build a level-of-detail
+hierarchy over the scene, rather than over the work of rendering it, for very large captures.
+Training acceleration. Several of these methods act during
+training, whose time is dominated by the backward pass and
+the optimizer. The backward pass of 3DGS accumulates
+gradients per pixel and contends on atomic updates, which
+Taming 3DGS avoids by parallelizing over splats and DISTWAR [6] reduces by aggregating a warp’s updates to the
+same Gaussian in registers before issuing one atomic per
+parameter. LiteGS [30] reduces gradients within the one
+warp that owns a tile, and culls and updates Morton-ordered
+Gaussians in clusters. On the optimizer side, Faster-GS pairs
+the per-splat backward pass with its own Adam implementation, which it can fuse into that pass, and reports up to
+5× faster training end to end. GS-Scale [26] keeps only
+geometry on the GPU and defers the Adam updates of the
+other parameters, held in host memory, while a Gaussian is
+outside the view frustum. Other methods lower the work
+of a run rather than the cost of a step: DashGaussian [2]
+schedules the rendering resolution and the Gaussian count,
+SAD-GS [32] shortens convergence by guiding densification
+with multiscale image structure, and Grendel [57] distributes
+training over many GPUs. These complement HiGS, which
+redesigns the training step itself.
+Rendering acceleration. In the forward pass, GPU implementations have tuned the pipeline stage by stage, most
+keeping its global sort and the screen tile as the unit of work.
+FlashGS fuses the preprocessing kernels and pipelines the
+dependent Gaussian fetches in software, and TC-GS [31]
+reformulates the alpha-blending exponent as a Tensor-Core
+matrix multiplication, reporting up to 2.2× speedup when integrated into 3DGS. Splatshop [46] narrows the sort keys by
+ordering visible splats by 32-bit depth before tile-fragment
+creation. TileGS [47] replaces the global sort by depth bins
+inside each tile and sorts only selected bins exactly. Against
+uneven load, StopThePop balances the per-Gaussian stages,
+and AdR-Gaussian trains with a loss that evens the number of
+Gaussians per pixel. In the rasterizer, Balanced 3DGS [12]
+counters load imbalance by letting thread blocks claim tiles
+at run time, shrinking the tile to four pixels, and spreading the Gaussians of a pixel across the threads of a warp.
+2. Related Work
+Kerbl et al. [21] established the tile-based pipeline of 3D
+Gaussian Splatting, and gsplat [52] popularized it in a widely
+adopted open-source library. Most of the work that followed keeps the rendering model and lowers the cost of this
+pipeline.
+Pair reduction. Many pairs are false positives: a Gaussian’s bounding box overlaps a tile the Gaussian does not
+visibly reach. StopThePop [44] introduced opacity-aware
+bounds and an exact test of which tiles an ellipse reaches.
+FlashGS [9], AdR-Gaussian [48], and Speedy-Splat [16]
+derive similar bounds, the first and the last with exact tests
+2
+Gaussians
+Forward projection
+Binning
+Segmented sort
+Forward rasterization
+Compositing
+one processing unit = 1 thread block
+fused with SH evaluation
+for 1 batch of 1 macro-tile = 8 × 4 render tiles
+culled
+geometry
+3×FP32
+rotation
+4×FP16
+scale
+3×FP16
+opacity
+1×FP16
+SH coefficients 48×FP16
+Adam moments
+thread blocks of 8,192 Gaussians
+μ
+Σ
+1,024
+Gaussians
+macro-tile counts in on-chip memory
+2D position μ, depth,
+Cholesky factors of Σ−1​,
+opacity, color
+one list of (depth, id) pairs
+per macro-tile
+S i​
+depth
+position
+batch in on-chip memory
+1,024 × 32 visibility bits
+macro-tile
+Phase 2: per-tile rasterization
+Ci​, Ti​
+each list in depth
+order, cut into batches
+2×BF16 per parameter
+1 worker group per 8 × 8 px tile
+1 thread per 2 px
+image
+Backward: same batch, masks and order
+visible
+Fi​, Si​
+geometry
+Σ
+SH
+stored along a
+Morton curve, in
+groups of 32
+batch i
+depth
+Fi ​
+Phase 1: load and inline visibility
+32 stored neighbors = 1 worker group
+updated
+deferred
+Backward projection with fused Adam
+gradient
+per Gaussian
+sum over the
+pixels of a tile
+Backward rasterization
+∂L/∂C
+training image
+Loss
+Figure 2. The HiGS pipeline: the stages of every frame (green), those a training step adds (orange), and the Gaussians (grey). The
+rasterization panel shows one processing unit, shared by both passes: per pixel, it blends batch i alone into color Ci and transmittance Ti .
+Compositing gives each batch the transmittance Fi of the batches in front and the color Si that it and those behind it contribute.
+3.1. Macro-tile hierarchy and work decomposition
+CaT-GS [56] divides the depth-ordered list of a tile above
+twice the mean load into slices that separate thread blocks
+rasterize and that are then composited in order, within the
+per-tile pipeline and its global sort. For ultra-high resolutions, SHARP-GS [3] bins at a tile size that grows with
+resolution, culls against the finer tiles it rasterizes through a
+bitmask per batch of 32 Gaussians, and stores Gaussians in
+Morton order. GS-TG [19], an accelerator design that is also
+evaluated on a GPU, sorts over groups of tiles and rasterizes
+the original tiles through per-Gaussian bitmasks, and other
+hardware proposals [27, 29, 51] leave the commodity GPU.
+In HiGS one bounded batch is the unit of work for every list,
+in rendering and in both passes of reconstruction.
+The hierarchy is built over the standard rasterization primitive, the render tile, here 8 × 8 pixels. HiGS groups M =32
+adjacent render tiles into a macro-tile, arranged as 8 × 4 tiles
+spanning 64 × 32 pixels. Binning and sorting produce one
+depth-ordered Gaussian list per macro-tile (Sec. 3.2), while
+visibility and blending operate per render tile (Sec. 3.3).
+Within each macro-tile, Gaussian data is loaded into local
+storage once and reused across all M member render tiles,
+amortizing the fetch over fine-grained output.
+Each list is split into Gaussian batches of at most
+Br =1,024 Gaussians, each (macro-tile, batch) pair forming an independent processing unit. The bound holds for
+every list, dense or not, because it is what lets a batch reside in local storage. A macro-tile with n Gaussians thus
+spawns ⌈n/Br ⌉ units. Within each processing unit, render tiles are claimed dynamically by worker groups from
+a shared tile work queue Q, and a per-worker scheduling
+buffer R absorbs the per-tile variability in visible-Gaussian
+count so the blending pipeline runs at a fixed rate. The
+schedule is therefore density-proportional rather than screenarea-proportional: compute scales with Gaussian count, and
+no single render tile can gate the frame the way the slowest
+tile gates a one-thread-group-per-tile assignment (Fig. 3).
+Every level of this hierarchy maps onto a level of the GPU
+(Fig. 2). A processing unit is one thread block whose batch
+resides in on-chip memory, our local storage; a worker group
+is P =32 threads that execute in lockstep; and each thread
+keeps its pixel accumulators in registers. Preallocated macrotile lists and batch partial buffers let units run independently,
+with storage growing with the batch count.
+Alternative formulations. The remaining work changes the
+rendering model itself, which HiGS keeps. Exact front-toback compositing is given up for a commutative weighted
+sum in Sort-free Gaussian Splatting [18] and for stochastic
+transparency in StochasticSplats [23]. Others raise fidelity
+through per-ray ordering in StopThePop, band-limited primitives [53], and perspective-correct evaluation with hybrid
+transparency [14], or extend the model to secondary rays [37]
+and distorted cameras [50].
+3. Rendering Architecture
+The HiGS pipeline (Fig. 2, see Sec. B for implementation
+details) is a hierarchy of work units, fed by fused projection
+and spherical-harmonics (SH) evaluation as in recent rasterizers [9, 15], which emits each Gaussian’s screen-space center,
+depth, inverse-covariance factors, color, and visibility.
+3
+3.2. Partitioning and segmented depth sort
+groups of P threads and handles its (macro-tile, batch) pair
+in two phases, followed by a compositing pass shared by all
+units (Fig. 2).
+Phase 1: load and inline visibility. The unit cooperatively
+loads its batch into local storage in mini-batches of P Gaussians, one per thread. During the load, each Gaussian’s
+opacity-threshold ellipse is tested for overlap with all M render tiles, producing a per-Gaussian tile mask. GS-TG [19]
+materializes these masks before rasterization, which on a
+GPU serializes their generation with the sort, and SHARPGS [3] likewise builds one per batch of 32 Gaussians; computing them during the cooperative load avoids that memory
+round trip. The load identifies which tiles each Gaussian
+overlaps, but blending needs the reverse, which Gaussians
+each tile sees. A transpose of each mini-batch’s P ×M bit
+matrix converts one into the other: every render tile then
+holds a P -bit mask per mini-batch, and their concatenation
+is its visibility over the batch.
+Phase 2: per-tile rasterization. Worker groups claim active
+render tiles from Q, so no group idles while tiles remain.
+For a claimed tile, the group walks its masks and extracts
+only the visible Gaussians from local storage. The scheduling buffer R accumulates their indices and drains them in
+batches of Bd =64 through an unrolled blending core, which
+decouples variable-rate mask iteration from fixed-rate blending arithmetic. After each drain, a unanimous vote tests
+whether every pixel of the tile has reached transmittance
+saturation; if so, the group claims the next tile.
+Compositing. A macro-tile’s list may span several batches
+processed by independent units, so per-tile results are partial:
+batch i produces, per pixel, a local color Ci and a local
+transmittance Ti , blended over its own Gaussians only. Frontto-back alpha blending is associative over contiguous depth
+ranges [43],
+Q as Balanced 3DGS and CaT-GS also use, so
+with Fi = h<i Th the transmittance in front of batch i, the
+pixel color is
+X
+C=
+Fi Ci ,
+(1)
+Binning constructs a depth-keyed Gaussian list per macrotile. List lengths are data-dependent, so building the lists in
+parallel requires reconciling write positions without serializing through global atomics. Kerbl et al. [21] leave this to
+the sort, whose composite (tile, depth) key groups unordered
+records by tile and orders them by depth, which makes it
+global.
+Our binning produces the per-macro-tile lists during binning, leaving only in-segment ordering for the sort. Gaussians are processed in partitioning batches of Bp =8,192,
+each handled cooperatively by one group of threads that
+keeps a private histogram in local storage, one counter per
+macro-tile of the frame, and accumulates overlap counts with
+local rather than global atomics. The histogram fits because
+the frame’s macro-tile count is modest, roughly 1,000 entries
+at 1080p and 4,000 at 4K; a render-tile histogram would
+carry 30,000 to 130,000 entries, exceed local storage by an
+order of magnitude, and force a global-atomic path. A hierarchical prefix scan turns the batch-local counts into write
+offsets, and a fill pass repeats the batches and writes (depth,
+Gaussian-id) pairs directly into each macro-tile’s range.
+Gaussians are paired with macro-tiles by a conservative
+per-row scan of the opacity-threshold ellipse, following AccuTile [16] one level coarser. HiGS thus rasterizes over 8 × 8
+tiles yet averages only 1.51M pairs at 1080p and 2.21M at
+4K on Mip-NeRF 360, 2.7× and 4.3× fewer than gsplat’s
+opacity-aware bounding boxes at 16×16 tiles, which already
+form 2.5× and 3.1× fewer than at 8 × 8. Macro-tile binning
+gives over half of our reduction, the ellipse test the rest.
+Each macro-tile is then one segment of a segmented sort,
+and segments are independent by construction. A segment
+already identifies its macro-tile, so its key is the 32-bit depth
+alone, rather than gsplat’s 64-bit composite key. Removing
+tile bits shortens the radix sort and shrinks its records from
+12 to 8 bytes. Splatshop [46] narrows the key within the
+global sort, whereas here the tile dimension disappears from
+it. As resolution grows, the render-tile pair count grows
+but segments stay bounded, because more macro-tiles distribute the Gaussians into more, smaller segments. A generalpurpose segmented sort still slows down as the segments
+multiply. We therefore sort with a pipeline of six stages that
+run without host synchronization: a cascade of four block
+radix sorts [35], one per class of segment size, and, for the
+segments above the largest class, a sort of fixed-size runs
+followed by their merge with merge path [11]. The sort then
+stays in the same time range from 1080p to 4K (Sec. 5.3).
+i
+plus the background weighted by the final transmittance.
+Each unit writes its partials only for tiles that received Gaussians, flagged in a per-batch active-tile mask, and a compositing pass walks each render tile’s batches in depth order,
+accumulating Eq. (1). The pass is sequential across the
+batches of a tile but not a bottleneck: it reads a compact
+stream of partials, skips the remaining batches once the tile
+saturates, and takes 0.01 to 0.03 ms at 1080p. Every pixel is
+thus composited front to back in the depth order of 3DGS
+and by its alpha-blending recurrence, which is the sense in
+which we call HiGS’s compositing exact.
+3.3. Batch rasterization and compositing
+3DGS materializes explicit per-tile Gaussian lists before rasterization can begin. Our rasterizer replaces that stage with
+visibility determination inline with the Gaussian load, at low
+marginal cost. Each processing unit consists of W worker
+3.4. Numerical representation and storage order
+The rasterizer stores and evaluates projected attributes in
+FP16. The motivation is memory rather than arithmetic:
+4
+packed FP16 and single-precision (FP32) share the same
+math throughput on the GPUs we target, but 16-bit attributes
+halve the footprint in memory and in local storage, so a
+processing unit loads twice as fast, keeps twice as many
+Gaussians resident, and carries half the accumulator state per
+thread. Two hazards arise in the per-pixel Mahalanobis distance q = (p−µ)⊤ Σ−1 (p−µ), for pixel p, projected center
+µ, and screen-space covariance Σ, and HiGS addresses both
+in the data representation rather than per pixel.
+Cancellation arises when Σ−1 is stored as conic coefficients, whose quadratic form has a mixed-sign cross term.
+HiGS stores the Cholesky factor of Σ−1 = LL⊤ instead, a
+lower-triangular L with entries l0 , l1 , and l2 , so that with the
+offset (dx, dy) = µ − p
+q = (l0 dx + l1 dy)2 + (l2 dy)2 ,
+color, and Taming 3DGS [33] and Faster-GS walk front to
+back from per-pixel state stored every 32 Gaussians. None
+fits HiGS directly, because a tile’s list spans independently
+rendered batches, and state stored per tile at that density
+would forfeit the memory economy of shared loading.
+We store this state once per batch. The training forward
+accumulates color in FP32, keeping blend weights and transmittance in FP16, and the compositing pass of Sec. 3.3 completes the boundary state of every batch. Its front-to-back
+walk already forms the transmittance Fi in front of batch i;
+a second walk, back to front, replaces each color partial by
+the suffix
+X
+Si =
+Fh Ch ,
+(3)
+h≥i
+the color composited from batch i onward. Both overwrite
+the partials in place, so the boundary state costs no storage
+beyond the 14-byte partial buffer per pixel and batch. A
+backward processing unit then needs no other batch: it differentiates its (macro-tile, batch) pair from Fi , Si , and the
+batch.
+Inside the unit, the forward pass is evaluated again rather
+than inverted. The unit loads the same batch into local storage, reuses the visibility masks saved by the forward, and
+each worker group blends its tile front to back with the
+forward’s arithmetic, drain boundaries, and saturation test,
+starting from a local transmittance of one. This reproduces
+the rounded blend weight w
+bj = αj tj of every Gaussian j
+exactly, where αj is its opacity at the pixel and tj the local
+transmittance in front of it, which a division of FP16 transmittances cannot do near saturation. With cj the color of Gaussian j, g = ∂L/∂C the gradient of the loss L at the pixel,
+gi = Fi g, background b, and final transmittance Tend , the
+group initializes a scalar residual r = g⊤ (Si + Tend b), the
+loss-weighted color at and behind the batch, and for each
+Gaussian in turn computes
+(2)
+a sum of squares that is non-negative regardless of rounding. Overflow arises when coordinates carry their absolute
+screen-space magnitudes into these products; a unit narrows
+positions to FP16 only relative to its macro-tile center, in
+render-tile units. TC-GS [31] identifies the same hazard and
+shifts coordinates per tile; here one shift at load serves all
+render tiles of the macro-tile. For rendering, SH coefficients
+can additionally be packed into 32 bytes per Gaussian, a
+sixth of their FP32 size, through YCoCg decorrelation [34]
+and non-uniform quantization decoded inline [42].
+Storage order also affects memory traffic. Projection
+reads SH coefficients, and binning reads projected attributes,
+only for the Gaussians that a view does not cull. Morton
+ordering of Gaussian means, also used by SHARP-GS and
+LiteGS, groups culled Gaussians into contiguous runs. Their
+data is skipped in whole memory sectors rather than fetched
+alongside visible neighbors, shortening the frame (Sec. 5.3).
+The order is independent of the per-frame depth sort, and the
+same coherence carries the optimizer (Sec. 4.4).
+r ←r−w
+bj gi⊤ cj ,
+∂L
+r
+= tj gi⊤ cj −
+,
+∂αj
+1 − αj
+4. Reconstruction
+A training step renders one view with the pipeline of Sec. 3,
+differentiates the image loss through it, and updates the parameters. We retain the objective and densification policy
+of 3DGS as implemented in gsplat. The independent processing units carry the backward pass, after which optimizer
+memory traffic dominates the step, and we reduce it until
+appearance updates scale with what a view sees, not with the
+scene size.
+(4)
+∂L
+=w
+bj gi ,
+∂cj
+(5)
+so that r always holds the contribution behind the current
+Gaussian.
+The remaining chain rule, from αj to the projected center,
+the Cholesky factors, and the opacity, is evaluated per pixel
+and reduced within the worker group, so that five two-word
+atomic additions per Gaussian and tile update the nine accumulators of its geometry and color gradients and no per-pixel
+gradient buffer exists.
+4.1. Differentiating independent batches
+4.2. Optimizer fused with projection
+The gradient of a Gaussian’s opacity α at a pixel depends
+on the transmittance in front of it and the color composited
+behind it. 3DGS recovers them by walking each tile’s list
+back to front and dividing transmittance by 1 − α, StopThePop [44] walks front to back and subtracts from the final
+Accelerating rasterization exposes Adam’s bandwidth cost:
+every step reads and writes all parameters and their two moments, a state of 708 bytes per Gaussian in FP32 with degree3 SH. Behind our rasterizer, PyTorch’s Adam takes longer
+5
+its last update at step a. Over k zero-gradient steps Adam,
+with decay rates β1 and β2 , decays √
+them to (β1k m, β2k v),
+and with learning rate η and ρ = β1 / β2 we move θ by
+than the forward and backward passes together (Sec. 5.4),
+and the three measures discussed below reduce its traffic.
+The first measure removes the gradients from memory. As
+in Faster-GS, the update is applied inside the backward pass:
+backward projection assigns one thread per Gaussian, which
+differentiates projection and SH evaluation and therefore
+holds the gradient of the Gaussian’s geometry in registers,
+together with both factors of every SH gradient. It applies
+Adam there, the threads of a worker group updating their SH
+coefficients cooperatively, and writes each parameter and
+moment once. The only gradients that ever reach memory are
+the rasterizer’s accumulators, 40 bytes per Gaussian, which
+are needed because many tiles contribute to one Gaussian.
+ηmΦ
+,
+v + εA Φ/Ψ
+q
+k
+X
+1 − β2a+j
+Φ=
+,
+ρj
+1 − β1a+j
+j=1
+∆θ = − √
+(6)
+Ψ=
+k
+X
+β1j
+a+j
+j=1 1 − β1
+,
+where Φ and Ψ are the sums of the bias-corrected step factors
+√ in the regimes where Adam’s εA is negligible against
+v and where it dominates. For the constant learning rate
+of SH coefficients, Eq. (6) equals Adam’s displacement in
+both regimes and for k=1, and between them exceeds it by
+less than 0.05% from step 100 on. Each sum comes from
+two entries of a table built once per run, so the lag needs no
+bound: only the step of the last update is kept, and a coefficient that no view needs is neither read, written, nor counted.
+The forward pass applies Eq. (6) in registers when it reads
+lagging coefficients, and the fused optimizer applies it with
+the current step and stores the result once. GS-Scale [26]
+also defers the Adam updates of its host-side parameters,
+with a restoration exact for εA =0 and a four-bit counter that
+forces an update at least every 16 steps, whereas lags on
+garden have a median of 2 steps and a 99th percentile of 38.
+We record the last update once per group of P =32 consecutive Gaussians, which one worker group of our optimizer updates. A group with no visible Gaussian skips its
+SH update, a worker group uniform decision that leaves
+its 288 bytes per Gaussian of coefficients and moments untouched, and any other group updates all of its members.
+Geometry is updated at every step, since it decides visibility.
+A record per Gaussian would skip little more, because storage is in the Morton order that already shortens rendering
+(Sec. 3.4): on garden, 98% of culled Gaussians lie in fully
+culled groups, even after densification ends. In the order
+that gsplat’s densification leaves, with new Gaussians appended, 11% do. Faster-GS reorders Gaussians every 5,000
+iterations to reduce cache misses and divergent control flow,
+and LiteGS after densification steps. Here the order decides
+how much appearance work is deferred, and every densification step restores it in one gather of all per-Gaussian
+arrays, with each copy or pair of split children written in
+its parent’s place. The optimizer then moves 375 bytes per
+Gaussian and step, against 1,416 for a dense FP32 update,
+which reads and writes the whole state once (see Sec. C for
+detailed derivations).
+4.3. Low-precision parameters and moments
+Fusion removes the gradient traffic but not the state. The
+second measure halves it: positions stay in FP32, all other
+parameters (rotation, log-scale, opacity logit, and SH coefficients) are stored in FP16, and both Adam moments in
+bfloat16 (BF16) [20], for 360 bytes per Gaussian instead
+of 708. These arrays are the optimizer’s own state, not a
+rounded copy of FP32 parameters, so the renderer reads exactly what the optimizer wrote. Projection, its derivative,
+and Adam arithmetic remain in FP32; only the stores are
+narrowed.
+Narrowing a store by rounding to nearest discards every
+update below half a unit in the last place, which the small
+learning rates of splatting optimization make common. We
+round stochastically [13], as Zamirai et al. [54] do for the
+weights of BF16 training, and round the moments as well:
+the stored value is one of the two representable neighbors
+of the exact result, chosen with probability proportional
+to proximity, so the stored value equals the exact one in
+expectation. With rounding to nearest, reconstruction quality
+degrades measurably; with stochastic rounding it matches
+FP32 storage (Sec. 5.4).
+4.4. Visibility-proportional appearance updates
+What remains is mostly appearance: SH coefficients are
+48 of a Gaussian’s 59 scalars, yet a training view of the
+garden scene of Mip-NeRF 360 culls 66% of the Gaussians
+on average, and their gradients are zero. Skipping them, as
+Taming 3DGS suggests, Faster-GS evaluates, and LiteGS
+does for whole clusters, is not equivalent to updating them,
+since Adam’s first moment keeps moving a parameter after
+its gradient vanishes, which Ding et al. [4] analyze as the
+implicit update. A zero-gradient step depends only on the
+stored moments and the step index, however. As sparse
+online learning does for regularization [5, 25], we apply
+such steps lazily: a culled coefficient stays untouched until a
+view needs it and then takes all the steps it missed in closed
+form.
+Let (m, v) be the moments of such a coefficient θ after
+5. Experiments
+5.1. Setup
+We evaluate our method using a PC with NVIDIA RTX PRO
+6000 Blackwell GPU and AMD Ryzen 7 7800X3D CPU.
+6
+Dataset
+Method
+Time (s) Mem. (GiB) PSNR SSIM LPIPS
+Mip-NeRF 3DGS
+360
+gsplat
+Faster-GS
+HiGS
+650.9
+309.4
+130.5
+49.3
+3.76
+3.87
+5.73
+2.02
+27.81
+27.82
+27.81
+27.81
+.8245
+.8254
+.8253
+.8254
+.1693
+.1671
+.1676
+.1666
+Tanks and
+Temples
+3DGS
+gsplat
+Faster-GS
+HiGS
+399.8
+213.8
+85.4
+36.5
+2.23
+2.30
+3.41
+1.19
+23.39
+23.41
+23.41
+23.40
+.8386
+.8389
+.8389
+.8387
+.1409
+.1402
+.1405
+.1398
+Deep
+Blending
+3DGS
+gsplat
+Faster-GS
+HiGS
+765.2
+293.8
+118.6
+40.1
+3.73
+3.86
+5.74
+2.01
+29.83
+29.82
+29.84
+29.80
+.9076
+.9075
+.9076
+.9072
+.1650
+.1644
+.1645
+.1632
+Throughput (FPS)
+HiGS speedup
+Method
+1080p
+4K
+1080p
+4K
+HiGS
+SHARP-GS
+Faster-GS
+FlashGS
+TC-GS
+Speedy-Splat
+StopThePop
+gsplat
+3DGS
+2756
+1250
+949
+893
+765
+643
+573
+541
+286
+1533
+1055
+578
+670
+499
+385
+293
+275
+102
+—
+2.2×
+2.9×
+3.1×
+3.6×
+4.3×
+4.8×
+5.1×
+9.6×
+—
+1.5×
+2.7×
+2.3×
+3.1×
+4.0×
+5.2×
+5.6×
+15.0×
+Table 2. Rendering throughput, 1000 over the mean of the perscene median frame times in milliseconds.
+Table 1. Reconstruction, mean over the scenes of each dataset and
+over ten runs (three for time and memory).
+ity is equivalent: the PSNR spread across methods is smaller
+than HiGS’s variation across repeated runs. HiGS is the only
+method of Tab. 1 whose rasterizer issues work in proportion to Gaussian density in both passes of a training step, so
+reconstruction inherits the renderer’s gains. The rest of its
+advantage follows from Sec. 4: the other methods update
+the appearance state of every Gaussian at every step, and
+those without a fused optimizer also move a full parameter
+gradient. Faster-GS, the one baseline with a fused optimizer,
+is accordingly the next fastest, and Sec. 5.4 measures both
+parts on garden (see Sec. D for per stage breakdown).
+We compare against methods with a public implementation.
+Reconstruction. One training harness gives every method
+the same initialization procedure, training-view sequence,
+loss, schedules, and 3DGS densification policy. The renderer, backward pass, optimizer, and storage order differ. We
+compare against 3DGS, gsplat, and Faster-GS with its fused
+optimizer. All methods use an opacity learning rate of 0.025.
+Each trains for 30,000 steps on the 13 scenes commonly
+used to evaluate 3DGS, at the standard resolution of each
+dataset: the nine of Mip-NeRF 360 [1], two of Tanks and
+Temples [24], and two of Deep Blending [17]. We report the
+time of the training loop, without the startup that decodes the
+training images and caches them in GPU memory, peak GPU
+memory without that cache, and PSNR (in dB), SSIM [49],
+and LPIPS [55] with AlexNet features on the test set.
+Rendering. We render the publicly released 3DGS pretrained models of seven Mip-NeRF 360 scenes (SH degree 3,
+1.2M to 6.1M Gaussians) from every test camera at 1080p
+and 4K, and report each scene’s median over all cameras’
+timed frames, using 100 frames per camera after 10 warm-up
+frames. CUDA events time all GPU kernels that render a
+frame. For uneven load we add 120 driving views at 1080p,
+one per second of six clips of the PhysicalAI Autonomous
+Vehicles dataset reconstructed by NuRec [40], each a model
+of 2.5M Gaussians. HiGS runs in its default configuration:
+8 × 8 render tiles, Morton-ordered storage, and 32-byte SH.
+Each prior rasterizer runs the default configuration of its
+public release at 16 × 16 tiles (16 × 12 for Faster-GS), with
+the same tile-level depth ordering as ours and no antialiasing.
+5.3. Rendering
+HiGS is the fastest rasterizer on every scene at both resolutions (Tab. 2). Its lead narrows with how much of the
+per-tile pipeline a method changes: 4.0× to 5.6× over
+gsplat, Speedy-Splat, and StopThePop, which tighten the tile
+bounds of 3DGS, 2.3× to 3.6× over FlashGS, Faster-GS,
+and TC-GS, which rework its stages, and least over SHARPGS, the one baseline that bins coarser than it rasterizes. That
+proximity does not hold as the load grows: on garden at a
+budget of 90M Gaussians, SHARP-GS falls behind FlashGS,
+and HiGS leads it by 3.4× at 1080p and 3.3× at 4K.
+On Mip-NeRF 360 a HiGS frame averages 0.36 ms at
+1080p, of which rasterization and compositing take 38% to
+52%, binning with sort 25% to 43%, and projection with
+SH evaluation 9% to 32%, growing with the Gaussian count.
+The depth sort itself takes 0.03 to 0.06 ms at either resolution,
+against 0.44 to 1.10 ms at 4K for gsplat’s global radix sort,
+and it is 4.6× to 6.0× faster at 4K than a general-purpose
+segmented sort over the same segments. Morton ordering,
+a one-time permutation of a model, lowers the frame time
+by 24% at 1080p and 18% at 4K, and in the stored order
+of the pretrained models HiGS is still 3.9× and 4.6× faster
+than gsplat. SH packing lowers it by 11% and 7%, and
+without packing HiGS still leads every rasterizer of Tab. 2,
+SHARP-GS by 2.0× and 1.4×.
+Fig. 3 shows what one unit per tile costs on uneven loads.
+From the most balanced driving views to the most unbal-
+5.2. Reconstruction
+Across the three datasets HiGS completes a reconstruction
+2.3× to 3.0× faster than the next fastest method and 5.9× to
+7.3× faster than gsplat (Tab. 1). It also uses 1.9× less memory than the most memory-efficient alternative, a ratio close
+to that of the optimizer state, which the optimizer updates
+directly, with no FP32 copy (Sec. 4.3). Dataset-average qual7
+0
+HiGS
+TC-GS Faster-GS SHARP-GS gsplat
+33.4×
+24.0×
+16.89 ms
+20.0×
+15.7×
+12.5×
+19.5×
+Configuration
+5.8×
+5.3×
+11.2×
+5.8×
+6.0×
+8.3×
+2.7×
+5.6×
+6.8×
+3.2×
+4.9×
+3.6×
+2
+0.51 ms
+4
+0.43 ms
+6
+10.1×
+8
+12.0×
+16.2×
+10
+0.32 ms
+Frame time (ms)
+balanced
+average
+unbalanced
+Speedy- StopThePop 3DGS
+Splat
+Time (s) Mem. (GiB) PSNR (dB)
+separate optimizer, FP32
++ spatially ordered storage
++ BF16 moments, to nearest
++ stochastic moment rounding
++ fused optimizer
++ FP16 parameters, to nearest
++ stochastic parameter rounding
++ deferred appearance (HiGS)
+194.4
+176.8
+136.7
+137.0
+100.6
+82.0
+82.9
+61.5
+4.14 ± .02
+3.99 ± .01
+3.20 ± .01
+3.18 ± .01
+3.38 ± .01
+2.69 ± .01
+2.72 ± .01
+2.72 ± .01
+27.83 ± .03
+27.82 ± .04
+27.68 ± .02
+27.82 ± .05
+27.83 ± .03
+27.77 ± .06
+27.81 ± .04
+27.82 ± .05
+HiGS, no stochastic rounding
+HiGS, storage not ordered
+60.1
+91.2
+2.65 ± .01
+2.72 ± .01
+27.45 ± .03
+27.84 ± .05
+Figure 3. Frame time under load imbalance on the 120 driving
+views: the mean over the 30 most balanced views, all views, and
+the 30 most unbalanced, ranked by the ratio of the densest tile to the
+median occupied one (Fig. 1). Labels give HiGS’s frame time and
+its speedup over each rasterizer; the bar cut short carries its time.
+FlashGS, which does not complete the benchmark, is omitted.
+Table 3. Ablation of the reconstruction pipeline on the garden
+scene, mean and standard deviation over ten runs. Each row adds
+one element of Sec. 4 to the row above, starting from the HiGS
+rasterizer with a separate FP32 Adam and gsplat’s densification.
+The last two remove one element from HiGS.
+anced, the tile–Gaussian pairs grow by 1.5×, the frame time
+of HiGS by 1.6×, and that of the seven baselines by 3.0× to
+5.9×. Over all views, the frame time of HiGS follows the
+work in the view: a linear fit to the pair count explains 90%
+of its variance, and one to the Gaussian count of the densest
+tile 53%. The frame time of the baselines follows the single
+densest tile, whose Gaussian count explains 87% to 98%
+of their variance and the pair count 30% to 40%. Coarser
+binning does not change this: SHARP-GS, the closest in
+Tab. 2, is the one most tied to the densest tile, as each of its
+tiles remains one unit. Reconstruction inherits this balance
+by construction, as the same units carry both passes of a
+training step (Sec. 4.1).
+With the models fixed, HiGS agrees with gsplat to 67.2 dB
+PSNR, and to 55.6 dB with packed SH. Compositing is exact,
+so the differences come from FP16 arithmetic, a saturation
+test every Bd Gaussians, and an opacity limit of one instead
+of 0.99. Against the test set, HiGS and six baselines lie
+within 0.03 dB in PSNR and 0.001 in SSIM and LPIPS of
+one another (see Sec. D for additional details).
+variation between runs, and HiGS without it loses 0.37 dB,
+more than the two losses combined. Without spatially ordered storage HiGS takes 48% longer, where Faster-GS
+reports 2% to 6% for training without its periodic reordering.
+The order does more here than improve memory locality:
+90% of the added time is in the backward pass, where the
+fused optimizer loses the gain of deferral once few groups
+are fully culled (Sec. 4.4), and the rest is in the forward pass
+(see Sec. D for additional results).
+6. Conclusion
+HiGS starts from one observation: partitioning, rasterization,
+and parallel work need not share a tile. With a granularity
+for each, sorting shrinks to small independent segments, data
+is loaded once and shared, and no single dense tile gates the
+frame, all as consequences of one decomposition and not
+as separate optimizations. Reconstruction inherits the same
+units and the rule behind them, to spend work only where a
+view needs it, down to the optimizer’s memory traffic. The
+result renders and reconstructs faster than every published
+method we evaluate, and reconstructs in less memory, with
+exact compositing and equal image quality.
+5.4. Ablations
+The first row of Tab. 3 differs from gsplat in the rasterizer
+alone: it trains garden in 194.4 s, against 404.8 s for gsplat,
+and the optimizer takes 59% of its loop. Five elements then
+shorten training to 61.5 s, and two restore quality. Relative
+to the row above, our densification, which keeps storage spatially ordered (Sec. 4.4), removes 9% of training time, our
+separate Adam with BF16 moments 23%, fusing the optimizer 27% at 0.20 GiB more peak memory, FP16 parameters
+18%, and deferring the appearance updates of culled groups
+the last 26%. In all, training is 3.2× faster in 34% less memory, at a PSNR 0.01 dB from that of the first row. Rounded
+to nearest, the moments lose 0.14 dB and the parameters
+0.06 dB, which stochastic rounding recovers to within the
+This parallelism is bought with memory and bandwidth.
+Every batch reserves and writes its own output and is rasterized even where opaque foreground hides it, so in a degenerate scene whose Gaussians all cover the whole frame, these
+costs grow with every hidden layer. Captured scenes are far
+from that extreme, and in all our tests the balanced schedule
+outweighs the work that compositing discards, most of all on
+views with a strongly uneven load (Fig. 3). Because a unit
+needs only its batch and the boundary state of its tiles, and
+appearance parameters rest untouched while out of view, we
+see scenes beyond one GPU’s memory, spread over several
+GPUs or held partly out of core, as the natural next step.
+8
+References
+[13] Suyog Gupta, Ankur Agrawal, Kailash Gopalakrishnan, and
+Pritish Narayanan. Deep learning with limited numerical precision. In Proceedings of the 32nd International Conference
+on Machine Learning, pages 1737–1746. PMLR, 2015. 6
+[14] Florian Hahlbohm, Fabian Friederichs, Tim Weyrich, Linus
+Franke, Moritz Kappel, Susana Castillo, Marc Stamminger,
+Martin Eisemann, and Marcus Magnor. Efficient perspectivecorrect 3D Gaussian splatting using hybrid transparency. Computer Graphics Forum, 44(2), 2025. 3
+[15] Florian Hahlbohm, Linus Franke, Martin Eisemann, and Marcus Magnor. Faster-GS: Analyzing and improving Gaussian
+splatting optimization. In Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition, pages
+18946–18957, 2026. 1, 2, 3
+[16] Alex Hanson, Allen Tu, Geng Lin, Vasu Singla, Matthias
+Zwicker, and Tom Goldstein. Speedy-splat: Fast 3D Gaussian splatting with sparse pixels and sparse primitives. In
+Proceedings of the Computer Vision and Pattern Recognition
+Conference (CVPR), pages 21537–21546, 2025. 1, 2, 4, 16
+[17] Peter Hedman, Julien Philip, True Price, Jan-Michael Frahm,
+George Drettakis, and Gabriel Brostow. Deep blending for
+free-viewpoint image-based rendering. ACM Transactions on
+Graphics, 37(6), 2018. 7
+[18] Qiqi Hou, Randall Rauwendaal, Zifeng Li, Hoang Le, Farzad
+Farhadzadeh, Fatih Porikli, Alexei Bourd, and Amir Said.
+Sort-free Gaussian splatting via weighted sum rendering.
+In International Conference on Learning Representations
+(ICLR), 2025. 1, 3
+[19] Joongho Jo and Jongsun Park. GS-TG: 3D Gaussian splatting
+accelerator with tile grouping for reducing redundant sorting while preserving rasterization efficiency. In 2025 62nd
+ACM/IEEE Design Automation Conference (DAC), pages 1–7,
+2025. 1, 3, 4
+[20] Dhiraj Kalamkar, Dheevatsa Mudigere, Naveen Mellempudi, Dipankar Das, Kunal Banerjee, Sasikanth Avancha,
+Dharma Teja Vooturi, Nataraj Jammalamadaka, Jianyu Huang,
+Hector Yuen, Jiyan Yang, Jongsoo Park, Alexander Heinecke,
+Evangelos Georganas, Sudarshan Srinivasan, Abhisek Kundu,
+Misha Smelyanskiy, Bharat Kaul, and Pradeep Dubey. A
+study of BFLOAT16 for deep learning training. arXiv preprint
+arXiv:1905.12322, 2019. 6
+[21] Bernhard Kerbl, Georgios Kopanas, Thomas Leimkühler, and
+George Drettakis. 3d gaussian splatting for real-time radiance
+field rendering. ACM Transactions on Graphics, 42(4), 2023.
+1, 2, 4
+[22] Bernhard Kerbl, Andreas Meuleman, Georgios Kopanas,
+Michael Wimmer, Alexandre Lanvin, and George Drettakis.
+A hierarchical 3D Gaussian representation for real-time rendering of very large datasets. ACM Transactions on Graphics,
+43(4), 2024. 2
+[23] Shakiba Kheradmand, Delio Vicini, George Kopanas, Dmitry
+Lagun, Kwang Moo Yi, Mark Matthews, and Andrea
+Tagliasacchi. StochasticSplats: Stochastic rasterization for
+sorting-free 3D Gaussian splatting. In Proceedings of the
+IEEE/CVF International Conference on Computer Vision
+(ICCV), pages 26326–26335, 2025. 1, 3
+[24] Arno Knapitsch, Jaesik Park, Qian-Yi Zhou, and Vladlen
+Koltun. Tanks and temples: Benchmarking large-scale scene
+[1] Jonathan T. Barron, Ben Mildenhall, Dor Verbin, Pratul P.
+Srinivasan, and Peter Hedman. Mip-NeRF 360: Unbounded
+anti-aliased neural radiance fields. In Proceedings of the
+IEEE/CVF Conference on Computer Vision and Pattern
+Recognition (CVPR), 2022. 7
+[2] Youyu Chen, Junjun Jiang, Kui Jiang, Xiao Tang, Zhihao Li,
+Xianming Liu, and Yinyu Nie. DashGaussian: Optimizing
+3D Gaussian splatting in 200 seconds. In Proceedings of
+the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition (CVPR), pages 11146–11155, 2025. 2
+[3] JunRan Ding, WeiHang Liu, YuKe Li, YiZhou Wang, AnTong Li, QiHan Ding, Xin Lou, and JingYi Yu. SHARP-GS:
+Scalable high-fidelity accelerated rendering pipeline for ultrahigh resolution 3D Gaussian splatting. In SIGGRAPH 2026
+Conference Papers, New York, NY, USA, 2026. Association
+for Computing Machinery. 1, 3, 4
+[4] Renjie Ding, Yaonan Wang, Min Liu, Jialin Zhu, Jiazheng
+Wang, Jiahao Zhao, Wenting Shen, Feixiang He, and Xiang
+Chen. A step to decouple optimization in 3DGS. In International Conference on Learning Representations (ICLR),
+pages 6858–6892, 2026. 6
+[5] John Duchi and Yoram Singer. Efficient online and batch
+learning using forward backward splitting. Journal of Machine Learning Research, 10(99):2899–2934, 2009. 6
+[6] Sankeerth Durvasula, Adrian Zhao, Fan Chen, Ruofan Liang,
+Pawan Kumar Sanjaya, and Nandita Vijaykumar. DISTWAR: Fast differentiable rendering on raster-based rendering
+pipelines. arXiv preprint arXiv:2401.05345, 2024. 1, 2
+[7] Zhiwen Fan, Kevin Wang, Kairun Wen, Zehao Zhu, Dejia Xu,
+and Zhangyang Wang. LightGaussian: Unbounded 3D Gaussian compression with 15x reduction and 200+ FPS. In Advances in Neural Information Processing Systems (NeurIPS),
+2024. 1, 2
+[8] Guangchi Fang and Bing Wang. Mini-splatting: Representing
+scenes with a constrained number of Gaussians. In European
+Conference on Computer Vision (ECCV), 2024. 2
+[9] Guofeng Feng, Siyan Chen, Rong Fu, Zimu Liao, Yi Wang,
+Tao Liu, Boni Hu, Linning Xu, Zhilin Pei, Hengjie Li, Xiuhong Li, Ninghui Sun, Xingcheng Zhang, and Bo Dai.
+FlashGS: Efficient 3D Gaussian splatting for large-scale and
+high-resolution rendering. In Proceedings of the IEEE/CVF
+Conference on Computer Vision and Pattern Recognition
+(CVPR), pages 26652–26662, 2025. 1, 2, 3
+[10] Sharath Girish, Kamal Gupta, and Abhinav Shrivastava. EAGLES: Efficient accelerated 3D Gaussians with lightweight
+encodings. In European Conference on Computer Vision
+(ECCV), 2024. 2
+[11] Oded Green, Robert McColl, and David A. Bader. GPU
+merge path: A GPU merging algorithm. In Proceedings of
+the 26th ACM International Conference on Supercomputing,
+pages 331–340. ACM, 2012. 4, 12
+[12] Hao Gui, Lin Hu, Rui Chen, Mingxiao Huang, Yuxin Yin,
+Jin Yang, Yong Wu, Chen Liu, Zhongxu Sun, Xueyang
+Zhang, and Kun Zhan. Balanced 3DGS: Gaussian-wise parallelism rendering with fine-grained tiling. arXiv preprint
+arXiv:2412.17378, 2024. 1, 2
+9
+reconstruction. ACM Transactions on Graphics, 36(4), 2017.
+7
+[25] John Langford, Lihong Li, and Tong Zhang. Sparse online
+learning via truncated gradient. Journal of Machine Learning
+Research, 10(28):777–801, 2009. 6
+[26] Donghyun Lee, Dawoon Jeong, Jae W. Lee, and Hongil Yoon.
+GS-Scale: Unlocking large-scale 3D Gaussian splatting training via host offloading. In Proceedings of the 31st ACM International Conference on Architectural Support for Programming Languages and Operating Systems, Volume 2, pages
+860–875. Association for Computing Machinery, 2026. 2, 6,
+15
+[27] Junseo Lee, Seokwon Lee, Jungi Lee, Junyong Park, and Jaewoong Sim. GSCore: Efficient radiance field rendering via architectural support for 3D Gaussian splatting. In Proceedings
+of the 29th ACM International Conference on Architectural
+Support for Programming Languages and Operating Systems,
+Volume 3 (ASPLOS ’24), 2024. 1, 3
+[28] Joo Chan Lee, Daniel Rho, Xiangyu Sun, Jong Hwan Ko, and
+Eunbyung Park. Compact 3D Gaussian representation for
+radiance field. In Proceedings of the IEEE/CVF Conference
+on Computer Vision and Pattern Recognition (CVPR), pages
+21719–21728, 2024. 2
+[29] Sixu Li, Ben Keller, Yingyan Lin, and Brucek Khailany.
+GauRast: Enhancing GPU triangle rasterizers to accelerate
+3D Gaussian splatting. In Proceedings of the 62nd ACM/IEEE
+Design Automation Conference (DAC), 2025. 1, 3
+[30] Kaimin Liao, Hua Wang, Zhi Chen, Luchao Wang, and Yaohua Tang. LiteGS: A high-performance framework to train
+3DGS in subminutes via system and algorithm codesign. In
+European Conference on Computer Vision (ECCV), pages
+574–591, 2026. 2
+[31] Zimu Liao, Jifeng Ding, Siwei Cui, Ruixuan Gong, Boni
+Hu, Yi Wang, Hengjie Li, Hui Wang, Xingcheng Zhang,
+and Rong Fu. TC-GS: A faster Gaussian splatting module
+utilizing tensor cores. In SIGGRAPH Asia 2025 Conference
+Papers, 2025. 1, 2, 5
+[32] Linjie Lyu, Ayush Tewari, Jianchun Chen, Thomas Leimkühler, and Christian Theobalt. Faster 3D Gaussian splatting
+convergence via structure-aware densification. In SIGGRAPH
+2026 Conference Papers, New York, NY, USA, 2026. Association for Computing Machinery. 2, 18
+[33] Saswat Subhajyoti Mallick, Rahul Goel, Bernhard Kerbl,
+Markus Steinberger, Francisco Vicente Carrasco, and Fernando De La Torre. Taming 3dgs: High-quality radiance
+fields with limited resources. In SIGGRAPH Asia 2024 Conference Papers, New York, NY, USA, 2024. Association for
+Computing Machinery. 1, 2, 5
+[34] Henrique S. Malvar, Gary J. Sullivan, and Sridhar Srinivasan.
+Lifting-based reversible color transformations for image compression. In Proc. SPIE 7073, Applications of Digital Image
+Processing XXXI, page 707307, 2008. 5
+[35] Duane Merrill and Andrew S. Grimshaw. Revisiting sorting
+for GPGPU stream architectures. Technical Report CS201003, Department of Computer Science, University of Virginia,
+2010. 4, 12
+[36] Ben Mildenhall, Pratul P. Srinivasan, Matthew Tancik,
+Jonathan T. Barron, Ravi Ramamoorthi, and Ren Ng. NeRF:
+Representing scenes as neural radiance fields for view synthesis. In Computer Vision – ECCV 2020, pages 405–421.
+Springer, 2020. 1
+[37] Nicolas Moenne-Loccoz, Ashkan Mirzaei, Or Perel, Riccardo
+de Lutio, Janick Martinez Esturo, Gavriel State, Sanja Fidler,
+Nicholas Sharp, and Zan Gojcic. 3D Gaussian ray tracing:
+Fast tracing of particle scenes. ACM Transactions on Graphics, 43(6), 2024. 3
+[38] Simon Niedermayr, Josef Stumpfegger, and Rüdiger Westermann. Compressed 3D Gaussian splatting for accelerated
+novel view synthesis. In Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR),
+pages 10349–10358, 2024. 2
+[39] Michael Niemeyer, Fabian Manhardt, Marie-Julie Rakotosaona, Michael Oechsle, Daniel Duckworth, Rama Gosula,
+Keisuke Tateno, John Bates, Dominik Kaeser, and Federico
+Tombari. RadSplat: Radiance field-informed Gaussian splatting for robust real-time rendering with 900+ FPS. In 2025
+International Conference on 3D Vision (3DV), pages 134–144,
+2025. 2
+[40] NVIDIA Corporation. PhysicalAI-Autonomous-VehiclesNuRec. https://huggingface.co/datasets/
+nvidia / PhysicalAI - Autonomous - Vehicles NuRec, 2025. Dataset, release 26.02. 7
+[41] NVIDIA Corporation. CUDA programming guide: Programmatic dependent launch and synchronization. https:
+//docs.nvidia.com/cuda/cuda-programmingguide/, 2025. Section 4.5. 12
+[42] NVIDIA Corporation. Parallel thread execution ISA version 9.3.
+https : / / docs . nvidia . com / cuda /
+parallel-thread-execution/, 2025. 5
+[43] Thomas Porter and Tom Duff. Compositing digital images.
+In Proceedings of the 11th Annual Conference on Computer
+Graphics and Interactive Techniques (SIGGRAPH ’84), pages
+253–259. Association for Computing Machinery, 1984. 4
+[44] Lukas Radl, Michael Steiner, Mathias Parger, Alexander Weinrauch, Bernhard Kerbl, and Markus Steinberger.
+StopThePop: Sorted Gaussian splatting for view-consistent
+real-time rendering. ACM Transactions on Graphics, 43(4),
+2024. 1, 2, 5, 16
+[45] Shiwei Ren, Tianci Wen, Yongchun Fang, and Biao Lu.
+FastGS: Training 3D Gaussian splatting in 100 seconds. In
+Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR), pages 26094–26103,
+2026. 2
+[46] Markus Schütz, Christoph Peters, Florian Hahlbohm, Elmar
+Eisemann, Marcus Magnor, and Michael Wimmer. Splatshop:
+Efficiently editing large Gaussian splat models. Computer
+Graphics Forum (Proc. HPG), 44(8), 2025. 1, 2, 4
+[47] Wei Tan, Matias Turkulainen, Lauri Ilola, Hamed Rezazadegan Tavakoli, and Juho Kannala. TileGS: Tile-local depth
+binning for Gaussian splatting rasterization. In Pacific Graphics 2026 - Conference Papers and Posters. The Eurographics
+Association, 2026. 2
+[48] Xinzhe Wang, Ran Yi, and Lizhuang Ma. AdR-Gaussian:
+Accelerating Gaussian splatting with adaptive radius. In SIGGRAPH Asia 2024 Conference Papers, 2024. 1, 2
+10
+[49] Zhou Wang, Alan C. Bovik, Hamid R. Sheikh, and Eero P.
+Simoncelli. Image quality assessment: From error visibility to
+structural similarity. IEEE Transactions on Image Processing,
+13(4):600–612, 2004. 7
+[50] Qi Wu, Janick Martinez Esturo, Ashkan Mirzaei, Nicolas
+Moenne-Loccoz, and Zan Gojcic. 3DGUT: Enabling distorted cameras and secondary rays in Gaussian splatting. In
+Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR), 2025. 3
+[51] Mengtian Yang, Yipeng Wang, Chieh-Pu Lo, Xiuhao Zhang,
+Sirish Oruganti, and Jaydeep P. Kulkarni. GSAcc: Accelerate
+3D Gaussian splatting via depth speculation and Gaussiancentric rasterization. In Proceedings of the 62nd ACM/IEEE
+Design Automation Conference (DAC), 2025. 1, 3
+[52] Vickie Ye, Ruilong Li, Justin Kerr, Matias Turkulainen, Brent
+Yi, Zhuoyang Pan, Otto Seiskari, Jianbo Ye, Jeffrey Hu,
+Matthew Tancik, and Angjoo Kanazawa. gsplat: An opensource library for Gaussian splatting. Journal of Machine
+Learning Research, 26(34):1–17, 2025. 1, 2, 16
+[53] Zehao Yu, Anpei Chen, Binbin Huang, Torsten Sattler, and
+Andreas Geiger. Mip-splatting: Alias-free 3D Gaussian splatting. In Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR), pages 19447–
+19456, 2024. 3
+[54] Pedram Zamirai, Jian Zhang, Christopher R. Aberger, and
+Christopher De Sa. Revisiting BFloat16 training. arXiv
+preprint arXiv:2010.06192, 2021. 6
+[55] Richard Zhang, Phillip Isola, Alexei A. Efros, Eli Shechtman,
+and Oliver Wang. The unreasonable effectiveness of deep features as a perceptual metric. In Proceedings of the IEEE/CVF
+Conference on Computer Vision and Pattern Recognition
+(CVPR), pages 586–595, 2018. 7
+[56] Tingjia Zhang, Bo Chen, Shengzhong Liu, Fan Wu, and Guihai Chen. CaT-GS: Efficient 3DGS rendering for large-scale
+scenes with inter-frame caching and tile scheduling. In Proceedings of the IEEE/CVF Conference on Computer Vision
+and Pattern Recognition (CVPR), pages 37391–37400, 2026.
+1, 3
+[57] Hexu Zhao, Haoyang Weng, Daohan Lu, Ang Li, Jinyang Li,
+Aurojit Panda, and Saining Xie. On scaling up 3D Gaussian
+splatting training. In International Conference on Learning
+Representations (ICLR), pages 35642–35661, 2025. 2
+11
+HiGS: A Hierarchical Architecture for Fast Differentiable 3D Gaussian Splatting
+Supplementary Material
+Symbol
+Meaning
+B.2. Segmented depth sort
+M
+Bp , Br , Bd
+P, W
+K
+τ, w
+S, Q, R
+Σ, L, lk
+µ, p
+dx, dy; u0 , u1 ; q
+oj , dj
+ε
+Ci , T i
+Fi , Si
+Tend , b
+tj , αj
+cj , w
+bj
+L, g, gi , r
+θ, m, v
+η, β1 , β2 , εA
+a, k, ρ
+Φ, Ψ
+render tiles per macro-tile
+partitioning, rasterization, drain batch size
+threads per worker group, groups per unit
+mini-batches of a batch
+thread index, worker-group index
+local storage, tile queue, scheduling buffer
+covariance, Cholesky factor of Σ−1 , entries
+projected center of a Gaussian, pixel
+µ − p; its projections on L; u20 + u21
+opacity of a Gaussian, ∂L/∂ ln αj
+transmittance threshold
+color, transmittance of batch i alone
+transmittance before, color from batch i on
+final transmittance, background color
+local transmittance, opacity at a pixel
+color, rounded blend weight
+loss, its gradient, Fi g, residual
+a parameter and its Adam moments
+learning rate and Adam constants
+√
+last updated step, lag, β1 / β2
+sums of step factors over a lag
+Each stage of the sorting pipeline is one kernel, and the host
+launches the six back to back.
+Stage
+Cascade
+Run sort
+Merge
+Threads
+T0
+T1
+T2
+T3
+64
+128
+256
+512
+512
+256
+Input
+segments of 1 to 1,024 keys
+segments of 1,025 to 2,048 keys
+segments of 2,049 to 4,096 keys
+segments of 4,097 to 8,192 keys
+runs of 8,192 keys
+sorted runs of one segment
+Cascade. Each tier is launched with one thread block per
+segment, and a block returns immediately unless its segment
+falls in the tier’s size class. A block sorts the 32-bit depth
+keys, the bit patterns of the positive FP32 depths, with their
+Gaussian ids in four 8-bit passes, using the block radix ranking of CUB [35]. No tier reads what another writes, so the
+four overlap in execution through programmatic dependent
+launch [41].
+Larger segments. The last tier does not sort a segment
+above 8,192 keys: it divides the segment into runs of 8,192
+keys and lays out the binary tree of pairwise merges that
+joins them. The run sort then sorts every run as a tier sorts
+a segment, and the merge executes the trees. Each merge
+is partitioned by the GPU merge path [11] into balanced
+subproblems, and a parent merge is scheduled on the device
+once its children are complete. These two stages read what
+the stage before them wrote and run in sequence. Each runs
+a fixed number of thread blocks that claim their work on the
+device, runs from a counter and merges from a queue, so
+the host never reads back how many large segments a frame
+holds.
+Table S1. Notation.
+A. Introduction
+This appendix provides implementation details of the rendering pipeline (Sec. B) and the reconstruction pipeline (Sec. C),
+including pseudocode, data layouts, and derivations. It then
+reports additional results on performance and image quality
+(Sec. D). We follow the notation of the main paper, which
+Tab. S1 summarizes. We will release the source code of our
+implementation upon publication.
+B.3. Batch rasterization
+B. Rendering Pipeline
+Algorithm S1 gives the processing unit and Algorithm S2
+its walk over one render tile, and the backward branches
+are derived in Sec. C.1. Every thread of a unit executes the
+pseudocode: thread τ ∈ [0, P ) of worker group w ∈ [0, W )
+holds its own copy of each variable, which in Algorithm S2 is
+the value at the thread’s pixel pair. The following primitives
+act across threads:
+• BARRIER waits until all worker groups of the unit arrive.
+• VOTE(c) is the P -bit mask of the threads of a group at
+which c holds, and U NANIMOUS(c) is true if c holds at all
+of them.
+• C OMPACT(mask ) returns the positions of the set bits of a
+mask.
+B.1. Packed SH coefficients
+In the 32-byte SH representation of Sec. 3.4 of the main
+paper, the constant term keeps 16 bits of luma and 15 bits
+per chroma channel of the YCoCg basis. Each of the 15
+higher-order coefficients is quantized to 6 bits of luma and
+4 bits per chroma channel after square-root companding,
+with one scale per SH basis function and channel, the 99.99th
+percentile of its magnitude over Gaussians of opacity 0.005
+or more. Decoding inline from this representation shortens
+projection and SH evaluation by 35% at 1080p and 30% at
+4K relative to streaming uncompressed FP16 coefficients.
+12
+Algorithm S1. P ROCESSING U NIT(batch, pass): one processing unit, shared by the forward and the backward pass
+(Secs. 3.3 and 4.1 of the main paper). Phase 1 assigns
+one Gaussian per thread, which hides memory latency, and
+worker group 0 builds the tile work queue Q before Phase 2.
+Algorithm S2. R ENDERT ILE(t, pass): a worker group processes a render tile claimed in Algorithm S1, each thread at
+its pixel pair. Both passes walk the Gaussians of the tile in
+the same way, through the scheduling buffer R in drains of
+Bd , and differ in the routine applied to a drain. Saturation
+ends the walk early.
+Input: the n ≤ Br Gaussians of the batch, in depth order;
+K = ⌈n/P ⌉ mini-batches of P Gaussians;
+pass = forward or backward
+Input: S and K of Algorithm S1;
+backward: boundary state Fi , Si , Tend of the tile
+and loss gradient g, at the pixel pair
+// Phase 1: load and inline visibility
+1
+2
+3
+4
+for k ← w to K−1 step W do
+j ← kP + τ ;
+▷ groups stride over mini-batches
+▷ one Gaussian per thread
+// center, factors, color, in the macro-tile frame
+T ← 1;
+▷ transmittance within the batch
+if forward then
+3
+C ← 0;
+▷ color of the batch
+4 else
+5
+gi ← Fi g; r ← g⊤ (Si + Tend b);
+▷ residual
+6 end
+7 R ← ∅;
+▷ capacity 2Bd
+8 for k ← 0 to K−1 do
+▷ mini-batches, in depth order
+1
+2
+if j < n then S.gauss[j] ← L OAD(batch, j);
+if forward then
+// M bits: bit t set if Gaussian j overlaps tile t
+b ← OVERLAP T EST(S, j), or 0 if j ≥ n;
+5
+// thread τ receives the P bits of tile τ
+S.mask [k][τ ] ← T RANSPOSE(b);
+6
+7
+// Gaussians of mini-batch k that overlap tile t
+else
+R.E NQUEUE(kP + C OMPACT(S.mask [k][t]));
+9
+// the mask of tile τ saved by the forward pass
+S.mask [k][τ ] ← S AVED M ASK(k, τ );
+8
+9
+10
+11
+12
+// full drains, and the remainder after the last mini-batch
+11
+end
+BARRIER;
+12
+// Tile work queue: thread τ of group 0 acts for tile τ
+14
+13
+if w = 0 then
+15
+// Gaussians of the batch at tile τ
+13
+14
+15
+16
+17
+18
+16
+WK−1
+h ← k=0 S.mask [k][τ ];
+a ← VOTE(h ̸= 0 ∧ tile τ in the image);
+17
+// backward: keep tiles whose compositing reached the batch
+18
+if backward then a ← a ∧ VOTE(tile τ composited);
+Q ← C OMPACT(a);
+19
+// every pixel of the tile is saturated
+20
+end
+BARRIER;
+while t ← C LAIM(Q) do
+R ENDERT ILE(t, pass);
+21 end
+20
+if U NANIMOUS(T < ε) then break out of both loops;
+end
+end
+if forward then store (C, T ) as the partial (Ci , Ti ) of tile t;
+procedure F RONT T O BACK B LEND(J)
+foreach Gaussian j of J, in depth order do
+23
+α ← min(1, oj 2−q ), set to 0 below 1/255;
+24
+w
+b ← αT;
+25
+C←C+w
+b cj ; T ← T − b
+w;
+26
+end
+27 end
+28 procedure F RONT T O BACK G RADIENT (J)
+29
+foreach Gaussian j of J, in depth order do
+30
+α ← min(1, oj 2−q ), set to 0 below 1/255;
+31
+w
+b ← αT;
+32
+r ←r−w
+b gi⊤ cj ;
+21
+22
+// Phase 2: per-tile work
+19
+while |R| ≥ Bd or (k = K−1 and |R| > 0) do
+J ← R.D EQUEUE(min(Bd , |R|));
+if forward then
+F RONT T O BACK B LEND(J);
+else
+F RONT T O BACK G RADIENT(J);
+end
+10
+end
+▷ groups claim tiles dynamically
+▷ Algorithm S2
+• T RANSPOSE(b) transposes the P ×M bit matrix formed
+by the values b of the threads of a group, so that thread τ
+receives column τ .
+• C LAIM(Q) atomically removes one tile from the queue
+and returns it, or nothing once the queue is empty.
+• ATOMIC A DD adds to a value that the threads of other
+groups and of other units update at the same time.
+The loading mini-batch of P = 32 Gaussians and the M =
+32 render tiles of a macro-tile are different axes that happen
+to have equal size in this configuration, which is what lets
+the transpose run within one worker group. We use W =10
+worker groups per unit for rendering and W =8 for training.
+
+
+Numerical format. The Cholesky factors L = ll01 l02 are
+prescaled to absorb the change from natural to p
+base-2 exponent and the tile-unit coordinate scale, lk′ = lk s log2 (e)/2
+for render tiles of s pixels, so that the opacity at a pixel is
+the Gaussian’s opacity times 2−q , evaluated with one FP16
+base-2 exponential. In the macro-tile frame of Sec. 3.4 of the
+main paper, pixel coordinates satisfy |x| ≤ 4 and |y| ≤ 2.
+// dj is zero if α = 1 or T = 0
+
+dj ← α T gi⊤ cj − r/(1 − α) ;
+33
+// sums over the pixels of the tile, Eq. (10)
+ATOMIC A DD(gradients of j, sums);
+34
+end
+35
+36
+T ←T − b
+w;
+end
+Blending and output. F RONT T O BACK B LEND is the blending recurrence of 3DGS, with opacity limited to one and the
+transmittance threshold ε = 10−4 tested after each drain.
+Each unit writes its partials to a dense buffer indexed by
+batch and render tile, 16 KB per batch at four FP16 channels
+per pixel.
+13
+the opacity-derived gradients are set to zero, and a Gaussian
+that the forward pass skipped at a pixel receives exactly zero
+there.
+From αj the chain continues to the inputs of the rasterizer.
+Let (dx, dy) = µ − p be the offset of the center from the
+pixel and lk the prescaled factors of Sec. B.3. With u0 =
+l0 dx + l1 dy and u1 = l2 dy, q = u20 + u21 , and αj = oj 2−q
+for opacity oj , the gradient with respect to ln αj is dj =
+αj ∂L/∂αj , and the per-Gaussian gradients are sums over
+the pixels p of the tile:
+Algorithm S3. C OMPOSITE T RAINING(t): a worker group
+composites render tile t, each thread at its pixel pair, and
+completes the boundary state of the tile’s batches.
+Input: partials (Ci , Ti ) of the tile’s active batches
+i = 0, . . . , nb −1, in depth order
+Output: Fi , Si of the composited batches 0, . . . , last;
+Tend ; the pixels of the image
+F ← 1; last ← nb − 1;
+for i ← 0 to nb − 1 do
+3
+Fi ← F ; F ← F T i ;
+1
+▷ front to back
+2
+// every pixel of the tile is saturated
+if U NANIMOUS(F < ε) then last ← i; break;
+end
+6 Tend ← F ; S ← 0;
+7 for i ← last to 0 do
+▷ back to front
+8
+S ← S + Fi Ci ; Si ← S;
+9 end
+10 image ← S0 + Tend b;
+4
+∂L
+1 X
+=
+dj ,
+∂oj
+oj p
+5
+C. Reconstruction Pipeline
+Boundary state. The training forward accumulates color
+in FP32 because FP16 accumulation swamps small increments and darkens the image, and because it would leave
+the backward pass a suffix that has already lost the terms
+it must subtract. Algorithm S3 gives the compositing pass
+that completes the boundary state of a tile’s batches. The
+Gaussians of the batches behind the last one it composites
+receive zero gradient.
+Derivation. Consider one pixel and the Gaussians j =
+1, . . . , n of batch i in depth order, with local transmittance
+t1 = 1, tj+1 = tj (1 − αj ) and blend weight wj = αj tj .
+The pixel color is
+X
+X
+X
+C=
+Fh Ch + Fi
+w j cj +
+Fh Ch + Tend b. (7)
+j
+∂L X
+∝
+u1 dy dj ,
+∂l2
+p
+X
+∂L
+∝ l0
+u0 dj ,
+∂µx
+p
+X
+X
+∂L
+∝ l1
+u0 dj + l2
+u1 dj ,
+∂µy
+p
+p
+(10)
+C.2. Fused optimizer and stochastic rounding
+h>i
+The first sum does not depend on batch i. Every term behind
+Gaussian j, including the later batches and the background,
+carries the factor (1 − αj ) through its transmittance, so
+
+X
+∂C
+1  X
+= Fi tj cj −
+Fi
+wj ′ cj ′ +
+Fh Ch +Tend b .
+∂αj
+1 − αj
+′
+j >j
+∂L X
+∝
+u0 dy dj ,
+∂l1
+p
+each with the constant −2 ln 2, times the prescaling constant
+of Sec. B.3 for the factors and 1/s for the center, as the
+offsets are in units of render tiles. A worker group adds
+these sums, and that of w
+bj gi for the color, atomically to the
+gradients of the Gaussian’s center, of its factors and opacity,
+and of its color, in five additions of two words each.
+C.1. Backward rasterization
+h<i
+∂L X
+∝
+u0 dx dj ,
+∂l0
+p
+h>i
+(8)
+Contracting with the loss gradient g and writing gi = Fi g
+gives Eq. (5) of the main paper, in which w
+bj is the rounded
+value of wj , with the residual
+
+ X
+rj = g⊤ Si + Tend b −
+wj ′ gi⊤ cj ′ .
+(9)
+The fused pass applies Adam with β1 = 0.9, β2 = 0.999,
+and εA = 10−15 . A parameter is moved by the unrounded
+moments. The gradient of the color with respect to the view
+direction contributes to the gradient of the mean, so the
+mean is updated last, after the SH coefficients. Because
+the gradients do not persist, the densification statistics of
+3DGS, the number of views and the norm of the screenspace gradient of the center, are accumulated in the same
+pass.
+A store adds uniformly random bits to the bits it discards
+and then truncates, 16 bits for a BF16 moment and 13 for
+an FP16 parameter. The bits are a hash of the run seed, the
+step, and the element index, so there is no generator state to
+store or to carry through densification. The stored value is
+thus unbiased in the normal range of the format. Widening
+an FP16 parameter to FP32 is exact, so a scene trained in
+this layout renders bit for bit like an FP32 scene holding the
+same values.
+C.3. Deferred appearance updates
+Schedule. At step s, a group with a visible Gaussian first
+brings the coefficients of all its Gaussians to step s − 1
+with Eq. (6) of the main paper and then takes step s, with
+zero gradient for its culled members. The forward and the
+backward pass of step s both use the coefficients restored to
+step s − 1. Every lagging group is brought up to date before
+j ′ ≤j
+The recurrence of Eq. (4) of the main paper maintains it. The
+derivative is that of the function the forward pass rendered,
+with rounding treated as the identity. At αj = 1 or tj = 0
+14
+Scene
+HiGS
+SHARP-GS
+Faster-GS
+bicycle
+bonsai
+counter
+garden
+kitchen
+room
+stump
+2053
+4219
+3546
+1901
+2632
+3906
+2688
+806
+2137
+1730
+839
+1230
+2008
+1235
+640
+1481
+1370
+583
+1021
+1410
+996
+FlashGS
+TC-GS
+Speedy-Splat
+StopThePop
+gsplat
+3DGS
+415
+1156
+925
+418
+679
+934
+625
+374
+1036
+789
+375
+615
+809
+560
+357
+979
+725
+361
+554
+781
+535
+163
+557
+343
+222
+295
+331
+371
+296
+608
+456
+278
+343
+497
+407
+218
+481
+317
+225
+265
+348
+341
+205
+450
+299
+212
+246
+327
+312
+60
+167
+110
+94
+106
+104
+140
+1080p throughput (FPS)
+582
+1546
+1212
+591
+852
+1466
+912
+468
+1443
+1242
+466
+916
+1232
+682
+4K throughput (FPS)
+bicycle
+bonsai
+counter
+garden
+kitchen
+room
+stump
+1309
+1934
+1698
+1292
+1443
+1736
+1534
+756
+1715
+1366
+735
+972
+1460
+1087
+465
+644
+720
+441
+568
+733
+615
+508
+1121
+756
+480
+544
+913
+796
+356
+839
+643
+336
+488
+708
+492
+Table S2. Rendering throughput per scene on the pretrained 3DGS models of seven Mip-NeRF 360 scenes, in frames per second: 1000 over
+the median frame time in milliseconds. TC-GS runs in its released integration with the Speedy-Splat rasterizer, StopThePop in its vanilla
+preset, which orders by depth per tile, and SHARP-GS with precomputed covariances and binning tiles of 32 × 32 pixels at 1080p and
+64 × 64 at 4K. FlashGS fails on one kitchen camera at 4K, which is excluded from its median.
+a densification, before a render that is not followed by an
+optimizer step, such as evaluation, and before a checkpoint,
+so that nothing outside the training step observes a lagging
+coefficient. On garden, a step’s view culls on average 65%
+of the Gaussians during densification and 66% after it.
+Derivation of the closed form. In the notation of Eq. (6) of
+the main paper, a zero-gradient Adam step a + j scales m
+by β1 and v by β2 and moves a coefficient θ by
+−
+η
+·
+a+j
+1 − β1
+β1j m
+q
+.
+j/2 √ 
+β2
+v
+1 − β2a+j + εA
+and moments once, instead of once per skipped step. Over
+independently seeded roundings, the variance of a restored
+coefficient is 0.16 of that of a densely updated one at a lag
+of 8 steps and 0.05 at 38.
+C.4. Densification with spatial ordering
+A densification step takes the Morton codes of the means,
+clamped to a grid of 210 cells per axis fixed at the start of
+training over the bounding box of the initial means, widened
+by 10%. Its gather drops the pruned Gaussians and carries
+the moments with the parameters, and the step recorded for
+every group is then set to the current step. From the same
+state and random stream, the resulting set of Gaussians and
+optimizer state equals that of gsplat’s densification.
+(11)
+√
+Where εA√ is negligible against v, the k steps sum to
+−η Φ m/ v, and where it dominates, to −η Ψ m/εA . Equation (6) of the main paper reduces to each limit when the
+other term of its denominator is negligible, and to Eq. (11)
+for k = 1. Between the limits it never underestimates the
+magnitude of the move, because the move of one step is concave and homogeneous in its two terms. The overestimate
+is largest for a coefficient last updated at the first step of
+training, 4.5%, and stays below 0.003% from step 600 on.
+With εA = 0 the closed form coincides with the restoration
+of GS-Scale [26], which tabulates the factor η Φ for lags of
+up to 15 steps. Where εA dominates, that restoration differs
+from the sum of the steps by the ratio Φ/Ψ, which is 0.31 to
+0.32 at step 100 and within 0.5% of one from step 5,000 on.
+With Φ̄(a) and Ψ̄(a) the same sums extended to infinity,
+D. Additional Results
+D.1. Rendering performance
+Table S2 expands the rendering comparison of Tab. 2 of
+the main paper per scene. The margin of HiGS is largest
+on the scenes with the most Gaussians (bicycle, garden),
+where projection, binning, and sort take about half of the
+frame or more in the two baselines timed per stage, gsplat
+and FlashGS, and smallest against SHARP-GS at 4K on the
+small indoor scenes.
+The pair reduction has two sources (Tab. S3). Refining
+gsplat’s bounding boxes by ellipse intersection at its render
+tiles removes about a quarter of the pairs at 1080p and more
+than a third at 4K. Moving the same test to macro-tile granularity removes half of what remains at 1080p and nearly
+two thirds at 4K, which makes it the larger source at both
+resolutions. It is also the one that scales: from 1080p to 4K
+Φ = Φ̄(a) − ρk Φ̄(a + k),
+Ψ = Ψ̄(a) − β1k Ψ̄(a + k),
+(12)
+so one table with two entries per step suffices. The sums
+converge for β12 < β2 . A restoration rounds the coefficients
+15
+HiGS speedup at 1080p
+HiGS speedup at 4K
+1080p (ms)
+20×
+8×8
+10×
+5×
+3×
+2×
+1×
+0.69
+1.31
+2.77
+4.24
+8.75 12.75
+1.06
+1.80
+Pairs (M) at 1080p
+3.37
+4.93
+9.61 13.52
+Pairs (M) at 4K
+100
+10
+5
+10
+20
+30
+60
+90
+5
+10
+Gaussians (M)
+HiGS
+Speedy-Splat
+20
+30
+60
+90
+4K (ms)
+16 × 16
+8×8
+16 × 16
+Scene
+gsplat Ours gsplat Ours gsplat Ours gsplat Ours
+bicycle
+bonsai
+counter
+garden
+kitchen
+room
+stump
+3.51
+1.41
+2.22
+3.46
+2.66
+1.94
+2.24
+Mean
+2.49 0.36
+0.49
+0.24
+0.28
+0.53
+0.38
+0.26
+0.37
+2.81
+1.02
+1.38
+2.77
+1.81
+1.28
+1.87
+0.62
+0.29
+0.35
+0.68
+0.50
+0.32
+0.44
+1.85 0.46
+8.13
+4.94
+7.36
+7.54
+7.90
+6.75
+5.85
+0.76
+0.52
+0.59
+0.77
+0.69
+0.58
+0.65
+6.92 0.65
+4.88
+2.22
+3.35
+4.72
+4.07
+3.05
+3.20
+0.87
+0.50
+0.63
+0.93
+0.79
+0.57
+0.65
+3.64 0.71
+Gaussians (M)
+SHARP-GS
+StopThePop
+FlashGS
+gsplat
+Faster-GS
+3DGS
+Table S4. Median frame time of gsplat and HiGS at two render-tile
+sizes on the seven Mip-NeRF 360 scenes.
+TC-GS
+Figure S1. Scaling on the garden scene, reconstructed at six Gaussian budgets from 5M to 90M and rendered from the first camera of
+its test set. Top: the speedup of HiGS over every rasterizer, the ratio
+of their median frame times over 400 frames at the same budget
+and resolution. The numbers above the line of HiGS are its frame
+times in milliseconds at each budget. Bottom: the tile–Gaussian
+pairs that each method sorts: pairs with macro-tiles for HiGS and
+with 16 × 16 render tiles for the others (16 × 12 for Faster-GS).
+The count of SHARP-GS differs in kind: it is taken over its binning
+tiles (Tab. S2), from bounding rectangles and before the ellipse test
+that precedes its sort.
+1080p (M pairs)
+sort of gsplat slows by 2.9× to 4.6×.
+The decomposition is robust to the choice of render tile
+(Tab. S4). Tiles of 16 × 16 pixels shorten gsplat’s frame on
+every scene, by 17% to 55%. HiGS has nothing comparable
+to gain, because its partition cost is already small: the larger
+tiles slow it on every scene at 1080p and change its frame
+time by −4% to +21% at 4K. The comparison of the main
+paper therefore runs gsplat at 16 × 16, its faster setting. At
+matched 8 × 8 tiles HiGS is 6.9× faster at 1080p and 10.6×
+at 4K.
+On the garden scene of Mip-NeRF 360 (Fig. S1), HiGS
+leads every method at every budget and at both resolutions.
+From the smallest model to the largest, 18 times the Gaussians, its frame time grows 18.4× at 1080p and 12.8× at
+4K. Its lead over gsplat narrows as the model grows, because per-Gaussian projection, which every method pays,
+takes a growing share of the frame: at 1080p, 29% of the
+HiGS frame at 5M and 38% at 90M. Among the per-tile
+pipelines, frame time orders the methods as the pair count
+does: in both rows of Fig. S1, 3DGS stands above gsplat
+and StopThePop at every budget, and these above FlashGS,
+Faster-GS, TC-GS, and Speedy-Splat, which form the fewest
+pairs. SHARP-GS is the fastest baseline for the two smallest
+models, then falls behind FlashGS, and the lead of HiGS
+over it widens with the model. Its binning and rasterization
+are the cause: from 5M to 90M they take 21.7× longer at
+4K, against 10.2× for those of HiGS, while projection grows
+alike in both.
+4K (M pairs)
+Scene
+gsplat Ellipse HiGS gsplat Ellipse HiGS
+bicycle
+bonsai
+counter
+garden
+kitchen
+room
+stump
+5.16
+2.37
+3.71
+5.50
+4.79
+3.03
+3.53
+3.97
+1.73
+2.62
+4.47
+3.74
+2.06
+2.72
+2.15
+0.74
+1.05
+2.60
+1.81
+0.77
+1.45
+11.08
+6.38
+10.25
+10.82
+11.32
+8.83
+7.79
+7.01
+4.05
+6.21
+7.58
+7.72
+5.19
+5.04
+2.95
+1.21
+1.80
+3.41
+2.69
+1.39
+2.03
+Mean
+4.01
+3.04
+1.51
+9.49
+6.11
+2.21
+Table S3. Tile–Gaussian pair counts in millions on the seven MipNeRF 360 scenes, averaged over the test cameras. gsplat: rendertile partitioning of the gsplat library [52] at the evaluated revision,
+which bounds each Gaussian by an opacity-aware box [44], with
+16 × 16 render tiles. Ellipse: the same boxes refined by per-row
+ellipse intersection [16], at the same tiles. HiGS: the ellipse-refined
+test at macro-tile granularity, with 8 × 8 render tiles.
+D.2. Training performance
+the macro-tile pairs grow by 1.3× to 1.8×, on every scene
+less than gsplat’s.
+The segments quadruple at the same time, and the sorts respond differently. A general-purpose segmented sort, CUB’s
+over our 32-bit keys and macro-tile segments, slows by 1.9×
+to 2.7×, on every scene more than the pairs grow. Our sorting pipeline (Sec. B.2) slows by less than the pairs grow: its
+time changes by at most 2% on five scenes and grows by up
+to 1.6× on the two with the fewest pairs. The global radix
+HiGS is the fastest in every stage of a steady-state training
+step on every scene (Fig. S2). Its step takes 1.64 ms on
+average, against 4.45 ms for Faster-GS, 10.20 ms for gsplat,
+and 20.44 ms for 3DGS. Binning and the two rasterization
+passes, whose work is the tile–Gaussian pairs, are 2.3×
+to 19.5× faster than in the other methods, and in 3DGS
+backward rasterization alone is more than half of the step.
+The two projections and the optimizer work per Gaussian,
+16
+Mip-NeRF 360
+Tanks and Temples
+Deep Blending
+Method
+bicycle flowers garden stump treehill bonsai counter kitchen room
+train
+truck drjohnson playroom
+PSNR
+3DGS
+gsplat
+Faster-GS
+HiGS
+25.62
+25.63
+25.62
+25.63
+21.93
+21.95
+21.96
+21.95
+27.81
+27.82
+27.82
+27.82
+26.88
+26.93
+26.91
+26.93
+22.97
+22.97
+22.99
+22.98
+32.48
+32.41
+32.43
+32.38
+29.21
+29.20
+29.21
+29.19
+31.56
+31.66
+31.58
+31.65
+31.80
+31.81
+31.81
+31.75
+21.23
+21.29
+21.28
+21.25
+25.54
+25.53
+25.55
+25.55
+29.48
+29.49
+29.47
+29.45
+30.18
+30.16
+30.20
+30.14
+SSIM
+3DGS
+gsplat
+Faster-GS
+HiGS
+.7725
+.7751
+.7742
+.7751
+.6179
+.6195
+.6197
+.6196
+.8725
+.8728
+.8728
+.8729
+.7798
+.7815
+.7813
+.7817
+.6509
+.6522
+.6518
+.6521
+.9482
+.9481
+.9482
+.9482
+.9165
+.9166
+.9167
+.9165
+.9336
+.9340
+.9336
+.9337
+.9289
+.9291
+.9290
+.9288
+.7952
+.7957
+.7955
+.7954
+.8820
+.8820
+.8823
+.8821
+.9060
+.9058
+.9058
+.9055
+.9093
+.9092
+.9094
+.9090
+LPIPS
+3DGS
+gsplat
+Faster-GS
+HiGS
+.1652
+.1595
+.1610
+.1595
+.3252
+.3227
+.3228
+.3223
+.0727
+.0722
+.0722
+.0721
+.1480
+.1452
+.1455
+.1449
+.3155
+.3088
+.3111
+.3074
+.1166
+.1164
+.1162
+.1155
+.1427
+.1421
+.1423
+.1418
+.0854
+.0849
+.0851
+.0847
+.1525
+.1520
+.1524
+.1513
+.1862
+.1851
+.1856
+.1848
+.0956
+.0954
+.0953
+.0948
+.1704
+.1699
+.1699
+.1687
+.1595
+.1588
+.1591
+.1576
+Gaussians 3DGS
+(M)
+gsplat
+Faster-GS
+HiGS
+4.60
+4.78
+4.73
+4.79
+2.70
+2.76
+2.75
+2.75
+3.58
+3.64
+3.62
+3.64
+4.12
+4.15
+4.12
+4.13
+3.04
+3.11
+3.08
+3.12
+1.06
+1.09
+1.08
+1.09
+1.03
+1.06
+1.05
+1.06
+1.57
+1.60
+1.59
+1.60
+1.26
+1.31
+1.30
+1.30
+1.04
+1.06
+1.05
+1.06
+2.01
+2.04
+2.04
+2.04
+3.14
+3.27
+3.25
+3.27
+1.87
+1.94
+1.92
+1.93
+Memory
+(GiB)
+3DGS
+gsplat
+Faster-GS
+HiGS
+6.57
+6.98
+10.34
+3.52
+3.90
+4.06
+6.05
+2.07
+5.13
+5.34
+7.96
+2.72
+5.90
+6.06
+9.14
+3.06
+4.32
+4.57
+6.76
+2.32
+1.65
+1.69
+2.48
+1.04
+1.79
+1.66
+2.39
+1.04
+2.55
+2.43
+3.53
+1.29
+2.06
+2.00
+2.93
+1.13
+1.57
+1.60
+2.33
+0.84
+2.90
+3.01
+4.49
+1.55
+4.72
+4.83
+7.20
+2.53
+2.74
+2.89
+4.28
+1.50
+Time
+(s)
+3DGS
+gsplat
+Faster-GS
+HiGS
+759.9
+481.0
+191.1
+60.1
+537.9
+296.3
+122.7
+44.4
+659.9 600.4
+404.8 395.4
+170.3 160.1
+61.2 47.5
+571.6
+324.6
+130.6
+46.3
+551.5
+182.0
+84.1
+38.4
+663.2
+205.7
+93.8
+44.9
+792.1 721.7 373.7
+274.9 219.9 177.1
+126.9 95.1 69.6
+58.9 41.6 33.3
+425.8
+250.6
+101.1
+39.7
+858.3
+348.5
+139.4
+44.6
+672.1
+239.2
+97.9
+35.6
+Table S5. Reconstruction per scene, mean over ten runs and, for time and memory, over three. Measures as in Tab. 1 of the main paper,
+with the final number of Gaussians in millions.
+gsplat
+3DGS
+2.81
+2.91
+1.60
+1.72
+2.40
+Forward
+Backward
+rasterization rasterization
+Backward
+projection
+0.00
+0.00
+0.58
+0.40
+0.38
+0.16
+0.63
+Binning
+0.98
+1.73
+Forward
+projection
+0.35
+1
+0.79
+2
+0
+Table S6. Image quality of rendering the pretrained 3DGS models
+of seven Mip-NeRF 360 scenes, mean over scenes. Left: against
+the FP32 gsplat renderer at 1080p, which isolates the renderer with
+the model held fixed. Right: against the test set at the standard
+resolution of each scene.
+1.79
+3
+0.22
+.1285
+.1286
+.1282
+.1287
+.1287
+.1287
+.1287
+.1287
+2.48
+.8721
+.8718
+.8713
+.8721
+.8721
+.8721
+.8721
+.8721
+0.11
+28.94
+28.93
+28.92
+28.94
+28.94
+28.94
+28.94
+28.94
+2.48
+.0000
+.0007
+.0010
+.0000
+.0000
+.0000
+.0000
+—
+0.21
+67.16 .9999
+55.60 .9995
+49.74 .9983
+73.86 1.0000
+94.43 1.0000
+94.37 1.0000
+75.04 1.0000
+—
+—
+HiGS
+Faster-GS
+0.14
+Ours
+Ours, packed SH
+FlashGS
+Faster-GS
+Speedy-Splat
+StopThePop
+3DGS
+gsplat
+against the test set
+SSIM LPIPS PSNR SSIM LPIPS
+Time per step (ms)
+PSNR
+10.81
+against gsplat
+Method
+Optimizer
+Figure S2. Stages of a steady-state training step: mean time of
+each stage (in ms) over the steps after densification ends and over
+the 13 scenes of Tab. 1 of the main paper, one run per scene, timed
+with CUDA events at the stage boundaries. Forward projection includes SH evaluation, binning the depth sort, forward rasterization
+the compositing pass of HiGS, and backward projection the SH
+gradient and, for HiGS and Faster-GS, the fused optimizer, so only
+gsplat and 3DGS have an optimizer stage. Not shown are the loss
+with its gradient, computed by the same code for every method, and
+the remainder of a step outside these stages, on average 0.25 ms
+and 0.01 ms.
+and their time follows how a method treats its parameters.
+Faster-GS, whose fused optimizer updates every Gaussian
+at every step, spends 3.7× the time of HiGS on them. Both
+gsplat and 3DGS spend 9.8×, as they also concatenate their
+SH coefficients, write a full parameter gradient, and run
+Adam as a separate pass. Backward projection with the
+fused optimizer is 35% of a HiGS step and 54% of a FasterGS step.
+In a steady-state training step on garden, the fused optimizer runs at 80% of the peak memory bandwidth of the
+17
+Training loss
+Relative to FP32 (%)
+15
+0.15
+0.10
+Method
+10
+5
+0.05
+0
+0.03
+0
+10k
+20k
+30k
+0
+Training step
+FP32 parameters and moments
+none stochastic
+10k
+20k
+30k
+Training step
+stochastic parameters
+stochastic moments
+Mip-NeRF
+360
+Tanks and
+Temples
+Deep
+Blending
+Time
+(s)
+SAD-GS
+HiGS + SAD-GS
+31.2
+7.1
+19.0
+4.6
+15.6
+4.1
+PSNR
+(dB)
+SAD-GS
+HiGS + SAD-GS
+27.15
+27.29
+22.50
+22.52
+28.97
+29.08
+Gaussians
+(M)
+SAD-GS
+HiGS + SAD-GS
+3.06
+2.90
+1.35
+1.29
+0.88
+0.78
+both stochastic (HiGS)
+Table S7. Reconstruction with the densification of SAD-GS:
+the harness of the main paper with the densification and training
+settings of SAD-GS in place of the 3DGS policy, for 3,000 steps.
+HiGS + SAD-GS rasterizes with antialiasing. Time excludes the
+structure analysis of the training images that precedes training in
+both methods. Mean over the scenes of each dataset and three runs.
+Figure S3. Training loss with and without stochastic rounding
+on the garden scene, for FP16 parameters and BF16 moments that
+are each rounded stochastically or to nearest. Left: the loss over
+windows of 500 steps, mean over ten runs. Right: the same loss
+relative to FP32 parameters and moments, each run against the
+FP32 run of the same seed, with the 95% interval of the mean.
+is 3.8× to 4.4× faster than SAD-GS itself at an equivalent
+PSNR (Tab. S7). SAD-GS lowers the number of steps of a
+run and HiGS the cost of each.
+GPU, whereas forward and backward rasterization are bound
+by instruction throughput rather than memory. Each step
+restores the appearance of 13.1% of the Gaussians, those in
+groups that were not updated at the previous step, and 96.0%
+of them lag by at most 16 steps.
+Per scene (Tab. S5), HiGS uses 1.6× to 1.9× less memory
+than the most memory-efficient of the other methods and
+ends with the number of Gaussians of gsplat to within 0.02M.
+Its PSNR is within 0.10 dB of 3DGS and gsplat on every
+scene, above on some scenes and below on others.
+The training loss (Fig. S3) follows through the run what
+the image metrics of Tab. 3 of the main paper measure at its
+end. With every store rounded to nearest, the loss over the
+last 5,000 steps is 14.9% above that of FP32 parameters and
+moments, the second row of that table, and the gap is still
+widening. The drift belongs to the moments: with only the
+moments rounded to nearest the gap still widens, to 5.0%
+over the last 5,000 steps. A second moment decays by the
+factor β2 at each step, a change of 0.1% against a spacing
+of BF16 values of 0.4% to 0.8%, so the second moment of
+a parameter that is updated at every step is rounded back
+to its previous value and can only grow. It then records the
+largest squared gradient the parameter has met rather than a
+recent average, and the steps that Adam divides by it shrink
+as training proceeds. With only the parameters rounded to
+nearest the gap settles instead at a constant 1.7%, the cost of
+the updates below half the spacing of FP16 values that such
+a store discards. The two do not simply add: rounding both
+to nearest costs about twice the sum of the two. With both
+rounded stochastically the loss stays within 0.2% of FP32
+over the whole run, a remainder we attribute to the noise that
+every store adds. The excursions of the relative loss before
+step 15,000 follow the opacity resets.
+HiGS is not tied to the densification policy of 3DGS and
+combines with more recent ones. Trained for 3,000 steps
+with the structure-aware densification of SAD-GS [32], it
+D.3. Image quality
+Against the test set, the differences between the rasterizers
+lie below the residual error of the trained model (Tab. S6).
+Against the FP32 gsplat renderer they span tens of decibels,
+and the lower levels trace to specific design choices. SpeedySplat and StopThePop reproduce the reference to numerical
+precision. The fixed 3σ tile bound of 3DGS can omit contributions above the 1/255 threshold, as StopThePop notes,
+Faster-GS tests termination after compositing and does not
+clamp opacity from above, and FlashGS writes an 8-bit pixel
+buffer. At 8 bits per channel, the level of HiGS corresponds
+to a root-mean-square error of about 0.1 code values.
+18

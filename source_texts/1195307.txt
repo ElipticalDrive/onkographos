@@ -1,0 +1,705 @@
+Tensors and Dynamic neural networks in Python with strong GPU acceleration - Add an opt-in rocFFT path for 1-D FFTs on ROCm by eng-flavio-teixeira · Pull Request #197442 · pytorch/pytorch
+
+Add an opt-in rocFFT path for 1-D FFTs on ROCm by eng-flavio-teixeira · Pull Request #197442 · pytorch/pytorch · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+eng-flavio-teixeira
+commented
+Sep 17, 2026
+•
+edited by pytorch-bot
+Bot
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+hipFFT is a cuFFT-compatibility shim over rocFFT, and the ROCm build carries three workarounds for it that all cost performance: every transform clones its input because hipFFT clobbers it, plans are never destroyed because cufftDestroy double-frees the handles, and the plan cache is capped at 1023 entries for a cuFFT bug that does not apply here. Calling rocFFT directly lets all three go.
+This adds a parallel implementation rather than replacing hipFFT. The two APIs model a transform differently enough -- rocFFT takes explicit per-dimension strides and batch distances where cuFFT takes an embedded array descriptor, bakes the direction into the plan, and carries the stream and work buffer in a per-call execution info struct -- that a wholesale swap would put the multi-dimensional and half-precision cases hipFFT already handles at risk for no benefit. The new path is scoped to what stft and istft actually issue: single-dimension float32/float64 transforms over the last dimension, selected by TORCH_ROCM_PREFER_ROCFFT. Everything else, including every non-ROCm build, is untouched.
+Review in dependency order: the cmake changes find and link rocFFT, then RocFFTPlanCache.h wraps plan creation and the LRU cache, then RocFFTSpectralOps.cpp implements the three transforms, then the shims in cuda/SpectralOps.cpp route into them. Tests and the benchmark come last. Two details worth attention while reading: the cache is keyed on direction, unlike the cuFFT one, because a rocFFT plan is directional; and only the C2R transform still clones its input, where rocFFT documents that it overwrites it. Not cloning for C2C and R2C is where most of the large-batch speedup comes from.
+Test Plan:
+TestRocFFT runs the GPU side in a child process, because the backend is read from the environment once per process and cannot be switched at runtime. It compares 297 cases against a CPU reference and separately checks that rocFFT was actually selected, so the flag silently doing nothing cannot pass as success.
+```
+python test/test_spectral_ops.py
+TORCH_ROCM_PREFER_ROCFFT=1 python test/test_spectral_ops.py
+```
+Both report 637 passed and 51 skipped on a gfx1030 system, confirming the shim also leaves the configurations that stay on hipFFT alone. The wider op coverage was run the same way:
+```
+TORCH_ROCM_PREFER_ROCFFT=1 python test/test_ops.py -k fft
+```
+Tolerances in the new tests are about five times the worst discrepancy measured over the sweep, 2.1e-5 for float32 and 6.8e-14 for float64. A negative control confirmed that a 1% scale error, a conjugated output, and a GPU-side exception are each caught in every test group.
+The benchmark needs the operator_benchmark C++ extension built first:
+```
+cd benchmarks/operator_benchmark/pt_extension && pip install . --no-build-isolation
+cd benchmarks/operator_benchmark
+for v in 0 1; do TORCH_ROCM_PREFER_ROCFFT=$v PYTHONPATH=$PWD python pt/stft_test.py --tag-filter long; done
+```
+stft is 1.23x to 2.58x faster on rocFFT and istft 1.08x to 1.28x, with the largest gains on large batches where the dropped input clone matters most.
+Authored with the assistance of an AI coding agent (Cursor, Claude Opus 5).
+cc @jeffdaily @sunway513 @jithunnair-amd @pruthvistony @ROCmSupport @jataylo @hongxiayang @naromero77amd @pragupta @jerrymannil @xinyazhang
+eng-flavio-teixeira
+and others
+added 4 commits
+September 16, 2026 16:29
+Add an opt-in rocFFT path for 1-D FFTs on ROCm
+…
+af140a8
+```
+hipFFT is a cuFFT-compatibility shim over rocFFT, and the ROCm build carries
+three workarounds for it that all cost performance: every transform clones its
+input because hipFFT clobbers it, plans are never destroyed because
+cufftDestroy double-frees the handles, and the plan cache is capped at 1023
+entries for a cuFFT bug that does not apply here. Calling rocFFT directly lets
+all three go.
+
+This adds a parallel implementation rather than replacing hipFFT. The two APIs
+model a transform differently enough -- rocFFT takes explicit per-dimension
+strides and batch distances where cuFFT takes an embedded array descriptor,
+bakes the direction into the plan, and carries the stream and work buffer in a
+per-call execution info struct -- that a wholesale swap would put the
+multi-dimensional and half-precision cases hipFFT already handles at risk for
+no benefit. The new path is scoped to what stft and istft actually issue:
+single-dimension float32/float64 transforms over the last dimension, selected
+by TORCH_ROCM_PREFER_ROCFFT. Everything else, including every non-ROCm build,
+is untouched.
+
+Review in dependency order: the cmake changes find and link rocFFT, then
+RocFFTPlanCache.h wraps plan creation and the LRU cache, then
+RocFFTSpectralOps.cpp implements the three transforms, then the shims in
+cuda/SpectralOps.cpp route into them. Tests and the benchmark come last. Two
+details worth attention while reading: the cache is keyed on direction, unlike
+the cuFFT one, because a rocFFT plan is directional; and only the C2R transform
+still clones its input, where rocFFT documents that it overwrites it. Not
+cloning for C2C and R2C is where most of the large-batch speedup comes from.
+
+Test Plan:
+
+TestRocFFT runs the GPU side in a child process, because the backend is read
+from the environment once per process and cannot be switched at runtime. It
+compares 297 cases against a CPU reference and separately checks that rocFFT
+was actually selected, so the flag silently doing nothing cannot pass as
+success.
+
+```
+python test/test_spectral_ops.py
+TORCH_ROCM_PREFER_ROCFFT=1 python test/test_spectral_ops.py
+```
+
+Both report 637 passed and 51 skipped on a gfx1030 system, confirming the shim
+also leaves the configurations that stay on hipFFT alone. The wider op coverage
+was run the same way:
+
+```
+TORCH_ROCM_PREFER_ROCFFT=1 python test/test_ops.py -k fft
+```
+
+Tolerances in the new tests are about five times the worst discrepancy measured
+over the sweep, 2.1e-5 for float32 and 6.8e-14 for float64. A negative control
+confirmed that a 1% scale error, a conjugated output, and a GPU-side exception
+are each caught in every test group.
+
+The benchmark needs the operator_benchmark C++ extension built first:
+
+```
+cd benchmarks/operator_benchmark/pt_extension && pip install . --no-build-isolation
+cd benchmarks/operator_benchmark
+for v in 0 1; do TORCH_ROCM_PREFER_ROCFFT=$v PYTHONPATH=$PWD python pt/stft_test.py --tag-filter long; done
+```
+
+stft is 1.23x to 2.58x faster on rocFFT and istft 1.08x to 1.28x, with the
+largest gains on large batches where the dropped input clone matters most.
+
+Authored with the assistance of an AI coding agent (Cursor, Claude Opus 5).
+
+Co-authored-by: Cursor <cursoragent@cursor.com>
+```
+Compile rocFFT JIT callbacks to SPIR-V and let plans register them
+…
+a8ff950
+```
+rocFFT can link a user-supplied device function into the kernels it generates
+for a plan, called either as each input element is read or as each output
+element is written. That is the mechanism the stft and istft window fusions in
+the following commits need, so this commit builds the machinery and nothing
+uses it yet.
+
+The callbacks cannot be compiled like the rest of the HIP sources: rocFFT wants
+a SPIR-V module it can link at plan creation, not device code baked into
+libtorch_hip. So they live outside the native/hip glob, in their own
+translation unit compiled to SPIR-V and embedded as a byte array. The whole
+feature is behind USE_ROCFFT_CALLBACKS, which stays off when the toolchain
+cannot produce SPIR-V, and behind a runtime probe, because a runtime that
+accepts the API can still fail to JIT the module.
+
+Reviewing in dependency order: cmake/RocFFTCallbacks.cmake and
+scripts/write_rocfft_callbacks.py set up the SPIR-V compile and turn the result
+into a header; rocfft/Callbacks.hip and rocfft/CallbackData.h are the device
+side and the struct both sides agree on; RocFFTCallbacks.{h,cpp} wrap
+registration, per-execution callback data, and the availability probe; and
+RocFFTPlanCache.h carries the callback kind and a scale factor in the cache key,
+since rocFFT compiles both into the plan's kernels.
+
+Test Plan:
+
+Built with callbacks enabled and confirmed the SPIR-V module is produced and
+embedded:
+
+```
+env -u LD_PRELOAD LD_LIBRARY_PATH=$SDK/lib:$SDK/lib/rocm_sysdeps/lib:$SDK/lib/llvm/lib \
+  pip install -e . -v --no-build-isolation
+ls build/caffe2/aten/src/ATen/native/hip/rocfft_callbacks_spirv.h
+```
+
+Nothing calls a callback at this point, so the behavioural check is that the
+existing FFT coverage is unaffected:
+
+```
+python test/test_spectral_ops.py
+TORCH_ROCM_PREFER_ROCFFT=1 python test/test_spectral_ops.py
+```
+
+The availability probe and the callbacks themselves are exercised by the two
+commits that follow.
+
+Authored with the assistance of an AI coding agent.
+
+Co-authored-by: Cursor <cursoragent@cursor.com>
+```
+Fuse stft's framing and window into the rocFFT transform
+…
+4580d6d
+```
+stft builds its frames with as_strided and then multiplies in the window, which
+materializes a (batch, n_frames, n_fft) tensor. At the usual hop of n_fft / 4
+that tensor is four times the signal, and the transform immediately reads it
+back, so most of the cost of a large stft is traffic that exists only to hand
+rocFFT a contiguous buffer.
+
+rocFFT only ever uses the offset it computes to index the pointer it was given.
+A load callback can therefore be handed the raw signal instead of a framed
+buffer and map each offset back to (channel, frame, bin) itself, gathering and
+windowing as it reads. The framed tensor is then never built at all.
+
+The window fold is exact and the gather reads each input once, so this is
+bit-comparable with the unfused path up to rocFFT choosing a different kernel;
+normalization rides along in the plan's scale factor rather than as a second
+pass over the output.
+
+Two things keep the fusion from applying where it should not. It is exposed as
+a new op, _stft_r2c, whose default implementation is the old decomposition, but
+the op has no derivative, so stft only routes to it when no graph is being
+recorded and the rocFFT backend independently declines on inputs that require
+grad; without both, a backward pass would silently lose the window. And the
+callback has a fixed per-call cost that only pays off once the framed tensor is
+large, so it is gated on a size floor, overridable because the crossover is
+bandwidth dependent.
+
+Reviewing from the outside in: native_functions.yaml and SpectralOps.cpp
+introduce _stft_r2c and route stft through it; decompositions.py registers the
+decomposition so tracing still sees the familiar graph; cuda/SpectralOps.cpp is
+the dispatch shim; and RocFFTSpectralOps.cpp has the actual fused transform
+along with the gather callback's parameters and the size floor.
+
+Test Plan:
+
+```
+env -u LD_PRELOAD LD_LIBRARY_PATH=$SDK/lib:$SDK/lib/rocm_sysdeps/lib:$SDK/lib/llvm/lib \
+  pip install -e . -v --no-build-isolation
+python test/test_spectral_ops.py
+TORCH_ROCM_PREFER_ROCFFT=1 python test/test_spectral_ops.py
+```
+
+The correctness sweep compares the GPU against a CPU reference across n_fft,
+hop, channel count and dtype, and runs the child process with the size floor
+dropped to zero so the fused path is what gets compared. test_stft_skips_framed_copy
+leaves the floor alone and instead checks peak allocation against a run with
+TORCH_ROCM_DISABLE_ROCFFT_CALLBACKS=1, which is the only signal available that
+rocFFT really JIT'd the callback rather than silently falling back.
+
+Measured on gfx1030 at n_fft=512, hop=128, float32: the fused stft runs about
+1.9-2.0x the unfused rocFFT path and 3.6-4.1x hipFFT on large inputs, and peak
+allocation over a 4 x 2^21 signal drops from 191 MB to 106 MB.
+
+Authored with the assistance of an AI coding agent.
+
+Co-authored-by: Cursor <cursoragent@cursor.com>
+```
+Apply istft's synthesis window inside the rocFFT transform
+…
+407b61e
+```
+istft inverts its frames with a C2R transform and then multiplies in the
+synthesis window, which reads and rewrites the whole (channel, n_frames, n_fft)
+framed tensor for one elementwise multiply. A store callback does that multiply
+as rocFFT writes each output element, so the windowed frames land directly in
+the C2R output and the extra pass disappears. Each output element is written
+exactly once, so unlike the overlap-add variant this involves no atomics and
+stays deterministic.
+
+The structure mirrors the stft fusion in the previous commit: a new op,
+_istft_c2r, whose default implementation is the old decomposition, routed to
+from istft only when no graph is being recorded because the op has no
+derivative, with the rocFFT backend independently declining on inputs that
+require grad. Normalization is folded into the plan's scale factor, so the
+fused path runs no elementwise kernel at all.
+
+Unlike stft this has no size floor. Sharing stft's floor was the obvious first
+choice, but measurement did not support it: stft needs a floor because its
+gather turns coalesced reads into strided ones and only wins once the framed
+tensor is large, whereas the store callback leaves the access pattern untouched
+and merely folds a multiply into a write that already happens. Measured on
+gfx1030 at n_fft=512 the op is faster fused across the whole range, by 1.1-1.3x
+below a few million framed elements and by 1.95x at 33M. The smallest sizes are
+launch-bound and scatter either side of parity run to run, but they are tens of
+microseconds either way. Cold plan creation is also cheaper fused (132 ms
+against 165 ms) despite the callback being JIT-linked, so there is no
+first-call argument for a floor either.
+
+End to end, torch.istft gains about 1.55x over the unfused rocFFT path and
+1.85x over hipFFT on large inputs. At mid sizes the end-to-end sits in a +-4%
+band even though the op itself is consistently faster; that is because istft's
+NOLA check blocks on a device sync partway through, so the op's savings do not
+compose additively with the rest of the function.
+
+Test Plan:
+
+```
+env -u LD_PRELOAD LD_LIBRARY_PATH=$SDK/lib:$SDK/lib/rocm_sysdeps/lib:$SDK/lib/llvm/lib \
+  pip install -e . -v --no-build-isolation
+python test/test_spectral_ops.py
+TORCH_ROCM_PREFER_ROCFFT=1 python test/test_spectral_ops.py
+```
+
+639 tests pass under both. The correctness sweep already round-trips istft
+against a CPU reference across n_fft, hop, channel count and dtype, and since
+there is no size floor it now exercises the fused path as it stands, with no
+test-only override needed.
+
+test_istft_fuses_synthesis_window checks the callback really ran. The peak
+allocation trick used for stft does not work here, because both paths hold the
+same two buffers at their peak, so it profiles instead and asserts that no
+elementwise multiply survives inside the op; a runtime that cannot JIT the
+callback falls back silently and is skipped rather than failed.
+
+Separately verified that torch.compile(fullgraph=True) matches eager, that meta
+and fake tensors give the right shape and dtype, that autograd still works
+through the decomposition, and that the input spectrogram is not clobbered by
+the transform.
+
+Authored with the assistance of an AI coding agent.
+
+Co-authored-by: Cursor <cursoragent@cursor.com>
+```
+pytorch-bot
+Bot
+added
+the
+module: rocm
+AMD GPU support for Pytorch
+label
+Sep 17, 2026
+pytorch-bot
+Bot
+commented
+Sep 17, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+🔗 Helpful Links
+🧪 See artifacts and rendered test results at hud.pytorch.org/pr/197442
+📄 Preview Python docs built from this PR
+📄 Preview C++ docs built from this PR
+🤖 See Auto PR Triage runs for this PR
+❓ Need help or want to give feedback on the CI? Visit the bot commands wiki
+Note: Links to docs will display an error until the docs builds have been completed.
+⚠️ 6 Awaiting Approval
+As of commit 90c65f5 with merge base fcd0bf3 ():
+AWAITING APPROVAL - The following workflows need approval before CI can run:
+BC Lint (gh)
+CI for native-AOT embedded DSL kernels (gh)
+docs-build (gh)
+Lint (gh)
+operator_benchmark (gh)
+pull (gh)
+This comment was automatically generated by Dr. CI and updates every 15 minutes.
+linux-foundation-easycla
+Bot
+commented
+Sep 17, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+The committers listed above are authorized under a signed CLA.
+✅ login: cursoragent / name: Cursor (407b61e, 4580d6d, a8ff950, af140a8)
+✅ login: eng-flavio-teixeira / name: Flavio Teixeira (407b61e, 4580d6d, a8ff950, af140a8)
+pytorch-bot
+Bot
+commented
+Sep 17, 2026
+Copy link
+Copy Markdown
+This PR needs a release notes: label
+If your changes are user facing and intended to be a part of release notes, please use a label starting with release notes:.
+If not, please add the topic: not user facing label.
+To add a label, you can comment to pytorchbot, for example
+@pytorchbot label "topic: not user facing"
+For more information, see
+https://github.com/pytorch/pytorch/wiki/PyTorch-AutoLabel-Bot#why-categorize-for-release-notes-and-how-does-it-work.
+pytorchbot
+added
+the
+open source
+label
+Sep 17, 2026
+evetsso
+commented
+Sep 17, 2026
+Copy link
+Copy Markdown
+Contributor
+FYI the plan-leaking is being fixed in #197425.
+jeffdaily
+commented
+Sep 18, 2026
+Copy link
+Copy Markdown
+Collaborator
+Before adding a second FFT backend, it looks like most of the speedup is available from the existing hipFFT path.
+The ROCm clone_input = true in CuFFTPlanCache.h dates from #51581 (2021). At that time rocFFT could overwrite the input of out-of-place transforms. rocFFT stopped doing that for C2C in 2021 and for R2C in rocFFT 1.0.25 (ROCm 6.0, commit "don't overwrite real forward input"). Now only C2R may overwrite, and SpectralOps.cpp already copies C2R input separately (gh-34551). Every ROCm version PyTorch still supports has the fix.
+I called hipFFT directly on gfx90a / ROCm 7.14 and got no input modification and correct results in 80 C2C/R2C cases, including stft-style overlapping frames and strided inputs. Plan destruction was fixed in #197425.
+Could you try removing the ROCm override so clone_input starts false, raise the 1023-plan cap, and compare against your stft/istft numbers? One catch: the override also forces the simple layout, so hipFFT hasn't been given PyTorch's strided layouts since 2021, and the full test_spectral_ops.py / test_ops.py -k fft suites need to pass on ROCm CI. If that gets the same speedup, it covers every ROCm FFT user instead of an opt-in subset.
+(Drafted with AI assistance; I reviewed the history and ran the hipFFT check.)
+eng-flavio-teixeira
+commented
+Sep 18, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+Author
+Before adding a second FFT backend, it looks like most of the speedup is available from the existing hipFFT path.
+The ROCm clone_input = true in CuFFTPlanCache.h dates from #51581 (2021). At that time rocFFT could overwrite the input of out-of-place transforms. rocFFT stopped doing that for C2C in 2021 and for R2C in rocFFT 1.0.25 (ROCm 6.0, commit "don't overwrite real forward input"). Now only C2R may overwrite, and SpectralOps.cpp already copies C2R input separately (gh-34551). Every ROCm version PyTorch still supports has the fix.
+I called hipFFT directly on gfx90a / ROCm 7.14 and got no input modification and correct results in 80 C2C/R2C cases, including stft-style overlapping frames and strided inputs. Plan destruction was fixed in #197425.
+Could you try removing the ROCm override so clone_input starts false, raise the 1023-plan cap, and compare against your stft/istft numbers? One catch: the override also forces the simple layout, so hipFFT hasn't been given PyTorch's strided layouts since 2021, and the full test_spectral_ops.py / test_ops.py -k fft suites need to pass on ROCm CI. If that gets the same speedup, it covers every ROCm FFT user instead of an opt-in subset.
+(Drafted with AI assistance; I reviewed the history and ran the hipFFT check.)
+Thanks for taking a look at this Jeff. You are right, the issues you've mentioned do slow down the hipFFT path tested. In the presentation slides earlier today, I've added the comparison for rocFFT unfused vs fused, and the speed up for stft was around 1.5x-1.8x just from the fusion. istft was around 1.6x. I will take a further look next week and try your suggestions, but just wanted to give a brief overview of what has already been benchmarked.
+pytorch-bot
+Bot
+commented
+Sep 25, 2026
+Copy link
+Copy Markdown
+Attention! native_functions.yaml was changed
+If you are adding a new function or defaulted argument to native_functions.yaml, you cannot use it from pre-existing Python frontend code until our FC window passes (two weeks). Split your PR into two PRs, one which adds the new C++ functionality, and one that makes use of it from Python, and land them two weeks apart. See https://github.com/pytorch/pytorch/wiki/PyTorch's-Python-Frontend-Backward-and-Forward-Compatibility-Policy#forwards-compatibility-fc for more info.
+pytorch-bot
+Bot
+added
+the
+ciflow/inductor
+label
+Sep 25, 2026
+pytorch-bot
+Bot
+commented
+Sep 25, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+The following ciflow label(s) have been added but CI has not been triggered yet because the workflows are awaiting approval:
+ciflow/inductor
+Once a maintainer approves the workflows (scroll to the bottom of the PR page), the corresponding CI jobs will be triggered automatically. Please ping one of the reviewers if you do not have access to approve and run workflows.
+eng-flavio-teixeira
+commented
+Sep 25, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+Author
+Before adding a second FFT backend, it looks like most of the speedup is available from the existing hipFFT path.
+The ROCm clone_input = true in CuFFTPlanCache.h dates from #51581 (2021). At that time rocFFT could overwrite the input of out-of-place transforms. rocFFT stopped doing that for C2C in 2021 and for R2C in rocFFT 1.0.25 (ROCm 6.0, commit "don't overwrite real forward input"). Now only C2R may overwrite, and SpectralOps.cpp already copies C2R input separately (gh-34551). Every ROCm version PyTorch still supports has the fix.
+I called hipFFT directly on gfx90a / ROCm 7.14 and got no input modification and correct results in 80 C2C/R2C cases, including stft-style overlapping frames and strided inputs. Plan destruction was fixed in #197425.
+Could you try removing the ROCm override so clone_input starts false, raise the 1023-plan cap, and compare against your stft/istft numbers? One catch: the override also forces the simple layout, so hipFFT hasn't been given PyTorch's strided layouts since 2021, and the full test_spectral_ops.py / test_ops.py -k fft suites need to pass on ROCm CI. If that gets the same speedup, it covers every ROCm FFT user instead of an opt-in subset.
+(Drafted with AI assistance; I reviewed the history and ran the hipFFT check.)
+I ran the experiments with the suggested changes and here are the results:
+STFT
+batch
+signal len
+n_fft
+hop
+hipFFT today
+no-clone
+rocFFT fused
+no-clone speedup
+fused speedup
+1
+16,000
+400
+160
+46 us
+40 us
+40 us
+1.15x
+1.16x
+8
+16,000
+512
+128
+50 us
+44 us
+37 us
+1.13x
+1.33x
+8
+160,000
+400
+160
+91 us
+68 us
+68 us
+1.34x
+1.34x
+8
+160,000
+512
+128
+119 us
+89 us
+90 us
+1.33x
+1.33x
+4
+1,323,000
+1024
+256
+1,046 us
+515 us
+308 us
+2.03x
+3.40x
+4
+1,323,000
+2048
+512
+1,042 us
+507 us
+328 us
+2.05x
+3.17x
+64
+80,000
+512
+128
+956 us
+438 us
+279 us
+2.18x
+3.43x
+ISTFT
+batch
+signal len
+n_fft
+hop
+hipFFT today
+no-clone
+rocFFT fused
+no-clone speedup
+fused speedup
+1
+16,000
+400
+160
+140 us
+148 us
+141 us
+0.95x
+1.00x
+8
+16,000
+512
+128
+139 us
+142 us
+148 us
+0.97x
+0.94x
+8
+160,000
+400
+160
+239 us
+229 us
+221 us
+1.04x
+1.08x
+8
+160,000
+512
+128
+297 us
+273 us
+241 us
+1.09x
+1.23x
+4
+1,323,000
+1024
+256
+2,110 us
+1,716 us
+1,290 us
+1.23x
+1.64x
+4
+1,323,000
+2048
+512
+2,101 us
+1,695 us
+1,324 us
+1.24x
+1.59x
+64
+80,000
+512
+128
+1,859 us
+1,463 us
+1,126 us
+1.27x
+1.65x
+Peak STFT memory
+batch
+signal len
+n_fft
+hipFFT today
+no-clone
+rocFFT fused
+saved by no-clone
+1
+16,000
+400
+0.7 MB
+0.6 MB
+0.6 MB
+21%
+8
+16,000
+512
+8.9 MB
+6.9 MB
+6.9 MB
+22%
+8
+160,000
+400
+58.8 MB
+46.6 MB
+46.6 MB
+21%
+8
+160,000
+512
+89.8 MB
+69.8 MB
+69.8 MB
+22%
+4
+1,323,000
+1024
+363.7 MB
+283.0 MB
+202.2 MB
+22%
+4
+1,323,000
+2048
+363.6 MB
+282.8 MB
+202.1 MB
+22%
+64
+80,000
+512
+353.3 MB
+275.1 MB
+196.8 MB
+22%
+Reading: dropping the clone matches fusion on small/medium transforms and captures ~60-65% of the fused STFT speedup on large ones. The memory column explains the gap: removing the clone recovers one full-size buffer (a flat ~22%), while fusion additionally eliminates the framed copy, which dominates once framing expands the data by n_fft/hop.
+Correctness: test_spectral_ops.py 639 passed / 53 skipped / 0 failed; test_ops.py -k fft 3144 passed / 352 skipped / 8 xfail. Separately verified that no C2C or R2C case clobbers its input, and that the embedded/strided layout path -- dormant since the 2021 override forced cufft_simple_embed -- matches CPU on strided, transposed, and batch-strided inputs.
+Caveats: the rocFFT fused column is from an earlier run on the same machine, because rocFFT's JIT of the SPIR-V callback module currently fails on this runtime (rocfft_plan_create -> compile failed without log), which silently falls back to unfused. As a drift control, unfused rocFFT re-measured today reproduces the stored unfused numbers to within 3.8% mean (16.8% on one config). The third ROCm workaround -- the skipped cufftDestroy -- is untouched here, and it does interact with raising the cap, since evicted plans still leak.
+Removing the two ROCm overrides is a real, broad win that needs no opt-in — but it does not match the fused path at large sizes. It matches fusion exactly on small and medium transforms, and captures roughly 60–65% of the fused STFT speedup on the large ones.
+Setup: gfx1030, ROCm 7.14, fp32, torch 2.15.0a0+git407b61e. "hipFFT today" is current main (ROCm clone_input = true + 1023-plan cap). "no-clone" removes both overrides. "rocFFT fused" is the opt-in TORCH_ROCM_PREFER_ROCFFT=1 path with JIT callbacks. Median of timed iterations after warmup.
+All speedups are against the stored hipFFT baseline with both workarounds in place. The memory story explains the gap: peak STFT memory goes 363.7 MB baseline → 283.0 MB no-clone → 202.2 MB fused. Dropping the clone recovers one full-size buffer; fusion additionally eliminates the framed copy, which is the bigger win once framing expands the data by n_fft/hop.
+So the two are alternative paths rather than additive — but the hipFFT fix benefits every ROCm FFT user (C2C and R2C, not just STFT), while fusion stays the faster option for large STFT/ISTFT.
+jeffdaily
+commented
+Sep 29, 2026
+Copy link
+Copy Markdown
+Collaborator
+Thanks for running the numbers. Since the no-clone change gets most of the win and helps every ROCm FFT user, could you open it as its own PR? Just drop the ROCm clone_input = true override in CuFFTPlanCache.h, and let ROCm CI run the full test_spectral_ops.py and test_ops.py -k fft suites, since that also re-enables hipFFT's strided-layout path.
+Leave the 1023-plan cap as is for now. #197425 (plan destruction) was reverted for causing flaky test failures, and until it re-lands, a bigger cache just leaks more plans on eviction. Raise the cap after that lands.
+For the fusion, the JIT callback API only exists in rocFFT 1.0.40 (ROCm 10.1), so no CI image can build or test it yet. I'd park this PR until one can. When it comes back, measure against the no-clone baseline. Also note that routing stft/istft through _stft_r2c/_istft_c2r currently breaks forward-mode AD on all backends: dual tensors have requires_grad() == False, so the recording check lets them through to ops with no derivative.
+(Drafted with AI assistance; I reviewed it.)
+eng-flavio-teixeira
+commented
+Oct 5, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+Author
+Thanks for running the numbers. Since the no-clone change gets most of the win and helps every ROCm FFT user, could you open it as its own PR? Just drop the ROCm clone_input = true override in CuFFTPlanCache.h, and let ROCm CI run the full test_spectral_ops.py and test_ops.py -k fft suites, since that also re-enables hipFFT's strided-layout path.
+Leave the 1023-plan cap as is for now. #197425 (plan destruction) was reverted for causing flaky test failures, and until it re-lands, a bigger cache just leaks more plans on eviction. Raise the cap after that lands.
+For the fusion, the JIT callback API only exists in rocFFT 1.0.40 (ROCm 10.1), so no CI image can build or test it yet. I'd park this PR until one can. When it comes back, measure against the no-clone baseline. Also note that routing stft/istft through _stft_r2c/_istft_c2r currently breaks forward-mode AD on all backends: dual tensors have requires_grad() == False, so the recording check lets them through to ops with no derivative.
+(Drafted with AI assistance; I reviewed it.)
+Sounds good, I've opened a PR for the no-clone change here: #199834.
+I will keep this PR as is for now until the JIT callback lands in the next ROCm release.
+Merge commit 'fcd0bf3b6fbb83d5e376f7547f5abb07914e0555' into hackaton
+90c65f5
+This branch has not been deployed
+No deployments
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+ciflow/inductor
+module: rocm
+AMD GPU support for Pytorch
+open source
+4 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

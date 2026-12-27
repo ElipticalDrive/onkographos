@@ -1,0 +1,162 @@
+Summary & Motivation In #198, we identified that loading a 1M triangle STL file could stall the main thread during load-time parsing and decimation. Furthermore, production 3D printing and scan workflows rely on rich modern container for...
+
+io: streaming Worker binary codecs and format expansion (3MF, binary/ASCII PLY, vertex-color OBJ/GLB) · Issue #215 · YoonDongGeun/fast-mesh-wasm · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+io: streaming Worker binary codecs and format expansion (3MF, binary/ASCII PLY, vertex-color OBJ/GLB) #215
+New issue
+Copy link
+New issue
+Copy link
+Closed
+#222
+Closed
+io: streaming Worker binary codecs and format expansion (3MF, binary/ASCII PLY, vertex-color OBJ/GLB)#215
+#222
+Copy link
+Labels
+enhancementNew feature or requestjavascriptPull requests that update javascript coderustRust crates
+Description
+YoonDongGeun
+opened on Nov 13, 2026
+Issue body actions
+Summary & Motivation
+In #198, we identified that loading a 1M triangle STL file could stall the main thread during load-time parsing and decimation. Furthermore, production 3D printing and scan workflows rely on rich modern container formats:
+3MF (.3mf): The modern standard for additive manufacturing (XML in ZIP container), carrying exact unit scale ($\text{mm}$, $\mu\text{m}$, $\text{in}$), multi-part hierarchical component transforms, and base color materials.
+PLY (.ply): Ubiquitous in 3D scanning and Gaussian splatting / photogrammetry pipelines, storing vertex normals, UVs, and per-vertex RGB/RGBA colors in both ASCII and Little/Big Endian binary formats.
+GLB / OBJ (.glb, .obj): Standard delivery formats for WebGL and DCC pipelines requiring vertex color and multi-material grouping.
+Currently, parsing in packages/fast-mesh-wasm occurs primarily on the main JavaScript thread or requires round-trip copies of raw strings/buffers, causing memory spikes and UI freezes on 100MB+ files.
+Inspired by high-performance C++ I/O subsystems and modern browser streaming APIs (ReadableStream), this issue implements streaming binary parsers and serializers in WebAssembly running directly inside WorkerScene, featuring zero-copy typed-array transfers, byte-level progress reporting, and hostile-input validation.
+References:
+3MF Consortium Specification Core 1.2.3.
+Standford PLY format specification.
+Khronos glTF 2.0 Binary (GLB) Specification.
+Cross-references: showcase: loading a 1M STL can stall in load-time decimation for minutes #198 (showcase 1M STL decimation and load stall).
+Proposed Architecture & Algorithms
+1. Formats & Options
+```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MeshFileFormat {
+    StlBinary,
+    StlAscii,
+    PlyBinaryLittleEndian,
+    PlyBinaryBigEndian,
+    PlyAscii,
+    Obj,
+    Glb,
+    ThreeMf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImportOptions {
+    pub format: Option<MeshFileFormat>,    // Auto-detected from magic bytes if None
+    pub unit_scale: Option<f32>,           // Scale factor to convert to scene millimeters
+    pub import_normals: bool,
+    pub import_uvs: bool,
+    pub import_vertex_colors: bool,
+    pub deduplicate_vertices: bool,
+    pub max_file_bytes: usize,             // Hostile input protection (default: 512MB)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportOptions {
+    pub format: MeshFileFormat,
+    pub export_normals: bool,
+    pub export_uvs: bool,
+    pub export_vertex_colors: bool,
+    pub binary: bool,
+}
+```
+2. Streaming Worker Architecture
+Streaming Chunk Ingestion (ReadableStream $\to$ Wasm):
+Chunked streaming through ReadableStreamDefaultReader into a pre-allocated circular ring buffer in Wasm linear memory.
+Eliminates holding the entire raw file in both JS heap and Wasm heap simultaneously.
+Binary Codec Implementations:
+3MF: Stream-unzip container via a lightweight DEFLATE decoder (flate2), parsing 3D/3dmodel.model XML with strict entity expansion limits to prevent billion-laughs / zip-bomb attacks.
+PLY: Fast binary header scanner followed by bulk memory reinterpretation (bytemuck) directly into contiguous SoA vertex/face buffers ($O(N)$ with zero string parsing overhead for binary).
+STL: Direct 50-byte record parsing via 128-bit SIMD loads.
+Progress Reporting & Cancellation:
+Workers emit { bytesRead, totalBytes, stage: 'parsing' | 'building_bvh' } progress events every $16\text{ ms}$.
+Supports AbortController cancellation token to immediately abort parsing and free buffers if the user closes or cancels an upload.
+Hostile Input Bounds Checks:
+Reject files with invalid magic bytes, non-finite (NaN / $\pm\infty$) float coordinates, out-of-range triangle vertex indices ($v \ge V$), and allocation requests exceeding max_file_bytes.
+Domain & API Surface
+Rust (crates/fast-mesh-io / crates/fast-mesh-wasm)
+```
+pub fn parse_mesh_stream<R: Read>(
+    reader: R,
+    options: &ImportOptions,
+    progress: impl Fn(usize, usize),
+) -> Result<MeshStore, IoError>;
+
+pub fn write_mesh_stream<W: Write>(
+    writer: &mut W,
+    mesh: &MeshStore,
+    options: &ExportOptions,
+) -> Result<usize, IoError>;
+```
+TypeScript (packages/fast-mesh-wasm)
+```
+interface SceneDomainIO {
+  load(
+    source: File | Blob | ArrayBuffer | ReadableStream<Uint8Array>,
+    options?: ImportOptions,
+    onProgress?: (progress: IoProgress) => void,
+    signal?: AbortSignal,
+  ): Promise<MeshHandle[]>;
+
+  export(
+    handle: MeshHandle,
+    options: ExportOptions,
+  ): Promise<Uint8Array | Blob>;
+}
+```
+Showcase Workbench (examples/showcase/src/load/)
+Universal Drag & Drop zone supporting .stl, .obj, .ply, .glb, .3mf.
+Multi-part 3MF import dialog showing individual object components with toggles.
+Real-time byte progress bar with active "Cancel" button.
+Acceptance Criteria
+.3mf multi-part files successfully parsed with correct spatial transforms and unit scaling.
+Binary and ASCII .ply files load with full positions, normals, and vertex colors preserved.
+Large 100MB+ binary STL files stream directly into WorkerScene without stalling the main UI thread.
+Zip bombs and corrupt binary payloads gracefully fail with descriptive errors without panicking or exhausting Wasm memory.
+Cancellation via AbortSignal terminates parsing immediately and reclaims allocated linear memory.
+1M-triangle binary STL loads and constructs BVH in $&lt; 300\text{ ms}$ inside the web worker.
+Full round-trip fidelity tests (export $\to$ import $\to$ compare) passing for STL, PLY, OBJ, and 3MF.
+Activity
+YoonDongGeun
+added
+enhancementNew feature or request
+javascriptPull requests that update javascript code
+rustRust crates
+on Nov 13, 2026
+YoonDongGeun
+added a commit that references this issue on Nov 14, 2026
+feat(io,showcase): add streaming 3MF/PLY/STL/OBJ codecs and format ex…
+...
+f058b43
+YoonDongGeun
+closed this as completedin #222on Nov 14, 2026
+Sign up for free to join this conversation on GitHub. Already have an account? Sign in to comment
+Metadata
+Metadata
+Assignees
+No one assigned
+Labels
+enhancementNew feature or requestjavascriptPull requests that update javascript coderustRust crates
+Type
+No type
+Projects
+No projects
+Milestone
+No milestone
+Relationships
+None yet
+Development
+No branches or pull requests
+Issue actions
+Open in GitHub Copilot app
+You can’t perform that action at this time.

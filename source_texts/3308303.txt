@@ -1,0 +1,323 @@
+VRM Metal. Contribute to arkavo-org/VRMMetalKit development by creating an account on GitHub.
+
+perf(renderer): crowd-impostor prototype by arkavo-com · Pull Request #367 · arkavo-org/VRMMetalKit · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+arkavo-com
+commented
+Jun 18, 2026
+Copy link
+Copy Markdown
+Contributor
+Adds an opt-in crowd-impostor path that reuses the existing SpriteCacheSystem + CharacterPrioritySystem. When enabled, distant or background avatars render as cached sprite billboards instead of full 3D.
+Highlights
+RendererConfig gains enableCrowdImpostors, impostorSpriteResolution, and impostorMaxFull3D.
+VRMRenderer.drawCore now has an early-out impostor branch on cache hit; cache miss falls back to full 3D.
+New warmImpostorCache(commandBuffer:) lets hosts pre-populate the cache before entering a cached-sprite phase.
+Sprite pipeline now respects config.colorPixelFormat; a dedicated sprite depth-stencil state is added.
+VRMExpressionController.allExpressionWeights() feeds the pose hash.
+VRMBenchmark adds --impostors, --detail-level, --sprite-resolution, and --max-full3d; hybrid multi-avatar runs share one priority system across renderers.
+Benchmarks (release, AvatarSample_A_1.0.vrm.glb, 100 frames)
+config
+total/frame
+CPU encode
+draw calls
+triangles
+full3d (1 avatar)
+~0.43 ms
+~0.40 ms
+20
+46,984
+cached (1 avatar, 256²)
+~0.21 ms
+~0.04 ms
+1
+2
+full3d (5 avatars)
+~3.26 ms
+~2.14 ms
+20*
+46,984*
+hybrid (5 avatars, max-full3d=1)
+~0.99 ms
+~0.60 ms
+1*
+2*
+* Counters are reported from the first renderer instance only; encode/total times cover all avatars.
+swift build passes
+swift test passes
+Benchmark runs in full3d/cached/hybrid modes
+perf(renderer): crowd-impostor prototype
+…
+3d07f59
+```
+Adds an opt-in crowd-impostor path that reuses the existing
+SpriteCacheSystem + CharacterPrioritySystem. When enabled, distant or
+background avatars render as cached sprite billboards instead of full 3D.
+
+- RendererConfig: enableCrowdImpostors, impostorSpriteResolution,
+  impostorMaxFull3D
+- VRMRenderer.drawCore: early-out impostor branch on cache hit; cache-miss
+  fallback to full 3D
+- New warmImpostorCache(commandBuffer:) for explicit cache population
+- Sprite pipeline now respects config.colorPixelFormat; added sprite
+  depth-stencil state
+- VRMExpressionController.allExpressionWeights() for pose hashing
+- VRMBenchmark: --impostors, --detail-level, --sprite-resolution,
+  --max-full3d flags; shared priority system in hybrid multi-avatar runs
+
+Measured on AvatarSample_A_1.0.vrm.glb (release, 100 frames):
+  full3d (1 avatar)    ~0.43 ms total, ~0.40 ms encode
+  cached (1 avatar)    ~0.21 ms total, ~0.04 ms encode
+  full3d (5 avatars)   ~3.26 ms total, ~2.14 ms encode
+  hybrid (5 avatars)   ~0.99 ms total, ~0.60 ms encode
+```
+gitar-bot
+Bot
+reviewed
+Jun 18, 2026
+View reviewed changes
+Comment thread
+Sources/VRMMetalKit/Renderer/VRMRenderer.swift
+Comment on lines
++4644
+to
++4654
+private func computeImpostorPoseHash() -> UInt64? {
+guard let spriteCache = spriteCacheSystem,
+let expressionController = expressionController else {
+return nil
+}
+let expressionWeights = expressionController.allExpressionWeights()
+return spriteCache.computePoseHash(
+characterID: impostorCharacterID,
+expressionWeights: expressionWeights
+)
+}
+gitar-bot
+Bot
+Jun 18, 2026
+Copy link
+Copy Markdown
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+💡 Edge Case: Impostor pose hash ignores body/skeletal pose & animation frame
+computeImpostorPoseHash() (VRMRenderer.swift:4644-4654) only feeds characterID and expressionWeights into SpriteCacheSystem.computePoseHash, leaving animationFrame, headRotation, and bodyRotation (all optional params, SpriteCacheSystem.swift:160-206) as nil. Consequences:
+For an avatar that is animating its body but not changing expression weights, the pose hash is constant, so the same cached sprite is reused every frame — the billboard is frozen at the warm-time pose even as the skeleton moves.
+Conversely, if expression weights change each frame (e.g. lip-sync), the hash changes every frame, producing a perpetual cache miss that falls back to full 3D, so the impostor path yields no benefit.
+This is acceptable for a static background-crowd prototype, but the cache key should incorporate at least head/body rotation (and ideally a quantized animation phase) so the impostor tracks coarse motion. Worth documenting the limitation explicitly so callers don't enable impostors for moving foreground avatars.
+Was this helpful? React with 👍 / 👎
+gitar-bot
+Bot
+reviewed
+Jun 18, 2026
+View reviewed changes
+Comment thread
+Sources/VRMMetalKit/Renderer/VRMRenderer.swift
+Comment on lines
++4783
+to
++4797
+@MainActor
+public func warmImpostorCache(commandBuffer: MTLCommandBuffer) {
+guard config.enableCrowdImpostors,
+detailLevel != .full3D,
+let spriteCache = spriteCacheSystem,
+let poseHash = computeImpostorPoseHash() else { return }
+if spriteCache.isCached(poseHash: poseHash) { return }
+let resolution = CGSize(
+width: config.impostorSpriteResolution,
+height: config.impostorSpriteResolution
+)
+let colorTexture: MTLTexture
+gitar-bot
+Bot
+Jun 18, 2026
+Copy link
+Copy Markdown
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+💡 Edge Case: Warm cache renders host view projection into square sprite texture
+warmImpostorCache (VRMRenderer.swift:4783-4840) renders the avatar into a square impostorSpriteResolution×impostorSpriteResolution texture via drawOffscreenHeadless, but drawCore reuses the renderer's existing projectionMatrix/viewMatrix, which were configured for the on-screen view's (typically non-square) aspect ratio. Rendering a non-square projection into a square render target stretches/squishes the cached sprite; drawImpostorSprite then scales the quad to the AABB width/height, so the distortion is not corrected at display time. For a perf-focused prototype that doesn't validate pixels this is cosmetic, but the warm pass should build a projection matrix matched to the sprite texture's 1:1 aspect (and frame the avatar's AABB) so cached sprites look correct.
+Was this helpful? React with 👍 / 👎
+gitar-bot
+Bot
+reviewed
+Jun 18, 2026
+View reviewed changes
+Comment thread
+Sources/VRMMetalKit/Renderer/VRMRenderer.swift
+Comment on lines
++4657
+to
++4671
+private func shouldRenderAsImpostor(cameraPosition: SIMD3<Float>, deltaTime: TimeInterval) -> Bool {
+switch detailLevel {
+case .full3D:
+return false
+case .cachedSprite:
+return true
+case .hybrid:
+guard let prioritySystem = prioritySystem,
+model != nil else { return false }
+// The benchmark/host is expected to register characters explicitly.
+// If this renderer has not been registered yet, treat it as a background
+// character so the prototype works out of the box for single-avatar tests.
+if !impostorRegisteredInPrioritySystem {
+prioritySystem.registerCharacter(
+characterID: impostorCharacterID,
+gitar-bot
+Bot
+Jun 18, 2026
+Copy link
+Copy Markdown
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+💡 Edge Case: Hybrid priority registration uses a position captured only once
+In shouldRenderAsImpostor hybrid mode (VRMRenderer.swift:4669-4676) the renderer registers itself with prioritySystem exactly once (guarded by impostorRegisteredInPrioritySystem) using avatarWorldPosition() at that moment. The registered position is never updated afterward, so computeRenderingDecisions(cameraPosition:...) always evaluates distance against the stale first-frame position. For the static benchmark avatars this is fine, but for any moving crowd the full-3D/cached selection will diverge from the avatars' actual positions. Consider updating the character's position each frame (or per priority recompute) instead of registering once.
+Was this helpful? React with 👍 / 👎
+gitar-bot
+Bot
+commented
+Jun 18, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Code Review 👍 Approved with suggestions 0 resolved / 3 findings
+Implements an opt-in crowd-impostor system to significantly reduce frame times and draw calls for background avatars. Address the missing animation frame state in the pose hash, fix view projection artifacts in the warm cache, and update position-based priority logic to ensure accuracy in hybrid rendering.
+💡 Edge Case: Impostor pose hash ignores body/skeletal pose & animation frame
+📄 Sources/VRMMetalKit/Renderer/VRMRenderer.swift:4644-4654 📄 Sources/VRMMetalKit/Renderer/SpriteCacheSystem.swift:200-206
+computeImpostorPoseHash() (VRMRenderer.swift:4644-4654) only feeds characterID and expressionWeights into SpriteCacheSystem.computePoseHash, leaving animationFrame, headRotation, and bodyRotation (all optional params, SpriteCacheSystem.swift:160-206) as nil. Consequences:
+For an avatar that is animating its body but not changing expression weights, the pose hash is constant, so the same cached sprite is reused every frame — the billboard is frozen at the warm-time pose even as the skeleton moves.
+Conversely, if expression weights change each frame (e.g. lip-sync), the hash changes every frame, producing a perpetual cache miss that falls back to full 3D, so the impostor path yields no benefit.
+This is acceptable for a static background-crowd prototype, but the cache key should incorporate at least head/body rotation (and ideally a quantized animation phase) so the impostor tracks coarse motion. Worth documenting the limitation explicitly so callers don't enable impostors for moving foreground avatars.
+💡 Edge Case: Warm cache renders host view projection into square sprite texture
+📄 Sources/VRMMetalKit/Renderer/VRMRenderer.swift:4783-4797 📄 Sources/VRMMetalKit/Renderer/VRMRenderer.swift:4706-4720
+warmImpostorCache (VRMRenderer.swift:4783-4840) renders the avatar into a square impostorSpriteResolution×impostorSpriteResolution texture via drawOffscreenHeadless, but drawCore reuses the renderer's existing projectionMatrix/viewMatrix, which were configured for the on-screen view's (typically non-square) aspect ratio. Rendering a non-square projection into a square render target stretches/squishes the cached sprite; drawImpostorSprite then scales the quad to the AABB width/height, so the distortion is not corrected at display time. For a perf-focused prototype that doesn't validate pixels this is cosmetic, but the warm pass should build a projection matrix matched to the sprite texture's 1:1 aspect (and frame the avatar's AABB) so cached sprites look correct.
+💡 Edge Case: Hybrid priority registration uses a position captured only once
+📄 Sources/VRMMetalKit/Renderer/VRMRenderer.swift:4657-4671
+In shouldRenderAsImpostor hybrid mode (VRMRenderer.swift:4669-4676) the renderer registers itself with prioritySystem exactly once (guarded by impostorRegisteredInPrioritySystem) using avatarWorldPosition() at that moment. The registered position is never updated afterward, so computeRenderingDecisions(cameraPosition:...) always evaluates distance against the stale first-frame position. For the static benchmark avatars this is fine, but for any moving crowd the full-3D/cached selection will diverge from the avatars' actual positions. Consider updating the character's position each frame (or per priority recompute) instead of registering once.
+🤖 Prompt for agents
+```
+Code Review: Implements an opt-in crowd-impostor system to significantly reduce frame times and draw calls for background avatars. Address the missing animation frame state in the pose hash, fix view projection artifacts in the warm cache, and update position-based priority logic to ensure accuracy in hybrid rendering.
+
+1. 💡 Edge Case: Impostor pose hash ignores body/skeletal pose & animation frame
+   Files: Sources/VRMMetalKit/Renderer/VRMRenderer.swift:4644-4654, Sources/VRMMetalKit/Renderer/SpriteCacheSystem.swift:200-206
+
+   `computeImpostorPoseHash()` (VRMRenderer.swift:4644-4654) only feeds `characterID` and `expressionWeights` into `SpriteCacheSystem.computePoseHash`, leaving `animationFrame`, `headRotation`, and `bodyRotation` (all optional params, SpriteCacheSystem.swift:160-206) as nil. Consequences:
+   
+   - For an avatar that is animating its body but not changing expression weights, the pose hash is constant, so the same cached sprite is reused every frame — the billboard is frozen at the warm-time pose even as the skeleton moves.
+   - Conversely, if expression weights change each frame (e.g. lip-sync), the hash changes every frame, producing a perpetual cache miss that falls back to full 3D, so the impostor path yields no benefit.
+   
+   This is acceptable for a static background-crowd prototype, but the cache key should incorporate at least head/body rotation (and ideally a quantized animation phase) so the impostor tracks coarse motion. Worth documenting the limitation explicitly so callers don't enable impostors for moving foreground avatars.
+
+2. 💡 Edge Case: Warm cache renders host view projection into square sprite texture
+   Files: Sources/VRMMetalKit/Renderer/VRMRenderer.swift:4783-4797, Sources/VRMMetalKit/Renderer/VRMRenderer.swift:4706-4720
+
+   `warmImpostorCache` (VRMRenderer.swift:4783-4840) renders the avatar into a square `impostorSpriteResolution`×`impostorSpriteResolution` texture via `drawOffscreenHeadless`, but `drawCore` reuses the renderer's existing `projectionMatrix`/`viewMatrix`, which were configured for the on-screen view's (typically non-square) aspect ratio. Rendering a non-square projection into a square render target stretches/squishes the cached sprite; `drawImpostorSprite` then scales the quad to the AABB width/height, so the distortion is not corrected at display time. For a perf-focused prototype that doesn't validate pixels this is cosmetic, but the warm pass should build a projection matrix matched to the sprite texture's 1:1 aspect (and frame the avatar's AABB) so cached sprites look correct.
+
+3. 💡 Edge Case: Hybrid priority registration uses a position captured only once
+   Files: Sources/VRMMetalKit/Renderer/VRMRenderer.swift:4657-4671
+
+   In `shouldRenderAsImpostor` hybrid mode (VRMRenderer.swift:4669-4676) the renderer registers itself with `prioritySystem` exactly once (guarded by `impostorRegisteredInPrioritySystem`) using `avatarWorldPosition()` at that moment. The registered position is never updated afterward, so `computeRenderingDecisions(cameraPosition:...)` always evaluates distance against the stale first-frame position. For the static benchmark avatars this is fine, but for any moving crowd the full-3D/cached selection will diverge from the avatars' actual positions. Consider updating the character's position each frame (or per priority recompute) instead of registering once.
+```
+Was this helpful? React with 👍 / 👎 | Gitar
+arkavo-com
+commented
+Jun 18, 2026
+View reviewed changes
+arkavo-com
+left a comment
+Copy link
+Copy Markdown
+Contributor
+Author
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Review: validated against a fresh main baseline + reproduced benchmarks
+Built main (46cd0b1) and this branch as release VRMBenchmark, ran full3d/cached/hybrid on the same binary, interleaved, 2+ trials (200 frames each, AvatarSample_A_1.0.vrm.glb, M4 mini perf machine). Summary: the speedups are real and reproduce within noise, there's no full3d regression, and the PR fixes a latent hash crash. Two things in the description need tightening before this reads as more than a static best-case prototype.
+Throughput — validated
+config
+claimed encode
+reproduced encode (T1 / T2)
+wall-clock
+counters
+full3d 1
+~0.40
+0.425 / 0.423
+1.25 ms
+20 draws, 46,984 tris
+cached 1 (256²)
+~0.04
+0.026 / 0.022
+0.32 ms (~3.9×)
+1 draw, 2 tris
+full3d 5
+~2.14
+2.016 / 2.028
+4.30 ms
+20 / 46,984
+hybrid 5, mf=1
+~0.60
+0.534 / 0.531
+1.26 ms (~3.4×)
+1 or 20 (see below)
+full3d is byte-for-byte unchanged vs main (0.425 / 2.016 ms) — the completeFrame refactor introduced no regression. hybrid mf=3 lands at 1.29 ms, scaling cleanly with the impostor fraction.
+Correctness — looks good
+Frame bookkeeping is balanced — inflightSemaphore.wait() + performanceTracker.beginFrame() precede the early-out, and completeFrame() owns endFrame/semaphore-signal. Clean.
+Real latent-crash fix (worth calling out as a fix, not just cleanup): on main, SpriteCacheSystem.computePoseHash returns UInt64(hasher.finalize()). Hasher.finalize() returns Int, and UInt64(negativeInt) traps — so the impostor path would crash ~50% of frames without this PR. The switch to UInt64(truncatingIfNeeded:) is correct and necessary.
+Caveat that matters: fidelity ≠ throughput
+The impostor is frozen at the warmed pose. computeImpostorPoseHash() only feeds characterID + expressionWeights into the hash — animationFrame / headRotation / bodyRotation are all nil, so body motion never changes the hash. Verified directly: cached mode with --vrma playing still draws one frozen sprite (0.054 ms, 1 draw) while the animation player runs and its result is discarded.
+Implications the table doesn't convey:
+The numbers were measured static (no --vrma) — the impostor's absolute best case (pre-warmed, 100% cache hit).
+There's no live re-cache path (warmImpostorCache is manual-only), so a hybrid crowd of moving background avatars stays frozen indefinitely. The 3.4× is "replace live avatars with frozen billboards" — a legitimate static/background LOD, but not representative of an animating crowd.
+Counter artifact (table is slightly misleading)
+The hybrid "1 draw / 2 tris" row is renderer-0-only and nondeterministic — across my two trials renderer 0 came up cached (1 draw) once and full3d (20 draws) once. The true hybrid-5-mf1 crowd workload is ≈ 24 draws / ~46,992 tris (1 full + 4 sprites). The timing columns (all avatars) are honest; the counter columns aren't.
+Minor / latent
+MainActor.assumeIsolated { view.drawableSize } in drawImpostorSprite will crash if that draw ever runs off the main actor (fine in the benchmark, fragile for hosts).
+Cached path uses stale world transforms + recomputes calculateSkinnedBoundingBox() for billboard placement (cheap, but wrong position for a moving avatar).
+Sprite depth format hardcoded .depth32Float (already flagged "for now" in a comment).
+Verdict
+Solid prototype — genuine speedups, no regression, and it removes a latent crash. Before this reads as more than a static best case I'd suggest: (a) reword the table so "total/frame" reads as CPU encode (wall-clock is ~1.25/4.30 ms, GPU-wait dominated) and make the hybrid counters reflect crowd totals (or label them clearly per-renderer-0); (b) note the figures are the static best case — body-pose hashing + a live re-cache trigger are the prerequisites for this to help an animating crowd.
+🤖 Reviewed with Claude Code — baseline + interleaved benchmarks on the local perf machine.
+arkavo-com
+mentioned this pull request
+Aug 21, 2026
+Multi-avatar residency: GPU-native cache container + tiered residency (tens of VRMs concurrent)
+#337
+Open
+11 tasks
+arkavo-com
+commented
+Nov 22, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+Closing stale prototype branch (diverged from main with unresolved review findings). Crowd scalability work has moved to PR #441 (VRMCrowdRenderer) and #362 (ICBs); impostors can be revisited on top of those baselines if needed.
+arkavo-com
+closed this
+Nov 22, 2026
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

@@ -1,0 +1,285 @@
+# NebulaVision
+
+**Distributed Multi-GPU Vision Training & Inference Platform**
+
+> **Status: Initialization.** No training, distributed, inference, serving, or deployment
+> code exists yet. No benchmark numbers appear anywhere in this repository, and none will
+> be added until they come from actual reproducible measurements on documented hardware.
+
+---
+
+## 1. Project Overview
+
+NebulaVision is a GPU/ML systems project that carries a computer vision workload across the
+full lifecycle — from a single-GPU PyTorch baseline, through multi-GPU distributed training
+with NCCL, into optimized inference with ONNX and TensorRT, and finally to production
+serving on NVIDIA Triton Inference Server running under Kubernetes with Prometheus and
+NVIDIA DCGM observability.
+
+The emphasis is on **systems engineering**, not on model novelty. The model and dataset are
+deliberately conventional so that attention stays on throughput, scaling efficiency,
+communication overhead, memory behavior, latency distributions, and serving economics. Every
+stage is specified before it is built, measured before it is optimized, and reproducible
+before it is reported.
+
+## 2. Goals
+
+| # | Goal | Meaning |
+|---|------|---------|
+| G1 | Correct single-GPU baseline | A reference implementation whose accuracy and loss curves are trusted before any parallelism is introduced. |
+| G2 | Honest scaling measurement | Multi-GPU speedup reported against a real single-GPU baseline, with scaling efficiency, not just raw throughput. |
+| G3 | Communication visibility | NCCL collective behavior observed and profiled, not assumed. |
+| G4 | Inference optimization with a paper trail | Each optimization step (ONNX → TensorRT FP32 → FP16 → INT8) carries both a latency/throughput delta and an accuracy delta. |
+| G5 | Production-shaped serving | Triton with dynamic batching, exercised under realistic concurrency, not synthetic single-request timing. |
+| G6 | Operable deployment | GPU workloads scheduled on Kubernetes with metrics that answer "is the GPU actually busy, and with what." |
+| G7 | Reproducibility as a first-class artifact | Any reported number can be regenerated from a pinned environment, a fixed seed, and a recorded command. |
+
+**Explicit non-goals:** novel architectures, leaderboard chasing, hyperparameter search for
+its own sake, and any result that cannot be reproduced.
+
+## 3. High-Level Architecture
+
+```
+                        ┌───────────────────────────────┐
+                        │        Data Pipeline          │
+                        │   dataset → transform →       │
+                        │   DataLoader / sampler        │
+                        └───────────────┬───────────────┘
+                                        │
+                  ┌─────────────────────┴─────────────────────┐
+                  │                                           │
+        ┌─────────▼──────────┐                     ┌──────────▼─────────┐
+        │  Single-GPU Train  │  correctness ref.   │  Multi-GPU Train   │
+        │   (baseline)       │────────────────────▶│  DDP + NCCL        │
+        └─────────┬──────────┘                     └──────────┬─────────┘
+                  │                                           │
+                  └─────────────────────┬─────────────────────┘
+                                        │  checkpoint
+                                        ▼
+                          ┌─────────────────────────┐
+                          │      ONNX Export        │
+                          │  (graph parity check)   │
+                          └────────────┬────────────┘
+                                       ▼
+                          ┌─────────────────────────┐
+                          │   TensorRT Engines      │
+                          │  FP32 │ FP16 │ INT8     │
+                          └────────────┬────────────┘
+                                       ▼
+                          ┌─────────────────────────┐
+                          │  Triton Inference Server│
+                          │  model repo + dynamic   │
+                          │  batching + instances   │
+                          └────────────┬────────────┘
+                                       ▼
+                  ┌────────────────────────────────────────┐
+                  │        Kubernetes (GPU nodes)          │
+                  │  scheduling · resources · autoscale    │
+                  └────────────┬───────────────────────────┘
+                               ▼
+                  ┌────────────────────────────────────────┐
+                  │  Observability: Prometheus + DCGM      │
+                  │  GPU util · mem · SM occupancy ·       │
+                  │  Triton queue/compute latency          │
+                  └────────────────────────────────────────┘
+
+              ── Benchmark harness observes every stage above ──
+```
+
+## 4. Training Pipeline
+
+The training path is intended to be a thin, legible stack with no hidden framework magic:
+
+1. **Dataset & preprocessing** — a standard vision dataset with deterministic transform
+   configuration and a recorded preprocessing definition shared with the inference path.
+2. **Model definition** — a conventional CNN/ViT-class vision backbone, chosen for
+   familiarity and for having well-understood reference accuracy.
+3. **Training loop** — explicit optimizer, LR schedule, loss, and AMP configuration;
+   deterministic seeding; no silent defaults.
+4. **Checkpointing** — a single checkpoint format usable for evaluation, for resuming, and
+   as the source of truth for export.
+5. **Evaluation** — a fixed evaluation protocol so accuracy comparisons across precisions and
+   runtimes are apples-to-apples.
+6. **Instrumentation** — per-step timing broken into data, compute, and (later) communication
+   so bottlenecks are attributable rather than guessed.
+
+Correctness of this pipeline on one GPU gates everything downstream.
+
+## 5. Multi-GPU Design
+
+Scaling work begins only after the single-GPU baseline is trusted.
+
+- **PyTorch DistributedDataParallel (DDP)** as the parallelism strategy, launched via
+  `torchrun`, one process per GPU.
+- **NCCL** as the communication backend; gradient all-reduce behavior is treated as a
+  measurable subsystem, not a black box.
+- **Distributed data sampling** with correct per-epoch shuffling and epoch seeding so that
+  N-GPU training remains statistically comparable to the baseline.
+- **Correctness before speed** — loss and accuracy trajectories on N GPUs must match the
+  baseline within an agreed tolerance before any scaling number is considered valid.
+- **Scaling analysis** — throughput and scaling efficiency measured across GPU counts,
+  with gradient synchronization overhead separated from compute time.
+- **NCCL profiling** — collective sizes, bucketing, overlap of backward with communication,
+  and interconnect topology effects surfaced explicitly.
+
+## 6. Inference Optimization
+
+The optimization path is staged so each step's cost and benefit are isolated:
+
+| Stage | Purpose | Must report |
+|-------|---------|-------------|
+| PyTorch eager | Reference latency and accuracy | Baseline numbers |
+| ONNX export | Framework-independent graph | Output parity vs. PyTorch within tolerance |
+| TensorRT FP32 | Kernel fusion and engine-level optimization | Latency/throughput delta, accuracy parity |
+| TensorRT FP16 | Reduced precision compute | Latency delta **and** accuracy delta |
+| TensorRT INT8 | Calibrated quantization | Calibration method, dataset, latency delta, accuracy delta |
+
+Precision reductions are never reported as wins on latency alone; each is paired with its
+accuracy consequence on the fixed evaluation protocol.
+
+## 7. Triton Serving
+
+NVIDIA Triton Inference Server hosts the optimized engines:
+
+- **Model repository layout** with versioned models and explicit `config.pbtxt` definitions.
+- **Backend selection** (TensorRT / ONNX Runtime) made explicit per model version.
+- **Dynamic batching** with queue delay and preferred batch sizes tuned against measured
+  latency/throughput trade-offs, not defaults.
+- **Instance groups and concurrency** to study GPU sharing behavior.
+- **Server-side metrics** — queue time, compute time, inference count, and batch size
+  distribution — treated as primary observability signals.
+- **Load characterization** using Triton's performance tooling under controlled concurrency.
+
+## 8. Kubernetes and Observability
+
+- **Kubernetes GPU deployment** — GPU resource requests/limits, node selection, readiness
+  and liveness probes, and rollout strategy for the Triton service.
+- **Prometheus** — scraping both Triton's metrics endpoint and node/GPU exporters, with a
+  retention and labeling scheme that makes runs comparable.
+- **NVIDIA DCGM** — GPU utilization, memory usage, SM activity, power, and thermal signals,
+  correlated with serving latency so that "slow" can be attributed to a cause.
+- **Dashboards and alerts** defined alongside the deployment, so operational claims are
+  backed by the same data as benchmark claims.
+
+## 9. Benchmarking Approach
+
+Benchmarking is a component of this project, not an afterthought.
+
+**Principles**
+
+- A benchmark harness exists before the first optimization, so every claim has a baseline.
+- Every measurement records: hardware (GPU model, count, interconnect), driver and CUDA
+  versions, container image digest, library versions, dataset revision, seed, batch size,
+  precision, and the exact command.
+- Warmup iterations are discarded; steady-state is measured.
+- Latency is reported as a distribution (p50/p90/p99), never as a lone mean.
+- Throughput and latency are reported together with the concurrency level that produced them.
+- Runs are repeated; variance is reported, not hidden.
+- Comparisons change one variable at a time.
+
+**What gets measured**
+
+- Training: samples/sec, step time breakdown (data / compute / communication), GPU memory,
+  time-to-target-accuracy.
+- Scaling: throughput vs. GPU count, scaling efficiency, communication overhead share.
+- Inference: latency percentiles and throughput per runtime and precision, plus accuracy.
+- Serving: end-to-end latency under concurrency, queue vs. compute time, achieved batch size.
+
+> **No performance numbers will be published in this repository until they are produced by
+> actual, reproducible measurements on documented hardware.** Placeholder, estimated,
+> remembered, or illustrative figures are never acceptable.
+
+## 10. Spec-Driven Development Workflow
+
+NebulaVision uses **Spec Kit** (spec-driven development). Features are specified, planned,
+broken into tasks, and only then implemented.
+
+```
+/speckit.specify   →  spec.md      what and why; user-visible behavior; success criteria
+/speckit.clarify   →  spec.md      resolve ambiguity before design
+/speckit.plan      →  plan.md      technical approach, architecture, contracts
+/speckit.tasks     →  tasks.md     dependency-ordered, verifiable work items
+/speckit.implement →  code         execute the tasks, nothing beyond them
+/speckit.analyze   →  report       cross-artifact consistency check
+```
+
+Working rules:
+
+- No implementation without a spec that covers it.
+- The spec is read before the code is written, and updated when reality disagrees with it.
+- Anything not in the spec is out of scope until it is in the spec.
+- Each feature lives in its own numbered directory under `specs/`.
+
+See [`specs/README.md`](specs/README.md) for the planned feature numbering.
+
+## 11. Planned Repository Structure
+
+> Planned layout. Only the files listed under "Current Status" exist today; directories are
+> created as their specs are implemented.
+
+```
+nebulavision/
+├── README.md
+├── CLAUDE.md
+├── specs/                      # feature specs (spec.md / plan.md / tasks.md per feature)
+│   ├── README.md
+│   └── NNN-feature-name/
+├── src/nebulavision/
+│   ├── data/                   # datasets, transforms, samplers
+│   ├── models/                 # model definitions
+│   ├── training/               # single-GPU and DDP training loops
+│   ├── distributed/            # process group setup, NCCL utilities
+│   ├── export/                 # ONNX export and parity checks
+│   ├── inference/              # TensorRT engine build and runners
+│   └── utils/                  # seeding, config, logging, checkpointing
+├── benchmarks/                 # harness, scenarios, result schemas
+├── serving/
+│   ├── triton/                 # model repository, config.pbtxt
+│   └── clients/                # load generation and client examples
+├── deploy/
+│   ├── k8s/                    # manifests for GPU deployment
+│   └── observability/          # Prometheus, DCGM, dashboards
+├── docker/                     # reproducible images (pinned)
+├── configs/                    # experiment configuration
+├── scripts/                    # entry points and reproducible run commands
+├── tests/                      # correctness and regression tests
+└── results/                    # measured results only, with full provenance
+```
+
+## 12. Roadmap
+
+Phases are sequential; each gates the next.
+
+| Phase | Focus | Exit criteria |
+|-------|-------|---------------|
+| **0 — Initialization** | Repo, docs, spec workflow | README, CLAUDE.md, specs scaffold in place |
+| **1 — Baseline** | Model, dataset, single-GPU training | Reproducible training run with trusted accuracy |
+| **2 — Measurement** | Benchmark harness | Baseline metrics captured with full provenance |
+| **3 — Scaling** | DDP, NCCL, multi-GPU | Correctness parity + measured scaling efficiency |
+| **4 — Profiling** | NCCL/communication analysis | Communication overhead attributed and documented |
+| **5 — Export** | ONNX | Output parity vs. PyTorch within tolerance |
+| **6 — Acceleration** | TensorRT FP32/FP16/INT8 | Latency and accuracy deltas for each precision |
+| **7 — Serving** | Triton + dynamic batching | Served endpoint characterized under concurrency |
+| **8 — Operations** | Kubernetes + Prometheus + DCGM | GPU workload deployed with correlated metrics |
+| **9 — End to End** | Load testing | Full-system results reproducible from recorded commands |
+
+## 13. Current Status
+
+**Phase 0 — Initialization.**
+
+Present in the repository:
+
+- `README.md` — this document
+- `CLAUDE.md` — engineering rules for AI-assisted development
+- `specs/README.md` — spec-driven development conventions and planned feature numbering
+- `.specify/` — Spec Kit tooling (v0.14.4)
+
+Not present, by design:
+
+- Training code, DDP, NCCL utilities
+- ONNX export, TensorRT engines
+- Triton configuration, Kubernetes manifests, observability stack
+- Any benchmark results
+
+The next step is to author the first feature spec (`001-model-and-dataset-baseline`). No
+implementation work begins before that spec exists.

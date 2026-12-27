@@ -1,0 +1,97 @@
+--- v008.md
++++ v009.md
+@@ -7,5 +7,5 @@
+ 
+ ## How it works
+-The method optimizes a scene representation (typically a tensor field or neural radiance field) by rendering pixels via two parallel differentiable pipelines and combining their errors [S1, unofficial][S2].
++The method optimizes a scene representation (typically a tensor field or neural radiance field) by evaluating two distinct rendering equations within a single differentiable pipeline and combining their errors [S1, unofficial][S2].
+ 
+ ### Inputs and Outputs
+@@ -24,5 +24,5 @@
+ ### Numbered Steps
+ 1.  **Ray Sampling:** For each pixel, emit a ray $r$ from origin $o$ in direction $d$ [S1, unofficial][S2]. Sample $N$ (or $m$) points $x_j$ along the ray [S1, unofficial][S2]. In deformable contexts, points may be sampled via depth-cueing ray marching to concentrate samples near surfaces [S2].
+-2.  **Attribute Prediction:** Query the scene representation at each sampled point $x_j$ to obtain: density $\sigma(x_j)$ [S1, unofficial][S2], color $c(x_j)$ [S1, unofficial][S2], surface normal $n(x_j)$ (if surface branch is active) [S1, unofficial], and BRDF value $bval$ (if surface branch is active) [S1, unofficial].
++2.  **Attribute Prediction:** Query the scene representation at each sampled point $x_j$ to obtain density $\sigma(x_j)$ and color $c(x_j)$ [S1, unofficial][S2]. For tensorial representations, also query surface normal $n(x_j)$ and BRDF value $bval$ [S1, unofficial].
+ 3.  **Volume Rendering (Volumetric Branch):** Compute the volumetric color $C_{vl}(r)$ using the standard volume rendering integral [S1, unofficial]:
+     $$ C_{vl}(r) = \sum_{i=1}^{N} T_i (1 - \exp(-\sigma_i \delta_i)) c_i, \quad T_i = \exp\left(-\sum_{j=1}^{i-1} \sigma_j \delta_j\right) $$
+@@ -49,14 +49,23 @@
+ 
+ def train_dual_rendering(scene_params, camera_data, gt_images, gt_depths=None, gt_normals=None):
++    # Constants from evidence [S1, unofficial][S2]
++    lambda1 = 1.0  # Surface loss weight
++    lambda2 = 1.0  # Volume loss weight
++    lambda3 = 0.5  # Normal consistency weight
++    lam_depth = 0.1  # Depth loss weight [S2]
++    surface_threshold = 5000  # Iterations before activating surface loss [S1, unofficial]
++    decay_factor = 0.99  # Iterative decay for volume loss weight [S1, unofficial]
++    incident_light = 1.0  # Precomputed ambient light field [S1, unofficial]
++
+     for iteration in range(max_iterations):
+-        frame = random_pick_frame(camera_data)
++        frame = camera_data[iteration % len(camera_data)]  # [G]
+         for pixel in frame:
+             ray_o, ray_d = pixel.origin, pixel.direction
+-            # Uniform or depth-cueing sampling [G]
+-            points = sample_points_along_ray(ray_o, ray_d, N_or_m)
+-            sigma, color = F_Theta(points)
+-            normal, bval = B_dec(points) if surface_branch else None
++            points = sample_points_along_ray(ray_o, ray_d, N_or_m)  # [G]
++            sigma, color = F_Theta(points)  # [G]
++            normal, bval = B_dec(points) if surface_branch else (None, None)  # [G]
++
+             if tensorial_variant:
+-                delta = points[1].depth - points[0].depth
++                delta = points[1].depth - points[0].depth  # [G]
+                 T = 1.0
+                 C_vl = 0.0
+@@ -64,4 +73,18 @@
+                     C_vl += T * (1.0 - math.exp(-sigma[i] * delta)) * color[i]
+                     T *= math.exp(-sigma[i] * delta)
++                # Surface branch loss [S1, unofficial]
++                if surface_branch:
++                    # Compute dot product for a representative surface point
++                    n_dot_d = sum(normal[j].x * ray_d.x + normal[j].y * ray_d.y + normal[j].z * ray_d.z for j in range(len(points))) / len(points)
++                    L = bval * incident_light * n_dot_d
++                    C_gt = gt_images[pixel.u, pixel.v]
++                    n_gt = gt_normals[pixel.u, pixel.v] if gt_normals is not None else normal[0]
++                    loss = lambda1 * (L - C_gt)**2 + lambda2 * (C_vl - C_gt)**2 + lambda3 * sum((normal[j].x - n_gt.x)**2 + (normal[j].y - n_gt.y)**2 + (normal[j].z - n_gt.z)**2 for j in range(len(normal)))
++                    if iteration < surface_threshold:
++                        lambda1 = 0.0
++                    else:
++                        lambda2 *= decay_factor
++                else:
++                    loss = lambda2 * (C_vl - gt_images[pixel.u, pixel.v])**2
+             else:
+                 delta_s = [points[j+1].depth - points[j].depth for j in range(len(points)-1)]
+@@ -74,19 +97,10 @@
+                 C_hat = sum(w[j] * color[j] for j in range(len(w)))
+                 D_hat = sum(w[j] * points[j].depth for j in range(len(w)))
+-            if surface_branch:
+-                L_i = incident_light # Precomputed ambient light field [S1, unofficial]
+-                L = bval * L_i * sum(normal[j].x * ray_d.x + normal[j].y * ray_d.y + normal[j].z * ray_d.z for j in range(len(points)))
+-            if tensorial_variant:
+-                loss = lambda1 * sum((L[j] - C_gt[j])**2 for j in range(len(L))) + \
+-                       lambda2 * (C_vl - C_gt)**2 + \
+-                       lambda3 * sum((normal[j].x - n_gt[j].x)**2 + (normal[j].y - n_gt[j].y)**2 + (normal[j].z - n_gt[j].z)**2 for j in range(len(normal)))
+-                if iteration < surface_threshold:
+-                    lambda1 = 0.0
+-                else:
+-                    lambda2 *= decay_factor
+-            else:
+-                loss = (C_hat - I)**2 + lambda * (D_hat - D_gt)**2
+-            loss.backward()
+-        optimizer.step()
++                # Deformable/Depth loss [S2]
++                I = gt_images[pixel.u, pixel.v]
++                D_gt = gt_depths[pixel.u, pixel.v] if gt_depths is not None else 0.0
++                loss = (C_hat - I)**2 + lam_depth * (D_hat - D_gt)
++            loss.backward()  # [G]
++        optimizer.step()  # [G]
+ ```
+ 
+@@ -116,5 +130,4 @@
+ *   **Complexity:** The dual-branch approach increases computational cost compared to single-branch NeRF due to the additional surface integral approximation and normal/BRDF computations [S1, unofficial].
+ *   **Performance:** In deformable contexts, depth supervision helps stabilize reconstruction but requires careful handling of corrupt depth data [S2].
+-*   **Scaling:** The tensorial approach scales with the resolution of the tensor field [S1, unofficial]. The DRT variant with control variates significantly reduces the sample count needed for high-quality reconstruction compared to plain DRT [S4].
+ *   **Strengths:** Explicit surface supervision improves geometry accuracy and handles reflective surfaces better than pure volume rendering [S1, unofficial].
+ *   **Limitations:** Requires careful tuning of loss weights ($\lambda_1, \lambda_2, \lambda_3$) and iteration thresholds for surface activation [S1, unofficial]. Corrupt depth data can degrade performance if not refined [S2].

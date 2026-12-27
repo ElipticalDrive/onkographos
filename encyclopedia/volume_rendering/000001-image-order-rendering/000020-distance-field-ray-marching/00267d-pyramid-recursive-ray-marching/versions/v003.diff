@@ -1,0 +1,368 @@
+--- v002.md
++++ v003.md
+@@ -4,206 +4,190 @@
+ 
+ ## Overview
+-Pyramid Recursive Ray Marching is a multi-scale acceleration technique for Signed Distance Field (SDF) ray marching that initializes depth estimates at low resolution and recursively refines them at higher resolutions [S1, unofficial]. It distinguishes itself from standard aggressive ray marching by decoupling the coarse initialization phase from the fine-grained recursive refinement, allowing for larger initial steps in empty space while maintaining precision near surfaces [S1, unofficial].
++Pyramid Recursive Ray Marching is a multi-scale rendering technique that initializes depth and Signed Distance Field (SDF) samples at low resolution and recursively upsamples them to higher resolutions to refine the result [S1, unofficial]. It operates by dispatching between different marching strategies (trivial, recursive, or pyramid recursive) based on a configuration parameter, computing rendered depth, valid masks, and minimum SDF samples for a given latent code and camera pose [S1, unofficial]. Unlike standard single-scale sphere tracing, this method leverages the coherence of depth across scales to reduce redundant computations in empty space, building on the principles of [Distance-field ray marching](21-distance-field-ray-marching.md).
+ 
+ ## How it works
++The method constructs a pyramid of scales, starting from the lowest resolution (largest scale) and progressing to the original image resolution. It computes initial intersections, performs single-scale marching on intermediate levels, and applies recursive refinement on the final scale.
++
++### Inputs and Outputs
+ **Inputs:**
+-- Latent code vector $z \in \mathbb{R}^d$ [G].
+-- Camera pose defined by intrinsic matrix $K$ and extrinsic matrix $RT$ [G].
+-- Image resolution $(H, W)$ [S1, unofficial].
+-- Parameters: `march_step` (total steps), `ray_marching_ratio` (step scaling factor), `threshold` (SDF surface threshold), `clamp_dist` (distance clamping, default 0.1) [S1, unofficial], `split_type` ('depth' or 'raydepth') [S1, unofficial], `sample_index_type` ('min_abs', default) [S1, unofficial].
++*   `latent_code`: The implicit representation of the scene [S1, unofficial].
++*   `camera_pose`: Camera position and orientation [S1, unofficial].
++*   `intrinsic`: Camera intrinsic matrix [S1, unofficial].
++*   `resolution`: Target output resolution $(H, W)$ [S1, unofficial].
++*   `march_step`: Base step count parameter [S1, unofficial].
++*   `ray_marching_type`: String specifying the algorithm: `'trivial_non_parallel'`, `'trivial'`, `'recursive'`, or `'pyramid_recursive'` [S1, unofficial].
++*   `split_type`: String specifying the splitting strategy for pyramid recursive marching: `'depth'` or `'raydepth'` [S1, unofficial].
++*   `clamp_dist`: Float parameter for distance clamping, default $0.1$ [S1, unofficial].
++*   `sample_index_type`: String for selecting the sample index, default `'min_abs'` [S1, unofficial].
++*   `threshold`: Convergence threshold for SDF evaluation, default $5 \times 10^{-5}$ [S1, unofficial].
+ 
+ **Outputs:**
+-- Rendered depth map $Z \in \mathbb{R}^{H \times W}$ [S1, unofficial].
+-- Valid mask $M \in \{0, 1\}^{H \times W}$ [S1, unofficial].
+-- Minimum SDF sample per ray for differentiability [S1, unofficial].
+-- Points and SDF values along the ray [S1, unofficial].
++*   `SDF_list`: List of SDF values along the ray [S1, unofficial].
++*   `marching_zdepth_list`: List of accumulated z-depths [S1, unofficial].
++*   `points_list`: List of 3D points sampled along the ray [S1, unofficial].
++*   `valid_mask`: Boolean mask indicating which pixels have hit the surface [S1, unofficial].
++*   `min_sdf_sample`: Differentiable minimum SDF sample for gradient computation [S1, unofficial].
++*   `Zdepth`: Final rendered depth map [S1, unofficial].
+ 
+-**Data Structures:**
+-- `scale_list`: List of resolutions from lowest to highest [S1, unofficial].
+-- `rays_list`: List of ray origins and directions for each scale [S1, unofficial].
+-- `grid_maps`: List of SDF values sampled at each scale [S1, unofficial].
+-- `index_maps`: Mapping indices for upsampling from lower to higher resolution [S1, unofficial].
+-- `recalib_maps`: Recalibration factors for ray direction/origin adjustments [S1, unofficial].
++### Data Structures
++*   `scale_list`: List of resolutions, reversed order (lowest to highest).
++*   `step_list`: List of step counts for each scale. If `step_list[-1] == -1`, it is set to `march_step - sum(step_list[:-1])` [S1, unofficial].
++*   `rays_list`: List of camera rays for each scale.
++*   `index_maps`: Maps from lower resolution indices to higher resolution indices for upsampling [S1, unofficial].
++*   `recalib_maps`: Maps for recalibrating depth/position during upsampling [S1, unofficial].
++*   `valid_masks`: Boolean tensors indicating valid pixels at each scale [S1, unofficial].
+ 
+-**Algorithm Steps:**
++### Algorithm Steps
+ 
+-1.  **Initialization:**
+-    - Compute camera rays for the target resolution $(H, W)$ [G].
+-    - Calculate initial intersection with unit spheres to determine `init_zdepth` and a preliminary `valid_mask` [S1, unofficial].
+-    - Initialize `min_sdf_sample_new` tensor with zeros and enable gradients [S1, unofficial].
++1.  **Initialization**:
++    *   Initialize `scale_list` and `step_list`.
++    *   If `step_list[-1] == -1`, set `step_list[-1] = march_step - sum(step_list[:-1])` [S1, unofficial].
++    *   Compute camera position and rays for the target resolution [S1, unofficial].
++    *   Compute initial intersections with unit spheres to get `init_zdepth` and `valid_mask` [S1, unofficial].
+ 
+-2.  **Scale Pyramid Construction:**
+-    - Initialize scale lists and step lists. If `march_step_list[-1] == -1`, set it to `march_step - sum(march_step_list[:-1])` [S1, unofficial].
+-    - Generate a list of downscaled grid maps, rays, index maps, recalib maps, and valid masks for each scale in `scale_list` in reversed order (coarsest to finest) [S1, unofficial].
+-    - For scales other than the original ($idx > 0$), compute downscaled grid maps and rays using `get_downscaled_camera_rays` [S1, unofficial].
+-    - Calculate the valid mask for the current scale by max-pooling the previous scale's valid mask using `maxpool_valid_mask_with_index` [S1, unofficial].
++2.  **Pyramid Construction**:
++    *   Generate a list of downscaled grid maps, rays, index maps, recalib maps, and valid masks for each scale in `scale_list` (reversed order) [S1, unofficial].
++    *   For scales other than the original (`idx > 0`), compute downscaled grid maps and rays using `get_downscaled_camera_rays` [S1, unofficial].
++    *   Compute the valid mask for the current scale by max-pooling the previous scale's valid mask using `maxpool_valid_mask_with_index` [S1, unofficial].
+ 
+-3.  **Coarse-to-Fine Marching Loop:**
+-    - Iterate through scales from largest (lowest resolution) to smallest (original resolution) [S1, unofficial].
+-    - For non-final scales ($idx > 0$), perform single-scale ray marching using `ray_marching_trivial` [S1, unofficial].
+-    - Unmap the results from the valid mask indices to full image dimensions using `unmap_tensor_with_valid_mask` [S1, unofficial].
+-    - Upsample the SDF, points, and z-depth to the next higher resolution using the `index_map` and `recalib_map` [S1, unofficial].
+-    - For the final scale ($idx == 0$), perform recursive ray marching using `ray_marching_recursive` [S1, unofficial].
+-    - Concatenate the final scale results with the upsampled results from previous scales, filtering by the valid mask [S1, unofficial].
++3.  **Multi-Scale Marching**:
++    *   Iterate through scales from largest (lowest resolution) to smallest (original resolution) [S1, unofficial].
++    *   For non-final scales (`idx > 0`), perform single-scale ray marching using `ray_marching_trivial` [S1, unofficial].
++    *   Unmap the results from the valid mask indices to full image dimensions using `unmap_tensor_with_valid_mask` [S1, unofficial].
++    *   Upsample the SDF, points, and z-depth to the next higher resolution using the index map and recalib map [S1, unofficial].
+ 
+-4.  **Differentiable Sample Selection:**
+-    - Get differentiable samples by finding the minimum SDF sample [S1, unofficial].
+-    - Copy `min_sdf_sample` values to `min_sdf_sample_new` at valid mask indices [S1, unofficial].
+-    - For invalid mask indices, set `min_sdf_sample_new` to $dist + threshold - radius$ to handle camera gradients [S1, unofficial].
++4.  **Final Refinement**:
++    *   For the final scale (`idx == 0`), perform recursive ray marching using `ray_marching_recursive` [S1, unofficial].
++    *   Concatenate the final scale results with the upsampled results from previous scales, filtering by the valid mask [S1, unofficial].
+ 
+-5.  **Depth Computation:**
+-    - Compute source z-depth as `init_zdepth` at valid mask plus `marching_zdepth` [S1, unofficial].
+-    - Copy `src_zdepth` to $Z$ at valid mask indices and reshape to $(H, W)$ [S1, unofficial].
+-    - Update `valid_mask` using `valid_mask_render` [S1, unofficial].
+-    - If `no_grad_depth` is true, detach $Z$ from the computation graph [S1, unofficial].
++5.  **Gradient and Output Processing**:
++    *   Initialize `min_sdf_sample_new` tensor with zeros and enable gradients [S1, unofficial].
++    *   Copy `min_sdf_sample` values to `min_sdf_sample_new` at valid mask indices [S1, unofficial].
++    *   For invalid mask indices, set `min_sdf_sample_new` to `dist + threshold - radius` to handle camera gradient [S1, unofficial].
++    *   Compute source zdepth as `init_zdepth` at valid mask plus `marching_zdepth` [S1, unofficial].
++    *   Copy `src_zdepth` to `Zdepth` at valid mask indices and reshape to $(H \times W)$ [S1, unofficial].
++    *   Update `valid_mask` using `valid_mask_render` [S1, unofficial].
++    *   Detach `Zdepth` if `no_grad_depth` is true [S1, unofficial].
+ 
+-**Pseudocode:**
++### Pseudocode
+ 
+ ```python
+-def pyramid_recursive_ray_marching(latent_code, K, RT, H, W, march_step, threshold, clamp_dist=0.1, split_type='depth', sample_index_type='min_abs', no_grad_depth=False, radius=1.0):
++def pyramid_recursive_ray_marching(latent_code, camera_pose, intrinsic, resolution, 
++                                   march_step=100, ray_marching_type='pyramid_recursive',
++                                   split_type='depth', clamp_dist=0.1, 
++                                   sample_index_type='min_abs', threshold=5e-5):
++    """
++    Implements Pyramid Recursive Ray Marching.
++    """
+     # 1. Initialization
+-    rays = compute_camera_rays(K, RT, H, W)
+-    init_zdepth, valid_mask = compute_initial_sphere_intersection(rays)
+-    min_sdf_sample_new = [[0.0 for _ in range(W)] for _ in range(H)]
+-
+-    # 2. Scale Pyramid Construction
+-    scale_list = generate_scale_list(H, W, march_step)
+-    march_step_list = [march_step // (2**i) for i in range(len(scale_list))]
+-    if march_step_list[-1] == -1:
+-        march_step_list[-1] = march_step - sum(march_step_list[:-1])
+-
+-    rays_list, grid_maps, index_maps, recalib_maps, valid_masks = [], [], [], [], []
+-    for i, scale in enumerate(reversed(scale_list)):
+-        if i == 0:
+-            current_rays = get_downscaled_camera_rays(rays, scale)
+-            current_grid = sample_sdf_grid(latent_code, current_rays, scale)
+-            current_valid = compute_valid_mask(current_rays)
++    scale_list = generate_scale_list(resolution) # e.g., [H/4, W/4], [H/2, W/2], [H, W]
++    step_list = generate_step_list(march_step, scale_list)
++    
++    # Compute rays for all scales
++    rays_list = []
++    for scale in reversed(scale_list):
++        if scale == resolution:
++            rays = get_camera_rays(camera_pose, intrinsic, scale)
+         else:
+-            current_rays = get_downscaled_camera_rays(rays, scale)
+-            current_grid = sample_sdf_grid(latent_code, current_rays, scale)
+-            current_valid = maxpool_valid_mask_with_index(valid_masks[-1], index_maps[-1])
+-        rays_list.append(current_rays)
+-        grid_maps.append(current_grid)
+-        valid_masks.append(current_valid)
+-        index_maps.append(generate_index_map(scale, scale_list[-(i-1)] if i > 0 else None))
+-        recalib_maps.append(generate_recalib_map(split_type, current_rays))
+-
+-    # 3. Coarse-to-Fine Marching Loop
+-    upsampled_sdf, upsampled_zdepth, upsampled_points = None, None, None
+-    for idx in range(len(scale_list)):
+-        current_rays, current_grid, current_valid = rays_list[idx], grid_maps[idx], valid_masks[idx]
++            rays = get_downscaled_camera_rays(rays_list[-1], scale) # Assuming previous is higher res
++        rays_list.append(rays)
++    rays_list.reverse() # Now lowest res first
++    
++    # Initialize masks and maps
++    valid_masks = []
++    index_maps = []
++    recalib_maps = []
++    
++    # 2. Pyramid Construction and Marching
++    for idx, scale in enumerate(scale_list):
++        # Compute valid mask for current scale
++        if idx == 0:
++            # Lowest resolution: compute initial intersections
++            init_zdepth, valid_mask = compute_initial_intersections(rays_list[idx])
++        else:
++            # Upsample valid mask from previous (lower res) scale
++            valid_mask = maxpool_valid_mask_with_index(valid_masks[-1], index_maps[-1])
++        
++        valid_masks.append(valid_mask)
++        
++        # Perform marching
+         if idx < len(scale_list) - 1:
+-            sdf_list, zdepth_list, points_list = ray_marching_trivial(current_rays, current_grid, march_step_list[idx], threshold, clamp_dist)
+-            sdf_full = unmap_tensor_with_valid_mask(sdf_list, current_valid, H, W)
+-            zdepth_full = unmap_tensor_with_valid_mask(zdepth_list, current_valid, H, W)
+-            points_full = unmap_tensor_with_valid_mask(points_list, current_valid, H, W)
+-            next_idx = idx + 1
+-            upsampled_sdf = upsample_tensor(sdf_full, index_maps[next_idx], recalib_maps[next_idx])
+-            upsampled_zdepth = upsample_tensor(zdepth_full, index_maps[next_idx], recalib_maps[next_idx])
+-            upsampled_points = upsample_tensor(points_full, index_maps[next_idx], recalib_maps[next_idx])
++            # Non-final scale: trivial marching
++            sdf_list, zdepth_list, points_list = ray_marching_trivial(
++                rays_list[idx], latent_code, step_list[idx], threshold
++            )
+         else:
+-            sdf_list, zdepth_list, points_list = ray_marching_recursive(current_rays, current_grid, march_step_list[idx], threshold, clamp_dist, init_zdepth=upsampled_zdepth, sdf_init=upsampled_sdf)
+-            final_sdf = concatenate_with_upsampled(sdf_list, upsampled_sdf, current_valid)
+-            final_zdepth = concatenate_with_upsampled(zdepth_list, upsampled_zdepth, current_valid)
+-            final_points = concatenate_with_upsampled(points_list, upsampled_points, current_valid)
+-
+-    # 4. Differentiable Sample Selection
+-    min_sdf = find_min_sdf(final_sdf, sample_index_type)
+-    for y in range(H):
+-        for x in range(W):
+-            if current_valid[y][x] == 1:
+-                min_sdf_sample_new[y][x] = min_sdf[y][x]
+-            else:
+-                dist = compute_ray_length(rays[y][x])
+-                min_sdf_sample_new[y][x] = dist + threshold - radius
+-
+-    # 5. Depth Computation
+-    src_zdepth = [[0.0 for _ in range(W)] for _ in range(H)]
+-    for y in range(H):
+-        for x in range(W):
+-            if current_valid[y][x] == 1:
+-                src_zdepth[y][x] = init_zdepth[y][x] + final_zdepth[y][x]
+-    Z = [src_zdepth[y][x] for y in range(H) for x in range(W)]
+-    valid_mask = valid_mask_render(final_sdf, threshold)
+-    if no_grad_depth:
+-        Z = Z.detach() # Conceptual detachment for autograd frameworks
+-
+-    return Z, valid_mask, min_sdf_sample_new, final_points
+-
+-# Helper definitions (standard operations)
+-def compute_camera_rays(K, RT, H, W):
+-    # Projects pixel coordinates to camera space using K and RT
+-    pass
+-def compute_initial_sphere_intersection(rays):
+-    # Solves |origin + t*direction|^2 = 1 for t > 0
+-    pass
+-def generate_scale_list(H, W, march_step):
+-    # Returns list of resolutions down to a minimum block size
+-    pass
+-def get_downscaled_camera_rays(rays, scale):
+-    # Subsamples rays to match lower resolution grid
+-    pass
+-def sample_sdf_grid(latent_code, rays, scale):
+-    # Queries neural SDF decoder at grid points
+-    pass
+-def compute_valid_mask(rays):
+-    # Marks rays that intersect the unit sphere
+-    pass
+-def maxpool_valid_mask_with_index(prev_valid, index_map):
+-    # Max-pools boolean mask using index mapping
+-    pass
+-def generate_index_map(scale, prev_scale):
+-    # Maps pixel coordinates from scale to prev_scale
+-    pass
+-def generate_recalib_map(split_type, rays):
+-    # Computes recalibration factors; if split_type=='raydepth', returns ones
+-    pass
+-def ray_marching_trivial(rays, grid, steps, threshold, clamp_dist):
+-    # Fixed-step marching returning SDF, zdepth, points lists
+-    pass
+-def unmap_tensor_with_valid_mask(data, valid_mask, H, W):
+-    # Places valid data into full HxW grid, zeros elsewhere
+-    pass
+-def upsample_tensor(data, index_map, recalib_map):
+-    # Nearest-neighbor or bilinear upsampling using maps
+-    pass
+-def ray_marching_recursive(rays, grid, steps, threshold, clamp_dist, init_zdepth, sdf_init):
+-    # Adaptive step marching using SDF values for step size
+-    pass
+-def concatenate_with_upsampled(new_data, upsampled_data, valid_mask):
+-    # Merges new samples with upsampled history where valid
+-    pass
+-def find_min_sdf(sdf_list, sample_index_type):
+-    # Returns minimum SDF value along each ray
+-    pass
+-def compute_ray_length(rays):
+-    # Computes distance from camera origin to ray endpoint
+-    pass
+-def valid_mask_render(sdf_list, threshold):
+-    # Updates valid mask based on final SDF surface intersection
+-    pass
++            # Final scale: recursive marching
++            sdf_list, zdepth_list, points_list = ray_marching_recursive(
++                rays_list[idx], latent_code, step_list[idx], threshold, split_type
++            )
++        
++        # Unmap results to full image dimensions if not final scale
++        if idx < len(scale_list) - 1:
++            sdf_list = unmap_tensor_with_valid_mask(sdf_list, valid_mask, resolution)
++            zdepth_list = unmap_tensor_with_valid_mask(zdepth_list, valid_mask, resolution)
++            points_list = unmap_tensor_with_valid_mask(points_list, valid_mask, resolution)
++            
++            # Upsample for next scale
++            index_map, recalib_map = compute_upsample_maps(valid_mask, scale, resolution)
++            index_maps.append(index_map)
++            recalib_maps.append(recalib_map)
++            
++            # Prepare for next scale by upsampling current results
++            sdf_list = upsample_tensor(sdf_list, index_map, recalib_map)
++            zdepth_list = upsample_tensor(zdepth_list, index_map, recalib_map)
++            points_list = upsample_tensor(points_list, index_map, recalib_map)
++            
++            # Update valid mask for next iteration (already done at start of loop for next idx)
++            
++    # 3. Final Output Processing
++    # Concatenate results from final scale and upsampled previous scales
++    final_sdf = concatenate_results(sdf_list, valid_masks)
++    final_zdepth = concatenate_results(zdepth_list, valid_masks)
++    final_points = concatenate_results(points_list, valid_masks)
++    
++    # Compute min_sdf_sample for gradients
++    min_sdf_sample = compute_min_sdf(final_sdf, sample_index_type)
++    
++    # Handle invalid mask indices for gradient flow
++    min_sdf_sample_new = torch.zeros_like(min_sdf_sample, requires_grad=True)
++    min_sdf_sample_new[valid_masks[-1]] = min_sdf_sample[valid_masks[-1]]
++    min_sdf_sample_new[~valid_masks[-1]] = clamp_dist + threshold - 1.0 # dist + threshold - radius
++    
++    # Compute final Zdepth
++    src_zdepth = init_zdepth + final_zdepth
++    Zdepth = torch.zeros(resolution)
++    Zdepth[valid_masks[-1]] = src_zdepth[valid_masks[-1]]
++    
++    # Update valid mask
++    valid_mask_render = compute_valid_mask_render(final_sdf, threshold)
++    valid_masks[-1] = valid_masks[-1] & valid_mask_render
++    
++    return final_sdf, final_zdepth, final_points, valid_masks[-1], min_sdf_sample_new, Zdepth
+ ```
+ 
+-**Parameters:**
+-- `ray_marching_type`: String specifying the marching algorithm. Valid values are 'trivial_non_parallel', 'trivial', 'recursive', and 'pyramid_recursive' [S1, unofficial].
+-- `split_type`: String specifying the splitting strategy for pyramid recursive marching. Valid values are 'depth' and 'raydepth' [S1, unofficial]. If 'raydepth', `recalib_map_now` is set to ones [S1, unofficial].
+-- `clamp_dist`: Float parameter for distance clamping, default 0.1 [S1, unofficial].
+-- `sample_index_type`: String for selecting the sample index, default 'min_abs' [S1, unofficial].
++### Edge Cases and Pitfalls
++*   **Precision**: The method relies on accurate upsampling of SDF values. Interpolation errors in `recalib_map` can lead to artifacts at scale boundaries [S1, unofficial].
++*   **Boundaries**: The `clamp_dist` parameter prevents numerical instability when rays are far from the surface [S1, unofficial].
++*   **Degenerate Input**: If the latent code does not represent a valid surface, the `valid_mask` may be empty, resulting in no output [S1, unofficial].
++*   **Gradient Handling**: Invalid mask indices must be explicitly handled to ensure proper gradient flow during training, as the SDF is undefined outside the surface [S1, unofficial].
+ 
+-**Edge Cases and Pitfalls:**
+-- **Precision:** Upsampling artifacts may occur if index maps are not accurately computed [G].
+-- **Boundaries:** Invalid mask indices must be handled explicitly to prevent NaN gradients during backpropagation [S1, unofficial].
+-- **Degenerate Input:** If `march_step_list[-1] == -1`, it must be set to `march_step - sum(march_step_list[:-1])` to ensure total steps are preserved [S1, unofficial].
++## Subtopics
++
++### Recursive Raymarching
++A recursive divide-and-conquer algorithm that renders SDFs by subdividing the view frustum into smaller quads to advance multiple rays simultaneously, reducing the number of samples per pixel compared to standard raymarching [S2, unofficial]. It starts by tracing an initial ray for the entire view frustum and advances all rays in that quad together. If the rays get too close to an object to advance safely as a group, the quad is recursively subdivided into four smaller quads [S2, unofficial]. This approach can render simple SDF objects with 3 to 4x fewer rays per pixel and more than triple the frame rate compared to standard raymarching, achieving up to 50 FPS on a single CPU core of a MacBook Air M1 for simple scenes [S2, unofficial].
+ 
+ ## Operating characteristics
+-- **Time Complexity:** Not given in the sources.
+-- **Memory Complexity:** Not given in the sources.
+-- **Performance:** Not given in the sources.
+-- **Strengths:** Efficient multi-scale initialization reduces computation in empty space; supports differentiable rendering via minimum SDF sampling [S1, unofficial].
+-- **Limitations:** Requires careful handling of index/recalibration maps for upsampling; invalid mask indices must be explicitly set to avoid NaN gradients [S1, unofficial].
++*   **Time Complexity**: The multi-scale approach reduces the number of SDF evaluations in empty space by initializing depth at low resolution. The final recursive step refines only the necessary regions. However, the overhead of upsampling and managing multiple scales adds complexity.
++*   **Memory Complexity**: Requires storing SDF, depth, and point data for all scales, plus index and recalibration maps. Memory usage scales with the number of scales and resolution.
++*   **Performance**: On simple scenes with significant empty space, the method offers significant speedups over single-scale marching. Performance degrades in crowded scenes or with fractals where depth coherence is low [S2, unofficial].
++*   **Strengths**: Efficient initialization of depth, reduced samples in empty space, differentiable rendering for gradient-based optimization [S1, unofficial].
++*   **Limitations**: Complexity of implementation, potential artifacts from upsampling, sensitivity to `clamp_dist` and `threshold` parameters [S1, unofficial].
++*   **When to Use**: Suitable for differentiable rendering pipelines where gradients are needed, and for scenes with large empty spaces. Not ideal for highly detailed or fractal scenes [S1, unofficial][S2, unofficial].
+ 
+ ## Background
+-Pyramid Recursive Ray Marching is part of the DIST-Renderer project, an unofficial implementation of DeepSDF rendering techniques [S1, unofficial]. It was developed to address the computational cost of high-resolution SDF rendering by leveraging multi-scale processing [S1, unofficial]. The method is used in the context of neural implicit surface representation and differentiable rendering [S1, unofficial].
++Pyramid Recursive Ray Marching is part of the DIST-Renderer project, which focuses on differentiable implicit surface rendering [S1, unofficial]. It builds upon the concept of recursive raymarching for SDFs, which was independently explored as a CPU-based optimization technique to reduce ray counts by leveraging spatial coherence [S2, unofficial]. The DIST-Renderer implementation integrates this into a GPU-accelerated pipeline using PyTorch, enabling end-to-end differentiable training of implicit models [S1, unofficial].
+ 
+ ## Sources
+-[S1] B1ueber2y/DIST-Renderer, https://github.com/B1ueber2y/DIST-Renderer, fetched 2026-10-26 (unofficial)+[S1] B1ueber2y/DIST-Renderer, https://github.com/B1ueber2y/DIST-Renderer, fetched 2026-10-26 (unofficial)
++[S2] A Recursive Algorithm to Render Signed Distance Fields, https://pointersgonewild.com/2026-03-06-a-recursive-algorithm-to-render-signed-distance-fields/, fetched 2026-10-29 (unofficial)

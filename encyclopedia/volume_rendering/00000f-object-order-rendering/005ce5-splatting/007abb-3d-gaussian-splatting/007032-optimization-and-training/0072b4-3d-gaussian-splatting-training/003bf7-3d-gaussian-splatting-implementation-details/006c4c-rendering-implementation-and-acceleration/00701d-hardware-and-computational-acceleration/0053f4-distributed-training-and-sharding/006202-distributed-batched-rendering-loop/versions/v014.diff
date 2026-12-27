@@ -1,0 +1,254 @@
+--- v013.md
++++ v014.md
+@@ -4,38 +4,58 @@
+ 
+ ## Overview
+-The Distributed Batched Rendering Loop is a parallel execution strategy for 3D Gaussian Splatting (3DGS) that processes multiple camera views simultaneously across a cluster of GPUs to overcome single-GPU memory limits and accelerate training on large-scale scenes [S1, unofficial]. Unlike existing 3DGS systems that train using one camera view image at a time, this method supports batched training using multiple views, explicitly partitioning the workload across ranks and utilizing sparse all-to-all communication to distribute Gaussian parameters and aggregate results [S1, unofficial]. It is distinguished from [BlitzGS](15088-blitzgs.md) by its focus on batched training scalability rather than inference speed, and from [Distributed 3D Gaussian Splatting](16979-distributed-3d-gaussian-splatting.md) by its specific implementation of dynamic load balancing via pixel block scheduling [S1, unofficial][S2].
++A distributed rendering pipeline that processes camera views in batches, dividing the workload across multiple GPUs to enable high-resolution and large-scale 3D Gaussian Splatting (3DGS) training that exceeds single-GPU memory limits [S1, unofficial]. It differs from single-GPU rendering by explicitly managing data partitioning, sparse all-to-all communication, and batched aggregation [S1, unofficial]. It builds on [Rendering Implementation and Acceleration](21069-rendering-implementation-and-acceleration.md) for the core projection and blending mechanics.
+ 
+ ## How it works
+-The method iterates over a dataset of camera poses in fixed-size batches, distributing the computational load of rendering these views across multiple GPU ranks [S1, unofficial]. The core challenge is that each Gaussian affects a sparse, changing subset of pixels; therefore, the system must dynamically assign Gaussians to GPUs based on which pixels they contribute to, minimizing communication overhead while balancing compute load [S1, unofficial].
++**Inputs:**
++- A dataset of $N$ camera views.
++- A set of 3D Gaussians $\{G_i\}_{i=1}^N$ with parameters (position, covariance, opacity, spherical harmonics coefficients).
++- A pipeline configuration (projection matrices, background color).
++- Distributed training utilities (e.g., PyTorch Distributed).
+ 
+-### Inputs and Outputs
+-*   **Inputs:**
+-    *   `gaussians`: The set of $N$ 3D Gaussians $\{G_i\}_{i=1}^N$ defined in [Rendering Implementation and Acceleration](21069-rendering-implementation-and-acceleration.md) [S1, unofficial].
+-    *   `dataset`: A collection of camera views (intrinsics, extrinsics, image dimensions) [S1, unofficial].
+-    *   `args.bsz`: The batch size (number of cameras processed per iteration) [S1, unofficial].
+-    *   `args.sample_freq`: Frequency for saving rendered images [S1, unofficial].
+-    *   `args.generate_num`: Maximum number of images to generate [S1, unofficial].
+-*   **Outputs:**
+-    *   Rendered images for the batched cameras, saved to disk [S1, unofficial].
+-    *   Aggregated results across distributed ranks using sum reduction [S1, unofficial].
++**Outputs:**
++- Rendered images for the batched camera views.
++- Gradients for Gaussian parameters (during training).
+ 
+-### Data Structures
+-*   `batched_cameras`: A list or tensor containing the camera parameters for the current batch [S1, unofficial].
+-*   `batched_strategies`: A data structure defining the mapping of rendering tasks to specific GPU IDs [S1, unofficial].
+-*   `gpuid2tasks`: A dictionary or mapping assigning specific rendering tasks to GPU IDs [S1, unofficial].
+-*   `batched_screenspace_pkg`: A container holding preprocessed 3DGS data and screenspace packages required for the final rendering step [S1, unofficial].
+-*   `compute_locally[i][j]`: A 2D boolean array (used in Pixel Block Scheduling) indicating whether the pixel block at row $i$ and column $j$ should be computed by the local GPU [S2].
++**Data Structures:**
++- `batched_cameras`: List of camera parameters for the current batch.
++- `batched_strategies`: Mapping of which Gaussians/pixels are assigned to which GPU.
++- `gpuid2tasks`: Dictionary mapping GPU IDs to specific rendering tasks (pixel blocks or Gaussians).
++- `batched_screenspace_pkg`: Preprocessed data structure containing screenspace packages for distributed rendering, including projected Gaussian attributes and visibility masks.
++- `compute_locally[i][j]`: 2D boolean array indicating if the pixel block at row $i$, column $j$ should be computed by the local GPU (used in Pixel Block Scheduling).
+ 
+-### Numbered Steps
+-1.  **Batch Initialization:** Iterate through the dataset in steps of `args.bsz` [S1, unofficial]. For each iteration `idx`, determine the number of cameras to load: `num_camera_to_load = min(args.bsz, num_cameras - idx + 1)` [S1, unofficial].
+-2.  **Camera Fetch:** Retrieve the next batch of camera parameters from the dataset: `batched_cameras = dataset.get_batched_cameras(num_camera_to_load)` [S1, unofficial].
+-3.  **Strategy Computation:** Compute the workload division and GPU-to-task mapping based on the current batch and historical strategy data: `batched_strategies, gpuid2tasks = start_strategy_final(batched_cameras, strategy_history)` [S1, unofficial].
+-4.  **Camera Data Transfer:** Transfer the camera parameters from CPU memory to all GPUs according to the computed strategy: `load_camera_from_cpu_to_all_gpu_for_eval(batched_cameras, batched_strategies, gpuid2tasks)` [S1, unofficial].
+-5.  **Preprocessing and Communication:** Preprocess the 3DGS data for the current batch and execute **all-to-all communication** across GPUs: `batched_screenspace_pkg = distributed_preprocess3dgs_and_all2all_final(batched_cameras, gaussians, pipeline, background, batched_strategies=batched_strategies, mode="test")` [S1, unofficial].
+-6.  **Rendering:** Execute the rendering kernel on each GPU using the locally available Gaussian data and camera parameters: `batched_image, _ = render_final(batched_screenspace_pkg, batched_strategies)` [S1, unofficial].
+-7.  **Aggregation:** If multiple GPUs are involved (`dist.get_world_size() > 1`), aggregate the rendered images across all ranks using a sum reduction operation: `dist.all_reduce(batched_image, op=dist.ReduceOp.SUM)` [S1, unofficial].
+-8.  **Post-processing and Saving:** Clamp pixel values to the valid range $[0.0, 1.0]$ and save the images if the current iteration index satisfies the sampling frequency: `image = torch.clamp(image, 0.0, 1.0)` followed by `torchvision.utils.save_image(image, ...)` [S1, unofficial].
++**Steps:**
+ 
+-### Pseudocode
++1. **Batch Iteration:** Iterate over cameras in batches of size `args.bsz`.
++   $$ \text{for } idx \in \text{range}(1, N + 1, \text{args.bsz}): $$
++   Calculate the number of cameras to load in the current iteration:
++   $$ \text{num\_camera\_to\_load} = \min(\text{args.bsz}, N - idx + 1) $$
++
++2. **Fetch Cameras:** Retrieve the next batch of camera parameters.
++   $$ \text{batched\_cameras} = \text{dataset.get\_batched\_cameras}(\text{num\_camera\_to\_load}) $$
++
++3. **Strategy Calculation:** Compute the workload division and GPU-to-task mapping based on the current batch and historical strategy data.
++   $$ \text{batched\_strategies}, \text{gpuid2tasks} = \text{start\_strategy\_final}(\text{batched\_cameras}, \text{strategy\_history}) $$
++   *Note: This step may involve load balancing strategies such as Pixel Block Scheduling [S2].*
++
++4. **Data Transfer:** Transfer camera data from CPU to all GPUs according to the division strategy.
++   $$ \text{load\_camera\_from\_cpu\_to\_all\_gpu\_for\_eval}(\text{batched\_cameras}, \text{batched\_strategies}, \text{gpuid2tasks}) $$
++
++5. **Preprocessing and Communication:** Preprocess 3DGS data and execute all-to-all communication across GPUs. This step ensures each GPU receives the necessary Gaussian parameters to render its assigned pixels.
++   $$ \text{batched\_screenspace\_pkg} = \text{distributed\_preprocess3dgs\_and\_all2all\_final}(\text{batched\_cameras}, \text{gaussians}, \text{pipeline}, \text{background}, \text{batched\_strategies}=\text{batched\_strategies}, \text{mode}="test") $$
++
++6. **Rendering:** Render the batched images using the preprocessed data.
++   $$ \text{batched\_image}, \_ = \text{render\_final}(\text{batched\_screenspace\_pkg}, \text{batched\_strategies}) $$
++   *Note: During training, this includes forward and backward passes. The backward pass time depends on the quantity of pixels and the count of Gaussians contributing to rendered pixel colors [S2].*
++
++7. **Aggregation:** If distributed, aggregate rendered images across ranks using sum reduction.
++   $$ \text{if } \text{utils.DEFAULT\_GROUP.size()} > 1: $$
++   $$ \quad \text{torch.distributed.all\_reduce}(\text{image}, \text{op}=\text{dist.ReduceOp.SUM}, \text{group}=\text{utils.DEFAULT\_GROUP}) $$
++
++8. **Post-processing:** Clamp pixel values to the valid range $[0, 1]$ and save.
++   $$ \text{image} = \text{torch.clamp}(\text{image}, 0.0, 1.0) $$
++   $$ \text{torchvision.utils.save\_image}(\text{image}, \dots) $$
++
++**Pseudocode:**
++
+ ```python
+ import torch
+@@ -43,82 +63,125 @@
+ import torchvision.utils
+ 
+-def distributed_batched_rendering_loop(dataset, gaussians, pipeline, background, args):
++def distributed_batched_rendering_loop(dataset, gaussians, pipeline, background, args, utils):
+     """
+     Distributed rendering loop for 3D Gaussian Splatting.
+     
+     Args:
+-        dataset: Dataset object containing camera views.
+-        gaussians: 3D Gaussian parameters (position, covariance, opacity, SH).
++        dataset: Dataset object providing camera views.
++        gaussians: 3D Gaussian parameters.
+         pipeline: Rendering pipeline configuration.
+         background: Background color tensor.
+-        args: Configuration arguments including bsz, sample_freq, generate_num.
++        args: Argument namespace containing bsz, sample_freq, generate_num.
++        utils: Utility module with DEFAULT_GROUP.
+     """
+     num_cameras = len(dataset)
+-    strategy_history = []  # Track previous strategies for load balancing [S1, unofficial]
++    strategy_history = [] # Initialize strategy history
+     
+-    # Iterate over cameras in batches [S1, unofficial]
++    # Iterate over cameras in batches
+     for idx in range(1, num_cameras + 1, args.bsz):
+-        # Determine number of cameras in this batch [S1, unofficial]
++        # Calculate number of cameras to load
+         num_camera_to_load = min(args.bsz, num_cameras - idx + 1)
+         
+-        # Fetch batched cameras [S1, unofficial]
++        # Fetch batched cameras
+         batched_cameras = dataset.get_batched_cameras(num_camera_to_load)
+         
+-        # Compute workload division and GPU-to-task mapping [G]
++        # Compute workload division and GPU-to-task mapping
+         batched_strategies, gpuid2tasks = start_strategy_final(batched_cameras, strategy_history)
+         
+-        # Transfer camera data from CPU to all GPUs [G]
++        # Transfer camera data from CPU to all GPUs
+         load_camera_from_cpu_to_all_gpu_for_eval(batched_cameras, batched_strategies, gpuid2tasks)
+         
+-        # Preprocess 3DGS data and perform all-to-all communication [S1, unofficial]
++        # Preprocess 3DGS data and execute all-to-all communication
+         batched_screenspace_pkg = distributed_preprocess3dgs_and_all2all_final(
+-            batched_cameras, gaussians, pipeline, background, batched_strategies=batched_strategies, mode="test"
++            batched_cameras, 
++            gaussians, 
++            pipeline, 
++            background, 
++            batched_strategies=batched_strategies, 
++            mode="test"
+         )
+         
+-        # Render the batched images on each GPU [S1, unofficial]
++        # Render the batched images
+         batched_image, _ = render_final(batched_screenspace_pkg, batched_strategies)
+         
+-        # Aggregate results across distributed ranks [S1, unofficial]
+-        if dist.get_world_size() > 1:
+-            dist.all_reduce(batched_image, op=dist.ReduceOp.SUM)
++        # Aggregate rendered images across distributed ranks
++        if utils.DEFAULT_GROUP.size() > 1:
++            torch.distributed.all_reduce(batched_image, op=dist.ReduceOp.SUM, group=utils.DEFAULT_GROUP)
+         
+-        # Clamp and save images [S1, unofficial]
+-        image = torch.clamp(batched_image, 0.0, 1.0)
++        # Clamp pixel values and save
++        batched_image = torch.clamp(batched_image, 0.0, 1.0)
++        
++        # Save images if sampling frequency allows
+         if args.sample_freq != -1 and (idx % args.sample_freq == 0 or idx == num_cameras):
+-            torchvision.utils.save_image(image, f"render_{idx}.png")
+-            
+-        # Update strategy history for next iteration [S1, unofficial]
++            for i, img in enumerate(batched_image):
++                filename = f"render_{idx + i}.png"
++                torchvision.utils.save_image(img, filename)
++        
++        # Update strategy history if needed
+         strategy_history.append(batched_strategies)
+         
+-        # Break if maximum number of images generated [S1, unofficial]
+-        if args.generate_num is not None and (idx - 1) // args.bsz + 1 >= args.generate_num:
++        # Break if maximum number of images generated
++        if args.generate_num is not None and idx > args.generate_num:
+             break
++
++def start_strategy_final(batched_cameras, strategy_history):
++    """
++    Compute workload division and GPU-to-task mapping.
++    This function implements load balancing strategies, potentially including Pixel Block Scheduling.
++    """
++    # Implementation details depend on specific load balancing algorithm (e.g., Pixel Block Scheduling)
++    # Returns batched_strategies and gpuid2tasks
++    pass
++
++def load_camera_from_cpu_to_all_gpu_for_eval(batched_cameras, batched_strategies, gpuid2tasks):
++    """
++    Transfer camera data from CPU to all GPUs.
++    """
++    # Implementation details for data transfer
++    pass
++
++def distributed_preprocess3dgs_and_all2all_final(batched_cameras, gaussians, pipeline, background, batched_strategies, mode):
++    """
++    Preprocess 3DGS data and execute all-to-all communication.
++    """
++    # Implementation details for preprocessing and communication
++    pass
++
++def render_final(batched_screenspace_pkg, batched_strategies):
++    """
++    Render the batched images.
++    """
++    # Implementation details for rendering
++    pass
+ ```
+ 
+-### Parameters
+-*   `args.bsz`: Batch size for camera processing. Controls how many views are processed per iteration [S1, unofficial].
+-*   `args.sample_freq`: Sampling frequency for saving renders. If `!= -1`, only saves every `args.sample_freq`-th image [S1, unofficial].
+-*   `args.generate_num`: Maximum number of images to generate before breaking the loop [S1, unofficial].
+-*   **Block Size (Pixel Block Scheduling):** 16x16 pixels [S2]. This is the granularity for scheduling load balancing across GPUs [S2].
++**Parameters:**
++- `args.bsz`: Batch size for camera processing, controls how many views are processed per iteration [S1, unofficial].
++- `args.sample_freq`: Sampling frequency for saving renders. If `!= -1`, only saves every `args.sample_freq`-th image [S1, unofficial].
++- `args.generate_num`: Maximum number of images to generate before breaking the loop [S1, unofficial].
+ 
+-### Edge Cases and Pitfalls
+-*   **Communication Bottleneck:** The all-to-all communication step can become a bottleneck if the number of Gaussians is very large or the network bandwidth is low [G]. The system relies on the sparsity of Gaussian-pixel interactions to minimize this [S1, unofficial].
+-*   **Load Imbalance:** Gaussians may have varying densities and sizes, leading to uneven computational loads across GPUs. Dynamic load balancing strategies (like Pixel Block Scheduling) are required to mitigate this [S2].
+-*   **Memory Limits:** If the batch size is too large, the combined Gaussian data and intermediate buffers may exceed the VRAM of individual GPUs, even with distribution. The `args.bsz` must be tuned to fit within memory constraints [S1, unofficial].
++**Edge Cases and Pitfalls:**
++- **Memory Limits:** Single-GPU memory limits prevent handling high-resolution and large-scale scenes [S1, unofficial]. Distributed rendering mitigates this by partitioning parameters and computation [S1, unofficial].
++- **Communication Overhead:** Sparse all-to-all communication is required because each Gaussian affects a small and changing subset of rendered pixels [S1, unofficial]. Inefficient communication can become a bottleneck.
++- **Load Imbalance:** Distributing pixels to balance runtime doesn't necessarily balance the number of Gaussians each GPU touches [S2]. Load balancing strategies must account for both pixel count and Gaussian contribution [S2].
++- **Precision:** Clamping pixel values to $[0, 1]$ is necessary to handle potential numerical overflow or underflow during aggregation [S1, unofficial].
+ 
+ ## Subtopics
+ 
+ ### Pixel Block Scheduling
+-A load balancing strategy for distributed 3D Gaussian Splatting training that groups pixels into 16x16 blocks to reduce scheduler overhead while maintaining workload balance across GPUs [S2]. Instead of assigning individual pixels or entire images to GPUs, it organizes all pixels from all images in a batch into a single row, divides this row into 16x16 pixel blocks, and allocates these blocks to GPUs [S2]. This trades off scheduler overhead against uneven workloads due to additional blocks [S2]. After scheduling, a 2D boolean array `compute_locally[i][j]` is generated, indicating whether the pixel block at the $i$-th row and $j$-th column should be computed by the local GPU [S2]. The GPU then renders only the pixels within the blocks where `compute_locally` is true [S2]. This approach is chosen when the number of pixels is large enough that per-pixel scheduling overhead becomes significant, but small enough that 16x16 blocks provide sufficient granularity to balance the load [S2].
++A load balancing strategy for distributed 3D Gaussian Splatting training that groups pixels into 16x16 blocks to reduce scheduler overhead while maintaining workload balance across GPUs [S2]. It organizes all pixels from all images in a batch into a single row, divides the row into 16x16 pixel blocks, and allocates these blocks to GPUs instead of individual pixels [S2]. This trades off scheduler overhead against uneven workloads due to additional blocks [S2]. After scheduling, a 2D boolean array `compute_locally[i][j]` indicates whether the pixel block at the $i$-th row and $j$-th column should be computed by the local GPU [S2]. Only pixels within blocks where `compute_locally` is true are rendered [S2]. The block size is 16x16 pixels [S2].
+ 
+ ## Operating characteristics
+-*   **Measured Performance:** On the "Rubble" dataset, distributing 40.4 million Gaussians across 16 GPUs achieved a test PSNR of 27.28, compared to 26.28 PSNR with 11.2 million Gaussians on a single GPU [S1, unofficial]. This demonstrates the ability to scale up the quantity of Gaussians, improving visual quality [S1, unofficial].
+-*   **Strengths:** Enables training on large-scale, high-resolution scenes that exceed single-GPU memory limits. Supports batched training, which improves GPU utilization and allows for larger effective batch sizes [S1, unofficial].
+-*   **Limitations:** Requires complex communication patterns (all-to-all) and dynamic load balancing. Performance is sensitive to network bandwidth and the sparsity of Gaussian-pixel interactions [G][S1, unofficial].
+-*   **When to Use:** When training 3DGS on large-scale scenes with high-resolution images where single-GPU memory is insufficient [S1, unofficial].
+-*   **When Not to Use:** For small scenes or real-time inference where the overhead of distributed communication outweighs the benefits [G].
++- **Time Complexity:** Depends on the number of Gaussians $N$, the number of pixels $P$, and the batch size $B$. The forward pass time correlates directly with the number of touched 3D Gaussians [S2]. The backward pass time depends on the quantity of pixels and the count of Gaussians contributing to rendered pixel colors [S2].
++- **Memory Complexity:** Scales with the number of Gaussians and the number of GPUs. By distributing 3DGS parameters, it allows handling scenes with tens of millions of Gaussians that would exceed single-GPU memory [S1, unofficial].
++- **Measured Performance:** On the "Rubble" dataset, distributing 40.4 million Gaussians across 16 GPUs achieved a test PSNR of 27.28, compared to 26.28 PSNR with 11.2 million Gaussians on a single GPU [S1, unofficial].
++- **Scaling:** Supports batched training using multiple views, which improves GPU utilization [S1, unofficial]. The simple $\sqrt{\text{batch size}}$ learning rate scaling rule is highly effective for scaling up [S1, unofficial].
++- **Strengths:** Enables high-resolution and large-scale 3D reconstruction by overcoming single-GPU memory limits [S1, unofficial]. Improves rendering quality by allowing larger Gaussian counts [S1, unofficial].
++- **Limitations:** Requires complex distributed communication (sparse all-to-all) [S1, unofficial]. Load balancing is non-trivial due to the varying influence of Gaussians on pixels [S2].
++- **When to Use:** For large-scale, high-resolution 3DGS training that exceeds single-GPU memory capacity [S1, unofficial].
++- **When Not to Use:** For small-scale scenes or when single-GPU memory is sufficient, as the overhead of distributed communication may not be justified [S1, unofficial].
+ 
+ ## Background
+-The Distributed Batched Rendering Loop is a core component of the Grendel system, introduced to address the memory limitations of training 3DGS on a single GPU [S1, unofficial]. The original 3DGS paper by Kerbl, Kopanas, Leimkühler, and Drettakis established the rendering algorithm, but training was limited by GPU memory [S1, unofficial]. Grendel extends this by partitioning 3DGS parameters and parallelizing computation across multiple GPUs, using sparse all-to-all communication and dynamic load balancing [S1, unofficial]. The method was developed to enable the training of 40.4 million Gaussians on 16 GPUs, significantly improving rendering quality on large-scale scenes [S1, unofficial].
++3D Gaussian Splatting (3DGS) is gaining popularity for 3D reconstruction due to its superior visual quality and rendering speed [S1, unofficial]. However, training is currently done on a single GPU, limiting its application to high-resolution and large-scale tasks [S1, unofficial]. The Distributed Batched Rendering Loop, as implemented in systems like Grendel, addresses this by partitioning 3DGS parameters and parallelizing computation across multiple GPUs [S1, unofficial]. It relies on sparse all-to-all communication to transfer required Gaussians to pixel partitions and performs dynamic load balancing [S1, unofficial]. The approach explores different learning rate scaling strategies, identifying the $\sqrt{\text{batch size}}$ rule as effective [S1, unofficial].
+ 
+ ## Sources

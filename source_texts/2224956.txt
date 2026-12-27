@@ -1,0 +1,313 @@
+Curius: compile C# GPU kernels to CUDA C++ ahead of time with nvcc - feat(runtime): run the warp collectives of managed kernels on the stack model by kassyi · Pull Request #2259 · kassyi/Curius
+
+feat(runtime): run the warp collectives of managed kernels on the stack model by kassyi · Pull Request #2259 · kassyi/Curius · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+kassyi
+commented
+Nov 20, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Owner
+Description & Context
+Part of #2105 (Run the CPU paths with one stack per GPU thread instead of a state machine).
+Under GSharpManagedBarrierModel=Stack, managed kernels that reach a warp shuffle, vote, reduction, match or
+Gpu.SyncWarp now run on one OS thread per GPU thread, like the kernels with block barriers since #2201
+(feat(runtime): run managed kernels on one OS thread per GPU thread). The rendezvous rule does not change: each
+collective publishes with the same records as the state machine, the scheduler runs the rounds of the managed
+state-machine launcher, and the instance of a collective is the same (static call path, site, visit count), so results
+and first errors stay those of the state machine. Kernels that reach Warp.ActiveMask() stay on the state machine for
+now. The default build (state machine) is unchanged. The native side is a separate PR.
+Type of Change
+Bug fix (non-breaking change fixing an issue)
+New feature (non-breaking change adding functionality)
+Performance improvement
+Refactoring / Code cleanup
+Breaking change (fix or feature that would break existing API or behavior)
+Documentation / Tooling update
+Key Changes
+Runtime (ManagedGpuContext.StackWarp.cs, ManagedStackThread): one entry per collective
+(__gsharp_stack_warp_<kind>(frame, site, "place", <the API's arguments>)): publish, give the baton to the scheduler
+always (also when no lane is missing), read once the lanes met. __gsharp_stack_warp_begin(size) clears the visit
+counts that the pooled OS thread keeps (grown in powers of two, never allocated per launch). A frame's counts sit at
+its compile-time offset (WarpFrameLayout).
+Scheduler (ManagedStackRunner): a Run overload with reachesWarpCollective. For such a kernel each block
+resets the warp records and gives the scheduler thread the block dimensions; a round runs a thread waiting at a
+collective only when WarpCanRun lets it, throws the stall when nobody ran, marks finished lanes exited, and
+releases the block barrier only when no thread can run (the state-machine launcher's rule). Kernels without
+collectives keep their old behaviour (every thread reaches the barrier or its end in one step).
+Compiler: ManagedExecutionRewriter rewrites collectives in stack forms and passes __gsharp_warp_frame + <offset>
+as the first argument of calls of device functions that reach one; the stack form of such a device function takes
+int __gsharp_warp_frame first, and a kernel's form starts with begin(<size>); const int __gsharp_warp_frame = 0;.
+The generated launcher passes true only for kernels that reach a collective.
+Eligibility (ManagedStackEligibility): a kernel that waits only at warp collectives is taken. A kernel whose
+counts cannot be placed (recursion, a device function of another assembly) or need more than
+WarpFrameLayout.MaxSize (4096) keeps its state machine, with the reason in GSharp.ManagedStackFailures.g.cs
+(GetWarpFailure). A missing site or offset at emission is an internal error, never 0
+(ManagedStackWarpLayout). Passing a function that reaches a collective as a method group fails the form (a delegate
+cannot pass the offset), so the collector keeps the kernel on the state machine.
+Names: the managed entries of the StackWarp group in InternalNames.yml carry Managed:.
+Moved kernels (managed-stack variant of Tests.Cpu, generated launchers)
+Before
+After
+ManagedStackRunner.Run( launches
+356 (460 - 104)
+460
+of which warp kernels (..., true, ...)
+0
+104
+state-machine launchers with WarpCanRun
+180 (as in the default build)
+76
+The 76 left reach Warp.ActiveMask() or are cooperative / grid-sync kernels. No GSharp.ManagedStackFailures.g.cs is
+generated in the variant build: no warp kernel fell back.
+Verification & Testing
+Tests.Cpu, default configuration, no filter: 11279 passed, 0 failed, 23 skipped (11302)
+Tests.Cpu, managed-stack variant (-p:GSharpOutputVariant=managed-stack -p:GSharpManagedBarrierModel=Stack,
+the filter of just test-managed-stack): 6205 passed, 0 failed, 14 skipped (6219). --list-tests with the same filter lists every class of the
+warp test list (WarpRendezvous, WarpCollective, BarrierAndWarp, SplitOperandOrder, PendingBugs, SpillOrderBarrier,
+CollectionInitializer, LanguageConversionsAndMacros differential tests; WarpShuffleArgumentOrder, PartialWarpShuffle,
+WarpShuffle, BlockBarrierStep, SwitchSuspension*, DeviceFunctionBarrierEdgeCase*, DeviceFunctionBarrier,
+EvaluationOrderSplit, SuspendingCallArgument, ThreadStop, Throw, UsingFailure, StackModel, ManagedStackRunner tests).
+Snapshots: the default configuration's snapshots are unchanged. Snap.ManagedStackModel_Stack_Cpu (stack variant
+of the generator test) changed: ShuffleKernel and the new WarpCallKernel run on ManagedStackRunner.Run(..., true, ...), the device function HalfThenFull gets a stack form with the frame parameter, its two calls pass
++ 2 and + 5 (layout size 8). Reviewed before promotion.
+The IR corpus lists (IrStateMachineDifferences, IrOpaqueCoverage) gain the rows of the new test-case methods.
+Review fixes (second commit): an operator macro whose target reaches a warp collective fails the stack form, so the
+kernel keeps its state machine with the reason (OperatorMacroReachingAWarpCollective_StackModel_*, a macro after a
+barrier and in a kernel with its own collective; the kernel file equals the default build's). A collective in a
+launch without the warp rendezvous, outside the counts that begin cleared, or without begin is an internal error
+(StackWarp_LaunchWithoutTheWarpRendezvous_*, StackWarp_CountOutsideTheClearedCounts_*,
+StackWarp_LastClearedCount_MeetsAsUsual). A warp launch clears the caller's context at its end
+(RunWarp_AfterTheLaunch_ClearsTheContextOfTheCaller). The IR corpus lists gain the rows of the new test case.
+New tests: ManagedStackRunnerTests (two-block full-mask shuffle, counts reset per block, round order shuffled with
+8 seeds gives the index-order values, stall while lanes wait at a shuffle and at the barrier unwinds them through
+finally and returns them to the pool, a thread failure wins over the stall, a finished lane leaves the vote),
+ManagedStackEligibilityTests (4096 eligible / 4097 not, reasons, internal error instead of 0, method group),
+StackModelTests.WarpKernel_BuiltWithEitherModel_RunsOnTheSchedulerOfItsModel.
+Mutants (one line broken, the named test red, then restored)
+Mutant
+Red test
+RunRound releases the block barrier every round
+WarpRendezvous_FullMaskBeforeBarrier_ThrowsErrorOnCpuPaths (variant)
+no MarkWarpLaneExited
+WarpRendezvous_VotesAfterExit_LeavesExitedLanesOut (variant), RunWarp_LaneFinishedBeforeTheVote_VoteOfTheOthersGoesOn
+no Array.Clear in __gsharp_stack_warp_begin
+RunWarp_OneLaneReachedTheCallInTheBlockBefore_CountsStartAgainInEachBlock
+no ResetWarpExchange() at the block start
+RunWarp_FullMaskShuffleInTwoBlocks_ReadsTheLanesOfItsOwnBlock (WarpShuffle_FullWidth_MatchesTheReferenceOnEveryPath runs one block and stays green)
+the scheduler thread does not take the block dimensions
+WarpRendezvous_SubWarpShuffleInDeviceFunction_ReadsTheSameShuffleOfEveryLane (variant)
+no HandOver in the meeting
+same
+layout that cannot be placed returns no layout instead of throwing
+GenerateStackForm_KernelWhoseCountsDoNotFit_ThrowsAnInternalError(CallsRecursiveShuffle)
+MaxSize + 1 as the limit
+IsStackKernel_VisitCountsAtTheLimit_RunsOnTheStackUpTo4096(OverTheVisitLimit), GetWarpFailure_KernelWhoseCollectivesCannotRunOnItsStack_StatesTheReason(OverTheVisitLimit)
+no throw at an operator macro target that reaches a collective
+OperatorMacroReachingAWarpCollective_StackModel_KeepsTheKernelsOnTheStateMachine (CS7036 in the generated C#)
+no count check in the meeting
+StackWarp_CountOutsideTheClearedCounts_ThrowsAnInternalError (all 4 cases)
+no launch-flag check for a collective
+StackWarp_LaunchWithoutTheWarpRendezvous_ThrowsAnInternalError
+no ClearThreadContext() at the end of a warp launch
+RunWarp_AfterTheLaunch_ClearsTheContextOfTheCaller
+Human check
+ManagedStackRunner.RunRound: the barrier release moved under if (!anyActive). Check that a barrier-only kernel
+still releases it after every round (every stepped thread ends at the barrier or its end, so anyActive stays false).
+ManagedExecutionRewriter_Invocation.TryRewriteStackWarp: the type argument comes from the API overload's value
+parameter (short passed to the int overload stays int).
+InternalNames.yml: the native side marks the same lines with Prelude:; whichever PR merges second resolves a
+one-line conflict per entry.
+Breaking Changes / API Impact
+None (new generated-code-only entries, [EditorBrowsable(Never)])
+Checklist
+My code adheres to the project's coding style and zero-allocation guidelines.
+I have performed a self-review of my own code.
+Relevant XML documentation / comments have been added or updated.
+No unintended commits or debug scratch files are included.
+feat(runtime): run the warp collectives of managed kernels on the sta…
+…
+d2d114d
+```
+…ck model
+
+- Details of changes:
+  - Under GSharpManagedBarrierModel=Stack, a kernel that reaches a warp shuffle, vote, reduction, match or
+    Gpu.SyncWarp runs on one OS thread per GPU thread, as a kernel with block barriers does. Kernels that reach
+    Warp.ActiveMask() stay on the state machine.
+  - Each collective of a stack form becomes one call of ManagedGpuContext (ManagedGpuContext.StackWarp.cs): the lane
+    publishes its value with the state machine's records, gives the baton to the scheduler, and reads once the lanes
+    of its mask met. The frame, the site and the place come first; the user's arguments follow, named ones included,
+    and the type argument is that of the API overload.
+  - The visit counts of a GPU thread live in one array that its pooled OS thread keeps and clears at the start of each
+    kernel. A kernel's frame is at 0; a device function that reaches a collective takes the offset of its frame as a
+    first parameter, and every call passes its offset from WarpFrameLayout.
+  - ManagedStackRunner runs its rounds as the managed state-machine launcher does when the kernel reaches a collective:
+    a thread waiting at a collective runs when WarpCanRun lets it, a round in which none ran throws the stall, the
+    block barrier is released only when no thread can run, and a finished thread is marked exited. The scheduler
+    resets the warp records and takes the block dimensions at the start of each block. The generated launcher passes
+    true to a new Run overload for such a kernel only.
+  - ManagedStackEligibility takes a kernel whose body waits only at warp collectives. A kernel whose counts cannot be
+    placed (a recursive device function or one of another assembly) or need more than WarpFrameLayout.MaxSize (4096)
+    keeps its state machine with the reason in GSharp.ManagedStackFailures.g.cs. A stack form that meets a collective
+    or a call without a place throws an internal error instead of using 0, and one that passes a function reaching a
+    collective as a method group fails, so the collector keeps its kernel on the state machine.
+  - InternalNames.yml marks the managed entries of the StackWarp group.
+- Technical background:
+  - The rendezvous decides only from what the lanes published in earlier rounds and from equal instances (path, site,
+    visit), so the stack model keeps the results and the first errors of the state machine as long as its rounds,
+    its steps and its instances are the same. A collective always gives the baton back, also when no lane is missing:
+    a lane publishes at most once per round, which the two record slots of a lane rely on.
+  - The counts add up per static call path, as the frames of the state machine do: a count local to a function would
+    give a wrong value for a device function called in a loop, and a delegate cannot pass the frame offset.
+
+Part of #2105 (Run the CPU paths with one stack per GPU thread instead of a state machine)
+```
+kassyi
+added
+the
+feature
+New feature or functionality
+label
+Nov 20, 2026
+kassyi
+mentioned this pull request
+Nov 20, 2026
+fix(build): name the functions whose spills are not reported from the generator's call graph
+#1967
+Merged
+8 of 13 tasks
+fix(runtime): keep operator macros to warp functions and stray collec…
+…
+82ade2d
+```
+…tives off the managed stack model
+
+- Details of changes:
+  - A stack form whose operator macro targets a device function that reaches a warp collective fails, as one that
+    passes such a function as a method group does: the collector lists the reason and the kernel keeps its state
+    machine. The stack form of the target takes a frame offset that the operator cannot pass, and the layout of the
+    caller counts only the calls written in the source.
+  - A collective of the managed stack model in a launch that runs without the warp rendezvous, or whose count lies
+    outside the counts that begin cleared for the GPU thread (also when begin did not run), is an internal error.
+  - The stack scheduler clears the context of the calling thread at the end of a launch that reaches a collective, as
+    the state-machine launcher does.
+  - Tests: ManagedStackModelGeneratorTests for the two macro shapes (after a block barrier, and with a collective of
+    the kernel's own), ManagedStackRunnerTests for the launch without the rendezvous, the counts outside and at the
+    edge, and the cleared context. The IR corpus lists gain the rows of the new test case.
+- Technical background:
+  - Without the check the generated C# did not compile (CS7036, a missing frame argument), and no G# diagnostic or
+    fallback reason named the cause.
+  - The pooled array of visit counts is longer than the counts of the kernel, so a count past them, or a collective
+    of a launch that never resets the records of its blocks, silently read what another kernel or launch left.
+- Symptom:
+  - Under GSharpManagedBarrierModel=Stack, a kernel whose operator macro reaches a warp collective made the generated
+    C# fail with CS7036; a collective in a launch without the rendezvous, or past the cleared counts, read stale state.
+- Cause:
+  - The macro expansion called the stack form of its target without the frame offset; the entries trusted the launch
+    flag and the frame and site they were given.
+- Solution:
+  - The stack form fails at a macro target that reaches a collective, and the entries check the launch and the count.
+
+Part of #2105 (Run the CPU paths with one stack per GPU thread instead of a state machine)
+```
+kassyi
+mentioned this pull request
+Nov 20, 2026
+fix(compiler): five small M2 fixes (closed copies, private enum fields, Action locals, vcvarsall cache)
+#2244
+Merged
+8 tasks done
+kassyi
+commented
+Nov 20, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+Independent review (two rounds); the fixes are confirmed with probes:
+Blocking (fixed): an operator macro whose target reaches a warp collective made the stack form uncompilable (CS7036, the frame argument was missing) with no G# diagnostic. Now the kernel stays on the state machine with a reason in ManagedStackFailures, also through an accessor stub of an inaccessible target and inside a device function; the kernel file is identical to the default configuration's.
+A collective in a launch without the warp mark, or before its kernel set up its counts, is an internal error instead of reading the previous launch's record.
+The count index is checked against the counts the kernel set up (long arithmetic, negative frame or site, int.MaxValue, a block that skips begin); inside the bound it runs as before.
+ClearThreadContext at the end of a warp launch: nested launches inside the scheduler's waits (warp and barrier, at the 1st/3rd/40th/150th wait, and a nested launch followed by an outer stall) keep the outer values, the outer threads' context and the stall message right.
+Round order (index, reverse and 40 shuffled orders), cancellation (every finally once, the next launch correct), counts not carried over between blocks and launches, and the 4096/4097 eligibility bound were probed with no finding.
+The default (state-machine) output does not change: no .verified.* of the default configuration changed; the IR expected-file additions are only the methods of the new test cases.
+Non-blocking, outside this PR: when only an operator macro target reaches a warp collective, the default launcher has no warp rendezvous gate (KernelHostModel.ReachesWarpShuffle does not follow operator macros). Seen in generated output only; it will be reproduced on main before an issue is filed.
+kassyi
+added
+the
+agent-reviewed
+An agent posted the review; blocking items must be fixed or filed before merge
+label
+Nov 20, 2026
+docs(compiler): name the layout lookup as a receiver method in the he…
+…
+a3fdfb7
+```
+…lper catalog
+
+- Details of changes:
+  - The row of ManagedStackWarpLayout in the symbol helper catalog names the site lookup of the layout as
+    .TryGetSite instead of a static WarpFrameLayout.TryGetSite.
+- Technical background:
+  - check-helpers reads a Type.Member reference as a static call and failed on the receiver method.
+
+Part of #2105 (Run the CPU paths with one stack per GPU thread instead of a state machine)
+```
+kassyi
+commented
+Nov 20, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+Preflight: head a3fdfb70e; blocking: none; tool notes: files shared with open PR(s) #2262 (the helper catalog and the PR body were fixed after the review comment above; CI is green)
+Hide details
+View details
+kassyi
+merged commit a3ef4b0
+into
+main
+Nov 20, 2026
+16 of 17 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+kassyi
+deleted the
+feat/issue-2105-managed-warp-stack
+branch
+November 20, 2026 10:45
+This was referenced Nov 20, 2026
+[Feature]: Run the CPU paths with one stack per GPU thread beside the state machine (tracking)
+#2105
+Open
+feat(compiler): run the warp collectives on the native stack model
+#2262
+Merged
+feat(runtime): run Warp.ActiveMask() and the reconvergence regions of managed kernels on the stack model
+#2271
+Merged
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+agent-reviewed
+An agent posted the review; blocking items must be fixed or filed before merge
+feature
+New feature or functionality
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

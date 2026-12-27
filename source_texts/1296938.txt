@@ -1,0 +1,181 @@
+# ddpm-from-scratch
+
+A denoising diffusion probabilistic model (DDPM, Ho et al. 2020) written from scratch in
+PyTorch, trained to generate MNIST and Fashion-MNIST digits and clothes (padded to 32×32).
+
+- The math comes first: [NOTES.md](NOTES.md) derives every formula the code uses (the
+  forward closed form, the posterior, the ELBO → MSE, Algorithm 2, the score connection,
+  DDIM and guidance).
+- The samplers are verified **without any training**, against the exact noise predictor
+  for Gaussian data.
+- Then three controlled experiments: linear vs cosine schedule, model size, and quality
+  vs number of sampling steps (DDPM vs DDIM).
+- The stretch goals are done too: DDIM, and class-conditional generation with
+  classifier-free guidance.
+
+**Status: complete.** All 7 training runs (20k iterations each) and all evaluation
+jobs ran on Kaggle (2×T4). The results are in §7. FD is a Fréchet distance in a small
+MNIST/Fashion classifier's feature space: lower is better, and **7.2 is the floor**
+(the FD of real images).
+
+| | result |
+|---|---|
+| main model (6.5M params, 1000 DDPM steps) | **FD 10.75**; samples are clean digits, all 10 classes in equal shares |
+| linear vs cosine schedule | **no difference** (10.85 vs 11.13, seed mean; within seed noise) |
+| model size 0.4M → 1.6M → 6.5M | FD 22.4 → 13.4 → 10.8, although the val loss changes by only 8% |
+| DDIM 50 steps vs DDPM 1000 | FD 13.4 vs 10.8 at **20× less compute**; DDPM with 50 steps is FD 105 |
+| classifier-free guidance (Fashion) | label accuracy 0.91 → 1.00 as w goes 0 → 4, while FD rises 7.8 → 193 |
+
+Of 7 predictions written before training (NOTES §10): 3 right, 2 half right, 2 wrong (§7.8).
+
+---
+
+## 1. What's here
+
+```
+ddpm/
+  data.py        MNIST / Fashion-MNIST from the original IDX files (MD5-checked), padded to 32x32, scaled to [-1, 1]
+  schedule.py    linear + cosine betas; alpha, alpha_bar, posterior coefficients; respacing to fewer steps; q_sample
+  unet.py        small U-Net (ResBlocks + GroupNorm, sinusoidal time embedding, attention at 8x8, optional class label)
+  diffusion.py   L_simple (Algorithm 1); DDPM sampler (Algorithm 2); DDIM; classifier-free guidance
+  train.py       training loop: EMA weights, fp16 on CUDA, fixed-noise validation, bit-identical resume, snapshots
+  metrics.py     feature classifier, Frechet distance (FD), confidence, class entropy, label accuracy
+scripts/
+  forward_process.py   schedule figures: what the noise does to a digit (CPU, seconds)
+  toy2d.py             the whole method on a 2D spiral, with the learned score field drawn (CPU, ~5 min)
+  experiments.py       THE PLAN: every training run and evaluation job, in one file
+  benchmark.py         speed on this machine + estimated GPU-hours for the plan
+  train_classifier.py  feature classifiers + FD reference statistics + the real-data FD floor
+  run_experiments.py   train all runs (sharded across GPUs, resumable)
+  evaluate.py          sample + score every evaluation job (sharded, resumable)
+  figures.py           every figure and table in this README, from the saved results (CPU)
+notebooks/run_on_gpu.ipynb   the GPU part on Kaggle (2x T4) or Colab
+tests/           schedule, U-Net, samplers (with the exact oracle), training, metrics
+NOTES.md         the derivations, check questions, and predictions written before training
+```
+
+## 2. Install and run
+
+```bash
+conda env create -f environment.yml && conda activate ddpm     # or: pip install -r requirements.txt
+python -m scripts.download_data
+python -m pytest -q                 # ~2 min on CPU
+python -m scripts.forward_process   # CPU
+python -m scripts.toy2d             # CPU, ~5 min
+```
+
+**The training and sampling need a GPU.** On this MacBook Air the 6.5M-parameter
+U-Net takes seconds per training step, so a 20k-step run would take days. Use
+`notebooks/run_on_gpu.ipynb` on Kaggle (Settings → GPU T4 ×2). It runs
+`benchmark → train_classifier → run_experiments → evaluate → figures` with one process
+per GPU, in about 3 h, and zips everything into `results_ddpm.zip`. On Colab the runs go
+to Google Drive and resume after a disconnect. Everything is seeded, and the plan is
+fully defined in `scripts/experiments.py`.
+
+## 3. The model and training
+
+U-Net with base width 64, levels 32×32 → 16×16 → 8×8 (widths 64, 128, 128), two
+ResBlocks per level, self-attention at 8×8, GroupNorm, SiLU and dropout 0.1:
+**6.47M parameters**. The step t enters every ResBlock as a learned per-channel
+shift of a sinusoidal embedding. The residual branches and the output layer start at
+zero, so the untrained network predicts ε̂ = 0 and the loss starts at exactly 1.
+
+Training follows Ho et al. 2020: T = 1000, linear β from 1e-4 to 0.02, L_simple,
+Adam at lr 2e-4 with 1000 warm-up steps, batch 128, gradient clipping at 1.0, and
+EMA of the weights (0.9995). Every run is 20k iterations (≈43 epochs). Mixed
+precision (fp16) is used on CUDA.
+
+Sampling: DDPM (Algorithm 2, σ² = β_t, x̂_0 clipped to [-1, 1]) or DDIM
+(η = 0), with any number of steps via respacing.
+
+**Measuring quality.** FD is the Fréchet distance in the 128-d feature space of a
+small CNN trained on each dataset. It is reported with N = 2000 samples against the
+10k test images, next to the FD of 2000 *real* training images (the floor). Two
+more numbers come from the same classifier: class entropy (are all 10 classes made?
+ln 10 = 2.303 means uniform) and confidence. NOTES §8 explains why this is used
+instead of Inception FID, and why it is not comparable to published numbers.
+
+## 4. Verification
+
+| test | checks |
+|---|---|
+| **forward process** | the closed form q(x_t \| x_0) matches running the chain step by step (t = 1, 10, 300, 999); x_T has mean ≈ 0 and variance ≈ 1 for both schedules |
+| ᾱ_t | strictly decreasing in (0, 1) for both schedules; the linear ᾱ_T equals the exact product; the cosine schedule follows its formula |
+| **posterior** | the coefficients of q(x_{t-1} \| x_t, x_0) match a least-squares fit on simulated (x_{t-1}, x_t) pairs |
+| **samplers, with the exact ε** | for Gaussian data the optimal ε(x_t) is known in closed form. DDPM (both variances, both schedules) and DDIM then reproduce the data's mean and spread. Few-step error shrinks with more steps, and DDIM beats DDPM at equal steps |
+| algebra | the x̂_0-based mean equals Algorithm 2's formula; DDIM with η = 1 equals DDPM with σ² = β̃ (sample for sample) |
+| U-Net | shapes at t = 0, 1, 500, 999 and mixed t per batch; output depends on t and on the label; outputs zero at init; **no interaction between samples in a batch** (GroupNorm, not BatchNorm) |
+| **end to end** | train on one digit, then sampling from pure noise reproduces it (MSE < 0.05, vs ~1.4 for a random image) |
+| training | resuming from a checkpoint gives **bit-identical** weights (including the dropout RNG); EMA update; finished runs are skipped |
+| metrics | FD is 0 for identical statistics, matches the closed form for diagonal Gaussians and a brute-force eigenvalue computation, and is symmetric |
+
+**Do the tests catch real bugs?** I injected nine typical DDPM mistakes one at a
+time. Each row is the number of tests that failed (the slow end-to-end test was left out):
+
+| injected bug | failing tests |
+|---|---|
+| posterior coefficients c_0, c_t swapped | 7 |
+| DDPM sampler without the σ_t z noise term | 7 |
+| DDIM uses ᾱ_t where it needs ᾱ_{t-1} | 5 |
+| posterior variance β̃ off by one step | 5 |
+| respaced sampler passes the *respaced* index to the network | 2 |
+| classifier-free guidance sign flipped | 1 |
+| EMA weight inverted (keeps 10% old, 90% new) | 1 |
+| q_sample uses ᾱ_t instead of sqrt(ᾱ_t) | 0 → **1** |
+| label dropout ignored (no "no label" training) | 0 → **1** |
+
+The first run caught 7 of 9. The q_sample bug slipped through because my chain test
+compared the simulated chain with the *formula*, not with `q_sample`. At t = T both
+versions are ≈ 0, so the x_T test couldn't see it either. Label dropout had no test.
+After one test was added for each, all nine are caught.
+
+## 5. Before training: what the forward process does
+
+![schedules](results/forward/schedules.png)
+![noising](results/forward/noising.png)
+
+| schedule | t where SNR = 1 | sqrt(ᾱ) at t=250 | t=500 | t=750 | t=T |
+|---|---|---|---|---|---|
+| linear | 260 | 0.724 | 0.280 | 0.058 | 0.0064 |
+| cosine | 497 | 0.920 | 0.703 | 0.380 | ~0 |
+
+With the linear schedule the digit is unrecognisable by t ≈ 500. A third of all
+steps (t ≳ 675) have SNR < 0.01, which means a third of the training effort goes on
+almost pure noise. The cosine schedule spreads the destruction over the whole range
+(only 6% of steps have SNR < 0.01).
+
+## 6. The method in 2D
+
+![toy](results/toy2d.png)
+
+`scripts/toy2d.py` uses the same schedule, loss and samplers, with a small MLP on a
+2D spiral. The bottom row shows the learned score −ε_θ/sqrt(1 − ᾱ_t) (NOTES §4). At
+t = 601 it is a smooth pull towards the centre. At t = 11 it points sharply at the
+spiral. Sampling paths start in N(0, I) and are pulled onto the data. Median
+distance of samples to the data (real points: 0.0018):
+
+| sampler | median distance |
+|---|---|
+| DDPM, 1000 steps | 0.0021 |
+| DDIM, 20 steps | 0.0043 |
+| DDPM, 20 steps | 0.058 (a blob) |
+
+A lesson from building it: the first version (a plain MLP on raw coordinates)
+reached train loss 0.153 and produced a Gaussian blob. Adding Fourier features of
+the input lowered the loss only to 0.133, yet the samples went from blob to spiral.
+**Small loss differences can be large quality differences**, because the loss
+averages over all t, while the sample quality depends on getting the sharp
+small-t score right.
+
+## 7. Results
+
+All numbers are from `results/tables.md`. The FD uses N = 2000 samples against the
+10k test images.
+
+**How noisy is one FD?**
+- Real images vs real images: 7.21 ± 0.42 over 5 draws.
+- The same model with a different *sampling* seed: 10.75 vs 10.45.
+- So **differences below ~0.5 are noise**.
+
+Training took 74 min per 6.5M-param run on a T4 (35 min at 1.6M, 20 min at 0.4M).
+That is slower than the 45 min planned in `scripts/experiments.py`.

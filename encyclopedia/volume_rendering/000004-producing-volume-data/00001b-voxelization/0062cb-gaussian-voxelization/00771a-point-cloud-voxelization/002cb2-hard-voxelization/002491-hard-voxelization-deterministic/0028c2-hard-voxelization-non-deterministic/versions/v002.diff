@@ -1,0 +1,195 @@
+--- v001.md
++++ v002.md
+@@ -1,12 +1,11 @@
+ # Hard Voxelization (Non-Deterministic)
+ 
+-Also called: non-deterministic hard voxelization
+ 
+ ## Overview
+-Hard Voxelization (Non-Deterministic) converts a set of 3D points into a fixed-size voxel grid structure by assigning each point to a discrete voxel based on its coordinates, using parallel atomic operations or reductions to bypass the sorting and unique steps required by the deterministic variant [S1, S2, unofficial]. It differs from [Hard Voxelization (Deterministic)](3321-hard-voxelization-deterministic.md) by prioritizing speed over reproducibility, resulting in non-guaranteed point ordering within voxels [S1, S2, unofficial].
++Hard Voxelization (Non-Deterministic) converts a set of 3D points into a fixed-size voxel grid by assigning each point to a discrete voxel based on its coordinates and a specified voxel size and range [S2, unofficial]. It differs from [Hard Voxelization (Deterministic)](3321-hard-voxelization-deterministic.md) by using parallel atomic operations and `at::unique_dim` to identify unique voxel coordinates, avoiding the explicit sorting step required by the deterministic variant while prioritizing speed over reproducibility [S1, S2, unofficial]. The order of points within a voxel is not guaranteed [S2, unofficial].
+ 
+ ## How it works
+ **Inputs:**
+-- `points`: Tensor of shape $(N, D)$ or $(N, D, F)$, where $N$ is the number of points, $D$ is the dimensionality (typically 3), and $F$ is the number of features per point. Data type: float32.
++- `points`: Tensor of shape $(N, D)$ or $(N, D, F)$, where $N$ is the number of points, $D$ is the dimensionality (typically 3), and $F$ is the number of features per point [S2, unofficial].
+ - `voxel_size`: List of $D$ floats $[s_x, s_y, s_z]$ defining the physical size of each voxel [S2, unofficial].
+ - `coors_range`: List of $2D$ floats $[x_{min}, y_{min}, z_{min}, x_{max}, y_{max}, z_{max}]$ defining the bounding box of the voxel grid [S2, unofficial].
+@@ -15,15 +14,15 @@
+ 
+ **Outputs:**
+-- `voxels`: Tensor of shape $(V, M, F)$, containing the aggregated point features for each valid voxel, where $V$ is the number of valid voxels and $M = \min(\text{max\_points}, \text{actual points per voxel})$ [S1, S2, unofficial].
++- `voxels`: Tensor of shape $(V, M, F)$, containing the point features for each valid voxel, where $V$ is the number of valid voxels and $M = \min(\text{max\_points}, \text{actual points per voxel})$ [S1, S2, unofficial].
+ - `coors`: Tensor of shape $(V, D)$, containing the grid coordinates of each valid voxel [S1, S2, unofficial].
+ - `num_points_per_voxel`: Tensor of shape $(V)$, containing the count of points assigned to each voxel [S1, S2, unofficial].
+ 
+ **Data Structures:**
+-- `temp_coors`: Intermediate tensor of shape $(N, D)$, initialized to zeros or filled with voxel coordinates [S1, S2, unofficial].
++- `temp_coors`: Intermediate tensor of shape $(N, D)$, initialized to zeros, filled with voxel coordinates [S1, S2, unofficial].
+ - `point_to_voxelidx`: Tensor of shape $(N)$, mapping point index to voxel index [S1, unofficial].
+ - `coor_to_voxelidx`: Tensor of shape $(G_x, G_y, G_z)$ or flattened, mapping grid coordinates to voxel index [S1, S2, unofficial].
+ - `coors_map`: Tensor of shape $(N)$, mapping original point index to unique voxel index [S2, unofficial].
+ - `reduce_count`: Tensor of shape $(U)$, counting occurrences of each unique voxel coordinate, where $U$ is the number of unique coordinates [S2, unofficial].
+-- `pts_id`: Tensor of shape $(N)$, tracking the position of each point within its voxel [S2, unofficial].
++- `pts_id`: Intermediate tensor of shape $(N)$, tracking the position of each point within its voxel [S2, unofficial].
+ - `coors_order`: Tensor of shape $(U)$, mapping unique voxel index to output voxel index [S2, unofficial].
+ 
+@@ -36,7 +35,7 @@
+ 
+ 2.  **Coordinate Mapping**:
+-    Launch `dynamic_voxelize_kernel` to map each point $p_n$ to its voxel coordinate. For point $n$ with coordinates $(x_n, y_n, z_n)$:
++    Map each point $p_n$ to its voxel coordinate. For point $n$ with coordinates $(x_n, y_n, z_n)$:
+     $$ c_{n,i} = \text{floor}\left(\frac{x_n - r_{min,i}}{s_i}\right) $$
+-    If $c_{n,i} < 0$ or $c_{n,i} \ge G_i$, mark the coordinate as invalid (e.g., $-1$) [S1, S2, unofficial].
++    If a point falls outside the `coors_range`, mask its coordinate to $-1$ [S1, S2, unofficial].
+ 
+ 3.  **Unique Coordinate Identification**:
+@@ -45,5 +44,5 @@
+     - `coors_map`: Tensor of shape $(N)$ mapping each point index to an index in `unique_coors`.
+     - `reduce_count`: Tensor of shape $(U)$ counting how many points map to each unique coordinate [S2, unofficial].
+-    *Note*: If the first element of `unique_coors` is the invalid coordinate $(-1, -1, -1)$, remove it and decrement `coors_map` values accordingly [S2, unofficial].
++    *Note*: If the first element of `unique_coors` is the invalid coordinate $(-1, -1, -1)$, remove it by slicing from index 1 and decrement `coors_map` values by 1 [S2, unofficial].
+ 
+ 4.  **Assignment Position Calculation**:
+@@ -68,5 +67,4 @@
+ ```python
+ import torch
+-import math
+ 
+ def hard_voxelization_non_deterministic(points, voxel_size, coors_range, max_points, max_voxels):
+@@ -80,22 +78,16 @@
+     """
+     N, D = points.shape[0], points.shape[1]
+-    # Assume F features if 3D, else 1
+     F = points.shape[2] if points.dim() == 3 else 1
+     
+-    # 1. Calculate grid size
+-    grid_size = [
+-        int(round((coors_range[i+D] - coors_range[i]) / voxel_size[i])) 
+-        for i in range(D)
+-    ]
++    # 1. Calculate grid dimensions
++    grid_size = [int(round((coors_range[i+D] - coors_range[i]) / voxel_size[i])) for i in range(D)]
+     
+     # 2. Map points to voxel coordinates
+     # temp_coors: (N, D)
+-    # Use floor division for coordinate mapping
+-    # Clamp to grid bounds, mark invalid as -1
+     temp_coors = torch.zeros((N, D), dtype=torch.int32, device=points.device)
+     for i in range(D):
+         coords = (points[:, i] - coors_range[i]) / voxel_size[i]
+         coords = torch.floor(coords).int()
+-        # Mask invalid coordinates
++        # Mask invalid coordinates (outside range) to -1
+         valid_mask = (coords >= 0) & (coords < grid_size[i])
+         coords[~valid_mask] = -1
+@@ -103,13 +95,7 @@
+         
+     # 3. Find unique coordinates and map
+-    # Flatten temp_coors for unique operation if necessary, or use unique_dim
+-    # Here we assume a helper that returns unique coors, map, and counts
+-    # Note: The actual implementation uses at::unique_dim which is efficient on GPU
+-    # Pseudocode for logic:
++    # Uses at::unique_dim equivalent
+     unique_coors, coors_map, reduce_count = torch.unique(
+-        temp_coors, 
+-        return_inverse=True, 
+-        return_counts=True, 
+-        dim=0
++        temp_coors, return_inverse=True, return_counts=True, dim=0
+     )
+     
+@@ -124,54 +110,18 @@
+     
+     # 4. Determine assignment position (non-deterministic)
+-    # This step replaces sorting. In CUDA, this uses atomics or parallel scans.
+-    # pts_id: (N)
++    # Simulates nondisterministic_get_assign_pos kernel using atomic/scan logic
+     pts_id = torch.zeros(N, dtype=torch.int32, device=points.device)
+-    
+-    # Simulate the kernel logic:
+-    # For each point, find its position in the list of points mapping to its voxel
+-    # Since order is non-deterministic, we just assign indices 0, 1, 2... based on 
+-    # the order they appear in the unique_dim output or via atomic increment.
+-    # A simple simulation using scatter_add or similar might be used in practice,
+-    # but for pure Python pseudocode, we simulate the result of the kernel.
+-    
+-    # Create a counter for each unique voxel
+-    voxel_point_counts = torch.zeros(U, dtype=torch.int32, device=points.device)
+-    
+-    # Simulate the kernel: for each point n, assign pts_id[n] = current count for coors_map[n]
+-    # Then increment the count. This is non-deterministic in parallel, 
+-    # but for reproducibility in Python, we use a sequential simulation 
+-    # that mimics the *structure* of the output, not the order.
+-    # Note: The actual CUDA kernel uses atomics, so order is undefined.
+-    # We will use a scatter operation to simulate the assignment positions.
+-    
+-    # To simulate the non-deterministic assignment, we can just assign 
+-    # sequential indices based on the order of points in the input, 
+-    # grouped by voxel. However, the kernel does this in parallel.
+-    # We will use a simple loop to simulate the 'pts_id' generation 
+-    # as if it were done by the kernel.
+-    
+-    # In reality, the kernel launches a grid and each thread handles one point.
+-    # It uses an atomicAdd to get the position.
+-    # Here, we simulate the result:
+-    pts_id_sim = torch.zeros(N, dtype=torch.int32, device=points.device)
+     voxel_counters = torch.zeros(U, dtype=torch.int32, device=points.device)
+-    
+-    # This loop is sequential, but represents the logic of the kernel
+-    # The kernel would do this in parallel with atomics.
++    # Sequential simulation of parallel atomic increments
+     for n in range(N):
+         v_idx = coors_map[n]
+         if v_idx >= 0:
+-            pos = voxel_counters[v_idx]
+-            pts_id_sim[n] = pos
++            pts_id[n] = voxel_counters[v_idx]
+             voxel_counters[v_idx] += 1
+             
+-    pts_id = pts_id_sim
+-    
+     # 5. Assign features to voxels
+-    # Determine output voxel indices
+     # coors_order maps unique voxel index to output voxel index (0 to U-1)
+     coors_order = torch.arange(U, dtype=torch.int32, device=points.device)
+     
+-    # Initialize output tensors
+     V_out = min(max_voxels, U)
+     M_out = max_points
+@@ -181,14 +131,11 @@
+     num_points_per_voxel = torch.zeros(V_out, dtype=torch.int32, device=points.device)
+     
+-    # Launch assign kernel
+     for n in range(N):
+         v_idx = coors_map[n]
+         if v_idx < 0:
+             continue
+-            
+         v_out_idx = coors_order[v_idx]
+         if v_out_idx >= max_voxels:
+             continue
+-            
+         p_pos = pts_id[n]
+         if p_pos >= max_points:
+@@ -201,5 +148,5 @@
+             voxels[v_out_idx, p_pos, :] = points[n, :]
+             
+-        # If this is the first point for this voxel, set coors and count
++        # If first point for this voxel, set coors and count
+         if p_pos == 0:
+             num_points_per_voxel[v_out_idx] = min(reduce_count[v_idx], max_points)
+@@ -226,5 +173,5 @@
+ - **Measured Performance**: The non-deterministic version is significantly faster than the deterministic version, with reported speeds of ~0.02-0.04s per frame on CPU for similar operations, and much faster on GPU due to parallel atomic operations [S1, S2, unofficial].
+ - **Scaling**: Scales well with the number of points due to parallel processing on GPU [S2, unofficial].
+-- **Strengths**: Fast, efficient for large point clouds, suitable for real-time applications [S1, S2, unofficial].
++- **Strengths**: Fast, efficient for large point clouds [S1, S2, unofficial].
+ - **Limitations**: Non-deterministic, order of points within voxels is not guaranteed, which may affect downstream neural networks [S2, unofficial].
+ - **When to Use**: When speed is critical and deterministic output is not required, such as in training deep learning models for 3D object detection [S2, unofficial].
+@@ -232,5 +179,5 @@
+ 
+ ## Background
+-Hard Voxelization (Non-Deterministic) was developed as an optimization for the standard hard voxelization algorithm used in 3D object detection pipelines, particularly in frameworks like MMDetection3D [S2, unofficial]. It was introduced to address the performance bottleneck of the deterministic version, which relies on sorting and unique operations that are slower on GPU [S1, S2, unofficial]. The non-deterministic variant uses atomic operations and parallel reductions to achieve faster execution, making it suitable for real-time applications in autonomous driving and robotics [S1, S2, unofficial].
++Hard Voxelization (Non-Deterministic) was developed as an optimization for the standard hard voxelization algorithm used in 3D object detection pipelines, particularly in frameworks like MMDetection3D [S2, unofficial]. It was introduced to address the performance bottleneck of the deterministic version, which relies on sorting and unique operations that are slower on GPU [S1, S2, unofficial]. The non-deterministic variant uses atomic operations and parallel reductions to achieve faster execution [S1, S2, unofficial].
+ 
+ ## Sources

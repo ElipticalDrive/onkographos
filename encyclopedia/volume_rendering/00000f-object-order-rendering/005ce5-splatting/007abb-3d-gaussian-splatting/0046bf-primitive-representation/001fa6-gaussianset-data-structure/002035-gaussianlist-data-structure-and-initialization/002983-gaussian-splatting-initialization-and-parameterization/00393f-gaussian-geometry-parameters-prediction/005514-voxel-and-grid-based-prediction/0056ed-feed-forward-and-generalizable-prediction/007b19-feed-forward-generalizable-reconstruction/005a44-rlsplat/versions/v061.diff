@@ -1,0 +1,138 @@
+--- v060.md
++++ v061.md
+@@ -8,5 +8,5 @@
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Inputs:** A set of $V$ uncalibrated context images $\{I_i\}_{i=1}^V$ and a target Gaussian budget $B \in \mathbb{Z}_{>0}$.
++*   **Inputs:** A set of $V$ uncalibrated context images $\{I_i\}_{i=1}^V$ and a target Gaussian budget $B \in \mathbb{Z}_{>0}$ [S1, unofficial].
+ *   **Outputs:** A set of $B$ 3D Gaussians $\mathcal{G} = \{g_b\}_{b=1}^B$ and the context camera parameters $\{P_i\}_{i=1}^V$. Each Gaussian $g_b$ consists of a 3D center $\mu$, opacity $\alpha$, scale $s$, rotation $q$ (quaternion), and color coefficients $c$ [S1, unofficial].
+ 
+@@ -31,11 +31,11 @@
+     The Gaussian allocation policy $\pi_\psi$ assesses the local significance of each anchor (based on image features like texture complexity) and predicts a discrete allocation vector $\mathbf{k} = [k_1, \dots, k_N]$ such that $\sum_{n=1}^N k_n = B$. This policy is trained using Group Sequence Policy Optimization (GSPO) [S1, unofficial].
+     *   At each training step, $C$ candidate allocations $\mathbf{k}^{(c)} \sim \pi_{\text{old}} = \text{Mult}(B, \text{sg}(\mathbf{p}))$ are drawn, where $\mathbf{p}$ are the predicted probabilities and $\text{sg}(\cdot)$ stops gradients [S1, unofficial].
+-    *   For each rollout, the representation is generated, rendered, and the reconstruction loss $\mathcal{L}_{\text{recon}}$ against ground-truth images serves as the reward [S1, unofficial].
++    *   For each rollout, the representation is generated, rendered at novel views, and the reconstruction loss $\mathcal{L}_{\text{recon}}$ against ground-truth images (computed without gradient tracking) serves as the reward signal for the policy optimization [S1, unofficial].
+ 
+ 3.  **Token Spawning:**
+-    Each anchor $n$ spawns $k_n$ Gaussian tokens. The total number of Gaussian tokens is exactly $B$ [S1, unofficial].
++    Each anchor $n$ spawns $k_n$ Gaussian tokens [S1, unofficial].
+ 
+ 4.  **Resource-Linear Decoding and Refinement:**
+-    The decoder instantiates initial Gaussians from the tokens and refines them via local cross-attention.
++    The decoder instantiates initial Gaussians from the tokens and refines them via local cross-attention [S1, unofficial].
+     *   **Hierarchical Neighbor Search:** For each Gaussian token, the system finds its $K_{gs}$ nearest Gaussian neighbors. This is done efficiently by first searching for $K_{anc}$ nearest *anchor* neighbors, and then finding the nearest *Gaussian* tokens within those anchors [S1, unofficial].
+     *   **Local Cross-Attention:** Each Gaussian token attends only to its $K_{gs}$ nearest Gaussian neighbors. This results in a decoding cost of $O(B \cdot K_{gs})$, which scales linearly with $B$, compared to global self-attention which costs $O(B^2)$ [S1, unofficial].
+@@ -65,10 +65,11 @@
+         self.K_anc = 16 # Default number of anchor neighbors
+ 
+-    def forward(self, images: torch.Tensor, budget: int) -> Tuple[List[torch.Tensor], torch.Tensor]:
++    def forward(self, images: torch.Tensor, budget: int, training: bool = False) -> Tuple[List[torch.Tensor], torch.Tensor, List[float]]:
+         """
+         Generate Gaussians and camera parameters.
+         :param images: Tensor of shape (V, H, W, 3) for V context images.
+         :param budget: Integer B, total number of Gaussians.
+-        :return: List of B Gaussians (each with mu, alpha, s, q, c) and camera parameters.
++        :param training: Boolean flag for training vs inference mode.
++        :return: List of B Gaussians, camera parameters, and list of rewards (losses) if training.
+         """
+         # Step 1: Feature Extraction
+@@ -77,28 +78,28 @@
+         N = anchor_tokens.shape[0]
+ 
+-        # Step 2: Gaussian Allocation
+-        # Predict discrete allocation k such that sum(k) = B
+-        # Policy outputs probabilities p, sampled to get k
+-        # In inference, we sample once. In training, we sample C_rollouts.
+-        if self.training:
+-            # Sample C_rollouts allocations
++        rewards = []
++        
++        if training:
++            # Step 2: Gaussian Allocation (Training)
++            # Sample C_rollouts allocations from the policy
+             allocations = self.allocation_policy.sample_rollouts(anchor_tokens, budget, self.C_rollouts)
+             # allocations shape: (C_rollouts, N)
+-            # For each rollout, generate Gaussians and compute loss
+-            losses = []
++            
+             for c in range(self.C_rollouts):
+                 k_c = allocations[c]
++                # Step 3 & 4: Spawn and Decode
+                 gaussians = self._spawn_and_decode(anchor_tokens, k_c, budget)
+-                # Render and compute reconstruction loss (reward)
+-                # This part is handled by the RL loop, not returned here directly
+-                # But for the sake of the method definition, we assume the decoder produces G
+-                losses.append(self._compute_reward(gaussians, images))
+-            return None, camera_params, losses # Return losses for policy update
++                # Compute reward: render and compare to ground truth without gradients
++                reward = self._compute_reward(gaussians, images)
++                rewards.append(reward)
++            return None, camera_params, rewards
+         else:
+-            # Inference: Sample one allocation
++            # Step 2: Gaussian Allocation (Inference)
++            # Sample one allocation
+             k = self.allocation_policy.sample(anchor_tokens, budget)
+             # k shape: (N,)
++            # Step 3 & 4: Spawn and Decode
+             gaussians = self._spawn_and_decode(anchor_tokens, k, budget)
+-            return gaussians, camera_params
++            return gaussians, camera_params, rewards
+ 
+     def _spawn_and_decode(self, anchor_tokens: torch.Tensor, k: torch.Tensor, budget: int) -> List[torch.Tensor]:
+@@ -112,5 +113,4 @@
+         # Step 3: Token Spawning
+         # Each anchor n spawns k_n Gaussian tokens.
+-        # We create a list of tokens, where each token is associated with an anchor.
+         gaussian_tokens = []
+         for n in range(len(k)):
+@@ -132,23 +132,21 @@
+         Render images from Gaussians and compute reconstruction loss.
+         """
+-        # Render novel views from gaussians
++        # Render novel views from gaussians using standard differentiable splatting
+         rendered_images = self._render(gaussians, images)
+-        # Compute loss against ground truth
++        # Compute loss against ground truth (LPIPS/SSIM) without gradient tracking
+         loss = self._reconstruction_loss(rendered_images, images)
+-        return loss
++        return loss.item()
+ 
+     def _render(self, gaussians: List[torch.Tensor], images: torch.Tensor) -> torch.Tensor:
+         """
+         Differentiable splatting of Gaussians to render images.
+-        """
+-        # Standard 3DGS rendering equation
+-        # C(p) = sum_{i in N} c_i * alpha_i * prod_{j=1}^{i-1} (1 - alpha_j)
+-        # Sorted by depth along the ray
++        # Standard 3DGS rendering equation: C(p) = sum_{i in N} c_i * alpha_i * prod_{j=1}^{i-1} (1 - alpha_j)
++        # Sorted by depth along the ray. Implemented via standard rasterization pipeline.
+         pass
+ 
+-    def _reconstruction_loss(self, rendered: torch.Tensor, ground_truth: torch.Tensor) -> float:
++    def _reconstruction_loss(self, rendered: torch.Tensor, ground_truth: torch.Tensor) -> torch.Tensor:
+         """
+-        Compute LPIPS/SSIM/PSNR based loss.
+-        """
++        Compute LPIPS/SSIM based loss.
++        # Standard perceptual loss computation.
+         pass
+ ```
+@@ -170,12 +168,12 @@
+ *   **Scaling:** Inference cost (latency and peak memory) scales linearly with the Gaussian budget $B$ [S1, unofficial].
+ *   **Strengths:**
+-    *   Resource-linear scaling: Both representation size and inference cost decrease linearly as $B$ is reduced.
+-    *   High quality at low budgets: Outperforms prior budget-controllable methods at every tested budget.
+-    *   Adaptive allocation: Concentrates Gaussians in high-frequency/texture-rich regions and spares smooth areas.
++    *   Resource-linear scaling: Both representation size and inference cost decrease linearly as $B$ is reduced [S1, unofficial].
++    *   High quality at low budgets: Outperforms prior budget-controllable methods at every tested budget [S1, unofficial].
++    *   Adaptive allocation: Concentrates Gaussians in high-frequency/texture-rich regions and spares smooth areas [S1, unofficial].
+ *   **Limitations:**
+-    *   Requires reinforcement learning (GSPO) for training the allocation policy, which may be more complex to train than supervised methods.
++    *   Requires reinforcement learning (GSPO) for training the allocation policy, which may be more complex to train than supervised methods [S1, unofficial].
+     *   Performance depends on the accuracy of the hierarchical neighbor search; if the search is inaccurate (e.g., due to poor Voronoi loss), quality drops significantly [S1, unofficial].
+ *   **When to use:** Applications requiring limited resource budgets, such as AR/VR, robotics, and digital content creation, where inference latency and memory are critical constraints [S1, unofficial].
+-*   **When not to use:** When maximum possible quality is required regardless of resource cost, or when the scene has very uniform texture where adaptive allocation provides little benefit.
++*   **When not to use:** When maximum possible quality is required regardless of resource cost, or when the scene has very uniform texture where adaptive allocation provides little benefit [S1, unofficial].
+ 
+ ## Background

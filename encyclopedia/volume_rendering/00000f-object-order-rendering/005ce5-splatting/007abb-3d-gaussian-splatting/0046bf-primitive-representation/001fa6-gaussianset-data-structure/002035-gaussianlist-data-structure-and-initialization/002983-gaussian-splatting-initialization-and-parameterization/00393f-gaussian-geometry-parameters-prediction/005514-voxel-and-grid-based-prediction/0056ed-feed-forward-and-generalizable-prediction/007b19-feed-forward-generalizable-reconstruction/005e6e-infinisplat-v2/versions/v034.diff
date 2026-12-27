@@ -1,0 +1,103 @@
+--- v033.md
++++ v034.md
+@@ -8,5 +8,5 @@
+ ## How it works
+ **Inputs and outputs:**
+-The method takes $N$ input RGB images $I_C = \{I_i\}_{i \in C}$ and optional pose conditions $Q_C$ (camera intrinsics and poses). In the pose-free setting, $Q_C = \emptyset$ [S1, unofficial]. The output is a Gaussian scene $G = \{(\mu_m, \xi_m)\}_{m=1}^M$, where $\mu_m \in \mathbb{R}^3$ is the center and $\xi_m = (\alpha_m, s_m, q_m, c_m)$ contains opacity, three-axis scale, rotation, and zeroth-order spherical-harmonic (SH) color [S1, unofficial].
++The method takes $N$ input RGB images $I_C = \{I_i\}_{i \in C}$ and optional pose conditions $Q_C$ (camera intrinsics and poses) [S1, unofficial]. In the pose-free setting, $Q_C = \emptyset$ [S1, unofficial]. The output is a Gaussian scene $G = \{(\mu_m, \xi_m)\}_{m=1}^M$, where $\mu_m \in \mathbb{R}^3$ is the center and $\xi_m = (\alpha_m, s_m, q_m, c_m)$ contains opacity, three-axis scale, rotation, and zeroth-order spherical-harmonic (SH) color [S1, unofficial].
+ 
+ **Data structures:**
+@@ -46,6 +46,6 @@
+ def infinisplat_v2(input_images, gt_poses=None, is_pose_free=False):
+     # 1. Dual-Branch Initialization
+-    phi_geo = FrozenDA3Branch()
+-    phi_attr = TrainableDA3Branch()
++    phi_geo = FrozenDA3Branch() # Initialized from DA3 weights, frozen
++    phi_attr = TrainableDA3Branch() # Initialized from DA3 weights, last K blocks trainable
+     
+     # 2. Geometry Prediction
+@@ -54,8 +54,12 @@
+     # 3. Scale Alignment
+     s_norm = max(torch.max(pred_depths), 1e-6)
++    # Fit Umeyama similarity transform from GT trajectory to normalized predicted trajectory
++    # using only input-camera center correspondences, retaining scale s_C
+     s_C = compute_umeyama_scale(gt_poses, pred_cameras, s_norm)
++    # Apply scale to translations: t*_v = s_C * t*_v, rotations unchanged
+     aligned_cameras = apply_scale(gt_poses, s_C)
+     
+     # 4. Point Construction
++    # Construct Gaussian centers from normalized predicted z-depth, GT intrinsics, and scale-aligned GT poses
+     centers = backproject(pred_depths, gt_intrinsics, aligned_cameras)
+     
+@@ -65,5 +69,7 @@
+     
+     # 6. Voxel Merging & Pruning
++    # Voxel merging side length 0.004 in scale-normalized frame
+     gaussians = voxel_merge(centers, attributes, side_length=0.004)
++    # Prune Gaussians with opacity < 0.01
+     gaussians = prune_opacity(gaussians, threshold=0.01)
+     
+@@ -77,8 +83,10 @@
+     masks = []
+     for v in all_views:
++        # Retain if GT depth > 1e-6, passes validity mask, and |z_proj - d_src| <= max(0.03, 0.01 * d_src)
+         mask = construct_visibility_mask(v, gt_depths, tau_abs=0.03, tau_rel=0.01)
+         masks.append(mask)
+         
+     # 9. Stage I Loss
++    # LPIPS spatial distance map with invalid regions zeroed before normalization
+     lpips_maps = compute_lpips_spatial(rendered_images, masks)
+     l1_errors = compute_l1(rendered_images, masks)
+@@ -86,8 +94,14 @@
+     
+     # 10-12. Stage II Refinement
++    # Project DPT features to 8 channels via 1x1 conv, merge using Gaussian voxel groups/weights
+     projected_features = project_features(features, channels=8)
++    # Initialize 16-dim hidden state
+     hidden_states = init_hidden_state(gaussians, dim=16)
+     
++    # Sample Kr uniformly from {1, 2, 3} during training, 3 at inference
++    Kr = random.choice([1, 2, 3]) if training else 3
++    
+     for k in range(Kr):
++        # Concatenate image features, current attributes, gradient feedback, neighbor distances, hidden states
+         refiner_input = concatenate([
+             projected_features,
+@@ -97,24 +111,34 @@
+             hidden_states
+         ])
++        # Project to 64 dims, process through four KNN Transformer blocks
++        refiner_output = knn_transformer(refiner_input, gaussians.knn_graph)
++        # Concatenate output with original input, MLP predicts increments
++        increments = predict_increments(concatenate([refiner_output, refiner_input]))
+         
+-        refiner_output = knn_transformer(refiner_input, gaussians.knn_graph)
+-        increments = predict_increments(refiner_output)
+-        
++        # Scales update: s_new = s_old * exp(delta_log_s)
+         gaussians.scales = gaussians.scales * exp(increments.log_scale)
++        # Opacity-logit, rotation-vector, RGB-logit increments use a*tanh(raw) with a=0.1, 0.25, 1.0
+         gaussians.opacity_logits = clamp(increments.opacity_logit * 0.1)
+         gaussians.rotation_vectors = clamp(increments.rotation_vec * 0.25)
+         gaussians.rgb_logits = clamp(increments.rgb_logit * 1.0)
++        # Hidden-state increments use 0.1*tanh(raw)
+         hidden_states = hidden_states + increments.hidden * 0.1
++        # Logit inputs clamped to [1e-6, 1-1e-6]
+         
+         rendered_images = render(gaussians, all_views)
++        # Feedback loss: 0.8*L1 + 0.2*L_DSSIM over valid regions
+         loss_fb = 0.8 * compute_l1(rendered_images, masks) + 0.2 * compute_dssim(rendered_images, masks)
++        # Outer loss: 0.8*L1 + 0.2*L_DSSIM + 0.5*L_LPIPS
+         loss_out = loss_fb + 0.5 * compute_lpips(rendered_images, masks)
+         
++        # First-order surrogate: z_k = sg(x_k), r_k = sg(grad_z L_render(z_k))
+         z_k = detach(gaussians.attributes)
+         r_k = compute_gradients(rendered_images, z_k)
+         loss_proxy = compute_surrogate_loss(gaussians.attributes, z_k, r_k)
+         
++        # Multi-step objective: sum 0.9^(Kr-k) * L_k_render
+         loss_II += 0.9 ** (Kr - k) * loss_proxy
+         
++    # Opacity regularization: 1/M * sum [logit_eps(alpha_m_Kr) - logit_eps(alpha_m_0)]^2
+     loss_opacity = compute_opacity_reg(gaussians.opacity_logits, Kr)
+     total_loss = loss_II + 0.1 * loss_opacity

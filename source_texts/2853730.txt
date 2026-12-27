@@ -1,0 +1,617 @@
+Follow-up from #126 (review plan, phase 13.C). Problem MobRenderer already uploads per-part transform/light data through an instance-rate vertex buffer, but the command submission path does not currently batch identical static mob parts ...
+
+perf(entities): batch or instance mob draws when populations grow past 48 · Issue #130 · gkehren/ft_vox · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+perf(entities): batch or instance mob draws when populations grow past 48 #130
+New issue
+Copy link
+New issue
+Copy link
+Closed
+#176
+Closed
+perf(entities): batch or instance mob draws when populations grow past 48#130
+#176
+Copy link
+Description
+gkehren
+opened on Sep 6, 2026
+Issue body actions
+Follow-up from #126 (review plan, phase 13.C).
+Problem
+MobRenderer already uploads per-part transform/light data through an instance-rate vertex buffer, but the command submission path does not currently batch identical static mob parts into instanced draws.
+Today the renderer creates one CPU Draw record for every visible mob part:
+```
+struct Draw
+{
+    uint32_t first, count, instance, texture;
+    uint8_t visibility;
+};
+```
+and records:
+```
+vkCmdDraw(cmd, draw.count, 1, draw.first, draw.instance);
+```
+The important detail is instanceCount = 1.
+This means the geometry is already static and the per-part transform is already in an instance buffer, but CPU command count still scales linearly with:
+```
+visible mobs × parts per mob × render passes
+```
+For the current 48-mob cap this is acceptable on the GPU, but command recording is already disproportionately expensive compared with actual mob rendering. It will become a clear CPU bottleneck if entity population grows, hostile mobs/items reuse this renderer pattern, or more articulated models are added.
+This issue should convert the mob path from "one part instance = one Vulkan draw" to "one static part batch = N instances", while preserving camera/cascade culling, texture/material selection, deterministic visual output and the existing stateless render handoff.
+Current architecture
+Static geometry
+MobModels bakes every box part once into one shared vertex buffer. Each MobPart references a static range:
+```
+struct MobPart
+{
+    uint32_t firstVertex{};
+    uint32_t vertexCount{};
+    uint32_t texture{};
+    glm::vec3 pivot{};
+    float pitch{};
+    MobBone bone{};
+};
+```
+Every box currently contains 36 vertices.
+Current part counts are:
+```
+Cow      9 parts
+Pig      7 parts
+Sheep   18 parts
+Chicken  8 parts
+----------------
+Total   42 static part ranges across all four species
+```
+Sheep are the worst case because the base model plus two fleece layers produce 18 independently transformed/static part ranges.
+Dynamic per-part data
+The mapped instance buffer already contains exactly the data required for real instancing:
+```
+struct Instance
+{
+    glm::mat4 model;
+    glm::vec4 uvScale;
+    glm::vec4 localLight;
+};
+```
+MobRenderer::prepare() computes one Instance for every visible mob part:
+```
+instances[index] = {
+    entities::mobPartTransform(mob, part),
+    {1, float(image.width) / (2 * image.height), 0, 0},
+    {sky, mob.localBlockRgb.r, mob.localBlockRgb.g, mob.localBlockRgb.b}
+};
+```
+The vertex shader already consumes this binding at VK_VERTEX_INPUT_RATE_INSTANCE.
+Therefore this issue does not need a new skeletal format, a new mesh format or GPU-generated transforms. The missing piece is grouping instance records so multiple mobs that use the same static MobPart can be submitted by one draw.
+Root cause / scaling cost
+1. Prepare order is mob-major instead of batch-major
+Current preparation is effectively:
+```
+mob 0
+  part 0 -> instance 0 + Draw
+  part 1 -> instance 1 + Draw
+  ...
+mob 1
+  part 0 -> instance N + Draw
+  part 1 -> instance N+1 + Draw
+  ...
+```
+This layout makes each part instance individually addressable through firstInstance, but instances using the same geometry are not contiguous.
+A single call such as:
+```
+vkCmdDraw(cmd, vertexCount, instanceCount, firstVertex, firstInstance);
+```
+can only batch them efficiently if the instances for that static part occupy a contiguous range.
+2. Draw count scales with part instances
+For one pass:
+```
+48 sheep × 18 parts = 864 vkCmdDraw calls
+```
+The production mob path is recorded for the opaque color pass and three shadow cascades. If all sheep are visible in all four passes, the theoretical worst case is therefore:
+```
+864 draws/pass × 4 passes = 3,456 vkCmdDraw calls/frame
+```
+The existing 48-mob render benchmark uses 12 cows, 12 pigs, 12 sheep and 12 chickens. That fixture contains:
+```
+12 × (9 + 7 + 18 + 8) = 504 part instances/pass
+```
+or up to:
+```
+504 × 4 = 2,016 vkCmdDraw calls/frame
+```
+when the fixture is visible to the camera and all three cascades.
+The historical PR #126 benchmark reported roughly 2.9 ms mean CPU command-recording time with Vulkan validation enabled, while color + three mob-shadow passes were only about 0.019 ms GPU at that point. Later lighting/texture work changed the shader path, so a fresh current-HEAD A/B baseline must be captured before implementing this issue, but the architectural signal remains the same: CPU submission work is far larger than the actual GPU geometry cost.
+3. Texture descriptor binds also scale poorly with mob-major ordering
+record() walks the per-part draw list and binds a texture descriptor whenever draw.texture changes:
+```
+if (texture != draw.texture)
+{
+    texture = draw.texture;
+    vkCmdBindDescriptorSets(..., &m_textures->sets[texture], ...);
+}
+```
+Because the current list restarts each model's part sequence for every mob, texture transitions repeat across the population.
+With a static part-batch order, the renderer can keep batches grouped naturally by species/model part sequence and reduce set-1 descriptor switching to a small bounded number. There are currently only six mob texture images total.
+4. Current CPU culling is useful and must be preserved
+prepare() computes one visibility bit mask per mob:
+```
+uint8_t mask = 0;
+for (int i = 0; i < 4; ++i)
+    if (visible(matrices[i], mob.position))
+        mask |= uint8_t(1 << i);
+```
+Bit 0 represents the camera/color pass and bits 1-3 the shadow cascades.
+The renderer intentionally allows a mob that is outside the camera frustum to remain a shadow caster in a cascade. The existing test explicitly covers this behavior.
+A batching implementation must therefore avoid the tempting but incorrect shortcut of using only camera visibility for all passes.
+Required architecture change
+Batch dynamic mob-part instances by the static geometry range they render, while keeping a compact instance stream for each render pass.
+The target submission model is:
+```
+prepare frame
+  -> compute mob visibility once
+  -> build contiguous per-pass instance ranges for each static MobPart
+  -> one BatchDraw per non-empty static part range
+
+record color
+  -> bind pipeline/frame data once
+  -> bind instance slice for color
+  -> ~one draw per populated static part batch
+
+record shadow 0/1/2
+  -> same model geometry
+  -> bind corresponding compact instance slice
+  -> ~one draw per populated static part batch per cascade
+```
+At the current model set, the maximum number of populated static part batches is only 42 per pass.
+For an all-sheep population the target becomes:
+```
+18 draws/pass
+72 draws across color + 3 cascades
+```
+instead of up to 864/pass and 3,456/frame.
+For the existing mixed four-species benchmark:
+```
+42 draws/pass
+168 draws across color + 3 cascades
+```
+instead of up to 504/pass and 2,016/frame.
+Actual counts may be lower when a species or pass has no visible instances.
+Recommended implementation
+1. Build a static batch table once
+During MobRenderer::init() (or as part of MobModels setup), build a compact immutable table describing every static part range.
+Conceptually:
+```
+struct BatchSpec
+{
+    entities::MobSpecies species;
+    uint16_t partIndex;
+    uint32_t firstVertex;
+    uint32_t vertexCount;
+    uint32_t texture;
+};
+```
+There is one BatchSpec per current MobPart.
+The table must preserve model/layer ordering where practical. Do not introduce arbitrary texture sorting if it changes visual layer ordering merely to save a descriptor bind; with only six textures, correctness is more important than minimizing the final few binds.
+The current natural model order already produces a very small number of texture runs once draws are part-major instead of mob-major.
+2. Store draw lists per render pass
+Replace the single per-frame list of one-instance Draw records with per-pass batch lists.
+For example:
+```
+static constexpr uint32_t kMobPassCount = 4; // camera + 3 cascades
+
+struct BatchDraw
+{
+    uint32_t firstVertex;
+    uint32_t vertexCount;
+    uint32_t firstInstance;
+    uint32_t instanceCount;
+    uint32_t texture;
+};
+```
+and conceptually:
+```
+std::array<std::array<std::vector<BatchDraw>, kMobPassCount>, kFramesInFlight> m_draws;
+```
+Each BatchDraw represents one static MobPart rendered for N mobs visible in that pass.
+Once pass-local streams are compact, BatchDraw no longer needs a per-draw visibility mask.
+3. Use pass-local contiguous instance slices
+The existing vertex shader and vertex-input layout can remain unchanged if each pass receives a contiguous range of Instance records.
+A simple layout inside the mapped per-frame buffer is:
+```
+[ camera instances ][ shadow0 instances ][ shadow1 instances ][ shadow2 instances ]
+```
+record() can bind the same Vulkan buffer with a different binding offset for each pass:
+```
+VkDeviceSize instanceOffset = passBase * sizeof(Instance);
+
+vkCmdBindVertexBuffers(
+    cmd,
+    0,
+    2,
+    buffers.data(),
+    offsets);
+```
+Then each batch uses:
+```
+vkCmdDraw(
+    cmd,
+    batch.vertexCount,
+    batch.instanceCount,
+    batch.firstVertex,
+    batch.firstInstance);
+```
+No shader change is required for the basic instancing conversion.
+4. Avoid recomputing transforms four times
+A naive implementation could loop once per pass and call mobPartTransform() separately for color + every cascade. That would reduce command recording but multiply CPU pose preparation work.
+Prefer a two-phase count/prefix/fill algorithm so every mob-part transform is calculated once.
+Conceptually:
+Phase A — visibility and counts
+For each mob:
+compute its 4-bit visibility mask once;
+identify the static batches belonging to its species;
+increment counts[pass][batch] for every visible pass.
+Then prefix-sum those counts to obtain the contiguous destination range of each batch in every pass slice.
+Phase B — compute once, scatter to visible pass slices
+Iterate mobs and parts again:
+```
+Instance instance = makeInstance(mob, part); // transform/light/uv once
+
+for (uint32_t pass = 0; pass < 4; ++pass)
+{
+    if (mask & (1u << pass))
+        mapped[writeCursor[pass][batch]++] = instance;
+}
+```
+The Instance payload may be copied into several pass slices, but the expensive matrix construction and light/UV preparation happens once per mob-part.
+This trades a small amount of mapped host write bandwidth for much lower Vulkan command-recording overhead while preserving exact per-pass culling.
+At the current cap this data volume is tiny. Even using the existing conservative:
+```
+kMaxParts = 32 * kMaxMobCount
+```
+four complete pass slices remain well below a few MiB across both frames in flight.
+5. Keep preparation allocation-free in steady state
+Do not build temporary std::map/unordered_map containers every frame.
+The batch universe is static and tiny. Use fixed-size/pre-reserved arrays/vectors indexed by static batchId and pass.
+Recommended state is along the lines of:
+```
+counts[4][kMaxBatchCount]
+offsets[4][kMaxBatchCount]
+writeCursor[4][kMaxBatchCount]
+```
+with the draw vectors reserved once during initialization.
+The current mob simulation/render tests already care about bounded/zero-allocation behavior; batching should not replace command overhead with allocator overhead.
+6. Derive capacity from model/entity requirements rather than silently overflowing
+Current code uses:
+```
+static constexpr size_t kMaxParts = 32 * entities::kMaxMobCount;
+```
+while the current maximum model has 18 parts.
+If this issue is implemented specifically because populations are being raised above 48 or new entity models are being added, capacity handling must be explicit.
+Acceptable approaches include:
+retain a compile-time maximum but derive/document it from the supported entity capacity and maximum parts-per-model;
+or add a bounded grow/recreate path outside the hot record loop.
+Do not silently truncate instances or rely on the current 32 × 48 magic remaining sufficient forever.
+Any buffer growth/recreation must respect frames-in-flight safety and must not occur every frame under normal population fluctuation.
+7. Preserve texture/material semantics
+A batch key must include everything that requires a distinct draw state.
+For the current renderer, at minimum this means the static geometry range and texture selection:
+```
+firstVertex
+vertexCount
+texture
+```
+The per-instance local light remains in Instance and does not split batches.
+If future mobs introduce genuinely different pipelines/material modes (opaque vs cutout, double-sided policy, etc.), those state differences must become part of the batch key or be handled in separate render lists.
+Do not merge parts merely because their vertex counts match.
+8. Preserve shadow/camera visibility semantics exactly
+For every pass:
+```
+camera   -> include only bit 0
+shadow 0 -> include only bit 1
+shadow 1 -> include only bit 2
+shadow 2 -> include only bit 3
+```
+A mob may contribute to one or more cascades while being absent from the color pass.
+visibleCount() should continue to report camera-visible mobs, not total shadow-caster instances.
+9. Direct instancing should be phase 1; indirect drawing is optional phase 2
+Issue #109 introduced/targets an indirect path for chunk geometry because chunks have many independently allocated/visible ranges and command submission is naturally represented as an indirect command list.
+The mob problem is simpler:
+only 42 static part ranges currently exist;
+geometry is already in one shared vertex buffer;
+instance data is already mapped dynamically;
+one direct instanced draw per populated part is already a bounded, very small command count.
+Therefore the recommended first implementation is direct instanced draws.
+Only add VkDrawIndirectCommand / vkCmdDrawIndirect() for mobs if post-instancing measurements still show meaningful CPU record overhead. Indirect submission should not be added merely to mirror the chunk path.
+An indirect phase also does not automatically solve descriptor changes between textures, so its real benefit should be demonstrated with measurements.
+10. Design the batch table so future dynamic entities can reuse it
+If hostile mobs, item entities or other articulated box entities use the same static-part + dynamic-transform representation, avoid hard-coding the batching algorithm around exactly four passive species.
+The reusable concept should be:
+```
+static render part/material key
+    + dynamic per-entity instance payload
+    + per-pass visibility
+    -> compact instance batch
+```
+However, do not turn this issue into a generic ECS/entity-renderer rewrite. Reuse should come from a small neutral batch abstraction, not from broad architecture churn without a current consumer.
+Suggested prepare algorithm
+Conceptually:
+```
+void MobRenderer::prepare(...)
+{
+    clearPassCountsAndDraws();
+
+    // 1. Visibility once per mob.
+    for (mob : mobs)
+        visibility[mobIndex] = computeVisibilityMask(mob);
+
+    // 2. Count instances for every pass/static batch.
+    for (mob : mobs)
+        for (batch belonging to mob.species)
+            for (pass : visibleBits(visibility[mob]))
+                ++counts[pass][batch];
+
+    // 3. Prefix sum -> contiguous ranges and BatchDraw metadata.
+    buildOffsetsAndDraws();
+
+    // 4. Fill. Build each per-part Instance once, copy to visible pass ranges.
+    for (mob : mobs)
+        for (batch/part belonging to mob.species)
+        {
+            const Instance instance = makeInstance(mob, part);
+            for (pass : visibleBits(visibility[mob]))
+                mapped[writeCursor[pass][batch]++] = instance;
+        }
+
+    flushWrittenInstanceRange();
+}
+```
+record() becomes conceptually:
+```
+bindPipelineAndFrameSet();
+bindGeometryAndPassInstanceSlice();
+
+uint32_t texture = ~0u;
+for (const BatchDraw &batch : passDraws)
+{
+    if (batch.texture != texture)
+        bindTexture(batch.texture);
+
+    vkCmdDraw(cmd,
+              batch.vertexCount,
+              batch.instanceCount,
+              batch.firstVertex,
+              batch.firstInstance);
+}
+```
+Tests to add / harden
+1. Static model/batch contract
+Build the current MobModels and assert expected batchability:
+```
+Cow      9 parts
+Pig      7 parts
+Sheep   18 parts
+Chicken  8 parts
+Total   42
+```
+Also verify every static batch references a valid vertex range and texture index.
+The test should not unnecessarily freeze these exact counts forever if models are intentionally changed; if that would be too brittle, expose/report the counts and pin the stronger invariant that one batch exists per MobPart with no duplicate/lost ranges.
+2. All-sheep draw-count regression
+Create 48 sheep visible in the camera and all three cascades.
+Before batching this logically requires:
+```
+864 draws/pass
+3,456 draws across 4 passes
+```
+After batching assert:
+```
+18 non-empty draws/pass
+72 draws across 4 passes
+```
+or fewer if the fixture intentionally culls a pass.
+Expose a test/debug draw counter rather than trying to infer command count from timing.
+3. Existing mixed 48-mob fixture
+The current benchmark cycles through all four species.
+With all 48 mobs visible in every pass, assert a maximum of:
+```
+42 draws/pass
+168 draws across 4 passes
+```
+instead of 504/pass and 2,016/frame.
+4. Instance-count accounting
+For every pass, assert:
+```
+sum(batch.instanceCount)
+    == number of visible mob parts for that pass
+```
+No mob part may be dropped or duplicated.
+Cover mixed species and different visibility masks.
+5. Camera vs shadow visibility
+Keep and strengthen the existing contract where mobs behind/outside the camera may still cast shadows.
+Create mobs with representative masks such as:
+```
+0001 camera only
+0010 shadow0 only
+0110 shadow0 + shadow1
+1110 all shadows, no camera
+1111 camera + all shadows
+```
+Assert each pass receives exactly the expected instances and visibleCount() still counts only bit-0 camera-visible mobs.
+6. Texture/material batch correctness
+Use species/layers that exercise all six mob textures, especially sheep base + wool/undercoat layers.
+Assert:
+every batch binds the expected texture;
+texture changes do not alter UV scale;
+sheep fleece layers remain visually correct;
+batching does not merge incompatible static ranges.
+7. Visual equivalence
+Render deterministic close/far scenes before and after the batching conversion with the same MobRenderState inputs.
+Use the existing test_mob_render harness to verify:
+silhouettes;
+articulated animation;
+local skylight/RGB lighting;
+mipmapped texture behavior;
+alpha cutout;
+shadow cascades.
+Pixel-exact equality is desirable where draw reordering permits it; otherwise use the existing visual-regression tolerances and explicitly investigate any changed pixels rather than accepting broad drift.
+8. Buffer boundary / capacity
+Fill the renderer to its supported maximum part-instance capacity and verify the last valid instance is rendered.
+Then exercise one-over-capacity behavior through the chosen policy:
+explicit growth, or
+a deterministic error/assert in a configuration that is contractually invalid.
+Never allow out-of-bounds mapped writes.
+9. No per-frame allocation regression
+After initialization/reserve, repeatedly call prepare() and record() over a stable 48-mob fixture.
+Assert the batching bookkeeping does not allocate every frame.
+If the test infrastructure already has a global allocator hook, reuse it.
+10. Frames-in-flight correctness
+Alternate frame slots while changing mob populations/visibility strongly between frames.
+Assert one frame's pass counts/instance ranges cannot overwrite or leak into the other frame slot.
+Run with Vulkan validation/synchronization validation enabled.
+11. Empty/sparse cases
+Cover:
+zero mobs;
+one mob;
+one species only;
+a species visible only in one cascade;
+all mobs culled from all passes.
+No empty vkCmdDraw should be emitted and no stale batch from a previous frame may survive.
+12. Optional indirect follow-up proof
+If direct instancing is implemented and an indirect phase is proposed, first measure direct-instanced command recording.
+Only proceed if the remaining record overhead is large enough to justify the extra indirect-buffer/update/material complexity.
+Instrumentation / benchmark requirements
+Before changing the renderer, capture a fresh current-HEAD baseline on the same machine/build configuration used for the post-change run.
+The old PR #126 numbers remain useful historical context but are not an adequate current baseline after later mob-lighting, atmosphere and texture changes.
+Record at minimum:
+```
+mob count
+part-instance count per pass
+direct draw-call count per pass + total
+texture descriptor binds per pass + total
+instance bytes written/flushed per frame
+MobPrepare CPU avg/p95
+command-record CPU avg/p95
+GpuPass::Mobs avg/p95
+GpuPass::MobShadow0-2 avg/p95 / total
+validation enabled + validation error count
+```
+Use at least these scenes:
+current mixed 48-mob fixture;
+48 sheep, all camera/cascade-visible (worst current articulation count);
+a realistic mixed-visibility scene where camera and cascade masks differ;
+if the population cap is raised as part of the motivating work, one larger target such as 96/128/256 mobs.
+For CPU submission measurements, report a normal Release run without validation as the primary shipping-relevant metric and a validation-enabled run separately. Validation can magnify per-command overhead and is useful for stress testing, but should not be the only performance number.
+Validation / acceptance criteria
+Functional
+All passive mob species render correctly in the opaque HDR pass.
+Mob alpha cutout and mipmapped texture behavior are unchanged.
+Local skylight/RGB entity lighting is unchanged.
+Camera culling remains correct.
+Shadow-cascade culling remains independent from camera visibility.
+Off-camera mobs that intersect a shadow cascade can still cast shadows.
+Sheep base/wool/undercoat layering remains visually correct.
+Resource-pack reload behavior remains failure-atomic and unaffected by batching.
+Submission invariants
+The steady-state mob path no longer emits one vkCmdDraw(..., instanceCount=1) per visible mob part.
+Every non-empty batch uses instanceCount > 0 and represents all visible instances of one compatible static part/material range for that pass.
+Per-pass instance ranges are contiguous and remain within the mapped buffer capacity.
+Sum of batch instance counts exactly equals the expected visible part-instance count per pass.
+No pass consumes instances belonging to another frame slot or another visibility mask.
+visibleCount() semantics remain camera-visible mob count.
+Draw-count targets with current models
+For fixtures where all relevant mobs are visible in all passes:
+48 sheep: <=18 draws/pass, <=72 draws total across color + 3 cascades.
+Existing 48-mob mixed fixture: <=42 draws/pass, <=168 draws total across color + 3 cascades.
+Draw count scales primarily with the number of populated static part/material batches, not mobCount × partCount.
+Texture descriptor binds are reduced to a small bounded number per pass (currently at most the relevant texture runs / six texture images), not repeated per mob.
+CPU / memory
+No steady-state per-frame heap allocation is introduced in MobRenderer::prepare() or record().
+mobPartTransform() is not naively recomputed once per render pass for the same mob part; compute once and scatter/copy where practical.
+Additional pass-local instance upload memory is bounded and documented.
+If renderer/entity capacity is increased beyond 48, buffer sizing/growth is explicit and safe for frames in flight.
+Performance
+Capture same-machine current-HEAD vs batched A/B data.
+CPU command-record time improves materially in the isolated 48-mob benchmark; target a large reduction consistent with the ~12x+ reduction in mob draw API calls, and investigate if mean/p95 improve by less than ~30%.
+MobPrepare CPU time does not materially regress from extra batching bookkeeping; investigate repeatable >10% regressions unless absolute cost remains negligible and the total frame result is clearly better.
+GPU mob + shadow time does not materially regress; because the geometry/fragment workload is unchanged, investigate repeatable >5% changes beyond timestamp noise.
+Vulkan validation and synchronization validation report no new errors.
+Regression suite
+Extend test_mob_render with explicit batch/draw accounting.
+Add mixed pass-visibility coverage.
+Keep mob texture/mip/lighting/animation tests green.
+Full CTest suite passes with no new failures beyond any explicitly documented pre-existing baseline failure.
+Sequencing / dependencies
+This optimization is most valuable when one of the following becomes true:
+kMaxMobCount is raised materially above 48;
+hostile mobs are introduced with the same articulated static-part model;
+dropped/item entities share the same renderer pattern;
+more complex mob models increase part count;
+profiling shows mob command recording is visible in shipping frame time.
+It does not need to wait for a generic GPU-driven renderer. The current mob representation is already close to an efficient direct-instancing solution.
+If future entity work is imminent, implement the batch representation in a reusable way at the same time rather than duplicating the same per-part draw architecture for each new entity class.
+Out of scope for the first implementation
+The direct-instancing fix does not require:
+GPU-driven frustum culling;
+compute-generated visibility;
+bindless textures / descriptor indexing;
+mesh shaders;
+skeletal animation;
+a generic ECS renderer rewrite;
+copying the chunk arena allocator architecture;
+indirect drawing if direct instancing already removes the CPU bottleneck.
+Those can be justified separately with profiling.
+Non-solutions
+Do not consider the following sufficient fixes:
+only raising kMaxParts / kMaxMobCount while keeping one draw per part instance;
+hiding the CPU cost by benchmarking only GPU timestamps;
+batching only the color pass while leaving three shadow cascades on the old path;
+culling shadow casters with the camera visibility bit;
+issuing one indirect command per existing one-instance draw without addressing the underlying batch structure;
+moving all articulation to duplicated per-pass CPU transform evaluation;
+merging incompatible parts solely because they use the same texture or vertex count.
+The required fix is to make Vulkan submission scale with the small number of static mob part/material batches rather than with every individual mob-part instance.
+Activity
+gkehren
+added 5 commits that reference this issue on Sep 10, 2026
+test(mobs): record real vkCmdDraw stream and harden frame-slot isolation
+...
+fb7cf2a
+refactor(entities): make the 32-parts-per-mob renderer budget explicit
+...
+d71d8d1
+docs(benchmarks): multi-run GPU data and corrected scaling wording
+...
+6a1483a
+test(mobs): verify bound instance-buffer offsets per render pass
+...
+9190051
+docs(mobs): qualify GPU workload claims for instanced batching
+...
+8a3caa6
+gkehren
+closed this as completedin #176on Sep 10, 2026
+Sign up for free to join this conversation on GitHub. Already have an account? Sign in to comment
+Metadata
+Metadata
+Assignees
+No one assigned
+Labels
+No labels
+No labels
+Type
+No type
+Projects
+No projects
+Milestone
+No milestone
+Relationships
+None yet
+Development
+No branches or pull requests
+Issue actions
+Open in GitHub Copilot app
+You can’t perform that action at this time.

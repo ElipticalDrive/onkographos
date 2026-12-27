@@ -1,0 +1,189 @@
+Hardware Abstraction Layer. Contribute to EdgeFirstAI/hal development by creating an account on GitHub.
+
+Jetson/CUDA zero-copy: PBO stride parity + convert→cuda_map output path for TensorRT by sebastient · Pull Request #91 · EdgeFirstAI/hal · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+sebastient
+commented
+Jun 4, 2026
+Copy link
+Copy Markdown
+Contributor
+Summary
+Wires up and verifies the zero-copy convert() output path for CUDA/TensorRT clients (the Jetson Orin flow), and brings PBO-backed tensors to stride parity with DMA so a CPU producer can feed them correctly.
+The supported Jetson inference flow is: CPU JPEG decode → mmap'd PBO → convert() → cuda_map() → CUDA/TensorRT. There is no /dev/dma_heap on Orin, so semi-planar YUV sources have no GPU convert path — convert() runs on the CPU (colorimetry-correct) and writes into the CUDA-registered output PBO, which is cuda_map'd and bound to TensorRT via setInputTensorAddress. The zero-copy is the output to the inference engine.
+Changes
+PBO stride parity (crates/tensor/src/pbo.rs, lib.rs): PboMap gains a byte_size_override (mirrors DmaMap) so a strided PBO maps over its full padded GL allocation — a CPU JPEG decoder and a strided convert read/write all rows instead of losing everything past row 0.
+GL PBO source stride (gl/processor/mod.rs): draw_src_texture_from_pbo honors GL_UNPACK_ROW_LENGTH, matching the non-PBO path — a 64-byte-aligned PBO source no longer shears on upload.
+Device-pointer coverage (crates/image, crates/capi/tests): per-native-format tests jpeg_{nv12,nv16,nv24,grey}_convert_cuda_devptr — decode JPEG → native NV12/NV16/NV24/GREY (JFIF-tagged) → convert → Rgb F32 PBO → cuda_map → cudaMemcpy(D2H) → bit-compare vs CPU reference; asserts 256-byte alignment for TensorRT. Plus a C-API cuda_devptr_roundtrip exercising hal_tensor_cuda_map→hal_tensor_cuda_device_ptr→hal_tensor_cuda_unmap. All skip cleanly without libcudart (default make test unaffected).
+PC CUDA enablement (Makefile): make test-cuda runs the device-ptr tests, pointing the HAL's libcudart dlopen at a venv-installed runtime (pip install nvidia-cuda-runtime-cu12) on dev PCs; uses system CUDA on Jetson.
+Docs (ARCHITECTURE.md, TESTING.md): the convert→cuda_map→setInputTensorAddress→enqueueV3 integration contract (lifetime, stream sync, 256-byte alignment, tight NCHW/NHWC output), the Jetson CPU-convert-into-PBO flow, and the test/run guide. The cudaImportExternalMemory dma-buf import is marked experimental / unsupported on Tegra.
+Verification
+GTX 1080 (CUDA runtime via pip): all 6 image CUDA tests max_err=0, device ptr 256-aligned; C-API cuda_devptr_roundtrip passes; 309 image lib tests green.
+Jetson Orin (CUDA 12.6): all 6 CUDA tests pass — JPEG NV12/NV16/NV24/GREY max_err=0 (CPU-into-PBO is bit-exact), GL→CUDA PBO interop works on Tegra.
+clippy -D warnings clean on default + dma_test_formats.
+Notes
+The full TensorRT enqueueV3 end-to-end lives in the profiler (separate repo), so HAL tests stay at CUDA-kernel/device-pointer correctness (cudaMemcpy readback).
+Built on the colorimetry work (PR Colorimetry: 4-axis per-source color handling (in-shader GL, CPU, G2D) #88, now merged); rebased onto current main.
+sebastient
+added 4 commits
+June 4, 2026 11:30
+feat(tensor,image): PBO stride parity + verify convert→cuda_map zero-…
+…
+5154e94
+```
+…copy on CUDA
+
+Wire up the Jetson zero-copy output path (CPU JPEG decode → mmap'd PBO →
+convert() → cuda_map() → CUDA/TensorRT) by bringing PBO tensors to stride
+parity with DMA, and make the device-pointer path runnable + verified on
+CUDA-enabled hosts.
+
+tensor:
+- PboMap gains a `byte_size_override` (mirrors DmaMap): Tensor::map() now maps a
+  strided PBO over its full padded GL allocation via `map_with_byte_size`, so a
+  CPU producer (JPEG decoder) and a strided convert source can iterate rows by
+  `effective_row_stride()` instead of stopping after `shape.product()` and
+  losing every byte past row 0.
+
+image (gl):
+- `draw_src_texture_from_pbo` honors a padded source row stride
+  (`GL_UNPACK_ROW_LENGTH`), matching the non-PBO `draw_src_texture` path; a
+  64-byte-aligned PBO source no longer shears on upload.
+
+build:
+- `make test-cuda` runs the convert→cuda_map→cudaMemcpy device-pointer tests,
+  pointing the HAL's libcudart dlopen at a venv-installed CUDA runtime
+  (`pip install nvidia-cuda-runtime-cu12`) on dev PCs; uses the system libcudart
+  on Jetson. Optional; not part of `make test`.
+
+Verified: the existing `convert_f32_pbo_cuda_map_{numeric,roundtrip}` tests now
+RUN and PASS on the GTX 1080 (max_err=0, device_ptr 256-byte aligned) AND on
+NVIDIA Tegra Orin (max_err=2.4e-4) — GL→CUDA PBO interop works on Tegra and the
+device pointer is TensorRT-ready. Full image lib suite green (309 tests) with
+CUDA enabled; clippy clean (default + dma_test_formats).
+
+Signed-off-by: Sébastien Taylor <sebastien@au-zone.com>
+```
+test(image): JPEG→NV12/NV16/NV24/GREY → convert → cuda_map device-ptr…
+…
+0c24790
+```
+… coverage
+
+Adds per-native-format device-pointer correctness tests for the Jetson
+zero-copy output flow: decode a JPEG into its native format (NV12/NV16/NV24/
+GREY, JFIF/BT.601-full tagged) → convert() → Rgb F32 PBO output → cuda_map() →
+cudaMemcpy(D2H) → bit-compare against a CPU convert() reference. Asserts the
+decoder tags JFIF colorimetry and the device pointer is 256-byte aligned for
+TensorRT. Stride-aware comparison (device buffer carries the PBO row pitch).
+
+On a Jetson the NV source has no GPU path (no /dev/dma_heap), so convert() runs
+on the CPU and writes into the CUDA-registered output PBO — these tests exercise
+exactly that CPU→PBO→CUDA hand-off for every format the JPEG decoder emits.
+
+`make test-cuda` filter broadened to `cuda` so it picks up these alongside the
+existing convert_f32_pbo_cuda_map_{numeric,roundtrip}.
+
+Verified: 6/6 CUDA tests pass on GTX 1080 (max_err=0) AND Tegra Orin (JPEG
+paths max_err=0 — CPU-into-PBO is bit-exact; synthetic GL-render path 2.4e-4).
+
+Signed-off-by: Sébastien Taylor <sebastien@au-zone.com>
+```
+test(capi): C-API CUDA device-pointer roundtrip (convert→cuda_map→dev…
+…
+81732be
+```
+…ice_ptr)
+
+Adds test_cuda_devptr_roundtrip to the C suite: build a GPU PBO destination via
+hal_image_processor_create_image, convert into it, then exercise the real
+device-pointer FFI — hal_tensor_cuda_map → hal_tensor_cuda_device_ptr →
+hal_tensor_cuda_unmap — asserting a non-null [H,W,3] f32 buffer that is
+256-byte aligned for TensorRT. Complements the existing null/fallback test
+(cuda_availability_and_fallback) with the real zero-copy path a C/TensorRT
+client uses. Skips cleanly when CUDA/GL/PBO is unavailable (so default
+`make test` is unaffected; run under `make test-cuda`'s LD_LIBRARY_PATH).
+
+Verified: passes on GTX 1080 (72 passed / 0 failed with libcudart present).
+Signed-off-by: Sébastien Taylor <sebastien@au-zone.com>
+```
+docs: CUDA→TensorRT integration contract + device-ptr test/run guide
+…
+3a0cc5a
+```
+ARCHITECTURE.md (image): new "CUDA → TensorRT integration contract" subsection —
+the convert→cuda_map→setInputTensorAddress→enqueueV3 recipe, lifetime + stream
+sync rules, 256-byte alignment, tight NCHW/NHWC output. Documents the Jetson
+flow (no /dev/dma_heap → CPU convert into the CUDA-registered output PBO; NV12/
+NV16/NV24/GREY all flow) and marks the cudaImportExternalMemory dma-buf path
+experimental / not supported on Tegra.
+
+TESTING.md: device-pointer correctness test table + how to enable CUDA on a dev
+PC (pip nvidia-cuda-runtime-cu12 into venv + `make test-cuda`); refreshed the
+on-target validation table with the verified GTX 1080 + Orin device-ptr results.
+
+Signed-off-by: Sébastien Taylor <sebastien@au-zone.com>
+```
+github-actions
+Bot
+commented
+Jun 4, 2026
+Copy link
+Copy Markdown
+Test Results (x86_64)
+184 tests ±0 165 ✅ ±0 2m 21s ⏱️ + 1m 0s
+1 suites ±0 19 💤 ±0
+1 files ±0 0 ❌ ±0
+Results for commit 3a0cc5a. ± Comparison against base commit cf27947.
+github-actions
+Bot
+commented
+Jun 4, 2026
+Copy link
+Copy Markdown
+Test Results (aarch64)
+1 399 tests +4 1 380 ✅ +4 40s ⏱️ -4s
+2 suites ±0 19 💤 ±0
+2 files ±0 0 ❌ ±0
+Results for commit 3a0cc5a. ± Comparison against base commit cf27947.
+sonarqubecloud
+Bot
+commented
+Jun 4, 2026
+Copy link
+Copy Markdown
+Quality Gate failed
+Failed conditions
+32.5% Coverage on New Code (required ≥ 50%)
+See analysis details on SonarQube Cloud
+Hide details
+View details
+sebastient
+merged commit d5116c8
+into
+main
+Jun 4, 2026
+15 of 16 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+sebastient
+deleted the
+feature/jetson-cuda-dma
+branch
+June 4, 2026 18:46
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

@@ -1,0 +1,135 @@
+--- v004.md
++++ v005.md
+@@ -36,5 +36,5 @@
+ 3. **Partition Space:** Divide the contracted cubic space evenly into blocks. For each block $j$, identify the subset of Gaussians $G_{K_j}$ contained within the block bounds $[b_{j,\min}, b_{j,\max}]$ in the contracted space [S1].
+ 4. **Handle Empty Blocks:** If a block $j$ has too few Gaussians ($K_j$ below a threshold), enlarge its bounds $b_{j,\min}$ and $b_{j,\max}$ until the threshold is met. This adjustment is used only for data assignment to ensure sufficient training data, not for filtering final Gaussians [S1].
+-5. **Assign Training Data:** For each block $j$ and image pose $\tau_i$, determine if the image should be used for training block $j$ using two criteria combined via sum:
++5. **Assign Training Data:** For each block $j$ and image pose $\tau_i$, determine if the image should be used for training block $j$ using two criteria combined via sum: [S1].
+    - **Visibility Criterion ($B_1$):** Calculate the SSIM loss between the image rendered by the global prior $I_{G_K}(\tau_i)$ and the image rendered by the block's contribution $I_{G_K \setminus G_{K_j}}(\tau_i)$. If $L_{\text{SSIM}}(I_{G_K}(\tau_i), I_{G_K \setminus G_{K_j}}(\tau_i)) > \epsilon$, then $B_1(\tau_i, G_{K_j}) = 1$, else $0$ [S1].
+    - **Spatial Criterion ($B_2$):** Check if the camera pose position $\hat{p}_{\tau_i}$ (in world coordinates, contracted) falls within the block bounds:
+@@ -47,5 +47,5 @@
+      $$
+      [S1].
+-   - **Final Assignment:** $B(\tau_i, G_{K_j}) = B_1(\tau_i, G_{K_j}) + B_2(\tau_i, G_{K_j})$ [S1]. If $B(\tau_i, G_{K_j}) > 0$, the image is assigned to block $j$ [S1].
++   - **Final Assignment:** The final assignment is the sum $B(\tau_i, G_{K_j}) = B_1(\tau_i, G_{K_j}) + B_2(\tau_i, G_{K_j})$ [S1]. If $B(\tau_i, G_{K_j}) > 0$, the image is assigned to block $j$ [S1].
+ 6. **Parallel Finetuning:** Train each block $j$ in parallel. Initialize the block's Gaussians with the corresponding subset $G_{K_j}$ from the global prior. Train in the original uncontracted space using the assigned images. The loss is the weighted sum of L1 and SSIM losses [S1].
+ 7. **Post-processing:** After training, filter the finetuned Gaussians of block $j$ to keep only those physically located within the block's original spatial bounds (in uncontracted space). Concatenate all filtered blocks to form the final dense model [S1].
+@@ -70,11 +70,4 @@
+         self.sh_features = sh_features
+ 
+-class Block:
+-    def __init__(self, min_b, max_b, world_min, world_max):
+-        self.min = list(min_b)
+-        self.max = list(max_b)
+-        self.world_min = list(world_min)
+-        self.world_max = list(world_max)
+-
+ def contract_position(p_hat):
+     """Contract normalized position p_hat in [-1, 1]^3 to [-1, 1]^3."""
+@@ -82,17 +75,21 @@
+     if norm_inf <= 1.0:
+         return p_hat
+-    return [(2.0 - 1.0 / norm_inf) * (v / norm_inf) for v in p_hat]
++    scale = 2.0 - 1.0 / norm_inf
++    return [scale * (v / norm_inf) for v in p_hat]
+ 
+ def is_in_bounds(pos, min_b, max_b):
+     return all(min_b[d] <= pos[d] < max_b[d] for d in range(3))
+-
+-def compute_ssim_loss(img1, img2):
+-    # Compute SSIM loss between two images [G]
+-    return 0.0
+ 
+ def citygs_training_pipeline(images, poses, initial_points, epsilon, threshold, rates):
+     # Step 1: Generate Global Prior
+     # Train COLMAP points with all observations for 30,000 iterations [S1]
+-    global_gaussians = train_3dgs(initial_points, images, poses, iterations=30000)
++    # Standard 3DGS densification/pruning is applied during training [G]
++    global_gaussians = [Gaussian(p, 0.5, [1.0]*3, [0,0,0,1], [0]*48) for p in initial_points]
++    for _ in range(30000):
++        for img, pose in zip(images, poses):
++            rendered = render_gaussians(global_gaussians, pose)
++            loss = compute_rendering_loss(rendered, img)
++            update_gaussians(global_gaussians, loss)
++        global_gaussians = densify_and_prune_gaussians(global_gaussians)
+ 
+     # Step 2: Contract Global Prior
+@@ -125,6 +122,6 @@
+         for i, (img, pose) in enumerate(zip(images, poses)):
+             # Step 5: Assign Training Data
+-            img_global = render(global_gaussians, pose)
+-            img_block_contrib = render(g_kj, pose)
++            img_global = render_gaussians(global_gaussians, pose)
++            img_block_contrib = render_gaussians(g_kj, pose)
+             ssim_loss = compute_ssim_loss(img_global, img_block_contrib)
+             b1 = 1 if ssim_loss > epsilon else 0
+@@ -144,5 +141,5 @@
+         block_gaussians = [Gaussian(g.position, g.opacity, g.cov_scale, g.cov_rot, g.sh_features) for g in g_kj]
+         # Train in original uncontracted space using assigned images [S1]
+-        block_gaussians = finetune(block_gaussians, assigned_images, loss='l1+ssim')
++        block_gaussians = finetune(block_gaussians, assigned_images)
+ 
+         # Step 7: Post-processing
+@@ -160,14 +157,19 @@
+     return lod_levels
+ 
+-# Helper functions following standard 3DGS or source specifications [S1]
+-def train_3dgs(points, images, poses, iterations):
+-    # Standard 3DGS training loop with densification/pruning [S1]
+-    gaussians = [Gaussian(p, 0.5, [1.0]*3, [0,0,0,1], [0]*48) for p in points]
+-    for _ in range(iterations):
+-        for img, pose in zip(images, poses):
+-            rendered = render(gaussians, pose)
+-            loss = compute_loss(rendered, img)
+-            update_gaussians(gaussians, loss)
+-        gaussians = densify_and_prune(gaussians)
++def render_gaussians(gaussians, pose):
++    # Project, splat, sort, alpha blend [S1]
++    # Implementation details follow standard 3DGS rendering [G]
++    return []
++
++def compute_rendering_loss(rendered, img):
++    # Standard 3DGS loss computation [S1]
++    return 0.0
++
++def update_gaussians(gaussians, loss):
++    # Gradient update step [G]
++    pass
++
++def densify_and_prune_gaussians(gaussians):
++    # Standard 3DGS densification/pruning [S1]
+     return gaussians
+ 
+@@ -178,13 +180,8 @@
+     return []
+ 
+-def render(gaussians, pose):
+-    # Project, splat, sort, alpha blend [S1]
+-    # Implementation details follow standard 3DGS rendering [G]
+-    return []
+-
+-def finetune(gaussians, images, loss):
+-    # Gradient descent with L1+SSIM loss [S1]
++def finetune(gaussians, images):
++    # Weighted sum of L1 and SSIM loss [S1]
+     for img in images:
+-        rendered = render(gaussians, img.pose)
++        rendered = render_gaussians(gaussians, img.pose)
+         l1 = compute_l1(rendered, img)
+         ssim = compute_ssim(rendered, img)
+@@ -197,12 +194,7 @@
+     return []
+ 
+-def compute_loss(rendered, img):
+-    return 0.0
+-
+-def update_gaussians(gaussians, loss):
+-    pass
+-
+-def densify_and_prune(gaussians):
+-    return gaussians
++def compute_ssim_loss(img1, img2):
++    # Compute SSIM loss between two images [G]
++    return 0.0
+ 
+ def compute_l1(rendered, img):

@@ -1,0 +1,1741 @@
+VUDA: Enabling Controlled Spatial Sharing of
+Graphics and Compute on NVIDIA GPUs
+Bin Xu, Pengfei Hu, Jinyu Gu*, and Haibo Chen
+Shanghai Jiao Tong University
+Shanghai, China
+arXiv:2605.01352v2 [cs.OS] 26 Sep 2026
+Abstract
+(a) Software
+Graphics and compute increasingly share a single GPU in
+embodied AI simulators, AI-enabled games, and VR systems.
+Running these workloads concurrently can improve utilization, but contention can also compromise rendering and inference latency. Effective sharing therefore requires control
+over both concurrency and resource allocation. Native CUDA
+and Vulkan runtimes complicate this task: they place work
+in separate scheduling domains, while compute-oriented
+resource controls do not govern the graphics pipeline.
+We present VUDA, a system that enables controlled spatial sharing of native CUDA compute and Vulkan graphics
+on NVIDIA GPUs. An analysis of GPU scheduling, address
+translation, and workload dispatch reveals how to coordinate the two execution stacks without replacing either one.
+VUDA redirects CUDA channels into Vulkan’s scheduling
+domain while preserving the runtimes’ separate data address spaces. It then uses GPU front-end controls to partition execution resources between the graphics and compute
+pipelines, with allocations adjustable at runtime. Together,
+these mechanisms let applications control resource sharing
+without modifying GPU drivers or rewriting kernels and
+shaders.
+We evaluate VUDA across four application scenarios on
+three NVIDIA GPU platforms, covering throughput and latency objectives for graphics, compute, or both. In embodied
+AI simulation, enabling concurrency improves throughput
+by up to 1.62× over the same asynchronous pipeline under
+default time sharing. In driving perception, partitioned coexecution reduces the measured inference-budget miss rate
+from 80.1% to zero while sustaining 60-FPS rendering.
+1
+(b) Hardware
+GPU
+Application
+Vulkan (graphics)
+CUDA (compute)
+GPU kernel driver
+CUDA TSG
+channel channel
+channel channel
+3
+graphics
+distributor
+per SM
+round-robin
+timeline
+GPU:
+2
+screen tile primitive
+compute
+distributor
+Vulkan TSG
+Runlist
+Front end
+1 thread block
+graphics compute graphics
+per GPC
+Execution engine
+GPC 1
+GPC 2
+raster unit
+raster unit
+raster unit
+SM
+SM
+SM
+SM
+GPC 3
+SM
+SM
+Figure 1. Challenges in graphics–compute sharing: (a) separate TSGs serialize execution; (b) compute dispatches to SMs,
+while graphics distributes work across GPCs.
+with image rendering [25, 51, 55, 63]. Neural rendering [5, 26, 56, 64], on-device AI assistants [28, 35, 62], and
+in-vehicle systems [24, 30, 32] mix the two as well.
+These graphics–compute pairs carry different performance
+objectives: some applications prioritize end-to-end throughput, which depends on both sides, whereas others require
+one or both sides to meet explicit service-level objectives
+(SLOs), such as a frame deadline or an inference latency
+bound. The system problem is to run graphics and compute
+concurrently, subject to their dependencies, at high GPU
+utilization while meeting these objectives.
+GPU sharing has been extensively studied for compute
+workloads, with partitioning [1, 23] and scheduling [13, 54,
+69] mechanisms that do not directly control native graphics.
+Most existing graphics–compute approaches either support
+only time sharing [65] or do not support the widely used rasterization pipeline [7]. Even CUDA in Graphics (CiG) [38],
+the closest match to our requirements, lacks fine-grained
+control over resource allocation between graphics and compute [41, 45]. Table 1 summarizes these approaches. Combining native graphics–CUDA concurrency with fine-grained,
+runtime-adjustable resource allocation on real GPUs therefore remains challenging.
+Efficient graphics–compute sharing faces two challenges.
+Software stack. Compute and graphics workloads typically
+use different GPU interfaces, such as CUDA for computation
+and Vulkan, OpenGL, or DirectX for rendering.1 Their runtimes create separate GPU contexts even within the same
+Introduction
+GPUs have traditionally served two largely separate
+domains—graphics rendering and general-purpose
+computation—with individual GPUs typically dedicated to
+one or the other. Increasingly, modern applications require
+a single GPU to support both. AI-enabled games render
+scenes while running models that control NPCs or generate
+game content [3, 12, 21, 53], whether on a local GPU or
+a shared cloud host [7, 66]; VR/XR systems run real-time
+perception tasks beside immersive rendering [6, 14, 49, 67];
+and simulators for embodied AI pair physics simulation
+* Corresponding author: Jinyu Gu (gujinyu@sjtu.edu.cn).
+1 For brevity, we use Vulkan to represent the graphics stack in this paper.
+1
+host process. On the NVIDIA GPUs targeted in this paper,
+the drivers place CUDA and Vulkan command channels in
+separate timeslice groups (TSGs), as shown in Figure 1(a).
+The GPU schedules these groups in round-robin time slices,
+preventing the two workloads from executing concurrently
+on the graphics engine. Moving computation into the graphics execution stack requires either rewriting CUDA kernels
+as Vulkan compute shaders or precompiling CUDA kernels to PTX and launching them through a Vulkan extension [17]. Neither approach directly supports unmodified
+closed-source CUDA libraries [36, 44], nor does it preserve
+the full range of advanced CUDA features [33, 40, 47].
+Hardware architecture. Even when compute and graphics
+can execute concurrently, their resource sharing remains
+difficult to control. For both Vulkan compute shaders and
+PTX kernels launched through the Vulkan extension, the
+GPU’s default simultaneous compute and graphics (SCG)
+mode subjects graphics and compute work to best-effort arbitration over shared SM resources to improve utilization [9].
+Meeting each workload’s performance objectives instead
+requires flexible resource allocation that limits interference.
+Compute and graphics differ in two architectural aspects
+(Figure 1(b)). First, their dispatch paths differ: compute kernels reach SMs via the compute work distributor, whereas
+graphics shaders use the graphics pipeline. Second, their
+dispatch granularities differ at both the workload and hardware levels. Compute work is decomposed into thread blocks,
+whereas graphics work is organized into primitive batches
+for vertex processing and screen regions for pixel processing.
+These units also target different hardware levels: compute
+blocks are dispatched to individual SMs, whereas graphics work is first distributed across graphics processing clusters (GPCs), owing to its dependence on local fixed-function
+units [9, 48]. These differences complicate fine-grained resource allocation across the two pipelines. Many isolation
+mechanisms, such as SM masks [1, 23], act on only one dispatch path and cannot coordinate resource allocation across
+the two pipelines.
+We bridge these software and hardware barriers with two
+mechanisms. First, inspired by MPS’s use of a shared TSG
+for multiple CUDA contexts, we extend this scheduling arrangement across CUDA and Vulkan. We redirect CUDA
+channels into Vulkan’s TSG while preserving separate address spaces, enabling concurrent execution across the two
+native runtimes. Second, we identify a common point of resource control in the GPU front end, before work enters the
+two dispatch paths [48], and uncover an undocumented interface that switches SCG into a spatially partitioned mode. We
+use this interface to partition TPCs (groups of SMs) between
+graphics and compute while preserving each pipeline’s own
+dispatch granularity. We make this allocation adjustable at
+runtime while keeping graphics resources as balanced as
+possible across GPCs.
+This paper presents VUDA (CUDA + Vulkan), a system
+that combines these mechanisms to enable concurrent graphics and compute execution with controllable spatial sharing.
+VUDA preserves the CUDA execution stack and provides
+lightweight partitioning to limit interference between the
+two workloads.
+We evaluate VUDA across embodied AI simulation, driving perception, AI gaming, and VR on three NVIDIA GPU
+platforms. These scenarios cover throughput objectives and
+SLOs for compute, graphics, or both. Redirection alone improves simulation throughput by up to 1.62× over the same
+asynchronous pipeline under default time sharing. Partitioning enables SLO attainment in tested configurations where
+concurrency alone is insufficient. For example, in driving
+perception, VUDA reduces the measured fraction of inferences exceeding their latency budget from 80.1% to zero
+while sustaining 60-FPS rendering.
+This paper makes the following contributions:
+• We demystify the software and hardware mechanisms
+underlying concurrent graphics and compute execution
+on NVIDIA GPUs.
+• We develop a mechanism that enables spatial sharing
+across CUDA and Vulkan runtimes while preserving their
+separate address spaces.
+• We design a lightweight partitioning mechanism that provides performance isolation between graphics and compute workloads.
+• We evaluate VUDA across four application scenarios on
+three GPU platforms, demonstrating higher simulation
+throughput and improved SLO attainment for graphics
+and compute.
+2
+Background and Motivation
+2.1
+Rasterization Pipeline
+We focus on rasterization, the mainstream graphics pipeline;
+standalone ray-tracing dispatches follow the compute path
+on NVIDIA GPUs [34]. Rasterization converts geometry into
+images through vertex processing, primitive assembly and
+clipping, rasterization, fragment processing, and testing and
+blending (Figure 2). Vertex shading computes positions and
+Input
+assembly
+Vertex
+shading
+Primitive
+assembly, clipping
+& culling
+Vulkan command
+Vertex / index data
+Positions +
+attributes
+Visible primitives
+Framebuffer
+Depth/stencil
+tests & blending
+Fragment
+shading
+Rasterization
+Shaded fragments
+Coverage +
+interpolation
+Draw call
+vkCmdDraw(cmd,
+vertexCount,
+1, 0, 0);
+Test
+Color + depth/stencil
+attachments
+Blend
+Visibility +
+compositing
+Programmable (SMs)
+Fixed-function units
+Figure 2. A simplified rasterization pipeline: programmable
+stages run on SMs (blue), while fixed-function stages use
+dedicated hardware (gray).
+2
+Decoded graphics and compute commands feed internal
+scheduling units that distribute work to the GPU’s execution
+resources. These resources form a hierarchy with three levels. At the top level, the GPU consists of graphics processing
+clusters (GPCs). Each GPC contains texture processing clusters (TPCs), which in turn contain streaming multiprocessors
+(SMs) at the lowest level. SMs execute CUDA kernels and
+programmable graphics shaders using registers, arithmetic
+units, shared memory, and L1 cache. Graphics processing
+additionally uses fixed-function units at the TPC and GPC
+levels, including the rasterization engine within each GPC
+shown in Figure 3 [29].
+The runtimes also create GPU contexts that maintain execution state and virtual address spaces. In the default configurations examined here, CUDA and Vulkan bind their compute and graphics channels to separate TSGs, even within
+one host process. Consequently, CUDA kernels and graphics
+shaders execute in separate time slices on the GPU.
+User application
+Vulkan driver
+1 initialize
+GPU kernel driver
+Driver-hardware interface
+Runlist
+Vulkan TSG
+CUDA TSG
+GPU hardware
+Front end
+TSG scheduler
+2
+Configure
+1
+Enqueue work
+Channel
+Ring buffer
+Control pointers
+Channel
+Cmd
+buffers
+Time slicing
+3
+Fetch
+2
+Fetch / decode
+Doorbell
+Other control units
+Channel
+3
+CUDA driver
+...
+PUT / GET
+Notify
+Internal scheduling units
+GPC 0
+TPC
+SM SM
+TPC
+SM SM
+GPC 1
+Raster
+engine
+···
+TPC
+SM SM
+TPC
+SM SM
+Raster
+engine
+Figure 3. GPU submission and execution. Hollow circles
+mark 1 initialization, 2 configuration of the runlist–TSG–
+channel hierarchy, and 3 TSG time slicing. Filled circles
+mark 1 command enqueueing, 2 GPU notification, and
+3 command fetching. Execution resources are organized
+into GPCs, TPCs, and SMs; unit counts are schematic.
+2.3
+Table 1 summarizes existing methods. MPS and CUDA green
+contexts manage CUDA concurrency and resource allocation [31, 43]. SM/TPC masks, as used by libsmctrl, restrict
+thread-block dispatch through kernel launch descriptors;
+disjoint permitted SM sets form spatial partitions [1]. Tally,
+MorphX, and REEF use kernel transformation, slicing, preemption, or software scheduling to manage compute execution [13, 50, 69]. These compute-oriented methods do
+not directly partition resources between native graphics
+and CUDA. Among graphics–compute systems, KRYPTON’s
+evaluated Vulkan path uses time sharing [65]; Combo enables spatial sharing but requires transformed OptiX/CUDA
+rendering [7]; and CRISP studies SM and cache partitioning
+in a simulator rather than providing real-GPU controls [49].
+CUDA in Graphics (CiG) supports co-execution on supported
+platforms, but its public interfaces offer priority hints rather
+than explicit SM/TPC quotas [41, 45]. Graphics-capable MIG
+attributes; fragment shading computes material and lighting effects. Both run on SMs, while fixed-function stages
+use dedicated hardware [20, 29]. A draw call initiates the
+pipeline [19], which manages shader invocations and interstage dependencies. Individual shader stages are not independently submitted and scheduled like CUDA kernels.
+2.2
+Limitations of Existing GPU Sharing Methods
+GPU Submission and Execution
+Figure 3 traces GPU work from submission to execution.
+CUDA streams and Vulkan queues expose different programming interfaces, but their user-mode drivers submit work
+through a common low-level mechanism, the channel. A
+channel maintains a ring buffer of entries referencing GPU
+command buffers, together with control pointers that track
+the production and consumption of these entries.
+During initialization, the user-mode driver requests channels through the GPU kernel driver ( 1 ). The kernel driver binds channels to timeslice groups (TSGs) and records
+runnable TSGs and their channels in a runlist, establishing the scheduling hierarchy visible to the GPU ( 2 ). For
+the graphics/compute engine considered here, the hardware
+scheduler time-slices between TSGs ( 3 ). Runlists, TSGs, and
+channels form a driver–hardware interface: the driver manages their objects and hardware-visible state, while the GPU
+provides the corresponding scheduling and command-fetch
+mechanisms [2].
+To submit work, the user-mode driver writes commands
+into GPU-accessible memory, appends references to the channel’s ring buffer, and advances the producer control pointer
+( 1 ). It then writes to a doorbell to notify the GPU of pending work on that channel ( 2 ). When the channel’s TSG is
+scheduled, the GPU front end fetches and decodes pending
+commands from its member channels ( 3 ), making work
+from multiple channels eligible for concurrent execution [2].
+Native
+Raster.
+G/C
+Sharing
+Real
+GPU
+FG
+control
+Compute-only
+KRYPTON
+Combo
+CRISP
+CiG
+✗
+✓
+✗
+✓
+✓
+—
+Temporal
+Spatial
+Spatial
+Spatial
+✓
+✓
+✓
+✗
+✓
+△
+✗
+△
+✓
+✗
+VUDA
+✓
+Spatial
+✓
+✓
+Method
+Table 1. GPU sharing capabilities. Native Raster.: native
+rasterization support. G: graphics; C: CUDA compute; FG:
+fine-grained. —: no direct G/C sharing support. ✓ yes, ✗ no,
+△ limited to compute workloads or transformed rendering
+(Combo). VUDA lists target capabilities.
+3
+Table 2. VUDA’s programming interface.
+User application
+Vulkan driver
+CUDA driver
+VUDA library
+Shim
+VUDA daemon
+Partitioner
+2
+SCG mode + TPC quota
+3
+Timing reports
+TSG sharing
+4
+TPC quota
+from SLOs
+GPU kernel driver
+1
+5
+Redirect
+Runlist
+Vulkan TSG (shared)
+Vulkan
+channel
+AutoTuner
+SW/HW interface
+Coordinator
+CUDA TSG
+Redirected
+channel
+Named TSG
+registry
+Normal
+channel
+5
+GPU hardware
+Front end / scheduling
+GPC 0
+TPC
+TPC
+GPC 1
+TPC
+...
+TPC
+TPC
+attach(name)
+Other processes
+TPC
+CUDA driver
+VUDA library
+Graphics
+configurations on selected Blackwell products provide hardware isolation, but restrict partitioning to predefined profiles [46]. Our goal is to combine native graphics–CUDA
+spatial coexecution with runtime-adjustable, fine-grained
+resource allocation on real GPUs.
+The VUDA Framework
+3.1
+Design Goals
+reserve(n)
+share(stream) /
+unshare(stream)
+attach(name)
+set_mode(mode)
+set_quota(q)
+set_slo
+(gfx, compute)
+Reserve 𝑛 channels before CUDA context creation.
+Bind a stream to a reserved channel for sharing, or
+return it to an ordinary channel.
+Attach to another process’s named graphics TSG.
+Select INTRA_SM or INTER_SM sharing.
+Request 𝑞 compute TPCs; return the balanced quota.
+Set graphics frame-time and compute latency or
+throughput SLOs for automatic quota tuning.
+Daemon. The daemon has two roles: tuning the partition and
+coordinating sharing across processes. The tuner receives
+timing events from the partitioner ( 3 ) and evaluates them
+against user-specified SLOs: a frame-time target for graphics
+and a latency bound or throughput floor for compute. It
+returns the next quota to the partitioner ( 4 ).
+The coordinator extends sharing across processes ( 5 ). A
+graphics application registers its TSG with the daemon under
+a name. A CUDA application attaches to that name, and the
+shim places its reserved channels into the registered TSG.
+The address-space organization that permits channels from
+different clients to share a TSG is explained in §4.1.
+The submission boundary and resource-control limitations
+described in §2 motivate three goals for VUDA. First, enable spatial sharing between Vulkan graphics and CUDA
+compute workloads while preserving their native execution
+stacks, without modifying the GPU driver or rewriting CUDA
+kernels or Vulkan shaders. Second, provide fine-grained resource allocation between graphics and compute, adjustable
+at runtime to support throughput and SLO objectives. Third,
+support practical integration through interfaces that let applications control sharing and resource allocation using existing
+command-submission abstractions, such as CUDA streams
+and Vulkan queues, within and across processes.
+3.2
+Description
+and graphics (SCG) controls to select intra-SM co-residency,
+where both workloads can occupy the same SMs, or interSM partitioning, where they use separate TPCs. In the latter
+mode, it also sets a compute TPC quota. These settings are
+submitted as GPU control commands ( 2 ) and take effect
+when the GPU processes them. §5.2 explains how the controls coordinate the two dispatch paths, and §5.3 describes
+how requested quotas are aligned to balanced allocations
+across GPCs. The partitioner also collects per-frame and
+per-kernel timings for the tuner.
+Compute
+Figure 4. VUDA architecture and workflow.
+3
+Interface
+3.3
+Programming Interface
+Figure 5 shows an application that combines Vulkan rendering with CUDA inference using the interfaces in Table 2. The
+native version submits both workloads without an intervening wait, yet the GPU time-slices between their TSGs. The
+shaded VUDA calls enable spatial sharing while keeping the
+submission loop unchanged; helpers abbreviate setup and
+frame completion.
+The application initializes Vulkan, then calls reserve(1)
+before CUDA context creation. The shim redirects the reserved channel into the graphics TSG ( 1 in Figure 4). After
+stream creation, share(s) binds the inference stream to
+that channel; unshare(s) can later return it to an ordinary
+channel.
+Next, set_mode(INTER_SM) selects TPC partitioning, and
+set_slo supplies a frame-time target (gfx_slo) and an inference throughput floor (ai_slo) for automatic quota tuning.
+The partitioner applies mode and quota settings through
+GPU control commands ( 2 ), reports timings to the tuner
+( 3 ), and receives updated quotas in return ( 4 ). For manual
+Architecture and Workflow
+VUDA meets these goals by placing selected CUDA channels
+in the graphics runtime’s TSG and controlling the TPC allocation between the concurrently executing workloads. Figure 4
+shows its three components: a shim, a partitioner, and a daemon. The shim and partitioner form one library preloaded
+into the application process; the daemon is a system service
+shared by applications using VUDA on the GPU.
+Shim. The shim intercepts CUDA’s channel-creation calls to
+the driver. It places the channels reserved through VUDA’s
+interface (§3.3) into the graphics runtime’s TSG ( 1 in Figure 4). Each redirected channel retains CUDA’s address space,
+allowing CUDA kernels to execute unchanged. §4 explains
+how the shim establishes this shared scheduling arrangement
+and preserves correct address translation for both workload
+data and shared control state.
+Partitioner. The partitioner controls how graphics and compute divide the GPU’s TPCs. It uses simultaneous compute
+4
+VkQueue q = init_vulkan();
+init_cuda();
+cudaStream_t s;
+cudaStreamCreate(&s);
+// Async submissions still
+// time-slice on the GPU.
+while (running) {
+prepare_frame();
+vkQueueSubmit(q,1,&cmd,f);
+infer<<<g,b,0,s>>>(in,out);
+finish_frame(f,s);
+}
+VkQueue q = init_vulkan();
+reserve(1); init_cuda();
+cudaStream_t s;
+cudaStreamCreate(&s); share(s);
+set_mode(INTER_SM);
+set_slo(gfx_slo, ai_slo);
+while (running) {
+prepare_frame();
+vkQueueSubmit(q,1,&cmd,f);
+infer<<<g,b,0,s>>>(in,out);
+finish_frame(f,s);
+}
+Native CUDA + Vulkan
+With VUDA
+Runlist
+TSG 2
+Channel B
+Channel Instance Block A
+Channel Instance Block B
+Host state
+PDB Table
+Host state
+PDB Table
+PDB ID: 0
+0
+PDB A
+PDB ID: 1
+0
+PDB A
+Other Engine
+PDB
+1
+...
+63
+PDB B
+...
+—
+Other Engine
+PDB
+1
+...
+63
+PDB B
+...
+—
+Page tables B
+Figure 6. GPU submission and address-space organization.
+Channels in one TSG carry matching PDB tables in their
+instance blocks. Each channel’s PDB ID selects its address
+space, allowing channels A and B to use different page tables
+within one TSG.
+allocation, applications can instead request a compute quota
+with set_quota(q).
+For cross-process sharing, the renderer registers its TSG
+under a name, and the inference process calls attach(name)
+before creating its reserved channels. The coordinator then
+connects those channels to the registered TSG ( 5 ). §4 and §5
+detail the channel-sharing and resource-control mechanisms,
+respectively; §6 describes their implementation.
+the same structure supports multiple address spaces: channels from different CUDA clients join the server’s TSG, and
+each client’s page-directory base occupies a distinct entry.
+All channel instance blocks in the TSG carry the same table
+contents, while channels from different clients select different PDB IDs. Thus, one TSG can schedule channels from
+multiple contexts without requiring their workload data to
+share a single address space. VUDA applies this arrangement
+to CUDA and Vulkan.
+Sharing Across Software Boundary
+The shim introduced in §3.2 must place selected CUDA channels in the graphics TSG while preserving the two runtimes’
+data address spaces. This requires correct address translation for both workload data and the internal buffers used to
+process GPU commands. We first explain how one TSG can
+support multiple address spaces, then show how the shim
+handles data-plane and control-plane accesses.
+4.1
+Channel A
+Page tables A
+Figure 5. Native and VUDA application code; shaded lines
+contain added calls.
+4
+TSG 1
+TSG 0
+4.2
+Data Plane and Control Plane
+Putting the channels in one TSG removes the scheduling
+boundary, but it does not by itself preserve correct memory
+access. We distinguish two kinds of access by their source.
+Data-plane accesses are issued by the SMs as they execute
+CUDA kernels and graphics shaders. Control-plane accesses
+are issued by units that process commands and maintain
+execution state, including the GPU front end and command
+macro processors. VUDA handles their address translation
+separately, as illustrated in Figure 7.
+Anatomy: Two Contexts, One TSG
+We investigate the submission structures by intercepting
+the runtimes’ ioctl() calls, inspecting the memory regions
+involved, and comparing the observed layouts with public
+driver and hardware definitions. This analysis reconstructs
+the relationships from the runlist to TSGs, channels, and their
+address-translation state (Figure 6). It reveals that channels
+in the same TSG can use different page tables.
+Each channel has a channel instance block in GPU memory that stores its control and address-translation state. A
+page-directory base (PDB) identifies the root of a GPU page
+table. The instance block records a PDB for other engines,
+such as copy and video engines, and a separate PDB table
+for the graphics/compute engine. This table contains the
+page-directory bases of multiple subcontexts. The channel’s
+subcontext identifier, denoted PDB ID in the figure, selects
+an entry in that table. The hardware can therefore select
+a channel’s address space independently of the TSG that
+determines when the channel is scheduled.
+In the ordinary CUDA and Vulkan configurations we examined, a TSG typically has one populated PDB entry, and
+its channels use PDB ID 0. Our analysis of MPS shows how
+Data plane: redirecting CUDA channels. Either runtime’s
+TSG could appear to be a candidate for hosting both workloads. Our traces show, however, that the Vulkan runtime
+performs extensive graphics-specific initialization. Using its
+existing TSG preserves this initialized graphics state and
+avoids reconstructing it in a CUDA TSG. VUDA therefore
+selects the Vulkan TSG as the host and redirects the reserved
+CUDA compute channels into it.
+VUDA intercepts CUDA’s channel-creation ioctl() calls
+for these reserved channels and changes their TSG binding
+to the selected Vulkan TSG. The CUDA context retains its
+original page tables. Its page-directory base is added at an
+unused index in the host TSG’s PDB tables, and its channels receive the corresponding PDB ID. The tables remain
+consistent across all channels in the combined TSG; Vulkan
+channels retain the PDB IDs for their existing address spaces.
+5
+(a) Data plane
+Vulkan runtime
+(a) Compute
+(b) Control plane
+CUDA runtime
+Vulkan PT
+ioctl hook
+CUDA PT
+Draw call
+SM mask
+Index buffer 0 1 2 0 2 5 ...
+0 = eligible
+Vulkan host TSG
+Vulkan channel
+PDB ID: 0
+CUDA channel
+PDB ID: 63
+PDB Table
+PDBV
+0
+PDB Table
+PDBV
+0
+0 1 0 1
+TMU
+⋯
+⋯
+PDBC
+63
+⋯
+63
+⋯
+Vulkan data
+MMU (PDB ID)
+Own VA
+Low VA
+Vulkan
+Figure 7. VUDA’s software design. (a) Channel redirection
+enables concurrent execution with separate data address
+spaces. (b) Page-table grafting makes shared control buffers
+accessible through both address spaces.
+Tiles
+GPC 1
+GPC 0
+GPC 1
+TPC 2
+SM SM
+TPC
+SM SM
+TPC
+SM SM
+TPC 1
+SM SM
+TPC 3
+SM SM
+GM
+GM
+Clip/cull
+Clip/cull
+Mask-selected TPCs
+G0
+G1
+Primitive
+batches
+TPC 0
+SM SM
+High VA
+CUDA
+G1
+G0
+SR
+GPC 0
+Control buffers
+Append CUDA PDB to all tables
+SM
+CUDA data
+PDBC
+G0
+G1
+PD
+CWD
+CTAs
+Shared
+subtree
+Pixel stage
+Screen-GPC mapping
+Kernel descriptor
+graft PDE
+redirect
+(b) Graphics
+Vertex stage
+Primitive &
+Vertex Attr
+GPC 0
+Raster
+G1
+G0
+GPC 1
+Raster
+GM
+GM
+TPC
+SM SM
+TPC
+SM SM
+Pixels
+Figure 8. Compute and graphics dispatch paths. Launch
+masks constrain compute; graphics distributes primitive
+batches and screen tiles across GPCs. Solid arrows: data
+flow; dashed arrows: scheduling.
+Channels belonging to the same CUDA context select the
+same added entry.
+During execution, the GPU MMU uses the subcontext
+identifier associated with an SM memory request to select
+the appropriate PDB. CUDA kernels therefore continue to
+access their data through CUDA’s page tables, while graphics
+shaders use Vulkan’s page tables. This preserves each workload’s virtual addresses and data mappings while allowing
+the two runtimes to submit work for concurrent execution.
+The change occurs at channel setup and does not require
+translating CUDA kernels into Vulkan compute shaders.
+5
+Partitioning Across Hardware Pipeline
+The shim in §4 enables CUDA–Vulkan concurrency. The partitioner must then control the resource allocation to support
+the performance goals of §3.1, since interference can still
+prevent either workload from meeting its SLO. Compute and
+graphics reach the SMs through different dispatch paths, so
+a mask that restricts compute placement does not directly
+restrict graphics. We explain these paths, introduce spatial
+partitioning through SCG controls, and describe how VUDA
+balances the allocation across GPCs.
+Control plane: mapping shared control buffers. Correct
+SM accesses are necessary but insufficient. We find that some
+control state is shared across the TSG, and accesses to this
+state do not always use the issuing channel’s PDB. A control buffer created by Vulkan can consequently be accessed
+through the CUDA subcontext’s page tables. Redirecting
+channels alone leaves this buffer unmapped in that address
+space and can cause a GPU memory fault.
+The runtimes’ different allocation conventions provide a
+useful opportunity. CUDA uses unified virtual addressing
+(UVA) for host and device allocations [37]. In the configurations we examined, CUDA allocations occupy high virtual
+addresses, while Vulkan’s internal allocator places the relevant control buffers at low addresses. This natural separation
+leaves room for Vulkan’s control state in CUDA’s address
+space without relocating either runtime’s data.
+VUDA exploits this layout by grafting the Vulkan pagedirectory entries (PDEs) covering the control buffers into
+unused entries in CUDA’s page tables (Figure 7(b)). Reusing
+the existing subtrees preserves the buffers’ mappings and
+makes them accessible through either PDB.
+With the shim establishing co-execution, the partitioner
+must control how the workloads share execution resources.
+§5 explains this second mechanism.
+5.1
+Anatomy: Two Roads to the SM
+We inspect the task metadata and command streams produced by CUDA kernel launches and Vulkan queue submissions, and relate our observations to NVIDIA’s published
+patent descriptions [9, 48]. Figure 8 summarizes the resulting
+dispatch model. For graphics, we distinguish vertex processing from pixel processing. These terms denote portions of
+the pipeline that include both shader execution and fixedfunction operations; they do not refer only to the vertex and
+fragment shaders.
+Compute dispatch. The task management unit passes a
+compute task to the compute work distributor (CWD). It
+distributes the task’s cooperative thread arrays (CTAs), or
+thread blocks, to TPCs according to scheduling priority and
+available capacity. It also honors the SM/TPC mask in the
+task descriptor: each CTA may execute only on an allowed
+SM. The descriptor thus specifies the eligible resources, while
+the distributor selects where to place each block within that
+set. Disjoint masks give compute workloads separate execution resources, as used by libsmctrl [1], but do not exclude
+work arriving through the graphics path.
+Graphics dispatch: vertex processing. The primitive distributor (PD) sends batches of graphics primitives to GPCs.
+6
+For a draw using an indexed list of triangles, each group of
+three indices identifies the vertices of a triangle. For example,
+(0, 1, 2) and (2, 3, 0) describe two primitives that share vertices. For 𝑁 primitives spread approximately evenly across
+𝑀 GPCs, each processes roughly 𝑁 /𝑀 primitives, although
+equal counts need not imply equal shader execution time.
+Vertex processing produces the geometry and attributes
+needed by the subsequent pixel-processing path.
+1
+PD
+Vertex
+3
+SR
+Pixel
+Inter-SM SCG
+CWD
+Compute
+Broadcast
+partition masks
+FFU
+TPC
+TPC
+SMs
+SMs
+GM
+Graphics
+(a) Mode
+Intra-SM
+Inter-SM
+(b) Quota balance
+TPC
+SM
+Unbalanced
+SM
+TPC
+TPC
+SMs
+SMs
+coordinate
+Front End (FE)
+2
+TPC masks
+GPC i (× N GPCs)
+Graphics dispatch: pixel processing. The screen router
+(SR) routes primitive data according to its coverage of the
+output image. Each screen region has an assigned GPC that
+handles its pixel processing. For example, a triangle covering
+regions assigned to two different GPCs contributes pixelprocessing work to both. Its destination is determined by
+screen coverage, which can differ from the placement chosen
+earlier for vertex processing. Within a GPC, the GPC manager
+(GM) coordinates work across TPCs and fixed-function units,
+including the rasterization engine. The SMs execute shader
+work as part of this local pipeline.
+Our inspection of the command buffers for the examined
+draws found no equivalent per-draw field for specifying a resource mask to the PD, SR, or GM. The compute descriptor’s
+mask is consumed by a different distributor and does not govern these decisions. Restricting CUDA’s eligible resources
+alone therefore leaves graphics free to use overlapping resources. A graphics–compute partition must coordinate both
+dispatch paths.
+5.2
+SCG control
+mode (a) + quota (b)
+TPC
+TPC
+SMs
+SMs
+Compute
+Same work & total quota
+Time
+Balanced (ours) Time
+GPC 0
+GPC 1
+GPC 2
+Step: +1 graphics TPC / GPC
+Figure 9. SCG mode control and partitioning across GPCs.
+The inset illustrates imbalance from uneven allocation. Blue:
+graphics; red: compute.
+communicates the allocation to the compute and graphics
+dispatch logic. The CWD places compute blocks within the
+compute allocation, while the graphics pipeline dispatches
+shader work within its own allocation. The two paths keep
+their existing work-distribution mechanisms but operate
+under a common resource assignment. This establishes the
+boundary that a compute-only mask cannot provide.
+5.3
+Avoiding Load Imbalance
+Two partitions with the same total graphics allocation can
+have different completion times: the distribution of TPCs
+across GPCs also matters. A partition can reduce a GPC’s
+shading capacity without reducing the graphics work assigned to it.
+This mismatch arises from the locality of graphics processing (§5.1). Once rasterization begins, subsequent shader work
+depends on local pipeline state, so spare graphics capacity in
+other GPCs cannot directly take over. With comparable work
+assigned to each GPC, a GPC left with fewer graphics TPCs
+can therefore delay frame completion even when capacity
+remains available elsewhere (Figure 9).
+VUDA therefore exposes partition levels that transfer one
+TPC per active GPC between workloads at each step. For
+𝑁 GPC active GPCs, the total quota changes by 𝑁 GPC TPCs
+per step. These coordinated changes avoid reducing graphics
+capacity in only a subset of the groups. The range is limited
+by the enabled topology and the requirement to retain at
+least one graphics TPC per active GPC during rendering [48].
+For example, the RTX 4090 configuration in our study
+has 11 active GPCs: two contain five TPCs each, and nine
+contain six, for 64 TPCs in total. A coordinated step therefore
+transfers 11 TPCs. This policy limits imbalance introduced
+by partitioning; it does not assume that primitive complexity
+or screen-space shading cost is uniform for every scene.
+Simultaneous Compute and Graphics
+Our measurements of the default configuration show intraSM SCG: warps from CUDA kernels and graphics shaders
+can reside on the same SMs, consistent with NVIDIA’s patent
+description [9]. The hardware admits work according to available resources and its arbitration rules, using spare capacity
+without providing an explicit split between workloads. The
+capacity available to one workload consequently depends
+on the other’s demand. For latency-sensitive rendering, this
+makes concurrency alone insufficient: increasing compute
+activity can delay shader execution even though both workloads remain runnable.
+An earlier patent describes inter-SM SCG, which assigns
+separate TPCs to the two pipelines [48]. Its allocation unit is
+a TPC, including its constituent SMs. This design provides a
+way to control how much execution capacity each pipeline
+can use while they run concurrently. Figure 9 contrasts the
+two modes.
+Guided by these descriptions, we identify an SCG control
+interface exposed through GPU commands. Our black-box
+tests show that these controls can switch between the two
+modes on the hardware we examined and set a compute TPC
+quota in inter-SM mode. VUDA uses this interface to enable
+partitioning and configure the resource split.
+In this mode, the front end (FE) coordinates TPC ownership before work reaches the separate dispatch paths. It
+6
+Implementation
+VUDA implements channel redirection (§4) in a user-space
+library loaded through LD_PRELOAD. It intercepts the native
+7
+7
+Throughput / solo
+ioctl() calls issued by the CUDA and Vulkan user-mode drivers. The shim uses the driver’s existing object-duplication
+ioctl to obtain a handle to the Vulkan TSG in CUDA’s driver
+client, then redirects CUDA’s subcontext and channel allocations by rewriting their parent handles. It preserves CUDA’s
+virtual-address-space handle and restores the modified input
+arguments before returning. The driver performs the binding
+through its existing allocation path, requiring neither a new
+ioctl interface nor a driver patch. For SCG control (§5), the
+partitioner maintains an internal shadow queue backed by
+a dedicated shadow channel. It submits the undocumented
+GPU control commands for SCG mode selection and compute TPC quotas directly through this channel, leaving the
+application’s CUDA kernels and Vulkan shaders unchanged.
+Evaluation
+Configurations. Baseline time-slices CUDA and Vulkan in
+separate TSGs. Redirect-only joins them in one TSG using
+the default SCG mode (inter-SM on GA100). VUDA-full adds
+inter-SM partitioning with a compute quota 𝑞, measured in
+TPCs. Applications use fixed quotas selected from sweeps;
+microbenchmarks also test runtime changes.
+Microbenchmarks
+Throughput / solo
+Table 3. Evaluated platforms. SM clocks are fixed on
+RTX 4090/A800 and measured on Orin.
+Arch.
+RTX 4090
+A800-SXM4
+Jetson AGX Orin
+Ada
+Ampere
+Ampere
+64 / 11
+54 / 7
+8/2
+Driver
+610.43.02
+610.57.04
+540.4.0
+2100
+1410
+1300.5
+0
+Graphics
+CUDA
+Graphics
+Graphics
+On RTX 4090, we pair a 1080p Vulkan renderer with a continuously running synthetic CUDA workload. Vertex-bound
+and fragment-bound scenes each take approximately 25 ms
+GPU
+0.5
+CUDA
+Quota sensitivity. Figure 11 sweeps 11 compute quotas
+from 1 to 53 TPCs to characterize the hardware mechanism.
+Separate hardware checks observe the requested allocation
+at seven tested quotas in both scenes. With the vertex-bound
+scene, compute throughput rises from 5% to 80% of its solo
+rate, while graphics performance varies non-monotonically.
+The same allocation also produces different results across
+workloads: at 𝑞 = 53, CUDA achieves 80% of its solo rate
+Measurements. Unless stated otherwise, we report medians and min–max ranges across runs. CDFs pool recorded
+samples, with bands spanning per-run CDFs. Each scenario
+specifies its timing boundaries and SLO criteria.
+SM
+(MHz)
+(b) Fragment-bound
+Concurrency and partitioning. Default time sharing preserves 92% of standalone graphics throughput but leaves
+CUDA with only 8% (Figure 10). Redirect-only increases
+CUDA throughput by 4.9× for the vertex-bound scene and
+3.5× for the fragment-bound scene, while graphics throughput falls to 55% and 71%, respectively. Co-residency thus improves compute progress at graphics’ expense. Partitioning
+makes this trade-off adjustable by controlling the allocation
+between the two workloads. Relative to redirect-only, 𝑞 = 8
+raises graphics throughput to 60% and 82% of solo in the
+two scenes, respectively, but reduces CUDA throughput. The
+larger quota, 𝑞 = 46, favors CUDA, which reaches 71% and
+36% of solo, while graphics performance falls further.
+Setup
+TPCs /
+GPCs
+(a) Vertex-bound
+alone, exposing different graphics bottlenecks. Each process measures its standalone rates and then 120 co-running
+frames after six warm-up frames, with five repetitions per
+configuration. Graphics frame rate and completed CUDA kernels/s are measured over the same interval and normalized
+to their respective standalone rates.
+Platforms. We evaluate VUDA on three NVIDIA GPUs (Table 3). All experiments pair native Vulkan graphics with
+CUDA compute on the same GPU under Linux.
+7.2
+Redirect-only
+Partition (𝑞 = 46)
+Figure 10. Scheduling ablation. Throughput is normalized to
+solo; bars and whiskers show medians and min–max across
+five runs.
+We evaluate how redirection enables graphics–compute sharing and how partitioning changes its performance trade-offs.
+Microbenchmarks isolate co-residency, quota sensitivity, and
+runtime reconfiguration (§7.2). Four application scenarios
+then examine aggregate throughput (§7.3), a compute SLO
+(§7.4), a graphics SLO (§7.5), and joint graphics and compute
+SLOs (§7.6). The results show when redirection alone suffices
+and when meeting an application objective also requires an
+appropriate partition.
+7.1
+1
+Baseline
+Partition (𝑞 = 8)
+CUDA
+(b) Fragment-bound
+(a) Vertex-bound
+1
+0.5
+0
+1
+16
+34
+53
+1
+16
+34
+53
+Compute quota 𝑞 (TPCs)
+8
+Figure 11. Throughput versus compute allocation. Medians
+and min–max bands cover five runs. Gray lines show the
+resource shares 𝑞/64 and (64 − 𝑞)/64.
+Requested 𝑞 = 48
+200
+100
+100
+50
+0
+0
+0
+60
+120
+(b) Vertex: mode
+0
+(c) Fragment: quota
+50
+30
+35
+0
+60
+120
+120
+(d) Fragment: mode
+40
+20
+60
+Throughput (ksteps/s)
+GPU frame duration (ms)
+(a) Vertex: quota
+20
+0
+60
+20
+1.56×
+(a) RTX 4090
+12
+1.57×
+(b) A800
+1.53×
+8
+10
+1.43×
+0
+1.51×
+A
+B
+C
+1.40×
+D
+4
+0
+A
+B
+1.62×
+1.62×
+C
+D
+Figure 13. Simulation throughput. Bars show medians;
+whiskers show min–max ranges. Annotations give speedup
+over the asynchronous baseline.
+120
+1.51–1.62× on A800. Peak throughput reaches 22.1 and 10.6
+thousand steps/s, respectively. Gains persist across all four
+scenes, showing that redirection alone can improve aggregate throughput when physics and rendering have independent work to overlap. This experiment measures simulation
+throughput; it does not evaluate the effect of delayed observations on policy learning.
+Measured frame index
+Figure 12. GPU frame-time response to quota changes (8 ↔
+48, left) and SCG-mode changes (𝑞 = 22, right). Dashed lines
+mark requests; shading denotes 𝑞 = 48 or intra-SM mode.
+All frames are shown; vertical scales differ.
+alongside the vertex-bound scene, but only 36% alongside
+the fragment-bound scene. TPC allocation alone therefore
+cannot predict throughput. Across quotas, the median sum of
+normalized rates spans 0.59–0.99 and 0.88–1.01, respectively.
+Partitioning offers flexibility in sharing resources, with a
+workload-dependent cost to aggregate throughput.
+7.4
+Compute SLO: Driving Perception
+On Jetson AGX Orin, we pair SegFormer-B0 trained on
+Cityscapes (1024 × 1024 inputs, TensorRT 10.3) with an offscreen Vulkan renderer paced at 60 Hz. All configurations
+use the same inference engine and three 20-s runs after a 3-s
+warm-up, with the GPU at 1.30 GHz. Inferences run continuously; their latency includes transfers but excludes output
+validation. We compare it against a 33.33-ms budget for 30Hz perception.
+Runtime reconfiguration. Across three runs without contention, the median per-run mean host cost of synchronous
+control is 71 𝜇s. Control commands included in rendering add
+0.64–0.85 𝜇s of GPU time. With CUDA active, the host cost
+rises to 119–130 𝜇s. These measurements reissue unchanged
+settings and quantify control cost. Figure 12 shows four 150frame traces of actual reconfiguration, with requests every 30
+submitted frames. Alternating between 𝑞 = 8 and 𝑞 = 48 produces recurring frame-time plateaus near 29.7 and 40.5 ms
+for the fragment-bound scene. The vertex-bound scene exhibits large fluctuations, reaching 232 ms, and mode changes
+also produce transient spikes. Dynamic control must therefore account for workload-dependent frame-time transients
+despite its low command cost.
+7.3
+VUDA
+Baseline
+Intra-SM
+Meeting the compute SLO. After screening three shader
+loads, we report the intermediate load, where the deadline
+distinguishes the configurations. From seven priority/timeslice settings, we select the best inference performance subject to preserving 60 FPS: higher compute priority and a 16ms compute time slice. VUDA-full uses four of eight TPCs for
+compute, selected from quotas 𝑞 ∈ {4, 5, 6} at the same rendering load. All four configurations sustain 60 FPS in every
+run. Figure 14 shows that baseline and tuned time sharing
+miss the inference budget for 80.1% and 61.6% of samples,
+respectively; redirect-only misses it for every sample. With
+partitioning, all 1,861 measured inferences finish within the
+budget: pooled p99 is 31.07 ms and the maximum is 31.61 ms.
+Thus, redirection and partitioning together meet the compute SLO while preserving the rendering rate.
+Throughput: Embodied AI Simulation
+We evaluate four representative ManiSkill 3.0.1 scenes [55],
+labeled A–D, on RTX 4090 and A800, using PhysX 5.10 and
+SAPIEN 3’s Vulkan renderer [58]. Scenes C/D have heavier
+rendering workloads per environment than A/B. Baseline
+and VUDA use the same seeded random actions and an asynchronous pipeline whose images lag the simulated state by
+one control step. The baseline runs this pipeline with default
+time sharing; VUDA adds redirection without partitioning.
+The comparison isolates the additional benefit of redirection
+within this asynchronous pipeline.
+Load sensitivity. At a lighter 60-Hz rendering load, baseline already meets the budget. Across four shader loads with
+unpaced rendering, 𝑞 = 6 lowers median inference latency
+by 17.6–39.4% while retaining 82.6–95.6% of baseline frame
+rate, but does not keep every inference within 33.33 ms. A
+separate unpaced ablation finds that partitioning without
+redirection leaves median latency near baseline (69.0 ms);
+combining them lowers it to 56.8 ms. The mechanisms are
+complementary, and SLO attainment depends on the rendering demand.
+Throughput gains. Figure 13 reports completed environment steps per second, including visual observations. Redirection raises throughput by 1.40–1.57× on RTX 4090 and
+9
+Redirect-only (100.0%)
+VUDA-full (0.0%)
+1
+33.33 ms
+budget
+0.25
+0
+25
+30
+35
+40
+80
+90
+A800 (16-bit)
+CDF
+0.75
+0.5
+97
+Inference latency (ms)
+Figure 14. Driving-perception latency with 60-Hz rendering.
+CDFs pool three runs; bands show the range of per-run CDFs.
+Legend percentages are misses of the 33.33-ms budget. The
+axis break omits no samples; horizontal scales differ.
+7.5
+100
+(a) Frames (%) ↑
+1.5B
+7B
+100
+0
+40
+7B
+14B
+0
+(c) Prefill (ktok/s)
+20
+10
+1.5B
+7B
+20
+50
+0
+VUDA-full
+(b) P99 (ms) ↓
+20
+50
+0
+40
+0
+8
+1.5B
+7B
+7B
+14B
+4
+7B
+14B
+0
+Figure 15. AI gaming. RTX 4090: pooled GPU-budget attainment and GPU-time p99; A800: median rendered/scheduled
+frames and release-to-completion p99. Prefill bars show medians; whiskers show min–max. Dashed lines mark 16.67 ms.
+Graphics SLO: AI Gaming
+We model AI gaming with a 4K, nine-pass offscreen Vulkan
+renderer paced at 60 Hz and Qwen2.5 inference through
+unmodified llama.cpp. The inference workload continuously
+prefills 2,048-token prompts. RTX 4090 runs 1.5B and 7B
+models with 4-bit quantized weights (Q4_K_M), using four
+and two concurrent inference streams, respectively. A800
+runs 7B and 14B models with 16-bit floating-point weights
+(FP16), using four streams. Each comparison fixes the GPU,
+model weights, and inference settings. We report demanding
+graphics settings where rendering alone consumes 67–78%
+of the 16.67-ms frame budget. Figure 15 compares baseline,
+redirect-only, and VUDA-full with 𝑞 = 8 on RTX 4090 and
+𝑞 = 20 on A800. Quota sweeps select these settings to meet
+the graphics budget while retaining inference throughput.
+uses five 12-s runs after a 1.5-s warm-up, with fixed quotas.
+Latency includes queueing from scheduled release; miss rates
+cover completed jobs. Joint attainment requires at most 1%
+rendering and 5% perception misses in every run; the 5%
+limit was selected after inspecting the data.
+Meeting both SLOs. At nominal load, time sharing misses a
+third of rendering deadlines; redirect-only meets both SLOs
+in all five runs (Figure 16). Under heavy load, their rendering
+miss rates reach 52.1% and 78.1%, respectively, and every
+measured perception job is late. With 𝑞 = 20, VUDA-full
+meets both SLOs: rendering misses are zero and perception
+misses have a median of 2.78% (2.64–3.75% across runs). Median per-run p99 latencies are 8.45 and 18.47 ms, respectively.
+No tested heavy-load setting meets a stricter 1% limit for
+both tasks.
+Protecting graphics. Redirection improves graphics performance on both GPUs, but its p99 remains above the frame
+budget at these loads. Partitioning lowers GPU-time p99 to
+13.44–14.98 ms on RTX 4090 and completion-latency p99 to
+15.32–15.67 ms on A800. Every measured RTX 4090 frame
+stays within the GPU budget, and A800 drops no frames with
+partitioning. Thus, redirection and partitioning together protect graphics at loads where redirection alone is insufficient.
+Choosing the partition. Both SLOs hold at tested quotas
+𝑞 ∈ {8, 12, 16, 20} under nominal load, but only at 𝑞 = 20
+under heavy load (Figure 17). At heavy load, 𝑞 = 16 protects
+rendering but misses every perception deadline; 𝑞 = 22 violates both SLOs. A separate four-point load sweep (two runs
+per point) also finds that 𝑞 = 20 meets both limits across solo
+perception latencies of 4.6–8.1 ms. Partitioning enables joint
+Inference throughput. The graphics benefit has a cost:
+VUDA-full retains 39–64% of baseline prefill throughput
+across these four configurations. This cost depends on rendering demand. In a lighter RTX 4090 experiment, where
+solo rendering uses 45% of the frame budget, redirect-only
+already stays within the GPU budget; partitioning further
+reduces GPU-time p99 below 9 ms while retaining 91–98%
+of baseline prefill throughput.
+Baseline
+Redirect-only
+Late jobs (%)
+7.6
+Redirect-only
+Baseline
+RTX 4090 (4-bit)
+Baseline (80.1%)
+Tuned slice (61.6%)
+Dual SLOs: VR Rendering and Perception
+Our synthetic VR scenario on RTX 4090 combines a 90-Hz
+stereo Vulkan renderer (1440 × 1600 per eye) with a 60-Hz
+CUDA workload representing perception. Rendering has a
+9-ms budget within each 11.11-ms frame interval; perception
+has a 16.67-ms deadline. Solo rendering takes 5.8 ms; nominal
+and heavy perception take 6.4 and 8.1 ms. Each configuration
+100
+10
+1
+0
+Loaded control
+VUDA (𝑞 = 20)
+(a) Rendering
+Nominal
+Heavy
+100
+10
+1
+0
+(b) Perception
+Nominal
+Heavy
+Figure 16. VR deadline misses. Bars show medians; each dot
+is one run. Loaded control retains redirection with partitioning disabled. Dashed lines mark the 1% and 5% limits. The
+vertical scale is linear below 0.1% and logarithmic above.
+10
+Perception
+Late jobs (%)
+Rendering
+100
+10
+1
+0
+(a) Nominal
+100
+10
+1
+on each SM to dispatch blocks, allowing running kernels to
+yield SMs and reclaim capacity through additional kernel
+instances sharing the same work pool. LithOS [8] instead
+atomizes kernels to enable fine-grained TPC reallocation.
+REEF [13] combines reset-based preemption of idempotent
+kernels with dynamic kernel padding for low-latency sharing.
+These approaches control compute kernels; native graphics
+shaders remain coupled to the pipeline and fixed-function
+stages, rather than being exposed as independently schedulable CUDA kernels.
+(b) Heavy
+0
+8 12 16 20 24 28
+36
+12
+16
+Compute quota 𝑞 (TPCs)
+20 22 24
+Figure 17. VR quota sensitivity. Points show medians and
+bands min–max over five runs; vertical shading marks tested
+quotas meeting both SLOs in every run. Dotted lines mark
+the limits. Vertical scaling follows Figure 16; quota ranges
+differ.
+Software scheduling over time. Paella [27] co-designs the
+compiler and runtime to control kernel execution order.
+Orion [54] regulates kernel dispatch according to interference, allowing compatible kernels to overlap. XSched [52]
+exposes preemptible command queues across accelerators,
+while GPREEMPT [11] combines timeslice-based context
+switching with pre-preemption hints. Higher-level systems
+multiplex GPU capacity across jobs and containers [57, 59,
+60, 68]. These policies control ordering and responsiveness
+without spatially partitioning native graphics and compute.
+SLO attainment, but higher loads require more careful quota
+selection.
+8
+Discussion & Limitations
+Our findings motivate more flexible work redistribution
+within the graphics pipeline. Beyond the redistribution between vertex and pixel processing described in §5.1, additional redistribution points or greater decoupling of pipeline
+stages from GPC-local resources could allow work to follow
+available execution capacity. This could enable finer-grained
+partitioning within the graphics pipeline and relax the need
+for balanced per-GPC quotas (§5.3). Such flexibility would incur additional costs for redistributing work and transferring
+pipeline state, presenting a trade-off for hardware designers
+to explore. The current design leaves L2 cache and device
+memory bandwidth shared even with inter-SM partitioning,
+so VUDA cannot eliminate bandwidth contention between
+graphics and compute. Our study is also limited to mainstream NVIDIA GPUs; we have not investigated AMD or
+other GPU platforms.
+9
+Related Work
+9.1
+Sharing among Compute Workloads
+9.2
+Sharing between Compute and Graphics
+PilotFish [66] harvests gaps between cloud-game frames, and
+earlier driver- and hypervisor-level schedulers provide priorities, reservations, or preemption for GPU commands [4,
+15, 16]. Combo [7] achieves spatial sharing on real GPUs using transformed OptiX/CUDA rendering workloads. KRYPTON [65] uses time sharing in its evaluated Vulkan path.
+CRISP [49] studies spatial graphics–compute interference
+in simulation, without a deployable resource-control mechanism for real GPUs. CUDA in Graphics (CiG) [45] supports co-execution on supported platforms and software
+versions. NVIDIA’s NVIGI interface exposes relative-priority
+hints [41], and Vulkan interoperability is specified separately [18]; neither interface exposes an explicit, fine-grained
+graphics–compute resource split. VUDA joins native CUDA
+and Vulkan channels in one TSG with separate data address
+spaces (§4) and runtime-adjustable TPC partitions (§5), without rewriting kernels or shaders.
+Spatial partitioning. GPU sharing has primarily targeted
+compute tenants. CUDA green contexts expose SM partitions through the driver API [31, 39]. MPS [43] supports
+concurrent CUDA processes with resource limits, while MIG
+provides hardware-isolated instances with predefined profiles [42, 46]. Resource-provisioning systems build on these
+facilities to allocate capacity among inference workloads [10,
+22, 61]. libsmctrl [1] exposes launch-descriptor SM masks,
+and Bullet [23] selects preconfigured SM-masked CUDA
+streams to spatially orchestrate prefill and decode. These
+mechanisms do not directly control native graphics placement.
+10
+Conclusion
+This paper demystifies the software and hardware barriers to
+graphics–compute sharing on NVIDIA GPUs and presents
+VUDA to overcome them. VUDA combines channel redirection across CUDA and Vulkan with runtime-adjustable
+TPC partitioning, preserving native execution stacks without
+modifying drivers or rewriting kernels and shaders. Evaluation across four application scenarios on three GPU platforms shows that concurrency improves simulation throughput, while appropriate partitioning enables SLO attainment
+where concurrency alone is insufficient.
+Kernel transformation and execution control. Tally [69]
+combines slicing with persistent thread blocks: worker blocks
+repeatedly fetch logical blocks and check preemption signals between iterations. MorphX [50] uses a micro-scheduler
+11
+References
+and Implementation (OSDI 22). USENIX Association, Carlsbad, CA, 539–
+558. https://www.usenix.org/conference/osdi22/presentation/han
+[14] Muhammad Huzaifa, Rishi Desai, Samuel Grayson, Xutao Jiang, Ying
+Jing, Jae Lee, Fang Lu, Yihan Pang, Joseph Ravichandran, Finn Sinclair, Boyuan Tian, Hengzhi Yuan, Jeffrey Zhang, and Sarita V. Adve.
+2021. ILLIXR: Enabling End-to-End Extended Reality Research. In
+IEEE International Symposium on Workload Characterization (IISWC).
+doi:10.1109/IISWC53511.2021.00014
+[15] Shinpei Kato, Karthik Lakshmanan, Ragunathan Rajkumar, and Yutaka Ishikawa. 2011. TimeGraph: GPU Scheduling for Real-Time
+Multi-Tasking Environments. In Proceedings of the 2011 USENIX Annual Technical Conference, USENIX ATC 2011, Portland, OR, USA, June
+15-17, 2011, Jason Nieh and Carl A. Waldspurger (Eds.). USENIX Association. https://www.usenix.org/conference/usenixatc11/timegraphgpu-scheduling-real-time-multi-tasking-environments
+[16] Shinpei Kato, Michael McThrow, Carlos Maltzahn, and Scott A. Brandt.
+2012. Gdev: First-Class GPU Resource Management in the Operating System. In Proceedings of the 2012 USENIX Annual Technical
+Conference, USENIX ATC 2012, Boston, MA, USA, June 13-15, 2012,
+Gernot Heiser and Wilson C. Hsieh (Eds.). USENIX Association, 401–
+412. https://www.usenix.org/conference/atc12/technical-sessions/
+presentation/kato
+VK_NV_cuda_kernel_launch Exten[17] Khronos Group. 2023.
+sion. https://docs.vulkan.org/refpages/latest/refpages/source/VK_
+NV_cuda_kernel_launch.html. Vulkan API Reference. Accessed:
+2026-03-22.
+[18] Khronos Group. 2026. VK_NV_external_compute_queue Extension. https://registry.khronos.org/vulkan/specs/latest/man/html/VK_
+NV_external_compute_queue.html. Vulkan Registry, extension 557.
+Accessed 2026-09.
+[19] Khronos Group. 2026. Vulkan Reference Pages: vkCmdDraw. https://
+docs.vulkan.org/refpages/latest/refpages/source/vkCmdDraw.html.
+Accessed: 2026-09-07.
+[20] Khronos Group. 2026. Vulkan Specification: Pipelines. https://docs.
+vulkan.org/spec/latest/chapters/pipelines.html. Accessed: 2026-09-07.
+[21] KRAFTON. [n. d.]. KRAFTON AI: Use Cases. https://www.krafton.ai/
+en/use-case/ Accessed 2026-09-06.
+[22] Baolin Li, Tirthak Patel, Siddharth Samsi, Vijay Gadepally, and Devesh
+Tiwari. 2022. MISO: exploiting multi-instance GPU capability on
+multi-tenant GPU clusters. In Proceedings of the 13th Symposium on
+Cloud Computing, SoCC 2022, San Francisco, California, November 7-11,
+2022, Ada Gavrilovska, Deniz Altinbüken, and Carsten Binnig (Eds.).
+ACM, 173–189. doi:10.1145/3542929.3563510
+[23] Zejia Lin, Hongxin Xu, Guanyi Chen, Zhiguang Chen, Yutong Lu,
+and Xianwei Zhang. 2026. Bullet: Boosting GPU Utilization for LLM
+Serving via Dynamic Spatial-Temporal Orchestration. In Proceedings
+of the 31st ACM International Conference on Architectural Support for
+Programming Languages and Operating Systems, Volume 2, ASPLOS
+2026, Pittsburgh, PA, USA, March 22-26, 2026, Benjamin C. Lee, Harry
+Xu, Mark Silberstein, and Bingyao Li (Eds.). ACM, 290–306. doi:10.
+1145/3779212.3790135
+[24] Alessio Masola, Cristian Gabbi, Andrea Castellano, Nicola Capodieci,
+and Paolo Burgio. 2020. Graphic Interfaces in ADAS: From Requirements to Implementation. In 6th EAI International Conference on
+Smart Objects and Technologies for Social Good (GOODTECHS). Association for Computing Machinery, New York, NY, USA, 193–198.
+doi:10.1145/3411170.3411259
+[25] Mayank Mittal, Pascal Roth, James Tigue, Antoine Richard, Octi
+Zhang, Peter Du, Antonio Serrano-Muñoz, Xinjie Yao, René Zurbrügg, Nikita Rudin, Lukasz Wawrzyniak, Milad Rakhsha, Alain Denzler, Eric Heiden, Ales Borovicka, Ossama Ahmed, Iretiayo Akinola,
+Abrar Anwar, Mark T. Carlson, Ji Yuan Feng, Animesh Garg, Renato
+Gasoto, Lionel Gulich, Yijie Guo, M. Gussert, Alex Hansen, Mihir
+[1] Joshua Bakita and James H. Anderson. 2023. Hardware Compute Partitioning on NVIDIA GPUs. In IEEE Real-Time and Embedded Technology
+and Applications Symposium (RTAS). 54–66. doi:10.1109/RTAS58335.
+2023.00012
+[2] Joshua Bakita and James H. Anderson. 2024. Demystifying NVIDIA
+GPU Internals to Enable Reliable GPU Management. In IEEE RealTime and Embedded Technology and Applications Symposium (RTAS).
+https://www.cs.unc.edu/~jbakita/rtas24.pdf
+[3] Andrew Burnes, Seth Schneider, and Jason Paul. 2025. NVIDIA Redefines Game AI With ACE Autonomous Game Characters. NVIDIA
+GeForce News. https://www.nvidia.com/en-us/geforce/news/nvidiaace-autonomous-ai-companions-pubg-naraka-bladepoint/ Published
+January 6, 2025. Accessed 2026-09-05.
+[4] Nicola Capodieci, Roberto Cavicchioli, Marko Bertogna, and Aingara
+Paramakuru. 2018. Deadline-Based Scheduling for GPU with Preemption Support. In 2018 IEEE Real-Time Systems Symposium (RTSS). IEEE,
+119–130. doi:10.1109/RTSS.2018.00021
+[5] Chakravarty R. Alla Chaitanya, Anton S. Kaplanyan, Christoph Schied,
+Marco Salvi, Aaron Lefohn, Derek Nowrouzezahrai, and Timo Aila.
+2017. Interactive Reconstruction of Monte Carlo Image Sequences
+Using a Recurrent Denoising Autoencoder. ACM Transactions on
+Graphics 36, 4, Article 98 (2017), 12 pages. doi:10.1145/3072959.3073601
+[6] Aayush K. Chaudhary, Rakshit Kothari, Manoj Acharya, Shusil Dangi,
+Nitinraj Nair, Reynold Bailey, Christopher Kanan, Gabriel Diaz, and
+Jeff B. Pelz. 2019. RITnet: Real-time Semantic Segmentation of the Eye
+for Gaze Tracking. In IEEE/CVF International Conference on Computer
+Vision Workshop (ICCVW). IEEE, 3698–3702. doi:10.1109/ICCVW.2019.
+00568
+[7] Binghao Chen, Han Zhao, Weihao Cui, Yifu He, Shulai Zhang, Quan
+Chen, Zijun Li, and Minyi Guo. 2023. Maximizing the Utilization
+of GPUs Used by Cloud Gaming through Adaptive Co-location with
+Combo. In ACM Symposium on Cloud Computing (SoCC). 265–280.
+doi:10.1145/3620678.3624660
+[8] Patrick H. Coppock, Brian Zhang, Eliot H. Solomon, Vasilis Kypriotis,
+Leon Yang, Bikash Sharma, Dan Schatzberg, Todd C. Mowry, and
+Dimitrios Skarlatos. 2025. LithOS: An Operating System for Efficient
+Machine Learning on GPUs. In Proceedings of the ACM SIGOPS 31st
+Symposium on Operating Systems Principles (Lotte Hotel World, Seoul,
+Republic of Korea) (SOSP ’25). Association for Computing Machinery,
+New York, NY, USA, 1–17. doi:10.1145/3731569.3764818
+[9] Rajballav Dash, Gregory Palmer, Gentaro Hirota, Lacky Shah, Jack
+Choquette, Emmett Kilgariff, Sriharsha Niverty, Milton Lei, Shirish
+Gadre, Omkar Paranjape, Lei Yang, and Rouslan Dimitrov. 2022. Simultaneous Compute and Graphics Scheduling. U.S. Patent 11,367,160
+B2. Filed Aug. 2, 2018; granted June 21, 2022. Assignee: NVIDIA
+Corporation.
+[10] Aditya Dhakal, Sameer G. Kulkarni, and K. K. Ramakrishnan. 2020.
+GSLICE: controlled spatial sharing of GPUs for a scalable inference
+platform. In SoCC ’20: ACM Symposium on Cloud Computing, Virtual
+Event, USA, October 19-21, 2020, Rodrigo Fonseca, Christina Delimitrou,
+and Beng Chin Ooi (Eds.). ACM, 492–506. doi:10.1145/3419111.3421284
+[11] Ruwen Fan, Tingxu Ren, Minhui Xie, Shiwei Gao, Jiwu Shu, and
+Youyou Lu. 2025. GPREEMPT: GPU Preemptive Scheduling Made
+General and Efficient. In 2025 USENIX Annual Technical Conference
+(USENIX ATC 25). USENIX Association, 263–272. https://www.usenix.
+org/conference/atc25/presentation/fan
+[12] GoodAI. 2024. AI People: Now with Local LLM. https://www.goodai.
+com/ai-people-now-with-local-llm/ Published December 5, 2024.
+Accessed 2026-09-06.
+[13] Mingcong Han, Hanze Zhang, Rong Chen, and Haibo Chen. 2022.
+Microsecond-scale Preemption for Concurrent GPU-accelerated DNN
+Inferences. In 16th USENIX Symposium on Operating Systems Design
+12
+[35] NVIDIA Corporation. 2025. NVIDIA ChatRTX User Guide. https:
+//nvidia.custhelp.com/app/answers/detail/a_id/5542 Updated March
+18, 2025. Accessed 2026-09-06.
+[36] NVIDIA Corporation. 2026. cuBLAS Documentation. https://docs.
+nvidia.com/cuda/cublas/. Accessed: 2026-09-06.
+[37] NVIDIA Corporation. 2026. CUDA C++ Programming Guide. https:
+//docs.nvidia.com/cuda/cuda-c-programming-guide/. Accessed: 202603-22.
+[38] NVIDIA Corporation. 2026. CUDA Driver API: Context Management
+(cuCtxCreate_v4, CUctxCigParam). https://docs.nvidia.com/cuda/
+cuda-driver-api/group__CUDA__CTX.html. CUDA 13. Accessed
+2026-09.
+[39] NVIDIA Corporation. 2026.
+CUDA Driver API: Green Contexts. https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA_
+_GREEN__CONTEXTS.html.
+[40] NVIDIA Corporation. 2026. CUDA Graphs. https://docs.nvidia.
+com/cuda/cuda-programming-guide/04-special-topics/cudagraphs.html. CUDA Programming Guide. Accessed: 2026-09-06.
+[41] NVIDIA Corporation. 2026. GPU Scheduling for AI — In-Game Inferencing SDK Documentation. https://docs.nvidia.com/nvigi-sdk/1.5.0/
+docs/nvigi_core/docs/GpuSchedulingForAI.html. Accessed 2026-09.
+[42] NVIDIA Corporation. 2026. Multi-Instance GPU (MIG). https://docs.
+nvidia.com/datacenter/tesla/mig-user-guide/. Accessed: 2026-03-22.
+[43] NVIDIA Corporation. 2026. Multi-Process Service (MPS). https://docs.
+nvidia.com/deploy/mps/. Accessed: 2026-03-22.
+[44] NVIDIA Corporation. 2026. NVIDIA cuDNN Backend Documentation. https://docs.nvidia.com/deeplearning/cudnn/backend/latest/
+index.html. Accessed: 2026-09-06.
+[45] NVIDIA Corporation. 2026.
+Simultaneous Compute and
+Graphics — TensorRT for RTX Documentation.
+https:
+//docs.nvidia.com/deeplearning/tensorrt-rtx/latest/inferencelibrary/compute-graphics.html. Accessed 2026-09.
+[46] NVIDIA Corporation. 2026. Supported MIG Profiles. https:
+//docs.nvidia.com/datacenter/tesla/mig-user-guide/supported-migprofiles.html. Multi-Instance GPU User Guide. Accessed: 2026-09-06.
+[47] NVIDIA Corporation. 2026. Work Stealing with Cluster Launch
+Control. https://docs.nvidia.com/cuda/cuda-programming-guide/04special-topics/cluster-launch-control.html. CUDA Programming
+Guide. Accessed: 2026-09-06.
+[48] Gregory S. Palmer, Jerome F. Duluk, Jr., Karim Maher Abdalla,
+Jonathon S. Evans, Adam Clark Weitkemper, Lacky Vasant Shah,
+Philip Browning Johnson, and Gentaro Hirota. 2019. System, Method,
+and Computer Program Product for Simultaneous Execution of Compute and Graphics Workloads. U.S. Patent 10,217,183 B2. Filed Dec.
+20, 2013; granted Feb. 26, 2019. Assignee: NVIDIA Corporation.
+[49] Junrui Pan and Timothy G. Rogers. 2024. CRISP: Concurrent Rendering and Compute Simulation Platform for GPUs. In IEEE International Symposium on Workload Characterization (IISWC). doi:10.1109/
+IISWC63097.2024.00011
+[50] Tingxu Ren, Ruwen Fan, Hao Guo, Minhui Xie, Shiwei Gao, Jiwu Shu,
+and Youyou Lu. 2026. Efficient GPU Multitasking with Morphable
+Kernels. In ACM SIGOPS Symposium on Operating Systems Principles
+(SOSP). https://sigops.org/s/conferences/sosp/2026/accepted.html
+Conditionally accepted, subject to shepherd approval.
+[51] Luc Guy Rosenzweig, Brennan Shacklett, Warren Xia, and Kayvon
+Fatahalian. 2024. High-Throughput Batch Rendering for Embodied AI.
+In SIGGRAPH Asia 2024 Conference Papers. Association for Computing
+Machinery, New York, NY, USA, 9 pages. doi:10.1145/3680528.3687629
+[52] Weihang Shen, Mingcong Han, Jialong Liu, Rong Chen, and Haibo
+Chen. 2025. XSched: Preemptive Scheduling for Diverse XPUs. In 19th
+USENIX Symposium on Operating Systems Design and Implementation
+(OSDI 25). USENIX Association, 671–692. https://www.usenix.org/
+conference/osdi25/presentation/shen-weihang
+Kulkarni, Chenran Li, Wei Liu, Viktor Makoviychuk, Grzegorz Malczyk, Hammad Mazhar, Masoud Moghani, Adithyavairavan Murali,
+Michael Noseworthy, Alexander Poddubny, Nathan Ratliff, Welf Rehberg, Clemens Schwarke, Ritvik Singh, James Latham Smith, Bingjie
+Tang, Ruchik Thaker, Matthew Trepte, Karl Van Wyk, Fangzhou
+Yu, Alex Millane, Vikram Ramasamy, Remo Steiner, Sangeeta Subramanian, Clemens Volk, CY Chen, Neel Jawale, Ashwin Varghese
+Kuruttukulam, Michael A. Lin, Ajay Mandlekar, Karsten Patzwaldt,
+John Welsh, Huihua Zhao, Fatima Anes, Jean-Francois Lafleche, Nicolas Moënne-Loccoz, Soowan Park, Rob Stepinski, Dirk Van Gelder,
+Chris Amevor, Jan Carius, Jumyung Chang, Anka He Chen, Pablo
+de Heras Ciechomski, Gilles Daviet, Mohammad Mohajerani, Julia
+von Muralt, Viktor Reutskyy, Michael Sauter, Simon Schirm, Eric L.
+Shi, Pierre Terdiman, Kenny Vilella, Tobias Widmer, Gordon Yeoman,
+Tiffany Chen, Sergey Grizan, Cathy Li, Lotus Li, Connor Smith, Rafael
+Wiltz, Kostas Alexis, Yan Chang, David Chu, Linxi "Jim" Fan, Farbod Farshidian, Ankur Handa, Spencer Huang, Marco Hutter, Yashraj
+Narang, Soha Pouya, Shiwei Sheng, Yuke Zhu, Miles Macklin, Adam
+Moravanszky, Philipp Reist, Yunrong Guo, David Hoeller, and Gavriel
+State. 2025. Isaac Lab: A GPU-Accelerated Simulation Framework for
+Multi-Modal Robot Learning. arXiv preprint arXiv:2511.04831 (2025).
+https://arxiv.org/abs/2511.04831
+[26] Thomas Müller, Fabrice Rousselle, Jan Novák, and Alexander Keller.
+2021. Real-time Neural Radiance Caching for Path Tracing. ACM
+Transactions on Graphics 40, 4, Article 36 (2021), 16 pages. doi:10.1145/
+3450626.3459812
+[27] Kelvin K. W. Ng, Henri Maxime Demoulin, and Vincent Liu. 2023.
+Paella: Low-latency Model Serving with Software-defined GPU Scheduling. In Proceedings of the 29th Symposium on Operating Systems Principles, SOSP 2023, Koblenz, Germany, October 23-26, 2023, Jason Flinn,
+Margo I. Seltzer, Peter Druschel, Antoine Kaufmann, and Jonathan
+Mace (Eds.). ACM, 595–610. doi:10.1145/3600006.3613163
+[28] NVIDIA Corporation. [n. d.]. Project G-Assist. https://www.nvidia.
+com/en-us/software/nvidia-app/g-assist/. Product documentation.
+Accessed 2026-09-05.
+NVIDIA Ada GPU Architec[29] NVIDIA Corporation. 2022.
+ture. https://images.nvidia.com/aem-dam/Solutions/geforce/ada/
+nvidia-ada-gpu-architecture.pdf. White paper.
+NVIDIA Unveils DRIVE Thor—
+[30] NVIDIA Corporation. 2022.
+Centralized Car Computer Unifying Cluster, Infotainment, Automated
+Driving, and Parking in a Single, Cost-Saving System. NVIDIA Newsroom. https://nvidianews.nvidia.com/news/nvidia-unveils-drivethor-centralized-car-computer-unifying-cluster-infotainmentautomated-driving-and-parking-in-a-single-cost-saving-system
+Published September 20, 2022. Accessed 2026-09-05.
+[31] NVIDIA Corporation. 2024.
+CUDA Green Contexts.
+https://docs.nvidia.com/cuda/cuda-programming-guide/04-specialtopics/green-contexts.html.
+CUDA C++ Programming Guide.
+Accessed: 2026-03-22.
+[32] NVIDIA Corporation. 2024. Performance Tuning—Vulkan SC, NVIDIA
+DRIVE OS 6.0.10. https://developer.nvidia.com/docs/drive/driveos/6.0.10/public/drive-os-linux-sdk/common/topics/graphics_
+content/vulkan_sc_performance_tuning.html Published July 24, 2024.
+See Consistent GPU Scheduling. Accessed 2026-09-06.
+[33] NVIDIA Corporation. 2025.
+Distributed Shared Memory.
+https://docs.nvidia.com/cuda/archive/13.0.0/cuda-c-programmingguide/index.html#distributed-shared-memory.
+CUDA C++
+Programming Guide, version 13.0. Accessed: 2026-09-06.
+[34] NVIDIA Corporation. 2025. Nsight Graphics: Advanced Learning—SM
+Occupancy Rows. https://developer.nvidia.com/docs/drive/driveos/7.0.3/public/nsight/nsight-graphics/AdvancedLearning/index.
+html#sm-occupancy-rows. Nsight Graphics 2025.2 documentation.
+Accessed: 2026-09-10.
+13
+[53] Phillip Singh. 2026. Q&A: How KRAFTON Built PUBG Ally, a CoPlayable Character Powered by NVIDIA ACE. NVIDIA Technical
+Blog. https://developer.nvidia.com/blog/how-krafton-built-pubgally-a-co-playable-character-powered-by-nvidia-ace/ Published June
+25, 2026. Accessed 2026-09-05.
+[54] Foteini Strati, Xianzhe Ma, and Ana Klimovic. 2024.
+Orion:
+Interference-aware, Fine-grained GPU Sharing for ML Applications.
+In Proceedings of the Nineteenth European Conference on Computer Systems (EuroSys ’24). Association for Computing Machinery, 1075–1092.
+doi:10.1145/3627703.3629578
+[55] Stone Tao, Fanbo Xiang, Arth Shukla, Yuzhe Qin, Xander Hinrichsen,
+Xiaodi Yuan, Chen Bao, Xinsong Lin, Yulin Liu, Tse kai Chan, Yuan
+Gao, Xuanlin Li, Tongzhou Mu, Nan Xiao, Arnav Gurha, Viswesh Nagaswamy Rajesh, Yong Woo Choi, Yen-Ru Chen, Zhiao Huang, Roberto
+Calandra, Rui Chen, Shan Luo, and Hao Su. 2025. Demonstrating GPU
+Parallelized Robot Simulation and Rendering for Generalizable Embodied AI with ManiSkill3. In Proceedings of Robotics: Science and Systems.
+doi:10.15607/RSS.2025.XXI.021
+[56] Karthik Vaidyanathan, Marco Salvi, Bartlomiej Wronski, Tomas
+Akenine-Möller, Pontus Ebelin, and Aaron Lefohn. 2023. RandomAccess Neural Compression of Material Textures. ACM Transactions
+on Graphics 42, 4, Article 88 (July 2023), 25 pages. doi:10.1145/3592407
+[57] Bingyang Wu, Zili Zhang, Zhihao Bai, Xuanzhe Liu, and Xin Jin. 2023.
+Transparent GPU Sharing in Container Clouds for Deep Learning
+Workloads. In 20th USENIX Symposium on Networked Systems Design
+and Implementation (NSDI 23). USENIX Association, Boston, MA, 69–
+85. https://www.usenix.org/conference/nsdi23/presentation/wu
+[58] Fanbo Xiang, Yuzhe Qin, Kaichun Mo, Yikuan Xia, Hao Zhu, Fangchen
+Liu, Minghua Liu, Hanxiao Jiang, Yifu Yuan, He Wang, Li Yi, Angel X.
+Chang, Leonidas J. Guibas, and Hao Su. 2020. SAPIEN: A SimulAted
+Part-based Interactive ENvironment. In The IEEE Conference on Computer Vision and Pattern Recognition (CVPR).
+[59] Wencong Xiao, Romil Bhardwaj, Ramachandran Ramjee, Muthian
+Sivathanu, Nipun Kwatra, Zhenhua Han, Pratyush Patel, Xuan Peng,
+Hanyu Zhao, Quanlu Zhang, Fan Yang, and Lidong Zhou. 2018. Gandiva: Introspective Cluster Scheduling for Deep Learning. In 13th
+USENIX Symposium on Operating Systems Design and Implementation, OSDI 2018, Carlsbad, CA, USA, October 8-10, 2018, Andrea C.
+Arpaci-Dusseau and Geoff Voelker (Eds.). USENIX Association, 595–
+610. https://www.usenix.org/conference/osdi18/presentation/xiao
+[60] Wencong Xiao, Shiru Ren, Yong Li, Yang Zhang, Pengyang Hou, Zhi Li,
+Yihui Feng, Wei Lin, and Yangqing Jia. 2020. AntMan: Dynamic Scaling
+on GPU Clusters for Deep Learning. In 14th USENIX Symposium on
+Operating Systems Design and Implementation, OSDI 2020, Virtual Event,
+November 4-6, 2020. USENIX Association, 533–548. https://www.
+usenix.org/conference/osdi20/presentation/xiao
+[61] Fei Xu, Jianian Xu, Jiabin Chen, Li Chen, Ruitao Shang, Zhi Zhou,
+and Fangming Liu. 2023. iGniter: Interference-Aware GPU Resource
+Provisioning for Predictable DNN Inference in the Cloud. IEEE Trans.
+Parallel Distributed Syst. 34, 3 (2023), 812–827. doi:10.1109/TPDS.2022.
+3232715
+[62] Zhen Yang, Zi-Yi Dou, Di Feng, Forrest Huang, Anh Nguyen, Keen
+You, Omar Attia, Yuhao Yang, Michael Feng, Haotian Zhang, Ram
+Ramrakhya, Chao Jia, Jeffrey Nichols, Alexander Toshev, Yinfei Yang,
+and Zhe Gan. 2025. Ferret-UI Lite: Lessons from Building Small OnDevice GUI Agents. arXiv:2509.26539 https://arxiv.org/abs/2509.26539
+[63] Kevin Zakka, Baruch Tabanpour, Qiayuan Liao, Mustafa Haiderbhai, Samuel Holt, Jing Yuan Luo, Arthur Allshire, Erik Frey, Koushil
+Sreenath, Lueder Alexander Kahrs, Carmelo Sferrazza, Yuval Tassa,
+and Pieter Abbeel. 2025. Demonstrating MuJoCo Playground. In
+Proceedings of Robotics: Science and Systems. Los Angeles, CA, USA.
+doi:10.15607/RSS.2025.XXI.020
+[64] Tizian Zeltner, Fabrice Rousselle, Andrea Weidlich, Petrik Clarberg,
+Jan Novák, Benedikt Bitterli, Alex Evans, Tomáš Davidovič, Simon
+Kallweit, and Aaron Lefohn. 2024. Real-Time Neural Appearance
+Models. ACM Transactions on Graphics 43, 3, Article 33 (2024), 17 pages.
+doi:10.1145/3659577
+[65] Shulai Zhang, Ao Xu, Quan Chen, Han Zhao, Weihao Cui, Zhen Wang,
+Yan Li, Limin Xiao, and Minyi Guo. 2025. Efficient PerformanceAware GPU Sharing with Compatibility and Isolation through Kernel
+Space Interception. In Proceedings of the 2025 USENIX Annual Technical
+Conference (USENIX ATC ’25). USENIX Association, 1003–1019. https:
+//www.usenix.org/system/files/atc25-zhang-shulai.pdf
+[66] Wei Zhang, Binghao Chen, Zhenhua Han, Quan Chen, Peng Cheng,
+Fan Yang, Ran Shu, Yuqing Yang, and Minyi Guo. 2022. PilotFish:
+Harvesting Free Cycles of Cloud Gaming with Deep Learning Training. In 2022 USENIX Annual Technical Conference (USENIX ATC 22).
+USENIX Association, 217–232. https://www.usenix.org/conference/
+atc22/presentation/zhang-wei
+[67] Ziliang Zhang, Zexin Li, Hyoseung Kim, and Cong Liu. 2024. BOXR:
+Body and Head Motion Optimization Framework for Extended Reality.
+In 2024 IEEE Real-Time Systems Symposium (RTSS). IEEE, 70–82. https:
+//zexinli.com/publication/rtss24_2/
+[68] Hanyu Zhao, Zhenhua Han, Zhi Yang, Quanlu Zhang, Fan Yang, Lidong Zhou, Mao Yang, Francis C.M. Lau, Yuqi Wang, Yifan Xiong, and
+Bin Wang. 2020. HiveD: Sharing a GPU Cluster for Deep Learning with
+Guarantees. In 14th USENIX Symposium on Operating Systems Design
+and Implementation (OSDI 20). USENIX Association, 515–532. https:
+//www.usenix.org/conference/osdi20/presentation/zhao-hanyu
+[69] Wei Zhao, Anand Jayarajan, and Gennady Pekhimenko. 2025. Tally:
+Non-Intrusive Performance Isolation for Concurrent Deep Learning
+Workloads. In Proceedings of the 30th ACM International Conference
+on Architectural Support for Programming Languages and Operating
+Systems, Volume 1, ASPLOS 2025, Rotterdam, The Netherlands, 30 March
+2025 - 3 April 2025, Lieven Eeckhout, Georgios Smaragdakis, Kaitai
+Liang, Adrian Sampson, Martha A. Kim, and Christopher J. Rossbach
+(Eds.). ACM, 1052–1068. doi:10.1145/3669940.3707282
+14

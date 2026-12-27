@@ -1,0 +1,72 @@
+# minidist — a lightweight distributed training framework
+
+[![tests](https://github.com/arun-reddy-a/distributed-training-framework/actions/workflows/ci.yml/badge.svg)](https://github.com/arun-reddy-a/distributed-training-framework/actions/workflows/ci.yml)
+
+Data, tensor, pipeline and fully-sharded parallelism for transformer training,
+implemented directly on `torch.distributed` collectives — not by wrapping
+PyTorch's own `DistributedDataParallel` or `FSDP` — plus a profiling layer that
+measures where the communication time actually goes.
+
+```
+                      ┌─────────────────────────────────────────┐
+   ParallelMesh       │  pipeline  ×  data  ×  tensor           │
+                      │     (pp)      (dp)      (tp)            │
+                      └─────────────────────────────────────────┘
+                            │          │           │
+              send/recv ────┘          │           └──── all-reduce (per layer)
+              activations              │                 on the critical path
+                                       │
+                          all-reduce (DDP) ── once per step, overlapped
+                       or all-gather + reduce-scatter (FSDP)
+```
+
+Everything composes: an 8-rank job can run as `tp=2 × pp=2 × dp=2` from one
+command line, and the correctness tests check exactly that.
+
+## Why build this
+
+The four strategies are usually presented as a menu. They are better understood
+as answers to four different resource limits, and the interesting content is in
+*what each one costs* and *why the layers are cut where they are*:
+
+| Strategy | Solves | Pays | Per step, per rank |
+|---|---|---|---|
+| **DDP** | throughput | one all-reduce over all parameters | `2·(W−1)/W · P` bytes |
+| **FSDP** (ZeRO-3) | model state won't fit | 2 all-gathers + 1 reduce-scatter | `3·(W−1)/W · P` bytes (**1.5× DDP**) |
+| **Tensor** | one *layer* won't fit | 4 all-reduces **per block**, unoverlappable | `4·b·s·h` per layer |
+| **Pipeline** | depth won't fit; slow links | one activation send per stage boundary | `2·b·s·h` per stage |
+
+The ordering of that table is the whole argument for the mesh layout: tensor
+parallelism pays *per layer* and sits on the critical path between two matmuls,
+so it must land on the fastest link; data parallelism pays once per step and
+overlaps with backward, so it tolerates the slowest.
+
+## Install and run
+
+```bash
+git clone https://github.com/arun-reddy-a/distributed-training-framework
+cd distributed-training-framework
+pip install -e ".[dev]"
+```
+
+```bash
+# 8 GPUs, plain data parallel
+torchrun --nproc_per_node=8 examples/train_gpt.py --strategy ddp
+
+# 8 GPUs, ZeRO-3 with bf16 parameter all-gathers
+torchrun --nproc_per_node=8 examples/train_gpt.py --strategy fsdp --fsdp-param-dtype bf16
+
+# 8 GPUs as 2-way tensor × 2-way pipeline × 2-way data parallel
+torchrun --nproc_per_node=8 examples/train_gpt.py \
+    --tp 2 --pp 2 --strategy ddp --schedule 1f1b --microbatches 8
+
+# no GPU required — Gloo on CPU runs every code path
+torchrun --nproc_per_node=4 examples/train_gpt.py --tp 2 --pp 2 --backend gloo
+```
+
+```bash
+make test          # 66 correctness tests, CPU only
+make bench         # full benchmark suite -> results/<timestamp>/
+```
+
+## Design decisions

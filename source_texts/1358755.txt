@@ -1,0 +1,432 @@
+HIP Demand Texture Loader - Efficient on-demand texture streaming for AMD GPUs using HIP/ROCm. Inspired by NVIDIA OptiX Demand Loading but simplified for whole-texture loading. Features multi-pass rendering, LRU eviction, automatic mipmap generation, and Visual Studio 2022 support via HIP Module API. - Dev/vmm texture tiling by humanx98 · Pull Request #15 · jpola-amd/texture-loader
+
+Dev/vmm texture tiling by humanx98 · Pull Request #15 · jpola-amd/texture-loader · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+humanx98
+commented
+Sep 21, 2026
+Copy link
+Copy Markdown
+Collaborator
+Summary
+This PR introduces a new VMM-based demand texture loader that uses HIP virtual memory management to load texture metadata and image tiles only when they are requested by a GPU kernel.
+The implementation reserves a stable virtual address range for texture data while allocating and mapping physical GPU pages on demand. Optional LRU-based eviction allows physical pages to be unmapped and reused without changing the virtual addresses visible to device code.
+The existing demand texture loader remains available; the new implementation is exposed separately under hip_demand::vmm.
+Main changes
+Add the public VMM demand-loading API:
+DemandTextureLoader
+DemandTexture
+TextureDescriptor
+Options
+asynchronous Ticket
+Reserve texture storage through the HIP VMM API.
+Load texture metadata, individual mip tiles, and packed mip tails on demand.
+Process image requests concurrently using a bounded CPU worker pool.
+Use reusable pinned host buffers for asynchronous uploads.
+Track resource residency and in-flight loads to avoid duplicate requests.
+Add optional GPU-side LRU tracking and physical-page eviction.
+Add device-side software texture sampling helpers.
+Extend ImageSource and OIIOReader with tiled reads and mip generation.
+Add a tiled-loading example with eviction validation and optional VRAM logging.
+Build the internal request-processing kernels as a separate HIP code object.
+Architecture
+Virtual and physical pages
+PageSystem reserves a contiguous virtual address range using hipMemAddressReserve.
+Physical pages are created with hipMemCreate only when texture data is requested. They are then mapped into the appropriate virtual page with hipMemMap and made accessible through hipMemSetAccess.
+This separation provides stable device addresses while allowing the amount of committed GPU memory to be controlled independently through maxPhysicalPages.
+Demand-loading flow
+launchPrepare() provides the GPU kernel with a DeviceContext and resets the reference bits for the next launch.
+Device-side sampling checks whether the required texture metadata or image page is resident.
+Missing resources are recorded in a reference bitset, and the sample is marked as non-resident.
+processRequests() runs a GPU compaction kernel that converts the reference bitset into a list of resource IDs.
+The request list is copied to the host and submitted to the CPU worker pool.
+Workers decode each request as texture metadata, an image tile, or a mip tail.
+Image data is read into pinned host memory, a physical VMM page is mapped, and the data is uploaded asynchronously.
+A final GPU update marks successfully processed resources as resident.
+The returned Ticket can be used to wait for completion and inspect the number of processed requests.
+Applications repeat the render/request cycle until a pass produces no new requests.
+Texture layout
+Each texture is represented by:
+one metadata resource containing dimensions, format, sampling options, and mip layout;
+one virtual page per regular mip tile;
+one shared mip-tail page containing the smallest mip levels.
+Tile dimensions are calculated from the HIP VMM allocation granularity and the texture's bytes per texel. Partial edge tiles are zero-padded before upload.
+Device-side sampling
+VmmTextureSampling.h provides software sampling functions compatible with demand-loaded pages:
+tex2D
+tex2DLod
+tex2DGrad
+point and linear filtering;
+point and linear mip filtering;
+wrap, mirror, clamp, and border addressing;
+normalized and unnormalized coordinates;
+integer, half, and floating-point texture formats.
+When a required resource is missing, the sampling function records a request and reports the sample as non-resident.
+Eviction
+Eviction is optional and controlled through Options::enableEviction.
+When enabled:
+resident tile references update compact 4-bit LRU counters;
+unreferenced pages become eviction candidates after reaching an adaptive threshold;
+residency bits are cleared before pages are unmapped;
+physical allocation handles are either reused for pending requests or released;
+texture metadata is kept resident, while eviction applies only to texture tile pages.
+The eviction process is pipelined across launches so GPU residency updates, host bookkeeping, and VMM unmapping remain correctly ordered.
+Image source changes
+ImageSource now exposes readTile() for loading individual texture tiles.
+OIIOReader has been updated to:
+provide thread-safe concurrent reads;
+preserve native mip levels when available;
+generate missing mip levels;
+support explicit output-format conversion;
+read and zero-pad partial edge tiles;
+handle supported integer, half, and floating-point formats.
+The current OIIO implementation caches the decoded mip chain on the host and serves individual VMM tile requests from that cache.
+Example
+The new vmm_texture_tiled_loading_example performs two validation renders:
+A complete texture grid with eviction disabled.
+A region-by-region render with eviction enabled.
+The example:
+repeats each region until all sampled resources are resident;
+tracks residency transitions to verify that eviction occurred;
+optionally reports device-wide VRAM usage through MemPulse;
+writes the resulting renders to PNG files;
+fails if a region does not converge or if the eviction run does not evict any pages.
+Build integration
+The VMM request-processing kernels are compiled into
+hip_demand_texture_kernels.co and installed next to the
+hip_demand_texture shared library.
+The example kernel is built separately as
+vmm_texture_tiled_loading_kernel.co.
+The VMM loader requires a HIP device that reports virtual memory management support. The bundled MemPulse dependency used by the example currently supports Windows x64 only.
+Validation checklist
+Build hip_demand_texture and its HIP code object
+Run the existing unit tests
+Run vmm_texture_tiled_loading_example
+Verify the non-eviction render completes
+Verify the tiled render reports page evictions
+Inspect both generated PNG outputs
+humanx98
+added 2 commits
+September 18, 2026 20:50
+add vmm texture loader and mempulse dependency
+097ad82
+Improve VMM texture loading diagnostics
+6a1641b
+humanx98
+requested a review
+from jpola-amd
+September 21, 2026 08:28
+humanx98
+self-assigned this
+Sep 21, 2026
+humanx98
+added 12 commits
+September 22, 2026 11:23
+add comments to vmm::Options and change default values
+c25686f
+example refactoring and add benchmark test
+fda963e
+split the VMM example into two projects: sampler benchmark and VRAM u…
+…
+11307dd
+```
+…sage
+```
+texture sampler optimisations
+235bb0b
+add decodeBilinearTexels
+c8e05b9
+Optimize VMM bilinear sampling and expand sampler benchmark
+…
+fa39b3b
+```
+- Reuse page lookups for bilinear taps that share a tile.
+- Add tile and local coordinate helpers to DeviceTextureInfo.
+- Decode mip-tail taps from one resolved page.
+- Report per-image formats, sizes, timings, and VMM/native ratios.
+```
+Reduce register usage in VMM bilinear sampling
+…
+f4bf3c0
+```
+Decode and blend one channel at a time instead of keeping four decoded
+Sample values live through interpolation. This aims to lower register
+pressure while preserving support for packed and half-float formats.
+```
+Normalize unsigned bilinear samples after interpolation
+…
+5a131de
+```
+Blend raw unsigned channel values before applying the normalization
+factor once per channel, reducing repeated multiplications in the
+bilinear path. Keep point sampling and other formats unchanged.
+```
+Skip unused mip sampling for integer LOD
+d12be37
+Delay bilinear weight calculation until texel decoding
+0fd4d58
+Optimize VMM sampler requests and extend benchmark controls
+…
+cb5ece4
+```
+Coalesce reference-bit updates for lanes requesting the same resource.
+Simplify texel decoding and reuse loaded texture info when sampling
+with explicit gradients.
+
+Add benchmark controls for mipmap filtering and optional output images.
+```
+Rework VMM sampler and texture metadata
+…
+5511266
+```
+Sampler
+- Read texture metadata with scalar loads: copy the descriptor through a
+  global-address-space pointer before any atomic; read per-level page
+  words from global memory instead of indexing a local copy.
+- Sample both mip levels in two phases: footprints of both levels first,
+  then their residence loads together, then all texel loads in one clause.
+- Address texels with 32-bit offsets from the texture's first page so that
+  loads use a uniform base plus a per-lane offset. Textures whose pages
+  exceed 4 GiB use a separate 64-bit path (DeviceTextureInfo::wideOffsets).
+- Load 3-channel 8/16-bit texels as one word.
+- Describe texel formats with channel traits and dispatch once before
+  filtering; normalize unsigned formats after blending.
+
+Texture metadata
+- Keep DeviceTextureInfo in a flat array indexed by texture id instead of
+  per-texture allocations in virtual memory: no pointer table, no bump
+  allocator. A descriptor is resident once its width is non-zero.
+  maxTextures is limited to 1024*1024.
+- Shrink the descriptor from 208 to 64 bytes: packed flags, format and
+  layout with accessors; tile size derived from the shifts; one word per
+  mip level; at most nine tiled levels; texture id kept on the host only.
+
+Loader
+- Split processTextureInfo into validation, mip-tail layout and page
+  assignment; processTile and processMipTail share loadedTexture().
+- Fix a ticket that never completed when requests hit a closed queue;
+  guard the LRU threshold with the eviction mutex; drop the eviction
+  callback from PageSystem.
+
+Output is bit-identical to the previous sampler for every format and
+address mode; sampling is about 25% faster.
+```
+humanx98
+force-pushed
+the
+dev/vmm-texture-tiling
+branch
+from
+818e2dc to
+5511266
+Compare
+October 13, 2026 20:00
+humanx98
+added 8 commits
+October 14, 2026 17:00
+Use fixed 64 KiB VMM pages and build MemPulse from source
+…
+a9c2665
+```
+- Use a fixed 64 KiB page size instead of the allocation granularity.
+- Build MemPulse from source so it works on Linux.
+- Add Linux configure script; FindHIP falls back to ROCM_PATH.
+```
+Fix OIIOReader mip handling and require DRM MemPulse backend on Linux
+…
+2c03eb2
+```
+- OIIOReader: report only authored mip levels by default; generate the
+  full chain only when requested (used by the VMM examples).
+- OIIOReader: return false for null destinations instead of crashing.
+- OIIOReader: replace deprecated seek_subimage with spec_dimensions.
+- MemPulse: require libdrm_amdgpu on Linux and use the DRM backend.
+- Tests: implement readTile in TypedImageSource so the tests compile.
+```
+Add anisotropic filtering to VMM tex2DGrad
+…
+7284f67
+```
+TextureDescriptor::maxAnisotropy selects up to 16 samples along the
+major axis of the pixel footprint; 1 keeps the isotropic path as is.
+```
+Add UDIM textures to the VMM demand loader
+…
+95b8629
+```
+- createUdimTexture(): a udim x vdim grid of subtextures with consecutive
+  ids, optional empty cells and an optional base texture as entry point.
+- tex2DGradUdim(): samples the subtexture under the grid coordinates, falls
+  back to the base texture while it loads or when its resolution suffices.
+- DeviceTextureInfo: UDIM grid fields and udimBase, empty and loaded bits;
+  residency is now the loaded bit instead of a non-zero width.
+- Example vmm_loader_udim renders a 3x3 grid of the test images.
+```
+Replace the UDIM base texture with per-cell channels
+…
+de6c79f
+```
+- createUdimTexture(): takes numChannels instead of a base texture id; a
+  grid cell holds one subtexture per channel, interleaved by id.
+- tex2DGradUdim(): takes the channel to sample; the base-texture fallback
+  and its helpers are removed.
+- Empty cells answer their metadata request with an empty descriptor
+  instead of being uploaded ahead of time in launchPrepare().
+- Example renders two channels (the images and their inverted colors) and
+  a grid whose cells are all empty.
+```
+Add cascade textures to the VMM demand loader
+…
+22b1d18
+```
+With Options::enableCascades (off by default) a texture starts with pages
+for its mip tail only and gets pages for finer levels when the sampler asks
+for them, at the cost of one extra pass per level.
+- DeviceTextureInfo::cascadeLevel replaces startPage; each mip level has its
+  own page range, so extending a texture allocates only the new levels.
+- The sampler clamps the LOD to cascadeLevel, returns a non-resident fallback
+  sample and requests the missing level through ResourceTable::cascades.
+- DemandTextureImpl holds its DeviceTextureInfo; loadedTextureInfos_ is
+  replaced by pageRanges_, which decodeResource searches by page.
+```
+Move VMM loader initialization into init()
+…
+517c038
+```
+- Rename allocArray/freeArray to deviceAllocArray/deviceFreeArray.
+- Remove Buffer move operations.
+- Drop the Kernel suffix from kernel names.
+```
+Read tiles straight from files in OIIOReader and add image source ada…
+…
+eebd835
+```
+…pters
+
+OIIOReader no longer caches the whole image in memory, converts formats or
+generates mip levels. Modelled on the OptiX Toolkit reader, it keeps the
+file open and reads tiles from tiled files (tiled TIFF/EXR, .tx) with OIIO's
+thread-safe reads, keeps the file's pixel format and channel count, and
+reports only the mip levels authored in the file.
+
+- WrappedImageSource, TiledImageSource and MipMapImageSource adapt images
+  without tiles or mip levels: levels are cached in memory and tiles cut
+  from them; a box-filtered mip chain is built for single-level files.
+- VMM examples open images as OIIOReader -> createMipMapImageSource ->
+  createTiledImageSource; the UDIM InvertedImage derives from
+  WrappedImageSource.
+- getNumTilesRead() joins the ImageSource interface.
+- Tests cover the reader on tiled and scanline files and the adapters.
+```
+humanx98
+force-pushed
+the
+dev/vmm-texture-tiling
+branch
+from
+90cd0b9 to
+eebd835
+Compare
+October 29, 2026 14:56
+humanx98
+added 4 commits
+October 29, 2026 16:24
+Add readMipTail() to ImageSource
+…
+6546c29
+```
+The mip tail is read with one call instead of one readMipLevel() per
+level, as in the OptiX Toolkit. The default packs the levels one after
+another through readMipLevel(); the VMM loader's processMipTail() uses it.
+- TiledImageSource and MipMapImageSource serve the tail from their cached
+  levels under one lock; WrappedImageSource delegates.
+- The UDIM example's InvertedImage inverts the whole tail.
+- Tests cover the default and both adapters.
+```
+Store the VMM page mapping in an unordered_map
+…
+672fc0b
+```
+virtualIdToPhysicalId_ was a vector sized to maxVirtualPages, which
+committed 4 bytes per virtual page up front: 256 MB with the default
+options. It now holds only the mapped pages;
+```
+Compute mip tail offsets on the device
+…
+e9879b9
+```
+mips[] holds only the first page of each tiled level; a tail level's byte
+offset is computed by DeviceTextureInfo::mipTailLevelOffset(). The 9 entries
+now limit the tiled levels, not the whole chain, so a 16K texture keeps all
+15 levels. A texture with more tiled levels is clamped to 9, as before.
+```
+Coalesce white and black tiles in the VMM loader
+…
+45e5697
+```
+Tiles whose texels are all 0 or all 1 (alpha 0 or 1) share one physical
+page per texel value. Enabled with Options::coalesceWhiteBlackTiles, off
+by default.
+
+- PageSystem maps several virtual pages to one physical page (mapAlias),
+  keeps shared pages for the loader's lifetime (retain) and counts them.
+- Work around a ROCm bug on Linux: hipMemUnmap/hipMemMap leave the GPU TLB
+  stale, so remapped pages kept reading the old physical page. Mapping host
+  memory after each unmap batch makes the driver invalidate the TLB
+  (ROCm/rocm-systems#13106).
+- Tests for the page system, the tile classifier and the loader.
+```
+humanx98
+added 4 commits
+November 3, 2026 16:43
+Add getStatistics() to the VMM loader:
+…
+0397c71
+```
+tiles, bytes and time read per image source, virtual texture bytes,
+device memory, bytes transferred to the device and page unmappings.
+whiteBlackTileKey() rejects a null page and a zero-sized texel.
+```
+Fix white/black tile sharing for rgb formats and edge tiles
+…
+ff85409
+```
+processTile() classified the whole page, so rgb8, rgb16 and rgb32f tiles,
+which fill only 48 KiB of it, were never shared. It now uses the tile's
+bytes. An edge tile is classified by its part inside the level; it may
+join a shared page but never starts one.
+```
+Mark the TLB invalidation workaround for removal
+74b177a
+dd VMM loader tests: eviction, cascades, textures, requests, sampler
+…
+e698617
+```
+49 tests over the page system, the loader and the device sampler, which is
+compared with a native HIP texture through a hipcc code object.
+
+PageSystem::~PageSystem() invalidates the TLB after unmapping: the next page
+system may reserve the same address range. whiteBlackTileKey() rejects an
+empty or oversized visible tile.
+```
+jpola-amd
+merged commit b0799c5
+into
+jpola-amd:develop
+Nov 26, 2026
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+2 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

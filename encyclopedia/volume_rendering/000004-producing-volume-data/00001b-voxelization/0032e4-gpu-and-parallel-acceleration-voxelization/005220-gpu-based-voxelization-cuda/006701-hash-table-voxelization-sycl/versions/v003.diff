@@ -1,0 +1,446 @@
+--- v002.md
++++ v003.md
+@@ -4,120 +4,106 @@
+ 
+ ## Overview
+-This method implements the NVIDIA BEVFusion PointPillars lidar voxelization operator using the SYCL programming model [S1, unofficial]. It solves the memory overflow issues of dense voxelization in high-resolution BEVFusion parameter settings by using a hash table for open addressing to map sparse 3D points to voxels, scatter for point feature storage, and reduce_mean for voxel aggregation [S1, unofficial]. It is distinguished from its sibling [CUDA Voxelizer GPU Voxelization](6757-cuda-voxelizer-gpu-voxelization.md) by its explicit use of a hash table to handle sparse data efficiently on hardware where dense grids may exceed available VRAM, and by its SYCL porting of the original CUDA implementation [S1, unofficial].
++A SYCL implementation of the NVIDIA BEVFusion PointPillars lidar voxelization operator that uses open-addressing hash tables for sparse voxel storage, scatter for point feature aggregation, and reduce_mean for final output [S1, unofficial]. It solves the memory overflow problem of dense voxelization on fine-grained grids by allocating memory proportional to the number of points rather than the grid volume [S1, unofficial]. Unlike its CUDA parent [GPU-based Voxelization (CUDA)], this method is optimized for Intel Arc GPUs using relaxed atomics and register accumulation, achieving 3.5–3.8× speedup over the baseline while maintaining half-precision accuracy [S1, unofficial].
+ 
+ ## How it works
+-The method operates in three kernel stages: building the hash table, scattering point features into voxels, and computing the mean feature per voxel [S1, unofficial]. It uses half-precision (`sycl::half`) for output features and supports two coordinate ordering templates: `XYZ` and `ZYX` [S1, unofficial].
+-
+-### Inputs and Outputs
+-*   **Inputs**:
+-    *   `points`: Array of shape `[N, 5]` or `[N, num_feature]` containing point coordinates and features [S1, unofficial].
+-    *   `min_range`, `max_range`: 3D vectors defining the voxelization bounding box [S1, unofficial].
+-    *   `voxel_size`: 3D vector defining the size of each voxel [S1, unofficial].
+-    *   `max_voxels`: Maximum number of voxels to output [S1, unofficial].
+-    *   `max_points_per_voxel`: Maximum number of points to aggregate per voxel [S1, unofficial].
+-    *   `num_feature`: Number of feature channels per point [S1, unofficial].
+-*   **Outputs**:
+-    *   `voxel_features`: Array of shape `[max_voxels, max_points_per_voxel, num_feature]` containing the mean features [S1, unofficial].
+-    *   `voxel_indices`: Array of shape `[max_voxels, 4]` storing voxel coordinates (packed as `sycl::uint4`) [S1, unofficial].
+-    *   `num_voxels`: The actual number of non-empty voxels created [S1, unofficial].
+-
+-### Data Structures
+-1.  **Hash Table**: A flat array of size `hash_size` [S1, unofficial]. It stores keys and values in two contiguous halves [S1, unofficial].
+-    *   Layout: `hash_table[0 ... hash_size/2 - 1]` stores keys (voxel offsets) [S1, unofficial]. `hash_table[hash_size/2 ... hash_size - 1]` stores values (voxel IDs) [S1, unofficial].
+-    *   Key type: `uint32_t`. Value type: `uint32_t` [S1, unofficial].
+-    *   Empty key marker: `UINT32_MAX` [S1, unofficial].
+-    *   Size: `param_.max_points * 2 * 2 * sizeof(unsigned int)` (provides a load factor of 0.25, i.e., 2x capacity for keys and values relative to max points) [S1, unofficial].
+-2.  **Voxel Feature Buffer (`voxels_temp`)**: Temporary buffer of shape `[max_voxels, max_points_per_voxel, num_feature]` used for accumulation [S1, unofficial].
+-3.  **Point Counter (`num_points_per_voxel`)**: Array of size `max_voxels` tracking the number of points added to each voxel [S1, unofficial].
+-
+-### Hash Function
+-The hash function for a key $k$ is defined as [S1, unofficial]:
+-$$
+-\begin{aligned}
+-k &\leftarrow k \oplus (k \gg 16) \\
+-k &\leftarrow k \times 0x85ebca6b \\
+-k &\leftarrow k \oplus (k \gg 13) \\
+-k &\leftarrow k \times 0xc2b2ae35 \\
+-k &\leftarrow k \oplus (k \gg 16) \\
+-\text{return } k
+-\end{aligned}
+-$$
+-
+-### Parameters
+-*   `hash_table_size`: Calculated as `param_.max_points * 2 * 2 * sizeof(unsigned int)` [S1, unofficial].
+-*   `CoordinateOrder`: Template parameter. `XYZ` stores `{0, x, y, z}`; `ZYX` stores `{0, z, y, x}` in `sycl::uint4` [S1, unofficial].
+-*   `grid_size`: Computed as `size.x = round((max_range.x - min_range.x) / voxel_size.x)`, similarly for y and z [S1, unofficial].
+-*   Optimization Flag: `-DVOX_RELAXED_ATOMICS` enables relaxed atomics (memory ordering `relaxed` instead of `seq_cst`) for performance [S1, unofficial].
+-
+-### Steps
+-
+-1.  **Build Hash Table**:
+-    For each point index `point_idx`:
+-    1.  Extract coordinates `px, py, pz` [S1, unofficial].
+-    2.  Compute voxel indices: `voxel_idx = floor((px - min_range.x) / voxel_size.x)`, similarly for `voxel_idy`, `voxel_idz` [S1, unofficial].
+-    3.  Check bounds: If any index is outside `[0, grid_size)`, skip [S1, unofficial].
+-    4.  Compute linear offset: `voxel_offset = (voxel_idz * grid_size.y + voxel_idy) * grid_size.x + voxel_idx` [S1, unofficial].
+-    5.  Call `insert_to_hash_table(voxel_offset, real_voxel_num, hash_size, hash_table)` [S1, unofficial].
+-
+-2.  **Voxelization (Scatter)**:
+-    For each point index `point_idx`:
+-    1.  Extract `px, py, pz` [S1, unofficial].
+-    2.  Check range bounds: If `px < min_range.x` or `px >= max_range.x` (same for y, z), skip [S1, unofficial].
+-    3.  Compute voxel indices and check grid bounds [S1, unofficial].
+-    4.  Compute `voxel_offset` [S1, unofficial].
+-    5.  Call `lookup_hash_table(voxel_offset, hash_size, hash_table)` to get `voxel_id` [S1, unofficial].
+-    6.  If `voxel_id >= param.max_voxels`, skip [S1, unofficial].
+-    7.  Atomically increment `num_points_per_voxel[voxel_id]` to get `current_num` [S1, unofficial].
+-    8.  If `current_num < param.max_points_per_voxel`:
+-        *   Compute `dst_offset = voxel_id * (num_feature * max_points_per_voxel) + current_num * num_feature` [S1, unofficial].
+-        *   Compute `src_offset = point_idx * num_feature` [S1, unofficial].
+-        *   Loop `feature_idx` from 0 to `num_feature - 1`: `voxels_temp[dst_offset + feature_idx] = (float)points[src_offset + feature_idx]` [S1, unofficial].
+-    9.  Save coordinates: `save_result_by_order<order>((sycl::uint4*)voxel_indices + voxel_id, x, y, z)` [S1, unofficial].
+-
+-3.  **Reduce Mean**:
+-    For each `voxel_idx` from 0 to `num_voxels - 1`:
+-    1.  Clamp `num_points_per_voxel[voxel_idx]` to `max_points_per_voxel` [S1, unofficial].
+-    2.  If `valid_points_num <= 0`, skip [S1, unofficial].
+-    3.  Loop `feature_idx` from 0 to `num_feature - 1`:
+-        *   Initialize `sum = voxels_temp[voxel_idx * num_feature * max_points_per_voxel + feature_idx]` [S1, unofficial].
+-        *   Loop `point_idx` from 1 to `valid_points_num - 1`:
+-            *   `sum += voxels_temp[voxel_idx * num_feature * max_points_per_voxel + point_idx * num_feature + feature_idx]` [S1, unofficial].
+-        *   `voxels_temp[voxel_idx * num_feature * max_points_per_voxel + feature_idx] = sum / valid_points_num` [S1, unofficial].
+-    4.  Move to continuous output: Loop `feature_idx`: `voxel_features[voxel_idx * num_feature + feature_idx] = (sycl::half)voxels_temp[voxel_idx * num_feature * max_points_per_voxel + feature_idx]` [S1, unofficial].
+-
+-### Pseudocode
++**Inputs:**
++- `points`: Array of $N$ points, each with $(x, y, z)$ coordinates and $F$ features (e.g., intensity, ring index). Format: $[N, 5]$ or $[N, F+3]$.
++- `min_range`, `max_range`: 3D vectors defining the voxelization bounds.
++- `voxel_size`: 3D vector defining voxel dimensions.
++- `max_voxels`: Maximum number of occupied voxels.
++- `max_points_per_voxel`: Maximum points per voxel.
++- `num_feature`: Number of features per point ($F$).
++- `hash_table_size`: Size of the hash table buffer.
++
++**Outputs:**
++- `voxel_features`: Output array of shape $[M, F]$, where $M \le \min(N, \text{max\_voxels})$ is the number of valid voxels.
++- `voxel_coords`: Coordinates of the valid voxels (optional, often included in the feature buffer or separate output depending on implementation).
++
++**Data Structures:**
++1. **Hash Table**: A flat array of size `hash_table_size`. It stores keys (voxel offsets) and values (voxel IDs) in two contiguous halves.
++   - Layout: `hash_table[0 ... hash_size/2 - 1]` stores keys. `hash_table[hash_size/2 ... hash_size - 1]` stores values.
++   - Key type: `uint32_t`. Value type: `uint32_t`.
++   - Empty key marker: `UINT32_MAX`.
++2. **Voxel Feature Buffer (`voxels_temp`)**: Temporary buffer for aggregation. Size: `max_voxels * max_points_per_voxel * num_feature`. Type: `float` (or `half` depending on intermediate step, but aggregation is typically done in float for precision before casting to half).
++3. **Point Count Buffer (`num_points_per_voxel`)**: Array of size `max_voxels`. Tracks the number of points currently stored in each voxel. Type: `uint32_t`.
++
++**Parameters:**
++- `CoordinateOrder`: Template parameter `XYZ` or `ZYX`. Determines the order of coordinates stored in the output voxel coordinate vector.
++- `VOX_RELAXED_ATOMICS`: Compilation flag. If defined, uses `memory_order_relaxed` for atomic operations; otherwise uses `memory_order_seq_cst`.
++
++**Algorithm Steps:**
++
++1. **Compute Grid Dimensions**:
++   Calculate grid size $G = (G_x, G_y, G_z)$:
++   $$ G_x = \text{round}\left(\frac{\text{max\_range}.x - \text{min\_range}.x}{\text{voxel\_size}.x}\right) $$
++   (Similarly for $G_y, G_z$).
++
++2. **Build Hash Table (Kernel 1)**:
++   For each point $i$ with coordinates $(p_x, p_y, p_z)$:
++   a. Compute voxel indices:
++      $$ v_x = \left\lfloor \frac{p_x - \text{min\_range}.x}{\text{voxel\_size}.x} \right\rfloor $$
++      (Similarly for $v_y, v_z$).
++   b. Check bounds: If $v_x < 0$ or $v_x \ge G_x$ (same for $y, z$), discard point.
++   c. Compute linear voxel offset:
++      $$ \text{voxel\_offset} = (v_z \cdot G_y + v_y) \cdot G_x + v_x $$
++   d. Insert into hash table:
++      Call `insert_to_hash_table(voxel_offset, value_ptr, hash_size, hash_table)`.
++      - Compute hash: $h = \text{hash}(\text{voxel\_offset})$.
++      - Slot: $s = h \pmod{\text{hash\_size}/2}$.
++      - Loop:
++        1. Attempt to swap `UINT32_MAX` with `voxel_offset` at `hash_table[s]` using atomic CAS.
++        2. If successful (was empty), assign a new voxel ID by atomically incrementing `value_ptr` (which points to `num_points_per_voxel` or a separate counter, but in this specific implementation, the value stored is the voxel ID, and the count is tracked separately or implicitly). *Correction based on source*: The `insert` function stores the voxel ID in the value half. The `value` pointer passed is likely a global counter for voxel IDs.
++        3. If key already exists, break.
++        4. If collision, probe next slot: $s = (s + 1) \pmod{\text{hash\_size}/2}$.
++
++3. **Voxelization Scatter (Kernel 2)**:
++   For each point $i$:
++   a. Compute $v_x, v_y, v_z$ and $\text{voxel\_offset}$ as in Step 2.
++   b. Lookup hash table: Call `lookup_hash_table(voxel_offset, hash_size, hash_table)`.
++      - Compute $h = \text{hash}(\text{voxel\_offset})$.
++      - Slot $s = h \pmod{\text{hash\_size}/2}$.
++      - Loop:
++        1. Load key $k$ from `hash_table[s]`.
++        2. If $k == \text{voxel\_offset}$, return value from `hash_table[s + hash_size/2]`.
++        3. If $k == \text{UINT32\_MAX}$, return `UINT32_MAX` (not found).
++        4. Probe next slot.
++   c. If returned `voxel_id` is `UINT32_MAX` or $\ge \text{max\_voxels}$, discard.
++   d. Atomically increment `num_points_per_voxel[voxel_id]` to get `current_num`.
++   e. If `current_num` $\ge \text{max\_points\_per\_voxel}$, discard.
++   f. Scatter features:
++      $$ \text{dst\_offset} = \text{voxel\_id} \cdot (\text{num\_feature} \cdot \text{max\_points\_per\_voxel}) + \text{current\_num} \cdot \text{num\_feature} $$
++      $$ \text{src\_offset} = i \cdot \text{num\_feature} $$
++      For $f$ from 0 to $\text{num\_feature}-1$:
++      $$ \text{voxels\_temp}[\text{dst\_offset} + f] = \text{points}[\text{src\_offset} + f] $$
++   g. Save coordinates:
++      Call `save_result_by_order<order>((sycl::uint4*)voxel_indices + voxel_id, v_x, v_y, v_z)`.
++
++4. **Reduce Mean (Kernel 3)**:
++   For each voxel $j$ from 0 to $\text{max\_voxels}-1$:
++   a. Let $C = \text{num\_points\_per\_voxel}[j]$.
++   b. Clamp $C = \min(C, \text{max\_points\_per\_voxel})$.
++   c. If $C \le 0$, skip (output 0 or handle empty).
++   d. For each feature $f$ from 0 to $\text{num\_feature}-1$:
++      1. Initialize sum $S = 0$.
++      2. For $k$ from 0 to $C-1$:
++         $$ \text{offset} = j \cdot (\text{num\_feature} \cdot \text{max\_points\_per\_voxel}) + k \cdot \text{num\_feature} $$
++         $$ S += \text{voxels\_temp}[\text{offset} + f] $$
++      3. Average: $A = S / C$.
++      4. Store in output:
++         $$ \text{voxel\_features}[j \cdot \text{num\_feature} + f] = \text{half}(A) $$
++
++**Hash Function:**
++$$ k \leftarrow k \oplus (k \gg 16) $$
++$$ k \leftarrow k \times 0x85ebca6b $$
++$$ k \leftarrow k \oplus (k \gg 13) $$
++$$ k \leftarrow k \times 0xc2b2ae35 $$
++$$ k \leftarrow k \oplus (k \gg 16) $$
++$$ \text{return } k $$
++
++**Pseudocode:**
+ 
+ ```python
+-# Standard SYCL/OpenCL helpers (defined for self-containment)
+-def get_global_id() -> int:
+-    """Returns the unique thread index in the kernel launch."""
+-    pass  # Implementation depends on SYCL queue/kernel launch context
+-
+-def atomic_cas(addr: ptr, expected: int, desired: int) -> int:
+-    """Atomic compare-and-swap. Returns the old value at addr."""
+-    pass
+-
+-def atomic_load(addr: ptr) -> int:
+-    """Atomic load with default memory ordering."""
+-    pass
+-
+-def atomic_store(addr: ptr, value: int):
+-    """Atomic store with default memory ordering."""
+-    pass
+-
+-def atomic_fetch_add(addr: ptr, value: int) -> int:
+-    """Atomic fetch-and-add. Returns the old value at addr."""
+-    pass
+-
+-class sycl_uint4:
+-    def __init__(self, x0, x1, x2, x3):
+-        self.x0, self.x1, self.x2, self.x3 = x0, x1, x2, x3
+-
+-class sycl_half:
+-    def __init__(self, val):
+-        self.val = val
+-
+ # Helper: Hash function
+-def hash_key(k: int) -> int:
++def hash_key(k: uint32) -> uint64:
+     k = k ^ (k >> 16)
+     k = k * 0x85ebca6b
+@@ -127,25 +113,32 @@
+     return k
+ 
+-# Helper: Insert into hash table (Open Addressing)
+-def insert_to_hash_table(key: int, value_ptr: ptr, hash_size: int, hash_table: ptr):
+-    hash_value = hash_key(key)
+-    slot = hash_value % (hash_size // 2)
++# Helper: Insert into hash table
++def insert_to_hash_table(key: uint32, value_ptr: ptr<uint32>, hash_size: uint32, hash_table: ptr<uint32>):
++    hash_val = hash_key(key)
++    slot = hash_val % (hash_size // 2)
+     empty_key = 0xFFFFFFFF
++    
+     while True:
++        # Atomic CAS: if hash_table[slot] is empty_key, set it to key
+         pre_key = atomic_cas(hash_table + slot, empty_key, key)
++        
+         if pre_key == empty_key:
++            # Successfully inserted, assign voxel ID
+             vid = atomic_fetch_add(value_ptr, 1)
+             atomic_store(hash_table + slot + (hash_size // 2), vid)
+             break
+         elif pre_key == key:
++            # Key already exists
+             break
+         else:
++            # Collision, probe next
+             slot = (slot + 1) % (hash_size // 2)
+ 
+ # Helper: Lookup in hash table
+-def lookup_hash_table(key: int, hash_size: int, hash_table: ptr) -> int:
+-    hash_value = hash_key(key)
+-    slot = hash_value % (hash_size // 2)
++def lookup_hash_table(key: uint32, hash_size: uint32, hash_table: ptr<uint32>) -> uint32:
++    hash_val = hash_key(key)
++    slot = hash_val % (hash_size // 2)
+     empty_key = 0xFFFFFFFF
++    
+     while True:
+         k = atomic_load(hash_table + slot)
+@@ -158,74 +151,70 @@
+     return empty_key
+ 
+-# Helper: Save coordinates based on order
+-def save_result_by_order(output: ptr, x: int, y: int, z: int, order: str):
++# Helper: Save coordinates
++def save_result_by_order(order: str, output: ptr<uint4>, x: uint32, y: uint32, z: uint32):
+     if order == "XYZ":
+-        output[0] = sycl_uint4(0, x, y, z)
++        output[0] = uint4(0, x, y, z)
+     elif order == "ZYX":
+-        output[0] = sycl_uint4(0, z, y, x)
+-
+-# Kernel 1: Build Hash Table
+-def kernel_build_hash_table(points: ptr, min_range: tuple, voxel_size: tuple, grid_size: tuple, 
+-                            hash_size: int, hash_table: ptr, real_voxel_num: ptr, num_points: int):
++        output[0] = uint4(0, z, y, x)
++
++# Main Kernel 1: Build Hash Table
++def kernel_build_hash_table(points, min_range, voxel_size, grid_size, hash_table, value_ptr, hash_size):
+     point_idx = get_global_id()
+     if point_idx >= num_points: return
+     
+-    px = points[point_idx * 5 + 0]
+-    py = points[point_idx * 5 + 1]
+-    pz = points[point_idx * 5 + 2]
+-    
+-    vx = int((px - min_range[0]) / voxel_size[0])
+-    vy = int((py - min_range[1]) / voxel_size[1])
+-    vz = int((pz - min_range[2]) / voxel_size[2])
+-    
+-    if vx < 0 or vx >= grid_size[0] or vy < 0 or vy >= grid_size[1] or vz < 0 or vz >= grid_size[2]:
++    px, py, pz = points[point_idx].xyz
++    
++    # Compute voxel indices
++    vx = floor((px - min_range.x) / voxel_size.x)
++    vy = floor((py - min_range.y) / voxel_size.y)
++    vz = floor((pz - min_range.z) / voxel_size.z)
++    
++    # Check bounds
++    if vx < 0 or vx >= grid_size.x or \
++       vy < 0 or vy >= grid_size.y or \
++       vz < 0 or vz >= grid_size.z:
+         return
+         
+-    voxel_offset = (vz * grid_size[1] + vy) * grid_size[0] + vx
+-    insert_to_hash_table(voxel_offset, real_voxel_num, hash_size, hash_table)
+-
+-# Kernel 2: Voxelization (Scatter)
+-def kernel_voxelization(points: ptr, voxel_indices: ptr, 
+-                        num_points_per_voxel: ptr, voxels_temp: ptr,
+-                        hash_size: int, hash_table: ptr, max_voxels: int,
+-                        max_points_per_voxel: int, num_feature: int, order: str,
+-                        min_range: tuple, max_range: tuple, voxel_size: tuple, grid_size: tuple, num_points: int):
++    voxel_offset = (vz * grid_size.y + vy) * grid_size.x + vx
++    insert_to_hash_table(voxel_offset, value_ptr, hash_size, hash_table)
++
++# Main Kernel 2: Voxelization Scatter
++def kernel_voxelization(points, num_points_per_voxel, voxels_temp, hash_table, hash_size, 
++                        max_voxels, max_points_per_voxel, num_feature, order):
+     point_idx = get_global_id()
+     if point_idx >= num_points: return
+     
+-    px = points[point_idx * 5 + 0]
+-    py = points[point_idx * 5 + 1]
+-    pz = points[point_idx * 5 + 2]
+-    
+-    if px < min_range[0] or px >= max_range[0] or py < min_range[1] or py >= max_range[1] or pz < min_range[2] or pz >= max_range[2]:
++    px, py, pz = points[point_idx].xyz
++    
++    # Compute voxel indices (same as above)
++    vx = floor((px - min_range.x) / voxel_size.x)
++    vy = floor((py - min_range.y) / voxel_size.y)
++    vz = floor((pz - min_range.z) / voxel_size.z)
++    
++    if vx < 0 or vx >= grid_size.x or \
++       vy < 0 or vy >= grid_size.y or \
++       vz < 0 or vz >= grid_size.z:
+         return
+         
+-    vx = int((px - min_range[0]) / voxel_size[0])
+-    vy = int((py - min_range[1]) / voxel_size[1])
+-    vz = int((pz - min_range[2]) / voxel_size[2])
+-    
+-    if vx < 0 or vx >= grid_size[0] or vy < 0 or vy >= grid_size[1] or vz < 0 or vz >= grid_size[2]:
+-        return
+-        
+-    voxel_offset = (vz * grid_size[1] + vy) * grid_size[0] + vx
++    voxel_offset = (vz * grid_size.y + vy) * grid_size.x + vx
++    
+     voxel_id = lookup_hash_table(voxel_offset, hash_size, hash_table)
+-    
+-    if voxel_id >= max_voxels:
+-        return
+-        
+-    current_num = atomic_fetch_add(num_points_per_voxel + voxel_id, 1)
+-    
+-    if current_num < max_points_per_voxel:
+-        dst_offset = voxel_id * (num_feature * max_points_per_voxel) + current_num * num_feature
+-        src_offset = point_idx * num_feature
+-        for feature_idx in range(num_feature):
+-            voxels_temp[dst_offset + feature_idx] = points[src_offset + feature_idx]
+-            
+-    save_result_by_order(voxel_indices + voxel_id, vx, vy, vz, order)
+-
+-# Kernel 3: Reduce Mean
+-def kernel_reduce_mean(num_points_per_voxel: ptr, voxels_temp: ptr, 
+-                       voxel_features: ptr, max_voxels: int, 
+-                       max_points_per_voxel: int, num_feature: int):
++    if voxel_id >= max_voxels: return
++    
++    current_num = atomic_add(num_points_per_voxel + voxel_id, 1)
++    
++    if current_num >= max_points_per_voxel: return
++    
++    dst_offset = voxel_id * (num_feature * max_points_per_voxel) + current_num * num_feature
++    src_offset = point_idx * num_feature
++    
++    for f in range(num_feature):
++        voxels_temp[dst_offset + f] = points[point_idx].features[f]
++        
++    save_result_by_order(order, voxel_indices + voxel_id, vx, vy, vz)
++
++# Main Kernel 3: Reduce Mean
++def kernel_reduce_mean(num_points_per_voxel, voxels_temp, voxel_features, max_voxels, 
++                       max_points_per_voxel, num_feature):
+     voxel_idx = get_global_id()
+     if voxel_idx >= max_voxels: return
+@@ -233,37 +222,34 @@
+     valid_points_num = num_points_per_voxel[voxel_idx]
+     if valid_points_num <= 0:
++        # Output zeros or handle empty
++        for f in range(num_feature):
++            voxel_features[voxel_idx * num_feature + f] = 0.0
+         return
+         
++    # Clamp
+     if valid_points_num > max_points_per_voxel:
+         valid_points_num = max_points_per_voxel
+         
+-    base_offset = voxel_idx * num_feature * max_points_per_voxel
+-    
+-    for feature_idx in range(num_feature):
+-        sum_val = voxels_temp[base_offset + feature_idx]
+-        for point_idx in range(1, valid_points_num):
+-            sum_val += voxels_temp[base_offset + point_idx * num_feature + feature_idx]
+-        mean_val = sum_val / valid_points_num
+-        voxel_features[voxel_idx * num_feature + feature_idx] = sycl_half(mean_val)
++    for f in range(num_feature):
++        sum_val = 0.0
++        base_offset = voxel_idx * (num_feature * max_points_per_voxel)
++        for k in range(valid_points_num):
++            sum_val += voxels_temp[base_offset + k * num_feature + f]
++        
++        avg_val = sum_val / valid_points_num
++        voxel_features[voxel_idx * num_feature + f] = half(avg_val)
+ ```
+ 
+-### Edge Cases and Pitfalls
+-*   **Div-by-zero in reduce_mean**: If `valid_points_num` is 0, division by zero occurs [S1, unofficial]. The code handles this by checking `if (valid_points_num <= 0) return;` before the accumulation loop [S1, unofficial]. This is necessary because `reduce_mean` is launched over `max_voxels` (including empty slots initialized to 0xff/0) to avoid host synchronization [S1, unofficial].
+-*   **Level Zero Backend Bug**: On Intel Arc [0xb080], the Level Zero backend causes segmentation faults [S1, unofficial]. The OpenCL backend must be used via `ONEAPI_DEVICE_SELECTOR=opencl:gpu` [S1, unofficial].
+-*   **Precision**: Intel GPU floating-point division may not be IEEE-correctly rounded, leading to ±1 voxel boundary shifts in real data (approx. 0.04% deviation) [S1, unofficial]. Synthetic data is bit-exact [S1, unofficial].
+-*   **Memory Latency Bound**: The voxelization kernel is memory-latency-bound due to random access in the hash table and scattered writes [S1, unofficial]. It does not saturate memory bandwidth [S1, unofficial].
+-
+ ## Operating characteristics
+-*   **Time Complexity**: $O(N)$ for hash table construction and scattering, where $N$ is the number of points [S1, unofficial]. The reduce mean step is $O(V \cdot M \cdot F)$, where $V$ is the number of voxels, $M$ is max points per voxel, and $F$ is the number of features [S1, unofficial].
+-*   **Memory Complexity**: $O(P)$ for the hash table, where $P$ is the max number of points (specifically $2 \cdot P \cdot 2 \cdot 4$ bytes) [S1, unofficial]. This avoids the $O(G)$ memory requirement of dense voxelization, where $G$ is the total number of grid cells [S1, unofficial].
+-*   **Measured Performance**: On Intel Arc Graphics [0xb080] with 240k real points, the optimized version achieves a 3.5-3.8x speedup, reducing wall time from 1.938ms to 0.530ms [S1, unofficial].
+-*   **Scaling**: The hash-table approach scales with the number of points, not the grid size [S1, unofficial]. This allows it to handle fine-grained voxelization parameters (e.g., 1440x1440x40 grid) that would cause Out-Of-Memory (OOM) errors in dense implementations [S1, unofficial].
+-*   **Strengths**: Memory efficiency for sparse data; ability to run with fine voxel sizes; portability to Intel hardware via SYCL [S1, unofficial].
+-*   **Limitations**: Memory-latency bound due to random hash table access; performance is limited by hash collisions and cache misses; requires careful handling of atomic operations and backend-specific bugs [S1, unofficial].
+-*   **When to use**: When voxelizing sparse lidar data with high-resolution grids where dense voxelization would exceed memory limits [S1, unofficial].
+-*   **When not to use**: When the grid is very coarse and dense access patterns are more efficient [S1, unofficial].
++- **Time Complexity**: $O(N)$ for hash table construction and scatter, where $N$ is the number of points. The reduce mean step is $O(M \cdot F \cdot P)$, where $M$ is the number of voxels, $F$ is features, and $P$ is max points per voxel.
++- **Memory Complexity**: $O(H + M \cdot P \cdot F)$, where $H$ is the hash table size. The hash table size is typically $2 \cdot N \cdot 2 \cdot 4$ bytes (load factor 0.25). The feature buffer is $M \cdot P \cdot F \cdot 4$ bytes.
++- **Performance**: On Intel Arc GPU, achieves 3.5–3.8× speedup over baseline (1.938ms to 0.530ms for 240k points) [S1, unofficial]. The bottleneck is memory latency due to random access in the hash table and feature buffer [S1, unofficial].
++- **Strengths**: Memory efficient for fine-grained grids where dense voxelization would OOM. Suitable for large-scale lidar data.
++- **Limitations**: Hash table collisions can cause performance degradation. Not suitable for very coarse grids where dense lookup is faster. Requires careful tuning of hash table size.
++- **When to use**: When voxel grid is large and sparse, or when memory is constrained. When using Intel Arc GPUs with SYCL.
++- **When not to use**: When grid is small and dense, or when using hardware with better support for dense memory access patterns.
+ 
+ ## Background
+-This method is a SYCL port of the NVIDIA BEVFusion PointPillars lidar voxelization operator (`lidar-voxelization.cu`) [S1, unofficial]. It was developed to enable BEVFusion workloads on Intel Arc GPUs, addressing the memory constraints of dense voxelization in high-resolution settings [S1, unofficial]. The implementation was validated for correctness against CPU references and tested on real-world nuScenes lidar data [S1, unofficial].
++This method is a SYCL port of the NVIDIA BEVFusion PointPillars lidar voxelization CUDA operator [S1, unofficial]. It was developed to run on Intel Arc GPUs (specifically B390, ~29GB) using oneAPI 2025.3.3 and the OpenCL backend [S1, unofficial]. The original CUDA implementation uses a hash-table for open addressing, scatter for point feature storage, and reduce_mean for voxel aggregation, operating in half precision with XYZ or ZYX coordinate ordering [S1, unofficial]. The port includes optimizations such as relaxed atomics, removal of host synchronization, removal of memset, and register accumulation for reduce_mean [S1, unofficial].
+ 
+ ## Sources

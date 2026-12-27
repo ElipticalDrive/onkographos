@@ -1,0 +1,320 @@
+Compile and explore arbitrarily large n-dimensional scientific data in the browser — points, lines, Gaussian splats and meshes, streamed from Zarr and rendered on the GPU. - Resolve the tiled fit's intensity scale against the whole volume by royerloic · Pull Request #1630 · royerlab/luxar
+
+Resolve the tiled fit's intensity scale against the whole volume by royerloic · Pull Request #1630 · royerlab/luxar · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+royerloic
+commented
+Aug 15, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Member
+A tiled fit hands each worker one tile, and the tile was normalized by its own min/max — so every tile is stretched to fill [0, 1] by a different factor.
+Output amplitudes are rescaled by that same factor in finalize_results, so the physical amplitude of a linear fit largely cancels out. What does not cancel is everything the optimiser states as an absolute quantity in the normalized range: the convergence tolerance (max_abs_error, 1% of it by default), the seeding and culling thresholds, amp_max. A dim tile is therefore resolved to a much finer physical accuracy than a bright one, and neighbouring tiles' splats are not mutually comparable.
+The asymmetry this removes
+The floor already avoids exactly this, deliberately — resolve_volume_floor resolves "against the whole volume, never the tile", so independent workers all subtract one identical pedestal. The intensity scale had no such treatment, and the same argument applies to both ends of the normalization range.
+What's added
+resolve_volume_norm_range, mirroring resolve_volume_floor:
+same bounded sampler, same 32M-voxel budget, same determinism guarantee, so --tile k/M, -j N and uniform-tiled batch-fit workers all resolve the same range
+the orchestrator resolves it once and passes it down; fit_tile resolves it itself when called standalone (one bounded read instead of one per tile)
+subtract= shifts the top into post-floor terms — tiles are floor-subtracted before fitting, so the range has to describe what the fit actually sees
+Three things it deliberately does not do:
+image_min is pinned at 0 for tiles. That is where the array a tile fitter sees starts: the floor subtraction clips at 0 and the Hann window tapers every overlapped face to 0. With no floor to subtract (--floor none, a refused floor, an explicit level under the pedestal) the volume minimum is a pedestal the tiles never see, and a positive image_min would subtract a constant from both sides of an overlap — (V·w_A − m) + (V·w_B − m) = V − 2m against V − m in the interior — i.e. exactly the box-shaped seam this is meant to remove, plus it would clip the taper away below m.
+No ceiling on a supplied full-range scale. The range comes from a bounded sample, so a tile can legitimately hold a voxel above it; clipping there would flatten the brightest structure, which per-tile normalization never did (a tile's own max is its ceiling by construction). A norm_percentile > 0 range asked for bright-outlier clipping and keeps its ceiling.
+Residual passes of a progressive fit keep their own scale. A residual is a small fraction of the volume range and against the whole-volume scale would sit under the absolute convergence tolerance from its first evaluation. Pass 0 shares the range; passes 1+ renormalize as they always have.
+Behaviour change worth knowing
+A tile far dimmer than the volume maximum is now held to the same absolute tolerance as the rest of the volume, so it converges earlier instead of resolving its own noise at full contrast. That is the whole-volume fit's behaviour, which a tiled fit is meant to approximate.
+Not covered
+--tiling content boxes and content batch-fit tasks still normalize against their own crop. That is the top-end half of #1616.
+Safety
+Inert for whole-volume fits. norm_range=None is the existing code path, asserted by test_norm_range_none_preserves_whole_volume_behaviour.
+test_per_tile_normalization_is_what_disagrees pins the disagreement itself, so the guard cannot later pass vacuously if the plumbing is removed.
+Checks
+11 tests in test_tiled_norm_range.py pass, and each of the three guards above fails when its own fix is reverted
+315 existing tiled/fitting tests pass, plus 188 more in the wider gsplat -k "tile or floor or norm or fit or progressive" selection
+ruff / ruff-format / mypy clean
+Scope note
+Found while investigating box-shaped artefacts in a 2573×2707×463 confocal mosaic. Those turned out to come from per-tile background differences in the source mosaic, not from this — verified by refitting with the fix and measuring no change. So this is a latent correctness fix, and makes no claim about that artefact.
+Resolve the tiled fit's intensity scale against the whole volume
+…
+4618ad9
+```
+A tiled fit hands each worker one tile, and the tile was normalized by its OWN
+min/max. The same physical brightness therefore became a different normalized
+value — and hence a different fitted amplitude — in each tile. Bright localized
+structure hides this because it defines its own tile's maximum, but anything
+varying smoothly across a tile boundary is fit at a different scale on each
+side.
+
+The floor already avoids exactly this, deliberately: `resolve_volume_floor`
+resolves "against the *whole* volume, never the tile" so independent workers all
+subtract one identical pedestal. The intensity scale had no such treatment, and
+the asymmetry looks like an oversight rather than a decision — the same argument
+applies to both ends of the normalization range.
+
+Adds `resolve_volume_norm_range`, mirroring `resolve_volume_floor`: the same
+bounded sampler, the same 32M-voxel budget, the same determinism guarantee so
+`--tile k/M`, `-j N` and batch-fit workers all resolve the same range and their
+amplitudes stay mutually comparable. The orchestrator resolves it once and
+passes it down; `fit_tile` resolves it itself when called standalone. Its
+`subtract=` argument shifts the range into post-floor terms, since tiles are
+floor-subtracted before fitting and the range must describe what the fit sees.
+
+Inert for whole-volume fits: `norm_range=None` is the existing path, asserted by
+test. `test_per_tile_normalization_is_what_disagrees` pins the bug itself (61%
+disagreement on identical brightness between neighbouring tiles) so the guard
+cannot later pass vacuously.
+
+Found while investigating box-shaped artefacts in a 2573x2707x463 confocal
+mosaic. Those turned out to come from per-tile background differences in the
+SOURCE mosaic, not from this — so this is a latent correctness fix, not a cure
+for that artefact.
+
+Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>
+```
+royerloic
+commented
+Aug 15, 2026
+Copy link
+Copy Markdown
+Member
+Author
+(major) packages/luxar/src/luxar/gsplats/fit_gsplats.py:112 and :267 — norm_range is inserted in the middle of two non-keyword-only public signatures. Existing positional callers that pass downscale or later arguments will now bind them to norm_range, shifting every subsequent argument and potentially failing or silently changing fitting behavior. Add the parameter at the end of the signatures or make this section keyword-only.
+(major) packages/luxar/src/luxar/gsplats/fitting/preprocessing.py:1023 — resolve_volume_norm_range() derives even the default norm_percentile == 0.0 “full min-max” range from a bounded sample. Any unsampled extrema—especially sparse bright structures of the kind described in this change—will fall outside the returned range and be clipped during normalization. This is a behavioral regression from per-tile full min-max normalization and contradicts the documented full-range semantics. The new tests use a volume small enough to be sampled completely, so they do not cover this failure mode. Exact min/max should be computed for the zero-percentile case, using chunked/streaming reductions for lazy arrays if necessary.
+Checked and found clean: the resolved floor is correctly accounted for by shifting and clamping the shared range; norm_range=None preserves the existing whole-volume normalization path; the new option is propagated through FitConfig, validation, and preprocessing; and tiled orchestration resolves the shared range once before dispatching workers. No security-sensitive issues were found.
+royerloic
+added 2 commits
+August 15, 2026 08:39
+Keep the shared tile range from clipping peaks or breaking the seams
+…
+74a6340
+```
+The whole-volume range is estimated from a bounded sample, so a tile can
+hold a voxel above it; clipping there would flatten exactly the brightest
+structure, which per-tile normalization never did. Drop the ceiling when a
+supplied range came from norm_percentile=0 (a percentile range asked for
+outlier clipping, so it keeps its ceiling).
+
+Pin image_min at zero for tiles. That is where the array a tile fitter sees
+starts (floor subtraction clips at 0, the Hann window tapers every
+overlapped face to 0). With no floor to subtract the volume minimum is a
+pedestal the tiles never see, and a positive image_min would subtract a
+constant from both sides of an overlap - the box-shaped seam this is meant
+to remove - and clip the taper away below it.
+
+Residual passes of a progressive fit keep their own scale: a residual is a
+small fraction of the volume range and would sit under the absolute
+convergence tolerance from its first evaluation.
+
+Also correct the rationale in the docstrings: output amplitudes are
+rescaled by the same factor the tile was normalized with, so the physical
+amplitude of a linear fit largely cancels. What does not cancel is
+everything absolute in the normalized range - convergence tolerance,
+seeding and culling thresholds, amp_max - which is why one shared scale
+makes a tiled fit behave like the whole-volume fit it approximates.
+```
+Add a changelog fragment for the shared tile intensity scale
+d9fb7d6
+royerloic
+changed the base branch from
+main
+to
+dev
+August 15, 2026 15:41
+Document the shared tile intensity scale in the gsplats README
+fe9c182
+royerloic
+mentioned this pull request
+Aug 15, 2026
+A content box entirely above the background floor still subtracts its own crop minimum
+#1616
+Closed
+royerloic
+commented
+Aug 15, 2026
+Copy link
+Copy Markdown
+Member
+Author
+Reviewed and pushed fixes.
+What this does. A tiled fit normalized each tile by its own min/max, so each tile was stretched to fill [0, 1] by a different factor. This adds resolve_volume_norm_range — the intensity-scale sibling of resolve_volume_floor, same bounded sampler, same 32M budget, same determinism guarantee — and has fit_tiled resolve it once and hand it to every tile (fit_tile resolves it itself when called standalone, as a --tile k/M worker does).
+I agree with the change, but not with the mechanism the original description gave for it. finalize_results rescales output amplitudes by that same intensity_range, so the physical amplitude of a linear fit largely cancels the per-tile scale — "identical structure fits to a different amplitude" is not what happens. What genuinely does not cancel is everything the optimiser states as an absolute quantity in the normalized range: the convergence tolerance (max_abs_error, 1% of it by default), the seeding and culling thresholds, amp_max. A dim tile is resolved to a far finer physical accuracy than a bright one, and neighbouring tiles' splats are not mutually comparable. That is a real inconsistency and it is worth removing, so I rewrote the rationale in the docstrings, the PR body and the changelog rather than dropping the change.
+Fixed and pushed
+image_min was not always zero, which breaks the seams. fit_tile fed the tile fitter a range whose low end was max(0, volume_min − floor). That is 0 for a default --floor auto (the modal floor sits above the volume minimum), but not for --floor none, a floor the guard refused, or an explicit level under the pedestal — there it is the pedestal itself. The array a tile fitter sees has been floor-subtracted (clipped at 0) and apodized, so the Hann window drives every overlapped face to 0: a positive image_min subtracts a constant from both sides of an overlap, (V·w_A − m) + (V·w_B − m) = V − 2m against V − m in the interior, and clips the taper away entirely below m. That is exactly the box-shaped seam this PR is about, introduced by the PR. _tile_norm_range now pins the low end at 0 for both tiled entry points; test_tile_range_pins_image_min_at_zero_without_a_floor covers it and fails if the pin is removed.
+The shared ceiling clipped the brightest structure. The range is estimated from a bounded sample — 26 single-plane slabs out of 2707 on the mosaic in the description, about 1% — so its max is an under-estimate on any volume past the budget, and every tile holding a voxel above it had that voxel clipped flat to 1.0. Per-tile normalization never clipped anything, because a tile's own max is its ceiling by construction; this was a straight fidelity regression on exactly the structure that matters. A supplied norm_percentile == 0 range now carries no ceiling (a voxel above a sampled estimate is real signal, not an outlier); a percentile range asked for bright-outlier clipping and keeps it. Two tests, one per branch. I did not take the first-pass suggestion of an exact min/max: a standalone --tile k/M worker resolves the range itself, so an exact reduction would cost one full volume read per worker on a Slurm fan-out, and the determinism guarantee is what lets uncoordinated workers agree in the first place.
+Progressive fitting forwarded the whole-volume range into residual passes. fit_progressive_gaussian_splats copies kwargs into pass_kwargs for every pass, so a residual — a small fraction of the volume range by construction — would have been normalized against that range and landed under the absolute convergence tolerance at its first evaluation, ending the pass. Pass 0 keeps the shared range; passes 1+ renormalize as they always have. Covered by a spy test on the per-pass kwargs.
+Docstrings, PR body and a new changelog.d/1630.md now state the mechanism above instead of the amplitude one, and call out the behaviour change nobody should be surprised by: a tile far dimmer than the volume maximum is now held to the same absolute tolerance as the rest of the volume, so it converges earlier instead of resolving its own noise at full contrast. That is the whole-volume fit's behaviour, which a tiled fit is meant to approximate — but it is a change.
+Documented the shared scale in gsplats/README.md next to the existing floor paragraph, which is where a reader looking for the tiling contract lands.
+Retargeted the PR at dev (it was opened against main).
+Dropped
+The first pass flagged inserting norm_range mid-signature in fit_gaussian_splats / GaussianSplatFitter.fit / prepare_fit_config as a positional-argument break. An AST sweep of the tree finds no call to any of them with more than two positional arguments (prepare_fit_config(fitter, V, seeds, norm_percentile) is the deepest, and it sits before the insertion point), it groups correctly with norm_percentile and floor, and the parameter list is 40 long — nobody is calling these positionally. Not worth churning the signature.
+Not covered here
+--tiling content boxes and content batch-fit tasks go through fit_planned._fit_one_box → fit_gaussian_splats directly and still normalize against their own crop. That is the top-end half of #1616, which already tracks the low-end half for the same code path and explicitly parks it for its own before/after on real data; I added the detail there rather than opening a second issue. Nothing in this PR regresses that path — it is untouched.
+Checked clean
+Amplitude rescaling and the image_min-not-added-back convention in finalize_results; the floor/apodization ordering in fit_tile (the range is now expressed in the same post-floor, post-window terms as the data); norm_range=None leaving the whole-volume path byte-identical; the interaction with --downscale (the volume is downscaled before normalization, and the rescale cancels the mismatch, so amplitudes are unaffected); the -j N and --tile k/M worker paths, where each worker sees the same array and the deterministic sampler makes them agree without coordinating; the degenerate near-uniform-volume branch; FitConfig plumbing through prepare_fit_config. 11 tests in test_tiled_norm_range.py, 315 in the tiled + fitting suites, 188 more across the gsplat -k "tile or floor or norm or fit or progressive" selection, ruff/ruff-format/mypy and the documentation ratchet all clean locally.
+royerloic
+enabled auto-merge (squash)
+August 15, 2026 15:44
+Merge dev into the shared tile intensity scale branch
+65b3a81
+royerloic
+commented
+Aug 15, 2026
+Copy link
+Copy Markdown
+Member
+Author
+(major) packages/luxar-viewer/src/data/nav/directory-navigator.ts:123 — checkIfZarr() treats any successful HEAD zarr.json as a Zarr dataset. In format 3, zarr.json identifies both groups and arrays, whereas the old .zgroup probe admitted groups only. A standalone v3 array will now appear as a selectable scene and subsequently fail when the scene loader tries to open it as a group. Fetch and inspect node_type === "group" for zarr.json (retaining the .zgroup existence check for v2). The related fallback in packages/luxar/src/luxar/cli/serving.py:283 has the same issue for non-.zarr directories containing an array-level zarr.json.
+I also checked the shared tiled normalization-range plumbing, progressive residual handling, global floor propagation, dual-format metadata readers, archive extraction/path validation, temporary-directory cleanup, authored-appearance precedence, and package/lockfile consistency; those changes looked internally consistent and adequately covered by the added tests.
+royerloic
+added 5 commits
+August 15, 2026 10:29
+Decline the shared tile scale when the floor swallows the volume
+425fcaa
+Widen the collapse guard to non-finite tops, resolve the decline once
+52cd74f
+Let the auto amp_max reach the shared scale's peak, and validate the …
+…
+6dd7714
+```
+…range
+
+A supplied whole-volume norm_range deliberately leaves a voxel brighter than
+the bounded sample unclipped, but the auto amp_max stayed 1.0 — and the model
+enforces it with torch.clamp, which has no gradient above the cap. The
+brightest splats were therefore pinned at 1.0 and stopped learning, flattening
+exactly the peak the unclipped scale exists to preserve. The auto cap now
+follows the normalized peak; it is 1.0 exactly whenever the range came from the
+array itself, so a whole-volume fit is bit-identical, and an amplitude still
+cannot exceed the data's own maximum.
+
+Also validate a supplied norm_range: an empty pair landed in the near-uniform
+branch (which replaces the array with 0.5) and a reversed one normalized every
+voxel negative before clipping to zero — both fitted "successfully" on
+nonsense. And document the parameter in fit_gaussian_splats, whose docstring
+covers every other one.
+
+Keeps the C901 ratchet green (it was red on three functions): the norm_range
+validation moves into _validate_norm_range next to _validate_floor, the bounds
+selection out of _normalize_data into _resolve_norm_bounds, and fit_tile's
+already-resolved dance into _ensure_tile_norm_range, shared with fit_tiled.
+
+Notes the batch-fit scope in the docstring: a task is handed one (t, c), so a
+slice's tiles share a range while two timepoints do not, where the floor level
+is pinned run-wide in the manifest (#1616).
+```
+Decline a shared tile scale with no positive extent
+e2862a0
+Restore the amp_max/range-validation commit clobbered by the previous…
+…
+8bff568
+```
+… push
+```
+royerloic
+commented
+Aug 15, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Member
+Author
+Read this one at 6dd7714, whole files plus the consumers of every changed symbol, not just the diff.
+What it does. A tiled fit used to normalize each tile by its own min/max, so every tile filled [0, 1] by a different factor. finalize_results rescales output amplitudes by that same factor, so the physical amplitude of a linear fit largely cancels — but nothing the optimiser states as an absolute quantity in the normalized range does: max_abs_error (1% of it by default), the seeding/culling thresholds, amp_max. A dim tile was resolved to a far finer physical accuracy than a bright one. resolve_volume_norm_range now mirrors resolve_volume_floor — same bounded deterministic sample — and fit_tiled resolves one (0, image_max) for every tile, with image_min pinned at zero so the Hann partition of unity survives and no ceiling on a full-range scale so a voxel above the bounded sample isn't flattened.
+Fixed here (pushed as 6dd7714), rather than left as review notes:
+The auto amp_max undid the ceiling drop. The supplied scale deliberately lets a tile hold a voxel above 1.0, but amp_max still defaulted to 1.0 (initialization.py, "matches max value in normalized [0, 1] image" — a premise this PR invalidates), and the model enforces it as torch.clamp(amps, max=amp_max), which has no gradient above the cap. The brightest splats were pinned at 1.0 and stopped learning, so the peak flattened anyway — just one layer further down than the np.clip that was removed. The auto cap now follows the normalized peak. It is exactly 1.0 whenever the range came from the array itself (its own max is the ceiling by construction), so every whole-volume fit is unchanged; an explicit amp_max is still the caller's; a non-finite peak falls back to 1.0 rather than clamping to NaN. Four tests, including the negative control and the explicit-cap control — mutating the fix back to 1.0 fails exactly the peak test and nothing else.
+norm_range had no validation. It is a public parameter of fit_gaussian_splats now, and a bad pair failed silently in three different ways: (5, 5) gives an empty range, which lands in the near-uniform branch that replaces the whole array with 0.5; (2, 1) normalizes every voxel negative and clips it to zero; a NaN/inf bound makes the normalized array NaN. All three fitted "successfully" and returned nonsense. Now _validate_norm_range next to _validate_floor, with five parametrized cases plus a control that what the tiled fitter itself resolves passes.
+make check-complexity was red — i.e. python-tests would have failed. test_repository_has_no_complexity_regressions is an ordinary (non-slow) test, and the branches this PR added put three functions over the ratchet: _normalize_data newly over the limit at 12, fit_tile 12 → 14 (the _norm_range_resolved marker added the second), plus prepare_fit_config from my own validation. Fixed the way the checker's own hint asks — extract, don't rebaseline: _resolve_norm_bounds out of _normalize_data, _ensure_tile_norm_range out of fit_tile (now shared with fit_tiled, which had the same three lines), _validate_norm_range out of prepare_fit_config. Ratchet green; the marker's semantics and its test are untouched.
+norm_range was the one parameter missing from the fit_gaussian_splats docstring, which documents every other one. Added, including the no-ceiling/amp_max consequence and the image_max > image_min requirement.
+Scope honesty. resolve_volume_norm_range's determinism note claimed independent workers "all resolve the SAME range". True per array handed to a worker — and a batch-fit task is handed one (t, c), so a slice's tiles share a range while two timepoints do not, where the floor level is pinned run-wide in the manifest (floor_level). Docstring, README and changelog now say per-volume; the time-axis half is written up on A content box entirely above the background floor still subtracts its own crop minimum #1616 next to the content-box half it belongs with, since fixing it means threading a range through the batch manifest the way One global background-floor level for content-tiled and batch gsplat fits #1615 threaded the floor — too big to ride along here.
+Dropped. The zarr-v3 zarr.json group-vs-array probe in data/nav/directory-navigator.ts and cli/serving.py: real enough as an observation, but neither file is in this diff — both came in with dev's format-3 work, and git diff $(git merge-base origin/dev HEAD)...HEAD lists nine files, all under gsplats/. Nothing to fix in this PR. Also dropped: the degenerate-range hazard, already handled by the decline in 52cd74f7 (including the NaN top, which <= would have sailed past).
+Checked and clean.
+Amplitude round-trip: finalize_results multiplies by intensity_range and never adds image_min back, so which scale a tile normalized under does not move physical amplitudes; nothing outside the fitter reads stats["image_min"/"image_max"/"intensity_range"].
+Post-fit PSNR/SSIM render the rescaled result against the raw config.V, so the unclipped normalization does not flatter the metrics.
+The denoise path's own norm_range lives inside _denoise_params (different namespace, no collision) and normalize_volume/denormalize_volume round-trip without clipping, so a shared fit scale still describes the denoised tile in raw units.
+Determinism actually holds for the workers that matter: --tile k/M and -j N workers each load the whole (t, c) volume (and apply --downscale) before compute_tile_specs, so the shape-derived sample is byte-identical across processes — no coordination, no extra read.
+The collapse branch is unreachable from fit_tiled (it resolves the floor with guard_numeric=True, which refuses a level at/above the sampled max); it is the single-tile worker's unguarded numeric --floor that gets there, and the marker keeps a decline at one bounded read.
+Progressive: pass 0 shares the range, passes 1+ drop it — correct, and pinned by a test; the pass_kwargs = dict(kwargs) fan-out is the exact place a new fit knob leaks, and this one doesn't.
+Warm starts stay consistent: seeds are sampled off the still-raw volume and _rescale_init_amps uses the same image_min/intensity_range the supplied range produced.
+--tiling content boxes still normalize per crop (fit_planned._fit_one_box → fit_gaussian_splats, no norm_range) — documented, tracked on A content box entirely above the background floor still subtracts its own crop minimum #1616, not a regression.
+Verified locally at this head: test_tiled_norm_range.py + fitting/tests + the complexity ratchet test (335 passed), the tiled/progressive/parallel/fit suites (147 passed), ruff check and mypy clean on the touched files, make check-complexity green. CI is running on the new head.
+Two more commits landed while I was writing this (e2862a06 declining a top with no positive extent, 8bff5683 restoring the amp_max/validation commit a stale tree had clobbered). Re-checked at 8bff5683: my changes are all present, the new hi <= 0 decline is right — intensity_range == 0 is the 0.5 flat-field fill and a negative one inverts the sign, and a tile that genuinely holds nothing is skipped by the near-zero guard either way — and the ordering of the three declines leaves each one reachable. Suites re-run at that head: 437 passed across test_tiled_norm_range, fitting/tests, test_tiled_fitting and the complexity-ratchet test.
+royerloic
+commented
+Aug 15, 2026
+Copy link
+Copy Markdown
+Member
+Author
+Brought dev in — the only textual conflict was the tiling "Key properties" bullet in packages/luxar/src/luxar/gsplats/README.md, where #1174's global-floor rewrite and this branch's intensity-scale bullet landed on top of each other; kept both. Everything else auto-merged, and I went through the floor/normalization paths by hand afterwards since that is exactly where #1174, #1172 and #1587 have been moving: resolve_volume_norm_range still draws the same bounded sample as resolve_volume_floor (same slabs, same budget, same determinism), the content-planner and batch paths still normalize per crop as the README says, and norm_range does not collide with the _denoise_params["norm_range"] key or with the new grid-scale/provenance plumbing.
+Two real holes came out of that pass, both fixed here:
+A floor at or above the sampled top left a 1e-12 range that we then divided by. fit_tiled guards a numeric floor, but the single-tile worker deliberately doesn't (that's how one parent-resolved level survives onto a dim timepoint), so --tile k/M / -j N / a batch task can apply a floor above a max the bounded sample under-reported. resolve_volume_norm_range clamps the shifted top to lo + 1e-12, and _normalize_data's near-uniform guard misses that by an exact tie (abs(1e-12) < 1e-12 is False), so a tile holding the signal the sample missed was normalized by 1e-12 and — with amp_max clamping and finalize_results rescaling — came back about 1e12 times too dark.
+A top with no positive extent was shared as-is. No floor needed for this one: the sample lands in empty or masked space (easy on a >32M-voxel volume), hi comes back 0, and every tile gets intensity_range == 0, which _normalize_data answers by filling the tile with a uniform 0.5 and fitting a fabricated flat field. A negative top inverts the sign instead.
+_tile_norm_range now declines in both cases plus a non-finite top, returning None = "no shared scale, each tile derives its own", which is just the pre-PR behaviour for a measurement that carries no information. The test stays narrow on purpose: a volume that is honestly dim (top 5e-13) keeps its shared scale, since normalizing by its own true extent is right. Because None is also the "nobody has looked yet" value, the orchestrator marks the range resolved so a decline costs one bounded read for the grid rather than one per tile, and a standalone worker now logs the number it resolved (that is the run where you want to confirm every worker agreed).
+Tests: test_tiled_norm_range.py (19), test_tiled_fitting.py (110) and test_progressive_fitting.py all green in the merged tree, plus fitting/tests (279). I mutation-checked each new guard individually — remove the zero-extent decline, or the orchestrator's resolved marker, and the corresponding test goes red.
+Two things I looked at and left alone: the second bounded sample (the floor and the range each draw their own on the same slabs — worth sharing one read eventually, but it's a separate change), and the fact that a norm_percentile > 0 keeps its bright-outlier clipping under tiling but not its low-end clipping, which is inherent to pinning image_min at zero and is now stated in the README.
+One piece of housekeeping: 8bff568 restores 6dd7714 (the auto-amp_max and range-validation work), which my previous push reverted by committing a stale tree. Net content is both changes; sorry for the noise in the history.
+Hide details
+View details
+royerloic
+merged commit 34b4131
+into
+dev
+Aug 15, 2026
+10 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+royerloic
+added a commit
+that referenced
+this pull request
+Aug 15, 2026
+Merge dev into the source-grid branch
+…
+3aa83c0
+```
+Both sides grew the tiled fitter's imports: dev's shared intensity scale (#1630) and this branch's voxels_per_splat helper. Keep both.
+```
+royerloic
+mentioned this pull request
+Aug 15, 2026
+A fit can be told what its source actually was
+#1633
+Merged
+royerloic
+added
+the
+priority
+High priority: prioritised by the orchestrator and the fleet
+label
+Aug 16, 2026
+royerloic
+deleted the
+fix-tiled-fit-global-intensity-scale
+branch
+August 17, 2026 01:42
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+priority
+High priority: prioritised by the orchestrator and the fleet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

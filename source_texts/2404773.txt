@@ -1,0 +1,1875 @@
+arXiv:2611.20546v1 [cs.DB] 16 Nov 2026
+A Gaussian Primitive Data Management Framework for Efficient
+3DGS Trajectory Rendering
+Haolun Ma
+Ziyi Liu
+Zizhuo Xu
+DSA Thrust, HKUST(GZ), China
+hma987@connect.hkust-gz.edu.cn
+Soochow University, China
+liuziyi@suda.edu.cn
+HKUST, Hong Kong SAR, China
+zxucj@connect.ust.hk
+Chuhan Hu
+Lei Li
+DSA Thrust, HKUST(GZ), China
+chu083@connect.hkust-gz.edu.cn
+DSA Thrust, HKUST(GZ), China
+thorli@ust.hk
+ABSTRACT
+Trajectory rendering, which renders novel views of a reconstructed
+3D scene along a camera path, is a core operation in digital twins and
+autonomous inspection. Structured 3D Gaussian Splatting (3DGS)
+renders a single view in real time by decoding sparse anchors into
+Gaussians on demand, but it renders a trajectory view by view:
+every view projects all anchors to select them, re-decodes anchors
+already requested by neighboring views, and runs all steps on the
+GPU while the CPU idles. We treat this as a spatial data management problem, where anchors are spatial objects, views are range
+queries, and decoded Gaussians are shared derived data, and propose GDM-GS, which removes redundancy at three levels. Within
+a view, an anchor index and an occluder index answer each view as
+a holed-frustum range query, so out-of-view and provably hidden
+anchors are never decoded. Across views, shared materialization
+decodes each requested anchor once per group of consecutive views
+while preserving each view’s selection. Across processors, a hybrid pipeline balances selections between the CPU and the GPU
+before grouped decoding under bounded memory. Experiments on
+large-scale public scenes show that GDM-GS substantially reduces
+trajectory rendering latency while preserving image quality.
+1
+INTRODUCTION
+Novel View Synthesis (NVS) [18, 28] reconstructs a 3D scene from
+multi-view images with calibrated camera poses and renders photorealistic images from unseen viewpoints. It has been applied to
+digital-twin modeling [14], immersive virtual environments [12],
+and visual inspection [38]. Most existing studies focus on singlepose NVS, where each target view is synthesized independently, i.e.,
+rendering a digital-twin scene from a user-specified viewpoint.
+As NVS is increasingly adopted by mobile and autonomous applications, such as autonomous driving [43], low-altitude aerial inspection [47], and mobile robotics [9], the rendering demand is shifting
+from isolated viewpoints to continuous camera trajectories. These
+applications require sequences of novel views along the motion
+path to support navigation, inspection, and scene understanding.
+We refer to this setting as trajectory-based NVS, where a sequence
+of novel views is rendered along a predefined ordered camera trajectory over a fixed reconstructed scene. As shown in Figure 1, a
+scene is first reconstructed offline from multi-view image–pose
+pairs, illustrated by (𝐼 1, 𝜋1 ), (𝐼 2, 𝜋2 ), and (𝐼 3, 𝜋3 ), and is then rendered online along a camera trajectory, where consecutive poses
+I$&%#
+Camera trajectory
+!"
+!$
+I$&
+Ι#
+Ι"
+!$%#
+Overlap
+!#
+!!
+Reconstruction
+pose (Input)
+Render pose
+(Output)
+Ι!
+Figure 1: Multi-View Reconstruction & Trajectory Rendering
+𝜋𝑡 and 𝜋𝑡 +1 produce consecutive frames 𝐼ˆ𝑡 and 𝐼ˆ𝑡 +1 . When the trajectory is smooth at frame granularity, the fields of view of these
+poses overlap substantially, so frame-by-frame rendering repeats a
+large amount of computation over the same underlying scene data.
+Existing NVS methods mainly on two scene representations:
+1) Neural Radiance Fields (NeRF) [28] represent a scene as an implicit neural field and render views through dense ray sampling
+and neural evaluation. Due to the high computational cost of highresolution synthesis, NeRF is not considered. 2) 3D Gaussian Splatting (3DGS) [18] represents a scene using explicit spatial Gaussian
+primitives that can be efficiently projected and rendered. Structured methods such as Scaffold-GS and Octree-GS [27, 32] replace
+explicit storage of all Gaussians with sparse anchors and generate
+Gaussians on demand through a shared decoder.
+Specifically, rendering a view takes three steps: Selecting candidate anchors (S1), Materializing Gaussians (S2), and Rendering the
+image (S3). Here, S1 acts as a spatial query over the anchors, S2
+materializes the selected anchors into Gaussians, and S3 consumes
+these Gaussians to produce the image. Existing methods tightly
+couple these steps in a per-view GPU pipeline, leaving little opportunity to avoid reusing results across views. This overhead becomes
+substantial over a trajectory of 𝑇 views and 𝑁𝑎 anchors, leading to
+the following sources of waste:
+(1) Full-scan Selection: S1 scans a set of anchors for every
+view and evaluates eligible anchors through individual projection tests. Selection therefore incurs 𝑂 (𝑇 · 𝑁𝑎 ) scan work
+over the trajectory, even when each view covers only a
+small part of the scene. Moreover, passing an anchor-level
+test does not ensure that its Gaussians contribute to the
+image: they may still be rejected by finer tests or hidden
+behind nearer surfaces. Such Gaussians incur decoding and
+rendering preparation before their lack of contribution is
+determined.
+(2) Repeated Materialization: Consecutive views along a
+smooth trajectory often select many of the same anchors.
+However, S2 independently decodes these recurring anchors and stores the generated Gaussian data for each view.
+Materialization work thus grows with the total number of
+per-view anchor requests, even when the number of distinct
+requested anchors is much smaller. This repeated decoding
+and storage leaves the substantial overlap between neighboring views unexploited.
+(3) GPU-only Execution: Existing pipelines bind selection,
+materialization, and rendering to each view. Even when
+multiple views run concurrently, all three steps use GPU,
+while CPU cores remain unused for selection. Yet selecting
+anchors for a known pose depends only on that pose and
+the read-only scene, so selections for different views can
+be computed independently. Keeping these queries inside
+the per-view GPU pipeline limits the processing resources
+available to selection and delays the materialization that
+consumes its results.
+neighboring views, form the union of their selected anchors, and
+decode each distinct anchor once at a shared source pose. We use
+short groups and place the source near the group midpoint to limit
+viewpoint differences, with group length controlling the trade-off
+between reuse and fidelity. To preserve individual selections without duplicating the generated data, a membership map lets each
+view access its requested rows from a single shared copy. Each view
+then projects and renders those rows under its own pose, reducing repeated materialization and storage while retaining per-view
+rendering (§5).
+CPU-GPU Parallel Execution. Existing pipelines bind selection, materialization, and rendering to each view, so even concurrently processed views perform all three steps on the GPU. Our
+spatial-query formulation makes selection independent of Gaussian generation and other views, allowing CPU cores to participate.
+Exploiting this opportunity requires reorganizing execution while
+ensuring that all selections needed by a group are available before
+shared materialization. We therefore separate execution into two
+stages: the CPU and GPU first process a batch of selection queries
+concurrently; after all selections finish, the GPU materializes each
+group’s anchor union once and renders its views from the shared
+Gaussians. However, this stage boundary makes selection completion depend on the slower processor. To reduce waiting, we model
+effective CPU and GPU selection times (including result transfer)
+and allocate queries to minimize their maximum predicted completion time. This schedule combines parallel selection with grouped
+materialization (§6).
+Our contributions are summarized as follows:
+To eliminate these sources of waste, we propose a Gaussian
+Data Management framework for Gaussian Splatting, referred to
+as GDM-GS. GDM-GS decouples anchor selection, Gaussian materialization, and image rendering, enabling optimizations within
+each view, across neighboring views, and across CPU and GPU
+resources. It reduces unnecessary anchor selection and repeated
+Gaussian materialization while preserving view-specific projection, depth ordering, and blending. However, these optimizations
+introduce three key challenges.
+Early Anchor Filtering. Selection operates on stored anchors,
+but their relevance depends on the Gaussians they generate. These
+Gaussians can extend beyond the anchor location, and their exact shapes depend on decoder outputs. Therefore, only indexing
+anchors can miss visible content, while decoding and projecting
+every candidate would retain the cost we seek to eliminate. To enable early filtering without discarding potentially visible Gaussians,
+we propose the conservative spatial bounds from stored anchor
+geometry and decoder scale constraints. Then we build index on
+these bounds so that a spatial range query can reject entire groups
+of anchors without testing or projecting them individually. In addition, anchors inside the viewing region may be hidden behind
+nearer surfaces, which makes them useless and redundant for the
+rendering. However, their bounds cannot establish such occlusion
+because they may contain empty space. To exclude these hidden
+anchors before decoding, we build a separate index over solid regions derived from the scene mesh and remove the space they block
+from the spatial range query. The resulting query can prune the
+hidden anchors, skipping their descendant tests and preventing
+unnecessary Gaussian materialization (§4).
+Cross-View Materialization Sharing. Neighboring views often select the same anchors, creating opportunities to avoid repeated decoding. However, the same anchor can generate different
+Gaussian attributes under different viewpoints, so directly reusing
+decoded data may degrade rendering quality. Moreover, neighboring views need not select identical anchors, and sharing one view’s
+selection may omit content needed by another. To preserve all requested anchors while eliminating repeated decoding, we group
+• We develop spatial indexes for anchor selection and occlusionaware pruning, allowing irrelevant and fully occluded anchors to be filtered before Gaussian materialization.
+• We introduce cross-view Gaussian sharing that materializes recurring anchors once for neighboring views while
+preserving each view’s individual anchor requests.
+• We design a CPU-GPU execution scheme that parallelizes
+anchor selection across processors and schedules queries
+using a cost model.
+• We integrate these techniques into GDM-GS. Experiments
+on eight real-world datasets show that GDM-GS achieves
+up to 2× faster trajectory rendering than state-of-the-art
+3DGS methods, approaching the theoretical speedup bound.
+2
+PRELIMINARIES
+In this section, we first view 3DGS scenes as spatial data (§2.1), then
+describe how a single view is rendered from them (§2.2), and finally
+define trajectory rendering and our problem (§2.3).
+2.1
+3DGS as Spatial Data
+We first define the vanilla 3DGS, as illustrated in Figure 2-(a).
+Definition 1 (3DGS Scene Representation). 3DGS scene
+𝑁𝑔 −1
+is set of Gaussian primitives G = {𝑔 𝑗 } 𝑗=0
+, where each primitive
+𝑔 𝑗 = (𝜇 𝑗 , Σ 𝑗 , 𝑐 𝑗 , 𝛼 𝑗 ) is an ellipsoidal data unit has a center 𝜇 𝑗 ∈ R3 ,
+a covariance Σ 𝑗 ∈ R3×3 that controls its size, shape, and rotation, a
+view-dependent color 𝑐 𝑗 , and an opacity 𝛼 𝑗 ∈ [0, 1].
+2
+Color 𝒸!
+Feature 𝑓!
+Location 𝜇!
+Level ℓ#
+Decoder
+𝑥
+𝑔!
+Primitive
+𝑔′!
+Update
+𝑦
+a 3DGS Gaussian Primitives
+𝑥
+𝑝!
+Camera Pose 𝜋
+𝑧
+Level ℓ"
+Level ℓ$
+Anchor 𝑎!
+Projected Plane
+FoV 𝜋
+Decoder
+Selected Anchors S 𝜋
+𝑦
+S1 Anchor Selection
+𝒢 𝜋
+S2 Gaussian
+Materialization
+S3 Projection, Tile Sorting, Rasterization and Blending
+Figure 3: Vanilla Structured 3DGS Rendering Pipeline.
+(b) Structured 3DGS
+Each view is requested by a camera pose 𝜋 = (𝑅, 𝑡), which
+maps a world point 𝑥 to camera coordinates 𝑅𝑥 + 𝑡 with a rotation
+𝑅 ∈ R3×3 and a translation 𝑡 ∈ R3 ; its camera center is 𝑜 (𝜋) = −𝑅 ⊤𝑡.
+Rendering the view is essentially a spatial range query, and its query
+region is the view frustum F (𝜋): the points that project into the
+image and lie beyond the near plane, i.e., the minimum depth that
+the renderer draws. Existing structured 3DGS methods [27, 32]
+answer this query in three steps, as shown in Figure 2:
+S1) Anchor Selection: 𝑆 (𝜋) = Select(A, 𝜋) returns the IDs
+of the anchors that pass the distance-based LoD rule and
+an anchor-level test against F (𝜋). In the baseline, this is
+a full scan of the anchor table with a per-row geometric
+predicate.
+S2) Gaussian Materialization: G(𝜋) = Dec𝜃 (𝑆 (𝜋), 𝜋) decodes the selected anchors under 𝑜 (𝜋) and keeps the candidates with positive opacity, so |G(𝜋)| ≤ |𝑆 (𝜋)| 𝑛𝑜 .
+S3) Image Rendering: 𝐼ˆ(𝜋) = Render(G(𝜋), 𝜋) applies Gaussianlevel tests, projects the surviving Gaussians onto the image
+plane, sorts them by depth, and composites the image.
+Two features of this pipeline matter for efficiency. First, filtering
+happens twice: coarsely per anchor in S1 before decoding, and
+finely per Gaussian in S3 after decoding, so a Gaussian rejected in
+S3 has already paid for its decoding in S2. Second, all three steps
+run on the GPU, one after another, so the CPU stays idle and no
+step overlaps with another.
+Figure 2: 3DGS Data Representation
+From a spatial data management perspective, only 𝜇 𝑗 and Σ 𝑗 matter, as together they describe an ellipsoid that bounds the Gaussians
+in space; 𝑐 𝑗 and 𝛼 𝑗 are payload that only the final blending reads.
+Therefore, rendering a view is essentially a spatial range query: it
+retrieves the ellipsoids that intersect the region visible from the
+camera and then combines their payload. However, vanilla 3DGS
+stores all 𝑁𝑔 Gaussians with complete attributes, which leads to
+prohibitive storage and I/O on large scenes with millions to billions
+of primitives. To mitigate this, Structured 3DGS [27, 32] only stores
+a sparse set of anchors and derives the Gaussians from them on
+demand, as illustrated in Figure 2-(b) and defined below:
+Definition 2 (Structured 3DGS Scene Representation). A structured 3DGS scene (A, 𝜃 ) consists of an anchor set
+𝑁𝑎 −1
+A = {𝑎𝑖 }𝑖=0
+and the parameters 𝜃 of a shared decoder Dec𝜃 . Each
+anchor 𝑎𝑖 = (𝑝𝑖 , 𝑠𝑖 , ℓ𝑖 , 𝑓𝑖 ) has a position 𝑝𝑖 ∈ R3 , a grid size 𝑠𝑖 initialized to the voxel size of its level of detail (LoD) ℓ𝑖 , and a latent
+feature 𝑓𝑖 . It also stores 𝑛𝑜 learned offsets, fixed after reconstruction,
+which 𝑠𝑖 scales into displacements Δ𝑖,𝑘 ; its 𝑘-th candidate Gaussian
+is centered at 𝜇𝑖,𝑘 = 𝑝𝑖 + Δ𝑖,𝑘 , ∀𝑘 ∈ [0, 𝑛𝑜 ). Given a camera center
+𝜋, Dec𝜃 maps 𝑓𝑖 and the viewing direction and distance from 𝜋 to 𝑝𝑖
+to the covariance, color, and opacity of each candidate, with a size
+bounded by 𝑠𝑖 .
+2.3
+Again, only a small part of an anchor is spatial. Since the offsets
+are fixed and expressed in units of 𝑠𝑖 , and every generated Gaussian
+is sized by at most 𝑠𝑖 , the position 𝑝𝑖 and the grid size 𝑠𝑖 alone
+determine where the Gaussians of 𝑎𝑖 can lie, independently of the
+pose and the decoder. The feature 𝑓𝑖 and the decoder 𝜃 are payload
+needed only to decode, and ℓ𝑖 is a level used for distance-based
+filtering. Therefore, the anchor table is a compact spatial table of
+𝑁𝑎 objects managed through (𝑝𝑖 , 𝑠𝑖 ), while each anchor stands for
+at most 𝑛𝑜 Gaussians; we call 𝑁𝑎 𝑛𝑜 the learned Gaussian capacity of
+the scene. Two consequences shape the rest of the paper: retrieval
+can be answered at the anchor level before any decoding, and the
+Gaussian level must be produced by an expensive decode before
+anything can be rendered.
+2.2
+S 𝜋
+Depth Sort
+Geometric Σ!
+𝑧
+Rendered Images I$
+Opacity 𝛼!
+Trajectory Rendering Problem
+Section 2.2 renders a single view. A trajectory instead requests
+many views in a given order:
+Definition 3 (Trajectory Rendering). Given a scene (A, 𝜃 )
+and a trajectory Π = (𝜋1, . . . , 𝜋𝑇 ) of 𝑇 target poses, trajectory rendering outputs the images (𝐼ˆ1, . . . , 𝐼ˆ𝑇 ) in trajectory order. For target 𝑡,
+𝑆𝑡 = 𝑆 (𝜋𝑡 ) is its selected set with 𝐾𝑡 = |𝑆𝑡 |, G𝑡 is its Gaussian input
+to S3, and 𝐼ˆ𝑡 = Render(G𝑡 , 𝜋𝑡 ). Execution across targets may overlap.
+We write G𝑡 separately from G(𝜋𝑡 ) because the two differ once
+decoding is shared across targets (Section 5). Unlike isolated views,
+the targets of a trajectory are not independent queries, and they
+have two properties:
+(1) Query Locality. Camera trajectories are often smooth at
+frame granularity, so consecutive frusta overlap, and consecutive targets request largely the same anchors. Since
+decoding is view-dependent, the same anchor still yields
+slightly different attributes under different poses, so this
+overlap permits approximate rather than exact reuse.
+(2) Advance Knowledge. The whole trajectory is given before
+rendering starts, and 𝑆𝑡 depends only on 𝜋𝑡 , not on earlier
+3DGS Rendering Pipeline
+After describing what a scene stores, we now describe how to
+render a view (image) from it. A scene is first reconstructed offline
+from training images with known camera poses; reconstruction
+optimizes A and 𝜃 and may insert or delete anchors along the way.
+Rendering then treats the result as a fixed, read-only database, in
+which every anchor keeps a stable ID.
+3
+images. Hence, work for later targets can start before earlier
+targets finish.
+Existing structured 3DGS methods nevertheless render a trajectory view by view: they run the pipeline of Section 2.2 for each
+target independently and in order, and thus exploit neither property.
+We call this straightforward strategy the reference execution and use
+it as the baseline throughout the paper. Its outputs, marked with
+a star as (𝑆𝑡★, G𝑡★, 𝐼ˆ𝑡★), are the images that a faster strategy should
+
+Í
+★ +𝑇★
+★
+reproduce, and its latency 𝑇Π★ = 𝑇𝑡=1 𝑇sel,𝑡
+mat,𝑡 + 𝑇rend,𝑡 is the
+time it should beat, where the three terms are the latencies of S1,
+S2, and S3 for target 𝑡. Since the reuse enabled by Query Locality is
+approximate, we require bounded distortion rather than identical
+images, which leads to our problem:
+Definition 4 (3DGS Trajectory Rendering Problem).
+Given a structured 3DGS scene (A, 𝜃 ) and a trajectory Π, output
+(𝐼ˆ1, . . . , 𝐼ˆ𝑇 ) in trajectory order with the minimum wall-clock latency
+𝑇Π , while keeping the quality of the reference execution, i.e., Limg (𝐼ˆ𝑡 , 𝐼ˆ𝑡★) ≤
+𝜀 for every target 𝑡, where Limg is an image distortion measure and 𝜀
+is a small threshold.
+4
+EFFICIENT GAUSSIAN SELECTION
+Section 2.1 showed that rendering a view is a spatial range query
+over the scene. However, existing 3DGS pipelines never answer it
+as one: vanilla 3DGS projects every Gaussian and structured 3DGS
+projects every anchor, both by brute force on the GPU and as part
+of rendering. This section introduces spatial data management into
+this step to reduce the cost. We first review the two brute-force
+procedures in detail (§4.1 and §4.2.1), then replace them with a
+spatial index over anchor bounds (§4.2.2), and finally cut occluded
+space out of the query with an occluder index (§4.3).
+Here, 𝑇Π runs from the start of the trajectory until its last image
+is collected. Unlike 𝑇Π★, it need not be a sum of per-target latencies,
+since the steps of different targets may overlap.
+3
+schedule. First, §4 exploits O1 by indexing: an anchor index answers
+S1 as a spatial range query instead of a full scan, and an occluder
+index cuts holes into the query region for anchors hidden behind
+surfaces, so fewer anchors reach S2. Since this query needs neither
+projection nor decoding, it also frees S1 from the GPU, which O3
+requires. Second, §5 exploits O2 by sharing: it merges the requests
+of a group of consecutive targets and decodes each distinct anchor
+once under a shared source pose, while each target still performs
+S3 under its own pose. Third, §6 exploits O3 by scheduling: it answers the selections of a batch of groups on both the CPU and the
+GPU, split by their measured throughput, and then materializes and
+renders the batch’s groups on the GPU under a bounded budget of
+shared Gaussian rows. For each batch, GDM-GS thus runs S1 once
+per target on either processor, S2 once per group, and S3 once per
+target. Together, the three components reduce unnecessary inputs,
+eliminate repeated materialization, and shorten selection, while
+preserving the S1–S3 dependencies of each target.
+GDM-GS FRAMEWORK
+Definition 4 asks for a latency below 𝑇Π★ at nearly the reference
+quality. To this end, we first identify where the reference execution
+wastes latency, and then present GDM-GS, a data-management
+framework that removes each waste by decoupling the S1–S3 steps
+that the reference execution runs together.
+Optimization Opportunities. Combining the two pipeline features of Section 2.2 with the two trajectory properties of Section 2.3,
+the reference execution wastes latency at three levels, each tied to
+terms of 𝑇Π★:
+O1) Within a Target: S1 is the most time-consuming step. It
+scans all 𝑁𝑎 anchors, and it still passes to S2 anchors whose
+Gaussians are later rejected in S3 or hidden behind nearer
+surfaces, each costing 𝑛𝑜 decodes. A more selective S1 could
+reduce both the selection and the materialization terms.
+O2) Across Targets: By Query Locality, consecutive targets
+decode largely the same anchors. Decoding each requested
+anchor once for several targets reduces the materialization
+term, at the price of approximating per-target decoding.
+O3) Across Processors: By Advance Knowledge, all poses are
+known in advance and each 𝑆𝑡 depends only on 𝜋𝑡 , so the
+selections of many targets can be answered before any of
+them is decoded. Yet the reference execution answers every
+S1 on the GPU, one target after another, while the CPU
+stays idle. Once S1 no longer needs the GPU, answering
+these selections on both processors shortens the selection
+term.
+S3 stays per target in all three cases, since projection and blending
+depend on each pose.
+Framework Overview. GDM-GS exploits the three opportunities with three components, one per level, each answering a classical
+data management question: how to index, how to share, and how to
+4.1
+Standard 3DGS Gaussian Selection
+As illustrated in Figure 4-(a), given the Gaussian table G = {𝑔 𝑗 } and
+a pose 𝜋, 3DGS selects the primitives that may contribute to the
+image, i.e., those whose ellipsoids meet the frustum F (𝜋). Because
+an ellipsoid centered outside the frustum may still reach into it,
+testing the center 𝜇 𝑗 alone is insufficient. The renderer therefore
+evaluates the overlap on the image plane with two quantities: 1) the
+depth 𝑧 𝑗 (𝜋) of 𝜇 𝑗 along the viewing direction, and 2) the projected
+footprint 𝐵 𝑗 (𝜋), a bounded 2D region that represents the extent
+of the ellipsoid on the image plane. With Ω the image domain
+and 𝑧 min the
+predicate is
+ depth of the
+ near
+ plane, the selection
+
+𝑃 (𝑔 𝑗 , 𝜋) = 𝑧 𝑗 (𝜋) > 𝑧 min ∧ 𝐵 𝑗 (𝜋) ∩ Ω ≠ ∅ .
+The procedure evaluates 𝑃 record by record. It first tests the
+inexpensive depth condition and discards the records that fail it;
+for each remaining record, it computes the footprint and tests its
+intersection with Ω; finally, it compacts the qualifying IDs into a
+candidate sequence. In Figure 4-(a), 𝜇𝑖 and the other green footprints
+qualify, 𝜇 𝑗 fails the depth test and is discarded without projection,
+and 𝜇𝑘 and the other red footprints are projected but miss Ω.
+Complexity Analysis. Each test takes constant time, so selection takes Θ(𝑁𝑔 ) work and 𝑂 (𝑁𝑔 ) space for the mask and the
+output. From a data-management perspective, this is a full-table
+scan whose per-row predicate is a pose-dependent projection. No
+access method is involved: every record undergoes the depth test,
+and every depth-qualified record pays for its footprint even when it
+is rejected (red footprints in (a)). It should be noted that this scan is
+4
+Compute Anchor Projected Footprints
+Compute Projected Footprints
+Footprints Intersection
+𝐵" (𝜋)
+Im
+a
+𝜇"
+View Frustum ℱ 𝜋
+ge
+Anchors
+gio
+n𝛀
+Selected Anchors
+Spatial Bounds
+Im
+a
+Re
+Mesh-Pruned Spatial Range Bound Query
+Selected Anchors
+Gaussian Decoding
+Rejected Projected Footprint
+Retained Projected Footprint
+Spatial Range Bound Query
+Anchor Footprints Intersection
+ge
+Pruned Anchors
+Re
+gio
+n𝛀
+z
+𝐵" (𝜋)
+𝜇#
+𝜇!
+Camera Depth 𝑧!
+Pose
+𝜋
+a 3D Gaussian Selection
+Camera
+Pose
+𝜋
+Camera
+Pose
+𝜋
+b Projected Anchor Selection
+Camera
+Pose
+𝜋
+𝑐 Spatial Indexed Anchor Selection 𝑑 Mesh-Pruned Index Anchor Selection
+Figure 4: View-dependent selection for 3D Gaussian splatting
+not a separate query: it is fused into the preprocessing of the GPU
+rasterizer, so spatial filtering is a by-product of rendering.
+4.2
+on all 𝑁𝑎 records by a scan. We remove the two obstacles in turn:
+Reduction 1 replaces the projection with a pose-independent key,
+and Reduction 2 indexes these keys.
+Reduction 1: Selection without Decoding or Projection. An
+anchor 𝑎𝑖 is not itself a Gaussian: its Gaussians are displaced from
+𝑝𝑖 and have spatial extent, so testing 𝑝𝑖 alone may miss a displaced
+Gaussian that reaches the frustum. However, Section 2.1 shows that
+𝑝𝑖 and 𝑠𝑖 alone determine where these Gaussians can lie. Specifically,
+the 𝑛𝑜 candidate centers 𝜇𝑖,𝑘 = 𝑝𝑖 +Δ𝑖,𝑘 are known without decoding,
+and we enclose them in the axis-aligned box 𝐶𝑖 = [𝑙𝑖 , 𝑢𝑖 ], whose
+corners are their coordinate-wise minima and maxima. Let 𝑟¯𝑖 be a
+conservative bound on the world-space radius of any Gaussian of
+𝑎𝑖 , given by 𝑠𝑖 and the renderer’s
+ finite support. The indexed bound
+of 𝑎𝑖 is 𝐸𝑖 = 𝑙𝑖 − 𝑟¯𝑖 1, 𝑢𝑖 + 𝑟¯𝑖 1 , 1 = (1, 1, 1) ⊤ .
+Unlike a projected footprint, 𝐸𝑖 is pose-independent and computed once per scene. An anchor whose bound misses F (𝜋) can be
+discarded in S1 without decoding or projecting anything; surviving
+anchors still proceed to S2 and to the exact tests of S3, so 𝐸𝑖 is a
+filter rather than a replacement for them.
+Reduction 2: Indexed Spatial Range Query. A scan over {𝐸𝑖 }
+still examines all 𝑁𝑎 records. We therefore treat the bounds as the
+keys of a 3D range query, 𝑄 (𝜋) = { 𝑖 | 𝐸𝑖 ∩ F (𝜋) ≠ ∅ }, answered
+by an index that is built once per scene, while each pose supplies a
+new query region.
+Index Structure. To pack nearby bounds into contiguous storage, we sort the anchors by the Morton code 𝑚𝑖 of their bound
+centers (𝑙𝑖 + 𝑢𝑖 )/2, obtained by normalizing the coordinates to
+the scene extent, quantizing them, and interleaving their bits. The
+sorted IDs form the packed array 𝑞𝐴 , which we split into leaves of
+at most 𝑏 consecutive IDs. A binary radix tree groups the leaves by
+the longest shared prefix of their first keys, like a linearized R-tree
+laid out in Morton order. Each node 𝑣 stores its two children, the
+interval [𝑠 𝑣 , 𝑒 𝑣 ) of 𝑞𝐴 covered by its subtree, and a group bound 𝐸 𝑣
+that contains every descendant bound. Morton order thus decides
+which anchors are grouped and makes every subtree one contiguous
+ID range, whereas all geometric tests use the real-valued bounds.
+Figure 5-(a,c,d) shows eight anchors on a two-bit grid, sorted into
+𝑞𝐴 = ⟨4, 1, 6, 3, 2, 7, 5, 0⟩ and packed into leaves 𝐿0, . . . , 𝐿3 with 𝑏 = 2.
+Computing the bounds takes Θ(𝑁𝑎 𝑛𝑜 ) time, encoding Θ(𝑁𝑎 ),
+sorting 𝑂 (𝑁𝑎 log 𝑁𝑎 ), and building the tree with its group bounds
+Θ(𝑁𝑎 ), so construction takes 𝑂 (𝑁𝑎 (𝑛𝑜 + log 𝑁𝑎 )) once per scene.
+Efficient Spatial-Based Anchor Selection
+The Gaussian-level scan examines Θ(𝑁𝑔 ) primitives individually,
+although most of them lie outside the view. Structured 3DGS offers
+a coarser selection unit, the anchor. We first review how existing
+methods use it, and then show how we index it.
+4.2.1 Existing Projected Anchor Selection. As introduced in
+§2.1, an anchor stands for up to 𝑛𝑜 Gaussians, so a group of candidate Gaussians can be excluded together before decoding. As shown
+in Figure 4-(b), it first uses 𝑝𝑖 and ℓ𝑖 for the LoD rule, admitting finer
+levels in nearby regions and coarser levels in distant ones. This
+𝑂 (𝑁𝑎 ) scan decides LoD eligibility, not geometric visibility. Eligible
+anchors then undergo two levels of geometric filtering, separated
+by Gaussian materialization:
+Step 1: Anchor-proxy filtering before decoding. In S1, the stored geometry of each eligible anchor defines a lightweight proxy, whose
+projected extent is tested against Ω. This costs 𝑂 (1) per anchor and
+𝑂 (𝑁𝑎 ) in total. The survivors form 𝑆𝑡 with 𝐾𝑡 = |𝑆𝑡 | and enter S2,
+which decodes Θ(𝐾𝑡 𝑛𝑜 ) anchors into |G𝑡 | ≤ 𝐾𝑡 𝑛𝑜 Gaussians.
+Step 2: Gaussian-level filtering after decoding. In S3, each decoded
+Gaussian is tested with the predicate 𝑃 of Section 4.1, which costs
+𝑂 (|G𝑡 |). Passing the anchor proxy does not guarantee passing 𝑃,
+so a Gaussian rejected here has already paid for its decoding.
+Together, the two levels cost 𝑂 (𝑁𝑎 +|G𝑡 |) geometric work, which
+is less than Θ(𝑁𝑔 ) because the scan runs over fewer records. Nevertheless, the method remains a brute-force scan on the GPU: every
+anchor, including those far outside the view, is projected at every frame, and filtering still happens inside the rendering pipeline
+rather than as a query over stored data. Thus, neither vanilla nor
+structured 3DGS manages its primitives as spatial data.
+4.2.2 Spatial Index-Based Anchor Selection. We take the opposite view: S1 is a range query over the anchor table, so it should
+be answered by a spatial index rather than by projecting every
+record. To the best of our knowledge, no existing 3DGS pipeline
+answers selection this way. Two obstacles stand in the way: 1) The
+per-row predicate is a pose-dependent projection, which no index
+can store; 2) Even an indexable predicate would still be evaluated
+5
+(a) Frustum Query and Spatial Bounds
+(b) Frustum Q𝐿! uery on Z=0 Slice
+(c) Morton Index and Query Decisions
+Bound
+Center 𝒄𝒊
+Morton
+Code 𝒎𝒊
+Decimal
+Value
+Leaf
+Node
+1.0
+𝑎#
+(0,0,0)
+000000
+0
+𝐿"
+0.5
+𝑎$
+(0,1,0)
+000010
+2
+𝐿"
+0.0
+𝑎%
+(1,0,0)
+000100
+4
+𝐿$
+−0.5
+𝑎&
+(1,1,0)
+000110
+6
+𝐿$
+𝑎'
+(2,0,0)
+100000
+32
+𝐿'
+𝑎(
+(2,1,0)
+100010
+34
+𝐿'
+𝑎)
+(3,2,0)
+110100
+52
+𝐿&
+𝑎"
+(3,3,0)
+110110
+54
+𝐿&
+z
+a1
+a0
+a3
+a4
+Camera π
+a7
+a5
+a6
+a2
+3
+2
+0
+1
+1
+x (V
+iewin
+g Dir 2
+ectio
+n)
+3
+(d) Anchor Morton Codes
+Original
+Anchor
+y
+0
+Figure 5: Anchor Index and Frustum Query Example
+The index stores 𝑞𝐴 , the bounds, and 𝑂 (𝑁𝑎 /𝑏) nodes of constant
+size, i.e., Θ(𝑁𝑎 ) space, independent of 𝑛𝑜 and of the pose.
+Query Processing. The query walks the tree from the root
+and classifies each group bound 𝐸 𝑣 by box–plane tests against the
+constantly many planes of F (𝜋). For a box with center 𝑐 and halfwidths ℎ and an inward plane 𝑛 ⊤𝑥 + 𝑑 ≥ 0, every point of the box
+has a signed value within [ 𝑛 ⊤𝑐 + 𝑑 − |𝑛| ⊤ℎ, 𝑛 ⊤𝑐 + 𝑑 + |𝑛| ⊤ℎ ], so
+each test takes 𝑂 (1) time. The three outcomes are the standard
+spatial-index decisions of Algorithm 1:
+• Cull: 𝐸 𝑣 lies outside some plane, so the subtree is discarded.
+• Keep: 𝐸 𝑣 lies inside every plane, i.e., 𝐸 𝑣 ⊆ F (𝜋), so the
+interval 𝑞𝐴 [𝑠 𝑣 : 𝑒 𝑣 ) is reported without testing any descendant.
+• Descend: otherwise, the walk recurses; a leaf tests each 𝐸𝑖 .
+In Figure 5-(b,c), one Cull skips the four anchors of the left subtree, Keep reports 𝐿2 = (2, 7) as an interval, and only 𝐿3 is refined, returning ⟨2, 7, 5⟩. Let 𝑁𝑡node and 𝑁𝑡refine be the numbers
+of classified nodes and refined anchors for 𝜋𝑡 . The query takes
+𝑂 (𝑁𝑡node + 𝑁𝑡refine + |𝑄 (𝜋𝑡 )|) time. It degrades to 𝑂 (𝑁𝑎 ) only if the
+frustum meets every bound, whereas in trajectories the field of
+view is small compared with the scene, so Cull and Keep typically
+resolve most of the tree near the root. Unlike the brute-force scans
+of §4.1 and §4.2.1, the cost thus follows how much of the scene the
+view covers rather than the size of the scene.
+Correctness. As for any database range index, we separate
+two statements: the keys are a conservative surrogate of the true
+predicate, and the tree answers the key predicate exactly.
+Algorithm 1: Frustum Index Query
+Input: Index 𝐼𝐴 = (𝑞𝐴 , tree); pose 𝜋 with planes of F (𝜋 )
+Output: ID sequence of 𝑄 (𝜋 ) = {𝑖 | 𝐸𝑖 ∩ F (𝜋 ) ≠ ∅ }
+1 Initialize an empty output list 𝑂;
+2 FrustumWalk(root, 𝜋 , 𝑂);
+3 return 𝑂;
+4 Function FrustumWalk(𝑣, 𝜋, 𝑂):
+5
+Test 𝐸 𝑣 against the planes of F (𝜋 ) ⊲ 𝑂 (1) Box–Plane tests;
+6
+if Cull then
+7
+return
+⊲ Prune the whole subtree;
+8
+9
+10
+11
+12
+13
+14
+15
+16
+else if Keep then
+Append 𝑞𝐴 [𝑠 𝑣 : 𝑒 𝑣 ) to 𝑂; return;
+else if 𝑣 is a leaf then
+for each original ID 𝑖 in 𝑞𝐴 [𝑠 𝑣 : 𝑒 𝑣 ) do
+if 𝐸𝑖 ∩ F (𝜋 ) ≠ ∅ then
+Append 𝑖 to 𝑂;
+return;
+FrustumWalk(left child of 𝑣, 𝜋 , 𝑂);
+FrustumWalk(right child of 𝑣, 𝜋 , 𝑂);
+positives come from conservative bounds, which S3 resolves, and
+from anchors hidden behind surfaces, which we address next.
+4.3
+Occluder-Pruned Anchor Selection
+𝑄 (𝜋) still contains anchors that lie in the frustum but behind nearer
+surfaces, as illustrated in Figure 4-(d), and their Gaussians contribute little or nothing to the image. Vanilla and structured 3DGS
+do not filter such Gaussians at all: they are decoded, projected,
+and sorted, and only alpha blending makes them invisible. ProxyGS [13] uses mesh-based occlusion to skip decoding such anchors,
+but they are still selected and tested one by one. We instead remove
+occluded space from the query region itself: §4.3.1 builds an occluder index over the solid space of the scene, and §4.3.2 uses it to
+cut holes into the frustum before the anchor index is searched.
+Lemma 1 (Filter Completeness). If any Gaussian that 𝑎𝑖
+can generate intersects F (𝜋), then 𝐸𝑖 ∩ F (𝜋) ≠ ∅, hence 𝑖 ∈ 𝑄 (𝜋).
+Proof. Every generated center lies in 𝐶𝑖 , and every generated
+support lies in its 𝑟¯𝑖 -expansion 𝐸𝑖 , so an intersecting support meets
+𝐸𝑖 ∩ F (𝜋).
+□
+Lemma 2 (Exact Range Query). Alg. 1 returns exactly 𝑄 (𝜋).
+Proof. Cull is sound because 𝐸 𝑣 contains every descendant
+bound; Keep is complete because every descendant satisfies 𝐸𝑖 ⊆
+𝐸 𝑣 ⊆ F (𝜋); and Descend partitions the ID range, with leaves testing
+each record.
+□
+4.3.1 Occluder Index. The anchor bounds cannot serve as occluders, because 𝐸𝑖 may contain empty space, and whether its Gaussians block anything depends on decoded attributes, which we aim
+not to compute. The reconstructed mesh, stored as a vertex table
+𝑉 and a triangle table 𝐹 with 𝑁𝑚 = |𝐹 |, does describe the blocking
+surfaces. However, a single triangle can hardly hide a whole 𝐸𝑖 , and
+testing 𝑁𝑚 triangles against every bound would cost more than the
+Together, the two lemmas give the filter-and-refine guarantee
+that S1 needs: no contributing anchor is lost, and anchors whose
+bounds miss the frustum are never decoded. The remaining false
+6
+decoding it saves. Therefore, we manage the space the triangles
+enclose. The surface separates free space, from which the cameras
+observe the scene, and solid space inside objects, which we treat as
+opaque. Since the mesh and the anchors come from the same point
+cloud, we discretize solid space on the Morton grid of §4.2.2, using
+its cells at a fixed level 𝐿 as a leaf grid of 𝐺 = 8𝐿 cells.
+clips everything in front of the near plane, a full cell that crosses
+this plane, e.g., one containing the camera center, may not block the
+view; it is split into its eight children, which are full by Lemma 3,
+and leaf cells that still cross the plane are skipped. The output is
+the set 𝐶 (𝜋) of occluder cells that meet the frustum and lie beyond
+the near plane.
+Definition 5 (Occluder Cell). A cell is an occluder cell if
+it lies entirely in solid space.
+Definition 6 (Hole). For a cell 𝑐 ∈ 𝐶 (𝜋), the hole H𝑐 (𝜋)
+is the set of points 𝑝 such that the segment from 𝑜 (𝜋) to 𝑝 passes
+through 𝑐 before reaching 𝑝. The holed frustum is FM (𝜋) = F (𝜋) \
+Ð
+𝑐 ∈𝐶 (𝜋 ) H𝑐 (𝜋).
+Leaf cells are classified in two passes. Every cell met by a triangle
+is a boundary cell and never an occluder cell; a flood fill from the
+cells of the training camera centers, which lie in free space, then
+marks the reachable non-boundary cells as free and the unreachable
+ones as occluder cells. A gap in the mesh can only let the flood fill
+leak into solid space and turn occluder cells into free ones; it never
+marks a cell reachable from the cameras as solid. This mirrors the
+anchor bounds:
+Since 𝑜 (𝜋) lies outside 𝑐, the lines of sight through 𝑐 form a
+convex cone bounded by the planes through 𝑜 (𝜋) and the silhouette
+edges of 𝑐, and a point of this cone lies behind 𝑐 exactly when it is
+on the inner side of every face of 𝑐 that faces the camera. Hence
+H𝑐 (𝜋) is a convex polyhedron with at most nine planes, like the
+frustum, and the same box–plane tests decide whether a box lies
+inside or outside it.
+Property 1 (Two-Sided Conservativeness). An anchor
+bound over-approximates the space its Gaussians may occupy and is
+used only to decide what is visible; an occluder cell under-approximates
+the space that blocks the view and is used only to decide what is hidden.
+An error on either side keeps more anchors, never fewer.
+Lemma 4 (Hole Soundness). If 𝐸𝑖 ⊆ H𝑐 (𝜋) for some 𝑐 ∈ 𝐶 (𝜋),
+then no Gaussian of 𝑎𝑖 can contribute to the view.
+Proof. By the construction of 𝐸𝑖 (Lemma 1), every Gaussian of
+𝑎𝑖 lies in H𝑐 (𝜋), so every line of sight to it passes through 𝑐, which
+is solid and beyond the near plane.
+□
+However, a leaf cell is small, and a bound typically straddles
+several cells, each hiding only part of it. We therefore merge occluder cells bottom-up in an octree on the same grid, where the
+eight children of a node 𝑢 split its cell 𝑐𝑢 in half along each axis.
+Since a bound that only partially meets holes may still be visible,
+the anchors to retrieve are
+
+𝑄 M (𝜋) = 𝑖 𝐸𝑖 ∩ F (𝜋) ≠ ∅ ∧ ∀𝑐 ∈ 𝐶 (𝜋) : 𝐸𝑖 ⊈ H𝑐 (𝜋) . (1)
+Lemma 3 (Hierarchical Occluder Merge). A node 𝑢 is
+an occluder cell if and only if all eight children of 𝑢 are occluder cells.
+We test holes one at a time rather than their union, whose coverage
+test is expensive. A bound hidden only jointly by several holes is
+therefore safely kept, and merging reduces such cases by making
+each hole as large as possible. Thus, 𝑄 M (𝜋) contains every anchor
+whose bound meets FM (𝜋) and is contained in 𝑄 (𝜋).
+Step 2: Anchor Query on the Holed Frustum. We answer
+Eq. (1) with the walk of Algorithm 1, changing two decisions: a node
+is also culled if 𝐸 𝑣 lies inside a single hole, since its whole subtree
+is then hidden by Lemma 4, and it is kept only if 𝐸 𝑣 ⊆ F (𝜋) and 𝐸 𝑣
+meets no hole. Both decisions stop the search early. To avoid testing
+every hole at every node, the walk passes to the children of 𝑣 only
+the holes that 𝐸 𝑣 is not outside of, since a hole that misses 𝐸 𝑣 also
+misses every descendant bound. Keep then reduces to 𝐸 𝑣 ⊆ F (𝜋)
+with an empty hole list, and deeper nodes test only nearby holes.
+Proof. The eight children partition 𝑐𝑢 exactly, so 𝑐𝑢 lies in solid
+space if and only if every child does.
+□
+Merging thus produces cells large enough to hide a whole bound,
+while a mixed node is never an occluder cell, so no incomplete solid
+is used. The result is a region octree, denoted 𝐼𝑂 , whose nodes are
+full (an occluder cell), empty (no occluder cell inside), or partial.
+Full nodes are stored as leaves, empty nodes are omitted, and partial nodes store their non-empty children. Nodes are addressed by
+Morton prefixes, so 𝐼𝑂 shares the coordinate system of the anchor
+index while remaining a separate index. Construction marks boundary cells per triangle and visits each leaf cell once in the flood fill
+and the merge, taking 𝑂 (𝑁𝑚 + 𝐺) time when each triangle meets
+a bounded number of cells. Since every partial node contains a
+boundary cell and every stored full node has a partial parent, 𝐼𝑂
+stores 𝑂 (𝑁𝑏 𝐿) nodes for 𝑁𝑏 boundary cells, which grows with the
+mesh area rather than with the enclosed volume.
+Lemma 5 (Safe Pruning). Every anchor that the holed walk
+drops either lies outside 𝑄 (𝜋) or has its bound inside a retrieved hole.
+Hence, if solid space is opaque, the walk never drops an anchor that
+can contribute to the view.
+4.3.2 Holed-Frustum Query. With 𝐼𝑂 in place, a pose is answered in two steps: 1) we first retrieve the occluder cells in the
+frustum and turn each of them into a hole in the query region, and
+then 2) query the anchor index with this holed frustum. Since all
+holes are known before the anchor index is searched, every decision
+of the second step is final.
+Step 1: Occluder Retrieval. This step is a frustum range query
+on 𝐼𝑂 with the box–plane tests of Section 4.2.2: a node whose cell
+misses F (𝜋) is culled, a partial node is descended, and a full node is
+reported as the coarsest occluder cell on its path. Since the renderer
+Proof. A hole leaves the list at 𝑣 only when 𝐸 𝑣 or an ancestor bound lies outside it, so removing it from the list drops no
+descendant. Cull by the frustum drops only IDs outside 𝑄 (𝜋), as in
+Lemma 2. Cull by a hole 𝑐 drops only IDs with 𝐸𝑖 ⊆ 𝐸 𝑣 ⊆ H𝑐 (𝜋),
+and a leaf drops an ID only if 𝐸𝑖 misses F (𝜋) or lies inside a hole of
+its list. Every dropped ID of 𝑄 (𝜋) therefore lies inside a hole, and
+Lemma 4 applies.
+□
+It should be noted that Lemma 5 guarantees safety, not completeness: the walk removes the hidden anchors that the retrieved holes
+7
+can prove hidden, but some hidden anchors may survive. This happens when a bound is hidden only jointly by several holes, when
+the mesh misses or leaves open an occluding surface so that the
+flood fill marks the space behind it as free (Property 1), or when an
+occluder is thinner than a leaf cell and thus yields only boundary
+cells. Such anchors are decoded and resolved by S3, exactly as in
+the baseline. Mesh quality therefore affects how many anchors are
+pruned, but not which visible anchors are kept.
+Complexity. Step 1 visits 𝑁𝑡occ nodes of 𝐼𝑂 with 𝑂 (1) work each.
+Step 2 visits 𝑁𝑡node nodes and 𝑁𝑡refine records of the holed walk, each
+of which additionally tests the holes in its list, so it takes 𝑂 (𝑁𝑡node +
+
+𝑁𝑡refine ) (1 + |𝐶 (𝜋𝑡 )|) time in the worst case. Holes add a reason to
+Cull, which stops the search above hidden subtrees, but they narrow
+Keep, which may force a descent where a hole boundary crosses a
+bound; the output, however, only shrinks, since 𝑄 M (𝜋𝑡 ) ⊆ 𝑄 (𝜋𝑡 ).
+Finally, S1 applies the LoD rule of § 2.2 to the retrieved IDs and
+returns 𝑆 (𝜋𝑡 ) ⊆ 𝑄 M (𝜋𝑡 ) to S2, as shown in Figure 4-(d).
+5
+Target Poses E
+(a) Per-target Pose Selection
+5.2
+(d) Pose Render
+Gaussian Share
+For a group 𝐸 and a source pose 𝜋𝐸src , the shared data is
+
+G𝐸src = Dec𝜃 𝑈𝐸 , 𝜋𝐸src ,
+𝑁𝑔,𝐸 = |G𝐸src | ≤ 𝑚𝐸 𝑛𝑜 .
+(5)
+Each row 𝑟 stores the attributes of Definition 1 decoded under 𝜋𝐸src ,
+its parent anchor ID 𝑖𝑟 , and its candidate-offset ID 𝜅𝑟 ; rows are
+read-only.
+The decoder evaluates the 𝑚𝐸 × 𝑛𝑜 candidates and keeps those
+with positive opacity under 𝜋𝐸src . A prefix sum over this mask assigns
+each survivor its output position, and its array coordinates give
+(𝑖𝑟 , 𝜅𝑟 ), so the output is dense. A row reaches its targets through 𝑖𝑟 ,
+i.e., through row (𝑏𝑖𝑟 ,𝑡 )𝑡 ∈𝐸 of Eq. (4), without storing its own copy.
+Source Pose. Shared rows are exact only at the source pose and
+approximate the decode of every other target. If a target camera
+center lies within 𝛿 of the source one, the triangle inequality bounds
+the change in the viewing distance of an anchor at distance 𝐷 > 𝛿
+by 𝛿, and its viewing direction changes by at most arcsin(𝛿/𝐷).
+The deviation thus grows with 𝛿, so we minimize the largest 𝛿 in
+the group by placing 𝜋𝐸src at the midpoint 𝜏 + (𝑘 − 1)/2: the central
+target for odd 𝑘, and for even 𝑘 a pose whose camera center is the
+midpoint of the two central ones (the decoder ignores orientation).
+If consecutive camera centers are at most 𝜂 apart, every target lies
+within 𝜂 (𝑘−1)/2 of the source, half the bound of decoding at the first
+target. The opacity mask, and hence the set of retained candidates,
+is also decided at the source. The resulting image distortion is
+evaluated against the quality requirement of Definition 4 in §7.
+Shared Storage. Decoding 𝑈𝐸 once reduces the group’s neural
+Í
+work from Θ(𝑛𝑜 𝑡 ∈𝐸 𝐾𝑡 ) to Θ(𝑛𝑜 𝑚𝐸 ), i.e., by 𝜌 𝐸 . However, if each
+target then gathered its own copy of the rows it requests, the group
+Í
+would still copy Θ( 𝑡 ∈𝐸 |G𝑡 |) rows, up to Θ(𝑘𝑁𝑔,𝐸 ). We therefore
+keep a single copy in Θ(𝑁𝑔,𝐸 ) space and let each target refer to
+it through its column of Eq. (4), as in the late materialization of
+column stores.
+Anchor Union
+Since query locality holds between neighboring poses and all poses
+are known in advance, we partition the trajectory into consecutive,
+non-overlapping groups of configured length 𝐾. Each group
+1 ≤ 𝑘 ≤ 𝐾,
+(c) Gaussian Share
+𝑈𝐸 is never filtered by the frustum or LoD of a single pose, since
+that could drop anchors requested by another target.
+SHARED MATERIALIZATION
+𝐸 = {𝜏, 𝜏 + 1, . . . , 𝜏 + 𝑘 − 1},
+(b) Anchor Union
+Reuse Shared Attributes
+Figure 6: Overview of Shared Materialization.
+§4 improves efficiency within a single view. However, consecutive
+poses of a trajectory observe largely the same scene content (Query
+Locality in §2.3), so their selected sets overlap, and the vanilla
+pipeline decodes the common anchors again at every frame. In this
+section, we decode each such anchor once for a group of neighboring targets and share the resulting Gaussians, while every target
+keeps its own selection 𝑆𝑡 . The obstacle is that decoding is viewdependent, so shared rows only approximate per-target decoding;
+we therefore share only within small groups of nearby poses. As
+illustrated in Figure 6, §5.1 merges the requests of a group, §5.2
+decodes them once under a common source pose, and §5.3 renders
+each target from the shared rows.
+5.1
+Decode Once
+Group
+Midpoint
+Pose
+(2)
+contains 𝑘 targets; only the final group may be shorter than 𝐾.
+Within a group, we merge the selected sets by original anchor ID:
+Ø
+𝑈𝐸 =
+𝑆𝑡 ,
+𝑚𝐸 = |𝑈𝐸 |.
+(3)
+𝑡 ∈𝐸
+Í
+Each requested anchor appears once in 𝑈𝐸 , so the 𝑡 ∈𝐸 𝐾𝑡 pertarget requests become 𝑚𝐸 decoding inputs. The reuse factor 𝜌 𝐸 =
+Í
+𝑡 ∈𝐸 𝐾𝑡 /𝑚 𝐸 ranges from 1 (disjoint requests) to 𝑘 (identical requests), and it is exactly the factor by which §5.2 reduces decoding.
+The union is a grouping query: grouping the request pairs (𝑖, 𝑡),
+𝑖 ∈ 𝑆𝑡 , by anchor ID yields 𝑈𝐸 together with the membership table
+(
+1, 𝑖 ∈ 𝑆𝑡 ,
+𝑏𝑖,𝑡 =
+𝑖 ∈ 𝑈𝐸 , 𝑡 ∈ 𝐸.
+(4)
+0, 𝑖 ∉ 𝑆𝑡 ,
+5.3
+Pose Render
+For each target 𝑡 ∈ 𝐸,
+ its column of Eq. (4) selects its logical input
+(Definition 3): G𝑡 = 𝑟 ∈ G𝐸src 𝑏𝑖𝑟 ,𝑡 = 1 . Since 𝑏𝑖𝑟 ,𝑡 = 1 if and only
+if 𝑖𝑟 ∈ 𝑆𝑡 , and 𝑈𝐸 is never filtered by the source pose, G𝑡 contains
+exactly the retained rows of the anchors in 𝑆𝑡 . Sharing thus changes
+the attribute values a target consumes, but never the anchors it
+requested.
+We evaluate it by sorting the pairs by anchor ID, which stores 𝑈𝐸
+in deterministic ID order and returns the position of every request
+in 𝑈𝐸 . This inverse mapping sets the bits of Eq. (4) directly, in
+Í
+Í
+𝑂 ( 𝑡 𝐾𝑡 log 𝑡 𝐾𝑡 ) time and 𝑘 𝑚𝐸 bits. The union is only a decoding
+input: each target keeps its own 𝑆𝑡 ⊆ 𝑈𝐸 as column 𝑡 of Eq. (4), and
+8
+GPU
+𝐒𝟏 𝐌𝟏 𝐑 𝟏 𝐒𝟓 𝐌𝟓 𝐑 𝟓 …
+Projected positions, footprints, and depths, however, depend
+on 𝜋𝑡 . Each target therefore projects the shared rows into targetprivate buffers, disables the rows outside G𝑡 or invalid under 𝜋𝑡
+(Section 4.1) by zeroing their radii and opacities, and completes S3
+Image Rendering under 𝜋𝑡 . A group thus projects Θ(𝑘𝑁𝑔,𝐸 ) rows
+Í
+rather than Θ( 𝑡 ∈𝐸 |G𝑡 |), which is the price of avoiding copies; a
+zero-radius row covers no image tile, so depth sorting and blending
+still process only G𝑡 . Since the shared rows are read-only and all
+target-specific results are private, the 𝑘 targets of a group can render
+concurrently, which Section 6 exploits.
+Group Length. A longer group raises 𝜌 𝐸 up to 𝑘, but it moves
+targets farther from the source, enlarges the shared data 𝑁𝑔,𝐸 held
+until the last target of the group finishes, and delays decoding until
+all 𝑘 selections are ready. 𝐾 therefore balances decoding savings
+against fidelity and memory, and § 6 bounds the shared data retained
+by concurrent groups.
+6
+𝐒𝟔 𝐌𝟔 𝐑 𝟔 …
+𝐒𝟑 𝐌𝟑 𝐑 𝟑
+𝐒𝟕 𝐌𝟕 𝐑 𝟕 …
+𝐒𝟑
+…
+GPU
+GPU
+𝐒𝟓 … 𝐌𝟏𝟐𝟑𝟒 𝐑 𝟏 𝐑 𝟐 𝐑 𝟑 𝐑 𝟒 …
+𝐒𝟔 … 𝐌𝟓𝟔𝟕𝟖 𝐑 𝟓 𝐑 𝟔 𝐑 𝟕 𝐑 𝟖 …
+𝐒𝟕 … 𝐌𝟗,𝟏𝟎,.. 𝐑 𝟗 𝐑 𝟏𝟎 𝐑 𝟏𝟏 𝐑 𝟏𝟐 …
+𝐒𝟒 𝐌𝟒 𝐑 𝟒
+𝐒𝟖 𝐌𝟖 𝐑 𝟖 …
+𝐒𝟒
+…
+𝐒𝟖
+(a) 3DGS GPU Pipeline
+…
+𝐌…. 𝐑 𝟏𝟑 𝐑 𝟏𝟒 𝐑 𝟏𝟓 𝐑 𝟏𝟔 …
+(b) GDM-GS Hybrid Pipeline
+Figure 7: GPU-CPU Hybrid Parallelization
+Groups enter the slots in trajectory order and are admitted only
+when their exact retained row count 𝑁𝑔,𝐸 fits into the remaining
+shared-row budget 𝐶; the rows of a group are released after its last
+target finishes. Retained Gaussian data thus never exceed 𝐶, and
+since admission follows trajectory order, a later group never holds
+rows that an earlier group is waiting for.
+The schedule changes neither 𝑆𝑡 nor 𝑈𝐸 , so it introduces no approximation beyond the shared source pose of §5, and the images
+do not depend on which processor computed each selection. Its savings complement those of §5: Stage 1 shortens Selection by using
+both processors, as quantified in §6.2, while Stage 2 inherits the reÍ
+duction of Materialization inputs from 𝑡 ∈𝐸 𝐾𝑡 to 𝑚𝐸 per group;
+Rendering remains per target. Figure 7(b) illustrates the resulting
+order: parallel CPU and GPU Selections, one Materialization
+per group, and separate Renderings for its targets.
+DECOUPLE GPU–CPU HYBRID PIPELINE
+This section exploits O3 of §3, which concerns how this work is executed. Figure 7 shows a further opportunity in how this work
+is executed. In the reference pipeline (Figure 7(a)), Selection,
+Materialization, and Rendering are bound to each target on
+the GPU. Although the GPU can run several targets concurrently,
+materialization for a target still waits for its Selection, and the
+CPU stays idle because the projection-based Selection of existing
+methods runs on the GPU. Once Selection is expressed as the spatial queries of §4, it neither decodes Gaussian attributes nor depends
+on other targets’ selections, so either processor can execute it. We
+exploit this separation to run Selection for the known trajectory
+on both CPU and GPU, then materialize and render groups from
+the collected results (Figure 7(b)).
+6.1
+𝐒𝟐 𝐌𝟐 𝐑 𝟐
+CPU
+𝐒𝟏 …
+𝐒𝟐 …
+6.2
+Balancing CPU and GPU Selection
+Stage 1 ends when the slower processor finishes, so the batch should
+be split such that neither processor finishes substantially earlier
+than the other. Let 𝑛 be the number of targets in a batch, and let
+𝑥𝐶 and 𝑥𝐺 be the numbers of Selection queries assigned to the
+CPU and the GPU, with 𝑥𝐶 + 𝑥𝐺 = 𝑛. We measure the effective
+Selection times per target, 𝑐𝐶 and 𝑐𝐺 , at the chosen CPU worker
+count and GPU query concurrency, where 𝑐𝐶 includes producing
+and transferring the IDs. These are batch times divided by the number of queries rather than single-query latencies, so they account
+for parallel execution on each processor. For queries of comparable
+cost, the CPU and the GPU finish after about 𝑐𝐶 𝑥𝐶 and 𝑐𝐺 𝑥𝐺 , so
+Stage 1 takes
+
+𝐿 = max 𝑐𝐶 𝑥𝐶 , 𝑐𝐺 𝑥𝐺 ,
+(6)
+Separating Selection from Rendering
+We process the trajectory in batches of complete groups of Eq. (2),
+and each batch in two stages separated by a barrier.
+Stage 1: Selection. For every target 𝑡 of the batch, Selection
+computes the selected set 𝑆𝑡 of Definition 3. Each 𝑆𝑡 is an independent query result, so the CPU and the GPU both hold read-only
+copies of the anchor index 𝐼𝐴 and the occluder index 𝐼𝑂 , execute
+the predicates of §4, and return IDs in the same increasing originalID order. CPU workers use private traversal and output buffers,
+so queries for different targets run across CPU cores, while GPU
+queries run concurrently within the device’s resources. Only the
+CPU-produced ID lists are transferred to the GPU, and no Gaussian
+attributes are decoded in this stage.
+Barrier. Stage 2 starts only after every Selection of the batch
+has finished. A group needs the selections of all its targets to form
+𝑈𝐸 , and §6.2 may assign the targets of one group to different processors; the barrier therefore keeps each processor’s work independent
+of the other’s progress. Its price is the storage of the selected IDs of
+Í
+the batch, 𝑂 ( 𝑡 𝐾𝑡 ), which the batch size bounds.
+Stage 2: Materialization and Rendering. For each group 𝐸,
+the GPU merges (𝑆𝑡 )𝑡 ∈𝐸 into 𝑈𝐸 and 𝑏𝑖,𝑡 (§5.1), decodes 𝑈𝐸 once
+under the source pose (§5.2), and lets each target render from the
+shared rows (§5.3). Up to 𝐵 groups occupy GPU execution slots
+at a time, and each group renders up to 𝑃rend targets concurrently.
+which we minimize subject to 𝑥𝐶 +𝑥𝐺 = 𝑛 and 𝑥𝐶 , 𝑥𝐺 ≥ 0. Since the
+first term increases and the second decreases with 𝑥𝐶 , the minimum
+balances the two sides:
+𝑛𝑐𝐶
+𝑛𝑐𝐶 𝑐𝐺
+𝑛𝑐𝐺
+𝑥𝐶∗ =
+,
+𝑥𝐺∗ =
+,
+𝐿∗ =
+.
+(7)
+𝑐𝐶 + 𝑐 𝐺
+𝑐𝐶 + 𝑐 𝐺
+𝑐𝐶 + 𝑐 𝐺
+For integer counts, we take the better of ⌊𝑥𝐶∗ ⌋ and ⌈𝑥𝐶∗ ⌉ and assign
+the remaining queries to the GPU, which is optimal by the same
+monotonicity. Compared with GPU-only Selection, which takes
+𝑛𝑐𝐺 , Stage 1 thus shrinks by the factor 1 + 𝑐𝐺 /𝑐𝐶 , i.e., one plus
+the ratio of CPU to GPU throughput. For example, at 60 and 40
+Selections per second on the CPU and the GPU, a batch of 120
+queries assigns 72 to the CPU and 48 to the GPU, and both finish
+after about 1.2 s instead of 3 s on the GPU alone.
+Because of the barrier, this split shortens Stage 1 without affecting Stage 2: Materialization and Rendering start from the same
+9
+Table 1: Scene Dataset Statistics (𝑛𝑜 = 10)
+Scene
+Avg #𝜋
+Anchors
+×106
+#𝑔𝑖
+×106
+ΔPSNR
+%↑
+ΔSSIM
+%↑
+Table 2: End-to-End Rendering Latency
+ΔLPIPS
+%↓
+Amsterdam AM
+Barcelona BA
+Bilbao BI
+Chicago CH
+Hollywood HO
+Pompidou PO
+Quebec QU
+Rome RO
+161
+160
+129
+160
+125
+161
+160
+158
+1.07
+1.22
+1.01
+1.11
+1.06
+1.09
+1.10
+1.29
+10.7
+12.2
+10.1
+11.1
+10.6
+10.9
+11.0
+12.9
+-1.28
++15.78
+-1.11
++0.23
+-0.50
+-4.91
++1.75
+-0.24
+-0.18
++7.76
++0.84
++0.67
++0.51
+-1.71
++0.87
++0.15
++1.62
+-57.21
+-7.09
+-5.84
+-8.95
++31.65
+-7.93
++4.14
+Average
+151.75
+1.19
+11.9
++1.21
++1.11
+-6.2
+Baselines
+ΔPSNR, ΔSSIM, and ΔLPIPS are the relative changes of GDM-GS compared with Scaffold-GS [27].
+sets 𝑆𝑡 whichever processor computed them, so their work is independent of the assignment. Eq. (6) therefore optimizes Selection
+rather than the complete trajectory latency. If poses differ substantially in query cost or ID volume, balanced counts need not
+balance the finish times. We therefore interleave the assignments
+along the trajectory, which spreads variation in view complexity
+without changing group membership, and re-measure the rates on
+representative poses for each batch.
+Scene
+Octree
+ms/𝜋
+Sel
+ms/𝜋
+Mat
+ms/𝜋
+Ren
+ms/𝜋
+Total
+ms/𝜋
+Speedup
+AM
+BA
+BI
+CH
+HO
+PO
+QU
+RO
+35.55
+11.06
+36.71
+46.62
+35.56
+31.34
+50.08
+55.58
+18.60
+11.21
+18.23
+18.16
+19.13
+16.26
+17.40
+18.75
+1.753
+1.411
+1.438
+1.659
+1.680
+1.402
+1.520
+1.700
+4.378
+2.283
+3.617
+3.439
+3.572
+4.223
+3.632
+3.608
+2.283
+1.863
+3.318
+3.419
+3.428
+1.576
+2.527
+3.211
+8.42
+5.56
+8.38
+8.52
+8.68
+7.21
+7.68
+8.53
+2.21×
+2.02×
+2.18×
+2.13×
+2.20×
+2.26×
+2.27×
+2.20×
+Avg
+37.81
+17.22
+1.516
+3.594
+2.703
+7.81
+2.20×
+Opt
+37.81
+17.22
+0
+3.594
+2.703
+6.297
+2.73×
+whereas Pompidou exhibits degradation in all three metrics. We
+further examine the effect of shared materialization on rendering
+fidelity in §7.4.
+7.2.2 Rendering Efficiency. As shown in Table 2, we report the
+compre the efficiency by rendering latency 𝑚𝑠/𝜋, i.e., average time
+to render a pose. In general, GDM-GS is at least 2× faster than the
+fastest baseline Octree-GS. In addition, we decompose the time of
+GDM-GS into three components: Selection, Materialization, and
+Rendering. It should be noted that the baselines’ selection is coupled
+with their materialization and rendering, so it is impossible to
+decompose them into three parts and optimize them individually.
+Meanwhile, the rendering time of GDM-GS is the lowerbound of
+rendering workload, because all the useless Gaussians are removed,
+and only the useful ones are rendered, so GDM-GS’s rendering
+time is optimal and cannot be reduced. The materialization stage
+is already shared, and any more sharing would harm the quality,
+so its time is also optimal. As for selection, it is the only stage that
+can be further improved. Nevertheless, as the materialization and
+rendering are already optimal, even if selection time reduces to
+0, the over speed up is still capped by 2.73×, while our current
+speedup is already very close to this upperbound.
+7 EXPERIMENTS
+7.1 Experiment Settings
+Scenes Data. As reported in Table 1, we test on 8 BungeeNeRF
+scenes [41] at 1600 × 900. Each scence has approximately 1–1.3 million anchors, which will generate 10× more Gaussians #𝑔𝑖 because
+𝑛𝑜 is set to 10. The last 3 columns report the relative rendering quality difference of GDM-GS compared with the SOTA Scaffold-GS
+[27], validating that the rendering quality is preserved.
+Query Trajectory. For each scene, we select 32-camera window
+and subdivide every adjacent camera interval into four steps, producing 125 target poses per scene and 1,000 poses in total, including 256 original photographic endpoints. Camera centers and focal lengths are linearly interpolated, while rotations use spherical
+linear interpolation (SLERP) [35]; the original endpoint poses are
+preserved. The windows were selected to represent high-reuse
+trajectory segments rather than random camera motion.
+Environment. All algorithms run on a server with an A100 80GB
+GPU and two Xeon Gold 6248R CPUs (48C/96T), using the runtime
+PyTorch 2.4/CUDA 12.4 and gsplat 1.4.0.
+7.2
+GDM-GS
+Scaffold
+ms/𝜋
+7.3
+Anchor Selection Performance
+7.3.1 Anchor Selection Correctness. Table 3’s # Missed Anchor
+shows how many anchors we miss per 𝜋 when we use only the
+original anchor as the smallest unit to build the index for anchor
+selection. If we time it by 𝑛𝑜 , then millions of Gaussians are missed
+per view, which dramatically degrades rendering quality. In contrast, the proposed spatial bound-based method for anchor selection
+always has #Missed Anchor = 0, which can also be shown to have
+no effect on final rendering quality.
+GDM-GS End-to-End Performance
+7.2.1 Rendering Quality. We evaluate rendering quality using three
+complementary metrics: 1) Peak Signal-to-Noise Ratio (PSNR), which
+measures pixel-level reconstruction accuracy, with higher values
+indicating less error; 2) Structural Similarity (SSIM), which measures similarity in image structure, with values closer to 1 indicating
+greater similarity; and 3) Learned Perceptual Image Patch Similarity
+(LPIPS), which measures perceptual differences using learned visual
+features, with values closer to 0 indicating greater similarity. Table 1 reports the per-scene relative changes of GDM-GS compared
+with Scaffold-GS. Averaged across the eight scenes, PSNR and SSIM
+increase by 1.21% and 1.11%, respectively, while LPIPS decreases by
+6.20%. These average changes favor GDM-GS, although the effect
+varies across scenes. Barcelona shows substantial improvements,
+7.3.2 Anchor Selection Efficiency. As shown in Table 4, the Octree Selection is nearly the same as its end-to-end rendering time.
+This is because its Gaussian selection is tightly coupled with the
+rendering; out-of-sight Gaussians can only be excluded after materialization, and the occluded Gaussians can only be excluded
+after the rendering process. In contrast, our spatial frustum query
+determines which Gaussians are useful nearly 10× faster, in 2ms,
+without materialization or rendering. It also proves the correctness
+and effectiveness of the decoupling selection.
+10
+Table 3: Anchor-Selection Error and Occluder Pruning
+Scene
+#Missed
+Anchor
+#Pruned
+Anchor
+Scene
+#Missed
+Anchor
+#Pruned
+Anchor
+AM
+BA
+BI
+CH
+203,330
+369,259
+244,374
+241,657
+369,432
+378,933
+64,206
+73,156
+HO
+PO
+QU
+RO
+236,191
+224,960
+175,376
+240,286
+4,057
+19,327
+56,293
+13,467
+Table 5: Influence of Group Length 𝐾 and Source Pose
+Scene
+𝐾=1
+ms/𝜋
+𝐾=2
+ms/𝜋
+𝐾=3
+ms/𝜋
+𝐾=4
+ms/𝜋
+Shared
+Anchor
+Extra
+Anchor
+Quality
+Pass
+AM
+BA
+BI
+CH
+HO
+PO
+QU
+RO
+12.555
+6.481
+11.047
+11.405
+11.985
+10.065
+11.005
+10.683
+8.298
+4.455
+7.051
+7.032
+7.541
+6.572
+8.200
+6.775
+3.926
+2.266
+4.151
+4.113
+4.363
+4.190
+4.163
+3.922
+4.378
+2.283
+3.617
+3.439
+3.572
+4.223
+3.632
+3.608
+73.45%
+72.52%
+73.36%
+73.75%
+73.18%
+73.62%
+73.36%
+73.38%
+3.65%
+6.71%
+4.23%
+2.66%
+4.69%
+3.14%
+4.40%
+4.10%
+125/125
+125/125
+125/125
+125/125
+124/125
+125/125
+125/125
+125/125
+Table 4: Anchor Selection Efficiency (ms/𝜋)
+Scene
+Octree
+Selection
+Frustum
+Query
+Speed
+Up
+Occluder
+Retrieval
+Holed
+Frustum
+Speed
+Up
+AM
+BM
+BI
+CH
+HO
+PO
+QU
+RO
+18.102
+11.273
+19.529
+18.488
+19.633
+17.221
+17.545
+18.904
+2.145
+2.100
+2.003
+1.847
+2.360
+2.252
+1.924
+2.045
+8.44×
+5.37×
+9.74×
+10×
+8.32×
+7.65×
+9.12×
+9.24×
+1.312
+1.248
+1.264
+1.177
+1.427
+1.377
+1.278
+1.326
+0.916
+0.939
+0.828
+0.743
+1.082
+1.020
+0.742
+0.794
+8.12×
+5.15×
+9.33×
+9.63×
+7.82×
+7.18×
+8.69×
+8.92×
+Amsterdam Source Pose Quality: Worst Direct PSNR (dB) ↑
+Source Pose
+𝐾 =3
+𝐾 =4
+𝐾 =6
+First 𝜋
+Mid 𝜋
+39.20
+45.56
+35.15
+41.56
+PSNR ≥ 40 dB, SSIM ≥ 0.99, LPIPS ≤ 0.01, depth relative MAE ≤ 1%,
+and endpoint deterioration within 0.20 dB/0.003/0.006. It should
+be noted that only when all these strict conditions are met can
+a image pass the quality check. As shown in the last column of
+Table 5, among all the tested 𝑘 = 4 shared rendered images, only
+1 of them fails the test. This guarantees the robust quality of our
+materialization.
+7.3.3 Occluder Pruning Effectiveness. As shown in Table 3’s #Pruned
+Anchor, the number of occluders varies by scenes and poses. It
+should be noted that all the tested scenes are general ones that do
+not have many objects blocking each other. Even in this general
+case, scenes like Amsterdam and Barcelona can still prune more
+than 30k anchors.
+7.3.4 Occluder Pruning Efficiency. As shown in Table 4, the Holed
+Frustum’s query time brings the anchor selection time down to
+less than 1ms, which is more than 50% lower than the complete
+frustum selection, and also proves the effectiveness of pruning the
+occluded areas during the anchor selection. However, retrieving the
+occluders takes more than 1ms, so the total selection time grows
+back to the original. Therefore, how to bring down the occluder
+retrieval time is a future direction worth digging into.
+7.4
+42.62
+48.80
+7.5
+Scheduling Performance
+We evaluate the scheduling strategy in §6 using 1,250 selection
+queries per scene. Table 6 compares GPU-only, CPU-only, and
+balanced hybrid execution, where the CPU and GPU process disjoint
+subsets of the queries concurrently. Latency is measured as the total
+batch completion time divided by 1,250. The last two columns report
+the number of queries assigned to each processor
+Although CPU-only execution is slower than GPU-only execution in every scene, hybrid execution consistently outperforms
+GPU-only execution. Across the eight scenes, average latency decreases from 1.906 to 1.383 ms per query, a 27.5% reduction, corresponding to a 1.38× speedup. Per-scene speedups range from 1.04×
+on Pompidou to 2.47× on Amsterdam. These results demonstrate
+that decoupling selection from Gaussian materialization allows
+CPU resources to contribute to trajectory processing and reduce
+selection completion time.
+The allocation assigns 160 to 421 queries to the CPU and the
+remaining 829 to 1,090 queries to the GPU, reflecting their different processing rates. The CPU handles a smaller share so that its
+slower processing does not dominate batch completion. For example, Barcelona assigns 421 queries to the CPU, whereas Amsterdam
+assigns only 160. This unequal allocation allows the CPU to remove
+work from the GPU while limiting the waiting time before grouped
+materialization begins.
+Materialization Performance
+7.4.1 Influence of the Group Size 𝐾. As shown in Table 5, for most
+of the scenes, as 𝐾 increases, the materialization time per 𝜋 also
+decreases, with the lowest taking less than 1/3 of the 𝐾 = 1 (single
+view)’s rendering time. This is because over 73% of the anchors
+appear in every 𝜋 in the group, and only around 4% are extra
+anchors unique to one 𝜋. Therefore, more than 73% of the decoded
+Gaussians are shared across all four views, while only around 4% of
+the workload comes from the extra add-ons. Together with those
+anchors only shared by 2 and 3 views, the actual materialization
+time increases from 1/4 of the total shared anchors to 1/3 of the
+total materialization time.
+7.4.2 Quality of the Shared Materialization. As shown in the lower
+part of Table 5, we report the PSNR (the larger the better) of AM
+under 𝐾 = 3, 4, and 6, using the first and the middle 𝜋 as the source
+pose. Specifically, as 𝐾 increases, PSNR decreases as expected: as
+more views share the anchors, the rendering quality worsens. In
+terms of source-view position, using the middle view consistently
+yields higher quality than using the first view, which matches expectations and intuition. Moreover, we also test the rendered results’
+quality against the groundtruth with the following criteria: direct
+8
+RELATED WORK
+We organize NeRF and 3DGS methods along two non-exclusive axes:
+whether they change reconstruction state or rendering execution,
+and whether they optimize a single view or a camera trajectory.
+11
+Table 6: Selection Latency under Different Scheduling Configurations (ms/𝜋).
+8.1
+Scene
+GPU
+Only
+CPU
+Only
+Hybrid
+Balanced
+#CPU
+Queries
+#GPU
+Queries
+AM
+BA
+BI
+CH
+HO
+PO
+QU
+RO
+3.514
+1.674
+1.543
+1.629
+1.819
+1.820
+1.631
+1.619
+10.900
+3.401
+8.617
+6.630
+8.530
+12.783
+10.590
+12.143
+1.423
+1.108
+1.395
+1.195
+1.449
+1.426
+1.369
+1.372
+160
+421
+200
+160
+200
+200
+160
+160
+1090
+829
+1050
+1090
+1050
+1050
+1090
+1090
+Avg.
+1.906
+9.199
+1.383
+207.625
+1042.375
+uses proxy depth for anchor culling and training-time densification.
+For trajectories, GS-Cache [37] combines caching, scheduling, and
+optimized kernels, and LODGE [20] reuses precomputed regionlevel active sets across adjacent views. LODGE combines these
+active sets with level-of-detail selection and chunk-based rendering
+to reduce repeated selection overhead.
+Positioning. In both families, what a view needs is decided by perview computation over rays, primitives, or anchors, and hierarchies
+mainly serve level-of-detail selection; to the best of our knowledge,
+none answers selection as a range query over an index of conservative bounds or removes occluded space from the query before
+decoding. Trajectory systems reuse cached data or precomputed
+working sets, whereas GDM-GS shares the view-dependent decoding of anchors across nearby poses and pipelines CPU selection
+with GPU rendering.
+8.3
+NeRF and Efficient NeRF
+NeRF [28] represents a scene as a continuous radiance field and renders each pose by evaluating the field along camera rays, repeating
+this work at every trajectory pose. Reconstruction. Mip-NeRF [2]
+and Mip-NeRF 360 [3] improve anti-aliasing and scale handling,
+NeRF++ [48] separates foreground and background modeling for
+unbounded scenes, and Zip-NeRF [4] combines grid features with
+anti-aliasing. These methods improve the field queried by each
+view but retain pose-wise ray sampling. Block-NeRF [36] and MegaNeRF [39] partition city-scale scenes into local fields for long camera
+paths. Rendering. Neural Sparse Voxel Fields [24], PlenOctrees [45],
+KiloNeRF [31], and Instant-NGP [29] reduce the cost of each view
+through sparse voxels, octrees, small local networks, or hash encodings. Their spatial structures skip empty space along rays within
+one view, and trajectory serving still selects local fields and traces
+rays independently at each pose.
+8.2
+Spatial Data Management
+Our techniques build on classical database methods. Spatial access
+methods such as R-trees [15] and region octrees [33] answer range
+queries over bounded objects by pruning whole groups; we apply
+them to anchor bounds and to solid space, where the query region
+is a frustum with holes. Sharing decoding across the targets of a
+group resembles multiple-query optimization [34], which evaluates the common work of concurrent queries once, and sharing
+rows through membership columns follows late materialization in
+column stores [1]. CPU–GPU co-processing has been studied for
+relational operators [16]; we instead pipeline index traversal on the
+CPU with neural decoding and rendering on the GPU.
+9
+CONCLUSION
+In this paper, we studied efficient trajectory rendering for structured 3DGS and proposed GDM-GS, a spatial data management
+framework. By reformulating anchor selection as spatial queries,
+GDM-GS decouples data retrieval from Gaussian materialization
+and rendering. This separation enables spatial indexes to filter
+unnecessary inputs before decoding, neighboring views to share
+materialized data, and CPUs and GPUs to jointly process selection
+queries. GDM-GS thus optimizes a trajectory as a collection of related requests, using their spatial relationships and shared inputs
+to reduce both the work required and the time to execute it.
+3DGS and Efficient 3DGS
+3DGS [18] represents a scene with explicit Gaussian primitives
+rendered by splatting [50], which avoids ray marching but projects,
+sorts, and blends many primitives per frame. Scaffold-GS [27] and
+Octree-GS [32] instead decode view-dependent Gaussians from
+anchors, the latter organized in a level-of-detail hierarchy. These
+representations distinguish persistent reconstruction units from
+pose-dependent emitted Gaussians. Reconstruction. Pruning and
+compression [5–8, 10, 21, 22, 30] shrink the stored Gaussian state,
+and hierarchical and virtualized representations [19, 42] vary its spatial resolution. LightGaussian removes low-impact primitives, while
+compact representations and learned compression encode retained
+attributes more efficiently. For large scenes and long paths, VastGaussian [23], CityGaussian [26], and Horizon-GS [17] partition the
+scene into regions, while TideGS [49] and A LoD of Gaussians [40]
+manage out-of-core storage and streaming, mainly for reconstruction scale. TideGS virtualizes visibility-sparse training state across
+storage tiers, whereas A LoD of Gaussians combines hierarchical selection with cache-aware streaming. Rendering. gsplat [44],
+FlashGS [11], and hardware rasterization [46] accelerate per-view
+rasterization, while OccluGaussian [25] and Proxy-GS [13] cull invisible regions or occluded anchors for each view. OccluGaussian
+uses camera co-visibility to partition scenes, whereas Proxy-GS
+REFERENCES
+[1] Daniel J Abadi, Daniel S Myers, David J DeWitt, and Samuel R Madden. 2006.
+Materialization strategies in a column-oriented DBMS. In 2007 IEEE 23rd International Conference on Data Engineering. IEEE, 466–475.
+[2] Jonathan T Barron, Ben Mildenhall, Matthew Tancik, Peter Hedman, Ricardo
+Martin-Brualla, and Pratul P Srinivasan. 2021. Mip-nerf: A multiscale representation for anti-aliasing neural radiance fields. In 2021 IEEE/CVF International
+Conference on Computer Vision (ICCV). IEEE, 5835–5844.
+[3] Jonathan T Barron, Ben Mildenhall, Dor Verbin, Pratul P Srinivasan, and Peter
+Hedman. 2022. Mip-nerf 360: Unbounded anti-aliased neural radiance fields. In
+2022 IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR).
+IEEE, 5460–5469.
+[4] Jonathan T Barron, Ben Mildenhall, Dor Verbin, Pratul P Srinivasan, and Peter Hedman. 2023. Zip-nerf: Anti-aliased grid-based neural radiance fields. In
+2023 IEEE/CVF International Conference on Computer Vision (ICCV). IEEE, 19640–
+19648.
+[5] Yihang Chen, Mengyao Li, Qianyi Wu, Weiyao Lin, Mehrtash Harandi, and
+Jianfei Cai. 2026. Pcgs: Progressive compression of 3d gaussian splatting. In
+Proceedings of the AAAI Conference on Artificial Intelligence, Vol. 40. 3111–3119.
+12
+2024 IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR).
+IEEE, 20654–20664.
+[28] Ben Mildenhall, Pratul P Srinivasan, Matthew Tancik, Jonathan T Barron, Ravi
+Ramamoorthi, and Ren Ng. 2021. Nerf: Representing scenes as neural radiance
+fields for view synthesis. Commun. ACM 65, 1 (2021), 99–106.
+[29] Thomas Müller, Alex Evans, Christoph Schied, and Alexander Keller. 2022. Instant neural graphics primitives with a multiresolution hash encoding. ACM
+transactions on graphics (TOG) 41, 4 (2022), 1–15.
+[30] Simon Niedermayr, Josef Stumpfegger, and Rüdiger Westermann. 2024. Compressed 3d gaussian splatting for accelerated novel view synthesis. In 2024
+IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR). IEEE,
+10349–10358.
+[31] Christian Reiser, Songyou Peng, Yiyi Liao, and Andreas Geiger. 2021. Kilonerf:
+Speeding up neural radiance fields with thousands of tiny mlps. In 2021 IEEE/CVF
+International Conference on Computer Vision (ICCV). IEEE, 14315–14325.
+[32] Kerui Ren, Lihan Jiang, Tao Lu, Mulin Yu, Linning Xu, Zhangkai Ni, and Bo Dai.
+2024. Octree-gs: Towards consistent real-time rendering with lod-structured 3d
+gaussians. arXiv preprint arXiv:2403.17898 (2024).
+[33] Hanan Samet. 1984. The Quadtree and Related Hierarchical Data Structures.
+Comput. Surveys 16, 2 (1984), 187–260.
+[34] Timos K. Sellis. 1988. Multiple-Query Optimization. ACM Transactions on
+Database Systems 13, 1 (1988), 23–52.
+[35] Ken Shoemake. 1985. Animating Rotation with Quaternion Curves. In SIGGRAPH.
+245–254.
+[36] Matthew Tancik, Vincent Casser, Xinchen Yan, Sabeek Pradhan, Ben Mildenhall,
+Pratul P Srinivasan, Jonathan T Barron, and Henrik Kretzschmar. 2022. Blocknerf: Scalable large scene neural view synthesis. In Proceedings of the IEEE/CVF
+conference on computer vision and pattern recognition. 8248–8258.
+[37] Miao Tao, Yuanzhen Zhou, Haoran Xu, Zeyu He, Zhenyu Yang, Yuchang Zhang,
+Zhongling Su, Linning Xu, Zhenxiang Ma, Rong Fu, et al. 2025. GS-Cache: A
+gs-cache inference framework for large-scale Gaussian splatting models. arXiv
+preprint arXiv:2502.14938 (2025).
+[38] Mattia Trombini, Domenico A. Maisano, and Fiorenzo Franceschini. 2026. Enhancing the quality of object inspections by combining photogrammetry and
+Gaussian Splatting. The International Journal of Advanced Manufacturing Technology (2026). https://doi.org/10.1007/s00170-026-19053-x
+[39] Haithem Turki, Deva Ramanan, and Mahadev Satyanarayanan. 2022. Meganerf: Scalable construction of large-scale nerfs for virtual fly-throughs. In 2022
+IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR). IEEE,
+12912–12921.
+[40] Felix Windisch, Thomas Köhler, Lukas Radl, MATTIA D’URSO, Michael Steiner,
+Dieter Schmalstieg, and Markus Steinberger. 2025. A LoD of Gaussians: Out-ofCore Training and Rendering for Seamless Ultra-Large Scene Reconstruction.
+arXiv preprint arXiv:2507.01110 (2025).
+[41] Yuanbo Xiangli, Linning Xu, Xingang Pan, Nanxuan Zhao, Anyi Rao, Christian
+Theobalt, Bo Dai, and Dahua Lin. 2022. Bungeenerf: Progressive neural radiance
+field for extreme multi-scale scene rendering. In European conference on computer
+vision. Springer, 106–122.
+[42] Xijie Yang, Linning Xu, Lihan Jiang, Dahua Lin, and Bo Dai. 2025. Virtualized 3D
+Gaussians: Flexible Cluster-based Level-of-Detail System for Real-Time Rendering of Composed Scenes. In Proceedings of the Special Interest Group on Computer
+Graphics and Interactive Techniques Conference Conference Papers. 1–11.
+[43] Zeyu Yang, Zijie Pan, Yuankun Yang, Xiatian Zhu, and Li Zhang. 2025. Driving
+View Synthesis on Free-form Trajectories with Generative Prior. In Proceedings
+of the IEEE/CVF International Conference on Computer Vision. 28083–28092.
+[44] Vickie Ye, Ruilong Li, Justin Kerr, Matias Turkulainen, Brent Yi, Zhuoyang Pan,
+Otto Seiskari, Jianbo Ye, Jeffrey Hu, Matthew Tancik, et al. 2025. gsplat: An
+open-source library for Gaussian splatting. Journal of Machine Learning Research
+26, 34 (2025), 1–17.
+[45] Alex Yu, Ruilong Li, Matthew Tancik, Hao Li, Ren Ng, and Angjoo Kanazawa.
+2021. Plenoctrees for real-time rendering of neural radiance fields. In 2021
+IEEE/CVF International Conference on Computer Vision (ICCV). IEEE, 5732–5741.
+[46] Yitian Yuan and Qianyue He. 2025. Efficient differentiable hardware rasterization
+for 3d gaussian splatting. arXiv preprint arXiv:2505.18764 (2025).
+[47] Mahmoud Chick Zaouali, Todd Charter, and Homayoun Najjaran. 2025. From
+Flight to Insight: Semantic 3D Reconstruction for Aerial Inspection via Gaussian
+Splatting and Language-Guided Segmentation. arXiv:2505.17402
+[48] Kai Zhang, Gernot Riegler, Noah Snavely, and Vladlen Koltun. 2020. Nerf++:
+Analyzing and improving neural radiance fields. arXiv preprint arXiv:2010.07492
+(2020).
+[49] Chonghao Zhong, Linfeng Shi, Hua Chen, Tiecheng Sun, Hao Zhao, Binhang
+Yuan, and Chaojian Li. 2026. TideGS: Scalable Training of Over One Billion 3D
+Gaussian Splatting Primitives via Out-of-Core Optimization. In International
+Conference on Machine Learning. PMLR.
+[50] Matthias Zwicker, Hanspeter Pfister, Jeroen Van Baar, and Markus Gross. 2002.
+Ewa splatting. Institute of Electrical and Electronics Engineers.
+[6] Yihang Chen, Qianyi Wu, Mengyao Li, Weiyao Lin, Mehrtash Harandi, and Jianfei
+Cai. 2025. Fast feedforward 3d gaussian splatting compression. In International
+Conference on Learning Representations, Vol. 2025. 74859–74872.
+[7] Yihang Chen, Qianyi Wu, Weiyao Lin, Mehrtash Harandi, and Jianfei Cai. 2024.
+Hac: Hash-grid assisted context for 3d gaussian splatting compression. In European Conference on Computer Vision. Springer, 422–438.
+[8] Yihang Chen, Qianyi Wu, Weiyao Lin, Mehrtash Harandi, and Jianfei Cai. 2025.
+Hac++: Towards 100x compression of 3d gaussian splatting. IEEE Transactions
+on Pattern Analysis and Machine Intelligence (2025).
+[9] Gunjan Chhablani, Xiaomeng Ye, Muhammad Zubair Irshad, and Zsolt Kira.
+2025. EmbodiedSplat: Personalized Real-to-Sim-to-Real Navigation with Gaussian Splats from a Mobile Device. In Proceedings of the IEEE/CVF International
+Conference on Computer Vision. 25431–25441.
+[10] Zhiwen Fan, Kevin Wang, Kairun Wen, Zehao Zhu, Dejia Xu, and Zhangyang
+Wang. 2024. Lightgaussian: Unbounded 3d gaussian compression with 15x
+reduction and 200+ fps. Advances in neural information processing systems 37
+(2024), 140138–140158.
+[11] Guofeng Feng, Siyan Chen, Rong Fu, Zimu Liao, Yi Wang, Tao Liu, Boni Hu,
+Linning Xu, Zhilin Pei, Hengjie Li, et al. 2025. Flashgs: Efficient 3d gaussian
+splatting for large-scale and high-resolution rendering. In Proceedings of the
+IEEE/CVF Conference on Computer Vision and Pattern Recognition. 26652–26662.
+[12] Linus Franke, Laura Fink, and Marc Stamminger. 2025. VR-Splatting: Foveated
+Radiance Field Rendering via 3D Gaussian Splatting and Neural Points. Proceedings of the ACM on Computer Graphics and Interactive Techniques 8, 1, Article 18
+(2025). https://doi.org/10.1145/3728302
+[13] Yuanyuan Gao, Yuning Gong, Yifei Liu, Jingfeng Li, Dan Xu, Yanci Zhang, Dingwen Zhang, Xiao Sun, and Zhihang Zhong. 2026. Proxy-GS: Unified Occlusion
+Priors for Training and Inference in Structured 3D Gaussian Splatting. In Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition
+(CVPR). 7330–7339.
+[14] Junfu Guo, Yu Xin, Gaoyi Liu, Kai Xu, Ligang Liu, and Ruizhen Hu. 2025. ArticulatedGS: Self-supervised Digital Twin Modeling of Articulated Objects using
+3D Gaussian Splatting. In Proceedings of the IEEE/CVF Conference on Computer
+Vision and Pattern Recognition. 27144–27153.
+[15] Antonin Guttman. 1984. R-Trees: A Dynamic Index Structure for Spatial Searching. In SIGMOD. 47–57.
+[16] Bingsheng He, Ke Yang, Rui Fang, Mian Lu, Naga K. Govindaraju, Qiong Luo,
+and Pedro V. Sander. 2008. Relational Joins on Graphics Processors. In SIGMOD.
+511–524.
+[17] Lihan Jiang, Kerui Ren, Mulin Yu, Linning Xu, Junting Dong, Tao Lu, Feng Zhao,
+Dahua Lin, and Bo Dai. 2025. Horizon-gs: Unified 3d gaussian splatting for
+large-scale aerial-to-ground scenes. In 2025 IEEE/CVF Conference on Computer
+Vision and Pattern Recognition (CVPR). IEEE, 26789–26799.
+[18] Bernhard Kerbl, Georgios Kopanas, Thomas Leimkühler, George Drettakis, et al.
+2023. 3d gaussian splatting for real-time radiance field rendering. ACM Trans.
+Graph. 42, 4 (2023), 139–1.
+[19] Bernhard Kerbl, Andreas Meuleman, Georgios Kopanas, Michael Wimmer,
+Alexandre Lanvin, and George Drettakis. 2024. A hierarchical 3d gaussian
+representation for real-time rendering of very large datasets. ACM Transactions
+On Graphics (TOG) 43, 4 (2024), 1–15.
+[20] Jonas Kulhanek, Marie-Julie Rakotosaona, Fabian Manhardt, Christina Tsalicoglou, Michael Niemeyer, Torsten Sattler, Songyou Peng, and Federico Tombari.
+2025. Lodge: Level-of-detail large-scale gaussian splatting with efficient rendering. arXiv preprint arXiv:2505.23158.
+[21] Joo Chan Lee, Daniel Rho, Xiangyu Sun, Jong Hwan Ko, and Eunbyung Park.
+2024. Compact 3d gaussian representation for radiance field. In 2024 IEEE/CVF
+Conference on Computer Vision and Pattern Recognition (CVPR). IEEE, 21719–
+21728.
+[22] Joo Chan Lee, Daniel Rho, Xiangyu Sun, Jong Hwan Ko, and Eunbyung Park.
+2024. Compact 3d gaussian representation for radiance field. In 2024 IEEE/CVF
+Conference on Computer Vision and Pattern Recognition (CVPR). IEEE, 21719–
+21728.
+[23] Jiaqi Lin, Zhihao Li, Xiao Tang, Jianzhuang Liu, Shiyong Liu, Jiayue Liu, Yangdi
+Lu, Xiaofei Wu, Songcen Xu, Youliang Yan, et al. 2024. Vastgaussian: Vast
+3d gaussians for large scene reconstruction. In 2024 IEEE/CVF Conference on
+Computer Vision and Pattern Recognition (CVPR). IEEE, 5166–5175.
+[24] Lingjie Liu, Jiatao Gu, Kyaw Zaw Lin, Tat-Seng Chua, and Christian Theobalt.
+2020. Neural sparse voxel fields. Advances in Neural Information Processing
+Systems 33 (2020), 15651–15663.
+[25] Shiyong Liu, Xiao Tang, Zhihao Li, Yingfan He, Chongjie Ye, Jianzhuang Liu, Binxiao Huang, Shunbo Zhou, and Xiaofei Wu. 2025. Occlugaussian: Occlusion-aware
+gaussian splatting for large scene reconstruction and rendering. In 2025 IEEE/CVF
+International Conference on Computer Vision (ICCV). IEEE, 26643–26652.
+[26] Yang Liu, Chuanchen Luo, Lue Fan, Naiyan Wang, Junran Peng, and Zhaoxiang
+Zhang. 2024. Citygaussian: Real-time high-quality large-scale scene rendering
+with gaussians. In European Conference on Computer Vision. Springer, 265–282.
+[27] Tao Lu, Mulin Yu, Linning Xu, Yuanbo Xiangli, Limin Wang, Dahua Lin, and Bo
+Dai. 2024. Scaffold-gs: Structured 3d gaussians for view-adaptive rendering. In
+13

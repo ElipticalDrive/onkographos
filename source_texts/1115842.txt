@@ -1,0 +1,555 @@
+Contribute to ryancole/grill-simulator development by creating an account on GitHub.
+
+DXR raytraced reflections, and soft-body meat through increment 4a by ryancole · Pull Request #54 · ryancole/grill-simulator · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+ryancole
+commented
+Jul 20, 2026
+Copy link
+Copy Markdown
+Owner
+Make every render pass bindless; drop the last descriptor tables
+Add inline DXR raytraced reflections to the scene pass (increment 1)
+Shade DXR reflection hits with the real geometry (increment 2)
+Rebuild the reflection TLAS each frame so props reflect (increment 3)
+Texture and shadow the reflection hits, and retire the probe
+Simulate a meat as a deformable volume (FEM increment 1)
+Carry the drawn meat on the simulated one (FEM increment 2)
+Stop a lean meat from collapsing the tet cook, and add a decimation tool
+Weld and thin the burger, so the soft body simulates the whole one
+Weld the remaining meats, and thin the raw chicken
+Draw meshes whose vertices arrive every frame (FEM increment 3)
+Measure where the frame goes, and cut the soft body's cost 25x
+Hand the soft bodies to Props, so every meat deforms (FEM increment 4a)
+Cast shadows from the deforming meats (UNVERIFIED)
+ryancole
+and others
+added 14 commits
+July 19, 2026 04:26
+Make every render pass bindless; drop the last descriptor tables
+…
+738be23
+```
+Finish the bindless migration: convert the nine remaining passes that
+still read SRVs through descriptor tables to SM 6.6 ResourceDescriptorHeap
+indexing, so the renderer now holds no descriptor tables at all.
+
+Converted: scene (shadow map + reflection probe), grass (shadow map),
+tonemap (HDR + bloom), light-shafts (depth + shadow), clouds (depth),
+fluid blur (depth) and composite (depth + thickness), bloom (source mip),
+and text (MSDF atlas).
+
+Each pass follows one pattern: drop the "register(tN)" texture, add a
+"uint g_*_index" to its cbuffer, fetch "ResourceDescriptorHeap[index]" at
+the point of use; the C++ constants struct gains a matching UINT set at the
+bind site; the root signature drops the table and gains
+CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED. Fixed engine-block slots write a
+constant; varying ones (bloom mip, fluid-blur ping-pong, text face) pass
+the slot per draw. Static samplers stay in the root signatures.
+
+Removes the now-dead TextureHandle() helper and the srv/engine_srv lambdas.
+The scene signature drops from four root parameters to two.
+
+Verified by screenshotting a backyard->campsite swap: scene materials,
+scene and grass shadows, probe reflections, clouds, shafts, bloom, tonemap
+and both HUD text faces all render correctly on both levels, with the debug
+layer silent.
+
+Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
+```
+Add inline DXR raytraced reflections to the scene pass (increment 1)
+…
+1dbe341
+```
+Trace hardware reflection rays from the scene pixel shader with inline
+raytracing (a RayQuery, no ray pipeline or shader tables), building on the
+bindless renderer -- the TLAS is a bindless SRV.
+
+- CreateDevice gates on raytracing tier 1.1 (inline RayQuery).
+- BuildAccelerationStructures, run at scene load, builds a bottom-level AS
+  per model -- one geometry per primitive, each baking the primitive's
+  flattened model-space transform via Transform3x4 -- and one top-level AS
+  over the yard's static instances. The TLAS gets a fixed-slot bindless SRV
+  whose index rides FrameConstants.
+- The scene pass's SpecularEnvironment now traces the reflection ray on the
+  on-screen path: a miss reflects the sky, a hit returns a dark placeholder
+  (real hit shading is the next increment). The capture pass keeps the
+  analytic sky. The reflection probe is no longer read on-screen.
+
+AS result buffers are created the legacy way, in the RAYTRACING_ACCELERATION_
+STRUCTURE state -- the only form the AS-access barriers accept; the enhanced
+CreateCommittedResource3 path with the AS flag is rejected. Buffers are
+layout-less, so these coexist with the renderer's enhanced barriers.
+
+Verified with a magenta-hit test: the grill's metal reflected the yard
+geometry as magenta where rays hit and the sky where they escaped; reverted
+to the dark placeholder and confirmed the draw path is validation-clean.
+
+Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
+```
+Shade DXR reflection hits with the real geometry (increment 2)
+…
+ad70f73
+```
+Reflection rays that hit the yard now fetch the struck triangle and shade
+it, instead of returning a flat placeholder -- so a metal reflects the
+actual lit fence, tables and ground.
+
+- Each model's vertex and index buffers get raw byte-address SRVs, and two
+  structured buffers are built alongside the acceleration structures: one
+  per raytracing instance (its geometry SRV slots, primitive base, and
+  colour tint) and one per model-primitive (its index range and base
+  colour). Their slots ride two new FrameConstants DWORDs (the struct grew
+  by a row; the shared b1 layout is updated in both scene.hlsl and
+  grass.hlsl).
+- In the hit, the shader looks up the instance and primitive, loads the
+  three indices and vertex normals from the bindless buffers, interpolates
+  the normal by the hit barycentrics, transforms it to world space, and
+  lights the albedo (tint x base colour) with the sun and sky ambient. No
+  texture or shadow ray yet.
+
+The vertex/index buffers are now read as both the vertex/index buffer they
+are drawn from and a shader resource the reflection fetches, so after the
+build they are left in the combined VERTEX/INDEX_BUFFER | SHADER_RESOURCE
+access enhanced barriers allow.
+
+Verified with the debug break enabled (the bindless triangle fetch is
+valid) and a boosted raw-albedo pass that showed the grill's kettle
+reflecting the gray patio and its dome the fence and sky -- the correct
+geometry colours.
+
+Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
+```
+Rebuild the reflection TLAS each frame so props reflect (increment 3)
+…
+1191554
+```
+The top-level acceleration structure was built once at scene load over the
+level's static instances, so anything that moved reflected where it used to
+be -- or not at all. It is now rebuilt every frame from the yard plus the
+loose props, so a carried, dropped or toppled object reflects where it
+actually is, and a browning meat's tint rides along with it.
+
+- UpdateTopLevelAS runs at the top of Render, before the scene pass reads
+  the structure: it fills this frame's instance descs and per-instance hit
+  info from the static instances plus the props, each pointing at its
+  model's bottom-level structure, and builds the top level.
+- The bottom-level structures, the vertex/index views and the per-primitive
+  info stay static, built once. Each model now carries its geometry view
+  slots and primitive base so any instance of it can be described.
+- The result and scratch buffers are single and rebuilt in place: the queue
+  runs command lists in order, so a frame's reads of the structure complete
+  before the next frame's rebuild overwrites it. The instance descs and the
+  per-instance info are upload buffers with one mapped region per frame in
+  flight, each info region with its own view, so a rebuild never tramples
+  what the GPU is still reading.
+
+Verified with the debug break enabled through a backyard to campsite and
+back swap, with the static reflections unchanged; and by temporarily
+tinting only the props' reflections, which showed them appearing in the
+grill's metal and on the fence.
+
+Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
+```
+Texture and shadow the reflection hits, and retire the probe
+…
+0d76f2e
+```
+A reflected surface was shaded from its base-colour factor alone and lit by a
+sun nothing could stand in front of, so a reflection showed a flat, uniformly
+sunlit version of a thing rather than the thing itself. It now samples the
+material and traces for the shadow, which leaves the reflection probe with
+nothing left to do.
+
+- The hit shading reads the struck triangle's texture coordinates from the
+  model's bindless vertex buffer, beside the normals it already fetched, and
+  multiplies the albedo by the primitive's own base-colour map -- reached by
+  the same heap slot the rasterized draw hands over, now carried in the
+  per-primitive info. The sample must name its mip: a reflection ray has no
+  screen-space derivatives for the hardware to pick one from. ReflectionMip
+  widens with the cone the surface's roughness spreads the reflection into and
+  with how far the ray travelled, which also settles the aliasing a mip-0 fetch
+  would crawl with as the camera moves.
+- A second ray, from the hit toward the sun, decides whether the sun reaches
+  what is being reflected. It only needs to know whether anything is in the
+  way, so the traversal stops at the first triangle it meets rather than
+  searching for the nearest.
+- The reflection probe is gone: the cubemap, its face render targets and square
+  depth, the two capture pixel shaders and their pipelines, the probe slot in
+  the scene root constants, and the parameters that chose between the capture
+  path and the on-screen one. Nothing has read the cube since the rays replaced
+  it, and a level load no longer renders the yard six extra times to fill it.
+
+Verified by temporarily returning the fetched texture coordinates as colour,
+which showed coherent gradients across the reflected surfaces rather than
+garbage; and the sun visibility as green against red, which put the shadowed
+reflections under the fence, the tables and the shed where the yard's own
+shadows fall. Dropping the probe left the frame unchanged and survived a
+backyard to campsite and back swap with the debug break enabled. Pixel-diffing
+is no use here -- the clouds, grass and flames make two runs of one build
+differ by more than any of this does.
+
+Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
+```
+Simulate a meat as a deformable volume (FEM increment 1)
+…
+9e0acd0
+```
+The first piece of soft-body meat: a model is cooked into a tetrahedral mesh
+and handed to PhysX as a deformable volume, which falls, collides with the
+world, and squashes -- a dropped patty flattens and bulges sideways where a
+rigid body could only tumble. Nothing draws it yet; SoftBody is the simulation
+half, and carrying the drawn mesh along on top of it is the next step.
+
+The simulation is GPU-only, like the lighter-fluid spray before it, so the
+class degrades to inert stubs without a CUDA device and the caller keeps
+drawing the meat rigid.
+
+Three things the shape of this code is owed to:
+
+- The tet cooker does not reject deficient input, it walks off the end of it
+  and takes the process down -- a flat, inconsistently wound or NaN-bearing
+  surface is an access violation, not a null return, even with its own
+  validation flag set. So the surface is put to PxTetMaker::validateTriangleMesh
+  first and turned away there. That doubles as the per-asset answer worth
+  having: Status() reports what a model that will not cook has wrong with it,
+  and one uncookable meat leaves the rest of the level standing.
+- Cooking data for the GPU is off by default (PxCookingParams::buildGPUData),
+  which is the right default for the rigid meshes cooked elsewhere in the game
+  and the wrong one for a body that is simulated on the device.
+- The drawn mesh is far denser than anything worth simulating, and a conforming
+  cook fills the inside of whatever surface it is given, so handing a model over
+  undecimated does not fail -- it never finishes. The surface is decimated to a
+  few hundred triangles first, which is also what is wanted physically: the
+  simulation carries only the gross squash, and the drawn mesh will ride it
+  through an embedding rather than being simulated itself.
+
+The burger cooks with holes, which the cooker fills, into 103 vertices and 153
+tetrahedra; dropped from a metre and a half it lands and settles. Its resting
+shape is flatter than the material should allow, which is the solver collapsing
+rather than the meat squashing -- left for the next increment, where there is a
+rendered mesh to judge it by instead of extents in a log.
+
+Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
+```
+Carry the drawn meat on the simulated one (FEM increment 2)
+…
+415a562
+```
+The deformable volume simulates a tetrahedral mesh that looks nothing like the
+meat: coarse, decimated, with its own vertices. This binds the model the game
+actually draws onto it, so the burger keeps its silhouette, its texture
+coordinates and its tangents and merely squashes -- rather than being replaced
+by the blob underneath.
+
+Each drawn vertex is located once, at rest, inside a tetrahedron of the
+simulation mesh and recorded as four barycentric weights over that tet's
+corners. From then on its position is those weights applied to wherever the
+corners have moved. The corners are read back in world space, so the skinned
+result is already in world space: the deformation, the placement and the
+rotation all arrive together and the draw needs no model matrix.
+
+- The drawn mesh is flattened first. Every primitive carries its own transform,
+  which the rasterized path applies per draw -- but a skinned buffer has no
+  rigid transform left to apply once the simulation has moved the vertices, so
+  it is baked in up front (through the inverse transpose for normals). Which
+  run of the flattened index buffer came from which primitive is recorded, so
+  each piece still draws with its own material.
+- Normals are rebuilt from the deformed surface every frame, area-weighted. The
+  rest normals describe a shape that no longer exists, and a squashed patty lit
+  by its unsquashed normals reads as a flat decal. Tangents are deliberately
+  left at rest: they only orient the normal map, the deformations are gentle,
+  and doing them properly costs more per frame than the difference would show.
+
+Also switches the cook from conforming to voxel, which is what stops the body
+collapsing. A conforming cook matches the surface exactly, and around a filled
+hole or a decimated crease that means sliver tetrahedra with almost no volume
+and almost no resistance to being squashed flat -- a dropped patty settled at a
+fifth of its height regardless of how stiff the material claimed to be. Raising
+Young's modulus sixfold moved it by about a percent, which is what says the
+problem was never the material. The voxel cook lays the simulation mesh out on
+a regular grid so no tetrahedron can collapse, and keeps the surface-matching
+mesh as the collision mesh, so the body still collides with its real shape.
+
+The burger cooks to 164 simulation vertices over 340 tetrahedra and skins
+13,226 drawn vertices across 19,628 triangles with no NaNs. At rest the skinned
+extent matches the simulation mesh to five decimals; dropped, it flattens and
+bulges sideways. It settles smaller than the simulation mesh does, which is the
+voxel cage circumscribing the model rather than deformation -- so the meat gives
+less than increment 1's numbers suggested.
+
+Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
+```
+Stop a lean meat from collapsing the tet cook, and add a decimation tool
+…
+e9f88c1
+```
+A soft body decimates its surface before filling it with tetrahedra, and the
+simplifier it uses does not stop at the triangle count it is asked for. Given a
+target of 400 it returned 153 triangles from a 19,628-triangle burger and 24
+from a 2,000-triangle one -- about one percent either way, regardless of the
+request. Twenty-four triangles is not enough surface to enclose a volume, and
+the cooker's answer to that is an assertion that takes the process down rather
+than an error it reports.
+
+So the surface is no longer handed over unconditionally: a mesh already at or
+under the target skips simplification entirely, a result that falls under a
+floor falls back to the undecimated soup, and a body with too little geometry
+either way stays inert and says so. The flatness heuristic is also turned off,
+because it works in absolute units while a meat is three centimetres across --
+at its default threshold the whole model reads as flat and collapses.
+
+This was only ever hidden by luck. The burger survived because the piece of it
+that came through was still big enough; a smaller or leaner meat would have hit
+it immediately, which is what "all meats deformable" is about to do.
+
+Adds tools/decimate_models.py, which thins a downloaded model through Blender.
+The useful part is not the collapse but what brackets it: the burger ships with
+6,416 non-manifold edges -- split along every seam -- and collapsing a mesh
+whose triangles are not actually joined tears it into holes. It rendered
+speckled with the grass showing through. Merging duplicates first costs 19
+triangles and fixes it; degenerate faces and orphaned geometry are swept up
+afterwards. The script reports mesh health at each stage and says so when a
+collapse comes out defective, because a triangle count cannot answer whether
+the result is usable.
+
+Known and not addressed here: with the flatness heuristic off, the simplifier
+no longer reduces a well-connected mesh at all, so the target has stopped
+meaning anything for clean input. A welded burger therefore cooks to 900
+tetrahedra where the old fragment cooked to 340. Reducing the simulation proxy
+properly probably belongs in the same offline step as the render mesh rather
+than at runtime.
+
+Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
+```
+Weld and thin the burger, so the soft body simulates the whole one
+…
+677240d
+```
+Written by tools/decimate_models.py at --target-tris 2000. The model came from
+Sketchfab with its surface split along every seam -- 6,416 non-manifold edges --
+which cost more than density did.
+
+What it fixes is not mainly the triangle count. A soft body discards
+disconnected patches when it builds its simulation proxy, and on a mesh that is
+not actually joined that threw away nearly all of it: 19,628 triangles went in
+and 153 came out. The proxy was the largest surviving shell, so what squashed
+when a patty landed was a three-centimetre fragment, not the burger. Welding
+the surface first costs 19 triangles and makes the proxy faithful.
+
+The difference is visible in what the body now is. It measures 15 cm across and
+5 cm tall rather than 3 cm by 2 cm, it rests with its centre a half-height off
+the ground instead of sunk at zero, and it gives 2.5% under its own weight where
+the fragment gave 33% -- which is meat rather than a collapsing sliver, and
+which is why raising Young's modulus sixfold never moved it.
+
+Thinning is the smaller half: 19,628 triangles to 2,000, and 13,226 vertices to
+2,303, which is what the CPU skin walks and uploads every frame. The patty is
+indistinguishable from the original at the size it is seen, having been compared
+side by side in the yard.
+
+Costs 900 tetrahedra where the fragment cooked to 340, since there is now a whole
+burger to fill. Verified rendering, cooking, skinning with no NaNs, and a
+backyard to campsite and back swap with the debug break enabled.
+
+Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
+```
+Weld the remaining meats, and thin the raw chicken
+…
+7a6185b
+```
+Written by tools/decimate_models.py at --target-tris 2000. Every meat in the
+catalog shipped with its surface split along seams -- 1,916 non-manifold edges
+on the raw chicken, 186 on the steak, 136 on the cooked chicken -- the same
+defect that made the burger simulate as a fragment of itself, since a soft body
+discards disconnected patches when it builds its simulation proxy and a mesh
+that is not joined has a great many of them.
+
+Only the raw chicken needed thinning, from 6,496 triangles to 2,000. The steak
+at 536 and the cooked chicken at 1,624 were already lean enough that the tool
+left their geometry alone (ratio 1.000) and merely welded them. Welding is the
+point here; the triangle count was never the problem with these two.
+
+All four meats now cook: the burger to 900 tetrahedra, the cooked chicken to
+380, the steak to 245 and the raw chicken to 145, each skinning its own drawn
+mesh. That was the open risk behind making every meat deformable -- an asset
+that will not tetrahedralize -- and none of them refuse. Verified through a
+backyard to campsite and back swap with the debug break enabled.
+
+Two things left unexamined. Only the burger was compared side by side in the
+yard; the raw chicken took a real 3.2x cut and has not been looked at. And its
+simulation proxy is small for its triangle count -- 145 tetrahedra where the
+burger got 900 from the same 2,000 triangles -- most likely because eight voxels
+along the longest axis of an elongated bird leaves few cells inside it. If it
+squashes as one stiff lump, that is the number to raise.
+
+Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
+```
+Draw meshes whose vertices arrive every frame (FEM increment 3)
+…
+9076b8b
+```
+The soft-body meat has had its own deformed copy of the drawn mesh since the
+skinning landed, and nothing to do with it. This is the pass that puts it on
+screen: a squashing burger, with its own texture, its own normal map and the
+same sun as everything else.
+
+A deformable mesh registers once (CreateDeformableMesh) with the parts of it
+that never change -- the connectivity, and which run of the index buffer belongs
+to which of the source model's primitives, so each piece still draws with its
+own material. Only the vertices arrive per frame, as a SoftMeshInstance handed
+to Render, and they are copied into that frame's region of the mesh's vertex
+buffer: one region per frame in flight, because the GPU may still be drawing
+the last frame while the CPU writes this one.
+
+The model matrix is identity, which is the one thing here worth remembering.
+Skinning blends world-space tetrahedron corners, so the vertices arrive already
+placed; and each primitive's own transform was baked in when the mesh was
+flattened for skinning. Applying either again would transform the meat twice.
+
+Proved by tinting the soft mesh magenta and finding the magenta object, rather
+than by trusting that the patty-shaped thing on screen was the new one -- there
+were rigid patties lying beside it. Then reverted, and it draws textured and
+lit like any other meat.
+
+Not yet: it casts no shadow (DrawShadowCasters does not know about deformable
+meshes) and reflects nothing (the bottom-level acceleration structure is built
+at load from the static vertex buffer). Both are increment 5.
+
+Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
+```
+Measure where the frame goes, and cut the soft body's cost 25x
+…
+9a0442a
+```
+Adds a CPU frame profiler -- named scopes in the loop, a smoothed readout on the
+debug overlay (F3) -- and immediately spends it, because the numbers it produced
+were nothing like the guesses that had been standing in for them.
+
+What it found, for a scene with one soft-body patty:
+
+  - The CPU skinning, which had twice been flagged as the thing to worry about
+    and which prompted a whole detour into decimating assets, costs 0.04 ms. It
+    was never a cost.
+  - One soft body was costing 78 ms of physics per frame. With it disabled the
+    frame is 5.7 ms and 175 fps; with it, 79.7 ms and 13. That had been shipped
+    two increments earlier without anyone knowing.
+  - The cause was thirty solver iterations, a plausible-looking number picked
+    from nothing. Measured, per frame: 1 -> 3.35 ms, 2 -> 2.97, 4 -> 3.21,
+    8 -> 5.21, 16 -> 12.68, 30 -> 78.71. It is now four.
+
+The collapse above eight is not the iteration count alone. The scene steps on a
+fixed 1/120 clock with an eight-step catch-up, so once a frame overruns, every
+frame runs all eight substeps: an expensive step makes a slow frame makes more
+expensive steps. Thirty sat at the bottom of that spiral. Cheapening the step
+drops the frame back under one substep and the catch-up stops firing, which is
+why four is twenty-five times cheaper than thirty rather than seven.
+
+It costs nothing to look at. The patty settles to 0.0506 m tall at four
+iterations against 0.0518 m at thirty. What the sweep does not cover is stated
+where the constant is: it measures a body at rest, and too few iterations show
+up under impact, which a single drop into grass does not exercise.
+
+The profiler times the CPU only -- a pass that submits quickly can still cost
+the GPU dearly, and that wants timestamp queries. The frame total includes the
+swapchain wait, so the sections are to be read against each other.
+
+src/main.cpp also still carries the scaffolding that has been driving these
+increments: it boots straight into play, cooks a burger into a soft body and
+logs it. Increment 4 hands the bodies to Props and deletes all of it.
+
+Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
+```
+Hand the soft bodies to Props, so every meat deforms (FEM increment 4a)
+…
+b2ca3f1
+```
+The meats in the yard are deformable volumes now rather than a burger cooked in
+a test harness: drop one and it squashes where it lands, and the scaffolding in
+main.cpp that has been driving these increments is gone with it.
+
+An item that cooks -- which is what makes it a meat -- gets a soft body seeded at
+the same pose as its rigid one. Both stay: the rigid body is what the gaze sweep
+picks up, what a shove pushes and what carries the item's pose, since a
+deformable volume has no pose to offer. The soft body only supplies a shape.
+Each frame Props reads its skinned vertices back and emits a SoftMeshInstance
+carrying the same browning tint and wet sheen the rigid draw would have had. An
+item with a soft body is skipped when the world list is built, so it lands in
+one draw list or the other and never in both.
+
+Registering the meshes is split out of the constructor (RegisterSoftMeshes,
+called by World after LoadScene) because Props is built before the renderer has
+the level's geometry, and a deformable mesh's material runs name primitives of
+an uploaded model.
+
+A meat whose model will not tetrahedralize simply stays rigid and says why
+through SoftBody::Status(), which is a property of the asset rather than a
+failure to stop a level load for. In practice all four cook: the patties to 900
+tetrahedra each, the cooked chicken to 380, the steak to 245, the raw chicken to
+145.
+
+Cheaper than feared. All four meats, 2,190 tetrahedra between them, cost 2.63 ms
+of physics in a 5.67 ms frame -- 176 fps. The earlier estimate of about 2.2 ms
+for a single body was measuring a patty dropped from a metre and still
+colliding, not one at rest, so it read as a worst case.
+
+Two things chosen earlier are not in this: a carried meat still draws rigid
+rather than deforming kinematically in the hand, and the chicken still cooks one
+soft body from its raw model rather than swapping between two. Both are
+substantial on their own and neither is started.
+
+Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
+```
+Cast shadows from the deforming meats (UNVERIFIED)
+…
+a419589
+```
+Read this before trusting it: the shadow was never seen. The code builds in both
+configurations and survives a level swap with the debug break enabled, but three
+attempts to capture a soft meat's shadow failed on camera placement -- the patty
+landed in grass that hid it, then on the grass-patio seam -- and the session ended
+before a fourth. Confirm with one screenshot before relying on this.
+
+The meats have been deforming since Props took ownership of the bodies, but they
+threw no shadow: the sun's depth pass only knew about rigid instances, so a patty
+lying on the patio left the patio unshaded. DrawDeformableShadowCasters draws them
+into the same depth-only pass, from the same vertices, with no model matrix --
+they arrive in world space already.
+
+The larger half of this is a latent bug it forced out. The per-frame vertex copy
+lived inside DrawDeformable, which runs during the scene pass -- but the shadow
+map is drawn *before* that, so a shadow pass reading those vertices would have
+been drawing last frame's shape. The copy is now its own step at the top of
+Render, before anything reads it, which is also where the acceleration-structure
+refit will have to hook in when reflections follow.
+
+Not done, and next: the deforming meats still reflect nothing. That needs a
+bottom-level structure per deformable mesh, refit each frame, plus its own
+primitive-info range -- the reflection hit shader reads first_index as an offset
+into the model's index buffer, and a deformable mesh has its own flattened one.
+The ordering is awkward: that info is built during LoadScene, while deformable
+meshes register after it.
+
+Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
+```
+ryancole
+merged commit 9547694
+into
+master
+Jul 20, 2026
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

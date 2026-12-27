@@ -1,0 +1,301 @@
+Waiting is a Choice: Asynchronous Speculative Decoding via
+Heterogeneous GPU Specialization
+Abubakr Nazriev
+Computer Sciece, California Institute of Technology
+May 5, 2026
+Abstract
+Speculative decoding accelerates autoregressive language-model inference by separating a
+fast draft role from a stronger verification role. The algorithmic literature usually focuses on
+acceptance rules and model quality, while production systems also inherit a lower-level scheduling question: must every draft/verify boundary become a host-visible wait? We study this
+question with a reproducible CUDA artifact that isolates launch overhead, role handoff, and
+GPU-resident scheduling. The benchmark compares a serial two-phase stream baseline, a hostsynchronized two-kernel baseline, and a fused single-kernel design that partitions resident warps
+into draft and validator roles. On an NVIDIA RTX 5070 Ti, the fused path reduces median
+latency by 1.56× relative to the host-synchronized two-kernel path for the minimal benchmark
+scope. It does not beat the serial stream baseline in the same aggregate, and repeated trials
+show substantial variance. We therefore present the result as systems evidence for an execution mechanism: host-visible waiting is a policy choice that can be moved into GPU-resident
+synchronization, but fusion must be balanced against resource pressure and workload shape.
+1
+Introduction
+Speculative decoding has become a central technique for reducing the latency of large language
+model (LLM) generation. A draft computation proposes one or more future tokens, and a verifier
+checks those proposals against a stronger target computation while preserving output quality or
+distributional constraints [5, 2, 1]. This decomposition is usually described as an algorithmic optimization, but it also imposes a concrete execution schedule: draft work, handoff, verify work, and
+a decision about whether the next step can proceed.
+In a full serving stack, that schedule passes through batching policy, kernel launches, CUDA
+streams, key-value (KV) cache management, and host-side control paths [4, 10, 9, 6]. The visible
+latency of speculative decoding can therefore include waits that are not inherent to the algorithm.
+A host fence between draft and verify kernels is simple and modular, but it can be expensive when
+the per-step kernels are short. Conversely, fusing roles into one launch can remove orchestration
+overhead but increase register pressure, reduce occupancy, and make memory handoff more delicate.
+This paper studies the execution-system question in isolation: if draft and verify roles are mapped
+onto heterogeneous warp groups inside one GPU kernel, how much host-visible waiting can be
+removed, and what trade-offs appear? The repository is intentionally not a vLLM, TensorRT-LLM,
+FasterTransformer, or Triton integration [4, 9, 6]. It is a kernel-level systems artifact designed to
+make scheduling claims auditable. Every reported path has a corresponding CUDA implementation,
+NVTX range, CSV output, and profiling workflow.
+1
+The contributions are:
+1. A CUDA microbenchmark suite for speculative-decoding-style scheduling, comparing serial stream
+execution, host-synchronized two-kernel execution, and fused warp-specialized execution.
+2. A fused draft/verify kernel design that uses intra-kernel role partitioning and shared-memory
+handoff to replace host-visible fences with GPU-resident synchronization.
+3. Memory and cluster variants that exercise KV-shaped prefetch, thread-block cluster sequencing,
+Tensor Memory Accelerator (TMA), and distributed shared memory (DSMEM) concepts on
+supported architectures [8, 7].
+4. A reproducibility package containing CSV trials, Nsight Systems timeline guidance, figure workflows, and scope limits that distinguish kernel scheduling evidence from end-to-end serving
+claims.
+2
+Background
+2.1
+Speculative decoding
+Speculative decoding uses an inexpensive draft mechanism to propose future tokens and a stronger
+target model to verify them. Leviathan et al. introduced a sampling procedure that can preserve
+the target distribution while accelerating decoding by verifying multiple candidate tokens in parallel
+[5]. Follow-on work has explored assisted generation, multi-token prediction heads, tree attention,
+and relaxed serving trade-offs [2, 1]. These papers primarily define algorithmic opportunities; this
+work asks how the draft/verify boundary should be represented in the GPU execution schedule.
+These methods shift some decoding work from a strictly serial loop to a draft/verify structure.
+The structure creates an opportunity for parallelism, but it also creates a scheduling boundary. If
+the verifier waits for draft results through host-mediated control, launch and synchronization costs
+can become visible. If the two roles remain resident on the GPU, the boundary can be represented
+by shared memory, barriers, and cluster-level sequencing instead.
+2.2
+Serving systems and memory pressure
+LLM serving systems optimize a broader space than the one studied here: request batching, preemption, memory paging, KV-cache sharing, and scheduler fairness. Orca demonstrated iteration-level
+scheduling for transformer serving [10], while vLLM’s PagedAttention reduced KV-cache waste
+through a paging-inspired memory manager [4]. NVIDIA FasterTransformer and TensorRT-LLM
+represent the production-library side of the same design space, combining optimized kernels, quantization, batching, KV caching, and deployment integration [6, 9]. Those systems motivate this work
+but also define its boundary. Waiting is a Choice does not implement a production serving memory
+manager, admission control, or multi-request policy. It isolates the GPU-side schedule that such
+systems could eventually target.
+2.3
+GPU mechanisms
+Modern NVIDIA GPUs expose multiple mechanisms for moving synchronization closer to the data
+path. Cooperative groups and thread-block clusters allow communication and ordering beyond
+a single CTA. Hopper-class hardware introduced TMA and DSMEM features that support asynchronous tensor movement and cluster-local shared-memory access [8, 7]. Attention kernels such as
+2
+Figure 1: Architecture overview for the benchmarked execution model. The serial and hostsynchronized paths expose draft/verify boundaries as kernel-level ordering; the fused path keeps
+the boundary inside one launch through shared-memory handoff and warp-role specialization.
+FlashAttention show the importance of organizing transformer computation around on-chip storage and IO-aware tiling rather than treating GPU memory traffic as a secondary concern [3]. The
+artifact uses these features where available while retaining pre-cluster fallbacks so the central fusedvs-host-sync comparison remains portable across the development machines used for this work.
+3
+Design
+3.1
+Execution alternatives
+The benchmark models three execution alternatives:
+Serial two-phase stream. Draft-like and verify-like kernels are launched on one CUDA stream.
+Stream ordering carries the dependence without an explicit host synchronization between phases.
+Two-kernel host sync. Draft and verify work are split across launches with host-visible synchronization. This path models a conservative orchestration design where the CPU observes the
+boundary.
+Fused single-kernel. Draft and verify roles are assigned to resident warp groups inside one kernel. Shared memory is the handoff lane, and block-level synchronization orders producer and
+consumer phases.
+The fused design is not mathematically different from draft/verify speculation. It is a different
+placement of the same boundary. The hypothesis is that moving the boundary from the host into a
+resident kernel removes avoidable launch and synchronization delay when the work per step is small
+enough for orchestration overhead to matter.
+3
+3.2
+Kernel paths
+The core implementation is k_fused_pipeline, which partitions block-resident warps into draftside and verify-side roles. Static shared memory stores intermediate values, and synchronization
+establishes a deterministic handoff. The host-synchronized baseline keeps the same conceptual
+phases but exposes their boundary to the CPU. The serial stream baseline distinguishes fusion wins
+from the simpler benefit of avoiding a host fence.
+The repository also includes three extensions that test whether the scheduling idea remains
+coherent under richer GPU behavior. First, k_kv_tile_pipeline assigns warp groups to KVshaped prefetch and compute work over double-buffered tiles, echoing the broader lesson from IOaware attention kernels that useful speedups often come from reducing off-chip traffic and staging
+data deliberately [3]. Second, k_cluster_tma_dsmem_kv uses a two-block cluster, TMA bulk copies,
+DSMEM reads, and producer/consumer sequence numbers to avoid tile lapping. Third, WMMA
+paths exercise FP16/BF16 tensor-core style throughput kernels, while guarded FP8/FP4 paths
+mark architecture-toolkit combinations still under integration.
+3.3
+Instrumentation
+All benchmark regions are wrapped in NVTX ranges with the WIC:* prefix when CUDA NVTX
+headers are available. Nsight Systems shows the wall-clock shape of WIC:serial_two_phase_stream,
+WIC:two_kernels_host_sync, and WIC:fused_pipeline_mixed_float. Nsight Compute is reserved for per-kernel resource analysis rather than headline latency, because profiler replay and
+counter collection can perturb timing.
+4
+Experimental Protocol
+4.1
+Hardware and software
+The checked-in headline CSV was captured on an NVIDIA GeForce RTX 5070 Ti, reported by the
+benchmark as sm_120-class hardware with CUDA runtime 13.0. The repository Dockerfile pins a
+CUDA 12.8.0 development container for reproducible builds; the recorded runtime field in the CSV
+reflects the host/runtime used for the current artifact. Build scripts default to WIC_CUDA_ARCH=120
+and allow overrides for other GPUs.
+4.2
+Benchmark commands
+The headline minimal-scope run uses:
+OUT=results/final_bench.csv scripts/run_microbench.sh –bench-scope minimal
+–skip-fused-correctness –iters 30 –warmup 5
+For the reported aggregate, the minimal command was repeated for 10 trials and summarized in
+results/benchmark_summary.md. Size-sweep artifacts were generated separately for n ∈ {256, 1024, 2048}.
+Nsight Systems figures are captured with:
+scripts/capture_nsys.sh – –bench-scope minimal –skip-correctness –iters 20 –warmup
+3
+4
+Figure 2: Benchmark and artifact protocol. Headline latency is captured without Nsight Compute
+attached; timeline and occupancy workflows are kept separate from scalar timing claims.
+Table 1: Minimal-scope latency over 10 trials at n = 256. Values are trial-level aggregates from
+results/benchmark_summary.md.
+Kernel
+Median mean (µs)
+Mean of means (µs)
+Trial std
+p95 mean (µs)
+7.7030
+14.5079
+9.3185
+7.8384
+16.8309
+12.4340
+0.4067
+7.2003
+7.5920
+8.9667
+37.0321
+33.1821
+Serial two-phase stream
+Two-kernel host sync
+Fused pipeline
+4.3
+Metrics
+The primary scalar metric is latency in microseconds. For repeated trials we report median of
+trial means, mean of trial means, trial standard deviation, and p95 of trial means. This choice is
+intentionally conservative: it exposes instability in short GPU microbenchmarks instead of relying
+on a single favorable run. Throughput columns are present in CSV output but are zero for the
+minimal scheduling paths and are not used as headline metrics.
+5
+Results
+5.1
+Minimal-scope latency
+Table 1 summarizes 10 minimal-scope trials at n = 256. The fused path is faster than the hostsynchronized two-kernel path by 14.5079/9.3185 = 1.56× on median trial mean latency. The serial
+stream path remains faster than fused in this aggregate. The result supports a narrow claim: fusing
+draft/verify roles removes a host-synchronization penalty, but fusion is not automatically superior
+to all non-fused schedules.
+The large p95 values for the two-kernel and fused paths are important. They show that this
+artifact is not yet a submission-ready latency package under the repository quality gate. The current
+5
+Table 2: Single-run size sweep from results/benchmark_summary.md. Ratios above 1.0 mean the
+comparator is slower than fused.
+n
+Serial (µs)
+Two-kernel (µs)
+Fused (µs)
+Two/fused
+Serial/fused
+256
+1024
+2048
+7.9044
+11.6517
+7.6707
+16.6601
+16.9947
+13.5937
+24.7824
+10.8214
+10.7790
+0.672
+1.570
+1.261
+0.319
+1.077
+0.712
+evidence is best read as a scheduling mechanism study with promising median behavior and open
+variance control work.
+5.2
+Size sweep
+Table 2 reports single-run size sweeps. The trend is non-monotonic: at n = 1024, fused is faster
+than both two-kernel host sync and serial stream; at n = 256 and n = 2048, serial stream is faster
+than fused. This reinforces the resource trade-off expected from a heterogeneous kernel. Fusing
+roles can reduce launch overhead, but the extra live state and synchronization can dominate when
+problem size and launch geometry do not match the fused schedule.
+5.3
+Timeline evidence
+The Nsight Systems timeline in Figure 3 provides qualitative support for the scalar results. The
+host-synchronized two-kernel region occupies a longer visible interval than the fused region under
+the minimal benchmark capture. This figure is not used to extract headline latency; it explains the
+shape of the schedule and validates that NVTX ranges align with the intended benchmark phases.
+5.4
+Resource status
+The repository includes an occupancy worksheet, but measured Nsight Compute register and occupancy entries are not yet committed. Consequently, this paper does not claim measured occupancy
+values. The design expectation is still clear: heterogeneous kernels carry draft and verify live state
+together, so register pressure and active-warp residency are likely limiting factors. The current artifact documents how to capture these counters and treats them as a readiness gate before stronger
+performance claims.
+6
+Discussion
+The central lesson is that draft/verify waiting has more than one implementation. A host fence
+is an easy correctness boundary, but short speculative kernels can spend a meaningful fraction of
+their time in orchestration. A fused resident kernel can move that boundary to shared memory
+and barriers, producing lower median latency than a host-synchronized split in the current minimal
+benchmark.
+The serial stream baseline is equally important. It prevents overclaiming by showing that “one
+launch” is not the only way to avoid host waits. CUDA stream ordering can already remove some
+CPU involvement while preserving modular kernels. The fused design is therefore most compelling
+when GPU-resident handoff enables additional overlap, locality, or scheduling decisions that streamordered kernels cannot express.
+6
+Figure 3:
+Nsight Systems timeline for the minimal benchmark scope from
+scripts/capture_nsys.sh – –bench-scope minimal –skip-correctness –iters 20 –warmup
+3. The figure is used as schedule-shape evidence, while scalar timing is taken from unprofiled CSV
+trials.
+For systems builders, the artifact suggests a staged path. First, use kernel-level probes to identify
+whether host-visible draft/verify orchestration is significant. Second, evaluate whether fusion or
+persistent-kernel style scheduling improves the schedule without exhausting registers. Third, only
+then integrate with full serving concerns such as batching, KV-cache paging, and request-level
+fairness.
+7
+Limitations
+The current artifact has several deliberate limits:
+• It is a microbenchmark suite, not an end-to-end LLM serving system.
+• It does not model real token acceptance distributions, rollback costs, or quality metrics.
+• It does not implement production KV-cache allocation, paging, eviction, or multi-request sharing.
+• The size sweep is single-run per size and non-monotonic; stronger claims require repeated size
+sweeps and variance controls.
+• Nsight Compute occupancy/register data is not populated in the checked-in worksheet.
+• Some low-precision paths are guarded because FP4/FP8 support depends on architecture and
+toolkit maturity.
+7
+8
+Future Work
+Future work should connect this kernel evidence to a complete inference stack. Immediate engineering steps include repeated size sweeps, clock/power/environment capture, populated occupancy
+tables, ablations over warp-role ratios, and launch-bound tuning. Larger systems work includes integrating a fused or persistent draft/verify executor with batching schedulers and optimized inference
+runtimes, modeling stochastic acceptance and rollback, and evaluating interactions with KV-cache
+paging systems such as vLLM [10, 4, 9].
+Reproducibility and Artifact Notes
+The artifact is organized so paper claims map to files:
+• CUDA kernels and benchmark driver: cuda/ and include/wic/.
+• Build and benchmark commands: scripts/build.sh, scripts/run_microbench.sh, and
+scripts/capture_nsys.sh.
+• Headline CSV and aggregate report: results/final_bench.csv and
+results/benchmark_summary.md.
+• Nsight and figure workflow: docs/profiling/nsight.md and docs/figures/README.md.
+• Submission-readiness checklist: docs/bench_quality_gate.md.
+References
+[1] Tianle Cai, Yuhong Li, Zhengyang Geng, Hongwu Peng, Jason D. Lee, Deming Chen, and Tri
+Dao. Medusa: Simple LLM inference acceleration framework with multiple decoding heads. In
+Proceedings of the 41st International Conference on Machine Learning, volume 235 of Proceedings of Machine Learning Research, pages 5209–5235. PMLR, 2024.
+[2] Charlie Chen, Sebastian Borgeaud, Geoffrey Irving, Jean-Baptiste Lespiau, Laurent Sifre, and
+John Jumper. Accelerating large language model decoding with speculative sampling. arXiv
+preprint arXiv:2302.01318, 2023.
+[3] Tri Dao, Daniel Y. Fu, Stefano Ermon, Atri Rudra, and Christopher Ré. FlashAttention: Fast
+and memory-efficient exact attention with IO-awareness. In Advances in Neural Information
+Processing Systems, volume 35, pages 16344–16359, 2022.
+[4] Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng, Lianmin Zheng, Cody Hao Yu,
+Joseph E. Gonzalez, Hao Zhang, and Ion Stoica. Efficient memory management for large language model serving with PagedAttention. In Proceedings of the 29th Symposium on Operating
+Systems Principles, pages 611–626. Association for Computing Machinery, 2023.
+[5] Yaniv Leviathan, Matan Kalman, and Yossi Matias. Fast inference from transformers via
+speculative decoding. In Proceedings of the 40th International Conference on Machine Learning,
+volume 202 of Proceedings of Machine Learning Research, pages 19274–19286. PMLR, 2023.
+[6] NVIDIA Corporation. FasterTransformer: Transformer related optimization, including BERT
+and GPT. https://github.com/NVIDIA/FasterTransformer, 2023. Accessed 2026-05-05.
+8
+[7] NVIDIA Corporation. CUDA C++ Programming Guide. https://docs.nvidia.com/cuda/
+cuda-c-programming-guide/, 2026. Accessed 2026-05-05.
+[8] NVIDIA Corporation. NVIDIA Hopper Tuning Guide. https://docs.nvidia.com/cuda/
+hopper-tuning-guide/, 2026. Accessed 2026-05-05.
+[9] NVIDIA Corporation. TensorRT-LLM. https://docs.nvidia.com/tensorrt-llm/, 2026.
+Accessed 2026-05-05.
+[10] Gyeong-In Yu, Joo Seong Jeong, Geon-Woo Kim, Soojeong Kim, and Byung-Gon Chun. Orca:
+A distributed serving system for transformer-based generative models. In 16th USENIX Symposium on Operating Systems Design and Implementation, pages 521–538. USENIX Association,
+2022.
+9

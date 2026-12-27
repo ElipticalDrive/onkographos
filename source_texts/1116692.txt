@@ -1,0 +1,440 @@
+A hierarchical inference engine for frontier MoE models: hot experts on the GPU (CUDA, Vulkan), warm ones in RAM, cold ones streamed from NVMe. Written in C, runs on the hardware you already own. - feat(dsv4): add automatic multi-GPU residency and faster CUDA execution by ZacharyZcR · Pull Request #1766 · JustVugg/colibri
+
+feat(dsv4): add automatic multi-GPU residency and faster CUDA execution by ZacharyZcR · Pull Request #1766 · JustVugg/colibri · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+ZacharyZcR
+commented
+Sep 27, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+Current integration and validation limits
+Merged dev at eefa57a3; current head: dbe79f77.
+auto, including the default, logs the reason and preserves the original cache when the residency budget is insufficient, shared-expert mirrors are missing, or uploads fail. Explicit DSV4_CUDA_RESIDENT_EXPERTS=1 still fails. New mocks cover missing mirrors, upload failures, cache preservation, and resource cleanup.
+DSV4_CUDA_DEVICE restores upstream's atoi compatibility and CPU fallback when the single-device backend is unavailable. Explicit DSV4_CUDA_DEVICES lists remain strictly validated.
+The shared-expert up/down binding fix is now a separate PR, fix(dsv4): correct shared-expert bindings in fused MoE #1812, also merged into this branch. Its tensor-shape regression fails before the fix and passes afterward; GPU before/after validation remains outstanding.
+This update passes the Linux CPU DeepSeek V4 build and three Python tests covering GPU placement/mocks, head batching, and shared-expert bindings.
+Still outstanding: a same-machine, same-prompt comparison of unmodified dev against this branch on one GPU and multiple GPUs, plus GPU before/after validation of the standalone fix. The historical experiments below compare revisions within this branch; they are not an unmodified-dev baseline and do not validate the new head. Upstream currently executes on a single device, so its single-device measurements must not be labelled as multi-GPU results. No full-model or GPU inference was started for this update. New CI results must be assessed against the current head independently.
+Summary
+DeepSeek V4 repeatedly loads routed experts, transfers indexer query weights, and runs decode compressor/indexer transforms and the full vocabulary head on the CPU even when CUDA mirrors are available. This change distributes contiguous layer ranges across selected GPUs, automatically retains complete expert banks when memory permits, and moves those decode calculations onto the owning device.
+DSV4_CUDA_RESIDENT_EXPERTS=auto budgets full residency before preloading; insufficient capacity, missing shared mirrors or upload failure retain the existing cache in auto mode. Complete banks enable device routing with warp Top-6 and stable expert ordering by default.
+Native E4M3 conversion and E2M1 decoding preserve Colibri's rounding contracts. On the existing COLI_CUDA_ATTN_BATCH=1 path, indexer query matrices remain resident instead of uploading every token.
+Compressor wkv/wgate projections share one input upload and kernel. Rows32 BF16 mirrors preserve sequential fused accumulation; original matrices remain available for prefill. Packing explicitly waits for the default-stream upload before using a nonblocking stream.
+Single-token indexer Hadamard/FP4 preparation and head-weight projection run on CUDA. The latter preserves separately rounded multiplication/addition, distinct from the compressor's FMA contract. Candidate scoring uses transposed shared-memory key tiles and parallel heads, then combines head terms in the original order.
+Compressor state and Top-K ordering remain CPU-owned. New paths default on where supported and can be disabled independently with DSV4_CUDA_COMPRESSOR=0, DSV4_CUDA_INDEXER_PREP=0, and DSV4_CUDA_INDEXER_HEADS=0. Missing optional exports in older Windows DLLs retain CPU fallback. Mirrors participate in memory accounting and cleanup.
+Decode output projections now keep the BF16 OA intermediate on the owning device: grouped wo_a and wo_b reuse the established matvec reductions without the extra FP8 quantization in the older dsv4_cuda_wo API. Default on with DSV4_CUDA_WO_DECODE=0 rollback and optional Windows export fallback.
+Keep the BF16 vocabulary head resident after expert preloading, with temporary packing space and the existing VRAM reserve checked before allocation. The AVX2-compatible single-row path preserves separately rounded products, sequential accumulation and first-maximum selection; missing exports, unsupported shapes and insufficient VRAM retain CPU fallback. Default on with DSV4_CUDA_HEAD=0 rollback; DSV4_HEAD_VERIFY=1 compares every logit against the production CPU head. The speculative batch path now defaults on, with DSV4_CUDA_HEAD_BATCH=0 as an independent opt-out; it shares each packed weight across up to four rows and reduces greedy candidates on-device, preserving first-index ties and separately rounded arithmetic. It reuses the same mirror and retains CPU fallback. This does not enable speculative decoding or the GPU drafter itself.
+Correct shared-expert bindings, bypass host expert loads on complete mirror hits, and include CUDA headers in architecture-flag test fixtures.
+Device selection uses DSV4_CUDA_DEVICES=0,1,2,3,4,5. This is sequential layer placement, not six-way TP/EP. The complete Attention pipeline is not device-only, speculative decoding is not enabled, and the existing batched Attention opt-in remains unchanged.
+Validation
+The speculative batch head is now validated on the complete model and defaults on. CPU/SM120 engine and benchmark builds pass, along with 21 focused tests, ASan/UBSan placement/dispatch checks and the Windows loader build. GPU 0/5 exact oracles cover full vocabulary shape 129280 x 4096 and batches 1/3/4/5/9/2; small-shape CUDA memcheck reports zero errors (full-shape batch memcheck was not run).
+On six RTX 5090s, a 25-token repetitive prompt produces 101 tokens. One resident engine runs fresh sessions, one warmup and three alternating measured rounds per mode. Median decode speeds are 13.287 token/s target-only, 13.148 CPU batch head, and 21.206 default CUDA batch head: 61.29% faster than the same prompt-lookup strategy with the old head. All twelve token sequences match; both speculative variants accept 81/85 drafted tokens each round. Head time falls from 2.691 to 0.019 seconds. Short and position-128-crossing verifier runs compare 13,186,560 and 19,392,000 batch logits with zero differences. There are no CUDA errors in these runs. This high-repetition fixture is not a general conversation or concurrent-throughput claim.
+With the existing default CPU drafter, a separate 13-token question / 64-token output fixture improves from 11.721 to 12.002 token/s (+2.39%) across three alternating measured rounds. All twelve outputs match, four verifier runs compare 2,068,480 batch logits exactly, and no CUDA errors occur. This fixture attempts speculation only once (2/3 accepted), so target decode dominates.
+The GPU drafter opt-in (V4_MTP_GPU=1) exposed existing CUDA upload errors in both CPU-head and GPU-head modes; those fallback-affected timings are excluded. A diagnostic with only DSV4_CUDA_PIN_HOST=0 removes these errors in both head modes and preserves output, narrowing the issue to host pinning/upload; no global pinning default or drafter-cache fix is included. Default-head validation is separate from that optional drafter path. Recursive-state rollback/replay, device-resident attention and multi-request six-GPU execution remain separate work; Naruto-level C1/C16 parity is not claimed.
+Speculative head implementation, validation and remaining architecture gaps
+Latest head-residency increment, six RTX 5090s, the same 13-token prompt / 64-token output fixture, three alternating fresh-process runs per variant:
+Version
+Decode runs (token/s)
+Median
+Output-chain baseline 371ed4e3
+9.701 / 9.847 / 9.964
+9.847
+Resident vocabulary head
+13.485 / 13.314 / 13.244
+13.314
+The median improves 35.21%. All six short outputs and counts match. A final-binary 130-token answer crosses position 128 and matches the baseline; its production CPU verifier compares all 16,806,400 logits with zero differences. Disabling DSV4_CUDA_HEAD on the final binary also preserves the 64-token output. Separate GPU 0/5 tests cover the full vocabulary dimensions, small/tail shapes, zero inputs and first-maximum ties; full-shape CUDA memcheck reports zero errors. Lifecycle/budget/fallback mocks pass ASan/UBSan, alongside CPU/CUDA builds and Windows loader cross-compilation. Expert banks remain fully resident; the head adds 1,010 MiB on GPU 0. Process wall medians change only from 86.007 to 84.279 seconds because preloading dominates startup. These are single-request short-context results, not concurrent throughput or general quality claims.
+Earlier increments were measured separately:
+Measured compressor/indexer revision 7019d0af (before the new output-projection chain): six RTX 5090s, DeepSeek-V4-Flash-0731, the same 13-token prompt and 64 generated tokens, three fresh-process runs per version:
+Version
+Decode median
+Previous PR head 1c42795b
+8.926 token/s
+Compressor/indexer migration
+9.593 token/s
+This fixture improves by 7.48%. All six short outputs and generation counts match. A complete 130-token response crossing the ratio-128 compression boundary also matches the baseline; disabling all three new optimizations preserves the 64-token output. Total process wall-time medians are 86.400 and 85.627 seconds, since preloading still dominates startup. These are short single-request target-only measurements, not broad quality or concurrent-serving results.
+The output-projection chain at 371ed4e3 was subsequently measured against 7019d0af in three alternating fresh-process runs per version on the same six GPUs and 64-token fixture:
+Version
+Decode runs (token/s)
+Median
+7019d0af
+9.608 / 9.764 / 9.514
+9.608
+Output projection chain
+9.730 / 9.855 / 9.810
+9.810
+The median improves 2.10% on this fixture, a small gain with overlapping run ranges rather than a broad throughput claim. All six outputs/counts match. A complete 130-token answer crossing position 128 also matches, and disabling only DSV4_CUDA_WO_DECODE on the candidate preserves the short output. All nine model runs exit successfully with full expert residency and no expert-read fallback. The output chain also passes CPU/CUDA builds, Windows loader cross-compilation, 24 bitwise GPU comparisons on devices 0 and 5 (fmt8/fmt9, groups 1/8, including full decode dimensions), and default/disabled/refusal wrapper tests.
+Checks for the measured compressor/indexer revision:
+Real-model DSV4_IDX_VERIFY=1: 1,344 query projections, 1,323 preparation checks and 1,344 score comparisons, all with zero differences. Packed mirrors are also checked against their host weights.
+GPUs 0 and 5: exact compressor projections for output widths 256/512/1024 and input widths 4096/4103; unchanged prefill results; canonical state/output parity across ratio-4/128 boundaries, reset and partial-failure fallback.
+GPUs 0 and 5: exact indexer preparation for dimensions 32/128/512, including a regression fixture that distinguishes FMA from separately rounded arithmetic; exact old/new scoring for batches 1/3 and candidate counts 1/7/9/129/513.
+CUDA memcheck: zero errors for the indexer and compressor-state tests.
+CPU/CUDA builds, Windows loader cross-compilation, DeepSeek V4 CPU tests, GPU placement mock and all seven CUDA architecture-flag tests.
+Earlier quantization, resident-router and resident-indexer parity checks remain documented in the linked reports.
+Measured compressor/indexer results, rejected trials and build fingerprints · Previous quantization/indexer residency report · Full expert residency report
+Decode output-chain implementation, benchmark results and raw evidence
+Resident vocabulary head: implementation, full-logit verification and raw benchmarks
+Readiness update (2026-11-06)
+Integrated the seven follow-up commits from ZacharyZcR#3, preserving their authorship, and merged dev at 5cfb55b. This retains the existing umbrella PR and does not incorporate the separate peer-tier PR #2405. CPU engine build and nine placement/head/loader regression tests pass. The previously reported GPU measurements belong to their original revisions; this updated head still needs CUDA CI and GPU validation.
+Fresh CI has been requested for this head. Cancelled or queued checks are not counted as passing.
+ZacharyZcR
+added 5 commits
+September 27, 2026 12:24
+feat(dsv4): distribute CUDA layers and expert caches across devices
+bfaee5b
+Skip host expert loads for resident CUDA MoE
+460f21c
+Document six-GPU resident decode measurements
+b7c763c
+Preload routed experts into immutable CUDA tables
+919c58c
+Record full expert residency GPU validation
+a019014
+ZacharyZcR
+changed the title
+feat(dsv4): place layers and expert caches across CUDA devices
+feat(dsv4): add multi-GPU expert residency
+Sep 27, 2026
+Default to budgeted expert residency and device routing
+96d2000
+ZacharyZcR
+changed the title
+feat(dsv4): add multi-GPU expert residency
+feat(dsv4): add automatic multi-GPU expert residency
+Sep 27, 2026
+Keep indexer weights resident and accelerate CUDA quantization
+1c42795
+ZacharyZcR
+changed the title
+feat(dsv4): add automatic multi-GPU expert residency
+feat(dsv4): add automatic multi-GPU residency and faster CUDA execution
+Sep 27, 2026
+ZacharyZcR
+added 6 commits
+September 28, 2026 04:06
+Move compressor and indexer decode work to CUDA
+7019d0a
+perf(dsv4): keep decode output projection intermediates on CUDA
+371ed4e
+docs(dsv4): record six-GPU output projection benchmarks
+a24d02d
+perf(dsv4): keep exact vocabulary head on CUDA
+81c6cb3
+perf(dsv4): batch exact speculative heads and reduce candidates on CUDA
+97a4794
+perf(dsv4): enable validated CUDA batch heads by default
+35544b2
+JustVugg
+commented
+Sep 28, 2026
+Copy link
+Copy Markdown
+Owner
+Thanks for the multi-GPU work. We checked what we can without cards: the CPU-only build is unaffected. The tiny V4 oracle, the prefix checks and the new tests (test_v4_gpu_devices, test_deepseek_v4, test_v4_ownership, test_v4_serve_framing and the three Python modules) pass. Before it can go in, three things, since this changes the numbers for every CUDA user of V4:
+Single-GPU start-up. DSV4_CUDA_RESIDENT_EXPERTS defaults to auto, but preload returns -1 when any layer lacks a shared-expert GPU mirror or an upload fails, and the caller treats preload < 0 as fatal even in auto. Your own mock test shows the fallback leaves the old cache intact, so in auto it should log the reason and continue without residency. Also, an unparsable DSV4_CUDA_DEVICE is now fatal where dev carried on. (This is from reading the code, not from a run on a GPU.)
+A comparison against dev. Every baseline in the docs is one of this branch's own commits. Please add one table, same machine and same prompt, of dev against this branch in tok/s, on 1 GPU and on N GPUs. The only single-GPU run in the docs is 2 tokens of arithmetic.
+Split the dev bug fix out. The dsv4-resident doc notes that the output text changes. The cause is a real bug on dev: it binds su=w2, sd=w3, dsv4_cuda_moe rejects those shapes, and the fused MoE path never runs. That fix deserves its own small PR, with its own before/after, so it isn't hidden in +10k lines.
+ZacharyZcR
+added 2 commits
+October 1, 2026 00:45
+同步上游并恢复自动驻留回退及单卡参数兼容
+92667a7
+Merge branch 'fix/dsv4-shared-expert-bindings' into feat/dsv4-multigpu
+dbe79f7
+This was referenced Sep 30, 2026
+fix(dsv4): correct shared-expert bindings in fused MoE
+#1812
+Merged
+perf(dsv4): add device-resident speculative execution and vectorized experts
+#1815
+Closed
+JustVugg
+mentioned this pull request
+Oct 1, 2026
+Add a checked registry for engine environment variables
+#800
+Merged
+JustVugg
+commented
+Oct 1, 2026
+Copy link
+Copy Markdown
+Owner
+Thanks for the update. Two of the three points are done:
+Start-up in auto now logs the reason and keeps the old cache, and DSV4_CUDA_DEVICE parses as on dev.
+The binding fix landed on its own as fix(dsv4): correct shared-expert bindings in fused MoE #1812.
+What is still open is the second one, and it matters because this branch turns several things on by default for every CUDA user of V4 (resident experts in auto, the CUDA compressor and indexer, WO decode, the CUDA head and head batch, resident route and indexer). The description says it too: a same-machine, same-prompt table of unmodified dev against this branch, in tok/s, on one GPU and on several. With that table it can go in.
+The CPU-only side is clean: the V4 tiny check gives the same 21 PASS lines as dev, and the new placement, head batch, bindings and device tests pass.
+This was referenced Oct 1, 2026
+feat(dsv4): add CPU offload with a six-to-zero GPU benchmark study
+#1816
+Closed
+perf(dsv4): optimize CPU offload kernels and document the streaming roof gap
+#1818
+Closed
+ZacharyZcR
+added 2 commits
+October 14, 2026 09:32
+Merge upstream dev into feat/dsv4-multigpu
+…
+3b08767
+```
+Keeps both paths where dev added Vulkan hooks: the CUDA tier first, then
+the Vulkan device, then the CPU (compressor projections, head scores, head
+batch, with DSV4_HEAD_VERIFY and DUMP logits kept). dsv4_cuda_init keeps
+its validation and rollback and takes dev's tc_dev_init/tc_dev_free, so the
+COLI_DSV4_NO_TC build links no cuBLASLt.
+```
+Keep the experiment reports out of the repository
+…
+ca55947
+```
+The measurements stay in the PR description; the full reports remain at
+the commits that added them.
+```
+ZacharyZcR
+commented
+Oct 14, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+Updated: merged current dev. Where #2047 added COLI_DSV4_NO_TC, dsv4_cuda_init keeps its device validation and rollback and uses tc_dev_init/tc_dev_free, so the no-cuBLASLt DLL still links. The docs/experiments reports are out of the repository; the description links them at the commits that added them. The dev vs branch tok/s table (1 GPU and N GPUs) is still the open point; I don't have the GPUs for it right now and will post it when I do.
+bobsummerwill
+mentioned this pull request
+Oct 26, 2026
+deepseek-v4: two-GPU decode and VRAM-first expert lookups
+#2405
+Closed
+6 tasks done
+Merge JustVugg#1766 (ca55947, multi-GPU residency) onto dev 77530b4 + J…
+…
+63df714
+```
+…ustVugg#2401 (samebase M)
+
+Bench-only merge for the same-base comparison (colibri-notes
+review/PLAN_SAME_BASE_20261026.md); not for upstream.
+
+Conflicts resolved:
+- deepseek_v4.c, mirror growth guard: JustVugg#1766 moved the guard state into each
+  cache (one cache per device); JustVugg#2401's fuller guard (grown_bytes, the
+  failed-upload flag, the probe margin) moves into the same per-cache fields,
+  so each device's cache keeps its own free-VRAM reading.
+- deepseek_v4.c, engine open: dev's GGUF-on-Vulkan early return, the
+  mirror-reserve sizing and g_v4_gpu_open_device are kept; JustVugg#1766's device
+  list, per-device init/arch checks and per-device caches replace the
+  single-device open.
+- deepseek_v4.c, compressor projection (2x): dev's GGUF projection path
+  first, then JustVugg#1766's CUDA compressor projection.
+- deepseek_v4.c, fp8 reference matmul: JustVugg#1766's resident fast path, then
+  dev's v4_gpu_layer_device (GGUF anchor fallback).
+- deepseek_v4.c, batched head: dev's GGUF head branch kept, plus JustVugg#1766's
+  d/vocab checks.
+- backend_cuda_dsv4.cu: both includes; dev's memset of the device slot on
+  shutdown kept.
+- deepseek_v4_internal.h: both declarations.
+- Makefile: only JustVugg#1766's test_v4_gpu_devices joins TEST_BINS; dev runs the
+  other three once per make check (0eabac6).
+- docs: dev's reserve text and mirror size, JustVugg#1766's per-device wording.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+This was referenced Nov 5, 2026
+DSV4 split 2/6: multi-GPU layer placement and the KV-owner guard
+bobsummerwill/colibri#5
+Closed
+DSV4 split 3/6: resident experts, budgeted auto and device routing
+bobsummerwill/colibri#6
+Closed
+DSV4 split 5/6: mirror-cache budget and VRAM-first decode
+bobsummerwill/colibri#8
+Closed
+DSV4 split 6/6: peer mirror pool, peer compute and CUDA fault handling
+bobsummerwill/colibri#9
+Closed
+DSV4 split (integration): layer placement and the peer pool coexist
+bobsummerwill/colibri#11
+Closed
+bobsummerwill
+commented
+Nov 5, 2026
+Copy link
+Copy Markdown
+Contributor
+@ZacharyZcR — following the same-base measurements and the combination work in this thread, here is where I have landed, and a question about the shape.
+The problem with one PR
+#1766 plus #2405 plus the follow-up fixes is 31 commits + one merge, 37 files, ~5.3k lines added. As one review it is not tractable, and replaying the commits on current dev conflicts repeatedly in the same five files (Makefile, Makefile.deepseek-v4, backend_cuda_dsv4.cu, deepseek_v4.c, deepseek-v4.md). Those conflicts are dev drift, not real coupling.
+What I tried instead
+I split the aggregate into six feature PRs plus one integration PR, and — importantly — recomposed rather than replayed it. Each branch was authored from the final resolved tree, so that:
+add-then-fix pairs are one commit (the f4 table, the batch-head default flip, stats+VRAM-first);
+merge artefacts live with the feature that owns them (experts_init, reserve split, head placement/override, KV-owner guard);
+late docs follow their feature rather than trailing at the end;
+nothing is a cherry-pick of a commit that only exists because of how the branches were built.
+Two lanes are independent and only meet in the integration PR.
+The stack (in my fork)
+#
+PR
+base
+content
+1
+#4
+dev
+device-refusal fix, GGUF C-only helpers
+2
+#5
+#4
+DSV4_CUDA_DEVICES, contiguous ranges, per-device mirror caches, KV owner
+3
+#6
+#5
+resident expert tables, budgeted auto, device routing
+4
+#7
+#6
+resident indexer/quant, compressor, wo_decode, exact/batched head
+5
+#8
+dev
+mirror guard/reserve, VRAM-first, stats, pin cap
+6
+#9
+#8
+peer pool, peer compute, sticky fault, wo_a fallback
+—
+#11
+temp merge of #7+#9
+mutual exclusion, per-device+peer dispatch, strict peer init
+(#10 and #12 were folded into those and closed; #3 was the earlier all-in-one and is superseded.)
+Testing already done
+Builds on 2×RTX 3090 (sm_86, CUDA 12.0, NO_TC=1) and RTX 5070 (sm_120, CUDA 12.8).
+Nine dsv4-cuda-tests, placement mock, multigpu, resident route, peer init/MoE (including sticky/lost fault injection), source guards, CPU unit, arch flags.
+Three benchmark passes: smoke, 3-repeat 128-token medians, then 1024-token soaks, 512-token prefill, 4k context, full 256-expert checkpoint, CPU-only and refusal paths.
+Headline (REAP, 128 tokens, interleaved 5×3): dev 3.60 → single 3.95 → placement 4.96 → peer 5.03 tok/s; soak stable at ~23.5 GB peak; identical output in every default cell. nsys profiles for decode and prefill.
+Defects found while testing were fixed on the owning branch and force-pushed; each PR description now carries its own full history, method, results and profiling.
+Long-form notes, manifests and logs: https://github.com/bobsummerwill/colibri-notes (review/SPLIT_BUILT_6PR_20261103.md, review/TEST_ROUND_20261103.md).
+The question
+Would you be happy to switch to this shape? If so, I will recreate the same PRs against this repo (identical branches and bases, same descriptions), and once they are reviewed/merged we can close #1766 and #2405 as superseded.
+If you would rather keep #1766 as the umbrella and land the stack into it, that works too — I just need your call before opening anything here. Nothing has been merged in my fork, and none of this changes the work in #1766 or #2405.
+Best wishes,
+Bob
+This was referenced Nov 6, 2026
+deepseek-v4: exact radix top-k and head-parallel decode prep for the indexer (opt-in)
+#2630
+Merged
+deepseek-v4: decode sparse attention in three wider kernels, bit-identical (opt-in)
+#2632
+Merged
+deepseek-v4: opt-in router scratch reuse on the GPU (V4_GPU_ROUTE_REUSE=1)
+#2633
+Merged
+deepseek-v4: decode attention projections in one device round trip (V4_ATTN_BATCH_PROJ, opt-in)
+#2634
+Merged
+deepseek-v4: post expert mirror refills to a copy worker (V4_COPY_WORKER, opt-in)
+#2635
+Closed
+deepseek-v4: AVX2 router, bit-exact with the scalar route (V4_ROUTER_AVX2)
+#2636
+Closed
+Merge remote-tracking branch 'upstream/dev' into repair/pr1766
+6a59931
+ZacharyZcR
+mentioned this pull request
+Nov 6, 2026
+Fix environment scan coverage and CUDA build dependencies
+ZacharyZcR/colibri#4
+Closed
+bobsummerwill
+commented
+Nov 6, 2026
+Copy link
+Copy Markdown
+Contributor
+Hey @ZacharyZcR,
+Thanks for merging my fixes, but this set of changes is getting pretty intractable, and merging seems unlikely.
+Did you see my proposed split above which combines the functionality #1766 and #2405 into a series of smaller PRs?
+I'm inclined here to recreate those PRs against @JustVugg's upstream, and see if we can't get things moving incrementally. This PR is now around 6 weeks old.
+This was referenced Nov 6, 2026
+DSV4 split 1/6: device refusal fix and GGUF C-only helpers
+#2664
+Merged
+DSV4 split 2/6: multi-GPU layer placement and the KV-owner guard
+#2665
+Merged
+DSV4 split 3/6: resident experts, budgeted auto and device routing
+#2666
+Merged
+DSV4 split 4/6: CUDA kernels (indexer, quant, compressor, wo_decode, head)
+#2667
+Merged
+DSV4 split 5/6: mirror-cache budget and VRAM-first decode
+#2668
+Merged
+DSV4 split 6/6: peer mirror pool, peer compute and CUDA fault handling
+#2669
+Merged
+docs (dsv4) - add missing CUDA env vars to the reference table
+#2670
+Merged
+bobsummerwill
+commented
+Nov 7, 2026
+Copy link
+Copy Markdown
+Contributor
+Heads-up: the content of this PR has been rebased onto current dev (e24cd51a) and split into reviewable PRs: #2664 (device-init prerequisite), #2665 (multi-GPU layer placement), #2666 (resident experts and device routing), #2667 (CUDA kernels), with the combined result in #2670. Original commits and authorship are preserved; the split branches carry the build/test/benchmark verification against current dev. This PR remains the original contribution — the split stack is the version being verified for landing.
+Merge upstream dev and preserve GPU indexer and cleanup paths
+b97e95c
+bobsummerwill
+commented
+Nov 8, 2026
+Copy link
+Copy Markdown
+Contributor
+All of these split-up PRs are merged, so #1766 changes are all live, and with #2405 on top too. Hurrah and thank you, @ZacharyZcR and @JustVugg!
+This was referenced Nov 10, 2026
+deepseek-v4: load an absolute COLI_DSV4_DLL path as given; keep the CWD out of the CUDA runtime search
+#2752
+Merged
+build: cuda-dsv4-dll on Windows accepts CUDA_ARCH=portable-pre-ampere and NO_TC=1
+#2755
+Merged
+ZacharyZcR
+commented
+Nov 11, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+Closing: everything here landed through Bob's split stack (#2664-#2669, all merged), with authorship kept. Thanks @bobsummerwill for carrying it the last mile.
+ZacharyZcR
+closed this
+Nov 11, 2026
+bobsummerwill
+commented
+Nov 11, 2026
+Copy link
+Copy Markdown
+Contributor
+You're welcome, @ZacharyZcR ... thanks for all the work on this in the first place!
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+3 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

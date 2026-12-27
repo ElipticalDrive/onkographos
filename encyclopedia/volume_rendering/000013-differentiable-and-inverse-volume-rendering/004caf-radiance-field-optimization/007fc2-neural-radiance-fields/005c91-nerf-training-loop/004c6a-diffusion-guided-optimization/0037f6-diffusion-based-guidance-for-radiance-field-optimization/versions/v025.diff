@@ -1,0 +1,204 @@
+--- v024.md
++++ v025.md
+@@ -19,5 +19,5 @@
+ 
+ 1.  **Initialization:** Initialize the radiance field parameters $\theta$ (or a latent tensor $z_0$ if optimizing in latent space) [S5, unofficial]. Initialize the diffusion model $\phi$ (e.g., Stable Diffusion v1.5 or v2.1) and freeze its weights [S3][S6, unofficial].
+-2.  **Rendering:** Render an image $I$ from the current radiance field $g(\theta)$ at a random viewpoint. If using latent diffusion, encode $I$ into latents $z_0$ using the VAE encoder [S3][S5, unofficial].
++2.  **Rendering:** Render an image $I$ from the current radiance field $g(\theta)$ at a random viewpoint [S3][S5, unofficial]. If using latent diffusion, encode $I$ into latents $z_0$ using the VAE encoder [S3][S5, unofficial].
+ 3.  **Noise Addition:** Sample a noise timestep $t$ uniformly from a range $[t_{min}, t_{max}]$ (e.g., $[0.02, 0.98]$ of total timesteps) [S5, unofficial]. Sample noise $\epsilon$ with the same shape as latents using `torch.randn_like` [S5, unofficial]. Compute the noisy latent $z_t$ using the forward diffusion process:
+     $$ z_t = \sqrt{\bar{\alpha}_t} z_0 + \sqrt{1 - \bar{\alpha}_t} \epsilon $$
+@@ -33,5 +33,5 @@
+     *   The weighting function $\gamma(t)$ is often simplified to $w = 1 - \alpha_t$ or derived from the noise schedule [S5, unofficial].
+     *   Numerical stability: Clamp NaN gradients to 0 using `torch.nan_to_num` [S4, unofficial].
+-6.  **Update:** Update $\theta$ using an optimizer (e.g., AdamW) with the computed gradient [S5, unofficial].
++6.  **Update:** Update parameters (e.g., latents or NeRF weights) using an optimizer like AdamW with the computed gradient [S5, unofficial].
+ 7.  **Clamping/Regularization:** If optimizing a latent tensor directly, clamp values to $[-1, 1]$ to prevent over-saturation [S5, unofficial]. For NeRFs, apply regularization losses (e.g., alpha entropy, orientation) if specified [S5, unofficial].
+ 
+@@ -41,5 +41,4 @@
+ import torch
+ import torch.nn.functional as F
+-from typing import Optional
+ 
+ def diffusion_guided_optimization(
+@@ -54,5 +53,5 @@
+     t_min: float = 0.02,
+     t_max: float = 0.98,
+-    optimizer: Optional[torch.optim.Optimizer] = None,
++    optimizer: torch.optim.Optimizer = None,
+     num_iterations: int = 2000
+ ):
+@@ -60,22 +59,19 @@
+     Optimizes a radiance field using Score Distillation Sampling (SDS).
+     """
+-    # 1. Prepare Text Embeddings
++    # 1. Prepare text embeddings
+     text_embeddings = text_encoder(prompt)
+     text_embeddings_uncond = text_encoder(neg_prompt) if neg_prompt else None
+-    
+-    # 2. Optimization Loop
++
+     for i in range(num_iterations):
+         optimizer.zero_grad()
+-        
+-        # 3. Render Image from Radiance Field
+-        # Assumes radiance_field.render() returns an RGB tensor of shape [H, W, 3]
+-        rendered_image = radiance_field.render()
+-        
+-        # 4. Encode to Latent Space (if using Stable Diffusion)
+-        # Interpolate to 512x512 if necessary
++
++        # 2. Render image from radiance field at a random viewpoint
++        rendered_image = radiance_field.render()  # Shape: [H, W, 3]
++
++        # 3. Encode to latent space (Stable Diffusion uses 512x512 -> 64x64x4)
+         rendered_image = F.interpolate(rendered_image.permute(2, 0, 1).unsqueeze(0), size=(512, 512), mode='bilinear').squeeze(0).permute(1, 2, 0)
+-        latents = vae_encoder(rendered_image) # Shape: [1, 4, 64, 64]
+-        
+-        # 5. Sample Noise Timestep
++        latents = vae_encoder(rendered_image)  # Shape: [1, 4, 64, 64]
++
++        # 4. Sample noise timestep
+         t = torch.randint(
+             int(t_min * scheduler.num_timesteps),
+@@ -83,55 +79,37 @@
+             (1,)
+         ).long().item()
+-        
+-        # 6. Add Noise
++
++        # 5. Add noise: z_t = sqrt(alpha_t) * z_0 + sqrt(1 - alpha_t) * epsilon
++        alpha_t = scheduler.alphas[t]
++        sqrt_alpha_t = torch.sqrt(alpha_t)
++        sqrt_one_minus_alpha_t = torch.sqrt(1 - alpha_t)
+         noise = torch.randn_like(latents)
+-        noisy_latents = scheduler.add_noise(latents, noise, t)
+-        
+-        # 7. Classifier-Free Guidance
+-        # Duplicate inputs for conditional and unconditional branches
++        noisy_latents = latents * sqrt_alpha_t + noise * sqrt_one_minus_alpha_t
++
++        # 6. Classifier-Free Guidance (CFG)
+         latent_model_input = torch.cat([noisy_latents, noisy_latents])
+         t_input = torch.tensor([t, t], device=noisy_latents.device)
+-        
+-        # Prepare embeddings
+         if text_embeddings_uncond is not None:
+             embeddings = torch.cat([text_embeddings, text_embeddings_uncond])
+         else:
+-            embeddings = torch.cat([text_embeddings, text_embeddings]) # Fallback if no neg prompt
+-        
+-        # Predict Noise
++            embeddings = torch.cat([text_embeddings, text_embeddings])
++
+         noise_pred = unet(latent_model_input, t_input, encoder_hidden_states=embeddings).sample
+-        
+-        # Split predictions
+         noise_pred_cond, noise_pred_uncond = noise_pred.chunk(2)
+-        
+-        # Apply Guidance
+         noise_pred = noise_pred_uncond + guidance_scale * (noise_pred_cond - noise_pred_uncond)
+-        
+-        # 8. Compute SDS Gradient
+-        # Weighting factor w = 1 - alpha_t
++
++        # 7. Compute SDS gradient
+         w = 1 - scheduler.alphas[t]
+         w = w.view(1, 1, 1, 1)
+-        
+-        # Gradient of the loss with respect to latents
+-        # L = 0.5 * MSE(latents, latents - w * (noise_pred - noise))
+-        # dL/d_latents = -w * (noise_pred - noise)
+         grad_latents = w * (noise_pred - noise)
+-        
+-        # Handle NaNs
+         grad_latents = torch.nan_to_num(grad_latents)
+-        
+-        # 9. Backpropagate through VAE Encoder and Radiance Field
+-        # We need gradients w.r.t radiance field parameters theta
+-        # grad_latents is dL/d_latents. We need dL/d_theta = dL/d_latents * d_latents/d_image * d_image/d_theta
+-        # VAE encoder is differentiable in this context for optimization
++
++        # 8. Backpropagate through VAE and radiance field
+         target = (latents - grad_latents).detach()
+-        loss = 0.5 * F.mse_loss(latents, target, reduction='sum') / latents.shape[0]
++        loss = 0.5 * F.mse_loss(latents.float(), target, reduction='sum') / latents.shape[0]
+         loss.backward()
+-        
+-        # 10. Update Parameters
++
++        # 9. Update parameters
+         optimizer.step()
+-        
+-        # Optional: Clamp latents if optimizing directly in latent space
+-        # latents.data.clamp_(-1, 1)
+ 
+     return radiance_field
+@@ -152,5 +130,5 @@
+ 
+ ### [Iterative Optimization with Learnable Parameters for Diffusion-Guided Radiance Fields](8945-iterative-optimization-with-learnable-parameters-for-diffusi.md)
+-This method addresses quality impairments in 3D generation caused by discrepancies between the diffusion prior and the training process of the diffusion model. It sets itself apart from standard diffusion-guided approaches by iteratively optimizing both the 3D model and specific learnable parameters within the diffusion guidance mechanism, rather than treating the diffusion model as a static prior.
++Addresses quality impairments from discrepancies between the diffusion prior and the training process by iteratively optimizing both the 3D model and learnable parameters within the guidance mechanism, rather than treating the diffusion model as static. Choose when standard static priors cause blurring or convergence issues.
+ 
+ ### [Scene Generation and Relighting](14392-scene-generation-and-relighting.md)
+@@ -158,17 +136,17 @@
+ 
+ ### [Diffusion Sampling and Denoising Mechanisms](14430-diffusion-sampling-and-denoising-mechanisms.md)
+-This family defines the algorithms and network architectures used to invert the forward diffusion process, recovering clean latent representations of radiance fields from noisy inputs. It solves the problem of generating or reconstructing 3D scenes by iteratively denoising a latent volume or code. It differs from direct optimization methods by leveraging the learned data prior of a diffusion model to guide the reconstruction, often using classifier-free guidance to steer the output toward conditional targets.
++Defines algorithms to invert the forward diffusion process for recovering clean latent representations. Differs from two-stage methods by jointly optimizing scene codes, diffusion prior parameters, and decoder parameters in a single stage. Choose for joint optimization pipelines.
+ 
+ ### [Diffusion-Based 3D Inpainting](14834-diffusion-based-3d-inpainting.md)
+-Diffusion-Based 3D Inpainting utilizes a self-trained 2D inpainting diffusion model to complete 3D scenes or radiance fields where specific regions are masked out. It solves the problem of generating geometrically and photometrically consistent content for missing areas by combining a reconstruction loss for observed regions with a Score Distillation Sampling (SDS) loss for masked regions. It differs from sibling methods like [Iterative Optimization with Learnable Parameters for Diffusion-Guided Radiance Fields](8945-iterative-optimization-with-learnable-parameters-for-diffusi.md) by explicitly separating the supervision signal into unmasked reconstruction and masked diffusion priors, rather than relying solely on general score distillation.
++Uses a self-trained 2D inpainting diffusion model to complete masked 3D scenes by combining reconstruction loss for observed regions with SDS for masked regions. Differs from general score distillation by explicitly separating supervision signals. Choose for hole-filling or completion tasks.
+ 
+ ### [Diffusion Model Preprocessing & Training Setup](15506-diffusion-model-preprocessing-training-setup.md)
+-This method defines the data preprocessing pipeline and hyperparameter configuration required to fine-tune a 2D diffusion model (specifically Stable Diffusion 1.5) to serve as a semantic prior for radiance field optimization. It uses distinct cropping strategies and reference image selection to enhance model robustness and handle LiDAR height limitations. It sets itself apart from sibling methods by explicitly managing the perspective gap between reference and training images through random cropping during training and center cropping during inference.
++Defines preprocessing and hyperparameter configuration for fine-tuning 2D diffusion models (e.g., Stable Diffusion 1.5) as semantic priors. Manages perspective gaps via random cropping during training and center cropping during inference. Choose when adapting pre-trained models to specific domains.
+ 
+ ### [Two-Plane Diffusion Model (TPDM)](18131-two-plane-diffusion-model-tpdm.md)
+-Two-Plane Diffusion Model (TPDM) is a method for solving 3D inverse problems and generating 3D voxel volumes by training two separate 2D diffusion models on perpendicular planes and alternating their usage during the denoising process to maintain 3D consistency. It avoids the curse of dimensionality by assuming a 3D distribution is the product of 2D distributions, allowing it to handle 3D volumes without using a 3D diffusion model. Unlike [Diffusion-Based Guidance for Radiance Field Optimization](8117-diffusion-based-guidance-for-radiance-field-optimization.md) which guides optimization via gradients, TPDM performs conditional sampling directly on the volume using a primary model for measurement consistency and an auxiliary model for cross-plane consistency.
++Solves 3D inverse problems by training two separate 2D diffusion models on perpendicular planes and alternating them during denoising. Avoids the curse of dimensionality by assuming a 3D distribution is a product of 2D distributions. Differs from gradient-based guidance by performing conditional sampling directly on the volume. Choose for memory-efficient 3D volume generation.
+ 
+ ### [Score Distillation Loss Modifications](18224-score-distillation-loss-modifications.md)
+-Score Distillation Loss Modifications are optimization objectives that adapt the gradient signal from a frozen 2D diffusion model to refine a 3D radiance field or latent representation [G]. They address specific limitations of vanilla Score Distillation Sampling (SDS), such as oversaturation, poor composition, or lack of high-frequency detail, by altering how the diffusion model is conditioned, how noise is sampled, or how the loss is computed [G]. This family is distinguished from its siblings by focusing specifically on the mathematical formulation of the loss function and its conditioning inputs, rather than the broader training loop architecture or sampling mechanisms [G].
++Adapts the gradient signal from a frozen 2D diffusion model to refine radiance fields [G]. Addresses vanilla SDS limitations like oversaturation or poor composition by altering conditioning, noise sampling, or loss computation [G]. Choose when standard SDS yields poor visual quality.
+ 
+ ### [Regularization and Refinement Techniques](18361-regularization-and-refinement-techniques.md)
+@@ -176,29 +154,29 @@
+ 
+ ### [Pix2Pix Denoising Network for Point Clouds](18911-pix2pix-denoising-network-for-point-clouds.md)
+-A generative adversarial network (GAN) based method to denoise point cloud renderings by mapping noisy splat images to clean splat images, followed by a 3D update via Differentiable Surface Splatting (DSS). It solves the ill-posed problem of point cloud denoising where handcrafted priors struggle to recover both smooth and sharp features simultaneously. Unlike optimization-based methods that rely on local geometric priors, this approach leverages a learned image-to-image translation network to hallucinate plausible high-frequency details, which are then transferred to 3D geometry through simultaneous multi-view optimization.
++Uses a GAN to map noisy splat images to clean ones, followed by 3D updates via Differentiable Surface Splatting. Solves point cloud denoising by hallucinating high-frequency details rather than relying on local geometric priors. Choose for point cloud refinement.
+ 
+ ### [MaterialFusion](19399-materialfusion.md)
+-MaterialFusion is a 3D inverse rendering pipeline that reconstructs an object’s geometry, physically-based rendering (PBR) material properties, and environmental illumination from multi-view images under unknown lighting conditions. It addresses the intrinsic challenge of disentangling albedo and material properties from input images, which typically leads to poor relighting performance in novel conditions. Unlike standard inverse rendering methods that optimize geometry and materials solely based on photometric consistency, MaterialFusion incorporates a 2D diffusion prior (StableMaterial) to guide the optimization of albedo and material textures, ensuring physically plausible and disentangled results.
++Reconstructs geometry, PBR materials, and illumination from multi-view images under unknown lighting. Incorporates a 2D diffusion prior (StableMaterial) to guide albedo and material texture optimization, ensuring physically plausible results. Choose for material and lighting disentanglement.
+ 
+ ### [Diffusion Posterior Sampling (DPS)](19471-diffusion-posterior-sampling-dps.md)
+-Diffusion Posterior Sampling (DPS) is a technique to approximate the posterior distribution $p(x_0|y)$ of a data sample $x_0$ given an observation $y$, using an unconditional diffusion prior $p(x_0)$ and a forward model $y = \mathcal{A}(x_0) + \eta$. It solves general inverse problems by guiding the reverse diffusion process toward the posterior by adding a gradient term based on observation fidelity. Unlike unconditional denoising based solely on the diffusion model, DPS uses the current image-based loss from a differentiable renderer (or other forward model) to guide the sampling in the diffusion latent space.
++Approximates the posterior distribution $p(x_0|y)$ using an unconditional diffusion prior and a forward model. Guides the reverse diffusion process toward the posterior using gradients from a differentiable renderer. Differs from SDS by sampling the posterior distribution rather than optimizing 3D parameters directly via score distillation. Choose for general inverse problems requiring posterior sampling.
+ 
+ ### [Style and Content Adaptation](19896-style-and-content-adaptation.md)
+-Style and Content Adaptation modifies a radiance field by incorporating external visual conditions—such as reference images—alongside text prompts to guide the optimization process. It distinguishes itself from pure text-based guidance by leveraging visual style references to constrain edits, ensuring edited regions match specific aesthetic targets.
++Modifies radiance fields using external visual conditions (e.g., reference images) alongside text prompts. Constrains edits to match specific aesthetic targets. Choose when visual style references are needed alongside text.
+ 
+ ### [Latent Space and Autoencoder Methods](21348-latent-space-and-autoencoder-methods.md)
+-This family optimizes 3D radiance fields or learns latent representations by leveraging pre-trained 2D diffusion models and autoencoders. Unlike sibling methods that apply diffusion guidance directly to pixel space or use iterative denoising for sampling, these approaches operate in the compressed latent space of a Variational Autoencoder (VAE) to guide optimization or enforce geometric consistency [G]. The Rendering and Diffusion Prior Pipeline optimizes a neural radiance field from a single image by minimizing a reconstruction loss and a diffusion prior loss computed on VAE latents [19230-rendering-and-diffusion-prior-pipeline.md]. The 3D-aware Autoencoder jointly trains a VAE with a 3D scene representation to ensure that latent codes of geometrically consistent views remain consistent [21334-3d-aware-autoencoder.md].
++Optimizes radiance fields in the compressed latent space of a VAE using pre-trained 2D diffusion models. Differs from pixel-space guidance by operating in latent space to enforce geometric consistency [G]. Choose for memory-efficient optimization or latent-based generation.
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Each iteration requires one forward pass through the radiance field, one encoding pass through the VAE, and one forward pass through the UNet. The gradient computation requires a backward pass through the UNet (frozen, so no weight updates) and the VAE/Radiance Field. This is computationally expensive, typically requiring thousands of iterations [S5, unofficial].
+-*   **Memory Complexity:** Requires storing the radiance field parameters, the frozen diffusion model weights (approx. 2-3 GB for SD 1.5), and intermediate activations for the UNet and VAE. Latent space optimization reduces memory compared to pixel-space optimization [S5, unofficial].
++*   **Time Complexity:** Not given in the sources.
++*   **Memory Complexity:** Not given in the sources.
+ *   **Measured Performance:** SDS consistently produces inferior results compared to Diffusion Posterior Sampling (DPS) for environment map generation, failing to generate realistic samples [S2]. However, it is effective for text-to-3D generation when combined with regularization [S1].
+ *   **Strengths:** Zero-shot capability (no 3D data needed), leverages powerful 2D priors, allows for text-guided editing [S1][S5, unofficial].
+-*   **Limitations:** Prone to over-saturation and over-smoothing [S1], slow convergence, requires careful tuning of guidance scale and timestep range [S5, unofficial].
++*   **Limitations:** Prone to over-saturation and over-smoothing [S1]. Slow convergence and sensitivity to guidance scale and timestep range are noted in implementations [S5, unofficial].
+ *   **When to Use:** Not given in the sources.
+ *   **When Not to Use:** Not given in the sources.
+ 
+ ## Background
+-Score Distillation Sampling (SDS) was introduced by Poole et al. in "DreamFusion: Text-to-3D using 2D Diffusion" (2022) [S11, unofficial]. It adapted the score function of pre-trained 2D diffusion models (like Stable Diffusion) to optimize 3D representations such as NeRFs [S1]. The method was developed to solve the lack of 3D data for training generative models by using 2D diffusion models as a prior [S1][S11, unofficial]. It has since been widely adopted in various 3D generation pipelines, including Gaussian Splatting optimization [S3] and diffusion-guided super-resolution [S1].
++Score Distillation Sampling (SDS) was introduced by Poole et al. in "DreamFusion: Text-to-3D using 2D Diffusion" (2022) [S11, unofficial]. It adapted the score function of pre-trained 2D diffusion models (like Stable Diffusion) to optimize 3D representations such as NeRFs [S1]. The method was developed to solve the lack of 3D data for training generative models by using 2D diffusion models as a prior [S1][S11, unofficial]. It has been adopted in 3D Gaussian Splatting optimization [S3] and diffusion-guided super-resolution [S1].
+ 
+ ## Sources

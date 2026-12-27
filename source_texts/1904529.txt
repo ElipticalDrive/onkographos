@@ -1,0 +1,129 @@
+LLM inference in C/C++. Contribute to ggml-org/llama.cpp development by creating an account on GitHub.
+
+ggml-cpu: Add an opt-in FP16 matmul path using oneMKL SGEMM by dmishura · Pull Request #32079 · ggml-org/llama.cpp · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+dmishura
+commented
+Nov 11, 2026
+Copy link
+Copy Markdown
+Overview
+Some FP16 matrix multiplications remain on the CPU tiled/tinyBLAS path even when the standard MKL BLAS backend is enabled. This change adds an optional CPU path that converts supported FP16 inputs to FP32 and evaluates them with oneMKL SGEMM before the tiled/tinyBLAS fallback.
+It supports packed 2D F16 weights, F16 or F32 activations, and F32 output. F32 activations are used directly without intermediate rounding to F16. Unsupported cases and reference execution retain the existing implementation. Quantized kernels are unchanged. This is FP32 SGEMM after conversion, not native FP16 GEMM.
+The build-time opt-in is GGML_MKL_FP16=ON, dependent on GGML_BLAS=ON and an Intel MKL GGML_BLAS_VENDOR. With GGML_BLAS=OFF, the integration is disabled and does not discover or link MKL through this CPU path.
+At runtime, GGML_FP16_MKL_MODE=auto enables the path; the default is off. GGML_FP16_MKL_PARALLEL selects:
+split (default): ggml workers convert inputs and evaluate disjoint output slices, each using a single-threaded MKL call. This mode works out of the box.
+threaded: ggml workers convert inputs, then worker 0 calls a full internally threaded MKL GEMM while the other workers wait. Threaded mode requires OpenMP nesting enable by environment flag (see: GGML MKL backend silently falls back to single-threaded execution inside OpenMP parallel regions ggml#1667)
+Additional information
+Benchmark environment
+Intel Core Ultra 7 356H; Linux reports 16 cores and 16 logical CPUs, with no SMT exposed. Ubuntu 26.04.1 LTS, x86_64. All runs used the same affinity mask covering logical CPUs 0-3 (core IDs 0-3, NUMA node 0).
+GCC 15.2.0, CMake 4.2.3, RelWithDebInfo, shared libraries, CPU-only. CPU flags included -O2 -g -DNDEBUG -march=native -fopenmp.
+CMake: GGML_BLAS=ON, GGML_BLAS_VENDOR=Intel10_64_dyn, GGML_MKL_FP16=ON, GGML_OPENMP=ON, GGML_CUDA=OFF, GGML_VULKAN=OFF.
+oneMKL 2026.1 (INTEL_MKL_VERSION=20260100), GNU threading layer, LP64 interface.
+Models: Qwen3-TTS-12Hz-1.7B-Base-Q4_K_M.gguf and mmproj-Qwen3-TTS-12Hz-1.7B-Base-Q8_0.gguf.
+Fixed Russian input, generation seed 100, context size 4096, model-default sampling settings. Both generator and vocoder used the selected 1/2/4 thread count.
+The vocoder thread-count fix from #32068 was included equally in both benchmark paths. It is submitted separately and is not included in this PR.
+Method and results
+One binary was used for all nine mode/thread-count configurations. Each configuration had a separate warm-up and seven measured runs. Runs were serialized, with order shuffled per round using seed 20261110. Statistics and MKL verbose output were disabled during timing.
+OMP_NUM_THREADS and MKL_NUM_THREADS matched T; OMP_DYNAMIC=FALSE, MKL_DYNAMIC=FALSE, MKL_THREADING_LAYER=GNU, and MKL_INTERFACE_LAYER=LP64. Off/split used OMP_NESTED=FALSE and OMP_MAX_ACTIVE_LEVELS=1; threaded used TRUE and 2. OMP_THREAD_LIMIT was unset.
+The baseline is runtime GGML_FP16_MKL_MODE=off: the FP16 MKL path is disabled, but the standard MKL BLAS backend remains enabled. This measures the added benefit over a BLAS-enabled baseline.
+Medians of seven runs; total is the internal inference timer, excluding model loading and process initialization:
+Workers, generator/vocoder
+Frames / audio
+Off total, s
+Split total, s
+Threaded total, s
+Split total reduction
+Off vocoder, s
+Split vocoder, s
+Split vocoder reduction
+1/1
+105 / 8.40 s
+44.47
+29.56
+29.59
+33.5%
+14.19
+6.69
+52.9%
+2/2
+123 / 9.84 s
+27.29
+19.73
+19.72
+27.7%
+7.33
+3.53
+51.8%
+4/4
+117 / 9.36 s
+15.24
+11.51
+11.59
+24.5%
+3.76
+1.89
+49.7%
+At four workers, total min-max was 15.21-15.32 s for off, 11.47-11.57 s for split, and 11.53-11.64 s for threaded. Split and threaded differed by less than 1% in median total at each tested thread count.
+Output length was the same across modes at a given T, but changed across thread counts despite the fixed seed. Equal-T comparisons are the primary result; normalized cross-thread results are descriptive throughput measurements, not strict fixed-workload scaling. These results cover one CPU/model pair/input, not all llama.cpp workloads.
+Validation
+63/63 measured synthesis runs succeeded, plus separate warm-ups and diagnostic runs.
+CPU MUL_MAT suite: 2794/2794 passed, with execution of the FP16 MKL path recorded. Separate threaded F16 x F32 tests: 298/298 passed.
+Diagnostics verified execution of the FP16 MKL path/fallback, local MKL thread settings, and generator/vocoder thread-count control. The standard BLAS backend and the CPU FP16 MKL path were checked separately.
+Build checks covered ON/OFF/ON reconfiguration and the FP16 option disabled. With BLAS OFF, the rebuilt CPU library had no MKL dependency from this integration.
+WAV files were byte-identical across the seven repetitions within each configuration. This does not imply identity across configurations or benchmark series. New samples were manually listened to; no obvious audio problems were found. Slight voice differences were observed between series. No clipping was detected.
+Memory and limitations
+Weights are widened on each operation; there is no converted-weight cache or shape-based performance policy. Scratch is approximately 4*M*K bytes for F32 activations or 4*(M*K + N*K) for F16 activations, plus alignment. The maximum observed request was 371,847,231 bytes (about 354.6 MiB); graph workspace is reused across operations. Process peak RSS was not measured.
+Batched/broadcast and non-packed layouts are not handled by this PR. Performance can regress on untested shapes. Internally threaded MKL can compete with waiting ggml workers; split mode does not require nested MKL parallelism.
+Requirements
+I have read and agree with the contributing guidelines
+AI usage disclosure: GPT6.1/Sol was used for MKL perf issue investigation and integration patch preparation in pair with Codex GPT6/Luna agent for benchmarking.
+dmishura
+added 2 commits
+November 11, 2026 08:48
+An opt-in FP16 matmul path using oneMKL SGEMM
+eae891a
+Respect global GGML_BLAS key
+b15fd50
+dmishura
+requested a review
+from ggerganov
+as a code owner
+November 11, 2026 10:35
+ggml-gh-bot
+Bot
+commented
+Nov 11, 2026
+Copy link
+Copy Markdown
+Hi @dmishura, thanks for your contribution!
+Per our contribution guidelines, the automated PR checker found the following issue(s) that need your attention:
+Multiple open PRs from a new contributor: We limit new contributors (those without a previously merged PR) to 1 open PR at a time. You currently have 2 open PRs.
+Please note that maintainers reserve the right to make final decisions on PRs. If you believe there is a mistake, please comment below.
+github-actions
+Bot
+added
+the
+ggml
+changes relating to the ggml tensor library for machine learning
+label
+Nov 11, 2026
+This branch has not been deployed
+No deployments
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+ggml
+changes relating to the ggml tensor library for machine learning
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

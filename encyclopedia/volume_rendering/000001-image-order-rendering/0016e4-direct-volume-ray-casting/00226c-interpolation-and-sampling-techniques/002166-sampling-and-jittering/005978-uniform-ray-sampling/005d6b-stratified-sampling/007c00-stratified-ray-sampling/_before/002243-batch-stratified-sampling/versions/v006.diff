@@ -1,0 +1,221 @@
+--- v005.md
++++ v006.md
+@@ -4,103 +4,160 @@
+ 
+ ## Overview
+-Batch Stratified Sampling partitions the ray depth interval $[t_n, t_f]$ into $N_c$ evenly-spaced bins and perturbs sample positions within each bin to reduce aliasing artifacts during volume rendering [S1, unofficial]. It builds on [Stratified Sampling](17389-stratified-sampling.md) by vectorizing the bin boundary and sampling operations to process multiple rays simultaneously [S3, unofficial]. Unlike pure uniform sampling, it ensures one sample per stratum, avoiding clustering and gaps [S1, unofficial].
++Batch Stratified Sampling generates evenly-spaced depth bins in the interval $[near, far]$ and perturbs sample positions within each bin to reduce aliasing artifacts during volume rendering [S1, unofficial]. It divides the parameter space into strata and places one sample per stratum to reduce variance compared to pure random sampling [S2, unofficial]. It sets itself apart from [Stratified Sampling](17389-stratified-sampling.md) by explicitly batching the computation of bin boundaries and random perturbations for multiple rays simultaneously, optimizing for GPU throughput.
+ 
+ ## How it works
+-**Inputs and Outputs:**
+-*   **Inputs:** Ray origins $\mathbf{o}$ (shape $[R, 3]$), ray directions $\mathbf{d}$ (shape $[R, 3]$), near plane $t_n$ (scalar or $[R]$), far plane $t_f$ (scalar or $[R]$), number of bins $N_c$ (integer), and a boolean flag `perturb` (default `True`) [S1, S3, unofficial].
+-*   **Outputs:** Sample depths $\tau$ (shape $(*, N_c)$) and 3D positions $\mathbf{p}$ (shape $(*, N_c, 3)$) [S1, S3, unofficial].
++**Inputs:**
++- `near`: Tensor of shape `[num_rays]` or `[num_rays, 1]`, the near clipping plane distances.
++- `far`: Tensor of shape `[num_rays]` or `[num_rays, 1]`, the far clipping plane distances.
++- `N_c`: Integer, the number of coarse depth bins (samples) per ray.
++- `device`: The computation device (e.g., CUDA).
++
++**Outputs:**
++- `t_vals`: Tensor of shape `[num_rays, N_c]`, the sampled depth values along each ray.
++- `pts`: Tensor of shape `[num_rays, N_c, 3]`, the 3D coordinates of the samples.
++- `dirs`: Tensor of shape `[num_rays, N_c, 3]`, the ray directions repeated for each sample.
+ 
+ **Data Structures:**
+-*   Tensors store all values; depths are stored as floating-point values [S1, S3, unofficial].
++- `t_vals`: Float tensor storing the normalized depth parameter $t \in [0, 1]$ for each sample.
++- `pts`: Float tensor storing the Cartesian coordinates $(x, y, z)$ for each sample.
++- `dirs`: Float tensor storing the ray direction vector $(d_x, d_y, d_z)$ for each sample.
+ 
+ **Steps:**
+-1.  **Normalize and Expand Bounds:** If $t_n$ and $t_f$ are scalars or 1D arrays, they are broadcast or reshaped to match the batch dimension $R$ with shape $[R, 1]$ [S3, unofficial].
+-2.  **Compute Normalized Boundaries:** Generate $N_c + 1$ evenly spaced values $u_i$ in the interval $[0, 1]$ using linear spacing [S3, unofficial].
+-3.  **Interpolate to World Space:** Map the normalized boundaries to the ray-specific near and far planes [S3, unofficial]. For each ray $r$, the boundaries $t^{(r)}_i$ are computed as $t^{(r)}_i = t_n^{(r)} \cdot (1 - u_i) + t_f^{(r)} \cdot u_i$, yielding a tensor of shape $(*, N_c + 1)$ [S3, unofficial].
+-4.  **Define Interval Bounds:** Construct lower bounds $L^{(r)}_i = t^{(r)}_{i-1}$ and upper bounds $U^{(r)}_i = t^{(r)}_i$ for $i=1, \dots, N_c$, yielding a tensor of shape $(*, N_c)$ [S1, S3, unofficial].
+-5.  **Sample Within Bins:** Generate random uniform numbers $v^{(r)}_i \sim U[0, 1]$ for each ray and bin [S1, unofficial]. If `perturb` is `True`, compute the sample depth $\tau^{(r)}_i = L^{(r)}_i + v^{(r)}_i \cdot (U^{(r)}_i - L^{(r)}_i)$ [S1, S3, unofficial]. If `perturb` is `False`, use the midpoint $\tau^{(r)}_i = 0.5 \cdot (L^{(r)}_i + U^{(r)}_i)$ [S3, unofficial].
+-6.  **Compute 3D Positions:** For each sample, compute the 3D position $\mathbf{p}^{(r)}_i = \mathbf{o}^{(r)} + \tau^{(r)}_i \cdot \mathbf{d}^{(r)}$ [S1, unofficial].
++
++1.  **Normalize Inputs:** Ensure `near` and `far` are normalized to 2D shape `[num_rays, 1]` if they are 1D tensors [S2, unofficial].
++2.  **Create Bin Boundaries:** Compute evenly spaced depth values $t_{vals}$ in the normalized interval $[0, 1]$ using linear spacing:
++    $$ t_{vals} = \text{linspace}(0, 1, N_c + 1) $$
++    This creates $N_c + 1$ boundaries defining $N_c$ intervals [S1, unofficial].
++3.  **Compute Midpoints:** Calculate the midpoints between adjacent boundaries to define the centers of the strata:
++    $$ mids = 0.5 \times (t_{vals}[:, 1:] + t_{vals}[:, :-1]) $$
++    Shape: `[num_rays, N_c - 1]` [S3, unofficial].
++4.  **Construct Interval Boundaries:**
++    -   **Lower Bounds:** Concatenate the first boundary with the midpoints:
++        $$ lower = \text{concat}([t_{vals}[:, :1], mids]) $$
++        Shape: `[num_rays, N_c]` [S1, unofficial].
++    -   **Upper Bounds:** Concatenate the midpoints with the last boundary:
++        $$ upper = \text{concat}([mids, t_{vals}[:, -1:]]) $$
++        Shape: `[num_rays, N_c]` [S1, unofficial].
++5.  **Interpolate Bin Boundaries for Each Ray:** Map the normalized boundaries $[0, 1]$ to the actual depth range $[near, far]$ for each ray:
++    $$ bins = near \times (1.0 - t_{vals}) + far \times t_{vals} $$
++    Where $t_{vals}$ here refers to the boundaries from Step 2, expanded to `[num_rays, N_c + 1]` [S4, unofficial].
++6.  **Sample Within Bins:** Generate random uniform values $u \sim \mathcal{U}(0, 1)$ with shape `[num_rays, N_c]`. Sample uniformly within each interval:
++    $$ t_{samples} = lower + (upper - lower) \times u $$
++    If randomization is disabled, use the midpoints $mids$ instead [S3, unofficial].
++7.  **Compute 3D Points:** For each ray origin $o$ and direction $d$:
++    $$ pts = o.unsqueeze(-2) + d.unsqueeze(-2) \times t_{samples}.unsqueeze(-1) $$
++    Shape: `[num_rays, N_c, 3]` [S1, unofficial].
++8.  **Compute Ray Directions:** Expand the ray direction to match the sample dimensions:
++    $$ dirs = d.unsqueeze(-2).expand_as(pts) $$
++    Shape: `[num_rays, N_c, 3]` [S1, unofficial].
+ 
+ **Pseudocode:**
++
+ ```python
+ import torch
+ 
+-def batch_stratified_sampling(rays_o, rays_d, near, far, num_samples, perturb=True):
++def batch_stratified_sampling(ray_o, ray_d, near, far, N_c, randomize=True):
+     """
+-    rays_o: [R, 3]
+-    rays_d: [R, 3]
+-    near: scalar or [R]
+-    far: scalar or [R]
+-    num_samples: int (N_c)
+-    perturb: bool
++    Batch stratified sampling for volume rendering.
++    
++    Args:
++        ray_o: Tensor [num_rays, 3], ray origins.
++        ray_d: Tensor [num_rays, 3], ray directions.
++        near: Tensor [num_rays] or [num_rays, 1], near clipping distances.
++        far: Tensor [num_rays] or [num_rays, 1], far clipping distances.
++        N_c: int, number of samples per ray.
++        randomize: bool, if True, sample uniformly within strata; if False, use midpoints.
++        
++    Returns:
++        pts: Tensor [num_rays, N_c, 3], sample positions.
++        dirs: Tensor [num_rays, N_c, 3], ray directions.
+     """
+-    # 1. Normalize and Expand Bounds
+-    if near.ndim == 0:
+-        near = near.expand(rays_o.shape[0], 1)
+-    else:
++    # Step 1: Normalize inputs to [num_rays, 1]
++    if near.dim() == 1:
+         near = near.unsqueeze(-1)
+-        
+-    if far.ndim == 0:
+-        far = far.expand(rays_o.shape[0], 1)
+-    else:
++    if far.dim() == 1:
+         far = far.unsqueeze(-1)
+         
+-    # 2. Compute Normalized Boundaries in [0, 1]
+-    u = torch.linspace(0, 1, num_samples + 1, device=rays_o.device)
++    num_rays = near.shape[0]
+     
+-    # 3. Interpolate to World Space
+-    t_vals = near * (1.0 - u) + far * u  # Shape: [R, N_c + 1]
++    # Step 2: Create evenly spaced depth values in [0, 1]
++    # N_c + 1 boundaries
++    t_vals_norm = torch.linspace(0, 1, N_c + 1, device=near.device)
+     
+-    # 4. Define Interval Bounds
+-    lower = t_vals[:, :-1]  # Shape: [R, N_c]
+-    upper = t_vals[:, 1:]   # Shape: [R, N_c]
++    # Expand to [num_rays, N_c + 1]
++    t_vals_norm = t_vals_norm.unsqueeze(0).expand(num_rays, -1)
+     
+-    # 5. Sample Within Bins
+-    if perturb:
+-        rand_vals = torch.rand_like(lower)
+-        z_vals = lower + (upper - lower) * rand_vals
++    # Step 3: Compute midpoints between adjacent boundaries
++    # mids shape: [num_rays, N_c - 1]
++    mids = 0.5 * (t_vals_norm[:, 1:] + t_vals_norm[:, :-1])
++    
++    # Step 4: Construct lower and upper bounds for the normalized intervals
++    # lower shape: [num_rays, N_c]
++    lower_norm = torch.cat([t_vals_norm[:, :1], mids], dim=-1)
++    # upper shape: [num_rays, N_c]
++    upper_norm = torch.cat([mids, t_vals_norm[:, -1:]], dim=-1)
++    
++    # Step 5: Interpolate bin boundaries for each ray in depth space
++    # bins_norm shape: [num_rays, N_c + 1]
++    bins_norm = near * (1.0 - t_vals_norm) + far * t_vals_norm
++    
++    # Map lower and upper bounds to depth space
++    # lower_depth shape: [num_rays, N_c]
++    lower_depth = bins_norm[:, :-1]
++    # upper_depth shape: [num_rays, N_c]
++    upper_depth = bins_norm[:, 1:]
++    
++    # Step 6: Sample within bins
++    if randomize:
++        # Generate random uniform values [0, 1]
++        u = torch.rand_like(lower_depth)
++        t_samples = lower_depth + (upper_depth - lower_depth) * u
+     else:
+-        z_vals = 0.5 * (lower + upper)
++        # Use midpoints in depth space
++        t_samples = 0.5 * (lower_depth + upper_depth)
+         
+-    # 6. Compute 3D Positions
+-    rays_o_exp = rays_o.unsqueeze(1)  # [R, 1, 3]
+-    rays_d_exp = rays_d.unsqueeze(1)  # [R, 1, 3]
+-    z_vals_exp = z_vals.unsqueeze(2)  # [R, N_c, 1]
++    # Step 7: Compute 3D points
++    # ray_o: [num_rays, 3], ray_d: [num_rays, 3]
++    # t_samples: [num_rays, N_c]
++    pts = ray_o.unsqueeze(-2) + ray_d.unsqueeze(-2) * t_samples.unsqueeze(-1)
+     
+-    pts = rays_o_exp + z_vals_exp * rays_d_exp  # [R, N_c, 3]
++    # Step 8: Compute ray directions
++    dirs = ray_d.unsqueeze(-2).expand_as(pts)
+     
+-    return z_vals, pts
++    return pts, dirs
+ ```
+ 
+ **Parameters:**
+-*   `num_samples` ($N_c$): The number of stratified bins. Typical values range from 32 to 128 in neural rendering pipelines [S1, S4, unofficial].
+-*   `perturb`: Boolean flag. `True` for unbiased randomized sampling, `False` for deterministic midpoint sampling [S1, unofficial].
++- `N_c`: Number of coarse samples per ray. Typical value: 64 for coarse pass, 128 for fine pass in hierarchical schemes [S1, unofficial].
++- `randomize`: Boolean flag enabling jittering within strata. Default value is `true` [S2, unofficial].
+ 
+ **Edge Cases and Pitfalls:**
+-*   **Precision:** When $t_n \approx t_f$, the bin width becomes very small, potentially leading to numerical instability or duplicate samples [G]. A small epsilon check or clamping of the bin width may be required [G].
+-*   **Boundary Conditions:** The method assumes $t_n < t_f$ [G]. If $t_n \ge t_f$, the interval is invalid and the implementation should validate this input [G].
+-*   **Batch Dimensions:** The method requires consistent batch dimensions for `rays_o`, `rays_d`, `near`, and `far` [S3, unofficial]. Mismatched shapes will cause broadcasting errors [G].
++- If `N_c = 1`, the midpoint logic may fail or produce degenerate intervals. Ensure `N_c >= 2` for stratified sampling to be meaningful [S1, unofficial].
++- Precision issues may arise if `near` and `far` differ by several orders of magnitude. Normalization to $[0, 1]$ helps mitigate this [S4, unofficial].
++- If `randomize` is `false`, the samples are deterministic and may introduce pattern artifacts if the scene has periodic structures [S2, unofficial].
+ 
+ ## Subtopics
+ 
+ ### [Jittered Sampling](2870-jittered-sampling.md)
+-Generates a regular grid of samples per pixel with independent uniform random offsets within each grid cell to reduce aliasing while maintaining stratification. It enhances supersampling by introducing random offsets to ray origins within the pixel grid, distributing samples more evenly and reducing patterned artifacts compared to uniform grids. Unlike standard uniform ray sampling, it breaks the rigid alignment of sample positions, which prevents coherent aliasing patterns in volume rendering.
++Jittered Sampling generates a regular grid of samples per pixel with independent uniform random offsets within each grid cell to reduce aliasing while maintaining stratification. It enhances supersampling by introducing random offsets to ray origins within the pixel grid, distributing samples more evenly and reducing patterned artifacts compared to uniform grids. Choose this when pixel-level stratification is required rather than depth stratification. See [Jittered Sampling](2870-jittered-sampling.md).
+ 
+ ### Adaptive Stratified Sampling
+-A stratified sampling method where the unit interval is partitioned into $c$ strata based on non-zero bins of a predicted distribution, and samples are allocated unevenly to strata based on the predicted probability mass to handle multimodal distributions [S5]. It allocates $\lfloor s/c \rfloor$ samples to each stratum and distributes the remainder to bins with maximal predicted probability [S5]. It clips the distance between adjacent intra-stratum samples to the bin width to prevent outsized contributions from endpoints [S5]. It is biased if the sample budget $s < c$, but implementations ensure $s \ge c$ via regularization [S5]. Typical sample budget $s$ is 17.6 samples per ray at high resolutions [S5].
++Adaptive Stratified Sampling partitions the unit interval into $c$ strata based on non-zero bins of a predicted distribution, allocating samples unevenly based on predicted probability mass to handle multimodal distributions. It allocates $\lfloor s/c \rfloor$ samples to each stratum and distributes the remainder $s \mod c$ to bins with maximal predicted probability $\hat{p}_i$. It clips the distance $\delta_i$ between adjacent intra-stratum samples to the bin width to prevent outsized contributions from endpoints. Choose this when the scene has highly variable opacity or density, requiring more samples in complex regions. Typical sample budget $s$ is 17.6 samples per ray at high resolutions (16 for 90% of pixels, 32 for 10%). Pitfall: If $s < c$, the method is biased, but implementations ensure $s \ge c$ via regularization. See [Adaptive Stratified Sampling](2870-jittered-sampling.md) (Note: No separate article exists, so this is a minor variant entry).
+ 
+ ## Operating characteristics
+-*   **Time and Memory Complexity:** Not given in the sources. [G]
+-*   **Performance:** In neural rendering benchmarks, hierarchical sampling with $N_c=64$ coarse and $N_f=128$ fine samples per ray is commonly used, achieving high PSNR with mixed precision on CUDA [S1, unofficial].
+-*   **Strengths:** Reduces aliasing artifacts compared to uniform sampling; supports efficient batch processing [S1, unofficial].
+-*   **Limitations:** Does not adapt to scene complexity; may waste samples in empty space if not combined with hierarchical or adaptive strategies [S1, unofficial].
+-*   **When to Use:** Standard direct volume rendering or neural rendering where uniform coverage is desired and computational efficiency is key [S1, unofficial].
+-*   **When Not to Use:** Scenes with high variance or complex geometry where adaptive sampling is needed [S5].
++- **Time Complexity:** $O(N_r \cdot N_c)$, where $N_r$ is the number of rays and $N_c$ is the number of samples per ray. The operations are vectorizable and efficient on GPUs [S1, unofficial].
++- **Memory Complexity:** $O(N_r \cdot N_c)$ for storing sample positions and directions [S1, unofficial].
++- **Measured Performance:** In hierarchical NeRF training, using $N_c=64$ coarse and $N_f=128$ fine samples per ray, mixed precision on CUDA is used to accelerate training [S1, unofficial]. Rendering from cached triplanes runs at 4.5 FPS on a single A100 GPU with <15GB VRAM, using 29.6 samples per ray at high resolutions [S5].
++- **Strengths:** Reduces aliasing artifacts compared to uniform random sampling. Efficiently parallelizable on GPUs.
++- **Limitations:** May still exhibit banding artifacts if $N_c$ is too low. Does not adapt to scene complexity without additional mechanisms (e.g., Adaptive Stratified Sampling) [S5].
++- **When to Use:** Standard volume rendering where uniform sampling is insufficient but adaptive sampling is too expensive.
++- **When Not to Use:** When the scene has highly variable density requiring adaptive sampling, or when memory is extremely constrained [S5].
+ 
+ ## Background
+-Not given in the sources. [G]
++Batch Stratified Sampling is a fundamental technique in volume rendering and Monte Carlo integration, derived from the broader class of stratified sampling methods. It is commonly used in NeRF (Neural Radiance Fields) training and rendering pipelines to ensure uniform coverage of the ray segment between near and far planes [S1, unofficial]. The method is implemented in various open-source NeRF repositories, such as `nerf-from-scratch` [S1, unofficial] and `FLASH` [S4, unofficial]. The concept of stratified sampling in rendering dates back to early work in computer graphics, with implementations in renderers like pbrt [S2, unofficial]. Adaptive variants have been proposed in recent GAN-based rendering methods to handle complex distributions [S5].
+ 
+ ## Sources
+ [S1] emmanueladutwum123/nerf-from-scratch, https://github.com/emmanueladutwum123/nerf-from-scratch, fetched 2026-10-26 (unofficial)
++[S2] brianrli/pbrt-photon-beams, https://github.com/brianrli/pbrt-photon-beams, fetched 2026-10-27 (unofficial)
+ [S3] megvii-research/cv-master-ex, https://github.com/megvii-research/cv-master-ex, fetched 2026-10-27 (unofficial)
+ [S4] InanXR/FLASH, https://github.com/InanXR/FLASH, fetched 2026-10-27 (unofficial)

@@ -1,0 +1,104 @@
+--- v006.md
++++ v007.md
+@@ -93,4 +93,17 @@
+ import torch.nn as nn
+ import torch.nn.functional as F
++
++class LongTailedStepFunction(torch.autograd.Function):
++    @staticmethod
++    def forward(ctx, x):
++        ctx.save_for_backward(x)
++        return (torch.sigmoid(x) >= 0.5).float()
++    @staticmethod
++    def backward(ctx, grad_output):
++        x, = ctx.saved_tensors
++        # Long-tailed estimator H(x) for gradient computation [S1, unofficial]
++        grad = torch.where(torch.abs(x) <= 0.4, (2 - 4 * torch.abs(x)) * grad_output,
++                           torch.where(torch.abs(x) <= 1.0, 0.4 * grad_output, torch.zeros_like(grad_output)))
++        return grad
+ 
+ def trilinear_interpolate(grid, points):
+@@ -120,17 +133,9 @@
+     return v00 + v10 + v01 + v11 + v00z + v10z + v01z + v11z
+ 
+-def straight_through_binary(logits):
+-    """Forward: round sigmoid. Backward: straight-through gradient."""
+-    return (torch.sigmoid(logits) >= 0.5).float()
+-
+ def warp_homography(feature_map, H, grid_size):
+     """Warp feature_map [B, C, H, W] using homography H to grid_size."""
+     B, C, H, W = feature_map.shape
+-    # Simplified homographic warping using grid_sample
+-    # H is [3, 3]. We construct a grid of target coordinates and inverse warp.
+     y, x = torch.meshgrid(torch.linspace(-1, 1, H), torch.linspace(-1, 1, W), indexing='ij')
+     coords = torch.stack([x, y], dim=-1).unsqueeze(0).expand(B, -1, -1, -1).to(feature_map.device)
+-    # Apply inverse homography to sample from source
+-    # (Implementation detail omitted for brevity; standard affine grid sampling applies)
+     return F.grid_sample(feature_map, coords, align_corners=True)
+ 
+@@ -148,6 +153,7 @@
+     return rendered_color, T
+ 
+-class OPONeRF:
++class OPONeRF(nn.Module):
+     def __init__(self, support_images, num_target_layers, layer_dims, grid_shape, grid_size):
++        super().__init__()
+         self.K = len(support_images)
+         self.L = num_target_layers
+@@ -156,16 +162,16 @@
+         self.grid_size = grid_size
+         
+-        self.shared_cnn = nn.Conv2d(...)
+-        self.cnn_3d = nn.Conv3d(...)
++        self.shared_cnn = nn.Conv2d(in_channels=3, out_channels=64, kernel_size=3) [G]
++        self.cnn_3d = nn.Conv3d(in_channels=64, out_channels=64, kernel_size=3) [G]
+         
+         self.pcds = nn.ModuleList()
+         self.Z_codes = nn.ParameterList()
+         for l in range(self.L):
+-            dw = nn.Sequential(nn.Linear(...), nn.ReLU(), nn.Linear(...), nn.ReLU(), nn.Linear(...))
+-            dm = nn.Sequential(nn.Linear(...), nn.ReLU(), nn.Linear(...), nn.ReLU(), nn.Linear(...))
++            dw = nn.Sequential(nn.Linear(64, 64), nn.ReLU(), nn.Linear(64, 64), nn.ReLU(), nn.Linear(64, layer_dims[l][0] * layer_dims[l][1])) [G]
++            dm = nn.Sequential(nn.Linear(64, 64), nn.ReLU(), nn.Linear(64, 64), nn.ReLU(), nn.Linear(64, layer_dims[l][0] * layer_dims[l][1])) [G]
+             self.pcds.append((dw, dm))
+             self.Z_codes.append(nn.Parameter(torch.randn(layer_dims[l][0], layer_dims[l][1])))
+             
+-        self.renderer = RayTransformer(layer_dims)
++        self.renderer = RayTransformer(layer_dims) [G]
+ 
+     def geometry_encoder(self, support_images):
+@@ -174,5 +180,7 @@
+         cost_volume = []
+         for k in range(1, self.K):
+-            warped = warp_homography(features[k], self.H_k(z), grid_size=self.grid_size)
++            # [G] Compute homography H_k(z) from camera poses and depth z
++            H = compute_homography(self.poses[k], self.poses[0], z) 
++            warped = warp_homography(features[k], H, grid_size=self.grid_size)
+             cost_volume.append(warped)
+         var_cost = torch.var(torch.stack(cost_volume), dim=0)
+@@ -185,7 +193,7 @@
+     def generate_candidates(self, F, l):
+         dw, dm = self.pcds[l]
+-        W_d = dw(F)
+-        mask_logits = dm(F)
+-        M = straight_through_binary(mask_logits)
++        W_d = dw(F).view(F.shape[0], self.layer_dims[l][0], self.layer_dims[l][1])
++        mask_logits = dm(F).view(F.shape[0], self.layer_dims[l][0], self.layer_dims[l][1])
++        M = LongTailedStepFunction.apply(mask_logits)
+         Z = self.Z_codes[l]
+         J = torch.ones_like(M)
+@@ -224,11 +232,11 @@
+ 
+ ### Ray Transformer
+-The backbone architecture for the renderer, where points attend to other points along the ray. OPONeRF personalizes the Q, K, V projection MLPs and the feedforward layer [S1, unofficial].
++A self-attention architecture where sampled points attend to other points along the ray to model spatial dependencies. OPONeRF personalizes the Q, K, V projection MLPs and the feedforward layer within this transformer. Choose it when ray-wise contextual modeling improves rendering quality. [Ray Transformer](13911-transformer-and-vision-model-integration.md)
+ 
+ ### Generalizable NeRFs
+-Methods that condition fixed parameters on a latent code or geometry-aware features. OPONeRF differs by conditioning the parameters themselves on the point representation [S1, unofficial].
++Methods that condition fixed network parameters on a latent code or geometry-aware features to enable zero-shot novel view synthesis. OPONeRF differs by dynamically conditioning the parameters themselves on the sampled point's representation and scene geometry. Choose it when rapid inference across scenes is needed without per-scene optimization. [Generalizable NeRFs](13911-transformer-and-vision-model-integration.md)
+ 
+ ### StochasticNeRF
+-Models static appearance as stochastic variables. OPONeRF targets the sampled point itself, subdividing the scene and personalizing point-wise parameters [S1, unofficial].
++A method that models static appearance properties such as radiance-density pairs as stochastic variables to capture uncertainty. OPONeRF targets the sampled point itself, subdividing the scene and personalizing point-wise parameters rather than treating appearance as global stochastic variables. Choose it when per-point adaptability is required over global stochastic modeling. [StochasticNeRF](13661-mine.md)
+ 
+ ## Operating characteristics

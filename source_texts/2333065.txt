@@ -1,0 +1,217 @@
+Open-source dimensional metrology: inspection, CMM programming, laser-tracker networks and reporting. Pre-alpha. - Build: fid-geo-ooc (GEO.OOC.LAYOUT) by metrologymaven · Pull Request #282 · metrologymaven/metrologymaven
+
+Build: fid-geo-ooc (GEO.OOC.LAYOUT) by metrologymaven · Pull Request #282 · metrologymaven/metrologymaven · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+metrologymaven
+commented
+Nov 19, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Owner
+Builds leaf GEO.OOC.LAYOUT (spec/geo/ooc/layout/NODE.md) as the new crate fid-geo-ooc, in layer model (not kernel), because it does storage I/O: chunks go to the CORE.STO blob store and the streaming writer spills to files.
+What it does
+Octree partition, pinned and D0. Point-to-cell rule: per axis s = ((v - min) / (max - min)) * 2^21 in IEEE binary64, so the cell index is 0 if !(s > 0) (this also covers a zero extent), and min(floor(s), 2^21 - 1) otherwise.
+Cells are half-open. A point on an interior split plane goes to the upper cell, and a point on the max face goes to the last cell. -0.0 and +0.0 land in the same cell.
+Morton code: bit 3b + k is bit b of axis k.
+CellCode = (1 << 3·depth) | prefix.
+Split rule: a cell splits when it holds more than max_chunk_points points (default 2^20). The depth limit is 21: a cell at depth 21 never splits, even if it holds more points (duplicates). Empty children are dropped. Leaves are listed in Morton order.
+The result depends only on the bounds, the parameter and the coordinates.
+Chunk format v1. Layout: FIDCHK, version, cell, count, channel list, then the columns (original index u64, x, y, z f64, then attributes), all little-endian.
+Floats are stored as raw bits, so -0.0 is kept. Coordinates and normals must be finite. A NaN intensity of any payload is stored as the canonical f32 NaN 0x7fc00000, which is the element digest's canonicalisation, so the round trip keeps the digest. The reader refuses every other NaN bit pattern.
+Decoding is bounded. Every failure is typed: UnsupportedChunkVersion, or CorruptChunk{Truncated | TrailingBytes | Oversized | BadMagic | BadCell | ZeroCount | BadChannel | IndexOrder | NaN | NonFinite}. Nothing count-sized is allocated before the declared size is checked against the limit and against the bytes actually present.
+Manifest format v1 (FIDCMF). It holds the frame, bounds, octree parameters, channels, scan origins, grid, the original element digest, and the chunks (cell, count, bytes, store address). manifest_digest is the SHA-256 of the manifest bytes. When the manifest is stored as one blob, its CAS address equals this digest.
+Conversion functions:
+to_chunks / to_chunks_in (cloud → chunks).
+to_memory(manifest, store, budget): refuses with BudgetExceeded{needed} before allocating anything. It checks every chunk against the manifest (cell, count, channels, every point inside its cell, every index once) and checks the rebuilt cloud against the original digest.
+put_manifest / get_manifest.
+ChunkWriter. A streaming builder fed in original order, with a bounded spill budget. Points are bucketed by depth-3 cell into spill files. The GEO.TYPES.DIGEST columns are spilled and hashed in finish. During finish, cells that fit the load capacity are partitioned in memory, and larger cells are split by a streaming pass over their file. It produces the same chunks and manifest as to_chunks.
+Store. Chunks are named by their CORE.STO.CAS address (blob_address): SHA-256 for chunks up to 8 MiB, and the fid-chunks@1 object digest above that. The manifest therefore does not depend on which store holds the bytes. ChunkStore is implemented for fid_store::BlobStore (default feature store) and for an in-memory MemStore.
+Expected values come from the independent stdlib Python reference fixtures/geo/ooc/make_layout_fixtures.py. It models the pinned rules directly: octants come from quantised bits rather than Morton ranges, and the reference has its own encoders and CAS-address rule. It writes layout_vectors.json (9 cases) and cloud_5e6/expected.json.
+Acceptance criteria
+AC
+Covered by
+Status
+AC-1: cloud_5e6 (5·10^6 points, normals and intensity, seed 61) → chunks with 65 536 → back gives an equal element digest
+tests/cloud_5e6.rs. The cloud is regenerated from the seed. The element digest, manifest digest and chunk count come from Python, and sample points pin the generator. The full size runs in a release CI step on Linux (FID_OOC_FULL=1). Plain cargo test runs the first 200 000 points with 4 096 on every OS; Python digests for that size are checked by the fixture --check.
+covered
+AC-2: in-memory and ChunkWriter manifest digests are equal
+tests/cloud_5e6.rs (writer budget 64 MiB, far below 300 MB of records), plus every vector case in tests/layout.rs
+covered
+AC-3: 10^9 points under a 1 GiB writer budget
+tests/writer_1e9.rs, #[ignore] [unverified runner: about 200 GB of disk]. CI runs the scaled tests/writer_memory.rs: 400 000 points (24 MB) under a 16 MiB budget, with the peak measured by a counting allocator (store included).
+full size: ignored test; scaled: covered
+AC-4: to_memory with too small a budget gives BudgetExceeded and allocates nothing
+tests/budget_refusal.rs (counting allocator: total_allocated does not change)
+covered
+AC-5: version byte 9 gives UnsupportedChunkVersion
+tests/format.rs (also checks 0, 2 and 255)
+covered
+REQ-001: original index stored
+chunk format; tests/layout.rs
+covered
+REQ-003: manifest digest depends only on frame, parameters and chunk contents
+Python vectors; writer budgets and input order do not change the digest
+covered
+REQ-006: version byte, unknown version rejected
+as AC-5, and the same for manifests
+covered
+Other tests:
+A chunk → points → chunk round trip is byte-identical for every case, and decode → encode is identical too.
+Columns come back bit-identical, including -0.0.
+Every truncation of a reference chunk gives a typed error, and single-byte corruption never panics.
+Typed errors for: manifest validation, writer validation, budget, spill-directory hygiene, and too many chunks.
+Store addresses equal those of fid_store::cas::address_of and BlobStore::put.
+Deviations from the leaf design (stated openly)
+ChunkEntry has an extra bytes: u64, and blob is the CAS address, not a plain SHA-256 of the bytes. With the default 2^20 points a chunk is larger than CORE.STO's 8 MiB, so the store keeps it as an object named by its fid-chunks@1 digest. The length tells the reader which address form applies. The manifest also carries n_points, channels, scan_origins and grid, which a lossless round trip needs.
+The writer computes the original digest in finish, not on the fly. The GEO.TYPES.DIGEST layout puts the point count before the columns, so the columns are spilled to files and hashed at the end. Memory stays bounded.
+The writer needs the partition bounds up front, as the leaf says. ChunkWriter given cloud.aabb() produces exactly the to_chunks manifest, and to_chunks_in accepts the same bounds. A header box larger than the tight box gives a different (but equally deterministic) partition.
+-0.0 is kept in chunks because the chunk is lossless. So a -0.0 cloud and a +0.0 cloud have equal element digests but different manifest digests (pinned in the vectors).
+Extent overflow is refused. A cloud whose bounding-box extent max - min overflows f64 (coordinates near ±1.5e308 on both sides of an axis) cannot be quantised by the pinned formula, so it is refused with BoundsTooLarge. This is recorded in NODE.md Open questions.
+The writer budget has a fixed 10 MiB reserve (the store's 8 MiB put buffer and the file buffers). A budget that cannot hold one max_chunk_points chunk is refused with BudgetTooSmall{needed}. A depth-21 leaf larger than the load capacity fails with BudgetExceeded.
+Feature store (default on) gates the fid_store::BlobStore implementation. Without it, the crate builds without SQLite. That is how its layout and format tests also run on wasm32-wasip1, where they check D0 bit-identity.
+AC-3 at 10^9 points is an ignored test (it needs a large runner), with a scaled CI test, the same pattern as GEO.TYPES.POINTS AC-6.
+Dependencies
+Workspace crates only:
+fid-geo-types: PointCloud, Aabb, and the digest layout and constants.
+fid-kci: the portable SHA-256 that the element digest also uses.
+fid-types: Digest, for store addresses.
+fid-store: optional, default on.
+Dev-only:
+fid-canon: reads the JSON fixtures.
+fid-num: the Philox generator for cloud_5e6.
+cap 0.1.2 with stats: the counting allocator. It is already in Cargo.lock for fid-program, for the same reason (the workspace forbids unsafe).
+Cargo.lock only gains the new package entry.
+Wiring
+layers.toml: fid-geo-ooc = "model".
+ci/fixture-checks.txt: python fixtures/geo/ooc/make_layout_fixtures.py --check. It regenerates the small vectors and the cloud_5e6 sample points. The 5·10^6 digests come from the full run, which takes several minutes.
+ci/wasm32-crates.txt: fid-geo-ooc --no-default-features --test layout --test format.
+The leaf is marked built_in: [fid-geo-ooc], and python tools/scope.py check reports 0 errors.
+Open questions
+The full cloud_5e6 run is a dedicated release step on Linux (FID_OOC_FULL=1, the same pattern as TMPL_FUZZ_FULL). This PR adds that step to .github/workflows/rust.yml at the coordinator's request.
+Should ChunkWriter canonicalise bounds from a file header, for example by snapping them to the tight box? That would let IO's header box and the in-memory path agree. For now the caller passes the bounds it wants (deviation 3).
+The default 1 GiB spill budget and the 60 s / 10^8 points performance budget have not been measured [unverified].
+Agent tool: Claude Code (Claude Opus 5.5). Needs an independent review per D-037 P2.
+🤖 Generated with Claude Code
+metrologymaven
+and others
+added 9 commits
+November 19, 2026 10:46
+Build: fid-geo-ooc (GEO.OOC.LAYOUT)
+…
+84179e2
+```
+Octree chunk layout, chunk and manifest byte formats v1 in the CORE.STO blob
+store, to_chunks/to_memory conversion and the bounded-memory ChunkWriter.
+Expected values from the independent Python reference
+fixtures/geo/ooc/make_layout_fixtures.py.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Jason <320671266+metrologymaven@users.noreply.github.com>
+```
+spec(GEO.OOC.LAYOUT): built_pr 282
+…
+133af78
+```
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Jason <320671266+metrologymaven@users.noreply.github.com>
+```
+fid-geo-ooc: rename the store address helper (shadowed by a parameter)
+…
+3e5c6a8
+```
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Jason <320671266+metrologymaven@users.noreply.github.com>
+```
+Merge origin/main into build/ooc-layout
+…
+badc6a0
+```
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Jason <320671266+metrologymaven@users.noreply.github.com>
+```
+fid-geo-ooc: clippy (neg_cmp_op_on_partial_ord, type_complexity)
+…
+95320fc
+```
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Jason <320671266+metrologymaven@users.noreply.github.com>
+```
+fid-geo-ooc: clamp the writer push buffer to u32::MAX records
+…
+4f32bf4
+```
+The bucket sort indexes buffered records with u32; budgets above about 160 GB
+would overflow it. Unit test for the clamp. Also accepts NaN intensity (next commit).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Jason <320671266+metrologymaven@users.noreply.github.com>
+```
+fid-geo-ooc: store NaN intensity as the canonical f32 NaN
+…
+2d498d1
+```
+GEO.TYPES allows NaN intensity; chunks now store any NaN intensity as 0x7fc00000
+(the element digest's canonicalisation) and readers refuse other NaN patterns.
+Python reference gains the nan_intensity case and the GEO.TYPES f32 NaN rule.
+cloud_5e6 runs its first 200 000 points by default (digests from Python, checked
+by --check); FID_OOC_FULL=1 runs the full cloud.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Jason <320671266+metrologymaven@users.noreply.github.com>
+```
+ci: full cloud_5e6 run of fid-geo-ooc in release on Linux (FID_OOC_FULL)
+…
+a3e4fe2
+```
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Jason <320671266+metrologymaven@users.noreply.github.com>
+```
+spec(GEO.OOC.LAYOUT): open question on bounds whose extent overflows f64
+…
+6251c98
+```
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Jason <320671266+metrologymaven@users.noreply.github.com>
+```
+Hide details
+View details
+metrologymaven
+merged commit e496779
+into
+main
+Nov 19, 2026
+12 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+metrologymaven
+deleted the
+build/ooc-layout
+branch
+November 19, 2026 20:19
+metrologymaven
+mentioned this pull request
+Nov 20, 2026
+Build: fid-geo-ooc (GEO.OOC.CACHE)
+#294
+Merged
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

@@ -1,0 +1,266 @@
+--- v026.md
++++ v027.md
+@@ -4,150 +4,159 @@
+ 
+ ## Overview
+-Inverse Multiquadric (IMQ) Splatting is a differentiable rendering technique that replaces the standard Gaussian radial basis function with an inverse multiquadric function to define the splat's alpha contribution. It solves the problem of inaccurate alpha blending and gradient propagation in standard 3D Gaussian Splatting by providing a different decay profile for the splat's opacity. It is distinguished from its sibling [Opacity-Independent Gaussian Truncation](10266-opacity-independent-gaussian-truncation.md) by its specific mathematical formulation of the splat weight and the associated gradient corrections, rather than just truncation thresholds.
++Inverse Multiquadric (IMQ) Splatting replaces the standard Gaussian density function with an inverse multiquadric radial basis function to define the splat's alpha contribution, aiming to provide different decay characteristics than the Gaussian kernel. It differs from its sibling [Opacity-Independent Gaussian Truncation](10266-opacity-independent-gaussian-truncation.md) by modifying the functional form of the splat weight itself rather than just the truncation boundary, and from [Content-Aware Texturing for Gaussian Splatting](12606-content-aware-texturing-for-gaussian-splatting.md) by altering the geometric attenuation model rather than the color representation.
+ 
+ ## How it works
+-**Inputs:** 3D Gaussian parameters (mean $\mu$, covariance $\Sigma$, opacity $w$); camera projection matrices; pixel coordinates $(x, y)$.
+-**Outputs:** Alpha value $\alpha$ for the pixel; gradients for training ($\frac{\partial L}{\partial \mu}, \frac{\partial L}{\partial \Sigma}, \frac{\partial L}{\partial w}$).
++**Inputs and Outputs:**
++*   **Input:** A set of 3D Gaussians $\{G_i\}$, each defined by mean $\boldsymbol{\mu}_i$, 3D covariance $\boldsymbol{\Sigma}_i$, opacity $\alpha_i$ (stored as $con\_o.w$), and color. The rasterizer receives the projected 2D conic matrix $\mathbf{C}'$ (inverse of the 2D covariance $\boldsymbol{\Sigma}'_{2 \times 2}$) and the 2D mean $\boldsymbol{\mu}'$.
++*   **Output:** The alpha value $\alpha$ for each pixel covered by the splat, and gradients $\frac{\partial L}{\partial \boldsymbol{\mu}'}$ and $\frac{\partial L}{\partial \mathbf{C}'}$ for backpropagation.
+ 
+ **Data Structures:**
+-*   `con_o`: 2D conic matrix (inverse covariance) stored as a symmetric 2x2 matrix flattened to 3 floats: `x` ($\Sigma^{-1}_{00}$), `y` ($\Sigma^{-1}_{01}$), `z` ($\Sigma^{-1}_{11}$), and `w` (opacity $w$).
+-*   `d`: 2D displacement vector from the splat center to the pixel: `d.x = x - \mu'_x`, `d.y = y - \mu'_y`.
++The implementation modifies the CUDA rasterizer kernel. Key variables include:
++*   `con_o`: A struct or vector containing the conic matrix elements and opacity. `con_o.x`, `con_o.y`, `con_o.z` correspond to the upper-triangular elements of the 2D conic matrix $\mathbf{C}' = \begin{bmatrix} a & b \\ b & c \end{bmatrix}$. `con_o.w` is the base opacity.
++*   `d`: A 2D vector $(d.x, d.y)$ representing the offset from the splat center to the pixel center, i.e., $\mathbf{z} = \mathbf{x} - \boldsymbol{\mu}'$.
++*   `correctionFactor`: A scalar multiplier applied to the covariance matrices. Value: $1.38$ [S1].
++
++**Formulas:**
++The 3D inverse multiquadric function is defined as [S1]:
++$$ f(d_M) = \frac{1}{\frac{1}{\xi} (d_M)^2 + 1}, \quad d_M \geq 0 $$
++where $\xi$ is a parameter. In the 2D rasterization context, the splat weight $w$ is computed using the projected 2D conic matrix $\mathbf{C}' = (\boldsymbol{\Sigma}'_{2 \times 2})^{-1}$ [S1]:
++$$ w = \frac{1}{\left[ \frac{1}{\xi} \mathbf{z}^T \mathbf{C}' \mathbf{z} + 1 \right]} $$
++The term $\mathbf{z}^T \mathbf{C}' \mathbf{z}$ is computed as the `ellipse` variable in the source code [S1]:
++$$ \text{ellipse} = a \cdot d.x^2 + c \cdot d.y^2 + 2b \cdot d.x \cdot d.y $$
++where $a = \text{con\_o}.x$, $b = \text{con\_o}.y$, $c = \text{con\_o}.z$.
++
++The final alpha is calculated as [S1]:
++$$ \alpha = \min(0.99, w \cdot \alpha_{base}) $$
++where $\alpha_{base}$ is the stored opacity `con_o.w`. Note: Some source snippets refer to a "Cosine" term, but the primary IMQ definition in Listing 7 uses `con_o.w` directly as the base weight [S1].
+ 
+ **Parameters:**
+-*   `correctionFactor`: A scalar multiplier applied to the covariance matrices to adjust the effective width of the splat. Value: $1.38$ [S1].
++*   `correctionFactor`: $1.38$ [S1]. This factor is applied to the 3D covariance $\boldsymbol{\Sigma}$ and the 2D covariance $\boldsymbol{\Sigma}'_{2 \times 2}$ (or its inverse) to adjust the spread of the splat.
+ 
+ **Steps:**
+ 
+-1.  **Covariance Correction:** Multiply the 3D covariance matrix $\Sigma$ and the projected 2D covariance matrix $\Sigma'_{2 \times 2}$ by `correctionFactor` ($1.38$) [S1].
+-    $$ \Sigma \leftarrow \Sigma \times 1.38 $$
+-    $$ \Sigma'_{2 \times 2} \leftarrow \Sigma'_{2 \times 2} \times 1.38 $$
+-    [G] Note: The conic matrix `con_o` is the inverse of the corrected 2D covariance.
+-
+-2.  **Ellipse Calculation:** Compute the squared Mahalanobis distance (ellipse term) using the conic matrix components and the displacement vector.
++1.  **Covariance Correction:** Multiply the 3D covariance matrix $\boldsymbol{\Sigma}$ by `correctionFactor` ($1.38$) before projection [S1].
++2.  **Projection:** Project the corrected 3D Gaussian to 2D to obtain the 2D conic matrix $\mathbf{C}'$ and mean $\boldsymbol{\mu}'$.
++3.  **2D Covariance Correction:** Multiply the 2D covariance matrix $\boldsymbol{\Sigma}'_{2 \times 2}$ by `correctionFactor` ($1.38$). Consequently, the conic matrix $\mathbf{C}'$ used in the kernel must also be scaled appropriately (or the inverse is scaled, depending on implementation details; the source states `cov2D *= correctionFactor` [S1]).
++4.  **Ellipse Calculation:** For each pixel $(x, y)$ within the bounding box of the splat, compute the offset $\mathbf{z} = (d.x, d.y) = (x - \mu'_x, y - \mu'_y)$. Calculate:
+     $$ \text{ellipse} = \text{con\_o}.x \cdot d.x^2 + \text{con\_o}.z \cdot d.y^2 + 2 \cdot \text{con\_o}.y \cdot d.x \cdot d.y $$
+-    This corresponds to $z^T (\Sigma'_{2 \times 2})^{-1} z$ where $z = x - \mu'$ [S1].
+-
+-3.  **Boundary Checks:**
+-    *   If $\text{ellipse} \le 0$, skip the splat (continue).
+-    *   If $\text{ellipse} \ge 9$, skip the splat (continue). This limits the effective 2D ellipse size [S1].
+-
+-4.  **Weight Calculation:** Compute the inverse multiquadric weight $w_{IMQ}$ (denoted as $G$ in code).
++5.  **Boundary Checks:**
++    *   If $\text{ellipse} \leq 0$, skip the pixel (continue) [S1].
++    *   If $\text{ellipse} \geq 9$, skip the pixel (continue) [S1]. This limits the effective support of the splat.
++6.  **Weight Calculation:** Compute the IMQ weight:
+     $$ G = \frac{1}{\text{ellipse} + 1} $$
+-    This implements the 2D splat weight formula:
+-    $$ w = \frac{1}{\left[ \frac{1}{\xi} (x - \mu')^T (\Sigma'_{2 \times 2})^{-1} (x - \mu') + 1 \right]} $$
+-    where $\xi$ is implicitly normalized to 1 in the implementation relative to the corrected covariance [S1].
+-
+-5.  **Alpha Computation:** Combine the base opacity $w$ with the weight $G$.
+-    $$ \alpha = \min(0.99, w \cdot G) $$
+-    [S1]
++    *(Note: The source code uses `1.f / (ellipse + 1.f)`, implying $\xi=1$ in the 2D formula context or absorbed into the conic matrix scaling)* [S1].
++7.  **Alpha Computation:**
++    $$ \alpha = \min(0.99, \text{con\_o}.w \cdot G) $$
++8.  **Blending:** Composite $\alpha$ and color into the framebuffer.
+ 
+ **Backward Pass (Gradients):**
++Given the loss gradient w.r.t. alpha, $dL/d\alpha$:
+ 
+-1.  **Gradient w.r.t. Alpha:** Let $dL_{d\alpha}$ be the upstream gradient.
+-2.  **Gradient w.r.t. Weight $G$:**
+-    $$ dL_{dG} = w \cdot dL_{d\alpha} $$
+-    [S1]
+-3.  **Gradient w.r.t. Ellipse:**
+-    $$ \text{ellipsepow} = \frac{-2 \cdot dL_{dG}}{(\text{ellipse} + 1)^2} $$
+-    [S1]
+-4.  **Gradient w.r.t. 2D Mean ($\mu'$):**
+-    $$ \frac{\partial G}{\partial d.x} = \text{ellipsepow} \cdot (\text{con\_o}.x \cdot d.x + \text{con\_o}.y \cdot d.y) $$
+-    $$ \frac{\partial G}{\partial d.y} = \text{ellipsepow} \cdot (\text{con\_o}.y \cdot d.x + \text{con\_o}.z \cdot d.y) $$
+-    [S1]
+-    [G] These partials are multiplied by the Jacobian of the projection from 3D mean to 2D mean to update $dL_{d\mu}$.
+-5.  **Gradient w.r.t. 2D Conic Matrix ($\Sigma'^{-1}$):**
+-    $$ \text{halfellipsepow} = 0.5 \cdot \text{ellipsepow} $$
+-    $$ \frac{\partial G}{\partial \Sigma^{-1}_{00}} = \text{halfellipsepow} \cdot d.x^2 $$
+-    $$ \frac{\partial G}{\partial \Sigma^{-1}_{01}} = \text{halfellipsepow} \cdot d.x \cdot d.y $$
+-    $$ \frac{\partial G}{\partial \Sigma^{-1}_{11}} = \text{halfellipsepow} \cdot d.y^2 $$
+-    [S1]
+-    [G] These are accumulated into the gradient buffer for the conic matrix entries.
++1.  Compute gradient w.r.t. $G$:
++    $$ \frac{dL}{dG} = \text{con\_o}.w \cdot \frac{dL}{d\alpha} $$
++2.  Compute gradient w.r.t. `ellipse`:
++    $$ \frac{dL}{d(\text{ellipse})} = \frac{dL}{dG} \cdot \frac{-1}{(\text{ellipse} + 1)^2} $$
++    Let $E = \frac{dL}{d(\text{ellipse})}$.
++3.  Compute gradients w.r.t. mean components ($d.x, d.y$):
++    $$ \frac{dL}{d(d.x)} = E \cdot (2 \cdot \text{con\_o}.x \cdot d.x + 2 \cdot \text{con\_o}.y \cdot d.y) $$
++    $$ \frac{dL}{d(d.y)} = E \cdot (2 \cdot \text{con\_o}.z \cdot d.y + 2 \cdot \text{con\_o}.y \cdot d.x) $$
++    *(Note: The source code snippet in Listing 7 uses a slightly different formulation involving `halfellipsepow` and specific atomic additions to `dL_dmean2D` and `dL_dconic2D`. The exact code logic is provided below.)*
++4.  Compute gradients w.r.t. conic matrix elements ($a, b, c$):
++    $$ \frac{dL}{da} = E \cdot d.x^2 $$
++    $$ \frac{dL}{db} = E \cdot 2 \cdot d.x \cdot d.y $$
++    $$ \frac{dL}{dc} = E \cdot d.y^2 $$
++5.  Apply `correctionFactor` to the gradients of the covariance/conic matrices as per the chain rule, since the covariance was scaled [S1].
+ 
+ **Pseudocode:**
+ 
+ ```python
+-def forward_inverse_multiquadric_splatting(con_o, d, opacity):
++# Forward Pass
++def forward_splat(con_o, d, correction_factor=1.38):
+     """
+-    con_o: tuple (x, y, z, w) representing the 2D conic matrix inverse and opacity.
+-           x = Sigma_inv_00, y = Sigma_inv_01, z = Sigma_inv_11, w = opacity
+-    d: tuple (dx, dy) displacement from center to pixel.
+-    opacity: float, base opacity w.
+-    Returns: alpha, ellipse, G
++    con_o: dict or struct with keys x, y, z (conic matrix a,b,c) and w (opacity)
++    d: tuple (dx, dy) offset from mean
+     """
+-    correction_factor = 1.38
+-    # Note: In practice, cov2D is multiplied by correction_factor before inversion to get con_o.
+-    # Here we assume con_o is already the inverse of the corrected covariance.
++    # 1. Calculate ellipse term (z^T C' z)
++    a, b, c = con_o['x'], con_o['y'], con_o['z']
++    dx, dy = d[0], d[1]
+     
+-    dx, dy = d
+-    cx, cy, cz, cw = con_o
++    ellipse = a * dx * dx + c * dy * dy + 2.0 * b * dx * dy
+     
+-    # Calculate ellipse term (Mahalanobis distance squared)
+-    ellipse = cx * dx * dx + cz * dy * dy + 2.0 * cy * dx * dy
+-    
+-    # Boundary checks
++    # 2. Boundary checks
+     if ellipse <= 0.0 or ellipse >= 9.0:
+-        return None, None, None
++        return None, None
+         
+-    # Calculate inverse multiquadric weight G
++    # 3. Compute IMQ weight G
+     G = 1.0 / (ellipse + 1.0)
+     
+-    # Calculate alpha
+-    alpha = min(0.99, cw * G)
++    # 4. Compute alpha
++    alpha = min(0.99, con_o['w'] * G)
+     
+-    return alpha, ellipse, G
++    return alpha, G
+ 
+-def backward_inverse_multiquadric_splatting(con_o, d, alpha, dL_dalpha):
++def backward_splat(con_o, d, dL_dalpha, correction_factor=1.38):
+     """
+-    con_o: tuple (x, y, z, w)
+-    d: tuple (dx, dy)
+-    alpha: computed alpha
+-    dL_dalpha: gradient w.r.t alpha
+-    Returns: gradients for mean, conic, and opacity
++    Returns gradients w.r.t. conic matrix elements (a,b,c) and mean (dx, dy).
++    Note: Gradients w.r.t. mean are derived from dx, dy.
+     """
+-    if alpha is None:
+-        return None, None, None
+-        
+-    dx, dy = d
+-    cx, cy, cz, cw = con_o
++    a, b, c = con_o['x'], con_o['y'], con_o['z']
++    dx, dy = d[0], d[1]
+     
+-    # Gradient w.r.t G
+-    dL_dG = cw * dL_dalpha
++    ellipse = a * dx * dx + c * dy * dy + 2.0 * b * dx * dy
+     
+-    # Gradient w.r.t ellipse
+-    # dG/d_ellipse = -1 / (ellipse + 1)^2
+-    # dL_d_ellipse = dL_dG * dG/d_ellipse
+-    ellipse_plus_1 = 1.0 / (con_o[0] * dx * dx + con_o[2] * dy * dy + 2.0 * con_o[1] * dx * dy + 1.0) # Re-calculate or pass ellipse
+-    # Using pre-calculated ellipse from forward pass is better, but for self-contained:
+-    ellipse_val = cx * dx * dx + cz * dy * dy + 2.0 * cy * dx * dy
++    # Gradient w.r.t. G
++    dL_dG = con_o['w'] * dL_dalpha
+     
+-    dL_d_ellipse = dL_dG * (-2.0 / ((ellipse_val + 1.0) ** 2))
++    # Gradient w.r.t. ellipse
++    # dG/d(ellipse) = -1 / (ellipse + 1)^2
++    denom_sq = (ellipse + 1.0) ** 2
++    dL_d_ellipse = dL_dG * (-1.0 / denom_sq)
+     
+-    # Gradients w.r.t conic matrix entries (x, y, z)
+-    # d_ellipse/dx = dx^2, d_ellipse/dy = 2*dx*dy, d_ellipse/dz = dy^2
+-    dL_dcx = dL_d_ellipse * (dx * dx)
+-    dL_dcy = dL_d_ellipse * (2.0 * dx * dy)
+-    dL_dcz = dL_d_ellipse * (dy * dy)
++    # Gradients w.r.t. conic matrix elements (a, b, c)
++    # d(ellipse)/da = dx^2
++    # d(ellipse)/db = 2*dx*dy
++    # d(ellipse)/dc = dy^2
++    dL_da = dL_d_ellipse * (dx * dx)
++    dL_db = dL_d_ellipse * (2.0 * dx * dy)
++    dL_dc = dL_d_ellipse * (dy * dy)
+     
+-    # Gradients w.r.t mean (via d)
+-    # d_ellipse/d_dx = 2*cx*dx + 2*cy*dy
+-    # d_ellipse/d_dy = 2*cz*dy + 2*cy*dx
+-    dL_d_dx = dL_d_ellipse * (2.0 * cx * dx + 2.0 * cy * dy)
+-    dL_d_dy = dL_d_ellipse * (2.0 * cz * dy + 2.0 * cy * dx)
++    # Gradients w.r.t. mean (via dx, dy)
++    # d(ellipse)/dx = 2*a*dx + 2*b*dy
++    # d(ellipse)/dy = 2*c*dy + 2*b*dx
++    dL_d_dx = dL_d_ellipse * (2.0 * a * dx + 2.0 * b * dy)
++    dL_d_dy = dL_d_ellipse * (2.0 * c * dy + 2.0 * b * dx)
+     
+-    # Gradient w.r.t opacity
+-    dL_dopacity = 1.0 / (ellipse_val + 1.0) * dL_dalpha # d(alpha)/d(w) = G
++    # Apply correction factor to covariance gradients
++    # The source applies correctionFactor to the gradients of the conic/covariance entries
++    # assuming the forward pass scaled the covariance.
++    # Note: The exact mapping from conic gradients to covariance gradients involves the inverse relationship.
++    # The source code directly updates dL_dconic2D with correctionFactor scaling.
++    dL_da *= correction_factor
++    dL_db *= correction_factor
++    dL_dc *= correction_factor
+     
+-    return dL_d_dx, dL_d_dy, dL_dcx, dL_dcy, dL_dcz, dL_dopacity
++    return {
++        'dL_da': dL_da,
++        'dL_db': dL_db,
++        'dL_dc': dL_dc,
++        'dL_d_dx': dL_d_dx,
++        'dL_d_dy': dL_d_dy
++    }
+ ```
+ 
++**Edge Cases and Pitfalls:**
++*   **Division by Zero:** The formula $1/(\text{ellipse}+1)$ is safe as long as $\text{ellipse} \geq 0$. The check `ellipse <= 0` handles the degenerate case where the pixel is exactly at the center or the conic is singular in a way that produces negative values due to precision errors.
++*   **Truncation:** The hard cutoff at `ellipse >= 9` limits the splat's influence. Pixels beyond this threshold receive no gradient, which may affect training stability for large splats if not handled carefully.
++*   **Correction Factor:** The value $1.38$ is specific to this implementation [S1]. Using a different value requires re-evaluation of the splat spread.
++
+ ## Operating characteristics
+-*   **Time Complexity:** Same as standard Gaussian splatting, $O(N)$ per pixel for $N$ splats, with a constant factor increase due to the division and square root operations in the IMQ function and gradient calculation.
+-*   **Memory Complexity:** $O(1)$ additional memory per splat for the `ellipse` and `G` temporary variables.
+-*   **Performance:** The method requires specific modifications to the CUDA rasterizer's forward and backward passes [S1]. The correction factor $1.38$ is empirically determined [S1].
+-*   **Strengths:** Provides a different decay profile that can better fit certain scene geometries or textures compared to Gaussian splats, potentially reducing artifacts in high-frequency details.
+-*   **Limitations:** The boundary check at $\text{ellipse} \ge 9$ limits the support of the splat, which may cause aliasing if not handled by the supersampling or rasterization strategy. The inverse multiquadric function has heavier tails than a Gaussian, but the truncation mitigates this.
++*   **Time Complexity:** Same as standard Gaussian splatting, $O(N \cdot K)$ where $N$ is the number of Gaussians and $K$ is the number of pixels per splat. The IMQ evaluation is slightly more expensive than Gaussian due to the division and lack of exponential optimization, but the boundary check `ellipse >= 9` may reduce the average number of pixels processed per splat.
++*   **Memory Complexity:** No additional memory overhead compared to standard 3DGS, as it uses the same data structures.
++*   **Strengths:** Provides a different decay profile that may better fit certain scene geometries or textures compared to the Gaussian kernel.
++*   **Limitations:** The hard truncation at `ellipse = 9` may introduce artifacts if the splat is large. The correction factor $1.38$ is a hyperparameter that may need tuning for different scenes.
++*   **When to use:** When the Gaussian kernel's decay is too slow or too fast for the specific visual characteristics of the scene, or when experimenting with alternative radial basis functions for differentiable rendering.
+ 
+ ## Background
+-Inverse Multiquadric Splatting was introduced in the context of generalizing splatting with decaying anisotropic radial basis functions. It is part of the DARB-Splatting framework, which explores various RBFs for 3D Gaussian Splatting. The method modifies the standard Gaussian rasterizer to support the IMQ function, including the necessary gradient updates for training [S1].
++Inverse Multiquadric Splatting was introduced in the context of generalizing splatting with decaying anisotropic radial basis functions. It is presented in the paper "DARB-Splatting: Generalizing Splatting with Decaying Anisotropic Radial Basis Functions" [S1]. The method modifies the forward and backward propagation of the CUDA rasterizer to support the IMQ function as an alternative to the Gaussian kernel.
+ 
+ ## Sources

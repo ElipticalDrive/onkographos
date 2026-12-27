@@ -1,0 +1,1618 @@
+Performance of the low-rank tensor-train SVD (TT-SVD)
+for large dense tensors on modern multi-core CPUs
+arXiv:2102.00104v3 [math.NA] 2 Mar 2022
+Melven Röhrig-Zöllner
+Jonas Thies
+Achim Basermann
+March 3, 2022
+Abstract
+There are several factorizations of multi-dimensional tensors into lower-dimensional components, known as ‘tensor networks’. We consider the popular ‘tensor-train’ (TT) format
+and ask: How efficiently can we compute a low-rank approximation from a full tensor on
+current multi-core CPUs? Compared to sparse and dense linear algebra, kernel libraries for
+multi-linear algebra are rare and typically not as well optimized. Linear algebra libraries like
+BLAS and LAPACK may provide the required operations in principle, but often at the cost
+of additional data movements for rearranging memory layouts. Furthermore, these libraries
+are typically optimized for the compute-bound case (e.g. square matrix operations) whereas
+low-rank tensor decompositions lead to memory bandwidth limited operations. We propose
+a ‘tensor-train singular value decomposition’ (TT-SVD) algorithm based on two building
+blocks: a ‘Q-less tall-skinny QR’ factorization, and a fused tall-skinny matrix-matrix multiplication and reshape operation. We analyze the performance of the resulting TT-SVD
+algorithm using the Roofline performance model. In addition, we present performance results for different algorithmic variants for shared-memory as well as distributed-memory
+architectures. Our experiments show that commonly used TT-SVD implementations suffer
+severe performance penalties. We conclude that a dedicated library for tensor factorization
+kernels would benefit the community: Computing a low-rank approximation can be as cheap
+as reading the data twice from main memory. As a consequence, an implementation that
+achieves realistic performance will move the limit at which one has to resort to randomized
+methods that only process part of the data.
+1
+1
+Introduction
+The tensor-train (TT) decomposition is a particular form of a tensor network representation of a
+high-dimensional tensor in which the 3D ‘core tensors’ are aligned in a 1D format and connected
+by a contraction with their direct neighbors only to represent (or approximate) a d-dimensional
+tensor. It was introduced as such by Oseledets [32, 34]), but in fact has been known to (and
+used by) computational physicists under the name of Matrix Product States (MPS) since the
+1980s [1, 2]; see also [41] for a more recent reference. Closely related is the Density Matrix
+Renormalization Group (DMRG) algorithm [42], an optimization method that operates on the
+space of MPS. An overview on numerical algorithms based on low-rank tensor approximations
+can be found in [19]. Recent research also focuses on applications of tensor-trains in data science,
+see e.g. [9, 10, 26, 28] for a few examples. The performance of common arithmetic operations in
+tensor-train format (such as additions and scalar products) are discussed in [12].
+One can construct an approximate TT-decomposition of high-dimensional data X ∈ Rn1 ×n2 ×···×nd
+using a high order singular value decomposition. An algorithm for this, called TT-SVD, is presented in [33]. Given X and a maximum ‘bond dimension’ rmax , it successively determines
+the core tensors T (j) ∈ Rrj−1 ×nj ×rj , j = 1 . . . d, such that r0 = rd = 1, rj ≤ rmax , the rows
+or columns of some matricization of all but one T (j) are orthonormal, and the approximation
+error (difference between the tensor-train formed by the T (j) and the original data tensor X)
+is minimized (up to a constant factor) in the Frobenius norm on the manifold of rank-rmax
+tensor-trains [33]. Definitions of some of these concepts are obviously needed, and will be given
+in Section 2.
+The aim of this paper is to develop an efficient formulation and implementation of this
+algorithm for modern multi-core CPUs. We focus on situations where the data is large and
+dense, but it is feasible to process the complete data set for which a low-rank representation is
+sought (i.e., to read the data O(1) times). In contrast, randomized (sampling) algorithms only
+access part of the data and can be used if the data set is too large [27, 29]. For the deterministic
+case, error bounds and asymptotic complexity estimates (for the size of the result) exist but
+differ slightly depending on the desired tensor format, see [19] and the references therein. One
+usually seeks an approximation with a specific accuracy (in terms of maximal size of the resulting
+approximation or a tolerance, or both). However, common implementations often provide suboptimal performance for this case as they do not take into account that the computation is
+limited by data transfers on current computers (see Section 5). We investigate the TT-SVD
+because this is a simple and popular choice, but the ideas can be transferred to other tree tensor
+networks (see e.g. [18]) as the algorithmic building blocks are similar. An important ingredient
+in our implementation is a Q-less ‘tall and skinny QR’ (TSQR, see [13]) variant that is described
+in detail in Section 3.2. The idea to avoid computing and storing the large matrix Q of a QR
+decomposition was already exploited for e.g. sparse matrix decompositions and tensor calculus
+in [6, 16].
+Our contribution is twofold. First, based on the example of the TT-SVD algorithm we
+show that low-rank tensor approximation is a memory-bound problem in high dimensions (in
+contrast to the SVD in two dimensions for square matrices). Second, we discuss how the TT-SVD
+algorithm can be implemented efficiently on current hardware. In order to underline our findings,
+we present performance results for the required building blocks and for different TT-SVD variants
+and implementations on a small CPU cluster.
+The remainder of this paper is organized as follows. In Section 2, we introduce the basic concepts and notation for tensor networks and performance engineering that we will use to describe
+our algorithms and implementation. In Section 3 we describe the TT-SVD algorithm with focus
+on our tailored Q-less TSQR variant. In Section 4 we present a performance model for the two
+2
+key components of TT-SVD (Q-less TSQR and a ‘tall and skinny’ matrix-matrix multiplication),
+as well as the overall algorithm. Numerical experiments comparing actual implementations of
+TT-SVD (including our own optimized version) against the performance model can be found in
+Section 5, and the paper closes with a summary of our findings in Section 6.
+2
+Background and notation
+2.1
+Tensor notation and operations
+Classical linear algebra considers matrices and vectors (n × 1 matrices) and provides a notation
+for operations between them based on matrix-matrix products and matrix transpositions. We
+make use of this common notation where possible. In this paper, a dense d-dimensional array
+or tensor is denoted by X ∈ Rn1 ×···×nd . We can combine and split dimensions through reshape
+operations, e.g.:
+Y = reshape X, n1
+X = reshape Y, n1
+n̄
+n1 nd
+...
+nd
+nd
+
+
+∈ Rn1 × n̄/(n1 nd ) × nd ,
+with n̄ :=
+.
+d
+Y
+ni ,
+i=1
+This assumes that the dimensions of a tensor are ordered and provides a notation for unfolding a
+d-dimensional tensor into a lower-dimensional tensor, respectively into a matrix (matricization),
+and folding it back into a d-dimensional tensor. It only allows us to combine neighboring dimensions, which is sufficient for all cases in this paper. In practice, many tensor algorithms can
+be written as series of matrix-operations of different matricizations of tensors, but more general
+reshape operations can often be implemented without overhead by just reinterpreting the data
+in memory.
+2.1.1
+Matrix decompositions
+In two dimensions, the singular value decomposition defines the (unique) decomposition of a
+rectangular matrix M ∈ Rn1 ×n2 ,
+M = U ΣV T
+Mi1 ,i2 =
+⇔
+r
+X
+Ui1 ,j σj Vi2 ,j
+(1)
+j=1
+into the orthonormal matrices of left and right singular vectors U ∈ Rn1 ×r , U T U = I and
+V ∈ Rn2 ×r , V T V = I and a diagonal Σ = diag(σ1 , . . . , σr ) with singular values σ1 ≥ σ2 ≥ · · · ≥
+σr > 0. The decomposistion is unique if σ1 > σ2 > · · · > σr > 0. The rank of the matrix is
+defined as r = card({σj > 0}) ≤ min(n1 , n2 ).
+In the steps of the TT-SVD algorithm, we also use the QR decomposition
+M = QR,
+(2)
+with an orthonormal matrix Q ∈ Rn1 ×n2 , QT Q = I and an upper triangular matrix R ∈ Rn2 ×n2
+and n1 ≥ n2 .
+3
+2.1.2
+Tensor-train decomposition
+The tensor-train (TT) decomposition introduced in [33] generalizes the idea of the SVD to d
+dimensions:
+Xi1 ,i2 ,...,id =
+r2
+r1 X
+X
+j1 =1 j2 =1
+rd−1
+···
+X
+jd−1 =1
+(1)
+(2)
+(d)
+T1,i1 ,j1 Tj1 ,i2 ,j2 · · · Tjd−1 ,id ,1 .
+(3)
+Here, the three-dimensional tensors T (j) are called ‘core tensors’ of the decomposition and
+r1 , . . . , rd−1 the ranks. In contrast to the SVD, the TT decomposition is not unique but a
+best-approximation with given maximal rank rmax ≥ rj exists and the TT-SVD algorithm in
+Section 3.1 calculates a quasi-optimal solution. For a detailed discussion, we refer to [33].
+2.2
+Performance characteristics on current hardware
+Supercomputers consist of a set of compute nodes that are connected by a network (see e.g. [21]).
+For the performance modeling, we concentrate on the node-level performance of the required
+algorithmic building blocks. However, we also show results with a distributed memory variant
+of the TT-SVD algorithm that allows scaling beyond a single node. Our algorithmic choices and
+performance optimizations are motivated by hardware characteristics of multi-core processors,
+which we therefore briefly introduce.
+Each compute node has one or several multi-core CPU sockets with dedicated memory. The
+CPU cores can access the memory of the complete node but accesses to the dedicated memory
+of the socket are faster (ccNUMA architecture). To reduce the complexity of the shared memory
+parallelization, we use OpenMP for parallelizing over the cores of one socket, and MPI for
+communicating between sockets and nodes.
+An important aspect of multi-core optimization is the increasing gap between the memory
+bandwidth and the floating point performance. To alleviate this problem, multiple levels of
+caches are used, where the larger and slower levels are shared between multiple cores. Efficient
+algorithms need to exploit spatial and temporal locality (accessing memory addresses close to
+each other and accessing the same memory address multiple times). In addition, the floating
+point performance increased due to specialized wider SIMD units as well as optimized out-oforder execution of pipelined instructions. So algorithms can only achieve high performance if
+they contain many independent instructions for contiguous chunks of data (e.g. no data dependencies/conditional branches).
+The actual run-time of a program on a specific hardware may be determined by many factors.
+Therefore, it is helpful to model the performance based on a few simple characteristics that are
+anticipated to be potential bottlenecks. For our numerical application, we use the Roofline
+performance model [43], which considers two limiting factors. The algorithm is either computebound (limited by the floating point rate) or bandwidth-bound (limited by data transfers). The
+upper bound for the performance is thus given by
+PRoofline = min (Pmax , Ic bs ) .
+(4)
+Here Pmax and bs characterize the hardware: Pmax denotes the applicable peak performance.
+That is, the maximal performance possible when executing the required floating point operations.
+bs is the obtainable bandwidth on the slowest data path (e.g. from the cache or memory that is
+large enough to contain all data). The bandwidth depends on the access pattern, so we need to
+measure it with a micro-benchmark that reflects the access pattern of the algorithm, see Table 1.
+The algorithm is characterized by its compute intensity Ic , which specifies the number of floating
+4
+benchmark
+measurement
+memory bandwidth (pure load)
+memory bandwidth (copy)
+memory bandwidth (stream [30])
+memory bandwidth (pure store)
+double precision performance (AVX512 FMA)
+93 GByte/s
+70 GByte/s
+73 GByte/s
+45 GByte/s
+1009 GFlop/s
+Table 1: Hardware characteristics of a 14-core Intel Xeon Scalable Processor Skylake Gold
+6132. The data was measured using likwid-bench [39] (version 5.0.1) on a single socket of a
+4-socket node. All memory benchmarks use non-temporal stores and AVX512 and an array size
+of 1 GByte. For this system, the load bandwidth is approximately twice the store bandwidth.
+point operations per transferred byte. Of course, the Roofline model is a simplification: in
+particular, it assumes that data transfers and calculations overlap, which is not realistic if the
+compute intensity is close to Pmax /bs . However, the model provides insight into the behavior
+of the algorithm, and it allows us to assess if a specific implementation achieves a reasonable
+fraction of the possible performance.
+To analyze an algorithm in this paper, we usually first estimate the compute intensity Ic and
+decide whether the algorithm is compute-bound or memory-bound (limited by main memory
+bandwidth) on the given hardware.
+Ic ≈
+nflops
+Vread+write
+.
+(5)
+Then, we calculate the ideal run-time tmin from the number of floating point operations nflops ,
+respectively from the main memory data transfer volume Vread+write :
+( n
+flops
+if Ic > Pmax
+(compute-bound)
+Pmax
+bs
+tmin =
+(6)
+Vread+write
+Pmax
+if
+I
+<
+(memory-bound)
+c
+bs
+bs
+The quotient Pmax
+bs is called machine intensity.
+Many supercomputers nowadays also feature accelerator hardware such as GPUs. We decided
+not to exploit GPUs in this paper because the TT-SVD accesses the complete data, which
+typically does not fit into the high bandwidth memory of the device. The slowest data path then
+is the PCI/e bus, which would make even the most optimized GPU implementation slower than
+our CPU code.
+3
+Numerical algorithms and required building blocks
+In this section we discuss different variants of the TT-SVD algorithm from [33]. We focus on
+algorithmic choices required for an efficient implementation on current hardware that retain
+numerical accuracy and robustness. As an important building block, we present a Q-less rankpreserving QR implementation for tall-skinny matrices (Q-less TSQR) based on [14].
+3.1
+TT-SVD
+Based on the original TT format [33], several other formats have been suggested, such as the QTT
+format (see e.g. [25] and the references therein), and the QTT-Tucker format [15]. These formats
+5
+have interesting numerical properties, however, the required operations for calculating a highorder SVD from dense data in these formats are similar. For simplicity, we describe the algorithm
+for the TT format, although it is important that the individual dimensions are as small as possible
+(e.g. two as in the QTT format) to obtain high performance. For other hierarchical formats such
+as the H-Tucker format (see e.g. [18]), the rank is defined differently, so the complexity analysis of
+the algorithm is specific to the (Q)TT format. The algorithmic principles and required building
+blocks still remain similar for high-order decomposition algorithms for other tree tensor network
+formats.
+3.1.1
+Original TT-SVD algorithm
+We first show how the original TT-SVD algorithm from [33] can be implemented, see Alg. 1 For
+ease of notation, we start with dimension nd (right-most core tensor in the TT-format). The idea
+Algorithm 1 TT-SVD
+Input: X ∈ Rn1 ×···×nd , max. TT-rank rmax ≥ 1, tolerance ǫ
+P
+(d)
+(2)
+(1)
+Output: TT decomposition
+j1 ,...,jd−1 T1,i1 ,j1 Tj1 ,i2 ,j2 · · · Tjd−1 ,id ,1 = X̃i1 ,...,id with kX −
+(i)
+X̃kF ≤ ǫkXkF if rmax ≥ rδ
+(truncation parameter)
+1: δ ← √ ǫ kXkF
+d−1
+2: W ← X
+(temporary tensor)
+Qd
+3: n̄ ←
+(total size of W )
+i=1 ni
+4: rd ← 1
+5: for i = d, . . . , 2 do
+
+6:
+W ← reshape W, nin̄ri ni ri )
+7:
+Calculate SVD: U ΣV T = W with Σ = diag(σ1 , . . . , σni ri )
+
+(i)
+(i)
+2
+2
+8:
+Choose rank ri−1 = min(rmax , rδ ), rδ = min j : σj+1
++ σj+2
++ · · · ≤ δ2
+
+9:
+T (i) ← reshape (V:,1:ri−1 )T , ri−1 ni ri
+i−1
+(new total size of W )
+10:
+n̄ ← n̄r
+ni ri
+11:
+W ← U:,1:ri−1 diag(σ1 , . . . , σri−1 )
+12: end for
+
+13: T (1) ← reshape W, 1 n1 r1
+of the algorithm is as follows: Each core tensor is built subsequently from the singular vectors
+of a truncated SVD of a matricization (first (i − 1) times last (d − i + 1) dimensions) of the
+input/intermediate tensor. In addition, the truncated directions are also removed from the input
+tensor for subsequent steps. If rmax is big enough, the decomposition approximates the input
+tensor up to the desired accuracy ǫ. Otherwise, it is less accurate (an a posteriori error bound
+can be calculated from the truncated singular values of each iteration). The costly operations in
+this algorithm are computing the SVD in line 7, and evaluating the reduced matrix W for the
+next iteration in line 10. And, depending on the implementation, the reshape operation in line 6
+might require copying or reordering the data in memory. In this algorithm, the total size n̄ of
+≤ 1. And W is reshaped to very tall
+the work matrix W is reduced in each step by a factor rni−1
+i ri
+and skinny matrices in line 6 except for the last iterations, where W is much smaller due to the
+reduction in size n̄ in each step. Therefore, it is advisable to apply the QR trick for calculating
+the SVD:
+W = U ΣV T
+⇔
+W = QR, R = Ū ΣV T with U = QŪ .
+6
+(7)
+This idea has been discussed in the literature in similar settings, see e.g. [11], but we can exploit
+some specific details here.
+One can also start the iteration in the middle
+√ of√the tensor-train by reshaping W into an
+(almost) square matrix of size approximately n̄ × n̄ and splitting it with an SVD into two
+independent iterations for a left and a right part. This approach is not advisable because it
+1
+3
+requires O(n̄ 2 ) floating-point operations in contrast to O(n̄1+ d ) operations for algorithms that
+start at the boundaries of the tensor-train (see Section 4.2).
+3.1.2
+Optimized TT-SVD algorithm using TSQR
+Alg. 2 is based on the original TT-SVD (Alg. 1) but avoids some unnecessary computations and
+data transfers. It has the same numerical properties as Alg. 1 if all required matrix operations
+are performed accurately: QR and SVD decompositions and multiplications with orthogonal
+matrices. In the following, we discuss the three main differences between Alg. 1 and Alg. 2:
+Algorithm 2 Optimized TSQR TT-SVD
+Input: X ∈ Rn1 ×···×nd stored in suitable memory layout, max. TT-rank rmax ≥ 1, tolerance ǫ
+P
+(d)
+(2)
+(1)
+Output: TT decomposition j1 ,...,jd−1 T1,i1 ,j1 Tj1 ,i2 ,j2 · · · Tjd−1 ,id ,1 = X̃i1 ,...,id
+Qd
+1: n̄ ←
+i=1 ni
+2: rd ← 1
+
+n̄
+(only creates a view of X)
+3: W (d) ← reshape X, nd nd
+4: for i = d, . . . , 2 do
+5:
+Calculate R from the QR decomposition: QR = W (i)
+6:
+Calculate small SVD: Ū ΣV T = R with Σ = diag(σ1 , . . . , σni ri )
+ǫ
+kΣkF
+7:
+In the first iteration: δ ← √d−1
+
+(i)
+(i)
+2
+2
+8:
+Choose rank ri−1 = min(rmax , rδ ), rδ = min j : σj+1
++ σj+2
++ · · · ≤ δ2
+
+9:
+T (i) ← reshape (V:,1:ri−1 )T , ri−1 ni ri
+i−1
+10:
+n̄ ← n̄r
+ni ri
+
+
+
+11:
+W (i−1) ← reshape W (i) V:,1:ri−1 , ni−1n̄ri−1 ni−1 ri−1
+12: end for
+
+13: T (1) ← reshape W (1) , 1 n1 r1
+First, an obvious optimization is to calculate the truncation parameter δ from Σ in the first
+iteration (line 7 in Alg. 2). This avoids calculating the norm of the input in (line 1 of Alg. 1).
+Second, using the QR trick (7), we replace the large SVD by a QR decomposition followed
+by a smaller SVD of the triangular factor R (line 5-6). In addition, we can use the matrix
+of right singular vectors V to calculate the work matrix W (i−1) for the next iteration (line 11
+in both algorithms). This has the benefit that we never need the orthogonal factor Q of the
+QR decomposition which can be exploited in the implementation (see Section 3.2). Third, we
+minimize data transfers that would be required for reshaping with appropriate padding of the
+data to avoid cache thrashing. So in line 11, we directly store W (i−1) in the desired memory
+layout for the next iteration. This replaces the additional reshape operation in line 6 of Alg. 1.
+We assume further that the input tensor X already has a suitable memory layout such that we do
+not need to copy the data for the first iteration (line 3). The costly operations in this algorithm
+are the tall-skinny Q-less QR decomposition (line 5) and the tall-skinny matrix-matrix product
+fused with a reshape operation (line 11).
+7
+Memory layout The chosen memory layout has a significant effect on the performance. A
+particular problem is cache thrashing (see e.g. [21]). An example for this is shown in Section 5 in
+Fig. 4 (b). This effect occurs for data accesses with strides that are multiples of 2k , k ∈ N with
+e.g. k > 6. This easily happens in the TT-SVD algorithm if the individual dimensions ni are
+multiples of 2, for example when storing W (i) in a column-major layout. To avoid this problem,
+one can use padding: that means filling-in a few zero entries such that the stride is not close to a
+multiple of 2k (in our implementation padding is performed for all matrices such as W (i) to obtain
+strides of the form 26 (2l + 1), l ∈ N). In addition, the required matrix operations in the TTSVD algorithm are memory-bound in many cases (see Section 4 for a detailed discussion). That
+means that data locality in these operations plays a crucial role. On older multi-core CPUs, a
+row-major memory layout in operations with tall-skinny matrices operations is favorable, see e.g.
+the comparison in [37]. On newer CPUs (Intel Skylake and newer), there is no such performance
+penalty for using a column-major memory layout (observation of the authors). Therefore, we
+employ a column-major memory layout for all matrices in Alg. 2. And the leading dimensions
+of the input tensor X are stored contiguously (Fortran ordering). As indicated above, we thus
+assume that the stride of the last dimension includes appropriate padding.
+3.1.3
+Algorithmic variants
+In the following, we discuss some interesting algorithmic variations of the TSQR TT-SVD algorithm.
+Thick-bounds variant If the dimensions ni in the first iterations of Alg. 2 are small, the
+required tall-skinny matrix operations become strongly memory-bound. We can increase the
+compute intensity by combining the right-most dimensions of the input tensor as shown in
+Alg. 3. This approach allows a more efficient of the compute resources: We suggest a heuristic
+Algorithm 3 Thick-bounds TT-SVD
+Input: X ∈ Rn1 ×···×nd , min. dimension mmin , min. reduction factor f1min,
+estimated TT ranks r̃i
+(or simply use r̃i = rmax )
+Output: TT decomposition T (1) , . . . , T (d)
+1: Choose #dimensions k to combine:
+Q
+minimal k ∈ {1, . . . , d} with m ≥ max(mmin , f1min r̃k−1 ), m := di=d−k+1 ni
+
+2: W ← reshape X, n1 · · · nd−k m
+3: T (1) , . . . , T (d−k) , T̄ (d−k+1) ← TT-SVD(W )
+4: Recover T (d−k+1) , . . . , T (d) from the TT-SVD of T̄ (d−k+1)
+(line 1) based on estimated TT ranks, on a minimal combined boundary dimension (mmin ) and
+on a minimal estimated reduction of the work array size in the first TT-SVD iteration (f1min ).
+One can choose mmin such that the compute intensity of the first TSQR step is close to the
+machine intensity. The reduction factor is discussed in Section 4.2. The TT cores corresponding
+to the combined dimensions can be cheaply calculated afterwards (line 4).
+Two-sided variant The matrix operations in Alg. 2 become more costly for increasing TTranks. And usually, the ranks are smaller near the left and right boundaries of the tensor-train.
+So we can alternatingly calculate TT cores on the left and on the right as depicted in Alg. 4. The
+core idea here is to reduce the size of the work array in each iteration with lower computational
+costs. The algorithm includes additional memory operations (line 9 and 14) to reorder data.
+8
+Algorithm 4 Two-sided TSQR TT-SVD
+Input: X ∈ Rn1 ×···×nd
+Output: TT decomposition T (1)
+, . . . , T (d)
+n̄
+(d)
+(with the total size n̄)
+1: W
+← reshape X, nd nd
+2: for i = d, 1, d − 1, 2, d − 2, 3, . . . do
+3:
+Calculate R from the QR decomposition: QR = W (i)
+4:
+Calculate small SVD: Ū ΣV T = R
+5:
+if i < d/2 then
+6:
+Get the new rank ri from truncating the
+(left case)
+ SVD.
+7:
+T (i) ← reshape (V:,1:ri ), ri−1 ni ri
+8:
+W̄ (i) ← W (i) V:,1:ri
+9:
+Reshape and transpose W̄ (i) to get W (d−i) for the next iteration.
+10:
+else
+(right case)
+11:
+Get the new rank ri−1 from truncating the
+SVD.
+12:
+T (i) ← reshape (V:,1:ri−1 )T , ri−1 ni ri
+13:
+W̄ (i) ← W (i) V:,1:ri−1
+14:
+Transpose and reshape W̄ (i) to get W (d−i+1) for the next iteration.
+15:
+end if
+16: end for
+17: if d is even then
+
+18:
+T (d/2) ← reshape W (d/2) , rd/2−1 nd/2 rd/2
+19: else
+
+20:
+T ((d+1)/2) ← reshape (W ((d+1)/2) )T , r(d−1)/2 n(d+1)/2 r(d+1)/2
+21: end if
+9
+These can be avoided by directly calculating the QR decomposition of the transposed work
+matrix ((W (i) )T ). However, our TSQR implementation requires a specific memory layout which
+makes the additional reordering necessary. It is also difficult to fuse the reordering with the
+preceding tall-skinny matrix multiplication efficiently due to complex index calculations. So
+Alg. 4 illustrates our slightly sub-optimal implementation. As the ideas of the thick-bounds
+variant and the two-sided variant are independent from each other, we can combine them. In
+our numerical experiments, we thus directly show timings for a two-sided algorithm with thickbounds.
+Distributed TSQR TT-SVD We can extend Alg. 2 to the case where the input tensor is
+distributed onto multiple compute nodes. For simplicity, we assume that the tensor is distributed
+along the first k dimensions and that the number of processes matches the total size of those
+dimensions. This is sketched in Alg. 5. The only change required for the distributed case
+Algorithm 5 Distributed TSQR TT-SVD
+Input: X ∈ Rn1 ×···×nd distributed along
+Qk the first k dimensions n1 × · · · × nk , k ≪ d onto m
+processes j = 1, . . . , m with m = i=1 ni
+Output: TT decomposition T (1) , . . . , T (d) (duplicated on all processes)
+1: Read local part: W (j) ← Xi(j) ,...,i(j) ,:,...,: on process j
+1
+k
+2: V (j) , T (k+1) , . . . , T (d) ← TSQR-TT-SVD(W
+ )
+V (1) · · · V (m) , n1
+(1)
+(k)
+4: Recover T
+,...,T
+from the TT-SVD of V
+3: Gather V ← reshape
+...
+nk−1
+nk rk
+(Alg. 2 with global QR)
+is that the tall-skinny QR decomposition in line 5 of Alg. 2 needs to perform an additional
+global reduction of the (local) triangular factors (see discussion in Section 3.2). All other costly
+operations of Alg. 2 are completely independent on all processes. The work for the small SVDs
+is duplicated on each process as well as the work for recovering the first few dimensions (line 4
+of Alg. 5). Of course, the assumption that the data is distributed along the first dimensions is
+quite restrictive. For other cases, we could first calculate the TT decomposition with reordered
+dimensions using this algorithm and in a post-processing step reorder the dimensions in the
+tensor-train by swapping dimensions through combining and splitting neighboring TT cores
+(still efficient if the TT representation is exponentially smaller than the input tensor). We can
+locally use the thick-bounds variant in the distributed TSQR TT-SVD. However, we cannot
+efficiently implement the two-sided variant in a distributed setting as the transpose operations
+would redistribute the data globally.
+3.2
+Rank-preserving Q-less TSQR algorithm
+In this section, we present our highly efficient rank-preserving tall-skinny QR decomposition
+based on the communication-avoiding QR factorization in [14]. The QR decomposition is rankpreserving in the following sense: It does not break down if the input matrix is rank-deficient,
+and the resulting triangular matrix R has the same (numerical) rank as the input matrix. For
+numerical robustness, we choose an implementation based on Householder reflections [23]. As
+we do not need the matrix Q in any form, its data is not even stored implicitly as in common LAPACK [3] routines to reduce the memory traffic. The core building block transforms
+a rectangular matrix with zero lower left triangle to upper triangular form by an orthogonal
+10
+transformation Q:
+ 
+M
+= QR̄,
+R
+with M ∈ Rnb ×m , R, R̄ ∈ Rm×m .
+(8)
+Here, nb denotes a block-size that is chosen as a multiple of the SIMD width such that the data
+fits into the CPU caches (e.g. M and R fit into L2, multiple Householder reflectors fit into L1 for
+internal blocking over columns). This building block is similar to the LAPACK routine dtpqrt2
+(for the special case that M is rectangular). Our implementation differs in the following three
+points: First, dtpqrt2 overwrites the input matrix M with the Householder reflection vectors.
+We do not modify M and store reflection vectors as long as they are needed in an internal buffer.
+Second, we assume a special memory layout and alignment of M and R; R is overwritten by R̄.
+In contrast, LAPACK routines cope with inputs of arbitrary strides and alignment. Third, our
+implementation is branch-less and uses fewer flops than the LAPACK reference implementation as
+discussed below. Based on this building block, we implement a hybrid-parallel (MPI+OpenMP)
+TSQR scheme. The TSQR algorithm is explained in detail in [14]. The main idea is that with
+the building block above, one can calculate triangular factors for blocks of the input matrix and
+combine them, e.g. for a flat tree reduction:
+ 
+  
+  
+
+
+M2
+Q1
+Q1 R1
+M1
+Q12 R12
+M 2  =  M 2  =  I
+R1  =
+= · · · = Q123 R123 .
+M3
+M3
+M3
+M3
+Each OpenMP thread performs a flat tree reduction (minimizing data transfers). The resulting
+triangular m × m matrices are combined on the master thread (negligible overhead if the number
+of rows of the input matrix on each thread is large). The results on multiple MPI processes are
+combined using an MPI_Allreduce operation with a commutative MPI user reduction. So the
+MPI library implementation decides about the actual reduction graph.
+Some details of our main TSQR building block are illustrated in Alg. 6. There are two
+Algorithm 6 Householder QR of a rectangular and a triangular matrix
+Input: M ∈ Rnb ×m , triangular R ∈ Rm×m , ǫF P > 0
+(ǫF P is the smallest positive normalized floating point number)
+Output: triangular R̄ ∈ Rm×m that satisfies (8)
+1: W1:nb ,: ← (M ; R)
+2: for j = 1, . . . , m do
+3:
+u ← Wj:nb +j,j
+(w := Wj:nb +j,j )
+√
+4:
+t ← kuk22 + ǫF P , α ← t + ǫF P
+(⇒ α2 = kwk22 + 2ǫF P )
+5:
+α ← (−1) · α if u1 > 0 else 1 · α
+(implemented without branches)
+√
+6:
+t ← t − αu1 , u1 ← u1 − α, β ← 1/ t
+(⇒ t = kwk22 + ǫF P − w√
+1 α)
+7:
+v ← βu
+(⇒ v = (w − αe1 )/ t)
+8:
+Wnb +1:nb +j,j ← (W1:j−1,j ; α)
+9:
+for k = j + 1, . . . , m do
+10:
+γ ← v T Wj:j+nb ,k
+11:
+Wj:j+nb ,k ← Wj:j+nb ,k − γv
+12:
+end for
+13: end for
+14: R̄ ← Wnb +1:nb +m,:
+numerical differences with respect to the LAPACK reference implementation: First, we calculate
+11
+√
+scaled Householder reflection vectors v with kvk2 = 2 to avoid some additional multiplications.
+Second, we add the term ǫF P in line 4 to prevent a break-down (division by zero in line 6). In
+contrast, the reference implementation (dlarfg) checks if kuk2 is equal to zero or almost zero
+and performs different (expensive) steps depending on that. So our implementation avoids a
+conditional branch at the cost of some numerical robustness. We emphasize that through adding
+ǫF P twice as in line 4, we obtain in exact arithmetic:
+kvk22 =
+kw − αe1 k22
+kwk22 − 2w1 α + α2
+2kwk22 − 2w1 α + 2ǫF P
+=
+=
+=2
+2
+t
+kwk2 + ǫF P − w1 α
+kwk22 + ǫF P − w1 α
+(9)
+In inexact arithmetic, this also holds approximately as long as 2kuk22 + ǫF P is in the range
+where the floating point arithmetic is accurate (no denormal numbers, e.g. 2kuk22 . 10308 and
+ǫF P ≈ 10−308 for double precision). So I −vv T is a valid Householder reflection even for kuk2 ≈ 0.
+The actual implementation looks more complicated as it uses a recursive blocking of columns:
+On each recursion level, it splits the matrix into a left block and a right block and first processes
+the left block, then applies reflections to the right block and proceeds with the right block. This
+is numerically equivalent to the algorithm shown here as it only reorders the loop iterations. In
+addition, we avoid the copy in line 1 by just pointing to the actual data. The conditional sign
+flip in line 5 is compiled to floating point instructions (masked blending). Moreover, the vector
+operations in all iterations use vectors of the same length (nb + 1) which facilitates the SIMD
+parallelization.
+4
+Performance analysis
+In this section we first analyze the performance of the building blocks and then model the runtime of the complete TT-SVD algorithm. We assume that the dense input tensor is stored in
+main memory. If we read the input data from disc, the same principles apply but the gap between
+the bandwidth and the floating point performance is even larger.
+4.1
+Building blocks
+The main building blocks in Alg. 2 are tall-skinny QR decompositions and matrix-matrix multiplications that we discuss in the following.
+4.1.1
+Q-less TSQR algorithm
+For X ∈ Rn×m with n ≫ m, the TSQR algorithm described in Section 3.2 calculates the
+triangular matrix R ∈ Rm×m of the QR decomposition of X. A cache-friendly implementation
+only reads X once from main memory (Vread = 8nm bytes for double precision). Thus, a pure
+load benchmark shows the upper bound for the possible bandwidth bs = bload . We estimate
+the required floating point operations of the Householder QR reduction by considering lines 4,
+Pm
+dot products and
+7, 10 and 11 in Alg. 6. We can simplify this to k=1 (m − k + 1) = m(m+1)
+2
+scaled vector additions (axpy) of length nb + 1. This results in m(m + 1)(nb + 1) FMA (fused
+multiply-add) instructions, respectively 2m(m + 1)(nb + 1) floating point operations. We need
+to perform n/nb such reduction steps assuming a flat TSQR reduction scheme. In practice, we
+perform some additional reduction steps with a different block size nb depending on the number
+12
+of OpenMP threads and MPI processes, but these are negligible for large n. Overall, we obtain:
+
+
+n
+1
+nflops ≈
+2nm2 ,
+(10)
+(2m(m + 1)(nb + 1)) ≈ 1 +
+nb
+nb
+
+
+1 m
+nflops
+≈ 1+
+.
+(11)
+⇒
+Ic =
+Vread
+nb 4
+The compute intensity shows that the algorithm is memory-bound for m up to ∼ 50 (assuming
+nb ≫ 1) on the considered hardware (see Table 1).
+4.1.2
+Tall-skinny matrix-matrix multiplication (TSMM)
+For matrices X ∈ Rn×m , M ∈ Rm×k and Y ∈ Rn̂×m̂ with n ≫ m and n̂m̂ = nk, the fused
+kernel for a tall-skinny matrix-matrix multiplication and a reshape operation calculates:
+
+Y ← reshape XM, n̂ m̂ .
+The reshape operation just modifies the memory layout of the result and has no influence on the
+performance. The matrix-matrix multiplication requires 2nmk floating point operations and can
+exploit modern FMA (fused multiply-add) instructions. The operation reads X (8nm bytes for
+double precision) and writes Y (8nk bytes) using non-temporal stores. The ratio of read to write
+volume is defined by m/k. In our experiments, we usually have m/k ≈ 2, so we approximate
+the limiting bandwidth with a STREAM benchmark: bs = bSTREAM . The resulting double
+m
+mk
+≈ 12
+for m/k ≈ 2. So on the considered hardware,
+precision compute intensity is Ic = 4(m+k)
+this operation is memory-bound for m up to ∼ 150 (see Table 1).
+4.2
+Complete TT-SVD algorithm
+We only analyze the optimized TSQR TT-SVD algorithm depicted in Alg. 2. The analysis
+includes the idea of the thick-bounds variant in order to adjust algorithmic parameters.
+We first consider the case that the number of columns m in the required building blocks is
+small enough such that they operate in the memory-bound regime (small rmax and small ni ). For
+this case, we can estimate a lower bound for the run-time by considering the data transfers in the
+main building blocks: One TSQR TT-SVD iteration first reads the work matrix (TSQR) and then
+reads it again and writes a reduced work matrix (TSMM). So for each iteration j = 1, . . . , d − 1,
+we obtain the data volume: Vread+write = 2n̄ + fj n̄. Here, n̄ denotes the total size of the input
+with i = d − j + 1 in Alg. 2).
+data of that iteration and fj ∈ (0, 1] a reduction factor (fj = rni−1
+i ri
+This is the lowest data transfer volume possible for one step in the TT-SVD algorithm if we
+assume that we need to consider all input data before we can compress it (global truncated SVD
+or QR decomposition). Local transformations are possible by e.g. calculating truncated SVDs
+of blocks of the input matrix that fit into the cache and combining them later. Such a local
+approach could at best improve the performance by roughly a factor of two as it would only
+read the data once instead of twice. However, this reduces the accuracy of the approximation
+(combining multiple local approximations instead of one global approximation for each step). For
+the complete TSQR TT-SVD algorithm, we sum up the data transfers of all iterations:
+V̄read+write = 2n̄(1 + f1 + f1 f2 + . . . ) + n̄(f1 + f1 f2 + . . . ) .
+2n̄
+f¯n̄
++
+,
+¯
+1−f
+1 − f¯
+(12)
+with 1 > f¯ ≥ fj and the total size of the input tensor n̄. To optimize data transfers, we thus
+need a significant reduction f1 ≪ 1 of the size of the work matrix in the first step. This is exactly
+13
+the idea of the thick-bounds variant discussed in Section 3.1.3. Overall, this indicates that small
+reduction factors fj would be beneficial. However, by combining dimensions to reduce fj in the
+steps of the algorithm, the compute intensity increases and at some point the building blocks
+become compute-bound. For a rank-1 approximation, we can choose a small reduction factor
+(e.g. f¯ = 1/16 in our implementation) and for larger maximal rank, we use the choice f¯ = 1/2.
+This results in overall transfer volumes of:
+(
+1
+,
+2.2n̄ for f¯ = 16
+V̄read+write .
+.
+(13)
+1
+5.0n̄ for f¯ = 2 .
+So for strongly memory-bound cases (small rmax and ni ), we expect a run-time in the order of
+the time required for copying the input tensor X (in memory).
+In contrast, for larger ranks, the problem becomes compute-bound. The building blocks need
+approximately 2nm2 (TSQR), respectively 2nmk (TSMM) floating point operations for an input
+matrix of size n × m, respectively the multiplication
+of an n × m with an m × k matrix. In
+Qj−1
+iteration j, we have dimensions nm = n̄ l=1 fj , m = k/fj and k = ri−1 . So for the complete
+algorithm, we obtain with fj ≈ f¯ and fj ≤ rmax :
+
+
+
+
+1
+1 + f2
+2
+1 + f1
++ f1 rd−2
++ . . . . 2n̄rmax ¯ +
+nflops ≈ 2n̄ rd−1
+.
+(14)
+f1
+f2
+f
+1 − f¯
+This shows that combining more dimensions to reduce f1 in the first step increases the work.
+The optimal reduction factor to minimize the number of operations is roughly f¯ ≈ 0.4. With
+the choices for f¯ from above, we obtain:
+(
+1
+,
+36n̄rmax for f¯ = 16
+(15)
+nflops .
+1
+¯
+12n̄rmax for f = 2 .
+This approximation neglects the operations of the small SVD
+Q calculations of the triangular factors. So it is only valid for higher dimensions, e.g. for n̄ := ni ≫ (max ni )3 . For the computebound case, we expect roughly a linear increase in run-time for increasing values of rmax given
+fixed dimensions and a fixed reduction factor f¯ (this requires combining more dimensions). For
+large dimensions ni the reduction factors become very small (fj ∼ 1/ni without splitting dimensions) and thus the computational complexity increases. In our implementation (see Alg. 3), we
+only combine dimensions at the boundary, so we can only influence the first reduction factor f1 .
+5
+Numerical experiments
+In this section, we first discuss the performance of the building blocks and then consider different
+variants and implementations of the complete TT-SVD algorithm. We perform all measurements
+on a small CPU cluster, see Table 1 for information on the hardware. For most of the experiments,
+we only use a single CPU socket to avoid NUMA effects (accessing memory from another CPU
+socket). We implemented all required algorithms in a templated C++ library [36] based on
+MPI, OpenMP and CPU SIMD intrinsics. The library includes scripts for all experiments.
+Comparisons of building blocks with the Intel® Math Kernel Library (MKL) are written in
+python using numpy. We set up comparisons with other software very carefully: In particular,
+we ran benchmarks multiple times and ignored the first runs to avoid measuring initialization
+overhead. Furthermore, we checked that a high fraction of the computing time is spent in
+appropriate building blocks (like MKL functions) and not in some (python) layer above (using
+the linux tool perf). All calculations use double precision. The input data in all experiments is
+uniformly random and we prescribe the dimensions, respectively tensor-train ranks.
+14
+1000
+90
+memory bandwidth (load)
+80
+800
+70
+GFlop/s
+GByte/s
+60
+50
+40
+n × 50 (Ic = 12.8)
+n × 100 (Ic = 25.7)
+n × 250 (Ic = 65.4)
+n × 500 (Ic = 137.4)
+600
+400
+p
+k
+ea
+o
+Fl
+s
+p/
+30
+n × 1 (Ic = 0.3)
+n × 5 (Ic = 1.3)
+n × 10 (Ic = 2.6)
+n × 25 (Ic = 6.4)
+20
+10
+0
+2
+4
+6
+8
+# cores
+10
+200
+12
+0
+14
+(a) Memory-bound case (Ic . 11).
+2
+4
+6
+8
+# cores
+10
+12
+14
+(b) Compute-bound case (Ic & 11).
+Figure 1: Single socket Q-less TSQR compared with the peak bandwidth respectively the peak
+Flop/s. Based on Table 1, the machine intensity for this operation (pure load) is 1009/93 ≈
+11 [Flops/Byte]. The input dimensions are chosen such that the matrix has a total size of
+∼ 3/14 GByte per core. The TSQR block size is nb = 592 for m . 160 columns and then
+reduced linearly with m (e.g. nb = 192 for m = 500).
+5.1
+Building blocks
+The important building blocks are the Q-less TSQR algorithm and the tall-skinny matrix-matrix
+multiplication (fused with a reshape of the result). Depending on the desired TT-rank in the
+TT-SVD algorithm, the number of columns m changes for the tall-skinny matrices in the building
+blocks. Therefore, we need to consider the performance for varying numbers of columns.
+5.1.1
+Q-less TSQR algorithm
+As analyzed in Section 4.1.1, the Q-less TSQR algorithm is memory-bound for m up to ∼
+50 columns on the hardware used. As we do not store the Q matrix of the tall-skinny QR
+decomposition, its run-time is limited by the load memory bandwidth. We expect a saturating
+behavior of the measured bandwidth up to the peak load bandwidth on 1-14 cores. However,
+in Fig. 1a we see that the bandwidth is not fully saturated on 14 cores except for the case
+n × 1. So our implementation partly seems to be limited by the in-core performance even for the
+memory-bound cases. This effect increases with the number of columns, respectively with the
+compute intensity. This indicates that our implementation is still sub-optimal. In addition, the
+simple Roofline model based on the number of floating point operations is too optimistic for this
+case because the TSQR algorithm includes data dependencies as well as costly sqrt operations.
+Overall we obtain more than 50% of the peak bandwidth for small numbers of columns. For
+the compute-bound case (m ≥ 50 on this hardware), we observe the expected linear scaling
+with the number of cores (see Fig. 1b). Our implementation achieves roughly 35% of the peak
+performance here, independent of the number of columns.
+Fig. 2a shows the obtained bandwidth on a full socket and the Roofline limit depending on
+the number of columns m. The kink in the Roofline limit denotes the point where the operation
+(theoretically) becomes compute-bound. We see that the obtained bandwidth of our implementation decreases with the number of columns even in the memory-bound regime. However, our
+specialized TSQR implementation is still significantly faster than just calling some standard QR
+algorithm that is not optimized for tall-skinny matrices. This is illustrated by Fig. 2b. The
+15
+100
+100
+roofline model limit
+10
+80
+time [s]
+GByte/s
+1
+60
+40
+0.1
+0.01
+20
+0
+Q-less TSQR
+MKL QR (dgeqrf)
+MKL SVD (dgesdd)
+Trilinos TSQR (Tpetra+MPI)
+Q-less TSQR with MKL (dtpqrt2)
+0.001
+1
+10
+0.0001
+100
+0
+5
+10
+columns
+(a) Obtained memory bandwidth of our Q-less
+TSQR implementation compared to the roofline
+limit: broofline = min(Ppeak /Ic , bs ).
+15
+20 25 30
+columns
+35
+40
+45
+50
+(b) Run-time for the QR decomposition (respectively a SVD) of a double precision 107 ×m matrix
+for m = 1, . . . , 50 with our Q-less TSQR implementation, Intel MKL 2020.3, and Trilinos 13.0.0.
+Figure 2: Single socket performance of tall-skinny matrix decompositions for varying numbers
+of columns.
+comparison with MKL QR is fair concerning the hardware setting (single socket with 14 cores,
+no NUMA effects). However, it is unfair from the algorithmic point of view because we can
+directly discard Q and exploit the known memory layout whereas the MKL QR algorithm must
+work for all matrix shapes and any given memory layout and strides. We also show the run-time
+of the MKL SVD calculation for the same matrix dimensions. Calculating the singular values
+and the right singular vectors from the resulting R of the TSQR algorithm requires no significant
+additional time (SVD of m × m matrix with small m). In addition, we measured the run-time of
+the Trilinos [40] TSQR algorithm with the Trilinos Tpetra library on one MPI process per core.
+The Trilinos TSQR algorithm explicitly calculates the matrix Q and it does not seem to exploit
+SIMD parallelism: We only obtained scalar fused-multiply add instructions (FMA) instead of
+AVX512 (GCC 10.2 compiler with appropriate flags). Due to these two reasons, the Trilinos
+TSQR is still slower than our almost optimal Q-less TSQR implementation by more than a factor of 10. Finally, we replaced our implementation for reducing a triangular and a rectangular
+factor to triangular form in our Q-less TSQR implementation by the according low-level MKL
+routine dtpqrt2. In this case, we need to copy a block of the input matrix to a small buffer to
+avoid overwriting the input matrix (overhead of less than ∼ 10% of the total time). This variant
+achieves about 1/3 of the performance of our specialized branch-less Householder QR implementation. Overall, the QR trick with our Q-less TSQR implementation reduces the run-time of the
+SVD calculation by roughly a factor of 50 compared to just calling standard LAPACK (MKL)
+routines.
+5.1.2
+Tall-skinny matrix-matrix multiplication (TSMM)
+As analyzed in Section 4.1.2, the fused tall-skinny matrix-matrix multiplication and reshape is
+also memory-bound for m up to ∼ 150 columns on the given hardware. Fig. 3a shows the obtained
+bandwidth for varying numbers of cores. We observe a saturation of the memory bandwidth for
+m < 50. For m = 100, we already see a linear scaling with the number of cores. For the
+compute-bound case, our implementation roughly obtains 50% of the peak performance (see
+Fig. 3b). From Fig. 4a, we conclude that our TSMM implementation obtains a high fraction of
+16
+80
+1000
+70
+800
+60
+GFlop/s
+GByte/s
+50
+40
+30
+n × 2 (Ic = 0.2)
+n × 10 (Ic = 0.8)
+n × 20 (Ic = 1.7)
+n × 50 (Ic = 4.2)
+n × 100 (Ic = 8.3)
+20
+10
+0
+n × 200 (Ic = 16.7)
+n × 500 (Ic = 41.7)
+n × 1000 (Ic = 83.3)
+peak bandwidth (stream)
+2
+4
+6
+8
+# cores
+10
+600
+400
+p
+k
+ea
+o
+Fl
+s
+p/
+200
+12
+0
+14
+(a) Memory-bound case (Ic . 14) measured with
+n = 107 .
+2
+4
+6
+8
+# cores
+10
+12
+14
+(b) Compute-bound case (Ic & 14) measured
+with n = 5 · 106 .
+Figure 3: Single socket TSMM+reshape compared with the peak bandwidth respectively peak
+Flop/s. The input matrices have dimensions n × m and m × m/2, the result is reshaped to
+n/2 × m. Based on Table 1, the machine intensity for this operation (load/store ratio of 2/1 b
+=
+stream) is 1009/73 ≈ 14 [Flops/Byte].
+400
+80
+roofline model limit
+TSMM+reshape
+MKL GEMM (padded)
+MKL GEMM
+350
+70
+300
+250
+50
+GFlop/s
+GByte/s
+60
+40
+200
+30
+150
+20
+100
+10
+50
+0
+10
+100
+0
+1000
+columns
+(a) Obtained memory bandwidth of our
+TSMM+reshape implementation compared to
+the roofline limit: broofline = min(Ppeak /Ic , bs ).
+0
+10
+20
+30
+40
+50 60
+columns
+70
+80
+90
+100
+(b) Obtained performance compared to the Intel
+MKL 2020.3 for n = 224 rows with and without
+padding to n24 + 64.
+Figure 4: Single socket performance of TSMM+reshape for varying numbers of columns. The
+input matrices have dimensions n × m and m × m/2, and our implementation directly stores the
+result reshaped to dimensions n/2 × m. (b) illustrates the effect of cache thrashing (the leading
+array dimension is a power of two).
+17
+the maximum possible bandwidth. Near the kink, the Roofline model is too optimistic because it
+assumes that data transfers and floating point operations overlap perfectly. Further insight could
+be obtained by a more sophisticated performance model such as the ECM (Execution-CacheMemory) model, see [38]. For this operation, our implementation and the Intel MKL obtain
+roughly the same performance, as depicted in Fig. 4. In contrast to the MKL, our implementation
+exploits a special memory layout, which might explain the small differences in run-time. So the
+advantage of our TSMM implementation for the complete TT-SVD algorithm consists mainly
+in fusing the reshape operation, which ensures a suitably padded memory layout for subsequent
+operations at no additional cost. Without appropriate padding, the performance can degrade
+significantly due to cache thrashing (also illustrated in Fig. 4), in particular for operations from
+tensor algorithms when individual dimensions are multiples of two.
+5.2
+TT-SVD
+In the following, we consider the complete TT-SVD algorithm and different variants and implementations of it. Fig. 5a illustrates the run-time of the TT-SVD algorithm in different software
+libraries. All cases show the run-time for decomposing a random double precision 227 tensor
+on a single CPU socket with 14 cores with a prescribed maximal TT-rank. For several of these
+libraries, we tested different variants and LAPACK back-ends [3, 24]. Here, we only report the
+timings for the fastest variant that we could find. We show results for the following libraries:
+TSQR TT-SVD The implementation discussed in this paper.
+ttpy A library written in Fortran and Python by the author of [33].
+t3f A library based on the TensorFlow framework [31].
+TensorToolbox A Python library from the author of [7].
+tntorch A library based on PyTorch [5].
+TT-SVD with numpy Simple implementation in numpy [22] inspired by [17].
+Both ttpy and TensorToolbox use the older (and in many cases slower) dgesvd routine for
+calculating SVD decompositions. Our classical TT-SVD implementation with numpy uses the
+newer LAPACK routine dgesdd. The ttpy library is still faster in many cases. The t3f library
+is based on TensorFlow, which is optimized for GPUs. It uses the C++ library Eigen [20] as
+back-end on CPUs. However, only some routines in Eigen are parallelized for multi-core CPUs
+which explains why t3f is slow here. In contrast to all other variants, the run-time of the TT
+decomposition in tntorch is almost independent of the maximal TT-rank. tntorch does not
+implement the TT-SVD algorithm, but instead first constructs a tensor-train of maximal rank,
+followed by a left-right orthogonalization step and TT rounding. The computationally costly
+part is the left-right orthogonalization step, which is based on QR decompositions whose size
+only depend on the size of the input tensor and not on the desired rank.
+Our TSQR TT-SVD implementation is significantly faster than all other implementations for
+two reasons. First, there are multiple combinations of basic linear algebra building blocks that
+calculate the desired result. This is an example of the linear algebra mapping problem as discussed in [35]. Here, we choose a combination of building blocks (Q-less TSQR + multiplication
+with truncated right singular vectors) that leads to (almost) minimal data transfers. Second,
+common linear algebra software and algorithms are not optimized for avoiding data transfers.
+However, for the tall-skinny matrix operations required here, the data transfers determine the
+performance. For a detailed overview on communication avoiding linear algebra algorithms, see
+18
+5
+100
+plain (f1min = 1)
+thick-bounds, f1min = 1/2
+two-sided, f1min = 1/2
+thick-bounds, f1min = 1/3
+4
+time [s]
+time [s]
+10
+1
+0.01
+2
+TSQR TT-SVD
+ttpy (MKL dgesvd)
+t3f (Eigen::BDCSVD)
+TensorToolbox (MKL dgesvd)
+tntorch (MKL dgeqrf)
+TT-SVD with numpy (MKL dgesdd)
+0.1
+0
+5
+10
+15
+20 25 30
+max. rank
+35
+40
+3
+1
+copy data once
+45
+0
+50
+(a) Different implementations of the classical TTSVD algorithm for a 227 tensor and our TSQR
+TT-SVD algorithm (without combining dimensions).
+0
+5
+10
+15
+20 25 30
+max. rank
+35
+40
+45
+50
+(b) Algorithmic variants of TSQR TT-SVD for
+a 230 tensor with different prescribed reduction
+factors f1min .
+Figure 5: Single socket run-time of different TT-SVD algorithms for varying maximal TT-rank.
+case
+rmax
+effective dim.
+(ni )
+TT-ranks
+(ri )
+reduction factors
+(fj )
+plain
+(f1min = 1)
+1
+5
+16
+. . . , 2, 2
+. . . , 2, 2
+. . . , 2, 2
+. . . , 1, 1
+. . . , 5, 5, 4, 2
+. . . , 16, 16, 8, 4, 2
+thick-bounds
+(f1min = 1/2)
+1
+5
+16
+. . . , 2, 2, 16
+. . . , 2, 2, 16
+. . . , 2, 2, 32
+. . . , 1, 1
+. . . , 5, 5
+. . . , 16, 16
+1 1
+2, 2, . . .
+1, 1, 58 , 12 , . . .
+1, 1, 1, 1, 21 , . . .
+1 1
+1
+16 , 2 , 2 , . . .
+5
+1 1
+16 , 2 , 2 , . . .
+1 1
+2, 2, . . .
+Table 2: Examples for the resulting effective dimensions and TT-ranks for the different TT-SVD
+variants for a 2d tensor. We consider the right-most dimensions and ranks as our implementation
+calculates the decomposition from right to left.
+e.g. [4] and the references therein. An interesting discussion that distinguishes between the effects
+of reading and modifying data can be found in [8].
+Fig. 5b shows the run-time for the different variants of the TSQR TT-SVD algorithm discussed in Section 3.1.3. This is the worst case run-time of the algorithm because we approximate a
+random input matrix and we only prescribe the maximal TT-rank. For the plain case (f1min = 1),
+there is no reduction in the data size in the first steps for rmax > 1. For the thick-bounds and
+two-sided variants we set mmin = 16 (see Alg. 4). This reduces the run-time for small TT-ranks
+(difference between plain and other variants for rmax = 1). See Table 2 for some examples on resulting dimensions and TT-ranks. As expected, the plain variant is slower as it needs to transfer
+more data in the first iterations. For all cases with a prescribed reduction f1min < 1, we observe
+roughly a linear scaling with the maximal TT-rank as predicted by the performance analysis for
+the compute-bound case. And for small ranks, the run-time is of the order of copying the data in
+memory. For our implementation the choice f1min = 1/2 appears to be optimal even though the
+theoretical analysis indicates that a smaller f1min could be beneficial. Decreasing f1min increases
+the number of columns of the matrices in the first step. This leads to more work and the obtained bandwidth of our TSQR implementation decreases (see Fig. 2a). The two-sided variant
+19
+2
+5
+tsqr
+tsmm-reshape
+transpose
+other
+1.5
+tsqr
+tsmm-reshape
+transpose
+other
+4
+time [s]
+time [s]
+3
+1
+2
+0.5
+1
+0
+0
+plain
+thick-bounds
+two-sided
+plain
+(a) rmax = 5
+thick-bounds
+two-sided
+(b) rmax = 35
+Figure 6: Timings for the building blocks in different TT-SVD variants for two cases from Fig. 5b.
+The transpose timings refer to the transpose/reshape operations in lines 9 and 14 of Alg. 4.
+case
+rmax
+operations
+[GFlop]
+data transfers
+[GByte]
+plain (estimate with f¯ = 1/2)
+thick-bounds (estimate with f¯ = 1/16)
+thick-bounds (estimate with f¯ = 1/2)
+1
+1
+31
+14 (13)
+41 (39)
+417 (399)
+43 (43)
+21 (19)
+43 (43)
+Table 3: Measured and estimated number of floating point operations and transferred data
+volume between the CPU and the main memory for the TSQR TT-SVD algorithm with a 230
+tensor in double precision. The measurements were performed with likwid-perfctr [39]. Estimates
+based on (12) and (14) are shown in parentheses.
+uses thick-bounds as well but it is always slower with our implementation.
+The run-time of the individual steps of the algorithm are illustrated in Fig. 6. We clearly see
+the effect of combining multiple dimensions: The first TSQR step takes longer but all subsequent
+steps are faster. The two-sided variant is only slower due to the additional transpose operation
+required in our implementation. For real-world problems, the two-sided variant might be faster
+depending on the resulting TT-ranks.
+To validate our assumptions in the performance analysis in Section 4.2, we measured data
+transfers and flops for several cases using CPU performance counters, see Table 3. We compare
+cases where the simple estimates with the global reduction factor f¯ fit well and we observe a
+good correlation with the measurements. Depending on the dimensions and the desired maximal
+rank, the reduction in the first step can differ from the following steps (see Table 2) which is not
+captured by (12), (14).
+The experiments above use 2d tensors for simplicity (as in the QTT format). If we increase
+the size of the individual dimensions, the compute intensity of the TSQR TT-SVD algorithm
+increases. Fig. 7 visualizes the run-time for decomposing tensors of different dimensions with
+approximately the same total size. For very small maximal rank (rmax < 5), all cases require
+similar run-time. For higher maximal ranks, the cases with a higher individual dimension become
+more costly. Near rmax = 32 there are some interesting deviations in the run-time from the
+expected linear growth. We can explain these deviations by the possible choices for combining
+dimensions in the thick-bounds algorithm: depending on rmax and ni there are only few discrete
+20
+30
+4
+230 tensor
+415 tensor
+810 tensor
+109 tensor
+326 tensor
+25
+3.5
+3
+2.5
+time [s]
+time [s]
+20
+15
+2
+1.5
+10
+1
+5
+0
+0.5
+0
+5
+10
+15
+20 25 30
+max. rank
+35
+40
+45
+0
+50
+(a) All cases: 230 to 326 .
+copy data once
+0
+5
+10
+15
+20 25 30
+max. rank
+35
+40
+45
+50
+(b) Zooming in on faster cases.
+Figure 7: Timings for TSQR TT-SVD for varying dimensions on a single socket. Uses the
+thick-bounds variant with f1min = 21 where beneficial.
+choices for the number of columns m of the first step. In particular, we obtain m = 100 for
+rmax = 10, . . . 49 for the 109 tensor but m = 512 for rmax = 32, . . . , 255 for the 810 tensor with a
+prescribed minimal reduction f1min = 1/2. This results in a lower run-time for the 109 tensor as
+the first step is the most costly part of the algorithm. As expected, the run-time of the 326 case
+increases linearly with the maximal rank for rmax ≥ 16 and the run-time is significantly higher
+than for smaller dimensions as the resulting reduction factors are small (fj ≈ 1/32).
+Finally, we also tested the distributed variant of the TSQR TT-SVD algorithm using MPI.
+Fig. 8 shows strong and weak scaling results for input tensors of dimension 232 (strong scaling)
+and 232 to 236 (weak scaling). We observe a good weak scaling behavior (parallel efficiency of
+about ∼ 95%). The biggest considered case has an input tensor of size 236 (∼ 550 GByte).
+For strong scaling, the problem size per CPU socket gets smaller. So in particular for bigger
+TT ranks, the relative overhead due to duplicating the work of the small SVD increases. The
+same holds for the relative parallelization overhead in the TSQR algorithm. The TSQR MPI
+reduction only amounts to about 3% of the overall runtime (with 16 CPU sockets and rmax = 50,
+similar for both strong and weak scaling). Summing up, the distributed variant allows to tackle
+problems where the dense input tensor is too large for the memory of a single node or where the
+input tensor is generated by a distributed program on a cluster. The communication overhead
+is low. Only for strong scaling, we observe a significant overhead due to non-parallelized parts
+of the algorithm.
+6
+Conclusion and future work
+In this paper we analyzed the node-level performance of the tensor-train SVD algorithm that
+calculates a low-rank approximation of a high-dimensional tensor. The results can also be transferred to other non-randomized high-order SVD algorithms. We considered the case where the
+input tensor is large and dense, but not too large to be processed completely, i.e., to be read
+from main memory or disk as a whole. The theoretical minimal run-time depends on the desired
+accuracy of the approximation. For small tensor-train ranks (low accuracy), the algorithm is
+memory-bound and the ideal run-time on current hardware is approximately twice the time required for reading the data (transferring it from the memory to the CPU). For larger tensor-train
+ranks (higher accuracy), the algorithm becomes compute-bound and the ideal run-time increases
+21
+16
+232 tensor per socket, rmax = 10
+232 tensor per socket, rmax = 50
+14
+Parallel speedup (pt1 /tp )
+Parallel speedup (t1 /tp )
+14
+16
+232 tensor, rmax = 10
+232 tensor, rmax = 50
+12
+12
+10
+10
+8
+6
+8
+6
+4
+4
+2
+2
+2
+4
+6
+8
+10
+12
+# CPU sockets (14 cores each)
+14
+16
+2
+(a) Strong scaling speedup.
+4
+6
+8
+10
+12
+# CPU sockets (14 cores each)
+14
+16
+(b) Weak scaling speedup.
+Figure 8: Speedup for the TSQR TT-SVD (thick-bounds variant with f1min = 12 ) on varying
+number of CPU sockets and nodes with 1 MPI process per socket. Each node has 4 sockets with
+14 cores. The reference time is measured on a single socket.
+linearly with the maximal TT-rank. We presented different variants of the TT-SVD algorithm.
+In order to reduce the computational complexity, these variants start with the calculation of the
+TT-cores at the boundaries of the tensor-train and reduce the data size in each step. The key ingredient is a Q-less tall-skinny QR decomposition based on Householder reflections that handles
+rank-deficient matrices without pivoting by clever use of floating point arithmetic. We performed
+numerical experiments with 2d tensors of size up to 550 GByte (d = 36) on up 224 cores on a
+small cluster. Our hybrid-parallel (MPI+OpenMP) TT-SVD implementation achieves almost
+optimal run-time for small ranks and about 25% peak performance for larger TT-ranks. On a
+single CPU socket, our implementation is about 50× faster compared to TT-SVD algorithms in
+other libraries. We provide a lower bound for the run-time: reading the data twice from main
+memory. This also indicates that randomized algorithms can cirumvent this lower bound by not
+considering all data.
+For future work, we see three interesting directions: First, here, we use random input data and
+prescribe the TT-ranks. In real applications, usually a certain truncation accuracy is prescribed
+instead, and the TT-ranks depend on the desired accuracy. For optimal performance one needs
+to combine, rearrange or split dimensions based on some heuristic such that the first step leads to
+a sufficient reduction in data size. Second, we only analyzed one tensor-train operation for dense
+input. Similar performance gains might be possible for other important operations involving
+large dense data. Handling sparse input data efficiently is more challenging as the reduction in
+dimensions in each step does not necessarily lead to a reduction in data size. And finally, it
+would be interesting to analyze the performance of randomized decomposition algorithms and
+to deduce lower bounds for their run-time on current hardware.
+22
+References
+[1] I. Affleck, Large-n limit of SU(n) quantum ”spin” chains, Physical Review Letters, 54
+(1985), pp. 966–969, https://doi.org/10.1103/PhysRevLett.54.966.
+[2] I. Affleck, T. Kennedy, E. H. Lieb, and H. Tasaki, Rigorous results on valencebond ground states in antiferromagnets, Physical Review Letters, 59 (1987), pp. 799–802,
+https://doi.org/10.1103/PhysRevLett.59.799.
+[3] E. Anderson, Z. Bai, C. Bischof, L. S. Blackford, J. Demmel, J. Dongarra, J. D. Croz, A. Greenbaum, S. Hammarling, A. McKenney, and
+D. Sorensen, LAPACK Users’ Guide, Society for Industrial and Applied Mathematics,
+1999, https://doi.org/10.1137/1.9780898719604.
+[4] G. Ballard, E. Carson, J. Demmel, M. Hoemmen, N. Knight, and O. Schwartz,
+Communication lower bounds and optimal algorithms for numerical linear algebra, Acta
+Numerica, 23 (2014), pp. 1–155, https://doi.org/10.1017/s0962492914000038.
+[5] R. Ballester-Ripoll, tntorch - Tensor Network Learning
+https://tntorch.readthedocs.io, 2019. Revision 8c81a1cb.
+[6] M. W. Berry, S. A. Pulatova, and G. W.
+844, ACM Transactions on Mathematical Software, 31
+https://doi.org/10.1145/1067967.1067972.
+with
+PyTorch.
+Stewart, Algorithm
+(2005), pp. 252–269,
+[7] D. Bigoni, A. P. Engsig-Karup, and Y. M. Marzouk, Spectral tensor-train decomposition, SIAM Journal on Scientific Computing, 38 (2016), pp. A2405–A2439,
+https://doi.org/10.1137/15m1036919.
+[8] E. Carson, J. Demmel, L. Grigori, N. Knight, P. Koanantakool, O. Schwartz,
+and H. V. Simhadri, Write-avoiding algorithms, in 2016 IEEE International Parallel and Distributed Processing Symposium (IPDPS), IEEE, may 2016, pp. 648–658,
+https://doi.org/10.1109/ipdps.2016.114.
+[9] C. Chen, K. Batselier, C.-Y. Ko, and N. Wong, A support tensor train machine,
+in 2019 International Joint Conference on Neural Networks (IJCNN), IEEE, Jul 2019,
+https://doi.org/10.1109/ijcnn.2019.8851985.
+[10] C. Chen,
+K. Batselier,
+W. Yu,
+and N. Wong, Kernelized support tensor train machines, Pattern Recognition, 122 (2022), p. 108337,
+https://doi.org/10.1016/j.patcog.2021.108337.
+[11] P. G. Constantine, D. F. Gleich, Y. Hou, and J. Templeton, Model reduction with
+MapReduce-enabled tall and skinny singular value decomposition, SIAM Journal on Scientific
+Computing, 36 (2014), pp. S166–S191, https://doi.org/10.1137/130925219.
+[12] H. A. Daas, G. Ballard, and P. Benner, Parallel algorithms for tensor
+train arithmetic, SIAM Journal on Scientific Computing, 44 (2022), pp. C25–C53,
+https://doi.org/10.1137/20m1387158.
+[13] J. Demmel, L. Grigori, M. Hoemmen, and J. Langou, Communication-optimal parallel and sequential QR and LU factorizations, SIAM Journal on Scientific Computing, 34
+(2012), pp. A206–A239, https://doi.org/10.1137/080731992.
+23
+[14] J. W. Demmel, L. Grigori, M. Gu, and H. Xiang, Communication avoiding rank
+revealing QR factorization with column pivoting, SIAM Journal on Matrix Analysis and
+Applications, 36 (2015), pp. 55–89, https://doi.org/10.1137/13092157x.
+[15] S. Dolgov and B. Khoromskij, Two-level QTT-tucker format for optimized tensor
+calculus, SIAM Journal on Matrix Analysis and Applications, 34 (2013), pp. 593–623,
+https://doi.org/10.1137/120882597.
+[16] H.-Y. Fan, L. Zhang, E. w. Chu, and Y. Wei, Q-less QR decomposition in inner product spaces, Linear Algebra and Its Applications, 491 (2016), pp. 292–316,
+https://doi.org/10.1016/j.laa.2015.08.035.
+[17] P. Gelß, S. Klus, M. Scherer, F. Nüske, and M. Lücke, Scikit-TT tensor-train
+computations in python. https://github.com/PGelss/scikit_tt, 2019. Revision 1dfd64a.
+[18] L. Grasedyck and W. Hackbusch, An introduction to hierarchical (h-) rank and TTrank of tensors with examples, Computational Methods in Applied Mathematics, 11 (2011),
+pp. 291–304, https://doi.org/10.2478/cmam-2011-0016.
+[19] L. Grasedyck, D. Kressner, and C. Tobler, A literature survey of lowrank tensor approximation techniques, GAMM Mitteilungen, 36 (2013), pp. 53–78,
+https://doi.org/10.1002/gamm.201310004.
+[20] G. Guennebaud, B. Jacob, et al., Eigen v3. http://eigen.tuxfamily.org, 2010.
+Version 3.3.9.
+[21] G. Hager and G. Wellein, Introduction to High Performance Computing for Scientists
+and Engineers, CRC Press, jul 2010, https://doi.org/10.1201/ebk1439811924.
+[22] C. R. Harris, K. J. Millman, S. J. van der Walt, R. Gommers, P. Virtanen,
+D. Cournapeau, E. Wieser, J. Taylor, S. Berg, N. J. Smith, R. Kern, M. Picus,
+S. Hoyer, M. H. van Kerkwijk, M. Brett, A. Haldane, J. F. del Rı́o, M. Wiebe,
+P. Peterson, P. Gérard-Marchant, K. Sheppard, T. Reddy, W. Weckesser,
+H. Abbasi, C. Gohlke, and T. E. Oliphant, Array programming with NumPy, Nature,
+585 (2020), pp. 357–362, https://doi.org/10.1038/s41586-020-2649-2.
+[23] A. S. Householder, Unitary triangularization of a nonsymmetric matrix, Journal of the
+ACM, 5 (1958), pp. 339–342, https://doi.org/10.1145/320941.320947.
+[24] Intel, Math kernel library (mkl). https://software.intel.com/mkl. Version 2020.3.
+[25] B. N. Khoromskij, O(d log N )-quantics approximation of n-d tensors in highdimensional numerical modeling, Constructive Approximation, 34 (2011), pp. 257–280,
+https://doi.org/10.1007/s00365-011-9131-1.
+[26] S. Klus and P. Gelß, Tensor-based algorithms for image classification, Algorithms, 12
+(2019), p. 240, https://doi.org/10.3390/a12110240.
+[27] T. G. Kolda and D. Hong, Stochastic gradients for large-scale tensor decomposition, SIAM Journal on Mathematics of Data Science, 2 (2020), pp. 1066–1095,
+https://doi.org/10.1137/19m1266265.
+[28] K. Kour, S. Dolgov, M. Stoll, and P. Benner, Efficient structure-preserving support
+tensor train machine, (2020), https://doi.org/10.48550/ARXIV.2002.05079.
+24
+[29] B. W. Larsen and T. G. Kolda, Practical leverage-based sampling for low-rank tensor
+decomposition, 2020, https://doi.org/10.48550/ARXIV.2006.16438.
+[30] J. D. McCalpin, Memory bandwidth and machine balance in current high performance
+computers, IEEE Computer Society Technical Committee on Computer Architecture
+(TCCA) Newsletter, (1995), pp. 19–25.
+[31] A. Novikov, P. Izmailov, V. Khrulkov, M. Figurnov, and I. Oseledets, Tensor Train Decomposition on TensorFlow (T3F), Journal of Machine Learning Research, 21
+(2020), pp. 1–7, http://jmlr.org/papers/v21/18-008.html.
+[32] I. V. Oseledets, A new tensor decomposition, Doklady Mathematics, 80 (2009), pp. 495–
+496, https://doi.org/10.1134/S1064562409040115.
+[33] I. V. Oseledets, Tensor-Train Decomposition, SIAM Journal on Scientific Computing, 33
+(2011), pp. 2295–2317, https://doi.org/10.1137/090752286.
+[34] I. V. Oseledets and E. E. Tyrtyshnikov, Breaking the curse of dimensionality, or
+how to use svd in many dimensions, SIAM Journal on Scientific Computing, 31 (2009),
+pp. 3744–3759, https://doi.org/10.1137/090748330.
+[35] C. Psarras, H. Barthels, and P. Bientinesi, The linear algebra mapping problem. current state of linear algebra languages and libraries, (2019),
+https://doi.org/10.48550/ARXIV.1911.09421.
+[36] M. Röhrig-Zöllner, PITTS - Parallel Iterative Tensor-Train Solvers, 9 2021,
+https://doi.org/10.5281/zenodo.5534544, https://github.com/melven/pitts.
+[37] M. Röhrig-Zöllner, J. Thies, M. Kreutzer, A. Alvermann, A. Pieper, A. Basermann, G. Hager, G. Wellein, and H. Fehske, Increasing the performance of the jacobi–
+davidson method by blocking, SIAM Journal on Scientific Computing, 37 (2015), pp. C697–
+C722, https://doi.org/10.1137/140976017.
+[38] H. Stengel, J. Treibig, G. Hager, and G. Wellein, Quantifying performance bottlenecks of stencil computations using the execution-cache-memory model, in Proceedings of
+the 29th ACM on International Conference on Supercomputing - ICS ’15, ACM Press, 2015,
+https://doi.org/10.1145/2751205.2751240.
+[39] J. Treibig, G. Hager, and G. Wellein, LIKWID: A lightweight performance-oriented
+tool suite for x86 multicore environments, in 2010 39th International Conference on Parallel
+Processing Workshops, IEEE, Sept. 2010, https://doi.org/10.1109/icppw.2010.38.
+[40] T.
+Trilinos
+Project
+Team,
+The
+Trilinos
+https://trilinos.github.io, 2020. Accessed May 22, 2020.
+Project
+Website.
+[41] F.
+Verstraete
+and
+J.
+I.
+Cirac,
+Matrix
+product
+states
+represent ground states faithfully, Physical Review B, 73 (2006), p. 094423,
+https://doi.org/10.1103/PhysRevB.73.094423.
+[42] S.
+R.
+White,
+Density
+matrix
+formulation
+ization
+groups,
+Physical
+Review
+Letters,
+69
+https://doi.org/10.1103/PhysRevLett.69.2863.
+for
+quantum
+(1992),
+pp.
+renormal2863–2866,
+[43] S. Williams, A. Waterman, and D. Patterson, Roofline: An insightful visual performance model for multicore architectures, Communications of the ACM, 52 (2009), pp. 65–76,
+https://doi.org/10.1145/1498765.1498785.
+25

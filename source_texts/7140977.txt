@@ -1,0 +1,56 @@
+This PR is #463's capstone for splats: 3D Gaussian Splatting trained on photographs, in the page, on the tensor library. It follows the paper's schedule (Kerbl et al., 2023).
+
+## Result
+
+Mip-NeRF 360's bicycle at `images_4`, the paper's resolution for its outdoor scenes. 30,000 steps in hardware Chromium on an RTX 5090:
+
+| | held-out PSNR | gaussians | time |
+|---|---|---|---|
+| paper | 25.25 | ~6.1M | |
+| this PR | **25.30** | 4,194,304 (the ceiling) | 33 min |
+| before the culling fix below | 24.42 | 750k | 15 min |
+
+The held-out photographs are every eighth, in order of name, as the reference holds them out.
+
+## What's in it
+
+- **`(snail shell graphics colmap)`** reads COLMAP's binary `cameras.bin`, `images.bin` and `points3D.bin`. It refuses distorted camera models. `camera-values` turns a camera and a pose into `camera-param`'s numbers, scaled to the photographs' size (`tests/programs/graphics-colmap`).
+- **`(snail shell graphics splat-fit)`** is the reference's training as three tensor graphs on one set of params:
+  - `training-step`: Adam at the reference's rates, plus densification's screen-space gradient statistics.
+  - `densification`: clone, split and prune on the device. Scans and a placement kernel (`splat-place`) lay the rows out again, and `splat-normals` gives the split children's offsets.
+  - `opacity-reset`.
+
+  Rows clone and split in order only while what they add fits the capacity, so a full cloud never drops a split gaussian's children. The reference's cloud has no capacity.
+- **Projection culls as the reference does.** A gaussian's radius is 0 when its footprint misses the image, not only when it's behind the near plane. Densification counts the views that drew a gaussian by this radius. Counting every gaussian in front of the camera diluted the mean gradient on bicycle's 360° views, and the cloud stopped at 750k (the 24.42 above).
+- **`src/apps/train`** runs the schedule in the page:
+  - It starts from the sparse points, with k-nearest-neighbour scales on the device (`splat-knn`).
+  - It raises the harmonics' degree every 1,000 steps, densifies every 100 from 500 to 15,000, and resets opacity every 3,000.
+  - It grows its programs when the cloud or the binned entries outgrow them, up to `gaussians`.
+  - The query sets `scene`, `images` (default `images_4`), `steps`, `gaussians` (default 4,194,304) and `profile=1`.
+  - `scripts/fetch-mipnerf360` downloads and links the dataset.
+- **Fused SSIM** (`splat-ssim`, as fused-ssim does it, Mallick et al., 2024) replaces the separable blur (`splat-blur`): no blurred moment fills a buffer.
+- **The backward rasterizer sums over subgroups**, then per tile in workgroup memory, before its float compare-and-swap adds. At 4946x3286 that took the backward pass from 4 s to 18 ms. The host now asks for `subgroups` and 32 KiB of workgroup memory when the adapter has them.
+- **Tensor compile:**
+  - `compile-program-sharing` builds a program on another's params and scratch.
+  - `stash-params`/`unstash-params` carry params into larger programs.
+  - `profile-program` and `program-memory` show where a step's time and memory go.
+  - `gather` of a fill folds to a fill.
+- **Scans and radix sorts lay out their workgroups in rows** past 65,535.
+
+## Limits
+
+- **Memory per gaussian.** The step and densification programs make about 3.3 KB a gaussian of capacity. Most of it is Adam's: each param's value and moments, plus its gradient and new values in scratch, held until the program ends. The default ceiling of 4,194,304 takes about 14 GB. Doubling to 8,388,608 ran out of the 5090's 32 GB, so this PR doesn't reach the reference's ~6M. Writing updates in place would reach it.
+- **Full resolution.** The page decodes every photograph into a texture first. Bicycle's 194 at 4946x3286 take 12.6 GB, and the full-resolution run ran out of memory by step 7,300. #858 tracks streaming them.
+
+## Tests
+
+- **`make check`, `make test`:** 352/352.
+- **`make test-gpu`** (Node, Dawn on the RTX 5090). New checks:
+  - `ssim`: fused SSIM's gradient against central differences.
+  - `densify`: clone, split and prune, and where the new rows land.
+  - `room`: a full cloud clones what fits and keeps the large gaussian whole.
+  - `shared fill` now goes through `ssim`.
+- **`make test-browser`:** 4 of 4 runs of the GPU page passed. The page no longer runs the two long training checks, `splat gradients` and `splat fit`; Node does. SwiftShader's GPU process traps under that much training work, on `main` too: `main`'s GPU page lost its device in 1 of 4 runs. #856 has the investigation.
+- **Training:** the full 30,000-step run above.
+
+🤖 Generated with [Claude Code](https://claude.com/claude-code)

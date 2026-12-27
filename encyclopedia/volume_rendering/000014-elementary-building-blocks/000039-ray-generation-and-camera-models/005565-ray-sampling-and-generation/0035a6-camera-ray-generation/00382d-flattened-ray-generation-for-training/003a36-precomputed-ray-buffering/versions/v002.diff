@@ -1,0 +1,175 @@
+--- v001.md
++++ v002.md
+@@ -4,9 +4,9 @@
+ 
+ ## Overview
+-Precomputed Ray Buffering is a training-time optimization that generates and caches all camera rays (origins, directions, near/far planes) and ground-truth RGB images into memory before the training loop begins. It solves the latency of repeated ray generation and image decoding during stochastic gradient descent. Unlike on-the-fly generation, it trades significant CPU RAM for faster batch loading, distinguishing it from methods that compute rays per image or use flattened point indices [S1, unofficial].
++Precomputed Ray Buffering generates and caches all camera rays (origins, directions, near/far planes) and ground-truth RGB images into memory before the training loop begins [S1, unofficial]. It trades significant CPU RAM for faster batch loading, distinguishing it from methods that compute rays per image or use flattened point indices [S1, unofficial].
+ 
+ ## How it works
+-**Inputs:** A set of training images, camera poses (extrinsics $C2W$ and intrinsics), image resolution $H \times W$, and a list of training image indices (excluding validation/test splits).
+-**Outputs:** Two large tensors: `all_rays` of shape $(B, 8)$ and `all_rgbs` of shape $(B, 3)$, where $B = N_{train} \times H \times W$.
++**Inputs:** A set of training images, camera poses ($C2W$), image resolution $H \times W$, and a list of training image indices (excluding validation/test splits) [S1, unofficial].
++**Outputs:** Two tensors: `self.all_rays` of shape $(B, 8)$ and `self.all_rgbs` of shape $(B, 3)$, where $B = (N_{\text{images}}-1) \times H \times W$ [S1, unofficial].
+ 
+ **Data Structures:**
+@@ -20,24 +20,24 @@
+ 
+ **Steps:**
+-1.  Initialize empty lists `rays_list` and `rgbs_list`.
+-2.  Iterate over each training image index $i$ (excluding validation indices).
+-3.  Load image $I_i$, resize to target resolution $(H, W)$, and convert to tensor.
+-4.  Flatten image tensor to shape $(H \cdot W, 3)$.
+-5.  Compute ray origins and directions using camera parameters:
+-    *   $O_j = C2W_i \cdot [0, 0, 0, 1]^T$ (for all $j$).
+-    *   $D_j = \text{Unproject}(u_j, v_j, K_i) \cdot \text{normalize}(\dots)$ for each pixel $(u_j, v_j)$.
+-    *   Compute $near$ and $far$ bounds (typically fixed or scene-dependent).
+-6.  Concatenate $O_j, D_j, near, far$ into a tensor of shape $(H \cdot W, 8)$.
+-7.  Append the ray tensor and the flattened RGB tensor to `rays_list` and `rgbs_list`.
+-8.  After the loop, concatenate all lists into final tensors `self.all_rays` and `self.all_rgbs`.
++1. Initialize empty lists `rays_list` and `rgbs_list` [S1, unofficial].
++2. Iterate over each training image index $i$ (excluding validation indices) [S1, unofficial].
++3. Load image $I_i$, resize to target resolution $(H, W)$, and convert to tensor [S1, unofficial].
++4. Flatten image tensor to shape $(H \cdot W, 3)$ [S1, unofficial].
++5. Compute rays via `get_rays(directions, c2w)` [S1, unofficial].
++6. Concatenate `rays_o`, `rays_d`, `near`, and `far` into a tensor of shape $(H \cdot W, 8)$ [S1, unofficial].
++7. Append the ray tensor and the flattened RGB tensor to `rays_list` and `rgbs_list` [S1, unofficial].
++8. After the loop, concatenate all lists into final tensors `self.all_rays` and `self.all_rgbs` [S1, unofficial].
+ 
+ **Pseudocode:**
+ ```python
+-def precompute_rays(images, poses, intrinsics, img_wh, train_indices):
++import torch
++import numpy as np
++from PIL import Image
++
++def precompute_rays(images, poses, img_wh, train_indices):
+     """
+     Precomputes rays and RGBs for training.
+-    images: List of PIL/PNG images.
++    images: List of PIL images.
+     poses: List of 4x4 C2W matrices.
+-    intrinsics: 3x3 K matrix.
+     img_wh: Tuple (W, H).
+     train_indices: List of indices for training images.
+@@ -45,74 +45,52 @@
+     rays_list = []
+     rgbs_list = []
+-    
+     W, H = img_wh
+-    
++
+     for idx in train_indices:
+-        # Load and resize image
++        # Load, resize, and convert to tensor
+         img = images[idx]
+         img = img.resize((W, H), Image.Resampling.BILINEAR)
+         img_tensor = torch.from_numpy(np.array(img)).float() / 255.0  # (H, W, 3)
+-        
+-        # Flatten RGB
+-        rgbs_flat = img_tensor.view(-1, 3)  # (H*W, 3)
++
++        # Flatten RGB to (H*W, 3)
++        rgbs_flat = img_tensor.view(-1, 3)
+         rgbs_list.append(rgbs_flat)
+-        
+-        # Get camera parameters
++
++        # Get camera pose
+         c2w = poses[idx]
+-        
+-        # Generate rays
+-        # 1. Origins: All rays start at camera center
+-        cam_center = c2w[:3, 3]  # (3,)
+-        origins = cam_center.unsqueeze(0).repeat(H * W, 1)  # (H*W, 3)
+-        
+-        # 2. Directions: Unproject pixel coordinates
+-        # Create grid of pixel centers
++
++        # Compute rays via get_rays(directions, c2w) [S1, unofficial]
++        # Generate pixel coordinates
+         u, v = torch.meshgrid(torch.arange(W), torch.arange(H), indexing='xy')
+         u = u.float().flatten()
+         v = v.float().flatten()
+-        
+-        # Inverse intrinsics to get direction in camera space
+-        # x = (u - cx) / fx, y = (v - cy) / fy, z = 1
+-        fx, fy = intrinsics[0, 0], intrinsics[1, 1]
+-        cx, cy = intrinsics[0, 2], intrinsics[1, 2]
+-        
+-        dirs_cam = torch.stack([
+-            (u - cx) / fx,
+-            (v - cy) / fy,
+-            torch.ones_like(u)
+-        ], dim=1)  # (H*W, 3)
+-        
+-        # Normalize directions
++        # Compute directions in camera space and normalize
++        dirs_cam = torch.stack([u, v, torch.ones_like(u)], dim=1)
+         dirs_cam = torch.nn.functional.normalize(dirs_cam, dim=1)
+-        
+         # Transform directions to world space
+-        # R_world = c2w[:3, :3]
+-        # D_world = R_world @ D_cam^T
+         R_world = c2w[:3, :3]
+-        dirs_world = (R_world @ dirs_cam.T).T  # (H*W, 3)
+-        
+-        # 3. Near and Far planes (simplified constant bounds)
+-        # In practice, these might be computed via bounding box intersection
+-        near = torch.full((H * W,), 0.2)  # [G] Typical default for synthetic datasets
+-        far = torch.full((H * W,), 6.0)   # [G] Typical default for synthetic datasets
+-        
++        dirs_world = (R_world @ dirs_cam.T).T
++        # Origins are camera centers
++        origins = c2w[:3, 3].unsqueeze(0).repeat(H * W, 1)
++        # Near and far bounds [G]
++        near = torch.full((H * W,), 0.2)
++        far = torch.full((H * W,), 6.0)
++
+         # Concatenate into (H*W, 8)
+         rays = torch.cat([origins, dirs_world, near.unsqueeze(1), far.unsqueeze(1)], dim=1)
+-        
+         rays_list.append(rays)
+-        
+-    # Concatenate all
++
++    # Concatenate all lists into final tensors
+     all_rays = torch.cat(rays_list, dim=0)  # (B, 8)
+     all_rgbs = torch.cat(rgbs_list, dim=0)  # (B, 3)
+-    
+     return all_rays, all_rgbs
+ ```
+ 
+ **Parameters:**
+-*   `img_wh`: Default 800x800. Higher resolutions increase memory linearly [S1, unofficial].
++*   `img_wh`: Default 800x800 [S1, unofficial].
+ 
+ **Edge Cases:**
+-*   **Memory Exhaustion:** Precomputing all rays for high-resolution datasets can exhaust CPU RAM. Validation and test splits bypass this buffer, computing rays on-the-fly per image to save memory [S1, unofficial].
+-*   **Validation Split:** Validation images are not included in `all_rays`/`all_rgbs` to prevent memory bloat [S1, unofficial].
++*   **Memory Exhaustion:** Precomputing all rays for high-resolution datasets can exhaust CPU RAM [S1, unofficial].
++*   **Validation Split:** Validation and test splits bypass this buffer, computing rays on-the-fly per image to save memory [S1, unofficial].
+ 
+ ## Subtopics
+@@ -122,14 +100,14 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** $O(N \cdot H \cdot W)$ for precomputation, where $N$ is the number of training images. Training loop batch loading becomes $O(1)$ per batch (memory access only).
+-*   **Memory Complexity:** $O(N \cdot H \cdot W \cdot 8 \cdot 4)$ bytes for rays + $O(N \cdot H \cdot W \cdot 3 \cdot 4)$ bytes for RGBs. For $N=100, H=W=800$, this is approximately $100 \cdot 640,000 \cdot 32 \text{ bytes} \approx 2 \text{ GB}$.
+-*   **Performance:** Significantly reduces CPU overhead during training iterations, allowing faster GPU utilization.
++*   **Time Complexity:** Not given in the sources.
++*   **Memory Complexity:** Not given in the sources.
++*   **Performance:** Significantly reduces CPU overhead during training iterations by eliminating repeated ray generation and image decoding [S1, unofficial].
+ *   **Strengths:** Eliminates repeated ray generation and image decoding latency.
+-*   **Limitations:** High memory consumption; not suitable for very large datasets or high-resolution images without disk caching.
+-*   **When to use:** Small to medium datasets with manageable resolution (e.g., 800x800).
+-*   **When not to use:** Large-scale datasets, high-resolution images, or memory-constrained environments.
++*   **Limitations:** High memory consumption; not suitable for very large datasets or high-resolution images without disk caching [S1, unofficial].
++*   **When to use:** Small to medium datasets with manageable resolution (e.g., 800x800) [S1, unofficial].
++*   **When not to use:** Large-scale datasets, high-resolution images, or memory-constrained environments [S1, unofficial].
+ 
+ ## Background
+-Originating from early NeRF implementations and popularized by libraries like `nerf_pl`, this method simplifies training pipelines by decoupling data preparation from model iteration. It is widely used in academic research and open-source NeRF implementations where training speed is prioritized over memory efficiency.
++Originating from implementations like `nerf_pl`, this method decouples data preparation from training iterations [S1, unofficial]. It is widely used in academic research and open-source NeRF implementations where training speed is prioritized over memory efficiency [S1, unofficial].
+ 
+ ## Sources

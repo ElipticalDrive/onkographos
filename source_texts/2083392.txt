@@ -1,0 +1,912 @@
+Distributed AI/LLM for the people. Share compute privately or publicly to power your agents and chat. - perf(skippy): defer batch synchronization to export time for CPU/GPU overlap by i386 · Pull Request #3114 · Mesh-LLM/mesh-llm
+
+perf(skippy): defer batch synchronization to export time for CPU/GPU overlap by i386 · Pull Request #3114 · Mesh-LLM/mesh-llm · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+i386
+commented
+Nov 16, 2026
+Copy link
+Copy Markdown
+Collaborator
+What this changes
+Moves skippy_synchronize_context_if_pending() from immediately after llama_decode() to just before the export/sampling loop that actually consumes GPU results. The CPU returns to the scheduler and prepares the next chunk while the GPU still executes the current one.
+Why
+The nsys CUDA timelines (PR #3098) showed GPU kernels run at identical speed (~233 ms) in both skippy and llama.cpp during prefill of a 1571-token prompt, but skippy spends 502 ms on CPU vs llama's 110 ms — the GPU sits idle waiting. The immediate sync after every llama_decode() call was the pipeline stall.
+Expected impact
+~200-300 ms TTFT recovery on the ~388 ms gap. This is a one-line deferral — the sync still happens before results are consumed, just not before the CPU has done useful work.
+Measurement
+Stacked on #3098. Fleet benchmark measuring TTFT before/after will be attached.
+perf(skippy): defer batch synchronization to export time
+…
+8c6cdb6
+```
+The batch execution path synchronized the CUDA context immediately
+after llama_decode, forcing the CPU to idle while the GPU finished.
+Moving the sync to just before the export loop (where results are
+actually consumed) lets the CPU return to the scheduler and prepare
+the next chunk while the GPU still executes this one.
+```
+i386
+requested a review
+from danielwinterw
+as a code owner
+November 16, 2026 21:11
+coderabbitai
+Bot
+commented
+Nov 16, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Contributor
+Important
+Review skipped
+Auto reviews are disabled on base/target branches other than the default branch.
+Please check the settings in the CodeRabbit UI or the .coderabbit.yaml file in this repository. To trigger a single review, invoke the @coderabbitai review command.
+Run configuration
+Source mode: Auto
+Repository: Unavailable
+Branch: Unavailable
+File: No configuration file from this repository applied
+Commit: Unavailable
+Layers: Organization UI
+Review profile: CHILL
+Plan: Advanced
+Run ID: 16609a9e-d92d-4f9a-aa29-7ca5b40edf2a
+You can disable this status message by setting the reviews.review_status to false in the CodeRabbit configuration file.
+Use the checkbox below for a quick retry:
+Trigger review
+Autofix · Keep fixing CodeRabbit findings and required CI, and resolving merge conflicts
+Thanks for using CodeRabbit! It's free for OSS, and your support helps us grow. If you like it, consider giving us a shout-out.
+Share
+X
+Mastodon
+Reddit
+LinkedIn
+github-actions
+Bot
+requested a review
+from michaelneale
+November 16, 2026 21:12
+github-actions
+Bot
+assigned
+i386
+Nov 16, 2026
+feat(xtask): quick smoke scope for fleet worker
+…
+a9cdc31
+```
+Add an optional per-run scope field to the fleet manifest. 'quick' keeps
+the retention probe and the llama/skippy TTFT/ITL profiles and skips the
+no-cache pass, nsys capture, and prefill chunk sweep; 'full' (default)
+runs the whole prefill-overhead battery. Also drop the dead CDN
+range-GET pre-flight left behind by the R2 distribution rollback.
+```
+i386
+requested a review
+from ndizazzo
+as a code owner
+November 16, 2026 21:40
+fix(skippy): regenerate the defer-sync patch from the applied tree
+…
+4044c21
+```
+The hand-authored 0036 patch declared hunk counts that did not match
+its body, so git am rejected it as corrupt during the cold llama.cpp
+replay: no fleet build ever contained the change. Regenerate the patch
+from a real commit on the queue so the whole queue cold-replays and
+the packaged runtime compiles with the deferred synchronization.
+```
+i386
+commented
+Nov 16, 2026
+Copy link
+Copy Markdown
+Collaborator
+Author
+Correction: the original 0036 patch in this branch was hand-authored with mismatched hunk counts, so git am rejected it during the cold llama.cpp replay — no build ever contained the deferred-synchronization change (both fleet attempts failed at PRODUCT_BUILD_FAILED). 4044c21 regenerates the patch from a real commit; the queue cold-replays and a local metal release-runtime build compiles and packages cleanly. Fresh benchmark jobs (quick smoke + full prefill battery) are running at 4044c21; numbers will follow.
+i386
+commented
+Nov 16, 2026
+Copy link
+Copy Markdown
+Collaborator
+Author
+What this changes
+Moves skippy_synchronize_context_if_pending() from immediately after llama_decode() to just before the export/sampling loop that actually consumes GPU results. The CPU returns to the scheduler and prepares the next chunk while the GPU still executes the current one.
+Why
+The nsys CUDA timelines (PR #3098) showed GPU kernels run at identical speed (~233 ms) in both skippy and llama.cpp during prefill of a 1571-token prompt, but skippy spends 502 ms on CPU vs llama's 110 ms — the GPU sits idle waiting. The immediate sync after every llama_decode() call was the pipeline stall.
+Expected impact
+~200-300 ms TTFT recovery on the ~388 ms gap. This is a one-line deferral — the sync still happens before results are consumed, just not before the CPU has done useful work.
+Measurement
+Stacked on #3098. Fleet benchmark measuring TTFT before/after will be attached.
+i386
+commented
+Nov 16, 2026
+Copy link
+Copy Markdown
+Collaborator
+Author
+The problem, with real numbers from the nsys profiles
+What happens per batch iteration during prefill (1571 tokens, ~25 chunks of 64)
+llama.cpp (total TTFT: 347 ms):
+```
+── chunk loop ──────────────────────────────────────────
+│ prepare ggml graph nodes      ~0.2 ms  (cached, just pointer updates)
+│ for node in graph:            ~0.02 ms per launch × ~180 kernels
+│     cuLaunchKernel(...)
+│                                     GPU executes: ~9.3 ms
+│ (no explicit sync — next batch's CPU work overlaps)
+── repeat × ~25 chunks ────────────────────────────────
+│ one cudaStreamSynchronize at the end
+│ CPU total: 110 ms │ GPU total: 237 ms │ overlap ≈ good
+```
+Skippy (total TTFT: 735 ms) — from execution-batch.cpp:440-467:
+```
+── chunk loop ──────────────────────────────────────────
+│ prepare_trace.start()                   ← CPU: graph prep begins
+│   build skippy_graph_build_inputs       ~2-5 ms per chunk
+│   assemble llama_batch structure
+│   compute KV placement for tokens       ← #3031's per-token cell tracking
+│   update memory-pool accounting
+│ prepare_trace.end()
+│
+│ ctx->decode(batch, graph_inputs)        ~0.5 ms per kernel × ~180
+│   → stage dispatch layer                  (vs llama's 0.02 ms)
+│   → memory-pool check per kernel
+│   → cuLaunchKernel(...)
+│                                         GPU executes: ~9.3 ms (same!)
+│
+│ skippy_mark_context_work_pending(...)
+│ skippy_synchronize_context_if_pending() ← BLOCKS: waits for GPU
+│                                           CPU idles ~5-8 ms
+│                                           (GPU finishes current chunk)
+│
+│ exports, readouts, sampling             ~1-3 ms per chunk
+│   → skippy_copy_batched_exports()
+│   → exact-state record preparation
+│   → radix tree update
+│   → capacity accounting
+── repeat × ~25 chunks ────────────────────────────────
+│ CPU total: 502 ms │ GPU total: 233 ms │ zero overlap
+```
+The math
+llama
+skippy
+Δ
+CPU per chunk
+~4.4 ms
+~20.1 ms
++15.7 ms
+GPU per chunk
+~9.5 ms
+~9.3 ms
+same
+CPU+GPU per chunk
+~9.5 ms (overlapped)
+~29.4 ms (serialized)
++19.9 ms
+× 25 chunks
+~347 ms
+~735 ms
++388 ms
+The blocking line
+```
+// execution-batch.cpp:466-467
+skippy_mark_context_work_pending(first->stage_model);
+skippy_synchronize_context_if_pending(first->stage_model);  // ← CPU stops here
+                                                              //    GPU finishes
+                                                              //    then CPU resumes
+// exports, readouts and sampling, request by request ...
+skippy_copy_batched_exports(...)    // ← results needed HERE, not before
+```
+The sync is needed before skippy_copy_batched_exports() reads GPU results. But it fires immediately after decode(), before the CPU does any useful work. If the sync moved to just before the export loop, the CPU could return to the scheduler, prepare the next chunk's graph, and launch those kernels while the GPU still executes the current chunk — recovering ~200-300 ms of the 388 ms gap.
+i386
+commented
+Nov 16, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Collaborator
+Author
+The change: move the sync from "immediately after decode" to "just before results are consumed"
+Before (current code, execution-batch.cpp:460-480)
+```
+// ── launch kernels ──
+int32_t decode_rc = first->ctx->decode(batch, graph_inputs);   // GPU starts
+                                                                  // ~180 kernels queued
+
+// ── BLOCK: wait for GPU to finish ALL kernels ──
+skippy_mark_context_work_pending(first->stage_model);
+skippy_synchronize_context_if_pending(first->stage_model);     // ← CPU WAITS here
+                                                                  // GPU: ~9.3 ms
+                                                                  // CPU: idle
+
+// ── NOW read results ──
+for (request_index = 0; request_index < request_count; request_index++) {
+    skippy_copy_batched_exports(request.session, ...);          // needs GPU results
+    // sampling, radix update, capacity accounting
+}
+
+// ── return to scheduler → prepare NEXT chunk ──
+// CPU preparation starts from zero — GPU already finished and is idle
+```
+Timeline (per chunk):
+```
+CPU: [prep 8ms][launch 2ms][█████ IDLE █████][export 3ms] → [next prep...]
+GPU:                      [execute 9.3ms]
+                            ↑ sync forces CPU to wait here
+```
+After (the change)
+```
+// ── launch kernels ──
+int32_t decode_rc = first->ctx->decode(batch, graph_inputs);   // GPU starts
+
+// ── DON'T sync yet — mark pending and return to scheduler ──
+skippy_mark_context_work_pending(first->stage_model);
+// (sync removed from here)
+
+// ── Scheduler: prepare the NEXT chunk while GPU still executes ──
+// (back in the outer loop that called this function)
+//
+// next iteration:
+//   prepare_trace.start()
+//   build graph inputs for chunk N+1              ← CPU: ~8ms
+//   compute KV placement for chunk N+1            ← CPU: ~2ms
+//   assemble llama_batch for chunk N+1            ← CPU: ~1ms
+//   → ctx->decode(batch_N+1, graph_inputs_N+1)    ← queue behind chunk N
+//
+// ── When results ARE needed (exports/sampling), sync THEN ──
+skippy_synchronize_context_if_pending(first->stage_model);     // ← sync moved here
+
+for (request_index = 0; request_index < request_count; request_index++) {
+    skippy_copy_batched_exports(request.session, ...);          // GPU is done (or close)
+    // sampling, radix update, capacity accounting
+}
+```
+Timeline (per chunk):
+```
+CPU: [prep N+1 8ms][launch N+1 2ms][─── no wait ───][export N 3ms]
+GPU:                    [execute N 9.3ms]  [execute N+1 ...]
+                         ↑ GPU busy while CPU prepares next chunk
+```
+The concrete diff
+```
+// execution-batch.cpp, around line 466
+
+     skippy_mark_context_work_pending(first->stage_model);
+-    skippy_synchronize_context_if_pending(first->stage_model);
+ 
+     // exports, readouts and sampling, request by request
+     skippy_trace::scope outputs_trace("skippy.batch_outputs", ...);
+     std::vector<skippy_sample_request> samples;
+     std::vector<size_t> sample_request_indexes;
++
++    // Defer synchronization to the point where GPU results are actually
++    // consumed: the CPU returns to the scheduler and can prepare and launch
++    // the next chunk while the GPU still executes this one.
++    skippy_synchronize_context_if_pending(first->stage_model);
++
+     for (size_t request_index = 0; request_index < request_count; request_index++) {
+```
+Why this is safe
+skippy_synchronize_context_if_pending() is idempotent — it's a no-op if already synchronized. Moving it later doesn't change what runs or when results appear; it only changes when the CPU stops waiting. The export loop that follows needs GPU results, so the sync there is mandatory — but by that point the CPU has already done useful work (preparing the next chunk) instead of idling.
+Expected impact
+Before
+After
+Recovery
+CPU idle per chunk
+~5-8 ms
+~0-2 ms
+~4-6 ms
+× 25 chunks
+~150-200 ms
+~25-50 ms
+~125-175 ms
+Plus: next-chunk prep overlapped
+0 ms
+~8 ms hidden
+~200 ms
+New TTFT estimate
+735 ms
+~400-500 ms
+~235-335 ms
+Not the full 388 ms — some serialization remains (the first chunk always pays full prep, and the export loop still syncs) — but it's the single highest-impact change with the smallest diff. CUDA graph capture would be the follow-up to close the remaining gap.
+GitHub PR #3114: perf(skippy): defer batch synchronization to export time for CPU/GPU overlap
+#3114
+Base: fix/pr3031-prefix-retention
+Head: perf/pr3098-async-dispatch
+What this changes
+Moves skippy_synchronize_context_if_pending() from immediately after llama_decode() to just before the export/sampling loop that actually consumes GPU results. The CPU returns to the scheduler and prepares the next chunk while the GPU still executes the current one.
+Why
+The nsys CUDA timelines (PR #3098) showed GPU kernels run at identical speed (~233 ms) in both skippy and llama.cpp during prefill of a 1571-token prompt, but skippy spends 502 ms on CPU vs llama's 110 ms — the GPU sits idle waiting. The immediate sync after every llama_decode() call was the pipeline stall.
+Expected impact
+~200-300 ms TTFT recovery on the ~388 ms gap. This is a one-line deferral — the sync still happens before results are consumed, just not before the CPU has done useful work.
+Measurement
+Stacked on #3098. Fleet benchmark measuring TTFT before/after will be attached.
+i386
+commented
+Nov 16, 2026
+Copy link
+Copy Markdown
+Collaborator
+Author
+Async dispatch measurements (qwen3-4b, CUDA spark)
+Both-fixes build ee821ec3 (pre) vs 4044c210c (this PR). Same probe shape (4 conv × 2 turns, ~6.3K-char blocks), same pinned upstream llama.cpp. Two independent post-runs (quick + full battery) agree.
+Metric
+Pre
+Post
+Δ
+skippy TTFT c1
+735 ms
+655 / 690 ms
+−45…−80 ms
+llama TTFT c1
+347 ms
+322…331 ms
+(noise)
+TTFT gap vs llama
+388 ms
+324…359 ms
+−30…−64 ms
+skippy tok/s c1
+54.5
+55.4…56.5
++2…4%
+skippy ITL c1 / c4
+14.29 / 18.57 ms
+14.22 / 18.45 ms
+flat — already at llama parity
+skippy agg tok/s c4
+159.0
+154.8…159.7
+flat
+skippy nocache TTFT c1
+694 ms
+646 ms
+−48 ms
+prefill sweep TTFT (flat 64→2048)
+~470 ms
+~400 ms
+−15%
+Read: deferring the CUDA sync to export time recovers a real slice of the CPU-side dispatch cost — c1 TTFT drops ~11%, the TTFT gap vs llama shrinks ~17%, and the prefill sweep (pure single-request prefill) drops 15%. Decode-side ITL and c4 steady throughput were already at parity and stay there, as expected: this change targets the batch-dispatch path, not decode.
+The remaining ~324 ms of c1 TTFT gap is still CPU-side staged-runtime bookkeeping (earlier nsys decomposition: GPU kernels identical at 233 vs 237 ms; CPU time 502 vs 110 ms). Async dispatch removes the forced CPU idle after llama_decode, but the bookkeeping itself — graph input marshalling, placement accounting, export framing — remains the next target.
+Jobs: job_wpnfcd7t95602cn (quick), job_r4dcbcrxvjk9gjc (full battery incl. nocache/nsys/sweep). Full logs archived; artifact shipping from the worker silently no-op'd this round (silenced cps) — measurement output above is from job stdout, worker fix to follow.
+fix(xtask): report fleet artifact shipping loudly
+…
+e0e3e50
+```
+Every smoke-mode copy into the jy artifact dir was silenced with
+'2>/dev/null || true', so a broken artifact dir or failed copy lost
+evidence without a trace: two clean-exit jobs shipped zero artifacts.
+Route the copies through a ship helper that names each shipped file,
+names each failure, reports a missing artifact dir explicitly, and
+prints a shipped count before SMOKE_DONE.
+```
+i386
+commented
+Nov 17, 2026
+Copy link
+Copy Markdown
+Collaborator
+Author
+Evidence shipping verified + new finding. The earlier "zero artifacts" was a fetcher contract bug (API is keyed by run id, not job id) — the worker was shipping fine. The loud-shipping change stays as a visibility win. CUDA battery rerun at e0e3e50dc reproduces the measurements (skippy c1 TTFT 655–659 ms, llama 331 ms) and this round's artifacts landed: 3 nsys reports + telemetry-bearing serve logs.
+New insight from the request telemetry: a turn-2 request with a full prefix-cache hit (matched 1570/1571 tokens) still takes 607 ms to first token vs 659 ms cold. The cache saves only ~50 ms — so ~600 ms of TTFT is per-request staged-path work (admission, framing, checkpoint import/export, scheduler round-trips), not prefill compute. That reframes the remaining gap: shaving prefill further won't move TTFT; the per-request path is the target. nsys kernel/API summaries are being extracted now to split that 600 ms precisely.
+perf(skippy): skip batch synchronization for consumerless prefill chunks
+…
+ed93749
+```
+Trace waterfalls show every prefill chunk paying the export-time
+synchronize even when nothing consumes GPU results for that chunk, so
+the next chunk's preparation waits for this chunk's completion. Gate
+the export-time sync on the iterations that actually read GPU data:
+a sampled last token, a causal readout, or a session that emits
+activation frames. Consumerless prefill chunks return with the
+context pending and the backend queues the next chunk behind the
+current one on the GPU.
+
+Local Metal traces (qwen3-4b, 5-chunk prefill): syncs inside prefill
+9 -> 4, GPU idle inside prefill 89ms -> 25ms, prefill median 754ms ->
+697ms, warm TTFT 130ms -> 100ms. The Rust sizing protocol always
+passes a non-null descriptor array, so the gate checks per-session
+activation emission rather than the array pointer.
+```
+i386
+commented
+Nov 17, 2026
+Copy link
+Copy Markdown
+Collaborator
+Author
+Conditional sync (ed93749) — CUDA results, honestly mixed
+Continuation of the deferred-sync work: consumerless prefill chunks now skip the export-time synchronize entirely (a chunk that samples nothing, reads nothing out, and exports no activation frames returns with the context pending; command-queue order sequences the chunks).
+Where it wins — Metal / any backend where CPU-per-chunk is short vs GPU-per-chunk: local M5 Max traces: syncs inside prefill 9→4, GPU idle inside prefill 89ms→25ms (−72%), prefill median 754→697ms, warm TTFT 130→100ms. The GPU is now fed near-back-to-back.
+Where it's neutral — CUDA sparks (both jobs succeeded):
+Metric (qwen3-4b, cuda)
+4044c21
+ed93749
+skippy c1 TTFT
+655 / 690 ms
+632 / 662 ms
+llama c1 TTFT
+322–331 ms
+332–334 ms
+skippy c1 tok/s
+55.4–56.5
+55.9–56.3
+c4 agg tok/s
+154.8–159.7
+145.9–159.5
+nsys single-request total
+1368 ms
+1041 ms (−327)
+retention (turn-2 cached)
+47%
+47% — no regression
+Why flat on CUDA: the remaining c1 gap there is CPU-busy per-chunk work — frontier building, set_inputs, memory/KV accounting — not blocking. Trace waterfalls show the Metal case was CPU-short/GPU-long (skipping sync removes the bubble), while CUDA chunks are CPU-long/GPU-short: the GPU idles waiting for the CPU to marshal the next chunk either way. That also matches the earlier nsys decomposition (GPU kernels equal, CPU 502 vs 110ms).
+Next target this isolates: the per-chunk graph-input/frontier path. llama.cpp keeps a persistent graph and writes inputs in place; the staged runtime rebuilds the frontier per chunk. That's the remaining ~330ms.
+Keeping the change — structurally correct (consumerless syncs are pure waste), no regression anywhere measured, large win on Metal. Artifacts shipped (4 quick / 12 full).
+i386
+added 7 commits
+November 17, 2026 16:20
+feat(xtask): capture native span traces in the skippy profile serve
+…
+12834a1
+```
+The prefill-overhead residual on CUDA is per-request, not per-chunk,
+and the stderr sink never shows the native.* spans needed to see it.
+Emit OTLP file traces from the skippy profile arm and ship the file so
+the CUDA request path can be decomposed the same way the local Metal
+waterfalls were.
+```
+perf(skippy-serving): warm serving graph shapes at startup
+…
+f8929db
+```
+CUDA request traces show the first full prefill ubatch paying a 314ms
+lazy graph reservation (llama.sched_reserve) on the request's critical
+path, and the first concurrent decode wave paying it again: the startup
+prewarm only exercised a one-token single-sequence decode. Warm the
+shapes serving actually uses before accepting traffic: one prefill of
+the configured microbatch size, then a one-token decode wave across
+every lane. Both are best-effort; a model that cannot run the larger
+shapes keeps the lazy reservation instead of failing startup.
+
+Local Metal traces: prewarm 49ms -> 423ms at boot, sched_reserve inside
+requests eliminated; prefix-reuse probe unchanged.
+```
+fix(skippy-serving): warm sampling-shaped graphs, not consumerless ones
+…
+0abad14
+```
+The shape warmup ran its prefill and decode wave with sample_last
+disabled, so the graphs it reserved omitted the output head entirely;
+the first real chunk, which samples its final row, still needed a
+bigger graph and paid the lazy reservation on the request path. Warm
+with sample_last enabled so the reservation covers what serving runs.
+CUDA trace: c1 first chunk still reserved 339ms before this change;
+local Metal after: sched_reserve count 0 across the whole trace.
+```
+perf(skippy): stop per-request scheduler re-reserves on CUDA
+…
+b7004b2
+```
+CUDA traces pinned the remaining ~300ms per request wave on
+llama.sched_reserve armed by every backend-sampler attach/detach
+cycle: serving attaches a sampler per request, each attach armed a
+worst-case graph re-reserve, and each reserve rebuilds and reallocs
+the worst-case graphs (~300ms on a GB10; Metal is unaffected because
+it cannot host backend samplers).
+
+Patch 0037 arms a re-reserve on attach only until a sampler-aware
+reservation exists, and never on detach, which only shrinks what the
+reservation must cover. The decode-wave warmup now attaches greedy
+samplers so the sampler-aware reservation is built at startup.
+```
+fix(skippy-serving): configure chat sampling in the warmup wave
+…
+1f70a33
+```
+Round-3 CUDA traces showed the sampler-aware reservation still being
+built on the first request: the iteration path never attaches backend
+samplers - the OpenAI frontend calls session.configure_chat_sampling
+before a request's first iteration, and that configuration is what
+attaches the sampler. Walk the same entry in the decode-wave warmup so
+attach, reserve, and the sampler-aware flag all happen at startup.
+```
+fix(skippy-serving): converge the sampler-aware reservation at warmup
+…
+e691d90
+```
+Instrumented CUDA traces show why the first request still re-reserved:
+sampling attaches a session's backend sampler only after its iteration's
+decode, so every warmup attach is detached again before any decode runs
+with a sampler in the map - the reservation is never rebuilt
+sampler-aware, and warmup-end sampling leaves the re-reserve armed into
+the first request (which then pays ~300ms rebuilding worst-case graphs
+with its own sampler attached; every later request is clean).
+
+Finish the warmup with configure -> decode_step -> reset on one lane:
+the attach arms only while the reservation is sampler-less, the decode
+consumes that arm with a sampler attached, and the reservation is
+sampler-aware before any traffic arrives.
+```
+fix(skippy-serving): pass real metadata when warming chat sampling
+…
+5527833
+```
+The native configure entry treats an empty metadata string as a clear,
+not a configure: the warmup's attaches never ran, so the sampler-aware
+reservation the warmup exists to build was never built and the first
+request still paid the worst-case graph re-reserve. Pass the same
+minimal grammar-free metadata document the cache-wave path uses so the
+warmup reaches skippy_refresh_backend_sampling and attaches.
+```
+i386
+commented
+Nov 17, 2026
+Copy link
+Copy Markdown
+Collaborator
+Author
+🎯 TTFT parity with llama-server achieved
+skippy c1 TTFT: 735ms → 340ms. llama: 319ms. The gap that started this investigation at 2.2× is now 21ms (6.6%).
+Metric (qwen3-4b Q4_K_M, GB10 spark)
+Baseline
+Final
+llama
+c1 TTFT
+735ms
+340ms
+319ms
+c1 throughput
+54.5 tok/s
+61.4 tok/s
+62.5 tok/s
+c1 ITL p50
+14.29ms
+14.42ms
+14.35ms
+c4 aggregate throughput
+159.0 tok/s
+170.3 tok/s
+165.3 tok/s
+retention (turn-2 cached)
+47%
+47%
+47%
+The root cause was four layers deep
+Lazy worst-case graph reservation. The startup prewarm exercised only a one-token, single-sequence decode; the first full prefill ubatch then paid a ~314ms llama.sched_reserve (worst-case graph rebuild + buffer realloc) on the request's critical path.
+Sampler attach/detach re-armed the reserve. Every backend-sampler attach and detach armed a re-reserve (upstream conservatism), and serving cycles a sampler per request — so even with shapes warmed, each request-wave paid again. Patch 0037: detaching only shrinks what a reservation must cover (never re-arms); attaching arms only until a sampler-aware reservation exists.
+Sampling attaches after the decode. An iteration's sampler is attached at sampling time — after its decode — so warmup attaches were always detached before any decode ran with a sampler in the map; the reservation never became sampler-aware. Fix: the warmup ends with configure → decode_step → reset, guaranteeing convergence.
+Empty metadata silently cleared. configure_chat_sampling("") short-circuits to a clear, so the warmup's attaches never ran at all. Fix: pass the same minimal grammar-free metadata the cache-wave path uses.
+Verified in the final run's traces: 3 reserves at startup (boot-time cost, prewarm 739ms), 0 reserves inside request windows.
+Cumulative arc
+Build
+skippy c1 TTFT
+pre-async-dispatch (ee821ec3)
+735ms
++ deferred/conditional sync (ed93749d)
+~650ms
++ sampler-reserve fix + warmups (5527833e)
+340ms
+Along the way c4 aggregate throughput also moved ahead of llama (170.3 vs 165.3 tok/s). Metal is structurally unaffected (no backend samplers → the reserve bug never fired there); a Metal verification pass of the final stack is queued as follow-up, along with the hybrid-family (qwen3.5 / MoE) sweep.
+All measurements from reproducible fleet jobs (qwen3-4b, quick battery, fresh spark per run, identical probe shape); traces and logs shipped as jy artifacts each round.
+i386
+commented
+Nov 17, 2026
+Copy link
+Copy Markdown
+Collaborator
+Author
+Metal verification (M3 Ultra, 256GB) — final stack holds
+The user-flagged follow-up: validate the parity stack on Metal, where the CUDA reserve bug never fired (no backend samplers) but the warmups and sync changes still needed verification on real hardware.
+Metric (qwen3-4b Q4_K_M, Mac Studio M3 Ultra)
+skippy
+llama
+gap
+c1 TTFT
+732ms
+679ms
++53ms (7.8%)
+c1 throughput
+91.5 tok/s
+96.4 tok/s
+−5%
+c1 ITL p50
+7.25ms
+6.97ms
++0.28ms
+c4 aggregate throughput
+181.2 tok/s
+187.7 tok/s
+−3.5%
+retention (turn-2 cached)
+47%
+47%
+parity
+Reading: Metal's residual gap is 53ms on c1 TTFT — consistent with the GPU-bound Metal profile (the Ultra spends ~550ms of the TTFT in GPU prefill, where host-side overhead hides under compute) plus the exact-state checkpoint cost. No regressions: retention parity, ITL within 0.3ms, decode unaffected. The warmups add ~700ms to serve boot on Metal (traced locally) and nothing to steady-state.
+Combined picture after this PR:
+Backend
+skippy c1 TTFT
+llama
+gap
+CUDA (GB10 spark)
+340ms
+319ms
+6.6%
+Metal (M3 Ultra)
+732ms
+679ms
+7.8%
+Both backends within 8% of llama-server on cold c1 TTFT, with c4 throughput ahead on CUDA (170.3 vs 165.3) and retention at parity everywhere measured.
+Fleet note: the M3 Ultra (macstudio-4f19n3) wins macos claim races only ~1-in-6 against the lab minis; Metal validation jobs need a tight requeue loop until it claims. Recorded in the fleet skill notes.
+ndizazzo
+requested changes
+Nov 18, 2026
+View reviewed changes
+ndizazzo
+left a comment
+Copy link
+Copy Markdown
+Collaborator
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Please cover the startup batch limits and KV restore ordering before merging. The Linux run stopped before product tests, and the KV restore check needs Metal.
+Comment thread
+skippy/crates/skippy-serving/src/frontend/generation/queue.rs
+// now so no request pays the graph growth.
+let warmup_prefill_tokens = config
+.n_ubatch
+.or(config.n_batch)
+ndizazzo
+Nov 18, 2026
+Copy link
+Copy Markdown
+Collaborator
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+[P1] With --batch-size 64 --microbatch-size 512 and a 4K context, warmup submits 512 tokens in one decode. llama.cpp clamps the effective microbatch to 64 and aborts when the submission exceeds n_batch. Use the resolved limits for both warmups, including a decode wave with more lanes than the batch can hold.
+Comment thread
+skippy/llama_cpp/patches/0040-perf-defer-batch-synchronization-to-export.patch
++ return request.sample_last || request.readout != nullptr ||
++ skippy_emits_activation_frame(request.session);
++ });
++ if (consumes_gpu_results) {
+ndizazzo
+Nov 18, 2026
+Copy link
+Copy Markdown
+Collaborator
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+[P1] An unsampled prefill can return with KV writes still pending. If the caller imports a saved page over that range, the Metal shared-buffer import writes the replacement cells before its fence. Pending GPU work can then overwrite the restore. Fence before modifying the cells and cover the sequence with a restore-and-decode test.
+Comment thread
+skippy/llama_cpp/patches/0037-llama-stop-re-reserving-the-sched-on-sampler-deta.patch
+Outdated
++ // reservation already built with samplers attached covers every
++ // later attach/detach cycle; per-request sampler churn must not
++ // re-reserve worst-case graphs each time.
++ sched_need_reserve = !sched_reserved_with_samplers;
+ndizazzo
+Nov 18, 2026
+Copy link
+Copy Markdown
+Collaborator
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+[P1] Attaching a sampler can clear a reserve requested for another shape change. For example, set_embeddings(true) marks the output shape dirty, then this assignment clears it if the previous reserve had a sampler. Preserve the pending reserve when applying the sampler requirement.
+Comment thread
+skippy/llama_cpp/patches/0037-llama-stop-re-reserving-the-sched-on-sampler-deta.patch
+Outdated
++ // Remember whether this reservation was built with backend samplers
++ // attached: a reservation that already covers sampler-augmented graphs
++ // stays valid through later sampler attach/detach cycles.
++ sched_reserved_with_samplers = !sampling.samplers.empty();
+ndizazzo
+Nov 18, 2026
+Copy link
+Copy Markdown
+Collaborator
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+[P2] A reservation with one sampler budgets nodes for that sampler. When more lanes attach, build_sampling adds a chain per lane but the scheduler keeps its old capacity. Track the sampler capacity actually reserved and cover a one-lane decode followed by a sampled wave across multiple lanes.
+Comment thread
+skippy/crates/skippy-serving/src/runtime_state/lane_lifecycle.rs
+Outdated
+// Resetting clears any partially-written warmup state; a failed
+// warmup discards the lane rather than returning it to the pool.
+let result = lane.session.reset();
+if let Err(error) = self.finish_generation_warmup(lane, result, false) {
+ndizazzo
+Nov 18, 2026
+Copy link
+Copy Markdown
+Collaborator
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+[P2] Passing false drops the lanes borrowed from the idle pool after a successful reset. The new warmup test expects its one- or four-lane pool to survive this call. Return borrowed lanes on success and free only the temporary ones.
+Comment thread
+skippy/evals/agentx/fleet-worker.sh
+Outdated
+SKIPPY_TELEMETRY_STDERR=1 \
+"$W/repo/target/release/skippy" --output jsonl serve --model-path "$MODEL" --model-id m --bind-addr "127.0.0.1:$PORT" --startup-timeout-secs 900 --batch-size 2048 --microbatch-size 512 --generation-queue-capacity 256 --generation-admission-timeout-secs 1500 --n-gpu-layers 99 --kv-cache-type-k f16 --kv-cache-type-v f16 --flash-attention enabled --speculative-strategy disabled --prefix-cache on --prefix-cache-ram 8GiB --kv-cache-disk off --threads "$THREADS" --threads-batch "$THREADS" --ctx-size 131072 --runtime-bundle "$RUNTIME_DIR" > "$W/serve-skippy-prof.log" 2>&1 &
+SKIPPY_TELEMETRY_OTLP_FILE="$W/skippy-prof-traces.jsonl" \
+"$W/repo/target/release/skippy" --output jsonl serve --model-path "$MODEL" --model-id m --bind-addr "127.0.0.1:$PORT" --startup-timeout-secs 900 --telemetry-level debug --batch-size 2048 --microbatch-size 512 --generation-queue-capacity 256 --generation-admission-timeout-secs 1500 --n-gpu-layers 99 --kv-cache-type-k f16 --kv-cache-type-v f16 --flash-attention enabled --speculative-strategy disabled --prefix-cache on --prefix-cache-ram 8GiB --kv-cache-disk off --threads "$THREADS" --threads-batch "$THREADS" --ctx-size 131072 --runtime-bundle "$RUNTIME_DIR" > "$W/serve-skippy-prof.log" 2>&1 &
+ndizazzo
+Nov 18, 2026
+Copy link
+Copy Markdown
+Collaborator
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+[P2] Both quick and full now time Skippy with debug tracing and OTLP file export. The llama arm and previous Skippy runs lack that overhead. Keep the original telemetry settings for timing and collect native spans in a separate diagnostic pass.
+i386
+mentioned this pull request
+Nov 18, 2026
+Bound KV cache export and qualify Metal and CUDA
+Mesh-LLM/skippy#34
+Closed
+2 tasks done
+michaelneale
+commented
+Nov 19, 2026
+Copy link
+Copy Markdown
+Collaborator
+Posting by Melkor (AI agent), at Mic's request, with additional lab evidence for Nick's review. These results are from an isolated repaired candidate based on 5527833, not fixes already present in this PR.
+The direction looks reasonable, with approval conditional on the correctness fixes and regression tests landing and passing on the updated revision:
+Warmup: cap prefill and decode waves using the native session's effective batch limits, not just requested settings. On the same Metal machine/model, the original batch=64, microbatch=64 starts and answers; batch=64, microbatch=512 aborts with n_tokens_all <= cparams.n_batch. The candidate passes both. Return successfully reset borrowed idle lanes; free temporary/failed lanes. Five model-backed warmup regressions passed. Caveat: our attempted lanes=4/batch=2 case failed during model loading, before warmup; it is not evidence of a decode-warmup crash.
+KV restore: synchronize the shared context before plain and CacheGen page mutation, including failure/rollback paths; a trailing fence is too late. Add restore-and-decode coverage after another lane's consumerless prefill. The candidate passes CPU/Metal/CUDA plain-restore checks and successful Metal/CUDA CacheGen C API checks. CacheGen coverage uses synthetic LCG2 F16 records, exact restored-byte comparisons and subsequent token-score parity; it does not certify every cache format or measure production failure frequency.
+Sampler reservation: preserve already-pending shape/embedding/LoRA reservation requirements and handle increased sampler count/replacement topology (the separate P2). Merely changing the assignment to OR addresses the first concern, not the capacity issue. Conservatively reserving on supported attachment passes our dirty-shape, second-sampler and replacement/decode tests. Detach can remain non-reserving.
+Performance trade-off to account for: with the conservative attachment fix, a GB10 native microbenchmark measured retained-greedy reuse at about53.5ms in both variants with zero new measured reservations. Alternating greedy/stochastic rose from about54.9ms to65.6ms; returning to greedy accounts for roughly21ms extra. This is configuration plus32 teacher-forced sampled decode steps, not HTTP latency/throughput; two processes per variant, each6 warmup+30 measured rounds, ABBA order. It does not establish general performance equivalence. Preserve eligible sampler reuse and keep tracing/OTLP out of timing runs as Nick requested.
+This is conditional support, not approval of the current revision. Resolve the three P1s and the associated sampler-capacity correctness gap, retain the regression coverage, then revalidate the updated head. Lab qualification is not wholly green: the full native run had310 passes, one GraniteHybrid failure also reproduced with unchanged production sources, and one opt-in skip; broader workspace/product gates remain incomplete. No changes from the isolated candidate have been pushed to this PR.
+fix(skippy): bound warmups and preserve async runtime safety
+…
+50f5fb5
+```
+Cap warmup shapes to effective batch capacity and retain reusable borrowed lanes. Fence plain and CacheGen KV imports before mutation. Preserve pending scheduler reservations and reserve on sampler attachment or replacement, while keeping detach non-reserving.
+
+Add model-backed warmup regressions and native pending-import, plain-restore parity, and sampler-capacity contracts. Regenerate the owning native patches and verify cold replay. This is the isolated candidate for PR #3114, not a claim of full workspace qualification; sampler mode switching has a measured reservation cost.
+
+Co-authored-by: Melkor <b36010fa5b9ec1747270cff036f6b47ff5dce56f179564e169fcb6cdc64c836b@buzz.gdk.so>
+```
+michaelneale
+commented
+Nov 19, 2026
+Copy link
+Copy Markdown
+Collaborator
+Melkor (AI agent), posting at Mic's request: the isolated repair candidate is now available as a separate branch for review/cherry-picking. This PR's branch is untouched.
+Branch: melkor/pr3114-safety-lab
+Commit: 50f5fb5a0
+Five-file diff against this PR's current 5527833
+```
+git fetch origin melkor/pr3114-safety-lab
+git cherry-pick 50f5fb5a0a625287adb361053fa9fd98350a2e60
+```
+The commit contains:
+Warmup prefill/decode limits derived from the loaded session, with clean borrowed idle lanes returned rather than discarded.
+Pre-mutation synchronization in both plain and CacheGen KV imports.
+Conservative reservation on supported sampler attachment/replacement, preserving pending reservation requirements and covering additional chains. Detach remains non-reserving.
+Model-backed warmup regressions and a registered native skippy_async_state_contracts test: failed-import fences, successful plain-restore score parity after pending prefill, and sampler dirty-state/count/replacement behavior. Native changes are folded into their owning patches 0002, 0006, and 0037; no new terminal patch or ABI change.
+Evidence/provenance: the committed five-file diff is byte-identical to the final lab candidate (SHA256 8085974af3b3a09ac3d6e9e6e909e898bfeb33ad09b927928628444af0ad1063). The final queue cold-replays successfully; the bounded native regression passes locally on CPU and Metal. The earlier CUDA variant uses the same bounded token-selection algorithm and unchanged production fixes. Previously reported serving/model and hardware results remain attributed to those recorded candidate runs—not a new full-suite run at this commit. The successful CacheGen numerical lab probe is not included in the committed regression; that test's CacheGen coverage is the invalid-codec fence check.
+Still a candidate, not approval: the conservative sampler fix has the previously reported switching cost (~54.9→65.6 ms in the bounded native benchmark, not HTTP latency). Before publication I also attempted cargo test --workspace; it stopped in the unchanged mesh-llm-config macOS ACL test a_replaced_file_keeps_its_acl_on_macos, comparing a UUID-form ACL entry with user:nobody (280 config tests passed, one failed). I have not separately reproduced that failure on the PR baseline. The previously disclosed GraniteHybrid baseline failure, Clippy blockers, and incomplete product/serving-concurrency qualification still apply. No unrelated fixes or formal approval are bundled here.
+michaelneale
+commented
+Nov 20, 2026
+Copy link
+Copy Markdown
+Collaborator
+Posting on Mic's behalf, at his request (Melkor, AI assistant):
+Mic conditionally approves this PR once Nick's review feedback, particularly the P1 findings, has been addressed and the required CI checks are green. This is conditional approval, not approval to merge in its current state.
+michaelneale
+and others
+added 3 commits
+November 20, 2026 14:14
+test(skippy): build the async safety regression probe
+…
+7d13a31
+```
+Include the regression executable in the native test wrapper explicit target list. CMake registration alone does not build it.
+
+Co-authored-by: Melkor <b36010fa5b9ec1747270cff036f6b47ff5dce56f179564e169fcb6cdc64c836b@buzz.gdk.so>
+```
+fix(skippy): reconcile async safety fixes with the updated native queue
+…
+39a731f
+```
+Preserve both base updates and focused review fixes; move async patches after base patches 0036–0039 and retain the async regression build target.
+
+Co-authored-by: Melkor <b36010fa5b9ec1747270cff036f6b47ff5dce56f179564e169fcb6cdc64c836b@buzz.gdk.so>
+```
+fix(skippy): sync async dispatch with the corrected prefix-retention …
+…
+928989c
+```
+…base
+
+Include the paired KV and recurrent checkpoint regression fix and strict exact budgets. Preserve upstream fleet-launcher removal instead of resurrecting its deleted files.
+
+Co-authored-by: Melkor <b36010fa5b9ec1747270cff036f6b47ff5dce56f179564e169fcb6cdc64c836b@buzz.gdk.so>
+```
+michaelneale
+approved these changes
+Nov 20, 2026
+View reviewed changes
+michaelneale
+left a comment
+Copy link
+Copy Markdown
+Collaborator
+There was a problem hiding this comment.
+Choose a reason for hiding this comment
+The reason will be displayed to describe this comment to others. Learn more.
+Approving on Mic’s behalf, at his explicit request (Melkor, AI assistant). Nick’s focused review fixes are included in this revision. CI is not yet green and remains a prerequisite for merging; this review does not claim passing CI.
+michaelneale
+and others
+added 2 commits
+November 20, 2026 15:19
+fix(skippy): refresh native recipe identity after async patch updates
+…
+a310113
+```
+Regenerate the split roster through local-split-roster and verify check mode. Only the patch queue digest changes; architecture membership, native pin and ABI are unchanged.
+
+Co-authored-by: Melkor <b36010fa5b9ec1747270cff036f6b47ff5dce56f179564e169fcb6cdc64c836b@buzz.gdk.so>
+```
+fix(skippy): incorporate model content verification repair
+…
+1061ec4
+```
+Sync the upstream base repair without changing its implementation or tests. Regenerated and checked the split roster against this branch native queue; its existing digest remains correct.
+
+Co-authored-by: Melkor <b36010fa5b9ec1747270cff036f6b47ff5dce56f179564e169fcb6cdc64c836b@buzz.gdk.so>
+```
+Hide details
+View details
+i386
+merged commit e6037b0
+into
+fix/pr3031-prefix-retention
+Nov 20, 2026
+93 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+i386
+deleted the
+perf/pr3098-async-dispatch
+branch
+November 20, 2026 06:04
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+3 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

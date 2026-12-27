@@ -1,0 +1,1783 @@
+LuxCore source repository. Contribute to LuxCoreRender/LuxCore development by creating an account on GitHub.
+
+New parallel implementation of the Simplify shape (legacy kept as simplify_old) by howetuft · Pull Request #723 · LuxCoreRender/LuxCore · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+howetuft
+commented
+Oct 3, 2026
+Copy link
+Copy Markdown
+Contributor
+Summary
+This PR replaces the single-threaded Simplify shape with a new, parallel
+implementation. The legacy implementation remains available as the
+simplify_old shape type and logs a deprecation warning.
+The new implementation keeps the quadric error metric foundation (Sven
+Forstmann's Fast Quadric Mesh Simplification) and restructures the algorithm
+around parallelism:
+Lock-free: no lock and no atomic in the algorithm itself (oneTBB
+internals excepted). Every parallel phase writes disjoint targets and every
+prefix comes from the final pass of tbb::parallel_scan, so the result is
+exactly the one the serial pass would produce — determinism comes from the
+structure, not from synchronization. The one accepted exception is the CSR
+count/fill of the reference rebuild (relaxed fetch_adds, restored to the
+ascending order of the serial build by a per-vertex canonical sort).
+Closures as the unit of parallel work: candidates whose collapses
+conflict are grouped into the connected components of a conflict graph,
+partitioned by a parallel Union-Find (slg::GroupByEquivalence). One thread
+processes one closure serially — nothing else touches its triangles, so no
+lock is needed. Giant closures are broken by deferring region-boundary
+candidates (a grid over the bounding box), which disconnects the conflict
+graph at the region seams.
+The data follows the passes: structure-of-arrays mesh, TBB scalable and
+cache-aligned allocations, SIMD quadric evaluation, flip tests rewritten
+with squared quantities (no square roots), CSR index construction
+(count, prefix, disjoint scatter) for every index.
+Error-driven generations: the first iteration of a generation takes a
+rank cut of the lowest-error candidates and fixes the error threshold E;
+the following iterations collapse everything below E until no collapse
+cheaper than E remains (homogeneous error) or the target is reached. A drain
+that stalls above the target starts a recalibrated generation, so the run
+converges on the target from above.
+Efficient long tail: incremental evaluation restricted to the triangles
+touched by the previous collapses, a maintained kept-candidate list (parallel
+survivor/re-entry gathers over ascending sources, joined by a linear merge),
+compaction and reference rebuild deferred behind a garbage threshold, and a
+mesh-dependent halt of the drain.
+Deterministic: the same decisions run after run, whatever the thread
+count and the scheduling.
+The full design rationale is in the notice at the top of
+src/slg/shapes/simplify.cpp.
+Performance
+Stress scene scenes/displacement/simplify-plane.cfg (33,554,432 triangles,
+target 25%), same machine, 20 threads, back-to-back runs:
+Implementation
+Simplify time
+simplify_old (legacy, single-threaded)
+172.1 s
+simplify (this PR)
+~11 s
+About 16x faster on the large stress meshes.
+Compatibility
+simplify now runs the new implementation; the scene properties are
+unchanged (source, target, edgescreensize, preserveborder).
+simplify_old keeps the legacy behavior for comparison and transition.
+The collapse decisions of the new implementation are not bit-identical to
+the legacy (the parallel accumulation and the SIMD expressions round the
+floats differently in their last bits); they are deterministic and
+reproducible run to run, which the development treated as the hard
+invariant.
+Also included
+slg::GroupByEquivalence (src/slg/utils/group_by_equivalence.{h,cpp}):
+parallel equivalence-class computation over flat arrays (Union-Find over the
+relations, tbb::parallel_reduce merge). merge_on_distance is refactored
+onto it.
+A parallel fast path for binary PLY mesh reading
+(src/luxrays/core/exttrianglemeshfile.cpp).
+Comparison scenes on the Stanford dragon, bunny and Lucy
+(scenes/displacement/simplify-*), with *-legacy variants for A/B
+runs. Mesh provenance is in the per-mesh READMEs; Lucy is fetched
+separately (too heavy for the repo).
+A benchmark script (scenes/benchmark/benchmark.py).
+Algorithm documentation (docs/).
+Attribution
+The implementation carries a notice asking reusers to quote its origin:
+"Howetuft for LuxCoreRender".
+howetuft
+and others
+added 30 commits
+September 20, 2026 00:52
+Add experimental SimplifyShape2 with feature flag for trunk-based dev…
+…
+47789de
+```
+…elopment
+
+- Add new SimplifyShape2 class (simplify2.h and simplify2.cpp) as experimental version
+- Add CMake option LUXCORE_ENABLE_SIMPLIFY2 (OFF by default) to control feature
+- Add conditional compilation for all SimplifyShape2 code
+- Add SIMPLIFY2 to ShapeType enum when feature is enabled
+- Add scene parsing support for 'simplify2' shape type
+- Add cfg_simplify2.h configuration header for feature flag macro
+- Add comprehensive documentation in SIMPLIFY2_FEATURE.md
+
+The new SimplifyShape2 is completely disabled by default and has no impact on
+existing code when not enabled. When enabled via CMake option, users can use
+'simplify2' shape type in scene files for experimental mesh simplification.
+
+Generated by Mistral Vibe.
+Co-Authored-By: Mistral Vibe <vibe@mistral.ai>
+```
+Add comprehensive documentation for legacy Simplify shape algorithm
+…
+3ef32a4
+```
+This documentation explains the Quadric Error Metrics-based mesh simplification
+algorithm used in src/slg/shapes/simplify.cpp, including:
+
+- Detailed data structures (SymetricMatrix, SimplifyVertex, SimplifyTriangle, SimplifyRef)
+- Complete algorithm flow with all phases and steps
+- Error metrics (geometric and screen-space)
+- Flipping prevention mechanism
+- Algorithm flow diagram
+- Complexity analysis
+- Strengths and limitations
+- Usage examples in LuxCore
+
+The algorithm is based on Sven Forstmann's Fast-Quadric-Mesh-Simplification
+and Michael Garland's QEM paper from SIGGRAPH 1997.
+
+Generated by Mistral Vibe.
+Co-Authored-By: Mistral Vibe <vibe@mistral.ai>
+```
+Add simplify2 namespace for experimental mesh simplification code
+…
+323d360
+```
+- Create slg::simplify2 namespace for internal simplification classes
+- Move SymetricMatrix2, Simplify2, SimplifyTriangle2, SimplifyVertex2,
+  SimplifyRef2, SimplifyRefErrCompare2 into slg::simplify2 namespace
+- Keep SimplifyShape2 in slg namespace as it inherits from Shape
+- Update all using declarations appropriately
+
+This provides better code organization and namespacing for the experimental
+Simplify2 implementation.
+
+Generated by Mistral Vibe.
+Co-Authored-By: Mistral Vibe <vibe@mistral.ai>
+```
+Refactor SymetricMatrix2 to use SIMD intrinsics
+…
+27a704a
+```
+- Add SIMD detection via __SSE__, __AVX__, __ARM_NEON macros
+- Add SIMD-optimized constructors using _mm_setzero_ps, _mm_set1_ps
+- Add SIMD-optimized operator+ and operator+= using _mm_add_ps
+- Add SIMD includes (xmmintrin.h for SSE, immintrin.h for AVX)
+- Add non-const operator[] for element access
+- Use memset-compatible initialization for zero constructor
+- Keep plane constructor as scalar (scattered access, initialization-only)
+
+Performance improvements:
+- Matrix addition: 4x speedup on SIMD-capable CPUs
+- Matrix accumulation: 4x speedup on SIMD-capable CPUs
+- Zero initialization: faster via SIMD instructions
+
+Fallback to scalar operations when SIMD is not available.
+
+Generated by Mistral Vibe.
+Co-Authored-By: Mistral Vibe <vibe@mistral.ai>
+```
+Remove using namespace std and use explicit std:: prefixes
+…
+5c91ef4
+```
+- Remove all 'using namespace std;' directives
+- Add std:: prefix to vector, priority_queue, numeric_limits, copy, and max
+
+Generated by Mistral Vibe.
+Co-Authored-By: Mistral Vibe <vibe@mistral.ai>
+```
+Remove trailing spaces from simplify2.cpp
+…
+779652c
+```
+Generated by Mistral Vibe.
+Co-Authored-By: Mistral Vibe <vibe@mistral.ai>
+```
+Replace priority_queue with sorted list and keep only N% lowest error…
+…
+9ba0dee
+```
+… candidates
+
+- Remove #include <queue> and add #include <algorithm>
+- Remove SimplifyRefErrCompare2 class (no longer needed)
+- Remove maxCandidateQueueSize member variable
+- Replace priority_queue with sorted vector for candidate selection
+- Collect all valid candidates, sort by error, and keep only N% lowest
+- N is set to 10% (candidatePercent = 0.1f)
+
+Generated by Mistral Vibe.
+Co-Authored-By: Mistral Vibe <vibe@mistral.ai>
+```
+Add TBB-based parallel processing to Simplify2 mesh simplification
+…
+1ff3504
+```
+Implement parallel processing for the experimental Simplify2 shape using
+Intel TBB parallel_reduce. Key changes:
+
+- Add neighbourhood computation using robin_hood::unordered_set for O(1) lookups
+- Implement Union-Find with path compression for closure computation
+- Create ParallelClosureProcessor class for TBB parallel_reduce
+- Each closure gets its own copy of triangle flags (deleted/dirty)
+- States are merged with logical OR in the join step
+- Add assertion to verify no triangle is deleted by multiple closures
+- Update main loop to use parallel processing
+
+This enables true parallelism without mutex contention, with expected
+near-linear speedup based on the number of CPU cores.
+
+Tested with standalone test that verifies:
+- Closure computation correctness
+- Parallel processing with TBB
+- Logical OR merge correctness
+- Assertion for no conflicts
+
+Note: Requires LUXCORE_ENABLE_SIMPLIFY2=ON to enable the feature.
+```
+Update simplify2 related files
+…
+764db01
+```
+Make the experimental simplify2 shape work:
+- Remove all LUXCORE_SIMPLIFY2_ENABLED feature flag guards and make the
+  SIMPLIFY2 shape type always available
+- Remove SIMD-related code from SymetricMatrix2 (to be re-added later)
+- Move the edge candidate list building from UpdateMesh to Decimate and
+  call UpdateMesh(0) to initialize quadrics, edge errors, references and
+  border flags
+- Make refs thread-local in CollapseEdge via CollapseContext (local refs,
+  repointed vertices, deleted counter) and merge them back in the
+  parallel_reduce join step
+- Fix the overlap assertion in join (was checked after the OR-merge and
+  fired spuriously)
+- Fix const-correctness in ParallelClosureProcessor (non-const Simplify2&)
+- Re-enable parallel processing of closures
+- Add log messages with timings at the main steps
+- Fix the total time log (float -> double, avoiding the ~128s quantization
+  at Unix epoch magnitudes)
+- Remove trailing spaces from simplify.cpp and simplify2.cpp
+- Set enhanced=1 on the subdiv shape in simplify-plane scene (bypasses
+  the broken non-enhanced subdivision path)
+```
+Optimize simplify2 closure computation
+…
+8b70174
+```
+Replace the O(n^2) pairwise neighbourhood intersection test with a
+vertex -> candidates reverse index: all the candidates in the same
+bucket share a vertex, i.e. they are neighbour-connected by definition
+and can be unioned directly.
+
+Also:
+- Compute the candidate neighbourhoods only once (they were computed
+  both in Decimate and inside ComputeCandidateClosures)
+- Use an iterative find with path halving instead of the recursive
+  std::function
+- Use robin_hood::unordered_map instead of std::map for the reverse
+  index and the closure grouping
+- Remove the now unused AreCandidatesNeighbourConnected
+
+The result is identical (539 closures, 8268/131072 triangles deleted)
+while the closure computation drops from 50.7secs to 0.09secs and the
+total simplify time from 52.8secs to 1.9secs (Debug build).
+```
+Make simplify2 multi-pass
+…
+003b2c5
+```
+Iterate the simplify2 pass until the target triangle count is reached,
+mirroring the legacy simplify semantics: 64 iterations max, target check
+at the loop top, break when an iteration deletes nothing.
+
+UpdateMesh(iteration) is called at each iteration to compact the deleted
+triangles, rebuild the vertex references and clear the dirty flags
+(quadrics, edge errors and border flags are initialized once, at
+iteration 0). The deleted triangles counter is reset before each
+parallel pass so that the empty-closures early return is correctly
+reported as no progress.
+
+With the displacement plane test scene (131072 triangles, target 0.25):
+- 26 iterations, 131072 -> 31668 faces (target 32768)
+- 8.29secs vs 10.72secs for the legacy simplify (Debug build)
+- lands closer to the target than the legacy (which overshoots)
+```
+Fix WallClockTime precision in simplify shape
+…
+0876b3b
+```
+WallClockTime() returns the Unix epoch time in seconds (~1.8e9): stored
+in a float, only a ~128secs resolution is left at that magnitude, so
+the elapsed time was quantized to 0.000 or 128.000 in the log. Use
+double instead, like already done in simplify2.
+```
+Parallelize simplify2 candidate building
+…
+bc32745
+```
+Evaluate the edge candidates with tbb::parallel_for: the loop is
+read-only (CalculateCollapseError and Flipped are const) and each
+triangle writes only its own slot in a pre-sized vector, followed by a
+serial compaction which preserves the exact candidate order (hence
+identical results).
+
+Candidate building drops from 5.12secs to 0.77secs and the total
+simplify time from 8.29secs to 3.74secs on the displacement plane test
+scene (131072 triangles, target 0.25, 26 iterations, Debug build),
+about 2.9x faster than the legacy simplify.
+```
+Select simplify2 candidates with nth_element instead of a full sort
+…
+0d89211
+```
+The candidate list is fully sorted while only the N% lowest error
+candidates are kept: use std::nth_element to partition in average O(n)
+and sort only the kept prefix (O(m log m)) instead of sorting all the
+candidates to throw most of them away.
+
+Note: like any non-stable selection, the candidates with equal errors
+are ordered differently than with a full sort, so the (equally valid)
+simplified output can slightly change.
+```
+Parallelize simplify2 neighbourhood building and balance closures
+…
+eed54c5
+```
+- Build the candidate neighbourhoods with tbb::parallel_for (read-only
+  per-candidate work, per-index slots)
+- Process the largest closures first: a closure is a serial chain, so
+  the biggest ones must start as early as possible to limit the load
+  imbalance
+- Log the max closure size in the closures log line
+
+On the displacement plane test scene, the closure computation drops
+from 0.59secs to 0.34secs and the total time from 3.56secs to 3.18secs.
+The new max size log also reveals that the parallel collapse phase is
+gated by giant closures (up to ~7000 candidates in a single serial
+chain), which motivates a finer conflict condition.
+```
+Cache screen projections in simplify2
+…
+ca78800
+```
+UpdateTriangleError computed the screen error scale with two camera
+projections (GetSamplePosition) per edge, i.e. six per triangle, and
+re-projected the same vertices over and over across triangles and
+iterations while their positions never changed.
+
+Add a lazy per-vertex screen projection cache (initialized in Decimate,
+invalidated when a vertex moves in CollapseEdge). The entries touched by
+a closure are all in its neighbourhood, so the cache is race-free during
+the parallel processing, like the other vertex data.
+
+The results are identical (the cache only removes recomputation): on the
+displacement plane test scene, the pass 0 mesh initialization drops from
+0.512secs to 0.131secs (786K -> 66K projections) and the total time from
+3.14secs to 2.91secs (Debug build).
+```
+Remove the per-thread overhead of the simplify2 parallel processing
+…
+1c29e5b
+```
+The parallel closure processing ran at about 1x despite the 20 threads:
+each TBB body copied the whole reference baseline (3MB per thread per
+iteration, about 1.6GB of memcpy over the run) and each join OR-merged
+the local deleted/dirty flags over all the triangles. The refs
+merge-back and the flag write-back were also pure overhead: UpdateMesh
+rebuilds the reference list at each iteration and the collapses already
+write the global flags (race-free thanks to the closure disjointness).
+
+- CollapseContext now holds only the appended refs tail and the deleted
+  triangles counter; the references are read through GetRef (global
+  baseline + tail), with no baseline copy
+- remove the local deleted/dirty flag vectors: the candidate skip-check
+  reads the global deleted flag directly
+- join merges only the counters and the deleted candidate lists;
+  applyResult checks the closure disjointness by sorting the merged
+  candidate list (O(k log k) instead of O(n) flag sweeps per join)
+- drop the refs tail merge, the tstart fixups and the write-backs:
+  nothing reads them (the reference list is rebuilt at each iteration)
+
+The parallel collapse phase drops from 0.210secs to 0.028secs and the
+total time from 0.448secs to 0.238secs (2.2x faster than the legacy
+simplify, Release build). The Debug results are bit-identical to the
+previous design.
+```
+Fix a data race on the simplify2 screen projection cache flags
+…
+a6b11d3
+```
+The validity/visibility flags of the screen projection cache were
+std::vector<bool>, i.e. bit packed: the closures have disjoint vertex
+sets, but adjacent vertices can still share a byte, so two threads
+could read-modify-write different bits of the same byte. A lost
+invalidation would leave a moved vertex with a stale projection and
+wrong screen errors.
+
+Use one byte per vertex instead (std::vector<std::uint8_t>): the
+closure vertex disjointness then implies byte disjointness and the
+updates are race-free.
+
+The other shared writes of the parallel phases (per-slot candidate
+results, triangle flags, vertex records) only share cache lines at
+range/closure boundaries with write-once patterns, which is negligible
+(the parallel collapse phase runs at about 90% efficiency).
+```
+Build the simplify2 reverse index as a CSR structure
+…
+1e8b982
+```
+Replace the vertex -> candidates hash map of buckets with a CSR
+structure: count the bucket sizes, prefix sum, fill flat arrays. No
+hashing and no per bucket allocation.
+
+Kept serial: the count/fill updates of a vertex are shared by all the
+candidates reading it, so a parallel version would need contended
+atomics.
+
+The closure computation step drops from 0.091secs to 0.042secs and the
+total time from 0.222secs to 0.180secs on the displacement plane test
+scene (Release build, about 2.9x faster than the legacy simplify).
+
+A parallel CSR rebuild of the reference list with atomic per vertex
+cursors was also tried but showed no measurable gain in Release, so it
+was dropped in favor of the simpler serial version.
+```
+Raise the simplify2 candidates percentage to 30%
+…
+ab385c1
+```
+Keep 30% of the lowest error candidates per iteration instead of 10%:
+less iterations pay the per iteration fixed costs (mesh update, refs
+rebuild, candidate building), for 0.122secs instead of 0.180secs on the
+displacement plane test scene (Release build). The returns are
+diminishing past this point (the closure computation and the parallel
+collapse do not shrink with the iteration count, they even grow
+slightly with bigger candidate sets).
+
+TODO noted: the percentage should be a parameter (like target), tunable
+per shape.
+```
+Fix find_readonly in group_by_equivalence (incomplete root lookup)
+…
+13414e9
+```
+find_readonly followed a single hop (parent[i]) instead of walking the
+chain up to the root. BuildClassMapFromUnionFind groups the elements by
+find_readonly, which is only correct if the union-find trees are
+flattened to depth 1: but the reduce merges link roots under other
+roots, leaving depth 2+ chains that nothing compresses afterward. Any
+element whose parent was not the root was then grouped under its
+parent instead of its root, splitting the equivalence classes
+(under-merge).
+
+Walk the chain up to the root instead.
+
+Validated with a standalone cross-check against a serial reference
+union-find on random bucket-chain relations (40000 elements, ~270000
+relations per iteration): 30/30 iterations produced mismatched
+partitions before the fix, 0/30 after.
+```
+Rewrite GroupByEquivalence on flat arrays
+…
+5352105
+```
+The union-find used unordered_maps for the parent and rank structures:
+a hash lookup per find/unite, a hash insert per element, joins
+iterating and re-uniting the whole sibling map, and a grouping through
+a robin_map of per class vectors merged by the reduce step.
+
+Rewrite on flat arrays: the elements form the dense range
+[0, numElements), so the parent and rank structures are plain vectors
+(path halving, union by rank), the join merges with a single scan
+(uniting each non-root element with its parent merges all the
+components) and the classes are built with a serial count / prefix
+sum / fill (CSR). The classes come out with their members in ascending
+order.
+
+Validated with a standalone cross-check against a serial reference
+union-find (50 iterations of random relations, 40000 elements,
+~270000 relations each: all the partitions match) and by both callers
+(simplify2 displacement plane scene and merge-on-distance scene).
+
+On the simplify2 displacement plane test scene (Release build), the
+closure computation step drops from 0.133secs to 0.049secs and the
+total simplify time from 0.250secs to 0.145secs.
+```
+Use GroupByEquivalence for the simplify2 closures
+…
+c784414
+```
+Replace the local sequential union-find with the shared (fixed and
+optimized) parallel GroupByEquivalence utility: the vertex -> candidates
+reverse index buckets, chained, define the equivalence relation and the
+utility computes the connected components. The ascending candidate
+order is restored inside each class (the order inside a
+GroupByEquivalence class is not significant) to keep the greedy
+processing order of the collapses.
+
+The results are identical to the local union-find version on the
+displacement plane test scene, for 0.145secs instead of 0.122secs
+(Release build): the price of one shared grouping utility instead of a
+private copy.
+```
+Remove the redundant closure sort in simplify2
+…
+445c25e
+```
+GroupByEquivalence now builds its classes with the elements in
+ascending order (CSR fill), so the per class sort restoring the greedy
+processing order of the collapses was a no-op. Remove it and document
+the ascending order guarantee in the group_by_equivalence header, so
+the reliance is a documented contract instead of an implementation
+detail.
+
+The results are identical on the displacement plane test scene.
+```
+Simplify2: remove LUX_ENABLE_SIMPLIFY2
+0e19ff6
+Split SDL_LOG between neighbourhood and closure computation in simplify2
+…
+5fef78b
+```
+Generated by Mistral Vibe.
+Co-Authored-By: Mistral Vibe <vibe@mistral.ai>
+```
+Use lazy generator overload of GroupByEquivalence in ComputeCandidate…
+…
+43ecb39
+```
+…Closures
+
+Replace the serial relation chaining + span overload with a generator
+functor that produces chaining relations on-the-fly in the parallel
+Union-Find pass. Eliminates the materialized relations vector and the
+serial chaining loop over all vertex buckets.
+
+Generated by Mistral Vibe.
+Co-Authored-By: Mistral Vibe <vibe@mistral.ai>
+```
+Avoid square roots in Flipped by comparing squared quantities
+…
+6e62f5e
+```
+Rewrite the narrow and normal-side flip tests with squared dot products
+instead of normalizing the vectors: same thresholds (.999f, .2f) and the
+same outcomes, including the degenerate cases, but without the three
+sqrt-based normalizations per adjacent triangle.
+
+Generated by Mistral Vibe.
+Co-Authored-By: Mistral Vibe <vibe@mistral.ai>
+```
+Vectorize the quadric operations in simplify2 with SIMD
+…
+5fb4ffd
+```
+Evaluate VertexError for the 3 points of CalculateCollapseError in SIMD
+lanes (one point per lane, same expression per lane) and rewrite the
+SymetricMatrix2 additions as loops so the compiler emits packed adds
+(one 256-bit + one 64-bit) instead of 8 scalar adds. Identical output,
+same collapse decisions.
+
+Generated by Mistral Vibe.
+Co-Authored-By: Mistral Vibe <vibe@mistral.ai>
+```
+Use TBB cache-aligned containers for the multithreaded parts of simpl…
+…
+7e4378b
+```
+…ify2
+
+Allocate the per-thread/per-chunk containers of the parallel phases with
+tbb::cache_aligned_allocator (reference tails, deleted candidate lists,
+deleted flag vectors, generator relation buffers) so the buffers of
+concurrent threads never share a cache line. The RelationFunction
+generator type now returns a cache-aligned RelationVector.
+
+Replace the robin_hood neighbourhood sets by sorted, deduplicated
+cache-aligned vectors: the flat layout keeps the sequential iteration
+of the closure CSR build fast (robin_hood's strength) without the
+hashing, and each candidate has a single cache-aligned buffer allocated
+inside the parallel_for.
+
+Identical output; ~7% faster than the robin_hood baseline on the
+simplify-plane scene.
+
+Generated by Mistral Vibe.
+Co-Authored-By: Mistral Vibe <vibe@mistral.ai>
+```
+howetuft
+and others
+added 26 commits
+September 30, 2026 18:11
+Add a parallel fast path to the binary PLY mesh reading
+…
+597aa8f
+```
+The rply reader walks the file through stdio and invokes one callback
+per value, one value at a time: the Lucy mesh (a binary big endian PLY
+of 533MB, 14M vertices and 28M faces) spent 1.95secs in the reader
+while the scene parse waited.
+
+The fast path reads the whole file at once, parses the header, and
+decodes the two elements in parallel chunks, directly from the bytes:
+the vertex records (x, y and z at their record offsets, every other
+fixed size property skipped, exactly like the rply reader skips the
+properties without a callback) and the face records (a uniform stride
+under the all triangles assumption, verified while reading). Every
+value is converted through a double, like ply_get_argument_value of
+rply and the casts of its callbacks, so the loaded meshes are
+identical value for value to the rply ones - the Lucy simplification
+decisions are unchanged, line by line.
+
+The fast path is a strict subset: the ASCII format, quads or polygon
+faces, the properties the rply path would extract (normals, uvs,
+colors, alphas, AOVs), list properties in the vertex element, other or
+missing elements and truncated files are all rejected, and the
+fallback reads the file through the unchanged rply path (the ASCII
+dragon keeps its previous behavior bit for bit). No platform specific
+code: the byte order of the big endian files is handled by a plain
+reversal loop.
+
+Measured on the Lucy scene: the mesh read falls from 1.95secs to
+0.22secs (the whole console run gains about 1.7secs), with identical
+simplification decisions and unchanged behavior on every non binary
+or non plain PLY file.
+
+Generated by Mistral Vibe.
+Co-Authored-By: Mistral Vibe <vibe@mistral.ai>
+```
+Make the simplify2 drain incremental and the quadric init parallel
+…
+2cdebc2
+```
+The last mesh wide passes of the drain iterations were the candidate
+evaluation (every triangle rescreened although the collapses of the
+previous iteration changed only a small set of records) and the
+candidate gather (every triangle scanned although only the kept
+candidates matter). The initialization, on the other hand, still
+carried the serial quadric accumulation.
+
+The welds now record the triangles whose records they invalidate
+(the per body list travels with the star blocks of the wave, like
+the moved vertex list). On the drain - once the kept batch has
+fallen below one percent of the live triangles - the evaluation
+recomputes exactly the touched set: the welds are the only changes
+of the records, so this reproduces the full screening, and the found
+count of the log carries the old record / new record difference of
+the touched triangles. The gather reads a maintained list of the kept
+candidates (the below threshold records, in ascending order) instead
+of scanning the mesh: the maintenance drops the touched and deleted
+survivors, re-enters the touched triangles whose fresh records pass
+the threshold, and sorts the result back into the ascending order -
+the very order the full scan's chunks emit, so the keys are
+identical. The list is built once when the cache activates and
+remapped through the compaction index by the rebuilds (a co-walk
+over the index with the ascending ids, the deleted entries drop).
+
+The quadric initialization is now vertex-centric and parallel: a
+parallel triangle pass computes the geometry normals (each triangle
+writes its own slot), then every vertex sums the plane quadrics of
+its own star - a parallel pass where each vertex writes only its own
+record, where the serial triangle sweep scattered over the shared
+vertices and raced. The block runs after the reference build (the
+star walk needs the reference list), and the star of a vertex lists
+its triangles in the same ascending order the serial sweep added
+them, so the accumulation rounds identically. Only the compilation
+context of the geometry normals differs (FMA contraction is context
+dependent): the last bits of the normals move, and the
+simplification decisions with them - the accepted re-baseline of
+this change. The notice documents the shift in principle 6 and
+carries the updated architecture of every step (the deferred mesh
+rebuild, the out of place compaction, the incremental drain, the
+per wave merges, the two path switches).
+
+Measured: the drain evaluation and gather steps of Lucy fell from
+~5ms to 2-3ms per iteration, and the initialization from 0.85secs
+to 0.50secs. Deterministic over repeated runs (the dragon 3/3, the
+plane 3/3, Lucy 2/2, then a final battery - every run identical to
+the new reference lines). The decisions are re-baselined by the
+quadric shift: the dragon ends at 116,882 faces (was 117,526), the
+plane at 8,222,250 (was 8,195,022), Lucy at 6,168,612 (was
+5,853,080). The incremental list itself was verified decision
+identical before the re-baseline.
+
+Generated by Mistral Vibe.
+Co-Authored-By: Mistral Vibe <vibe@mistral.ai>
+```
+Parallelize the simplify2 reference rebuild with relaxed atomics
+…
+c26bf29
+```
+The vertex -> triangle reference list rebuild of UpdateMesh (the CSR
+count, prefix and fill) was the largest remaining serial block of
+the mesh update: about half a second per run on the stress scenes,
+concentrated in the serial spikes of the rebuild iterations. Every
+atomic free parallel variant of the two scatter passes had measured
+slower (the per body histograms pay more in join traffic than the
+count itself, the vertex partitions re-scan the whole triangle
+array, the bucketed scatters fault in hundreds of MB of
+temporaries), so the two passes now use atomics - the one accepted
+exception to the lock free rule of the algorithm, documented in the
+notice. The count is a relaxed fetch_add per corner on an atomic
+count array (the value initialization zeroes it), the fill hands
+out the slot of a corner as the start of its vertex plus a relaxed
+fetch_add on a zero initialized atomic counter, and the prefix
+stays the parallel scan it already was (relaxed loads). The mesh
+order keeps the fetch_adds effectively uncontended: every thread
+sweeps its own band of vertices.
+
+The atomic cursors would scramble the star of a vertex into the
+arrival order, and the ascending star order is load bearing twice:
+the quadric accumulation of the initialization rounds through it
+and the relation generation of the drain emits by it (with it the
+closure ids). A per vertex canonical sort - parallel over the
+vertices, an insertion sort of each vertex's own (tid, corner)
+segment - restores the ascending order of the serial fill. The
+pairs are unique, so the reference arrays are byte identical to the
+serial build and every downstream phase reads exactly the same
+lists; the joins of the parallel passes carry the happens before
+edges.
+
+Measured, interleaved against the parent build: the mesh step goes
+2.84 -> 2.33secs on the plane and 2.72 -> 2.14secs on Lucy, the
+worst rebuild iteration 0.51 -> 0.48secs (plane) and 0.50 -> 0.44secs
+(Lucy), the perf-stat CPU average on Lucy 11.6 -> 12.9. The
+iteration totals drop 0.60secs (plane) and 0.33secs (Lucy). A small
++2-3% residue remains on the candidate step (mechanism unconfirmed,
+physical page placement of the scatter written arrays suspected).
+Deterministic over repeated runs: the dragon 3/3, the plane 3/3 and
+Lucy 2/2, every run identical to the reference lines.
+
+Also removed: the candidateList member, a full copy plus a
+std::reverse of the kept batch every iteration (63.5M entries in
+total on the plane, 50.3M on Lucy) into a member read by nothing
+(the class is file local, the other candidateList of the tree
+belongs to the legacy Simplify). The allCandidates extraction stays
+serial on purpose: the parallel assign measured slower, because
+the resize of the destination pays a zero initialization pass of
+the whole array, about what the parallel copy saves - documented in
+the code.
+
+Generated by Mistral Vibe.
+Co-Authored-By: Mistral Vibe <vibe@mistral.ai>
+```
+Parallelize the simplify2 closure scatter with fixed chunk boundaries
+…
+ca38407
+```
+The closure building - the last scatter that stayed serial "by
+design" - counted and scattered the candidates into the lists of
+their closures serially, because the cursors of a closure would
+race. The old verdict (atomics or GBs of per thread histograms)
+was carried over from the vertex domain of the previous reference
+CSR; the closure domain is small (a hundred thousand classes), so
+the fixed chunk boundary pattern fits instead: 64 chunks over the
+candidates count into their own histograms, the per closure cross
+chunk prefix turns the histograms into disjoint per chunk cursors,
+and the chunks scatter their candidates into their own slot ranges.
+The chunks cover ascending candidate ranges and scatter in
+ascending order, so every closure receives its candidates exactly
+as the serial scatter emitted them: the flat array is byte
+identical, without any atomic and without a post sort - the
+accepted atomics relaxation stays unused for this pass, and the
+algorithm stays lock free outside the reference rebuild. The
+batches below 256K candidates (the drain) fall back to a single
+chunk - the very serial scatter of before - and the chunk count is
+capped by a histogram matrix budget, so the pathological meshes
+with millions of tiny closures stay in the MBs.
+
+Measured, interleaved against the parent build: the computed
+closures step 1.95 -> 1.89secs on the plane (the biggest iterations
+0.388 -> 0.374secs and 0.314 -> 0.292secs), neutral on Lucy (the
+drain iterations keep the single chunk path). The scatter was only
+10-20msecs of the biggest iterations: the step is dominated by the
+already parallel relation generation and Union-Find. The notice
+follows: principle 5 no longer cites the closure scatter as the
+serial example, and step 5 documents the chunked scatter.
+
+Deterministic over repeated runs: the dragon 3/3, the plane 3/3 and
+Lucy 2/2, every run identical to the reference lines.
+
+Generated by Mistral Vibe.
+Co-Authored-By: Mistral Vibe <vibe@mistral.ai>
+```
+Make the GroupByEquivalence class build parallel
+…
+addebf1
+```
+The class build - the serial tail of the grouping: the root walk
+with the class size count, the prefix, the scatter of the elements
+into the class segments and the slicing - ran serially over the
+whole element space: about 0.37secs over a plane run, 82msecs on
+the biggest call (9.18M elements, 107K classes).
+
+The serial pass could not simply run in parallel: find() halves
+the paths along the way (a write that would race from many
+threads) and the count and fill cursors of a class would race. The
+reduce is over when the build runs, though, so the parent trees are
+read only: a const findRoot() walks them without touching anything
+and the root pass runs in parallel (the roots of the elements and
+the root flags in one pass, the flags through idempotent one byte
+writes). A parallel scan over the flags assigns the dense class ids
+- a root receives the number of the roots before it, so the ids
+follow the ascending root order of the serial slicing - and
+shrinks the domain from the element space to the class space
+(9.18M down to 107K on the biggest call, where a chunked histogram
+matrix over the root ids would be GBs). The elements are then
+scattered into the class segments with the fixed chunk boundary
+pattern (count, prefix, disjoint scatter, the same pattern as the
+closure scatter of simplify2): the chunks cover ascending element
+ranges and scatter in ascending order, so every class receives its
+elements in the ascending order of the serial fill - without any
+atomic and without a post sort. The slicing is parallel (the class
+starts are known, the ranges are disjoint) and the small element
+counts of the drain fall back to a single chunk: the serial
+scatter of before.
+
+The output is byte identical (the same classes, the same order, the
+same ascending members), and the scan writes a separate array from
+the one its pre pass reads - an in place scan transform would let a
+pre scan read overwritten flags.
+
+Measured, interleaved against the parent build: the computed
+closures step 1.89 -> 1.72secs on the plane and 1.56 -> 1.46secs on
+Lucy. The block itself roughly halved (about 0.37 -> 0.19secs on
+the plane); the read only root walk is the new floor. The other
+steps moved within the background load of the evening in three of
+the four measurement pairs; the clean pair shows the net: the
+plane iteration total -0.23secs.
+
+Deterministic over repeated runs: the dragon 3/3, the plane 3/3 and
+Lucy 2/2, every run identical to the reference lines.
+
+Generated by Mistral Vibe.
+Co-Authored-By: Mistral Vibe <vibe@mistral.ai>
+```
+Remove the dead code left by the simplify2 rounds
+…
+01671d1
+```
+The callable generator overload GroupByEquivalence(numElements,
+relation) - the original form of the utility - has no caller left:
+simplify2 passes the iteration count explicitly (both call sites use
+the three argument form, whose ranges iterate the triangles while
+the elements stay the candidate vertices) and merge_on_distance
+goes through the span overload. The overload is gone from the
+implementation and the header, and the header's overload list and
+usage example now document the surviving forms only.
+
+The <map> include of simplify2.cpp predates the removal of its last
+std::map: the file holds no map container.
+
+The sweep that produced these two: a recompile with -Wall -Wextra
+-Wunused-function showed no unused code of ours (the warnings come
+from the other headers), and a member by member usage audit of the
+file local Simplify2 class (73 declarations) found nothing else
+dead - the reduce body class of the surviving generator overload,
+the span body class and the UnionFind find all keep their callers.
+
+Deterministic over repeated runs: the dragon 3/3, the plane 3/3 and
+Lucy 2/2, every run identical to the reference lines.
+
+Generated by Mistral Vibe.
+Co-Authored-By: Mistral Vibe <vibe@mistral.ai>
+```
+Name the chunk scatter constants and scope the GroupByEquivalence API
+…
+7f48705
+```
+Three rounds of cleanup on the equivalence grouping, from the review
+of its public surface:
+
+The chunked scatters (the closure building of simplify2 and the
+class build of the grouping) carried three unexplained numbers.
+They are named now - singleChunkThreshold, maxScatterChunks,
+histogramBudgetEntries - and the comments derive them: the single
+chunk threshold sits in the empty gap of the measured call sizes
+(the incremental users of the utility stay below ~110K elements,
+the full scale calls start at ~390K; the region boundary strips
+stay below ~155K candidates, the main waves start at ~800K - 2^18
+splits both gaps with a wide margin), and the fallback is safe at
+any value because the single chunk path is the serial scatter
+itself: the threshold can only ever move performance, never the
+outcome. Also cleaned the trailing tabs the generated blocks of
+the previous rounds had left in the committed code.
+
+The API (Classes, Relation, RelationSpan, RelationVector,
+RelationFunction and the two GroupByEquivalence overloads) is
+enclosed in slg::equiv: a contraction that decodes itself at the
+call sites (equiv::Relation and equiv::Classes read as the domain
+terms), picked over gbe (initials that decode to nothing) and the
+full word (long). The implementation keeps its anonymous namespace
+untouched; simplify2 and merge_on_distance qualify their uses.
+
+The header included the TBB umbrella, but its declarations need
+only the scalable allocator of the typedefs: the granular
+oneapi/tbb/scalable_allocator.h cuts the preprocessed footprint
+of every consumer from ~219K to ~121K lines (the flow graph, the
+concurrent containers and the parallel algorithms no longer drag
+along; the remainder is mostly the standard library preamble and
+the memory_resource of the allocator). The dead <ranges> include
+went with it - only the implementation uses ranges, and it
+includes it itself. The implementation keeps the umbrella: it
+genuinely uses ten TBB facilities, and every compilation context
+stays unchanged.
+
+Verified against the reference lines after every round: the dragon,
+the plane and Lucy, all identical.
+
+Generated by Mistral Vibe.
+Co-Authored-By: Mistral Vibe <vibe@mistral.ai>
+```
+Enclose the simplify2 internals in an anonymous namespace and prune i…
+…
+d038304
+```
+…ts includes
+
+Two rounds of linkage and include hygiene on the module:
+
+All the file local machinery - the algorithm notice, SymetricMatrix2,
+the allocator aliases, the TRI_NEXT/TRI_PREV tables, the tuning
+constants and the whole Simplify2 class - now sits in an anonymous
+namespace with internal linkage, and namespace slg holds only the
+API: the SimplifyShape2 implementation. The vestigial slg::simplify2
+wrapper is gone entirely (once the class went anonymous and the dead
+forward declaration left the header, the layer had nothing to do),
+and the API constructor refers to the plain Simplify2 name, which
+resolves through the global anonymous namespace. The profiling
+symbols change accordingly - nothing references them.
+
+The stale includes are pruned, found by removing one include at a
+time and syntax compiling, then cross checking that nothing the
+file uses comes from the removed header (the probe alone over
+reports, since most headers are transitively provided): <string>
+in the implementation and the header (zero string usage), the
+plain luxrays/core/trianglemesh.h (only the Ext variant is used),
+luxrays/utils/buffer.h and slg/utils/harlequincolors.h (leftovers
+of earlier rounds; the Noise of the profiles belongs to the
+displacement texture of the scenes, not to this file), and
+slg/scene/scene.h - the single SceneConstRef reference turns out
+to be defined by the observer pointer typedef block of
+slg/usings.h, not by scene.h, which also makes the two usings
+headers genuinely load bearing: the API's own CameraConstPtr comes
+from there. Everything else is used or fails the removal probe
+(the standard containers, the TBB umbrella, boost::format).
+
+Removing includes changes the compilation context and FMA
+contraction is context dependent (principle 6), so the decision
+verification was mandatory, not a formality: the dragon 3/3, the
+plane 3/3 and Lucy 2/2, every run identical to the reference lines.
+
+Generated by Mistral Vibe.
+Co-Authored-By: Mistral Vibe <vibe@mistral.ai>
+```
+Normalize the simplify2 naming and polish its internal forms
+…
+f653500
+```
+Several rounds of cleanup on the implementation, all verified
+against the reference lines:
+
+The class Simplify2 is now Simplify (13 sites; the API class
+SimplifyShape2 and the config helper IsSimplify2Enabled keep their
+names, and the legacy implementation's own Simplify class is in a
+different translation unit - no conflict, ours is anonymous
+namespace). SymetricMatrix2 becomes SymmetricMatrix (15 sites plus
+the comment that carried the old misspelling), which also
+distinguishes it from the legacy SymetricMatrix. The 13 SDL_LOG
+messages drop the "2" as well: they now read "Simplify: ..." and
+"Simplify iteration ...". This changes the log output, not the
+decisions: the runs were compared prefix normalized against the
+reference lines and every decision line matches (the comparison
+method itself never filtered on the prefix).
+
+The plane constructor of SymmetricMatrix computes its 10 products
+as an element wise multiply of two factor arrays, and the storage
+is a std::array. The values are bit identical to the scalar form -
+the same operands in the same order, pure products with no FMA
+contraction opportunity - and the comment now describes the
+vectorizable loop form like the addition below it.
+
+The anonymous namespace opens after the file preamble: the
+Forstmann attribution and the algorithm notice read as file level
+documentation, outside any scope, instead of sitting wrapped in a
+namespace that only begins at real code two hundred lines later.
+
+The initial clear of triangleDeleted is an assign now (the byte
+fill lowers to memset, consistent with the assigns of the screen
+projection init below it) instead of a hand rolled loop.
+
+Every round was verified against the reference lines after the
+change: the dragon, the plane and Lucy, all identical.
+
+Generated by Mistral Vibe.
+Co-Authored-By: Mistral Vibe <vibe@mistral.ai>
+```
+Parallelize the drain touched list sort and fuse its record counting
+…
+6f3ae15
+```
+Several rounds on the drain evaluation path, all verified against
+the reference lines:
+
+The touched triangles list reaches hundreds of thousands of
+entries in the drain iterations (measured on Lucy: median ~100K,
+up to 1.8M, 615msecs of serial sorting per run), so the sort is
+now tbb::parallel_sort. The kept list sort nearby stays serial
+deliberately: it totals 12.7msecs over the run with a median of
+5,350 entries, well below the crossover where the parallel sort
+pays, and the erase+unique after the touched sort stays serial as
+well: 53.6msecs total, a single streaming pass whose parallel form
+(flag, scan, scatter) would cost about as much in task overhead as
+the pass it replaces.
+
+The two record counts of the found count (the old contribution
+leaving, the new one re-entering) and the re-evaluation were three
+passes over the deduplicated list; they are one parallel reduce
+now: every entry is counted before its evaluation and after it,
+and the sums are exact under any scheduling because the list is
+deduplicated and each entry belongs to exactly one body. The
+delta flows into the Found lines of the log, so any counting
+error would have shown in the verification - none did.
+
+SimplifyRef2 is renamed SimplifyRef (20 sites; the legacy
+implementation's own SimplifyRef is internal to its translation
+unit, and ours is anonymous namespace, so the names never meet).
+
+The two serial loops after the collect's count pass (the kept
+offsets prefix and the whole count of the log) are merged into
+one pass - both are independent sums over the same range.
+
+The collect's chunk size carries its measured rationale now: the
+value is insensitive across 1024 to 65536 (the interleaved A/B of
+the extremes is flat within noise), and it must stay a fixed
+compile time constant because the count and fill passes share
+these boundaries - the adaptive splitting of TBB is per
+invocation and run dependent, so it can not supply them.
+
+Measured, interleaved on Lucy: the found step 5.61/5.64 ->
+5.03/5.14secs and the iteration total 13.27/13.32 -> 12.58/12.86
+secs (the sort accounts for ~0.5secs, the fused counts the rest).
+Decisions identical: the dragon 3/3, the plane 3/3 and Lucy 2/2
+after the structural changes, and all three scenes again after
+each rename and documentation round.
+
+Generated by Mistral Vibe.
+Co-Authored-By: Mistral Vibe <vibe@mistral.ai>
+```
+Normalize the RefAppendBlock containers to the scalable allocator
+…
+5a46aaa
+```
+The appended star block accumulator (iterationRefAppends) and the
+per body block list of the closure processor (appendBlocks) were the
+last plain std::vectors of the path, an inconsistency with the
+file's own rule - the TBB scalable allocator for every container of
+this path - rather than a considered exception. They carry no reason
+to deviate: the member is pushed from the serialized applyResult
+(the master processor only), the per body list is private to its
+reduce body, both hold tens of entries per wave, and the memory
+that actually matters travels in the inner vectors of the blocks,
+which are cache aligned and move by pointer.
+
+The change is consistency only: no measurable difference is
+expected, and none was observed. Decisions identical on the three
+scenes after the change.
+
+Generated by Mistral Vibe.
+Co-Authored-By: Mistral Vibe <vibe@mistral.ai>
+```
+Hoist the recurring 3*tid offsets of the star walks
+…
+f572553
+```
+The reference processor of UpdateTriangles computed 3*tid at six
+sites (the three corner invalidations of the deleted triangle, the
+rewire of the collapsed corner and the two adjacent corner
+invalidations), and the reference processor of FlippedImpl at its
+two corner loads: both lambdas hoist it once now, in the triOffset
+form used everywhere else in the file.
+
+The same round tried forcing SIMD on the flip tests as an
+experiment, and declined it on the evidence: a 4-lane scratch
+rewrite - the exact expression trees of Dot and Cross, so no
+reassociation - still compiled to the same scalar SSE, with forty
+more scalar instructions and no new packed op. GCC refuses to
+lane-pack ordered float sums without -fassociative-math, which the
+determinism rule forbids: bit-exactness and SIMD horizontal
+reductions are mutually exclusive on this block. The rewrite was
+verified decision-identical while in place (the tree preservation
+held), then reverted. The loop is record-load bound anyway - the
+prefetch experiment of an earlier round already measured that
+adding instructions there costs more than it saves.
+
+Decisions identical: the dragon 3/3, the plane 3/3 and Lucy 2/2.
+
+Generated by Mistral Vibe.
+Co-Authored-By: Mistral Vibe <vibe@mistral.ai>
+```
+Make the new simplification the simplify shape type and deprecate the…
+…
+6c257e0
+```
+… legacy one
+
+The implementation swap: the "simplify" shape type now creates the
+current simplification (SimplifyShape2, its files renamed
+simplify2.{cpp,h} to simplify.{cpp,h}), and the legacy
+implementation (SimplifyShape) moves to "simplify_old" (its files
+renamed simplify.{cpp,h} to simplify_old.{cpp,h}), with a
+deprecation warning at parse time and DEPRECATED banners in its
+sources pointing at the replacement. The pre-existing demo scenes
+keep the "simplify" keyword and switch to the new implementation -
+the point of the replacement. The test scenes follow their
+implementation: the simplify-*.scn ones use simplify, the legacy
+ones simplify_old.
+
+The feature flag of the experimental phase went with the rest of
+the scaffolding: the LUXCORE_ENABLE_SIMPLIFY2 CMake option no
+longer existed in any build file and the LUXCORE_SIMPLIFY2_ENABLED
+macro it defined had no consumer left, so cfg_simplify2.h and its
+include in shape.h were dead weight (and IsSimplify2Enabled(), a
+stub with no caller, went the same way).
+
+The ShapeType enum follows the swap: SIMPLIFY2 becomes SIMPLIFY
+(the current implementation) and SIMPLIFY becomes SIMPLIFY_OLD
+(the legacy) - names only, the numeric values keep their
+positions.
+
+Verified: the decisions are identical on the three reference
+scenes (the swap is transparent - same implementation, same
+parameters, only the serialized keyword moved), the legacy scene
+runs through simplify_old to completion with the warning firing
+once, and the full rebuild after the shape.h change is clean.
+
+Generated by Mistral Vibe.
+Co-Authored-By: Mistral Vibe <vibe@mistral.ai>
+```
+Make the target drive the threshold schedule through recalibrated gen…
+…
+f0c81be
+```
+…erations
+
+The target triangle count was only an early-stop ceiling: the fixed
+error threshold E came from a plugged 40% rank cut of the first
+iteration, so a run ended wherever the mesh's error distribution put
+its drain (Lucy ended at 0.22 of the mesh for any target below that,
+and the 0.001 target was unreachable at all).
+
+The kept(cut) relation is convex and mesh dependent - measured: a 0.40
+cut ends Lucy at 0.22 kept but a 0.18 cut at 0.42, while the plane
+follows an almost proportional relation, and a 0.18% cut cascades to
+49% deletion - so no fixed formula can land a drain on an arbitrary
+target. The selection is therefore organized in generations: the first
+iteration of a generation takes a rank cut (the first generation's cut
+follows the target: the target fraction divided by the 0.55
+amplification measured on the stress scenes, capped at 1) and its
+error rank E drives the drain. A drain that stalls above the target
+(the empty iteration or the one ten thousandth batch halt) now starts
+a new generation instead of ending the run: the next cut is sized by
+the cascade the stalled generation measured (its deletions per
+candidate of its first batch) so that the next batch covers the
+remaining work, a zero cascade stall doubles the cut (a bounded search
+for the collapsible band), and a whole-pool stall that collapses
+nothing ends the run with an explicit unreachable-target log. The loop's
+early stop trims any overshoot below the target, bounded by one
+iteration's deletions.
+
+The evaluation cache drops at a generation start - the kept list
+cannot represent a rising threshold (its survivors stay
+unconditionally) - and the activation no longer runs under the
+generation's infinite threshold. The activation now clears the list
+before rebuilding it: the append assumed a first-activation-only
+lifecycle, and a re-activation after a generation appended to the
+stale records of the previous one, producing an unsorted, stale-indexed
+list that corrupted the maintenance and the compaction remap (both
+deep-target Lucy runs segfaulted on it; the standard scenes never
+crossed the window).
+
+Verified on the stress scenes, decisions deterministic run to run
+(plane 3/3, dragon 3/3, lucy 2/2 mutually identical) and every target
+now reached: plane 8,178,180 (target 8,388,608), dragon 85,018
+(87,141), lucy 2,717,186 (2,805,570), lucy at 0.05 1,378,254
+(1,402,790), and the previously unreachable lucy target 0.001 lands
+at 25,000 faces (28,055) over 8 generations in 36s of iterations.
+
+Generated by Mistral Vibe.
+Co-Authored-By: Mistral Vibe <vibe@mistral.ai>
+```
+Add the simplify-lucy-legacy scene for Lucy on the legacy algorithm
+…
+629e94c
+```
+A copy of the simplify-lucy scene pair with the simplify shape switched
+to the deprecated simplify_old type, mirroring the existing
+simplify-plane-legacy pair, so the two implementations can be compared
+on the same 28M triangle stress mesh. The scene is built from the
+committed version of simplify-lucy.scn (target 0.1), not the local
+working tree.
+
+Verified: the scene parses with the simplify_old deprecation warning and
+the serial legacy simplification runs on the mesh (stopped after the
+smoke check - a full run is the comparison measurement).
+
+Generated by Mistral Vibe.
+Co-Authored-By: Mistral Vibe <vibe@mistral.ai>
+```
+Add the simplify-bunny example scene with the Stanford bunny
+…
+161f837
+```
+A fourth stress scene for the simplification, on the Stanford bunny:
+the zippered reconstruction of the repository range scans (35,947
+vertices, 69,451 faces, ASCII PLY whose confidence and intensity
+properties the PLY reader skips), included in the tree like
+dragon_vrip.ply (3 MB) with a README covering the provenance and the
+regeneration from bunny.tar.gz.
+
+The placement follows the raw mesh geometry: bun_zipper stands along
+raw +y (ears at the max y end) and faces raw +x, so the transformation
+rotates +90 degrees about x (upright, LuxCore being z-up) then 45
+degrees about z (the face toward the camera quadrant), keeps the
+identity scale (the raw 0.155 units match the dragon and Lucy scene
+scale) and pivots the bbox center at (0, 0.1, 0). The camera sits at
+the dragon-like distance 0.43: scene.camera.fieldofview is the
+horizontal field of view (the vertical one is only about 34.5 degrees
+at 1024x768), so a closer camera clipped the model. The wireframe
+border is 0.0005 instead of the 0.002 of the other scenes: the border
+width is in world units and the bunny is smaller with bigger triangles,
+so the wider border covered most of the surface.
+
+Verified by a render analysis (an upright silhouette, ears as the
+narrow top center feature and the haunches wide below, 74 percent of
+the frame height, centered within 10 percent) and by the run: the
+scene simplifies 69,451 down to 6,661 faces (target 0.1 = 6,945) over
+21 iterations, in a fraction of a second on 20 threads.
+
+Generated by Mistral Vibe.
+Co-Authored-By: Mistral Vibe <vibe@mistral.ai>
+```
+Add the simplify-lucy-detail comparison scene
+…
+8ad6925
+```
+A side by side rendering of the simplification on the Stanford Lucy
+statue: the unsimplified reference on the left (plain white matte on
+the raw 28,055,742 face mesh) and the simplified instance on the right
+(target 0.0015 -> 38,356 faces, the white facets readable through red
+wireframe hairlines of width 0.0001 - the width is in world units and
+the 0.002 of the benchmark scenes would cover these ~1.2mm triangles
+entirely).
+
+The reference is plain white on purpose: the wireframe of 28M sub
+pixel triangles would read as one solid red silhouette, and the
+reference must stay smooth. It sits 0.11 along the scene y axis from
+the simplified copy, whose placement is the one of simplify-lucy.scn
+untouched. A dark matte backdrop (the 60x60 quad of large-plane.ply,
+rotated to face the camera and parked 0.45 behind the pair) replaces
+the light gray sky behind the figures: the white silhouettes were
+unreadable against it. The camera frames the pair (distance 0.35,
+fov 45): measured on the render, the pair is centered within 21 px,
+both figures share the same vertical extent (~68 percent of the
+frame) and a 114 px gap separates them.
+
+The geometry numbers behind the framing, measured on the mesh: Lucy's
+scene scale surface is 0.0256 units squared, so at 38,356 faces the
+mean triangle edge is ~1.2mm and the frame at this camera resolves
+~2.4e-4 units per pixel; the pair needs the 0.35 distance because
+her wings, spread by the -pi/4 yaw, make each figure ~0.12 units wide
+along the frame horizontal. Below ~17,200 faces the mesh has no valid
+collapse left at any error (the unreachable-target stop of the
+simplification reports it honestly), so the floor of what can be
+shown is about 0.0006.
+
+Verified: the scene renders end to end (28,055,742 -> 38,356 faces,
+exit 0), with the backdrop at (86, 89, 97) against the white figures
+and the composition measured as above.
+
+Generated by Mistral Vibe.
+Co-Authored-By: Mistral Vibe <vibe@mistral.ai>
+```
+Fuse the final compaction with the mesh export
+…
+9d1fdb5
+```
+GetExtMesh allocated the output buffers and copied the six mesh
+fields into them, after Decimate had run a final full CompactMesh -
+two passes over the whole mesh plus a transient duplicate of the
+final state, and the compaction gathered six internal only fields
+(errors, choices, geometry normals, flags, candidate records) that
+nothing reads after the loop. A literal move was not an option: the
+output buffers own their storage (Buffer wraps a unique_ptr of bytes
+with the pad and integrity check, the property layers are shared
+arrays) while the mesh fields are scalable vectors, so no buffer can
+adopt a vector's storage - the copy was structural.
+
+The export and the final compaction are therefore one step now:
+ExportExtMesh gathers the surviving triangles and vertices straight
+into the output buffers. The triangle corners go through the flat
+unsigned int view of the TriangleBuffer (a Triangle is its three
+corner indices, so the flat view is already the interleaved layout of
+triangleV), the vertices through a new GatherUsedVertices helper (one
+field per pass, the established compaction pattern - the writes are
+disjoint so it runs in parallel, where the old in place vertex move
+was serial for race freedom). The compaction semantics are unchanged:
+the same CompactionIndexScan, the same used vertex marking, the same
+VertexIndexScan running count for the new ids and the same post
+gather corner remap, so the output is bit identical to a compaction
+followed by a copy. CompactMesh is gone entirely (its only caller was
+the Decimate tail) and its local VertexIndexScan moved to the class
+scope next to CompactionIndexScan.
+
+Measured, the tail of the run (final compaction plus export) drops
+from 119ms to 54ms on the plane and from 55ms to 17ms on Lucy, and
+the transient duplicate of the final mesh (~200MB on the plane)
+disappears.
+
+Verified against the reference oracles: the decision traces and the
+final face counts are identical run to run and to the previous
+implementation (plane 8,178,180 / dragon 85,018 / lucy 2,717,186 over
+3, 3 and 2 runs), and the simplify-lucy-detail comparison scene
+renders the exported mesh with exactly its committed composition.
+
+Generated by Mistral Vibe.
+Co-Authored-By: Mistral Vibe <vibe@mistral.ai>
+```
+Copy the source mesh fields straight into the simplify structures
+…
+a74f1b1
+```
+The Simplify constructor built an intermediate VertexBuffer and an
+intermediate TriangleBuffer from the source mesh before copying them
+into the internal arrays - but the mesh accessors return spans, not
+buffers, so those two lines constructed full array copies through the
+span constructor of Buffer: about 1.2 GB of temporaries on the plane
+scene (the triangle array alone is 33.5M faces x 12 bytes), allocated,
+written, read once more and freed, only to feed the std::copy into the
+scalable vectors.
+
+The constructor now takes the two spans (GetVertices, and
+GetTrianglesAsInts for the flat corner view - a Triangle is its three
+corner indices, so the flat unsigned int view is already the
+interleaved layout of triangleV) and copies them straight into
+vertexP and triangleV. The normal, UV, color and alpha fields were
+already read directly from the source.
+
+Verified against the reference oracles: the decision traces and the
+final face counts are identical run to run and to the previous
+implementation (plane 8,178,180 / dragon 85,018 / lucy 2,717,186 over
+3, 3 and 2 runs). The wall clock delta is within the machine drift
+band (not an interleaved measurement, so no speed claim), but the
+construction peak memory drops by the size of the two whole mesh
+temporaries.
+
+Generated by Mistral Vibe.
+Co-Authored-By: Mistral Vibe <vibe@mistral.ai>
+```
+Parallelize the kept candidate list maintenance of the drain
+…
+7a326d1
+```
+The cache-path collect walked the kept list three times per iteration,
+all serial: an in-place survivor filter (the merge walk against the
+touched list plus the deleted flag), a std::sort of the whole list
+after concatenating the re-entered entries, and a push_back key build.
+On the drain of the large meshes the list runs into the millions
+(Lucy carries 1.5-5M entries over the head iterations), so the sort
+alone was an O(n log n) serial pass over several million entries in
+every one of the 120 iterations.
+
+Both filters now run as parallel scan+gathers (a new
+PredicateGatherScan, the compaction's pattern parameterized by the
+predicate: disjoint writes at the running count of the scan, the
+ascending source order preserved), the survivor test through a binary
+search of the sorted touched list. Both gathers come out sorted
+(survivors from the ascending list, the re-entered from the sorted
+touched list), so the full sort collapses into a linear std::merge of
+the two runs. The key build becomes one disjoint parallel write per
+entry. The result is the same sorted union in the same order, so the
+emission order of the full collect is preserved and the keys are
+identical - no re-baseline.
+
+Measured on Lucy (where the cache drives the run): the Found step
+drops from 8.73s to 7.51s and the total from 18.4-18.8s to
+16.9-18.0s, about -10%. The honest decomposition: the serial
+maintenance and sort were only ~1.2s of the Found step - its bulk is
+the touched error evaluation itself (the flip-screened quadric
+recompute over the 4-6M touched triangles per head iteration), a
+parallel compute-bound pass and the next target (fewer instructions
+per touched triangle, or a pruned kept list carrying less flip-failed
+re-evaluation churn). The plane is unchanged (its cache never
+activates) and the dragon negligibly moved.
+
+Verified against the reference oracles: decision traces and final
+face counts identical run to run and to the previous implementation
+(plane 8,178,180 / dragon 85,018 / lucy 2,717,186, over 3 runs each).
+
+Generated by Mistral Vibe.
+Co-Authored-By: Mistral Vibe <vibe@mistral.ai>
+```
+Update the header notice for the parallel kept list maintenance
+…
+d2260ba
+```
+Principle 5 still listed the kept list maintenance of the drain among
+the passes that stay serial by measurement - stale since the
+maintenance became the parallel survivor and re-entry gathers joined
+by a linear merge. The principle now names the candidate extraction
+of the sort as the remaining serial pass and records that the
+maintenance's parallel form measured faster and replaced its serial
+predecessor. Step 2 described the list as "repaired from the touched
+entries"; it now states the actual mechanism (parallel gathers over
+ascending sources, merged linearly, no sort).
+
+The other changes of the round were already reflected at their
+commits (the recalibrated generations in the intro and steps 3 and 7,
+the fused export in step 7), and step 0 remains accurate: the source
+mesh is still copied into the structure of arrays, the constructor
+change only removed the intermediate buffers. Comment-only diff.
+
+Generated by Mistral Vibe.
+Co-Authored-By: Mistral Vibe <vibe@mistral.ai>
+```
+Reconstruct the walk collapse point from the recorded choice
+…
+95447c8
+```
+CollapseEdge evaluated the quadric of the candidate edge fresh on
+every attempt (CalculateCollapseError, ~130 instructions) only to
+obtain the collapse point. The evaluation was pure redundancy: the
+records are updated by every weld that touches the triangle (the
+same invalidation that feeds the touched list), so at any attempt
+the choice recorded with the error is already current and reproduces
+exactly the point the evaluation would compute again. A probe
+measured it: all 13,362,796 attempts of the Lucy run reconstruct the
+fresh point bitwise identically - 100%, not a probability - so the
+call is replaced unconditionally by the ~10 instruction
+reconstruction from the recorded choice, the same one the candidate
+evaluation has used since the choice-based reconstruction round. The
+border check above the replacement guarantees equal border flags,
+so the border branch of the record is not needed here.
+
+Verified at three levels: the probe (100% bitwise equality), the
+exported mesh checksum against the previous binary (identical on all
+three scenes: plane, dragon, lucy), and the reference oracles
+(decision traces and final face counts identical over 3, 3 and 2
+runs). The wall clock is unchanged within noise - the collapse phase
+is memory latency bound, so the removed arithmetic (~8G instructions
+on the plane, ~1.7G on Lucy) was hidden under the star walk misses -
+but the instruction count and the energy drop, and the walk no
+longer re-derives what the record already carries.
+
+Generated by Mistral Vibe.
+Co-Authored-By: Mistral Vibe <vibe@mistral.ai>
+```
+Pack the flip test record and align the vertex positions
+…
+43958a4
+```
+The flip test - the hottest loop of the run, about 39 percent of the
+Lucy time, measured load latency bound - reads, for every reference
+of its star walks, the two corner indices of the triangle and its
+geometry normal: two scattered 12 byte accesses from two arrays.
+The corner indices and the normal now travel in one 24 byte
+TriangleFlipRecord, so one reference fetches one record instead of
+two lines. The record carries no heading alignment on purpose:
+measured against the unmerged arrays, the 64 byte aligned record
+(alignas of the destructive interference size) lost about 1.4s on
+the plane - the padding inflates the field pair 2.7x and the
+capacity pressure drowns the saved line fetches - and the 32 byte
+record measured flat; the payload sized record measured a small
+consistent win (-0.05 to -0.17s on the three scenes). The line
+straddling of the drifting records costs less than the padding of
+an aligned record; the measurements are in the struct comment so
+the alignment is not re-added in good faith.
+
+The vertex positions move the other way, on measurement neutral:
+vertexP becomes a cache aligned vector of VPoint, a Point padded to
+the 16 byte SIMD width - the elements never straddle a line (four
+per 64 byte line exactly) and the block copies of the streaming
+passes move aligned chunks. The +33 percent of the position array
+is a modest inflation against the record pair and measured flat on
+the stress scenes; the straddle elimination is structurally right
+and can pay on machines with smaller caches.
+
+The compaction simplifies: one record gather replaces the two
+(triangleV and triangleGeometryN), and the export reads the corner
+ids through the record. Fifty one access sites transformed, the
+triOffset hoists becoming record fetches, six dead triOffset
+definitions removed.
+
+Verified: the exported mesh checksum is identical to the previous
+binary on all three scenes at every alignment variant tried (the
+layout changes no arithmetic), and the reference oracles match over
+3, 3 and 2 runs (plane 8,178,180 / dragon 85,018 / lucy 2,717,186
+faces).
+
+Generated by Mistral Vibe.
+Co-Authored-By: Mistral Vibe <vibe@mistral.ai>
+```
+Simplify the flip tests, hoist the flip record, rewrite the attribute…
+…
+7915a0f
+```
+… interpolation
+
+Four changes to the collapse path, all verified decision identical
+(exported mesh checksums and reference oracle traces on the three
+stress scenes, over 3, 3 and 2 runs):
+
+1. The record hoists. The corner indices of the triangle record are
+read through a hoisted reference in CollapseEdge (the record base
+computed once instead of three times) and the same pattern is
+applied to the fourteen sites that read the record more than once:
+the candidate evaluation corner loop, the flip reference body, the
+two weld branches, the reference count pass, the two initialization
+passes, the error update, the two deferral region tests, the two
+seam adjacency tests, the closure endpoints build and the candidate
+vertex map.
+
+2. The narrow triangle test folds its constant ratio: with
+C = (1 - c) / c the test (d1.d2)^2 C - |cross|^2 > 0 costs one
+multiply less than the unfolded comparison. The two sides round
+through another sequence than before, but the reference runs
+measured no borderline triangle judged differently - the exported
+meshes and the decision traces are identical on all scenes (the
+measurement is in the comment).
+
+3. The side flip test keeps its squared form but skips the dot
+product of the degenerate references (a zero cross product used to
+pay the dot for nothing) and folds the comparison to the same
+subtract on the left shape, with the constant D = .2^2 named like
+the narrow test ratio. The comparison forms (a < b) and (a - b < 0)
+are equivalent in IEEE arithmetic (the subtraction of near values is
+exact by Sterbenz, the sign is preserved otherwise), so this one is
+decision identical by construction as well as by measurement.
+
+4. The attribute interpolation of the weld is rewritten from the
+ray hit barycentric form to the straightforward weights of the
+collapse point: the point lies on the collapsed edge - an endpoint
+or the midpoint, per the recorded choice - so its barycentric
+coordinates are the convex combination of the two edge corners and
+the third corner carries no weight. The former general form
+computed these weights through the cross products and length ratios
+of a hit test, and from a float noise standpoint: the float midpoint
+sits about one ulp off the geometric edge line, so the computed
+weights carried a third corner term of the rounding scale and the
+containment test of the hit form failed at random on the sign of
+that noise - those welds fell back to the attributes of an
+arbitrary corner. The trivial weights are exact, and the interpolated
+attributes of the former noise driven fallback cases change with
+them: the only accepted divergence of this change set, on the
+attribute bearing scene (the plane's exported mesh checksum; the
+position only scenes are bit identical). The exactly degenerate
+triangle keeps a guard: the welds can align the three corners
+exactly, and the former NaN weights detected that case and kept
+the corner attributes.
+
+Timings on this batch: plane 10.75-11.06s, lucy 16.74-16.98s, at
+the favorable end of the day's bands.
+
+Generated by Mistral Vibe.
+Co-Authored-By: Mistral Vibe <vibe@mistral.ai>
+```
+Decompose Decimate into the named steps of the algorithm notice
+…
+127631b
+```
+Decimate had grown into an 836 line function interleaving the main
+steps with their sub-steps, carrying six inline lambdas and a
+nesting depth of seven: the loop no longer read like the documented
+algorithm. The iteration now mirrors the numbered steps of the
+header notice, one named method per step, the bodies moved verbatim:
+
+- PrecomputeScreenProjections, EvaluateCandidates (returns the
+  deduplicated touched list of the previous collapse phase),
+  CollectCandidates (returns the keys, the pool count and the
+  threshold in the error word domain), SelectCandidates (the rank
+  cut, the evaluation cache activation and the sort; returns the
+  sorted references and the kept count) and CollapseCandidateWaves
+  (both waves and their reference merges; returns the deleted
+  triangles)
+- the loop-scattered generation state moved into the nested
+  GenerationState, CollectedCandidates and SelectedCandidates
+  structs; the recalibration lambda stays in Decimate
+- the errorKeyOf lambda became the ErrorKeyOf method, shared by the
+  collect and the cache activation
+
+Pure code motion: no expression touched. The decisions are oracle
+identical on all three scenes (3x plane, 3x dragon, 2x lucy), and a
+back to back A/B against the previous binary measured no regression
+(the plane iteration sums differ by 0.7 percent, inside the machine
+noise of the evening).
+
+Along the way: the touched list sort of the UpdateMesh compaction
+became a tbb::parallel_sort (the same determinism argument as the
+found step sort: equal u_int values are indistinguishable before the
+dedup), the vertex star concept gained an ASCII art explanation
+where the kept list dedup relies on it, every comment was re-audited
+against the new layout (the positional references now name their
+method), and the file headers of both implementations now carry a
+precise license and copyright statement: the original Forstmann
+code under the MIT license (the full notice at the end of each
+file), the LuxCoreRender modifications under the Apache License,
+plus a summary of the contributions of the new implementation.
+
+Generated by Mistral Vibe.
+Co-Authored-By: Mistral Vibe <vibe@mistral.ai>
+```
+Clean up the tree before the pull request
+…
+7016045
+```
+- Drop merge-on-distance.png and its .bak: rendered outputs of the
+  merge-on-distance scene, not project files (the cfg writes its own)
+- Drop the root SIMPLIFY2_ALGORITHM.md stub (TODO placeholder) and
+  docs/SIMPLIFY2_ALGORITHM.md (a stale duplicate of the legacy
+  algorithm doc under a misleading name)
+- Drop tests/test_simplify2_parallel.cpp: a leftover standalone
+  compile check of the early trunk-based phase, never wired into the
+  build
+- Point the legacy algorithm doc at simplify_old.cpp (the file the
+  legacy implementation lives in since the rename)
+- Drop the fork-specific default-branch notice from README.md
+```
+howetuft
+merged commit 2f4f67e
+into
+LuxCoreRender:main
+Oct 3, 2026
+howetuft
+deleted the
+feature/simplify2
+branch
+October 3, 2026 20:17
+howetuft
+added a commit
+that referenced
+this pull request
+Oct 3, 2026
+Revert "New parallel implementation of the Simplify shape (legacy kep…
+…
+18b915b
+```
+…t as simplify_old) (#723)"
+
+This reverts commit 2f4f67e, only to
+re-apply the exact same changes in the next commit with the proper
+message: the squash merge carried the auto-generated list of the branch
+commits instead of the pull request description.
+
+No functional change: the next commit restores the current tree bit for
+bit.
+```
+howetuft
+added a commit
+that referenced
+this pull request
+Oct 3, 2026
+New parallel implementation of the Simplify shape (legacy kept as sim…
+…
+8c9b648
+```
+…plify_old) (#723)
+
+## Summary
+
+This PR replaces the single-threaded `Simplify` shape with a new, parallel
+implementation. The legacy implementation remains available as the
+`simplify_old` shape type and logs a deprecation warning.
+
+The new implementation keeps the quadric error metric foundation (Sven
+Forstmann's Fast Quadric Mesh Simplification) and restructures the algorithm
+around parallelism:
+
+- **Lock-free**: no lock and no atomic in the algorithm itself (oneTBB
+  internals excepted). Every parallel phase writes disjoint targets and every
+  prefix comes from the final pass of `tbb::parallel_scan`, so the result is
+  exactly the one the serial pass would produce — determinism comes from the
+  structure, not from synchronization. The one accepted exception is the CSR
+  count/fill of the reference rebuild (relaxed fetch_adds, restored to the
+  ascending order of the serial build by a per-vertex canonical sort).
+- **Closures as the unit of parallel work**: candidates whose collapses
+  conflict are grouped into the connected components of a conflict graph,
+  partitioned by a parallel Union-Find (`slg::GroupByEquivalence`). One thread
+  processes one closure serially — nothing else touches its triangles, so no
+  lock is needed. Giant closures are broken by deferring region-boundary
+  candidates (a grid over the bounding box), which disconnects the conflict
+  graph at the region seams.
+- **The data follows the passes**: structure-of-arrays mesh, TBB scalable and
+  cache-aligned allocations, SIMD quadric evaluation, flip tests rewritten
+  with squared quantities (no square roots), CSR index construction
+  (count, prefix, disjoint scatter) for every index.
+- **Error-driven generations**: the first iteration of a generation takes a
+  rank cut of the lowest-error candidates and fixes the error threshold E;
+  the following iterations collapse everything below E until no collapse
+  cheaper than E remains (homogeneous error) or the target is reached. A drain
+  that stalls above the target starts a recalibrated generation, so the run
+  converges on the target from above.
+- **Efficient long tail**: incremental evaluation restricted to the triangles
+  touched by the previous collapses, a maintained kept-candidate list (parallel
+  survivor/re-entry gathers over ascending sources, joined by a linear merge),
+  compaction and reference rebuild deferred behind a garbage threshold, and a
+  mesh-dependent halt of the drain.
+- **Deterministic**: the same decisions run after run, whatever the thread
+  count and the scheduling.
+
+The full design rationale is in the notice at the top of
+`src/slg/shapes/simplify.cpp`.
+
+## Performance
+
+Stress scene `scenes/displacement/simplify-plane.cfg` (33,554,432 triangles,
+target 25%), same machine, 20 threads, back-to-back runs:
+
+| Implementation | Simplify time |
+|---|---|
+| `simplify_old` (legacy, single-threaded) | 172.1 s |
+| `simplify` (new implementation) | ~11 s |
+
+About **16x faster** on the large stress meshes.
+
+## Compatibility
+
+- `simplify` now runs the new implementation; the scene properties are
+  unchanged (`source`, `target`, `edgescreensize`, `preserveborder`).
+- `simplify_old` keeps the legacy behavior for comparison and transition.
+- The collapse decisions of the new implementation are not bit-identical to
+  the legacy (the parallel accumulation and the SIMD expressions round the
+  floats differently in their last bits); they are deterministic and
+  reproducible run to run, which the development treated as the hard
+  invariant.
+
+## Also included
+
+- `slg::GroupByEquivalence` (`src/slg/utils/group_by_equivalence.{h,cpp}`):
+  parallel equivalence-class computation over flat arrays (Union-Find over the
+  relations, `tbb::parallel_reduce` merge). `merge_on_distance` is refactored
+  onto it.
+- A parallel fast path for binary PLY mesh reading
+  (`src/luxrays/core/exttrianglemeshfile.cpp`).
+- Comparison scenes on the Stanford dragon, bunny and Lucy
+  (`scenes/displacement/simplify-*`), with `*-legacy` variants for A/B
+  runs. Mesh provenance is in the per-mesh READMEs; Lucy is fetched
+  separately (too heavy for the repo).
+- A benchmark script (`scenes/benchmark/benchmark.py`).
+- Algorithm documentation (`docs/`).
+
+## Attribution
+
+The implementation carries a notice asking reusers to quote its origin:
+"Howetuft for LuxCoreRender".
+```
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

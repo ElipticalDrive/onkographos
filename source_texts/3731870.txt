@@ -1,0 +1,296 @@
+Contribute to HartsyAI/HartsyInference development by creating an account on GitHub.
+
+Implement the 18 missing ComfyUI samplers, with ComfyUI parity by kalebbroo · Pull Request #152 · HartsyAI/HartsyInference · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+kalebbroo
+commented
+Sep 26, 2026
+Copy link
+Copy Markdown
+Contributor
+What
+Adds the 18 samplers SamplerRegistry refused: heunpp2, dpm_fast, dpm_adaptive, dpmpp_sde, dpmpp_3m_sde, ddpm, ipndm, ipndm_v, deis, res_multistep, gradient_estimation, er_sde, seeds_2, seeds_3, sa_solver, euler_cfg_pp, uni_pc, uni_pc_bh2. Also adds the dpmpp_*_sde_gpu aliases.
+Supporting changes
+Shared SamplerBase: gives every sampler the view ComfyUI's samplers see, sigmas starting at the first step taken, so img2img matches ComfyUI.
+Flow models: half-log-SNR in the logit form for flow models, plus the first-sigma offset.
+Noise: Brownian noise for dpmpp_sde, dpmpp_2m_sde and dpmpp_3m_sde, and an injectable noise source so tests can replay reference draws.
+uni_pc and dpm_2: ComfyUI's discard-penultimate-sigma rule.
+euler_ancestral, dpm_2_ancestral, dpmpp_2s_ancestral: gain ComfyUI's rectified-flow branches. dpmpp_2m_sde becomes half-log-SNR aware.
+Fixes found on the way
+Every off-schedule SDXL/SD1.5 evaluation mapped to timestep 0. EulerDiscreteScheduler.SigmaToTimestep assumed descending training sigmas; they ascend. This broke heun, dpm_2 and dpmpp_2s_ancestral on main too. The Karras variant ran its schedule upward for the same reason.
+LMS: crashed on img2img (history indexed from step 0), and integrated to zero instead of returning the denoised estimate.
+SDXL CFG-parallel: the loop silently replaced any chosen sampler or schedule with Euler.
+Verification
+Parity: SamplerParityTests replays ComfyUI's own sample_* functions, with fixture from tests/python-reference/dump_k_samplers.py. That covers epsilon and flow models, text-to-image and img2img, with exact noise draws: 104 cases agree within 5e-5 relative, and the model-query sigmas match. The suite also passes on the CUDA backend.
+Tests: CPU lane for Diffusion.Tests is 1610/1611. The one failure, LtxVideo25DistilledRoutingTests.DistilledContractOnAPre25CheckpointSkipsTwoStage, fails identically on untouched origin/main.
+Real generations: all 27 samplers × SDXL / Flux.1 Dev / Krea2 Turbo / Qwen-Image 2.1 on an RTX 4090, 1024². euler and dpmpp_2m are pixel-identical to origin/main.
+Known behaviour, the same as ComfyUI's:
+ddpm assumes an epsilon model, so it degrades on flow families.
+dpm_fast and dpm_adaptive finish at the last non-zero sigma, so few-step schedules keep visible noise.
+euler_cfg_pp refuses models with no unconditional branch.
+TODO before ready: version bump + CHANGELOG, contact sheets in the PR, bot review.
+kalebbroo
+commented
+Sep 26, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+@claude review PR
+claude
+Bot
+commented
+Sep 26, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Claude finished @kalebbroo's task in 4m 1s —— View job
+Review of PR #152 — 18 ComfyUI-parity samplers
+Read repo instructions (AGENTS.md, CODE_STYLE.md, docs/Agents/AGENTS.md, AUDIT.md)
+Reviewed shared infra (SamplerBase, SamplerOps, SamplerMath, SamplerOptions, INoiseSource, BrownianNoiseSource, DpmSolverSteps)
+Reviewed scheduler fixes (EulerDiscreteScheduler, FlowMatchEulerDiscreteScheduler)
+Reviewed all 18 new samplers + the 5 rewritten ones, against ComfyUI/k-diffusion reference algorithms
+Reviewed SamplerRegistry/FlowMatchSampling wiring and the SDXL/SD1.5 pipeline integration
+Reviewed test coverage (SamplerParityTests, SamplerCoreTests, SamplerInfrastructureTests, the Python fixture dumper)
+Overall this is a well-architected, carefully-verified piece of work — the shared SamplerBase/SamplerMath split, the Brownian-bridge noise source, and the 104-case ComfyUI-replay parity fixture (26 samplers × {eps, flow} × {start 0, img2img start}) are a strong foundation, and the scheduler fix (SigmaToTimestep assumed descending training sigmas; they ascend) is correct and has dedicated regression tests. I dug into two areas the parity fixture doesn't exercise and found concrete bugs there.
+Confirmed bugs
+1. uni_pc/uni_pc_bh2 is a full no-op on a 1-step schedule.
+src/HartsyInference.Diffusion/Sampling/UniPcSampler.cs:43
+```
+_order = Math.Min(MaxOrder, LocalLength - 2);
+```
+For a genuine 1-step schedule (LocalLength == 2), this is 0. StepLocal (lines 49-56) then pushes the initial model evaluation and hits if (_order <= 0) return; — z is never touched again, so the sampler returns the input noise unchanged instead of an image. Reachable directly: request sampler=uni_pc with steps=1. No unit test or parity case exercises uni_pc below 8 steps, so this shipped silently. Worth checking 2-3 step behavior too (order stays clamped low there, which is likely fine/expected, but untested).
+Fix this →
+2. ipndm_v's order-4 coefficient carries a spurious extra factor.
+src/HartsyInference.Diffusion/Sampling/IpndmSampler.cs:134
+```
+c[3] = -temp2 * ratio * hN1 / hN2;
+```
+Every other coefficient in this method follows a clear recurrence: the order-3 branch's senior term is c[2] = temp1 * hN1 / hN2, and the order-4 c[1]/c[2] terms extend the previous order's parenthetical by exactly one more ratio term (not by re-multiplying an already-included factor). By that pattern c[3] should be -temp2 * ratio — the extra * hN1 / hN2 looks like the c[2]-at-order-3 pattern copy-pasted one order too far. This only fires once a run accumulates 4 history points (order ramps to 4 at local step i >= 3, i.e. any ≥5-step schedule with non-uniform sigma spacing — effectively any Karras/exponential schedule in practice), so ipndm_v is very likely wrong once the buffer fills. The parity fixture (k_sampler_parity.json) does include ipndm_v at an 8-step Karras schedule, which should exercise this branch for 5 of 8 steps — worth re-running SamplerParityTests for ipndm_v specifically to confirm numerically (I could not execute dotnet test in this sandbox).
+Fix this →
+Minor / worth a look
+Dead _count fields. LmsSampler.cs:12 and IpndmSampler.cs:13 both maintain a _count that's incremented in Push/reset in OnReset but never read — both samplers derive their multistep order from the local step index instead. Harmless, but remove or wire in.
+ErSdeSampler.cs:85 — denoisedD is allocated with plain new Tensor(...), not using/try-finally. If SetMix/MixInto (lines 87-93) throws before Keep captures it at line 95, it leaks. The same method already guards its outer denoised this way, so this looks like an oversight rather than a deliberate choice.
+ResMultistepSampler.cs:61 — FiniteOrZero guards NaN but not Infinity. If c2 (line 44) is exactly zero — a schedule with two identical/non-strictly-decreasing consecutive sigmas — phi2/c2 is ±Infinity and passes through uncaught into the mix. Narrow edge case, but a real double.IsFinite check would be more robust than the NaN-only guard.
+UniPcSampler.Update (line 154) — modelT from Denoise isn't wrapped in try/finally before the subsequent ops that could throw; minor exception-safety gap, not a correctness issue on the happy path.
+SaSolverSampler is structurally sound (history rotation, Keep/Release transfer ownership correctly, no leaks found), but it's the least "textbook" of the added algorithms — I couldn't fully re-derive its predictor/corrector coefficients from memory with full confidence. It is covered by the parity fixture, so I'd lean on that rather than this review for its correctness.
+Test coverage is otherwise strong, but dpm_fast/dpm_adaptive are only exercised by the 8-step parity fixture (4 cases each), not by any of the new SamplerCoreTests.cs determinism/reproducibility/reset-history theories — their adaptive step-count edge cases (single accepted step, MaxAttempts exhaustion) are untested.
+Confirmed correct / not new findings
+DpmSolverSteps (shared DPM-Solver-1/2/3, used by dpm_fast/dpm_adaptive) matches k-diffusion's formulas term-by-term.
+EulerAncestralSampler, DpmPlusPlus2SAncestralSampler, DpmPlusPlus2MSdeSampler, DpmPlusPlus3MSdeSampler, DpmPlusPlusSdeSampler — rectified-flow and half-log-SNR SDE forms are consistent with ComfyUI; tensor lifetimes are clean throughout.
+HeunPlusPlus2Sampler, GradientEstimationSampler, DeisSampler, SeedsSampler, EulerCfgPlusPlusSampler — no issues found; the CFG++ refusal-on-no-uncond-branch (tested in SamplerInfrastructureTests.EulerCfgPlusPlus_RefusesAGuidanceFreePair) and the terminal-sigma shortcuts match ComfyUI convention.
+DdpmSampler's epsilon-only assumption on flow models isn't a new gap — it's explicitly called out in the PR description as intentional, ComfyUI-matching behavior.
+SDXL/SD1.5 pipeline diffs are small and correctly gate the new BuildSigmas/SamplerOptions.PercentToSigma wiring behind the existing fused-loop eligibility checks; the CFG-parallel fallback for a non-default sampler/schedule (SdxlPipeline.cs:322-327) is a sensible addition.
+Per AGENTS.md, the version bump (Directory.Build.props is still alpha.175) and CHANGELOG.md entry are outstanding — but the PR description already flags this as a pre-merge TODO, so this isn't a new finding.
+Nice-to-have (not blocking): the PR description's real-generation verification is on an RTX 4090 only — the parity suite itself does run on the CUDA backend per the description, which covers the important cross-device numerics gap.
+kalebbroo
+commented
+Sep 26, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+@claude review pr
+claude
+Bot
+commented
+Sep 26, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Claude finished @kalebbroo's task in 1m 38s —— View job
+Review: PR #152 — 18 ComfyUI samplers + parity fixes
+Read repo instructions (AGENTS.md, docs/CODE_STYLE.md)
+Read diff against origin/main (41 files, +3275/-354)
+Review sampler infrastructure (SamplerBase, SamplerOptions, noise sources)
+Review new samplers (dpm_fast/adaptive, uni_pc, sa_solver, deis, ipndm, etc.)
+Review scheduler fixes (SigmaToTimestep, LMS, SDXL CFG-parallel)
+Review tests (parity harness, infra tests)
+Post review
+This is a large, well-structured PR — the SamplerBase shared plumbing, half-log-SNR math, and Brownian noise source are clean and the parity test harness (104 cases, real tolerance assertions, not rubber-stamped) is a genuinely strong verification story. Found one high-severity bug and a few things worth a second look before merge. I could not execute dotnet test/the python oracle in this sandbox (blocked by tool approval), so treat build/test-dependent claims below as needing a live run to confirm.
+High
+uni_pc/uni_pc_bh2 silently no-ops on a 1-step schedule. Sampling/UniPcSampler.cs:43 sets _order = Math.Min(MaxOrder, LocalLength - 2), which is 0 when LocalLength == 2 (a single sampling step). StepLocal (line 49-56) then only pushes the initial denoise into history and returns — z is never updated, so a 1-step uni_pc run returns raw noise instead of an image, with no exception. Any turbo/LCM-style 1-step schedule routed through uni_pc hits this. Fix this →
+Medium
+LmsSampler terminal-step bypass looks like a new deviation from k-diffusion, not a fix. Sampling/LmsSampler.cs:50-54: when Sigma(i+1) == 0f, the sampler now hard-copies z = denoised and skips the multistep update entirely. Real k-diffusion sample_lms applies the same Adams–Bashforth formula on every step including the last, with no special case — that formula only reduces to denoised when order == 1 (i.e., only on the very first step of a run). For any run where the terminal step has order > 1 (any schedule beyond 2 steps), this bypass discards the higher-order correction that real LMS applies. Worth double-checking against a longer-schedule reference dump — the current fixture's lms cases end with small final-sigma gaps, which may hide the discrepancy under the 5e-5 tolerance while it's still visible on more typical schedules.
+euler_cfg_pp only validates the "paired" precondition on the first step. Sampling/EulerCfgPlusPlusSampler.cs:24-33: the NotSupportedException for an unpaired predictor only fires if (!paired && i == 0). If pairing becomes unavailable on a later step (e.g. CFG scale drops to 1.0 mid-run), uncond ?? combined silently substitutes a different, non-parity formula instead of failing, per the pattern noted in the PR body ("euler_cfg_pp refuses models with no unconditional branch") — the refusal doesn't actually cover every step.
+SamplerRegistry's discard-penultimate-sigma path (BuildSigmas) builds the denser grid by linearly interpolating the already-scheduled sigmas, then re-applies SigmaSchedule, rather than recomputing the family's native schedule at steps+1 and dropping the penultimate entry (ComfyUI's actual approach). For non-linear schedules (karras/exponential) this may not reproduce bit-identical sigmas to ComfyUI for dpm_2/uni_pc. Lower confidence without re-reading SigmaSchedule.cs, but worth a targeted parity check.
+Low
+SamplerBase constructor (Sampling/SamplerBase.cs:17-28) validates only sigmas.Length >= 2 — no check for NaN/negative/non-monotonic sigmas, so a bad upstream schedule silently produces garbage through Lambda/HalfLogSnr (log of ≤0) instead of failing fast per docs/CODE_STYLE.md's "fail fast… never continue with corrupted state."
+SamplerBase.Step can be called before Reset (no guard); Shape defaults to default(TensorShape) and a degenerate noise tensor gets built silently instead of throwing a clear "call Reset first" exception.
+DpmPlusPlus2MSdeSampler.cs: the terminal-step refactor now falls through to unconditionally Keep-pin the last denoised tensor rather than returning early and letting finally dispose it immediately — not a leak (next Reset frees it), but it stays pinned/resident longer than before across a batch.
+Dead _count fields that are written but never read: IpndmSampler.cs:13,29,76 and LmsSampler.cs:12,30,48 (both derive order from the step index instead).
+tests/.../Fixtures/Samplers/k_sampler_parity.json (416 KB) is noticeably larger than other committed "small deterministic Unit fixture" precedents in the repo, with no ignore-exception comment explaining the size; and dump_k_samplers.py doesn't pin a ComfyUI commit/version, so the fixture can go stale with no record of what it was generated against.
+Verified correct (no issues found)
+EulerDiscreteScheduler.SigmaToTimestep fix is unconditionally correct given this codebase's sigma schedule is always ascending (verified by tracing ComputeAlphasCumprod/ComputeSigmas); doesn't regress a descending case since one never occurs here.
+SdxlPipeline/StableDiffusion15Pipeline: the CFG-parallel path now correctly gates on nonDefaultSelection, so a chosen non-Euler sampler/schedule can no longer be silently replaced.
+Flow-only branches in Dpm2Sampler, EulerAncestralSampler, DpmPlusPlus2SAncestralSampler are all gated behind IsFlow, and the epsilon-model math reduces algebraically to the pre-refactor coefficients, so SD1.5/SDXL behavior is preserved.
+History bootstrapping/index arithmetic in DeisSampler, DpmAdaptiveSampler, DpmFastSampler, DpmPlusPlus3MSdeSampler, DpmPlusPlusSdeSampler, ErSdeSampler, GradientEstimationSampler, HeunPlusPlus2Sampler, ResMultistepSampler, SeedsSampler, SaSolverSampler — all correct, no OOB/use-after-dispose found.
+BrownianNoiseSource disposal and bounds are correct; SamplerParityTests is properly Unit-tier (no GPU/network dependency) with real, non-trivial tolerance assertions.
+kalebbroo
+commented
+Sep 26, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+Addressed the two reviews in 545eff4. Each claim was checked against ComfyUI 0.37.0's source.
+Fixed
+One-step uni_pc/uni_pc_bh2 returned noise. ComfyUI does the same: order = min(3, len(timesteps) - 2) is 0, and its multistep loop never updates x. Here a one-step schedule now lands on the model's prediction. OneStepSchedule_LandsOnTheDenoisedConstant covers it across eight samplers.
+Discard-penultimate grid. BuildSigmas takes a familyGrid, and the flow scheduler overload passes FlowMatchEulerDiscreteScheduler.SigmasFor. Flow families now get ComfyUI's exact steps+1 grid minus its penultimate entry. SDXL and SD1.5 keep the interpolated grid, because their diffusers "leading" spacing moves the first sigma with the step count (21 steps starts lower than 20), and the latent was noised at the 20-step first sigma. Passing that grid produced patterned images on SDXL dpm_2/uni_pc in a real run, so the rebuilt grid is used only when it starts at the same sigma. Verified with real generations:
+SDXL dpm_2: byte-identical to the previous commit.
+Flux.1 Dev dpm_2/uni_pc: both clean, SSIM 0.953 and 0.979 against the previous commit.
+Exception safety. ErSdeSampler's denoisedD and UniPcSampler's modelT are now disposed on a throw.
+res_multistep. The guard is now double.IsFinite.
+SamplerBase. It rejects non-finite or negative sigmas, and throws if Step runs before Reset. Every caller in src/ already resets first.
+Dead code. Removed the _count fields in LmsSampler and IpndmSampler.
+Test coverage. dpm_fast/dpm_adaptive now land on the exact constant-denoiser solution at σmin for 2 and 12 steps and repeat after Reset. The dump script names the ComfyUI version the fixture was generated against.
+Checked, no change
+ipndm_v order-4 coefficient. ComfyUI has coeff4 = -temp2 * (h_n_1 * (h_n_1 + h_n_2) / (h_n_2 * (h_n_2 + h_n_3))) * h_n_1 / h_n_2 (sampling.py:1269), which matches ours term for term. The parity fixture exercises it and passes at 5e-5.
+lms terminal step. ComfyUI's sample_lms has the same if sigmas[i + 1] == 0: x = denoised (sampling.py:501).
+euler_cfg_pp on later unpaired steps. A step without an unconditional prediction is a step with guidance off. There cond is the model's only prediction, and CFG++ reduces to Euler, which is the right result. Only a model that never pairs is refused.
+dpmpp_2m_sde keeping the last denoised. It is freed on the next Reset or on dispose, the same lifetime as every other history slot.
+Fixture size (416 KB). 104 cases × per-step states. The version is now recorded, and it regenerates from the script.
+Tests: Diffusion.Tests 1,819/1,820. The one failure is LtxVideo25DistilledRoutingTests.DistilledContractOnAPre25CheckpointSkipsTwoStage, which also fails on main.
+kalebbroo
+commented
+Sep 26, 2026
+Copy link
+Copy Markdown
+Contributor
+Author
+@claude review pr — new since the last review: BuildSigmas family-grid rebuild with the first-sigma guard, one-step uni_pc, SamplerBase validation and Reset guard.
+claude
+Bot
+commented
+Sep 26, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Claude finished @kalebbroo's task in 3m 5s —— View job
+Review: PR #152 — follow-up on the three items fixed in 545eff4
+Read repo instructions (AGENTS.md)
+Diffed 545eff4 (the fix commit) against the two prior reviews
+Reviewed BuildSigmas family-grid rebuild + first-sigma guard
+Reviewed one-step uni_pc/uni_pc_bh2 fix
+Reviewed SamplerBase sigma validation + Reset guard
+Posted review
+Note: dotnet/git-fetch were blocked by tool approval in this sandbox, so this is a static read of the diff plus the new tests — not a live test run. The PR description's own numbers (1,819/1,820 Diffusion.Tests, real-generation SSIM/byte-identical checks) already cover execution.
+BuildSigmas family-grid rebuild (SamplerRegistry.cs:109-129)
+Correct, and the first-sigma guard is doing real work, not just defensive padding. Traced why the guard is necessary rather than always trusting familyGrid:
+EulerDiscreteScheduler's non-Karras branch picks timesteps[0] from NoiseSchedule.SelectTimesteps(...), and for "leading"-style spacing that index moves with numInferenceSteps — so SigmasFor(steps+1)[0] genuinely differs from Sigmas()[0] for SDXL/SD1.5, and the code correctly falls back to Interpolated.
+FlowMatchEulerDiscreteScheduler without shiftTerminal always has sigma[0] == 1.0 regardless of step count (t=1 at i=0), so the rebuilt grid is safe to use — matches the new test (BuildSigmas_WithTheFamilyGrid_DropsThePenultimateOfTheRebuiltGrid). Worth noting for future maintainers: with shiftTerminal set, the terminal-stretch rescale in FlowMatchEulerDiscreteScheduler.SigmasFor (sigmas[i] = 1 - (1-sigmas[i])/scale over i < numInferenceSteps, including i=0) does make sigma[0] depend on step count, since scale derives from sigmas[numInferenceSteps-1]. That case isn't exercised by BuildSigmas_WithTheFamilyGrid_... (only the no-shiftTerminal flow scheduler is), but the exact-equality guard means it'll correctly fall back to Interpolated rather than silently misbehave — just flagging that the "flow always takes the rebuilt path" mental model doesn't universally hold once shiftTerminal is in play.
+SigmasFor/Compute are side-effect-free (verified no mutation of _sigmas/_timesteps until the SetTimesteps assignment), so calling familyGrid.Invoke(steps + 1) mid-BuildSigmas can't corrupt the scheduler's own state — confirmed by SigmasFor_MatchesSetTimestepsAndLeavesTheSchedulerAlone.
+One-step uni_pc/uni_pc_bh2 (UniPcSampler.cs:49-57)
+Correct. _order <= 0 only happens when LocalLength == 2 (single step); at that point Push has already stored the model's denoised estimate in _models[0], and backend.Scale(z, _models[_count-1]!, 1.0f) copies it straight into z. Confirmed this doesn't need the flow terminal-sigma rescale (1/(1-0.001)) that the multistep path applies at line 87: that rescale only corrects for substituting TerminalSigma in place of a literal zero sigma during the multistep integration, and the one-step path never touches TerminalSigma — it returns the model's raw x0 estimate at Sigma(0), which is already what every other sampler's terminal step returns (e.g. LmsSampler's z = denoised bypass). Also checked dpm_2/dpm_2_ancestral (the other two samplers in DiscardPenultimateSigma) for the same class of bug — they don't have it, since Dpm2Sampler.StepLocal isn't order-ramped; its sigmaDown <= 0f branch already algebraically reduces to z = denoised at any step count, including one.
+The design choice to diverge from ComfyUI's own (arguably buggy) "leave x untouched" behavior here, in favor of returning a usable image, is called out honestly in the commit message and is the right call for an inference engine — a 1-step run silently returning noise would be a much worse user-facing bug than a documented parity exception.
+SamplerBase validation + Reset guard (SamplerBase.cs:15,26-32,69-89)
+Both additions are correctly placed and match the stated fail-fast intent: the finite/non-negative check runs before _sigmas is stored, and _ready is set only in Reset and checked at the top of Step, before Begin/StepLocal can run. No path sets _ready back to false except never (a sampler instance is one-shot-until-Reset, which matches the class's existing lifecycle contract), and Step_BeforeReset_Throws exercises it directly.
+Overall
+All three items from the prior reviews are fixed correctly, with no new issues found in the surrounding code they touch. Nothing further to flag.
+kalebbroo
+marked this pull request as ready for review
+September 26, 2026 06:15
+chatgpt-codex-connector
+Bot
+commented
+Sep 26, 2026
+Copy link
+Copy Markdown
+You have reached your Codex usage limits for code reviews. You can see your limits in the Codex usage dashboard.
+To continue using code reviews, you can upgrade your account or add credits to your account and enable them for code reviews in your settings.
+kalebbroo
+added 4 commits
+September 26, 2026 02:24
+Implement the 18 ComfyUI samplers the engine refused, with parity aga…
+…
+4bc128f
+```
+…inst ComfyUI
+
+Adds heunpp2, dpm_fast, dpm_adaptive, dpmpp_sde, dpmpp_3m_sde, ddpm, ipndm, ipndm_v, deis,
+res_multistep, gradient_estimation, er_sde, seeds_2, seeds_3, sa_solver, euler_cfg_pp, uni_pc
+and uni_pc_bh2, plus the dpmpp_*_sde_gpu aliases.
+
+Shared base handles ComfyUI's truncated-sigma img2img view, the flow first-sigma offset,
+half-log-SNR in the logit form for flow models, and noise ownership. dpmpp_sde/2m_sde/3m_sde
+draw Brownian increments. euler_ancestral, dpm_2_ancestral and dpmpp_2s_ancestral gain
+ComfyUI's rectified-flow branches; dpmpp_2m_sde becomes half-log-SNR aware.
+
+Fixes: LMS indexed history that did not exist when img2img started past step 0, and ended by
+integrating to zero instead of returning the denoised estimate; SDXL's CFG-parallel loop
+replaced any chosen sampler or schedule with Euler; uni_pc/dpm_2 now apply ComfyUI's
+discard-penultimate-sigma rule.
+
+SamplerParityTests replays ComfyUI's own sample_* trajectories (eps and flow, t2i and img2img,
+exact noise draws): 104 cases agree within 5e-5 relative.
+```
+Map off-schedule SDXL/SD1.5 sigmas to their timestep, not timestep 0
+…
+b57fb1e
+```
+EulerDiscreteScheduler searched its training sigmas as if they descended; they ascend with the
+timestep, so no interval ever matched and every off-schedule sigma fell through to timestep 0.
+Every evaluation between schedule points - heun, dpm_2, dpmpp_2s_ancestral and now dpmpp_sde,
+uni_pc and the rest - told the UNet the latent was clean and produced noise. The Karras
+variant had the same reversed endpoints and ran its schedule upward.
+```
+Bump to alpha.176 with the sampler changelog; Brownian increments dow…
+…
+4170708
+```
+…n a real schedule are independent
+```
+Rebuild the steps+1 grid from the family scheduler for the discard ru…
+…
+1009573
+```
+…le; one-step uni_pc lands on the prediction; review fixes
+```
+kalebbroo
+force-pushed
+the
+samplers-comfy-parity
+branch
+from
+545eff4 to
+1009573
+Compare
+September 26, 2026 06:26
+Hide details
+View details
+kalebbroo
+merged commit 4c604aa
+into
+main
+Sep 26, 2026
+4 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

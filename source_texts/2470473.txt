@@ -1,0 +1,372 @@
+Mooncake is the serving platform for Kimi, a leading LLM service provided by Moonshot AI. - [TransferEngine] TCP transport: pinned GPU staging pool by Czzzzz-5 · Pull Request #5045 · kvcache-ai/Mooncake
+
+[TransferEngine] TCP transport: pinned GPU staging pool by Czzzzz-5 · Pull Request #5045 · kvcache-ai/Mooncake · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+Czzzzz-5
+commented
+Oct 28, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Description
+RFC: #5042
+Problem. The TCP transport stages GPU buffers through a host staging buffer one 64 KiB chunk at a time: a synchronous cudaMemcpy, then asio::async_write / async_read, then the next chunk (ServerSession::writeBody, ClientSession::readBody). Within one lane, staging copies and socket I/O are strictly serialized. Measured with per-chunk timing instrumentation on a loopback KV-transfer benchmark: ~14% of a lane's timeline is spent in staging copies while the socket idles, capping effective bandwidth at ~1.5 GB/s (2× RTX 5090). This 14% figure motivates the change but does not by itself explain the ~2× end-to-end difference below.
+Change. Add a pinned-memory staging pool (transport/tcp_transport/gpu_staging_pool.h): N persistent pinned slots, with stream/event resources initialized lazily for the device of the buffer being transferred.
+Send side: a whole request is staged with a single event-ordered asynchronous D2H copy, then chunks are streamed to the socket directly from the pinned slot.
+Receive side: bytes land in the slot and are copied back to GPU with a single H2D copy before COMPLETED is reported, preserving the "applied at the destination" semantics of the v2 protocol.
+Staging copies and socket I/O within a transfer are no longer chunk-serialized; any overlap across independent requests depends on the I/O-thread configuration.
+Slot acquisition is device-aware, and the calling thread's original device is restored on every exit path. D2H/H2D completion is observed via event-query callbacks on the Asio loop rather than blocking the I/O thread.
+Fallback preserved: pool disabled, all slots busy, or device setup failure → existing per-chunk path (one-time WARNING, no silent behavior change). Free slots grow on demand up to 16 GiB.
+Env knobs: MC_TCP_GPU_STAGING (0 disables), MC_TCP_GPU_STAGING_SLOT_MB (default 16 MiB), MC_TCP_GPU_STAGING_SLOTS (default 8), MC_TCP_GPU_STAGING_USE_PINNED (default 1; 0 is for ablation). MC_NUM_TCP_IO_THREADS is unchanged (default 1).
+Relation to existing work. #3562 (reuse TCP CUDA staging buffers across chunks) removes per-chunk allocation but keeps the copy→IO serialization; #3724 shards sessions across io_context threads. This PR composes with both — it removes the serialization within a single transfer. No open PR found covering this (checked 2026-10-28).
+Benchmark. (real-shape KV transfer bench, P/D processes over TCP loopback, KV cache layouts matching vLLM v1 for 3 models; 16 token levels × 3 measured iterations + 1 warmup; receiver-side sampled verification — first/last 2 blocks × first/last 2 layers, checked after each token level; same-day A/B of the 2026-10-19 gpu-staging-v1 build vs main @ e58ad95, which is ~524 commits behind the PR base — the current head adds the multi-GPU fixes on top and is rebenchmarked in the next section; non-default MC_TCP_GPU_STAGING_SLOT_MB=192, i.e. 192 MiB × 8 slots = 1.5 GiB pinned host memory per process):
+model (KV shape)
+128k payload
+main
+this PR
+speedup
+K3 (24L MLA, 27.6 KB/tok)
+3.6 GB
+2056 ms
+1295 ms
+1.59x
+DSV3 (61L MLA, 70.3 KB/tok)
+9.2 GB
+5963 ms
+2896 ms
+2.06x
+Qwen2.5-7B (28L GQA, 56 KB/tok)
+7.5 GB
+4919 ms
+2445 ms
+2.01x
+Effective bandwidth: ~1.5 → ~3.1 GB/s. Phase breakdown at 128k: on main each lane spends ~14% of its timeline copying and ~86% waiting on the socket; with this PR the D2H / network / H2D phase spans each ≈ total time (expected when descriptors pipeline; not by itself proof of copy/IO overlap).
+Coverage limits: loopback only (do not extrapolate to 10/25GbE); covers large, mostly contiguous per-layer descriptors — it does not independently exercise fragmented small descriptors, concurrent transfers, or a busy GPU.
+Current-head rebenchmark (128k/1M + ablations). The current PR head vs origin/main@390290f0, same dsv3 bench and TCP loopback, 1 warmup + 3 measured iterations per point:
+version
+configuration
+128k mean
+speedup
+baseline
+64 KiB slice, 1 I/O thread
+5311.59 ms
+1.000x
+baseline + large slice
+1 MiB slice, 1 I/O thread
+3938.71 ms
+1.349x
+baseline + I/O threads
+64 KiB slice, 4 I/O threads
+4465.73 ms
+1.189x
+pageable pool
+whole-request copy, 1 I/O thread
+3690.85 ms
+1.439x
+current, default config
+pinned, 1 I/O thread
+3370.81 ms
+1.576x
+pageable pool + tuning
+1 MiB slice, 4 I/O threads
+1697.41 ms
+3.129x
+current + 4 I/O threads
+16 MiB slot, 64 KiB slice, 4 I/O threads
+942.50 ms
+5.636x
+current + tuning
+192 MiB slot, 1 MiB slice, 4 I/O threads
+846.50 ms
+6.275x
+The default 16 MiB slot grows on demand and performs close to the explicit 192 MiB configuration. The default remains one I/O thread, unchanged from main; the 4-thread rows use an explicit MC_NUM_TCP_IO_THREADS=4. The pageable/pinned controls show independent benefits from whole-request copies (~1.44x) and pinned memory (~1.10x with one I/O thread, ~2.00x with four). The complete 1M run: 41975.94 ms baseline vs 6820.93 ms current (1 MiB slice, 4 I/O threads, 6.154x). These are loopback results, not physical-NIC or vLLM TTFT results.
+Suggested Merge Priority
+P0 — Urgent: Critical security vulnerability, data loss/corruption, or widespread production outage requiring immediate action
+P1 — High: Significant correctness or stability issue in existing functionality, or a regression blocking users without a practical workaround
+P2 — Normal: Routine bug fix, validated performance/compatibility improvement, or new feature for a confirmed use case
+P3 — Low: Experimental feature, optional enhancement, refactoring, or cleanup with no urgent user impact
+Module
+Transfer Engine (mooncake-transfer-engine)
+Mooncake Store (mooncake-store)
+Mooncake Conductor (mooncake-conductor)
+Reshard (mooncake-reshard)
+Mooncake EP (mooncake-ep)
+Mooncake PG (mooncake-pg)
+Integration (mooncake-integration)
+P2P Store (mooncake-p2p-store)
+Python Wheel (mooncake-wheel)
+Common (mooncake-common)
+Mooncake RL (mooncake-rl)
+CI/CD
+Docs
+Other
+Type of Change
+Bug fix
+New feature
+Refactor
+Breaking change
+Documentation update
+Performance improvement
+Other
+How Has This Been Tested?
+Test commands:
+```
+# real-shape KV transfer benchmark (two processes, GPU1 -> GPU2, TCP loopback)
+CUDA_VISIBLE_DEVICES=1 python my_realshape_bench.py p --model dsv3   # producer
+CUDA_VISIBLE_DEVICES=2 python my_realshape_bench.py d --model dsv3   # consumer
+# scripts: github.com/Czzzzz-5/Mooncake-TTFT (scripts/, results/raw/2026-10-26-realshape/)
+
+# targeted correctness tests (two GPUs visible)
+CUDA_VISIBLE_DEVICES=0,1 ./mooncake-transfer-engine/tests/gpu_staging_pool_test
+CUDA_VISIBLE_DEVICES=0,1 ./mooncake-transfer-engine/tests/tcp_cuda_staging_test
+```
+Test results:
+Unit tests pass
+Integration tests pass (if applicable)
+Manual testing done (describe below)
+Manual testing: two-process KV-transfer benchmark over TCP loopback on 2× RTX 5090, KV cache layouts matching vLLM v1 for three models (K3-style 24L MLA, DeepSeek-V3 61L MLA, Qwen2.5-7B 28L GQA), 16 token levels up to 128k tokens × 3 measured iterations + 1 warmup, with receiver-side sampled verification (first/last 2 blocks × first/last 2 layers, after each token level). A/B of the 2026-10-19 build against main @ e58ad95 on the same day: 1.59–2.06× latency reduction, effective bandwidth ~1.5 → ~3.1 GB/s (table in Description); current-head rebenchmark and slice/I/O-thread/pinned ablations also in Description. Also verified the fallback path: pool disabled via MC_TCP_GPU_STAGING=0 reproduces main's behavior and numbers. The targeted tests cover a GPU 1 D2H/H2D roundtrip while the caller is on GPU 0, restoration of the calling thread's device, on-demand slot growth, and real TCP WRITE/READ on GPU 1 with both GPUs visible. Full build passes on Ubuntu / GCC 13 / CUDA 12.x; ./scripts/code_format.sh and pre-commit pass on all touched files; CI is green.
+Checklist
+I have performed a self-review of my own code
+I have formatted my code using ./scripts/code_format.sh
+I have run pre-commit on the files changed in this PR and all hooks pass
+I have updated the documentation (if applicable)
+I have added tests to prove my changes are effective
+For changes >500 LOC: I have filed an RFC issue
+AI Assistance Disclosure
+No AI tools were used
+AI tools were used
+Kimi Code was used for porting these commits onto the latest main (conflict resolution), benchmark analysis, P0 correctness fixes and targeted tests, and drafting this PR text. The human submitter has reviewed the full diff and is responsible for understanding and defending all changes.
+github-actions
+Bot
+added
+size/M
+100-1000 changed lines (additions + deletions)
+run-ci
+Transfer Engine
+Integration
+labels
+Oct 28, 2026
+Czzzzz-5
+force-pushed
+the
+pr-tcp-staging
+branch
+from
+2d13739 to
+8c32887
+Compare
+October 29, 2026 04:47
+github-actions
+Bot
+added
+size/L
+1001+ changed lines (additions + deletions)
+and removed
+size/M
+100-1000 changed lines (additions + deletions)
+labels
+Oct 29, 2026
+Czzzzz-5
+force-pushed
+the
+pr-tcp-staging
+branch
+4 times, most recently
+from
+69323af to
+6a8e379
+Compare
+October 30, 2026 08:20
+AnayGarodia
+mentioned this pull request
+Nov 11, 2026
+[TransferEngine] Coalesce contiguous TCP requests into one wire request (opt-in)
+#5412
+Open
+14 of 18 tasks
+wolfcomos
+mentioned this pull request
+Nov 11, 2026
+[RFC]: [Store] Coalesce fragmented multi-buffer gets and puts on NVLink replicas through a GPU staging buffer
+#5440
+Open
+1 task done
+zxpdemonio
+mentioned this pull request
+Nov 12, 2026
+[RFC]: [Store] SSD/DFS performance optimization roadmap
+#5458
+Open
+1 task done
+Czzzzz-5
+force-pushed
+the
+pr-tcp-staging
+branch
+from
+6a8e379 to
+5f65675
+Compare
+November 30, 2026 03:19
+github-actions
+Bot
+added
+Installation
+Tests
+labels
+Nov 30, 2026
+Czzzzz-5
+force-pushed
+the
+pr-tcp-staging
+branch
+6 times, most recently
+from
+abd3d6d to
+f33220f
+Compare
+December 2, 2026 08:32
+xiaochao00
+mentioned this pull request
+Dec 2, 2026
+[TransferEngine] Bound synchronous TCP batches with shared submission windows
+#6040
+Open
+17 of 23 tasks
+Czzzzz-5
+changed the title
+[TransferEngine] TCP GPU staging pool + engine-side gather/scatter
+[TransferEngine] TCP transport: pinned GPU staging pool + engine-side gather/scatter
+Dec 2, 2026
+Czzzzz-5
+marked this pull request as ready for review
+December 2, 2026 11:34
+Czzzzz-5
+requested review from
+ShangmingCai,
+alogfans,
+stmatengss and
+zxpdemonio
+as code owners
+December 2, 2026 11:34
+Czzzzz-5
+requested review from
+UNIDY2002,
+caozhanhao,
+chestnut-Q,
+doujiang24,
+staryxchen and
+ykwd
+as code owners
+December 2, 2026 11:34
+Czzzzz-5
+force-pushed
+the
+pr-tcp-staging
+branch
+from
+f33220f to
+18a6326
+Compare
+December 3, 2026 12:48
+[TransferEngine] TCP GPU staging pool
+…
+4c97109
+```
+The legacy TCP GPU path stages every 64KB slice through a pageable
+buffer with a synchronous cudaMemcpy, serializing GPU copies with
+socket IO on the io thread. This change adds:
+
+* GpuStagingPool: persistent pinned slots, with stream/event resources
+  initialized lazily for the device of the buffer being transferred.
+  A whole request is staged with a single asynchronous copy ordered
+  after prior blocking-stream work via an event; the socket layer then
+  streams from/into the pinned slot directly. Env knobs:
+  MC_TCP_GPU_STAGING (disable), MC_TCP_GPU_STAGING_SLOT_MB (default
+  16), MC_TCP_GPU_STAGING_SLOTS (default 8). Disabled, oversized or
+  exhausted pools fall back to the legacy per-chunk path; free slots
+  grow on demand.
+* Session integration on both ServerSession and ClientSession (send
+  and receive sides), preserving the v2 'applied at the destination'
+  completion semantics: the H2D flush completes before the status
+  frame / COMPLETED is reported, and copy completion is observed via
+  event-query callbacks instead of blocking the io thread.
+
+Measured on 2x RTX 5090 (TCP loopback, 128k-token KV transfers,
+baseline e58ad95): DeepSeek-V3 5963 -> 2896 ms (2.06x), Qwen2.5-7B
+4919 -> 2445 ms (2.01x), Kimi-K2-style k3 2056 -> 1295 ms (1.59x);
+effective bandwidth ~3.1 GB/s vs ~1.5 GB/s.
+
+Signed-off-by: wuzichun <wuzichun@users.noreply.github.com>
+```
+Czzzzz-5
+force-pushed
+the
+pr-tcp-staging
+branch
+from
+18a6326 to
+4c97109
+Compare
+December 3, 2026 13:34
+Czzzzz-5
+changed the title
+[TransferEngine] TCP transport: pinned GPU staging pool + engine-side gather/scatter
+[TransferEngine] TCP transport: pinned GPU staging pool
+Dec 7, 2026
+Czzzzz-5
+mentioned this pull request
+Dec 7, 2026
+[RFC] TCP transport: pinned staging pool for GPU buffers, plus engine-side gather/scatter
+#5042
+Open
+ykwd
+closed this
+Dec 7, 2026
+ykwd
+reopened this
+Dec 7, 2026
+github-actions
+Bot
+added
+size/M
+100-1000 changed lines (additions + deletions)
+and removed
+size/L
+1001+ changed lines (additions + deletions)
+labels
+Dec 7, 2026
+fang-tech
+mentioned this pull request
+Dec 23, 2026
+[Performance]: [TE][TENT] Track performance gaps and PRs by benchmark scenario
+#6843
+Open
+This branch has not been deployed
+No deployments
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+Installation
+Integration
+run-ci
+size/M
+100-1000 changed lines (additions + deletions)
+Tests
+Transfer Engine
+3 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

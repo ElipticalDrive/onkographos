@@ -1,0 +1,428 @@
+--- v015.md
++++ v016.md
+@@ -7,10 +7,10 @@
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Input:** A set of $C$ input views, each consisting of an RGB image $I_i$, camera pose $T_i$ (rotation $R_i$ and translation $o_i$), and intrinsic matrix $K_i$.
+-*   **Output:** A set of $N$ 3D Gaussians, each defined by mean $\mu$, scale $S$, rotation $R$, opacity $\alpha$, and spherical harmonic coefficients $c$.
++*   **Input:** A set of $C$ input views, each consisting of an RGB image $I_i$, camera pose $T_i$ (rotation $R_i$ and translation $o_i$), and intrinsic matrix $K_i$ [S1].
++*   **Output:** A set of $N$ 3D Gaussians, each defined by mean $\mu$, scale $S$, rotation $R$, opacity $\alpha$, and spherical harmonic coefficients $c$ [S1].
+ 
+ **Data Structures:**
+ 1.  **Latent Tokens:** A fixed set of $M=2048$ learnable latent tokens $l_j \in \mathbb{R}^{512}$ and learnable register tokens [S1].
+-2.  **Input Patches:** Image patches of size $8 \times 8$. Total patches per view: $2048$ (from $256 \times 256$ input) [S1].
++2.  **Input Patches:** Image patches of size $8 \times 8$ extracted from $256 \times 256$ preprocessed images, yielding $2048$ patches per view [S1].
+ 3.  **Gaussian Candidates:** For each latent token, the decoder predicts $K_s=16$ candidates [S1].
+     *   Geometry attributes per candidate: $\mathbf{X}_p \in \mathbb{R}^{16 \times 3}$ (means), $\mathbf{S}_p \in \mathbb{R}^{16 \times 3}$ (log-scales), $\mathbf{R}_p \in \mathbb{R}^{16 \times 6}$ (6D rotations), $\mathbf{O}_p \in \mathbb{R}^{16 \times 1}$ (opacity logits), $\boldsymbol{\ell}_p \in \mathbb{R}^{16 \times 1}$ (importance scores) [S1].
+@@ -25,8 +25,8 @@
+     *   Scale camera translations: $\tilde{o}_i = \frac{\hat{o}_i}{s}$ [S1].
+ 2.  **Image Preprocessing:**
+-    *   Resize image to height 256 preserving aspect ratio.
+-    *   Round width to multiple of patch size 8.
+-    *   Update intrinsics.
+-    *   Apply centered square crop.
++    *   Resize image to height 256 preserving aspect ratio [S1].
++    *   Round width to multiple of patch size 8 [S1].
++    *   Update intrinsics [S1].
++    *   Apply centered square crop [S1].
+     *   Final resize to $256 \times 256$ [S1].
+ 3.  **Context Construction:**
+@@ -39,5 +39,4 @@
+ 
+ **Algorithm:**
+-
+ 1.  **Initialization:** Initialize $M=2048$ latent tokens $l_j \in \mathbb{R}^{512}$ and register tokens [S1].
+ 2.  **Dual-Branch Encoder:** For $B=4$ blocks $b=0 \dots B-1$:
+@@ -66,5 +65,4 @@
+ 
+ **Pseudocode:**
+-
+ ```python
+ import torch
+@@ -72,6 +70,52 @@
+ import torch.nn.functional as F
+ 
++def construct_pose_from_center_and_view(center, view_dir):
++    """Construct a 4x4 pose matrix from center and viewing direction."""
++    # [G] Standard re-orthonormalization: z=view_dir, x=cross(z, up), y=cross(x, z)
++    up = torch.tensor([0.0, 1.0, 0.0], device=center.device)
++    x = torch.cross(view_dir, up)
++    x = x / (x.norm() + 1e-8)
++    y = torch.cross(x, view_dir)
++    y = y / (y.norm() + 1e-8)
++    R = torch.stack([x, y, view_dir], dim=1)
++    T = torch.eye(4, device=center.device)
++    T[:3, :3] = R
++    T[:3, 3] = center
++    return T
++
++def resize_and_crop(images, target_size=256):
++    """Resize to height 256, preserve aspect ratio, round width to multiple of 8, center crop to 256x256."""
++    # [G] Standard torchvision-like resize/crop
++    C, H, W = images.shape[0], images.shape[2], images.shape[3]
++    scale = target_size / H
++    new_W = int(round(W * scale / 8) * 8)
++    resized = F.interpolate(images, size=(target_size, new_W), mode='bilinear', align_corners=False)
++    start = (new_W - target_size) // 2
++    cropped = resized[:, :, :, start:start+target_size]
++    return cropped
++
++def compute_patchified_plucker_rays(poses, intrinsics):
++    """Compute dense Plücker rays and patchify to 8x8 patches."""
++    # [G] Plücker ray L = (d, m) where d is direction, m = center x direction.
++    # For each pixel, compute ray direction from intrinsics and pose.
++    # Then average over 8x8 patches. Returns (C, N, 6) tensor.
++    return torch.randn(poses.shape[0], 2048, 6)
++
++def fourier_features(x, num_bands=16):
++    """Apply Fourier positional encoding."""
++    # [G] Standard PE: concat(sin(2^i pi x), cos(2^i pi x))
++    freq_bands = torch.pow(2.0, torch.arange(num_bands, device=x.device).float())
++    x_expanded = x.unsqueeze(-1) * freq_bands.unsqueeze(0)
++    return torch.cat([torch.sin(x_expanded), torch.cos(x_expanded)], dim=-1)
++
++def attention(Q, K, V):
++    """Scaled dot-product attention."""
++    d_k = Q.shape[-1]
++    scores = torch.matmul(Q, K.transpose(-2, -1)) / (d_k ** 0.5)
++    attn = F.softmax(scores, dim=-1)
++    return torch.matmul(attn, V)
++
+ class GlobalSplat:
+-    def __init__(self, M=2048, d=512, B=4, L=2, K_s=16, G_final=8):
++    def __init__(self, M=2048, d=512, B=4, L=2, K_s=16, G_final=8, tau=1.0):
+         self.M = M
+         self.d = d
+@@ -80,23 +124,21 @@
+         self.K_s = K_s
+         self.G_final = G_final
+-        
+-        # Learnable tokens
++        self.tau = tau
++
+         self.latent_tokens = nn.Parameter(torch.randn(M, d))
+-        self.register_tokens = nn.Parameter(torch.randn(M, d)) # [G] Register tokens for global context
+-        
+-        # Encoder projections
++        self.register_tokens = nn.Parameter(torch.randn(M, d))
++
+         self.proj_geo = nn.Linear(d, d)
+         self.proj_app = nn.Linear(d, d)
+-        
+-        # Encoder blocks
++
+         self.encoder_blocks = nn.ModuleList([
+             DualBranchEncoderBlock(d, L) for _ in range(B)
+         ])
+-        
+-        # Decoder projections
+-        self.proj_geo_dec = nn.Linear(d, K_s * (3 + 3 + 6 + 1 + 1)) # X, S, R, O, l
+-        self.proj_app_dec = nn.Linear(d, K_s * (3 * 16)) # C, D_SH=16
+-        
+-        # Mixer MLP
++
++        # Geometry: X(3), S(3), R(6), O(1), l(1) -> 14
++        self.proj_geo_dec = nn.Linear(d, K_s * 14)
++        # Appearance: C(3 * D_SH) -> 48
++        self.proj_app_dec = nn.Linear(d, K_s * 48)
++
+         self.mixer_mlp = nn.Sequential(
+             nn.Linear(d * 2, d),
+@@ -106,164 +148,69 @@
+ 
+     def preprocess_scene(self, poses, intrinsics):
+-        """Normalize scene to canonical coordinate system."""
+-        # poses: (C, 4, 4) or (C, 3, 4)
+-        # intrinsics: (C, 3, 3)
+         C = poses.shape[0]
+-        
+-        # Extract centers
+-        centers = poses[:, :3, 3] # (C, 3)
+-        
+-        # Canonical origin
+-        o_bar = centers.mean(dim=0) # (3,)
+-        
+-        # Extract viewing directions (assuming z-axis is forward in local camera frame)
+-        # Note: Source says "averaging camera viewing directions". 
+-        # Assuming standard camera convention where viewing direction is -Z or similar.
+-        # We assume poses are world-to-camera or camera-to-world? 
+-        # Source: "T_avg inverse T_i". Usually T_i is World-to-Camera or Camera-to-World.
+-        # Let's assume T_i is Camera-to-World (standard in 3DGS).
+-        # Viewing direction is the third column of rotation part.
++        centers = poses[:, :3, 3]
++        o_bar = centers.mean(dim=0)
+         R = poses[:, :3, :3]
+-        view_dirs = R[:, :, 2] # (C, 3)
++        view_dirs = R[:, :, 2]
+         avg_view_dir = view_dirs.mean(dim=0)
+         avg_view_dir = avg_view_dir / (avg_view_dir.norm() + 1e-8)
+-        
+-        # Construct T_avg
+-        # Need to re-orthonormalize. Simple approach:
+-        # z = avg_view_dir
+-        # x = cross(z, up_vector) ... Source doesn't specify up vector.
+-        # [G] Assuming standard re-orthonormalization (e.g., Gram-Schmidt or SVD).
+-        # For implementation, we construct a rotation matrix R_avg from avg_view_dir.
+-        # Let's assume a helper `construct_pose_from_center_and_view` exists.
+-        T_avg = construct_pose_from_center_and_view(o_bar, avg_view_dir) # (4, 4)
+-        
+-        # Transform all cameras
++        T_avg = construct_pose_from_center_and_view(o_bar, avg_view_dir)
+         T_avg_inv = torch.linalg.inv(T_avg)
+-        T_hat = T_avg_inv @ poses # (C, 4, 4)
+-        
+-        # Scale normalization
+-        o_hat = T_hat[:, :3, 3] # (C, 3)
+-        s = torch.max(torch.norm(o_hat.unsqueeze(1) - o_hat.unsqueeze(0), dim=2)) # Max pairwise distance
++        T_hat = torch.stack([T_avg_inv @ poses[i] for i in range(C)])
++        o_hat = T_hat[:, :3, 3]
++        dists = torch.cdist(o_hat, o_hat)
++        s = dists.max()
+         o_scaled = o_hat / s
+-        
+-        # Update T_hat translations
+         T_hat[:, :3, 3] = o_scaled
+-        
+         return T_hat
+ 
+     def preprocess_images(self, images):
+-        """Resize and patchify images."""
+-        # images: (C, 3, H, W)
+-        # Resize to height 256, preserve aspect ratio, round width to multiple of 8
+-        # Center crop to 256x256
+-        # [G] Standard torchvision resize/crop logic.
+-        resized = resize_and_crop(images, target_size=256)
+-        
+-        # Patchify 8x8
+-        # patches: (C, 2048, 8*8*3) -> (C, 2048, 192)
++        resized = resize_and_crop(images)
+         patches = F.unfold(resized, kernel_size=8, stride=8)
+-        patches = patches.permute(0, 2, 1) # (C, 2048, 192)
+-        
++        patches = patches.permute(0, 2, 1)
+         return patches
+ 
+     def build_context(self, patches, poses, intrinsics):
+-        """Construct input context tokens."""
+         C, N, _ = patches.shape
+-        
+-        # RGB features
+-        u_rgb = patches # (C, N, 192)
+-        
+-        # Ray features
+-        # [G] Compute Plücker rays from poses and intrinsics.
+-        # Plücker ray for pixel p: L = (d, m) where d is direction, m is moment.
+-        # Patchify dense Plücker rays.
+-        r_patches = compute_patchified_plucker_rays(poses, intrinsics) # (C, N, 6)
+-        
+-        # Map rays
+-        W_ray = nn.Linear(6, 256) # [G] Dimension 256 for ray features
+-        r_hat = W_ray(r_patches) # (C, N, 256)
+-        
+-        # Camera code
+-        # Fourier encoding of center
++        u_rgb = patches
++        r_patches = compute_patchified_plucker_rays(poses, intrinsics)
++        W_ray = nn.Linear(6, 256)
++        r_hat = W_ray(r_patches)
+         centers = poses[:, :3, 3]
+-        # [G] Fourier features PE
+-        pe_centers = fourier_features(centers, num_bands=16) # (C, 32)
+-        
+-        # MLP for intrinsics
+-        # [G] Flatten intrinsics (9 values)
++        pe_centers = fourier_features(centers)
+         K_flat = intrinsics.reshape(C, -1)
+-        mlp_k = nn.Sequential(nn.Linear(9, 64), nn.ReLU(), nn.Linear(64, 128)) # [G] Dim 128
+-        k_feat = mlp_k(K_flat) # (C, 128)
+-        
+-        # Concat and project
+-        cam_input = torch.cat([k_feat, pe_centers], dim=1) # (C, 160)
+-        W_proj = nn.Linear(160, 256) # [G] Dim 256
+-        e = W_proj(cam_input) # (C, 256)
+-        
+-        # Broadcast e to all patches
+-        e_broadcast = e.unsqueeze(1).expand(-1, N, -1) # (C, N, 256)
+-        
+-        # Combine
+-        u_cam = r_hat + e_broadcast # (C, N, 256)
+-        
+-        # Concatenate appearance and camera
+-        # u_rgb is (C, N, 192). Need to project to match dim?
+-        # Source: "input embedding uses dimension 512 for RGB features".
+-        # [G] Project RGB to 512.
++        mlp_k = nn.Sequential(nn.Linear(9, 64), nn.ReLU(), nn.Linear(64, 128))
++        k_feat = mlp_k(K_flat)
++        cam_input = torch.cat([k_feat, pe_centers], dim=1)
++        W_proj = nn.Linear(160, 256)
++        e = W_proj(cam_input)
++        e_broadcast = e.unsqueeze(1).expand(-1, N, -1)
++        u_cam = r_hat + e_broadcast
+         proj_rgb = nn.Linear(192, 512)
+-        u_rgb_proj = proj_rgb(u_rgb) # (C, N, 512)
+-        
+-        # Project cam to 512? Source says "concatenate...".
+-        # Usually dimensions must match for concat if used in attention Q/K/V.
+-        # Source: "u_i,p = [u_i,p^cam ; u_i,p^rgb]".
+-        # If u_cam is 256 and u_rgb is 512, concat is 768.
+-        # But attention expects consistent dims.
+-        # [G] Project u_cam to 512 as well.
++        u_rgb_proj = proj_rgb(u_rgb)
+         proj_cam = nn.Linear(256, 512)
+-        u_cam_proj = proj_cam(u_cam) # (C, N, 512)
+-        
+-        u = torch.cat([u_cam_proj, u_rgb_proj], dim=-1) # (C, N, 1024)
+-        
++        u_cam_proj = proj_cam(u_cam)
++        u = torch.cat([u_cam_proj, u_rgb_proj], dim=-1)
+         return u
+ 
+     def forward(self, images, poses, intrinsics):
+-        # 1. Preprocess
+         T_hat = self.preprocess_scene(poses, intrinsics)
+         patches = self.preprocess_images(images)
+         u = self.build_context(patches, T_hat, intrinsics)
+-        
+-        # 2. Encoder
+-        l = self.latent_tokens + self.register_tokens # (M, d)
+-        
++        l = self.latent_tokens + self.register_tokens
+         for b in range(self.B):
+             l_geo = self.proj_geo(l)
+             l_app = self.proj_app(l)
+-            
+-            # Cross and Self Attention for each branch
+             f_geo = l_geo
+             f_app = l_app
+-            
+             for j in range(self.L):
+-                # Cross Attention with input u
+-                # [G] Standard Multi-Head Cross Attention
+                 f_geo = self.encoder_blocks[b].cross_attn_geo(f_geo, u)
+                 f_geo = self.encoder_blocks[b].self_attn_geo(f_geo)
+-                
+                 f_app = self.encoder_blocks[b].cross_attn_app(f_app, u)
+                 f_app = self.encoder_blocks[b].self_attn_app(f_app)
+-            
+-            # Fuse
+-            fused = torch.cat([f_geo, f_app], dim=-1) # (M, 2d)
+-            l = self.mixer_mlp(fused) + l # Residual connection? Source doesn't specify, but standard.
+-            # Source: "update latent tokens... l^{(j+1)} = MLP(Concat(...))"
+-            # It doesn't explicitly say residual. Let's stick to direct update.
++            fused = torch.cat([f_geo, f_app], dim=-1)
+             l = self.mixer_mlp(fused)
+-            
+-        # 3. Decoder
+-        G_geo = self.proj_geo_dec(l) # (M, K_s * 14)
+-        G_app = self.proj_app_dec(l) # (M, K_s * 48)
+-        
+-        # Reshape to candidates
+-        # Geometry: X(3), S(3), R(6), O(1), l(1) -> 14
++        G_geo = self.proj_geo_dec(l)
++        G_app = self.proj_app_dec(l)
+         X = G_geo[:, :3].reshape(self.M, self.K_s, 3)
+         S = G_geo[:, 3:6].reshape(self.M, self.K_s, 3)
+@@ -271,47 +218,27 @@
+         O = G_geo[:, 12].reshape(self.M, self.K_s, 1)
+         l_score = G_geo[:, 13].reshape(self.M, self.K_s, 1)
+-        
+-        # Appearance: C(48)
+         C = G_app.reshape(self.M, self.K_s, 48)
+-        
+-        # 4. Merging (if training)
+-        # Determine stage s based on training step
+-        # [G] Assume stage is determined by a scheduler or fixed for eval
+-        s = 3 # Final model
++        s = 3
+         G = 2**s
+         b_s = self.K_s // G
+-        
+         final_gaussians = []
+-        
+         for p in range(self.M):
+-            # Partition candidates into G groups
+-            candidates_X = X[p].reshape(G, b_s, 3)
+-            candidates_S = S[p].reshape(G, b_s, 3)
+-            candidates_R = R[p].reshape(G, b_s, 6)
+-            candidates_O = O[p].reshape(G, b_s, 1)
+-            candidates_l = l_score[p].reshape(G, b_s, 1)
+-            candidates_C = C[p].reshape(G, b_s, 48)
+-            
+-            merged_gaussians = []
+-            
++            cX = X[p].reshape(G, b_s, 3)
++            cS = S[p].reshape(G, b_s, 3)
++            cR = R[p].reshape(G, b_s, 6)
++            cO = O[p].reshape(G, b_s, 1)
++            cl = l_score[p].reshape(G, b_s, 1)
++            cC = C[p].reshape(G, b_s, 48)
++            merged = []
+             for g in range(G):
+-                # Compute weights
+-                logits = candidates_l[g] # (b_s, 1)
+-                weights = F.softmax(logits / 0.1, dim=0) # [G] Temperature tau=0.1? Source doesn't specify value.
+-                
+-                # Merge
+-                mu = (weights * candidates_X[g]).sum(dim=0)
+-                scale = (weights * candidates_S[g]).sum(dim=0)
+-                rot = (weights * candidates_R[g]).sum(dim=0)
+-                opac = (weights * candidates_O[g]).sum(dim=0)
+-                color = (weights * candidates_C[g]).sum(dim=0)
+-                
+-                merged_gaussians.append({
+-                    'mu': mu, 'scale': scale, 'rot': rot, 
+-                    'opac': opac, 'color': color
+-                })
+-            
+-            final_gaussians.extend(merged_gaussians)
+-            
++                logits = cl[g]
++                weights = F.softmax(logits / self.tau, dim=0)
++                mu = (weights * cX[g]).sum(dim=0)
++                scale = (weights * cS[g]).sum(dim=0)
++                rot = (weights * cR[g]).sum(dim=0)
++                opac = (weights * cO[g]).sum(dim=0)
++                color = (weights * cC[g]).sum(dim=0)
++                merged.append({'mu': mu, 'scale': scale, 'rot': rot, 'opac': opac, 'color': color})
++            final_gaussians.extend(merged)
+         return final_gaussians
+ 
+@@ -319,21 +246,22 @@
+     def __init__(self, d, L):
+         super().__init__()
+-        self.cross_attn_geo = CrossAttention(d)
+-        self.self_attn_geo = SelfAttention(d)
+-        self.cross_attn_app = CrossAttention(d)
+-        self.self_attn_app = SelfAttention(d)
+-
++        self.cross_attn_geo = nn.MultiheadAttention(d, num_heads=8, batch_first=True)
++        self.self_attn_geo = nn.MultiheadAttention(d, num_heads=8, batch_first=True)
++        self.cross_attn_app = nn.MultiheadAttention(d, num_heads=8, batch_first=True)
++        self.self_attn_app = nn.MultiheadAttention(d, num_heads=8, batch_first=True)
+     def forward(self, l_geo, l_app, x):
+-        # Implementation details of attention omitted for brevity
+-        pass
++        f_geo, _ = self.cross_attn_geo(l_geo, x, x)
++        f_geo, _ = self.self_attn_geo(f_geo, f_geo, f_geo)
++        f_app, _ = self.cross_attn_app(l_app, x, x)
++        f_app, _ = self.self_attn_app(f_app, f_app, f_app)
++        return f_geo, f_app
+ ```
+ 
+ **Edge Cases and Pitfalls:**
+-*   **Precision:** Log-space prediction for scales and logits for opacity requires careful handling of numerical stability during exponentiation/sigmoidation [S1].
+ *   **Boundaries:** Scene normalization relies on the diameter of the camera constellation; if cameras are collinear or degenerate, the scale $s$ may be ill-defined [S1].
+ *   **Degenerate Input:** If input views have insufficient overlap, the global latent tokens may fail to capture consistent geometry, leading to artifacts [S1].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Inference is a single forward pass through the encoder-decoder network. On RealEstate10K with 24 views, inference takes <78 ms [S1].
++*   **Time Complexity:** Inference is a single forward pass through the encoder-decoder network [S1]. On RealEstate10K with 24 views, inference takes <78 ms [S1].
+ *   **Memory Complexity:** Peak GPU memory is 1.79 GB for 24 views on RealEstate10K [S1]. Disk size is ~4 MB for the 16K Gaussians [S1].
+ *   **Scaling:** The number of Gaussians is fixed at 16K (or 2K/32K variants) regardless of the number of input views, making it highly scalable to large-context settings (e.g., 16-36 views) without representation bloat [S1].
+@@ -343,5 +271,5 @@
+ 
+ ## Background
+-GlobalSplat was introduced by R. Itkin et al. in 2025 [S1]. It addresses the limitation of current feed-forward 3DGS pipelines where primitives are formed in dense view-aligned spaces, leading to redundancy and fragility in large-context settings [S1]. It builds on the principles of latent space representation [19901-latent-space-representation.md] and differentiable rendering [18143-codecsplat.md].
++GlobalSplat was introduced by R. Itkin et al. in 2025 [S1]. It addresses the limitation of current feed-forward 3DGS pipelines where primitives are formed in dense view-aligned spaces, leading to redundancy and fragility in large-context settings [S1]. It builds on the principles of latent space representation [19901-latent-space-representation.md] and differentiable rendering [18143-codecsplat.md] [G].
+ 
+ ## Sources

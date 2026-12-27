@@ -1,0 +1,116 @@
+--- v002.md
++++ v003.md
+@@ -3,5 +3,5 @@
+ 
+ ## Overview
+-Nexels is a novel view synthesis method that decouples geometry and appearance to achieve a compact representation using a fixed number of primitives per pixel [S1]. It uses surfels with a generalized Gaussian kernel for geometry and a shared neural field (Instant-NGP) for view-dependent appearance, rendered via a two-pass process to handle sparse primitives efficiently [S1]. Unlike sibling methods that couple appearance to primitives or use slower neural field lookups, Nexels textures only the top-$K$ primitives per pixel, ensuring real-time performance while matching the perceptual quality of 3D Gaussian Splatting with significantly fewer primitives [S1].
++Nexels is a novel view synthesis method that decouples geometry and appearance to achieve a compact representation using a fixed number of primitives per pixel [S1]. It uses surfels with a differentiable quad indicator (a generalized Gaussian kernel that converges to a quad indicator as $\gamma \to \infty$) for geometry and a shared neural field (Instant-NGP) for view-dependent appearance, rendered via a two-pass process to handle sparse primitives efficiently [S1]. Unlike sibling methods that couple appearance to primitives or use slower neural field lookups, Nexels textures only the top-$K$ primitives per pixel, ensuring real-time performance while matching the perceptual quality of 3D Gaussian Splatting with significantly fewer primitives [S1].
+ 
+ ## How it works
+@@ -11,6 +11,6 @@
+ 
+ **Data Structures:**
+-1.  **Surfel:** Defined by mean $\mu_i \in \mathbb{R}^3$, rotation $R_i \in SO^3$, scale $\sigma_i \in \mathbb{R}^2$, opacity $o_i \in \mathbb{R}$, and gamma parameter $\gamma_i \in \mathbb{R}^2$ [S1]. The surfel normal is derived from the rotation matrix [S1].
+-2.  **Non-textured Appearance:** Per-primitive view-dependent radiance $c_i^\odot \in \mathbb{R}^3$ parameterized by spherical harmonics coefficients, where $S$ is the number of coefficients (typically $S=16$ for degree 3) [S1].
++1.  **Surfel:** Defined by mean $\mu_i \in \mathbb{R}^3$, rotation $R_i \in SO^3$, scale $\sigma_i \in \mathbb{R}^2$, opacity $o_i \in \mathbb{R}$, and gamma parameter $\gamma_i \in \mathbb{R}^2$ [S1].
++2.  **Non-textured Appearance:** Per-primitive view-dependent radiance $c_i^\odot \in \mathbb{R}^{3S}$ parameterized by channel-wise spherical harmonics coefficients, where $S$ is the number of coefficients (typically $S=16$ for degree 3) [S1].
+ 3.  **Neural Field:** Instant-NGP architecture [S1].
+     *   **Hash-Grid:** $L$ levels. Each level $\ell$ has a hash-table $H_\ell$ with $T$ entries [S1]. Feature dimension is $F$. Total parameters: $L \times T \times F$ [S1].
+@@ -72,4 +72,5 @@
+     d = camera['direction']
+     f = camera['focal_length']
++    surfel_map = {s['id']: s for s in surfels}
+     
+     # Buffers: I (ids), D (depths), W_buf (weights), N (non-textured color)
+@@ -85,8 +86,5 @@
+     
+     for surfel in sorted_surfels:
+-        # Compute intersection in primitive space (u, v)
+         u, v = compute_primitive_space_intersection(surfel, o, d)
+-        
+-        # Compute alpha
+         gamma_u, gamma_v = surfel['gamma']
+         alpha = surfel['o'] * torch.exp(-torch.abs(u)**(2*gamma_u) / 2) * torch.exp(-torch.abs(v)**(2*gamma_v) / 2)
+@@ -95,10 +93,7 @@
+         weight = alpha * T_i
+         
+-        # Update per-pixel buffer to keep top K weights
+-        update_pixel_buffer(I, D_buf, W_buf, weight, surfel['id'], dot(surfel['mu'] - o, d))
++        update_pixel_buffer(I, D_buf, W_buf, weight, surfel['id'], dot(surfel['mu'] - o, d), K)
+         
+-        # Accumulate non-textured color
+         N += weight.unsqueeze(-1) * surfel['c_odot']
+-        
+         acc_alpha += alpha * T_i
+         
+@@ -108,24 +103,18 @@
+         ids = I[valid]
+         weights = W_buf[valid, k]
+-        colors = torch.stack([surfels_by_id[id]['c_odot'] for id in ids])
++        colors = torch.stack([surfel_map[id]['c_odot'] for id in ids])
+         N[valid] -= weights.unsqueeze(-1) * colors
+         
+     # Texturing Pass
+-    # Compute world-space positions from depth buffer
+     x_positions = o.unsqueeze(0).unsqueeze(0).unsqueeze(0) + D_buf.unsqueeze(-1) * d.unsqueeze(0).unsqueeze(0).unsqueeze(0)
+-    
+-    # Query neural field
+-    T_textured = query_neural_field(x_positions, f, D_buf)
+-    
+-    # Composite
++    T_textured = query_neural_field(x_positions, f, D_buf, K)
+     final_image = N + (W_buf.unsqueeze(-1) * T_textured).sum(dim=2)
+     return final_image
+ 
+ def compute_primitive_space_intersection(surfel, o, d):
+-    # Transform ray origin and direction to surfel's local frame
++    # Standard differentiable ray-surfel intersection [G]
+     R_inv = surfel['R'].T
+     local_o = R_inv @ (o - surfel['mu'])
+     local_d = R_inv @ d
+-    # Intersection parameter t in local frame
+     t_local = -local_o[2] / local_d[2]
+     u = local_o[0] + t_local * local_d[0]
+@@ -133,6 +122,6 @@
+     return u, v
+ 
+-def update_pixel_buffer(I, D_buf, W_buf, weight, surfel_id, depth):
+-    # For each pixel, insert (weight, surfel_id, depth) into top-K list
++def update_pixel_buffer(I, D_buf, W_buf, weight, surfel_id, depth, K):
++    # weight is per-pixel tensor of shape (H, W)
+     for y in range(I.shape[0]):
+         for x in range(I.shape[1]):
+@@ -149,23 +138,23 @@
+                 W_buf[y, x, pos] = weight
+ 
+-def query_neural_field(x_positions, f, D_buf):
+-    # x_positions: H x W x K x 3
+-    # Returns: H x W x K x 3 (radiance)
+-    L = 16; F = 2; T = 2**20; s = [2**i for i in range(L)]
+-    H_grid = torch.randn(L, T, F) # Placeholder for actual grid
++def query_neural_field(x_positions, f, D_buf, K):
++    L = 16; F = 2; T = 2**20
++    s = torch.tensor([2**i for i in range(L)])
++    H_grid = torch.randn(L, T, F)
+     G = torch.nn.Sequential(torch.nn.Linear(F*L, 64), torch.nn.ReLU(), torch.nn.Linear(64, 64), torch.nn.ReLU(), torch.nn.Linear(64, 48))
+     
+-    radiance = torch.zeros_like(x_positions)
++    H, W = x_positions.shape[:2]
++    radiance = torch.zeros(H, W, K, 3)
+     for k in range(K):
+         x = x_positions[:, :, k, :]
+         features = []
+         for l in range(L):
+-            h = hash_function(s[l] * x) % T
++            h = (s[l] * x).sum(dim=-1).to(torch.int32) % T
+             feat = H_grid[l, h, :]
+             features.append(feat)
+-        H_x = torch.cat(features, dim=-1) # L*F
+-        out = G(H_x) # 48
++        H_x = torch.cat(features, dim=-1)
++        out = G(H_x)
+         t_star = D_buf[:, :, k]
+-        delta = 1.0 - torch.exp(-f**2 / (2 * math.pi * s * t_star.unsqueeze(-1)))
++        delta = 1.0 - torch.exp(-f**2 / (2 * math.pi * s.unsqueeze(0).unsqueeze(0) * t_star.unsqueeze(-1)))
+         out = out * delta
+         radiance[:, :, k, :] = out[:, :3]

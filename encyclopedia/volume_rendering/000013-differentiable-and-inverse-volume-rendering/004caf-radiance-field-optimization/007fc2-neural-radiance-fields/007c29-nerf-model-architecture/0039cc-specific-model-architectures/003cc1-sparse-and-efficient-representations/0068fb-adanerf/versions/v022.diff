@@ -1,0 +1,180 @@
+--- v021.md
++++ v022.md
+@@ -9,5 +9,5 @@
+ ### Inputs and Outputs
+ **Inputs:**
+-*   Ray origin $p$ and ray direction $d$.
++*   Ray origin $p$ and ray direction $d$ [S1].
+ *   Fixed, discrete sample locations along each ray (one sample per cell in the discretized space) [S1].
+ 
+@@ -17,8 +17,8 @@
+ ### Data Structures
+ *   **Sampling Network ($S$):** An MLP with 8 layers and 256 units [S1].
+-    *   Input: Ray origin $p$ and direction $d$.
++    *   Input: Ray origin $p$ and direction $d$ [S1].
+     *   Output: Vector of predicted sample densities $\delta = [\delta_1, \dots, \delta_N]$, where $N$ is the total number of fixed sample positions along the ray [S1].
+ *   **Shading Network ($T$):** An MLP with 8 layers and 256 units [S1].
+-    *   Input: Positionally encoded sample locations (subset of the fixed grid) selected by the sampling network.
++    *   Input: Positionally encoded sample locations (subset of the fixed grid) selected by the sampling network [S1].
+     *   Output: Per-sample density $\sigma$ and color $c$ [S1].
+ 
+@@ -49,6 +49,6 @@
+ *   $\delta_i$ is the density from the sampling network [S1].
+ 
+-**Sampling Network Loss:**
+-The sampling network is trained with a composite loss [S1]:
++**Training Scheme:**
++The sampling network is trained using a 4-phase scheme [S1]. Phase 1 (Dense Training, 25k iterations) uses an L1-loss pushing all $\delta_i$ toward 1 [S1]. Phase 2 (Sparsification, 50k iterations) introduces a composite loss blending sparsity and density matching:
+ 
+ $$
+@@ -56,12 +56,11 @@
+ $$
+ 
+-where $\lambda_0 = 0.001$ and $\lambda_1 = 1.0$ [S1].
++where $\lambda_0 = 0.001$ and $\lambda_1 = 1.0$ [S1]. The sparsity loss is defined as:
+ 
+-**Sparsity Loss:**
+ $$
+ l_{sparsity}(\delta, \sigma) = \lambda \cdot \frac{1}{N} \sum_{i=1}^{N} |\delta_i - 0| + |\sigma_i - \delta_i| + (1 - \lambda) \cdot \frac{1}{N} \sum_{i=1}^{N} |\delta_i - 1|
+ $$
+ 
+-where $\lambda = \frac{t_c - t_0}{t_d}$, with $t_0$ being the start iteration, $t_d$ the duration, and $t_c$ the current iteration [S1].
++where $\lambda = \frac{t_c - t_0}{t_d}$, with $t_0$ being the start iteration, $t_d$ the duration, and $t_c$ the current iteration [S1]. Phase 3 (Sparse Training, 225k iterations) locks the sampling network and trains the shading network via MSE loss on accumulated RGB [S1]. Phase 4 (Fine-tuning, 300k iterations) fine-tunes the shading network for a target $N_{max}$ [S1].
+ 
+ ### Parameters
+@@ -77,5 +76,5 @@
+ 
+ def evaluate_adanerf(ray_origin, ray_direction, sampling_network, shading_network, 
+-                     fixed_sample_positions, tau, n_max):
++                     fixed_sample_positions, tau, n_max, step_size):
+     """
+     Renders a single ray using the AdaNeRF dual-network architecture.
+@@ -89,4 +88,5 @@
+         tau: Float, threshold for culling samples
+         n_max: Int, maximum number of samples to evaluate
++        step_size: Float, distance between adjacent fixed samples along the ray
+         
+     Returns:
+@@ -95,95 +95,59 @@
+     
+     # Step 1: Evaluate Sampling Network
+-    # S outputs a vector of predicted sample densities delta
+     delta = sampling_network(ray_origin, ray_direction)
+     n_samples = len(delta)
+     
+     # Step 2: Adaptive Selection
+-    # Identify indices where delta exceeds threshold
+-    selected_indices = [i for i, d in enumerate(delta) if d > tau]
++    # Filter samples that are actually in front of the ray origin to handle rays pointing away
++    def dot(v1, v2):
++        return sum(a * b for a, b in zip(v1, v2))
++        
++    valid_indices = [i for i in range(n_samples) if dot(fixed_sample_positions[i] - ray_origin, ray_direction) > 0]
++    valid_deltas = [delta[i] for i in valid_indices]
++    selected_indices = [valid_indices[i] for i, d in enumerate(valid_deltas) if d > tau]
+     n_s = len(selected_indices)
+     
+     final_indices = []
+-    
+     if n_s == 0:
+-        # Case 1: No predictions exceed tau. Pick the segment with largest delta.
+-        max_delta = -1.0
+-        max_idx = -1
+-        for i, d in enumerate(delta):
+-            if d > max_delta:
+-                max_delta = d
+-                max_idx = i
+-        final_indices = [max_idx]
+-        
++        # Case 1: No predictions exceed tau. Pick the segment with largest delta among valid samples.
++        if valid_deltas:
++            max_idx_in_valid = max(range(len(valid_deltas)), key=lambda i: valid_deltas[i])
++            final_indices = [valid_indices[max_idx_in_valid]]
+     elif n_s <= n_max:
+         # Case 2: Number of predictions <= n_max. Use all that exceed tau.
+         final_indices = selected_indices
+-        
+     else:
+         # Case 3: Number of predictions > n_max. Pick top n_max.
+-        # Sort indices by delta value descending
+         sorted_indices = sorted(selected_indices, key=lambda i: delta[i], reverse=True)
+         final_indices = sorted_indices[:n_max]
+         
++    # Sort indices by distance along the ray for correct transmittance accumulation
++    final_indices.sort(key=lambda i: dot(fixed_sample_positions[i] - ray_origin, ray_direction))
++    
+     # Step 3: Evaluate Shading Network and Accumulate
+     accumulated_color = [0.0, 0.0, 0.0]
+     accumulated_transmittance = 1.0
+     
+-    # Sort indices to maintain order for transmittance calculation
+-    final_indices.sort()
+-    
+-    for i, idx in enumerate(final_indices):
+-        # Get sample position
++    for idx in final_indices:
+         pos = fixed_sample_positions[idx]
+-        
+-        # Evaluate Shading Network T
+         sigma, color = shading_network(pos)
+         
+-        # Calculate distance to next sample (or end of ray segment)
+-        # Note: In fixed grid, t_i is typically constant or pre-calculated.
+-        # Assuming t_i is the distance between adjacent fixed samples.
+-        # For the last sample, we might use a default step or distance to far plane.
+-        # Here we assume a helper function or precomputed array for t_i.
+-        t_i = get_distance_between_samples(idx, fixed_sample_positions)
+-        
+-        # Modified Ray Marching Step
+-        # T_i = exp(-sum(delta_j * sigma_j * t_j))
+-        # Contribution = T_i * (1 - exp(-delta_i * sigma_i * t_i)) * c_i
++        # t_i is the distance between adjacent samples along the ray
++        t_i = step_size
+         
+         optical_depth = delta[idx] * sigma * t_i
+         transmittance_factor = 1.0 - math.exp(-optical_depth)
+         
+-        contribution = [
+-            accumulated_transmittance * transmittance_factor * color[0],
+-            accumulated_transmittance * transmittance_factor * color[1],
+-            accumulated_transmittance * transmittance_factor * color[2]
+-        ]
++        accumulated_color[0] += accumulated_transmittance * transmittance_factor * color[0]
++        accumulated_color[1] += accumulated_transmittance * transmittance_factor * color[1]
++        accumulated_color[2] += accumulated_transmittance * transmittance_factor * color[2]
+         
+-        accumulated_color[0] += contribution[0]
+-        accumulated_color[1] += contribution[1]
+-        accumulated_color[2] += contribution[2]
+-        
+-        # Update accumulated transmittance for next sample
+         accumulated_transmittance *= math.exp(-optical_depth)
+         
+-        # Early termination if transmittance is negligible (optional optimization)
++        # Early termination if transmittance is negligible
+         if accumulated_transmittance < 1e-4:
+             break
+             
+     return accumulated_color
+-
+-def get_distance_between_samples(idx, fixed_sample_positions):
+-    """
+-    Helper to get distance t_i. 
+-    In AdaNeRF, samples are fixed in cells. t_i is the distance between adjacent samples.
+-    For simplicity, assuming uniform spacing or precomputed array.
+-    """
+-    if idx + 1 < len(fixed_sample_positions):
+-        p1 = fixed_sample_positions[idx]
+-        p2 = fixed_sample_positions[idx+1]
+-        return math.sqrt((p1[0]-p2[0])**2 + (p1[1]-p2[1])**2 + (p1[2]-p2[2])**2)
+-    else:
+-        # Fallback for last sample, typically distance to far plane or same as previous
+-        return 1.0 # Placeholder for specific scene geometry
+ ```
+ 
+@@ -192,4 +156,5 @@
+ *   **Sparsification Blending:** If sparsification blending is skipped, the sampling network is abruptly forced sparse, losing potentially important samples [S1].
+ *   **Preprocessing Requirements:** AdaNeRF avoids the need for preprocessing, pretraining, or special input parametrizations (like depth maps or Plücker coordinates) required by previous sampling networks [S1].
++*   **Ray Bounds:** Rays pointing away from the scene or outside the discretized space must be filtered before accumulation to prevent invalid sample evaluation [G].
+ 
+ ## Operating characteristics

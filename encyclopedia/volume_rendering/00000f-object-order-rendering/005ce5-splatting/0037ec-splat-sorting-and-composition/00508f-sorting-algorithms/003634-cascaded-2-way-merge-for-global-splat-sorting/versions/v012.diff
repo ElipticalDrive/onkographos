@@ -1,0 +1,117 @@
+--- v011.md
++++ v012.md
+@@ -3,5 +3,5 @@
+ 
+ ## Overview
+-This method merges depth-sorted splat lists from multiple independent Gaussian Splat renderers into a single globally sorted order buffer using a cascaded binary merge tree [S1, unofficial]. It solves the problem of incorrect depth ordering when rendering multiple active splat scenes simultaneously by delegating sorting execution to a global sorter and rendering to a global renderer [S1, unofficial]. Unlike per-renderer rendering, where each renderer handles its own depth sorting and draw calls independently, this approach ensures a unified depth buffer across all active renderers [S1, unofficial]. It differs from [CPU-Based Splat Sorting](2097-cpu-based-splat-sorting.md), [Half-Angle Slicing with Odd-Even Merge Sort](14210-half-angle-slicing-with-odd-even-merge-sort.md), [Bitonic Sort](14217-bitonic-sort.md), and [Index Sorting](15067-index-sorting.md) by operating on pre-sorted lists from multiple renderers in a single GPU pass [S1, unofficial].
++This method merges depth-sorted splat lists from multiple independent Gaussian Splat renderers into a single globally sorted order buffer using a cascaded binary merge tree [S1, unofficial]. It solves the problem of incorrect depth ordering when rendering multiple active splat scenes simultaneously by delegating sorting execution to a global sorter and rendering to a global renderer [S1, unofficial]. Unlike per-renderer rendering, where each renderer handles its own depth sorting and draw calls independently, this method merges the sorted lists into a single globally sorted order buffer to ensure correct depth ordering across the unified scene [S1, unofficial]. It differs from [CPU-Based Splat Sorting](2097-cpu-based-splat-sorting.md), [Half-Angle Slicing with Odd-Even Merge Sort](14210-half-angle-slicing-with-odd-even-merge-sort.md), [Bitonic Sort](14217-bitonic-sort.md), and [Index Sorting](15067-index-sorting.md) by operating on pre-sorted lists from multiple renderers in a single GPU pass [S1, unofficial].
+ 
+ ## How it works
+@@ -33,8 +33,8 @@
+     *   Let $\text{cnt}_k$ be the number of splats in renderer $k$ [S1, unofficial].
+     *   If $\text{cnt}_k == 0$, skip this renderer [S1, unofficial].
+-    *   Calculate offset $\text{off}_k = \sum_{i=0}^{k-1} \text{cnt}_i$ [S1, unofficial].
++    *   Calculate offset $\text{off}_k$ in the scratch buffer for renderer $k$ [S1, unofficial].
+     *   Dispatch kernel `m_kernelPackOrders` to copy raw orders and depths from renderer $k$'s `res.OrderBuffer` and `res.InputKeys` into `m_packScratchOrders` and `m_packScratchDepths` at offset $\text{off}_k$ [S1, unofficial].
+ 3.  **Initialize Merge State:**
+-    *   $\text{mergedCount} = \text{cnt}_0$ (count of the first renderer) [S1, unofficial].
++    *   $\text{mergedCount} = \text{activeGsplats}[0].\text{RemainingCount}$ [S1, unofficial].
+     *   $\text{mergedOffset} = 0$.
+     *   $\text{mergedInPack} = \text{true}$ (indicates the current merged result resides in `m_packScratch` buffers) [S1, unofficial].
+@@ -64,5 +64,5 @@
+         *   $\text{mergedCount} = \text{total}$.
+         *   $\text{mergedOffset} = 0$.
+-        *   $\text{mergedInPack} = \text{false}$ if destination was `m_mergeScratch`, else $\text{true}$ [S1, unofficial].
++        *   $\text{mergedInPack} = \text{false}$ if the destination was `m_mergeScratch`, else $\text{true}$ [S1, unofficial].
+ 5.  **Finalize:** Set `m_totalRemainingCount` = $\text{mergedCount}$ [S1, unofficial].
+ 
+@@ -70,4 +70,28 @@
+ 
+ ```python
++import math
++
++def merge_two_way(src_a_orders, src_a_depths, src_b_orders, src_b_depths,
++                  dst_orders, dst_depths, offset_a, offset_b, count_a, count_b, output_offset):
++    i, j, out = offset_a, offset_b, output_offset
++    while i < offset_a + count_a and j < offset_b + count_b:
++        if src_a_depths[i] <= src_b_depths[j]:
++            dst_orders[out] = src_a_orders[i]
++            if dst_depths is not None: dst_depths[out] = src_a_depths[i]
++            i += 1
++        else:
++            dst_orders[out] = src_b_orders[j]
++            if dst_depths is not None: dst_depths[out] = src_b_depths[j]
++            j += 1
++        out += 1
++    while i < offset_a + count_a:
++        dst_orders[out] = src_a_orders[i]
++        if dst_depths is not None: dst_depths[out] = src_a_depths[i]
++        i += 1; out += 1
++    while j < offset_b + count_b:
++        dst_orders[out] = src_b_orders[j]
++        if dst_depths is not None: dst_depths[out] = src_b_depths[j]
++        j += 1; out += 1
++
+ def cascaded_2_way_merge(active_renderers, m_packScratchOrders, m_packScratchDepths, 
+                          m_mergeScratchOrders, m_mergeScratchDepths, m_globalOrderBuffer):
+@@ -78,11 +102,14 @@
+     # Step 1: Pack each renderer's data into scratch buffers [S1, unofficial]
+     current_offset = 0
++    offsets = []
+     for k in range(K):
+         renderer = active_renderers[k]
+         cnt_k = renderer.RemainingCount
+         if cnt_k == 0:
++            offsets.append(current_offset)
+             continue
+         # Dispatch m_kernelPackOrders to copy raw orders/depths from renderer.OrderBuffer/InputKeys 
+         # to m_packScratchOrders/m_packScratchDepths at current_offset [S1, unofficial]
++        offsets.append(current_offset)
+         current_offset += cnt_k
+ 
+@@ -109,5 +136,5 @@
+         src_b_orders = m_packScratchOrders
+         src_b_depths = m_packScratchDepths
+-        offset_b = sum(active_renderers[i].RemainingCount for i in range(k))
++        offset_b = offsets[k]
+         
+         # Select Destination
+@@ -125,18 +152,19 @@
+         
+         # Dispatch merge kernel [S1, unofficial]
++        # The GPU dispatches a kernel with thread count math.ceil(total / 256)
+         if is_final:
+-            # m_kernelMergeTwo(src_a_orders, src_a_depths, src_b_orders, src_b_depths,
+-            #                  dst_orders, dst_depths,
+-            #                  k_offsetA=merged_offset, k_offsetB=offset_b,
+-            #                  k_countA=merged_count, k_countB=cnt_k,
+-            #                  k_outputOffset=0)
+-            pass
++            # m_kernelMergeTwo dispatch (no depth output)
++            merge_two_way(src_a_orders, src_a_depths, src_b_orders, src_b_depths,
++                          dst_orders, dst_depths,
++                          k_offsetA=merged_offset, k_offsetB=offset_b,
++                          k_countA=merged_count, k_countB=cnt_k,
++                          k_outputOffset=0)
+         else:
+-            # m_kernelMergeTwoWithDepth(src_a_orders, src_a_depths, src_b_orders, src_b_depths,
+-            #                           dst_orders, dst_depths,
+-            #                           k_offsetA=merged_offset, k_offsetB=offset_b,
+-            #                           k_countA=merged_count, k_countB=cnt_k,
+-            #                           k_outputOffset=0)
+-            pass
++            # m_kernelMergeTwoWithDepth dispatch (outputs depths)
++            merge_two_way(src_a_orders, src_a_depths, src_b_orders, src_b_depths,
++                          dst_orders, dst_depths,
++                          k_offsetA=merged_offset, k_offsetB=offset_b,
++                          k_countA=merged_count, k_countB=cnt_k,
++                          k_outputOffset=0)
+             
+         # Update state for next iteration [S1, unofficial]
+@@ -160,5 +188,5 @@
+ *   **Memory Complexity:** Requires four scratch buffers and one global order buffer, each sized to the maximum total splat count $N$ [S1, unofficial].
+ *   **Hardware Requirements:** Requires GPU support for wave/subgroup operations, available in D3D12, Metal, or Vulkan [S1, unofficial]. WebGPU supports subgroups but Unity has not implemented it [S1, unofficial]. Other graphics APIs are not supported [S1, unofficial].
+-*   **Strengths:** Improves sorting accuracy across multiple scenes by maintaining a unified depth buffer [S1, unofficial].
++*   **Strengths:** Improves sorting accuracy across multiple scenes by maintaining a unified depth ordering in a single globally sorted order buffer [S1, unofficial].
+ *   **Limitations:** Requires all active renderers to use compressed assets for global depth sorting. Fallback to per-renderer sorting occurs if uncompressed assets are present [S1, unofficial]. Limited to platforms with subgroup support [S1, unofficial].
+ *   **When to Use:** When rendering multiple Gaussian Splat scenes simultaneously and depth correctness across scenes is critical [S1, unofficial].

@@ -1,0 +1,191 @@
+--- v002.md
++++ v003.md
+@@ -1,5 +1,5 @@
+ # Ever Rendering
+ 
+-Also called: Exact Volumetric Ellipsoid Rendering
++Also called: Exact Volumetric Ellipsoid Rendering, EVER
+ 
+ ## Overview
+@@ -12,5 +12,4 @@
+ - An optimized scalar parameter $\alpha_k \in [0, 1]$ representing the peak opacity along the shortest axis [S1].
+ - Color $\mathbf{c}_k$ for each ellipsoid, stored as spherical harmonics coefficients for the first two degrees to model view-dependence [S1].
+-- Camera parameters (position, orientation, intrinsics) [S1].
+ - Target images for optimization [S1].
+ 
+@@ -66,28 +65,23 @@
+ ### Pseudocode
+ ```python
++from collections import namedtuple
+ import torch
+-import math
++
++Ellipsoid = namedtuple('Ellipsoid', ['t', 'R', 's', 'alpha', 'c'])
+ 
+ def ray_ellipsoid_intersect(ray_o, ray_d, ell_t, ell_R, ell_s):
+-    """
+-    Computes near and far intersection distances along the ray.
+-    Transforms ray to ellipsoid local space and solves quadratic for unit sphere.
+-    """
++    # Adapt stable isotropic ray/sphere intersection to ellipsoid [S1]
+     inv_s = 1.0 / ell_s
+     local_o = (ell_R.T @ (ray_o - ell_t)) * inv_s
+     local_d = (ell_R.T @ ray_d) * inv_s
+-    
+     a = torch.dot(local_d, local_d)
+     b = 2.0 * torch.dot(local_o, local_d)
+     c = torch.dot(local_o, local_o) - 1.0
+     disc = b*b - 4*a*c
+-    
+     if disc < 0:
+         return None, None
+-    
+     sqrt_disc = torch.sqrt(disc)
+     t1 = (-b - sqrt_disc) / (2 * a)
+     t2 = (-b + sqrt_disc) / (2 * a)
+-    
+     if t1 > t2:
+         t1, t2 = t2, t1
+@@ -95,20 +89,14 @@
+ 
+ def compute_density(alpha_k, s_k):
+-    """Maps optimized opacity parameter alpha_k to density sigma."""
++    # Maps optimized opacity parameter alpha_k to density sigma [S1]
+     min_scale = torch.min(s_k)
+-    term = torch.clamp(1.0 - 0.99 * alpha_k, min=1e-7)
+-    return -torch.log(term) / min_scale
++    return -torch.log(1.0 - 0.99 * alpha_k) / min_scale
+ 
+ def render_ray(ray_o, ray_d, ellipsoids):
+-    """
+-    Renders a single ray using Ever Rendering's front/back event decoupling.
+-    """
+-    events = []  # List of (t, delta_sigma, delta_premultiplied_color)
+-    
++    events = []
+     for ell in ellipsoids:
+         t_near, t_far = ray_ellipsoid_intersect(ray_o, ray_d, ell.t, ell.R, ell.s)
+         if t_near is None:
+             continue
+-            
+         sigma = compute_density(ell.alpha, ell.s)
+         # Front surface: add density and premultiplied color
+@@ -116,14 +104,13 @@
+         # Back surface: subtract density and premultiplied color
+         events.append((t_far, -sigma, -sigma * ell.c))
+-        
+-    # Sort events by distance along the ray
++
+     events.sort(key=lambda x: x[0])
+-    
++
+     running_sigma = 0.0
+     running_premult_c = torch.zeros(3)
+     total_transmittance = 1.0
+     accumulated_color = torch.zeros(3)
+-    prev_t = events[0][0] if events else 0.0
+-    
++    prev_t = 0.0
++
+     for t, d_sigma, d_premult_c in events:
+         delta_t = t - prev_t
+@@ -138,19 +125,16 @@
+         running_sigma += d_sigma
+         running_premult_c += d_premult_c
+-        
+     return accumulated_color
+ 
+-def optimize_step(ellipsoids, images, targets, bvh):
+-    """
+-    One step of optimization with adjoint rendering and ADC.
+-    """
++def optimize_step(ellipsoids, rays, targets):
+     rendered_images = []
+-    for ray in rays:
+-        color = render_ray(ray.origin, ray.direction, ellipsoids)
++    for ray_o, ray_d in rays:
++        color = render_ray(ray_o, ray_d, ellipsoids)
+         rendered_images.append(color)
+-        
++
+     loss = torch.mean((torch.stack(rendered_images) - targets) ** 2)
+-    
+-    # Add Regularizer Loss
++
++    # Regularizer Loss applied only to visible primitives [S1]
++    visible_ellipsoids = [ell for ell in ellipsoids if any(ray_ellipsoid_intersect(ray_o, ray_d, ell.t, ell.R, ell.s)[0] is not None for ray_o, ray_d in rays)]
+     reg_loss = torch.tensor(0.0)
+     for ell in visible_ellipsoids:
+@@ -158,16 +142,16 @@
+         anisotropy = torch.max(ell.s) - torch.min(ell.s)
+         reg_loss += (1.0 - alpha_detached) * anisotropy
+-        
++
+     loss += reg_loss
+-    
+-    # Backward pass (adjoint rendering recomputes forward values)
++
++    # Backward pass (adjoint rendering recomputes forward values) [S1]
+     loss.backward()
+-    
+-    # Adaptive Density Control (ADC)
++
++    # Adaptive Density Control (ADC) [S1]
+     for ell in ellipsoids:
+         sigma = compute_density(ell.alpha, ell.s)
+         max_scale = torch.max(ell.s)
+         opacity_major = 1.0 - torch.exp(-sigma * max_scale)
+-        
++
+         if opacity_major > 0.99:
+             split_ellipsoid(ell)
+@@ -176,37 +160,25 @@
+         elif spatial_gradient(ell) > 0.1:
+             clone_ellipsoid(ell)
+-            
++
+     return loss
+ 
+ def split_ellipsoid(ell):
+-    """
+-    Splits an ellipsoid: reduces size, perturbs position, halves density.
+-    """
++    # Reduce size, perturb position by random from normal distribution, divide density in half [S1]
+     new_scale = ell.s * 0.5
+     perturbation = torch.randn(3) * 0.01
+     new_t = ell.t + perturbation
+-    # Density is halved by adjusting alpha or scale; here we keep alpha and halve contribution
+     new_alpha = ell.alpha
+     new_c = ell.c / 2.0
+-    # Create two new primitives with these parameters
+     return [Ellipsoid(new_t, ell.R, new_scale, new_alpha, new_c),
+             Ellipsoid(new_t, ell.R, new_scale, new_alpha, new_c)]
+ 
+ def clone_ellipsoid(ell):
+-    """
+-    Clones an ellipsoid to add detail.
+-    """
+     perturbation = torch.randn(3) * 0.01
+     new_t = ell.t + perturbation
+     return Ellipsoid(new_t, ell.R, ell.s, ell.alpha, ell.c)
+ 
+-def compute_spatial_gradients(ellipsoids, rendered_images, targets):
+-    """
+-    Accumulates xy gradients per primitive from the loss backward pass.
+-    Standard operation: maps per-pixel gradients to intersected primitives.
+-    """
+-    for ell in ellipsoids:
+-        ell.grad = torch.zeros(3)  # Placeholder for accumulated gradient magnitude
+-    return ell.grad
++def spatial_gradient(ell):
++    # Standard operation: returns accumulated gradient magnitude per primitive from loss backward pass [G]
++    return torch.norm(ell.grad) if hasattr(ell, 'grad') else 0.0
+ ```
+ 
+@@ -214,5 +186,5 @@
+ - **Vanishing Gradients:** If opacity approaches 1, gradients vanish. The mapping $\sigma(\alpha_k)$ ensures non-zero gradients by anchoring $\alpha_k$ to the shortest axis view [S1].
+ - **Anisotropy:** Highly anisotropic primitives create large AABBs, slowing BVH traversal. The regularizer loss discourages this [S1].
+-- **Precision:** The log term in density calculation must handle $\alpha_k$ close to 1. The factor $0.99$ prevents $\log(0)$ [S1].
++- **Precision:** The log term in density calculation must handle $\alpha_k$ close to 1. The factor $0.99$ maps $\alpha_k$ to density to ensure a peak opacity of $\alpha_k$ along the shortest axis [S1].
+ - **BVH Rebuild:** The BVH is rebuilt at every training step, taking tens of milliseconds [S1].
+ 

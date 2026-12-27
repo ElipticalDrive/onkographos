@@ -1,0 +1,137 @@
+--- v001.md
++++ v002.md
+@@ -1,10 +1,9 @@
+ # Camera Group Optimization Pipeline
+ 
+-
+ ## Overview
+-The Camera Group Optimization Pipeline is a domain-specific training strategy for differentiable volume rendering and radiance-field optimization that partitions the camera dataset into disjoint groups to enable parallel optimization and reduce occlusion-related ambiguities [S1]. By processing cameras in localized clusters rather than globally, the method minimizes conflicting gradient signals caused by self-occlusion and view-dependent artifacts, which is particularly beneficial for geometry reconstruction from sparse or unstructured views [S1]. It serves as a foundational loop structure within domain-specific pipelines, distinct from shape-from-projection methods that rely on analytical back-projection [13355-shape-from-projections-optimization-pipeline.md] or antagonistic methods that use adversarial losses [19675-antagonistic-dual-wavelength-optimization.md].
++The Camera Group Optimization Pipeline is a domain-specific training strategy for differentiable volume rendering that partitions the camera dataset into disjoint groups to enable parallel optimization and reduce occlusion-related ambiguities [S1]. By processing cameras in localized clusters rather than globally, the method minimizes conflicting gradient signals caused by self-occlusion and view-dependent artifacts [S1]. It serves as a foundational loop structure within domain-specific pipelines, distinct from shape-from-projection methods that rely on analytical back-projection [13355-shape-from-projections-optimization-pipeline.md] or antagonistic methods that use adversarial losses [19675-antagonistic-dual-wavelength-optimization.md] [G].
+ 
+ ## How it works
+-The pipeline operates by iteratively optimizing scene parameters (depth, geometry, or Gaussian attributes) conditioned on subsets of cameras. While the core grouping logic is defined in [S1], modern implementations often integrate this grouping into multi-stage training schedules [S2, S3, unofficial] or joint optimization loops with structural constraints [S4, unofficial].
++The pipeline operates by iteratively optimizing scene parameters (depth, geometry, or Gaussian attributes) conditioned on subsets of cameras [S1][S2, unofficial]. While the core grouping logic is defined in [S1], modern implementations integrate this grouping into multi-stage training schedules [S2, unofficial][S3, unofficial] or joint optimization loops with structural constraints [S4, unofficial].
+ 
+ ### Inputs and Outputs
+@@ -23,9 +22,9 @@
+ ### Numbered Steps
+ 1.  **Group Formation:** Partition $N$ cameras into $G$ groups. Heuristically gather cameras that are close to each other in space to minimize occlusions within the group [S1]. In practice, for $N=49$ or $64$ cameras, $K$ (group size) is chosen in $[4, 10]$ with $K_0 = \min(2K, 15)$ [S1].
+-2.  **Epoch Iteration:** For each training epoch, iterate over each camera group $\mathcal{G}_g$.
++2.  **Epoch Iteration:** For each training epoch, iterate over each camera group $\mathcal{G}_g$ [S1].
+ 3.  **Ray Sampling:** For each ray $r_{ji}$ in the foreground pixels of camera $j \in \mathcal{G}_g$:
+     *   Sample points along the ray using a coarse-to-fine strategy around the current depth estimation $d_{ij}$ [S1].
+     *   The sampling interval is defined by an offset $o$, covering $[d_{ij} - o, d_{ij} + o]$ [S1].
+-4.  **Forward Pass:** Render the sampled points to compute the predicted color $\hat{C}$ and alpha channel $\hat{\alpha}$ [S1][S2, unofficial].
++4.  **Forward Pass:** Render the sampled points or 3D Gaussian primitives to compute the predicted color $\hat{C}$ and alpha channel $\hat{\alpha}$ [S1][S2, unofficial].
+ 5.  **Loss Computation:** Compute the shape energy, which typically includes:
+     *   SRDF (Signed Ray Distance Function) consistency [S1].
+@@ -44,5 +43,5 @@
+ ### Parameters
+ *   **Group Size ($K$):** Typically 4 to 10 cameras per group [S1].
+-*   **Offset ($o$):** Defines the sampling interval around current depth [S1]. Value not explicitly given in sources [G: typical values range 0.1 to 1.0 units depending on scene scale].
++*   **Offset ($o$):** Defines the sampling interval around current depth [S1]. Not given in the sources.
+ *   **Warmup Iterations:** 3,000 to 6,000 iterations for geometric warmup before enabling deformation networks [S2, unofficial].
+ *   **Regularization Weights:** $\lambda_s = 0.01$, $\lambda_n = 0.005$ (typical values from mirror variant) [S3, unofficial].
+@@ -51,41 +50,50 @@
+ *   **Occlusion:** If cameras in a group are not sufficiently close, mutual occlusion can lead to inconsistent depth gradients [S1].
+ *   **Degenerate Input:** Silhouette-based matching requires high IoU (>0.7) between rendered and ground truth masks for reliable pose hypotheses [S2, unofficial].
+-*   **Precision:** In mirror scenarios, inaccurate mirror plane estimation leads to incorrect virtual camera poses and rendering artifacts [S3, unofficial].
++*   **Convergence:** The progressive training schedule assumes mirror plane and virtual camera poses converge before final Gaussian attribute optimization [S3, unofficial].
+ 
+ ### Pseudocode
+ ```python
+-def camera_group_optimization(cameras, images, masks, scene_params):
+-    # 1. Group Formation
+-    # Heuristically cluster cameras by spatial proximity
+-    groups = cluster_cameras_by_proximity(cameras, group_size=K)
+-    
++def camera_group_optimization(cameras, images, masks, scene_params, num_epochs, group_size, offset, num_samples, lr):
++    # 1. Group Formation: Partition N cameras into G groups
++    groups = []
++    for i in range(0, len(cameras), group_size):
++        groups.append(cameras[i:i+group_size])
++
+     for epoch in range(num_epochs):
+         for group in groups:
+-            # 2. Iterate over cameras in the group
+             for camera in group:
+-                # 3. Ray Sampling
+-                # Get foreground rays from silhouette mask
+-                rays = get_foreground_rays(camera, masks[camera.id])
+-                
++                # 2. Epoch Iteration: Iterate over foreground rays
++                rays = [ray for ray in camera.rays if masks[camera.id][ray.pixel] > 0.5]
++
+                 for ray in rays:
+-                    # Sample points around current depth estimation
+-                    # Interval: [depth - offset, depth + offset]
+-                    samples = sample_along_ray(ray, scene_params.depth[camera.id], offset=o)
+-                    
+-                    # 4. Forward Pass
+-                    # Render color and alpha for these samples
+-                    pred_color, pred_alpha = render(samples, scene_params)
+-                    
+-                    # 5. Loss Computation
+-                    # Example: Photo-consistency + Mask Loss
+-                    rgb_loss = mse_loss(pred_color, images[camera.id][ray.pixel])
+-                    mask_loss = bce_loss(pred_alpha, masks[camera.id][ray.pixel])
++                    # 3. Ray Sampling: Sample points along ray around current depth
++                    samples = []
++                    depth_est = scene_params.depth[camera.id][ray.pixel]
++                    for k in range(num_samples):
++                        z = depth_est - offset + (2 * offset * k / (num_samples - 1))
++                        samples.append(ray.origin + z * ray.direction)
++
++                    # 4. Forward Pass: Render to compute predicted color and alpha
++                    T = 1.0
++                    pred_color = [0.0, 0.0, 0.0]
++                    pred_alpha = 0.0
++                    for p in samples:
++                        sigma = query_density(p, scene_params)
++                        c = query_color(p, scene_params)
++                        alpha = 1.0 - exp(-sigma)
++                        pred_color += T * alpha * c
++                        pred_alpha += T * alpha
++                        T *= (1.0 - alpha)
++
++                    # 5. Loss Computation: Shape energy (SRDF consistency + Photo-consistency)
++                    rgb_loss = sum((pred_color[i] - images[camera.id][ray.pixel][i])**2 for i in range(3)) / 3.0
++                    mask_loss = (pred_alpha - masks[camera.id][ray.pixel])**2
+                     total_loss = rgb_loss + mask_loss
+-                    
+-                    # 6. Backpropagation
+-                    gradients = compute_gradients(total_loss, scene_params)
+-                    
+-                    # 7. Update
+-                    update_parameters(scene_params, gradients)
++
++                    # 6. Backpropagation: Compute gradients using automatic differentiation
++                    gradients = compute_autodiff_gradients(total_loss, scene_params)
++
++                    # 7. Update: Back-propagate gradients to update parameters
++                    scene_params = scene_params - lr * gradients
+ ```
+ 
+@@ -113,13 +121,16 @@
+ *   **When to choose:** Use for texture-degraded scenes (e.g., dark occlusions, low-texture surfaces) where standard densification fails [S4, unofficial].
+ 
++### [Photometric Camera Optimization](23131-photometric-camera-optimization.md)
++Refines camera poses and focal lengths by minimizing a direct photometric objective between rendered and observed RGB images. It distinguishes itself from pose-only methods by jointly optimizing focal parameters and employing robust kernels to regularize updates around initialized values, ensuring stable convergence in differentiable volume rendering.
++
+ ## Operating characteristics
+-*   **Time Complexity:** The grouping step is negligible. The main cost is per-epoch rendering and backpropagation over all rays. In the joint optimization variant, pre-training has complexity $O(N N_v)$ for VTC and $O(N K d^2)$ for local-PCA [S4, unofficial]. Training-stage overhead includes per-Gaussian weight lookups and 3x3 matrix multiplications [S4, unofficial].
+-*   **Memory Complexity:** Depends on the scene representation. For 3DGS, it scales with the number of Gaussians. The joint optimization variant requires storing VTC and local-PCA statistics [S4, unofficial].
+-*   **Measured Performance:** Tested on NeRF Synthetic datasets (Drums, Lego, Chair, Hotdog) on a single V100 GPU [S3, S4, unofficial]. PSNR span for Lego and Chair is no greater than 0.025 dB during weight-based scans [S4, unofficial].
+-*   **Strengths:** Parallelizable across camera groups; reduces occlusion conflicts; robust initialization via staged training [S1][S2, S3, unofficial].
+-*   **Limitations:** Requires careful tuning of group size and warmup iterations; mirror variants require accurate initial mirror plane estimation [S1][S2, S3, unofficial].
++*   **Time Complexity:** The grouping step is negligible. The main cost is per-epoch rendering and backpropagation over all rays [S1]. In the joint optimization variant, pre-training has complexity $O(N N_v)$ for VTC and $O(N K d^2)$ for local-PCA [S4, unofficial]. Training-stage overhead includes per-Gaussian weight lookups and 3x3 matrix multiplications [S4, unofficial].
++*   **Memory Complexity:** Depends on the scene representation. For 3DGS, it scales with the number of Gaussians [S2, unofficial]. The joint optimization variant requires storing VTC and local-PCA statistics [S4, unofficial].
++*   **Measured Performance:** Tested on NeRF Synthetic datasets (Drums, Lego, Chair, Hotdog) on a single V100 GPU [S3, unofficial][S4, unofficial]. PSNR span for Lego and Chair is no greater than 0.025 dB during weight-based scans [S4, unofficial].
++*   **Strengths:** Parallelizable across camera groups; reduces occlusion conflicts; robust initialization via staged training [S1][S2, unofficial][S3, unofficial].
++*   **Limitations:** Requires careful tuning of group size and warmup iterations; mirror variants require accurate initial mirror plane estimation [S1][S2, unofficial][S3, unofficial].
+ 
+ ## Background
+-The concept of grouping cameras for optimization originates from multi-view reconstruction methods using Signed Ray Distance Functions (SRDF) [S1]. The specific implementation of grouping cameras to minimize occlusions was detailed in a 2023 CVPR paper [S1]. Subsequent works have adapted this grouping strategy into more complex pipelines involving 3D Gaussian Splatting [S2, S3, S4, unofficial], particularly for handling CAD models [S2, unofficial], mirrors [S3, unofficial], and texture-degraded scenes [S4, unofficial].
++The grouping strategy originates from multi-view reconstruction methods using Signed Ray Distance Functions (SRDF) [S1]. The specific implementation of grouping cameras to minimize occlusions was detailed in a 2023 CVPR paper [S1]. Subsequent works have adapted this grouping strategy into more complex pipelines involving 3D Gaussian Splatting [S2, unofficial][S3, unofficial][S4, unofficial], particularly for handling CAD models [S2, unofficial], mirrors [S3, unofficial], and texture-degraded scenes [S4, unofficial].
+ 
+ ## Sources

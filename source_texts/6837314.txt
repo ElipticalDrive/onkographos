@@ -1,0 +1,2743 @@
+Preprint
+ZIP 2 ZIP ++: T OWARDS I NFERENCE -T IME T OKEN C OM PRESSION WITH M INIMAL Q UALITY L OSS
+arXiv:2610.13605v1 [cs.CL] 9 Oct 2026
+Saibo Geng1∗ Andrea Gentilini2,3∗,† Xinxian Ma1∗ Nathan Ranchin4
+Yunzhen Yao1 Robert West1
+1
+EPFL 2 Technical University of Munich 3 Zuse School ELIZA 4 ETH Zürich
+{saibo.geng, xinxian.ma, yunzhen.yao, robert.west}@epfl.ch
+a.gentilini@tum.de nathan.ranchin@ethz.ch
+A BSTRACT
+Dynamic vocabularies built on-the-fly via Lempel–Ziv–Welch (LZW) compression let a language model represent the same text in fewer tokens, but prior work
+shows that this efficiency comes at a cost to reasoning and perplexity. We show
+that this quality gap is not a fundamental price of compression but can be substantially closed through targeted improvements to the compression layer and
+LZW codec, without modifying the underlying pretrained language model. Our
+analysis reveals four key issues: (1) LZW’s compression algorithm creates an
+implicit conflict between the input embedding and the output embedding — a
+tension that a single shared embedding cannot resolve; (2) naively applying RoPE
+to LZW-compressed sequences ignores that merged tokens can span multiple
+tokens; (3) merging certain tokens (notably digits) disproportionately hurts downstream accuracy; and (4) dynamic vocabularies introduce an inherent segmentation
+ambiguity that confounds standard evaluation. We address these through decoupled input/output dynamic embedding layer, size-aware RoPE positioning, and a
+modified LZW codec supporting selective merges and multi-view segmentations.
+Across four models, our recipe improves perplexity on every corpus we evaluated as well as mathematical reasoning accuracy, closing roughly half the quality
+gap between zip2zip and the uncompressed baseline at a similar compression
+ratio on general text. This represents a significant step toward lossless adaptivevocabulary compression for language models. Code and models are available at
+https://github.com/epfl-dlab/zip2zip-plus-plus.
+1
+I NTRODUCTION
+The vocabulary of a language model determines the granularity at which text is represented, directly
+governing both computational efficiency and representational capacity. A more compact tokenization—one that represents the same text in fewer tokens—yields immediate practical benefits: lower
+inference cost (and, by extension, lower end-user billing in API-based services), reduced KV-cache
+memory footprint, and a larger effective context window within the same fixed token budget. Modern
+large language models universally adopt fixed vocabularies derived from statistical compression
+algorithms—most commonly Byte Pair Encoding (BPE) (Sennrich et al., 2016) or its variants (Kudo
+& Richardson, 2018; Kumar & Thawani, 2022; Liu et al., 2025)—trained once on large web corpora
+and frozen thereafter. While this approach is simple and effective on average, it is inherently suboptimal for any particular input: domain-specific terminology, low-resource languages, and structured
+data (e.g., code, mathematical expressions) are often over-segmented, producing unnecessarily long
+sequences and wasting compute (Rust et al., 2021; Ahia et al., 2023; Foroutan et al., 2026). Every
+excess token directly translates to unnecessary autoregressive steps, increased latency, and wasted
+context capacity. Prior attempts to mitigate this using vocabulary expansion (Wang et al., 2019),
+∗
+Equal contribution. Author order was determined by a dice roll.
+Work done during an internship at EPFL. Andrea Gentilini is supported by the Konrad Zuse School of
+Excellence in Learning and Intelligent Systems (ELIZA) through the DAAD programme Konrad Zuse Schools
+of Excellence in Artificial Intelligence, sponsored by the Federal Ministry of Education and Research.
+†
+1
+Preprint
+domain-adaptive retraining (Zhao et al., 2024), or efficient language-specific vocabulary expansion
+(Kim et al., 2024)—require per-domain intervention and do not generalize to new domains.
+Dynamic vocabularies, which adapt tokenization to the input at inference time offer a principled
+alternative. Rather than committing to a single fixed segmentation, such methods construct inputspecific tokens on the fly, achieving shorter sequences without retraining. One line of work removes
+the fixed vocabulary entirely by operating at the byte level (Yu et al., 2023; Slagle, 2024; Pagnoni et al.,
+2025; Hwang et al., 2025; Feher et al., 2025), learning to dynamically group bytes into variable-length
+patches through the model architecture itself. Another line of work (Liu et al., 2024b; Geng et al.,
+2025) builds on top of the existing BPE token vocabulary, constructing higher-order tokens on the
+fly from observed token sequences. Geng et al. (2025) recently repurposed the Lempel–Ziv–Welch
+(LZW) streaming compression codec (Welch, 1984) for language model inference, dynamically
+building a hypertoken vocabulary on the fly. Unlike BPE, which learns a fixed merge table offline
+from a static corpus, LZW expands its dictionary online from the input token stream, reducing token
+usage by up to 40%. However, a language model’s vocabulary is tightly coupled with its architecture
+through the embedding and output projection layers, so any vocabulary change risks degrading model
+behavior. Geng et al. (2025) mitigate this via lightweight LoRA finetuning (Hu et al., 2022), but at a
+significant cost: perplexity increases substantially and downstream performance degrades sharply on
+some tasks.
+In this work, we identify the key sources of quality loss in zip2zip and address them with four
+targeted modifications: (1) Decoupled Residual Hypertoken Embeddings with identity initialization
+(Sections 3.1 and 3.2); (2) Size-Aware RoPE, which positions a hypertoken by the span of base tokens
+it covers (Section 3.3); (3) Fault-Tolerant LZW, a codec that stays robust when the compressor
+is an imperfect neural model and lets fragile tokens be exempted from merging (Section 4); and
+(4) Multi-View Perplexity, which marginalizes over every segmentation that decodes to the target
+rather than only the canonical one (Section 4.1). Together, these substantially narrow the gap to
+uncompressed baselines.
+2
+BACKGROUND : Z IP 2Z IP
+Tokenizer: LZW-based dynamic vocabulary. Rather than relying solely on a fixed base vocabulary V of size |V|, zip2zip augments it with a dynamic hyper-vocabulary Vh constructed online
+via the Lempel–Ziv–Welch (LZW) compression algorithm. Given an input sequence of base tokens
+x = (x1 , x2 , . . . , xT ) where each xi ∈ V, LZW incrementally identifies recurring subsequences
+x1:K := x1 . . . xK with K ≤ M , and merges them into hypertokens z ∈ Vh , where M is the
+maximum merge size controlling the granularity of compression. We refer to x1 , . . . , xK as the
+constituent base tokens of z, and to K as its span length. LZW operates in a streaming fashion: a
+hypertoken created at step t is immediately available for reuse at step t + 1. The resulting compressed
+sequence z = (z1 , z2 , . . . , zT ′ ), where each zi ∈ V ∪ Vh , serves as the model’s input and prediction
+target. At any point during decoding, the model operates over the combined vocabulary V ∪ Vh ,
+where Vh grows dynamically as new patterns are encountered.
+Architecture: Dynamic Embedding. Since hypertokens are not part of the original vocabulary
+V, they lack entries in the static embedding matrix Win ∈ R|V|×d and the unembedding matrix
+Wout ∈ R|V|×d . zip2zip introduces a lightweight hyper-encoder—a small transformer fϕ —that
+computes hypertoken embeddings on-the-fly from their constituent base token embeddings:
+
+v(z) = fϕ W[x1 ], W[x2 ], . . . , W[xK ] ,
+(1)
+where v(z) ∈ Rd is fed into the model in the same way as the base token embeddings. The output
+side is handled symmetrically: a hyper-encoder (optionally tied with the input one) maps rows of
+Wout to an unembedding vector vout (z), enabling the model to produce logits over the full union
+d
+V ∪ Vh at each decoding step: the logit for emitting z at position j is h⊤
+j vout (z), where hj ∈ R is
+the decoder’s hidden state at that position.
+Training: Efficient Uptraining. An existing pretrained LLM can be uptrained to zip2zip via
+continued pretraining on LZW-compressed sequences using the standard causal language modeling
+objective over the compressed token space V ∪ Vh . With parameter-efficient finetuning (LoRA; Hu
+2
+Preprint
+et al., 2022), only the hyper-encoder fϕ and low-rank adapters ∆θ are trained, requiring as few as
+100M tokens.
+3
+H YPERTOKEN E NCODER A RCHITECTURE
+3.1
+P REFIX -A LIGNED G EOMETRY OF H YPERTOKEN E MBEDDINGS
+The key insight is that the LZW dictionary is prefix-closed: a hypertoken z with constituents x1:K
+enters Vh only after x1:K−1 has already been registered, so Vh is precisely the node set of a trie over
+base-token strings. This is the maximal violation of the prefix-free condition—every internal node is
+a prefix of some other entry—and hence V ∪ Vh is not a uniquely decipherable code: the map from
+segmentations to base-token strings is many-to-one (§4). Standard LZW appears deterministic only
+because its encoder imposes a greedy longest-match parsing rule; once the encoder is a sampling
+language model, that tie-break disappears and hypertokens sharing a prefix genuinely compete at
+the same decoding position, as illustrated in Figure 1(c). For the output hyper-encoder this means
+vout (x1:K ) and vout (x1:K−1 ) are scored against one hidden state, which favours a strongly prefixaligned geometry on fϕout . The input hyper-encoder fϕin , in contrast, faces no such structural constraint.
+Its role is to produce an embedding v(z) that best serves to predict the next token—which, as we show
+empirically, leads to a balanced geometry that weighs every constituent of x1:K comparably. These
+are opposing objectives—one geometry is prefix-dominated, the other treats all positions alike—and
+we hypothesise that one shared encoder cannot serve both well.
+X0
+A
+B
+C
+D
+A
+B
+C
+D
+X1
+X2
+X3
+Input Embedding
+Transformer
+Output Embedding
+B
+C
+B
+C
+{ ABCD, ABC, AB }
+{ABCD, BCD, CD}
+A. Prefix Aligned Codes
+B. Suffix Aligned Codes
+X4
+X4
+X4
+X5
+X5
+X5
+X6
+X6
+X6
+C. Multi Next Token Prediction
+Figure 1: Why LZW induces prefix-aligned output codes. (a) The LZW dictionary is prefixclosed: an entry is registered only after its own prefix, so the entries available at a given position
+form a chain under the prefix order ({AB, ABC, ABCD}), all sharing the same first constituent.
+(b) The mirror image—a suffix-closed dictionary {CD, BCD, ABCD}—never arises under LZW.
+(c) Consequence for the language model: at a single decoding position the output hyper-encoder must
+score every member of such a chain against the same hidden state, which pushes their unembedding
+vectors toward one another and imposes a prefix-aligned geometry on fϕout .
+Decoupling Input and Output Hypertoken Embeddings. In conventional transformer language
+models, tying the input embedding matrix Win and the output unembedding matrix Wout is standard
+practice (Press & Wolf, 2017; Inan et al., 2017), particularly for smaller models. This reduces
+parameters without degrading performance, as both matrices operate over the same fixed vocabulary
+V and each token serves a single, static role. For zip2zip one might similarly wish to tie fϕin and
+fϕout . Due to the conflict above, however, a shared encoder would have to serve both geometries at
+once and ends up serving neither. We therefore untie the two hyper-encoders, at the cost of one
+additional lightweight encoder.
+Experiments. We verify the above hypothesis by probing the learned geometry of the untied
+hyper-encoders (fϕin and fϕout ) after training. Substitution probe. Take a hypertoken with constituents
+ABC and perturb exactly one end: replacing the first constituent gives KBC, replacing the last gives
+ABJ, where J and K are drawn uniformly from V. We compute the input and output embeddings
+of the original and perturbed hypertokens, and measure the cosine similarity between them. We
+then obtain the ratio rK = cosABC,ABJ / cosABC,KBC , which quantifies positional asymmetry:
+rK > 1 indicates prefix-aligned representations, rK < 1 suffix-aligned, and rK ≈ 1 a balanced
+representation that weighs both ends equally.
+3
+Preprint
+Embedding Alignment under Token Substitution: LZW Hyper-tokens
+Prefix Substitution
+cosine similarity
+output embedding
+1.0
+0.8
+0.6
+0.4
+0.2
+0.0
+0.69
+Suffix Substitution
+input embedding
+0.69
+K=2
+1.0
+0.8
+0.6
+0.4
+0.2
+0.0
+0.69
+0.20
+0.17
+0.13
+output embedding
+K=3
+K=4
+0.96
+0.94
+0.86
+0.69
+0.62
+0.44
+K=2
+K=3
+Ratio rK = coslast /cosfirst
+9
+8
+7
+6
+5
+4
+3
+2
+1
+0
+input embedding
+K=4
+output embedding
+6.62
+input embedding
+5.53
+4.80
+1.00
+0.90
+0.64
+K=2
+K=3
+K=4
+Figure 2: Substitution probe on LZW hypertokens (zip2zip++, Phi-3.5-mini). Bars report the
+mean cosine similarity between a hypertoken embedding and the same embedding after replacing
+its first (Prefix Substitution) or last (Suffix Substitution) constituent. The ratio rK = coslast / cosfirst
+(right) quantifies positional asymmetry. The output hyper-encoder is strongly prefix-dominated at
+every span length, whereas the input hyper-encoder is balanced. The corresponding BPE control,
+which shows no comparable asymmetry, is deferred to Figure 7.
+Observations. Three findings emerge from the substitution probe. (1) The output encoder is
+prefix-aligned: replacing the first constituent moves the embedding far more than replacing the last.
+(2) The input encoder is balanced: its substitution effects are similar at both ends. (3) Neither
+pattern is present in the base BPE embeddings: running the same experiments on the base BPE
+embeddings shows no comparable asymmetry, indicating that these patterns are learned from LZW
+compressed sequences rather than being general properties of BPE embeddings. As a second check
+we vary the extent of a span rather than perturbing it in place: given a span ABCD, we embed
+every contiguous sub-span and compare the nested prefix chain (AB ⊂ ABC ⊂ ABCD) against
+the sub-spans that drop A (we refer to this as Sequential Probe). The resulting similarity structure
+(Figure 9) further supports the conclusion above—the output embedding clusters by shared prefix,
+whereas the input embedding tracks total constituent overlap. Details are deferred to Section B.
+3.2
+R ESIDUAL H YPER -E NCODER WITH I DENTITY I NITIALIZATION
+X1
+X2
+X3
+X1
+X2
+Training Loss
+8
+X3
+7
+X1
++
+Z
+Z
+Ours: Residual, zero init
+at step 0
+Prev: Non-residual,
+random init
+0.5
+Accuracy
+random init
+Loss
+with
+5
+4
+0.4
+0.3
+3
+0.2
+2
+0.1
+1
+With residual (acc: 0.555)
+Without residual (acc: 0.535)
+0.6
+6
+with
+Training Accuracy
+0.7
+With residual (loss: 1.420)
+Without residual (loss: 1.517)
+0
+2,000
+4,000
+Step
+(a)
+6,000
+8,000
+0.0
+0
+2,000
+4,000
+Step
+6,000
+8,000
+(b)
+Figure 3: Identity initialization of the hyper-encoder. (a) With the residual, the encoder only
+predicts a correction ∆X on top of ex1 and is zero-initialized (fϕ0 = 0), so a hypertoken embedding
+starts out exactly at ex1 . (b) Training dynamics: identity initialization removes the early loss shock
+and reaches both a better final loss and a better accuracy.
+Problem: Hypertoken Embedding Scale Mismatch. In the original zip2zip, a hypertoken
+embedding is read straight off a randomly initialized encoder, v(z) = fϕ (ex1 , . . . , exK ), where
+exk := Win [xk ]. The scale mismatch this creates is severe. The encoder terminates in a LayerNorm,
+√
+which rescales every coordinate to unit variance. Its output vectors therefore have norm ≈ d ≈ 55,
+roughly 54× the norm of a base token embedding. Every hypertoken therefore enters the decoder
+as a large out-of-distribution vector, and the resulting optimization shock is severe: step-10 loss of
+70–100, off the scale of Figure 3b.
+4
+Preprint
+Residual Hyper-Encoder with Identity Initialization. We instead give the encoder a residual
+connection onto the embedding of the first constituent base token (Figure 3a):
+v(z) = ex1 + fϕ (ex1 , . . . , exK ),
+fϕ0 = 0,
+(2)
+where fϕ denotes the encoder function. We enforce fϕ0 = 0 by setting the scale γ and bias β of the
+encoder’s final LayerNorm to zero. This guarantees v(z) = ex1 exactly at the first step, so every
+hypertoken enters the decoder as a genuine pretrained token embedding and the encoder only has to
+learn how to move away from it. This is the trick LoRA uses—zero initializing B in ∆W = BA so
+that adaptation departs from the pretrained function rather than from noise—applied to the embedding
+table instead of the weights. As shown in Figure 3, this simple change has a dramatic effect on
+training dynamics. It removes the shock above (step-10 loss 3.97, gradient norm ≈50) and yields a
+better final loss and accuracy.
+3.3
+S IZE - AWARE RO PE
+Token IDs
+A
+B
+A
+B
+C
+B
+A
+C
+Pos Encoding
+0
+1
+2
+3
+4
+5
+6
+7
+LZW Token IDs
+A
+B
+A B
+C
+B
+A
+C
+Default
+0
+1
+2
+3
+4
+Start Indexing
+0
+1
+2
+4
+5
+Mid Indexing
+0
+1
+End Indexing
+0
+1
+3
+Learned (gate g)
+0
+1
+3-g
+2.5
+4
+7
+AB
+7
+6
+6 - 2g
+(a) Size-aware RoPE
+ABC
+ABCD
+5
+5.5
+4
+4-g
+ABCD
+7
+7 - 2g
+A
+B
+C
+D
+Flat HyperEncoder
+A
+B
+C
+C
+Hierarchical HyperEncoder
+(b) Hierarchical hyper-encoder
+(c) Imperfect compression
+Figure 4: (a) Position assignment for a compressed sequence (Section 3.3). The base tokens
+ABABCBAC occupy positions 0–7; LZW merges them into A, B, AB, C, BA, C. Default
+numbers the compressed tokens consecutively; start, mid and end indexing take the first, mean and
+last base position of each span and leave the other base tokens in place. The learned rule interpolates
+between end indexing and the default index with a gate g on the low-frequency rotary pairs (g = 0
+is end indexing, g = 1 the default). (b) Two hyper-encoder variants (Section 3.4). Flat encodes all
+constituents tokens in a single pass and is tied to the training-time merge size; hierarchical folds
+them pairwise with a shared composition function. (c) Perfect versus imperfect LZW compression of
+the same code snippet (Section 4). Coloured boxes mark different hypertokens.
+Merging tokens shortens the sequence, which raises the question of what RoPE position a hypertoken
+should receive. In the original implementation, Geng et al. (2025) simply number the compressed
+tokens 0, 1, 2, . . ., treating them the same as base tokens. One consequence is that the RoPE coordinates of every subsequent token are shifted by K − 1 for each merged span of length K, as shown
+in Figure 4a. Here we instead assign a hypertoken a position that accounts for its size, which we
+call size-aware RoPE. Since a hypertoken z with constituents x1:K occupies the span of base tokens
+x1 , . . . , xK , a natural choice is to reuse one of those base positions. We consider three variants—start,
+mid and end indexing—which take the first, mean and last base position of the span. As Figure 4a
+shows, the positions of the remaining base tokens are then unaffected by the merge: their absolute
+coordinates, and the relative distances between them, are the same as in the uncompressed sequence.
+This should reduce the distortion that compression introduces into the RoPE geometry. In addition,
+we also consider a learned rule that interpolates between the end-indexed position and the default
+compressed index, p = pend + g (pcomp − pend ), with one gate g per layer and rotary frequency pair
+on the low-frequency pairs, initialised at zero (end indexing) and learned during finetuning.
+Table 4 supports this: adding end indexing to the digit-protected, untied model raises GSM8K by 2.7
+points at unchanged perplexity. The learned rule matches its perplexity but not its reasoning, so we
+keep the parameter-free end indexing (Section D.8).
+5
+Preprint
+3.4
+H IERARCHICAL H YPER E NCODER
+The hyper-encoder described so far is flat: it takes all K constituents at once, fϕ (ex1 , . . . , exK ),
+padding shorter spans up to the maximum merge size M (Figure 4b, left). This gives direct access
+to the whole constituent sequence, but ties the encoder’s learned positional structure to the M used
+during training, so a larger merge size at evaluation time is out of distribution.
+We therefore also consider a hierarchical hyper-encoder, which builds the same embedding by
+repeatedly applying fϕ to two arguments (Figure 4b, right): for constituents [A, B, C, D] it first
+composes A and B into [A, B], then [A, B] and C into [A, B, C], and finally [A, B, C] and D into
+[A, B, C, D], each step reusing the same weights. Because the pairwise composer is shared across all
+depths, increasing the evaluation-time merge size adds recursion steps but no new parameters and no
+length-specific embeddings—the property we test in Section D.5.
+4
+A FAULT-T OLERANT LZW C ODEC
+The original zip2zip (Geng et al., 2025) adapted the classical LZW codec into token space, but the
+algorithm is the same. Yet, Language Models (LMs), which generate tokens autoregressively, have
+some distinct properties that make the original LZW algorithm (designed for text compression) brittle.
+Multi-View Segmentation Problem. A fixed BPE vocabulary already admits many tokenizations
+of the same text and merely picks one by merge order, as shown in Figure 5, so scoring only that
+one understates a model’s likelihood (Cao & Rimell, 2021)—though for BPE the correction is
+small, under 0.5% of log-likelihood in most cases (Chirkova et al., 2023). In zip2zip the LZWinduced vocabulary makes this tokenization ambiguity central: a single string can be segmented
+into hypertokens in many valid ways, all of which decompress to the same output (see Figure 4c
+for an example). We refer to the set of equivalent segmentations as the multi-view of a given string.
+Deterministic LZW hides this multiplicity behind a greedy longest-match rule, which selects one
+canonical segmentation; a language model trained in compressed space has no such guarantee.
+During training, the model is exposed to the canonical LZW segmentation, but at inference time it
+may emit any valid alternative. While the generated text remains correct upon decompression, this
+distributional spread poses a challenge for evaluation: standard metrics that condition on a single
+canonical segmentation will underestimate the model’s true performance.
+to
+be
+or
+canonical prefix token
+canonical hyper-token
+not
+or
+tobe
+to
+tobeor
+alternative segmentation
+to
+another alternative
+EOS
+or
+tobe
+be
+not
+be
+or
+Figure 5: Segmentation tree for multi-view scoring. Segmentation tree for the text to be or
+not to be or to be or not. The canonical chain (grey and blue) carries the greedy LZW
+segmentation; all views of a position decode to the same base-token string.
+Recovering from missed merges. Standard LZW decompression assumes a perfectly valid compressed sequence—a property that holds for deterministic compressors but breaks when the compressor is an autoregressive neural model, as demonstrated in Figure 4c. Any under-merging violates the
+one-to-one correspondence between received codes and novel dictionary entries, causing codebook
+desynchronization and cascading errors. The main change FT-LZW makes to the codec is to replace
+the codec’s single unconditional insertion with a guarded merge loop (Algorithm 1). Upon decoding
+code ct to sequence ω, the decoder walks along ω, extending the buffer W one symbol at a time: if
+W ·y is already in the dictionary—the signature of a merge the model failed to make—the symbol is
+absorbed into W and the next symbol of ω is tried; an entry is inserted only when a genuinely novel
+combination is reached. On perfectly compressed input the guard never fires and FT-LZW recovers
+exactly the dictionary of standard LZW; on imperfect input it degrades gracefully to emitting base
+tokens rather than producing garbage.
+6
+Preprint
+Protecting fragile tokens. Standard LZW codecs blindly merge every pair of tokens they encounter,
+regardless of semantics. For LMs, however, certain tokens should not be merged. This applies to at
+least two cases: (1) special tokens used to delimit system, user, and assistant messages or signal EOS,
+and (2) tokens where merging is known to hurt performance, such as digits (Singh & Strouse, 2024).
+To handle this, we add a short-circuit to the codec’s compression loop: whenever a token from the
+protected set is encountered, we emit it directly as a base token and skip the merge step.
+The full codec—both the batch decoder and the online variant used during generation—is given in
+Section E, and we release it as an open-source Rust library.1
+4.1
+M ULTI -V IEW P ERPLEXITY
+To account for this ambiguity, we define a multi-view likelihood that aggregates over equivalent
+complete segmentations at the probability level. Concretely, for each target hypertoken zi , let S(zi )
+denote the set of all valid segmentations of expand(zi )—i.e., token sequences that decode to the same
+base-token string. The quantity sums the probability mass assigned to all equivalent segmentations:
+pmulti-view (zi | z<i ) =
+X
+p(s | z<i ) =
+|s|
+X Y
+p(sj | z<i , s<j ).
+(3)
+s∈S(zi ) j=1
+s∈S(zi )
+Intuitively, this captures the total probability the model assigns to any valid way of producing the same
+output text, rather than penalizing it for choosing a non-canonical but equally correct segmentation.
+For base tokens, S(zi ) reduces to the singleton {zi }, and the multi-view probability coincides with
+the standard one. The multi-view perplexity replaces the token probability with this aggregate over
+the N canonical tokens (byte-level scores divide the same sum by the byte count of x):
+!
+N
+1 X
+log pmulti-view (zi | z<i ) .
+(4)
+PPLmulti-view (x) = exp −
+N i=1
+For a hypertoken expanding to n base tokens, the number of valid segmentations |S(zi )| grows as
+O(2n ), but the merge cap M bounds it by 2M −1 , which stays small in practice. Using sequence
+packing and a tree-structured attention mask, we evaluate Eq. (3) exactly, given the canonical prefix,
+in a single additional forward pass at only 1.6× the cost of standard perplexity (details in Section F).
+5
+E XPERIMENTS
+Baselines. We compare three recipes that share one finetuning configuration. Uncompressed
+is the uncompressed control: the same base model, data, LoRA configuration and update budget,
+with compression disabled, so it isolates what our data mixture does on its own. zip2zip is the
+original recipe of Geng et al. (2025). zip2zip++ adds the components of this paper on top of it:
+protected digits (Section 4), untied hyper-encoders (Section 3.1), size-aware RoPE (Section 3.3), the
+identity-initialised residual hyper-encoder (Section 3.2).
+Models and data. We evaluate on four instruction-tuned decoders: Phi-3.5-mini-instruct (3.8B)
+and Phi-3-medium-4k-instruct (14B) in the main text, and Llama-3.2-1B/3B-Instruct in Table 7. All
+four are LoRA finetunes for 8,000 steps on the 1B-finetuning data released in Geng et al. (2025). The
+maximum merge size is M =4 throughout. Full hyperparameters are in Section C.
+Metrics. We report three families. Accuracy on six two-shot multiple-choice benchmarks and, after
+finetuning, on GSM8K, MATH-500, HumanEval, IFEval and RULER; per-benchmark details are
+in Section C.1. Byte-level perplexity on four corpora, in two variants: strict, which scores only the
+canonical LZW segmentation of each target, and multi-view (⋆), which sums the probability of every
+valid segmentation (Section 4.1); byte normalisation makes the two vocabularies comparable.
+1
+https://github.com/epfl-dlab/zip2zip-compression
+7
+Preprint
+Table 1: Main results. Two-shot accuracy on six benchmarks and byte-level perplexity (↓) on four corpora with
+a 1024-token context; details in Section C.1. Uncompressed is the same base model finetuned on uncompressed
+sequences under the same conditions as in Section C. Bold marks the better of the two compressed models in
+each column. Results for Llama-3.2-1B/3B-Instruct are in Table 7.
+Model
+Method
+Uncompressed
+Phi-3.5-4B zip2zip
+zip2zip++
+Uncompressed
+Phi-3-14B zip2zip
+zip2zip++
+ARC-c ARC-e
+HS
+OBQA PIQA WG Wiki Pile mC4 dC4
+0.59
+0.54
+0.57
+0.65
+0.61
+0.62
+0.74
+0.71
+0.72
+0.81
+0.78
+0.79
+0.48
+0.46
+0.47
+0.51
+0.51
+0.50
+0.84
+0.81
+0.83
+0.88
+0.85
+0.86
+0.82
+0.80
+0.80
+0.83
+0.81
+0.82
+0.75
+0.75
+0.74
+0.79
+0.77
+0.78
+1.58
+1.70
+1.66
+1.43
+1.58
+1.53
+1.67
+1.82
+1.78
+1.61
+1.76
+1.72
+1.77
+1.86
+1.83
+1.71
+1.80
+1.77
+1.82
+1.92
+1.89
+1.76
+1.85
+1.82
+Table 2: Perplexity evaluation on four corpora using a 1024-token context window. ⋆ denotes the exact
+multi-view variants of Section 4.1, which sum the probability of every valid segmentation of the target. The
+uncompressed reference has a unique tokenization, so its multi-view scores coincide with its strict ones. PPL is
+per whitespace-delimited word, BPB per byte.
+Wiki
+Model
+Training
+Uncompressed
+Phi-3.5-4B zip2zip
+zip2zip++
+Uncompressed
+Phi-3-14B zip2zip
+zip2zip++
+Pile
+mC4
+dC4
+PPL PPL⋆ BPB BPB⋆ PPL PPL⋆ BPB BPB⋆ PPL PPL⋆ BPB BPB⋆ PPL PPL⋆ BPB BPB⋆
+11.5
+16.8
+14.9
+6.8
+11.6
+9.7
+11.5
+14.8
+13.6
+6.8
+9.9
+8.8
+0.66
+0.76
+0.73
+0.52
+0.66
+0.61
+0.66
+0.73
+0.70
+0.52
+0.62
+0.59
+31.5
+57.9
+49.3
+25.0
+45.4
+39.0
+31.5
+49.5
+43.4
+25.0
+38.7
+34.7
+0.74
+0.87
+0.83
+0.69
+0.82
+0.78
+0.74
+0.83
+0.81
+0.69
+0.78
+0.76
+30.4
+41.0
+37.8
+24.9
+33.6
+30.7
+30.4
+37.3
+35.0
+24.9
+30.5
+28.6
+0.82
+0.89
+0.87
+0.77
+0.84
+0.82
+0.82
+0.87
+0.85
+0.77
+0.82
+0.81
+35.2
+47.5
+44.0
+28.6
+38.5
+35.5
+35.2
+43.0
+40.7
+28.6
+34.9
+33.0
+0.87
+0.94
+0.92
+0.81
+0.89
+0.87
+0.87
+0.91
+0.90
+0.81
+0.86
+0.85
+Evaluation I: Perplexity and Few-Shot Accuracy. Table 1 reports six two-shot benchmarks
+together with strict byte-level perplexity, which scores only the canonical LZW segmentation of
+each target; Table 2 adds the multi-view score. (1) zip2zip++ improves on zip2zip across the
+board. Perplexity is lower on all four corpora at both scales, under strict and multi-view scoring
+alike, and accuracy matches or beats zip2zip in most tasks. (2) The gap to uncompressed is
+roughly halved, not closed. Of the strict gap zip2zip leaves, the recipe closes about a third and
+multi-view scoring a further sixth to a third (a scoring artefact, not a modelling failure); the rest is
+unattributed, as the score conditions on the canonical prefix (Section F).
+Table 3: Post-SFT evaluation on generation tasks and long context. All three recipes share the same
+data stream and update budget and differ only in the training representation and its window filter
+(Section D.7); per-benchmark details are in Section C.1 and strict-format variants in Section C.2.
+Bold marks the better of the two compressed models in each column; Uncompressed is the reference.
+GSM8K MATH-500 HumanEval
+Scale
+Model
+IFEval
+RULER
+acc
+acc
+pass@1
+prompt acc
+Uncompressed
+Phi-3.5-4B zip2zip
+zip2zip++
+0.75
+0.36
+0.68
+0.36
+0.15
+0.24
+0.58
+0.26
+0.32
+0.38
+0.32
+0.32
+86.4 81.5 78.1 73.7
+46.6 28.1 21.0 15.2
+70.7 60.6 53.2 52.8
+Uncompressed
+zip2zip
+zip2zip++
+0.70
+0.51
+0.69
+0.39
+0.22
+0.30
+0.57
+0.36
+0.31
+0.49
+0.43
+0.40
+81.6 47.9 40.6 32.2
+52.5 23.2 14.0 11.6
+69.2 30.3 24.0 17.1
+Phi-3-14B
+4K
+8K
+16K 32K
+Evaluation II: Downstream Tasks. Table 3 evaluates on tasks that require generation and reasoning.
+(1) Mathematical reasoning improves the most. GSM8K rises from 0.36 to 0.68 at 3.8B and from
+0.51 to 0.69 at 14B, the latter within a point of Uncompressed (0.70). MATH-500 improves from
+0.15 to 0.24 and from 0.22 to 0.30, but stays well below Uncompressed (0.36 and 0.39). (2) Code
+generation and instruction following are not improved. At 3.8B HumanEval moves from 0.26 to
+0.32 and IFEval is unchanged at 0.32; at 14B zip2zip++ is worse than zip2zip on both.
+8
+Preprint
+Table 4: Ablation study on Phi-3.5-mini. Rows are cumulative, in the order in which the recipe was developed;
+the last row of the ladder is the zip2zip++ model of Table 1. Two-shot accuracy and byte-level perplexity ↓, as in
+Table 1. The continued-pretraining row is a single run after 200B additional tokens of compressed pretraining,
+not compute-matched to the others. Per-component gains and paired significance tests are in Section D.3. Bold
+marks the best value along the ladder; the rows below the rule are references.
+Configuration
+ARC-c ARC-e HS OBQA PIQA WG GSM8K Wiki Pile mC4 dC4
+zip2zip
++ Digit protection
++ Untied hyper-encoders
++ Size-aware RoPE
++ Identity-init residual
+0.54
+0.54
+0.56
+0.55
+0.57
+0.81
+0.81
+0.82
+0.82
+0.83
+0.71
+0.70
+0.72
+0.71
+0.72
+0.46
+0.47
+0.47
+0.46
+0.47
+0.80
+0.79
+0.79
+0.80
+0.80
+0.75
+0.71
+0.74
+0.74
+0.74
+0.36
+0.61
+0.62
+0.65
+0.68
+1.70 1.82 1.86 1.92
+1.71 1.83 1.87 1.93
+1.69 1.81 1.85 1.91
+1.69 1.81 1.85 1.91
+1.66 1.78 1.83 1.89
++ Continued Pretraining
+0.55
+0.82
+0.72
+0.46
+0.80 0.75
+0.64
+1.63 1.74 1.82 1.88
+Evaluation III: Long-Context Understanding. The RULER columns of Table 3 probe retrieval
+at 4K–32K context. (1) zip2zip++ recovers a large share of what compression costs. At
+3.8B it raises 4K accuracy from 46.6 to 70.7 and 32K from 15.2 to 52.8, against 86.4 and 73.7 for
+Uncompressed; the same ordering holds at 14B. (2) The absolute numbers are limited by the
+training length, not by compression alone. None of the three recipes received long-context training:
+they were finetuned with 2,048-token sequences and evaluated with inference-time LongRoPE
+adaptation (Section C.1).
+Evaluation IV: Ablation Study. Table 4 adds one component at a time, in the order the recipe was
+developed. (1) Protecting digits dominates. It alone moves GSM8K from 0.36 to 0.61; the three
+architectural changes add the remaining 7 points, with size-aware RoPE and the identity-initialised
+residual contributing +2.7 and +2.8. Untying the hyper-encoders acts mainly on the other metrics
+(+1.6 points of mean multiple-choice accuracy, −0.025 WikiText byte-perplexity). (2) The end-toend effect is significant; the individual rungs are less so. Paired significance tests against both
+zip2zip and Uncompressed, together with the seed spread, are reported in Section D.3. (3)
+More compressed pretraining improves perplexity but not reasoning. A further 200B tokens of
+compressed pretraining gives the best perplexity in the table (1.63 on WikiText) while GSM8K drops
+from 0.68 to 0.64—one more case where perplexity and reasoning move apart.
+<M3:3 → 3(Baseline)>
+<M3:3 → 4(with generalization)>
+<M4:4 → 4(Native model)>
+PROMPT:
+Write ten short sentences begins every sentence
+with "I want to".
+GENERATED:
+1. I want to travel the world and experience
+different cultures.
+2. I want to learn a new language and be able
+to communicate with people from different
+countries.
+3. I want to start my own business and be my
+own boss.
+4. I want to read more books and expand my
+knowledge.
+5. I want to exercise regularly and stay
+healthy.
+…
+PROMPT:
+Write ten short sentences begins every sentence
+with "I want to".
+GENERATED:
+1. I want to travel the world and experience
+different cultures.
+2. I want to learn a new language and be able
+to communicate with people from different
+countries.
+3. I want to start my own business and be my
+own boss.
+4. I want to read more books and expand my
+knowledge.
+5. I want to spend more time with my family and
+friends.
+…
+PROMPT:
+Write ten short sentences begins every sentence
+with "I want to".
+GENERATED:
+1. I want to travel the world and experience
+different cultures.
+2. I want to learn a new language and be able
+to communicate with people from different
+countries.
+3. I want to start my own business and be my
+own boss.
+4. I want to read more books and expand my
+knowledge.
+5. I want to spend more time with my family and
+friends.
+…
+Figure 6: Hypertoken length generalization examples. Left: M3 evaluated with its training-time
+maximum merge size (3→3, baseline). Center: the same M3 model evaluated with the unseen merge
+size 4 (3→4, length generalization). Right: M4 , trained and evaluated with maximum merge size 4
+(4→4, native reference). Blue: base tokens. Yellow: hypertokens (composed of 2 base tokens).
+Orange: hypertokens (composed of 3 base tokens). Red: hypertokens (composed of 4 base tokens).
+Evaluation V: Hypertoken Length Generalization. Because the hierarchical encoder applies one
+shared pairwise composer at every recursion depth (Section 3.4), it can compose hypertokens longer
+than any it saw in training without adding parameters. We train with maximum merge size 3 and
+raise the cap to 4 at inference time. Figure 6 shows that the model does form and use the unseen
+length-4 merges, and quantitatively it tracks a model trained natively at size 4 closely: on WikiText
+the byte-perplexity gap is under 0.1%, and it stays within a few percent even on repeated-window
+text engineered to make length-4 merges frequent. Extrapolating further, to merge sizes 5, . . . , 8,
+9
+Preprint
+the largest jump is at the training boundary and performance plateaus after it. Full numbers and the
+stress-test construction are in Section D.5.
+6
+C ONCLUSION
+In this work we investigate the performance loss incurred when a pretrained language model is
+upgraded from its static BPE vocabulary to an LZW-based dynamic one. We find that a series of
+architectural and algorithmic design choices in prior work are suboptimal and we propose an effective
+alternative for each. The resulting recipe strongly outperforms the original zip2zip on every
+perplexity corpus and at both model scales, and roughly halves the distance to an uncompressed
+model. Although the gap is not yet closed, this is a substantial step towards making adaptive
+tokenization quality-neutral.
+ACKNOWLEDGMENTS
+This work was supported as part of the Swiss AI Initiative by a grant from the Swiss National
+Supercomputing Centre (CSCS) under project ID a0101 on Alps. West’s lab is partly supported
+by grants from the Swiss National Science Foundation (200021_185043), the Swiss Data Science
+Center (P22_08), H2020 (952215), the Microsoft Swiss Joint Research Center, and Google, and by
+generous gifts from Facebook, Google, and Microsoft.
+AI USE STATEMENT
+We used generative AI tools, both agentic assistants and code completion, for (1) programming,
+(2) paper writing and mock reviewing, (3) brainstorming and scientific discussion, and (4) literature
+review. We did not use them to run experiments or to produce any reported number. We have reviewed
+all AI-assisted work and take responsibility for the final content of this paper.
+E THICS STATEMENT
+This work studies the token vocabulary of language models and introduces no new data collection,
+human subjects or model capabilities beyond those of the publicly released checkpoints it builds on.
+The datasets used are standard public corpora and benchmarks. One consequence of the method is
+worth stating: a shorter token sequence lowers inference cost, which makes the underlying models
+cheaper to deploy for both beneficial and harmful uses alike.
+R EPRODUCIBILITY STATEMENT
+The finetuning configuration, data mixture and evaluation details needed to reproduce every number
+in this paper are given in Section C, with per-benchmark settings in Section C.1, the GSM8K
+answer-extraction rule in Section C.2, and the fixed perplexity subsets in Section C.3. Section D
+reports the full per-component results, the seed spread and the branches that did not work. Our Rust
+implementation of Fault-Tolerant LZW, the training code and the model checkpoints are publicly
+available at https://github.com/epfl-dlab/zip2zip-plus-plus.
+R EFERENCES
+Orevaoghene Ahia, Sachin Kumar, Hila Gonen, Jungo Kasai, David Mortensen, Noah Smith, and
+Yulia Tsvetkov. Do all languages cost the same? tokenization in the era of commercial language
+models. In Houda Bouamor, Juan Pino, and Kalika Bali (eds.), Proceedings of the 2023 Conference
+on Empirical Methods in Natural Language Processing, pp. 9904–9923, Singapore, December
+2023. Association for Computational Linguistics. doi: 10.18653/v1/2023.emnlp-main.614. URL
+https://aclanthology.org/2023.emnlp-main.614/.
+Kris Cao and Laura Rimell. You should evaluate your language model on marginal likelihood over
+tokenisations. In Marie-Francine Moens, Xuanjing Huang, Lucia Specia, and Scott Wen-tau
+Yih (eds.), Proceedings of the 2021 Conference on Empirical Methods in Natural Language
+10
+Preprint
+Processing, pp. 2104–2114, Online and Punta Cana, Dominican Republic, November 2021.
+Association for Computational Linguistics. doi: 10.18653/v1/2021.emnlp-main.161. URL https:
+//aclanthology.org/2021.emnlp-main.161/.
+Charlie Chen, Sebastian Borgeaud, Geoffrey Irving, Jean-Baptiste Lespiau, Laurent Sifre, and John
+Jumper. Accelerating large language model decoding with speculative sampling, 2023. URL
+https://arxiv.org/abs/2302.01318.
+Alexis Chevalier, Alexander Wettig, Anirudh Ajith, and Danqi Chen. Adapting language models to
+compress contexts. In Houda Bouamor, Juan Pino, and Kalika Bali (eds.), Proceedings of the 2023
+Conference on Empirical Methods in Natural Language Processing, pp. 3829–3846, Singapore,
+December 2023. Association for Computational Linguistics. doi: 10.18653/v1/2023.emnlp-main.
+232. URL https://aclanthology.org/2023.emnlp-main.232/.
+Nadezhda Chirkova, Germán Kruszewski, Jos Rozen, and Marc Dymetman. Should you marginalize
+over possible tokenizations? In Anna Rogers, Jordan Boyd-Graber, and Naoaki Okazaki (eds.),
+Proceedings of the 61st Annual Meeting of the Association for Computational Linguistics (Volume 2: Short Papers), pp. 1–12, Toronto, Canada, July 2023. Association for Computational
+Linguistics. doi: 10.18653/v1/2023.acl-short.1. URL https://aclanthology.org/2023.
+acl-short.1/.
+Darius Feher, Ivan Vulić, and Benjamin Minixhofer. Retrofitting large language models with dynamic
+tokenization. In Wanxiang Che, Joyce Nabende, Ekaterina Shutova, and Mohammad Taher
+Pilehvar (eds.), Proceedings of the 63rd Annual Meeting of the Association for Computational
+Linguistics (Volume 1: Long Papers), pp. 29866–29883, Vienna, Austria, July 2025. Association
+for Computational Linguistics. ISBN 979-8-89176-251-0. doi: 10.18653/v1/2025.acl-long.1444.
+URL https://aclanthology.org/2025.acl-long.1444/.
+William Fleshman and Benjamin Van Durme. Toucan: Token-aware character level language
+modeling, 2023. URL https://arxiv.org/abs/2311.08620.
+Negar Foroutan, Clara Meister, Debjit Paul, Joel Niklaus, Sina Ahmadi, Antoine Bosselut, and Rico
+Sennrich. Parity-aware byte-pair encoding: Improving cross-lingual fairness in tokenization. In
+Maria Liakata, Viviane P. Moreira, Jiajun Zhang, and David Jurgens (eds.), Proceedings of the
+64th Annual Meeting of the Association for Computational Linguistics (Volume 1: Long Papers),
+pp. 7514–7538, San Diego, California, United States, July 2026. Association for Computational
+Linguistics. ISBN 979-8-89176-390-6. doi: 10.18653/v1/2026.acl-long.342. URL https:
+//aclanthology.org/2026.acl-long.342/.
+Tao Ge, Hu Jing, Lei Wang, Xun Wang, Si-Qing Chen, and Furu Wei. In-context autoencoder for context compression in a large language model. In The Twelfth International Conference on Learning
+Representations, 2024. URL https://openreview.net/forum?id=uREj4ZuGJE.
+Leonidas Gee, Leonardo Rigutini, Marco Ernandes, and Andrea Zugarini. Multi-word tokenization
+for sequence compression. In Mingxuan Wang and Imed Zitouni (eds.), Proceedings of the 2023
+Conference on Empirical Methods in Natural Language Processing: Industry Track, pp. 612–
+621, Singapore, December 2023. Association for Computational Linguistics. doi: 10.18653/v1/
+2023.emnlp-industry.58. URL https://aclanthology.org/2023.emnlp-industry.
+58/.
+Saibo Geng, Nathan Ranchin, Yunzhen Yao, Maxime Peyrard, Chris Wendler, Michael Gastpar, and
+Robert West. zip2zip: Inference-time adaptive tokenization via online compression. In Advances
+in Neural Information Processing Systems, 2025. URL https://arxiv.org/abs/2506.
+01084.
+Zébulon Goriely, Suchir Salhan, Pietro Lesci, Julius Cheng, and Paula Buttery. Bytespan: Informationdriven subword tokenisation, 2025. URL https://arxiv.org/abs/2506.18639.
+Edward J Hu, Yelong Shen, Phillip Wallis, Zeyuan Allen-Zhu, Yuanzhi Li, Shean Wang, Lu Wang,
+and Weizhu Chen. LoRA: Low-rank adaptation of large language models. In International
+Conference on Learning Representations, 2022. URL https://openreview.net/forum?
+id=nZeVKeeFYf9.
+11
+Preprint
+Sukjun Hwang, Brandon Wang, and Albert Gu. Dynamic chunking for end-to-end hierarchical
+sequence modeling, 2025. URL https://arxiv.org/abs/2507.07955.
+Hakan Inan, Khashayar Khosravi, and Richard Socher. Tying word vectors and word classifiers: A
+loss framework for language modeling. In International Conference on Learning Representations,
+2017. URL https://openreview.net/forum?id=r1aPbsFle.
+Huiqiang Jiang, Qianhui Wu, Chin-Yew Lin, Yuqing Yang, and Lili Qiu. LLMLingua: Compressing prompts for accelerated inference of large language models. In Houda Bouamor,
+Juan Pino, and Kalika Bali (eds.), Proceedings of the 2023 Conference on Empirical Methods in Natural Language Processing, pp. 13358–13376, Singapore, December 2023. Association for Computational Linguistics. doi: 10.18653/v1/2023.emnlp-main.825. URL https:
+//aclanthology.org/2023.emnlp-main.825.
+Seungduk Kim, Seungtaek Choi, and Myeongho Jeong. Efficient and effective vocabulary expansion
+towards multilingual large language models, 2024. URL https://arxiv.org/abs/2402.
+14714.
+Taku Kudo. Subword regularization: Improving neural network translation models with multiple
+subword candidates. In Iryna Gurevych and Yusuke Miyao (eds.), Proceedings of the 56th
+Annual Meeting of the Association for Computational Linguistics (Volume 1: Long Papers),
+pp. 66–75, Melbourne, Australia, July 2018. Association for Computational Linguistics. doi:
+10.18653/v1/P18-1007. URL https://aclanthology.org/P18-1007/.
+Taku Kudo and John Richardson. SentencePiece: A simple and language independent subword
+tokenizer and detokenizer for neural text processing. In Proceedings of the 2018 Conference on
+Empirical Methods in Natural Language Processing: System Demonstrations, pp. 66–71, Brussels,
+Belgium, 2018. Association for Computational Linguistics. doi: 10.18653/v1/D18-2012. URL
+https://aclanthology.org/D18-2012/.
+Dipesh Kumar and Avijit Thawani. BPE beyond word boundary: How NOT to use multi word
+expressions in neural machine translation. In Shabnam Tafreshi, João Sedoc, Anna Rogers,
+Aleksandr Drozd, Anna Rumshisky, and Arjun Akula (eds.), Proceedings of the Third Workshop on Insights from Negative Results in NLP, pp. 172–179, Dublin, Ireland, May 2022. Association for Computational Linguistics. doi: 10.18653/v1/2022.insights-1.24. URL https:
+//aclanthology.org/2022.insights-1.24/.
+Brian Lester, Jaehoon Lee, Alexander A Alemi, Jeffrey Pennington, Adam Roberts, Jascha SohlDickstein, and Noah Constant. Training LLMs over neurally compressed text. Transactions on
+Machine Learning Research, 2024. ISSN 2835-8856. URL https://openreview.net/
+forum?id=pRvhMSV48t. Featured Certification.
+Yaniv Leviathan, Matan Kalman, and Yossi Matias. Fast inference from transformers via speculative
+decoding, 2023. URL https://arxiv.org/abs/2211.17192.
+Yucheng Li, Bo Dong, Frank Guerin, and Chenghua Lin. Compressing context to enhance inference
+efficiency of large language models. In Houda Bouamor, Juan Pino, and Kalika Bali (eds.), Proceedings of the 2023 Conference on Empirical Methods in Natural Language Processing, pp. 6342–
+6353, Singapore, December 2023. Association for Computational Linguistics. doi: 10.18653/v1/
+2023.emnlp-main.391. URL https://aclanthology.org/2023.emnlp-main.391/.
+Alisa Liu, Jonathan Hayase, Valentin Hofmann, Sewoong Oh, Noah A Smith, and Yejin Choi.
+SuperBPE: Space travel for language models. In Second Conference on Language Modeling, 2025.
+URL https://arxiv.org/abs/2503.13423.
+Chengyuan Liu, Shihang Wang, Lizhi Qing, Kun Kuang, Yangyang Kang, Changlong Sun, and Fei
+Wu. Gold panning in vocabulary: An adaptive method for vocabulary expansion of domain-specific
+LLMs. In Yaser Al-Onaizan, Mohit Bansal, and Yun-Nung Chen (eds.), Proceedings of the
+2024 Conference on Empirical Methods in Natural Language Processing, pp. 7442–7459, Miami,
+Florida, USA, November 2024a. Association for Computational Linguistics. doi: 10.18653/v1/
+2024.emnlp-main.424. URL https://aclanthology.org/2024.emnlp-main.424/.
+12
+Preprint
+Siyang Liu, Naihao Deng, Sahand Sabour, Yilin Jia, Minlie Huang, and Rada Mihalcea. Taskadaptive tokenization: Enhancing long-form text generation efficacy in mental health and beyond.
+In Houda Bouamor, Juan Pino, and Kalika Bali (eds.), Proceedings of the 2023 Conference on
+Empirical Methods in Natural Language Processing, pp. 15264–15281, Singapore, December
+2023. Association for Computational Linguistics. doi: 10.18653/v1/2023.emnlp-main.944. URL
+https://aclanthology.org/2023.emnlp-main.944/.
+Yanting Liu, Tao Ji, Changzhi Sun, Yuanbin Wu, and Xiaoling Wang. Generation with dynamic vocabulary. In Yaser Al-Onaizan, Mohit Bansal, and Yun-Nung Chen (eds.), Proceedings of the 2024 Conference on Empirical Methods in Natural Language Processing, pp. 18931–18948, Miami, Florida,
+USA, November 2024b. Association for Computational Linguistics. doi: 10.18653/v1/2024.
+emnlp-main.1053. URL https://aclanthology.org/2024.emnlp-main.1053/.
+Benjamin Minixhofer, Edoardo M. Ponti, and Ivan Vulić. Zero-shot tokenizer transfer. In
+A. Globerson, L. Mackey, D. Belgrave, A. Fan, U. Paquet, J. Tomczak, and C. Zhang (eds.),
+Advances in Neural Information Processing Systems, volume 37, pp. 46791–46818. Curran Associates, Inc., 2024. URL https://proceedings.neurips.cc/paper_files/paper/
+2024/file/532ce4fcf853023c4cf2ac38cbc5d002-Paper-Conference.pdf.
+Jesse Mu, Xiang Li, and Noah Goodman. Learning to compress prompts with gist tokens.
+In A. Oh, T. Naumann, A. Globerson, K. Saenko, M. Hardt, and S. Levine (eds.), Advances in Neural Information Processing Systems, volume 36, pp. 19327–19352. Curran Associates, Inc., 2023. URL https://proceedings.neurips.cc/paper_files/paper/
+2023/file/3d77c6dcc7f143aa2154e7f4d5e22d68-Paper-Conference.pdf.
+Piotr Nawrot, Szymon Tworkowski, Michał Tyrolski, Lukasz Kaiser, Yuhuai Wu, Christian Szegedy,
+and Henryk Michalewski. Hierarchical transformers are more efficient language models. In Marine
+Carpuat, Marie-Catherine de Marneffe, and Ivan Vladimir Meza Ruiz (eds.), Findings of the
+Association for Computational Linguistics: NAACL 2022, pp. 1559–1571, Seattle, United States,
+July 2022. Association for Computational Linguistics. doi: 10.18653/v1/2022.findings-naacl.117.
+URL https://aclanthology.org/2022.findings-naacl.117/.
+Piotr Nawrot, Jan Chorowski, Adrian Lancucki, and Edoardo Maria Ponti. Efficient transformers
+with dynamic token pooling. In Anna Rogers, Jordan Boyd-Graber, and Naoaki Okazaki (eds.),
+Proceedings of the 61st Annual Meeting of the Association for Computational Linguistics (Volume
+1: Long Papers), pp. 6403–6417, Toronto, Canada, July 2023. Association for Computational
+Linguistics. doi: 10.18653/v1/2023.acl-long.353. URL https://aclanthology.org/
+2023.acl-long.353/.
+Rodrigo Nogueira, Zhiying Jiang, and Jimmy Lin. Investigating the limitations of transformers
+with simple arithmetic tasks. In ICLR 2021 Workshop on the Role of Mathematical Reasoning in
+General Artificial Intelligence, 2021. URL https://arxiv.org/abs/2102.13019.
+Artidoro Pagnoni, Ramakanth Pasunuru, Pedro Rodriguez, John Nguyen, Benjamin Muller, Margaret
+Li, Chunting Zhou, Lili Yu, Jason E Weston, Luke Zettlemoyer, Gargi Ghosh, Mike Lewis, Ari
+Holtzman, and Srini Iyer. Byte latent transformer: Patches scale better than tokens. In Wanxiang
+Che, Joyce Nabende, Ekaterina Shutova, and Mohammad Taher Pilehvar (eds.), Proceedings of the
+63rd Annual Meeting of the Association for Computational Linguistics (Volume 1: Long Papers),
+pp. 9238–9258, Vienna, Austria, July 2025. Association for Computational Linguistics. ISBN
+979-8-89176-251-0. doi: 10.18653/v1/2025.acl-long.453. URL https://aclanthology.
+org/2025.acl-long.453/.
+Ofir Press and Lior Wolf. Using the output embedding to improve language models. In Proceedings
+of the 15th Conference of the European Chapter of the Association for Computational Linguistics:
+Volume 2, Short Papers, pp. 157–163, Valencia, Spain, 2017. Association for Computational
+Linguistics. URL https://aclanthology.org/E17-2025/.
+Ivan Provilkov, Dmitrii Emelianenko, and Elena Voita. BPE-dropout: Simple and effective subword
+regularization. In Dan Jurafsky, Joyce Chai, Natalie Schluter, and Joel Tetreault (eds.), Proceedings
+of the 58th Annual Meeting of the Association for Computational Linguistics, pp. 1882–1892,
+Online, July 2020. Association for Computational Linguistics. doi: 10.18653/v1/2020.acl-main.
+170. URL https://aclanthology.org/2020.acl-main.170/.
+13
+Preprint
+Phillip Rust, Jonas Pfeiffer, Ivan Vulić, Sebastian Ruder, and Iryna Gurevych. How good is your
+tokenizer? on the monolingual performance of multilingual language models. In Proceedings of the
+59th Annual Meeting of the Association for Computational Linguistics and the 11th International
+Joint Conference on Natural Language Processing (Volume 1: Long Papers), pp. 3118–3135,
+Online, 2021. Association for Computational Linguistics. doi: 10.18653/v1/2021.acl-long.243.
+URL https://aclanthology.org/2021.acl-long.243/.
+Rico Sennrich, Barry Haddow, and Alexandra Birch. Neural machine translation of rare words with
+subword units. In Katrin Erk and Noah A. Smith (eds.), Proceedings of the 54th Annual Meeting
+of the Association for Computational Linguistics (Volume 1: Long Papers), pp. 1715–1725, Berlin,
+Germany, August 2016. Association for Computational Linguistics. doi: 10.18653/v1/P16-1162.
+URL https://aclanthology.org/P16-1162/.
+Aaditya K. Singh and DJ Strouse. Tokenization counts: the impact of tokenization on arithmetic in
+frontier llms, 2024. URL https://arxiv.org/abs/2402.14903.
+Kevin Slagle. Spacebyte: Towards deleting tokenization from large language modeling. In
+Proceedings of the 38th Conference on Neural Information Processing Systems (NeurIPS
+2024), 2024. URL https://proceedings.neurips.cc/paper_files/paper/
+2024/file/e1f418450107c4a0ddc16d008d131573-Paper-Conference.pdf.
+Jianlin Su, Murtadha Ahmed, Yu Lu, Shengfeng Pan, Bo Wen, and Yunfeng Liu. RoFormer: Enhanced
+transformer with rotary position embedding. Neurocomputing, 568:127063, 2024. doi: 10.1016/j.
+neucom.2023.127063. URL https://doi.org/10.1016/j.neucom.2023.127063.
+Avijit Thawani, Saurabh Ghanekar, Xiaoyuan Zhu, and Jay Pujara. Learn your tokens: Word-pooled
+tokenization for language modeling. In Houda Bouamor, Juan Pino, and Kalika Bali (eds.), Findings
+of the Association for Computational Linguistics: EMNLP 2023, pp. 9883–9893, Singapore, December 2023. Association for Computational Linguistics. doi: 10.18653/v1/2023.findings-emnlp.
+662. URL https://aclanthology.org/2023.findings-emnlp.662/.
+Hai Wang, Dian Yu, Kai Sun, Jianshu Chen, and Dong Yu. Improving pre-trained multilingual model
+with vocabulary expansion. In Mohit Bansal and Aline Villavicencio (eds.), Proceedings of the 23rd
+Conference on Computational Natural Language Learning (CoNLL), pp. 316–327, Hong Kong,
+China, November 2019. Association for Computational Linguistics. doi: 10.18653/v1/K19-1030.
+URL https://aclanthology.org/K19-1030/.
+Shumin Wang, Yuexiang Xie, Bolin Ding, Jinyang Gao, and Yanyong Zhang. Language adaptation
+of large language models: An empirical study on LLaMA2. In Owen Rambow, Leo Wanner,
+Marianna Apidianaki, Hend Al-Khalifa, Barbara Di Eugenio, and Steven Schockaert (eds.),
+Proceedings of the 31st International Conference on Computational Linguistics, pp. 7195–7208,
+Abu Dhabi, UAE, January 2025. Association for Computational Linguistics. URL https:
+//aclanthology.org/2025.coling-main.480/.
+Welch. A technique for high-performance data compression. Computer, 17(6):8–19, 1984. doi:
+10.1109/MC.1984.1659158.
+David Wingate, Mohammad Shoeybi, and Taylor Sorensen. Prompt compression and contrastive
+conditioning for controllability and toxicity reduction in language models. In Yoav Goldberg,
+Zornitsa Kozareva, and Yue Zhang (eds.), Findings of the Association for Computational Linguistics: EMNLP 2022, pp. 5621–5634, Abu Dhabi, United Arab Emirates, December 2022.
+Association for Computational Linguistics. doi: 10.18653/v1/2022.findings-emnlp.412. URL
+https://aclanthology.org/2022.findings-emnlp.412/.
+Lili Yu, Daniel Simig, Colin Flaherty, Armen Aghajanyan, Luke Zettlemoyer, and Mike Lewis.
+Megabyte: Predicting million-byte sequences with multiscale transformers. In Proceedings of
+the 37th Conference on Neural Information Processing Systems (NeurIPS 2023), 2023. URL
+https://neurips.cc/virtual/2023/poster/71722.
+Jun Zhao, Zhihao Zhang, Luhui Gao, Qi Zhang, Tao Gui, and Xuanjing Huang. Llama beyond
+english: An empirical study on language capability transfer, 2024. URL https://arxiv.
+org/abs/2401.01055.
+14
+Preprint
+A
+R ELATED W ORK
+Adapting a fixed vocabulary. The most direct response to over-segmentation is to change the
+vocabulary offline. One line adds tokens for a target language or domain and continues pretraining:
+Chinese (Zhao et al., 2024), Korean (Kim et al., 2024), and specialised domains such as mental
+health (Liu et al., 2023; 2024a), with follow-up work studying which tokens are worth adding (Wang
+et al., 2025; 2019). A second line improves the vocabulary-learning algorithm itself, relaxing BPE’s
+word-boundary constraint (Gee et al., 2023; Liu et al., 2025) or choosing merges by an information
+criterion (Goriely et al., 2025), which yields more compact tokenization than BPE (Sennrich et al.,
+2016; Kudo & Richardson, 2018; Kumar & Thawani, 2022). Both lines produce a vocabulary that is
+fixed once training ends, so they require per-domain intervention and cannot exploit repetition inside
+a particular input.
+Compressing the input. Prompt-compression methods shorten the context by discarding or summarising it: gist tokens (Mu et al., 2023), selective context (Li et al., 2023), LLMLingua (Jiang
+et al., 2023), summary vectors (Chevalier et al., 2023), in-context autoencoders (Ge et al., 2024) and
+soft-prompt compression (Wingate et al., 2022). These achieve high compression ratios precisely
+because they are lossy, and they compress only the input: generated tokens—which dominate latency
+at low batch size—are unaffected. Closest in spirit to compressed language modelling is Lester et al.
+(2024), who train language models directly on text compressed with arithmetic coding, and find that
+the resulting codes are hard to model. LZW differs in that its codes stay aligned with the original
+token boundaries, which is what allows an existing model to be adapted to them rather than retrained
+from scratch.
+Dynamic and byte-level architectures. A parallel line removes the fixed vocabulary from the
+architecture instead of the tokenizer, learning where to segment as part of the model: Hourglass
+and dynamic pooling (Nawrot et al., 2022; 2023), MegaByte (Yu et al., 2023), SpaceByte (Slagle,
+2024), BLT (Pagnoni et al., 2025), H-Net (Hwang et al., 2025), Toucan (Fleshman & Durme, 2023),
+Learn-Your-Token (Thawani et al., 2023), ZeTT (Minixhofer et al., 2024) and retrofitted dynamic
+tokenization (Feher et al., 2025). These require training the segmentation policy jointly with the
+model, and offer no lossless codec that maps back to a canonical token stream. Dynamic Vocab (Liu
+et al., 2024b) shares our motivation most closely—it too grows the vocabulary during generation—and
+differs in how entries are created and how the model is trained. zip2zip (Geng et al., 2025) is the
+setting we build on: it keeps the base BPE vocabulary, adds LZW-derived hypertokens on top of it,
+and adapts a pretrained model with LoRA (Hu et al., 2022).
+The interfaces a compressed stream disturbs. Our three architectural findings each touch a wellstudied component. Tying the input and output embedding matrices is standard for small models (Press
+& Wolf, 2017; Inan et al., 2017); we show it fails for a prefix-closed dynamic vocabulary, where the
+two matrices are pushed toward incompatible geometries. Rotary position embeddings (Su et al.,
+2024) assume one position per token, which a variable-span hypertoken violates. And the fragility of
+digit tokenization for arithmetic is documented (Nogueira et al., 2021; Singh & Strouse, 2024); we
+find it is the single largest source of degradation under compression, and that exempting digits from
+merging recovers most of it.
+Tokenization ambiguity and marginal likelihood. That a text has many valid tokenizations, and
+that scoring only the canonical one understates a model’s likelihood, is known for static vocabularies.
+Cao & Rimell (2021) argue that language models should therefore be evaluated on the marginal likelihood over tokenizations, while subword regularization (Kudo, 2018) and BPE-dropout (Provilkov
+et al., 2020) exploit the same multiplicity on the training side, sampling among segmentations for
+robustness. For a fixed BPE vocabulary, however, the effect turns out to be small: Chirkova et al.
+(2023) estimate the marginal probability by importance sampling and find the log-likelihood gap is
+under 0.5% in most cases. Our setting is qualitatively different. A prefix-closed LZW dictionary
+is the maximal violation of the prefix-free condition, so the number of valid segmentations grows
+exponentially in the span length instead of comprising a few alternatives, and the model is free to emit
+any of them. Our multi-view perplexity (Section 4.1) marginalises over that set exactly, in one packed
+forward pass rather than by sampling, and finds a gap of a wholly different order—about a third of
+15
+Preprint
+the apparent perplexity deficit of a compressed model (29–36% of the strict deficit of zip2zip++
+against its uncompressed control, Section D.4) is a scoring artefact rather than a modelling failure.
+Other routes to fewer forward passes. Speculative decoding (Leviathan et al., 2023; Chen et al.,
+2023) also emits several tokens per target-model pass, but leaves the vocabulary and the output
+distribution untouched: it trades extra compute for latency and is exact by construction. Adaptive
+tokenization is complementary—it shortens the sequence itself, which reduces KV-cache and context
+consumption as well as decoding steps, at the cost of having to preserve model quality across a
+changed vocabulary.
+B
+E MBEDDINGS P ROBES
+Substitution Details. We sample the top 5,000 hypertokens (by corpus frequency) for each span
+length K ∈ {2, 3, 4} from WikiText-2, excluding spans containing special or digit tokens. As a
+control, we run identical diagnostics directly on the raw embedding matrices Win and Wout (no
+encoder) to verify that any observed structure is created by the hyper-encoders rather than inherited
+from the pretrained tables. Figure 7 reports this control. Unlike the LZW hypertoken embeddings of
+Figure 2, the raw BPE tables are close to positionally symmetric: rK stays within 0.71–1.33 for both
+matrices at every K, against 4.8–6.6 for the output hyper-encoder. The mild residual drift below 1
+at larger K reflects nested real words sharing more suffix than prefix mass, not a compositional
+strategy. The prefix-aligned and balanced geometries reported in Section 3.1 are therefore properties
+the hyper-encoders acquire during training, not artifacts of the pretrained embedding space.
+Embedding Alignment under Token Substitution: BPE Base Tokens (control)
+Prefix Substitution
+cosine similarity
+output embedding
+1.0
+0.8
+0.6
+0.4
+0.2
+0.0
+0.15
+0.08
+K=2
+0.24
+0.34
+0.13
+K=3
+Ratio rK = coslast /cosfirst
+Suffix Substitution
+input embedding
+0.17
+K=4
+output embedding
+1.0
+0.8
+0.6
+0.4
+0.2
+0.0
+0.20
+0.08
+K=2
+0.24
+input embedding
+0.28
+0.10
+K=3
+0.12
+K=4
+1.50
+1.25
+1.00
+0.75
+0.50
+0.25
+0.00
+output embedding
+input embedding
+1.33
+1.00
+K=2
+1.00
+0.77
+K=3
+0.82
+0.71
+K=4
+Figure 7: BPE base-table control for the substitution probe (zip2zip++, Phi-3.5-mini). The
+identical probe applied directly to the pretrained Win and Wout , with no hyper-encoder in the path.
+Panels and metrics match Figure 2. Both tables stay within rK ∈ [0.71, 1.33] at every K, i.e. no
+asymmetry comparable to the 4.8–6.6 of the output hyper-encoder.
+Sequence probe. We complement the aggregate substitution probe with an illustrative span-level
+analysis. For the 4-token span “It is a dog”—written ABCD below—we embed every contiguous
+sub-span of length ≥ 2 and compute all pairwise cosine similarities (Figure 9). This adjudicates
+whether similarity follows a shared prefix or broader constituent overlap: a prefix-aligned encoder
+should cluster the nested chain AB ⊂ ABC ⊂ ABCD tightly regardless of what follows, whereas a
+balanced encoder should instead track how many constituents two spans have in common.
+Both predictions hold. In the output embedding the prefix chain forms a block at cos ≥ 0.88, while
+every pair spanning the two blocks falls to 0.21–0.44. In the input embedding there is no such
+block structure but a smooth gradient: ABCD sits closer to BCD (0.71), with which it shares three
+constituents, than to its own prefix AB (0.48), with which it shares two.
+C
+E XPERIMENTAL S ETUP
+Table 5 lists the configuration, shared by every run in this paper and by the uncompressed control.
+The control sets the codebook size to zero, so compression becomes the exact identity, the hyperencoder path is not executed, and the objective reduces to ordinary next-token prediction. It is
+update-matched but not base-token- or trainable-parameter-matched: at equal decoder positions the
+control sees ≈262M base tokens against ≈375M for the compressed recipes, which additionally train
+two hyper-encoders. We report compression as C = Nbase /Ncompressed ≥ 1.
+16
+Preprint
+Embedding Alignment under Token Substitution: Llama-3.2-3B
+Prefix Substitution
+Untied
+output embedding
+1.0
+0.8
+0.6
+0.4
+0.2
+0.0
+K=3
+Tied
+output embedding
+1.0
+0.8
+0.6
+0.4
+0.2
+0.0
+Base
+K=4
+0.29 0.29
+0.36 0.36
+0.41 0.41
+K=2
+K=3
+K=4
+0.26 0.26
+K=2
+K=2
+0.76 0.76
+6
+5
+4
+3
+2
+1
+0
+input embedding
+0.89 0.89
+K=3
+K=4
+output embedding
+K=4
+0.78
+K=4
+0.86 0.86
+K=2
+1.0
+0.8
+0.6
+0.4
+0.2
+0.0
+0.44 0.44
+K=3
+K=3
+output embedding
+1.0
+0.8
+0.6
+0.4
+0.2
+0.0
+input embedding
+0.36 0.36
+0.94
+0.72
+0.64
+6
+5
+4
+3
+2
+1
+0
+input embedding
+0.92
+0.83
+input embedding
+output embedding
+1.0
+0.8
+0.6
+0.4
+0.2
+0.0
+1.0
+0.8
+0.6
+0.4
+0.2
+0.0
+0.26
+0.23
+K=2
+output embedding
+0.63
+0.58
+0.48
+0.18
+Suffix Substitution
+input embedding
+6
+5
+4
+3
+2
+1
+0
+input embedding
+0.26 0.26
+0.31 0.31
+0.34 0.34
+K=2
+K=3
+K=4
+Ratio rK = coslast/cosfirst
+output embedding
+4.5
+input embedding
+4.1
+3.7
+1.33
+1.24
+K=2
+K=3
+output embedding
+2.6
+2.6
+K=4
+input embedding
+2.4
+K=2
+1.24
+2.4
+K=3
+output embedding
+2.2
+2.2
+K=4
+input embedding
+0.99 0.99
+0.86 0.86
+0.77 0.77
+K=2
+K=3
+K=4
+Figure 8: Substitution probe on Llama-3.2-3B hypertokens. The untied output hyper-encoder
+is strongly prefix-aligned, whereas the untied input hyper-encoder exhibits substantially weaker
+positional asymmetry. When the two hyper-encoders are tied, their input and output ratios coincide
+by construction and consistently fall between the corresponding untied output and input ratios. The
+base-token embeddings remain close to or below rK = 1, showing no comparable prefix-aligned
+asymmetry.
+Output embedding (prefix-aligned)
+Input embedding (meaning-sensitive)
+[It, is]
+1.00
+0.94
+0.88
+0.35
+0.30
+0.21
+[It, is]
+1.00
+0.68
+0.48
+0.24
+0.19
+0.12
+[It, is, a]
+0.94
+1.00
+0.93
+0.40
+0.40
+0.24
+[It, is, a]
+0.68
+1.00
+0.69
+0.65
+0.44
+0.23
+[It, is, a, dog]
+0.88
+0.93
+1.00
+0.36
+0.44
+0.30
+[It, is, a, dog]
+0.48
+0.69
+1.00
+0.32
+0.71
+0.64
+[is, a]
+0.35
+0.40
+0.36
+1.00
+0.90
+0.40
+[is, a]
+0.24
+0.65
+0.32
+1.00
+0.59
+0.27
+[is, a, dog]
+0.30
+0.40
+0.44
+0.90
+1.00
+0.52
+[is, a, dog]
+0.19
+0.44
+0.71
+0.59
+1.00
+0.77
+[a, dog]
+0.21
+0.24
+0.30
+0.40
+0.52
+1.00
+[a, dog]
+0.12
+0.23
+0.64
+0.27
+0.77
+1.00
+[It,
+is]
+[It,
+]
+g]
+is, a
+, do
+is, a
+[It,
+[is,
+a]
+[is,
+og]
+a, d
+[a,
+]
+dog
+[It,
+is]
+[It,
+]
+g]
+is, a
+, do
+is, a
+[It,
+[is,
+a]
+[is,
+og]
+a, d
+[a,
+]
+dog
+Figure 9: Sequence probe: pairwise similarity of contiguous sub-spans (zip2zip++, Phi-3.5-mini).
+Cosine similarity between the embeddings of all contiguous sub-spans of length ≥ 2 of “It is a
+dog”. Left: the output hyper-encoder shows clear block structure—spans sharing a prefix cluster
+at cos ≥ 0.88 while cross-block pairs fall to 0.21–0.44. Right: the input hyper-encoder shows no
+such blocks but a smooth gradient in the number of shared constituents, consistent with the balanced
+geometry of Section 3.1.
+Implementation. All three are implemented behind one interface in a single training and evaluation
+stack, so they share the data loader, the LoRA setup and the evaluation harness; any difference between
+them is attributable to the training representation and to the window filter it implies (Section D.7),
+not to the pipeline.
+17
+Preprint
+Table 5: Finetuning configuration, shared across all runs and the control.
+Base models
+Phi-3.5-mini-instruct (3.8B), Phi-3-medium-4k-instruct (14B),
+Llama-3.2-1B-Instruct, Llama-3.2-3B-Instruct
+Adapter
+LoRA rank 32, α = 32, all attention and MLP projections;
+decoder otherwise frozen
+AdamW, β = (0.9, 0.999), weight decay 0.01
+cosine 3 × 10−4 → 10−5 , 800 warm-up steps
+8,000, at 32,768 decoder positions per step
+2,048 tokens
+42
+Optimizer
+Learning rate
+Steps
+Window
+Seed
+C.1
+Max merge size M
+Codebook
+Protected set
+4
+4,096 entries; a 2,048-token window creates at most 2,048
+special and added tokens, plus every vocabulary piece that is a run of
+ASCII digits (10 pieces for Phi, 1,110 for Llama-3.2, whose pre-tokenizer
+splits numbers into groups of up to three digits)
+Data
+∼1B-token instruction mixture (multi-turn chat, competition
+mathematics with worked solutions, web and code text), re-tokenized
+per model: 997M tokens (Phi), 846M (Llama), eight shards. Chat
+documents use the model’s own template, loss on assistant turns only.
+Evaluation
+two-shot through the chat template, lm-evaluation-harness 0.4.12,
+seed 1234, length-normalized accuracy where applicable;
+byte-level perplexity over disjoint windows of 1,024 base tokens,
+each compressed independently with a fresh codebook
+Hardware
+4×H100 80GB; 1.5 h (Llama-1B), 2.5 h (Llama-3B,
+Phi-3.5-mini), 6.5 h (Phi-3-medium), plus evaluation
+Hyper-encoders
+two flat pre-norm transformer layers over the ≤M constituent
+embeddings with a learned slot embedding; width = decoder width,
+32 heads (40 for Phi-3-medium), 4× feed-forward; non-causal,
+mean-pooled, added to the first constituent’s embedding
+B ENCHMARKS AND EVALUATION DETAILS
+Multiple-choice tasks. ARC-Challenge, ARC-Easy, HellaSwag, OpenBookQA, PIQA and WinoGrande are evaluated two-shot through the chat template, with the few-shot examples supplied as
+previous turns. We report length-normalised accuracy for all of them except WinoGrande, where
+normalisation does not apply. Bootstrapped standard errors are at most 0.022 on OpenBookQA and
+below 0.015 on the other five tasks.
+Generation tasks. GSM8K is two-shot, capped at 256 emitted tokens (a hypertoken counts once,
+so a compressed model may decode up to Cgen times more base tokens within the cap), with answers
+extracted as in Section C.2. MATH-500 uses the four-shot Minerva prompt and answers are checked
+symbolically with math_verify. HumanEval is zero-shot greedy pass@1, with generation stopped
+at the closing code fence. IFEval is zero-shot prompt-level strict accuracy.
+Long context. RULER is evaluated at 4K, 8K, 16K and 32K context on a fixed subset of 200
+examples per task. Because the post-SFT checkpoints were trained with 2,048-token sequences and
+received no long-context training, RULER uses inference-time LongRoPE adaptation with the official
+128K configuration of the corresponding Phi model family; no LongRoPE finetuning was performed.
+C.2
+A NSWER EXTRACTION FOR GSM8K AND MATH-500
+Strict-format metrics require the answer template verbatim (GSM8K ####, the Minerva Final Answer
+sentence). Compressed models rarely reproduce these templates even when their answers are correct:
+on Phi-3.5-mini, GSM8K strict-match is .37/.04/.22 and MATH-500 exact-match .12/.01/.01 for
+Uncompressed/zip2zip/zip2zip++, against .75/.36/.68 and .36/.15/.24 under flexible extraction.
+We therefore report flexible metrics throughout and treat the strict gap as a formatting effect. Template
+18
+Preprint
+adherence is itself a facet of instruction following, and the IFEval drop of the compressed models
+(Table 3) points the same way; the flexible rule isolates arithmetic correctness from this effect rather
+than denying it.
+The flexible rule has a symmetric failure mode: the uncompressed 14B baseline answers correctly
+and then, instead of stopping, continues with an unrelated new problem in the style of its finetuning
+data. This happens in 275 of 1,319 generations and defeats a plain last-number heuristic, which
+scores that model .49 where the strict rule gives .66. Every GSM8K number in the main text and
+in Tables 6, 8 and 12 therefore uses one rule: the answer is the number following “####” when the
+model emits that template, and the last number of the generation otherwise. Relative to plain flexible
+extraction this moves the 14B baseline from .49 to .70 and no other row by more than half a point.
+The evaluation-only diagnostics of Table 9 use plain flexible extraction, as their generations were not
+stored; on the checkpoints where both rules are available they differ by at most 0.5 points.
+Table 6: GSM8K under the two extraction rules along the ablation ladder of Table 4. The flexible
+column uses the combined rule defined above. Strict matching demands the #### template verbatim;
+it moves by 14 points between the first two rungs, whose combined-rule scores differ by 2.7, which is
+why we report the combined rule throughout.
+Recipe
+C.3
+GSM8K flexible
+GSM8K strict
+Protected digits, untied encoders
++ end-indexed positions
++ identity init.
+.6232
+.6497
+.6778
+.066
+.210
+.215
+Uncompressed reference
+.7468
+.372
+P ERPLEXITY CORPORA AND THE FIXED SUBSETS
+WikiText is the full WikiText-2 (raw) test set (62 documents, the lm-evaluation-harness wikitext
+task); Pile is the validation split of The Pile; mC4 and dC4 are the en and en.noblocklist
+validation splits of C4, the latter without bad-word filtering. The Pile, mC4 and dC4 validation sets
+are too large to score for every checkpoint at 1,024-token context, so all rows use the same fixed
+subset of 1,000 documents per corpus, drawn once with seed 1234 and pinned by content hash; scores
+are reproducible to 10−4 (bf16 jitter ≈10−5 ). On the four Phi-3.5-mini rows the subset values differ
+from the full-corpus values by at most 0.04 byte-perplexity and never change the ordering between
+rows.
+D
+M ORE E XPERIMENTAL R ESULTS
+Every table in this section uses the setup of Section C. Where a compressed-trained checkpoint is
+evaluated twice, once with compression enabled and once disabled, we decompose the gap to the
+uncompressed control as
+Sctrl − Scomp = Sctrl − Sbase + Sbase − Scomp ,
+|
+{z
+}
+|
+{z
+}
+weight-adaptation cost
+(5)
+representation cost
+where Sbase is the score of the compressed-trained weights with compression disabled. This separates
+damage stored in the adapted weights from damage caused by presenting those weights with a
+compressed sequence.
+D.1
+M AIN R ESULTS , A LL M ODELS
+Table 7 extends Table 1 to all four base models and adds the Original row: the released instruct
+checkpoint with its own tokenizer, evaluated without any finetuning. Comparing Original with
+Uncompressed isolates what our finetuning mixture does on its own, before compression enters:
+on the multiple-choice tasks it helps Phi-3.5-mini and Llama-3.2-1B slightly, is roughly neutral on
+Phi-3-medium, and costs Llama-3.2-3B a few points on ARC-Challenge; on GSM8K it costs every
+model 3–14 points (Table 8), most on Phi-3-medium. The compressed rows should therefore be read
+against Uncompressed rather than against the released model.
+19
+Preprint
+Table 7: Main results, all four base models. Columns and conventions as in Table 1. Original is the released
+instruct checkpoint with no finetuning; Uncompressed is the same model finetuned on uncompressed sequences.
+Bold marks the better of the two compressed models in each column.
+Model
+Method
+Original
+Uncompressed
+zip2zip
+zip2zip++
+Original
+Uncompressed
+Phi-3-14B
+zip2zip
+zip2zip++
+Original
+Uncompressed
+Llama-3.2-1B-Inst
+zip2zip
+zip2zip++
+Original
+Uncompressed
+Llama-3.2-3B-Inst
+zip2zip
+zip2zip++
+Phi-3.5-4B
+ARC-c ARC-e
+HS
+OBQA PIQA WG Wiki Pile mC4 dC4
+0.56
+0.59
+0.54
+0.57
+0.64
+0.65
+0.61
+0.62
+0.39
+0.39
+0.38
+0.36
+0.51
+0.47
+0.48
+0.48
+0.71
+0.74
+0.71
+0.72
+0.82
+0.81
+0.78
+0.79
+0.58
+0.59
+0.58
+0.58
+0.69
+0.69
+0.67
+0.68
+0.48
+0.48
+0.46
+0.47
+0.57
+0.51
+0.51
+0.50
+0.35
+0.35
+0.37
+0.37
+0.43
+0.43
+0.43
+0.43
+0.79
+0.84
+0.81
+0.83
+0.86
+0.88
+0.85
+0.86
+0.63
+0.66
+0.64
+0.64
+0.77
+0.77
+0.76
+0.76
+0.78
+0.82
+0.80
+0.80
+0.83
+0.83
+0.81
+0.82
+0.74
+0.75
+0.74
+0.74
+0.77
+0.78
+0.76
+0.76
+0.73
+0.75
+0.75
+0.74
+0.79
+0.79
+0.77
+0.78
+0.58
+0.60
+0.61
+0.61
+0.65
+0.68
+0.68
+0.68
+1.58
+1.58
+1.70
+1.66
+1.43
+1.43
+1.58
+1.53
+1.74
+1.71
+1.78
+1.77
+1.65
+1.63
+1.72
+1.68
+1.68
+1.67
+1.82
+1.78
+1.62
+1.61
+1.76
+1.72
+1.79
+1.77
+1.87
+1.85
+1.71
+1.68
+1.81
+1.75
+1.79
+1.77
+1.86
+1.83
+1.72
+1.71
+1.80
+1.77
+1.88
+1.84
+1.90
+1.89
+1.78
+1.74
+1.83
+1.79
+1.84
+1.82
+1.92
+1.89
+1.77
+1.76
+1.85
+1.82
+1.94
+1.89
+1.96
+1.95
+1.84
+1.80
+1.89
+1.84
+Table 8: GSM8K accuracy (two-shot, combined extraction rule of Section C.2) and generation
+compression Cgen (base tokens per emitted token over the generated answers) for all four models.
+Original uses flexible extraction; the two rules give identical scores on the released Llama models.
+Bold marks the better of the two compressed models.
+Original
+Phi-3.5-mini
+Phi-3-medium
+Llama-3.2-1B-Inst
+Llama-3.2-3B-Inst
+D.2
+.78
+.84
+.42
+.76
+GSM8K accuracy↑
+Uncompressed zip2zip
+.75
+.70
+.34
+.64
+.36
+.51
+.20
+.41
+zip2zip++
+.68
+.69
+.24
+.53
+Cgen ↑
+zip2zip zip2zip++
+1.53
+1.52
+1.37
+1.37
+1.25
+1.27
+1.26
+1.29
+P ROTECTED T OKENS
+FT-LZW’s protected-token set doubles as a diagnostic: by exempting one class of tokens at a time we
+can ask which tokens compression actually harms. Table 9 does this for digits, operators and LATEX
+control tokens. Digits dominate, and adding the other two classes buys nothing further, so effective
+protection has to be targeted rather than broad: compressibility is not semantic substitutability.
+Achieved compression. The compression zip2zip++ actually realises is uneven across workloads: it represents WikiText in 14% fewer tokens (1.17×) and its own GSM8K generations in 20%
+fewer (1.25×), while the short two-shot multiple-choice prompts shrink by only 7%—these tasks
+are both where compression helps least and where the accuracy differences between recipes are
+smallest. Part of the gap to the unprotected recipe, which compresses WikiText by 1.21×, is the
+price of protecting digits, quantified in the last three columns of Table 9. The same pattern holds on
+GSM8K generations for every model (Table 8, last two columns): zip2zip compresses answers by
+1.37–1.53× and zip2zip++ by 1.25–1.29×; the Llama models, whose BPE vocabulary already
+merges up to three digits, gain the least from LZW on arithmetic text.
+20
+Preprint
+Table 9: Token protection with FT-LZW. Rows sharing a checkpoint differ only in the evaluation
+representation, so the block structure instantiates Equation (5): protecting digits at evaluation alone
+recovers 10.2 of the 12.7-point representation penalty, and protecting them during training as well
+repairs both terms, a 25.4-point gain over the unprotected baseline. All compressed rows in this paper
+use the FT-LZW codec and differ only in its protected-token set. The cost is localized to math-heavy
+generation; general-text and multiple-choice compression are barely affected. Protecting operators
+and LATEX control tokens in addition yields +0.5 points, confirming that protection should target
+empirically fragile atoms rather than be applied broadly.
+Compression C ↑
+GSM8K↑
+D.3
+Protection strategy
+flexible
+WikiText
+MC input
+Math decode
+No protection
+same weights, digits protected at eval
+same weights, uncompressed eval
+.356
+.458
+.483
+1.209
+1.169
+1.000
+1.079
+1.077
+1.000
+1.53
+1.30
+1.00
+Digits protected (train + eval)
+same weights, uncompressed eval
++ operators and LATEX (eval only)
+Uncompressed control
+.610
+.679
+.615
+1.169
+1.000
+1.166
+1.077
+1.000
+1.077
+1.28
+1.00
+1.23
+.742
+1.000
+1.000
+1.00
+P ER -C OMPONENT G AINS AND S IGNIFICANCE
+Along the ladder of Table 4, digit protection accounts for most of the GSM8K recovery (+25.4
+points), and end-indexed positions and the zero-initialized residual for most of the rest (+2.7 and +2.8
+points). Untying the hyper-encoders acts mainly on the other metrics (+1.6 points of mean multiplechoice accuracy, −0.025 WikiText byte-perplexity, on unrounded scores). Under an exact paired
+McNemar test on the 1,319 GSM8K problems, zip2zip++ is 32.2 points above the unmodified
+zip2zip recipe (p = 1 × 10−83 ) and 6.9 points below the update-matched Uncompressed
+reference (p = 3 × 10−7 ): both the improvement and the residual gap are real rather than noise. A
+second training seed of the final recipe lands 1.8 points below the first (p = 0.14), the same order as
+every individual step after digit protection. We therefore read the ladder as a cumulative effect that
+is significant end to end, rather than as a sequence of individually significant steps. On the Llama
+models the same test gives zip2zip++ vs. zip2zip +4.7 points (p=1.5×10−4 ) at 1B and +12.0
+(p=1.3×10−17 ) at 3B, and −9.3 / −11.6 points vs. Uncompressed (p<10−11 ).
+D.4
+M ULTI -V IEW S CORING
+Section 4.1 defines multi-view perplexity as the exact sum over all complete segmentations. Some of
+our earlier evaluations instead used a first-token bound, which credits the base token x1 plus every
+available hypertoken whose expansion is a nonempty prefix of the remaining target:
+X
+p∗ft (x1:n | z<i ) = p(x1 | z<i ) +
+p(z | z<i ).
+(6)
+z: expand(z)⪯x1:n
+Since the strict target is included, p∗ft ≥ pmulti-view ≥ pstrict . We report both because the difference is
+large: exact marginalisation removes 29–36% of the canonical penalty, whereas the bound appears to
+remove 74–97%. Segmentation ambiguity is therefore a real but minority component of the perplexity
+deficit, and we no longer use the bound as evidence.
+Table 10: Byte-perplexity of zip2zip++ (Phi-3.5-mini) against the update-matched control, on
+WikiText and the fixed 1,000-document Pile/mC4/dC4 subsets of Section C.3.
+Corpus
+Control
+Strict
+Exact multi-view
+First-token bound
+WikiText
+Pile
+mC4
+dC4
+1.5777
+1.6678
+1.7660
+1.8221
+1.6573
+1.7819
+1.8311
+1.8913
+1.6290
+1.7488
+1.8084
+1.8668
+1.5882
+1.6972
+1.7696
+1.8240
+21
+Preprint
+1.6301
+1.6600
+1.6586
+M3 strict
+M4 strict
+1.300
+(c) WikiText ×8 generalization
+unseen merge sizes
+seen merge sizes
+M3 multi-view
+M4 multi-view
+1.250
+1.1490
+1.1096
+1.1122
+1.2
+1.1864
+1.2
+1.1535
+1.4
+1.3
+1.2050
+WikiText ×8
+WikiText ×4
+WikiText
+1.4
+1.1975
+1.6
+1.5
+1.1922
+1.8
+Byte perplexity
+1.6
+2.0
+1.0
+1.6302
+(b) M3: 3→4 vs. M4: 4→4*
+1.7
+Byte perplexity
+Base tokens / compressed token
+(a) Compression by corpus
+2.2
+4
+5
+6
+7
+1.0
+8
+Evaluation max merge size Keval
+WikiText
+WikiText ×4
+1.150
+M4 strict
+1.100
+M4 multi-view
+1.050
+M3 strict
+M3 multi-view
+M4 strict
+M4 multi-view
+1.000
+1.1
+3
+1.200
+0.950
+WikiText ×8
+* Train → evaluation max merge size; both use Keval = 4
+3
+4
+5
+6
+7
+8
+Evaluation max merge size Keval
+Figure 10: Hierarchical merge-size generalization. (a) Compression as the evaluation-time maximum merge size increases; WikiText ×4 and ×8 provide progressively stronger transfer exposure. (b)
+Strict and exact multi-view byte perplexity for transferred M3 : 3→4 and native M4 : 4→4. (c) M3 ,
+trained with K = 3, evaluated at Keval = 3, . . . , 8 on WikiText ×8, with native M4 at Keval = 4 for
+reference.
+D.5
+M ERGE -S IZE T RANSFER
+Natural text rarely exercises a larger merge-size cap: raising it from 3 to 4 changes compression
+by 0.018% on our default evaluation and 0.22% on WikiText. We therefore stress-test on repeatedwindow WikiText, where length-4 spans cover 6.54% or 29.90% of scored base tokens; absolute
+perplexities on these synthetic corpora are not comparable to natural WikiText. Under exact multiview scoring the transfer penalty is only 12% and 5% smaller than the strict penalty, so the cross-size
+cost is a genuine limitation of the size-3 encoder rather than a canonical-segmentation artefact — the
+first-token bound would have hidden most of it.
+Table 11: Merge-size transfer. a → b denotes training with maximum merge size a and evaluating
+with size b. Penalties are for 3 → 4 relative to the native 4 → 4 model. Single runs.
+Length-4
+D.6
+Penalty of 3 → 4
+Strict byte-PPL
+Corpus
+coverage
+3→3
+3→4
+4→4
+Strict
+Exact MV
+First-token
+Repeat-4
+Repeat-8
+6.54%
+29.90%
+1.1890
+1.1057
+1.2050
+1.1535
+1.1922
+1.1122
+1.07%
+3.71%
+.94%
+3.54%
+.25%
+.33%
+DATA S CALE
+A raw-text pretraining stage before SFT improves language modeling but degrades instructiontuned reasoning, which longer SFT then partially restores while surrendering most of the perplexity
+advantage (Table 12). Extending SFT alone from 8k to 32k steps, for the digit-protected untied model
+(third rung of Table 4, before end-indexed positions and zero-initialisation), raises GSM8K from .623
+to .672 and improves WikiText byte-perplexity from 1.686 to 1.656—roughly what the full recipe
+reaches at 8k steps with a quarter of the compute— but the control was not extended, so this is not an
+equal-compute result. The pretraining mixture, used at 20B and 200B tokens (50% FineWeb-Edu,
+20% Stack, 10% FineMath, 20% FineWeb2-HQ), compresses by only 1.3100× despite its code
+component, while the templated SFT mixture reaches 1.4504×: repeated dialogue templates and
+mathematical markup matter more than semantic domain for online LZW compressibility.
+22
+Preprint
+Table 12: A raw-text pretraining stage before the standard SFT mixture. Single runs, without a
+matched long-run uncompressed control. The 200B row is the “Continued Pretraining” row of
+Table 4.
+Training path
+zip2zip++, direct SFT, 8k steps
+20B raw + SFT, 8k
+20B raw + SFT, 16k
+20B raw + SFT, 48k
+200B raw + SFT, 8k
+D.7
+GSM8K
+Wiki byte-PPL
+.6778
+.6088
+.6255
+.6391
+.6414
+1.6574
+1.6377
+1.6390
+1.6554
+1.6331
+S EED VARIANCE AND C OMPARABILITY
+Seed variance. Two runs of the final recipe give .6778 and .6596 GSM8K accuracy (combined
+rule), disagreeing on 240 of 1319 items (132 vs. 108, p=0.14), while their multiple-choice averages
+differ by .12 points and their final losses by 10−4 . Strict accuracy moves in the opposite direction
+(+4.09 points for the seed with lower flexible accuracy), confirming that strict matching entangles
+reasoning with output format. Single-seed GSM8K differences below roughly two points should
+therefore not be read as effects.
+Comparability. Several factors limit which numbers may be compared directly. The control is
+update-matched rather than base-token- or parameter-matched. Every run uses the same data loader,
+which discards the ≈6.5% of training windows that compress by more than 2×; the uncompressed
+control, whose ratio is 1, keeps every window. Training the final recipe on the complete stream
+instead lowers GSM8K by 8.2 points (.677→.595, paired McNemar p=10−8 ) and worsens perplexity
+and generation compression, so the filter is kept and reported here as a data choice rather than a bug
+fix. A control trained on the same retained windows was not run, so the filter is a confound shared by
+every compressed-versus-uncompressed comparison; and because the retained set depends on the
+codec configuration (protected digits lower the ratio), the rungs of Table 4 need not train on identical
+windows. The released Llama models are scored through their own chat template, which inserts the
+evaluation date into the system prompt; re-running GSM8K on a later date moved their scores by
+1.3–1.7 points, whereas our finetuned models pin the date and re-run to within 0.9 points. We report
+achieved compression rather than wall-clock decoding speed; the hyper-encoders and the codec add
+per-step costs that we have not benchmarked. Finally, perplexity on Pile, mC4 and dC4 should be
+compared only within a fixed sampling pipeline.
+D.8
+N EGATIVE R ESULTS
+What the recipe does not fix. The gains are concentrated in perplexity and mathematical reasoning.
+On HumanEval and IFEval, zip2zip++ is statistically indistinguishable from the unmodified
+zip2zip recipe at both scales (paired McNemar p = 0.16 and p = 1 on Phi-3.5-mini, p = 0.32
+and p = 0.16 on Phi-3-medium): compression costs 25–26 points of code generation and 6–9 points
+of instruction following, and no statistically established part of it is recovered.
+Branches that did not help. Table 13 lists the one-variable branches we tried. Several lower the
+training loss or the canonical perplexity while lowering GSM8K, which is why we report reasoning
+accuracy, decoded-text probability and achieved compression as separate axes rather than relying
+on perplexity alone. Two rows need a caveat. By default, compressed position t may predict the
+base vocabulary and the codebook entries with creation index k ≤ t in its window; since LZW
+creates at most one entry per consumed token, this is a superset of the entries that exist at t, so
+some later-created entries enter the softmax denominator early, while the target itself always exists.
+The same mask is used for training and for every reported perplexity, strict and multi-view alike;
+generation masks to the entries present in the decoder’s codebook, which is exact by construction.
+Because the default set is a superset of the entries the decoder can emit, restricting the softmax to
+the exact set can only raise the target probability: for the same logits, the reported perplexities of
+the compressed models are upper bounds on those of the deployed decoder. The online-mask run
+instead exposes at each position exactly the entries created earlier in its window. It improves every
+training-side proxy (teacher-forced next-token accuracy 49.41 → 50.15%, hypertoken accuracy
+23
+Preprint
+.420 → .504, generation compression 1.2536 → 1.3107×) yet worsens six of seven downstream
+tasks. The two positional branches (two-axis RoPE puts even rotary pairs on base-stream positions
+and odd pairs on compressed ones; the gated variant learns the mix per layer) were still improving
+when the learning-rate budget ran out, so they show that neither variant helps at 8k steps, not that
+compressed coordinates are intrinsically harmful.
+Table 13: One-variable branches that did not improve the recipe. ∆GSM is in percentage points
+relative to each branch’s parent (the zip2zip baseline, the “+ untied” rung of Table 4, or the final
+recipe). “Flat” means no practically meaningful change. All are single runs; see Section D.7 for seed
+spread.
+Intervention
+Parent
+Training / LM proxy
+∆GSM
+Takeaway
+Reformat math SFT as chat
+Freeze decoder LoRA for 200 steps
+Hyper-encoder 2→4 layers
+Exact online codebook mask
+25% uncompressed microsteps
+Two-axis RoPE (fixed 50/50 split)
+Gated RoPE (512 low-freq. gates)
+Tie the two hyper-encoders
+Remove the residual connection
+Hierarchical instead of flat encoder
+zip2zip
++ untied
++ untied
+final
+final
+final
+final
+final
+final
+final
+Wiki PPL 1.695 → 1.719
+Final loss flat
+Loss 1.51 → 1.45; PPL flat
+Loss 1.434 → 1.376
+PPL flat
+Wiki PPL flat
+Best Wiki PPL 1.6565
+MC/PPL near flat
+Wiki PPL 1.657 → 1.705
+Wiki PPL flat; slower
++2.3
+−6.6
+−2.6
+−2.4
+−3.6
+−2.4
+−3.3
+−9.1
+−3.9
+−4.6
+Narrow style gain, broad MC/PPL trade-off
+Co-adaptation is preferable here
+Capacity fits training, does not transfer
+Better proxies, worse downstream
+No measurable transfer
+Mixed coordinates do not help
+Best perplexity, worst reasoning
+Role-specific composition matters most
+The pretrained anchor is important
+No gain at fixed M ; kept for length transfer (Section D.5)
+E
+FAULT-T OLERANT LZW: D ETAILS
+Where standard LZW breaks. Algorithm 1 isolates the single line that differs between the
+two decoders. Standard LZW (red) inserts buffer + z unconditionally, because a deterministic
+encoder guarantees that this combination is always new: every code it emits creates exactly one
+dictionary entry. A neural compressor gives no such guarantee—when it under-merges, buffer
++ z may already be present, and the unconditional insert then writes a duplicate, desynchronising
+the decoder’s dictionary from the encoder’s for the rest of the sequence. FT-LZW (blue) replaces
+that line with a guarded merge: it walks along ω, absorbing symbols whose combination with the
+buffer is already in the dictionary, and inserts only when it reaches a genuinely novel one. On
+perfectly compressed input the loop exits on its first iteration and the two decoders agree exactly; on
+imperfectly compressed input FT-LZW skips the redundant insert instead of corrupting the dictionary.
+Three further mechanisms—a disabled-token set, unknown-code resolution and a codebook cap—are
+listed below.
+Algorithm 1 LZW decompression: standard (red) vs. FT-LZW (blue).
+1: Initialize dictionary with the base tokens (e.g. to, be, or, not) → dict[0..3]
+2: next_id ← 4
+3: Read first code X; emit dict[X]; buffer ← dict[X]
+4: while more codes do
+5:
+Read next code Z
+6:
+ω ← dict[Z]; emit ω
+7:
+8:
+z ← first symbol of ω
+▷ standard LZW: one unconditional insert
+9:
+dict[next_id] ← buffer + z; next_id ← next_id + 1
+10:
+buffer ← ω
+11:
+12:
+while ω ̸= ε do
+▷ FT-LZW: guarded merge
+13:
+z ← first symbol of ω
+14:
+if buffer + z ∈
+/ dict then
+15:
+dict[next_id] ← buffer + z; next_id ← next_id + 1
+16:
+buffer ← ω; break
+▷ novel entry
+17:
+end if
+18:
+buffer ← buffer + z; ω ← ω without its first symbol ▷ already known: absorb
+19:
+end while
+20:
+end while
+24
+Preprint
+A worked example. Figure 11 traces the same token stream through both cases. Under canonical
+compression every code creates exactly one new codebook entry, so the decoder stays in its N ORMAL
+state throughout. Under non-canonical compression the guarded loop of Algorithm 1 takes its
+other branches: it S KIPs the insertion when the candidate entry already exists, R ESUMEs on the
+following code to create the entry that was deferred, and takes an E ARLY E XIT when it reaches a
+novel combination partway through ω. In every case the emitted base-token stream is identical to the
+input, which is what keeps decompression lossless even when the model under-merges.
+to be or not to be or not be or not
+Special token
+Null
+Hypertoken
+Text
+Base token
+Case 1. canonical LZW compression
+input
+BOS
+New Code
+State
+0
+Normal
+Case 2. non-canonical LZW compression
+input
+output
+State
+0
+BOS
+0
+Normal
+to
+Codebook
+output
+0
+to
+1
+Normal
+6
+0
+1
+BOS to
+Normal
+6
+0
+1
+BOS to
+1
+2
+Normal
+7
+1
+2
+to be
+1
+2
+1
+be
+be
+2
+Normal
+7
+1
+2
+to be
+2
+or
+3
+Normal
+8
+2
+3
+be or
+3
+or
+3
+Normal
+8
+2
+3
+be or
+3
+not
+4
+Normal
+9
+3
+4
+or not
+4
+not
+4
+Normal
+9
+3
+4
+or not
+4
+to be
+7
+Normal
+10
+4
+1
+not to
+1
+10
+4
+1
+not to
+1
+or
+to be or
+3
+Normal
+11
+1
+2
+Normal
+12
+3
+1
+not
+11
+4
+Normal
+13
+1
+2
+EOS
+5
+Normal
+14
+4
+5
+3
+to be or
+1
+or to
+3
+4
+to be or not
+not EOS
+2
+3
+2
+3
+4
+5
+to
+1
+Normal
+be
+2
+Skip
+or
+to be
+3
+Resume
+11
+1
+2 3
+7
+Normal
+12
+3
+1
+or not
+9
+Early Exit
+13
+EOS
+5
+Normal
+14
+1 2 3 4
+to be or not
+4 5
+not EOS
+2
+to be or
+or to
+3
+1
+2
+3
+4
+5
+Figure 11: FT-LZW decoding, step by step. The same stream “to be or not to be or to be or not”
+under canonical (left) and non-canonical (right) compression. Columns show the input codes, the
+decoder state, the codebook entry created at that step, and the emitted base tokens. Canonical input
+keeps the decoder in N ORMAL at every step, one code creating one entry. Non-canonical input
+triggers the guard: S KIP (no entry, the candidate already exists), R ESUME (the deferred entry is
+created on the next code), and E ARLY E XIT (a novel combination is reached partway through the
+expansion). Both cases emit the same base-token sequence.
+• Disabled tokens. A designated set of token IDs (e.g. <pad>, <eos>, and the protected tokens
+of Section 4) is emitted verbatim and resets the buffer, so these tokens are never absorbed into a
+composite entry.
+• Unknown-code resolution. When a received code is not yet in the dictionary, two cases arise.
+If it equals the next free index, the decoder infers ω = W ·head(W )—the classic LZW “cScSc”
+special case—and inserts and emits it immediately. If instead the buffer has reached the maximum
+entry length M , the unknown code must denote the buffer itself, force-emitted by the encoder on
+reaching the merge bound, so ω ← W .
+• Codebook cap. Dictionary growth stops once N new entries exist; the buffer resets and decoding
+continues without further growth, bounding the memory the codebook can consume over a long
+context.
+Online variant for autoregressive generation. During generation the model emits one (hyper-)
+token at a time, so the dictionary must be updated after each token for newly created hypertokens to be
+available at the next step. The online variant keeps a persistent state (W, D, j) across steps and runs
+exactly the guarded loop of Algorithm 1 on each generated token; it differs from the batch decoder
+only in that it receives one code per call and emits nothing, since the model has already produced
+the token. Applying it token by token to a code sequence therefore yields the same dictionary as
+decoding that sequence in one pass, which is what keeps the encoder’s and decoder’s codebooks
+synchronized even when sampling produces suboptimal compression.
+F
+T REE ATTENTION FOR M ULTI -V IEW S CORING
+The canonical sequence forms a backbone under ordinary causal attention. The distinct segmentation
+prefixes of each target are packed immediately after the corresponding root, forming a tree. The treeattention mask allows each branch node to attend only to the canonical context preceding its target
+and to its own ancestors; canonical nodes cannot see branches, and sibling or cross-target branches
+remain isolated. Root probabilities are reused from the canonical forward pass, while the packed
+pass computes all remaining conditional probabilities. This matches independent prefix scoring
+25
+Preprint
+Tree-attention mask
+row (query) may attend column (key)
+x1
+x2
+x3
+x4
+x5 1
+x5 2
+x5 2
+x6
+to
+be
+or
+not
+tobe
+to
+be
+or
+x7 1
+x7 2
+x7 2
+x7 3
+x7 3
+x7 3
+x8
+tobeor tobe
+or
+to
+be
+or
+not
+to
+be
+or
+not
+tobe
+to
+be
+or
+tobeor
+tobe
+or
+to
+be
+or
+not
+Figure 12: Tree attention for multi-view scoring. The corresponding attention mask over the packed
+sequence. A shaded cell means the row (query) may read the column (key). The canonical backbone
+is causal; each branch sees only the shared prefix and its own ancestors, so sibling views and views
+of different targets cannot contaminate one another. All views are scored in one forward pass.
+up to numerical precision. On WikiText, tree attention is 26.0× faster than the independent-prefix
+implementation and brings the total evaluation cost to only 1.6× that of standard perplexity.
+Every view is scored conditioned on the canonical prefix z<i ; alternative segmentations of the prefix
+itself are not enumerated. The score is therefore exact for the target given the canonical context and
+lies between the strict score and the first-token bound (Section D.4), but it is not the marginal over
+all segmentations of the whole text. The two coincide only if the model’s predictions do not depend
+on how the context was segmented; in general the multi-view score can lie on either side of that
+marginal, so the deficit that remains under it is a canonical-context measurement, not a bound on the
+modelling cost of the compressed interface.
+AUTHOR C ONTRIBUTIONS
+• Saibo Geng led the project and the writing, designed the residual hyper-encoder, proposed
+multi-view perplexity and co-developed its tree-attention scoring, and co-developed FT-LZW
+and its open-source Rust library.
+• Andrea Gentilini ran the main experiments, including continued pretraining, introduced
+digit protection and the protected-token analysis, developed size-aware RoPE, and co-led
+the evaluation.
+• Xinxian Ma designed the hierarchical hyper-encoder and ran the merge-size generalization experiments, untied the hyper-encoders and analysed their embedding geometry, implemented multi-view perplexity together with its tree-attention scoring, and co-led the
+evaluation.
+26
+Preprint
+• Nathan Ranchin drove the early phase of the project, built the finetuning infrastructure,
+and co-developed FT-LZW and its open-source Rust library.
+• Yunzhen Yao contributed to discussions throughout the project.
+• Robert West supervised the project.
+All authors contributed to writing the paper.
+27

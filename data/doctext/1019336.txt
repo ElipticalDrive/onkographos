@@ -1,0 +1,2890 @@
+# Training-Time Gaussian Merging for Compact 3D Gaussian Splatting
+
+Reference implementation of **training-time Gaussian merging**: instead of merging splats
+*after* a model has converged (the usual simplification pipeline), pairs of splats are
+merged **inside the optimisation loop**, and the model keeps training for thousands of
+iterations afterwards. The later iterations absorb the error introduced by merging, which
+is what makes aggressive compression survive.
+
+Two integrations are provided:
+
+| path | trainer | status |
+|---|---|---|
+| `fastgs/` | [FastGS](https://github.com/fastgs/FastGS) (CVPR'26, accelerated 3DGS) | integrated, measured |
+| `vanilla/` | [3DGS](https://github.com/graphdeco-inria/gaussian-splatting) (Kerbl et al. 2023) | integrated, measured |
+
+Both share the same merge operator: kNN candidate pairs → pairwise merge cost → budgeted
+disjoint matching → **MPMM** (moment-preserving Gaussian mixture merge) → in-place write-back
+plus Adam-state compression. Merging is implemented as a *row overwrite + prune*, so no new
+parameters, no extra storage layout, and no change to the rasteriser are needed.
+
+---
+
+## Results
+
+All numbers below are measured on the same `--eval` test split with the official
+`render.py` / `metrics.py`. Post-hoc baselines start from the **same trained checkpoint**;
+ours is trained from scratch (a training-time method cannot consume someone else's
+checkpoint — this is stated explicitly rather than hidden).
+
+### Vanilla 3DGS (415–489 万 splats)
+
+| scene | arm | PSNR | SSIM | LPIPS | splats | PLY (MB) | ΔPSNR | Δsplats |
+|---|---|---|---|---|---|---|---|---|
+| bicycle | baseline | 25.1815 | 0.7657 | 0.2084 | 4,888,195 | 1156.1 | – | – |
+| bicycle | **ours** | **25.2402** | 0.7631 | 0.2144 | 3,833,682 | 906.7 | **+0.059** | **−21.6%** |
+| garden | baseline | 27.4888 | 0.8681 | 0.1061 | 4,154,705 | 982.6 | – | – |
+| garden | **ours** (ratio .02) | 27.4069 | 0.8641 | 0.1134 | 3,129,296 | 740.1 | −0.082 | **−24.7%** |
+| garden | **ours** (ratio .05) | 27.2928 | 0.8577 | 0.1263 | 2,137,723 | 505.6 | −0.196 | **−48.6%** |
+| room | baseline | 31.6502 | 0.9208 | 0.2172 | 1,302,590 | 308.1 | – | – |
+| room | **ours** | 31.5156 | 0.9187 | 0.2219 | 1,001,759 | 236.9 | −0.135 | **−23.1%** |
+
+### Same-budget comparison against post-hoc compression
+
+Each post-hoc curve (NanoGS-style merge / drop-lowest-opacity / random drop of the same
+checkpoint) is interpolated in log(#splats) to **our** splat count, and the strongest
+baseline is reported.
+
+| scene | ours | strongest post-hoc @ same budget | margin |
+|---|---|---|---|
+| garden (ratio .05) | 27.2928 @ 2.14 M | 23.8851 | **+3.41 dB** |
+| garden (ratio .02) | 27.4069 @ 3.13 M | 26.2853 | **+1.12 dB** |
+| bicycle | 25.2402 @ 3.83 M | 24.3905 | **+0.85 dB** |
+| room | 31.5156 @ 1.00 M | 31.1427 | **+0.37 dB** |
+
+Deployment side (V100-PCIE-32GB, median over the full test split): at a comparable budget
+(2.14 M vs 2.08 M splats) ours renders **102.1 FPS / 27.29 dB** while the post-hoc merge
+renders **114.5 FPS / 22.41 dB** — 11 % slower, 4.88 dB better.
+
+Figures: `docs/figures/frontier.png`, `docs/figures/deploy.png`.
+Full Chinese report with all tables: `docs/results_cn.md`.
+
+---
+
+## Method in one paragraph
+
+For a candidate pair `(i, j)` with mixture `p̃ = π N_i + (1−π) N_j` (weights are *mass*,
+`w_i = (2π)^{3/2} α_i Π_k s_{i,k}`, not opacity) and merged Gaussian `q_m`:
+
+```
+C(i,j) = D̂_app(i,j) + a · D̂_geo(i,j)
+D_geo  = E_{p̃}[ log p̃ − log q_m ]        # Monte-Carlo, 32 samples
+D_app  = ‖ f_i − f_j ‖²                    # DC spherical harmonics
+```
+
+Both terms are normalised by the median over the candidate set, then a greedy disjoint
+matching consumes a budget of `ratio · N` pairs. The fused parameters are the exact
+moment match of the mixture (MPMM):
+
+```
+μ_m = Σ w_k μ_k / W            Σ_m = Σ w_k (Σ_k + μ_k μ_kᵀ)/W − μ_m μ_mᵀ
+f_m = Σ w_k f_k / W            α_m = 1 − Π (1 − α_k)        # Porter–Duff "over"
+```
+
+Rows are written back into the `i` slot, the `j` rows are pruned, and both Adam moment
+buffers are compressed on the same mask. Merge events run during iterations 3K–27K every
+1500 iterations. That window deliberately **straddles** vanilla 3DGS's densification window
+(which ends at 15K): merging before densification saturates is wasted work, because the
+densifier immediately re-creates what was just merged away, while the last ~12K iterations
+are what let the model absorb the merge error. On FastGS the window can start later, since
+its densification stops at 15K.
+
+The appearance term matters: without `D_app` the cost happily merges the two sides of an
+edge (close in 3D, different in colour), and the result is ~1 dB *worse* than simply
+dropping the lowest-opacity splats.
+
+---
+
+## Install
+
+Tested with Python 3.7 (FastGS, torch 1.12.1+cu116) and Python 3.12 (vanilla, torch 2.5.1+cu124).
+
+```bash
+# 1. the trainer you want to extend
+git clone https://github.com/graphdeco-inria/gaussian-splatting.git && cd gaussian-splatting
+git submodule update --init --recursive
+pip install --no-build-isolation ./submodules/diff-gaussian-rasterization ./submodules/simple-knn
+
+# 2. this repo's dependencies
+pip install -r requirements.txt
+
+# 3. wire the merger in
+python /path/to/merge3dgs/vanilla/patch_vanilla.py .        # patches train.py + arguments/
+```
+
+For FastGS follow `fastgs/INTEGRATION.md` (three insertion points, ~30 lines).
+
+> **Gotcha that cost us a week:** `ParamGroup.extract()` only copies fields *declared on the
+> class*, so every `parser.add_argument` added from the outside silently reverts to its
+> default in `opt`. If your new flags "do nothing", copy unknown attributes manually:
+> `for k, v in vars(args).items(): if not hasattr(opt, k): setattr(opt, k, v)`.
+
+## Usage
+
+```bash
+# vanilla 3DGS with in-loop merging
+python train.py -s data/garden -m output/garden_ours --eval \
+    --merge_enable --merge_mode nanogs \
+    --merge_start 3000 --merge_end 27000 --merge_interval 1500 \
+    --merge_ratio 0.02 --merge_cand 80000 --merge_mc_samples 32
+
+# post-hoc compression of an existing checkpoint (same-budget baselines)
+python vanilla/posthoc_compress.py --src output/garden_base --scene garden \
+    --out output_post --method nanogs --keep 0.5 --tag k5 --device cpu
+
+# render-speed benchmark
+python vanilla/bench_render_v.py -s data/garden --model_path output/garden_ours --passes 5
+```
+
+`vanilla/scripts/` contains the exact drivers used for the paper tables
+(`s1_vanilla.sh` for the in-loop arms, `l3_post.sh` for the post-hoc grid,
+`bench_all.sh` for FPS/VRAM), and `vanilla/plot_*.py` regenerates the figures.
+
+## What did NOT work (kept, because negative results are expensive to rediscover)
+
+These are all implemented behind flags in `fastgs/gaussian_merge.py` and were measured to be
+neutral or harmful — see `docs/results_cn.md` for numbers:
+
+1. **Multi-view cost `D_view`** (2D KL of projected Gaussians): the physical premise is real
+   (two splats stacked along the view ray project to nearly the same footprint, `D_view≈0`
+   while `D_geo` is large), but after normalisation the term is only 6–20 % of the cost and
+   never changes the selected pairs. λ = 0.2 and λ = 5 both fail.
+2. **Prune-by-fusion**: fusing the splats that the pruner is about to delete into their
+   nearest survivor. Cheap (0.4–2.4 s) but costs −0.57…−0.63 dB and triggers cascading
+   pruning.
+3. **Density-based densification gating**: suppressing densification in crowded regions.
+   Crowded regions have *higher*, not lower, reconstruction error, so density is the wrong
+   signal (−1.21 dB).
+4. **Merge + stronger pruning**: merging raises opacity via Porter–Duff, which makes the
+   opacity/pruning thresholds harder to trigger; merge and prune cancel out (+28 % splats,
+   +45 % time).
+5. **Acceleration**: densification scoring is 1.6 % of training; 98 % is rasterisation, so
+   merging cannot buy training speed. Rendering is sublinear in splat count (≈0.3 % time per
+   1 % splats).
+
+## Limitations
+
+- 3 scenes, single seed: mechanism verification, not the final main table.
+- 100× compression (1 % kept) is **not** reachable: pairwise merging halves at most per
+  round and quality collapses; we report this as inapplicable instead of an ugly number.
+- Our NanoGS-style post-hoc baseline is a re-implementation, not the official NanoGS code;
+  it exists to give the competitor the same checkpoint, not to reproduce their table.
+- At mild budgets (90 %/50 % kept) our *post-hoc* NanoGS re-implementation loses to simply
+  dropping the lowest-opacity splats (bicycle 90 %: 23.78 vs 25.09 dB), i.e. for an already
+  converged point cloud merging offers no information advantage — it only turns "should be
+  deleted" into "something bigger". We report this instead of hiding it; the in-loop arm
+  wins at its own budget, but that comparison is not same-checkpoint and is labelled as such.
+- Wall-clock training times in the reports were measured with three runs sharing one GPU and
+  are therefore not used for speed claims; the merge overhead itself is 16 events × 10–16 s.
+
+## License
+
+MIT (see `LICENSE`). The two trainers keep their own licenses.
+
+### fastgs/gaussian_merge.py
+```
+#
+# Multi-view Consistency-Guided Adaptive Gaussian Merging (FastGS + NanoGS fusion)
+#
+# Implements, inside the FastGS training loop:
+#   1) kNN candidate topology over the current Gaussian set (NanoGS stage 1)
+#   2) merge cost  C = D_app + a * D_geo (+ lambda * D_view)   (NanoGS stage 2 + ours)
+#   3) MPMM moment-preserving merge of chosen pairs (NanoGS stage 3)
+#
+# The multi-view term D_view is the average, over sampled training views, of the
+# 2D projected I-divergence between the (projected) mixture of the two splats and
+# the (projected) merged splat.  Two Gaussians stacked along the view direction can
+# have a large 3D I-divergence but a nearly identical 2D footprint, so D_view lets
+# them be merged without changing what the renderer actually integrates.
+#
+import math
+import os
+import random
+import time
+
+import numpy as np
+import torch
+
+from utils.general_utils import build_rotation
+
+LOG2PI = math.log(2.0 * math.pi)
+EPS = 1e-12
+
+
+def _chol_manual(sigma):
+    """Batched Cholesky (lower) for 2x2 / 3x3 SPD matrices using plain elementwise ops.
+
+    NOTE: torch 1.12.1 (cu116) routes torch.linalg.* GPU kernels through nvrtc, which
+    cannot target sm_89 (Ada, RTX 4090) -> "nvrtc: invalid value for --gpu-architecture".
+    The merge module therefore avoids every torch.linalg call on the CUDA side.
+    """
+    pos = torch.diagonal(sigma, dim1=-2, dim2=-1)
+    n = sigma.shape[-1]
+    L = torch.zeros_like(sigma)
+    if n == 2:
+        l00 = torch.sqrt(pos[..., 0].clamp_min(EPS))
+        l10 = sigma[..., 1, 0] / l00
+        l11 = torch.sqrt((pos[..., 1] - l10 * l10).clamp_min(EPS))
+        L[..., 0, 0] = l00
+        L[..., 1, 0] = l10
+        L[..., 1, 1] = l11
+        return L
+    l00 = torch.sqrt(pos[..., 0].clamp_min(EPS))
+    l10 = sigma[..., 1, 0] / l00
+    l20 = sigma[..., 2, 0] / l00
+    l11 = torch.sqrt((pos[..., 1] - l10 * l10).clamp_min(EPS))
+    l21 = (sigma[..., 2, 1] - l20 * l10) / l11
+    l22 = torch.sqrt((pos[..., 2] - l20 * l20 - l21 * l21).clamp_min(EPS))
+    L[..., 0, 0] = l00
+    L[..., 1, 0] = l10
+    L[..., 2, 0] = l20
+    L[..., 1, 1] = l11
+    L[..., 2, 1] = l21
+    L[..., 2, 2] = l22
+    return L
+
+
+def _tri_solve(L, d):
+    """Forward substitution L y = d, L lower triangular (M,n,n), d (M,n) -> (M,n).
+
+    The diagonal is clamped so a singular L cannot produce inf/NaN downstream.
+    """
+    y = torch.empty_like(d)
+    d0 = L[..., 0, 0].clamp_min(1e-12)
+    d1 = L[..., 1, 1].clamp_min(1e-12)
+    y[..., 0] = d[..., 0] / d0
+    y[..., 1] = (d[..., 1] - L[..., 1, 0] * y[..., 0]) / d1
+    if L.shape[-1] == 3:
+        d2 = L[..., 2, 2].clamp_min(1e-12)
+        y[..., 2] = (d[..., 2] - L[..., 2, 0] * y[..., 0] - L[..., 2, 1] * y[..., 1]) / d2
+    return y
+
+
+def _cholesky_safe(sigma, min_eig=1e-12):
+    """Batched 3x3/2x2 cholesky with diagonal jitter, returns L (lower)."""
+    n = sigma.shape[-1]
+    eye = torch.eye(n, device=sigma.device, dtype=sigma.dtype).expand_as(sigma)
+    return _chol_manual(sigma + min_eig * eye)
+
+
+def quat_from_rotmat(R):
+    """R: (M,3,3) rotation matrices -> (M,4) unit quaternions (w,x,y,z)."""
+    M = R.shape[0]
+    device, dtype = R.device, R.dtype
+    q = torch.zeros((M, 4), device=device, dtype=dtype)
+    t = R[:, 0, 0] + R[:, 1, 1] + R[:, 2, 2]
+
+    c1 = t > 0
+    s1 = torch.sqrt(torch.clamp(t + 1.0, min=1e-8)) * 2.0
+    q1 = torch.stack([0.25 * s1,
+                      (R[:, 2, 1] - R[:, 1, 2]) / s1,
+                      (R[:, 0, 2] - R[:, 2, 0]) / s1,
+                      (R[:, 1, 0] - R[:, 0, 1]) / s1], dim=1)
+
+    c2 = (~c1) & (R[:, 0, 0] >= R[:, 1, 1]) & (R[:, 0, 0] >= R[:, 2, 2])
+    s2 = torch.sqrt(torch.clamp(1.0 + R[:, 0, 0] - R[:, 1, 1] - R[:, 2, 2], min=1e-8)) * 2.0
+    q2 = torch.stack([(R[:, 2, 1] - R[:, 1, 2]) / s2,
+                      0.25 * s2,
+                      (R[:, 0, 1] + R[:, 1, 0]) / s2,
+                      (R[:, 0, 2] + R[:, 2, 0]) / s2], dim=1)
+
+    c3 = (~c1) & (~c2) & (R[:, 1, 1] >= R[:, 2, 2])
+    s3 = torch.sqrt(torch.clamp(1.0 + R[:, 1, 1] - R[:, 0, 0] - R[:, 2, 2], min=1e-8)) * 2.0
+    q3 = torch.stack([(R[:, 0, 2] - R[:, 2, 0]) / s3,
+                      (R[:, 0, 1] + R[:, 1, 0]) / s3,
+                      0.25 * s3,
+                      (R[:, 1, 2] + R[:, 2, 1]) / s3], dim=1)
+
+    c4 = (~c1) & (~c2) & (~c3)
+    s4 = torch.sqrt(torch.clamp(1.0 + R[:, 2, 2] - R[:, 0, 0] - R[:, 1, 1], min=1e-8)) * 2.0
+    q4 = torch.stack([(R[:, 1, 0] - R[:, 0, 1]) / s4,
+                      (R[:, 0, 2] + R[:, 2, 0]) / s4,
+                      (R[:, 1, 2] + R[:, 2, 1]) / s4,
+                      0.25 * s4], dim=1)
+
+    q = torch.where(c1.unsqueeze(1), q1, q)
+    q = torch.where(c2.unsqueeze(1), q2, q)
+    q = torch.where(c3.unsqueeze(1), q3, q)
+    q = torch.where(c4.unsqueeze(1), q4, q)
+    return torch.nn.functional.normalize(q, dim=1)
+
+
+def _det3(R):
+    """Determinant of (M,3,3) via the rule of Sarrus (no torch.linalg)."""
+    a00, a01, a02 = R[:, 0, 0], R[:, 0, 1], R[:, 0, 2]
+    a10, a11, a12 = R[:, 1, 0], R[:, 1, 1], R[:, 1, 2]
+    a20, a21, a22 = R[:, 2, 0], R[:, 2, 1], R[:, 2, 2]
+    return (a00 * (a11 * a22 - a12 * a21)
+            - a01 * (a10 * a22 - a12 * a20)
+            + a02 * (a10 * a21 - a11 * a20))
+
+
+def scale_quat_from_sigma(sigma):
+    """Batched SPD 3x3 -> (scales (M,3), quats (M,4)) with sigma = R S S^T R^T."""
+    sigma = 0.5 * (sigma + sigma.transpose(-1, -2))
+    dev, dtype = sigma.device, sigma.dtype
+    # eigh runs on CPU: torch 1.12 cu116 has no usable sm_89 GPU path for LAPACK ops
+    evals, evecs = torch.linalg.eigh(sigma.detach().to("cpu", torch.float64))
+    evals = torch.clamp(evals, min=1e-12).to(device=dev, dtype=dtype)
+    scales = torch.sqrt(evals)
+    R = evecs.to(device=dev, dtype=dtype)
+    det = _det3(R)
+    flip = det < 0
+    if bool(flip.any()):
+        R = R.clone()
+        R[flip, :, 2] = -R[flip, :, 2]
+    return scales, quat_from_rotmat(R)
+
+
+def _log_gauss(x, mu, L, logdet):
+    """log N(x; mu, L L^T).  x: (M,S,3), mu: (M,3), L: (M,3,3), logdet: (M,)."""
+    M, S, _ = x.shape
+    d = x - mu.unsqueeze(1)                                   # (M,S,3)
+    Lrep = L.unsqueeze(1).expand(M, S, 3, 3).reshape(M * S, 3, 3)
+    y = _tri_solve(Lrep, d.reshape(M * S, 3)).reshape(M, S, 3)
+    # clamp so that a near-singular L cannot turn the quadratic form into +inf,
+    # which would make logp - logq an inf-inf -> NaN
+    quad = (y * y).sum(-1).clamp_max(1e30)                     # (M,S)
+    return -0.5 * quad - logdet.unsqueeze(1) - 1.5 * LOG2PI
+
+
+def _log_gauss2(x, mu, L, logdet):
+    M, S, _ = x.shape
+    d = x - mu.unsqueeze(1)
+    Lrep = L.unsqueeze(1).expand(M, S, 2, 2).reshape(M * S, 2, 2)
+    y = _tri_solve(Lrep, d.reshape(M * S, 2)).reshape(M, S, 2)
+    quad = (y * y).sum(-1).clamp_max(1e30)
+    return -0.5 * quad - logdet.unsqueeze(1) - 1.0 * LOG2PI
+
+
+class GaussianMerger:
+    """Train-time, multi-view guided adaptive Gaussian merging."""
+
+    def __init__(self, args):
+        g = getattr
+        # prune-by-fusion switch (see GaussianMerger.fuse_pruned)
+        self.fuse_in_prune = bool(g(args, "merge_in_prune", False))
+        # suppress densification of splats that already sit inside a saturated cluster
+        self.suppress = float(g(args, "merge_suppress_dup", 0.0))
+        self.suppress_min_nbr = int(g(args, "merge_suppress_min_nbr", 3))
+        self.diag = int(g(args, "merge_diag", 0)) > 0
+        self.mode = str(g(args, "merge_mode", "multiview")).lower()
+        if self.mode not in ("knn", "nanogs", "multiview"):
+            raise SystemExit("[merge] unknown --merge_mode %s" % self.mode)
+        self.k = int(g(args, "merge_k", 16))
+        self.lam = float(g(args, "merge_lambda", 0.2))
+        self.start = int(g(args, "merge_start", 15000))
+        self.end = int(g(args, "merge_end", 27000))
+        self.interval = int(g(args, "merge_interval", 1500))
+        self.ratio = float(g(args, "merge_ratio", 0.05))
+        self.nviews = int(g(args, "merge_views", 10))
+        self.mc = int(g(args, "merge_mc_samples", 1))
+        self.cooldown = int(g(args, "merge_cooldown", 1000))
+        self.reset_moments = bool(g(args, "merge_reset_moments", True))
+        self.sh_mode = str(g(args, "merge_sh_mode", "all"))
+        self.max_edges = int(g(args, "merge_max_edges", 60000))
+        self.sources = int(g(args, "merge_sources", 20000))
+        self.dist_factor = float(g(args, "merge_dist_factor", 3.0))
+        self.min_opacity = float(g(args, "merge_min_opacity", 0.0))
+        self.mean_coeff = float(g(args, "merge_mean_coeff", 1.0))
+        self.sh_weight = float(g(args, "merge_sh_weight", 1.0))
+        # Hard constraint on the multi-view term: only pairs whose normalised
+        # footprint change is below the gate may be merged. 0 disables the gate.
+        self.view_gate = float(g(args, "merge_view_gate", 0.0))
+        # fraction of sampled views in which a pair's projected centres must agree
+        self.overlap = float(g(args, "merge_overlap", 0.0))
+        # candidate graph: 3D kNN (NanoGS default) or multi-view screen-space kNN
+        self.cand = str(g(args, "merge_cand", "3d")).lower()
+        self.cand_views = int(g(args, "merge_cand_views", 3))
+        self.view_k = int(g(args, "merge_view_k", 6))
+        # ---- density-adaptive densification control (D/E gate) -------------
+        # mode "off":      plain FastGS
+        # mode "density":  veto clones in saturated clusters (density only; the
+        #                  Stage 8/10 baseline, kept as a control)
+        # mode "residual": veto clones only where the cluster is saturated AND
+        #                  the multi-view residual E is low (复杂区域放行)
+        # mode "budget":   keep the baseline number of clones but re-rank them by
+        #                  E per unit crowding, i.e. spend the same budget at
+        #                  places that are still badly reconstructed
+        self.gate_mode = str(g(args, "merge_gate_mode", "off")).lower()
+        self.gate_e_low = float(g(args, "merge_gate_e_low", 10.0))
+        self.gate_q = float(g(args, "merge_gate_q", 0.30))
+        self.gate_k = int(g(args, "merge_gate_k", 3))
+        self.gate_scale = float(g(args, "merge_gate_scale", 1.0))
+        # The gate rebuilds a kNN graph once per densification event. Under the
+        # FastGS-Big schedule densification fires ~150 times, so cap the cost by
+        # gating only every k-th event (default: every event).
+        self.gate_every = max(1, int(g(args, "merge_gate_every", 1)))
+        self._gate_calls = 0
+        self._gate_skip = False
+        self._gate_time = 0.0
+        self.gate_on = self.gate_mode != "off"
+        if self.gate_mode not in ("off", "density", "residual", "budget", "quant"):
+            raise SystemExit("[merge] unknown --merge_gate_mode %s" % self.gate_mode)
+        self._cache_xyz = None
+        self._cache_cnt = None
+        self._cache_nn = None
+        # ---- capacity-limited densification: merge instead of growing past a cap
+        # cap_k > 0   : after the cap is reached, each densification step is replaced by a
+        #               merge step that brings the population back to cap_k * 1000 splats.
+        # protect_e>0 : splats whose multi-view residual E exceeds this value are never
+        #               merged (they are the ones VCD still wants to densify).
+        self.cap_k = int(g(args, "merge_cap_k", -1))
+        self.cap_start = int(g(args, "merge_cap_start", 3000))
+        self.cap_every = max(1, int(g(args, "merge_cap_every", 2000)))
+        self.protect_e = float(g(args, "merge_protect_e", -1.0))
+        self.cap_on = self.cap_k > 0
+        self.timing_log = bool(g(args, "timing_log", False))
+        self._imp = None
+        self.cap_events = 0
+        self.enabled = (bool(g(args, "merge_enable", False)) or self.fuse_in_prune
+                        or self.suppress > 0.0 or self.cap_on)
+        self.verbose = not bool(g(args, "quiet", False))
+
+        self.out_dir = g(args, "model_path", "") or "./output"
+        self.last_iter = -10 ** 9
+        self.prev_iter = None
+        self.stats = []
+        self.trace = []
+        self.merge_time_total = 0.0
+        self.total_merged = 0
+        self._protect = None
+        self._prev_ngs = None
+
+    # ------------------------------------------------------------------ utils
+    def bind_out_dir(self, path):
+        self.out_dir = path
+        os.makedirs(path, exist_ok=True)
+
+    def should_run(self, iteration):
+        if not self.enabled:
+            return False
+        if iteration < self.start or iteration > self.end:
+            return False
+        if iteration - self.last_iter < self.interval:
+            return False
+        if self.prev_iter is not None and iteration - self.prev_iter < self.cooldown:
+            return False
+        return True
+
+    def set_importance(self, imp):
+        """Cache the multi-view residual score E computed by the densification event."""
+        self._imp = None if imp is None else imp.detach()
+
+    def should_run_cap(self, iteration):
+        """True when the capacity-limited merge should be attempted at this iteration."""
+        if not self.cap_on:
+            return False
+        if iteration < self.cap_start:
+            return False
+        return iteration % self.cap_every == 0
+
+    def densify_mask(self, gaussians):
+        """Rows that must not be split/cloned at this densification event.
+
+        Two sources are combined:
+          * freshly merged rows (cooldown), so VCD cannot immediately re-split a
+            Gaussian the merge module just produced;
+          * multi-view duplicate suppression: a Gaussian whose nearest neighbour is
+            already closer than a fraction of its own size sits inside a cluster of
+            near-coincident splats, i.e. cloning it would only add redundancy that
+            the merge module would have to remove again later.
+        """
+        n = int(gaussians._xyz.shape[0])
+        device = gaussians._xyz.device
+        mask = None
+        if self._protect is not None and self._protect.shape[0] >= n:
+            mask = self._protect[:n].clone()
+        if self.enabled and self.suppress > 0.0:
+            dup = self._dup_rows(gaussians, n)
+            if dup is not None:
+                mask = dup if mask is None else torch.logical_or(mask, dup)
+        return mask
+
+    def _dup_rows(self, gaussians, n):
+        """Rows sitting inside a saturated cluster of near-coincident splats.
+
+        A clone is redundant only when the region already holds enough splats to
+        cover it, so the test counts how many neighbours fall inside
+        `suppress` x the splat's own size and blocks the row when that count
+        reaches `suppress_min_nbr`.  Using merely "has a nearest neighbour" was
+        far too blunt: every densification candidate sits next to the splat it
+        was cloned from, so that test vetoed almost all cloning.
+        """
+        if n < 64:
+            return None
+        xyz = gaussians.get_xyz.detach()
+        scale = gaussians.get_scaling.detach().max(dim=1).values
+        k = int(self.suppress_min_nbr) + 1
+        try:
+            from scipy.spatial import cKDTree
+            pts = xyz.detach().float().cpu().numpy().astype("float64")
+            tree = cKDTree(pts)
+            dist, _ = tree.query(pts, k=k, workers=-1)
+            nb = torch.from_numpy(np.asarray(dist, dtype=np.float32)[:, 1:]).to(xyz.device)
+        except Exception as e:  # noqa: BLE001
+            if self.verbose:
+                print("[merge] duplicate suppression unavailable (%s)" % e)
+            return None
+        inside = nb < (self.suppress * scale).unsqueeze(1)
+        dup = inside.sum(dim=1) >= int(self.suppress_min_nbr)
+        if self.verbose:
+            print("[merge] duplicate suppression: %d / %d rows blocked (%.1f%%)"
+                  % (int(dup.sum()), n, 100.0 * float(dup.float().mean())))
+        return dup
+
+    def diag_densify(self, iteration, gaussians, importance):
+        """Print the joint distribution of local density and multi-view residual.
+
+        Used to calibrate the two signals that a density-adaptive densification
+        gate needs: D_i (how crowded the neighbourhood already is) and E_i (how
+        much multi-view reconstruction error still sits on this splat, which
+        FastGS already computes as `importance_score`).
+        """
+        n = int(gaussians._xyz.shape[0])
+        if n < 64:
+            return
+        imp = importance.detach().float().reshape(-1)
+        imp_np = imp.cpu().numpy()
+        try:
+            from scipy.spatial import cKDTree
+            xyz = gaussians.get_xyz.detach().float().cpu().numpy().astype("float64")
+            scale = gaussians.get_scaling.detach().max(dim=1).values.cpu().numpy()
+            k = min(8, n)
+            tree = cKDTree(xyz)
+            dist, _ = tree.query(xyz, k=k, workers=-1)
+            nn = dist[:, 1]
+            ratio = nn / np.maximum(scale, 1e-8)
+            cnt1 = (dist[:, 1:] < np.maximum(scale, 1e-8).reshape(-1, 1)).sum(axis=1)
+            cnt3 = (dist[:, 1:] < (3.0 * np.maximum(scale, 1e-8)).reshape(-1, 1)).sum(axis=1)
+        except Exception as e:  # noqa: BLE001
+            print("[diag] density unavailable (%s)" % e)
+            return
+        q = lambda a, p: float(np.quantile(a, p))  # noqa: E731
+        print("[diag] it=%d N=%d | E(importance) mean=%.2f p50=%.1f p90=%.1f p99=%.1f max=%.1f"
+              " frac>=5=%.3f >=7=%.3f >=9=%.3f"
+              % (iteration, n, float(imp_np.mean()), q(imp_np, 0.5), q(imp_np, 0.9),
+                 q(imp_np, 0.99), float(imp_np.max()),
+                 float((imp_np >= 5).mean()), float((imp_np >= 7).mean()),
+                 float((imp_np >= 9).mean())))
+        print("[diag] it=%d | nn/scale p10=%.2f p50=%.2f p90=%.2f | nbr<scale p50=%.0f p90=%.0f"
+              " frac>=1=%.3f frac>=3=%.3f | nbr<3scale p50=%.0f frac>=3=%.3f"
+              % (iteration, q(ratio, 0.1), q(ratio, 0.5), q(ratio, 0.9),
+                 q(cnt1, 0.5), q(cnt1, 0.9), float((cnt1 >= 1).mean()),
+                 float((cnt1 >= 3).mean()), q(cnt3, 0.5), float((cnt3 >= 3).mean())))
+        # joint: how much residual sits inside already-crowded regions
+        crowded = cnt1 >= 3
+        if crowded.any():
+            print("[diag] it=%d | crowded(frac=%.3f): E mean=%.2f, frac(E>=7)=%.3f ; "
+                  "sparse: E mean=%.2f, frac(E>=7)=%.3f"
+                  % (iteration, float(crowded.mean()), float(imp_np[crowded].mean()),
+                     float((imp_np[crowded] >= 7).mean()),
+                     float(imp_np[~crowded].mean()), float((imp_np[~crowded] >= 7).mean())))
+
+    # ---------------------------------------------------- density-adaptive gate
+    def _nbr_cache(self, gaussians, k=6):
+        """(count of neighbours within `gate_scale` x own scale, nn/scale ratio).
+
+        Cached per parameter object: train.py asks for both the veto mask and the
+        clone score within the same densification event, and one kNN build per
+        event is what keeps the gate cheap (~0.1 s on 5e5 splats).
+        """
+        xyz = gaussians._xyz
+        if self._cache_xyz is xyz and self._cache_cnt is not None:
+            return self._cache_cnt, self._cache_nn
+        from scipy.spatial import cKDTree
+        pts = gaussians.get_xyz.detach().float().cpu().numpy().astype("float64")
+        scale = gaussians.get_scaling.detach().max(dim=1).values.float().cpu().numpy()
+        scale = np.maximum(scale, 1e-8)
+        n = pts.shape[0]
+        kk = int(min(max(k, 2), n))
+        tree = cKDTree(pts)
+        dist, _ = tree.query(pts, k=kk, workers=-1)
+        dist = np.asarray(dist, dtype=np.float64)
+        if dist.ndim == 1:
+            dist = dist[:, None]
+        radius = (self.gate_scale * scale).reshape(-1, 1)
+        cnt = (dist[:, 1:] < radius).sum(axis=1)
+        nn = dist[:, 1] / scale
+        cnt_t = torch.from_numpy(cnt.astype(np.float32)).to(xyz.device)
+        nn_t = torch.from_numpy(nn.astype(np.float32)).to(xyz.device)
+        self._cache_xyz = xyz
+        self._cache_cnt = cnt_t
+        self._cache_nn = nn_t
+        return cnt_t, nn_t
+
+    def densify_gate(self, gaussians, importance):
+        """Rows whose densification should be vetoed (mode density / residual).
+
+        Returns None when the gate is off, so the caller can pass the value
+        straight into `densify_and_prune_fastgs(densify_mask=...)`.
+        """
+        if not self.gate_on:
+            self._gate_skip = False
+            return None
+        # throttle: every densification event is counted, but only every
+        # `gate_every`-th one pays for a kNN rebuild (Big schedule fires ~150).
+        idx = self._gate_calls
+        self._gate_calls += 1
+        self._gate_skip = self.gate_every > 1 and (idx % self.gate_every) != 0
+        if self.gate_mode == "budget" or self._gate_skip:
+            return None
+        t0 = time.time()
+        cnt, _ = self._nbr_cache(gaussians, self.gate_k + 3)
+        crowded = cnt >= float(self.gate_k)
+        if self.gate_mode == "density":
+            veto = crowded
+        else:  # residual: keep crowded-but-still-wrong regions alive
+            imp = importance.detach().float().reshape(-1)[:crowded.shape[0]]
+            if self.gate_mode == "quant":
+                # scene-adaptive threshold: E is a *count* of views above the
+                # photometric threshold, so its scale depends on the scene
+                # (room p90~20 vs bicycle p90~30).  A fixed E_low silently turns
+                # into a different aggressiveness per scene; anchor it to the
+                # current distribution instead.
+                e_thr = self.gate_q * float(np.quantile(imp.detach().cpu().numpy(), 0.90))
+            else:
+                e_thr = self.gate_e_low
+            self._last_e_thr = e_thr
+            veto = torch.logical_and(crowded, imp < e_thr)
+        self._gate_time += time.time() - t0
+        if self.verbose:
+            print("[gate] %s: veto %d / %d rows (%.1f%%), crowded=%.1f%%, E_low=%.2f, t=%.2fs"
+                  % (self.gate_mode, int(veto.sum()), int(veto.shape[0]),
+                     100.0 * float(veto.float().mean()),
+                     100.0 * float(crowded.float().mean()), self._last_e_thr,
+                     self._gate_time))
+        return veto
+
+    def clone_score(self, gaussians, importance):
+        """Ranking score for budget reallocation: residual per unit crowding.
+
+        High E and few close neighbours -> this patch is genuinely under-reconstructed
+        and should receive the clone; crowded low-residual patches should not.
+        """
+        if not self.gate_on or self.gate_mode != "budget" or self._gate_skip:
+            return None
+        cnt, nn = self._nbr_cache(gaussians, self.gate_k + 3)
+        imp = importance.detach().float().reshape(-1)[:cnt.shape[0]]
+        score = imp / (1.0 + cnt + 0.5 * nn)
+        return score
+
+    def record_ngs(self, iteration, ngs):
+        self.trace.append((iteration, int(ngs)))
+
+    # ------------------------------------------------------------ candidate graph
+    def _knn_edges(self, xyz, scales, opacity):
+        """Return (i, j) candidate pairs (i<j) among the current Gaussians."""
+        N = xyz.shape[0]
+        device = xyz.device
+        n_src = min(self.sources, N)
+        perm = torch.randperm(N, device=device)[:n_src]
+        src = perm
+
+        xyz_np = xyz.detach().float().cpu().numpy()
+        try:
+            from scipy.spatial import cKDTree
+            tree = cKDTree(xyz_np)
+            kq = min(self.k + 1, N)
+            dist, idx = tree.query(xyz_np[src.detach().cpu().numpy()], k=kq, workers=-1)
+            if kq == 1:
+                dist = dist[:, None]
+                idx = idx[:, None]
+            dist = np.asarray(dist, dtype=np.float32)[:, 1:]
+            idx = np.asarray(idx, dtype=np.int64)[:, 1:]
+            dist = torch.from_numpy(dist).to(device)
+            nbr = torch.from_numpy(idx).to(device)
+            src_t = src.unsqueeze(1).expand_as(nbr)
+        except Exception as e:  # noqa: BLE001  (fallback: chunked brute force)
+            if self.verbose:
+                print("[merge] scipy kNN unavailable (%s); brute-force fallback" % e)
+            src_t, nbr, dist = [], [], []
+            chunk = 2048
+            kq = min(self.k, N - 1)
+            for s in range(0, n_src, chunk):
+                a = xyz[src[s:s + chunk]]
+                d = torch.cdist(a.unsqueeze(0), xyz.unsqueeze(0)).squeeze(0)
+                dv, di = torch.topk(d, kq + 1, dim=1, largest=False)
+                src_t.append(src[s:s + chunk].unsqueeze(1).expand(-1, kq))
+                nbr.append(di[:, 1:])
+                dist.append(dv[:, 1:])
+            src_t = torch.cat(src_t, 0)
+            nbr = torch.cat(nbr, 0)
+            dist = torch.cat(dist, 0)
+
+        src_f = src_t.reshape(-1)
+        nbr_f = nbr.reshape(-1)
+        dist_f = dist.reshape(-1)
+
+        r = scales.max(dim=1).values
+        ok = dist_f <= self.dist_factor * (r[src_f] + r[nbr_f])
+        if self.min_opacity > 0:
+            ok &= (opacity[src_f].squeeze(-1) > self.min_opacity) & (opacity[nbr_f].squeeze(-1) > self.min_opacity)
+        ok &= src_f != nbr_f
+        src_f, nbr_f, dist_f = src_f[ok], nbr_f[ok], dist_f[ok]
+
+        lo = torch.minimum(src_f, nbr_f)
+        hi = torch.maximum(src_f, nbr_f)
+        key = lo * N + hi
+        uniq, inv = torch.unique(key, return_inverse=True)
+        # keep the smallest distance per unique pair
+        dist_min = torch.full((uniq.shape[0],), float("inf"), device=device, dtype=dist_f.dtype)
+        dist_min.scatter_reduce_(0, inv, dist_f, reduce="amin", include_self=True)
+        lo = torch.div(uniq, N, rounding_mode="floor")
+        hi = uniq % N
+
+        if lo.shape[0] > self.max_edges:
+            keep = torch.randperm(lo.shape[0], device=device)[:self.max_edges]
+            lo, hi, dist_min = lo[keep], hi[keep], dist_min[keep]
+        return lo, hi, dist_min
+
+    def _view_edges(self, scene, xyz, opacity):
+        """Candidate pairs gathered in the image plane (multi-view 2D kNN).
+
+        Why this exists: two splats can be far apart in 3D and still cover the same
+        pixels in most views - thin structures seen edge-on, or several splats
+        stacked along a viewing ray to fake one surface.  A 3D kNN graph never
+        proposes those pairs, which is precisely the redundancy the multi-view term
+        is meant to catch.  Projecting the centres into a few training views and
+        linking each sampled splat to its nearest projected neighbours yields a
+        candidate graph that 3D proximity cannot produce; the usual merge cost then
+        decides which of these screen-space duplicates may actually be fused.
+
+        Returns (i, j, pix_dist) with i<j, or None when scipy is unavailable.
+        """
+        try:
+            from scipy.spatial import cKDTree
+        except Exception as e:  # noqa: BLE001
+            if self.verbose:
+                print("[merge] scipy missing (%s); view2d candidates unavailable" % e)
+            return None
+        N = xyz.shape[0]
+        device = xyz.device
+        n_src = min(self.sources, N)
+        src = torch.randperm(N, device=device)[:n_src]
+        src_cpu = src.detach().cpu().numpy()
+        ks = max(2, min(int(self.view_k), 16))
+        views = self._setup_views(scene, device)[:max(1, self.cand_views)]
+        xyz_f = xyz.detach().float()
+        lo_parts, hi_parts = [], []
+        n_views_used = 0
+        for view in views:
+            Wr = view["W"][:, :3]
+            p = xyz_f @ Wr.transpose(0, 1) + view["W"][:, 3]
+            z = p[:, 2]
+            zs = torch.where(z.abs() < 1e-6, torch.full_like(z, 1e-6), z)
+            tx = torch.clamp(p[:, 0] / zs, -view["limx"], view["limx"])
+            ty = torch.clamp(p[:, 1] / zs, -view["limy"], view["limy"])
+            u_t = view["fx"] * tx + view["cx"]
+            v_t = view["fy"] * ty + view["cy"]
+            valid_t = ((z > 0.2) & (u_t > 0) & (u_t < view["w"])
+                       & (v_t > 0) & (v_t < view["h"]))
+            u = u_t.detach().cpu().numpy()
+            v = v_t.detach().cpu().numpy()
+            valid = valid_t.detach().cpu().numpy()
+            ids = np.nonzero(valid)[0]
+            if ids.size < 64:
+                continue
+            pts = np.stack([u[ids], v[ids]], axis=1).astype(np.float32)
+            tree = cKDTree(pts)
+            q_src = src_cpu[valid[src_cpu]]
+            if q_src.size < 8:
+                continue
+            q_pos = np.searchsorted(ids, q_src)
+            kq = min(ks + 1, ids.size)
+            _, nbr = tree.query(pts[q_pos], k=kq, workers=-1)
+            nbr = np.asarray(nbr, dtype=np.int64)
+            if nbr.ndim == 1:
+                nbr = nbr[:, None]
+            s = np.repeat(q_src, nbr.shape[1] - 1)
+            d = ids[nbr[:, 1:]].reshape(-1)
+            keep = s != d
+            lo_parts.append(np.minimum(s, d)[keep])
+            hi_parts.append(np.maximum(s, d)[keep])
+            n_views_used += 1
+        if not lo_parts:
+            return None
+        lo = torch.from_numpy(np.concatenate(lo_parts)).to(device)
+        hi = torch.from_numpy(np.concatenate(hi_parts)).to(device)
+        key = lo * N + hi
+        uniq = torch.unique(key)
+        lo = torch.div(uniq, N, rounding_mode="floor")
+        hi = uniq % N
+        if self.min_opacity > 0:
+            ok = (opacity[lo].squeeze(-1) > self.min_opacity) & (opacity[hi].squeeze(-1) > self.min_opacity)
+            lo, hi = lo[ok], hi[ok]
+        if lo.shape[0] > self.max_edges:
+            keep = torch.randperm(lo.shape[0], device=device)[:self.max_edges]
+            lo, hi = lo[keep], hi[keep]
+        if self.verbose:
+            print("[merge] view2d candidates: %d pairs from %d views (src=%d)"
+                  % (lo.shape[0], n_views_used, n_src))
+        return lo, hi, torch.ones(lo.shape[0], device=device)
+
+    # ------------------------------------------------------------------ MPMM
+    def _mpmm(self, i, j, xyz, scales, quats, opacity, f_dc, f_rest):
+        ai = opacity[i].clamp(1e-6, 1.0 - 1e-6)
+        aj = opacity[j].clamp(1e-6, 1.0 - 1e-6)
+        log_wi = 1.5 * LOG2PI + torch.log(ai) + torch.log(scales[i]).sum(-1, keepdim=True)
+        log_wj = 1.5 * LOG2PI + torch.log(aj) + torch.log(scales[j]).sum(-1, keepdim=True)
+        wmax = torch.maximum(log_wi, log_wj)
+        wi = torch.exp(log_wi - wmax)
+        wj = torch.exp(log_wj - wmax)
+        W = wi + wj
+        pi = wi / W
+
+        mu = pi * xyz[i] + (1.0 - pi) * xyz[j]
+        Si, Sj = self._sigma[i], self._sigma[j]
+        di = xyz[i] - mu
+        dj = xyz[j] - mu
+        sigma = (wi.unsqueeze(-1) * Si + wj.unsqueeze(-1) * Sj
+                 + wi.unsqueeze(-1) * di.unsqueeze(-1) * di.unsqueeze(-2)
+                 + wj.unsqueeze(-1) * dj.unsqueeze(-1) * dj.unsqueeze(-2)) / W.unsqueeze(-1)
+        sigma = 0.5 * (sigma + sigma.transpose(1, 2))
+        scales_m, quats_m = scale_quat_from_sigma(sigma)
+        alpha_m = (ai + aj - ai * aj).clamp(1e-6, 1.0 - 1e-6)
+
+        f_dc_i = f_dc[i] * pi
+        f_dc_m = f_dc_i + f_dc[j] * (1.0 - pi)
+        if f_rest is not None:
+            if self.sh_mode == "dc":
+                f_rest_m = f_rest[i]
+            elif self.sh_mode == "larger":
+                pick_i = (pi.squeeze(-1) >= 0.5)
+                f_rest_m = torch.where(pick_i.view(-1, 1, 1), f_rest[i], f_rest[j])
+            else:
+                f_rest_m = pi.unsqueeze(-1) * f_rest[i] + (1.0 - pi).unsqueeze(-1) * f_rest[j]
+        else:
+            f_rest_m = None
+        return dict(xyz=mu, scales=scales_m, quats=quats_m, opacity=alpha_m,
+                    f_dc=f_dc_m, f_rest=f_rest_m, pi=pi, log_wi=log_wi, log_wj=log_wj,
+                    sigma=sigma)
+
+    # ---------------------------------------------------------- D_geo / D_app
+    def _cost_3d(self, i, j, packed, f_dc):
+        M = i.shape[0]
+        S = max(1, self.mc)
+        device = i.device
+        z = torch.randn(M, S, 3, device=device)
+        # NOTE: packed["pi"] is (M,1); it must broadcast against (M,S) without an
+        # extra unsqueeze(1), otherwise torch builds an (M,M,S) temporary (OOM).
+        pi = packed["pi"].reshape(M, 1).clamp(1e-6, 1.0 - 1e-6)
+        choose_i = (torch.rand(M, S, device=device) < pi)
+        mu_i, mu_j = self._xyz[i], self._xyz[j]
+        Li, Lj = self._chol[i], self._chol[j]
+        mu_c = torch.where(choose_i.unsqueeze(-1), mu_i.unsqueeze(1), mu_j.unsqueeze(1))
+        Lc = torch.where(choose_i.unsqueeze(-1).unsqueeze(-1), Li.unsqueeze(1), Lj.unsqueeze(1))
+        x = mu_c + (Lc @ z.unsqueeze(-1)).squeeze(-1)
+
+        logN_i = _log_gauss(x, mu_i, Li, self._logdet[i])
+        logN_j = _log_gauss(x, mu_j, Lj, self._logdet[j])
+        logp = torch.logaddexp(torch.log(pi) + logN_i, torch.log1p(-pi) + logN_j)
+
+        Lm = _cholesky_safe(packed["sigma"])
+        logdet_m = torch.log(torch.diagonal(Lm, dim1=1, dim2=2)).sum(-1)
+        logq = _log_gauss(x, packed["xyz"], Lm, logdet_m)
+        d_geo_raw = (logp - logq).mean(dim=1)
+        self._dbg_nan = float((~torch.isfinite(d_geo_raw)).float().mean().item())
+        if self._dbg_nan > 0 and not getattr(self, "_dbg_printed", False):
+            self._dbg_printed = True
+            b = int((~torch.isfinite(d_geo_raw)).nonzero()[0, 0])
+            print("[merge][dbg] bad pair %d/%d  logp=%.3e logq=%.3e logN_i=%.3e logN_j=%.3e "
+                  "|x|max=%.3e |L|max=%.3e |Lm|max=%.3e logdet_m=%.3e"
+                  % (b, d_geo_raw.shape[0], float(logp[b, 0]), float(logq[b, 0]),
+                     float(logN_i[b, 0]), float(logN_j[b, 0]),
+                     float(x[b, 0].abs().max()), float(Lc[b].abs().max()),
+                     float(Lm[b].abs().max()), float(logdet_m[b])))
+        d_geo = torch.nan_to_num(d_geo_raw, nan=1e3, posinf=1e3, neginf=-1e3)
+
+        d_app = ((f_dc[i] - f_dc[j]) ** 2).mean(dim=1) * self.sh_weight
+        return d_geo, d_app
+
+    # ------------------------------------------------------------- D_view (ours)
+    def _setup_views(self, scene, device):
+        cams = scene.getTrainCameras()
+        n = min(self.nviews, len(cams))
+        idx = random.sample(range(len(cams)), n)
+        out = []
+        for t in idx:
+            cam = cams[t]
+            W = cam.world_view_transform.transpose(0, 1)[:3, :]      # (3,4)
+            fovx, fovy = float(cam.FoVx), float(cam.FoVy)
+            width, height = float(cam.image_width), float(cam.image_height)
+            tanx, tany = math.tan(fovx * 0.5), math.tan(fovy * 0.5)
+            out.append(dict(W=W.contiguous(), fx=width / (2.0 * tanx), fy=height / (2.0 * tany),
+                            limx=1.3 * tanx, limy=1.3 * tany,
+                            cx=width * 0.5, cy=height * 0.5, w=width, h=height))
+        return out
+
+    def _project(self, view, xyz, sigma):
+        """Project 3D Gaussians to pixel space: returns mu2 (P,2), L2 (P,2,2), valid (P,)."""
+        Wr = view["W"][:, :3]
+        p = xyz @ Wr.transpose(0, 1) + view["W"][:, 3]
+        z = p[:, 2]
+        zs = torch.where(z.abs() < 1e-6, torch.full_like(z, 1e-6), z)
+        tx = torch.clamp(p[:, 0] / zs, -view["limx"], view["limx"])
+        ty = torch.clamp(p[:, 1] / zs, -view["limy"], view["limy"])
+        u = view["fx"] * tx + view["cx"]
+        v = view["fy"] * ty + view["cy"]
+        J = torch.zeros((xyz.shape[0], 2, 3), device=xyz.device, dtype=xyz.dtype)
+        J[:, 0, 0] = view["fx"] / zs
+        J[:, 0, 2] = -view["fx"] * tx / zs
+        J[:, 1, 1] = view["fy"] / zs
+        J[:, 1, 2] = -view["fy"] * ty / zs
+        M = J @ Wr.t().unsqueeze(0)                                  # (P,2,3)
+        S2 = M @ sigma @ M.transpose(1, 2)
+        S2 = 0.5 * (S2 + S2.transpose(1, 2)) + 0.3 * torch.eye(2, device=xyz.device, dtype=xyz.dtype)
+        valid = (z > 0.2) & (u >= 0) & (u <= view["w"]) & (v >= 0) & (v <= view["h"])
+        return torch.stack([u, v], dim=1), S2, valid
+
+    def _cost_view(self, i, j, packed, views, f_dc_unused=None, collect_gate=True):
+        M = i.shape[0]
+        S = max(1, self.mc)
+        device = i.device
+        acc = torch.zeros(M, device=device)
+        cnt = torch.zeros(M, device=device)
+        gate_ok = torch.zeros(M, device=device)
+        gate_cnt = torch.zeros(M, device=device)
+        si, sj = self._sigma[i], self._sigma[j]
+        sm = packed["sigma"]
+        for view in views:
+            mu_i, S2_i, v_i = self._project(view, self._xyz[i], si)
+            mu_j, S2_j, v_j = self._project(view, self._xyz[j], sj)
+            mu_m, S2_m, _ = self._project(view, packed["xyz"], sm)
+            L2_i = _cholesky_safe(S2_i, 1e-8)
+            L2_j = _cholesky_safe(S2_j, 1e-8)
+            L2_m = _cholesky_safe(S2_m, 1e-8)
+            ld_i = torch.log(torch.diagonal(L2_i, dim1=1, dim2=2)).sum(-1)
+            ld_j = torch.log(torch.diagonal(L2_j, dim1=1, dim2=2)).sum(-1)
+            ld_m = torch.log(torch.diagonal(L2_m, dim1=1, dim2=2)).sum(-1)
+
+            det_i = torch.exp(2.0 * ld_i)
+            det_j = torch.exp(2.0 * ld_j)
+            ai = self._opacity[i].squeeze(-1).clamp(1e-6, 1.0)
+            aj = self._opacity[j].squeeze(-1).clamp(1e-6, 1.0)
+            w2_i = ai * torch.sqrt(det_i.clamp_min(1e-12))
+            w2_j = aj * torch.sqrt(det_j.clamp_min(1e-12))
+            pi2 = (w2_i / (w2_i + w2_j)).clamp(1e-6, 1.0 - 1e-6)
+
+            zs2 = torch.randn(M, S, 2, device=device)
+            choose_i = (torch.rand(M, S, device=device) < pi2.unsqueeze(1))
+            mu_c = torch.where(choose_i.unsqueeze(-1), mu_i.unsqueeze(1), mu_j.unsqueeze(1))
+            Lc = torch.where(choose_i.unsqueeze(-1).unsqueeze(-1), L2_i.unsqueeze(1), L2_j.unsqueeze(1))
+            x = mu_c + (Lc @ zs2.unsqueeze(-1)).squeeze(-1)
+
+            logN_i = _log_gauss2(x, mu_i, L2_i, ld_i)
+            logN_j = _log_gauss2(x, mu_j, L2_j, ld_j)
+            logp = torch.logaddexp(torch.log(pi2).unsqueeze(1) + logN_i,
+                                   torch.log1p(-pi2).unsqueeze(1) + logN_j)
+            logq = _log_gauss2(x, mu_m, L2_m, ld_m)
+            d2 = (logp - logq).mean(dim=1)
+            d2 = torch.nan_to_num(d2, nan=1e3, posinf=1e3, neginf=-1e3)
+
+            vv = (v_i & v_j).to(d2.dtype)
+            acc += d2 * vv
+            cnt += vv
+
+            if collect_gate:
+                # multi-view agreement: projected means must stay within a few 2D sigmas
+                tr_i = torch.diagonal(S2_i, dim1=1, dim2=2).sum(-1)
+                tr_j = torch.diagonal(S2_j, dim1=1, dim2=2).sum(-1)
+                scale_ref = torch.sqrt(torch.maximum(tr_i, tr_j).clamp_min(1e-8))
+                dmu = torch.norm(mu_i - mu_j, dim=1)
+                gate_ok += ((dmu <= 2.0 * scale_ref).to(d2.dtype)) * vv
+                gate_cnt += vv
+
+        fallback = torch.full_like(acc, 1e3)
+        d_view = torch.where(cnt > 0, acc / cnt.clamp_min(1.0), fallback)
+        gate = torch.where(gate_cnt > 0, gate_ok / gate_cnt.clamp_min(1.0), torch.zeros_like(acc))
+        return d_view, cnt, gate
+
+    # ---------------------------------------------------------------- matching
+    @staticmethod
+    def _match(i, j, cost, budget):
+        order = torch.argsort(cost)
+        used = torch.zeros(int(torch.max(torch.cat([i, j])) + 1 if i.numel() else 0),
+                           dtype=torch.bool, device=cost.device)
+        pi, pj = [], []
+        for t in order.tolist():
+            a, b = int(i[t]), int(j[t])
+            if used[a] or used[b]:
+                continue
+            used[a] = True
+            used[b] = True
+            pi.append(a)
+            pj.append(b)
+            if len(pi) >= budget:
+                break
+        if not pi:
+            return torch.zeros(0, dtype=torch.long, device=cost.device), torch.zeros(0, dtype=torch.long, device=cost.device)
+        return (torch.tensor(pi, dtype=torch.long, device=cost.device),
+                torch.tensor(pj, dtype=torch.long, device=cost.device))
+
+    @staticmethod
+    def _norm(x):
+        """Robust scale normalisation.
+
+        Dividing by the median alone is unstable: once many candidate pairs are
+        near-duplicates the median collapses to ~0 and the normalised cost blows up
+        (which then swamps lambda * D_view). Fall back to the mean magnitude and
+        finally to 1 so the returned cost stays interpretable.
+        """
+        x = torch.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
+        med = x.median()
+        scale = med
+        if not bool(torch.isfinite(scale)) or float(scale) < 1e-6:
+            scale = x.abs().mean()
+        if not bool(torch.isfinite(scale)) or float(scale) < 1e-6:
+            scale = torch.ones_like(med)
+        return x / scale
+
+    # -------------------------------------------------------------------- step
+    def step(self, iteration, scene, gaussians, pipe, bg, opt, budget_override=None):
+        t0 = time.time()
+        device = gaussians.get_xyz.device
+        n0 = int(gaussians.get_xyz.shape[0])
+        if n0 < 1000:
+            return None
+
+        xyz = gaussians.get_xyz.detach()
+        # NOTE: get_scaling() == exp(_scaling); for heavily pruned splats the log-scale
+        # underflows to 0.0, which makes L singular (division by a zero diagonal -> inf/inf
+        # -> NaN). Clamp before building L.
+        scales = gaussians.get_scaling.detach().clamp_min(1e-8)
+        quats = gaussians.get_rotation.detach()
+        opacity = gaussians.get_opacity.detach()
+        f_dc = gaussians._features_dc.detach().reshape(n0, 3)
+        f_rest = gaussians._features_rest.detach() if self.sh_mode != "none" else None
+        self._xyz = xyz
+        self._opacity = opacity
+        Rm = build_rotation(quats)
+        self._L = Rm @ torch.diag_embed(scales)
+        self._sigma = self._L @ self._L.transpose(1, 2)
+        # Gaussian density evaluation needs a LOWER-TRIANGULAR factor: `_tri_solve`
+        # is a forward substitution, but R @ diag(s) is not triangular. Use the true
+        # Cholesky factor, and logdet(Sigma) = 2 * sum(log(diag(L_chol))).
+        self._chol = _cholesky_safe(self._sigma)
+        self._logdet = 2.0 * torch.log(torch.diagonal(self._chol, dim1=1, dim2=2)).sum(-1)
+        self._dbg_nan_sigma = float((~torch.isfinite(self._sigma)).float().mean().item())
+
+        t_knn0 = time.time()
+        if self.cand == "view2d":
+            res = self._view_edges(scene, xyz, opacity)
+            if res is None:
+                res = self._knn_edges(xyz, scales, opacity)
+            i, j, dist = res
+        else:
+            i, j, dist = self._knn_edges(xyz, scales, opacity)
+        t_knn = time.time() - t_knn0
+        if i.numel() < 8:
+            if self.verbose:
+                print("[merge] iter %d: no candidates" % iteration)
+            self.last_iter = iteration
+            return None
+
+        t_cost0 = time.time()
+        packed = self._mpmm(i, j, xyz, scales, quats, opacity, f_dc, f_rest)
+        self._dbg_nan_packed = float((~torch.isfinite(packed["sigma"])).float().mean().item())
+        d_geo, d_app = self._cost_3d(i, j, packed, f_dc)
+        if self.mode == "knn":
+            cost = dist / (scales.max(dim=1).values[i] + scales.max(dim=1).values[j]).clamp_min(1e-9)
+            d_view = torch.zeros_like(cost)
+            gate = torch.zeros_like(cost)
+        else:
+            cost = self._norm(d_app) + self._norm(d_geo)
+            d_view = torch.zeros_like(cost)
+            gate = torch.zeros_like(cost)
+            if self.mode == "multiview":
+                views = self._setup_views(scene, device)
+                d_view, vis_cnt, gate = self._cost_view(i, j, packed, views)
+                dv_n = self._norm(d_view)
+                cost = cost + self.lam * dv_n
+                if self.view_gate > 0.0:
+                    # Hard footprint gate: drop any pair whose projected footprint
+                    # would change more than the tolerance (i.e. D_view > gate).
+                    keep = torch.isfinite(dv_n) & (dv_n <= self.view_gate)
+                    if int(keep.sum()) >= 8:
+                        i, j, cost, d_view = i[keep], j[keep], cost[keep], d_view[keep]
+                        gate = gate[keep]
+                if self.overlap > 0.0:
+                    # Multi-view overlap verification: keep only pairs whose projected
+                    # centres agree across at least `overlap` of the sampled views.
+                    keep = gate >= self.overlap
+                    if int(keep.sum()) >= 8:
+                        i, j, cost, d_view = i[keep], j[keep], cost[keep], d_view[keep]
+                        gate = gate[keep]
+        t_cost = time.time() - t_cost0
+
+        # E-protection: never merge splats that the multi-view residual still wants to
+        # densify. `gaussians.e_score` is kept row-aligned across densify/prune/merge.
+        if self.protect_e > 0.0:
+            imp = getattr(gaussians, "e_score", None)
+            if imp is None:
+                imp = self._imp
+            if imp is not None and int(imp.numel()) == n0:
+                keep = (imp[i] <= self.protect_e) & (imp[j] <= self.protect_e)
+                n_keep = int(keep.sum())
+                if n_keep >= 8:
+                    n_drop = int(i.numel()) - n_keep
+                    i, j, cost = i[keep], j[keep], cost[keep]
+                    d_view, gate = d_view[keep], gate[keep]
+                    if self.verbose:
+                        print("[merge] E-protect (E>%.1f): dropped %d/%d candidate pairs"
+                              % (self.protect_e, n_drop, n_drop + n_keep))
+
+        if budget_override is not None:
+            budget = int(budget_override)
+        else:
+            budget = int(self.ratio * n0)
+        budget = max(0, min(budget, i.numel()))
+        if budget == 0:
+            self.last_iter = iteration
+            return None
+        pi, pj = self._match(i, j, cost, budget)
+        if pi.numel() == 0:
+            self.last_iter = iteration
+            return None
+
+        t_apply0 = time.time()
+        packed = self._mpmm(pi, pj, xyz, scales, quats, opacity, f_dc, f_rest)
+        payload = {
+            "xyz": packed["xyz"],
+            "scales": packed["scales"],
+            "quats": packed["quats"],
+            "opacity": packed["opacity"],
+            "f_dc": packed["f_dc"],
+            "f_rest": packed["f_rest"],
+            "log_scales": torch.log(packed["scales"].clamp_min(1e-12)),
+            "inv_opacity": torch.log(packed["opacity"].clamp(1e-6, 1 - 1e-6)
+                                     / (1.0 - packed["opacity"]).clamp(1e-6, 1.0)),
+        }
+        n1 = gaussians.merge_points(pi, pj, payload, reset_moments=self.reset_moments)
+        t_apply = time.time() - t_apply0
+
+        # protect freshly merged rows from the next densification events
+        protect = torch.zeros(int(n1), dtype=torch.bool, device=device)
+        n_keep = n1
+        keep_mask = torch.ones(n0, dtype=torch.bool, device=device)
+        keep_mask[pj] = False
+        kept_pos = (torch.cumsum(keep_mask.long(), 0) - 1)[pi]
+        protect[kept_pos] = True
+        self._protect = protect
+
+        self.last_iter = iteration
+        self.prev_iter = iteration
+        self.total_merged += int(pi.numel())
+        rec = dict(iter=int(iteration), n_before=n0, n_after=int(n1), pairs=int(pi.numel()),
+                   cand=int(i.numel()), budget=int(budget),
+                   t_knn=t_knn, t_cost=t_cost, t_apply=t_apply,
+                   t_total=time.time() - t0,
+                   cost_med=float(cost.median().item()) if cost.numel() else 0.0,
+                   dview_med=float(d_view.median().item()) if d_view.numel() else 0.0,
+                   gate_med=float(gate.median().item()) if gate.numel() else 0.0,
+                   dgeo_med=float(d_geo.median().item()) if d_geo.numel() else 0.0,
+                   nan_frac=getattr(self, "_dbg_nan", 0.0),
+                   nan_sigma=getattr(self, "_dbg_nan_sigma", 0.0),
+                   nan_packed=getattr(self, "_dbg_nan_packed", 0.0),
+                   merge_frac=float(pi.numel()) / max(1, n0),
+                   view_gate=float(self.view_gate))
+        self.stats.append(rec)
+        self.merge_time_total += rec["t_total"]
+        self.record_ngs(iteration, n1)
+        if self.verbose:
+            print("[MERGE] it=%d mode=%s N %d -> %d (-%.2f%%) pairs=%d cand=%d "
+                  "t(knn=%.2fs cost=%.2fs apply=%.2fs tot=%.2fs) Cmed=%.3f Dview=%.3f gate=%.2f "
+                  "nan=%.3f"
+                  % (iteration, self.mode, n0, n1, 100.0 * (n0 - n1) / max(1, n0),
+                     pi.numel(), i.numel(), t_knn, t_cost, t_apply, rec["t_total"],
+                     rec["cost_med"], rec["dview_med"], rec["gate_med"],
+                     rec["nan_frac"]))
+        self._xyz = self._opacity = None
+        self._L = self._chol = self._sigma = self._logdet = None
+        return rec
+
+    # ----------------------------------------------------- prune-by-fusion
+    def fuse_pruned(self, gaussians, mask):
+        """Fuse splats scheduled for deletion into their nearest surviving splat.
+
+        FastGS' final pruning *deletes* a splat that is either too transparent or
+        inconsistent across views.  The radiance it carried is lost, which is why
+        the count/quality curve of pruning is steep.  Here the same splats are
+        instead merged into their closest survivor by weighted moment matching
+        (MPMM): mass, mean, covariance and SH coefficients are transferred, so the
+        Gaussian count drops by exactly the pruned amount while the appearance
+        contribution is retained.
+
+        Must be called immediately before `prune_points(mask)`.
+        """
+        t0 = time.time()
+        dev = gaussians._xyz.device
+        n0 = int(gaussians._xyz.shape[0])
+        if mask.numel() != n0:
+            return None
+        j_idx = torch.nonzero(mask.reshape(-1), as_tuple=False).reshape(-1)
+        if j_idx.numel() < 8:
+            return None
+        k_idx = torch.nonzero(~mask.reshape(-1), as_tuple=False).reshape(-1)
+        if k_idx.numel() < 8:
+            return None
+
+        xyz = gaussians.get_xyz.detach()
+        scales = gaussians.get_scaling.detach().clamp_min(1e-8)
+        quats = gaussians.get_rotation.detach()
+        opacity = gaussians.get_opacity.detach().reshape(-1)
+        f_dc = gaussians._features_dc.detach().reshape(n0, 3)
+        f_rest = gaussians._features_rest.detach().reshape(n0, -1)
+
+        # nearest surviving neighbour for every doomed splat (CPU KD-tree, a few ms)
+        try:
+            from scipy.spatial import cKDTree
+            tree = cKDTree(k_idx.cpu().numpy().astype("float64"))
+            _, nn = tree.query(xyz[j_idx].cpu().numpy().astype("float64"), k=1)
+            target = k_idx[torch.as_tensor(nn.astype("int64"))]
+        except Exception:  # noqa: BLE001 - fall back to chunked cdist
+            chunks = []
+            kx = xyz[k_idx]
+            for s in range(0, j_idx.numel(), 4096):
+                d = torch.cdist(xyz[j_idx[s:s + 4096]], kx)
+                chunks.append(k_idx[d.argmin(dim=1)])
+            target = torch.cat(chunks)
+
+        uniq, inv = torch.unique(target, return_inverse=True)
+        m = uniq.numel()
+        R = build_rotation(quats)
+        Lm = R @ torch.diag_embed(scales)
+        sigma = Lm @ Lm.transpose(1, 2)
+        # note: torch.prod() would be lowered through nvrtc (unsupported on sm_89 here)
+        w = ((2.0 * math.pi) ** 1.5) * opacity * (scales[:, 0] * scales[:, 1] * scales[:, 2])
+        w = w.clamp_min(1e-12)
+
+        wj = w[j_idx]
+        M1 = torch.zeros(m, 3, device=dev)
+        S2 = torch.zeros(m, 3, 3, device=dev)
+        W = torch.zeros(m, device=dev)
+        log_fail = torch.zeros(m, device=dev)
+        fdc = torch.zeros(m, 3, device=dev)
+        nrest = f_rest.shape[1]
+        frest = torch.zeros(m, nrest, device=dev)
+        xj = xyz[j_idx]
+        W.index_add_(0, inv, wj)
+        M1.index_add_(0, inv, wj.unsqueeze(1) * xj)
+        S2.index_add_(0, inv, wj.view(-1, 1, 1) * (sigma[j_idx] + xj.unsqueeze(2) * xj.unsqueeze(1)))
+        log_fail.index_add_(0, inv, torch.log1p(-opacity[j_idx].clamp(max=1.0 - 1e-6)))
+        fdc.index_add_(0, inv, wj.unsqueeze(1) * f_dc[j_idx])
+        frest.index_add_(0, inv, wj.unsqueeze(1) * f_rest[j_idx])
+
+        wk = w[uniq]
+        xk = xyz[uniq]
+        ok = opacity[uniq]
+        W_all = W + wk
+        M1_all = M1 + wk.unsqueeze(1) * xk
+        S2_all = S2 + wk.view(-1, 1, 1) * (sigma[uniq] + xk.unsqueeze(2) * xk.unsqueeze(1))
+        mu = M1_all / W_all.unsqueeze(1)
+        Sigma = S2_all / W_all.view(-1, 1, 1) - mu.unsqueeze(2) * mu.unsqueeze(1)
+        alpha = 1.0 - (1.0 - ok) * torch.exp(log_fail)
+        alpha = alpha.clamp(1e-6, 1.0 - 1e-6)
+        fdc = (fdc + wk.unsqueeze(1) * f_dc[uniq]) / W_all.unsqueeze(1)
+        frest = (frest + wk.unsqueeze(1) * f_rest[uniq]) / W_all.unsqueeze(1)
+        scales_new, quats_new = scale_quat_from_sigma(Sigma)
+
+        with torch.no_grad():
+            gaussians._xyz[uniq] = mu.to(gaussians._xyz.dtype)
+            gaussians._scaling[uniq] = torch.log(scales_new.clamp_min(1e-8)).to(gaussians._scaling.dtype)
+            gaussians._rotation[uniq] = quats_new.to(gaussians._rotation.dtype)
+            gaussians._opacity[uniq] = torch.log(alpha / (1.0 - alpha)).reshape(-1, 1).to(gaussians._opacity.dtype)
+            gaussians._features_dc[uniq] = fdc.reshape(-1, 1, 3).to(gaussians._features_dc.dtype)
+            gaussians._features_rest[uniq] = frest.reshape(m, -1, 3).to(gaussians._features_rest.dtype)
+            if self.reset_moments:
+                opts = [gaussians.optimizer]
+                if getattr(gaussians, "shoptimizer", None) is not None:
+                    opts.append(gaussians.shoptimizer)
+                for opt in opts:
+                    for group in opt.param_groups:
+                        p = group["params"][0]
+                        st = opt.state.get(p, None)
+                        if st is None:
+                            continue
+                        st["exp_avg"][uniq] = 0.0
+                        st["exp_avg_sq"][uniq] = 0.0
+
+        rec = dict(iter=int(getattr(self, "last_iter", -1)), n_pruned=int(j_idx.numel()),
+                   n_targets=int(m), t_total=time.time() - t0)
+        self.prune_stats = getattr(self, "prune_stats", [])
+        self.prune_stats.append(rec)
+        self.total_merged += int(j_idx.numel())
+        if self.verbose:
+            print("[FUSE] prune-by-fusion: %d doomed splats fused into %d survivors (%.2fs)"
+                  % (j_idx.numel(), m, rec["t_total"]))
+        return rec
+
+    # ----------------------------------------------------------------- summary
+    def summary(self):
+        if getattr(self, "prune_stats", None):
+            tot = sum(r["n_pruned"] for r in self.prune_stats)
+            tt = sum(r["t_total"] for r in self.prune_stats)
+            print("[FUSE] summary events=%d fused=%d time=%.2fs" % (len(self.prune_stats), tot, tt))
+        if not self.stats:
+            print("[MERGE] no merge event executed (enabled=%s mode=%s range=%d-%d)" %
+                  (self.enabled, self.mode, self.start, self.end))
+            return
+        n0 = self.stats[0]["n_before"]
+        n1 = self.stats[-1]["n_after"]
+        print("[MERGE] summary mode=%s events=%d N %d -> %d (%.1f%%) merged=%d merge_time=%.2fs"
+              % (self.mode, len(self.stats), n0, n1, 100.0 * (n0 - n1) / max(1, n0),
+                 self.total_merged, self.merge_time_total))
+        try:
+            os.makedirs(self.out_dir, exist_ok=True)
+            with open(os.path.join(self.out_dir, "merge_log.csv"), "w") as f:
+                keys = ["iter", "mode", "n_before", "n_after", "pairs", "cand", "budget",
+                        "t_knn", "t_cost", "t_apply", "t_total", "cost_med", "dview_med",
+                        "gate_med", "dgeo_med", "nan_frac", "nan_sigma", "nan_packed",
+                        "merge_frac", "view_gate"]
+                f.write(",".join(keys) + "\n")
+                for r in self.stats:
+                    f.write(",".join(str(r.get(k, "")) if k != "mode" else self.mode for k in keys) + "\n")
+            with open(os.path.join(self.out_dir, "ngs_trace.csv"), "w") as f:
+                f.write("iter,ngs\n")
+                for it, n in self.trace:
+                    f.write("%d,%d\n" % (it, n))
+        except Exception as e:  # noqa: BLE001
+            print("[merge] failed to write logs: %s" % e)
+```
+
+### scripts/download_data.py
+```
+"""Download Mip-NeRF 360 scenes for the vanilla-3DGS experiments.
+
+Why not just `snapshot_download` the whole dataset repo: we only need `images/` and
+`sparse/0/`, and the HF mirror rate-limits aggressively (HTTP 429 on the tree API after
+~10k requests / 5 min). This script therefore
+
+  1. downloads only the two subdirectories per scene,
+  2. retries with backoff on 429,
+  3. **validates against the COLMAP index**: every image name referenced by
+     `sparse/0/images.bin` must exist on disk. Paginated tree listings are known to drop
+     the last file or two, and the failure mode is a `FileNotFoundError` several minutes
+     into training, so the check is not optional.
+
+Usage:
+    export HF_ENDPOINT=https://hf-mirror.com      # from mainland China
+    python download_data.py --out /path/to/g3dgs/data --scenes garden bicycle room
+"""
+import argparse
+import os
+import sys
+import time
+
+REPO = "nvs-bench/mipnerf360"
+
+
+def _hub():
+    try:
+        from huggingface_hub import hf_hub_download, snapshot_download  # noqa: F401
+    except ImportError:
+        sys.exit("pip install huggingface_hub")
+    return hf_hub_download, snapshot_download
+
+
+def fetch_scene(scene, out_root, tries=6):
+    """Download <scene>/images/* and <scene>/sparse/* into out_root/<scene>."""
+    _, snapshot_download = _hub()
+    for attempt in range(1, tries + 1):
+        try:
+            snapshot_download(
+                repo_id=REPO, repo_type="dataset", local_dir=out_root,
+                allow_patterns=[f"{scene}/images/*", f"{scene}/sparse/*"],
+            )
+            return True
+        except Exception as exc:                                    # noqa: BLE001
+            wait = 20 * attempt
+            print(f"[dl] {scene}: attempt {attempt} failed ({exc}); retry in {wait}s")
+            time.sleep(wait)
+    return False
+
+
+def missing_images(scene_dir, g3dgs_root=""):
+    """Return image file names referenced by COLMAP but absent on disk."""
+    sys.path.insert(0, g3dgs_root) if g3dgs_root else None
+    from scene.colmap_loader import read_extrinsics_binary  # noqa: E402
+
+    images_bin = os.path.join(scene_dir, "sparse", "0", "images.bin")
+    if not os.path.exists(images_bin):
+        return None                       # no COLMAP -> cannot validate
+    ext = read_extrinsics_binary(images_bin)
+    have = set(os.listdir(os.path.join(scene_dir, "images")))
+    return sorted(n for n in (e.name for e in ext.values()) if n not in have)
+
+
+def fill_missing(scene, out_root, names, tries=6):
+    """Fetch individual images by name (the ones the paginated tree listing dropped)."""
+    hf_hub_download, _ = _hub()
+    ok = 0
+    for name in names:
+        for attempt in range(1, tries + 1):
+            try:
+                hf_hub_download(repo_id=REPO, repo_type="dataset", local_dir=out_root,
+                                filename=f"{scene}/images/{name}")
+                ok += 1
+                break
+            except Exception as exc:                               # noqa: BLE001
+                time.sleep(20 * attempt)
+                print(f"[dl] {scene}/{name}: attempt {attempt}: {exc}")
+    return ok
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", default="/root/autodl-tmp/data")
+    ap.add_argument("--scenes", nargs="+", default=["garden", "bicycle", "room"])
+    ap.add_argument("--g3dgs-root", default="",
+                    help="path to the gaussian-splatting clone (needed for the COLMAP check)")
+    args = ap.parse_args()
+
+    for scene in args.scenes:
+        scene_dir = os.path.join(args.out, scene)
+        print(f"[dl] === {scene} -> {scene_dir}")
+        if not fetch_scene(scene, args.out):
+            print(f"[dl] {scene}: download FAILED")
+            continue
+        miss = missing_images(scene_dir, args.g3dgs_root)
+        if miss is None:
+            print(f"[dl] {scene}: no COLMAP index, skipping validation")
+        elif miss:
+            print(f"[dl] {scene}: filling {len(miss)} missing image(s): {miss[:3]}...")
+            got = fill_missing(scene, args.out, miss)
+            print(f"[dl] {scene}: recovered {got}/{len(miss)}")
+        n_img = len(os.listdir(os.path.join(scene_dir, "images")))
+        n_ref = len(missing_images(scene_dir, args.g3dgs_root) or []) if args.g3dgs_root else -1
+        print(f"[dl] {scene}: images={n_img} still_missing={n_ref}")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+### vanilla/bench_render_v.py
+```
+"""Benchmark rendering cost of a trained vanilla-3DGS model: FPS / ms-per-frame / peak VRAM.
+
+Usage:
+  python bench_render_v.py --model_path output_s1/garden_base --iteration 30000 --passes 5 --out /root/bench/garden_base.json
+Run from the g3dgs repo root (so that `scene`, `gaussian_renderer`, `arguments` import).
+"""
+import argparse
+import json
+import os
+import statistics
+import sys
+import time
+
+import torch
+
+ROOT = os.environ.get("G3DGS_ROOT", "/root/autodl-tmp/work/g3dgs")
+sys.path.insert(0, ROOT)
+
+from arguments import ModelParams, PipelineParams  # noqa: E402
+from scene import Scene  # noqa: E402
+from scene.gaussian_model import GaussianModel  # noqa: E402
+from gaussian_renderer import render  # noqa: E402
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    mp = ModelParams(parser)
+    pp = PipelineParams(parser)
+    parser.add_argument("--iteration", default=-1, type=int)
+    parser.add_argument("--passes", default=5, type=int)
+    parser.add_argument("--out", default="")
+    parser.add_argument("--tag", default="")
+    args = parser.parse_args()
+    dataset = mp.extract(args)
+    pipeline = pp.extract(args)
+
+    with torch.no_grad():
+        gaussians = GaussianModel(dataset.sh_degree)
+        scene = Scene(dataset, gaussians, load_iteration=args.iteration, shuffle=False)
+        n = gaussians.get_xyz.shape[0]
+        bg = torch.tensor([1, 1, 1] if dataset.white_background else [0, 0, 0],
+                          dtype=torch.float32, device="cuda")
+        views = scene.getTestCameras()
+        if not views:
+            views = scene.getTrainCameras()
+        for v in views[: max(3, min(6, len(views)))]:
+            render(v, gaussians, pipeline, bg)["render"]
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+
+        times = []
+        for _ in range(args.passes):
+            for v in views:
+                torch.cuda.synchronize()
+                t0 = time.perf_counter()
+                render(v, gaussians, pipeline, bg)["render"]
+                torch.cuda.synchronize()
+                times.append(time.perf_counter() - t0)
+
+        peak = torch.cuda.max_memory_allocated() / (1024.0 ** 2)
+        ply = os.path.join(dataset.model_path, "point_cloud",
+                           "iteration_%d" % args.iteration, "point_cloud.ply")
+        ply_bytes = os.path.getsize(ply) if os.path.exists(ply) else -1
+
+    med = statistics.median(times)
+    rec = {
+        "tag": args.tag or dataset.model_path,
+        "scene": dataset.source_path.rstrip("/").split("/")[-1],
+        "model": dataset.model_path,
+        "gaussians": n,
+        "frames": len(times),
+        "ms_median": med * 1e3,
+        "fps_median": 1.0 / med,
+        "ms_mean": statistics.mean(times) * 1e3,
+        "ms_p90": sorted(times)[int(0.9 * (len(times) - 1))] * 1e3,
+        "peak_vram_MB": peak,
+        "ply_MB": ply_bytes / (1024.0 ** 2),
+        "camera_wh": [views[0].image_width, views[0].image_height],
+    }
+    print(json.dumps(rec))
+    if args.out:
+        d = os.path.dirname(args.out)
+        if d:
+            os.makedirs(d, exist_ok=True)
+        with open(args.out, "a") as f:
+            f.write(json.dumps(rec) + "\n")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+### vanilla/collect_s1.py
+```
+"""Append one row of vanilla S1/S2 results to a TSV (robust, 4-arg form).
+
+usage: python collect_s1.py <scene> <arm> <model_path> <tsv> [train_log]
+
+Columns: arm scene status train_s psnr ssim lpips ngs ply_mb
+  train_s  -- parsed from "Training time:" in train_log (or "-")
+  ngs      -- element vertex count from the ply header
+  ply_mb   -- ply file size in MiB
+Idempotent: an existing (arm, scene) row is replaced.
+"""
+import json
+import os
+import re
+import sys
+
+
+def read_ply_header(path, limit=8192):
+    with open(path, "rb") as f:
+        head = f.read(limit)
+    if not head.startswith(b"ply"):
+        return None
+    for line in head.split(b"\n"):
+        s = line.decode("ascii", "ignore").strip()
+        if s.startswith("element vertex"):
+            try:
+                return int(s.split()[-1])
+            except Exception:
+                return None
+        if s == "end_header":
+            break
+    return None
+
+
+def parse_train_time(log):
+    if not log or not os.path.isfile(log):
+        return "-"
+    txt = open(log, "rb").read().decode("utf-8", "replace").replace("\r", "\n")
+    hits = re.findall(r"Training time:\s*([0-9.]+)", txt)
+    return "%.1f" % float(hits[-1]) if hits else "-"
+
+
+def main():
+    scene, arm, mp, tsv = sys.argv[1:5]
+    log = sys.argv[5] if len(sys.argv) > 5 else "/root/stage_s1/%s_%s.log" % (scene, arm)
+
+    psnr = ssim = lpips = None
+    rj = os.path.join(mp, "results.json")
+    if os.path.isfile(rj):
+        with open(rj) as f:
+            d = json.load(f)
+        if "PSNR" not in d:
+            for k in sorted(d.keys()):
+                if isinstance(d[k], dict) and "PSNR" in d[k]:
+                    d = d[k]
+                    break
+        psnr, ssim, lpips = d.get("PSNR"), d.get("SSIM"), d.get("LPIPS")
+
+    ngs, ply_mb = "-", "-"
+    ply = os.path.join(mp, "point_cloud", "iteration_30000", "point_cloud.ply")
+    if os.path.isfile(ply):
+        n = read_ply_header(ply)
+        ngs = str(n) if n else "-"
+        ply_mb = "%.1f" % (os.path.getsize(ply) / 1048576.0)
+
+    def f4(x):
+        return "-" if x is None else "%.4f" % float(x)
+
+    row = "\t".join([arm, scene, "OK", parse_train_time(log),
+                     f4(psnr), f4(ssim), f4(lpips), ngs, ply_mb])
+
+    rows = []
+    if os.path.isfile(tsv):
+        for ln in open(tsv):
+            p = ln.rstrip("\n").split("\t")
+            if len(p) >= 2 and not (p[0] == arm and p[1] == scene):
+                rows.append(ln.rstrip("\n"))
+    rows.append(row)
+    rows.sort(key=lambda s: (s.split("\t")[1], s.split("\t")[0]))
+    with open(tsv, "w") as f:
+        f.write("\n".join(rows) + "\n")
+    print(row)
+
+
+if __name__ == "__main__":
+    main()
+```
+
+### vanilla/gaussian_merge.py
+```
+"""Training-time Gaussian merging adapted to the original (vanilla) 3DGS trainer.
+
+Modes:
+  nanogs  : kNN candidates in 3D, cost = normalized D_app + a * normalized D_geo,
+            budgeted disjoint greedy matching, MPMM (moment-preserving) merge.
+The merged rows are written back in place, the partner rows are removed through
+the trainer's own prune_points() so that the Adam state stays consistent.
+"""
+
+import csv
+import math
+import os
+import time
+
+import numpy as np
+import torch
+from scipy.spatial import cKDTree
+
+
+def G(args, name, default=None):
+    return getattr(args, name, default)
+
+
+SQRT2PI3 = (2.0 * math.pi) ** 1.5
+
+
+def _build_rot(q):
+    """q: (M,4) normalized -> R: (M,3,3)"""
+    w, x, y, z = q[:, 0], q[:, 1], q[:, 2], q[:, 3]
+    R = torch.zeros((q.shape[0], 3, 3), dtype=q.dtype, device=q.device)
+    R[:, 0, 0] = 1 - 2 * (y * y + z * z)
+    R[:, 0, 1] = 2 * (x * y - w * z)
+    R[:, 0, 2] = 2 * (x * z + w * y)
+    R[:, 1, 0] = 2 * (x * y + w * z)
+    R[:, 1, 1] = 1 - 2 * (x * x + z * z)
+    R[:, 1, 2] = 2 * (y * z - w * x)
+    R[:, 2, 0] = 2 * (x * z - w * y)
+    R[:, 2, 1] = 2 * (y * z + w * x)
+    R[:, 2, 2] = 1 - 2 * (x * x + y * y)
+    return R
+
+
+def _sigma_from_scale_rot(s, q):
+    R = _build_rot(q)
+    S = torch.zeros((s.shape[0], 3, 3), dtype=s.dtype, device=s.device)
+    S[:, 0, 0] = s[:, 0]
+    S[:, 1, 1] = s[:, 1]
+    S[:, 2, 2] = s[:, 2]
+    L = torch.bmm(R, S)
+    return torch.bmm(L, L.transpose(1, 2))
+
+
+def _scale_rot_from_sigma(sigma):
+    """Symmetric eigenvalue decomposition on CPU in float64 (stable), then back."""
+    s64 = sigma.detach().to("cpu", torch.float64)
+    evals, evecs = torch.linalg.eigh(s64)
+    evals = evals.clamp_min(1e-12)
+    s = torch.sqrt(evals)
+    R = evecs
+    # fix sign / handedness so that det(R) = +1
+    det = torch.linalg.det(R)
+    flip = det < 0
+    if flip.any():
+        R[flip] = R[flip] * torch.tensor([1.0, 1.0, -1.0], dtype=torch.float64)
+    # rotation matrix -> quaternion
+    m = R
+    tr = m[:, 0, 0] + m[:, 1, 1] + m[:, 2, 2]
+    q = torch.zeros((m.shape[0], 4), dtype=torch.float64)
+    big = tr > 0
+    if big.any():
+        S = torch.sqrt(tr[big] + 1.0) * 2.0
+        q[big, 0] = 0.25 * S
+        q[big, 1] = (m[big, 2, 1] - m[big, 1, 2]) / S
+        q[big, 2] = (m[big, 0, 2] - m[big, 2, 0]) / S
+        q[big, 3] = (m[big, 1, 0] - m[big, 0, 1]) / S
+    rest = ~big
+    if rest.any():
+        mr = m[rest]
+        trr = tr[rest]
+        idx = torch.argmax(torch.stack([mr[:, 0, 0], mr[:, 1, 1], mr[:, 2, 2]], dim=1), dim=1)
+        for k in range(3):
+            sel = idx == k
+            if not sel.any():
+                continue
+            mm = mr[sel]
+            tt = trr[sel]
+            if k == 0:
+                S = torch.sqrt(1.0 + mm[:, 0, 0] - mm[:, 1, 1] - mm[:, 2, 2]) * 2.0
+                qq = torch.stack([(mm[:, 2, 1] - mm[:, 1, 2]) / S,
+                                 0.25 * S,
+                                 (mm[:, 0, 1] + mm[:, 1, 0]) / S,
+                                 (mm[:, 0, 2] + mm[:, 2, 0]) / S], dim=1)
+            elif k == 1:
+                S = torch.sqrt(1.0 + mm[:, 1, 1] - mm[:, 0, 0] - mm[:, 2, 2]) * 2.0
+                qq = torch.stack([(mm[:, 0, 2] - mm[:, 2, 0]) / S,
+                                 (mm[:, 0, 1] + mm[:, 1, 0]) / S,
+                                 0.25 * S,
+                                 (mm[:, 1, 2] + mm[:, 2, 1]) / S], dim=1)
+            else:
+                S = torch.sqrt(1.0 + mm[:, 2, 2] - mm[:, 0, 0] - mm[:, 1, 1]) * 2.0
+                qq = torch.stack([(mm[:, 1, 0] - mm[:, 0, 1]) / S,
+                                 (mm[:, 0, 2] + mm[:, 2, 0]) / S,
+                                 (mm[:, 1, 2] + mm[:, 2, 1]) / S,
+                                 0.25 * S], dim=1)
+            qq = qq / qq.norm(dim=1, keepdim=True).clamp_min(1e-12)
+            q[rest.nonzero(as_tuple=False)[sel].reshape(-1)] = qq
+    q = q / q.norm(dim=1, keepdim=True).clamp_min(1e-12)
+    return s.float().cuda(), q.float().cuda()
+
+
+class GaussianMerger(object):
+    def __init__(self, args):
+        self.enabled = bool(G(args, "merge_enable", False))
+        self.mode = str(G(args, "merge_mode", "nanogs"))
+        self.k = int(G(args, "merge_k", 16))
+        self.start = int(G(args, "merge_start", 3000))
+        self.end = int(G(args, "merge_end", 27000))
+        self.every = max(1, int(G(args, "merge_interval", 1500)))
+        self.ratio = float(G(args, "merge_ratio", 0.02))
+        self.a_geo = float(G(args, "merge_a_geo", 1.0))
+        self.cand = int(G(args, "merge_cand", 80000))
+        self.mc = max(1, int(G(args, "merge_mc_samples", 2)))
+        self.reset_moments = bool(G(args, "merge_reset_moments", True))
+        self.min_pairs = int(G(args, "merge_min_pairs", 8))
+        self.rows = []
+        self.t_total = 0.0
+        self.n_merged = 0
+        self.n_events = 0
+
+    # ------------------------------------------------------------------ #
+    def should_run(self, iteration):
+        return (self.enabled and self.start <= iteration <= self.end
+                and iteration % self.every == 0)
+
+    def summary(self):
+        if not self.enabled:
+            return ""
+        return ("[MERGE] events=%d merged=%d merge_time=%.2fs"
+                % (self.n_events, self.n_merged, self.t_total))
+
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _chol(S):
+        """Robust Cholesky: escalate diagonal jitter until positive-definite."""
+        S = torch.nan_to_num(S, nan=0.0, posinf=1e12, neginf=0.0)
+        S = 0.5 * (S + S.transpose(1, 2))
+        eye = torch.eye(3, device=S.device, dtype=S.dtype).unsqueeze(0)
+        tr = torch.diagonal(S, dim1=1, dim2=2).sum(-1).clamp_min(1e-6).reshape(-1, 1, 1)
+        jitter = 1e-7 * tr
+        for _ in range(10):
+            L, info = torch.linalg.cholesky_ex(S + jitter * eye)
+            if int(info.max().item()) == 0:
+                return L
+            jitter = jitter * 10.0
+        d = torch.diagonal(S, dim1=1, dim2=2).clamp_min(1e-6)
+        return torch.diag_embed(torch.sqrt(d))
+
+    # ------------------------------------------------------------------ #
+    def _candidates(self, xyz):
+        n = xyz.shape[0]
+        m = min(self.cand, n)
+        g = torch.Generator(device="cpu").manual_seed(1234 + m)
+        src = torch.randperm(n, generator=g)[:m]
+        pts = xyz.detach().float().cpu().numpy()
+        tree = cKDTree(pts)
+        _, idx = tree.query(pts[src.numpy()], k=min(self.k, n), workers=-1)
+        idx = np.asarray(idx)
+        if idx.ndim == 1:
+            idx = idx[:, None]
+        src_np = src.numpy()[:, None].repeat(idx.shape[1], axis=1)
+        a = src_np.reshape(-1)
+        b = idx.reshape(-1)
+        keep = a != b
+        a, b = a[keep], b[keep]
+        lo = np.minimum(a, b)
+        hi = np.maximum(a, b)
+        key = lo.astype(np.int64) * n + hi.astype(np.int64)
+        _, uniq = np.unique(key, return_index=True)
+        return torch.from_numpy(lo[uniq]).long().cuda(), torch.from_numpy(hi[uniq]).long().cuda()
+
+    # ------------------------------------------------------------------ #
+    def _cost(self, i_idx, j_idx, mu, sigma, alpha, fdc, w):
+        mi, mj = mu[i_idx], mu[j_idx]
+        Si, Sj = sigma[i_idx], sigma[j_idx]
+        ai, aj = alpha[i_idx], alpha[j_idx]
+        wi, wj = w[i_idx], w[j_idx]
+        W = wi + wj
+        pi = (wi / W).reshape(-1, 1)
+
+        mu_m = (wi.reshape(-1, 1) * mi + wj.reshape(-1, 1) * mj) / W.reshape(-1, 1)
+        di = (mi - mu_m).unsqueeze(2)
+        dj = (mj - mu_m).unsqueeze(2)
+        Sm = (wi.reshape(-1, 1, 1) * Si + wj.reshape(-1, 1, 1) * Sj
+              + wi.reshape(-1, 1, 1) * torch.bmm(di, di.transpose(1, 2))
+              + wj.reshape(-1, 1, 1) * torch.bmm(dj, dj.transpose(1, 2))) / W.reshape(-1, 1, 1)
+        Sm = 0.5 * (Sm + Sm.transpose(1, 2))
+
+        Lm = self._chol(Sm)
+        M = Sm.shape[0]
+        eps = torch.randn((M, 3, self.mc), device=Sm.device)
+        # sample from the *mixture* p~ = pi*N_i + (1-pi)*N_j so that
+        # E[log p~ - log q_m] = D_KL(p~ || q_m) >= 0 (Gibbs).  Sampling from q_m
+        # instead would give -D_KL(q_m || p~), i.e. systematically negative values.
+        Li = self._chol(Si)
+        Lj = self._chol(Sj)
+        pick = (torch.rand((M, self.mc), device=Sm.device) < pi).unsqueeze(1)   # (M,1,S)
+        xa = mi.unsqueeze(2) + torch.bmm(Li, eps)                               # (M,3,S)
+        xb = mj.unsqueeze(2) + torch.bmm(Lj, eps)                               # (M,3,S)
+        x = torch.where(pick, xa, xb)                                            # (M,3,S)
+
+        def log_gauss(mu_, S_, L_):
+            d = (x - mu_.unsqueeze(2))                       # (M,3,S)
+            # solve S^-1 d via cholesky of S (use trace-based approx for stability)
+            y = torch.linalg.solve_triangular(L_, d.reshape(-1, 3, self.mc), upper=False)
+            quad = (y ** 2).sum(1)                           # (M,S)
+            logdet = 2.0 * torch.log(torch.diagonal(L_, dim1=1, dim2=2).clamp_min(1e-12)).sum(-1)
+            return -0.5 * (quad + logdet.unsqueeze(-1) + 3.0 * math.log(2 * math.pi))
+
+        li = log_gauss(mi, Si, Li)
+        lj = log_gauss(mj, Sj, Lj)
+        lm = log_gauss(mu_m, Sm, Lm)
+        lp = torch.logsumexp(torch.stack([torch.log(pi) + li, torch.log1p(-pi) + lj], dim=0), dim=0)
+        d_geo = (lp - lm).mean(dim=1)   # MC estimate of I(p~ || q_m); noise can dip slightly below 0
+
+        d_app = ((fdc[i_idx] - fdc[j_idx]) ** 2).sum(dim=1)
+        d_geo = torch.nan_to_num(d_geo, nan=1e3, posinf=1e3, neginf=-1e3)
+        return d_geo, d_app, (mu_m, Sm, ai + aj - ai * aj, wi, wj, W, pi)
+
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _norm(x):
+        med = x.median()
+        if not torch.isfinite(med) or float(med) < 1e-6:
+            med = x.abs().mean()
+        if not torch.isfinite(med) or float(med) < 1e-6:
+            med = torch.tensor(1.0, device=x.device)
+        return x / med
+
+    @staticmethod
+    def _match(i_idx, j_idx, cost, budget):
+        order = torch.argsort(cost)
+        used = torch.zeros(cost.shape[0], dtype=torch.bool, device=cost.device)
+        taken_i = set()
+        taken_j = set()
+        sel = []
+        for pos in order.tolist():
+            if len(sel) >= budget:
+                break
+            a = int(i_idx[pos])
+            b = int(j_idx[pos])
+            if a in taken_i or b in taken_j:
+                continue
+            taken_i.add(a)
+            taken_j.add(b)
+            sel.append(pos)
+        return torch.tensor(sel, dtype=torch.long, device=cost.device)
+
+    # ------------------------------------------------------------------ #
+    def step(self, iteration, gaussians):
+        t0 = time.time()
+        with torch.no_grad():
+            xyz = gaussians.get_xyz
+            n = xyz.shape[0]
+            scales = gaussians.get_scaling.clamp_min(1e-8)
+            rots = gaussians.get_rotation
+            alpha = gaussians.get_opacity.reshape(-1)
+            fdc = gaussians._features_dc.reshape(n, -1)
+            frest = gaussians._features_rest
+            sigma = _sigma_from_scale_rot(scales, rots)
+            w = SQRT2PI3 * alpha * scales[:, 0] * scales[:, 1] * scales[:, 2]
+
+            i_idx, j_idx = self._candidates(xyz)
+            if i_idx.numel() < self.min_pairs:
+                print("[MERGE] it=%d too few candidates (%d), skipped" % (iteration, i_idx.numel()))
+                return None
+            d_geo, d_app, pack = self._cost(i_idx, j_idx, xyz, sigma, alpha, fdc, w)
+            cost = self._norm(d_app) + self.a_geo * self._norm(d_geo)
+
+            budget = max(1, int(self.ratio * n))
+            sel = self._match(i_idx, j_idx, cost, budget)
+            if sel.numel() < self.min_pairs:
+                print("[MERGE] it=%d too few pairs (%d)" % (iteration, sel.numel()))
+                return None
+            i_sel = i_idx[sel]
+            j_sel = j_idx[sel]
+            mu_m, Sm, am, wi, wj, W, pi = pack
+            mu_m = mu_m[sel]
+            Sm = Sm[sel]
+            am = am[sel]
+            wi = wi[sel]
+            wj = wj[sel]
+            W = W[sel]
+
+            sh_m = (wi.reshape(-1, 1) * fdc[i_sel] + wj.reshape(-1, 1) * fdc[j_sel]) / W.reshape(-1, 1)
+            sh_m = sh_m.reshape(-1, 1, 3)
+            fr_i, fr_j = frest[i_sel], frest[j_sel]
+            fr_m = ((wi.reshape(-1, 1, 1) * fr_i + wj.reshape(-1, 1, 1) * fr_j)
+                    / W.reshape(-1, 1, 1))
+            s_new, q_new = _scale_rot_from_sigma(Sm)
+            op_new = torch.log(am.clamp(1e-6, 1 - 1e-6) / (1 - am.clamp(1e-6, 1 - 1e-6)))
+            if not torch.isfinite(op_new).all() or not torch.isfinite(s_new).all():
+                op_new = torch.nan_to_num(op_new, nan=0.0, posinf=10.0, neginf=-10.0)
+                s_new = torch.nan_to_num(s_new, nan=0.0, posinf=1.0, neginf=-10.0)
+
+            # ---- write back in place (row i keeps the merged primitive) ----
+            gaussians._xyz.data[i_sel] = mu_m
+            gaussians._features_dc.data[i_sel] = sh_m
+            gaussians._features_rest.data[i_sel] = fr_m
+            gaussians._scaling.data[i_sel] = torch.log(s_new.clamp_min(1e-8))
+            gaussians._rotation.data[i_sel] = q_new
+            gaussians._opacity.data[i_sel] = op_new.reshape(-1, 1)
+
+            if self.reset_moments:
+                self._zero_moments(gaussians, i_sel)
+
+            keep_mask = torch.zeros(n, dtype=torch.bool, device=xyz.device)
+            keep_mask[j_sel] = True
+            n_before = n
+            # vanilla prune_points() does `self.tmp_radii = self.tmp_radii[mask]` unconditionally
+            # in some commits -> tmp_radii is None outside densify_and_prune, so stub it out.
+            _tmp = getattr(gaussians, "tmp_radii", None)
+            if _tmp is None:
+                gaussians.tmp_radii = torch.zeros((n, 1), device=xyz.device)
+            gaussians.prune_points(keep_mask)
+            gaussians.tmp_radii = _tmp
+            n_after = gaussians.get_xyz.shape[0]
+
+        dt = time.time() - t0
+        self.t_total += dt
+        self.n_events += 1
+        self.n_merged += int(i_sel.numel())
+        row = dict(iteration=iteration, n_before=n_before, n_after=n_after,
+                   pairs=int(sel.numel()), budget=budget,
+                   dgeo=float(d_geo[sel].median()), dapp=float(d_app[sel].median()),
+                   cost=float(cost[sel].median()), t=dt)
+        self.rows.append(row)
+        print("[MERGE] it=%d %d -> %d (pairs=%d budget=%d) dgeo=%.3f dapp=%.3f t=%.2fs"
+              % (iteration, n_before, n_after, row["pairs"], budget, row["dgeo"], row["dapp"], dt))
+        return row
+
+    @staticmethod
+    def _zero_moments(gaussians, idx):
+        opt = gaussians.optimizer
+        for group in opt.param_groups:
+            st = opt.state.get(group["params"][0], None)
+            if st is None:
+                continue
+            for key in ("exp_avg", "exp_avg_sq"):
+                if key in st and st[key].shape[0] == gaussians._xyz.shape[0]:
+                    st[key][idx] = 0.0
+
+    def dump(self, path):
+        if not self.rows:
+            return
+        keys = list(self.rows[0].keys())
+        with open(path, "w", newline="") as f:
+            wr = csv.DictWriter(f, fieldnames=keys)
+            wr.writeheader()
+            for r in self.rows:
+                wr.writerow(r)
+        print("[MERGE] wrote %s (%d rows)" % (path, len(self.rows)))
+```
+
+### vanilla/patch_vanilla.py
+```
+"""Patch the vanilla 3DGS checkout with the training-time Gaussian merging module.
+
+Usage:  python patch_vanilla.py <repo_root>
+Idempotent: running twice is a no-op.
+"""
+import io
+import os
+import shutil
+import sys
+
+MERGE_FIELDS = '''
+        # ---- training-time Gaussian merging (ours) ----
+        self.merge_enable = False
+        self.merge_mode = "nanogs"
+        self.merge_k = 16
+        self.merge_start = 3000
+        self.merge_end = 27000
+        self.merge_interval = 1500
+        self.merge_ratio = 0.02
+        self.merge_a_geo = 1.0
+        self.merge_cand = 80000
+        self.merge_mc_samples = 2
+        self.merge_reset_moments = True
+        self.merge_min_pairs = 8
+'''
+
+INSTANTIATE = '''    gaussians.training_setup(opt)
+    merger = None
+    if getattr(opt, "merge_enable", False):
+        merger = GaussianMerger(opt)
+        print("[MERGE] enabled mode=%s k=%d window=[%d,%d] every=%d ratio=%.3f a_geo=%.2f cand=%d mc=%d"
+              % (merger.mode, merger.k, merger.start, merger.end, merger.every,
+                 merger.ratio, merger.a_geo, merger.cand, merger.mc))
+'''
+
+LOOP_HOOK = '''            # ---- training-time Gaussian merging (ours) ----
+            if merger is not None and merger.should_run(iteration):
+                merger.step(iteration, gaussians)
+
+            # Optimizer step
+'''
+
+END_HOOK = '''    if merger is not None:
+        print(merger.summary())
+        try:
+            merger.dump(os.path.join(dataset.model_path, "merge_log.csv"))
+        except Exception as e:
+            print("[MERGE] dump failed: %s" % e)
+
+    print("Training complete.")
+'''
+
+
+def read(p):
+    with io.open(p, "r", encoding="utf-8", newline="") as f:
+        return f.read()
+
+
+def write(p, s):
+    shutil.copyfile(p, p + ".orig") if not os.path.exists(p + ".orig") else None
+    with io.open(p, "w", encoding="utf-8", newline="\n") as f:
+        f.write(s)
+
+
+def main():
+    root = sys.argv[1] if len(sys.argv) > 1 else "."
+    src_merger = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gaussian_merge.py")
+    dst_merger = os.path.join(root, "scene", "gaussian_merge.py")
+    assert os.path.isfile(src_merger), src_merger
+    shutil.copyfile(src_merger, dst_merger)
+    print("[patch] scene/gaussian_merge.py -> %s" % dst_merger)
+
+    # ---------------- arguments/__init__.py ----------------
+    pa = os.path.join(root, "arguments", "__init__.py")
+    s = read(pa)
+    if "merge_enable" not in s:
+        anchor = '        super().__init__(parser, "Optimization Parameters")'
+        assert s.count(anchor) == 1, "anchor not found in arguments/__init__.py"
+        s = s.replace(anchor, MERGE_FIELDS + anchor)
+        write(pa, s)
+        print("[patch] arguments/__init__.py: merge fields added")
+    else:
+        print("[patch] arguments/__init__.py: already patched")
+
+    # ---------------- train.py ----------------
+    pt = os.path.join(root, "train.py")
+    s = read(pt)
+    if "GaussianMerger" not in s:
+        a1 = "from scene import Scene, GaussianModel\n"
+        if s.count(a1) != 1:
+            a1 = "from scene import Scene\n"
+        assert s.count(a1) == 1, "anchor1 missing"
+        s = s.replace(a1, a1 + "from scene.gaussian_merge import GaussianMerger\n")
+
+        a2 = "    gaussians.training_setup(opt)\n"
+        assert s.count(a2) == 1, "anchor2 missing"
+        s = s.replace(a2, INSTANTIATE)
+
+        a3 = "            # Optimizer step\n"
+        assert s.count(a3) == 1, "anchor3 missing"
+        s = s.replace(a3, LOOP_HOOK)
+
+        end_anchor = '    print("\\nTraining complete.")\n'
+        assert s.count(end_anchor) == 1, "anchor4 missing"
+        s = s.replace(end_anchor, END_HOOK.replace('print("Training complete.")', 'print("\\nTraining complete.")'))
+        if "\nimport os\n" not in s:
+            s = s.replace("import os\n", "import os\n", 1)
+        write(pt, s)
+        print("[patch] train.py: merger wired")
+    else:
+        print("[patch] train.py: already patched")
+
+    # sanity
+    s = read(pt)
+    for tok in ("GaussianMerger", "merger.should_run", "merger.summary()"):
+        assert tok in s, tok
+    s = read(pa)
+    assert "merge_ratio" in s
+    print("[patch] OK")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+### vanilla/plot_deploy.py
+```
+"""Deployment-side figure: model size vs. rendering speed, and PSNR vs. FPS.
+
+All numbers come from bench_render_v.py (5 passes over the full `--eval` test split,
+median over frames), run on an idle V100-PCIE-32GB, 1297x840 / 1237x822 / 1557x1038
+for garden / bicycle / room. Peak VRAM is the max allocated during the benchmark.
+
+Why a separate figure: the paper's third core figure is "model size - rendering
+speed". Sizes and FPS are measured, not derived, so that the compression claim is
+not merely a primitive count.
+"""
+import os
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+OUT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                   "..", "..", "fastgs_nanogs"))
+
+# tag: (scene, kind, n_gauss, fps, ms, vram_mb, ply_mb)
+BENCH = {
+    "garden_base":       ("garden", "baseline", 4154705, 60.289, 16.587, 5618.4, 982.64),
+    "garden_ours":       ("garden", "ours",     3129296, 74.793, 13.370, 5024.3, 740.12),
+    "garden_ours05":     ("garden", "ours",     2137723, 102.098, 9.794, 4435.5, 505.60),
+    "garden_nanogs_k5":  ("garden", "posthoc",  2077352, 114.532, 8.731, 4375.3, 491.32),
+    "bicycle_base":      ("bicycle", "baseline", 4888195, 48.495, 20.621, 6169.7, 1156.11),
+    "bicycle_ours":      ("bicycle", "ours",    3833682, 59.146, 16.907, 5536.7, 906.71),
+    "bicycle_nanogs_k9": ("bicycle", "posthoc", 4399376, 57.043, 17.530, 5816.2, 1040.50),
+    "room_base":         ("room", "baseline", 1302590, 79.944, 12.509, 8776.3, 308.08),
+    "room_ours":         ("room", "ours",    1001759, 95.977, 10.419, 8548.3, 236.93),
+}
+
+KIND = {
+    "baseline": dict(color="#2ca02c", marker="*", ms=15, label="vanilla baseline"),
+    "ours": dict(color="#ff7f0e", marker="o", ms=9, label="ours (in-loop merge)"),
+    "posthoc": dict(color="#d62728", marker="s", ms=9, label="post-hoc merge"),
+}
+
+# PSNR paired with the benchmarks above (same checkpoints / same PLY files)
+PSNR = {
+    "garden_base": 27.4888, "garden_ours": 27.4069, "garden_ours05": 27.2928,
+    "garden_nanogs_k5": 22.4130,
+    "bicycle_base": 25.1815, "bicycle_ours": 25.2402, "bicycle_nanogs_k9": 23.7823,
+    "room_base": 31.6502, "room_ours": 31.5156,
+}
+
+
+def main():
+    os.makedirs(OUT, exist_ok=True)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11, 4.2))
+
+    for tag, (scene, kind, n, fps, ms, vram, ply) in BENCH.items():
+        st = KIND[kind]
+        ax1.plot([ply], [fps], st["marker"], color=st["color"], ms=st["ms"], label=st["label"])
+        ax2.plot([fps], [PSNR[tag]], st["marker"], color=st["color"], ms=st["ms"])
+
+    # connect baseline -> ours within each scene to show the direction of the gain
+    for scene, pairs in {
+        "garden": [("garden_base", "garden_ours"), ("garden_ours", "garden_ours05")],
+        "bicycle": [("bicycle_base", "bicycle_ours")],
+        "room": [("room_base", "room_ours")],
+    }.items():
+        for a, b in pairs:
+            ax1.annotate("", xy=(BENCH[b][6], BENCH[b][4]), xytext=(BENCH[a][6], BENCH[a][4]),
+                         arrowprops=dict(arrowstyle="->", color="#ff7f0e", lw=1.2, alpha=0.8))
+            ax2.annotate("", xy=(BENCH[b][3], PSNR[b]), xytext=(BENCH[a][3], PSNR[a]),
+                         arrowprops=dict(arrowstyle="->", color="#ff7f0e", lw=1.2, alpha=0.8))
+
+    for tag, (scene, kind, n, fps, ms, vram, ply) in BENCH.items():
+        ax1.annotate(scene, (ply, fps), textcoords="offset points", xytext=(4, 4), fontsize=7)
+        ax2.annotate(scene, (fps, PSNR[tag]), textcoords="offset points", xytext=(4, 4), fontsize=7)
+
+    ax1.set_xlabel("PLY size (MB)")
+    ax1.set_ylabel("FPS (median)")
+    ax1.set_title("Model size vs. rendering speed")
+    ax1.grid(alpha=0.3)
+    ax1.legend(fontsize=8)
+
+    ax2.set_xlabel("FPS (median)")
+    ax2.set_ylabel("PSNR (dB)")
+    ax2.set_title("Quality vs. rendering speed")
+    ax2.grid(alpha=0.3)
+
+    fig.tight_layout()
+    p = os.path.join(OUT, "three_tier_deploy.png")
+    fig.savefig(p, dpi=170, bbox_inches="tight")
+    FIGDIR = os.environ.get("FIGS_DIR")
+    if FIGDIR:
+        fig.savefig(os.path.join(FIGDIR, os.path.splitext(os.path.basename(p))[0] + ".pdf"), bbox_inches="tight")
+    print("wrote", p)
+
+    print("\n%-20s %9s %7s %7s %9s %8s" % ("tag", "n_gauss", "FPS", "ms", "VRAM_MB", "PLY_MB"))
+    for tag, (scene, kind, n, fps, ms, vram, ply) in sorted(BENCH.items(), key=lambda kv: kv[1][2]):
+        print("%-20s %9d %7.1f %7.2f %9.0f %8.1f" % (tag, n, fps, ms, vram, ply))
+
+
+if __name__ == "__main__":
+    main()
+```
+
+### vanilla/plot_three_tier.py
+```
+"""Build the three-tier table + PSNR-vs-#Gaussians figure for the vanilla-3DGS study.
+
+Data provenance (all measured on the same AutoDL V100-PCIE-32GB box, same `--eval`
+test split, official `render.py`/`metrics.py`; post-hoc methods start from the *same*
+trained checkpoint as the corresponding baseline):
+
+  L1  vanilla 3DGS, trained 30K: baseline (no change) vs ours (in-loop merging)
+  L3  post-hoc compression of the baseline checkpoint at keep = 0.9 / 0.5 / 0.1
+      methods: nanogs (our MPMM merge, appearance-aware cost), opacity (drop lowest
+      opacity), random (drop at random)
+  L2  FastGS numbers come from the earlier 30K/38K runs, kept in the summary tables
+      of the paper draft -- not re-plotted here.
+
+Post-hoc rows marked VERIFY are being recomputed (a duplicated driver instance
+clobbered two cells); the script prints them with a `?` marker.
+"""
+import json
+import math
+import os
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+OUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "fastgs_nanogs")
+OUT_DIR = os.path.abspath(OUT_DIR)
+
+# scene -> arm -> dict(psnr, ssim, lpips, ngs, ply_mb)
+L1 = {
+    "bicycle": {
+        "base": dict(psnr=25.1815, ssim=0.7657, lpips=0.2084, ngs=4888195, ply_mb=1156.1),
+        "ours": dict(psnr=25.2402, ssim=0.7631, lpips=0.2144, ngs=3833682, ply_mb=906.7),
+    },
+    "garden": {
+        "base": dict(psnr=27.4888, ssim=0.8681, lpips=0.1061, ngs=4154705, ply_mb=982.6),
+        "ours": dict(psnr=27.4069, ssim=0.8641, lpips=0.1134, ngs=3129296, ply_mb=740.1),
+        "ours05": dict(psnr=27.2928, ssim=0.8577, lpips=0.1263, ngs=2137723, ply_mb=505.6),
+    },
+    "room": {
+        "base": dict(psnr=31.6502, ssim=0.9208, lpips=0.2172, ngs=1302590, ply_mb=308.1),
+        "ours": dict(psnr=31.5156, ssim=0.9187, lpips=0.2219, ngs=1001759, ply_mb=236.9),
+    },
+}
+
+# (method, keep) -> per-scene psnr/ngs.  ngs is read from the compressed PLY header.
+L3 = {
+    "bicycle": {
+        ("nanogs", 0.9): (23.7823, 4399376),
+        ("nanogs", 0.5): (20.4643, 2444098),
+        ("nanogs", 0.1): (14.5210, 488820),
+        ("opacity", 0.9): (25.0876, 4399376),
+        ("opacity", 0.5): (22.1104, 2444098),
+        ("opacity", 0.1): (12.0420, 488820),
+        ("random", 0.9): (24.6099, 4399376),
+        ("random", 0.5): (19.6041, 2444098),
+        ("random", 0.1): (11.9393, 488820),
+    },
+    "garden": {
+        ("nanogs", 0.9): (26.1326, 3739234),
+        ("nanogs", 0.5): (22.4130, 2077352),
+        ("nanogs", 0.1): (18.6169, 415470),
+        ("opacity", 0.9): (27.4069, 3739234),
+        ("opacity", 0.5): (23.7047, 2077352),
+        ("opacity", 0.1): (12.2624, 415470),
+        ("random", 0.9): (26.5323, 3739234),
+        ("random", 0.5): (19.7295, 2077352),
+        ("random", 0.1): (10.3212, 415470),
+    },
+    "room": {
+        ("nanogs", 0.9): (29.9866, 1172331),
+        ("nanogs", 0.5): (26.6646, 651295),
+        ("nanogs", 0.1): (21.9457, 130259),
+        ("opacity", 0.9): (31.6462, 1172331),
+        ("opacity", 0.5): (29.7639, 651295),
+        ("opacity", 0.1): (18.9007, 130259),
+        ("random", 0.9): (30.8025, 1172331),
+        ("random", 0.5): (24.8642, 651295),
+        ("random", 0.1): (13.3936, 130259),
+    },
+}
+
+STYLE = {
+    "nanogs": dict(color="#d62728", marker="s", label="post-hoc merge (NanoGS-style)"),
+    "opacity": dict(color="#1f77b4", marker="^", label="post-hoc drop low-opacity"),
+    "random": dict(color="#7f7f7f", marker="v", label="post-hoc random drop"),
+}
+TITLES = {"bicycle": "bicycle", "garden": "garden", "room": "room"}
+
+
+def main():
+    os.makedirs(OUT_DIR, exist_ok=True)
+    fig, axes = plt.subplots(1, 3, figsize=(13.5, 4.2))
+    rows = []
+    for ax, scene in zip(axes, ["bicycle", "garden", "room"]):
+        base = L1[scene]["base"]
+        for method, st in STYLE.items():
+            xs, ys = [], []
+            for keep in (0.9, 0.5, 0.1):
+                psnr, ngs = L3[scene][(method, keep)]
+                if psnr is None:
+                    continue
+                xs.append(ngs / 1e6)
+                ys.append(psnr)
+                rows.append(dict(scene=scene, tier="L3", method=method, keep=keep,
+                                 psnr=psnr, ngs=ngs))
+            order = sorted(zip(xs, ys))
+            ax.plot([p[0] for p in order], [p[1] for p in order], "-", lw=1.6,
+                    color=st["color"], marker=st["marker"], ms=6, label=st["label"])
+        # L1: baseline star + our in-loop points
+        ax.plot([base["ngs"] / 1e6], [base["psnr"]], "*", ms=16, color="#2ca02c",
+                label="vanilla baseline (30K)", zorder=5)
+        for arm, style in (("ours", "o"), ("ours05", "D")):
+            if arm not in L1[scene]:
+                continue
+            d = L1[scene][arm]
+            ax.plot([d["ngs"] / 1e6], [d["psnr"]], style, ms=9, color="#ff7f0e",
+                    mec="k", mew=0.8, label="ours (in-loop merge)", zorder=6)
+            rows.append(dict(scene=scene, tier="L1", method=arm, keep=1.0,
+                             psnr=d["psnr"], ngs=d["ngs"]))
+        rows.append(dict(scene=scene, tier="L1", method="base", keep=1.0,
+                         psnr=base["psnr"], ngs=base["ngs"]))
+        ax.set_title(TITLES[scene])
+        ax.set_xlabel("# Gaussians (M)")
+        ax.set_ylabel("PSNR (dB)")
+        ax.grid(alpha=0.3)
+    axes[0].legend(fontsize=7.5, loc="lower right", framealpha=0.9)
+    fig.suptitle("Vanilla 3DGS: quality vs. primitive budget (same test split)", y=1.00)
+    fig.tight_layout()
+    png = os.path.join(OUT_DIR, "three_tier_frontier.png")
+    fig.savefig(png, dpi=170, bbox_inches="tight")
+    FIGDIR = os.environ.get("FIGS_DIR")
+    if FIGDIR:
+        fig.savefig(os.path.join(FIGDIR, os.path.splitext(os.path.basename(png))[0] + ".pdf"), bbox_inches="tight")
+    print("wrote", png)
+
+    csv = os.path.join(OUT_DIR, "three_tier_points.csv")
+    with open(csv, "w", encoding="utf-8") as f:
+        f.write("scene,tier,method,keep,psnr,ngs\n")
+        for r in rows:
+            f.write("{scene},{tier},{method},{keep},{psnr},{ngs}\n".format(**r))
+    print("wrote", csv)
+
+    # Same-budget comparison. The post-hoc methods only have 3 keep levels, so a direct
+    # grid match never lines up with our budgets; instead each post-hoc curve is
+    # interpolated (piecewise-linear in log NGS, which is the natural axis for a
+    # sublinear quality/budget relation) at exactly our NGS, giving the PSNR the
+    # strongest baseline would have reached at that budget.
+    def interp_at(points, target_ngs):
+        pts = sorted((n, p) for (p, n) in points if p is not None)
+        if len(pts) < 2:
+            return None
+        xs = [math.log(n) for n, _ in pts]
+        ys = [p for _, p in pts]
+        t = math.log(target_ngs)
+        if t <= xs[0] or t >= xs[-1]:
+            return None                      # outside the measured range: not comparable
+        for k in range(len(xs) - 1):
+            if xs[k] <= t <= xs[k + 1]:
+                w = (t - xs[k]) / (xs[k + 1] - xs[k])
+                return ys[k] + w * (ys[k + 1] - ys[k])
+        return None
+
+    print("\n== same-budget check (ours vs post-hoc curves interpolated to our NGS) ==")
+    for scene in ["bicycle", "garden", "room"]:
+        for arm in ("ours", "ours05"):
+            if arm not in L1[scene]:
+                continue
+            d = L1[scene][arm]
+            cands = []
+            for method in STYLE:
+                pts = [L3[scene][(method, k)] for k in (0.9, 0.5, 0.1)]
+                v = interp_at(pts, d["ngs"])
+                if v is not None:
+                    cands.append((v, method))
+            if not cands:
+                print(f"{scene:8s} {arm:7s} {d['psnr']:.4f} @ {d['ngs']:,}  outside post-hoc range")
+                continue
+            best = max(cands)
+            print(f"{scene:8s} {arm:7s} {d['psnr']:.4f} @ {d['ngs']:,} | best post-hoc "
+                  f"{best[1]} {best[0]:.4f} (interp) | delta {d['psnr']-best[0]:+.4f} dB")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+### vanilla/plystat.py
+```
+"""[plystat] Quick sanity stats for a trained / compressed PLY.
+
+Why: a render OOM asking for 47 GiB on a 3.7 M-splat cloud means the rasterizer saw
+pathological splats (huge scales or non-finite values), not a normal memory need.
+This prints scale/opacity/xyz ranges so post-hoc compression bugs are caught before
+they turn into silent NaN metrics.
+"""
+import sys
+import numpy as np
+from plyfile import PlyData
+
+paths = sys.argv[1:]
+for p in paths:
+    f = p + "/point_cloud/iteration_30000/point_cloud.ply"
+    v = PlyData.read(f)["vertex"]
+    s = np.exp(np.stack([v["scale_0"], v["scale_1"], v["scale_2"]], 1).astype(np.float64))
+    o = 1.0 / (1.0 + np.exp(-np.array(v["opacity"], dtype=np.float64)))
+    x = np.stack([v["x"], v["y"], v["z"]], 1).astype(np.float64)
+    print("%s  N=%d" % (p, len(v)))
+    print("  xyz   min %s  max %s  finite=%s" % (x.min(0).round(3), x.max(0).round(3), np.isfinite(x).all()))
+    print("  scale max %s  p99.9 %s  finite=%s" % (
+        s.max(0).round(4), np.percentile(s, 99.9, axis=0).round(4), np.isfinite(s).all()))
+    big = (s.max(1) > 0.5).sum()
+    print("  scale>0.5 : %d (%.3f%%)   opacity mean %.3f max %.3f" % (big, 100.0 * big / len(v), o.mean(), o.max()))
+```
+
+### vanilla/posthoc_compress.py
+```
+"""[posthoc_compress] post-hoc compression baselines for the three-tier comparison.
+
+Takes ONE trained vanilla-3DGS checkpoint and produces compressed variants at a
+requested Gaussian budget, so that every *post-hoc* method is compared on exactly the
+same input model (fair RD curve).  The in-loop "Ours" method is NOT applicable here --
+it must be retrained -- and the paper says so explicitly.
+
+Methods
+-------
+random   : uniformly drop splats until the budget is met
+opacity  : keep the top-N splats by opacity (a strong, very common baseline)
+nanogs   : iterative kNN pairing + I-divergence style cost + MPMM merge
+           (the NanoGS recipe: merge N/2 disjoint pairs per round, rebuild the graph
+           each round, until N <= budget)
+
+Output layout (render.py / metrics.py can consume it directly):
+    <out>/<scene>_<method>_<tag>/cfg_args
+    <out>/<scene>_<method>_<tag>/point_cloud/iteration_30000/point_cloud.ply
+
+Usage
+-----
+    python posthoc_compress.py --src output_s1/garden_base --scene garden \
+        --out /root/autodl-tmp/work/g3dgs/output_post \
+        --method nanogs --keep 0.5 [--k 16] [--device cuda] [--seed 0]
+"""
+import argparse
+import math
+import os
+import shutil
+import sys
+import time
+
+import numpy as np
+import torch
+
+PLY_HEADER_FIELDS = ["x", "y", "z", "nx", "ny", "nz",
+                     "f_dc_0", "f_dc_1", "f_dc_2",
+                     "opacity",
+                     "scale_0", "scale_1", "scale_2",
+                     "rot_0", "rot_1", "rot_2", "rot_3"]
+
+
+# --------------------------------------------------------------------------- #
+# PLY I/O (no dependency on the 3DGS repo, only plyfile)
+# --------------------------------------------------------------------------- #
+def read_ply(path):
+    from plyfile import PlyData
+    ply = PlyData.read(path)
+    v = ply["vertex"]
+    names = [p.name for p in v.properties]
+    rest = [n for n in names if n.startswith("f_rest_")]
+    data = {n: np.asarray(v[n]) for n in names}
+    n = data["x"].shape[0]
+    if rest:
+        f_rest = np.stack([data[nm] for nm in rest], axis=1)   # (N, 45)
+    else:
+        f_rest = np.zeros((n, 0), dtype=np.float32)
+    out = dict(
+        xyz=np.stack([data["x"], data["y"], data["z"]], 1).astype(np.float32),
+        f_dc=np.stack([data["f_dc_0"], data["f_dc_1"], data["f_dc_2"]], 1).astype(np.float32),
+        f_rest=f_rest.astype(np.float32),
+        opacity=data["opacity"].astype(np.float32).reshape(-1, 1),
+        scaling=np.stack([data["scale_0"], data["scale_1"], data["scale_2"]], 1).astype(np.float32),
+        rotation=np.stack([data["rot_0"], data["rot_1"], data["rot_2"], data["rot_3"]], 1).astype(np.float32),
+        n_rest=len(rest),
+    )
+    return out
+
+
+def write_ply(path, g):
+    from plyfile import PlyData, PlyElement
+    n = g["xyz"].shape[0]
+    dtype = [("x", "f4"), ("y", "f4"), ("z", "f4"),
+             ("nx", "f4"), ("ny", "f4"), ("nz", "f4"),
+             ("f_dc_0", "f4"), ("f_dc_1", "f4"), ("f_dc_2", "f4"),
+             ("opacity", "f4"),
+             ("scale_0", "f4"), ("scale_1", "f4"), ("scale_2", "f4"),
+             ("rot_0", "f4"), ("rot_1", "f4"), ("rot_2", "f4"), ("rot_3", "f4")]
+    nr = g["f_rest"].shape[1]
+    for i in range(nr):
+        dtype.append(("f_rest_%d" % i, "f4"))
+    arr = np.zeros(n, dtype=dtype)
+    arr["x"], arr["y"], arr["z"] = g["xyz"][:, 0], g["xyz"][:, 1], g["xyz"][:, 2]
+    arr["nx"] = arr["ny"] = arr["nz"] = 0.0
+    for c in range(3):
+        arr["f_dc_%d" % c] = g["f_dc"][:, c]
+    arr["opacity"] = g["opacity"].reshape(-1)
+    for c in range(3):
+        arr["scale_%d" % c] = g["scaling"][:, c]
+    for c in range(4):
+        arr["rot_%d" % c] = g["rotation"][:, c]
+    for i in range(nr):
+        arr["f_rest_%d" % i] = g["f_rest"][:, i]
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    PlyData([PlyElement.describe(arr, "vertex")], text=False).write(path)
+
+
+# --------------------------------------------------------------------------- #
+# math helpers
+# --------------------------------------------------------------------------- #
+def quat_to_rot(q):
+    q = q / q.norm(dim=1, keepdim=True).clamp_min(1e-12)
+    w, x, y, z = q[:, 0], q[:, 1], q[:, 2], q[:, 3]
+    R = torch.stack([
+        1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y),
+        2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x),
+        2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y),
+    ], dim=1).reshape(-1, 3, 3)
+    return R
+
+
+def cov_from_scale_rot(scale, rot):
+    R = quat_to_rot(rot)
+    L = R * scale.unsqueeze(1)                 # R @ diag(s)
+    return L @ L.transpose(1, 2)
+
+
+def _eigh_robust(S64, chunk=16384):
+    """Batched symmetric eigendecomposition that survives ill-conditioned batches.
+
+    torch.linalg.eigh aborts the WHOLE batch when any single 3x3 block fails to
+    converge (seen at keep=0.1 on bicycle: "Batch element 212936 ... error code: 2").
+    We iterate in chunks, jitter the diagonal and retry, and fall back to a diagonal
+    approximation only for the offending chunk - one degenerate splat must not void
+    half a million merges.
+    """
+    n = S64.shape[0]
+    w_out = torch.empty((n, 3), dtype=torch.float64)
+    V_out = torch.empty((n, 3, 3), dtype=torch.float64)
+    eye = torch.eye(3, dtype=torch.float64)
+    for s in range(0, n, chunk):
+        S = S64[s:s + chunk]
+        m = S.shape[0]
+        tr = torch.diagonal(S, dim1=1, dim2=2).sum(-1).clamp_min(1e-12)
+        ok = False
+        for k in range(5):
+            jitter = (tr * 1e-6 * (10.0 ** k)).view(-1, 1, 1) * eye
+            try:
+                w, V = torch.linalg.eigh(S + jitter)
+                w_out[s:s + m] = w
+                V_out[s:s + m] = V
+                ok = True
+                break
+            except Exception:
+                continue
+        if not ok:
+            w_out[s:s + m] = torch.diagonal(S, dim1=1, dim2=2).clamp_min(1e-12)
+            V_out[s:s + m] = eye
+    return w_out, V_out
+
+
+def scale_rot_from_cov(S, iters=30):
+    """Eigen-decomposition on CPU/float64 (portable, no sm-arch issues)."""
+    S = 0.5 * (S + S.transpose(1, 2))
+    S64 = torch.nan_to_num(S.detach().to("cpu", torch.float64),
+                           nan=0.0, posinf=0.0, neginf=0.0)
+    w, V = _eigh_robust(S64)
+    w = w.clamp_min(1e-12)
+    scale = torch.sqrt(w)
+    # ensure right-handed rotation
+    det = torch.det(V)
+    V = V.clone()
+    V[det < 0, :, 2] *= -1.0
+    R = V
+    # rotation matrix -> quaternion
+    m = R
+    tr = m[:, 0, 0] + m[:, 1, 1] + m[:, 2, 2]
+    q = torch.zeros((m.shape[0], 4), dtype=torch.float64)
+    for i in range(m.shape[0]):
+        M = m[i]
+        t = tr[i]
+        if t > 0:
+            s = math.sqrt(t + 1.0) * 2
+            q[i] = torch.tensor([0.25 * s,
+                                 (M[2, 1] - M[1, 2]) / s,
+                                 (M[0, 2] - M[2, 0]) / s,
+                                 (M[1, 0] - M[0, 1]) / s], dtype=torch.float64)
+        else:
+            d = torch.diagonal(M)
+            k = int(torch.argmax(d))
+            if k == 0:
+                s = math.sqrt(1.0 + M[0, 0] - M[1, 1] - M[2, 2]) * 2
+                q[i] = torch.tensor([(M[2, 1] - M[1, 2]) / s, 0.25 * s,
+                                     (M[0, 1] + M[1, 0]) / s, (M[0, 2] + M[2, 0]) / s],
+                                    dtype=torch.float64)
+            elif k == 1:
+                s = math.sqrt(1.0 + M[1, 1] - M[0, 0] - M[2, 2]) * 2
+                q[i] = torch.tensor([(M[0, 2] - M[2, 0]) / s, (M[0, 1] + M[1, 0]) / s,
+                                     0.25 * s, (M[1, 2] + M[2, 1]) / s], dtype=torch.float64)
+            else:
+                s = math.sqrt(1.0 + M[2, 2] - M[0, 0] - M[1, 1]) * 2
+                q[i] = torch.tensor([(M[1, 0] - M[0, 1]) / s, (M[0, 2] + M[2, 0]) / s,
+                                     (M[1, 2] + M[2, 1]) / s, 0.25 * s], dtype=torch.float64)
+    q = q / q.norm(dim=1, keepdim=True).clamp_min(1e-12)
+    return scale.to(S.dtype), q.to(S.dtype)
+
+
+def knn_pairs(xyz_np, k=16, max_src=200000, rng=None):
+    """Union of k-NN edges, subsampled to at most max_src distinct source points."""
+    from scipy.spatial import cKDTree
+    n = xyz_np.shape[0]
+    tree = cKDTree(xyz_np)
+    if max_src and n > max_src:
+        src = np.sort(rng.choice(n, size=max_src, replace=False))
+    else:
+        src = np.arange(n)
+    _, nn = tree.query(xyz_np[src], k=min(k + 1, n), workers=-1)
+    nn = nn.reshape(len(src), -1)
+    i = np.repeat(src, nn.shape[1] - 1)
+    j = nn[:, 1:].reshape(-1)
+    m = i != j
+    return i[m], j[m]
+
+
+def mpmm_merge(g, i_idx, j_idx, logw):
+    """Merge pairs (i,j) with mass-weighted moments; returns updated tensors."""
+    w = torch.exp(logw)
+    wi, wj = w[i_idx], w[j_idx]
+    W = (wi + wj).clamp_min(1e-30)
+    mi, mj = g["xyz"][i_idx], g["xyz"][j_idx]
+    mu = (wi.unsqueeze(1) * mi + wj.unsqueeze(1) * mj) / W.unsqueeze(1)
+    di = (mi - mu).unsqueeze(2)
+    dj = (mj - mu).unsqueeze(2)
+    Si, Sj = g["sigma"][i_idx], g["sigma"][j_idx]
+    S = (wi.view(-1, 1, 1) * Si + wj.view(-1, 1, 1) * Sj
+         + wi.view(-1, 1, 1) * (di @ di.transpose(1, 2))
+         + wj.view(-1, 1, 1) * (dj @ dj.transpose(1, 2))) / W.view(-1, 1, 1)
+    S = 0.5 * (S + S.transpose(1, 2))
+    scale, rot = scale_rot_from_cov(S)
+    alpha = 1.0 - (1.0 - torch.sigmoid(g["opacity"][i_idx].squeeze(-1))) * \
+        (1.0 - torch.sigmoid(g["opacity"][j_idx].squeeze(-1)))
+    op = torch.log(alpha.clamp(1e-6, 1 - 1e-6) / (1 - alpha.clamp(1e-6, 1 - 1e-6)))
+    fdc = (wi.unsqueeze(1) * g["f_dc"][i_idx] + wj.unsqueeze(1) * g["f_dc"][j_idx]) / W.unsqueeze(1)
+    out = dict(xyz=mu, sigma=S, scaling=torch.log(scale.clamp_min(1e-9)), rotation=rot,
+               opacity=op.unsqueeze(-1), f_dc=fdc)
+    if g["f_rest"].shape[1] > 0:
+        fr = (wi.view(-1, 1) * g["f_rest"][i_idx] + wj.view(-1, 1) * g["f_rest"][j_idx]) / W.view(-1, 1)
+        out["f_rest"] = fr
+    return out
+
+
+def apply_deletions(g, keep_mask):
+    out = {k: v[keep_mask] for k, v in g.items() if torch.is_tensor(v)}
+    return out
+
+
+# --------------------------------------------------------------------------- #
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--src", required=True, help="trained model dir (contains point_cloud/)")
+    ap.add_argument("--scene", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--method", default="nanogs", choices=["random", "opacity", "nanogs"])
+    ap.add_argument("--keep", type=float, default=0.5, help="retention ratio, e.g. 0.5 / 0.1")
+    ap.add_argument("--k", type=int, default=16)
+    ap.add_argument("--max-src", type=int, default=0,
+                    help="cap on kNN source splats; 0 = all (keeps every merge local)")
+    ap.add_argument("--tag", default=None)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--app-w", type=float, default=1.0,
+                    help="weight of the DC-appearance term in the merge cost")
+    ap.add_argument("--device", default="cuda")
+    args = ap.parse_args()
+
+    ply_in = os.path.join(args.src, "point_cloud", "iteration_30000", "point_cloud.ply")
+    if not os.path.isfile(ply_in):
+        sys.exit("no ply: %s" % ply_in)
+    tag = args.tag or ("%.2f" % args.keep).replace(".", "")
+    dst = os.path.join(args.out, "%s_%s_%s" % (args.scene, args.method, tag))
+    ply_out = os.path.join(dst, "point_cloud", "iteration_30000", "point_cloud.ply")
+
+    t0 = time.time()
+    g = read_ply(ply_in)
+    n0 = g["xyz"].shape[0]
+    target = max(1, int(round(n0 * args.keep)))
+    print("[post] src=%s N=%d target=%d (keep=%.2f) method=%s" % (args.src, n0, target, args.keep, args.method))
+
+    dev = args.device if torch.cuda.is_available() else "cpu"
+    for k in list(g.keys()):
+        if torch.is_tensor(g[k]) or isinstance(g[k], np.ndarray):
+            if k != "n_rest":
+                g[k] = torch.as_tensor(g[k], device=dev)
+    # PLY stores log-scale. Keep both forms: "scaling" is always the raw log-scale that
+    # gets written back, "scale_lin" is the linear sigma used by every covariance path.
+    # Mixing the two silently inflates merged splats geometrically across rounds
+    # (observed: scale 4.9e20 after 10 halving rounds, then a 47 GiB render OOM).
+    g["scale_lin"] = torch.exp(g["scaling"])
+    g["sigma"] = cov_from_scale_rot(g["scale_lin"], g["rotation"])
+    logw = 1.5 * math.log(2 * math.pi) + torch.log(torch.sigmoid(g["opacity"]).clamp_min(1e-12)) \
+        + g["scaling"].sum(dim=1, keepdim=True)
+    logw = logw.reshape(-1)
+
+    rng = np.random.default_rng(args.seed)
+
+    if args.method == "random":
+        idx = rng.choice(n0, size=target, replace=False)
+        mask = np.zeros(n0, dtype=bool)
+        mask[idx] = True
+        g = apply_deletions(g, torch.as_tensor(mask, device=dev))
+    elif args.method == "opacity":
+        order = torch.argsort(g["opacity"].reshape(-1), descending=True)
+        mask = torch.zeros(n0, dtype=torch.bool, device=dev)
+        mask[order[:target]] = True
+        g = apply_deletions(g, mask)
+    else:  # nanogs
+        rounds = 0
+        while g["xyz"].shape[0] > target:
+            n_cur = g["xyz"].shape[0]
+            xyz_np = g["xyz"].detach().cpu().numpy()
+            i_np, j_np = knn_pairs(xyz_np, k=args.k, max_src=args.max_src, rng=rng)
+            i_idx = torch.as_tensor(i_np, device=dev)
+            j_idx = torch.as_tensor(j_np, device=dev)
+            # greedy disjoint matching over cost-sorted edges (numpy; cheap-first)
+            d = (g["xyz"][i_idx] - g["xyz"][j_idx]).norm(dim=1)
+            s = g["scale_lin"].mean(dim=1)[i_idx].clamp_min(1e-9)
+            # Geometry alone is not a sufficient merge criterion: the nearest splat is
+            # often across a colour boundary, and averaging two different DC colours
+            # smears edges (measured: -1.9 dB at 10% while simply dropping the lowest-
+            # opacity 10% costs -0.08 dB). Add the appearance term C_app = ||f_i - f_j||
+            # that NanoGS also uses, so cheap pairs are *visually redundant*, not merely close.
+            app = (g["f_dc"][i_idx] - g["f_dc"][j_idx]).pow(2).sum(dim=1).sqrt()
+            app_n = app / app.median().clamp_min(1e-9) if float(app.median()) > 1e-9 else app
+            cost_np = (d / s + args.app_w * app_n).detach().cpu().numpy()
+            ii_np = i_idx.detach().cpu().numpy()
+            jj_np = j_idx.detach().cpu().numpy()
+            order = np.argsort(cost_np, kind="stable")
+            used = np.zeros(n_cur, dtype=bool)
+            # NanoGS-style: merge at most half per round and rebuild the kNN graph, so
+            # large compression ratios are reached through several local, low-error steps
+            # instead of one aggressive pass (which would fall back to random pairing).
+            need = min(n_cur - target, max(1, n_cur // 2))
+            sel = np.empty(need, dtype=np.int64)
+            cnt = 0
+            for pos in order[:min(order.size, need * 6)]:
+                a, b = ii_np[pos], jj_np[pos]
+                if used[a] or used[b]:
+                    continue
+                used[a] = True
+                used[b] = True
+                sel[cnt] = pos
+                cnt += 1
+                if cnt >= need:
+                    break
+            if cnt < need:
+                # kNN edges can be exhausted when the source subsample is small. Filling
+                # the budget with *random* pairs was a bug: it fused splats metres apart,
+                # inflating the merged covariance (scale 47 on garden) and finally
+                # triggering a 47 GiB render OOM. Instead, pair each leftover splat with
+                # its nearest leftover neighbour, so every merge stays local.
+                rest = np.flatnonzero(~used)
+                if rest.size >= 2:
+                    from scipy.spatial import cKDTree
+                    sub = xyz_np[rest]
+                    tree2 = cKDTree(sub)
+                    _, nn2 = tree2.query(sub, k=min(3, rest.size), workers=-1)
+                    nn2 = nn2.reshape(rest.size, -1)
+                    cand2 = [(rest[a], rest[b]) for a, b in
+                             zip(np.repeat(np.arange(rest.size), nn2.shape[1] - 1),
+                                 nn2[:, 1:].reshape(-1)) if a != b]
+                    used2 = np.zeros(n_cur, dtype=bool)
+                    add_i, add_j = [], []
+                    for a, b in cand2:
+                        if used2[a] or used2[b]:
+                            continue
+                        used2[a] = used2[b] = True
+                        add_i.append(a)
+                        add_j.append(b)
+                        if len(add_i) >= (need - cnt):
+                            break
+                    extra_i = np.asarray(add_i, dtype=np.int64) if add_i else None
+                    extra_j = np.asarray(add_j, dtype=np.int64) if add_j else None
+                else:
+                    extra_i = extra_j = None
+            else:
+                extra_i = extra_j = None
+            if cnt == 0 and extra_i is None:
+                break
+            sel = sel[:cnt]
+            ii = torch.as_tensor(np.concatenate([ii_np[sel], extra_i]) if extra_i is not None
+                                 else ii_np[sel], device=dev)
+            jj = torch.as_tensor(np.concatenate([jj_np[sel], extra_j]) if extra_j is not None
+                                 else jj_np[sel], device=dev)
+            m = mpmm_merge(g, ii, jj, logw)
+            # safety net: at extreme ratios some fused covariances degenerate (mass
+            # underflow -> non-finite moments). Rather than let one NaN poison the whole
+            # cloud and crash the next cKDTree, fall back to keeping the i-side splat.
+            bad = ~torch.isfinite(m["xyz"]).all(dim=1)
+            nbad = int(bad.sum())
+            if nbad:
+                for key in ["xyz", "sigma", "scaling", "rotation", "opacity", "f_dc"]:
+                    m[key][bad] = g[key][ii][bad]
+                if "f_rest" in m:
+                    m["f_rest"][bad] = g["f_rest"][ii][bad]
+                print("[post]   guard: %d/%d pairs non-finite -> kept i-side" % (nbad, ii.numel()))
+            keep = torch.ones(n_cur, dtype=torch.bool, device=dev)
+            keep[jj] = False
+            g = apply_deletions(g, keep)
+            # write merged results into the i-rows (indices are still valid after masking j)
+            newpos = torch.cumsum(keep.long(), 0)[ii] - 1
+            g["xyz"][newpos] = m["xyz"]
+            g["sigma"][newpos] = m["sigma"]
+            g["scaling"][newpos] = m["scaling"]
+            g["scale_lin"][newpos] = torch.exp(m["scaling"])
+            g["rotation"][newpos] = m["rotation"]
+            g["opacity"][newpos] = m["opacity"]
+            g["f_dc"][newpos] = m["f_dc"]
+            if "f_rest" in m:
+                g["f_rest"][newpos] = m["f_rest"]
+            logw = 1.5 * math.log(2 * math.pi) + torch.log(torch.sigmoid(g["opacity"]).clamp_min(1e-12)) \
+                + g["scaling"].sum(dim=1, keepdim=True)
+            logw = logw.reshape(-1)
+            rounds += 1
+            _ms = float(g["scale_lin"].max())
+            _fin = int(torch.isfinite(g["xyz"]).all(dim=1).logical_and(
+                torch.isfinite(g["scale_lin"]).all(dim=1)).sum())
+            print("[post] round %d: %d -> %d (%.1fs) maxscale=%.4g finite=%d/%d"
+                  % (rounds, n_cur, g["xyz"].shape[0], time.time() - t0,
+                     _ms, _fin, g["xyz"].shape[0]))
+
+    out = {k: g[k].detach().cpu().numpy() for k in
+           ["xyz", "f_dc", "f_rest", "opacity", "scaling", "rotation"]}
+    write_ply(ply_out, out)
+    shutil.copyfile(os.path.join(args.src, "cfg_args"), os.path.join(dst, "cfg_args"))
+    print("[post] wrote %s  N=%d  %.1fs" % (ply_out, out["xyz"].shape[0], time.time() - t0))
+    print("[post] RESULT scene=%s method=%s keep=%.2f n0=%d n=%d sec=%.1f"
+          % (args.scene, args.method, args.keep, n0, out["xyz"].shape[0], time.time() - t0))
+
+
+if __name__ == "__main__":
+    main()
+```

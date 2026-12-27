@@ -1,0 +1,225 @@
+Summary On Trainium (trn2.3xlarge), the compiled Neuron Wan VAE decoder (NeuronWanVAEDecoderApplication, the default Wan decode path) decodes frame 0 correctly but corrupts every later frame. Frames 1..N come out washed-out and noisy, wi...
+
+Wan Neuron VAE decoder corrupts every frame after the first (host VAE decodes the same latents correctly) · Issue #73 · ai-decentralized/Difflet · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Wan Neuron VAE decoder corrupts every frame after the first (host VAE decodes the same latents correctly) #73
+New issue
+Copy link
+New issue
+Copy link
+Open
+Open
+Wan Neuron VAE decoder corrupts every frame after the first (host VAE decodes the same latents correctly)#73
+Copy link
+Assignees
+Labels
+bugSomething isn't working
+Description
+minyu-yottalabs
+opened on Oct 5, 2026
+Issue body actions
+Summary
+On Trainium (trn2.3xlarge), the compiled Neuron Wan VAE decoder (NeuronWanVAEDecoderApplication, the default Wan decode path) decodes frame 0 correctly but corrupts every later frame. Frames 1..N come out washed-out and noisy, with contrast collapsed to a fraction of the reference. The latents are fine: the same latents.pt decoded by the diffusers AutoencoderKLWan on the host (--host-vae) gives a clean, coherent video on every frame.
+Every Wan video generated through the default Neuron VAE path is affected. That includes every Wan result in benchmark/trn2* so far: those runs only checked isfinite, which passes.
+Environment
+trn2.3xlarge (1 Trainium2, 4 NeuronCores, LNC=2), Neuron SDK from requirements-neuron.lock (torch-neuronx 2.15, NRT 2.34.10, diffusers 0.38.0)
+Wan-AI/Wan2.1-T2V-14B-Diffusers @ 38ec498c, 480×832×9 frames (3 latent frames), 20 steps, seed 42
+Branch campaign/trn2-flux-best-combo-2026-10-03, found by the best-combination campaign (2026-10-04)
+Reproduce
+```
+# default path (Neuron VAE) -> corrupted frames 1..8
+difflet generate --model-id Wan-AI/Wan2.1-T2V-14B-Diffusers --tp-degree 4 --steps 20 \
+  --guidance-scale 5.0 --seed 42 --prompt "a cinematic shot of a red fox running through a snowy forest" \
+  --output /tmp/wan_neuron.mp4
+# same request, host decode -> clean video
+difflet generate ... --host-vae --output /tmp/wan_host.mp4
+```
+Without the device, difflet.cli.orchestrators.wan._decode_latents_host(latents.pt, ...) decodes any saved transformer-stage latents.pt on the CPU.
+Evidence
+Each frame of the Neuron-VAE decode compared with the host-VAE decode of the same latents (benchmark prompt):
+frame
+0
+1
+2
+3
+4
+5
+6
+7
+8
+PSNR, guidance 5.0 (dB)
+20.9
+11.9
+8.8
+8.0
+9.6
+10.9
+9.5
+9.8
+10.1
+pixel std, Neuron
+86.0
+53.0
+18.3
+33.9
+23.6
+18.9
+16.0
+21.4
+21.4
+pixel std, host
+86.5
+78.7
+78.2
+76.5
+75.5
+74.1
+73.1
+72.1
+71.5
+PSNR, guidance 1.0 (dB)
+21.0
+14.8
+13.4
+12.1
+12.5
+12.8
+12.7
+12.6
+12.9
+Frame 0 is roughly the same image in both decodes. From frame 1 on, the Neuron frames lose 60–80% of their contrast and turn to mush. The host frames stay sharp.
+Holdout prompts, middle frame (all columns use the Neuron VAE, so all are corrupted): artifacts/flux-best-combo-2026-10-04/wan_quality_holdout.jpg on the same branch.
+Where to look
+Localized: the PyTorch module is correct; the corruption comes from the Neuron trace/compile.
+WanVAEDecoderModel (the exact module the NEFF is traced from), with the converted checkpoint (0 missing / 0 unexpected keys), run eagerly on CPU on the same latents, compared with diffusers AutoencoderKLWan (fp32):
+eager CPU run
+per-frame PSNR vs diffusers, frames 0..8
+Difflet module, fp32
+inf on all 9 frames (bit-identical)
+Difflet module, bf16
+59.7 – 60.7 dB on all frames (visually identical)
+So neither the port nor bf16 precision explains the 8–15 dB frames. The fault is in how the multi-chunk causal-cache decode is traced and compiled for Neuron. Script: wan_vae_cpu_test.py (in the campaign job tmp; it is reproduced in the first comment below).
+Code path:
+difflet/models/wan/vae/modeling_vae.py:482-495, WanVAEDecoderModel.forward. It decodes the whole latent clip in one traced graph: a Python loop over latent frames, unrolled at trace time, threading a mutable feat_cache list through WanCausalConv3d (:103-110, which concatenates cache_x in front of the input) and the "Rep" sentinel logic in the up-samplers (:183-194). Frame 0 is the only chunk that needs no cache, and it is the only correct frame. That points at the causal-cache path for chunks i ≥ 1.
+first_chunk is accepted and then discarded (del first_chunk at :353 and :418). diffusers forwards it to the up blocks. Check whether the Wan 2.1 (non-residual) path really ignores it.
+difflet/backends/trainium/wan/vae.py: the compile wrapper. One-shot decode per shape, --auto-cast=none, bf16 weights (model.to(dtype=torch_dtype)), compiler --model-type=unet-inference -O1.
+Reference implementation: diffusers AutoencoderKLWan._decode, which also loops frame by frame with feat_cache, but eagerly in fp32.
+Suggested bisection:
+Eager CPU fp32 / bf16 against diffusers: done, both correct (see above).
+If the eager module is correct, trace it with torch_neuronx at 1 and 3 latent frames. If 1-frame clips (frame 0) match and 3-frame clips do not, the problem is the cache across chunks inside the traced graph: in-place list mutation, cache_x aliasing, or the "Rep" branch being specialised at trace time.
+As a workaround, decode one latent frame per NEFF call with the cache carried as explicit inputs and outputs. This also lifts the ~9-frame NCC_EVRF007 instruction limit that already forces --host-vae for longer clips.
+Impact and current workaround
+Wan output on the default path is unusable beyond frame 0. Workaround: --host-vae, which gives correct output; the host decode of 9 frames took about 55–70 s on the CPU.
+The best-combination campaign now measures Wan with --host-vae. The transformer-side results (per-step, denoise loop, TeaCache, layouts) are unaffected.
+Activity
+minyu-yottalabs
+self-assigned this
+on Oct 5, 2026
+minyu-yottalabs
+added
+bugSomething isn't working
+on Oct 5, 2026
+minyu-yottalabs commented on Oct 5, 2026
+minyu-yottalabs
+on Oct 5, 2026
+CollaboratorAuthor
+More actions
+Eager CPU localization script (run from the repo root with the Neuron venv bin/ on PATH; needs the Wan 2.1 weights and a transformer-stage latents.pt):
+```
+"""Localize the Wan Neuron VAE corruption: run Difflet's own WanVAEDecoderModel
+(the module the Neuron VAE NEFF is traced from) on CPU in fp32 and bf16 on the
+same latents, against the diffusers AutoencoderKLWan reference."""
+import json
+import math
+import time
+from pathlib import Path
+
+import torch
+from safetensors.torch import load_file
+
+torch.set_num_threads(4)
+SNAP = next(Path.home().glob(".cache/huggingface/hub/models--Wan-AI--Wan2.1-T2V-14B-Diffusers/snapshots/*"))
+VAE = SNAP / "vae"
+cfgj = json.loads((VAE / "config.json").read_text())
+z = torch.load("/home/ubuntu/.cache/difflet/work/bench_wan_2_1_tp4g5/latents.pt", map_location="cpu").float()
+mean = torch.tensor(cfgj["latents_mean"]).view(1, -1, 1, 1, 1)
+std = torch.tensor(cfgj["latents_std"]).view(1, -1, 1, 1, 1)
+zd = z * std + mean   # the denormalisation both the Neuron pipeline and the host path apply
+
+
+def psnr(a, b):  # a, b in [-1, 1], per frame
+    out = []
+    for k in range(a.shape[2]):
+        mse = float(((a[:, :, k] - b[:, :, k]).float() ** 2).mean())
+        out.append(round(10 * math.log10(4.0 / mse), 1) if mse > 0 else float("inf"))
+    return out
+
+
+from diffusers import AutoencoderKLWan  # noqa: E402
+
+t0 = time.time()
+ref_vae = AutoencoderKLWan.from_pretrained(str(VAE), torch_dtype=torch.float32).eval()
+with torch.no_grad():
+    ref = ref_vae.decode(zd, return_dict=False)[0].clamp(-1, 1)
+print("diffusers fp32", tuple(ref.shape), f"{time.time() - t0:.0f}s", flush=True)
+
+from difflet.models.wan.checkpoint.vae import convert_vae_decoder_state_dict  # noqa: E402
+from difflet.models.wan.vae.modeling_vae import WanVAEDecoderConfig, WanVAEDecoderModel  # noqa: E402
+
+sd = convert_vae_decoder_state_dict(load_file(str(VAE / "diffusion_pytorch_model.safetensors")))
+mcfg = WanVAEDecoderConfig(base_dim=cfgj["base_dim"], z_dim=cfgj["z_dim"], dim_mult=cfgj["dim_mult"],
+                           num_res_blocks=cfgj["num_res_blocks"], attn_scales=cfgj["attn_scales"],
+                           temperal_downsample=cfgj["temperal_downsample"], dropout=cfgj["dropout"],
+                           latents_mean=cfgj["latents_mean"], latents_std=cfgj["latents_std"])
+results = {}
+for dtype in (torch.float32, torch.bfloat16):
+    m = WanVAEDecoderModel(mcfg)
+    missing, unexpected = m.load_state_dict(sd, strict=False)
+    m = m.to(dtype).eval()
+    t0 = time.time()
+    with torch.no_grad():
+        out = m(zd.to(dtype)).float()
+    name = str(dtype).split(".")[-1]
+    results[name] = psnr(out, ref)
+    print(f"difflet module {name}: {tuple(out.shape)} {time.time() - t0:.0f}s missing={len(missing)} "
+          f"unexpected={len(unexpected)} per-frame PSNR vs diffusers: {results[name]}", flush=True)
+print("RESULT", json.dumps(results))
+```
+Output on the trn2.3xlarge host CPU (2026-10-05):
+```
+diffusers fp32 (1, 3, 9, 480, 832) 95s
+difflet module float32: (1, 3, 9, 480, 832) 109s missing=0 unexpected=0 per-frame PSNR vs diffusers: [inf, inf, inf, inf, inf, inf, inf, inf, inf]
+difflet module bfloat16: (1, 3, 9, 480, 832) 65s missing=0 unexpected=0 per-frame PSNR vs diffusers: [59.7, 59.8, 60.1, 60.4, 60.0, 60.7, 60.4, 60.6, 60.0]
+```
+minyu-yottalabs
+added 2 commits that reference this issue on Oct 5, 2026
+bench(trn2combo): Wan with the host VAE + the 512x768x9 ring study (2…
+...
+983a20c
+docs(bench): all-model best-combination results (draft; LTX-2 adaptiv…
+...
+fe17ce9
+Sign up for free to join this conversation on GitHub. Already have an account? Sign in to comment
+Metadata
+Metadata
+Assignees
+minyu-yottalabs
+Labels
+bugSomething isn't working
+Type
+No type
+Projects
+No projects
+Milestone
+No milestone
+Relationships
+None yet
+Development
+No branches or pull requests
+Issue actions
+Open in GitHub Copilot app
+You can’t perform that action at this time.

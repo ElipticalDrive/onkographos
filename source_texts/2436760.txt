@@ -1,0 +1,138 @@
+Motivation The TCP transport moves GPU buffers through a host staging buffer one 64 KiB chunk at a time: a synchronous cudaMemcpy, then asio::async_write / async_read, then the next chunk (ServerSession::writeBody, ClientSession::readBod...
+
+[RFC] TCP transport: pinned staging pool for GPU buffers, plus engine-side gather/scatter · Issue #5042 · kvcache-ai/Mooncake · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+[RFC] TCP transport: pinned staging pool for GPU buffers, plus engine-side gather/scatter #5042
+New issue
+Copy link
+New issue
+Copy link
+Backlog
+Backlog
+[RFC] TCP transport: pinned staging pool for GPU buffers, plus engine-side gather/scatter#5042
+Copy link
+Description
+Czzzzz-5
+opened on Oct 28, 2026
+Issue body actions
+Motivation
+The TCP transport moves GPU buffers through a host staging buffer one 64 KiB chunk at a time: a synchronous cudaMemcpy, then asio::async_write / async_read, then the next chunk (ServerSession::writeBody, ClientSession::readBody). Within one lane, staging copies and socket I/O are strictly serialized.
+We measured this with per-chunk timing instrumentation on a loopback KV-transfer benchmark (2x RTX 5090): ~14% of a lane's timeline is spent in staging copies while the socket idles, and effective bandwidth for GPU-buffer transfers caps at ~1.5 GB/s.
+For PD-disaggregated LLM serving over TCP-only networks, this shows up directly in TTFT, since KV caches for long prompts are several GB per request.
+Related work
+[TransferEngine] Reuse TCP CUDA staging buffers across chunks #3562 removes per-chunk staging-buffer allocation, but still keeps the copy->IO serialization within a lane.
+[TE] Shard TCP transport I/O across a pool of io_context threads #3724 shards sessions across io_context threads: parallelism between connections, not within one transfer.
+[TransferEngine] Pipeline CUDA TCP staging with pinned buffers #4233 pipelines chunk-level D2H prefetch with socket sends (double buffering, two session-local pinned buffers). This overlaps copy and IO inside a lane, which is the same problem this RFC targets. The approaches differ in granularity: [TransferEngine] Pipeline CUDA TCP staging with pinned buffers #4233 keeps the per-chunk loop and hides the copy latency, while this proposal stages the whole request with one (batched) async copy into a pooled slot and then streams from it, and also exposes engine-side gather/scatter for scattered GPU segments. If maintainers prefer the smaller session-local change, the engine-side gather/scatter part of this RFC could also be discussed on its own.
+[TENT] Add an opt-in pinned staging pool to the io_uring transport #5012 recently added an opt-in pinned staging pool to the io_uring transport. This RFC proposes the same idea for the TCP transport.
+Proposed scope
+A pinned-memory staging pool (transport/tcp_transport/gpu_staging_pool.h): N persistent pinned slots, each with a non-blocking stream + event.
+Send side: a whole request is staged with a single event-ordered asynchronous D2H copy, then chunks are streamed to the socket directly from the pinned slot.
+Receive side: bytes land in the slot and are copied back to the GPU with a single H2D copy before COMPLETED is reported, preserving the "applied at the destination" semantics of the v2 protocol.
+Engine-side batched APIs on top of the pool: submit_gather_write (multi-segment GPU gather into a slot + one contiguous write, e.g. a vLLM KV cache spread over blocks) and the receive-side scatter, both using cudaMemcpyBatchAsync; optional lane-parallel split writes so one transfer can use multiple TCP lanes.
+Fallback is preserved: pool disabled, request larger than one slot, or all slots busy -> the existing per-chunk path (one-time WARNING, no silent behavior change).
+HIP/non-CUDA builds keep the legacy path (stub pool).
+Not in scope: changing the wire protocol, changing CPU-buffer transfers, or RDMA transports.
+Env knobs: MC_TCP_GPU_STAGING (0 disables), MC_TCP_GPU_STAGING_SLOT_MB (default 16 MiB), MC_TCP_GPU_STAGING_SLOTS (default 8).
+Preliminary benchmark
+Real-shape KV transfer bench (P/D processes over TCP loopback, KV layouts matching vLLM v1; 16 token levels x 3 iterations + warmup; receiver-side data-pattern verification; same-day A/B against main @ e58ad95):
+model (KV shape)
+128k payload
+main
+with pool
+speedup
+K3 (24L MLA, 27.6 KB/tok)
+3.6 GB
+2056 ms
+1295 ms
+1.59x
+DSV3 (61L MLA, 70.3 KB/tok)
+9.2 GB
+5963 ms
+2896 ms
+2.06x
+Qwen2.5-7B (28L GQA, 56 KB/tok)
+7.5 GB
+4919 ms
+2445 ms
+2.01x
+Effective bandwidth: ~1.5 -> ~3.1 GB/s. Same-host loopback only; cross-host has not been measured.
+Downstream evidence (vLLM PD-disaggregated serving with a connector using these APIs): a 100k-token prompt (5.7 GB KV) transfers 4/4 where the legacy per-descriptor path deadlocks; the network phase drops from 2.4-2.9 s to 0.31-0.41 s.
+Open questions for reviewers
+Pool vs. per-lane pipelining ([TransferEngine] Pipeline CUDA TCP staging with pinned buffers #4233): is whole-request staging into a shared pool acceptable, or would maintainers rather see the transport-only part land first and the engine-side APIs discussed separately?
+Slot sizing defaults (16 MiB x 8 slots, intentionally leaked at exit): reasonable for upstream defaults?
+cudaMemcpyBatchAsync needs CUDA >= 12.8 and has a different signature on 13.x; the PR guards both. Is the version-floor acceptable, and is the per-segment fallback for older toolkits sufficient?
+The PR currently has no unit tests. I can add staging-pool tests along the lines of [TransferEngine] Pipeline CUDA TCP staging with pinned buffers #4233's tcp_cuda_staging_test. What should the harness cover: fallback paths, event ordering or oversized requests?
+Scope of the accompanying PR
+~920 LOC, mooncake-transfer-engine/src/transport/tcp_transport/ + mooncake-integration/transfer_engine/. I have reviewed the complete diff.
+Activity
+Czzzzz-5
+closed this as completedon Oct 28, 2026
+Czzzzz-5
+reopened this on Oct 28, 2026
+github-actions commented on Oct 28, 2026
+github-actionsBot
+on Oct 28, 2026 – with GitHub Actions
+More actions
+Thanks for opening this issue, @Czzzzz-5!
+Field
+Value
+Issue
+#5042
+GitHub user ID
+293024653
+Reporter
+@Czzzzz-5
+A maintainer will triage this when possible. To help us respond faster, please include:
+Mooncake version or commit SHA
+Environment (OS, CUDA/driver, RDMA stack if relevant)
+Steps to reproduce and expected vs. actual behavior
+Useful links: Documentation · Contributing guide
+This message was posted automatically by the issue bot.
+he-yufeng commented on Oct 28, 2026
+he-yufeng
+on Oct 28, 2026
+Collaborator
+More actions
+Two things from working on the same staging path, since they change the baseline this RFC is measured against and one of them is a correctness constraint rather than a performance one.
+The synchronous cudaMemcpy described in the motivation is on its way out. #4324 moves the staging copy onto a private non-blocking stream and keeps a sync only for the copy's own completion contract, so it no longer queues behind every kernel on the caller's lane. That is a latency and correctness fix rather than the overlap this RFC is after: staging and socket I/O are still serialized, so the gap you measured is still there and the pool idea still composes on top of it. Worth reading the timing numbers as measured on the current synchronous path, since the split between copy time and socket idle time will shift once the copy is off the legacy stream. There is also a hard failure behind this: on real GPUs the legacy-stream staging deadlocks through transfer_{write,read}_on_cuda, which is what #4324 is fixing.
+The constraint to carry into the pool design is producer ordering. A private stream does not inherit ordering from whatever wrote the source buffer, so a slot's copy has to establish that dependency before it reads src, or the pool turns a latency bug into a silent read of stale data. The pattern used in TENT NVLink is an event recorded and synchronized on the submitting thread's per-thread stream, once per device and submission, before any network I/O starts; SubmissionWaitsForCallerProducerBeforeStaging in tcp_cuda_staging_test.cpp holds a gate on that stream and asserts both that submission waits and that the staged bytes match. A per-slot stream plus event makes this easier to get right than the current single staging buffer, since each slot can own its dependency instead of relying on the lane's ordering.
+The other half of the motivation, batched gather and scatter for scattered GPU segments, is separate enough from the staging pool that it might be worth splitting. The pool is confined to the TCP transport session; the gather and scatter APIs are engine-side and touch the request surface.
+Czzzzz-5
+changed the title [-][Feature Request]: [RFC] TCP transport: pinned GPU staging pool to overlap staging copies with socket IO[/-] [+] [RFC] TCP transport: pinned GPU staging pool to overlap staging copies with socket IO[/+] on Nov 2, 2026
+Czzzzz-5
+changed the title [-] [RFC] TCP transport: pinned GPU staging pool to overlap staging copies with socket IO[/-] [+][RFC] TCP transport: pinned staging pool for GPU buffers, plus engine-side gather/scatter[/+] on Nov 2, 2026
+Czzzzz-5
+closed this as completedon Dec 2, 2026
+Czzzzz-5
+reopened this on Dec 2, 2026
+Czzzzz-5 commented on Dec 7, 2026
+Czzzzz-5
+on Dec 7, 2026
+Author
+More actions
+Scope update: this RFC now covers only the pinned staging pool (PR #5045).The engine-side gather/scatter APIs were split out — they have no in-tree consumer yet and will be proposed separately if a concrete downstream lands. The queue-limit failure that motivated them (~175k descriptors) is a separate issue.
+Sign up for free to join this conversation on GitHub. Already have an account? Sign in to comment
+Metadata
+Metadata
+Assignees
+No one assigned
+Labels
+No labels
+No labels
+Type
+No type
+Projects
+No projects
+Milestone
+No milestone
+Relationships
+None yet
+Development
+No branches or pull requests
+Issue actions
+Open in GitHub Copilot app
+You can’t perform that action at this time.

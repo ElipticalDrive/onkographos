@@ -1,0 +1,136 @@
+A high-performance, GPU-driven voxel terrain system for Unreal Engine 5.8 featuring pluggable LOD strategies, hybrid rendering architecture, and support for multiple world modes. - G65: far-compressed chunks read off the game thread by draquel · Pull Request #134 · draquel/VoxelWorlds
+
+G65: far-compressed chunks read off the game thread by draquel · Pull Request #134 · draquel/VoxelWorlds · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+draquel
+commented
+Oct 22, 2026
+Copy link
+Copy Markdown
+Owner
+Fixes G65 (world modes review §14.1): far-compressed chunks were decoded on the game thread when something read their voxels. Results in Documentation/WORLD_MODES_REVIEW_PLAN.md §20.13.
+Cause
+A chunk compacted while far is read again as the viewer comes near: by collision cooks (the chunk and its 26 neighbours), the water pull, seam jobs and its own re-mesh. Each of those readers gathers its voxels on the game thread, and EnsureResident expanded the chunk in place there (about 0.3 ms at 64³). The far-compression sweep then compacted it again at once, so the next reader expanded it again. On the small planet's great circle that came to 2,959 expansions of 1,279 chunks (923 ms), 57% of them repeats.
+Fix
+FVoxelCompactSource copies a compact chunk's form off its descriptor; the descriptor is not touched.
+GetSeamVoxelSnapshot has a worker task (UE::Tasks) decode the snapshot of a far-compressed chunk without edits, and the chunk stays compressed. Callers that pass OutReady wait for the task on their own workers: seam jobs, collision cooks, and mesh jobs (which now copy their chunk's snapshot on the worker).
+The water pull's seed search reads snapshots and takes the chunk's array for writing only where water flows in. The water tile and the scatter hand-off read the snapshot too.
+When a chunk is queued for a mesh or a collision cook, PrefetchVoxelSnapshotsAround starts the snapshots of its 27-chunk neighbourhood.
+New cvar voxel.FarCompression.SnapshotReads (1 = on; 0 = expand in place on the game thread as before).
+Instruments: VoxelResidencyStats records expansions per reader and thread, plus the game thread's waits; voxel.FarCompression.Decodes [reset] lists them. The bench gains DecodeN / DecodeMs / SnapMB and JSON decodeGT* / peakSnapshotMB, and the memory stats now count the snapshot cache.
+I tried expanding the chunks ahead on workers first and dropped it. Keeping them resident while they were read left the game thread with 21 ms of decoding, but held the streaming front resident (peak voxel data 375 → 1,118 MB). A short hold instead caused 13,000-17,000 worker expansions per traverse.
+Benches
+Same build with the setting switched by cvar, on Review_Planet / _M / _L. Each run starts a fresh PIE at 45°N 20°E and starts the bench 25 s after the settle; the route is the P6.4 great circle at 1,500 uu/s. Three runs per planet and setting. Ranges are over the three runs:
+S
+M
+L
+Game-thread decode, traverse
+536-548 → 15-18 ms
+364-410 → 23-27 ms
+397-436 → 11-12 ms
+Frames with over 2 ms of it
+58-75 → 0-3
+53-60 → 3-5
+54-64 → 0-1
+Frame P99
+31.6-34.0 → 29.7-30.9 ms
+30.2-31.3 → 27.3-29.8 ms
+30.3-31.4 → 28.1-28.8 ms
+Manager P95
+6.8-7.6 → 5.3-5.4 ms
+6.6-7.2 → 5.6-6.0 ms
+7.1-7.7 → 5.7-6.1 ms
+Peak voxel data
+377 → 288 MB
+376-377 → 307-314 MB
+405 → 292-293 MB
+Catch-up
+0.17-0.18 s both
+0.17 s both
+0.17 s both
+The surface and point queries still expand chunks on the game thread (11-28 ms per traverse). Decoding on the workers costs about 1 ms each, 2.0-2.5 s of worker time per traverse.
+Tests
+VoxelWorlds.Compression.Codec.CompactSource (new).
+VoxelWorlds.Streaming.{Planet,Plane}.FarReadsOffGameThread (new): the viewer moves over a far band that compression has compacted, once with each setting. Game-thread decodes: plane 82 → 0, planet 111-127 → 0. Every chunk's voxels and mesh CRCs are identical between the two settings.
+The six suites pass 582/582 headless and in the editor with the GPU tests (no device loss). The 108 GPU parity lines are CRC-identical to G44's.
+New findings (open)
+G69: the seam snapshot cache was never counted. It peaks at 1.06-1.10 GB on S and 0.69-0.75 GB on M and L, the same with either setting. Counting it, S's great circle peaks at 1.75-1.83 GB, over the D3 budget.
+G70: whether the water pull floods a chunk corner depends on the order in which the neighbouring chunks finish meshing, with either setting.
+🤖 Generated with Claude Code
+draquel
+and others
+added 2 commits
+October 21, 2026 21:43
+G65: far-compressed chunk data read off the game thread
+…
+faf63e9
+```
+Far chunks compacted while far were expanded in place on the game thread by every reader as
+the viewer came near: collision cooks, the water pull, seam jobs and chunk meshes, about 0.3 ms
+each at 64^3 (about 2,950 expansions, 950 ms, per 26.7 s great circle on Review_Planet; frames
+with up to 6.3 ms of it). The sweep re-applied a chunk's cached compact form at once, so 57%
+were repeats.
+
+Now the snapshot of a far-compressed chunk without edits is decoded by a worker task from its
+compact form (FVoxelCompactSource) and the chunk stays compressed: GetSeamVoxelSnapshot hands
+the task to readers that wait for it on their own workers (seam jobs, collision cooks, mesh
+jobs, which copy their chunk's snapshot), the game thread waits only where it reads one itself
+(water tile, scatter hand-off, the water pull's seed search, which no longer takes the chunk's
+array for writing unless water flows in). A chunk queued for a mesh or a collision cook starts
+its 27-neighbourhood's snapshots (PrefetchVoxelSnapshotsAround).
+voxel.FarCompression.ExpandAhead (1; 0 = the reads as before).
+
+Instrumentation: VoxelResidencyStats (expansions per reader and thread, game-thread waits),
+voxel.FarCompression.Decodes, bench columns DecodeN/DecodeMs/SnapMB and JSON decodeGT*,
+peakSnapshotMB; the memory stats count the snapshot cache (SnapshotBytes, apart).
+
+Tests: Compression.Codec.CompactSource; Streaming.{Planet,Plane}.FarReadsOffGameThread (a move
+over a compacted far band: 82/127 game-thread decodes -> 0, voxels and meshes the same).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+G65: voxel.FarCompression.SnapshotReads, results in §20.13
+…
+f408b79
+```
+The switch was named for the expand-ahead design tried first and dropped; it now says what it
+does (1 = reads of a far-compressed chunk without edits use a snapshot decoded on a worker,
+0 = the in-place game-thread expansion as before). No behaviour change.
+
+Docs: WORLD_MODES_REVIEW_PLAN.md §20.13 (instruments, the cause by reader, the dropped design,
+the fix, tests, benches on S, M and L, suites), §14.1's G65 row fixed and new rows G69 (the seam
+snapshot cache, never counted, peaks at 0.7-1.1 GB) and G70 (the water pull's order dependence at
+a chunk corner), §20.10's G65 row; STREAMING_PERFORMANCE.md's far compression section.
+
+Benches (three runs per planet, by cvar): the great circle's game-thread decode 364-548 ->
+11-27 ms, frames with over 2 ms of it 53-75 -> 0-5, peak voxel data -63 to -113 MB, catch-up
+unchanged. 582/582 headless and in the editor; the 108 GPU parity lines CRC-identical.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+draquel
+merged commit 63c171a
+into
+main
+Oct 22, 2026
+draquel
+deleted the
+fix/g65-gt-decode
+branch
+October 31, 2026 17:16
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

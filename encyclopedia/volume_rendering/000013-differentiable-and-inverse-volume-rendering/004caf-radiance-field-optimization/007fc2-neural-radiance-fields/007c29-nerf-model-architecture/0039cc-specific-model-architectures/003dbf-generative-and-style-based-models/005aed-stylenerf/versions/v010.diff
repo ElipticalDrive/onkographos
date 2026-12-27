@@ -1,0 +1,211 @@
+--- v009.md
++++ v010.md
+@@ -8,5 +8,5 @@
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Input:** A latent code $z$ sampled from a spherical Gaussian space $\mathcal{Z}$, and a camera pose $p$ (defined by pitch and yaw on the unit sphere with fixed FOV) [S2, unofficial].
++*   **Input:** A latent code $z$ sampled from a spherical Gaussian space $\mathcal{Z}$, and a camera pose $p$ (defined by pitch and yaw on the unit sphere with fixed field of view) [S2, unofficial].
+ *   **Output:** A rendered RGB image $I \in \mathbb{R}^{H \times W \times 3}$ [S2, unofficial].
+ 
+@@ -14,5 +14,5 @@
+ *   **Mapping Network ($f$):** Maps $z \in \mathcal{Z}$ to a style vector $w \in \mathcal{W}$ [S2, unofficial].
+ *   **Style-Conditioned MLPs:**
+-    *   Shared feature extractor $\phi_w^n(x)$: An $n$-layer MLP where weights are modulated by $w$.
++    *   Shared feature extractor $\phi_w^n(x) = g_w^n \circ g_w^{n-1} \circ \dots \circ g_w^1 \circ \zeta(x)$, where $g_w^i$ is the $i$-th layer MLP whose weights are modulated by $w$ [S2, unofficial].
+     *   Density head $h_\sigma$: Linear projection or 2-layer MLP predicting $\sigma_w(x)$ [S2, unofficial].
+     *   Color head $h_c$: Linear projection or 2-layer MLP predicting $\mathbf{c}_w(\mathbf{x}, \mathbf{d})$ [S2, unofficial].
+@@ -33,5 +33,5 @@
+ 
+ 2.  **Feature Extraction (Low-Resolution):**
+-    For each pixel in a low-resolution grid, shoot a ray $r(t) = o + td$. Sample points along the ray using stratified and hierarchical sampling [S2, unofficial].
++    For each pixel in a low-resolution grid, shoot a ray $r(t) = o + td$ [S2, unofficial]. Sample points along the ray using stratified and hierarchical sampling [S2, unofficial].
+     
+     Compute the Fourier features for position $\mathbf{x}$:
+@@ -44,5 +44,5 @@
+ 
+ 3.  **Early Aggregation (Volume Rendering of Features):**
+-    Instead of rendering color directly, aggregate the features $\phi_w^{n_\sigma}$ along the ray using the standard NeRF transmittance and density weights. Compute the aggregated feature vector $A(r)$ for the ray:
++    Instead of rendering color directly, aggregate the features $\phi_w^{n_\sigma}$ along the ray using the standard NeRF transmittance and density weights [S2, unofficial]. Compute the aggregated feature vector $A(r)$ for the ray:
+     $$ A(r) = \int_0^\infty p_w(t) \cdot \phi_w^{n_\sigma}(r(t)) \, dt $$
+     where the weight function $p_w(t)$ is:
+@@ -53,5 +53,5 @@
+ 
+ 4.  **2D Upsampling:**
+-    The aggregated feature map $A(R_L)$ at low resolution is upsampled to high resolution $A(R_H)$ using a 2D upsampling operator (e.g., nearest neighbor or bilinear, though specific artifacts are noted below):
++    The aggregated feature map $A(R_L)$ at low resolution is upsampled to high resolution $A(R_H)$ using a 2D upsampling operator:
+     $$ A(R_H) \approx \text{Upsample}(A(R_L)) $$
+     [S2, unofficial]
+@@ -72,5 +72,4 @@
+ 
+ ```python
+-import math
+ import torch
+ import torch.nn as nn
+@@ -78,5 +77,5 @@
+ class StyleNeRF:
+     def __init__(self, mapping_net, shared_mlp, density_head, color_head, 
+-                 n_sigma, n_color, fourier_scales):
++                 n_sigma, n_color, fourier_scales, low_res_h, low_res_w):
+         """
+         mapping_net: nn.Module, maps z -> w
+@@ -87,4 +86,5 @@
+         n_color: int, number of layers for color (n_color > n_sigma)
+         fourier_scales: int, L
++        low_res_h, low_res_w: int, dimensions for the initial feature map
+         """
+         self.mapping_net = mapping_net
+@@ -95,4 +95,5 @@
+         self.n_color = n_color
+         self.L = fourier_scales
++        self.H_L, self.W_L = low_res_h, low_res_w
+ 
+     def fourier_features(self, x):
+@@ -101,6 +102,4 @@
+         x shape: (..., 3) for position or (..., 3) for direction
+         """
+-        # z = 2^0 * x, 2^1 * x, ..., 2^(L-1) * x
+-        # Output is concatenated sin and cos of these scaled inputs
+         freq_bands = [2**i for i in range(self.L)]
+         features = []
+@@ -111,9 +110,38 @@
+         return torch.cat(features, dim=-1)
+ 
++    def sample_rays(self, origins, directions, num_samples):
++        """
++        Samples points along rays for volume rendering.
++        origins: (B, 1, 1, 3)
++        directions: (B, H, W, 3)
++        Returns ray_points: (B, H, W, num_samples, 3), t_vals: (B, H, W, num_samples)
++        """
++        t_vals = torch.linspace(0.0, 1.0, num_samples).to(origins.device)
++        # Stratified sampling noise
++        t_vals = t_vals + (torch.rand_like(t_vals) - 0.5) / num_samples
++        origins = origins.unsqueeze(2).unsqueeze(3)
++        directions = directions.unsqueeze(2).unsqueeze(3)
++        t_vals = t_vals.unsqueeze(0).unsqueeze(1).unsqueeze(2)
++        ray_points = origins + t_vals * directions
++        return ray_points, t_vals
++
++    def compute_weights(self, sigma, t_vals):
++        """
++        Computes NeRF discretization weights.
++        sigma: (B, H, W, N, 1)
++        t_vals: (B, H, W, N)
++        Returns weights: (B, H, W, N, 1)
++        """
++        t_diff = t_vals[:, :, :, 1:] - t_vals[:, :, :, :-1]
++        t_diff = torch.cat([t_diff, torch.zeros_like(t_diff[:, :, :, :1])], dim=-1)
++        transmittance = torch.exp(-torch.cumsum(sigma.squeeze(-1) * t_diff, dim=-1))
++        weights = sigma.squeeze(-1) * transmittance * t_diff
++        return weights.unsqueeze(-1)
++
+     def forward(self, z, camera_poses):
+         """
+         z: latent codes, shape (B, Z_dim)
+-        camera_poses: dict containing 'origins' (B, 3) and 'directions' (B, H, W, 3)
+-        Returns: rendered images (B, H, W, 3)
++        camera_poses: dict containing 'origins' (B, 3) and 'directions' (B, H_H, W_H, 3)
++        Returns: rendered images (B, H_H, W_H, 3)
+         """
+         # 1. Style Encoding
+@@ -121,62 +149,40 @@
+         
+         # 2. Low-Resolution Feature Rendering
+-        # Assume we render at a low resolution H_L, W_L first
+         origins = camera_poses['origins'][:, None, None, :] # (B, 1, 1, 3)
+-        directions = camera_poses['directions'][:, :H_L, :W_L, :] # (B, H_L, W_L, 3)
+-        
+-        # Sample points along rays (standard NeRF sampling)
+-        # t_vals: (B, H_L, W_L, N_samples)
+-        # ray_points: (B, H_L, W_L, N_samples, 3)
+-        ray_points, t_vals = sample_rays(origins, directions)
+-        
+-        # Compute Fourier features for positions
+-        pos_feats = self.fourier_features(ray_points) # (B, H_L, W_L, N_samples, D_pos)
++        directions_hr = camera_poses['directions'] # (B, H_H, W_H, 3)
++        directions_lr = directions_hr[:, :self.H_L, :self.W_L, :] # (B, H_L, W_L, 3)
++        
++        ray_points, t_vals = self.sample_rays(origins, directions_lr, num_samples=64)
++        pos_feats = self.fourier_features(ray_points) # (B, H_L, W_L, N, D_pos)
+         
+         # Pass through first n_sigma layers of shared MLP
+-        # Note: shared_mlp must support style modulation by w
+-        # phi_w^n_sigma shape: (B, H_L, W_L, N_samples, D_feat)
+-        phi_sigma = self.shared_mlp(pos_feats, w, num_layers=self.n_sigma)
++        phi_sigma = self.shared_mlp(pos_feats, w, num_layers=self.n_sigma) # (B, H_L, W_L, N, D_feat)
+         
+         # Predict density
+-        # sigma_w shape: (B, H_L, W_L, N_samples, 1)
+-        sigma_w = self.density_head(phi_sigma)
++        sigma_w = self.density_head(phi_sigma) # (B, H_L, W_L, N, 1)
+         
+         # Compute weights for aggregation
+-        # alpha_w = sigma * exp(-sum(sigma))
+-        # t_diff = t_vals[:, :, :, 1:] - t_vals[:, :, :, :-1]
+-        # t_diff = torch.cat([t_diff, torch.zeros_like(t_diff[:, :, :, :1])], dim=-1)
+-        # transmittance T = exp(-sum(sigma * t_diff))
+-        # weights = sigma * T * t_diff
+-        # This part follows standard NeRF discretization [S2, unofficial]
+-        weights = compute_neural_rendering_weights(sigma_w, t_vals)
++        weights = self.compute_weights(sigma_w, t_vals) # (B, H_L, W_L, N, 1)
+         
+         # Aggregate features: A(r) = sum(weights * phi_sigma)
+-        # A_low_res shape: (B, H_L, W_L, D_feat)
+-        A_low_res = torch.sum(weights * phi_sigma, dim=-2)
++        A_low_res = torch.sum(weights * phi_sigma, dim=-2) # (B, H_L, W_L, D_feat)
+         
+         # 3. 2D Upsampling
+-        # Upsample feature map to high resolution
+-        # A_high_res shape: (B, H_H, W_H, D_feat)
+         A_high_res = torch.nn.functional.interpolate(
+             A_low_res.permute(0, 3, 1, 2), 
+-            size=(camera_poses['directions'].shape[1], camera_poses['directions'].shape[2]), 
++            size=(directions_hr.shape[1], directions_hr.shape[2]), 
+             mode='bilinear', 
+             align_corners=False
+-        ).permute(0, 2, 3, 1)
++        ).permute(0, 2, 3, 1) # (B, H_H, W_H, D_feat)
+         
+         # 4. High-Resolution Color Prediction
+-        # Get high-res directions
+-        directions_hr = camera_poses['directions'] # (B, H_H, W_H, 3)
+         dir_feats = self.fourier_features(directions_hr) # (B, H_H, W_H, D_dir)
+         
+         # Pass upsampled features through remaining layers (n_sigma+1 to n_color)
+-        # phi_hr shape: (B, H_H, W_H, D_feat)
+-        phi_hr = self.shared_mlp(A_high_res, w, start_layer=self.n_sigma + 1, end_layer=self.n_color)
++        phi_hr = self.shared_mlp(A_high_res, w, start_layer=self.n_sigma + 1, end_layer=self.n_color) # (B, H_H, W_H, D_feat)
+         
+         # Predict color
+-        # Concatenate feature and direction features
+         input_color = torch.cat([phi_hr, dir_feats], dim=-1)
+-        # color_hr shape: (B, H_H, W_H, 3)
+-        color_hr = self.color_head(input_color)
++        color_hr = self.color_head(input_color) # (B, H_H, W_H, 3)
+         
+         return color_hr
+@@ -184,17 +190,17 @@
+ 
+ **Edge Cases and Pitfalls:**
+-*   **View Inconsistency:** Early aggregation and 2D upsampling sacrifice the inherent 3D consistency of NeRF. Naive upsampling leads to severe multi-view inconsistent outputs [S2, unofficial].
+-*   **Upsampling Artifacts:**
+-    *   Using LIIF (Local Implicit Image Function) causes patterns to stick to the same pixel coordinates when the viewpoint changes [S2, unofficial].
+-    *   Using bilinear interpolation causes bubble-shape artifacts on feature maps and images [S2, unofficial].
++*   **View Inconsistency:** Early aggregation and 2D upsampling sacrifice the inherent 3D consistency of NeRF [S2, unofficial]. Naive upsampling leads to severe multi-view inconsistent outputs [S2, unofficial].
++*   **Upsampling Artifacts:** Using LIIF (Local Implicit Image Function) causes patterns to stick to the same pixel coordinates when the viewpoint changes [S2, unofficial]. Using bilinear interpolation causes bubble-shape artifacts on feature maps and images [S2, unofficial].
+ *   **Ambiguity:** In unstructured single-view datasets, nonlinear transformations in 2D space may capture spurious correlations, exacerbating inconsistency [S2, unofficial].
+ 
+ ## Operating characteristics
+-*   **Efficiency:** StyleNeRF is 100–1000 times more efficient than standard NeRF-based models for generating $1024^2$ images. This is because each pixel requires only a single forward pass through the network after feature aggregation, rather than calling the network multiple times for all sampled points on the ray [S2, unofficial].
+-*   **Memory:** Memory consumption is reduced because high-resolution feature maps have fewer channels, and the expensive volume rendering is only performed at low resolution [S2, unofficial].
++*   **Efficiency:** StyleNeRF is 100–1000 times more efficient than standard NeRF-based models for generating $1024^2$ images [S2, unofficial]. Each pixel requires only a single forward pass through the network after feature aggregation, rather than calling the network multiple times for all sampled points on the ray [S2, unofficial].
++*   **Memory:** Memory consumption is reduced because high-resolution feature maps use fewer channels, and the expensive volume rendering is only performed at low resolution [S2, unofficial].
+ *   **Quality vs. Consistency:** While it achieves high resolution and photorealism, it may exhibit view-inconsistent artifacts if regularization is not properly applied, unlike pure NeRF-based models which guarantee 3D consistency at the cost of speed [S2, unofficial].
++*   **When to use:** High-resolution 2D synthesis from unstructured single-view datasets where training speed and memory are critical [S2, unofficial].
++*   **When not to use:** Applications requiring strict, unregularized multi-view geometric consistency without post-processing or adversarial guidance [S2, unofficial].
+ 
+ ## Background
+-StyleNeRF was proposed in January 2022 by Gu et al. [S2, unofficial]. It builds upon the StyleGAN framework [S1, S3] and the Neural Radiance Fields (NeRF) [S2, unofficial]. It addresses the limitations of previous 3D-aware generative models (like GRAF, GIRAFFE, pi-GAN) which either lacked high-resolution quality or required extensive multi-view supervision [S3]. StyleNeRF enables training on unstructured 2D images while maintaining 3D awareness [S2, unofficial].
++StyleNeRF was proposed in October 2021 by Gu et al. [S2, unofficial]. It builds upon the StyleGAN framework [S1, S3] and the Neural Radiance Fields (NeRF) [S2, unofficial]. It addresses the limitations of previous 3D-aware generative models (like GRAF, GIRAFFE, pi-GAN) which either lacked high-resolution quality or required extensive multi-view supervision [S3]. StyleNeRF enables training on unstructured 2D images while maintaining 3D awareness [S2, unofficial].
+ 
+ ## Sources

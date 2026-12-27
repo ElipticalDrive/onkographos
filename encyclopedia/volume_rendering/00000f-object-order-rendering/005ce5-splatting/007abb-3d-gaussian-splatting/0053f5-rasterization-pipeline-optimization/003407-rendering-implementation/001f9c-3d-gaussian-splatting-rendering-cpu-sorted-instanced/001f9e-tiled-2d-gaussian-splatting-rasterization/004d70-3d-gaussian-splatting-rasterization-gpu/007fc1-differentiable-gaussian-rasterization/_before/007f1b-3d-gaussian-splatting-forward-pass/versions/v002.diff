@@ -1,0 +1,207 @@
+--- v001.md
++++ v002.md
+@@ -8,5 +8,5 @@
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Inputs:** 3D Gaussian parameters (`means3D`, `scales`, `rotations`, `opacities`, `shs`), camera matrices (`viewmatrix`, `projmatrix`, `cam_pos`), image dimensions (`width`, `height`), and pipeline flags (`pipe.compute_cov3D_python`, `pipe.convert_SHs_python`).
++*   **Inputs:** 3D Gaussian parameters (`means3D`, `scales`, `rotations`, `opacities`, `shs`), camera matrices (`viewmatrix`, `projmatrix`, `cam_pos`), image dimensions (`width`, `height`), and pipeline flags (`pipe.compute_cov3D_python`, `pipe.convert_SHs_python`) [S1, S3, unofficial].
+ *   **Outputs:** Rendered image tensor, depth buffer, visibility filter (radii > 0), radii tensor, and viewspace points [S1, S3, unofficial].
+ 
+@@ -40,5 +40,5 @@
+     *   If `pipe.compute_cov3D_python` is true, precompute 3D covariance: `cov3D_precomp = pc.get_covariance(scaling_modifier)` [S1, S3, unofficial]. Otherwise, set `scales = pc.get_scaling` and `rotations = pc.get_rotation` [S1, S3, unofficial].
+     *   If `pipe.convert_SHs_python` is true:
+-        *   Compute view direction: `dir_pp = pc.get_xyz - viewpoint_camera.camera_center`.
++        *   Compute view direction: `dir_pp = pc.get_xyz - viewpoint_camera.camera_center` [S1, S3, unofficial].
+         *   Normalize: `dir_pp_normalized = dir_pp / ||dir_pp||` [S1, S3, unofficial].
+         *   Evaluate features: `opacity`, `feature_dc`, `feature_rest` from triplane or SH evaluation [S1, S3, unofficial].
+@@ -58,5 +58,5 @@
+ 5.  **Sorting Key Generation:**
+     *   Launch `duplicateWithKeys` kernel with grid size `(P + 255) / 256` and block size 256 [S2, S3, unofficial].
+-    *   For each Gaussian `idx`: if `tiles_touched[idx] > 0`, compute offset `off = (idx == 0) ? 0 : point_offsets[idx - 1]`.
++    *   For each Gaussian `idx`: if `tiles_touched[idx] > 0`, compute offset `off = (idx == 0) ? 0 : point_offsets[idx - 1]` [S2, unofficial].
+     *   For each tile touched, emit a key/value pair: Key = `(tile_id << 32) | depth_bits`, Value = `idx` [S2, S3, unofficial].
+     *   Store in `binningState.point_list_keys_unsorted` and `binningState.point_list_unsorted` [S2, unofficial].
+@@ -79,5 +79,26 @@
+ 
+ ```python
+-def forward_pass(viewpoint_camera, pc, pipe, bg_color, scaling_modifier=1.0, override_color=None):
++import math
++import numpy as np
++
++def get_higher_msb(x):
++    """Returns the index of the most significant bit."""
++    return x.bit_length() - 1
++
++def prefix_sum(arr):
++    """Computes inclusive prefix sum."""
++    out = np.empty_like(arr)
++    out[0] = arr[0]
++    for i in range(1, len(arr)):
++        out[i] = out[i-1] + arr[i]
++    return out
++
++def radix_sort_pairs(keys, values, num_bits):
++    """Sorts key-value pairs by keys using specified bit range."""
++    # Maps to cub::DeviceRadixSort::SortPairs with range [0, num_bits)
++    indices = np.argsort(keys)
++    return keys[indices], values[indices]
++
++def forward_pass(viewpoint_camera, pc, pipe, bg_color, scaling_modifier=1.0, override_color=None, tile_size=16):
+     # 1. Camera Setup
+     tanfovx = math.tan(viewpoint_camera.FoVx * 0.5)
+@@ -85,4 +106,7 @@
+     focal_y = viewpoint_camera.image_height / (2.0 * tanfovy)
+     focal_x = viewpoint_camera.image_width / (2.0 * tanfovx)
++    tile_grid_x = (viewpoint_camera.image_width + tile_size - 1) // tile_size
++    tile_grid_y = (viewpoint.camera.image_height + tile_size - 1) // tile_size
++    tile_grid = (tile_grid_x, tile_grid_y)
+ 
+     # 2. Feature Precomputation
+@@ -114,22 +138,16 @@
+ 
+     # 3. Geometry Preprocessing (CUDA Kernel)
+-    geom_state = allocate_geometry_state(pc.get_xyz.shape[0])
++    P = pc.get_xyz.shape[0]
++    geom_state = {
++        'depths': np.zeros(P), 'clamped': np.zeros((P, 3)), 'internal_radii': np.zeros(P, dtype=int),
++        'means2D': np.zeros((P, 2)), 'cov3D': np.zeros((P, 6)), 'conic_opacity': np.zeros(P),
++        'rgb': np.zeros((P, 3)), 'tiles_touched': np.zeros(P, dtype=int), 'point_offsets': np.zeros(P, dtype=int)
++    }
+     # FORWARD::preprocess call
+     preprocess_kernel(
+-        means3D=pc.get_xyz,
+-        scales=scales,
+-        rotations=rotations,
+-        opacities=pc.get_opacity,
+-        shs=shs,
+-        viewmatrix=viewpoint_camera.world_view_transform,
+-        projmatrix=viewpoint_camera.full_proj_transform,
+-        cam_pos=viewpoint_camera.camera_center,
+-        width=viewpoint_camera.image_width,
+-        height=viewpoint_camera.image_height,
+-        focal_x=focal_x,
+-        focal_y=focal_y,
+-        tan_fovx=tanfovx,
+-        tan_fovy=tanfovy,
+-        radii=geom_state.internal_radii,
++        means3D=pc.get_xyz, scales=scales, rotations=rotations, opacities=pc.get_opacity, shs=shs,
++        viewmatrix=viewpoint_camera.world_view_transform, projmatrix=viewpoint_camera.full_proj_transform,
++        cam_pos=viewpoint_camera.camera_center, width=viewpoint_camera.image_width, height=viewpoint_camera.image_height,
++        focal_x=focal_x, focal_y=focal_y, tan_fovx=tanfovx, tan_fovy=tanfovy, radii=geom_state['internal_radii'],
+         geom_state=geom_state
+     )
+@@ -137,65 +155,47 @@
+     # 4. Binning Preparation
+     # Cub Inclusive Sum
+-    geom_state.point_offsets = cub_inclusive_sum(geom_state.tiles_touched)
+-    num_rendered = geom_state.point_offsets[-1]
++    geom_state['point_offsets'] = prefix_sum(geom_state['tiles_touched'])
++    num_rendered = geom_state['point_offsets'][-1]
+ 
+     # 5. Sorting Key Generation
+-    binning_state = allocate_binning_state(num_rendered)
++    binning_state = {'point_list_keys_unsorted': np.zeros(num_rendered, dtype=np.uint64),
++                     'point_list_unsorted': np.zeros(num_rendered, dtype=np.int32)}
+     duplicate_with_keys_kernel(
+-        geom_state.means2D,
+-        geom_state.depths,
+-        geom_state.point_offsets,
+-        geom_state.tiles_touched,
+-        binning_state.point_list_keys_unsorted,
+-        binning_state.point_list_unsorted,
+-        grid=(pc.get_xyz.shape[0] + 255) // 256,
+-        block=256
++        geom_state['means2D'], geom_state['depths'], geom_state['point_offsets'],
++        geom_state['tiles_touched'], binning_state['point_list_keys_unsorted'],
++        binning_state['point_list_unsorted'], grid=(P + 255) // 256, block=256
+     )
+ 
+     # 6. Radix Sort
+-    bit = get_higher_msb(tile_grid.x * tile_grid.y)
+-    cub_radix_sort_pairs(
+-        binning_state.point_list_keys_unsorted,
+-        binning_state.point_list_unsorted,
+-        binning_state.point_list_keys,
+-        binning_state.point_list,
+-        range_start=0,
+-        range_end=32 + bit
++    bit = get_higher_msb(tile_grid[0] * tile_grid[1])
++    binning_state['point_list_keys'], binning_state['point_list'] = radix_sort_pairs(
++        binning_state['point_list_keys_unsorted'], binning_state['point_list_unsorted'], 32 + bit
+     )
+ 
+     # 7. Tile Range Identification
+-    img_state = allocate_image_state(tile_grid)
++    img_state = {'ranges': np.zeros((tile_grid[0] * tile_grid[1], 2), dtype=int),
++                 'accum_alpha': np.zeros((viewpoint_camera.image_height, viewpoint_camera.image_width)),
++                 'n_contrib': np.zeros((viewpoint_camera.image_height, viewpoint_camera.image_width), dtype=int)}
+     if num_rendered > 0:
+         identify_tile_ranges_kernel(
+-            binning_state.point_list_keys,
+-            img_state.ranges,
+-            num_rendered,
+-            grid=(num_rendered + 255) // 256,
+-            block=256
++            binning_state['point_list_keys'], img_state['ranges'], num_rendered,
++            grid=(num_rendered + 255) // 256, block=256
+         )
+ 
+     # 8. Rendering
+-    feature_ptr = colors_precomp if colors_precomp is not None else geom_state.rgb
+-    out_color = torch.zeros((3, viewpoint_camera.image_height, viewpoint_camera.image_width), device="cuda")
++    feature_ptr = colors_precomp if colors_precomp is not None else geom_state['rgb']
++    out_color = np.zeros((3, viewpoint_camera.image_height, viewpoint_camera.image_width))
+     
+     forward_render_kernel(
+-        tile_grid=tile_grid,
+-        block=block,
+-        ranges=img_state.ranges,
+-        point_list=binning_state.point_list,
+-        means2D=geom_state.means2D,
+-        feature_ptr=feature_ptr,
+-        conic_opacity=geom_state.conic_opacity,
+-        accum_alpha=img_state.accum_alpha,
+-        n_contrib=img_state.n_contrib,
+-        background=bg_color,
+-        out_color=out_color
++        tile_grid=tile_grid, block=256, ranges=img_state['ranges'],
++        point_list=binning_state['point_list'], means2D=geom_state['means2D'],
++        feature_ptr=feature_ptr, conic_opacity=geom_state['conic_opacity'],
++        accum_alpha=img_state['accum_alpha'], n_contrib=img_state['n_contrib'],
++        background=bg_color, out_color=out_color
+     )
+ 
+     return {
+-        "render": out_color,
+-        "viewspace_points": geom_state.means2D,
+-        "visibility_filter": geom_state.internal_radii > 0,
+-        "radii": geom_state.internal_radii
++        "render": out_color, "viewspace_points": geom_state['means2D'],
++        "visibility_filter": geom_state['internal_radii'] > 0, "radii": geom_state['internal_radii']
+     }
+ ```
+@@ -210,5 +210,4 @@
+ **Edge Cases and Pitfalls:**
+ *   If `num_rendered` is 0, the tile range identification and render kernels should be skipped or handled gracefully to avoid invalid memory access [S2, S3, unofficial].
+-*   Precision issues in depth sorting: The key structure uses bit-casting of float depth to integer for sorting. This preserves depth order for positive depths but requires care if depths are negative or near zero [S2, unofficial].
+ *   If `colors_precomp` is `None` and `pipe.convert_SHs_python` is false, the rasterizer must handle SH evaluation internally [S1, unofficial].
+ 
+@@ -216,12 +215,12 @@
+ 
+ ### CudaRasterizer Forward Depth Pass
+-A variant of the forward pass that renders depth and point information instead of color. It follows the identical preprocessing, binning, sorting, and range identification steps as the standard forward pass. The final rendering step calls `FORWARD::render_depth` instead of `FORWARD::render`. Inputs include additional outputs `out_pts`, `out_depth`, `accum_alpha`, `gidx`, `discriminants`, `means3D`, `scales`, `rotations`, `viewmatrix`, `projmatrix`, and `cam_pos` [S3, unofficial].
++A variant of the forward pass that renders depth and point information instead of color [S3, unofficial]. It follows the identical preprocessing, binning, sorting, and range identification steps as the standard forward pass [S3, unofficial]. The final rendering step calls `FORWARD::render_depth` instead of `FORWARD::render` [S3, unofficial]. Inputs include additional outputs `out_pts`, `out_depth`, `accum_alpha`, `gidx`, `discriminants`, `means3D`, `scales`, `rotations`, `viewmatrix`, `projmatrix`, and `cam_pos` [S3, unofficial].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Dominated by the CUDA kernels. Preprocessing is $O(P)$. Prefix sum is $O(P)$. Sorting is $O(N \log N)$ where $N$ is the total number of tile-Gaussian incidences. Rendering is $O(N)$ for blending.
+-*   **Memory Complexity:** $O(P)$ for geometry state and $O(N)$ for binning state.
+-*   **Performance:** Highly optimized for GPU execution using CUB for sorting and scanning. Performance scales with the number of Gaussians and the complexity of the scene (number of tiles touched).
+-*   **Strengths:** Efficient tile-based rasterization avoids overdraw and allows for parallel processing of tiles.
+-*   **Limitations:** Requires significant GPU memory for large scenes due to the binning buffers. Sorting overhead can be high if many Gaussians touch many tiles.
++*   **Time Complexity:** Preprocessing is $O(P)$ [S2, unofficial]. Prefix sum is $O(P)$ [S2, unofficial]. Sorting is $O(N \log N)$ where $N$ is the total number of tile-Gaussian incidences [S2, unofficial]. Rendering is $O(N)$ for blending [S2, unofficial].
++*   **Memory Complexity:** $O(P)$ for geometry state and $O(N)$ for binning state [S2, unofficial].
++*   **Performance:** Highly optimized for GPU execution using CUB for sorting and scanning [S2, unofficial]. Performance scales with the number of Gaussians and the complexity of the scene (number of tiles touched) [S2, unofficial].
++*   **Strengths:** Efficient tile-based rasterization avoids overdraw and allows for parallel processing of tiles [S2, unofficial].
++*   **Limitations:** Requires significant GPU memory for large scenes due to the binning buffers [S2, unofficial]. Sorting overhead can be high if many Gaussians touch many tiles [S2, unofficial].
+ 
+ ## Background

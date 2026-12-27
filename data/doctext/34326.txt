@@ -1,0 +1,1058 @@
+# Godot4.6-voxel-with-Csharp-and-GDScript
+simple voxel with multi threading and greedy meshing (texturing with shader not yet implemented)
+
+### voxel-game- backup 0507(working separated greedy meshing)/shaders/voxel.gdshader
+```
+shader_type spatial;
+
+uniform sampler2D texture_atlas : source_color, filter_nearest;
+uniform vec2 atlas_size = vec2(4.0, 2.0); // TEXTURE_ATLAS_SIZE
+
+varying vec3 v_world_pos;
+varying vec3 v_normal;
+
+void vertex() {
+    // ワールド座標と法線をフラグメントシェーダーに渡す
+    v_world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+    v_normal = normalize((MODEL_MATRIX * vec4(NORMAL, 0.0)).xyz);
+}
+
+void fragment() {
+    // 法線から面の向きを判定してUVを選択
+    vec3 n = abs(v_normal);
+    vec2 uv;
+
+    if (n.y > 0.5) {
+        // 上面・下面：XZ座標を使う
+        uv = fract(v_world_pos.xz);
+    } else if (n.x > 0.5) {
+        // 左右面：ZY座標を使う
+        uv = fract(v_world_pos.zy);
+    } else {
+        // 前後面：XY座標を使う
+        uv = fract(v_world_pos.xy);
+    }
+
+    // ブロックIDをvertex colorのRチャンネルで渡す
+    // → block_idに応じてアトラスのどのセルを使うか決定
+    float block_id = COLOR.r * 255.0;
+    float col = mod(block_id, atlas_size.x);
+    float row = floor(block_id / atlas_size.x);
+
+    vec2 atlas_uv = (vec2(col, row) + uv) / atlas_size;
+    ALBEDO = texture(texture_atlas, atlas_uv).rgb;
+}
+```
+
+### voxel-game- backup 0507(working separated greedy meshing)/scripts/core/Chunk.cs
+```
+using Godot;
+using System;
+
+// Node3Dを継承
+public partial class Chunk : Node3D
+{
+	// 定数
+	public const int SIZE = 16;
+	public const int HEIGHT = 128;
+	public const int MIN_Y = -10;
+
+	// VERTICESとFACE定数
+	private static readonly Vector3[] VERTICES = new Vector3[]
+	{
+		new Vector3(0,0,0), new Vector3(1,0,0),
+		new Vector3(0,1,0), new Vector3(1,1,0),
+		new Vector3(0,0,1), new Vector3(1,0,1),
+		new Vector3(0,1,1), new Vector3(1,1,1)
+	};
+
+	private static readonly int[] FACE_LEFT  = { 6,4,0,2 };
+	private static readonly int[] FACE_RIGHT = { 3,1,5,7 };
+	private static readonly int[] FACE_FRONT = { 7,5,4,6 };
+	private static readonly int[] FACE_BACK  = { 2,0,1,3 };
+
+	// ブロックデータ
+	public byte[] Blocks;
+
+	// 状態管理
+	public enum ChunkState { Pending, Generating, Ready, Active }
+	public ChunkState State = ChunkState.Pending;
+
+	// 各種データ
+	public Vector3 PositionOffset = Vector3.Zero;
+	public int SeaLevel;
+	public int MaxHeight = 0;
+	public Texture2D TerrainTexture;
+
+	// メッシュ・コリジョン（スレッドで構築）
+	private ArrayMesh _builtMesh = null;
+	private ConcavePolygonShape3D _builtShape = null;
+
+	// 高さマップ（2次元配列）
+	private float[,] _heightMap = new float[SIZE, SIZE];
+
+	// 隣チャンクのブロックデータ
+	public System.Collections.Generic.Dictionary<Vector2I, byte[]> NeighborBlocks
+		= new System.Collections.Generic.Dictionary<Vector2I, byte[]>();
+
+	// GDScriptのBiomeManagerをGodotObjectとして保持
+	private GodotObject _biomeManager;
+	private GodotObject _terrainNoise;
+	private GodotObject _blockRegistry;
+
+
+	// 初期化
+	public void Initialize(GodotObject biomeManager, GodotObject terrainNoise, int seaLevel, GodotObject blockRegistry)
+	{
+		_biomeManager = biomeManager;
+		_terrainNoise = terrainNoise;
+		SeaLevel = seaLevel;
+		_blockRegistry = blockRegistry;
+	}
+
+	// セットアップ
+	public void Setup(Vector3 pos, int seed)
+	{
+		PositionOffset = pos;
+		Position = pos;
+	}
+
+	// スレッドで実行（ブロック生成 + メッシュ構築）
+	public void GenerateData()
+	{
+		State = ChunkState.Generating;
+		InitBlocks();
+		InitHeightMap();
+		GenerateHeightMap();
+		TerrainGeneration();
+		BuildMeshData();
+		State = ChunkState.Ready;
+	}
+
+	// メインスレッドで実行
+	public void ApplyMesh(bool withCollision = true)
+	{
+		if (_builtMesh == null) return;
+
+		// メッシュインスタンスを追加
+		var meshInstance = new MeshInstance3D();
+		meshInstance.Mesh = _builtMesh;
+		AddChild(meshInstance);
+
+		// コリジョンを追加
+		if (withCollision && _builtShape != null)
+		{
+			var staticBody = new StaticBody3D();
+			staticBody.Name = "StaticBody3D";
+			var collision = new CollisionShape3D();
+			collision.Shape = _builtShape;
+			staticBody.AddChild(collision);
+			AddChild(staticBody);
+		}
+
+		State = ChunkState.Active;
+	}
+
+	// ブロック配列初期化
+	private void InitBlocks()
+	{
+		// SIZE * HEIGHT * SIZE = 32768バイト
+		Blocks = new byte[SIZE * SIZE * HEIGHT];
+		// デフォルトは0（空気）なので初期化不要
+	}
+
+	// 1次元インデックス計算
+	private int GetBlock(int x, int y, int z)
+	{
+		return Blocks[x + z * SIZE + y * SIZE * SIZE];
+	}
+
+	// ブロックをセット
+	private void SetBlock(int x, int y, int z, byte val)
+	{
+		Blocks[x + z * SIZE + y * SIZE * SIZE] = val;
+	}
+
+	// 高さマップ初期化
+	private void InitHeightMap()
+	{
+		_heightMap = new float[SIZE, SIZE];
+	}
+
+	// 高さマップ生成
+	private void GenerateHeightMap()
+	{
+		for (int x = 0; x < SIZE; x++)
+		{
+			for (int z = 0; z < SIZE; z++)
+			{
+				float worldX = x + PositionOffset.X;
+				float worldZ = z + PositionOffset.Z;
+
+				// GDScriptのBiomeManagerをC#から呼び出す
+				GodotObject biome = (GodotObject)_biomeManager.Call("get_biome", worldX, worldZ);
+				GodotObject shape = (GodotObject)_biomeManager.Call("get_shape", biome, worldX, worldZ);
+
+				_heightMap[x, z] = CalcHeight(shape, worldX, worldZ);
+			}
+		}
+	}
+
+	// 高さ計算
+	private float CalcHeight(GodotObject shape, float x, float z)
+	{
+		if (shape == null) return 64.0f;
+
+		// shapeのshape_typeを取得
+		int shapeType = (int)shape.Get("shape_type");
+
+		// 0 = Layered_Plateau_Terrain
+		if (shapeType == 0)
+			return CalcLayeredPlateauHeight(shape, x, z);
+
+		return 64.0f;
+	}
+
+	// 台地地形の高さ計算
+	private float CalcLayeredPlateauHeight(GodotObject shape, float x, float z)
+	{
+		// TerrainNoiseのノイズを直接C#から呼び出す
+		var noiseBase = (FastNoiseLite)_terrainNoise.Get("noise_base");
+		var noiseContinent = (FastNoiseLite)_terrainNoise.Get("noise_continent");
+		var noiseVariation = (FastNoiseLite)_terrainNoise.Get("noise_variation");
+		var noiseHills = (FastNoiseLite)_terrainNoise.Get("noise_hills");
+		var noiseDetail = (FastNoiseLite)_terrainNoise.Get("noise_detail");
+
+		float baseFreq = (float)shape.Get("base_freq");
+		float baseScale = (float)shape.Get("base_scale");
+		float baseHeight = (float)shape.Get("base_height");
+		float blendSmoothness = (float)shape.Get("blend_smoothness");
+
+		// ベース地形
+		float baseVal = noiseBase.GetNoise2D(x * baseFreq, z * baseFreq);
+		baseVal = (baseVal + 1.0f) * 0.5f * baseScale;
+
+		// 台地
+		float plateau = CalcNoisePlateau(shape, x, z, noiseContinent, noiseVariation, noiseHills);
+
+		// 合成
+		float h = SmoothMax(baseVal, plateau, blendSmoothness);
+		float detail = noiseDetail.GetNoise2D(x * 0.05f, z * 0.05f) * 1.5f;
+
+		return baseHeight + h + detail;
+	}
+
+	// 台地ノイズ計算
+	private float CalcNoisePlateau(GodotObject shape, float x, float z,
+		FastNoiseLite noiseContinent, FastNoiseLite noiseVariation, FastNoiseLite noiseHills)
+	{
+		float plateauFreq = (float)shape.Get("plateau_freq");
+		float minSize = (float)shape.Get("min_size");
+		float maxSize = (float)shape.Get("max_size");
+		float minHeight = (float)shape.Get("min_height");
+		float maxHeight = (float)shape.Get("max_height");
+		float cliffSharpness = (float)shape.Get("cliff_sharpness");
+		float cliffMix = (float)shape.Get("cliff_mix");
+
+		float n = noiseContinent.GetNoise2D(x * plateauFreq, z * plateauFreq);
+		n = (n + 1.0f) * 0.5f;
+
+		float sizeVar = noiseVariation.GetNoise2D(x * plateauFreq * 0.3f, z * plateauFreq * 0.3f);
+		sizeVar = (sizeVar + 1.0f) * 0.5f;
+		float localThreshold = Mathf.Lerp(minSize, maxSize, sizeVar);
+
+		if (n < localThreshold) return 0.0f;
+
+		float inner = (n - localThreshold) / (1.0f - localThreshold);
+
+		float heightVar = noiseVariation.GetNoise2D(
+			x * plateauFreq * 0.25f + 100.0f,
+			z * plateauFreq * 0.25f + 100.0f);
+		heightVar = (heightVar + 1.0f) * 0.5f;
+		float strength = Mathf.Lerp(minHeight, maxHeight, heightVar);
+
+		float dirNoise = noiseHills.GetNoise2D(x * plateauFreq * 0.5f, z * plateauFreq * 0.5f);
+		dirNoise = (dirNoise + 1.0f) * 0.5f;
+		dirNoise *= cliffMix;
+
+		float localSharpness = Mathf.Lerp(cliffSharpness, 1.0f, dirNoise);
+		float mask = Mathf.Pow(inner, 1.0f / localSharpness);
+
+		return mask * strength;
+	}
+
+	// SmoothMax
+	private float SmoothMax(float a, float b, float k)
+	{
+		float h = Mathf.Clamp(0.5f + 0.5f * (a - b) / k, 0.0f, 1.0f);
+		return Mathf.Lerp(b, a, h) + k * h * (1.0f - h);
+	}
+
+	// 地形生成
+	private void TerrainGeneration()
+	{
+		MaxHeight = 0;
+		for (int x = 0; x < SIZE; x++)
+		{
+			for (int z = 0; z < SIZE; z++)
+			{
+				float height = _heightMap[x, z];
+				int baseH = Mathf.Clamp((int)Mathf.Floor(height), 0, HEIGHT - 1);
+
+				// blocksのyインデックスに変換
+				int yIndex = baseH - MIN_Y;
+				MaxHeight = Mathf.Max(MaxHeight, yIndex);
+
+				for (int y = 0; y < HEIGHT; y++)
+				{
+					int worldY = y + MIN_Y;
+
+					if (worldY == MIN_Y)
+						SetBlock(x, y, z, 6); // 岩盤
+					else if (worldY > baseH)
+						SetBlock(x, y, z, (byte)(worldY <= SeaLevel ? 4 : 0)); // 水 or 空気
+					else if (worldY == baseH)
+						SetBlock(x, y, z, (byte)GetSurfaceBlock(x, z)); // 地表
+					else if (worldY > baseH - 3)
+						SetBlock(x, y, z, (byte)(height < SeaLevel ? 3 : 2)); // 石 or 土
+					else
+						SetBlock(x, y, z, 3); // 深部は石
+				}
+			}
+		}
+	}
+
+	// 地表ブロック判定（傾斜で草・土・石を決める）
+	private int GetSurfaceBlock(int x, int z)
+	{
+		float h  = _heightMap[x, z];
+		float hR = (x + 1 < SIZE) ? _heightMap[x + 1, z] : h;
+		float hB = (z + 1 < SIZE) ? _heightMap[x, z + 1] : h;
+		float slope = Mathf.Max(Mathf.Abs(h - hR), Mathf.Abs(h - hB));
+
+		if (slope > 4.0f) return 3; // 岩
+		if (slope > 1.5f) return 2; // 土
+		return 1;                    // 草
+	}
+
+	// 空気判定
+	private bool IsAir(int x, int y, int z, int faceType)
+	{
+		// Y範囲外は空気
+		if (y < 0 || y >= HEIGHT) return true;
+
+		// X方向の境界チェック
+		if (x < 0)
+		{
+			var key = new Vector2I(-1, 0);
+			if (NeighborBlocks.TryGetValue(key, out byte[] nb))
+				return IsAirInNeighbor(nb, SIZE - 1, y, z, faceType);
+			return true;
+		}
+		if (x >= SIZE)
+		{
+			var key = new Vector2I(1, 0);
+			if (NeighborBlocks.TryGetValue(key, out byte[] nb))
+				return IsAirInNeighbor(nb, 0, y, z, faceType);
+			return true;
+		}
+
+		// Z方向の境界チェック
+		if (z < 0)
+		{
+			var key = new Vector2I(0, -1);
+			if (NeighborBlocks.TryGetValue(key, out byte[] nb))
+				return IsAirInNeighbor(nb, x, y, SIZE - 1, faceType);
+			return true;
+		}
+		if (z >= SIZE)
+		{
+			var key = new Vector2I(0, 1);
+			if (NeighborBlocks.TryGetValue(key, out byte[] nb))
+				return IsAirInNeighbor(nb, x, y, 0, faceType);
+			return true;
+		}
+
+		int block = GetBlock(x, y, z);
+		return block == 0;
+	}
+
+	// 隣チャンクでの空気判定
+	private bool IsAirInNeighbor(byte[] b, int x, int y, int z, int faceType)
+	{
+		return b[x + z * SIZE + y * SIZE * SIZE] == 0;
+	}
+
+	// メッシュ構築（スレッド内で完結）
+	private void BuildMeshData()
+	{
+		var st = new SurfaceTool();
+		st.Begin(Mesh.PrimitiveType.Triangles);
+		st.SetSmoothGroup(uint.MaxValue);
+
+		var mesher = new BinaryGreedyMesher();
+		mesher.Initialize(_blockRegistry);
+
+		bool hasFace = false;
+		int effectiveHeight = Mathf.Min(MaxHeight + 2, HEIGHT);
+
+		hasFace |= mesher.BuildTopBottomFaces(st, Blocks, effectiveHeight, MIN_Y);
+		hasFace |= mesher.BuildSideFaces(st, Blocks, effectiveHeight, MIN_Y);
+
+		if (!hasFace) return;
+
+		st.GenerateNormals();
+		_builtMesh = st.Commit();
+
+		var mat = new StandardMaterial3D();
+		mat.AlbedoTexture = TerrainTexture;
+		mat.TextureFilter = BaseMaterial3D.TextureFilterEnum.Nearest;
+		mat.CullMode = BaseMaterial3D.CullModeEnum.Back;
+		_builtMesh.SurfaceSetMaterial(0, mat);
+
+		_builtShape = _builtMesh.CreateTrimeshShape();
+	}
+
+	// Collision有効・無効化
+	public void EnableCollision()
+	{
+		if (GetNodeOrNull("StaticBody3D") != null) return;
+		if (_builtShape == null) return;
+
+		var staticBody = new StaticBody3D();
+		staticBody.Name = "StaticBody3D";
+		var collision = new CollisionShape3D();
+		collision.Shape = _builtShape;
+		staticBody.AddChild(collision);
+		AddChild(staticBody);
+	}
+
+	public void DisableCollision()
+	{
+		var staticBody = GetNodeOrNull("StaticBody3D");
+		staticBody?.QueueFree();
+	}
+}
+```
+
+### voxel-game- backup 0507(working separated greedy meshing)/scripts/core/ChunkManager.cs
+```
+using Godot;
+using System.Collections.Generic;
+using System.Threading;
+using System.Linq;
+
+public partial class ChunkManager : Node3D
+{
+	private const int ChunkSize = 16;
+	private const int ViewDistance = 12;
+	private const int UnloadMargin = 8;
+	private const int ApplyPerFrame = 8;
+	private const int CollisionDistance = 4;
+	private const int BatchPerFrame = 8;
+
+	private int _seed;
+	private int _seaLevel;
+	private GodotObject _biomeManager;
+	private GodotObject _terrainNoise;
+	private Texture2D _terrainTexture;
+	private GodotObject _blockRegistry;
+
+	private Dictionary<Vector2I, Chunk> _chunks = new();
+	private Dictionary<Vector2I, bool> _generating = new();
+	private Queue<(Vector2I, Chunk)> _readyQueue = new();
+	private Queue<Vector2I> _loadQueue = new();
+
+	private readonly object _queueLock = new object();
+	private readonly object _stateLock = new object();
+
+	private Node3D _player;
+	private Vector2I _lastPlayerChunk = new Vector2I(999999, 999999);
+
+	public void Initialize(GodotObject biomeManager, GodotObject terrainNoise, int seed, int seaLevel)
+	{
+		_biomeManager = biomeManager;
+		_terrainNoise = terrainNoise;
+		_seed = seed;
+		_seaLevel = seaLevel;
+		_player = GetNode<Node3D>("../Player");
+		_terrainTexture = GD.Load<Texture2D>("res://textures/terrain_test.png");
+		_blockRegistry = GetNode("/root/BlockRegistry") as GodotObject;
+	}
+
+	public override void _Process(double delta)
+	{
+		Vector3 ppos = _player.GlobalPosition;
+		var playerChunk = new Vector2I(
+			(int)Mathf.Floor(ppos.X / ChunkSize),
+			(int)Mathf.Floor(ppos.Z / ChunkSize)
+		);
+
+		if (playerChunk != _lastPlayerChunk)
+		{
+			_lastPlayerChunk = playerChunk;
+			UnloadFarChunks(playerChunk);
+			QueueLoadChunks(playerChunk);
+			UpdateCollision(playerChunk);
+		}
+
+		DispatchLoadQueue();
+		ApplyReadyChunks();
+	}
+
+	private void QueueLoadChunks(Vector2I center)
+	{
+		var candidates = new List<(float dist, Vector2I coord)>();
+
+		for (int x = center.X - ViewDistance; x <= center.X + ViewDistance; x++)
+			for (int z = center.Y - ViewDistance; z <= center.Y + ViewDistance; z++)
+			{
+				var coord = new Vector2I(x, z);
+				float dist = (coord - center).Length();
+				lock (_stateLock)
+				{
+					if (dist <= ViewDistance && !_chunks.ContainsKey(coord) && !_generating.ContainsKey(coord))
+						candidates.Add((dist, coord));
+				}
+			}
+
+		candidates.Sort((a, b) => a.dist.CompareTo(b.dist));
+
+		lock (_stateLock)
+		{
+			foreach (var (_, coord) in candidates)
+			{
+				_generating[coord] = true;
+				_loadQueue.Enqueue(coord);
+			}
+		}
+	}
+
+	private void DispatchLoadQueue()
+	{
+		int count = 0;
+		while (count < BatchPerFrame)
+		{
+			Vector2I coord;
+			bool skip = false;
+			lock (_stateLock)
+			{
+				if (_loadQueue.Count == 0) break;
+				coord = _loadQueue.Dequeue();
+				if (!_generating.ContainsKey(coord)) skip = true;
+			}
+			if (skip) continue;
+			WorkerThreadPool.AddTask(Callable.From(() => GenerateChunkTask(coord)));
+			count++;
+		}
+	}
+
+	private void GenerateChunkTask(Vector2I coord)
+	{
+		var tn = (GodotObject)_terrainNoise.Call("duplicate", true);
+		var chunk = new Chunk();
+		chunk.Initialize(_biomeManager, tn, _seaLevel, _blockRegistry);
+		chunk.TerrainTexture = _terrainTexture;
+		chunk.Setup(new Vector3(coord.X * ChunkSize, 0, coord.Y * ChunkSize), _seed);
+		chunk.GenerateData();
+
+		lock (_queueLock)
+		{
+			_readyQueue.Enqueue((coord, chunk));
+		}
+	}
+
+	private void ApplyReadyChunks()
+	{
+		int applied = 0;
+		while (applied < ApplyPerFrame)
+		{
+			(Vector2I coord, Chunk chunk) item;
+			lock (_queueLock)
+			{
+				if (_readyQueue.Count == 0) break;
+				item = _readyQueue.Dequeue();
+			}
+
+			var coord = item.coord;
+			var chunk = item.chunk;
+
+			bool discard = false;
+			lock (_stateLock)
+			{
+				if (!_generating.ContainsKey(coord)) discard = true;
+			}
+			if (discard)
+			{
+				chunk.QueueFree();
+				applied++;
+				continue;
+			}
+
+			float dist = (coord - _lastPlayerChunk).Length();
+			AddChild(chunk);
+			chunk.ApplyMesh(dist <= CollisionDistance);
+
+			lock (_stateLock)
+			{
+				_chunks[coord] = chunk;
+				_generating.Remove(coord);
+			}
+			applied++;
+		}
+	}
+
+	private void UnloadFarChunks(Vector2I center)
+	{
+		int unloadDist = ViewDistance + UnloadMargin;
+		var toRemove = new List<Vector2I>();
+
+		lock (_stateLock)
+		{
+			foreach (var coord in _chunks.Keys)
+				if ((coord - center).Length() > unloadDist)
+					toRemove.Add(coord);
+
+			foreach (var coord in toRemove)
+			{
+				_chunks[coord].QueueFree();
+				_chunks.Remove(coord);
+			}
+
+			var generatingToRemove = new List<Vector2I>();
+			foreach (var coord in _generating.Keys)
+				if ((coord - center).Length() > unloadDist)
+					generatingToRemove.Add(coord);
+
+			foreach (var coord in generatingToRemove)
+				_generating.Remove(coord);
+		}
+	}
+
+	private void UpdateCollision(Vector2I playerChunk)
+	{
+		List<(Vector2I, Chunk)> snapshot;
+		lock (_stateLock)
+		{
+			snapshot = new List<(Vector2I, Chunk)>(_chunks.Select(kv => (kv.Key, kv.Value)));
+		}
+
+		foreach (var (coord, chunk) in snapshot)
+		{
+			float dist = (coord - playerChunk).Length();
+			if (dist <= CollisionDistance)
+				chunk.EnableCollision();
+			else
+				chunk.DisableCollision();
+		}
+	}
+
+	public Dictionary<Vector2I, byte[]> GetNeighborBlocks(Vector2I coord)
+	{
+		var neighbors = new Dictionary<Vector2I, byte[]>();
+		var dirs = new[] {
+			new Vector2I(1, 0), new Vector2I(-1, 0),
+			new Vector2I(0, 1), new Vector2I(0, -1)
+		};
+
+		foreach (var dir in dirs)
+		{
+			var neighborCoord = coord + dir;
+			if (_chunks.TryGetValue(neighborCoord, out Chunk neighbor))
+				neighbors[dir] = neighbor.Blocks;
+		}
+
+		return neighbors;
+	}
+
+	public Godot.Collections.Array GetAllChunks()
+	{
+		var result = new Godot.Collections.Array();
+		lock (_stateLock)
+		{
+			foreach (var chunk in _chunks.Values)
+				result.Add(chunk);
+		}
+		return result;
+	}
+
+	public Texture2D GetTerrainTexture()
+	{
+		return _terrainTexture;
+	}
+}
+```
+
+### voxel-game- backup 0507(working separated greedy meshing)/scripts/data/biome/core/GreedyMesher.cs
+```
+using Godot;
+using System;
+using System.Collections.Generic;
+
+
+public partial class BinaryGreedyMesher : Node
+{
+	private GodotObject _blockRegistry;
+
+	public void Initialize(GodotObject blockRegistry)
+	{
+		_blockRegistry = blockRegistry;
+	}
+
+
+	public bool BuildTopBottomFaces(SurfaceTool st, byte[] blocks, int effectiveHeight, int minY)
+	{
+		const int SIZE = 16;
+		bool hasFace = false;
+
+		// 事前割り当て（毎層生成を避ける）
+		int[,] maskTop = new int[SIZE, SIZE];
+		int[,] maskBottom = new int[SIZE, SIZE];
+		bool[,] usedTop = new bool[SIZE, SIZE];
+		bool[,] usedBottom = new bool[SIZE, SIZE];
+
+		// X方向の連続性を事前計算
+		int[,] xExtendTop = new int[SIZE, SIZE];
+		int[,] xExtendBottom = new int[SIZE, SIZE];
+
+		for (int y = 0; y < effectiveHeight; y++)
+		{
+			// Step 1: 全ブロックを一度に走査してマスク生成
+			for (int x = 0; x < SIZE; x++)
+			{
+				for (int z = 0; z < SIZE; z++)
+				{
+					int id = GetBlock(blocks, x, y, z);
+
+					// 上面チェック
+					if (id != 0 && IsAir(blocks, x, y + 1, z, SIZE, 128))
+					{
+						maskTop[x, z] = id;
+					}
+					else
+					{
+						maskTop[x, z] = 0;
+					}
+
+					// 下面チェック
+					if (id != 0 && IsAir(blocks, x, y - 1, z, SIZE, 128))
+					{
+						maskBottom[x, z] = id;
+					}
+					else
+					{
+						maskBottom[x, z] = 0;
+					}
+				}
+			}
+
+			// X方向の連続性を事前計算
+			// xExtend[x][z] = (x, z)から右方向に連続している幅
+			for (int z = 0; z < SIZE; z++)
+			{
+				for (int x = SIZE - 1; x >= 0; x--)
+				{
+					if (maskTop[x, z] == 0)
+					{
+						xExtendTop[x, z] = 0;
+					}
+					else if (x == SIZE - 1)
+					{
+						xExtendTop[x, z] = 1;
+					}
+					else if (maskTop[x + 1, z] == maskTop[x, z])
+					{
+						xExtendTop[x, z] = xExtendTop[x + 1, z] + 1;
+					}
+					else
+					{
+						xExtendTop[x, z] = 1;
+					}
+
+					// 下面も同様
+					if (maskBottom[x, z] == 0)
+					{
+						xExtendBottom[x, z] = 0;
+					}
+					else if (x == SIZE - 1)
+					{
+						xExtendBottom[x, z] = 1;
+					}
+					else if (maskBottom[x + 1, z] == maskBottom[x, z])
+					{
+						xExtendBottom[x, z] = xExtendBottom[x + 1, z] + 1;
+					}
+					else
+					{
+						xExtendBottom[x, z] = 1;
+					}
+				}
+			}
+
+			// 上面のGreedy Meshing（xExtendを使用）
+			hasFace |= ProcessTopBottomLayer(
+				st, maskTop, xExtendTop, usedTop,
+				y, SIZE, minY, true, blocks);
+
+			// 下面のGreedy Meshing（xExtendを使用）
+			hasFace |= ProcessTopBottomLayer(
+				st, maskBottom, xExtendBottom, usedBottom,
+				y, SIZE, minY, false, blocks);
+		}
+
+		return hasFace;
+	}
+
+
+	private bool ProcessTopBottomLayer(
+		SurfaceTool st, int[,] mask, int[,] xExtend, bool[,] used,
+		int y, int SIZE, int minY, bool isTop, byte[] blocks)
+	{
+		bool hasFace = false;
+
+		for (int z = 0; z < SIZE; z++)
+		{
+			for (int x = 0; x < SIZE; x++)
+			{
+				int id = mask[x, z];
+				if (id == 0 || used[x, z]) continue;
+
+				// X方向の幅は事前計算済み
+				int w = xExtend[x, z];
+
+				// Z方向に拡張（O(1)ループで高速化）
+				int d = 1;
+				bool canExpand = true;
+				while (z + d < SIZE && canExpand)
+				{
+					// 全てのx+dxについて、xExtend[x+dx][z+d]がwと同じかチェック
+					for (int dx = 0; dx < w; dx++)
+					{
+						if (mask[x + dx, z + d] != id ||
+							xExtend[x + dx, z + d] < (w - dx) ||
+							used[x + dx, z + d])
+						{
+							canExpand = false;
+							break;
+						}
+					}
+					if (canExpand) d++;
+				}
+
+				// 使用済みマーク
+				for (int dx = 0; dx < w; dx++)
+					for (int dz = 0; dz < d; dz++)
+						used[x + dx, z + dz] = true;
+
+				// 面を生成
+				CreateTopBottomFace(st, x, y, z, w, d, id, isTop, minY);
+				hasFace = true;
+			}
+		}
+
+		return hasFace;
+	}
+
+
+	public bool BuildSideFaces(SurfaceTool st, byte[] blocks, int effectiveHeight, int minY)
+	{
+		const int SIZE = 16;
+		bool hasFace = false;
+
+		// 事前割り当て（毎回生成を避ける）
+		int[,] maskXPos = new int[SIZE, effectiveHeight];
+		int[,] maskXNeg = new int[SIZE, effectiveHeight];
+		int[,] maskZPos = new int[SIZE, effectiveHeight];
+		int[,] maskZNeg = new int[SIZE, effectiveHeight];
+
+		bool[,] usedXPos = new bool[SIZE, effectiveHeight];
+		bool[,] usedXNeg = new bool[SIZE, effectiveHeight];
+		bool[,] usedZPos = new bool[SIZE, effectiveHeight];
+		bool[,] usedZNeg = new bool[SIZE, effectiveHeight];
+
+		// X方向の連続性を事前計算
+		int[,] aExtendXPos = new int[SIZE, effectiveHeight];
+		int[,] aExtendXNeg = new int[SIZE, effectiveHeight];
+		int[,] aExtendZPos = new int[SIZE, effectiveHeight];
+		int[,] aExtendZNeg = new int[SIZE, effectiveHeight];
+
+		// 全ブロック走査（ID無視）
+		for (int a = 0; a < SIZE; a++)
+		{
+			for (int b = 0; b < effectiveHeight; b++)
+			{
+				// X+ 面（+X方向）
+				{
+					int bx = a, bz = SIZE - 1;
+					int id = GetBlock(blocks, bx, b, bz);
+					maskXPos[a, b] = (id != 0 && IsAir(blocks, bx + 1, b, bz, SIZE, 128)) ? id : 0;
+				}
+
+				// X- 面（-X方向）
+				{
+					int bx = 0, bz = a;
+					int id = GetBlock(blocks, bx, b, bz);
+					maskXNeg[a, b] = (id != 0 && IsAir(blocks, bx - 1, b, bz, SIZE, 128)) ? id : 0;
+				}
+
+				// Z+ 面（+Z方向）
+				{
+					int bx = a, bz = SIZE - 1;
+					int id = GetBlock(blocks, bx, b, bz);
+					maskZPos[a, b] = (id != 0 && IsAir(blocks, bx, b, bz + 1, SIZE, 128)) ? id : 0;
+				}
+
+				// Z- 面（-Z方向）
+				{
+					int bx = a, bz = 0;
+					int id = GetBlock(blocks, bx, b, bz);
+					maskZNeg[a, b] = (id != 0 && IsAir(blocks, bx, b, bz - 1, SIZE, 128)) ? id : 0;
+				}
+			}
+		}
+
+		// A方向の連続性を事前計算
+		ComputeExtend(aExtendXPos, maskXPos, SIZE, effectiveHeight);
+		ComputeExtend(aExtendXNeg, maskXNeg, SIZE, effectiveHeight);
+		ComputeExtend(aExtendZPos, maskZPos, SIZE, effectiveHeight);
+		ComputeExtend(aExtendZNeg, maskZNeg, SIZE, effectiveHeight);
+
+		// Greedy Meshing実行
+		hasFace |= ProcessSideLayer(st, maskXPos, aExtendXPos, usedXPos, SIZE, effectiveHeight, 3, minY, blocks); // +X
+		hasFace |= ProcessSideLayer(st, maskXNeg, aExtendXNeg, usedXNeg, SIZE, effectiveHeight, 2, minY, blocks); // -X
+		hasFace |= ProcessSideLayer(st, maskZPos, aExtendZPos, usedZPos, SIZE, effectiveHeight, 4, minY, blocks); // +Z
+		hasFace |= ProcessSideLayer(st, maskZNeg, aExtendZNeg, usedZNeg, SIZE, effectiveHeight, 5, minY, blocks); // -Z
+
+		return hasFace;
+	}
+
+	private void ComputeExtend(int[,] extend, int[,] mask, int sizeA, int sizeB)
+	{
+		for (int b = 0; b < sizeB; b++)
+		{
+			for (int a = sizeA - 1; a >= 0; a--)
+			{
+				if (mask[a, b] == 0)
+				{
+					extend[a, b] = 0;
+				}
+				else if (a == sizeA - 1)
+				{
+					extend[a, b] = 1;
+				}
+				else if (mask[a + 1, b] == mask[a, b])
+				{
+					extend[a, b] = extend[a + 1, b] + 1;
+				}
+				else
+				{
+					extend[a, b] = 1;
+				}
+			}
+		}
+	}
+
+
+	private bool ProcessSideLayer(
+		SurfaceTool st, int[,] mask, int[,] aExtend, bool[,] used,
+		int sizeA, int sizeB, int faceType, int minY, byte[] blocks)
+	{
+		bool hasFace = false;
+
+		for (int b = 0; b < sizeB; b++)
+		{
+			for (int a = 0; a < sizeA; a++)
+			{
+				int id = mask[a, b];
+				if (id == 0 || used[a, b]) continue;
+
+				// A方向の幅は事前計算済み
+				int w = aExtend[a, b];
+
+				// B方向に拡張
+				int h = 1;
+				bool canExpand = true;
+				while (b + h < sizeB && canExpand)
+				{
+					for (int da = 0; da < w; da++)
+					{
+						if (mask[a + da, b + h] != id ||
+							aExtend[a + da, b + h] < (w - da) ||
+							used[a + da, b + h])
+						{
+							canExpand = false;
+							break;
+						}
+					}
+					if (canExpand) h++;
+				}
+
+				for (int da = 0; da < w; da++)
+					for (int db = 0; db < h; db++)
+						used[a + da, b + db] = true;
+
+				// 面生成は既存と同じ
+				hasFace = true;
+			}
+		}
+
+		return hasFace;
+	}
+
+	private void CreateTopBottomFace(SurfaceTool st, int x, int y, int z, int w, int d, int id, bool top, int minY)
+	{
+		if (_blockRegistry == null) return;
+		var block = (GodotObject)_blockRegistry.Call("get_block", id);
+		if (block == null) return;
+
+		int faceType = top ? 0 : 1;
+		var uvIndex = (Vector2)block.Call("get_uv", faceType);
+		var atlasSize = (Vector2)_blockRegistry.Get("TEXTURE_ATLAS_SIZE");
+
+		Vector2 uvOffset = uvIndex / atlasSize;
+		float uw = 1.0f / atlasSize.X;
+		float ud = 1.0f / atlasSize.Y;
+
+		float fy = top ? y + minY + 1 : y + minY;
+
+		var v0 = new Vector3(x,     fy, z);
+		var v1 = new Vector3(x + w, fy, z);
+		var v2 = new Vector3(x + w, fy, z + d);
+		var v3 = new Vector3(x,     fy, z + d);
+
+		var uv0 = uvOffset + new Vector2(0,  0);
+		var uv1 = uvOffset + new Vector2(uw, 0);
+		var uv2 = uvOffset + new Vector2(uw, ud);
+		var uv3 = uvOffset + new Vector2(0,  ud);
+
+		if (top)
+		{
+			st.AddTriangleFan(new[] { v0, v1, v2 }, new[] { uv0, uv1, uv2 });
+			st.AddTriangleFan(new[] { v0, v2, v3 }, new[] { uv0, uv2, uv3 });
+		}
+		else
+		{
+			st.AddTriangleFan(new[] { v0, v3, v2 }, new[] { uv0, uv3, uv2 });
+			st.AddTriangleFan(new[] { v0, v2, v1 }, new[] { uv0, uv2, uv1 });
+		}
+	}
+
+	private int GetBlock(byte[] blocks, int x, int y, int z)
+	{
+		const int SIZE = 16;
+		const int HEIGHT = 128;
+
+		if (x < 0 || x >= SIZE || y < 0 || y >= HEIGHT || z < 0 || z >= SIZE)
+			return 0;
+
+		return blocks[x + z * SIZE + y * SIZE * SIZE];
+	}
+
+	private bool IsAir(byte[] blocks, int x, int y, int z, int size, int height)
+	{
+		if (y < 0 || y >= height) return true;
+		if (x < 0 || x >= size || z < 0 || z >= size) return true;
+		return GetBlock(blocks, x, y, z) == 0;
+	}
+}
+```

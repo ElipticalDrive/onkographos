@@ -1,0 +1,201 @@
+--- v043.md
++++ v044.md
+@@ -4,14 +4,18 @@
+ 
+ ## Overview
+-This method defines a stage-based optimization loop for differentiable volume or radiance field reconstruction that alternates between image-based and ray-based sampling modes, applies stochastic preconditioning with exponential alpha decay, and optionally upsamples parameters between stages [S1, unofficial]. It addresses the non-convexity of inverse volume rendering by decoupling geometry and appearance optimization into sequential phases, where specific subsets of parameters are updated while others are held fixed [S1, unofficial]. Unlike [Staggered Optimization Scheme](5832-staggered-optimization-scheme.md) which staggers updates within a single pass, this method executes distinct training stages sequentially, often progressing in resolution [S1, unofficial].
++A stage-based optimization loop for differentiable volume or radiance field reconstruction that alternates between image-based and ray-based sampling modes, applies stochastic preconditioning with exponential alpha decay, and optionally upsamples parameters between stages [S1, unofficial]. It decouples the optimization of geometry and appearance by sequentially refining the field at increasing resolutions, addressing the instability of simultaneous optimization in high-dimensional radiance fields [S1, unofficial].
+ 
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Inputs:** Scene representation (e.g., SDF MLP, radiance MLP), training images (posed), camera parameters, configuration dictionary [S1, unofficial].
+-*   **Outputs:** Optimized scene parameters, training metrics (loss, PSNR) [S1, unofficial].
++*   **Inputs:** Scene geometry and material parameters (initialized), a dataset of posed images with masks, and configuration parameters (see below).
++*   **Outputs:** Optimized radiance field parameters (e.g., MLP weights, voxel grid values) and rendered test images.
+ 
+ **Data Structures:**
+-*   `spn_state`: Dictionary with keys `'alpha'` (float, current preconditioning scale), `'step'` (int, iteration counter), and `'gamma'` (float, exponential decay factor) [S1, unofficial].
+-*   `config`: Dictionary containing training hyperparameters (see Parameters) [S1, unofficial].
++*   `spn_state`: A dictionary storing the state of Stochastic Preconditioning (SPN).
++    *   `alpha` (float): Current preconditioning scale factor.
++    *   `step` (int): Current iteration counter for SPN updates.
++    *   `gamma` (float): Exponential decay factor for alpha.
++*   `ray_batch`: A pre-extracted batch of rays (used in ray-based mode).
++*   `losses`: A list of scalar loss values recorded per iteration.
+ 
+ **Parameters:**
+@@ -23,99 +27,97 @@
+ *   `enable_upsampling` (bool): Whether to upsample parameters between stages [S1, unofficial].
+ *   `learning_rate` (float): Base learning rate for the optimizer [S1, unofficial].
+-*   `stochastic_preconditioning_starting_alpha` (float): Initial alpha value for Stochastic Preconditioning Network (SPN) decay [S1, unofficial].
++*   `stochastic_preconditioning_starting_alpha` (float): Initial alpha value for SPN decay [S1, unofficial].
+ *   `stochastic_preconditioning_iterations` (int): Number of iterations over which alpha decays exponentially [S1, unofficial].
+ *   `stochastic_preconditioning_update_interval` (int): Frequency of SPN state updates [S1, unofficial].
+-*   `num_test_images` (int): Number of test images rendered for evaluation at the end of each stage [S1, unofficial].
+ 
+ **Algorithm:**
+-1.  **Initialization:** Set integrator loss type. Initialize `spn_state` with `alpha = config.stochastic_preconditioning_starting_alpha` and `step = 0` [S1, unofficial]. If `config.stochastic_preconditioning_iterations == 0`, explicitly set `gamma = 0.0` and `alpha = 0.0` to prevent division by zero [S1, unofficial]. Otherwise, compute `gamma = 1e-4 ** (1.0 / config.stochastic_preconditioning_iterations)` [S1, unofficial]. Initialize RNG with seed `stage_idx * 1000` [S1, unofficial]. Initialize `losses` list [S1, unofficial].
+-2.  **Stage Loop:** Iterate `stage_idx` from `0` to `config.num_stages - 1` [S1, unofficial].
+-3.  **Iteration Loop:** Iterate `iteration` from `0` to `config.num_iterations_per_stage - 1` [S1, unofficial].
+-    a.  **Sampling Mode Selection:** If `config.use_ray_batching` is True, shuffle the pre-extracted ray batch using the RNG and sample `config.rays_per_batch` rays from the shuffled batch [S1, unofficial]. Convert sampled rays to tensors and extract target colors and masks [S1, unofficial]. Else (Image-based mode), select a random sensor index and sample all rays from that image using `sample_rays_from_image` [S1, unofficial]. Retrieve rays, target colors, and masks from the result [S1, unofficial].
+-    b.  **Rendering:** Retrieve current `spn_alpha` from `spn_state['alpha']` [S1, unofficial]. Set AOV loss masks if available [S1, unofficial]. Create an independent sampler seeded with `iteration` and ray count [S1, unofficial]. Render rays with automatic gradient computation [S1, unofficial].
+-    c.  **Optimization Step:** Append the scalar `loss` to `losses` list [S1, unofficial]. Step the optimizer using the computed gradients [S1, unofficial]. Perform post-step updates on the integrator [S1, unofficial]. Increment `spn_state['step']` [S1, unofficial]. If `spn_state['step'] % config.stochastic_preconditioning_update_interval == 0`, update `spn_state['alpha'] *= spn_state['gamma']` [S1, unofficial].
+-4.  **Stage Evaluation:** Render `config.num_test_images` test images using the current scene state and `config.spp` [S1, unofficial]. Compute PSNR against reference images [S1, unofficial].
+-5.  **Upsampling (Optional):** If `config.enable_upsampling` is True and `stage_idx < config.num_stages - 1`, upsample integrator parameters and update the scene state before proceeding to the next stage [S1, unofficial].
+ 
+-```python
+-def train_stage_based(config, scene, integrator, ray_batch=None):
+-    # 1. Initialization
+-    spn_state = {'alpha': config.stochastic_preconditioning_starting_alpha, 'step': 0, 'gamma': 0.0}
+-    if config.stochastic_preconditioning_iterations == 0:
+-        spn_state['gamma'] = 0.0
+-        spn_state['alpha'] = 0.0
+-    else:
+-        spn_state['gamma'] = 1e-4 ** (1.0 / config.stochastic_preconditioning_iterations)
+-    losses = []
++1.  **Initialization:**
++    *   Set integrator loss type.
++    *   Configure SPN: Set `spn_state['alpha']` to `stochastic_preconditioning_starting_alpha`.
++    *   Calculate `gamma`:
++        $$ \gamma = 10^{-4}^{(1.0 / \text{stochastic\_preconditioning\_iterations})} $$
++        *Pitfall:* If `stochastic_preconditioning_iterations` is 0, explicitly set `gamma` and `alpha` to 0.0 to prevent division by zero or invalid decay calculations [S1, unofficial].
++    *   Initialize RNG with seed `stage_idx * 1000`.
++    *   Initialize `losses` list.
+ 
+-    # 2. Stage Loop
+-    for stage_idx in range(config.num_stages):
+-        rng = Random(seed=stage_idx * 1000)
+-        
+-        # 3. Iteration Loop
+-        for iteration in range(config.num_iterations_per_stage):
+-            # 3a. Sampling Mode Selection
+-            if config.use_ray_batching:
+-                rng.shuffle(ray_batch)
+-                rays = ray_batch[:config.rays_per_batch]
+-                target_colors = rays.target_colors
+-                masks = rays.masks
+-            else:
+-                sensor_idx = rng.integers(0, len(scene.sensors))
+-                rays, target_colors, masks = sample_rays_from_image(scene.sensors[sensor_idx])
+-
+-            # 3b. Rendering
+-            spn_alpha = spn_state['alpha']
+-            sampler = IndependentSampler(seed=iteration * 1000 + len(rays))
++2.  **Stage Loop (for `stage_idx` from 0 to `num_stages - 1`):**
++    *   **Sampling Mode Selection:**
++        *   If `use_ray_batching` is true:
++            *   Shuffle the `ray_batch` using the RNG.
++            *   Sample `rays_per_batch` rays from the shuffled batch.
++            *   Convert rays to Mitsuba tensors (`rays_mi`) [S1, unofficial].
++        *   Else (image-based mode):
++            *   Select a random sensor index.
++            *   Sample all rays from that image using `sample_rays_from_image`.
++            *   Retrieve `rays`, `target_colors`, and `masks` [S1, unofficial].
++    *   **Rendering and Loss:**
++        *   Retrieve current `spn_alpha` from `spn_state['alpha']`.
++        *   Set AOV (Arbitrary Output Variable) loss masks if available.
++        *   Create an independent sampler seeded with `iteration_index` and ray count [S1, unofficial].
++        *   Render rays with automatic gradient computation:
++            ```python
+             rendered_colors, loss, aovs = integrator.render_rays_with_gradient(
+-                rays=rays, target_colors=target_colors, sampler=sampler,
+-                scene=scene, spp=config.spp, spn_alpha=spn_alpha
++                rays=rays_mi,
++                target_colors=target_colors,
++                sampler=sampler,
++                scene=scene,
++                spp=config.spp,
++                spn_alpha=spn_alpha
+             )
+-
+-            # 3c. Optimization Step
+-            losses.append(loss)
+-            integrator.step_optimizer()
+-            integrator.post_step_update()
+-            spn_state['step'] += 1
+-            if spn_state['step'] % config.stochastic_preconditioning_update_interval == 0:
+-                spn_state['alpha'] *= spn_state['gamma']
+-
+-        # 4. Stage Evaluation
+-        test_images = render_test_images(scene, integrator, config.num_test_images, config.spp)
+-        psnr = compute_psnr(test_images, reference_images)
+-
+-        # 5. Upsampling (Optional)
+-        if config.enable_upsampling and stage_idx < config.num_stages - 1:
+-            upsample_integrator_parameters(integrator)
+-            update_scene_state(scene, integrator)
+-            
+-    return losses, psnr
+-```
++            ```
++        *   Append `loss` to `losses`.
++        *   Step the optimizer.
++        *   Perform post-step updates on the integrator [S1, unofficial].
++    *   **SPN Update:**
++        *   If `iteration_index % stochastic_preconditioning_update_interval == 0`:
++            *   Update `spn_state['alpha']` by multiplying with `gamma`.
++            *   Increment `spn_state['step']` [S1, unofficial].
++    *   **Stage End Check:**
++        *   If `iteration_index` reaches `num_iterations_per_stage`:
++            *   Render `num_test_images` test images using current scene state and `spp`.
++            *   Compute PSNR against reference images.
++            *   If `enable_upsampling` is true and `stage_idx < num_stages - 1`:
++                *   Upsample integrator parameters.
++                *   Update scene state.
++            *   Proceed to next stage [S1, unofficial].
+ 
+ **Edge Cases and Pitfalls:**
+-*   **Division by Zero:** If `stochastic_preconditioning_iterations` is 0, `gamma` and `alpha` must be explicitly set to 0.0 to prevent invalid decay calculations [S1, unofficial].
+-*   **Precision:** Stochastic preconditioning relies on floating-point precision for alpha decay. Ensure `spn_alpha` does not underflow to zero prematurely if `gamma` is very small [G].
++*   **Division by Zero:** If `stochastic_preconditioning_iterations` is 0, `gamma` calculation involves division by zero. The implementation must explicitly set `gamma` and `alpha` to 0.0 in this case [S1, unofficial].
++*   **Memory Overhead:** Ray-based mode requires pre-extracting and storing a large ray batch. Image-based mode samples rays on the fly, which may be slower but uses less memory [S1, unofficial].
++*   **RNG Seeding:** The RNG seed depends on `stage_idx`. This ensures reproducibility within a stage but changes the sampling pattern across stages, which may affect convergence if not accounted for [S1, unofficial].
+ 
+ ## Subtopics
+ 
+ ### Three-Stage Inverse Rendering Training
+-A specific variant of stage-based training for inverse rendering that decouples geometry, visibility/indirect illumination, and material/lighting optimization.
+-*   **What it is:** Stage 1 optimizes SDF MLP $S(x)$ and outgoing radiance MLP $R$. Stage 2 samples 256 surface points, draws 16 rays per point, performs sphere tracing to obtain visibility and incoming radiance, and supervises visibility MLP $V$ (cross-entropy loss) and indirect illumination MLP $I$ (L1 loss). Stage 3 jointly optimizes diffuse albedo, roughness, and direct illumination by minimizing reconstruction loss.
+-*   **What sets it apart:** It explicitly models indirect illumination and visibility as separate learnable components supervised by ground truth from sphere tracing, rather than relying solely on end-to-end differentiable rendering for all aspects.
+-*   **When to choose:** When accurate indirect illumination and visibility are critical, and the scene has complex material properties (SVBRDF).
+-*   **Link:** [Three-Stage Inverse Rendering Training](16049-multi-stage-albedo-optimization.md)
+-*   **Parameters:** Loss weights $\lambda_{recon} = 1.0$, $\lambda_{KL} = 0.01$, $\lambda_{s} = 0.1$. Training epochs for Stage 2 and 3: 200 epochs each.
+-*   **Formula:** Full loss in final stage: $\ell = \lambda_{recon} \ell_{recon} + \lambda_{KL} \ell_{KL} + \lambda_{s} \ell_{s}$.
++A specific variant of stage-based training for inverse rendering that decouples geometry, illumination, and material optimization [S2].
++*   **Stage 1:** Optimizes the Signed Distance Function (SDF) MLP $S(x)$ and outgoing radiance MLP $R$ using the method from [29].
++*   **Stage 2:** Samples 256 surface points and draws 16 sampled rays for each. Performs sphere tracing to obtain visibility and incoming radiance simultaneously. These serve as ground truth to supervise the visibility MLP $V$ (via cross-entropy loss) and indirect illumination MLP $I$ (via L1 loss).
++*   **Stage 3:** Jointly optimizes diffuse albedo, roughness, and direct illumination by minimizing the reconstruction loss $\ell_{recon}$ between renderings and observed images.
++*   **Loss Function:** The full loss in the final stage is:
++    $$ \ell = \lambda_{recon} \ell_{recon} + \lambda_{KL} \ell_{KL} + \lambda_{s} \ell_{s} $$
++    where $\lambda_{recon} = 1.0$, $\lambda_{KL} = 0.01$, and $\lambda_{s} = 0.1$ [S2].
++*   **Parameters:** Stages 2 and 3 each run for 200 epochs [S2].
++*   **When to choose:** Use when the scene requires explicit modeling of indirect illumination and material properties (SVBRDF) alongside geometry, and when direct joint optimization is unstable [S2].
+ 
+ ## Operating characteristics
+-*   **Measured Performance:** On a single RTX 3090 GPU, Stage 2 and 3 of the Three-Stage variant take approximately 1 and 2 hours respectively for 200 epochs each [S2].
+-*   **Scaling:** Ray-based mode scales better with large datasets as it avoids re-sampling rays from sensors repeatedly and enables better data shuffling [S1, unofficial].
+-*   **Strengths:** Stochastic preconditioning helps stabilize training in high-frequency domains. Upsampling allows coarse-to-fine optimization [S1, unofficial].
+-*   **Limitations:** Requires careful tuning of SPN parameters. Ray batching may not fit in memory for very high-resolution scenes [S1, unofficial].
+-*   **When to use:** When training differentiable radiance fields or volume renderers with large datasets or requiring progressive refinement [S1, unofficial].
+-*   **When not:** When memory is extremely constrained and ray batching is not feasible [S1, unofficial].
++*   **Time Complexity:** Linear with respect to the number of iterations per stage and the number of stages. Each iteration involves ray sampling, rendering, and gradient computation.
++*   **Memory Complexity:**
++    *   Ray-based mode: High, due to pre-extracted ray batches.
++    *   Image-based mode: Lower, as rays are sampled on demand.
++    *   Upsampling: Increases memory usage as field resolution increases.
++*   **Measured Performance:** In the TLIR implementation, stages 2 and 3 of the three-stage variant take approximately 1 and 2 hours respectively on a single RTX 3090 GPU [S2].
++*   **Strengths:**
++    *   Reduces gradient conflicts by decoupling geometry, appearance, and illumination [S1, unofficial][S2].
++    *   Stochastic preconditioning helps stabilize training in high-frequency domains [S1, unofficial].
++    *   Progressive upsampling allows for coarse-to-fine optimization, improving convergence [S1, unofficial].
++*   **Limitations:**
++    *   Requires careful tuning of stage transitions and upsampling strategies.
++    *   Ray-based mode may be memory-intensive for large datasets [S1, unofficial].
++    *   Image-based mode may be slower due to repeated ray generation [S1, unofficial].
++*   **When to use:** Suitable for complex radiance field reconstruction where simultaneous optimization fails or converges slowly, particularly in inverse rendering tasks involving indirect illumination and material estimation [S1, unofficial][S2].
+ 
+ ## Background
+-This method originates from the implementation of the TLIR (Two-Level Inverse Rendering) framework, specifically as implemented in the `JackZhouSz/tlir` repository [S1, unofficial]. It is designed to work with the Mitsuba 2 differentiable renderer [S1, unofficial]. The approach builds on principles of staged optimization to handle the ill-posed nature of inverse rendering, decoupling geometry and appearance to improve convergence [S1, unofficial]. The Three-Stage variant is described in "Modeling Indirect Illumination for Inverse Rendering" [S2].
++The method originates from the TLIR (Three-Stage Inverse Rendering) framework, introduced in "Modeling Indirect Illumination for Inverse Rendering" (CVPR 2022) [S2]. The specific implementation details, including the Mitsuba-based training loop with stochastic preconditioning, are documented in the unofficial repository `JackZhouSz/tlir` [S1, unofficial]. The approach builds on earlier work in differentiable volume rendering and radiance field optimization, adapting staged optimization techniques to handle the complexities of indirect illumination and material properties [S2].
+ 
+ ## Sources

@@ -1,0 +1,230 @@
+--- v003.md
++++ v004.md
+@@ -79,70 +79,54 @@
+ 
+ ```python
+-import torch
+-import torch.nn as nn
+-
+-class TKPlanes:
+-    def __init__(self, num_tiers=2, feature_dim=16):
+-        self.num_tiers = num_tiers
+-        self.feature_dim = feature_dim
+-        # Initialize 9 grids per tier: 3 static spatial, 3 dynamic spatial, 3 dynamic spatio-temporal [S1]
+-        self.grids = []
+-        for _ in range(num_tiers):
+-            tier_grids = [nn.Parameter(torch.randn(1, 1, 1, feature_dim)) for _ in range(9)]
+-            self.grids.append(tier_grids)
+-        self.decoder = ImageDecoder(num_tiers=num_tiers, feature_dim=feature_dim)
+-
+-    def query_feature(self, q, tier_index):
+-        tier_grids = self.grids[tier_index]
+-        # Project q onto 3 static spatial planes and interpolate features [G]
+-        static_features = [interpolate_2d(tier_grids[i], q, plane='xy') for i in range(3)]
+-        # Project q onto 3 dynamic spatial and 3 dynamic spatio-temporal planes [G]
+-        dynamic_features = [interpolate_2d(tier_grids[i], q, plane='xy') for i in range(3, 9)]
+-
+-        # Hadamard product for static features [S1]
+-        f_s = static_features[0]
+-        for feat in static_features[1:]:
+-            f_s = f_s * feat
+-        # Hadamard product for dynamic features [S1]
+-        f_d = dynamic_features[0]
+-        for feat in dynamic_features[1:]:
+-            f_d = f_d * feat
+-        # Concatenate in batch dimension as per source [S1]
+-        f_q = torch.cat([f_s, f_d], dim=1)
+-        return f_q
+-
+-    def render(self, rays, camera_poses):
+-        # Uniform sampling along rays [S1]
+-        sample_points = sample_uniform(rays, num_samples=128)
+-        feature_maps = []
+-        for tier_idx in range(self.num_tiers):
+-            f_q = self.query_feature(sample_points, tier_idx)
+-            # MLP outputs density and refined feature vector [S1]
+-            density, refined_feature = mlp_forward(f_q)
+-            # Standard volumetric rendering to accumulate features into a feature map [G]
+-            feature_map = volumetric_render(refined_feature, density, rays)
+-            feature_maps.append(feature_map)
+-        rgb_image = self.decoder(feature_maps)
+-        return rgb_image
+-
+-class ImageDecoder(nn.Module):
++def query_feature(q, grids, feature_dim):
++    # Project q onto 3 static spatial planes and interpolate features [G]
++    static_feats = [interpolate_2d(grids[i], q, plane_axes[i]) for i in range(3)]
++    # Project q onto 3 dynamic spatial and 3 dynamic spatio-temporal planes [G]
++    dynamic_feats = [interpolate_2d(grids[i], q, plane_axes[i]) for i in range(3, 9)]
++
++    # Hadamard product for static features [S1]
++    f_s = static_feats[0]
++    for feat in static_feats[1:]:
++        f_s = f_s * feat  # element-wise multiplication
++
++    # Hadamard product for dynamic features [S1]
++    f_d = dynamic_feats[0]
++    for feat in dynamic_feats[1:]:
++        f_d = f_d * feat
++
++    # Concatenate in batch/channel dimension as per source [S1]
++    f_q = concat(f_s, f_d, dim=1)
++    return f_q
++
++def render(rays, grids, num_tiers, feature_dim):
++    # Uniform sampling along rays [S1]
++    samples = sample_uniform(rays, num_samples=128)
++    feature_maps = []
++    for tier_idx in range(num_tiers):
++        tier_grids = grids[tier_idx]
++        f_q = query_feature(samples, tier_grids, feature_dim)
++        # MLP outputs density and refined feature vector [S1]
++        density, refined_feat = mlp_forward(f_q)
++        # Standard alpha-compositing volumetric rendering to produce feature map [G]
++        fmap = volumetric_render(refined_feat, density, rays)
++        feature_maps.append(fmap)
++    return feature_maps
++
++class ImageDecoder:
+     def __init__(self, num_tiers, feature_dim):
+-        super().__init__()
+-        self.blocks = nn.ModuleList([DecoderBlock(feature_dim) for _ in range(num_tiers)])
++        self.blocks = [DecoderBlock(feature_dim) for _ in range(num_tiers)]
+         self.final_block = FinalDecoderBlock(feature_dim)
+ 
+     def forward(self, feature_maps):
+         x = None
+-        for i, feature_map in enumerate(feature_maps):
++        for i, fmap in enumerate(feature_maps):
+             if i == 0:
+-                x = self.blocks[i](feature_map, None)
++                x = self.blocks[i].forward(fmap, None)
+             else:
+-                x = self.blocks[i](feature_map, x)
+-        rgb = self.final_block(x)
+-        return rgb
+-
+-class DecoderBlock(nn.Module):
+-    def __init__(self, feature_dim):
+-        super().__init__()
++                x = self.blocks[i].forward(fmap, x)
++        return self.final_block.forward(x)
++
++class DecoderBlock:
++    def __init__(self, feature_dim):
+         self.up1x1 = Up1x1(feature_dim)
+         self.up5x5 = Up5x5(feature_dim)
+@@ -155,58 +139,70 @@
+         return self.conv_block(x)
+ 
+-class Up1x1(nn.Module):
+-    def __init__(self, feature_dim):
+-        super().__init__()
+-        self.upsample = nn.Upsample(scale_factor=2, mode='bilinear', align_corners=False)
+-        self.conv = nn.Conv2d(feature_dim, feature_dim // 2, kernel_size=1)
++class Up1x1:
++    def __init__(self, feature_dim):
++        self.upsample = lambda x: bilinear_upsample(x, scale=2)
++        self.conv = lambda x: conv2d(x, kernel=1, out_channels=feature_dim // 2)
+     def forward(self, x):
+         return self.conv(self.upsample(x))
+ 
+-class Up5x5(nn.Module):
+-    def __init__(self, feature_dim):
+-        super().__init__()
+-        self.upsample = nn.Upsample(scale_factor=2, mode='bilinear', align_corners=False)
+-        self.conv = nn.Conv2d(feature_dim, feature_dim // 2, kernel_size=5)
++class Up5x5:
++    def __init__(self, feature_dim):
++        self.upsample = lambda x: bilinear_upsample(x, scale=2)
++        self.conv = lambda x: conv2d(x, kernel=5, out_channels=feature_dim // 2)
+     def forward(self, x):
+         return self.conv(self.upsample(x))
+ 
+-class ConvBlock(nn.Module):
+-    def __init__(self, feature_dim):
+-        super().__init__()
+-        self.conv1 = nn.Conv2d(feature_dim, feature_dim, kernel_size=3, padding=1)
+-        self.conv2 = nn.Conv2d(feature_dim, feature_dim, kernel_size=3, padding=1)
+-        self.relu = nn.ReLU()
++class ConvBlock:
++    def __init__(self, feature_dim):
++        self.conv1 = lambda x: conv2d(x, kernel=3, padding=1)
++        self.conv2 = lambda x: conv2d(x, kernel=3, padding=1)
++        self.relu = lambda x: relu(x)
+     def forward(self, x):
+         return self.relu(self.conv2(self.relu(self.conv1(x))))
+ 
+-class FinalDecoderBlock(nn.Module):
+-    def __init__(self, feature_dim):
+-        super().__init__()
+-        # x 3x3 convolutional layers followed by a final convolutional layer [S1]
+-        self.convs = nn.Sequential(
+-            nn.Conv2d(feature_dim, feature_dim, kernel_size=3, padding=1),
+-            nn.ReLU()
+-        )
+-        self.final_conv = nn.Conv2d(feature_dim, 3, kernel_size=3, padding=1)
+-        self.sigmoid = nn.Sigmoid()
+-    def forward(self, x):
+-        return self.sigmoid(self.final_conv(self.convs(x)))
+-
+-# Standard NeRF/K-Planes helper functions [G]
+-def interpolate_2d(grid, q, plane):
++class FinalDecoderBlock:
++    def __init__(self, feature_dim):
++        self.convs = [conv2d(feature_dim, feature_dim, kernel=3, padding=1) for _ in range(x)]
++        self.final_conv = conv2d(feature_dim, 3, kernel=3, padding=1)
++        self.sigmoid = lambda x: sigmoid(x)
++    def forward(self, x):
++        for conv in self.convs:
++            x = relu(conv(x))
++        return self.sigmoid(self.final_conv(x))
++
++# Standard graphics/math operations [G]
++def interpolate_2d(grid, q, plane_axes):
+     # Project 3D point q to 2D coordinates on the specified plane and bilinearly interpolate [G]
+-    pass # Standard grid sampling step
++    pass
+ 
+ def sample_uniform(rays, num_samples):
+     # Uniformly sample points along rays [G]
+-    pass # Standard ray sampling step
++    pass
+ 
+ def mlp_forward(f_q):
+     # MLP processes f_q to output density and refined feature vector [S1]
+-    pass # Standard MLP forward step
++    pass
+ 
+ def volumetric_render(feature, density, rays):
+     # Standard alpha-compositing volumetric rendering to produce feature map [G]
+-    pass # Standard volume rendering step
++    pass
++
++def concat(a, b, dim):
++    # Standard array concatenation along specified dimension [G]
++    pass
++
++def conv2d(x, kernel, out_channels=None, padding=0):
++    # Standard 2D convolution operation [G]
++    pass
++
++def bilinear_upsample(x, scale):
++    # Standard bilinear upsampling operation [G]
++    pass
++
++def relu(x):
++    return max(0, x)
++
++def sigmoid(x):
++    return 1.0 / (1.0 + exp(-x))
+ ```
+ 
+@@ -233,6 +229,5 @@
+ 
+ **When Not to Use:**
+-*   Static scenes where simpler methods like TriPlane NeRF may suffice [S1].
+-*   Scenes where proposal sampling is critical for high-frequency detail without the overhead of tiered grids [S1].
++
+ 
+ ## Background

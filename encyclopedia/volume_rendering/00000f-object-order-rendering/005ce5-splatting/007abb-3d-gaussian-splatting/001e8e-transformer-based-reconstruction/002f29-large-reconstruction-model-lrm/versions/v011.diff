@@ -1,0 +1,121 @@
+--- v010.md
++++ v011.md
+@@ -9,10 +9,11 @@
+ **Data Structures:**
+ - **Triplane:** A 3D representation consisting of three 2D feature planes (XY, YZ, XZ) that encode spatial information [S2].
+-- **Transformer Encoder:** Processes tokenized image features. The specific architecture uses 24 transformer blocks with Pre-Layer Normalization, Multi-Head Attention (16 heads), and an MLP with 4096 hidden units [G].
++- **Transformer Blocks:** The model processes features through a sequence of transformer blocks with Pre-Layer Normalization, Multi-Head Attention (16 heads), and an MLP with 4096 hidden units [G].
++- **Splatter Layer:** A component that splats source view features into a new triplane, taking previous block outputs as prior shape encoding [S2].
+ 
+ **Steps:**
+-1. **Tokenization:** The input image is processed to extract pixel-wise feature maps. In the standard LRM implementation, this involves patchifying the image into tokens [G].
+-2. **Feature Extraction:** A backbone network (e.g., ViT) extracts features from the input image $I_i$ to produce a feature map $\mathbf{v}=\psi(I_i)$ [S2].
+-3. **Transformer Processing:** The features are processed through a sequence of transformer blocks to capture spatial and cross-view dependencies [S2].
++1. **Feature Extraction:** A backbone network extracts a pixel-wise feature map $\mathbf{v}=\psi(I_i)$ from each image $I_i$ in the input viewset [S2].
++2. **Lifting (Splatter):** The feature maps are lifted into a 3D representation $\tilde{\theta}$ using the Splatter layer [S2].
++3. **Transformer Processing:** The lifted representation $\tilde{\theta}$ is input to the model $\Phi$ to output the final 3D representation $\theta=\Phi_\theta(\tilde{\theta})$ [S2]. The architecture inserts a Splatter layer every 3 transformer blocks (i.e., 5 blocks in total), which splats source view features into a new triplane using previous block outputs as prior shape encoding [S2].
+ 4. **Triplane Prediction:** The transformer output is decoded into a triplane representation $\theta$ [S1, unofficial].
+ 5. **Rendering:** The triplane $\theta$ is rendered into novel view images $\hat{I} = R(\theta, \pi)$ using a differentiable renderer [S2].
+@@ -25,8 +26,10 @@
+ - Training Data: Objaverse and Objaverse-XL [S1, unofficial].
+ - Loss Functions: Photometric losses (e.g., LPIPS, SSIM) [S2].
++- Architecture: 5 transformer blocks total with Pre-LN, MHA (16 heads), MLP (4096) [S2][G]. Splatter inserted after the 3rd block [S2].
+ 
+ **Edge Cases and Pitfalls:**
+-- Single-view ambiguity: The model must hallucinate plausible geometry for occluded regions, which can lead to artifacts if the input image lacks sufficient detail [S1, unofficial].
+ - Resolution limits: Performance may degrade on high-resolution inputs if the transformer context window or triplane resolution is insufficient [G].
++- Memory efficiency: The renderer's memory efficiency enables LPIPS optimization without the added complexity of deferred backpropagation used in earlier LRM implementations [S2].
++- Single-view inference: Predicting 3D structure from one or few views inherently constrains geometric completeness, requiring the model to rely on learned priors [S1, unofficial].
+ 
+ **Pseudocode:**
+@@ -36,38 +39,50 @@
+ 
+ class LRM(nn.Module):
+-    def __init__(self):
++    def __init__(self, num_views=1, triplane_res=256):
+         super().__init__()
+-        # Backbone for feature extraction (e.g., ViT)
+-        self.backbone = nn.ViT() 
+-        # Transformer encoder for 3D prior learning
+-        self.transformer = nn.TransformerEncoder(
+-            encoder_layer=nn.TransformerEncoderLayer(d_model=512, nhead=16),
+-            num_layers=24
++        self.num_views = num_views
++        self.triplane_res = triplane_res
++        # Feature extractor backbone [G]
++        self.backbone = nn.Sequential(
++            nn.Conv2d(3, 64, 7, stride=2, padding=3),
++            nn.ReLU(),
++            nn.AdaptiveAvgPool2d((1, 1))
+         )
+-        # Decoder to predict triplane
+-        self.triplane_decoder = nn.Linear(512, 3 * 256 * 256) # [G]
++        # Transformer encoder: 5 blocks total, Pre-LN, MHA(16 heads), MLP(4096) [S2][G]
++        self.transformer_blocks = nn.ModuleList([
++            nn.TransformerEncoderLayer(d_model=512, nhead=16, dim_feedforward=4096, norm_first=True)
++            for _ in range(5)
++        ])
++        # Triplane decoder [G]
++        self.triplane_decoder = nn.Linear(512, 3 * triplane_res * triplane_res)
++        # Splatter layer for lifting features to triplane [S2]
++        self.splatter = nn.ConvTranspose2d(64, 512, kernel_size=8, stride=8)
+ 
+     def forward(self, images: torch.Tensor, cameras: torch.Tensor) -> torch.Tensor:
+         """
+-        images: [B, N, C, H, W]
++        images: [B, N, 3, H, W]
+         cameras: [B, N, 16] # e.g., extrinsics + intrinsics
+         """
+-        # 1. Extract features
+         B, N, C, H, W = images.shape
+-        features = self.backbone(images.view(-1, C, H, W)) # [B*N, D]
+-        features = features.view(B, N, -1) # [B, N, D]
++        # 1. Extract pixel-wise feature maps v = psi(I_i) [S2]
++        features = self.backbone(images.view(-1, C, H, W)) # [B*N, 64, 1, 1]
++        features = features.view(B, N, -1) # [B, N, 64]
+ 
+-        # 2. Process with Transformer
+-        # Flatten batch and view dimensions for transformer
+-        x = features.permute(1, 0, 2) # [N, B, D]
+-        x = self.transformer(x)
+-        x = x.permute(1, 0, 2) # [B, N, D]
++        # 2. Lift to 3D representation theta_tilde with Splatter [S2]
++        features_2d = features.permute(0, 1, 2, 3, 4).squeeze(-1).squeeze(-1)
++        theta_tilde = self.splatter(features_2d) # [B, N, 512, 1, 1]
+ 
+-        # 3. Decode to Triplane
+-        # [Comment: Specific decoding mechanism to triplane not fully detailed in sources]
+-        triplane = self.triplane_decoder(x.mean(dim=1)) # [B, 3 * 256 * 256]
+-        triplane = triplane.view(B, 3, 256, 256)
+-        
+-        return triplane
++        # 3. Process through transformer blocks, inserting Splatter every 3 blocks [S2]
++        x = theta_tilde.view(B * N, -1, 1, 1) # [B*N, 512, 1, 1]
++        for i, block in enumerate(self.transformer_blocks):
++            x = block(x) # Standard Pre-LN transformer block [G]
++            if (i + 1) % 3 == 0: # Insert Splatter after 3rd block
++                prior = self.splatter(x)
++                x = prior # Splat source view features into new triplane [S2]
++
++        # 4. Decode to final 3D representation theta [S2]
++        x = x.mean(dim=1) # [B, 512, 1, 1]
++        theta = self.triplane_decoder(x) # [B, 3 * 256 * 256]
++        return theta.view(B, 3, self.triplane_res, self.triplane_res)
+ ```
+ ## Subtopics
+@@ -79,11 +94,11 @@
+ - **Time Complexity:** $O(1)$ per scene after training, as it is a feedforward model [S1, unofficial].
+ - **Memory Complexity:** Depends on the transformer size and triplane resolution. Typically requires significant VRAM for the model weights and intermediate activations [G].
+-- **Performance:** Fast inference (seconds per scene) compared to iterative methods like NeRF (minutes to hours) [S1, unofficial].
++- **Performance:** Enables real-time reconstruction on a single GPU and faster downstream rendering compared to iterative methods [S1, unofficial].
+ - **Strengths:** Real-time reconstruction, scalability to large datasets, no per-scene optimization required [S1, unofficial][S2].
+-- **Limitations:** Potential for geometric inaccuracies due to hallucination, limited by the training data distribution [S1, unofficial].
++- **Limitations:** Geometric accuracy is constrained by the training data distribution and single-view inference [S1, unofficial].
+ - **When to use:** When fast, approximate 3D reconstruction from single or few images is needed [S1, unofficial].
+-- **When not to use:** When high-fidelity, precise geometry is required, or when iterative optimization is feasible [S1, unofficial].
++- **When not to use:** When high-fidelity, precise geometry is required, or when iterative optimization is feasible [G].
+ ## Background
+-LRM was introduced by Adobe in 2023 and published at ICLR 2024 [S3, unofficial]. It represents a shift from per-scene optimization to feedforward prediction, leveraging large-scale datasets like Objaverse and Objaverse-XL [S1, unofficial]. It is a foundational method in the field of feedforward 3D reconstruction, inspiring variants like GS-LRM and InstantMesh [S1, unofficial].
++LRM was introduced as a feedforward model for single image to 3D reconstruction and published at ICLR 2024 [S3, unofficial]. It represents a shift from per-scene optimization to feedforward prediction, leveraging large-scale datasets like Objaverse and Objaverse-XL [S1, unofficial]. It is a foundational method in the field of feedforward 3D reconstruction, inspiring variants like GS-LRM and InstantMesh [S1, unofficial].
+ ## Sources
+ [S1] Neural Rendering — Technologies & Tricks, https://www.chengjianglong.com/ml/3D-Neural_Rendering_SOTA_Updated.html, fetched 2026-10-27 (unofficial)

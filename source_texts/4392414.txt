@@ -1,0 +1,94 @@
+A streaming Mixture-of-Experts (MoE) inference engine written in pure C, that runs models larger than your RAM on ordinary consumer hardware - MiniMax-M2 (230B) - GPT-OSS (20B and 120B) and Qwen3-MoE - Add synchronous explicit CUDA stream plumbing (P1a) by robertosantosx2 · Pull Request #5 · robertosantosx2/picchio
+
+Add synchronous explicit CUDA stream plumbing (P1a) by robertosantosx2 · Pull Request #5 · robertosantosx2/picchio · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+robertosantosx2
+commented
+Nov 8, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Owner
+Summary
+Creates one backend-owned non-blocking compute stream during CUDA initialization.
+Moves all runtime H2D/D2H copies and every kernel launch onto that explicit stream.
+Preserves synchronous public API boundaries on the normal success path.
+Keeps CPU-only execution, cache policy, expert math, and model formats unchanged.
+Scope / non-goals
+P1a plumbing only. No upload/compute overlap, prefetch, worker thread, event state machine, or performance claim.
+Hosted validation
+GitHub Actions runs 42497348273 and 42497496796 passed the runtime shared-library compile, pinned-host test compile, router test compile, explicit-stream static invariants, and diff whitespace checks.
+PR #6 hosted workflow 42499898586 also completed successfully, including C engine build/CPU self-test, CUDA runtime compile for sm_86, pinned/router/fault-injection harness compilation, static invariants, and whitespace checks. Hosted runners compile but do not execute CUDA binaries.
+RTX 3050 validation — remediation branch PR #6 (2026-11-08)
+The tests below were executed on the corrected fail-stop branch fix/cuda-stream-p1a-fail-stop (PR #6, HEAD 9a54f5b), not on this unremediated PR #5 branch:
+PGPU_STREAM_FAULT_TEST: PASS; injected stream-wait failure emitted the expected fatal ownership diagnostic and terminated with exit code 134 (SIGABRT), before caller continuation.
+PGPU_PINNED_TEST: PASS; 2 slabs registered, 1 alignment-rejected request, CUDA/bookkeeping failure counters zero.
+PGPU_ROUTER_TEST: PASS; F32 [128 x 2880], CPU/GPU top-1 both 99, max absolute error 7.629395e-06.
+Runtime shared library compiled and verified as an ELF 64-bit x86-64 shared object at /tmp/libpicchio_cuda_p1a_failstop.so (1.2 MiB).
+These are targeted self-tests, not end-to-end model inference or performance benchmarks. INT4/INT3 parity, recoverable-error CPU fallback, clean shutdown smoke test, and full runtime integration remain pending.
+Blocking error-path audit — do not merge
+The normal-path synchronous boundary did not establish a safe end-to-end failure contract:
+pgpu_host_unregister() ignored failed stream waits and unregister errors, while C could still free/recycle the host slab.
+pgpu_shutdown() ignored failed drain results and proceeded to unregister/free resources.
+stream_copy() and CU_TRY discarded recovery-wait results; partial-upload cleanup could proceed without confirmed completion.
+ensure() releases old scratch storage during resize; this is only safe if earlier API calls have either completed or terminated the process on an uncertain drain.
+The remediation is stacked in PR #6, which implements an explicit fail-stop policy rather than attempting unsafe per-call CPU fallback after an uncertain async failure. The RTX 3050 fault-injection and normal synthetic tests now pass on PR #6, but PR #6 still needs the remaining tests and human review.
+Remaining validation
+Run INT4 and INT3 correctness/parity checks on the RTX 3050.
+Run a clean end-to-end runtime test and a CPU-fallback smoke test for a recoverable error path.
+Explicitly verify clean shutdown in a normal runtime test.
+Keep the known-good CUDA library and CPU baseline untouched.
+Status: Draft; not ready for approval or merge.
+robertosantosx2
+added 3 commits
+November 8, 2026 16:56
+cuda: add synchronous explicit-stream P1a plumbing
+44d480e
+cuda: preserve CUDA error type in stream copy helper
+18e0cb3
+ci: add explicit-stream static checks to P1a workflow
+473c61a
+robertosantosx2
+commented
+Nov 8, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+Additional blocking audit finding — error-path ownership crosses the C API
+I inspected the actual feature/cuda-stream-p1a source and its C caller, not only the CUDA translation unit. The stream-drain result is currently discarded in several places, and the host-registration API cannot communicate failure to its owner:
+pgpu_host_unregister() ignores stream_wait("host unregister") and proceeds to cudaHostUnregister().
+The exported API is void in picchio_cuda.h and in the function pointer typedef in picchio.c. More importantly, free_slot_buffers() calls g_pgpu_host_unregister(s->slab) and then unconditionally resets slab_cuda_pinned and calls flat_aligned_free(s->slab). Therefore merely returning early inside the CUDA function on a failed drain would still let the C caller free/recycle the host slab.
+pgpu_shutdown() ignores the drain result, unregisters all host slabs, frees all device caches/scratch and destroys the stream. The caller's gpu_backend_shutdown() also has no status channel.
+stream_copy() and CU_TRY discard the result of their recovery wait. Callers can then free partially uploaded device allocations (pgpu_matmul_i8, pgpu_router_upload, get_expert) or continue fallback while the stream's completion state is not established.
+ensure() frees an existing scratch allocation before replacement. This is safe after the normal synchronous API boundary, but must be considered when an earlier operation has failed and the backend is not known to be drained.
+This is not a claim that the observed normal-path tests fail. The pinned-host and router self-tests passed on the RTX 3050, and the hosted checks are compile/static only. The issue is that the error path cannot currently uphold the documented lifetime guarantee end-to-end.
+Required before approval: define and implement an explicit backend failure/poison policy and propagate it across the C ABI. In particular, the host owner must not free/reuse a registered slab unless unregister/drain has succeeded (or the process takes a deliberate fail-stop path); shutdown must not report a clean teardown after an unsuccessful drain; partial-upload cleanup and scratch resizing must follow the same policy. Add deterministic fault-injection tests for stream-wait failure after queued H2D/D2H work and verify host-slab ownership, device allocation cleanup, fallback behavior, and shutdown. Keep this PR draft until that contract and tests are in place.
+robertosantosx2
+commented
+Nov 8, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+A remediation is now proposed in stacked draft PR #6, branch fix/cuda-stream-p1a-fail-stop, targeting this P1a branch. It implements a conservative fail-stop policy: abort on failed stream drain or failed host unregister, guard the C owner's pinned-slab free when the unregister callback is missing, and add a deterministic PGPU_STREAM_FAULT_TEST harness that queues router H2D/kernel/D2H work before injecting the wait failure. The PR also adds a hosted compile-only job for that harness. This does not yet establish runtime validation: hosted Actions do not execute CUDA, and the fault-injection harness still needs to run on the RTX 3050. Keep both PRs Draft until CI and target-GPU checks are complete.
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

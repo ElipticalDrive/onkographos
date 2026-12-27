@@ -1,0 +1,176 @@
+3D Reconstruction for all. Contribute to debsahu/brush development by creating an account on GitHub.
+
+Detach alpha from depth normalization by debsahu · Pull Request #3 · debsahu/brush · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+debsahu
+commented
+Jul 23, 2026
+Copy link
+Copy Markdown
+Owner
+Depth loss on metric depth maps could lower its error by changing gaussian opacity instead of moving gaussians. This detaches the depth blending weights so depth supervision moves positions only.
+The rendered depth is the alpha-normalized expected depth, accum(ch4) / alpha(ch3). Depth error reached opacity by two routes. The alpha denominator was differentiable in the depth-loss term. The rasterize backward also folded the depth-channel gradient into the alpha term, so the accumulated-depth channel kept pushing opacity even after the denominator was detached.
+This PR closes both routes. In train.rs the depth-loss term detaches the alpha denominator. In rasterize_backwards.rs the backward drops the depth contribution to the alpha gradient and keeps only the per-splat depth-value gradient. Together they detach the depth blending weights, matching LFS detach_depth_weights (kernels_backward.cuh:529) and DN-Splatter.
+The change is conditional on the depth channel, so the RGB-only rasterize path stays byte-identical.
+New test depth_loss_does_not_touch_opacity in brush-train renders the RGBA+depth path, applies a depth-only loss, and asserts the raw opacities get no gradient while the positions do. It fails on the pre-fix kernel with an opacity gradient near 3e-4 and passes after. A 600-iter depth-loss smoke on a cube dataset ran clean with finite losses and refines firing.
+This mirrors a suggestion posted upstream on ArthurBrussee#497: ArthurBrussee#497 (comment) . The upstream suggestion closes the denominator route only. A follow-up there notes the second route this PR also closes.
+earthbyte
+added 4 commits
+July 23, 2026 19:41
+fix(train): detach depth blending weights so depth loss moves positio…
+…
+b48175a
+```
+…ns only
+
+Rendered depth is the alpha-normalized expected depth, accum(ch4) / alpha(ch3). Depth error reached opacity by two routes. The alpha denominator was differentiable in the depth loss term. The rasterize backward also folded the depth channel gradient into the alpha term, so the accumulated depth channel kept pushing opacity even after detaching the denominator.
+
+This closes both routes. train.rs detaches the alpha denominator. rasterize_backwards.rs drops the depth contribution to the alpha gradient and keeps only the per-splat depth-value gradient. Together they detach the depth blending weights, so depth supervision moves gaussian positions only. This matches LFS detach_depth_weights and DN-Splatter.
+
+Adds a regression test, depth_loss_does_not_touch_opacity, that renders the RGBA+depth path, applies a depth-only loss, and asserts the raw opacities get no gradient while the positions do. It fails on the pre-fix kernel with an opacity gradient near 3e-4 and passes after.
+```
+test: sync raster oracle stride to 10-lane projected-splat layout
+…
+6dabebd
+```
+The forward CPU oracle hardcoded a 9-lane projected-splat stride, but the
+kernel buffer carries 10 lanes since the depth channel was added at lane 9
+(helpers::PROJECTED_LANES, gsplat depth-loss merge). The two GPU-fed oracle
+tests read projected_splats back and composited it with the stale 9-lane
+stride, misaligning every splat after the first and producing garbage
+references (e.g. 3.30 vs 0.23). Not a kernel regression: the forward path is
+self-consistent (legacy and candidate selectors agree to 1e-6), and this is
+unrelated to the b48175a depth-alpha decoupling (that touched only the
+backward kernel and train loss, which brush-render does not depend on).
+
+Source the stride from crate::kernels::helpers::PROJECTED_LANES so it can
+never drift from the kernel layout again, and extend the hand-authored
+single-scene arrays to 10 lanes (trailing unused depth lane).
+```
+test: derive deferred-SH bridge grad width from layout (all-features …
+…
+5b8456f
+```
+…adds DiG feature column)
+```
+fix(render-bwd): correct coalesced SH-grad materializer stride to v_c…
+…
+413ce28
+```
+…ombined lane count
+
+The compact backward-gradient buffer v_combined gained an 11th lane
+(expected-depth, index 10) in the gsplat depth-loss merge (94f5fae), but the
+coalesced SH-grad materializer, added in 3178759 when that buffer was stride
+10, kept reading it at grad_base = compact_gid * 10. Under
+BRUSH_NATIVE_MSL_PRESET the materializer replaces the dense project-backward SH
+gradient, so the stale stride wrongly indexed every compact_gid >= 1 and produced
+wrong dense sh_coeffs gradients. That is the sole cause of the native-MSL-preset
+finite_diff/fuzz reds (all Rgba renders; unrelated to the depth-alpha detach),
+confirmed by single-toggle isolation and an identical failure on the clean tree.
+
+Introduce COMPACT_GRAD_LANES = 11 in rasterize_backwards as the single source of
+truth for the v_combined stride and route the materializer (the fix),
+project_backwards, rasterize_backwards, and the render_bwd + burn_glue v_combined
+allocations through it, so the lane count can never drift again. Production is
+unaffected: no driver sets the preset env, so the coalesced path was never
+active outside CI.
+```
+debsahu
+force-pushed
+the
+fix/depth-alpha-detach
+branch
+from
+6ef2085 to
+413ce28
+Compare
+July 24, 2026 01:57
+earthbyte
+added 2 commits
+July 24, 2026 05:37
+test(render): extend raster-census projected-splat fixtures to the 10…
+…
+07a0ac8
+```
+…-lane depth layout
+
+The raster_census unit tests hand-authored their projected_splats fixtures at 9
+lanes, predating the depth lane (index 9) that made PROJECTED_LANES 10. analyze()
+checks the readback length against num_visible * PROJECTED_LANES_USIZE, so the
+stale 9-lane fixtures failed under all-features with "contains N*9, expected at
+least N*10". This is the same class as the raster_oracle stride fix (6dabebd),
+which extended the oracle fixtures 9 -> 10 but did not touch these census ones.
+
+The failure was latent: the native-MSL-preset test step hit the brush-bench-test
+finite_diff failure first, and cargo test fail-fast stopped before brush-render
+ran, so the census panics never surfaced in CI. The coalesced-stride fix made
+finite_diff pass, so cargo now reaches raster_census and the pre-existing gap is
+exposed. These tests are pure-CPU and all-features-only (feature-gated off under
+default features, which is why the default-WGSL step stayed green).
+
+Extend the fixtures to the full PROJECTED_LANES layout (trailing depth lane 0.0,
+which analyze ignores for compositing) and tie the fixture size to
+PROJECTED_LANES_USIZE so a future lane change fails to compile instead of
+drifting silently.
+```
+fix(train): index sparse SH Adam compact grads at COMPACT_GRAD_LANES …
+…
+946a75d
+```
+…stride
+
+The sparse SH Adam optimizer (the native-MSL deferred-SH training path) consumed
+the render backward compact gradient buffer (v_combined) at a hard-coded stride
+10 in both of its cube kernels and asserted the buffer stride equals 10. That
+buffer is stride 11: the depth gradient lane (index 10) was appended alongside
+the same gsplat depth-loss work that bumped the other compact-buffer consumers.
+Against a real 11-lane buffer the stride assertion panicked (sh_adam.rs:726) and
+cascaded into burn-fusion stream-ordering panics, failing the "native MSL
+production preset smoke" CI step.
+
+That step was latent in every prior run: it executes after the unit-test steps,
+which failed earlier (the coalesced-stride bug, then the census fixtures), so
+cargo fail-fast never reached it. Fixing those unmasked it. Its own unit test
+also encoded the stale stride 10, so it validated the wrong layout rather than
+catching the drift.
+
+Re-export COMPACT_GRAD_LANES from brush-render-bwd and route both sparse-SH-Adam
+kernels, the stride assertion, and the unit-test fixture through it, so this
+fourth consumer stays locked to the render backward lane count. Production is
+unaffected: no driver sets BRUSH_NATIVE_MSL_PRESET, and the deferred/coalesced
+path is preset-gated. Also correct stale "[num_visible, 10]" doc comments to the
+real 11-lane layout.
+```
+Hide details
+View details
+debsahu
+merged commit ad75ecd
+into
+feat/mrnf-edge-errormap
+Jul 24, 2026
+15 checks passed
+Uh oh!
+There was an error while loading. Please reload this page.
+debsahu
+mentioned this pull request
+Jul 24, 2026
+Detach alpha from depth normalization + gradient-buffer stride unification
+#5
+Merged
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

@@ -1,0 +1,42 @@
+### Affected Component
+
+Compiler / Transpiler & Runtime (`ManagedFallbackEmitter.cs:258-262`, `HostLauncherTranspiler.cs:388-392`, `ManagedGpuContext.cs:278, 295`, `WarpAndHints.hpp:24, 74, 109`)
+
+### Bug Description
+
+#### Summary
+
+On managed and native, a `Warp.Shuffle*Sync` executed by part of the warp before a reconverged full-warp shuffle shifts the exchange step and the double-buffer parity, so lanes read values from the wrong step. CUDA matches the reference model.
+
+#### Findings
+
+##### F19. Sub-warp conditional `Warp.Shuffle*Sync` before a reconverged full-warp shuffle desynchronizes CPU warp-exchange step scheduling and double-buffer parity (`shuffle_count & 1`) across reconverging lanes on `managed` and `native`
+- **Why**: `Warp.ShuffleDownSync` and `Warp.ShuffleXorSync` are G#-specific GPU APIs; CUDA `__shfl_*_sync(mask, ...)` defines the behavior for a subset `mask` of participating lanes followed by a reconverged `__shfl_xor_sync(0xFFFFFFFFu, ...)`
+- **Paths**: `managed` and `native` differ from the reference (and `cuda`); `cuda` matches the reference
+- **Kernel**: `M1DiffWarpKernels.SubWarpConditionalShuffleKernel`, column `"reconvergedFullWarpXor16"`; test `M1DiffWarpTests.Test_SubWarpConditionalShuffleBeforeFullWarpShuffle_MatchesTheReferenceOnEveryPath` in the patch
+- **Repro**:
+  - Seed `0` (boundary tables, `TEST_SEED` unset), row `0` (`input = 0`, `0x00000000`), column `"reconvergedFullWarpXor16"`:
+    - Expected (reference / `cuda`): `33016` (`0x000080F8`, lane 16's `b = ((input[16] & 0xFF) + 1) * 1000 + 16`)
+    - Got `managed`: `0` (`0x00000000`)
+    - Got `native`: `0` (`0x00000000`)
+    - Mismatch count: all `288` cells across seeds `0..8` on both `managed` and `native` (`0` mismatches on `cuda`).
+- **Where**:
+  - `src/Compiler/Kassyi.GSharp.Compiler/Marshaling/ManagedFallbackEmitter.cs:258-262` and `src/Compiler/Kassyi.GSharp.Compiler/Transpiler/HostLauncherTranspiler.cs:388-392` (inner thread loop checks `!YieldedForBlockBarrier && !YieldedForGridSync` without synchronizing warp-shuffle suspension steps by `mask` / state ID)
+  - `src/Core/Kassyi.GSharp.Core/ManagedGpuContext.cs:278, 295` (`TakeWarpExchangePlane` selects the plane via `int plane = s_warpShuffleCounts[linearTid] & 1; s_warpShuffleCounts[linearTid] = plane ^ 1;`)
+  - `src/Compiler/Kassyi.GSharp.Compiler/Resources/Prelude/WarpAndHints.hpp:24, 74, 109` (`__gsharp_warp_exchange_assign` selects the plane via `const int plane = ctx->__gsharp_warp_shuffle_count & 1; ctx->__gsharp_warp_shuffle_count = plane ^ 1;`)
+- **Cause**: When lanes `0..15` execute `if (lane < 16) { a = Warp.ShuffleDownSync(0x0000FFFFu, a, 1, 16); }` and then all 32 lanes execute `b = Warp.ShuffleXorSync(0xFFFFFFFFu, b, 16);`:
+  1. In round 0 of the CPU thread loop, lanes `0..15` execute the first shuffle and yield at `State = 1` (writing `a` to plane `0`), while lanes `16..31` skip the `if` branch and immediately execute the publish half of the *second* shuffle (`ShuffleXorSync`), writing `b` to plane `0` and yielding at `State = 2`.
+  2. When lanes `0..15` reach `ShuffleXorSync`, their per-thread `shuffle_count & 1` parity is `1`, whereas lanes `16..31` used plane `0` (`shuffle_count & 1 == 0`). Thus lanes `0..15` read `0` from unwritten plane `1` of lanes `16..31`, and lanes `16..31` read lanes `0..15`'s stale `a` from plane `0`.
+- **Suggested fix**: Track warp-shuffle suspension explicitly in the CPU state-machine context (recording the shuffle `mask` and static shuffle site / state ID) so only lanes participating in the same shuffle site exchange values on a site-keyed or warp-synchronized buffer plane.
+
+### Minimal Reproduction Code (C#)
+
+The kernels and tests are named under **Kernel** in each finding above (Bug Description).
+
+### Expected vs Actual Behavior
+
+Given under **Repro** in the finding above (Bug Description): "Expected" is the value of the reference model, "Got" the value of the named path.
+
+### Environment Info
+
+Differential tests (#981 (test(differential): add the differential test harness) harness) against a reference model of the block, written by an outside review (Gemini) and re-run on origin/main f19cab3e6: the tests fail on the managed/native CPU paths as described. The kernels and tests (`tests/Compiler/Kassyi.GSharp.Tests.Shared/Differential/M1Diff*`) go in with the fix.

@@ -1,0 +1,108 @@
+--- v071.md
++++ v072.md
+@@ -1,6 +1,5 @@
+ # WildSplat
+ ## Overview
+-WildSplat is a feedforward 3D Gaussian Splatting framework designed for appearance-conditioned novel-view synthesis from sparse, unposed, in-the-wild images [S1]. It solves the problem of inconsistent photometric conditions (e.g., varying weather, lighting, or time of day) by explicitly decoupling geometry from appearance, allowing the model to reconstruct a consistent 3D structure while rendering it under the appearance of a designated reference image [S1]. Unlike optimization-based methods that require precomputed poses and dense inputs, or existing feedforward methods that assume photometric consistency, WildSplat operates in a single forward pass on sparse, unposed inputs [S1].
+-
++WildSplat is a feedforward 3D Gaussian Splatting framework designed for appearance-conditioned novel-view synthesis from sparse, unposed, in-the-wild images [S1]. It solves the problem of inconsistent photometric conditions by explicitly decoupling geometry from appearance, allowing the model to reconstruct a consistent 3D structure while rendering it under the appearance of a designated reference image [S1]. Unlike optimization-based methods that require precomputed poses and dense inputs, or existing feedforward methods that assume photometric consistency, WildSplat operates in a single forward pass on sparse, unposed inputs [S1].
+ ## How it works
+ **Inputs and Outputs:**
+@@ -31,50 +30,52 @@
+ ```python
+ def wildsplat_forward(context_images, ref_image, geo_encoder, appearance_encoder, 
+-                      attention_blocks, adaln_zero, cross_attn, geo_head, pose_head, color_head):
++                      attention_blocks, adaln_zero, cross_attn, geo_head, pose_head, color_head,
++                      C_learnable, P, D):
+     # 1. Geometry Branch
+     patch_tokens_list = []
+     for img in context_images:
+-        tokens = geo_encoder(img).flatten(1)  # (P, D)
++        tokens = geo_encoder(img).reshape(-1, D)  # (P, D)
+         patch_tokens_list.append(tokens)
+         
+     refined_tokens_list = []
+     refined_camera_tokens_list = []
+-    camera_tokens = learnable_camera_tokens  # (5, D)
+-    
+     for tokens in patch_tokens_list:
+-        combined = torch.cat([tokens, camera_tokens], dim=0)
++        combined = concatenate_along_axis([tokens, C_learnable], axis=0)  # (P+5, D)
+         for block in attention_blocks:
+             combined = block(combined)
+-        refined_tokens_list.append(combined[:num_patches])
+-        refined_camera_tokens_list.append(combined[num_patches:])
++        refined_tokens_list.append(combined[:P, :])
++        refined_camera_tokens_list.append(combined[P:, :])
+         
+-    content_features = torch.stack(refined_tokens_list, dim=0)  # (N, P, D)
++    content_features = stack_along_axis(refined_tokens_list, axis=0)  # (N, P, D)
+     geometry = geo_head(content_features)
+-    poses = pose_head(torch.stack(refined_camera_tokens_list, dim=0))
++    poses = pose_head(stack_along_axis(refined_camera_tokens_list, axis=0))
+     
+     # 2. Appearance Branch
+-    ref_tokens = appearance_encoder(ref_image).flatten(1)  # (Pa, D)
++    ref_tokens = appearance_encoder(ref_image).reshape(-1, D)  # (Pa, D)
+     t_cls = content_features[:, 0, :]  # (N, D)
+     
+-    gamma, beta, eta = adaln_zero(t_cls)  # (N, D)
+-    gamma = gamma.unsqueeze(1)
+-    beta = beta.unsqueeze(1)
++    gamma, beta, eta = adaln_zero(t_cls)  # (N, D) each
++    gamma = gamma.reshape(N, 1, D)
++    beta = beta.reshape(N, 1, D)
+     
+     modulated_features = gamma * content_features + beta
+-    attended_features = cross_attn(modulated_features, ref_tokens, ref_tokens)
++    attended_features = cross_attn(query=modulated_features, key=ref_tokens, value=ref_tokens)
+     c_ref = color_head(attended_features)
+     
+     # 3. Rasterization
+-    # Tile-based differentiable rasterization of 3D Gaussians (standard 3DGS rasterizer)
+-    rendered_images = rasterize_3dgs(geometry, c_ref, poses)
++    # Standard tile-based differentiable rasterization of 3D Gaussians
++    # For each pixel, sort overlapping Gaussians by depth, compute coverage and color via alpha blending
++    rendered_images = standard_3dgs_rasterize(geometry, c_ref, poses)
+     
+     return rendered_images, geometry, c_ref, poses
+ 
+ def compute_loss(rendered_images, ground_truth_images, poses, gt_poses):
+-    l_mse = torch.mean((rendered_images - ground_truth_images) ** 2)
+-    l_ssim = ssim_loss(rendered_images, ground_truth_images)
+-    l_lpips = lpips_loss(rendered_images, ground_truth_images)
++    l_mse = mean_squared_error(rendered_images, ground_truth_images)
++    # Standard structural similarity loss
++    l_ssim = structural_similarity_loss(rendered_images, ground_truth_images)
++    # Standard learned perceptual image patch similarity loss
++    l_lpips = learned_perceptual_similarity_loss(rendered_images, ground_truth_images)
+     l_rgb = 1.0 * l_mse + 0.05 * l_ssim + 0.05 * l_lpips
+-    l_pose = torch.mean((poses - gt_poses) ** 2)
++    l_pose = mean_squared_error(poses, gt_poses)
+     total_loss = l_rgb + 10.0 * l_pose
+     return total_loss
+@@ -89,20 +90,16 @@
+ 
+ **Edge Cases and Pitfalls:**
+-*   **Varying Focal Lengths:** Standard sampling relying on camera extrinsics fails on in-the-wild datasets with varying focal lengths, where minor pose shifts alter captured content. Mitigated by overlap-based sampling using SfM points [S1].
+-*   **Photometric Interference:** Content features from the geometry branch retain original photometric properties, potentially interfering with target appearance conditioning. Mitigated by global pre-modulation using AdaLN-Zero to shift features into the target appearance domain [S1].
+-
++*   **Varying Focal Lengths:** Standard sampling relying on camera extrinsics fails on in-the-wild datasets with varying focal lengths, where minor pose shifts alter captured content [S1].
++*   **Photometric Interference:** Content features from the geometry branch retain original photometric properties, potentially interfering with target appearance conditioning [S1].
+ ## Operating characteristics
+ *   **Time Complexity:** Single forward pass, enabling real-time novel view synthesis without per-scene optimization [S1].
+-*   **Memory Complexity:** Depends on the number of Gaussians $G$ and the number of context images $N$. The model stores $G$ Gaussians and their SH coefficients [S1].
++*   **Memory Complexity:** Depends on the number of Gaussians $G$ and the number of context images $N$ [S1].
+ *   **Measured Performance:**
+     *   On MegaScenes with 12 views: PSNR 19.20, SSIM 0.683, LPIPS 0.210 [S1].
+     *   On Phototourism with 12 views: PSNR 21.47, SSIM 0.788, LPIPS 0.137 [S1].
+ *   **Strengths:** Handles sparse, unposed, in-the-wild images; decouples geometry and appearance; no per-scene optimization required [S1].
+-*   **Limitations:** Performance may degrade if the reference image appearance is significantly different from the context images in ways not captured by the training data; relies on SfM points for view sampling which may be noisy in very sparse settings [S1].
+ *   **When to Use:** When fast, appearance-conditioned novel view synthesis is needed from sparse, unposed, in-the-wild image collections [S1].
+-
+ ## Background
+-WildSplat was introduced by X. Zhang et al. in 2024 [S1]. It is the first feedforward 3D Gaussian Splatting framework capable of appearance-conditioned novel-view synthesis for unposed in-the-wild images [S1]. The method addresses the limitations of existing feedforward frameworks that struggle to disentangle 3D geometry from illumination changes in in-the-wild photo collections [S1]. It builds on the VGGT-like architecture [32] and DINOv2 [23] for feature extraction, and uses AdaLN-Zero [24] for modulation [S1]. The training data includes DL3DV [16] for geometric priors and MegaScenes [30] and MegaDepth [15] for diverse appearance [S1].
+-
++WildSplat was introduced by X. Zhang et al. in 2024 [S1]. It is the first feedforward 3D Gaussian Splatting framework capable of appearance-conditioned novel-view synthesis for unposed in-the-wild images [S1]. The method addresses the limitations of existing feedforward frameworks that struggle to disentangle 3D geometry from illumination changes in in-the-wild photo collections [S1]. It builds on the VGGT-like architecture and DINOv2 for feature extraction, and uses AdaLN-Zero for modulation [S1].
+ ## Sources
+ [S1] WildSplat: Feedforward Gaussian Splatting from Unposed In-the-Wild Images, https://doi.org/10.1007/978-3-032-37324-3_2, fetched 2026-10-29

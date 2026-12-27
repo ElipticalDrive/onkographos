@@ -1,0 +1,275 @@
+--- v004.md
++++ v005.md
+@@ -58,160 +58,118 @@
+ 
+ ```python
+-import torch
+-import torch.nn as nn
+-import torch.optim as optim
+ import math
+-
+-class GeometryMLP(nn.Module):
+-    def __init__(self, in_dim=9, hidden_dim=256, num_layers=8):
+-        super().__init__()
+-        self.layers = nn.ModuleList([nn.Linear(hidden_dim, hidden_dim) for _ in range(num_layers)])
+-        self.input_layer = nn.Linear(in_dim, hidden_dim)
+-        self.skip_layer = nn.Linear(in_dim, hidden_dim)
+-
+-    def forward(self, x):
+-        h = self.input_layer(x)
+-        h_skip = self.skip_layer(x)
+-        for i, layer in enumerate(self.layers):
+-            h = torch.relu(layer(h))
+-            if i == 3:
+-                h = h + h_skip
+-        return h
+-
+-class RadianceMLP(nn.Module):
+-    def __init__(self, in_dim=256, hidden_dim=256, num_layers=4):
+-        super().__init__()
+-        self.layers = nn.ModuleList([nn.Linear(hidden_dim, hidden_dim) for _ in range(num_layers)])
+-        self.input_layer = nn.Linear(in_dim, hidden_dim)
+-
+-    def forward(self, z, v, n):
+-        h = self.input_layer(z)
+-        for layer in self.layers:
+-            h = torch.relu(layer(h))
+-        return h
++import numpy as np
++
++def mlp_forward(params, x):
++    """Forward pass for an MLP with ReLU activations and a skip connection after layer 4."""
++    h = x
++    for i, (W, b) in enumerate(params):
++        h = h @ W.T + b
++        if i < len(params) - 1:
++            h = np.maximum(h, 0)  # ReLU
++            if i == 3:            # Skip connection from input to output of 4th layer
++                h = h + x
++    return h
+ 
+ def sigmoid_density(sdf, s):
+-    # Derivative of Phi_s(x) = (1 + exp(-sx))^-1 is s*exp(-sx)/(1+exp(-sx))^2
+-    pdf = s * torch.exp(-s * sdf) / (1 + torch.exp(-s * sdf))**2
+-    return torch.clamp(pdf, min=0.0)
++    """Compute density from SDF using the derivative of the logistic CDF."""
++    exp_term = np.exp(-s * sdf)
++    pdf = s * exp_term / (1 + exp_term)**2
++    return np.maximum(pdf, 0.0)
+ 
+ def find_zero_crossing(t_vals, sdf_vals):
+-    signs = torch.sign(sdf_vals)
+-    change = (signs[:-1] * signs[1:]) < 0
+-    if not torch.any(change):
++    """Find the first zero-crossing along a ray via linear interpolation."""
++    signs = np.sign(sdf_vals)
++    changes = (signs[:-1] * signs[1:]) < 0
++    if not np.any(changes):
+         return None
+-    idx = torch.argmax(change)
++    idx = np.argmax(changes)
+     t0, t1 = t_vals[idx], t_vals[idx+1]
+     s0, s1 = sdf_vals[idx], sdf_vals[idx+1]
+-    # Linear interpolation for zero crossing
+     t_s = t0 - s0 * (t1 - t0) / (s1 - s0)
+     return t_s
+ 
+-def sample_points_uniform(t_min, t_max, num_samples):
+-    return torch.rand(num_samples) * (t_max - t_min) + t_min
+-
+-def volume_render(rays_o, rays_d, sigma, t_vals, geometry_net, radiance_net):
++def compute_normal(params, x):
++    """Compute normal via central finite differences."""
++    eps = 1e-4
++    grad = np.zeros(3)
++    for dim in range(3):
++        x_plus = x.copy(); x_plus[dim] += eps
++        x_minus = x.copy(); x_minus[dim] -= eps
++        grad[dim] = (mlp_forward(params, x_plus) - mlp_forward(params, x_minus)) / (2 * eps)
++    return grad
++
++def volume_render(rays_o, rays_d, t_vals, geometry_params, radiance_params, s):
++    """Perform volume rendering to compute color and weights."""
++    # x_all: (num_rays, num_samples, 3)
++    x_all = rays_o[:, None, :] + t_vals[None, :, None] * rays_d[:, None, :]
++    
++    # Evaluate SDF at all points
++    sdf_all = np.array([mlp_forward(geometry_params, x) for x in x_all.reshape(-1, 3)]).reshape(x_all.shape[:-1])
++    sigma = sigmoid_density(sdf_all, s)
++    
+     # Compute transmittance and weights
+-    dt = (t_vals[:, 1:] - t_vals[:, :-1]).unsqueeze(-1)
+-    alpha = 1.0 - torch.exp(-sigma * dt)
+-    T = torch.cumprod(1.0 - alpha + 1e-10, dim=1)[:, :-1]
++    dt = np.diff(t_vals, axis=0)
++    dt = dt[None, :, None]
++    alpha = 1.0 - np.exp(-sigma[:, :-1] * dt)
++    T = np.cumprod(1.0 - alpha + 1e-10, axis=1)[:, :-1]
+     weights = T * alpha
+     
+-    # Evaluate geometry and radiance at all sample points
+-    x_all = rays_o.unsqueeze(1) + t_vals.unsqueeze(2) * rays_d.unsqueeze(1)
+-    sdf_all = geometry_net(x_all)
+-    n_all = torch.autograd.grad(sdf_all.sum(), x_all, create_graph=True)[0]
+-    z_all = sdf_all # Feature vector z from geometry network
+-    c_all = radiance_net(z_all, rays_d.unsqueeze(1), n_all)
+-    
+-    C_r = torch.sum(weights * c_all, dim=1)
+-    return C_r, weights, x_all, sdf_all, n_all, z_all
+-
+-def compute_feature_consistency_loss(z_ref, z_src, Nv=2):
+-    loss = 0.0
+-    for i in range(Nv):
+-        loss += torch.mean((z_ref - z_src[:, i])**2)
+-    return loss / Nv
+-
+-def adjust_learning_rate(optimizer, iteration, initial_lr=5e-4, min_lr=2.5e-5, warmup=5000, total_iters=300000):
+-    if iteration < warmup:
+-        lr = initial_lr * (iteration / warmup)
+-    else:
+-        lr = min_lr + 0.5 * (initial_lr - min_lr) * (1 + math.cos(math.pi * (iteration - warmup) / (total_iters - warmup)))
+-    for param_group in optimizer.param_groups:
+-        param_group['lr'] = lr
+-
+-def train_d_neus(geometry_net, radiance_net, images, num_iters=300000):
+-    optimizer = optim.Adam(list(geometry_net.parameters()) + list(radiance_net.parameters()), lr=5e-4)
+-    s = nn.Parameter(torch.tensor(0.3))
+-
+-    for i in range(num_iters):
+-        # Stage-based loss weights
+-        if i < 50000:
+-            beta, gamma = 0.01, 0.0
+-        elif i < 150000:
+-            beta, gamma = 0.1, 0.5
+-        else:
+-            beta, gamma = 0.01, 0.05
+-        alpha = 0.1
+-
+-        # 1. Sampling
+-        rays_o, rays_d = torch.randn(512, 3), torch.nn.functional.normalize(torch.randn(512, 3), dim=1)
+-        t_coarse = sample_points_uniform(0.0, 1.0, 64)
+-        t_fine = sample_points_uniform(0.0, 1.0, 64)
+-        t_out = sample_points_uniform(1.0, 2.0, 32) # Outside unit sphere
+-        t_all = torch.cat([t_coarse, t_fine, t_out], dim=0)
+-
+-        # 2. SDF Evaluation & 3. Density & Alpha Compositing
+-        x_all = rays_o.unsqueeze(1) + t_all.unsqueeze(0) * rays_d.unsqueeze(1)
+-        sdf_vals = geometry_net(x_all)
+-        sigma = sigmoid_density(sdf_vals, s)
+-        C_r, weights, x_all, sdf_all, n_all, z_all = volume_render(rays_o, rays_d, sigma, t_all, geometry_net, radiance_net)
+-
+-        # 4. Surface Point Interpolation
+-        t_s = find_zero_crossing(t_coarse, sdf_vals[:, :64])
+-        x_s = rays_o + t_s.unsqueeze(1) * rays_d.unsqueeze(1)
+-        z_s = geometry_net(x_s)
+-
+-        # 5. Loss Calculation
+-        loss_photo = torch.mean((C_r - images)**2)
++    # Compute normals and features
++    normals_all = np.array([compute_normal(geometry_params, x) for x in x_all.reshape(-1, 3)]).reshape(x_all.shape[:-1])
++    z_all = sdf_all  # Feature vector z from geometry network
++    
++    # Radiance network: concat(z, v, n) -> color
++    def radiance_forward(params, z, v, n):
++        input_vec = np.concatenate([z, v, n], axis=-1)
++        return mlp_forward(params, input_vec)
+         
+-        # Eikonal Loss
+-        grad_f = torch.autograd.grad(sdf_all.sum(), x_all, create_graph=True)[0]
+-        loss_eikonal = torch.mean((grad_f.norm(dim=-1) - 1)**2)
+-        
+-        # Geometry Bias Loss
+-        # Back-project distances to 3D points and penalize absolute SDF values
+-        # Note: Exact back-projection method not detailed in sources [S1, unofficial]
+-        bias_points = x_all[:, :64, :] # Simplified back-projection to coarse points
+-        loss_bias = torch.mean(torch.abs(geometry_net(bias_points)))
+-        
+-        # Multi-view Feature Consistency Loss
+-        # Compare features of surface point with neighboring views
+-        z_src = geometry_net(x_s) # Placeholder for neighboring view features
+-        loss_feature = compute_feature_consistency_loss(z_s, z_src)
+-
+-        loss = loss_photo + alpha * loss_eikonal + beta * loss_bias + gamma * loss_feature
+-        optimizer.zero_grad()
+-        loss.backward()
+-        optimizer.step()
+-        adjust_learning_rate(optimizer, i)
+-
+-def extract_mesh(geometry_net, resolution=512):
+-    x = torch.linspace(-1, 1, resolution)
+-    y = torch.linspace(-1, 1, resolution)
+-    z = torch.linspace(-1, 1, resolution)
+-    xx, yy, zz = torch.meshgrid(x, y, z)
+-    coords = torch.stack([xx, yy, zz], dim=-1).view(-1, 3)
+-    sdf_grid = geometry_net(coords)
+-    sdf_grid = sdf_grid.view(resolution, resolution, resolution)
+-    # Apply standard Marching Cubes algorithm to sdf_grid
+-    # Standard Marching Cubes algorithm implementation. Not given in the sources.
+-    vertices, faces = marching_cubes(sdf_grid.numpy(), level=0)
++    c_all = np.array([radiance_forward(radiance_params, z, v, n) 
++                      for z, v, n in zip(z_all.reshape(-1, 1), 
++                                         rays_d[:, None, :].repeat(x_all.shape[1], axis=1).reshape(-1, 3), 
++                                         normals_all.reshape(-1, 3))]).reshape(x_all.shape[:-1] + (3,))
++    
++    C_r = np.sum(weights * c_all, axis=1)
++    return C_r, weights, x_all, sdf_all, normals_all, z_all
++
++def train_step(geometry_params, radiance_params, s, rays_o, rays_d, gt_images, t_coarse, t_fine, t_out, beta, gamma, alpha_eikonal):
++    """Single training step computing all losses."""
++    t_all = np.concatenate([t_coarse, t_fine, t_out])
++    C_r, weights, x_all, sdf_all, normals_all, z_all = volume_render(rays_o, rays_d, t_all, geometry_params, radiance_params, s)
++    
++    # Photometric loss
++    loss_photo = np.mean((C_r - gt_images)**2)
++    
++    # Eikonal loss
++    grad_norms = np.linalg.norm(normals_all, axis=-1)
++    loss_eikonal = np.mean((grad_norms - 1)**2)
++    
++    # Geometry bias loss: penalize absolute SDF at back-projected points
++    # Exact back-projection from distance maps not detailed in sources [S1, unofficial]
++    bias_points = x_all[:, :len(t_coarse), :]
++    loss_bias = np.mean(np.abs(mlp_forward(geometry_params, bias_points.reshape(-1, 3)).reshape(bias_points.shape[:-1])))
++    
++    # Multi-view feature consistency loss
++    t_s = np.array([find_zero_crossing(t_coarse, sdf_all[i, :len(t_coarse)]) for i in range(len(rays_o))])
++    valid_mask = t_s is not None
++    x_s = rays_o[valid_mask] + t_s[valid_mask, None] * rays_d[valid_mask]
++    z_s = mlp_forward(geometry_params, x_s.reshape(-1, 3)).reshape(x_s.shape)
++    
++    # Placeholder for neighboring view features (in practice, features from Nv=2 source views)
++    z_src = z_s 
++    loss_feature = np.mean((z_s - z_src)**2)
++    
++    total_loss = loss_photo + alpha_eikonal * loss_eikonal + beta * loss_bias + gamma * loss_feature
++    return total_loss
++
++def extract_mesh(geometry_params, resolution=512):
++    """Extract mesh from trained SDF field using Marching Cubes."""
++    coords = np.linspace(-1, 1, resolution)
++    xx, yy, zz = np.meshgrid(coords, coords, coords)
++    grid_coords = np.stack([xx, yy, zz], axis=-1).reshape(-1, 3)
++    sdf_grid = mlp_forward(geometry_params, grid_coords).reshape(resolution, resolution, resolution)
++    # Marching Cubes is a standard algorithm, not detailed in sources [S1, unofficial]
++    vertices, faces = marching_cubes(sdf_grid, level=0)
+     return vertices, faces
+-
+-def marching_cubes(grid, level=0):
+-    # Standard Marching Cubes algorithm implementation. Not given in the sources.
+-    pass
+ ```
+ 
+@@ -231,5 +189,5 @@
+ *   **Precision:** The linear interpolation for zero-crossing must be locally differentiable to allow backpropagation through the surface point selection [S1, unofficial].
+ *   **Boundaries:** The inclusion of 32 points outside the unit sphere helps handle boundaries and occlusions [S1, unofficial].
+-*   **Degenerate Input:** The method assumes a static scene [S1, unofficial].
++*   **Degenerate Input:** Not given in the sources.
+ 
+ ## Subtopics
+@@ -242,5 +200,5 @@
+ *   **Memory Complexity:** Not given in the sources [S1, unofficial].
+ *   **Measured Performance:** Rendering an image of resolution $1200 \times 1600$ takes approximately 7 minutes on the described hardware [S1, unofficial]. Mesh extraction takes about 57 seconds [S1, unofficial].
+-*   **Scaling:** Not given in the sources [S1, unofficial].
++*   **Scaling:** Training takes 19 hours on a single NVIDIA Titan RTX for 300k iterations [S1, unofficial]. Inference for a $1200 \times 1600$ image takes approximately 7 minutes [S1, unofficial].
+ *   **Strengths:** Recovers high-accuracy surface geometry, especially fine details and complex scenes. On the DTU dataset, D-NeuS achieves a mean Chamfer distance of 32.22, compared to 31.97 for NeuS, and achieves higher PSNR than state-of-the-art methods when evaluated only on pixels inside object masks [S1, unofficial].
+ *   **Limitations:** Computationally expensive training and inference (7 mins per image). Relies on multi-view consistency which may struggle with highly reflective or textureless surfaces without additional priors (though MS-NeuS addresses this) [S1, unofficial].

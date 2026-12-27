@@ -1,0 +1,173 @@
+This repository is a clone of the anonymous repository shared for the work of the NeurIPS 2026 paper - perf: optimized scan kernels and current Pure RQF recipe by MirkoMorello · Pull Request #2 · Sequel-Institute/prospective-rqf
+
+perf: optimized scan kernels and current Pure RQF recipe by MirkoMorello · Pull Request #2 · Sequel-Institute/prospective-rqf · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+MirkoMorello
+commented
+Jul 26, 2026
+Copy link
+Copy Markdown
+Collaborator
+Summary
+Two sets of post-submission improvements, both verified on GPU (17/17 tests):
+Optimized kernels
+Chunked two-level parallel scan as the default CUDA backend (in-block Blelloch + serial carry); legacy kernels remain under ORGANICS_SCAN_BACKEND=sequential.
+Fused two-tap prospective scan: the drive tap0*u[n] + tap1*u[n-1] is formed inside the kernel.
+Channel-outermost fused pipeline for the prospective Pure RQF encoder (single 2D complex GEMM per block, no per-layer time-axis permutes, split-relu folded into the scan store, recompute-in-backward variant).
+Full-step 6x64 @ T=16000, B=16 (A10G): non-prospective 153 -> 64 ms (2.4x); prospective 174 -> 23 ms (7.4x). With the fused pipeline the prospective variant is ~2.7x faster than the non-prospective one, at zero additional parameters. Reproduce with benchmarks/bench_scan_kernels.py and benchmarks/bench_model_step.py.
+Current Pure RQF recipe (model=pure_rqf_paper)
+The model/recipe improvements made since the original submission, which account for the stronger Pure RQF results:
+log-space filter parametrization (log_theta/log_gamma, post-step band projection)
+log-uniform frequency band derived from the clip duration
+power-preserving complex weight init (w_init: forward)
+raw complex state into a per-timestep real_imag MLP readout
+bias-free input projection
+Existing configs and the sigmoid parametrization stay the default and are covered by tests.
+Tests
+tests/test_scan_backends_parity.py: kernel backends and fused-pipeline parity (outputs + gradients)
+tests/test_pure_rqf_paper_recipe.py: recipe invariants (band, init power, clamp, raw state)
+Training smoke: train.py model=pure_rqf_paper reaches 94.1% test on SC10 mfcc after 2 epochs (full BPTT) and trains at ~7 it/s on raw T=16000 under TBPTT(1).
+Anonymous
+added 9 commits
+July 26, 2026 10:16
+perf: chunked two-level scan backend and fused two-tap prospective ke…
+…
+0bb30e4
+```
+…rnel
+
+Replace the default CUDA scan path with a chunked two-level parallel scan
+(in-block Blelloch per chunk plus a serial inter-chunk carry, chunked
+parallel backward). The previous one-block-per-(batch,filter) sequential
+kernel serialised the whole sequence on a single SM and left the GPU
+mostly idle at long T; the chunked kernel restores occupancy and is
+memory-bound at speech-commands scale. The legacy kernels remain
+available via ORGANICS_SCAN_BACKEND=sequential for streaming and A/B
+comparison.
+
+The prospective (two-tap) input path now uses a fused kernel that forms
+tap0*u[n] + tap1*u[n-1] inside the scan itself: no materialised drive
+tensor, no lag-1 shift pass, in-kernel coefficient gradients. The
+prospective input therefore costs a single fused scan pass, the same as
+the non-prospective path.
+
+Adds backend parity tests (chunked vs legacy vs PyTorch reference,
+forward and gradients; fused two-tap vs drive materialisation) and a
+benchmark script reporting the old-vs-new speedup and the prospective
+overhead.
+```
+docs: make scan module docstring self-contained
+017c8b8
+perf: single-load reformulation of the fused two-tap prospective scan
+…
+24e5e21
+```
+Rewrite the prospective scan as a pointwise epilogue on the ordinary
+scan: with s[n] = C1 s[n-1] + x[n],
+
+    x_out[n] = tap0 s[n] + tap1 s[n-1]
+             = (tap0 + tap1/C1) s[n] - (tap1/C1) x[n]
+
+so the shifted input tap is never loaded and the backward reduces to the
+ordinary scan adjoint plus pointwise terms (no concatenated shift
+tensors). A guard falls back to the drive-materialising kernel for
+degenerate poles (|C1| ~ 0). Also gate the fused prospective path on the
+chunked backend so ORGANICS_SCAN_BACKEND=sequential restores the legacy
+path end to end for A/B comparison.
+```
+revert: keep the drive-fused two-tap kernel; retain backend gating
+…
+a5055b9
+```
+The single-load reformulation (pointwise epilogue on the ordinary scan)
+measured slower end to end than the drive-fused kernel: the pointwise
+passes it moves to the framework cost more than the shifted-tap load
+they remove. Keep the fused kernel, and keep the fused prospective path
+gated on the chunked backend so ORGANICS_SCAN_BACKEND=sequential
+restores the legacy path end to end.
+```
+perf: channel-outermost fused pipeline for the prospective Pure RQF e…
+…
+ffa1e83
+```
+…ncoder
+
+Add the fused (filters, batch, time) forward path: the input projection is
+applied channel-first (only the tiny input_dims axis is permuted), each
+block projects with a single 2D complex GEMM and runs the two-tap
+prospective scan fused in-kernel (drive formed in-register; split-relu
+folded into the store, with a recompute-in-backward variant above a grid
+threshold), and the stack transposes back to (batch, time, filters) once
+at exit. Eligibility: prospective two-tap, single-oscillator,
+unidirectional, full-gradient blocks with complex weights; everything
+else keeps the standard layout path. Opt out with ORGANICS_RQF_FBT=0.
+
+Adds encoder-level parity tests (fused vs standard layout: outputs,
+input gradients and all parameter gradients; split-relu and split-tanh,
+with and without skip connections, single- and multi-channel input).
+```
+test: exclude frozen parameters from encoder parity gradient check
+76a7163
+bench: end-to-end encoder step timing across scan backends
+…
+1d6be92
+```
+Times full forward+backward of the Pure RQF encoder at speech-commands
+scale for the legacy, chunked, and fused prospective pipelines, for both
+prospective and non-prospective configurations.
+```
+feat: current Pure RQF recipe (improved since the original submission)
+…
+beae44f
+```
+Add the model/recipe improvements that account for the stronger Pure RQF
+results relative to the submission-era configuration:
+
+- log-space filter parametrization (param_space=log): log_theta/log_gamma
+  leaves mirroring log_tau, multiplicative O(1) updates across the
+  resonant range; bands enforced by a post-step projection
+  (clamp_parameters, hooked after optimizer.step), including the dynamic
+  [gamma_min(theta), gamma_crit(theta)] stability band under clamp_gamma
+- resonant-recipe bounds and init: with seq_duration set, the frequency
+  band derives as [1/T, 1/tau] and log_theta initializes log-uniformly in
+  [log(2*pi*tau/T), log(2*pi*filter_max_freq_factor)]
+- power-preserving complex weight init (w_init=forward): per-component
+  std 1/sqrt(2*n_in*G_f*G_rho), activation-aware per layer
+- raw complex state into the readout (final_activation=false) with a new
+  per-timestep real_imag MLP readout (stacked [Re; Im], near-zero output
+  init, mean-pooled logits)
+- bias-free input projection option
+
+The sigmoid parametrization and existing configs remain the default;
+model=pure_rqf_paper selects the current recipe. Adds recipe-invariant
+tests (band/init/power/clamp/raw-state) and keeps the original behavior
+covered by a default-parametrization test.
+```
+Merge remote-tracking branch 'origin/main' into feature/fused-kernels
+11edc0f
+MirkoMorello
+merged commit 69a7022
+into
+main
+Jul 26, 2026
+MirkoMorello
+deleted the
+feature/fused-kernels
+branch
+July 26, 2026 14:33
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

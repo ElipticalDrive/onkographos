@@ -1,0 +1,183 @@
+--- v003.md
++++ v004.md
+@@ -47,5 +47,5 @@
+     *   Apply sigmoid with $\text{inv\_s} = 1/\sigma$ [S1, unofficial].
+     *   Derive alpha via CDF difference [S1, unofficial].
+-    *   Update occupancy grid if alpha > `grid_prune_occ_thre` [S1, unofficial].
++    *   Update occupancy grid [S1, unofficial].
+ 
+ 3.  **Ray Sampling (Depth-Guided Hierarchical):**
+@@ -69,6 +69,6 @@
+         *   $t_{\text{min}} = \max(\text{low\_bound}, t_{\text{min}}^{\text{coarse}}, t_{\text{min}}^{\text{AABB}})$ [S1, unofficial].
+         *   $t_{\text{max}} = \min(\text{upper\_bound}, t_{\text{max}}^{\text{coarse}}, t_{\text{max}}^{\text{AABB}})$ [S1, unofficial].
+-        *   If $t_{\text{min}} \ge t_{\text{max}}$, discard ray [S1, unofficial].
+         *   For fine pass: $t_{\text{min}}^{\text{fine}} = \max(\text{low\_bound}^{\text{fine}}, t_{\text{min}}^{\text{fine}}, t_{\text{min}}^{\text{AABB}})$, $t_{\text{max}}^{\text{fine}} = \min(\text{upper\_bound}^{\text{fine}}, t_{\text{max}}^{\text{fine}}, t_{\text{max}}^{\text{AABB}})$ [S1, unofficial].
++        *   Rays outside AABB or with depth beyond the far plane are filtered [S1, unofficial].
+     *   **Sample Generation:**
+         *   Generate $N_{\text{coarse}} = \text{num\_samples\_equispaced}$ stratified/uniform samples in $[t_{\text{min}}, t_{\text{max}}]$ [S1, unofficial].
+@@ -102,9 +102,8 @@
+ 
+ ```python
+-import torch
+-import torch.nn.functional as F
++import math
+ 
+ def sigmoid(x):
+-    return 1.0 / (1.0 + torch.exp(-x))
++    return 1.0 / (1.0 + math.exp(-x))
+ 
+ def compute_alpha(sdf_prev, sdf_next, inv_s, eps=1e-5):
+@@ -112,15 +111,18 @@
+     sig_next = sigmoid(sdf_next * inv_s)
+     alpha = (sig_prev - sig_next + eps) / (sig_prev + eps)
+-    return torch.clamp(alpha, 0.0, 1.0)
++    return max(0.0, min(1.0, alpha))
+ 
+ def compute_normals(sdf_fn, positions, eps=1e-4):
+     # Finite difference gradient approximation [G]
+-    offsets = torch.tensor([[eps, 0, 0], [-eps, 0, 0],
+-                            [0, eps, 0], [0, -eps, 0],
+-                            [0, 0, eps], [0, 0, -eps]], device=positions.device)
+-    shifted = positions.unsqueeze(1) + offsets.unsqueeze(0)
+-    sdf_vals = sdf_fn(shifted)
+-    grad = (sdf_vals[:, 1::2] - sdf_vals[:, ::2]) / (2 * eps)
+-    return F.normalize(grad, dim=-1)
++    normals = []
++    for p in positions:
++        grad = [
++            (sdf_fn([p[0]+eps, p[1], p[2]]) - sdf_fn([p[0]-eps, p[1], p[2]])) / (2*eps),
++            (sdf_fn([p[0], p[1]+eps, p[2]]) - sdf_fn([p[0], p[1]-eps, p[2]])) / (2*eps),
++            (sdf_fn([p[0], p[1], p[2]+eps]) - sdf_fn([p[0], p[1], p[2]-eps])) / (2*eps)
++        ]
++        norm = math.sqrt(sum(g*g for g in grad))
++        normals.append([g/norm for g in grad])
++    return normals
+ 
+ def render_ray(rays_o, rays_d, sdf_fn, var_net, gs_depth, 
+@@ -131,21 +133,21 @@
+     # 1. Variance Initialization/Modulation
+     v = var_net.v
+-    sigma = torch.exp(10.0 * v)
++    sigma = math.exp(10.0 * v)
+     
+     if modulate and global_step > mod_start_steps:
+         progress = global_step / reach_max_steps
+-        sigma_mod_val = torch.min(sigma, sigma + progress * (max_inv_s - sigma))
+-        inv_s = torch.min(sigma, sigma_mod_val)
++        sigma_mod_val = min(sigma, sigma + progress * (max_inv_s - sigma))
++        inv_s = min(sigma, sigma_mod_val)
+     else:
+         inv_s = sigma
+     
+-    inv_s = torch.clamp(inv_s, 1e-6, 1e6)
++    inv_s = max(1e-6, min(1e6, inv_s))
+     
+     # 2. AABB Intersection (handles negative directions) [G]
+-    rays_d_safe = torch.where(torch.abs(rays_d) < 1e-8, 1e-8, rays_d)
+-    t1 = (scene_aabb[:3] - rays_o) / rays_d_safe
+-    t2 = (scene_aabb[3:] - rays_o) / rays_d_safe
+-    t_min_aabb = torch.max(torch.min(t1, t2), torch.max(t1, t2))
+-    t_max_aabb = torch.min(torch.max(t1, t2), torch.min(t1, t2))
++    rays_d_safe = [max(abs(d), 1e-8) * (1.0 if d >= 0 else -1.0) for d in rays_d]
++    t1 = [(scene_aabb[i] - rays_o[i]) / rays_d_safe[i] for i in range(3)]
++    t2 = [(scene_aabb[i+3] - rays_o[i]) / rays_d_safe[i] for i in range(3)]
++    t_min_aabb = max(min(t1[0], t2[0]), min(t1[1], t2[1]), min(t1[2], t2[2]))
++    t_max_aabb = min(max(t1[0], t2[0]), max(t1[1], t2[1]), max(t1[2], t2[2]))
+     
+     if t_min_aabb >= t_max_aabb:
+@@ -154,15 +156,15 @@
+     # 3. Depth-Guided Sampling Bounds
+     if gs_depth is not None:
+-        p_depth = rays_o + gs_depth.unsqueeze(1) * rays_d
++        p_depth = [rays_o[i] + gs_depth * rays_d[i] for i in range(3)]
+         s_depth = sdf_fn(p_depth)
+         
+-        interval = torch.abs(s_depth) * radius * 3
+-        interval = torch.clamp(interval, min=eps_fd * 16)
++        interval = abs(s_depth) * radius * 3
++        interval = max(interval, eps_fd * 16)
+         
+         t_min_coarse = gs_depth - interval
+         t_max_coarse = gs_depth + interval
+         
+-        interval_fine = torch.abs(s_depth) * radius
+-        interval_fine = torch.clamp(interval_fine, min=eps_fd * 8)
++        interval_fine = abs(s_depth) * radius
++        interval_fine = max(interval_fine, eps_fd * 8)
+         
+         t_min_fine = gs_depth - interval_fine
+@@ -174,9 +176,9 @@
+         t_max_fine = t_max_aabb
+         
+-    t_min = torch.max(t_min_coarse, t_min_aabb)
+-    t_max = torch.min(t_max_coarse, t_max_aabb)
+-    
+-    t_min_fine = torch.max(t_min_fine, t_min_aabb)
+-    t_max_fine = torch.min(t_max_fine, t_max_aabb)
++    t_min = max(t_min_coarse, t_min_aabb)
++    t_max = min(t_max_coarse, t_max_aabb)
++    
++    t_min_fine = max(t_min_fine, t_min_aabb)
++    t_max_fine = min(t_max_fine, t_max_aabb)
+     
+     if t_min >= t_max:
+@@ -185,23 +187,22 @@
+     # 4. Sample Generation
+     def stratified_samples(t_min, t_max, num_samples):
+-        t_min = t_min.unsqueeze(-1)
+-        t_max = t_max.unsqueeze(-1)
+-        rand_val = torch.rand(num_samples, device=t_min.device)
+-        indices = torch.arange(num_samples, device=t_min.device)
+-        t_samples = (rand_val + indices.float()) / num_samples * (t_max - t_min) + t_min
+-        return t_samples.squeeze(-1)
++        samples = []
++        for i in range(num_samples):
++            rand_val = random.random()
++            t = (rand_val + i) / num_samples * (t_max - t_min) + t_min
++            samples.append(t)
++        return samples
+ 
+     t_coarse = stratified_samples(t_min, t_max, num_samples_equispaced)
+     t_fine = stratified_samples(t_min_fine, t_max_fine, num_samples_equispaced)
+     
+-    t_all = torch.cat([t_coarse, t_fine], dim=-1)
+-    t_all, _ = torch.sort(t_all, dim=-1)
+-    
+-    dists = t_all.unsqueeze(-1)
+-    positions = rays_o.unsqueeze(1) + dists * rays_d.unsqueeze(1)
++    t_all = sorted(t_coarse + t_fine)
++    
++    dists = t_all
++    positions = [[rays_o[i] + t * rays_d[i] for i in range(3)] for t in t_all]
+     
+     # 5. Rendering
+     normals = compute_normals(sdf_fn, positions)
+-    cos_true = torch.sum(rays_d.unsqueeze(1) * normals, dim=-1)
++    cos_true = sum(rays_d[i] * normals[j][i] for i in range(3)) for j in range(len(positions))
+     
+     if cos_anneal_end > 0 and global_step < cos_anneal_end:
+@@ -210,14 +211,14 @@
+         r_anneal = 0.0
+         
+-    cos_iter = -((torch.clamp(-cos_true * 0.5 + 0.5, min=0.0) * (1 - r_anneal)) + 
+-                 (torch.clamp(-cos_true, min=0.0) * r_anneal))
+-    
+-    sdf_vals = sdf_fn(positions)
+-    dt = torch.diff(t_all, dim=-1, append=torch.zeros_like(t_all[:, -1:]))
+-    
+-    sdf_prev = sdf_vals + cos_iter * dt * 0.5
+-    sdf_next = sdf_vals - cos_iter * dt * 0.5
+-    
+-    alpha = compute_alpha(sdf_prev, sdf_next, inv_s)
++    cos_iter = -((max(0.0, -c * 0.5 + 0.5) * (1 - r_anneal)) + 
++                 (max(0.0, -c) * r_anneal) for c in cos_true)
++    
++    sdf_vals = [sdf_fn(p) for p in positions]
++    dt = [t_all[i+1] - t_all[i] for i in range(len(t_all)-1)] + [0.0]
++    
++    sdf_prev = [s + c * d * 0.5 for s, c, d in zip(sdf_vals, cos_iter, dt)]
++    sdf_next = [s - c * d * 0.5 for s, c, d in zip(sdf_vals, cos_iter, dt)]
++    
++    alpha = [compute_alpha(sp, sn, inv_s) for sp, sn in zip(sdf_prev, sdf_next)]
+     
+     return alpha, positions, dists

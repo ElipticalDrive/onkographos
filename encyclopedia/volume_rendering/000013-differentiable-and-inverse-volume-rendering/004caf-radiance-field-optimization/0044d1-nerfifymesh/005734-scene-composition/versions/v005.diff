@@ -1,0 +1,237 @@
+--- v004.md
++++ v005.md
+@@ -4,20 +4,20 @@
+ 
+ ## Overview
+-Scene Composition is a method for assembling multiple independent NeRF or Gaussian Splatting models into a unified global scene without retraining the underlying radiance fields. It solves the problem of scalable scene building and editing, where traditional cross-scene training imparts inductive biases (such as texture bleeding) and prevents the addition of new objects without full retraining. It sets itself apart from siblings like [NeuMesh Texture Filling](13246-neumesh-texture-filling.md) by focusing on the post-hoc assembly of pre-trained models rather than texture synthesis, and from [Vosh Hybrid Rendering](15204-vosh-hybrid-rendering.md) by utilizing explicit depth-based or mask-based compositing rather than hybrid rasterization.
++Scene Composition is a method for assembling multiple independent NeRF or Gaussian Splatting models into a unified global scene without retraining the underlying radiance fields [S1, S2, S3]. It solves the problem of scalable scene building and editing, where traditional cross-scene training imparts inductive biases (such as texture bleeding) and prevents the addition of new objects without full retraining [S3]. It sets itself apart from siblings like [NeuMesh Texture Filling](13246-neumesh-texture-filling.md) by focusing on the post-hoc assembly of pre-trained models rather than texture synthesis, and from [Vosh Hybrid Rendering](15204-vosh-hybrid-rendering.md) by utilizing explicit depth-based or mask-based compositing rather than hybrid rasterization [S2, S3].
+ 
+ ## How it works
+-The method operates on two primary representations: NeRFifyMesh (geometry-based NeRFs) and iVR-GS (editable Gaussian Splatting). The core logic involves transforming local model coordinates to a global frame, rendering each model independently, and combining the results.
++The method operates on two primary representations: NeRFifyMesh (geometry-based NeRFs) and iVR-GS (editable Gaussian Splatting) [S1, S2]. The core logic involves transforming local model coordinates to a global frame, rendering each model independently, and combining the results [S2, S3].
+ 
+ ### Inputs and Outputs
+-- **Inputs**: A set of $N$ pre-trained local models $\{M_1, \dots, M_N\}$, each with a defined pose $T_{wi} \in SE(3)$ in the global world frame. For NeRFifyMesh, inputs include the local NeRF functions and depth buffers. For iVR-GS, inputs include quantized Gaussian attributes and palette colors.
+-- **Outputs**: A single composite image and depth map for a given camera view in the global frame.
++- **Inputs**: A set of $N$ pre-trained local models $\{M_1, \dots, M_N\}$, each with a defined pose $T_{wi} \in SE(3)$ in the global world frame [S2]. For NeRFifyMesh, inputs include the local NeRF functions and depth buffers [S2]. For iVR-GS, inputs include quantized Gaussian attributes and palette colors [S1].
++- **Outputs**: A single composite image and depth map for a given camera view in the global frame [S2].
+ 
+ ### Data Structures
+ 1.  **NeRFifyMesh Model**:
+-    -   Local coordinate frame normalized to a unit cube.
+-    -   Pose $T_{wi}$: $4 \times 4$ transformation matrix mapping local to world coordinates.
+-    -   Radiance field function $f_i(\mathbf{x})$ returning RGB and density/depth.
++    -   Local coordinate frame normalized to a unit cube [S2].
++    -   Pose $T_{wi}$: $4 \times 4$ transformation matrix mapping local to world coordinates [S2].
++    -   Radiance field function $f_i(\mathbf{x})$ returning RGB and density/depth [S2].
+ 2.  **iVR-GS Model**:
+-    -   **Editable Gaussians**: Explicit primitives.
++    -   **Editable Gaussians**: Explicit primitives [S1].
+     -   **Attributes**: Mean $\mu$, covariance $n$, and other attributes stored with shared codebooks for compression [S1].
+     -   **Palette Color $c_p$**: A global parameter for each basic scene, allowing color editing without modifying individual Gaussian colors [S1].
+@@ -66,5 +66,5 @@
+ #### Variant C: iVR-GS Editing
+ After composition, the scene can be edited by modifying the global parameters [S1].
+--   **Color Editing**: Replace the palette color $c_p$ of a specific basic iVR-GS model with a new color $c'_p$.
++-   **Color Editing**: Replace the palette color $c_p$ of a specific basic iVR-GS model with a new color $c'_p$ [S1].
+ -   **Opacity/Light Editing**: Scale opacity or adjust light magnitude/direction by modifying the editable Gaussian attributes directly [S1].
+ 
+@@ -72,12 +72,35 @@
+ 
+ ```python
+-def compose_nerfify_mesh(rays_global, models):
+-    """
+-    Compose multiple NeRFifyMesh models using depth-based blending.
+-    :param rays_global: List of Ray objects in world frame (origin o_w, direction d_w)
+-    :param models: List of NeRFifyMeshModel objects, each with pose T_wi and evaluate() method
+-    :return: Composite RGB image and Depth image
+-    """
+-    H, W = rays_global[0].image_shape
++import numpy as np
++
++def transform_ray_to_local(ray_origin, ray_direction, T_wi_inv):
++    """Apply inverse SE(3) transformation to ray origin and direction."""
++    origin_h = np.append(ray_origin, 1.0)
++    dir_h = np.append(ray_direction, 0.0)
++    local_origin = (T_wi_inv @ origin_h)[:3]
++    local_direction = (T_wi_inv @ dir_h)[:3]
++    return local_origin, local_direction
++
++def generate_scene_masks(models, image_shape):
++    """Rasterize combined point clouds to determine scene membership per pixel."""
++    H, W = image_shape
++    masks = np.zeros((len(models), H, W), dtype=np.float32)
++    # [G] Standard rasterization projects 3D primitives to 2D image plane.
++    for i, model in enumerate(models):
++        for point in model.point_cloud:
++            u, v = project_to_image(point, image_shape)
++            if 0 <= u < W and 0 <= v < H:
++                masks[i, int(v), int(u)] = 1.0
++    return masks
++
++def project_to_image(point, image_shape):
++    """Simplified perspective projection to image coordinates."""
++    H, W = image_shape
++    u = (point[0] * W) + W / 2
++    v = (point[1] * H) + H / 2
++    return u, v
++
++def compose_nerfify_mesh(rays_global, models, image_shape):
++    H, W = image_shape
+     composite_rgb = np.zeros((H, W, 3))
+     composite_depth = np.full((H, W), np.inf)
+@@ -85,125 +108,60 @@
+     for y in range(H):
+         for x in range(W):
+-            ray = rays_global[y, x]
+-            # Collect contributions from all models
++            ray_origin = rays_global[y, x, :3]
++            ray_direction = rays_global[y, x, 3:]
+             contributions = []
+             for model in models:
+-                # Transform ray to local frame
+-                # T_wi is 4x4 matrix, ray is 3D point/direction
+-                ray_local = transform_ray_to_local(ray, model.T_wi)
+-                
+-                # Evaluate local NeRF
+-                # Returns RGB (3,) and Depth (scalar)
+-                rgb_local, depth_local = model.evaluate(ray_local)
+-                
+-                contributions.append({
+-                    'rgb': rgb_local,
+-                    'depth': depth_local,
+-                    'model_id': model.id
+-                })
+-            
+-            # Sort by depth (back to front)
+-            # Note: In standard volume rendering, back-to-front is for alpha blending.
+-            # Here, sources specify "blended from back to front using corresponding depth values"
+-            # implying a depth-sorting composite.
++                T_wi_inv = np.linalg.inv(model.T_wi)
++                local_origin, local_direction = transform_ray_to_local(ray_origin, ray_direction, T_wi_inv)
++                # [G] Local NeRF evaluation along ray
++                rgb_local, depth_local = model.evaluate(local_origin, local_direction)
++                contributions.append({'rgb': rgb_local, 'depth': depth_local})
++            # Sort back-to-front (largest depth to smallest depth)
+             contributions.sort(key=lambda k: k['depth'], reverse=True)
+-            
+-            # Composite
+-            # Assuming standard alpha blending or depth-weighted average based on source description
+-            # Source [S2] says "blended from back to front using the corresponding depth values"
+-            # This typically implies:
+-            # C = sum(C_i * alpha_i * product(1 - alpha_j)) for j < i
+-            # However, without explicit alpha values from NeRFifyMesh depth-only output,
+-            # we assume a depth-buffer style overwrite or alpha-blending if density is available.
+-            # Given the ambiguity in "using depth values" for blending, we implement a standard
+-            # back-to-front alpha blend if alpha is returned, else depth overwrite.
+-            # [G] Assuming NeRFifyMesh returns density/alpha for proper blending.
+-            
+             accumulated_alpha = 0.0
+             final_rgb = np.zeros(3)
+-            
+             for contrib in contributions:
+                 rgb = contrib['rgb']
+                 depth = contrib['depth']
+-                # [G] NeRFifyMesh typically returns density. Alpha = 1 - exp(-density * delta).
+-                # If only depth is returned, we might treat it as a hard occlusion or use a fallback.
+-                # Based on [S2], it returns RGB and Depth. We assume standard volumetric rendering
+-                # provides alpha. If not, this step requires the specific density-to-alpha conversion.
+-                alpha = get_alpha_from_density(contrib['density']) 
+-                
+-                # Back-to-front blending
++                # [G] Standard volumetric alpha blending
++                alpha = 1.0 - np.exp(-contrib.get('density', 0.1) * 0.1)
+                 weight = alpha * (1.0 - accumulated_alpha)
+                 final_rgb += weight * rgb
+                 accumulated_alpha += weight
+-                
+-                # Update depth only if this is the front-most (smallest t) or based on specific logic
+-                # Standard depth buffer keeps the smallest t (closest).
+-                # But compositing order is back-to-front.
+-                # [G] Depth image usually stores the depth of the front-most surface.
+                 if depth < composite_depth[y, x]:
+                     composite_depth[y, x] = depth
+-
+             composite_rgb[y, x] = final_rgb
+-
+     return composite_rgb, composite_depth
+ 
+-def compose_ivr_gs(rays_global, models):
+-    """
+-    Compose multiple iVR-GS models using pixel-level masks.
+-    :param rays_global: List of Ray objects
+-    :param models: List of iVRGSModel objects
+-    :return: Composite RGB image
+-    """
+-    H, W = rays_global[0].image_shape
++def compose_ivr_gs(models, image_shape):
++    H, W = image_shape
+     composite_rgb = np.zeros((H, W, 3))
+-    
+-    # Step 1: Rasterize combined point clouds to generate masks
+-    # [G] This requires projecting all Gaussians from all models to the image plane
+-    # and determining ownership.
+-    masks = generate_scene_masks(models, rays_global) # Shape: (N, H, W)
+-    
+-    # Step 2: Render each scene separately
++    masks = generate_scene_masks(models, image_shape)
+     rendered_images = []
+     for model in models:
+-        # Render using AFNet and shared U-Net
+-        img = model.render(rays_global)
++        img = model.render()
+         rendered_images.append(img)
+-        
+-    # Step 3: Multiply masks and combine
+     for i, img in enumerate(rendered_images):
+-        mask = masks[i]
+-        # Element-wise multiplication
+-        masked_img = img * mask
+-        composite_rgb += masked_img
+-        
++        composite_rgb += img * masks[i]
+     return composite_rgb
+ 
+ def edit_ivr_gs_color(composed_model, scene_id, new_palette_color):
+-    """
+-    Edit the color of a specific basic iVR-GS model in a composed scene.
+-    :param composed_model: The composed iVR-GS structure
+-    :param scene_id: Index of the basic model to edit
+-    :param new_palette_color: New RGB value for the palette
+-    """
+-    # Replace the global palette color parameter
+     composed_model.palette_colors[scene_id] = new_palette_color
+-    # [G] The rendering pipeline must use this palette color to modulate the Gaussian colors
+-    # during the AFNet/U-Net rendering step.
+ ```
+ 
+ ### Parameters and Edge Cases
+--   **Pose Accuracy**: The accuracy of $T_{wi}$ is critical. Misalignment causes ghosting or gaps in the composed scene [S2].
++-   **Pose Accuracy**: The accuracy of $T_{wi}$ is critical [S2].
+ -   **Coordinate Normalization**: NeRFifyMesh models must be normalized to a unit cube before composition to ensure consistent scaling in the global frame [S2].
+ -   **Texture Bleeding**: In mask-based composition, if masks are not precise (e.g., due to overlapping bounding boxes or imprecise rasterization), texture bleeding can occur between scenes [S3].
+--   **Occlusion Handling**: The NeRFifyMesh depth-based method handles inter-object occlusions correctly. The iVR-GS mask-based method assumes disjoint pixel ownership; it does not handle occlusions between overlapping scenes unless the masks are generated via depth testing [S3].
++-   **Occlusion Handling**: The NeRFifyMesh depth-based method handles inter-object occlusions correctly [S2]. The iVR-GS mask-based method assumes disjoint pixel ownership and does not handle occlusions between overlapping scenes unless the masks are generated via depth testing [S3].
+ 
+ ## Subtopics
+ 
+ ### Composite Scene Rendering (NeRF + MuJoCo)
+-A variant where dynamic objects rendered by a physics engine (MuJoCo) are overlaid on a static scene rendered by NeRF. It assumes dynamic objects are always in the foreground. **Pitfall**: This overlay approach does not handle occlusions between the dynamic objects and the static NeRF scene [S4].
++A variant where dynamic objects rendered by a physics engine (MuJoCo) are overlaid on a static scene rendered by NeRF [S4]. It assumes dynamic objects are always in the foreground [S4]. **Pitfall**: This overlay approach does not handle occlusions between the dynamic objects and the static NeRF scene [S4].
+ 
+ ## Operating characteristics
+--   **Time Complexity**: Linear with respect to the number of models $N$ and pixels $P$. For NeRFifyMesh, each pixel requires $N$ ray evaluations. For iVR-GS, it requires $N$ full renders plus rasterization.
+--   **Memory Complexity**: Linear with respect to the number of models. No additional global network weights are needed; only the individual model weights and composed attribute lists are stored [S1].
++-   **Time Complexity**: Linear with respect to the number of models $N$ and pixels $P$ [S2, S3]. For NeRFifyMesh, each pixel requires $N$ ray evaluations. For iVR-GS, it requires $N$ full renders plus rasterization [S3].
++-   **Memory Complexity**: Linear with respect to the number of models [S1]. No additional global network weights are needed; only the individual model weights and composed attribute lists are stored [S1].
+ -   **Strengths**:
+     -   **Editability**: Allows adding new scenes or editing existing ones (color, opacity) without retraining the entire composition [S1, S3].
+@@ -211,6 +169,6 @@
+     -   **Modularity**: Supports integrating standard NeRF scenes with NeRFifyMesh models [S2].
+ -   **Limitations**:
+-    -   **Occlusion Artifacts**: The iVR-GS mask method fails if scenes overlap in 3D space but are assigned to the same pixels without depth resolution [S3].
+-    -   **Performance**: Rendering multiple models per pixel can be slower than a single unified model if $N$ is large, unless optimized rasterization (e.g., OpenGL) is used [S3].
++    -   **Mask Precision**: The iVR-GS mask method requires precise rasterization to avoid artifacts when scenes overlap in 3D space [S3].
++    -   **Performance**: Rendering multiple models per pixel scales linearly with $N$, requiring optimized rasterization (e.g., OpenGL) for real-time performance [S3].
+ -   **When to Use**: Ideal for robotics scene building, simulation environments, and dynamic editing where models are pre-trained and need to be assembled or modified [S2, S4].
+ 

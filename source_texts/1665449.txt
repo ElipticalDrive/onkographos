@@ -1,0 +1,126 @@
+Contribute to VEGAMETA/ofeliaengine development by creating an account on GitHub.
+
+Async compute in the render graph (ADR 0065) by VEGAMETA · Pull Request #92 · VEGAMETA/ofeliaengine · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+VEGAMETA
+commented
+Oct 1, 2026
+Copy link
+Copy Markdown
+Owner
+Done
+Async compute in the render graph (ADR 0065, step 1 of ADR 0011's next steps):
+PassBuilder::async_compute() / ComputePass::async_compute() mark a pass; it runs on the device's async compute queue when the graph's switch is on and the pass can (no attachments, only compute / transfer / indirect stages), otherwise on graphics. Same results either way.
+Scheduling (graph/schedule.rs): dependencies from the declared accesses (RAW/WAR/WAW, layout changes count as writes, exclusive resources serialize across queues); a topological order that prefers the ancestors of earlier async passes, so the work an async pass needs runs first and independent graphics work overlaps it. In the forward frame the depth prepass moves before the shadows and GTAO overlaps shadows + light tiles; forward.rs is unchanged.
+Segments + timeline semaphores: batches split where results cross queues; each signals its queue's timeline, waits for the other queue's batch it needs. The graph submits every segment except the last graphics one, which goes into the caller's command buffer as before: callers' submit code is unchanged (an empty wait batch holds back later batches; spec: a wait's second scope includes later commands in submission order). Compute segments always wait for the graphics work before them; the last graphics segment waits for all compute, so the caller's timeline/fence covers both queues. A frame that would touch an acquired swapchain image outside the caller's buffer falls back to one queue.
+Lifetimes of async resources extended over the overlap window (aliasing stays correct).
+Sharing: queue family ownership transfers (release/acquire, imports always) by default; concurrent sharing for transients as an option (AsyncSharing, ENGINE_ASYNC_SHARING). Barriers on the compute queue use only compute-queue stages.
+Timing: per-pass timestamps on both queues (PassTime::queue), a Tracy context for the compute queue, RenderGraph::gpu_frame_time() (frame end to end); GraphStats counts async passes, graph submissions, ownership transfers.
+Switch: RenderGraph::set_async_compute, default async_compute_default: ENGINE_ASYNC_COMPUTE=1|0, else on for NVIDIA, off for AMD/others; always off without a compute-only queue family.
+Marked async: GTAO (3 passes, ao.rs) and the environment rebuild (environment.rs). Light tiles and exposure measured slower → left on graphics.
+scene_bench: --async-compute on|off, GPU frame end to end and CPU execute columns.
+Perf gate: new sponza_ao scene and (gpu frame) rows (baselines: only the new rows added, existing values kept).
+Tests: scheduling unit tests (order, segments, windows, both sharing modes, swapchain fallback, memory reuse); tests/async_compute.rs (transients + imported texture/buffer crossing queues, 2 slots, single vs concurrent vs exclusive: identical bytes, sync validation 0 errors); graph_async_zero_alloc.rs (0 allocations over 100 async frames, submitted); golden async_compute_renders_the_same_bytes_as_one_queue.
+Docs: ADR 0065, docs/research/async-compute.md, dev guide rendering.md §15, perf history row, ADR 0011 pointer.
+Numbers
+ref-1, release, VK_LOADER_LAYERS_DISABLE=~implicit~, GPU frame end to end, alternating runs.
+scene_bench Sponza 1080p --ao high --sky --post --lights 64:
+GPU
+off
+on (exclusive, default)
+on (concurrent)
+RTX 4060 Ti
+1,253–1,254 µs
+1,193–1,197 µs (−4.6 %)
+1,195–1,198 µs
+Radeon iGPU
+29,198–29,345 µs
+29,272 µs (+0.3 %)
+29,393 µs (+0.2 %)
+RTX: shadow pass 162–176 → 207–215 µs while overlapped (sharing the GPU), frame shorter. Radeon (2 CUs): queues time-slice, shadow stretches 2.3 → 14.3 ms, no gain → off by default on AMD.
+Other candidates (RTX, async on): light tiles async 1,205, exposure async 1,200 vs AO alone 1,197 (worse/no gain); environment rebuild every frame without AO 882 → 851 µs (−3.5 %).
+Perf gate (3 × 200 frames): sponza_ao RTX 1,178 → 1,134 µs; Radeon (forced on) 27,197 → 27,015 µs (noise). Existing scenes identical to main (RTX procedural 457.6–458.2 vs 457.9–458.0, Sponza 713.2–713.5 vs 713.3–714.7; Radeon within its ±1–2 % drift, final check run −0.4 % vs baseline). check.ps1 -Perf: no pass slower on either GPU.
+CPU FrameGraph::execute (forward frame with AO, RTX): 62–67 µs off → 98–105 µs on (scheduling +3–4, three more command buffers +11–15, four batch submissions 28–30 µs).
+Golden images identical (FLIP 0) on both GPUs; 0 heap allocations per frame (single and async paths).
+Decisions
+ADR 0065: opt-in per pass, scheduled by the graph, graph submits its own segments, exclusive sharing by default, on by default for NVIDIA only.
+Per-subresource barriers (ADR 0011 step 3): not needed for this overlap → deferred.
+Not done
+Overlap across frames (frame N post-processing beside frame N+1 shadows), HiZ/culling in the two-phase occlusion path beside shadows.
+Breadcrumbs mark graphics passes only (a hang in async work shows as the graphics pass waiting for it).
+Intel GPUs unmeasured (default off).
+Next
+Re-measure defaults on new GPUs/drivers with scene_bench --async-compute on|off.
+VK_KHR_maintenance9 (buffers keep contents across families without transfers).
+Questions for the team
+The NVIDIA default trades ~35–40 µs of render-thread CPU per frame (frames with async passes) for ~60 µs of GPU frame time. Fine for GPU-bound frames; OK as the default, or should it stay opt-in?
+AMD stays off: the only AMD device we have is a 2-CU iGPU. Worth measuring a discrete RDNA card before deciding for AMD in general?
+Verification
+tools/check.ps1 -Gpu -Perf green (rustfmt, clippy, test, tracy, docs, gpu on RTX + Radeon, slang, perf on both GPUs), with ENGINE_TEST_ASSETS pointing at this worktree's own fetched test-assets (the main checkout's copy was empty at the time).
+Sync validation catches cross-queue mistakes: with the semaphore waits removed on purpose, the golden AO test reported READ_AFTER_WRITE hazards (then restored).
+No new dependencies; LF endings checked.
+🤖 Generated with Claude Code
+https://claude.ai/code/session_01QCm42AkZvxQc99y65ET4PR
+VEGAMETA
+and others
+added 3 commits
+October 1, 2026 08:07
+Async compute in the render graph (ADR 0065)
+…
+d3e8ab0
+```
+Passes marked `.async_compute()` run on the device's async compute queue: the graph
+schedules them as early as their inputs allow (a topological order preferring the
+ancestors of earlier async passes), splits the frame into segments joined by timeline
+semaphores, submits every segment but the caller's command buffer itself, extends the
+lifetimes of their resources over the overlap, and moves resources between queue
+families with ownership transfers (or concurrent sharing for transients). Per-pass GPU
+times on both queues and the frame's GPU time end to end.
+
+Ambient occlusion and the environment rebuild are marked async. On by default on NVIDIA
+(Sponza 1080p with AO: 1.25 -> 1.19 ms on the RTX 4060 Ti), off on AMD (no gain on the
+2-CU iGPU) and elsewhere; ENGINE_ASYNC_COMPUTE overrides. Golden images unchanged;
+synchronization validation clean on both GPUs; zero allocations per frame. The perf
+gate gets a sponza_ao scene and (gpu frame) rows.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01QCm42AkZvxQc99y65ET4PR
+```
+Merge origin/main into async compute
+f5571a2
+Merge remote-tracking branch 'origin/main' into feat/async-compute
+afabd37
+VEGAMETA
+commented
+Oct 1, 2026
+Copy link
+Copy Markdown
+Owner
+Author
+Coordinator: merged main (physics), check.ps1 -Gpu -Perf green. Answers: (1) keep async compute on by default for NVIDIA — only frames with async passes pay the ~35–40 µs of render-thread CPU, and they save ~60 µs GPU; revisit once the runtime loop has a measured CPU budget; (2) AMD stays off until a discrete RDNA card is measured (none on ref-1).
+Hide details
+View details
+VEGAMETA
+merged commit 24eb10b
+into
+main
+Oct 1, 2026
+1 check passed
+Uh oh!
+There was an error while loading. Please reload this page.
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+1 participant
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

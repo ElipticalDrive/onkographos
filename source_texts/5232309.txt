@@ -1,0 +1,3354 @@
+Preprint
+E NTRO PACK : FAST AND ACCURATE E NTROPY-C ODED
+W EIGHT C OMPRESSION AT A RBITRARY B ITRATES
+Hong Zhang
+Zhongjie Duan
+Yingda Chen
+{hongzhang99,duanzhongjie.dzj,yingda.chen}@alibaba-inc.com
+arXiv:2609.34185v2 [cs.LG] 1 Dec 2026
+A BSTRACT
+Weight compression helps large neural networks fit deployment memory budgets,
+but common fixed-width formats offer only coarse storage choices. Entropy coding supports finer rates, yet the achieved size depends on the quantized weight
+distribution and coding overhead. Exploiting this flexibility requires accurate rate
+selection and efficient weight reconstruction for inference. We present EntroPack,
+an entropy-coded weight compressor that supports arbitrary target bitrates without activation calibration or fine-tuning. It combines row-normalized E8 lattice
+quantization with a conditional probability model of lattice coordinates. Sampled
+storage estimates select the quantization resolution without repeated full-stream
+encoding. The final coordinates are entropy-coded in independently decodable
+tiles, enabling fast, fused symbol decoding and numerical weight reconstruction
+on the GPU. EntroPack supports floating-point and integer weight containers, such
+as BF16, FP16, FP8, and INT8, with storage bitrate controlled independently of
+numerical precision. Online decoding adds latency that grows with weight count,
+making the method well suited to compute-intensive workloads such as diffusion denoising and Transformer prefill. Experiments demonstrate fast encoding
+and modest inference overhead in these settings. When compressing the linearlayer weights of the image generator Z-Image-Turbo, EntroPack achieves substantially lower weight error and higher image fidelity relative to the BF16 reference
+than fixed-width formats at comparable storage rates, with modest denoising-step
+overhead. Targeting 4 bits per parameter, it achieves about 24% lower relative
+L2 weight error than NF4 while using less storage. Source code is available at
+https://github.com/modelscope/entropack.
+1
+I NTRODUCTION
+Weight storage constrains the deployment of large neural networks. Fixed-width formats, including
+INT8, FP8, and four-bit formats, provide established compute paths, but a deployment budget may
+lie between their available storage sizes (Dettmers et al., 2022; 2023; Micikevicius et al., 2022;
+Darvish Rouhani et al., 2023). Entropy coding allows finer choices by assigning shorter codes to
+frequent quantized values: adjusting quantization resolution changes both weight error and average
+storage. This approach is well established in weight compression (Han et al., 2016; Wiedemann
+et al., 2019), with recent methods supporting fractional rates without activation calibration (Chen
+et al., 2026; Domb et al., 2026).
+Using this flexibility introduces two challenges. First, a requested bitrate must be translated into
+a quantization resolution (Chen et al., 2026), even though the stored size also depends on the tensor’s symbol distribution and coding metadata. Repeatedly encoding full tensors during this search
+can make compression expensive. Second, inference requires the compressed symbols to be decoded and converted into numerical weights before matrix products. The stream layout and weight
+representation must support parallel reconstruction to limit added latency (Zhang et al., 2025a). A
+practical compressor needs inexpensive storage estimation and efficient weight recovery.
+In this paper, we present EntroPack, a calibration-free weight compressor that combines fine-grained
+bitrate control with efficient GPU reconstruction. After row normalization, it quantizes blocks of
+eight weights onto the E8 lattice and represents the resulting points as invertible integer fields (Conway & Sloane, 1982). A conditional probability model captures distribution differences between
+1
+network weight rel. L2 error (%, log scale)
+Preprint
+10.0
+1.0
+0.1
+EntroPack (ours, continuous)
+NF4 (bitsandbytes)
+FP4 (bitsandbytes)
+NVFP4 (torchao)
+MXFP4 (torchao)
+INT8 (torchao)
+FP8 (torchao)
+INT8 convrot (comfy-kitchen)
+FP8 (comfy-kitchen)
+HyperQuant at 4 bpp
+SDNQ at 4 bpp
+HRTN at 4 bpp
+3
+4
+5
+6
+7
+8
+stored bitrate of quantized layers (bpp)
+9
+10
+Figure 1: Storage and reconstruction error of compressed linear weights in Z-Image-Turbo.
+the lattice’s integer and half-integer cosets. Using this model and coding metadata, EntroPack estimates storage from sampled rows and searches for a quantization scale matching the requested
+bitrate, avoiding repeated full-stream encoding. After scale selection, we apply row-scale fitting and
+optional per-row rate–distortion refinement to further improve weight reconstruction.
+EntroPack then encodes the fields with range asymmetric numeral systems (rANS) in independently
+decodable tiles. This layout permits parallel decoding across tiles while preserving the field order
+required by the conditional model. The arithmetic inverse of the field representation allows symbol
+decoding, lattice reconstruction, and row rescaling to be fused on the GPU, without an intermediate symbol tensor or reconstruction codebook. The decoder outputs weights for matrix products in
+floating-point or integer formats, including FP8 and INT8 for low-precision computation. Online
+decoding adds latency that grows with weight count, making EntroPack well suited to computeintensive workloads such as diffusion denoising and Transformer prefill. We evaluate weight reconstruction, inference quality, and runtime after compressing linear weights of the image generator
+Z-Image-Turbo, the audio-video generator MiniMax-H3, and the language model Qwen3.8-27B.
+EntroPack supports continuously adjustable target bitrates, and Figure 1 shows that it reconstructs
+Z-Image-Turbo’s linear weights with lower error than the tested fixed-width formats at comparable
+storage. Our contributions are as follows:
+• Fine-grained rate control. EntroPack selects lattice quantization resolution from sampled storage estimates specific to each tensor. This provides user-specified weight bitrates
+without activation calibration or repeated full-stream encoding during rate selection.
+• Compact coding and GPU reconstruction. Coset-conditioned coordinate coding and independent rANS tiles allow symbol decoding, arithmetic reconstruction, and row rescaling
+to be fused on the GPU. The representation requires neither an intermediate symbol tensor
+nor a reconstruction codebook and supports floating-point and integer outputs.
+• Compression quality and runtime. EntroPack achieves lower weight error than tested
+fixed-width formats at comparable storage and faster conversion than tested entropy-coded
+methods. For Z-Image-Turbo’s linear weights at a 4 bpp target, conversion takes 1.12 s and
+reconstruction adds 7.8% to denoising-step time relative to the uncompressed model.
+2
+R ELATED WORK
+Entropy-coded quantization. Entropy-constrained quantization jointly considers coding rate and
+distortion (Chou et al., 1989; Gray & Neuhoff, 1998). In weight compression, Deep Compression
+2
+Preprint
+applies Huffman coding to quantized weights (Han et al., 2016), while DeepCABAC uses contextadaptive arithmetic coding with rate–distortion optimization (Wiedemann et al., 2019). More recently, EntQuant reduces weight entropy before coding with asymmetric numeral systems (Putzky
+et al., 2026), and NeuZip combines exponent coding with a precision-reduction option (Hao et al.,
+2024). For rate control, HRTN selects scalar quantization scales using Huffman code length (Chen
+et al., 2026). HyperQuant combines rotated lattices, algebraic constraint removal, and Rice coding
+with a precomputed relationship between rate and signal-to-noise ratio (Domb et al., 2026).
+Structured weight quantization. Weight quantizers differ in both their use of calibration data and
+their representation of weights. GPTQ and AWQ use activation information for low-bit quantization
+(Frantar et al., 2022; Lin et al., 2024). In terms of representation, NF4 provides a nonuniform fourbit scalar format (Dettmers et al., 2023). Beyond scalar formats, QuIP and QuIP# combine weight
+transformations with structured quantization. QuIP# uses a shared E8 -based codebook to quantize
+blocks of eight weights jointly (Chee et al., 2023; Tseng et al., 2024a). Other structured representations include additive codebooks, grouped and Leech lattices, and trellis quantization (Egiazarian
+et al., 2024; Zhang et al., 2025b; van der Ouderaa et al., 2026; Tseng et al., 2024b).
+Deployment and GPU compression. Deployment-oriented systems such as SDNQ, Quanto, and
+GGUF provide quantized storage and execution paths (Disty0, 2026; Corvoysier & Hugging Face
+contributors, 2026; ggml contributors, 2023). At the storage level, lossless weight compressors
+exploit redundancy in numerical representations to reduce storage without altering weight values
+(Zhang et al., 2025a; Hershcovitch et al., 2025; Tan et al., 2026). For lossy compression, ZFP and
+cuSZp address precision- or error-controlled compression of numerical arrays (Lindstrom, 2014;
+Huang et al., 2023). For parallel entropy coding, DietGPU provides GPU rANS primitives for symbol encoding and decoding (Johnson, 2022), based on asymmetric numeral systems (Duda, 2013).
+3
+M ETHOD
+3.1
+O BJECTIVE AND PIPELINE
+Let W ∈ RR×C be a weight matrix with N = RC elements stored in numerical data type (dtype) τ ,
+where C is divisible by eight. EntroPack produces a compressed representation C and reconstructs
+Ŵ in the same dtype. We measure relative reconstruction error and stored rate as
+v
+u PR PC
+u r=1 j=1 (Ŵrj − Wrj )2
+8Bstored (C)
+,
+Rstored (C) =
+Erel (W, Ŵ ) = t
+,
+(1)
+PR PC
+2
+N
+r=1
+j=1 Wrj
+where Bstored is the actual stored size in bytes. For a requested rate Rtgt in bpp, the goal is to
+minimize reconstruction error while keeping the stored rate close to the request. The dtype specifies
+numerical values independently of compressed bit width.
+Figure 2 shows the compression and reconstruction pipeline. Encoding starts by selecting a quantization scale on a sample of rows. For each candidate scale, we map normalized weights to lattice
+points and represent these points as integer fields, whose statistics determine an estimated storage
+cost. At the selected scale, we quantize the full tensor and fit one reconstruction scale per row.
+Optional rate–distortion optimization (RDO) refines the per-row quantization before the final fields
+are rANS-encoded into independent tiles. The resulting compressed representation contains the tile
+payloads and the information needed to decode them.
+The decoding path reverses these operations: rANS decoding recovers the fields, the algebraic inverse reconstructs lattice points, and row rescaling and dtype conversion produce numerical weights.
+3.2
+ROW- NORMALIZED LATTICE REPRESENTATION
+Normalization and nearest points. We normalize row magnitudes so that a common scale can
+control quantization resolution across rows. The E8 lattice combines the geometric efficiency of
+vector quantization with a structured nearest-point algorithm (Conway & Sloane, 1999). We convert
+W to FP32, denoted by x, and compute the root-mean-square (RMS) magnitude of each row, µr =
+3
+Preprint
+(a) Encoding
+Weights W in dtype τ
+Row
+normalization
+Target Rtgt
+Sampled target-rate search
+E8 quantization
++ integer fields
+Sample
+rows
+Conditional model
++ size estimate
+Geometric
+scale update
+next candidate s
+X
+selected scale s and table precision b
+Full-tensor
+E8 quantization
++ integer fields
+Row-scale fit
+least-squares σ
+Per-row RDO
+(optional)
+Final frequency tables
++ tiled rANS encoding
+Compressed
+weights
+
+Full-tensor quantization and refinement before entropy encoding
+(b) Decoding
+Fused GPU decoding and reconstruction
+(c, z, m)
+Compressed
+weights
+
+rANS
+decoding
+Lattice-point
+reconstruction
+p
+Row rescaling
++ dtype cast
+Ŵ
+Figure 2: EntroPack encoding and decoding. (a) Sampled scale selection precedes full-tensor quantization, row-scale fitting, optional RDO, and tiled rANS encoding. (b) Symbol decoding, lattice
+reconstruction, row rescaling, and dtype conversion are fused on the GPU.
+max(
+q
+C −1
+2
+j xrj , η), with η
+P
+= 10−12 . We divide row r by µr and partition it into vectors
+Xv ∈ R8 . A shared quantization scale s > 0 determines their lattice points:
+pv (s) = nearestE8 (Xv /s).
+(2)
+For a block in row r, the corresponding weight approximation is sµr pv (s). Thus s controls quantization in normalized coordinates, while µr restores the row’s original magnitude.
+P
+Write D8 = {z ∈ Z8 : i zi ≡ 0 (mod 2)}, so that E8 = D8 ∪ (D8 + 21 1). The nearest point
+in each coset is obtained by coordinate rounding followed, when needed, by a parity
+P correction
+(Conway & Sloane, 1982). For Y = Xv /s, let f = round(Y ), d = Y − f , π = ( i fi ) mod 2,
+and j ⋆ = arg maxj |dj |. With ej denoting the jth coordinate basis vector,
+nearestD8 (Y ) = f + π sign(dj ⋆ )ej ⋆ .
+(3)
+We compare this candidate with nearestD8 (Y − 21 1) + 12 1 and select the closer one. Coordinate ties
+round to the nearest even integer. Parity correction breaks equal-residual ties by the first coordinate
+and uses sign(0) = +1. These conventions fix the point recovered during decoding.
+An invertible field representation. Each pv lies in one of the two cosets. Let c ∈ {0, 1} identify
+that coset and write z = pv − 2c 1 ∈ D8 . The eighth integer coordinate satisfies a parity constraint
+determined by the first seven. Define
+P7
+m = (z8 − π)/2.
+(4)
+π = ( i=1 zi ) mod 2,
+The point is represented by (c, z1 , . . . , z7 , m) and recovered as
+pv = (z1 , . . . , z7 , 2m + π) + 2c 1.
+(5)
+The fields uniquely identify each point and permit arithmetic recovery. In EntroPack, this representation supplies the symbols for the conditional entropy model described next.
+3.3
+C OSET- CONDITIONED PROBABILITY MODEL
+The coordinate fields can have different distributions in the two cosets. We capture this dependence
+by conditioning their probabilities on the coset. Let a = (z1 , . . . , z7 , m) denote the eight coordinate
+4
+Preprint
+fields, and let θ collect the distribution parameters. We model the coset and coordinates as
+qθ (c, a) = qθ (c)
+8
+Y
+qθ (ai | c),
+(6)
+i=1
+using seventeen categorical distributions: one for the coset and two for each coordinate field. For any
+given set of quantized vectors, we estimate these distributions from the corresponding field counts.
+The pooled alternative codes the coset and each coordinate field independently. With exact empirical
+probabilities, conditioning reduces its ideal coding cost by
+P
+P
+P
+[H(c) + i H(ai )] − [H(c) + i H(ai | c)] = i I(ai ; c),
+(7)
+where H denotes entropy and I mutual information, both in bits. The model captures dependence
+between each coordinate field and the coset, while treating the coordinates as conditionally independent. The net stored-rate gain also depends on frequency quantization and table storage.
+We represent probabilities by normalizing counts to integer frequencies summing to 2b , where b is
+the probability-table precision in bits. Every observed symbol receives a positive frequency. Let
+nt,z (s) be the count of symbol z in distribution t at quantization scale s, and let ft,z (s) be its
+normalized frequency. The probability is ft,z (s)/2b , giving the modeled code length in bits
+X X
+
+CCE (s, b) =
+nt,z (s) b − log2 ft,z (s) .
+(8)
+t
+z:nt,z >0
+This quantity is evaluated from symbol counts and provides the coding-cost term for scale selection.
+3.4
+TARGET- RATE SCALE SELECTION
+Scale–rate relationship. The scale s changes both the lattice resolution and the distribution of
+coded fields. Under a smooth continuous-source approximation and sufficiently fine quantization,
+the ideal rate of an eight-dimensional scaled lattice is
+Rideal (s) ≈ h(X)/8 − log2 s − (log2 vΛ )/8.
+(9)
+Here h(X) is the source differential entropy in bits and vΛ the lattice cell volume, with vE8 = 1
+(Gray & Neuhoff, 1998). This motivates geometric scale search.
+Stored-size estimate. Stored size includes coded symbols and the metadata needed for reconstruction. We estimate it from candidate field counts and the planned tile layout, without producing
+a codestream. The model cost CCE estimates the symbol cost, but some of this information remains
+in the coder’s final states rather than in emitted payload words. We estimate the payload after this
+correction, then add the stored states and other metadata. In the tiled rANS format (§3.6), each
+independently decodable tile uses J coder states and 16-bit payload words. For ntile tiles,
+b payload = 16⌈max(0, CCE − 16Jntile )/16⌉.
+L
+(10)
+The subtraction approximates information retained in those states, and the remainder is rounded to
+whole payload words. Adding auxiliary storage gives
+b=L
+b payload + Lrestart + Ltables + Lscales + L
+b other ,
+L
+b = L/8.
+b
+B
+(11)
+Here Lrestart covers the final states and payload offsets needed to start decoding each tile. The
+remaining terms account for probability tables, row scales, and other metadata.
+Sampled rate evaluation. We reuse a fixed sample of complete rows across candidate scales. At
+each (s, b), we quantize the sample, obtain CCE (s, b) from field counts, and apply the stored-size
+bsub (s, b), scale selection seeks
+estimate above. For Nsub sampled weights and estimated size B
+bsub (s, b) = 8B
+bsub (s, b)/Nsub ≈ Rtgt .
+R
+(12)
+This avoids encoding full streams for candidate scales. Appendix C.1 specifies the sampling settings.
+5
+Preprint
+Geometric
+search. At a fixed probability precision b, we evaluate the geometric midpoint s =
+√
+lo hi of a scale bracket. When the estimated rate exceeds the target, we replace lo by s. Otherwise, we replace hi by s. After a fixed number of iterations, we use the geometric midpoint of the
+remaining bracket to quantize the full tensor. If its field alphabets exceed the capacity of the probability representation, we increase b and repeat the search, coarsening s if the maximum supported
+precision is reached. Algorithm 1 summarizes scale selection and full-tensor quantization. B lists
+probability precisions in ascending order and Is is the number of scale-search steps.
+Algorithm 1 Target-rate scale selection and full-tensor quantization.
+Require: Tensor W , target Rtgt , precisions B, search steps Is
+1: Normalize rows to obtain X and fix a row sample S of Nsub weights
+2: for b ∈ B in ascending order do
+3:
+Initialize the scale bracket (lo, hi)
+4:
+for i = 1,√. . . , Is do
+5:
+s ← lo hi
+6:
+QuantizeP
+XS /s and obtain field countsnt,z and b-bit frequencies ft,z
+7:
+CCE ← t,z:nt,z >0 nt,z b − log2 ft,z
+bsub (s, b) from CCE and format overheads
+8:
+Estimate stored bytes B
+bsub ← 8B
+bsub (s, b)/Nsub
+9:
+R
+bsub > Rtgt and hi ← s otherwise
+10:
+Set lo ← s if R
+11:
+end for √
+12:
+Set s ← lo hi and quantize all blocks to form their fields
+13:
+Stop the precision search when the full-tensor alphabets fit 2b
+14: end for
+15: return s, b, lattice points {pv }, and fields {(cv , av )}
+3.5
+ROW- SCALE REFIT AND RATE – DISTORTION OPTIMIZATION
+Row-scale refit. The search scale s determines which lattice points are selected. Once those points
+are fixed, a separate reconstruction scale can reduce row error without changing their coded fields.
+Writing prj for the lattice coordinates of row r, we fit this scale by least squares:
+!
+
+P
+
+P 2
+j xrj prj
+max η, P
+,
+j prj > 0,
+2
+(13)
+σr =
+p
+j rj
+
+
+sµr ,
+otherwise.
+P
+For nonzero lattice rows, this minimizes j (xrj − σr prj )2 over scales at least η. The fitted σr replaces sµr , restoring the row’s numerical scale without changing its coded symbols or scale storage.
+Per-row rate–distortion refinement. Rows can have different rate–distortion trade-offs even after
+normalization. RDO compares several quantization resolutions per row and allocates them under a
+common storage budget. It alternates between selecting row candidates under a fixed probability
+model and updating that model from the selected fields. Each row’s K candidates use scales ρk s,
+with ratios in the empirically chosen range [0.70, 1.45]. Starting from ρ = 1, we add candidates by
+bisecting the widest remaining interval in log scale, so candidate sets are nested as K increases.
+Each candidate is quantized at ρk s and refit using equation 13. Let Dr,k be its sum of squared
+reconstruction errors on row r. All rows initially use the baseline at scale s. To compare candidates
+under a shared coding model, we estimate conditional probabilities from the current row selections,
+adding 21 to each symbol count before normalization over the coordinate ranges spanned by all
+(k) (k)
+candidates. Writing (cv , av ) for the fields of candidate k, its estimated code length on row r is
+Rr,k =
+Xh
+− log2 qθ (c(k)
+v )−
+v∈r
+8
+X
+j=1
+6
+i
+(k)
+log2 qθ (av,j | c(k)
+v ) .
+(14)
+Preprint
+bmix be the
+We use the baseline’s estimated stored size, B bytes, as the allocation target. Let B
+estimated stored bytes for current row selections k(r). The next code-length budget is
+X
+
+bmix .
+Rbudget =
+Rr,k(r) + 8 B − B
+(15)
+r
+The correction converts the current storage surplus or deficit into bits: an oversized mixture reduces
+the next code-length budget, while spare storage increases it.
+For a rate penalty λ ≥ 0, each row selects
+
+
+κλ (r) = arg min Dr,k + λRr,k .
+k
+(16)
+We search for λ to keep the modeled code length within Rbudget , then update probabilities from the
+selected fields. This allocation–update procedure runs for T sweeps. Further details are given in
+Appendix C.2.
+3.6
+RANS ENCODING AND THE STORED REPRESENTATION
+After scale selection, refitting, and any RDO refinement, the quantized fields and reconstruction
+scales are fixed. We encode these fields with rANS to form the codestream in Figure 2.
+Frequency tables and tiles. We recount the final full-tensor fields and construct seventeen shared
+integer frequency tables using the model in §3.3. Each coordinate table stores a minimum-value
+offset for zero-based symbol indices. For parallel decoding, we partition the fields into independent
+tiles of V lattice vectors, each containing 9V symbols, and use J = 32 interleaved rANS states per
+tile. This layout assigns one tile to a GPU warp and one state to each lane.
+Encoding the fields. For a symbol with integer frequency f and cumulative frequency F in a table
+totaling M = 2b , rANS updates the coder state ξ as follows (Duda, 2013)
+ξ ′ = M ⌊ξ/f ⌋ + (ξ mod f ) + F.
+(17)
+Before this update, renormalization emits payload words as needed to bound the state. Since decoding reverses the updates, we encode each vector’s coordinate fields in reverse order, then its coset.
+The decoder recovers the coset first to select the conditional coordinate tables.
+Stored representation. The emitted words form each tile’s payload. We concatenate these payloads and store their offsets and terminal rANS states for independent decoding. The compressed
+representation also contains the frequency tables, alphabet offsets, row reconstruction scales, and
+tensor layout. Their combined byte count gives the actual stored rate in equation 1. Larger tiles
+amortize the states and offsets over more weights but expose less decoding parallelism.
+3.7
+GPU DECODING AND WEIGHT RECONSTRUCTION
+Given the stored representation, the decoder follows the lower path of Figure 2. One GPU warp
+loads a tile’s terminal states and locates its payload using the stored offsets, with one state per
+lane. For a current state ξ ′ , it identifies the symbol whose cumulative-frequency interval contains
+u = ξ ′ mod M and inverts equation 17:
+ξ = f ⌊ξ ′ /M ⌋ + u − F.
+(18)
+Renormalization consumes payload words as required to restore the state. Each lane decodes a
+vector’s coset before its coordinate fields, using the coset to choose the conditional tables. Thus
+entropy decoding recovers the field tuple (c, z1 , . . . , z7 , m).
+The lane then applies the algebraic inverse in equation 5 to recover the lattice point and multiplies
+it by the stored row scale. Let σ̄r denote that scale read in FP32. Rounding and saturation to the
+requested dtype τ produce the reconstructed weight:
+Ŵrj = snapτ (σ̄r prj ).
+(19)
+These steps fuse symbol recovery, lattice reconstruction, and row rescaling without materializing an
+intermediate symbol tensor or consulting a reconstruction codebook. The field representation and
+entropy coder are shared across supported floating-point and integer output dtypes.
+7
+Preprint
+4
+E XPERIMENTS
+4.1
+E XPERIMENTAL SETUP
+We compress linear weights of the image generation model Z-Image-Turbo (Z-Image Team, 2025)
+and the language model Qwen3.8-27B (Qwen Team, 2026b). Diffusion models run in DiffSynthStudio (ModelScope Team, 2024).
+Evaluation and timing details are provided in Appendix A.1. In Appendix A.2, we extend our evaluation of EntroPack to Qwen-Image-2.1-Turbo (Qwen, 2026) for image generation, Muse-Glimmer30B (Abtahizadeh et al., 2026) and Qwen3.5-9B (Qwen Team, 2026a) for language modeling, and
+MiniMax-H3 (MiniMax, 2026) for joint audio and video generation. Appendix A.3 presents our
+main component ablation. We vary individual components of weight representation, rate search,
+and post-search refinement to measure their effects on achieved bitrate, reconstruction error, and
+encoding time. For scale search, we measure the speedup from GPU size estimation (A.4), compare
+predicted and actual rANS payload lengths (A.5), and vary the number of sampled rows to quantify
+the trade-off between encoding time and target-rate accuracy (A.6). We examine how much per-row
+refinement reduces error at a fixed storage budget (A.7), how tile size affects decoding throughput
+and metadata size (A.8), and how much decoding time kernel fusion saves (A.9). Appendix A.10
+measures the cost of weight reconstruction in diffusion and LLM inference and shows how fitting the
+MiniMax-H3 denoiser within a 24 GiB weight budget avoids CPU transfers. Appendix B explores
+FP8 and INT8 computation with compressed weights and layer-wise bitrate allocation.
+Metrics. We report stored rate, relative L2 weight error, task fidelity, model conversion time,
+peak GPU memory, and inference time. Stored rate in bpp is eight times the total stored bytes,
+including side information, divided by the total number of weight elements across the evaluated
+layers. Linear biases are excluded from the denominator. Network weight error follows equation 1,
+computed jointly over these weights and reported as a percentage. We evaluate Z-Image-Turbo on
+GenEval (Ghosh et al., 2023) and DPG-Bench (Hu et al., 2024) to measure how weight compression
+affects prompt following and visual quality. GenEval tests whether the requested objects appear
+in the specified numbers, colors, and positions, while DPG-Bench checks scene details, attributes,
+and relationships specified in longer prompts. We generate four images per prompt across the two
+benchmarks, for a total of 6,472 images per configuration. On these same images, we compute PSNR
+and SSIM against the corresponding uncompressed BF16 outputs and use PickScore (Kirstain et al.,
+2023) to estimate human preference. For the language model, we report perplexity on WikiText2 (Merity et al., 2017) and accuracy on MMLU (Hendrycks et al., 2021), GSM8K (Cobbe et al.,
+2021), HellaSwag (Zellers et al., 2019), and ARC-Challenge (Clark et al., 2018). We follow the
+official scoring guidelines for each benchmark.
+Baselines. We compare with NF4 and FP4 from bitsandbytes (bnb) (Dettmers et al., 2023), INT8,
+FP8, NVFP4, and MXFP4 from torchao (Or et al., 2025; Micikevicius et al., 2022; Darvish Rouhani
+et al., 2023; Alvarez et al., 2025), and INT8 with convolutional rotation and FP8 from comfykitchen (ck) (Comfy Org, 2025). We also evaluate the released HyperQuant, HRTN, and SDNQ
+implementations (Domb et al., 2026; Chen et al., 2026; Disty0, 2026). Weights that a format cannot
+represent remain at BF16 and contribute to its reported storage.
+4.2
+R ATE – DISTORTION AND TARGET- RATE ACCURACY
+Figure 1 plots the aggregate storage and reconstruction error of Z-Image-Turbo’s compressed linear
+weights. EntroPack consistently achieves lower weight error than the tested fixed-width formats at
+comparable storage rates. Baseline markers are measured at 4- and 8-bit quantization targets. Across
+the measured targets, achieved rate increases with the requested rate, while weight error decreases.
+The absolute relative targeting error, 100|Rstored /Rtgt − 1|, has a mean of 0.80% and a maximum
+of 2.13%. At its 4 bpp target, EntroPack stores 4.02 bpp with 7.18% weight error, compared with
+NF4’s 4.50 bpp and 9.41% error. Entropy-coded alternatives are closer: HyperQuant and HRTN
+achieve 7.31% and 7.38% error at 4.15 and 4.06 bpp, respectively.
+8
+Preprint
+Method
+Storage (bpp)
+rel. L2
+Time
+PSNR↑ SSIM↑ PickScore↑ GenEval↑ DPG-Bench↑
+Target↓ Actual↓ (%)↓
+Memory
+Encode (s)↓ Denoise (ms)↓ (GiB)↓
+BF16
+16
+16.00
+0.00
+99.00
+1.00
+22.74
+0.7667
+84.99
+0.00
+511.29
+21.42
+INT8 (torchao)
+FP8 (torchao)
+INT8 convrot (ck)
+FP8 (ck)
+EntroPack(Ours)
+EntroPack(Ours)
+EntroPack(Ours)
+8
+8
+8
+8
+8
+7
+6
+8.01
+8.01
+8.01
+8.00
+8.06
+7.07
+6.06
+1.08
+2.65
+0.97
+2.67
+0.54
+0.99
+1.89
+26.33
+22.24
+25.32
+19.65
+28.49
+26.39
+23.85
+0.91
+0.85
+0.90
+0.79
+0.93
+0.91
+0.87
+22.74
+22.75
+22.74
+22.75
+22.74
+22.74
+22.75
+0.7688
+0.7694
+0.7689
+0.7677
+0.7704
+0.7650
+0.7662
+85.05
+85.08
+85.14
+84.98
+84.95
+85.01
+84.75
+0.23
+0.16
+0.06
+0.05
+1.76
+1.36
+1.22
+560.57
+582.85
+465.90
+349.47
+561.04
+556.97
+553.72
+12.26
+12.24
+12.25
+12.24
+12.41
+11.21
+10.05
+NF4 (bnb)
+FP4 (bnb)
+NVFP4 (torchao)
+MXFP4 (torchao)
+HRTN
+HyperQuant
+SDNQ
+EntroPack(Ours)
+EntroPack(Ours)
+4
+4
+4
+4
+3.97
+3.87
+4
+4
+3
+4.50
+4.50
+4.50
+4.25
+4.02
+4.02
+4.50
+4.02
+3.02
+9.41
+12.73
+9.47
+12.02
+7.56
+8.02
+11.43
+7.18
+14.35
+17.07
+15.88
+17.16
+16.19
+18.01
+17.65
+16.10
+18.13
+15.24
+0.71
+0.68
+0.71
+0.68
+0.74
+0.73
+0.68
+0.74
+0.65
+22.67
+22.69
+22.70
+22.63
+22.69
+22.78
+22.68
+22.73
+22.66
+0.7603
+0.7625
+0.7648
+0.7539
+0.7723
+0.7686
+0.7689
+0.7671
+0.7548
+84.85
+85.04
+85.12
+84.41
+84.75
+85.15
+84.81
+85.11
+85.08
+0.10
+0.10
+0.56
+0.56
+33.23
+34.25
+0.24
+1.12
+1.12
+523.88
+525.52
+807.85
+804.38
+576.11
+1049.72
+529.64
+550.92
+548.38
+8.23
+8.23
+8.23
+7.97
+7.77
+7.72
+8.23
+7.69
+6.53
+Table 1: Weight compression and image quality for the Z-Image-Turbo denoiser, with inference time
+per step and peak memory for the full pipeline. For quality comparisons, we tune the HRTN and
+HyperQuant targets to match the actual storage rate of EntroPack at its 4 bpp setting. Best values
+are bold and second-best values are underlined.
+4.3
+D IFFUSION MODEL RESULTS
+Table 1 compares quantized versions of Z-Image-Turbo with the BF16 model. To compare methods
+at similar storage budgets, we group the 8-bit baselines with EntroPack targets of 6–8 bpp and the
+4-bit baselines with EntroPack targets of 3–4 bpp. Across all methods, GenEval, DPG-Bench, and
+PickScore remain close to their BF16 values. All three scores cluster more tightly around BF16 at
+the higher bitrates. For example, against a BF16 PickScore of 22.74, the higher-rate configurations
+span 22.74 to 22.75 and the lower-rate configurations span 22.63 to 22.78. By these measures, the
+higher-rate configurations produce images closer overall to the BF16 outputs.
+Differences between weight representations are clearer when we compare the weights and generated
+images directly with their BF16 counterparts. Among the higher-rate configurations, EntroPack at
+8.06 bpp gives the lowest relative L2 weight error (0.54%) and the highest image fidelity (28.49 dB
+PSNR and 0.93 SSIM). At 7.07 bpp, EntroPack still ranks second on both image metrics, reproducing the BF16 images more closely than any of the tested fixed-width eight-bit formats while using
+fewer bits per weight.
+At lower bitrates, the generated images deviate more from their BF16 counterparts, as reflected in
+lower PSNR and SSIM. At matched storage near 4.02 bpp, EntroPack has the lowest weight error
+(7.18%) and the highest PSNR (18.13 dB), ahead of HRTN (18.01 dB) and HyperQuant (17.65 dB).
+The larger advantage is in encoding and decoding speed. EntroPack encodes the denoiser in 1.12 s,
+compared with over 33 s for either baseline. The breakdown in Table 11 shows that reconstructing
+the weights per denoising step takes 39.20 ms with EntroPack, 68.07 ms with HRTN, and 539.61 ms
+with HyperQuant.
+4.4
+L ANGUAGE MODEL RESULTS
+Table 2 compares quantized versions of Qwen3.8-27B with BF16 on WikiText-2 and the other downstream tasks. As with Z-Image-Turbo, task scores stay closer to BF16 in the higher-rate group.
+WikiText-2 perplexity ranges from 6.13 to 6.19 in this group, compared with 6.16 for BF16, and
+rises as high as 6.50 at lower rates.
+EntroPack achieves the two lowest relative L2 errors in the higher-rate group, 0.54% at 8.08 bpp
+and 0.98% at 7.10 bpp. The 7.10 bpp configuration thus preserves the weights more accurately than
+any tested eight-bit baseline while using less storage. At matched storage near 4.03 bpp, EntroPack
+again gives the lowest error, 7.19% compared with 7.53% for HRTN and 7.58% for HyperQuant.
+As on Z-Image-Turbo, EntroPack encodes the weights faster than HRTN and HyperQuant at the
+4 bpp setting. In a 32k-token prefill, all input tokens share the cost of weight reconstruction and the
+9
+Preprint
+Method
+Storage (bpp)
+rel. L2
+PPL ↓
+Accuracy (%) ↑
+Time (s)
+Time (ms)
+Memory
+Target↓ Actual↓ (%) ↓ WikiText-2 MMLU GSM8K HellaSwag ARC-C Encode 32k prefill 8-token decode (GiB)
+BF16
+16
+16.00
+0.00
+6.16
+81.78
+92.87
+81.74
+57.17
+0.00
+14872.21
+115.91
+52.32
+INT8 (torchao)
+FP8 (torchao)
+INT8 convrot (ck)
+FP8 (ck)
+EntroPack
+EntroPack
+EntroPack
+8
+8
+8
+8
+8
+7
+6
+8.00
+8.01
+8.01
+8.00
+8.08
+7.10
+6.08
+1.08
+2.65
+0.99
+2.67
+0.54
+0.98
+1.89
+6.19
+6.14
+6.16
+6.16
+6.16
+6.15
+6.13
+81.68
+81.89
+81.35
+81.93
+81.78
+81.75
+81.57
+92.87
+92.57
+92.19
+93.03
+92.87
+93.10
+93.03
+81.66
+81.67
+81.72
+81.52
+81.79
+81.70
+81.72
+56.91
+57.59
+57.59
+57.42
+57.17
+57.34
+56.31
+0.64
+0.47
+0.21
+0.10
+4.56
+3.52
+2.67
+15490.48
+15148.74
+12944.05
+9479.62
+15031.01
+15016.76
+15015.37
+238.06
+429.89
+121.55
+112.77
+302.22
+283.44
+275.50
+29.75
+29.75
+29.74
+29.73
+30.06
+27.24
+24.34
+NF4 (bnb)
+FP4 (bnb)
+NVFP4 (torchao)
+MXFP4 (torchao)
+HRTN
+HyperQuant
+SDNQ
+EntroPack
+EntroPack
+4
+4
+4
+4
+3.98
+3.95
+4
+4
+3
+4.50
+4.50
+4.50
+4.25
+4.03
+4.03
+4.50
+4.03
+3.03
+9.28
+12.41
+9.49
+11.80
+7.53
+7.58
+11.06
+7.19
+14.37
+6.28
+6.48
+6.45
+6.30
+6.19
+6.21
+6.50
+6.25
+6.35
+79.16
+79.69
+82.87
+79.75
+80.67
+81.94
+77.32
+82.44
+81.56
+93.33
+95.15
+92.65
+92.72
+93.56
+92.80
+92.95
+93.63
+90.83
+81.45
+81.36
+81.65
+80.91
+81.49
+81.49
+81.27
+81.47
+79.93
+58.28
+56.74
+57.68
+56.57
+57.42
+57.17
+56.83
+56.06
+56.23
+0.26
+0.33
+1.92
+1.92
+104.95
+152.68
+0.85
+2.49
+2.46
+14919.06
+14925.10
+16027.27
+15995.37
+15137.84
+24015.86
+14934.07
+14975.83
+14968.31
+171.05
+171.09
+1418.11
+1397.78
+415.74
+2790.90
+191.97
+236.04
+228.59
+19.77
+19.77
+21.00
+20.27
+18.48
+19.98
+19.85
+18.51
+15.67
+Table 2: Weight compression, language model quality, and runtime on Qwen3.8-27B. Memory
+reports peak GPU usage during an 8k-token prefill. For quality comparisons, we tune the HRTN and
+HyperQuant targets to match the actual storage rate of EntroPack at its 4 bpp setting. Best values
+are bold and second-best values are underlined.
+runtime stays close to BF16. The relative overhead is larger in the eight-token decode workload than
+in diffusion denoising. For latency-sensitive autoregressive generation, the cost of reconstructing
+weights on each forward pass can limit the benefit of compression when only a few tokens share
+those weights. Appendix A.10 gives a detailed breakdown of inference time.
+5
+C ONCLUSION
+We presented EntroPack, a calibration-free weight compression method that combines arbitrary target bitrates with efficient GPU reconstruction. Lattice quantization and conditional entropy modeling define the coded representation, and sampled storage estimates guide rate selection without
+repeated full-stream encoding. The resulting fields are encoded in independent rANS tiles, allowing
+symbol decoding and weight reconstruction to be fused on the GPU without intermediate symbol tensors or reconstruction codebooks. By separating storage bitrate from numerical precision,
+this representation supports floating-point and integer compute formats. The same codec can also
+compress FP8- or INT8-quantized weights and reconstruct them for low-precision inference. Online decoding time grows with weight count, making the method well suited to compute-intensive
+workloads such as diffusion denoising and Transformer prefill. Experiments in these settings show
+accurate bitrate control, fast encoding, and lower weight error than the tested fixed-width formats at
+comparable storage, with modest inference overhead.
+AI U SE S TATEMENT
+We used generative AI tools to assist with parts of the algorithm implementation and runtime optimization, literature retrieval, review of theoretical claims, and manuscript editing. The authors are
+responsible for the final implementation, experimental results, and content of the paper.
+R EFERENCES
+Arash Ebrahim Abtahizadeh, Muna Aghamelu, Adil Ahmed, Juan C. Angeles Acuna, Alexis
+Audran-Reiss, Asaf Avrahamy, Yoram Bachrach, Can Balioglu, Amar Budhiraja, Onur Çelebi,
+et al. Muse Glimmer 30B: An on-device agentic model. arXiv preprint arXiv:2610.24628, 2026.
+URL https://arxiv.org/abs/2610.24628.
+Eduardo Alvarez, Omri Almog, Eric Chung, Simon Layton, Dusan Stosic, Ronny Krashinsky,
+and Kyle Aubrey. Introducing NVFP4 for Efficient and Accurate Low-Precision Inference.
+10
+Preprint
+NVIDIA Technical Blog, June 2025. URL https://developer.nvidia.com/blog/
+?p=102000.
+Jerry Chee, Yaohui Cai, Volodymyr Kuleshov, and Christopher De Sa. QuIP: 2-bit quantization of
+large language models with guarantees. In Advances in Neural Information Processing Systems,
+volume 36, pp. 4396–4429, 2023. doi: 10.52202/075280-0196.
+Jiale Chen, Yalda Shabanzadeh, Elvir Crnčević, Torsten Hoefler, and Dan Alistarh. The Geometry of
+LLM Quantization: GPTQ as Babai’s Nearest Plane Algorithm. In The Fourteenth International
+Conference on Learning Representations, 2026.
+Philip A Chou, Tom Lookabaugh, and Robert M Gray. Entropy-constrained vector quantization.
+IEEE Transactions on Acoustics, Speech, and Signal Processing, 37(1):31–42, 1989.
+Peter Clark, Isaac Cowhey, Oren Etzioni, Tushar Khot, Ashish Sabharwal, Carissa Schoenick, and
+Oyvind Tafjord. Think you have solved question answering? try ARC, the AI2 reasoning challenge. arXiv preprint arXiv:1803.05457, 2018. URL https://arxiv.org/abs/1803.
+05457.
+Karl Cobbe, Vineet Kosaraju, Mohammad Bavarian, Mark Chen, Heewoo Jun, Lukasz Kaiser,
+Matthias Plappert, Jerry Tworek, Jacob Hilton, Reiichiro Nakano, Christopher Hesse, and John
+Schulman. Training verifiers to solve math word problems. arXiv preprint arXiv:2110.14168,
+2021. URL https://arxiv.org/abs/2110.14168.
+Comfy Org.
+Comfy Kitchen, 2025.
+URL https://github.com/Comfy-Org/
+comfy-kitchen. Software. Accessed 2026-09-22.
+J. H. Conway and N. J. A. Sloane. Sphere Packings, Lattices and Groups, volume 290 of
+Grundlehren der mathematischen Wissenschaften. Springer, New York, 3rd edition, 1999. doi:
+10.1007/978-1-4757-6568-7.
+John Conway and Neil Sloane. Fast quantizing and decoding algorithms for lattice quantizers and
+codes. IEEE Transactions on Information Theory, 28(2):227–232, 1982.
+David Corvoysier and Hugging Face contributors.
+Optimum Quanto, 2026.
+URL
+https://github.com/huggingface/optimum-quanto/tree/
+2290af22625527d0c91ff4862d750b573d2fb0ac. Software, revision dated 2026-0819.
+Bita Darvish Rouhani, Ritchie Zhao, Ankit More, Mathew Hall, Alireza Khodamoradi, Summer
+Deng, Dhruv Choudhary, Marius Cornea, Eric Dellinger, Kristof Denolf, Stosic Dusan, Venmugil Elango, Maximilian Golub, Alexander Heinecke, Phil James-Roxby, Dharmesh Jani, Gaurav Kolhe, Martin Langhammer, Ada Li, Levi Melnick, Maral Mesmakhosroshahi, Andres Rodriguez, Michael Schulte, Rasoul Shafipour, Lei Shao, Michael Siu, Pradeep Dubey, Paulius Micikevicius, Maxim Naumov, Colin Verrilli, Ralph Wittig, Doug Burger, and Eric Chung. Microscaling Data Formats for Deep Learning. October 2023.
+Tim Dettmers, Mike Lewis, Younes Belkada, and Luke Zettlemoyer. LLM.int8(): 8-bit matrix
+multiplication for Transformers at scale. In Advances in Neural Information Processing Systems,
+volume 35, pp. 30318–30332, 2022. doi: 10.52202/068431-2198.
+Tim Dettmers, Artidoro Pagnoni, Ari Holtzman, and Luke Zettlemoyer. QLoRA: efficient finetuning
+of quantized LLMs. In Advances in Neural Information Processing Systems, volume 36, pp.
+10088–10115, 2023. doi: 10.52202/075280-0441.
+Disty0. SDNQ: SD.Next Quantization Engine, 2026. URL https://github.com/Disty0/
+sdnq/tree/06c83b3878d7240da5d8b8c94ae798af9a047e6b. Software, version
+0.2.7, revision dated 2026-08-30.
+Yuval Domb, Hadar Sackstein, and Tomer Solberg. HyperQuant: a rate-distortion-optimal quantization pipeline for large language and diffusion models. arXiv preprint arXiv:2606.23406, 2026.
+Jarek Duda. Asymmetric numeral systems: entropy coding combining speed of Huffman coding
+with compression rate of arithmetic coding. arXiv preprint arXiv:1311.2540, 2013.
+11
+Preprint
+Vage Egiazarian, Andrei Panferov, Denis Kuznedelev, Elias Frantar, Artem Babenko, and Dan Alistarh. Extreme compression of large language models via additive quantization. In Proceedings of
+the 41st International Conference on Machine Learning, volume 235 of Proceedings of Machine
+Learning Research, pp. 12284–12303. PMLR, 2024.
+Elias Frantar, Saleh Ashkboos, Torsten Hoefler, and Dan Alistarh. GPTQ: Accurate Post-training
+Compression for Generative Pretrained Transformers. arXiv preprint arXiv:2210.17323, 2022.
+ggml contributors. GGUF, 2023. URL https://github.com/ggml-org/ggml/blob/
+master/docs/gguf.md. Format specification. Accessed 2026-09-22.
+Dhruba Ghosh, Hannaneh Hajishirzi, and Ludwig Schmidt. GenEval: An object-focused framework
+for evaluating text-to-image alignment. In Advances in Neural Information Processing Systems,
+volume 36, 2023. doi: 10.52202/075280-2270.
+Robert M. Gray and David L. Neuhoff. Quantization. IEEE Transactions on Information Theory,
+44(6):2325–2383, 1998. doi: 10.1109/18.720541.
+Song Han, Huizi Mao, and William J Dally. Deep compression: Compressing deep neural networks
+with pruning, trained quantization and Huffman coding. In International Conference on Learning
+Representations (ICLR), 2016.
+Yongchang Hao, Yanshuai Cao, and Lili Mou. NeuZip: memory-efficient training and inference
+with dynamic compression of neural networks. In NeurIPS 2024 Workshop on Efficient Natural
+Language and Speech Processing (ENLSP-IV), 2024.
+Dan Hendrycks, Collin Burns, Steven Basart, Andy Zou, Mantas Mazeika, Dawn Song, and Jacob Steinhardt. Measuring massive multitask language understanding. In International Conference on Learning Representations, 2021. URL https://openreview.net/forum?id=
+d7KBjmI3GmQ.
+Moshik Hershcovitch, Andrew Wood, Leshem Choshen, Guy Girmonsky, Roy Leibovitz, Or Ozeri,
+Ilias Ennmouri, Michal Malka, Peter Chin, Swaminathan Sundararaman, et al. ZipNN: lossless
+compression for AI models. In 2025 IEEE 18th International Conference on Cloud Computing
+(CLOUD), pp. 186–198. IEEE, 2025.
+Xiwei Hu, Rui Wang, Yixiao Fang, Bin Fu, Pei Cheng, and Gang Yu. ELLA: Equip diffusion
+models with LLM for enhanced semantic alignment. arXiv preprint arXiv:2403.05135, 2024.
+URL https://arxiv.org/abs/2403.05135.
+Yafan Huang, Sheng Di, Xiaodong Yu, Guanpeng Li, and Franck Cappello. cuSZp: An Ultra-fast
+GPU Error-bounded Lossy Compression Framework with Optimized End-to-End Performance.
+In Proceedings of the International Conference for High Performance Computing, Networking,
+Storage and Analysis, pp. 1–13, 2023.
+Ziqi Huang, Yinan He, Jiashuo Yu, Fan Zhang, Chenyang Si, Yuming Jiang, Yuanhan Zhang,
+Tianxing Wu, Qingyang Jin, Nattapol Chanpaisit, Yaohui Wang, Xinyuan Chen, Limin Wang,
+Dahua Lin, Yu Qiao, and Ziwei Liu. VBench: Comprehensive benchmark suite for video
+generative models. In Proceedings of the IEEE/CVF Conference on Computer Vision and
+Pattern Recognition, pp. 21807–21818, 2024. URL https://openaccess.thecvf.
+com/content/CVPR2024/html/Huang_VBench_Comprehensive_Benchmark_
+Suite_for_Video_Generative_Models_CVPR_2024_paper.html.
+Jeff Johnson. DietGPU: GPU-based lossless compression for numerical data, 2022. URL https:
+//github.com/facebookresearch/dietgpu. Software. Accessed 2026-09-22.
+Yuval Kirstain, Adam Polyak, Uriel Singer, Shahbuland Matiana, Joe Penna, and Omer Levy. Picka-Pic: An open dataset of user preferences for text-to-image generation. In Advances in Neural
+Information Processing Systems, volume 36, 2023. doi: 10.52202/075280-1594.
+Ji Lin, Jiaming Tang, Haotian Tang, Shang Yang, Wei-Ming Chen, Wei-Chen Wang, Guangxuan
+Xiao, Xingyu Dang, Chuang Gan, and Song Han. AWQ: activation-aware weight quantization
+for on-device LLM compression and acceleration. In Proceedings of Machine Learning and
+Systems, volume 6, pp. 87–100, 2024.
+12
+Preprint
+Peter Lindstrom. Fixed-Rate Compressed Floating-Point Arrays. IEEE Transactions on Visualization and Computer Graphics, 20(12):2674–2683, 12 2014. doi: 10.1109/TVCG.2014.2346458.
+Stephen Merity, Caiming Xiong, James Bradbury, and Richard Socher. Pointer sentinel mixture
+models. In International Conference on Learning Representations, 2017.
+Paulius Micikevicius, Dusan Stosic, Patrick Judd, John Kamalu, Stuart Oberman, Mohammad
+Shoeybi, Michael Siu, Hao Wu, Neil Burgess, Sangwon Ha, Richard Grisenthwaite, Naveen
+Mellempudi, Marius Cornea, Alexander Heinecke, and Pradeep Dubey. FP8 formats for deep
+learning. arXiv preprint arXiv:2209.05433, 2022.
+MiniMax. MiniMax-H3, 2026. URL https://www.modelscope.cn/models/MiniMax/
+MiniMax-H3. Model card. Accessed 2026-09-22.
+ModelScope Team. DiffSynth-Studio, 2024. URL https://github.com/modelscope/
+DiffSynth-Studio. Software. Accessed 2026-09-22.
+Andrew Or, Apurva Jain, Daniel Vega-Myhre, Jesse Cai, Charles David Hernandez, Zhenrui Zheng,
+Driss Guessous, Vasiliy Kuznetsov, Christian Puhrsch, Mark Saroufim, et al. Torchao: Pytorchnative training-to-serving model optimization. arXiv preprint arXiv:2507.16099, 2025.
+Adam Paszke, Sam Gross, Francisco Massa, Adam Lerer, James Bradbury, Gregory Chanan, Trevor
+Killeen, Zeming Lin, Natalia Gimelshein, Luca Antiga, Alban Desmaison, Andreas Köpf, Edward Yang, Zach DeVito, Martin Raison, Alykhan Tejani, Sasank Chilamkurthy, Benoit Steiner,
+Lu Fang, Junjie Bai, and Soumith Chintala. PyTorch: an imperative style, high-performance
+deep learning library. In Advances in Neural Information Processing Systems, volume 32, pp.
+8024–8035, 2019.
+Patrick Putzky, Martin Genzel, Mattes Mollenhauer, Sebastian Schulze, Thomas Wollmann, and
+Stefan Dietzel. Float8@2bits: Entropy Coding Enables Data-Free Model Compression. Preprint
+arXiv:2601.22787, 2026.
+Qwen.
+Qwen-Image-2.1-Turbo, 2026.
+Qwen-Image-2.1-Turbo. Model card.
+URL https://huggingface.co/Qwen/
+Qwen Team. Qwen3.5: Towards native multimodal agents, February 2026a. URL https://
+qwen.ai/blog?id=qwen3.5.
+Qwen Team. Qwen3.8-Max: A New Bar for Coding and Cowork, August 2026b. URL https:
+//qwen.ai/blog?id=qwen3.8.
+Hongshi Tan, Yao Chen, Gustavo Alonso, Weng-Fai Wong, and Bingsheng He. Approaching Shannon bound with lossless LLM weight compression. arXiv preprint arXiv:2606.15789, 2026.
+Albert Tseng, Jerry Chee, Qingyao Sun, Volodymyr Kuleshov, and Christopher De Sa. QuIP#: even
+better LLM quantization with Hadamard incoherence and lattice codebooks. In Proceedings of
+the 41st International Conference on Machine Learning, volume 235 of Proceedings of Machine
+Learning Research, pp. 48630–48656, 2024a.
+Albert Tseng, Qingyao Sun, David Hou, and Christopher De Sa. QTIP: quantization with trellises
+and incoherence processing. In Advances in Neural Information Processing Systems, volume 37,
+pp. 59597–59620, 2024b.
+Tycho F. A. van der Ouderaa, Mart van Baalen, Paul Whatmough, and Markus Nagel. Leech lattice vector quantization for efficient LLM compression. In ICML 2026 Workshop on ResourceAdaptive Foundation Model Inference (AdaptFM), 2026.
+Simon Wiedemann, Heiner Kirchhoffer, Stefan Matlage, Paul Haase, Arturo Marban, Talmaj Marinc, David Neumann, Ahmed Osman, Detlev Marpe, Heiko Schwarz, et al. DeepCABAC:
+Context-adaptive binary arithmetic coding for deep neural network compression. In Joint ICML
+Workshop on On-Device Machine Learning and Compact Deep Neural Network Representations
+(ODML-CDNNR), pp. 1–4, 2019.
+13
+Preprint
+Thomas Wolf, Lysandre Debut, Victor Sanh, Julien Chaumond, Clément Delangue, Anthony Moi,
+Pierric Cistac, Tim Rault, Rémi Louf, Morgan Funtowicz, et al. Transformers: state-of-the-art
+natural language processing. In Proceedings of the 2020 Conference on Empirical Methods in
+Natural Language Processing: System Demonstrations, pp. 38–45, 2020.
+Z-Image Team. Z-Image: An Efficient Image Generation Foundation Model with Single-Stream
+Diffusion Transformer. arXiv preprint arXiv:2511.22699, 2025.
+Rowan Zellers, Ari Holtzman, Yonatan Bisk, Ali Farhadi, and Yejin Choi. HellaSwag: Can a machine really finish your sentence? In Proceedings of the 57th Annual Meeting of the Association
+for Computational Linguistics, pp. 4791–4800, 2019. doi: 10.18653/v1/P19-1472.
+Tianyi Zhang, Mohsen Hariri, Shaochen Henry Zhong, Vipin Chaudhary, Yang Sui, Xia Hu, and
+Anshumali Shrivastava. 70% size, 100% accuracy: Lossless LLM compression for efficient GPU
+inference via dynamic-length float (DFloat11). In Advances in Neural Information Processing
+Systems, volume 38, pp. 98966–98994, 2025a.
+Xi Zhang, Xiaolin Wu, Jiamang Wang, and Weisi Lin. Learning grouped lattice vector quantizers for
+low-bit LLM compression. In Advances in Neural Information Processing Systems, volume 38,
+pp. 110672–110698, 2025b.
+14
+Preprint
+A PPENDIX
+Appendix A provides evaluation details, additional image, language, and audio–video results,
+pipeline ablations, and analyses of rate selection, weight reconstruction, and inference cost. Appendix B examines compressed storage with FP8 and INT8 computation and the allocation of storage across layers. Appendix C specifies the scale-search settings, RDO algorithm, and tiled rANS
+implementation. Appendix D discusses limitations and future directions.
+A
+S UPPLEMENTARY EXPERIMENTS
+The supplementary experiments examine how EntroPack’s accuracy and computational cost arise
+from its representation, rate search, and GPU implementation. Beyond the additional models, we
+study individual pipeline components, the accuracy and cost of rate estimation, and the effects of row
+refinement, tile parallelism, and kernel fusion. We then relate weight reconstruction to model-level
+inference across workloads and memory budgets, and test compression across numerical dtypes.
+A.1
+E VALUATION DETAILS
+Models and compressed weights. For each model, all methods use the same checkpoint and target
+weight population. Storage and weight error cover 276 linear-weight tensors in Z-Image-Turbo, 232
+in Qwen-Image-2.1-Turbo, and 259 in MiniMax-H3. For language models, we evaluate 400 textbackbone matrices in Qwen3.8-27B, 416 in Muse-Glimmer-30B, and 200 in Qwen3.5-9B, excluding
+token embeddings and output projections. Stored rate includes payloads, probability tables, scales,
+and decoding metadata. Both rate and relative L2 error are aggregated over weight elements as in
+equation 1. EntroPack uses the search settings in Appendix C.1; RDO is disabled except where
+explicitly enabled in the ablations. Single-layer experiments use the 10240 × 3840 Z-Image-Turbo
+weight noise refiner.0.feed forward.w1, referred to as the reference layer.
+Image generation. We evaluate both image models on the complete official prompt sets of
+GenEval (Ghosh et al., 2023) and DPG-Bench (Hu et al., 2024) in Tables 1 and 3. We generate
+images at 512 × 512 for GenEval and 1024 × 1024 for DPG-Bench. Both models use eight denoising steps and guidance scale 1.0. Four seeds per prompt yield 6,472 images per configuration. PSNR
+and SSIM compare each image with the BF16 output from the same initial latent; identical images
+are assigned a PSNR of 99 dB. PickScore uses the prompt–image logit before softmax (Kirstain
+et al., 2023). For these three metrics, we average seeds within each prompt and then average across
+prompts from both benchmarks. Benchmark scores follow the official evaluation procedures. The
+application examples in Appendix B use eight denoising steps, with compressed and BF16 outputs
+paired by prompt and seed.
+Video and audio generation. We evaluate MiniMax-H3 on VBench (Huang et al., 2024), using
+the official prompt sets and scoring procedures for the six dimensions reported in Table 5. Each
+prompt uses five seeds, generating 480 × 832 videos with 124 frames, 20 denoising steps, 24 frames
+per second, and 32 kHz audio. Video SSIM and audio fidelity reuse the outputs generated for
+VBench’s subject-consistency evaluation, paired with BF16 outputs under the same prompts, seeds,
+and generation settings. Video SSIM is averaged over frames. Audio fidelity is the relative L2 error
+between 80-band log-mel spectrograms of the matched mono waveforms, using a 1,024-sample
+Fourier window and a 256-sample hop. Both fidelity metrics are averaged over all generated videos.
+Language modeling. All three language models use the WikiText-2 raw test split (Merity et al.,
+2017), tokenized with their respective checkpoint tokenizers in Transformers (Wolf et al., 2020).
+We use contexts of at most 2,048 tokens with a stride of 512. Overlapping tokens supply context
+but are excluded from the loss, following the Transformers sliding-window scoring principle.1 Each
+predictable token is scored once, including the final incomplete stride; perplexity is the exponential
+of total negative log-likelihood divided by the number of scored tokens. Comparisons use each
+model’s own BF16 reference. MMLU uses five-shot prompts from the subject-specific development
+sets and reports test-set accuracy (Hendrycks et al., 2021). GSM8K uses eight-shot chain-of-thought
+1
+https://huggingface.co/docs/transformers/perplexity
+15
+Preprint
+prompts, greedy generation with up to 512 new tokens, and exact match on the extracted numeric
+answer on the test set (Cobbe et al., 2021). HellaSwag (Zellers et al., 2019) and ARC-Challenge
+(Clark et al., 2018) use zero-shot prompts and token-length-normalized answer likelihoods on their
+validation and test sets, respectively.
+Timing. Runtime and peak-memory measurements use PyTorch (Paszke et al., 2019) on one
+NVIDIA H20. Encoding time covers the complete compression pipeline. Inference times in the
+model-comparison tables and GPU time breakdowns are computed by summing kernel durations,
+including online weight reconstruction where required. Both image models are timed at 1024×1024
+with the prompt shown below. MiniMax-H3 timing uses 120 frames at 768×1344. In Table 2, batch
+size is one. Prefill processes 32,768 tokens. The eight-token workload uses a multi-token prediction
+(MTP)-style draft-and-verify cycle after a 32k-token prefix, reporting time per eight tokens under
+full acceptance. The workload sweeps in Appendix A.10 vary batch size, positions per forward pass,
+and prefill length separately.
+Image timing prompt.
+Young Chinese woman in red Hanfu, intricate embroidery. Impeccable makeup, red floral forehead pattern.
+Elaborate high bun, golden phoenix headdress, red flowers, beads. Holds round folding fan with lady, trees,
+bird. Neon lightning-bolt lamp (E), bright yellow glow, above extended left palm. Soft-lit outdoor night
+background, silhouetted tiered pagoda (西安大雁塔), blurred colorful distant lights.
+Peak memory and weight residency. Tables 1 and 3 report peak allocated GPU memory over
+the full image request, including text encoding, denoising, and VAE decoding, with eligible linear
+weights compressed throughout the pipeline. Table 5 reports the MiniMax-H3 DiT-forward peak,
+and Table 2 reports the peak during an 8k-token prefill at batch size one. Peak memory includes
+model weights and runtime allocations.
+A.2
+A DDITIONAL R ESULTS
+Image generation with Qwen-Image-2.1-Turbo. Table 3 extends the image evaluation to QwenImage-2.1-Turbo (Qwen, 2026) using the same benchmarks as Table 1. The results follow the pattern
+observed for Z-Image-Turbo in Section 4.3: at higher bitrates, GenEval, DPG-Bench, and PickScore
+remain close to BF16, while weight error, PSNR, and SSIM distinguish the representations more
+clearly. EntroPack at the 8 bpp target gives the lowest weight error and the highest image fidelity.
+Its 7 bpp configuration again ranks second on PSNR and SSIM while using less storage than the
+eight-bit baselines.
+At the 4 bpp target, EntroPack also has the lowest weight error, with PSNR and SSIM comparable to
+HRTN and HyperQuant at matched storage. As on Z-Image-Turbo, the clearer advantage over these
+entropy-coded baselines is in encoding cost: EntroPack takes 1.16 s, compared with over 33 s for
+either baseline. It also substantially reduces peak memory relative to BF16 while keeping denoising
+time close to the uncompressed model.
+16
+Preprint
+Method
+Storage (bpp)
+rel. L2
+Time
+PSNR↑ SSIM↑ PickScore↑ GenEval↑ DPG-Bench↑
+Target↓ Actual↓ (%)↓
+Memory
+Encode (s)↓ Denoise (ms)↓ (GiB)↓
+BF16
+16
+16.00
+0.00
+99.00
+1.00
+22.31
+0.4931
+83.32
+0.00
+554.01
+33.98
+INT8 (torchao)
+FP8 (torchao)
+INT8 convrot (ck)
+FP8 (ck)
+EntroPack
+EntroPack
+EntroPack
+8
+8
+8
+8
+8
+7
+6
+8.01
+8.01
+8.01
+8.00
+8.07
+7.09
+6.07
+1.10
+2.65
+0.98
+2.68
+0.54
+0.99
+1.90
+29.24
+24.80
+27.47
+22.41
+32.09
+29.91
+26.39
+0.94
+0.90
+0.93
+0.86
+0.96
+0.95
+0.92
+22.31
+22.29
+22.32
+22.33
+22.31
+22.31
+22.31
+0.4939
+0.4951
+0.4941
+0.4943
+0.4979
+0.4951
+0.4938
+83.23
+83.39
+83.37
+83.61
+83.25
+83.32
+83.20
+0.22
+0.16
+0.06
+0.04
+1.88
+1.47
+1.27
+609.42
+636.46
+486.55
+356.87
+606.48
+601.87
+599.26
+19.79
+21.92
+19.79
+19.78
+20.05
+18.26
+16.46
+NF4 (bnb)
+FP4 (bnb)
+NVFP4 (torchao)
+MXFP4 (torchao)
+HRTN
+HyperQuant
+SDNQ
+EntroPack
+EntroPack
+4
+4
+4
+4
+3.96
+3.94
+4
+4
+3
+4.50
+4.50
+4.50
+4.25
+4.03
+4.03
+4.50
+4.03
+3.02
+9.42
+12.77
+9.45
+11.97
+7.54
+7.62
+11.53
+7.19
+14.35
+18.26
+17.01
+18.77
+15.94
+19.77
+19.78
+18.02
+19.75
+16.19
+0.77
+0.73
+0.78
+0.70
+0.81
+0.81
+0.76
+0.81
+0.70
+22.23
+22.22
+22.26
+22.22
+22.31
+22.28
+22.20
+22.28
+22.11
+0.4803
+0.4815
+0.4890
+0.4622
+0.4815
+0.4816
+0.4680
+0.4843
+0.4474
+83.55
+83.15
+83.06
+83.55
+83.39
+83.15
+83.01
+83.35
+82.65
+0.09
+0.10
+0.58
+0.59
+33.38
+38.82
+0.26
+1.16
+1.14
+567.96
+570.18
+894.94
+889.36
+628.84
+1159.68
+572.72
+595.41
+591.68
+13.59
+13.59
+13.59
+13.20
+13.67
+13.97
+13.59
+12.74
+10.98
+Table 3: Weight compression and image quality for the Qwen-Image-2.1-Turbo denoiser, with inference time per step and peak memory for the full pipeline. For quality comparisons, HRTN and
+HyperQuant targets are adjusted to match EntroPack at its 4 bpp setting. Best values are bold and
+second-best values are underlined.
+Language modeling with Muse-Glimmer-30B and Qwen3.5-9B. Table 4 evaluates MuseGlimmer-30B (Abtahizadeh et al., 2026) and Qwen3.5-9B (Qwen Team, 2026a) on the five language benchmarks used in Table 2. Across both models, higher-rate configurations largely retain
+BF16 task performance, consistent with Section 4.4. EntroPack gives the lowest weight error in
+both bitrate groups at its 8 and 4 bpp targets. Its advantage over HRTN and HyperQuant at matched
+storage therefore extends to both additional models, although the downstream task rankings differ.
+The effect of lower bitrates on task accuracy depends on the model. Muse-Glimmer-30B remains
+close to BF16 across the five benchmarks at the 4 bpp target, whereas Qwen3.5-9B is more sensitive
+to further compression. Reducing EntroPack’s target from 4 to 3 bpp lowers Qwen3.5-9B’s GSM8K
+accuracy from 85.90% to 69.67%, with declines on MMLU and HellaSwag as well. Perplexity decreases at this setting despite the loss in task accuracy, illustrating why the downstream benchmarks
+are needed alongside weight error and perplexity.
+17
+Preprint
+Method
+Storage (bpp)
+rel. L2
+PPL↓
+Accuracy (%)↑
+Time (s)
+Time (ms)
+Memory
+Target↓ Actual↓ (%)↓ WikiText-2 MMLU GSM8K HellaSwag ARC-C Encode 32k prefill 8-token decode (GiB)
+Muse-Glimmer-30B
+BF16
+16
+16.00
+0.00
+5.63
+81.29
+93.03
+80.63
+63.14
+0.00
+19063.30
+–
+53.80
+INT8 (torchao)
+FP8 (torchao)
+INT8 convrot (ck)
+FP8 (ck)
+EntroPack(Ours)
+EntroPack(Ours)
+EntroPack(Ours)
+8
+8
+8
+8
+8
+7
+6
+8.00
+8.00
+8.00
+8.00
+8.08
+7.10
+6.08
+1.05
+2.65
+1.00
+2.67
+0.54
+0.98
+1.88
+5.63
+5.63
+5.63
+5.64
+5.63
+5.63
+5.64
+81.13
+81.19
+81.12
+80.84
+81.28
+81.28
+81.19
+93.48
+93.18
+92.80
+93.33
+92.87
+93.48
+92.95
+80.61
+80.77
+80.55
+80.52
+80.55
+80.71
+80.56
+63.14
+63.14
+63.40
+62.63
+63.48
+63.31
+63.05
+0.68
+0.51
+0.21
+0.13
+4.58
+3.40
+2.84
+19590.07
+19353.06
+17066.79
+13551.62
+19237.40
+19175.16
+19068.27
+–
+–
+–
+–
+–
+–
+–
+30.34
+30.96
+30.33
+30.32
+30.63
+27.70
+24.71
+NF4 (bnb)
+FP4 (bnb)
+NVFP4 (torchao)
+MXFP4 (torchao)
+HRTN
+HyperQuant
+SDNQ
+EntroPack(Ours)
+EntroPack(Ours)
+4
+4
+4
+4
+3.98
+3.95
+4
+4
+3
+4.50
+4.50
+4.50
+4.25
+4.03
+4.03
+4.50
+4.03
+3.03
+9.25
+12.34
+9.50
+11.76
+7.54
+7.59
+10.96
+7.18
+14.35
+5.76
+5.91
+5.77
+5.90
+5.73
+5.75
+5.89
+5.73
+6.05
+80.36
+79.58
+80.27
+79.57
+80.37
+80.89
+80.32
+80.79
+77.99
+92.19
+90.83
+92.34
+89.46
+92.42
+92.95
+90.60
+91.81
+89.54
+80.20
+79.16
+80.03
+79.65
+80.23
+80.34
+79.85
+80.28
+77.90
+61.26
+61.69
+62.71
+61.43
+61.18
+63.14
+61.18
+62.80
+60.84
+0.35
+0.41
+2.05
+2.05
+108.60
+83.20
+0.90
+2.56
+2.53
+19100.32
+19105.69
+20256.04
+20163.88
+19183.84
+29281.86
+19127.90
+19109.69
+19102.35
+–
+–
+–
+–
+–
+–
+–
+–
+–
+20.08
+20.08
+23.18
+22.43
+35.97
+20.76
+20.31
+18.70
+15.98
+BF16
+16
+16.00
+0.00
+8.77
+79.84
+87.57
+77.50
+53.75
+0.00
+4493.99
+53.78
+18.20
+INT8 (torchao)
+FP8 (torchao)
+INT8 convrot (ck)
+FP8 (ck)
+EntroPack(Ours)
+EntroPack(Ours)
+EntroPack(Ours)
+8
+8
+8
+8
+8
+7
+6
+8.00
+8.01
+8.01
+8.00
+8.06
+7.09
+6.07
+1.07
+2.65
+0.97
+2.68
+0.54
+0.99
+1.90
+8.88
+8.56
+8.83
+8.43
+8.81
+8.74
+8.49
+79.91
+79.84
+79.80
+80.03
+79.94
+79.98
+79.77
+87.95
+86.28
+88.40
+86.96
+87.72
+87.95
+88.02
+77.52
+77.59
+77.57
+77.56
+77.51
+77.51
+77.36
+53.16
+53.50
+53.24
+54.01
+53.84
+53.75
+52.90
+0.21
+0.16
+0.08
+0.05
+1.81
+1.46
+1.18
+4686.08
+4546.45
+3958.83
+2980.71
+4516.21
+4513.37
+4512.28
+92.42
+153.33
+55.83
+53.55
+119.82
+109.57
+107.78
+11.77
+11.77
+11.77
+11.77
+11.87
+11.06
+10.25
+NF4 (bnb)
+FP4 (bnb)
+NVFP4 (torchao)
+MXFP4 (torchao)
+HRTN
+HyperQuant
+SDNQ
+EntroPack(Ours)
+EntroPack(Ours)
+4
+4
+4
+4
+3.98
+3.95
+4
+4
+3
+4.50
+4.50
+4.50
+4.25
+4.03
+4.03
+4.50
+4.03
+3.03
+9.31
+12.48
+9.48
+11.84
+7.54
+7.60
+11.16
+7.21
+14.39
+8.84
+8.88
+9.27
+8.94
+9.11
+8.24
+8.66
+9.88
+7.87
+77.28
+76.19
+78.66
+77.16
+78.56
+78.95
+77.36
+78.55
+73.64
+82.34
+78.39
+83.78
+80.82
+85.37
+85.82
+78.47
+85.90
+69.67
+76.60
+76.45
+76.46
+76.39
+76.60
+76.60
+76.92
+76.28
+74.15
+52.73
+55.46
+53.58
+51.96
+53.41
+53.75
+52.05
+53.67
+53.92
+0.11
+0.13
+0.58
+0.58
+34.01
+41.05
+0.26
+1.05
+1.06
+4479.40
+4481.30
+4798.44
+4788.69
+4542.97
+7843.29
+4512.69
+4533.06
+4529.49
+65.75
+65.76
+467.87
+462.08
+148.92
+873.08
+77.12
+102.57
+98.17
+8.96
+8.96
+9.74
+9.55
+14.41
+9.56
+9.05
+8.58
+7.87
+Qwen3.5-9B
+Table 4: Weight compression and language model quality on Muse-Glimmer-30B and Qwen3.5-9B.
+Dashes indicate that Muse-Glimmer-30B does not support multi-token prediction. Best values are
+bold and second-best values are underlined.
+Joint video and audio generation with MiniMax-H3. Table 5 extends the evaluation to
+MiniMax-H3 (MiniMax, 2026) for joint video and audio generation. As in the image experiments,
+VBench (Huang et al., 2024) scores can remain near BF16 even when the generated outputs change,
+while paired video SSIM and audio error distinguish their fidelity to the reference. EntroPack at
+the 8 bpp target gives the lowest weight and audio errors and the highest video SSIM among the
+higher-rate configurations. At the 4 bpp target, it retains the lowest weight error and highest video
+SSIM in its group, with audio error comparable to HRTN and HyperQuant.
+The encoding and memory benefits are consistent with the image results, while the longer video
+denoising computation amortizes weight reconstruction more effectively. At the 4 bpp target, EntroPack reduces peak DiT memory from 67.15 GiB to 21.29 GiB, with denoising time remaining
+close to BF16 at 26.34 s versus 26.21 s per step. As on Z-Image-Turbo, encoding is substantially
+faster than with HRTN and HyperQuant.
+18
+Preprint
+Method
+Storage (bpp)
+Target↓
+Actual↓
+Weights
+Video
+Audio
+rel. L2 (%)↓
+SSIM↑
+rel. L2 (%)↓
+Time (s)
+Encode↓
+DiT memory
+Denoise↓
+(GiB)↓
+BF16
+16
+16.00
+0.00
+1.00
+0.00
+0.00
+26.21
+67.15
+INT8 (torchao)
+FP8 (torchao)
+INT8 convrot (ck)
+FP8 (ck)
+EntroPack
+EntroPack
+EntroPack
+8
+8
+8
+8
+8
+7
+6
+8.00
+8.01
+8.01
+8.00
+8.09
+7.11
+6.08
+1.04
+2.64
+0.89
+2.67
+0.53
+0.96
+1.84
+0.71
+0.65
+0.68
+0.63
+0.76
+0.72
+0.68
+13.14
+17.96
+28.13
+20.00
+10.60
+13.06
+15.53
+0.87
+0.63
+0.25
+0.14
+4.70
+3.85
+2.79
+26.86
+26.60
+24.29
+21.23
+26.43
+26.42
+26.38
+36.58
+36.57
+36.58
+36.54
+36.96
+33.16
+29.19
+NF4 (bnb)
+FP4 (bnb)
+NVFP4 (torchao)
+MXFP4 (torchao)
+HRTN
+HyperQuant
+SDNQ
+EntroPack
+EntroPack
+4
+4
+4
+4
+3.86
+3.82
+4
+4
+3
+4.50
+4.50
+4.50
+4.25
+4.03
+4.03
+4.50
+4.03
+3.03
+9.14
+12.03
+9.77
+11.51
+7.42
+8.34
+10.24
+7.02
+14.09
+0.53
+0.54
+0.54
+0.55
+0.56
+0.55
+0.50
+0.58
+0.52
+39.98
+44.77
+34.71
+39.87
+30.31
+30.24
+39.24
+30.52
+52.31
+0.38
+0.46
+2.57
+2.57
+136.38
+207.15
+1.17
+2.59
+2.58
+26.27
+26.27
+27.79
+27.74
+26.58
+32.31
+26.35
+26.34
+26.33
+23.09
+23.09
+23.87
+22.91
+21.26
+28.69
+23.08
+21.29
+17.41
+Motion
+smoothness
+Spatial
+relationship
+Overall
+consistency
+Aesthetic
+quality
+Imaging
+quality
+Method
+Storage (bpp)
+Target↓
+Actual↓
+VBench (%)↑
+Subject
+consistency
+BF16
+16
+16.00
+91.45
+97.59
+71.34
+71.93
+60.77
+66.17
+INT8 (torchao)
+FP8 (torchao)
+INT8 convrot (ck)
+FP8 (ck)
+EntroPack
+EntroPack
+EntroPack
+8
+8
+8
+8
+8
+7
+6
+8.00
+8.01
+8.01
+8.00
+8.09
+7.11
+6.08
+91.28
+91.04
+91.53
+91.21
+91.56
+91.54
+91.38
+97.57
+97.56
+97.48
+97.46
+97.61
+97.56
+97.62
+71.70
+69.94
+72.86
+71.52
+70.84
+69.61
+71.12
+71.60
+71.54
+71.64
+71.86
+71.53
+71.60
+71.40
+60.84
+60.93
+60.85
+60.85
+60.87
+60.84
+60.84
+66.05
+65.83
+66.68
+66.11
+65.93
+66.19
+65.80
+NF4 (bnb)
+FP4 (bnb)
+NVFP4 (torchao)
+MXFP4 (torchao)
+HRTN
+HyperQuant
+SDNQ
+EntroPack
+EntroPack
+4
+4
+4
+4
+3.86
+3.82
+4
+4
+3
+4.50
+4.50
+4.50
+4.25
+4.03
+4.03
+4.50
+4.03
+3.03
+92.24
+91.09
+91.13
+93.37
+92.13
+91.44
+93.29
+92.14
+93.09
+97.46
+97.39
+97.28
+98.16
+97.74
+97.54
+97.68
+97.68
+96.82
+72.80
+71.16
+70.84
+67.61
+70.48
+73.25
+72.14
+70.98
+67.24
+71.73
+69.33
+69.96
+69.44
+71.23
+70.66
+71.01
+71.58
+69.09
+60.58
+59.41
+60.64
+59.63
+60.77
+60.24
+61.99
+61.11
+59.37
+66.79
+64.78
+66.46
+61.75
+67.25
+67.31
+68.09
+66.24
+63.52
+Table 5: Weight compression, video and audio quality, and denoising time and peak memory for
+MiniMax-H3. Audio error compares log-mel spectrograms. HRTN and HyperQuant use their nominal 4 bpp settings for video SSIM, audio error, and imaging quality. Best values are bold and
+second-best values are underlined.
+A.3
+A BLATION OF P IPELINE C OMPONENTS
+EntroPack integrates multiple components for weight representation, rate search, and post-search
+refinement. The representation combines E8 lattice quantization, parity reduction, and cosetconditioned entropy coding; rate search combines row subsampling with analytic size estimation;
+and post-search refinement includes row-scale refitting and optional RDO. We assess the contribution of each design through controlled ablations in Table 6 over all 276 linear-weight tensors of
+Z-Image-Turbo at target rates of 4, 6, and 8 bpp.
+Representation and coding. We use E8 lattice quantization to represent blocks of eight weights
+jointly and reduce reconstruction error within a storage budget. At the 4 bpp target, replacing it
+with scalar quantization increases error from 7.18% to 7.74% despite slightly higher storage. Coset
+conditioning models the field distributions separately for the two cosets to capture their dependence.
+Pooling these distributions at the same target slightly increases both stored rate and error. Parity
+reduction uses the parity implied by the first seven coordinates to encode the eighth coordinate more
+compactly. Removing it means directly encoding the eighth integer coordinate z8 while retaining
+the E8 projection. At the 4 bpp target, the extra bits needed for this coordinate force a coarser
+quantization scale, raising error to 7.82% at a nearly unchanged actual rate. These changes have
+little effect on encoding time.
+19
+Preprint
+Target 4 bpp
+Variant
+Target 6 bpp
+Target 8 bpp
+Actual bpp Rel. L2 (%) Encode (s) Actual bpp Rel. L2 (%) Encode (s) Actual bpp Rel. L2 (%) Encode (s)
+Full EntroPack (RDO off)
+4.0237
+7.1834
+1.12
+6.0555
+1.8936
+1.22
+8.0604
+0.5415
+1.76
+No E8 (scalar quantization)
+No coset conditioning (pooled tables)
+No parity reduction (direct z8 )
+4.0271
+4.0271
+4.0235
+7.7411
+7.1996
+7.8233
+1.22
+1.12
+1.34
+6.0704
+6.0697
+6.0553
+2.0427
+1.8921
+2.0617
+1.30
+1.26
+1.46
+8.1011
+8.1045
+8.0605
+0.5824
+0.5342
+0.5869
+1.55
+1.82
+1.96
+No subsampling (full-matrix search)
+No size estimate (full-matrix rANS coding)
+4.0178
+4.0000
+7.2122
+7.3006
+2.74
+6.18
+6.0352
+5.9999
+1.9180
+1.9631
+3.15
+7.81
+8.0691
+8.0001
+0.5386
+0.5620
+5.74
+11.45
+No row-scale refit
+With RDO
+4.0237
+4.0237
+7.2029
+7.0668
+1.13
+8.14
+6.0555
+6.0555
+1.8942
+1.8683
+1.24
+8.49
+8.0604
+8.0604
+0.5416
+0.5356
+1.78
+11.45
+Table 6: Effects of pipeline component ablations on stored rate, relative L2 reconstruction error, and
+encoding time for Z-Image-Turbo.
+Rate-selection cost. At fixed quantization scales, subsampling and size estimation leave the actual
+bpp and reconstruction error unchanged. They accelerate scale selection by approximating candidate
+rates, at the cost of less precise matching between target and actual bpp. We subsample complete
+rows to limit the data processed at each candidate scale and avoid repeated full-matrix scans during
+rate search. At the 4 bpp target, using all rows instead increases model encoding time from 1.12 s
+to 2.74 s, with only small changes in stored rate and reconstruction error. We also use analytic size
+estimation to evaluate candidate rates without constructing codestreams; actual rANS encoding is
+performed after scale selection. With full-matrix search at the 4 bpp target, replacing this estimate
+with actual rANS coding increases model encoding time from 2.74 s to 6.18 s. The actual stored
+rate is 4.0000 bpp, compared with 4.0178 bpp for full-matrix search using the estimate.
+Post-search refinement. After rate selection, EntroPack refits each row’s reconstruction scale to
+reduce error while keeping the lattice points and entropy-coded payload fixed. At the 4 bpp target, omitting this step increases error from 7.18% to 7.20%, with unchanged storage and nearly
+unchanged encoding time. RDO provides an optional refinement when additional conversion time
+is acceptable. It selects among candidate quantizations, each with its fitted row scale, to balance
+distortion and estimated storage across rows. At 4 bpp, enabling RDO reduces error from 7.18% to
+7.07% at essentially unchanged actual storage, while increasing encoding time from 1.12 s to 8.14 s.
+A.4
+ACCELERATING S TORED - SIZE E STIMATION
+Estimation overhead. The stored-size estimator evaluates candidate rates from symbol histograms without constructing codestreams. These statistics are generated on the GPU, but evaluating them on the CPU requires transferring the arrays for frequency normalization and code-length
+computation. Scale search repeats this process for every candidate and every layer, so the transfers,
+synchronization, and small CPU operations accumulate even when only a subset of rows is sampled.
+GPU evaluation. To reduce this overhead, EntroPack keeps candidate statistics on the GPU and
+performs frequency normalization and code-length evaluation there. The CPU updates the search interval from the returned stored-size estimate, without processing histogram arrays at every iteration.
+We also vectorize the frequency-normalization work that remains on the CPU for final probabilitytable construction. These two changes reduce data movement and CPU processing while retaining
+the same estimation formulas, quantization procedure, and compressed format.
+Model
+Target bpp
+CPU evaluator (s)
+GPU evaluator (s)
+Speedup
+Z-Image-Turbo
+4
+6
+8
+3.29
+6.12
+10.66
+1.12
+1.22
+1.76
+2.95×
+5.01×
+6.05×
+MiniMax-H3
+4
+6
+8
+4.87
+7.38
+14.22
+2.59
+2.79
+4.70
+1.88×
+2.65×
+3.03×
+Table 7: Model encoding time with stored-size estimation on the CPU or GPU.
+20
+Preprint
+Encoding performance. Table 7 compares the two implementations with GPU-resident weights
+at fixed target rates. At 4 bpp, the GPU configuration reduces model encoding time from 3.29 s
+to 1.12 s for Z-Image-Turbo and from 4.87 s to 2.59 s for MiniMax-H3. All tested configurations
+produce byte-identical compressed outputs, with unchanged actual bpp and reconstructed weights.
+A.5
+A NALYSIS OF PAYLOAD L ENGTH E STIMATION
+The stored-size estimator uses symbol counts to evaluate candidate quantizations without running
+the entropy coder. We analyze its payload term in equation 10, whose state correction accounts for
+information that remains in the terminal rANS states instead of being emitted as payload words.
+Payload estimation with state correction. Encoding symbol i with model probability pi emits ℓi
+bits and changes its lane state from ξi to ξi′ . We define the accumulated discrepancy of the integer
+rANS updates, in bits, as
+X
+εrANS :=
+[ℓi + log2 (ξi′ /ξi ) − log2 (1/pi )] .
+i
+The emitted bits sum to Lpayload and the modeled symbol costs to CCE . Within each lane the logstate changes sum to log2 (ξk,j /ξ0 ), where ξ0 = 215 is the initial state and ξk,j ∈ [215 , 231 ) is the
+terminal state of lane j in tile k. Summing over lanes gives
+
+
+n
+J
+tile X
+X
+ξk,j
+Istate =
+log2
+,
+ξ0
+(20)
+k=1 j=1
+Lpayload = CCE − Istate + εrANS .
+Under the log-uniform approximation ρ(ξ) ∝ 1/ξ for terminal ANS states (Duda, 2013), the logstate increase log2 (ξ/ξ0 ) is uniform on [0, 16), giving
+Z 16
+1
+u du = 8,
+E[Istate ] ≈ 8Jntile .
+(21)
+E[log2 (ξ/ξ0 )] ≈
+16 0
+During scale search, EntroPack computes CCE from symbol counts before the terminal states are
+known. Subtracting the upper bound 16Jntile gives CCE − 16Jntile , a lower bound on the modeled
+payload term CCE − Istate in equation 20. EntroPack omits εrANS and uses this lower bound as
+its estimate before rounding. Clipping the estimate at zero and rounding up to a whole number of
+16-bit payload words gives the predicted payload length in equation 10,
+
+
+b payload = 16 max(0, CCE − 16Jntile ) .
+L
+16
+Fixed-bitstream validation. We fix the fields, probability tables, tiling, and coding precision of
+the 10240 × 3840 Z-Image-Turbo reference layer at an 8 bpp target. With 12-bit frequencies and
+10,803 tiles of at most 455 vectors, the encoder emits Lpayload = 304,722,656 bits, excluding
+metadata. Table 8 shows how the deduction per lane affects the predicted payload.
+Cross-entropy alone overestimates the payload by 0.91%. The 16-bit lower-bound deduction underestimates its length by 0.91%, and the 8-bit mean underestimates it by 0.00027%. Both corrected
+estimates are within 1% of the measured payload on this stream. EntroPack uses the lower bound
+during scale search so that the state approximation can only reduce the modeled payload length.
+Method
+Deduction (bits/lane) Payload (Mbit) Estimate − measured (bits)
+Measured rANS output
+—
+304.72
+—
+Cross-entropy alone
+EntroPack (Eq. 10)
+Log-uniform mean
+0
+16
+8
+307.49
+301.96
+304.72
++2,764,745
+−2,766,384
+−816
+Table 8: Effect of the terminal-state deduction on the accuracy of rANS payload length estimates.
+21
+Preprint
+A.6
+ROW S UBSAMPLING A BLATION FOR S CALE S ELECTION
+To reduce the cost of scale selection, EntroPack samples rows once and uses those rows to estimate
+the rate at every candidate scale in equation 12. It then compresses the full matrix at the selected
+scale. Table 6 shows that row subsampling reduces the time to encode Z-Image-Turbo from 5.74 s
+to 1.76 s at an 8 bpp target, a 3.26× speedup. We now vary the fraction of rows sampled in each of
+Z-Image-Turbo’s 68 weight matrices of shape 10240 × 3840. To isolate the effect of row sampling
+from the error in the payload estimate of equation 10, we evaluate each candidate scale by encoding
+the sampled rows with rANS.
+Figure 3 shows that the mean absolute deviation from the 8 bpp target decreases steadily as the
+number of sampled 8D vectors increases. Mean encoding time per layer changes little at small
+sample sizes and rises as the search approaches full sampling. EntroPack treats the sampling budget
+as a tunable hyperparameter, with a default of 262,144 eight-dimensional vectors per layer.
+Encode time per layer (mean)
+Absolute actual-bpp error (mean)
+0.08
+40
+0.06
+30
+0.04
+20
+0.02
+10
+0
+|Actual bpp - 8| (bpp)
+Encode time per layer (ms)
+50
+64k
+256k
+1M
+Number of sampled 8D vectors
+0.00
+4.8M (full)
+Figure 3: Effect of sample size on encoding time and absolute rate error, averaged over layers.
+A.7
+O PTIONAL PER - ROW RATE – DISTORTION REFINEMENT
+Per-row refinement seeks lower weight error through additional encoding work. Candidate count
+controls the available row resolutions, while sweep count controls updates to the row allocation and
+shared probability model. We vary these settings separately on Z-Image-Turbo’s linear weights at a
+3 bpp target. Allocations use the single-scale baseline’s estimated storage budget, and we compare
+reconstruction error and encoding time at similar stored rates.
+With five candidates per row, Figure 4 varies the number of allocation sweeps from the single-scale
+baseline at zero sweeps. Most of the observed improvement occurs in the first sweep; further sweeps
+increase encoding time with little change in reconstruction error.
+We then hold the sweep count at one and vary the number of candidates in Figure 5. Candidate scale
+ratios form nested sets within the fixed empirical range [0.70, 1.45] relative to the baseline scale.
+Larger candidate sets reduce reconstruction error, with diminishing gains as the set grows, while
+encoding time continues to increase.
+22
+Preprint
+25
+K=5
+14.30
+total encoding time (s)
+network weight rel. L2 (%)
+14.35
+14.25
+14.20
+14.15
+K=5
+20
+15
+10
+5
+14.10
+0
+1
+2
+3
+4
+5
+6
+allocation sweeps T
+7
+8
+0
+1
+2
+3
+4
+5
+6
+allocation sweeps T
+7
+8
+Figure 4: RDO sweep count on Z-Image-Turbo at a target of 3 bpp with five candidate scales. Left:
+network weight error. Right: total model encoding time.
+16
+14
+14.30
+total encoding time (s)
+network weight rel. L2 (%)
+14.35
+14.25
+14.20
+14.15
+14.10
+10
+8
+6
+4
+14.05
+14.00
+12
+2
+0
+2
+4
+6
+8 10 12 14 16
+candidate scales per row K
+18
+20
+0
+2
+4
+6
+8 10 12 14 16
+candidate scales per row K
+18
+20
+Figure 5: RDO candidate count on Z-Image-Turbo at a target of 3 bpp with one allocation sweep.
+Left: network weight error. Right: total encoding time.
+A.8
+E FFECT OF T ILE -L EVEL PARALLELISM ON W EIGHT D ECODING AND S TORAGE
+Inference overhead depends on decoder speed and the computation that reuses each weight. Figure 6
+uses the reference layer compressed at a 4 bpp target.
+The left panel of Figure 6 measures how tile size affects decoding throughput and stored rate.
+Throughput counts reconstructed BF16 bytes per second, and stored rate includes all metadata. Over
+this sweep, smaller tiles decode faster but use more storage for terminal states and offsets, reflecting
+the cost of exposing more independent decoding work.
+The right panel of Figure 6 holds the compressed weights fixed and varies the number of input tokens
+processed in one linear-layer call. For each input size, we compare a BF16 matrix product using
+resident, uncompressed weights with a call that first reconstructs the weights and then performs the
+same matrix product. The vertical axis reports the percentage increase in total call time relative to
+the uncompressed case. This overhead falls from 132% at 256 tokens to 9.4% at 4096 tokens and
+2.6% at 16,384 tokens. Larger matrix products amortize reconstruction over more computation.
+Table 9 quantifies the tile metadata cost under the default configurations. Each tile stores terminal
+rANS states and a payload offset so that decoding can start independently. The table reports this
+tile metadata storage in bytes and as a fraction of total compressed size. It occupies 1.80–3.60% of
+storage across the displayed targets and is included in every reported bitrate.
+23
+decode throughput
+stored bitrate
+4.07
+300
+4.06
+250
+4.05
+200
+4.04
+150
+4.03
+100
+4.02
+stored bitrate (bpp)
+decode throughput (GiB/s)
+350
+4.01
+50
+22
+23
+24
+25
+27
+26
+tile capacity (Ki symbols)
+overhead of decode-on-every-call (%)
+Preprint
+120
+100
+80
+60
+40
+20
+0
+28
+28
+29
+211
+210
+212
+tokens in the batch
+213
+214
+Figure 6: Reconstruction cost on the reference layer at a 4 bpp target. Left: decode throughput and
+stored rate versus tile size. Right: linear-layer latency overhead relative to resident BF16 weights,
+versus the number of input tokens processed together.
+target bpp tile (symbols) tile (vectors)
+2
+4
+7
+8
+32,768
+16,384
+8,192
+4,096
+3,640
+1,820
+910
+455
+tiles
+b tile metadata (bytes) tile metadata (%)
+1,351 11
+2,701 11
+5,402 11
+10,803 12
+178,336
+356,536
+713,068
+1,426,000
+1.80
+1.80
+2.06
+3.60
+Table 9: Tile configurations and metadata storage on the reference layer. Tile metadata comprises
+rANS states and payload offsets, with percentages relative to total stored bytes.
+A.9
+E FFECT OF K ERNEL F USION ON W EIGHT D ECODING
+EntroPack combines rANS decoding, parity recovery, E8 point reconstruction, and row rescaling in
+one GPU kernel. In this section, we examine how much decoding time this fusion saves. Using ZImage-Turbo weights compressed at a target rate of 4 bpp, we compare the time to reconstruct them
+in BF16 with one fused kernel or four separate kernels, keeping the rANS loop fixed. Reported
+times are averages over five runs.
+Table 10 shows that fusion cuts the mean time to reconstruct a layer from 0.448 to 0.146 ms. Across
+the measured layers, these savings reduce total decoding time from 122.8 to 39.9 ms, a 3.08×
+speedup. Fusion eliminates three kernel launches per layer and lets each lane carry the decoded
+fields and lattice coordinates through reconstruction in registers, avoiding the global-memory writes
+and reads between stages.
+Decoder
+Decoding kernels
+per layer
+Total decode
+time (ms)
+Mean per
+layer (ms)
+Time per million
+weights (µs)
+EntroPack (unfused)
+EntroPack (fused)
+4
+1
+122.820
+39.869
+0.44825
+0.14551
+20.217
+6.563
+Table 10: Effect of kernel fusion on weight decoding time in EntroPack.
+A.10
+I NFERENCE T RADE - OFFS OF C OMPRESSED W EIGHTS
+EntroPack saves GPU memory by storing weights in compressed form, at the cost of reconstructing
+them on each forward pass. We break down inference time for Z-Image-Turbo and Qwen3.8-27B to
+quantify this overhead in diffusion denoising and language model inference. When a model requires
+CPU offloading, compression can also speed up inference by keeping more weights on the GPU
+and reducing transfers from the CPU. We estimate this benefit for MiniMax-H3 at different bitrates
+under a 24 GiB model-state budget.
+24
+Preprint
+Z-Image-Turbo denoising time. We profile Z-Image-Turbo denoising for each method and break
+down the total GPU time per step into weight reconstruction, matrix multiplications in the linear
+layers (GEMM), attention, and other GPU operations.
+At the 4 bpp target, matrix multiplication accounts for 63.9% of EntroPack’s denoising step in Table 11, attention for 11.6%, and other operations for 17.5%. Weight reconstruction takes the remaining 7.1% (39.20 ms per step). This component explains most of the difference in step time across
+EntroPack, HRTN, and HyperQuant. All three spend nearly the same time on matrix multiplication
+and attention, but weight reconstruction takes 68.07 ms for HRTN and 539.61 ms for HyperQuant.
+Weight storage (bpp)
+GPU time per denoising step (ms)
+Method
+Target
+Actual
+Recon. GEMM Attention Other
+Total
+BF16
+16
+16.0000
+0.00
+351.65
+63.71
+95.93
+511.29
+INT8 (torchao)
+FP8 (torchao)
+INT8 convrot (comfy-kitchen)
+FP8 (comfy-kitchen)
+EntroPack
+EntroPack
+EntroPack
+8
+8
+8
+8
+8
+7
+6
+8.0120
+8.0096
+8.0096
+8.0000
+8.0604
+7.0707
+6.0555
+106.45
+71.55
+25.64
+5.93
+49.71
+45.50
+42.42
+351.01
+351.69
+274.69
+172.70
+351.59
+351.62
+351.53
+63.65
+63.72
+63.67
+63.65
+63.69
+63.71
+63.69
+39.46
+95.90
+101.91
+107.19
+96.05
+96.13
+96.09
+560.57
+582.85
+465.90
+349.47
+561.04
+556.97
+553.72
+NF4 (bitsandbytes)
+FP4 (bitsandbytes)
+NVFP4 (torchao)
+MXFP4 (torchao)
+HRTN
+HyperQuant
+SDNQ
+EntroPack
+EntroPack
+4
+4
+4
+4
+4
+4
+4
+4
+3
+4.5000
+4.5000
+4.5000
+4.2500
+4.0601
+4.1481
+4.5000
+4.0237
+3.0205
+13.79
+13.78
+297.21
+293.71
+68.07
+539.61
+18.21
+39.20
+36.80
+351.96
+351.94
+351.27
+350.86
+349.06
+350.59
+351.69
+351.77
+351.64
+63.72
+63.73
+63.64
+63.66
+63.22
+63.60
+63.70
+63.72
+63.70
+94.42 523.88
+96.07 525.52
+95.73 807.85
+96.15 804.38
+95.76 576.11
+95.93 1049.72
+96.04 529.64
+96.23 550.92
+96.24 548.38
+Table 11: GPU time per Z-Image-Turbo denoising step by operation.
+Language model inference across workloads. Table 2 shows a larger relative cost of compression during token decoding than during prefill. To explain this difference, we profile weight reconstruction within each forward pass of Qwen3.8-27B at 4 bpp. We vary the batch size for single-token
+decoding, the number of supplied continuation tokens in one backbone pass for multi-token prediction, and the prompt length for prefill.
+Reconstructing the backbone weights takes about 104 ms, both in isolation and across the workloads
+in Figure 7. In single-token decoding, reconstruction accounts for 81% of GPU time at batch size one
+and 72% at batch size 16, where the sequences share the reconstructed weights. Models that support
+multi-token prediction, such as Qwen3.8, can reuse the reconstructed weights across several token
+positions in the same sequence. Figure 7(b) shows that increasing the number of positions processed
+together from one to eight reduces the share of GPU time spent on weight reconstruction from 81%
+to 68%. During prefill in panel (c), the entire prompt shares one reconstruction, reducing its share to
+just 0.7% at 32k tokens. This reuse makes on-demand weight reconstruction well suited to computeintensive workloads such as LLM prefill. Training passes that process many tokens together could
+amortize the same cost. In small-batch autoregressive generation, weight reconstruction lies on the
+critical path of each token, limiting EntroPack’s use in latency-sensitive serving. Reducing weightdecoding latency in this regime is a priority for future work.
+25
+Preprint
+(a) GPU time per single-token decode step
+(b) GPU time per multi-token prediction forward
+(c) GPU time per full prefill
+16000
+14000
+150
+140
+120
+10000
+GPU ms
+GPU ms
+GPU ms
+12000
+140
+130
+130
+120
+110
+104.5 ms
+104.5 ms
+8000
+6000
+4000
+110
+2000
+104.5 ms
+104.5 ms
+0
+100
+1
+4
+8
+12
+16
+Batch size
+1
+2
+3
+4
+5
+6
+7
+4k
+8
+Number of tokens
+Total GPU time
+8k
+16k
+32k
+Number of tokens in prefilling
+Weight decode time
+Figure 7: Total GPU time and weight reconstruction time for Qwen3.8-27B at 4 bpp. Panels (a)
+and (b) use an 8k-token prefix. Multi-token prediction and prefill use batch size one. Curves show
+medians over five runs, with interquartile ranges shaded.
+MiniMax-H3 under a 24 GiB model-state budget. We model a 24 GiB GPU budget for the
+MiniMax-H3 diffusion transformer, with a separate allowance for activations and temporary buffers.
+For each format, we compare the time per denoising step with all weights on the GPU and under
+the 24 GiB budget, where any CPU-resident weights are loaded onto the GPU as needed during the
+step.
+Under the budget in Table 12, the CPU holds 37.72 GiB of the 61.72 GiB BF16 DiT. Loading these
+weights raises denoising time from 26.25 to 32.19 s per step. At the 8 bpp target, only 6.88 GiB for
+INT8 (torchao) and 7.19 GiB for EntroPack remain on the CPU, bringing step times down to 27.94
+and 27.74 s, respectively. At these similar step times, EntroPack has about half the relative L2 error
+of INT8 (0.53% versus 1.04%).
+At the 4 bpp target, NF4 (bnb) and EntroPack keep the entire DiT on the GPU, eliminating these
+transfers and yielding speedups of 1.23× and 1.22× over BF16, respectively. The potential speedup
+is greater when a larger fraction of the baseline weights resides on the CPU and loading those
+weights accounts for a larger share of each denoising step. EntroPack uses only 15.57 GiB at this
+rate, leaving room to improve weight accuracy. Raising the target to 6.12 bpp, the highest tested rate
+that fits, brings GPU model state to 23.94 GiB and reduces relative L2 error from 7.02% to 1.70%.
+The denoiser still fits on the GPU, with 26.52 s per step compared with 26.44 s at 4 bpp.
+Weight storage (bpp)
+Method
+NF4 (bnb)
+EntroPack
+EntroPack
+EntroPack
+INT8 (torchao)
+BF16
+DiT state (GiB)
+Rel. L2 Time per denoising step (s) Speedup
+Target
+Actual
+Total GPU CPU
+(%)
+4
+4
+6.12
+8
+8
+16
+4.5000
+4.0330
+6.2045
+8.0889
+8.0000
+16.0000
+17.39 17.39 0.00
+15.57 15.57 0.00
+23.94 23.94 0.00
+31.19 24.00 7.19
+30.88 24.00 6.88
+61.72 24.00 37.72
+9.14
+7.02
+1.70
+0.53
+1.04
+0.00
+All on GPU 24 GiB budget vs. BF16
+26.26
+26.44
+26.52
+26.59
+26.85
+26.25
+26.26
+26.44
+26.52
+27.74
+27.94
+32.19
+1.23×
+1.22×
+1.21×
+1.16×
+1.15×
+1.00×
+Table 12: MiniMax-H3 DiT storage, weight reconstruction error, and denoising time under a 24 GiB
+model-state budget.
+A.11
+N UMERICAL DTYPE MEASUREMENTS
+EntroPack controls storage bitrate separately from the dtype of the reconstructed weights. To evaluate this property, Table 13 reports compression of seven dtype versions of the reference layer. FP8
+inputs use per-row scaling, and integer inputs use per-tensor scaling before casting, with an offset
+for unsigned values. Each tensor is reconstructed in its input dtype and compared with that input, so
+the reported error measures compression after the initial format conversion.
+26
+Preprint
+Stored rates remain close to targets across these containers. Encoding takes 5.1–8.4 ms and decoding
+0.23–0.41 ms on this layer.
+container
+FP32
+FP32
+FP16
+FP16
+BF16
+BF16
+FP8 E4M3FN
+FP8 E5M2
+INT8
+UINT8
+target bpp stored bpp rel. L2 (%) ↓ encode (ms) ↓ decode (ms) ↓
+4.00
+8.00
+4.00
+8.00
+4.00
+8.00
+4.00
+4.00
+4.00
+4.00
+4.02
+8.05
+4.02
+8.05
+4.02
+8.05
+4.02
+4.02
+4.02
+4.02
+7.19
+0.51
+7.19
+0.51
+7.19
+0.53
+7.54
+7.15
+8.17
+7.76
+5.1
+8.2
+5.3
+8.4
+5.2
+8.4
+5.5
+5.5
+5.1
+5.1
+0.31
+0.41
+0.31
+0.40
+0.23
+0.34
+0.32
+0.31
+0.32
+0.32
+Table 13: Stored rate, reconstruction error, and codec time for seven dtypes on the reference layer.
+Errors use each dtype’s input as the reference, with the UINT8 offset removed.
+B
+A DDITIONAL APPLICATIONS
+EntroPack can combine compressed storage with low-precision computation and can assign different
+rates to individual layers. We evaluate these two uses on Z-Image-Turbo, first retaining FP8 or INT8
+matrix products and then reallocating a fixed storage budget among layers.
+B.1
+FP8 AND INT8 COMPUTATION WITH COMPRESSED STORAGE
+The dtype measurements above concern reconstruction of individual tensors. Here we evaluate
+whether compressed FP8 and INT8 weights retain the runtime benefits of low-precision computation
+during image generation. We first convert Z-Image-Turbo’s linear weights to row-scaled FP8 or
+INT8, then compress them with EntroPack. During inference, weights are reconstructed in those
+formats for low-precision matrix products. Table 14 compares these routes with uncoded FP8 and
+INT8, direct BF16 compression, and the uncompressed BF16 model.
+Both compressed low-precision routes reduce weight storage while preserving faster denoising than
+the BF16 reference. At the 4 bpp target, they store 4.02 bpp, approximately half the 8.01 bpp of
+their uncoded counterparts. Denoising steps take 392 and 393 ms, compared with 511 ms for BF16
+and 343 ms for uncoded FP8. These times include weight reconstruction and matrix multiplication.
+Weight error uses the original BF16 weights as its reference. For FP8 and INT8, it includes initial
+format conversion and compression. At the 6 bpp target, direct BF16 compression has 1.89% weight
+error, compared with 3.11% for the FP8 route and 2.37% for the INT8 route.
+route
+BF16 reference
+FP8 e4m3 container, uncoded
+INT8 container, uncoded
+EntroPack (4 bpp), FP8 container
+EntroPack (4 bpp), INT8 container
+EntroPack (4 bpp), direct BF16
+EntroPack (6 bpp), FP8 container
+EntroPack (6 bpp), INT8 container
+EntroPack (6 bpp), direct BF16
+stored bpp rel. L2 (%) ↓ PSNR ↑ step (ms) ↓
+16.00
+8.01
+8.01
+4.02
+4.02
+4.02
+6.06
+6.06
+6.06
+0.00
+2.65
+1.07
+7.98
+7.34
+7.18
+3.11
+2.37
+1.89
+99.00
+22.21
+20.10
+19.52
+18.88
+19.62
+22.31
+20.12
+26.34
+511.3
+343.1
+342.5
+391.7
+392.5
+550.9
+392.2
+392.0
+553.7
+Table 14: Storage, weight error, image fidelity, and runtime with compressed FP8 and INT8 weights
+on Z-Image-Turbo. Fidelity uses the uncompressed BF16 model as the reference.
+27
+Preprint
+B.2
+AGGRESSIVE NETWORK - WIDE WEIGHT COMPRESSION
+At very low bitrates, a uniform target may spend too little storage on layers that strongly affect image
+structure. Table 15 compares uniform and mixed allocations of the same budget to Z-Image-Turbo’s
+linear weights. The mixed allocation assigns 3 bpp to modulation, embedding, and output layers
+and approximately 2.47 bpp to the remaining layers. Both use approximately 2.5 stored bpp overall.
+At this matched storage, the mixed allocation raises mean SSIM from 0.64 to 0.67.
+allocation
+uniform 2.5 bpp
+sensitive@3 + rest@2.47
+network bpp rel. L2 (%) ↓ PSNR ↑ SSIM ↑
+2.50
+2.50
+20.64
+20.76
+16.82
+16.42
+0.64
+0.67
+Table 15: Uniform and mixed per-layer rate allocation on Z-Image-Turbo at approximately 2.5
+stored bpp. Both allocations are evaluated against the same BF16 reference.
+Figure 8 illustrates the effect of the allocation with generations using the same prompt and seed.
+In this example, the mixed allocation produces more consistent illumination on the face and raised
+hand, improving the visual coherence of the generated image.
+(a) Uniform allocation
+(b) Mixed allocation
+Figure 8: Z-Image-Turbo generations with uniform and mixed rate allocation at 2.50 stored bpp,
+using the same prompt, random seed, and denoising settings.
+C
+A DDITIONAL METHODOLOGICAL DETAILS
+We specify the search settings, per-row allocation algorithm, and GPU coding implementation.
+C.1
+S CALE - SEARCH SETTINGS
+The scale search in Algorithm 1 uses twelve geometric-bisection steps on [10−3 , 8] and a nominal
+sample budget of 218 eight-dimensional vectors. To compare candidate scales on the same data, we
+sample complete rows with a shape-dependent seed, holding them fixed throughout the search.
+Probability-table precision b determines the number of distinct symbols that can receive positive
+frequencies. We start at 11 bits for targets up to 7 bpp and at 12 bits above that. If a full-tensor
+field alphabet exceeds 2b , we increase b and repeat scale selection, up to 15 bits. If the alphabet still
+exceeds this capacity, we coarsen the scale by setting s ← 1.05 s Amax /2b and requantizing until
+the alphabets fit, where Amax is the largest coordinate-alphabet size.
+28
+Preprint
+C.2
+RDO ALLOCATION ALGORITHM
+Algorithm 2 details the refinement in §3.5 under the baseline’s estimated storage budget. Candidate
+fields, fitted row scales, and distortions are precomputed. Each sweep updates the shared probability
+model and selects row candidates through a common rate-penalty search.
+Algorithm 2 Per-row refinement using the baseline storage budget.
+Require: Weights W , baseline (s, b), ratios {ρk } including 1, sweeps T
+1: For each ρk , quantize at ρk s and fit row scales by equation 13
+2: Record candidate fields, scales σr,k , and squared errors Dr,k
+3: Initialize all k(r) to the baseline; let B be its estimated stored bytes
+4: for t = 1, . . . , T do
+5:
+Fit the shared model qθ to the current row selections
+P
+(k) (k)
+6:
+Rr,k ← − v∈r log2 qθ (cv , av ) for every (r, k)
+bmix
+7:
+Estimate the current mixture’s stored bytes B
+P
+bmix )
+8:
+Rbudget ← r Rr,k(r) + 8(B − B
+P
+9:
+Define κλ (r) = arg mink [Dr,k + λRr,k ], L(λ) = r Rr,κλ (r)
+b
+10:
+k ← κ0
+11:
+if L(0) > Rbudget then
+12:
+Set λlo = 0 and bracket λ by doubling a positive upper bound
+13:
+for j = 1, . . . , 20 do
+√
+14:
+λ ← λhi /2 if λlo = 0, otherwise λlo λhi
+b ← κλ
+15:
+Raise λlo to λ if L(λ) > Rbudget ; otherwise lower λhi to λ and retain k
+16:
+end for
+17:
+end if
+b
+18:
+k←k
+19: end for
+20: return the selected fields and row scales {σr,k(r) }
+C.3
+T ILED RANS IMPLEMENTATION
+Tile layout and storage. Independent tile decoding requires a saved set of rANS states and a
+location in the payload. Each tile has J = 32 32-bit terminal states and a 32-bit payload offset,
+requiring 4J + 4 = 132 bytes of tile metadata. For a configured size of S symbols, a tile holds
+V = max(32, ⌊S/9⌋) eight-dimensional vectors. Table 9 lists the defaults, from S = 32768 at 2
+bpp to S = 4096 at 8 bpp. The tensor also stores a final boundary offset and FP32 row scales.
+State normalization. The implementation uses 32-bit rANS states maintained in [215 , 231 ) and
+16-bit payload words. Renormalization transfers words between the state and payload to preserve
+this range. The supported probability precisions b ∈ {9, . . . , 15} give table frequencies M = 2b ≤
+215 , so at most one payload word is needed per symbol.
+Decoder lookup tables. Lookup tables recover a symbol and its frequency interval from the low
+bits of the current rANS state. They reside in shared memory or packed global memory, depending
+on alphabet size and available device resources.
+D
+L IMITATIONS AND FUTURE WORK
+EntroPack’s flexible storage rates require additional work during model conversion and inference.
+Scale search, probability modeling, and entropy coding increase conversion cost relative to a single
+fixed-width quantization pass. Reducing repeated data passes could lower this cost. During inference, the decoder materializes a dense weight tensor before each matrix product, making reconstruction harder to amortize in small workloads. Fusing entropy decoding and weight reconstruction with
+matrix multiplication could avoid this intermediate tensor and reduce memory traffic.
+29
+Preprint
+Activations and key–value caches are produced during inference and would require online compression. Extending EntroPack beyond static weights to these tensors would therefore require probability
+modeling and rate selection to track changing distributions with low latency.
+30

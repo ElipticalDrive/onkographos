@@ -1,0 +1,68 @@
+Stages (d) froxel volumetric fog, (e) local-light shadows and (f) extras. Follows #44 (merged); up to date with main.
+
+## (d) Froxel volumetric fog, replacing the old mist march
+- `src/gfx/froxel_fog.{h,cpp}` + `shaders/froxel_fog.hlsl`, a render system. The volume is built last in HdrModify, and the perf round's merged SSL apply (`screenspace.hlsl` VOL=1) composites it through `froxelFogSample()` (lighting.hlsli), the same single HDR pass the old mist used after #61. With `ssl.enabled` / `ssl.mergeVol` off, the system composites it itself in Translucent (identical image). It uses 160 x 90 x 64 froxels at 1080p (12 px tiles, `fog.volTile`) with log slices from the near plane to 2.2x the camera distance + 40 m (RTS ~280 m, first person ~240 m).
+- **Density**: the same exponential height fog law as `fogAmount()` (weather already raises it in rain), plus the ground mist field (same bake as before: sheets, wind-sheared wisps, pooling in hollows).
+- **Light per froxel**: the key light (sun / moon) with one shadow-map tap and the cloud + explosion-dust shadow (god rays through crowns, cloud gaps and dust; dust casts into the fog), Henyey-Greenstein phase (`fog.volPhaseG` 0.55); the same sky term the analytic fog uses; lightning (`flashLight`); every local light through the clustered list (froxel column -> light tile, slice -> z-bin) with its 2.5D shadow.
+- **Temporal**: the sample depth is jittered every frame and blended with the reprojected previous volume (10 %). Fast brightening bypasses the history (an explosion flash shows in the fog in the same frame), fast darkening shortens it.
+- Integrated front to back with Hillaire's energy-conserving step; composited by depth (one trilinear fetch). `fogAmount()` now starts where the volume ends (`gFrame.fogVolFar`), so the haze is not counted twice.
+- Removed: `shaders/volumetric.hlsl`, `Renderer::volumetrics()`, the mist field, the half-res volumetric target, and the legacy crater-smoke plume path (`smoke.enabled`, off by default; the impact system draws explosion smoke).
+
+## (e) Local-light shadows: 2.5D, inside the shared include
+The `lights.shadowBudget` (8) most important lights that ask for a shadow (lamps, spots, headlights, flares, blast flashes) march 8 steps from the receiver toward the light. The march goes through the terrain heightfield (crater rims, banks, ridges; the soft edge widens with distance) and through the canopy map (tree crowns as a leaf-filtered layer). The same march runs per froxel, so flares and headlights cast shafts past ridges and through tree belts in fog. Grass and falling leaves use a cheaper 3-step variant (`localLightsFoliageDiffuse`, diffuse only).
+**Not shadowed**: walls, vehicles, clutter, props, trunks, single blades. A cube shadow atlas would need per-face re-draws of every system's shadow pass (renderer + device plumbing); see docs/research.md for the reasoning.
+
+## (f) Extras built
+- **Exposure reacts to local light**: the GPU exposure meter adds the mean local illuminance at 3x3 ground probes over the view (`lights.exposureWeight`). A burning flare re-exposes the scene over about a second; a 50 ms blast flash still blows out (the meter is smoothed). One block in atmosphere.hlsl.
+- Realistic flare (50 kcd at 120 m, sinking 1.5 m/s, flicker), weaker blast flash and fireball (the night frame no longer goes fully white except at the flash peak in thick fog).
+- Bloom / glare already responds to bright lights (the existing veiling-glare chain gives halos); no change needed.
+- Proposed, not built: emissive surfaces as lights (fireballs and flares are already lights), probe-based bounce of local light.
+
+## Follow-up
+The barrage cost fix and the night-look calibration were pushed after this PR was merged; they are in #70.
+
+## Cost
+RX 7600 XT, 1080p, headless `--novsync`, alone on the GPU: a helper takes all four GPU slots (see the note below; `RTS_GPU_SLOTS=1` alone does not exclude other sessions' runs). Main (before the perf round's SSL/volumetrics merge) and this branch (before merging that round) ran back to back with `scripts/lights_fog_perf.txt`. Both numbers include their own full-res composite; after the merge both sides fold the composite into the SSL apply, so the comparison holds. "volumetrics" = old mist bake + march + composite on main; mist bake + column pass + inject + integrate + apply here.
+
+| scene | main: volumetrics | this branch: volumetrics |
+|---|---|---|
+| RTS 110 m, day, default fog | 0.451 | 0.481 |
+| RTS night, thick fog, 0 lights | 0.460 | 0.485 |
+| RTS night fog, 16 lamps | (no lights on main) | 0.492 |
+| RTS night fog, 256 lamps | - | 0.490 |
+| first person night fog, 0 lights | 0.514 | 0.415 |
+| first person night fog, 16 lamps + headlights | - | 0.484 |
+| first person night fog, 256 lamps | - | 0.476 |
+
+So in RTS the fog costs +0.025-0.03 ms (+6 %) over the old pass with no lights, and in first person it is 0.1 ms cheaper. The old pass had no sun shafts, local lights or temporal filtering. Measured before two later optimisations (depth cull was in; the per-column sky term and the near-source clamp came after and were not re-measured: the GPU never came free again for an exclusive run). VRAM: fog volumes +22.7 MB, light buffers +5.0 MB, old half-res volumetric target -4.5 MB (frame total 1253 vs 1230 MB).
+
+GPU-alone note: `src/core/gpu_lock.cpp` gives `RTS_GPU_SLOTS=1` only slot 0, so 4-slot runs of other sessions keep running beside it (reported to the main session). The light-count table in #44 was taken that way and is inflated; the clean light-count curve for this branch follows below.
+
+### Light-count curve (night 23:00, `scripts/lights_perf.txt`, clean run: screenspace at its clean 0.62-0.64 ms)
+GPU ms of terrain + opaque stage + water surface + volumetrics (everything that shades lights). Lamps are 600 lm, radius 8 m, spread over the visible ground (240 m RTS, 120 m first person). The light-list build (`lights.cull`) is 0.002-0.03 ms of GPU time.
+
+| lights in view | RTS 110 m | delta | first person | delta |
+|---|---|---|---|---|
+| 0 | 2.39 | - | 2.46 | - |
+| 16 | 2.55 | +0.16 | 2.56 | +0.10 |
+| 256 | 2.72 | +0.33 | 3.05 | +0.60 |
+| 1024 | 3.12 | +0.74 | 4.94 | +2.5 |
+| 4096 | 4.57 | +2.2 | 14.7 | +12.2 |
+| 1024, auto radius up to 40 m (every pixel inside tens of lights) | 14.5 | +12.1 | - | - |
+
+The first-person 4096 case is per-vertex grass (grass.blades 8.9 ms): every blade vertex sat inside ~60 lights. After this run, grass and falling leaves were capped at 16 lights per vertex (commit e5112c9, not re-measured yet). Zero lights cost nothing measurable: the stage-b include is one uniform branch, and the only zero-light cost is the fog difference in the table above. Tested maximum: 4096 lights in view (LIGHT_MAX 8192 on the GPU).
+
+## Verified
+- `--headless --validation` on `scripts/lights.txt` (dusk fog, night lamps, fog + headlights in first person, flare, explosion): 0 `[vk]` errors, no device fault.
+- Screenshots of every cost case: `scripts/lights_cases.txt` -> `captures/lights_case_00..17_*.png`, sheet `captures/lights_cases_sheet.jpg` (RTS / first person x 0-4096 lights, fog with and without lights, day).
+- Screenshots `captures/lights_01..10_*.png` (showcase), `captures/lights_stab_*.png` (static frames and a pan in fog with lights: no trails or ghosting; the frame-to-frame difference is dominated by film grain).
+
+## Not done / not verified
+- Cube shadow atlas for local lights: not built (see above). Walls, vehicles, clutter and trunks do not shadow local lights.
+- Explosion smoke gets local light only on its front (a cheap term). It does not take part in the froxel volume, but it shadows the sun inside the fog through the dust shadow map.
+- Translucent passes after the fog (explosion smoke, rain streaks) are not fogged by the froxel volume. `gFrame.fogVolTex` is there for them.
+- Froxel resolution (12 px, about 4 % depth per slice) softens very sharp beam edges. Right at a bright source the near-source clamp hides most of the blockiness, but a little remains.
+- The blast flash at the peak frame in thick fog still lights the whole fog volume white (one or two frames).
+- From RTS height the dusk sun shafts are faint: the camera looks down through 110 m of mist, so the veil dominates. They read clearly in first person.
+
+🤖 Generated with [Claude Code](https://claude.com/claude-code)

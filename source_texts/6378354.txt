@@ -1,0 +1,72 @@
+Exploring specific warp-level primitives for optimizing histogram building in CUDA
+
+Fast Reductions with Warp Shuffles | Mohamed Elashri
+Skip to main content
+Contents
+Sum values within one warp
+Reuse the reduction pattern
+Handle the final group of inputs
+I used a warp shuffle to reduce the number of atomic updates in the Allen
+PVFinder histogram. When all lanes contribute to the same bin, I can sum within
+the warp and have one lane update the bin.
+Sum values within one warp
+To give a practical example, suppose we want to compute a warp-wide sum. Instead
+of using shared memory or performing multiple atomics, we can simply do this
+using a shuffle-based reduction:
+```
+__inline__ __device__
+float warpReduceSum(float val) {
+  for (int offset = 16; offset > 0; offset /= 2)
+    val += __shfl_down_sync(0xffffffff, val, offset);
+  return val;
+}
+```
+And within a kernel:
+```
+unsigned int thread_in_block =
+    threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z);
+unsigned int lane = thread_in_block % warpSize;
+float value = compute_value();
+
+float warp_sum = warpReduceSum(value);
+
+if (lane == 0) {
+  atomicAdd(&result[bin], warp_sum);
+}
+```
+This approach reduces the number of global atomicAdd calls from 32 to just one
+per warp. If our kernel processes millions of threads, that translates to a
+drastic reduction in atomic contention and total memory traffic.
+CUDA assigns lanes from the linear thread index, with x varying first. In a
+16×2 block, two threads have threadIdx.x == 0, so using x alone would give
+the warp two writers. This example assumes all 32 lanes reach the shuffle and
+target the same bin. For different destination bins, group contributions by
+destination before combining them. CUDA shuffle
+documentation
+Reuse the reduction pattern
+In cases where we want to do reductions that are not simple sums, we can easily
+generalize this pattern. Replacing += with fmaxf, fminf, or logical
+operations like |, &, or ^ allows for fast max-pooling, min-pooling,
+voting, and other collective operations. For example, here's a warp-wide max:
+```
+__inline__ __device__
+float warpReduceMax(float val) {
+  for (int offset = 16; offset > 0; offset /= 2)
+    val = fmaxf(val, __shfl_down_sync(0xffffffff, val, offset));
+  return val;
+}
+```
+In our Allen-based PVFinder implementation, this technique was directly
+applicable to the problem of histogram accumulation. Each thread computes a
+score for a candidate vertex and contributes that score to a shared bin.
+Initially, this was implemented using plain global atomicAdd, which caused
+significant slowdowns under high multiplicity events. Switching to warp-wide
+accumulation and then doing a single atomicAdd per warp thread 0 improved
+throughput by roughly 5-10%. Combining this with block-wide shared memory
+histograms brought us even closer to our performance ceiling.
+Handle the final group of inputs
+If a full warp has fewer valid inputs, keep all lanes in the reduction and give
+the lanes without inputs the identity value, zero for a sum. If some lanes
+cannot enter the shuffle, use a reduction designed for that participating group.
+Replacing the full mask with __activemask() alone does not make the
+fixed-offset tree valid when it reads from an inactive lane.

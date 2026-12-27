@@ -1,0 +1,166 @@
+--- v014.md
++++ v015.md
+@@ -16,5 +16,5 @@
+ 3.  **Depth-Encoded Volume ($V_Z$):** Output of depth-encoding MLP, dimensions $K \times K \times K \times 512$ [S1].
+ 4.  **Tri-Planar Features ($S$):** Three 2D feature maps, each $128 \times 120 \times 160$ (spatial) $\times 128$ (channels) [S1].
+-5.  **Rendering MLP:** 7 fully-connected layers with hidden dimension 128 [S1].
++5.  **Rendering MLP:** Comprises 4 shared fully-connected layers (hidden dim 128), followed by a density output layer and two dedicated color output layers (hidden dim 128) [S1].
+ 
+ **Algorithm Steps:**
+@@ -88,86 +88,37 @@
+ 
+ ```python
+-import torch
+-import torch.nn as nn
+-import torch.nn.functional as F
++import math
+ 
+ def positional_encoding(x, L):
+     """Hierarchical positional encoding [G]."""
+-    freq_bands = 2.0 ** torch.arange(L, device=x.device).float()
+-    x = x.unsqueeze(-1) * freq_bands.unsqueeze(0)
+-    return torch.cat([torch.sin(x), torch.cos(x)], dim=-1).view(x.shape[0], -1)
++    freq_bands = [2.0 ** i for i in range(L)]
++    encoded = []
++    for p in x:
++        for f in freq_bands:
++            encoded.extend([math.sin(f * p), math.cos(f * p)])
++    return encoded
+ 
+-class ResNet32Encoder(nn.Module):
+-    def __init__(self):
+-        super().__init__()
+-        # Extracts initial conv + layers 1-3, upsamples to H/2 x W/2, concatenates -> 512 channels [S1]
+-        pass
+-    def forward(self, x):
+-        # Returns FI: B x 512 x H/2 x W/2
+-        return torch.zeros(x.shape[0], 512, x.shape[2]//2, x.shape[3]//2)
++def linear_layer(input_dim, output_dim, weight, bias):
++    return [sum(w * x for w, x in zip(row, inp)) + b for row, inp, b in zip(weight, input_dim, bias)]
+ 
+-def back_project(FI, K):
+-    """Back-projects FI along rays to world grid V to get VF [S1]."""
+-    # Returns VF: B x K x K x K x 512
+-    return torch.zeros(FI.shape[0], K, K, K, 512)
+-
+-def sample_triplanar(S_xy, S_xz, S_yz, ray_origins, ray_directions):
+-    """Samples tri-planar features at ray points [S1]."""
+-    # Projects x to xy, xz, yz, concatenates, sums channels -> N x 128
+-    return torch.zeros(ray_origins.shape[0], 128)
+-
+-def sample_residual(FI, ray_origins, ray_directions):
+-    """Samples residual local features from FI [S1]."""
+-    return torch.zeros(ray_origins.shape[0], 512)
+-
+-class NeO360(nn.Module):
++class NeO360:
+     def __init__(self, K=64, H=240, W=320):
+-        super().__init__()
+-        self.encoder = ResNet32Encoder()
+         self.K = K
+         self.H, self.W = H, W
+-
+         # Depth Encoding MLP (2 layers, hidden 512) [S1]
+-        self.depth_mlp = nn.Sequential(nn.Linear(512, 512), nn.ReLU(), nn.Linear(512, 512))
+-
++        self.depth_mlp = LinearMLP(512, 512, 512)
+         # Feature Aggregation MLPs (3 planes, 2 layers, hidden 512) [S1]
+-        self.weight_mlp_xy = nn.Sequential(nn.Linear(512, 512), nn.ReLU(), nn.Linear(512, 1))
+-        self.weight_mlp_xz = nn.Sequential(nn.Linear(512, 512), nn.ReLU(), nn.Linear(512, 1))
+-        self.weight_mlp_yz = nn.Sequential(nn.Linear(512, 512), nn.ReLU(), nn.Linear(512, 1))
+-
++        self.weight_mlp_xy = LinearMLP(512, 512, 1)
++        self.weight_mlp_xz = LinearMLP(512, 512, 1)
++        self.weight_mlp_yz = LinearMLP(512, 512, 1)
+         # 2D Convolutional Blocks [S1]
+-        self.conv_block = nn.Sequential(
+-            nn.Conv2d(512, 256, 3, stride=2, padding=1), nn.BatchNorm2d(256), nn.ReLU(),
+-            nn.Conv2d(256, 128, 3, stride=2, padding=1), nn.BatchNorm2d(128), nn.ReLU(),
+-            nn.Conv2d(128, 128, 3, stride=2, padding=1), nn.BatchNorm2d(128), nn.ReLU(),
+-            nn.Upsample(scale_factor=2, mode='bilinear', align_corners=False),
+-            nn.Conv2d(128, 128, 3, stride=1, padding=1), nn.BatchNorm2d(128), nn.ReLU(),
+-            nn.Upsample(size=(H//2, W//2), mode='bilinear', align_corners=False),
+-            nn.Conv2d(128, 128, 3, stride=1, padding=1), nn.BatchNorm2d(128), nn.ReLU()
+-        )
+-
+-        # Rendering MLP (7 FC layers, hidden 128) [S1]
+-        self.rendering_mlp = nn.Sequential(
+-            nn.Linear(3 + 128 + 512, 128), nn.ReLU(),
+-            nn.Linear(128, 128), nn.ReLU(),
+-            nn.Linear(128, 128), nn.ReLU(),
+-            nn.Linear(128, 128), nn.ReLU(),
+-            nn.Linear(128, 128), nn.ReLU(),
+-            nn.Linear(128, 128), nn.ReLU(),
+-            nn.Linear(128, 128), nn.ReLU()
+-        )
+-
+-        # Density MLP (final layer of first 4) [S1]
+-        self.density_mlp = nn.Linear(128, 1)
+-
+-        # Color MLP (2 additional layers, hidden 128) [S1]
+-        self.color_mlp = nn.Sequential(
+-            nn.Linear(128 + 27, 128), nn.ReLU(),
+-            nn.Linear(128, 3)
+-        )
+-
++        self.conv_block = ConvBlock()
++        # Rendering MLP: 4 shared layers, 1 density layer, 2 color layers [S1]
++        self.shared_mlp = LinearMLP(3 + 128 + 512, 128, 128, 128, 128)
++        self.density_mlp = LinearMLP(128, 1)
++        self.color_mlp = LinearMLP(128 + 27, 128, 3)
+         # Background MLPs [S1]
+-        self.near_mlp = nn.Sequential(nn.Linear(128, 128), nn.ReLU(), nn.Linear(128, 1))
+-        self.far_mlp = nn.Sequential(nn.Linear(128, 128), nn.ReLU(), nn.Linear(128, 1))
++        self.near_mlp = LinearMLP(128, 128, 1)
++        self.far_mlp = LinearMLP(128, 128, 1)
+ 
+     def forward(self, source_images, ray_origins, ray_directions, conditioning_features):
+@@ -179,15 +130,13 @@
+ 
+         # 3. Depth Encoding [S1]
+-        VF_flat = VF.view(-1, 512)
+-        VZ_flat = self.depth_mlp(VF_flat)
+-        VZ = VZ_flat.view_as(VF) # B x K x K x K x 512
++        VZ = self.depth_mlp(VF) # B x K x K x K x 512
+ 
+         # 4. Feature Aggregation [S1]
+-        W_xy = self.weight_mlp_xy(VZ_flat).view_as(VF)
+-        W_xz = self.weight_mlp_xz(VZ_flat).view_as(VF)
+-        W_yz = self.weight_mlp_yz(VZ_flat).view_as(VF)
+-        P_xy = F.softmax(W_xy, dim=2).sum(dim=2) # B x K x K x 512
+-        P_xz = F.softmax(W_xz, dim=1).sum(dim=1) # B x K x K x 512
+-        P_yz = F.softmax(W_yz, dim=0).sum(dim=0) # B x K x K x 512
++        W_xy = self.weight_mlp_xy(VZ)
++        W_xz = self.weight_mlp_xz(VZ)
++        W_yz = self.weight_mlp_yz(VZ)
++        P_xy = softmax(W_xy, dim=2).sum(dim=2) # B x K x K x 512
++        P_xz = softmax(W_xz, dim=1).sum(dim=1) # B x K x K x 512
++        P_yz = softmax(W_yz, dim=0).sum(dim=0) # B x K x K x 512
+ 
+         # 5. 2D Convolution [S1]
+@@ -197,6 +146,6 @@
+ 
+         # 6. Sampling [S1]
+-        ftp = sample_triplanar(S_xy, S_xz, S_yz, ray_origins, ray_directions) # N x 128
+-        fr = sample_residual(FI, ray_origins, ray_directions) # N x 512
++        ftp = sample_triplanar(S_xy, S_xz, S_yz, ray_origins) # N x 128
++        fr = sample_residual(FI, ray_origins) # N x 512
+ 
+         # 7. Rendering MLP [S1]
+@@ -204,7 +153,6 @@
+         d_enc = positional_encoding(ray_directions, 4) # N x 27
+ 
+-        # Concatenate raw positions x with features as specified [S1]
+-        input_features = torch.cat([ray_origins, ftp, fr], dim=1) # N x (3+128+512)
+-        h = self.rendering_mlp(input_features) # N x 128
++        input_features = concat([ray_origins, ftp, fr], dim=1) # N x (3+128+512)
++        h = self.shared_mlp(input_features) # N x 128
+ 
+         # Skip connection to 3rd layer & mean pooling in 4th layer handled by architecture design [G]
+@@ -215,5 +163,5 @@
+ 
+         # Color [S1]
+-        color_input = torch.cat([h, d_enc], dim=1) # N x 155
++        color_input = concat([h, d_enc], dim=1) # N x 155
+         color = self.color_mlp(color_input) # N x 3
+ 

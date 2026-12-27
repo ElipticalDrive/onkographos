@@ -1,0 +1,176 @@
+Summary For a matrix multiplication A[M, K] @ B[K, N], wp.tile_matmul handles only one slice of the shared K dimension at a time. It multiplies an A tile covering TK columns by a B tile covering the same TK rows, then accumulates the res...
+
+Native `tile_gemm` function for pipelined GEMM over global arrays · Issue #1907 · NVIDIA/warp · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Native tile_gemm function for pipelined GEMM over global arrays #1907
+New issue
+Copy link
+New issue
+Copy link
+Open
+Enhancement
+Open
+Native tile_gemm function for pipelined GEMM over global arrays#1907
+Enhancement
+Copy link
+Assignees
+Labels
+performanceMeasured regressions and work to improve compile time, execution time, or memory use
+Description
+etaoxing
+opened on Sep 4, 2026
+Issue body actions
+Summary
+For a matrix multiplication A[M, K] @ B[K, N], wp.tile_matmul handles only one slice of the shared K dimension at a time. It multiplies an A tile covering TK columns by a B tile covering the same TK rows, then accumulates the result into a C tile. This is one iteration of the loop over K. To cover the full K dimension, user code must loop over all K / TK slices and load the tiles for each iteration. Warp's example_tile_matmul.py shows this loop explicitly.
+Every wp.tile_matmul call moves the A, B, and C tiles through shared memory and ends with a block synchronization. A cuBLASDx pipeline organizes the work differently. The library owns the loop over the K slices, fetches A and B from global memory several iterations in advance with asynchronous GPU copy mechanisms such as TMA or cp.async, and keeps the C accumulator in registers until the loop is complete. On an RTX PRO 5000, this pipeline matches cuBLASLt for fp32. It delivers 1.9 times the throughput of the tile_matmul loop for fp32 and 3.8 to 5.2 times the throughput for fp16. A builtin that accepts global arrays would make this execution path available to Warp kernels.
+https://docs.nvidia.com/cuda/cublasdx/using_pipelines.html
+https://docs.nvidia.com/cuda/cublasdx/performance.html
+Measurements
+The table reports TFLOP/s on an RTX PRO 5000 using sm_120, libmathdx 0.3.2, and Warp 1.17.0. Every implementation assigns one CUDA thread block (CTA) to each output tile. The Warp implementations run a tile_load and tile_matmul loop under CUDA graph replay. The two Warp columns differ only inside each tile_matmul call: the scalar column uses Warp's own SIMT GEMM, and the MathDx column uses cuBLASDx's shared-memory API (CUBLASDX_API_SMEM, raw pointers to shared-memory A, B, and C), which is the backend enable_mathdx_gemm selects today. The cuBLASDx implementation uses the nvmath-python device API with with_pipeline, enable_input_streaming, and static_block_dim. CUDA events measure 50 launches. For 256 and 512 cubed, every path was timed by CUDA-graph replay instead, because a Python launch loop costs 20 to 40 microseconds per call and would set the floor. The 1024-cubed pipeline number is event-timed but GPU-bound at 70 microseconds per kernel. The library column for the three smaller shapes is cuBLAS through torch with TF32 off, replayed from a graph.
+dtype
+M x N x K
+Warp scalar
+Warp + MathDx (shared-memory)
+cuBLASDx pipeline (our goal)
+cuBLAS or cuBLASLt
+fp32
+256 x 256 x 256
+2.2
+1.6
+5.4
+4.1
+fp32
+512 x 512 x 512
+8.5
+7.2
+16.4
+14.5
+fp32
+1024 x 1024 x 1024
+14.0
+14.4
+30.8
+29.5
+fp32
+2048 x 1024 x 1024
+17.9
+17.5
+34.6
+34.2
+fp16 input, fp32 accumulate
+2048 x 1024 x 1024
+26.2
+30.6
+98.9
+166.5
+fp16 input, fp32 accumulate
+4096 x 4096 x 4096
+32.8
+35.4
+170.4
+202.8
+The pipeline leads Warp by 1.9x to 2.5x from 256 cubed upward and stays level with the library at every fp32 size. Increasing the Warp tile size does not close the gap. In fp32, increasing the tile to 128x128x32 reduces performance to 14.3 TFLOP/s. Each tile_matmul call must read and write the larger accumulator through shared memory, so this cost grows with the tile.
+What about Warp's existing pipelined GEMM example?
+Warp already has a pipelined tile_matmul example in benchmark_tile_matmul_pipelined.py. The same pattern appears in tile_pipelined_gemm_kernel in test_tile_mathdx.py. Before the current tile_matmul call, the code preloads the A and B tiles needed by the next iteration into registers. This can hide some load latency, but it does not change the memory path used by tile_matmul itself.
+The dispatcher still assigns shared-memory storage to all three operands. Before each matrix multiply, it copies the register-resident A and B tiles into shared memory. It also reads and writes the accumulator through shared memory, then synchronizes the block at the end of the iteration. The pattern has no asynchronous copies or multistage buffer, and the accumulator does not remain in registers across iterations.
+The benchmark results reflect those limits. Pipe/Shared compares the runtime of Warp's example pipelined kernel with its non-pipelined shared-memory kernel. For 64x64x32 tiles at 128 threads, the ratio is 0.92, so preloading reduces runtime by 8 percent. For the other six configurations, the ratio ranges from 1.04 to 1.23, meaning that Warp's example pipelined kernel takes 4 to 23 percent longer than the shared-memory baseline. Those runs use the benchmark's default size of 1024 cubed, with tiles from 16x16x16 at 32 threads to 64x64x32 at 64 threads, plus the 2048 x 1024 x 1024 shape. At sizes 256 and 512, where the kernel is latency-bound, the preload helps the 32x32x32 tile by 24 and 12 percent and slows the 64x64 tiles by 6 to 13 percent.
+cuBLASDx gets its speedup from mechanisms that an operation receiving shared-memory tiles cannot use. TMA or cp.async fills a ring buffer several iterations ahead, and mbarrier coordinates reuse of those buffers. The library's own layouts feed the matrix-multiply-accumulate (MMA) instructions. The accumulator remains in registers, and the pipeline runs the output step, called an epilogue, once after processing the full K dimension.
+Proposed API and implementation
+```
+# C_tile = alpha * A[i*TM:(i+1)*TM, :] @ B[:, j*TN:(j+1)*TN]          (new tile, beta = 0)
+c = wp.tile_gemm(a, b, i, j, tile=(TM, TN, TK), alpha=1.0)
+
+# c = alpha * A_rows @ B_cols + beta * c                                 (accumulate into an existing tile)
+wp.tile_gemm(a, b, i, j, c, tile=(TM, TN, TK), alpha=1.0, beta=1.0)
+```
+The arguments a and b are two-dimensional global arrays, either row-major arrays or transposed views. The indices i and j select the output tile. tile=(TM, TN, TK) describes the matrix multiply performed in one loop iteration: a TM x TK slice of A times a TK x TN slice of B. This is the same tile shape accepted by tile_matmul and by cuBLASDx's Size<tile_m, tile_n, tile_k>. The pipeline repeats that operation for all K / TK slices.
+The two forms follow the existing tile_matmul(a, b, alpha) and tile_matmul(a, b, out, alpha, beta) APIs. The first creates a new tile with beta = 0. With the default scalars, the second computes C = A @ B + C; callers can also supply alpha and beta explicitly. The pipeline applies the scaling once in its accumulator.axpby epilogue, so neither form requires another pass over C.
+The result is a normal Warp tile. Overloading tile_matmul for array operands would also work if the overload makes this global-memory contract explicit.
+The first implementation would use the libmathdx CUBLASDX_API_TENSORS API with WITH_PIPELINE, ENABLE_INPUT_STREAMING, 16-byte ALIGNMENT, and BLOCK_SIZE_STRATEGY_FIXED. The fixed block-size strategy lets the kernel continue using its existing block_dim. CUDALibrarySamples/MathDx/libmathdx/cublasdx_pipeline.cpp shows the required call sequence. As with build_lto_dot, Warp would build one LTO object for each combination of tile shape, data type, block dimension, arrangement, and pipeline depth.
+Warp needs four supporting changes:
+TMA descriptors require a device-pipeline object created on the host because their setup uses CUDA driver calls. The C API stores this object in a global-memory buffer. A one-block launch initializes the buffer before the main kernel, after which Warp can cache it by pointer, shape, and stride and capture it in a graph. The C++ API instead passes the object as a __grid_constant__ argument, which Warp's generated kernel signature does not support.
+The pipeline buffer requires BUFFER_SIZE bytes of dynamic shared memory aligned to BUFFER_ALIGNMENT, which is 128 bytes for TMA. Warp's allocator currently provides 16-byte alignment. Placing a C tile in get_layout_smem_c() order beside the pipeline buffer lets the pipeline return its result as a Warp tile.
+Each kernel execution needs one tile-pipeline object. Its constructor and destructor run once per execution. If the kernel loops over output tiles, each iteration calls reset_tile; the dispatcher moves construction to kernel entry rather than rebuilding the pipeline for every tile_gemm call.
+Compile-time checks must require M % TM == 0, N % TN == 0, and K % TK == 0. They must also check 16-byte pointer and stride alignment and require the pipeline depth to be no greater than K / TK. Unsupported cases fall back to the tile_matmul loop.
+The initial version should use fixed_blocksize and the internal accumulator. The heuristic_blocksize mode adds producer warps and requires a launch with the result of get_block_dim(). The cuBLASDx guide also warns that a reusable accumulator disables register trading.
+For C = alpha * (A @ B), the adjoint runs two more pipelined GEMMs: dA += alpha * (dC @ Bᵀ) and dB += alpha * (Aᵀ @ dC). Neither call needs a materialized transpose. If A[M, K] and B[K, N] are dense row-major arrays, Bᵀ can reuse the B pointer with logical shape (N, K) and element strides (1, N). Likewise, Aᵀ can reuse the A pointer with shape (K, M) and strides (1, K).
+Warp 1.17 already uses this idea for the tile_matmul adjoint. tile_transpose aliases a shared-memory tile by swapping its shape and strides; a register tile must first move to shared memory. The tile_matmul dispatcher then builds separate backward LTO functions with the transposed operand's arrangement.
+tile_gemm should apply the layout change before loading from global memory. The host can use cublasdxCreateTensorStrided to describe views of the original allocations and set CUBLASDX_OPERATOR_ARRANGEMENT to match them. The two backward descriptors have sizes Size<M, K, N> and Size<K, N, M>. cuBLASDx can then choose its shared-memory layouts and asynchronous copies for each arrangement without a transpose kernel or another pass through global memory. This adds two layout-specific LTO variants and their device-pipeline objects to the cache. Because the transpose changes only the layout, these variants should remain eligible for ENABLE_INPUT_STREAMING, but both backward layouts need benchmarks.
+Requirements and compile-time cost
+This path requires libmathdx 0.3.2 or newer. Warp's CUDA 13 build pins 0.4.0, but its CUDA 12 build pins 0.3.1, so the initial implementation is limited to CUDA 13. The libmathdx sample also requires NVRTC 13.1 on SM100 and newer architectures.
+Partial tiles are not supported. The global M, N, and K dimensions must be divisible by the corresponding tile dimensions.
+In the nvmath path, code generation takes about 64 seconds of libmathdx NVRTC work per instantiation. The measured breakdown is 23 seconds for copy, 9 seconds for execute, 8 seconds for the partitioner, and 8 seconds for layouts. The shared-memory GEMM takes 1.5 seconds. nvmath finalizes each device function in a separate call, whereas the C sample finalizes all of them together; the compile-time effect of that difference has not been measured.
+The best measured fp32 configuration uses 64x64x32 tiles, 128 threads, and a pipeline depth of 2, allowing three CTAs per streaming multiprocessor (SM). Deeper pipelines and larger tiles reduce occupancy for fp32 and help only on large grids.
+Open design questions
+Should this be a new tile_gemm API or an overload of tile_matmul for array operands?
+Should the dispatcher choose TK and the pipeline depth, or should the caller provide them? A depth of 2 outperformed the default depth that fills shared memory in the fp32 measurements.
+How does finalizing all device functions in one call affect code-generation time?
+Activity
+etaoxing
+added
+feature request
+on Sep 4, 2026
+etaoxing commented on Sep 4, 2026
+etaoxing
+on Sep 4, 2026
+ContributorAuthor
+More actions
+Followup feature to use nvMatmulHeuristics to choose GEMM tile dimensions
+Warp tile GEMM kernels require users to choose TILE_M, TILE_N, TILE_K, and usually block_dim. The best configuration depends on the matrix dimensions, data types, layouts, and target GPU, so values tuned for one workload or architecture may perform poorly on another.
+Instead, Warp could integrate or expose NVIDIA Matmul Heuristics for GEMM-based tile operations. When the user does not provide a tile configuration, Warp could query the heuristic for the current problem and GPU, discard configurations that its backend cannot generate, and specialize the kernel with the best remaining CTA tile dimensions and thread count. An explicit user configuration should always take precedence.
+A possible high-level interface would be:
+```
+# Pseudocode
+wp.tile_gemm(A, B, C, tile_shape="auto")
+
+# Or expose the choice for users who generate their own tile kernels.
+config = wp.matmul_config(M, N, K, dtype=wp.float16, device=device)
+```
+Warp tile shapes must be compile-time constants, so selection would happen on the host before kernel compilation, not inside a running kernel. The selected configuration should become part of the kernel-cache key and be available through logging or an inspection API.
+nvMatmulHeuristics returns complete kernel configurations, including CTA, warp, and instruction tile dimensions, pipeline stages, and split-K settings. These are not generic tile-size recommendations. Warp would therefore need to describe its backend constraints and provide discovery data for Warp-generated kernels, or use the results as a shortlist and benchmark the compatible candidates. If the library is unavailable or returns no compatible configuration, Warp can fall back to its existing default.
+The initial scope could be GEMM-based operations such as tile_matmul or tile_gemm; other tile operations would need different selection models.
+shi-eric
+added the
+Enhancement
+issue type on Sep 11, 2026
+shi-eric
+assigned
+etaoxing
+on Sep 11, 2026
+etaoxing commented on Sep 11, 2026
+etaoxing
+on Sep 11, 2026
+ContributorAuthor
+More actions
+pipelined_tile_gemm.pdf
+some timing experiments on a prototype implementation
+shi-eric
+added
+performanceMeasured regressions and work to improve compile time, execution time, or memory use
+and removed
+feature request
+on Dec 22, 2026
+Sign up for free to join this conversation on GitHub. Already have an account? Sign in to comment
+Metadata
+Metadata
+Assignees
+etaoxing
+Labels
+performanceMeasured regressions and work to improve compile time, execution time, or memory use
+Type
+Enhancement
+Projects
+No projects
+Milestone
+No milestone
+Relationships
+None yet
+Development
+No branches or pull requests
+Issue actions
+Open in GitHub Copilot app
+You can’t perform that action at this time.

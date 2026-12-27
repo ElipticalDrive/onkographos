@@ -1,0 +1,170 @@
+--- v005.md
++++ v006.md
+@@ -20,5 +20,5 @@
+ 
+ ### Data Structures
+-The transfer function $T$ is represented as a lookup table or parametric function mapping density values to color $\mathbf{C}$ and opacity $\alpha$ [S1, unofficial]. The optimization adjusts the stored color entries of the transfer function [S1, unofficial]. The volume fields $F_r$ and $F_o$ are accessed via trilinear interpolation during ray marching [G].
++The transfer function $T$ is represented as a lookup table or parametric function mapping density values to color $\mathbf{C}$ and opacity $\alpha$ [S1, unofficial]. The optimization adjusts the stored color and opacity entries of the transfer function [S1, unofficial]. The volume fields $F_r$ and $F_o$ are accessed via trilinear interpolation during ray marching [G].
+ 
+ ### Rendering Equation
+@@ -31,6 +31,6 @@
+ where:
+ *   $C_i$ is the color of the $i$-th sample, determined by applying the transfer function to the density value $D_i$ of the volume field [S1, unofficial].
+-*   $\alpha_i$ is the opacity of the $i$-th sample, determined by the transfer function [S1, unofficial].
+-*   The term $\prod_{j=1}^{i-1} (1 - \alpha_j)$ represents the transmittance from previous samples [S1, unofficial].
++*   $\alpha_i$ is the opacity of the $i$-th sample, derived from the transfer function applied to the density value $D_i$ [S1, unofficial].
++*   The term $\prod_{j=1}^{i-1} (1 - \alpha_j)$ represents the transmittance accumulated from previous samples [S1, unofficial].
+ 
+ ### Algorithm Steps
+@@ -40,8 +40,8 @@
+     *   Render an image $I_o$ from the optimization field $F_o$ using the current transfer function $T_o$ [S1, unofficial].
+     *   Resolution is fixed at $512 \times 512$ pixels per image per iteration [S1, unofficial].
+-    *   Store intermediate compositing results (transmittance and accumulated color) for the backward pass [S1, unofficial].
++    *   Store intermediate compositing results (per-sample color, opacity, and accumulated color before update) for the backward pass [S1, unofficial].
+ 
+ 2.  **Loss Computation:**
+-    *   Compute the loss $L$ as the difference between $I_o$ and $I_r$ [S1, unofficial]. The optimization minimizes the pixel-wise difference [S1, unofficial]. Common metrics include Mean Squared Error (MSE), though the source notes that various image-based difference measures like RMSE, PSNR, SSIM, or LPIPS can be used for evaluation [S1, unofficial].
++    *   Compute the loss $L$ as the difference between $I_o$ and $I_r$ [S1, unofficial]. The optimization minimizes the pixel-wise difference [S1, unofficial]. Image-based difference measures like root mean squared error (RMSE), peak-signal-to-noise ratio (PSNR), structural similarity index (SSIM), or Learned Perceptual Image Patch Similarity (LPIPS) can be used for evaluation [S1, unofficial].
+ 
+ 3.  **Backward Pass (Gradient Propagation):**
+@@ -66,5 +66,5 @@
+         
+         total_loss = 0.0
+-        grad_T_o = create_zero_array_like(T_o)
++        grad_T_o = [0.0] * len(T_o)
+         
+         for pose in camera_poses:
+@@ -82,7 +82,8 @@
+             # 4. Backward Pass: Compute Gradients w.r.t T_o
+             # Uses reverse-mode AD with the inversion trick
+-            grad_T_o = accumulate_gradients(loss, intermediates, T_o, grad_T_o)
++            grad_T_o = accumulate_gradients(loss, intermediates, I_o, I_r, grad_T_o)
+             
+         # 5. Update Transfer Function
++        # Note: Exact optimizer and learning rate schedule are not specified in the sources [G]
+         T_o = apply_gradient_descent(T_o, grad_T_o, learning_rate, len(camera_poses))
+         
+@@ -93,20 +94,23 @@
+     return {"position": [0.0, 0.0, 0.0], "orientation": [0.0, 0.0, 0.0]}
+ 
+-def create_zero_array_like(T):
+-    # Returns an array of zeros with the same shape as T
+-    return [0.0] * len(T)
+-
+ def render_volume(V, T, pose, resolution):
+     # Standard non-differentiable render for reference
+-    image = [[0.0, 0.0, 0.0] for _ in range(resolution * resolution)]
++    image = []
+     for y in range(resolution):
+         for x in range(resolution):
+             ray = cast_ray(pose, x, y, resolution)
+-            image[y * resolution + x] = composite_ray(V, T, ray)
++            acc_color = [0.0, 0.0, 0.0]
++            acc_trans = 1.0
++            for s in ray.samples:
++                D_i = s.density
++                C_i, alpha_i = T.lookup(D_i)
++                acc_color = [acc_color[c] * (1.0 - alpha_i) + C_i[c] * alpha_i for c in range(3)]
++                acc_trans *= (1.0 - alpha_i)
++            image.append(acc_color)
+     return image
+ 
+ def render_volume_diff(V, T, pose, resolution):
+-    # Differentiable render storing intermediates
+-    image = [[0.0, 0.0, 0.0] for _ in range(resolution * resolution)]
++    # Differentiable render storing intermediates for the inversion trick
++    image = []
+     intermediates = []
+     for y in range(resolution):
+@@ -115,13 +119,15 @@
+             acc_color = [0.0, 0.0, 0.0]
+             acc_trans = 1.0
+-            sample_data = []
++            samples_data = []
+             for i in range(len(ray.samples)):
+                 D_i = ray.samples[i].density
+                 C_i, alpha_i = T.lookup(D_i)
++                # Store state BEFORE update for backward pass reuse
++                samples_data.append({"C_i": C_i, "alpha_i": alpha_i, "acc_color_before": acc_color.copy()})
++                # Composite
+                 acc_color = [acc_color[c] * (1.0 - alpha_i) + C_i[c] * alpha_i for c in range(3)]
+                 acc_trans *= (1.0 - alpha_i)
+-                sample_data.append({"C_i": C_i, "alpha_i": alpha_i, "acc_color_before": acc_color})
+-            image[y * resolution + x] = acc_color
+-            intermediates.append({"samples": sample_data, "acc_trans": acc_trans})
++            image.append(acc_color)
++            intermediates.append({"samples": samples_data, "acc_trans": acc_trans})
+     return image, intermediates
+ 
+@@ -136,10 +142,11 @@
+     return total / count
+ 
+-def accumulate_gradients(loss, intermediates, T_o, grad_T_o):
+-    # Initialize gradient of loss w.r.t final pixel colors
+-    dL_dC_final = [2.0 / len(intermediates) * (I_o[p] - I_r[p]) for p in range(len(intermediates))]
+-    
++def accumulate_gradients(loss, intermediates, I_o, I_r, grad_T_o):
++    # Gradient of MSE w.r.t I_o: 2/N * (I_o - I_r)
++    N = len(intermediates)
++    dL_dC_out = [[(I_o[p][c] - I_r[p][c]) * 2.0 / N for c in range(3)] for p in range(N)]
++
+     for ray_idx, inter in enumerate(intermediates):
+-        dL_dC = dL_dC_final[ray_idx]
++        dL_dC = dL_dC_out[ray_idx]
+         # Traverse samples in reverse order (back to front)
+         for i in range(len(inter["samples"]) - 1, -1, -1):
+@@ -147,16 +154,19 @@
+             C_i = s["C_i"]
+             alpha_i = s["alpha_i"]
+-            acc_color_before = s["acc_color_before"]
+-            
+-            # Derivative propagation using stored intermediates
++            C_in = s["acc_color_before"]
++
++            # Derivatives via chain rule
++            dL_dalpha = sum(dL_dC[c] * (C_i[c] - C_in[c]) for c in range(3))
++            dL_dC_i = [dL_dC[c] * alpha_i for c in range(3)]
+             dL_dC_prev = [dL_dC[c] * (1.0 - alpha_i) for c in range(3)]
+-            dL_dalpha = sum(dL_dC[c] * C_i[c] - dL_dC_prev[c] * alpha_i for c in range(3))
+-            dL_dC_i = [dL_dC[c] * alpha_i for c in range(3)]
+-            
+-            # Accumulate gradients into transfer function entries
+-            # Assuming density is quantized to bins for the lookup table
+-            density_bin = int(s["D_i"] * 100) % len(T_o)
+-            grad_T_o[density_bin] += dL_dalpha + sum(dL_dC_i)
+-            
++
++            # Accumulate gradient for transfer function entry
++            # Density quantization to bins is implementation-dependent [G]
++            bin_idx = int(s["C_i"][0] * 100) % len(T_o)
++            grad_T_o[bin_idx] += dL_dalpha
++            # Color gradients would be accumulated to corresponding color entries
++            # dL_dC_i is used to update color parameters in T_o
++
++            dL_dC = dL_dC_prev
+     return grad_T_o
+ 
+@@ -168,15 +178,6 @@
+ def cast_ray(pose, x, y, resolution):
+     # Returns a ray object with samples
++    # Actual ray marching depends on volume representation and camera projection [G]
+     return {"samples": [{"density": 0.5} for _ in range(10)]}
+-
+-def composite_ray(V, T, ray):
+-    acc_color = [0.0, 0.0, 0.0]
+-    acc_trans = 1.0
+-    for s in ray.samples:
+-        D_i = s.density
+-        C_i, alpha_i = T.lookup(D_i)
+-        acc_color = [acc_color[c] * (1.0 - alpha_i) + C_i[c] * alpha_i for c in range(3)]
+-        acc_trans *= (1.0 - alpha_i)
+-    return acc_color
+ ```
+ 
+@@ -203,5 +204,5 @@
+     *   Computationally expensive due to iterative rendering and AD [S1, unofficial].
+ *   **When to Use:** When comparing two volume fields and wanting to find a transfer function for one that makes it visually match the other, or when analyzing the impact of transfer function changes on image similarity [S1, unofficial].
+-*   **When Not to Use:** When the goal is to optimize the volume field representation itself (use [Neural Radiance Fields](4972-neural-radiance-fields.md) or similar) or when voxel-level accuracy is required rather than image-level similarity [S1, unofficial].
++*   **When Not to Use:** When structural differences between $F_r$ and $F_o$ prevent a matching transfer function from existing [S1, unofficial].
+ 
+ ## Background

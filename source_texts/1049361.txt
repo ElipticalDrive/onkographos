@@ -1,0 +1,138 @@
+Cross-platform Unity 6 package for importing, loading, and rendering 3D Gaussian Splats. Supports Built-in, URP, HDRP, PLY/SOG/SPZ/GLB formats, runtime loading, GPU and CPU sorting, XR, mobile, desktop, and WebGL 2. - Optimize CPU sorting and order uploads for WebGPU by RuyeRuye · Pull Request #3 · arloopa/UnitySplats
+
+Optimize CPU sorting and order uploads for WebGPU by RuyeRuye · Pull Request #3 · arloopa/UnitySplats · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+RuyeRuye
+commented
+Nov 9, 2026
+Copy link
+Copy Markdown
+Contributor
+Why
+I've been using UnitySplats with a large Gaussian model in a browser, and CPU sorting was making the application difficult to use. This PR builds on 2.0.0 to move supported WebGPU sorting off the main thread, reduce the work done by each sort, and avoid preparing and uploading more order data than needed.
+In my project, using a 16.49M-point model and two native workers, I observed:
+Configuration
+Render FPS
+Update responsiveness
+WebGL
+Single-digit
+Long stalls
+WebGPU, both options off
+Single-digit
+Long stalls
+WebGPU, native sorting on, CPU sort optimization off
+Around 120
+Rendering stays responsive, but the sort order takes longer to catch up
+WebGPU, both options on
+Around 120
+Shorter delay before updated results appear
+Enabling native sorting is enough to recover the render FPS in this comparison. The culling/hybrid optimization is not required to reach that frame rate; it reduces sorting work and shortens the time spent drawing an old result. The order-buffer upload is also part of this PR, but these toggle comparisons do not isolate its contribution because WebGPU uses the new buffer path even with both options off.
+These are observations from my project, not a controlled benchmark against a separate, unmodified 2.0.0 checkout. Model loading also feels noticeably faster, but I haven't measured the individual loading stages.
+Why I kept global sorting
+I initially tried using the octree both for culling and for dividing the model into local/incremental sorting blocks. That implementation produced visible errors at block boundaries: sorting within each block did not preserve depth order across blocks, and the renderer's back-to-front transparent compositing made those errors easy to see.
+The octree now only selects visible splats. Each sort still orders the entire selected set globally. Nearby splats use full 32-bit view-depth keys, while distant splats use the high 18 bits of the sortable depth key. The boundary bucket joins the exact range so the two ranges remain correctly ordered relative to each other.
+Both the native and managed hybrid implementations preserve input order for equal keys.
+Main changes
+Optional native CPU sorting using Unity's available precreated workers, with full-precision and near-exact/far-bucket modes.
+Optional octree visibility selection for fully uploaded static uncompressed/Spark sources, including active source selections.
+A WebGPU order StructuredBuffer with visible-prefix uploads. Splat data remains in textures.
+Native output passed to SetData without managed repacking or an additional publication copy. This is still a CPU-to-GPU upload, not GPU zero-copy.
+Reusable sorting buffers and bucket storage. Completed output is uploaded before replacement work starts in the same CPU tick.
+Optional timing logs for sorting, uploads, result age and view changes.
+The existing GPU radix path is unchanged.
+Enabling it and shader compatibility
+Enable Native Web Sort and Enable Cpu Sort Optimization are both off by default in Project Settings > Gsplat.
+WebGPU native sorting requires Unity 6000+, native C/C++ multithreading, cross-origin isolation and available precreated workers. The tested deployment has two workers; the sorter does not increase Unity's worker allocation.
+Near Exact Distance defaults to 40 world units. It is a view-depth distance, not radial distance from the camera. Setting it to 0 uses full 32-bit ordering for all selected splats without disabling culling or asynchronous execution.
+WebGPU uses the order StructuredBuffer even when both options are off. Custom shaders that currently read _OrderTexture need a GSPLAT_ORDER_BUFFER variant targeting shader model 4.5, with that variant reading _OrderBuffer instead of taking the texture branch. The WebGL texture variant remains available at shader target 3.5.
+Without usable native workers, WebGPU keeps the existing main-thread CPU sorter, so large models can remain very slow. WebGL, CPU-skinned models and unsupported inputs also retain their existing paths. A threaded player that cannot start without shared memory still needs a separate non-threaded build or loader fallback. Global merge and compute cutouts remain unavailable on the CPU fallback.
+Trade-offs
+120 FPS is rendering throughput, not the sort update rate. Drawing continues with the last completed result while the next job runs.
+Visibility is tied to that completed result too: newly visible splats that were not in its selection are not drawn until a replacement job completes. Fast turns or teleports can therefore temporarily leave parts of the model missing, not just show an outdated blend order.
+Far quantization operates on view-depth keys, not screen-space error. Large, overlapping or thin distant splats can still show ordering artifacts or flicker. Near Exact Distance is the quality/cost control; increasing it gives more splats exact ordering at a higher sorting cost.
+The multi-camera check is conservative. When multiple compatible cameras are observed, frustum culling is disabled and the renderer sorts the full active source set. This can substantially increase sorting, upload and drawing work. On the transition, the renderer first uploads the full source-ID order, which is not guaranteed to be depth-sorted, until the replacement sort completes. Cameras still share one preferred-camera order; this is a compatibility fallback, not independent per-camera sorting.
+Tree construction is synchronous and can add an initial preparation delay.
+CPU memory
+Sorting storage is allocated from source/output capacity, not the current visible count. Approximate sizes of the main arrays are:
+Storage
+Approximate size
+Native sort scratch
+16 bytes per output-capacity slot, per session
+Managed sort buffers
+12 bytes per output-capacity slot, per sorter
+Octree indices and selection
+8 bytes per source splat in the active set
+Hybrid bucket tables
+Native: 1 MiB per worker per session; managed: 1 MiB per sorter
+Native and managed sort storage are alternative paths, not cumulative costs. The bucket tables are used by the hybrid path.
+A decoded Spark center cache adds about 12 bytes per asset splat and is shared by renderers using that asset. The figures above exclude tree nodes, transformed bounds, other bookkeeping, the original asset and GPU resources. They describe the current storage, not the net memory increase over 2.0.0.
+Testing
+All 67 Editor tests passed on Unity 6000.3.21f1, including sorting stability, exact/bucket boundaries, source selections, cancellation and multi-camera transitions.
+Native sorter tests passed under Emscripten/Node with two workers. The non-threaded fallback tests also passed.
+Full and partial GraphicsBuffer uploads were checked on WebGPU using managed arrays and NativeArray. All four cases passed, including overwriting the source immediately after SetData. This check lives in the host project, separate from the package tests.
+RuyeRuye
+added 2 commits
+November 3, 2026 09:27
+Add opt-in native parallel radix sorting for WebGPU
+…
+2946553
+```
+- Add a standalone pthread-based CPU sorting backend for Unity 6000+ WebGPU players.
+- Preserve stable 32-bit view-depth ordering and active source-ID selection.
+- Compute depth keys once and parallelize histogram, prefix-offset, and scatter stages.
+- Queue renderer jobs fairly and drain worker access before releasing pinned inputs or scratch.
+- Upload native order bytes directly to RGBA8 textures without managed index repacking.
+- Add opt-in settings, worker limits, activation logs, and main-thread Web fallback.
+- Add native gate and standalone WASM tests, with explicit test assembly dependencies.
+- Document threading contracts and Web deployment requirements, including COOP/COEP headers.
+```
+Optimize CPU fallback sorting and WebGPU order uploads
+…
+0405255
+```
+- Add opt-in octree visibility selection followed by a global
+  near-exact/far-bucket view-depth sort.
+- Extend native sorting with hybrid jobs and direct order-buffer
+  uploads, without managed index repacking.
+- Use a StructuredBuffer for WebGPU draw order independently of the
+  feature toggles. Custom order-texture shaders need the
+  GSPLAT_ORDER_BUFFER variant targeting shader model 4.5.
+- Reuse sorting buffers and bucket storage. Upload completed output
+  before starting replacement work in the same CPU tick.
+- Disable frustum culling when multiple compatible cameras share a
+  renderer, restoring the full source-ID set on that transition.
+- Replace the public worker-count option with an internal request cap
+  limited by Unity's available precreated workers.
+- Leave GPU radix sorting unchanged and retain the existing CPU sorter
+  for CPU-skinned or unsupported inputs and Web configurations without
+  usable native workers.
+- Add optional timing logs, documentation and regression tests.
+```
+GrishTad
+commented
+Nov 18, 2026
+Copy link
+Copy Markdown
+Contributor
+Merged, thanks! We’ll add a vertex-buffer capability check for WebGPU and strip the extra shader variants before the next release.
+GrishTad
+merged commit acfa6a1
+into
+arloopa:main
+Nov 18, 2026
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+2 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

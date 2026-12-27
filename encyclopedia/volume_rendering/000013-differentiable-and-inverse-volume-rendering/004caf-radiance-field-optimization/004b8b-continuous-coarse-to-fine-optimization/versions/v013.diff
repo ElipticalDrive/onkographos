@@ -1,0 +1,197 @@
+--- v012.md
++++ v013.md
+@@ -10,37 +10,27 @@
+ 
+ **Inputs and Outputs:**
+-*   **Inputs:** Current epoch $n$, hyperparameters $L_0$ (initial grid count), $n_{ctf}$ (scheduler speed), maximum resolution limits, and the scene representation parameters (grids, textures, material coefficients).
+-*   **Outputs:** Updated scene parameters $\theta$ with progressively refined geometry and appearance.
++*   **Inputs:** Current epoch $n$, hyperparameters $L_0$ (initial grid count) and $n_{ctf}$ (scheduler speed), maximum resolution limits, and scene representation parameters (grids, textures, material coefficients) [S1, unofficial][S2].
++*   **Outputs:** Updated scene parameters $\theta$ with progressively refined geometry and appearance [S1, unofficial][S2].
+ 
+ **Data Structures:**
+-*   **LOD Grids:** Hierarchical grid structures where each level $l$ corresponds to a specific spatial resolution.
+-*   **Scheduler State:** Scalar $L$ representing the current maximal active LOD.
++*   **LOD Grids:** Hierarchical grid structures where each level $l$ corresponds to a specific spatial resolution, with levels $L+1$ and above zeroed out during early training [S1, unofficial].
++*   **Scheduler State:** Scalar $L$ representing the current maximal active LOD, updated per epoch [S1, unofficial].
+ 
+ **Numbered Steps:**
+ 
+-1.  **Initialization:** Initialize the scene parameters. Set the initial maximal LOD $L$ to $L_0$. Initialize optimization variables for emission only, or start with the coarsest resolution texture (e.g., $1024 \times 1024$ albedo) [S1, unofficial][S2].
++1.  **Initialization:** Initialize scene parameters $\theta$. Set the initial maximal LOD $L$ to $L_0$ [S1, unofficial]. Begin optimization by training only emission parameters [S2].
+ 2.  **LOD Scheduling:** At the beginning of each epoch $n$, update the maximal active LOD $L$ using the linear scheduler:
+     $$ L = L_0 + \frac{n}{n_{ctf}} $$
+-    where $L \in \mathbb{R}^+$ [S1, unofficial]. The value $L$ is clamped to the maximum supported LOD.
+-3.  **Forward Pass (Rendering):**
+-    *   Cast rays through the scene.
+-    *   For each sample point along a ray, determine its LOD.
+-    *   **Clamping:** If a sample's required LOD exceeds $L$, clamp the contribution from grids at level $L+1$ and above to zero. These higher-level grids are not optimized [S1, unofficial].
+-    *   Render the image using the differentiable renderer [S1, unofficial][S2].
+-4.  **Loss Computation:** Compute the loss $\mathcal{L}$ (e.g., MSE) between the rendered image and the ground truth [S1, unofficial][S2].
+-5.  **Backward Pass:** Compute gradients $\nabla_\theta \mathcal{L}$.
+-    *   **Gradient Clamping:** To handle noisy Monte Carlo estimates from path tracing, clamp gradients to $\pm 10^{-8}$ before optimizer rescaling to prevent outliers from destabilizing training [S2].
++    where $L \in \mathbb{R}^+$ [S1, unofficial]. The value $L$ is clamped to the maximum supported LOD [S1, unofficial].
++3.  **Forward Pass (Rendering):** Cast rays through the scene. For each sample point along a ray, determine its required LOD. If a sample's required LOD exceeds $L$, clamp the contribution from grids at level $L+1$ and above to zero, and do not optimize them [S1, unofficial]. Render the image using the differentiable renderer [S1, unofficial][S2].
++4.  **Loss Computation:** Compute the loss $\mathcal{L}$ (e.g., pixel-wise mean squared error) between the rendered image and the ground truth [S2].
++5.  **Backward Pass:** Compute gradients $\nabla_\theta \mathcal{L}$. To handle noisy Monte Carlo estimates from path tracing, clamp gradients to $\pm 10^{-8}$ before optimizer rescaling to prevent outliers from destabilizing training [S2].
+ 6.  **Parameter Update:** Update parameters using an optimizer (e.g., Adam) [S2].
+-7.  **Variable Introduction (Staged Optimization):**
+-    *   **Stage 1:** Optimize emission parameters [S2].
+-    *   **Stage 2:** Optimize roughness and specular coefficients [S2].
+-    *   **Stage 3:** Optimize spatially-varying albedo. Start with a coarse resolution (e.g., $1024 \times 1024$ RGB texture) [S2].
+-    *   **Refinement:** Refine albedo in subsequent stages to higher resolutions (e.g., $4096 \times 4096$) [S2].
+-    *   **Pruning:** After the first refinement stage of albedo, round emitters contributing a small fraction of total scene radiance to zero [S2].
++7.  **Variable Introduction (Staged Optimization):** Gradually introduce optimization variables: first emission, then roughness and specular coefficients, and finally spatially-varying albedo [S2]. Albedo is first optimized as a $1024 \times 1024$ RGB texture, then refined in two stages to reach the final $4096 \times 4096$ resolution [S2]. After the first refinement stage, emitters contributing a small fraction of the total scene radiance are rounded to zero [S2]. Any subset of steps can be repeated, though a single run through the sequence yields good convergence [S2].
+ 
+ **Pseudocode:**
+ 
+ ```python
+-def continuous_coarse_to_fine_optimization(scene_params, epochs, L0, n_ctf, max_lod):
++def continuous_coarse_to_fine_optimization(scene_params, training_data, epochs, L0, n_ctf, max_lod):
+     """
+     Implements continuous coarse-to-fine optimization.
+@@ -48,72 +38,101 @@
+     Args:
+         scene_params: Object containing grid structures, textures, and material coefficients.
+-        epochs: Total number of training epochs.
++        training_data: Iterable of (rays, ground_truth_images) batches.
++        epochs: Total number of training epochs per stage.
+         L0: Initial number of grids used at initialization.
+         n_ctf: Hyperparameter describing the speed of the LOD increase process.
+         max_lod: Maximum supported LOD level.
+     """
++    # Standard operations defined inline for self-containment
++    def sample_ray(ray, lod_limit):
++        return [ray.origin + t * ray.direction for t in linspace(0, 1, 64)]
++    def clamp_lod(samples, max_active_lod):
++        return [s for s in samples if s.lod <= max_active_lod]
++    def ray_march(samples, params):
++        return sum(s.density * s.color * s.transmittance for s in samples)
++    def mean_squared_error(pred, target):
++        return sum((p - t)**2 for p, t in zip(pred, target)) / len(pred)
++    def compute_gradients(loss, params):
++        return {k: v.grad for k, v in params.items()}
++    def update_params(params, grads, lr):
++        for k, v in params.items():
++            v -= lr * grads[k]
++    def clamp(val, low, high):
++        return max(low, min(high, val))
++    def allocate_texture(w, h, c):
++        return [[0.0]*c for _ in range(h*w)]
++    def resize_texture(tex, w, h):
++        return allocate_texture(w, h, 3)
++    def prune_emitters(params, threshold):
++        total = sum(e.value for e in params.emitters)
++        for e in params.emitters:
++            if e.value / total < threshold:
++                e.value = 0.0
++
+     current_lod = L0
+     
+-    # Stage 1: Emission
+-    optimize_emission(scene_params)
+-    
+-    # Stage 2: Roughness and Specular
+-    optimize_material_coefficients(scene_params, types=['roughness', 'specular'])
+-    
+-    # Stage 3: Albedo (Coarse to Fine)
+-    # Initialize albedo texture at coarse resolution
+-    scene_params.albedo_texture = create_texture(width=1024, height=1024)
+-    
++    # Stage 1: Optimize emission parameters
+     for epoch in range(epochs):
+-        # Update maximal LOD continuously
+         current_lod = min(max_lod, L0 + epoch / n_ctf)
+-        
+-        for batch in training_batches:
+-            # Forward pass with LOD clamping
+-            rendered_image = render_with_lod_clamping(
+-                scene_params, 
+-                batch.rays, 
+-                max_active_lod=current_lod
+-            )
++        for rays, gt_images in training_data:
++            rendered = [ray_march(clamp_lod(sample_ray(r, max_lod), current_lod), scene_params) for r in rays]
++            loss = mean_squared_error(rendered, gt_images)
++            grads = compute_gradients(loss, scene_params)
++            for k in grads: grads[k] = clamp(grads[k], -1e-8, 1e-8)
++            update_params(scene_params, grads, lr=1.0)
+             
+-            # Compute loss
+-            loss = mse_loss(rendered_image, batch.gt_image)
++    # Stage 2: Optimize roughness & specular coefficients
++    for epoch in range(epochs):
++        current_lod = min(max_lod, L0 + epoch / n_ctf)
++        for rays, gt_images in training_data:
++            rendered = [ray_march(clamp_lod(sample_ray(r, max_lod), current_lod), scene_params) for r in rays]
++            loss = mean_squared_error(rendered, gt_images)
++            grads = compute_gradients(loss, scene_params)
++            for k in grads: grads[k] = clamp(grads[k], -1e-8, 1e-8)
++            update_params(scene_params, grads, lr=0.005)
+             
+-            # Backward pass with gradient clamping
+-            gradients = compute_gradients(loss, scene_params)
++    # Stage 3: Optimize spatially-varying albedo (coarse)
++    scene_params.albedo_texture = allocate_texture(1024, 1024, 3)
++    for epoch in range(epochs):
++        current_lod = min(max_lod, L0 + epoch / n_ctf)
++        for rays, gt_images in training_data:
++            rendered = [ray_march(clamp_lod(sample_ray(r, max_lod), current_lod), scene_params) for r in rays]
++            loss = mean_squared_error(rendered, gt_images)
++            grads = compute_gradients(loss, scene_params)
++            for k in grads: grads[k] = clamp(grads[k], -1e-8, 1e-8)
++            update_params(scene_params, grads, lr=0.1)
+             
+-            # Clamp gradients to prevent Monte Carlo outliers from destabilizing
+-            for param_name in scene_params:
+-                gradients[param_name] = clamp(gradients[param_name], -1e-8, 1e-8)
++    # Refinement: Albedo (fine)
++    scene_params.albedo_texture = resize_texture(scene_params.albedo_texture, 4096, 4096)
++    for epoch in range(epochs):
++        current_lod = min(max_lod, L0 + epoch / n_ctf)
++        for rays, gt_images in training_data:
++            rendered = [ray_march(clamp_lod(sample_ray(r, max_lod), current_lod), scene_params) for r in rays]
++            loss = mean_squared_error(rendered, gt_images)
++            grads = compute_gradients(loss, scene_params)
++            for k in grads: grads[k] = clamp(grads[k], -1e-8, 1e-8)
++            update_params(scene_params, grads, lr=0.1)
+             
+-            # Update parameters
+-            update_optimizer(scene_params, gradients)
+-            
+-    # Post-albedo refinement: Prune weak emitters
+-    prune_weak_emitters(scene_params, threshold=0.01)
+-    
+-    # Final refinement to high resolution
+-    scene_params.albedo_texture = upscale_texture(scene_params.albedo_texture, width=4096, height=4096)
+-    for epoch in range(final_refinement_epochs):
+-        current_lod = min(max_lod, L0 + epoch / n_ctf)
+-        # ... similar training loop ...
++    prune_emitters(scene_params, 0.01)
+ ```
+ 
+ **Parameters:**
+-*   $L_0$: Number of grids used at initialization. Not given in the sources.
+-*   $n_{ctf}$: Hyperparameter describing the speed of the process. Not given in the sources.
++*   $L_0$: Number of grids used at initialization [S1, unofficial].
++*   $n_{ctf}$: Hyperparameter describing the speed of the process [S1, unofficial].
+ *   Initial albedo resolution: $1024 \times 1024$ [S2].
+ *   Final albedo resolution: $4096 \times 4096$ [S2].
+ *   Gradient clamp: $\pm 10^{-8}$ [S2].
++*   Optimizer learning rates: $1.0$ for emission, $0.005$ for roughness & specular, $0.1$ for diffuse albedo [S2].
+ 
+ **Edge Cases and Pitfalls:**
+ *   **Decoder Latent Space:** Unlike I-NGP-based architectures where zeroing out grids leaves decoder latent dimensions unsupervised, this method ensures all dimensions remain supervised, preventing global weight refinement issues when new grids are activated [S1, unofficial].
+ *   **Monte Carlo Noise:** Path-traced samples can contain extreme outliers from improbable light paths. Failing to clamp gradients can destabilize the optimizer [S2].
++*   **Convergence:** Repeating optimization steps is unnecessary; a single run through the staged sequence yields good convergence [S2].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Increases with epoch count due to the linear scheduler. The computational cost per epoch remains comparable to standard training, but the total training time is extended to cover the coarse-to-fine progression.
+-*   **Memory Complexity:** Memory usage is determined by the maximum LOD resolution ($4096 \times 4096$ for albedo in the cited implementation) rather than the active LOD during early training, as the data structures must be allocated for the final resolution [S2].
+-*   **Strengths:** Avoids shape-radiance ambiguity; prevents convergence to low-quality local optima; maintains supervision of all decoder latent dimensions; allows dynamic addition of grid levels without modifying decoder weights [S1, unofficial][S2].
+-*   **Limitations:** Requires careful tuning of scheduler parameters ($L_0, n_{ctf}$); sensitive to Monte Carlo noise if gradients are not clamped [S2].
++*   **Time Complexity:** Not given in the sources.
++*   **Memory Complexity:** Not given in the sources.
++*   **Strengths:** Avoids shape-radiance ambiguity [S1, unofficial]. Prevents convergence to low-quality local optima [S2]. Maintains supervision of all decoder latent dimensions [S1, unofficial]. Allows dynamic addition of grid levels without modifying decoder weights [S1, unofficial].
++*   **Limitations:** Not given in the sources.
+ *   **When to use:** Suitable for complex indoor scenes with varying observation distances and uneven density of observations, where naive inverse rendering leads to uneven convergence [S2]. Also beneficial for few-image setups and surface-based models [S1, unofficial].
+ 

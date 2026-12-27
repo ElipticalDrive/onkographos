@@ -1,0 +1,2361 @@
+Published as a conference paper at ICLR 2027
+L O C O S PLAT: R EAL -T IME F EED -F ORWARD
+3D G AUSSIAN S PLATTING
+WITH M INIMAL 3D R EASONING
+arXiv:2610.04351v3 [cs.CV] 22 Dec 2026
+Sinan Wang∗ , Jinjin He∗ , Yuchen Sun, Duowen Chen, Shenyifan Lu & Bo Zhu
+Georgia Institute of Technology ∗ Equal contribution
+{swang3081,jhe433,ysun748,dchen322,slu361,bo.zhu}@gatech.edu
+A BSTRACT
+Feed-forward 3D Gaussian Splatting (3DGS) increasingly aggregates multi-view
+evidence with heavy learned 3D networks. We propose LoCoSplat (LocalContext Splatting), motivated by the observation that a Gaussian is a local primitive: once depth is predicted, what the 3D stage must add (scale, rotation, opacity) depends on the point cloud around each anchor, and a fixed local average
+of that neighbourhood is enough to supply it, no heavy network required. LoCoSplat realises exactly this average: it splats a 16-d linear projection of the
+point features into a fine and a coarse grid and reads both back at each anchor
+with a 0.14M-parameter pointwise MLP; with no learned 3D network and no
+dynamic sparse computation, its whole encoder runs as one fp16 CUDA graph.
+On RealEstate10K, LoCoSplat outperforms every prior feed-forward method on
+SSIM and LPIPS at 6, 12, and 24 views and on PSNR at 6 and 12 views. It leads
+VolSplat, the prior voxel-aligned state of the art, at every view count (+0.6 PSNR
+at 6 and 12 views; +3.3 at 24, or +0.17 once VolSplat is retrained with our planesweep setting), with a margin that grows under zero-shot transfer to ACID and
+fine-tuning on ScanNet. It reconstructs a 6-view scene in 33 ms on one NVIDIA
+RTX PRO 6000 GPU, the fastest of nine feed-forward methods and 4.2× faster
+than the previous state of the art (3.7× at an equal plane-sweep setting), trains
+2.7× faster (5.9× at 24 views), and uses 6.7× less inference memory. Project
+page: https://sinanw.com/locosplat/.
+1
+I NTRODUCTION
+Feed-forward 3D Gaussian Splatting (Charatan et al., 2024; Chen et al., 2024; Xu et al., 2025) predicts the Gaussian primitives of 3DGS (Kerbl et al., 2023) from a handful of posed images in a
+single forward pass, replacing the per-scene optimization of NeRF and 3DGS (Mildenhall et al.,
+2020; Kerbl et al., 2023) with a learned prior. Pixel-aligned prediction, the dominant approach,
+suffers from multi-view misalignment, and the field’s answer has been to reason with ever-heavier
+learned modules, mostly by moving prediction into 3D: sparse 3D U-Nets and CNNs (Wang et al.,
+2026a; Zhang et al., 2022), 3D cost-volume networks, or long-sequence Mamba/transformer models over image tokens (Ziwen et al., 2025). VolSplat (Wang et al., 2026a), the state of the art of the
+depth-guided voxel-aligned family, predicts depth, voxelizes the unprojected pixels into anchors, and
+then refines the sparse volume with a 17M-parameter sparse 3D U-Net before decoding Gaussians.
+That U-Net is its largest inference cost (∼7 scenes per second): a dynamic-shape sparse computation (Choy et al., 2019) that cannot be captured in a CUDA graph and barely benefits from mixed
+precision, and the dominant training memory as views grow (24-view training takes 159 hours). Behind this trajectory lies an implicit assumption: that aggregating multi-view evidence in 3D requires
+substantial learned 3D capacity.
+Our motivation is a local view of the 3D stage: what a Gaussian needs from its neighbours is
+the kind of low-order local information that a grid computes for free, not a learned 3D network. LoCoSplat (Local-Context Splatting, Fig. 1) keeps the depth-guided voxel-aligned pipeline
+(Section 2.1) up to the anchors: a hybrid monocular–multi-view depth branch and a DPT feature
+head place one anchor per occupied voxel. Its 3D stage is a fixed grid average: each anchor’s feature, linearly projected to 16 dimensions, is averaged into a fine and a coarse grid, and both grids
+1
+Published as a conference paper at ICLR 2027
+Input
+DepthAnything
+ViT-B Encoder
+2D stage
+DPT head
+(depth refine)
+Posed images
+splat
+DPT head
+(features)
+Fine grid
+Anchors
+unproject
+& voxelize
+occupied
+voxels
+0.001
+Coarse grid
+splat
+Multi-view matching
+cost volume
+0.128
+3D stage
+nearest
+query
+@anchor
+0.14M
+fusion MLP
+(+ residual)
+pointwise
+(per-anchor MLP) Gaussian head
+(6.5k)
+Output
+Gaussians
+Rasterization
+1.1ms / view
+Single CUDA graph
+33.0 ms (30.3 FPS)
+Figure 1: LoCoSplat overview. Predicted depth and per-pixel features are unprojected and voxelized into anchors; the 3D stage averages anchor features in a fine and a coarse grid and decodes
+each anchor pointwise. The whole encoder runs as one CUDA graph.
+are read back at the anchor by a 0.14M-parameter pointwise MLP and a pointwise head. With no
+learned 3D network and no dynamic sparse computation, the whole encoder runs as one fp16 CUDA
+graph.
+The motivation is structural: a 3D Gaussian is a local primitive. Once depth is predicted, each
+anchor’s colour and position are determined by its own pixel. The 3D stage must add scale, rotation,
+and opacity, the layout of the surface around the anchor; no single pixel observes this layout, but
+it is determined by the neighbouring points, which a fixed average over a coarser neighbourhood,
+computed for free by a grid, can summarize. The anchors are also so sparse at the working voxel size
+(99.6% have no occupied neighbour at 6 views) that a 33 sparse convolution over them is already
+pointwise (Section 2.4), so any context must come from a coarser scale, which the coarse grid
+supplies. This intuition led to the design.
+We then measure what the 3D stage of this pipeline actually needs (Section 3): very little. A fixed
+grid average read by a pointwise MLP of under 0.2M parameters beats the 17M-parameter U-Net
+by +0.70 PSNR (Table 9). LoCoSplat has the best SSIM and LPIPS of all feed-forward methods
+on RealEstate10K at 6, 12, and 24 views and the best PSNR at 6 and 12, with a margin that grows
+on ACID and ScanNet, and reconstructs a 6-view scene in 33.0 ms (30.3 FPS) on one GPU, 4.2×
+faster than VolSplat (3.7× at an equal plane-sweep setting; 2.4× at equal fp32 precision) with 85%
+less peak inference memory, and trains 2.7× faster (5.9× at 24 views; Table 2).
+Our contributions are:
+• A 3D stage with no learned 3D network, motivated by the locality of a Gaussian, with controlled
+experiments showing that the 3D stage of this pipeline needs very little: a fixed grid average read
+by a pointwise MLP of under 0.2M parameters beats a 17M-parameter sparse 3D U-Net, and the
+minimal coarse context it keeps needs neither learning nor appearance content (Section 3.5).
+• LoCoSplat, a state-of-the-art real-time feed-forward 3DGS method, ahead of VolSplat at 6,
+12, and 24 views, in and out of domain, whose fp16 CUDA-graph encoder reconstructs at 30 FPS
+on one GPU, 4.2× faster with 6.7× less inference memory and 2.7× faster training (Section 3.3).
+• A predictive account of the dense-view collapse of depth-guided reconstruction: an optimization failure of the depth branch governed by the per-candidate plane-sweep disparity; restoring it
+cures the collapse, in LoCoSplat and in a retrained VolSplat (Section 3.5).
+2
+M ETHOD
+LoCoSplat reconstructs a set of 3D Gaussians from V posed images in one forward pass (Fig. 1).
+Its 2D stage (Section 2.1) is a depth-guided pipeline in the VolSplat/DepthSplat family (Wang et al.,
+2026a; Xu et al., 2025): per-view depth and per-pixel features, unprojected and voxelized into anchors (Section 2.2). Its 3D stage (Section 2.3) has no learned 3D network: a fixed local average of
+the point features is read by a pointwise MLP, and a pointwise head decodes each anchor’s Gaussian
+(Section 2.4); Section 2.5 gives the training objective.
+2.1
+D EPTH AND F EATURE P REDICTION
+The input is V images Ii ∈ RH×W ×3 with intrinsics Ki and camera-to-world poses (Ri , ti ). A
+frozen DepthAnythingV2 ViT-B backbone (Yang et al., 2024) provides monocular features, mapped
+2
+Published as a conference paper at ICLR 2027
+Coarse cell 𝐶𝐶𝐻𝐻 (a)
+𝒇𝒇𝑎𝑎
+Anchor 𝒂𝒂
+𝑾𝑾𝟏𝟏
+𝑾𝑾𝟏𝟏
+𝑾𝑾𝟏𝟏
+Concatenation
+𝑀𝑀
+1
+�
+𝑛𝑛𝐻𝐻
+𝑖𝑖∈𝐶𝐶𝐻𝐻 𝑎𝑎
+𝑾𝑾𝟎𝟎
+Pointwise map 𝑔𝑔
+𝒇𝒇′𝑎𝑎
++
+𝒇𝒇′𝑎𝑎 = 𝒇𝒇𝑎𝑎 + 𝑔𝑔 𝒖𝒖0 ; 𝒖𝒖1 ; 𝒇𝒇𝑎𝑎
+ℎ
+Predicted Gaussian 𝑌𝑌𝑎𝑎
+𝑌𝑌𝑎𝑎 = 𝝁𝝁𝑎𝑎 , 𝚺𝚺𝑎𝑎 , 𝛼𝛼𝑎𝑎 , 𝒄𝒄𝑎𝑎 = ℎ 𝒇𝒇′𝑎𝑎
+Figure 2: Local context as a fixed average. Points in the coarse cell CH (a) are projected by W1
+and averaged, with no parameters, into u1 (a); the anchor’s feature gives u0 (a) = W0 fa . The
+pointwise map g fuses [u0 ; u1 ; fa ] residually and the head h decodes Ya (Eqs. (3) to (5)).
+by a trainable linear interface from 768 to 384 channels (ViT-S width); a CNN with a local-window
+cross-view transformer over the two nearest views (Xu et al., 2023) provides matching features, from
+which a plane-sweep cost volume over D=64 inverse-depth candidates {dk } is built. A depthwiseseparable, half-width UniMatch-style regressor turns it into matching probabilities pi [k, p] and the
+∑︁
+coarse inverse depth d˜i (p) = k pi [k, p] dk ; one DPT head (Yang et al., 2024) refines it with the
+monocular features into the full-resolution depth Di , and a second DPT head yields the per-pixel
+feature fi,p ∈ R132 (image, depth, and peak matching probability appended) that enters the 3D
+stage.
+2.2
+A NCHORS
+Every pixel is unprojected along its depth and voxelized at the fine voxel size v=0.001:
+[︃ ]︃
+p
+xi,p = Ri Di (p) Ki−1
++ ti ,
+cv (x) = rnd(x/v) ∈ Z3 .
+1
+(1)
+This gives the point cloud P = {(xi , fi )}i≤n , n = V ·H·W , and the anchor set A = {cv (xi )} of
+occupied voxels, one Gaussian per anchor; anchor a carries the mean position xa and mean feature
+fa of its points. At v = 0.001 almost every occupied voxel holds a single point (Table 7) and at
+6 views only 0.42% of anchors have an occupied 33 neighbour, so anchors are points and the fine
+lattice carries no neighbourhood structure: any context the 3D stage uses must come from a coarser
+scale.
+2.3
+L OCAL -C ONTEXT AGGREGATION
+The role of the 3D stage. Write Ya = (µa , Σa , αa , ca ) for the Gaussian of anchor a. Its colour
+and position are functions of the anchor’s own pixel, (fa , xa ). Scale, rotation, and opacity describe
+the surface around a, which no single pixel observes; they are what the 3D stage has to supply,
+and they depend on the layout of P around a. Since anchors are isolated at the fine voxel size
+(Section 2.2), this information has to be gathered at a coarser scale H, and the simplest fixed operator
+that does so is a local average. With wi (a) = KH (xa , xi ) for a kernel of bandwidth H and a linear
+projection W of the point features, splatting W fi into a grid of cell size H and reading the cell at
+a computes the Nadaraya–Watson estimate (Nadaraya, 1964; Watson, 1964) in its binned form,1
+∑︁
+wi (a) W fi
+uH (a) = i∑︁
+.
+(2)
+i wi (a)
+Because fi carries each point’s depth and peak matching probability alongside its image features, W
+can route geometric information about the neighbourhood (such as its mean depth) into uH as well
+as appearance. The motivation for LoCoSplat is that this fixed average, together with the anchor’s
+own feature, gives a pointwise map enough context to predict the Gaussian without a learned 3D
+network (Fig. 2). Section 3.5 measures what this context is worth, whether it needs to be learned or
+to carry appearance (by replacing uH with an untrained low-pass or with geometric statistics of the
+cell), and how well a learned 3D refiner trains in this pipeline.
+1
+Binning here is a computational device, the same grid accumulation used by binned kernel estimators (Hall
+& Wand, 1996). That analysis concerns density estimation, and we do not rely on it for a guarantee on the
+regression estimate in Eq. (2); what the average is worth is measured empirically in Section 3.5.
+3
+Published as a conference paper at ICLR 2027
+Two grids and a pointwise map. LoCoSplat instantiates Eq. (2) with the box kernel at two scales,
+with a learned 16-d projection per scale, W0 fi and W1 fi . The fine level is the base voxelization
+of Section 2.2 itself: its grid is the anchor lattice cv , and u0 (a) = W0 fa is the projection of the
+anchor’s own mean feature. The coarse level is a grid of cell size H = 0.128 with its own cell index
+cH (x) = rnd(x/H) ∈ Z3 , the same rounding rule as cv so that cell centres sit at integer multiples
+of H; writing nH (c) for the number of points in coarse cell c,
+∑︂
+1
+project & splat:
+fi ↦→ W1 fi ,
+u1 (c) =
+W1 fi ,
+(3)
+nH (c)
+i: cH (xi )=c
+(︁
+)︁
+(︁
+)︁
+query & fuse:
+u1 (a) = u1 cH (xa ) ,
+fa′ = fa + g [u0 (a); u1 (a); fa ] ,
+(4)
+with W0 , W1 ∈ R16×132 , g : R164 → R256 → R256 → R132 , and u1 (c) = 0 for empty cells.
+The splat in Eq. (3) is uH of Eq. (2) with wi (a) = 1[cH (xi ) = cH (xa )]. The fine level needs
+no splat: a nearest-cell splat of W0 fi at cell size v under the same rounding rule, read back at the
+anchor, returns exactly the per-voxel mean W0 fa (a linear map commutes with the mean, and each
+voxel’s mean point lies inside its voxel), so u0 is taken from the base voxelization directly and only
+the coarse level is splatted. The aggregation has no parameters and no data-dependent shape; the 3D
+stage’s only learned parameters are (W0 , W1 ) (4.3k) and g (0.14M).
+2.4
+G AUSSIAN P REDICTION
+A two-layer pointwise MLP h : R132 → R38 → R38 (6.5k parameters) maps fa′ to raw parameters
+(ᾱa , ōa , s̄a , q̄a , c̄a ) ∈ R1+3+3+4+27 , decoded as
+)︁
+(︁
+αa = σ(ᾱa ),
+µa = xa + 3v σ(ōa ) − 12 ,
+(5)
+(︁
+)︁
+sa = clip softplus(s̄a − 4), smin , smax , Σa = R(q̄a /∥q̄a ∥) diag(sa )2 R(q̄a /∥q̄a ∥)⊤ ,
+where σ is the sigmoid, R(·) the rotation matrix of a unit quaternion, and the offset is confined to
+±1.5 fine voxels around the anchor. The colour ca is a degree-2 spherical-harmonics vector whose
+DC term is set from the mean RGB of the anchor’s pixels; h predicts the higher orders. A pointwise
+head suffices because 99.6% of anchors have no occupied 33 neighbour (Section 2.2), so a sparse
+convolution would reduce to its centre tap at almost every anchor (Remark 1); it also keeps the
+pipeline free of sparse-tensor operations.
+2.5
+T RAINING O BJECTIVE
+Following DepthSplat and VolSplat (Xu et al., 2025; Wang et al., 2026a), the network is trained end
+(m)
+to end from RGB supervision alone. Writing ÎG for the m-th of M target views rendered from a
+Gaussian set G with a differentiable rasterizer (Kerbl et al., 2023),
+M [︂
+∑︂
+(︁ (m)
+)︁
+(︁ (m)
+)︁]︂
+L=
+ℓ ÎG(D) , I(m) + β ℓ ÎG(D̃) , I(m) ,
+ℓ(Î, I) = ∥Î − I∥22 + λ LPIPS(Î, I), (6)
+m=1
+with λ = 0.05 and β = 0.9. G(D) is the Gaussian set built from the final depth and G(D̃)
+the one built from the coarse depth of Section 2.1 through the same anchors, 3D stage, and head
+(shared weights); no depth ground truth is used. All models train for 150k steps with AdamW under
+VolSplat’s training protocol (Appendices B.1 and B.2). Nothing in Sections 2.2 to 2.4 has a datadependent shape, so at inference the entire encoder runs as one fp16 CUDA graph (Section 3.3).
+3
+E XPERIMENTS
+3.1
+E XPERIMENTAL S ETUP
+Datasets and protocol. We train on RealEstate10K (Zhou et al., 2018) (256 × 256) and evaluate on VolSplat’s official indices (∼700 test scenes, 8 target views each) at 6, 12, and 24 context
+views; zero-shot generalization uses ACID (Liu et al., 2021) (173 scenes), and indoor transfer follows the FreeSplat protocol (Wang et al., 2024b) on ScanNet (Dai et al., 2017), fine-tuning every
+RealEstate10K checkpoint for 150k steps and evaluating on VolSplat’s official 72-sequence index.
+All our models and our retrained VolSplat follow VolSplat’s official training protocol (Section 2.5
+and Appendix B.2; 4× NVIDIA RTX PRO 6000).
+4
+Published as a conference paper at ICLR 2027
+Table 1: RealEstate10K (Zhou et al., 2018), 6/12/24 views. pixelSplat–GGN are quoted from VolSplat’s retrainings (Wang et al., 2026a); our retraining uses VolSplat’s official protocol (Section 3.1).
+‡
+Pose-free, released checkpoints on their official evaluation paths (AnySplat, QuerySplat: predicted
+target cameras; WorldMirror: ground-truth camera priors; different training corpora and resolutions,
+no retraining). OOM: cannot infer on 96 GB. § Posed (ground-truth cameras), released checkpoint,
+otherwise as ‡ .
+6 views
+Method
+12 views
+24 views
+PSNR↑ SSIM↑ LPIPS↓ PSNR↑ SSIM↑ LPIPS↓ PSNR↑ SSIM↑ LPIPS↓
+pixelSplat (Charatan et al., 2024)
+MVSplat (Chen et al., 2024)
+TranSplat (Zhang et al., 2025)
+DepthSplat (Xu et al., 2025)
+GGN (Zhang et al., 2024)
+28.95
+29.13
+29.62
+30.52
+26.68
+0.900
+0.924
+0.928
+0.931
+0.879
+0.163
+0.091
+0.084
+0.079
+0.133
+OOM
+26.97
+28.00
+28.54
+25.83
+OOM
+0.912
+0.920
+0.919
+0.870
+OOM
+0.101
+0.089
+0.088
+0.142
+OOM
+26.23
+26.65
+26.26
+23.86
+OOM
+0.903
+0.884
+0.880
+0.840
+OOM
+0.108
+0.115
+0.115
+0.171
+AnySplat (Jiang et al., 2025)‡
+WorldMirror (Liu et al., 2026)‡
+QuerySplat (Li et al., 2026)‡
+TokenGS (Ren et al., 2026)§
+23.95
+29.20
+28.74
+30.52
+0.775
+0.914
+0.890
+0.926
+0.145
+0.106
+0.118
+0.122
+25.95
+29.56
+29.60
+30.77
+0.844
+0.921
+0.909
+0.929
+0.118
+0.101
+0.114
+0.119
+27.23
+29.37
+29.98
+30.72
+0.882
+0.920
+0.916
+0.929
+0.108
+0.103
+0.114
+0.121
+VolSplat (reported)
+VolSplat (retrained)
+VolSplat, D=64 (retrained)
+LoCoSplat (ours)
+31.30
+30.93
+—
+31.51
+0.941
+0.938
+—
+0.942
+0.075
+0.078
+—
+0.074
+29.40
+30.86
+—
+31.47
+0.928
+0.939
+—
+0.942
+0.085
+0.077
+—
+0.073
+27.21
+27.24
+30.40
+30.57
+0.896
+0.881
+0.932
+0.934
+0.111
+0.127
+0.083
+0.082
+Baselines and metrics. We compare against pixel-aligned (pixelSplat, MVSplat, TranSplat,
+DepthSplat), post-processed (GGN), and pose-free (AnySplat, WorldMirror, QuerySplat; released
+checkpoints) methods, TokenGS (released checkpoint), FreeSplat on ScanNet, and VolSplat as
+published and retrained, the anchor for all paired analyses (Appendix B.2). We report PSNR,
+SSIM (Wang et al., 2004), and LPIPS (Zhang et al., 2018); all methods are timed with their released code on the same GPU under the same protocol (Appendix A).
+3.2
+M AIN R ESULTS ON R EAL E STATE 10K
+Table 1 reports quality across view counts. LoCoSplat has the best SSIM and LPIPS at every view
+count and the best PSNR at 6 and 12 views: +0.58 PSNR over our retrained VolSplat at 6 views and
++0.61 at 12 (paired, 68% of scenes). Our retrained VolSplat is the stronger 12-view baseline (30.86
+vs. the published 29.40) and anchors every paired comparison (Appendix B.2). At 24 views every
+RealEstate10K-trained method degrades as the context densifies, VolSplat most; LoCoSplat does not
+share the drop: 30.57 PSNR, +3.3 paired over VolSplat (98% of scenes) and +1.2 over WorldMirror,
+which is pretrained on a large multi-dataset corpus and essentially flat in the view count. Section 3.5
+traces VolSplat’s drop to its plane-sweep candidate count: with our D=64 it reaches 30.40, 0.17
+below LoCoSplat (paired). The released checkpoints of TokenGS and QuerySplat trail LoCoSplat
+by 0.7–2.8 PSNR at 6 and 12 views (paired); at 24 views TokenGS, whose 262K Gaussians do not
+grow with the views, is 0.15 higher in PSNR but behind in SSIM and LPIPS. Qualitatively, pixelaligned methods blur and duplicate thin structures at 6 views (Fig. 3); at 24 views VolSplat streaks
+and the pose-free baselines blur branches and text (Fig. 9; 12 views in Fig. 8). These examples are
+selected; random samples, failure cases, and per-baseline win rates are in Appendix E.5.
+3.3
+R EAL -T IME R ECONSTRUCTION
+Table 2 summarizes efficiency at 6 views. The 3D stage has no data-dependent shape (a sort-based
+voxel group-by padded to a static V ·H·W row count, fixed-table gathers and scatters, pointwise g
+and h), so the whole encoder is captured as one fp16 CUDA graph (Appendix B.1). LoCoSplat
+reconstructs 4.2× faster than VolSplat on this path and 2.4× faster at equal fp32 precision (56.9 vs.
+137.0 ms; our D=64 makes VolSplat only 4–8% faster, leaving LoCoSplat 3.7× and 2.2× faster at
+6 views, 3.7× and 2.5× at 24), trains 2.7× faster (13.2 vs. 35.4 h; 27 vs. 159 h at 24 views), and uses
+85% less peak inference memory with 76% fewer trainable parameters; VolSplat gains only 1.4%
+from the same optimizations, as its sparse U-Net resists mixed precision, static shapes, and graph
+capture. Most of the speedup is architectural: removing the U-Net takes the fp32 eager encoder from
+137.0 to 94.4 ms while improving quality (Tables 8 and 9). Against the released baselines, LoCoSplat
+is the fastest at every view count, with the lowest memory among methods whose Gaussian count
+follows the input (2.2× faster than TokenGS, the next fastest; 2.9 vs. 27.3 GB for VolSplat at 24
+5
+Published as a conference paper at ICLR 2027
+Inputs
+MVSplat DepthSplat
+GGN
+AnySplat WorldMirror VolSplat
+Ours
+Ground Truth
+Figure 3: RealEstate10K (Zhou et al., 2018), 6 input views. LoCoSplat (“Ours”) preserves fine
+detail and thin structures with less ghosting; red boxes highlight local differences. Checkpoints
+follow Table 1 (VolSplat: our retraining; AnySplat and WorldMirror: released checkpoints on their
+official evaluation paths).
+Table 2: Six-view reconstruction efficiency (RealEstate10K; same GPU and timing protocol for
+all methods, Appendix A). Baselines run in plain fp32 as released; LoCoSplat on its deployed path
+(fp16, CUDA graph) and in plain fp32. Methods as in Table 1. Training: 4 GPUs, batch 1/GPU,
+wall-clock extrapolated from the measured step rate to 150k steps. ‡ Pose-free, released defaults,
+not retrainable here; AnySplat and WorldMirror are timed at 2522 and evaluated at 4482 and 5182 .
+§
+Released checkpoint, plain fp32.
+Method
+PSNR↑
+Params
+train. / total
+Inference Recon. Peak mem. Train
+Train
+(ms)
+FPS
+(MB)
+(it/s) wall-clock
+pixelSplat
+MVSplat
+DepthSplat
+GGN
+28.95
+29.13
+30.52
+26.68
+119.0 / 119.0 M
+12.0 / 12.0 M
+120.7 / 120.7 M
+12.1 / 12.1 M
+238.5
+93.8
+81.2
+177.0
+4.2
+10.7
+12.3
+5.6
+31,869
+3,528
+7,204
+3,489
+1.05
+2.92
+2.44
+2.25
+∼39.6 h
+∼14.3 h
+∼17.1 h
+∼18.5 h
+AnySplat‡
+WorldMirror‡
+QuerySplat‡
+TokenGS§
+23.95
+29.20
+28.74
+30.52
+886.4 / 1,190.7 M
+1,263.3 / 1,263.3 M
+1,114.6 / 2,260.6 M
+222.0 / 222.0 M
+85.5
+90.8
+652.4
+72.8
+11.7
+11.0
+1.5
+13.7
+3,774
+5,673
+9,777
+1,239
+—
+—
+—
+—
+—
+—
+—
+—
+VolSplat (retrained), fp32
+LoCoSplat, fp32 eager
+LoCoSplat, deployed
+30.93
+31.51
+31.51
+51.4 / 138.0 M
+12.5 / 99.1 M
+12.5 / 99.1 M
+137.0
+56.9
+33.0
+7.3
+17.6
+30.3
+7,271
+3,873
+1,081
+1.18
+3.17
+3.17
+∼35.4 h
+∼13.2 h
+∼13.2 h
+views; Tables 6 and 7); MVSplat and GGN match its trainable-parameter count but run 2.8–5.4×
+slower and lose 2.4 and 4.8 PSNR. The advantage also holds at higher input resolution: at 5122 ,
+LoCoSplat needs 3.4 GB on the deployed path vs. 27.6 GB for VolSplat (Appendix C.7).
+3.4
+G ENERALIZATION : Z ERO -S HOT ACID AND S CAN N ET F INE -T UNING
+Table 3 evaluates RealEstate10K-trained models on ACID without fine-tuning. The margin over VolSplat does not shrink out of domain: it grows to +0.87 PSNR paired (77% of scenes) against +0.58
+in domain, and LoCoSplat also exceeds the PSNR and LPIPS VolSplat reports for its own checkpoint. The released TokenGS and QuerySplat checkpoints trail by 2.15 and 4.61 PSNR (paired;
+81% and 93% of scenes). In Fig. 4, VolSplat’s refinement smears thin structures such as a radio
+tower and the pixel-aligned baselines ghost or dissolve them, which LoCoSplat preserves. Table 4
+fine-tunes LoCoSplat and VolSplat from their RealEstate10K checkpoints under VolSplat’s Scan6
+Published as a conference paper at ICLR 2027
+Inputs
+MVSplat
+DepthSplat
+GGN
+VolSplat
+Ours
+Ground Truth
+Figure 4: Zero-shot ACID (Liu et al., 2021), 6 input views. Models trained on RealEstate10K,
+checkpoints as in Table 3; LoCoSplat preserves thin structures and road markings with less blur and
+ghosting (red boxes).
+Table 3: Zero-shot RE10K→ACID (Liu et al.,
+2021), 6 views. MVSplat, DepthSplat, and
+GGN: VolSplat’s 6-view releases; only VolSplat
+(reported) is quoted, other rows are measured under its official protocol. QuerySplat, TokenGS:
+released checkpoints, run as in Table 1.
+Table 4: ScanNet (Dai et al., 2017), 6 input
+views (72 sequences; a fine-tuning experiment).
+Baselines and VolSplat (reported) quoted from
+VolSplat (Wang et al., 2026a); the last two rows
+use its 150k-step fine-tuning protocol; paired
+analysis in Section 3.4.
+Method
+PSNR↑ SSIM↑ LPIPS↓
+Method
+PSNR↑ SSIM↑ LPIPS↓
+MVSplat
+DepthSplat
+GGN
+QuerySplat
+TokenGS
+30.88
+31.93
+27.45
+28.57
+31.03
+0.911
+0.917
+0.828
+0.833
+0.900
+0.105
+0.097
+0.188
+0.176
+0.189
+FreeSplat
+FreeSplat++
+AnySplat
+WorldMirror
+27.45
+27.45
+19.45
+25.83
+0.829
+0.829
+0.626
+0.819
+0.222
+0.223
+0.344
+0.136
+VolSplat (reported)
+VolSplat (retrained)
+LoCoSplat
+32.65
+32.29
+33.16
+0.932
+0.924
+0.931
+0.092
+0.097
+0.091
+VolSplat (reported)
+VolSplat (retrained)
+LoCoSplat
+28.41
+28.24
+29.16
+0.906
+0.905
+0.911
+0.127
+0.122
+0.115
+Net fine-tuning protocol; the ordering carries over with a wider margin: LoCoSplat gains +0.92
+PSNR over the fine-tuned VolSplat (on all 8 scenes) and lies above every published entry (Fig. 5,
+Appendix E.3). All datasets share v=0.001 and H=0.128 (only near/far changes). On metric ScanNet the same H spans 22 instead of 9 pixels, yet the gain is largest there, and within ACID and
+ScanNet it does not vary with H’s size in pixels (Appendix C.4); changing the input resolution or
+focal length likewise needs no retuning (Appendix C.7). We visualize the rendered depth, Gaussian
+centres and orientations on ScanNet (Fig. 6, Appendix C.5); against its sensor depth, LoCoSplat
+also yields more accurate depth and Gaussian centres closer to the surface than VolSplat.
+3.5
+A BLATIONS AND A NALYSIS
+Statistical protocol. All ablations retrain under VolSplat’s exact 150k-step training protocol with
+identical losses and seeds, changing one component at a time. Gaps between our own models are
+per-scene paired differences; a gap within the replicate noise of repeated training runs (≤0.03 PSNR,
+Appendix B.2) is reported as a tie. Full ablation tables are in Appendix C.3.
+Ablation models. The coarse-source ablations run on the two-grid model: VolSplat’s pipeline
+with the two grids and fusion MLP of Section 2.3 as its 3D stage (trilinear splat and query, 0.16Mparameter g), keeping its 164-d features, sparse-convolutional head, and D=128 (Table 11). The
+level-count controls (Table 12) run on the final LoCoSplat configuration.
+7
+Published as a conference paper at ICLR 2027
+Inputs
+FreeSplat
+AnySplat
+WorldMirror
+VolSplat
+Ours
+Ground Truth
+Figure 5: ScanNet (Dai et al., 2017), 6 input views. LoCoSplat and VolSplat are fine-tuned under
+VolSplat’s protocol, the other methods use released checkpoints (Table 4); LoCoSplat preserves
+shelves and rug patterns with fewer artifacts.
+Input
+Target
+Sensor depth
+LoCoSplat
+VolSplat
+LoCoSplat error VolSplat error
+Figure 6: Rendered depth on ScanNet at a novel view (error |dˆ− d|/d, 0–20%; black and grey: no
+sensor depth). Point clouds and Gaussian orientations of the same scenes in Appendix C.5.
+Removing the U-Net helps under a fixed training protocol. Without the U-Net, fixed grids fused
+by g improve PSNR by +0.71 with eight levels (31.64 vs. 30.93, 6 views) and +0.70 with the two
+levels of LoCoSplat, with 33% fewer trainable parameters and 1.67× higher training throughput
+(Table 9). The gap holds at every matched checkpoint and widens with training: the U-Net’s test
+PSNR plateaus after ∼80k steps while the grid model keeps improving. The gain is specific neither
+to 6 views nor to isolated anchors: with only the 3D stage changed, the two-grid model gains +0.58
+of the full pipeline’s +0.61 at 12 views, the grid 3D stage stays ahead of the U-Net at 24 views
+at either D (+0.70 at D=128, +0.17 at D=64; Table 10), and at a coarser v=0.016, where 81%
+of anchors have an occupied neighbour, the two-grid model still wins by +0.40 (paired, 75% of
+scenes; Appendix C.8). Nor is the fixed average more fragile: under injected pose and depth noise,
+LoCoSplat keeps its lead over VolSplat at every level (Appendix C.6). The 3D stage still needs
+only minimal context: dropping the coarse level costs LoCoSplat 0.13 PSNR (Table 12), four times
+8
+Published as a conference paper at ICLR 2027
+Table 5: Plane-sweep candidate count and the dense-view collapse. Full-budget retrainings of
+LoCoSplat with one component changed. ∆u: adjacent-candidate disparity relative to 6 views,
+D=128 (Eq. (7)); paired ∆PSNR vs. LoCoSplat at the same view count. D=256 and D=32 were
+pre-registered predictions.
+D
+Model
+∆u (rel.)
+PSNR↑ SSIM↑ LPIPS↓
+Paired ∆PSNR LoCoSplat
+vs. LoCoSplat
+better
+12 views
+LoCoSplat, D=256 (pre-reg.) 256
+LoCoSplat
+64
+0.23
+0.92
+28.39
+31.47
+0.895
+0.942
+0.109
+0.073
+−3.08
+—
+99%
+—
+24 views
+VolSplat (retrained)
+VolSplat, D=64 (retrained)
+LoCoSplat, D=128
+LoCoSplat, trilinear fine level
+LoCoSplat, D=32 (pre-reg.)
+LoCoSplat
+0.22
+0.45
+0.22
+0.45
+0.91
+0.45
+27.24
+30.40
+28.08
+30.45
+30.39
+30.57
+0.881
+0.932
+0.888
+0.932
+0.932
+0.934
+0.127
+0.083
+0.114
+0.084
+0.083
+0.082
+−3.3
+−0.17
+−2.49
+−0.12
+−0.18
+—
+98%
+55%
+98%
+65%
+55%
+—
+128
+64
+128
+64
+32
+64
+train loss (5k-step mean)
+0.030
+0.025
+0.020
+0.015
+28.38 dB
+0.010
+28.19 dB
+0.005
+0.000
+0
+20
+Figure 7: 24-view training loss (5k-step
+mean). Both D=128 models plateau at twice
+the loss; the original VolSplat with D=64 follows LoCoSplat. Dots: PSNR on the 24-view
+index at 25k and 50k steps. Curves cover
+the first 90k steps of the 150k-step schedule.
+At 150k, VolSplat with D=64 reaches 30.40
+PSNR (Table 5).
+29.10 dB
+28.90 dB
+40
+60
+training step (k)
+LoCoSplat, D = 64
+LoCoSplat, D = 128
+80
+VolSplat, D = 64
+VolSplat, D = 128
+the replicate noise. This level adds only 0.8 ms and 6k parameters, and its gain grows to 2–4×
+where anchors carry less multi-view evidence: with fewer context views, on extrapolated targets,
+and zero-shot on DL3DV at 5122 (Appendix C.9).
+The coarse context needs neither learning nor appearance. In place of the learned coarse level
+(Table 11), (i) a fixed, untrained low-pass of the fine field (box pooling or Gaussian smoothing) ties it
+on all three metrics, and (ii) a detached 10-channel geometric descriptor with no appearance content
+(density, position offset, per-axis spread, log-depth moments; Appendix B.1) matches it (+0.03, a
+tie). On LoCoSplat, two levels tie four levels within [0.001, 0.008] and eight reaching 0.128; only a
+wider window adds (+0.12 at 2.048, Table 12). A learned attention over neighbouring coarse cells
+adds only +0.09, at 1.6× the encoder time (Appendix C.2).
+The plane-sweep candidate count, not the 3D stage, decides the 24-view drop. Retraining
+LoCoSplat at 24 views with one change reverted at a time (Table 5), trilinear fine splatting costs
+0.1 PSNR, whereas VolSplat’s D=128 plane-sweep candidates (instead of 64) reproduce its failure
+(28.08 PSNR, worse on 98% of scenes) with every 3D-stage component in place; every degrading
+24-view model runs 128 candidates and no 64-candidate model collapses. With 128, 4 of 5 trainings across models and seeds collapse, and widening the matching pair to restore ∆u prevents it
+with all 128 kept (Appendix D.4). Denser official indices shrink the matching baseline B, and the
+per-candidate disparity ∆u ∝ B/(D − 1) of the failing configuration is half that of the healthy
+ones (Appendix D). Collapsed models have a switched-off multi-view depth head (the same one-hot
+candidate at every pixel, depth carried by the monocular path), whereas healthy ones are peaked
+and input-dependent (Table 19). The account passed both pre-registered tests: D=256 at 12 views
+(∆u = 0.23) collapses (−3.08 paired, 99% of scenes) and D=32 at 24 views (∆u = 0.91) stays
+healthy (−0.18). The converse holds on the baseline itself: retraining the original VolSplat at 24
+views with D=64 and nothing else changed puts it on the healthy loss trajectory of LoCoSplat
+(Fig. 7) and, at full budget, gives a healthy depth branch and 30.40 PSNR, +3.16 over D=128
+(Tables 5 and 19), so the drop is a property of the depth branch’s candidate spacing, not of the 3D
+stage.
+9
+Published as a conference paper at ICLR 2027
+4
+R ELATED W ORK
+Per-scene novel view synthesis. NeRF (Mildenhall et al., 2020) and its successors (Barron et al.,
+2021; Fridovich-Keil et al., 2022; Müller et al., 2022; Barron et al., 2023) and 3D Gaussian Splatting (Kerbl et al., 2023; Lu et al., 2024; Fan et al., 2024; Ren et al., 2025) optimize each scene; we
+target the feed-forward regime, where reconstruction itself must be fast.
+Feed-forward 3DGS. Generalizable NVS networks (Yu et al., 2021; Wang et al., 2021; Chen
+et al., 2021) amortize reconstruction across scenes; pixelSplat (Charatan et al., 2024) and MVSplat (Chen et al., 2024) predict pixel-aligned Gaussians from epipolar or cost-volume features;
+TranSplat (Zhang et al., 2025), DepthSplat (Xu et al., 2025), and FreeSplat (Wang et al., 2024b;
+2026b) improve depth estimation and cross-view fusion; GGN (Zhang et al., 2024) and AnySplat (Jiang et al., 2025) post-process pixel-aligned Gaussians, and WorldMirror (Liu et al., 2026)
+predicts them jointly with geometry. A pose-free line (Ye et al., 2025; Huang & Mikolajczyk,
+2025), to which AnySplat and WorldMirror also belong, builds on DUSt3R- and VGGT-style geometry transformers (Wang et al., 2024a; 2025) pretrained on large multi-dataset corpora, while
+SelfSplat (Kang et al., 2025) does so without 3D priors; these models change the inputs and the
+training data rather than the 3D stage, so we report them as released, for reference. VolSplat (Wang
+et al., 2026a) unprojects per-pixel features along predicted depth, voxelizes them, refines the sparse
+volume with a 3D U-Net (Çiçek et al., 2016; Choy et al., 2019), and decodes one Gaussian per
+occupied voxel; related systems likewise lean on sparse 3D CNNs (Zhang et al., 2022) or volumetric fusion (Miao et al., 2025), while Long-LRM (Ziwen et al., 2025) instead scales a long-sequence
+Mamba/transformer model over image tokens. TokenGS (Ren et al., 2026) and QuerySplat (Li et al.,
+2026) decode a fixed Gaussian budget from learned queries; LoCoSplat keeps per-pixel anchors and
+needs no learned 3D aggregation.
+Multi-resolution grids and efficient inference. Instant-NGP (Müller et al., 2022) popularized
+multi-resolution feature grids with tiny MLPs for per-scene optimization, on a long line of grid and
+octree structures (Meagher, 1982; Riegler et al., 2017; Koneputugodage et al., 2023; Fridovich-Keil
+et al., 2023). Our grids store no learned scene content and are rebuilt from the input images at
+every forward pass: they are a splat-and-query aggregation structure that computes binned local
+means of point features, in the sense of binned kernel estimators (Hall & Wand, 1996), not a learned
+representation.
+5
+C ONCLUSION
+We have presented LoCoSplat, a real-time feed-forward 3DGS method whose 3D stage has no
+learned 3D network, only a fixed average that a grid computes for free. Its premise is that a Gaussian
+is local: once depth is known, the 3D stage has only to supply the surface layout around each anchor.
+Controlled ablations show that this 3D stage needs very little: a fixed low-pass context read by a
+tiny pointwise map beats the sparse 3D U-Net under an identical training protocol at two voxel
+sizes and trains faster, and the minimal coarse context that remains useful needs neither learning nor
+appearance content. LoCoSplat outperforms VolSplat on every metric at 6, 12, and 24 views, in and
+out of domain, and runs as a single fp16 CUDA graph at 30 FPS, 4.2× faster than VolSplat and the
+fastest of nine feed-forward methods. A second finding lies outside the 3D stage: for this pipeline the
+24-view collapse is governed by the per-candidate plane-sweep disparity, and a disparity-resolution
+account of it predicted, before training, a new collapse, a healthy dense-view model, and a cure.
+Limitations. Our 3D-stage comparisons cover only VolSplat’s U-Net and a learned local attention,
+which recovers +0.09 PSNR at 1.6× the encoder time (Appendix C.2). All models are trained
+at 256 × 256: at other resolutions and focal lengths we report only the voxel sizes and the cost
+(Appendix C.7), and DL3DV only zero-shot (Appendix C.9). Like other posed methods, LoCoSplat
+relies on accurate camera poses (Appendix C.6). The geometry is depth-dominated: the head moves
+each centre at most 1.5v from its anchor (Eq. (5)), so the 3D layout inherits the quality of the depth
+prediction, the Gaussians’ orientations do not follow the surface (Appendix C.5), and the 24-view
+collapse indeed occurs in the depth branch. The plain mean is optimal only for a smooth field
+with homoscedastic noise (Appendix C.2) and blurs across surfaces at occlusion boundaries, and the
+pointwise head relies on anchor isolation (Remark 1), which we tested only with sub-pixel voxels.
+10
+Published as a conference paper at ICLR 2027
+AI USE STATEMENT
+We used LLM-based assistants in three ways. First, for writing: to draft sections of the paper
+from the authors’ notes, results, and outlines, to polish the text, and to check compliance with the
+conference template. Second, for retrieval and discovery: to help find related work. Third, as coding
+assistants: part of the implementation, evaluation, and plotting code was generated by LLM-based
+tools under the authors’ supervision. They were not used to generate research ideas, hypotheses,
+theory, proofs, or methods, and every claim and number in the paper originates from the authors’
+own work. All drafted or edited text and all generated code were reviewed by the authors, who take
+full responsibility for the content of this paper.
+E THICS STATEMENT
+We use only public research datasets (RealEstate10K, ACID, ScanNet, DL3DV) under their licenses;
+no new data were collected and no human subjects were involved. Our contribution lowers the cost
+of existing feed-forward reconstruction rather than enabling new capabilities, and carries the same
+dual-use considerations as prior work in the area. We are not aware of any conflicts of interest.
+R EPRODUCIBILITY STATEMENT
+All models, including our retrained VolSplat baseline, follow VolSplat’s public training protocol and
+official evaluation indices (Section 3.1). Architecture and optimizer details are in Appendix B.1,
+the timing protocol and hardware in Appendix A, the paired-comparison protocol in Section 3.5
+and Appendix B.2, and the selection procedure for qualitative figures in Appendices E.1 and E.2.
+Code, configurations, evaluation indices, and checkpoints are available at https://github.
+com/swang3081/LoCoSplat.
+R EFERENCES
+Jonathan T. Barron, Ben Mildenhall, Matthew Tancik, Peter Hedman, Ricardo Martin-Brualla, and
+Pratul P. Srinivasan. Mip-NeRF: A multiscale representation for anti-aliasing neural radiance
+fields. In Int. Conf. Comput. Vis., pp. 5855–5864, 2021.
+Jonathan T. Barron, Ben Mildenhall, Dor Verbin, Pratul P. Srinivasan, and Peter Hedman. Zip-NeRF:
+Anti-aliased grid-based neural radiance fields. In Int. Conf. Comput. Vis., pp. 19697–19705, 2023.
+David Charatan, Sizhe Lester Li, Andrea Tagliasacchi, and Vincent Sitzmann. pixelSplat: 3D Gaussian splats from image pairs for scalable generalizable 3D reconstruction. In IEEE Conf. Comput.
+Vis. Pattern Recog., pp. 19457–19467, 2024.
+Anpei Chen, Zexiang Xu, Fuqiang Zhao, Xiaoshuai Zhang, Fanbo Xiang, Jingyi Yu, and Hao Su.
+MVSNeRF: Fast generalizable radiance field reconstruction from multi-view stereo. In Int. Conf.
+Comput. Vis., pp. 14124–14133, 2021.
+Yuedong Chen, Haofei Xu, Chuanxia Zheng, Bohan Zhuang, Marc Pollefeys, Andreas Geiger, TatJen Cham, and Jianfei Cai. MVSplat: Efficient 3D Gaussian splatting from sparse multi-view
+images. In Eur. Conf. Comput. Vis., pp. 370–386. Springer, 2024.
+Christopher Choy, JunYoung Gwak, and Silvio Savarese. 4D spatio-temporal ConvNets: Minkowski
+convolutional neural networks. In IEEE Conf. Comput. Vis. Pattern Recog., pp. 3075–3084, 2019.
+Özgün Çiçek, Ahmed Abdulkadir, Soeren S. Lienkamp, Thomas Brox, and Olaf Ronneberger. 3D
+U-Net: Learning dense volumetric segmentation from sparse annotation. In Medical Image Computing and Computer-Assisted Intervention (MICCAI), pp. 424–432. Springer, 2016.
+Angela Dai, Angel X. Chang, Manolis Savva, Maciej Halber, Thomas Funkhouser, and Matthias
+Nießner. ScanNet: Richly-annotated 3D reconstructions of indoor scenes. In IEEE Conf. Comput.
+Vis. Pattern Recog., pp. 5828–5839, 2017.
+Zhiwen Fan, Kevin Wang, Kairun Wen, Zehao Zhu, Dejia Xu, and Zhangyang Wang. LightGaussian: Unbounded 3D Gaussian compression with 15x reduction and 200+ FPS. In Adv. Neural
+Inform. Process. Syst., volume 37, pp. 140138–140158, 2024.
+11
+Published as a conference paper at ICLR 2027
+Sara Fridovich-Keil, Alex Yu, Matthew Tancik, Qinhong Chen, Benjamin Recht, and Angjoo
+Kanazawa. Plenoxels: Radiance fields without neural networks. In IEEE Conf. Comput. Vis.
+Pattern Recog., pp. 5501–5510, 2022.
+Sara Fridovich-Keil, Giacomo Meanti, Frederik Rahbæk Warburg, Benjamin Recht, and Angjoo
+Kanazawa. K-Planes: Explicit radiance fields in space, time, and appearance. In IEEE Conf.
+Comput. Vis. Pattern Recog., pp. 12479–12488, 2023.
+Peter Hall and Matthew P. Wand. On the accuracy of binned kernel density estimators. Journal of
+Multivariate Analysis, 56(2):165–184, 1996.
+Ranran Huang and Krystian Mikolajczyk. No pose at all: Self-supervised pose-free 3D Gaussian
+splatting from sparse views. In Int. Conf. Comput. Vis., pp. 27947–27957, 2025.
+Lihan Jiang, Yucheng Mao, Linning Xu, Tao Lu, Kerui Ren, Yichen Jin, Xudong Xu, Mulin Yu,
+Jiangmiao Pang, Feng Zhao, Dahua Lin, and Bo Dai. AnySplat: Feed-forward 3D Gaussian
+splatting from unconstrained views. ACM Trans. Graph., 44(6):257:1–257:16, 2025.
+Gyeongjin Kang, Jisang Yoo, Jihyeon Park, Seungtae Nam, Hyeonsoo Im, Sangheon Shin, Sangpil
+Kim, and Eunbyung Park. SelfSplat: Pose-free and 3D prior-free generalizable 3D Gaussian
+splatting. In IEEE Conf. Comput. Vis. Pattern Recog., pp. 22012–22022, 2025.
+Bernhard Kerbl, Georgios Kopanas, Thomas Leimkühler, and George Drettakis. 3D Gaussian splatting for real-time radiance field rendering. ACM Trans. Graph., 42(4):139:1–139:14, 2023.
+Chamin Hewa Koneputugodage, Yizhak Ben-Shabat, and Stephen Gould. Octree guided unoriented
+surface reconstruction. In IEEE Conf. Comput. Vis. Pattern Recog., pp. 16717–16726, 2023.
+Yinglong Li, Donghui Shen, Xiaoyu Zhang, Zhichao Ye, Hongyu Wu, Aimin Hao, Guofeng Zhang,
+and Haomin Liu. QuerySplat: Decoupling geometry and appearance representations in 3DGS
+prediction. arXiv preprint arXiv:2608.01186, 2026.
+Andrew Liu, Richard Tucker, Varun Jampani, Ameesh Makadia, Noah Snavely, and Angjoo
+Kanazawa. Infinite nature: Perpetual view generation of natural scenes from a single image.
+In Int. Conf. Comput. Vis., pp. 14458–14467, 2021.
+Yifan Liu, Zhiyuan Min, Zhenwei Wang, Junta Wu, Tengfei Wang, Yixuan Yuan, Yawei Luo, and
+Chunchao Guo. WorldMirror: Universal 3D world reconstruction with any-prior prompting. In
+Int. Conf. Mach. Learn., 2026.
+Ilya Loshchilov and Frank Hutter. Decoupled weight decay regularization. In Int. Conf. Learn.
+Represent., 2019.
+Tao Lu, Mulin Yu, Linning Xu, Yuanbo Xiangli, Limin Wang, Dahua Lin, and Bo Dai. ScaffoldGS: Structured 3D Gaussians for view-adaptive rendering. In IEEE Conf. Comput. Vis. Pattern
+Recog., pp. 20654–20664, 2024.
+Donald Meagher. Geometric modeling using octree encoding. Computer Graphics and Image
+Processing, 19(2):129–147, 1982.
+Sheng Miao, Jiaxin Huang, Dongfeng Bai, Xu Yan, Hongyu Zhou, Yue Wang, Bingbing Liu, Andreas Geiger, and Yiyi Liao. EVolSplat: Efficient volume-based Gaussian splatting for urban view
+synthesis. In IEEE Conf. Comput. Vis. Pattern Recog., pp. 11286–11296, 2025.
+Ben Mildenhall, Pratul P. Srinivasan, Matthew Tancik, Jonathan T. Barron, Ravi Ramamoorthi, and
+Ren Ng. NeRF: Representing scenes as neural radiance fields for view synthesis. In Eur. Conf.
+Comput. Vis., pp. 405–421. Springer, 2020.
+Thomas Müller, Alex Evans, Christoph Schied, and Alexander Keller. Instant neural graphics primitives with a multiresolution hash encoding. ACM Trans. Graph., 41(4):102:1–102:15, 2022.
+Elizbar A. Nadaraya. On estimating regression. Theory of Probability & Its Applications, 9(1):
+141–142, 1964.
+12
+Published as a conference paper at ICLR 2027
+Jiawei Ren, Michal Tyszkiewicz, Jiahui Huang, and Zan Gojcic. TokenGS: Decoupling 3D gaussian
+prediction from pixels with learnable tokens. In Proceedings of the IEEE/CVF Conference on
+Computer Vision and Pattern Recognition (CVPR), pp. 15365–15375, 2026.
+Kerui Ren, Lihan Jiang, Tao Lu, Mulin Yu, Linning Xu, Zhangkai Ni, and Bo Dai. Octree-GS:
+Towards consistent real-time rendering with LOD-structured 3D Gaussians. IEEE Trans. Pattern
+Anal. Mach. Intell., 2025. doi: 10.1109/TPAMI.2025.3568201.
+Gernot Riegler, Ali Osman Ulusoy, and Andreas Geiger. OctNet: Learning deep 3D representations
+at high resolutions. In IEEE Conf. Comput. Vis. Pattern Recog., pp. 3577–3586, 2017.
+Jianyuan Wang, Minghao Chen, Nikita Karaev, Andrea Vedaldi, Christian Rupprecht, and David
+Novotny. VGGT: Visual geometry grounded transformer. In IEEE Conf. Comput. Vis. Pattern
+Recog., pp. 5294–5306, 2025.
+Qianqian Wang, Zhicheng Wang, Kyle Genova, Pratul P. Srinivasan, Howard Zhou, Jonathan T.
+Barron, Ricardo Martin-Brualla, Noah Snavely, and Thomas Funkhouser. IBRNet: Learning
+multi-view image-based rendering. In IEEE Conf. Comput. Vis. Pattern Recog., pp. 4690–4699,
+2021.
+Shuzhe Wang, Vincent Leroy, Yohann Cabon, Boris Chidlovskii, and Jerome Revaud. DUSt3R:
+Geometric 3D vision made easy. In IEEE Conf. Comput. Vis. Pattern Recog., pp. 20697–20709,
+2024a.
+Weijie Wang, Yeqing Chen, Zeyu Zhang, Hengyu Liu, Haoxiao Wang, Zhiyuan Feng, Wenkang Qin,
+Feng Chen, Jia-Wang Bian, Zheng Zhu, Donny Y. Chen, and Bohan Zhuang. VolSplat: Rethinking
+feed-forward 3D Gaussian splatting with voxel-aligned prediction. In Eur. Conf. Comput. Vis.,
+2026a.
+Yunsong Wang, Tianxin Huang, Hanlin Chen, and Gim Hee Lee. FreeSplat: Generalizable 3D
+Gaussian splatting towards free view synthesis of indoor scenes. In Adv. Neural Inform. Process.
+Syst., volume 37, pp. 107326–107349, 2024b.
+Yunsong Wang, Tianxin Huang, Hanlin Chen, and Gim Hee Lee. FreeSplat++: Generalizable 3D
+Gaussian splatting for efficient indoor scene reconstruction. IEEE Trans. Pattern Anal. Mach.
+Intell., 48(7):7749–7765, 2026b.
+Zhou Wang, Alan C. Bovik, Hamid R. Sheikh, and Eero P. Simoncelli. Image quality assessment:
+From error visibility to structural similarity. IEEE Trans. Image Process., 13(4):600–612, 2004.
+Geoffrey S. Watson. Smooth regression analysis. Sankhyā: The Indian Journal of Statistics, Series
+A, 26(4):359–372, 1964.
+Haofei Xu, Jing Zhang, Jianfei Cai, Hamid Rezatofighi, Fisher Yu, Dacheng Tao, and Andreas
+Geiger. Unifying flow, stereo and depth estimation. IEEE Trans. Pattern Anal. Mach. Intell., 45
+(11):13941–13958, 2023.
+Haofei Xu, Songyou Peng, Fangjinhua Wang, Hermann Blum, Daniel Barath, Andreas Geiger, and
+Marc Pollefeys. DepthSplat: Connecting Gaussian splatting and depth. In IEEE Conf. Comput.
+Vis. Pattern Recog., pp. 16453–16463, 2025.
+Lihe Yang, Bingyi Kang, Zilong Huang, Zhen Zhao, Xiaogang Xu, Jiashi Feng, and Hengshuang
+Zhao. Depth anything V2. In Adv. Neural Inform. Process. Syst., volume 37, pp. 21875–21911,
+2024.
+Botao Ye, Sifei Liu, Haofei Xu, Xueting Li, Marc Pollefeys, Ming-Hsuan Yang, and Songyou Peng.
+No pose, no problem: Surprisingly simple 3D Gaussian splats from sparse unposed images. In
+Int. Conf. Learn. Represent., 2025.
+Alex Yu, Vickie Ye, Matthew Tancik, and Angjoo Kanazawa. pixelNeRF: Neural radiance fields
+from one or few images. In IEEE Conf. Comput. Vis. Pattern Recog., pp. 4578–4587, 2021.
+13
+Published as a conference paper at ICLR 2027
+Chuanrui Zhang, Yingshuang Zou, Zhuoling Li, Minmin Yi, and Haoqian Wang. TranSplat: Generalizable 3D Gaussian splatting from sparse multi-view images with transformers. In AAAI Conf.
+Artif. Intell., volume 39, pp. 9869–9877, 2025.
+Richard Zhang, Phillip Isola, Alexei A. Efros, Eli Shechtman, and Oliver Wang. The unreasonable
+effectiveness of deep features as a perceptual metric. In IEEE Conf. Comput. Vis. Pattern Recog.,
+pp. 586–595, 2018.
+Shengjun Zhang, Xin Fei, Fangfu Liu, Haixu Song, and Yueqi Duan. Gaussian graph network:
+Learning efficient and generalizable Gaussian representations from multi-view images. In Adv.
+Neural Inform. Process. Syst., volume 37, pp. 50361–50380, 2024.
+Xiaoshuai Zhang, Sai Bi, Kalyan Sunkavalli, Hao Su, and Zexiang Xu. NeRFusion: Fusing radiance
+fields for large-scale scene reconstruction. In IEEE Conf. Comput. Vis. Pattern Recog., pp. 5449–
+5458, 2022.
+Tinghui Zhou, Richard Tucker, John Flynn, Graham Fyffe, and Noah Snavely. Stereo magnification:
+Learning view synthesis using multiplane images. ACM Trans. Graph., 37(4):65:1–65:12, 2018.
+Chen Ziwen, Hao Tan, Kai Zhang, Sai Bi, Fujun Luan, Yicong Hong, Li Fuxin, and Zexiang Xu.
+Long-LRM: Long-sequence large reconstruction model for wide-coverage Gaussian splats. In
+Int. Conf. Comput. Vis., pp. 4349–4359, 2025.
+A PPENDIX
+A Efficiency Measurements
+15
+A.1 Benchmark Protocol . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+15
+A.2 Training Throughput . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+15
+A.3 Scaling and Speedup Decomposition . . . . . . . . . . . . . . . . . . . . . . . . .
+15
+A.4 Training at High View Counts . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+16
+B Implementation and Protocol Details
+17
+B.1 Implementation Details . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+17
+B.2 Experimental Protocol . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+18
+C Analysis of the 3D Stage
+19
+C.1 The Path to the Two-Grid Model . . . . . . . . . . . . . . . . . . . . . . . . . . .
+19
+C.2 Design Notes . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+20
+C.3 Ablation Tables . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+21
+C.4 Sensitivity to Scene Scale . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+21
+C.5 Geometry of the Gaussians on ScanNet . . . . . . . . . . . . . . . . . . . . . . .
+23
+C.6 Robustness to Pose and Depth Errors . . . . . . . . . . . . . . . . . . . . . . . . .
+23
+C.7 Input Resolution and Focal Length . . . . . . . . . . . . . . . . . . . . . . . . . .
+24
+C.8 Coarser Fine Voxels . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+24
+C.9 Where the Coarse Level Helps . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+25
+D The 24-View Drop in Detail
+25
+D.1 The Drop Lies in the Depth Branch, Not the 3D Stage . . . . . . . . . . . . . . . .
+14
+25
+Published as a conference paper at ICLR 2027
+D.2 A Disparity-Resolution Account . . . . . . . . . . . . . . . . . . . . . . . . . . .
+25
+D.3 The Collapsed Depth Head . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+26
+D.4 Seeds and Prevention with 128 Candidates . . . . . . . . . . . . . . . . . . . . . .
+26
+E Additional Qualitative Results
+28
+E.1 Qualitative Results at 12 Input Views . . . . . . . . . . . . . . . . . . . . . . . . .
+28
+E.2 24-View Evaluation and Example Selection . . . . . . . . . . . . . . . . . . . . .
+28
+E.3 Qualitative Results on ScanNet . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+28
+E.4 More Qualitative Comparisons on RealEstate10K . . . . . . . . . . . . . . . . . .
+29
+E.5 Random Samples and Failure Cases . . . . . . . . . . . . . . . . . . . . . . . . .
+29
+A
+E FFICIENCY M EASUREMENTS
+A.1
+B ENCHMARK P ROTOCOL
+All timings (Tables 2, 6 and 7) are measured on a single idle RTX PRO 6000 (96 GB; PyTorch
+2.8, CUDA 12.8) with one common protocol: each method alone on the GPU, the same 100
+RealEstate10K test scenes, 10 warm-up scenes, batch size 1, 2562 inputs, 8 target views, perscene medians of synchronized wall-clock time. “Encoder” maps context images (plus cameras)
+to Gaussians; “render” rasterizes all 8 targets with the method’s own renderer. FPS is 1000/tenc
+(or 1000/(tenc + trender )); memory is peak allocated. Baselines run as released (fp32; AnySplat/WorldMirror with a bf16 ViT at 2522 , WorldMirror with ground-truth camera priors; QuerySplat in fp32 at its 5122 training resolution; TokenGS in plain fp32 with ground-truth cameras);
+LoCoSplat runs its deployed path (Appendix B.1), and its fp32 eager path gives the same ordering.
+Checkpoints: the 6-view releases of the VolSplat authors for pixelSplat/MVSplat/DepthSplat/GGN
+(their cost is shape-only, so reuse at 12/24 views leaves timing unchanged; pixelSplat’s is 6-viewspecific), authors’ weights for AnySplat/WorldMirror and QuerySplat/TokenGS, and our retrained
+VolSplat and LoCoSplat. Code changes were limited to dependency fallbacks and two one-line
+fixes. TranSplat is not timed (its code hard-codes 2–4 views). “Trainable” parameters are those each
+method’s training protocol updates; “total” adds frozen backbones. Timings added in the revision
+(Table 16, Appendices C.2 and C.9, and the equal-D comparison of Section 3.3) are measured in a
+separate session and differ from Tables 2 and 6 by a few percent; ratios are always taken within one
+session.
+A.2
+T RAINING T HROUGHPUT
+All six retrainable methods run their own code under our training protocol (4 GPUs, DDP, batch
+1/GPU, 6 context + 8 target views, MSE + LPIPS), timed over steps 50–350 and extrapolated to 150k
+steps (MVSplat/GGN received pixelSplat’s multi-view sampler). LoCoSplat trains at 3.17 steps/s
+vs. 1.18 for VolSplat, with 20 GB peak memory per GPU vs. 37 (VolSplat), 66 (pixelSplat), and 23–
+28 GB (others); our full 150k run including validation took 17.6 h. AnySplat and WorldMirror finetune billion-parameter backbones on dataset mixtures and cannot be retrained under this protocol.
+A.3
+S CALING AND S PEEDUP D ECOMPOSITION
+Scaling. Deployed LoCoSplat is fastest at every view count, and the ordering follows how views
+are aggregated: pixelSplat’s epipolar transformer is the slowest posed encoder already at 6 views;
+MVSplat and GGN attend across view pairs and scale near-quadratically (11.9× / 8.2× from 6 to 24
+views); DepthSplat and VolSplat scale linearly from a high constant; the pose-free models scale sublinearly but start 2.6–2.7× slower (20× for QuerySplat, which runs a 1B-parameter frozen backbone
+at 5122 ); TokenGS decodes a fixed set of 4,096 Gaussian tokens and scales 4.0× from a 2.2× higher
+constant. LoCoSplat scales linearly from the lowest constant (its 4.2× from 6 to 24 views reflects
+the static stage padded to V ·2562 rows) and is the only encoder under 150 ms at 24 views, with
+15
+Published as a conference paper at ICLR 2027
+Table 6: Reconstruction speed, 6/12/24 views (RealEstate10K, 100-scene medians; protocol
+above). FPS counts scenes; “+ render” includes 8 targets. Checkpoints: MVSplat, DepthSplat,
+and GGN are timed at 12 and 24 views with their released 6-view checkpoints (their cost is shapeonly, so timing is unaffected); VolSplat at 24 views with our 12-view checkpoint (§ ); LoCoSplat with
+its own 6-, 12-, and 24-view checkpoints. Baselines run in plain fp32 as released, LoCoSplat on its
+deployed fp16 CUDA-graph path (fp32 eager: 56.9 ms at 6 views, the same ordering). ‡ Pose-free,
+released defaults: 2522 , bf16 backbone, multi-dataset pretraining; WorldMirror uses ground-truth
+camera priors.
+Encoder (ms) ↓
+Method
+6v
+12v
+Encoder-only FPS ↑ Encoder + render, FPS ↑
+24v
+6v
+12v
+24v
+6v
+12v
+24v
+pixelSplat
+MVSplat
+DepthSplat
+GGN
+AnySplat‡
+WorldMirror‡
+QuerySplat‡
+TokenGS
+VolSplat (retrained)
+238.5
+—
+—
+93.8 303.9 1111.7
+81.2 149.8 306.4
+177.0 483.8 1451.7
+85.5 116.6 209.0
+90.8 142.0 259.0
+652.4 1095.5 2385.2
+72.8 129.2 294.6
+137.0 263.8 548.5§
+4.2
+10.7
+12.3
+5.6
+11.7
+11.0
+1.5
+13.7
+7.3
+—
+3.3
+6.7
+2.1
+8.6
+7.0
+0.9
+7.7
+3.8
+—
+0.9
+3.3
+0.7
+4.8
+3.9
+0.4
+3.4
+1.8§
+4.0
+9.6
+11.1
+5.4
+10.5
+10.7
+—
+13.5
+6.9
+—
+3.1
+6.1
+2.0
+7.6
+6.8
+—
+7.7
+3.6
+—
+0.9
+3.0
+0.7
+4.3
+3.7
+—
+3.4
+1.7§
+LoCoSplat (deployed)
+33.0
+30.3 15.9
+7.3
+23.7 12.9
+6.1
+62.9
+137.4
+Table 7: Rendering, memory, and Gaussian counts. Protocol and ‡ as in Table 6. QuerySplat
+renders inside its evaluation pipeline and is not timed separately.
+Method
+Render 8 views (ms) ↓
+Peak memory (MB) ↓
+6v
+6v
+24v
+pixelSplat
+10.4 —
+MVSplat
+9.9 17.2
+8.4 13.4
+DepthSplat
+9.2 9.3
+GGN
+AnySplat‡
+10.4 14.9
+WorldMirror‡
+2.9 5.0
+—
+—
+QuerySplat‡
+1.4 1.5
+TokenGS
+VolSplat (retrained) 8.6 14.6
+—
+31.7
+23.8
+9.8
+23.8
+8.7
+—
+1.5
+25.5
+31,869
+—
+—
+393,216
+—
+—
+3,528 7,277 24,341 393,216 786,432 1,572,864
+7,204 13,912 27,330 393,216 786,432 1,572,864
+3,489 7,158 24,010 176,837 238,445 319,885
+3,774 4,199 5,106 343,347 640,670 1,145,219
+5,673 6,497 8,152 326,098 577,272 972,238
+9,777 10,104 11,316 524,288 524,288 524,288
+1,239 1,562 2,202 262,144 262,144 262,144
+7,271 13,964 27,349 393,175 786,288 1,572,369
+LoCoSplat
+26.5
+1,081
+9.1
+14.8
+12v
+1,695
+24v
+#Gaussians (mean)
+12v
+2,925
+6v
+12v
+24v
+393,216 786,432 1,572,864
+1.1/1.7/2.9 GB peak memory vs. ≥24 GB for every pixel-aligned baseline at 24 views. VolSplat’s
+time varies most across scenes (s.d. 20–40 ms), since its sparse U-Net cost follows voxel occupancy.
+Speedup decomposition. With no dynamic sparse computation left, the whole encoder is one
+static-shape graph, so every systems optimization applies end-to-end. Of the 4.2× speedup (Tables 8 and 9), the architecture accounts for most: dropping the U-Net and pruning to two levels
+(137.0→94.4 ms, while improving quality), the graph-native retrain (58.9 ms), and two backboneside levers (56.9 ms in fp32, still +0.58 PSNR over VolSplat). fp16, type-check removal, wholeencoder CUDA graphs, and stream parallelism give the rest (33.0 ms; 42 ms including 8 rendered
+views). Checkpoint-compatible steps are metric-identical (≤ 10−4 PSNR); the retrain steps cost
+31.63 → 31.51 in total. The same optimizations speed VolSplat up by only 1.4%: its dominant
+sparse U-Net benefits from none of these optimizations.
+A.4
+T RAINING AT H IGH V IEW C OUNTS
+Without recomputation, 24-view VolSplat needs ∼126 GB of fp32 activations. With exact activation
+recomputation (deltas ≤ 6 × 10−6 ) its 24-view run peaked at 53 GB and took 159 h, with per-GPU
+memory growing from 48 to 62 GB, versus 27 h at flat memory for LoCoSplat-24v.
+16
+Published as a conference paper at ICLR 2027
+Table 8: Cumulative speedups. Top: checkpoint-compatible optimizations; bottom: retrained models with deployed stacks.
+Configuration
+Inputs
+Encoder (ms) PSNR
+Two-grid model (Section 3.5), original code
++ fused ops (SDPA, packed voxel unique, fused gathers)
++ fp16 image-side autocast
++ runtime type-checking removed
++ CUDA-graphed 2D image side
+94.4
+87.4
+83.8
+74.4
+67.4
+31.63
+31.63
+31.63
+31.63
+31.63
+graph-native retrain (pointwise head, fine-from-base, D=64)
++ stream parallelism (mono ∥ multi-view)
++ ViT-B backbone, ViT-S-width interface
++ DWConv half-width regressor (= LoCoSplat, full stack)
+52.0
+47.0
+37.7
+33.0
+31.60
+31.60
+31.58
+31.51
+AnySplat
+WorldMirror
+VolSplat
+Ours
+Ground Truth
+Figure 8: RealEstate10K (Zhou et al., 2018), 12 input views (four shown). LoCoSplat (“Ours”)
+preserves masonry, branches, and distant structures where baselines blur or introduce floaters. Red
+boxes highlight local differences. VolSplat is retrained at 12 views; pose-free baselines use released
+checkpoints on their official evaluation paths, as in Fig. 3.
+B
+I MPLEMENTATION AND P ROTOCOL D ETAILS
+B.1
+I MPLEMENTATION D ETAILS
+Grids. Both grids store the feature mean uH (Eq. (2)) of a linear projection of the point features;
+no density, position, or covariance channel. For points (xi , fi ), fi ∈ R132 (164 for the ablation
+models of Section 3.5), and levels ℓ ∈ {0, 1} with h0 = 0.001, h1 = 0.128:
+1. Project: Wℓ ∈ R16×132 per level (4.3k parameters, the only learned part of the grids).
+17
+Published as a conference paper at ICLR 2027
+2. Splat: each point goes to its nearest node cℓ (xi ) = rnd(xi /hℓ ) (box kernel) and each
+occupied cell stores the mean of Wℓ fi ; the ablation models use weight-normalized trilinear
+splatting (tent kernel). Empty cells hold zero.
+3. Query: anchor a reads uℓ (cℓ (xa )) (ablation models: trilinear, renormalized over occupied
+corners). Since h0 = v, the fine level equals the per-voxel mean W0 fa exactly and is taken
+directly from the base voxelization.
+4. Fuse: fa′ = fa + g([u0 ; u1 ; fa ]), with g an MLP 164 → 256 → 256 → 132 (0.14M).
+Nearest-cell splat/query is quality-neutral against trilinear. The geometry-only coarse level of Table 11 (two-grid model only, not part of LoCoSplat) replaces steps 2–3 at the coarse level with a
+detached 10-channel descriptor, zero-padded to 16: offset of the cell’s mean point from the anchor
+over H (3), per-axis s.d. of the positions in the cell over H (3), mean and s.d. of log depth (2),
+log(1 + nH )/5 with nH the cell’s point count (1), and query occupancy (1).
+Head and parameters. The two-grid model keeps VolSplat’s two 33 sparse convolutions (164 →
+38 → 38, 0.21M); LoCoSplat uses a pointwise MLP (132 → 38 → 38, 6.5k). Trainable / total parameters (86.6M of them the frozen ViT-B): VolSplat 51.4 / 138.0M, two-grid model 34.5 / 121.1M,
+LoCoSplat 12.5 / 99.1M.
+Deployed inference stack. An exact sort-based voxel group-by padded to a static B·V ·H·W row
+count (dead rows get zero opacity and are moved out of view) removes all data-dependent shapes
+and host syncs, so the entire encoder is captured as one CUDA graph. fp16 autocast covers the
+image side, with depth values and pose/warp math pinned to fp32 and the 3D stage in fp32 (68.8 dB
+agreement with fp32 renders; benchmark metrics identical to four decimals). Further steps: SDPA
+with cached masks, fused cost-volume gathers, no runtime type-checking, and stream parallelism
+between the monocular and multi-view branches.
+Backbone-side levers. A ViT-S-width interface to the retained ViT-B backbone (four trainable
+768→384 projections) recovers ∼88% of the quality a full ViT-S swap loses, so the pretrained prior,
+not the width, is what matters. A depthwise-separable half-width cost-volume regressor is qualityneutral, whereas a plain-conv width cut loses 0.45 PSNR.
+B.2
+E XPERIMENTAL P ROTOCOL
+Data and training. We train on RealEstate10K (Zhou et al., 2018) (2562 ) and evaluate on VolSplat’s official indices (∼700 scenes, 8 targets) at 6/12/24 views, zero-shot on ACID (Liu et al.,
+2021) (173 scenes), and on ScanNet (Dai et al., 2017) following FreeSplat (Wang et al., 2024b):
+each RealEstate10K checkpoint is fine-tuned for 150k steps with VolSplat’s training protocol and
+evaluated on its 72-sequence index. All our models and our retrained VolSplat share this protocol: 150k steps, 4× RTX PRO 6000, batch 1/GPU, AdamW (Loshchilov & Hutter, 2019) with a
+one-cycle schedule, lr 2 × 10−4 (2 × 10−6 for the backbone), MSE + LPIPS + intermediate depth
+supervision, identical seeds; 12/24-view runs use exact activation recomputation. All datasets use
+the same voxel sizes, v=0.001 and H=0.128, including the ScanNet fine-tuning; only the depth
+range differs (near/far 0.5/100 on RealEstate10K and ACID, 0.5/15 on ScanNet).
+Baselines. Pixel-aligned methods (pixelSplat (Charatan et al., 2024), MVSplat (Chen et al., 2024),
+TranSplat (Zhang et al., 2025), DepthSplat (Xu et al., 2025)), GGN (Zhang et al., 2024), the posefree AnySplat (Jiang et al., 2025) and WorldMirror (Liu et al., 2026), and FreeSplat (Wang et al.,
+2024b; 2026b) on ScanNet; numbers are quoted from VolSplat (Wang et al., 2026a) unless noted.
+On RealEstate10K, AnySplat and WorldMirror are run from their released checkpoints on our evaluation batches along their official evaluation paths (Appendix E.2). QuerySplat (Li et al., 2026) and
+TokenGS (Ren et al., 2026) are run from their released DL3DV-trained checkpoints on our evaluation batches (TokenGS with ground-truth cameras, QuerySplat pose-free along its official evaluation
+path). Our retrained VolSplat anchors all paired analyses. It is within 0.4 PSNR of the published
+model at 6 views (30.93 vs. 31.30) and 24 views (27.24 vs. 27.21) and stronger at 12 views (30.86
+vs. 29.40), so every 12-view gain is measured against the retrained model.
+18
+Published as a conference paper at ICLR 2027
+Inputs
+AnySplat
+WorldMirror
+VolSplat
+Ours
+Ground Truth
+Figure 9: RealEstate10K (Zhou et al., 2018), 24 input views (four shown). In these selected
+examples, LoCoSplat (“Ours”) preserves branches, text, and fine structure where VolSplat streaks
+and pose-free baselines blur. Red boxes highlight local differences. Checkpoints, evaluation paths,
+and example selection are detailed below.
+Metrics and ties. PSNR, SSIM (Wang et al., 2004), and LPIPS (Zhang et al., 2018); efficiency
+as in Appendix A. Comparisons between our models use per-scene paired differences. Three seed
+draws of LoCoSplat give 31.51 / 31.50 / 31.50 (max paired difference 0.02, s.d. < 0.01), and three
+seed draws of the two-grid model lie pairwise within 0.03 (s.d. 0.01), so differences ≤0.03 PSNR
+are reported as ties. Analyses added in the revision (Tables 13, 15, 18 and 21 and the attention
+comparison of Appendix C.2) re-evaluate all checkpoints on a different machine from the main
+results, whose environment changes the scores slightly (RealEstate10K: LoCoSplat 31.49 instead
+of 31.51, VolSplat 30.95 instead of 30.93; ACID: LoCoSplat 33.18 instead of 33.16), within the
+replicate noise; paired differences are always computed on one machine.
+C
+A NALYSIS OF THE 3D S TAGE
+C.1
+T HE PATH TO THE T WO -G RID M ODEL
+An eight-level grid without a 3D network. The starting hypothesis was that VolSplat’s singleresolution voxelization loses both fine detail and context, and that an Instant-NGP-style (Müller
+et al., 2022) multi-resolution grid, rebuilt from the images at every forward pass rather than learned,
+could keep both without a 3D network. Eight trilinear levels (0.001 · 2ℓ ) plus a 0.18M fusion MLP
+beat the 17M U-Net by +0.71 PSNR with 33% fewer trainable parameters and 1.67× training
+throughput; the gap held at every checkpoint and widened with training, while the U-Net’s test
+PSNR plateaued after ∼80k steps.
+19
+Published as a conference paper at ICLR 2027
+Table 9: Cumulative evolution to LoCoSplat (150k steps, RealEstate10K, 6 views, 709 scenes).
+Enc.: encoder time on one RTX PRO 6000; intermediate models run their original code, LoCoSplat
+its full inference stack (Table 8).
+Inputs
+Stage
+PSNR↑ LPIPS↓ Enc. (ms)
+VolSplat (sparse 3D U-Net, 17M)
+→ 8-level grid + MLP
+→ 2 levels {0.001, 0.128}
+→ pointwise head, D=64
+→ ViT-B/narrow iface, DWConv (= LoCoSplat)
+30.93
+31.64
+31.63
+31.60
+31.51
+MVSplat DepthSplat
+GGN
+0.078
+0.073
+0.072
+0.073
+0.074
+137.0
+118
+94.4
+58.9
+33.0
+AnySplat WorldMirror VolSplat
+Ours
+Ground Truth
+Figure 10: More qualitative comparisons on RealEstate10K (Zhou et al., 2018), 6 input views
+(four shown). Checkpoints and evaluation follow Fig. 3; selection is described in Appendix E.4.
+Red boxes highlight local differences.
+The coarse scale, not the level count, drives the gain. Varying only the grid levels of LoCoSplat
+at full budget (Table 12) shows that removing the coarse level is the one change that hurts (−0.13,
+4× replicate noise). Level count and coarsest scale within [0.008, 0.128] do not matter: 2, 4, and 8
+levels tie (31.49–31.51), as 2 vs. 8 levels did on the two-grid model (31.63 vs. 31.64, at 20% faster
+encoding). Only a wider window helps: 12 levels reaching 2.048 gain +0.12.
+The coarse level is a fixed geometric low-pass. In Table 11, untrained box pooling or Gaussian smoothing of the fine field ties the learned re-splat, so the context needs neither learning nor
+smooth interpolation (hence the nearest-cell grids of LoCoSplat). A geometry-only descriptor with
+no appearance content also ties (+0.030): low-order geometric moments of the cell carry the coarse
+context. Only the gridless radius mean trails (−0.062), a kernel-choice effect. Removing the fusion
+MLP costs −0.044; we keep it for its negligible cost.
+The two-grid model. It keeps VolSplat’s depth, features, anchors, head, and renderer, and its 3D
+stage is a fine 0.001 grid, a coarse 0.128 grid, and a 0.16M fusion MLP, with no U-Net; its only
+remaining sparse convolution is the retained head. It reaches 31.63 PSNR at 94.4 ms (top row of
+Table 8); three training seeds lie pairwise within 0.03 PSNR (Appendix B.2).
+C.2
+D ESIGN N OTES
+Box (nearest-cell) and tent (trilinear) grids correspond to the simple and linear binning rules of
+binned kernel estimators (Hall & Wand, 1996), here applied to Eq. (2).
+20
+Published as a conference paper at ICLR 2027
+Receptive field of the U-Net. Applying RFout = RFin +(k−1)j through VolSplat’s sparse U-Net
+(three stride-2 encoder blocks, two bottleneck blocks, four transposed-conv decoder stages) gives 93
+fine voxels, i.e. ±0.046 around each anchor, whereas a 0.128 cell extends at least ±0.064. The UNet thus sees about a third of the context the coarse grid uses, and approximates the normalization
+by the cell’s point count only through strided sums.
+The plain mean as default aggregator. Under a smooth-field-plus-homoscedastic-noise model,
+the cell mean in Eq. (3) is the minimum-variance unbiased linear estimate of the low-pass (Gauss–
+Markov). A reduced-budget pilot on the two-grid model (50k steps, one GPU, single seed) found
+no alternative aggregator that improved on it: confidence weighting by the detached matching probability hurt (−0.23 PSNR), and learned per-point weights, a per-cell variance channel, and a 33 -cell
+neighbourhood query all tied within the seed noise of that budget. At full budget (150k steps,
+same recipe and seed, 709 scenes), adding to the mean a zero-initialised query–key–value attention
+over the 33 surrounding coarse cells (4 heads, query from fa ) gains only +0.09 PSNR (31.57 vs.
+31.49), but makes the encoder 1.6× slower (81.1 vs. 51.4 ms, fp32), needs 2.3× the memory (8.8
+vs. 3.9 GB), and cannot use the static CUDA-graph path, leaving it 1.9× slower than our deployed
+stack (61.8 vs. 32.0 ms).
+Remark
+1 (Sparse convolutions on isolated anchors). A sparse convolution (W ∗ f )(a) =
+∑︁
+3
+W
+f
+o
+a+o 1[a + o ∈ A] reduces to its centre tap W0 fa whenever the 3 neighbourhood of a
+o
+in the anchor set A is empty, so a stack of such layers interleaved with pointwise operations is a
+pointwise function at such anchors. Sparse-conv and pointwise heads therefore differ only on the
+fraction p of anchors with an occupied neighbour, empirically p = 0.42% at v = 0.001 and 6 views
+(Section 2.2). Hence LoCoSplat’s pointwise head, which is quality-neutral at full budget (Table 9).
+C.3
+A BLATION TABLES
+Table 12 (level count vs. scale range) and Table 11 (coarse source) are discussed in Appendix C.1;
+Table 10 attributes the 12- and 24-view gains over our retrained VolSplat to the 3D stage and to the
+plane-sweep candidate count D.
+Table 10: Attribution of the 12- and 24-view gains. RealEstate10K, official 12- and 24-view
+indices, full-budget retrainings. The two-grid model (Section 3.5) changes only VolSplat’s 3D
+stage, keeping its backbone, depth branch (D=128), features, and head; LoCoSplat additionally
+uses D=64 and the backbone-side changes of Section 2.1. ∆: per-scene paired difference against
+VolSplat with the same D (share of scenes better). At 12 views the 3D stage alone gives +0.58 of
+the +0.61; at 24 views D decides the collapse (Appendix D), and the grid 3D stage stays ahead of
+the U-Net at either D.
+C.4
+D
+PSNR↑ SSIM↑ LPIPS↓
+Paired ∆PSNR
+vs. VolSplat, same D
+Model
+3D stage
+12 views
+VolSplat (retrained)
+Two-grid model
+LoCoSplat
+sparse 3D U-Net
+128
+two-level grid + MLP 128
+two-level grid + MLP 64
+30.86
+31.43
+31.47
+0.939
+0.942
+0.942
+0.077
+0.073
+0.073
+—
++0.58 (69%)
++0.61 (68%), vs. D=128
+24 views
+VolSplat (retrained)
+Two-grid model
+VolSplat, D=64 (retrained)
+LoCoSplat
+sparse 3D U-Net
+128
+two-level grid + MLP 128
+sparse 3D U-Net
+64
+two-level grid + MLP 64
+27.24
+27.94
+30.40
+30.57
+0.881
+0.884
+0.932
+0.934
+0.127
+0.114
+0.083
+0.082
+—
++0.70 (71%)
+—
++0.17 (55%)
+S ENSITIVITY TO S CENE S CALE
+RealEstate10K and ACID have arbitrary SfM scale and ScanNet is metric (predicted median depth
+within 3% of the sensor depth), so Table 13 expresses v and H in pixels and relative to depth. The
+fine voxel is sub-pixel on all three datasets, so anchors coincide with pixels and v does not act as
+a scale. The same H spans ≈9 pixels (4% of the median depth) on RealEstate10K and ACID and
+22 pixels (7%) on ScanNet. The gain over VolSplat does not vary with H in pixels across all 1,822
+ACID test scenes (2.7–21 pixels, Spearman ρ = −0.09) or the 72 ScanNet sequences (ρ = +0.11),
+and it is largest on ScanNet, where H is relatively coarsest.
+21
+Published as a conference paper at ICLR 2027
+Table 11: Coarse-source ablation on the two-grid model (Section 3.5: VolSplat’s 164-d features, trilinear grids, sparse-convolutional head, D=128; full 150k budget; RealEstate10K, 6 views,
+709 scenes). Its reference is therefore the two-grid model (31.60 / 31.63), not LoCoSplat (31.51,
+Table 12). The reference row (learned re-splat of the 16-d projected features) is the coarse level
+LoCoSplat ships. Paired ∆PSNR vs. the reference run. The reference row lists two training runs at
+the same seed (this code tree / earlier run); three training seeds of the two-grid model lie pairwise
+within 0.03 PSNR (Appendix B.2), which bounds the replicate noise (three draws of LoCoSplat give
+0.02, Table 12), and differences within it are marked (tie).
+Coarse source
+Learned?
+Learned re-splat (reference, 2 runs, same seed)
+Fine field, hard box pooling
+Fine field, Gaussian low-pass
+Fine field, anchor-centered radius mean
+Geometry-only statistics (no appearance)
+✓
+×
+×
+×
+×
+PSNR↑
+Paired ∆ vs. ref.
+31.60 / 31.63
+31.58
+31.59
+31.53
+31.63
+—
+−0.013 (tie)
+−0.005 (tie)
+−0.062
++0.030 (tie)
+Table 12: Level count vs. scale range on the final LoCoSplat configuration at full budget (only
+the grid levels change; RealEstate10K, 6 views, 709 scenes; the reference is LoCoSplat itself, 31.51,
+unlike Table 11). ∆PSNR is the difference of the 709-scene means vs. LoCoSplat, which on a
+common scene set equals the paired mean. (tie): within replicate noise, bounded by three seed
+draws of LoCoSplat (rows 2–4: largest paired difference 0.02 PSNR, sample s.d. < 0.01) and by
+three seed draws of the two-grid model of Table 11 (∼0.03). Removing the coarse levels is the one
+change that hurts (1 level vs. 4 / 8 levels, paired: −0.123 / −0.113); four narrow levels, eight wide
+levels in two seed draws, and the two levels of LoCoSplat in three seed draws tie (8 vs. 4, paired:
+−0.010; 8 vs. 2 at the same seed: −0.006); extending the coarsest scale from 0.128 to 2.048 is the
+only change that helps.
+Config
+Scales
+PSNR↑ SSIM↑ LPIPS↓ ∆PSNR vs. LoCoSplat
+1 level (fine only)
+2 levels (LoCoSplat)
+2 levels (LoCoSplat, second seed)
+2 levels (LoCoSplat, third seed)
+4 levels (×2)
+8 levels (×2)
+8 levels (×2, second seed)
+12 levels (×2)
+0.001
+{0.001, 0.128}
+{0.001, 0.128}
+{0.001, 0.128}
+0.001–0.008
+0.001–0.128
+0.001–0.128
+0.001–2.048
+31.38
+31.51
+31.50
+31.50
+31.50
+31.49
+31.50
+31.62
+22
+0.941
+0.942
+0.941
+0.941
+0.941
+0.941
+0.942
+0.942
+0.075
+0.074
+0.074
+0.074
+0.074
+0.074
+0.074
+0.073
+−0.13
+—
+−0.01 (tie)
+−0.01 (tie)
+−0.01 (tie)
+−0.02 (tie)
+−0.01 (tie)
++0.12
+Published as a conference paper at ICLR 2027
+Table 13: v and H in scale-free terms. LoCoSplat’s 6-view checkpoint (zero-shot on ACID) and
+its ScanNet fine-tune; median over scenes [10th, 90th percentile]. Depths in dataset units (SfM scale
+for RealEstate10K and ACID, metres for ScanNet); pixel quantities at 2562 . ∆: per-scene paired
+PSNR gain over VolSplat, split into terciles of H in pixels.
+Statistic
+RealEstate10K (709)
+ACID (173)
+ScanNet (72)
+Median depth
+v in pixels at median depth
+Anchors / V ·H·W
+H in pixels at median depth
+H / median depth
+3.14 [2.05, 5.31]
+0.07 [0.04, 0.12]
+0.9999
+9.2 [5.6, 15.3]
+0.041 [0.024, 0.063]
+3.57 [1.56, 12.5]
+0.08 [0.02, 0.16]
+0.9999
+9.5 [2.5, 20.6]
+0.036 [0.010, 0.082]
+1.79 m [1.25, 2.40]
+0.17 [0.13, 0.25]
+0.9996
+22.0 [16.3, 31.6]
+0.071 [0.053, 0.102]
+∆PSNR, H-in-pixel terciles (low / mid / high) +0.45 / +0.37 / +0.79 +0.76 / +1.11 / +0.62 +0.87 / +0.89 / +1.22
+C.5
+G EOMETRY OF THE G AUSSIANS ON S CAN N ET
+We show the rendered depth, the Gaussian centres and their shortest axes against sensor depth on
+the 72 ScanNet sequences of Table 4 (Table 14, Figs. 6 and 11). Each centre is measured along the
+ray to the sensor surface in the context view where it lies closest; normals are finite differences of
+the sensor depth.
+Table 14: Geometry on ScanNet against sensor depth (72 sequences). Edge: within 2 pixels of a
+depth discontinuity. Distances and angles: opacity-weighted medians; a random direction gives 60◦ .
+VolSplat
+LoCoSplat
+Target depth AbsRel / δ<1.25
+0.079 / 0.947 0.071 / 0.960
+edge / other pixels, AbsRel
+0.100 / 0.077 0.098 / 0.070
+Centre-to-surface distance (mm)
+93.3
+82.8
+Shortest axis vs. normal
+67.4◦
+67.2◦
+Largest Gaussian std. dev. (pixels)
+0.49
+0.41
+The Gaussians are sub-pixel and nearly isotropic, so their orientation barely affects the rendering
+and their geometry is that of their centres, which follow the predicted depth (Eq. (5)). Compared
+with VolSplat, LoCoSplat renders more accurate depth and places its centres 10.6 mm closer to the
+surface; neither model aligns the shortest axis with the surface, which RGB supervision does not
+require. Both models are least accurate at occlusion boundaries.
+Sensor points
+LoCoSplat centres
+VolSplat centres
+Sensor normals
+LoCoSplat axes
+VolSplat axes
+Depth normals
+Figure 11: Gaussian geometry on ScanNet, same scenes as Fig. 6: point clouds from a novel
+viewpoint, then normals in the first input view (shortest Gaussian axes; normals of LoCoSplat’s
+predicted depth).
+C.6
+ROBUSTNESS TO P OSE AND D EPTH E RRORS
+Table 15 perturbs the two inputs of the fixed aggregation rule, the poses and the depth that is unprojected into anchors. LoCoSplat keeps a significant lead over VolSplat at every level. Pose errors hurt
+23
+Published as a conference paper at ICLR 2027
+Table 15: Noisy poses and depth (RealEstate10K, 6 views, no retraining; both models see iden2
+tical noise). Pose: input views 2–6 are rotated by ∼N (0, σR
+) about a random axis and shifted by
+∼N (0, σt2 I), σt relative to the mean camera baseline. Depth: the predicted depth is multiplied by
+eσϵ , ϵ ∼ N (0, 1) per pixel or per view, before unprojection. ∆: paired PSNR gain over VolSplat.
+Condition
+LoCoSplat
+∆PSNR
+VolSplat
+Win
+Clean
+31.49
+30.95
++0.54
+75%
+Pose 0.5◦ / 1%
+26.38
+25.91
++0.47
+71%
+◦
+Pose 1 / 2%
+23.62
+23.23
++0.39
+68%
+◦
+Pose 2 / 5%
+20.86
+20.61
++0.25
+63%
+Depth per pixel 3% / 5% 31.32 / 30.95 30.74 / 30.34 +0.58 / +0.61 76 / 79%
+Depth per view 3%
+31.24
+30.65
++0.60
+75%
+both pipelines equally (both lose ≈5 dB at 0.5◦ , almost entirely from rotation), so the learned U-Net
+does not compensate for them. Under depth noise the lead grows slightly; the anchors remain pixels
+and only become more isolated.
+C.7
+I NPUT R ESOLUTION AND F OCAL L ENGTH
+Table 16: Voxel sizes and cost versus input resolution and focal length (RealEstate10K, 6 views,
+v=0.001, H=0.128, no retraining). Resolution rows resize and centre-crop the 360×640 frames
+(352×640 is native); f ×1.25/f ×1.5 centre-crop 0.8/ 23 of the frame height and resize to 2562 . Left:
+¯ ∆H : PSNR change when H is rescaled at test time
+v, H in pixels at the median predicted depth d;
+by 0.67–0.8× / 1.15–1.375×. Right: encoder time (median over 100 scenes, batch 1) and peak
+memory, LoCoSplat (fp32) / VolSplat; † upsampled input.
+Input
+v (px) H (px) H/d¯
+2562
+3522
+256×448
+352×640
+2562 , f ×1.25
+2562 , f ×1.5
+0.07
+0.10
+0.08
+0.12
+0.08
+0.09
+9.2
+12.6
+10.6
+14.8
+10.4
+11.7
+∆H PSNR
+0.041
+−0.00 / –
+0.041 −0.07 / +0.04
+0.047
+–
+0.046
+−0.06 / –
+0.037
+−0.03 / –
+0.035 −0.13 / +0.03
+Input
+Enc. (ms)
+Mem. (GB)
+2562
+53 / 127
+3522
+99 / 240
+256×448
+91 / 220
+352×640
+219 / 476
+5122 †
+268 / 570
+512×896 † 594 / 1130
+3.9 / 7.3
+7.0 / 13.3
+6.5 / 12.3
+12.5 / 23.8
+14.5 / 27.6
+25.4 / 48.3
+Table 16 changes the input resolution up to the native frame and the focal length in pixels, with v
+and H fixed. In scale-free terms both behave as on other datasets (Appendix C.4): v stays sub-pixel
+(≤0.12 px), so anchors remain pixels, and H stays at 3.5–4.7% of the median depth. Rescaling H
+at test time changes PSNR by at most 0.13 dB, so neither size needs retuning; a normalized rule
+¯ (sub-pixel) and H ≈ 0.04 d,
+¯ which 0.001/0.128 satisfy on RealEstate10K. At every
+is v ≪ d/f
+input size up to 512×896, LoCoSplat’s encoder is 1.9–2.4× faster than VolSplat’s and uses 1.9×
+less peak memory. The deployed fp16 CUDA-graph path (Appendix B.1) captures at every size,
+matches fp32 PSNR (mean difference <0.01 dB), and needs 153 ms and 3.4 GB at 5122 (8× less
+memory than VolSplat).
+C.8
+C OARSER F INE VOXELS
+Table 17: U-Net vs. two-grid at a coarser fine voxel (v=0.016, H=0.128; 150k steps,
+RealEstate10K, 6 views, 709 scenes). Both models are trained from scratch with the recipes of
+Table 9; only v changes. ∆: per-scene paired difference (two-grid − VolSplat) and share of scenes
+where the two-grid model is better. Enc.: fp32 encoder time.
+Model
+PSNR↑
+SSIM↑
+LPIPS↓
+VolSplat (sparse 3D U-Net)
+Two-grid model
+30.67
+31.07
+0.932
+0.937
+0.086
+0.079
+∆
+3D-stage params Enc. (ms)
+17.3M
+0.37M
+88.1
+84.8
++0.40, 75% +0.005, 80% −0.007, 89%
+At v=0.001 the anchors are effectively pixels (Section 2.2). We therefore repeat the U-Net vs. twogrid comparison of Table 9 at v=0.016, keeping H=0.128. The fine voxel is then about 1.2 pixels at
+the median depth, 81% of the anchors have an occupied 33 neighbour (vs. 0.4%), and there are 22%
+fewer Gaussians than pixels, so the U-Net’s sparse convolutions do see neighbours. The two-grid
+model still beats the U-Net on every metric (Table 17): +0.40 PSNR paired, better in 75% of the
+24
+Published as a conference paper at ICLR 2027
+scenes in PSNR and in 89% in LPIPS. It also uses 47× fewer 3D-stage parameters and trains 10%
+faster.
+C.9
+W HERE THE C OARSE L EVEL H ELPS
+Table 18: Gain of the coarse level across regimes. The RealEstate10K-trained checkpoints of
+Table 12 (only the grid levels differ), evaluated without retraining in fp32 on one RTX PRO 6000
+(LoCoSplat: 31.49 here vs. 31.51 in Table 12). Fewer views: subsets of the official 6 context views
+that keep both endpoints, same 8 targets. Extrapolated: 4 targets 5–20 frames past the last context
+view, compared with the same 569 scenes’ official targets. Zero-shot: ACID (173 scenes), DL3DV
+(140 scenes, all 50 targets). ∆: per-scene paired PSNR difference to fine-only.
+Regime
+RealEstate10K, 6 views
+4 views
+3 views
+2 views
+6 views, interpolated targets
+6 views, extrapolated targets
+ACID, zero-shot
+DL3DV, zero-shot, 2562
+DL3DV, zero-shot, 5122
+Fine-only LoCoSplat 12 levels ∆ LoCoSplat ∆ 12 levels
+31.38
+28.60
+25.78
+22.60
+31.03
+21.81
+33.10
+20.05
+18.02
+31.49
+28.87
+26.23
+22.80
+31.13
+22.04
+33.18
+20.17
+18.38
+31.62
+28.94
+26.98
+24.76
+31.27
+22.59
+33.28
+20.37
+18.74
++0.11
++0.27
++0.45
++0.20
++0.10
++0.23
++0.09
++0.12
++0.36
++0.24
++0.34
++1.20
++2.16
++0.24
++0.78
++0.19
++0.31
++0.72
+Removing the coarse level costs 0.11–0.13 PSNR on average (Table 12), and the level is nearly
+free: on the deployed stack it adds 0.8 ms to the encoder (31.2 vs. 32.0 ms, still one CUDA graph),
+6.2k parameters and no memory. The gain is broad, not carried by a few scenes or pixels: it is
+positive in 70% of the scenes and significant in every pixel stratum we tested (depth-edge band,
+texture terciles, number of context views that see the pixel). It grows where the anchors carry less
+multi-view evidence (Table 18): with three or four context views (4.2× / 2.5× the 6-view gain),
+on targets extrapolated beyond the context span (2.2×), and zero-shot on DL3DV at 5122 (3.3×).
+Widening the coarse window to 2.048 (12 levels) amplifies every one of these gains.
+D
+T HE 24-V IEW D ROP IN D ETAIL
+D.1
+T HE D ROP L IES IN THE D EPTH B RANCH , N OT THE 3D S TAGE
+We retrained LoCoSplat at 24 views with one change reverted at a time (Table 5). Reverting the
+fine level to trilinear costs only 0.12 PSNR, but reverting the plane-sweep from D=64 to VolSplat’s
+D=128 reproduces VolSplat’s failure (28.08 vs. its 27.24 PSNR; −2.49 paired, worse on 98% of
+scenes), with the same loss plateau at twice the healthy level from the first 15k steps, even with the
+grids and pointwise head in place. Every degrading 24-view model uses D=128 and every D=64
+one is healthy: the drop is an optimization failure of the multi-view depth branch, which LoCoSplat
+avoided incidentally through a change made for speed. Conversely, VolSplat retrained with D=64
+and nothing else changed is healthy (Table 19) and reaches 30.40 PSNR, +3.16 paired over D=128
+(better on 97% of scenes); LoCoSplat stays 0.17 ahead of it (paired).
+D.2
+A D ISPARITY-R ESOLUTION ACCOUNT
+With D candidates uniform in inverse depth on [imin , imax ], adjacent candidates are separated in a
+source view at baseline B by
+imax − imin
+,
+(7)
+∆u = f B
+D−1
+with f the focal length in feature pixels. The official indices pack more views into a fixed ∼48frame span, so the neighbour spacing (and with it B) falls from 9.5 frames at 6 views to 4.4 and
+2.1. Relative to 6 views with D=128, ∆u is 0.46 (12v, D=128), 0.45 (24v, D=64), and 0.22 (24v,
+D=128): the two healthy dense settings share ∆u, the failing one has half of it. We then preregistered two predictions, both confirmed (Table 5): D=256 collapses the 12-view model (∆u =
+0.23; −3.08 paired PSNR, worse on 99% of scenes, same loss signature), while D=32 keeps the 24view model healthy (∆u = 0.91; only −0.18, loss trajectory identical to D=64). Frame spacing is
+a faithful proxy: exact disparities from the evaluation cameras (0.21–0.91) match the spacing-based
+25
+Published as a conference paper at ICLR 2027
+Inputs
+AnySplat
+WorldMirror
+VolSplat
+Ours
+Ground Truth
+Figure 12: More qualitative comparisons on RealEstate10K (Zhou et al., 2018), 24 input views
+(four shown). Checkpoints and evaluation follow Fig. 9; selection is described in Appendix E.4.
+Red boxes highlight local differences.
+ones (0.22–0.92). ∆u thus predicts which configurations collapse, although at small ∆u not every
+training does (Appendix D.4).
+D.3
+T HE C OLLAPSED D EPTH H EAD
+Collapsed models have a switched-off multi-view depth head (Table 19): all matching mass sits on
+one candidate, the same one at every pixel of every scene, so the head ignores its input, its depth is
+a constant 36–48% off the final depth, and the monocular path carries depth. Healthy models are
+peaked and input-dependent (multi-view depth within 1.5–3.2% of the final). Three facts point to
+optimization rather than a missing signal: (i) the absolute disparity is sub-pixel in all configurations
+(0.012–0.110 feature px), so no resolution threshold separates the groups, only the ratio does; (ii)
+the raw cost volume carries a matching signal everywhere, just spread over more bins when ∆u is
+small (90%-mass width 55–74% of the range vs. 20–49%); (iii) at initialization all configurations
+are broad and alike, so the constant one-hot is learned.
+D.4
+S EEDS AND P REVENTION WITH 128 C ANDIDATES
+We retrained LoCoSplat with D=128 at 24 views under two new seeds, each changing both the
+initialization and the data order, for the first 30k steps of the 150k schedule; a collapsing run is
+already one-hot at the first checkpoint, 2.5k steps (Table 20). One seed collapses like the original
+one and the other stays healthy: at this ∆u the collapse is likely (4 of 5 trainings across VolSplat, the
+two-grid model and LoCoSplat) but not certain, as expected of an optimization failure rather than a
+missing signal. The outcome is decided early: on the training batches, the matching distribution of
+every run sharpens to a near one-hot within 200–400 steps; the collapsed run never leaves it, while
+the healthy runs recover by step 700 and stay input-dependent. To prevent the collapse with all 128
+candidates kept, we match each view against its second-nearest camera on each side instead of the
+nearest, which doubles B and raises ∆u to the level of the healthy D=64 model. On the collapsing
+seed, with the identical data order, this model stays healthy at every checkpoint, as predicted before
+training, halves the training loss (paired ratio 2.18) and gains +5.1 PSNR.
+26
+Published as a conference paper at ICLR 2027
+Table 19: The depth branch of healthy and collapsed models. ∆u: exact median per-candidate
+disparity in scale-0 feature pixels over the full official index (709/696/680 scenes). Remaining
+columns: scale-0 matching distribution on the first 50 scenes of the index, pooled over all pixels:
+normalized entropy H/ log D (median), w90 = bins around the argmax holding 90% of the mass
+(median), share of pixels whose argmax is the most frequent bin, and median relative error of the
+multi-view depth against the final fused depth. Collapsed models are input-independent one-hots at a
+fixed candidate; at initialization every configuration is broad and alike. Two-grid model: Section 3.5.
+Views
+D
+∆u
+(px)
+H/ log D
+w90
+(bins)
+LoCoSplat
+LoCoSplat
+LoCoSplat, D=256
+LoCoSplat, D=32
+LoCoSplat
+LoCoSplat, D=128
+6
+12
+12
+24
+24
+24
+64
+64
+256
+32
+64
+128
+0.110
+0.050
+0.012
+0.047
+0.023
+0.012
+0.42
+0.51
+0.000
+0.51
+0.47
+0.000
+7
+8
+1
+5
+8
+1
+13%
+14%
+100%
+19%
+14%
+100%
+1.8%
+2.0%
+48%
+1.5%
+3.2%
+46%
+healthy
+healthy
+collapsed
+healthy
+healthy
+collapsed
+Two-grid model
+Two-grid model
+Two-grid model
+6
+12
+24
+128
+128
+128
+0.055
+0.025
+0.012
+0.39
+0.46
+0.000
+8
+14
+1
+7%
+10%
+100%
+1.9%
+2.5%
+36%
+healthy
+healthy
+collapsed
+VolSplat
+VolSplat
+24
+24
+64
+128
+0.023
+0.012
+0.44
+0.000
+8
+1
+14%
+100%
+2.3%
+43%
+healthy
+collapsed
+Any config. at init.
+6–24
+32–256
+—
+0.45–0.78
+0.78–0.99 D
+50–99%
+—
+untrained
+Model
+Modal-bin MV depth
+Status
+share
+err.
+Table 20: Seeds and wider matching pairs for LoCoSplat with D=128 at 24 views (30k steps;
+seeds change both initialization and data order). ∆u: exact median relative to 6 views, D=128,
+measured on the 24-view index (healthy D=64 model: 0.41). Depth-branch columns as in Table 19,
+at 30k steps; quality on the 24-view index (680 scenes).
+Seed Matching pair ∆u (rel.) H/ log D
+1
+2
+1
+nearest
+nearest
+2nd-nearest
+0.20
+0.20
+0.43
+0.00
+0.44
+0.59
+Modal-bin MV depth
+PSNR↑ SSIM↑ / LPIPS↓ Status
+share
+err.
+64%
+13%
+11%
+27
+30%
+0.5%
+4.0%
+25.37
+27.82
+30.48
+0.824 / 0.175
+0.890 / 0.118
+0.934 / 0.087
+collapsed
+healthy
+healthy
+Published as a conference paper at ICLR 2027
+Inputs
+AnySplat
+WorldMirror
+VolSplat
+Ours
+Ground Truth
+Figure 13: More qualitative comparisons on RealEstate10K (Zhou et al., 2018), 12 input views
+(four shown). Checkpoints and evaluation follow Fig. 8; selection is described in Appendix E.4.
+Red boxes highlight local differences.
+E
+A DDITIONAL Q UALITATIVE R ESULTS
+E.1
+Q UALITATIVE R ESULTS AT 12 I NPUT V IEWS
+All qualitative figures use one selection procedure: per 64×64 window (stride 32) we compute
+each baseline’s RMS gradient error minus ours, take each baseline’s worst window, and rank frames
+by the weakest of these gaps, so every baseline must show a localized failure. Frames where any
+baseline beats LoCoSplat in PSNR or where LoCoSplat is below 26 dB are discarded, and the top
+candidates are inspected zoomed. This procedure favours LoCoSplat by design; random samples
+and failure cases are shown in Appendix E.5. At 12 views (Fig. 8) the 6-view failure modes persist:
+pose-free models wash out text, masonry, and branches, and VolSplat produces fog and floaters over
+distant or textureless regions. MVSplat, DepthSplat, and GGN have only 6-view checkpoints and
+are omitted.
+E.2
+24-V IEW E VALUATION AND E XAMPLE S ELECTION
+All methods run on the same 680 evaluation batches: VolSplat and LoCoSplat with their 24-view
+checkpoints, AnySplat (4482 , rendering at its predicted, scale-aligned target cameras) and WorldMirror (5182 , ground-truth camera priors) along their official NVS paths. Selection follows Appendix E.1 (3,352 of 5,440 frames pass the gate; top 30 inspected). Rows 2–4 are ranks 1, 3, and 4;
+rows 1 and 5 come from an earlier pass against VolSplat alone and also pass the three-baseline gate.
+E.3
+Q UALITATIVE R ESULTS ON S CAN N ET
+The ScanNet examples of Fig. 5 were selected as in Appendix E.1.
+28
+Published as a conference paper at ICLR 2027
+Inputs
+AnySplat
+WorldMirror
+VolSplat
+Ours
+Ground Truth
+Figure 14: Random samples and failure cases on RealEstate10K (Zhou et al., 2018), 6 input
+views. Rows 1–3: scenes and target frames drawn at random from the official test index. Rows 4–5:
+the two frames that LoCoSplat loses most to the pose-free methods, both camera misregistrations:
+rendering at the dataset camera, LoCoSplat and VolSplat show doubled edges (row 4) or a shifted
+image (row 5), while the pose-free methods re-estimate the target camera from the target image
+(Appendix E.5).
+E.4
+M ORE Q UALITATIVE C OMPARISONS ON R EAL E STATE 10K
+Figs. 10, 12 and 13 use the methods, checkpoints, and protocol of Figs. 3, 8 and 9 and the selection
+of Appendix E.1 (the gate is passed by 2,474/5,592, 2,810/5,528, and 3,241/5,328 frames at 6/12/24
+views), excluding scenes already shown and favouring distinct failure modes among the top 40:
+blurred or duplicated thin structures for pixel-aligned and pose-free baselines, streaks and fog for
+VolSplat.
+E.5
+R ANDOM S AMPLES AND FAILURE C ASES
+In Figs. 14 and 15, the rows above the line are drawn at random from the official test indices; below
+the line we deliberately show frames that LoCoSplat loses by a large margin. Most large losses come
+from camera misregistration, which the pose-free methods avoid by re-estimating the target camera
+from the target image, and from near-camera occluders, on which VolSplat also fails, or reflective
+glass. Table 21 counts how often LoCoSplat wins over all test scenes: against VolSplat on 74.5% /
+67.8% / 98.4% of scenes at 6 / 12 / 24 views, and against WorldMirror on 89.3% / 85.5% / 73.7%.
+29
+Published as a conference paper at ICLR 2027
+Inputs
+AnySplat
+WorldMirror
+VolSplat
+Ours
+Ground Truth
+Figure 15: Random samples and failure cases on RealEstate10K (Zhou et al., 2018), 24 input
+views. Rows 1–4: scenes and target frames drawn at random from the official test index. Row 5: the
+frame LoCoSplat loses most to VolSplat, a glass shower door. Row 6: the frame LoCoSplat loses
+most to the pose-free methods, a near-camera wall occluding the target view, on which VolSplat also
+fails (Appendix E.5).
+Table 21: Per-baseline win rates of LoCoSplat on the RealEstate10K test indices. Win: LoCoSplat
+better on the scene-mean metric. ∆PSNR: mean paired difference (LoCoSplat − baseline) over
+scenes. All methods are evaluated on identical batches. VolSplat: our retraining with its default
+D=128; against VolSplat retrained with D=64 at 24 views, LoCoSplat wins on 55% of scenes
+(+0.17, Table 5).
+Scene win (%)
+∆PSNR
+Views
+Baseline
+PSNR
+SSIM
+LPIPS
+6
+AnySplat
+WorldMirror
+VolSplat
+98.0
+89.3
+74.5
+98.0
+88.4
+76.2
+97.5
+94.2
+77.9
++7.53
++2.34
++0.54
+12
+AnySplat
+WorldMirror
+VolSplat
+96.3
+85.5
+67.8
+95.0
+84.9
+59.5
+94.0
+92.7
+65.7
++5.54
++1.95
++0.61
+24
+AnySplat
+WorldMirror
+VolSplat
+88.1
+73.7
+98.4
+89.9
+74.6
+98.7
+88.2
+85.9
+99.9
++3.33
++1.20
++3.33
+30
